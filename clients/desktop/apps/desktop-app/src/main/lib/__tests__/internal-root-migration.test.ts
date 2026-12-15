@@ -1,5 +1,5 @@
 import { pathToFileURL } from 'node:url';
-import { readClaudeDeliveryHistory } from '../../agents/claude-delivery-history';
+import { readClaudeDeliveryHistory } from '@canopy/desktop-shared/node/agent/providers/claude/claude-delivery-history';
 import { copyInternalRootClaudeTranscripts } from '../../../../scripts/internal-root-claude-transcripts';
 import {
   claudeProjectDirCandidates,
@@ -7,7 +7,7 @@ import {
   findClaudeCodeSessionTranscriptCandidates,
   findClaudeCodeSessionTranscriptInProjectsDir,
   resolveClaudeCodeSessionTranscriptPath,
-} from '../claude-project-paths';
+} from '@canopy/execution-engine/node/claude/claude-project-paths';
 import * as chatClaudeConfig from '../chat-claude-config-dir';
 import { readDeliveryHistory } from '../../services/chat-input-delivery-history';
 import {
@@ -85,6 +85,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import * as authorityHost from '@canopy/core-platform';
+import * as internalRootCold from '@canopy/core-platform/internal-root-cold';
 import * as hostPlatform from '@canopy/core-platform/host-platform';
 import * as storageObservation from '@canopy/core-platform/storage-path-observation';
 import { createServer } from 'node:net';
@@ -3360,7 +3361,7 @@ jobs:
       const coldExternalFiles = jest.fn(() => Promise.resolve([externalFile]));
       const save = jest.spyOn(worker, 'saveJournal');
       const build = jest.spyOn(worker, 'build');
-      const io: authorityHost.LinuxColdIO = {
+      const io: internalRootCold.LinuxColdIO = {
         text: (file) => {
           if (file === '/proc/self/mountinfo')
             return Promise.resolve('10 0 8:1 / / rw - ext4 /dev/sda1 rw\n');
@@ -3392,7 +3393,7 @@ jobs:
         proveCold: async (_identity, externalFiles) => {
           expect(externalFiles).toEqual([externalFile]);
           try {
-            await authorityHost.observeLinuxColdProcesses({
+            await internalRootCold.observeLinuxColdProcesses({
               io,
               uid: 1000,
               roots: [identity.source, externalRoot],
@@ -3509,7 +3510,7 @@ jobs:
       const inodes = new Map<string, bigint>();
       const mounts =
         '10 0 8:1 / / rw - ext4 /dev/sda1 rw\n11 10 0:1 / /proc rw - proc proc rw\n';
-      const io: authorityHost.LinuxColdIO = {
+      const io: internalRootCold.LinuxColdIO = {
         text: (file) =>
           Promise.resolve().then(() => {
             if (file.endsWith('/mountinfo')) return mounts;
@@ -3555,9 +3556,9 @@ jobs:
             throw new Error(`Unexpected proc link ${file}`);
           }),
       };
-      const observe = authorityHost.observeLinuxColdProcesses;
+      const observe = internalRootCold.observeLinuxColdProcesses;
       const observation = jest
-        .spyOn(authorityHost, 'observeLinuxColdProcesses')
+        .spyOn(internalRootCold, 'observeLinuxColdProcesses')
         .mockImplementation((options) =>
           observe({
             ...options,
@@ -3738,7 +3739,7 @@ jobs:
       expect(new Set(files)).toEqual(new Set(journaledFiles));
       const observed: (readonly string[])[] = [];
       const observation = jest
-        .spyOn(authorityHost, 'observeLinuxColdProcesses')
+        .spyOn(internalRootCold, 'observeLinuxColdProcesses')
         .mockImplementation((options) => {
           observed.push(options?.roots ?? []);
           return Promise.reject(
@@ -4079,7 +4080,7 @@ jobs:
       const counted = new Map<string, number>();
       const mounts =
         '10 0 8:1 / / rw - ext4 /dev/sda1 rw\n11 10 0:1 / /proc rw - proc proc rw\n';
-      const io: authorityHost.LinuxColdIO = {
+      const io: internalRootCold.LinuxColdIO = {
         text: (file) => {
           if (file.endsWith('/mountinfo')) return Promise.resolve(mounts);
           if (file === '/proc/sys/kernel/random/boot_id')
@@ -4132,7 +4133,7 @@ jobs:
             abandonArchives: selected ? ['fixture/crow'] : [],
           });
           const proof = jest.fn(async (): Promise<void> => {
-            await authorityHost.observeLinuxColdProcesses({
+            await internalRootCold.observeLinuxColdProcesses({
               io,
               uid: 1000,
               roots: [identity.source],

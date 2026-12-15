@@ -333,6 +333,24 @@ export interface TranscriptDescriptor {
 }
 
 /**
+ * A portable snapshot can count committed rows without supplying their bytes
+ * or digest. Only its revision distinguishes replacements of the same size.
+ * Keep using the committed prefix for stored descriptors so active sidecar
+ * updates alone do not trigger another search.
+ */
+export function transcriptSearchContentKey(
+  descriptor: TranscriptDescriptor,
+): string {
+  if (
+    descriptor.committedMessageCount > 0 &&
+    descriptor.committedByteLength === 0 &&
+    descriptor.committedDigest === undefined
+  )
+    return `revision:${descriptor.transcriptRevision}`;
+  return `committed:${descriptor.committedMessageCount}:${descriptor.committedByteLength}:${descriptor.committedDigest ?? ''}`;
+}
+
+/**
  * Estimate a loaded transcript window from durable aggregate metadata without
  * traversing or serializing message bodies on an application event loop.
  */

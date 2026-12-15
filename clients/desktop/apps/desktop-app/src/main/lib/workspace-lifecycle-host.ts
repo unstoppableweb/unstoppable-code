@@ -4,7 +4,7 @@ import {
   type CoreWorktree,
   type CoreWorktreeCommandResult,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type {
   CoreWorkspaceLifecycleCall,
   CoreWorkspaceLifecycleHost,
@@ -23,7 +23,7 @@ import {
   type ArchivedContainerManifest,
   type WorktreeData,
 } from '@canopy/desktop-shared/types';
-import { LiveDelegationsError } from '../agents/delegation/activity';
+import { LiveDelegationsError } from '@canopy/core-runtime/node/agent/session';
 import {
   createCoreWorkspaceAdapter,
   createCoreWorkspaceReadSnapshots,
@@ -152,6 +152,10 @@ const WORKTREE_REFUSALS: Readonly<
   'read-only-scope': INVALID_STATE,
   'unsupported-workspace': INVALID_STATE,
   'configuration-unavailable': INVALID_STATE_REFRESH,
+  // CAN-10092: retry once one of the Bot's tasks finishes.
+  'bot-work-limit': INVALID_STATE_REFRESH,
+  // CAN-10101: the key was released; the same request may run again.
+  'bot-work-limit-unreadable': { kind: 'unavailable', retry: 'same-key' },
 };
 
 const ARCHIVE_REFUSALS: Readonly<

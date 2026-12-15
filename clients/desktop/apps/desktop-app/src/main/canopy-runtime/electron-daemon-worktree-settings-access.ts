@@ -1,0 +1,125 @@
+import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import {
+  createDaemonWorktreeSettingsRoute,
+  registerDaemonWorktreeSettingsRoute,
+  type DaemonWorktreeSettingsClient,
+  type DaemonWorktreeSettingsSave,
+} from '../lib/daemon-worktree-settings-route';
+import { scheduleDesktopStructureChanged } from '../services/desktop-structure-signal';
+import { readWorktreeRevisionEvidence } from './core-workspace-adapter';
+import {
+  getElectronDaemonConnections,
+  getElectronDaemonFilesContext,
+} from './electron-daemon-access';
+import {
+  daemonUnreachableReason,
+  markUnreachable,
+} from './electron-daemon-connection';
+import { getElectronDaemonHealth } from './electron-daemon-health';
+import { markDesktopW5ReadCacheDirty } from './w5-read-cache-server';
+import { reconcileDaemonPluginDefaults } from '../lib/workspace-plugin-defaults';
+
+const owner = new AbortController();
+
+/** Dedicated, lazy main session for the workspace default-plugins save. */
+async function pluginsSession(): Promise<DaemonWorktreeSettingsClient> {
+  getElectronDaemonHealth().setConsumerEnabled('worktree_settings', true);
+  let authorityId: string;
+  try {
+    ({ authorityId } = await getElectronDaemonFilesContext());
+  } catch (error) {
+    throw markUnreachable(error, 'host_unavailable');
+  }
+  const caller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-main:workspace-plugins',
+    authorityId,
+    interfaceKind: 'desktop',
+    grants: ['core.workspace.write', 'core.workspace.plugins.write'],
+  };
+  return (await getElectronDaemonConnections().get(caller, owner.signal))
+    .client;
+}
+
+/** Main's own session: this app's proven peer, never a window. */
+async function session(): Promise<DaemonWorktreeSettingsClient> {
+  getElectronDaemonHealth().setConsumerEnabled('worktree_settings', true);
+  let authorityId: string;
+  try {
+    ({ authorityId } = await getElectronDaemonFilesContext());
+  } catch (error) {
+    // Without a trusted host no daemon can start.
+    throw markUnreachable(error, 'host_unavailable');
+  }
+  const caller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-main:worktree-settings',
+    authorityId,
+    interfaceKind: 'desktop',
+    grants: [
+      'core.worktree.write',
+      'core.workspace.write',
+      'core.workspace.retention.write',
+      'core.workspace.cowork.write',
+    ],
+  };
+  return (await getElectronDaemonConnections().get(caller, owner.signal))
+    .client;
+}
+
+/**
+ * After a save the daemon took or may have applied: the files it may have
+ * written stop being served from main's read cache, and the desktop
+ * structure is scheduled, before the IPC answers. The W5 commit-event bridge
+ * still refreshes registries when the event arrives.
+ */
+export async function afterSave({
+  operation,
+  workspaceId,
+}: DaemonWorktreeSettingsSave): Promise<void> {
+  markDesktopW5ReadCacheDirty(
+    operation === 'core.workspace.retention.update'
+      ? [
+          { kind: 'manifest', workspaceId },
+          { kind: 'worktrees', workspaceId },
+        ]
+      : operation === 'core.workspace.cowork.update' ||
+          operation === 'core.workspace.plugins.update'
+        ? [{ kind: 'manifest', workspaceId }]
+        : [{ kind: 'worktrees', workspaceId }],
+  );
+  if (operation === 'core.workspace.plugins.update')
+    await reconcileDaemonPluginDefaults(workspaceId);
+  scheduleDesktopStructureChanged(
+    operation === 'core.workspace.cowork.update'
+      ? 'structural.cowork-workspace'
+      : 'structural.workspace-metadata',
+  );
+}
+
+/**
+ * Registers the production worktree settings route (CAN-9912): macOS and
+ * Linux send the local window's own worktree update and move and retention
+ * saves to the daemon. `track` receives each routed save, so the runtime's
+ * shutdown waits for it before the daemon sessions close. Registering makes
+ * no contact.
+ */
+export function registerDesktopDaemonWorktreeSettingsRoute(
+  track: (pending: Promise<unknown>) => void,
+): () => void {
+  return registerDaemonWorktreeSettingsRoute(
+    createDaemonWorktreeSettingsRoute({
+      reachable: () => !getElectronDaemonHealth().isLatched(),
+      session,
+      pluginsSession,
+      unreachableReason: daemonUnreachableReason,
+      onFallback: (reason) =>
+        getElectronDaemonHealth().noteFallback('worktree_settings', reason),
+      readWorktreeRevision: async (workspaceId, worktreeId) =>
+        (await readWorktreeRevisionEvidence(workspaceId, worktreeId))
+          ?.eligibility ?? null,
+      afterSave,
+      track,
+    }),
+  );
+}

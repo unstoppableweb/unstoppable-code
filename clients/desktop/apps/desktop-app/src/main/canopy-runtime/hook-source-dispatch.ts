@@ -6,6 +6,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import {
   CORE_INITIATED_WORK_SOURCE_GRANTS,
+  CoreHookConfigSourcesListParamsSchema,
   type CanopyCallerDescriptor,
   type CoreHookAction,
   type CoreHookSourceLayer,
@@ -21,6 +22,7 @@ import {
 } from '../lib/hook-resolver';
 import { validateId } from '../lib/validation';
 import { isStoredHookAction } from '../lib/workspace-persistence';
+import { getDaemonHooksConfigRoute } from './daemon-hooks-config-route';
 import { captureHookSourceProjection } from './core-initiated-work-source-adapter';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import type { DesktopCanopyDispatcher } from './desktop-runtime';
@@ -48,10 +50,6 @@ function hookSourceReadCaller(
   caller: CanopyCallerDescriptor,
 ): CanopyCallerDescriptor {
   return { ...caller, grants: [CORE_INITIATED_WORK_SOURCE_GRANTS.read] };
-}
-
-function projectionMissing(): never {
-  throw new Error('Hook source projection was not captured.');
 }
 
 function hostHookAction(action: CoreHookAction): HookAction {
@@ -137,20 +135,22 @@ export async function getHookSourceInfoThroughCore(
   };
 }
 
-/** `core.initiatedWork.source.list`, projected to the resolved hook map. */
+/** `core.hookConfig.sources.list`, projected to the resolved hook map. */
 export async function listHookSourcesThroughCore(
-  dispatcher: HookSourceDispatcher,
-  caller: CanopyCallerDescriptor,
+  _dispatcher: HookSourceDispatcher,
+  _caller: CanopyCallerDescriptor,
   target: CoreHookSourceTarget,
 ): Promise<ResolvedHookMap> {
-  const { projection } = await captureHookSourceProjection(() =>
-    preserveRuntimeCauseError(
-      dispatcher.query(
-        'core.initiatedWork.source.list',
-        { sourceKind: 'hook', target },
-        { caller: hookSourceReadCaller(caller) },
-      ),
-    ),
-  );
-  return projection.resolved ?? projectionMissing();
+  const params = CoreHookConfigSourcesListParamsSchema.parse({ target });
+  const { sources } = await getDaemonHooksConfigRoute().listSources(params);
+  const resolved: ResolvedHookMap = {};
+  for (const source of sources) {
+    resolved[source.triggerName] = {
+      source: source.origin,
+      ...(source.actions !== null
+        ? { actions: source.actions.map(hostHookAction) }
+        : {}),
+    };
+  }
+  return resolved;
 }

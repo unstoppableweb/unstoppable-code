@@ -7,11 +7,12 @@ import {
   type AgentModelConfig,
   type ThinkingLevel,
 } from '@canopy/desktop-shared/types';
+import type { TransientAgentRetryNotice } from '@canopy/execution-engine/agent-failures';
 import { readHelperUsage } from '@canopy/execution-engine/lib/helper-usage';
 import type { JsonValue } from '@canopy/execution-engine/node/codex-runtime/generated/serde_json/JsonValue';
 import { spawnClaudeCodeProcessOffMain } from '../agents/claude-process-host-runner';
-import { findHandoffModelProblem } from '../agents/handoff-summary-model';
-import { isHelperNoBillingSourceError } from '../agents/helper-no-billing-source';
+import { findHandoffModelProblem } from '@canopy/desktop-shared/node/agent/handoff-summary-model';
+import { isHelperNoBillingSourceError } from '@canopy/desktop-shared/node/agent/helper-no-billing-source';
 import { peekProviderNativeAuthAvailability } from '../auth/provider-auth-state';
 import { runHelperThroughWorker } from '../helper-runs/helper-runs';
 import {
@@ -28,6 +29,10 @@ import {
   markObservedHelperTaskAiCreditsRouted,
   startObservedHelperTask,
 } from '../lib/helper-observed-task';
+import {
+  logMainProcessInfo,
+  logMainProcessWarn,
+} from '../lib/main-process-logging';
 import { isModelBlockedByStoredPolicy } from '../lib/model-policy-state';
 import {
   readLocalMemoryEnabledPreference,
@@ -88,10 +93,11 @@ export async function resolveReplyModel(): Promise<ReplyModelChoice | null> {
 }
 
 /**
- * The owner of a voice agent run: the one the chat's own turns captured for
- * its session, else the owner of that chat's project and worktree now.
+ * The owner of a voice agent run, and the payer of the paid cloud voice's
+ * phrases for the chat: the one the chat's own turns captured for its
+ * session, else the owner of that chat's project and worktree now.
  */
-async function chatWorkOwner(scope: {
+export async function chatWorkOwner(scope: {
   readonly workspaceId: string;
   readonly worktreeId: string;
   readonly chatId: string;
@@ -109,9 +115,13 @@ async function chatWorkOwner(scope: {
   );
 }
 
+/** A run this slow, or one that didn't succeed, is logged with its timings. */
+const SLOW_REPLY_RUN_MS = 8_000;
+
 /**
  * One structured helper run of the voice agent model, through normal helper
- * routing with the person's billing, policy and audit.
+ * routing with the person's billing, policy and audit. A slow or failed run
+ * logs where its time went (never its text), so a stall can be traced.
  */
 export async function runReplyModel<T>(
   choice: ReplyModelChoice,
@@ -131,6 +141,12 @@ export async function runReplyModel<T>(
   },
 ): Promise<T> {
   const taskKey = `helper:voice-call:${randomUUID()}`;
+  const startedAt = Date.now();
+  let invocationResolvedAt: number | undefined;
+  let launchedAt: number | undefined;
+  const retries: string[] = [];
+  let outcome: 'success' | 'failure' | 'cancelled' = 'failure';
+  let failure: string | undefined;
   startObservedHelperTask({
     taskKey,
     // Shown in the audit trail and cost views as "Voice call reply".
@@ -153,6 +169,7 @@ export async function runReplyModel<T>(
       signal: request.signal,
     });
     dispose = invocation.dispose;
+    invocationResolvedAt = Date.now();
     markObservedHelperTaskAiCreditsRouted(
       taskKey,
       invocation.aiCreditsRouted,
@@ -170,6 +187,12 @@ export async function runReplyModel<T>(
         workOwner: owner,
         signal: request.signal,
         launch: async () => {
+          launchedAt = Date.now();
+          const onTransientRetry = (
+            notice: TransientAgentRetryNotice,
+          ): void => {
+            retries.push(`${notice.classification.kind}:${notice.delayMs}ms`);
+          };
           if (choice.onComputer && invocation.source !== 'ollama')
             throw new Error('The voice call model is not on this computer.');
           const localMemoryEnabled = await readLocalMemoryEnabledPreference();
@@ -190,6 +213,7 @@ export async function runReplyModel<T>(
                   codexConfigOverride: invocation.codexConfig,
                   waitForQuotaRecovery: invocation.waitForQuotaRecovery,
                   abortController,
+                  onTransientRetry,
                 })
               : await runDesktopClaudeStructuredHelperQuery({
                   spawnClaudeCodeProcess: spawnClaudeCodeProcessOffMain,
@@ -208,6 +232,7 @@ export async function runReplyModel<T>(
                   claudeEnvOverride: invocation.envOverride,
                   waitForQuotaRecovery: invocation.waitForQuotaRecovery,
                   abortController,
+                  onTransientRetry,
                 });
           if (!outcome.value)
             throw new Error('The voice call model returned no reply.');
@@ -216,11 +241,14 @@ export async function runReplyModel<T>(
         usageOf: (r) => r.usage,
       });
       finalizeObservedHelperTask(taskKey, 'success', undefined, result.usage);
+      outcome = 'success';
       return result.value;
     } finally {
       request.signal.removeEventListener('abort', abort);
     }
   } catch (error) {
+    outcome = request.signal.aborted ? 'cancelled' : 'failure';
+    failure = error instanceof Error ? error.name : 'unknown';
     finalizeObservedHelperTask(
       taskKey,
       request.signal.aborted ? 'cancelled' : 'failure',
@@ -233,5 +261,29 @@ export async function runReplyModel<T>(
       : error;
   } finally {
     dispose?.();
+    const finishedAt = Date.now();
+    // Every run logs where its time went: a voice turn waits on it.
+    const slow =
+      outcome !== 'success' || finishedAt - startedAt >= SLOW_REPLY_RUN_MS;
+    (slow ? logMainProcessWarn : logMainProcessInfo)(
+      slow
+        ? 'Voice agent model run was slow or did not finish'
+        : 'Voice agent model run',
+      {
+        label: request.label,
+        model: choice.model,
+        outcome,
+        ...(failure === undefined ? {} : { failure }),
+        durationMs: finishedAt - startedAt,
+        // Routing, billing and policy checks before the model was launched.
+        setupMs:
+          invocationResolvedAt === undefined
+            ? null
+            : invocationResolvedAt - startedAt,
+        // From launch (worker admission, session start and the turn) to the end.
+        runMs: launchedAt === undefined ? null : finishedAt - launchedAt,
+        retries,
+      },
+    );
   }
 }

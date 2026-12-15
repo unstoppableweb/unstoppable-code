@@ -9,6 +9,7 @@ import {
 import {
   createConfigCommitEvents,
   configDocumentRevision,
+  type ConfigCommitEvents,
 } from '@canopy/core-runtime/node/preferences/commit-events';
 import {
   createDaemonPreferences,
@@ -25,7 +26,6 @@ import {
   CHAT_SUMMARY_MODEL_SELECTION_MIGRATION_KEY,
   DEFAULT_PREFERENCES,
   DESKTOP_PREFERENCES_CODEC,
-  DOMAIN_PREFERENCES_RECORD_CODEC,
   LOCAL_MEMORY_MODEL_FROM_SUMMARY_MIGRATION_KEY,
   createPreferenceFormatMigrations,
   installPreferencesNormalizationEnvironment,
@@ -33,6 +33,7 @@ import {
   type PreferenceMigrationSnapshots,
   type PreferenceMigrationStore,
 } from '@canopy/core-runtime/node/preferences/domain';
+import { DOMAIN_PREFERENCES_RECORD_CODEC } from '@canopy/core-runtime/node/preferences/domain/record-codec';
 import { PREFERENCES_BACKUPS_FOLDER } from '@canopy/core-runtime/node/preferences/family';
 import { openDaemonPreferenceMigrationLedger } from '@canopy/core-runtime/node/preferences/migration-ledger';
 import {
@@ -53,6 +54,10 @@ import {
   CORE_CONFIG_EVENT_FAMILY,
 } from '@canopy/protocol/canopy-core';
 import type { PreferencesData } from '@canopy/protocol/preferences';
+import type {
+  ClaudeModPreferencesPatch,
+  ClaudeModPreferencesSnapshot,
+} from '@canopy/core-runtime/node/catalog/claude-mods-handlers';
 import { USAGE_DATA_KEYS } from '@canopy/protocol/usage-data';
 import { createDaemonPreferenceModelFacts } from './preference-model-facts';
 import type { KeepAwakePreferenceSource } from './wake-lock';
@@ -61,13 +66,11 @@ import { createWriteLatch, type WriteLatch } from './write-latch';
 /*
  * The daemon's preference document (CAN-8106, CAN-5722 slice D2a): D1's
  * module over the domain codec and the static model facts, its commit events
- * on `core.events`, and the CAN-7926 operations. Inert: the daemon composes
- * it only where the ownership rows make the daemon the preferences writer,
- * which the compiled rows never do, so production composes nothing and
- * Electron main stays the single writer. Composed, interface callers read
- * the document and its client-local seed, the open write stays outside the
- * profile's authority mode until the flip, and the proven owner writes on
- * the owner path.
+ * on `core.events`, and the CAN-7926 operations. The daemon composes it
+ * where the ownership rows make it the preferences writer, including the
+ * compiled rows (CAN-8422). Interface callers read the document and its
+ * client-local seed and write through the shared save rules; the proven
+ * owner writes on the owner path.
  * At load (CAN-8139, slice F1a) it runs the owner-flip activation (CAN-8052)
  * and saves at envelope version 2. The daemon loads only once it holds its
  * endpoint, and its readiness waits up to `PREFERENCE_ACTIVATION_READINESS_MS`
@@ -94,6 +97,13 @@ const KEEP_AWAKE_DEFAULT = true;
 
 /** The envelope the daemon saves once it owns preferences (r4 section 5). */
 const DAEMON_PREFERENCES_WRITE_VERSION = 2;
+
+/**
+ * Last-good stays at version 1 with the primary's generation and payload, so
+ * v1.17 to v1.26, which latch on a version 2 primary, still serve it read-only
+ * (CAN-8422).
+ */
+const DAEMON_PREFERENCES_LAST_GOOD_WRITE_VERSION = 1;
 
 /** The least time between two retries of a deferred activation. */
 const ACTIVATION_RETRY_MS = 10_000;
@@ -181,6 +191,8 @@ export interface DaemonPreferenceDocumentOptions {
 
 export interface DaemonPreferenceDocument {
   readonly preferences: DaemonPreferences;
+  /** The `core.config` commit event publisher shared with sibling config modules. */
+  readonly commitEvents: ConfigCommitEvents;
   /** `core.config.document.*`, `.legacyClientLocal.get` and `.loadError.acknowledge`. */
   readonly module: RuntimeModule;
   /** The `core.events` modules this document adds: none on a shared journal. */
@@ -189,6 +201,28 @@ export interface DaemonPreferenceDocument {
   readonly keepAwake: KeepAwakePreferenceSource;
   /** The one admission check every preferences write path asks first. */
   readonly writes: Pick<WriteLatch, 'admit' | 'state'>;
+  /** Publishes a `core.config.committed` event after a direct repository update. */
+  readonly notifyCommitted: (change: {
+    readonly previous: DaemonStoredPreferences;
+    readonly next: DaemonStoredPreferences;
+  }) => void;
+  /** Read Claude Mod admission fields with authority status from this document. */
+  readClaudeModsPreferences(): Promise<ClaudeModPreferencesSnapshot>;
+  /** Commit a Claude Mod admission patch through the write latch and commit events. */
+  updateClaudeModsPreferences(
+    updater: (
+      latest: Pick<
+        ClaudeModPreferencesSnapshot,
+        'claudeModAdmissions' | 'claudeModsDisabled'
+      >,
+    ) => ClaudeModPreferencesPatch | null,
+  ): Promise<void>;
+  /**
+   * The daemon's own reads and saves of the document for its other modules
+   * (CAN-9909 P1: the Ollama preferences): each save asks the latch as a
+   * host write and publishes its commit as the document handlers do.
+   */
+  readonly hostStore: Pick<PreferenceMigrationStore, 'read' | 'update'>;
   /**
    * Captures the stored payload, runs the owner-flip activation, and on an
    * outcome that admits writes runs the format migrations that need the
@@ -414,6 +448,7 @@ export function createDaemonPreferenceDocument(
     syncDirectory: options.syncDirectory,
     ownership: options.ownership,
     writeVersion: DAEMON_PREFERENCES_WRITE_VERSION,
+    lastGoodWriteVersion: DAEMON_PREFERENCES_LAST_GOOD_WRITE_VERSION,
     // Until the activation admits writes, an app from before the flip may
     // still save the family: a read serves a damaged primary's last-good
     // without restoring it (CAN-8592). Every save already asks the latch.
@@ -556,6 +591,13 @@ export function createDaemonPreferenceDocument(
     }
     // Once: the version 2 save already recorded it; this covers a lost record.
     logStamp(log, await repository.stampGeneration(() => stopping));
+    // A last-good an earlier daemon saved at version 2 goes back to version 1
+    // now, not at the next save (CAN-8422). Best-effort, as any refresh.
+    try {
+      await repository.refreshLastGoodVersion();
+    } catch (error) {
+      log.error('Preferences last-good could not be rewritten.', error);
+    }
     phase = 'admitted';
     latch.open();
     // The one signal that the saves this latch refused can be sent now.
@@ -607,8 +649,58 @@ export function createDaemonPreferenceDocument(
     },
   };
 
+  const readClaudeModsPreferences =
+    async (): Promise<ClaudeModPreferencesSnapshot> => {
+      const read = await repository.readAuthority();
+      if (read.authority === 'unreadable') {
+        return {
+          authority: 'unreadable',
+          claudeModAdmissions: [],
+          claudeModsDisabled: false,
+        };
+      }
+      const normalized = typed(read.preferences);
+      return {
+        authority: read.authority,
+        claudeModAdmissions: [...normalized.claudeModAdmissions],
+        claudeModsDisabled: normalized.claudeModsDisabled,
+      };
+    };
+
+  const updateClaudeModsPreferences: DaemonPreferenceDocument['updateClaudeModsPreferences'] =
+    async (updater) => {
+      latch.admit('client');
+      let previous: DaemonStoredPreferences | undefined;
+      await repository.update(
+        (latest) => {
+          const current = typed(latest);
+          const patch = updater({
+            claudeModAdmissions: [...current.claudeModAdmissions],
+            claudeModsDisabled: current.claudeModsDisabled,
+          });
+          if (patch === null) return null;
+          const record = recordOf(patch);
+          const next = codec.merge(latest, record, {
+            loadError: repository.peekLoadError(),
+            migrationTimestamp: () => repository.migrationTimestamp(),
+          });
+          if (configDocumentRevision(next) === configDocumentRevision(latest)) {
+            return null;
+          }
+          previous = latest;
+          return record;
+        },
+        (committed) => {
+          if (previous !== undefined) {
+            events.committed({ previous, next: committed });
+          }
+        },
+      );
+    };
+
   return {
     preferences,
+    commitEvents: events,
     module: defineRuntimeModule({
       name: 'core.config.document',
       plane: 'core',
@@ -656,6 +748,12 @@ export function createDaemonPreferenceDocument(
         ],
     keepAwake,
     writes: latch,
+    hostStore: store,
+    notifyCommitted: (change): void => {
+      events.committed(change);
+    },
+    readClaudeModsPreferences,
+    updateClaudeModsPreferences,
     load,
     retryActivation,
     quiesce,

@@ -13,10 +13,14 @@ import { installRoutedW5GoldenStore } from '../lib/__tests__/fixtures/w5-routed-
  *   CLAUDE.md exclusively, syncs it, then flushes its folder.
  * - CAN-4735 7b-1: Electron main's annotation writes follow the
  *   file_annotations row: in process while it names Electron main; where it
- *   names the daemon, the window's write goes to the daemon, any other
- *   caller is refused core.annotation.daemonOwned before anything is
- *   written, a write the session loses answers outcome unknown, and a
- *   committed write is announced once.
+ *   names the daemon, every caller main admits with the write grant (the
+ *   window, the agent comment tools, an agent action, a remote device's
+ *   bridge) writes on the daemon through main's writer session; a caller
+ *   without that grant, or without a caller, and a write naming a file
+ *   outside the project's folders (core.annotation.hostFile) are refused
+ *   before anything is sent; no daemon session is an unavailable failure,
+ *   never an in-process write; a write the session loses answers outcome
+ *   unknown, and a committed write is announced once.
  */
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -32,16 +36,24 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import type * as FsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import type * as CoreAnnotations from '@canopy/core-runtime/node/annotations';
 import type * as CoreStorage from '@canopy/core-runtime/storage';
 import type * as CorePlatform from '@canopy/core-platform';
 import type * as DaemonAccess from '../canopy-runtime/electron-daemon-access';
-import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import type {
+  AnnotationCommentThread,
+  AnnotationEntityPath,
+  CanopyCallerDescriptor,
+  FileAnnotation,
+} from '@canopy/protocol/canopy-core';
 // The rows a case overrides; `var`, since modules read the table while loading.
 // eslint-disable-next-line no-var
 var mockOwnership: readonly CoreStorage.StorageOwnershipRow[] | undefined;
@@ -280,11 +292,17 @@ import { registerWorkspaceTypes } from '../lib/workspace-registry';
 import {
   CanopyOperationError,
   createCanopyDispatcher,
+  type CanopyDispatcher,
   type CanopyHandlerContext,
 } from '@canopy/core-runtime';
 import { StorageWriteRefusedError } from '@canopy/core-runtime/storage';
 import { getDefaultWorkspaceClaudeMd } from '@canopy/desktop-shared/constants/workspace-templates';
-import type { MultiRepoSidebarItem } from '@canopy/desktop-shared/types';
+import {
+  IPC_CHANNELS,
+  type FileAnnotationDocument,
+  type MultiRepoSidebarItem,
+  type ReviewCommentThread,
+} from '@canopy/desktop-shared/types';
 import {
   createDesktopRuntime,
   type DesktopCanopyDispatcher,
@@ -293,10 +311,31 @@ import { setDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-acces
 import {
   createCoreAnnotationAdapter,
   getDesktopAnnotationOperations,
+  readAnnotationFileRoots,
   type CoreAnnotationAdapter,
 } from '../canopy-runtime/core-annotation-adapter';
+import {
+  createAnnotationOperations,
+  createFileAnnotationEngine,
+} from '@canopy/core-runtime/node/annotations';
 import { remoteBridgeCaller } from '../canopy-runtime/desktop-ipc-caller';
-import { getFileAnnotationsForIpc } from '../ipc/file-annotations';
+import {
+  appendFileAnnotationsForIpc,
+  dismissFileAnnotationForIpc,
+  getFileAnnotationsForIpc,
+  saveFileAnnotationsForIpc,
+} from '../ipc/file-annotations';
+import { toIpcRejection } from '../ipc/app-error-rejection';
+import * as preloadAppErrors from '../../preload/ipc-app-errors';
+import {
+  acknowledge,
+  dismissSessionAnnotation,
+  flush,
+  markFileCommentsSubmitted,
+  prepareFileCommentSubmit,
+  type CommentSession,
+  type FileCommentRefusal,
+} from '../../renderer/src/components/chat/useFileComments';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { withDaemonAnnotationReads } from '../lib/daemon-annotation-reads-route';
 import {
@@ -309,8 +348,22 @@ import {
   encodeCanopyError,
   safeParseCanopySchema,
 } from '@canopy/protocol/canopy-core';
+import {
+  APP_ADVISOR_PROJECT_ID,
+  CODE_REVIEW_CHAT_PROJECT_ID,
+  PIPELINE_EDITOR_PROJECT_ID,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
+} from '@canopy/desktop-shared/types';
+import {
+  readFileCommentThreads,
+  respondToFileComment,
+} from '../canopy-tools/file-comment-core-client';
+import { respondToFileCommentInSession } from '../canopy-tools/session-runtime';
 import * as fileBrowserRoots from '../lib/file-browser-roots';
+import * as daemonWriterRow from '@canopy/core-runtime/node/annotations/daemon-writer-row';
 import * as desktopTelemetry from '../lib/desktop-telemetry';
+import * as mainProcessLogging from '../lib/main-process-logging';
+import * as windowSend from '../lib/window-send';
 import * as structureSignal from '../services/desktop-structure-signal';
 import {
   getDataDir,
@@ -330,6 +383,62 @@ let saved: NodeJS.ProcessEnv;
 function json(path: string, value: unknown): void {
   mkdirSync(join(path, '..'), { recursive: true });
   writeFileSync(path, JSON.stringify(value));
+}
+/** The workspace index on disk, listing `ids`. */
+function indexOnDisk(
+  ids: readonly string[],
+  path = join(getDataDir(), 'workspaces', 'index.json'),
+): void {
+  json(path, {
+    version: 1,
+    workspaces: ids.map((id) => ({
+      id,
+      name: id,
+      type: 'single-repo',
+      color: '#fff',
+    })),
+  });
+}
+/** An index whose `project-late` row can't be read (it has no color). */
+function partialIndexOnDisk(): void {
+  json(join(getDataDir(), 'workspaces', 'index.json'), {
+    version: 1,
+    workspaces: [
+      {
+        id: 'project-other',
+        name: 'other',
+        type: 'single-repo',
+        color: '#fff',
+      },
+      { id: 'project-late', name: 'late', type: 'single-repo' },
+    ],
+  });
+}
+/** The index as a link out of the data root, to one that lists `ids`. */
+function linkedIndexOnDisk(ids: readonly string[] = []): void {
+  const outside = join(root, 'outside', 'index.json');
+  indexOnDisk(ids, outside);
+  mkdirSync(join(getDataDir(), 'workspaces'), { recursive: true });
+  symlinkSync(outside, join(getDataDir(), 'workspaces', 'index.json'));
+}
+/**
+ * The linked-index case, only where the reader can refuse a link: Windows has
+ * no O_NOFOLLOW, and the daemon writes no annotations there.
+ */
+function linkedIndexCase(ids: readonly string[] = []): [string, () => void][] {
+  return constants.O_NOFOLLOW === undefined
+    ? []
+    : [['is a link out of the root', (): void => linkedIndexOnDisk(ids)]];
+}
+/** An index that lists `project-late` beside `row`. */
+function lateIndexBeside(row: Record<string, string>): void {
+  json(join(getDataDir(), 'workspaces', 'index.json'), {
+    version: 1,
+    workspaces: [
+      { id: 'project-late', name: 'late', type: 'single-repo', color: '#fff' },
+      row,
+    ],
+  });
 }
 function command(path: string, args: string[]): void {
   execFileSync('git', ['-C', path, ...args], { stdio: 'pipe' });
@@ -520,6 +629,22 @@ it.each(['project', 'workspace'] as const)(
     expect(bestEffortPruneWorktrees).not.toHaveBeenCalled();
   },
 );
+
+/** Electron main owns `id`'s row, as before its turn-on; every other row is as compiled. */
+function setLegacyOwned(id: string): void {
+  mockOwnership = jest
+    .requireActual<typeof CoreStorage>('@canopy/core-runtime/storage')
+    .STORAGE_OWNERSHIP.map(
+      (row): CoreStorage.StorageOwnershipRow =>
+        row.id === id
+          ? {
+              ...row,
+              transitionOwner: 'legacy',
+              currentWriters: ['electron_main'],
+            }
+          : row,
+    );
+}
 
 /** The daemon owns `id`'s row; every other row is as compiled. */
 function setDaemonOwned(id: string): void {
@@ -939,6 +1064,9 @@ describe('workspace CLAUDE.md write admission (CAN-4735)', () => {
       if (platform === 'win32')
         expect(readFileSync(alias, 'utf8')).toBe('# Second');
     },
+    // It creates a workspace (git init included) before the two saves, which
+    // a busy CI shard can push past the default 5 s, like the creates above.
+    60_000,
   );
 });
 
@@ -946,6 +1074,8 @@ describe('file annotation write admission (CAN-4735)', () => {
   // A platform where the daemon writes annotations, whatever the CI host.
   beforeEach(() => {
     mockPlatform = 'darwin';
+    // Each row starts from the row before the turn-on and hands it on itself.
+    setLegacyOwned('file_annotations');
   });
   const file = { kind: 'root', rootId: 'root', path: 'src/a.ts' } as const;
   const annotation = {
@@ -1010,6 +1140,8 @@ describe('file annotation write admission (CAN-4735)', () => {
 
   it('refuses every write once the daemon owns file_annotations, without reading or changing the state file', async () => {
     const scope = { projectId: 'project-refused', worktreeId: 'refused' };
+    // A saved project's scope, which the daemon serves.
+    registerWorkspaceTypes(new Map([[scope.projectId, 'single-repo']]));
     const operations = getDesktopAnnotationOperations();
     await operations.appendAnnotations({
       scope,
@@ -1050,6 +1182,84 @@ describe('file annotation write admission (CAN-4735)', () => {
     // Not read, opened, statted or replaced for any refused write.
     expect(mockFs.touched.filter((path) => path === statePath)).toEqual([]);
     expect(readFileSync(statePath, 'utf8')).toBe(before);
+  });
+
+  // Writes follow reads: the daemon never serves the app's own scopes, so
+  // main keeps writing them, and the flip leaves their files at version 1.
+  it("admits main's own write to an app-managed chat's scope where the row names the daemon", async () => {
+    const scope = {
+      projectId: CODE_REVIEW_CHAT_PROJECT_ID,
+      worktreeId: 'review',
+    };
+    setDaemonOwned('file_annotations');
+    await expect(
+      getDesktopAnnotationOperations().appendAnnotations({
+        scope,
+        file,
+        annotations: [annotation],
+        commentThreads: [],
+      }),
+    ).resolves.toMatchObject({ document: { revision: 1 } });
+  });
+
+  // Main's list may predate a project another client saved: the index on
+  // disk decides, and one it can't read leaves the scope to the daemon.
+  it.each([
+    ['lists it', (): void => indexOnDisk(['project-late'])],
+    ...linkedIndexCase(),
+    ["has a row for it main can't read", (): void => partialIndexOnDisk()],
+  ])(
+    "refuses main's own write to a project main's list doesn't have yet when the workspace index %s, where the row names the daemon",
+    async (_state, index) => {
+      const scope = { projectId: 'project-late', worktreeId: 'late' };
+      registerWorkspaceTypes(new Map());
+      index();
+      setDaemonOwned('file_annotations');
+      await expect(
+        getDesktopAnnotationOperations().appendAnnotations({
+          scope,
+          file,
+          annotations: [annotation],
+          commentThreads: [],
+        }),
+      ).rejects.toMatchObject({
+        name: 'StorageWriteRefusedError',
+        namespaceId: 'file_annotations',
+        writer: 'electron_main',
+        reason: 'daemon_owned',
+      });
+      expect(
+        existsSync(
+          getFileAnnotationsStateFilePath(scope.projectId, scope.worktreeId),
+        ),
+      ).toBe(false);
+    },
+  );
+
+  // As the daemon's host does: main's own write to a scope the daemon
+  // doesn't serve never goes through a linked folder out of the root.
+  it("refuses main's own write to a scope the daemon doesn't serve, writing nothing outside, when its worktree folder is a link out of the root, where the row names the daemon", async () => {
+    const scope = { projectId: 'project-linked', worktreeId: 'linked' };
+    const statePath = getFileAnnotationsStateFilePath(
+      scope.projectId,
+      scope.worktreeId,
+    );
+    const outside = join(root, 'outside-worktree');
+    mkdirSync(outside, { recursive: true });
+    mkdirSync(dirname(dirname(statePath)), { recursive: true });
+    symlinkSync(outside, dirname(statePath));
+    setDaemonOwned('file_annotations');
+    await expect(
+      getDesktopAnnotationOperations().appendAnnotations({
+        scope,
+        file,
+        annotations: [annotation],
+        commentThreads: [],
+      }),
+    ).rejects.toMatchObject({
+      payload: { kind: 'failed_precondition', retry: { kind: 'never' } },
+    });
+    expect(readdirSync(outside)).toEqual([]);
   });
 
   // Gate item 3: Windows keeps annotations with Electron main even where the
@@ -1157,12 +1367,934 @@ describe('file annotation write admission (CAN-4735)', () => {
       },
     });
   });
+
+  describe("the file viewer's comments over main's refusal (CAN-9927)", () => {
+    const WINDOW: CanopyCallerDescriptor = {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'electron-web-contents:1',
+      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+      interfaceKind: 'desktop',
+      grants: [],
+    };
+    const scope = { projectId: 'project-viewer', worktreeId: 'viewer' };
+    // Outside the project's folders: only main resolves its host handle.
+    const outside = (): string => join(root, 'elsewhere', 'notes.md');
+    const thread: ReviewCommentThread = {
+      id: 'thread-1',
+      status: 'open',
+      createdAt: '2026-12-10T00:00:00.000Z',
+      anchor: { source: 'code', filePath: 'notes.md', quote: '', view: 'file' },
+      anchorState: 'matched',
+      comments: [
+        {
+          id: 'comment-1',
+          author: 'user',
+          body: 'First',
+          createdAt: '2026-12-10T00:00:00.000Z',
+        },
+      ],
+    };
+    let runtime: ReturnType<typeof createDesktopRuntime>;
+
+    beforeEach(() => {
+      registerWorkspaceTypes(new Map([[scope.projectId, 'single-repo']]));
+      runtime = createDesktopRuntime();
+      // The window's preload bridge, which the renderer reads a rejection's
+      // status, retry and catalog shape through.
+      Object.defineProperty(globalThis, 'window', {
+        configurable: true,
+        value: {
+          appErrors: {
+            resolve: preloadAppErrors.resolveIpcAppError,
+            resolveOperationFailure:
+              preloadAppErrors.resolveIpcOperationFailure,
+          },
+        },
+      });
+    });
+    afterEach(async () => {
+      Reflect.deleteProperty(globalThis, 'window');
+      await runtime.shutdown();
+    });
+
+    /** A call as the window makes it: main's handler, its rejection encoding, Electron's wrap and the preload's restore. */
+    const overIpc = <T>(channel: string, call: () => Promise<T>): Promise<T> =>
+      call().catch((error: unknown) =>
+        preloadAppErrors.restoreIpcAppError(
+          new Error(
+            `Error invoking remote method '${channel}': ${String(toIpcRejection(channel, error))}`,
+          ),
+        ),
+      );
+
+    /** The viewer's session for the outside file, showing `acknowledged` until it reads. */
+    function viewer(
+      acknowledged: FileAnnotationDocument,
+      /** What main answers a save with; its real handler when omitted. */
+      save?: () => Promise<FileAnnotationDocument>,
+      /** Held until it settles before each read reaches main. */
+      readGate: Promise<void> = Promise.resolve(),
+    ): {
+      session: CommentSession;
+      shown: FileAnnotationDocument[];
+      refused: FileCommentRefusal[];
+      saves: jest.Mock<
+        ReturnType<CommentSession['api']['save']>,
+        Parameters<CommentSession['api']['save']>
+      >;
+      gets: jest.Mock;
+    } {
+      const shown: FileAnnotationDocument[] = [];
+      const refused: FileCommentRefusal[] = [];
+      const saves = jest.fn(
+        (request: Parameters<CommentSession['api']['save']>[0]) =>
+          overIpc(IPC_CHANNELS.fileAnnotationsSave, () =>
+            save ? save() : saveFileAnnotationsForIpc(runtime, WINDOW, request),
+          ),
+      );
+      const gets = jest.fn(
+        (request: Parameters<CommentSession['api']['get']>[0]) =>
+          overIpc(IPC_CHANNELS.fileAnnotationsGet, () =>
+            readGate.then(() =>
+              getFileAnnotationsForIpc(runtime, WINDOW, request),
+            ),
+          ),
+      );
+      const session: CommentSession = {
+        ...scope,
+        filePath: outside(),
+        api: {
+          save: saves,
+          get: gets,
+          dismiss: (request) =>
+            overIpc(IPC_CHANNELS.fileAnnotationsDismiss, () =>
+              dismissFileAnnotationForIpc(runtime, WINDOW, request),
+            ),
+        },
+        acknowledged,
+        pending: [],
+        flushing: null,
+        show: (document) => shown.push(document),
+        refuse: (refusal) => refused.push(refusal),
+        submitted: new Map(),
+      };
+      return { session, shown, refused, saves, gets };
+    }
+
+    /** The outside file's comments, saved while main still writes them. */
+    async function seed(): Promise<FileAnnotationDocument> {
+      await appendFileAnnotationsForIpc(runtime, WINDOW, {
+        ...scope,
+        filePath: outside(),
+        annotations: [{ ...annotation, filePath: outside() }],
+        commentThreads: [],
+      });
+      return saveFileAnnotationsForIpc(runtime, WINDOW, {
+        ...scope,
+        document: {
+          filePath: outside(),
+          annotations: [{ ...annotation, filePath: outside() }],
+          commentThreads: [
+            { ...thread, anchor: { ...thread.anchor, filePath: outside() } },
+          ],
+        },
+        baseCommentThreadIds: [],
+        expectedRevision: 1,
+      });
+    }
+
+    const reply = (
+      current: FileAnnotationDocument,
+    ): FileAnnotationDocument => ({
+      ...current,
+      commentThreads: current.commentThreads.map((entry) =>
+        entry.id === thread.id
+          ? {
+              ...entry,
+              comments: [
+                ...entry.comments,
+                {
+                  id: 'comment-2',
+                  author: 'user',
+                  body: 'Second',
+                  createdAt: '2026-12-10T00:00:01.000Z',
+                  staged: true,
+                },
+              ],
+            }
+          : entry,
+      ),
+    });
+
+    /** The comment ids of a document's threads, in order. */
+    const replyIdsIn = (document?: FileAnnotationDocument): string[] =>
+      (document?.commentThreads ?? []).flatMap((entry) =>
+        entry.comments.map((comment) => comment.id),
+      );
+
+    it("drops a reply main refuses for good, shows the stored comments and the refusal's own copy, and never sends it again", async () => {
+      const stored = await seed();
+      setDaemonOwned('file_annotations');
+      const statePath = getFileAnnotationsStateFilePath(
+        scope.projectId,
+        scope.worktreeId,
+      );
+      const before = readFileSync(statePath, 'utf8');
+      const { session, shown, refused, saves, gets } = viewer(stored);
+      session.pending.push(reply);
+      await flush(session);
+
+      expect(saves).toHaveBeenCalledTimes(1);
+      expect(replyIdsIn(saves.mock.calls[0]?.[0].document)).toContain(
+        'comment-2',
+      );
+      expect(gets).toHaveBeenCalledTimes(1);
+      expect(session.pending).toEqual([]);
+      // No phantom reply: the view is the stored document, read again.
+      expect(shown.at(-1)).toEqual(stored);
+      expect(refused).toEqual([
+        expect.objectContaining({
+          code: 'external.file_comment_unchangeable',
+          copy: {
+            title: "Couldn't change the comments on this file.",
+            description:
+              "Comments on a file outside the project's folders can't be changed.",
+          },
+        }),
+      ]);
+      expect(readFileSync(statePath, 'utf8')).toBe(before);
+      // The next edit's save carries only that edit: the refused reply is not replayed.
+      session.pending.push((current) => ({
+        ...current,
+        commentThreads: current.commentThreads.map((entry) => ({
+          ...entry,
+          status: 'resolved' as const,
+        })),
+      }));
+      await flush(session);
+      expect(saves).toHaveBeenCalledTimes(2);
+      expect(replyIdsIn(saves.mock.calls[1]?.[0].document)).toEqual([
+        'comment-1',
+      ]);
+    });
+
+    it('leaves a refused reply out of the shown comments while the reread is still out, so a submit then sends nothing', async () => {
+      const stored = await seed();
+      setDaemonOwned('file_annotations');
+      let release = (): void => undefined;
+      const readGate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const { session, shown, refused, gets } = viewer(
+        stored,
+        undefined,
+        readGate,
+      );
+      // As the hook queues an edit: the reply shows before it saves.
+      session.pending.push(reply);
+      acknowledge(session, session.acknowledged);
+      expect(replyIdsIn(shown.at(-1))).toContain('comment-2');
+      const run = flush(session);
+      for (let turn = 0; turn < 100 && gets.mock.calls.length === 0; turn++)
+        await new Promise((resolve) => setImmediate(resolve));
+      expect(gets).toHaveBeenCalledTimes(1);
+
+      // The reread is held open: what the viewer shows now is what submit reads.
+      const view = shown.at(-1);
+      expect(view).toBeDefined();
+      expect(replyIdsIn(view)).not.toContain('comment-2');
+      if (view) expect(prepareFileCommentSubmit(view).message).toBe('');
+      expect(refused).toHaveLength(1);
+      release();
+      await run;
+      expect(refused).toHaveLength(1);
+    });
+
+    it('shows the refusal and the stored note when main refuses a dismissal for good', async () => {
+      const stored = await seed();
+      setDaemonOwned('file_annotations');
+      const { session, shown, refused } = viewer({
+        filePath: outside(),
+        annotations: [],
+        commentThreads: [],
+      });
+      await dismissSessionAnnotation(session, annotation.id);
+
+      expect(shown.at(-1)).toEqual(stored);
+      expect(shown.at(-1)?.annotations).toEqual([
+        expect.objectContaining({ id: annotation.id }),
+      ]);
+      expect(refused).toEqual([
+        expect.objectContaining({ code: 'external.file_comment_unchangeable' }),
+      ]);
+    });
+
+    /** Runs a write main refuses for good, with `meanwhile` run while its reread is held open. */
+    async function refusedWithReadHeld(
+      write: 'reply' | 'dismissal',
+      stored: FileAnnotationDocument,
+      meanwhile: (session: CommentSession) => void,
+    ): Promise<ReturnType<typeof viewer>> {
+      let release = (): void => undefined;
+      const readGate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const seen = viewer(stored, undefined, readGate);
+      const { session, gets } = seen;
+      let run: Promise<void>;
+      if (write === 'reply') {
+        session.pending.push(reply);
+        run = flush(session);
+      } else {
+        run = dismissSessionAnnotation(session, annotation.id);
+      }
+      for (let turn = 0; turn < 100 && gets.mock.calls.length === 0; turn++)
+        await new Promise((resolve) => setImmediate(resolve));
+      expect(gets).toHaveBeenCalledTimes(1);
+      meanwhile(session);
+      release();
+      await run;
+      return seen;
+    }
+
+    it.each(['reply', 'dismissal'] as const)(
+      'keeps a newer document that arrives while its reread is out when main refuses a %s for good',
+      async (write) => {
+        const stored = await seed();
+        setDaemonOwned('file_annotations');
+        // A newer write another window made: the note is gone.
+        const newer = {
+          ...stored,
+          revision: (stored.revision ?? 0) + 1,
+          annotations: [],
+        };
+        const { shown, refused } = await refusedWithReadHeld(
+          write,
+          stored,
+          (session) => acknowledge(session, newer),
+        );
+        expect(refused).toHaveLength(1);
+        expect(shown.at(-1)).toEqual(newer);
+      },
+    );
+
+    it.each(['reply', 'dismissal'] as const)(
+      'shows the stored comments after main refuses a %s for good, even when they were reset to revision 0',
+      async (write) => {
+        const stored = await seed();
+        setDaemonOwned('file_annotations');
+        // The state file becomes unreadable: reads answer it as empty, revision 0.
+        const { shown, refused } = await refusedWithReadHeld(
+          write,
+          stored,
+          () =>
+            writeFileSync(
+              getFileAnnotationsStateFilePath(
+                scope.projectId,
+                scope.worktreeId,
+              ),
+              'not json',
+            ),
+        );
+        const reset = await getFileAnnotationsForIpc(runtime, WINDOW, {
+          ...scope,
+          filePath: outside(),
+        });
+        expect(reset.revision ?? 0).toBe(0);
+        expect(refused).toHaveLength(1);
+        expect(shown.at(-1)).toEqual(reset);
+      },
+    );
+
+    it('keeps comments chat accepted as submitted when main refuses that save for good, on screen and on disk, so they are not sent again', async () => {
+      const stored = await seed();
+      const staged = await saveFileAnnotationsForIpc(runtime, WINDOW, {
+        ...scope,
+        document: {
+          filePath: outside(),
+          annotations: [{ ...annotation, filePath: outside() }],
+          commentThreads: [
+            {
+              ...thread,
+              anchor: { ...thread.anchor, filePath: outside() },
+              comments: [
+                ...thread.comments,
+                {
+                  id: 'comment-2',
+                  author: 'user',
+                  body: 'Second',
+                  createdAt: '2026-12-10T00:00:01.000Z',
+                  staged: true,
+                },
+              ],
+            },
+          ],
+        },
+        baseCommentThreadIds: [thread.id],
+        expectedRevision: stored.revision ?? 0,
+      });
+      setDaemonOwned('file_annotations');
+      const { session, shown, refused } = viewer(staged);
+      const { message, submittedComments } = prepareFileCommentSubmit(staged);
+      expect(message).not.toBe('');
+      // As the hook does once chat accepts the message.
+      for (const [id, body] of submittedComments)
+        session.submitted.set(id, body);
+      session.pending.push((current) =>
+        markFileCommentsSubmitted(current, submittedComments),
+      );
+      await flush(session);
+
+      expect(refused).toHaveLength(1);
+      const view = shown.at(-1);
+      expect(
+        view?.commentThreads[0]?.comments.map((comment) => comment.staged),
+      ).toEqual([undefined, false]);
+      if (view) expect(prepareFileCommentSubmit(view).message).toBe('');
+
+      // Main writes the file again; the next edit's save stores them as
+      // submitted, so a reopen doesn't send them again.
+      setLegacyOwned('file_annotations');
+      session.pending.push((current) => ({ ...current }));
+      await flush(session);
+      const reopened = await session.api.get({
+        ...scope,
+        filePath: outside(),
+      });
+      expect(refused).toHaveLength(1);
+      expect(prepareFileCommentSubmit(reopened).message).toBe('');
+    });
+
+    // Ruling (R4, feature owner): a thread reply or resolve by ID is allowed
+    // in a daemon scope, out-of-folder files included. It resolves no host
+    // path and keys nothing new; a save carrying a host-file ref stays refused.
+    it.each([false, true])(
+      "updates an out-of-folder thread by ID on the daemon for an agent's comment-tool reply (resolve: %s), keeping its file key and adding no thread or document",
+      async (resolve) => {
+        await seed();
+        setDaemonOwned('file_annotations');
+        const statePath = getFileAnnotationsStateFilePath(
+          scope.projectId,
+          scope.worktreeId,
+        );
+        // The daemon's own engine over the same state file, as it composes it.
+        const daemonOperations = createAnnotationOperations({
+          engine: createFileAnnotationEngine({
+            statePath: () => statePath,
+            dataRoot: getDataDir,
+          }),
+          roots: readAnnotationFileRoots,
+          isWritable: () => true,
+        });
+        const instruction = jest.fn(
+          (
+            name: string,
+            params: Parameters<typeof daemonOperations.replyToThread>[0],
+          ) =>
+            name === 'core.annotation.thread.reply'
+              ? daemonOperations.replyToThread(params)
+              : Promise.reject(new Error(`Unexpected ${name}`)),
+        );
+        mockDaemon = {
+          get: jest.fn(() =>
+            Promise.resolve({
+              client: {
+                query: jest.fn(),
+                instruction,
+                signal: new AbortController().signal,
+              },
+            }),
+          ),
+          filesContext: (): Promise<{
+            authorityId: string;
+            canonicalDataRoot: string;
+          }> =>
+            Promise.resolve({
+              authorityId: 'local',
+              canonicalDataRoot: getDataDir(),
+            }),
+        };
+        const before = JSON.parse(readFileSync(statePath, 'utf8')) as {
+          files: Array<{
+            filePath: string;
+            commentThreads: Array<{
+              id: string;
+              status: string;
+              comments: unknown[];
+            }>;
+          }>;
+        };
+        // As the session does: it reads the threads in main, then replies.
+        const request = { ...scope, threadId: thread.id };
+        await expect(
+          readFileCommentThreads(request, runtime),
+        ).resolves.toMatchObject({ ok: true, filePath: outside() });
+        const result = await respondToFileComment(
+          { ...request, body: 'Done.', resolve },
+          runtime,
+        );
+
+        expect(instruction).toHaveBeenCalledTimes(1);
+        expect(instruction).toHaveBeenCalledWith(
+          'core.annotation.thread.reply',
+          { scope, threadId: thread.id, body: 'Done.', resolve },
+        );
+        expect(result).toMatchObject({
+          ok: true,
+          resolved: resolve,
+          document: { filePath: outside() },
+        });
+        const after = JSON.parse(
+          readFileSync(statePath, 'utf8'),
+        ) as typeof before;
+        expect(after.files.map((file) => file.filePath)).toEqual(
+          before.files.map((file) => file.filePath),
+        );
+        const [stored] = after.files;
+        expect(stored?.commentThreads.map((entry) => entry.id)).toEqual([
+          thread.id,
+        ]);
+        expect(stored?.commentThreads[0]?.comments).toHaveLength(2);
+        expect(stored?.commentThreads[0]?.status).toBe(
+          resolve ? 'resolved' : 'open',
+        );
+      },
+    );
+
+    /**
+     * A daemon session on the daemon's own engine over `statePath`, loaded in
+     * its own module registry so it keeps its own host-handle map, as a
+     * separate process does. Answers with its `instruction` mock; the
+     * session closes when `signal` aborts.
+     */
+    async function isolatedDaemon(
+      statePath: string,
+      signal: AbortSignal = new AbortController().signal,
+    ): Promise<jest.Mock> {
+      const daemon: { annotations?: typeof CoreAnnotations } = {};
+      await jest.isolateModulesAsync(async () => {
+        daemon.annotations =
+          await import('@canopy/core-runtime/node/annotations');
+      });
+      if (daemon.annotations === undefined) throw new Error('not loaded');
+      const operations = daemon.annotations.createAnnotationOperations({
+        engine: daemon.annotations.createFileAnnotationEngine({
+          statePath: () => statePath,
+          dataRoot: getDataDir,
+        }),
+        roots: readAnnotationFileRoots,
+        isWritable: () => true,
+      });
+      const handlers = new Map<string, (params: never) => Promise<unknown>>([
+        [
+          'core.annotation.document.save',
+          (params): Promise<unknown> => operations.saveDocument(params),
+        ],
+        [
+          'core.annotation.document.append',
+          (params): Promise<unknown> => operations.appendAnnotations(params),
+        ],
+        [
+          'core.annotation.document.dismiss',
+          (params): Promise<unknown> => operations.dismissAnnotation(params),
+        ],
+        [
+          'core.annotation.thread.reply',
+          (params): Promise<unknown> => operations.replyToThread(params),
+        ],
+      ]);
+      const instruction = jest.fn((name: string, params: never) => {
+        const handle = handlers.get(name);
+        return handle
+          ? handle(params)
+          : Promise.reject(new Error(`Unexpected ${name}`));
+      });
+      mockDaemon = {
+        get: jest.fn(() =>
+          Promise.resolve({
+            client: {
+              query: jest.fn(),
+              instruction,
+              signal,
+            },
+          }),
+        ),
+        filesContext: (): Promise<{
+          authorityId: string;
+          canonicalDataRoot: string;
+        }> =>
+          Promise.resolve({
+            authorityId: 'local',
+            canonicalDataRoot: getDataDir(),
+          }),
+      };
+      return instruction;
+    }
+
+    // R5: host handles resolve only in the process that issued them, and the
+    // document also holds an out-of-folder note main never projected.
+    it('reports a saved out-of-folder reply saved and publishes it once, when the daemon answers with host handles main never issued', async () => {
+      await seed();
+      setDaemonOwned('file_annotations');
+      const statePath = getFileAnnotationsStateFilePath(
+        scope.projectId,
+        scope.worktreeId,
+      );
+      const other = join(root, 'elsewhere', 'never-projected.md');
+      const state = JSON.parse(readFileSync(statePath, 'utf8')) as {
+        files: Array<{ annotations: Array<{ id: string; filePath: string }> }>;
+      };
+      state.files[0]?.annotations.push({
+        ...annotation,
+        id: 'note-other',
+        filePath: other,
+      });
+      writeFileSync(statePath, JSON.stringify(state));
+      const instruction = await isolatedDaemon(statePath);
+      const published = jest
+        .spyOn(windowSend, 'sendToAllWindows')
+        .mockImplementation(() => undefined);
+      const request = { ...scope, threadId: thread.id };
+      await expect(
+        readFileCommentThreads(request, runtime),
+      ).resolves.toMatchObject({ ok: true, filePath: outside() });
+
+      const result = await respondToFileComment(
+        { ...request, body: 'Done.', resolve: false },
+        runtime,
+      );
+
+      expect(instruction).toHaveBeenCalledTimes(1);
+      expect(result).toMatchObject({
+        ok: true,
+        resolved: false,
+        document: { filePath: outside() },
+      });
+      expect(
+        result.document?.annotations.map(({ id, filePath }) => [id, filePath]),
+      ).toContainEqual(['note-other', other]);
+      expect(published).toHaveBeenCalledTimes(1);
+      const [channel, event] = published.mock.calls[0] ?? [];
+      expect(channel).toBe(IPC_CHANNELS.fileAnnotationsUpdated);
+      expect(event).toMatchObject({ document: { filePath: outside() } });
+      const after = JSON.parse(readFileSync(statePath, 'utf8')) as {
+        files: Array<{ commentThreads: Array<{ comments: unknown[] }> }>;
+      };
+      expect(after.files[0]?.commentThreads[0]?.comments).toHaveLength(2);
+    });
+
+    // R6: a save, append or dismiss the daemon saved, on a project file whose
+    // document also holds an out-of-folder note and thread main never projected.
+    it.each(['save', 'append', 'dismiss'] as const)(
+      "reports a window's %s the daemon saved as saved and publishes it once, when its document holds host handles main never issued",
+      async (op) => {
+        setDaemonOwned('file_annotations');
+        // Its own worktree, so main's briefly cached file roots are this test's.
+        const opScope = { ...scope, worktreeId: `r6-${op}` };
+        const statePath = getFileAnnotationsStateFilePath(
+          opScope.projectId,
+          opScope.worktreeId,
+        );
+        const file = join(root, 'checkout', 'src', 'a.ts');
+        const other = join(root, 'elsewhere', `never-projected-${op}.md`);
+        mkdirSync(dirname(statePath), { recursive: true });
+        writeFileSync(
+          statePath,
+          JSON.stringify({
+            version: 1,
+            files: [
+              {
+                filePath: file,
+                revision: 1,
+                annotations: [
+                  { ...annotation, filePath: file },
+                  { ...annotation, id: 'note-other', filePath: other },
+                ],
+                commentThreads: [
+                  {
+                    ...thread,
+                    id: 'thread-other',
+                    anchor: { ...thread.anchor, filePath: other },
+                  },
+                ],
+              },
+            ],
+          }),
+        );
+        const instruction = await isolatedDaemon(statePath);
+        const published = jest
+          .spyOn(windowSend, 'sendToAllWindows')
+          .mockImplementation(() => undefined);
+
+        const result =
+          op === 'save'
+            ? await saveFileAnnotationsForIpc(runtime, WINDOW, {
+                ...opScope,
+                document: {
+                  filePath: file,
+                  annotations: [{ ...annotation, filePath: file }],
+                  commentThreads: [],
+                },
+                baseCommentThreadIds: [],
+                expectedRevision: 1,
+              })
+            : op === 'append'
+              ? await appendFileAnnotationsForIpc(runtime, WINDOW, {
+                  ...opScope,
+                  filePath: file,
+                  annotations: [
+                    { ...annotation, id: 'note-2', filePath: file },
+                  ],
+                  commentThreads: [],
+                })
+              : await dismissFileAnnotationForIpc(runtime, WINDOW, {
+                  ...opScope,
+                  filePath: file,
+                  annotationId: annotation.id,
+                });
+
+        expect(instruction).toHaveBeenCalledTimes(1);
+        expect(result).toMatchObject({ filePath: file, revision: 2 });
+        expect(
+          result.commentThreads.map(({ id, anchor }) => [id, anchor.filePath]),
+        ).toContainEqual(['thread-other', other]);
+        expect(published).toHaveBeenCalledTimes(1);
+        const [channel, event] = published.mock.calls[0] ?? [];
+        expect(channel).toBe(IPC_CHANNELS.fileAnnotationsUpdated);
+        expect(event).toMatchObject({ document: { filePath: file } });
+        const after = JSON.parse(readFileSync(statePath, 'utf8')) as {
+          files: Array<{
+            revision: number;
+            annotations: Array<{ id: string }>;
+          }>;
+        };
+        expect(after.files).toHaveLength(1);
+        expect(after.files[0]?.revision).toBe(2);
+        expect(after.files[0]?.annotations.map(({ id }) => id)).toEqual(
+          // A save merges annotations by ID, so the stored note stays.
+          op === 'save'
+            ? [annotation.id, 'note-other']
+            : op === 'append'
+              ? [annotation.id, 'note-other', 'note-2']
+              : ['note-other'],
+        );
+      },
+    );
+
+    // R6: an append the daemon committed but whose answer was lost is
+    // outcome-unknown, and the engine skips an entry whose ID is stored, so
+    // the caller's retry of the same append stores it once.
+    it('stores an append once when the session closes after the daemon committed it and the caller retries it', async () => {
+      setDaemonOwned('file_annotations');
+      // Its own worktree, so main's briefly cached file roots are this test's.
+      const retryScope = { ...scope, worktreeId: 'append-retry' };
+      const statePath = getFileAnnotationsStateFilePath(
+        retryScope.projectId,
+        retryScope.worktreeId,
+      );
+      const file = join(root, 'checkout', 'src', 'a.ts');
+      mkdirSync(dirname(statePath), { recursive: true });
+      writeFileSync(
+        statePath,
+        JSON.stringify({
+          version: 1,
+          files: [
+            {
+              filePath: file,
+              revision: 1,
+              annotations: [{ ...annotation, filePath: file }],
+              commentThreads: [],
+            },
+          ],
+        }),
+      );
+      const closed = new AbortController();
+      const instruction = await isolatedDaemon(statePath, closed.signal);
+      const commit = instruction.getMockImplementation();
+      instruction.mockImplementationOnce(
+        async (name: string, params: never) => {
+          await commit?.(name, params);
+          closed.abort();
+          throw new Error('The connection closed.');
+        },
+      );
+      const append = {
+        scope: retryScope,
+        file: { kind: 'root', rootId: 'root', path: 'src/a.ts' } as const,
+        annotations: [{ ...annotation, id: 'note-2' }],
+        commentThreads: [],
+      };
+      const metadata: { caller: CanopyCallerDescriptor } = {
+        caller: { ...WINDOW, grants: ['core.annotation.write'] },
+      };
+
+      await expect(
+        runtime.instruction(
+          'core.annotation.document.append',
+          append,
+          metadata,
+        ),
+      ).rejects.toMatchObject({
+        payload: { details: { reason: 'OUTCOME_UNKNOWN' } },
+      });
+      await expect(
+        runtime.instruction(
+          'core.annotation.document.append',
+          append,
+          metadata,
+        ),
+      ).resolves.toMatchObject({ document: { file: append.file } });
+
+      expect(instruction).toHaveBeenCalledTimes(2);
+      const after = JSON.parse(readFileSync(statePath, 'utf8')) as {
+        files: Array<{ annotations: Array<{ id: string }> }>;
+      };
+      expect(after.files[0]?.annotations.map(({ id }) => id)).toEqual([
+        annotation.id,
+        'note-2',
+      ]);
+    });
+
+    // R5: main's own reads refuse a linked state file, as the daemon's do.
+    it("refuses an agent's in-process thread read through a linked state file once the daemon owns the store", async () => {
+      await seed();
+      setDaemonOwned('file_annotations');
+      const statePath = getFileAnnotationsStateFilePath(
+        scope.projectId,
+        scope.worktreeId,
+      );
+      const moved = join(root, 'elsewhere', 'linked-state.json');
+      mkdirSync(dirname(moved), { recursive: true });
+      renameSync(statePath, moved);
+      symlinkSync(moved, statePath);
+
+      await expect(
+        readFileCommentThreads({ ...scope, threadId: thread.id }, runtime),
+      ).rejects.toThrow(
+        "These file comments can't be used through a linked folder.",
+      );
+    });
+
+    // The CAN-9976 limit, pinned: the renderer reads a refusal's retry advice
+    // from the preload's cache, keyed by the error's display text. Two
+    // failures with one text but different advice make the entry
+    // unattributable, so the lookup misses and the edit is kept, as before
+    // CAN-9927: never dropped.
+    it('keeps the edit and shows no refusal when two refusals share their text but not their retry advice', async () => {
+      const stored = await seed();
+      const failures = [
+        new CanopyOperationError({
+          kind: 'conflict',
+          code: 'core.annotation.revisionConflict',
+          message: 'CAN-9927 collision probe.',
+          details: { reason: 'REVISION_CONFLICT', currentRevision: 0 },
+          retry: {
+            kind: 'after_refresh',
+            resource: 'core.annotation.document',
+          },
+        }),
+        new CanopyOperationError({
+          kind: 'failed_precondition',
+          code: 'core.annotation.damagedState',
+          message: 'CAN-9927 collision probe.',
+          details: { reason: 'DAMAGED_STATE' },
+          retry: { kind: 'never' },
+        }),
+      ];
+      let next = 0;
+      const { session, shown, refused, saves } = viewer(stored, () =>
+        Promise.reject(failures[Math.min(next++, 1)]),
+      );
+      session.pending.push(reply);
+      // The first answer advises a refresh, the second never to retry.
+      await flush(session);
+      await flush(session);
+
+      expect(saves).toHaveBeenCalledTimes(2);
+      expect(refused).toEqual([]);
+      expect(session.pending).toHaveLength(1);
+      expect(replyIdsIn(shown.at(-1))).toContain('comment-2');
+    });
+
+    // Main's other refusal, raised when its daemon's data folder isn't the
+    // app's (daemonOwnedRefusal), names no file, so it never gets the
+    // outside-the-project copy: the edit is still dropped, with the generic one.
+    it("drops an edit main refuses because the daemon's data folder isn't the app's, without the outside-the-project copy", async () => {
+      const stored = await seed();
+      const { session, refused } = viewer(stored, () =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'failed_precondition',
+            code: 'core.annotation.daemonOwned',
+            message: 'Only the desktop app can change annotations.',
+            details: { reason: 'DAEMON_OWNED' },
+            retry: { kind: 'never' },
+          }),
+        ),
+      );
+      session.pending.push(reply);
+      await flush(session);
+
+      expect(session.pending).toEqual([]);
+      // The catalog's fallback for a code it doesn't present, not the
+      // outside-the-project copy.
+      expect(refused).toEqual([
+        expect.objectContaining({ code: 'app.unexpected' }),
+      ]);
+    });
+
+    it('still replays a reply on the latest comments when another write landed first, showing no refusal', async () => {
+      const stored = await seed();
+      const { session, refused, saves } = viewer(stored);
+      // Another window's thread moves the revision on.
+      await saveFileAnnotationsForIpc(runtime, WINDOW, {
+        ...scope,
+        document: {
+          ...stored,
+          commentThreads: [
+            ...stored.commentThreads,
+            {
+              ...thread,
+              id: 'thread-2',
+              anchor: { ...thread.anchor, filePath: outside() },
+            },
+          ],
+        },
+        baseCommentThreadIds: stored.commentThreads.map((entry) => entry.id),
+        expectedRevision: stored.revision ?? 0,
+      });
+      session.pending.push(reply);
+      await flush(session);
+
+      expect(refused).toEqual([]);
+      expect(saves).toHaveBeenCalledTimes(2);
+      expect(session.pending).toEqual([]);
+      const latest = await getFileAnnotationsForIpc(runtime, WINDOW, {
+        ...scope,
+        filePath: outside(),
+      });
+      // The other window's thread kept, and the reply replayed on top.
+      expect(
+        latest.commentThreads.map((entry) => [
+          entry.id,
+          entry.comments.map((comment) => comment.id),
+        ]),
+      ).toEqual([
+        ['thread-1', ['comment-1', 'comment-2']],
+        ['thread-2', ['comment-1']],
+      ]);
+    });
+  });
 });
 
 describe('annotation writes follow the file_annotations row (CAN-4735 7b-1)', () => {
   // A platform where the daemon writes annotations, whatever the CI host.
   beforeEach(() => {
     mockPlatform = 'darwin';
+    // Each row starts from the row before the turn-on and hands it on itself.
+    setLegacyOwned('file_annotations');
+    // A saved project's scope, which the daemon serves.
+    registerWorkspaceTypes(new Map([['golden-project', 'single-repo']]));
   });
   const SCOPE = { projectId: 'golden-project', worktreeId: 'golden-worktree' };
   const FILE = {
@@ -1244,6 +2376,359 @@ describe('annotation writes follow the file_annotations row (CAN-4735 7b-1)', ()
     expect(instruction).not.toHaveBeenCalled();
   });
 
+  // Writes follow reads: a Bot's or an app-managed chat's scope stays with
+  // main, which is still its writer.
+  it.each([
+    APP_ADVISOR_PROJECT_ID,
+    CODE_REVIEW_CHAT_PROJECT_ID,
+    PLAN_EXPLORE_CHAT_PROJECT_ID,
+    PIPELINE_EDITOR_PROJECT_ID,
+  ])(
+    "writes %s's annotations in process, never reading the workspace index or opening a daemon session, where the row names the daemon",
+    async (projectId) => {
+      setDaemonOwned('file_annotations');
+      // Unreadable, so a read would send the scope to the daemon.
+      linkedIndexOnDisk();
+      const readIndex = jest.spyOn(daemonWriterRow, 'readIndexedProjects');
+      const instruction = daemonSession();
+      const inProcess = jest.fn(() => Promise.resolve(SAVED));
+      const save = { ...SAVE, scope: { ...SCOPE, projectId } };
+      await expect(
+        withSave(inProcess).instructions['core.annotation.document.save'](
+          save,
+          context(WINDOW_CALLER),
+        ),
+      ).resolves.toEqual(SAVED);
+      expect(inProcess).toHaveBeenCalledWith(save, context(WINDOW_CALLER));
+      expect(readIndex).not.toHaveBeenCalled();
+      expect(mockDaemon?.get).not.toHaveBeenCalled();
+      expect(instruction).not.toHaveBeenCalled();
+    },
+  );
+
+  // Main's list may predate a project another client saved: the index on
+  // disk decides, and one it can't read sends the scope to the daemon.
+  it.each([
+    ['lists it', (): void => indexOnDisk(['project-late'])],
+    ...linkedIndexCase(),
+    ["has a row for it main can't read", (): void => partialIndexOnDisk()],
+  ])(
+    "sends a window's save to the daemon, never in process, for a project main's list doesn't have yet when the workspace index %s",
+    async (_state, index) => {
+      registerWorkspaceTypes(new Map());
+      index();
+      setDaemonOwned('file_annotations');
+      const instruction = daemonSession();
+      const inProcess = jest.fn(() => Promise.resolve(SAVED));
+      const save = {
+        ...SAVE,
+        scope: { ...SCOPE, projectId: 'project-late' },
+        document: {
+          ...SAVE.document,
+          file: { ...FILE, rootId: 'project-late' },
+        },
+      };
+      await expect(
+        withSave(inProcess).instructions['core.annotation.document.save'](
+          save,
+          context(WINDOW_CALLER),
+        ),
+      ).resolves.toEqual(SAVED);
+      expect(instruction).toHaveBeenCalledTimes(1);
+      expect(instruction).toHaveBeenCalledWith(
+        'core.annotation.document.save',
+        save,
+      );
+      expect(inProcess).not.toHaveBeenCalled();
+    },
+  );
+
+  // A row main can't read keeps a write from main only where the daemon's
+  // scope reader might take it for the project: one with its id or with none.
+  it("writes in process, never opening a daemon session, for a project the workspace index doesn't list when its only row main can't read is another project's, where the row names the daemon", async () => {
+    registerWorkspaceTypes(new Map());
+    json(join(getDataDir(), 'workspaces', 'index.json'), {
+      version: 1,
+      workspaces: [{ id: 'project-other', name: 'other', type: 'single-repo' }],
+    });
+    setDaemonOwned('file_annotations');
+    const instruction = daemonSession();
+    const inProcess = jest.fn(() => Promise.resolve(SAVED));
+    const save = {
+      ...SAVE,
+      scope: { ...SCOPE, projectId: 'project-late' },
+      document: {
+        ...SAVE.document,
+        file: { ...FILE, rootId: 'project-late' },
+      },
+    };
+    await expect(
+      withSave(inProcess).instructions['core.annotation.document.save'](
+        save,
+        context(WINDOW_CALLER),
+      ),
+    ).resolves.toEqual(SAVED);
+    expect(inProcess).toHaveBeenCalledWith(save, context(WINDOW_CALLER));
+    expect(mockDaemon?.get).not.toHaveBeenCalled();
+    expect(instruction).not.toHaveBeenCalled();
+  });
+
+  /** A window's read of `project-late`'s document, as main's dispatcher routes it. */
+  async function readLate(): Promise<{
+    answer: unknown;
+    inProcess: jest.Mock;
+  }> {
+    const scope = { ...SCOPE, projectId: 'project-late' };
+    const read = { scope, file: { ...FILE, rootId: 'project-late' } };
+    const inProcess = jest.fn(() => Promise.resolve(SAVED));
+    const routed = withDaemonAnnotationReads(
+      {
+        queries: { 'core.annotation.document.get': inProcess },
+        instructions: {},
+      } as unknown as CoreAnnotationAdapter,
+      roots,
+    );
+    const answer = await settle(
+      routed.queries['core.annotation.document.get'](
+        read,
+        context(WINDOW_CALLER),
+      ),
+    );
+    return { answer, inProcess };
+  }
+
+  // Until the rows name the daemon, main owns every store: a read of a
+  // project main's list doesn't have yet stays here, whatever the index says.
+  it("reads a project main's list doesn't have yet in process, never opening a daemon session, while the row names Electron main, even when the workspace index lists it", async () => {
+    registerWorkspaceTypes(new Map());
+    indexOnDisk(['project-late']);
+    daemonSession();
+    const { answer, inProcess } = await readLate();
+    // The daemon path opens a session first; a read must never get that far.
+    expect(mockDaemon?.get).not.toHaveBeenCalled();
+    expect(answer).toEqual({ answered: SAVED });
+    expect(inProcess).toHaveBeenCalledTimes(1);
+  });
+
+  // Where the rows name the daemon, an index main can't read, or one the
+  // daemon's scope reader refuses the project from, still keeps the read in
+  // process; only writes fail closed to the daemon. Each index lists the
+  // project, so a reader that followed the link or took every listed row
+  // would send the read to the daemon, which refuses it.
+  it.each([
+    ...linkedIndexCase(['project-late']),
+    [
+      'lists it beside a row with no id',
+      (): void =>
+        lateIndexBeside({
+          name: 'nameless',
+          type: 'single-repo',
+          color: '#fff',
+        }),
+    ],
+    [
+      "lists it beside a row for it main can't read",
+      (): void => lateIndexBeside({ id: 'project-late', name: 'late' }),
+    ],
+    [
+      'lists it twice',
+      (): void => indexOnDisk(['project-late', 'project-late']),
+    ],
+  ])(
+    "reads a project main's list doesn't have yet in process, never opening a daemon session, when the workspace index %s, where the row names the daemon",
+    async (_state, index) => {
+      setDaemonOwned('file_annotations');
+      registerWorkspaceTypes(new Map());
+      index();
+      daemonSession();
+      const { answer, inProcess } = await readLate();
+      expect(mockDaemon?.get).not.toHaveBeenCalled();
+      expect(answer).toEqual({ answered: SAVED });
+      expect(inProcess).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  // Only main resolves a host file handle, and the daemon owns the scope's
+  // state file: refused before anything is sent, never not_found.
+  it('refuses a save naming a host file handle in a scope the daemon serves, sending nothing', async () => {
+    setDaemonOwned('file_annotations');
+    const instruction = daemonSession();
+    const inProcess = jest.fn(() => Promise.resolve(SAVED));
+    const save = {
+      ...SAVE,
+      document: {
+        ...SAVE.document,
+        file: { kind: 'host', handle: `h-${'0'.repeat(32)}` } as const,
+      },
+    };
+    await expect(
+      withSave(inProcess).instructions['core.annotation.document.save'](
+        save,
+        context(WINDOW_CALLER),
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        code: 'core.annotation.hostFile',
+        details: { reason: 'HOST_FILE' },
+        retry: { kind: 'never' },
+      },
+    });
+    expect(mockDaemon?.get).not.toHaveBeenCalled();
+    expect(instruction).not.toHaveBeenCalled();
+    expect(inProcess).not.toHaveBeenCalled();
+  });
+
+  // Known limit: a data root the daemon spells differently (reached through
+  // an alias) refuses writes, logging the cause once with no path, and
+  // reads stay in process.
+  it("refuses a saved project's writes and keeps its reads in process when the daemon spells the data root differently, logging the cause once", async () => {
+    setDaemonOwned('file_annotations');
+    const instruction = daemonSession();
+    const spelled = join('/private', getDataDir());
+    if (mockDaemon !== undefined)
+      mockDaemon.filesContext = (): Promise<{
+        authorityId: string;
+        canonicalDataRoot: string;
+      }> =>
+        Promise.resolve({ authorityId: 'local', canonicalDataRoot: spelled });
+    const warn = jest.spyOn(mainProcessLogging, 'logMainProcessWarn');
+    const inProcess = jest.fn(() => Promise.resolve(SAVED));
+    for (let attempt = 0; attempt < 2; attempt += 1)
+      await expect(
+        withSave(inProcess).instructions['core.annotation.document.save'](
+          SAVE,
+          context(WINDOW_CALLER),
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'failed_precondition',
+          code: 'core.annotation.daemonOwned',
+          retry: { kind: 'never' },
+        },
+      });
+    expect(warn.mock.calls).toEqual([
+      ['Annotation writes refused: data root reached through an alias'],
+    ]);
+    expect(instruction).not.toHaveBeenCalled();
+    expect(inProcess).not.toHaveBeenCalled();
+    const read = jest.fn(() => Promise.resolve(SAVED));
+    const routed = withDaemonAnnotationReads(
+      {
+        queries: { 'core.annotation.document.get': read },
+        instructions: {},
+      } as unknown as CoreAnnotationAdapter,
+      roots,
+    );
+    await expect(
+      routed.queries['core.annotation.document.get'](
+        { scope: SCOPE, file: FILE },
+        context(WINDOW_CALLER),
+      ),
+    ).resolves.toEqual(SAVED);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  const HOST_REF = { kind: 'host', handle: `h-${'0'.repeat(32)}` } as const;
+  const noteAt = (filePath: AnnotationEntityPath): FileAnnotation => ({
+    id: 'note-1',
+    repoId: 'golden-project',
+    side: 'new',
+    lineStart: 1,
+    lineEnd: 1,
+    kind: 'context',
+    title: 'Note',
+    body: '',
+    filePath,
+  });
+  const threadAt = (
+    filePath: AnnotationEntityPath,
+  ): AnnotationCommentThread => ({
+    id: 'thread-1',
+    status: 'open',
+    createdAt: '2026-12-10T00:00:00.000Z',
+    anchorState: 'matched',
+    comments: [],
+    anchor: { source: 'code', quote: '', filePath },
+  });
+
+  it.each([
+    [
+      "an annotation's file path",
+      { annotations: [noteAt(HOST_REF)], commentThreads: [] },
+    ],
+    [
+      "a thread anchor's file path",
+      { annotations: [], commentThreads: [threadAt(HOST_REF)] },
+    ],
+  ])(
+    'refuses a save naming a host file handle in %s, in a scope the daemon serves, sending nothing',
+    async (_where, entities) => {
+      setDaemonOwned('file_annotations');
+      const instruction = daemonSession();
+      const inProcess = jest.fn(() => Promise.resolve(SAVED));
+      await expect(
+        withSave(inProcess).instructions['core.annotation.document.save'](
+          { ...SAVE, document: { ...SAVE.document, ...entities } },
+          context(WINDOW_CALLER),
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'failed_precondition',
+          code: 'core.annotation.hostFile',
+          details: { reason: 'HOST_FILE' },
+          retry: { kind: 'never' },
+        },
+      });
+      expect(instruction).not.toHaveBeenCalled();
+      expect(inProcess).not.toHaveBeenCalled();
+    },
+  );
+
+  // Only the refs the daemon resolves name a host file: an annotation's own
+  // fields, kept verbatim, never do, whatever they hold.
+  it("sends a save to the daemon when an annotation's other fields hold a host-like pair and every file ref is in the project", async () => {
+    setDaemonOwned('file_annotations');
+    const instruction = daemonSession();
+    const inProcess = jest.fn(() => Promise.resolve(SAVED));
+    const save = {
+      ...SAVE,
+      document: {
+        ...SAVE.document,
+        annotations: [{ ...noteAt('a.ts'), meta: HOST_REF }],
+      },
+    };
+    await expect(
+      withSave(inProcess).instructions['core.annotation.document.save'](
+        save,
+        context(WINDOW_CALLER),
+      ),
+    ).resolves.toEqual(SAVED);
+    expect(instruction).toHaveBeenCalledWith(
+      'core.annotation.document.save',
+      save,
+    );
+    expect(inProcess).not.toHaveBeenCalled();
+  });
+
+  // The turn-on: the compiled rows themselves name the daemon outside Windows.
+  it("sends the renderer window's save to the daemon under the compiled rows, writing nothing in process", async () => {
+    mockOwnership = undefined;
+    const instruction = daemonSession();
+    const inProcess = jest.fn(() => Promise.resolve(SAVED));
+    await expect(
+      withSave(inProcess).instructions['core.annotation.document.save'](
+        SAVE,
+        context(WINDOW_CALLER),
+      ),
+    ).resolves.toEqual(SAVED);
+    expect(instruction).toHaveBeenCalledWith(
+      'core.annotation.document.save',
+      SAVE,
+    );
+    expect(inProcess).not.toHaveBeenCalled();
+  });
+
   // Gate item 3: on Windows the window's write stays in process.
   it('writes in process on Windows, never opening a daemon session, even where the row names the daemon', async () => {
     setDaemonOwned('file_annotations');
@@ -1293,17 +2778,149 @@ describe('annotation writes follow the file_annotations row (CAN-4735 7b-1)', ()
     },
   );
 
+  const REMOTE_CALLER = remoteBridgeCaller(
+    { controllerDeviceId: 'phone-1', bridgeId: 7 },
+    ['core.annotation.write'],
+  );
+
+  /** Main's dispatcher over the real annotation adapter, as every caller reaches it. */
+  function annotationDispatcher(): CanopyDispatcher<
+    typeof ANNOTATION_QUERY_DEFINITIONS,
+    typeof ANNOTATION_INSTRUCTION_DEFINITIONS,
+    Record<never, never>
+  > {
+    const adapter = createCoreAnnotationAdapter({
+      publish: jest.fn(() => Promise.resolve()),
+    });
+    return createCanopyDispatcher({
+      profile: 'core',
+      definitions: {
+        queries: ANNOTATION_QUERY_DEFINITIONS,
+        instructions: ANNOTATION_INSTRUCTION_DEFINITIONS,
+        streams: {},
+      },
+      handlers: {
+        queries: adapter.queries,
+        instructions: adapter.instructions,
+        streams: {},
+      },
+    });
+  }
+
   it.each([
     ['an agent action', AGENT_CALLER],
+    ["a remote device's bridge", REMOTE_CALLER],
+  ])(
+    "sends the save of %s through main's dispatcher to the daemon on main's writer session where the row names it, writing nothing in process",
+    async (_label, caller) => {
+      setDaemonOwned('file_annotations');
+      const instruction = daemonSession();
+      await expect(
+        annotationDispatcher().instruction(
+          'core.annotation.document.save',
+          SAVE,
+          { caller },
+        ),
+      ).resolves.toEqual(SAVED);
+      expect(instruction).toHaveBeenCalledTimes(1);
+      expect(instruction).toHaveBeenCalledWith(
+        'core.annotation.document.save',
+        SAVE,
+      );
+      expect(mockDaemon?.get).toHaveBeenCalledWith(
+        expect.objectContaining({
+          clientInstanceId: 'electron-main:annotation-writes',
+          grants: ['core.annotation.write'],
+        }),
+        expect.anything(),
+      );
+      expect(
+        existsSync(
+          getFileAnnotationsStateFilePath(SCOPE.projectId, SCOPE.worktreeId),
+        ),
+      ).toBe(false);
+    },
+  );
+
+  it.each([false, true])(
+    "sends an agent's comment-tool reply (resolve: %s) to the daemon with its scope, writing nothing in process",
+    async (resolve) => {
+      setDaemonOwned('file_annotations');
+      const repo: fileBrowserRoots.FileBrowserRoot = {
+        repoId: 'golden-project',
+        repoName: 'golden-project',
+        absolutePath: '/repo',
+        rootKind: 'git-repo',
+        gitAware: false,
+        excludedDescendantRoots: [],
+      };
+      jest.spyOn(fileBrowserRoots, 'getFileBrowserRoots').mockResolvedValue({
+        roots: [repo],
+        rootMap: new Map([['golden-project', repo]]),
+      });
+      const instruction = daemonSession(
+        jest.fn(() => Promise.resolve({ resolved: resolve, ...SAVED })),
+      );
+      const result = await respondToFileComment(
+        { ...SCOPE, threadId: 'thread-1', body: 'Done.', resolve },
+        annotationDispatcher(),
+      );
+      expect(instruction).toHaveBeenCalledTimes(1);
+      expect(instruction).toHaveBeenCalledWith('core.annotation.thread.reply', {
+        scope: SCOPE,
+        threadId: 'thread-1',
+        body: 'Done.',
+        resolve,
+      });
+      expect(result).toMatchObject({
+        ok: true,
+        resolved: resolve,
+        document: { filePath: '/repo/a.ts', revision: 1 },
+      });
+      expect(
+        existsSync(
+          getFileAnnotationsStateFilePath(SCOPE.projectId, SCOPE.worktreeId),
+        ),
+      ).toBe(false);
+    },
+  );
+
+  it("reports a reply the daemon acknowledged as outcome-unknown, never not found, when main can't read the saved document back", async () => {
+    setDaemonOwned('file_annotations');
+    // A host handle only the daemon resolves, for a thread main has no record of.
+    const instruction = daemonSession(
+      jest.fn(() =>
+        Promise.resolve({
+          resolved: false,
+          document: {
+            ...SAVED.document,
+            file: { kind: 'host', handle: `h-${'0'.repeat(32)}` },
+          },
+        }),
+      ),
+    );
+    await expect(
+      respondToFileComment(
+        { ...SCOPE, threadId: 'thread-1', body: 'Done.', resolve: false },
+        annotationDispatcher(),
+      ),
+    ).resolves.toEqual({
+      ok: false,
+      resolved: false,
+      error:
+        'The reply may already be saved. Reload the thread before trying again.',
+    });
+    expect(instruction).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['an agent action', { ...AGENT_CALLER, grants: [] }],
     [
       "a remote device's bridge",
-      remoteBridgeCaller({ controllerDeviceId: 'phone-1', bridgeId: 7 }, [
-        'core.annotation.write',
-      ]),
+      remoteBridgeCaller({ controllerDeviceId: 'phone-1', bridgeId: 7 }, []),
     ],
-    ['a context without a caller', undefined],
   ])(
-    'refuses the save of %s with core.annotation.daemonOwned where the row names the daemon, before anything is written',
+    'refuses the save of %s without its own write grant, sending nothing',
     async (_label, caller) => {
       setDaemonOwned('file_annotations');
       daemonSession();
@@ -1315,16 +2932,82 @@ describe('annotation writes follow the file_annotations row (CAN-4735 7b-1)', ()
             context(caller),
           ),
         ),
-      ).toMatchObject({
-        payload: {
-          kind: 'failed_precondition',
-          code: 'core.annotation.daemonOwned',
-          details: { reason: 'DAEMON_OWNED' },
-          retry: { kind: 'never' },
-        },
-      });
+      ).toMatchObject({ payload: { kind: 'permission_denied' } });
       expect(inProcess).not.toHaveBeenCalled();
       expect(mockDaemon?.get).not.toHaveBeenCalled();
+    },
+  );
+
+  it('refuses a context without a caller with core.annotation.daemonOwned where the row names the daemon, sending nothing', async () => {
+    setDaemonOwned('file_annotations');
+    daemonSession();
+    const inProcess = jest.fn(() => Promise.resolve(SAVED));
+    expect(
+      await settle(
+        withSave(inProcess).instructions['core.annotation.document.save'](
+          SAVE,
+          context(undefined),
+        ),
+      ),
+    ).toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        code: 'core.annotation.daemonOwned',
+        details: { reason: 'DAEMON_OWNED' },
+        retry: { kind: 'never' },
+      },
+    });
+    expect(inProcess).not.toHaveBeenCalled();
+    expect(mockDaemon?.get).not.toHaveBeenCalled();
+  });
+
+  it("refuses an agent's reply for a code-review chat with no review target, sending nothing", async () => {
+    setDaemonOwned('file_annotations');
+    daemonSession();
+    await expect(
+      respondToFileCommentInSession({
+        projectId: CODE_REVIEW_CHAT_PROJECT_ID,
+        worktreeId: 'no-such-review',
+        threadId: 'thread-1',
+        body: 'Done.',
+        resolve: true,
+      }),
+    ).resolves.toEqual({
+      ok: false,
+      resolved: false,
+      error: 'No code-review target registered.',
+    });
+    expect(mockDaemon?.get).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['an agent action', AGENT_CALLER],
+    ["a remote device's bridge", REMOTE_CALLER],
+  ])(
+    'answers the save of %s unavailable, never writing in process, when no daemon session opens',
+    async (_label, caller) => {
+      setDaemonOwned('file_annotations');
+      const instruction = daemonSession();
+      if (mockDaemon)
+        mockDaemon.get = jest.fn(() =>
+          Promise.reject(new Error('connect ECONNREFUSED')),
+        );
+      const inProcess = jest.fn(() => Promise.resolve(SAVED));
+      expect(
+        await settle(
+          withSave(inProcess).instructions['core.annotation.document.save'](
+            SAVE,
+            context(caller),
+          ),
+        ),
+      ).toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          message: 'The annotation change could not be saved.',
+        },
+      });
+      expect(instruction).not.toHaveBeenCalled();
+      expect(inProcess).not.toHaveBeenCalled();
     },
   );
 
@@ -1378,26 +3061,22 @@ describe('annotation writes follow the file_annotations row (CAN-4735 7b-1)', ()
   it("surfaces a refused write as core.annotation.daemonOwned through main's dispatcher and core-client's decode, never internal", async () => {
     setDaemonOwned('file_annotations');
     daemonSession();
-    const adapter = createCoreAnnotationAdapter({
-      publish: jest.fn(() => Promise.resolve()),
-    });
-    const dispatcher = createCanopyDispatcher({
-      profile: 'core',
-      definitions: {
-        queries: ANNOTATION_QUERY_DEFINITIONS,
-        instructions: ANNOTATION_INSTRUCTION_DEFINITIONS,
-        streams: {},
-      },
-      handlers: {
-        queries: adapter.queries,
-        instructions: adapter.instructions,
-        streams: {},
-      },
-    });
+    // A data root the daemon spells differently refuses the agent's save.
+    if (mockDaemon)
+      mockDaemon.filesContext = (): Promise<{
+        authorityId: string;
+        canonicalDataRoot: string;
+      }> =>
+        Promise.resolve({
+          authorityId: 'local',
+          canonicalDataRoot: join('/private', getDataDir()),
+        });
     const error = await settle(
-      dispatcher.instruction('core.annotation.document.save', SAVE, {
-        caller: AGENT_CALLER,
-      }),
+      annotationDispatcher().instruction(
+        'core.annotation.document.save',
+        SAVE,
+        { caller: AGENT_CALLER },
+      ),
     );
     expect(error).toBeInstanceOf(CanopyOperationError);
     if (!(error instanceof CanopyOperationError)) return;

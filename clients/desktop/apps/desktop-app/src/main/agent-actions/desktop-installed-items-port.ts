@@ -3,6 +3,15 @@ import {
   type AgentActionCall,
   type AgentInstalledItemsPort,
 } from '@canopy/agent-actions';
+import type {
+  InstalledItemMutationResult,
+  InstalledItemUninstallTarget,
+  UninstallInstalledItemRequest,
+} from '@canopy/protocol/installed-items';
+import {
+  harnessInstallItemKey,
+  type ItemHarnessCompanion,
+} from '@canopy/protocol/plugins';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import type { CanopyInjectedToolRuntime } from '../canopy-tools/core';
 import {
@@ -64,6 +73,107 @@ async function trustedInstalledItemAdmission(call: InstalledItemCall): Promise<{
   };
   await admission.validateCurrent();
   return { context, admission };
+}
+
+/**
+ * The linked copies a plugin's uninstall removes, for its approval
+ * (CAN-9864). Unknown copies fail the action before any prompt: the approval
+ * could not name what the uninstall removes.
+ */
+async function uninstallLinkedCopies(
+  target: InstalledItemUninstallTarget,
+): Promise<readonly ItemHarnessCompanion[]> {
+  if (target.kind !== 'plugin') return [];
+  const { linkedCopiesForUninstall } =
+    await import('../plugins/harness-install-runtime');
+  const copies = await linkedCopiesForUninstall(target);
+  if (copies === undefined)
+    throw new AgentPortError(
+      'execution_failed',
+      "Couldn't read which copies this uninstall removes, so nothing was removed. Try again.",
+      true,
+    );
+  return copies;
+}
+
+/**
+ * The `companions` an approved uninstall sends, read again right before the
+ * write: only copies the approval named. A copy the approval did not name
+ * refuses the whole uninstall so the agent asks again; copies gone since
+ * are simply not sent. Main still removes only copies the item links
+ * (CAN-9832).
+ */
+async function approvedCompanions(
+  target: InstalledItemUninstallTarget,
+  approved: readonly ItemHarnessCompanion[],
+): Promise<Pick<UninstallInstalledItemRequest, 'companions'>> {
+  if (target.kind !== 'plugin') return {};
+  const named = new Set(
+    approved.map((copy) => harnessInstallItemKey(copy.item)),
+  );
+  const current = await uninstallLinkedCopies(target);
+  if (current.some((copy) => !named.has(harnessInstallItemKey(copy.item))))
+    throw new AgentPortError(
+      'authorization_conflict',
+      'The copies this uninstall removes changed after approval, so nothing was removed. Ask again.',
+      true,
+    );
+  return current.length > 0
+    ? { companions: current.map((copy) => ({ ...copy.item })) }
+    : {};
+}
+
+function assertUninstallNotCancelled(signal: AbortSignal | undefined): void {
+  if (signal?.aborted)
+    throw new AgentPortError(
+      'authorization_conflict',
+      'The uninstall was cancelled, so nothing was removed.',
+    );
+}
+
+/**
+ * The admission an approved uninstall writes under: a cancelled action cannot
+ * enter the mutation slot (CAN-9864). Only the first check, at slot entry and
+ * before any write, reads the signal; later checks run mid-removal, where a
+ * stop must not leave the item half removed.
+ */
+function uninstallAdmission(
+  admission: InstalledItemMutationAdmission,
+  signal: AbortSignal | undefined,
+): InstalledItemMutationAdmission {
+  let started = false;
+  return {
+    requestedScope: admission.requestedScope,
+    async validateCurrent(): Promise<void> {
+      if (!started) assertUninstallNotCancelled(signal);
+      await admission.validateCurrent();
+      started = true;
+    },
+  };
+}
+
+/**
+ * Runs an approved uninstall of the canonical `target`: the copies are read
+ * again and checked against the approval, and the action is refused if it
+ * was cancelled during that read or before the slot admits it.
+ */
+async function uninstallApproved(
+  target: InstalledItemUninstallTarget,
+  approvedCopies: readonly ItemHarnessCompanion[],
+  context: WorkspaceContext,
+  admission: InstalledItemMutationAdmission,
+  signal: AbortSignal | undefined,
+): Promise<InstalledItemMutationResult> {
+  assertUninstallNotCancelled(signal);
+  await admission.validateCurrent();
+  const companions = await approvedCompanions(target, approvedCopies);
+  assertUninstallNotCancelled(signal);
+  const { installedItemService } =
+    await import('../installed-items/installed-item-service');
+  return installedItemService.uninstall(
+    { target, ...companions, context },
+    uninstallAdmission(admission, signal),
+  );
 }
 
 export const desktopInstalledItemsPort: AgentInstalledItemsPort<CanopyInjectedToolRuntime> =
@@ -152,7 +262,7 @@ export const desktopInstalledItemsPort: AgentInstalledItemsPort<CanopyInjectedTo
             'authorization_conflict',
             'Device MCP removal was not approved.',
           );
-        return forceMcpRemovalThroughCore(request);
+        return await forceMcpRemovalThroughCore(request);
       } finally {
         call.signal?.removeEventListener('abort', cancel);
         approval.dispose();
@@ -182,9 +292,26 @@ export const desktopInstalledItemsPort: AgentInstalledItemsPort<CanopyInjectedTo
     },
     async uninstall(request, call) {
       const { context, admission } = await trustedInstalledItemAdmission(call);
+      // One target for the prompt, the copy lookup and the write: a plugin's
+      // marketplace alias resolved as the uninstall itself resolves it.
+      const { canonicalUninstallTarget } =
+        await import('../installed-items/installed-item-service');
+      const target = await canonicalUninstallTarget(request.target).catch(
+        (): never => {
+          throw new AgentPortError(
+            'execution_failed',
+            "Couldn't read which copies this uninstall removes, so nothing was removed. Try again.",
+            true,
+          );
+        },
+      );
+      // The approval names every linked copy the uninstall sends (CAN-9864).
+      const copies = await uninstallLinkedCopies(target);
+      assertUninstallNotCancelled(call.signal);
+      const approvalRequest = { target, copies };
       if (call.host.authorizeInstalledItemUninstall) {
         const allowed = await call.host.authorizeInstalledItemUninstall(
-          request,
+          approvalRequest,
           { toolUseId: call.toolUseId, signal: call.signal },
         );
         if (!allowed || call.signal?.aborted)
@@ -192,12 +319,12 @@ export const desktopInstalledItemsPort: AgentInstalledItemsPort<CanopyInjectedTo
             'authorization_conflict',
             'Uninstall was not approved.',
           );
-        await admission.validateCurrent();
-        const { installedItemService } =
-          await import('../installed-items/installed-item-service');
-        return installedItemService.uninstall(
-          { ...request, context },
+        return uninstallApproved(
+          target,
+          copies,
+          context,
           admission,
+          call.signal,
         );
       }
       const runtime = call.host.worktreeActionRuntime;
@@ -227,35 +354,23 @@ export const desktopInstalledItemsPort: AgentInstalledItemsPort<CanopyInjectedTo
       const cancel = (): void => approval.dispose();
       call.signal?.addEventListener('abort', cancel, { once: true });
       try {
+        const { installedItemUninstallApproval, installedItemUninstallCheck } =
+          await import('../installed-items/installed-item-approval');
         const decision = await approval.check(
-          { kind: 'tool', toolName: 'installed_items.uninstall' },
-          {
-            title: 'Uninstall installed item',
-            description:
-              request.target.kind === 'account-mcp'
-                ? 'Remove this account connection and its login for the account.'
-                : request.target.kind === 'mcp-server'
-                  ? 'Remove this device server, all its configurations and their sign-ins.'
-                  : 'Remove this installed item and its saved selections.',
-            details: {
-              kind: 'tool',
-              toolName: 'installed_items.uninstall',
-              inputSummary: JSON.stringify(request.target),
-            },
-            toolUseId: call.toolUseId,
-          },
+          installedItemUninstallCheck(approvalRequest),
+          installedItemUninstallApproval(approvalRequest, call.toolUseId),
         );
         if (decision.decision !== 'allow' || call.signal?.aborted)
           throw new AgentPortError(
             'authorization_conflict',
             'Uninstall was not approved.',
           );
-        await admission.validateCurrent();
-        const { installedItemService } =
-          await import('../installed-items/installed-item-service');
-        return installedItemService.uninstall(
-          { ...request, context },
+        return await uninstallApproved(
+          target,
+          copies,
+          context,
           admission,
+          call.signal,
         );
       } finally {
         call.signal?.removeEventListener('abort', cancel);

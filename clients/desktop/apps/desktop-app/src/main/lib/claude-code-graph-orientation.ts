@@ -21,7 +21,7 @@ import {
   type CanopyInjectedToolKey,
 } from '@canopy/execution-engine/lib/canopy-injected-tools';
 import { getWorktreeCodeGraphDbPath } from '@canopy/desktop-shared/node/code-graph/worktree-paths';
-import { readWorktreeCodeGraph } from '../code-graph/graph-reads';
+import { readAgentWorktreeCodeGraph } from '../code-graph/graph-reads';
 import { resolveWorktreeCwd } from './resolve-worktree';
 import { resolveWorktreeCodeGraphRepositories } from './worktree-repo-entries';
 
@@ -297,7 +297,7 @@ async function readBuildStamp(
   worktreeId: string,
 ): Promise<string | null> {
   try {
-    const { result } = await readWorktreeCodeGraph(
+    const { result } = await readAgentWorktreeCodeGraph(
       { projectId, worktreeId },
       'fingerprint-metadata',
       { kind: 'build-stamp' },

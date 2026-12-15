@@ -13,14 +13,9 @@ import {
   type FilesystemWatchUnavailablePolicy,
   type WorkerFilesystemWatchHandler,
 } from '@canopy/core-runtime/node';
-import {
-  CanopyOperationError,
-  type CanopyHandlerContext,
-} from '@canopy/core-runtime';
-import {
-  SHARED_CONTAINER_VIEWER_PROJECT_ID,
-  WORKSPACE_ROOT_REPO_ID,
-} from '@canopy/desktop-shared/types';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { type CanopyHandlerContext } from '@canopy/core-runtime';
+import { WORKSPACE_ROOT_REPO_ID } from '@canopy/desktop-shared/types';
 import {
   getFileBrowserRoots,
   getFileBrowserSupplementalWatchPaths,
@@ -179,10 +174,6 @@ export function createWorkerFilesystemWatchPort(
     const { projectId, worktreeId } = requireDesktopScope(request.scope);
     validateId(projectId, 'projectId');
     validateId(worktreeId, 'worktreeId');
-    // Replica promotion already emits shared-containers:replica-changed.
-    // Native watchers would pin an obsolete sealed revision while it is pruned.
-    if (projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID)
-      return { kind: 'inert' };
     const { roots } = await readRoots(projectId, worktreeId);
     const supplemental = services.getSupplementalWatchPaths(
       projectId,

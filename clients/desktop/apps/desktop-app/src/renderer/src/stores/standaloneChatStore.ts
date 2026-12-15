@@ -510,7 +510,7 @@ interface StandaloneChatState {
   switchChatProject: (
     projectId: string,
     preferredEntryId?: string,
-    options?: { attentionLanding?: boolean },
+    options?: { attentionLanding?: boolean; canReveal?: () => boolean },
   ) => Promise<boolean>;
   createChatProject: (name: string) => Promise<ChatProjectData>;
   /**
@@ -1440,7 +1440,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
     switchChatProject: async (
       projectId: string,
       preferredEntryId?: string,
-      options?: { attentionLanding?: boolean },
+      options?: { attentionLanding?: boolean; canReveal?: () => boolean },
     ): Promise<boolean> => {
       if (get().scopedWorkspaceId !== null) {
         // Scoped renderers own exactly one workspace; switching would tear
@@ -1470,11 +1470,15 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       // not "fix" it by moving the read back down.
       const previousActiveProjectId = get().activeChatProjectId;
       const previousActiveEntries = get().workEntries;
+      const revealDestinationId = coworkDestinationRequestId;
+      const canReveal = options?.canReveal;
+      const canContinueReveal = (): boolean =>
+        canReveal === undefined ||
+        (coworkDestinationRequestId === revealDestinationId && canReveal());
 
-      // Main can create a Cowork workspace without the renderer's knowledge — a
-      // shared-container fork (`forkSharedCoworkContainer`) calls
-      // `createCoworkWorkspace` directly, unlike `createChatProject`, which
-      // appends to `chatProjects` optimistically. A stale list is not proof a
+      // Main can create a Cowork workspace without the renderer's knowledge,
+      // unlike `createChatProject`, which appends to `chatProjects`
+      // optimistically. A stale list is not proof a
       // workspace is absent, so list once before refusing.
       //
       // Placement is load-bearing: this must stay above the request-id bump
@@ -1521,6 +1525,12 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
           return false;
         }
       }
+      if (!canContinueReveal()) return false;
+      const activeEntryId = get().activeWorkEntryId;
+      const selected =
+        canReveal === undefined
+          ? null
+          : useChatStore.getState().selectedWorktree;
       // `loadChatProjects` keeps an active id it cannot replace with a listed
       // default, so being active is not proof of being listed (CAN-8420): an
       // unlisted id falls through to the not-found refusal below.
@@ -1530,14 +1540,19 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
           isListedChatProject(get().chatProjects, projectId)) &&
         get().initialized &&
         (preferredEntryId === undefined ||
-          get().activeWorkEntryId === preferredEntryId)
+          activeEntryId === preferredEntryId) &&
+        (canReveal === undefined ||
+          (activeEntryId !== null &&
+            selected?.projectId === projectId &&
+            selected.worktreeId === activeEntryId))
       ) {
         return true;
       }
       const requestId = ++switchChatProjectRequestId;
       const stillOwnsSwitch = (): boolean =>
         requestId === switchChatProjectRequestId &&
-        get().activeChatProjectId === projectId;
+        get().activeChatProjectId === projectId &&
+        canContinueReveal();
 
       const project =
         webCoreProject ?? get().chatProjects.find((p) => p.id === projectId);
@@ -1624,6 +1639,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         chatStore.selectWorktree(projectId, entryId);
       }
       await chatStore.loadTabs();
+      if (canReveal !== undefined && !stillOwnsSwitch()) return false;
       await chatStore.syncActiveEmptyTabToDefaults();
       if (!stillOwnsSwitch()) {
         return false;

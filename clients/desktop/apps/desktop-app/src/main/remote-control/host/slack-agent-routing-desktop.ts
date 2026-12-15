@@ -30,7 +30,7 @@ export async function readRoutingBots(): Promise<readonly SlackRoutingBot[]> {
   const { isBotsExperimentEnabled } = await import('../../bots/gate');
   if (!isBotsExperimentEnabled()) return [];
   const { botArchiveLifecycle, getBotRegistryStore } =
-    await import('../../bots/registry-store');
+    await import('../../bots/store-runtime');
   const store = getBotRegistryStore();
   await store.loadForRead();
   // Read the gate again after the load, so Bots turning off meanwhile routes
@@ -51,8 +51,25 @@ export async function readRoutingBots(): Promise<readonly SlackRoutingBot[]> {
     }));
 }
 
+/**
+ * The Orchestrator's stored name (CAN-10062), with Bots on; null with Bots
+ * off, so only "Orchestrator" names it then.
+ */
+async function readOrchestratorName(): Promise<string | null> {
+  const { isBotsExperimentEnabled } = await import('../../bots/gate');
+  if (!isBotsExperimentEnabled()) return null;
+  const { getBotRegistryStore } = await import('../../bots/store-runtime');
+  const store = getBotRegistryStore();
+  await store.loadForRead();
+  return (
+    store.snapshot().find((record) => record.botId === APP_ADVISOR_BOT_ID)
+      ?.name ?? null
+  );
+}
+
 const DESKTOP_ROUTING_DEPS: SlackAgentRoutingDeps = {
   bots: readRoutingBots,
+  orchestratorName: readOrchestratorName,
   threadAgent: readSlackThreadAgent,
   recordThreadAgent: recordSlackThreadAgent,
   markUnrouted: markSlackChatUnrouted,

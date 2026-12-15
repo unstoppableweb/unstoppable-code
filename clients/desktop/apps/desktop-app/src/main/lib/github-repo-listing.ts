@@ -127,6 +127,12 @@ async function fetchUserRepos(): Promise<RepoListItem[]> {
   return results;
 }
 
+/** Drops the stored snapshot only, for heap pressure; a read in flight completes and caches. */
+export function dropGitHubRepoListCache(): void {
+  cachedSnapshot = null;
+  cachedAt = 0;
+}
+
 export function invalidateGitHubRepoListCache(): void {
   cacheGeneration += 1;
   cachedSnapshot = null;

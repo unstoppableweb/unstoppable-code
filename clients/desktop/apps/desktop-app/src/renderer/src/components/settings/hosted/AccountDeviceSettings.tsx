@@ -1,9 +1,9 @@
 import type { JSX, ReactNode } from 'react';
 import type { AccountSettingsPage } from '@canopy/protocol/settings';
 import { usePersonalCatalog } from '@canopy/ui-app/settings/account/personal-catalog-card';
-import { ProviderAuthPanel } from '@/components/auth/ProviderAuthPanel';
 import { CanopyCloudAccountSection } from '../CanopyCloudAccountSection';
-import { LinearKeyRow } from '../LinearKeyRow';
+import { GitHubDeviceSection } from '../GitHubDeviceSection';
+import { GitSettingsSections } from '../GitTab';
 import {
   NotifyAboutSection,
   PromotionalNotificationsSection,
@@ -15,7 +15,7 @@ import {
   DesktopPersonalProjectsSwitch,
   useDeviceRowInHostedPage,
 } from './DesktopAccountDeviceSlots';
-import { useGitHubRowsInHostedPage } from './DesktopIntegrationsDeviceSlots';
+import { useGitHubRowsInHostedPage } from './DesktopGitDeviceSlots';
 import { useNotificationRowsInHostedPage } from './DesktopNotificationsDeviceSlots';
 
 /** Where the hosted account page above the device sections stands. */
@@ -31,7 +31,7 @@ export type HostedAccountPageState =
  * shared frame's `after` region). They hold what is stored on this computer
  * rather than in the account: this computer's cloud sign-in, notification
  * preferences (only while the shared page is not showing them itself),
- * GitHub sign-in, Linear key and personal-catalog choice.
+ * GitHub sign-in and Git settings, and personal-catalog choice.
  *
  * No section is headed "On this computer": that heading said where a
  * setting is stored, not what it does, and signed out it sat over the
@@ -175,45 +175,25 @@ function NotificationsDeviceRegion(): JSX.Element {
 }
 
 /**
- * This computer's Connections rows: the GitHub sign-in, on its own only while
- * the shared page is not showing it in its GitHub card (see
- * `DesktopIntegrationsDeviceSlots`) and the Linear key. Listening for a
- * messaging channel has no switch here: its only control is the channel
- * row's Turn on in Messaging apps (CAN-9004).
- *
- * The turn-off fallback this page once showed when the Slack rows were
- * absent is gone by design (CAN-9002 design review). A person can still stop
- * Slack starting work in each state where the rows are absent:
- * - the web's Slack gate is off, or Slack isn't configured: the mention
- *   resolver refuses every mention (`not_enabled`, `slack_unavailable`);
- * - this computer is signed out: its relay and every hosted session belong
- *   to the signed-in account, so none reaches it;
- * - the page failed to load: turning off Remote access's "Allow your other
- *   devices to control this computer" (`ALLOW_INCOMING_LABEL`) ends every
- *   hosted session on this computer, Slack's included.
+ * This computer's Git rows: GitHub on this computer, here only while the
+ * shared Git page is not showing it above GitHub in the cloud (see
+ * `DesktopGitDeviceSlots`), then this computer's Git settings. They
+ * show in every state, signed out included, since none of them needs the
+ * account. While the page loads, the loading body shows the sign-in in its
+ * place on the page (`AccountRouteLoading`), so it isn't shown here too.
  */
-function IntegrationsPageDeviceSettings(): JSX.Element {
+function GitPageDeviceSettings({
+  hostState,
+}: {
+  readonly hostState: HostedAccountPageState;
+}): JSX.Element {
   const githubInHostedPage = useGitHubRowsInHostedPage();
   return (
-    <DeviceSettingsRegion page="integrations">
-      {githubInHostedPage ? null : (
-        <SettingsSection
-          ariaLabel="GitHub"
-          dataTestId="account-device-card-github"
-        >
-          <SettingsGroup>
-            <ProviderAuthPanel provider="github" layout="card" />
-          </SettingsGroup>
-        </SettingsSection>
+    <DeviceSettingsRegion page="git">
+      {githubInHostedPage || hostState === 'loading' ? null : (
+        <GitHubDeviceSection />
       )}
-      <SettingsSection
-        ariaLabel="Linear"
-        dataTestId="account-device-card-linear"
-      >
-        <SettingsGroup>
-          <LinearKeyRow />
-        </SettingsGroup>
-      </SettingsSection>
+      <GitSettingsSections />
     </DeviceSettingsRegion>
   );
 }
@@ -227,8 +207,8 @@ export interface AccountDeviceSettingsProps {
 
 /**
  * This computer's settings for a hosted account page, or `null` for pages
- * without device content (Digests, Billing, whose device row needs the
- * shared page, and their detail
+ * without device content (Connections, Digests, Billing, whose device row
+ * needs the shared page, and their detail
  * routes, and Labs, Plugins and MCP servers, which desktop shows in its own
  * sections).
  */
@@ -245,8 +225,18 @@ export function AccountDeviceSettings({
       return <ProfilePageDeviceSettings hostState={hostState} />;
     case 'notifications':
       return <NotificationsPageDeviceSettings />;
+    case 'git':
+      return <GitPageDeviceSettings hostState={hostState} />;
     case 'integrations':
-      return <IntegrationsPageDeviceSettings />;
+    // Connections has no rows of this computer's. Listening for a messaging
+    // channel has no switch: its only control is the channel row's Turn on
+    // in Messaging apps (CAN-9004). The turn-off fallback once shown while
+    // the Slack rows were absent is gone by design (CAN-9002 design review):
+    // with the web's Slack gate off or Slack unconfigured the mention
+    // resolver refuses every mention; signed out, no hosted session reaches
+    // this computer; and if the page fails to load, turning off Remote
+    // access's "Allow your other devices to control this computer"
+    // (`ALLOW_INCOMING_LABEL`) ends every hosted session, Slack's included.
     case 'digests':
     case 'model-providers':
     case 'cloud-chats':

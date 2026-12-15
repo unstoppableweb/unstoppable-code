@@ -3,6 +3,8 @@ import { createMarketplaceSourceOperations } from '@canopy/app-core/client';
 export const marketplaceSourceOperations = createMarketplaceSourceOperations();
 
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { resolveIpcOperationFailure } from '@/lib/ipc-operation-failure';
+import { isRemoteWindow } from '@/client/relay-call';
 import type { ItemHarnessInstalls } from '@canopy/protocol/plugins';
 import { CODEX_OFFICIAL_CATALOG_IDS } from '@canopy/ui-shared/lib/unified-plugin-entry';
 import type {
@@ -326,7 +328,9 @@ export function useMarketplaceList({
     [],
   );
 
+  const loadState = useRef<'idle' | 'requested' | 'unavailable'>('idle');
   const load = useCallback(async () => {
+    loadState.current = 'requested';
     const generation = ++requestGenerationRef.current;
     const revision = cacheRevisionRef.current;
     setLoading(true);
@@ -343,6 +347,7 @@ export function useMarketplaceList({
         cacheRevisionRef.current += 1;
         setCache(applyPluginsCacheToMarketplaceCaches(result.data, 'read'));
       } else {
+        loadState.current = 'idle';
         setError(result.error || 'Failed to load marketplaces');
       }
     } catch (err) {
@@ -351,6 +356,12 @@ export function useMarketplaceList({
         revision !== cacheRevisionRef.current
       )
         return;
+      const failure = resolveIpcOperationFailure(err);
+      loadState.current =
+        failure?.status === 'unavailable' &&
+        failure.retry.kind === 'same_request'
+          ? 'unavailable'
+          : 'idle';
       setError(String((err as Error)?.message || err));
     } finally {
       if (generation === requestGenerationRef.current) {
@@ -451,14 +462,24 @@ export function useMarketplaceList({
     };
   }, []);
 
-  // Latch the first enable: a host that toggles `enabled` with its open state
-  // (the composer menu) must not refetch the catalog on every reopen.
-  const loadRequestedRef = useRef(false);
+  // Opening the Add menu retries a failed first read. Keep a successful
+  // catalog (even an empty one) and share a request already in flight.
   useEffect(() => {
-    if (!enabled || loadRequestedRef.current) return;
-    loadRequestedRef.current = true;
-    void load();
-  }, [load, enabled]);
+    if (!enabled || cache !== null) return;
+    if (loadState.current !== 'requested') void load();
+
+    // While still open, allow one retry on local service recovery. Reopening
+    // also works if the status push was missed or IPC lost the retry advice.
+    const service = window.api?.backgroundService;
+    if (!service || isRemoteWindow()) return;
+    let retried = false;
+    return service.onStatusChanged(({ state }) => {
+      if (state !== 'ok' || retried || loadState.current !== 'unavailable')
+        return;
+      retried = true;
+      void load();
+    });
+  }, [cache, enabled, load]);
 
   useEffect(() => {
     if (!enabled) return;

@@ -7,6 +7,7 @@ import {
   type AppAdvisorWindowState,
   type AppAdvisorWindowUiState,
 } from '@canopy/desktop-shared/types';
+import { APP_ADVISOR_SELECTION_COMMAND_TYPES } from '../../app-advisor/latest-window-selection';
 import type { RemoteAppAdvisorWindowHost } from '../../ipc/app-advisor';
 import type {
   AppAdvisorWindowParams,
@@ -55,6 +56,11 @@ const CLOSED_STATE: AppAdvisorWindowState = {
  */
 export class RemoteAppAdvisorSurface implements RemoteAppAdvisorWindowHost {
   private state: AppAdvisorWindowState = CLOSED_STATE;
+  /**
+   * Counts opens and closes: an open that a newer open or a close replaced
+   * while it prepared never asks the controller to show (CAN-9542).
+   */
+  private presentation = 0;
 
   readonly routeKey: string;
 
@@ -70,7 +76,11 @@ export class RemoteAppAdvisorSurface implements RemoteAppAdvisorWindowHost {
   openAppAdvisorWindow = async (
     request?: AppAdvisorWindowOpenRequest,
   ): Promise<AppAdvisorWindowState> => {
-    await this.prepare(request);
+    this.presentation += 1;
+    const presentation = this.presentation;
+    const stillWanted = (): boolean => presentation === this.presentation;
+    await this.prepare(request, stillWanted);
+    if (!stillWanted()) return this.state;
     this.applyState(
       await this.deps.requestWindow({
         action: 'open',
@@ -94,6 +104,7 @@ export class RemoteAppAdvisorSurface implements RemoteAppAdvisorWindowHost {
   };
 
   closeAppAdvisorWindow = async (): Promise<AppAdvisorWindowState> => {
+    this.presentation += 1;
     if (this.getAppAdvisorWindow() === null) return this.state;
     this.applyState(await this.deps.requestWindow({ action: 'close' }));
     return this.state;
@@ -146,12 +157,21 @@ export class RemoteAppAdvisorSurface implements RemoteAppAdvisorWindowHost {
    */
   private async prepare(
     request: AppAdvisorWindowOpenRequest | undefined,
+    stillWanted?: () => boolean,
   ): Promise<void> {
     await this.deps.bridgeFor('app-advisor');
     this.applyState(await this.deps.requestWindow({ action: 'ensure' }));
-    await this.deps.sendRequestCommands(request, (command) =>
-      this.sendCommand(command),
-    );
+    await this.deps.sendRequestCommands(request, (command) => {
+      // A replaced open sends no selection, as on this computer (CAN-9542).
+      if (
+        stillWanted !== undefined &&
+        !stillWanted() &&
+        APP_ADVISOR_SELECTION_COMMAND_TYPES.has(command.type)
+      ) {
+        return;
+      }
+      this.sendCommand(command);
+    });
   }
 
   private sendCommand(command: AppAdvisorWindowCommand): void {

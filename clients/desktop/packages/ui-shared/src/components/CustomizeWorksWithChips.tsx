@@ -9,7 +9,9 @@ import {
 } from '../lib/customize-discovery';
 import {
   customizeEntryHarnessRows,
+  ownHarnessSource,
   type CustomizeHarnessRow,
+  type WorksWithSource,
 } from '../lib/customize-harness-rows';
 import type { UnifiedPluginEntry } from '../lib/unified-plugin-entry';
 import { GitHubIcon } from '../icons/AppIcons';
@@ -269,30 +271,67 @@ export function customizeWorksWithRows(
    * has it).
    */
   notAddedYet = entry.state === 'available',
+  /** A plugin's source: its rows name a marketplace and a support label. */
+  source?: WorksWithSource,
+  onOpenEntryId?: (entryId: string) => void,
 ): PluginWorksWithRow[] {
+  // A harness another copy serves names that copy's marketplace, opening the
+  // copy, and never this listing's support label.
+  const copySource = (
+    entryId: string,
+    name: string,
+  ): Pick<PluginWorksWithRow, 'marketplace'> =>
+    source === undefined
+      ? {}
+      : {
+          marketplace: {
+            name,
+            ...(onOpenEntryId
+              ? { onOpen: (): void => onOpenEntryId(entryId) }
+              : {}),
+          },
+        };
   const rows = customizeEntryHarnessRows(entry, !notAddedYet);
   if (rows !== undefined) {
     // An installed copy in the group (another marketplace's listing) fills
     // the harnesses it serves, once this listing is added: before that its
     // Add installs this listing, not the copy (Sergii's QA B).
-    const installedRows = (notAddedYet ? [] : (entry.marketplaceListings ?? []))
-      .filter(
-        (listing) =>
-          listing.state === 'installed' || listing.state === 'needs-auth',
-      )
-      .flatMap((listing) => listing.harnessRows ?? []);
-    return rows.map((row) => ({
-      id: row.id,
-      name: row.name,
-      installation:
-        row.installation !== 'Installed' &&
-        installedRows.some(
-          (theirs) =>
-            theirs.id === row.id && theirs.installation === 'Installed',
-        )
-          ? 'Installed'
-          : row.installation,
-    }));
+    const installedListings = (
+      notAddedYet ? [] : (entry.marketplaceListings ?? [])
+    ).filter(
+      (listing) =>
+        listing.state === 'installed' || listing.state === 'needs-auth',
+    );
+    return rows.map((row) => {
+      const listing =
+        row.installation === 'Installed'
+          ? undefined
+          : installedListings.find((candidate) =>
+              candidate.harnessRows?.some(
+                (theirs) =>
+                  theirs.id === row.id && theirs.installation === 'Installed',
+              ),
+            );
+      const base = { id: row.id, name: row.name };
+      if (listing !== undefined)
+        return {
+          ...base,
+          installation: 'Installed',
+          ...copySource(
+            listing.id,
+            listing.marketplaceSourceName ??
+              listing.sourceLabel ??
+              listing.name,
+          ),
+        };
+      return {
+        ...base,
+        installation: row.installation,
+        ...(row.copy !== undefined
+          ? copySource(row.copy.entryId, row.copy.marketplace)
+          : ownHarnessSource(row, source)),
+      };
+    });
   }
   const listings = [entry, ...(entry.marketplaceListings ?? [])];
   // Compatibility metadata on any copy is authoritative; only without it
@@ -352,10 +391,20 @@ export function customizeWorksWithRows(
         listing.harnessCompatibility?.harnesses[harness] !== undefined,
     );
   const serverInstalls = mcpServerInstallEvidence(entry, live);
-  return CUSTOMIZE_DISCOVERY_HARNESS_OPTIONS.map(({ value }) => ({
-    id: value,
-    name: CHIP_NAMES[value],
-    installation: !supported.has(value)
+  return CUSTOMIZE_DISCOVERY_HARNESS_OPTIONS.map(({ value }) => {
+    const row = {
+      id: value,
+      name: CHIP_NAMES[value],
+      installation: installationOf(value),
+    };
+    return installedVia.has(value)
+      ? row
+      : { ...row, ...ownHarnessSource(row, source) };
+  });
+  function installationOf(
+    value: CustomizeDiscoveryHarness,
+  ): PluginWorksWithRow['installation'] {
+    return !supported.has(value)
       ? // A harness still being read is not known to be unsupported yet.
         liveHarnesses?.[value] === null
         ? 'Checking…'
@@ -369,8 +418,8 @@ export function customizeWorksWithRows(
           ? serverInstalls(value, installedVia.has(value))
           : installedVia.has(value) || !failedLive.has(value)
             ? 'Installed'
-            : 'Not installed',
-  }));
+            : 'Not installed';
+  }
 }
 
 /**
@@ -437,6 +486,8 @@ export function CustomizeEntryWorksWith({
   checking = false,
   liveHarnesses,
   notAddedYet,
+  source,
+  onOpenEntryId,
 }: {
   readonly entry: Parameters<typeof customizeWorksWithRows>[0];
   /** A preview of the plugin's files is being read: unknown rows say so. */
@@ -445,8 +496,18 @@ export function CustomizeEntryWorksWith({
   readonly liveHarnesses?: CustomizeLiveHarnesses;
   /** The host's answer for an item its state calls added; see `customizeWorksWithRows`. */
   readonly notAddedYet?: boolean;
+  /** A plugin's source (CAN-7546), for the Marketplace column; not for MCP. */
+  readonly source?: WorksWithSource;
+  /** Opens the copy that serves a harness. */
+  readonly onOpenEntryId?: (entryId: string) => void;
 }): JSX.Element | null {
-  const rows = customizeWorksWithRows(entry, liveHarnesses, notAddedYet);
+  const rows = customizeWorksWithRows(
+    entry,
+    liveHarnesses,
+    notAddedYet,
+    source,
+    onOpenEntryId,
+  );
   return (
     <PluginWorksWith
       rows={

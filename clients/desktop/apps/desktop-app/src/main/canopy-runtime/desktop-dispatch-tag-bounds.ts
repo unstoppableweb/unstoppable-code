@@ -1,7 +1,5 @@
-import {
-  dispatchTagPrincipal,
-  WORKER_EXECUTOR_DISPATCH_TAGS_PER_PEER_MAX,
-} from '@canopy/core-runtime';
+import { dispatchTagPrincipal } from '@canopy/core-runtime/runtime/dispatch-tag-scope';
+import { WORKER_EXECUTOR_DISPATCH_TAGS_PER_PEER_MAX } from '@canopy/core-runtime/runtime/worker-executor-receipts';
 
 /**
  * Dispatch tags one renderer principal may record in the in-process worker's

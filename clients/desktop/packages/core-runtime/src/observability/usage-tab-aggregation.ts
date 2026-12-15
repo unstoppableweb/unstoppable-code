@@ -13,6 +13,8 @@ import {
   type UsageTabId,
   type UsageTabSummaryCard,
   type UsageTabSummaryResponse,
+  type UsageTimeseriesBucket,
+  type UsageTimeseriesRequest,
   type UsageWindow,
   type UsageGroupById,
   type UsageMetricId,
@@ -1058,4 +1060,92 @@ export function computeDistributionTimeseries(
       sampleCount: arr.length,
     };
   });
+}
+
+export type AuditTimeBucketGranularity = UsageTimeseriesRequest['bucket'];
+
+export interface AuditTimeBucketRange {
+  startDate: string;
+  endDate: string;
+}
+
+type AuditTimeBucketEntry = Pick<
+  AgentAuditEntry,
+  'provider' | 'startedAt' | 'tokens'
+>;
+
+function createEmptyProviderTotals(): UsageTimeseriesBucket['providers'] {
+  return {
+    claude: { in: 0, out: 0 },
+    codex: { in: 0, out: 0 },
+    ollama: { in: 0, out: 0 },
+    cursor: { in: 0, out: 0 },
+    copilot: { in: 0, out: 0 },
+    antigravity: { in: 0, out: 0 },
+    opencode: { in: 0, out: 0 },
+  };
+}
+
+function parseBucketTimestamp(value: string): number | null {
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) ? timestamp : null;
+}
+
+function cloneTokenBucket(
+  bucket: UsageTimeseriesBucket,
+): UsageTimeseriesBucket {
+  return {
+    bucketStart: bucket.bucketStart,
+    providers: {
+      claude: { ...bucket.providers.claude },
+      codex: { ...bucket.providers.codex },
+      ollama: { ...bucket.providers.ollama },
+      cursor: { ...bucket.providers.cursor },
+      copilot: { ...bucket.providers.copilot },
+      antigravity: { ...bucket.providers.antigravity },
+      opencode: { ...bucket.providers.opencode },
+    },
+  };
+}
+
+export function bucketEntries(
+  entries: readonly AuditTimeBucketEntry[],
+  granularity: AuditTimeBucketGranularity,
+  range: AuditTimeBucketRange,
+): UsageTimeseriesBucket[] {
+  const startTime = parseBucketTimestamp(range.startDate);
+  const endTime = parseBucketTimestamp(range.endDate);
+  if (startTime === null || endTime === null || startTime >= endTime) {
+    return [];
+  }
+
+  const buckets = new Map<string, UsageTimeseriesBucket>();
+
+  for (const entry of entries) {
+    const startedAt = parseBucketTimestamp(entry.startedAt);
+    if (startedAt === null || startedAt < startTime || startedAt >= endTime) {
+      continue;
+    }
+
+    const bucketStart = alignToLocalBucketStart(
+      startedAt,
+      granularity,
+    ).toISOString();
+    let bucket = buckets.get(bucketStart);
+    if (!bucket) {
+      bucket = {
+        bucketStart,
+        providers: createEmptyProviderTotals(),
+      };
+      buckets.set(bucketStart, bucket);
+    }
+
+    const providerTotals = bucket.providers[entry.provider];
+    providerTotals.in += entry.tokens.input;
+    providerTotals.out += entry.tokens.output;
+  }
+
+  return Array.from(buckets.values())
+    .sort((left, right) => left.bucketStart.localeCompare(right.bucketStart))
+    .map((bucket) => cloneTokenBucket(bucket));
 }

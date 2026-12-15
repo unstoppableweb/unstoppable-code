@@ -26,6 +26,10 @@ import {
   routeWorkspaceHooksUpdate,
   type HookSettingsRouteCaller,
 } from './daemon-hook-settings-route';
+import {
+  routeWorkspaceScriptsUpdate,
+  type WorkspaceScriptsRouteCaller,
+} from './daemon-workspace-scripts-route';
 import { isWritableScope, READ_ONLY_SCOPE_ERROR } from './read-only-scope';
 import {
   wireW5Decode,
@@ -106,10 +110,18 @@ function workspaceSettingsCommands(): WorkspaceSettingsCommands {
  * `workspace:save-repo-scripts`, `portal.workspace.scripts.save`) reach it
  * through `core.script.definition.upsert` and `.delete` (CAN-5369). Script
  * execution stays in the scripts service.
+ *
+ * On a selected host the local window's own save runs on the daemon instead
+ * (CAN-9912); every other caller stays here.
  */
 export async function updateWorkspaceScripts(
   request: WorkspaceScriptsUpdateRequest,
+  routeCaller?: WorkspaceScriptsRouteCaller,
 ): Promise<void> {
+  if (routeCaller !== undefined) {
+    const routed = await routeWorkspaceScriptsUpdate(request, routeCaller);
+    if (routed) return;
+  }
   return workspaceSettingsCommands().updateScripts(request);
 }
 

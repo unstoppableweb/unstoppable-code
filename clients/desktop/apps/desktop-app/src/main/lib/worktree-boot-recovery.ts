@@ -4,7 +4,10 @@ import {
   inspectWorktreeCreationRecovery,
   repairOrphanedWorktreeRegistration,
 } from './worktree-create-recovery';
-import { readWorkspaceConfig } from './workspace-persistence';
+import {
+  readWorkspaceConfig,
+  resolveWorkspaceWorktreeDir,
+} from './workspace-persistence';
 import { logMainProcessWarn } from './main-process-logging';
 import {
   reportDestructiveRecovery,
@@ -46,6 +49,10 @@ import {
   detachedWorkCallback,
   settleAll,
 } from '@canopy/desktop-shared/node/lib/detached-work';
+import {
+  isSkillPurgeOnlyCleanupDebt,
+  settleWorkspaceArchiveRecoveryCleanup,
+} from './workspace-deletion';
 
 type PendingReconcileResult = 'kept' | 'removed';
 
@@ -342,10 +349,12 @@ async function reconcileMissingReadyWorktree(
     return false;
   }
 
-  const worktreePath =
-    workspace.type === 'single-repo'
-      ? getWorktreeDir(workspace.id, worktree.uuid)
-      : getWorkspaceWorktreeDir(workspace.id, worktree.uuid);
+  // This archives the worktree when its checkout looks missing, so a project
+  // whose manifest can't name the checkout root is checked under both roots.
+  const worktreePath = await resolveWorkspaceWorktreeDir(
+    workspace.id,
+    worktree.uuid,
+  );
   if (await pathExists(worktreePath)) {
     return false;
   }
@@ -377,8 +386,7 @@ export async function reconcileGitPendingWorktrees(
   // Replay valid terminal intents even if an unrelated journal is unreadable.
   await replayJournaledTerminalRetirements({
     phase: 'skill-purge-debt-repair',
-    loadQualifies: async () =>
-      (await import('./workspace-deletion')).isSkillPurgeOnlyCleanupDebt,
+    loadQualifies: () => Promise.resolve(isSkillPurgeOnlyCleanupDebt),
   });
   const recovery = await reportDestructiveRecovery();
   for (const record of recovery) {
@@ -387,9 +395,7 @@ export async function reconcileGitPendingWorktrees(
       await import('./chat-project-operation-queue')
     )
       .serializeWorkspaceMutation(async () => {
-        await (
-          await import('./workspace-deletion')
-        ).settleWorkspaceArchiveRecoveryCleanup(record);
+        await settleWorkspaceArchiveRecoveryCleanup(record);
       })
       .catch((error: unknown) => {
         // A committed parent keeps cleanup debt; missing Git is never reported as deleted refs.

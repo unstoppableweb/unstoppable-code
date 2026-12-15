@@ -2,6 +2,7 @@ import {
   readAutoArchiveBranches,
   type AutoArchiveBranchPin,
 } from './auto-archive-branches';
+import { automationRunHoldsActivity } from '@canopy/desktop-shared/lib/automation-run-phase';
 import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { lstat } from 'node:fs/promises';
 import { getWorkspaceWorktreeDir } from './paths';
@@ -64,18 +65,18 @@ import {
   listBackgroundWorkTargets,
   subscribeBackgroundWork,
   worktreeBlocksClose,
-} from '../agents/background-work';
+} from '@canopy/core-runtime/node/agent/session';
 import {
   LiveDelegationsError,
   listDelegationActivity,
   parseDelegationSessionKey,
   subscribeDelegationActivity,
   worktreeHasLiveDelegations,
-} from '../agents/delegation/activity';
+} from '@canopy/core-runtime/node/agent/session';
 import {
   getAllActiveSessionInfos,
   subscribeChatSessionActivity,
-} from '../agents/session-manager';
+} from '@canopy/core-runtime/node/agent/session';
 import { getAppAdvisorWatcherService } from '../app-advisor/watchers';
 import {
   projectOwnedChatAutomation,
@@ -1069,7 +1070,7 @@ export async function removeWorkspaceTarget(
           deleteBranch:
             policy.branch.kind === 'keep' ? false : candidate.deleteBranch,
           revalidateAutoArchivePolicy,
-          runAutoArchiveTeardown: async () => {
+          runAutoArchiveTeardown: async (executionId) => {
             // Through core-runtime's teardown port (CAN-4098 L6b-1); with
             // `force`, a failed script becomes a warning and the admitted
             // removal continues without repeating it.
@@ -1081,6 +1082,7 @@ export async function removeWorkspaceTarget(
               multiRepo: candidate.surface === 'multi-repo',
               operation: 'Auto Delete',
               tolerateFailure: policy.teardown === 'force',
+              executionId,
             });
             warnings.push(...teardown.warnings);
           },
@@ -1260,7 +1262,7 @@ export async function workspaceTargetBusyReasons(
   const key = targetKey(candidate.workspaceId, candidate.targetId);
   const running = new Set(
     automations.recentRuns
-      .filter((run) => run.status === 'running')
+      .filter(automationRunHoldsActivity)
       .map((run) => run.activityId),
   );
   const reasons: WorkspaceTargetBusyReason[] = [];

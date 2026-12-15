@@ -186,8 +186,17 @@ export function runW5Maintenance(
   dependencies: W5MaintenanceDependencies,
   signal?: AbortSignal,
 ): Promise<W5MaintenanceResult> {
-  return withW5BackupPlatform(dependencies.backup, () =>
-    runMaintenance(context, request, dependencies, signal),
+  return withW5BackupPlatform(
+    {
+      ...dependencies.backup,
+      // This module issues the capability, so only its held state counts.
+      maintenance: {
+        isHeld: isW5MaintenanceHeld,
+        isHostHeld: isW5MaintenanceHostHeld,
+        withRestoreStorage: withW5MaintenanceRestoreStorage,
+      },
+    },
+    () => runMaintenance(context, request, dependencies, signal),
   );
 }
 

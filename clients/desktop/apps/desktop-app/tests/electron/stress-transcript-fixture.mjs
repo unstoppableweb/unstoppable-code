@@ -162,6 +162,10 @@ export async function seedStressTranscript(userDataDir, config = {}) {
     '../../src/main/lib/chat-storage-v2.ts',
     import.meta.url,
   );
+  const { releaseChatScopeWriterLock } = tsRequire(
+    '../../../../packages/core-runtime/src/node/chat/storage/chat-delta-journal/writer-lock.ts',
+    import.meta.url,
+  );
   const storage = new ChatStorageV2(root, entryId);
   const createdAt = '2026-09-01T12:00:00.000Z';
   const metadata = (id, title) => ({
@@ -176,56 +180,66 @@ export async function seedStressTranscript(userDataDir, config = {}) {
     metadata(leanId, 'Stress lean sibling'),
     metadata(chatId, 'Stress transcript'),
   ];
-  await storage.migrate(async () => ({
-    revision: 1,
-    index: { activeTabId: leanId, runtimeByChatId: {} },
-    recovery: {
-      receipts: [],
-      mutationIds: [],
-      removedTabIds: [],
-      removedArchiveEntryIds: [],
-      removedMessageIds: [],
-    },
-    chats: (async function* () {
-      for (const tab of tabs)
-        yield {
-          metadata: tab,
-          messages: (async function* () {
-            if (tab.id === chatId) yield* messages;
-            else
-              yield {
-                id: 'stress-lean-message',
-                role: 'assistant',
-                timestamp: Date.parse(createdAt),
-                blocks: [{ type: 'text', text: 'Stress lean sibling ready.' }],
-              };
-          })(),
-        };
-    })(),
-  }));
-  mkdirSync(root, { recursive: true });
-  writeFileSync(
-    path.join(root, 'work-entries.json'),
-    JSON.stringify({
-      version: 1,
-      entries: [
-        {
-          id: entryId,
-          title: 'Stress transcript',
-          createdAt,
-          summary: {
-            version: 1,
+  let indexes;
+  try {
+    await storage.migrate(async () => ({
+      revision: 1,
+      index: { activeTabId: leanId, runtimeByChatId: {} },
+      recovery: {
+        receipts: [],
+        mutationIds: [],
+        removedTabIds: [],
+        removedArchiveEntryIds: [],
+        removedMessageIds: [],
+      },
+      chats: (async function* () {
+        for (const tab of tabs)
+          yield {
+            metadata: tab,
+            messages: (async function* () {
+              if (tab.id === chatId) yield* messages;
+              else
+                yield {
+                  id: 'stress-lean-message',
+                  role: 'assistant',
+                  timestamp: Date.parse(createdAt),
+                  blocks: [
+                    { type: 'text', text: 'Stress lean sibling ready.' },
+                  ],
+                };
+            })(),
+          };
+      })(),
+    }));
+    mkdirSync(root, { recursive: true });
+    writeFileSync(
+      path.join(root, 'work-entries.json'),
+      JSON.stringify({
+        version: 1,
+        entries: [
+          {
+            id: entryId,
             title: 'Stress transcript',
-            lastMessageAt: createdAt,
-            providerType,
-            chatCount: tabs.length,
-            chats: tabs.map((tab) => ({ ...tab, lastMessageAt: createdAt })),
+            createdAt,
+            summary: {
+              version: 1,
+              title: 'Stress transcript',
+              lastMessageAt: createdAt,
+              providerType,
+              chatCount: tabs.length,
+              chats: tabs.map((tab) => ({ ...tab, lastMessageAt: createdAt })),
+            },
           },
-        },
-      ],
-    }),
-  );
-  const indexes = await storage.indexes();
+        ],
+      }),
+    );
+    indexes = await storage.indexes();
+  } finally {
+    // The seed takes the scope's cross-process writer lock, which this harness
+    // process would hold until it exits; hand it back so main can write the
+    // scope after launch.
+    await releaseChatScopeWriterLock(storage.directory);
+  }
   const transcript = indexes.live.tabs.find(
     (tab) => tab.id === chatId,
   ).transcript;

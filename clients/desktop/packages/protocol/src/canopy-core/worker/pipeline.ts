@@ -67,9 +67,8 @@ export const WORKER_PIPELINE_GRANTS = {
   read: 'worker.pipeline.read',
   write: 'worker.pipeline.write',
   /**
-   * Settles host-step requests. Only the owning core holds it: no interface
-   * surface lists the host request operations, so the renderer relay never
-   * passes it on.
+   * Only the owning core settles host steps and invokes startup and
+   * shutdown recovery. The renderer relay never passes this grant on.
    */
   host: 'worker.pipeline.host',
 } as const;
@@ -1713,7 +1712,7 @@ export const WORKER_PIPELINE_INSTRUCTION_DEFINITIONS =
       result: WorkerPipelineRecoverySweepResultSchema,
       error: WorkerPipelineRecoveryErrorSchema,
       idempotency: 'keyed',
-      requiredGrants: [WORKER_PIPELINE_GRANTS.write],
+      requiredGrants: [WORKER_PIPELINE_GRANTS.host],
     }),
     'worker.pipeline.recovery.checkpoint': defineCanopyInstruction({
       plane: 'worker',
@@ -1724,7 +1723,7 @@ export const WORKER_PIPELINE_INSTRUCTION_DEFINITIONS =
       result: WorkerPipelineRecoveryCheckpointResultSchema,
       error: WorkerPipelineRecoveryErrorSchema,
       idempotency: 'keyed',
-      requiredGrants: [WORKER_PIPELINE_GRANTS.write],
+      requiredGrants: [WORKER_PIPELINE_GRANTS.host],
     }),
     'worker.pipeline.execution.cancel': defineCanopyInstruction({
       plane: 'worker',
@@ -1852,7 +1851,9 @@ export const WORKER_PIPELINE_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
     'worker.pipeline.hostRequests': defineCanopyStream({
       plane: 'worker',
       domain: 'pipeline',
-      version: 1,
+      // 12: live Bot memory admission at commit and reply (CAN-9910).
+      // 13: Bot targets for memory consolidation owner requests (CAN-9910 PR2).
+      version: 13,
       placement: 'target-selectable',
       idempotency: 'inherent',
       requiredGrants: [WORKER_PIPELINE_GRANTS.host],

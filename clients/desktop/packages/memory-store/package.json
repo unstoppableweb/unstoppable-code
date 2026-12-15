@@ -2,9 +2,10 @@
   "name": "@canopy/memory-store",
   "version": "0.0.0",
   "private": true,
-  "description": "Local memory file storage, host-neutral Node: contained owner-only memory files with atomic and durable writes, memory note identity, and the import ledger. Electron main composes it, and the daemon composes its snapshot readers; it registers no operation and owns no route.",
+  "description": "Local memory file storage, host-neutral Node: contained owner-only memory files with atomic and durable writes, memory note identity, and the import ledger. Electron main composes it, and the daemon composes its snapshot readers and runs its external importer (CAN-9905); it registers no operation and owns no route.",
   "license": "MIT",
   "type": "module",
+  "sideEffects": false,
   "exports": {
     "./*": "./src/*.ts"
   },
@@ -12,6 +13,11 @@
     "@canopy/core-platform": "workspace:*",
     "@canopy/execution-engine": "workspace:*",
     "@canopy/memory-consolidation": "workspace:*",
-    "@canopy/protocol": "workspace:*"
+    "@canopy/protocol": "workspace:*",
+    "js-yaml": "^4.1.1",
+    "mdast-util-from-markdown": "2.0.3",
+    "mdast-util-gfm": "3.1.0",
+    "micromark-extension-gfm": "3.0.0",
+    "zod": "4.3.6"
   }
 }

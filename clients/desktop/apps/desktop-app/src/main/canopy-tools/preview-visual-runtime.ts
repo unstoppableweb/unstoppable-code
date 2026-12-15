@@ -1,5 +1,5 @@
 import type { z } from 'zod/v4';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type { previewVisualSchema } from './definitions';
 import type { VisualPreparationHost } from './prepare-visual-html';
 import {

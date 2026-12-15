@@ -49,12 +49,13 @@ export function RowActionTray({
           : ''
       } pointer-coarse:pointer-events-auto pointer-coarse:opacity-100`;
   const touchClasses = inRowOnTouch
-    ? ' pointer-coarse:static pointer-coarse:pr-1 pointer-coarse:shrink-0 pointer-coarse:translate-y-0 pointer-coarse:self-center pointer-coarse:bg-transparent pointer-coarse:shadow-none'
+    ? ' pointer-coarse:static pointer-coarse:pr-1 pointer-coarse:shrink-0 pointer-coarse:my-0 pointer-coarse:self-center pointer-coarse:bg-transparent pointer-coarse:shadow-none'
     : '';
 
   return (
     <div
-      className={`absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-full bg-card shadow-sm pointer-coarse:gap-4 transition-opacity ${visibilityClasses}${touchClasses}`}
+      // Auto margins center the tray without a transform on every hidden row.
+      className={`absolute inset-y-0 right-1 my-auto flex h-fit items-center gap-0.5 rounded-full bg-card shadow-sm pointer-coarse:gap-4 transition-opacity ${visibilityClasses}${touchClasses}`}
       data-testid={testId}
     >
       {children}

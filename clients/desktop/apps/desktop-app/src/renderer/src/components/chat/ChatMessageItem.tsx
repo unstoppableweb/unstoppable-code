@@ -7,6 +7,7 @@ import {
   useChatMessageContextMenu,
   WakeTurnBoundary,
 } from '@canopy/ui-shared/components';
+import { TRANSCRIPT_ROW_CARD_BLEED_CLASS } from '@canopy/ui-shared/components/chat';
 import { isBotSilencePrefix } from '@canopy/agent-transcript/lib/bot-silence';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
@@ -94,6 +95,16 @@ export const ChatMessageItem = memo(function ChatMessageItem({
     });
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
   const wake = message.blocks[0];
+  // An Override's record (CAN-10156): its Decided row already says so.
+  if (
+    message.role === 'system' &&
+    message.blocks.length > 0 &&
+    message.blocks.every(
+      (block) =>
+        block.type === 'text' && block.botDecisionOverride !== undefined,
+    )
+  )
+    return null;
   if (message.role === 'system' && wake?.type === 'wake_boundary') {
     const target: SpawningCallTarget = {
       toolUseId: wake.spawningToolUseId,
@@ -245,8 +256,9 @@ export const ChatMessageItem = memo(function ChatMessageItem({
     <TranscriptSearchRevealContext.Provider value={forceSearchExpanded}>
       <div
         // px-3 matches the user bubble's internal text inset so flat assistant/
-        // system content shares the same left/right text edges as bubble text.
-        className="focus-ring flex min-w-0 max-w-full justify-start gap-2 px-3"
+        // system content shares the same left/right text edges as bubble text;
+        // transcript cards step back out to the row's edges.
+        className={`focus-ring flex min-w-0 max-w-full justify-start gap-2 px-3 ${TRANSCRIPT_ROW_CARD_BLEED_CLASS}`}
         data-role={message.role}
         data-chat-message-id={message.id}
         // Diagram names read headings from this message only.
@@ -255,7 +267,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
         // descendants still receive their own events through the shared guard.
         {...contextMenuTarget}
       >
-        <div className="flex flex-col min-w-0 max-w-full text-s fg-primary has-[[data-testid=ask-user-question-card]]:w-full has-[[data-testid=chat-visual-block]]:w-full has-[[data-chat-notice]]:w-full has-[[data-step-row]]:w-full gap-1">
+        <div className="flex flex-col min-w-0 max-w-full text-s fg-primary has-[[data-testid=ask-user-question-card]]:w-full has-[[data-testid=chat-visual-block]]:w-full has-[[data-chat-notice]]:w-full has-[[data-step-row]]:w-full has-[[data-transcript-card]]:w-full gap-1">
           {/* A blank block mounts nothing, so it takes no gap in this
               column (the work card stack relies on the same rule). */}
           {message.blocks.map((block, i) =>

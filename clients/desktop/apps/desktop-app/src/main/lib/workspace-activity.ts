@@ -447,17 +447,3 @@ export async function touchAllWorkspaceTargets(
     touchedAt: normalized.iso,
   });
 }
-
-export function resetWorkspaceActivityForTests(): void {
-  for (const lane of [ordinaryTouchLane, postCommitTouchLane]) {
-    for (const timer of Array.from(lane.pendingTouchTimers.values())) {
-      clearTimeout(timer);
-    }
-    lane.lastReservedTouches.clear();
-    lane.touchQueues.clear();
-    lane.pendingTouches.clear();
-    lane.pendingTouchTimers.clear();
-  }
-  lastCompletedTouches.clear();
-  activityDeletionFences.clear();
-}

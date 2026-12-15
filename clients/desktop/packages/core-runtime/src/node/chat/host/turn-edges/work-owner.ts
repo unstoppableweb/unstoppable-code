@@ -1,0 +1,1 @@
+export { resolveAiCreditsScopeOwner } from './port';

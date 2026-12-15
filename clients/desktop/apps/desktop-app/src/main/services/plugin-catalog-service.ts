@@ -76,7 +76,7 @@ import type {
   RemoteControlPluginMutationResult,
 } from '@canopy/desktop-shared/types';
 import type { IPCResult } from '@canopy/execution-engine/types/pipeline';
-import { pluginDisplayName } from '@canopy/ui-shared/lib';
+import { pluginDisplayName } from '@canopy/ui-shared/lib/plugin-display-name';
 import { parseGitHubRepo } from '@canopy/desktop-shared/lib/github-repo';
 import { assertSafeExternalPluginCloneUrl } from '../plugins/external-plugin-url';
 import type {
@@ -685,10 +685,11 @@ async function readCachedMarketplaces(): Promise<{
 async function withServedHarnessInstalls(
   marketplaces: MarketplaceInfo[],
 ): Promise<MarketplaceInfo[]> {
-  const { itemHarnessInstallStore, servedPluginHarnessInstalls } =
-    await import('../plugins/harness-install-runtime');
-  const { withPluginHarnessInstalls } =
-    await import('../plugins/harness-installs');
+  const {
+    itemHarnessInstallStore,
+    servedPluginHarnessInstalls,
+    withPluginHarnessInstalls,
+  } = await import('../plugins/harness-install-runtime');
   const records = await itemHarnessInstallStore
     .read()
     .catch((): Record<string, never> => ({}));
@@ -1846,11 +1847,7 @@ async function resolveCollectionSharingState(
     skillsResult.data = await filterSkills(skillsResult.data);
   const installedSkills =
     skillsResult.success && skillsResult.data ? skillsResult.data : [];
-  const { marketplaces: cached } = await readCachedMarketplaces();
-  const marketplaces = cached.map((marketplace) => ({
-    id: marketplace.id,
-    sourceUrl: marketplace.sourceUrl,
-  }));
+  const { marketplaces } = await readCachedMarketplaces();
 
   const shareable = new Set<string>();
   const existing = new Set<string>();
@@ -2248,6 +2245,8 @@ export async function installRemoteControlExternalPlugin(
             service.installPlugin(marketplaceId, plugin.name, sourceUrl, {
               disableRedirects: true,
               skipRefresh: true,
+              // The person's own Install or Update (CAN-10046).
+              movesToListing: true,
             }),
         );
         const data = unwrapIpcResult(

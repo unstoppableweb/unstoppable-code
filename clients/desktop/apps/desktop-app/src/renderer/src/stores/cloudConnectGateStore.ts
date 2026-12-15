@@ -28,6 +28,12 @@ export interface CloudConnectGateContext {
   toastMessage?: string;
   /** The request originated from a confirmed guest account. */
   guestBenefits?: boolean;
+  /**
+   * Opens the account screen even when a real account is connected, to log
+   * in as another account (CAN-10018). Closing it without logging in keeps the
+   * current account.
+   */
+  reauthenticate?: boolean;
 }
 
 interface PendingConnect {
@@ -100,7 +106,15 @@ export const useCloudConnectGateStore = create<CloudConnectGateState>(
           });
           return;
         }
-        if (isConnectedNonGuest(account)) {
+        // An account whose login ended still holds its key, but the person
+        // has to log in again, so it opens the screen like a switch.
+        const sessionExpired =
+          isConnectedNonGuest(account) && account?.sessionExpired === true;
+        if (
+          isConnectedNonGuest(account) &&
+          !sessionExpired &&
+          context.reauthenticate !== true
+        ) {
           proceed();
           return;
         }
@@ -113,6 +127,7 @@ export const useCloudConnectGateStore = create<CloudConnectGateState>(
             context: {
               ...context,
               guestBenefits: isGuestAccount(account),
+              ...(sessionExpired ? { reauthenticate: true } : {}),
             },
             proceed,
           },

@@ -2,6 +2,11 @@
  * Every top-level `workspace.json` field this version reads; a manifest write
  * keeps any other field. The written fields come first, in the order the
  * desktop config write emits them, then the legacy fields only read.
+ *
+ * `worktreeCheckoutRoot` is read but deliberately absent: it is written once,
+ * with the first manifest, and an unlisted field is kept by every write, so
+ * no writer can drop where a workspace's checkouts live
+ * (`../../workspace/worktree-checkout-location`).
  */
 export const WORKSPACE_MANIFEST_KEYS = [
   'privateMemory',
@@ -22,6 +27,7 @@ export const WORKSPACE_MANIFEST_KEYS = [
   'installedFromTemplateContentHash',
   'seededFromBlueprintExternalId',
   'disabledGlobalPluginSelections',
+  'mcpScopeFills',
   'sourceRepoPath',
   'scripts',
   'hooks',

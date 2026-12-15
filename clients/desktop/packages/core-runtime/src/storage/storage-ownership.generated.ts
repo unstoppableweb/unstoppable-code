@@ -63,6 +63,15 @@ export const STORAGE_OWNERSHIP = [
     ]
   },
   {
+    "id": "blueprint_catalog_cache",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
+  },
+  {
     "id": "bot_memory",
     "transitionOwner": "legacy",
     "currentWriters": [
@@ -85,10 +94,32 @@ export const STORAGE_OWNERSHIP = [
       "main/memory/local/rebuild",
       "main/memory/local/scope-lock",
       "main/memory/local/scope-manifest",
-      "main/memory/local/snapshots",
+      "packages/memory-store/src/snapshot-restore.ts",
       "main/memory/local/store",
       "main/memory/local/structured-helper",
       "main/memory/local/usage"
+    ]
+  },
+  {
+    "id": "chat_search_index",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "daemon",
+      "electron_main"
+    ],
+    "schemaVersion": 12,
+    "backupPolicy": "none"
+  },
+  {
+    "id": "claude_process_pids",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 2,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/agent/process-pid-files.ts"
     ]
   },
   {
@@ -157,7 +188,64 @@ export const STORAGE_OWNERSHIP = [
     ]
   },
   {
+    "id": "codex_app_server_pids",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 2,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/agent/process-pid-files.ts"
+    ]
+  },
+  {
+    "id": "collection_configs",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 2,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/catalog/collection-store.ts"
+    ]
+  },
+  {
+    "id": "collections_index",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 2,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/catalog/collection-store.ts"
+    ]
+  },
+  {
+    "id": "collections_root",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": "none",
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/catalog/collection-store.ts"
+    ]
+  },
+  {
     "id": "copilot_qualification_authority",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
+  },
+  {
+    "id": "cost_index_checkpoint",
     "transitionOwner": "daemon",
     "currentWriters": [
       "daemon"
@@ -268,8 +356,26 @@ export const STORAGE_OWNERSHIP = [
     ]
   },
   {
+    "id": "entry_cost_live",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
+  },
+  {
+    "id": "entry_cost_retained",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
+  },
+  {
     "id": "file_annotations",
-    "transitionOwner": "legacy",
+    "transitionOwner": "daemon",
     "currentWriters": [
       "electron_main"
     ],
@@ -277,6 +383,66 @@ export const STORAGE_OWNERSHIP = [
     "backupPolicy": "required_before_flip",
     "workPackage": "W5",
     "backupShape": "namespace_backup"
+  },
+  {
+    "id": "invocable_inventory_cache",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 6,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/catalog/invocable-inventory-store.ts"
+    ]
+  },
+  {
+    "id": "ledger_database",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 5,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/ledger/store-custody.ts"
+    ]
+  },
+  {
+    "id": "ledger_guest_rebind_intents",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/ledger/store-custody.ts"
+    ]
+  },
+  {
+    "id": "ledger_lifecycle_intents",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/ledger/store-custody.ts"
+    ]
+  },
+  {
+    "id": "live_share_host_grants",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/live-share/host-grant-store.ts"
+    ]
   },
   {
     "id": "mcp_removal_evidence",
@@ -301,7 +467,8 @@ export const STORAGE_OWNERSHIP = [
     "admittedWriters": [
       "main/mcp/config-repository",
       "main/mcp/config-store",
-      "main/mcp/config-removal-disk"
+      "main/mcp/config-removal-disk",
+      "packages/core-runtime/src/node/catalog/mcp-server-repository.ts"
     ]
   },
   {
@@ -314,7 +481,8 @@ export const STORAGE_OWNERSHIP = [
     "backupPolicy": "none",
     "admittedWriters": [
       "main/mcp/config-repository",
-      "main/mcp/config-store"
+      "main/mcp/config-store",
+      "packages/core-runtime/src/node/catalog/mcp-server-repository.ts"
     ]
   },
   {
@@ -327,6 +495,18 @@ export const STORAGE_OWNERSHIP = [
     "backupPolicy": "required_before_flip",
     "workPackage": "W6",
     "backupShape": "namespace_backup"
+  },
+  {
+    "id": "panel_layout_mode_outbox",
+    "transitionOwner": "interface-local",
+    "currentWriters": [
+      "electron_main"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "main/panels/layout-mode-persistence"
+    ]
   },
   {
     "id": "pipeline_definitions",
@@ -351,6 +531,28 @@ export const STORAGE_OWNERSHIP = [
     "backupPolicy": "none",
     "admittedWriters": [
       "main/pipelines/pipeline-local-metadata-store"
+    ]
+  },
+  {
+    "id": "pipeline_package_dismissals",
+    "transitionOwner": "daemon",
+    "currentWriters": [],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/pipeline/package-dismissals/store.ts"
+    ]
+  },
+  {
+    "id": "pipeline_package_installs",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "electron_main"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "main/pipelines/pipeline-package-install-store"
     ]
   },
   {
@@ -387,31 +589,32 @@ export const STORAGE_OWNERSHIP = [
     "schemaVersion": "none",
     "backupPolicy": "none",
     "admittedWriters": [
-      "main/plugins/plugin-service"
+      "main/plugins/plugin-service",
+      "apps/core-daemon/src/plugin-install-host.ts"
     ]
   },
   {
     "id": "plugin_cache_index",
-    "transitionOwner": "legacy",
+    "transitionOwner": "daemon",
     "currentWriters": [
-      "electron_main"
+      "daemon"
     ],
     "schemaVersion": 1,
     "backupPolicy": "none",
     "admittedWriters": [
-      "main/plugins/plugin-catalog-store"
+      "packages/core-runtime/src/node/catalog/plugin-cache-store.ts"
     ]
   },
   {
     "id": "plugins_cache",
-    "transitionOwner": "legacy",
+    "transitionOwner": "daemon",
     "currentWriters": [
-      "electron_main"
+      "daemon"
     ],
     "schemaVersion": 2,
     "backupPolicy": "none",
     "admittedWriters": [
-      "main/plugins/plugin-catalog-store"
+      "packages/core-runtime/src/node/catalog/plugin-cache-store.ts"
     ]
   },
   {
@@ -428,17 +631,29 @@ export const STORAGE_OWNERSHIP = [
   },
   {
     "id": "preferences",
-    "transitionOwner": "legacy",
+    "transitionOwner": "daemon",
     "currentWriters": [
+      "daemon",
       "electron_main"
     ],
-    "schemaVersion": 1,
+    "schemaVersion": 2,
     "backupPolicy": "required_before_flip",
     "workPackage": "W5",
     "backupShape": "namespace_backup",
     "admittedWriters": [
       "main/lib/preferences-store",
-      "packages/core-runtime/src/node/preferences/daemon-document.ts"
+      "packages/core-runtime/src/node/preferences/daemon-document.ts",
+      "packages/core-runtime/src/node/agent/approvals/preferences-approvals-store.ts"
+    ]
+  },
+  {
+    "id": "repo_shadow_acceptance",
+    "transitionOwner": "daemon",
+    "currentWriters": [],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/git/repo-shadow-acceptance.ts"
     ]
   },
   {
@@ -544,13 +759,15 @@ export const STORAGE_OWNERSHIP = [
     "schemaVersion": 1,
     "backupPolicy": "none",
     "admittedWriters": [
-      "main/lib/approvals-persistence"
+      "main/lib/approvals-persistence",
+      "packages/core-runtime/src/node/agent/approvals/approvals-persistence.ts"
     ]
   },
   {
     "id": "workspace_claude_md",
     "transitionOwner": "legacy",
     "currentWriters": [
+      "daemon",
       "desktop_cli",
       "electron_main",
       "provider_native"
@@ -602,9 +819,9 @@ export const STORAGE_OWNERSHIP = [
   },
   {
     "id": "workspace_repo_rules",
-    "transitionOwner": "legacy",
+    "transitionOwner": "daemon",
     "currentWriters": [
-      "electron_main"
+      "daemon"
     ],
     "schemaVersion": 1,
     "backupPolicy": "none"
@@ -620,6 +837,18 @@ export const STORAGE_OWNERSHIP = [
     ],
     "schemaVersion": "none",
     "backupPolicy": "none"
+  },
+  {
+    "id": "worktree_data_purges",
+    "transitionOwner": "interface-local",
+    "currentWriters": [
+      "electron_main"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "main/lib/worktree-data-purge-queue"
+    ]
   },
   {
     "id": "worktree_list",

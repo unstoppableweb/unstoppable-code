@@ -1054,11 +1054,12 @@ export function PullRequestSection({
           {showSplitButton && !inCard && (
             <div>
               {splitBlocked ? (
+                // The button already reads Split PR; the tip says only why
+                // it is unavailable.
                 <Tooltip
-                  label="Split PR"
-                  description={splitReadiness.blockers
+                  label={splitReadiness.blockers
                     .map((blocker) => SPLIT_PR_BLOCKER_COPY[blocker])
-                    .join('\n')}
+                    .join(' ')}
                 >
                   <Button size="compact" disabled data-testid="split-pr-button">
                     <SplitPrIcon size="sm" />

@@ -9,6 +9,7 @@ import {
   CLOUD_CUSTOM_SKILL_SOURCE_ID,
   skillEntryId,
 } from '@canopy/protocol/canopy-core';
+import { SKILL_CREATE_EXPECTED_AUDIENCE_CAPABILITY } from '@canopy/protocol/canopy-server';
 import {
   groupCapabilityPackageProviderTwins,
   type PipelinePackageManifestV1,
@@ -49,7 +50,7 @@ import {
 import { CUSTOM_SOURCE_ID, getSkillsRootDir } from './paths';
 import { skillLinkGeneration } from './skill-link-log';
 import { logMainProcessWarn } from '../lib/main-process-logging';
-import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import {
   isCopyableInstalledSkill,
   parseInstalledSkillEntry,
@@ -194,8 +195,6 @@ const defaultDeps: PublishSkillDeps = {
   assertCreateAudienceSupported: async (context) => {
     const { assertCanopyCloudCapability } =
       await import('../canopy-cloud/client');
-    const { SKILL_CREATE_EXPECTED_AUDIENCE_CAPABILITY } =
-      await import('@canopy/protocol/canopy-server');
     await assertCanopyCloudCapability(
       SKILL_CREATE_EXPECTED_AUDIENCE_CAPABILITY,
       context,

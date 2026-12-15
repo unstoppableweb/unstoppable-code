@@ -38,6 +38,52 @@ const restoredAtByProvider = new Map<NativeAccountProvider, number>();
  * the usage-limit lock's account check (CAN-9814).
  */
 const seenAccountKeyByProvider = new Map<NativeAccountProvider, string>();
+const accountChangeListeners = new Set<
+  (provider: NativeAccountProvider) => void
+>();
+
+/**
+ * Providers whose account change was recorded in this session, replayed to a
+ * listener that subscribes later: tracking starts before the deferred
+ * startup work subscribes, and the startup sign-in check can record a switch
+ * made while the app was closed in between (CAN-9878 R4(b)).
+ */
+const changedThisSession = new Set<NativeAccountProvider>();
+
+function deliverAccountChange(
+  listener: (provider: NativeAccountProvider) => void,
+  provider: NativeAccountProvider,
+): void {
+  try {
+    listener(provider);
+  } catch (error) {
+    logMainProcessWarn(
+      'native-account-change: account change listener failed',
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+}
+
+/**
+ * Called once a confirmed sign-in to a different account than the recorded
+ * one is recorded (CAN-9878 R4), after the switch released the usage-limit
+ * latch, so a listener sees the new account. The recorded account persists,
+ * so a switch made while the app was closed is seen at the first sign-in
+ * observed after startup. A provider whose change was recorded in this
+ * session before the listener subscribed is replayed to it at once, so the
+ * listener's work must be idempotent. A listener must queue its work.
+ * Returns the disposer.
+ */
+export function subscribeNativeAccountChange(
+  listener: (provider: NativeAccountProvider) => void,
+): () => void {
+  accountChangeListeners.add(listener);
+  for (const provider of Array.from(changedThisSession))
+    deliverAccountChange(listener, provider);
+  return () => {
+    accountChangeListeners.delete(listener);
+  };
+}
 // One chain serializes the seed and every read-compare-write, so account
 // changes and allowance observations cannot overwrite each other.
 let trackingChain: Promise<void> = Promise.resolve();
@@ -126,6 +172,9 @@ async function recordConfirmedAccount(
   broadcastPreferencesChanged();
   clearProviderQuotaReached(provider);
   clearRoutingCaches();
+  changedThisSession.add(provider);
+  for (const listener of Array.from(accountChangeListeners))
+    deliverAccountChange(listener, provider);
 }
 
 /**
@@ -283,6 +332,7 @@ export const nativeAccountChangeTestSeams = {
   reset(): void {
     changedAtByProvider.clear();
     restoredAtByProvider.clear();
+    changedThisSession.clear();
     trackingChain = Promise.resolve();
   },
 };

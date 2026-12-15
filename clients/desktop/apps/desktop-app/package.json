@@ -11,7 +11,6 @@
     "@canopy/app-core": "workspace:*",
     "@canopy/ipc-canopy-client": "workspace:*",
     "@canopy/app-state": "workspace:*",
-    "@canopy/artifact-crypto": "workspace:*",
     "@canopy/code-graph": "workspace:*",
     "@canopy/execution-engine": "workspace:*",
     "@canopy/core-client": "workspace:*",

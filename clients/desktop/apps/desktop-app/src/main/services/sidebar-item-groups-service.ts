@@ -1,4 +1,7 @@
-import { reorderWorktreeGroupMembership } from '../lib/worktree-update';
+import {
+  reorderWorktreeGroupMembership,
+  WorktreeUpdateRefusedError,
+} from '../lib/worktree-update';
 import { serializeWorkspaceMutation } from '../lib/chat-project-operation-queue';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { logMainProcessWarn } from '../lib/main-process-logging';
@@ -18,52 +21,49 @@ import {
   normalizeGroupedOrder,
   nextSidebarItemGroupColor,
   pickSidebarItemGroupColor,
-  parseSidebarItemGroupsFile,
   resolveSidebarItemGroupLabel,
   resolveSidebarItemGroupCollapsed,
   type SidebarItemGroup,
-  type SidebarItemGroupInventory,
   type SidebarItemGroupScope,
 } from '@canopy/protocol/sidebar';
 import type {
   CoworkWorkEntryData,
   WorktreeData,
 } from '@canopy/desktop-shared/types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   readSidebarItemGroups,
   readSidebarItemGroupsViews,
   readSidebarItemGroupsEnvelope,
   writeSidebarItemGroups,
   sidebarGroupInventory,
-  sidebarGroupSavedReferenceInventory,
-  currentSidebarItemGroupViews,
   preserveSidebarItemGroupSavedReferences,
   sidebarGroupStackUnits,
-  SidebarItemGroupsVersionError,
-  reconcileSidebarItemGroups,
-  restoreSidebarItemGroupsEnvelope,
-  type SidebarGroupRegistryReconciliation,
   type SidebarItemGroupsWriteOptions,
-  type SidebarGroupRegistryItem,
   type SidebarGroupInventory,
 } from '../lib/sidebar-item-groups';
 import {
   readWorkspaceConfigDetailed,
+  readWorkspaceWorktreesUnlocked,
+  isWorkspaceWorktreeRecentlyRemoved,
   setWorktreeRegistryReconciler,
-  type WorktreeRegistryWriteOptions,
 } from '../lib/workspace-persistence';
 import {
   readWorkEntriesFileStrict,
   updateWorkEntryRegistry,
   setWorkEntryRegistryReconciler,
-  type WorkEntryRegistryWriteOptions,
 } from '../lib/cowork-work-entries';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import { validateId } from '../lib/validation';
 import { assertWritableScope } from '../lib/read-only-scope';
 import { getW5IdentityStore } from '../lib/w5-commit-log-file-store';
-import { W5CommitRefusedError } from '@canopy/core-runtime/node/w5/commit-log/errors';
+import {
+  createSidebarGroupRegistryReconcilers,
+  emptySlotIndex,
+  orderedRows,
+  requireAppliedWorktreeInventory as requireAppliedW5WorktreeInventory,
+  sidebarGroupItemId,
+  sidebarGroupRegistryItems,
+} from '@canopy/core-runtime/node/sidebar-groups/registry-reconcile';
 import {
   assertSidebarChangeAuthorized,
   type ChatPairingCheck,
@@ -166,37 +166,6 @@ interface RegistryState {
 
 type SidebarGroupItemRow = WorktreeData | CoworkWorkEntryData;
 
-function sidebarGroupItemId(item: SidebarGroupItemRow): string {
-  return 'uuid' in item ? item.uuid : item.id;
-}
-
-function sidebarGroupRegistryItems(
-  items: readonly SidebarGroupItemRow[],
-): SidebarGroupRegistryItem[] {
-  return items.map((item) => {
-    const pinned = 'pinned' in item ? item.pinned : undefined;
-    const hidden = 'hidden' in item ? item.hidden : undefined;
-    return {
-      id: sidebarGroupItemId(item),
-      ...(pinned === undefined ? {} : { pinned }),
-      ...(hidden === undefined ? {} : { hidden }),
-    };
-  });
-}
-
-function orderedRows<T>(
-  rows: T[],
-  order: readonly string[],
-  idOfRow: (row: T) => string,
-): T[] {
-  const byId = new Map(rows.map((row) => [idOfRow(row), row]));
-  return order.map((itemId) => {
-    const row = byId.get(itemId);
-    if (!row) throw new Error('Sidebar order contains an unknown item');
-    return row;
-  });
-}
-
 async function resolveScope(scope: SidebarItemGroupScope): Promise<{
   workspaceId: string;
   workEntries: boolean;
@@ -234,46 +203,93 @@ export interface SidebarItemGroupCommitOptions {
   readonly canCommit?: ChatPairingCheck;
 }
 
+/**
+ * Pure snapshot read: does not wait behind `serializeWorkspaceMutation`, take a
+ * registry write lock, reconcile the sidecar, or quarantine corrupt files.
+ */
+async function readSnapshot<T>(
+  scope: SidebarItemGroupScope,
+  operation: (state: RegistryState) => T,
+): Promise<T> {
+  const resolved = await resolveScope(scope);
+  let items: readonly SidebarGroupItemRow[];
+  let units: string[][];
+  if (resolved.workEntries) {
+    const entries = (await readWorkEntriesFileStrict(resolved.workspaceId))
+      .entries;
+    items = entries;
+    units = entries.map((entry) => [entry.id]);
+  } else {
+    const [worktreesRead, preferences] = await Promise.all([
+      readWorkspaceWorktreesUnlocked(resolved.workspaceId),
+      readPreferencesFile(),
+    ]);
+    if (
+      worktreesRead.authority === 'unreadable' ||
+      worktreesRead.authority === 'partial'
+    ) {
+      throw new WorktreeUpdateRefusedError(
+        'worktrees-unavailable',
+        'Worktree registry is unavailable',
+      );
+    }
+    // Match sidebar visibility without taking a write lock or persisting cleanup.
+    const worktrees = worktreesRead.worktrees.filter(
+      (item) =>
+        !isWorkspaceWorktreeRecentlyRemoved(
+          resolved.workspaceId,
+          item.uuid,
+          item.createdAt,
+        ),
+    );
+    items = worktrees;
+    units = sidebarGroupStackUnits(
+      worktrees,
+      preferences.groupChildBranchesWithBase,
+    );
+  }
+  const inventory = sidebarGroupInventory(
+    sidebarGroupRegistryItems(items),
+    units.flatMap((unit) => unit.slice(1)),
+    resolved.workEntries ? undefined : resolved.workspaceId,
+  );
+  const views = await readSidebarItemGroupsViews(
+    resolved.workspaceId,
+    inventory,
+    { readOnly: true },
+  );
+  const state: RegistryState = {
+    items,
+    inventory,
+    savedGroups: views.savedGroups,
+    ...(resolved.workEntries
+      ? {}
+      : { savedReferenceWorkspaceId: resolved.workspaceId }),
+    units,
+    groups: views.groups,
+    order: items.map(sidebarGroupItemId),
+    sortMode: resolved.sortMode,
+  };
+  state.groups = navOrderedGroups(state);
+  return operation(state);
+}
+
 async function transaction<T>(
   scope: SidebarItemGroupScope,
-  mutate: boolean,
   operation: (state: RegistryState) => T | Promise<T>,
   canCommit?: ChatPairingCheck,
 ): Promise<T> {
   return serializeWorkspaceMutation(() =>
-    registryTransaction(scope, mutate, operation, canCommit),
+    registryTransaction(scope, operation, canCommit),
   );
 }
 
-async function requireAppliedWorktreeInventory(
-  workspaceId: string,
-): Promise<void> {
-  const store = getW5IdentityStore();
-  // Only explicitly injected legacy test stores have no commit log.
-  if (!store) return;
-  if (!store.capture) throw new Error('W5 inventory capture is unavailable');
-  const { capture } = await store.capture({
-    files: [{ kind: 'worktrees', workspaceId }],
-    discoverWorkspaces: false,
-  });
-  const unresolved = capture.log.files.find(
-    ({ file, state }) =>
-      file.kind === 'worktrees' &&
-      file.workspaceId === workspaceId &&
-      state !== 'applied',
-  );
-  // Installed rows cannot disprove membership held by a saved decision.
-  if (unresolved)
-    throw new W5CommitRefusedError(
-      'unapplied-change',
-      'An earlier change to the worktree list has not finished saving.',
-      { commitId: unresolved.commitId },
-    );
+function requireAppliedWorktreeInventory(workspaceId: string): Promise<void> {
+  return requireAppliedW5WorktreeInventory(getW5IdentityStore(), workspaceId);
 }
 
 async function registryTransaction<T>(
   scope: SidebarItemGroupScope,
-  mutate: boolean,
   operation: (state: RegistryState) => T | Promise<T>,
   canCommit?: ChatPairingCheck,
 ): Promise<T> {
@@ -292,15 +308,13 @@ async function registryTransaction<T>(
       units.flatMap((unit) => unit.slice(1)),
       resolved.workEntries ? undefined : resolved.workspaceId,
     );
-    if (!mutate)
-      await reconcileSidebarItemGroups(resolved.workspaceId, inventory);
     // A remote edit sets an unreadable group file aside only while its
     // session still holds the pairing: a refused edit changes no file
     // (CAN-8380).
     const views = await readSidebarItemGroupsViews(
       resolved.workspaceId,
       inventory,
-      mutate && canCommit ? { beforeQuarantine: assertPaired } : undefined,
+      canCommit ? { beforeQuarantine: assertPaired } : undefined,
     );
     const state: RegistryState = {
       items,
@@ -326,7 +340,7 @@ async function registryTransaction<T>(
     // first file checks again just before it is installed: a work entry
     // list (`assertCanCommit` below), or a worktree list's group file
     // (`commitMembership` below); the other file is written after it.
-    if (mutate) assertPaired();
+    assertPaired();
     for (const group of state.groups) {
       const previousCount = previousCounts.get(group.id);
       if (previousCount !== undefined)
@@ -338,7 +352,7 @@ async function registryTransaction<T>(
     // The operation may have unstacked its item, changing units and inventory.
     const written = normalizeSidebarItemGroups(state.groups, state.inventory);
     const order =
-      mutate && state.sortMode === 'manual'
+      state.sortMode === 'manual'
         ? normalizeGroupedOrder(state.order, written, {
             stackUnits: state.units,
           })
@@ -360,7 +374,7 @@ async function registryTransaction<T>(
   const afterWrite = async (
     options?: SidebarItemGroupsWriteOptions,
   ): Promise<void> => {
-    if (mutate && pending)
+    if (pending)
       await writeSidebarItemGroups(
         resolved.workspaceId,
         pending.groups,
@@ -376,15 +390,13 @@ async function registryTransaction<T>(
           entries,
           entries.map((entry) => [entry.id]),
         );
-        return mutate
-          ? orderedRows(entries, order, (entry) => entry.id)
-          : entries;
+        return orderedRows(entries, order, (entry) => entry.id);
       },
       {
         afterWrite,
-        groupMutation: mutate,
+        groupMutation: true,
         requireAuthoritativeRead: true,
-        ...(mutate && canCommit && { assertCanCommit: assertPaired }),
+        ...(canCommit && { assertCanCommit: assertPaired }),
       },
     );
   } else {
@@ -465,24 +477,6 @@ function requireItem(
   )
     throw itemNotGroupable();
   return state.units.find((unit) => unit[0] === itemId) ?? [itemId];
-}
-
-/** Resolve a retained slot to the beginning of the block the UI displays. */
-function emptySlotIndex(
-  order: readonly string[],
-  groups: readonly SidebarItemGroup[],
-  units: readonly string[][],
-  anchor?: string,
-): number {
-  if (anchor === undefined) return order.length;
-  const root = units.find((unit) => unit.includes(anchor))?.[0] ?? anchor;
-  const owner = groups.find((group) => group.memberIds.includes(root));
-  const roots = new Set(owner?.memberIds ?? [root]);
-  const block = new Set(
-    units.filter((unit) => roots.has(unit[0] ?? '')).flat(),
-  );
-  const index = order.findIndex((id) => block.has(id) || roots.has(id));
-  return index < 0 ? order.length : index;
 }
 
 /** Empty headers participate in a move without becoming registry rows. */
@@ -586,7 +580,7 @@ export const sidebarItemGroupsService = {
   describe: async (
     scope: SidebarItemGroupScope,
   ): Promise<Array<SidebarItemGroup & { order: number }>> =>
-    transaction(scopeSchema.parse(scope), false, (state) =>
+    readSnapshot(scopeSchema.parse(scope), (state) =>
       orderedSidebarItemGroups(state.groups, state.order),
     ),
   listItems: async (
@@ -602,7 +596,7 @@ export const sidebarItemGroupsService = {
     }>;
   }> => {
     const request = groupTarget.parse(input);
-    return transaction(request.scope, false, (state) => {
+    return readSnapshot(request.scope, (state) => {
       const group = requireGroup(state, request.groupId);
       const memberships = sidebarItemGroupIds(state.groups, state.units);
       return {
@@ -626,7 +620,7 @@ export const sidebarItemGroupsService = {
   },
   /** Left-nav order, so pickers list groups where the sidebar shows them. */
   list: async (scope: SidebarItemGroupScope): Promise<SidebarItemGroup[]> =>
-    transaction(scopeSchema.parse(scope), false, navOrderedGroups),
+    readSnapshot(scopeSchema.parse(scope), navOrderedGroups),
   create: async (
     input: unknown,
     { canCommit }: SidebarItemGroupCommitOptions = {},
@@ -634,7 +628,6 @@ export const sidebarItemGroupsService = {
     const request = createSchema.parse(input);
     return transaction(
       request.scope,
-      true,
       (state) => {
         requireItem(state, request.itemId, true);
         state.groups = normalizeSidebarItemGroups(
@@ -680,7 +673,6 @@ export const sidebarItemGroupsService = {
     const request = updateSchema.parse(input);
     await transaction(
       request.scope,
-      true,
       (state) => {
         const group = requireGroup(state, request.groupId);
         if (
@@ -716,7 +708,7 @@ export const sidebarItemGroupsService = {
     const request = assignNamedGroupSchema.parse(input);
     const name = normalizeSidebarItemGroupName(request.name);
     if (!name) throw new Error('Sidebar item group name is required');
-    return transaction(request.scope, true, (state) => {
+    return transaction(request.scope, (state) => {
       const moving = requireItem(state, request.itemId, true);
       // Duplicate names resolve to the group the nav and pickers show first.
       let target = findSidebarItemGroupByName(navOrderedGroups(state), name);
@@ -787,7 +779,6 @@ export const sidebarItemGroupsService = {
     const request = groupTarget.parse(input);
     await transaction(
       request.scope,
-      true,
       (state) => {
         requireGroup(state, request.groupId);
         state.groups = state.groups.filter(
@@ -804,7 +795,6 @@ export const sidebarItemGroupsService = {
     const request = moveItemSchema.parse(input);
     await transaction(
       request.scope,
-      true,
       (state) => {
         const moving = requireItem(
           state,
@@ -850,376 +840,63 @@ export const sidebarItemGroupsService = {
       canCommit,
     );
   },
-  moveGroup: async (input: unknown): Promise<void> => {
+  moveGroup: async (
+    input: unknown,
+    { canCommit }: SidebarItemGroupCommitOptions = {},
+  ): Promise<void> => {
     const request = moveGroupSchema.parse(input);
-    await transaction(request.scope, true, (state) => {
-      const group = requireGroup(state, request.groupId);
-      const moving = state.units
-        .filter((unit) => group.memberIds.includes(unit[0] ?? ''))
-        .flat();
-      if (moving.length === 0) {
-        moveEmptyGroup(state, group, request.before, request.after);
-        return;
-      }
-      moveBlock(state, moving, request.before, request.after);
-      if (state.sortMode === 'manual')
-        state.order = normalizeGroupedOrder(state.order, state.groups, {
-          stackUnits: state.units,
-        });
-    });
+    await transaction(
+      request.scope,
+      (state) => {
+        const group = requireGroup(state, request.groupId);
+        const moving = state.units
+          .filter((unit) => group.memberIds.includes(unit[0] ?? ''))
+          .flat();
+        if (moving.length === 0) {
+          moveEmptyGroup(state, group, request.before, request.after);
+          return;
+        }
+        moveBlock(state, moving, request.before, request.after);
+        if (state.sortMode === 'manual')
+          state.order = normalizeGroupedOrder(state.order, state.groups, {
+            stackUnits: state.units,
+          });
+      },
+      canCommit,
+    );
   },
 };
 
-/** IDs left in relative order by a plain registry reorder (longest increasing subsequence). */
-function stableRegistryIds(
-  previous: readonly string[],
-  next: readonly string[],
-): Set<string> {
-  const positions = new Map(previous.map((id, index) => [id, index]));
-  const tails: number[] = [];
-  const links = new Map<number, number>();
-  for (let index = 0; index < next.length; index++) {
-    const position = positions.get(next[index] ?? '');
-    if (position === undefined) continue;
-    let low = 0;
-    let high = tails.length;
-    while (low < high) {
-      const mid = (low + high) >>> 1;
-      const tail = tails[mid];
-      if (
-        tail !== undefined &&
-        (positions.get(next[tail] ?? '') ?? -1) < position
-      )
-        low = mid + 1;
-      else high = mid;
-    }
-    links.set(index, tails[low - 1] ?? -1);
-    tails[low] = index;
-  }
-  const stable = new Set<string>();
-  for (
-    let index = tails[tails.length - 1] ?? -1;
-    index >= 0;
-    index = links.get(index) ?? -1
-  ) {
-    const id = next[index];
-    if (id !== undefined) stable.add(id);
-  }
-  return stable;
-}
-
-function retainSlotsThroughRegistryReorder(
-  groups: SidebarItemGroup[],
-  previous: readonly string[],
-  next: readonly string[],
-  inventory: SidebarItemGroupInventory,
-  previousUnits: readonly string[][],
-): void {
-  if (
-    !groups.some(
-      (group) =>
-        group.keepWhenEmpty &&
-        group.memberIds.length === 0 &&
-        group.emptyAnchorId !== undefined,
-    )
-  )
-    return;
-  const live = new Set(next);
-  const comparable = previous.filter((id) => live.has(id));
-  const old = new Set(previous);
-  if (
-    JSON.stringify(comparable) ===
-    JSON.stringify(next.filter((id) => old.has(id)))
-  )
-    return;
-  const stable = stableRegistryIds(previous, next);
-  const ineligible = new Set(inventory.ineligibleItemIds);
-  for (const group of groups) {
-    if (
-      !group.keepWhenEmpty ||
-      group.memberIds.length ||
-      group.emptyAnchorId === undefined
-    )
-      continue;
-    const slot = emptySlotIndex(
-      previous,
-      groups,
-      previousUnits,
-      group.emptyAnchorId,
-    );
-    const preceding = previous
-      .slice(0, slot)
-      .reverse()
-      .find((id) => stable.has(id) && !ineligible.has(id));
-    const start = preceding === undefined ? 0 : next.indexOf(preceding) + 1;
-    const anchor = next.slice(start).find((id) => !ineligible.has(id));
-    delete group.emptyAnchorId;
-    if (anchor !== undefined) group.emptyAnchorId = anchor;
-  }
-}
-
-async function reconcileRegistry<T extends SidebarGroupItemRow>(
-  workspaceId: string,
-  rows: T[],
-  units: string[][],
-  options?: WorkEntryRegistryWriteOptions,
-  previousUnits?: string[][],
-  retainedItemIds: readonly string[] = [],
-  worktreeScope = false,
-  requireAppliedInventory?: () => Promise<void>,
-): Promise<SidebarGroupRegistryReconciliation<T>> {
-  if (options?.groupMutation) return { rows };
-  if (options?.sidebarItemGroupId) groupId.parse(options.sidebarItemGroupId);
-  if (options?.sidebarItemGroupId && !options.newItemId)
-    throw new Error('Created item ID is required for a sidebar group');
-  const rowInventory = sidebarGroupInventory(
-    sidebarGroupRegistryItems(rows),
-    units.flatMap((unit) => unit.slice(1)),
-    worktreeScope ? workspaceId : undefined,
-    retainedItemIds,
-  );
-  // Rows the registry keeps but could not read stay live, so a write never
-  // prunes their membership or deletes the group they leave empty.
-  const inventory = rowInventory;
-  const envelope = await readSidebarItemGroupsEnvelope(workspaceId);
-  // Work Entry reconciliation runs before its canonical registry is replaced.
-  if (previousUnits === undefined)
-    previousUnits =
-      envelope === undefined
-        ? []
-        : (await readWorkEntriesFileStrict(workspaceId)).entries.map(
-            (entry) => [entry.id],
-          );
-  const previousOrder = previousUnits.flat();
-  // This first parse historically keeps ineligible rows until the final
-  // normalization below, so preserve that staging while projecting IDs.
-  // Previous rows' saved references resolve too, so a removed root keeps its
-  // membership until its children are promoted; liveness stays next-only.
-  const reconciliationInventory = {
-    ...sidebarGroupInventory(
-      sidebarGroupRegistryItems(rows),
-      [],
-      worktreeScope ? workspaceId : undefined,
-      [...retainedItemIds, ...previousOrder],
-    ),
-    liveItemIds: inventory.liveItemIds,
-    ineligibleItemIds: [],
-  };
-  const parsed = parseSidebarItemGroupsFile(
-    envelope,
-    sidebarGroupSavedReferenceInventory(reconciliationInventory, previousOrder),
-  );
-  if (parsed.status === 'unsupported-version') {
-    if (options?.sidebarItemGroupId)
-      throw new SidebarItemGroupsVersionError(parsed.version);
-    return { rows };
-  }
-  const savedGroups = parsed.status === 'ok' ? parsed.value.groups : [];
-  let groups = navOrderedGroups({
-    groups: currentSidebarItemGroupViews(
-      savedGroups,
-      reconciliationInventory,
-      previousOrder,
-    ),
-    order: previousOrder,
-  });
-  const previousCounts = new Map(
-    groups.map((group) => [group.id, group.memberIds.length]),
-  );
-  const live = new Set(inventory.liveItemIds);
-  const ineligible = new Set(inventory.ineligibleItemIds);
-  for (const group of groups) {
-    if (group.emptyAnchorId === undefined || live.has(group.emptyAnchorId))
-      continue;
-    const previousIndex = previousOrder.indexOf(group.emptyAnchorId);
-    delete group.emptyAnchorId;
-    if (previousIndex < 0) continue;
-    const anchor = previousOrder
-      .slice(previousIndex + 1)
-      .find((id) => live.has(id) && !ineligible.has(id));
-    if (anchor !== undefined) group.emptyAnchorId = anchor;
-  }
-  for (const group of groups) {
-    for (const previous of previousUnits) {
-      if (!group.memberIds.includes(previous[0] ?? '')) continue;
-      for (const item of previous.slice(1)) {
-        if (
-          units.some((unit) => unit[0] === item) &&
-          !group.memberIds.includes(item)
-        )
-          group.memberIds.push(item);
-      }
-    }
-  }
-  retainSlotsThroughRegistryReorder(
-    groups,
-    previousOrder,
-    rows.map(sidebarGroupItemId),
-    inventory,
-    previousUnits,
-  );
-  const creationItemId = options?.newItemId;
-  const creationMembershipChanged =
-    Boolean(options?.sidebarItemGroupId) ||
-    (creationItemId !== undefined &&
-      groups.some((group) => group.memberIds.includes(creationItemId)));
-  if (options?.newItemId) {
-    const group = groups.find(
-      (candidate) => candidate.id === options.sidebarItemGroupId,
-    );
-    if (
-      options.sidebarItemGroupId &&
-      (!group || inventory.ineligibleItemIds?.includes(options.newItemId))
-    )
-      throw new Error('Creation sidebar item group is unavailable');
-    // Root creation also reuses empty entries. Clear their old membership;
-    // only an explicit group destination attaches the acknowledged row.
-    for (const existing of groups)
-      existing.memberIds = existing.memberIds.filter(
-        (id) => id !== options.newItemId,
-      );
-    if (group) {
-      if (group.memberIds.length === 0) {
-        // Earlier empty headers sharing this displayed slot stay above the new member.
-        const rowOrder = rows.map(sidebarGroupItemId);
-        const slot = emptySlotIndex(
-          rowOrder,
-          groups,
-          units,
-          group.emptyAnchorId,
-        );
-        for (const preceding of groups) {
-          if (preceding === group) break;
-          if (
-            preceding.keepWhenEmpty &&
-            preceding.memberIds.length === 0 &&
-            emptySlotIndex(rowOrder, groups, units, preceding.emptyAnchorId) ===
-              slot
-          )
-            preceding.emptyAnchorId = options.newItemId;
-        }
-      }
-      group.memberIds.push(options.newItemId);
-      let first = rows.findIndex(
-        (row) =>
-          group.memberIds.includes(sidebarGroupItemId(row)) &&
-          sidebarGroupItemId(row) !== options.newItemId,
-      );
-      if (first < 0)
-        first = emptySlotIndex(
-          rows.map(sidebarGroupItemId),
-          groups,
-          units,
-          group.emptyAnchorId,
-        );
-      if (first < 0) first = rows.length;
-      const created = rows.find(
-        (row) => sidebarGroupItemId(row) === options.newItemId,
-      );
-      if (!created) throw new Error('Created sidebar item is unavailable');
-      const createdIndex = rows.indexOf(created);
-      rows = rows.filter(
-        (row) => sidebarGroupItemId(row) !== options.newItemId,
-      );
-      rows.splice(
-        Math.max(0, first - (createdIndex < first ? 1 : 0)),
-        0,
-        created,
-      );
-    }
-  }
-  groups = normalizeSidebarItemGroups(groups, inventory);
-  for (const group of groups) {
-    const previousCount = previousCounts.get(group.id);
-    if (previousCount !== undefined)
-      group.collapsed = resolveSidebarItemGroupCollapsed(group, previousCount);
-  }
-  const config = isBotProjectId(workspaceId)
-    ? undefined
-    : await readWorkspaceConfigDetailed(workspaceId);
-  const manual = !(
-    config?.authority === 'ok' && config.config.itemSortMode === 'last-updated'
-  );
-  const order = manual
-    ? normalizeGroupedOrder(rows.map(sidebarGroupItemId), groups, {
-        stackUnits: units,
-      })
-    : rows.map(sidebarGroupItemId);
-  groups = anchorKeptSidebarItemGroups(groups, order, {
-    stackUnits: units,
-    ineligibleItemIds: inventory.ineligibleItemIds,
-  });
-  const savedCurrentGroups = preserveSidebarItemGroupSavedReferences(
-    groups,
-    savedGroups,
-    inventory,
-  );
-  const changed =
-    JSON.stringify(envelope) !==
-      JSON.stringify({ version: 1, groups: savedCurrentGroups }) &&
-    (envelope !== undefined || savedCurrentGroups.length > 0);
-  // Metadata-only registry writes need no sidecar completeness evidence.
-  if (changed) await requireAppliedInventory?.();
-  const persist = changed
-    ? (): Promise<void> =>
-        writeSidebarItemGroups(workspaceId, savedCurrentGroups, inventory)
-    : undefined;
-  // Creation membership must precede first visibility. Lifecycle pruning can
-  // wait until its registry succeeds, so a failed pin/archive loses nothing.
-  const reconciliation: SidebarGroupRegistryReconciliation<T> =
-    creationMembershipChanged
-      ? {
-          rows,
-          beforeWrite: persist,
-          rollback: changed
-            ? (): Promise<void> =>
-                restoreSidebarItemGroupsEnvelope(workspaceId, envelope)
-            : undefined,
-        }
-      : { rows, afterWrite: persist };
-  if (!manual) return reconciliation;
-  return {
-    ...reconciliation,
-    rows: groups.length ? orderedRows(rows, order, sidebarGroupItemId) : rows,
-  };
-}
-
 /** Install before host writers run; observers never own registry persistence. */
 export function initializeSidebarItemGroups(): void {
-  setWorktreeRegistryReconciler(
-    async (
-      workspaceId,
-      current,
-      next,
-      options?: WorktreeRegistryWriteOptions,
-      retainedItemIds?: readonly string[],
-    ): Promise<SidebarGroupRegistryReconciliation<WorktreeData>> => {
-      const preferences = await readPreferencesFile();
-      return reconcileRegistry(
-        workspaceId,
-        next,
-        sidebarGroupStackUnits(next, preferences.groupChildBranchesWithBase),
-        options,
-        sidebarGroupStackUnits(current, preferences.groupChildBranchesWithBase),
-        retainedItemIds,
-        true,
-        () => requireAppliedWorktreeInventory(workspaceId),
-      );
+  const reconcilers = createSidebarGroupRegistryReconcilers<
+    WorktreeData,
+    CoworkWorkEntryData
+  >({
+    readEnvelope: (workspaceId) => readSidebarItemGroupsEnvelope(workspaceId),
+    write: (workspaceId, groups, inventory) =>
+      writeSidebarItemGroups(workspaceId, groups, inventory),
+    readPreference: async () =>
+      (await readPreferencesFile()).groupChildBranchesWithBase,
+    readSortMode: async (workspaceId) => {
+      const config = await readWorkspaceConfigDetailed(workspaceId);
+      return config.authority === 'ok' &&
+        config.config.itemSortMode === 'last-updated'
+        ? 'last-updated'
+        : 'manual';
     },
-  );
-  setWorkEntryRegistryReconciler(
-    (
-      workspaceId,
-      entries,
-      options,
-    ): Promise<SidebarGroupRegistryReconciliation<CoworkWorkEntryData>> =>
-      reconcileRegistry(
-        workspaceId,
-        entries,
-        entries.map((entry) => [entry.id]),
-        options,
-      ),
-  );
+    requireAppliedInventory: (workspaceId) =>
+      requireAppliedWorktreeInventory(workspaceId),
+    readWorkEntries: (workspaceId) => readWorkEntriesFileStrict(workspaceId),
+    parseGroupId: (value) => {
+      groupId.parse(value);
+    },
+    orderGroups: (state) => navOrderedGroups(state),
+    stackUnits: (rows, groupChildBranchesWithBase) =>
+      sidebarGroupStackUnits(rows, groupChildBranchesWithBase),
+  });
+  setWorktreeRegistryReconciler(reconcilers.worktrees);
+  setWorkEntryRegistryReconciler(reconcilers.workEntries);
 }
 
 /** Worktree rows a snapshot already read; without them the Work Entry registry is read. */
@@ -1230,8 +907,8 @@ export interface SidebarItemGroupProjectionRows {
 
 /**
  * Snapshot projection: no workspace mutation queue, registry lock or repair
- * write. Registry writers and the list IPC keep reconciling the sidecar. An
- * unsupported or unreadable sidecar must never hide its workspace.
+ * write. Registry writers keep reconciling the sidecar. An unsupported or
+ * unreadable sidecar must never hide its workspace.
  */
 export async function projectSidebarItemGroups(
   scope: SidebarItemGroupScope,

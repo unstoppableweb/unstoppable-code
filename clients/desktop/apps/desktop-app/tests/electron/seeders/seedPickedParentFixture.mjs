@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { stubOpenDialog } from '../helpers/nativeStubBridge.mjs';
 import { externalProjectCandidateIdFor } from './seedExternalProjectImportFixture.mjs';
 
 /** Real Git repositories; no provider stores or mocked discover responses. */
@@ -48,17 +49,9 @@ export function seedPickedParentFixture() {
 }
 
 export async function overridePickedFolder(electronApp, folder) {
-  await electronApp.evaluate(({ dialog }, selected) => {
-    globalThis.__can5487OriginalFolderDialog = dialog.showOpenDialog;
-    dialog.showOpenDialog = async () => ({
-      canceled: false,
-      filePaths: [selected],
-    });
-  }, folder);
-  return async () => {
-    await electronApp.evaluate(({ dialog }) => {
-      dialog.showOpenDialog = globalThis.__can5487OriginalFolderDialog;
-      delete globalThis.__can5487OriginalFolderDialog;
-    });
-  };
+  const stub = await stubOpenDialog(electronApp, {
+    filePaths: [folder],
+    once: false,
+  });
+  return () => stub.restore();
 }

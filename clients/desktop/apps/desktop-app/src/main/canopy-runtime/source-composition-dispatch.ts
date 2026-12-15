@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import {
-  CoreSharedContainerForkParamsSchema,
   CoreWorkspaceCompositionPromoteParamsSchema,
   CoreWorkspaceSourceChangesApplyParamsSchema,
   CoreWorkspaceSourceRepoInitializeParamsSchema,
@@ -9,7 +8,6 @@ import {
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
 import type { CoreSourceCompositionCommandName } from '@canopy/core-runtime/node/workspace/source-composition-commands';
-import type { SharedContainerForkRequest } from '@canopy/protocol/shared-containers';
 import type {
   ProjectApplySourceChangesRequest,
   WorkspaceApplySourceChangesRequest,
@@ -139,10 +137,6 @@ export interface ProjectedSourceCompositionCommands {
     },
     run: () => Promise<T>,
   ): Promise<T>;
-  fork<T>(
-    request: SharedContainerForkRequest,
-    run: () => Promise<T>,
-  ): Promise<T>;
 }
 
 /**
@@ -237,34 +231,6 @@ export function projectedSourceCompositionCommands(
       return project('core.worktree.branch.rename', run, () =>
         dispatcher.instruction('core.worktree.branch.rename', params.data, {
           caller: withGrant(target.caller, 'core.worktree.write'),
-          metadata: { idempotencyKey: key },
-        }),
-      );
-    },
-    fork(request, run) {
-      const key = randomUUID();
-      const { destination } = request;
-      const params = CoreSharedContainerForkParamsSchema.safeParse({
-        containerId: request.containerId,
-        revisionId: request.revisionId,
-        ...(request.organizationId !== undefined && {
-          organizationId: request.organizationId,
-        }),
-        sourceOwnerDisplayName: request.sourceOwnerDisplayName,
-        // The new workspace's parent directory is the host request's own.
-        destination:
-          destination.kind === 'existing-workspace'
-            ? destination
-            : { kind: destination.kind, owner: destination.owner },
-        ...(request.expectedPackageDigest !== undefined && {
-          expectedPackageDigest: request.expectedPackageDigest,
-        }),
-        _meta: { idempotencyKey: key },
-      });
-      if (!params.success) return run();
-      return project('core.sharedContainer.fork', run, () =>
-        dispatcher.instruction('core.sharedContainer.fork', params.data, {
-          caller: workspaceCaller,
           metadata: { idempotencyKey: key },
         }),
       );

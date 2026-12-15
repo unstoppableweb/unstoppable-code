@@ -172,13 +172,6 @@ async function locateExistingTurnFile(
 export interface TurnFileLocationsResolution {
   /** Files that exist as regular files inside a root, in transcript order. */
   located: TurnFileLocation[];
-  /** Canonically deduplicated mutations still in flight; never actionable. */
-  pending: TranscriptTurnFile[];
-  /** Source paths joined to each displayed pending path by scoped host identity. */
-  pendingPathAliases: readonly (readonly [
-    sourcePath: string,
-    pendingPath: string,
-  ])[];
   /**
    * True when a host check could not be completed for at least one file, as
    * opposed to the file being absent. Callers should not treat that as a
@@ -219,17 +212,7 @@ export async function resolveTurnFileLocations(
   const located = reconcileTurnFileRecords(
     results.flatMap((result) => (result.location ? [result] : [])),
   );
-  const pendingByIdentity = new Map(
-    located
-      .filter((entry) => entry.file.state === 'creating')
-      .map((entry) => [entry.identity, entry.file.path]),
-  );
   return {
-    pendingPathAliases: results.flatMap((result) => {
-      if (!result.location || result.file.state !== 'creating') return [];
-      const pendingPath = pendingByIdentity.get(result.identity);
-      return pendingPath ? [[result.file.path, pendingPath] as const] : [];
-    }),
     located: located
       .filter((entry) => entry.file.state === 'ready' && entry.available)
       .map(({ location, file }) => ({
@@ -238,17 +221,6 @@ export async function resolveTurnFileLocations(
         ...(file.change ? { change: file.change } : {}),
         ...(file.saved ? { saved: true } : {}),
       })),
-    pending: [
-      ...located
-        .filter((entry) => entry.file.state === 'creating')
-        .map((entry) => entry.file),
-      ...results.flatMap((result, index) => {
-        const file = files[index];
-        return !result.location && result.failed && file?.state === 'creating'
-          ? [file]
-          : [];
-      }),
-    ],
     failed: results.some((result) => result.failed === true),
   };
 }

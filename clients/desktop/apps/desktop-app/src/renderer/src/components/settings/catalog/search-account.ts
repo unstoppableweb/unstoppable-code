@@ -166,14 +166,6 @@ export const ACCOUNT_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     shown: (facts) => facts.hostedAccount,
   },
   {
-    id: 'billing-routing-estimate',
-    label: 'Model routing estimate',
-    tabId: 'models',
-    keywords: 'routing backtest savings estimate',
-    scrollTo: 'routing-backtest-card',
-    shown: (facts) => facts.hostedAccount,
-  },
-  {
     id: 'billing-invoices',
     label: 'Invoices',
     tabId: 'billing',

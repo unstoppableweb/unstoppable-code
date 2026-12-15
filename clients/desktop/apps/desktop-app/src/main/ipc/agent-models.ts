@@ -1,15 +1,8 @@
 import { invalidateAgentCatalogCompatibility } from '../remote-projection/agent-catalog-compatibility';
 import { BrowserWindow } from 'electron';
-import {
-  toShareOperationResult,
-  withShareStage,
-} from '../sharing/share-operation-result';
-import { recordSharedAgentInstall } from '../agents/agent-install-context';
-import {
-  agentResourceContextEnabled,
-  agentContextSnapshot,
-  assertAgentContextSnapshot,
-} from '../agents/resource-lanes';
+import type { ShareOperationResult } from '@canopy/protocol/sharing';
+import { shareFailureFromError } from '../sharing/share-operation-result';
+import { agentResourceContextEnabled } from '../agents/resource-lanes';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type {
@@ -20,10 +13,12 @@ import type {
   DeleteAgentModelRequest,
   DeleteSharedAgentRequest,
   ImportSharedAgentRequest,
+  ImportSharedAgentResponse,
   ListSharedAgentsRequest,
   SaveAgentModelRequest,
   SharedAgentDetail,
   SharedAgentDocument,
+  SharedAgentPublicShareInfo,
   UpdateSharedAgentRequest,
   DetectPublicAgentRequest,
   ImportPublicAgentRequest,
@@ -33,11 +28,12 @@ import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
 import { requireProviderForModel } from '@canopy/desktop-shared/types';
 import {
   getShareablePluginRefKey,
+  normalizeShareablePluginRef,
+  type PinnedShareablePluginRef,
   type ShareablePluginRef,
 } from '@canopy/protocol/plugins';
 import {
   isAgentDefaultBaseModel,
-  serializeSharedAgentForHash,
   validateSharedAgentDocument,
 } from '@canopy/protocol/agents';
 import { assertCanopyCloudCapability } from '../canopy-cloud/client';
@@ -45,54 +41,49 @@ import { registerIpcHandler } from './register';
 import { validateAgentModelId, validateId } from '../lib/validation';
 import { refreshAgentModelsFromStore } from '../lib/agent-models';
 import { broadcastModelRegistryUpdated } from '../models/model-registry';
+import { matchSharedImportRefs } from '../plugins/shareable-plugin-resolution';
 import {
-  loadShareablePluginCatalog,
-  resolveShareablePluginRefs,
-} from '../plugins/shareable-plugin-resolution';
-import {
-  createSharedAgent,
-  deleteSharedAgent,
   getSharedAgent,
-  getAgentPackage,
-  getAgentPackageBlob,
   getPublicAgentPackage,
   getPublicAgentPackageBlob,
-  listSharedAgents,
-  updateSharedAgent,
-  publishAgentPublicShare,
-  revokeAgentPublicShare,
+  pinnedPublicAgentPlugins,
 } from '../agents/canopy-server-client';
 import {
-  clearAgentRemoteMetadataByRemoteId,
+  assertBaseModel,
   deleteAgentModel,
   getAgentModel,
-  importSharedAgent,
-  findInstalledPublicAgent,
-  importPublicAgent,
-  uninstallPublicAgent,
   listAgentModels,
+  registerPublicAgentImport,
   saveAgentModel,
-  updateOrganizationAgentCopy,
-  writeAgentRemoteMetadata,
+  uninstallPublicAgent,
 } from '../agents/agent-model-store';
-import { mapPluginSelectionsToPortable } from '../plugins/workspace-template-authoring';
-import { prepareDesktopWorkspaceTemplateRefs } from '../plugins/workspace-template-import';
 import {
-  analyzeSubjectCapabilityPackage,
-  cancelPackageAnalysis,
-  createSubjectCapabilityPackage,
-  evaluatePipelinePackageRequirements,
-  probePipelinePackageRequirement,
-} from '../pipelines/pipeline-package-service';
+  getDaemonAgentDefinitionsRoute,
+  unwrapAgentDefinitionsError,
+} from '../canopy-runtime/daemon-agent-definitions-route';
+import {
+  getDaemonAgentSharingRoute,
+  isDefinitelyPreWriteAgentSharingError,
+  unwrapAgentSharingError,
+} from '../canopy-runtime/daemon-agent-sharing-route';
+import type {
+  CoreAgentPackageEnvironmentRequirement,
+  CoreAgentPackageRequirementAvailability,
+} from '@canopy/protocol/canopy-core';
+import {
+  pinnedRefKeys,
+  prepareSharedImportRefs,
+} from '../plugins/workspace-template-import';
+import { probePipelinePackageRequirement } from '../pipelines/pipeline-package-service';
 import { installSubjectCapabilityPackage } from '../skills/skill-package-install';
-import { findCapabilityPackageInstallByOwner } from '../pipelines/pipeline-package-install-store';
-import { getPipelinePackageInstallStorePath } from '../lib/paths';
 import {
   getMcpServerStatusByCatalogId,
   getMcpServerStatusByName,
 } from '../mcp/connection-status';
 import { sendToWebContents } from '../lib/web-contents-send';
 import { getMainWindow } from '../lib/main-window-focus';
+import { logMainProcessWarn } from '../lib/main-process-logging';
+import { classifyError } from '@canopy/protocol/app-errors';
 
 const AGENTS_CAPABILITY = 'agents-crud-v1';
 
@@ -133,19 +124,30 @@ async function localSelectionsFromShareableRefs(
   refs: ShareablePluginRef[],
   detail: Pick<SharedAgentDetail, 'agent'>,
 ): Promise<ChatTabPluginSelections> {
-  const resolved = await resolveAgentShareableRefs(refs, detail, false);
+  const resolved = await resolveAgentShareableRefs(refs, detail, 'preview');
+  // Only `agents:detect-public` asks (CAN-10090): a plugin missing here is an
+  // expected answer, not a defect. It still rejects, so the landing keeps
+  // treating the preset as possibly installed elsewhere and never
+  // auto-installs; the fixed text names no plugin.
   if (resolved.unmatchedRefs.length > 0) {
-    throw new Error(
-      `Shared Agent references unavailable plugin "${resolved.unmatchedRefs[0]}". Install it before importing this Agent.`,
+    throw classifyError(
+      new Error(
+        "This share uses a plugin that isn't installed here. Install the share to add it.",
+      ),
+      'external.shared_plugin_not_installed',
     );
   }
   return resolved.selections;
 }
 
+/**
+ * Matches (and with `install`, installs) a shared Agent's refs. Only the
+ * public import passes pinned refs, read by main itself (CAN-10044 P4).
+ */
 async function resolveAgentShareableRefs(
-  refs: ShareablePluginRef[],
+  refs: readonly PinnedShareablePluginRef[],
   detail: Pick<SharedAgentDetail, 'agent'>,
-  installMissing: boolean,
+  purpose: 'preview' | 'select' | 'install',
 ): Promise<{
   selections: ChatTabPluginSelections;
   matchedRefs: string[];
@@ -154,16 +156,15 @@ async function resolveAgentShareableRefs(
   const selections = emptySelections();
   if (refs.length === 0)
     return { selections, matchedRefs: [], unmatchedRefs: [] };
-  if (installMissing) await prepareDesktopWorkspaceTemplateRefs(refs);
-  const catalog = await loadShareablePluginCatalog();
-  // An inheriting Agent's provider is unknown until a chat starts.
-  const matches = resolveShareablePluginRefs(
-    refs,
-    catalog,
-    isAgentDefaultBaseModel(detail.agent.baseModel)
+  if (purpose === 'install') await prepareSharedImportRefs(refs);
+  const matches = await matchSharedImportRefs(refs, {
+    preview: purpose === 'preview',
+    pinnedKeys: pinnedRefKeys(refs),
+    // An inheriting Agent's provider is unknown until a chat starts.
+    ...(isAgentDefaultBaseModel(detail.agent.baseModel)
       ? {}
-      : { providerType: requireProviderForModel(detail.agent.baseModel) },
-  );
+      : { providerType: requireProviderForModel(detail.agent.baseModel) }),
+  });
   const matchedRefs: string[] = [];
   const unmatchedRefs: string[] = [];
   for (const match of matches) {
@@ -184,7 +185,7 @@ async function resolveAgentShareableRefs(
       });
     }
   }
-  if (installMissing && unmatchedRefs.length > 0) {
+  if (purpose === 'install' && unmatchedRefs.length > 0) {
     throw new Error(
       `Shared Agent references unavailable skill or plugin "${unmatchedRefs[0]}". Check the source and try again.`,
     );
@@ -194,15 +195,22 @@ async function resolveAgentShareableRefs(
 
 /**
  * Imports an organization's shared Agent for the organization capabilities
- * layer (CAN-6237, phase 10a): the shared Agent import a person's own
- * import uses, with no missing installs. It only saves the copy: the layer
- * records the copy first and then publishes it (`publishOrganizationAgentChanges`),
- * so a publication that fails never hides a copy it made.
+ * layer (CAN-6237, phase 10a): persisted through core-daemon's single
+ * `AgentDefinitionsStore` with no missing installs. It only saves the copy:
+ * the layer records the copy first and then publishes it
+ * (`publishOrganizationAgentChanges`), so a publication that fails never
+ * hides a copy it made.
  */
-export function importSharedAgentForOrganization(
+export async function importSharedAgentForOrganization(
   detail: SharedAgentDetail,
-): Promise<Awaited<ReturnType<typeof importSharedAgent>>> {
-  return importSharedAgentDetail(() => null, detail, false, false);
+): Promise<ImportSharedAgentResponse> {
+  try {
+    return await getDaemonAgentSharingRoute().importOrganizationAgent({
+      detail,
+    });
+  } catch (error) {
+    unwrapAgentSharingError(error);
+  }
 }
 
 /**
@@ -217,14 +225,15 @@ export async function updateOrganizationAgentFromShare(
   agentId: string,
   detail: SharedAgentDetail,
 ): Promise<boolean> {
-  const { selections } = await resolveAgentShareableRefs(
-    detail.agent.plugins,
-    detail,
-    false,
-  );
-  return (
-    (await updateOrganizationAgentCopy(agentId, detail, selections)) !== null
-  );
+  try {
+    const result = await getDaemonAgentSharingRoute().updateOrganizationCopy({
+      agentId,
+      detail,
+    });
+    return result.updated;
+  } catch (error) {
+    unwrapAgentSharingError(error);
+  }
 }
 
 /**
@@ -257,54 +266,19 @@ async function resolveAgentPackageMcpRefs(
   return Array.from(refs.values());
 }
 
-async function findInstalledPackagedPublicAgent(
-  document: SharedAgentDocument,
-  expectedSelections: ChatTabPluginSelections,
-  request: DetectPublicAgentRequest,
-): Promise<Awaited<ReturnType<typeof findInstalledPublicAgent>>> {
-  const exact = await findInstalledPublicAgent(
-    document,
-    expectedSelections,
-    request.externalId,
-    request.contentHash,
+async function probeAgentPackageRequirementsForDaemon(
+  requirements: readonly CoreAgentPackageEnvironmentRequirement[],
+): Promise<CoreAgentPackageRequirementAvailability[]> {
+  return Promise.all(
+    requirements.map(async (requirement) => {
+      const probed = await probePipelinePackageRequirement(requirement);
+      return {
+        id: requirement.id,
+        status: probed.status,
+        ...(probed.detail !== undefined ? { detail: probed.detail } : {}),
+      };
+    }),
   );
-  if (!request.package) return exact;
-
-  const candidatesById = new Map(
-    [...(exact ? [exact] : []), ...(await listAgentModels())]
-      .filter(
-        (candidate) =>
-          candidate.publicShareExternalId === request.externalId &&
-          candidate.publicShareContentHash === request.contentHash,
-      )
-      .map((candidate) => [candidate.id, candidate]),
-  );
-  const candidates = Array.from(candidatesById.values());
-  for (const candidate of candidates) {
-    const install = await findCapabilityPackageInstallByOwner(
-      getPipelinePackageInstallStorePath(),
-      { kind: 'agent', localId: candidate.id },
-    );
-    if (
-      !install ||
-      install.distributionMode === 'definition_only' ||
-      install.packageDigest !== request.package.digest ||
-      install.originExternalId !== request.externalId ||
-      install.localContentHash === undefined ||
-      install.localContentHash !== candidate.contentHash
-    ) {
-      continue;
-    }
-    if (exact?.id === candidate.id) return exact;
-    const packaged = await findInstalledPublicAgent(
-      document,
-      candidate.pluginSelections,
-      request.externalId,
-      request.contentHash,
-    );
-    if (packaged?.id === candidate.id) return packaged;
-  }
-  return null;
 }
 
 function validatedPublicAgent(request: unknown): SharedAgentDocument {
@@ -314,7 +288,17 @@ function validatedPublicAgent(request: unknown): SharedAgentDocument {
       : undefined;
   const validation = validateSharedAgentDocument(value);
   if (!validation.ok) throw new Error(validation.error);
-  return validation.document;
+  // CAN-10044 S1: a pin is read only from a source main checks itself, never
+  // from a document the renderer sends.
+  const { document } = validation;
+  return document.plugins.some((ref) => 'revision' in ref)
+    ? {
+        ...document,
+        plugins: document.plugins.map((ref) =>
+          'revision' in ref ? normalizeShareablePluginRef(ref) : ref,
+        ),
+      }
+    : document;
 }
 
 function validatePublicAgentProvenance(request: {
@@ -325,107 +309,6 @@ function validatePublicAgentProvenance(request: {
   if (typeof request.contentHash !== 'string' || !request.contentHash.trim()) {
     throw new Error('Invalid public Agent content hash');
   }
-}
-
-async function importSharedAgentDetail(
-  getWindow: () => BrowserWindow | null,
-  detail: SharedAgentDetail,
-  installMissing = false,
-  // False only for the organization layer, which publishes after recording.
-  publish = true,
-): Promise<Awaited<ReturnType<typeof importSharedAgent>>> {
-  const snapshot = agentResourceContextEnabled()
-    ? await agentContextSnapshot()
-    : undefined;
-  const { selections } = await resolveAgentShareableRefs(
-    detail.agent.plugins,
-    detail,
-    installMissing,
-  );
-  const pluginSelections = {
-    ...selections,
-    ...(installMissing && detail.package
-      ? { mcpServerRefs: await resolveAgentPackageMcpRefs(detail.package) }
-      : {}),
-  };
-  const packageSummary =
-    installMissing && detail.package ? detail.package : undefined;
-  const [download, agentsBeforeImport] = packageSummary
-    ? await Promise.all([
-        getAgentPackage(detail.id, packageSummary.digest),
-        listAgentModels(),
-      ])
-    : [undefined, []];
-  if (snapshot !== undefined) await assertAgentContextSnapshot(snapshot);
-  let response = await importSharedAgent(detail, pluginSelections);
-  if (packageSummary && download) {
-    const existing = agentsBeforeImport.find(
-      (agent) => agent.id === response.finalId,
-    );
-    await installSubjectCapabilityPackage({
-      owner: { kind: 'agent', localId: response.finalId },
-      originExternalId: detail.id,
-      packageRef: {
-        version: packageSummary.version,
-        digest: packageSummary.digest,
-      },
-      download,
-      fetchBlob: (sha256) =>
-        getAgentPackageBlob(detail.id, packageSummary.digest, sha256),
-      finalizeInstall: async (installed) => {
-        const skillRefs = new Map(
-          response.agent.pluginSelections.skillRefs.map((ref) => [
-            `${ref.sourceId}/${ref.skillName}`,
-            ref,
-          ]),
-        );
-        for (const skill of installed.installedSkills) {
-          skillRefs.set(`custom:app/${skill.localName}`, {
-            sourceId: 'custom:app',
-            skillName: skill.localName,
-          });
-        }
-        const agent = await saveAgentModel(
-          {
-            id: response.finalId,
-            name: response.agent.name,
-            baseModel: response.agent.baseModel,
-            instructions: response.agent.instructions,
-            pluginSelections: {
-              ...response.agent.pluginSelections,
-              skillRefs: Array.from(skillRefs.values()),
-            },
-          },
-          response.agent.importedContentHash,
-        );
-        response = { ...response, agent };
-        return agent.contentHash;
-      },
-      rollbackFinalization: async () => {
-        if (!existing) {
-          await deleteAgentModel(
-            response.finalId,
-            undefined,
-            response.agent.contentHash ?? '',
-          );
-          return;
-        }
-        const agent = await saveAgentModel(
-          {
-            id: existing.id,
-            name: existing.name,
-            baseModel: existing.baseModel,
-            instructions: existing.instructions,
-            pluginSelections: existing.pluginSelections,
-          },
-          response.agent.importedContentHash,
-        );
-        response = { ...response, agent };
-      },
-    });
-  }
-  if (publish) await refreshAfterAgentMutation(getWindow);
-  return response;
 }
 
 /** The window's agent save, which App Advisor's agents.create and .update share (CAN-6002). */
@@ -457,80 +340,84 @@ export async function deleteAgentForWindow(
   return changed;
 }
 
-/** The window's shared agent import, which App Advisor's agents.import_shared shares (CAN-6003). */
+/** The window's shared agent import, which App Advisor's agents.import_shared shares (CAN-6003, CAN-9909). */
 export async function importSharedAgentForWindow(
   request: ImportSharedAgentRequest,
   getWindow: () => BrowserWindow | null,
-): Promise<Awaited<ReturnType<typeof importSharedAgentDetail>>> {
+): Promise<ImportSharedAgentResponse> {
   validateId(request.agentId, 'shared agent id');
-  await assertAgentsSupported();
-  if (request.reviewedAgent && request.reviewedAgent.id !== request.agentId) {
-    throw new Error('Reviewed Agent does not match the requested Agent');
+  try {
+    const response = await getDaemonAgentSharingRoute().importShared(request);
+    await refreshAfterAgentMutation(getWindow);
+    return response;
+  } catch (error) {
+    unwrapAgentSharingError(error);
   }
-  const snapshot = agentResourceContextEnabled()
-    ? await agentContextSnapshot()
-    : undefined;
-  let detail = request.reviewedAgent;
-  if (!detail || snapshot !== undefined) {
-    // Under workspace context the reviewed snapshot is only a pin: the
-    // import still re-reads the share so its owner is authorized now.
-    const current = await getSharedAgent(request.agentId);
-    if (
-      detail &&
-      (detail.contentHash !== current.contentHash ||
-        detail.package?.digest !== current.package?.digest)
-    ) {
-      throw new Error(
-        'The shared Agent changed. Refresh and review it before importing.',
-      );
-    }
-    detail = current;
-  }
-  if (snapshot !== undefined) await assertAgentContextSnapshot(snapshot);
-  return importSharedAgentDetail(
-    getWindow,
-    detail,
-    request.installMissing === true,
-  );
 }
 
-/** The window's shared agent delete, which App Advisor's agents.delete_shared shares (CAN-6003). */
+/** The window's shared agent delete, which App Advisor's agents.delete_shared shares (CAN-6003, CAN-9909). */
 export async function deleteSharedAgentForWindow(
   request: DeleteSharedAgentRequest,
   getWindow: () => BrowserWindow | null,
 ): Promise<void> {
   validateId(request.agentId, 'shared agent id');
-  await assertAgentsSupported();
-  await deleteSharedAgent(request);
-  const clearedCount = await clearAgentRemoteMetadataByRemoteId(
-    request.agentId,
-  );
-  if (clearedCount > 0) {
-    await refreshAfterAgentMutation(getWindow);
+  try {
+    const { clearedCount } = await getDaemonAgentSharingRoute().delete({
+      agentId: request.agentId,
+    });
+    if (clearedCount > 0) {
+      await refreshAfterAgentMutation(getWindow);
+    }
+  } catch (error) {
+    unwrapAgentSharingError(error);
   }
 }
 
-/** The window's public agent link publish (CAN-6003). */
+/** The window's public agent link publish (CAN-6003, CAN-9909). */
 export async function publishAgentPublicShareForWindow(
   agentId: string,
-): Promise<Awaited<ReturnType<typeof publishAgentPublicShare>>> {
+): Promise<SharedAgentPublicShareInfo> {
   validateId(agentId, 'shared agent id');
-  await assertAgentsSupported();
-  return publishAgentPublicShare(agentId);
+  try {
+    const { publicShare } =
+      await getDaemonAgentSharingRoute().publishPublicShare({ agentId });
+    return publicShare;
+  } catch (error) {
+    unwrapAgentSharingError(error);
+  }
 }
 
-/** The window's public agent link revoke (CAN-6003). */
+/** The window's public agent link revoke (CAN-6003, CAN-9909). */
 export async function revokeAgentPublicShareForWindow(
   agentId: string,
 ): Promise<void> {
   validateId(agentId, 'shared agent id');
-  await assertAgentsSupported();
-  await revokeAgentPublicShare(agentId);
+  try {
+    await getDaemonAgentSharingRoute().revokePublicShare({ agentId });
+  } catch (error) {
+    unwrapAgentSharingError(error);
+  }
 }
+
+let unsubscribeAgentDefinitionEvents: (() => void) | undefined;
 
 export function registerAgentModelHandlers(
   getWindow: () => BrowserWindow | null,
 ): void {
+  // Follow `core.agentDefinitions.events` from core-daemon so changes from
+  // any caller refresh the model registry and notify renderer windows.
+  // Registration is idempotent: a second call replaces the subscription.
+  unsubscribeAgentDefinitionEvents?.();
+  unsubscribeAgentDefinitionEvents =
+    getDaemonAgentDefinitionsRoute().subscribeEvents(() => {
+      void refreshAfterAgentMutation(getWindow).catch((error: unknown) => {
+        logMainProcessWarn('[agents] refresh after an Agent change failed', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        broadcastModelRegistryUpdated();
+      });
+    });
+
   getWorkspaceContextService().subscribe(() => {
     invalidateAgentCatalogCompatibility();
     if (!agentResourceContextEnabled()) return;
@@ -581,20 +468,24 @@ export function registerAgentModelHandlers(
       const refs = await resolveAgentShareableRefs(
         agent.agent.plugins,
         agent,
-        false,
+        'preview',
       );
-      const readiness = agent.package
-        ? await evaluatePipelinePackageRequirements(
+      const requirementProbes = agent.package
+        ? await probeAgentPackageRequirementsForDaemon(
             agent.package.environmentRequirements,
-            probePipelinePackageRequirement,
           )
-        : null;
-      return {
-        agent,
-        matchedRefs: refs.matchedRefs,
-        unmatchedRefs: refs.unmatchedRefs,
-        requirements: readiness?.requirements ?? [],
-      };
+        : undefined;
+      try {
+        return await getDaemonAgentDefinitionsRoute().importReadiness({
+          agentId,
+          sharedAgent: agent,
+          matchedRefs: refs.matchedRefs,
+          unmatchedRefs: refs.unmatchedRefs,
+          ...(requirementProbes !== undefined ? { requirementProbes } : {}),
+        });
+      } catch (error) {
+        unwrapAgentDefinitionsError(error);
+      }
     },
   );
 
@@ -602,60 +493,45 @@ export function registerAgentModelHandlers(
     IPC_CHANNELS.agentsPackageAnalyze,
     async (_event, request: AnalyzeAgentCapabilityPackageRequest) => {
       validateAgentModelId(request.agentModelId, 'agent id');
-      const agent = await getAgentModel(request.agentModelId);
-      if (!agent) throw new Error('Agent not found');
-      const portable = await mapPluginSelectionsToPortable(
-        agent.pluginSelections,
-      );
-      const document: SharedAgentDocument = {
-        version: 1,
-        id: agent.id,
-        name: agent.name,
-        baseModel: agent.baseModel,
-        instructions: agent.instructions,
-        plugins: portable.refs,
-      };
-      const analysis = await analyzeSubjectCapabilityPackage({
-        rawContent: serializeSharedAgentForHash(document),
-        scopeKey: `agent:${agent.id}`,
-        selections: agent.pluginSelections,
-        promptTexts: [agent.instructions],
-        dismissedInvocations: request.dismissedInvocations,
-      });
-      const authorNotices = [
-        ...portable.unresolved,
-        ...((agent.pluginSelections.mcpHttpAuthPreferences?.length ?? 0) > 0
-          ? [
-              'MCP authentication preferences stay on this device and are not included in the share.',
-            ]
-          : []),
-      ];
-      return authorNotices.length > 0
-        ? {
-            ...analysis,
-            unpackageableSelectionLabels: Array.from(
-              new Set([
-                ...(analysis.unpackageableSelectionLabels ?? []),
-                ...authorNotices,
-              ]),
-            ),
-          }
-        : analysis;
+      try {
+        const { summary } =
+          await getDaemonAgentSharingRoute().analyzePackage(request);
+        return summary;
+      } catch (error) {
+        unwrapAgentSharingError(error);
+      }
     },
   );
   registerIpcHandler(
     IPC_CHANNELS.agentsPackageCancelAnalysis,
-    (_event, analysisId: string) => cancelPackageAnalysis(analysisId),
+    async (_event, analysisId: string) => {
+      try {
+        await getDaemonAgentSharingRoute().cancelPackageAnalysis({
+          analysisId,
+        });
+      } catch (error) {
+        unwrapAgentSharingError(error);
+      }
+    },
   );
   registerIpcHandler(
     IPC_CHANNELS.agentsPackageCommit,
-    (event, request: CommitAgentCapabilityPackageRequest) =>
-      toShareOperationResult(async () => {
-        await assertAgentsSupported();
-        return createSubjectCapabilityPackage(request, () =>
-          BrowserWindow.fromWebContents(event.sender),
+    async (event, request: CommitAgentCapabilityPackageRequest) => {
+      try {
+        return await getDaemonAgentSharingRoute().commitPackage(
+          request,
+          undefined,
+          () => BrowserWindow.fromWebContents(event.sender),
         );
-      }, 'prepare'),
+      } catch (error) {
+        return {
+          ok: false,
+          failure: shareFailureFromError(error, 'prepare', {
+            writeSent: false,
+          }),
+        };
+      }
+    },
   );
 
   registerIpcHandler(
@@ -666,7 +542,21 @@ export function registerAgentModelHandlers(
       const selections = await localSelectionsFromShareableRefs(agent.plugins, {
         agent,
       });
-      return findInstalledPackagedPublicAgent(agent, selections, request);
+      try {
+        const result = await getDaemonAgentDefinitionsRoute().detectPublic({
+          agent,
+          externalId: request.externalId,
+          contentHash: request.contentHash,
+          ...(request.package !== undefined
+            ? { package: request.package }
+            : {}),
+          resolvedPluginSelections: selections,
+          resourceContextEnabled: agentResourceContextEnabled(),
+        });
+        return result.agent;
+      } catch (error) {
+        unwrapAgentDefinitionsError(error);
+      }
     },
   );
 
@@ -674,28 +564,25 @@ export function registerAgentModelHandlers(
     IPC_CHANNELS.agentsPublicImportReadiness,
     async (_event, request: DetectPublicAgentRequest) => {
       validatePublicAgentProvenance(request);
-      validatedPublicAgent(request);
-      if (!request.package) {
-        return { status: 'ready' as const, requirements: [] };
+      const agent = validatedPublicAgent(request);
+      const requirementProbes = request.package
+        ? await probeAgentPackageRequirementsForDaemon(
+            request.package.environmentRequirements,
+          )
+        : undefined;
+      try {
+        return await getDaemonAgentDefinitionsRoute().publicImportReadiness({
+          agent,
+          externalId: request.externalId,
+          contentHash: request.contentHash,
+          ...(request.package !== undefined
+            ? { package: request.package }
+            : {}),
+          ...(requirementProbes !== undefined ? { requirementProbes } : {}),
+        });
+      } catch (error) {
+        unwrapAgentDefinitionsError(error);
       }
-      return {
-        ...(await evaluatePipelinePackageRequirements(
-          request.package.environmentRequirements,
-          probePipelinePackageRequirement,
-        )),
-        distributionMode: 'package' as const,
-        ...(request.package.publisherNotes
-          ? { publisherNotes: request.package.publisherNotes }
-          : {}),
-        includedResources: request.package.resources.map(
-          ({ id, displayName, kind, executableFiles }) => ({
-            id,
-            displayName,
-            kind,
-            ...(executableFiles ? { executableFiles } : {}),
-          }),
-        ),
-      };
     },
   );
 
@@ -706,9 +593,13 @@ export function registerAgentModelHandlers(
       const agent = validatedPublicAgent(request);
       const { selections: portableSelections } =
         await resolveAgentShareableRefs(
-          agent.plugins,
+          await pinnedPublicAgentPlugins(
+            request.externalId,
+            request.contentHash,
+            agent,
+          ),
           { agent },
-          request.installMissing === true,
+          request.installMissing === true ? 'install' : 'select',
         );
       const selections = {
         ...portableSelections,
@@ -718,20 +609,28 @@ export function registerAgentModelHandlers(
             }
           : {}),
       };
-      const installed =
-        request.installMissing && request.package
-          ? await findInstalledPackagedPublicAgent(agent, selections, request)
-          : null;
-      if (installed) return installed;
-      const existing =
-        request.installMissing && request.package
-          ? await findInstalledPublicAgent(
+      const resourceContextEnabled = agentResourceContextEnabled();
+      if (request.installMissing && request.package) {
+        let alreadyInstalled: AgentModelDefinition | null;
+        try {
+          alreadyInstalled = (
+            await getDaemonAgentDefinitionsRoute().detectPublic({
               agent,
-              selections,
-              request.externalId,
-              request.contentHash,
-            )
-          : null;
+              externalId: request.externalId,
+              contentHash: request.contentHash,
+              package: request.package,
+              resolvedPluginSelections: selections,
+              resourceContextEnabled,
+            })
+          ).agent;
+        } catch (error) {
+          unwrapAgentDefinitionsError(error);
+        }
+        if (alreadyInstalled) {
+          registerPublicAgentImport(alreadyInstalled);
+          return alreadyInstalled;
+        }
+      }
       const packageDownload =
         request.installMissing && request.package
           ? await getPublicAgentPackage(
@@ -739,12 +638,36 @@ export function registerAgentModelHandlers(
               request.package.digest,
             )
           : undefined;
-      let imported = await importPublicAgent(
-        agent,
-        selections,
-        request.externalId,
-        request.contentHash,
-      );
+      assertBaseModel(agent.baseModel);
+      let importResult: Awaited<
+        ReturnType<
+          ReturnType<typeof getDaemonAgentDefinitionsRoute>['importPublic']
+        >
+      >;
+      try {
+        importResult = await getDaemonAgentDefinitionsRoute().importPublic({
+          agent,
+          externalId: request.externalId,
+          contentHash: request.contentHash,
+          ...(request.package !== undefined
+            ? { package: request.package }
+            : {}),
+          ...(request.installMissing !== undefined
+            ? { installMissing: request.installMissing }
+            : {}),
+          resolvedPluginSelections: selections,
+          resourceContextEnabled,
+        });
+      } catch (error) {
+        unwrapAgentDefinitionsError(error);
+      }
+      if (importResult.alreadyInstalled) {
+        registerPublicAgentImport(importResult.agent);
+        return importResult.agent;
+      }
+      let imported = importResult.agent;
+      const existing = importResult.existingBeforeImport;
+      registerPublicAgentImport(imported);
       if (request.installMissing && request.package && packageDownload) {
         const packageSummary = request.package;
         await installSubjectCapabilityPackage({
@@ -833,52 +756,90 @@ export function registerAgentModelHandlers(
   registerIpcHandler(
     IPC_CHANNELS.agentsSharedList,
     async (_event, request: ListSharedAgentsRequest) => {
-      await assertAgentsSupported();
-      return listSharedAgents(request);
+      try {
+        return await getDaemonAgentSharingRoute().list(request);
+      } catch (error) {
+        unwrapAgentSharingError(error);
+      }
     },
   );
   registerIpcHandler(
     IPC_CHANNELS.agentsSharedGet,
     async (_event, id: string) => {
       validateId(id, 'shared agent id');
-      await assertAgentsSupported();
-      return getSharedAgent(id);
+      try {
+        const { agent } = await getDaemonAgentSharingRoute().get({
+          agentId: id,
+        });
+        return agent;
+      } catch (error) {
+        unwrapAgentSharingError(error);
+      }
     },
   );
   registerIpcHandler(
     IPC_CHANNELS.agentsSharedCreate,
-    (_event, request: CreateSharedAgentRequest) =>
-      toShareOperationResult(async () => {
-        await withShareStage('access', assertAgentsSupported);
-        const detail = await createSharedAgent(request);
-        await recordSharedAgentInstall(detail, detail.agent.id);
-        await writeAgentRemoteMetadata({
-          id: detail.agent.id,
-          remoteId: detail.id,
-          remoteAccountId: detail.createdBy.id,
-          remoteContentHash: detail.contentHash,
-        });
-        await refreshAfterAgentMutation(getWindow);
-        return detail;
-      }),
+    async (
+      _event,
+      request: CreateSharedAgentRequest,
+    ): Promise<ShareOperationResult<SharedAgentDetail>> => {
+      let result: ShareOperationResult<SharedAgentDetail>;
+      try {
+        result = await getDaemonAgentSharingRoute().create(request);
+      } catch (error) {
+        return {
+          ok: false,
+          failure: shareFailureFromError(error, 'publish', {
+            writeSent: !isDefinitelyPreWriteAgentSharingError(error),
+          }),
+        };
+      }
+      if (result.ok) {
+        try {
+          await refreshAfterAgentMutation(getWindow);
+        } catch (error) {
+          return {
+            ok: false,
+            failure: shareFailureFromError(error, 'finish', {
+              writeSent: true,
+            }),
+          };
+        }
+      }
+      return result;
+    },
   );
   registerIpcHandler(
     IPC_CHANNELS.agentsSharedUpdate,
-    (_event, request: UpdateSharedAgentRequest) => {
+    async (
+      _event,
+      request: UpdateSharedAgentRequest,
+    ): Promise<ShareOperationResult<SharedAgentDetail>> => {
       validateId(request.agentId, 'shared agent id');
-      return toShareOperationResult(async () => {
-        await withShareStage('access', assertAgentsSupported);
-        const detail = await updateSharedAgent(request);
-        await recordSharedAgentInstall(detail, detail.agent.id);
-        await writeAgentRemoteMetadata({
-          id: detail.agent.id,
-          remoteId: detail.id,
-          remoteAccountId: detail.createdBy.id,
-          remoteContentHash: detail.contentHash,
-        });
-        await refreshAfterAgentMutation(getWindow);
-        return detail;
-      });
+      let result: ShareOperationResult<SharedAgentDetail>;
+      try {
+        result = await getDaemonAgentSharingRoute().update(request);
+      } catch (error) {
+        return {
+          ok: false,
+          failure: shareFailureFromError(error, 'publish', {
+            writeSent: !isDefinitelyPreWriteAgentSharingError(error),
+          }),
+        };
+      }
+      if (result.ok) {
+        try {
+          await refreshAfterAgentMutation(getWindow);
+        } catch (error) {
+          return {
+            ok: false,
+            failure: shareFailureFromError(error, 'finish', {
+              writeSent: true,
+            }),
+          };
+        }
+      }
+      return result;
     },
   );
   registerIpcHandler(

@@ -50,10 +50,13 @@ export interface SqliteStoreMethodContext {
   readonly readOnly: boolean;
 }
 
-/** What a migration step gets: schema statements inside its transaction. */
+/**
+ * SQL inside the migration transaction. A step can create tables and indexes
+ * and add columns. It can write rows only in tables it creates.
+ */
 export interface SqliteStoreMigrationContext {
   readonly sql: SqliteStoreStatements;
-  /** Runs DDL. Transaction control here fails the step. */
+  /** Runs migration SQL. Trigger creation and transaction control fail the step. */
   exec(sql: string): void;
 }
 

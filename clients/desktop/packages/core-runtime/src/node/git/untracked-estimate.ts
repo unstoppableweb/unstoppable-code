@@ -1,4 +1,4 @@
-import { constants } from 'node:fs';
+import { constants, type BigIntStats } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import {
@@ -21,21 +21,40 @@ const BINARY_SNIFF_BYTES = 8000;
 const NO_CHANGE: GitUntrackedEstimate = { insertions: 0, binary: false };
 const CONFINED: GitUntrackedEstimate = { ...NO_CHANGE, confined: true };
 
+function sameFileIdentity(a: BigIntStats, b: BigIntStats): boolean {
+  return a.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
+}
+
 async function estimateOne(filePath: string): Promise<GitUntrackedEstimate> {
-  const initialStats = await lstat(filePath);
-  if (!initialStats.isFile()) return NO_CHANGE;
-  if (initialStats.size > GIT_UNTRACKED_ESTIMATE_MAX_FILE_BYTES)
+  const initialStats = await lstat(filePath, { bigint: true });
+  if (initialStats.isSymbolicLink() || !initialStats.isFile()) return NO_CHANGE;
+  if (
+    initialStats.size < 0n ||
+    initialStats.size > BigInt(GIT_UNTRACKED_ESTIMATE_MAX_FILE_BYTES)
+  )
     return NO_CHANGE;
 
-  const handle = await open(
-    filePath,
-    constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW,
-  );
+  const noFollow = constants.O_NOFOLLOW ?? 0;
+  const nonBlock = constants.O_NONBLOCK ?? 0;
+  const handle = await open(filePath, constants.O_RDONLY | nonBlock | noFollow);
   try {
-    const openedStats = await handle.stat();
-    if (!openedStats.isFile()) return NO_CHANGE;
-    if (openedStats.size > GIT_UNTRACKED_ESTIMATE_MAX_FILE_BYTES)
+    const openedStats = await handle.stat({ bigint: true });
+    if (!openedStats.isFile() || !sameFileIdentity(openedStats, initialStats))
       return NO_CHANGE;
+    if (
+      openedStats.size < 0n ||
+      openedStats.size > BigInt(GIT_UNTRACKED_ESTIMATE_MAX_FILE_BYTES)
+    )
+      return NO_CHANGE;
+    if (noFollow === 0) {
+      const currentStats = await lstat(filePath, { bigint: true });
+      if (
+        currentStats.isSymbolicLink() ||
+        !currentStats.isFile() ||
+        !sameFileIdentity(currentStats, openedStats)
+      )
+        return NO_CHANGE;
+    }
     const buffer = Buffer.allocUnsafe(
       GIT_UNTRACKED_ESTIMATE_MAX_FILE_BYTES + 1,
     );

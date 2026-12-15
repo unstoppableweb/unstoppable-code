@@ -34,6 +34,142 @@ import { seededWorktreeIdentity } from './seededWorktreeIdentity.mjs';
 const UNSUPPORTED_VM_WARNING =
   "The vm module of Node.js is unsupported in Electron's renderer process";
 
+const INVOKE_OBSERVER_REGISTRY_KEY =
+  'canopy.e2e.preloadRuntimeBoundary.invokeObservers.v1';
+
+let nextInvokeObserverId = 1;
+
+/**
+ * Observes every call and settled outcome on an IPC invoke channel in the
+ * Electron main process without replacing or suppressing the real handler.
+ *
+ * Wraps the registered `ipcMain._invokeHandlers` entry in place. Always call
+ * `restore()` in a `finally` block.
+ */
+async function observeInvokeChannel(
+  electronApp,
+  channel,
+  { captureRequest = false } = {},
+) {
+  const observerId = `${channel}#${nextInvokeObserverId++}`;
+  await electronApp.evaluate(
+    ({ ipcMain }, config) => {
+      const registrySymbol = Symbol.for(config.registryKey);
+      const calls = [];
+      const invokeWithObservation = async (forward, event, ...payloadArgs) => {
+        const record = {
+          ...(config.captureRequest
+            ? { request: JSON.stringify(payloadArgs) }
+            : {}),
+          outcome: null,
+        };
+        calls.push(record);
+        try {
+          const result = await forward(event, ...payloadArgs);
+          record.outcome = { ok: true, result };
+          return result;
+        } catch (error) {
+          record.outcome = { ok: false, error: String(error) };
+          throw error;
+        }
+      };
+
+      const original = ipcMain._invokeHandlers.get(config.channel);
+      if (typeof original !== 'function') {
+        throw new Error(`Missing ${config.channel} handler`);
+      }
+      const wrapped = (event, ...payloadArgs) =>
+        invokeWithObservation(
+          (fwdEvent, ...fwdArgs) => original(fwdEvent, ...fwdArgs),
+          event,
+          ...payloadArgs,
+        );
+      ipcMain.removeHandler(config.channel);
+      try {
+        ipcMain.handle(config.channel, wrapped);
+      } catch (error) {
+        try {
+          ipcMain.handle(config.channel, original);
+        } catch {
+          // Preserve the original install failure.
+        }
+        throw error;
+      }
+      const installed = ipcMain._invokeHandlers.get(config.channel);
+      let restored = false;
+      const restore = () => {
+        if (restored) return;
+        if (
+          installed !== undefined &&
+          ipcMain._invokeHandlers.get(config.channel) === installed
+        ) {
+          ipcMain.removeHandler(config.channel);
+          ipcMain.handle(config.channel, original);
+        }
+        restored = true;
+      };
+
+      let registry = globalThis[registrySymbol];
+      if (!(registry instanceof Map)) {
+        registry = new Map();
+        globalThis[registrySymbol] = registry;
+      }
+      registry.set(config.observerId, { calls, restore });
+    },
+    {
+      registryKey: INVOKE_OBSERVER_REGISTRY_KEY,
+      observerId,
+      channel,
+      captureRequest,
+    },
+  );
+
+  let restored = false;
+  return {
+    async readCalls() {
+      return electronApp.evaluate(
+        (_electron, config) => {
+          const registry = globalThis[Symbol.for(config.registryKey)];
+          const entry = registry?.get(config.observerId);
+          return entry ? entry.calls.map((call) => ({ ...call })) : [];
+        },
+        { registryKey: INVOKE_OBSERVER_REGISTRY_KEY, observerId },
+      );
+    },
+    async readSettledOutcomes() {
+      return electronApp.evaluate(
+        (_electron, config) => {
+          const registry = globalThis[Symbol.for(config.registryKey)];
+          const entry = registry?.get(config.observerId);
+          if (!entry) return [];
+          return entry.calls
+            .filter((call) => call.outcome !== null)
+            .map((call) => call.outcome);
+        },
+        { registryKey: INVOKE_OBSERVER_REGISTRY_KEY, observerId },
+      );
+    },
+    async restore() {
+      if (restored) return;
+      await electronApp.evaluate(
+        (_electron, config) => {
+          const registrySymbol = Symbol.for(config.registryKey);
+          const registry = globalThis[registrySymbol];
+          const entry = registry?.get(config.observerId);
+          if (!entry) return;
+          entry.restore();
+          registry.delete(config.observerId);
+          if (registry.size === 0) {
+            Reflect.deleteProperty(globalThis, registrySymbol);
+          }
+        },
+        { registryKey: INVOKE_OBSERVER_REGISTRY_KEY, observerId },
+      );
+      restored = true;
+    },
+  };
+}
+
 /** User messages carrying `prompt` across every Cowork task's chats. */
 async function countSentPrompts(window, prompt) {
   return window.evaluate(async (prompt) => {
@@ -383,6 +519,266 @@ test('desktop preload avoids renderer vm and still exposes the IPC bridge', asyn
   }
 });
 
+test.describe('quit with an unanswering background service (CAN-8969)', () => {
+  /**
+   * CAN-8969: a quit never waits long on a background service that has stopped
+   * answering or has gone.
+   *
+   * Safety: only the daemon this test's own app launched, on this test's own
+   * fresh data root, is ever signalled. Its PID is read from that data root's
+   * descriptor and must be a descendant of this launch's supervised process
+   * tree, or the test fails without signalling anything. A stopped daemon is
+   * resumed and ended in `finally` only while its PID still has the start time
+   * recorded before the first signal; a killed one gets no further signal.
+   * Nothing is signalled by name.
+   */
+
+  test.skip(
+    process.platform !== 'darwin',
+    'The daemon-held operation ledger is macOS only.',
+  );
+
+  /** The quit stages that write the operation ledger on every quit. */
+  const LEDGER_STAGES = ['pipeline-recovery', 'delegation', 'chat-recovery'];
+  /** Runs only while startup recovery is still going. */
+  const STARTUP_RECOVERY_STAGE = 'startup-recovery';
+  /** How much longer than a bound the harness waits before forcing the close. */
+  const FORCED_CLOSE_SLACK_MS = 10_000;
+  /** REMOTE_OPERATION_QUIT_BUDGET_MS plus 2 s of slack, per stage. */
+  const LEDGER_STAGE_WITHIN_MS = 7_000;
+  /** With the daemon stopped, the whole quit still ends within this. */
+  const STOPPED_QUIT_WITHIN_MS = 90_000;
+  /** With the daemon gone, the whole quit ends within this. */
+  const GONE_QUIT_WITHIN_MS = 15_000;
+
+  /** The daemon serving `userDataDir`, from its own descriptor. */
+  function daemonPid(userDataDir) {
+    const descriptor = path.join(
+      realpathSync(userDataDir),
+      'runtime',
+      'core.json',
+    );
+    if (!existsSync(descriptor)) return undefined;
+    const { pid } = JSON.parse(readFileSync(descriptor, 'utf8'));
+    return Number.isInteger(pid) && pid > 1 ? pid : undefined;
+  }
+
+  /**
+   * `pid`'s start time, the identity a reused PID can't share, when `pid`
+   * descends from `rootPid` by its parent chain; otherwise undefined.
+   */
+  async function ownStartTime(pid, rootPid) {
+    const { listPosixProcessStates } = await import('./launchCanopy.mjs');
+    const rows = await listPosixProcessStates();
+    const parents = new Map(rows.map((row) => [row.pid, row.parentPid]));
+    for (let at = pid, hops = 0; at > 1 && hops < 64; hops += 1)
+      if (at === rootPid) return rows.find((row) => row.pid === pid)?.startTime;
+      else at = parents.get(at) ?? 0;
+    return undefined;
+  }
+
+  /** Whether `pid` is still the process that started at `startTime`. */
+  async function isSameProcess(pid, startTime) {
+    const { listPosixProcessStates } = await import('./launchCanopy.mjs');
+    const row = (await listPosixProcessStates()).find(
+      (each) => each.pid === pid,
+    );
+    return row !== undefined && row.startTime === startTime;
+  }
+
+  /** main.log's [shutdown] records, each one log entry of possibly many lines. */
+  function shutdownRecords(userDataDir) {
+    const log = readFileSync(
+      path.join(userDataDir, 'logs', 'main.log'),
+      'utf8',
+    );
+    return log
+      .split(/\n(?=\[\d{4}-\d{2}-\d{2} )/)
+      .filter((entry) => entry.includes('[shutdown]'));
+  }
+
+  /**
+   * Each [shutdown] stage's last reported status and elapsed ms. main.log
+   * writes each event as an inspected object across several lines, not JSON.
+   */
+  function shutdownStages(userDataDir) {
+    const stages = new Map();
+    for (const record of shutdownRecords(userDataDir)) {
+      const field = (name) =>
+        new RegExp(`\\b${name}: '([^']*)'`).exec(record)?.[1];
+      if (field('kind') !== 'runtime_cleanup_stage') continue;
+      const stage = field('cleanupStage');
+      const status = field('cleanupStatus');
+      const elapsed = /\bcleanupElapsedMs: (\d+)/.exec(record)?.[1];
+      if (!stage || !status) continue;
+      stages.set(stage, {
+        status,
+        elapsedMs: elapsed === undefined ? undefined : Number(elapsed),
+      });
+    }
+    return stages;
+  }
+
+  /** The stages main.log last reported as stalled, in the order they started. */
+  function stalledStages(stages) {
+    return [...stages]
+      .filter(([, seen]) => seen.status === 'stalled')
+      .map(([stage]) => stage);
+  }
+
+  /** On a failure, keeps the quit's [shutdown] records with the test's report. */
+  async function attachShutdownRecords(userDataDir) {
+    let body;
+    try {
+      body = shutdownRecords(userDataDir).join('\n');
+    } catch (error) {
+      body = `main.log could not be read: ${String(error)}`;
+    }
+    await test.info().attach('main.log [shutdown] records', {
+      body,
+      contentType: 'text/plain',
+    });
+    // The job log keeps the whole text; the report shows only its start.
+    process.stdout.write(`main.log [shutdown] records:\n${body}\n`);
+  }
+
+  /**
+   * Launches the app on a fresh data root, signals only its own daemon with
+   * `signal`, quits, and returns how long Electron took to exit, in ms. The
+   * harness forces the close only `FORCED_CLOSE_SLACK_MS` past `withinMs`, so a
+   * forced close always reads as a quit past its bound.
+   */
+  async function quitWithDaemon(signal, withinMs) {
+    const { seedDemoWorkspaces } = await import('./demoWorkspaces.mjs');
+    const userDataDir = mkdtempSync(
+      path.join(os.tmpdir(), 'canopy-quit-bound-'),
+    );
+    seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
+    let electronApp;
+    /** The stopped daemon to resume and end in `finally`, by its identity. */
+    let stopped;
+    try {
+      const launched = await launchCanopy({ userDataDir });
+      electronApp = launched.electronApp;
+      const window = await electronApp.firstWindow();
+      await new CanopyAppDriver(window).waitForShell({ timeout: 60_000 });
+      await expect
+        .poll(() => daemonPid(userDataDir), { timeout: 60_000 })
+        .toBeTruthy();
+      const pid = daemonPid(userDataDir);
+      // Never a daemon this launch didn't start: fail before any signal.
+      const startTime = await ownStartTime(pid, launched.supervisedTreePid);
+      expect(startTime).toBeTruthy();
+
+      process.kill(pid, signal);
+      // A killed daemon gets nothing more: its PID may be reused.
+      if (signal === 'SIGSTOP') stopped = { pid, startTime };
+      const quitStarted = Date.now();
+      const exitedAt = new Promise((resolve) => {
+        electronApp.process().once('exit', () => resolve(Date.now()));
+      });
+      await closeCanopy(electronApp, userDataDir, {
+        keepUserData: true,
+        gracefulCloseTimeoutMs: withinMs + FORCED_CLOSE_SLACK_MS,
+      });
+      electronApp = undefined;
+      const quitMs = (await exitedAt) - quitStarted;
+      test.info().annotations.push({
+        type: 'quit-wall-time-ms',
+        description: String(quitMs),
+      });
+      return { userDataDir, quitMs };
+    } finally {
+      // Only while the PID is still that daemon: the quit may have reaped it.
+      if (stopped && (await isSameProcess(stopped.pid, stopped.startTime)))
+        for (const name of ['SIGCONT', 'SIGKILL'])
+          try {
+            process.kill(stopped.pid, name);
+          } catch (error) {
+            if (error.code !== 'ESRCH') console.error(error);
+          }
+      if (electronApp) await closeCanopy(electronApp, userDataDir);
+    }
+  }
+
+  test('a stopped daemon holds no ledger stage past its budget', async () => {
+    test.setTimeout(240_000);
+    const { userDataDir } = await quitWithDaemon(
+      'SIGSTOP',
+      STOPPED_QUIT_WITHIN_MS,
+    );
+    try {
+      const stages = shutdownStages(userDataDir);
+      // A stage this pull request does not bound can hold the quit before any
+      // ledger stage starts (CAN-9472). Then no ledger stage can be measured,
+      // and the stage that held the quit must be named.
+      if (!LEDGER_STAGES.some((stage) => stages.has(stage))) {
+        await attachShutdownRecords(userDataDir);
+        const stalled = stalledStages(stages);
+        expect(stalled, 'the stage that held the quit').not.toEqual([]);
+        test.skip(
+          true,
+          `The quit was held before its ledger stages by ${stalled.join(', ')} (CAN-9472).`,
+        );
+      }
+      const started = stages.has(STARTUP_RECOVERY_STAGE)
+        ? [STARTUP_RECOVERY_STAGE]
+        : [];
+      // Each stage must have ended: one still waiting when the app closed,
+      // or never reached, fails.
+      const unended = [...started, ...LEDGER_STAGES].filter((stage) => {
+        const seen = stages.get(stage);
+        return (
+          !seen ||
+          !['completed', 'failed'].includes(seen.status) ||
+          !(seen.elapsedMs <= LEDGER_STAGE_WITHIN_MS)
+        );
+      });
+      if (unended.length > 0) await attachShutdownRecords(userDataDir);
+      for (const stage of [...started, ...LEDGER_STAGES]) {
+        const seen = stages.get(stage);
+        expect(seen, stage).toBeDefined();
+        expect(['completed', 'failed'], stage).toContain(seen.status);
+        expect(seen.elapsedMs, stage).toBeLessThanOrEqual(
+          LEDGER_STAGE_WITHIN_MS,
+        );
+      }
+    } finally {
+      await removeTestDataDir(userDataDir);
+    }
+  });
+
+  test('a stopped daemon lets the app quit within ninety seconds', async () => {
+    test.setTimeout(240_000);
+    const { userDataDir, quitMs } = await quitWithDaemon(
+      'SIGSTOP',
+      STOPPED_QUIT_WITHIN_MS,
+    );
+    try {
+      if (quitMs >= STOPPED_QUIT_WITHIN_MS)
+        await attachShutdownRecords(userDataDir);
+      expect(quitMs).toBeLessThan(STOPPED_QUIT_WITHIN_MS);
+    } finally {
+      await removeTestDataDir(userDataDir);
+    }
+  });
+
+  test('a daemon that is gone lets the app quit within fifteen seconds', async () => {
+    test.setTimeout(240_000);
+    const { userDataDir, quitMs } = await quitWithDaemon(
+      'SIGKILL',
+      GONE_QUIT_WITHIN_MS,
+    );
+    try {
+      if (quitMs > GONE_QUIT_WITHIN_MS)
+        await attachShutdownRecords(userDataDir);
+      expect(quitMs).toBeLessThanOrEqual(GONE_QUIT_WITHIN_MS);
+    } finally {
+      await removeTestDataDir(userDataDir);
+    }
+  });
+});
+
 const RECOVERY_PROJECT_ID = 'recovery-proof';
 const RECOVERY_WORKTREE_ID = 'recovery-task';
 
@@ -446,7 +842,9 @@ function stageRecoveryRuntime({
   cpSync(path.join(repoRoot, outDir), path.join(runtimeRoot, outDir), {
     recursive: true,
   });
-  for (const member of ['node_modules', 'resources']) {
+  // The kept Home draft starts a real turn after recovery. Its tools resolve
+  // from the private runtime's bin directory, including on Linux without a PATH fallback.
+  for (const member of ['node_modules', 'resources', '.cache/bin']) {
     symlinkSync(
       path.join(repoRoot, member),
       path.join(runtimeRoot, member),
@@ -524,6 +922,48 @@ async function cleanUpRecoveryFixture({
 test.describe('native background service recovery', () => {
   test.describe.configure({ retries: 0 });
 
+  // A latched Files route must refuse the read until the daemon recovers.
+  function expectRootsUnavailable(readRoots) {
+    return expect(readRoots()).rejects.toThrow(
+      /file-tree:roots.*Couldn't read files because the background service is unavailable/,
+    );
+  }
+
+  // The Git prerequisite cannot be verified during a failed startup
+  // handoff. Recovery must be usable before the shell or its toasts mount.
+  async function expectStartupRecovery(window) {
+    const notice = window.getByTestId('git-gate-error');
+    await expect(notice).toBeVisible({ timeout: 30_000 });
+    const restart = notice.getByRole('button', {
+      name: 'Restart app',
+      exact: true,
+    });
+    await expect(restart).toBeEnabled();
+    await expect(restart).toBeInViewport({ ratio: 1 });
+    // A shrink-wrapped notice can leave the button visible but clip its label.
+    expect(
+      await restart.evaluate(
+        (button) => button.scrollWidth <= button.clientWidth,
+      ),
+    ).toBe(true);
+    await expect(
+      notice.getByRole('button', { name: 'Copy diagnostics' }),
+    ).toBeVisible();
+    await expect(notice.getByRole('button', { name: 'Try again' })).toHaveCount(
+      0,
+    );
+    await expect(window.getByTestId('app-sidebar')).toHaveCount(0);
+    return { notice, restart };
+  }
+
+  async function expectRecoveryShell(window) {
+    await new CanopyAppDriver(window).waitForShell({ timeout: 30_000 });
+    await expect(
+      window.getByTestId(`sidebar-project-header-${RECOVERY_PROJECT_ID}`),
+    ).toBeVisible();
+    await expect(window.getByTestId('git-gate-error')).toBeHidden();
+  }
+
   async function exerciseRecovery(degradedStartup) {
     // Allow startup, the lease's 30 s failure-delivery bound, and recovery waits.
     test.setTimeout(150_000);
@@ -564,39 +1004,14 @@ test.describe('native background service recovery', () => {
         userDataDir,
       });
       const window = await launched.electronApp.firstWindow();
-      await new CanopyAppDriver(window).waitForShell({ timeout: 30_000 });
-      await expect(
-        window.getByTestId(`sidebar-project-header-${RECOVERY_PROJECT_ID}`),
-      ).toBeVisible();
-      const sidebarRow = window
-        .locator(
-          `[data-testid="worktree-row"][data-worktree-name="${RECOVERY_WORKTREE_ID}"]`,
-        )
-        .first();
-      let lastGoodRowText;
-      if (!degradedStartup) {
-        await expect(sidebarRow).toBeVisible();
-        lastGoodRowText = await sidebarRow.textContent();
-      }
-      const snapshotFailures = [];
-      window.on('console', (message) => {
-        if (message.text().includes('Shared sidebar snapshot refresh failed'))
-          snapshotFailures.push(message.text());
-      });
       const readRoots = () =>
         window.evaluate(
           (request) => window.api.getFileTreeRoots(request),
           target,
         );
       if (degradedStartup) {
-        // A failed handoff closes its W5 lease before it requires a restart.
-        // The notice shows anyway, before Files is opened (CAN-7061).
-        const notice = window.getByTestId('background-service-notice');
-        await expect(notice).toBeVisible({ timeout: 45_000 });
-        await expect(
-          window.getByTestId('background-service-notice-copy-diagnostics'),
-        ).toBeVisible();
-        expect((await readRoots()).roots.length).toBeGreaterThan(0);
+        const { notice, restart } = await expectStartupRecovery(window);
+        await expectRootsUnavailable(readRoots);
         await expect
           .poll(() =>
             window.evaluate(() => window.api.backgroundService.getStatus()),
@@ -619,22 +1034,45 @@ test.describe('native background service recovery', () => {
           contentType: 'text/plain',
         });
         await expect(notice).toContainText('Restart the app');
-        await expect(
-          window.getByTestId('background-service-notice-retry'),
-        ).toHaveCount(0);
-        const restart = window.getByTestId('background-service-notice-restart');
-        await expect(restart).toHaveText('Restart app');
-        expect((await readRoots()).roots.length).toBeGreaterThan(0);
+        await expectRootsUnavailable(readRoots);
         expect(bridge.restage('packaged daemon')).toBe('restaged');
         // Restaging cannot repair the one-shot startup handoff in this process.
-        expect((await readRoots()).roots.length).toBeGreaterThan(0);
+        await expectRootsUnavailable(readRoots);
         expect(existsSync(descriptorPath)).toBe(false);
         // The unpackaged app refuses automatic restart through the real IPC.
         await restart.click();
         await expect(notice).toContainText('Quit and reopen the app');
         await expect(notice).toContainText('Save any unsaved changes first.');
+        await closeCanopy(launched.electronApp, userDataDir, {
+          keepUserData: true,
+        });
+        launched = undefined;
+        launched = await launchCanopy({ rootPath: runtimeRoot, userDataDir });
+        const reopened = await launched.electronApp.firstWindow();
+        await expectRecoveryShell(reopened);
+        expect(
+          (
+            await reopened.evaluate(
+              (request) => window.api.getFileTreeRoots(request),
+              target,
+            )
+          ).roots.length,
+        ).toBeGreaterThan(0);
         return;
       }
+      await expectRecoveryShell(window);
+      const sidebarRow = window
+        .locator(
+          `[data-testid="worktree-row"][data-worktree-name="${RECOVERY_WORKTREE_ID}"]`,
+        )
+        .first();
+      await expect(sidebarRow).toBeVisible();
+      const lastGoodRowText = await sidebarRow.textContent();
+      const snapshotFailures = [];
+      window.on('console', (message) => {
+        if (message.text().includes('Shared sidebar snapshot refresh failed'))
+          snapshotFailures.push(message.text());
+      });
       expect((await readRoots()).roots.length).toBeGreaterThan(0);
       await expect
         .poll(
@@ -734,6 +1172,23 @@ test.describe('native background service recovery', () => {
         state: 'unavailable',
         reason: 'reconnect_failed',
       });
+      // The same outage, still latched: every outage field (state, reason,
+      // retry, recovery, handoff, launch facts, tracking loss, backup warning)
+      // stays exactly as first seen. `settingsHeld` is advisory and appears
+      // once a later step mounts the preferences consumer (CAN-8237), and
+      // `sequence` counts every such change, so neither is compared to the
+      // snapshot; the status must only never go stale.
+      const outageFields = (status) =>
+        Object.fromEntries(
+          Object.entries(status).filter(
+            ([key]) => key !== 'sequence' && key !== 'settingsHeld',
+          ),
+        );
+      const expectSameOutage = (status) => {
+        expect(outageFields(status)).toEqual(outageFields(unavailable));
+        expect(status.sequence).toBeGreaterThanOrEqual(unavailable.sequence);
+        if ('settingsHeld' in status) expect(status.settingsHeld).toBe(true);
+      };
 
       await test.step('unreachable reads keep the last sidebar and the single recovery notice', async () => {
         // Exercise the renderer's real subscriber, not just an IPC rejection
@@ -753,47 +1208,31 @@ test.describe('native background service recovery', () => {
           )
           .toBe('function');
         // projects:load resolves with a stale disk projection during an outage.
-        await launched.electronApp.evaluate(({ ipcMain }) => {
-          const load = ipcMain._invokeHandlers.get('projects:load');
-          if (!load) throw new Error('Missing projects:load handler');
-          globalThis.recoveryProjectsLoadHandler = load;
-          const outcomes = [];
-          globalThis.recoveryProjectsLoads = outcomes;
-          ipcMain.removeHandler('projects:load');
-          ipcMain.handle('projects:load', async (...args) => {
-            try {
-              const result = await load(...args);
-              outcomes.push({ ok: true, result });
-              return result;
-            } catch (error) {
-              outcomes.push({
-                ok: false,
-                error: String(error),
-              });
-              throw error;
-            }
-          });
-        });
+        let projectsLoadObserver;
         let projectLoads;
+        let loadRestoreError;
         try {
+          projectsLoadObserver = await observeInvokeChannel(
+            launched.electronApp,
+            'projects:load',
+          );
           await window.evaluate(() =>
             window.__canopyProjectsTestApi.loadProjects({
               requireSuccess: true,
             }),
           );
-          projectLoads = await launched.electronApp.evaluate(
-            () => globalThis.recoveryProjectsLoads,
-          );
+          projectLoads = await projectsLoadObserver.readSettledOutcomes();
         } finally {
-          await launched.electronApp.evaluate(({ ipcMain }) => {
-            ipcMain.removeHandler('projects:load');
-            ipcMain.handle(
-              'projects:load',
-              globalThis.recoveryProjectsLoadHandler,
-            );
-            delete globalThis.recoveryProjectsLoadHandler;
-            delete globalThis.recoveryProjectsLoads;
-          });
+          if (projectsLoadObserver) {
+            try {
+              await projectsLoadObserver.restore();
+            } catch (error) {
+              loadRestoreError = error;
+            }
+          }
+        }
+        if (loadRestoreError) {
+          throw loadRestoreError;
         }
         expect(projectLoads.length).toBeGreaterThan(0);
         for (const outcome of projectLoads) {
@@ -858,9 +1297,7 @@ test.describe('native background service recovery', () => {
       await test.step('a new chat opens while the service is down without a duplicate crash toast', async () => {
         // Keep the recovery fixture's original consumer set until it latches.
         // Selecting a worktree mounts additional daemon consumers.
-        await new CanopyAppDriver(window).selectWorktree(worktreeId, {
-          expandDefaultActivityRail: false,
-        });
+        await new CanopyAppDriver(window).selectWorktree(worktreeId);
         const tabs = window.locator('[data-testid^="panel-tab-panel-chat-"]');
         const before = new Set(
           await tabs.evaluateAll((nodes) =>
@@ -919,201 +1356,185 @@ test.describe('native background service recovery', () => {
           [],
         );
         await expect(sidebarRow).toBeVisible();
-        expect(
+        expectSameOutage(
           await window.evaluate(() => window.api.backgroundService.getStatus()),
-        ).toEqual(unavailable);
+        );
       });
 
       let homeRetry;
       await test.step('Home creates a canonical task while the service is down', async () => {
-        // Observe the real write; never replace or suppress a failed write.
-        await launched.electronApp.evaluate(({ ipcMain }) => {
-          const create = ipcMain._invokeHandlers.get('work-entries:create');
-          if (!create) throw new Error('Missing work-entries:create handler');
-          globalThis.recoveryHomeCreate = null;
-          ipcMain.removeHandler('work-entries:create');
-          ipcMain.handle('work-entries:create', async (...args) => {
-            try {
-              const result = await create(...args);
-              globalThis.recoveryHomeCreate = { ok: true, result };
-              return result;
-            } catch (error) {
-              globalThis.recoveryHomeCreate = {
-                ok: false,
-                error: String(error),
-              };
-              throw error;
-            }
-          });
-        });
-        // Observe the real send; never replace or suppress its outcome.
-        await launched.electronApp.evaluate(({ ipcMain }) => {
-          const send = ipcMain._invokeHandlers.get('chat:send-message');
-          if (!send) throw new Error('Missing chat:send-message handler');
-          globalThis.recoveryHomeSends = [];
-          ipcMain.removeHandler('chat:send-message');
-          ipcMain.handle('chat:send-message', async (...args) => {
-            const call = {
-              request: JSON.stringify(args.slice(1)),
-              outcome: null,
-            };
-            globalThis.recoveryHomeSends.push(call);
-            try {
-              const result = await send(...args);
-              call.outcome = { ok: true, result };
-              return result;
-            } catch (error) {
-              call.outcome = { ok: false, error: String(error) };
-              throw error;
-            }
-          });
-        });
-        const home = await new CanopyAppDriver(window).openHomeForProject(
-          'cowork-default',
-        );
-        const prompt = 'Keep these recovery notes in a new task.';
-        await home.getByTestId('home-composer-editor').fill(prompt);
-        await home.getByTestId('home-send-button').click();
-        const homeSendClickedAt = new Date().toISOString();
-        await expect
-          .poll(() =>
-            launched.electronApp.evaluate(() => globalThis.recoveryHomeCreate),
-          )
-          .not.toBeNull();
-        const outcome = await launched.electronApp.evaluate(
-          () => globalThis.recoveryHomeCreate,
-        );
-        await test.info().attach('unavailable-home-create-outcome', {
-          body: JSON.stringify(outcome),
-          contentType: 'application/json',
-        });
-        expect(
-          outcome,
-          'Home write failed; do not hide this failure',
-        ).toMatchObject({ ok: true });
-        const entryId = outcome.result.entry.id;
-        await expect
-          .poll(() =>
-            window.evaluate(async (entryId) => {
-              const { entries } = await window.api.workEntries.list({
-                projectId: 'cowork-default',
-              });
-              return entries.some((entry) => entry.id === entryId);
-            }, entryId),
-          )
-          .toBe(true);
-        // CAN-6986: no background service admits the turn, so the send is
-        // refused within seconds before anything is saved. Home keeps the
-        // draft in its composer, ready to send again, under the background
-        // service notice; nothing is sent and nothing is queued.
-        const mainLogPath = path.join(userDataDir, 'logs/main.log');
-        const readMainLog = () =>
-          existsSync(mainLogPath) ? readFileSync(mainLogPath, 'utf8') : '';
-        const homeSends = () =>
-          launched.electronApp.evaluate(
-            (_electron, prompt) =>
-              globalThis.recoveryHomeSends
-                .filter((call) => call.request.includes(prompt))
-                .map((call) => call.outcome),
-            prompt,
-          );
+        let createObserver;
+        let sendObserver;
+        const restoreErrors = [];
         try {
-          // The send reached main once and main answered it.
-          await expect.poll(homeSends, { timeout: 5_000 }).toMatchObject([
-            {
-              ok: true,
-              result: {
-                refusedSend: { code: 'background_service_unavailable' },
-              },
-            },
-          ]);
-          await expect(home.getByTestId('home-composer-editor')).toHaveText(
-            prompt,
-            { timeout: 5_000 },
+          // Observe the real write; never replace or suppress a failed write.
+          createObserver = await observeInvokeChannel(
+            launched.electronApp,
+            'work-entries:create',
           );
-          await expect(home.getByTestId('home-send-button')).toBeEnabled({
-            timeout: 5_000,
-          });
-          await expect(
-            window.getByTestId('background-service-notice'),
-          ).toContainText("Couldn't reach the background service");
-          expect(await countSentPrompts(window, prompt)).toBe(0);
-          expect(await countQueuedRows(window)).toBe(0);
-          // Refused before save: the turn never tried to start.
-          const sendLog = readMainLog();
-          expect(sendLog).not.toContain('TurnWorkerUnavailableError');
-          expect(sendLog).not.toContain(
-            "Error occurred in handler for 'chat:send-message'",
+          // Observe the real send; never replace or suppress its outcome.
+          sendObserver = await observeInvokeChannel(
+            launched.electronApp,
+            'chat:send-message',
+            { captureRequest: true },
           );
-          homeRetry = { home, prompt };
-          expect(
-            await window.evaluate(() => window.recoveryHomeErrors),
-          ).toEqual([]);
-          expect(
-            await window.evaluate(() => window.recoveryCrashToasts),
-          ).toEqual([]);
-          await expect(
-            window
-              .locator('[data-toast-id]')
-              .filter({ hasText: 'Something went wrong' }),
-          ).toHaveCount(0);
-          await expect(
-            window.getByTestId('background-service-notice'),
-          ).toHaveCount(1);
-          await expect(
-            window.getByTestId('background-service-notice-retry'),
-          ).toBeVisible();
-          await test.info().attach('unavailable-project-refresh-warnings', {
-            body: JSON.stringify(
-              await window.evaluate(() => window.recoveryRefreshWarnings),
-            ),
+          const home = await new CanopyAppDriver(window).openHomeForProject(
+            'cowork-default',
+          );
+          const prompt = 'Keep these recovery notes in a new task.';
+          await home.getByTestId('home-composer-editor').fill(prompt);
+          await home.getByTestId('home-send-button').click();
+          const homeSendClickedAt = new Date().toISOString();
+          const readLatestCreateOutcome = async () => {
+            const outcomes = await createObserver.readSettledOutcomes();
+            return outcomes.at(-1) ?? null;
+          };
+          await expect.poll(readLatestCreateOutcome).not.toBeNull();
+          const outcome = await readLatestCreateOutcome();
+          await test.info().attach('unavailable-home-create-outcome', {
+            body: JSON.stringify(outcome),
             contentType: 'application/json',
           });
           expect(
-            await window.evaluate(() => window.recoveryRefreshWarnings),
-          ).toEqual([]);
-          expect(
-            await window.evaluate(() =>
-              window.api.backgroundService.getStatus(),
-            ),
-          ).toEqual(unavailable);
-        } catch (error) {
-          const observed = async (read) => {
-            try {
-              return JSON.stringify(await read());
-            } catch (reason) {
-              return `unreadable (${String(reason)})`;
-            }
-          };
-          console.log(
-            `[CAN-6986 diagnostic] Home send clicked at ${homeSendClickedAt}; core.workspace.* in main.log: ${JSON.stringify(
-              readMainLog()
+            outcome,
+            'Home write failed; do not hide this failure',
+          ).toMatchObject({ ok: true });
+          const entryId = outcome.result.entry.id;
+          await expect
+            .poll(() =>
+              window.evaluate(async (entryId) => {
+                const { entries } = await window.api.workEntries.list({
+                  projectId: 'cowork-default',
+                });
+                return entries.some((entry) => entry.id === entryId);
+              }, entryId),
+            )
+            .toBe(true);
+          // CAN-6986: no background service admits the turn, so the send is
+          // refused within seconds before anything is saved. Home keeps the
+          // draft in its composer, ready to send again, under the background
+          // service notice; nothing is sent and nothing is queued.
+          const mainLogPath = path.join(userDataDir, 'logs/main.log');
+          const readMainLog = () =>
+            existsSync(mainLogPath) ? readFileSync(mainLogPath, 'utf8') : '';
+          const homeSends = async () =>
+            (await sendObserver.readCalls())
+              .filter(
+                (call) =>
+                  typeof call.request === 'string' &&
+                  call.request.includes(prompt),
+              )
+              .map((call) => call.outcome);
+          try {
+            // The send reached main once and main answered it.
+            await expect.poll(homeSends, { timeout: 5_000 }).toMatchObject([
+              {
+                ok: true,
+                result: {
+                  refusedSend: { code: 'background_service_unavailable' },
+                },
+              },
+            ]);
+            await expect(home.getByTestId('home-composer-editor')).toHaveText(
+              prompt,
+              { timeout: 5_000 },
+            );
+            await expect(home.getByTestId('home-send-button')).toBeEnabled({
+              timeout: 5_000,
+            });
+            await expect(
+              window.getByTestId('background-service-notice'),
+            ).toContainText("Couldn't reach the background service");
+            expect(await countSentPrompts(window, prompt)).toBe(0);
+            expect(await countQueuedRows(window)).toBe(0);
+            // Refused before save: the turn never tried to start.
+            const sendLog = readMainLog();
+            expect(sendLog).not.toContain('TurnWorkerUnavailableError');
+            expect(sendLog).not.toContain(
+              "Error occurred in handler for 'chat:send-message'",
+            );
+            homeRetry = { home, prompt };
+            expect(
+              await window.evaluate(() => window.recoveryHomeErrors),
+            ).toEqual([]);
+            expect(
+              await window.evaluate(() => window.recoveryCrashToasts),
+            ).toEqual([]);
+            await expect(
+              window
+                .locator('[data-toast-id]')
+                .filter({ hasText: 'Something went wrong' }),
+            ).toHaveCount(0);
+            await expect(
+              window.getByTestId('background-service-notice'),
+            ).toHaveCount(1);
+            await expect(
+              window.getByTestId('background-service-notice-retry'),
+            ).toBeVisible();
+            await test.info().attach('unavailable-project-refresh-warnings', {
+              body: JSON.stringify(
+                await window.evaluate(() => window.recoveryRefreshWarnings),
+              ),
+              contentType: 'application/json',
+            });
+            expect(
+              await window.evaluate(() => window.recoveryRefreshWarnings),
+            ).toEqual([]);
+            expectSameOutage(
+              await window.evaluate(() =>
+                window.api.backgroundService.getStatus(),
+              ),
+            );
+          } catch (error) {
+            const observed = async (read) => {
+              try {
+                return JSON.stringify(await read());
+              } catch (reason) {
+                return `unreadable (${String(reason)})`;
+              }
+            };
+            console.log(
+              `[CAN-6986 diagnostic] Home send clicked at ${homeSendClickedAt}; core.workspace.* in main.log: ${JSON.stringify(
+                readMainLog()
+                  .split('\n')
+                  .filter((line) => line.includes('core.workspace.')),
+              )}`,
+            );
+            console.log(
+              `[CAN-6986 diagnostic] chat:send-message outcomes: ${await observed(
+                homeSends,
+              )}; countSentPrompts: ${await observed(() =>
+                countSentPrompts(window, prompt),
+              )}; countQueuedRows: ${await observed(() =>
+                countQueuedRows(window),
+              )}\nmain.log tail:\n${readMainLog()
                 .split('\n')
-                .filter((line) => line.includes('core.workspace.')),
-            )}`,
-          );
-          console.log(
-            `[CAN-6986 diagnostic] chat:send-message outcomes: ${await observed(
-              homeSends,
-            )}; countSentPrompts: ${await observed(() =>
-              countSentPrompts(window, prompt),
-            )}; countQueuedRows: ${await observed(() =>
-              countQueuedRows(window),
-            )}\nmain.log tail:\n${readMainLog()
-              .split('\n')
-              .slice(-300)
-              .join('\n')}`,
-          );
-          throw error;
+                .slice(-300)
+                .join('\n')}`,
+            );
+            throw error;
+          }
+        } finally {
+          for (const observer of [sendObserver, createObserver]) {
+            if (!observer) continue;
+            try {
+              await observer.restore();
+            } catch (error) {
+              restoreErrors.push(error);
+            }
+          }
+        }
+        if (restoreErrors.length > 0) {
+          throw restoreErrors[0];
         }
       });
 
       expect(bridge.restage('packaged daemon')).toBe('restaged');
       // Restoring availability alone cannot bypass the latch or start a daemon.
-      expect((await readRoots()).roots.length).toBeGreaterThan(0);
-      expect(
+      await expectRootsUnavailable(readRoots);
+      expectSameOutage(
         await window.evaluate(() => window.api.backgroundService.getStatus()),
-      ).toEqual(unavailable);
+      );
       // SIGKILL can leave the old descriptor behind; it must not name a new daemon.
       if (existsSync(descriptorPath)) {
         const staleDescriptor = JSON.parse(
@@ -1260,7 +1681,7 @@ test.describe('native background service recovery', () => {
       const recoveryTarget = recoveryIpcTarget(userDataDir);
       launched = await launchCanopy({ rootPath: runtimeRoot, userDataDir });
       const window = await launched.electronApp.firstWindow();
-      await new CanopyAppDriver(window).waitForShell({ timeout: 30_000 });
+      const { notice } = await expectStartupRecovery(window);
       const readRoots = () =>
         window.evaluate(
           (request) => window.api.getFileTreeRoots(request),
@@ -1269,8 +1690,6 @@ test.describe('native background service recovery', () => {
       // The startup handoff's spawn refuses the endpoint before it spawns,
       // then closes its W5 lease. The reason survives that close, and the
       // notice shows before Files is opened (CAN-7061).
-      const notice = window.getByTestId('background-service-notice');
-      await expect(notice).toBeVisible({ timeout: 45_000 });
       const repairRefused = {
         state: 'unavailable',
         reason: 'endpoint_repair_required',
@@ -1287,18 +1706,8 @@ test.describe('native background service recovery', () => {
         `${brand.cliName} daemon repair-endpoint`,
       );
       await expect(notice).toContainText('then restart the app');
-      // The settled handoff can only recover on a new launch.
-      await expect(
-        window.getByTestId('background-service-notice-retry'),
-      ).toHaveCount(0);
-      await expect(
-        window.getByTestId('background-service-notice-restart'),
-      ).toHaveText('Restart app');
-      await expect(
-        window.getByTestId('background-service-notice-copy-diagnostics'),
-      ).toBeVisible();
-      // Files reads stay in-process; opening Files keeps the repair reason.
-      expect((await readRoots()).roots.length).toBeGreaterThan(0);
+      // A refused Files read must preserve the endpoint repair reason.
+      await expectRootsUnavailable(readRoots);
       expect(
         await window.evaluate(() => window.api.backgroundService.getStatus()),
       ).toMatchObject(repairRefused);
@@ -1360,7 +1769,7 @@ test.describe('native background service recovery', () => {
       launched = undefined;
       launched = await launchCanopy({ rootPath: runtimeRoot, userDataDir });
       const restarted = await launched.electronApp.firstWindow();
-      await new CanopyAppDriver(restarted).waitForShell({ timeout: 30_000 });
+      await expectRecoveryShell(restarted);
       await expect
         .poll(() => existsSync(descriptorPath), { timeout: 45_000 })
         .toBe(true);
@@ -1411,7 +1820,7 @@ test.describe('native background service recovery', () => {
     await exerciseRecovery(false);
   });
 
-  test('degraded startup offers Restart app and preserves in-process Files reads', async () => {
+  test('degraded startup offers Restart app and refuses Files reads', async () => {
     await exerciseRecovery(true);
   });
 });

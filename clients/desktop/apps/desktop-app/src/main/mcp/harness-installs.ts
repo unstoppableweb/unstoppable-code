@@ -1,43 +1,45 @@
 import { homedir } from 'node:os';
-import {
-  buildManagedMcpServerName,
-  normalizeManagedMcpServerLabel,
-} from '@canopy/execution-engine/node/plugins/mcp-server-name';
 import type {
   McpServerFile,
   McpServersIndexFile,
 } from '@canopy/execution-engine/types/mcp-servers';
-import { projectStandaloneMcpServersForCodex } from '@canopy/plugin-interop';
 import type {
   HarnessCompatibility,
   HarnessCompatibilityHarness,
 } from '@canopy/protocol/plugins';
 import {
-  MCP_HARNESS_INSTALL_REASON_MAX_LENGTH,
   MCP_INSTALL_HARNESSES,
-  MCP_SERVER_HARNESS_INSTALLS_VERSION,
   isMcpInstallHarness,
   mcpHarnessInstallTargets,
-  parseMcpServerHarnessInstalls,
   type InstallMcpServerForHarnessesRequest,
   type McpHarnessInstallState,
   type McpServerHarnessInstalls,
   type RetryMcpServerHarnessInstallRequest,
 } from '@canopy/protocol/mcp-servers';
-import { buildCopilotMcpServers } from '../copilot/mcp-servers';
-import { buildCursorMcpServers } from '../cursor/mcp-servers';
+import { buildCopilotMcpServers } from '@canopy/core-runtime/node/agent/providers/copilot';
+import { cursorMcpCapabilities } from '@canopy/core-runtime/node/agent/providers/cursor';
 import {
-  cursorMcpCapabilities,
-  resolveMcpExecutable,
-} from '../cursor/mcp-executable';
-import { getEnhancedEnv } from '@canopy/execution-engine/pipelines/config-paths';
-import { buildOpenCodeMcpServers } from '../opencode/mcp-servers';
-import { getMcpHarnessInstallsFilePath } from '../lib/paths';
+  getBundledBinDir,
+  getEnhancedEnv,
+} from '@canopy/execution-engine/pipelines/config-paths';
 import {
-  createHarnessInstallRecordStore,
-  type HarnessInstallRecordStore,
-  type HarnessInstallStoreDisk,
-} from '../lib/harness-install-store';
+  createPortableMcpHarnessStagers,
+  HARNESS_LABELS,
+  refusedMcpHarness,
+  stageMcpHarness,
+  stagedMcpServer,
+  type McpHarnessStager,
+  type StagedMcpServer,
+} from '@canopy/desktop-shared/node/mcp/harness-stagers';
+import {
+  MCP_HARNESS_STAGING_FACTS_VERSION,
+  type CatalogMcpHarnessInstallParams,
+  type CatalogMcpHarnessResyncParams,
+  type CatalogMcpHarnessRetryParams,
+  type CatalogMcpHarnessStageParams,
+  type CatalogMcpHarnessStageResult,
+  type McpHarnessStagingFacts,
+} from '@canopy/protocol/canopy-core';
 import type { ConfirmedSetUpHarnesses } from '../lib/confirm-set-up-harnesses';
 
 // ---------------------------------------------------------------------------
@@ -52,36 +54,42 @@ import type { ConfirmedSetUpHarnesses } from '../lib/confirm-set-up-harnesses';
 // index, the server file, its ids and its sign-in are never rewritten, and
 // older app versions keep using the install as before.
 //
+// The desktop stage/commit path runs only Copilot in main. The existing IPC
+// handlers still stage all targets here through the shared adapters.
+//
 // Staging never reads or copies a credential: it hands each adapter the
 // server's URL or command alone, without headers or tokens.
 // ---------------------------------------------------------------------------
 
-const HARNESS_LABELS: Record<HarnessCompatibilityHarness, string> = {
-  claude: 'Claude Code',
-  codex: 'Codex',
-  cursor: 'Cursor',
-  copilot: 'Copilot',
-  opencode: 'OpenCode',
-};
+export { stagedMcpServer, type McpHarnessStager, type StagedMcpServer };
 
-/** One server as a session hands it to an adapter, without secrets. */
-export interface StagedMcpServer {
-  readonly name: string;
-  readonly definition: Readonly<Record<string, unknown>>;
+/**
+ * Non-secret host facts for Cursor and OpenCode include the login-shell
+ * PATH without secrets or environment overlays, the bundled binary directory
+ * and the transports the last Cursor session advertised.
+ */
+export function mainMcpHarnessStagingFacts(): McpHarnessStagingFacts {
+  const capabilities = cursorMcpCapabilities();
+  return {
+    version: MCP_HARNESS_STAGING_FACTS_VERSION,
+    path:
+      getEnhancedEnv({ includeCanopySecrets: false, environment: false })
+        .PATH ?? '',
+    bundledBinDir: getBundledBinDir(),
+    cursor: {
+      http: capabilities.http === true,
+      sse: capabilities.sse === true,
+    },
+  };
 }
 
-/** Hands a server to one harness's adapter; throws why it was refused. */
-export type McpHarnessStager = (
-  server: StagedMcpServer,
-) => void | Promise<void>;
-
-function refused(
-  harness: HarnessCompatibilityHarness,
-  reason: string | undefined,
-): Error {
-  return new Error(
-    reason ?? `${HARNESS_LABELS[harness]} did not accept this server.`,
-  );
+function portable(
+  harness: 'claude' | 'codex' | 'cursor' | 'opencode',
+): McpHarnessStager {
+  return (server) =>
+    createPortableMcpHarnessStagers(mainMcpHarnessStagingFacts(), homedir())[
+      harness
+    ](server);
 }
 
 /** The adapters every harness session uses for standalone servers. */
@@ -89,137 +97,56 @@ export const MCP_HARNESS_STAGERS: Record<
   HarnessCompatibilityHarness,
   McpHarnessStager
 > = {
-  // The Claude Agent SDK takes the resolver's map as it is.
-  claude: ({ definition }) => {
-    const type = definition.type;
-    if (
-      !(type === 'http' && typeof definition.url === 'string') &&
-      !(type === 'stdio' && typeof definition.command === 'string')
-    )
-      throw refused('claude', undefined);
-  },
-  codex: ({ name, definition }) => {
-    const projected = projectStandaloneMcpServersForCodex({
-      pluginName: 'standalone',
-      mcpServers: { [name]: definition },
-    });
-    if (projected.config[name] === undefined)
-      throw refused('codex', projected.warnings[0]);
-  },
-  cursor: async ({ name, definition }) => {
-    // The transports the installed CLI last advertised, and the executable
-    // lookup a session uses, so a refusal a session would hit is recorded.
-    const home = homedir();
-    const built = await buildCursorMcpServers({
-      canopy: null,
-      resolvedMcpServers: { [name]: definition },
-      capabilities: cursorMcpCapabilities(),
-      resolveExecutable: (command, base) =>
-        resolveMcpExecutable(
-          command,
-          getEnhancedEnv({ includeCanopySecrets: false, environment: false })
-            .PATH,
-          base ?? home,
-          home,
-        ),
-    });
-    if (!built.servers.some((server) => server.name === name))
-      throw refused('cursor', built.warnings[0]);
-  },
+  claude: portable('claude'),
+  codex: portable('codex'),
+  cursor: portable('cursor'),
+  // Copilot stays in main (CAN-9911 T14): its builder needs main's runtime.
   copilot: ({ name, definition }) => {
     const servers = buildCopilotMcpServers({
       definitions: { [name]: definition },
       cwd: homedir(),
     });
     if (!Object.prototype.hasOwnProperty.call(servers, name))
-      throw refused(
+      throw refusedMcpHarness(
         'copilot',
         'Copilot reserves this server name for a built-in server.',
       );
   },
-  opencode: ({ name, definition }) => {
-    const servers = buildOpenCodeMcpServers({
-      definitions: { [name]: definition },
-      cwd: homedir(),
-    });
-    if (!servers.some((server) => server.name === name))
-      throw refused('opencode', undefined);
-  },
+  opencode: portable('opencode'),
 };
 
-/**
- * The server one configuration hands to a session, named as the plugin
- * resolver names it, with the URL or command alone.
- */
-export function stagedMcpServer(
-  file: McpServerFile,
-  configId: string,
-): StagedMcpServer | undefined {
-  const { definition } = file.server;
-  const config = file.server.configs.find((entry) => entry.id === configId);
-  if (config === undefined) return undefined;
-  const name = buildManagedMcpServerName({
-    kind: 'dynamic',
-    friendlyParts:
-      normalizeManagedMcpServerLabel(config.name) !== 'default'
-        ? [definition.name, config.name]
-        : [definition.name],
-    identityParts: [definition.id, config.id],
-  });
-  if (definition.type === 'http' && definition.url)
-    return { name, definition: { type: 'http', url: definition.url } };
-  if (definition.type === 'command' && definition.command)
-    return {
-      name,
-      definition: {
-        type: 'stdio',
-        command: definition.command,
-        args: [...(definition.args ?? []), ...config.extraArgs],
-      },
-    };
-  return undefined;
+// ---------------------------------------------------------------------------
+// Records: `mcp-servers/harness-installs.json`. The core is its one writer
+// (CAN-3166 S14); main reaches it through `McpHarnessInstallRecords`, the
+// daemon operations that fail closed when the service is unavailable.
+// ---------------------------------------------------------------------------
+
+/** The core's own class, so a newer-file refusal is one type on every host. */
+export { McpHarnessInstallsNewerError } from '@canopy/core-runtime/node/catalog/harness-install-record-store';
+
+/** The record writer: reads the file and commits what main staged. */
+export interface McpHarnessInstallRecords {
+  list(): Promise<Record<string, McpServerHarnessInstalls>>;
+  install(
+    request: Omit<CatalogMcpHarnessInstallParams, '_meta'>,
+  ): Promise<McpServerHarnessInstalls | null>;
+  retry(
+    request: Omit<CatalogMcpHarnessRetryParams, '_meta'>,
+  ): Promise<McpServerHarnessInstalls>;
+  resync(
+    request: Omit<CatalogMcpHarnessResyncParams, '_meta'>,
+  ): Promise<McpServerHarnessInstalls | null>;
+  forget(serverId: string): Promise<boolean>;
 }
 
 // ---------------------------------------------------------------------------
-// Record store: `mcp-servers/harness-installs.json`.
-// ---------------------------------------------------------------------------
-
-/** A newer app wrote the record file; this one only reads around it. */
-export class McpHarnessInstallsNewerError extends Error {
-  constructor() {
-    super('A newer version of the app saved these install records.');
-    this.name = 'McpHarnessInstallsNewerError';
-  }
-}
-
-export type McpHarnessInstallStore =
-  HarnessInstallRecordStore<McpServerHarnessInstalls>;
-
-/**
- * The record file. Writes rewrite only the named server's record and keep
- * every other entry as found, including ones this version cannot read.
- */
-export function createMcpHarnessInstallStore(
-  path: () => string = getMcpHarnessInstallsFilePath,
-  disk?: HarnessInstallStoreDisk,
-): McpHarnessInstallStore {
-  return createHarnessInstallRecordStore({
-    path,
-    collection: 'servers',
-    parse: parseMcpServerHarnessInstalls,
-    newerError: () => new McpHarnessInstallsNewerError(),
-    ...(disk !== undefined ? { disk } : {}),
-  });
-}
-
-// ---------------------------------------------------------------------------
-// Install, retry, forget, serve.
+// Main plans the install. The daemon owns the record for both staging paths.
 // ---------------------------------------------------------------------------
 
 export type { ConfirmedSetUpHarnesses };
 
 export interface McpHarnessInstallDeps {
-  readonly store: McpHarnessInstallStore;
+  readonly records: McpHarnessInstallRecords;
   readonly loadServer: (serverId: string) => Promise<McpServerFile | undefined>;
   readonly compatibility: (
     file: McpServerFile,
@@ -235,29 +162,12 @@ export interface McpHarnessInstallDeps {
   readonly confirmedSetUpHarnesses?: () => Promise<ConfirmedSetUpHarnesses>;
 }
 
-function failureReason(cause: unknown): string {
-  const message = cause instanceof Error ? cause.message.trim() : '';
-  return (message || 'This harness did not accept this server.').slice(
-    0,
-    MCP_HARNESS_INSTALL_REASON_MAX_LENGTH,
-  );
-}
-
-async function stage(
+function stage(
   deps: McpHarnessInstallDeps,
   harness: HarnessCompatibilityHarness,
   server: StagedMcpServer,
 ): Promise<McpHarnessInstallState> {
-  try {
-    await deps.stagers[harness](server);
-    return { status: 'installed', updatedAt: deps.now() };
-  } catch (cause) {
-    return {
-      status: 'failed',
-      reason: failureReason(cause),
-      updatedAt: deps.now(),
-    };
-  }
+  return stageMcpHarness(deps.stagers[harness], server, deps.now);
 }
 
 async function requireServer(
@@ -275,18 +185,17 @@ async function requireServer(
 }
 
 /**
- * Stages a saved server for each set-up harness that can load it, one at a
- * time, then commits the record. A harness that refuses it keeps its reason;
- * the others stay installed. No harness to install for writes nothing.
+ * Resolve setup and compatibility once for both staging paths. Preserve
+ * the start time across every await so a concurrent removal wins.
  */
-export async function installMcpServerForHarnesses(
+async function planInstall(
   deps: McpHarnessInstallDeps,
   request: InstallMcpServerForHarnessesRequest,
-  admission?: { file: McpServerFile; assertCurrent: () => void },
-): Promise<McpServerHarnessInstalls | null> {
-  // Checked again when the record is written: a removal while the harnesses
-  // are staged discards this Add rather than recreating its record.
-  const generation = removalGeneration(request.serverId);
+  admission: McpHarnessInstallAdmission | undefined,
+): Promise<{
+  server: StagedMcpServer;
+  base: Omit<CatalogMcpHarnessInstallParams, '_meta' | 'states'>;
+}> {
   const startedAt = deps.now();
   const { file, server } = await requireServer(
     deps,
@@ -303,113 +212,77 @@ export async function installMcpServerForHarnesses(
   admission?.assertCurrent();
   const compatibility = await deps.compatibility(file);
   admission?.assertCurrent();
-  // Catching up stages only harnesses the record has no state for; a
-  // recorded one is neither staged again nor rewritten (CAN-6817).
-  const latest =
-    request.mode === 'catch-up'
-      ? (await deps.store.read())[request.serverId]
-      : undefined;
-  admission?.assertCurrent();
-  const recorded = latest?.configId === request.configId ? latest : undefined;
-  const absent = (harness: HarnessCompatibilityHarness): boolean =>
-    recorded?.harnesses[harness] === undefined;
   const targets = mcpHarnessInstallTargets(
     [...request.harnesses, ...checked.confirmed].filter(isMcpInstallHarness),
     compatibility,
-  ).filter(absent);
-  // A harness whose setup check never answered is recorded as failed, not
-  // dropped, so its row offers Try again once it is ready.
+  );
   const pending = mcpHarnessInstallTargets(
     [...(request.pendingHarnesses ?? []), ...checked.pending].filter(
       isMcpInstallHarness,
     ),
     compatibility,
-  ).filter((harness) => !targets.includes(harness) && absent(harness));
-  if (targets.length === 0 && pending.length === 0) return recorded ?? null;
-  const harnesses: Partial<
-    Record<HarnessCompatibilityHarness, McpHarnessInstallState>
-  > = {};
-  for (const harness of targets) {
-    harnesses[harness] = await stage(deps, harness, server);
-    admission?.assertCurrent();
-  }
-  for (const harness of pending)
-    harnesses[harness] = {
-      status: 'failed',
-      reason: "Its setup check didn't finish in time.",
-      updatedAt: deps.now(),
-    };
-  const now = deps.now();
-  let removed = false;
-  // Merged into the latest record in one store step (CAN-6817), so a
-  // concurrent Try again or sync keeps its own harnesses.
-  const record = await deps.store.update(request.serverId, (existing) => {
-    admission?.assertCurrent();
-    if (removalGeneration(request.serverId) !== generation) {
-      removed = true;
-      return existing;
-    }
-    const sameConfig =
-      existing?.configId === request.configId ? existing : undefined;
-    // A new Add keeps only what changed after it started; catching up a
-    // newly set-up harness only adds harnesses the latest record has no
-    // state for, and never rewrites a recorded one.
-    const catchUp = request.mode === 'catch-up';
-    const kept = catchUp
-      ? sameConfig
-      : keepMcpChangedSince(sameConfig, startedAt);
-    const added: typeof harnesses = {};
-    for (const harness of MCP_INSTALL_HARNESSES) {
-      const state = harnesses[harness];
-      if (state !== undefined && !(catchUp && kept?.harnesses[harness]))
-        added[harness] = state;
-    }
-    return {
-      version: MCP_SERVER_HARNESS_INSTALLS_VERSION,
+  ).filter((harness) => !targets.includes(harness));
+  return {
+    server,
+    base: {
+      serverId: request.serverId,
       configId: request.configId,
-      harnesses: { ...kept?.harnesses, ...added },
-      createdAt: kept?.createdAt ?? now,
-      updatedAt: now,
-    };
-  });
-  return removed ? null : (record ?? null);
+      ...(request.mode !== undefined ? { mode: request.mode } : {}),
+      startedAt,
+      targets,
+      pending,
+    },
+  };
 }
 
-function keepMcpChangedSince(
-  record: McpServerHarnessInstalls | undefined,
-  since: string,
-): McpServerHarnessInstalls | undefined {
-  if (record === undefined) return undefined;
-  const harnesses: Partial<
+/** Stages each harness in turn in this process, re-checking after each. */
+async function stageInMain(
+  deps: McpHarnessInstallDeps,
+  harnesses: readonly HarnessCompatibilityHarness[],
+  server: StagedMcpServer,
+  admission: McpHarnessInstallAdmission | undefined,
+): Promise<
+  Partial<Record<HarnessCompatibilityHarness, McpHarnessInstallState>>
+> {
+  const states: Partial<
     Record<HarnessCompatibilityHarness, McpHarnessInstallState>
   > = {};
-  for (const harness of MCP_INSTALL_HARNESSES) {
-    const state = record.harnesses[harness];
-    if (state !== undefined && state.updatedAt >= since)
-      harnesses[harness] = state;
+  for (const harness of harnesses) {
+    states[harness] = await stage(deps, harness, server);
+    admission?.assertCurrent();
   }
-  return Object.keys(harnesses).length === 0
-    ? undefined
-    : { ...record, harnesses };
+  return states;
 }
 
-// Removals this process has seen, per server. An Add, Try again or sync that
-// started before one never writes its record after it (CAN-6817).
-const removalGenerations = new Map<string, number>();
-
-function removalGeneration(serverId: string): number {
-  return removalGenerations.get(serverId) ?? 0;
+/**
+ * Stages a saved server for each set-up harness that can load it, one at a
+ * time, then has the core commit the record. A harness that refuses it keeps
+ * its reason; the others stay installed. No harness to install for writes
+ * nothing. A removal after this started discards it.
+ */
+export async function installMcpServerForHarnesses(
+  deps: McpHarnessInstallDeps,
+  request: InstallMcpServerForHarnessesRequest,
+  admission?: McpHarnessInstallAdmission,
+): Promise<McpServerHarnessInstalls | null> {
+  const { server, base } = await planInstall(deps, request, admission);
+  // The core drops what a catch-up's record already lists; staging is a
+  // check with no effect, so every target is staged.
+  const states = await stageInMain(deps, base.targets, server, admission);
+  const record = await deps.records.install({ ...base, states });
+  admission?.assertCurrent();
+  return record;
 }
 
-/** Stages one harness of an earlier install again and records the result. */
+/** Stages one harness of an earlier install again and has the core record it. */
 export async function retryMcpServerHarnessInstall(
   deps: McpHarnessInstallDeps,
   request: RetryMcpServerHarnessInstallRequest,
 ): Promise<McpServerHarnessInstalls> {
   if (!isMcpInstallHarness(request.harness))
     throw new Error('Unknown harness.');
-  const generation = removalGeneration(request.serverId);
-  const existing = (await deps.store.read())[request.serverId];
+  const startedAt = deps.now();
+  const existing = (await deps.records.list())[request.serverId];
   if (existing?.harnesses[request.harness] === undefined)
     throw new Error(
       `This server was not installed for ${HARNESS_LABELS[request.harness]}.`,
@@ -420,25 +293,96 @@ export async function retryMcpServerHarnessInstall(
     existing.configId,
   );
   const state = await stage(deps, request.harness, server);
-  const now = deps.now();
-  let gone = false;
-  // Only the retried harness changes, merged into the latest record.
-  const record = await deps.store.update(request.serverId, (latest) => {
-    if (
-      latest === undefined ||
-      latest.configId !== existing.configId ||
-      removalGeneration(request.serverId) !== generation
-    ) {
-      gone = true;
-      return latest;
-    }
-    return {
-      ...latest,
-      harnesses: { ...latest.harnesses, [request.harness]: state },
-      updatedAt: now,
-    };
+  return deps.records.retry({
+    serverId: request.serverId,
+    harness: request.harness,
+    configId: existing.configId,
+    startedAt,
+    state,
   });
-  if (gone || record === undefined) throw new Error('This server was removed.');
+}
+
+/**
+ * The daemon binds a single-use lease to the server file it staged.
+ * Neither call falls back to local staging or record writes.
+ */
+export interface McpHarnessStagingOnCore {
+  stage(
+    request: Omit<CatalogMcpHarnessStageParams, '_meta'>,
+  ): Promise<CatalogMcpHarnessStageResult>;
+  commit(lease: string): Promise<McpServerHarnessInstalls | null>;
+}
+
+/** A keyed Add stays bound to its original account and saved configuration. */
+export interface McpHarnessInstallAdmission {
+  readonly file: McpServerFile;
+  readonly assertCurrent: () => void;
+  /** Re-reads the server file and checks its save receipt again. */
+  readonly revalidate?: () => Promise<void>;
+}
+
+/**
+ * Main stages Copilot and delegates the other targets to the daemon.
+ * For a keyed Add, check the original account before and after the receipt
+ * reread. A failed check after publication cannot undo the commit.
+ */
+export async function installMcpServerForHarnessesOnCore(
+  deps: McpHarnessInstallDeps,
+  core: McpHarnessStagingOnCore,
+  facts: () => McpHarnessStagingFacts,
+  request: InstallMcpServerForHarnessesRequest,
+  admission?: McpHarnessInstallAdmission,
+): Promise<McpServerHarnessInstalls | null> {
+  const { server, base } = await planInstall(deps, request, admission);
+  const mainStates = await stageInMain(
+    deps,
+    base.targets.filter((harness) => harness === 'copilot'),
+    server,
+    admission,
+  );
+  const staged = await core.stage({
+    kind: 'install',
+    ...base,
+    mainStates,
+    facts: facts(),
+  });
+  admission?.assertCurrent();
+  await admission?.revalidate?.();
+  admission?.assertCurrent();
+  const record = await core.commit(staged.lease);
+  admission?.assertCurrent();
+  return record;
+}
+
+/** Retry one installed target. Copilot still needs the main process. */
+export async function retryMcpServerHarnessInstallOnCore(
+  deps: McpHarnessInstallDeps,
+  core: McpHarnessStagingOnCore,
+  facts: () => McpHarnessStagingFacts,
+  request: RetryMcpServerHarnessInstallRequest,
+): Promise<McpServerHarnessInstalls> {
+  if (!isMcpInstallHarness(request.harness))
+    throw new Error('Unknown harness.');
+  if (request.harness === 'copilot')
+    return retryMcpServerHarnessInstall(deps, request);
+  const startedAt = deps.now();
+  const existing = (await deps.records.list())[request.serverId];
+  if (existing?.harnesses[request.harness] === undefined)
+    throw new Error(
+      `This server was not installed for ${HARNESS_LABELS[request.harness]}.`,
+    );
+  const staged = await core.stage({
+    kind: 'retry',
+    serverId: request.serverId,
+    configId: existing.configId,
+    startedAt,
+    targets: [request.harness],
+    pending: [],
+    mainStates: {},
+    facts: facts(),
+  });
+  const record = await core.commit(staged.lease);
+  if (record === null) throw new Error('This server was removed.');
   return record;
 }
 
@@ -454,9 +398,8 @@ export async function resyncMcpServerHarnessInstalls(
   deps: McpHarnessInstallDeps,
   serverId: string,
 ): Promise<McpServerHarnessInstalls | undefined> {
-  const generation = removalGeneration(serverId);
   const startedAt = deps.now();
-  const existing = (await deps.store.read())[serverId];
+  const existing = (await deps.records.list())[serverId];
   if (existing === undefined) return undefined;
   const file = await deps.loadServer(serverId);
   const server =
@@ -468,38 +411,27 @@ export async function resyncMcpServerHarnessInstalls(
   for (const harness of MCP_INSTALL_HARNESSES)
     if (existing.harnesses[harness] !== undefined)
       fresh[harness] = await stage(deps, harness, server);
-  const now = deps.now();
-  return deps.store.update(serverId, (latest) => {
-    if (
-      latest === undefined ||
-      latest.configId !== existing.configId ||
-      removalGeneration(serverId) !== generation
-    )
-      return latest;
-    const harnesses = { ...latest.harnesses };
-    for (const harness of MCP_INSTALL_HARNESSES) {
-      const state = fresh[harness];
-      const current = latest.harnesses[harness];
-      if (state === undefined) continue;
-      if (current !== undefined && current.updatedAt > startedAt) continue;
-      harnesses[harness] = state;
-    }
-    return { ...latest, harnesses, updatedAt: now };
-  });
+  return (
+    (await deps.records.resync({
+      serverId,
+      configId: existing.configId,
+      startedAt,
+      states: fresh,
+    })) ?? undefined
+  );
 }
 
 /**
  * Removing a server removes it from every harness it was installed for, and
  * its record with it (CAN-6817): checks still running discard their results,
- * and a removal the disk refuses is retried; until it lands every read in
- * this process leaves the record out. Resolves whether it is off the disk.
+ * and a removal the disk refuses is retried; until it lands every read leaves
+ * the record out. Resolves whether it is off the disk.
  */
-export async function forgetMcpServerHarnessInstalls(
-  store: McpHarnessInstallStore,
+export function forgetMcpServerHarnessInstalls(
+  records: McpHarnessInstallRecords,
   serverId: string,
 ): Promise<boolean> {
-  removalGenerations.set(serverId, removalGeneration(serverId) + 1);
-  return store.remove(serverId);
+  return records.forget(serverId);
 }
 
 /**

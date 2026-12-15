@@ -1,11 +1,20 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
-  classifyHarnessCompatibility,
+  ensurePrivateLockDirectory,
+  withOwnerLockFile,
+} from '@canopy/core-platform/owner-lock-file';
+import {
+  createHarnessInstallDisk,
+  createHarnessInstallRecordStore,
+  type HarnessInstallRecordStore,
+  type HarnessInstallStoreDisk,
+} from '@canopy/core-runtime/node/catalog/harness-install-record-store';
+import { HARNESS_LABELS } from '@canopy/desktop-shared/node/mcp/harness-stagers';
+import { writeFileAtomically } from '@canopy/execution-engine/node/lib/atomic-file';
+import {
   cursorPluginFacetProvider,
   PLUGIN_HARNESSES as OFFERED_PLUGIN_HARNESSES,
-  type CompatibilityFacetEvidence,
-  type PublisherPluginManifest,
 } from '@canopy/plugin-interop';
 import { opencodeSupportsCommandHook } from '@canopy/plugin-interop/opencode-support';
 import {
@@ -22,17 +31,11 @@ import {
   type ItemHarnessInstallState,
   type ItemHarnessInstalls,
   type MarketplaceInfo,
-  type PluginDetails,
   type PluginInfo,
   type PluginStandInCandidate,
   type RetryItemHarnessInstallRequest,
 } from '@canopy/protocol/plugins';
 import type { ConfirmedSetUpHarnesses } from '../lib/confirm-set-up-harnesses';
-import {
-  createHarnessInstallRecordStore,
-  type HarnessInstallRecordStore,
-  type HarnessInstallStoreDisk,
-} from '../lib/harness-install-store';
 import { getPluginHarnessInstallsFilePath } from '../lib/paths';
 
 // Experimental Antigravity has no qualified per-harness install record.
@@ -60,14 +63,6 @@ const PLUGIN_HARNESSES = OFFERED_PLUGIN_HARNESSES.filter(
 // plugin cache, its ids and its provider installs are never rewritten, and
 // older app versions keep using the install as before.
 // ---------------------------------------------------------------------------
-
-const HARNESS_LABELS: Record<HarnessCompatibilityHarness, string> = {
-  claude: 'Claude Code',
-  codex: 'Codex',
-  cursor: 'Cursor',
-  copilot: 'Copilot',
-  opencode: 'OpenCode',
-};
 
 /** An installed plugin, as each harness's session finds it on disk. */
 export interface StagedPlugin {
@@ -194,94 +189,11 @@ export function createItemHarnessStagers(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Compatibility for plugins the catalog has not rated (local marketplaces).
-// ---------------------------------------------------------------------------
-
-function detailsEvidence(details: PluginDetails): CompatibilityFacetEvidence {
-  return {
-    complete: true,
-    rootApp: false,
-    inventory: {
-      skills: details.skills,
-      commands: details.commands,
-      agents: details.agents,
-      apps: details.apps ?? [],
-      hooks: details.hooks,
-      mods: details.mods ?? [],
-      mcpServers: details.mcpServers,
-      lspServers: details.lspServers,
-    },
-    // Every harness's adapter loads a plugin's MCP servers.
-    mcpHarnesses: details.mcpServers.map(() => PLUGIN_HARNESSES),
-  };
-}
-
 const CURSOR_FAMILY: readonly HarnessCompatibilityHarness[] = [
   'cursor',
   'copilot',
   'opencode',
 ];
-
-/**
- * The plugin's rating as this app's sessions load it: the catalog's, with
- * two corrections from the same rules over the scanned Claude and native
- * Codex facets, or those rules alone when the catalog has no rating.
- *
- * - A rating made before Claude Code converted Codex plugins (CAN-6816) still
- *   says `no_conversion`; the local rule replaces it.
- * - A Cursor-family session projects the Claude or Codex facet and never
- *   loads a publisher's Cursor or Copilot manifest, so a `native` rating
- *   there is replaced by what the facet rule says that session loads.
- */
-export function pluginHarnessCompatibility(
-  plugin: PluginInfo,
-): HarnessCompatibility | undefined {
-  const local = localPluginHarnessCompatibility(plugin);
-  const catalog = plugin.harnessCompatibility;
-  if (catalog === undefined) return local;
-  const harnesses: HarnessCompatibility['harnesses'] = {
-    ...catalog.harnesses,
-  };
-  for (const harness of PLUGIN_HARNESSES) {
-    const rated = harnesses[harness];
-    const stale =
-      (rated?.level === 'unsupported' && rated.reason === 'no_conversion') ||
-      (rated?.level === 'native' && CURSOR_FAMILY.includes(harness));
-    if (!stale) continue;
-    const derived = local?.harnesses[harness];
-    if (derived === undefined) delete harnesses[harness];
-    else harnesses[harness] = derived;
-  }
-  return { ...catalog, harnesses };
-}
-
-function localPluginHarnessCompatibility(
-  plugin: PluginInfo,
-): HarnessCompatibility | undefined {
-  const claude = plugin.facets.claude?.details;
-  const codex = plugin.facets.codex?.details;
-  const manifests: PublisherPluginManifest[] = [];
-  if (plugin.facets.claude)
-    manifests.push({
-      path: '.claude-plugin/plugin.json',
-      manifest: { name: plugin.facets.claude.name },
-    });
-  if (plugin.facets.codex)
-    manifests.push({
-      path: '.codex-plugin/plugin.json',
-      manifest: { name: plugin.facets.codex.name },
-    });
-  if (!claude && !codex) return undefined;
-  return classifyHarnessCompatibility({
-    kind: 'plugin',
-    publisherManifests: manifests,
-    facets: {
-      ...(claude ? { claude: detailsEvidence(claude) } : {}),
-      ...(codex ? { codex: detailsEvidence(codex) } : {}),
-    },
-  });
-}
 
 // ---------------------------------------------------------------------------
 // Record store: `plugin-harness-installs.json`.
@@ -298,16 +210,25 @@ export class ItemHarnessInstallsNewerError extends Error {
 export type ItemHarnessInstallStore =
   HarnessInstallRecordStore<ItemHarnessInstalls>;
 
+/** Electron main's disk under its harness install record files: durable writes under the shared cross-process lock. */
+export const productionHarnessInstallDisk: HarnessInstallStoreDisk =
+  createHarnessInstallDisk({
+    ensurePrivateLockDirectory,
+    withOwnerLockFile,
+    writeText: (file, text) =>
+      writeFileAtomically(file, text, { durable: true, mode: 0o600 }),
+  });
+
 export function createItemHarnessInstallStore(
   filePath: () => string = getPluginHarnessInstallsFilePath,
-  disk?: HarnessInstallStoreDisk,
+  disk: HarnessInstallStoreDisk = productionHarnessInstallDisk,
 ): ItemHarnessInstallStore {
   return createHarnessInstallRecordStore({
     path: filePath,
     collection: 'items',
     parse: parseItemHarnessInstalls,
     newerError: () => new ItemHarnessInstallsNewerError(),
-    ...(disk !== undefined ? { disk } : {}),
+    disk,
   });
 }
 

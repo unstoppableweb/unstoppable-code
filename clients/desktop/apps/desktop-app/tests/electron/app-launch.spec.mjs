@@ -262,12 +262,14 @@ test('launches the built Electron shell', async ({}, testInfo) => {
         expect(dictation.audio).toBe('granted');
         expect(dictation.video).toBe('NotAllowedError');
       } finally {
-        await electronApp.evaluate(() => {
+        // Restore DICTATE_EXECUTABLE in the process where it was set.
+        const restoreDictateExecutable = () => {
           const original = globalThis.__restoreDictateExecutable;
           if (original === undefined) delete process.env.DICTATE_EXECUTABLE;
           else process.env.DICTATE_EXECUTABLE = original;
           delete globalThis.__restoreDictateExecutable;
-        });
+        };
+        await electronApp.evaluate(restoreDictateExecutable);
       }
     }
     // Exercise w5-recovery:status and w5-recovery:prepare through the real
@@ -286,26 +288,64 @@ test('launches the built Electron shell', async ({}, testInfo) => {
     expect(
       existsSync(path.join(userDataDir, 'runtime/w5-recovery-request.json')),
     ).toBe(false);
-    // Main startup has called startCloudProjectBinding. Signed out,
+    // Main/B2 startup has called startCloudProjectBinding. Signed out,
     // cloud-projects:find-link and cloud-projects:link fail closed through
     // the real preload/main boundary without a Cloud request, and an invalid
     // workspace ID is refused before the binding reaches its transport.
-    await electronApp.evaluate(() => {
-      const original = globalThis.fetch;
-      const requests = [];
-      globalThis.fetch = (input, init) => {
-        const url = input instanceof Request ? input.url : String(input);
-        if (url.includes('/api/v1/projects')) requests.push(url);
-        return original(input, init);
-      };
-      globalThis.__cloudProjectRequests = requests;
-      globalThis.__restoreCloudProjectFetch = () => {
-        globalThis.fetch = original;
-      };
-    });
-    const cloudProjectRequests = () =>
-      electronApp.evaluate(() => globalThis.__cloudProjectRequests.length);
+    // Patch globalThis.fetch in BOTH shell (`electronApp.evaluate`) and B2
+    // (`b2Evaluate`, where cloud-projects IPC handlers run — CAN-9874), and
+    // prove each patch counts matching URLs with an aborted canary fetch
+    // before asserting 0 requests in both processes.
+    const installAndVerifyCloudProjectFetchProbe = async () => {
+      if (!globalThis.__cloudProjectFetchPatchInstalled) {
+        const original = globalThis.fetch;
+        const requests = [];
+        globalThis.fetch = (input, init) => {
+          const url = input instanceof Request ? input.url : String(input);
+          if (url.includes('/api/v1/projects')) requests.push(url);
+          return original(input, init);
+        };
+        globalThis.__cloudProjectRequests = requests;
+        globalThis.__cloudProjectFetchPatchInstalled = true;
+        globalThis.__restoreCloudProjectFetch = () => {
+          globalThis.fetch = original;
+          delete globalThis.__cloudProjectRequests;
+          delete globalThis.__cloudProjectFetchPatchInstalled;
+          delete globalThis.__restoreCloudProjectFetch;
+        };
+      }
+      const canaryUrl = 'https://canary.invalid/api/v1/projects/canary';
+      const requests = globalThis.__cloudProjectRequests;
+      const before = requests.length;
+      try {
+        await globalThis.fetch(canaryUrl, {
+          signal: AbortSignal.abort(),
+        });
+      } catch {
+        // Expected AbortError — proves the wrapper intercepted and counted
+        // the request without touching the network.
+      }
+      let observed = 0;
+      for (let i = requests.length - 1; i >= before; i -= 1) {
+        if (requests[i] === canaryUrl) {
+          requests.splice(i, 1);
+          observed += 1;
+        }
+      }
+      return observed;
+    };
+    const restoreCloudProjectFetchProbe = () => {
+      globalThis.__restoreCloudProjectFetch?.();
+    };
+    const readCloudProjectRequests = () =>
+      globalThis.__cloudProjectRequests?.length ?? -1;
+    const shellCloudProjectRequests = () =>
+      electronApp.evaluate(readCloudProjectRequests);
     try {
+      expect(
+        await electronApp.evaluate(installAndVerifyCloudProjectFetchProbe),
+        'Shell cloud-projects fetch probe must count a canary request.',
+      ).toBe(1);
       const invalid = await window.evaluate(() =>
         window.api.cloudProjects.findLink('../workspace').then(
           () => 'resolved',
@@ -313,7 +353,7 @@ test('launches the built Electron shell', async ({}, testInfo) => {
         ),
       );
       expect(invalid).toBe('rejected');
-      expect(await cloudProjectRequests()).toBe(0);
+      expect(await shellCloudProjectRequests()).toBe(0);
       const signedOut = await window.evaluate(async () => ({
         found: await window.api.cloudProjects.findLink('workspace-1'),
         linked: await window.api.cloudProjects.link({
@@ -325,7 +365,7 @@ test('launches the built Electron shell', async ({}, testInfo) => {
         found: { status: 'unavailable', reason: 'signed-out' },
         linked: { ok: false, code: 'unavailable' },
       });
-      expect(await cloudProjectRequests()).toBe(0);
+      expect(await shellCloudProjectRequests()).toBe(0);
       // Main startup has also called startCloudProjectSetupSweep. Signed out,
       // cloud-projects:setup-catalog, cloud-projects:setup-options and
       // cloud-projects:start-setup answer unavailable without a Cloud request
@@ -370,9 +410,9 @@ test('launches the built Electron shell', async ({}, testInfo) => {
         started: { ok: false, code: 'unavailable' },
         pushed: 0,
       });
-      expect(await cloudProjectRequests()).toBe(0);
+      expect(await shellCloudProjectRequests()).toBe(0);
     } finally {
-      await electronApp.evaluate(() => globalThis.__restoreCloudProjectFetch());
+      await electronApp.evaluate(restoreCloudProjectFetchProbe);
     }
     // A fresh launch (no lastActiveContext MRU, no legacy last-selected
     // worktree) lands on the standalone Home page — the chat-centric surface

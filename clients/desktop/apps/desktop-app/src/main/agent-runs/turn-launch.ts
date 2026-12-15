@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   WORKER_AGENT_HARNESSES,
   WORKER_AGENT_TURN_LAUNCH_FORMAT,
@@ -10,12 +11,13 @@ import {
   readCodexSpeedRecord,
 } from '@canopy/execution-engine/lib/codex-speed';
 import { normalizeCodexMaxConcurrentSubagents } from '@canopy/execution-engine/lib/codex-multi-agent';
-import type {
-  AgentModelConfig,
-  AiCreditsRoutingState,
-  ApprovalRule,
+import {
+  hasAnySelections,
+  type AgentModelConfig,
+  type AiCreditsRoutingState,
+  type ApprovalRule,
 } from '@canopy/desktop-shared/types';
-import type { AgentSessionOptions } from '../agents/types';
+import type { AgentSessionOptions } from '@canopy/core-runtime/node/agent/session';
 
 /**
  * How each session option reaches a worker that serves a portable launch
@@ -92,12 +94,18 @@ export const TURN_LAUNCH_MEMBERS = {
   interfaceTools: 'host',
   appAdvisorRuntime: 'host',
   appAdvisorMemoryTools: 'host',
+  appAdvisorDecisionTool: 'host',
   pipelineEditorRuntime: 'host',
+  // Derived by main at send time, never supplied by a session.
+  routing: 'launch',
   aiCreditsRouting: 'reference',
   subscriptionBillingOverride: 'launch',
   accountProxyRouting: 'launch',
   requiredAccountProxyConnectionId: 'launch',
-} as const satisfies Record<keyof AgentSessionOptions, TurnLaunchMemberClass>;
+} as const satisfies Record<
+  keyof AgentSessionOptions | 'routing',
+  TurnLaunchMemberClass
+>;
 
 export type TurnLaunchHostMember = {
   [K in keyof typeof TURN_LAUNCH_MEMBERS]: (typeof TURN_LAUNCH_MEMBERS)[K] extends 'host'
@@ -105,8 +113,106 @@ export type TurnLaunchHostMember = {
     : never;
 }[keyof typeof TURN_LAUNCH_MEMBERS];
 
+/** Local reads only. Never copy a resolver result into a portable launch. */
+export interface ClaudeTurnInputs {
+  readonly preferencesRevision: number;
+  readonly pluginDefaultsRevision: number;
+  readonly plugins: readonly unknown[];
+  readonly skills: readonly unknown[];
+  readonly mcpServers: readonly unknown[];
+  readonly mods: readonly unknown[];
+  /**
+   * In-memory workflow attachments that cannot cross the wire; canonical
+   * prompt-block attachment IDs remain allowed by the portable prompt contract.
+   */
+  readonly inMemoryAttachments: boolean;
+  /**
+   * User, project and local settings, ambient plugins and session Mods.
+   * Flag-off, skipped and failed inspections never prove absence.
+   */
+  readonly ambient: 'none' | 'present' | 'unknown';
+}
+
+/**
+ * The selector must resolve the complete effective set for these options,
+ * including account and standalone MCP, before dispatch. A partial read
+ * returns null. Do not invoke the materializing plugin resolver: even with
+ * installation disabled it can create directories. Only local observations
+ * are inspected here, and the callback never leaves the send site.
+ */
+export type ClaudeTurnRead = (
+  options: AgentSessionOptions,
+  policy: { installExternalPlugins: false; enableHttpMcpProxy: false },
+) => ClaudeTurnInputs | null;
+
+type ClaudeTurnRefusal =
+  | 'ambient'
+  | 'harness'
+  | 'surface'
+  | 'route'
+  | 'attachment'
+  | 'plugins'
+  | 'skills'
+  | 'mods'
+  | 'mcp';
+
+/**
+ * QR-2 admits only an empty selection. Even a disabled collection, plugin
+ * or inherited layer stays local. This avoids materialization, installation
+ * and HTTP proxy registration entirely, including on an unsuccessful send.
+ */
+export function claudeTurnLaunch(
+  options: AgentSessionOptions,
+  surface: WorkerAgentTurnLaunch['surface'],
+  read: ClaudeTurnRead,
+): ClaudeTurnRefusal | NonNullable<WorkerAgentTurnLaunch['claude']> {
+  if (
+    options.providerType !== 'claude' ||
+    (options.executionHarness ?? 'claude') !== 'claude'
+  )
+    return 'harness';
+  if (surface !== 'worktree') return 'surface';
+  if (
+    options.accountProxyRouting !== 'off' ||
+    options.requiredAccountProxyConnectionId !== undefined
+  )
+    return 'route';
+  let reads: ClaudeTurnInputs | null;
+  try {
+    reads = read(options, {
+      installExternalPlugins: false,
+      enableHttpMcpProxy: false,
+    });
+  } catch {
+    return 'ambient';
+  }
+  if (reads?.ambient !== 'none') return 'ambient';
+  if (reads.inMemoryAttachments !== false) return 'attachment';
+  for (const key of ['mcpServers', 'skills', 'mods', 'plugins'] as const) {
+    if (!Array.isArray(reads[key]) || reads[key].length)
+      return key === 'mcpServers' ? 'mcp' : key;
+  }
+  if (
+    options.applyGlobalPluginDefaults !== false ||
+    options.packageOverlay ||
+    options.inheritedCapabilityOverlay ||
+    (options.pluginSelections && hasAnySelections(options.pluginSelections))
+  )
+    return 'plugins';
+  return {
+    preferencesRevision: reads.preferencesRevision,
+    pluginDefaultsRevision: reads.pluginDefaultsRevision,
+    pluginSelection: null,
+    modAdmissionRevision: null,
+    mcp: 'none',
+    fingerprint: createHash('sha256').update('[]').digest('hex'),
+  };
+}
+
 /** What the session options alone do not say, supplied by the caller. */
 export interface TurnLaunchContext {
+  /** Present only for daemon selection. Staged launches remain unchanged. */
+  claude?: ClaudeTurnRead;
   /** The worker root the serving host resolves to `cwd`. */
   cwdRootId: string;
   surface: WorkerAgentTurnLaunch['surface'];
@@ -115,7 +221,19 @@ export interface TurnLaunchContext {
   /** The route id for `aiCreditsRouting`; required when that is set. */
   aiCreditsRouteId?: string;
   prompt: WorkerAgentTurnLaunch['prompt'];
+  /**
+   * Derives a Claude turn's routing facts (turn-launch-routing.ts). Passed in
+   * so this module stays free of the billing and settings import graph.
+   */
+  claudeRouting: (
+    options: AgentSessionOptions,
+    aiCreditsRouteId: string | undefined,
+  ) => ClaudeTurnRoutingBuild;
 }
+
+export type ClaudeTurnRoutingBuild =
+  | { ok: true; routing: NonNullable<WorkerAgentTurnLaunch['routing']> }
+  | { ok: false; reason: string };
 
 export type TurnLaunchBuild =
   | { ok: true; launch: WorkerAgentTurnLaunch }
@@ -187,6 +305,14 @@ export function toPortableTurnLaunch(
     context.aiCreditsRouteId === undefined
   )
     return refuse('AI Credits routing has no route id');
+  let routing: WorkerAgentTurnLaunch['routing'];
+  // The Pipeline Editor already serves its launch in process. Its local
+  // worker resolves billing during session acquisition (CAN-9113).
+  if (harness === 'claude' && context.surface !== 'pipeline_editor') {
+    const routed = context.claudeRouting(options, context.aiCreditsRouteId);
+    if (!routed.ok) return refuse(routed.reason);
+    routing = routed.routing;
+  }
   const delegationSet =
     options.managedDelegationMode !== undefined ||
     options.managedDelegationMaxConcurrent !== undefined ||
@@ -207,7 +333,12 @@ export function toPortableTurnLaunch(
   ].some((value) => value !== undefined);
   const subagentLimit = options.codexMaxConcurrentSubagents;
 
+  const claude =
+    context.claude &&
+    claudeTurnLaunch(options, context.surface, context.claude);
+  if (typeof claude === 'string') return refuse(claude);
   const candidate: WorkerAgentTurnLaunch = {
+    ...(claude && { claude }),
     format: WORKER_AGENT_TURN_LAUNCH_FORMAT,
     cwdRootId: context.cwdRootId,
     repoId: nullable(options.selectedRepoId),
@@ -279,6 +410,7 @@ export function toPortableTurnLaunch(
         }
       : null,
     executionContext: nullable(options.executionContext),
+    ...(routing && { routing }),
     billing: {
       routes:
         context.aiCreditsRouteId === undefined
@@ -292,6 +424,7 @@ export function toPortableTurnLaunch(
     },
     prompt: context.prompt,
   };
+  if (claude && candidate.billing.routes.length) return refuse('route');
   const parsed = WorkerAgentTurnLaunchSchema.safeParse(candidate);
   return parsed.success
     ? { ok: true, launch: parsed.data }

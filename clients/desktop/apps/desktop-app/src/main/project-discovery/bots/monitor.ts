@@ -7,17 +7,23 @@ import {
   botIdForProjectId,
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
-import { isBotsExperimentEnabled } from '../../bots/gate';
-import { BotMonitorError } from '../../bots/monitor-store';
+import { BotMonitorError } from '@canopy/core-runtime/node/bots/monitor-store';
 import {
   BOT_MONITOR_LIMIT,
   BOT_MONITOR_LIMIT_MESSAGE,
-} from '../../bots/monitors';
+} from '@canopy/core-runtime/node/bots/monitors';
+import { isBotsExperimentEnabled } from '../../bots/gate';
+import {
+  listBotMonitorsForBotInDaemon,
+  startBotMonitorInDaemon,
+  stopBotMonitorActionInDaemon,
+} from '../../lib/daemon-bots-route';
 import { isDiscoverableWorkEntry, isDiscoverableWorktree } from '../chats-list';
 import { DiscoveryError } from '../errors';
 import type { ProjectDiscoveryCaller } from '../index';
 import { requireAuthorizedProject } from '../owner-policy';
 import { readProjectEntries, readProjectWorktrees } from '../sources';
+import { monitoredWorktreeLabel } from './monitor-titles';
 
 type Response = Omit<AppAdvisorActionResponse, 'requestId'>;
 
@@ -75,7 +81,7 @@ async function discoverableTaskTitle(
   return worktree
     ? {
         projectId: project.projectId,
-        title: worktree.label ?? worktree.branchName,
+        title: monitoredWorktreeLabel(worktree),
       }
     : null;
 }
@@ -107,12 +113,10 @@ export async function dispatchBotMonitorAction(
       'invalid_payload',
       firstIssueMessage(parsed.error, 'Invalid monitor action'),
     );
-  const { getBotMonitorService } = await import('../../bots/monitors-host');
-  const service = getBotMonitorService();
   try {
     const request = parsed.data;
     if (request.type === 'bots.monitor.list') {
-      const monitors = await service.list(botId);
+      const monitors = await listBotMonitorsForBotInDaemon(botId);
       return {
         ok: true,
         result: {
@@ -130,7 +134,7 @@ export async function dispatchBotMonitorAction(
     if (request.type === 'bots.monitor.stop')
       return {
         ok: true,
-        result: await service.stop({
+        result: await stopBotMonitorActionInDaemon({
           botId,
           projectId: request.projectId,
           taskId: request.taskId,
@@ -147,7 +151,7 @@ export async function dispatchBotMonitorAction(
     if (task === null) return failure('not_found', 'Task was not found.');
     return {
       ok: true,
-      result: await service.start({
+      result: await startBotMonitorInDaemon({
         botId,
         projectId: task.projectId,
         taskId: request.taskId,

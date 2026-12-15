@@ -3,11 +3,15 @@ import { GitHubBrokerError } from '@canopy/core-runtime/node/github/broker/error
 import { isRecord } from '@canopy/core-runtime/node/type-guards';
 import type { GitHubPullRequestOctokit } from './pull-request-client';
 
-/** The pull request writes the daemon serves (CAN-4109). */
+/** The pull request writes the daemon serves (CAN-4109, CAN-9912). */
 export type GitHubPullRequestWriteOperation =
   | 'core.pullRequest.create'
   | 'core.pullRequest.update'
-  | 'core.pullRequest.merge';
+  | 'core.pullRequest.merge'
+  | 'core.pullRequest.close'
+  | 'core.pullRequest.reopen'
+  | 'core.pullRequest.labels.replace'
+  | 'core.pullRequest.reviewers.request';
 
 /** One request the write client sends; the host adds the credential. */
 export interface GitHubWriteRequest {
@@ -31,6 +35,8 @@ type Route =
   | 'pulls.create'
   | 'pulls.update'
   | 'pulls.list'
+  | 'pulls.requestReviewers'
+  | 'issues.setLabels'
   | 'graphql.mergeQueueState';
 
 /** Each write's calls, and nothing else. */
@@ -48,6 +54,13 @@ const ROUTES: Readonly<
     'pulls.get',
     'pulls.merge',
     'graphql.mergeQueueState',
+  ]),
+  'core.pullRequest.close': new Set(['pulls.get', 'pulls.update']),
+  'core.pullRequest.reopen': new Set(['pulls.get', 'pulls.update']),
+  'core.pullRequest.labels.replace': new Set(['pulls.get', 'issues.setLabels']),
+  'core.pullRequest.reviewers.request': new Set([
+    'pulls.get',
+    'pulls.requestReviewers',
   ]),
 };
 
@@ -347,6 +360,29 @@ export function createGitHubPullRequestWriteClient(options: {
       update: async (params) => {
         admit('pulls.update');
         const path = `${repoPath(params)}/pulls/${pullNumber(params.pull_number)}`;
+        const op = options.operation;
+        if (op === 'core.pullRequest.close') {
+          if (params.state !== 'closed')
+            throw refused('Close must send state: closed.');
+          if (
+            params.title !== undefined ||
+            params.body !== undefined ||
+            params.base !== undefined
+          )
+            throw refused('Close must not send title, body or base.');
+        } else if (op === 'core.pullRequest.reopen') {
+          if (params.state !== 'open')
+            throw refused('Reopen must send state: open.');
+          if (
+            params.title !== undefined ||
+            params.body !== undefined ||
+            params.base !== undefined
+          )
+            throw refused('Reopen must not send title, body or base.');
+        } else {
+          if (params.state !== undefined)
+            throw refused('The daemon does not send state in a PR update.');
+        }
         return call(
           {
             method: 'PATCH',
@@ -361,6 +397,7 @@ export function createGitHubPullRequestWriteClient(options: {
               ...(params.base === undefined
                 ? {}
                 : { base: branch(params.base) }),
+              ...(params.state === undefined ? {} : { state: params.state }),
             },
           },
           (data) => {
@@ -394,6 +431,42 @@ export function createGitHubPullRequestWriteClient(options: {
             return data.map((item) => locator(item, 'pulls.list'));
           },
         );
+      },
+      requestReviewers: async (params) => {
+        admit('pulls.requestReviewers');
+        const path = `${repoPath(params)}/pulls/${pullNumber(params.pull_number)}/requested_reviewers`;
+        const reviewers = params.reviewers;
+        if (
+          !Array.isArray(reviewers) ||
+          reviewers.length > 15 ||
+          reviewers.some(
+            (r) => typeof r !== 'string' || r.length === 0 || r.length > 100,
+          )
+        )
+          throw refused('The daemon does not send these reviewers.');
+        return call(
+          {
+            method: 'POST',
+            path,
+            body: { reviewers },
+          },
+          (data) => locator(data, 'pulls.requestReviewers'),
+        );
+      },
+    },
+    issues: {
+      setLabels: async (params) => {
+        admit('issues.setLabels');
+        const path = `${repoPath(params)}/issues/${pullNumber(params.issue_number)}/labels`;
+        const labels = params.labels;
+        if (
+          !Array.isArray(labels) ||
+          labels.some(
+            (l) => typeof l !== 'string' || l.length === 0 || l.length > 512,
+          )
+        )
+          throw refused('The daemon does not send these labels.');
+        return call({ method: 'PUT', path, body: { labels } }, (data) => data);
       },
     },
     graphql: async (

@@ -6,13 +6,13 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   LEDGER_COMMAND_OPERATIONS,
   type LedgerStorageCounts,
-} from '@canopy/desktop-shared/node/ledger';
+} from '@canopy/core-runtime/node/ledger/store';
 import {
   addInput,
   setUpLedger,
   updateInput,
   type LedgerTestContext,
-} from '@canopy/desktop-shared/node/ledger/__tests__/ledger-test-harness';
+} from '@canopy/core-runtime/node/ledger/store/__tests__/ledger-test-harness';
 import type { LedgerAddEntryParams } from '@canopy/protocol/canopy-core';
 import { z } from 'zod';
 import type * as TsxWorkerThreads from './fixtures/tsx-worker-threads';
@@ -23,19 +23,19 @@ jest.mock('node:worker_threads', () =>
     .createTsxWorkerThreads({ observeSqliteCalls: true }),
 );
 
-jest.mock('../../lib/paths', () => ({
-  getLedgerDatabasePath: (): string =>
-    '/nonexistent/canopy-ledger-crash-restart-test/ledger.sqlite',
-}));
-
-import type { LedgerStorageClient } from '../ledger-store-client';
-import { createWorkerLedgerStoreClient } from '../storage-client';
-import { LedgerStorageHost } from '../storage-host';
+import type { LedgerStorageClient } from '@canopy/core-runtime/node/ledger/ledger-store-client';
+import { createWorkerLedgerStoreClient } from '@canopy/core-runtime/node/ledger/storage-client';
+import { LedgerStorageHost } from '@canopy/core-runtime/node/ledger/storage-host';
 import { TSX_EXEC_ARGV, startedWorkers } from './fixtures/tsx-worker-threads';
+import { registerLedgerDaemonWriterSuite } from './ledger-daemon-writer-suite';
 
 jest.setTimeout(60_000);
 
-const WORKER_ENTRY = join(__dirname, '..', 'storage-worker.ts');
+const WORKER_ENTRY = join(
+  __dirname,
+  'fixtures',
+  'ledger-storage-worker-entry.ts',
+);
 const OPEN_PROBE = join(__dirname, 'fixtures', 'ledger-open-probe.ts');
 const CRASH_WRITER = join(__dirname, 'fixtures', 'ledger-crash-writer.ts');
 const REPO_ROOT = resolve(__dirname, '..', '..', '..', '..', '..', '..');
@@ -371,3 +371,66 @@ describe('Ledger crash and restart', () => {
     },
   );
 });
+
+describe('Agent Ledger engine lift (CAN-9905)', () => {
+  const ENGINE = join(REPO_ROOT, 'packages/core-runtime/src/node/ledger');
+  const MAIN_LEDGER = join(__dirname, '..');
+
+  it('runs the store, its worker and the lifecycle engine from @canopy/core-runtime, with no copy left in main', () => {
+    for (const file of [
+      'store/repository.ts',
+      'storage-worker.ts',
+      'storage-host.ts',
+      'service.ts',
+      'lifecycle.ts',
+      'sync-service.ts',
+      'host-ports.ts',
+    ]) {
+      expect(existsSync(join(ENGINE, file))).toBe(true);
+    }
+    for (const file of [
+      'storage-worker.ts',
+      'storage-worker-contract.ts',
+      'ledger-store-client.ts',
+      'session-end-sweep.ts',
+      'lifecycle-intents.ts',
+      'guest-rebind-intents.ts',
+      'service-errors.ts',
+      'sync-policy.ts',
+    ]) {
+      expect(existsSync(join(MAIN_LEDGER, file))).toBe(false);
+    }
+  });
+
+  it('keeps every main/ledger module path the co-writers outside it import', () => {
+    for (const module of [
+      'actor-directory',
+      'caller-bindings',
+      'change-events',
+      'core-ledger-adapter',
+      'delegate-owners',
+      'feed-host',
+      'feed-service',
+      'lifecycle',
+      'lifecycle-containers',
+      'pending-titles',
+      'pipeline-agent-owners',
+      'scope-bindings',
+      'service',
+      'session-end-sweep-ports',
+      'source-resolver',
+      'storage-client',
+      'storage-host',
+      'summary-publication',
+      'summary-reconciliation',
+      'sync-host',
+      'view-scope',
+    ]) {
+      expect(existsSync(join(MAIN_LEDGER, `${module}.ts`))).toBe(true);
+    }
+  });
+});
+
+// CAN-9905 LG-2a: main keeps the ledger façades; its store client and
+// journals go to the daemon, which alone opens the store.
+registerLedgerDaemonWriterSuite();

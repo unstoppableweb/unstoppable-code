@@ -17,6 +17,7 @@
  * CAN-8150: a workflow schedule also says when its fires on this computer
  * are skipped because of its workflow's triggers (`triggerStop`).
  */
+import { BOT_ROUTINE_EXTRA_KEYS } from '@canopy/desktop-shared/lib/bot-always-allow';
 import { ownedPipelineToChatAction } from '@canopy/desktop-shared/lib/chat-automation-conversion';
 import {
   scheduleTriggerStop,
@@ -24,7 +25,9 @@ import {
 } from '@canopy/desktop-shared/lib/schedule-run-event';
 import { getTriggerTypes } from '@canopy/execution-engine/types/pipeline';
 import type {
+  AutomationAction,
   AutomationsListResponse,
+  AutomationTrigger,
   ScheduledActivity,
 } from '@canopy/desktop-shared/types';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
@@ -32,13 +35,18 @@ import {
   getStoredPipelineBySource,
   withStoredPipelineIndexSnapshot,
 } from '../pipelines/pipeline-service';
-import type { PipelineLocalMetadata } from '../pipelines/pipeline-local-metadata-store';
+import type {
+  PipelineLocalMetadata,
+  PipelineNativeGrantAuthority,
+} from '../pipelines/pipeline-local-metadata-store';
 import { runAgentAuthor } from '../lib/workflow-assistant-authorship';
 import { ownedChatPipelineState, ownedPipelineId } from './owned-pipeline';
+import { ownedPipelineAuthority } from './chat-automation-native-grant';
 import { cachedCloudRecord, projectCloudScheduleStub } from './cloud-schedules';
 import {
   isAgentGrantedPipeline,
   isSharedByOtherSchedules,
+  ownedPipelineFacts,
   scheduleRunAgentAuthor,
   scheduledUserPipelineId,
   userPipelineMetadata,
@@ -195,6 +203,147 @@ export function projectOwnedChatAutomation(
   activities?: readonly ScheduledActivity[],
 ): ScheduledActivity {
   return finishProjection(projectionBase(record), activities);
+}
+
+/**
+ * The action an agent's access and policy checks see. A converted chat
+ * automation (CAN-4551) is checked as the chat action its owned pipeline
+ * stands for, so converting it changes neither.
+ */
+export function agentPolicyAction(
+  activity: ScheduledActivity,
+): ScheduledActivity['action'] {
+  const projected = projectOwnedChatAutomation(activity);
+  // CAN-5782: an owner whose pipeline other schedules share still stands
+  // for its chat action, so the session-prompt checks still apply.
+  return projected.ownedPipeline?.chatAction ?? projected.action;
+}
+
+/**
+ * CAN-9953: the settings an agent's update without an action would save back
+ * into the workflow `projected` owns. The update reads them the same way
+ * (`updateAutomationForAgent`), so a check made on them is a check of what is
+ * written: settings given for other content are not kept (CAN-9959). None
+ * for a record that owns no workflow it can show as a chat: its stored action
+ * is then what stays saved.
+ */
+export function keptRoutineSettings(
+  projected: ScheduledActivity,
+): PipelineNativeGrantAuthority | undefined {
+  const owned = projected.ownedPipeline;
+  if (!owned?.chatAction) return undefined;
+  const stored = getStoredPipelineBySource('user', owned.pipelineId);
+  return stored.success && stored.data
+    ? ownedPipelineAuthority(
+        projected.id,
+        ownedPipelineFacts(owned.pipelineId, stored.data.content),
+        owned.chatAction,
+      )
+    : undefined;
+}
+
+/** A schedule as it stands, in the fields a change and its Undo compare. */
+interface ScheduleState {
+  schedule: AutomationTrigger;
+  action: AutomationAction;
+  enabled?: boolean;
+  ifCommand?: string;
+}
+
+/**
+ * The schedule an agent's change was judged against (CAN-7370's snapshot,
+ * kept for CAN-9953's Undo and the write's staleness check now that no card
+ * asks).
+ */
+export interface ScheduleApprovalConfiguration {
+  /** The schedule's own fields. */
+  details: ScheduleState & { name: string; enabled: boolean } & Record<
+      string,
+      unknown
+    >;
+  /** Host-only bindings, compared all the same. */
+  binding: {
+    action: AutomationAction;
+    /** The settings an update without an action would save back. */
+    keptSettings: PipelineNativeGrantAuthority | undefined;
+  } & Record<string, unknown>;
+}
+
+// Compare the material configuration, not the scheduler's cursor, result,
+// or timestamps. Give the person the same configuration in the card, but
+// keep the host-only authority and grant bindings out of its details.
+export function scheduleApprovalConfiguration(
+  activity: ScheduledActivity,
+): ScheduleApprovalConfiguration {
+  const shown = projectOwnedChatAutomation(activity);
+  const republish = activity.artifactRepublish;
+  const installed = activity.installedFrom;
+  return {
+    details: {
+      name: shown.name,
+      enabled: shown.enabled,
+      schedule: shown.schedule,
+      action: shown.ownedPipeline?.chatAction ?? shown.action,
+      ifCommand: activity.ifCommand,
+      dependencies: activity.dependencies,
+      targetRequirement: activity.targetRequirementCleared
+        ? null
+        : activity.targetRequirement,
+      executionLocation: activity.executionLocation,
+      artifactRepublish: republish && { artifactId: republish.artifactId },
+    },
+    binding: {
+      // The record written is the one the card named.
+      id: activity.id,
+      // CAN-9953: a routine installed, shared or made remote meanwhile is
+      // no longer the one the card or the Always allow rule saw.
+      markers: BOT_ROUTINE_EXTRA_KEYS.filter(
+        (key) => activity[key] !== undefined,
+      ),
+      action: activity.action,
+      // CAN-9953: what the write saves back, not what the workflow shows.
+      keptSettings: keptRoutineSettings(shown),
+      executionContext: activity.executionContext,
+      cloudSchedule: activity.cloudSchedule,
+      targetRequirement: activity.targetRequirement,
+      publicInstallContext: activity.publicInstallContext,
+      agentAuthor: activity.agentAuthor,
+      agentScheduledSend: activity.agentScheduledSend,
+      source: installed && {
+        remoteId: installed.remoteId,
+        contentHash: installed.contentHash,
+        sourceKind: installed.sourceKind,
+        bundledPipelineLocalId: installed.bundledPipelineLocalId,
+        bundledPipelineContentHash: installed.bundledPipelineContentHash,
+        pipelineDependencies: installed.pipelineDependencies,
+        capabilityPackage: installed.capabilityPackage,
+        approvedRunCondition: installed.approvedRunCondition,
+      },
+      artifactGrant: republish && {
+        accountId: republish.accountId,
+        grantId: republish.grantId,
+        workflowContentHash: republish.workflowContentHash,
+      },
+    },
+  };
+}
+
+// Saved worktree references resolve first: a write that only rewrote a legacy
+// worktree name to its UUID leaves the approved schedule as it was.
+export function withResolvedWorktreeReferences(
+  configuration: ScheduleApprovalConfiguration,
+  resolve: (action: AutomationAction) => AutomationAction,
+): ScheduleApprovalConfiguration {
+  return {
+    details: {
+      ...configuration.details,
+      action: resolve(configuration.details.action),
+    },
+    binding: {
+      ...configuration.binding,
+      action: resolve(configuration.binding.action),
+    },
+  };
 }
 
 export type OwnedChatProjector = (

@@ -59,9 +59,8 @@ function mockForkArchiveWorker(): EventEmitter {
   return child;
 }
 
-jest.mock('electron', () => ({
-  ...jest.requireActual<Record<string, unknown>>('electron'),
-  utilityProcess: { fork: (): EventEmitter => mockForkArchiveWorker() },
+jest.mock('../../lib/helper-process', () => ({
+  forkHelperProcess: (): EventEmitter => mockForkArchiveWorker(),
 }));
 
 import { captureArchiveGit } from '../archive-git-operations';

@@ -26,14 +26,16 @@ import {
  * The rail before a bootstrap is known (signed out, loading, or a server
  * without hosted settings): the always-available Account pages and the
  * Organizations list, no flag-gated rows and no organization group.
- * Integrations is always listed on desktop: it carries this computer's
- * GitHub sign-in and Linear key whatever the server's Cloud Git gate says.
+ * Git is always listed on desktop: it carries this computer's GitHub sign-in
+ * and Git settings whatever the server's Cloud Git gate says. Connections
+ * (messaging apps and webhooks) needs the account, so signed out it is not.
  */
 export const SIGNED_OUT_SETTINGS_NAV_MODEL: SettingsNavModel = {
   account: {
     billingEnabled: false,
     digestsEnabled: false,
-    integrationsEnabled: true,
+    integrationsEnabled: false,
+    gitEnabled: true,
   },
   adminVisible: false,
   organization: null,
@@ -58,9 +60,9 @@ export function signedOutSettingsNavModel(
  * The desktop rail model. The organization group appears only for the
  * organization the viewer explicitly browses (a pick from the Organizations
  * list or a validated deep link), never from the workspace context or
- * membership order. Integrations is always listed (see
+ * membership order. Git is always listed (see
  * {@link SIGNED_OUT_SETTINGS_NAV_MODEL}); its page shows only the device
- * rows when the server reports it disabled.
+ * rows when the server doesn't offer it.
  *
  * Before the bootstrap is known the rail draws `fallback` (see
  * {@link hostedSettingsNavFallback}). While only the account bootstrap is
@@ -82,7 +84,7 @@ export function hostedSettingsNavModel(
       : model.organization;
   return {
     ...model,
-    account: { ...model.account, integrationsEnabled: true },
+    account: { ...model.account, gitEnabled: true },
     organization,
   };
 }
@@ -109,6 +111,8 @@ export interface PersistedSettingsNavModel {
   readonly account: {
     readonly billingEnabled: boolean;
     readonly digestsEnabled: boolean;
+    /** Absent in entries written before Connections followed its flag. */
+    readonly integrationsEnabled?: boolean;
   };
   /** Keyed by organization id. */
   readonly organizations: Readonly<
@@ -209,6 +213,9 @@ export function parsePersistedSettingsNavModel(
     account: {
       billingEnabled: account.billingEnabled,
       digestsEnabled: account.digestsEnabled,
+      ...(typeof account.integrationsEnabled === 'boolean'
+        ? { integrationsEnabled: account.integrationsEnabled }
+        : {}),
     },
     organizations,
   };
@@ -249,6 +256,7 @@ export function persistedSettingsNavModelFrom(
     account: {
       billingEnabled: bootstrap.account.billingEnabled,
       digestsEnabled: bootstrap.account.digestsEnabled,
+      integrationsEnabled: bootstrap.account.integrationsEnabled,
     },
     organizations,
   };
@@ -304,7 +312,10 @@ export function hostedSettingsNavFallback({
     account: {
       billingEnabled: account.billingEnabled,
       digestsEnabled: account.digestsEnabled,
-      integrationsEnabled: true,
+      // Signed in, Connections is offered almost everywhere: listed until
+      // a bootstrap says otherwise, so the row doesn't arrive late.
+      integrationsEnabled: persisted?.account.integrationsEnabled ?? true,
+      gitEnabled: true,
     },
     adminVisible: false,
     organization,

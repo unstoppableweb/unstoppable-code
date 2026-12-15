@@ -32,6 +32,7 @@ import {
 import { addDisposableListener } from './dom';
 import { Emitter, Event } from '../lib/emitter';
 import { clamp } from './numbers';
+import { moveNodeKeepingFocus } from './panel-content-adoption';
 import { reportPanelError } from './panel-error-sink';
 import {
   type ISashEvent as IBaseSashEvent,
@@ -1512,7 +1513,8 @@ export class SplitView<
         this.sashItems.splice(index - 1, 0, sashItem);
       }
 
-      container.appendChild(view.element);
+      // A split moves an existing view here; the person may be typing in it.
+      moveNodeKeepingFocus(container, view.element);
 
       let highPriorityIndexes: number[] | undefined;
 

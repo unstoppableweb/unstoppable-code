@@ -99,6 +99,7 @@ export interface CoreWorkspaceGuardedHost {
   updatePlugins(
     input: Omit<CoreWorkspacePluginsUpdateParams, '_meta' | 'change'> & {
       change: CoreWorkspaceHostPluginsChange;
+      pluginDefaultsPreimage?: string;
     },
     call: CoreWorkspaceGuardedCall,
   ): Promise<CoreWorkspacePluginsUpdateResult>;
@@ -132,6 +133,10 @@ export interface CoreWorkspaceGuardedHost {
       worktreeId: string;
       expectedRevision: number;
       patch: CoreWorktreeMetadataPatch;
+      /** Schema revision 2 (CAN-9912): refuses a recreated row. */
+      expectedCreatedAt?: string;
+      /** Schema revision 2 (CAN-9912): the list order, in the same decision. */
+      worktreeOrder?: readonly string[];
     },
     call: CoreWorkspaceGuardedCall,
   ): Promise<CoreWorktreeCommandResult>;
@@ -255,6 +260,9 @@ export function createCoreWorkspaceGuardedHandlers(
             workspaceId: params.workspaceId,
             ...revisioned(params.expectedRevision),
             change: hostPluginsChange(params.change),
+            ...(params._meta.pluginDefaultsPreimage !== undefined && {
+              pluginDefaultsPreimage: params._meta.pluginDefaultsPreimage,
+            }),
           },
           call(context),
         ),
@@ -327,6 +335,12 @@ export function createCoreWorkspaceGuardedHandlers(
             worktreeId: params.worktreeId,
             expectedRevision: params.expectedRevision,
             patch,
+            ...(params.expectedCreatedAt !== undefined && {
+              expectedCreatedAt: params.expectedCreatedAt,
+            }),
+            ...(params.worktreeOrder !== undefined && {
+              worktreeOrder: params.worktreeOrder,
+            }),
           },
           call(context),
         );

@@ -1,5 +1,4 @@
 import * as path from 'node:path';
-import { utilityProcess, type UtilityProcess } from 'electron';
 import type { PlatformExecutionProcessServices } from '@canopy/core-runtime';
 import { runExecutionProbe } from '@canopy/desktop-shared/node/execution-host/owned-process-host';
 import {
@@ -8,9 +7,10 @@ import {
   type ExecutionHostProcess,
   ReportedExecutionHost,
 } from '@canopy/desktop-shared/node/execution-host/port';
+import { forkHelperProcess, type HelperProcess } from '../lib/helper-process';
 
 class UtilityExecutionHost extends ReportedExecutionHost {
-  constructor(private readonly child: UtilityProcess) {
+  constructor(private readonly child: HelperProcess) {
     super();
     child.on('spawn', () => this.reportSpawn());
     child.on('message', (message: unknown) => this.reportMessage(message));
@@ -51,8 +51,14 @@ export function createUtilityProcessHostPort(
   const probeServices = (): Promise<PlatformExecutionProcessServices> => {
     services ??= options.services
       ? Promise.resolve(options.services())
-      : import('@canopy/core-platform').then(
-          ({ createExecutionProcessServices, hostPlatformOperatingSystem }) =>
+      : Promise.all([
+          import('@canopy/core-platform/supervision/execution-process'),
+          import('@canopy/core-platform/platform-services'),
+        ]).then(
+          ([
+            { createExecutionProcessServices },
+            { hostPlatformOperatingSystem },
+          ]) =>
             createExecutionProcessServices({
               os: hostPlatformOperatingSystem(),
             }),
@@ -62,7 +68,7 @@ export function createUtilityProcessHostPort(
   return {
     launch(request: ExecutionHostLaunchRequest): ExecutionHostProcess {
       return new UtilityExecutionHost(
-        utilityProcess.fork(path.join(entryDirectory, request.entry), [], {
+        forkHelperProcess(path.join(entryDirectory, request.entry), [], {
           serviceName: request.serviceName,
           ...(request.env ? { env: { ...process.env, ...request.env } } : {}),
         }),

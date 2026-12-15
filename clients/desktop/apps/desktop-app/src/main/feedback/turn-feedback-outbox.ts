@@ -173,19 +173,28 @@ export async function enqueueTurnFeedback(
   ]);
 }
 
+/** An unbound entry or the caller's own: another account's rating waits for it. */
+function callerOwns(
+  entry: TurnFeedbackOutboxEntry,
+  accountId: string | undefined,
+): boolean {
+  return entry.accountId === undefined || entry.accountId === accountId;
+}
+
 /**
  * Amend a queued rating with the thumbs-down detail. No-ops when the rating has
  * already been flushed, in which case the caller sends the detail directly.
  */
 export async function amendQueuedTurnFeedback(params: {
   clientUserMessageId: string;
+  accountId: string | undefined;
   reason?: string;
   comment?: string;
 }): Promise<boolean> {
   let amended = false;
   await enqueueWrite((entries) =>
     entries.map((entry) => {
-      if (!sameTurn(entry, params)) {
+      if (!sameTurn(entry, params) || !callerOwns(entry, params.accountId)) {
         return entry;
       }
       amended = true;
@@ -206,11 +215,18 @@ export async function amendQueuedTurnFeedback(params: {
   return amended;
 }
 
-/** Remove one queued rating (it uploaded, or was permanently rejected). */
+/** Remove the caller's queued rating for a turn (uploaded, rejected or cleared). */
 export async function removeQueuedTurnFeedback(
   clientUserMessageId: string,
+  accountId: string | undefined,
 ): Promise<void> {
-  await removeQueuedTurnFeedbackBatch([clientUserMessageId]);
+  await enqueueWrite((entries) =>
+    entries.filter(
+      (entry) =>
+        entry.clientUserMessageId !== clientUserMessageId ||
+        !callerOwns(entry, accountId),
+    ),
+  );
 }
 
 /**

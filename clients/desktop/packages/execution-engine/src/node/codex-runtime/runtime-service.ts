@@ -5,11 +5,15 @@ import {
   type AppServerRequestParams,
   type AppServerRequestResponse,
   CodexAppServerPool,
+  parseAccountUpdateReason,
+  parsePlanType,
+  parseSpendControlUnit,
   type CodexAppServerConnection,
   type CodexAppServerConnectionOwner,
   type CodexIngestionLagSnapshot,
   type CodexAppServerPoolResourceSnapshot,
   type CodexAppServerProcessCallbacks,
+  type SoftRequestTimeout,
 } from './connection';
 import { TranscriptAdmissionDiscardedError } from './owner-admission-lanes';
 // Interface code reads ingestion lag through the runtime service boundary,
@@ -94,7 +98,7 @@ type JsonRpcId = number | string;
  * therefore insufficient: select the same provider in this worker's immutable
  * spawn profile, without putting provider headers or credentials in argv.
  */
-function profileForThreadProvider(
+export function profileForThreadProvider(
   requested: CodexSpawnProfileRequest | undefined,
   params: Pick<ThreadStartParams, 'config' | 'modelProvider'>,
 ): CodexSpawnProfileRequest | undefined {
@@ -131,6 +135,9 @@ function profileForThreadProvider(
   ]) {
     const value =
       definition?.[key] ?? config?.[`model_providers.${provider}.${key}`];
+    // A route capability in the URL path stays in the thread config only.
+    if (key === 'base_url' && requested?.threadOnlyProviderBaseUrl === true)
+      continue;
     if (key === 'base_url' && typeof value === 'string') {
       let url: URL | undefined;
       try {
@@ -223,11 +230,19 @@ export interface CodexEphemeralTurnRequest<
   parseStructured?: (finalText: string) => T;
 }
 
+export interface CodexAdminRequestOptions {
+  /** Last check before the write, naming the process; throwing sends nothing. */
+  beforeSend?: (processNumber: number) => void;
+  /** Keeps a request past its timeout and reports its one late end. */
+  onLateResponse?: SoftRequestTimeout['onLateResponse'];
+}
+
 export interface CodexRuntimeAdmin {
   request<TMethod extends AppServerRequestMethod>(
     method: TMethod,
     params: AppServerRequestParams<TMethod>,
     profile?: CodexSpawnProfileRequest,
+    options?: CodexAdminRequestOptions,
   ): Promise<AppServerRequestResponse<TMethod>>;
   onAccountUpdated(
     listener: (notification: AccountUpdatedNotification) => void,
@@ -443,20 +458,6 @@ const AUTH_MODES = new Set([
   'personalAccessToken',
   'bedrockApiKey',
 ]);
-const PLAN_TYPES = new Set([
-  'free',
-  'go',
-  'plus',
-  'pro',
-  'prolite',
-  'team',
-  'self_serve_business_usage_based',
-  'business',
-  'enterprise_cbp_usage_based',
-  'enterprise',
-  'edu',
-  'unknown',
-]);
 const RATE_LIMIT_REACHED_TYPES = new Set([
   'rate_limit_reached',
   'workspace_owner_credits_depleted',
@@ -497,19 +498,19 @@ function isSpendControlLimitSnapshot(value: unknown): boolean {
     typeof value.limit === 'string' &&
     typeof value.used === 'string' &&
     typeof value.remainingPercent === 'number' &&
-    typeof value.resetsAt === 'number'
+    typeof value.resetsAt === 'number' &&
+    (value.unit === 'credit' || value.unit === 'usd')
   );
 }
 
 function isAccountUpdatedNotification(
   value: unknown,
-): value is AccountUpdatedNotification {
+): value is Omit<AccountUpdatedNotification, 'reason'> & { reason?: unknown } {
   return (
     isRecord(value) &&
     (value.authMode === null ||
       (typeof value.authMode === 'string' && AUTH_MODES.has(value.authMode))) &&
-    (value.planType === null ||
-      (typeof value.planType === 'string' && PLAN_TYPES.has(value.planType)))
+    (value.planType === null || parsePlanType(value.planType) !== null)
   );
 }
 
@@ -528,9 +529,7 @@ function isAccountRateLimitsUpdatedNotification(
     (snapshot.credits === null || isCreditsSnapshot(snapshot.credits)) &&
     (snapshot.individualLimit === null ||
       isSpendControlLimitSnapshot(snapshot.individualLimit)) &&
-    (snapshot.planType === null ||
-      (typeof snapshot.planType === 'string' &&
-        PLAN_TYPES.has(snapshot.planType))) &&
+    (snapshot.planType === null || parsePlanType(snapshot.planType) !== null) &&
     (snapshot.rateLimitReachedType === null ||
       (typeof snapshot.rateLimitReachedType === 'string' &&
         RATE_LIMIT_REACHED_TYPES.has(snapshot.rateLimitReachedType)))
@@ -1564,17 +1563,34 @@ class AdminOwner implements CodexAppServerConnectionOwner {
       return;
     }
     if (method === 'account/updated' && isAccountUpdatedNotification(params)) {
+      const account = {
+        ...params,
+        reason: parseAccountUpdateReason(params.reason),
+      };
       for (const listener of Array.from(this.accountUpdatedListeners)) {
-        listener(params);
+        listener(account);
       }
       return;
     }
-    if (
-      method === 'account/rateLimits/updated' &&
-      isAccountRateLimitsUpdatedNotification(params)
-    ) {
+    if (method === 'account/rateLimits/updated') {
+      const rateLimits = readRecord(params, 'rateLimits');
+      if (!rateLimits) return;
+      const individualLimit = readRecord(rateLimits, 'individualLimit');
+      const normalized = {
+        ...params,
+        rateLimits: {
+          ...rateLimits,
+          individualLimit: individualLimit
+            ? {
+                ...individualLimit,
+                unit: parseSpendControlUnit(individualLimit.unit),
+              }
+            : rateLimits.individualLimit,
+        },
+      };
+      if (!isAccountRateLimitsUpdatedNotification(normalized)) return;
       for (const listener of Array.from(this.rateLimitsUpdatedListeners)) {
-        listener(params);
+        listener(normalized);
       }
     }
   };
@@ -2240,12 +2256,15 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
         method: TMethod,
         params: AppServerRequestParams<TMethod>,
         requestedProfile?: CodexSpawnProfileRequest,
+        { beforeSend, onLateResponse }: CodexAdminRequestOptions = {},
       ): Promise<AppServerRequestResponse<TMethod>> => {
         const profile = resolveCodexSpawnProfile(requestedProfile);
         const { owner, connection } = this.getProfileAnchor(profile);
         return connection.request(method, params, {
           owner,
           timeoutMs: 30_000,
+          beforeSend,
+          ...(onLateResponse ? { softTimeout: { onLateResponse } } : {}),
         });
       },
       onAccountUpdated: (listener, requestedProfile): (() => void) => {

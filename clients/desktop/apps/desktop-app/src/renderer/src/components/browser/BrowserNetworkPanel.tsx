@@ -110,16 +110,14 @@ export function BrowserNetworkPanel({
             ]}
           />
           <div className="flex-1" />
-          <Tooltip label="Clear network">
-            <Button
-              variant="ghost"
-              size="compact"
-              onClick={(): void => clearNetwork(browserId)}
-              aria-label="Clear network"
-            >
-              Clear
-            </Button>
-          </Tooltip>
+          <Button
+            variant="ghost"
+            size="compact"
+            onClick={(): void => clearNetwork(browserId)}
+            aria-label="Clear network"
+          >
+            Clear
+          </Button>
         </div>
       </Surface>
       <div className="min-h-0 flex-1 overflow-auto text-2xs">
@@ -168,36 +166,14 @@ export function BrowserNetworkPanel({
                       </span>
                       {details.length > 0 &&
                         (entry.failed ? (
-                          <Tooltip
-                            replayBlock
-                            label={details}
-                            clamp={false}
-                            disabled={!details}
-                            className="col-start-3 col-span-2 min-w-0"
-                            allowShrink
-                          >
-                            <span tabIndex={0} className="min-w-0">
-                              <StatusLabel className="col-start-3 col-span-2 min-w-0 break-words">
-                                {details}
-                              </StatusLabel>
-                            </span>
-                          </Tooltip>
+                          // The details wrap in full, so no tooltip repeats them.
+                          <StatusLabel className="col-start-3 col-span-2 min-w-0 break-words">
+                            {details}
+                          </StatusLabel>
                         ) : (
-                          <Tooltip
-                            replayBlock
-                            label={details}
-                            clamp={false}
-                            disabled={!details}
-                            className="min-w-0 max-w-full col-start-3 col-span-2"
-                            allowShrink
-                          >
-                            <span
-                              tabIndex={0}
-                              className="col-start-3 col-span-2 min-w-0 break-words fg-secondary/70"
-                            >
-                              {details}
-                            </span>
-                          </Tooltip>
+                          <span className="col-start-3 col-span-2 min-w-0 break-words fg-secondary/70">
+                            {details}
+                          </span>
                         ))}
                     </div>
                     <Button

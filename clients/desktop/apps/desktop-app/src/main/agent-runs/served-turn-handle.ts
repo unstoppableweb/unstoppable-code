@@ -51,6 +51,7 @@ export async function beginServedTurnHandle(input: {
       acceptTurnRoot: (id) => route.acceptTurnRoot(id),
       drainEventsBeforeRemoval: () => route.drainEventsBeforeRemoval(),
       onRemoved: () => route.onRemoved(),
+      sessionReplaced: () => route.sessionReplaced?.(),
       failedBeforeSend: (error) => {
         failure ??= { error };
       },
@@ -68,6 +69,9 @@ export async function beginServedTurnHandle(input: {
     executeSync: () => {
       throw new ServedTurnHostWorkError();
     },
+    // The worker prepares a served turn again itself.
+    awaitsNewSession: () => false,
+    prepareAgain: () => Promise.reject(new ServedTurnHostWorkError()),
     observe: () => {
       throw new ServedTurnHostWorkError();
     },
@@ -78,11 +82,21 @@ export async function beginServedTurnHandle(input: {
       if (workerSettle) workerSettle(outcome);
       else controller.abort();
     },
-    abandon: () => controller.abort(),
+    // As a staged run's: nothing ends a turn the provider already has.
+    abandon: () => {
+      if (!workerSettle) controller.abort();
+    },
     untilAccepted: async () => {
       const outcome = await (run.accepted ?? run.settled);
-      if (outcome === 'accepted') return;
-      if (outcome.status === 'accept_failed') throw outcome.error;
+      // The worker adopts its settle in the send's own tick, and the marker is
+      // written only after it: either one means the provider has the prompt,
+      // so the dispatch stands whatever failed since (CAN-9964).
+      if (
+        outcome === 'accepted' ||
+        outcome.status === 'accept_failed' ||
+        workerSettle
+      )
+        return;
       if (failure) throw failure.error;
       throw new ServedTurnFailedError(outcome.status);
     },

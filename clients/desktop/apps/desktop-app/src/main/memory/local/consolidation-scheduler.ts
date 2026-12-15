@@ -11,7 +11,7 @@ import {
 import {
   getAllActiveSessionInfos,
   subscribeChatSessionActivity,
-} from '../../agents/session-manager';
+} from '@canopy/core-runtime/node/agent/session';
 import { isE2eBuild } from '../../lib/e2e-gate';
 import {
   BACKGROUND_HELPER_PRIORITIES,
@@ -20,7 +20,9 @@ import {
 import { readPreferencesFile } from '../../lib/preferences-store';
 import { isConsolidationInputClean } from '@canopy/memory-consolidation/input';
 import { broadcastLocalMemoryChanged } from './change-events';
+import { localMemoryConsolidationHygiene } from './consolidation-hygiene';
 import { localMemoryScopeDir } from './scope-resolver';
+import { isSyncedMemoryReplica } from './replica-hooks';
 import {
   beginLocalMemoryConsolidationRun,
   endLocalMemoryConsolidationRun,
@@ -29,11 +31,13 @@ import {
   consolidationRunOutcome,
   readConsolidationState,
   recordConsolidationRun,
+  seedLegacyFailureEpisode,
   type ConsolidationRunOutcome,
+  type ConsolidationState,
 } from './consolidation-state';
 import type { RunConsolidationResult } from './consolidation-task';
 import { resolveLocalMemoryRunModel } from './helper-model';
-import { isHelperNoBillingSourceError } from '../../agents/helper-no-billing-source';
+import { isHelperNoBillingSourceError } from '@canopy/desktop-shared/node/agent/helper-no-billing-source';
 import { resolveLocalMemoryPolicy } from './policy';
 import { resolveMemoryWorkspaceId } from './workspace-scope';
 
@@ -289,6 +293,59 @@ async function schedulerMayWrite(
   return scopeEpochIsCurrent(scope, epoch, pass);
 }
 
+async function evaluateScopeStaleAlert(
+  scope: ConsolidationScope,
+  pass?: OneShotPass,
+  state?: ConsolidationState | null,
+  shouldContinue?: () => Promise<boolean>,
+): Promise<void> {
+  if (pass !== undefined || !started) {
+    return;
+  }
+  // A synced replica's consolidation lifecycle belongs to the sync engine
+  // (for example, a peer holding the lease reports `cancelled`), so do not
+  // emit local stale alerts for synced replicas.
+  if (await isSyncedMemoryReplica(scope.scopeDir).catch(() => true)) {
+    return;
+  }
+  if (!started) {
+    return;
+  }
+  const currentState =
+    state !== undefined
+      ? state
+      : await readConsolidationState(scope.scopeDir).catch(() => null);
+  if (!started) {
+    return;
+  }
+  if (
+    currentState !== null &&
+    (currentState.lastResult === 'failed' ||
+      currentState.lastResult === 'cancelled') &&
+    currentState.failureEpisodeStartedAt === undefined
+  ) {
+    // Legacy state without a saved failure-episode record: seed and save the
+    // episode start from retained history (or now) and do not alert on this
+    // first evaluation. Subsequent preflight and post-run stale checks both
+    // read that single saved anchor.
+    const seedAdmission =
+      scope.request.scope === 'bot'
+        ? shouldContinue
+        : (): Promise<boolean> => Promise.resolve(started);
+    if (seedAdmission && !(await seedAdmission())) {
+      return;
+    }
+    await seedLegacyFailureEpisode(scope.scopeDir, {
+      ...(seedAdmission ? { shouldContinue: seedAdmission } : {}),
+    }).catch(() => null);
+    return;
+  }
+  localMemoryConsolidationHygiene.evaluateStaleAlert(
+    scope.scopeDir,
+    currentState,
+  );
+}
+
 async function attemptScopeConsolidation(
   scope: ConsolidationScope,
   pass?: OneShotPass,
@@ -349,6 +406,7 @@ async function attemptScopeConsolidation(
       return;
     }
     const state = await readConsolidationState(scope.scopeDir);
+    await evaluateScopeStaleAlert(scope, pass, state, shouldContinue);
     const mostRecentRun = Math.max(
       inMemoryLastRunAt,
       state?.lastConsolidatedAt === undefined
@@ -490,11 +548,21 @@ async function attemptScopeConsolidation(
         }
         if (result.status === 'partial') {
           await scheduleScope(scope, LOCAL_MEMORY_CONSOLIDATION_HOURLY_CAP_MS);
+          await evaluateScopeStaleAlert(scope, pass, undefined, shouldContinue);
           return;
         }
         if (result.status !== 'success' || !result.inputHash) {
+          if (result.status !== 'clean' && result.status !== 'skipped') {
+            await evaluateScopeStaleAlert(
+              scope,
+              pass,
+              undefined,
+              shouldContinue,
+            );
+          }
           return;
         }
+        localMemoryConsolidationHygiene.recordSuccess(scope.scopeDir);
         if (
           (queuedInput.omittedImportFiles?.fileCount ?? 0) > 0 ||
           (result.linkHealth?.unresolvedLinks.length ?? 0) > 0
@@ -520,6 +588,9 @@ async function attemptScopeConsolidation(
       reason,
     }).catch(() => undefined);
     broadcastLocalMemoryChanged(scopeRequest(scope));
+    if (!noBillingSource) {
+      await evaluateScopeStaleAlert(scope, pass, undefined, shouldContinue);
+    }
   } finally {
     inFlight.delete(scope.scopeDir);
     const pending = pendingAfterFlight.get(scope.scopeDir);
@@ -690,23 +761,3 @@ export function stopLocalMemoryConsolidationScheduler(): void {
   pendingAfterFlight.clear();
   previousSessions.clear();
 }
-
-export const localMemoryConsolidationSchedulerTestExports = {
-  handleSessionActivity,
-  processSessionActivity,
-  attemptScopeConsolidation,
-  scheduledScopes: (): LocalMemoryScopeRequest[] =>
-    Array.from(debounceTimers.values(), ({ request }) => request),
-  reset(): void {
-    stopLocalMemoryConsolidationScheduler();
-    debounceTimers.clear();
-    cancellationEpochs.clear();
-    inFlight.clear();
-    pendingAfterFlight.clear();
-    lastRunAt.clear();
-    previousSessions.clear();
-    unsubscribeSessionActivity = null;
-    sessionActivityChain = Promise.resolve();
-    started = false;
-  },
-};

@@ -263,7 +263,13 @@ export function ScheduleAddedByLine({
   let who: ReactNode;
   if (actor.kind === 'you') who = 'you';
   else if (actor.kind === 'bot')
-    who = actor.deleted ? `${actor.name} (deleted)` : actor.name;
+    // A Bot's name is user-authored, so session replay masks it.
+    who = (
+      <>
+        <span className={REPLAY_MASK_CLASS}>{actor.name}</span>
+        {actor.deleted ? ' (deleted)' : null}
+      </>
+    );
   else if (actor.projectName === undefined) who = 'an agent';
   else
     // A project's title is user-authored, so session replay masks it.

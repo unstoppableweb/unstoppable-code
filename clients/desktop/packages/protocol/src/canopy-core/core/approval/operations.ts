@@ -196,6 +196,11 @@ export const CoreApprovalRequestDetailsSchema: z.ZodType<ApprovalRequestDetails>
       path: text.optional(),
       displayPath: text.optional(),
       inputSummary: text.optional(),
+      presentation: z.literal('app-action').optional(),
+      facts: z
+        .array(z.strictObject({ label: text, value: text }))
+        .max(10)
+        .optional(),
       ...reason,
     }),
     z.object({

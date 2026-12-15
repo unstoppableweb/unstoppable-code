@@ -1,9 +1,7 @@
 import { CanopyClientError } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import {
-  CanopyOperationError,
-  type PlatformOperatingSystem,
-} from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { type PlatformOperatingSystem } from '@canopy/core-runtime';
 import type { CoreInitiatedWorkSourceHandlers } from '@canopy/core-runtime/node/initiated-work/hook-sources';
 import {
   CORE_INITIATED_WORK_SOURCE_GRANTS,
@@ -29,24 +27,26 @@ import { isStoredHookAction } from './workspace-persistence';
  * host main asks the daemon on its own hook source read session; the daemon
  * layers the same manifest and canopy.json files under the same data root.
  * Only main's own windows are routed: a remote device's bridge, an agent
- * action and main's own readers read in process (CAN-8983). A host that isn't
- * selected, a daemon latched or found unreachable (its host setup included),
- * a session that closes under the read, or a read refused for a lapsed lease,
- * reads in process. So does a read the daemon failed without a typed refusal:
- * main's read then answers with the host's own error, as the legacy callers
- * show it. An answer main can't read back as stored hook actions means the
- * daemon's and main's normalizers disagree, a bug, and is read in process
- * too. Every fallback is logged with its reason and code only. A refused
- * target is the answer. The list stays in process.
+ * action and main's own readers read in process (CAN-8983), as does a host
+ * that isn't selected. On a selected host a daemon latched or found
+ * unreachable (its host setup included), a session that closes under the
+ * read, or a read refused for a lapsed lease fails closed as `unavailable`
+ * and reads nothing in process (CAN-9913 PR 7.11d). A read the daemon failed
+ * without a typed refusal reads in process: main's read then answers with the
+ * host's own error, as the legacy callers show it. An answer main can't read
+ * back as stored hook actions means the daemon's and main's normalizers
+ * disagree, a bug, and is read in process too. Every fallback is logged with
+ * its reason and code only. A refused target is the answer. The list stays
+ * in process.
  */
 
-/** Which hosts read hook sources from the daemon. Windows stays in process. */
+/** Which hosts read hook sources from the daemon. macOS, Linux and Windows. */
 export const DAEMON_HOOK_SOURCE_READ_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
   darwin: true,
   linux: true,
-  win32: false,
+  win32: true,
 };
 
 function hostPlatform(): PlatformOperatingSystem | null {
@@ -57,14 +57,22 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-/** Reads only local state: a selected host and the daemon not latched unreachable. */
+/** Reads only local state: whether this host is selected. */
 export function selectDaemonHookSourceRead(): boolean {
   const platform = hostPlatform();
   return (
-    platform !== null &&
-    DAEMON_HOOK_SOURCE_READ_PLATFORMS[platform] === true &&
-    !getElectronDaemonHealth().isLatched()
+    platform !== null && DAEMON_HOOK_SOURCE_READ_PLATFORMS[platform] === true
   );
+}
+
+/** A selected read the daemon can't serve now; nothing runs in process. */
+function hookSourceUnavailable(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    message:
+      "The app's background service is unavailable. Try again in a moment.",
+    retry: { kind: 'same_request' },
+  });
 }
 
 const owner = new AbortController();
@@ -123,6 +131,14 @@ function logFallback(reason: string, code?: string): void {
   );
 }
 
+/** As `logFallback`, for a selected read that fails closed. */
+function logUnavailable(reason: string, code?: string): void {
+  logMainProcessWarn(
+    '[hook-source-reads] unavailable',
+    code === undefined ? { reason } : { reason, code },
+  );
+}
+
 /** A bug signal: the daemon normalized an action main's guard rejects. */
 function logNormalizerMismatch(): void {
   logMainProcessWarn(
@@ -137,6 +153,10 @@ export async function getHookSourceInDaemon(
   inProcess: () => Promise<CoreInitiatedWorkSourceGetResult>,
 ): Promise<CoreInitiatedWorkSourceGetResult> {
   if (!selectDaemonHookSourceRead()) return inProcess();
+  if (getElectronDaemonHealth().isLatched()) {
+    logUnavailable('latched');
+    throw hookSourceUnavailable();
+  }
   let result: CoreInitiatedWorkSourceGetResult;
   try {
     result = await getOnSession(params);
@@ -144,16 +164,17 @@ export async function getHookSourceInDaemon(
     const reason = daemonUnreachableReason(error);
     if (reason !== null) {
       getElectronDaemonHealth().noteFallback('hook_source_reads', reason);
-      logFallback(reason);
-      return inProcess();
+      logUnavailable(reason);
+      throw hookSourceUnavailable();
     }
     const refusal = refusalOf(error);
     // The read never answers not_found, so one means the session's lease
-    // was gone when the daemon took the read. An internal failure carries a
-    // fixed message, so main's read answers with the host's own error.
+    // was gone when the daemon took the read: the same request can be
+    // retried. An internal failure carries a fixed message, so main's read
+    // answers with the host's own error.
     if (refusal?.kind === 'not_found') {
-      logFallback('lease_lapsed', refusal.code);
-      return inProcess();
+      logUnavailable('lease_lapsed', refusal.code);
+      throw hookSourceUnavailable();
     }
     if (refusal?.kind === 'internal') {
       logFallback('untyped_failure', refusal.code);

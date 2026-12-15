@@ -1,6 +1,6 @@
 import { normalize } from 'node:path';
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { normalizeFileAnnotationDocument } from '@canopy/core-runtime/node/annotations';
 import {
   IPC_CHANNELS,

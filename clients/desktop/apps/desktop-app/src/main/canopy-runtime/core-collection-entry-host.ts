@@ -3,7 +3,6 @@ import type {
   CollectionEntryCommit,
   CollectionEntryCommitRefusal,
   CollectionEntryCorruptRemoval,
-  CollectionEntryDraft,
   CollectionEntryManagement,
   CollectionEntryRead,
   CollectionEntryRemoval,
@@ -16,18 +15,17 @@ import type {
   CoreCollectionEntryHost,
   StoredCollectionEntry,
 } from '@canopy/core-runtime/node/catalog';
+import {
+  projected,
+  storedEntry,
+  withStoredOwners,
+} from '@canopy/core-runtime/node/catalog';
 import { setImmediate } from 'node:timers/promises';
 import {
-  CatalogCollectionEntrySchema,
   CatalogCollectionRevisionSchema,
-  collectionEntryId,
   type CatalogCollectionAnalysis,
 } from '@canopy/protocol/canopy-core';
-import {
-  COLLECTION_SHARE_SCOPES,
-  serializeSharedCollectionForHash,
-  type CollectionShareScope,
-} from '@canopy/protocol/collections';
+import { serializeSharedCollectionForHash } from '@canopy/protocol/collections';
 import {
   countCapabilityPackageDistinctFiles,
   isDismissibleInvocationToken,
@@ -44,7 +42,6 @@ import type {
 import type { CanopyCloudCredentialContext } from '../canopy-cloud/client';
 import type {
   CollectionConfig,
-  CollectionMcpRef,
   InstallCollectionCapabilityPackageRequest,
   InstallCollectionCapabilityPackageResult,
 } from '@canopy/desktop-shared/types/collections';
@@ -53,6 +50,7 @@ import type {
   CollectionSaveGuard,
   CollectionStoredBytesState,
 } from '../collections/collection-store';
+import { loadCanopyCloudAccount } from '../lib/canopy-cloud-account-store';
 
 /** The collection store calls the host makes; tests inject fakes. */
 export interface DesktopCollectionEntryStore {
@@ -498,11 +496,7 @@ const defaultStore: DesktopCollectionEntryStore = {
       await import('../pipelines/pipeline-package-service')
     ).packageAnalysisConsentFacts(analysisId, []) !== null,
   signedInAccountId: async () =>
-    (
-      await (
-        await import('../lib/canopy-cloud-account-store')
-      ).loadCanopyCloudAccount()
-    )?.account?.id ?? null,
+    (await loadCanopyCloudAccount())?.account?.id ?? null,
   commitAccount: async () =>
     (
       await import('../canopy-cloud/client')
@@ -668,108 +662,6 @@ function analysisOf(
     dismissedInvocations: summary.dismissedInvocations ?? [],
     expiresAt: summary.expiresAt,
   };
-}
-
-const isShareScope = (value: string): value is CollectionShareScope =>
-  COLLECTION_SHARE_SCOPES.some((scope) => scope === value);
-
-function storedEntry(collection: RevisedCollection): StoredCollectionEntry {
-  const { sharedSource, remote } = collection;
-  return {
-    kind: 'collection',
-    entryId: collectionEntryId(collection.id),
-    revision: collection.revision,
-    name: collection.name,
-    description: collection.description,
-    members: {
-      skills: collection.skills.map(({ sourceId, skillName }) => ({
-        sourceId,
-        skillName,
-      })),
-      plugins: collection.plugins.map(({ marketplaceId, pluginName }) => ({
-        marketplaceId,
-        pluginName,
-      })),
-      mcpServers: collection.mcpServers.map(({ serverId, configId }) => ({
-        serverId,
-        configId,
-      })),
-    },
-    ...(collection.createdAt === undefined
-      ? {}
-      : { createdAt: collection.createdAt }),
-    updatedAt: collection.updatedAt,
-    sharedSource: sharedSource
-      ? {
-          remoteId: sharedSource.remoteId,
-          contentHash: sharedSource.contentHash ?? null,
-          fromPublicShare: sharedSource.fromPublicShare ?? false,
-          fetchedAt: sharedSource.fetchedAt,
-        }
-      : null,
-    share:
-      remote && isShareScope(remote.shareScope)
-        ? {
-            remoteId: remote.remoteId,
-            contentHash: remote.contentHash,
-            shareScope: remote.shareScope,
-            sharedAt: remote.sharedAt,
-            ...(remote.accountId === undefined
-              ? {}
-              : { accountId: remote.accountId }),
-          }
-        : null,
-  };
-}
-
-/** The stored entry, or null when the contract can't carry it. */
-function projected(
-  collection: RevisedCollection,
-): StoredCollectionEntry | null {
-  try {
-    const entry = storedEntry(collection);
-    return CatalogCollectionEntrySchema.safeParse({
-      ...entry,
-      unresolvedMembers: [],
-    }).success
-      ? entry
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * The contract's MCP member has no `owner` (an organization's connection), so
- * a replace maps each member onto a stored ref with the same ids, in stored
- * order, and keeps that ref whole. Null when an edit changes how many members
- * share ids with an organization's ref: which ref it means, or whose a new
- * one is, can't be known.
- */
-function withStoredOwners(
-  members: CollectionEntryDraft['members']['mcpServers'],
-  stored: readonly CollectionMcpRef[],
-): CollectionMcpRef[] | null {
-  const idsOf = (ref: { serverId: string; configId: string }): string =>
-    `${ref.serverId}\u0000${ref.configId}`;
-  const storedByIds = new Map<string, CollectionMcpRef[]>();
-  for (const ref of stored)
-    storedByIds.set(idsOf(ref), [...(storedByIds.get(idsOf(ref)) ?? []), ref]);
-  const counts = new Map<string, number>();
-  for (const member of members)
-    counts.set(idsOf(member), (counts.get(idsOf(member)) ?? 0) + 1);
-  for (const [ids, refs] of storedByIds) {
-    const count = counts.get(ids) ?? 0;
-    if (count === 0 || count === refs.length) continue;
-    if (refs.some((ref) => ref.owner !== undefined)) return null;
-  }
-  return members.map(
-    (member) =>
-      storedByIds.get(idsOf(member))?.shift() ?? {
-        serverId: member.serverId,
-        configId: member.configId,
-      },
-  );
 }
 
 /** `core.catalog.entry.*` over Electron main's collection store (CAN-4170 PR 3b). */

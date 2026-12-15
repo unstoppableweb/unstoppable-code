@@ -441,24 +441,28 @@ export function createWindowTerminalRouter(
    * Main stops relaying it from the grant, so the replay read after it,
    * delivered first, covers what the relay no longer sends.
    */
-  const upgrade = async (route: Route): Promise<void> => {
+  const upgrade = async (route: Route, tookOver: boolean): Promise<void> => {
     upgrading += 1;
     try {
-      await moveToStream(route);
+      await moveToStream(route, tookOver);
     } finally {
       upgrading -= 1;
       if (streaming() === 0) closeWhenIdle();
     }
   };
 
-  const moveToStream = async (route: Route): Promise<void> => {
-    if (!(await connected(route.terminalId))) return;
-    if (
-      routes.get(route.terminalId) !== route ||
-      route.phase !== 'relay' ||
-      streaming() >= MAX_WINDOW_TERMINALS
-    )
+  const moveToStream = async (
+    route: Route,
+    tookOver: boolean,
+  ): Promise<void> => {
+    const ok = await connected(route.terminalId);
+    if (routes.get(route.terminalId) !== route || route.phase !== 'relay')
       return;
+    if (!ok || streaming() >= MAX_WINDOW_TERMINALS) {
+      // An attach that took it over left main relaying nothing: ask again.
+      if (tookOver) await toRelay(route);
+      return;
+    }
     route.phase = 'attaching';
     const generation = route.generation;
     const granted = await grant(route.terminalId);
@@ -495,16 +499,31 @@ export function createWindowTerminalRouter(
     if (refused !== null && refused !== 'stale') void recover(route, refused);
   };
 
+  /** Whether this window tries to stream the terminal at once. */
+  const takesOver = (route: Route): boolean => {
+    const after = connectAfter.get(route.terminalId);
+    return (
+      route.phase === 'relay' &&
+      (after === undefined || now() >= after) &&
+      streaming() < MAX_WINDOW_TERMINALS
+    );
+  };
+
   /**
    * Answers from main's replay at once, as before; a terminal main grants
-   * this window then moves to the window's stream in the background.
+   * this window then moves to the window's stream in the background. One
+   * the window will try to stream asks main not to relay it meanwhile.
    */
   const attach = async (
     route: Route,
     args: CommandMap['terminal.attach']['args'],
   ): Promise<TerminalAttachResponse> => {
-    const response = await relay.command('terminal.attach', args);
-    if (route.phase === 'relay') void upgrade(route);
+    const takeover = takesOver(route);
+    const response = await relay.command(
+      'terminal.attach',
+      takeover ? { ...args, takeover } : args,
+    );
+    if (route.phase === 'relay') void upgrade(route, takeover);
     // Another view of a streamed terminal: resend what main's replay lacks.
     else if (route.phase === 'direct' && response.seq < route.offset) {
       const refused = await open(route, response.seq);

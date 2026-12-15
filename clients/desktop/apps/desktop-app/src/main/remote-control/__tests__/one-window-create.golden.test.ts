@@ -46,8 +46,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { symlink } from 'node:fs/promises';
 import * as filePreview from '../../ipc/file-preview';
+import * as fileBrowserRoots from '../../lib/file-browser-roots';
 import * as codexRuntimeService from '../../codex/runtime-service';
 import { ChatStorageV2 } from '../../lib/chat-storage-v2';
+import { buildSubmittedMessageText } from '../../lib/chat-submitted-message';
 import * as senderContext from '../../agent-messaging/sender-context';
 import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
 import {
@@ -56,6 +58,7 @@ import {
   DEFAULT_CLAUDE_MODEL,
   DEFAULT_CODEX_MODEL,
   IPC_CHANNELS,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
   getExecutionHarnessForModel,
   getProviderForModel,
   toOllamaModelId,
@@ -336,6 +339,7 @@ const registeredWorkspaces = new Map<
   'single-repo' | 'multi-repo' | 'cowork'
 >();
 const registeredWorktrees = new Map<string, Set<string>>();
+const mockManifestQueues = new Map<string, Promise<unknown>>();
 const registeredWorkEntries = new Map<string, Set<string>>();
 
 const mockIsCoworkWorkspace = jest.fn<boolean, [string]>(
@@ -386,6 +390,38 @@ jest.mock('../../lib/workspace-persistence', () => ({
   isWorkspaceWorktreeRecentlyRemoved: (): boolean => false,
   // chat:fork-open-worktree-tabs registers with chat persistence (CAN-8896).
   setBeforeProjectPluginDefaultsChangeHandler: (): void => undefined,
+  // A branch reads its project's defaults, then saves under the project's
+  // manifest queue (CAN-7661). These projects have no workspace.json, so the
+  // real reader answers absent with the default config.
+  readWorkspaceConfigDetailed: (): Promise<{
+    config: {
+      version: 1;
+      type: 'multi-repo';
+      repos: never[];
+      alwaysShow: true;
+    };
+    authority: 'absent';
+    ownerMalformed: false;
+    memoryMalformed: false;
+  }> =>
+    Promise.resolve({
+      config: { version: 1, type: 'multi-repo', repos: [], alwaysShow: true },
+      authority: 'absent',
+      ownerMalformed: false,
+      memoryMalformed: false,
+    }),
+  // One project's work at a time, as the real manifest queue runs it.
+  getWorkspaceManifestRepository: (): {
+    serialize: <T>(workspaceId: string, work: () => Promise<T>) => Promise<T>;
+  } => ({
+    serialize: <T>(workspaceId: string, work: () => Promise<T>): Promise<T> => {
+      const run = (mockManifestQueues.get(workspaceId) ?? Promise.resolve())
+        .catch(() => undefined)
+        .then(work);
+      mockManifestQueues.set(workspaceId, run);
+      return run;
+    },
+  }),
 }));
 jest.mock('../../lib/cowork-work-entries-file', () => ({
   readWorkEntriesFile: (
@@ -703,7 +739,7 @@ import {
   turnStarted,
 } from '../../__tests__/helpers/turn-lifecycle-events';
 import { reopenAsyncQuestionMutations } from '../../services/async-question-reopen';
-import { projectChatStateChanges } from '../../services/chat-state-projection';
+import { projectChatStateChanges } from '@canopy/core-runtime/node/chat/state/services/chat-event-projection';
 import { isStreamedChatStateEvent } from '@canopy/desktop-shared/lib/chat-state-cadence';
 import { createV2Scope } from '../../__tests__/helpers/chat-delta-journal-harness';
 import { resolveAgentAttachmentsDirCandidates } from '../../lib/agent-attachments';
@@ -1159,6 +1195,587 @@ describe("one-window session's new chat (CAN-7907)", () => {
       pairedDeviceBySender.delete(REMOTE_SENDER_ID);
       commitGuardBySender.delete(REMOTE_SENDER_ID);
     }
+  });
+
+  // CAN-8398 R-a: a browser mentions a file by its root and a path inside it.
+  // The host resolves it against the command's own worktree roots and hands
+  // the chat today's reference: a malformed path refuses the send, and one it
+  // can't resolve is dropped alone (R-a2).
+  describe('a browser mention by root and path (CAN-8398 R-a)', () => {
+    const BROWSER_SENDER_ID = 57;
+    let base: string;
+    let rootOne: string;
+    let rootsSpy:
+      | jest.SpiedFunction<typeof fileBrowserRoots.getFileBrowserRoots>
+      | undefined;
+    const rootsOf = (
+      ...folders: Array<[id: string, path: string]>
+    ): fileBrowserRoots.FileBrowserRootsResult => {
+      const roots = folders.map(([id, path]) => ({
+        repoId: id,
+        repoName: id,
+        absolutePath: path,
+        rootKind: 'git-repo' as const,
+        gitAware: true,
+        excludedDescendantRoots: [],
+      }));
+      return {
+        roots,
+        rootMap: new Map(roots.map((each) => [each.repoId, each])),
+      };
+    };
+    const send = async (
+      senderId: number,
+      userMessageId: string,
+      reference: Record<string, unknown> | unknown[],
+      text = 'See @src/a.ts',
+    ): Promise<{
+      outcome: unknown;
+      sent: Parameters<ChatStateService['command']>[0] | undefined;
+    }> => {
+      const command = jest.spyOn(service(), 'command');
+      try {
+        const outcome = await Promise.resolve(
+          chatCommandHandler(
+            makeEvent(senderId),
+            commandEnvelope(`mention-${userMessageId}`, {
+              type: 'chat.send_message',
+              chatId: 'chat-remote',
+              userMessageId,
+              text,
+              fileReferences: Array.isArray(reference)
+                ? reference
+                : [reference],
+            }),
+          ),
+        ).then(
+          (value) => value,
+          (error: unknown) => error,
+        );
+        const sent = command.mock.calls.find(
+          ([envelope]) => envelope.command.type === 'chat.send_message',
+        );
+        return { outcome, sent: sent?.[0] };
+      } finally {
+        command.mockRestore();
+      }
+    };
+
+    beforeEach(async () => {
+      commitGuardBySender.set(BROWSER_SENDER_ID, () => true);
+      // Real paths: the containment check compares them (macOS's /var is a link).
+      base = realpathSync(mkdtempSync(join(tmpdir(), 'can8398-mention-')));
+      rootOne = join(base, 'worktree-1');
+      const rootTwo = join(base, 'worktree-2');
+      await mkdir(join(rootOne, 'src'), { recursive: true });
+      await mkdir(join(rootTwo, 'src'), { recursive: true });
+      await mkdir(join(base, 'outside'), { recursive: true });
+      await writeFile(join(rootOne, 'src', 'a.ts'), 'export {};\n');
+      await writeFile(join(rootTwo, 'src', 'a.ts'), 'export {};\n');
+      await writeFile(join(base, 'outside', 'secret.txt'), 'outside\n');
+      symlinkSync(join(base, 'outside'), join(rootOne, 'out'));
+      symlinkSync(
+        join(rootOne, 'src', 'a.ts'),
+        join(rootOne, 'src', 'alias.ts'),
+      );
+      // Each worktree has its own roots: the same repo at another path, and
+      // a root only the second one has.
+      rootsSpy = jest
+        .spyOn(fileBrowserRoots, 'getFileBrowserRoots')
+        .mockImplementation((_projectId, worktreeId) =>
+          Promise.resolve(
+            worktreeId === SCOPE.worktreeId
+              ? rootsOf(['repo', rootOne])
+              : rootsOf(['repo', rootTwo], ['other', rootTwo]),
+          ),
+        );
+    });
+    afterEach(() => {
+      commitGuardBySender.delete(BROWSER_SENDER_ID);
+      rootsSpy?.mockRestore();
+      rmSync(base, { recursive: true, force: true });
+    });
+
+    it('hands the chat the same reference a send naming its path would, resolved in the command’s own worktree', async () => {
+      const reference = {
+        displayPath: 'src/a.ts',
+        repoName: 'repo',
+        kind: 'file',
+        textStart: 4,
+      };
+      await expect(
+        chatCommandHandler(
+          makeEvent(LOCAL_SENDER_ID),
+          commandEnvelope('remote-create', {
+            type: 'chat.create_tab',
+            tabId: 'chat-remote',
+            providerType: 'opencode',
+            model: 'opencode:fixture%2Fmodel',
+          }),
+        ),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      const byFile = await send(BROWSER_SENDER_ID, 'mention-file', {
+        ...reference,
+        file: { fileRootId: 'repo', relativePath: 'src/a.ts' },
+      });
+      const byPath = await send(BROWSER_SENDER_ID, 'mention-path', {
+        ...reference,
+        absolutePath: join(rootOne, 'src', 'a.ts'),
+      });
+      expect(byFile.outcome).toMatchObject({ outcome: 'applied' });
+      expect(byPath.outcome).toMatchObject({ outcome: 'applied' });
+      expect(byFile.sent?.command).toEqual({
+        ...byPath.sent?.command,
+        userMessageId: 'mention-file',
+      });
+      expect(byFile.sent?.command).toMatchObject({
+        fileReferences: [
+          { ...reference, absolutePath: join(rootOne, 'src', 'a.ts') },
+        ],
+      });
+      // This computer's own window still names any path, unchecked.
+      const local = await send(LOCAL_SENDER_ID, 'mention-local', {
+        ...reference,
+        absolutePath: join(base, 'outside', 'secret.txt'),
+      });
+      expect(local.sent?.command).toMatchObject({
+        fileReferences: [
+          { ...reference, absolutePath: join(base, 'outside', 'secret.txt') },
+        ],
+      });
+
+      // A plain send behind a mention still being resolved waits its turn.
+      const ordered = jest.spyOn(service(), 'command');
+      try {
+        const sendOf = (
+          userMessageId: string,
+          fileReferences: unknown[],
+        ): Promise<unknown> =>
+          Promise.resolve(
+            chatCommandHandler(
+              makeEvent(BROWSER_SENDER_ID),
+              commandEnvelope(`order-${userMessageId}`, {
+                type: 'chat.send_message',
+                chatId: 'chat-remote',
+                userMessageId,
+                text: 'In order',
+                fileReferences,
+              }),
+            ),
+          ).catch(() => undefined);
+        await Promise.all([
+          sendOf('order-mention', [
+            {
+              ...reference,
+              file: { fileRootId: 'repo', relativePath: 'src/a.ts' },
+            },
+          ]),
+          sendOf('order-plain', []),
+        ]);
+        expect(
+          ordered.mock.calls.flatMap(([{ command }]) =>
+            command.type === 'chat.send_message' ? [command.userMessageId] : [],
+          ),
+        ).toEqual(['order-mention', 'order-plain']);
+      } finally {
+        ordered.mockRestore();
+      }
+
+      // A retry of an accepted send is answered from its receipt even after
+      // its file and then its root are gone, as the attachments root leaves
+      // the catalog once empty; the same command id naming another message
+      // is not.
+      await expect(
+        chatCommandHandler(
+          makeEvent(LOCAL_SENDER_ID),
+          commandEnvelope('retry-create', {
+            type: 'chat.create_tab',
+            tabId: 'chat-retry',
+            providerType: 'opencode',
+            model: 'opencode:fixture%2Fmodel',
+          }),
+        ),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      const retried = (userMessageId: string): Promise<unknown> =>
+        Promise.resolve(
+          chatCommandHandler(
+            makeEvent(BROWSER_SENDER_ID),
+            commandEnvelope('retry-send', {
+              type: 'chat.send_message',
+              chatId: 'chat-retry',
+              userMessageId,
+              text: 'Retried',
+              fileReferences: [
+                {
+                  ...reference,
+                  file: { fileRootId: 'repo', relativePath: 'src/a.ts' },
+                },
+              ],
+            }),
+          ),
+        ).then(
+          (value) => value,
+          (error: unknown) => error,
+        );
+      expect(await retried('retry-message')).toMatchObject({
+        outcome: 'applied',
+      });
+      rmSync(join(rootOne, 'src', 'a.ts'));
+      rootsSpy?.mockResolvedValue(rootsOf());
+      expect(await retried('retry-message')).toMatchObject({
+        outcome: 'already_applied',
+      });
+      // Not once its pairing is gone.
+      commitGuardBySender.set(BROWSER_SENDER_ID, () => false);
+      expect(await retried('retry-message')).toBeInstanceOf(Error);
+      commitGuardBySender.set(BROWSER_SENDER_ID, () => true);
+      const other = await retried('retry-other-message');
+      expect(other).not.toMatchObject({ outcome: 'already_applied' });
+      expect(other).not.toMatchObject({ outcome: 'applied' });
+    });
+
+    it.each([
+      ['a parent segment', { fileRootId: 'repo', relativePath: '../x.ts' }],
+      ['an absolute path', { fileRootId: 'repo', relativePath: '/etc/hosts' }],
+      ['a NUL', { fileRootId: 'repo', relativePath: 'src/a\0.ts' }],
+      ['an empty path', { fileRootId: 'repo', relativePath: '' }],
+      // Joins to src/a.ts, which exists: only the safe-path check refuses it.
+      [
+        'a current-folder segment',
+        { fileRootId: 'repo', relativePath: './src/a.ts' },
+      ],
+    ])(
+      'refuses a mention through %s before anything is sent',
+      async (_case, file) => {
+        const { outcome, sent } = await send(BROWSER_SENDER_ID, 'refused', {
+          displayPath: 'src/a.ts',
+          file,
+        });
+        expect(outcome).toBeInstanceOf(Error);
+        expect(String(outcome)).not.toContain(base);
+        expect(sent).toBeUndefined();
+      },
+    );
+
+    // CAN-8398 R-a2, a deliberate contract change: a mention that can't be
+    // resolved is dropped alone, so the send goes through with the rest
+    // (R-a refused the whole send). Its target is never read and no part of
+    // its path reaches the chat.
+    const createRemoteChat = async (): Promise<void> => {
+      await expect(
+        chatCommandHandler(
+          makeEvent(LOCAL_SENDER_ID),
+          commandEnvelope('remote-create', {
+            type: 'chat.create_tab',
+            tabId: 'chat-remote',
+            providerType: 'opencode',
+            model: 'opencode:fixture%2Fmodel',
+          }),
+        ),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+    };
+    const resolvable = {
+      displayPath: 'src/a.ts',
+      file: { fileRootId: 'repo', relativePath: 'src/a.ts' },
+    };
+    it.each([
+      ['an unknown root', { fileRootId: 'nope', relativePath: 'src/a.ts' }],
+      [
+        "another worktree's root",
+        { fileRootId: 'other', relativePath: 'src/a.ts' },
+      ],
+      [
+        'a file only another worktree has',
+        { fileRootId: 'repo', relativePath: 'src/two.ts' },
+      ],
+      [
+        'a file that does not exist',
+        { fileRootId: 'repo', relativePath: 'src/missing.ts' },
+      ],
+      [
+        'a link that leaves the root',
+        { fileRootId: 'repo', relativePath: 'out/secret.txt' },
+      ],
+    ])(
+      'drops only a mention through %s and sends the rest',
+      async (_case, file) => {
+        await writeFile(join(base, 'worktree-2', 'src', 'two.ts'), 'two\n');
+        await createRemoteChat();
+        const { outcome, sent } = await send(BROWSER_SENDER_ID, 'dropped', [
+          resolvable,
+          { displayPath: 'src/x.ts', file },
+        ]);
+        expect(outcome).toMatchObject({ outcome: 'applied' });
+        expect(sent?.command).toMatchObject({
+          fileReferences: [
+            {
+              displayPath: 'src/a.ts',
+              absolutePath: join(rootOne, 'src', 'a.ts'),
+            },
+          ],
+        });
+        expect(
+          sent?.command.type === 'chat.send_message' &&
+            sent.command.fileReferences?.length,
+        ).toBe(1);
+        expect(JSON.stringify(sent)).not.toContain(join(base, 'outside'));
+      },
+    );
+
+    it('resolves a mention through a link that stays in the root to the path it names', async () => {
+      await createRemoteChat();
+      const { outcome, sent } = await send(BROWSER_SENDER_ID, 'linked', {
+        displayPath: 'src/alias.ts',
+        file: { fileRootId: 'repo', relativePath: 'src/alias.ts' },
+      });
+      expect(outcome).toMatchObject({ outcome: 'applied' });
+      expect(sent?.command).toMatchObject({
+        fileReferences: [
+          {
+            displayPath: 'src/alias.ts',
+            absolutePath: join(rootOne, 'src', 'alias.ts'),
+          },
+        ],
+      });
+    });
+
+    // The prompt finds each mention at the first match of its display path
+    // after the previous one, so a later mention whose display path is
+    // inside a dropped one's text would be put there instead.
+    const sentByRoot = (): Record<string, unknown> => resolvable;
+    // A mention by path is passed on unchecked, but the prompt finds it too.
+    const sentByPath = (): Record<string, unknown> => ({
+      displayPath: 'src/a.ts',
+      absolutePath: join(rootOne, 'src', 'a.ts'),
+    });
+    it.each([
+      ['the same display path as a later sent one', 'src/a.ts', sentByRoot],
+      [
+        "a later sent one's display path at its start",
+        'src/a.ts.bak',
+        sentByRoot,
+      ],
+      [
+        "a later sent one's display path at its end",
+        'lib/src/a.ts',
+        sentByRoot,
+      ],
+      ["a later mention by path's display path", 'src/a.ts.bak', sentByPath],
+    ])(
+      'refuses a send whose dropped mention has %s',
+      async (_case, droppedPath, later) => {
+        await createRemoteChat();
+        const { outcome, sent } = await send(
+          BROWSER_SENDER_ID,
+          'ambiguous',
+          [
+            {
+              displayPath: droppedPath,
+              file: { fileRootId: 'nope', relativePath: droppedPath },
+            },
+            later(),
+          ],
+          `See @${droppedPath} and @src/a.ts`,
+        );
+        expect(outcome).toBeInstanceOf(Error);
+        expect(String(outcome)).not.toContain(base);
+        expect(sent).toBeUndefined();
+      },
+    );
+
+    it('refuses a send whose dropped mention and the text typed after it spell a later sent one', async () => {
+      await createRemoteChat();
+      const { outcome, sent } = await send(
+        BROWSER_SENDER_ID,
+        'adjacent',
+        [
+          {
+            displayPath: 'src/a',
+            file: { fileRootId: 'repo', relativePath: 'src/a' },
+          },
+          resolvable,
+        ],
+        // `@src/a` is the dropped mention, `.ts` the text typed after it.
+        'See @src/a.ts and @src/a.ts',
+      );
+      expect(outcome).toBeInstanceOf(Error);
+      expect(String(outcome)).not.toContain(base);
+      expect(sent).toBeUndefined();
+    });
+
+    it('sends a mention before a dropped one holding its display path, and the prompt places it at its own text', async () => {
+      await createRemoteChat();
+      const text = 'See @src/a.ts and @src/a.ts.bak';
+      const { outcome, sent } = await send(
+        BROWSER_SENDER_ID,
+        'ordered',
+        [
+          resolvable,
+          {
+            displayPath: 'src/a.ts.bak',
+            file: { fileRootId: 'nope', relativePath: 'src/a.ts.bak' },
+          },
+        ],
+        text,
+      );
+      expect(outcome).toMatchObject({ outcome: 'applied' });
+      const command = sent?.command;
+      if (command?.type !== 'chat.send_message')
+        throw new Error('nothing was sent');
+      expect(command.fileReferences).toEqual([
+        { displayPath: 'src/a.ts', absolutePath: join(rootOne, 'src', 'a.ts') },
+      ]);
+      expect(
+        buildSubmittedMessageText({
+          text: command.text,
+          fileReferences: command.fileReferences,
+          cwd: join(rootOne, 'src'),
+        }),
+      ).toBe('Referenced files:\n- a.ts\n\nSee @a.ts and @src/a.ts.bak');
+    });
+
+    it('resolves a mention through a link to an in-root name that starts with two dots', async () => {
+      await mkdir(join(rootOne, '..data'));
+      await writeFile(join(rootOne, '..data', 'config.ts'), 'export {};\n');
+      symlinkSync(
+        join(rootOne, '..data', 'config.ts'),
+        join(rootOne, 'src', 'dots.ts'),
+      );
+      await createRemoteChat();
+      const { outcome, sent } = await send(BROWSER_SENDER_ID, 'dots', {
+        displayPath: 'src/dots.ts',
+        file: { fileRootId: 'repo', relativePath: 'src/dots.ts' },
+      });
+      expect(outcome).toMatchObject({ outcome: 'applied' });
+      expect(sent?.command).toMatchObject({
+        fileReferences: [
+          {
+            displayPath: 'src/dots.ts',
+            absolutePath: join(rootOne, 'src', 'dots.ts'),
+          },
+        ],
+      });
+    });
+
+    it('refuses a mention naming both its file and a path, or neither', async () => {
+      for (const reference of [
+        {
+          displayPath: 'src/a.ts',
+          absolutePath: join(rootOne, 'src', 'a.ts'),
+          file: { fileRootId: 'repo', relativePath: 'src/a.ts' },
+        },
+        { displayPath: 'src/a.ts' },
+      ]) {
+        const { outcome, sent } = await send(
+          BROWSER_SENDER_ID,
+          'refused-shape',
+          reference,
+        );
+        expect(outcome).toBeInstanceOf(Error);
+        expect(sent).toBeUndefined();
+      }
+      // A list over the cap is refused before any root is read.
+      const looked = rootsSpy?.mock.calls.length;
+      const { outcome, sent } = await send(
+        BROWSER_SENDER_ID,
+        'refused-oversized',
+        Array.from({ length: 1_001 }, () => ({
+          displayPath: 'src/a.ts',
+          file: { fileRootId: 'repo', relativePath: 'src/a.ts' },
+        })),
+      );
+      expect(outcome).toBeInstanceOf(Error);
+      expect(sent).toBeUndefined();
+      expect(rootsSpy?.mock.calls.length).toBe(looked);
+      // A malformed request is refused before its preparation, which reads
+      // its receipt and then the roots. (The handler's port binds the
+      // service's getCommandReceipt when built, so a spy on it sees nothing.)
+      const malformed = await Promise.resolve(
+        chatCommandHandler(makeEvent(BROWSER_SENDER_ID), {
+          ...commandEnvelope('refused-version', {
+            type: 'chat.send_message',
+            chatId: 'chat-remote',
+            userMessageId: 'refused-version',
+            text: 'See @src/a.ts',
+            fileReferences: [
+              {
+                displayPath: 'src/a.ts',
+                file: { fileRootId: 'repo', relativePath: 'src/a.ts' },
+              },
+            ],
+          }),
+          schemaVersion: 2,
+        }),
+      ).then(
+        (value) => value,
+        (error: unknown) => error,
+      );
+      expect(rootsSpy?.mock.calls.length).toBe(looked);
+      expect(malformed).toBeInstanceOf(Error);
+      // A pairing removed before a mention resolves reads no root.
+      commitGuardBySender.set(BROWSER_SENDER_ID, () => false);
+      const unpaired = await send(BROWSER_SENDER_ID, 'refused-unpaired', {
+        displayPath: 'src/a.ts',
+        file: { fileRootId: 'repo', relativePath: 'src/a.ts' },
+      });
+      commitGuardBySender.set(BROWSER_SENDER_ID, () => true);
+      expect(rootsSpy?.mock.calls.length).toBe(looked);
+      expect(unpaired.outcome).toBeInstanceOf(Error);
+      expect(unpaired.sent).toBeUndefined();
+      // The size cap measures the request as sent, not the shorter one its
+      // mentions stand in for.
+      const oversized = await send(
+        BROWSER_SENDER_ID,
+        'refused-bytes',
+        Array.from({ length: 1_000 }, () => ({
+          displayPath: 'x'.repeat(990),
+          file: { fileRootId: 'repo', relativePath: 'src/a.ts' },
+        })),
+      );
+      expect(rootsSpy?.mock.calls.length).toBe(looked);
+      expect(oversized.outcome).toBeInstanceOf(Error);
+      // A retired scope refuses a mention send as it refuses a plain send:
+      // no receipt is looked up and no root is read.
+      const retired = { projectId: PLAN_EXPLORE_CHAT_PROJECT_ID };
+      const retiredSend = (
+        commandId: string,
+        fileReferences: unknown[],
+      ): Promise<ChatCommandResult | Error> =>
+        Promise.resolve(
+          chatCommandHandler(makeEvent(BROWSER_SENDER_ID), {
+            ...commandEnvelope(commandId, {
+              type: 'chat.send_message',
+              chatId: 'plan-chat',
+              userMessageId: commandId,
+              text: 'See @src/a.ts',
+              fileReferences,
+            }),
+            ...retired,
+          }),
+        ).then(
+          (value) => value,
+          (error: unknown) =>
+            error instanceof Error ? error : new Error(String(error)),
+        );
+      const retiredReceiptReads = jest.spyOn(repository(), 'getReceipt');
+      let retiredMention: ChatCommandResult | Error | undefined;
+      try {
+        retiredMention = await retiredSend('retired-mention', [
+          {
+            displayPath: 'src/a.ts',
+            file: { fileRootId: 'repo', relativePath: 'src/a.ts' },
+          },
+        ]);
+        expect(retiredReceiptReads).not.toHaveBeenCalled();
+      } finally {
+        retiredReceiptReads.mockRestore();
+      }
+      expect(rootsSpy?.mock.calls.length).toBe(looked);
+      expect(retiredMention).toEqual({
+        ...(await retiredSend('retired-plain', [])),
+        commandId: 'retired-mention',
+      });
+    });
   });
 
   // CAN-8704: the host trusts a plan implementation send to drive a managed
@@ -6731,6 +7348,114 @@ describe("one-window session's new chat (CAN-7907)", () => {
     afterEach(() => {
       setCoreChatSettingsHost(null);
       jest.restoreAllMocks();
+    });
+
+    // Paired phones replace modelConfig as a whole on each metadata push.
+    function observeModelSettings(tabId: string): {
+      configs: Array<PersistedChatTab['modelConfig'] | null>;
+      stop: () => void;
+    } {
+      const configs: Array<PersistedChatTab['modelConfig'] | null> = [];
+      const stop = service().subscribe((event) => {
+        for (const change of event.changes) {
+          if (
+            change.type === 'tab.metadata_patched' &&
+            change.tabId === tabId &&
+            'modelConfig' in change.patch
+          )
+            configs.push(change.patch.modelConfig);
+        }
+      });
+      return { configs, stop };
+    }
+
+    it('keeps a canonical effort change made while a remote speed patch is being prepared', async () => {
+      const port = service();
+      const commit = port.command.bind(port);
+      await commit({
+        schemaVersion: 1,
+        commandId: 'initial-thinking-for-speed-change',
+        ...SCOPE,
+        command: {
+          type: 'chat.patch_tab_settings',
+          tabId: 'codex-chat',
+          patch: { modelConfig: { thinkingLevel: 'low' } },
+        },
+      });
+      const { configs, stop } = observeModelSettings('codex-chat');
+      const spy = jest
+        .spyOn(port, 'command')
+        .mockImplementationOnce(async (request, options) => {
+          await commit({
+            schemaVersion: 1,
+            commandId: 'thinking-before-speed-publication',
+            ...SCOPE,
+            command: {
+              type: 'chat.patch_tab_settings',
+              tabId: 'codex-chat',
+              patch: {
+                modelConfig: {
+                  thinkingLevel: 'xhigh',
+                  contextWindow: 'maximum',
+                },
+              },
+            },
+          });
+          return commit(request, options);
+        });
+      try {
+        await expect(
+          patch('codex-chat', { modelConfig: { speed: 'fast' } }),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        const committed = (await tab('codex-chat'))?.modelConfig;
+        expect(committed).toMatchObject({
+          speed: 'fast',
+          fastMode: true,
+          thinkingLevel: 'xhigh',
+          contextWindow: 'maximum',
+        });
+        expect(configs).toEqual([
+          { thinkingLevel: 'xhigh', contextWindow: 'maximum' },
+          committed,
+        ]);
+        expect(effects.speed).toHaveBeenCalledTimes(1);
+        expect(effects.thinkingLevel).not.toHaveBeenCalled();
+      } finally {
+        stop();
+        spy.mockRestore();
+      }
+    });
+
+    it('publishes speed with a thinking change and explicitly clears the model settings', async () => {
+      const tabId = 'codex-chat';
+      const { configs, stop } = observeModelSettings(tabId);
+      try {
+        await expect(
+          patch(tabId, { modelConfig: { speed: 'fast' } }),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        await expect(
+          patch(tabId, { modelConfig: { thinkingLevel: 'high' } }),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        await repository().transactWith(
+          SCOPE,
+          () => [
+            {
+              type: 'tab.metadata_patched',
+              tabId,
+              patch: { modelConfig: null },
+            },
+          ],
+          { source: 'provider', mutationId: 'clear-model-settings' },
+        );
+        expect((await tab(tabId))?.modelConfig).toBeUndefined();
+        expect(configs).toEqual([
+          { speed: 'fast', fastMode: true },
+          { speed: 'fast', fastMode: true, thinkingLevel: 'high' },
+          null,
+        ]);
+      } finally {
+        stop();
+      }
     });
 
     it('commits each through the settings host and applies it to the live session', async () => {

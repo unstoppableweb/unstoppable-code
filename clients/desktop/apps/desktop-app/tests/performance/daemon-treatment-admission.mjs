@@ -105,8 +105,8 @@ function journalReasons(before, after, arm) {
 }
 
 // Every Files read the route journals. Production selects all of them since
-// CAN-5556; the read-route table (daemon-read-route-guard.ts) keeps `file`,
-// `search` and `link` direct on Windows until CAN-4732.
+// CAN-5556, on Windows too since CAN-9905; the read-route table
+// (daemon-read-route-guard.ts) keeps none direct on any host.
 const MEASURED_OPERATIONS = Object.freeze([
   'roots',
   'directory',
@@ -115,11 +115,7 @@ const MEASURED_OPERATIONS = Object.freeze([
   'link',
 ]);
 const HOST_PLATFORMS = new Set(['darwin', 'linux', 'win32']);
-const DIRECT_ON_PLATFORMS = Object.freeze({
-  file: ['win32'],
-  search: ['win32'],
-  link: ['win32'],
-});
+const DIRECT_ON_PLATFORMS = Object.freeze({});
 
 /**
  * The backend the arm's reads of `operation` must use on `platform`, or

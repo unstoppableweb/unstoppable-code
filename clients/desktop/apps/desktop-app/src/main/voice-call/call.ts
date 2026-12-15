@@ -11,8 +11,14 @@ import {
   VOICE_MODE_HOME_HANDOVER_MS,
   type VoiceHomeSendOutcome,
 } from '@canopy/desktop-shared/voice-call/local-call';
-import type { VoiceChatTarget } from '@canopy/protocol/canopy-core';
-import type { AsrModelFiles, TtsModelFiles } from './config';
+import type {
+  VoiceChatTarget,
+  VoiceSpeechSurface,
+} from '@canopy/protocol/canopy-core';
+import { speakable } from '@canopy/core-runtime/voice';
+import type { CloudSpeechFallbackReason } from './cloud-speech-client';
+import type { AsrModelFiles, CloudTtsConfig, TtsModelFiles } from './config';
+import type { SpeechWorkerCommand } from './speech-protocol';
 import {
   VoiceConversation,
   type ConversationEvent,
@@ -31,6 +37,12 @@ export interface CallOwner {
   isAuthorized(): boolean;
   /** Calls `listener` once the owner is gone; returns its removal. */
   onGone(listener: () => void): () => void;
+  /**
+   * Whether the call opens with a spoken greeting: a phone's does. Web
+   * Remote Control's voice mode opens quietly, as this computer's does: its
+   * composer already says Listening… and plays the connected sound.
+   */
+  readonly greets: boolean;
 }
 
 /**
@@ -90,6 +102,14 @@ export interface VoiceCallTimers {
   now(): number;
 }
 
+/** A call's paid cloud voice (`cloud-speech-host.ts`). */
+export interface CallCloudSpeech {
+  synthesize(event: { id: string; epoch: number; text: string }): void;
+  /** An interruption: drops the requests in flight. */
+  cancel(): void;
+  close(): void;
+}
+
 export interface VoiceCallDeps {
   readonly models: { asr: AsrModelFiles; tts: TtsModelFiles };
   /**
@@ -107,6 +127,17 @@ export interface VoiceCallDeps {
     asr: AsrModelFiles;
     tts: TtsModelFiles;
   }): Promise<SpeechEngines>;
+  /** The paid cloud voice, when `models.tts` is the cloud config. */
+  cloudSpeech?(options: {
+    readonly config: CloudTtsConfig;
+    readonly surface: () => VoiceSpeechSurface;
+    /** The call's billing session id: its core voice session id. */
+    readonly sessionId: string;
+    /** The chat that pays for the next phrase, read per phrase. */
+    readonly chat: () => VoiceChatTarget | null;
+    readonly reply: (command: SpeechWorkerCommand) => void;
+    readonly onFallback: (reason: CloudSpeechFallbackReason) => void;
+  }): CallCloudSpeech;
   newId(): string;
   timers: VoiceCallTimers;
   /** Lifecycle only: reason codes and counts, never SDP, audio or text. */
@@ -114,6 +145,27 @@ export interface VoiceCallDeps {
     message: string,
     fields?: Record<string, string | number | boolean>,
   ): void;
+}
+
+/** A turn's timeline: from the person's final transcript to first audio. */
+interface TurnTiming {
+  readonly heardAt: number;
+  /** From the last partial to the final transcript (endpointing). */
+  readonly endpointMs: number | null;
+  replyMs?: number;
+  handoff?: string;
+  /** The reply's first phrase, whose audio ends the timeline. */
+  phraseId?: string;
+}
+
+/** A handoff's result line: from the send to its audio. */
+interface ResultTiming {
+  readonly sentAt: number;
+  readonly reportedAt: number;
+  readonly polls: number;
+  readonly status: string;
+  readonly text: string;
+  phraseId?: string;
 }
 
 const ANSWER_TIMEOUT_MS = 15_000;
@@ -138,6 +190,20 @@ const HOME_FOLLOW_DEADLINE_MS = 60_000;
  */
 const HOME_SEND_REPORT_MS = 5_000;
 const HOME_SEND_STARTED_LINE = 'On it.';
+/**
+ * What the call says, once, when it switches from the paid cloud voice to
+ * the standard voice. Spoken in the standard voice and captioned.
+ */
+const CLOUD_FALLBACK_LINES: Readonly<
+  Record<CloudSpeechFallbackReason, string>
+> = {
+  unfunded: "I'm out of credits, so I'm using the standard voice.",
+  policy_blocked:
+    "Your organization doesn't allow this voice, so I'm using the standard one.",
+  // Also a rate limit or a refused owner claim: the voice service said no.
+  unavailable:
+    "I couldn't reach the voice service, so I'm using the standard voice.",
+};
 const HOME_SEND_BLOCKED_LINE =
   "I couldn't start a chat for that. Check Home, then say it again.";
 
@@ -183,6 +249,27 @@ export class VoiceCall {
     null;
   /** The handoffs it follows, by handoff ID. */
   private readonly following = new Map<string, NodeJS.Timeout>();
+  /** What the call's speech is billed as: voice mode or a call. */
+  private surface: VoiceSpeechSurface = 'call';
+  private cloud: CallCloudSpeech | null = null;
+  /**
+   * The cloud voice's fallback notice: its line once the call fell back,
+   * the utterance playing it, whether it played to the end, and whether an
+   * interruption cut it off so it is said again after the next reply.
+   */
+  private fallbackLine: string | null = null;
+  private fallbackUtterance: string | null = null;
+  private fallbackHeard = false;
+  private fallbackOwed = false;
+  /** When the last partial transcript arrived, for {@link turnTiming}. */
+  private lastPartialAt: number | null = null;
+  /**
+   * Where the turn in progress spent its time, logged once its first
+   * phrase's audio is ready: durations only, never what was said.
+   */
+  private turnTiming: TurnTiming | null = null;
+  /** Handoffs' result lines by handoff ID, each logged once its audio is ready. */
+  private readonly resultTimings = new Map<string, ResultTiming>();
   private readonly endListeners = new Set<
     (reason: VoiceCallEndReason) => void
   >();
@@ -342,6 +429,7 @@ export class VoiceCall {
    */
   async startLocal(endpoint: VoiceMediaWindow): Promise<void> {
     const { deps } = this;
+    this.surface = 'voice_mode';
     const media = await this.prepare(() => Promise.resolve(endpoint));
     const started = new Promise<void>((resolve, reject) => {
       const timer = deps.timers.setTimeout(
@@ -417,6 +505,18 @@ export class VoiceCall {
       this.end('speech_failed');
       throw error;
     }
+    const tts = deps.models.tts;
+    if (tts.kind === 'cloud' && deps.cloudSpeech) {
+      this.cloud = deps.cloudSpeech({
+        config: tts,
+        surface: () => this.surface,
+        sessionId: this.sessionId,
+        // Read per phrase: voice mode can move to another chat.
+        chat: () => this.target,
+        reply: (command) => speech.tts.post(command),
+        onFallback: (reason) => this.cloudFellBack(reason),
+      });
+    }
     media.attachPorts(speech.mediaPorts.asr, speech.mediaPorts.tts);
     media.onGone(() => this.end('media_failed'));
     speech.asr.onExit(() => this.end('speech_failed'));
@@ -444,31 +544,53 @@ export class VoiceCall {
             this.homeTurnAt = now;
             this.homeTurnText = text;
             // Home sends this turn; what to say waits for how that went.
-            return this.awaitHomeSend();
+            return this.timeReply(() => this.awaitHomeSend());
           }
-          return agent.reply(target, this.sessionId, deps.newId(), text);
+          return this.timeReply(() =>
+            agent.reply(target, this.sessionId, deps.newId(), text),
+          );
         },
         answer: (handoffId, send, _signal, spoken): Promise<VoiceAgentTurn> => {
           const target = this.target;
           if (target === null)
             return Promise.reject(new Error('voice_mode_no_chat'));
-          return agent.answer(
-            target,
-            this.sessionId,
-            handoffId,
-            send,
-            spoken === undefined
-              ? undefined
-              : { utteranceId: deps.newId(), text: spoken },
+          // A spoken yes or no is the turn the person just finished.
+          return this.timeReply(() =>
+            agent.answer(
+              target,
+              this.sessionId,
+              handoffId,
+              send,
+              spoken === undefined
+                ? undefined
+                : { utteranceId: deps.newId(), text: spoken },
+            ),
           );
         },
       },
-      speak: (id, text): void =>
-        speech.tts.post({ type: 'speak', id, text, epoch: this.epoch }),
+      speak: (id, text): void => {
+        // The local voice reads symbols as words for a call's phrases, as
+        // it always has; the cloud voice reads the text as written.
+        speech.tts.post({
+          type: 'speak',
+          id,
+          text,
+          epoch: this.epoch,
+          kokoroReadings: true,
+        });
+        this.spokeLine(id, text);
+        this.timePhrase(id, text);
+      },
       stopSpeaking: (): void => {
         this.epoch += 1;
         speech.tts.post({ type: 'cancel', epoch: this.epoch });
+        this.cloud?.cancel();
         media.send({ type: 'flush', epoch: this.epoch });
+        // The fallback notice was cut off: say it again after the next reply.
+        if (this.fallbackUtterance !== null) {
+          this.fallbackUtterance = null;
+          this.fallbackOwed = true;
+        }
       },
       emit: (event): void => this.emit(event),
       newId: (): string => deps.newId(),
@@ -477,8 +599,17 @@ export class VoiceCall {
     this.conversation = conversation;
 
     speech.asr.onEvent((event) => {
-      if (event.type === 'partial') conversation.partial(event.text);
-      else if (event.type === 'final')
+      if (event.type === 'partial') {
+        this.lastPartialAt = deps.timers.now();
+        conversation.partial(event.text);
+      } else if (event.type === 'final') {
+        const heardAt = deps.timers.now();
+        this.turnTiming = {
+          heardAt,
+          endpointMs:
+            this.lastPartialAt === null ? null : heardAt - this.lastPartialAt,
+        };
+        this.lastPartialAt = null;
         conversation.final(event.text).catch((error: unknown) => {
           // The error's name only: messages can carry provider text. The
           // helper's audit entry keeps the full reason.
@@ -486,11 +617,22 @@ export class VoiceCall {
             error: error instanceof Error ? error.name : 'unknown',
           });
         });
-      else if (event.type === 'error') this.end('speech_failed');
+      } else if (event.type === 'error') this.end('speech_failed');
     });
     speech.tts.onEvent((event) => {
-      if (event.type === 'error')
-        this.deps.log('Voice call synthesis failed', { code: event.code });
+      if (event.type === 'synthesize') {
+        this.cloud?.synthesize(event);
+        return;
+      }
+      if (event.type === 'phrase-audio') {
+        this.phraseAudio(event.id, event.waitMs);
+        return;
+      }
+      if (event.type !== 'error') return;
+      this.deps.log('Voice call synthesis failed', { code: event.code });
+      // The standard voice failed to load after a cloud fallback: the call
+      // can't speak, as when it fails to load at the start.
+      if (event.code === 'model_load_failed') this.end('speech_failed');
     });
 
     media.onEvent((event) => this.onMedia(event));
@@ -564,6 +706,8 @@ export class VoiceCall {
     this.following.clear();
     this.conversation?.end();
     this.push({ kind: 'state', callId: this.callId, state: 'ended', reason });
+    this.cloud?.close();
+    this.cloud = null;
     this.media?.close();
     this.speech?.close();
     this.deps.log('Voice call ended', {
@@ -597,7 +741,8 @@ export class VoiceCall {
           if (!this.connected) {
             this.connected = true;
             this.deps.log('Voice call connected');
-            this.conversation?.greet(GREETING);
+            if (this.owner.greets) this.conversation?.greet(GREETING);
+            else this.conversation?.begin();
           }
         } else if (event.state === 'disconnected') {
           this.disconnectTimer ??= this.deps.timers.setTimeout(
@@ -609,6 +754,10 @@ export class VoiceCall {
         }
         return;
       case 'utterance-done':
+        if (event.id === this.fallbackUtterance) {
+          this.fallbackUtterance = null;
+          this.fallbackHeard = true;
+        }
         this.conversation?.utteranceDone(event.id);
         return;
       case 'local-started':
@@ -627,6 +776,39 @@ export class VoiceCall {
       case 'answer':
         return;
     }
+  }
+
+  /**
+   * The call switched to the standard voice for the rest of the call: say
+   * so once, after the reply in progress.
+   */
+  private cloudFellBack(reason: CloudSpeechFallbackReason): void {
+    if (this.ended || this.fallbackLine !== null) return;
+    this.fallbackLine = CLOUD_FALLBACK_LINES[reason];
+    this.deps.log('Voice call switched to the standard voice', { reason });
+    this.conversation?.announce(this.fallbackLine);
+  }
+
+  /**
+   * Follows the fallback notice through speech: the phrase that plays it,
+   * and, once an interruption cut it off, the next reply, after which it is
+   * announced again. It counts as given only once it played to the end.
+   */
+  private spokeLine(id: string, text: string): void {
+    const line = this.fallbackLine;
+    if (line === null || this.fallbackHeard) return;
+    if (text === speakable(line)) {
+      this.fallbackUtterance = id;
+      this.fallbackOwed = false;
+      return;
+    }
+    if (!this.fallbackOwed) return;
+    this.fallbackOwed = false;
+    // After this phrase's reply: the call is speaking by then, so the line
+    // waits for its pause.
+    queueMicrotask(() => {
+      if (!this.ended && !this.fallbackHeard) this.conversation?.announce(line);
+    });
   }
 
   private emit(event: ConversationEvent): void {
@@ -664,7 +846,7 @@ export class VoiceCall {
           attempts,
         });
         this.conversation?.announce(
-          "I can't follow that one from here. The answer will be in the chat.",
+          "I can't check on that from here. The answer will be in the chat.",
         );
         return;
       }
@@ -712,6 +894,8 @@ export class VoiceCall {
     if (target === null || this.following.has(handoffId)) return;
     let busy = false;
     let failures = 0;
+    let polls = 0;
+    const sentAt = this.deps.timers.now();
     const stop = (): void => {
       const timer = this.following.get(handoffId);
       if (timer !== undefined) this.deps.timers.clearInterval(timer);
@@ -721,6 +905,7 @@ export class VoiceCall {
       if (busy || this.ended) return;
       busy = true;
       try {
+        polls += 1;
         const report = await agent.report(target, this.sessionId, handoffId);
         failures = 0;
         if (this.ended) return;
@@ -728,6 +913,17 @@ export class VoiceCall {
           stop();
           return;
         }
+        if (
+          report.say &&
+          (report.status === 'done' || report.status === 'failed')
+        )
+          this.resultTimings.set(handoffId, {
+            sentAt,
+            reportedAt: this.deps.timers.now(),
+            polls,
+            status: report.status,
+            text: speakable(report.say),
+          });
         if (report.say) this.conversation?.announce(report.say);
         this.push({
           kind: 'handoff',
@@ -743,7 +939,7 @@ export class VoiceCall {
           stop();
           if (!this.ended)
             this.conversation?.announce(
-              `I can't check on ${title} right now. It's in the chat.`,
+              "I can't check on that right now. It'll be in the chat.",
             );
         }
       } finally {
@@ -754,6 +950,61 @@ export class VoiceCall {
       handoffId,
       this.deps.timers.setInterval(() => void poll(), HANDOFF_POLL_MS),
     );
+  }
+
+  /** Times the voice agent's reply for the turn in progress. */
+  private async timeReply(
+    reply: () => Promise<VoiceAgentTurn>,
+  ): Promise<VoiceAgentTurn> {
+    const timing = this.turnTiming;
+    const startedAt = this.deps.timers.now();
+    const turn = await reply();
+    if (timing !== null && this.turnTiming === timing) {
+      timing.replyMs = this.deps.timers.now() - startedAt;
+      timing.handoff = turn.handoff?.status ?? 'none';
+    }
+    return turn;
+  }
+
+  /** Notes the phrase whose audio ends a turn's or a result's timeline. */
+  private timePhrase(id: string, text: string): void {
+    const turn = this.turnTiming;
+    if (turn?.replyMs !== undefined && turn.phraseId === undefined)
+      turn.phraseId = id;
+    for (const result of this.resultTimings.values())
+      if (result.phraseId === undefined && text === result.text) {
+        result.phraseId = id;
+        return;
+      }
+  }
+
+  private phraseAudio(id: string, waitMs: number): void {
+    const now = this.deps.timers.now();
+    const turn = this.turnTiming;
+    if (turn !== null && turn.phraseId === id) {
+      this.turnTiming = null;
+      this.deps.log('Voice turn timing', {
+        surface: this.surface,
+        ...(turn.endpointMs === null ? {} : { endpointMs: turn.endpointMs }),
+        replyMs: turn.replyMs ?? -1,
+        speechMs: waitMs,
+        firstAudioMs: now - turn.heardAt,
+        handoff: turn.handoff ?? 'none',
+      });
+    }
+    for (const [handoffId, result] of this.resultTimings) {
+      if (result.phraseId !== id) continue;
+      this.resultTimings.delete(handoffId);
+      this.deps.log('Voice handoff result timing', {
+        surface: this.surface,
+        status: result.status,
+        polls: result.polls,
+        reportedMs: result.reportedAt - result.sentAt,
+        speechMs: waitMs,
+        resultAudioMs: now - result.sentAt,
+      });
+      return;
+    }
   }
 
   private push(event: VoiceCallEvent): void {

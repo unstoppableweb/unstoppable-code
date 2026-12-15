@@ -14,16 +14,14 @@ import {
   useVirtualizer,
   type Range,
 } from '@tanstack/react-virtual';
-import { ChevronRightIcon } from '../../icons';
 import { FileDiff } from '../../icons/AppIcons';
-import { DisclosureToggle } from '../../primitives/Disclosure';
 import { OverlayScrollArea } from '../../primitives/OverlayScrollArea';
-import { HAIRLINE_INSET_RING_CLASS } from '../../lib/row-chips';
 import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
-
-/** The card's file glyph tile, on the one subtle fill. */
-const FILE_TILE_CLASS =
-  'flex size-9 shrink-0 items-center justify-center rounded-sm bg-subtle fg-secondary [&_svg]:size-4';
+import {
+  TRANSCRIPT_CARD_CLASS,
+  TRANSCRIPT_CARD_TILE_CLASS,
+} from './transcript-card';
+import { TranscriptCardToggle, useTranscriptCardHover } from './TranscriptCard';
 
 /** Git rows the list renders by index, so a long list mounts only those in view. */
 export interface TurnChangedFileRows {
@@ -225,51 +223,6 @@ function SummaryFiles({
   );
 }
 
-function SummaryToggle({
-  heading,
-  detail,
-  expanded,
-  onToggle,
-  id,
-  hasActions,
-}: Pick<
-  TurnFilesSummaryViewProps,
-  'heading' | 'detail' | 'expanded' | 'onToggle'
-> & {
-  id: string;
-  hasActions: boolean;
-}): JSX.Element {
-  return (
-    <DisclosureToggle
-      variant={hasActions ? 'summary-wrapping' : 'summary'}
-      open={expanded}
-      bodyId={id}
-      onClick={onToggle}
-      aria-label={expanded ? 'Collapse changed files' : 'Expand changed files'}
-    >
-      <span aria-hidden="true" className={FILE_TILE_CLASS}>
-        <FileDiff size="md" />
-      </span>
-      <span className="flex min-w-0 flex-1 flex-col justify-center gap-1">
-        <span className="truncate fg-primary" data-turn-files-title="">
-          {heading}
-        </span>
-        {detail && (
-          <span className="truncate text-2xs fg-tertiary">{detail}</span>
-        )}
-      </span>
-      {/* The step rows' one chevron: right when closed, turned down open. */}
-      <span
-        aria-hidden="true"
-        className={`absolute right-1 top-3 flex size-7 shrink-0 items-center justify-center fg-tertiary transition-transform [&_svg]:size-3.5${expanded ? ' rotate-90' : ''}`}
-        data-turn-files-chevron=""
-      >
-        <ChevronRightIcon />
-      </span>
-    </DisclosureToggle>
-  );
-}
-
 /** Shared summary chrome; file authorization, diff policy and actions stay in hosts. */
 export function TurnFilesSummaryView({
   heading,
@@ -292,27 +245,10 @@ export function TurnFilesSummaryView({
   const canDisclose = !singleFile && !singleOutput;
   const visible = singleOutput || (!singleFile && (showFiles ?? expanded));
   const [hasOpened, setHasOpened] = useState(visible);
-  const [headerHovered, setHeaderHovered] = useState(false);
+  const [headerHovered, setHeaderHovered] = useTranscriptCardHover();
   useEffect(() => {
     if (visible) setHasOpened(true);
   }, [visible]);
-  // Embedded browsers may retain CSS :hover on exit. Listen only while this
-  // header is hovered; historical transcript cards add no global listeners.
-  useEffect(() => {
-    if (!headerHovered) return;
-    const clearHover = (): void => setHeaderHovered(false);
-    const clearOutsideHover = (event: MouseEvent): void => {
-      if (event.relatedTarget === null) clearHover();
-    };
-    window.addEventListener('blur', clearHover);
-    window.addEventListener('mouseout', clearOutsideHover);
-    document.addEventListener('visibilitychange', clearHover);
-    return (): void => {
-      window.removeEventListener('blur', clearHover);
-      window.removeEventListener('mouseout', clearOutsideHover);
-      document.removeEventListener('visibilitychange', clearHover);
-    };
-  }, [headerHovered]);
   return (
     <div
       data-testid="turn-files"
@@ -327,7 +263,7 @@ export function TurnFilesSummaryView({
       }}
       onPointerLeave={(): void => setHeaderHovered(false)}
       onPointerCancel={(): void => setHeaderHovered(false)}
-      className={`@container/turn-files cursor-default select-none overflow-hidden rounded-xl bg-base ${HAIRLINE_INSET_RING_CLASS} ring-line-base ${singleOutput ? `group/turn-file relative isolate grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 pl-3 pr-1 py-3 before:pointer-events-none before:absolute before:inset-1 before:-z-10 before:rounded-lg before:content-[''] ${headerHovered ? 'before:bg-subtle' : ''}` : ''}`}
+      className={`@container/turn-files cursor-default select-none ${TRANSCRIPT_CARD_CLASS} ${singleOutput ? `group/turn-file relative isolate grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 pl-3 pr-1 py-3 before:pointer-events-none before:absolute before:inset-1 before:-z-10 before:rounded-lg before:content-[''] ${headerHovered ? 'before:bg-subtle' : ''}` : ''}`}
     >
       <div className={singleOutput ? 'contents' : 'p-1'}>
         <div
@@ -348,7 +284,7 @@ export function TurnFilesSummaryView({
           }
         >
           {singleOutput && (
-            <span aria-hidden="true" className={FILE_TILE_CLASS}>
+            <span aria-hidden="true" className={TRANSCRIPT_CARD_TILE_CLASS}>
               {fileIcon ? (
                 <span className={`inline-flex ${REPLAY_BLOCK_CLASS}`}>
                   {fileIcon}
@@ -362,7 +298,7 @@ export function TurnFilesSummaryView({
             <span
               className={`flex min-w-0 flex-1 items-center gap-3 px-2 py-2 ${actions ? 'basis-full @min-[32rem]/turn-files:basis-0' : ''}`}
             >
-              <span aria-hidden="true" className={FILE_TILE_CLASS}>
+              <span aria-hidden="true" className={TRANSCRIPT_CARD_TILE_CLASS}>
                 {fileIcon ? (
                   <span className={`inline-flex ${REPLAY_BLOCK_CLASS}`}>
                     {fileIcon}
@@ -374,13 +310,17 @@ export function TurnFilesSummaryView({
               {singleFile}
             </span>
           ) : !singleOutput ? (
-            <SummaryToggle
-              heading={heading}
+            <TranscriptCardToggle
+              icon={<FileDiff size="md" />}
+              title={<span data-turn-files-title="">{heading}</span>}
               detail={detail}
               expanded={expanded}
               onToggle={onToggle}
-              id={id}
-              hasActions={Boolean(actions)}
+              bodyId={id}
+              label={
+                expanded ? 'Collapse changed files' : 'Expand changed files'
+              }
+              wrapping={Boolean(actions)}
             />
           ) : null}
           {actions && (

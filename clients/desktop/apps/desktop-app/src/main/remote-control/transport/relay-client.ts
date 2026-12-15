@@ -2,8 +2,11 @@ import {
   DEVICE_RELAY_CLOSE_CODES,
   DEVICE_RELAY_CONNECT_PATH,
   DEVICE_RELAY_ERROR_CODES,
+  DEVICE_RELAY_LIVE_SHARE_DATA_FRAME_KIND,
   DEVICE_RELAY_SHUTDOWN_REASON,
   decodeDeviceRelayDataFrame,
+  decodeDeviceRelayLiveShareDataFrame,
+  encodeDeviceRelayLiveShareDataFrame,
   deviceRelaySubprotocols,
   encodeDeviceRelayDataFrame,
   parseDeviceRelayServerMessage,
@@ -42,7 +45,40 @@ export interface RemoteRelay extends RelayTransport {
    * network may have changed under it (wake from sleep, network change).
    */
   reconnectNow(): void;
+  /**
+   * Live share (CAN-10120): a viewer's frames, presence and undeliverable
+   * notices, which the relay sends only while this device advertises
+   * `live-share` in its features. Optional so test fakes may omit them.
+   */
+  onLiveShareFrame?(listener: (frame: LiveShareRelayFrame) => void): () => void;
+  onLiveSharePresence?(
+    listener: (event: LiveShareRelayPresence) => void,
+  ): () => void;
+  sendLiveShareFrame?(
+    grantId: string,
+    viewerDeviceId: string,
+    payload: Uint8Array,
+  ): true | RelayFrameSendFailure;
 }
+
+/** A live-share viewer's data frame, as the relay attested it (CAN-10120). */
+export interface LiveShareRelayFrame {
+  grantId: string;
+  viewerDeviceId: string;
+  payload: Buffer;
+}
+
+/** A live-share viewer came, went, or could not be reached. */
+export type LiveShareRelayPresence =
+  | {
+      type: 'online';
+      grantId: string;
+      /** The viewer's account, as the relay verified it from the token. */
+      userId: string;
+      peer: DeviceRelayDeviceInfo;
+    }
+  | { type: 'offline'; grantId: string; viewerDeviceId: string }
+  | { type: 'undeliverable'; grantId: string; viewerDeviceId: string };
 
 /** The socket surface the relay client needs; tests supply a fake. */
 export interface RelaySocket {
@@ -221,6 +257,11 @@ interface RelaySocketClose {
 export interface RelayClientOptions {
   fetchToken: () => Promise<DeviceRelayTokenResponse>;
   deviceInfo: () => DeviceRelayDeviceInfo;
+  /**
+   * What this device serves beyond relaying, sent in `hello` and
+   * `device.update` (CAN-10120: `live-share` while it hosts live shares).
+   */
+  features?: () => readonly string[];
   createSocket?: RelaySocketFactory;
   onStatusChange?: (status: RelayConnectionStatus, detail?: string) => void;
   onPeersChange?: (peers: ReadonlyArray<DeviceRelayDeviceInfo>) => void;
@@ -423,6 +464,17 @@ export class RelayClient implements RelayTransport {
   private readonly undeliverableListeners = new Set<
     (peerDeviceId: string) => void
   >();
+  private readonly liveShareFrameListeners = new Set<
+    (frame: LiveShareRelayFrame) => void
+  >();
+  private readonly liveSharePresenceListeners = new Set<
+    (event: LiveShareRelayPresence) => void
+  >();
+  /** Live-share viewers online on this connection, by grant and device. */
+  private readonly liveShareViewers = new Map<
+    string,
+    { grantId: string; deviceId: string }
+  >();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private readyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -521,7 +573,14 @@ export class RelayClient implements RelayTransport {
     this.sendControl({
       type: 'device.update',
       device: this.options.deviceInfo(),
+      ...this.featuresField(),
     });
+  }
+
+  /** The `features` field, absent when this device advertises none. */
+  private featuresField(): { features?: string[] } {
+    const features = this.options.features?.() ?? [];
+    return features.length > 0 ? { features: [...features] } : {};
   }
 
   /**
@@ -557,6 +616,62 @@ export class RelayClient implements RelayTransport {
     this.outboundBytes += frame.byteLength;
     this.scheduleDrain();
     return true;
+  }
+
+  /**
+   * Sends a live-share frame to one viewer of one grant (CAN-10120), queued
+   * behind earlier frames like any other.
+   */
+  sendLiveShareFrame(
+    grantId: string,
+    viewerDeviceId: string,
+    payload: Uint8Array,
+  ): true | RelayFrameSendFailure {
+    const socket = this.socket;
+    if (!socket || !this.authenticated) return 'disconnected';
+    const frame = encodeDeviceRelayLiveShareDataFrame(
+      grantId,
+      viewerDeviceId,
+      payload,
+    );
+    if (
+      this.outbound.length === 0 &&
+      socket.bufferedAmount <= SOCKET_HIGH_WATER_BYTES
+    ) {
+      socket.transmit(frame);
+      return true;
+    }
+    const maxQueued = this.options.maxQueuedBytes ?? DEFAULT_MAX_QUEUED_BYTES;
+    if (this.outboundBytes + frame.byteLength > maxQueued) return 'queue-full';
+    this.outbound.push(frame);
+    this.outboundBytes += frame.byteLength;
+    this.scheduleDrain();
+    return true;
+  }
+
+  onLiveShareFrame(listener: (frame: LiveShareRelayFrame) => void): () => void {
+    this.liveShareFrameListeners.add(listener);
+    return () => this.liveShareFrameListeners.delete(listener);
+  }
+
+  onLiveSharePresence(
+    listener: (event: LiveShareRelayPresence) => void,
+  ): () => void {
+    this.liveSharePresenceListeners.add(listener);
+    return () => this.liveSharePresenceListeners.delete(listener);
+  }
+
+  private emitLiveSharePresence(event: LiveShareRelayPresence): void {
+    if (event.type === 'online') {
+      this.liveShareViewers.set(`${event.grantId}\0${event.peer.deviceId}`, {
+        grantId: event.grantId,
+        deviceId: event.peer.deviceId,
+      });
+    } else if (event.type === 'offline') {
+      this.liveShareViewers.delete(`${event.grantId}\0${event.viewerDeviceId}`);
+    }
+    for (const listener of Array.from(this.liveSharePresenceListeners))
+      listener(event);
   }
 
   /** WebSocket has no drain event: poll until the socket takes the queue. */
@@ -732,6 +847,7 @@ export class RelayClient implements RelayTransport {
             this.sendControl({
               type: 'hello',
               device: this.options.deviceInfo(),
+              ...this.featuresField(),
             });
           },
           onText: (text) => {
@@ -813,6 +929,28 @@ export class RelayClient implements RelayTransport {
           listener(message.deviceId);
         }
         return;
+      case 'live-share.peer.online':
+        this.emitLiveSharePresence({
+          type: 'online',
+          grantId: message.grantId,
+          userId: message.userId,
+          peer: message.peer,
+        });
+        return;
+      case 'live-share.peer.offline':
+        this.emitLiveSharePresence({
+          type: 'offline',
+          grantId: message.grantId,
+          viewerDeviceId: message.deviceId,
+        });
+        return;
+      case 'live-share.undeliverable':
+        this.emitLiveSharePresence({
+          type: 'undeliverable',
+          grantId: message.grantId,
+          viewerDeviceId: message.deviceId,
+        });
+        return;
       case 'pong':
         return;
       case 'error':
@@ -834,6 +972,22 @@ export class RelayClient implements RelayTransport {
   private handleBinary(bytes: Uint8Array): void {
     this.lastInboundAt = Date.now();
     if (!this.authenticated) return;
+    if (bytes[0] === DEVICE_RELAY_LIVE_SHARE_DATA_FRAME_KIND) {
+      const live = decodeDeviceRelayLiveShareDataFrame(bytes);
+      if (live === null) return;
+      const payload = Buffer.from(
+        live.payload.buffer,
+        live.payload.byteOffset,
+        live.payload.byteLength,
+      );
+      for (const listener of Array.from(this.liveShareFrameListeners))
+        listener({
+          grantId: live.grantId,
+          viewerDeviceId: live.deviceId,
+          payload,
+        });
+      return;
+    }
     const frame = decodeDeviceRelayDataFrame(bytes);
     if (frame === null) return;
     const payload = Buffer.from(
@@ -934,6 +1088,14 @@ export class RelayClient implements RelayTransport {
   private dropPeers(): void {
     for (const deviceId of Array.from(this.peerMap.keys()))
       this.removePeer(deviceId);
+    // Live-share viewers seen on this connection are gone with it.
+    for (const viewer of Array.from(this.liveShareViewers.values()))
+      this.emitLiveSharePresence({
+        type: 'offline',
+        grantId: viewer.grantId,
+        viewerDeviceId: viewer.deviceId,
+      });
+    this.liveShareViewers.clear();
   }
 
   private scheduleReconnect(

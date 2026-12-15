@@ -1,20 +1,15 @@
 import type { ApprovalRequestEvent } from '@canopy/desktop-shared/types';
 import {
-  collectTurnFiles,
   turnFilePath,
   turnFileWritePaths,
 } from '@canopy/desktop-shared/lib/turn-files';
-import {
-  expandTurnFileRecords,
-  type TurnFileEvidence,
-  type TurnFileRecord,
-} from '@canopy/protocol/turn-files';
 import {
   NO_TOOL_APPROVAL_WAIT,
   parseMcpToolName,
   unwrapShellWrappedCommand,
   type ToolApprovalWait,
 } from '@canopy/ui-shared/components';
+import { redactToolCallInputText } from '@canopy/agent-transcript/lib/tool-call-input-redaction';
 import type { DisplayBlock, DisplayMessage } from './types';
 
 type ToolUseBlock = Extract<DisplayBlock, { type: 'tool_use' }>;
@@ -77,8 +72,15 @@ function parseInput(input: string): Record<string, unknown> | undefined {
   }
 }
 
+/**
+ * A call's command is read from its stored input, where credentials are
+ * masked (CAN-9834), and an approval's is raw: both compare in the masked
+ * form, which is idempotent.
+ */
 function normalizeCommand(command: string): string {
-  return unwrapShellWrappedCommand(command.trim()).trim();
+  return unwrapShellWrappedCommand(
+    redactToolCallInputText(command).trim(),
+  ).trim();
 }
 
 function callCommand(block: ToolUseBlock): string | undefined {
@@ -252,55 +254,15 @@ export function matchWaitingToolUseIds(
   return waiting;
 }
 
-/**
- * A turn's approval signal for its rows, live line and file chips: the
- * matched calls, and the files those calls are writing.
- */
+/** A turn's approval signal for its rows and live line: the matched calls. */
 export function desktopTurnApprovalWait(
   approvals: readonly ApprovalRequestEvent[],
   messages: readonly DisplayMessage[],
-  files?: readonly TurnFileRecord[],
-  pendingPathAliases: readonly (readonly [
-    sourcePath: string,
-    pendingPath: string,
-  ])[] = [],
 ): ToolApprovalWait {
   const ids = matchWaitingToolUseIds(approvals, messages);
   if (ids.size === 0) return NO_TOOL_APPROVAL_WAIT;
-  const pending: TurnFileEvidence[] = collectCandidates(messages)
-    .filter(({ block }) => ids.has(block.toolUseId))
-    .flatMap(({ block }) => turnFileWritePaths(block))
-    .map((path, index) => ({
-      key: `approval-wait-${index}`,
-      path,
-      state: 'creating',
-    }));
-  const first = pending[0];
-  const evidence = first
-    ? ((files ?? collectTurnFiles(messages))[0]?.evidence ?? [])
-    : [];
-  // Use the summary's receipt aliases, including its ambiguity and workspace
-  // fences. These extra contributions are presentation-only and never stored.
-  const paths = new Set(
-    first
-      ? expandTurnFileRecords([
-          { ...first, evidence: [...evidence, ...pending] },
-        ])
-          .slice(evidence.length)
-          .map((file) => pathKey(file.path))
-      : [],
-  );
-  const canonicalPaths = new Set(paths);
-  for (const [sourcePath, pendingPath] of pendingPathAliases) {
-    if (paths.has(pathKey(sourcePath)))
-      canonicalPaths.add(pathKey(pendingPath));
-  }
   return {
     isCallWaiting: (call) =>
       call.toolUseId !== undefined && ids.has(call.toolUseId),
-    isFileWaiting: (path): boolean => {
-      const key = normalizedPathKey(path);
-      return key !== undefined && canonicalPaths.has(key);
-    },
   };
 }

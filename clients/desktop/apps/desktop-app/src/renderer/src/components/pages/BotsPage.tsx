@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useState, type JSX } from 'react';
 import { useOptionalCanopyClient } from '@canopy/app-state/CanopyClientProvider';
 import {
-  canArchiveBot,
   useBotArchive,
+  useBotArchiveRequest,
   useNewBotDialog,
   useSharedBotsSnapshot,
   type BotArchiveControls,
@@ -21,9 +21,14 @@ import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useBotsListFocusStore } from '@/stores/botsListFocusStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useWorkflowsViewStore } from '@/stores/workflowsViewStore';
-import { useStopSharingFirst } from '@/components/bots/useStopSharingFirst';
+import { useBotShareRead } from '@/components/bots/useBotShareRead';
 import { PageContent } from '../shared/PageContent';
 import { PageTitlebar } from '../shared/PageTitlebar';
+import { generateDesktopBotAvatar } from '@/lib/bots/desktop-bots-client';
+
+/** Clears a sidebar row's Archive request once the list has read it. */
+const clearArchiveRequest = (): void =>
+  useBotsListFocusStore.getState().requestArchive(null);
 
 /**
  * The desktop Bots list (BOTS-08): every Bot in the registry, grouped into
@@ -59,13 +64,12 @@ export function BotsPage(): JSX.Element {
   const { archive: archiveWithShare, stopSharing: archiveStopSharing } =
     useArchiveStopSharing(archive);
   // Through the share wrapper: no other Bot's confirm while a stop runs.
-  const { request } = archiveWithShare;
-  useEffect(() => {
-    if (archiveBotId === null || snapshot.status !== 'ready') return;
-    useBotsListFocusStore.getState().requestArchive(null);
-    const bot = snapshot.bots.find((row) => row.botId === archiveBotId);
-    if (bot !== undefined && canArchiveBot(bot)) request(bot);
-  }, [archiveBotId, request, snapshot]);
+  useBotArchiveRequest(
+    archiveWithShare,
+    snapshot,
+    archiveBotId,
+    clearArchiveRequest,
+  );
   // BOTS-09: an active custom Bot opens its Primary chat in the one Bot
   // renderer; an archiving or archived one does not open.
   const canOpenBot = useCallback(
@@ -128,7 +132,11 @@ export function BotsPage(): JSX.Element {
           onOpenBotWorkflows={onOpenBotWorkflows}
           {...(newBot.available ? { onNewBot: newBot.open } : {})}
         />
-        <NewBotDialog dialog={newBot} projects={projects} />
+        <NewBotDialog
+          dialog={newBot}
+          projects={projects}
+          generateAvatar={generateDesktopBotAvatar}
+        />
       </PageContent>
     </section>
   );
@@ -136,17 +144,13 @@ export function BotsPage(): JSX.Element {
 
 /**
  * CAN-9525: archiving a shared Bot asks "stop sharing too?", ticked by
- * default. Ticked, the share stops first and the archive follows; if the
- * share can't be stopped, nothing is archived. Unticked, the archive runs
- * and the share stays. Archive waits while the share state is read; a Bot
- * whose state couldn't be read is offered the stop too. While a stop runs,
- * Archive, Cancel and another Bot's Archive wait (`useStopSharingFirst`).
- * Rule N (a″): unless the person unticked it, Archive always goes through
- * the stop guard, which reads the share record again: a share made after
- * the confirm opened (the box not shown yet, so still ticked) is stopped
- * first, and no share archives at once. A retry after a failed archive
- * keeps the person's choice and goes through the guard the same way: the
- * Bot may have been shared again since.
+ * default. CAN-9988: main stops the share itself, in the Bot's share queue,
+ * right before it archives; the confirm only sends the person's choice. A
+ * Bot not shown as shared is sent ticked too, so a share made after the
+ * confirm opened is still stopped. If the share can't be stopped, nothing
+ * is archived and main's sentence shows; when it couldn't be read or
+ * confirmed gone, Archive anyway archives and leaves the share as it is. A
+ * retry after a failed archive keeps the person's choice.
  */
 function useArchiveStopSharing(archive: BotArchiveControls): {
   archive: BotArchiveControls;
@@ -158,52 +162,37 @@ function useArchiveStopSharing(archive: BotArchiveControls): {
     archive.view?.phase === 'confirm' || archive.view?.phase === 'failed'
       ? archive.view.bot.botId
       : null;
-  const {
-    reading,
-    offer,
-    stopping,
-    error,
-    forgetOffered,
-    clearError,
-    stopThen,
-  } = useStopSharingFirst(confirmingBotId);
+  const { reading, offer } = useBotShareRead(confirmingBotId);
+  const forgetOffered =
+    archive.view?.phase === 'failed' &&
+    archive.view.reason === 'share_unconfirmed';
   // The person's "stop sharing too?" choice, for the Bot it was made on. It
   // lasts through a failed archive and its retry; each new Archive request
   // starts ticked.
   const [unticked, setUnticked] = useState<string | null>(null);
   const checked = confirmingBotId !== null && unticked !== confirmingBotId;
-  const { confirm, close, request } = archive;
+  const { confirm, request } = archive;
   const confirmWithShare = useCallback((): void => {
-    if (stopping) return;
     // While the archive runs, confirm does nothing.
     if (confirmingBotId === null) {
       confirm();
       return;
     }
     if (reading) return;
-    if (!checked) {
-      confirm();
-      return;
-    }
-    stopThen(confirmingBotId, confirm);
-  }, [checked, confirm, confirmingBotId, reading, stopThen, stopping]);
+    confirm(checked && !forgetOffered);
+  }, [checked, confirm, confirmingBotId, forgetOffered, reading]);
   const wrapped = useMemo(
     (): BotArchiveControls => ({
       ...archive,
       confirm: confirmWithShare,
-      close: (): void => {
-        if (stopping) return;
-        clearError();
-        close();
-      },
       request: (bot): void => {
         // A running archive refuses a new request and keeps its choice.
-        if (stopping || archive.view?.phase === 'running') return;
+        if (archive.view?.phase === 'running') return;
         setUnticked(null);
         request(bot);
       },
     }),
-    [archive, clearError, close, confirmWithShare, request, stopping],
+    [archive, confirmWithShare, request],
   );
   const stopSharing = useMemo(
     (): BotArchiveStopSharing | undefined =>
@@ -214,24 +203,11 @@ function useArchiveStopSharing(archive: BotArchiveControls): {
             reading,
             offer,
             checked,
-            stopping,
-            error,
             forgetOffered,
-            onCheckedChange: (next): void => {
-              clearError();
-              setUnticked(next ? null : confirmingBotId);
-            },
+            onCheckedChange: (next): void =>
+              setUnticked(next ? null : confirmingBotId),
           },
-    [
-      checked,
-      clearError,
-      confirmingBotId,
-      error,
-      forgetOffered,
-      offer,
-      reading,
-      stopping,
-    ],
+    [checked, confirmingBotId, forgetOffered, offer, reading],
   );
   return { archive: wrapped, stopSharing };
 }

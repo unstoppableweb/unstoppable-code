@@ -8,7 +8,7 @@ import {
   type CoreWorktreeCommandResult,
   type CoreWorktreeHooksSetPausedResult,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type {
   CoreWorkspaceGuardedCall,
   CoreWorkspaceGuardedHost,
@@ -492,6 +492,13 @@ export const desktopWorkspaceGuardedHost: CoreWorkspaceGuardedHost = {
           worktreeId,
           expectedRevision: input.expectedRevision,
           patch: desktopWorktreePatch(input.patch),
+          // Schema revision 2 (CAN-9912): the boundary's own host fields.
+          ...(input.expectedCreatedAt !== undefined && {
+            expectedCreatedAt: input.expectedCreatedAt,
+          }),
+          ...(input.worktreeOrder !== undefined && {
+            worktreeOrder: [...input.worktreeOrder],
+          }),
           idempotencyKey: call.idempotencyKey,
         },
         wireCall(call, {

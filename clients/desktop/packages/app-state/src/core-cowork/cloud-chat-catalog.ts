@@ -74,6 +74,11 @@ export interface CloudChatCatalogState {
   selections: RemoteControlChatTabPluginSelections;
   /** The selection revision of the last read (`core.catalog.selection.get`). */
   selectionRevision: number | null;
+  /**
+   * The stamp of the project defaults the last read's selection used, which
+   * a save names (CAN-9977); null when the web core sends none.
+   */
+  selectionDefaultsRevision: string | null;
   /** A write met a newer selection; the store re-read it. */
   selectionConflict: boolean;
   currentModel: string | undefined;
@@ -89,9 +94,28 @@ export interface CloudChatCatalog {
    * `core.chat.update` action `chat.patch_tab_settings` with the selection.
    * The web core serves chat selections there, not through
    * `core.catalog.selection.update`, and takes no expected revision; a
-   * `core.chat.revisionConflict` re-reads and flags the conflict.
+   * `core.chat.revisionConflict` re-reads and flags the conflict. With
+   * `basedOnDefaultsRevision`, a save refused because the project's defaults
+   * changed re-reads and rejects with {@link CatalogDefaultsChangedError}
+   * (CAN-9977).
    */
-  setSelections(next: RemoteControlChatTabPluginSelections): Promise<void>;
+  setSelections(
+    next: RemoteControlChatTabPluginSelections,
+    basedOnDefaultsRevision?: string,
+  ): Promise<void>;
+}
+
+/**
+ * A selection save the web core refused because the project's defaults
+ * changed since the picker read them (CAN-9977). The selection was read again.
+ */
+export class CatalogDefaultsChangedError extends Error {
+  constructor() {
+    super(
+      "This project's default plugins changed. Check the list and try again.",
+    );
+    this.name = 'CatalogDefaultsChangedError';
+  }
 }
 
 /** What a model or selection change that may have landed says (CAN-7196). */
@@ -382,6 +406,15 @@ const isRevisionConflict = (error: unknown): boolean =>
   error instanceof CoreCoworkRequestError &&
   error.payload.code === 'core.chat.revisionConflict';
 
+/** The web core's refusal of a save made against older defaults. */
+const isDefaultsChanged = (error: unknown): boolean =>
+  isRevisionConflict(error) &&
+  error instanceof CoreCoworkRequestError &&
+  typeof error.payload.details === 'object' &&
+  error.payload.details !== null &&
+  'cloudCode' in error.payload.details &&
+  error.payload.details.cloudCode === 'workspace_defaults_changed';
+
 /**
  * A project's catalog snapshot read (`core.catalog.snapshot.get`), at the
  * compatibility revision first. Older web cores reject that optional
@@ -487,6 +520,7 @@ export function createCloudChatCatalog(
     thisDesktopUploads: false,
     selections: emptySelections(),
     selectionRevision: null,
+    selectionDefaultsRevision: null,
     selectionConflict: false,
     currentModel: undefined,
   }));
@@ -575,6 +609,7 @@ export function createCloudChatCatalog(
         thisDesktopUploads: thisDesktopUploads === true,
         selections: selectionsOf(selected.selectedItemIds, mapped.refs),
         selectionRevision: selected.revision,
+        selectionDefaultsRevision: selected.defaultsRevision ?? null,
         selectionConflict: conflict,
         ...(readModel === undefined ? {} : { currentModel: readModel }),
       });
@@ -648,7 +683,7 @@ export function createCloudChatCatalog(
       throw new CoreCoworkOutcomeUnknownError(CATALOG_CHANGE_UNKNOWN);
     },
 
-    setSelections: async (next) => {
+    setSelections: async (next, basedOnDefaultsRevision) => {
       const pluginSelections = {
         collectionIds: next.collectionIds.filter((id) =>
           refs.has(collectionEntryId(id)),
@@ -675,6 +710,9 @@ export function createCloudChatCatalog(
                 type: 'chat.patch_tab_settings',
                 tabId: scope.chatId,
                 patch: { pluginSelections },
+                ...(basedOnDefaultsRevision === undefined
+                  ? {}
+                  : { basedOnDefaultsRevision }),
               },
             }),
           ),
@@ -693,6 +731,9 @@ export function createCloudChatCatalog(
         }
         if (!isRevisionConflict(error)) throw error;
         if (choice === selectionChoice) await refresh(true);
+        // The picker stays open and moves the person's edits onto the
+        // selection just read, instead of closing on a save that never landed.
+        if (isDefaultsChanged(error)) throw new CatalogDefaultsChangedError();
         return;
       }
       if (choice === selectionChoice) await refresh();

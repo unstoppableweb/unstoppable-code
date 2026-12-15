@@ -1,4 +1,23 @@
 import type {
+  McpHttpAuthHandler,
+  McpServerConfigData,
+  McpServerDefinitionData,
+} from '@canopy/protocol/mcp-servers';
+import type {
+  MarketplaceInfo,
+  MarketplaceProviderStatus,
+} from '@canopy/protocol/plugins';
+import { createHash } from 'node:crypto';
+import {
+  CATALOG_MATERIALIZATION_ID_PREFIX,
+  catalogMaterializationFingerprintInput,
+  catalogMaterializationIdInput,
+  type CanopyWorkspaceScope,
+  type CatalogMaterializationItemDescriptor,
+} from '@canopy/protocol/canopy-core';
+import { stableStringify } from '@canopy/protocol/plans';
+
+import type {
   CanopyCallerDescriptor,
   CatalogEntry,
   CatalogSelectionRefs,
@@ -114,7 +133,20 @@ export interface CoreCatalogHost {
     caller: CanopyCallerDescriptor;
   }): Promise<CatalogSelectionRead>;
   listSources(): Promise<CatalogSourceRecord[]>;
-  addGitSource(repository: string): Promise<CatalogSourceRecord>;
+  /**
+   * `idempotencyKey` is derived from the admitted source.upsert, so a resend
+   * of a downstream add whose outcome is unknown joins it (CAN-9911 S1).
+   * `reconcile` marks a retry after such an outcome: no fallback may run the
+   * add again. A CanopyOperationError retrying the same key means the
+   * outcome is still unknown.
+   */
+  addGitSource(
+    repository: string,
+    options?: {
+      readonly idempotencyKey?: string;
+      readonly reconcile?: boolean;
+    },
+  ): Promise<CatalogSourceRecord>;
   /** `guard` runs inside the host's mutation slot, before any effect. */
   deleteSource(request: {
     sourceId: string;
@@ -245,4 +277,248 @@ export class CatalogHostRefusedError extends Error {
     this.name = 'CatalogHostRefusedError';
     defineCause(this, cause);
   }
+}
+
+const sha256Hex = (text: string): string =>
+  createHash('sha256').update(text, 'utf8').digest('hex');
+
+/** A deterministic non-negative revision for a JSON value: 52 safe bits (the web core's contentRevision, over stableStringify). */
+export function catalogContentRevision(value: unknown): number {
+  return Number.parseInt(sha256Hex(stableStringify(value)).slice(0, 13), 16);
+}
+
+/** "sha256:" plus the hex SHA-256 of stableStringify(value). */
+export function catalogSha256(value: unknown): string {
+  return `sha256:${sha256Hex(stableStringify(value))}`;
+}
+
+/** The fingerprint and id of a materialization (protocol inputs, hashed here). */
+export function catalogMaterializationIdentity(
+  items: readonly CatalogMaterializationItemDescriptor[],
+  scope: CanopyWorkspaceScope,
+): { fingerprint: string; materializationId: string } {
+  const fingerprint = `sha256:${sha256Hex(catalogMaterializationFingerprintInput(items))}`;
+  return {
+    fingerprint,
+    materializationId: `${CATALOG_MATERIALIZATION_ID_PREFIX}${sha256Hex(catalogMaterializationIdInput(fingerprint, scope))}`,
+  };
+}
+
+/*
+ * CAN-9057: the plugin cache's marketplaces as `core.catalog.source.list`
+ * rows, shared by Electron main's catalog host and the daemon's read-only
+ * one so both answer the same rows and revision.
+ */
+
+const DISPLAY_NAME_MAX = 256;
+
+const LEGACY_CODEX_CHAT_PLUGIN_MARKETPLACE_NAME = 'canopy-chat-plugins';
+
+/** Compatibility copy of plugin-service.ts's filter until CAN-9167 shares it. */
+export function isLegacyCodexChatPluginMarketplace(marketplace: {
+  id?: string;
+  name?: string;
+  sourceUrl?: string;
+  providerStatus?: { codex?: { marketplaceName?: string } };
+}): boolean {
+  return (
+    marketplace.id === LEGACY_CODEX_CHAT_PLUGIN_MARKETPLACE_NAME ||
+    marketplace.name === LEGACY_CODEX_CHAT_PLUGIN_MARKETPLACE_NAME ||
+    marketplace.sourceUrl === LEGACY_CODEX_CHAT_PLUGIN_MARKETPLACE_NAME ||
+    marketplace.providerStatus?.codex?.marketplaceName ===
+      LEGACY_CODEX_CHAT_PLUGIN_MARKETPLACE_NAME
+  );
+}
+
+/** The GitHub `owner/repo` a source URL names: each host passes `@canopy/plugin-interop`'s parser. */
+export type GitHubRepositoryParser = (sourceUrl: string) => string | null;
+
+/** `text` within `max` UTF-16 units, never splitting a surrogate pair. */
+function clip(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const head = text.slice(0, max);
+  return /[\uD800-\uDBFF]$/.test(head) ? head.slice(0, -1) : head;
+}
+
+function latestCheck(marketplace: MarketplaceInfo): string | null {
+  const stamps = [
+    marketplace.providerStatus.claude.lastCheckedAt,
+    marketplace.providerStatus.codex.lastCheckedAt,
+  ].filter((stamp): stamp is string => Boolean(stamp));
+  return stamps.length === 0 ? null : (stamps.sort().reverse()[0] ?? null);
+}
+
+const pickStatus = ({
+  state,
+  accepted,
+  pluginCount,
+  lastCheckedAt,
+}: MarketplaceProviderStatus): Pick<
+  MarketplaceProviderStatus,
+  'state' | 'accepted' | 'pluginCount' | 'lastCheckedAt'
+> => ({ state, accepted, pluginCount, lastCheckedAt });
+
+/** A marketplace as a catalog source, or null when the contract cannot express its locator (D15). */
+export function marketplaceCatalogSource(
+  marketplace: MarketplaceInfo,
+  running: string | null,
+  parseGitHubRepo: GitHubRepositoryParser,
+): CatalogSourceRecord | null {
+  const repository =
+    marketplace.sourceType === 'github'
+      ? parseGitHubRepo(marketplace.sourceUrl)
+      : null;
+  const locator: CatalogSourceRecord['locator'] | null =
+    marketplace.builtIn === true
+      ? { kind: 'builtin', builtinId: marketplace.id }
+      : marketplace.curated === true
+        ? { kind: 'curated', catalogId: marketplace.id }
+        : repository
+          ? { kind: 'git', repository, ref: null }
+          : null;
+  if (!locator) return null;
+  const accepted = (['claude', 'codex'] as const).filter(
+    (provider) => marketplace.providerStatus[provider].accepted,
+  );
+  const enabled = marketplace.validProviders.length > 0;
+  const checked = latestCheck(marketplace);
+  const lastRefresh: CatalogSourceRecord['lastRefresh'] =
+    running !== null
+      ? {
+          state: 'running',
+          operationId: running,
+          completedAt: null,
+          errorCode: null,
+        }
+      : checked === null
+        ? { state: 'never' }
+        : {
+            state: enabled ? 'succeeded' : 'failed',
+            operationId: null,
+            completedAt: checked,
+            errorCode: enabled ? null : 'core.catalog.sourceProviderRejected',
+          };
+  return {
+    sourceId: marketplace.id,
+    displayName: clip(marketplace.name || marketplace.id, DISPLAY_NAME_MAX),
+    locator,
+    providers: accepted.length > 0 ? accepted : ['claude', 'codex'],
+    enabled,
+    revision: catalogContentRevision({
+      id: marketplace.id,
+      sourceType: marketplace.sourceType,
+      sourceUrl: marketplace.sourceUrl,
+      builtIn: marketplace.builtIn === true,
+      curated: marketplace.curated === true,
+      lastUpdated: marketplace.lastUpdated ?? null,
+      providers: {
+        claude: pickStatus(marketplace.providerStatus.claude),
+        codex: pickStatus(marketplace.providerStatus.codex),
+      },
+      plugins: marketplace.plugins
+        .map((plugin) => [plugin.name, plugin.version ?? null])
+        .sort(),
+    }),
+    lastRefresh,
+  };
+}
+
+export interface McpToolsSourceFingerprintAccountConnection {
+  readonly id?: string;
+  readonly routeId?: string;
+  readonly enabledTools?: readonly string[] | null;
+  readonly enabled?: boolean;
+}
+
+export interface McpAccountConnectionLookupTarget {
+  readonly curatedKey?: string;
+  readonly accountConnectionId?: string;
+  readonly configId?: string;
+}
+
+/**
+ * Resolves the live account connection identifiers and flags (never tokens or
+ * credentials) used to hash an account-handler MCP server's tools cache.
+ */
+export type FindMcpAccountConnection = (
+  target: McpAccountConnectionLookupTarget,
+  signal?: AbortSignal,
+) => Promise<McpToolsSourceFingerprintAccountConnection | undefined>;
+
+export interface ComputeMcpToolsSourceFingerprintInput {
+  readonly definition: Pick<
+    McpServerDefinitionData,
+    | 'type'
+    | 'command'
+    | 'args'
+    | 'url'
+    | 'headers'
+    | 'oauth'
+    | 'httpAuthHandler'
+    | 'curated'
+  >;
+  readonly config: Pick<
+    McpServerConfigData,
+    'id' | 'enabled' | 'envVars' | 'extraArgs' | 'extraHeaders' | 'authToken'
+  >;
+  readonly oauthRevision: string;
+  readonly handler: McpHttpAuthHandler;
+  readonly accountConnectionId?: string;
+  readonly connection?: McpToolsSourceFingerprintAccountConnection;
+}
+
+/**
+ * Stable hash of every server/config field that can affect `tools/list`.
+ * Shared between Electron main and the core daemon so both hosts compute
+ * identical `tools-cache.json` fingerprints, including the `account` object
+ * when the resolved auth handler is `'account'`.
+ */
+export function computeMcpToolsSourceFingerprint(
+  input: ComputeMcpToolsSourceFingerprintInput,
+): string {
+  const {
+    definition,
+    config,
+    oauthRevision,
+    handler,
+    accountConnectionId,
+    connection,
+  } = input;
+  return createHash('sha256')
+    .update(
+      JSON.stringify({
+        definition: {
+          type: definition.type,
+          command: definition.command,
+          args: definition.args,
+          url: definition.url,
+          headers: definition.headers,
+          oauth: definition.oauth,
+          httpAuthHandler: definition.httpAuthHandler,
+        },
+        config: {
+          enabled: config.enabled,
+          envVars: config.envVars,
+          extraArgs: config.extraArgs,
+          extraHeaders: config.extraHeaders,
+          authToken: config.authToken,
+        },
+        oauthRevision,
+        handler,
+        ...(handler === 'account'
+          ? {
+              account: {
+                accountConnectionId,
+                curatedKey: definition.curated?.key,
+                configId: config.id,
+                connectionId: connection?.id,
+                routeId: connection?.routeId,
+                enabledTools: connection?.enabledTools,
+                enabled: connection?.enabled,
+              },
+            }
+          : {}),
+      }),
+    )
+    .digest('hex');
 }

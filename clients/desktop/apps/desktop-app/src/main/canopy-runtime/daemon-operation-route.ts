@@ -5,7 +5,7 @@ import type {
   CanopyClientStreamHandle,
   CanopyClientStreamOptions,
 } from '@canopy/core-client';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type {
   CanopySchemaOutput,
   CoreOperationCancelParams,
@@ -23,6 +23,8 @@ import type { ElectronDaemonClient } from './electron-daemon-host';
 /*
  * `core.operation.*` over a daemon session (CAN-5092 S1a). Unselected: no
  * production caller uses it, and it never opens, leases or starts a daemon.
+ * Main's operation list reads reach the daemon through
+ * `lib/daemon-operation-list-route.ts` instead (CAN-9238).
  * A daemon that does not serve operation records refuses each call
  * capability_unavailable before the wire; no call falls back to Electron
  * main's ledger.

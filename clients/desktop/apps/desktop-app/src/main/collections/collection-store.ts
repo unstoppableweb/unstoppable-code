@@ -1,9 +1,10 @@
-import { CatalogCollectionRevisionSchema } from '@canopy/protocol/canopy-core';
-import { parseCollectionIndexSharedSource } from '@canopy/protocol/collections';
+import { parseInstalledAt } from '@canopy/protocol/installed-items';
+import { CanopyClientError } from '@canopy/core-client';
 import {
-  normalizeInstalledAt,
-  parseInstalledAt,
-} from '@canopy/protocol/installed-items';
+  CanopyOperationError,
+  type PlatformOperatingSystem,
+} from '@canopy/core-runtime';
+import { CATALOG_COLLECTION_STORE_GRANT } from '@canopy/protocol/canopy-core';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import {
   resourceContextEnabled,
@@ -27,41 +28,178 @@ import {
   recordSharedItemInstall,
   recordSharedItemUninstall,
 } from '../canopy-cloud/shared-item-subscriptions';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { constants } from 'node:fs';
-import { copyFile, mkdir, readdir, readFile, unlink } from 'node:fs/promises';
-import { writeFileAtomically } from '../lib/atomic-file';
-import { dirname } from 'node:path';
 import type {
   CollectionConfig,
   CollectionConfigFile,
-  CollectionIndexEntry,
   CollectionIndexFile,
 } from '@canopy/desktop-shared/types/collections';
-import type {
-  BundleConfig,
-  BundleConfigFile,
-  BundlesIndexFile,
-} from '@canopy/desktop-shared/types/bundles';
-import {
-  getBundleConfigFilePath,
-  getBundlesIndexFilePath,
-  getCollectionConfigFilePath,
-  getCollectionsDir,
-  getCollectionsIndexFilePath,
-} from '../lib/paths';
-import { isErrnoException } from '../lib/type-guards';
 import { notifyDesktopInventoryChanged } from '../services/desktop-inventory-sync-signals';
 import { classifyInstalledResourceOrigin } from '../lib/resource-install-context';
+import type { ShareRemoteMetadata } from '@canopy/protocol/sharing';
 import {
-  parseShareRemoteMetadata,
-  type ShareRemoteMetadata,
-} from '@canopy/protocol/sharing';
+  daemonUnreachableReason,
+  markUnreachable,
+} from '../canopy-runtime/electron-daemon-connection';
+import {
+  getElectronDaemonConnections,
+  getElectronDaemonFilesContext,
+} from '../canopy-runtime/electron-daemon-access';
+import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
+import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
+import {
+  daemonNotOfferedError,
+  daemonUnavailableError,
+  selectDaemonMcpCurated,
+} from '../lib/daemon-mcp-curated-route';
+import { getDataDir, isSameDataRoot } from '../lib/paths';
 
-// All index repairs and writers share this boundary. Call unlocked helpers only
-// while holding it; network/import work should capture a revision and finalize
-// through a guarded save rather than retaining the lock across installation.
+/**
+ * Electron main's local Collection store on the daemon (CAN-9911 T02). The
+ * daemon is the store's one writer on macOS, Linux and Windows: every read,
+ * repair, save, delete, author link change and rollback is a call over main's
+ * proven peer. Main never writes `<data>/collections`; a few retained
+ * read-only callers (MCP inventory, the pipeline plugin resolver, recommended
+ * plugins, installed-item status) still stat or read a config directly. An
+ * unreachable or latched daemon, another data root spelling, or a daemon that
+ * does not offer an operation throws before anything is sent, with no
+ * in-process call; a write already sent is never replayed.
+ */
+export const DAEMON_COLLECTION_STORE_PLATFORMS: Readonly<
+  Record<PlatformOperatingSystem, boolean>
+> = { darwin: true, linux: true, win32: true };
+
+const OP_INDEX = 'core.catalog.collection.index.get' as const;
+const OP_GET = 'core.catalog.collection.get' as const;
+const OP_SAVE = 'core.catalog.collection.save' as const;
+const OP_DELETE = 'core.catalog.collection.delete' as const;
+
+const owner = new AbortController();
+
+/** The daemon's refusals keep the classes and words main's callers check. */
+function storeError(error: unknown): unknown {
+  if (!(error instanceof CanopyOperationError)) return error;
+  const { code } = error.payload;
+  if (code === 'core.catalog.collectionStore.conflict')
+    return new CollectionMutationError('conflict', error.message);
+  if (code === 'core.catalog.collectionStore.notFound')
+    return new CollectionMutationError('not_found', error.message);
+  return code?.startsWith('core.catalog.collectionStore.')
+    ? new Error(error.message)
+    : error;
+}
+
+// A listing reads every row through here; the daemon admits a bounded number
+// of requests per connection, so main keeps at most this many in flight.
+const MAX_IN_FLIGHT = 32;
+let inFlight = 0;
+const waiting: Array<() => void> = [];
+
+/**
+ * One store call over main's proven peer. It throws before anything is sent
+ * when the daemon is not selected or latched, cannot be reached, serves
+ * another data root spelling or does not offer the operation; a call already
+ * sent is never replayed, and its answer is always awaited. `beforeSend` runs
+ * the caller's last checks once the session is ready, immediately before the
+ * call is sent.
+ */
+async function store<T>(
+  operation: string,
+  write: boolean,
+  call: (session: ElectronDaemonClient) => Promise<T>,
+  beforeSend?: () => Promise<void>,
+): Promise<T> {
+  while (inFlight >= MAX_IN_FLIGHT)
+    await new Promise<void>((resolve) => waiting.push(resolve));
+  inFlight += 1;
+  let sent = false;
+  try {
+    let session: ElectronDaemonClient | undefined;
+    const health = getElectronDaemonHealth();
+    try {
+      if (selectDaemonMcpCurated(DAEMON_COLLECTION_STORE_PLATFORMS)) {
+        health.setConsumerEnabled('collection_store', true);
+        let context: { authorityId: string; canonicalDataRoot: string };
+        try {
+          context = await getElectronDaemonFilesContext();
+        } catch (error) {
+          throw markUnreachable(error, 'host_unavailable');
+        }
+        if (await isSameDataRoot(context.canonicalDataRoot, getDataDir()))
+          session = (
+            await getElectronDaemonConnections().get(
+              {
+                principalId: 'local-desktop-user',
+                clientInstanceId: 'electron-main:collection-store',
+                authorityId: context.authorityId,
+                interfaceKind: 'desktop',
+                grants: [CATALOG_COLLECTION_STORE_GRANT],
+              },
+              owner.signal,
+            )
+          ).client;
+      }
+    } catch (error) {
+      const reason = daemonUnreachableReason(error);
+      if (reason === null) throw error;
+      health.noteFallback('collection_store', reason);
+    }
+    if (!session)
+      throw daemonUnavailableError(write ? 'never' : 'same_request');
+    if (!session.manifest.has('operations', operation))
+      throw daemonNotOfferedError();
+    await beforeSend?.();
+    sent = true;
+    try {
+      return await call(session);
+    } catch (error) {
+      const wrapped =
+        session.signal.aborted && !owner.signal.aborted
+          ? markUnreachable(error, 'connection_lost')
+          : error;
+      if (daemonUnreachableReason(wrapped) !== null)
+        // Sent, then the connection dropped: the outcome is unknown and the
+        // call is never replayed.
+        throw new CanopyOperationError({
+          kind: 'unavailable',
+          message:
+            "The app's background service stopped before it answered. Reload the collection and try again.",
+          retry: { kind: 'never' },
+        });
+      if (
+        wrapped instanceof CanopyClientError ||
+        wrapped instanceof CanopyOperationError
+      )
+        throw new CanopyOperationError(wrapped.payload);
+      throw wrapped;
+    }
+  } catch (error) {
+    // A write that reached the daemon may have changed the index before it
+    // failed; subscribers re-read. Reads and unsent calls never signal.
+    if (write && sent) noteInventory(true);
+    throw storeError(error);
+  } finally {
+    inFlight -= 1;
+    waiting.shift()?.();
+  }
+}
+
+// CAN-9911 T02: the core daemon is the one writer of `<data>/collections`.
+// Every read, repair, legacy conversion, save, delete, author link change and
+// rollback below is a call to it (the daemon client above); this
+// module never reads or writes the store's files. It keeps what needs main:
+// the resource context and account snapshots, hosted share reads under main's
+// cloud credential, install receipts, shared item subscriptions and the
+// inventory signal. A write sends the revision its decisions were made on,
+// and the daemon refuses it under its own queue when the store moved since.
+// An unreachable daemon refuses every call before it is sent: there is no
+// in-process writer to fall back to.
+//
+// This queue orders main's own multi-step calls (read, authorize, write), as
+// the store lock always did; it holds no file. Network/import work should
+// capture a revision and finalize through a guarded save rather than
+// retaining it across installation.
 let collectionStoreTail: Promise<unknown> = Promise.resolve();
 const mutationContext = new AsyncLocalStorage<{
   snapshot?: string;
@@ -108,8 +246,10 @@ async function withCollectionStoreLock<T>(
   return result;
 }
 
-function notifyCollectionInventoryChanged(): void {
-  // Subscribers must queue their own reads/repairs, not inherit this writer lease.
+/** Tell subscribers when the daemon wrote the index (which the portal projects). */
+function noteInventory(inventoryChanged: boolean): void {
+  if (!inventoryChanged) return;
+  // Subscribers must queue their own reads/repairs, not inherit this lease.
   mutationContext.exit(() => notifyDesktopInventoryChanged(['collections']));
 }
 
@@ -120,9 +260,12 @@ export interface CollectionSaveGuard {
   assertCurrent?: () => Promise<void>;
   /** Check the complete stored response before any persistence effects. */
   validatePrepared?: (collection: CollectionConfig) => void;
-  /** Runs once the config file is staged, before each rename (CAN-4170 PR 4d). */
+  /**
+   * Runs once the write is ready, just before it is sent to the daemon
+   * (CAN-4170 PR 4d); a rejection sends nothing.
+   */
   beforeRename?: () => Promise<void>;
-  /** Throws to stop before each hosted read and the index read (CAN-4170 PR 4d). */
+  /** Throws to stop before each hosted read and the write (CAN-4170 PR 4d). */
   checkpoint?: () => void;
   /** Aborts each hosted read, also before it is sent (CAN-4170 PR 4d). */
   signal?: AbortSignal;
@@ -139,534 +282,16 @@ export class CollectionMutationError extends Error {
 
 const SAFE_ID_RE = /^[a-f0-9-]+$/;
 
-function toIndexEntry(
-  collection: CollectionConfig,
-  includeCreatedAt = false,
-): CollectionIndexEntry {
-  // Only mutations persist this optional field. Existing index repairs and
-  // migrations triggered by reads are not installation-date backfills.
-  const createdAt = includeCreatedAt
-    ? normalizeInstalledAt(collection.createdAt)
-    : undefined;
-  return {
-    id: collection.id,
-    name: collection.name,
-    description: collection.description,
-    ...(createdAt ? { createdAt } : {}),
-    updatedAt: collection.updatedAt,
-    ...(collection.revision ? { revision: collection.revision } : {}),
-    skillCount: new Set(
-      collection.skills.map((ref) =>
-        JSON.stringify([ref.sourceId, ref.skillName]),
-      ),
-    ).size,
-    pluginCount: new Set(
-      collection.plugins.map((ref) =>
-        JSON.stringify([ref.marketplaceId, ref.pluginName.toLowerCase()]),
-      ),
-    ).size,
-    mcpServerCount: new Set(
-      collection.mcpServers.map((ref) =>
-        JSON.stringify([ref.serverId, ref.configId]),
-      ),
-    ).size,
-    hasExistingShare: Boolean(collection.remote),
-    ...(collection.remote ? { remote: collection.remote } : {}),
-    ...(collection.sharedSource !== undefined ? { hasSharedSource: true } : {}),
-    ...(parseCollectionIndexSharedSource(collection.sharedSource)
-      ? {
-          sharedSource: parseCollectionIndexSharedSource(
-            collection.sharedSource,
-          ),
-        }
-      : {}),
-  };
+function unexpectedAnswer(): Error {
+  return new Error('Unexpected store answer.');
 }
 
 /**
- * A row re-projected from its config by a read keeps the date the index
- * already stores for it (CAN-5239); it never gains one from the config.
+ * A per-row read that failed because the store is unreachable is an outage,
+ * not a missing or unauthorized row: the listing fails instead.
  */
-function withStoredCreatedAt(
-  row: CollectionIndexEntry,
-  stored: CollectionIndexEntry,
-): CollectionIndexEntry {
-  return stored.createdAt === undefined
-    ? row
-    : { ...row, createdAt: stored.createdAt };
-}
-
-// Stored files are unvalidated. The web rejects the whole Collections list for
-// one row that fails isCollectionRow
-// (apps/web/src/lib/desktop-inventory/inventory-result-parsers.ts:412-428, its
-// only row check; an invalid sharedSource is dropped, not rejected). The web
-// app can't be imported here, so this mirrors every clause of it.
-function isValidRevision(revision: unknown): boolean {
-  return (
-    revision === undefined ||
-    (typeof revision === 'string' &&
-      revision.trim().length > 0 &&
-      revision.length <= 256)
-  );
-}
-
-function isListableRow(row: CollectionIndexEntry): boolean {
-  const fields: Record<string, unknown> = { ...row };
-  return (
-    ['id', 'name', 'description', 'updatedAt'].every(
-      (key) => typeof fields[key] === 'string',
-    ) &&
-    ['skillCount', 'pluginCount', 'mcpServerCount'].every(
-      (key) => typeof fields[key] === 'number',
-    ) &&
-    isValidRevision(fields.revision)
-  );
-}
-
-function fromLegacyBundle(bundle: BundleConfig): CollectionConfig {
-  const fields: Record<string, unknown> = { ...bundle };
-  return {
-    id: bundle.id,
-    name: bundle.name,
-    description:
-      typeof fields.description === 'string' ? fields.description : '',
-    skills: Array.isArray(bundle.skills) ? bundle.skills : [],
-    plugins: Array.isArray(bundle.plugins) ? bundle.plugins : [],
-    mcpServers: Array.isArray(bundle.mcpServers) ? bundle.mcpServers : [],
-    createdAt: bundle.createdAt,
-    updatedAt: bundle.updatedAt,
-  };
-}
-
-type CollectionIndexRead =
-  | { status: 'ok'; index: CollectionIndexFile }
-  | { status: 'missing' }
-  | { status: 'damaged' | 'newer'; raw: string };
-
-/** Absence, damage and a newer version stay distinct; a read error throws. */
-async function readCollectionIndexFile(): Promise<CollectionIndexRead> {
-  let raw: string;
-  try {
-    raw = await readFile(getCollectionsIndexFilePath(), 'utf8');
-  } catch (error) {
-    if (isErrnoException(error) && error.code === 'ENOENT') {
-      return { status: 'missing' };
-    }
-    throw new Error(
-      `Unreadable collections/index.json: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
-  }
-  let parsed: CollectionIndexFile;
-  try {
-    parsed = JSON.parse(raw) as CollectionIndexFile;
-  } catch {
-    return { status: 'damaged', raw };
-  }
-  if (
-    typeof parsed === 'object' &&
-    parsed !== null &&
-    typeof parsed.version === 'number' &&
-    parsed.version > 2
-  ) {
-    return { status: 'newer', raw };
-  }
-  if (
-    typeof parsed !== 'object' ||
-    parsed === null ||
-    parsed.version !== 2 ||
-    !Array.isArray(parsed.collections)
-  ) {
-    return { status: 'damaged', raw };
-  }
-  return {
-    status: 'ok',
-    index: {
-      ...parsed,
-      collections: parsed.collections.map((entry) => {
-        const { sharedSource: raw, remote: rawRemote, ...rest } = entry;
-        const sharedSource = parseCollectionIndexSharedSource(raw);
-        const remote = parseShareRemoteMetadata(rawRemote);
-        return {
-          ...rest,
-          ...(remote ? { remote } : {}),
-          ...(raw !== undefined || entry.hasSharedSource
-            ? { hasSharedSource: true }
-            : {}),
-          ...(sharedSource ? { sharedSource } : {}),
-        };
-      }),
-    },
-  };
-}
-
-async function readLegacyBundleIndexFile(): Promise<BundlesIndexFile | null> {
-  try {
-    const raw = await readFile(getBundlesIndexFilePath(), 'utf8');
-    const parsed = JSON.parse(raw) as BundlesIndexFile;
-    if (parsed.version !== 1 || !Array.isArray(parsed.bundles)) {
-      return { version: 1, bundles: [] };
-    }
-    return parsed;
-  } catch (error) {
-    // An I/O failure must not publish an index that ends the conversion.
-    if (isErrnoException(error)) {
-      if (error.code === 'ENOENT') return null;
-      throw error;
-    }
-    return { version: 1, bundles: [] };
-  }
-}
-
-async function readLegacyBundleConfig(
-  id: string,
-): Promise<CollectionConfig | null> {
-  try {
-    if (!SAFE_ID_RE.test(id)) throw new Error(`Invalid bundle id ${id}`);
-    const raw = await readFile(getBundleConfigFilePath(id), 'utf8');
-    const parsed = JSON.parse(raw) as BundleConfigFile;
-    if (parsed.version !== 1 || parsed.bundle?.id !== id) {
-      throw new Error(`Invalid bundle config for ${id}`);
-    }
-    const collection = fromLegacyBundle(parsed.bundle);
-    if (!isListableRow(toIndexEntry(collection))) {
-      throw new Error(`Bundle config for ${id} has no listable row`);
-    }
-    return collection;
-  } catch (error) {
-    // An I/O failure retries the conversion on the next read; content that
-    // cannot convert is skipped for good, and the file stays on disk.
-    if (isErrnoException(error) && error.code !== 'ENOENT') throw error;
-    process.emitWarning(
-      `Skipping malformed legacy bundle config ${id}: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
-    return null;
-  }
-}
-
-async function writeCollectionIndexFile(
-  collections: CollectionIndexEntry[],
-  complete = true,
-  /** Runs once the file is staged, before the rename (CAN-4170 PR 4d). */
-  beforeRename?: () => Promise<void>,
-): Promise<void> {
-  const filePath = getCollectionsIndexFilePath();
-  await mkdir(dirname(filePath), { recursive: true });
-  const payload: CollectionIndexFile = {
-    version: 2,
-    ...(complete
-      ? {
-          entrySchema: 2 as const,
-          memberCountsSchema: 1 as const,
-          authorLinkSchema: 1 as const,
-        }
-      : {}),
-    collections,
-  };
-  await assertMutationContext();
-  await writeFileAtomically(filePath, JSON.stringify(payload, null, 2), {
-    durable: true,
-    ...(beforeRename ? { beforeInstall: beforeRename } : {}),
-  });
-  // The index is what the portal (and the cloud inventory sync) projects.
-  notifyCollectionInventoryChanged();
-}
-
-async function writeCollectionConfigFile(
-  collection: CollectionConfig,
-  assertCurrent?: () => Promise<void>,
-  onWriteStarted?: () => void,
-  beforeRename?: () => Promise<void>,
-): Promise<CollectionConfigFile> {
-  const filePath = getCollectionConfigFilePath(collection.id);
-  await mkdir(dirname(filePath), { recursive: true });
-  const payload: CollectionConfigFile = { version: 2, collection };
-  await assertCurrent?.();
-  await assertMutationContext();
-  onWriteStarted?.();
-  await writeFileAtomically(filePath, JSON.stringify(payload, null, 2), {
-    durable: true,
-    ...(beforeRename ? { beforeInstall: beforeRename } : {}),
-  });
-  return payload;
-}
-
-async function migrateLegacyBundles(): Promise<CollectionIndexFile> {
-  const legacyIndex = await readLegacyBundleIndexFile();
-  if (!legacyIndex) {
-    return { version: 2, collections: [] };
-  }
-
-  const collections: CollectionConfig[] = [];
-  for (const entry of legacyIndex.bundles) {
-    const collection = await readLegacyBundleConfig(entry.id);
-    if (collection) {
-      collections.push(collection);
-      await writeCollectionConfigFile(collection);
-    }
-  }
-
-  const indexFile: CollectionIndexFile = {
-    version: 2,
-    collections: collections.map((collection) => toIndexEntry(collection)),
-  };
-  await writeCollectionIndexFile(indexFile.collections);
-  return indexFile;
-}
-
-/**
- * Re-project every entry from its config once, for indexes written before
- * entries carried `sharedSource`, canonical member counts or `remote`. An unreadable config keeps its entry, and a
- * failed write only defers the repair to the next read.
- */
-async function repairIndexEntrySchema(
-  currentIndex: CollectionIndexFile,
-): Promise<CollectionIndexFile> {
-  let complete = true;
-  const collections = await Promise.all(
-    currentIndex.collections.map(async (entry) => {
-      try {
-        const file = await readCollectionConfigUnfiltered(entry.id, false);
-        if (file)
-          return withStoredCreatedAt(toIndexEntry(file.collection), entry);
-      } catch {
-        // Keep the stored entry; the config stays readable through its own path.
-      }
-      complete = false;
-      return {
-        ...entry,
-        provenanceUnknown: true,
-        hasExistingShare:
-          typeof entry.hasExistingShare === 'boolean'
-            ? entry.hasExistingShare
-            : false,
-      };
-    }),
-  );
-  try {
-    if (complete) await writeCollectionIndexFile(collections);
-  } catch (error) {
-    process.emitWarning(
-      `Could not save the repaired collections/index.json: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
-  }
-  return {
-    version: 2,
-    ...(complete
-      ? {
-          entrySchema: 2 as const,
-          memberCountsSchema: 1 as const,
-          authorLinkSchema: 1 as const,
-        }
-      : {}),
-    collections,
-  };
-}
-
-/** True once every entry was projected by the current {@link toIndexEntry}. */
-function indexSchemaComplete(index: CollectionIndexFile): boolean {
-  return (
-    index.entrySchema === 2 &&
-    index.memberCountsSchema === 1 &&
-    index.authorLinkSchema === 1
-  );
-}
-
-const COLLECTION_CONFIG_FILE_RE = /^collection-([a-f0-9-]+)\.json$/;
-
-/**
- * Bring the index in line with the configs, the authoritative records: drop rows
- * whose config is gone, re-project rows an interrupted edit left stale and list
- * configs an interrupted save never indexed. Unreadable configs keep their row
- * and stay on disk unlisted otherwise.
- */
-async function reconcileIndexWithConfigs(
-  index: CollectionIndexFile,
-  mustWrite: boolean,
-): Promise<CollectionIndexFile> {
-  let fileNames: string[] = [];
-  try {
-    fileNames = await readdir(getCollectionsDir());
-  } catch (error) {
-    if (!isErrnoException(error) || error.code !== 'ENOENT') throw error;
-  }
-  const unindexed = new Set(
-    fileNames.flatMap((name) => {
-      const id = COLLECTION_CONFIG_FILE_RE.exec(name)?.[1];
-      return id ? [id] : [];
-    }),
-  );
-  // A config whose content cannot be read or projected, whose stored id is not
-  // its file name's, or whose stored revision or row fails the web's row check
-  // is unreadable. An I/O error instead leaves reconcile to retry next read.
-  let retry = false;
-  const project = async (
-    id: string,
-  ): Promise<{ createdAt: string; row: CollectionIndexEntry } | null> => {
-    try {
-      const file = await readCollectionConfigUnfiltered(id, false);
-      if (file?.collection.id !== id) return null;
-      // The row drops a falsy revision, so check the stored one too.
-      if (!isValidRevision(file.collection.revision)) return null;
-      // CAN-5239: a rebuilt row stays undated; a backfill is a follow-up.
-      const row = toIndexEntry(file.collection);
-      return isListableRow(row)
-        ? { createdAt: String(file.collection.createdAt), row }
-        : null;
-    } catch (error) {
-      if (isErrnoException(error)) retry = true;
-      return null;
-    }
-  };
-  // Read every config at once to keep the store lock held briefly.
-  const projections = new Map(
-    await Promise.all(
-      [...unindexed].map(async (id) => [id, await project(id)] as const),
-    ),
-  );
-  // Listing reads fail until a reconcile reads every config, so callers such
-  // as inventory sync keep their last good list.
-  if (mustWrite || !retry) rebuildIncomplete = retry;
-  let changed = mustWrite;
-  const collections: CollectionIndexEntry[] = [];
-  for (const entry of index.collections) {
-    if (!unindexed.delete(entry.id)) {
-      changed = true;
-      continue;
-    }
-    const projected = projections.get(entry.id);
-    if (projected && projected.row.revision !== entry.revision) {
-      collections.push(withStoredCreatedAt(projected.row, entry));
-      changed = true;
-    } else {
-      collections.push(entry);
-    }
-  }
-  const adopted: Array<{ createdAt: string; row: CollectionIndexEntry }> = [];
-  for (const id of unindexed) {
-    const projected = projections.get(id);
-    if (projected) adopted.push(projected);
-  }
-  adopted.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  collections.push(...adopted.map(({ row }) => row));
-  if (!changed && adopted.length === 0) {
-    indexReconciled = !retry;
-    return index;
-  }
-  const complete = mustWrite || indexSchemaComplete(index);
-  try {
-    await writeCollectionIndexFile(collections, complete);
-    indexReconciled = !retry;
-  } catch (error) {
-    // A set-aside index must be replaced before it is reported as recovered;
-    // otherwise the next read retries the reconcile.
-    if (mustWrite) throw error;
-    process.emitWarning(
-      `Could not save the reconciled collections/index.json: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
-  }
-  // A rebuild that could not read every config is written, so the damaged
-  // index is copied aside once, but it is not reported as recovered.
-  if (mustWrite && retry) {
-    throw new Error(
-      'Some Collection configs could not be read; the next read finishes rebuilding collections/index.json.',
-    );
-  }
-  return {
-    version: 2,
-    ...(complete
-      ? {
-          entrySchema: 2 as const,
-          memberCountsSchema: 1 as const,
-          authorLinkSchema: 1 as const,
-        }
-      : {}),
-    collections,
-  };
-}
-
-/** Keep a damaged or newer index as evidence; nothing is written if the copy fails. */
-async function setIndexAside(status: 'damaged' | 'newer'): Promise<void> {
-  const path = getCollectionsIndexFilePath();
-  await assertMutationContext();
-  await copyFile(
-    path,
-    `${path}.${status}-${Date.now()}`,
-    constants.COPYFILE_EXCL,
-  );
-}
-
-// Lazily, once per process: set once a reconcile's result is on disk.
-let indexReconciled = false;
-// Set while a rebuilt index still lacks configs an I/O error left unread.
-let rebuildIncomplete = false;
-
-/** The index for listing; saves still use the partial index while a rebuild is incomplete. */
-async function readListedCollectionIndex(): Promise<CollectionIndexFile> {
-  const index = await withCollectionStoreLock(readCollectionIndexUnfiltered);
-  if (rebuildIncomplete) {
-    throw new Error(
-      'Some Collection configs could not be read; collections/index.json is still being rebuilt.',
-    );
-  }
-  // CAN-5239: an invalid stored date is unknown; the row itself is kept.
-  return {
-    ...index,
-    collections: index.collections.map((entry) => {
-      if (entry.createdAt === undefined) return entry;
-      const createdAt = normalizeInstalledAt(entry.createdAt);
-      if (createdAt === entry.createdAt) return entry;
-      const next: CollectionIndexEntry = { ...entry };
-      delete next.createdAt;
-      return createdAt ? { ...next, createdAt } : next;
-    }),
-  };
-}
-
-async function readCollectionIndexUnfiltered(): Promise<CollectionIndexFile> {
-  const read = await readCollectionIndexFile();
-  if (read.status === 'damaged' || read.status === 'newer') {
-    await setIndexAside(read.status);
-    return reconcileIndexWithConfigs({ version: 2, collections: [] }, true);
-  }
-  const index =
-    read.status === 'ok'
-      ? await readStoredCollectionIndex(read.index)
-      : await migrateLegacyBundles();
-  if (indexReconciled) return index;
-  return reconcileIndexWithConfigs(index, false);
-}
-
-async function readStoredCollectionIndex(
-  currentIndex: CollectionIndexFile,
-): Promise<CollectionIndexFile> {
-  if (!indexSchemaComplete(currentIndex)) {
-    return repairIndexEntrySchema(currentIndex);
-  }
-  const hasLegacyEntries = currentIndex.collections.some(
-    (entry) => typeof entry.hasExistingShare !== 'boolean',
-  );
-  if (!hasLegacyEntries) return currentIndex;
-
-  const collections = await Promise.all(
-    currentIndex.collections.map(async (entry) => {
-      if (typeof entry.hasExistingShare === 'boolean') return entry;
-      const file = await readCollectionConfigUnfiltered(entry.id, false);
-      return {
-        ...entry,
-        hasExistingShare: Boolean(file?.collection.remote),
-      };
-    }),
-  );
-  await writeCollectionIndexFile(collections);
-  return { ...currentIndex, collections };
+function throwOutage(error: unknown): void {
+  if (error instanceof CanopyOperationError) throw error;
 }
 
 async function readCollectionConfigUnfiltered(
@@ -676,38 +301,49 @@ async function readCollectionConfigUnfiltered(
   if (!id || !SAFE_ID_RE.test(id)) {
     throw new Error(`Invalid Collection id: ${id}`);
   }
-
-  try {
-    const raw = await readFile(getCollectionConfigFilePath(id), 'utf8');
-    const parsed = JSON.parse(raw) as CollectionConfigFile;
-    if (parsed.version !== 2 || !parsed.collection) {
-      throw new Error(`Invalid Collection config for ${id}`);
-    }
-    const remote = parseShareRemoteMetadata(parsed.collection.remote);
-    return {
-      version: 2,
-      collection: {
-        ...parsed.collection,
-        revision:
-          parsed.collection.revision ??
-          createHash('sha256').update(raw).digest('hex'),
-        mcpServers: Array.isArray(parsed.collection.mcpServers)
-          ? parsed.collection.mcpServers
-          : [],
-        ...(remote ? { remote } : {}),
-      },
-    };
-  } catch (error) {
-    if (isErrnoException(error) && error.code === 'ENOENT') {
-      if (!recoverLegacy) return null;
-      await readCollectionIndexUnfiltered();
-      return readCollectionConfigUnfiltered(id, false);
-    }
-    throw error;
+  const result = await store(OP_GET, false, (session) =>
+    session.query(OP_GET, {
+      id,
+      read: recoverLegacy ? 'config' : 'configNoRecovery',
+    }),
+  );
+  if (result.status === 'bytesState') throw unexpectedAnswer();
+  noteInventory(result.inventoryChanged);
+  switch (result.status) {
+    case 'found':
+      return {
+        version: 2,
+        collection: result.collection,
+      };
+    case 'missing':
+      return null;
+    case 'failed':
+      if (result.errno !== null)
+        // An I/O error, with its code for `isErrnoException` callers.
+        throw Object.assign(new Error(result.message), { code: result.errno });
+      if (result.errorName === 'SyntaxError')
+        throw new SyntaxError(result.message);
+      if (result.errorName === 'TypeError') throw new TypeError(result.message);
+      throw new Error(result.message);
   }
 }
 
-/** Atomic config reads stay parallel; only missing-file legacy recovery can write. */
+async function readCollectionIndexUnfiltered(
+  view: 'listed' | 'all',
+): Promise<CollectionIndexFile> {
+  const result = await store(OP_INDEX, false, (session) =>
+    session.query(OP_INDEX, { view }),
+  );
+  noteInventory(result.inventoryChanged);
+  return result.index;
+}
+
+/** The index for listing; refused while the daemon's rebuild is incomplete. */
+async function readListedCollectionIndex(): Promise<CollectionIndexFile> {
+  return withCollectionStoreLock(() => readCollectionIndexUnfiltered('listed'));
+}
+
+/** Config reads stay parallel; only missing-file legacy recovery queues. */
 async function readCollectionConfigWithRecovery(
   id: string,
 ): Promise<CollectionConfigFile | null> {
@@ -841,7 +477,7 @@ function collectionSubscriptionSourceKind(
 
 function unregisterCollectionInstall(
   id: string,
-  source: CollectionSharedSource | undefined,
+  source: CollectionSharedSource | null | undefined,
 ): void {
   if (!source) return;
   recordSharedItemUninstall({
@@ -859,14 +495,20 @@ function unregisterCollectionInstall(
 export async function listCollectionSharedSourcesForBackfill(): Promise<
   Array<{ id: string; sharedSource: CollectionSharedSource }>
 > {
-  const index = await withCollectionStoreLock(readCollectionIndexUnfiltered);
+  const index = await withCollectionStoreLock(() =>
+    readCollectionIndexUnfiltered('all'),
+  );
   const installs: Array<{ id: string; sharedSource: CollectionSharedSource }> =
     [];
   for (const entry of index.collections) {
     // One unreadable Collection must not hide the others.
     const sharedSource = await readCollectionConfigWithRecovery(entry.id).then(
       (file) => file?.collection.sharedSource,
-      () => undefined,
+      (error: unknown) => {
+        // A store outage fails the backfill, which then runs again.
+        throwOutage(error);
+        return undefined;
+      },
     );
     if (sharedSource) installs.push({ id: entry.id, sharedSource });
   }
@@ -960,7 +602,8 @@ export async function readCollectionIndex(): Promise<CollectionIndexFile> {
     index.collections.map(async (entry): Promise<boolean> => {
       try {
         return (await readLocalCollectionSnapshot(entry.id)) !== null;
-      } catch {
+      } catch (error) {
+        throwOutage(error);
         return false;
       }
     }),
@@ -972,6 +615,15 @@ export async function readCollectionIndex(): Promise<CollectionIndexFile> {
   };
 }
 
+function isUnreadableConfig(error: unknown): boolean {
+  return (
+    error instanceof SyntaxError ||
+    (error instanceof Error && 'code' in error && error.code === 'ENOENT') ||
+    (error instanceof Error &&
+      error.message.startsWith('Invalid Collection config'))
+  );
+}
+
 /** Read one Collection through the context-independent Personal sync view. */
 export async function readPersonalCollectionConfig(
   id: string,
@@ -980,13 +632,7 @@ export async function readPersonalCollectionConfig(
   try {
     file = await readCollectionConfigWithRecovery(id);
   } catch (error) {
-    if (
-      error instanceof SyntaxError ||
-      (isErrnoException(error) && error.code === 'ENOENT') ||
-      (error instanceof Error &&
-        error.message.startsWith('Invalid Collection config'))
-    )
-      return null;
+    if (isUnreadableConfig(error)) return null;
     throw error;
   }
   if (!file) return null;
@@ -1028,7 +674,8 @@ export async function readCollectionIndexForContext(
     index.collections.map(async (entry): Promise<boolean> => {
       try {
         return (await readLocalCollectionSnapshot(entry.id, context)) !== null;
-      } catch {
+      } catch (error) {
+        throwOutage(error);
         return false;
       }
     }),
@@ -1081,7 +728,8 @@ async function saveCollectionConfigUnlocked(
   const sharedSource = input.sharedSource ?? existing?.collection.sharedSource;
   // CAN-5239: set once, on the copy's first save. A re-save keeps a stored
   // valid date; an unknown one (missing, null, not a date) stays absent, so no
-  // value the core contract rejects is written. A caller's date never wins.
+  // value the core contract rejects is written. A caller's date never wins;
+  // the daemon applies the same rule to what it stores.
   const storedCreatedAt = existing?.collection.createdAt;
   const createdAt = existing
     ? typeof storedCreatedAt === 'string' &&
@@ -1178,62 +826,35 @@ async function saveCollectionConfigUnlocked(
       await assertResourceAccountSnapshot(accountSnapshot);
   }
 
-  mutationGuard?.checkpoint?.();
-  const index = await readCollectionIndexUnfiltered();
-  await mutationGuard?.assertCurrent?.();
-  await assertMutationContext();
-  // Preserve stable index order, including multiple copies of the same source.
-  const nextEntries = index.collections.map((entry) =>
-    entry.id === id ? toIndexEntry(collection, true) : entry,
+  // The daemon writes only while the stored config is still the one every
+  // decision above was made on, and restores both files if a write fails.
+  const expectedRevision = existing?.collection.revision;
+  const result = await store(
+    OP_SAVE,
+    true,
+    (session) =>
+      session.instruction(OP_SAVE, {
+        kind: 'write',
+        collection: { ...collection },
+        expected:
+          expectedRevision === undefined
+            ? { kind: 'absent' }
+            : { kind: 'revision', revision: expectedRevision },
+      }),
+    // The guard's last checks, once the daemon session is ready. Not again
+    // after the write: an update's guard rereads this Collection and would
+    // reject its own new revision. A cancellation after this is not sent to
+    // the daemon; the caller gets the daemon's answer.
+    async () => {
+      mutationGuard?.checkpoint?.();
+      mutationGuard?.signal?.throwIfAborted();
+      await mutationGuard?.assertCurrent?.();
+      await assertMutationContext();
+      await mutationGuard?.beforeRename?.();
+    },
   );
-  if (!nextEntries.some((entry) => entry.id === id))
-    nextEntries.push(toIndexEntry(collection, true));
-  let writeStarted = false;
-  try {
-    // The guard's last check runs just before the config write. Not again
-    // after it: an update's guard rereads this Collection and would reject
-    // its own new revision.
-    await writeCollectionConfigFile(
-      collection,
-      mutationGuard?.assertCurrent,
-      () => {
-        writeStarted = true;
-      },
-      mutationGuard?.beforeRename,
-    );
-    await writeCollectionIndexFile(
-      nextEntries,
-      indexSchemaComplete(index) || index.collections.length === 0,
-      mutationGuard?.beforeRename,
-    );
-  } catch (error) {
-    // A durable write can reject after rename (directory sync). Restore both
-    // files under the writer lock even when the failure came from config save.
-    // A guard rejection before IO must not cause a compensating write.
-    if (writeStarted) {
-      if (existing) {
-        await writeFileAtomically(
-          getCollectionConfigFilePath(id),
-          JSON.stringify(existing, null, 2),
-          { durable: true },
-        );
-      } else {
-        try {
-          await unlink(getCollectionConfigFilePath(id));
-        } catch (cleanupError) {
-          if (!isErrnoException(cleanupError) || cleanupError.code !== 'ENOENT')
-            throw cleanupError;
-        }
-      }
-      await writeFileAtomically(
-        getCollectionsIndexFilePath(),
-        JSON.stringify(index, null, 2),
-        { durable: true },
-      );
-      notifyCollectionInventoryChanged();
-    }
-    throw error;
-  }
+  if (result.kind !== 'write') throw unexpectedAnswer();
+  noteInventory(result.inventoryChanged);
 
   // Only an install or update names its source; a local edit carries it over.
   if (input.sharedSource) {
@@ -1246,188 +867,44 @@ async function saveCollectionConfigUnlocked(
     });
   }
 
-  return collection;
-}
-
-/** Persist the author-side cloud link beside a local Collection. */
-async function writeCollectionRemoteMetadataUnlocked(
-  id: string,
-  remote: ShareRemoteMetadata,
-): Promise<boolean> {
-  const file = await readCollectionConfigUnfiltered(id);
-  if (!file) return false;
-  const collection = {
-    ...file.collection,
-    remote: { ...remote },
-    revision: randomUUID(),
-  };
-  const index = await readCollectionIndexUnfiltered();
-  let writeStarted = false;
-  try {
-    await writeCollectionConfigFile(collection, undefined, () => {
-      writeStarted = true;
-    });
-    await writeCollectionIndexFile(
-      index.collections.map((entry) =>
-        entry.id === id ? toIndexEntry(collection, true) : entry,
-      ),
-      indexSchemaComplete(index),
-    );
-  } catch (error) {
-    if (writeStarted) {
-      await writeFileAtomically(
-        getCollectionConfigFilePath(id),
-        JSON.stringify(file, null, 2),
-        { durable: true },
-      );
-      await writeFileAtomically(
-        getCollectionsIndexFilePath(),
-        JSON.stringify(index, null, 2),
-        { durable: true },
-      );
-      notifyCollectionInventoryChanged();
-    }
-    throw error;
-  }
-  return true;
-}
-
-/** Clear every local Collection linked to the deleted cloud share. */
-async function clearCollectionRemoteMetadataByRemoteIdUnlocked(
-  remoteId: string,
-): Promise<number> {
-  const index = await readCollectionIndexUnfiltered();
-  const nextEntries = [...index.collections];
-  const changedCollections: CollectionConfig[] = [];
-  let count = 0;
-  try {
-    for (
-      let entryIndex = 0;
-      entryIndex < index.collections.length;
-      entryIndex += 1
-    ) {
-      const entry = index.collections[entryIndex];
-      if (!entry) continue;
-      // The cloud share is already gone; one unreadable config must not keep
-      // the others linked to it.
-      const file = await readCollectionConfigUnfiltered(entry.id).catch(
-        () => null,
-      );
-      if (file?.collection.remote?.remoteId !== remoteId) continue;
-      const collection = { ...file.collection };
-      delete collection.remote;
-      collection.revision = randomUUID();
-      await writeCollectionConfigFile(collection, undefined, () => {
-        changedCollections.push(file.collection);
-      });
-      nextEntries[entryIndex] = toIndexEntry(collection, true);
-      count += 1;
-    }
-    if (count > 0)
-      await writeCollectionIndexFile(nextEntries, indexSchemaComplete(index));
-  } catch (error) {
-    for (const collection of changedCollections) {
-      await writeFileAtomically(
-        getCollectionConfigFilePath(collection.id),
-        JSON.stringify({ version: 2, collection }, null, 2),
-        { durable: true },
-      );
-    }
-    if (changedCollections.length > 0) {
-      await writeFileAtomically(
-        getCollectionsIndexFilePath(),
-        JSON.stringify(index, null, 2),
-        { durable: true },
-      );
-      notifyCollectionInventoryChanged();
-    }
-    throw error;
-  }
-  return count;
+  return result.collection;
 }
 
 async function deleteCollectionConfigUnlocked(
   id: string,
   context?: WorkspaceContext,
   validateCurrent?: () => Promise<void>,
+  expectedRevision?: string,
 ): Promise<void> {
   if (!id || !SAFE_ID_RE.test(id)) {
     throw new Error(`Invalid Collection id: ${id}`);
   }
-
   if (resourceContextEnabled()) await readLocalCollectionSnapshot(id, context);
-  // Read before the file goes: it is the only record of the install source.
-  // An unreadable file never blocks the delete.
-  const sharedSource = await readCollectionConfigUnfiltered(id, false).then(
-    (file) => file?.collection.sharedSource,
-    () => undefined,
-  );
-
-  // An unreadable index refuses the delete before the config goes.
-  const index = await readCollectionIndexUnfiltered();
   if (resourceContextEnabled() && context !== undefined)
     await readLocalCollectionSnapshot(id, context);
-  await assertMutationContext();
-  await validateCurrent?.();
-  try {
-    await unlink(getCollectionConfigFilePath(id));
-  } catch (error) {
-    if (!isErrnoException(error) || error.code !== 'ENOENT') throw error;
-  }
-
-  await writeCollectionIndexFile(
-    index.collections.filter((entry) => entry.id !== id),
-    indexSchemaComplete(index),
+  // The daemon reads the install source before the file goes (an unreadable
+  // file never blocks the delete) and refuses when the index is unreadable.
+  const result = await store(
+    OP_DELETE,
+    true,
+    (session) =>
+      session.instruction(OP_DELETE, {
+        kind: 'delete',
+        id,
+        expected:
+          expectedRevision === undefined
+            ? { kind: 'any' }
+            : { kind: 'revision', revision: expectedRevision },
+      }),
+    // The last checks, once the daemon session is ready.
+    async () => {
+      await assertMutationContext();
+      await validateCurrent?.();
+    },
   );
-  unregisterCollectionInstall(id, sharedSource);
-}
-
-/** Only a main-owned aborted install may remove its exact local write. No cloud grant is needed. */
-async function rollbackNewCollectionInstallUnlocked(
-  expected: CollectionConfig,
-  initial?: CollectionConfig,
-): Promise<void> {
-  const assertOwnWrite = async (): Promise<void> => {
-    const file = await readCollectionConfigUnfiltered(expected.id);
-    if (
-      file &&
-      JSON.stringify(file.collection) !== JSON.stringify(expected) &&
-      (!initial ||
-        initial.id !== expected.id ||
-        JSON.stringify(file.collection) !== JSON.stringify(initial))
-    ) {
-      throw new Error(
-        'Collection changed during installation; cleanup was not applied.',
-      );
-    }
-  };
-  await assertOwnWrite();
-  const { createResourceInstallReceiptsStore } =
-    await import('../lib/resource-install-receipts');
-  const binding = await createResourceInstallReceiptsStore(
-    'collection-install-rollback',
-  ).findLocal('collections', expected.id);
-  if (binding) {
-    await createResourceInstallReceiptsStore(binding.accountId).rollbackInstall(
-      { ...binding.receipt, localResourceIds: [expected.id] },
-      undefined,
-    );
-  }
-  // The collection is already indexed, so an edit can land during the awaits
-  // above. Check again right before removing the file; a foreground read
-  // restores the receipt alias of a collection that is kept.
-  await assertOwnWrite();
-  try {
-    await unlink(getCollectionConfigFilePath(expected.id));
-  } catch (error) {
-    if (!isErrnoException(error) || error.code !== 'ENOENT') throw error;
-  }
-  const index = await readCollectionIndexUnfiltered();
-  await writeCollectionIndexFile(
-    index.collections.filter((entry) => entry.id !== expected.id),
-    indexSchemaComplete(index),
-  );
-  unregisterCollectionInstall(expected.id, expected.sharedSource);
+  if (result.kind !== 'delete') throw unexpectedAnswer();
+  noteInventory(result.inventoryChanged);
+  unregisterCollectionInstall(id, result.sharedSource);
 }
 
 export function saveCollectionConfig(
@@ -1453,21 +930,46 @@ export function saveCollectionConfigForContext(
   );
 }
 
+/** Persist the author-side cloud link beside a local Collection. */
 export function writeCollectionRemoteMetadata(
   id: string,
   remote: ShareRemoteMetadata,
 ): Promise<boolean> {
-  return withCollectionStoreLock(() =>
-    writeCollectionRemoteMetadataUnlocked(id, remote),
-  );
+  return withCollectionStoreLock(async () => {
+    const result = await store(
+      OP_SAVE,
+      true,
+      (session) =>
+        session.instruction(OP_SAVE, {
+          kind: 'remoteSet',
+          id,
+          remote: { ...remote },
+        }),
+      // The context again once the daemon session is ready.
+      assertMutationContext,
+    );
+    if (result.kind !== 'remoteSet') throw unexpectedAnswer();
+    noteInventory(result.inventoryChanged);
+    return result.found;
+  });
 }
 
+/** Clear every local Collection linked to the deleted cloud share. */
 export function clearCollectionRemoteMetadataByRemoteId(
   remoteId: string,
 ): Promise<number> {
-  return withCollectionStoreLock(() =>
-    clearCollectionRemoteMetadataByRemoteIdUnlocked(remoteId),
-  );
+  return withCollectionStoreLock(async () => {
+    const result = await store(
+      OP_SAVE,
+      true,
+      (session) =>
+        session.instruction(OP_SAVE, { kind: 'remoteClear', remoteId }),
+      assertMutationContext,
+    );
+    if (result.kind !== 'remoteClear') throw unexpectedAnswer();
+    noteInventory(result.inventoryChanged);
+    return result.count;
+  });
 }
 
 export function deleteCollectionConfig(
@@ -1475,23 +977,15 @@ export function deleteCollectionConfig(
   guard?: Pick<CollectionSaveGuard, 'expectedRevision'>,
   validateCurrent?: () => Promise<void>,
 ): Promise<void> {
-  if (guard)
-    return withCollectionStoreLock(async () => {
-      const existing = await readCollectionConfigUnfiltered(id);
-      if (!existing)
-        throw new CollectionMutationError('not_found', 'Collection not found.');
-      if (
-        !guard.expectedRevision ||
-        existing.collection.revision !== guard.expectedRevision
-      )
-        throw new CollectionMutationError(
-          'conflict',
-          'Collection changed. Reload it before deleting.',
-        );
-      return deleteCollectionConfigUnlocked(id, undefined, validateCurrent);
-    });
+  // A guarded delete is checked under the daemon's queue: a missing row is
+  // not_found, another revision (or none expected) a conflict.
   return withCollectionStoreLock(() =>
-    deleteCollectionConfigUnlocked(id, undefined, validateCurrent),
+    deleteCollectionConfigUnlocked(
+      id,
+      undefined,
+      validateCurrent,
+      guard ? guard.expectedRevision || '-' : undefined,
+    ),
   );
 }
 
@@ -1514,55 +1008,6 @@ export type CollectionStoredBytesState =
   | { status: 'unreadable' };
 
 /**
- * Whether a stored config can be read, and the SHA-256 of its bytes when it
- * can't (CAN-4170 PR 3b-2a). `unreadable` when the bytes themselves can't be.
- */
-async function collectionStoredBytesState(
-  id: string,
-): Promise<CollectionStoredBytesState> {
-  if (!id || !SAFE_ID_RE.test(id)) {
-    throw new Error(`Invalid Collection id: ${id}`);
-  }
-  let raw: Buffer;
-  try {
-    raw = await readFile(getCollectionConfigFilePath(id));
-  } catch (error) {
-    return isErrnoException(error) && error.code === 'ENOENT'
-      ? { status: 'missing' }
-      : { status: 'unreadable' };
-  }
-  let revision: unknown;
-  try {
-    const file = await readCollectionConfigUnfiltered(id, false);
-    if (!file) return { status: 'missing' };
-    revision = file.collection.revision;
-  } catch (error) {
-    // Only a failure to parse or validate the bytes makes them corrupt; a
-    // read error, or anything else, never unlocks the hash delete.
-    if (isErrnoException(error))
-      return error.code === 'ENOENT'
-        ? { status: 'missing' }
-        : { status: 'unreadable' };
-    if (!isConfigParseFailure(error, id)) return { status: 'unreadable' };
-  }
-  // The host's readability test, so a config is never readable to one and
-  // corrupt to the other.
-  return CatalogCollectionRevisionSchema.safeParse(revision).success
-    ? { status: 'readable' }
-    : {
-        status: 'corrupt',
-        storedBytesHash: createHash('sha256').update(raw).digest('hex'),
-      };
-}
-
-/** What readCollectionConfigUnfiltered throws for bytes it can't parse or validate. */
-const isConfigParseFailure = (error: unknown, id: string): boolean =>
-  error instanceof SyntaxError ||
-  error instanceof TypeError ||
-  (error instanceof Error &&
-    error.message === `Invalid Collection config for ${id}`);
-
-/**
  * The local management read of a config's bytes. With resource context
  * enforcement on it answers `unreadable` before reading anything: the hash
  * delete is refused there, and a failed source authorization must not answer
@@ -1572,7 +1017,11 @@ export async function readCollectionStoredBytesState(
   id: string,
 ): Promise<CollectionStoredBytesState> {
   if (resourceContextEnabled()) return { status: 'unreadable' };
-  return collectionStoredBytesState(id);
+  const result = await store(OP_GET, false, (session) =>
+    session.query(OP_GET, { id, read: 'bytesState' }),
+  );
+  if (result.status !== 'bytesState') throw unexpectedAnswer();
+  return result.state;
 }
 
 /**
@@ -1590,22 +1039,93 @@ export function deleteCorruptCollectionConfig(
   return withCollectionStoreLock(async () => {
     // Before any read, so a refused caller learns nothing about the bytes.
     if (resourceContextEnabled()) return 'refused';
-    // Recovery first: a missing index can convert a legacy bundle onto this
-    // config, which the checks below must then see.
-    await readCollectionIndexUnfiltered();
-    const state = await collectionStoredBytesState(id);
-    if (state.status !== 'corrupt') return state.status;
-    if (state.storedBytesHash !== storedBytesHash) return 'changed';
-    await deleteCollectionConfigUnlocked(id);
-    return 'deleted';
+    const result = await store(OP_DELETE, true, (session) =>
+      session.instruction(OP_DELETE, { kind: 'corrupt', id, storedBytesHash }),
+    );
+    if (result.kind !== 'corrupt') throw unexpectedAnswer();
+    noteInventory(result.inventoryChanged);
+    if (result.outcome === 'deleted')
+      unregisterCollectionInstall(id, result.sharedSource);
+    return result.outcome;
   });
 }
 
+/**
+ * The install source a delete sent to the daemon unregisters once it deleted
+ * the Collection (CAN-9911 S-E1). Only bookkeeping: since the S-E2 cutover the
+ * daemon checks the resource context, and main checks nothing before the send.
+ */
+export async function readCollectionSharedSource(
+  id: string,
+): Promise<CollectionSharedSource | null> {
+  const file = await readCollectionConfigWithRecovery(id).catch(() => null);
+  return file?.collection.sharedSource ?? null;
+}
+
+/**
+ * After a delete the daemon was sent (CAN-9911 S-E1): subscribers re-read,
+ * and a deleted install's shared item subscription is dropped.
+ */
+export function noteCollectionEntryDeleteInDaemon(
+  id: string,
+  deletedSource: CollectionSharedSource | null | undefined,
+): void {
+  noteInventory(true);
+  unregisterCollectionInstall(id, deletedSource);
+}
+
+/** After an upsert the daemon was sent (CAN-9911 S-E2): subscribers re-read. */
+export function noteCollectionEntryWriteInDaemon(): void {
+  noteInventory(true);
+}
+
+/** Only a main-owned aborted install may remove its exact local write. No cloud grant is needed. */
 export function rollbackNewCollectionInstall(
   expected: CollectionConfig,
   initial?: CollectionConfig,
 ): Promise<void> {
-  return withCollectionStoreLock(() =>
-    rollbackNewCollectionInstallUnlocked(expected, initial),
-  );
+  return withCollectionStoreLock(async () => {
+    // Each write mints a new revision, so the stored revision names the
+    // write that made it (the stored key order can differ from `expected`).
+    const ownRevisions = [
+      expected.revision,
+      initial?.id === expected.id ? initial.revision : undefined,
+    ].filter((revision): revision is string => !!revision);
+    const changed = new Error(
+      'Collection changed during installation; cleanup was not applied.',
+    );
+    const file = await readCollectionConfigUnfiltered(expected.id);
+    if (
+      ownRevisions.length === 0 ||
+      (file && !ownRevisions.includes(file.collection.revision ?? ''))
+    )
+      throw changed;
+    const { createResourceInstallReceiptsStore } =
+      await import('../lib/resource-install-receipts');
+    const binding = await createResourceInstallReceiptsStore(
+      'collection-install-rollback',
+    ).findLocal('collections', expected.id);
+    if (binding) {
+      await createResourceInstallReceiptsStore(
+        binding.accountId,
+      ).rollbackInstall(
+        { ...binding.receipt, localResourceIds: [expected.id] },
+        undefined,
+      );
+    }
+    // The collection is already indexed, so an edit can land during the
+    // awaits above. The daemon removes the file only while it is still this
+    // install's own write; a foreground read restores the receipt alias of a
+    // collection that is kept.
+    const result = await store(OP_DELETE, true, (session) =>
+      session.instruction(OP_DELETE, {
+        kind: 'rollback',
+        id: expected.id,
+        acceptedRevisions: ownRevisions,
+      }),
+    );
+    if (result.kind !== 'rollback') throw unexpectedAnswer();
+    noteInventory(result.inventoryChanged);
+    unregisterCollectionInstall(expected.id, expected.sharedSource);
+  });
 }

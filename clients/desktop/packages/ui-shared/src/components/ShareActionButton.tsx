@@ -9,6 +9,7 @@ import {
 import type { MarketplaceShareAction } from '../lib/marketplace-share';
 import { Button, type ButtonVariant } from '../primitives/Button';
 import { Tooltip } from '../primitives/Tooltip';
+import { HeaderActionButton } from './HeaderActionButton';
 
 /**
  * The one Share action: the share glyph, labelled `Share`, wherever a
@@ -39,9 +40,11 @@ export interface ShareActionButtonProps {
    * `detail` is the labeled secondary button at the top right of a
    * Marketplace detail's Back row or dialog title bar; `inline` is the
    * labeled ghost button inside a chat card (a file chip, a one-file
-   * changes header, an inline visual).
+   * changes header, an inline visual); `toolbar` is the quiet icon tile
+   * among a toolbar's other `HeaderActionButton` tiles (the in-app
+   * browser's address bar).
    */
-  placement: 'row' | 'header' | 'detail' | 'inline';
+  placement: 'row' | 'header' | 'detail' | 'inline' | 'toolbar';
   /**
    * The `header` and `detail` buttons' size: `compact`, the 28px capsule a
    * page header's actions use. The deprecated `control` rectangle is gone.
@@ -143,6 +146,8 @@ const PLACEMENT_VARIANT: Record<
   detail: 'secondary',
   // Quiet inside a chat card, beside the card's own text.
   inline: 'ghost',
+  // Drawn by `HeaderActionButton`, which takes its own quiet variant.
+  toolbar: 'ghost',
 };
 
 export function ShareActionButton({
@@ -158,6 +163,57 @@ export function ShareActionButton({
   expanded,
   popup = 'dialog',
 }: ShareActionButtonProps): JSX.Element {
+  if (placement === 'toolbar') {
+    // Beside an address field a lock reads as the page's security, so the
+    // tile keeps the share glyph until the resource is shared; a shared
+    // audience shows its own glyph and names it in the tooltip.
+    const shared = shareState !== undefined && shareState.icon !== 'lock';
+    return (
+      <HeaderActionButton
+        ref={buttonRef}
+        stateStyle="toolbar"
+        iconOnly
+        tone="neutral"
+        aria-label={ariaLabel}
+        aria-disabled={disabled ? true : undefined}
+        aria-description={disabled ? disabledReason : shareState?.label}
+        aria-haspopup={expanded === undefined ? undefined : popup}
+        aria-expanded={expanded}
+        data-testid={dataTestId}
+        data-share-state={shareState?.icon}
+        tooltipLabel={
+          disabled && disabledReason ? (
+            disabledReason
+          ) : shared ? (
+            shareState.label
+          ) : shareState === undefined ? (
+            SHARE_ACTION_LABEL
+          ) : (
+            // The open tooltip describes the button and overrides its
+            // `aria-description`, so it shows `Share` and is read as the
+            // state (`Not shared`), which the name doesn't already say.
+            <>
+              <span aria-hidden>{SHARE_ACTION_LABEL}</span>
+              <span className="sr-only">{shareState.label}</span>
+            </>
+          )
+        }
+        onClick={(event: MouseEvent<HTMLButtonElement>): void => {
+          if (disabled) {
+            event.preventDefault();
+            return;
+          }
+          onClick();
+        }}
+      >
+        {shared ? (
+          <ShareStateGlyph icon={shareState.icon} px={16} />
+        ) : (
+          <ShareIcon size={16} aria-hidden />
+        )}
+      </HeaderActionButton>
+    );
+  }
   const labeled = placement === 'detail' || placement === 'inline';
   const icon =
     shareState === undefined ? (

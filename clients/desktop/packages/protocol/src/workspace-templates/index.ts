@@ -1,8 +1,9 @@
 import { MARKETPLACE_PUBLIC_SHARE_PREFIXES } from '../marketplace';
 import {
   isShareablePluginRef,
+  normalizePinnedShareablePluginRef,
   normalizeShareablePluginRef,
-  type ShareablePluginRef,
+  type PinnedShareablePluginRef,
 } from '../plugins';
 import { isProjectStartPage, type ProjectStartPage } from '../start-page';
 import type { ResourceOwner } from '../resource-owner';
@@ -121,7 +122,11 @@ export interface SharedWorkspaceTemplateDocumentV1 {
   description: string;
   color?: string;
   instructions: string;
-  plugins: ShareablePluginRef[];
+  /**
+   * A GitHub plugin may carry the commit its sharer reviewed (CAN-10044),
+   * kept only by a read with `keepPluginPins`.
+   */
+  plugins: PinnedShareablePluginRef[];
   customSkills: SharedWorkspaceTemplateCustomSkill[];
 }
 
@@ -137,11 +142,45 @@ export interface SharedWorkspaceTemplateDocument extends Omit<
   startPage?: ProjectStartPage;
 }
 
-/** Canonical bytes used by Blueprint share pins and capability packages. */
+/**
+ * Canonical bytes used by Blueprint share pins and capability packages.
+ * CAN-10044 rule W2: plugin pins are left out, so a pinned document and its
+ * reader-1 projection hash equal, and an unpinned document's bytes are
+ * unchanged.
+ */
 export function serializeSharedWorkspaceTemplateForHash(
   document: SharedWorkspaceTemplateDocument,
 ): string {
-  return JSON.stringify(document);
+  return JSON.stringify(workspaceTemplateForReader(document, 1));
+}
+
+/** CAN-10044: the template reader version a pin-reading client asks for. */
+export const SHARED_WORKSPACE_TEMPLATE_READER_VERSION = 2;
+export const SHARED_WORKSPACE_TEMPLATE_READER_VERSION_HEADER =
+  'X-Shared-Workspace-Template-Reader-Version';
+
+/**
+ * CAN-10044 rule W4: a template as a reader of `readerVersion` may read it.
+ * A reader before version 2 doesn't read plugin pins, so it gets the
+ * document without them. Only the `revision` key is removed, so every other
+ * key keeps its order.
+ */
+export function workspaceTemplateForReader(
+  document: SharedWorkspaceTemplateDocument,
+  readerVersion: number,
+): SharedWorkspaceTemplateDocument {
+  if (readerVersion >= SHARED_WORKSPACE_TEMPLATE_READER_VERSION)
+    return document;
+  if (!document.plugins.some((ref) => 'revision' in ref)) return document;
+  return {
+    ...document,
+    plugins: document.plugins.map((ref) => {
+      if (ref.type !== 'plugin' && ref.type !== 'claude_plugin') return ref;
+      const unpinned = { ...ref };
+      delete unpinned.revision;
+      return unpinned;
+    }),
+  };
 }
 
 export type WorkspaceTemplateStarterPromptsValidationResult =
@@ -257,8 +296,14 @@ function validateWorkspaceTemplateMcpServerRefs(
   return { ok: true, mcpServerRefs };
 }
 
+/**
+ * CAN-10044 rule W1: with `keepPluginPins`, a GitHub plugin keeps a valid
+ * commit pin and an invalid one is refused; every other read drops pins as
+ * before.
+ */
 export function validateSharedWorkspaceTemplateDocument(
   value: unknown,
+  options: { readonly keepPluginPins?: boolean } = {},
 ): SharedWorkspaceTemplateValidationResult {
   if (!isRecord(value)) {
     return {
@@ -333,7 +378,19 @@ export function validateSharedWorkspaceTemplateDocument(
       error: `Workspace templates support at most ${MAX_WORKSPACE_TEMPLATE_PLUGIN_REFS} plugin refs.`,
     };
   }
-  const plugins = value.plugins.map((ref) => normalizeShareablePluginRef(ref));
+  let plugins: PinnedShareablePluginRef[];
+  try {
+    plugins = value.plugins.map((ref) =>
+      options.keepPluginPins === true
+        ? normalizePinnedShareablePluginRef(ref)
+        : normalizeShareablePluginRef(ref),
+    );
+  } catch {
+    return {
+      ok: false,
+      error: 'Workspace template plugins must all be shareable plugin refs.',
+    };
+  }
   const githubRepositories = new Set<string>();
   for (const ref of plugins) {
     if (ref.type === 'codex_plugin') continue;

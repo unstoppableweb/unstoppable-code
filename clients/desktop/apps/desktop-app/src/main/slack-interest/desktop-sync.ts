@@ -158,6 +158,7 @@ async function slackInterestTermsForTab(): Promise<
 /** An agent's Slack tab over this computer's sync and block list. */
 export const DESKTOP_SLACK_INTEREST_TAB: SlackInterestTabDeps = {
   listening: slackListeningOn,
+  offered: (): boolean => messagingChannelEnabled('slack'),
   readBlockList: readSlackInterestBlockList,
   terms: slackInterestTermsForTab,
   block: blockSlackInterestTerm,
@@ -199,12 +200,12 @@ export function startSlackInterestProfileSync(): () => void {
         addWorktreePrStatusChangeListener,
         removeWorktreePrStatusChangeListener,
       },
-      { onBotRegistryCommitted },
+      { subscribeDaemonBotEvents },
       { onSlackInterestBlockListChanged },
     ] = await Promise.all([
       import('../lib/preferences-committed'),
       import('../lib/pr-status-change-emitter'),
-      import('../bots/registry-store'),
+      import('../lib/daemon-bots-route'),
       import('./block-list'),
     ]);
     if (sync !== started) return;
@@ -217,7 +218,9 @@ export function startSlackInterestProfileSync(): () => void {
         if (listening !== null && next !== listening) started.request();
         listening = next;
       }),
-      onBotRegistryCommitted(() => started.request()),
+      subscribeDaemonBotEvents((event) => {
+        if (event.kind === 'registry_changed') started.request();
+      }),
       // A removal shares the smaller profile at once.
       onSlackInterestBlockListChanged(() => void started.syncNow()),
       (): void => removeWorktreePrStatusChangeListener(onPullRequest),

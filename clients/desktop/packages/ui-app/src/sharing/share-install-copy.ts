@@ -17,8 +17,9 @@ import {
   WORKFLOW_ITEM_LABEL,
 } from '@canopy/ui-shared/lib/workflow-labels';
 import { MODEL_PRESET_LABEL } from '@canopy/ui-shared/lib/model-preset-labels';
+import { CONTEXT_MISMATCH_REFUSAL_SENTENCE } from './share-refusal-copy';
 
-/** Every shared resource that installs; a shared container is accepted, not installed. */
+/** Every shared resource that installs. */
 export type ShareInstallEntity = Exclude<
   DesktopShareDeepLinkEntity,
   'shared-container'
@@ -52,6 +53,13 @@ const ENTITY_NOUN: Readonly<Record<ShareInstallEntity, string>> = {
   collection: 'collection',
   workspace: 'project',
 };
+
+/** Whether a share link's entity is one that installs. */
+export function isShareInstallEntity(
+  entity: DesktopShareDeepLinkEntity,
+): entity is ShareInstallEntity {
+  return Object.prototype.hasOwnProperty.call(ENTITY_NOUN, entity);
+}
 
 const DEFAULT_DESCRIPTION: Readonly<Record<ShareInstallEntity, string>> = {
   skill: 'A skill your agents can use when it fits the task.',
@@ -457,16 +465,35 @@ export interface ShareLandingBrandNames {
 }
 
 /**
+ * Asks for an update to open a share this build can't open: a kind it knows
+ * but can't open (CAN-9636), or a kind newer than it (CAN-10074). Fixed
+ * text: it never names the link's kind or id.
+ */
+export function shareUpdateRequiredCopy(brand: ShareLandingBrandNames): string {
+  return `Update ${brand.appName} to open this link.`;
+}
+
+/** The title of the notice for a share link of a kind this build doesn't know. */
+export const SHARE_UPDATE_REQUIRED_TITLE = 'Shared link';
+
+/**
  * The failure as one line for the reader. It never claims the share was
- * revoked or names an organization: neither follows from a failed read.
+ * revoked. It names an organization only for `context-mismatch`, and only a
+ * name the host took from the reader's own organization list (CAN-10112),
+ * never one from the share.
  */
 export function shareLandingErrorCopy(
   reason: ShareLandingFailureReason,
   entity: ShareInstallEntity,
   brand: ShareLandingBrandNames,
+  organizationName?: string,
 ): string {
   const noun = ENTITY_NOUN[entity];
   switch (reason) {
+    case 'context-mismatch':
+      return organizationName === undefined
+        ? CONTEXT_MISMATCH_REFUSAL_SENTENCE
+        : `Switch to ${organizationName} to open this share.`;
     case 'not-found':
       return "This share isn't available. It may no longer exist, or you may not have access.";
     case 'sign-in-required':
@@ -482,6 +509,8 @@ export function shareLandingErrorCopy(
       return 'This share changed. Return to the share page to review the updated version.';
     case 'cloud-unreachable':
       return `Couldn't reach ${brand.serverName}. Check your connection and try again.`;
+    case 'unsupported-kind':
+      return shareUpdateRequiredCopy(brand);
   }
 }
 
@@ -493,7 +522,8 @@ export type ShareLandingRecoveryAction =
   | 'sign-in'
   | 'switch-account'
   | 'retry'
-  | 'check-for-updates';
+  | 'check-for-updates'
+  | 'switch-organization';
 
 /**
  * The failure's recovery action, or `null` when nothing the reader can do
@@ -507,9 +537,12 @@ export function shareLandingRecoveryAction(
       return 'sign-in';
     case 'not-a-member':
       return 'switch-account';
+    case 'context-mismatch':
+      return 'switch-organization';
     case 'cloud-unreachable':
       return 'retry';
     case 'client-upgrade-required':
+    case 'unsupported-kind':
       return 'check-for-updates';
     case 'not-found':
     case 'share-changed':
@@ -530,5 +563,182 @@ export function shareLandingRecoveryActionLabel(
       return 'Try again';
     case 'check-for-updates':
       return 'Check for updates';
+    case 'switch-organization':
+      return 'Switch organization';
   }
+}
+
+// CAN-9810: a shared project template installs as the reader's own copy. A
+// new copy is Personal; an existing copy is named by its recorded owner. The
+// host resolves the destination; this module only words it. Project and
+// organization names are user-authored `name` parts so hosts can protect them
+// in replay; `Personal` is product copy.
+
+/**
+ * Where an installed project copy lives, as the host resolved it. An
+ * `organization` without a name is one whose name is unavailable. `unscoped`
+ * covers both scoping turned off and an owner that could not be resolved:
+ * the copy then names no context.
+ */
+export type ShareInstallProjectDestination =
+  | { readonly kind: 'personal' }
+  | { readonly kind: 'organization'; readonly name: string | null }
+  | { readonly kind: 'unscoped' };
+
+/** The parts joined as plain text, for hosts that render a single string. */
+export function shareInstallCopyText(
+  parts: readonly ShareInstallCopyPart[],
+): string {
+  return joinShareInstallCopyParts(parts);
+}
+
+/** The destination as a sentence object (`Personal`, `Acme`). */
+function projectDestinationParts(
+  destination: Exclude<ShareInstallProjectDestination, { kind: 'unscoped' }>,
+): readonly ShareInstallCopyPart[] {
+  if (destination.kind === 'personal') {
+    return [{ kind: 'copy', text: 'Personal' }];
+  }
+  const name = destination.name?.trim();
+  return name
+    ? [{ kind: 'name', text: name }]
+    : [{ kind: 'copy', text: 'your organization' }];
+}
+
+/** The live project name, or `Project` when it has none. */
+function projectNameParts(
+  projectName: string,
+): readonly ShareInstallCopyPart[] {
+  const name = projectName.trim();
+  return name
+    ? [{ kind: 'name', text: name }]
+    : [{ kind: 'copy', text: 'Project' }];
+}
+
+/**
+ * What Install does, said before the reader installs. `null` when scoping is
+ * off: the copy then has no context to name.
+ */
+export function shareInstallProjectEffectParts(
+  destination: ShareInstallProjectDestination,
+): readonly ShareInstallCopyPart[] | null {
+  if (destination.kind === 'unscoped') return null;
+  return [
+    { kind: 'copy', text: 'Creates your own copy in ' },
+    ...projectDestinationParts(destination),
+    { kind: 'copy', text: '.' },
+  ];
+}
+
+/** The review's status once the reader has a copy of the project. */
+export function shareInstallProjectInstalledStatusParts(
+  destination: ShareInstallProjectDestination,
+): readonly ShareInstallCopyPart[] {
+  switch (destination.kind) {
+    case 'personal':
+      return [{ kind: 'copy', text: 'Added to your Personal projects.' }];
+    case 'organization': {
+      const name = destination.name?.trim();
+      return name
+        ? [
+            { kind: 'copy', text: 'Added to your projects in ' },
+            { kind: 'name', text: name },
+            { kind: 'copy', text: '.' },
+          ]
+        : [
+            {
+              kind: 'copy',
+              text: "Added to your organization's projects.",
+            },
+          ];
+    }
+    case 'unscoped':
+      return [{ kind: 'copy', text: 'Added to your projects.' }];
+  }
+}
+
+/** {@link shareInstallProjectInstalledStatusParts} as plain text. */
+export function shareInstallProjectInstalledStatus(
+  destination: ShareInstallProjectDestination,
+): string {
+  return joinShareInstallCopyParts(
+    shareInstallProjectInstalledStatusParts(destination),
+  );
+}
+
+/**
+ * The sentence appended once a reveal entered the copy's context and opened
+ * it (` Switched to Personal.`). Empty when scoping is off.
+ */
+export function shareInstallProjectSwitchedParts(
+  destination: ShareInstallProjectDestination,
+): readonly ShareInstallCopyPart[] {
+  if (destination.kind === 'unscoped') return [];
+  return [
+    { kind: 'copy', text: ' Switched to ' },
+    ...projectDestinationParts(destination),
+    { kind: 'copy', text: '.' },
+  ];
+}
+
+/**
+ * The notice after a project copy opens (`Biology 101 was added to
+ * Personal.`), with the switch sentence only when the reveal switched.
+ * Scoping off keeps `Project added.`
+ */
+export function shareInstallProjectAddedParts(
+  projectName: string,
+  destination: ShareInstallProjectDestination,
+  { switched }: { readonly switched: boolean },
+): readonly ShareInstallCopyPart[] {
+  if (destination.kind === 'unscoped') {
+    return [{ kind: 'copy', text: 'Project added.' }];
+  }
+  return [
+    ...projectNameParts(projectName),
+    { kind: 'copy', text: ' was added to ' },
+    ...projectDestinationParts(destination),
+    { kind: 'copy', text: '.' },
+    ...(switched ? shareInstallProjectSwitchedParts(destination) : []),
+  ];
+}
+
+/**
+ * The warning when a copy exists but could not be opened. `added` says the
+ * copy was just installed; otherwise an existing copy failed to open. An
+ * install `status` (a partial install) leads, so both facts stay in one
+ * warning.
+ */
+export function shareInstallProjectOpenFailureParts(
+  projectName: string,
+  destination: ShareInstallProjectDestination,
+  { added, status = '' }: { readonly added: boolean; readonly status?: string },
+): readonly ShareInstallCopyPart[] {
+  if (status.trim() !== '') {
+    return [
+      {
+        kind: 'copy',
+        text: `${status.trim()} The project couldn't be opened.`,
+      },
+    ];
+  }
+  if (!added) {
+    return projectName.trim()
+      ? [
+          ...projectNameParts(projectName),
+          { kind: 'copy', text: " couldn't be opened." },
+        ]
+      : [{ kind: 'copy', text: "The project couldn't be opened." }];
+  }
+  if (destination.kind === 'unscoped') {
+    return [
+      { kind: 'copy', text: "Project added, but it couldn't be opened." },
+    ];
+  }
+  return [
+    ...projectNameParts(projectName),
+    { kind: 'copy', text: ' was added to ' },
+    ...projectDestinationParts(destination),
+    { kind: 'copy', text: ", but it couldn't be opened." },
+  ];
 }

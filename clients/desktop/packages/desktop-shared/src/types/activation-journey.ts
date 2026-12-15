@@ -90,9 +90,9 @@ export type CampaignDestination =
       kind: 'settings';
       section: SettingsSection;
       /**
-       * Narrows an `account` click to the Integrations page when the renderer
-       * shows hosted account settings. Ignored by the legacy rail, which keeps
-       * GitHub and Linear on the Accounts section.
+       * Narrows an `account` click to the GitHub sign-in: the Git page (named
+       * `integrations` for shipped campaigns, from when GitHub was on
+       * Connections).
        */
       target?: 'integrations';
     }

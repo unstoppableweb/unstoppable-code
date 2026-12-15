@@ -107,6 +107,13 @@ export interface McpNeedsYouHost {
    * catalog has loaded the server. Absent means always.
    */
   readonly canConnect?: (serverKey: string, desktopOnly: boolean) => boolean;
+  /**
+   * Whether the connector catalog `canConnect` checks has loaded. Once it
+   * has, a false `canConnect` means this app doesn't offer the connector,
+   * which a row says instead of leaving Connect disabled. Absent: unknown.
+   */
+  readonly connectorsLoaded?: boolean;
+  /** Always opens an account in `accounts`; any other may do nothing. */
   readonly openAccount: (serverKey: string, connectionId: string) => void;
   /**
    * Turns `account` on in every project the scopes cover, in one step, never
@@ -129,6 +136,12 @@ export interface McpNeedsYouHost {
    * account's connector. Absent means always.
    */
   readonly canSignIn?: (connectionId: string) => boolean;
+  /**
+   * For an account in `accounts`, starts its sign-in, or opens the account
+   * where one can't start: never nothing. The server can ask for a sign-in
+   * this list doesn't show a need for, such as a pending, disconnected or
+   * stale connection.
+   */
   readonly signIn: (connectionId: string) => void;
   readonly addAnotherAccount: (serverKey: string) => void;
   /** Called when a Not now or Undo lands, for hosts that keep their own reads. */
@@ -173,7 +186,7 @@ function projects(count: number): string {
 }
 
 /** What a Use here did, after the connector's name. */
-function summarizeUseHere(result: McpNeedsYouUseHereResult): string {
+export function summarizeUseHere(result: McpNeedsYouUseHereResult): string {
   if (result.noDestinations === true)
     return `isn’t on yet: you have no ${PROJECTS} it’s recommended for here.`;
   // "Already on" only for projects confirmed to have one of their accounts.
@@ -221,7 +234,7 @@ function summarizeUseHere(result: McpNeedsYouUseHereResult): string {
   return parts.join(' ');
 }
 
-function ScopeMetadata({
+export function ScopeMetadata({
   scope,
 }: {
   readonly scope: RecommendedConnectorScopeEntry;

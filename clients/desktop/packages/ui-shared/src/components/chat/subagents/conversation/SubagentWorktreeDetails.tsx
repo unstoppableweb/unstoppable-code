@@ -45,6 +45,7 @@ function FileRow({
   return (
     <li className="flex min-w-0 items-center gap-2 text-xs">
       <Tooltip
+        whenClipped
         label={file.path}
         clamp={false}
         replayBlock

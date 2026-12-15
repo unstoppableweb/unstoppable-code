@@ -15,7 +15,6 @@ import {
   useState,
   type JSX,
 } from 'react';
-import type { TranscriptTurnFile } from '@canopy/agent-transcript/transcript-storage';
 import type {
   ChangedFileInfo,
   TurnDiffData,
@@ -41,7 +40,6 @@ import {
   formatTurnFilesHeading,
   TurnFilesSummaryView,
   type TurnChangedFileRows,
-  useToolApprovalWait,
 } from '@canopy/ui-shared/components';
 import { RevertIcon as AppCatalogRevertIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
@@ -145,20 +143,17 @@ function ChangedFileShareButton({
 }
 
 interface TurnDiffSummaryProps {
-  /** Git changes captured for the turn; absent while it runs or when none. */
+  /** Git changes captured for the turn; absent when none. */
   turnDiff?: TurnDiffData;
   /**
    * Files the turn created, updated or presented that exist; diffed paths are
    * not repeated.
    */
   files?: readonly TurnFileLocation[];
-  /** Creations and updates still in flight while the turn runs. */
-  pendingFiles?: readonly TranscriptTurnFile[];
   /** Chat whose viewer opens created files. */
   fileTarget?: { projectId: string; worktreeId: string; chatId: string };
   turnId?: string;
   isLastTurnGroup: boolean;
-  complete?: boolean;
   originChatTabId?: string;
   /**
    * Clean chat look: rolls the worktree back to before this turn, offered as
@@ -217,8 +212,6 @@ function DesktopInlineReplyPreview({
 }
 
 const NO_FILES: readonly TurnFileLocation[] = [];
-
-const NO_PENDING: readonly TranscriptTurnFile[] = [];
 
 const SINGLE_FILE_VERBS: Partial<Record<ChangedFileInfo['status'], string>> = {
   added: 'Created',
@@ -346,8 +339,6 @@ const HOVER_CLOSE_DELAY = 150;
 export const TurnDiffSummary = memo(function TurnDiffSummary({
   turnDiff,
   files = NO_FILES,
-  complete = false,
-  pendingFiles = NO_PENDING,
   fileTarget,
   turnId,
   isLastTurnGroup,
@@ -365,31 +356,6 @@ export const TurnDiffSummary = memo(function TurnDiffSummary({
         : [],
     [files, turnDiff, fileTarget],
   );
-  const visiblePending = useMemo(() => {
-    if (!fileTarget) return [];
-    const primaryRepoId =
-      turnDiff?.treeRefs?.[0]?.repoId ?? fileTarget.projectId;
-    return turnFilesOutsideDiff(
-      pendingFiles.map((file) => ({
-        ...file,
-        absolutePath: file.path,
-        relativePath: file.path,
-        repoId: file.target?.projectId ?? primaryRepoId,
-      })),
-      turnDiff,
-      primaryRepoId,
-    ).filter(
-      (file) =>
-        !files.some(
-          (located) =>
-            (located.path === file.path ||
-              located.absolutePath === file.path) &&
-            located.target?.projectId === file.target?.projectId &&
-            located.target?.worktreeId === file.target?.worktreeId,
-        ),
-    );
-  }, [pendingFiles, fileTarget, turnDiff, files]);
-  const approvalWait = useToolApprovalWait();
   // A one-file header shows who can open its artifact where this window can
   // share it (CAN-8241). A card with more files shows none (CAN-8327).
   const shareControl = useSharedArtifactShareControl(
@@ -408,33 +374,8 @@ export const TurnDiffSummary = memo(function TurnDiffSummary({
         : null,
     [chatReadOnly, shareControl.state, shareProjectId, shareWorktreeId],
   );
-  const waitingPending = useMemo(
-    () =>
-      new Set(
-        visiblePending
-          .filter((file) => approvalWait.isFileWaiting(file.path))
-          .map((file) => file.path),
-      ),
-    [visiblePending, approvalWait],
-  );
   const diffCount = turnDiff?.files.length ?? 0;
-  const extraCount = extraFiles.length + visiblePending.length;
-  // Headings count the chips actually shown, after diff suppression.
-  const extraEntries = useMemo(
-    () => [
-      ...extraFiles,
-      ...visiblePending.map((file) => ({
-        ...(file.change ? { change: file.change } : {}),
-        pending: true,
-        waiting: waitingPending.has(file.path),
-      })),
-    ],
-    [extraFiles, visiblePending, waitingPending],
-  );
-  const totalCount = diffCount + extraCount;
-  // The summary can mount while the turn runs (a pending chip) and gain its
-  // diff later, so the default is re-applied as the entries change until the
-  // user has toggled the disclosure themselves.
+  const totalCount = diffCount + extraFiles.length;
   const defaultExpanded = false;
   const [isExpanded, setIsExpanded] = useState(defaultExpanded);
   const userToggledRef = useRef(false);
@@ -579,7 +520,7 @@ export const TurnDiffSummary = memo(function TurnDiffSummary({
   }, [openDiffFile, turnDiff]);
 
   // Clean chat look: a turn that changed exactly one file is the header alone.
-  const oneFileHeader = diffCount === 1 && extraCount === 0;
+  const oneFileHeader = diffCount === 1 && extraFiles.length === 0;
   const showFiles = !oneFileHeader && isExpanded;
   // Rows render by index so the shared list mounts only those in view: a turn
   // can touch thousands of files.
@@ -612,8 +553,8 @@ export const TurnDiffSummary = memo(function TurnDiffSummary({
   ]);
 
   if (isPairedScope || totalCount === 0) return null;
-  const extraHeading = formatTurnFilesHeading(extraEntries);
-  const otherHeading = formatTurnFilesHeading(extraEntries, { other: true });
+  const extraHeading = formatTurnFilesHeading(extraFiles);
+  const otherHeading = formatTurnFilesHeading(extraFiles, { other: true });
 
   const firstFile = turnDiff?.files[0];
   // Clean chat look: a card after the Codex app's, "Edited 2 files" with the
@@ -647,26 +588,11 @@ export const TurnDiffSummary = memo(function TurnDiffSummary({
             chatId={fileTarget.chatId}
           />
         )),
-        ...visiblePending.map((file) => (
-          <TurnFileControl
-            key={`pending:${file.target?.projectId ?? ''}/${file.target?.worktreeId ?? ''}:${file.path}`}
-            path={file.path}
-            target={file.target}
-            change={file.change}
-            pending
-            waiting={waitingPending.has(file.path)}
-            presentation={totalCount === 1 ? 'summary' : 'row'}
-            projectId={fileTarget.projectId}
-            worktreeId={fileTarget.worktreeId}
-            chatId={fileTarget.chatId}
-          />
-        )),
       ]
     : [];
   // The card's one file, git change or output, names its type in the tile.
   const soleFilePath =
-    singleFile?.path ??
-    (totalCount === 1 ? (extraFiles[0] ?? visiblePending[0])?.path : undefined);
+    singleFile?.path ?? (totalCount === 1 ? extraFiles[0]?.path : undefined);
   const singleContent = singleFile ? (
     <SingleDiffFile
       file={singleFile}
@@ -678,7 +604,7 @@ export const TurnDiffSummary = memo(function TurnDiffSummary({
 
   return (
     <>
-      {fileTarget && complete
+      {fileTarget
         ? files
             .filter(isInlineReplyOutput)
             .map((file) => (

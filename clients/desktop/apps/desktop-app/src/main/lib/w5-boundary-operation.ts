@@ -4,6 +4,7 @@ import {
   type W5BoundaryOperationInput,
 } from '@canopy/core-runtime/node/w5/boundary-operation';
 import type { W5Resource } from '@canopy/desktop-shared/node/w5-commit-log';
+import { isWorkspaceMutationBusyError } from './chat-project-operation-queue';
 import { IdentifierValidationError } from './validation';
 import {
   readW5Revisions,
@@ -60,6 +61,8 @@ export function runW5BoundaryOperation<T>(
     runKeyed: (keyed, decodeOutcome, work) =>
       runKeyedW5Operation(keyed, decodeOutcome, work),
     withCommit: (options, work) => withW5Commit(options, work),
-    isHostRefusal: (error) => error instanceof IdentifierValidationError,
+    isHostRefusal: (error) =>
+      error instanceof IdentifierValidationError ||
+      isWorkspaceMutationBusyError(error),
   })(input, decode, execute);
 }

@@ -1,4 +1,5 @@
-import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { createChatScopePaths } from '@canopy/core-runtime/node/chat/host/workspace/chat-scope-paths';
+import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { isDefaultWorktreeBranchName } from '@canopy/desktop-shared/lib/default-worktree-branch';
 import { runWithW5Caller } from '@canopy/desktop-shared/node/work-counters';
 import {
@@ -6,7 +7,6 @@ import {
   COWORK_HOME_WORKTREE_ID,
   PIPELINE_EDITOR_PROJECT_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
-  SHARED_CONTAINER_VIEWER_PROJECT_ID,
   STANDALONE_CHAT_PROJECT_ID,
   WORKSPACE_ROOT_REPO_ID,
   type WorktreeData,
@@ -31,44 +31,38 @@ import {
   getWorkspaceWorktreeDir,
   getWorkspaceWorktreeRepoDir,
   getCoworkWorkspaceRootDir,
-  getChatArchivesFilePath,
-  getChatTabsFilePath,
-  getWorkspaceChatArchivesFilePath,
-  getWorkspaceChatTabsFilePath,
   getTrackedPlansFilePath,
   getWorkspaceTrackedPlansFilePath,
   getDetectedPlansFilePath,
   getWorkspaceDetectedPlansFilePath,
   getWorktreeSummaryFilePath,
   getWorkspaceWorktreeSummaryFilePath,
-  getCodeReviewChatTabsFilePath,
-  getPlanExploreChatTabsFilePath,
   getBotHomeDirForProjectId,
   getDataDir,
-  getWorkflowAssistantChatsDir,
-  getSharedContainerRunRepoDir,
-  getSharedContainerRunRootDir,
+  isAppManagedChatWorkspace,
 } from './paths';
 import { getPlanExploreTargetSync } from './plan-explore-registry';
-import {
-  validateOptionalRepoId,
-  validateWorktreeChatScope,
-} from './validation';
+import { validateOptionalRepoId } from './validation';
 import { settleAll } from '@canopy/desktop-shared/node/lib/detached-work';
 
-function assertChatPersistencePathContained(filePath: string): string {
-  const relativePath = relative(getDataDir(), filePath);
-  if (
-    relativePath === '..' ||
-    relativePath.startsWith(`..${sep}`) ||
-    isAbsolute(relativePath)
-  ) {
-    throw new Error(
-      'Resolved chat persistence path escapes the data directory',
-    );
-  }
-  return filePath;
-}
+// The chat scope path family lives in core-runtime (CAN-9199 S11a); desktop
+// supplies its registries. Each lookup reads the desktop export on every call,
+// so jest.mock and jest.spyOn of these modules keep working.
+const chatScopePaths = createChatScopePaths({
+  dataRoot: () => getDataDir(),
+  registries: {
+    isRegisteredWorkspace: (projectId) => getWorkspaceType(projectId) !== null,
+    isAppManagedChatWorkspace: (workspaceId) =>
+      isAppManagedChatWorkspace(workspaceId),
+    worktreeStorageKey: (workspaceId, worktreeId) =>
+      worktreeStorageKey(workspaceId, worktreeId),
+    coworkWorkspaceId: (worktreeId) => resolveCoworkWorkspaceId(worktreeId),
+    isWorkflowAssistantChatScope: (projectId, worktreeId) =>
+      isWorkflowAssistantChatScope(projectId, worktreeId),
+    planExploreTarget: (planId) => getPlanExploreTargetSync(planId),
+    codeReviewTarget: (scopeKey) => getCodeReviewTargetSync(scopeKey),
+  },
+});
 
 /**
  * One registry hop for the chat scopes that borrow a real worktree: the
@@ -109,21 +103,7 @@ export function resolveRegisteredChatWorktree(
   projectId: string,
   worktreeId: string,
 ): WorktreeTargetIds {
-  let target: WorktreeTargetIds = { projectId, worktreeId };
-  const visited = new Set<string>();
-  for (
-    let next = registeredChatWorktree(projectId, worktreeId);
-    next;
-    next = registeredChatWorktree(target.projectId, target.worktreeId)
-  ) {
-    // A registry entry that leads back to a visited scope never resolves.
-    const key = `${next.projectId}\0${next.worktreeId}`;
-    if (visited.has(key))
-      throw new Error(`Chat scope ${worktreeId} has a cyclic worktree target`);
-    visited.add(key);
-    target = { projectId: next.projectId, worktreeId: next.worktreeId };
-  }
-  return target;
+  return chatScopePaths.resolveRegisteredChatWorktree(projectId, worktreeId);
 }
 
 /**
@@ -157,11 +137,6 @@ export function resolveWorktreeCwd(
   worktreeId: string,
   selectedRepoId?: string,
 ): string {
-  if (projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
-    return selectedRepoId
-      ? getSharedContainerRunRepoDir(worktreeId, selectedRepoId)
-      : getSharedContainerRunRootDir(worktreeId);
-  }
   const registered = registeredChatWorktree(projectId, worktreeId);
   if (registered) {
     // Resolve recursively so workspace/single-repo dispatch and
@@ -264,85 +239,28 @@ export function setWorkflowAssistantChatScopesAdmittedForTesting(
   workflowAssistantChatScopesAdmitted = admitted;
 }
 
-/**
- * Resolve the chat tabs file path for a worktree.
- */
+/** Resolve the chat tabs file path for a worktree. */
 export function resolveChatTabsFilePath(
   projectId: string,
   worktreeId: string,
 ): string {
-  validateWorktreeChatScope(projectId, worktreeId);
-  let filePath: string;
-  if (isWorkflowAssistantChatScope(projectId, worktreeId)) {
-    filePath = join(
-      getWorkflowAssistantChatsDir(),
-      'chats',
-      `${worktreeId}.json`,
-    );
-  } else if (getWorkspaceType(projectId) !== null) {
-    filePath = getWorkspaceChatTabsFilePath(projectId, worktreeId);
-  } else if (projectId === PLAN_EXPLORE_CHAT_PROJECT_ID) {
-    filePath = getPlanExploreChatTabsFilePath(worktreeId);
-  } else if (projectId === CODE_REVIEW_CHAT_PROJECT_ID) {
-    filePath = getCodeReviewChatTabsFilePath(worktreeId);
-  } else if (projectId === STANDALONE_CHAT_PROJECT_ID) {
-    filePath = getWorkspaceChatTabsFilePath(
-      resolveCoworkWorkspaceId(worktreeId),
-      COWORK_HOME_WORKTREE_ID,
-    );
-  } else {
-    filePath = getChatTabsFilePath(projectId, worktreeId);
-  }
-  return assertChatPersistencePathContained(filePath);
+  return chatScopePaths.resolveChatTabsFilePath(projectId, worktreeId);
 }
 
-/**
- * Resolve the journal beside the scope's workspace-aware `chats/` directory.
- * Deriving this from the already-canonical tabs path preserves every existing
- * sentinel/entry key without introducing a second scope-key mapping.
- */
+/** Resolve the journal beside the scope's workspace-aware `chats/` directory. */
 export function resolveChatJournalFilePath(
   projectId: string,
   worktreeId: string,
 ): string {
-  const tabsPath = resolveChatTabsFilePath(projectId, worktreeId);
-  const fileName = basename(tabsPath).replace(/\.json$/, '.jsonl');
-  return join(dirname(dirname(tabsPath)), 'chat-journals', fileName);
+  return chatScopePaths.resolveChatJournalFilePath(projectId, worktreeId);
 }
 
-/**
- * Resolve the legacy archives file for a chat scope. Every branch mirrors
- * `resolveChatTabsFilePath` so the v2 repository, which pins its legacy
- * migration inputs from the first caller of a scope, sees the same archive
- * family regardless of which alias (sentinel or real cowork id) admitted it.
- */
+/** Resolve the legacy archives file for a chat scope. */
 export function resolveChatArchivesFilePath(
   projectId: string,
   worktreeId: string,
 ): string {
-  validateWorktreeChatScope(projectId, worktreeId);
-  let filePath: string;
-  if (isWorkflowAssistantChatScope(projectId, worktreeId)) {
-    filePath = join(
-      getWorkflowAssistantChatsDir(),
-      'chat-archives',
-      `${worktreeId}.json`,
-    );
-  } else if (getWorkspaceType(projectId) !== null) {
-    filePath = getWorkspaceChatArchivesFilePath(projectId, worktreeId);
-  } else if (projectId === STANDALONE_CHAT_PROJECT_ID) {
-    // Legacy sentinel keying carries the cowork workspace id in worktreeId;
-    // its archives live beside the cowork home tabs (`chat-archives/home.json`).
-    filePath = getWorkspaceChatArchivesFilePath(
-      resolveCoworkWorkspaceId(worktreeId),
-      COWORK_HOME_WORKTREE_ID,
-    );
-  } else {
-    // Plan-explore and code-review sentinels keep their existing
-    // `workspaces/{sentinel}/chat-archives/{scope}.json` family.
-    filePath = getChatArchivesFilePath(projectId, worktreeId);
-  }
-  return assertChatPersistencePathContained(filePath);
+  return chatScopePaths.resolveChatArchivesFilePath(projectId, worktreeId);
 }
 
 export function resolveWorktreeSummaryFilePath(

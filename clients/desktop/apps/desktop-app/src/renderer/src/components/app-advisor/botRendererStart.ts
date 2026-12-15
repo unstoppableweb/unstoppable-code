@@ -9,7 +9,10 @@
 // at start would create the Orchestrator's first entry and chat although the
 // person opened the new Bot.
 import type { BotsClient } from '@canopy/app-core';
-import type { AppAdvisorWindowCommand } from '@canopy/desktop-shared/types';
+import {
+  appAdvisorWindowCommandKeepsShownBot,
+  type AppAdvisorWindowCommand,
+} from '@canopy/desktop-shared/types';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
   APP_ADVISOR_PROJECT_ID,
@@ -56,21 +59,6 @@ async function selectBot(
 }
 
 /**
- * Commands that act on the Bot this window shows: focusing its composer and
- * opening settings, which name their Bot themselves (CAN-7405), and archiving
- * an Orchestrator chat, which names its project itself and must not move the
- * window off the Bot it shows (CAN-9018). Every other command names the
- * default Bot's chats and entries.
- */
-function keepsShownBot(command: AppAdvisorWindowCommand): boolean {
-  return (
-    command.type === 'focus_composer' ||
-    command.type === 'open_settings' ||
-    command.type === 'archive_entry'
-  );
-}
-
-/**
  * Shows the Bot a command runs on before it runs: the Bot already shown for
  * a command that keeps it (the default Bot when none is shown yet), and the
  * default Bot for every other command. `initializeScoped` is idempotent, so
@@ -79,7 +67,7 @@ function keepsShownBot(command: AppAdvisorWindowCommand): boolean {
 async function showCommandBot(command: AppAdvisorWindowCommand): Promise<void> {
   const standalone = useStandaloneChatStore.getState();
   await standalone.initializeScoped(
-    keepsShownBot(command)
+    appAdvisorWindowCommandKeepsShownBot(command)
       ? (standalone.scopedWorkspaceId ?? APP_ADVISOR_PROJECT_ID)
       : APP_ADVISOR_PROJECT_ID,
   );

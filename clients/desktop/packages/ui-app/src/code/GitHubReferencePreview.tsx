@@ -246,7 +246,8 @@ const GeneratedReferenceLink = forwardRef<
       role="link"
       tabIndex={0}
       data-testid="github-reference"
-      className={INLINE_CHIP_CLASS}
+      // A span gets no link cursor from the web platform, so it asks for one.
+      className={`${INLINE_CHIP_CLASS} cursor-pointer`}
       onClick={openReference}
       onKeyDown={(event) => {
         if (event.key === 'Enter') openReference(event);

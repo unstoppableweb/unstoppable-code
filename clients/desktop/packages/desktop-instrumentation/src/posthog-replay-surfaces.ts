@@ -149,6 +149,8 @@ export const SETTINGS_SECTION_REPLAY_PRIVACY = Object.freeze({
   // Account emails and the server URL carry their own blocks.
   'account-proxy': 'reviewed',
   git: 'reviewed',
+  // The API key field carries its own block.
+  linear: 'reviewed',
   applications: 'reviewed',
   mcp: 'reviewed',
   approvals: 'reviewed',
@@ -175,6 +177,8 @@ export const HOSTED_SETTINGS_PAGE_REPLAY_PRIVACY = Object.freeze({
   'account/digests': 'blocked',
   'account/notifications': 'reviewed',
   'account/integrations': 'reviewed',
+  // GitHub logins carry no secret; the device token field has its own block.
+  'account/git': 'reviewed',
   // Installed names and counts, like Customize and the local sections.
   'account/plugins': 'reviewed',
   'account/mcp': 'reviewed',

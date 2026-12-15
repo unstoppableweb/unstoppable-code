@@ -211,12 +211,18 @@ export async function recordSharedSkillInstall(
   return (): Promise<void> => store.rollbackInstall(receipt, previous);
 }
 
+/** The receipt an uninstall marks removed; an uninstall record keeps it for a replay. */
+export interface SkillRemovalBinding {
+  accountId: string;
+  receipt: InstallReceipt;
+}
+
 /** Capture account and origin before removal; keep provenance after an intentional uninstall. */
 export async function prepareSkillUninstall(
   localId: string,
   context?: WorkspaceContext,
-): Promise<() => Promise<void>> {
-  if (!skillResourceContextEnabled()) return async () => {};
+): Promise<SkillRemovalBinding | null> {
+  if (!skillResourceContextEnabled()) return null;
   const snapshot =
     context === undefined ? await skillContextSnapshot() : undefined;
   await assertStoredSkillContext(localId, undefined, undefined, context);
@@ -229,22 +235,31 @@ export async function prepareSkillUninstall(
     throw new Error('Skill unavailable (access-removed)');
   if (snapshot !== undefined) await assertSkillContextSnapshot(snapshot);
   else await assertStoredSkillContext(localId, undefined, undefined, context);
-  return async () => {
-    if (!binding) return;
-    // The receipt writer merges untouched aliases/removal markers. This does
-    // not erase organization origin or grant access after revocation.
-    await store.record({
-      ...binding.receipt,
-      localResourceIds: [localId],
-      uninstalledLocalResourceIds: [localId],
-      localContentHashes: binding.receipt.localContentHashes?.[localId]
-        ? { [localId]: binding.receipt.localContentHashes[localId] }
-        : undefined,
-      localResourceRoles: binding.receipt.localResourceRoles?.[localId]
-        ? { [localId]: binding.receipt.localResourceRoles[localId] }
-        : undefined,
-    });
-  };
+  return binding ?? null;
+}
+
+/**
+ * Marks the alias uninstalled under the account that installed it. The writer
+ * merges untouched aliases and removal markers, so a replay changes nothing
+ * more; it never erases organization origin or grants access after
+ * revocation.
+ */
+export async function recordSkillRemoval(
+  binding: SkillRemovalBinding,
+  localId: string,
+): Promise<void> {
+  const { receipt } = binding;
+  await createResourceInstallReceiptsStore(binding.accountId).record({
+    ...receipt,
+    localResourceIds: [localId],
+    uninstalledLocalResourceIds: [localId],
+    localContentHashes: receipt.localContentHashes?.[localId]
+      ? { [localId]: receipt.localContentHashes[localId] }
+      : undefined,
+    localResourceRoles: receipt.localResourceRoles?.[localId]
+      ? { [localId]: receipt.localResourceRoles[localId] }
+      : undefined,
+  });
 }
 
 /**

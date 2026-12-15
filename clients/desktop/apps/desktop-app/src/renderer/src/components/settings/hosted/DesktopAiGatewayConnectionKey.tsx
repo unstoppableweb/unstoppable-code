@@ -14,6 +14,7 @@ export function DesktopAiGatewayConnectionKey({
   organizationId,
   baseUrl,
   gatewayKind,
+  gatewayId,
   revision,
   label,
   onReadinessChange,
@@ -22,49 +23,69 @@ export function DesktopAiGatewayConnectionKey({
   const [changes, setChanges] = useState(0);
   useEffect(
     () =>
-      window.api.onModelGatewayCredentialChanged?.((changed) => {
-        if (changed === organizationId) setChanges((count) => count + 1);
-      }),
-    [organizationId],
+      window.api.onModelGatewayCredentialChanged?.(
+        (changed, changedGateway) => {
+          // Another gateway's key changing leaves this one's as it was.
+          if (
+            changed === organizationId &&
+            // Without an id this reads the default, whichever
+            // id a change names, so any change re-reads it.
+            (gatewayId === undefined ||
+              changedGateway === undefined ||
+              changedGateway === gatewayId)
+          )
+            setChanges((count) => count + 1);
+        },
+      ),
+    [organizationId, gatewayId],
   );
   useEffect(() => {
     let cancelled = false;
     setState({ kind: 'loading' });
-    void window.api.loadModelGatewayCredential(organizationId, baseUrl).then(
-      (stored) => {
-        if (cancelled) return;
-        if (stored.secureStorageFailure || !stored.storageAvailable) {
-          setState({ kind: 'unavailable' });
-          onReadinessChange?.(false);
-          return;
-        }
-        const matches =
-          normalizeModelGatewayBaseUrl(stored.baseUrlAtSave) ===
-          normalizeModelGatewayBaseUrl(baseUrl);
-        const ready = Boolean(stored.apiKey && matches && !stored.lastError);
-        onReadinessChange?.(ready);
-        const prefix = /^[a-z]{2,4}-/i.exec(stored.apiKey)?.[0] ?? '';
-        setState(
-          stored.apiKey && matches
-            ? {
-                kind: 'stored',
-                suffix: `${prefix}…${stored.apiKey.slice(-4)}`,
-                failed: Boolean(stored.lastError),
-              }
-            : { kind: 'missing' },
-        );
-      },
-      () => {
-        if (!cancelled) {
-          setState({ kind: 'unavailable' });
-          onReadinessChange?.(false);
-        }
-      },
-    );
+    void window.api
+      .loadModelGatewayCredential(organizationId, baseUrl, gatewayId)
+      .then(
+        (stored) => {
+          if (cancelled) return;
+          if (stored.secureStorageFailure || !stored.storageAvailable) {
+            setState({ kind: 'unavailable' });
+            onReadinessChange?.(false);
+            return;
+          }
+          const matches =
+            normalizeModelGatewayBaseUrl(stored.baseUrlAtSave) ===
+            normalizeModelGatewayBaseUrl(baseUrl);
+          const ready = Boolean(stored.apiKey && matches && !stored.lastError);
+          onReadinessChange?.(ready);
+          const prefix = /^[a-z]{2,4}-/i.exec(stored.apiKey)?.[0] ?? '';
+          setState(
+            stored.apiKey && matches
+              ? {
+                  kind: 'stored',
+                  suffix: `${prefix}…${stored.apiKey.slice(-4)}`,
+                  failed: Boolean(stored.lastError),
+                }
+              : { kind: 'missing' },
+          );
+        },
+        () => {
+          if (!cancelled) {
+            setState({ kind: 'unavailable' });
+            onReadinessChange?.(false);
+          }
+        },
+      );
     return (): void => {
       cancelled = true;
     };
-  }, [organizationId, baseUrl, revision, changes, onReadinessChange]);
+  }, [
+    organizationId,
+    baseUrl,
+    gatewayId,
+    revision,
+    changes,
+    onReadinessChange,
+  ]);
   const save = useCallback(
     async (apiKey: string): Promise<string | null> => {
       try {
@@ -74,6 +95,9 @@ export function DesktopAiGatewayConnectionKey({
           baseUrl,
           apiKey,
           ...(gatewayKind ? { kind: gatewayKind } : {}),
+          // The key goes to this gateway's slot, never another gateway's
+          // at the same URL.
+          ...(gatewayId ? { gatewayId } : {}),
         });
         if (result.secureStorageFailure)
           return "Couldn't save your key. Unlock secure storage and try again.";
@@ -91,11 +115,11 @@ export function DesktopAiGatewayConnectionKey({
         return "Couldn't save your API key. Try again.";
       }
     },
-    [organizationId, baseUrl, gatewayKind],
+    [organizationId, baseUrl, gatewayKind, gatewayId],
   );
   return (
     <AiGatewayConnectionSlot
-      key={`${organizationId}/${baseUrl}`}
+      key={`${organizationId}/${gatewayId ?? ''}/${baseUrl}`}
       state={state}
       label={label}
       save={save}

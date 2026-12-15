@@ -12,12 +12,6 @@ import type {
   WorkerCodeGraphBuildResult,
 } from '@canopy/protocol/canopy-core';
 import { CODE_GRAPH_UNAVAILABLE_MESSAGE } from './code-graph-availability';
-import {
-  maintainCodeGraphBasesForWorkspace,
-  requestCodeGraphBaseSummaryRepair,
-  syncCodeGraphBaseRepositories,
-  type CodeGraphBaseMaintenanceOutcome,
-} from './code-graph-base-manager';
 import { runWorktreeCodeGraphBuild } from './code-graph-build-service';
 import {
   resolveRegisteredChatWorktree,
@@ -25,20 +19,16 @@ import {
 } from './resolve-worktree';
 import { readAllSidebarItems } from './sidebar-items';
 import { validateId } from './validation';
-import { getSidebarItemsPreserveWorkspaceIds } from './sidebar-items-preservation';
 
 /*
  * `worker.codeGraph.build` on Electron main (CAN-4149): a worktree build
- * through the build service, or a refresh, the periodic maintenance (CAN-5619)
- * or one repository's summary repair (CAN-5621) of the workspace base graphs
- * through the base manager. Both run through the build
+ * through the build service; workspace base graphs build in core-daemon only
+ * (CAN-9905). It runs through the build
  * scheduler's queue; failures become the operation's typed refusals. A
  * background worktree build (CAN-5617) keeps the scheduler's trigger and
  * observed fingerprint, so it is queued exactly as it was when the scheduler
  * called the build service itself.
  */
-
-const TIMED_OUT = /timeout|timed out|exceeded .* ms/i;
 
 type SidebarSnapshot = Awaited<ReturnType<typeof readAllSidebarItems>>;
 
@@ -140,76 +130,10 @@ function worktreeRoot(workspaceId: string, worktreeId: string): string | null {
   }
 }
 
-function baseOutcome(
-  outcome: CodeGraphBaseMaintenanceOutcome,
-): 'built' | 'failed' | 'timed_out' | 'unavailable' {
-  if (outcome.ok) return 'built';
-  if (outcome.message === CODE_GRAPH_UNAVAILABLE_MESSAGE) return 'unavailable';
-  if (outcome.message !== undefined && TIMED_OUT.test(outcome.message))
-    return 'timed_out';
-  return 'failed';
-}
-
-async function buildWorkspaceBases(
-  scope: Extract<
-    WorkerCodeGraphBuildParams['graphScope'],
-    { kind: 'workspace_base' }
-  >,
-): Promise<WorkerCodeGraphBuildResult> {
-  const { workspaceId } = scope;
-  // Maintenance and summary repair work over the workspaces and
-  // repositories the base manager already holds, which include ones the
-  // last sidebar load preserved; a refresh checks and syncs the sidebar.
-  if (scope.background === undefined) {
-    const sidebarItems = await resolveScope(workspaceId, null);
-    try {
-      syncCodeGraphBaseRepositories(
-        sidebarItems.items,
-        new Set(getSidebarItemsPreserveWorkspaceIds(sidebarItems)),
-      );
-    } catch (error) {
-      throw codeGraphBuildRefusal(error);
-    }
-  } else {
-    try {
-      validateId(workspaceId, 'project id');
-    } catch {
-      throw codeGraphScopeNotFoundError();
-    }
-  }
-  const { background } = scope;
-  let outcomes: CodeGraphBaseMaintenanceOutcome[];
-  try {
-    outcomes =
-      background?.trigger === 'summary-repair'
-        ? [
-            await requestCodeGraphBaseSummaryRepair(
-              workspaceId,
-              background.repoId,
-            ),
-          ]
-        : await maintainCodeGraphBasesForWorkspace(
-            workspaceId,
-            background === undefined
-              ? { forceRefresh: true }
-              : { maintenance: true },
-          );
-  } catch (error) {
-    throw codeGraphBuildRefusal(error);
-  }
-  return {
-    kind: 'workspace_base',
-    repositories: outcomes.map((outcome) => ({
-      repositoryId: outcome.repoId,
-      outcome: baseOutcome(outcome),
-    })),
-  };
-}
-
 export function buildCodeGraph(
   graphScope: WorkerCodeGraphBuildParams['graphScope'],
 ): Promise<WorkerCodeGraphBuildResult> {
   return graphScope.kind === 'worktree'
     ? buildWorktree(graphScope)
-    : buildWorkspaceBases(graphScope);
+    : Promise.reject(codeGraphUnavailableError());
 }

@@ -5,6 +5,15 @@ import {
 
 import { CanopyClientError } from './errors';
 
+/** Error replies the core sent (CAN-9912), never ones made up for a lost call. */
+const answers = new WeakSet<object>();
+export const isCanopyAnswer = (error: unknown): boolean =>
+  typeof error === 'object' && error !== null && answers.has(error);
+export function markCanopyAnswer<E extends object>(error: E): E {
+  answers.add(error);
+  return error;
+}
+
 export const CANOPY_OUTCOME_UNKNOWN_MESSAGE = 'The outcome is unknown.';
 
 /**

@@ -63,7 +63,3 @@ export function cancelCodeGraphFingerprint(key: string): Promise<void> {
 export function shutdownCodeGraphFingerprintWorkers(): Promise<void> {
   return scheduler.shutdown();
 }
-
-export function resetCodeGraphFingerprintRunnerForTests(): void {
-  scheduler.reset();
-}

@@ -1,5 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import { withProviderConnectionAttempt } from '../lib/provider-connection-events';
-import { revokeDelegationLifecycle } from '../agents/delegation/lifecycle';
+import { revokeDelegationLifecycle } from '@canopy/core-runtime/node/agent/session';
 import { stripVTControlCharacters } from 'node:util';
 import { classifyError } from '@canopy/protocol/app-errors';
 import type {
@@ -39,6 +40,16 @@ import {
 } from '@canopy/desktop-shared/node/cursor/runtime-environment';
 import { runCursorRuntimeCommand } from '@canopy/desktop-shared/node/cursor/runtime-process';
 import { cursorConnectionStatus } from './runtime-status';
+import {
+  beginDaemonOwnedTransition,
+  supersedeQueuedDaemonOwnedTurnOff,
+} from '../lib/preference-outbox';
+import {
+  CursorDaemonRefusal,
+  CursorDaemonUnavailableError,
+  cancelCursorSetupOnDaemon,
+  instructCursorConnectionOnDaemon,
+} from './daemon-cursor-route';
 
 // One message for one condition: `runtime()` runs before the artifact read on
 // every Connect path, so a second wording here would never reach a user.
@@ -153,6 +164,27 @@ export async function connectCursor(
   );
 }
 
+/**
+ * The managed runtime replaces any custom approval-check path. That key stays
+ * main-owned (core-daemon owns `cursorEnabled` only), and the connection
+ * transition has already committed on the daemon, so a failed cleanup is
+ * logged rather than thrown.
+ */
+async function clearCursorAgentPath(): Promise<void> {
+  try {
+    await updatePreferencesFile(() => ({ cursorAgentPath: '' }));
+  } catch (error) {
+    logMainProcessWarn(
+      '[cursor] Clearing the custom Cursor path failed',
+      error,
+    );
+  }
+}
+
+async function cancelCursorSetup(setupId: string): Promise<void> {
+  await cancelCursorSetupOnDaemon(setupId);
+}
+
 async function connectCursorImpl(
   signal: AbortSignal,
   progress: (status: CursorConnectionStatus) => void,
@@ -167,71 +199,174 @@ async function connectCursorImpl(
     phase: 'downloading',
     archiveBytes: artifactForRuntime().archiveBytes,
   };
-  const launch = await installer.install(signal, (phase, percent) =>
-    progress({ ...status, phase, percent }),
-  );
   signal.throwIfAborted();
-  // The vendor CLI never receives Canopy-managed secrets or user-configured
-  // runtime variables; it only needs the managed PATH and the private overlay.
-  const env = await prepareCursorRuntimeEnvironment(
-    getCursorRuntimeStateDir(),
-    cursorBaseEnvironment(),
-  );
-  await verifyInstalledVersion(launch, env, signal);
-  // Setup replaces whoever was signed in, so no read that began before it may
-  // commit afterwards.
-  invalidateCursorAccountCache();
-  const generation = accountGeneration;
-  let signIn = await readCursorSignIn(launch, env, signal);
-  // Setup signs in whenever the runtime is not already signed in. An unknown
-  // read is treated the same way here: `login` on a live session is harmless,
-  // unlike the sign-out an account change would run.
-  if (signIn.state !== 'signed-in') {
-    assertCursorSignInReachable(options);
-    const signingIn: CursorConnectionStatus = {
+  // From before reserve until this setup settles, no Disconnect an earlier
+  // version queued is sent, and one already sent has settled: it can never
+  // land after this setup's enable.
+  const endTransition = await beginDaemonOwnedTransition('cursorEnabled');
+  const setupId = randomUUID();
+  // Set before `setup.reserve` is sent: a reply lost after the send may still
+  // have committed the reservation, so cleanup cancels this setup whenever
+  // reserve was sent and enable was not confirmed. A cancel for a setup the
+  // daemon never reserved is only remembered there.
+  let reserveSent = false;
+  let enabled = false;
+  // enable was sent and not refused, but not confirmed either: it may have
+  // committed on a daemon that restarted before replying and so forgot this
+  // setup, which a cancel alone can no longer roll back.
+  let enableUnconfirmed = false;
+  let cancelSent: Promise<void> | undefined;
+  const releaseSetup = (): Promise<void> =>
+    (cancelSent ??= cancelCursorSetup(setupId).catch((error) => {
+      logMainProcessWarn(
+        '[cursor] Cancelling Cursor setup reservation failed',
+        error,
+      );
+    }));
+  const onAbort = (): void => {
+    void releaseSetup();
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    // core-daemon admits and reserves the setup and sets `cursorEnabled: false`
+    // before main installs or signs in (RC-10 / CAN-9909).
+    reserveSent = true;
+    try {
+      await instructCursorConnectionOnDaemon(
+        'core.cursor.connection.setup.reserve',
+        { setupId },
+        { signal },
+      );
+    } catch (error) {
+      // Nothing was sent, or the daemon answered with a refusal: there is no
+      // reservation to release.
+      if (
+        error instanceof CursorDaemonUnavailableError ||
+        error instanceof CursorDaemonRefusal
+      )
+        reserveSent = false;
+      throw error;
+    }
+    const launch = await installer.install(signal, (phase, percent) =>
+      progress({ ...status, phase, percent }),
+    );
+    signal.throwIfAborted();
+    // The vendor CLI never receives Canopy-managed secrets or user-configured
+    // runtime variables; it only needs the managed PATH and the private overlay.
+    const env = await prepareCursorRuntimeEnvironment(
+      getCursorRuntimeStateDir(),
+      cursorBaseEnvironment(),
+    );
+    await verifyInstalledVersion(launch, env, signal);
+    // Setup replaces whoever was signed in, so no read that began before it may
+    // commit afterwards.
+    invalidateCursorAccountCache();
+    const generation = accountGeneration;
+    let signIn = await readCursorSignIn(launch, env, signal);
+    // Setup signs in whenever the runtime is not already signed in. An unknown
+    // read is treated the same way here: `login` on a live session is harmless,
+    // unlike the sign-out an account change would run.
+    if (signIn.state !== 'signed-in') {
+      assertCursorSignInReachable(options);
+      const signingIn: CursorConnectionStatus = {
+        ...status,
+        installed: true,
+        phase: 'signing-in',
+      };
+      progress(signingIn);
+      await signInWithBrowser(
+        launch,
+        env,
+        signal,
+        cursorSignInLinkOpener(options, (signInUrl) =>
+          progress({ ...signingIn, signInUrl }),
+        ),
+      );
+      // `login` exiting cleanly is not proof of a session; require the CLI to
+      // report authentication before this app records the runtime as connected.
+      signIn = await readCursorSignIn(launch, env, signal);
+      if (signIn.state !== 'signed-in')
+        throw signInDidNotFinish(
+          'Cursor sign-in did not finish. Try connecting again.',
+        );
+    }
+    signal.throwIfAborted();
+    try {
+      await instructCursorConnectionOnDaemon(
+        'core.cursor.connection.enable',
+        { setupId },
+        { signal },
+      );
+    } catch (error) {
+      enableUnconfirmed = !(
+        error instanceof CursorDaemonUnavailableError ||
+        error instanceof CursorDaemonRefusal
+      );
+      throw error;
+    }
+    enabled = true;
+    // The completion boundary: a cancel from here on finds a finished setup,
+    // so nothing may roll this enable back behind a successful result.
+    signal.removeEventListener('abort', onAbort);
+    if (signal.aborted) {
+      // Cancelled before enable's reply: settle the cancel, turn Cursor off
+      // and report the cancellation, never success.
+      await cancelSent;
+      await instructCursorConnectionOnDaemon(
+        'core.cursor.connection.disconnect',
+        {},
+        { bypassLatch: true },
+      ).catch((error) => {
+        logMainProcessWarn(
+          '[cursor] Rolling back Cursor enable after abort failed',
+          error,
+        );
+      });
+      signal.throwIfAborted();
+    }
+    // Only a committed enable is newer than a Disconnect an earlier version
+    // queued; a setup that fails leaves that Disconnect queued.
+    await supersedeQueuedDaemonOwnedTurnOff('cursorEnabled');
+    await clearCursorAgentPath();
+    const connected: CursorConnectionStatus = {
       ...status,
       installed: true,
-      phase: 'signing-in',
+      enabled: true,
+      phase: 'connected',
+      account: signIn.account,
     };
-    progress(signingIn);
-    await signInWithBrowser(
-      launch,
-      env,
-      signal,
-      cursorSignInLinkOpener(options, (signInUrl) =>
-        progress({ ...signingIn, signInUrl }),
-      ),
-    );
-    // `login` exiting cleanly is not proof of a session; require the CLI to
-    // report authentication before this app records the runtime as connected.
-    signIn = await readCursorSignIn(launch, env, signal);
-    if (signIn.state !== 'signed-in')
-      throw signInDidNotFinish(
-        'Cursor sign-in did not finish. Try connecting again.',
-      );
+    if (generation === accountGeneration) {
+      cachedAccount = { account: signIn.account, readAt: Date.now() };
+      confirmCursorAccount(signIn.account, 'in_app');
+    }
+    progress(connected);
+    return connected;
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+    try {
+      await settleCursorSetup();
+    } finally {
+      endTransition();
+    }
   }
-  signal.throwIfAborted();
-  await updatePreferencesFile(() => ({
-    cursorEnabled: true,
-    cursorAgentPath: '',
-  }));
-  if (signal.aborted) {
-    await updatePreferencesFile(() => ({ cursorEnabled: false }));
-    signal.throwIfAborted();
+
+  async function settleCursorSetup(): Promise<void> {
+    if (!enabled && (reserveSent || cancelSent !== undefined)) {
+      await releaseSetup();
+    }
+    if (enableUnconfirmed) {
+      await instructCursorConnectionOnDaemon(
+        'core.cursor.connection.disconnect',
+        {},
+        { bypassLatch: true },
+      ).catch((error: unknown) => {
+        logMainProcessWarn(
+          '[cursor] Turning Cursor off after an unconfirmed enable failed',
+          error,
+        );
+      });
+    }
   }
-  const connected: CursorConnectionStatus = {
-    ...status,
-    installed: true,
-    enabled: true,
-    phase: 'connected',
-    account: signIn.account,
-  };
-  if (generation === accountGeneration) {
-    cachedAccount = { account: signIn.account, readAt: Date.now() };
-    confirmCursorAccount(signIn.account, 'in_app');
-  }
-  progress(connected);
-  return connected;
 }
 
 /** The version probe's tries: a cold first launch, then one longer retry. */
@@ -504,10 +639,6 @@ export function subscribeConfirmedCursorAccount(
   };
 }
 
-export function resetConfirmedCursorAccountForTests(): void {
-  confirmedAccountEmail = undefined;
-}
-
 function confirmCursorAccount(
   account: CursorAccount | null,
   via: 'in_app' | 'read',
@@ -686,8 +817,11 @@ export async function disconnectCursor(): Promise<void> {
   // Connecting again, even as the same account, is a new in-app sign-in.
   confirmedAccountEmail = null;
   await revokeCursorDelegations();
-  await updatePreferencesFile(() => ({
-    cursorEnabled: false,
-    cursorAgentPath: '',
-  }));
+  await instructCursorConnectionOnDaemon(
+    'core.cursor.connection.disconnect',
+    {},
+  );
+  // Done now: an earlier version's queued Disconnect has nothing left to do.
+  await supersedeQueuedDaemonOwnedTurnOff('cursorEnabled');
+  await clearCursorAgentPath();
 }

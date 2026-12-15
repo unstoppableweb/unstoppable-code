@@ -81,7 +81,6 @@ import { Stack } from '../primitives/Stack';
 import { AI_CREDITS_LABEL } from './aiCreditsLabel';
 import { EmptyState } from '../primitives/StatusBlocks';
 import { LockedModelRow, type LockedModelRowLock } from './LockedModelRow';
-import { ControlButton } from '../primitives/Button';
 import { Tooltip } from '../primitives/Tooltip';
 import { CompactToggleIndicator } from '../primitives/ToggleSwitch';
 
@@ -129,6 +128,22 @@ export function pickerChromeMenuHeightPx({
     gaps * PICKER_CHROME_GAP_PX
   );
 }
+
+/** Local, paired and cloud composers share the same picker layout. */
+export const COMPOSER_MODEL_PICKER_LAYOUT = {
+  vendorLabels: { anthropic: 'Claude', openai: 'Codex' },
+  tabs: {
+    chrome: 'picker',
+    allModelsTab: true,
+    leadingFavorites: true,
+  },
+  menu: {
+    // Keep about five models visible even when the provider rail is short.
+    menuMinHeightPx: pickerChromeMenuHeightPx({ railTabCount: 6 }),
+    highlightSelection: true,
+    footerGap: 'tight',
+  },
+} as const;
 
 /**
  * `capsule` is the composer chip both hosts render; `compact` is desktop's
@@ -216,9 +231,9 @@ const PICKER_GROUP_SPACING_CLASS = '[[data-picker-gap="3"]+&]:pt-3';
 /** Group of connect rows for harnesses that are not connected yet. */
 const CONNECT_SECTION_LABEL = 'Bring your subscription';
 
-/** Rows the search field enters with ArrowDown and ArrowUp. */
+/** The header toggle precedes the rows when the search field is empty. */
 const SEARCH_ENTRY_ROW_SELECTOR =
-  '[data-model-id]:not([hidden]):not([aria-disabled="true"]), [data-connect-harness]:not([hidden]):not([aria-disabled="true"])';
+  '[data-picker-auto-toggle]:enabled, [data-model-id]:not([hidden]):not([aria-disabled="true"]), [data-connect-harness]:not([hidden]):not([aria-disabled="true"])';
 
 /** Label bar widths for the three hosted-model placeholder rows. */
 const GATEWAY_PLACEHOLDER_WIDTHS = [
@@ -924,6 +939,10 @@ function sectionKeyFor(option: ModelCatalogOption): string {
   const provider = sectionProvider(option);
   if (provider) return `provider:${provider}`;
   const vendor = normalizedVendor(option);
+  // An owner's gateway other than its default heads its own section, under
+  // the gateway's name, while its rows keep the owner's vendor (CAN-10012).
+  if (vendor && option.aiGatewayId && option.defaultAiGateway === false)
+    return `${vendor}:gateway=${option.aiGatewayId}`;
   if (vendor) return vendor;
   return UNCLAIMED_VENDOR_KEY;
 }
@@ -1375,6 +1394,10 @@ export function ModelPickerMenu({
             (vendorLabels &&
             Object.prototype.hasOwnProperty.call(vendorLabels, key)
               ? vendorLabels[key]
+              : undefined) ??
+            // A non-default gateway's section goes by the gateway's name.
+            (key.includes(':gateway=')
+              ? option.familyLabel?.trim() || undefined
               : undefined) ??
             catalogFamilyLabels.get(key) ??
             sectionHeadingLabel(option),
@@ -2409,9 +2432,8 @@ export function ModelPickerMenu({
   };
   /**
    * The harness browser owns its keyboard (the menu runs `manual`), so the
-   * list moves focus between its own visible, enabled rows and section
-   * controls; a row's favorite star is not a stop. Above the first item is the
-   * search field the list is entered from.
+   * search field, Auto toggle and list share one arrow-key sequence.
+   * A row's favorite star is not a stop.
    */
   const moveListFocus = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
     if (
@@ -2453,6 +2475,32 @@ export function ModelPickerMenu({
     target.scrollIntoView?.({ block: 'nearest' });
   };
 
+  const availableHarnessesFor = (
+    option: ModelCatalogOption,
+  ): readonly ModelCatalogProvider[] =>
+    option.id !== autoModeOption?.id
+      ? (
+          harnessTabs?.runnableHarnesses ??
+          (
+            [
+              'claude',
+              'codex',
+              'cursor',
+              'copilot',
+              'opencode',
+              'ollama',
+            ] as const
+          )
+            .filter((id) => harnessPanelIds.includes(id))
+            .map((id) => ({ id, connected: true }))
+        )
+          .filter(
+            (harness) =>
+              harness.connected && optionBelongsToHarness(option, harness.id),
+          )
+          .map((harness) => harness.id)
+      : [];
+
   const renderHarnessOption = (
     option: ModelCatalogOption,
     hidden = false,
@@ -2462,29 +2510,7 @@ export function ModelPickerMenu({
   ): JSX.Element => {
     const inAll = harnessTabs?.allModelsTab && allLayoutActive && !modelSearch;
     const chosenHarness = inAll ? allHarnessChoices[option.id] : undefined;
-    const availableHarnesses =
-      option.id !== autoModeOption?.id
-        ? (
-            harnessTabs?.runnableHarnesses ??
-            (
-              [
-                'claude',
-                'codex',
-                'cursor',
-                'copilot',
-                'opencode',
-                'ollama',
-              ] as const
-            )
-              .filter((id) => harnessPanelIds.includes(id))
-              .map((id) => ({ id, connected: true }))
-          )
-            .filter(
-              (harness) =>
-                harness.connected && optionBelongsToHarness(option, harness.id),
-            )
-            .map((harness) => harness.id)
-        : [];
+    const availableHarnesses = availableHarnessesFor(option);
     resultHarness = chosenHarness ?? resultHarness;
     // A harness tab in the leading-stars layout marks every row with its own
     // icon, its own models included; the tab already fixes the harness.
@@ -2790,6 +2816,12 @@ export function ModelPickerMenu({
   // The compact picker carries Auto as a toggle in its search row instead of
   // a row leading the list, as the effort panel carries fast mode.
   const autoInList = harnessLeadsWithAuto && !pickerChrome;
+  const autoReason = autoUnavailable
+    ? autoOption?.unavailableReason
+    : undefined;
+  const autoLabel = autoReason
+    ? `${MODEL_PICKER_AUTO_LABEL}: ${autoReason}`
+    : MODEL_PICKER_AUTO_LABEL;
   const autoPressed =
     autoModeOption?.id === AUTO_ROW_ID
       ? autoSelected
@@ -2798,22 +2830,25 @@ export function ModelPickerMenu({
   const autoToggle =
     pickerChrome && autoModeOption && !modelSearch ? (
       <Tooltip
-        label={`${MODEL_PICKER_AUTO_LABEL}: ${
-          autoUnavailable && autoOption?.unavailableReason
-            ? autoOption.unavailableReason
-            : MODEL_PICKER_AUTO_DESCRIPTION.toLowerCase()
-        }`}
+        label={
+          autoReason
+            ? autoLabel
+            : `${MODEL_PICKER_AUTO_LABEL}: ${MODEL_PICKER_AUTO_DESCRIPTION.toLowerCase()}`
+        }
         delay="long"
       >
-        <ControlButton
+        <MenuControl
           presentation="icon-toggle"
           appearance={{
             pressed: autoPressed,
             labelled: true,
             offTone: 'accent',
           }}
-          aria-pressed={autoPressed}
-          aria-label={MODEL_PICKER_AUTO_LABEL}
+          data-picker-auto-toggle=""
+          choice={
+            autoActionable ? undefined : { type: 'radio', checked: autoPressed }
+          }
+          aria-label={autoLabel}
           disabled={autoUnavailable && !autoActionable}
           onClick={(): void => {
             // Already on: nothing changes, so the picker stays open.
@@ -2830,7 +2865,10 @@ export function ModelPickerMenu({
             />
           }
           <span aria-hidden="true">{MODEL_PICKER_AUTO_LABEL}</span>
-        </ControlButton>
+          {autoActionable ? (
+            <ArrowUpRightIcon size="sm" aria-hidden="true" />
+          ) : null}
+        </MenuControl>
       </Tooltip>
     ) : null;
   const railIconSize = PICKER_RAIL_GLYPH_SIZE;
@@ -3172,6 +3210,7 @@ export function ModelPickerMenu({
             </nav>
             <div
               className={`flex min-h-0 min-w-0 flex-1 flex-col ${pickerChrome ? 'pt-1' : ''}`}
+              onKeyDown={moveListFocus}
             >
               {pickerChrome ? (
                 <div
@@ -3217,6 +3256,11 @@ export function ModelPickerMenu({
                     ) : null}
                     {autoToggle}
                   </div>
+                  {autoToggle && autoReason ? (
+                    <p className="px-3 pb-1 text-xs fg-secondary">
+                      {autoReason}
+                    </p>
+                  ) : null}
                 </div>
               ) : (
                 <div className="shrink-0 px-3">
@@ -3350,7 +3394,7 @@ export function ModelPickerMenu({
                 !modelSearch &&
                 favoriteModels.length === 0 ? (
                 <>
-                  {harnessTabs.leadingFavorites && autoModeOption ? (
+                  {autoInList && autoModeOption ? (
                     // Same inset as the list content, so Auto does not move
                     // when the last favorite is removed.
                     <div className="-mr-1 shrink-0 px-1 pt-1">
@@ -3382,7 +3426,18 @@ export function ModelPickerMenu({
                   edgeFadeSize={8}
                   role="presentation"
                   edges={pickerChrome && !modelSearch ? 'right' : 'both'}
-                  gutter={pickerChrome ? 'none' : 'scrollbar'}
+                  // Leading stars already clear the rail. Billing and harness
+                  // controls at the other end still need the list's inset.
+                  clearRail={
+                    !pickerChrome ||
+                    catalog.some(
+                      (option) =>
+                        harnessTabs.billing?.modelIds.has(option.id) ||
+                        ((option.source === 'ai-gateway' ||
+                          activeHarnessTab === 'favorites') &&
+                          availableHarnessesFor(option).length > 1),
+                    )
+                  }
                   onScrollCapture={(event): void => {
                     // Chromium reports a scroll a frame after it happens. A
                     // pointer that already moved at this offset entered the
@@ -3402,7 +3457,6 @@ export function ModelPickerMenu({
                       setSuppressRowHover(false);
                     }
                   }}
-                  onKeyDown={moveListFocus}
                 >
                   {workspaceDefaultOption}
                   {workspaceDefaultOption === null &&

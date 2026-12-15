@@ -1,4 +1,13 @@
-import type { PreparedInboxNote } from './prepared-note';
+import type * as MemoryExplorer from '@canopy/memory-store/explorer';
+import type * as MemoryExplorerParser from './parse-runner';
+import { lstat, rm, unlink } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import type { BotId } from '@canopy/protocol/chat-targets';
+import { getBotMemoryDir, getDataDir } from '../../lib/paths';
+import { isErrnoException } from '../../lib/type-guards';
+import { waitForMemoryWrites } from '@canopy/memory-store/edit-coordination';
+import type { MemoryConsolidationStatusRead } from '@canopy/memory-store/consolidation-status';
+import type { PreparedInboxNote } from '@canopy/memory-store/store';
 import type {
   LocalMemoryConsolidationStatus,
   LocalMemoryDocument,
@@ -11,10 +20,19 @@ import type {
   SearchHit,
 } from '@canopy/desktop-shared/types';
 import type { BoundaryClip } from '@canopy/memory-consolidation/boundary-truncation';
-import type { ManualConsolidationOutcome } from './manual-consolidation-trigger';
-import type { LocalMemoryWriteTarget } from './explorer';
+import type {
+  LocalMemoryRestoreOptions,
+  ManualConsolidationOutcome,
+} from './manual-consolidation-trigger';
+import type { LocalMemoryWriteTarget } from '@canopy/memory-store/explorer';
 import { assertBotMemoryScopePathContained } from '@canopy/memory-store/memory-files';
-import type { LocalMemoryNoteOrigin } from './replica-hooks';
+import {
+  confirmDeviceLocalRouting,
+  LocalMemoryReplicaUnavailableError,
+  localMemoryReplicaHooks,
+  localMemoryRoutingSettled,
+  type LocalMemoryNoteOrigin,
+} from './replica-hooks';
 import {
   localMemoryScopeDir,
   resolveLocalMemoryScope,
@@ -37,6 +55,11 @@ import {
   usageEntryFor,
   type DeferredUsageKeys,
 } from './usage';
+
+/** Serves a persisted status read, or falls back to `inProcess`. */
+export type LocalMemoryConsolidationStatusRoute = (
+  inProcess: () => Promise<MemoryConsolidationStatusRead>,
+) => Promise<MemoryConsolidationStatusRead>;
 
 /**
  * Local memory behind one interface shaped like the planned `core.memory.*`
@@ -120,8 +143,14 @@ export interface LocalMemoryStore {
       text?: string;
     },
   ): Promise<LocalMemoryDocument>;
+  /**
+   * The scope's persisted status with this process's runs overlaid. `route`
+   * may serve the persisted read elsewhere (the daemon), falling back to the
+   * in-process read it is given.
+   */
   consolidationStatus(
     scope: LocalMemoryScopeRequest,
+    route?: LocalMemoryConsolidationStatusRoute,
   ): Promise<LocalMemoryConsolidationStatus>;
   /**
    * A consolidation the user asked for, queued and recorded. Background
@@ -142,6 +171,7 @@ export interface LocalMemoryStore {
     scope: LocalMemoryScopeRequest,
     snapshotId: string,
     precondition?: () => Promise<void>,
+    options?: LocalMemoryRestoreOptions,
   ): Promise<LocalMemorySnapshotRestoreResponse>;
   /** Counts a use of each file now. */
   recordUsage(
@@ -158,8 +188,37 @@ export interface LocalMemoryStore {
   seedUsage(scope: LocalMemoryScopeRequest, fileKey: string): Promise<void>;
 }
 
+function loadExplorer(): Promise<typeof MemoryExplorer> {
+  return import('@canopy/memory-store/explorer');
+}
+
+function loadExplorerParser(): Promise<typeof MemoryExplorerParser> {
+  return import('./parse-runner');
+}
+
 function dir(scope: LocalMemoryScopeRequest): string {
   return localMemoryScopeDir(scope);
+}
+
+/** An account scope's folder once its routing is known (replica-hooks). */
+async function settledLocalMemoryScope(
+  scope: LocalMemoryScopeRequest,
+): Promise<LocalMemoryWriteTarget> {
+  await localMemoryRoutingSettled();
+  const target = resolveLocalMemoryScope(scope);
+  if (target.location !== 'device-local') return target;
+  return {
+    ...target,
+    beforeCommit: async (): Promise<void> => {
+      await confirmDeviceLocalRouting();
+      const current = resolveLocalMemoryScope(scope);
+      if (
+        current.dir !== target.dir ||
+        current.signedInAccountId !== target.signedInAccountId
+      )
+        throw new LocalMemoryReplicaUnavailableError();
+    },
+  };
 }
 
 type BotMemoryScopeRequest = Extract<LocalMemoryScopeRequest, { scope: 'bot' }>;
@@ -233,7 +292,7 @@ async function admittedBotWriteTarget(
 async function listWithUsage(
   scopeDir: string,
 ): Promise<LocalMemoryFileSummary[]> {
-  const { listLocalMemoryFiles } = await import('./explorer');
+  const { listLocalMemoryFiles } = await loadExplorer();
   const [files, usage] = await Promise.all([
     listLocalMemoryFiles(scopeDir),
     readUsage(scopeDir).catch(() => null),
@@ -338,60 +397,79 @@ export const localMemoryStore: LocalMemoryStore = {
     return listWithUsage(dir(scope));
   },
   readDocument: async (scope, fileKey) => {
-    if (scope.scope === 'bot') {
-      const target = await resolveContainedBotScope(scope);
-      const { readLocalMemoryDocument } = await import('./explorer');
-      return admittedBotRead(
-        scope,
-        readLocalMemoryDocument(target.dir, fileKey),
-      );
-    }
-    const { readLocalMemoryDocument } = await import('./explorer');
-    return readLocalMemoryDocument(dir(scope), fileKey);
+    const target =
+      scope.scope === 'bot' ? await resolveContainedBotScope(scope) : null;
+    const { readLocalMemoryDocument } = await loadExplorer();
+    const { parseMemoryDocumentInWorker } = await loadExplorerParser();
+    const document = readLocalMemoryDocument(
+      target?.dir ?? dir(scope),
+      fileKey,
+      parseMemoryDocumentInWorker,
+    );
+    return scope.scope === 'bot' ? admittedBotRead(scope, document) : document;
   },
   writeDocument: async (scope, request) => {
-    if (scope.scope === 'bot') {
-      const target = await admittedBotWriteTarget(scope);
-      const { updateLocalMemoryFile } = await import('./explorer');
-      return updateLocalMemoryFile(target, request);
-    }
-    const target = resolveLocalMemoryScope(scope);
-    const { updateLocalMemoryFile } = await import('./explorer');
-    return updateLocalMemoryFile(target, request);
+    const target =
+      scope.scope === 'bot'
+        ? await admittedBotWriteTarget(scope)
+        : await settledLocalMemoryScope(scope);
+    const { updateLocalMemoryFile } = await loadExplorer();
+    const { parseMemoryDocumentInWorker } = await loadExplorerParser();
+    return updateLocalMemoryFile(
+      { ...target, replicaHooks: localMemoryReplicaHooks() },
+      request,
+      parseMemoryDocumentInWorker,
+    );
   },
   deleteDocument: async (scope, request) => {
-    if (scope.scope === 'bot') {
-      const target = await admittedBotWriteTarget(scope);
-      const { deleteLocalMemoryFile } = await import('./explorer');
-      return deleteLocalMemoryFile(target, request);
-    }
-    const target = resolveLocalMemoryScope(scope);
-    const { deleteLocalMemoryFile } = await import('./explorer');
-    return deleteLocalMemoryFile(target, request);
+    const target =
+      scope.scope === 'bot'
+        ? await admittedBotWriteTarget(scope)
+        : await settledLocalMemoryScope(scope);
+    const { deleteLocalMemoryFile } = await loadExplorer();
+    return deleteLocalMemoryFile(
+      { ...target, replicaHooks: localMemoryReplicaHooks() },
+      request,
+    );
   },
   mutateItem: async (scope, request) => {
-    if (scope.scope === 'bot') {
-      const target = await admittedBotWriteTarget(scope);
-      const { mutateLocalMemoryItem } = await import('./explorer');
-      return mutateLocalMemoryItem(target, request);
-    }
-    const target = resolveLocalMemoryScope(scope);
-    const { mutateLocalMemoryItem } = await import('./explorer');
-    return mutateLocalMemoryItem(target, request);
+    const target =
+      scope.scope === 'bot'
+        ? await admittedBotWriteTarget(scope)
+        : await settledLocalMemoryScope(scope);
+    const { mutateLocalMemoryItem } = await loadExplorer();
+    const { parseMemoryDocumentInWorker } = await loadExplorerParser();
+    return mutateLocalMemoryItem(
+      { ...target, replicaHooks: localMemoryReplicaHooks() },
+      request,
+      parseMemoryDocumentInWorker,
+    );
   },
-  consolidationStatus: async (scope) => {
+  consolidationStatus: async (scope, route) => {
+    const readStatus = async (
+      scopeDir: string,
+    ): Promise<LocalMemoryConsolidationStatus> => {
+      const [
+        { readMemoryConsolidationStatus },
+        { isLocalMemoryConsolidationRunning, isLocalMemoryRebuildRunning },
+      ] = await Promise.all([
+        import('@canopy/memory-store/consolidation-status'),
+        import('./consolidation-run-tracker'),
+      ]);
+      const read = (): Promise<MemoryConsolidationStatusRead> =>
+        readMemoryConsolidationStatus(scopeDir, getDataDir());
+      const status = await (route ? route(read) : read());
+      return {
+        ...status,
+        running: status.running || isLocalMemoryConsolidationRunning(scopeDir),
+        rebuilding: status.rebuilding || isLocalMemoryRebuildRunning(scopeDir),
+      };
+    };
     if (scope.scope === 'bot') {
       const target = await resolveContainedBotScope(scope);
-      const { readLocalMemoryConsolidationStatus } =
-        await import('./consolidation-status');
-      return admittedBotRead(
-        scope,
-        readLocalMemoryConsolidationStatus(target.dir),
-      );
+      return admittedBotRead(scope, readStatus(target.dir));
     }
-    const { readLocalMemoryConsolidationStatus } =
-      await import('./consolidation-status');
-    return readLocalMemoryConsolidationStatus(dir(scope));
+    return readStatus(dir(scope));
   },
   consolidateNow: async (scope) => {
     const { runManualLocalMemoryConsolidation } =
@@ -414,15 +492,23 @@ export const localMemoryStore: LocalMemoryStore = {
       await import('@canopy/memory-store/memory-snapshots');
     return listLocalMemorySnapshots(dir(scope));
   },
-  restoreSnapshot: async (scope, snapshotId, precondition) => {
+  restoreSnapshot: async (scope, snapshotId, precondition, options) => {
     const { restoreManualLocalMemorySnapshot } =
       await import('./manual-consolidation-trigger');
-    return restoreManualLocalMemorySnapshot(scope, snapshotId, precondition);
+    return restoreManualLocalMemorySnapshot(
+      scope,
+      snapshotId,
+      precondition,
+      options,
+    );
   },
   recordUsage: async (scope, fileKeys) => {
     if (scope.scope === 'bot') {
       const target = await resolveContainedBotScope(scope);
-      return recordUsage(target.dir, fileKeys);
+      const { isBotMemoryAdmitted } = await import('./policy');
+      return recordUsage(target.dir, fileKeys, () =>
+        isBotMemoryAdmitted(scope.botId),
+      );
     }
     return recordUsage(dir(scope), fileKeys);
   },
@@ -432,8 +518,35 @@ export const localMemoryStore: LocalMemoryStore = {
   seedUsage: async (scope, fileKey) => {
     if (scope.scope === 'bot') {
       const target = await resolveContainedBotScope(scope);
-      return seedEntry(target.dir, fileKey);
+      const { isBotMemoryAdmitted } = await import('./policy');
+      return seedEntry(target.dir, fileKey, () =>
+        isBotMemoryAdmitted(scope.botId),
+      );
     }
     return seedEntry(dir(scope), fileKey);
   },
 };
+
+/**
+ * BOTS-27: the purge of a deleted Bot removes its memory folder and the
+ * Bot's data directory around it (`<data>/bots/<botId>/`). It waits for this
+ * process's writes to the scope first. No new write starts: the memory policy
+ * refuses every memory operation of a deleted Bot, and the purge runs only
+ * once its retention window has passed. A link at the data directory's root
+ * is removed, never followed; an absent directory is fine.
+ */
+export async function removeDeletedBotMemory(botId: BotId): Promise<void> {
+  const key = resolve(getBotMemoryDir(botId));
+  await waitForMemoryWrites(key);
+  const botDataDir = dirname(key);
+  try {
+    if ((await lstat(botDataDir)).isSymbolicLink()) {
+      await unlink(botDataDir);
+      return;
+    }
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'ENOENT') return;
+    throw error;
+  }
+  await rm(botDataDir, { recursive: true, force: true });
+}

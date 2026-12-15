@@ -15,3 +15,10 @@ export {
   marketplaceCatalogSource,
   type GitHubRepositoryParser,
 } from './plugin-cache-sources';
+export {
+  computeMcpToolsSourceFingerprint,
+  type ComputeMcpToolsSourceFingerprintInput,
+  type FindMcpAccountConnection,
+  type McpAccountConnectionLookupTarget,
+  type McpToolsSourceFingerprintAccountConnection,
+} from './mcp-server-fingerprint';

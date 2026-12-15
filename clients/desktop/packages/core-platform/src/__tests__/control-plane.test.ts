@@ -47,10 +47,12 @@ import {
   type CanopyRuntimeStreams,
   type CanopyStreamHandle,
   type PlatformEndpointListener,
+  type PlatformPipePeer,
   type PlatformUnixSocketAddress,
 } from '@canopy/core-runtime';
 import {
   acceptCanopyFramedConnections,
+  canopyWindowsPipeClaimAuthorized,
   createCanopyOwnerHandover,
   createCanopyOwnerProofVerifier,
   serveCanopyControlStream,
@@ -1126,6 +1128,58 @@ posix('daemon control plane over a Unix socket', () => {
     }
   });
 
+  it('keeps a full connection renewing its lease (CAN-10106)', async () => {
+    const daemon = await controlPlane({ maxActiveRequests: 2 });
+    try {
+      const { client } = await connect(daemon.path);
+      await call(client, initialize(1));
+      const acquired = await call(client, {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'core.client.lease.acquire',
+        params: { ...ACQUIRE, _meta: { idempotencyKey: 'full' } },
+      });
+      expect(acquired.error).toBeUndefined();
+      // Two open streams fill both request slots.
+      for (const id of [3, 4])
+        await client.send({
+          jsonrpc: '2.0',
+          id,
+          method: 'core.runtime.events',
+          params: { cursor: null },
+        });
+      for (const [id, method, params] of [
+        [5, 'core.runtime.health.get', {}],
+        [
+          6,
+          'core.client.lease.renew',
+          { expectedRevision: 0, interactive: false, foreground: true },
+        ],
+      ] as const)
+        await client.send({ jsonrpc: '2.0', id, method, params });
+      const answers = new Map<unknown, unknown>();
+      while (answers.size < 2) {
+        const message = await client.receive();
+        if (!('id' in message) || 'method' in message) continue;
+        if (message.id === 5 || message.id === 6)
+          answers.set(
+            message.id,
+            'error' in message
+              ? decodeCanopyError(message.error).kind
+              : message.id === 6
+                ? `revision ${String((message.result as { revision?: unknown }).revision)}`
+                : 'ok',
+          );
+      }
+      // An ordinary request is still refused; the lease renew is served.
+      expect(answers.get(5)).toBe('resource_exhausted');
+      expect(answers.get(6)).toBe('revision 1');
+      client.close();
+    } finally {
+      await daemon.close();
+    }
+  });
+
   it('serves core.runtime.health.get to the lane K client', async () => {
     const daemon = await controlPlane();
     try {
@@ -1600,6 +1654,8 @@ posix('lease-bound operations', () => {
       readonly grants?: readonly CanopyCallerDescriptor['grants'][number][];
       readonly sameKeyFencedOperations?: readonly string[];
       readonly leaseBoundOperations?: readonly string[];
+      /** Operations whose error schema declares `core.runtime.notAdmitted`. */
+      readonly declaringNotAdmitted?: readonly string[];
     } = {},
   ): Promise<
     Awaited<ReturnType<typeof controlPlane>> & {
@@ -1611,7 +1667,11 @@ posix('lease-bound operations', () => {
     const kernel = await leasedKernel();
     const daemon = await controlPlane({
       dispatcher: kernel.runtime.dispatcher,
-      operations: kernel.runtime.operations,
+      operations: kernel.runtime.operations.map((operation) =>
+        options.declaringNotAdmitted?.includes(operation.name)
+          ? { ...operation, declaresNotAdmitted: true }
+          : operation,
+      ),
       leaseBoundOperations: Object.keys(WORKER_QUERY_DEFINITIONS),
       ...(options.leaseBoundOperations && {
         leaseBoundOperations: options.leaseBoundOperations,
@@ -1692,6 +1752,33 @@ posix('lease-bound operations', () => {
     message: 'This operation requires a live client lease on this connection.',
     retry: { kind: 'never' },
   };
+
+  // CAN-9912: clients branch on kind and code, never on the message, so a
+  // call refused for want of a lease, which never ran, says so in a code for
+  // the operations whose error schema declares it; the rest stay code-free.
+  it('codes a missing-lease refusal only for operations that declare core.runtime.notAdmitted', async () => {
+    const daemon = await leasedPlane({
+      declaringNotAdmitted: ['worker.filesystem.roots.list'],
+    });
+    try {
+      const peer = await daemon.open();
+      expect(refusal(await read(peer))).toEqual({
+        ...REQUIRED,
+        code: 'core.runtime.notAdmitted',
+      });
+      expect(
+        refusal(
+          await peer.request('worker.filesystem.directory.list', {
+            scope: { workspaceId: 'v' },
+            fileRootId: 'root',
+            relativePath: '',
+          }),
+        ),
+      ).toEqual(REQUIRED);
+    } finally {
+      await daemon.close();
+    }
+  });
 
   // CAN-5496: the peer's `_execution` reaches the handler as call input for
   // an accepting operation, never as params, and is refused elsewhere.
@@ -4059,6 +4146,7 @@ posix('daemon owner handover over a socket (CAN-6986)', () => {
   async function controlPlane(options: {
     readonly handover?: CanopyOwnerHandover;
     readonly socketPeer?: (fd: number) => { uid: number; pid: number } | null;
+    readonly pipePeer?: () => PlatformPipePeer | null;
   }): Promise<{ path: string; identities: CanopyControlConnectionIdentity[] }> {
     const listener = await bindListener();
     const runtime = await startedKernel();
@@ -4083,6 +4171,7 @@ posix('daemon owner handover over a socket (CAN-6986)', () => {
         ownerHandover: options.handover,
       }),
       ...(options.socketPeer && { socketPeer: options.socketPeer }),
+      ...(options.pipePeer && { pipePeer: options.pipePeer }),
       buildVersion: '0.0.0-test',
       idleGrace: { graceMs: 30_000 },
       onIdle: () => undefined,
@@ -4378,12 +4467,231 @@ posix('daemon owner handover over a socket (CAN-6986)', () => {
     await owner.query('core.runtime.health.get', {});
   });
 
+  it('Windows: reads the pipe client at the claim, after its input, and takes over only on the allowed token (CAN-6986 PR5)', async () => {
+    const secret = randomBytes(32);
+    const subject = createCanopyOwnerHandover({
+      secret,
+      dataRootHash: AUTH.dataRootHash,
+      owner: DEAD_OWNER,
+      windowsPipe: true,
+      inspectProcess: (pid) => Promise.resolve(running(pid)),
+    });
+    teardown.push(() => Promise.resolve(subject.dispose()));
+    let peer: PlatformPipePeer | null = null;
+    let reads = 0;
+    const daemon = await controlPlane({
+      handover: subject,
+      pipePeer: () => {
+        reads += 1;
+        if (peer === null) throw new Error('capture failed');
+        return peer;
+      },
+    });
+    const reopened = await client(daemon.path);
+    // Nothing reads the pipe peer at accept or through the handshake.
+    expect(reads).toBe(0);
+    const claim = (): Promise<unknown> =>
+      reopened.instruction('core.runtime.claimOwner', {
+        secret: randomBytes(32).toString('hex'),
+      });
+    // A failed capture refuses; it is never trust.
+    await expect(claim()).rejects.toMatchObject({
+      payload: { code: CORE_RUNTIME_CLAIM_OWNER_CODES.peerRefused },
+    });
+    peer = { ...WINDOWS_PEER, belowServer: true };
+    await expect(claim()).rejects.toMatchObject({
+      payload: { code: CORE_RUNTIME_CLAIM_OWNER_CODES.peerRefused },
+    });
+    expect(reads).toBe(2);
+    // The refusals kept the spawn's owner.
+    await client(daemon.path, (id) =>
+      createCanopyOwnerProof(secret, id, AUTH.dataRootHash),
+    );
+    peer = WINDOWS_PEER;
+    const next = randomBytes(32);
+    expect(
+      await reopened.instruction('core.runtime.claimOwner', {
+        secret: next.toString('hex'),
+      }),
+    ).toEqual({ ownerGeneration: 1 });
+    const owner = await client(daemon.path, (id) =>
+      createCanopyOwnerProof(next, id, AUTH.dataRootHash),
+    );
+    await owner.query('core.runtime.health.get', {});
+  });
+
   it('is not offered without a handover', async () => {
     const daemon = await controlPlane({});
     const plain = await client(daemon.path);
     expect(plain.manifest.has('operations', 'core.runtime.claimOwner')).toBe(
       false,
     );
+  });
+});
+
+/** A Windows pipe client that may take over: same user and session, not below. */
+const WINDOWS_PEER: PlatformPipePeer = {
+  trust: 'same-user',
+  pid: process.pid,
+  sessionId: 1,
+  integrity: 0x2000,
+  elevated: false,
+  sameSession: true,
+  belowServer: false,
+};
+
+/**
+ * CAN-6986 PR5: the Windows takeover authorizes on token facts only. Runs on
+ * every OS; the pipe read itself is covered by the Windows native contracts
+ * and the windows-2022 packaged smoke.
+ */
+describe('Windows owner takeover by pipe token (CAN-6986)', () => {
+  const PEER_REFUSED = CORE_RUNTIME_CLAIM_OWNER_CODES.peerRefused;
+  const PIPE_HASH = 'c'.repeat(64);
+  const DEAD = { pid: 2 ** 22 + 17, startIdentity: 'gone' };
+  const ALIVE = { state: 'running', startIdentity: 'claimant' } as const;
+
+  function windowsHandover(): {
+    readonly subject: CanopyOwnerHandover;
+    readonly secret: Buffer;
+  } {
+    const secret = randomBytes(32);
+    const subject = createCanopyOwnerHandover({
+      secret,
+      dataRootHash: PIPE_HASH,
+      owner: DEAD,
+      windowsPipe: true,
+      inspectProcess: (pid) =>
+        Promise.resolve(pid === DEAD.pid ? { state: 'absent' } : ALIVE),
+    });
+    return { subject, secret };
+  }
+
+  const refused: readonly [string, unknown][] = [
+    ['belowServer true', { ...WINDOWS_PEER, belowServer: true }],
+    ['belowServer unread', { ...WINDOWS_PEER, belowServer: null }],
+    ['unidentified', { ...WINDOWS_PEER, trust: 'unidentified' }],
+    [
+      'unidentified, every fact null',
+      {
+        trust: 'unidentified',
+        pid: process.pid,
+        sessionId: null,
+        integrity: null,
+        elevated: null,
+        sameSession: null,
+        belowServer: null,
+      },
+    ],
+    ['another user', { ...WINDOWS_PEER, trust: 'foreign-user' }],
+    ['low integrity', { ...WINDOWS_PEER, trust: 'low-integrity' }],
+    ['sandboxed', { ...WINDOWS_PEER, trust: 'sandboxed' }],
+    ['another session', { ...WINDOWS_PEER, sameSession: false }],
+    ['session unread', { ...WINDOWS_PEER, sameSession: null }],
+    ['pid only', { pid: process.pid }],
+    ['truthy, not true', { ...WINDOWS_PEER, sameSession: 1, belowServer: 0 }],
+    ['malformed', 'same-user'],
+    ['null', null],
+  ];
+
+  it('allows only same-user, not below the daemon, in its session', () => {
+    expect(canopyWindowsPipeClaimAuthorized(WINDOWS_PEER)).toBe(true);
+    // Elevation and the pid are not authority; belowServer carries elevation.
+    expect(
+      canopyWindowsPipeClaimAuthorized({
+        ...WINDOWS_PEER,
+        pid: null,
+        elevated: true,
+      }),
+    ).toBe(true);
+    for (const [, peer] of refused)
+      expect(canopyWindowsPipeClaimAuthorized(peer)).toBe(false);
+  });
+
+  it('takes over from a dead owner for the allowed token', async () => {
+    const { subject, secret } = windowsHandover();
+    const next = randomBytes(32);
+    try {
+      await expect(
+        subject.claim({
+          peer: { pipe: WINDOWS_PEER },
+          secret: next.toString('hex'),
+        }),
+      ).resolves.toEqual({ ownerGeneration: 1 });
+      expect(
+        subject.verifier.verify(
+          'c',
+          createCanopyOwnerProof(next, 'c', PIPE_HASH),
+        ),
+      ).toBe(true);
+      expect(
+        subject.verifier.verify(
+          'c',
+          createCanopyOwnerProof(secret, 'c', PIPE_HASH),
+        ),
+      ).toBe(false);
+    } finally {
+      subject.dispose();
+    }
+  });
+
+  it.each(refused)('refuses %s and keeps the owner', async (_label, pipe) => {
+    const { subject, secret } = windowsHandover();
+    try {
+      await expect(
+        subject.claim({
+          peer: { pipe: pipe as PlatformPipePeer },
+          secret: randomBytes(32).toString('hex'),
+        }),
+      ).rejects.toMatchObject({ payload: { code: PEER_REFUSED } });
+      expect(
+        subject.verifier.verify(
+          'c',
+          createCanopyOwnerProof(secret, 'c', PIPE_HASH),
+        ),
+      ).toBe(true);
+    } finally {
+      subject.dispose();
+    }
+  });
+
+  it('refuses an allowed token without a usable pid, a POSIX uid peer, and no peer at all', async () => {
+    const { subject } = windowsHandover();
+    try {
+      for (const peer of [
+        { pipe: { ...WINDOWS_PEER, pid: null } },
+        { pipe: { ...WINDOWS_PEER, pid: 0 } },
+        { uid: 0, pid: process.pid },
+        null,
+        undefined,
+      ])
+        await expect(
+          subject.claim({ peer, secret: randomBytes(32).toString('hex') }),
+        ).rejects.toMatchObject({ payload: { code: PEER_REFUSED } });
+    } finally {
+      subject.dispose();
+    }
+  });
+
+  it('a POSIX handover refuses a pipe peer, however trusted', async () => {
+    const subject = createCanopyOwnerHandover({
+      secret: randomBytes(32),
+      dataRootHash: PIPE_HASH,
+      owner: DEAD,
+      uid: 0,
+      inspectProcess: (pid) =>
+        Promise.resolve(pid === DEAD.pid ? { state: 'absent' } : ALIVE),
+    });
+    try {
+      await expect(
+        subject.claim({
+          peer: { pipe: WINDOWS_PEER },
+          secret: randomBytes(32).toString('hex'),
+        }),
+      ).rejects.toMatchObject({ payload: { code: PEER_REFUSED } });
+    } finally {
+      subject.dispose();
+    }
   });
 });
 
@@ -4448,7 +4756,7 @@ describe('daemon owner credential (CAN-5771)', () => {
         dataRoot: ownerRoot,
         runtimeMode: 'dev',
         executable: process.execPath,
-        platform: 'darwin',
+        platform: process.platform === 'win32' ? 'win32' : 'darwin',
         supervision: {
           childEnvironment: () => ({ PATH: '/usr/bin' }),
           inspectProcess: () => Promise.resolve({ state: 'absent' }),
@@ -4517,8 +4825,52 @@ describe('daemon owner credential (CAN-5771)', () => {
     expect(migrationRequest?.environment.CANOPY_DAEMON_CLAIM_HANDOFF).toBe(
       'stdin-migration-v1',
     );
-    expect(migrationRotate).not.toHaveBeenCalled();
+    // CAN-9055 B3-pre: a migration launch is owned too. Its handoff carries
+    // the secret this spawn rotated beside the migration bearer, and the
+    // spawn is recorded, so the owner session can claim the daemon.
+    expect(migrationRotate).toHaveBeenCalledTimes(1);
+    const migrationHandoff: unknown = JSON.parse(migrationRequest?.stdin ?? '');
+    expect(migrationHandoff).toEqual({
+      claim: null,
+      auth: { secret: anySecret, dataRootHash: anySecret },
+      owner: { secret: anySecret },
+    });
+    const migrationSecret = String(migrationRotate.mock.results[0]?.value);
+    expect(
+      Reflect.get(
+        Object(Reflect.get(Object(migrationHandoff), 'owner')),
+        'secret',
+      ) === migrationSecret,
+    ).toBe(true);
+    expect(migrationCredential.spawnedPid()).toBe(4321);
     await migrationLaunch.ports.supervisor.terminateDaemon(migrated, signal);
+
+    // A migration launch keeps the launcher's handover too (CAN-6986).
+    const handoverSpawn = jest.fn<
+      ReturnType<CanopyDaemonMigrationLaunch['spawn']>,
+      Parameters<CanopyDaemonMigrationLaunch['spawn']>
+    >(() => Promise.resolve(child));
+    const handoverCredential = createDaemonOwnerCredential();
+    const handoverLaunch = host({
+      ownerCredential: handoverCredential,
+      ownerHandover: {
+        process: { pid: 4242, startIdentity: 'launcher-start' },
+      },
+      migration: { spawn: handoverSpawn },
+    });
+    const handedOver = await handoverLaunch.ports.supervisor.spawnDaemon({
+      executable: process.execPath,
+      args: ['--migration-channel'],
+      signal,
+    });
+    const [handoverRequest] = handoverSpawn.mock.calls[0] ?? [];
+    expect(JSON.parse(handoverRequest?.stdin ?? '')).toEqual({
+      claim: null,
+      auth: { secret: anySecret, dataRootHash: anySecret },
+      owner: { secret: anySecret, pid: 4242, startIdentity: 'launcher-start' },
+    });
+    expect(handoverCredential.spawnedPid()).toBe(4321);
+    await handoverLaunch.ports.supervisor.terminateDaemon(handedOver, signal);
   });
 });
 
@@ -4614,5 +4966,116 @@ describe('desktop peer proof wiring (CAN-7201)', () => {
     expect(verifier.verify('connection-1', proof)).toBe(false);
     credential.rotate();
     expect(credential.peerProof(DATA_ROOT_HASH)).toBeUndefined();
+  });
+});
+
+posix('cancellable queries at the control plane (CAN-9199)', () => {
+  const SEARCH = 'core.chat.transcript.search';
+  const LIST = 'worker.git.branch.list';
+
+  it('aborts a search only on its own cancel, never a branch list, and takes the cancel at the in-flight limit', async () => {
+    const { runtime, shutdown } = await startedKernel();
+    const running = new Map<string, AbortSignal>();
+    const daemon = await controlPlane({
+      maxActiveRequests: 2,
+      operations: [
+        ...runtime.operations,
+        { name: SEARCH, kind: 'query', declaresMeta: false },
+        { name: LIST, kind: 'query', declaresMeta: false },
+      ],
+      dispatcher: {
+        ...runtime.dispatcher,
+        query: async (
+          method: string,
+          params: unknown,
+          options: { readonly signal?: AbortSignal },
+        ): Promise<unknown> => {
+          if (method !== SEARCH && method !== LIST) {
+            const answer: unknown = await runtime.dispatcher.query(
+              method as never,
+              params as never,
+              options as never,
+            );
+            if (method !== 'core.runtime.manifest.get') return answer;
+            // Advertise the two test queries like any served query.
+            const manifest = answer as {
+              operations: Array<{ name: string; kind: string }>;
+            };
+            const query = manifest.operations.find(
+              ({ kind }) => kind === 'query',
+            );
+            if (!query) throw new Error('No query to copy.');
+            return {
+              ...manifest,
+              operations: [
+                ...manifest.operations,
+                { ...query, name: SEARCH, requiredGrants: [] },
+                { ...query, name: LIST, requiredGrants: [] },
+              ],
+            };
+          }
+          const signal = options.signal ?? new AbortController().signal;
+          running.set(method, signal);
+          return new Promise((_resolve, reject) =>
+            signal.addEventListener(
+              'abort',
+              () =>
+                reject(
+                  new CanopyOperationError({
+                    kind: 'cancelled',
+                    message: 'Cancelled.',
+                    retry: { kind: 'never' },
+                  }),
+                ),
+              { once: true },
+            ),
+          );
+        },
+      } as unknown as CanopyDispatcher,
+    });
+    try {
+      const { client } = await connect(daemon.path);
+      const peer = rpcPeer(client);
+      await peer.request('core.runtime.initialize', {
+        client: {
+          name: 'test',
+          version: '0',
+          protocolVersions: [1],
+          capabilities: [],
+        },
+      });
+      // rpcPeer numbers requests from 2; initialize took 2.
+      const search = peer.request(SEARCH, { query: 'needle' });
+      const list = peer.request(LIST, {});
+      for (let tries = 0; tries < 200 && running.size < 2; tries += 1)
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      expect([...running.keys()].sort()).toEqual([SEARCH, LIST].sort());
+      const notify = (
+        method: CanopyOperationName,
+        requestId: number,
+      ): Promise<void> =>
+        client.send({ jsonrpc: '2.0', method, params: { requestId } });
+      // Crossed cancels (each names the other operation's request) abort
+      // nothing, even with the connection at its in-flight limit.
+      await notify('core.chat.transcript.search.cancel', 4);
+      await notify('worker.git.branch.list.cancel', 3);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(running.get(SEARCH)?.aborted).toBe(false);
+      expect(running.get(LIST)?.aborted).toBe(false);
+      // The search's own cancel stops it and nothing else.
+      await notify('core.chat.transcript.search.cancel', 3);
+      expect(decodeCanopyError((await search).error)).toMatchObject({
+        kind: 'cancelled',
+      });
+      expect(running.get(LIST)?.aborted).toBe(false);
+      await notify('worker.git.branch.list.cancel', 4);
+      expect(decodeCanopyError((await list).error)).toMatchObject({
+        kind: 'cancelled',
+      });
+      client.close();
+    } finally {
+      await daemon.close();
+      await shutdown.release();
+    }
   });
 });

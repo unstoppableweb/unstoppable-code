@@ -4,6 +4,7 @@ import {
   parseDesktopOrgProjectDeepLink,
   parseDesktopSettingsDeepLink,
   parseDesktopShareDeepLink,
+  parseDesktopShareUpdateRequiredDeepLink,
   type DesktopBillingDeepLink,
   type DesktopDeepLink,
 } from '@canopy/protocol';
@@ -179,7 +180,9 @@ export function handleDeepLinkUrl(
       parseDesktopOrgProjectDeepLink(rawUrl, scheme) ??
       parseDesktopRemoteControlDeepLink(rawUrl, scheme) ??
       parseDesktopSettingsDeepLink(rawUrl, scheme) ??
-      parseDesktopShareDeepLink(rawUrl, scheme),
+      parseDesktopShareDeepLink(rawUrl, scheme) ??
+      // CAN-10074: a share kind newer than this build asks for an update.
+      parseDesktopShareUpdateRequiredDeepLink(rawUrl, scheme),
     null,
   );
   if (link === null) return;

@@ -165,6 +165,14 @@ export interface ModelCatalogOption {
    * on older hosts; the picker then shows the generic gateway glyph.
    */
   gatewayPresetId?: string;
+  /**
+   * For an `org-gateway` row, the owner's gateway that serves it (CAN-10012),
+   * so a picker gives each gateway its own tab. Absent where the owner has
+   * only one gateway and on older hosts.
+   */
+  aiGatewayId?: string;
+  /** False for a gateway other than its owner's default. */
+  defaultAiGateway?: boolean;
   /** True when this exact model has a host-declared Fast-mode route. */
   supportsFastMode?: boolean;
   /** `'model'` for a plain provider model, `'agent'` for a custom Agent. */

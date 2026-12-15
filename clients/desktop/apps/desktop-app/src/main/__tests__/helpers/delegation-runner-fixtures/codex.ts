@@ -4,7 +4,7 @@ import type { DelegationTranscriptPort } from '@canopy/desktop-shared/node/deleg
 import {
   createCodexDelegationRunner,
   type CodexDelegationPreparation,
-} from '../../../agents/delegation/codex-runner';
+} from '@canopy/desktop-shared/node/agent/providers/codex/codex-runner';
 import type { DelegationCommandSpools } from '../../../agents/delegation/command-output-spools';
 
 export interface TurnRequest {

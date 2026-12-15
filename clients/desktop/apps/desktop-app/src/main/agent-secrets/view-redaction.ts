@@ -74,6 +74,8 @@ interface SecretViewBase {
  * What a Canopy view is about to show:
  * - `text`: a file's text, whole or (`cut`) its start only. Redacted whole;
  *   a cut text also loses any end that could be the start of a value.
+ * - `texts`: many `text` views at once, redacted the same way with one
+ *   detector, for a view that shows many strings (a live-share payload).
  * - `bytes`: an image, document or binary view, as raw bytes, base64 or a
  *   base64 data URL. Can't be redacted, so withheld when it holds a value.
  * - `diff`: both sides of a file and its image preview. Withheld when either
@@ -88,6 +90,13 @@ export type SecretView =
       readonly kind: 'text';
       readonly text: string;
       readonly cut: boolean;
+    })
+  | (SecretViewBase & {
+      readonly kind: 'texts';
+      readonly texts: readonly {
+        readonly text: string;
+        readonly cut: boolean;
+      }[];
     })
   | (SecretViewBase & {
       readonly kind: 'bytes';
@@ -141,6 +150,16 @@ export async function secretSafeView<View extends SecretView>(
         : detector.redact(view.text);
       return text === view.text ? view : { ...view, text };
     }
+    case 'texts':
+      return {
+        ...view,
+        texts: view.texts.map((entry) => ({
+          text: entry.cut
+            ? redactedCut(entry.text, detector)
+            : detector.redact(entry.text),
+          cut: entry.cut,
+        })),
+      };
     case 'bytes':
       if (detector.holdsBytes(view.bytes)) throw new SecretViewHiddenError();
       return view;

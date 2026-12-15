@@ -1,5 +1,5 @@
 import { types } from 'node:util';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   WORKER_GIT_GRANTS,
   type CanopyCallerDescriptor,

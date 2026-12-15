@@ -64,7 +64,8 @@ export type CoreLifecycleCode =
   | 'requestInProgress'
   | 'recoveryRequired'
   | 'outcomeExpired'
-  | 'expired';
+  | 'expired'
+  | 'createAbandoned';
 
 export interface CoreLifecycleRefusalShape {
   readonly kind: Exclude<CanopyErrorKind, 'internal'>;
@@ -120,6 +121,7 @@ const COMMIT_REFUSALS: Partial<
   'recovery-required': { ...PRECONDITION, code: 'recoveryRequired' },
   'outcome-expired': { ...PRECONDITION, code: 'outcomeExpired' },
   'unapplied-change': { ...PRECONDITION, code: 'recoveryRequired' },
+  'create-abandoned': { ...PRECONDITION, code: 'createAbandoned' },
 };
 
 interface Classified {

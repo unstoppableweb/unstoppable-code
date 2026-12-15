@@ -1,3 +1,5 @@
+import { marketplaceRefreshState } from '../lib/daemon-marketplace-progress';
+import { CanopyOperationError } from '@canopy/core-runtime';
 import {
   CatalogHostRefusedError,
   type CatalogPluginTarget,
@@ -9,14 +11,16 @@ import type { IPCResult } from '@canopy/execution-engine/types/pipeline';
 import type {
   MarketplaceInfo,
   PluginInfo,
-  PluginsCache,
 } from '@canopy/execution-engine/types/plugins';
-import type { RemoteControlMarketplaceMutationResult } from '@canopy/protocol/remote-control/shell';
 import { CanopyCloudClientError } from '../canopy-cloud/client';
 import type * as CloudMarketplaces from '../canopy-cloud/plugin-marketplaces';
 import { UnsafeExternalPluginUrlError } from '../plugins/external-plugin-url';
 import type * as PluginHandlers from '../plugins/plugin-handlers';
 import type * as PluginService from '../plugins/plugin-service';
+import type {
+  DaemonPluginWriteRoute,
+  InProcessFallback,
+} from '../lib/daemon-plugin-write-route';
 import type * as PluginCatalogService from '../services/plugin-catalog-service';
 import { offerCatalogRemoteControlResult } from './catalog-remote-control-results';
 
@@ -26,6 +30,8 @@ export interface DesktopCatalogMutationDeps {
     typeof PluginService,
     | 'loadMarketplacesCacheOnly'
     | 'removeMarketplace'
+    | 'codexPinnedRemoveRefusal'
+    | 'scheduleSelectionRefsPruneForMarketplace'
     | 'refreshMarketplaces'
     | 'updateMarketplace'
   >;
@@ -37,6 +43,14 @@ export interface DesktopCatalogMutationDeps {
     | 'installRemoteControlExternalPlugin'
   >;
   runSerialized: <T>(operation: () => Promise<T>) => Promise<T>;
+  /** The source ledger stays here. Its marketplace effects go to the daemon first. */
+  route: Pick<
+    DaemonPluginWriteRoute,
+    'addMarketplace' | 'refreshMarketplaces' | 'updateMarketplace'
+  >;
+  /** CAN-9911 S4: source.delete's removal goes to the daemon first. */
+  removeRoute: Pick<DaemonPluginWriteRoute, 'removeMarketplace'>;
+  refreshInventory: (reason: string) => void;
   cloud: Pick<
     typeof CloudMarketplaces,
     | 'addCloudPluginMarketplace'
@@ -54,6 +68,16 @@ const defaultDeps: DesktopCatalogMutationDeps = {
         marketplaceId,
         options,
       ),
+    codexPinnedRemoveRefusal: async (id, providers) =>
+      (await import('../plugins/plugin-service')).codexPinnedRemoveRefusal(
+        id,
+        providers,
+      ),
+    scheduleSelectionRefsPruneForMarketplace: (id, fanOutRequestId) => {
+      void import('../plugins/plugin-service').then((module) =>
+        module.scheduleSelectionRefsPruneForMarketplace(id, fanOutRequestId),
+      );
+    },
     refreshMarketplaces: async (progress, options) =>
       (await import('../plugins/plugin-service')).refreshMarketplaces(
         progress,
@@ -111,6 +135,31 @@ const defaultDeps: DesktopCatalogMutationDeps = {
         await import('../canopy-cloud/plugin-marketplaces')
       ).resolveCloudMarketplaceCredentials(),
   },
+  route: {
+    refreshMarketplaces: async (input, inProcess) =>
+      (
+        await import('../lib/daemon-plugin-write-route')
+      ).daemonPluginWriteRoute.refreshMarketplaces(input, inProcess),
+    updateMarketplace: async (input, inProcess) =>
+      (
+        await import('../lib/daemon-plugin-write-route')
+      ).daemonPluginWriteRoute.updateMarketplace(input, inProcess),
+    addMarketplace: async (input, inProcess) =>
+      (
+        await import('../lib/daemon-plugin-write-route')
+      ).daemonPluginWriteRoute.addMarketplace(input, inProcess),
+  },
+  removeRoute: {
+    removeMarketplace: async (input, inProcess) =>
+      (
+        await import('../lib/daemon-plugin-write-route')
+      ).daemonPluginWriteRoute.removeMarketplace(input, inProcess),
+  },
+  refreshInventory: (reason) => {
+    void import('../plugins/invocable-inventory-service').then((module) =>
+      module.refreshInvocableInventoryAfterMutation(reason),
+    );
+  },
   runSerialized: async (operation) =>
     (
       await import('../plugins/plugin-mutation-queue')
@@ -121,7 +170,9 @@ const runningRefreshes = new Map<string, string>();
 
 /** Source ids with a running refresh, by operation id (read by listSources). */
 export function runningCatalogRefresh(sourceId: string): string | null {
-  return runningRefreshes.get(sourceId) ?? null;
+  return (
+    runningRefreshes.get(sourceId) ?? marketplaceRefreshState().operationId
+  );
 }
 
 let refreshGeneration = 0;
@@ -131,7 +182,11 @@ export function catalogRefreshState(): {
   running: boolean;
   generation: number;
 } {
-  return { running: runningRefreshes.size > 0, generation: refreshGeneration };
+  const daemon = marketplaceRefreshState();
+  return {
+    running: runningRefreshes.size > 0 || daemon.running,
+    generation: refreshGeneration + daemon.generation,
+  };
 }
 
 const MARKETPLACE_NOT_FOUND = /^Marketplace ".*" not found\.$/;
@@ -140,6 +195,16 @@ const UNINSTALL_PENDING =
 
 function codedError(code: string, message: string): Error {
   return Object.assign(new Error(message), { code });
+}
+
+/** The route's lost reply: the add may have run; resend the same key. */
+function mayHaveCompleted(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('payload' in error))
+    return false;
+  const { payload } = error as {
+    payload?: { retry?: { kind?: unknown } };
+  };
+  return payload?.retry?.kind === 'same_idempotency_key';
 }
 
 function codeOf(error: unknown): string | undefined {
@@ -156,9 +221,13 @@ interface RefreshSorting {
   failed: string[];
 }
 
-function hasValidProvider(marketplace: MarketplaceInfo): boolean {
-  return marketplace.validProviders.length > 0;
+interface RefreshRow {
+  id: string;
+  validProviders?: unknown;
 }
+
+const hasValidProvider = ({ validProviders }: RefreshRow): boolean =>
+  Array.isArray(validProviders) && validProviders.length > 0;
 
 function installTarget(
   marketplace: MarketplaceInfo,
@@ -188,9 +257,39 @@ export function createDesktopCatalogMutationHost(
         operation,
       ),
     );
+  // Each leg's key derives from the refresh operation. A lost reply resends
+  // it once; main runs a leg only after a decline that preceded any effect.
+  const routed = <T>(
+    send: (
+      inProcess: (fallback?: InProcessFallback) => Promise<IPCResult<T>>,
+    ) => Promise<{ result: IPCResult<T> }>,
+    inProcess: () => Promise<IPCResult<T>>,
+  ): Promise<IPCResult<T>> =>
+    settle(async () => {
+      const sent = await send(inProcess).catch((error: unknown) => {
+        if (!mayHaveCompleted(error)) throw error;
+        return send(async (f) => {
+          if (f?.daemonDeclined) return inProcess();
+          throw error;
+        });
+      });
+      return sent.result;
+    });
+  const refresh = (
+    providerUpdates: 'always' | 'if-stale',
+    idempotencyKey: string,
+  ): Promise<IPCResult<{ marketplaces: RefreshRow[] }>> =>
+    routed<{ marketplaces: RefreshRow[] }>(
+      (fallback) =>
+        deps.route.refreshMarketplaces(
+          { providerUpdates, idempotencyKey },
+          fallback,
+        ),
+      () => deps.service.refreshMarketplaces(undefined, { providerUpdates }),
+    );
   const sort = (
     ids: readonly string[],
-    result: IPCResult<PluginsCache>,
+    result: IPCResult<{ marketplaces: RefreshRow[] }>,
     into: RefreshSorting,
   ): void => {
     const rows = result.success ? (result.data?.marketplaces ?? []) : [];
@@ -255,13 +354,60 @@ export function createDesktopCatalogMutationHost(
     replaceWorkspaceSelection: (request) =>
       base.replaceWorkspaceSelection(request),
     listSources: () => base.listSources(),
-    addGitSource: async (repository) => {
+    addGitSource: async (repository, options) => {
       if (parseGitHubRepo(repository) === null)
         throw new CatalogHostRefusedError('source-invalid');
-      let result: RemoteControlMarketplaceMutationResult;
+      let sourceId: string;
       try {
-        result = await deps.portal.addRemoteControlMarketplace(repository);
+        // The upsert's key goes to the daemon's add; an unknown outcome is
+        // resent once under it, which joins or replays the daemon's add.
+        // Once the daemon may have run it, main runs it only after the
+        // daemon says it has no host for the add (`hostUnattached`); any
+        // other fallback, an admission refusal included, stays unknown, retryable under the same key (the upsert's
+        // receipt stays open, and its retry comes back with `reconcile`).
+        const key = options?.idempotencyKey;
+        const input = {
+          repo: repository,
+          ...(key !== undefined && { idempotencyKey: key }),
+        };
+        const noFallback = (): Promise<never> =>
+          Promise.reject(
+            new CanopyOperationError({
+              kind: 'unavailable',
+              message:
+                'The source may have been added. Retry with the same key to finish it.',
+              details: { idempotencyKey: key ?? null },
+              retry: { kind: 'same_idempotency_key' },
+            }),
+          );
+        const inProcess = (): ReturnType<
+          typeof deps.portal.addRemoteControlMarketplace
+        > => deps.portal.addRemoteControlMarketplace(repository);
+        const afterUnknown = (
+          fallback?: InProcessFallback,
+        ): ReturnType<typeof inProcess> =>
+          fallback?.daemonDeclined === true ? inProcess() : noFallback();
+        const outcome = await deps.route
+          .addMarketplace(
+            input,
+            options?.reconcile === true ? afterUnknown : inProcess,
+          )
+          .catch((error: unknown) => {
+            if (key === undefined || !mayHaveCompleted(error)) throw error;
+            return deps.route.addMarketplace(input, afterUnknown);
+          });
+        if (outcome.routed) {
+          const served = outcome.result.success && outcome.result.data;
+          if (!served)
+            throw new CatalogHostRefusedError('source-provider-rejected');
+          deps.refreshInventory('core.catalog.source.upsert');
+          sourceId = served.marketplace.id;
+        } else {
+          offerCatalogRemoteControlResult(outcome.result);
+          sourceId = outcome.result.marketplace.id;
+        }
       } catch (error) {
+        if (error instanceof CatalogHostRefusedError) throw error;
         const code = codeOf(error);
         if (code === 'invalid_payload')
           throw new CatalogHostRefusedError('source-invalid', error);
@@ -269,9 +415,8 @@ export function createDesktopCatalogMutationHost(
           throw new CatalogHostRefusedError('source-provider-rejected', error);
         throw error;
       }
-      offerCatalogRemoteControlResult(result);
       const added = (await base.listSources()).find(
-        (source) => source.sourceId === result.marketplace.id,
+        (source) => source.sourceId === sourceId,
       );
       if (!added) throw new Error('The added source is not in the catalog.');
       return added;
@@ -291,13 +436,52 @@ export function createDesktopCatalogMutationHost(
           throw new CatalogHostRefusedError('source-builtin');
         if (verdict === 'conflict')
           throw new CatalogHostRefusedError('source-conflict');
-        const removal = await deps.handlers.refreshAfterSuccess(
-          'core.catalog.source.delete',
-          () =>
+        // CAN-9911 S4: the daemon removes it; the pin check and the prune
+        // stay main's. A lost reply may have removed it: refresh, no fallback.
+        const pinned = await deps.service.codexPinnedRemoveRefusal(sourceId, [
+          ...providers,
+        ]);
+        const inProcess = (): ReturnType<
+          typeof deps.service.removeMarketplace
+        > =>
+          deps.handlers.refreshAfterSuccess('core.catalog.source.delete', () =>
             deps.service.removeMarketplace(sourceId, {
               providers: [...providers],
             }),
-        );
+          );
+        let removal: Awaited<ReturnType<typeof inProcess>> = {
+          success: false,
+          error: pinned,
+        };
+        if (pinned === undefined) {
+          const outcome = await deps.removeRoute
+            .removeMarketplace(
+              { id: sourceId, providers: [...providers] },
+              inProcess,
+            )
+            .catch((error: unknown) => {
+              if (!mayHaveCompleted(error)) throw error;
+              throw new CanopyOperationError({
+                kind: 'unavailable',
+                message:
+                  'The source may have been removed. Refresh the sources to check.',
+                retry: {
+                  kind: 'after_refresh',
+                  resource: 'core.catalog.source',
+                },
+              });
+            });
+          if (outcome.routed && outcome.result.success) {
+            deps.refreshInventory('core.catalog.source.delete');
+            if (outcome.result.data?.marketplace === null)
+              deps.service.scheduleSelectionRefsPruneForMarketplace(
+                sourceId,
+                undefined,
+              );
+          }
+          // The wire result carries main's removal fields.
+          removal = outcome.result as typeof removal;
+        }
         if (!removal.success || !removal.data) {
           const message = removal.success
             ? 'The marketplace could not be removed.'
@@ -312,8 +496,11 @@ export function createDesktopCatalogMutationHost(
         const outcomes = removal.data.providerOutcomes;
         const errors = providers
           .map((provider) => {
-            const error = outcomes[provider].error;
-            return error ? `${provider}: ${error}` : null;
+            const { error, removed, alreadyAbsent } = outcomes[provider];
+            // Fail closed: a provider that did not confirm is a refusal.
+            if (error || !(removed || alreadyAbsent))
+              return `${provider}: ${error || 'The removal was not confirmed.'}`;
+            return null;
           })
           .filter((entry): entry is string => entry !== null);
         if (errors.length > 0)
@@ -340,11 +527,7 @@ export function createDesktopCatalogMutationHost(
       const outcome: RefreshSorting = { refreshed: [], failed: [] };
       try {
         if (plan.all && plan.mode === 'update_then_scan') {
-          const result = await settle(() =>
-            deps.service.refreshMarketplaces(undefined, {
-              providerUpdates: 'always',
-            }),
-          );
+          const result = await refresh('always', `${plan.operationId}:always`);
           sort(ids, result, outcome);
         } else {
           for (const id of plan.updateSourceIds) {
@@ -355,8 +538,13 @@ export function createDesktopCatalogMutationHost(
                 (source) => source.sourceId === id,
               );
               if (!listed) return false;
-              const result = await settle(() =>
-                deps.service.updateMarketplace(id),
+              const result = await routed<RefreshRow>(
+                (fallback) =>
+                  deps.route.updateMarketplace(
+                    { id, idempotencyKey: `${plan.operationId}:update:${id}` },
+                    fallback,
+                  ),
+                () => deps.service.updateMarketplace(id),
               );
               return (
                 result.success &&
@@ -367,10 +555,9 @@ export function createDesktopCatalogMutationHost(
             (refreshed ? outcome.refreshed : outcome.failed).push(id);
           }
           if (plan.scanOnlySourceIds.length > 0) {
-            const result = await settle(() =>
-              deps.service.refreshMarketplaces(undefined, {
-                providerUpdates: 'if-stale',
-              }),
+            const result = await refresh(
+              'if-stale',
+              `${plan.operationId}:if-stale`,
             );
             sort(plan.scanOnlySourceIds, result, outcome);
           }

@@ -1,4 +1,4 @@
-import { createNativeTrashServices } from '@canopy/core-platform';
+import { createNativeTrashServices } from '@canopy/core-platform/trash';
 import type {
   PlatformOperatingSystem,
   PlatformTrashServices,

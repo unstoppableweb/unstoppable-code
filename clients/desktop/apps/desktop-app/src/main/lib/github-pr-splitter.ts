@@ -33,6 +33,21 @@ import {
 } from '@canopy/desktop-shared/lib/pr-split-plan';
 import { getEnhancedEnv } from '@canopy/execution-engine/pipelines/config-paths';
 import { findExecutableOnPath } from '@canopy/execution-engine/node/lib/path-lookup';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import {
+  isSafeWorkerGitRelativePath,
+  isSafeWorkerGitRevision,
+  WORKER_GIT_PATCH_MAX_CHARS,
+  WorkerGitCheckoutScopeSchema,
+  type WorkerGitCheckoutScope,
+} from '@canopy/protocol/canopy-core';
+import {
+  routeCoreCheckoutClean,
+  routeCoreCheckoutPathsRemove,
+  routeCoreCheckoutPathsRestore,
+  routeCoreCheckoutReset,
+  routeCorePatchApply,
+} from '../canopy-runtime/daemon-checkout-write-route';
 import {
   addDetachedWorktree,
   applyIndexPatch,
@@ -166,7 +181,11 @@ export interface SplitterDeps {
     worktreeId: string,
   ) => Promise<void>;
   createPr: typeof createPrForRepo;
-  closePr: typeof closePrForRepo;
+  closePr: (
+    repoPath: string,
+    prNumber: number,
+    comment?: string,
+  ) => Promise<void>;
   updatePrBody: typeof updatePrBodyForRepo;
   /**
    * List open PRs whose base branch is the given branch. Used at finalize time
@@ -469,6 +488,7 @@ export function buildDefaultSplitterDeps(
   workspaceId: string,
   originalWorktreeId: string,
   getWindow: () => BrowserWindow | null = () => null,
+  closePr: SplitterDeps['closePr'] = closePrForRepo,
 ): SplitterDeps {
   // The split engine mutates `worktrees.json` entirely main-side (child
   // creation, grouping, original retarget) with no IPC response for the
@@ -533,7 +553,7 @@ export function buildDefaultSplitterDeps(
     recordGitCommitTelemetry,
     recordPullRequestOpenedTelemetry,
     createPr: createPrForRepo,
-    closePr: closePrForRepo,
+    closePr,
     updatePrBody: updatePrBodyForRepo,
     listOpenPrsBasedOnBranch: listOpenPrsBasedOnBranchForRepo,
     updatePrBase: updatePrBaseBranchForRepo,
@@ -684,6 +704,8 @@ export async function carveChild(args: {
   commitMessage: string;
   signal: AbortSignal;
   deps: Pick<SplitterDeps, 'runVerifyCommand'>;
+  /** Recorded workspace/worktree scope for routing carve Git writes to the daemon (CAN-9912). */
+  scope?: WorkerGitCheckoutScope;
   /**
    * Invoked after the child commit succeeds and immediately before the verify
    * command runs. NOT invoked when verification is skipped (empty command), so
@@ -704,6 +726,7 @@ export async function carveChild(args: {
     commitMessage,
     signal,
     deps,
+    scope,
     onVerifyStart,
   } = args;
 
@@ -717,7 +740,7 @@ export async function carveChild(args: {
   const plan = planChildCarve(child, snapshot);
 
   try {
-    await applyWholeFiles(repoPath, headSha, plan.wholeFiles);
+    await applyWholeFiles(repoPath, headSha, plan.wholeFiles, scope, signal);
 
     throwIfAborted(signal);
 
@@ -728,6 +751,7 @@ export async function carveChild(args: {
       hunkFiles: plan.hunkFiles,
       snapshot,
       signal,
+      ...(scope ? { scope } : {}),
     });
 
     await stageAllChanges(repoPath);
@@ -748,13 +772,19 @@ export async function carveChild(args: {
   } catch (error) {
     // Any failure or abort restores the worktree to a clean state at the child
     // base before propagating.
-    await bestEffortRestore(repoPath, childBaseRef);
+    await bestEffortRestore(repoPath, childBaseRef, scope);
 
     // Abort is a control-flow signal, not a carve failure — rethrow as-is so
     // callers can distinguish it via `error.name === 'AbortError'`. A CarveError
     // already carries its file/hunk context, so it also passes through unchanged.
     if (error instanceof CarveAbortError || error instanceof CarveError) {
       throw error;
+    }
+    if (
+      error instanceof CanopyOperationError &&
+      error.payload.kind === 'cancelled'
+    ) {
+      throw new CarveAbortError();
     }
     throw new CarveError(
       error instanceof Error ? error.message : String(error),
@@ -809,21 +839,49 @@ async function applyWholeFiles(
   repoPath: string,
   headSha: string,
   wholeFiles: { path: string; kind: string; oldPath?: string }[],
+  scope?: WorkerGitCheckoutScope,
+  signal?: AbortSignal,
 ): Promise<void> {
+  const removePath = async (targetPath: string): Promise<void> => {
+    if (scope && isSafeWorkerGitRelativePath(targetPath)) {
+      await routeCoreCheckoutPathsRemove(
+        { scope, paths: [targetPath] },
+        () => removePaths(repoPath, [targetPath]),
+        signal,
+      );
+      return;
+    }
+    await removePaths(repoPath, [targetPath]);
+  };
+  const restorePath = async (targetPath: string): Promise<void> => {
+    if (
+      scope &&
+      isSafeWorkerGitRevision(headSha) &&
+      isSafeWorkerGitRelativePath(targetPath)
+    ) {
+      await routeCoreCheckoutPathsRestore(
+        { scope, ref: headSha, paths: [targetPath] },
+        () => checkoutPathsFromRef(repoPath, headSha, [targetPath]),
+        signal,
+      );
+      return;
+    }
+    await checkoutPathsFromRef(repoPath, headSha, [targetPath]);
+  };
   for (const file of wholeFiles) {
     if (file.kind === 'deleted') {
-      await removePaths(repoPath, [file.path]);
+      await removePath(file.path);
       continue;
     }
     if (file.kind === 'renamed') {
       if (file.oldPath) {
-        await removePaths(repoPath, [file.oldPath]);
+        await removePath(file.oldPath);
       }
-      await checkoutPathsFromRef(repoPath, headSha, [file.path]);
+      await restorePath(file.path);
       continue;
     }
     // added / modified (including binary, which the planner routes here).
-    await checkoutPathsFromRef(repoPath, headSha, [file.path]);
+    await restorePath(file.path);
   }
 }
 
@@ -834,9 +892,17 @@ async function applyHunkFiles(params: {
   hunkFiles: { path: string; ownedHunkIndices: number[] }[];
   snapshot: PrDiffSnapshot;
   signal: AbortSignal;
+  scope?: WorkerGitCheckoutScope;
 }): Promise<void> {
-  const { repoPath, childBaseRef, headSha, hunkFiles, snapshot, signal } =
-    params;
+  const {
+    repoPath,
+    childBaseRef,
+    headSha,
+    hunkFiles,
+    snapshot,
+    signal,
+    scope,
+  } = params;
   if (hunkFiles.length === 0) {
     return;
   }
@@ -884,7 +950,23 @@ async function applyHunkFiles(params: {
       snapshotFile.oldPath,
       selected,
     );
-    await applyIndexPatch(repoPath, patch, { unidiffZero: true });
+    if (
+      scope &&
+      patch.length > 0 &&
+      patch.length <= WORKER_GIT_PATCH_MAX_CHARS &&
+      !patch.includes('\0')
+    ) {
+      await routeCorePatchApply(
+        { scope, patch, mode: 'index', unidiffZero: true },
+        async () => {
+          await applyIndexPatch(repoPath, patch, { unidiffZero: true });
+          return { appliedWithConflicts: false };
+        },
+        signal,
+      );
+    } else {
+      await applyIndexPatch(repoPath, patch, { unidiffZero: true });
+    }
   }
 }
 
@@ -915,8 +997,18 @@ async function runVerify(
 async function bestEffortRestore(
   repoPath: string,
   childBaseRef: string,
+  scope?: WorkerGitCheckoutScope,
 ): Promise<void> {
   try {
+    if (scope && isSafeWorkerGitRevision(childBaseRef)) {
+      await routeCoreCheckoutReset({ scope, ref: childBaseRef }, () =>
+        resetHardTo(repoPath, childBaseRef),
+      );
+      await routeCoreCheckoutClean({ scope }, () =>
+        cleanUntrackedFiles(repoPath),
+      );
+      return;
+    }
     await resetHardTo(repoPath, childBaseRef);
     // `resetHardTo` reverts tracked changes but leaves files the carve
     // materialized via checkout that did not exist at the base. Clean them so
@@ -1038,6 +1130,12 @@ export interface ExecutePrSplitOptions {
    * not supplied (production path); tests inject `deps` directly.
    */
   getWindow?: () => BrowserWindow | null;
+  /**
+   * Routed PR close step (e.g. `dispatchedPullRequestClose` over
+   * `core.pullRequest.close` on `core-daemon`). Only consulted when `deps` is
+   * not supplied; defaults to `closePrForRepo` when omitted.
+   */
+  closePr?: SplitterDeps['closePr'];
 }
 
 /**
@@ -1064,7 +1162,12 @@ export async function executePrSplit(
   const { projectId, worktreeId, plan, snapshot, signal, onProgress } = options;
   const deps =
     options.deps ??
-    buildDefaultSplitterDeps(projectId, worktreeId, options.getWindow);
+    buildDefaultSplitterDeps(
+      projectId,
+      worktreeId,
+      options.getWindow,
+      options.closePr,
+    );
 
   const emit = (
     phase: SplitPrPhase,
@@ -1856,6 +1959,10 @@ async function processChild(argsIn: ProcessChildArgs): Promise<void> {
       rationale: '',
     };
 
+    const childScope = WorkerGitCheckoutScopeSchema.safeParse({
+      workspaceId: projectId,
+      worktreeId: childWorktreeId,
+    });
     const carve = await carveChild({
       repoPath: childCwd,
       childBaseRef: child.baseBranch,
@@ -1866,6 +1973,7 @@ async function processChild(argsIn: ProcessChildArgs): Promise<void> {
       commitMessage: `[${child.index}/${childTotal}] ${child.title}`,
       signal,
       deps: { runVerifyCommand: deps.runVerifyCommand },
+      ...(childScope.success ? { scope: childScope.data } : {}),
       onCommitted: () => {
         try {
           deps.recordGitCommitTelemetry({

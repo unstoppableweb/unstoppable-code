@@ -10,10 +10,11 @@ import {
 } from '@canopy/desktop-shared/types';
 import { broadcastModelRegistryUpdated } from '../models/model-registry';
 import { registerIpcHandler } from './register';
+import { CanopyOperationError } from '@canopy/core-runtime';
 import {
-  ModelHarnessOverridesUnreadableError,
-  UnsupportedModelHarnessOverridesVersionError,
-} from '@canopy/desktop-shared/node/model-harnesses';
+  ModelHarnessOverridesDaemonUnavailableError,
+  ModelHarnessOverridesUnconfirmedError,
+} from '../models/daemon-model-harness-assignments-route';
 
 export type ModelHarnessAssignmentErrorCode =
   | 'INVALID_REQUEST'
@@ -146,9 +147,16 @@ async function withStableAssignmentError<T>(
               : 'INVALID_REQUEST';
       throw new ModelHarnessAssignmentIpcError(code, error.message);
     }
+    // The daemon writes the overrides file (CAN-9905) and runs the policy
+    // (CAN-5092): its refusals (a file it cannot read or set aside, a newer
+    // version, a write that kept losing to another writer, a catalog it
+    // lost) and an unreachable daemon keep their words.
     if (
-      error instanceof UnsupportedModelHarnessOverridesVersionError ||
-      error instanceof ModelHarnessOverridesUnreadableError
+      (error instanceof CanopyOperationError &&
+        (error.payload.code?.startsWith('core.model.harnessOverrides.') ||
+          error.payload.code?.startsWith('core.model.harnessAssignments.'))) ||
+      error instanceof ModelHarnessOverridesDaemonUnavailableError ||
+      error instanceof ModelHarnessOverridesUnconfirmedError
     ) {
       throw new ModelHarnessAssignmentIpcError('UNAVAILABLE', error.message);
     }

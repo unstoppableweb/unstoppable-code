@@ -1,6 +1,7 @@
 import { readFile, readdir, realpath } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import { readWorktreeList } from '@canopy/core-runtime/node/workspace/read-formats';
+import { WORKTREE_CHECKOUT_ROOT_DIRS } from '@canopy/core-runtime/node/workspace/worktree-checkout-location';
 import {
   isWithin,
   type RelocationGit,
@@ -59,10 +60,12 @@ export async function abandonedArchivePaths(
         `Aliased abandoned workspace: ${workspaceId}/${worktreeId}`,
       );
     paths.add(join(source, 'w5/destructive-lifecycles', entry.name));
-    paths.add(join(workspace, 'worktrees', worktreeId));
-    paths.add(
-      join(workspace, 'worktrees', `.${worktreeId}.archive-quarantine`),
-    );
+    for (const checkoutRoot of WORKTREE_CHECKOUT_ROOT_DIRS) {
+      paths.add(join(workspace, checkoutRoot, worktreeId));
+      paths.add(
+        join(workspace, checkoutRoot, `.${worktreeId}.archive-quarantine`),
+      );
+    }
     paths.add(join(source, 'chat-plugins', workspaceId, worktreeId));
     for (const folder of [
       'archived-containers',

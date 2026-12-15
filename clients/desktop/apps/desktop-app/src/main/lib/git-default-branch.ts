@@ -51,10 +51,11 @@ export const DEFAULT_BRANCH_FRESHNESS_TTL_MS = GIT_DEFAULT_BRANCH_HINT_TTL_MS;
 async function resolveIdentity(
   repoPath: string,
   signal?: AbortSignal,
+  environment?: NodeJS.ProcessEnv,
 ): Promise<GitDefaultBranchFreshnessIdentity | null> {
   const [commonDir, originUrl] = await Promise.all([
-    getGitCommonDir(repoPath, signal).catch(() => null),
-    getRemoteUrl(repoPath, signal).catch(() => null),
+    getGitCommonDir(repoPath, signal, environment).catch(() => null),
+    getRemoteUrl(repoPath, signal, environment).catch(() => null),
   ]);
   return commonDir && originUrl ? { commonDir, originUrl } : null;
 }
@@ -69,11 +70,12 @@ export async function readDefaultBranchHint(
   repoPath: string,
   observation: DefaultBranchObservation,
   signal?: AbortSignal,
+  environment?: NodeJS.ProcessEnv,
 ): Promise<GitDefaultBranchHint | null> {
   const identity =
     observation.identity !== undefined
       ? observation.identity
-      : await resolveIdentity(repoPath, signal);
+      : await resolveIdentity(repoPath, signal, environment);
   observation.identity = identity;
   const stored = identity
     ? await readGitDefaultBranchFreshness(identity).catch(() => null)

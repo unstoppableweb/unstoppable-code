@@ -83,6 +83,7 @@ import { normalizePreferences } from '@canopy/desktop-shared/node/preferences/no
 import {
   CLIENT_LOCAL_PREFERENCE_KEYS,
   createPreferencesRepository,
+  enablementSnapshotOfCommit,
   isPreferencesEnablementChainUnbroken,
   preserveStoredKeys,
   type ExpectedEnablementGeneration,
@@ -93,7 +94,6 @@ import {
   type PreferencesGenerationStamp,
   type PreferencesRepositoryHooks,
   type PreferencesChange,
-  type PreferencesUpdateContext,
   type StoredPreferencesPayloadRead,
 } from '@canopy/core-runtime/node/preferences';
 import { DESKTOP_PREFERENCES_CODEC } from '@canopy/desktop-shared/node/preferences/desktop-preferences-codec';
@@ -105,6 +105,7 @@ import {
   type StoredDomainPreferences,
 } from '@canopy/desktop-shared/node/preferences/client-local-preferences';
 import {
+  PreferencesEnablementChainBrokenError,
   selectDomainPreferences,
   type DomainPreferencesUpdateOptions,
   type StoredProductAnalyticsChoice,
@@ -113,6 +114,7 @@ import {
   createClientLocalPreferencesStore,
   type LegacyClientLocalSource,
 } from './client-preferences-store';
+import { CONFIG_DOCUMENT_DAEMON_OWNED_KEYS } from '@canopy/protocol/canopy-core';
 import {
   createDaemonPreferencesClient,
   type DaemonPreferencesClient,
@@ -130,6 +132,7 @@ import type { ElectronDaemonHealth } from '../canopy-runtime/electron-daemon-hea
 import { isDaemonPreferencesWriter } from '@canopy/core-runtime/node/preferences/daemon-writer-row';
 import {
   createPreferenceOutboxPort,
+  narrowedRules,
   PreferenceOutboxStore,
   readPreferencesProjection,
   warnThroughDaemonHealth,
@@ -372,6 +375,23 @@ type PreferencesUpdater = (
 ) => Partial<PreferencesData> | null | Promise<Partial<PreferencesData> | null>;
 type PreferencesCommitObserver = (committed: PreferencesData) => void;
 
+/**
+ * Keys the core daemon alone writes (CAN-9909 single writer): main's saves
+ * drop them, so no main write path can change them. Main reads them through
+ * the daemon-owned document as before.
+ */
+export const DAEMON_WRITTEN_PREFERENCE_KEYS: readonly (keyof PreferencesData)[] =
+  ['opencodeEnabled'];
+
+function withoutDaemonWrittenKeys(
+  patch: Partial<PreferencesData>,
+): Partial<PreferencesData> {
+  if (!DAEMON_WRITTEN_PREFERENCE_KEYS.some((key) => key in patch)) return patch;
+  const kept = { ...patch };
+  for (const key of DAEMON_WRITTEN_PREFERENCE_KEYS) delete kept[key];
+  return kept;
+}
+
 // Setup rollback owns a committed enablement value, not a runtime generation.
 // Track only durable changes to this field so unrelated preference saves do
 // not prevent rollback and a newer disable/re-enable cannot be overwritten.
@@ -520,6 +540,52 @@ function noticeCopilotSelectionChanging({
     });
 }
 
+export interface UnsettledDaemonPreferencesWrite {
+  readonly idempotencyKey: string;
+  readonly narrowsFileWrites: boolean;
+  readonly settle: () => Promise<void>;
+}
+
+/**
+ * Thrown when Electron main attempts to write `preferences.json` while a
+ * daemon global approval mutation still has an uncertain in-flight outcome.
+ */
+export class UnsettledDaemonPreferencesWriteError extends Error {
+  public readonly idempotencyKey: string;
+
+  public constructor(idempotencyKey: string) {
+    super(
+      `Preferences write refused while daemon approval mutation (${idempotencyKey}) is unsettled.`,
+    );
+    this.name = 'UnsettledDaemonPreferencesWriteError';
+    this.idempotencyKey = idempotencyKey;
+  }
+}
+
+// An acknowledged write still blocks until its document is adopted. A retry
+// of that read must neither resend the mutation nor advance its read floor.
+const unsettledDaemonPreferencesWrites: Array<
+  UnsettledDaemonPreferencesWrite & {
+    acknowledged: boolean;
+  }
+> = [];
+
+export function hasUnsettledDaemonPreferencesWrite(): boolean {
+  return unsettledDaemonPreferencesWrites.length > 0;
+}
+
+export function latchUnsettledDaemonPreferencesWrite(
+  entry: UnsettledDaemonPreferencesWrite,
+): void {
+  unsettledDaemonPreferencesWrites.push({ ...entry, acknowledged: false });
+}
+
+function assertExternalDaemonPreferencesWritesSettled(): void {
+  const pending = unsettledDaemonPreferencesWrites[0];
+  if (!pending) return;
+  throw new UnsettledDaemonPreferencesWriteError(pending.idempotencyKey);
+}
+
 /** What every own save runs around its commit, on either port. */
 const saveHooks: Omit<
   DaemonPreferencesHooks<StoredDomainPreferences>,
@@ -537,8 +603,12 @@ const saveHooks: Omit<
   onSaveOutcomeUnknown: (change) => {
     notifyCopilotSelectionAuthority({ kind: 'unavailable' });
     if (approvalChange(change).authorityChanged)
+      // Either may have landed: only allows both hold, and every deny.
       markPreferencesAuthorityUnconfirmed({
-        globalApprovalRules: change.previous.globalApprovalRules,
+        globalApprovalRules: narrowedRules(
+          change.previous.globalApprovalRules,
+          change.next.globalApprovalRules,
+        ),
         approvalDefaults: change.previous.approvalDefaults,
       });
     invalidateRendererPreferencesCache();
@@ -546,7 +616,8 @@ const saveHooks: Omit<
   onSaveDurable: (change) => {
     if (approvalChange(change).globalRulesChanged)
       markGlobalApprovalRulesChanged();
-    markPreferencesAuthorityConfirmed();
+    if (!hasUnsettledDaemonPreferencesWrite())
+      markPreferencesAuthorityConfirmed();
   },
   afterSave: (change) => settleDomainCommit(change),
   onCommitted: (next) => applyDomainCommitted(next),
@@ -635,6 +706,8 @@ const preferencesRepository =
       CLIENT_LOCAL_PREFERENCE_KEYS,
     ),
     hooks: preferencesHooks,
+    readMayRecover: () => !hasUnsettledDaemonPreferencesWrite(),
+    assertExternalWritesSettled: assertExternalDaemonPreferencesWritesSettled,
     log: {
       error: (message, error) => {
         // eslint-disable-next-line no-console
@@ -773,6 +846,12 @@ export function createDaemonOwnedDomainPreferences(
   let held = false;
   let noteSettingsHeld: ((held: boolean) => void) | null = null;
   const reconnected = new Set<() => void>();
+  const onReconnect = (listener: () => void): (() => void) => {
+    reconnected.add(listener);
+    return () => {
+      reconnected.delete(listener);
+    };
+  };
   const reconnect = (): void => {
     for (const listener of Array.from(reconnected)) listener();
   };
@@ -781,6 +860,7 @@ export function createDaemonOwnedDomainPreferences(
     ownerClientInstanceId: DAEMON_PIPELINE_OWNER_CLIENT_INSTANCE_ID,
     client: () => sessions?.client() ?? null,
     ownerClient: async () => (await loaded)[0].ownerClient(),
+    onReconnect,
     isAnotherBuild: (identity) => sessions?.isAnotherBuild(identity) ?? false,
     log: {
       warn: (message, error) => {
@@ -819,12 +899,7 @@ export function createDaemonOwnedDomainPreferences(
       held = next;
       noteSettingsHeld?.(next);
     },
-    onReconnect: (listener) => {
-      reconnected.add(listener);
-      return (): void => {
-        reconnected.delete(listener);
-      };
-    },
+    onReconnect,
     onHostAuthorityChanged: notifyHostAuthorityChanged,
     onServedChanged: () => {
       invalidateRendererPreferencesCache();
@@ -906,6 +981,55 @@ function hasKeys(patch: object): boolean {
   return Object.keys(patch).length > 0;
 }
 
+/**
+ * Voice and dictation preference keys owned exclusively by core-daemon's
+ * preferences document (CAN-9909). Electron main reads these through the
+ * daemon-backed domain port and has no in-process write path for them.
+ */
+export const VOICE_DICTATION_PREFERENCE_KEYS = [
+  'voiceDictationEnabled',
+  'voiceReadAloudVoice',
+  'voiceSpeakingSpeed',
+  'voiceSpeechModel',
+  'voiceCloudVoice',
+  'voiceAgentModel',
+  'voiceHandoffAsksFirst',
+  'voiceMicrophoneDeviceId',
+] as const;
+
+let voiceDictationDaemonOwnershipOverrideForTests: boolean | null = null;
+
+/** Test seam: overrides daemon-ownership check for voice/dictation preference saves. */
+export function setVoiceDictationDaemonOwnershipOverrideForTests(
+  owned: boolean | null,
+): void {
+  voiceDictationDaemonOwnershipOverrideForTests = owned;
+}
+
+/**
+ * Refuses any in-process Electron main write that sets or changes
+ * voice/dictation preference keys when the domain preferences port is not
+ * daemon-owned (CAN-9909). When `current` is provided, unchanged keys carried
+ * forward by a whole-document spread `(latest) => ({ ...latest, ... })` are
+ * allowed through.
+ */
+export function assertVoiceDictationPreferencesDaemonOwned(
+  patch: Partial<PreferencesData>,
+  isDaemonOwned: boolean,
+  current?: PreferencesData,
+): void {
+  if (isDaemonOwned) return;
+  for (const key of VOICE_DICTATION_PREFERENCE_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(patch, key)) continue;
+    if (current !== undefined && Object.is(patch[key], current[key])) {
+      continue;
+    }
+    throw new Error(
+      `Preference "${key}" is owned by core-daemon and cannot be written in process by Electron main.`,
+    );
+  }
+}
+
 const PREFERENCES_WRITER: AdmittedWriterTarget = {
   namespace: 'preferences',
   writer: 'electron_main',
@@ -965,6 +1089,57 @@ export async function readPreferencesFileDetailed(
 }
 
 /**
+ * Synchronize Electron main's cached preferences view with the daemon
+ * authority after a daemon-side preference mutation (e.g.
+ * `core.catalog.claudeMods.update`, `core.config.telemetrySharing.enable`) so
+ * subsequent main-process reads observe the committed state before acting on it.
+ */
+export async function syncPreferencesFromAuthority(): Promise<void> {
+  await domainPreferences.refresh?.();
+}
+
+let telemetrySharingChoiceRevision = 0;
+
+/**
+ * Bumped whenever a main-process save carries a `telemetrySharing` patch
+ * (a Privacy choice), counted when the save's updater runs inside the
+ * composite write queue, whether or not it then commits (CAN-9905). A pending
+ * `core.config.telemetrySharing.enable` reads it on entry and again inside
+ * `runAfterPendingPreferenceSaves`, and drops itself if a newer choice landed
+ * in between, so the opt-in never overwrites it.
+ */
+export function readTelemetrySharingChoiceRevision(): number {
+  return telemetrySharingChoiceRevision;
+}
+
+export type SerializedAfterPreferenceOutboxResult<Result> =
+  | { readonly status: 'ran'; readonly result: Result }
+  | { readonly status: 'pending-outbox' };
+
+/**
+ * Serializes a direct daemon preference mutation (such as
+ * `core.config.telemetrySharing.enable`) behind every earlier main-process
+ * preference save and drains main's preference outbox before running
+ * `operation` (CAN-9905).
+ *
+ * If any earlier queued outbox save remains held (or the outbox cannot be
+ * inspected), returns `{ status: 'pending-outbox' }` without running
+ * `operation` so the direct daemon write can never overtake an earlier save.
+ */
+export async function runAfterPendingPreferenceSaves<Result>(
+  operation: () => Promise<Result>,
+): Promise<SerializedAfterPreferenceOutboxResult<Result>> {
+  return enqueueCompositeWrite(async () => {
+    await domainPreferences.drain?.();
+    await domainPreferences.flush();
+    if (await domainPreferences.hasPendingOverlay()) {
+      return { status: 'pending-outbox' };
+    }
+    return { status: 'ran', result: await operation() };
+  });
+}
+
+/**
  * The preferences as saved, before the runtime view replaces what cannot run
  * right now (a local default model while Ollama is stopped becomes the hosted
  * default there). For main code that must know what the person chose; it
@@ -995,40 +1170,13 @@ export async function readPreferencesEnablementSnapshot(): Promise<PreferencesEn
   return preferencesRepository.readEnablementSnapshot();
 }
 
-function snapshotFromUpdateContext(
-  latest: StoredDomainPreferences,
-  context: PreferencesUpdateContext,
-): PreferencesEnablementSnapshot {
-  if (!context.persisted) {
-    return {
-      status: 'absent',
-      generation: 0,
-      lastEnablementAwareGeneration: null,
-      enablementChainSinceGeneration: null,
-      disabledPipelineIds: latest.disabledPipelineIds,
-    };
-  }
-  if (context.generation === null) {
-    return {
-      status: 'unreadable',
-      generation: 0,
-      lastEnablementAwareGeneration: null,
-      enablementChainSinceGeneration: null,
-      disabledPipelineIds: [],
-    };
-  }
-  return {
-    status: 'ok',
-    generation: context.generation,
-    lastEnablementAwareGeneration: context.lastEnablementAwareGeneration,
-    enablementChainSinceGeneration: context.enablementChainSinceGeneration,
-    disabledPipelineIds: latest.disabledPipelineIds,
-  };
-}
-
 /**
  * Updates `disabledPipelineIds` for `definitionId` only when the enablement
- * chain from `expected` is unbroken, checked inside the serialized write queue.
+ * chain from `expected` is unbroken, checked inside the serialized commit
+ * that writes it: the in-process repository hands the updater that commit's
+ * generation and chain; the daemon-owned port sends `expected` for the
+ * daemon to check in its own commit (CAN-8422). Either way a Disable that
+ * another writer commits after the pre-check below is never undone.
  */
 export async function updatePipelineEnabledIfChainUnbroken(
   definitionId: string,
@@ -1041,6 +1189,9 @@ export async function updatePipelineEnabledIfChainUnbroken(
 }> {
   return enqueueCompositeWrite(async () => {
     await clientLocalPreferences.ready();
+    if (hasUnsettledDaemonPreferencesWrite()) {
+      await reconcileUnsettledDaemonPreferencesWrites();
+    }
     const preSnapshot = await readPreferencesEnablementSnapshot();
     if (preSnapshot.status === 'unreadable') {
       throw new Error(
@@ -1054,25 +1205,39 @@ export async function updatePipelineEnabledIfChainUnbroken(
       };
     }
     let applied = false;
-    const change = await domainPreferences.update(
-      (latest, context) => {
-        applied = false;
-        const snapshot =
-          context === undefined
-            ? preSnapshot
-            : snapshotFromUpdateContext(latest, context);
-        if (!isPreferencesEnablementChainUnbroken(expected, snapshot)) {
-          return null;
-        }
-        const ids = new Set(latest.disabledPipelineIds);
-        if (enabled) ids.delete(definitionId);
-        else ids.add(definitionId);
-        applied = true;
-        return { disabledPipelineIds: Array.from(ids) };
-      },
-      undefined,
-      { route: 'internal' },
-    );
+    let change: Awaited<ReturnType<typeof domainPreferences.update>>;
+    try {
+      change = await domainPreferences.update(
+        (latest, context) => {
+          applied = false;
+          // Without the commit's context (the daemon-owned port), the
+          // precondition sent with the save is what guards it; this pre-read
+          // only skips a save already known to be refused.
+          const snapshot =
+            context === undefined
+              ? preSnapshot
+              : enablementSnapshotOfCommit(context, latest.disabledPipelineIds);
+          if (!isPreferencesEnablementChainUnbroken(expected, snapshot)) {
+            return null;
+          }
+          const ids = new Set(latest.disabledPipelineIds);
+          if (enabled) ids.delete(definitionId);
+          else ids.add(definitionId);
+          applied = true;
+          return { disabledPipelineIds: Array.from(ids) };
+        },
+        undefined,
+        { route: 'internal', expectedEnablement: expected },
+      );
+    } catch (error) {
+      if (!(error instanceof PreferencesEnablementChainBrokenError))
+        throw error;
+      const current = await domainPreferences.read('persisted');
+      return {
+        applied: false,
+        currentEnabled: !current.disabledPipelineIds.includes(definitionId),
+      };
+    }
     const merged = withClientLocal(change.next);
     return {
       applied,
@@ -1300,6 +1465,27 @@ async function readPersistedPreferencesForRenderer(): Promise<PreferencesLoadRes
   }
 }
 
+/**
+ * Main has no write path for a key core-daemon owns (CAN-9909: `cursorEnabled`
+ * is written only by the daemon's Cursor connection). A patch that carries
+ * the stored value unchanged is not a change; any other refuses the save
+ * before anything is sent or written.
+ */
+function assertNoDaemonOwnedPreferenceChange(
+  patch: object,
+  latest: object,
+): void {
+  for (const key of CONFIG_DOCUMENT_DAEMON_OWNED_KEYS) {
+    if (
+      Object.prototype.hasOwnProperty.call(patch, key) &&
+      (Reflect.get(patch, key) === true) !== (Reflect.get(latest, key) === true)
+    )
+      throw new Error(
+        `${key} is written only by the background service and can't be saved here.`,
+      );
+  }
+}
+
 export async function writePreferencesFile(
   preferences: Partial<PreferencesData>,
 ): Promise<PreferencesData> {
@@ -1338,7 +1524,7 @@ function notificationOfferMigrationTimestamp(): string {
 export async function updatePreferencesFileWithPrevious(
   updater: PreferencesUpdater,
   onCommitted?: PreferencesCommitObserver,
-  { route }: DomainPreferencesUpdateOptions = { route: 'internal' },
+  options: DomainPreferencesUpdateOptions = { route: 'internal' },
 ): Promise<{
   previous: PreferencesData;
   next: PreferencesData;
@@ -1348,6 +1534,9 @@ export async function updatePreferencesFileWithPrevious(
   // flush waits for this save, seed included.
   return enqueueCompositeWrite(async () => {
     await clientLocalPreferences.ready();
+    if (hasUnsettledDaemonPreferencesWrite()) {
+      await reconcileUnsettledDaemonPreferencesWrites();
+    }
     const clientBefore = clientLocalPreferences.current();
     let clientPatch: Partial<ClientLocalPreferences> = {};
     let patched = false;
@@ -1357,11 +1546,25 @@ export async function updatePreferencesFileWithPrevious(
         clientPatch = {};
         patched = false;
         clientOnly = false;
-        const patch = await updater(
-          mergeClientLocalPreferences(latest, clientBefore),
+        const mergedBefore = mergeClientLocalPreferences(latest, clientBefore);
+        const proposed = await updater(mergedBefore);
+        if (proposed === null) return null;
+        // cursorEnabled (CAN-9909): a change refuses the save before anything
+        // is sent; opencodeEnabled is dropped from it.
+        assertNoDaemonOwnedPreferenceChange(proposed, latest);
+        const isWholeDocument = Object.keys(mergedBefore).every((key) =>
+          Object.prototype.hasOwnProperty.call(proposed, key),
         );
-        if (patch === null) return null;
+        const patch = withoutDaemonWrittenKeys(proposed);
+        assertVoiceDictationPreferencesDaemonOwned(
+          patch,
+          voiceDictationDaemonOwnershipOverrideForTests ??
+            domainPreferences.isDaemonOwned(),
+          isWholeDocument ? mergedBefore : undefined,
+        );
         patched = true;
+        if (Object.prototype.hasOwnProperty.call(patch, 'telemetrySharing'))
+          telemetrySharingChoiceRevision += 1;
         const split = splitPreferencesPatch(patch);
         clientPatch = split.clientLocal;
         // A purely client-local save leaves preferences.json untouched; an
@@ -1371,7 +1574,7 @@ export async function updatePreferencesFileWithPrevious(
         return clientOnly ? null : patch;
       },
       undefined,
-      { route, isClientOnly: () => clientOnly },
+      { ...options, isClientOnly: () => clientOnly },
     );
     const clientAfter = hasKeys(clientPatch)
       ? await clientLocalPreferences.write(clientPatch)
@@ -1417,8 +1620,16 @@ export async function applyForeignPreferenceCommit(
       });
     if (approvalChange(current).authorityChanged)
       markGlobalApprovalRulesChanged();
-    // A queued widening must not apply before it drains (T31).
-    if (commit.confirmsAuthority?.() !== false)
+    // A queued widening must not apply before it drains (T31), and never while
+    // an uncertain daemon approval mutation is still unsettled. Nor does a
+    // document read before a rule commit this process made (CAN-9909): it
+    // can hold an allow that commit revoked, whose re-read failed.
+    const confirms = commit.confirmsAuthority?.();
+    // A proven post-commit read also completes a failed adoption. Never
+    // release a write whose outcome the daemon has not acknowledged.
+    if (confirms === true && unsettledDaemonPreferencesWrites[0]?.acknowledged)
+      unsettledDaemonPreferencesWrites.shift();
+    if (confirms !== false && !hasUnsettledDaemonPreferencesWrite())
       markPreferencesAuthorityConfirmed();
     await settleDomainCommit(current);
     applyDomainCommitted(current.next);
@@ -1427,6 +1638,9 @@ export async function applyForeignPreferenceCommit(
       previous: withClientLocal(current.previous),
       next: withClientLocal(current.next),
       changedKeys: commit.changedKeys,
+      ...(commit.claudeModEffect !== undefined
+        ? { claudeModEffect: commit.claudeModEffect }
+        : {}),
     };
     applyForeignCommitOrdered(merged);
     return merged;
@@ -1467,6 +1681,143 @@ export async function flushPreferencesWrites(): Promise<void> {
     await clientLocalPreferences.flush();
     if (queue === compositeWriteQueue) return;
   }
+}
+
+let adoptRetry: ReturnType<typeof setTimeout> | undefined;
+
+/**
+ * Confirms approval authority after a re-read in a held slot, unless an
+ * uncertain write is unsettled or saves queued over the read are served:
+ * a queued widening (Ask -> Full Access) applies only once the daemon
+ * commits it and the drain confirms (CAN-9909).
+ */
+export function confirmAuthorityAfterAdopt(adopted: boolean): void {
+  if (adopted && !hasUnsettledDaemonPreferencesWrite())
+    markPreferencesAuthorityConfirmed();
+}
+
+/**
+ * After a rule write the daemon committed but main could not re-read, its
+ * approval authority stays unconfirmed: a global allow applies only if the
+ * snapshot from before the write holds it too (CAN-9909). The next committed
+ * event, rule write or settled write confirms it, as does this re-read,
+ * retried with backoff (1 s doubling to 30 s, 8 tries). After the eighth
+ * failure it stays unconfirmed until one of those: fail closed. The re-read
+ * commits nothing, so it never moves the read floor.
+ */
+export function retryAdopt(attempt = 0): void {
+  clearTimeout(adoptRetry);
+  if (attempt < 8)
+    adoptRetry = setTimeout(
+      () => {
+        void runSerializedWithPreferencesWrites(async (slot) =>
+          confirmAuthorityAfterAdopt(
+            await slot.adoptCommittedDirect({ readOnly: true }),
+          ),
+        ).catch(() => retryAdopt(attempt + 1));
+      },
+      Math.min(30_000, 1_000 * 2 ** attempt),
+    ).unref();
+}
+
+async function settleUnsettledDaemonPreferencesWritesUnqueued(
+  adoptCommitted: (options?: { readOnly?: boolean }) => Promise<boolean> = () =>
+    Promise.resolve(true),
+): Promise<void> {
+  if (unsettledDaemonPreferencesWrites.length === 0) return;
+  let adopted = true;
+  while (unsettledDaemonPreferencesWrites.length > 0) {
+    const entry = unsettledDaemonPreferencesWrites[0];
+    if (!entry) break;
+    // Settled only once the daemon's document is adopted: authority is never
+    // confirmed over a cached copy the write replaced. Otherwise it stays
+    // latched and unconfirmed until a re-read succeeds.
+    await trackPreferencesAuthoritySave(
+      (async (): Promise<void> => {
+        const readOnly = entry.acknowledged;
+        if (!readOnly) {
+          await entry.settle();
+          entry.acknowledged = true;
+        }
+        try {
+          const served = await adoptCommitted({ readOnly });
+          adopted &&= served;
+        } catch (error) {
+          retryAdopt();
+          throw error;
+        }
+      })(),
+      { narrowsFileWrites: entry.narrowsFileWrites },
+    );
+    unsettledDaemonPreferencesWrites.shift();
+  }
+  confirmAuthorityAfterAdopt(adopted);
+  invalidateRendererPreferencesCache();
+  markGlobalApprovalRulesChanged();
+}
+
+async function reconcileUnsettledDaemonPreferencesWrites(): Promise<void> {
+  if (unsettledDaemonPreferencesWrites.length === 0) return;
+  await domainPreferences.runSerialized((_read, _readCurrent, adoptCommitted) =>
+    settleUnsettledDaemonPreferencesWritesUnqueued(adoptCommitted),
+  );
+}
+
+/**
+ * Serializes a daemon-routed preferences write (such as global approval rules)
+ * across BOTH `compositeWriteQueue` AND `domainPreferences`'s internal write
+ * queue (which also serializes background `stampGeneration` and recovery
+ * writes), waiting for any in-flight last-good refreshes and settling any
+ * prior uncertain daemon preferences mutations before running, and
+ * invalidating the renderer preferences cache before releasing the queues.
+ */
+export function runSerializedWithPreferencesWrites<T>(
+  operation: (helpers: {
+    readAuthorityDirect: (options?: {
+      includeServed?: boolean;
+    }) => Promise<PreferencesAuthorityRead>;
+    /**
+     * After a write the operation committed on the daemon, adopts the stored
+     * document before the slot releases, so no read serves the replaced copy
+     * (for example a removed global allow rule). True unless saves queued
+     * over it are served (`confirmAuthorityAfterAdopt`); in process, true.
+     */
+    adoptCommittedDirect: (options?: {
+      readOnly?: boolean;
+    }) => Promise<boolean>;
+  }) => Promise<T>,
+): Promise<T> {
+  return enqueueCompositeWrite(async () => {
+    // Before the slot: seeding client-local values reads the document, and
+    // that read waits for every write queued ahead of it, this slot included.
+    await clientLocalPreferences.ready();
+    return domainPreferences.runSerialized(
+      async (readDomainAuthorityDirect, _readCurrentDirect, adoptCommitted) => {
+        await settleUnsettledDaemonPreferencesWritesUnqueued(adoptCommitted);
+        const readAuthorityDirect = async (
+          options: { includeServed?: boolean } = {},
+        ): Promise<PreferencesAuthorityRead> => {
+          const read = await readDomainAuthorityDirect(options);
+          return {
+            preferences: withClientLocal(read.preferences),
+            authority: read.authority,
+            ...(read.served === undefined
+              ? {}
+              : { served: withClientLocal(read.served) }),
+          };
+        };
+        try {
+          return await operation({
+            readAuthorityDirect,
+            adoptCommittedDirect:
+              adoptCommitted ?? (() => Promise.resolve(true)),
+          });
+        } finally {
+          invalidateRendererPreferencesCache();
+        }
+      },
+    );
+  });
 }
 
 export type { PreferencesGenerationStamp } from '@canopy/core-runtime/node/preferences';
@@ -1607,6 +1958,19 @@ export function arePreferencesUnconfirmed(): boolean {
   return domainPreferences.isRecoveryLatched();
 }
 
+/**
+ * Whether Electron main holds queued preference saves in its outbox that have
+ * not yet drained to the daemon. Always `false` while main owns preferences.
+ */
+export function hasPendingPreferenceOutbox(): Promise<boolean> {
+  return domainPreferences.hasPendingOverlay();
+}
+
+/** Whether the active preferences port is backed by the daemon document. */
+export function isPreferencesDaemonOwned(): boolean {
+  return domainPreferences.isDaemonOwned();
+}
+
 /** Clear a recovery error after the app shell has surfaced it to the user. */
 export function acknowledgePreferencesLoadError(): void {
   domainPreferences.acknowledgeLoadError();
@@ -1614,6 +1978,7 @@ export function acknowledgePreferencesLoadError(): void {
 
 export function resetPreferencesLoadErrorForTests(): void {
   stopPreferencesGenerationStamp();
+  unsettledDaemonPreferencesWrites.length = 0;
   domainPreferences.resetForTests();
   clientLocalPreferences.resetForTests();
   preferencesRendererLoadOperation = null;
@@ -1623,4 +1988,12 @@ export function resetPreferencesLoadErrorForTests(): void {
 
 export function readStoredPreferencesPayload(): Promise<StoredPreferencesPayloadRead> {
   return domainPreferences.readStoredPayload();
+}
+
+/**
+ * Stat the preferences file for spawn-time cache identity checks (CAN-6897),
+ * keeping the path resolver inside `preferences-store`.
+ */
+export function statPreferencesFile(): Promise<unknown> {
+  return stat(getPreferencesFilePath(), { bigint: true });
 }

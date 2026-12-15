@@ -228,7 +228,15 @@ test('workspace_create_local/normal: an empty multi-repo project created by the 
       type: 'multi-repo',
       repos: [],
       sourceRepoPath: cliSourceRepo,
+      // A new code project on macOS keeps its checkouts out of Spotlight.
+      ...(process.platform === 'darwin'
+        ? { worktreeCheckoutRoot: 'worktrees.noindex' }
+        : {}),
     });
+    // The app and the CLI record the same checkout root.
+    expect(readManifest(userDataDir, 'multi-one').worktreeCheckoutRoot).toBe(
+      readManifest(userDataDir, 'multi-two').worktreeCheckoutRoot,
+    );
     expect(sourceRepoShape(cliSourceRepo)).toEqual(
       sourceRepoShape(appSourceRepo),
     );

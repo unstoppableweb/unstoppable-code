@@ -3,15 +3,19 @@ import { isDirectChatTurn } from '@canopy/desktop-shared/lib/input-request-kind'
 import { agentProcessIdleTimeoutMinutes } from '@canopy/desktop-shared/lib/agent-idle-timeout';
 import { getChatQueueService } from '../services/chat-queue-service';
 import type { ChatQueueRevivalLease } from '../services/chat-queue-service';
-import { buildTrustedUserPromptEvent } from '../lib/chat-trusted-user-prompt';
+import {
+  buildTrustedUserPromptEvent,
+  retryableAcceptance,
+} from '../lib/chat-trusted-user-prompt';
 import {
   getOrCreateRoutedSession,
   getTurnRootAcceptance,
   isOwnedDelegationEvent,
-} from '../agents/session-event-router';
-import { windowAgentInterfacePort } from '../agents/agent-interface-port';
+} from '@canopy/core-runtime/node/agent/session';
+import { windowAgentInterfacePort } from '../agent-host-adapters/window-agent-interface-port';
 import { getAppManagedWorkflowAssistantHomeDir } from '../agent-runs/app-managed-turn-root';
 import { SERVED_TURN_SURFACES } from '../agent-runs/served-turn-surfaces';
+import { AgentRunClosedError } from '../agent-runs/staged-agent-run';
 import type { ServedRunRouteState } from '../agent-runs/turn-route-registry';
 import {
   beginChatTurnRun,
@@ -85,7 +89,8 @@ import {
   shouldRecreateSessionOnNextTurn,
   isSessionAccountProxyRouted,
   isSessionAiCreditsRouted,
-} from '../agents/session-manager';
+  type AgentSession,
+} from '@canopy/core-runtime/node/agent/session';
 import {
   isPersonWorkflowAssistantInput,
   noteWorkflowAssistantInput,
@@ -96,12 +101,12 @@ import {
   getChatTurnAuditStatus,
   isRecord,
   isTerminalChatEventData,
-} from '../lib/chat-turn-audit';
-import { describeChatEventData } from '../lib/chat-event-description';
+} from '@canopy/desktop-shared/node/lib/chat-turn-audit';
+import { describeChatEventData } from '@canopy/desktop-shared/node/lib/chat-event-description';
 import { resolveAgentModelRuntime } from '../agents/agent-model-runtime';
 import { getResourceMonitorService } from '../resource-monitor';
 import { readNativeHistoryReplayPrompt } from '../agents/transcript-fork-context';
-import type { AgentSessionOptions } from '../agents/types';
+import type { AgentSessionOptions } from '@canopy/core-runtime/node/agent/session';
 import {
   createPipelineEditorToolRuntime,
   type PipelineEditorToolRuntimeSurfaces,
@@ -225,6 +230,8 @@ export async function dispatchPipelineEditorChatMessage(
      * owner and workflow, not the one selected when it runs (phase 01f3).
      */
     retryOfFailedTurn?: boolean;
+    /** Called as the prompt is handed off; no later failure means "not sent". */
+    onTurnAccepted?: () => void;
   },
 ): Promise<void> {
   if (!isPipelineEditorTurnTarget(request.projectId, request.worktreeId)) {
@@ -643,6 +650,40 @@ export async function dispatchPipelineEditorChatMessage(
     };
     let providerEventCommitTail = Promise.resolve();
     let providerEventSequence = 0;
+    const commitAcceptance = retryableAcceptance(async () => {
+      await chatStateService.ingestProviderEvent({
+        projectId: request.projectId,
+        worktreeId: request.worktreeId,
+        chatId: request.chatId,
+        data: {
+          type: 'canopy_user_prompt_accepted',
+          canopy_turn_user_message_id: request.userMessageId,
+        },
+        mutationId: `${request.chatId}:${request.userMessageId}:accepted`,
+        providerType,
+        turnUserMessageId: request.userMessageId,
+      });
+    });
+    let handedOff = false;
+    const noteHandedOff = (): void => {
+      if (handedOff) return;
+      handedOff = true;
+      observedTurnOpenBeforeSend = false;
+      options.onTurnAccepted?.();
+    };
+    // Served and staged turns share this acceptance. The provider has the
+    // prompt, so a failed write never fails the send: it is logged here, or
+    // by the core for its own write, and retried before each provider event
+    // (CAN-9964). A reload continues a turn whose prompt was accepted before.
+    const acceptHandedOffPrompt = async (): Promise<void> => {
+      if (deferredToolsReloadEnabledResources !== undefined) return;
+      await commitAcceptance().catch((error: unknown) =>
+        logMainProcessError(
+          'Failed to commit a Pipeline Editor acceptance',
+          error,
+        ),
+      );
+    };
     setLiveApprovalMode(
       request.projectId,
       request.worktreeId,
@@ -785,6 +826,7 @@ export async function dispatchPipelineEditorChatMessage(
       providerEventSequence += 1;
       providerEventCommitTail = providerEventCommitTail
         .then(async () => {
+          if (handedOff) await acceptHandedOffPrompt();
           const pickupRootUserMessageId =
             isRecord(data) &&
             data.type === 'canopy_input_delivery' &&
@@ -930,6 +972,8 @@ export async function dispatchPipelineEditorChatMessage(
       onRemoved: (): void => {
         rejectedRoutedRoots.clear();
       },
+      // Its billing and route labels come from the session.
+      sessionReplaced: startObservedChatTurn,
     };
     const launchPrompt =
       !request.deferredToolsReloadRequestId &&
@@ -1004,19 +1048,10 @@ export async function dispatchPipelineEditorChatMessage(
           },
           route: servedRoute,
           transcript: handleProviderEvent,
-          acceptedWriter: async () => {
-            await chatStateService.ingestProviderEvent({
-              projectId: request.projectId,
-              worktreeId: request.worktreeId,
-              chatId: request.chatId,
-              data: {
-                type: 'canopy_user_prompt_accepted',
-                canopy_turn_user_message_id: request.userMessageId,
-              },
-              mutationId: `${request.chatId}:${request.userMessageId}:accepted`,
-              providerType,
-              turnUserMessageId: request.userMessageId,
-            });
+          // Rejects on a failed write, so the core never counts it written.
+          acceptedWriter: () => {
+            noteHandedOff();
+            return commitAcceptance();
           },
         },
       },
@@ -1025,20 +1060,22 @@ export async function dispatchPipelineEditorChatMessage(
     if (turnRun.served) {
       registerDeferredToolsResume();
       await turnRun.untilAccepted();
-      observedTurnOpenBeforeSend = false;
+      noteHandedOff();
       return;
     }
-    const session = await turnRun.execute(() =>
-      getOrCreateRoutedSession(
-        sessionOptions,
-        turnRun.observe(handleProviderEvent),
-        windowAgentInterfacePort(options.getMainWindow),
-        {
-          turnUserMessageId: executionUserMessageId,
-          ...servedRoute,
-        },
-      ),
-    );
+    const acquireSession = (): Promise<AgentSession> =>
+      turnRun.execute(() =>
+        getOrCreateRoutedSession(
+          sessionOptions,
+          turnRun.observe(handleProviderEvent),
+          windowAgentInterfacePort(options.getMainWindow),
+          {
+            turnUserMessageId: executionUserMessageId,
+            ...servedRoute,
+          },
+        ),
+      );
+    let session = await acquireSession();
 
     registerDeferredToolsResume();
 
@@ -1046,8 +1083,11 @@ export async function dispatchPipelineEditorChatMessage(
     // turn, provider send, acceptance). A session that cannot receive Ultra
     // fast rejects the send here instead of running at another speed; the
     // in-session admission runs again right before `turn/start`.
-    await applyAgentSessionCodexSpeed(session, modelConfig.speed);
-    await session.setContextWindow?.(modelConfig.contextWindow);
+    const applyModelSettings = async (): Promise<void> => {
+      await applyAgentSessionCodexSpeed(session, modelConfig.speed);
+      await session.setContextWindow?.(modelConfig.contextWindow);
+    };
+    await applyModelSettings();
 
     if (deferredToolsReloadEnabledResources) {
       getExecutionObservabilityIngest().recordInjectedPromptForOpenChatTurn(
@@ -1068,32 +1108,49 @@ export async function dispatchPipelineEditorChatMessage(
       startObservedChatTurn();
     }
 
-    await session.setPlanMode(false);
-    if (providerType === 'claude' && session.setRtkEnabled) {
-      await session.setRtkEnabled(preferences.rtkEnabled);
-    }
-    if (session.setCodexAppServerIdleTimeoutMinutes) {
-      await session.setCodexAppServerIdleTimeoutMinutes(
-        agentProcessIdleTimeoutMinutes(preferences),
+    const applyRuntimeSettings = async (): Promise<void> => {
+      await session.setPlanMode(false);
+      if (providerType === 'claude' && session.setRtkEnabled) {
+        await session.setRtkEnabled(preferences.rtkEnabled);
+      }
+      if (session.setCodexAppServerIdleTimeoutMinutes) {
+        await session.setCodexAppServerIdleTimeoutMinutes(
+          agentProcessIdleTimeoutMinutes(preferences),
+        );
+      }
+      const liveApprovalAuthority = await resolveChatTurnApprovalAuthority(
+        request,
+        { checkAdmission: false },
       );
+      restrictSessionApprovalRules(
+        request.projectId,
+        request.worktreeId,
+        request.chatId,
+        liveApprovalAuthority.sessionApprovalRules,
+      );
+      setLiveApprovalMode(
+        request.projectId,
+        request.worktreeId,
+        request.chatId,
+        liveApprovalAuthority.chatApprovalMode,
+      );
+      await session.setApprovalMode(liveApprovalAuthority.approvalMode);
+    };
+    await applyRuntimeSettings();
+    // The last awaits before the send: a policy or AI gateway change since the
+    // session was acquired prepares it again (CAN-9961).
+    while (turnRun.awaitsNewSession()) {
+      const replaced = session;
+      observedTurnOpenBeforeSend = !deferredToolsReloadEnabledResources;
+      await turnRun.prepareAgain(async () => {
+        session = await acquireSession();
+        await applyModelSettings();
+        await applyRuntimeSettings();
+      });
+      // Its billing and route labels come from the session.
+      if (session !== replaced && !deferredToolsReloadEnabledResources)
+        startObservedChatTurn();
     }
-    const liveApprovalAuthority = await resolveChatTurnApprovalAuthority(
-      request,
-      { checkAdmission: false },
-    );
-    restrictSessionApprovalRules(
-      request.projectId,
-      request.worktreeId,
-      request.chatId,
-      liveApprovalAuthority.sessionApprovalRules,
-    );
-    setLiveApprovalMode(
-      request.projectId,
-      request.worktreeId,
-      request.chatId,
-      liveApprovalAuthority.chatApprovalMode,
-    );
-    await session.setApprovalMode(liveApprovalAuthority.approvalMode);
     turnRun.signal.throwIfAborted();
     // Phase 01f3: in the same tick as the handoff, a dispatch whose chat a
     // newer dispatch rebound never reaches the provider, whose tools would
@@ -1107,28 +1164,17 @@ export async function dispatchPipelineEditorChatMessage(
       }),
     );
     turnRun.accepted();
-    observedTurnOpenBeforeSend = false;
-    if (deferredToolsReloadEnabledResources === undefined) {
-      await chatStateService.ingestProviderEvent({
-        projectId: request.projectId,
-        worktreeId: request.worktreeId,
-        chatId: request.chatId,
-        data: {
-          type: 'canopy_user_prompt_accepted',
-          canopy_turn_user_message_id: request.userMessageId,
-        },
-        mutationId: `${request.chatId}:${request.userMessageId}:accepted`,
-        providerType,
-        turnUserMessageId: request.userMessageId,
-      });
-    }
+    noteHandedOff();
+    await acceptHandedOffPrompt();
   } catch (error) {
     if (observedTurnOpenBeforeSend)
       getExecutionObservabilityIngest().completeChatTurn(
         request.projectId,
         request.worktreeId,
         request.chatId,
-        editorTurnRun?.signal.aborted ? 'cancelled' : 'failure',
+        editorTurnRun?.signal.aborted || error instanceof AgentRunClosedError
+          ? 'cancelled'
+          : 'failure',
         error instanceof Error ? error.message : String(error),
         { setupFailure: true },
       );

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { pipelineRepairShareTargetSchema } from '@canopy/protocol/capability-package-repair';
+import { isBotId } from '@canopy/protocol/chat-targets';
 import {
   MAX_SHARED_ARTIFACT_TITLE_LENGTH,
   type SharedArtifactSource,
@@ -94,6 +95,28 @@ export type SharingArtifactResolvedTarget = z.output<
   typeof sharingArtifactResolvedTargetSchema
 >;
 
+/**
+ * A Bot an agent may ask to open the Share dialog for (CAN-9548). This bounds
+ * the shape only: the window refuses the default Bot, a Bot that is not one of
+ * the person's own active custom Bots, and any request while Bots is off in
+ * Labs. Opening shares nothing; the person picks who can see it and confirms.
+ */
+export const sharingBotShareTargetSchema = z.object({
+  kind: z.literal('bot'),
+  botId: z.string().trim().min(1).max(256).refine(isBotId),
+});
+export type SharingBotShareTarget = z.output<
+  typeof sharingBotShareTargetSchema
+>;
+
+/**
+ * Why main refuses a Bot target for a chat driven from another computer
+ * (CAN-9548): nobody here can confirm the share, and that window can neither
+ * read this computer's Bots nor share them. Fixed text; it echoes no input.
+ */
+export const BOT_SHARE_NEEDS_THIS_COMPUTER =
+  'Sharing a Bot needs the person at this computer. Ask from a chat in the main app window on this computer.';
+
 export const sharingOpenDialogSchema = z.object({
   type: z.literal('sharing.open_dialog'),
   target: z.union([
@@ -109,13 +132,14 @@ export const sharingOpenDialogSchema = z.object({
       pluginName: z.string().trim().min(1).max(4096),
     }),
     sharingArtifactAgentTargetSchema,
+    sharingBotShareTargetSchema,
   ]),
 });
 
 /**
  * `sharing.open_dialog` as main presents it to the window: an agent's
- * artifact target is replaced by the resolved one; every other target is
- * forwarded as the agent sent it.
+ * artifact target is replaced by the resolved one; every other target,
+ * including a Bot (CAN-9548), is forwarded as the agent sent it.
  */
 export const sharingOpenDialogPresentationSchema = z.object({
   type: z.literal('sharing.open_dialog'),
@@ -124,5 +148,6 @@ export const sharingOpenDialogPresentationSchema = z.object({
     sharingOpenDialogSchema.shape.target.options[1],
     sharingOpenDialogSchema.shape.target.options[2],
     sharingArtifactResolvedTargetSchema,
+    sharingBotShareTargetSchema,
   ]),
 });

@@ -169,9 +169,13 @@ function TargetText({
   const botName = useBotName(target.kind === 'bot' ? target.botId : undefined);
   if (target.kind === 'several') return <span>Several places</span>;
   if (target.kind === 'bot') {
-    // An unnamed Bot reads as the Library reads it.
-    const name = botName ?? 'a Bot';
-    return <span>{name}</span>;
+    // An unnamed Bot reads as the Library reads it. A Bot's name is
+    // user-authored, so session replay masks it.
+    return botName === undefined ? (
+      <span>a Bot</span>
+    ) : (
+      <span className={REPLAY_MASK_CLASS}>{botName}</span>
+    );
   }
   // A project's title is user-authored, so session replay masks it.
   return target.name === undefined ? (
@@ -191,7 +195,13 @@ function MakerText({
   const botName = useBotName(by.kind === 'bot' ? by.botId : undefined);
   let who: ReactNode;
   if (by.kind === 'you') who = 'you';
-  else if (by.kind === 'bot') who = botName ?? 'a Bot';
+  else if (by.kind === 'bot')
+    who =
+      botName === undefined ? (
+        'a Bot'
+      ) : (
+        <span className={REPLAY_MASK_CLASS}>{botName}</span>
+      );
   else if (by.projectName === undefined) who = 'an agent';
   else
     who = (
@@ -795,7 +805,10 @@ export const AutomationsPanel = memo(function AutomationsPanel({
                   </span>
                 ) : null}
                 <span className="min-w-0 truncate">
-                  {scopeBotName ?? header?.workspaceLabel ?? projectId}
+                  {/* A Bot's name and a project's title are user-authored. */}
+                  <span className={REPLAY_MASK_CLASS}>
+                    {scopeBotName ?? header?.workspaceLabel ?? projectId}
+                  </span>
                   {!isCowork && worktreeOnly ? (
                     <span className="fg-secondary"> · {worktreeLabel}</span>
                   ) : null}

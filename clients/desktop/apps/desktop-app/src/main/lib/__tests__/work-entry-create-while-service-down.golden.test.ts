@@ -39,9 +39,15 @@ jest.mock('../../observability', () => ({
     recordUsageMetricEvent: (): void => undefined,
   }),
 }));
+let mockAppIsPackaged = true;
 jest.mock('electron', () => ({
   // The version the restored owner takeover rows' session reports (CAN-9488).
-  app: { getVersion: (): string => 'test' },
+  app: {
+    getVersion: (): string => 'test',
+    get isPackaged(): boolean {
+      return mockAppIsPackaged;
+    },
+  },
   BrowserWindow: { getAllWindows: (): never[] => [] },
   dialog: { showOpenDialog: jest.fn() },
 }));
@@ -338,4 +344,1505 @@ describe('Electron daemon owner takeover (CAN-6986)', () => {
     expect(mockClaimInstruction).not.toHaveBeenCalled();
     expect(mockOwnerConnect).not.toHaveBeenCalled();
   });
+});
+
+// CAN-9909 PR 7a: extends the existing electron-daemon-owner golden (which
+// already loads the real electron-daemon-owner module in an isolated registry)
+// to verify settlement of isPackaged, scoped wake locks, and non-secret model
+// routing/invocation probes on worker.agent.hostRequests.
+describe('Electron daemon agent owner settlement (CAN-9909 PR 7a)', () => {
+  const activeWakeLocks = new Set<string>();
+  const mockWakeLockAcquire = jest.fn<void, [string, string]>();
+  const mockWakeLockRelease = jest.fn<void, [string]>();
+  const mockResolveAiCreditsRoutingOverride = jest.fn<
+    Promise<unknown>,
+    unknown[]
+  >();
+  const mockUnregisterRoutesForSession = jest.fn<void, [string]>();
+  const mockHelperRouteResolve = jest.fn<Promise<unknown>, unknown[]>();
+  const mockRespond = jest.fn<
+    Promise<{
+      requestId: string;
+      outcome: 'applied' | 'already_settled';
+      settledAt: string;
+    }>,
+    [
+      string,
+      { requestId: string; result: Protocol.WorkerAgentHostResult },
+      unknown,
+    ]
+  >();
+
+  let onFrame:
+    | ((
+        frame:
+          | { kind: 'item'; item: Protocol.WorkerAgentHostRequestsItem }
+          | { kind: 'end' },
+      ) => void)
+    | undefined;
+  let owner: typeof DaemonOwner;
+  let clientAbort: AbortController;
+  let streamClosed = false;
+  // The worker's advertised `worker.agent.hostRequests` revision (QR-4).
+  let hostRequestsRevision: number | undefined = 2;
+  let openParams: unknown;
+
+  const ISOLATED = [
+    '../../canopy-runtime/electron-daemon-access',
+    '@canopy/core-client/node',
+    '../../canopy-runtime/electron-daemon-connection',
+    '../../power/wake-lock-service',
+    '../../agents/ai-credits-routing',
+    '../../agents/codex-gateway-proxy-service',
+    '../../helper-runs/structured-helper-ports',
+  ];
+
+  const waitFor = async (
+    predicate: () => boolean,
+    label: string,
+    timeoutMs = 2_000,
+  ): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw new Error(`Timed out waiting for: ${label}`);
+  };
+
+  const waitForRespondId = (requestId: string): Promise<void> =>
+    waitFor(
+      () => mockRespond.mock.calls.some(([, p]) => p.requestId === requestId),
+      `respond(${requestId})`,
+    );
+
+  beforeEach(async () => {
+    activeWakeLocks.clear();
+    mockWakeLockAcquire.mockReset().mockImplementation((key) => {
+      activeWakeLocks.add(key);
+    });
+    mockWakeLockRelease.mockReset().mockImplementation((key) => {
+      activeWakeLocks.delete(key);
+    });
+    mockResolveAiCreditsRoutingOverride.mockReset();
+    mockUnregisterRoutesForSession.mockReset();
+    mockHelperRouteResolve.mockReset();
+    mockRespond.mockReset().mockImplementation((_op, params) =>
+      Promise.resolve({
+        requestId: params.requestId,
+        outcome: 'applied',
+        settledAt: new Date().toISOString(),
+      }),
+    );
+    onFrame = undefined;
+    streamClosed = false;
+    hostRequestsRevision = 2;
+    openParams = undefined;
+    mockAppIsPackaged = true;
+    clientAbort = new AbortController();
+
+    const fakeOwnerClient = {
+      signal: clientAbort.signal,
+      get manifest(): { schemaRevisions: ReadonlyMap<string, number> } {
+        return {
+          schemaRevisions: new Map(
+            hostRequestsRevision === undefined
+              ? []
+              : [['worker.agent.hostRequests', hostRequestsRevision]],
+          ),
+        };
+      },
+      close: (): Promise<void> => Promise.resolve(),
+      openStream: jest.fn(
+        (
+          _name: string,
+          params: unknown,
+          options: { onFrame: typeof onFrame },
+        ): Promise<{ close: () => void }> => {
+          openParams = params;
+          onFrame = options.onFrame;
+          return Promise.resolve({
+            close: (): void => {
+              streamClosed = true;
+            },
+          });
+        },
+      ),
+      instruction: (
+        op: string,
+        params: { requestId: string; result: Protocol.WorkerAgentHostResult },
+        options: unknown,
+      ): Promise<{
+        requestId: string;
+        outcome: 'applied' | 'already_settled';
+        settledAt: string;
+      }> => mockRespond(op, params, options),
+    };
+
+    const mockHost = {
+      authorityId: 'authority-7a',
+      launch: {
+        dataRootHash: 'c'.repeat(64),
+        ports: { descriptor: {}, supervisor: {} },
+      },
+      owner: {
+        isSpawnedDaemon: (): Promise<boolean> => Promise.resolve(true),
+        hasSpawned: (): boolean => true,
+        connect: (): Promise<unknown> => Promise.resolve(fakeOwnerClient),
+      },
+    };
+
+    await jest.isolateModulesAsync(() => {
+      jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
+        getElectronDaemonHost: (): Promise<unknown> =>
+          Promise.resolve(mockHost),
+        peekElectronDaemonHost: (): unknown => mockHost,
+      }));
+      jest.doMock('@canopy/core-client/node', () => ({
+        ...jest.requireActual<object>('@canopy/core-client/node'),
+        probeCanopyDaemon: async (options: {
+          connect: (endpoint: unknown, setup: unknown) => Promise<unknown>;
+        }): Promise<unknown> => ({
+          kind: 'live',
+          descriptor: {},
+          value: await options.connect(
+            { kind: 'socket', path: '/run/core.sock', auth: {} },
+            { timeoutMs: 1_000, signal: new AbortController().signal },
+          ),
+        }),
+      }));
+      jest.doMock('../../canopy-runtime/electron-daemon-connection', () => ({
+        ...jest.requireActual<object>(
+          '../../canopy-runtime/electron-daemon-connection',
+        ),
+        createElectronDaemonConnectionService: (options: {
+          attach: (signal: AbortSignal) => Promise<unknown>;
+        }): unknown => ({
+          get: async (): Promise<unknown> => ({
+            client: await options.attach(new AbortController().signal),
+          }),
+          dispose: (): Promise<void> => Promise.resolve(),
+        }),
+      }));
+      jest.doMock('../../power/wake-lock-service', () => ({
+        getWakeLockService: (): {
+          acquire: typeof mockWakeLockAcquire;
+          release: typeof mockWakeLockRelease;
+        } => ({
+          acquire: mockWakeLockAcquire,
+          release: mockWakeLockRelease,
+        }),
+      }));
+      jest.doMock('../../agents/ai-credits-routing', () => ({
+        resolveAiCreditsRoutingOverride: (
+          ...args: unknown[]
+        ): Promise<unknown> => mockResolveAiCreditsRoutingOverride(...args),
+      }));
+      jest.doMock('../../agents/codex-gateway-proxy-service', () => ({
+        getCodexGatewayProxyService: (): {
+          unregisterRoutesForSession: typeof mockUnregisterRoutesForSession;
+        } => ({
+          unregisterRoutesForSession: mockUnregisterRoutesForSession,
+        }),
+      }));
+      jest.doMock('../../helper-runs/structured-helper-ports', () => ({
+        createDesktopStructuredHelperPorts: (): unknown => ({
+          routes: {
+            resolve: (...args: unknown[]): Promise<unknown> =>
+              mockHelperRouteResolve(...args),
+          },
+        }),
+      }));
+      owner = jest.requireActual<typeof DaemonOwner>(
+        '../../canopy-runtime/electron-daemon-owner',
+      );
+      return Promise.resolve();
+    });
+  });
+
+  afterEach(async () => {
+    await owner.disposeDaemonPipelineOwner();
+    for (const name of ISOLATED) jest.dontMock(name);
+  });
+
+  // CAN-9909 QR-4: a daemon-hosted helper never gets the owner's loopback
+  // proxy env. Account-proxy, model-gateway and AI Credits leases are
+  // released at once and answered `unavailable` with no env; a native
+  // subscription route still resolves and is held until released.
+  it('answers unavailable with no env for proxy, gateway and AI Credits helper routes, and still resolves a native route', async () => {
+    const LOOPBACK = 'http://127.0.0.1:41234/proxy';
+    const releases: string[] = [];
+    const lease = (
+      name: string,
+      fields: Record<string, unknown>,
+    ): Record<string, unknown> => ({
+      harness: 'claude',
+      providerType: 'claude',
+      source: 'claude-managed',
+      sdkModel: 'claude-haiku',
+      release: (): void => {
+        releases.push(name);
+      },
+      ...fields,
+    });
+    const leases: Record<string, Record<string, unknown>> = {
+      'proxy-model': lease('proxy', {
+        envOverride: { ANTHROPIC_BASE_URL: LOOPBACK },
+        aiCreditsRouted: false,
+        accountProxyRouted: true,
+      }),
+      'gateway-model': lease('gateway', {
+        envOverride: { ANTHROPIC_BASE_URL: LOOPBACK },
+        aiCreditsRouted: true,
+        modelGatewayRouted: true,
+      }),
+      'credits-model': lease('credits', {
+        envOverride: { ANTHROPIC_BASE_URL: LOOPBACK },
+        aiCreditsRouted: true,
+      }),
+      'native-model': lease('native', {
+        source: 'claude-subscription',
+        // Ollama or E2E-mock style env still crosses on a native route.
+        envOverride: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:11434' },
+        aiCreditsRouted: false,
+      }),
+    };
+    mockHelperRouteResolve.mockImplementation((request) =>
+      Promise.resolve(leases[(request as { model: string }).model]),
+    );
+    await owner.ensureDaemonAgentOwnerSettlement(() => true);
+    // The worker advertises revision 2, so this owner opts in.
+    expect(openParams).toEqual({ proxyFreeHelperRoutes: true });
+    const deadlineAt = new Date(Date.now() + 60_000).toISOString();
+    const resolve = async (
+      requestId: string,
+      model: string,
+    ): Promise<Protocol.WorkerAgentHostResult | undefined> => {
+      onFrame?.({
+        kind: 'item',
+        item: {
+          requestId,
+          deadlineAt,
+          request: {
+            kind: 'helper.route.resolve',
+            model,
+            routing: { onDeviceOnly: false, personalGatewaySwap: false },
+          },
+        },
+      });
+      await waitForRespondId(requestId);
+      return mockRespond.mock.calls.find(
+        ([, params]) => params.requestId === requestId,
+      )?.[1].result;
+    };
+
+    expect(await resolve('req-route-proxy', 'proxy-model')).toEqual({
+      status: 'unavailable',
+      reason: 'accountProxyRouted',
+    });
+    expect(await resolve('req-route-gateway', 'gateway-model')).toEqual({
+      status: 'unavailable',
+      reason: 'modelGatewayRouted',
+    });
+    expect(await resolve('req-route-credits', 'credits-model')).toEqual({
+      status: 'unavailable',
+      reason: 'aiCreditsRouted',
+    });
+    // Each refused lease was released here; none is held for the daemon.
+    expect(releases).toEqual(['proxy', 'gateway', 'credits']);
+
+    const native = await resolve('req-route-native', 'native-model');
+    expect(native).toEqual({
+      status: 'route',
+      route: {
+        leaseId: expect.any(String) as string,
+        harness: 'claude',
+        providerType: 'claude',
+        source: 'claude-subscription',
+        sdkModel: 'claude-haiku',
+        envOverride: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:11434' },
+        aiCreditsRouted: false,
+      },
+    });
+    expect(releases).toEqual(['proxy', 'gateway', 'credits']);
+    // No answer on the channel carried the loopback proxy env.
+    expect(JSON.stringify(mockRespond.mock.calls)).not.toContain(LOOPBACK);
+
+    // The native lease is held until the daemon releases it.
+    const leaseId =
+      native?.status === 'route' ? native.route.leaseId : 'missing';
+    onFrame?.({
+      kind: 'item',
+      item: {
+        requestId: 'req-route-native-release',
+        deadlineAt,
+        request: { kind: 'helper.route.release', leaseId },
+      },
+    });
+    await waitForRespondId('req-route-native-release');
+    expect(releases).toEqual(['proxy', 'gateway', 'credits', 'native']);
+  });
+
+  it('does not opt in to proxy-free helper routes with a worker that does not advertise revision 2', async () => {
+    hostRequestsRevision = undefined;
+    await owner.ensureDaemonAgentOwnerSettlement(() => true);
+    expect(onFrame).toBeDefined();
+    expect(openParams).toEqual({});
+  });
+
+  it('settles isPackaged, scoped wake locks, and non-secret model routing/invocation on all platforms including win32', async () => {
+    expect(owner.DAEMON_AGENT_HELPER_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+    expect(
+      owner.ELECTRON_DAEMON_OWNER_DEFINITIONS.streams[
+        'worker.agent.hostRequests'
+      ].requiredGrants,
+    ).toEqual(['worker.agent.host']);
+    expect(
+      owner.ELECTRON_DAEMON_OWNER_DEFINITIONS.instructions[
+        'worker.agent.hostRequest.respond'
+      ].requiredGrants,
+    ).toEqual(['worker.agent.host']);
+
+    await owner.ensureDaemonAgentOwnerSettlement(() => true);
+    expect(onFrame).toBeDefined();
+    const deadlineAt = new Date(Date.now() + 60_000).toISOString();
+
+    // 1. owner.app.isPackaged (true and false)
+    onFrame?.({
+      kind: 'item',
+      item: {
+        requestId: 'req-pkg-true',
+        deadlineAt,
+        request: { kind: 'owner.app.isPackaged' },
+      },
+    });
+    await waitForRespondId('req-pkg-true');
+    expect(mockRespond).toHaveBeenCalledWith(
+      'worker.agent.hostRequest.respond',
+      {
+        requestId: 'req-pkg-true',
+        result: { status: 'packaged', isPackaged: true },
+      },
+      { metadata: {} },
+    );
+
+    mockAppIsPackaged = false;
+    onFrame?.({
+      kind: 'item',
+      item: {
+        requestId: 'req-pkg-false',
+        deadlineAt,
+        request: { kind: 'owner.app.isPackaged' },
+      },
+    });
+    await waitForRespondId('req-pkg-false');
+    expect(mockRespond).toHaveBeenCalledWith(
+      'worker.agent.hostRequest.respond',
+      {
+        requestId: 'req-pkg-false',
+        result: { status: 'packaged', isPackaged: false },
+      },
+      { metadata: {} },
+    );
+
+    // 2. owner.wakeLock.acquire / release + isolation from live non-daemon holder
+    activeWakeLocks.add('chat:in-process-1');
+    onFrame?.({
+      kind: 'item',
+      item: {
+        requestId: 'req-wl-acq',
+        deadlineAt,
+        request: {
+          kind: 'owner.wakeLock.acquire',
+          key: 'turn-1',
+          reason: 'Active chat',
+        },
+      },
+    });
+    await waitForRespondId('req-wl-acq');
+    expect(mockWakeLockAcquire).toHaveBeenCalledWith(
+      'daemon-agent:turn-1',
+      'Active chat',
+    );
+    expect(activeWakeLocks.has('daemon-agent:turn-1')).toBe(true);
+
+    // Releasing a live non-daemon key must not touch it.
+    onFrame?.({
+      kind: 'item',
+      item: {
+        requestId: 'req-wl-foreign',
+        deadlineAt,
+        request: { kind: 'owner.wakeLock.release', key: 'chat:in-process-1' },
+      },
+    });
+    await waitForRespondId('req-wl-foreign');
+    expect(activeWakeLocks.has('chat:in-process-1')).toBe(true);
+    expect(mockWakeLockRelease).not.toHaveBeenCalled();
+
+    // Acquiring when daemon replies already_settled forgets and releases immediately.
+    mockRespond.mockResolvedValueOnce({
+      requestId: 'req-wl-stale',
+      outcome: 'already_settled',
+      settledAt: new Date().toISOString(),
+    });
+    onFrame?.({
+      kind: 'item',
+      item: {
+        requestId: 'req-wl-stale',
+        deadlineAt,
+        request: {
+          kind: 'owner.wakeLock.acquire',
+          key: 'stale-turn',
+          reason: 'Stale',
+        },
+      },
+    });
+    await waitForRespondId('req-wl-stale');
+    expect(mockWakeLockRelease).toHaveBeenCalledWith('daemon-agent:stale-turn');
+    expect(activeWakeLocks.has('daemon-agent:stale-turn')).toBe(false);
+
+    // Withdrawing an acquire while its respond is in flight triggers forget()
+    // and releases the newly acquired daemon wake lock.
+    let resolveDeferredRespond:
+      | ((value: {
+          requestId: string;
+          outcome: 'applied';
+          settledAt: string;
+        }) => void)
+      | undefined;
+    mockRespond.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveDeferredRespond = resolve;
+        }),
+    );
+    onFrame?.({
+      kind: 'item',
+      item: {
+        requestId: 'req-wl-withdraw',
+        deadlineAt,
+        request: {
+          kind: 'owner.wakeLock.acquire',
+          key: 'withdrawn-turn',
+          reason: 'Withdrawn',
+        },
+      },
+    });
+    await waitFor(
+      () => activeWakeLocks.has('daemon-agent:withdrawn-turn'),
+      'withdrawn-turn acquired before withdrawal',
+    );
+    onFrame?.({
+      kind: 'item',
+      item: { withdrawn: true, requestId: 'req-wl-withdraw' },
+    });
+    resolveDeferredRespond?.({
+      requestId: 'req-wl-withdraw',
+      outcome: 'applied',
+      settledAt: new Date().toISOString(),
+    });
+    await waitFor(
+      () =>
+        mockWakeLockRelease.mock.calls.some(
+          ([key]) => key === 'daemon-agent:withdrawn-turn',
+        ),
+      'withdrawn-turn released on withdrawal',
+    );
+    expect(activeWakeLocks.has('daemon-agent:withdrawn-turn')).toBe(false);
+
+    // 3. owner.model.routing strips env/codexConfig/accountProxyConnectionId and unregisters proxy route
+    mockResolveAiCreditsRoutingOverride.mockResolvedValueOnce({
+      provider: 'claude',
+      model: 'claude-sonnet-4-6',
+      env: { ANTHROPIC_API_KEY: 'secret-never-sent' },
+      codexConfig: { token: 'secret-never-sent' },
+      modelGatewayRouted: true,
+      accountProxyRouted: false,
+      accountProxyConnectionId: 'conn-secret',
+    });
+    onFrame?.({
+      kind: 'item',
+      item: {
+        requestId: 'req-route',
+        deadlineAt,
+        request: {
+          kind: 'owner.model.routing',
+          turnRunId: 'turn-1',
+          provider: 'claude',
+          model: 'claude-sonnet-4-6',
+          routeSessionId: 'caller-route-1',
+          workspaceId: 'ws-1',
+        },
+      },
+    });
+    await waitForRespondId('req-route');
+    expect(mockResolveAiCreditsRoutingOverride).toHaveBeenCalledWith(
+      'claude-sonnet-4-6',
+      'claude',
+      undefined,
+      expect.stringMatching(/^daemon-agent-owner:/),
+      expect.objectContaining({
+        environmentRuntime: 'agent',
+        workspaceId: 'ws-1',
+      }),
+    );
+    const routingSessionId =
+      mockResolveAiCreditsRoutingOverride.mock.calls[0]?.[3];
+    expect(typeof routingSessionId).toBe('string');
+    expect(routingSessionId).not.toBe('caller-route-1');
+    expect(mockUnregisterRoutesForSession).toHaveBeenCalledWith(
+      routingSessionId,
+    );
+    const routingRespondCall = mockRespond.mock.calls.find(
+      ([, params]) => params.requestId === 'req-route',
+    );
+    expect(routingRespondCall?.[1]).toEqual({
+      requestId: 'req-route',
+      result: {
+        status: 'model.routing',
+        override: {
+          provider: 'claude',
+          model: 'claude-sonnet-4-6',
+          modelGatewayRouted: true,
+          accountProxyRouted: false,
+        },
+      },
+    });
+    expect(JSON.stringify(routingRespondCall?.[1])).not.toContain('secret');
+
+    // Throwing during routing still unregisters the ephemeral proxy route in
+    // finally and returns a fixed redacted refusal message (never raw details).
+    mockResolveAiCreditsRoutingOverride.mockRejectedValueOnce(
+      new Error('internal billing token xyz-secret'),
+    );
+    onFrame?.({
+      kind: 'item',
+      item: {
+        requestId: 'req-route-err',
+        deadlineAt,
+        request: {
+          kind: 'owner.model.routing',
+          turnRunId: 'turn-1',
+          provider: 'claude',
+          routeSessionId: 'caller-route-err',
+        },
+      },
+    });
+    await waitForRespondId('req-route-err');
+    const errSessionId = mockResolveAiCreditsRoutingOverride.mock.calls[1]?.[3];
+    expect(mockUnregisterRoutesForSession).toHaveBeenCalledWith(errSessionId);
+    const errRespondCall = mockRespond.mock.calls.find(
+      ([, params]) => params.requestId === 'req-route-err',
+    );
+    expect(errRespondCall?.[1]).toEqual({
+      requestId: 'req-route-err',
+      result: {
+        status: 'failure',
+        message: 'The desktop could not resolve model routing for this turn.',
+      },
+    });
+    expect(JSON.stringify(errRespondCall?.[1])).not.toContain('xyz-secret');
+
+    // 4. owner.model.invocation returns flags only (Claude + Codex default source) and unregisters proxy route
+    mockResolveAiCreditsRoutingOverride.mockResolvedValueOnce({
+      provider: 'claude',
+      model: 'claude-sonnet-4-6',
+      env: { ANTHROPIC_API_KEY: 'secret-never-sent' },
+      modelGatewayRouted: false,
+      accountProxyRouted: false,
+    });
+    onFrame?.({
+      kind: 'item',
+      item: {
+        requestId: 'req-inv',
+        deadlineAt,
+        request: {
+          kind: 'owner.model.invocation',
+          turnRunId: 'turn-1',
+          harness: 'claude',
+          model: 'claude-sonnet-4-6',
+          routeSessionId: 'caller-route-2',
+        },
+      },
+    });
+    await waitForRespondId('req-inv');
+    const invSessionId = mockResolveAiCreditsRoutingOverride.mock.calls[2]?.[3];
+    expect(typeof invSessionId).toBe('string');
+    expect(mockUnregisterRoutesForSession).toHaveBeenCalledWith(invSessionId);
+    const invRespondCall = mockRespond.mock.calls.find(
+      ([, params]) => params.requestId === 'req-inv',
+    );
+    expect(invRespondCall?.[1]).toEqual({
+      requestId: 'req-inv',
+      result: {
+        status: 'model.invocation',
+        invocation: {
+          source: 'claude-managed',
+          harness: 'claude',
+          runtimeModel: 'claude-sonnet-4-6',
+          aiCreditsRouted: true,
+          modelGatewayRouted: false,
+          accountProxyRouted: false,
+        },
+      },
+    });
+    expect(JSON.stringify(invRespondCall?.[1])).not.toContain('secret');
+
+    mockResolveAiCreditsRoutingOverride.mockResolvedValueOnce(null);
+    onFrame?.({
+      kind: 'item',
+      item: {
+        requestId: 'req-inv-codex',
+        deadlineAt,
+        request: {
+          kind: 'owner.model.invocation',
+          turnRunId: 'turn-2',
+          harness: 'codex',
+          routeSessionId: 'caller-route-3',
+        },
+      },
+    });
+    await waitForRespondId('req-inv-codex');
+    const codexRespondCall = mockRespond.mock.calls.find(
+      ([, params]) => params.requestId === 'req-inv-codex',
+    );
+    expect(codexRespondCall?.[1]).toEqual({
+      requestId: 'req-inv-codex',
+      result: {
+        status: 'model.invocation',
+        invocation: {
+          source: 'codex-managed',
+          harness: 'codex',
+          runtimeModel: '',
+          aiCreditsRouted: false,
+          modelGatewayRouted: false,
+          accountProxyRouted: false,
+        },
+      },
+    });
+
+    // 5. Stream close releases all daemon wake locks while leaving in-process holders intact.
+    onFrame?.({ kind: 'end' });
+    expect(streamClosed).toBe(true);
+    expect(activeWakeLocks.has('daemon-agent:turn-1')).toBe(false);
+    expect(activeWakeLocks.has('chat:in-process-1')).toBe(true);
+  });
+
+  it('enforces the wake-lock holder cap and releases held locks on disposeDaemonPipelineOwner', async () => {
+    await owner.ensureDaemonAgentOwnerSettlement(() => true);
+    const deadlineAt = new Date(Date.now() + 60_000).toISOString();
+
+    for (let i = 0; i < 256; i += 1) {
+      onFrame?.({
+        kind: 'item',
+        item: {
+          requestId: `cap-${i}`,
+          deadlineAt,
+          request: {
+            kind: 'owner.wakeLock.acquire',
+            key: `k-${i}`,
+            reason: 'Active',
+          },
+        },
+      });
+    }
+    await waitFor(
+      () => mockRespond.mock.calls.length >= 256,
+      '256 wake-lock acquires',
+    );
+
+    onFrame?.({
+      kind: 'item',
+      item: {
+        requestId: 'cap-overflow',
+        deadlineAt,
+        request: {
+          kind: 'owner.wakeLock.acquire',
+          key: 'k-overflow',
+          reason: 'Overflow',
+        },
+      },
+    });
+    await waitForRespondId('cap-overflow');
+    expect(
+      mockRespond.mock.calls.find(
+        ([, params]) => params.requestId === 'cap-overflow',
+      )?.[1],
+    ).toEqual({
+      requestId: 'cap-overflow',
+      result: {
+        status: 'failure',
+        message: 'Too many wake locks are held by the agent worker.',
+      },
+    });
+
+    activeWakeLocks.add('chat:survives-dispose');
+    await owner.disposeDaemonPipelineOwner();
+    expect(activeWakeLocks.has('daemon-agent:k-0')).toBe(false);
+    expect(activeWakeLocks.has('daemon-agent:k-255')).toBe(false);
+    expect(activeWakeLocks.has('chat:survives-dispose')).toBe(true);
+  });
+});
+
+import type * as QuitOwnerDaemonOwner from '../../canopy-runtime/electron-daemon-owner';
+import type * as QuitOwnerCoreClient from '@canopy/core-client';
+import type * as QuitOwnerProtocolCanopyCore from '@canopy/protocol/canopy-core';
+
+describe('the owner session during a quit (CAN-6986, the quit hang)', () => {
+  const { CORE_RUNTIME_CLAIM_OWNER_CODES } = jest.requireActual<
+    typeof QuitOwnerProtocolCanopyCore
+  >('@canopy/protocol/canopy-core');
+  const DAEMON_ACCESS = '../../canopy-runtime/electron-daemon-access';
+  const DAEMON_CONNECTION = '../../canopy-runtime/electron-daemon-connection';
+  const DAEMON_OWNER = '../../canopy-runtime/electron-daemon-owner';
+  const MOCKED = [
+    'node:timers/promises',
+    DAEMON_ACCESS,
+    '@canopy/core-client/node',
+    DAEMON_CONNECTION,
+  ];
+
+  const mockIsSpawnedDaemon = jest.fn<Promise<boolean>, [AbortSignal]>();
+  const mockOwnerConnect = jest.fn<Promise<unknown>, [unknown]>();
+  const mockSend = jest.fn<Promise<void>, [string]>();
+  const mockClaimInstruction = jest.fn<Promise<unknown>, [string, unknown]>();
+  const mockClaimOffered = jest.fn<boolean, []>();
+  const mockClaimClose = jest.fn<Promise<void>, []>();
+  const mockClaimBefore = jest.fn<Promise<void>, []>();
+  const mockConnectClaim = jest.fn<Promise<unknown>, [unknown]>();
+  const mockHost = {
+    authorityId: 'authority-1',
+    launch: {
+      dataRootHash: 'a'.repeat(64),
+      ports: { descriptor: {}, supervisor: {} },
+    },
+    owner: {
+      isSpawnedDaemon: (signal: AbortSignal): Promise<boolean> =>
+        mockIsSpawnedDaemon(signal),
+      hasSpawned: (): boolean => true,
+      connect: (options: unknown): Promise<unknown> =>
+        mockOwnerConnect(options),
+      claim: async (
+        _signal: AbortSignal,
+        send: (secret: string) => Promise<void>,
+      ): Promise<void> => {
+        await mockClaimBefore();
+        await send('b'.repeat(64));
+        await mockSend('b'.repeat(64));
+      },
+      connectClaim: (options: unknown): Promise<unknown> =>
+        mockConnectClaim(options),
+    },
+  };
+  let mockNow = 1_000_000;
+  const mockSleeps: number[] = [];
+  const ownerClient = { close: (): Promise<void> => Promise.resolve() };
+
+  type ClaimCode =
+    (typeof CORE_RUNTIME_CLAIM_OWNER_CODES)[keyof typeof CORE_RUNTIME_CLAIM_OWNER_CODES];
+
+  /** The real owner module, fresh, with only its own dependencies mocked. */
+  async function withOwner(
+    run: (
+      owner: typeof QuitOwnerDaemonOwner,
+      client: typeof QuitOwnerCoreClient,
+    ) => Promise<void> | void,
+  ): Promise<void> {
+    await jest.isolateModulesAsync(async () => {
+      const owner =
+        jest.requireActual<typeof QuitOwnerDaemonOwner>(DAEMON_OWNER);
+      const client = jest.requireActual<typeof QuitOwnerCoreClient>(
+        '@canopy/core-client',
+      );
+      try {
+        await run(owner, client);
+      } finally {
+        await owner.disposeDaemonPipelineOwner();
+      }
+    });
+  }
+
+  function refusal(
+    client: typeof QuitOwnerCoreClient,
+    code: ClaimCode,
+    retry: 'never' | 'same_request',
+  ): Error {
+    return new client.CanopyClientError({
+      kind: retry === 'never' ? 'permission_denied' : 'unavailable',
+      code,
+      message: 'Refused.',
+      retry:
+        retry === 'never'
+          ? { kind: 'never' }
+          : { kind: 'same_request', delayMs: 2000 },
+    });
+  }
+
+  beforeEach(() => {
+    jest.doMock('node:timers/promises', () => ({
+      ...jest.requireActual<object>('node:timers/promises'),
+      setTimeout: (ms: number): Promise<void> => {
+        mockSleeps.push(ms);
+        mockNow += ms;
+        return Promise.resolve();
+      },
+    }));
+    jest.doMock(DAEMON_ACCESS, () => ({
+      getElectronDaemonHost: (): Promise<unknown> => Promise.resolve(mockHost),
+      peekElectronDaemonHost: (): unknown => mockHost,
+    }));
+    jest.doMock('@canopy/core-client/node', () => ({
+      ...jest.requireActual<object>('@canopy/core-client/node'),
+      probeCanopyDaemon: async (options: {
+        connect: (endpoint: unknown, setup: unknown) => Promise<unknown>;
+      }): Promise<unknown> => ({
+        kind: 'live',
+        descriptor: {},
+        value: await options.connect(
+          { kind: 'socket', path: '/run/core.sock', auth: {} },
+          { timeoutMs: 1_000, signal: new AbortController().signal },
+        ),
+      }),
+    }));
+    jest.doMock(DAEMON_CONNECTION, () => ({
+      ...jest.requireActual<object>(DAEMON_CONNECTION),
+      createElectronDaemonConnectionService: (options: {
+        attach: (signal: AbortSignal) => Promise<unknown>;
+      }): unknown => ({
+        get: async (): Promise<unknown> => ({
+          client: await options.attach(new AbortController().signal),
+        }),
+        dispose: (): Promise<void> => Promise.resolve(),
+      }),
+    }));
+    mockSleeps.length = 0;
+    jest.spyOn(Date, 'now').mockImplementation(() => mockNow);
+    mockIsSpawnedDaemon.mockReset();
+    mockOwnerConnect.mockReset().mockResolvedValue(ownerClient);
+    mockSend.mockReset().mockResolvedValue(undefined);
+    mockClaimInstruction.mockReset().mockResolvedValue({ ownerGeneration: 1 });
+    mockClaimOffered.mockReset().mockReturnValue(true);
+    mockClaimClose.mockReset().mockResolvedValue(undefined);
+    mockClaimBefore.mockReset().mockResolvedValue(undefined);
+    mockConnectClaim.mockReset().mockResolvedValue({
+      manifest: {
+        has: (kind: string, name: string): boolean =>
+          kind === 'operations' &&
+          name === 'core.runtime.claimOwner' &&
+          mockClaimOffered(),
+      },
+      instruction: (name: string, params: unknown): Promise<unknown> =>
+        mockClaimInstruction(name, params),
+      close: (): Promise<void> => mockClaimClose(),
+    });
+  });
+
+  afterEach(() => {
+    for (const name of MOCKED) jest.dontMock(name);
+    jest.restoreAllMocks();
+  });
+
+  it('stops a takeover already retrying when the quit begins, with no further claim', async () => {
+    await withOwner(async (owner, client) => {
+      mockIsSpawnedDaemon.mockResolvedValue(false);
+      mockClaimInstruction.mockImplementation(() => {
+        owner.beginDaemonOwnerQuit();
+        return Promise.reject(
+          new client.CanopyClientError({
+            kind: 'unavailable',
+            code: CORE_RUNTIME_CLAIM_OWNER_CODES.ownerUnknown,
+            message: 'Refused.',
+            retry: { kind: 'same_request', delayMs: 2000 },
+          }),
+        );
+      });
+
+      const error = await owner
+        .getDaemonPipelineOwnerClient()
+        .catch((thrown: unknown) => thrown);
+      expect(owner.isDaemonOwnerUnavailable(error)).toBe(true);
+      expect(mockClaimInstruction).toHaveBeenCalledTimes(1);
+      expect(mockOwnerConnect).not.toHaveBeenCalled();
+    });
+  });
+
+  it('sends no claim when the quit begins while the claim reads its descriptor', async () => {
+    await withOwner(async (owner) => {
+      mockIsSpawnedDaemon.mockResolvedValue(false);
+      mockClaimBefore.mockImplementation(() => {
+        owner.beginDaemonOwnerQuit();
+        return Promise.resolve();
+      });
+
+      const error = await owner
+        .getDaemonPipelineOwnerClient()
+        .catch((thrown: unknown) => thrown);
+      expect(owner.isDaemonOwnerUnavailable(error)).toBe(true);
+      expect(mockClaimInstruction).not.toHaveBeenCalled();
+      expect(mockOwnerConnect).not.toHaveBeenCalled();
+    });
+  });
+
+  it('runs each quit hook once, when the quit begins', async () => {
+    await withOwner((owner) => {
+      const hook = jest.fn();
+      owner.onDaemonOwnerQuit(hook);
+      expect(hook).not.toHaveBeenCalled();
+      expect(owner.isDaemonOwnerQuitting()).toBe(false);
+      owner.beginDaemonOwnerQuit();
+      owner.beginDaemonOwnerQuit();
+      expect(hook).toHaveBeenCalledTimes(1);
+      expect(owner.isDaemonOwnerQuitting()).toBe(true);
+      const late = jest.fn();
+      owner.onDaemonOwnerQuit(late);
+      expect(late).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('refuses at once, without a takeover, a daemon it did not spawn whose owner is unknown', async () => {
+    await withOwner(async (owner, client) => {
+      owner.beginDaemonOwnerQuit();
+      mockIsSpawnedDaemon.mockResolvedValue(false);
+      mockClaimInstruction.mockRejectedValue(
+        refusal(
+          client,
+          CORE_RUNTIME_CLAIM_OWNER_CODES.ownerUnknown,
+          'same_request',
+        ),
+      );
+
+      const error = await owner
+        .getDaemonPipelineOwnerClient()
+        .catch((thrown: unknown) => thrown);
+      expect(owner.isDaemonOwnerUnavailable(error)).toBe(true);
+      expect(mockConnectClaim).not.toHaveBeenCalled();
+      expect(mockClaimInstruction).not.toHaveBeenCalled();
+      expect(mockSleeps).toEqual([]);
+      expect(mockOwnerConnect).not.toHaveBeenCalled();
+    });
+  });
+
+  it('still attaches to the daemon it spawned', async () => {
+    await withOwner(async (owner) => {
+      owner.beginDaemonOwnerQuit();
+      mockIsSpawnedDaemon.mockResolvedValue(true);
+
+      await expect(owner.getDaemonPipelineOwnerClient()).resolves.toBe(
+        ownerClient,
+      );
+      expect(mockConnectClaim).not.toHaveBeenCalled();
+    });
+  });
+});
+
+import type * as RecoveryRegistry from '../usage-limited-chats-registry';
+import type * as RecoverySettlement from '../persisted-chat-settle';
+
+describe('CAN-9909 8a-5 startup recovery', () => {
+  it('derives an interrupted turn from persisted state without a shutdown event', async () => {
+    const registry = jest.requireActual<typeof RecoveryRegistry>(
+      '../usage-limited-chats-registry',
+    );
+    const { buildPersistedTurnSettlement } = jest.requireActual<
+      typeof RecoverySettlement
+    >('../persisted-chat-settle');
+    const runtime = {
+      status: 'streaming' as const,
+      activeTurn: { userMessageId: 'last-input', startedAt: 10 },
+      queuedMessageIds: [],
+    };
+    const target = {
+      projectId: PERSONAL,
+      worktreeId: 'tree',
+      chatId: 'lost-host',
+    };
+    const settlement = await buildPersistedTurnSettlement(
+      target.chatId,
+      [],
+      runtime,
+      100,
+      [],
+      undefined,
+      {
+        terminalActive: false,
+        pendingQuestion: false,
+        hasShutdownRecord: () => Promise.resolve(false),
+      },
+    );
+    expect(settlement.outcome).toBe('interrupted');
+    await registry.recordInterruptedChats([
+      {
+        ...target,
+        provider: 'claude',
+        detectedAt: 100,
+        resumeReason: 'app_shutdown',
+        interruptedUserMessageId: runtime.activeTurn.userMessageId,
+        turnStartedAt: runtime.activeTurn.startedAt,
+        workspaceName: '',
+        chatTitle: 'Recovered',
+      },
+    ]);
+    expect(await registry.readUsageLimitedChats()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          ...target,
+          interruptedUserMessageId: 'last-input',
+          resumeReason: 'app_shutdown',
+        }),
+      ]),
+    );
+  });
+});
+
+describe('CAN-9909 8a-5 desktop owner writers', () => {
+  it('resolves display snapshots locally and dispatches each reduced event once', async () => {
+    const usage = jest.fn(),
+      mark = jest.fn(),
+      recordSessionDiagnostic = jest.fn(),
+      flushWorktreeNow = jest.fn(),
+      ended = jest.fn(),
+      retry = jest.fn();
+    const bindings: Record<string, object> = {
+      '../usage-limited-chats-registry': { recordUsageLimitedChat: usage },
+      '../resolve-workspace-display-name': {
+        resolveWorkspaceRecordingSnapshot: () =>
+          Promise.resolve({
+            name: 'Local workspace',
+          }),
+      },
+      '../../agent-runs/turn-worker-host': {
+        servedTurnRunIdForChat: () => 'run',
+        servedTurnRun: () => ({ turnId: 'message' }),
+      },
+      '../chat-tabs-reader': {
+        readChatTabsFile: () =>
+          Promise.resolve({
+            tabs: [
+              {
+                id: 'chat',
+                title: 'Local tab',
+                lastAcceptedUserMessageId: 'message',
+                messages: [{ role: 'user', id: 'message' }],
+              },
+            ],
+          }),
+      },
+      '../transient-error-retry-service': {
+        noteChatSessionEvent: retry,
+      },
+      '../session-ended-background-tasks': {
+        emitSessionEndedBackgroundTaskNotification: ended,
+      },
+      '../../services/attention-tracker': {
+        getAttentionTracker: () => ({ mark }),
+      },
+      '../../services/telemetry-sync-service': {
+        getTelemetrySyncService: () => ({ flushWorktreeNow }),
+      },
+      '../../observability/ingest': {
+        getExecutionObservabilityIngest: () => ({ recordSessionDiagnostic }),
+      },
+      '@canopy/core-runtime/node/agent/session': {
+        buildChatSessionKey: () => 'key',
+        getLiveBackgroundTasksForChat: () => [{ taskId: 'task' }],
+      },
+    };
+    try {
+      await jest.isolateModulesAsync(async () => {
+        for (const [path, value] of Object.entries(bindings))
+          jest.doMock(path, () => value);
+        const { writeDaemonSessionEvent: write } =
+          await import('../../canopy-runtime/daemon-agent-session-events');
+        const scope = {
+          workspaceId: PERSONAL,
+          worktreeId: 'tree',
+          chatId: 'chat',
+          turnRunId: 'run',
+        };
+        await write({
+          kind: 'usageLimited',
+          scope,
+          provider: 'claude',
+          limit: 'session',
+          resetAtMs: 1000,
+        });
+        await write({ kind: 'attention', scope, reason: 'error' });
+        await write({
+          kind: 'diagnostic',
+          scope,
+          code: 'claude_binding_limit',
+          severity: 'error',
+          count: 3,
+        });
+        await write({
+          kind: 'sessionEnded',
+          scope,
+          reason: 'failed',
+          flushTelemetry: true,
+        });
+        await write({
+          kind: 'transientRetry',
+          turnId: 'message',
+          scope,
+          attempt: 1,
+          retryAfterMs: null,
+          verdict: 'retryable',
+          errorClass: 'provider_temporarily_unavailable',
+        });
+      });
+      for (const sink of [
+        usage,
+        mark,
+        recordSessionDiagnostic,
+        flushWorktreeNow,
+        ended,
+        retry,
+      ])
+        expect(sink).toHaveBeenCalledTimes(1);
+      expect(usage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          projectId: PERSONAL,
+          workspaceName: 'Local workspace',
+          chatTitle: 'Local tab',
+          resetsAt: 1000,
+        }),
+      );
+      expect(mark).toHaveBeenCalledWith(
+        expect.objectContaining({ state: 'blocked', reason: 'error' }),
+      );
+      expect(recordSessionDiagnostic).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: 'chat_event_dropped',
+          severity: 'error',
+          count: 3,
+        }),
+      );
+      expect(flushWorktreeNow).toHaveBeenCalledWith(PERSONAL, 'tree');
+    } finally {
+      for (const path of Object.keys(bindings)) jest.dontMock(path);
+    }
+  });
+});
+
+describe('CAN-9909 8a-5 writer failure isolation', () => {
+  it('continues past a failed writer and acknowledges the batch without logging payloads', async () => {
+    const warn = jest.fn();
+    const mark = jest.fn().mockImplementationOnce(() => {
+      throw new Error('private payload');
+    });
+    const close = jest.fn();
+    const controller = new AbortController();
+    const scope = {
+      workspaceId: PERSONAL,
+      worktreeId: 'tree',
+      chatId: 'chat',
+      turnRunId: 'run',
+    };
+    const openStream = jest
+      .fn()
+      .mockResolvedValueOnce({
+        close,
+        frames: [
+          ...[1, 2].map((seq) => ({
+            kind: 'item',
+            item: { seq, event: { kind: 'attention', scope, reason: 'error' } },
+          })),
+          { kind: 'end', outcome: 'completed' },
+        ],
+      })
+      .mockResolvedValueOnce({
+        close,
+        frames: [{ kind: 'end', outcome: 'cancelled' }],
+      });
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock('../main-process-logging', () => ({
+          logMainProcessWarn: warn,
+        }));
+        jest.doMock('../../services/attention-tracker', () => ({
+          getAttentionTracker: (): { mark: typeof mark } => ({ mark }),
+        }));
+        const { subscribeDaemonSessionEvents } =
+          await import('../../canopy-runtime/daemon-agent-session-events');
+        await Reflect.apply(subscribeDaemonSessionEvents, undefined, [
+          {
+            identity: { daemonEpoch: 'epoch' },
+            signal: controller.signal,
+            openStream,
+          },
+          controller.signal,
+        ]);
+        for (const daemonEpoch of ['epoch', 'restarted']) {
+          openStream.mockResolvedValueOnce({
+            close,
+            frames: [
+              {
+                kind: 'item',
+                item: {
+                  seq: 1,
+                  event: { kind: 'attention', scope, reason: 'error' },
+                },
+              },
+              { kind: 'end', outcome: 'cancelled' },
+            ],
+          });
+          await Reflect.apply(subscribeDaemonSessionEvents, undefined, [
+            {
+              identity: { daemonEpoch },
+              signal: controller.signal,
+              openStream,
+            },
+            controller.signal,
+          ]);
+        }
+      });
+      expect(mark).toHaveBeenCalledTimes(3);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('private payload');
+      expect(openStream).toHaveBeenNthCalledWith(
+        2,
+        'worker.agent.session.events',
+        { ack: 2 },
+      );
+      expect(openStream).toHaveBeenNthCalledWith(
+        3,
+        'worker.agent.session.events',
+        { ack: 2 },
+      );
+      expect(openStream).toHaveBeenNthCalledWith(
+        4,
+        'worker.agent.session.events',
+        { ack: undefined },
+      );
+      expect(close).toHaveBeenCalledTimes(4);
+    } finally {
+      jest.dontMock('../main-process-logging');
+      jest.dontMock('../../services/attention-tracker');
+    }
+  });
+});
+
+describe('CAN-9909 8a-5 retry ownership', () => {
+  it('ignores a replayed transientRetry after a newer turn takes the chat', async () => {
+    const retry = jest.fn();
+    const scope = {
+      workspaceId: PERSONAL,
+      worktreeId: 'tree',
+      chatId: 'chat',
+      turnRunId: 'run-A',
+    };
+    const event = {
+      kind: 'transientRetry',
+      scope,
+      turnId: 'message-A',
+      verdict: 'retryable',
+      attempt: 1,
+      retryAfterMs: null,
+      errorClass: 'provider_temporarily_unavailable',
+    } as const;
+    let active: string | undefined = 'run-A';
+    let accepted = 'message-A';
+    const bindings: Record<string, object> = {
+      '../transient-error-retry-service': { noteChatSessionEvent: retry },
+      '../../agent-runs/turn-worker-host': {
+        servedTurnRunIdForChat: () => active,
+        servedTurnRun: () => ({
+          turnId: active === 'run-A' ? 'message-A' : 'message-B',
+        }),
+      },
+      '../chat-tabs-reader': {
+        readChatTabsFile: () =>
+          Promise.resolve({
+            tabs: [
+              {
+                id: 'chat',
+                lastAcceptedUserMessageId: accepted,
+                messages: [{ role: 'user', id: accepted }],
+              },
+            ],
+          }),
+      },
+    };
+    try {
+      await jest.isolateModulesAsync(async () => {
+        for (const [path, value] of Object.entries(bindings))
+          jest.doMock(path, () => value);
+        const { writeDaemonSessionEvent: write } =
+          await import('../../canopy-runtime/daemon-agent-session-events');
+        await write(event);
+        expect(retry).toHaveBeenCalledWith(
+          { projectId: PERSONAL, worktreeId: 'tree', chatId: 'chat' },
+          'claude',
+          {
+            canopy_turn_user_message_id: 'message-A',
+            type: 'error',
+            status: 529,
+          },
+        );
+        accepted = 'message-B';
+        await write(event);
+        expect(retry).toHaveBeenCalledTimes(1);
+        accepted = 'message-A';
+        active = 'run-B';
+        await write(event);
+        await write({ ...event, scope: { ...scope, turnRunId: 'run-B' } });
+        active = undefined;
+        accepted = 'message-B';
+        await write(event);
+        expect(retry).toHaveBeenCalledTimes(1);
+        await write({
+          ...event,
+          turnId: 'message-B',
+          scope: { ...scope, turnRunId: 'run-B' },
+        });
+        expect(retry).toHaveBeenCalledTimes(2);
+      });
+    } finally {
+      for (const path of Object.keys(bindings)) jest.dontMock(path);
+    }
+  });
+});
+
+import type * as TurnSessionEvents from '@canopy/execution-engine/node/agent-host/daemon-host/session-events';
+
+describe('CAN-9909 8a-5 preceding failure evidence', () => {
+  const scope = {
+    workspaceId: PERSONAL,
+    worktreeId: 'tree',
+    chatId: 'evidence',
+    turnRunId: 'run',
+  };
+  const serverError = {
+    type: 'assistant',
+    error: 'server_error',
+    message: { content: [] },
+    details: 'private payload',
+  };
+  const genericFailure = {
+    type: 'result',
+    is_error: true,
+    result: 'private payload',
+  };
+  // Drives frames through the daemon projection, the desktop writer and the
+  // real retry scheduler, and counts the retries it schedules.
+  async function scheduledRetries(frames: readonly object[]): Promise<{
+    retries: number;
+    kinds: string[];
+    posts: string;
+  }> {
+    const emitState = jest.fn<
+      void,
+      [unknown, { active?: boolean; nextRetryAt?: unknown }]
+    >();
+    const mark = jest.fn();
+    const kinds: string[] = [];
+    const posts: string[] = [];
+    const bindings: Record<string, object> = {
+      '../../services/chat-state-service': {
+        setTransientRetryLiveness: jest.fn(),
+      },
+      '../../services/attention-tracker': {
+        getAttentionTracker: () => ({ mark }),
+      },
+      '../../agent-runs/turn-worker-host': {
+        servedTurnRunIdForChat: () => 'run',
+        servedTurnRun: () => ({ turnId: 'message' }),
+      },
+      '../chat-tabs-reader': {
+        readChatTabsFile: () =>
+          Promise.resolve({
+            tabs: [
+              {
+                id: 'evidence',
+                lastAcceptedUserMessageId: 'message',
+                messages: [{ role: 'user', id: 'message' }],
+              },
+            ],
+          }),
+      },
+    };
+    try {
+      await jest.isolateModulesAsync(async () => {
+        for (const [path, value] of Object.entries(bindings))
+          jest.doMock(path, () => value);
+        const service = await import('../transient-error-retry-service');
+        const { writeDaemonSessionEvent: write } =
+          await import('../../canopy-runtime/daemon-agent-session-events');
+        const { createTurnSessionEvents } = jest.requireActual<
+          typeof TurnSessionEvents
+        >(
+          '@canopy/execution-engine/node/agent-host/daemon-host/session-events',
+        );
+        service.initTransientErrorRetryService(() => null, {
+          readPreferences: () =>
+            Promise.resolve({ autoRetryTransientErrorsChats: true }),
+          getActiveSessions: () => [],
+          dispatchRetry: jest.fn(() => Promise.resolve()),
+          emitState,
+        });
+        const pending: Promise<void>[] = [];
+        const harness = createTurnSessionEvents(scope, 'message', (post) => {
+          posts.push(JSON.stringify(post));
+          kinds.push(
+            post.event.kind === 'transientRetry'
+              ? `${post.event.errorClass}/${post.event.verdict}`
+              : post.event.kind,
+          );
+          pending.push(write(post.event));
+        });
+        for (const frame of frames) harness.observe(frame);
+        await Promise.all(pending);
+        await new Promise((resolve) => setImmediate(resolve));
+        service.resetTransientRetryServiceForTests();
+      });
+    } finally {
+      for (const path of Object.keys(bindings)) jest.dontMock(path);
+    }
+    const retries = emitState.mock.calls.filter(
+      ([, state]) =>
+        state.active === true && typeof state.nextRetryAt === 'number',
+    ).length;
+    return { retries, kinds, posts: posts.join('\n') };
+  }
+
+  it('schedules exactly one retry for a server error followed by a generic failed result', async () => {
+    const reduced = await scheduledRetries([serverError, genericFailure]);
+    expect(reduced.kinds).toEqual([
+      'provider_temporarily_unavailable/retryable',
+    ]);
+    expect(reduced.retries).toBe(1);
+    expect(reduced.posts).not.toMatch(/private payload|server_error/);
+  });
+
+  it('keeps terminal-first classification for the other terminal cases', async () => {
+    // A generic failure alone still ends the turn with error attention.
+    const generic = await scheduledRetries([genericFailure]);
+    expect(generic.kinds).toEqual(['unknown/terminal_error', 'attention']);
+    expect(generic.retries).toBe(0);
+    // A recovered server error never speaks for a successful result.
+    const recovered = await scheduledRetries([
+      serverError,
+      { type: 'result', result: 'done' },
+    ]);
+    expect(recovered.kinds).toEqual(['completed/blocked']);
+    expect(recovered.retries).toBe(0);
+    // A definitive terminal status wins over the preceding server error.
+    const definitive = await scheduledRetries([
+      serverError,
+      { type: 'error', status: 400 },
+    ]);
+    expect(definitive.kinds).toEqual(['unknown/terminal_error', 'attention']);
+    expect(definitive.retries).toBe(0);
+    // A terminal outage is retryable without preceding evidence.
+    const outage = await scheduledRetries([{ type: 'error', status: 529 }]);
+    expect(outage.kinds).toEqual([
+      'provider_temporarily_unavailable/retryable',
+    ]);
+    expect(outage.retries).toBe(1);
+    // Each case loads the writer and scheduler in a fresh module registry.
+  }, 30_000);
 });

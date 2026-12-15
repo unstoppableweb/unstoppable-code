@@ -331,6 +331,7 @@ export const CoreChatEventsItemSchema = z.strictObject({
   revision: z.number().int().nonnegative(),
   changes: z.array(chatChange).min(1),
 });
+export type CoreChatEventsItem = z.output<typeof CoreChatEventsItemSchema>;
 
 export const CoreChatEventsErrorSchema = CanopyErrorPayloadSchema.extend({
   code: z

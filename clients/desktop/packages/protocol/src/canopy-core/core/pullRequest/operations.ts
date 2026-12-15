@@ -85,6 +85,12 @@ export const CorePullRequestSchema = z.strictObject({
   commentCount: z.number().int().min(0),
   updatedAt: TimestampSchema,
   revision: z.number().int().min(0),
+  /**
+   * Only on a `core.pullRequest.create` answer, and only when that core sent
+   * the create itself (CAN-9827). Absent when it adopted the head branch's
+   * open pull request, replayed a key, or does not say.
+   */
+  created: z.boolean().optional(),
 });
 
 export type CorePullRequest = z.output<typeof CorePullRequestSchema>;
@@ -92,6 +98,8 @@ export type CorePullRequest = z.output<typeof CorePullRequestSchema>;
 export const CorePullRequestGetParamsSchema = z.strictObject({
   pullRequestId: OpaqueIdSchema,
   refresh: z.boolean(),
+  /** Restrict daemon preflight to the credential available to merge. */
+  forMerge: z.boolean().optional(),
 });
 
 export type CorePullRequestGetParams = z.output<
@@ -420,6 +428,8 @@ export const CORE_PULL_REQUEST_CREATE_ERROR_CODES = [
   'core.pullRequest.create.headMismatch',
   'core.pullRequest.create.baseRejected',
   'core.pullRequest.projectionUnavailable',
+  // CAN-9827: the core holds no GitHub credential; nothing was sent.
+  'core.pullRequest.noCredential',
   'core.pullRequest.idempotencyKeyReused',
 ] as const;
 
@@ -431,6 +441,8 @@ export const CORE_PULL_REQUEST_UPDATE_ERROR_CODES = [
   'core.pullRequest.update.revisionConflict',
   'core.pullRequest.update.baseRejected',
   'core.pullRequest.projectionUnavailable',
+  // CAN-9827: the core holds no GitHub credential; nothing was sent.
+  'core.pullRequest.noCredential',
   'core.pullRequest.idempotencyKeyReused',
 ] as const;
 
@@ -572,5 +584,128 @@ export const CORE_PULL_REQUEST_ALIGN_BASE_INSTRUCTION_DEFINITIONS =
       ),
       idempotency: 'keyed',
       requiredGrants: ['core.pullRequest.write'],
+    }),
+  });
+
+// ---------------------------------------------------------------------------
+// CAN-9912: PR lifecycle (close/reopen) and metadata (labels/reviewers) writes
+// ---------------------------------------------------------------------------
+
+export const CorePullRequestCloseParamsSchema = z.strictObject({
+  pullRequestId: OpaqueIdSchema,
+  expectedRevision: z.number().int().min(0),
+});
+export type CorePullRequestCloseParams = z.output<
+  typeof CorePullRequestCloseParamsSchema
+>;
+
+export const CorePullRequestReopenParamsSchema = z.strictObject({
+  pullRequestId: OpaqueIdSchema,
+  expectedRevision: z.number().int().min(0),
+});
+export type CorePullRequestReopenParams = z.output<
+  typeof CorePullRequestReopenParamsSchema
+>;
+
+export const CorePullRequestLabelsReplaceParamsSchema = z.strictObject({
+  pullRequestId: OpaqueIdSchema,
+  labels: z.array(z.string().min(1).max(512)).max(100),
+});
+export type CorePullRequestLabelsReplaceParams = z.output<
+  typeof CorePullRequestLabelsReplaceParamsSchema
+>;
+
+export const CorePullRequestReviewersRequestParamsSchema = z.strictObject({
+  pullRequestId: OpaqueIdSchema,
+  reviewers: z.array(z.string().min(1).max(100)).max(15),
+});
+export type CorePullRequestReviewersRequestParams = z.output<
+  typeof CorePullRequestReviewersRequestParamsSchema
+>;
+
+const CORE_PULL_REQUEST_LIFECYCLE_BASE_CODES = [
+  'core.pullRequest.invalidId',
+  'core.pullRequest.repositoryUnavailable',
+  'core.pullRequest.notAuthenticated',
+  'core.pullRequest.notFound',
+  'core.pullRequest.projectionUnavailable',
+  // CAN-9912: the daemon vault has no stored GitHub credential; nothing was sent.
+  'core.pullRequest.noCredential',
+  'core.pullRequest.idempotencyKeyReused',
+] as const;
+
+export const CORE_PULL_REQUEST_CLOSE_ERROR_CODES = [
+  ...CORE_PULL_REQUEST_LIFECYCLE_BASE_CODES,
+  'core.pullRequest.close.revisionConflict',
+] as const;
+
+export const CORE_PULL_REQUEST_REOPEN_ERROR_CODES = [
+  ...CORE_PULL_REQUEST_LIFECYCLE_BASE_CODES,
+  'core.pullRequest.reopen.revisionConflict',
+] as const;
+
+export const CORE_PULL_REQUEST_LABELS_REPLACE_ERROR_CODES = [
+  ...CORE_PULL_REQUEST_LIFECYCLE_BASE_CODES,
+] as const;
+
+export const CORE_PULL_REQUEST_REVIEWERS_REQUEST_ERROR_CODES = [
+  ...CORE_PULL_REQUEST_LIFECYCLE_BASE_CODES,
+] as const;
+
+/** close and reopen: require `lifecycleWrite`. */
+export const CORE_PULL_REQUEST_LIFECYCLE_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('core', {
+    'core.pullRequest.close': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'pullRequest',
+      version: 1,
+      placement: 'core-only',
+      params: CorePullRequestCloseParamsSchema,
+      result: CorePullRequestSchema,
+      error: keyedOperationErrorSchema(CORE_PULL_REQUEST_CLOSE_ERROR_CODES),
+      idempotency: 'keyed',
+      requiredGrants: [CORE_PULL_REQUEST_GRANTS.lifecycleWrite],
+    }),
+    'core.pullRequest.reopen': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'pullRequest',
+      version: 1,
+      placement: 'core-only',
+      params: CorePullRequestReopenParamsSchema,
+      result: CorePullRequestSchema,
+      error: keyedOperationErrorSchema(CORE_PULL_REQUEST_REOPEN_ERROR_CODES),
+      idempotency: 'keyed',
+      requiredGrants: [CORE_PULL_REQUEST_GRANTS.lifecycleWrite],
+    }),
+  });
+
+/** labels.replace and reviewers.request: require `write`. */
+export const CORE_PULL_REQUEST_METADATA_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('core', {
+    'core.pullRequest.labels.replace': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'pullRequest',
+      version: 1,
+      placement: 'core-only',
+      params: CorePullRequestLabelsReplaceParamsSchema,
+      result: CorePullRequestSchema,
+      error: keyedOperationErrorSchema(
+        CORE_PULL_REQUEST_LABELS_REPLACE_ERROR_CODES,
+      ),
+      idempotency: 'keyed',
+      requiredGrants: [CORE_PULL_REQUEST_GRANTS.write],
+    }),
+    'core.pullRequest.reviewers.request': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'pullRequest',
+      version: 1,
+      placement: 'core-only',
+      params: CorePullRequestReviewersRequestParamsSchema,
+      result: CorePullRequestSchema,
+      error: keyedOperationErrorSchema(
+        CORE_PULL_REQUEST_REVIEWERS_REQUEST_ERROR_CODES,
+      ),
+      idempotency: 'keyed',
+      requiredGrants: [CORE_PULL_REQUEST_GRANTS.write],
     }),
   });

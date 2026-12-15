@@ -1,4 +1,4 @@
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 
 /**
  * CAN-9256: the longest id a new chat or work entry may have, the cap new

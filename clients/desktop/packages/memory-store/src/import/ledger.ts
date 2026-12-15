@@ -1,10 +1,11 @@
-import { rename } from 'node:fs/promises';
+import { readdir, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isMemoryUlid } from '@canopy/protocol/memory-sync';
 import { isRecord } from '@canopy/execution-engine/node/lib/type-guards';
 import {
   assertMemoryAccessContained,
   assertMemoryScopeLockHeld,
+  isMemoryMarkdownFileName,
   assertMemoryWriteAdmitted,
   readMemoryFileBytes,
   writeMemoryFileAtomically,
@@ -286,5 +287,42 @@ export async function retireImportNotes(
   }
   if (changed) {
     await writeImportState(scopeDir, state);
+  }
+}
+
+/**
+ * Whether a scope holds staged imports no consolidation has taken yet, so
+ * its consolidation is re-armed after an import (CAN-9905: the daemon's job
+ * and Electron main's settle of a confirmed import both ask it).
+ */
+export async function scopeHasPendingStagedImports(
+  scopeDir: string,
+): Promise<boolean> {
+  try {
+    // Read-only: an invalid ledger is left for the writer to recover, never
+    // quarantined by this check (Electron main asks it too).
+    const inspection = await inspectImportState(scopeDir);
+    if (
+      inspection.kind === 'present' &&
+      Object.values(inspection.state.sources).some(
+        (entry) =>
+          isLiveImportEntry(entry) && entry.consolidatedAt === undefined,
+      )
+    ) {
+      return true;
+    }
+  } catch {
+    // Fall through to the staged-directory check. This is a best-effort re-arm
+    // after the import result has already been computed.
+  }
+  try {
+    const directory = join(scopeDir, 'imported');
+    await assertMemoryAccessContained(scopeDir, directory);
+    const entries = await readdir(directory, { withFileTypes: true });
+    return entries.some(
+      (entry) => entry.isFile() && isMemoryMarkdownFileName(entry.name),
+    );
+  } catch {
+    return false;
   }
 }

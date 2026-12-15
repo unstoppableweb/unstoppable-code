@@ -151,6 +151,9 @@ export const QueuedMessageCompactRow = memo(function QueuedMessageCompactRow({
           ? { senderLabel: message.heldRemoteSenderLabel }
           : {})}
         {...(heldOn ? { heldOn } : {})}
+        {...(message.steerRefusal
+          ? { steerRefusal: message.steerRefusal }
+          : {})}
         layout="inline"
       />
     ) : undefined);

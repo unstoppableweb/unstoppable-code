@@ -33,13 +33,6 @@ export interface WorkCardStackSlot {
    * ends the previous row (the transcript's gap between rows lies between).
    */
   readonly seam?: 'block' | 'row';
-  /**
-   * True for every card of a stack that spans rows. Each row has its own
-   * shrink-to-fit column, so those cards take one width; the rows hold only
-   * stacked cards, so no other content widens. Cards stacked in one row
-   * already share their column's width.
-   */
-  readonly sharedWidth: boolean;
 }
 
 /** A rendered transcript row, or `null` for a visible element between rows. */
@@ -167,7 +160,6 @@ export function workCardStackSlots(
   if (!botsEnabled) return NO_SLOTS;
   const slots = new Map<string, WorkCardStackSlot>();
   let stack: { id: string; seam?: 'block' | 'row' }[] = [];
-  let stackRows = 0;
   const flush = (): void => {
     const last = stack.length - 1;
     stack.forEach((card, index) => {
@@ -181,11 +173,9 @@ export function workCardStackSlots(
                 ? 'last'
                 : 'middle',
         ...(index > 0 && card.seam !== undefined ? { seam: card.seam } : {}),
-        sharedWidth: last > 0 && stackRows > 1,
       });
     });
     stack = [];
-    stackRows = 0;
   };
   let previousRowCardsOnly = false;
   for (const row of rows) {
@@ -199,15 +189,10 @@ export function workCardStackSlots(
     const ids = visible.map((block) => workCardId(block, botsEnabled));
     const cardsOnly = ids.every((id) => id !== null);
     if (!(cardsOnly && previousRowCardsOnly)) flush();
-    let rowCounted = false;
     ids.forEach((id, index) => {
       if (id === null) {
         flush();
         return;
-      }
-      if (!rowCounted) {
-        stackRows += 1;
-        rowCounted = true;
       }
       stack.push(
         stack.length === 0
@@ -242,7 +227,7 @@ export function useWorkCardStackSlots(
 export const WorkCardStackContext =
   createContext<ReadonlyMap<string, WorkCardStackSlot>>(NO_SLOTS);
 
-const SINGLE: WorkCardStackSlot = { position: 'single', sharedWidth: false };
+const SINGLE: WorkCardStackSlot = { position: 'single' };
 
 /** The slot attributes the stack rules in globals.css read. */
 export function useWorkCardStackAttributes(
@@ -254,6 +239,5 @@ export function useWorkCardStackAttributes(
   return {
     'data-work-card-stack': slot.position,
     ...(slot.seam !== undefined ? { 'data-work-card-seam': slot.seam } : {}),
-    ...(slot.sharedWidth ? { 'data-work-card-shared-width': '' } : {}),
   };
 }

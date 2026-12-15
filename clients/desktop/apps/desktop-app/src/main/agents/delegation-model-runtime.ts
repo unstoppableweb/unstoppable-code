@@ -16,17 +16,17 @@ import {
   type MaterializedAgentProjection,
   type MaterializedCapabilityOverlay,
 } from '@canopy/desktop-shared/node/delegation/agent-artifacts';
-import type { ResolvedAgentRouteSnapshot } from '@canopy/desktop-shared/node/delegation';
+import type { ResolvedAgentRouteSnapshot } from '@canopy/desktop-shared/node/delegation/types';
 import type { AuthoritativeConfiguredModel } from '../lib/model-config';
 import type { ResolvedAgentModelRuntime } from './agent-model-runtime';
 import { resolveAgentModelRuntime } from './agent-model-runtime';
 import { isAgentModel } from '@canopy/desktop-shared/types';
-import { delegationAgentCapabilityError } from './delegation/agent-capability-error';
+import { delegationAgentCapabilityError } from '@canopy/desktop-shared/node/agent/delegation/agent-capability-error';
 import { delegationCapabilityAssignmentError } from './delegation/capability-grant';
 import {
   retainAgentRoute,
   validateAgentRoute,
-} from '@canopy/desktop-shared/node/delegation';
+} from '@canopy/desktop-shared/node/delegation/route';
 
 export interface DelegationModelRuntimeHost {
   readonly artifacts: AgentArtifactStore;

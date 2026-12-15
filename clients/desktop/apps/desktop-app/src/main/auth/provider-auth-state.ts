@@ -23,7 +23,7 @@ import {
   getBundledClaudeBinaryPath,
   getEnhancedEnv,
 } from '../pipelines/config-paths';
-import { parseGetAccountResponsePayload } from '../codex/app-server-client';
+import { parseGetAccountResponsePayload } from '@canopy/core-runtime/node/agent/providers/codex';
 import type { GetAccountResponse } from '@canopy/execution-engine/node/codex-runtime/generated/v2/GetAccountResponse';
 import { getObservedCanonicalCodexHome } from '@canopy/execution-engine/node/codex-runtime';
 import { getCodexRuntimeService } from '../codex/runtime-service';
@@ -37,13 +37,13 @@ import {
   peekRemoteControlProviderSetup,
   providerSetupForDestination,
 } from '../remote-projection/provider-setup-status';
-import { invalidateProviderAuthSessions } from '../agents/session-manager';
 import { invalidateCodexSpeedCatalog } from '../model-routing/codex-account-models';
 import { getObservabilityService } from '../observability';
 import {
   logMainProcessInfo,
   logMainProcessWarn,
 } from '../lib/main-process-logging';
+import { agentSessionRuntime } from '@canopy/core-runtime/node/agent/session';
 
 const execFileAsync = promisify(execFile);
 
@@ -469,8 +469,8 @@ async function enqueueProviderInvalidation(
   const previous = invalidationInFlight.get(provider) ?? Promise.resolve();
   const next = previous
     .catch(() => undefined)
-    .then(() =>
-      invalidateProviderAuthSessions(
+    .then(async () => {
+      return agentSessionRuntime().invalidateProviderAuthSessions(
         provider,
         reason,
         // A passive identity confirmation can fire from the turn's own
@@ -478,8 +478,8 @@ async function enqueueProviderInvalidation(
         activeTurnPolicy === 'preserve'
           ? { activeTurnPolicy, preservePreparingTurns: true }
           : { activeTurnPolicy },
-      ),
-    );
+      );
+    });
   invalidationInFlight.set(provider, next);
 
   try {

@@ -1,5 +1,6 @@
 import { realpath, realpathSync } from 'node:fs';
 import { CanopyOperationError } from '../../runtime/errors';
+import { worktreeIdForSavedReference } from '../w5/worktree-storage-keys';
 
 /**
  * Finds a worktree's root directory from a workspace and a worktree
@@ -74,4 +75,17 @@ export function worktreeFenceKeySync(
   } catch (error) {
     throw unresolved(error);
   }
+}
+
+/**
+ * The fence key of a worktree's data under the data root (plans, review
+ * state, detected plans): its worktree ID, with a legacy saved reference
+ * mapped to its row's ID. It doesn't depend on the row, so a hold published
+ * after the row is removed fences the key a write took while it existed.
+ */
+export function worktreeDataFenceKey(
+  workspaceId: string,
+  worktreeId: string,
+): string {
+  return `data:${workspaceId}/${worktreeIdForSavedReference(workspaceId, worktreeId)}`;
 }

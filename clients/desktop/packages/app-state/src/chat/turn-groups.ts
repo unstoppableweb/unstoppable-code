@@ -19,6 +19,7 @@ import type {
 import {
   classifyTurnStepOutcome,
   countRecoveredTurnFailures,
+  findRecoveredTurnFailures,
   readToolInterruption,
   turnStepKind,
 } from '@canopy/protocol/remote-control/shell';
@@ -320,13 +321,21 @@ export function getRemoteControlTurnOutcomeSteps(
 ): TurnOutcomeStepDetail[] {
   const calls = collectCountedCalls(countedMessages, evidence);
   applyTurnResults(calls.byId, resultMessages);
-  const steps: TurnOutcomeStepDetail[] = [];
-  calls.byId.forEach((call, toolUseId) => {
-    const outcome = classifyTurnStepOutcome(
+  const classified = Array.from(calls.byId, ([toolUseId, call]) => ({
+    toolUseId,
+    call,
+    kind: turnStepKind(call.toolName, call.input),
+    outcome: classifyTurnStepOutcome(
       call.result,
       deniedResult(call.result, isDenial),
       evidence,
-    );
+    ),
+    answered: call.result !== undefined,
+  }));
+  const recovered = findRecoveredTurnFailures(classified);
+  const steps: TurnOutcomeStepDetail[] = [];
+  classified.forEach((entry) => {
+    const { toolUseId, call, outcome } = entry;
     if (outcome === undefined) return;
     const step: TurnOutcomeStepDetail = {
       toolUseId,
@@ -337,6 +346,7 @@ export function getRemoteControlTurnOutcomeSteps(
     if (call.result?.output !== undefined) step.output = call.result.output;
     if (call.result?.interruption !== undefined)
       step.interruption = call.result.interruption;
+    if (recovered.has(entry)) step.recovered = true;
     steps.push(step);
   });
   return steps;

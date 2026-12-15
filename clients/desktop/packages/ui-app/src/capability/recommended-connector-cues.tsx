@@ -55,18 +55,64 @@ export function recommendedConnectorsNeedingAttentionItems(
   );
 }
 
+/** A recommendation the member still has to connect, as Customize lists it. */
+export type RecommendedConnectorToConnect =
+  CatalogRecommendedConnectorsListResult['items'][number];
+
 /**
- * Whether some recommendation still needs a connection: a scope that isn't
- * set aside and no connected account of the server. The sidebar's cue, which
- * holds no per-project selections.
+ * The recommendations that still need a connection: no connected account of
+ * the server and a scope that isn't set aside, each with only those scopes.
+ * The one rule behind both the sidebar's Customize dot and Customize's
+ * "Recommended by" section (CAN-9875), so the dot never shows with nothing
+ * there to act on.
  */
-export function recommendedConnectorsNeedConnecting(
+export function recommendedConnectorsToConnect(
   read: CatalogRecommendedConnectorsListResult,
-): boolean {
-  return read.items.some(
-    (item) =>
-      !item.hasUsableAccount && item.scopes.some((scope) => !scope.dismissed),
-  );
+): RecommendedConnectorToConnect[] {
+  return read.items.flatMap((item) => {
+    if (item.hasUsableAccount) return [];
+    const scopes = item.scopes.filter((scope) => !scope.dismissed);
+    return scopes.length === 0 ? [] : [{ ...item, scopes }];
+  });
+}
+
+/**
+ * Who recommends `items`: the organization's name when they all come from one
+ * organization whose name the read carries, otherwise null with whether more
+ * than one organization is involved.
+ */
+export function recommendedConnectorsOwner(
+  items: readonly RecommendedConnectorToConnect[],
+): { readonly name: string | null; readonly several: boolean } {
+  const ids = new Set<string>();
+  const names = new Map<string, string>();
+  for (const item of items)
+    for (const scope of item.scopes) {
+      ids.add(scope.organizationId);
+      if (scope.kind === 'organization' && scope.organizationName.trim())
+        names.set(scope.organizationId, scope.organizationName.trim());
+    }
+  const [only] = ids;
+  return ids.size === 1 && only !== undefined
+    ? { name: names.get(only) ?? null, several: false }
+    : { name: null, several: ids.size > 1 };
+}
+
+/**
+ * The Customize dot's own accessible name. It never names the organization:
+ * an attribute isn't covered by the tooltip's session-replay block.
+ */
+export const RECOMMENDED_CONNECTORS_DOT_LABEL = 'Recommended tools to connect';
+
+/** The dot's tooltip: "<Organization> recommends tools to connect". */
+export function recommendedConnectorsCueLabel(
+  items: readonly RecommendedConnectorToConnect[],
+): string {
+  const owner = recommendedConnectorsOwner(items);
+  if (owner.name !== null) return `${owner.name} recommends tools to connect`;
+  return owner.several
+    ? 'Your organizations recommend tools to connect'
+    : 'Your organization recommends tools to connect';
 }
 
 /**
@@ -78,7 +124,28 @@ export function recommendedConnectorsNeedConnecting(
 export function useRecommendedConnectorCues(
   params: RecommendedConnectorsFilter | null,
   refresh: unknown = undefined,
+  /**
+   * Read with `list`, which (on desktop) also sets the account Not now
+   * writes for: for a surface that acts on what it reads. Cues leave it off.
+   */
+  options: { readonly forWrites?: boolean } = {},
 ): CatalogRecommendedConnectorsListResult | null {
+  return useRecommendedConnectorsRead(params, refresh, options).value;
+}
+
+/**
+ * `useRecommendedConnectorCues` with whether the current read has answered:
+ * `settled` once it landed or failed, so a caller waiting on it can stop.
+ */
+export function useRecommendedConnectorsRead(
+  params: RecommendedConnectorsFilter | null,
+  refresh: unknown = undefined,
+  options: { readonly forWrites?: boolean } = {},
+): {
+  readonly value: CatalogRecommendedConnectorsListResult | null;
+  readonly settled: boolean;
+} {
+  const forWrites = options.forWrites === true;
   const client = useOptionalCanopyClient();
   const port =
     client?.capabilities.recommendedConnectors === true
@@ -91,7 +158,8 @@ export function useRecommendedConnectorCues(
     readonly key: string;
     readonly port: object;
     readonly version: number;
-    readonly value: CatalogRecommendedConnectorsListResult;
+    /** Null after a failed read. */
+    readonly value: CatalogRecommendedConnectorsListResult | null;
   } | null>(null);
   // Bumped when the client says a read may answer differently (an account
   // change, a Not now, Undo or Use here): what was shown is dropped at once.
@@ -111,21 +179,27 @@ export function useRecommendedConnectorCues(
     const listParams = paramsRef.current;
     if (port === undefined || key === null || listParams === null) return;
     const seq = ++latest.current;
-    void (port.peek ? port.peek(listParams) : port.list(listParams)).then(
+    void (
+      port.peek && !forWrites ? port.peek(listParams) : port.list(listParams)
+    ).then(
       (value) => {
         if (seq === latest.current) setRead({ key, port, version, value });
       },
       () => {
-        if (seq === latest.current) setRead(null);
+        if (seq === latest.current)
+          setRead({ key, port, version, value: null });
       },
     );
-  }, [port, key, focus, refresh, version]);
-  return read !== null &&
+  }, [port, key, focus, refresh, version, forWrites]);
+  const current =
+    read !== null &&
     read.key === key &&
     read.port === port &&
-    read.version === version
-    ? read.value
-    : null;
+    read.version === version;
+  return {
+    value: current ? read.value : null,
+    settled: current || port === undefined || key === null,
+  };
 }
 
 /** The plural noun the picker row counts. */

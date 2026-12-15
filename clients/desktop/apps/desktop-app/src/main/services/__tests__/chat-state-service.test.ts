@@ -71,10 +71,12 @@ import { basename, dirname, join } from 'node:path';
 import type {
   ApprovalMode,
   ApprovalRule,
+  ArchivedChatsFile,
   ChatCommand,
   ChatCommandEnvelope,
   ChatCommandResult,
   ChatSendTurnOverride,
+  ChatTabsFile,
   ChatTabPluginSelections,
   ChatCommandRequest,
   ChatCoreMutation,
@@ -86,6 +88,7 @@ import type {
   PersistedChatMessage,
   PersistedChatTab,
   PersistedHostQueuedMessage,
+  PersistedPendingQuestion,
 } from '@canopy/desktop-shared/types';
 import {
   getProviderForModel,
@@ -177,10 +180,11 @@ import {
   assertChatStorageIndexes,
   ChatStorageV2,
 } from '../../lib/chat-storage-v2';
+import { loadProviderSwitchSeed } from '../../lib/provider-switch-seed';
 import { openReplayedChatScope } from '../../lib/chat-delta-journal/reader';
 import { ChatTranscriptLog } from '../../lib/chat-transcript-log';
 import * as mainProcessLogging from '../../lib/main-process-logging';
-import { persistedMessagesToCodexSeedItems } from '../../codex/transcript-seed';
+import { persistedMessagesToCodexSeedItems } from '@canopy/core-runtime/node/agent/providers/codex';
 import * as standaloneHistory from '../../lib/standalone-history';
 import * as archivedContainers from '../../lib/archived-containers';
 import { ChatStateV2Backend } from '../chat-state-v2-backend';
@@ -188,13 +192,15 @@ import type {
   ProviderEventIngestResult,
   ProviderEventAdmission,
 } from '../provider-event-admission';
-import * as transcriptRewriteDiagnostics from '../chat-transcript-rewrite-diagnostics';
+import * as transcriptRewriteDiagnostics from '@canopy/core-runtime/node/chat/state/services/chat-transcript-rewrite-diagnostics';
 import {
   commitGlobalInstructionsSnapshot,
   globalInstructionsSnapshotSaveFailed,
 } from '../chat-instructions-snapshot';
 import {
   ChatStateService,
+  chatTabsBecomingFiles,
+  preservePersistedPrimaryRole,
   resetChatStateServiceForTests,
   WorktreeSetupEndedError,
   createShowVisualToolKeyResolver,
@@ -247,7 +253,10 @@ import { readDeliveryHistory } from '../chat-input-delivery-history';
 import { closeRejectedSplitAgentStartup } from '../split-agent-startup';
 import { createDesktopRuntime } from '../../canopy-runtime/desktop-runtime';
 import {
+  applyClaudeTranscriptEvent,
+  applyCodexTranscriptEvent,
   buildHandoffSummaryInput,
+  createEmptyTranscriptReducerState,
   delegationTranscriptMessages,
 } from '@canopy/agent-transcript';
 import {
@@ -260,6 +269,7 @@ import {
 } from '@canopy/execution-engine/model-catalog';
 import {
   format4Scope,
+  reopenFormat4Scope,
   snapshotFormat4Files,
 } from '../../__tests__/helpers/chat-format4-scope';
 import { scopeSource } from '../../__tests__/helpers/chat-delta-journal-harness';
@@ -269,7 +279,14 @@ import {
   dispatchChatCommandForLegacyIpc,
   getIncompatibleLegacyChatPayloadFallthroughCount,
 } from '../../canopy-runtime/core-chat-command-adapter';
-import { setChatStateCommandPort } from '../../ipc/chat-state';
+import {
+  setChatStateCommandPort,
+  validateChatCommandRequest,
+} from '../../ipc/chat-state';
+import {
+  answerChatQuestionFromRenderer,
+  dismissChatQuestionFromRenderer,
+} from '../../chat-questions/respond';
 import * as chatStateServiceModule from '../chat-state-service';
 import { buildUserMessage } from '../chat-user-prompt-record';
 import {
@@ -294,6 +311,7 @@ import * as e2eGate from '../../lib/e2e-gate';
 import {
   beginChatTurnPreparation,
   cancelChatTurnPreparations,
+  snapshotChatTurnPreparations,
 } from '../../lib/chat-turn-preparation';
 import {
   beginWorktreeGitSetup,
@@ -303,8 +321,9 @@ import type {
   AgentSession,
   ChatInputSubmitResult,
   TypedSteeringHandoff,
-} from '../../agents/types';
+} from '@canopy/core-runtime/node/agent/session';
 import type * as InputDeliveryDiagnosticsModule from '../../lib/chat-input-delivery-diagnostics';
+import type * as ReplayReaderModule from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/reader';
 import type {
   ChatInputAdmission,
   ChatInputDeliveryAction,
@@ -312,16 +331,335 @@ import type {
 } from '@canopy/protocol/remote-control/shell';
 import { chatInputRefusal } from '@canopy/protocol/remote-control/shell/input-delivery';
 import type { SessionDiagnosticRecord } from '../../observability/service';
-import { setDelegationActivity } from '../../agents/delegation/activity';
-import { installDelegationLifecycle } from '../../agents/delegation/lifecycle';
-import { captureTypedSteerTurnModelConfig } from '../../agents/typed-steer-turn-model-config';
+import { setDelegationActivity } from '@canopy/core-runtime/node/agent/session';
+import { installDelegationLifecycle } from '@canopy/core-runtime/node/agent/session';
+import { captureTypedSteerTurnModelConfig } from '@canopy/core-runtime/node/agent/session';
 import {
   resetWorkspaceTargetExclusionsForTests,
   withWorkspaceTargetAutoArchiveLease,
 } from '../../lib/workspace-target-exclusion';
+import type { PrimaryChatProtectedOperation } from '@canopy/protocol/chat-targets';
+import type * as PrimaryChatModule from '../../bots/primary-chat';
+
+type PrimaryChatGuard = Pick<
+  typeof PrimaryChatModule,
+  'isRegistryPrimaryChat' | 'PrimaryChatProtectedError'
+>;
+
+interface ChatScopeFiles {
+  readonly tabsFile: ChatTabsFile;
+  readonly archivesFile: ArchivedChatsFile;
+}
+
+function findScopeTab(
+  state: ChatScopeFiles,
+  tabId: string,
+): PersistedChatTab | undefined {
+  return (
+    state.tabsFile.tabs.find((tab) => tab.id === tabId) ??
+    state.archivesFile.archived.find((entry) => entry.tab.id === tabId)?.tab
+  );
+}
+
+/** Throws `PrimaryChatProtectedError` when any listed tab is protected in `state`. */
+function assertTabsUnprotectedIn(
+  scope: ChatScopeKey,
+  state: ChatScopeFiles,
+  tabIds: Iterable<string>,
+  operation: PrimaryChatProtectedOperation,
+  guard: PrimaryChatGuard,
+): void {
+  for (const tabId of tabIds) {
+    if (
+      findScopeTab(state, tabId)?.role === 'primary' ||
+      guard.isRegistryPrimaryChat(scope.projectId, scope.worktreeId, tabId)
+    )
+      throw new guard.PrimaryChatProtectedError(operation);
+  }
+}
+
+/**
+ * The Primary refusals of a compatibility state replacement, computed from
+ * `state`: removing a protected tab or archive entry, turning a protected
+ * chat into a file tab, archiving a protected chat, or marking it to
+ * auto-archive. Synchronous, so a transaction can run it on its own state.
+ */
+function assertCompatibilityStateUnprotected(
+  scope: ChatScopeKey,
+  state: ChatScopeFiles,
+  tabsFile: ChatTabsFile,
+  archivesFile: ArchivedChatsFile,
+  guard: PrimaryChatGuard,
+): void {
+  const incomingLiveIds = new Set(tabsFile.tabs.map((tab) => tab.id));
+  const incomingArchiveIds = new Set(
+    archivesFile.archived.map((entry) => entry.tab.id),
+  );
+  assertTabsUnprotectedIn(
+    scope,
+    state,
+    [
+      ...state.tabsFile.tabs
+        .filter((tab) => !incomingLiveIds.has(tab.id))
+        .map((tab) => tab.id),
+      ...state.archivesFile.archived
+        .filter(
+          (entry) =>
+            !incomingArchiveIds.has(entry.tab.id) &&
+            !incomingLiveIds.has(entry.tab.id),
+        )
+        .map((entry) => entry.tab.id),
+      ...chatTabsBecomingFiles(state.tabsFile.tabs, tabsFile.tabs),
+    ],
+    'delete',
+    guard,
+  );
+  const stateArchiveIds = new Set(
+    state.archivesFile.archived.map((entry) => entry.tab.id),
+  );
+  // A new archive entry for a chat that is not archived yet is an archive.
+  assertTabsUnprotectedIn(
+    scope,
+    state,
+    [...incomingArchiveIds].filter((tabId) => !stateArchiveIds.has(tabId)),
+    'archive',
+    guard,
+  );
+  assertTabsUnprotectedIn(
+    scope,
+    state,
+    tabsFile.tabs
+      .filter(
+        (tab) =>
+          tab.autoArchive === true &&
+          state.tabsFile.tabs.find((candidate) => candidate.id === tab.id)
+            ?.autoArchive !== true,
+      )
+      .map((tab) => tab.id),
+    'auto_archive',
+    guard,
+  );
+}
+
+/** The incoming tabs with each stored Primary role kept, read from `state`. */
+function withPreservedPrimaryRoles(
+  tabsFile: ChatTabsFile,
+  state: ChatScopeFiles,
+): ChatTabsFile {
+  return {
+    ...tabsFile,
+    tabs: tabsFile.tabs.map((tab) =>
+      preservePersistedPrimaryRole(tab, findScopeTab(state, tab.id)),
+    ),
+  };
+}
+
+/** The incoming archive entries with each stored Primary role kept. */
+function withPreservedArchivePrimaryRoles(
+  archivesFile: ArchivedChatsFile,
+  state: ChatScopeFiles,
+): ArchivedChatsFile {
+  return {
+    ...archivesFile,
+    archived: archivesFile.archived.map((entry) => ({
+      ...entry,
+      tab: preservePersistedPrimaryRole(
+        entry.tab,
+        findScopeTab(state, entry.tab.id),
+      ),
+    })),
+  };
+}
+
+/**
+ * Fixture-only whole-scope replacement: one checkpointed import transaction
+ * on the repository `target` was built with, refusing Primary changes before
+ * and inside it. Production has no caller, so it lives with its tests.
+ */
+async function replaceCompatibilityState(
+  target: ChatStateService,
+  repository: ChatStateRepository,
+  scope: ChatScopeKey,
+  tabsFile: ChatTabsFile,
+  archivesFile: ArchivedChatsFile,
+): Promise<void> {
+  const loaded = await repository.getState(scope);
+  if (
+    tabsFile.tabs.length === 0 &&
+    archivesFile.archived.length === 0 &&
+    loaded.tabsFile.tabs.length === 0 &&
+    loaded.archivesFile.archived.length === 0
+  ) {
+    return;
+  }
+  const primaryGuard = await import('../../bots/primary-chat');
+  // Early, typed refusal; the transaction checks again against its own
+  // state, which is the authoritative check (R1-D01).
+  assertCompatibilityStateUnprotected(
+    scope,
+    loaded,
+    tabsFile,
+    archivesFile,
+    primaryGuard,
+  );
+  const handoff: unknown = Reflect.get(target, 'turnHandoff');
+  if (!(handoff instanceof ChatTurnStateHandoff))
+    throw new Error('Chat state service did not create its turn handoff');
+  handoff.invalidateScope(scope);
+  await repository.transactWith(
+    scope,
+    (current) => {
+      assertCompatibilityStateUnprotected(
+        scope,
+        current,
+        tabsFile,
+        archivesFile,
+        primaryGuard,
+      );
+      const replacementTabsFile = withPreservedPrimaryRoles(tabsFile, current);
+      const replacementArchivesFile = withPreservedArchivePrimaryRoles(
+        archivesFile,
+        current,
+      );
+      const mutations: ChatCoreMutation[] = [];
+      const nextTabIds = new Set(replacementTabsFile.tabs.map((tab) => tab.id));
+      for (const tab of current.tabsFile.tabs) {
+        if (!nextTabIds.has(tab.id)) {
+          mutations.push({ type: 'tab.removed', tabId: tab.id });
+        }
+      }
+      for (const tab of replacementTabsFile.tabs) {
+        const retained =
+          current.tabsFile.tabs.find((candidate) => candidate.id === tab.id) ??
+          current.archivesFile.archived.find((entry) => entry.tab.id === tab.id)
+            ?.tab;
+        mutations.push({
+          type: 'tab.created',
+          tab: {
+            ...tab,
+            ...(retained?.automaticTitleState
+              ? { automaticTitleState: retained.automaticTitleState }
+              : {}),
+          },
+          replaceTranscript: true,
+        });
+      }
+      if (replacementTabsFile.tabs.length > 0) {
+        mutations.push({
+          type: 'tab.order_changed',
+          tabIds: replacementTabsFile.tabs.map((tab) => tab.id),
+        });
+        mutations.push({
+          type: 'tab.active_changed',
+          activeTabId: nextTabIds.has(replacementTabsFile.activeTabId)
+            ? replacementTabsFile.activeTabId
+            : replacementTabsFile.tabs[0].id,
+          ...(replacementTabsFile.lastActiveEditableChatId
+            ? {
+                lastActiveEditableChatId:
+                  replacementTabsFile.lastActiveEditableChatId,
+              }
+            : {}),
+          ...(replacementTabsFile.lastActiveChatProvider
+            ? {
+                lastActiveChatProvider:
+                  replacementTabsFile.lastActiveChatProvider,
+              }
+            : {}),
+        });
+      }
+      const incomingQuestions = new Set(
+        (replacementTabsFile.pendingQuestions ?? []).map(
+          (question) => question.requestId,
+        ),
+      );
+      for (const question of current.tabsFile.pendingQuestions ?? []) {
+        if (!incomingQuestions.has(question.requestId)) {
+          mutations.push({
+            type: 'pending_question.removed',
+            requestId: question.requestId,
+            chatId: question.chatId,
+          });
+        }
+      }
+      for (const question of replacementTabsFile.pendingQuestions ?? []) {
+        mutations.push({ type: 'pending_question.upserted', question });
+      }
+      const nextArchiveIds = new Set(
+        replacementArchivesFile.archived.map((entry) => entry.tab.id),
+      );
+      for (const entry of current.archivesFile.archived) {
+        if (!nextArchiveIds.has(entry.tab.id)) {
+          mutations.push({
+            type: 'archive.removed',
+            archiveEntryId: entry.tab.id,
+            chatId: entry.tab.id,
+          });
+        }
+      }
+      for (const entry of [...replacementArchivesFile.archived].reverse()) {
+        const retained =
+          current.tabsFile.tabs.find((tab) => tab.id === entry.tab.id) ??
+          current.archivesFile.archived.find(
+            (candidate) => candidate.tab.id === entry.tab.id,
+          )?.tab;
+        mutations.push({
+          type: 'archive.upserted',
+          entry: {
+            ...entry,
+            tab: {
+              ...entry.tab,
+              ...(retained?.automaticTitleState
+                ? { automaticTitleState: retained.automaticTitleState }
+                : {}),
+            },
+          },
+          replaceTranscript: true,
+        });
+      }
+      return mutations;
+    },
+    { source: 'import', checkpoint: true, fullTranscript: true },
+  );
+}
 
 const mockObserveSteeringInput = jest.fn<void, [Record<string, unknown>]>();
 const mockInputDeliveryOutcomes: SessionDiagnosticRecord[] = [];
+
+/**
+ * #13487 review Run 4: counts replay views opened and, when set, runs once
+ * after a view opened and before its first child stream descriptor read.
+ */
+let mockReplayViewsOpened = 0;
+let mockBeforeReplayedDescriptor: (() => Promise<void>) | undefined;
+
+jest.mock(
+  '@canopy/core-runtime/node/chat/storage/chat-delta-journal/reader',
+  () => {
+    const actual = jest.requireActual<typeof ReplayReaderModule>(
+      '@canopy/core-runtime/node/chat/storage/chat-delta-journal/reader',
+    );
+    return {
+      ...actual,
+      openReplayedChatScope: async (
+        ...args: Parameters<typeof actual.openReplayedChatScope>
+      ): ReturnType<typeof actual.openReplayedChatScope> => {
+        const view = await actual.openReplayedChatScope(...args);
+        mockReplayViewsOpened += 1;
+        const hook = mockBeforeReplayedDescriptor;
+        if (!hook) return view;
+        mockBeforeReplayedDescriptor = undefined;
+        const descriptor = view.descriptor.bind(view);
+        return Object.assign(view, {
+          descriptor: async (target: Parameters<typeof descriptor>[0]) => {
+            await hook();
+            return descriptor(target);
+          },
+        });
+      },
+    };
+  },
+);
 
 jest.mock('../../lib/chat-input-delivery-diagnostics', () => {
   const actual = jest.requireActual<typeof InputDeliveryDiagnosticsModule>(
@@ -2350,6 +2688,152 @@ describe('chat state service', () => {
     ).resolves.toMatchObject({ outcome: 'applied', revision: 1 });
   }
 
+  describe('a tool call carrying a credential (CAN-9834)', () => {
+    // A GitHub-shaped token and a bearer header in one Bash command line.
+    const token = `ghp_${'A1b2C3d4E5'.repeat(3)}xY9z8W`;
+    const command = `curl -sf -H "Authorization: Bearer ${token}" https://api.example.test && echo ${token}`;
+    const masked = 'curl -sf -H "Authorization: <redacted>';
+    // CAN-9886: a value no text pattern recognises, held in an array or
+    // object under a secret-named key, is replaced whole.
+    const plain = ['s3', 'cr3t', 'can9886'].join('');
+    const containers = {
+      token: [plain],
+      api_key: { value: plain },
+      env: { GITHUB_TOKEN: [plain] },
+      secret: [],
+      pwd: null,
+      command: 'ls',
+    };
+    const containerEvent = {
+      type: 'assistant',
+      message: {
+        id: 'secret-containers',
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu-containers',
+            name: 'mcp__api__call',
+            input: containers,
+          },
+        ],
+      },
+    };
+
+    const claudeEvent = {
+      type: 'assistant',
+      message: {
+        id: 'secret-call',
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu-secret',
+            name: 'Bash',
+            input: { command, description: 'Call the API' },
+          },
+        ],
+      },
+    };
+    const codexEvent = {
+      type: 'codex',
+      event: {
+        type: 'item.completed',
+        item: {
+          id: 'secret-cmd',
+          type: 'command_execution',
+          command,
+          status: 'completed',
+          exit_code: 0,
+          aggregated_output: 'ok',
+        },
+      },
+    };
+    const liveOptions = {
+      now: 1,
+      createMessageId: (): string => 'live',
+      childToolLiveness: { kind: 'unknown' as const },
+    };
+
+    it.each([
+      {
+        provider: 'Claude',
+        secret: token,
+        data: claudeEvent,
+        input: JSON.stringify({ command: masked, description: 'Call the API' }),
+        live: () =>
+          applyClaudeTranscriptEvent(
+            createEmptyTranscriptReducerState(),
+            claudeEvent,
+            liveOptions,
+          ),
+      },
+      {
+        provider: 'Codex',
+        secret: token,
+        data: codexEvent,
+        input: masked,
+        live: () =>
+          applyCodexTranscriptEvent(
+            createEmptyTranscriptReducerState(),
+            codexEvent.event,
+            { ...liveOptions, codexToolResults: 'preview' },
+          ),
+      },
+      {
+        provider: 'Claude secret-named array or object',
+        secret: plain,
+        data: containerEvent,
+        input: JSON.stringify({
+          ...containers,
+          token: '<redacted>',
+          api_key: '<redacted>',
+          env: { GITHUB_TOKEN: '<redacted>' },
+        }),
+        live: () =>
+          applyClaudeTranscriptEvent(
+            createEmptyTranscriptReducerState(),
+            containerEvent,
+            liveOptions,
+          ),
+      },
+    ])(
+      'stores, broadcasts and reduces a $provider call without the token',
+      async ({ secret, data, input, live }) => {
+        const { target } = serviceWithRepository();
+        await createChat(target);
+        const published: ChatStateChange[] = [];
+        target.subscribe((event) => published.push(...event.changes));
+        await expect(
+          target.ingestProviderEventWithOutcome({
+            ...SCOPE,
+            chatId: 'chat-1',
+            mutationId: 'secret-call',
+            data,
+          }),
+        ).resolves.toBe('applied');
+        const toolInputs = (messages: readonly PersistedChatMessage[]) =>
+          messages.flatMap((message) =>
+            message.blocks.flatMap((block) =>
+              block.type === 'tool_use' ? [block.input] : [],
+            ),
+          );
+        // Stored: a fresh repository reads the committed transcript back.
+        const stored = await readThroughFreshRepository(target, (reader) =>
+          reader.getState(SCOPE),
+        );
+        const storedTab = stored.tabsFile.tabs.find(
+          (tab) => tab.id === 'chat-1',
+        );
+        expect(toolInputs(storedTab?.messages ?? [])).toEqual([input]);
+        expect(JSON.stringify(stored)).not.toContain(secret);
+        // Broadcast: what chat:state-changed carries to every window.
+        expect(JSON.stringify(published)).toContain('<redacted>');
+        expect(JSON.stringify(published)).not.toContain(secret);
+        // Live: each window reduces the chat:event with the same reducer.
+        expect(toolInputs(live().messages)).toEqual([input]);
+      },
+    );
+  });
+
   describe('a metadata-only save commits only its fields (CAN-9341)', () => {
     it('publishes a metadata patch without the transcript, and keeps the messages', async () => {
       const { target, repository } = serviceWithRepository();
@@ -2605,7 +3089,11 @@ describe('chat state service', () => {
     });
   });
 
-  it('forwards the stored parent row rather than the descriptor overlay', async () => {
+  /** A format 4 chat whose stored delegation card has a stream overlay. */
+  async function seedStreamBackedCard(
+    finalPreview: string,
+    after: readonly PersistedChatMessage[] = [],
+  ): Promise<PersistedChatMessage> {
     const storedCard = delegationTranscriptMessages({
       delegationId: 'child',
       runGeneration: 1,
@@ -2657,7 +3145,7 @@ describe('chat state service', () => {
     const seeded = await format4Scope(
       tempDir,
       'chats',
-      scopeSource([{ id: 'chat-1', messages: [storedCard] }]),
+      scopeSource([{ id: 'chat-1', messages: [storedCard, ...after] }]),
     );
     try {
       await seeded.backend.registerTranscriptStream(streamTarget);
@@ -2681,13 +3169,18 @@ describe('chat state service', () => {
           capabilitySummary: null,
           nestedChildSummary: null,
           partialPreview: null,
-          finalPreview: 'overlaid parent preview',
+          finalPreview,
         },
       );
     } finally {
       seeded.backend.releaseJournal();
       await seeded.backend.disposeArtifactMaintenance();
     }
+    return storedCard;
+  }
+
+  it('forwards the stored parent row rather than the descriptor overlay', async () => {
+    const storedCard = await seedStreamBackedCard('overlaid parent preview');
 
     const { target, repository } = serviceWithRepository({}, paths, {
       enableFormat4: true,
@@ -2712,6 +3205,139 @@ describe('chat state service', () => {
       SCOPE,
       'chat-1',
       storedCard.id,
+    );
+  });
+
+  // #13487 review Run 4: the owner checkpoints after a restore's committed
+  // read opened its replay view and before the view reads a registered
+  // child's descriptor. The view then reapplies its captured descriptor
+  // update to the checkpointed descriptor, a revision mismatch, so the read
+  // retries its whole projection, card overlay included, rather than fail
+  // the restore after it committed.
+  it('retries the whole committed restore read when the owner checkpoints before its stream-card overlay', async () => {
+    const storedCard = await seedStreamBackedCard('checkpointed preview');
+    const streamTarget = {
+      kind: 'delegation',
+      chatId: 'chat-1',
+      delegationId: 'child',
+      runGeneration: 1,
+    } satisfies Parameters<ChatStateService['openChildStream']>[1];
+    const owner = reopenFormat4Scope(tempDir, 'chats');
+    try {
+      // The registration and first card state are checkpointed; the next
+      // card state is a pending journal record.
+      await owner.backend.flush();
+      const descriptor =
+        await owner.backend.childStreamDescriptor(streamTarget);
+      if (!descriptor) throw new Error('Missing stream descriptor');
+      await owner.backend.updateChildStreamCardState(
+        streamTarget,
+        descriptor.streamRevision,
+        {
+          version: 1,
+          status: 'running',
+          resultIndex: null,
+          error: null,
+          usage: null,
+          workspaceRevision: null,
+          workspaceDiscarded: false,
+          stopOutcome: null,
+          controlOutcome: null,
+          attribution: null,
+          capabilitySummary: null,
+          nestedChildSummary: null,
+          partialPreview: null,
+          finalPreview: 'pending preview',
+        },
+      );
+      const revision = await owner.backend.revision();
+
+      let checkpoints = 0;
+      mockReplayViewsOpened = 0;
+      mockBeforeReplayedDescriptor = async () => {
+        checkpoints += 1;
+        await owner.backend.flush();
+      };
+      const { target } = serviceWithRepository({}, paths, {
+        enableFormat4: true,
+      });
+      const tabs = await target.getCompatibilityTabsAt(SCOPE, revision, {
+        chatIds: ['chat-1'],
+      });
+
+      expect(checkpoints).toBe(1);
+      // The first view's overlay hit the checkpoint; the retry reopened.
+      expect(mockReplayViewsOpened).toBe(2);
+      expect(tabs.revision ?? 0).toBeGreaterThanOrEqual(revision);
+      const card = tabs.tabs
+        .find((tab) => tab.id === 'chat-1')
+        ?.messages.find((message) => message.id === storedCard.id);
+      expect(card?.blocks[0]).toMatchObject({ finalText: 'pending preview' });
+    } finally {
+      mockBeforeReplayedDescriptor = undefined;
+      owner.backend.releaseJournal();
+      await owner.backend.disposeArtifactMaintenance();
+    }
+  });
+
+  it('searches a format 4 chat with a stream-backed card through the repository, as the daemon does (CAN-9199 S19)', async () => {
+    const text = (
+      id: string,
+      role: 'user' | 'assistant',
+      body: string,
+    ): PersistedChatMessage => ({
+      id,
+      role,
+      timestamp: 2,
+      blocks: [{ type: 'text', text: body }],
+    });
+    await seedStreamBackedCard('needle in the overlay', [
+      text('user-1', 'user', 'Find the needle'),
+      text('assistant-1', 'assistant', 'One needle, then another needle'),
+    ]);
+    const { target, repository } = serviceWithRepository({}, paths, {
+      enableFormat4: true,
+    });
+    const search = jest.spyOn(repository, 'search');
+    const consume = jest.spyOn(repository, 'consumeTranscript');
+    const request = {
+      ...SCOPE,
+      chatId: 'chat-1',
+      query: 'needle',
+      requestId: 's19-search',
+    };
+
+    // The daemon's core.chat.transcript.search answers with repository.search.
+    const desktop = await target.searchTranscript(request);
+    expect(desktop).toEqual(await repository.search(request));
+    expect(desktop).toEqual({
+      matches: [
+        { messageId: 'user-1', turnId: 'user-1', count: 1 },
+        { messageId: 'assistant-1', turnId: 'user-1', count: 2 },
+      ],
+      totalCount: 3,
+    });
+    expect(search).toHaveBeenNthCalledWith(1, request, undefined);
+    expect(consume).not.toHaveBeenCalled();
+
+    // A missing delegation child is the same notFound failure on both hosts.
+    const missing = {
+      ...request,
+      target: {
+        kind: 'delegation' as const,
+        chatId: 'chat-1',
+        delegationId: 'missing',
+        runGeneration: 1,
+      },
+    };
+    const daemonFailure = await repository.search(missing).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    if (!(daemonFailure instanceof Error))
+      throw new Error('Expected the repository search to fail');
+    await expect(target.searchTranscript(missing)).rejects.toThrow(
+      daemonFailure.message,
     );
   });
 
@@ -4134,7 +4760,12 @@ describe('chat state service', () => {
         undefined,
         refusedRow,
       );
-      const waiting = await serviceWithRepository().target.getState(SCOPE);
+      // Each restart owns a copy of the durable files. A second live writer
+      // could otherwise checkpoint the journal while the first keeps writing.
+      const waiting = await serviceWithRepository(
+        {},
+        copyDurableFilesAtBoundary(),
+      ).target.getState(SCOPE);
       expect(waiting.runtimeByChatId['chat-1']?.queuedMessages).toEqual([
         expect.objectContaining({ id: 'row-1', dispatching: true }),
       ]);
@@ -4189,7 +4820,7 @@ describe('chat state service', () => {
       };
       await expectKept(target);
       // Replaying the saved log after a restart gives the same state.
-      const restarted = serviceWithRepository();
+      const restarted = serviceWithRepository({}, copyDurableFilesAtBoundary());
       await expectKept(restarted.target);
       expect(JSON.stringify(await restarted.target.getState(SCOPE))).toBe(
         JSON.stringify(await target.getState(SCOPE)),
@@ -4281,6 +4912,11 @@ describe('chat state service', () => {
       expect(source).toMatch(
         /error instanceof ChatSendAuthorizationRevokedError\s*\)\s*await discardPendingTurnRoute\(/,
       );
+      // A replay of an accepted send has no provider terminal to release its
+      // turn, so the dispatcher settles it, as a worktree replay does (CAN-9955).
+      expect(source).toMatch(
+        /if \(accepted\) \{[\s\S]{0,300}endBotChatTurn\([\s\S]{0,300}\.onTurnTerminal\(\s*request,\s*'complete',\s*request\.userMessageId,\s*\);\s*return 'already_accepted';/,
+      );
       // A same-id replay whose prompt the queue removed after a refusal is
       // refused before any handoff (a path this PR's refusals create), and
       // the receipt names only the text that was handed off.
@@ -4299,10 +4935,11 @@ describe('chat state service', () => {
         /\.\.\.\(handoffPending \? \{ handoffPending: true as const \} : \{\}\)/,
       );
       expect(source).not.toMatch(/(request|req|options)\.handoffPending/);
-      // A pairing refusal starts no provider turn, so the dispatch closes the
-      // observability turn it opened.
+      // A pairing refusal, or a session replaced before the send (CAN-9961),
+      // starts no provider turn, so the dispatch closes the observability turn
+      // it opened.
       expect(source).toMatch(
-        /observedTurnStarted &&\s+error instanceof ChatSendAuthorizationRevokedError\s*\)\s*getExecutionObservabilityIngest\(\)\.completeChatTurn\([^)]*'interrupted',?\s*\)/,
+        /observedTurnStarted &&\s+\(preparedAgain \|\| error instanceof ChatSendAuthorizationRevokedError\)\s*\)\s*getExecutionObservabilityIngest\(\)\.completeChatTurn\([^)]*'interrupted',?\s*\)/,
       );
     });
 
@@ -4767,6 +5404,337 @@ describe('chat state service', () => {
         queue.resetForTests();
         getChatTurnOwnership().resetScopesForTests();
       }
+    });
+
+    it.each([
+      ['whose last check before the send fails', 'failed', false, false],
+      ['that Stop reached before the send', undefined, true, false],
+      // Its accepted record never landed, yet the provider has it.
+      ['that failed after its hand-off', undefined, false, true],
+    ])(
+      'CAN-9964: a queued prompt %s is never sent again, reads as failed only if it was never sent, and the next prompt is sent',
+      async (_case, turnEnd, stopped, handedOff) => {
+        const { target, repository } = serviceWithRepository({
+          dispatch: undefined,
+        });
+        chatStateServiceModule.resetChatStateServiceForTests(target);
+        await createChat(target);
+        const dispatched: string[] = [];
+        let preparation = { cancelled: false, finish: () => undefined };
+        const queue = stateBackedQueue(
+          target,
+          async (request, _origin, _fromQueue, _authorization, options) => {
+            dispatched.push(request.userMessageId);
+            await target.ingestProviderEvent(
+              promptEvent(request.userMessageId),
+            );
+            if (request.userMessageId === 'unsent') {
+              preparation.cancelled = stopped;
+              if (handedOff) options?.reportHandoff?.(true);
+              throw new Error('The approval settings could not be read.');
+            }
+            await target.ingestProviderEvent(
+              acceptedEvent(request.userMessageId),
+            );
+          },
+          {
+            ownership: getChatTurnOwnership(),
+            createId: (() => {
+              let row = 0;
+              return () => `row-${(row += 1)}`;
+            })(),
+            beginTurnPreparation: () =>
+              (preparation = { cancelled: false, finish: () => undefined }),
+            hasCommittedMessage: (request, userMessageId) =>
+              target.hasTranscriptMessage(
+                request,
+                request.chatId,
+                userMessageId,
+              ),
+            hasMutation: (request, mutationId) =>
+              target.hasMutation(request, mutationId),
+          },
+        );
+        mockedGetChatQueueService.mockReturnValue(queue);
+        const chat = { ...SCOPE, chatId: 'chat-1' };
+        try {
+          await queue.pauseForAuthentication(chat, 'sign-in');
+          for (const userMessageId of ['unsent', 'next'])
+            await queue.submit(
+              { ...chat, userMessageId, text: 'Ask the Bot' },
+              'desktop',
+            );
+          queue.releaseAuthenticationPause(chat, 'sign-in');
+          for (let i = 0; i < 200 && dispatched.length < 2; i += 1)
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          // Long enough for a retry of the first prompt to show.
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+          expect(dispatched).toEqual(['unsent', 'next']);
+          const state = await repository.getState(SCOPE, {
+            chatIds: ['chat-1'],
+          });
+          const tab = state.tabsFile.tabs[0];
+          // The kept prompt carries its reason (CAN-9973).
+          expect(tab?.messages.map((message) => message.id)).toEqual([
+            'unsent',
+            ...(turnEnd ? ['unsent-send-error'] : []),
+            'next',
+          ]);
+          expect(tab?.unacceptedTurnEnds?.unsent).toBe(turnEnd);
+          expect(state.runtimeByChatId['chat-1']?.queuedMessages ?? []).toEqual(
+            [],
+          );
+        } finally {
+          queue.resetForTests();
+          getChatTurnOwnership().resetScopesForTests();
+        }
+      },
+    );
+
+    it('CAN-9964: an only queued prompt whose last check fails shows as failed with its reason, live and after a restart', async () => {
+      const reason = 'The approval settings could not be read.';
+      const { target } = serviceWithRepository({ dispatch: undefined });
+      chatStateServiceModule.resetChatStateServiceForTests(target);
+      await createChat(target);
+      const queue = stateBackedQueue(
+        target,
+        async (request) => {
+          await target.ingestProviderEvent(promptEvent(request.userMessageId));
+          throw new Error(reason);
+        },
+        {
+          ownership: getChatTurnOwnership(),
+          hasCommittedMessage: (request, userMessageId) =>
+            target.hasTranscriptMessage(request, request.chatId, userMessageId),
+          hasMutation: (request, mutationId) =>
+            target.hasMutation(request, mutationId),
+        },
+      );
+      mockedGetChatQueueService.mockReturnValue(queue);
+      const chat = { ...SCOPE, chatId: 'chat-1' };
+      const expectFailed = async (service: ChatStateService): Promise<void> => {
+        const state = await service.getState(SCOPE);
+        const tab = state.tabsFile.tabs.find(({ id }) => id === 'chat-1');
+        expect(tab?.unacceptedTurnEnds?.unsent).toBe('failed');
+        expect(tab?.interruptedTurns).toBeUndefined();
+        expect(state.runtimeByChatId['chat-1']).toMatchObject({
+          status: 'failed',
+          error: { message: reason },
+          queuedMessageIds: [],
+        });
+      };
+      try {
+        await queue.pauseForAuthentication(chat, 'sign-in');
+        await queue.submit(
+          { ...chat, userMessageId: 'unsent', text: 'Ask the Bot' },
+          'desktop',
+        );
+        queue.releaseAuthenticationPause(chat, 'sign-in');
+        // Dispatched, and its failure saved, before the queue lets it go.
+        for (
+          let i = 0;
+          i < 200 &&
+          (await target.getState(SCOPE)).runtimeByChatId['chat-1']?.status !==
+            'failed';
+          i += 1
+        )
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        await expectFailed(target);
+        await expectFailed(
+          serviceWithRepository({}, copyDurableFilesAtBoundary()).target,
+        );
+      } finally {
+        queue.resetForTests();
+        getChatTurnOwnership().resetScopesForTests();
+      }
+    });
+
+    it.each<
+      [
+        string,
+        'failed' | undefined,
+        { stopped?: true; handedOff?: true; callerEnds?: true },
+      ]
+    >([
+      ['whose last check before the send fails', 'failed', {}],
+      ['that Stop reached before the send', undefined, { stopped: true }],
+      ['that failed after its hand-off', undefined, { handedOff: true }],
+      ['whose caller ends it itself', undefined, { callerEnds: true }],
+    ])(
+      'CAN-9973: a prompt sent right away %s keeps the error the window showed only if it was never sent, live and after a restart',
+      async (_case, turnEnd, { stopped, handedOff, callerEnds }) => {
+        const reason = 'The approval settings could not be read.';
+        const ended: unknown[] = [];
+        const { target } = serviceWithRepository({
+          dispatch: undefined,
+          notifyTurnTerminal: async (event) => {
+            ended.push(event);
+          },
+        });
+        chatStateServiceModule.resetChatStateServiceForTests(target);
+        await createChat(target);
+        const preparation = { cancelled: false, finish: () => undefined };
+        let failure: string | undefined = reason;
+        // A frozen clock would hide ends that share an id.
+        let clock = 1_786_104_000_001;
+        const queue = stateBackedQueue(
+          target,
+          async (request, _origin, _fromQueue, _authorization, options) => {
+            await target.ingestProviderEvent(
+              promptEvent(request.userMessageId),
+            );
+            if (failure !== undefined) {
+              preparation.cancelled = stopped === true;
+              if (handedOff) options?.reportHandoff?.(true);
+              throw new Error(failure);
+            }
+            await target.ingestProviderEvent(
+              acceptedEvent(request.userMessageId),
+            );
+          },
+          {
+            ownership: getChatTurnOwnership(),
+            beginTurnPreparation: () => preparation,
+            hasCommittedMessage: (request, userMessageId) =>
+              target.hasTranscriptMessage(
+                request,
+                request.chatId,
+                userMessageId,
+              ),
+            hasMutation: (request, mutationId) =>
+              target.hasMutation(request, mutationId),
+            endUnsentTurn: (...args) => target.endUnsentTurn(...args),
+            now: () => (clock += 1),
+          },
+        );
+        mockedGetChatQueueService.mockReturnValue(queue);
+        const request = {
+          ...SCOPE,
+          chatId: 'chat-1',
+          userMessageId: 'unsent',
+          text: 'Ask the Bot',
+        };
+        const expectShown = async (
+          service: ChatStateService,
+        ): Promise<void> => {
+          const state = await service.getState(SCOPE);
+          const tab = state.tabsFile.tabs.find(({ id }) => id === 'chat-1');
+          expect(tab?.unacceptedTurnEnds?.unsent).toBe(turnEnd);
+          expect(
+            tab?.messages.flatMap((message) =>
+              message.blocks.flatMap((block) =>
+                block.type === 'text' ? [[message.role, block.text]] : [],
+              ),
+            ),
+          ).toEqual([
+            ['user', 'Ask the Bot'],
+            ...(turnEnd ? [['system', reason]] : []),
+          ]);
+          if (turnEnd) {
+            // In the order the window shows them, saved as well as live.
+            expect(tab?.messages.map(({ id }) => id)).toEqual([
+              'unsent',
+              'unsent-turn-timer',
+              'unsent-send-error',
+            ]);
+            expect(state.runtimeByChatId['chat-1']).toMatchObject({
+              status: 'failed',
+              error: { message: reason },
+            });
+          }
+        };
+        try {
+          await expect(
+            callerEnds
+              ? queue.submit(request, 'desktop', () => Promise.resolve())
+              : queue.submit(request, 'desktop'),
+          ).rejects.toThrow(reason);
+          await expectShown(target);
+          expect(ended).toHaveLength(turnEnd ? 1 : 0);
+          await expectShown(
+            serviceWithRepository({}, copyDurableFilesAtBoundary()).target,
+          );
+          if (!turnEnd) return;
+          // Home takes back the text of a new Cowork chat whose folder is
+          // gone, so the chat it opened still goes, with this failed turn.
+          const rolledBack = serviceWithRepository(
+            {},
+            copyDurableFilesAtBoundary(),
+          ).target;
+          await rolledBack.rollbackUnstartedCoworkTab(SCOPE, 'chat-1', [
+            'unsent',
+          ]);
+          expect((await rolledBack.getState(SCOPE)).tabsFile.tabs).toEqual([]);
+          // A Resume sends the same prompt again. A second failure says its
+          // own reason; once accepted, the errors are gone.
+          failure = 'The folder is gone.';
+          await expect(queue.submit(request, 'desktop')).rejects.toThrow(
+            failure,
+          );
+          expect(
+            (await target.getState(SCOPE)).tabsFile.tabs[0]?.messages.at(-1),
+          ).toMatchObject({
+            id: 'unsent-send-error',
+            blocks: [{ type: 'text', text: failure }],
+          });
+          failure = undefined;
+          await queue.submit(request, 'desktop');
+          const tab = (await target.getState(SCOPE)).tabsFile.tabs[0];
+          expect(tab?.unacceptedTurnEnds).toBeUndefined();
+          expect(tab?.messages.map(({ id }) => id)).toEqual(['unsent']);
+        } finally {
+          queue.resetForTests();
+          getChatTurnOwnership().resetScopesForTests();
+        }
+      },
+    );
+
+    it('CAN-9973: a late retry of a failed save never marks a prompt that was sent again as failed', async () => {
+      const retries: (() => void)[] = [];
+      const ended: unknown[] = [];
+      const { target, repository } = serviceWithRepository({
+        dispatch: undefined,
+        notifyTurnTerminal: async (event) => {
+          ended.push(event);
+        },
+        schedule: (callback, delayMs) => {
+          retries.push(callback);
+          return setTimeout(() => undefined, Math.min(delayMs, 1));
+        },
+      });
+      await createChat(target);
+      await target.ingestProviderEvent(promptEvent('unsent'));
+      const transactWith = repository.transactWith.bind(repository);
+      const failing = jest
+        .spyOn(repository, 'transactWith')
+        .mockImplementation((scope, build, options) =>
+          options.mutationId?.includes(':unaccepted:failed')
+            ? Promise.reject(new Error('The disk is full.'))
+            : transactWith(scope, build, options),
+        );
+      await target.endUnsentTurn(
+        { ...SCOPE, chatId: 'chat-1', userMessageId: 'unsent' },
+        1,
+        'The approval settings could not be read.',
+      );
+      failing.mockRestore();
+      const [retry] = retries.splice(0);
+      if (!retry) throw new Error('The failed save was not scheduled again');
+      for (const id of ['unsent', 'newer']) {
+        await target.ingestProviderEvent(promptEvent(id));
+        await target.ingestProviderEvent(acceptedEvent(id));
+      }
+      const receipts = jest.spyOn(repository, 'hasMutation');
+      retry();
+      // The retry reads the receipt, then has nothing left to save.
+      await receipts.mock.results[0]?.value;
+      const after = await target.getState(SCOPE);
+      expect(after.tabsFile.tabs[0]?.unacceptedTurnEnds).toBeUndefined();
+      expect(after.tabsFile.tabs[0]?.messages.map(({ id }) => id)).toEqual([
+        'unsent',
+        'newer',
+      ]);
+      expect(ended).toEqual([]);
     });
 
     // CAN-8601: a remote plugin Save rewrites the queued rows; a row a remote
@@ -7827,7 +8795,10 @@ describe('chat state service', () => {
         // Only a guarded send or restore adds an arriving row; a steer's
         // reservation is leaving.
         const source = readFileSync(
-          join(__dirname, '..', 'chat-queue-service.ts'),
+          join(
+            __dirname,
+            '../../../../../../packages/core-runtime/src/node/chat/queue/chat-queue-service.ts',
+          ),
           'utf8',
         );
         const owners = source
@@ -9898,7 +10869,7 @@ describe('chat state service', () => {
         }),
       );
       const interrupted = jest.spyOn(session, 'cancel');
-      const sessions = await import('../../agents/session-manager');
+      const sessions = await import('@canopy/core-runtime/node/agent/session');
       const liveSession = jest
         .spyOn(sessions, 'getSession')
         .mockReturnValue(session);
@@ -9993,7 +10964,7 @@ describe('chat state service', () => {
         }),
       );
       const interrupted = jest.spyOn(session, 'cancel');
-      const sessions = await import('../../agents/session-manager');
+      const sessions = await import('@canopy/core-runtime/node/agent/session');
       const liveSession = jest
         .spyOn(sessions, 'getSession')
         .mockReturnValue(session);
@@ -10347,48 +11318,6 @@ describe('chat state service', () => {
         f.queue.resetForTests();
       }
     });
-  });
-
-  it('names the user messages whose transcript position does not start a turn yet', async () => {
-    const { target } = serviceWithRepository();
-    await createChat(target);
-    const chat = { ...SCOPE, chatId: 'chat-1' };
-    await target.reconcileHostQueue(
-      chat,
-      ['row-queued'],
-      true,
-      undefined,
-      [
-        {
-          id: 'row-queued',
-          request: { ...chat, userMessageId: 'user-queued', text: 'Next' },
-          origin: 'desktop',
-          enqueuedAtMs: 1,
-        },
-      ],
-      'user-running',
-    );
-    const dispatching = jest
-      .spyOn(getChatQueueService(), 'dispatchingUserMessageId')
-      .mockReturnValue('user-dispatching');
-
-    await expect(target.provisionalTurnUserMessageIds(chat)).resolves.toEqual(
-      new Set(['row-queued', 'user-queued', 'user-dispatching']),
-    );
-
-    await target.ingestProviderEvent({
-      ...chat,
-      mutationId: 'chat-1:user-dispatching:accepted',
-      turnUserMessageId: 'user-dispatching',
-      data: {
-        type: CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE,
-        canopy_turn_user_message_id: 'user-dispatching',
-      },
-    });
-    await expect(target.provisionalTurnUserMessageIds(chat)).resolves.toEqual(
-      new Set(['row-queued', 'user-queued']),
-    );
-    dispatching.mockReturnValue(undefined);
   });
 
   it('reads a turn from the same chat state as its provisional user messages', async () => {
@@ -10896,6 +11825,124 @@ describe('chat state service', () => {
           ?.id,
       ).toBe('turn-user-y');
     });
+  });
+
+  // CAN-9962: a main window that loads while a Bot waits gets no event for it,
+  // so it reads the Bot chats main lists here.
+  it('lists a Bot chat parked on the person until its turn ends, however many chats ran since, and no worktree chat', async () => {
+    const repository = new ChatStateRepository({
+      resolvePaths: ({ projectId, worktreeId }) => {
+        const dir = join(tempDir, `${projectId}-${worktreeId}`);
+        return {
+          tabs: join(dir, 'chats.json'),
+          archives: join(dir, 'archives.json'),
+          journal: join(dir, 'journal.jsonl'),
+        };
+      },
+    });
+    repositories.push(repository);
+    const target = trackedService({
+      repository,
+      recordDiagnostic: jest.fn(),
+      notifyTurnTerminal: async () => undefined,
+    });
+    const start = async (
+      projectId: string,
+      worktreeId: string,
+    ): Promise<{ end: () => Promise<void> }> => {
+      const chat = {
+        projectId,
+        worktreeId,
+        chatId: `chat-${worktreeId}`,
+        provider: 'claude' as const,
+      };
+      await target.command({
+        ...envelope(`create-${worktreeId}`, {
+          type: 'chat.create_tab',
+          tabId: chat.chatId,
+          title: 'Chat',
+        }),
+        projectId,
+        worktreeId,
+      });
+      const fields = {
+        turnId: `turn-${worktreeId}`,
+        atMs: 1_786_104_000_000,
+        userMessageIds: [],
+      };
+      await observeTurn(
+        target,
+        turnStarted(chat, { ...fields, sequence: ++lifecycleSequence }),
+      );
+      await target.commitTurnPause({
+        ...chat,
+        type: 'PauseOpened',
+        ownerKind: 'question',
+        ownerId: `question-${worktreeId}`,
+      });
+      return {
+        end: () =>
+          observeTurn(
+            target,
+            turnEnded(chat, { ...fields, sequence: ++lifecycleSequence }),
+          ),
+      };
+    };
+    expect(target.workingBotScopes()).toEqual([]);
+
+    const primary = await start(APP_ADVISOR_PROJECT_ID, 'home');
+    const task = await start(APP_ADVISOR_PROJECT_ID, 'task-1');
+    await start(SCOPE.projectId, SCOPE.worktreeId);
+    const parked = [
+      `${APP_ADVISOR_PROJECT_ID}/home`,
+      `${APP_ADVISOR_PROJECT_ID}/task-1`,
+    ];
+    expect(target.workingBotScopes()).toEqual(parked);
+
+    // Main keeps turn state for 512 chats, and drops the one untouched for
+    // longest: a parked chat, if it did not hold on to a turn.
+    for (let index = 0; index < 600; index += 1)
+      target.observeTurnPause({
+        ...SCOPE,
+        chatId: `idle-${String(index)}`,
+        type: 'PauseClosed',
+        ownerKind: 'question',
+        ownerId: 'none',
+      });
+    await flushTurnState(target);
+    target.observeTurnPause({
+      ...SCOPE,
+      chatId: 'idle-last',
+      type: 'PauseClosed',
+      ownerKind: 'question',
+      ownerId: 'none',
+    });
+    expect(target.workingBotScopes()).toEqual(parked);
+
+    await primary.end();
+    expect(target.workingBotScopes()).toEqual(parked.slice(1));
+    await task.end();
+    expect(target.workingBotScopes()).toEqual([]);
+
+    // A custom Bot's turn counts from the moment main hears of it.
+    const custom = `bot--${'0'.repeat(25)}1`;
+    target.observeTurnLifecycle(
+      turnStarted(
+        {
+          projectId: custom,
+          worktreeId: 'home',
+          chatId: 'c',
+          provider: 'claude',
+        },
+        {
+          sequence: ++lifecycleSequence,
+          turnId: 'turn-custom',
+          atMs: 1_786_104_000_000,
+          userMessageIds: [],
+        },
+      ),
+    );
+    expect(target.workingBotScopes()).toEqual([`${custom}/home`]);
   });
 
   describe('a turn that ended before a follow-up started', () => {
@@ -16403,6 +17450,8 @@ describe('chat state service', () => {
       ReturnType<typeof f.target.inputDelivery.steerQueuedGenerated>
     >[] = [];
     const snapshots: Array<readonly PersistedHostQueuedMessage[]> = [];
+    const steeringSettled = Promise.withResolvers<void>();
+    const heldQueuePublished = Promise.withResolvers<void>();
     let queueId = 0;
     let providerTurnActive = false;
     const dispatch = jest.fn(() => {
@@ -16420,6 +17469,7 @@ describe('chat state service', () => {
           claimed,
         );
         results.push(result);
+        if (results.length === 3) steeringSettled.resolve();
         return result;
       },
       dispatch,
@@ -16440,7 +17490,10 @@ describe('chat state service', () => {
           activeId,
         );
       },
-      broadcast: () => undefined,
+      broadcast: (event) => {
+        if (results.length >= 2 && event.queue.length === 1)
+          heldQueuePublished.resolve();
+      },
       createId: () => `split-${++queueId}`,
       now: () => 1,
       schedule: (callback, delay) => setTimeout(callback, delay),
@@ -16454,15 +17507,8 @@ describe('chat state service', () => {
       );
       dispatch.mockClear();
       queue.hydratePersistedInput(merged, 'merged-host-row', 'desktop', 1);
-      for (let attempt = 0; attempt < 100; attempt++) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 5));
-        if (
-          results.length >= 3 &&
-          queue.getWorktreeSnapshots(f.scope.projectId, f.scope.worktreeId)[0]
-            ?.queue.length === 1
-        )
-          break;
-      }
+      // Wait for the durable queue publication, including both submissions.
+      await Promise.all([steeringSettled.promise, heldQueuePublished.promise]);
       expect(results[0]).toMatchObject({
         status: 'requeue',
         watcherDeliveryHeld: { outcome: 'held', reason: 'owner_boundary' },
@@ -19903,8 +20949,12 @@ describe('chat state service', () => {
           ).resolves.toBe(false);
           expect(f.submission).toHaveBeenCalledTimes(1);
           expect(handedOff).toBe(false);
-          // Back at the queue head through the typed steer's own restore.
+          // Back at the queue head through the typed steer's own restore,
+          // with the refusal's code for its row to show (CAN-9857).
           expect(restore).toHaveBeenCalledTimes(1);
+          expect(restore.mock.calls[0]?.[6]).toMatchObject({
+            steerRefusal: 'handoff-interrupted',
+          });
         } finally {
           restore.mockRestore();
           mockTypedSteerPreferences = undefined;
@@ -22213,7 +23263,10 @@ describe('chat state service', () => {
 
     it('every queue path that can send a row reads isHeldRemoteRow', () => {
       const source = readFileSync(
-        join(__dirname, '../chat-queue-service.ts'),
+        join(
+          __dirname,
+          '../../../../../../packages/core-runtime/src/node/chat/queue/chat-queue-service.ts',
+        ),
         'utf8',
       );
       const lines = source.split('\n');
@@ -22258,7 +23311,7 @@ describe('chat state service', () => {
         [
           ...callersOf('this.dispatchDequeued('),
           ...callersOf('steerQueuedGenerated?.('),
-          ...callersOf('inputDelivery.steerQueued('),
+          ...callersOf('steerQueued?.('),
           ...callersOf('mergeableWatcherParts('),
         ].sort(),
       ).toEqual(Object.keys(paths).sort());
@@ -22716,6 +23769,10 @@ describe('chat state service', () => {
         };
         const f = await deliveryFixture(
           {
+            // Explicit narrowed request mode so the approval-mismatch cases
+            // test genuine mismatch against the session's full-access mode
+            // rather than relying on a missing approvals.json failing to read.
+            ...(approvalFallback ? { approvalMode: 'ask' as const } : {}),
             agentSenderProvenance: {
               version: 1,
               capturedAt: '2026-12-01T00:00:00.000Z',
@@ -23296,8 +24353,6 @@ describe('chat state service', () => {
     const retireDelivery = jest.fn();
     installDelegationLifecycle({
       shutdown: async (): Promise<void> => undefined,
-      revoke: async (): Promise<void> => undefined,
-      closeScope: async (): Promise<void> => undefined,
       isDeliveryActive: () => true,
       claimDelivery: () => true,
       releaseDelivery: (): void => undefined,
@@ -23366,8 +24421,6 @@ describe('chat state service', () => {
     } finally {
       installDelegationLifecycle({
         shutdown: async (): Promise<void> => undefined,
-        revoke: async (): Promise<void> => undefined,
-        closeScope: async (): Promise<void> => undefined,
         isDeliveryActive: () => false,
         claimDelivery: () => false,
         releaseDelivery: (): void => undefined,
@@ -26618,8 +27671,6 @@ describe('chat state service', () => {
       if (hasDeliveryOwner) {
         installDelegationLifecycle({
           shutdown: async (): Promise<void> => undefined,
-          revoke: async (): Promise<void> => undefined,
-          closeScope: async (): Promise<void> => undefined,
           isDeliveryActive: () => true,
           claimDelivery: () => true,
           releaseDelivery: (): void => undefined,
@@ -26661,8 +27712,6 @@ describe('chat state service', () => {
         if (hasDeliveryOwner) {
           installDelegationLifecycle({
             shutdown: async (): Promise<void> => undefined,
-            revoke: async (): Promise<void> => undefined,
-            closeScope: async (): Promise<void> => undefined,
             isDeliveryActive: () => false,
             claimDelivery: () => false,
             releaseDelivery: (): void => undefined,
@@ -27637,6 +28686,135 @@ describe('chat state service', () => {
         (await f.target.getState(f.scope)).runtimeByChatId[f.scope.chatId]
           ?.queuedMessageIds ?? [],
       ).not.toContain(cancelled.id);
+    },
+  );
+
+  // CAN-8968: a local restore's row joins the live queue only once its
+  // ledger-checked save commits, so a send saved while the restore is in
+  // flight never writes a row the check then refuses.
+  it.each([
+    ['refused by an epoch change', true],
+    ['committed', false],
+  ] as const)(
+    'a held local restore that is %s leaves every saved queue and a restart consistent',
+    async (_label, epochChanges) => {
+      const f = await deliveryFixture();
+      await f.steer();
+      await f.action('cancel');
+      const cancelled = await f.getRow();
+      expect(cancelled.state).toBe('cancelled');
+      const epoch = (await f.getLedger()).epoch;
+
+      let restoreWriteHeld: () => void = () => undefined;
+      const held = new Promise<void>((resolve) => {
+        restoreWriteHeld = resolve;
+      });
+      let releaseRestoreWrite: () => void = () => undefined;
+      const release = new Promise<void>((resolve) => {
+        releaseRestoreWrite = resolve;
+      });
+      const committedQueues: string[][] = [];
+      const queue = stateBackedQueue(f.target, async () => undefined, {
+        hasActiveProviderTurn: () => true,
+        createId: () => 'concurrent-send',
+        persistRuntime: async (...args) => {
+          if (args[3]?.type === 'restore-input') {
+            restoreWriteHeld();
+            await release;
+          }
+          await f.target.reconcileHostQueue(...args);
+          committedQueues.push([...args[1]]);
+        },
+      });
+      mockedGetChatQueueService.mockReturnValue(queue);
+
+      const restoring = queue.restoreWithdrawnInput(
+        f.request,
+        cancelled.id,
+        undefined,
+        epoch,
+        'desktop',
+      );
+      const restoreOutcome = restoring.then(
+        () => 'restored',
+        (error: unknown) =>
+          error instanceof Error ? error.message : String(error),
+      );
+      await held;
+      // A send while the restore's save is held. It saves the queue too; once
+      // the restore is guarded it waits for that save before joining the queue
+      // (`enqueueDurably`), so give it the ticks it needs either way.
+      const sending = queue.submit(
+        {
+          ...f.scope,
+          userMessageId: 'concurrent-send',
+          text: 'Concurrent send',
+        },
+        'desktop',
+      );
+      for (
+        let attempt = 0;
+        attempt < 25 &&
+        !queue
+          .getWorktreeSnapshots(f.scope.projectId, f.scope.worktreeId)[0]
+          ?.queue.some((message) => message.id === 'concurrent-send');
+        attempt += 1
+      )
+        await new Promise<void>((resolve) => setTimeout(resolve, 2));
+      if (epochChanges)
+        await f.updateLedger((ledger) => ({
+          ...ledger,
+          epoch: ledger.epoch + 1,
+        }));
+      releaseRestoreWrite();
+
+      await expect(restoreOutcome).resolves.toBe(
+        epochChanges ? 'The input is no longer available to queue' : 'restored',
+      );
+      await sending;
+      const durableIds =
+        (await f.target.getState(f.scope)).runtimeByChatId[f.scope.chatId]
+          ?.queuedMessageIds ?? [];
+      expect(durableIds).toContain('concurrent-send');
+      if (epochChanges) {
+        expect(
+          committedQueues.filter((ids) => ids.includes(cancelled.id)),
+        ).toEqual([]);
+        expect(durableIds).not.toContain(cancelled.id);
+        expect(await f.getRow()).toMatchObject({ state: 'cancelled' });
+      } else {
+        // The restored row keeps its place ahead of the send.
+        expect(durableIds.indexOf(cancelled.id)).toBeGreaterThanOrEqual(0);
+        expect(durableIds.indexOf(cancelled.id)).toBeLessThan(
+          durableIds.indexOf('concurrent-send'),
+        );
+        expect(await f.getRow()).toMatchObject({ state: 'queued' });
+      }
+      queue.resetForTests();
+
+      const restarted = serviceWithRepository(
+        { inputSession: async () => undefined },
+        copyDurableFilesAtBoundary(),
+      ).target;
+      const restartedRuntime = (await restarted.getState(f.scope))
+        .runtimeByChatId[f.scope.chatId];
+      const restartedRow = (
+        await restarted.getState(f.scope)
+      ).tabsFile.tabs[0].inputDelivery?.rows.find(
+        (row) => row.id === cancelled.id,
+      );
+      if (epochChanges) {
+        expect(restartedRuntime?.queuedMessageIds ?? []).not.toContain(
+          cancelled.id,
+        );
+        expect(
+          (restartedRuntime?.queuedMessages ?? []).map((message) => message.id),
+        ).not.toContain(cancelled.id);
+        expect(restartedRow?.state).toBe('cancelled');
+      } else {
+        expect(restartedRuntime?.queuedMessageIds).toContain(cancelled.id);
+        expect(restartedRow?.state).toBe('queued');
+      }
     },
   );
 
@@ -29714,7 +30892,7 @@ describe('chat state service', () => {
     });
   });
 
-  it('keeps the shared-container viewer read-only while its file tabs stay recipient-local', async () => {
+  it('refuses every chat command in the reserved former shared-container viewer scope', async () => {
     const target = service();
     const viewerScope = {
       projectId: SHARED_CONTAINER_VIEWER_PROJECT_ID,
@@ -29754,8 +30932,6 @@ describe('chat state service', () => {
       { authoritative: true, activeTabId: 'published-chat' },
     );
 
-    // Opening, re-moding and closing a replica file beside the chats is
-    // recipient-local view state, exactly what the standard file viewer does.
     await expect(
       target.command(
         viewerEnvelope('open-viewer-file', {
@@ -29764,19 +30940,7 @@ describe('chat state service', () => {
           filePath: '/replica/repos/repo-1/src/index.ts',
         }),
       ),
-    ).resolves.toMatchObject({ outcome: 'applied' });
-    await expect(
-      target.command(
-        viewerEnvelope('mode-viewer-file', {
-          type: 'chat.patch_tab_settings',
-          tabId: 'file-1',
-          patch: { fileViewMode: 'raw' },
-        }),
-      ),
-    ).resolves.toMatchObject({ outcome: 'applied' });
-
-    // Content writes, and file-tab-shaped commands aimed at a published
-    // chat, fail closed.
+    ).rejects.toThrow('read-only');
     await expect(
       target.command(
         viewerEnvelope('patch-published-chat', {
@@ -29804,15 +30968,6 @@ describe('chat state service', () => {
       ),
     ).rejects.toThrow('read-only');
 
-    await expect(
-      target.command(
-        viewerEnvelope('close-viewer-file', {
-          type: 'chat.close_tab',
-          tabId: 'file-1',
-          mode: 'discard_empty',
-        }),
-      ),
-    ).resolves.toMatchObject({ outcome: 'applied' });
     const reloaded = await service().getState(viewerScope);
     expect(reloaded.tabsFile.tabs.map((tab) => tab.id)).toEqual([
       'published-chat',
@@ -30428,7 +31583,7 @@ describe('chat state service', () => {
     jest
       .spyOn(target, 'ingestProviderEvent')
       .mockRejectedValueOnce(new Error('error recording unavailable'));
-    const sessions = await import('../../agents/session-manager');
+    const sessions = await import('@canopy/core-runtime/node/agent/session');
     const stop = jest
       .spyOn(sessions, 'destroySession')
       .mockResolvedValue(undefined);
@@ -30788,6 +31943,19 @@ describe('chat state service', () => {
     type HeldTurn = typeof SCOPE & { chatId: string; userMessageId: string };
     const CHAT = { ...SCOPE, chatId: 'chat-1' };
 
+    // A test can end while its queue still saves its last send. The queue
+    // would then retry that save against a closed repository for good, and
+    // keep the send registered as preparing. These tests share their ids, so
+    // the next test's Stop would cancel that send, and its own with it
+    // (CAN-9973). A held send's own preparation ends when its setup settles.
+    const heldQueues: ChatQueueService[] = [];
+    const queuePreparations: ReturnType<typeof beginChatTurnPreparation>[] = [];
+    afterEach(() => {
+      for (const queue of heldQueues.splice(0)) queue.resetForTests();
+      for (const preparation of queuePreparations.splice(0))
+        preparation.finish();
+    });
+
     function heldService(
       options: {
         provider?: (request: ChatSendMessageRequest) => Promise<void>;
@@ -30821,7 +31989,11 @@ describe('chat state service', () => {
           dispatched.push(request);
           await options.provider?.(request);
         },
-        beginTurnPreparation: beginChatTurnPreparation,
+        beginTurnPreparation: (request) => {
+          const preparation = beginChatTurnPreparation(request);
+          queuePreparations.push(preparation);
+          return preparation;
+        },
         cancel: async () => undefined,
         settleCancelledTurn: () => undefined,
         hasActiveProviderTurn: () => false,
@@ -30844,11 +32016,22 @@ describe('chat state service', () => {
           ),
         endDiscardedTurns: async (discardedTarget, requests) =>
           service.target?.endDiscardedQueuedTurns(discardedTarget, requests),
+        hasCommittedMessage: async (request, userMessageId) =>
+          (await service.target?.hasTranscriptMessage(
+            request,
+            request.chatId,
+            userMessageId,
+          )) === true,
+        hasMutation: async (request, mutationId) =>
+          (await service.target?.hasMutation(request, mutationId)) === true,
+        endUnsentTurn: async (...args) =>
+          service.target?.endUnsentTurn(...args),
         broadcast: () => undefined,
         createId: () => `row-${(rowIds += 1)}`,
         now: () => 1_786_104_000_000,
         schedule: (callback, delayMs) => setTimeout(callback, delayMs),
       });
+      heldQueues.push(queue);
       const { target, repository } = serviceWithRepository({
         awaitWorktreeSetup: () => setup,
         notifyTurnTerminal: async (notice) => {
@@ -32119,7 +33302,7 @@ describe('chat state service', () => {
       const service = jest
         .spyOn(chatStateServiceModule, 'getChatStateService')
         .mockReturnValue(target);
-      const sessions = await import('../../agents/session-manager');
+      const sessions = await import('@canopy/core-runtime/node/agent/session');
       const providerCancel = jest.spyOn(sessions, 'requestChatTurnCancel');
       try {
         const { cancelWorktreeChatTurn } = await import('../chat-service');
@@ -32308,7 +33491,7 @@ describe('chat state service', () => {
       const service = jest
         .spyOn(chatStateServiceModule, 'getChatStateService')
         .mockReturnValue(target);
-      const sessions = await import('../../agents/session-manager');
+      const sessions = await import('@canopy/core-runtime/node/agent/session');
       const providerCancel = jest.spyOn(sessions, 'requestChatTurnCancel');
       try {
         const { cancelWorktreeChatTurn } = await import('../chat-service');
@@ -32928,6 +34111,50 @@ describe('chat state service', () => {
           }
         });
 
+        it.each(['this computer', 'another device'])(
+          'CAN-9973: a held send from %s that fails before it is sent ends once, with its reason',
+          async (sender) => {
+            const reason = 'The approval settings could not be read.';
+            const { target, queue, notices, settle } = composerService({
+              provider: () => Promise.reject(new Error(reason)),
+            });
+            await createChat(target);
+            const request = composerRequest('user-held');
+            const undone = jest.fn(() => Promise.resolve());
+            const warning = jest
+              .spyOn(mainProcessLogging, 'logMainProcessWarn')
+              .mockImplementation(() => {});
+            try {
+              await (sender === 'this computer'
+                ? sendFromComposer(target, queue, request, undone)
+                : sendFromRemote(target, queue, request, () => true, undone));
+              settle('ready');
+              await until(() => undone.mock.calls.length === 1);
+              await settled();
+
+              expect(dispatched).toHaveLength(1);
+              expect(notices).toHaveLength(1);
+              const tab = (await target.getState(SCOPE)).tabsFile.tabs.find(
+                ({ id }) => id === 'chat-1',
+              );
+              expect(tab?.unacceptedTurnEnds).toEqual({
+                'user-held': 'failed',
+              });
+              expect(
+                tab?.messages.flatMap(({ role, blocks }) =>
+                  role === 'system'
+                    ? blocks.flatMap((block) =>
+                        block.type === 'text' ? [block.text] : [],
+                      )
+                    : [],
+                ),
+              ).toEqual([reason]);
+            } finally {
+              warning.mockRestore();
+            }
+          },
+        );
+
         it("keeps a held automation send's turn owned when a later banner write would fail", async () => {
           const { target, queue, repository, settle } = composerService();
           const transactWith = repository.transactWith.bind(repository);
@@ -33384,6 +34611,80 @@ describe('chat state service', () => {
         settle('ready');
         await until(() => dispatched.length === 1);
         expect(dispatchedIds()).toEqual(['user-next']);
+      });
+
+      it('CAN-9973: each Stop in one chat, and a send that fails while nothing can be saved, leaves the queued send free to go', async () => {
+        let diskFull = false;
+        const { target, repository, queue, beginSetup, settle } =
+          composerService({
+            setupPending: false,
+            provider: async (request) => {
+              const { userMessageId } = request;
+              const tries = dispatched.filter(
+                (sent) => sent.userMessageId === userMessageId,
+              ).length;
+              // In the `-full` round, the disk fills before the first try
+              // saves the prompt.
+              diskFull = userMessageId.endsWith('-full') && tries === 1;
+              if (diskFull) throw new Error('The disk is full.');
+              await commitPrompt(target, request);
+            },
+          });
+        await createChat(target);
+        const transactWith = repository.transactWith.bind(repository);
+        const refused = jest.fn();
+        const saves = jest
+          .spyOn(repository, 'transactWith')
+          .mockImplementation((scope, build, options) => {
+            if (!diskFull) return transactWith(scope, build, options);
+            refused();
+            return Promise.reject(new Error('The disk is full.'));
+          });
+        const warning = jest
+          .spyOn(mainProcessLogging, 'logMainProcessWarn')
+          .mockImplementation(() => {});
+        try {
+          for (const next of ['next-1', 'next-2-full', 'next-3', 'next-4']) {
+            beginSetup();
+            await sendFromComposer(
+              target,
+              queue,
+              composerRequest(`held-before-${next}`),
+            );
+            await sendFromComposer(target, queue, composerRequest(next));
+            await cancelChatTurnPreparations(CHAT);
+            queue.onTurnTerminal(CHAT, 'cancelled');
+            settle('ready');
+            await until(() => dispatchedIds().at(-1) === next);
+            if (next.endsWith('-full')) {
+              await until(() => refused.mock.calls.length > 0);
+              diskFull = false;
+              await until(
+                () => dispatchedIds().filter((id) => id === next).length === 2,
+              );
+            }
+            // The send is over, so no later Stop can reach it.
+            await until(() =>
+              Array.from(snapshotChatTurnPreparations(CHAT)).every(
+                ({ userMessageId }) => userMessageId !== next,
+              ),
+            );
+            expect(await transcriptOf(target)).toContainEqual(['user', next]);
+            await reportTurn(target, 'start', next);
+            await reportTurn(target, 'end', next);
+            queue.onTurnTerminal(CHAT, 'complete', next);
+          }
+          expect(dispatchedIds()).toEqual([
+            'next-1',
+            'next-2-full',
+            'next-2-full',
+            'next-3',
+            'next-4',
+          ]);
+        } finally {
+          saves.mockRestore();
+          warning.mockRestore();
+        }
       });
 
       it('interrupts a held turn a restart orphaned, and a send after the restart does not wait', async () => {
@@ -51366,7 +52667,7 @@ describe('chat state service', () => {
     let sequence = 0;
 
     async function handoffFixture(scope = SCOPE) {
-      const target = service();
+      const { target, repository } = serviceWithRepository();
       // Revision tombstones intentionally survive releases. Use new identities,
       // rather than assuming target cleanup resets admission revisions.
       const prefix = `removed-handoff-${++sequence}`;
@@ -51441,6 +52742,7 @@ describe('chat state service', () => {
       };
       return {
         target,
+        repository,
         origins,
         targets,
         publishers,
@@ -51514,10 +52816,13 @@ describe('chat state service', () => {
             if (kind === 'move')
               await f.target.replaceCompatibilityTabs(scope, remaining);
             else
-              await f.target.replaceCompatibilityState(scope, remaining, {
-                version: 1,
-                archived: [],
-              });
+              await replaceCompatibilityState(
+                f.target,
+                f.repository,
+                scope,
+                remaining,
+                { version: 1, archived: [] },
+              );
           } else if (kind === 'scope-delete') {
             await f.target.deleteScope(scope);
           } else {
@@ -52812,7 +54117,7 @@ describe('chat state service', () => {
     });
 
     it('uses the first visible user message, including an attachment-only prompt', async () => {
-      const target = service();
+      const { target, repository } = serviceWithRepository();
       const tab: PersistedChatTab = {
         id: 'chat-1',
         title: 'New chat',
@@ -52846,7 +54151,9 @@ describe('chat state service', () => {
           },
         ],
       };
-      await target.replaceCompatibilityState(
+      await replaceCompatibilityState(
+        target,
+        repository,
         SCOPE,
         { version: 1, activeTabId: tab.id, tabs: [tab] },
         { version: 1, archived: [] },
@@ -52879,8 +54186,10 @@ describe('chat state service', () => {
     ])(
       'keeps naming state when a trusted send retitles an existing placeholder chat ($automaticTitleState, title=$title)',
       async ({ automaticTitleState, title, expectedTitle, expected }) => {
-        const target = service();
-        await target.replaceCompatibilityState(
+        const { target, repository } = serviceWithRepository();
+        await replaceCompatibilityState(
+          target,
+          repository,
           SCOPE,
           {
             version: 1,
@@ -52952,7 +54261,9 @@ describe('chat state service', () => {
 
     it('remembers legacy settled chats after one canonical read', async () => {
       const { target, repository } = serviceWithRepository();
-      await target.replaceCompatibilityState(
+      await replaceCompatibilityState(
+        target,
+        repository,
         SCOPE,
         {
           version: 1,
@@ -53089,7 +54400,7 @@ describe('chat state service', () => {
     it.each(['state', 'archives'] as const)(
       'keeps rename suppression through a %s compatibility snapshot',
       async (kind) => {
-        const target = service();
+        const { target, repository } = serviceWithRepository();
         await untitled(target);
         await target.command(
           envelope('rename', {
@@ -53121,7 +54432,9 @@ describe('chat state service', () => {
         };
         delete incoming.archived[0].tab.automaticTitleState;
         if (kind === 'state')
-          await target.replaceCompatibilityState(
+          await replaceCompatibilityState(
+            target,
+            repository,
             SCOPE,
             { version: 1, tabs: [], activeTabId: '' },
             incoming,
@@ -57562,6 +58875,509 @@ describe('chat state service', () => {
     });
   });
 
+  describe('restored blocking question settlement (CAN-8564)', () => {
+    const question = {
+      requestId: 'restored-question',
+      chatId: 'chat-1',
+      questions: [{ id: 'pick', question: 'Pick', options: ['A'] }],
+    };
+    const answers = [
+      { question: 'Pick', selectedOptions: ['A'], freeformText: 'A note' },
+    ];
+    const answer = {
+      type: 'chat.answer_question' as const,
+      chatId: question.chatId,
+      questionId: question.requestId,
+      answers,
+    };
+    const staleOptions = {
+      answeredByPerson: true as const,
+      staleQuestionSettlement: true as const,
+    };
+    const read = (repository: ChatStateRepository) =>
+      repository.getState(SCOPE, { chatIds: [question.chatId] });
+
+    async function restore(
+      options: Partial<ChatStateServiceOptions> = {},
+      stored: PersistedPendingQuestion = question,
+    ) {
+      const original = service();
+      await createChat(original);
+      await original.upsertPendingQuestion(SCOPE, stored);
+      const fixture = serviceWithRepository(options);
+      await expect(fixture.target.getState(SCOPE)).resolves.toMatchObject({
+        tabsFile: { pendingQuestions: [stored] },
+      });
+      return fixture;
+    }
+
+    it.each(['answer', 'skip'])(
+      'durably applies %s through the hydrated request id',
+      async (action) => {
+        const dispatch = jest.fn();
+        const { target, repository } = await restore({ dispatch });
+        const otherQuestion = {
+          ...question,
+          requestId: 'other-chat-question',
+          chatId: 'chat-2',
+        };
+        await expect(
+          target.command(
+            envelope('create-other-chat', {
+              type: 'chat.create_tab',
+              tabId: otherQuestion.chatId,
+            }),
+          ),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        await target.upsertPendingQuestion(SCOPE, otherQuestion);
+        const otherChat = () =>
+          repository.getState(SCOPE, { chatIds: [otherQuestion.chatId] });
+        const otherBefore = await otherChat();
+        setChatStateCommandPort(target);
+        try {
+          if (action === 'answer') {
+            await expect(
+              answerChatQuestionFromRenderer(question.requestId, answers),
+            ).resolves.toEqual({
+              accepted: true,
+              sentAsMessage: true,
+            });
+            await expect(
+              answerChatQuestionFromRenderer(question.requestId, answers),
+            ).resolves.toEqual({ accepted: true });
+            expect(dispatch).toHaveBeenCalledTimes(1);
+          } else {
+            await dismissChatQuestionFromRenderer(question.requestId);
+            expect(dispatch).not.toHaveBeenCalled();
+          }
+          const { tabsFile } = await read(repository);
+          expect(
+            tabsFile.pendingQuestions?.filter(
+              (pending) => pending.chatId === question.chatId,
+            ) ?? [],
+          ).toEqual(
+            action === 'answer'
+              ? [
+                  expect.objectContaining({
+                    requestId: question.requestId,
+                    answeredAt: expect.any(Number),
+                    answers: [{ ...answers[0], questionId: 'pick' }],
+                  }),
+                ]
+              : [],
+          );
+          expect(
+            tabsFile.tabs
+              .find((tab) => tab.id === question.chatId)
+              ?.messages.filter((message) => message.role === 'user'),
+          ).toEqual(
+            action === 'answer'
+              ? [
+                  expect.objectContaining({
+                    blocks: [
+                      {
+                        type: 'text',
+                        text: 'Q: Pick\nA: A\nAdditional: A note',
+                      },
+                    ],
+                  }),
+                ]
+              : [],
+          );
+          const otherAfter = await otherChat();
+          expect(
+            otherAfter.tabsFile.pendingQuestions?.filter(
+              (pending) => pending.chatId === otherQuestion.chatId,
+            ),
+          ).toEqual([otherQuestion]);
+          expect(
+            otherAfter.tabsFile.tabs.find(
+              (tab) => tab.id === otherQuestion.chatId,
+            ),
+          ).toEqual(
+            otherBefore.tabsFile.tabs.find(
+              (tab) => tab.id === otherQuestion.chatId,
+            ),
+          );
+          expect(otherAfter.runtimeByChatId[otherQuestion.chatId]).toEqual(
+            otherBefore.runtimeByChatId[otherQuestion.chatId],
+          );
+        } finally {
+          setChatStateCommandPort(null);
+        }
+      },
+    );
+
+    it('publishes one admission with the answer and rolls both back before ownership', async () => {
+      const submit = jest.fn<
+        ReturnType<NonNullable<ChatStateServiceOptions['submit']>>,
+        Parameters<NonNullable<ChatStateServiceOptions['submit']>>
+      >();
+      const { target, repository } = await restore({ submit });
+      submit.mockImplementationOnce(async () => {
+        const staged = await read(repository);
+        await expect(repository.getRevision(SCOPE)).resolves.toBe(
+          beforeRevision + 1,
+        );
+        expect(staged.tabsFile.pendingQuestions?.[0]?.answers).toEqual([
+          { ...answers[0], questionId: 'pick' },
+        ]);
+        expect(staged.runtimeByChatId[question.chatId]?.queuedMessages).toEqual(
+          [
+            expect.objectContaining({
+              id: 'admission:answer-rollback',
+              admitting: true,
+            }),
+          ],
+        );
+        throw new Error('Dispatch refused before ownership');
+      });
+      submit.mockImplementationOnce(async (_request, _origin, commit) => {
+        await commit({ cancelledBeforeDispatch: false, startsTurn: true });
+      });
+      const beforeRevision = await repository.getRevision(SCOPE);
+      await expect(
+        target.command(envelope('rollback', answer), staleOptions),
+      ).resolves.toMatchObject({
+        outcome: 'rejected',
+        reason: 'Dispatch refused before ownership',
+      });
+      const rolledBack = await read(repository);
+      expect(rolledBack.tabsFile.pendingQuestions).toEqual([question]);
+      expect(rolledBack.tabsFile.tabs[0]?.messages).toEqual([]);
+      expect(
+        rolledBack.runtimeByChatId[question.chatId]?.queuedMessages ?? [],
+      ).toEqual([]);
+
+      await expect(
+        target.command(envelope('retry', answer), staleOptions),
+      ).resolves.toMatchObject({ outcome: 'applied', sentAsMessage: true });
+      const retried = await read(repository);
+      expect(retried.tabsFile.tabs[0]?.messages.map(({ id }) => id)).toEqual([
+        'answer-retry',
+      ]);
+      expect(retried.tabsFile.pendingQuestions?.[0]?.answeredAt).toBeDefined();
+    });
+
+    it.each(['answer', 'skip'] as const)(
+      'serializes a competing %s after the first answer',
+      async (competitor) => {
+        const dispatch = jest.fn();
+        const { target, repository } = await restore({ dispatch });
+        const [first, second] = await Promise.all([
+          target.command(envelope('first', answer), staleOptions),
+          competitor === 'answer'
+            ? target.command(
+                envelope('second', {
+                  ...answer,
+                  answers: [{ ...answers[0], freeformText: 'Second' }],
+                }),
+                staleOptions,
+              )
+            : target.command(
+                envelope('second', {
+                  type: 'chat.dismiss_question',
+                  chatId: question.chatId,
+                  questionId: question.requestId,
+                }),
+              ),
+        ]);
+        expect(first).toMatchObject({
+          outcome: 'applied',
+          sentAsMessage: true,
+        });
+        expect(second.outcome).toBe('already_applied');
+        expect(dispatch).toHaveBeenCalledTimes(1);
+        const { tabsFile } = await read(repository);
+        expect(tabsFile.tabs[0]?.messages.map(({ id }) => id)).toEqual([
+          'answer-first',
+        ]);
+        expect(tabsFile.pendingQuestions?.[0]?.answers).toEqual([
+          { ...answers[0], questionId: 'pick' },
+        ]);
+      },
+    );
+
+    it('rejects a failed Skip and leaves the canonical question actionable', async () => {
+      const { target, repository } = await restore();
+      const beforeRevision = await repository.getRevision(SCOPE);
+      jest
+        .spyOn(repository, 'transactWith')
+        .mockRejectedValueOnce(new Error('Skip write failed'));
+      setChatStateCommandPort(target);
+      try {
+        await expect(
+          dismissChatQuestionFromRenderer(question.requestId),
+        ).rejects.toThrow('temporarily unavailable');
+        const after = await read(repository);
+        await expect(repository.getRevision(SCOPE)).resolves.toBe(
+          beforeRevision,
+        );
+        expect(after.tabsFile.pendingQuestions).toEqual([question]);
+        expect(after.tabsFile.tabs[0]?.messages).toEqual([]);
+      } finally {
+        setChatStateCommandPort(null);
+      }
+    });
+
+    it('acknowledges a Skip lookup miss only if the known question is no longer actionable', async () => {
+      const { target, repository } = await restore();
+      const revision = await repository.getRevision(SCOPE);
+      const command = jest.spyOn(target, 'command');
+      const miss = () => {
+        command.mockImplementationOnce(async (request) => ({
+          commandId: request.commandId,
+          revision,
+          outcome: 'not_found',
+        }));
+        return dismissChatQuestionFromRenderer(question.requestId);
+      };
+      setChatStateCommandPort(target);
+      try {
+        await expect(miss()).rejects.toThrow('temporarily unavailable');
+        expect((await read(repository)).tabsFile.pendingQuestions).toEqual([
+          question,
+        ]);
+        await expect(repository.getRevision(SCOPE)).resolves.toBe(revision);
+        command.mockImplementationOnce(async (request) => {
+          const result = await target.command(request);
+          return { ...result, outcome: 'not_found' };
+        });
+        await dismissChatQuestionFromRenderer(question.requestId);
+        const { tabsFile } = await read(repository);
+        expect(tabsFile.pendingQuestions ?? []).toEqual([]);
+        expect(tabsFile.tabs[0]?.messages).toEqual([]);
+      } finally {
+        command.mockRestore();
+        setChatStateCommandPort(null);
+      }
+    });
+
+    it('does not fall back when Skip wins while a known answer is in flight', async () => {
+      const dispatch = jest.fn();
+      const { target, repository } = await restore({ dispatch });
+      const sibling = { ...question, requestId: 'sibling-question' };
+      await target.upsertPendingQuestion(SCOPE, sibling);
+      const getState = target.getState.bind(target);
+      jest.spyOn(target, 'getState').mockImplementationOnce(async (request) => {
+        const state = await getState(request);
+        await dismissChatQuestionFromRenderer(question.requestId);
+        return state;
+      });
+      setChatStateCommandPort(target);
+      try {
+        await expect(
+          answerChatQuestionFromRenderer(question.requestId, answers),
+        ).rejects.toThrow('temporarily unavailable');
+        expect(dispatch).not.toHaveBeenCalled();
+        const { tabsFile } = await read(repository);
+        expect(tabsFile.pendingQuestions).toEqual([sibling]);
+        expect(tabsFile.tabs[0]?.messages).toEqual([]);
+      } finally {
+        setChatStateCommandPort(null);
+      }
+    });
+
+    it('keeps a durably owned prompt and redacts a secret value in both writes', async () => {
+      const { target, repository } = await restore(
+        {
+          dispatch: async () => {
+            throw new Error('Dispatch failed after prompt commit');
+          },
+        },
+        {
+          ...question,
+          questions: [{ ...question.questions[0], secret: true }],
+        },
+      );
+      await expect(
+        target.command(envelope('owned', answer), staleOptions),
+      ).resolves.toMatchObject({ outcome: 'applied', sentAsMessage: true });
+      const { tabsFile } = await read(repository);
+      expect(tabsFile.pendingQuestions?.[0]?.answers).toEqual([
+        { ...answers[0], questionId: 'pick', freeformText: '[hidden]' },
+      ]);
+      expect(tabsFile.tabs[0]?.messages).toEqual([
+        expect.objectContaining({
+          id: 'answer-owned',
+          blocks: [
+            { type: 'text', text: 'Q: Pick\nA: A\nAdditional: [hidden]' },
+          ],
+        }),
+      ]);
+    });
+
+    it('keeps the answer settled after a durably queued send is cancelled', async () => {
+      const chat = { ...SCOPE, chatId: question.chatId };
+      const { target, repository } = await restore({
+        submit: async (request, origin) => {
+          expect(request.asyncQuestionId).toBeUndefined();
+          await target.reconcileHostQueue(
+            chat,
+            [request.userMessageId],
+            true,
+            undefined,
+            [
+              {
+                id: request.userMessageId,
+                request,
+                origin,
+                enqueuedAtMs: Date.now(),
+              },
+            ],
+          );
+          throw new Error('Dispatch failed after queue commit');
+        },
+      });
+      await expect(
+        target.command(envelope('queued', answer), staleOptions),
+      ).resolves.toMatchObject({ outcome: 'applied', sentAsMessage: true });
+      const owned = await read(repository);
+      expect(owned.runtimeByChatId[chat.chatId]?.queuedMessageIds).toEqual([
+        'answer-queued',
+      ]);
+      const entry = owned.runtimeByChatId[chat.chatId]?.queuedMessages?.find(
+        ({ id }) => id === 'answer-queued',
+      );
+      if (!entry) throw new Error('Expected a durable queue entry');
+      await target.reconcileHostQueue(chat, [], true, {
+        type: 'cancel',
+        request: entry.request,
+      });
+      const cancelled = await read(repository);
+      expect(
+        cancelled.runtimeByChatId[chat.chatId]?.queuedMessages ?? [],
+      ).toEqual([]);
+      expect(cancelled.tabsFile.tabs[0]?.messages).toEqual([]);
+      expect(cancelled.tabsFile.pendingQuestions?.[0]?.answers).toEqual([
+        { ...answers[0], questionId: 'pick' },
+      ]);
+    });
+
+    it('refuses to admit a send when the question starts waiting again before publication', async () => {
+      const dispatch = jest.fn();
+      const { target, repository } = await restore({ dispatch });
+      const beforeRevision = await repository.getRevision(SCOPE);
+      const transact = repository.transactWith.bind(repository);
+      jest
+        .spyOn(repository, 'transactWith')
+        .mockImplementationOnce((scope, build, options) =>
+          transact(scope, build, {
+            ...options,
+            beforePublish: () => {
+              void createPendingRequest(question.requestId, 'reopened', {
+                scope: { ...SCOPE, chatId: question.chatId },
+              }).catch(() => undefined);
+              options?.beforePublish?.();
+            },
+          }),
+        );
+      try {
+        await expect(
+          target.command(envelope('wait-reopened', answer), staleOptions),
+        ).resolves.toMatchObject({ outcome: 'rejected' });
+        expect(dispatch).not.toHaveBeenCalled();
+        expect(isPendingRequestOpen(question.requestId)).toBe(true);
+        await expect(repository.getRevision(SCOPE)).resolves.toBe(
+          beforeRevision,
+        );
+        expect((await read(repository)).tabsFile.pendingQuestions).toEqual([
+          question,
+        ]);
+      } finally {
+        rejectRequest(question.requestId, 'session_destroyed');
+      }
+    });
+
+    it('keeps known failures out of the legacy fallback and excludes wire opt-in', async () => {
+      const { target, repository } = await restore({
+        authorizeSend: async () => {
+          throw new Error('Send denied');
+        },
+      });
+      const beforeRevision = await repository.getRevision(SCOPE);
+      const request = envelope('wire-opt-in', answer);
+      expect(() =>
+        validateChatCommandRequest({
+          ...request,
+          staleQuestionSettlement: true,
+        }),
+      ).toThrow();
+      expect(() =>
+        validateChatCommandRequest({
+          ...request,
+          command: { ...answer, staleQuestionSettlement: true },
+        }),
+      ).toThrow();
+      setChatStateCommandPort(target);
+      try {
+        await expect(
+          answerChatQuestionFromRenderer('unknown-question', answers),
+        ).resolves.toEqual({ accepted: false });
+        await expect(
+          answerChatQuestionFromRenderer(question.requestId, answers, {
+            remoteController: true,
+          }),
+        ).resolves.toEqual({ accepted: false });
+        await expect(
+          answerChatQuestionFromRenderer(question.requestId, []),
+        ).rejects.toThrow();
+        await expect(
+          answerChatQuestionFromRenderer(question.requestId, answers),
+        ).rejects.toThrow('temporarily unavailable');
+        await expect(repository.getRevision(SCOPE)).resolves.toBe(
+          beforeRevision,
+        );
+        expect((await read(repository)).tabsFile.pendingQuestions).toEqual([
+          question,
+        ]);
+      } finally {
+        setChatStateCommandPort(null);
+      }
+    });
+
+    it('leaves the stored secret request to its own settlement channel', async () => {
+      const stored = {
+        ...question,
+        questions: [
+          {
+            ...question.questions[0],
+            secret: true,
+            secretRequest: {
+              reason: 'Deploy',
+              agentName: 'Claude',
+              accessMode: 'ask',
+              storage: 'encrypted',
+              secrets: [{ name: 'API_KEY' }],
+            },
+          },
+        ],
+      } satisfies PersistedPendingQuestion;
+      const dispatch = jest.fn();
+      const waiter = createPendingRequest(question.requestId, 'session', {
+        scope: { ...SCOPE, chatId: question.chatId },
+      }).catch(() => undefined);
+      try {
+        const { target, repository } = await restore({ dispatch }, stored);
+        setChatStateCommandPort(target);
+        await expect(
+          answerChatQuestionFromRenderer(question.requestId, answers),
+        ).rejects.toThrow('secret request');
+        await expect(
+          dismissChatQuestionFromRenderer(question.requestId),
+        ).rejects.toThrow('secret request');
+        expect(dispatch).not.toHaveBeenCalled();
+        expect((await read(repository)).tabsFile.pendingQuestions).toEqual([
+          stored,
+        ]);
+      } finally {
+        rejectRequest(question.requestId, 'session_destroyed');
+        await waiter;
+        setChatStateCommandPort(null);
+      }
+    });
+  });
+
   it('preserves concurrent tab commits during archive-only replacement', async () => {
     const target = service();
     await createChat(target);
@@ -58050,6 +59866,26 @@ describe('chat state service', () => {
       expect(consumed).not.toHaveProperty('providerSwitchSeedPending');
     });
 
+    it('CAN-9964: a seed receipt that cannot be saved never fails the turn that carried it', async () => {
+      const target = service();
+      chatStateServiceModule.resetChatStateServiceForTests(target);
+      await withClaudeSession(target, 1);
+      await switchTo(target, 'to-codex', 'codex');
+      const seed = await loadProviderSwitchSeed({
+        ...SCOPE,
+        pending: true,
+        chatId: 'chat-1',
+        userMessageId: 'user-2',
+        model: undefined,
+      });
+      const save = jest
+        .spyOn(target, 'consumeProviderSwitchSeed')
+        .mockRejectedValueOnce(new Error('disk full'));
+
+      await expect(seed?.delivered()).resolves.toBeUndefined();
+      expect(save).toHaveBeenCalledTimes(1);
+    });
+
     it('never resumes a parked session after the other provider continued the turn', async () => {
       const target = service();
       await withClaudeSession(target, 1);
@@ -58479,38 +60315,81 @@ describe('chat state service', () => {
     expect(switched).not.toHaveProperty('claudeTerminal');
   });
 
-  it('persists an automatic model-change notice atomically with the model', async () => {
-    const target = service();
-    await createChat(target);
+  it.each([
+    [undefined, 'gpt-6-sol', 'codex'],
+    [false, 'ollama-installed-model', 'ollama'],
+    [true, 'gpt-6-sol', 'codex'],
+  ] as const)(
+    'persists one automatic model-change notice without changing selection provenance (%s)',
+    async (modelExplicitlyChosen, model, providerType) => {
+      const target = service();
+      await expect(
+        target.command(
+          envelope('create-1', {
+            type: 'chat.create_tab',
+            tabId: 'chat-1',
+            seedTab: {
+              id: 'chat-1',
+              title: 'Durable chat',
+              createdAt: '2026-08-07T12:00:00.000Z',
+              model: 'ollama-missing-model',
+              providerType: 'ollama',
+              ...(modelExplicitlyChosen === undefined
+                ? {}
+                : { modelExplicitlyChosen }),
+              messages: [],
+            },
+          }),
+        ),
+      ).resolves.toMatchObject({ outcome: 'applied' });
 
-    await expect(
-      target.command(
-        envelope('automatic-model-fallback', {
-          type: 'chat.set_model',
-          tabId: 'chat-1',
-          model: 'gpt-6-sol',
-          providerType: 'codex',
-          notice: {
-            id: 'model-policy-notice',
+      const fallback = {
+        type: 'chat.set_model',
+        tabId: 'chat-1',
+        model,
+        providerType,
+        notice: {
+          id: 'model-fallback-notice',
+          timestamp: 42,
+          text: 'The unavailable model was replaced.',
+        },
+      } satisfies ChatCommandEnvelope['command'];
+      await expect(
+        target.command(envelope('automatic-model-fallback', fallback)),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      await target.command(envelope('repeated-model-fallback', fallback));
+
+      const switched = await readThroughFreshRepository(
+        target,
+        async (reader) =>
+          (await reader.getState(SCOPE)).tabsFile.tabs.find(
+            (tab) => tab.id === 'chat-1',
+          ),
+      );
+      expect(switched).toMatchObject({
+        model,
+        providerType,
+        messages: [
+          {
+            id: 'model-fallback-notice',
+            role: 'system',
             timestamp: 42,
-            text: 'The blocked model was replaced.',
+            blocks: [
+              { type: 'text', text: 'The unavailable model was replaced.' },
+            ],
           },
-        }),
-      ),
-    ).resolves.toMatchObject({ outcome: 'applied' });
-
-    const switched = (await target.getState(SCOPE)).tabsFile.tabs[0];
-    expect(switched).toMatchObject({
-      model: 'gpt-6-sol',
-      providerType: 'codex',
-    });
-    expect(switched?.messages).toContainEqual({
-      id: 'model-policy-notice',
-      role: 'system',
-      timestamp: 42,
-      blocks: [{ type: 'text', text: 'The blocked model was replaced.' }],
-    });
-  });
+        ],
+      });
+      if (modelExplicitlyChosen === undefined) {
+        expect(switched).not.toHaveProperty('modelExplicitlyChosen');
+      } else {
+        expect(switched).toHaveProperty(
+          'modelExplicitlyChosen',
+          modelExplicitlyChosen,
+        );
+      }
+    },
+  );
 
   it('clears terminal continuation state atomically on a native model change', async () => {
     const target = service();
@@ -59256,37 +61135,6 @@ describe('chat state service', () => {
     }
   });
 
-  it('rejects a late IPC answer after cancellation without persisting it', async () => {
-    const target = service();
-    await createChat(target);
-    await target.upsertPendingQuestion(SCOPE, {
-      requestId: 'cancelled-ipc-question',
-      chatId: 'chat-1',
-      questions: [{ question: 'Pick', options: ['Red', 'Blue'] }],
-    });
-    const waiter = createPendingRequest('cancelled-ipc-question', 'session');
-    const ignoredWaiter = waiter.catch(() => []);
-    rejectRequest('cancelled-ipc-question', 'ask_user_cancelled');
-    await ignoredWaiter;
-
-    await expect(
-      target.answerPendingQuestion('cancelled-ipc-question', [
-        { question: 'Pick', selectedOptions: ['Blue'] },
-      ]),
-    ).resolves.toBe(false);
-
-    const question = (await target.getState(SCOPE)).tabsFile
-      .pendingQuestions?.[0];
-    expect(question).toMatchObject({ requestId: 'cancelled-ipc-question' });
-    expect(question?.answers).toBeUndefined();
-    expect(question?.answeredAt).toBeUndefined();
-    await target.consumePendingQuestion(
-      SCOPE,
-      'chat-1',
-      'cancelled-ipc-question',
-    );
-  });
-
   it('fences a queued Portal answer by canonical request id when addressed through its tool-use alias', async () => {
     const { target, repository } = serviceWithRepository();
     const requestId = 'cancelled-portal-question';
@@ -59378,46 +61226,6 @@ describe('chat state service', () => {
     await expect(
       target.command(envelope('phone-answer-again', answer)),
     ).resolves.toMatchObject({ outcome: 'already_applied' });
-  });
-
-  it('clears an abort fence after consume confirms no durable question exists', async () => {
-    const target = service();
-    const requestId = 'cancelled-before-persistence';
-    await createChat(target);
-    const waiter = createPendingRequest(requestId, 'session');
-    const ignoredWaiter = waiter.catch(() => []);
-    expect(rejectRequest(requestId, 'ask_user_cancelled')).toBe(true);
-    await ignoredWaiter;
-
-    await target.consumePendingQuestion(SCOPE, 'chat-1', requestId);
-    await target.upsertPendingQuestion(SCOPE, {
-      requestId,
-      chatId: 'chat-1',
-      questions: [{ question: 'Pick', options: ['Red', 'Blue'] }],
-    });
-
-    await expect(
-      target.answerPendingQuestion(requestId, [
-        { question: 'Pick', selectedOptions: ['Blue'] },
-      ]),
-    ).resolves.toBe(true);
-  });
-
-  it('keeps a restored synchronous question answerable without a waiter', async () => {
-    const target = service();
-    const requestId = 'restored-sync-question';
-    await createChat(target);
-    await target.upsertPendingQuestion(SCOPE, {
-      requestId,
-      chatId: 'chat-1',
-      questions: [{ question: 'Pick', options: ['Red', 'Blue'] }],
-    });
-
-    await expect(
-      target.answerPendingQuestion(requestId, [
-        { question: 'Pick', selectedOptions: ['Blue'] },
-      ]),
-    ).resolves.toBe(true);
   });
 
   it('appends exactly one real user message for an asynchronous question answer', async () => {
@@ -60072,6 +61880,33 @@ describe('hook chat creation (CAN-4138)', () => {
       await fixture.service.hasMutation(scope, `hook-chat:${tab.id}:created`),
     ).toBe(true);
   });
+  it('shows a hook chat whose prompt died before it started as cancelled (CAN-9965)', async () => {
+    const tab = hookTab('chat-hook-op-1-0');
+    const userMessageId = `${tab.id}-user`;
+    await fixture.service.createHookChat(scope, tab);
+    // No provider event came, so no turn is open to settle.
+    expect(await fixture.service.isTurnOpen(scope, tab.id, userMessageId)).toBe(
+      false,
+    );
+
+    // What the queue's settlement writes.
+    await fixture.service.ingestProviderEvent({
+      ...scope,
+      chatId: tab.id,
+      turnUserMessageId: userMessageId,
+      mutationId: `${userMessageId}:forced-cancellation`,
+      data: {
+        type: 'result',
+        is_error: false,
+        result: 'Cancelled',
+        canopy_turn_user_message_id: userMessageId,
+      },
+    });
+    const state = await fixture.service.getState(scope);
+    expect(state.runtimeByChatId[tab.id]).toMatchObject({
+      status: 'cancelled',
+    });
+  });
   it('selects the hook chat when the scope has no active tab', async () => {
     const tab = hookTab('chat-hook-op-1-0');
     await fixture.service.createHookChat(scope, tab);
@@ -60238,20 +62073,30 @@ describe('automatic recovery of a hidden latest user input', () => {
   });
 
   it('dispatches a visible latest input through the canonical send', async () => {
-    const chatService = await import('../chat-service');
-    jest
-      .spyOn(chatService, 'buildExistingTabDispatchOptions')
-      .mockResolvedValue({});
-    const send = jest
-      .spyOn(chatService, 'sendWorktreeChatMessage')
-      .mockResolvedValue(undefined as never);
+    const commands: ChatCommandEnvelope[] = [];
+    jest.spyOn(chatStateServiceModule, 'getChatStateService').mockReturnValue({
+      command: (requested: ChatCommandEnvelope) => {
+        commands.push(requested);
+        return Promise.resolve({
+          commandId: requested.commandId,
+          revision: 1,
+          outcome: 'applied',
+        });
+      },
+      getCommandReceipt: () => Promise.resolve(null),
+    } as unknown as ChatStateService);
     initRetry(async () => hiddenInputTab(false));
     await failAndRunScheduledRetry();
-    expect(send).toHaveBeenCalledTimes(1);
-    expect(send.mock.calls[0]?.[0]).toMatchObject({
-      ...retryTarget,
-      text: 'delegate delivery',
-      initiationSource: 'automation',
+    expect(commands).toHaveLength(1);
+    expect(commands[0]).toMatchObject({
+      projectId: retryTarget.projectId,
+      worktreeId: retryTarget.worktreeId,
+      command: {
+        type: 'chat.send_message',
+        chatId: retryTarget.chatId,
+        text: 'delegate delivery',
+        systemInitiation: { initiationSource: 'automation' },
+      },
     });
   });
 
@@ -60574,5 +62419,1615 @@ describe('ACP artifact receipt hydration and turn-index invalidation', () => {
       'exec-ag-hydrated': legitReceipt,
     });
     expect(projected.byTurn['u-1']).toEqual([legitReceipt]);
+  });
+});
+
+/*
+ * CAN-7735 (CAN-6995 S4r): what a chat's automatic transient retry does, read
+ * only through the service's exported surface, so the same table holds before
+ * and after the scheduler moved into core-runtime behind ports.
+ */
+describe('chat transient retry (CAN-7735)', () => {
+  type RetryDeps = TransientRetryModule.TransientErrorRetryServiceDependencies;
+  type UsageLimitedChatTarget = Parameters<
+    typeof TransientRetryModule.noteChatSessionEvent
+  >[0];
+  type ChatActiveSessionInfo = ReturnType<
+    RetryDeps['getActiveSessions']
+  >[number];
+  type TransientRetryStateEventData = Parameters<RetryDeps['emitState']>[1];
+  type UsageLimitResumePrompt = Parameters<RetryDeps['dispatchRetry']>[1];
+
+  let retry: typeof TransientRetryModule;
+
+  const target: UsageLimitedChatTarget = {
+    projectId: 'retry-project',
+    worktreeId: 'retry-worktree',
+    chatId: 'retry-chat',
+  };
+  const TRANSIENT = { type: 'error', error: 'overloaded_error' };
+  const UNCLASSIFIED = { type: 'error', error: 'The tool crashed.' };
+  const SUCCESS = { type: 'result', result: 'Done.' };
+  const CANCELLED = { type: 'result', result: 'Turn cancelled' };
+  const ACTIVITY = {
+    type: 'assistant',
+    message: { content: [{ type: 'text', text: 'Working on it.' }] },
+  };
+  const DELAYS = [30_000, 30_000, 60_000, 60_000, 120_000];
+
+  const tab = (latest = 'Fix the build.'): PersistedChatTab =>
+    ({
+      id: target.chatId,
+      title: 'Chat',
+      model: 'claude-sonnet-4-5',
+      messages: [
+        {
+          id: 'ask',
+          role: 'user',
+          blocks: [{ type: 'text', text: latest }],
+          timestamp: 1,
+        },
+      ],
+    }) as PersistedChatTab;
+
+  const forTurn = (
+    event: Record<string, unknown>,
+    userMessageId: string,
+  ): Record<string, unknown> => ({
+    ...event,
+    canopy_turn_user_message_id: userMessageId,
+  });
+
+  interface Harness {
+    readonly sends: { prompt: UsageLimitResumePrompt; userMessageId: string }[];
+    readonly states: TransientRetryStateEventData[];
+    readonly activity: [boolean, string | undefined][];
+    sessions: ChatActiveSessionInfo[];
+    autoRetry: boolean;
+    failSend: boolean;
+  }
+
+  function start(): Harness {
+    const harness: Harness = {
+      sends: [],
+      states: [],
+      activity: [],
+      sessions: [],
+      autoRetry: true,
+      failSend: false,
+    };
+    retry.initTransientErrorRetryService(() => null, {
+      readPreferences: () =>
+        Promise.resolve({ autoRetryTransientErrorsChats: harness.autoRetry }),
+      readChatTab: () => Promise.resolve(tab()),
+      getActiveSessions: () => harness.sessions,
+      dispatchRetry: (_target, prompt, userMessageId) => {
+        harness.sends.push({ prompt, userMessageId });
+        return harness.failSend
+          ? Promise.reject(new Error('send failed'))
+          : Promise.resolve();
+      },
+      emitState: (_target, data) => {
+        harness.states.push(data);
+      },
+    });
+    retry.subscribeTransientRetryActivity((_target, active, id) => {
+      harness.activity.push([active, id]);
+    });
+    return harness;
+  }
+
+  const lastSendId = (harness: Harness): string =>
+    harness.sends[harness.sends.length - 1]?.userMessageId ?? '';
+
+  beforeEach(async () => {
+    jest.useFakeTimers({ now: 1_000_000 });
+    retry = await import('../../lib/transient-error-retry-service');
+    retry.resetTransientRetryServiceForTests();
+  });
+  afterEach(() => {
+    retry.resetTransientRetryServiceForTests();
+    jest.useRealTimers();
+  });
+
+  describe('equivalence', () => {
+    it('resends the latest input after each delay, then stops exhausted after five attempts', async () => {
+      const harness = start();
+
+      expect(
+        retry.noteChatSessionEvent(target, 'claude', TRANSIENT),
+      ).toBeNull();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(retry.hasActiveTransientRetryForChat(target)).toBe(true);
+      expect(harness.states.at(-1)).toEqual({
+        type: 'canopy_transient_retry_state',
+        provider: 'claude',
+        active: true,
+        attempt: 1,
+        maxAttempts: 5,
+        nextRetryAt: 1_000_000 + 30_000,
+        exhausted: false,
+      });
+
+      for (const [index, delay] of DELAYS.entries()) {
+        await jest.advanceTimersByTimeAsync(delay - 1);
+        expect(harness.sends).toHaveLength(index);
+        await jest.advanceTimersByTimeAsync(1);
+        expect(harness.sends).toHaveLength(index + 1);
+        expect(harness.sends[index]?.prompt).toMatchObject({
+          text: 'Fix the build.',
+          resendsUserMessage: true,
+        });
+        retry.noteChatSessionEvent(
+          target,
+          'claude',
+          forTurn(TRANSIENT, lastSendId(harness)),
+        );
+      }
+
+      expect(harness.states.at(-1)).toMatchObject({
+        active: true,
+        attempt: 5,
+        nextRetryAt: null,
+        exhausted: true,
+      });
+      expect(retry.hasActiveTransientRetryForChat(target)).toBe(false);
+      await jest.advanceTimersByTimeAsync(600_000);
+      expect(harness.sends).toHaveLength(5);
+      expect(
+        new Set(harness.sends.map((send) => send.userMessageId)).size,
+      ).toBe(5);
+    });
+
+    it('ends the retry when its turn succeeds', async () => {
+      const harness = start();
+      retry.noteChatSessionEvent(target, 'claude', TRANSIENT);
+      await jest.advanceTimersByTimeAsync(30_000);
+      retry.noteChatSessionEvent(
+        target,
+        'claude',
+        forTurn(SUCCESS, lastSendId(harness)),
+      );
+
+      expect(harness.states.at(-1)).toMatchObject({
+        active: false,
+        nextRetryAt: null,
+        exhausted: false,
+      });
+      expect(retry.getTransientRetryStateSnapshot()).toEqual([]);
+      expect(harness.activity.at(-1)).toEqual([false, undefined]);
+    });
+
+    it('sends Continue instead of the input once a turn shows agent work', async () => {
+      const harness = start();
+      retry.noteChatSessionEvent(target, 'claude', ACTIVITY);
+      retry.noteChatSessionEvent(target, 'claude', TRANSIENT);
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(harness.sends[0]?.prompt).toEqual({
+        text: 'Continue',
+        resendsUserMessage: false,
+      });
+
+      const harness2 = (retry.resetTransientRetryServiceForTests(), start());
+      retry.noteChatSessionEvent(target, 'claude', TRANSIENT);
+      await jest.advanceTimersByTimeAsync(30_000);
+      const first = lastSendId(harness2);
+      expect(harness2.sends[0]?.prompt).toMatchObject({
+        resendsUserMessage: true,
+      });
+      retry.noteChatSessionEvent(target, 'claude', forTurn(ACTIVITY, first));
+      retry.noteChatSessionEvent(target, 'claude', forTurn(TRANSIENT, first));
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(harness2.sends[1]?.prompt).toEqual({
+        text: 'Continue',
+        resendsUserMessage: false,
+      });
+      expect(harness2.states.at(-1)).toMatchObject({ attempt: 2 });
+    });
+
+    it('asks for attention, and never retries, when a failure is not transient', async () => {
+      const harness = start();
+      expect(
+        retry.noteChatSessionEvent(target, 'claude', UNCLASSIFIED),
+      ).toEqual({
+        kind: 'non_retryable_failure',
+        detail: 'The tool crashed.',
+      });
+      await jest.advanceTimersByTimeAsync(600_000);
+      expect(harness.sends).toEqual([]);
+      expect(retry.hasActiveTransientRetryForChat(target)).toBe(false);
+
+      retry.noteChatSessionEvent(target, 'claude', TRANSIENT);
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(
+        retry.noteChatSessionEvent(
+          target,
+          'claude',
+          forTurn(UNCLASSIFIED, lastSendId(harness)),
+        ),
+      ).toEqual({ kind: 'non_retryable_failure', detail: 'The tool crashed.' });
+      expect(retry.getTransientRetryStateSnapshot()).toEqual([]);
+    });
+
+    it('ignores another turn, and a cancelled attempt, while a retry waits for its outcome', async () => {
+      const harness = start();
+      retry.noteChatSessionEvent(target, 'claude', TRANSIENT);
+      await jest.advanceTimersByTimeAsync(30_000);
+      retry.noteChatSessionEvent(
+        target,
+        'claude',
+        forTurn(SUCCESS, 'someone-else'),
+      );
+      retry.noteChatSessionEvent(
+        target,
+        'claude',
+        forTurn(CANCELLED, lastSendId(harness)),
+      );
+      expect(retry.getTransientRetryStateSnapshot()).toHaveLength(1);
+      expect(retry.hasActiveTransientRetryForChat(target)).toBe(true);
+    });
+
+    it('does not retry when the preference is off', async () => {
+      const harness = start();
+      harness.autoRetry = false;
+      retry.noteChatSessionEvent(target, 'claude', TRANSIENT);
+      await jest.advanceTimersByTimeAsync(600_000);
+      expect(harness.sends).toEqual([]);
+      expect(harness.activity).toEqual([
+        [true, undefined],
+        [false, undefined],
+      ]);
+    });
+
+    it('drops a scheduled retry when the chat is busy at its time', async () => {
+      const harness = start();
+      retry.noteChatSessionEvent(target, 'claude', TRANSIENT);
+      await jest.advanceTimersByTimeAsync(0);
+      harness.sessions = [
+        {
+          ...target,
+          turnActive: false,
+          pendingMessageCount: 1,
+        } as ChatActiveSessionInfo,
+      ];
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(harness.sends).toEqual([]);
+      expect(harness.states.at(-1)).toMatchObject({ active: false });
+    });
+
+    it('drops the retry when its send throws', async () => {
+      const harness = start();
+      harness.failSend = true;
+      retry.noteChatSessionEvent(target, 'claude', TRANSIENT);
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(harness.sends).toHaveLength(1);
+      expect(retry.getTransientRetryStateSnapshot()).toEqual([]);
+      await jest.advanceTimersByTimeAsync(600_000);
+      expect(harness.sends).toHaveLength(1);
+    });
+
+    it("answers whether a stop named the retry's own input, and ignores that input's late events", async () => {
+      const harness = start();
+      retry.noteChatSessionEvent(target, 'claude', TRANSIENT);
+      await jest.advanceTimersByTimeAsync(30_000);
+      const dispatched = lastSendId(harness);
+
+      expect(
+        retry.cancelTransientRetryForChat(
+          { ...target, userMessageId: 'other' },
+          'stop',
+        ),
+      ).toBe(false);
+      retry.noteChatSessionEvent(target, 'claude', TRANSIENT);
+      await jest.advanceTimersByTimeAsync(30_000);
+      const second = lastSendId(harness);
+      expect(second).not.toBe(dispatched);
+
+      expect(
+        retry.cancelTransientRetryForChat(
+          { ...target, userMessageId: second },
+          'stop',
+        ),
+      ).toBe(true);
+      expect(harness.states.at(-1)).toMatchObject({ active: false });
+
+      for (const late of [second, dispatched]) {
+        retry.noteChatSessionEvent(target, 'claude', forTurn(TRANSIENT, late));
+        await jest.advanceTimersByTimeAsync(0);
+        expect(retry.hasActiveTransientRetryForChat(target)).toBe(false);
+      }
+      retry.noteChatSessionEvent(target, 'claude', TRANSIENT);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(retry.hasActiveTransientRetryForChat(target)).toBe(true);
+    });
+
+    it("keeps the retry when the queue drains the retry's own held input, and ends it for another queued send", async () => {
+      const harness = start();
+      retry.noteChatSessionEvent(target, 'claude', TRANSIENT);
+      await jest.advanceTimersByTimeAsync(30_000);
+      const dispatched = lastSendId(harness);
+      const statesBeforeDrain = harness.states.length;
+
+      expect(
+        retry.cancelTransientRetryForChat(
+          { ...target, userMessageId: dispatched },
+          'queued-manual-send',
+        ),
+      ).toBe(false);
+      expect(retry.hasActiveTransientRetryForChat(target)).toBe(true);
+      expect(harness.states).toHaveLength(statesBeforeDrain);
+
+      expect(
+        retry.cancelTransientRetryForChat(
+          { ...target, userMessageId: 'typed-while-held' },
+          'queued-manual-send',
+        ),
+      ).toBe(false);
+      expect(retry.hasActiveTransientRetryForChat(target)).toBe(false);
+      expect(harness.states.at(-1)).toMatchObject({ active: false });
+
+      expect(
+        retry.cancelTransientRetryForChat(
+          { ...target, userMessageId: dispatched },
+          'queued-manual-send',
+        ),
+      ).toBe(true);
+    });
+
+    it('cancels a retry still reading its preference, and reports it inactive', async () => {
+      const harness = start();
+      retry.noteChatSessionEvent(target, 'claude', TRANSIENT);
+      expect(retry.hasActiveTransientRetryForChat(target)).toBe(true);
+      retry.cancelTransientRetriesForChatId(target.chatId, 'deleted');
+      expect(retry.hasActiveTransientRetryForChat(target)).toBe(false);
+      expect(harness.states).toEqual([
+        expect.objectContaining({ active: false, attempt: 1 }),
+      ]);
+      await jest.advanceTimersByTimeAsync(600_000);
+      expect(harness.sends).toEqual([]);
+    });
+
+    it('cancels by workspace and chat, and replays live retries to a late subscriber', async () => {
+      start();
+      const other = { ...target, worktreeId: 'other-worktree' };
+      retry.noteChatSessionEvent(target, 'claude', TRANSIENT);
+      retry.noteChatSessionEvent(other, 'claude', TRANSIENT);
+      await jest.advanceTimersByTimeAsync(0);
+
+      const seen: string[] = [];
+      retry.subscribeTransientRetryActivity((chat, active) => {
+        seen.push(`${chat.worktreeId}:${String(active)}`);
+      });
+      expect(seen.sort()).toEqual([
+        'other-worktree:true',
+        'retry-worktree:true',
+      ]);
+
+      retry.cancelTransientRetriesForWorkspaceChat(
+        target.projectId,
+        target.chatId,
+        'archived',
+      );
+      expect(retry.getTransientRetryStateSnapshot()).toEqual([]);
+    });
+
+    it('starts a retry only from a terminal failure', async () => {
+      const harness = start();
+      for (const event of [
+        // An overload the session reports while the turn goes on.
+        {
+          type: 'result',
+          is_error: true,
+          error: 'overloaded_error',
+          canopy_session_continues: true,
+        },
+        // A plan handoff ends the turn as a success.
+        {
+          type: 'result',
+          is_error: true,
+          error: 'overloaded_error',
+          canopy_plan_handoff: true,
+        },
+        // A person's stop ends it as interrupted.
+        {
+          type: 'result',
+          is_error: true,
+          error: 'overloaded_error',
+          terminal_reason: 'aborted_streaming',
+        },
+      ]) {
+        expect(retry.noteChatSessionEvent(target, 'claude', event)).toBeNull();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(retry.hasActiveTransientRetryForChat(target)).toBe(false);
+      }
+      await jest.advanceTimersByTimeAsync(600_000);
+      expect(harness.sends).toEqual([]);
+    });
+
+    it('keeps one scheduler: a second init keeps the retry in flight on its new dependencies, and a reset drops it', async () => {
+      const first = start();
+      retry.noteChatSessionEvent(target, 'claude', TRANSIENT);
+      await jest.advanceTimersByTimeAsync(0);
+
+      const second = start();
+      expect(retry.hasActiveTransientRetryForChat(target)).toBe(true);
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(first.sends).toEqual([]);
+      expect(second.sends).toHaveLength(1);
+
+      retry.resetTransientRetryServiceForTests();
+      expect(retry.getTransientRetryStateSnapshot()).toEqual([]);
+      expect(retry.hasActiveTransientRetryForChat(target)).toBe(false);
+    });
+
+    it('never retries a Bot project chat', async () => {
+      const harness = start();
+      const bot = { ...target, projectId: 'app-advisor' };
+      retry.noteChatSessionEvent(bot, 'claude', TRANSIENT);
+      await jest.advanceTimersByTimeAsync(600_000);
+      expect(harness.sends).toEqual([]);
+      expect(retry.hasActiveTransientRetryForChat(bot)).toBe(false);
+    });
+  });
+
+  describe('host facts', () => {
+    const loadFacts = () => import('../../lib/chat-retry-host-facts');
+    let facts: Awaited<ReturnType<typeof loadFacts>>;
+    beforeEach(async () => {
+      facts = await loadFacts();
+    });
+
+    it('reads a chat with no live session as unknown routing, never native', () => {
+      expect(facts.electronChatRetryHostFacts.accountRouting(target)).toBe(
+        'unknown',
+      );
+    });
+
+    it("maps a live session's routing answer", () => {
+      expect(facts.chatRetryAccountRouting(true)).toBe('ai_credits');
+      expect(facts.chatRetryAccountRouting(false)).toBe('native');
+      expect(facts.chatRetryAccountRouting(undefined)).toBe('unknown');
+    });
+
+    it('counts a chat busy while its turn runs or its messages are queued', () => {
+      const session = (
+        overrides: Partial<ChatActiveSessionInfo>,
+      ): ChatActiveSessionInfo =>
+        ({
+          ...target,
+          turnActive: false,
+          pendingMessageCount: 0,
+          ...overrides,
+        }) as ChatActiveSessionInfo;
+      expect(
+        facts.isChatRetryBusy([session({ turnActive: true })], target),
+      ).toBe(true);
+      expect(
+        facts.isChatRetryBusy([session({ pendingMessageCount: 2 })], target),
+      ).toBe(true);
+      expect(facts.isChatRetryBusy([session({})], target)).toBe(false);
+      expect(
+        facts.isChatRetryBusy(
+          [session({ chatId: 'other-chat', turnActive: true })],
+          target,
+        ),
+      ).toBe(false);
+    });
+
+    it('never treats a Bot chat as a retry target', () => {
+      expect(facts.electronChatRetryHostFacts.isRetryEligible(target)).toBe(
+        true,
+      );
+      expect(
+        facts.electronChatRetryHostFacts.isRetryEligible({
+          ...target,
+          projectId: APP_ADVISOR_PROJECT_ID,
+        }),
+      ).toBe(false);
+    });
+  });
+
+  describe('command port re-entry', () => {
+    const retryScope = {
+      projectId: target.projectId,
+      worktreeId: target.worktreeId,
+    };
+    const retryPrompt: UsageLimitResumePrompt = {
+      text: 'Fix the build.',
+      resendsUserMessage: true,
+    };
+    type RetryCommandPort = Parameters<
+      typeof TransientRetryModule.sendRetryThroughCommandPort
+    >[0];
+
+    function fakePort(behavior: {
+      command?: () => Promise<Awaited<ReturnType<RetryCommandPort['command']>>>;
+      receipt?: () => Promise<
+        Awaited<ReturnType<RetryCommandPort['getCommandReceipt']>>
+      >;
+    }): {
+      port: RetryCommandPort;
+      commands: ChatCommandEnvelope[];
+      receiptReads: string[];
+    } {
+      const commands: ChatCommandEnvelope[] = [];
+      const receiptReads: string[] = [];
+      const port: RetryCommandPort = {
+        command: (requested) => {
+          commands.push(requested);
+          return (
+            behavior.command?.() ??
+            Promise.resolve({
+              commandId: requested.commandId,
+              revision: 2,
+              outcome: 'applied',
+            })
+          );
+        },
+        getCommandReceipt: (request) => {
+          receiptReads.push(request.commandId);
+          return behavior.receipt?.() ?? Promise.resolve(null);
+        },
+      };
+      return { port, commands, receiptReads };
+    }
+
+    it('sends one chat.send_message classified as a system retry, with no automation dispatch and no settings', async () => {
+      const { port, commands } = fakePort({});
+      await retry.sendRetryThroughCommandPort(
+        port,
+        target,
+        retryPrompt,
+        'retry-1',
+      );
+      expect(commands).toEqual([
+        {
+          schemaVersion: 1,
+          commandId: 'transient-retry-retry-1',
+          ...retryScope,
+          command: {
+            type: 'chat.send_message',
+            chatId: target.chatId,
+            userMessageId: 'retry-1',
+            text: 'Fix the build.',
+            inputMode: 'typed',
+            systemInitiation: {
+              origin: {
+                kind: 'system',
+                sourceId: 'chat-transient-retry',
+                occurrenceKey: 'retry-1',
+              },
+              initiationSource: 'automation',
+            },
+          },
+        },
+      ]);
+    });
+
+    it('treats a lost reply as unknown after one receipt read, even when the receipt applied, and never sends it again', async () => {
+      const lost = (): Promise<never> =>
+        Promise.reject(new Error('reply lost'));
+      const applied = fakePort({
+        command: lost,
+        receipt: () =>
+          Promise.resolve({
+            commandId: 'transient-retry-retry-1',
+            revision: 2,
+            outcome: 'applied',
+          }),
+      });
+      await expect(
+        retry.sendRetryThroughCommandPort(
+          applied.port,
+          target,
+          retryPrompt,
+          'retry-1',
+        ),
+      ).rejects.toThrow('outcome is unknown');
+      expect(applied.commands).toHaveLength(1);
+      expect(applied.receiptReads).toEqual(['transient-retry-retry-1']);
+
+      const alreadyApplied = fakePort({
+        command: lost,
+        receipt: () =>
+          Promise.resolve({
+            commandId: 'transient-retry-retry-4',
+            revision: 2,
+            outcome: 'already_applied',
+          }),
+      });
+      await expect(
+        retry.sendRetryThroughCommandPort(
+          alreadyApplied.port,
+          target,
+          retryPrompt,
+          'retry-4',
+        ),
+      ).rejects.toThrow('outcome is unknown');
+      expect(alreadyApplied.commands).toHaveLength(1);
+      expect(alreadyApplied.receiptReads).toHaveLength(1);
+
+      const none = fakePort({ command: lost });
+      await expect(
+        retry.sendRetryThroughCommandPort(
+          none.port,
+          target,
+          retryPrompt,
+          'retry-2',
+        ),
+      ).rejects.toThrow('reply lost');
+      expect(none.commands).toHaveLength(1);
+
+      const unknown = fakePort({
+        command: lost,
+        receipt: () => Promise.reject(new Error('store unreadable')),
+      });
+      await expect(
+        retry.sendRetryThroughCommandPort(
+          unknown.port,
+          target,
+          retryPrompt,
+          'retry-3',
+        ),
+      ).rejects.toThrow('outcome is unknown');
+      expect(unknown.commands).toHaveLength(1);
+      expect(unknown.receiptReads).toHaveLength(1);
+    });
+
+    it('never sends a retry to a legacy workflow archive scope', async () => {
+      const { port, commands } = fakePort({});
+      await expect(
+        retry.sendRetryThroughCommandPort(
+          port,
+          {
+            ...target,
+            projectId: PIPELINE_EDITOR_PROJECT_ID,
+            worktreeId: 'wf-legacy-3f1c2a9e-7b4d-4e8a-9c1f-2d6e8b5a4c10',
+          },
+          retryPrompt,
+          'retry-1',
+        ),
+      ).rejects.toThrow('never sent to a workflow chat');
+      expect(commands).toEqual([]);
+    });
+
+    it('treats a rejected command as a failed send', async () => {
+      const { port } = fakePort({
+        command: () =>
+          Promise.resolve({
+            commandId: 'transient-retry-retry-1',
+            revision: 1,
+            outcome: 'rejected',
+            reason: 'Chat is read-only.',
+          }),
+      });
+      await expect(
+        retry.sendRetryThroughCommandPort(port, target, retryPrompt, 'retry-1'),
+      ).rejects.toThrow('Chat is read-only.');
+    });
+
+    it('clears the retry when the outcome is unknown and sends nothing more', async () => {
+      const { port, commands } = fakePort({
+        command: () => Promise.reject(new Error('reply lost')),
+        receipt: () => Promise.reject(new Error('store unreadable')),
+      });
+      const singleton = jest
+        .spyOn(chatStateServiceModule, 'getChatStateService')
+        .mockReturnValue(port as ChatStateService);
+      try {
+        retry.initTransientErrorRetryService(() => null, {
+          readPreferences: () =>
+            Promise.resolve({ autoRetryTransientErrorsChats: true }),
+          readChatTab: () => Promise.resolve(tab()),
+          getActiveSessions: () => [],
+          emitState: () => undefined,
+        });
+        retry.noteChatSessionEvent(target, 'claude', TRANSIENT);
+        await jest.advanceTimersByTimeAsync(0);
+        await jest.advanceTimersByTimeAsync(DELAYS[0] ?? 0);
+        expect(commands).toHaveLength(1);
+        expect(retry.hasActiveTransientRetryForChat(target)).toBe(false);
+        await jest.advanceTimersByTimeAsync(
+          DELAYS.reduce((sum, delay) => sum + delay, 0),
+        );
+        expect(commands).toHaveLength(1);
+      } finally {
+        singleton.mockRestore();
+      }
+    });
+
+    it('clears the retry when a lost reply meets an applied receipt and sends nothing more', async () => {
+      const { port, commands, receiptReads } = fakePort({
+        command: () => Promise.reject(new Error('reply lost')),
+        receipt: () =>
+          Promise.resolve({
+            commandId: 'transient-retry-retry-1',
+            revision: 2,
+            outcome: 'applied',
+          }),
+      });
+      const singleton = jest
+        .spyOn(chatStateServiceModule, 'getChatStateService')
+        .mockReturnValue(port as ChatStateService);
+      const emitted: { active: boolean }[] = [];
+      try {
+        retry.initTransientErrorRetryService(() => null, {
+          readPreferences: () =>
+            Promise.resolve({ autoRetryTransientErrorsChats: true }),
+          readChatTab: () => Promise.resolve(tab()),
+          getActiveSessions: () => [],
+          emitState: (_target, state) => {
+            emitted.push(state);
+          },
+        });
+        retry.noteChatSessionEvent(target, 'claude', TRANSIENT);
+        await jest.advanceTimersByTimeAsync(0);
+        await jest.advanceTimersByTimeAsync(DELAYS[0] ?? 0);
+        expect(commands).toHaveLength(1);
+        expect(receiptReads).toHaveLength(1);
+        expect(retry.hasActiveTransientRetryForChat(target)).toBe(false);
+        expect(emitted.at(-1)?.active).toBe(false);
+        await jest.advanceTimersByTimeAsync(
+          DELAYS.reduce((sum, delay) => sum + delay, 0),
+        );
+        expect(commands).toHaveLength(1);
+      } finally {
+        singleton.mockRestore();
+      }
+    });
+
+    it('clears the retry when the send was admitted but not dispatched', async () => {
+      const { port, commands } = fakePort({
+        command: () =>
+          Promise.resolve({
+            commandId: 'transient-retry-x',
+            revision: 2,
+            outcome: 'applied',
+            turnDispatch: 'failed',
+            reason: 'spawn failed',
+          }),
+      });
+      const singleton = jest
+        .spyOn(chatStateServiceModule, 'getChatStateService')
+        .mockReturnValue(port as ChatStateService);
+      try {
+        retry.initTransientErrorRetryService(() => null, {
+          readPreferences: () =>
+            Promise.resolve({ autoRetryTransientErrorsChats: true }),
+          readChatTab: () => Promise.resolve(tab()),
+          getActiveSessions: () => [],
+          emitState: () => undefined,
+        });
+        retry.noteChatSessionEvent(target, 'claude', TRANSIENT);
+        await jest.advanceTimersByTimeAsync(0);
+        await jest.advanceTimersByTimeAsync(DELAYS[0] ?? 0);
+        expect(commands).toHaveLength(1);
+        expect(retry.hasActiveTransientRetryForChat(target)).toBe(false);
+        await jest.advanceTimersByTimeAsync(
+          DELAYS.reduce((sum, delay) => sum + delay, 0),
+        );
+        expect(commands).toHaveLength(1);
+      } finally {
+        singleton.mockRestore();
+      }
+    });
+
+    it('still schedules the next attempt when the provider fails after a good dispatch', async () => {
+      const { port, commands } = fakePort({});
+      const singleton = jest
+        .spyOn(chatStateServiceModule, 'getChatStateService')
+        .mockReturnValue(port as ChatStateService);
+      try {
+        retry.initTransientErrorRetryService(() => null, {
+          readPreferences: () =>
+            Promise.resolve({ autoRetryTransientErrorsChats: true }),
+          readChatTab: () => Promise.resolve(tab()),
+          getActiveSessions: () => [],
+          emitState: () => undefined,
+        });
+        retry.noteChatSessionEvent(target, 'claude', TRANSIENT);
+        await jest.advanceTimersByTimeAsync(0);
+        await jest.advanceTimersByTimeAsync(DELAYS[0] ?? 0);
+        expect(commands).toHaveLength(1);
+        const sent = commands[0]?.command;
+        const retryId =
+          sent?.type === 'chat.send_message' ? sent.userMessageId : '';
+        retry.noteChatSessionEvent(
+          target,
+          'claude',
+          forTurn(TRANSIENT, retryId),
+        );
+        await jest.advanceTimersByTimeAsync(0);
+        expect(retry.hasActiveTransientRetryForChat(target)).toBe(true);
+        await jest.advanceTimersByTimeAsync(DELAYS[1] ?? 0);
+        expect(commands).toHaveLength(2);
+      } finally {
+        singleton.mockRestore();
+      }
+    });
+
+    describe('through the chat state service', () => {
+      let tempDir: string;
+      let repository: ChatStateRepository;
+      let stateService: ChatStateService;
+      let dispatchedRequests: ChatSendMessageRequest[];
+      let dispatchHook:
+        | ((request: ChatSendMessageRequest) => Promise<void>)
+        | undefined;
+
+      beforeEach(async () => {
+        jest.useRealTimers();
+        initModelAliases({});
+        initOllamaModels([]);
+        initModelHarnessAssignments({ revision: 0, assignments: [] });
+        mockedGetChatQueueService.mockReturnValue(new ChatQueueService());
+        tempDir = mkdtempSync(join(tmpdir(), 'canopy-chat-retry-port-'));
+        repository = new ChatStateRepository({
+          resolvePaths: () => ({
+            tabs: join(tempDir, 'chats.json'),
+            archives: join(tempDir, 'archives.json'),
+            journal: join(tempDir, 'journal.jsonl'),
+          }),
+        });
+        dispatchedRequests = [];
+        dispatchHook = undefined;
+        stateService = new ChatStateService({
+          repository,
+          now: () => 1_786_104_000_000,
+          createId: () => 'event-id',
+          dispatch: (request) => {
+            dispatchedRequests.push(request);
+            return dispatchHook?.(request) ?? Promise.resolve();
+          },
+          onInputPickup: () => Promise.resolve(),
+          authorizeSend: () => Promise.resolve(),
+          approvePlanReview: () => Promise.resolve(true),
+          withPlanReviewRevision: async (_request, commit) => ({
+            accepted: true,
+            result: await commit(),
+          }),
+          cleanupSession: () => Promise.resolve(),
+          recordDiagnostic: jest.fn(),
+        });
+        await expect(
+          stateService.command({
+            schemaVersion: 1,
+            commandId: 'retry-create',
+            ...retryScope,
+            command: {
+              type: 'chat.create_tab',
+              tabId: target.chatId,
+              title: 'Chat',
+              providerType: 'claude',
+              model: 'claude-opus-4-6',
+              planMode: true,
+            },
+          }),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+      });
+      afterEach(async () => {
+        stateService.disposeTurnHandoff();
+        getChatQueueService().resetForTests();
+        chatStateServiceModule.resetChatStateServiceForTests();
+        await repository.drainAll();
+        rmSync(tempDir, { recursive: true, force: true });
+      });
+
+      async function sendThroughService(userMessageId: string) {
+        await retry.sendRetryThroughCommandPort(
+          stateService,
+          target,
+          retryPrompt,
+          userMessageId,
+        );
+        const request = dispatchedRequests.find(
+          (candidate) => candidate.userMessageId === userMessageId,
+        );
+        if (!request) throw new Error('The retry was not dispatched.');
+        return request;
+      }
+
+      it('keeps the automation classification, banner and settings today’s retry has, and publishes no initiation', async () => {
+        chatStateServiceModule.resetChatStateServiceForTests(stateService);
+        const { buildExistingTabDispatchOptions } =
+          await import('../chat-service');
+        const todayOptions = await buildExistingTabDispatchOptions(
+          target.projectId,
+          target.worktreeId,
+          target.chatId,
+        );
+        const request = await sendThroughService('retry-1');
+
+        expect(request.initiationSource).toBe('automation');
+        expect(request.automationDispatch).toBeUndefined();
+        expect(request.automationName).toBeUndefined();
+        const { buildAutomationInfoMessage } =
+          await import('../automation-info-message');
+        const todayRequest = {
+          ...request,
+          ...todayOptions,
+          initiationSource: 'automation' as const,
+        };
+        expect(buildAutomationInfoMessage(request, 'retry-1', [], 1)).toEqual(
+          buildAutomationInfoMessage(todayRequest, 'retry-1', [], 1),
+        );
+        expect(
+          buildAutomationInfoMessage(request, 'retry-1', [], 1),
+        ).not.toBeNull();
+        for (const field of [
+          'providerType',
+          'model',
+          'modelConfig',
+          'planMode',
+          'thinkingLevel',
+          'interfaceMode',
+          'executionHarness',
+        ] as const) {
+          expect([field, request[field]]).toEqual([field, todayOptions[field]]);
+        }
+        const receipt = await stateService.getCommandReceipt({
+          ...retryScope,
+          commandId: 'transient-retry-retry-1',
+        });
+        expect(receipt?.outcome).toBe('applied');
+      });
+
+      it('writes the retry banner directly ahead of its prompt, and none for an ordinary send', async () => {
+        chatStateServiceModule.resetChatStateServiceForTests(stateService);
+        const { automationInfoMessageId } =
+          await import('../automation-info-message');
+        await sendThroughService('retry-1');
+        const messageIds = async (): Promise<string[]> =>
+          (await stateService.getState(retryScope)).tabsFile.tabs
+            .find((tab) => tab.id === target.chatId)
+            ?.messages.map(({ id }) => id) ?? [];
+        const afterRetry = await messageIds();
+        const banner = afterRetry.indexOf(automationInfoMessageId('retry-1'));
+        expect(banner).toBeGreaterThanOrEqual(0);
+        expect(afterRetry[banner + 1]).toBe('retry-1');
+        expect(
+          afterRetry.filter((id) => id === automationInfoMessageId('retry-1')),
+        ).toHaveLength(1);
+
+        await retry.sendRetryThroughCommandPort(
+          stateService,
+          target,
+          retryPrompt,
+          'retry-1',
+        );
+        expect(
+          (await messageIds()).filter(
+            (id) => id === automationInfoMessageId('retry-1'),
+          ),
+        ).toHaveLength(1);
+
+        const sent: ChatCommandEnvelope[] = [];
+        await retry.sendRetryThroughCommandPort(
+          {
+            command: (envelope) => {
+              sent.push(envelope);
+              return Promise.resolve({
+                outcome: 'applied',
+                revision: 1,
+              } as ChatCommandResult);
+            },
+            getCommandReceipt: () => Promise.resolve(null),
+          },
+          target,
+          retryPrompt,
+          'plain-1',
+        );
+        const retryEnvelope = sent[0];
+        if (retryEnvelope?.command.type !== 'chat.send_message')
+          throw new Error('The retry envelope was not captured.');
+        const { systemInitiation: _initiation, ...plainCommand } =
+          retryEnvelope.command;
+        void _initiation;
+        await expect(
+          stateService.command({
+            ...retryEnvelope,
+            commandId: 'plain-send-1',
+            command: plainCommand,
+          }),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        const afterPlain = await messageIds();
+        expect(afterPlain).toContain('plain-1');
+        expect(afterPlain).not.toContain(automationInfoMessageId('plain-1'));
+      });
+
+      it.each([
+        [
+          'an automation dispatch',
+          {
+            automationDispatch: {
+              version: 1 as const,
+              automationName: 'Retry',
+              presentation: 'background' as const,
+            },
+          },
+        ],
+        [
+          'an agent sender',
+          {
+            agentSent: {
+              sender: { kind: 'pipeline' as const, automationId: 'a-1' },
+              chatTitle: 'Chat',
+              projectLabel: '',
+            },
+          },
+        ],
+        ['a non-system origin', { origin: 'client' }],
+      ])(
+        'refuses a system initiation carried with %s',
+        async (_label, extra) => {
+          const { origin, ...commandExtra } = extra as {
+            origin?: 'client';
+          } & Record<string, unknown>;
+          const outcome = await stateService
+            .command({
+              schemaVersion: 1,
+              commandId: 'retry-refused-command',
+              ...retryScope,
+              command: {
+                type: 'chat.send_message',
+                chatId: target.chatId,
+                userMessageId: 'retry-refused',
+                text: 'Fix the build.',
+                systemInitiation: {
+                  origin: {
+                    kind: (origin ?? 'system') as 'system',
+                    sourceId: 'chat-transient-retry',
+                    occurrenceKey: 'retry-refused',
+                  },
+                  initiationSource: 'automation',
+                },
+                ...commandExtra,
+              },
+            })
+            .then(
+              (result) => result.outcome,
+              (error: unknown) =>
+                error instanceof Error ? error.message : String(error),
+            );
+          expect(outcome).not.toBe('applied');
+          expect(
+            dispatchedRequests.some(
+              (request) => request.userMessageId === 'retry-refused',
+            ),
+          ).toBe(false);
+        },
+      );
+
+      const sendCommand = (userMessageId: string) =>
+        stateService.command({
+          schemaVersion: 1,
+          commandId: `transient-retry-${userMessageId}`,
+          ...retryScope,
+          command: {
+            type: 'chat.send_message',
+            chatId: target.chatId,
+            userMessageId,
+            text: 'Fix the build.',
+            systemInitiation: {
+              origin: {
+                kind: 'system',
+                sourceId: 'chat-transient-retry',
+                occurrenceKey: userMessageId,
+              },
+              initiationSource: 'automation',
+            },
+          },
+        });
+
+      it('reports a dispatch that fails after admission, on both failure branches', async () => {
+        dispatchHook = () => Promise.reject(new Error('spawn failed'));
+        await expect(sendCommand('unaccepted-1')).resolves.toMatchObject({
+          outcome: 'applied',
+          turnDispatch: 'failed',
+          reason: 'spawn failed',
+        });
+        await expect(
+          retry.sendRetryThroughCommandPort(
+            stateService,
+            target,
+            retryPrompt,
+            'unaccepted-2',
+          ),
+        ).rejects.toThrow('not dispatched: spawn failed');
+
+        dispatchHook = async (request) => {
+          await stateService.ingestProviderEvent({
+            ...retryScope,
+            chatId: target.chatId,
+            mutationId: `${target.chatId}:${request.userMessageId}:accepted`,
+            turnUserMessageId: request.userMessageId,
+            data: {
+              type: 'canopy_user_prompt_accepted',
+              canopy_turn_user_message_id: request.userMessageId,
+            },
+          });
+          throw new Error('spawn failed');
+        };
+        await expect(sendCommand('accepted-1')).resolves.toMatchObject({
+          outcome: 'applied',
+          turnDispatch: 'failed',
+          reason: 'spawn failed',
+        });
+      });
+
+      it('reports no dispatch failure for a send that dispatched', async () => {
+        const result = await sendCommand('dispatched-1');
+        expect(result.outcome).toBe('applied');
+        expect(result.turnDispatch).toBeUndefined();
+        expect(result.reason).toBeUndefined();
+      });
+    });
+
+    describe('every other ingress refuses a system initiation', () => {
+      const plainEnvelope = {
+        schemaVersion: 1,
+        commandId: 'ingress-command',
+        ...retryScope,
+        command: {
+          type: 'chat.send_message',
+          chatId: target.chatId,
+          userMessageId: 'ingress-message',
+          text: 'Fix the build.',
+        },
+      };
+      const withSystemInitiation = {
+        ...plainEnvelope,
+        command: {
+          ...plainEnvelope.command,
+          systemInitiation: {
+            origin: {
+              kind: 'system',
+              sourceId: 'chat-transient-retry',
+              occurrenceKey: 'ingress-message',
+            },
+            initiationSource: 'automation',
+          },
+        },
+      };
+
+      it('renderer IPC and the core send adapter (one validator)', async () => {
+        const { validateChatCommandRequest } =
+          await import('../../ipc/chat-state');
+        expect(() => validateChatCommandRequest(plainEnvelope)).not.toThrow();
+        expect(() => validateChatCommandRequest(withSystemInitiation)).toThrow(
+          /systemInitiation/,
+        );
+      });
+
+      it('Portal and Remote Control hosted chat commands', async () => {
+        const { hostedInvocationAllowed, HOSTED_CHAT_COMMAND_CHANNEL } =
+          await import('@canopy/protocol/remote-control/channels');
+        expect(
+          hostedInvocationAllowed(HOSTED_CHAT_COMMAND_CHANNEL, [plainEnvelope]),
+        ).toBe(true);
+        expect(
+          hostedInvocationAllowed(HOSTED_CHAT_COMMAND_CHANNEL, [
+            withSystemInitiation,
+          ]),
+        ).toBe(false);
+      });
+
+      it('the core.chat.message.send op on the dispatcher and the daemon', async () => {
+        const { CoreChatMessageSendParamsSchema } =
+          await import('@canopy/protocol/canopy-core');
+        const params = {
+          scope: {
+            workspaceId: target.projectId,
+            worktreeId: target.worktreeId,
+          },
+          commandId: 'ingress-command',
+          chatId: target.chatId,
+          messageId: 'ingress-message',
+          text: 'Fix the build.',
+          _meta: { idempotencyKey: 'ingress-command' },
+        };
+        const plain = CoreChatMessageSendParamsSchema.safeParse(params);
+        expect(plain.error?.issues ?? []).toEqual([]);
+        expect(
+          CoreChatMessageSendParamsSchema.safeParse({
+            ...params,
+            systemInitiation: withSystemInitiation.command.systemInitiation,
+          }).success,
+        ).toBe(false);
+      });
+
+      it('public tool schemas', async () => {
+        const { projectsSendMessageActionSchema } =
+          await import('@canopy/agent-actions/families/projects/messages');
+        const action = {
+          type: 'projects.send_message',
+          projectId: 'project-1',
+          taskId: 'task-1',
+          chatId: 'chat-1',
+          text: 'Fix the build.',
+        };
+        expect(projectsSendMessageActionSchema.safeParse(action).success).toBe(
+          true,
+        );
+        expect(
+          projectsSendMessageActionSchema.safeParse({
+            ...action,
+            systemInitiation: withSystemInitiation.command.systemInitiation,
+          }).success,
+        ).toBe(false);
+      });
+    });
+  });
+
+  describe('retry state in the chat runtime', () => {
+    const retryScope = {
+      projectId: target.projectId,
+      worktreeId: target.worktreeId,
+    };
+    const liveState = {
+      type: 'canopy_transient_retry_state' as const,
+      provider: 'claude' as const,
+      active: true,
+      attempt: 2,
+      maxAttempts: 5,
+      nextRetryAt: 1_786_104_030_000,
+      exhausted: false,
+    };
+    const { type: _eventType, ...storedState } = liveState;
+    void _eventType;
+    let tempDir: string;
+    let repository: ChatStateRepository;
+    let stateService: ChatStateService;
+    let changes: Parameters<Parameters<ChatStateService['subscribe']>[0]>[0][];
+
+    beforeEach(async () => {
+      jest.useRealTimers();
+      initModelAliases({});
+      initOllamaModels([]);
+      initModelHarnessAssignments({ revision: 0, assignments: [] });
+      mockedGetChatQueueService.mockReturnValue(new ChatQueueService());
+      tempDir = mkdtempSync(join(tmpdir(), 'canopy-chat-retry-runtime-'));
+      repository = new ChatStateRepository({
+        resolvePaths: () => ({
+          tabs: join(tempDir, 'chats.json'),
+          archives: join(tempDir, 'archives.json'),
+          journal: join(tempDir, 'journal.jsonl'),
+        }),
+      });
+      stateService = new ChatStateService({
+        repository,
+        now: () => 1_786_104_000_000,
+        createId: () => 'event-id',
+        dispatch: () => Promise.resolve(),
+        onInputPickup: () => Promise.resolve(),
+        authorizeSend: () => Promise.resolve(),
+        approvePlanReview: () => Promise.resolve(true),
+        withPlanReviewRevision: async (_request, commit) => ({
+          accepted: true,
+          result: await commit(),
+        }),
+        cleanupSession: () => Promise.resolve(),
+        recordDiagnostic: jest.fn(),
+      });
+      chatStateServiceModule.resetChatStateServiceForTests(stateService);
+      changes = [];
+      stateService.subscribe((event) => {
+        changes.push(event);
+      });
+      await expect(
+        stateService.command({
+          schemaVersion: 1,
+          commandId: 'retry-runtime-create',
+          ...retryScope,
+          command: {
+            type: 'chat.create_tab',
+            tabId: target.chatId,
+            title: 'Chat',
+            providerType: 'claude',
+            model: 'claude-opus-4-6',
+          },
+        }),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+    });
+    afterEach(async () => {
+      stateService.disposeTurnHandoff();
+      getChatQueueService().resetForTests();
+      chatStateServiceModule.setTransientRetryLiveness(null);
+      chatStateServiceModule.resetChatStateServiceForTests();
+      await repository.drainAll();
+      rmSync(tempDir, { recursive: true, force: true });
+    });
+
+    const storedRetry = async (): Promise<unknown> =>
+      (await stateService.getState(retryScope)).runtimeByChatId[target.chatId]
+        ?.transientRetry;
+
+    it('carries the live state on a runtime.patched change and clears it when the retry ends', async () => {
+      await retry.commitRetryRuntimeState(target, liveState);
+      const patched = changes
+        .flatMap((event) => event.changes)
+        .filter((change) => change.type === 'runtime.patched');
+      expect(patched.at(-1)).toMatchObject({
+        chatId: target.chatId,
+        runtime: { transientRetry: storedState },
+      });
+      const { CANOPY_STREAM_DEFINITIONS } =
+        await import('@canopy/protocol/canopy-core');
+      const item = CANOPY_STREAM_DEFINITIONS['core.chat.events'].item.parse({
+        schemaVersion: 1,
+        eventId: 'retry-event',
+        occurredAt: '2026-12-05T00:00:00.000Z',
+        ...retryScope,
+        baseRevision: 1,
+        revision: 2,
+        changes: [patched.at(-1)],
+      });
+      expect(item.changes[0]).toMatchObject({
+        runtime: { transientRetry: storedState },
+      });
+      expect(await storedRetry()).toEqual(storedState);
+
+      await retry.commitRetryRuntimeState(target, {
+        ...liveState,
+        active: false,
+        nextRetryAt: null,
+      });
+      expect(await storedRetry()).toBeUndefined();
+    });
+
+    it('keeps the stored state through provider events and a rejected startup', async () => {
+      const lastPatched = (): unknown =>
+        changes
+          .flatMap((event) => event.changes)
+          .filter(
+            (change) =>
+              change.type === 'runtime.patched' &&
+              change.chatId === target.chatId,
+          )
+          .at(-1);
+      const seedStarting = (userMessageId: string): Promise<unknown> =>
+        repository.transactWith(
+          retryScope,
+          () => [
+            {
+              type: 'runtime.patched' as const,
+              chatId: target.chatId,
+              runtime: {
+                status: 'starting' as const,
+                queuedMessageIds: [],
+                activeTurn: { userMessageId, startedAt: 1_786_104_000_000 },
+                transientRetry: storedState,
+              },
+            },
+          ],
+          { source: 'automation', chatIds: [target.chatId] },
+        );
+
+      await seedStarting('retry-prompt');
+      await stateService.ingestProviderEvent({
+        ...retryScope,
+        chatId: target.chatId,
+        mutationId: `${target.chatId}:retry-prompt:user-prompt`,
+        data: {
+          type: 'canopy_user_prompt',
+          original_text: 'Continue',
+          canopy_turn_user_message_id: 'retry-prompt',
+          canopy_persisted_messages: [
+            {
+              id: 'retry-prompt',
+              role: 'user',
+              timestamp: 1_786_104_000_000,
+              blocks: [{ type: 'text', text: 'Continue' }],
+            },
+          ],
+        },
+        turnUserMessageId: 'retry-prompt',
+      });
+      expect(await storedRetry()).toEqual(storedState);
+      expect(lastPatched()).toMatchObject({
+        runtime: { transientRetry: storedState },
+      });
+
+      await stateService.ingestProviderEvent({
+        ...retryScope,
+        chatId: target.chatId,
+        mutationId: `${target.chatId}:retry-prompt:result`,
+        data: { type: 'result', is_error: true, result: 'overloaded' },
+        turnUserMessageId: 'retry-prompt',
+      });
+      expect(await storedRetry()).toEqual(storedState);
+      expect(lastPatched()).toMatchObject({
+        runtime: { transientRetry: storedState },
+      });
+
+      await seedStarting('retry-startup');
+      await stateService.settleRejectedStartup(
+        { ...retryScope, chatId: target.chatId },
+        'The provider did not start.',
+      );
+      expect(
+        (await stateService.getState(retryScope)).runtimeByChatId[target.chatId]
+          ?.status,
+      ).toBe('failed');
+      expect(await storedRetry()).toEqual(storedState);
+      expect(lastPatched()).toMatchObject({
+        runtime: { status: 'failed', transientRetry: storedState },
+      });
+    });
+
+    it('names the same value in core.chat.snapshot.get', async () => {
+      await retry.commitRetryRuntimeState(target, liveState);
+      const { createCoreChatStateAdapter } =
+        await import('../../canopy-runtime/core-chat-state-adapter');
+      const adapter = createCoreChatStateAdapter(() => stateService);
+      const snapshot = await adapter['core.chat.snapshot.get'](
+        {
+          scope: {
+            workspaceId: target.projectId,
+            worktreeId: target.worktreeId,
+          },
+        },
+        undefined,
+      );
+      expect(snapshot.runtimeByChatId[target.chatId]?.transientRetry).toEqual(
+        storedState,
+      );
+    });
+
+    it('commits nothing for an unchanged state', async () => {
+      await retry.commitRetryRuntimeState(target, liveState);
+      const revision = (await stateService.getState(retryScope)).revision;
+      await retry.commitRetryRuntimeState(target, liveState);
+      expect((await stateService.getState(retryScope)).revision).toBe(revision);
+    });
+
+    it('clears a stored state no live retry backs, and a malformed one', async () => {
+      await retry.commitRetryRuntimeState(target, liveState);
+      expect(await storedRetry()).toEqual(storedState);
+      await stateService.clearStaleTransientRetryRuntime(retryScope);
+      expect(await storedRetry()).toBeUndefined();
+
+      await stateService.commitTransientRetryState(target, {
+        ...storedState,
+        attempt: -1,
+        provider: 'not-a-provider',
+      } as unknown as typeof storedState);
+      await stateService.clearStaleTransientRetryRuntime(retryScope);
+      expect(await storedRetry()).toBeUndefined();
+    });
+
+    it('keeps a stored state a live retry backs', async () => {
+      retry.initTransientErrorRetryService(() => null, {
+        readPreferences: () =>
+          Promise.resolve({ autoRetryTransientErrorsChats: true }),
+        readChatTab: () => Promise.resolve(tab()),
+        getActiveSessions: () => [],
+        dispatchRetry: () => Promise.resolve(),
+        emitState: (emitTarget, data) => {
+          void retry.commitRetryRuntimeState(emitTarget, data);
+        },
+      });
+      await retry.registerTransientRetryLiveness();
+      retry.noteChatSessionEvent(target, 'claude', TRANSIENT);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(retry.hasLiveTransientRetryState(target)).toBe(true);
+      await retry.commitRetryRuntimeState(target, liveState);
+      await stateService.clearStaleTransientRetryRuntime(retryScope);
+      expect(await storedRetry()).toEqual(storedState);
+    });
+
+    it('still sends the renderer event, unchanged, beside the runtime commit', async () => {
+      const send = jest.fn();
+      const window = {
+        isDestroyed: () => false,
+        webContents: {
+          isCrashed: () => false,
+          isDestroyed: () => false,
+          send,
+          mainFrame: { detached: false, isDestroyed: () => false },
+        },
+      };
+      retry.initTransientErrorRetryService(
+        () =>
+          window as unknown as ReturnType<
+            Parameters<typeof retry.initTransientErrorRetryService>[0]
+          >,
+        {
+          readPreferences: () =>
+            Promise.resolve({ autoRetryTransientErrorsChats: true }),
+          readChatTab: () => Promise.resolve(tab()),
+          getActiveSessions: () => [],
+          dispatchRetry: () => Promise.resolve(),
+        },
+      );
+      retry.noteChatSessionEvent(target, 'claude', TRANSIENT);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(send).toHaveBeenCalledWith('chat:event', {
+        ...target,
+        data: expect.objectContaining({
+          type: 'canopy_transient_retry_state',
+          provider: 'claude',
+          active: true,
+          attempt: 1,
+          maxAttempts: 5,
+          exhausted: false,
+        }),
+      });
+      const stored = await storedRetry();
+      expect(stored).toMatchObject({ provider: 'claude', active: true });
+    });
+  });
+});
+
+import type { writeSyncedJsonTemp } from '../../lib/chat-state-journal';
+import type { LegacyChatRevisionGapRecovery } from '@canopy/core-runtime/node/chat/state/lib/legacy-chat-migration';
+import type { ChatWaitOperation } from '../../observability/chat-wait-diagnostics';
+import type { ChatFormat4Outcome as DesktopChatFormat4Outcome } from '../chat-format4-telemetry';
+import type { ChatStorageFailure as DesktopChatStorageFailure } from '../chat-storage-failure-telemetry';
+import type {
+  ChatFormat4Outcome as ContractChatFormat4Outcome,
+  ChatStateCommitListener,
+  ChatStateCommitWaitStarter,
+  ChatStateRepositoryOptions,
+  ChatStateStorageDiagnostic,
+  ChatStorageFailure as ContractChatStorageFailure,
+} from '../chat-state-contracts';
+
+/** True only when each type is assignable to the other. */
+type MutuallyAssignable<A, B> = [A] extends [B]
+  ? [B] extends [A]
+    ? true
+    : false
+  : false;
+
+type ContractWriteSyncedJsonTemp = NonNullable<
+  ChatStateRepositoryOptions['writeSyncedJsonTemp']
+>;
+type ContractRevisionGap = NonNullable<
+  ChatStateStorageDiagnostic['revisionGap']
+>;
+type ContractListenerWait = NonNullable<Parameters<ChatStateCommitListener>[1]>;
+type ContractStarterWait = ReturnType<ChatStateCommitWaitStarter>;
+
+// The contracts keep local structural copies of these desktop types; each
+// must stay assignable to and from the desktop original.
+const checks: {
+  writeSyncedJsonTemp: MutuallyAssignable<
+    ContractWriteSyncedJsonTemp,
+    typeof writeSyncedJsonTemp
+  >;
+  revisionGap: MutuallyAssignable<
+    ContractRevisionGap,
+    LegacyChatRevisionGapRecovery
+  >;
+  listenerWait: MutuallyAssignable<ContractListenerWait, ChatWaitOperation>;
+  starterWait: MutuallyAssignable<ContractStarterWait, ChatWaitOperation>;
+  format4Outcome: MutuallyAssignable<
+    ContractChatFormat4Outcome,
+    DesktopChatFormat4Outcome
+  >;
+  storageFailure: MutuallyAssignable<
+    ContractChatStorageFailure,
+    DesktopChatStorageFailure
+  >;
+} = {
+  writeSyncedJsonTemp: true,
+  revisionGap: true,
+  listenerWait: true,
+  starterWait: true,
+  format4Outcome: true,
+  storageFailure: true,
+};
+
+describe('chat state contracts structural types', () => {
+  it('stay assignable both ways to the desktop types they copy', () => {
+    expect(checks).toEqual({
+      writeSyncedJsonTemp: true,
+      revisionGap: true,
+      listenerWait: true,
+      starterWait: true,
+      format4Outcome: true,
+      storageFailure: true,
+    });
   });
 });

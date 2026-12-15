@@ -3,7 +3,7 @@ import {
   withCoworkWrite,
   withWorkspaceDirectoryWrite,
 } from './cowork-folder-guard';
-import { constants as fsConstants } from 'node:fs';
+import { constants as fsConstants, type Stats } from 'node:fs';
 import {
   access,
   copyFile,
@@ -13,6 +13,7 @@ import {
   readdir,
   rm,
   stat,
+  unlink,
   writeFile,
 } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve } from 'node:path';
@@ -27,6 +28,8 @@ import type {
   StandalonePromptSnippetMeta,
   StandaloneReadNoteResponse,
   StandaloneReadPromptResponse,
+  PromotedAttachmentReceipt,
+  RollbackPromotedAttachmentsResponse,
 } from '@canopy/desktop-shared/types';
 import { normalizeCloudAttachmentFilenameStem } from '@canopy/protocol/cloud-attachments';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
@@ -44,12 +47,13 @@ import { isRecord } from './type-guards';
 import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
 import { isPathInside } from './path-safety';
-import { parseFrontmatterAndBody } from './frontmatter';
 import {
-  replaceSharedContainerScopeItemId,
-  type ScopeItemIdPreAdd,
-  undoSharedContainerScopePreAdd,
-} from '../shared-containers/file-scope-store';
+  checkedAttachmentDirectory,
+  isSafeAttachmentLeaf,
+  statAttachmentPath,
+} from './chat-draft-attachment-files';
+import { getCoworkRootDecision } from './workspace-registry';
+import { parseFrontmatterAndBody } from './frontmatter';
 
 /**
  * Resolves the legacy chat-project id (`projectId`) to the migrated cowork
@@ -272,24 +276,21 @@ async function replacedItemDates(
 
 /**
  * Saves one Cowork note or prompt file (CAN-4735). For a rename, the new ID
- * joins the item's sharing selections and gets its date before the new file
- * is installed, and the old ID is dropped from both only after the old file
- * is removed, so a failure at any step leaves the surviving item excluded
- * and dated. A failure before the new file lands takes the new ID back out of
- * exactly what this save gave it. Resolves the creation date readers will
- * see, if the record holds one: after a failed record write, read back.
+ * gets its date before the new file is installed, and the old ID's date is
+ * dropped only after the old file is removed, so a failure at any step leaves
+ * the surviving item dated. A failure before the new file lands takes the new
+ * ID's date back out. Resolves the creation date readers will see, if the
+ * record holds one: after a failed record write, read back.
  */
 function installCoworkItem(
   ...args: Parameters<typeof installCoworkItemUnlocked>
 ): ReturnType<typeof installCoworkItemUnlocked> {
-  return withItemDatesLock(itemDatesFile(args[2]), () =>
+  return withItemDatesLock(itemDatesFile(args[0]), () =>
     installCoworkItemUnlocked(...args),
   );
 }
 
 async function installCoworkItemUnlocked(
-  projectId: string,
-  kind: 'note' | 'prompt',
   dir: string,
   target: { id: string; absolutePath: string },
   data: string,
@@ -316,69 +317,20 @@ async function installCoworkItemUnlocked(
   let recordFailed = !(await recordItemDates(dir, dates, [
     [target.id, createdAt],
   ]));
-  const preAdds: ScopeItemIdPreAdd[] = [];
   // An object, so the read after the install is not narrowed away.
   const install = { landed: false };
   try {
-    // Even with the old file gone: the new ID is reserved before anything
-    // lands, and a refusal (a full selection) fails the rename here.
-    if (renamedFrom !== undefined)
-      await replaceSharedContainerScopeItemId(
-        projectId,
-        kind,
-        renamedFrom,
-        target.id,
-        {
-          keepPrevious: true,
-          preAdd: true,
-          onPreAdded: (preAdd) => preAdds.push(preAdd),
-        },
-      );
     await installItemFile(target.absolutePath, data, 'default', (installed) => {
       install.landed = true;
       onLanded?.(installed);
     });
   } catch (error) {
-    // Once the file landed (only its flush failed) the new ID stays, and
-    // joins the old one's selections again: the pre-add may have been
-    // skipped (no old file) or overwritten since. It only adds.
-    if (install.landed && renamedFrom !== undefined)
-      await replaceSharedContainerScopeItemId(
-        projectId,
-        kind,
-        renamedFrom,
-        target.id,
-        { keepPrevious: true },
-      ).catch((rejoinError: unknown) =>
-        logMainProcessWarn(
-          '[workspace-items] could not keep a landed rename excluded',
-          rejoinError,
-        ),
-      );
-    if (!install.landed && renamedFrom !== undefined) {
-      await undoSharedContainerScopePreAdd(
-        projectId,
-        kind,
-        target.id,
-        preAdds,
-      ).catch((undoError: unknown) =>
-        logMainProcessWarn(
-          '[workspace-items] could not undo a failed rename in sharing selections',
-          undoError,
-        ),
-      );
+    if (!install.landed && renamedFrom !== undefined)
       await recordItemDates(dir, dates, [[target.id, undefined]]);
-    }
     throw error;
   }
   if (renamedFrom !== undefined && existingAbsolutePath !== undefined) {
     await rm(existingAbsolutePath, { force: true });
-    await replaceSharedContainerScopeItemId(
-      projectId,
-      kind,
-      renamedFrom,
-      target.id,
-    );
     if (!(await recordItemDates(dir, dates, [[renamedFrom, undefined]])))
       recordFailed = true;
   }
@@ -502,7 +454,7 @@ async function createUniqueAttachment(
   dir: string,
   baseName: string,
   extension: string,
-  create: (absolutePath: string) => Promise<void>,
+  create: (absolutePath: string) => Promise<boolean | void>,
 ): Promise<{ absolutePath: string; filename: string }> {
   const normalizedBase =
     normalizeCloudAttachmentFilenameStem(baseName) || 'item';
@@ -521,8 +473,7 @@ async function createUniqueAttachment(
       // Free as far as the listing shows; the exclusive create decides.
     }
     try {
-      await create(candidate.absolutePath);
-      return candidate;
+      if ((await create(candidate.absolutePath)) !== false) return candidate;
     } catch (error) {
       if (errnoCode(error) !== 'EEXIST') throw error;
     }
@@ -534,6 +485,186 @@ export interface CopiedAttachmentFile {
   absolutePath: string;
   sizeBytes: number;
   createdAt: string;
+}
+
+function isSameOpenAttachment(current: Stats | null, opened: Stats): boolean {
+  return Boolean(
+    current?.isFile() &&
+    opened.ino !== 0 &&
+    current.ino === opened.ino &&
+    current.dev === opened.dev,
+  );
+}
+
+async function writeOwnedAttachment(
+  absolutePath: string,
+  read: () => Uint8Array | AsyncIterable<Uint8Array>,
+): Promise<Pick<CopiedAttachmentFile, 'createdAt' | 'sizeBytes'>> {
+  const handle = await open(absolutePath, 'wx', 0o600);
+  let owned: Stats | undefined;
+  try {
+    try {
+      owned = await handle.stat();
+      const bytes = read();
+      if (bytes instanceof Uint8Array) await handle.writeFile(bytes);
+      else for await (const chunk of bytes) await handle.writeFile(chunk);
+      const result = await handle.stat();
+      if (!result.isFile()) throw new Error('Attachment is not a regular file');
+      return {
+        sizeBytes: result.size,
+        createdAt: result.birthtime.toISOString(),
+      };
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    try {
+      const current = await statAttachmentPath(absolutePath);
+      if (owned && isSameOpenAttachment(current, owned))
+        await unlink(absolutePath);
+      else if (current)
+        logMainProcessWarn(
+          'Could not verify ownership of a failed attachment copy',
+        );
+    } catch (cleanupError) {
+      logMainProcessWarn(
+        'Could not clean up a failed attachment copy',
+        cleanupError,
+      );
+    }
+    throw error;
+  }
+}
+
+export async function writeStagedOrPromotedAttachment(
+  dir: string,
+  filename: string,
+  read: () => Uint8Array | AsyncIterable<Uint8Array>,
+  issuedNames?: Set<string>,
+): Promise<CopiedAttachmentFile> {
+  const extension = extname(filename);
+  const stem = filename.slice(0, filename.length - extension.length);
+  let info: Pick<CopiedAttachmentFile, 'createdAt' | 'sizeBytes'> | undefined;
+  const target = await createUniqueAttachment(
+    dir,
+    stem,
+    extension,
+    async (absolutePath) => {
+      const name = basename(absolutePath);
+      if (!isSafeAttachmentLeaf(name))
+        throw new Error('Invalid attachment filename');
+      const key = name.normalize('NFD').toLowerCase();
+      if (issuedNames?.has(key)) {
+        return false;
+      }
+      issuedNames?.add(key);
+      info = await writeOwnedAttachment(absolutePath, read);
+      return true;
+    },
+  );
+  if (!info) throw new Error('Attachment copy did not return metadata');
+  return { ...target, ...info };
+}
+
+async function checkedCoworkAttachmentDirectory(
+  projectId: string,
+  create: boolean,
+): Promise<string | null> {
+  const workspaceId = resolveCoworkWorkspaceId(projectId);
+  const home = getProjectHomeDir(projectId);
+  const directory = getCoworkManagedSubdir(home, 'attachments');
+  const base =
+    getCoworkRootDecision(workspaceId) === null ? getDataDir() : home;
+  return checkedAttachmentDirectory(base, directory, create);
+}
+
+export async function withRegularAttachmentSource<Result>(
+  path: string,
+  copy: (read: () => AsyncIterable<Uint8Array>) => Promise<Result>,
+  noFollow = false,
+): Promise<Result> {
+  if (!(await stat(path)).isFile())
+    throw new Error('Attachment is not a regular file');
+  const handle = await open(
+    path,
+    fsConstants.O_RDONLY |
+      fsConstants.O_NONBLOCK |
+      (noFollow ? (fsConstants.O_NOFOLLOW ?? 0) : 0),
+  );
+  try {
+    if (!(await handle.stat()).isFile())
+      throw new Error('Attachment is not a regular file');
+    return await copy(() =>
+      handle.createReadStream({ autoClose: false, start: 0 }),
+    );
+  } finally {
+    await handle.close().catch((error: unknown) => {
+      logMainProcessWarn('Could not close an attachment source', error);
+    });
+  }
+}
+
+export async function promoteStagedCoworkAttachment(
+  projectId: string,
+  source: string,
+): Promise<CopiedAttachmentFile> {
+  return withCoworkWrite(projectId, async () => {
+    const dir = await checkedCoworkAttachmentDirectory(projectId, true);
+    if (!dir) throw new Error('Project attachment directory is unavailable');
+    return withRegularAttachmentSource(
+      source,
+      (read) => writeStagedOrPromotedAttachment(dir, basename(source), read),
+      true,
+    );
+  });
+}
+
+export async function rollbackPromotedCoworkAttachments(
+  projectId: string,
+  receipts: readonly PromotedAttachmentReceipt[],
+  reconcileOnly = false,
+): Promise<RollbackPromotedAttachmentsResponse> {
+  return withCoworkWrite(projectId, async () => {
+    const dir = await checkedCoworkAttachmentDirectory(projectId, false);
+    const removed: string[] = [];
+    const kept: string[] = [];
+    const verified: string[] = [];
+    for (const { filename, sizeBytes, createdAt } of receipts) {
+      try {
+        const target = dir === null ? null : join(dir, filename);
+        const info = target === null ? null : await statAttachmentPath(target);
+        const matches =
+          info?.isFile() &&
+          info.size === sizeBytes &&
+          info.birthtimeMs > 0 &&
+          info.birthtime.toISOString() === createdAt;
+        if (reconcileOnly) {
+          if (matches && target !== null) {
+            await access(target, fsConstants.R_OK);
+            verified.push(filename);
+          }
+          kept.push(filename);
+          continue;
+        }
+        if (info && !matches) {
+          kept.push(filename);
+          continue;
+        }
+        if (info && target !== null) {
+          try {
+            await unlink(target);
+          } catch (error) {
+            if (errnoCode(error) !== 'ENOENT') throw error;
+          }
+        }
+        removed.push(filename);
+      } catch (error) {
+        logMainProcessWarn('Could not roll back a project attachment', error);
+        kept.push(filename);
+      }
+    }
+    return reconcileOnly ? { removed, kept, verified } : { removed, kept };
+  });
 }
 
 async function copyAttachmentFileToDirUnchecked(
@@ -677,8 +808,6 @@ async function saveNoteUnchecked(
         );
 
   const createdAt = await installCoworkItem(
-    projectId,
-    'note',
     dir,
     target,
     content,
@@ -687,11 +816,6 @@ async function saveNoteUnchecked(
     options?.onLanded,
   );
   const info = await stat(target.absolutePath);
-  void import('../shared-containers/publish/scheduler')
-    .then(({ getSharedContainerPublishScheduler }) =>
-      getSharedContainerPublishScheduler().scheduleWorkspace(projectId),
-    )
-    .catch(() => undefined);
   return {
     id: target.id,
     title: title.trim() || inferTitleFromMarkdown(target.id, content),
@@ -782,8 +906,6 @@ async function savePromptUnchecked(
 
   const raw = `---\ntitle: ${JSON.stringify(title.trim() || target.id)}\ntags: []\n---\n${content}`;
   const createdAt = await installCoworkItem(
-    projectId,
-    'prompt',
     dir,
     target,
     raw,
@@ -792,11 +914,6 @@ async function savePromptUnchecked(
     options?.onLanded,
   );
   const info = await stat(target.absolutePath);
-  void import('../shared-containers/publish/scheduler')
-    .then(({ getSharedContainerPublishScheduler }) =>
-      getSharedContainerPublishScheduler().scheduleWorkspace(projectId),
-    )
-    .catch(() => undefined);
   return {
     id: target.id,
     title: title.trim() || target.id,
@@ -816,7 +933,7 @@ export async function listAttachments(
       .sort((a, b) =>
         a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }),
       );
-    return Promise.all(
+    return await Promise.all(
       files.map(async (entry) => {
         const filePath = join(dir, entry.name);
         const info = await stat(filePath);

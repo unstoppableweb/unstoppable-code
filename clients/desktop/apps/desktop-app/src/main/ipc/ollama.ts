@@ -17,18 +17,15 @@ import {
   type OllamaInstallProgress,
   type OllamaPullProgress,
   type OllamaState,
-  type PreferencesData,
-  type TaskModelChoices,
 } from '@canopy/desktop-shared/types';
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { isUuid } from '@canopy/protocol/uuid';
 import {
-  destroySessionsByModel,
+  agentSessionRuntime,
   destroySessionsByProvider,
-} from '../agents/session-manager';
+} from '@canopy/core-runtime/node/agent/session';
 import { isRecord } from '../lib/type-guards';
-import { getOllamaService } from '../ollama';
-import { readPreferencesFile } from './preferences';
+import { getOllamaService, OllamaModelInUseError } from '../ollama';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
   invalidateRendererRuntimePreferencesCache,
   setOllamaDiscoveryProbe,
@@ -59,14 +56,6 @@ function broadcast(
   }
 }
 
-/** Where Settings, Models shows each choice that can name an Ollama model. */
-const OLLAMA_TASK_MODEL_USAGE_LABELS = [
-  ['smallTasks', 'Settings → Models → Small tasks model'],
-  ['gitWriting', 'Settings → Models → Git writing'],
-  ['memory', 'Settings → Models → Memory'],
-  ['orchestrator', `Settings → Models → ${ORCHESTRATOR_LABEL}`],
-] as const satisfies ReadonlyArray<readonly [keyof TaskModelChoices, string]>;
-
 function extractModelName(req: unknown): string {
   if (typeof req === 'string') {
     return req;
@@ -77,24 +66,6 @@ function extractModelName(req: unknown): string {
   }
 
   throw new Error('Model name is required');
-}
-
-function getConfiguredPreferenceUsages(
-  preferences: PreferencesData,
-  rawModelName: string,
-): string[] {
-  const modelId = toOllamaModelId(rawModelName);
-  // The default's Ollama model is kept for when new chats start on Ollama,
-  // so it counts whichever provider is the default now.
-  const defaultUsages =
-    preferences.defaultWorktreeModelByProvider.ollama?.model === modelId
-      ? ['Settings → Models → Default model']
-      : [];
-  const taskUsages = OLLAMA_TASK_MODEL_USAGE_LABELS.flatMap(
-    ([choice, label]) =>
-      preferences.taskModels[choice] === modelId ? [label] : [],
-  );
-  return [...defaultUsages, ...taskUsages];
 }
 
 function broadcastOllamaStatus(
@@ -181,12 +152,12 @@ export function registerModelRegistryHandlers(
   setOllamaDiscoveryProbe(
     () => getOllamaService().peekInstalledModels() !== undefined,
   );
-  if (getWindow) {
-    setModelRegistryBroadcastHandler((snapshot: ModelRegistrySnapshot) => {
+  setModelRegistryBroadcastHandler((snapshot: ModelRegistrySnapshot) => {
+    if (getWindow) {
       invalidateRendererRuntimePreferencesCache();
       broadcastModelRegistryUpdated(getWindow, snapshot);
-    });
-  }
+    }
+  });
 
   ipcMain.on(IPC_CHANNELS.modelRegistryGet, (event) => {
     event.returnValue = getSynchronousModelRegistrySnapshot();
@@ -244,19 +215,35 @@ export function registerModelRegistryHandlers(
   );
 }
 
-/** The Settings Ollama install, shared with App Advisor (CAN-6008). */
-export async function installOllamaForWindow(
+/**
+ * The Settings Ollama install, shared with App Advisor (CAN-6008). The daemon
+ * installs; a moved executable reaches main as `providerModelsChanged`.
+ */
+export function installOllamaForWindow(
   getWindow: () => BrowserWindow | null,
 ): Promise<OllamaState> {
-  const ollamaService = getOllamaService();
-  const before = await ollamaService.getState();
-  const state = await ollamaService.install((progress) =>
+  return getOllamaService().install((progress) =>
     broadcastOllamaInstallProgress(getWindow, progress),
   );
-  if (state.installation.path !== before.installation.path) {
-    await destroySessionsByProvider('ollama');
-  }
-  return state;
+}
+
+/**
+ * Ends the Ollama sessions the daemon's `providerModelsChanged` names
+ * (CAN-9905): those on the model it is about to delete, or every Ollama
+ * session after an install moved the executable.
+ */
+function endOllamaSessions(removedModel: string | undefined): void {
+  const ended =
+    removedModel === undefined
+      ? destroySessionsByProvider('ollama')
+      : agentSessionRuntime().destroySessionsByModel(
+          toOllamaModelId(removedModel),
+        );
+  void ended.catch((error: unknown) => {
+    logMainProcessWarn('Ending Ollama sessions failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  });
 }
 
 export function registerOllamaHandlers(
@@ -273,6 +260,7 @@ export function registerOllamaHandlers(
     modelRegistryUpdated: (): void => {
       void broadcastSharedModelRegistryUpdated();
     },
+    providerModelsChanged: endOllamaSessions,
   });
 
   registerIpcHandler(IPC_CHANNELS.ollamaGetState, () =>
@@ -292,26 +280,19 @@ export function registerOllamaHandlers(
 
   registerIpcHandler(
     IPC_CHANNELS.ollamaDeleteModel,
-    async (_event: IpcMainInvokeEvent, req: unknown) => {
-      const model = extractModelName(req);
-      const preferences = await readPreferencesFile();
-      const blockedByPreferences = getConfiguredPreferenceUsages(
-        preferences,
-        model,
-      );
-      if (blockedByPreferences.length > 0) {
-        return {
-          ok: false,
-          blockedByPreferences,
-        } satisfies OllamaDeleteResult;
+    async (
+      _event: IpcMainInvokeEvent,
+      req: unknown,
+    ): Promise<OllamaDeleteResult> => {
+      // The daemon checks the saved settings and asks main to end the
+      // model's sessions before it deletes it (CAN-9905).
+      try {
+        const state = await ollamaService.deleteModel(extractModelName(req));
+        return { ok: true, state };
+      } catch (error) {
+        if (!(error instanceof OllamaModelInUseError)) throw error;
+        return { ok: false, blockedByPreferences: error.blockedByPreferences };
       }
-
-      await destroySessionsByModel(toOllamaModelId(model));
-      const state = await ollamaService.deleteModel(model);
-      return {
-        ok: true,
-        state,
-      } satisfies OllamaDeleteResult;
     },
   );
 
@@ -331,6 +312,8 @@ export function registerOllamaHandlers(
         isRecord(req) && typeof req.port === 'number' ? req.port : undefined;
       return ollamaService.testConnection(port, {
         background: isRecord(req) && req.background === true,
+        includeInstalledModels:
+          isRecord(req) && req.includeInstalledModels === true,
       });
     },
   );

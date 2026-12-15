@@ -153,7 +153,7 @@ function isSafePluginIdentity(value: string): boolean {
   return /^[^@\s/\\]{1,200}@[^@\s\\]{1,200}$/.test(value);
 }
 
-function isPathInside(root: string, target: string): boolean {
+export function isPathInside(root: string, target: string): boolean {
   const relative = path.relative(root, target);
   return (
     relative !== '' &&
@@ -237,7 +237,7 @@ export function isSameClaudePath(left: string, right: string): boolean {
   return canonical(left) === canonical(right);
 }
 
-function sameStat(left: BigIntStats, right: BigIntStats): boolean {
+export function sameStat(left: BigIntStats, right: BigIntStats): boolean {
   return (
     left.dev === right.dev &&
     left.ino === right.ino &&

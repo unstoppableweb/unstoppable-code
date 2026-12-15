@@ -149,6 +149,21 @@ export interface GitBranchListSources<DefaultBranch> {
 }
 
 /**
+ * `Promise.all`, except a failure is reported only once every read has
+ * settled, so no Git command a caller launched outlives its answer
+ * (CAN-9912). The first failure in input order wins.
+ */
+export async function allGitReadsSettled<T extends readonly unknown[] | []>(
+  reads: T,
+): Promise<{ -readonly [P in keyof T]: Awaited<T[P]> }> {
+  const settled = await Promise.allSettled(reads);
+  for (const read of settled) if (read.status === 'rejected') throw read.reason;
+  return settled.map(
+    (read) => (read as PromiseFulfilledResult<unknown>).value,
+  ) as unknown as { -readonly [P in keyof T]: Awaited<T[P]> };
+}
+
+/**
  * Lists a checkout's branches. The three reads run concurrently; a failed
  * worktree listing reports no occupied branches, and only a failed ref read
  * fails the listing.
@@ -158,7 +173,7 @@ export async function listGitBranches<DefaultBranch>(
   defaultBranchName: (value: DefaultBranch) => string | null,
   useFullRefNames = false,
 ): Promise<{ branches: WorkerGitBranch[]; defaultBranch: DefaultBranch }> {
-  const [refs, occupied, defaultBranch] = await Promise.all([
+  const [refs, occupied, defaultBranch] = await allGitReadsSettled([
     sources.readBranchRefs(),
     sources.readWorktreeList().then(
       ({ output, checkoutPath }) =>

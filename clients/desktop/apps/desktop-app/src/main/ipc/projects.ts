@@ -5,8 +5,9 @@ import {
 } from '../lib/w5-fallback-read';
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
+import { resolveWorktreeEffectiveOnDaemon } from '../canopy-runtime/daemon-worktree-effective-route';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { projectedSourceCompositionCommands } from '../canopy-runtime/source-composition-dispatch';
 import {
@@ -28,11 +29,11 @@ import {
 } from '@canopy/desktop-shared/lib/workspace-visibility';
 import { applySourceChanges } from '../lib/workspace-source-changes';
 import { validateId, validateOptionalRepoId } from '../lib/validation';
+import { validateOptionalRevision } from '../lib/revision-validation';
 import { sendToWindow } from '../lib/window-send';
 import { reconcileGitPendingWorktrees } from '../lib/worktree-boot-recovery';
 import {
   admitSidebarItems,
-  readAllSidebarItems,
   resolveWorktreeEffectiveFor,
   validatePreservedWorkspaceId,
 } from '../lib/sidebar-items';
@@ -64,16 +65,17 @@ import {
   rememberWorktreeRows,
 } from '../lib/worktree-registry-reconciliation';
 import {
-  startPolling,
+  startReferenceRepoStatusEvents,
   syncTrackedWorkspaces,
-} from '../lib/workspace-reference-repo-poller';
+} from '../lib/workspace-reference-repo';
 import { recordWorkspaceCrudTelemetry } from '../lib/desktop-telemetry';
 import {
-  startCodeGraphBaseManager,
+  startCodeGraphBaseMaintenance,
   syncCodeGraphBaseRepositories,
-} from '../lib/code-graph-base-manager';
+} from '../code-graph/base-maintenance-runs';
 import { backfillMissingWorktreeChatBadges } from '../lib/chat-badge-sync';
 import { registerIpcHandler } from './register';
+import { readSidebarItemsForIpc } from './workspace-reads';
 import {
   projectedWorkspaceMetadataCommands,
   type ProjectedWorkspaceMetadataCommands,
@@ -488,9 +490,9 @@ export function registerProjectHandlers(
     needsReload.add(event.sender);
     deliveredSidebarItems.delete(event.sender);
   };
-  startPolling(getWindow, dispatcher);
+  startReferenceRepoStatusEvents(getWindow);
   recordRealisticStartupPerformanceEvent('startup:github-poller:started');
-  startCodeGraphBaseManager();
+  startCodeGraphBaseMaintenance();
   let didReconcileGitPendingWorktrees = false;
   let didScheduleChatBadgeBackfill = false;
   let startupRecoveryWork: Promise<void> = Promise.resolve();
@@ -701,11 +703,8 @@ export function registerProjectHandlers(
           worktreeIds.push(id);
         }
       }
-      return resolveWorktreeEffectiveFor(
-        projectId,
-        'worktree.effective',
-        worktreeIds,
-      );
+      // CAN-9912: the daemon's read; main only writes the bindings it needs.
+      return resolveWorktreeEffectiveOnDaemon(projectId, worktreeIds);
     },
   );
 
@@ -728,7 +727,8 @@ export function registerProjectHandlers(
     IPC_CHANNELS.workspaceUpdateMetadata,
     async (event, request: UpdateWorkspaceMetadataRequest): Promise<void> => {
       validateId(request.workspaceId, 'workspaceId');
-      await metadataCommands(event).updateMetadata({
+      validateOptionalRevision(request.expectedRevision, 'expectedRevision');
+      await metadataCommands(event).saveMetadata({
         workspaceId: request.workspaceId,
         patch: {
           name: request.name,
@@ -737,6 +737,7 @@ export function registerProjectHandlers(
           itemSortMode: request.itemSortMode,
         },
         source: 'desktop_canopy_client',
+        expectedRevision: request.expectedRevision,
       });
     },
   );
@@ -746,8 +747,15 @@ export function registerProjectHandlers(
     async (event, request: ReorderWorkspacesRequest): Promise<void> => {
       validateId(request.activeWorkspaceId, 'activeWorkspaceId');
       validateId(request.overWorkspaceId, 'overWorkspaceId');
-      const [{ items }, preferences] = await settleAll([
-        readAllSidebarItems(),
+      validateOptionalRevision(request.expectedRevision, 'expectedRevision');
+      // Authenticated once before any await so a mid-request navigation does
+      // not detach `event.senderFrame` before `saveOrder`.
+      const caller = resolveCaller(event);
+      const [items, preferences] = await settleAll([
+        readSidebarItemsForIpc('ipc-projects', {
+          dispatcher,
+          caller,
+        }),
         readPreferencesFile(),
       ]);
       const hiddenWorkspaceIds = new Set(
@@ -760,10 +768,14 @@ export function registerProjectHandlers(
           return hasVisibleWorkspaceContent(item);
         })
         .map((item) => item.id);
-      await metadataCommands(event).reorder({
+      await projectedWorkspaceMetadataCommands({
+        dispatcher,
+        caller,
+      }).saveOrder({
         visibleWorkspaceIds,
         activeWorkspaceId: request.activeWorkspaceId,
         overWorkspaceId: request.overWorkspaceId,
+        expectedRevision: request.expectedRevision,
       });
     },
   );
@@ -822,62 +834,72 @@ export function registerProjectHandlers(
       // Resolved before any write, so an untrusted sender changes nothing.
       const commands = metadataCommands(event);
       const worktreeCommands = guardedCommands(event);
-      return serializeChatProjectOperation(async () => {
-        refuseUntilReloaded(event);
-        const previousItems = event?.sender
-          ? deliveredSidebarItems.get(event.sender)
-          : undefined;
-        const result = await saveSidebarItems({
-          source: 'projects_save',
-          items,
-          options,
-          previousItems,
-          updateWorkspaceMetadata: (update) => commands.updateMetadata(update),
-          updateWorktree: (update) => worktreeCommands.updateWorktree(update),
-        });
-        const preservedWorkspaceIds = getFailedWorkspaceIds(result);
-        // The store ignores the save response and retains its submitted view.
-        // Keep that view as the next edit baseline, not the newer disk
-        // projection, except for workspaces this save preserved: their edits
-        // were not applied, so they keep the baseline they were edited from.
-        if (event?.sender) {
-          // Every delivered row per id, so a duplicate-id row stays delivered
-          // as often as it was and stays preserved on the next save.
-          const previousById = new Map<string, SidebarItem[]>();
-          for (const item of previousItems ?? [])
-            previousById.set(item.id, [
-              ...(previousById.get(item.id) ?? []),
-              item,
-            ]);
-          const restored = new Set<string>();
-          deliveredSidebarItems.set(
-            event.sender,
-            items.flatMap((item) => {
-              if (!preservedWorkspaceIds.has(item.id)) return [item];
-              if (restored.has(item.id)) return [];
-              restored.add(item.id);
-              return previousById.get(item.id) ?? [];
-            }),
+      return serializeChatProjectOperation(
+        async () => {
+          refuseUntilReloaded(event);
+          const previousItems = event?.sender
+            ? deliveredSidebarItems.get(event.sender)
+            : undefined;
+          const result = await saveSidebarItems({
+            source: 'projects_save',
+            items,
+            options,
+            previousItems,
+            // Only the daemon decides these (CAN-9912 C1), for this
+            // window or Remote Control bridge alike (Ruling 19:32).
+            updateWorkspaceMetadata: (update) =>
+              commands.saveMetadata({ ...update, source: 'projects_save' }),
+            saveWorkspaceOrder: (order) => commands.saveWorkspaceOrder(order),
+            updateWorktree: (update) => worktreeCommands.updateWorktree(update),
+          });
+          const preservedWorkspaceIds = getFailedWorkspaceIds(result);
+          // The store ignores the save response and retains its submitted view.
+          // Keep that view as the next edit baseline, not the newer disk
+          // projection, except for workspaces this save preserved: their edits
+          // were not applied, so they keep the baseline they were edited from.
+          if (event?.sender) {
+            // Every delivered row per id, so a duplicate-id row stays delivered
+            // as often as it was and stays preserved on the next save.
+            const previousById = new Map<string, SidebarItem[]>();
+            for (const item of previousItems ?? [])
+              previousById.set(item.id, [
+                ...(previousById.get(item.id) ?? []),
+                item,
+              ]);
+            const restored = new Set<string>();
+            deliveredSidebarItems.set(
+              event.sender,
+              items.flatMap((item) => {
+                if (!preservedWorkspaceIds.has(item.id)) return [item];
+                if (restored.has(item.id)) return [];
+                restored.add(item.id);
+                return previousById.get(item.id) ?? [];
+              }),
+            );
+          }
+          syncTrackedWorkspaces(result.items, preservedWorkspaceIds);
+          syncCodeGraphBaseRepositories(result.items, preservedWorkspaceIds);
+          publishWorktreeLifecycleChange('projects-saved');
+          for (const item of result.items)
+            if (item.type !== 'cowork')
+              rememberWorktreeRows(item.id, item.worktrees);
+          syncWorktreesFileWatchers(
+            result.items,
+            getWindow,
+            preservedWorkspaceIds,
+            reconcileExternalSnapshot,
           );
-        }
-        syncTrackedWorkspaces(result.items, preservedWorkspaceIds);
-        syncCodeGraphBaseRepositories(result.items, preservedWorkspaceIds);
-        publishWorktreeLifecycleChange('projects-saved');
-        for (const item of result.items)
-          if (item.type !== 'cowork')
-            rememberWorktreeRows(item.id, item.worktrees);
-        syncWorktreesFileWatchers(
-          result.items,
-          getWindow,
-          preservedWorkspaceIds,
-          reconcileExternalSnapshot,
-        );
-        recordWorkspaceCrudTelemetry({
-          action: 'save',
-          source: 'projects_save',
-        });
-        return result;
-      });
+          recordWorkspaceCrudTelemetry({
+            action: 'save',
+            source: 'projects_save',
+          });
+          return result;
+        },
+        // projectsStore.saveProjects applies sidebar edits optimistically and
+        // only logs rejections without retrying or reverting, so projects:save
+        // must wait for its turn rather than dropping edits on a busy timeout.
+        { deadlineMs: Number.POSITIVE_INFINITY },
+      );
     },
   );
 
@@ -886,11 +908,15 @@ export function registerProjectHandlers(
     async (event, request: SaveDefaultPluginsRequest) => {
       validateId(request.projectId, 'project id');
       const commands = guardedCommands(event);
+      const metadata = metadataCommands(event);
       // Ordered with the other project operations, as before; only this
       // project's manifest is written.
       return serializeChatProjectOperation(() =>
-        saveDefaultPluginsAndVisibility(request, 'project_settings', (update) =>
-          commands.updatePlugins(update),
+        saveDefaultPluginsAndVisibility(
+          request,
+          'project_settings',
+          (update) => commands.updatePlugins(update),
+          (update) => metadata.saveMetadata(update),
         ),
       );
     },

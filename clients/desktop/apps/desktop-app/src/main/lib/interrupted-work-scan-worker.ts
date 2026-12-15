@@ -2,7 +2,7 @@ import { readdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createReadStream, type Dirent } from 'node:fs';
 import { createInterface } from 'node:readline';
-import type { ParentPort } from 'electron';
+import { connectExecutionHostChannel } from '@canopy/core-platform/execution-host/channel';
 import type { InterruptedWorkScanStartMessage } from './interrupted-work-scan-message';
 import {
   installWorktreeRowSource,
@@ -308,10 +308,10 @@ export function installScanWorktreeRowSource(
       join(workspacesRoot, workspaceId, 'worktrees.json'),
   });
 }
-const parentPort: ParentPort | undefined = process.parentPort;
-parentPort?.once('message', (event: { data: unknown }) => {
+const workerChannel = connectExecutionHostChannel();
+workerChannel?.once('message', (event: { data: unknown }) => {
   if (!isInterruptedWorkScanStartMessage(event.data)) {
-    parentPort.postMessage({
+    workerChannel.postMessage({
       error:
         'Invalid interrupted work scan message: expected roots to be a string array and executionsDir and workflowAssistantChatsDir to be strings',
     });
@@ -326,7 +326,7 @@ parentPort?.once('message', (event: { data: unknown }) => {
     event.data.executionsDir,
     event.data.workflowAssistantChatsDir,
   ).then(
-    (result) => parentPort.postMessage({ result }),
-    (error: unknown) => parentPort.postMessage({ error: String(error) }),
+    (result) => workerChannel.postMessage({ result }),
+    (error: unknown) => workerChannel.postMessage({ error: String(error) }),
   );
 });

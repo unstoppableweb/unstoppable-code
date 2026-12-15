@@ -1,7 +1,6 @@
 import {
   hasActiveCodeGraphWriteTransaction,
   requireRow,
-  requireString,
   type CodeGraphDatabase,
 } from './database';
 
@@ -82,13 +81,6 @@ export class ResolutionPriorFacts {
       .run(fileId);
   }
 
-  public listPreservedFileIds(): string[] {
-    return this.db
-      .prepare('SELECT file_id FROM temp.w3_prior_sources ORDER BY file_id')
-      .all()
-      .map((row): string => requireString(requireRow(row), 'file_id'));
-  }
-
   public read(fileId: string): PriorResolutionSourceFacts {
     const row = this.db
       .prepare('SELECT * FROM temp.w3_prior_files WHERE id = ?')
@@ -115,40 +107,6 @@ export class ResolutionPriorFacts {
         .all(fileId)
         .map(requireRow),
     };
-  }
-
-  /** Deleted destinations seed consumers independently of source deletion. */
-  public listDeletedSymbolIds(): string[] {
-    return this.db
-      .prepare(
-        `SELECT old.id FROM temp.w3_prior_symbols old
-      LEFT JOIN main.symbols current ON current.id = old.id
-      WHERE current.id IS NULL ORDER BY old.id`,
-      )
-      .all()
-      .map((row): string => requireString(requireRow(row), 'id'));
-  }
-
-  /**
-   * Must be used for reverse lookup until dependency replacement commits.
-   * UNION restores old records even when another build stage replaced them.
-   * Repository IDs here are opaque storage IDs, never public repo names.
-   */
-  public reverseDependencies(
-    repositoryId: string,
-    kind: string,
-    key: string,
-  ): Record<string, unknown>[] {
-    return this.db
-      .prepare(
-        `SELECT * FROM main.resolution_dependencies
-      WHERE repository_id = ? AND dependency_kind = ? AND dependency_key = ?
-      UNION SELECT * FROM temp.w3_prior_dependencies
-      WHERE repository_id = ? AND dependency_kind = ? AND dependency_key = ?
-      ORDER BY resolver, source_file_id, source_edge_id`,
-      )
-      .all(repositoryId, kind, key, repositoryId, kind, key)
-      .map(requireRow);
   }
 
   /** Bounded DISTINCT file owners; multiple edges/resolvers never consume file cap. */

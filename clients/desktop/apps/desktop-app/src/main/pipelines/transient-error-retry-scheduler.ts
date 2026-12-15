@@ -29,6 +29,7 @@ import {
   type OperationRecord,
 } from '@canopy/protocol/canopy-core';
 import { peekDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import { pipelineExecutionOwnerOf } from './pipeline-operation-owner';
 import type {
   ResumePipelineExecutionFromMainRequest,
@@ -256,10 +257,10 @@ async function dropAcceptedRun(
   });
 }
 
-function withRetryDisplay(
+function withRetryDisplay<T extends { id: string; transient_retry?: unknown }>(
   s: RetryState,
-  state: ExecutionState,
-): ExecutionState {
+  state: T,
+): T {
   const display = s.entries.get(state.id)?.display;
   return state.transient_retry === display
     ? state
@@ -978,11 +979,20 @@ async function rearm(s: RetryState): Promise<void> {
     const epoch = scannedEpochs.get(state.id) ?? 0;
     const reasons = transientReasonsOf(state).map((reason) => reason.id);
     s.restoring.set(state.id, reasons);
+    // One execution's failed read, such as a daemon refusal (CAN-9238), skips
+    // that execution only: the scan re-arms the rest.
     await inLane(s, state.id, () =>
       rearmExecution(s, dependencies, state, live, epoch),
-    ).finally(() => {
-      if (s.restoring.get(state.id) === reasons) s.restoring.delete(state.id);
-    });
+    )
+      .catch((error: unknown) =>
+        logMainProcessWarn(
+          `[pipeline-transient-retry] could not re-arm execution ${state.id}`,
+          error,
+        ),
+      )
+      .finally(() => {
+        if (s.restoring.get(state.id) === reasons) s.restoring.delete(state.id);
+      });
   }
 }
 
@@ -1149,7 +1159,9 @@ export class PipelineTransientRetries {
     noteEvent(this.s, event, getWindow);
   }
 
-  withDisplay(state: ExecutionState): ExecutionState {
+  withDisplay<T extends { id: string; transient_retry?: unknown }>(
+    state: T,
+  ): T {
     return withRetryDisplay(this.s, state);
   }
 
@@ -1173,9 +1185,9 @@ function liveScheduler(): PipelineTransientRetries | null {
   return peekDesktopCanopyRuntime()?.pipelineTransientRetries ?? null;
 }
 
-export function withPipelineTransientRetryState(
-  state: ExecutionState,
-): ExecutionState {
+export function withPipelineTransientRetryState<
+  T extends { id: string; transient_retry?: unknown },
+>(state: T): T {
   return liveScheduler()?.withDisplay(state) ?? state;
 }
 

@@ -926,7 +926,7 @@ export function CopyDetailsButtonSheet(): JSX.Element {
       hint="The raw reason is copied and never shown"
     >
       <SpecimenGrid min={360}>
-        <SpecimenCell label="In a failure notice: Copy details, then Copied">
+        <SpecimenCell label="Copy details changes to Copied">
           <div className="w-full">
             <Notice
               errorSource="preview-copy-details-button-sheet"

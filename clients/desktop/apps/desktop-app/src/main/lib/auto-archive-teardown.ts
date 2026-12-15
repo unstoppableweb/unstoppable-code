@@ -91,9 +91,9 @@ export async function runAutoArchiveTeardown(
 }
 
 /**
- * Core-runtime's teardown port (CAN-4098 L6a) over today's teardown. No
- * caller uses it yet; Auto Delete and the archive with teardown keep their
- * own calls until their leg moves them, and this module stays loaded on use.
+ * Core-runtime's teardown port (CAN-4098 L6a) over today's teardown, which
+ * Auto Delete and the archive with teardown run as the archive's
+ * `teardown-script` step. This module stays loaded on use.
  */
 export const electronTeardownPort: W5TeardownPort = {
   async stopLiveWork({
@@ -111,6 +111,8 @@ export const electronTeardownPort: W5TeardownPort = {
     await stopWorktreeScripts(target);
     await stopHooksForWorktree(target);
   },
+  // `executionId` is carried, not used, until D2 routes these runs through
+  // worker.script.execute (CAN-4737).
   async runTeardown({
     workspaceId,
     worktreeId,

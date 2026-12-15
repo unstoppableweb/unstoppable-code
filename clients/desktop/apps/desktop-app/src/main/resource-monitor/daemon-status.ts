@@ -1,4 +1,4 @@
-import { computePressure } from '@canopy/core-runtime';
+import { computePressure } from '@canopy/core-runtime/execution/process-tree';
 import type {
   CoreExecutionItem,
   CoreExecutionStatus,

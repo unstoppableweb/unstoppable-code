@@ -1,6 +1,7 @@
 import { useRef, type HTMLAttributes, type JSX, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useBackdropDismiss, useModalFocusTrap } from './DialogModal';
+import { OverlayScrollArea } from './OverlayScrollArea';
 import { useOverlayEscape } from './useOverlayEscape';
 import { ComposerNoticeOverlayBoundary } from './composer-notice-slot';
 
@@ -76,18 +77,12 @@ export function Sheet({
     : 'animate-slide-in-right';
   // The panel shadow draws the edge ring; a second edge line doubled it.
   const edgeClass = isLeft ? 'rounded-r-2xl' : 'rounded-l-2xl';
-  // Pad the panel's own outer edge (the one flush with the screen) and its
-  // bottom by the device safe-area insets so drawer content clears a notch or
-  // home indicator (CAN-1206). `env(safe-area-inset-*)` is 0 on non-notch
-  // devices and desktop, so this is a no-op outside mobile. `overscroll-contain`
-  // stops a scroll that reaches the drawer's top/bottom from chaining to the
-  // page behind the backdrop.
-  const safeAreaClass = `overscroll-contain pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] ${
-    isLeft
-      ? 'pl-[env(safe-area-inset-left)]'
-      : 'pr-[env(safe-area-inset-right)]'
-  }`;
-
+  // The viewport below pads the panel's own outer edge (the one flush with the
+  // screen) and its bottom by the device safe-area insets so drawer content
+  // clears a notch or home indicator (CAN-1206). `env(safe-area-inset-*)` is 0
+  // on non-notch devices and desktop, so this is a no-op outside mobile.
+  // `overscroll-contain` stops a scroll that reaches the drawer's top/bottom
+  // from chaining to the page behind the backdrop.
   const overlay = (
     <div
       data-canopy-browser-native-overlay="true"
@@ -101,10 +96,27 @@ export function Sheet({
         aria-modal="true"
         aria-label={ariaLabel}
         data-testid={dataTestId}
-        className={`${panelAnimation} ${widthClassName} ${edgeClass} ${safeAreaClass} flex h-full flex-col overflow-y-auto bg-base shadow-xl outline-none ${className}`}
+        className={`${panelAnimation} ${widthClassName} ${edgeClass} flex h-full flex-col overflow-hidden bg-base shadow-xl outline-none ${className}`}
         onClick={(e) => e.stopPropagation()}
       >
-        {children}
+        {/* The viewport keeps the panel's flex column, and its content
+            wrapper is `contents`, so the children are still its flex items
+            and size as they did. A panel that overflows adds a named tab
+            stop, so its keys scroll it. The thumb stops 16px from each end,
+            clear of the rounded corners. */}
+        <OverlayScrollArea
+          className="flex-1"
+          viewportClassName={
+            isLeft
+              ? 'flex flex-col overscroll-contain pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]'
+              : 'flex flex-col overscroll-contain pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pr-[env(safe-area-inset-right)]'
+          }
+          contentClassName="contents"
+          keyboardScrollLabel={ariaLabel}
+          thumbEndInset={16}
+        >
+          {children}
+        </OverlayScrollArea>
       </div>
     </div>
   );
@@ -215,13 +227,19 @@ export function PaneSheet({
     <div
       {...rest}
       role={role}
-      className={`flex min-w-0 flex-col overflow-auto ${PANE_SHEET_RADIUS_CLASS[padding]} bg-quaternary fg-primary shadow-xl ${
+      className={`flex min-w-0 flex-col overflow-hidden ${PANE_SHEET_RADIUS_CLASS[padding]} bg-quaternary fg-primary shadow-xl ${
         PANE_SHEET_PLACEMENT_CLASS[placement]
-      } ${startClass} ${width === 'search' ? 'w-90' : ''} ${
-        PANE_SHEET_PADDING_CLASS[padding]
-      }`}
+      } ${startClass} ${width === 'search' ? 'w-90' : ''}`}
     >
-      {children}
+      {/* The inset scrolls with the content, and the thumb rides the sheet's
+          edge, clear of its rounded corners. */}
+      <OverlayScrollArea thumbEndInset={12}>
+        <div
+          className={`flex min-w-0 flex-col ${PANE_SHEET_PADDING_CLASS[padding]}`}
+        >
+          {children}
+        </div>
+      </OverlayScrollArea>
     </div>
   );
   const bounded = (

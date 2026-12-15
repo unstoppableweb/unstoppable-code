@@ -4,5 +4,8 @@
 
 export type ProjectMoveParams = {
   projectId: string;
+  /**
+   * Place the project before this ID, or append it when omitted or null.
+   */
   beforeProjectId?: string | null;
 };

@@ -61,7 +61,6 @@ import {
   type WorktreePipelineEntry,
 } from '@/stores/pipelineRunsStore';
 import { useArchivedContainersStore } from '@/stores/archivedContainersStore';
-import { useSharedContainerReplicasStore } from '@/stores/sharedContainerReplicasStore';
 import { useSidebarPageHandoffStore } from '@/stores/sidebarPageHandoffStore';
 import { isCoworkChatTarget } from '@/lib/cowork';
 import { summarizeCommandFailure } from '@canopy/ui-shared';
@@ -102,7 +101,6 @@ import type {
   CoworkSidebarItem,
   DiffStats,
   SidebarItem,
-  WorkspaceContext,
   WorktreeData,
   WorktreeDiffStatsStyle,
 } from '@canopy/desktop-shared/types';
@@ -127,7 +125,6 @@ import {
   DownloadIcon,
   LinkIcon,
   SettingsIcon,
-  ShareIcon,
   SplitIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { getSplitWorkspaceMenuState } from '@/components/worktree/split-workspace-menu';
@@ -165,18 +162,13 @@ import {
 } from '@/components/worktree/worktree-delete-action';
 import { resolveArchiveRetentionDays } from '@canopy/desktop-shared/lib/archive-retention';
 import { useGitHubStore } from '@/stores/githubStore';
-import { InviteTeammateModal } from '@/components/shared/InviteTeammateModal';
-import { SharedContainerSidebarSection } from '@/components/shared-containers/SharedContainerSidebarSection';
-import {
-  sharedWorktreeKey,
-  useSharedContainersStore,
-} from '@/stores/sharedContainersStore';
-import { useSharedContainerEntryPointVisible } from '@/hooks/useSharedContainerEntryPointVisible';
-import { subscribeToSharedContainerInviteRequests } from '@/lib/sharedContainerInviteEvents';
 import { CHAT_UNIT_LABEL_PLURAL } from '@canopy/protocol';
-import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
 import { useCloudConnectGateStore } from '@/stores/cloudConnectGateStore';
 import { openImportSessionModal } from '@/stores/importSessionModalStore';
+import { DesktopLiveShareDialog } from '@/live-share/DesktopLiveShareDialog';
+import { DesktopLiveShareSharedWithYou } from '@/live-share/DesktopLiveShare';
+import { openLiveShareDialog } from '@/live-share/live-share-dialog-store';
+import { useLiveShareOwnerAvailable } from '@/live-share/useLiveShareOwnerAvailable';
 import {
   canMoveToOrganization,
   openMoveToOrganizationModal,
@@ -270,6 +262,7 @@ import {
 } from '../worktree/OrgProjectPlaceholderRow';
 import { useOrgDefaultChatsWorkspace } from './useOrgDefaultChatsWorkspace';
 import {
+  useAppAdvisorDockedPageOpen,
   useMorePageOpen,
   useSelectedCoworkEntryId,
 } from './useSelectedCoworkEntryId';
@@ -282,7 +275,6 @@ import {
 } from './desktopWorktreeRowOverrides';
 import { SidebarContextEmptyState } from './SidebarContextEmptyState';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
-import { useSidebarScopingContext } from './useSidebarScopingContext';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import {
   useWorktreeRowNamings,
@@ -1207,7 +1199,6 @@ export function DesktopSharedSidebarHost({
       }),
     [],
   );
-  const [sharedWithMeExpanded, setSharedWithMeExpanded] = useState(true);
   // Context scoping (CAN-2954): the shared list hides rows owned by another
   // context once the org-projects flag is on, and an organization with no
   // rows explains itself instead of rendering nothing.
@@ -1713,94 +1704,6 @@ export function DesktopSharedSidebarHost({
     onSnapshotRef.current = onSnapshot;
     onRefreshMeasuredRef.current = onRefreshMeasured;
   });
-  // Share/invite: the row action and the App Advisor's request both open the
-  // invite modal for one worktree; an exclusive request for another closes it.
-  const sharedContainerInviteVisible = useSharedContainerEntryPointVisible();
-  const sharedWorktrees = useSharedContainersStore(
-    (state) => state.sharedWorktrees,
-  );
-  const [inviteTarget, setInviteTarget] = useState<{
-    readonly workspaceId: string;
-    readonly worktreeId: string;
-  } | null>(null);
-  const inviteScopingContext = useSidebarScopingContext();
-  const inviteScopingContextKey =
-    inviteScopingContext === undefined
-      ? null
-      : serializeWorkspaceContext(inviteScopingContext);
-  const previousInviteScopingContextRef = useRef(inviteScopingContext);
-  const inviteContextTransitionRef = useRef<WorkspaceContext | undefined>(
-    undefined,
-  );
-  const previousInviteScopingContext = previousInviteScopingContextRef.current;
-  const contextChangedThisRender =
-    previousInviteScopingContext !== undefined &&
-    inviteScopingContext !== undefined &&
-    serializeWorkspaceContext(previousInviteScopingContext) !==
-      inviteScopingContextKey;
-  const previousContextForInvite = contextChangedThisRender
-    ? previousInviteScopingContext
-    : inviteContextTransitionRef.current;
-  useEffect(() => {
-    const previousContext = previousInviteScopingContextRef.current;
-    previousInviteScopingContextRef.current = inviteScopingContext;
-    if (
-      previousContext === undefined ||
-      inviteScopingContext === undefined ||
-      serializeWorkspaceContext(previousContext) === inviteScopingContextKey
-    ) {
-      return;
-    }
-    inviteContextTransitionRef.current = previousContext;
-  }, [inviteScopingContext, inviteScopingContextKey]);
-  useEffect(() => {
-    if (!sharedContainerInviteVisible) return undefined;
-    return subscribeToSharedContainerInviteRequests(
-      (request) => {
-        if (request.containerType !== 'CODE_WORKTREE') return false;
-        const project = model.sortedProjects.find(
-          (item) => item.id === request.projectId,
-        );
-        if (
-          !project ||
-          project.type === 'cowork' ||
-          !project.worktrees.some(
-            (worktree) => worktree.uuid === request.worktreeId,
-          )
-        ) {
-          return false;
-        }
-        inviteContextTransitionRef.current = undefined;
-        setInviteTarget({
-          workspaceId: request.projectId,
-          worktreeId: request.worktreeId,
-        });
-        return true;
-      },
-      (request) => {
-        setInviteTarget((current) =>
-          current &&
-          (current.workspaceId !== request.projectId ||
-            current.worktreeId !== request.worktreeId ||
-            request.containerType !== 'CODE_WORKTREE')
-            ? null
-            : current,
-        );
-      },
-    );
-  }, [model.sortedProjects, sharedContainerInviteVisible]);
-  const inviteWorktree = inviteTarget
-    ? ((): WorktreeData | undefined => {
-        const project = model.sortedProjects.find(
-          (item) => item.id === inviteTarget.workspaceId,
-        );
-        return project && project.type !== 'cowork'
-          ? project.worktrees.find(
-              (worktree) => worktree.uuid === inviteTarget.worktreeId,
-            )
-          : undefined;
-      })()
-    : undefined;
   // The Chats collapse is a preference on desktop, not the catch-all's flag.
   const chatsSectionCollapsed = useSidebarStore(
     (state) => state.chatsSectionCollapsed,
@@ -1896,6 +1799,7 @@ export function DesktopSharedSidebarHost({
     } => ({ splitPrEnabled, splitPrThresholdLines }),
   };
   const spaceNotificationProps = useSpaceNotificationSidebarProps();
+  const liveShareOwner = useLiveShareOwnerAvailable();
   const capabilities = useMemo<CanopyCapabilities>(
     () => ({
       ...client.capabilities,
@@ -1913,11 +1817,13 @@ export function DesktopSharedSidebarHost({
       worktreeBranchGrouping: model.branchGroupingEnabled,
       worktreeRepositoryAttachment: true,
       workspaceMoveToOrganization,
+      liveShareOwner,
     }),
     [
       client.capabilities,
       model.branchGroupingEnabled,
       workspaceMoveToOrganization,
+      liveShareOwner,
     ],
   );
   const remoteOutageLoadEpochRef = useRef<number | null>(null);
@@ -2074,9 +1980,7 @@ export function DesktopSharedSidebarHost({
 
   // On the Orchestrator page (docked in this window) its own sidebar row is
   // the selection, so no project row is.
-  const appAdvisorDocked = useAppAdvisorStore(
-    (s) => s.open && s.layout === 'docked',
-  );
+  const appAdvisorDocked = useAppAdvisorDockedPageOpen();
   const morePageOpen = useMorePageOpen();
   // A paired computer's task open in this window is its row's selection.
   const pairedChatSelection = useChatStore((s) => s.pairedChatSelection);
@@ -2207,7 +2111,6 @@ export function DesktopSharedSidebarHost({
     if (error instanceof PairedActionDroppedError) return;
     const navigation = useNavigationStore.getState();
     const archive = useArchivedContainersStore.getState();
-    const shared = useSharedContainerReplicasStore.getState();
     // WorktreeErrorNotice sits over every page in the main frame; only
     // the overlays that cover that frame can hide it, and a covered
     // notice cannot own the visible failure.
@@ -2223,9 +2126,7 @@ export function DesktopSharedSidebarHost({
         error.message &&
       !navigation.settingsOpen &&
       !useSidebarPageHandoffStore.getState().coversMainShell &&
-      !archiveCoversNotice &&
-      shared.viewer === null &&
-      !shared.pastSharesOpen
+      !archiveCoversNotice
     )
       return;
     useGitHubStore
@@ -2379,10 +2280,6 @@ export function DesktopSharedSidebarHost({
       <CloudCoworkOfflineRow model={cloudSidebar} />
       <PairedComputerStatusRows
         visibleDeviceIds={pairedDeviceIdsWithVisibleRows}
-      />
-      <SharedContainerSidebarSection
-        expanded={sharedWithMeExpanded}
-        onExpandedChange={setSharedWithMeExpanded}
       />
     </>
   );
@@ -2648,9 +2545,6 @@ export function DesktopSharedSidebarHost({
               : undefined,
           })
         }
-        isWorktreeShared={(workspaceId, worktreeId) =>
-          Boolean(sharedWorktrees[sharedWorktreeKey(workspaceId, worktreeId)])
-        }
         getWorktreeSetupPhase={(workspaceId, worktreeId) => {
           const key = createDiffStatsKey(workspaceId, worktreeId);
           if (model.tearingDownWorktrees.has(key)) return 'running-teardown';
@@ -2667,28 +2561,6 @@ export function DesktopSharedSidebarHost({
             model.tearingDownWorktrees.has(key)
           );
         }}
-        // Share (invite a teammate) sits after Branch info, as on the legacy
-        // row, whenever shared containers are available to this account.
-        getWorktreeExtraMenuItems={(workspaceId, worktreeId) =>
-          sharedContainerInviteVisible &&
-          isStoreWorktree(workspaceId, worktreeId)
-            ? [
-                {
-                  key: 'invite',
-                  label: 'Share',
-                  icon: <ShareIcon />,
-                  onSelect: (): void => {
-                    inviteContextTransitionRef.current = undefined;
-                    setInviteTarget({
-                      workspaceId,
-                      worktreeId,
-                    });
-                  },
-                  testId: 'worktree-actions-menu-invite',
-                },
-              ]
-            : []
-        }
         // Delete's menu tooltip names the project's retention window, as the
         // legacy row's did.
         worktreeRetentionDaysFor={(workspaceId) => {
@@ -3115,6 +2987,8 @@ export function DesktopSharedSidebarHost({
         }}
         isAddRepositoryAvailable={() => true}
         onMoveWorkspaceToOrganizationRequested={openMoveToOrganizationModal}
+        onShareWorktreeRequested={openLiveShareDialog}
+        trailingSections={<DesktopLiveShareSharedWithYou />}
         isWorkspaceMoveToOrganizationAvailable={canMoveToOrganization}
         hasActiveWorktreeSession={(workspaceId, worktreeId) =>
           model.activeSessionWorktreeKeys.has(`${workspaceId}/${worktreeId}`)
@@ -3435,12 +3309,6 @@ export function DesktopSharedSidebarHost({
             useProjectsStore.getState().clearPendingScrollToWorktree();
           }
         }}
-        // "Shared with me" follows Projects inside the rail, as it did on the
-        // legacy section. It stays desktop's: its rows are local replicas of
-        // someone else's worktree or Cowork project (accept clones them onto
-        // this machine), and the portal wire carries no shared containers.
-        // Rendered once, above, via `additionalRows` — do not also pass it
-        // through `trailingSections` here, or it mounts twice.
         testIds={testIds}
       />
       {branchInfoTarget &&
@@ -3505,23 +3373,6 @@ export function DesktopSharedSidebarHost({
             }
           />
         )}
-      {inviteTarget && inviteWorktree && (
-        <InviteTeammateModal
-          projectId={inviteTarget.workspaceId}
-          worktreeId={inviteTarget.worktreeId}
-          containerType="CODE_WORKTREE"
-          containerName={
-            inviteWorktree.label?.trim() || inviteWorktree.branchName
-          }
-          {...(previousContextForInvite
-            ? { previousContext: previousContextForInvite }
-            : {})}
-          onClose={(): void => {
-            inviteContextTransitionRef.current = undefined;
-            setInviteTarget(null);
-          }}
-        />
-      )}
       {cloudSettingsTarget !== null && (
         // Mounted while open, so a dropped connection keeps the draft.
         <CloudProjectSettingsHost
@@ -3532,6 +3383,7 @@ export function DesktopSharedSidebarHost({
         />
       )}
       <DesktopMoveToOrganizationDialog />
+      <DesktopLiveShareDialog />
       <DesktopLinkCloudProjectDialog />
       {removalConfirm && removalConfirmInputs && (
         <WorktreeRemovalConfirmDialog

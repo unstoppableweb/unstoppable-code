@@ -11,7 +11,11 @@ import {
   canopyCapabilityUnavailableError,
 } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
-import { gitWriteOperationError } from './repository-writes';
+import {
+  GitRepositoryWriteError,
+  gitWriteOperationError,
+  omitCommitOutput,
+} from './repository-writes';
 import { WorkerGitScopeError } from './worker-git-branch-list';
 import { isWorkerGitWriteCaller } from './worker-git-branch-writes';
 import {
@@ -200,8 +204,26 @@ export function createWorkerGitCommitPushHandlers<Checkout>(
             'The branch changed. Start a new push.',
           );
         if (context.signal.aborted) throw canopyCancelledError();
-        const headSha = await port.commit(message);
-        return params.revision === undefined ? undefined : headSha;
+        try {
+          const headSha = await port.commit(message);
+          return params.revision === undefined ? undefined : headSha;
+        } catch (error) {
+          // Revision 1 callers stay strictly value-free (CAN-7113); only
+          // revision 2 (CAN-4731) carries bounded details.commitOutput.
+          // Omit `cause` intentionally so the unstripped commitOutput cannot
+          // survive in-process on a cause chain walked by loggers.
+          if (
+            params.revision === undefined &&
+            error instanceof GitRepositoryWriteError &&
+            error.details?.commitOutput !== undefined
+          ) {
+            throw new GitRepositoryWriteError(
+              error.code,
+              omitCommitOutput(error.details),
+            );
+          }
+          throw error;
+        }
       }),
     'worker.git.push': (params, context) =>
       run('worker.git.push', params.scope, context, async (port) => {

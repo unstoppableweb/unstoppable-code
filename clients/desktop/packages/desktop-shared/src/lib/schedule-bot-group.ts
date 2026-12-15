@@ -12,12 +12,11 @@ import {
   getTriggerTypes,
   type Pipeline,
 } from '@canopy/execution-engine/types/pipeline';
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol/ui-labels';
 import { scheduleRunEvent } from './schedule-run-event';
 import { workflowBotInputs } from './shared-workflow-inputs';
 
-/** Why a schedule that runs a grouped step in a custom Bot can't save. */
-export const SCHEDULE_BOT_GROUP_MESSAGE = `This schedule adds its tasks to a sidebar group, which only ${ORCHESTRATOR_LABEL} tasks can join. Pick ${ORCHESTRATOR_LABEL} as its Bot.`;
+// One copy, shared with the shared Bot install gate (CAN-9550).
+export { SCHEDULE_BOT_GROUP_MESSAGE } from '@canopy/pipeline-interop/schedule-run-event';
 
 /** A declared input default as the text a schedule stores. */
 function defaultText(value: unknown): string {

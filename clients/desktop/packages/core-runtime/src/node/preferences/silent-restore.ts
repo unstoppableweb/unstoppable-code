@@ -1,4 +1,5 @@
-import { readFile } from 'node:fs/promises';
+import { lstat, open, realpath } from 'node:fs/promises';
+import { dirname } from 'node:path';
 
 import { isRecord } from '../w5/commit-log/is-record';
 import { newestDamagedCopy } from '../damaged-copies';
@@ -20,6 +21,12 @@ import {
 
 /** The envelope version the owner flip writes. */
 export const PREFERENCES_FLIP_ENVELOPE_VERSION = 2;
+
+/**
+ * The largest backup the restore reads. The primary has no read bound of its
+ * own; a real family is tens of kilobytes.
+ */
+export const FLIP_BACKUP_READ_LIMIT_BYTES = 4 * 1024 * 1024;
 
 export interface FlipBackupRestore {
   /** The primary text to serve: the backup's preferences as a version 2 envelope. */
@@ -57,9 +64,11 @@ function parse(text: string): Record<string, unknown> | null {
 
 /**
  * The restore to serve instead of a version 1 primary: when the newest
- * backup is a version 2 envelope whose generation is at least the
- * generation record's (none counts as 0; an unreadable record proves
- * nothing). Otherwise null, and the version 1 data stays.
+ * backup is a regular file directly in the data folder, no larger than the
+ * read limit, carrying the mark an older build's version reset of a version 2
+ * file leaves, and a version 2 envelope whose generation equals the
+ * generation record's. An absent or unreadable record serves nothing.
+ * Otherwise null, and the version 1 data stays.
  */
 export async function findFlipBackupRestore(
   input: FlipBackupRestoreInput,
@@ -78,17 +87,19 @@ export async function findFlipBackupRestore(
     input.served.primaryText === input.primaryText
   )
     return input.served;
-  const backup = await readFile(backupPath, 'utf8').then(parse, () => null);
+  const text = await readContainedBackup(input.directory, backupPath);
+  const backup = text === null ? null : parse(text);
   if (
     backup?.version !== PREFERENCES_FLIP_ENVELOPE_VERSION ||
-    !isRecord(backup.preferences)
+    !isRecord(backup.preferences) ||
+    !isVersionResetMark(backup.__error)
   )
     return null;
   const generation = documentGeneration(backup);
   if (generation === null) return null;
   const recorded = await input.readGeneration();
-  if (recorded.status === 'unreadable') return null;
-  if (recorded.status === 'ok' && generation < recorded.generation) return null;
+  if (recorded.status !== 'ok' || generation !== recorded.generation)
+    return null;
   return {
     text: JSON.stringify(
       {
@@ -103,4 +114,65 @@ export async function findFlipBackupRestore(
     backupPath,
     generation,
   };
+}
+
+/** The mark an older build leaves on its backup of a version 2 file it reset. */
+function isVersionResetMark(mark: unknown): boolean {
+  return (
+    isRecord(mark) &&
+    mark.reason === 'version' &&
+    mark.actualVersion === PREFERENCES_FLIP_ENVELOPE_VERSION
+  );
+}
+
+/**
+ * The backup's text when it is a regular file, not a link, directly in
+ * `directory` once both are resolved, and no larger than the read limit,
+ * read through one handle checked to be that same file. Otherwise null.
+ */
+async function readContainedBackup(
+  directory: string,
+  path: string,
+): Promise<string | null> {
+  try {
+    const entry = await lstat(path, { bigint: true });
+    if (!entry.isFile() || entry.size > FLIP_BACKUP_READ_LIMIT_BYTES)
+      return null;
+    const [root, real] = await Promise.all([
+      realpath(directory),
+      realpath(path),
+    ]);
+    // path.dirname splits on both separators on Windows.
+    if (dirname(real) !== root) return null;
+    const handle = await open(path, 'r');
+    try {
+      const opened = await handle.stat({ bigint: true });
+      if (
+        !opened.isFile() ||
+        opened.dev !== entry.dev ||
+        opened.ino !== entry.ino ||
+        opened.size > FLIP_BACKUP_READ_LIMIT_BYTES
+      )
+        return null;
+      // One byte past the stated size, so a file grown since reads as cut.
+      const size = Number(opened.size);
+      const buffer = Buffer.alloc(size + 1);
+      let length = 0;
+      while (length < buffer.length) {
+        const { bytesRead } = await handle.read(
+          buffer,
+          length,
+          buffer.length - length,
+          length,
+        );
+        if (bytesRead === 0) break;
+        length += bytesRead;
+      }
+      return length > size ? null : buffer.toString('utf8', 0, length);
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return null;
+  }
 }

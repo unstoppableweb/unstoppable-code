@@ -21,7 +21,11 @@ import {
   launchCanopy,
   removeTestDataDir,
 } from './launchCanopy.mjs';
-import { pipelineRunsSection, reopenCompletedStep } from './pipelineUi.mjs';
+import {
+  openWorkflowRunsTab,
+  pipelineRunsSection,
+  reopenCompletedStep,
+} from './pipelineUi.mjs';
 import { seedStoredPipeline } from './seeders/seedStoredPipeline.mjs';
 import { openNativeObserver } from './nativeSurvivalClient';
 import { connectMockCloudAccount } from './seeders/connectMockCloudAccount.mjs';
@@ -43,9 +47,7 @@ export async function launch(userDataDir, options = {}, beforeNavigation) {
     await beforeNavigation?.(window);
     await app.openMainPage();
     await app.selectWorktree(WORKTREE_BRANCH);
-    await expect(
-      window.getByTestId('panel-content-activity-section'),
-    ).toBeVisible();
+    await openWorkflowRunsTab(window);
     return { electronApp, window };
   } catch (error) {
     await closeCanopy(electronApp, userDataDir, { keepUserData: true }).catch(

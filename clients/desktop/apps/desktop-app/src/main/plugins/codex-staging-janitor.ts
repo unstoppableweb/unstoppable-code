@@ -1,6 +1,6 @@
 import { readdir, rm, stat } from 'node:fs/promises';
 import * as path from 'node:path';
-import { resolveCodexHomeWithoutSpawn } from '../codex/resolve-codex-home';
+import { resolveCodexHomeWithoutSpawn } from '@canopy/core-runtime/node/agent/providers/codex';
 import { getObservabilityService } from '../observability';
 
 const CODEX_MARKETPLACE_ARTIFACT_MIN_AGE_MS = 60 * 60 * 1000;

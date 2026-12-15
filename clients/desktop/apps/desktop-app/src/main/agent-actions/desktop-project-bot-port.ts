@@ -27,6 +27,7 @@ import type {
 } from '../agent-messaging/sender-context';
 import type { PipelineTrustedCaller } from '../agent-messaging/pipeline-caller';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { NO_BOT_MODE_ORIGINS } from '@canopy/protocol/bots/bot-mode-origins';
 import type { DesktopEnvironmentPort } from './desktop-environment-port';
 import type { ChatSendAdmissionTab } from '../services/chat-send-admission';
 
@@ -487,15 +488,8 @@ export function createDesktopProjectBotPort(
             ...(
               await dispatchAgentChatSchedule(dispatchedAction, {
                 ...sendContext,
-                // CAN-7370: the card asks in the calling chat's window.
-                scheduleChangeAsk: {
-                  ...(call.toolUseId ? { toolUseId: call.toolUseId } : {}),
-                  ...(call.signal ? { signal: call.signal } : {}),
-                  approvalWindow: () =>
-                    call.host.worktreeActionRuntime?.getWindow() ??
-                    call.host.approvalWindow?.() ??
-                    null,
-                },
+                // A stopped turn schedules nothing.
+                ...(call.signal ? { signal: call.signal } : {}),
               })
             ).receipt,
           }));
@@ -516,6 +510,7 @@ export function createDesktopProjectBotPort(
           return dispatchBotProposeAction(action, caller, {
             chat: source,
             ...(call.toolUseId ? { requestKey: call.toolUseId } : {}),
+            ...(call.signal ? { signal: call.signal } : {}),
           });
         }
         case 'bots.monitor.list':
@@ -553,6 +548,8 @@ function pipelineCreationSource(
     pipelineName: '',
     owner: caller.owner,
     ...(caller.agentOrigin ? { agentOrigin: caller.agentOrigin } : {}),
+    // CAN-10162 C2a carries the run's stored set (`bot_mode_origins`) here.
+    botModeOrigins: NO_BOT_MODE_ORIGINS,
   };
 }
 

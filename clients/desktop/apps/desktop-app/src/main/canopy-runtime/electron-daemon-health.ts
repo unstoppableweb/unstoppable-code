@@ -13,6 +13,8 @@ import {
 } from '../lib/main-process-logging';
 import {
   DIAGNOSED_UNREACHABLE_REASONS,
+  LATCHING_UNREACHABLE_REASONS as LATCHING_REASONS,
+  type ElectronDaemonHold,
   type ElectronDaemonReachability,
 } from './electron-daemon-connection';
 
@@ -42,6 +44,8 @@ export interface ElectronDaemonHealth {
     consumer: BackgroundServiceConsumer,
     enabled: boolean,
   ): void;
+  /** Whether a given consumer has enabled daemon routing. */
+  isConsumerEnabled(consumer: BackgroundServiceConsumer): boolean;
   /**
    * One bounded Try again; concurrent calls share it. A no-op after `stop`,
    * once a restart is required, or with no enabled consumer and nothing
@@ -87,20 +91,31 @@ export interface ElectronDaemonHealth {
   noteOperationTrackingLost(lost: boolean): void;
   /** Recovery handoff: one-way latch; no Try again or late reach can lift it. */
   beginRecovery(): void;
+  /** Aborted once recovery begins: the hold as a signal attaches run under. */
+  readonly recovery: AbortSignal;
+  /** The hard hold no session signal lifts; recovery before restart, then stop. */
+  getHold(): ElectronDaemonHold;
+  /** Moves each time a Try again or an automatic retry starts. */
+  getRetrySequence(): number;
+  /**
+   * CAN-10106: the attempt main runs on its own after a setup timed out, so
+   * a daemon that stalls and then answers again doesn't stay unreachable
+   * until the person clicks Try again. Later attempts back off to every five
+   * minutes. An automatic attempt keeps the notice and the latch as they
+   * are, and a reach while it runs doesn't end the outage: only the attempt
+   * resolving live does. A Try again that starts meanwhile joins it and
+   * shows as running. `attempt` resolves true only when a new setup of its
+   * own holds a live lease. Returns its unregister.
+   */
+  setAutomaticRetry(attempt: () => Promise<boolean>): () => void;
+  /**
+   * Quit entry: no automatic retry starts from here on, while existing
+   * sessions keep serving the drains. Try again is unaffected.
+   */
+  endAutomaticRetry(): void;
   /** Quit: ignores every later event and retry. */
   stop(): void;
 }
-
-/** Failures a new attempt would only repeat; a lost session is not one. */
-const LATCHING_REASONS: ReadonlySet<BackgroundServiceUnreachableReason> =
-  new Set<BackgroundServiceUnreachableReason>([
-    'start_failed',
-    'endpoint_repair_required',
-    'data_folder_shared',
-    'connect_timeout',
-    'host_unavailable',
-    'reconnect_failed',
-  ]);
 
 export interface ElectronDaemonHealthLog {
   /** Reason codes only, never an error message: those can name authorities. */
@@ -111,6 +126,11 @@ export interface ElectronDaemonHealthLog {
   info(message: string): void;
 }
 
+/** Waits before each automatic retry of a timed-out setup; the last repeats. */
+const AUTOMATIC_RETRY_DELAYS_MS = [15_000, 30_000, 60_000, 120_000, 300_000];
+/** A reach that held this long before the next timeout starts the backoff over. */
+const HELD_REACH_MS = 300_000;
+
 export function createElectronDaemonHealth(
   log: ElectronDaemonHealthLog,
 ): ElectronDaemonHealth {
@@ -119,6 +139,8 @@ export function createElectronDaemonHealth(
   const consumers = new Set<BackgroundServiceConsumer>();
   let retrying: Promise<BackgroundServiceStatus> | undefined;
   let stopped = false;
+  const recovery = new AbortController();
+  let tries = 0;
   let latched = false;
   let reaches = 0;
   let recoveries = 0;
@@ -136,6 +158,22 @@ export function createElectronDaemonHealth(
   let hiddenReason: BackgroundServiceUnreachableReason | undefined;
   /** A hidden failure the last consumer turning off cleared, unreached. */
   let unprovenReason: BackgroundServiceUnreachableReason | undefined;
+  /** Whether the running retry shows on the notice: a Try again's does. */
+  let retryShown = false;
+  let automaticAttempt: (() => Promise<boolean>) | undefined;
+  let automaticTimer: ReturnType<typeof setTimeout> | undefined;
+  let automaticFailures = 0;
+  /** The running attempt is automatic: it alone decides the outage ended. */
+  let automaticRunning = false;
+  let automaticEnded = false;
+  /** When the service was last reached, for telling a held reach from a flap. */
+  let reachedAt: number | undefined;
+  /**
+   * A setup or reconnect timed out since the last reach. A stalled daemon
+   * may answer again on its own, so automatic retries run until a reach,
+   * even when a later attempt fails another way.
+   */
+  let timedOut = false;
 
   const update = (
     state: BackgroundServiceStatus['state'],
@@ -192,6 +230,7 @@ export function createElectronDaemonHealth(
   };
   const holdForRestart = (): void => {
     latched = true;
+    cancelAutomaticRetry();
     // The hold shows its own reason; diagnostics keep the cause it replaced,
     // including one a hidden reconnect latched, even if its lease closed.
     const cause =
@@ -216,6 +255,12 @@ export function createElectronDaemonHealth(
     if (status.state !== 'ok') recoveries += 1;
     reaches += 1;
     latched = false;
+    // An attach reaches the service before its first lease is granted, so a
+    // reach alone doesn't reset the backoff: a lease that keeps timing out
+    // would retry every 15 s.
+    reachedAt = Date.now();
+    timedOut = false;
+    syncAutomaticRetry();
     update('ok', 'idle');
   };
   /**
@@ -237,15 +282,123 @@ export function createElectronDaemonHealth(
     if (status.state === 'reconnecting') return false;
     return status.reason === undefined || !LATCHING_REASONS.has(status.reason);
   };
-  const latch = (reason: BackgroundServiceUnreachableReason): void => {
+  const latch = (
+    reason: BackgroundServiceUnreachableReason,
+    reconnectTimedOut = false,
+  ): void => {
     if (!LATCHING_REASONS.has(reason)) return;
     latched = true;
+    if (!timedOut && (reason === 'connect_timeout' || reconnectTimedOut)) {
+      timedOut = true;
+      if (reachedAt === undefined || Date.now() - reachedAt >= HELD_REACH_MS)
+        automaticFailures = 0;
+    }
     if (status.state === 'reconnecting') hiddenReason ??= reason;
   };
-  const unreachable = (reason: BackgroundServiceUnreachableReason): void => {
-    latch(reason);
+  const unreachable = (
+    event: Extract<ElectronDaemonReachability, { kind: 'unreachable' }>,
+  ): void => {
+    const { reason, reconnectTimedOut } = event;
+    latch(reason, reconnectTimedOut);
     if (replacesShown(reason)) update('unavailable', status.retry, reason);
+    syncAutomaticRetry();
   };
+  const cancelAutomaticRetry = (): void => {
+    if (automaticTimer === undefined) return;
+    clearTimeout(automaticTimer);
+    automaticTimer = undefined;
+  };
+  // A diagnosis waits for the person to repair it, then click Try again.
+  const automaticRetryAllowed = (): boolean =>
+    timedOut &&
+    latched &&
+    automaticAttempt !== undefined &&
+    !automaticEnded &&
+    !stopped &&
+    !restartRequired &&
+    (status.reason === undefined ||
+      !DIAGNOSED_UNREACHABLE_REASONS.has(status.reason));
+  function syncAutomaticRetry(): void {
+    if (!automaticRetryAllowed()) return cancelAutomaticRetry();
+    if (automaticTimer !== undefined || retrying !== undefined) return;
+    const delay =
+      AUTOMATIC_RETRY_DELAYS_MS[
+        Math.min(automaticFailures, AUTOMATIC_RETRY_DELAYS_MS.length - 1)
+      ];
+    automaticTimer = setTimeout(() => {
+      automaticTimer = undefined;
+      const attempt = automaticAttempt;
+      if (attempt && retrying === undefined && automaticRetryAllowed())
+        void run(attempt, true);
+    }, delay);
+    // A pending retry never keeps quit waiting.
+    automaticTimer.unref();
+  }
+  function run(
+    attempt: () => Promise<boolean>,
+    automatic: boolean,
+  ): Promise<BackgroundServiceStatus> {
+    if (
+      stopped ||
+      restartRequired ||
+      (consumers.size === 0 && status.state !== 'unavailable')
+    )
+      return Promise.resolve(status);
+    if (retrying) {
+      // A Try again joins an automatic attempt and shows it as its own. It
+      // shares that attempt's result, and the latch stays set until it ends:
+      // a window's own session is set up again on its next read once reached.
+      if (!automatic && !retryShown) {
+        retryShown = true;
+        update(status.state, 'running', status.reason);
+      }
+      return retrying;
+    }
+    cancelAutomaticRetry();
+    tries += 1;
+    retryShown = !automatic;
+    automaticRunning = automatic;
+    const wasLatched = latched;
+    const reachesBefore = reaches;
+    // An automatic attempt keeps latch-gated reads failing fast: only its own
+    // probe waits on a setup. Moving `tries` still lets each backed-off
+    // `acquire` caller try one new setup, as a Try again does.
+    if (!automatic) latched = false;
+    if (retryShown) update(status.state, 'running', status.reason);
+    const pending = (async (): Promise<BackgroundServiceStatus> => {
+      let live = false;
+      try {
+        // Deferred, so `retrying` is set before even a synchronous throw ends it.
+        live = await Promise.resolve().then(() =>
+          restartRequired ? false : attempt(),
+        );
+      } catch {
+        // The attempt's own unreachable event already set the reason; a
+        // refusal from a reached service leaves nothing to show.
+      }
+      retrying = undefined;
+      automaticRunning = false;
+      if (stopped || restartRequired) return status;
+      if (live) {
+        automaticFailures = 0;
+        reached();
+      } else {
+        if (wasLatched && reaches === reachesBefore) latched = true;
+        if (automatic) automaticFailures += 1;
+        // An attempt nobody asked for leaves the notice as it was.
+        if (retryShown)
+          update(
+            status.state,
+            status.state === 'unavailable' ? 'failed' : 'idle',
+            status.reason,
+          );
+        syncAutomaticRetry();
+      }
+      return status;
+    })();
+    retrying = pending;
+    return pending;
+  }
 
   return {
     getStatus: () => status,
@@ -260,6 +413,10 @@ export function createElectronDaemonHealth(
       if (stopped || !tracking()) return;
       switch (event.kind) {
         case 'reached':
+          // An attach reaches the service before its first lease; while an
+          // automatic attempt runs, only that attempt resolving live proves
+          // the stall ended.
+          if (automaticRunning) return;
           return reached();
         case 'lost':
           // Hidden while the lease restarts the daemon (a crash, an idle
@@ -279,7 +436,7 @@ export function createElectronDaemonHealth(
             hiddenReason ?? 'reconnect_failed',
           );
         case 'unreachable':
-          return unreachable(event.reason);
+          return unreachable(event);
       }
     },
     noteFallback(consumer, reason): void {
@@ -291,8 +448,32 @@ export function createElectronDaemonHealth(
       // The connection event usually came first; its reason stays.
       if (status.state !== 'unavailable' && replacesShown(reason))
         update('unavailable', status.retry, reason);
+      syncAutomaticRetry();
     },
     isLatched: () => latched,
+    recovery: recovery.signal,
+    getHold: () =>
+      recovery.signal.aborted
+        ? 'recovery'
+        : restartRequired
+          ? 'restart_required'
+          : stopped
+            ? 'stopped'
+            : 'none',
+    getRetrySequence: () => tries,
+    endAutomaticRetry(): void {
+      automaticEnded = true;
+      cancelAutomaticRetry();
+    },
+    setAutomaticRetry(attempt): () => void {
+      automaticAttempt = attempt;
+      syncAutomaticRetry();
+      return (): void => {
+        if (automaticAttempt !== attempt) return;
+        automaticAttempt = undefined;
+        cancelAutomaticRetry();
+      };
+    },
     noteBackupWarning(reason): void {
       if (stopped || backupWarning !== undefined) return;
       backupWarning = reason;
@@ -324,8 +505,10 @@ export function createElectronDaemonHealth(
       holdForRestart();
     },
     beginRecovery(): void {
+      recovery.abort();
       latched = true;
       stopped = true;
+      cancelAutomaticRetry();
       trackingLost = false;
       update(status.state, status.retry, status.reason);
     },
@@ -343,47 +526,15 @@ export function createElectronDaemonHealth(
       // The `preferences` consumer gates the held settings changes it shows.
       else update(status.state, status.retry, status.reason);
     },
+    isConsumerEnabled(consumer): boolean {
+      return consumers.has(consumer);
+    },
     retry(attempt): Promise<BackgroundServiceStatus> {
-      if (
-        stopped ||
-        restartRequired ||
-        (consumers.size === 0 && status.state !== 'unavailable')
-      )
-        return Promise.resolve(status);
-      if (retrying) return retrying;
-      const wasLatched = latched;
-      const reachesBefore = reaches;
-      latched = false;
-      update(status.state, 'running', status.reason);
-      const run = (async (): Promise<BackgroundServiceStatus> => {
-        let live = false;
-        try {
-          // Deferred, so `retrying` is set before even a synchronous throw ends it.
-          live = await Promise.resolve().then(() =>
-            restartRequired ? false : attempt(),
-          );
-        } catch {
-          // The attempt's own unreachable event already set the reason; a
-          // refusal from a reached service leaves nothing to show.
-        }
-        retrying = undefined;
-        if (stopped || restartRequired) return status;
-        if (live) reached();
-        else {
-          if (wasLatched && reaches === reachesBefore) latched = true;
-          update(
-            status.state,
-            status.state === 'unavailable' ? 'failed' : 'idle',
-            status.reason,
-          );
-        }
-        return status;
-      })();
-      retrying = run;
-      return run;
+      return run(attempt, false);
     },
     stop(): void {
       stopped = true;
+      cancelAutomaticRetry();
       trackingLost = false;
       update(status.state, status.retry, status.reason);
     },

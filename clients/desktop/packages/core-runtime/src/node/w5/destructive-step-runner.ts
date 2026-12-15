@@ -86,6 +86,8 @@ export interface W5DestructiveStepOptions {
   stepFreeAsFirstChildStep?: boolean;
   /** Diagnostic only; never changes best-effort completion semantics. */
   error?: string;
+  /** Names the step's script runs, recorded on the step (CAN-4737). */
+  executionId?: string;
 }
 
 /**
@@ -150,6 +152,8 @@ export interface W5DestructiveSteps {
    */
   stepFreeChildren<T>(work: () => Promise<T>): Promise<T>;
   markCleanupRequired(): void;
+  /** The running lifecycle's journal id; undefined outside a lifecycle. */
+  operationId(): string | undefined;
   /**
    * A typed capture refusal before checkout teardown: keeps the pending
    * `git-capture` step's evidence and the files-only path.

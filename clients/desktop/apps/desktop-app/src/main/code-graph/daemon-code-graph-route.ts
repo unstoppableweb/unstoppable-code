@@ -36,6 +36,7 @@ import { desktopDaemonCodeGraphBuildStatusHost } from './daemon-code-graph-build
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { isCodeGraphAvailableForWorkspace } from '../lib/code-graph-availability';
 import { recordCodeGraphGenerationReport } from '../lib/code-graph-generation-report';
+import { recordRealisticStartupPerformanceEvent } from '../lib/realistic-startup-performance';
 import { codeGraphReadRecorders } from './read-recorders';
 import {
   codeGraphGenerationReportOf,
@@ -46,15 +47,14 @@ import {
 import { CanopyClientError } from '@canopy/core-client';
 
 /**
- * Routing of renderer code-graph builds and reads to the daemon's graph
- * hosts (CAN-5089), by default on eligible hosts (CAN-5719).
- * Only the code-graph IPC handlers pass a route context, and Electron main's
- * agent build tool and automatic scheduler open one through
- * `selectDaemonCodeGraphForMain` (CAN-5625); Portal, the remote-control
- * bridge, performance scheduling and workspace base graphs keep Electron
- * main's own graph hosts. The route is chosen once per request,
- * before any daemon contact. Both hosts read and write the same graph files
- * under one writer lease (CAN-5084), including in-process fallback.
+ * Routing of code-graph builds and reads to the daemon's graph hosts
+ * (CAN-5089). Every worktree build, summary repair and eager seed runs in the
+ * daemon and fails closed when it can't be reached (CAN-9905), and so does
+ * every workspace base build; only plan-explore and code-review placeholder
+ * workspaces keep Electron main's own graph hosts. Renderer reads take the route
+ * from this app's own windows and read in process when the daemon can't be
+ * reached. Both hosts read and write the same graph files under one writer
+ * lease (CAN-5084).
  */
 
 /** Which hosts may build and read graphs in the daemon. Windows since CAN-5091. */
@@ -129,27 +129,26 @@ export function selectDaemonCodeGraph(
 
 /**
  * Whether a build Electron main starts on its own, for the agent build tool
- * or the automatic scheduler, goes to the daemon (CAN-5625). Reads only
- * local state. A build the Code Graph flag or the workspace preference
- * refuses stays in process, where it gets the in-process refusal. Plan-explore
- * and code-review chats build under a placeholder workspace that borrows a
- * worktree through Electron main's registries, which the daemon cannot
- * resolve, so they stay in process too.
+ * or the automatic scheduler, takes the daemon route (CAN-5625). Reads only
+ * local state. Plan-explore and code-review chats build under a placeholder
+ * workspace that borrows a worktree through Electron main's registries,
+ * which the daemon cannot resolve, so they build in process; every other
+ * exclusion refuses the build as unavailable (CAN-9905).
  */
 export function selectDaemonCodeGraphForMain(workspaceId: string): boolean {
   return selectDaemonCodeGraphForMainExclusion(workspaceId) === null;
 }
 
 /**
- * Which hosts send Electron main's agent status reads and steering language
- * checks to the daemon (CAN-5093): macOS and Linux. Windows reads them in
- * process.
+ * Which hosts send Electron main's agent status reads, steering language
+ * checks (CAN-5093) and agent graph queries and build-stamp reads (CAN-9905)
+ * to the daemon: macOS, Linux and Windows.
  */
 export const DAEMON_AGENT_CODE_GRAPH_READ_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
-> = { darwin: true, linux: true, win32: false };
+> = { darwin: true, linux: true, win32: true };
 
-/** Why an agent status read or language check stays in process, or `null`. */
+/** Why an agent graph read, status read or language check stays in process, or `null`. */
 export function selectDaemonAgentCodeGraphReadExclusion(
   workspaceId: string,
 ): 'platform' | 'latched' | 'workspace' | 'unavailable' | null {
@@ -234,6 +233,16 @@ async function client(): Promise<ElectronDaemonClient> {
 }
 
 /**
+ * Main's code-graph session for the generation queue, which core-daemon
+ * serves (CAN-9905). Refused while main's record says the daemon cannot be
+ * reached, so the queue fails closed rather than waiting on it.
+ */
+export async function connectDaemonCodeGraphQueue(): Promise<ElectronDaemonClient> {
+  if (getElectronDaemonHealth().isLatched()) throw codeGraphUnavailableError();
+  return client();
+}
+
+/**
  * Worktrees this app has sent a build to the daemon for. Whatever became of
  * the answer, the daemon may still prepare, build or drain derived analysis
  * for them, so cleanup ends their graph work there.
@@ -245,27 +254,27 @@ function worktreeKey(workspaceId: string, worktreeId: string): string {
 }
 
 /**
- * A worktree build in the daemon, keyed so a resent request joins it. Its
- * generation report, on the answer or the refusal, is recorded here as
- * Electron main records its own generations (CAN-5627).
+ * A worktree or workspace base build in the daemon, keyed so a resent request
+ * joins it. A generation report, on the answer or the refusal, is recorded
+ * here as Electron main records its own generations (CAN-5627), and a base
+ * build's startup events as main's own (CAN-9905).
  */
 export async function buildCodeGraphInDaemon(
-  graphScope: Extract<
-    WorkerCodeGraphBuildParams['graphScope'],
-    { kind: 'worktree' }
-  >,
+  graphScope: WorkerCodeGraphBuildParams['graphScope'],
 ): Promise<WorkerCodeGraphBuildResult> {
-  const key = worktreeKey(graphScope.workspaceId, graphScope.worktreeId);
-  const target = {
+  const worktreeId =
+    graphScope.kind === 'worktree' ? graphScope.worktreeId : null;
+  const key = worktreeKey(graphScope.workspaceId, worktreeId ?? '');
+  const target = worktreeId && {
     workspaceId: graphScope.workspaceId,
-    worktreeId: graphScope.worktreeId,
+    worktreeId,
   };
-  built.set(key, target);
+  if (target) built.set(key, target);
   const record = (report: WorkerCodeGraphGenerationReport | null): void => {
-    if (report)
+    if (report && worktreeId)
       recordCodeGraphGenerationReport({
         projectId: graphScope.workspaceId,
-        worktreeId: graphScope.worktreeId,
+        worktreeId,
         report,
       });
   };
@@ -276,7 +285,7 @@ export async function buildCodeGraphInDaemon(
     // availability reconciliation cancels the build (CAN-5840).
     if (!isCodeGraphAvailableForWorkspace(graphScope.workspaceId))
       throw codeGraphUnavailableError();
-    built.set(key, target);
+    if (target) built.set(key, target);
     result = await session.instruction(
       'worker.codeGraph.build',
       { graphScope },
@@ -291,6 +300,12 @@ export async function buildCodeGraphInDaemon(
     throw error;
   }
   if (result.kind === 'worktree') record(result.generation ?? null);
+  if (result.kind === 'workspace_base')
+    for (const { event, mode } of result.startupEvents ?? [])
+      recordRealisticStartupPerformanceEvent(
+        `startup:code-graph-base:${event}`,
+        mode && { mode },
+      );
   return result;
 }
 
@@ -444,16 +459,45 @@ export async function readCodeGraphScopeInDaemon<
   }
 }
 
+/**
+ * The daemon route gateway returned by the Lane 7 seam (CAN-9913). Each field
+ * is a function already owned by this module; callers that resolve the gateway
+ * through `getDaemonDomainRoute(DAEMON_DOMAIN_IDS.codeGraph)` get the same
+ * per-module state without taking a dynamic import.
+ */
+export interface CodeGraphDaemonRoute {
+  buildCodeGraphInDaemon: typeof buildCodeGraphInDaemon;
+  queryCodeGraphInDaemon: typeof queryCodeGraphInDaemon;
+  readCodeGraphScopeInDaemon: typeof readCodeGraphScopeInDaemon;
+  cancelUnavailableDaemonCodeGraphBuilds: typeof cancelUnavailableDaemonCodeGraphBuilds;
+  drainDaemonCodeGraphWorktree: typeof drainDaemonCodeGraphWorktree;
+  noteDaemonCodeGraphFallback: typeof noteDaemonCodeGraphFallback;
+}
+
+/**
+ * Returns the daemon route gateway when this platform hosts code-graph work
+ * in the daemon, or `null` on ineligible platforms (CAN-9913). Called by
+ * the Lane 7 cutover factory; the gateway wraps this module's functions so
+ * callers avoid a dynamic import.
+ */
+export function createCodeGraphDaemonRoute(): CodeGraphDaemonRoute | null {
+  if (!isDaemonCodeGraphPlatformEligible(hostPlatform())) return null;
+  return {
+    buildCodeGraphInDaemon,
+    queryCodeGraphInDaemon,
+    readCodeGraphScopeInDaemon,
+    cancelUnavailableDaemonCodeGraphBuilds,
+    drainDaemonCodeGraphWorktree,
+    noteDaemonCodeGraphFallback,
+  };
+}
+
 const BUILD_STATE_RANK: Readonly<Record<CodeGraphBuildState, number>> = {
   idle: 0,
   queued: 1,
   running: 2,
 };
 
-/**
- * A worktree's source build state across both hosts: the automatic
- * scheduler still builds in process while renderer builds go to the daemon.
- */
 export function combinedCodeGraphBuildState(
   local: CodeGraphBuildState,
   daemon: CodeGraphBuildState,

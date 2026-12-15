@@ -5,18 +5,40 @@ export {
 } from '@canopy/desktop-shared/node/approvals/paths';
 import { basename, dirname, join } from 'node:path';
 import {
+  PRODUCT_DEFAULT_APPROVAL_MODE,
+  SENTINEL_CHAT_PROJECT_IDS,
+  UNRESOLVABLE_TARGET_APPROVAL_MODE,
+  approvalDefaultsFromPreferences,
+  classifyApprovalSurface,
+  defaultsKeyForSurface,
+  leastPermissiveDefaults,
+  lessPermissiveApprovalMode,
+  resolveApprovalMode,
+  type ApprovalSurface,
+  type ResolveApprovalModeInput,
+} from '@canopy/core-runtime/node/agent/approvals/approvals-persistence';
+import {
   CODE_REVIEW_CHAT_PROJECT_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
   STANDALONE_CHAT_PROJECT_ID,
+  type ApprovalDefaults,
+  type ApprovalMode,
   type ApprovalRule,
+  type PreferencesData,
 } from '@canopy/desktop-shared/types';
 import {
   getWorkspaceApprovalsFilePath,
+  readWorkspaceApprovals,
   readWorkspaceApprovalsResult,
 } from '../lib/approvals-persistence';
 import { readPreferencesFileDetailed } from '../lib/preferences-store';
-import { readPreferencesApprovalAuthority } from './rule-revisions';
+import {
+  markApprovalDefaultsChanged,
+  readPreferencesApprovalAuthority,
+} from './rule-revisions';
 import { readWorkspaceApprovalsManifest } from '../lib/workspace-approvals-manifest';
+import { isCoworkWorkspace } from '../lib/workspace-registry';
+import { resolveWorktreeTargetIds } from '../lib/resolve-worktree';
 import { getCodeReviewTargetSync } from '../lib/code-review-registry';
 import { getPlanExploreTargetSync } from '../lib/plan-explore-registry';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
@@ -284,4 +306,174 @@ function protectedNamePath(
   return resolveExistingAncestorPath(dirname(path), basePath).then((folder) =>
     folder === undefined ? undefined : join(folder, basename(path)),
   );
+}
+
+/*
+ * Electron main's approval mode resolution and surface-default write barriers
+ * (CAN-3166). Hosted beside approval rule sources so main's bundle stays flat;
+ * `../lib/approval-mode-resolution` re-exports these for every importer.
+ */
+export {
+  PRODUCT_DEFAULT_APPROVAL_MODE,
+  UNRESOLVABLE_TARGET_APPROVAL_MODE,
+  approvalDefaultsFromPreferences,
+  defaultsKeyForSurface,
+  lessPermissiveApprovalMode,
+  resolveApprovalMode,
+  type ApprovalSurface,
+  type ResolveApprovalModeInput,
+};
+
+const pendingApprovalDefaultWrites = new Map<
+  keyof ApprovalDefaults,
+  Set<Promise<void>>
+>();
+
+/**
+ * Registers a surface-default write before it waits for the serialized
+ * preferences queue. Resolved-default reads wait for these barriers so they
+ * cannot permanently stamp the previous disk value onto a newly created tab.
+ */
+export function beginPendingApprovalDefaultWrite(
+  surface: keyof ApprovalDefaults,
+): () => void {
+  let resolveWrite: (() => void) | undefined;
+  const completion = new Promise<void>((resolve) => {
+    resolveWrite = resolve;
+  });
+  const writes = pendingApprovalDefaultWrites.get(surface) ?? new Set();
+  writes.add(completion);
+  pendingApprovalDefaultWrites.set(surface, writes);
+  markApprovalDefaultsChanged();
+  let active = true;
+
+  return (): void => {
+    if (!active) {
+      return;
+    }
+    active = false;
+    markApprovalDefaultsChanged();
+    writes.delete(completion);
+    if (writes.size === 0) {
+      pendingApprovalDefaultWrites.delete(surface);
+    }
+    resolveWrite?.();
+  };
+}
+
+export interface ApprovalPreferencesRead {
+  preferences: PreferencesData;
+  defaults: ApprovalDefaults;
+}
+
+/** Drains same-surface writes, including writes registered while waiting. */
+export function waitForPendingApprovalDefaultWrites(
+  surface: keyof ApprovalDefaults,
+): Promise<void> {
+  const pendingWrites = pendingApprovalDefaultWrites.get(surface);
+  if (!pendingWrites) {
+    return Promise.resolve();
+  }
+  return Promise.all(Array.from(pendingWrites)).then(() =>
+    waitForPendingApprovalDefaultWrites(surface),
+  );
+}
+
+/**
+ * Drains every same-surface write that joins before the committed read starts.
+ * The defaults are derived as soon as that read completes so acknowledging a
+ * recovery notification cannot retroactively make a degraded result trusted.
+ * Only the defaults fail closed; launch settings keep the served last-good.
+ * After an unconfirmed preferences save, each default is the less permissive
+ * of the file's and the last confirmed one.
+ */
+export function readApprovalPreferencesForSurface(
+  surface: ApprovalSurface,
+): Promise<ApprovalPreferencesRead> {
+  const surfaceKey = defaultsKeyForSurface(surface);
+  const pendingWrites = pendingApprovalDefaultWrites.get(surfaceKey);
+  if (pendingWrites) {
+    return Promise.all(Array.from(pendingWrites)).then(() =>
+      readApprovalPreferencesForSurface(surface),
+    );
+  }
+  return readPreferencesApprovalAuthority(() =>
+    readPreferencesFileDetailed({ includeServed: true }),
+  ).then(({ value: { preferences, authority, served }, confirmed }) => {
+    const defaults = approvalDefaultsFromPreferences(
+      authority === 'unreadable' ? null : preferences,
+    );
+    return {
+      preferences: served ?? preferences,
+      defaults:
+        confirmed === undefined
+          ? defaults
+          : leastPermissiveDefaults(defaults, confirmed.approvalDefaults),
+    };
+  });
+}
+
+export async function resolveApprovalDefaultForWorkspace(
+  resolvedProjectId: string,
+): Promise<ApprovalMode> {
+  const surface = surfaceForChat(resolvedProjectId);
+  const [workspaceApprovals, manifest, approvalPreferences] = await Promise.all(
+    [
+      readWorkspaceApprovals(resolvedProjectId),
+      readWorkspaceApprovalsManifest(resolvedProjectId),
+      readApprovalPreferencesForSurface(surface),
+    ],
+  );
+  return resolveApprovalMode({
+    workspaceDefault: workspaceApprovals.defaultMode,
+    canopyJsonDefault: manifest.defaultMode,
+    surface,
+    defaults: approvalPreferences.defaults,
+  });
+}
+
+/**
+ * Resolves a main-process-owned chat's effective mode from the same persisted
+ * sources used by the renderer. Portal sends have no renderer available to
+ * pre-resolve and stamp this value onto a newly created tab.
+ */
+export async function resolvePersistedApprovalMode(
+  projectId: string,
+  worktreeId: string,
+  tabMode?: ApprovalMode,
+): Promise<ApprovalMode> {
+  if (tabMode !== undefined) {
+    return tabMode;
+  }
+  const target = resolveWorktreeTargetIds(projectId, worktreeId);
+  if (!target) {
+    // A read failure, not a user default: stay fail-closed.
+    return UNRESOLVABLE_TARGET_APPROVAL_MODE;
+  }
+  return resolveApprovalDefaultForWorkspace(target.projectId);
+}
+
+/**
+ * Maps a chat's `(projectId, worktreeId)` pair onto the workspace id that owns
+ * its approval settings, collapsing the code-review, plan-explore, and legacy
+ * cowork sentinels onto their real workspace. Returns `undefined` when the
+ * sentinel cannot be resolved, so callers fail closed rather than writing or
+ * reading approval state against a sentinel id.
+ */
+export function resolveApprovalProjectId(
+  projectId: string,
+  worktreeId?: string,
+): string | undefined {
+  if (!SENTINEL_CHAT_PROJECT_IDS.has(projectId)) {
+    return projectId;
+  }
+  if (!worktreeId) {
+    return undefined;
+  }
+  return resolveWorktreeTargetIds(projectId, worktreeId)?.projectId;
+}
+
+/** Classifies a chat's owning project/workspace id into an `ApprovalSurface`. */
+export function surfaceForChat(projectId: string): ApprovalSurface {
+  return classifyApprovalSurface(projectId, isCoworkWorkspace);
 }

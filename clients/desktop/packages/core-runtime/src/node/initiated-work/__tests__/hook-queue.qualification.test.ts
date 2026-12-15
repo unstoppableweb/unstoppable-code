@@ -56,7 +56,12 @@ function open(): void {
     writeFileAtomically: (path, text): Promise<void> => writeFile(path, text),
     quarantine: (path): Promise<void> => rename(path, `${path}.damaged-${now}`),
   });
-  queue = new HookQueue({ operations, payloads });
+  queue = new HookQueue({
+    operations,
+    payloads,
+    cancelPipeline: (operationId, queueId): Promise<boolean> =>
+      operations.cancelQueuedPipeline(operationId, queueId),
+  });
 }
 async function enqueue(input = request): Promise<string> {
   const result = await queue.enqueue(input);

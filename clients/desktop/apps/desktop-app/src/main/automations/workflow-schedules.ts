@@ -29,6 +29,7 @@ import {
   loadPipelinePluginCollectionPreferences,
   savePipelinePluginCollectionPreferences,
 } from '@canopy/execution-engine/node/pipelines/plugin-collection-store';
+import { inspectStoredPipelineDocument } from '@canopy/execution-engine/pipelines/store';
 import type {
   PipelineInfo,
   PipelinePackageRef,
@@ -48,15 +49,24 @@ import {
   markUserPipelineAgentHidden,
   markUserPipelineWorkflowPage,
   personTakeoverHolds,
+  pipelineMarkerRefusalMessage,
   readPipelineLocalMetadata,
   releaseUserPipelineOwnerAutomation,
-  userPipelineLocalMetadataSnapshot,
   setUserPipelineOwnerAutomation,
   type PipelineLocalMetadata,
 } from '../pipelines/pipeline-local-metadata-store';
-import { runsAsAuthor } from './chat-automation-native-grant';
+import {
+  runsAsAuthor,
+  type OwnedPipelineFacts,
+} from './chat-automation-native-grant';
 import { ownsOrchestratorPromptPipeline } from './owned-pipeline';
 import { firesLocally } from './cloud-schedules';
+import {
+  isReviewHeld,
+  isSharedBotWorkflowId,
+  REVIEW_HOLD_UNFINISHED_MESSAGE,
+  REVIEW_HOLD_WORKFLOW_MESSAGE,
+} from './review-hold';
 
 type PipelineAction = Extract<AutomationAction, { type: 'worktree_pipeline' }>;
 
@@ -121,6 +131,21 @@ export function userPipelineMetadata(
     source: 'user',
     value: pipelineId,
   });
+}
+
+/**
+ * What `ownedPipelineAuthority` judges `content` by (CAN-9959): `content` is
+ * the pipeline's stored one, which the caller has read.
+ */
+export function ownedPipelineFacts(
+  pipelineId: string,
+  content: OwnedPipelineFacts['content'],
+): OwnedPipelineFacts {
+  return {
+    metadata: userPipelineMetadata(pipelineId),
+    content,
+    writerKnown: pipelineMarkerRefusalMessage(pipelineId) === undefined,
+  };
 }
 
 /**
@@ -222,6 +247,78 @@ export function pipelineSchedules(
   );
 }
 
+/**
+ * CAN-9550: why a shared Bot's workflow is held for review, or `undefined`
+ * when it isn't. The one decision every run and every write that could lead
+ * to one asks. It is held while every record that runs it is: one the person
+ * turned on means they reviewed this text, because an Update holds them all
+ * before it writes another. With no record, only a page the person kept is
+ * theirs; any other is an Add or Update that stopped before its routine.
+ *
+ * A run asks after it has read the text it will run, never before.
+ */
+export function reviewHeldWorkflowRefusal(
+  activities: readonly ScheduledActivity[],
+  pipelineId: string,
+): string | undefined {
+  if (!isSharedBotWorkflowId(pipelineId)) return undefined;
+  const schedules = pipelineSchedules(activities, pipelineId);
+  if (schedules.length > 0)
+    return schedules.every(isReviewHeld)
+      ? REVIEW_HOLD_WORKFLOW_MESSAGE
+      : undefined;
+  return userPipelineMetadata(pipelineId).workflowPage === true
+    ? undefined
+    : REVIEW_HOLD_UNFINISHED_MESSAGE;
+}
+
+/** {@link reviewHeldWorkflowRefusal} of the stored records. */
+export async function storedReviewHoldRefusal(
+  pipelineId: string,
+): Promise<string | undefined> {
+  // Any other workflow never waits for the records.
+  return isSharedBotWorkflowId(pipelineId)
+    ? reviewHeldWorkflowRefusal(await storedActivities(), pipelineId)
+    : undefined;
+}
+
+/**
+ * CAN-9550: what a plain delete of `activity` does to a workflow it holds
+ * for review. `refuse`: the workflow would stay with nothing holding it.
+ * `with-workflow`: the workflow goes too, and first, so a delete that stops
+ * never leaves it alone. `undefined`: nothing to hold. The other records are
+ * counted as the claim rule counts them.
+ */
+export function heldWorkflowDelete(
+  activities: readonly ScheduledActivity[],
+  activity: ScheduledActivity,
+  keepPipeline: boolean,
+): { pipelineId: string; way: 'refuse' | 'with-workflow' } | undefined {
+  const pipelineId = scheduledUserPipelineId(activity);
+  if (
+    pipelineId === undefined ||
+    !isReviewHeld(activity) ||
+    !isSharedBotWorkflowId(pipelineId) ||
+    activities.some(
+      ({ id, action }) =>
+        id !== activity.id &&
+        action.type === 'worktree_pipeline' &&
+        action.pipelineId === pipelineId &&
+        (action.pipelineSource ?? 'user') === 'user',
+    )
+  )
+    return undefined;
+  // Nothing left to run, as after a delete that stopped once it was gone.
+  const { kind } = inspectStoredPipelineDocument(pipelineId);
+  if (kind === 'absent' || kind === 'unlisted') return undefined;
+  const owns =
+    userPipelineMetadata(pipelineId).ownerAutomationId === activity.id;
+  return {
+    pipelineId,
+    way: owns && !keepPipeline ? 'with-workflow' : 'refuse',
+  };
+}
+
 /** The live record the pipeline's owner marker names, if it still runs it. */
 export function pipelineOwnerRecord(
   activities: readonly ScheduledActivity[],
@@ -264,13 +361,16 @@ export function installedPipelineOwner(
  * The refusal for a schedule written by `author` (an agent, else a person)
  * starting to target `pipelineId` (create or retarget), or `undefined`.
  * CAN-6065: a workflow takes any number of schedules, except an agent's on
- * one someone installed or another agent was granted.
+ * one someone installed or another agent was granted. CAN-9550: none joins
+ * one held for review, which a schedule that isn't held would release.
  */
 export function addedScheduleRefusal(
   activities: readonly ScheduledActivity[],
   pipelineId: string,
   author: PipelineAgentAuthor | undefined,
 ): string | undefined {
+  const held = reviewHeldWorkflowRefusal(activities, pipelineId);
+  if (held !== undefined) return held;
   if (author === undefined) return undefined;
   const metadata = userPipelineMetadata(pipelineId);
   if (
@@ -457,9 +557,30 @@ export function claimInstalledPipeline(
     activity.installedFrom?.bundledPipelineLocalId !== action.pipelineId
   )
     return false;
-  const pipelineId = action.pipelineId;
-  const metadata = userPipelineMetadata(pipelineId);
+  return claimPipelineForSchedule(activities, activity, action.pipelineId);
+}
+
+/**
+ * Whether the one claim rule (CAN-7285, and a shared Bot's workflow
+ * routine, CAN-9550) leaves the user pipeline `pipelineId` as it is for
+ * `activity`: one it doesn't run, one it owns already, one a live record
+ * already owns, one kept as a workflow page or hidden from agents, one
+ * another record also runs, and one not stored.
+ */
+export function pipelineClaimSettled(
+  activities: readonly ScheduledActivity[],
+  activity: ScheduledActivity,
+  pipelineId: string,
+): boolean {
+  const { action } = activity;
   if (
+    action.type !== 'worktree_pipeline' ||
+    action.pipelineSource !== 'user' ||
+    action.pipelineId !== pipelineId
+  )
+    return true;
+  const metadata = userPipelineMetadata(pipelineId);
+  return (
     metadata.ownerAutomationId === activity.id ||
     metadata.workflowPage === true ||
     metadata.agentHidden === true ||
@@ -475,8 +596,21 @@ export function claimInstalledPipeline(
           other.action.pipelineSource === 'user'),
     ) ||
     !getStoredPipelineBySource('user', pipelineId).success
-  )
-    return false;
+  );
+}
+
+/**
+ * Records `activity` as the owner of the user pipeline `pipelineId` it runs,
+ * so the Library hides the pipeline and deleting the activity deletes it,
+ * unless {@link pipelineClaimSettled}. Returns whether this call recorded
+ * the marker.
+ */
+export function claimPipelineForSchedule(
+  activities: readonly ScheduledActivity[],
+  activity: ScheduledActivity,
+  pipelineId: string,
+): boolean {
+  if (pipelineClaimSettled(activities, activity, pipelineId)) return false;
   setUserPipelineOwnerAutomation(pipelineId, activity.id);
   return userPipelineMetadata(pipelineId).ownerAutomationId === activity.id;
 }
@@ -912,7 +1046,6 @@ export async function withWorkflowPageInfo(
       installedDistributionMode(record.distributionMode),
     ]),
   );
-  const metadataFor = userPipelineLocalMetadataSnapshot();
   return Promise.all(
     rows.map(async (rawRow) => {
       if (rawRow.source !== 'user') return rawRow;
@@ -949,30 +1082,9 @@ export async function withWorkflowPageInfo(
           : automationPackage
             ? { ...facts, approved: false, automationPackage: true as const }
             : facts;
-      // CAN-8019: an agent's last write refuses its schedules' artifact
-      // grants; the page offers the person a takeover of the saved content.
-      // Only a schedule offers it, so a workflow with none reads nothing.
-      // One whose runs keep the agent's grant is taken over by saving its
-      // steps instead, as Approve for schedules refuses it.
-      const metadata = metadataFor(row.id);
-      const agentWritten =
-        metadata.agentAuthor !== undefined &&
-        !isAgentGrantedPipeline(metadata) &&
-        pipelineSchedules(activities, row.id).length > 0
-          ? (facts ?? (await scheduleApprovalFacts(row.id)))
-          : undefined;
       const workflowPage = {
         ...page,
         ...(scheduleApproval ? { scheduleApproval } : {}),
-        ...(agentWritten
-          ? {
-              agentWritten: {
-                revision: agentWritten.revision,
-                contentDigest: agentWritten.contentDigest,
-                packageDigest: agentWritten.packageDigest,
-              },
-            }
-          : {}),
       };
       const workflowCallers = callers.get(row.id);
       const workflowTriggerCallers = triggerCallers.get(row.id);

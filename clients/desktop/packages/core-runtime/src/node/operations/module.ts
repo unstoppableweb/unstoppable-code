@@ -1,4 +1,5 @@
 import {
+  CORE_PIPELINE_QUEUE_INSTRUCTION_DEFINITIONS,
   CORE_OPERATION_LEDGER_INSTRUCTION_DEFINITIONS,
   CORE_OPERATION_LEDGER_QUERY_DEFINITIONS,
   CORE_OPERATION_LEDGER_STREAM_DEFINITIONS,
@@ -29,6 +30,7 @@ export const CORE_OPERATION_OPERATIONS: readonly string[] = [
   // The ledger owner's internal operations (CAN-6986 L3), bound to its lease.
   ...Object.keys(CORE_OPERATION_LEDGER_QUERY_DEFINITIONS),
   ...Object.keys(CORE_OPERATION_LEDGER_INSTRUCTION_DEFINITIONS),
+  ...Object.keys(CORE_PIPELINE_QUEUE_INSTRUCTION_DEFINITIONS),
   ...Object.keys(CORE_OPERATION_LEDGER_STREAM_DEFINITIONS),
 ];
 
@@ -63,6 +65,7 @@ export function createCoreOperationModule(
       instructions: {
         ...OPERATION_INSTRUCTION_DEFINITIONS,
         ...CORE_OPERATION_LEDGER_INSTRUCTION_DEFINITIONS,
+        ...CORE_PIPELINE_QUEUE_INSTRUCTION_DEFINITIONS,
       },
       streams: {
         ...OPERATION_STREAM_DEFINITIONS,
@@ -71,7 +74,16 @@ export function createCoreOperationModule(
     },
     handlers: {
       queries: { ...handlers.queries, ...ledger.queries },
-      instructions: { ...handlers.instructions, ...ledger.instructions },
+      instructions: {
+        ...handlers.instructions,
+        ...ledger.instructions,
+        'core.pipeline.execution.queued.cancel': async ({
+          operationId,
+          queueId,
+        }) => ({
+          cancelled: await service.cancelQueuedPipeline(operationId, queueId),
+        }),
+      },
       streams: { ...handlers.streams, ...ledger.streams },
     },
   });

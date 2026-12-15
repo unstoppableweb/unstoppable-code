@@ -38,22 +38,10 @@ export function ComposerPanel({
   );
 }
 
-export function AgentActivityPanel({
-  active,
-  ...props
-}: Omit<ComponentPropsWithRef<'section'>, 'className'> & {
-  readonly active: boolean;
-}): JSX.Element {
-  return (
-    <section
-      {...props}
-      className={
-        active
-          ? 'mx-auto w-full max-w-[var(--chat-composer-shell-width)] chat-width-transition shrink-0 border-t bg-base px-4 py-2'
-          : 'flex flex-col px-3'
-      }
-    />
-  );
+export function AgentActivityPanel(
+  props: Omit<ComponentPropsWithRef<'section'>, 'className'>,
+): JSX.Element {
+  return <section {...props} className="flex flex-col px-3" />;
 }
 
 /**

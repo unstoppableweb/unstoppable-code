@@ -9,18 +9,18 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { claudeNativeMemoryOptions } from '@canopy/execution-engine/node/lib/native-memory';
 import { readLocalMemoryEnabledPreference } from '../lib/preferences-store';
-import type { ClaudeCompatibleInvocation } from './claude-session';
+import type { ClaudeCompatibleInvocation } from '@canopy/desktop-shared/node/agent/providers/claude/claude-session';
 import { spawnClaudeCodeProcessOffMain } from './claude-process-host-runner';
 import {
   getBundledClaudeBinaryPath,
   getBundledRgBinaryPath,
   getEnhancedEnv,
 } from '../pipelines/config-paths';
-import { discoverProjectSlashCommands } from './project-slash-command-discovery';
+import { discoverProjectSlashCommands } from '@canopy/desktop-shared/node/agent/project-slash-command-discovery';
 import {
   resolveClaudeModAdmissionLaunch,
   type ClaudeModLaunchPluginRequest,
-} from './claude-mod-admission-launch';
+} from '@canopy/desktop-shared/node/claude/claude-mod-admission-launch';
 import { mergeClaudeModAdmissionSettings } from '@canopy/execution-engine/node/plugins/claude-mod-admission';
 
 export interface DiscoveryResult {

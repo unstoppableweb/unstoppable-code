@@ -3,7 +3,8 @@
 import type { JSX, ReactNode } from 'react';
 import {
   DetailMoreMenu,
-  Dot,
+  ProviderStatusDot,
+  type ProviderStatusDotTone,
   SettingsMarkLabel,
   SettingsRowsRow,
   StatusLabel,
@@ -91,14 +92,22 @@ export interface MessagingAppRowProps {
   readonly privateTitle?: boolean;
   /** The row's one line of state. */
   readonly state: ReactNode;
-  /** The state is a problem: drawn in the attention ink. */
+  /**
+   * The state is a problem the person must fix (the link needs attention):
+   * drawn in the attention ink, with a red dot.
+   */
   readonly attention?: boolean;
   /**
    * The link starts work now: active, available, on an online computer that
-   * is listening. In the Connected list it puts the connection dot on the
-   * mark; a paused, offline or not-listening row says so in its state line.
+   * is listening. In the Connected list its dot is green; a paused, offline
+   * or not-listening row's dot is grey, and its state line says why.
    */
   readonly working?: boolean;
+  /**
+   * Overrides the dot the row's list and state imply; `null` shows none,
+   * for a row whose state isn't known (its read failed).
+   */
+  readonly dot?: ProviderStatusDotTone | null;
   /** A short label after the state, such as "Needs update". */
   readonly badge?: ReactNode;
   /** At most one button that fixes the row, or connects it. */
@@ -132,6 +141,7 @@ export function MessagingAppRow({
   state,
   attention = false,
   working = false,
+  dot,
   badge,
   fix,
   menu,
@@ -142,7 +152,19 @@ export function MessagingAppRow({
   children,
 }: MessagingAppRowProps): JSX.Element {
   const privacy = useSettingsPrivacy();
-  const live = useMessagingAppList() === 'connected' && working;
+  const list = useMessagingAppList();
+  // The dot after the name (forms.md: a connection row shows its state as a
+  // dot after its name). An Available row was never connected: a ring.
+  // Outside the section (a lab), a row with a menu is a linked identity.
+  const linked = list === null ? menu !== undefined : list === 'connected';
+  const implied: ProviderStatusDotTone = !linked
+    ? 'signed-out'
+    : attention
+      ? 'failed'
+      : working
+        ? 'connected'
+        : 'idle';
+  const tone = dot === undefined ? implied : dot;
   const items = menu === undefined ? [] : menuItems(menu, testIdPrefix);
   const name =
     privacy.blockClassName === '' || menuFallbackName === undefined
@@ -153,20 +175,7 @@ export function MessagingAppRow({
       dataTestId={`${testIdPrefix}-row`}
       label={
         <SettingsMarkLabel
-          mark={
-            live ? (
-              <span className="relative flex size-4">
-                <MessagingChannelMark channel={channel} />
-                <Dot
-                  tone="success"
-                  data-testid={`${testIdPrefix}-connected-dot`}
-                  className="absolute -bottom-0.5 -right-0.5"
-                />
-              </span>
-            ) : (
-              <MessagingChannelMark channel={channel} />
-            )
-          }
+          mark={<MessagingChannelMark channel={channel} />}
           title={
             <span
               className={withPrivacyClass(
@@ -177,6 +186,14 @@ export function MessagingAppRow({
             >
               {title}
             </span>
+          }
+          status={
+            tone === null ? undefined : (
+              <ProviderStatusDot
+                tone={tone}
+                data-testid={`${testIdPrefix}-status-dot`}
+              />
+            )
           }
           subtitle={
             <span

@@ -12,12 +12,33 @@ import {
   type CanopyCloudAccountPublicState,
 } from '../types';
 import {
+  parseOrgGatewayModelId,
   resolveGatewayModelEntry,
   resolveOrgGatewayOrganizationId,
 } from '@canopy/execution-engine/lib/gateway-model-availability';
 import { normalizeUuid } from '@canopy/execution-engine/lib/workspace-owner';
 import { findEquivalentModel, modelIdentityKey } from './model-identity';
 
+/**
+ * One switched-on gateway of an owner (CAN-10012). `gatewayId` is absent
+ * from older servers and for the device gateway; such an owner has only its
+ * default.
+ */
+export interface OwnerModelGatewayRoute {
+  gatewayId?: string;
+  displayName?: string;
+  baseUrl: string;
+  /** The preset a custom URL belongs to, which picks discovery and adapter. */
+  gatewayKind?: AiGatewayKind;
+  models: readonly ModelGatewayModel[];
+}
+
+/**
+ * An owner's AI gateways. The flat fields describe the default gateway, as
+ * the account's single-gateway fields do; `gateways` lists every switched-on
+ * gateway, the default first. Only-mode and prompt cache passthrough are
+ * owner-level and apply to all of them.
+ */
 export interface OrganizationModelGateway {
   organizationName: string;
   displayName?: string;
@@ -28,6 +49,48 @@ export interface OrganizationModelGateway {
   promptCachePassthrough: boolean;
   models: readonly ModelGatewayModel[];
   unavailable: boolean;
+  gateways: readonly OwnerModelGatewayRoute[];
+}
+
+/** One gateway as a route, from the policy that carries it. */
+function gatewayRoute(policy: {
+  gatewayId?: string;
+  displayName?: string;
+  baseUrl: string;
+  gatewayKind?: AiGatewayKind;
+  models: readonly ModelGatewayModel[];
+}): OwnerModelGatewayRoute {
+  return {
+    ...(policy.gatewayId ? { gatewayId: policy.gatewayId } : {}),
+    ...(policy.displayName ? { displayName: policy.displayName } : {}),
+    baseUrl: policy.baseUrl,
+    ...(policy.gatewayKind ? { gatewayKind: policy.gatewayKind } : {}),
+    models: policy.models,
+  };
+}
+
+/**
+ * The owner's gateway that serves `modelGatewayId` (a saved model's `id`,
+ * unique across the owner's gateways). Undefined when no switched-on gateway
+ * lists it.
+ */
+export function findOwnerGatewayForModel(
+  gateway: OrganizationModelGateway | undefined,
+  modelGatewayId: string,
+): OwnerModelGatewayRoute | undefined {
+  return gateway?.gateways.find((route) =>
+    route.models.some((model) => model.id === modelGatewayId),
+  );
+}
+
+/** The owner's gateway with this id; absent `gatewayId` names the default. */
+export function findOwnerGateway(
+  gateway: OrganizationModelGateway | undefined,
+  gatewayId: string | undefined,
+): OwnerModelGatewayRoute | undefined {
+  if (!gateway) return undefined;
+  if (gatewayId === undefined) return gateway.gateways[0];
+  return gateway.gateways.find((route) => route.gatewayId === gatewayId);
 }
 
 export interface ModelGatewayIndex {
@@ -148,6 +211,7 @@ export function resolveModelGatewayIndex(
     | 'modelGatewayEnforcementUnavailable'
     | 'personalOrganizationId'
     | 'personalModelGateway'
+    | 'personalModelGateways'
     | 'personalModelGatewayEnforcementUnavailable'
   > | null,
   localGateway?: PersonalModelGatewayProjection | null,
@@ -157,11 +221,26 @@ export function resolveModelGatewayIndex(
   for (const setting of account?.enforcedSettings ?? []) {
     const organizationId = normalizeUuid(setting.organizationId);
     if (!organizationId) continue;
-    const gateway = setting.policies.find(
+    // One policy per offered and switched-on gateway, the default first
+    // (CAN-10011); an older server sends only the default.
+    const policies = setting.policies.filter(
       (policy) => policy.kind === 'model-gateway',
     );
+    const gateway = policies[0];
     const previous = byOrganization.get(organizationId);
     const gatewayKind = gateway ? gateway.gatewayKind : previous?.gatewayKind;
+    const seen = new Set<string>();
+    const gateways = policies.length
+      ? policies
+          // A repeated gateway id is the same gateway; the first wins.
+          .filter((policy) => {
+            if (policy.gatewayId === undefined) return policy === gateway;
+            if (seen.has(policy.gatewayId)) return false;
+            seen.add(policy.gatewayId);
+            return true;
+          })
+          .map(gatewayRoute)
+      : (previous?.gateways ?? []);
     byOrganization.set(organizationId, {
       organizationName: gateway?.displayName ?? setting.organizationName,
       displayName: gateway?.displayName,
@@ -176,6 +255,7 @@ export function resolveModelGatewayIndex(
       unavailable:
         setting.modelGatewayEnforcementUnavailable === true ||
         previous?.unavailable === true,
+      gateways,
     });
   }
   const personal = effectivePersonalModelGateway(
@@ -202,6 +282,7 @@ export function resolveModelGatewayIndex(
       enforced: personalGateway.enforced,
       promptCachePassthrough: personalGateway.promptCachePassthrough,
       unavailable: account?.personalModelGatewayEnforcementUnavailable === true,
+      gateways: personalGatewayRoutes(account, personalGateway),
     });
   }
   return {
@@ -212,6 +293,31 @@ export function resolveModelGatewayIndex(
     byOrganization,
     accountUnavailable: account?.modelGatewayEnforcementUnavailable === true,
   };
+}
+
+/**
+ * Every switched-on Personal gateway, the default first. Only the account's
+ * own list counts, and only while it starts with the routed default: the
+ * device gateway, an older server or a list that disagrees keeps one route.
+ */
+function personalGatewayRoutes(
+  account: Pick<CanopyCloudAccountPublicState, 'personalModelGateways'> | null,
+  personalGateway: PersonalModelGatewayProjection,
+): readonly OwnerModelGatewayRoute[] {
+  const listed = account?.personalModelGateways ?? [];
+  const first = listed[0];
+  if (
+    first === undefined ||
+    first.gatewayId === undefined ||
+    first.gatewayId !== personalGateway.gatewayId ||
+    listed.some(
+      (route) =>
+        normalizeUuid(route.organizationId) !==
+        normalizeUuid(personalGateway.organizationId),
+    )
+  )
+    return [gatewayRoute(personalGateway)];
+  return listed.map(gatewayRoute);
 }
 
 export function gatewayRequirementForOwner(
@@ -319,17 +425,22 @@ export function listPersonalGatewayDefaultModels(
     organizationId,
   );
   const ordered: string[] = [];
-  for (const saved of orderGatewayModelsForDefault(
-    gateway.baseUrl,
-    gateway.gatewayKind,
-    gateway.models,
-  )) {
-    const model = routable.find(
-      (candidate) =>
-        resolveGatewayModelEntry(candidate)?.gatewayId === saved.gatewayId &&
-        !ordered.includes(candidate),
-    );
-    if (model) ordered.push(model);
+  // The default gateway first, then the others in list order (CAN-10010
+  // decision 9). Within a gateway, its own default order. Model ids are
+  // unique across the owner, so each saved model names one registry row.
+  for (const route of gateway.gateways) {
+    for (const saved of orderGatewayModelsForDefault(
+      route.baseUrl,
+      route.gatewayKind,
+      route.models,
+    )) {
+      const model = routable.find(
+        (candidate) =>
+          parseOrgGatewayModelId(candidate)?.modelId === saved.id &&
+          !ordered.includes(candidate),
+      );
+      if (model) ordered.push(model);
+    }
   }
   return ordered;
 }

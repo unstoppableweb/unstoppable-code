@@ -656,11 +656,11 @@ describe('Windows repository command custody', () => {
     },
     60_000,
   );
-  it('matches all fifteen direct Git results and exit statuses with closed native jobs', async () => {
+  it('matches all twenty-one direct Git results and exit statuses with closed native jobs', async () => {
     writeFileSync(path.join(dir, 'tracked.dat'), 'two\n');
     const witness = createWindowsClosureWitness();
     await witness.run(async () => {
-      for (const value of fifteenReads()) {
+      for (const value of manifestReads()) {
         const command = read(value);
         const plan = planGitReadCommand(os, command, environment());
         const direct = git(...plan.args);
@@ -677,18 +677,38 @@ describe('Windows repository command custody', () => {
       expect(
         await run(read({ kind: 'object-exists', object: '0'.repeat(40) })),
       ).toMatchObject({ code: 1, pipes: 'closed' });
+      expect(
+        await run(read({ kind: 'ref-object', ref: 'refs/heads/missing' })),
+      ).toMatchObject({ code: 1, pipes: 'closed' });
+      expect(
+        await run(
+          read({
+            kind: 'origin-ref-object',
+            branchRef: 'refs/heads/missing',
+          }),
+        ),
+      ).toMatchObject({ code: 1, pipes: 'closed' });
+      expect(
+        await run(read({ kind: 'merge-base', ref: 'refs/heads/missing' })),
+      ).toMatchObject({ code: 128, pipes: 'closed' });
     });
     expect(witness.accepts(witness.finalize())).toBe(true);
   }, 60_000);
 
-  function fifteenReads(): GitRepositoryRead[] {
+  function manifestReads(): GitRepositoryRead[] {
     return [
+      { kind: 'symbolic-head' },
+      { kind: 'ref-object', ref: 'refs/heads/main' },
+      { kind: 'origin-ref-object', branchRef: 'refs/heads/main' },
+      { kind: 'merge-base', ref: 'refs/remotes/origin/main' },
+      { kind: 'head-commit' },
       { kind: 'branch-refs' },
       { kind: 'common-dir' },
       { kind: 'worktree-list' },
       { kind: 'origin-url' },
       { kind: 'remote-names' },
       { kind: 'git-dir' },
+      { kind: 'toplevel' },
       { kind: 'remote-head' },
       { kind: 'origin-head' },
       { kind: 'origin-branch', branch: 'main' },
@@ -1395,7 +1415,7 @@ describe('Windows repository command custody', () => {
       });
       writeFileSync(path.join(dir, 'tracked.dat'), 'two\n');
       await witness.run(async () => {
-        for (const value of fifteenReads()) {
+        for (const value of manifestReads()) {
           const command = read(value);
           const plan = planGitReadCommand(os, command, environment());
           expect(
@@ -1464,6 +1484,48 @@ describe('Windows repository command custody', () => {
         ),
       });
       expect(witness.accepts(witness.finalize())).toBe(false);
+    },
+  );
+
+  it.each([
+    { kind: 'blob-size', revision: 'HEAD', filePath: 'tracked.dat' },
+    { kind: 'ref-object', ref: 'refs/heads/main', isolated: true },
+    { kind: 'merge-base', ref: 'refs/heads/main', isolated: true },
+    { kind: 'origin-head', isolated: true },
+    { kind: 'remote-head', isolated: true },
+    {
+      kind: 'path-numstat',
+      range: { kind: 'worktree', base: 'HEAD' },
+      filePath: 'tracked.dat',
+    },
+  ] as const)(
+    'CAN-9912 refuses a contained-only %o read whose launch started nothing, never running it uncontained',
+    async (value) => {
+      const starts: string[] = [];
+      const target = runner({
+        createWindowsProcesses: (): PlatformExecutionProcessServices => ({
+          start: (request): Promise<never> => {
+            starts.push(request.executable);
+            return Promise.reject(
+              new ExecutionProcessError('unavailable', 'fixture'),
+            );
+          },
+          shutdown: (): Promise<void> => Promise.resolve(),
+        }),
+      });
+      await expect(
+        target.run(
+          gitRepositoryCommandFor('win32', value)(portable(gitExecutable)),
+          {
+            cwd: portable(repo),
+            environment: requestEnvironment(),
+            deadlineAt: performance.now() + 10_000,
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'unsupported_command' });
+      // One job launch; no uncontained spawn followed it.
+      expect(starts).toHaveLength(1);
+      expect(await target.whenIdle(AbortSignal.timeout(10_000))).toBe('idle');
     },
   );
 
@@ -1746,4 +1808,61 @@ describe('Windows repository command custody', () => {
     expect(() => process.kill(survivor, 0)).toThrow();
     expect(witness.accepts(witness.finalize())).toBe(false);
   }, 30_000);
+});
+
+// CAN-9912: a command that ran out of time and whose cleanup then failed is
+// still reported as out of time, so a caller never mistakes it for Git's
+// answer or for an unusable Git.
+describe('Windows expiry behind unconfirmed cleanup (CAN-9912)', () => {
+  it.each([
+    [-1, 'deadline_exceeded'],
+    [1, 'timeout'],
+  ] as const)(
+    'keeps the expiry when cleanup fails, request stop offset %s ms',
+    async (offset, code) => {
+      jest.useFakeTimers();
+      try {
+        let rejectStart: (reason: unknown) => void = () => undefined;
+        const lost = new ExecutionProcessError('unavailable', 'lost proof');
+        const target = runner({
+          createWindowsProcesses: (): PlatformExecutionProcessServices => ({
+            start: () =>
+              new Promise((_, reject) => {
+                rejectStart = reject;
+              }),
+            shutdown: (): Promise<void> => {
+              rejectStart(
+                new ExecutionProcessError('unavailable', 'stopped startup'),
+              );
+              return Promise.reject(lost);
+            },
+          }),
+        });
+        // Lost cleanup proof never reports idle again.
+        runners.splice(runners.indexOf(target), 1);
+        const work = target
+          .run(
+            {
+              kind: 'git-inside-work-tree',
+              executable: portable(gitExecutable),
+            },
+            {
+              cwd: portable(repo),
+              environment: requestEnvironment(),
+              // The command's own 5 s cap, as above.
+              deadlineAt: performance.now() + 7000 + offset,
+            },
+          )
+          .catch((error: unknown) => error);
+        await jest.advanceTimersByTimeAsync(5000);
+        expect(await work).toMatchObject({
+          code: 'cleanup_unconfirmed',
+          failure: lost,
+          expired: code,
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+  );
 });

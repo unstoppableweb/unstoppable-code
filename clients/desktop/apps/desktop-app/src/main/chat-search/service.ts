@@ -1,3 +1,4 @@
+import '../lib/chat-storage-host-ports';
 import { readErrorClassification } from '@canopy/protocol/app-errors';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
@@ -5,8 +6,9 @@ import type { ChildSearchDocumentIdentity } from './child-text';
 import type { ChildSearchDirtyNotification } from '../services/chat-state-v2-repository';
 import type { ChatTabsWriteDelta } from '../lib/chat-tabs';
 import { getStandaloneHistoryStorage } from '../lib/standalone-history';
+import '../lib/chat-storage-host-ports';
 import { ChatStorageV2 } from '../lib/chat-storage-v2';
-import { ChatTranscriptIntegrityError } from '../lib/chat-transcript-log';
+import { ChatTranscriptIntegrityError } from '@canopy/core-runtime/node/chat/storage/chat-transcript-log';
 import { ChatStateV2Backend } from '../services/chat-state-v2-backend';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { basename, dirname, join, sep } from 'node:path';
@@ -303,7 +305,7 @@ async function registeredCustomBotProjectIds(): Promise<readonly string[]> {
   try {
     const { isBotsExperimentEnabled } = await import('../bots/gate');
     if (!isBotsExperimentEnabled()) return [];
-    const { getBotRegistryStore } = await import('../bots/registry-store');
+    const { getBotRegistryStore } = await import('../bots/store-runtime');
     const store = getBotRegistryStore();
     await store.loadForRead();
     return store
@@ -946,23 +948,6 @@ export class ChatSearchService {
   ): void {
     if (isUnindexedProject(projectId)) return;
     this.queueLiveTabs(projectId, worktreeId, data);
-  }
-
-  indexLiveTabChanges(
-    projectId: string,
-    worktreeId: string,
-    data: ChatTabsFile,
-    changedTabIds: readonly string[],
-    removedTabIds: readonly string[],
-  ): void {
-    if (isUnindexedProject(projectId)) return;
-    this.queueLiveTabChanges(
-      projectId,
-      worktreeId,
-      data,
-      changedTabIds,
-      removedTabIds,
-    );
   }
 
   /**
@@ -1792,52 +1777,6 @@ export class ChatSearchService {
       }
     }
     this.scheduleUpdatedBroadcast();
-  }
-
-  async flushPendingUpdates(): Promise<void> {
-    const pending = Array.from(this.pendingUpdates.entries());
-    this.pendingUpdates.clear();
-    for (const [, update] of pending) clearTimeout(update.timer);
-    let completedAny = false;
-    // A failed batch retries every waiter in it, since reindexing is
-    // idempotent; updates a closing service skipped have nothing to retry.
-    let failure: { error: unknown } | undefined;
-    try {
-      try {
-        for (const [key, update] of pending) {
-          if (this.closed) return;
-          // As in a debounced run, a newer live update takes this one over.
-          if (update.liveTabsUpdate) this.runningLiveUpdates.set(key, update);
-          try {
-            await update.task();
-          } catch (error) {
-            if (!(error instanceof StaleSearchProjectionError)) throw error;
-            continue;
-          } finally {
-            if (this.runningLiveUpdates.get(key) === update) {
-              this.runningLiveUpdates.delete(key);
-            }
-          }
-          completedAny = true;
-        }
-      } catch (error) {
-        this.recoverFailedIndexer();
-        throw error;
-      } finally {
-        // An explicit flush is one batch. Scheduling after the batch prevents
-        // a slow later update from letting an earlier update's timer fire
-        // midway.
-        await this.flushIndexer();
-        if (completedAny) this.scheduleUpdatedBroadcast();
-      }
-    } catch (error) {
-      failure = { error };
-      throw error;
-    } finally {
-      for (const [key, update] of pending) {
-        this.settleRunningUpdate(key, update, failure);
-      }
-    }
   }
 
   async close(): Promise<void> {

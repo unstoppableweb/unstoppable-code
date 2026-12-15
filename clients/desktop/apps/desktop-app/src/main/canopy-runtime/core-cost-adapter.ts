@@ -1,7 +1,5 @@
-import {
-  CanopyOperationError,
-  type CanopyHandlerContext,
-} from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { type CanopyHandlerContext } from '@canopy/core-runtime';
 import type {
   CanopyInstructionHandlerMap,
   CanopyQueryHandlerMap,
@@ -57,7 +55,6 @@ interface CostOperationErrorMapping {
     | 'core.cost.scopeSealed'
     | 'core.cost.unknown';
   readonly message: string;
-  readonly retry: { readonly kind: 'never' };
 }
 
 const COST_OPERATION_ERRORS: Record<
@@ -68,31 +65,26 @@ const COST_OPERATION_ERRORS: Record<
     kind: 'not_found',
     code: 'core.cost.noScope',
     message: 'This work scope is not available.',
-    retry: { kind: 'never' },
   },
   runtime_unavailable: {
     kind: 'unavailable',
     code: 'core.cost.runtimeUnavailable',
     message: 'The cost service is temporarily unavailable.',
-    retry: { kind: 'never' },
   },
   NOT_FOUND: {
     kind: 'not_found',
     code: 'core.cost.notFound',
     message: 'No cost data was found for the requested item.',
-    retry: { kind: 'never' },
   },
   SCOPE_SEALED: {
     kind: 'failed_precondition',
     code: 'core.cost.scopeSealed',
     message: 'This work scope is sealed and cannot be refreshed.',
-    retry: { kind: 'never' },
   },
   UNKNOWN: {
     kind: 'internal',
     code: 'core.cost.unknown',
     message: 'The cost request could not be completed.',
-    retry: { kind: 'never' },
   },
 };
 
@@ -105,30 +97,31 @@ export function toCostOperationError(
   const reason: CostServiceFailureReason =
     error instanceof CostServiceError ? error.reason : 'UNKNOWN';
   const mapping = COST_OPERATION_ERRORS[reason];
-  const message =
-    reason === 'UNKNOWN' && fallbackMessage.trim().length > 0
-      ? fallbackMessage.trim().slice(0, 4_096)
-      : mapping.message;
-  const retry =
-    reason === 'runtime_unavailable'
-      ? { kind: runtimeRetryKind }
-      : mapping.retry;
+  const trimmedFallback = fallbackMessage.trim();
   return new CanopyOperationError({
     kind: mapping.kind,
     code: mapping.code,
-    message,
+    message:
+      reason === 'UNKNOWN' && trimmedFallback.length > 0
+        ? trimmedFallback.slice(0, 4_096)
+        : mapping.message,
     details: { reason },
-    retry,
+    retry: {
+      kind: reason === 'runtime_unavailable' ? runtimeRetryKind : 'never',
+    },
   });
 }
 
 async function readCost<Value>(
-  read: () => Promise<Value>,
+  service: CostService | CostServiceResolver,
+  read: (resolved: CostService) => Promise<Value>,
   fallbackMessage: string,
   runtimeRetryKind: 'same_request' | 'same_idempotency_key' = 'same_request',
 ): Promise<Value> {
   try {
-    return await read();
+    return await read(
+      await (typeof service === 'function' ? service() : service),
+    );
   } catch (error) {
     if (error instanceof CanopyOperationError) throw error;
     throw toCostOperationError(error, fallbackMessage, runtimeRetryKind);
@@ -138,27 +131,33 @@ async function readCost<Value>(
 export function createCoreCostAdapter(
   service: CostService | CostServiceResolver,
 ): CoreCostAdapter {
-  const getService = async (): Promise<CostService> =>
-    typeof service === 'function' ? service() : service;
   return {
     queries: {
       'core.cost.scope.get': (
         params: CostScopeRequest,
+        context,
       ): Promise<CostScopeView> =>
         readCost(
-          async () => (await getService()).getScope(params),
+          service,
+          (s) => s.getScope(params, context.caller),
           'The cost scope could not be read.',
         ),
-      'core.cost.chat.get': (params: CostChatRequest): Promise<CostChatView> =>
+      'core.cost.chat.get': (
+        params: CostChatRequest,
+        context,
+      ): Promise<CostChatView> =>
         readCost(
-          async () => (await getService()).getChat(params),
+          service,
+          (s) => s.getChat(params, context.caller),
           'The chat cost could not be read.',
         ),
       'core.cost.pipelineRun.get': (
         params: CostPipelineRunRequest,
+        context,
       ): Promise<PipelineRunCostView> =>
         readCost(
-          async () => (await getService()).getPipelineRun(params),
+          service,
+          (s) => s.getPipelineRun(params, context.caller),
           'The workflow run cost could not be read.',
         ),
     },
@@ -169,11 +168,8 @@ export function createCoreCostAdapter(
         },
       ): Promise<CostRefreshReceipt> =>
         readCost(
-          async () =>
-            (await getService()).refresh({
-              scope: params.scope,
-              trigger: params.trigger,
-            }),
+          service,
+          (s) => s.refresh({ scope: params.scope, trigger: params.trigger }),
           'The cost index could not be refreshed.',
           'same_idempotency_key',
         ),

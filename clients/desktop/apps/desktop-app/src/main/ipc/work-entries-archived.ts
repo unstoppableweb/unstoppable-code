@@ -24,6 +24,7 @@ import { logMainProcessWarn } from '../lib/main-process-logging';
 import { IdentifierValidationError, validateId } from '../lib/validation';
 import { RemoteControlServiceError } from '../services/remote-control-service-error';
 import { registerIpcHandler } from './register';
+import { listChats } from './standalone-chat';
 
 /** The tunnel frame budget an archive overview stays inside. */
 export const ARCHIVED_WORK_ENTRIES_MAX_BYTES = 256 * 1024;
@@ -112,7 +113,6 @@ export async function readArchivedWorkEntries(
     }
     const { listArchivedContainerManifests } =
       await import('../lib/archived-containers');
-    const { listChats } = await import('./standalone-chat');
     const [manifests, legacy] = await Promise.all([
       listArchivedContainerManifests(projectId),
       listChats(projectId, { readOnly: true }),

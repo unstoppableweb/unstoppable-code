@@ -1,7 +1,11 @@
 import { useMemo } from 'react';
 import type { ModelGatewayModel } from '@canopy/protocol';
 import type { AccountOrganizationSettingsClient } from '@canopy/app-core/settings';
-import type { PersonalAiGatewayConfig } from '@canopy/protocol/model-gateway';
+import type {
+  AiGatewayEntry,
+  AiGatewayList,
+  PersonalAiGatewayConfig,
+} from '@canopy/protocol/model-gateway';
 import {
   gatewayHostname,
   type AiGatewayConnectionResult,
@@ -13,6 +17,7 @@ import {
 import type { OrganizationConfigDetail } from '@canopy/protocol/settings/organization';
 import {
   connectOrganizationAiGateway,
+  getOrganizationConfig,
   updateAiGatewayConfig,
 } from '../organization/team-api';
 
@@ -30,6 +35,10 @@ export interface AiGatewayEditorConfig {
   readonly revision: string;
   /** Personal: whether cloud chats use the gateway, as stored. */
   readonly useInCloudChats?: boolean;
+  /** The gateway in the owner's list (CAN-10012); absent for the single editor. */
+  readonly gatewayId?: string;
+  /** False for a gateway other than the owner's default. */
+  readonly isDefault?: boolean;
 }
 
 export interface AiGatewayEditorPatch {
@@ -53,6 +62,56 @@ export interface AiGatewayConnectInput {
   readonly kind?: AiGatewayKind;
   /** Omitted to reuse this device's stored key for the same endpoint. */
   readonly apiKey?: string;
+  /** The gateway in the owner's list the key is for; omitted is the default. */
+  readonly gatewayId?: string;
+  /** `false` probes without keeping the key, for a gateway not added yet. */
+  readonly saveKey?: boolean;
+}
+
+/** The fields one gateway in an owner's list takes. */
+export interface AiGatewayListFields {
+  readonly displayName?: string | null;
+  readonly baseUrl?: string;
+  readonly kind?: AiGatewayKind;
+  readonly models?: readonly ModelGatewayModel[];
+  readonly enabled?: boolean;
+}
+
+/** The owner-level switches every gateway of the owner shares. */
+export interface AiGatewayOwnerPatch {
+  readonly onlyThisGateway?: boolean;
+  /** Personal only. */
+  readonly useInCloudChats?: boolean;
+  /** Organization only: Offer to members. */
+  readonly offeredToMembers?: boolean;
+}
+
+/**
+ * An owner's list of gateways (CAN-10012). Each write answers with the whole
+ * list as the server stored it, the default first.
+ */
+export interface AiGatewayListPort {
+  read(): Promise<AiGatewayList>;
+  create(
+    fields: AiGatewayListFields & {
+      readonly baseUrl: string;
+      readonly models: readonly ModelGatewayModel[];
+    },
+    expectedListRevision: string,
+  ): Promise<AiGatewayList>;
+  update(
+    gatewayId: string,
+    fields: AiGatewayListFields,
+    expectedRevision: string,
+  ): Promise<AiGatewayList>;
+  /** A real delete, with this gateway's cloud chats keys. */
+  remove(gatewayId: string, expectedRevision: string): Promise<AiGatewayList>;
+  makeDefault(
+    gatewayId: string,
+    expectedListRevision: string,
+  ): Promise<AiGatewayList>;
+  /** Change owner-level switches through the default's single-gateway write. */
+  saveOwner(patch: AiGatewayOwnerPatch): Promise<AiGatewayList>;
 }
 
 /**
@@ -70,6 +129,13 @@ export interface AiGatewayEditorAdapter {
     patch: AiGatewayEditorPatch,
     expectedRevision: string,
   ): Promise<AiGatewayEditorConfig>;
+  /** The owner's gateway list, where the server keeps one. */
+  readonly list: AiGatewayListPort;
+  /**
+   * Every other gateway's model IDs, which a new model's ID must not reuse
+   * (IDs are unique across the owner's gateways). Empty for the single editor.
+   */
+  readonly reservedModelIds?: readonly string[];
 }
 
 /**
@@ -83,12 +149,15 @@ export async function keepKeyForCloudChats(
   apiKey: string,
   /** The gateway the key connected to; the server refuses if another is stored. */
   expectedBaseUrl: string,
+  /** Its id in the owner's list, since two gateways can share a URL. */
+  expectedGatewayId?: string,
 ): Promise<void> {
   try {
     await client.write('organization.settings.ai-gateway.cloud-key.save', {
       organizationId,
       apiKey,
       expectedBaseUrl,
+      ...(expectedGatewayId ? { expectedGatewayId } : {}),
     });
   } catch {
     // Silent on purpose: the section below reports the key's state.
@@ -162,6 +231,49 @@ export function organizationGatewayEditorConfig(
   };
 }
 
+/** One list entry as the editor's config. */
+export function listEntryEditorConfig(
+  list: AiGatewayList,
+  entry: AiGatewayEntry,
+): AiGatewayEditorConfig {
+  return {
+    displayName: entry.displayName,
+    baseUrl: entry.baseUrl,
+    gatewayKind: entry.kind,
+    models: entry.models,
+    enabled: entry.enabled,
+    onlyThisGateway: list.onlyThisGateway,
+    revision: entry.revision,
+    gatewayId: entry.gatewayId,
+    isDefault: entry.isDefault,
+    ...(list.useInCloudChats === undefined
+      ? {}
+      : { useInCloudChats: list.useInCloudChats }),
+  };
+}
+
+/** Models with their thinking levels copied, as the strict wire wants them. */
+function wireModels(models: readonly ModelGatewayModel[]): ModelGatewayModel[] {
+  return models.map((model) => ({
+    ...model,
+    supportedThinkingLevels: [...model.supportedThinkingLevels],
+  }));
+}
+
+function wireFields(fields: AiGatewayListFields): {
+  displayName?: string | null;
+  baseUrl?: string;
+  kind?: AiGatewayKind;
+  models?: ModelGatewayModel[];
+  enabled?: boolean;
+} {
+  const { models, ...rest } = fields;
+  return {
+    ...rest,
+    ...(models === undefined ? {} : { models: wireModels(models) }),
+  };
+}
+
 export function usePersonalAiGatewayAdapter(
   client: AccountOrganizationSettingsClient,
   organizationId: string,
@@ -176,6 +288,51 @@ export function usePersonalAiGatewayAdapter(
           ...input,
           expectedOrganizationId: organizationId,
         }),
+      list: {
+        read: () => client.read('account.settings.ai-gateways.list', {}),
+        create: ({ baseUrl, models, ...fields }, expectedListRevision) =>
+          client.write('account.settings.ai-gateways.create', {
+            expectedOrganizationId: organizationId,
+            expectedListRevision,
+            ...wireFields(fields),
+            baseUrl,
+            models: wireModels(models),
+          }),
+        update: (gatewayId, fields, expectedRevision) =>
+          client.write('account.settings.ai-gateways.update', {
+            expectedOrganizationId: organizationId,
+            gatewayId,
+            expectedRevision,
+            ...wireFields(fields),
+          }),
+        remove: (gatewayId, expectedRevision) =>
+          client.write('account.settings.ai-gateways.remove', {
+            expectedOrganizationId: organizationId,
+            gatewayId,
+            expectedRevision,
+          }),
+        makeDefault: (gatewayId, expectedListRevision) =>
+          client.write('account.settings.ai-gateways.make-default', {
+            expectedOrganizationId: organizationId,
+            gatewayId,
+            expectedListRevision,
+          }),
+        saveOwner: async ({ onlyThisGateway, useInCloudChats }) => {
+          // Owner-level switches live with the default's single-gateway
+          // write, which checks the default's revision.
+          const { gateway } = await client.read(
+            'account.settings.ai-gateway.read',
+            {},
+          );
+          await client.write('account.settings.ai-gateway.update', {
+            expectedOrganizationId: organizationId,
+            expectedRevision: gateway?.revision ?? ABSENT_GATEWAY_REVISION,
+            ...(onlyThisGateway === undefined ? {} : { onlyThisGateway }),
+            ...(useInCloudChats === undefined ? {} : { useInCloudChats }),
+          });
+          return client.read('account.settings.ai-gateways.list', {});
+        },
+      },
       save: async ({ models, ...fields }, expectedRevision) => {
         const { gateway, useInCloudChats, gatewayKind } = await client.write(
           'account.settings.ai-gateway.update',
@@ -212,6 +369,58 @@ export function useOrganizationAiGatewayAdapter(
       fallbackName: organizationName,
       connect: (input) =>
         connectOrganizationAiGateway(client, organizationId, input),
+      list: {
+        read: () =>
+          client.read('organization.settings.ai-gateways.list', {
+            organizationId,
+          }),
+        create: ({ baseUrl, models, ...fields }, expectedListRevision) =>
+          client.write('organization.settings.ai-gateways.create', {
+            organizationId,
+            expectedListRevision,
+            ...wireFields(fields),
+            baseUrl,
+            models: wireModels(models),
+          }),
+        update: (gatewayId, fields, expectedRevision) =>
+          client.write('organization.settings.ai-gateways.update', {
+            organizationId,
+            gatewayId,
+            expectedRevision,
+            ...wireFields(fields),
+          }),
+        remove: (gatewayId, expectedRevision) =>
+          client.write('organization.settings.ai-gateways.remove', {
+            organizationId,
+            gatewayId,
+            expectedRevision,
+          }),
+        makeDefault: (gatewayId, expectedListRevision) =>
+          client.write('organization.settings.ai-gateways.make-default', {
+            organizationId,
+            gatewayId,
+            expectedListRevision,
+          }),
+        saveOwner: async ({ onlyThisGateway, offeredToMembers }) => {
+          // Offer to members lives on the organization's policy write, which
+          // checks the default's revision.
+          const config = await getOrganizationConfig(client, organizationId);
+          await updateAiGatewayConfig(client, organizationId, {
+            ...(config.modelGatewayRevision
+              ? { expectedModelGatewayRevision: config.modelGatewayRevision }
+              : {}),
+            ...(offeredToMembers === undefined
+              ? {}
+              : { enforceMemberModelGateway: offeredToMembers }),
+            ...(onlyThisGateway === undefined
+              ? {}
+              : { modelGatewayEnforced: onlyThisGateway }),
+          });
+          return client.read('organization.settings.ai-gateways.list', {
+            organizationId,
+          });
+        },
+      },
       save: async (patch, expectedRevision) =>
         organizationGatewayEditorConfig(
           await updateAiGatewayConfig(client, organizationId, {

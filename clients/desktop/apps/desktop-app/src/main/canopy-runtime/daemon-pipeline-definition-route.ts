@@ -2,7 +2,7 @@ import type {
   CanopyClientInstructionOptions,
   CanopyClientQueryOptions,
 } from '@canopy/core-client';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type {
   PipelineDefinitionDeleteParams,
   PipelineDefinitionDeleteResult,

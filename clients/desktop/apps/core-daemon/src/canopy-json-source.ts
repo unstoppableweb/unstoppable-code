@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import type { CanopyJsonSourcePort } from '@canopy/core-runtime/node/script/canopy-json-port';
+import type { W5CanopyJsonWritePort } from '@canopy/core-runtime/node/w5/workspace-metadata/type-convert';
 import {
   createWorkspaceConfigNormalizer,
   type WorkspaceConfigNormalizer,
@@ -12,6 +13,7 @@ import {
   normalizePluginSelections,
   readCanopyJson,
   validateCanopyJson,
+  writeCanopyJson,
 } from '@canopy/desktop-shared/node/lib/canopy-json';
 
 function isMissingFile(error: unknown): boolean {
@@ -77,3 +79,27 @@ export const desktopSharedWorkspaceConfigNormalizer: WorkspaceConfigNormalizer =
  * with, the same desktop-shared function under this file's exception.
  */
 export const desktopSharedHookNormalizer = normalizeHookInputMap;
+
+/**
+ * CAN-9912: the plugin-selections normalizer the hosted Cowork settings save
+ * uses for preset-derived `defaultPluginSelections`, under this file's exception.
+ */
+export const desktopSharedPluginSelectionsNormalizer =
+  normalizePluginSelections;
+
+/**
+ * CAN-9912: the source repository's `canopy.json` as the conversion to
+ * single-repo reads and rewrites it, with the same desktop-shared functions
+ * Electron main's conversion uses, under this file's exception: an invalid
+ * file throws, and the write validates, refuses a symbolic link and keeps the
+ * existing candidate's name.
+ */
+export const desktopSharedCanopyJsonWriter: W5CanopyJsonWritePort = {
+  async read(repoPath) {
+    const file = await readCanopyJson(repoPath);
+    return file === null ? null : { ...file };
+  },
+  async write(repoPath, file) {
+    await writeCanopyJson(repoPath, validateCanopyJson(file, repoPath));
+  },
+};

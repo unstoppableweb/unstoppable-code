@@ -8,6 +8,11 @@ import {
   type WorkerPipelineHostRequestHandlers,
 } from '@canopy/core-runtime/node/pipeline';
 import { WORKER_PIPELINE_LIST_LIMIT_DEFAULT } from '@canopy/protocol/canopy-core';
+import type { PipelineReadDaemonRoute } from '../lib/daemon-pipeline-read-route';
+import {
+  DAEMON_DOMAIN_IDS,
+  getDaemonDomainRoute,
+} from './electron-daemon-runtime-client';
 
 /*
  * Registers `worker.pipeline.execution.*` on the desktop dispatcher
@@ -47,7 +52,10 @@ export function createWorkerPipelineAdapter(
     queries: {
       // Main reads a run on the daemon, else in process (CAN-7874).
       'worker.pipeline.execution.get': async (params, context) => {
-        const reads = await import('../lib/daemon-pipeline-read-route');
+        const reads =
+          getDaemonDomainRoute<PipelineReadDaemonRoute>(
+            DAEMON_DOMAIN_IDS.pipelineReads,
+          ) ?? (await import('../lib/daemon-pipeline-read-route'));
         return reads.readPipelineExecutionInDaemon(
           'get',
           (session) =>
@@ -63,7 +71,10 @@ export function createWorkerPipelineAdapter(
       },
       // Main lists both hosts' runs on the daemon, else in process.
       'worker.pipeline.execution.list': async (params, context) => {
-        const reads = await import('../lib/daemon-pipeline-read-route');
+        const reads =
+          getDaemonDomainRoute<PipelineReadDaemonRoute>(
+            DAEMON_DOMAIN_IDS.pipelineReads,
+          ) ?? (await import('../lib/daemon-pipeline-read-route'));
         return reads.listPipelineExecutionsInDaemon(
           params.limit ?? WORKER_PIPELINE_LIST_LIMIT_DEFAULT,
           (session) =>

@@ -5,6 +5,10 @@ import {
 } from 'node:child_process';
 import { open } from 'node:fs/promises';
 import path from 'node:path';
+import type {
+  PlatformProcessTermination,
+  PlatformSupervisionServices,
+} from '@canopy/core-runtime';
 import {
   isCanonicalWindowsSid,
   LocalAuthorityIdentityError,
@@ -206,7 +210,12 @@ export const WINDOWS_PROCESS_FILE = 'canopy-process-identity.exe';
 type WindowsHelperRequest =
   | number
   | 'token-user'
-  | { readonly mode: 'cold-snapshot' | 'cold-process'; readonly pid: number };
+  | { readonly mode: 'cold-snapshot' | 'cold-process'; readonly pid: number }
+  | {
+      readonly mode: 'terminate';
+      readonly pid: number;
+      readonly ticks: string;
+    };
 const failure = (): Error =>
   new Error('Windows process observation unavailable');
 function coldFailure(cause: unknown, stderr = ''): Error {
@@ -276,7 +285,7 @@ export function runWindowsProcess(
   if (outstanding >= 4) return Promise.reject(refused());
   outstanding++;
   const closure = observeWindowsClosure('identity');
-  const cold = typeof request === 'object';
+  const cold = typeof request === 'object' && request.mode !== 'terminate';
   const limit = cold ? 64 * 1024 * 1024 : 64 * 1024;
   return new Promise((resolve, reject) => {
     let child: ChildProcess | undefined;
@@ -325,16 +334,19 @@ export function runWindowsProcess(
               )
             : failure(),
         ),
-      cold ? 30_000 : 4000,
+      // A terminate may wait up to 2 s for the exit after TerminateProcess.
+      cold ? 30_000 : typeof request === 'object' ? 8000 : 4000,
     );
     signal?.addEventListener('abort', abort, { once: true });
     const startChild = (): void => {
       try {
         child = (execute ?? execFile)(
           file,
-          typeof request === 'object'
-            ? [`--${request.mode}`, String(request.pid)]
-            : [request === 'token-user' ? '--token-user' : String(request)],
+          typeof request !== 'object'
+            ? [request === 'token-user' ? '--token-user' : String(request)]
+            : request.mode === 'terminate'
+              ? ['--terminate', String(request.pid), request.ticks]
+              : [`--${request.mode}`, String(request.pid)],
           {
             encoding: 'utf8',
             windowsHide: true,
@@ -504,6 +516,19 @@ export function windowsProcessObserver(
 }
 
 /**
+ * Ends `pid` only while its creation time is `ticks` (CAN-9905): the helper
+ * opens the process once and compares and terminates on that one handle.
+ */
+export function windowsProcessTerminator(
+  file: string,
+  ownedChildPath?: string,
+): (pid: number, ticks: string, signal?: AbortSignal) => Promise<string> {
+  const helper = trustedWindowsHelper(file, ownedChildPath);
+  return (pid, ticks, signal) =>
+    helper({ mode: 'terminate', pid, ticks }, signal);
+}
+
+/**
  * The helper's own primary token user, inherited from the host process's
  * primary token (thread impersonation does not apply), as canonical SID text.
  * Every failure other than the caller's abort reason is `principal_unavailable`
@@ -565,4 +590,84 @@ export function windowsStartIdentity(text: string, pid: number): string | null {
     .toString()
     .padStart(6, '0');
   return `win32:v1:${pid}:${digits}${micros}`;
+}
+
+const WINDOWS_IDENTITY = /^win32:v1:([1-9]\d{0,9}):(\d{14})(\d{6})$/;
+
+/**
+ * The creation FILETIME a `windowsStartIdentity` names, to the microsecond it
+ * keeps, as decimal ticks; null unless it is exactly that identity for `pid`.
+ */
+export function windowsStartTicks(
+  startIdentity: string,
+  pid: number,
+): string | null {
+  const match = WINDOWS_IDENTITY.exec(startIdentity);
+  if (!match || match[1] !== String(pid)) return null;
+  const [, , stamp = '', micros = ''] = match;
+  const iso = `${stamp.slice(0, 4)}-${stamp.slice(4, 6)}-${stamp.slice(6, 8)}T${stamp.slice(8, 10)}:${stamp.slice(10, 12)}:${stamp.slice(12, 14)}Z`;
+  const ms = Date.parse(iso);
+  if (!Number.isSafeInteger(ms)) return null;
+  const ticks = (
+    (BigInt(ms / 1000) + BigInt(11644473600)) * BigInt(10000000) +
+    BigInt(micros) * BigInt(10)
+  ).toString();
+  // Only a round trip proves the stamp was a real instant in range.
+  return windowsStartIdentity(`canopy-process-v1 ${pid} ${ticks}\n`, pid) ===
+    startIdentity
+    ? ticks
+    : null;
+}
+
+/** Pinned receipt `canopy-terminate-v1 <pid> <outcome>` + LF or CRLF, exactly once. */
+export function windowsTerminationReceipt(
+  text: string,
+  pid: number,
+): 'terminated' | 'absent' | 'not_same' | 'still_running' | null {
+  const row =
+    /^canopy-terminate-v1 ([1-9]\d{0,9}) (terminated|absent|not-same|still-running)\r?\n$/.exec(
+      text,
+    );
+  if (!row || row[1] !== String(pid)) return null;
+  return row[2] === 'not-same'
+    ? 'not_same'
+    : row[2] === 'still-running'
+      ? 'still_running'
+      : (row[2] as 'terminated' | 'absent');
+}
+
+/**
+ * `terminateIdentifiedProcess` over the helper (CAN-9905). Anything but a
+ * well-formed receipt for this PID is unverifiable: a failed or timed-out
+ * helper never reads as absent.
+ */
+export function createWindowsTerminator(
+  terminate: (
+    pid: number,
+    ticks: string,
+    signal?: AbortSignal,
+  ) => Promise<string>,
+): NonNullable<PlatformSupervisionServices['terminateIdentifiedProcess']> {
+  const unverifiable = (reason: string): PlatformProcessTermination => ({
+    state: 'unverifiable',
+    reason,
+  });
+  return async ({ pid, startIdentity, signal }) => {
+    if (!Number.isSafeInteger(pid) || pid < 2 || pid > 2147483647)
+      throw new Error('Invalid supervised PID');
+    signal?.throwIfAborted();
+    const ticks = windowsStartTicks(startIdentity, pid);
+    if (ticks === null) return unverifiable('not a Windows start identity');
+    let text: string;
+    try {
+      text = await terminate(pid, ticks, signal);
+    } catch {
+      signal?.throwIfAborted();
+      return unverifiable('native termination failed');
+    }
+    const state = windowsTerminationReceipt(text, pid);
+    return state === null
+      ? unverifiable('native termination receipt is malformed')
+      : { state };
+  };
 }

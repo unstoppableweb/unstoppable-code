@@ -365,12 +365,22 @@ export function useProviderConnections({
 const lastGatewayReady = new Map<string, boolean>();
 
 function gatewayKey(gateway: OrgModelGateway): string {
-  return `${gateway.organizationId}\n${gateway.baseUrl}`;
+  return `${gateway.organizationId}\n${gateway.gatewayId ?? ''}\n${gateway.baseUrl}`;
+}
+
+/**
+ * The id a gateway's readiness goes by: its organization, and for an owner's
+ * gateway in a list its gateway too (CAN-10012).
+ */
+export function gatewayReadinessId(gateway: OrgModelGateway): string {
+  return gateway.gatewayId
+    ? `${gateway.organizationId}:${gateway.gatewayId}`
+    : gateway.organizationId;
 }
 
 /**
  * Whether this computer holds a working key for each AI gateway, by
- * organization id; a gateway is missing from the record until its key has
+ * {@link gatewayReadinessId}; a gateway is missing from the record until its key has
  * been read. Reads again when a gateway's key changes.
  */
 export function useGatewayKeyReadiness(
@@ -398,11 +408,15 @@ export function useGatewayKeyReadiness(
         if (current)
           setReady((previous) => ({
             ...previous,
-            [gateway.organizationId]: value,
+            [gatewayReadinessId(gateway)]: value,
           }));
       };
       void window.api
-        .loadModelGatewayCredential(gateway.organizationId, gateway.baseUrl)
+        .loadModelGatewayCredential(
+          gateway.organizationId,
+          gateway.baseUrl,
+          gateway.gatewayId,
+        )
         .then((stored) => {
           const usable =
             !stored.secureStorageFailure &&
@@ -427,7 +441,7 @@ export function useGatewayKeyReadiness(
   const known: Record<string, boolean> = {};
   for (const gateway of gateways) {
     const last = lastGatewayReady.get(gatewayKey(gateway));
-    if (last !== undefined) known[gateway.organizationId] = last;
+    if (last !== undefined) known[gatewayReadinessId(gateway)] = last;
   }
   return { ...known, ...ready };
 }

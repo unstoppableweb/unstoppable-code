@@ -1,3 +1,4 @@
+import { formatGitActionDispatchId } from '@canopy/core-runtime/node/git';
 // CAN-4097 L5-0: pins today's worktree create on unchanged develop, so the
 // later legs that move create orchestration into core-runtime can prove
 // equivalence. Real Git and the real workspace persistence on a temporary
@@ -6,6 +7,8 @@
 // creates, stay pinned by the creation boundary golden
 // (worktree-creation.integration.test.ts) and are not repeated here.
 import type * as IdentityTestHost from '@canopy/desktop-shared/node/w5-routed-writes/__tests__/fixtures/w5-test-commit-log-host';
+import type * as BotProposalsLazy from '../bot-proposals-lazy';
+import type * as BotProposalsLogic from '../bot-proposals-logic';
 jest.mock('node:worker_threads', () =>
   jest
     .requireActual<
@@ -35,13 +38,38 @@ const mockBotRecords: Array<{
   primaryChatId: string;
   primaryRevision: number;
 }> = [];
+// CAN-10101: a stable build's IPC rejection, for the cases that read it.
+let mockStableAppErrors = false;
+jest.mock('../../ipc/app-error-policy', (): object => {
+  const actual = jest.requireActual<{ ipcShowsRawErrorDetail: () => boolean }>(
+    '../../ipc/app-error-policy',
+  );
+  return {
+    ...actual,
+    ipcShowsRawErrorDetail: (): boolean =>
+      !mockStableAppErrors && actual.ipcShowsRawErrorDetail(),
+  };
+});
+// CAN-10058: main loads the Bot proposals code from its built leaf; here the
+// same loader reads the leaf's source instead.
+jest.mock('../bot-proposals-lazy', (): object => {
+  const actual = jest.requireActual<typeof BotProposalsLazy>(
+    '../bot-proposals-lazy',
+  );
+  return {
+    ...actual,
+    botProposalsLogic: actual.lazyBotProposalsLogic(() =>
+      jest.requireActual<typeof BotProposalsLogic>('../bot-proposals-logic'),
+    ),
+  };
+});
 jest.mock('../../bots/gate', () => ({
   ...jest.requireActual<object>('../../bots/gate'),
   isBotsExperimentEnabled: (): boolean => mockBotsEnabled,
 }));
-jest.mock('../../bots/registry-store', () => {
+jest.mock('../../bots/store-runtime', () => {
   const actual = jest.requireActual<{ getBotRegistryStore: () => unknown }>(
-    '../../bots/registry-store',
+    '../../bots/store-runtime',
   );
   return {
     ...actual,
@@ -95,7 +123,9 @@ jest.mock('../workspace-worktree-runtime', () => ({
 }));
 
 import { execFileSync } from 'node:child_process';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
+  chmod,
   lstat,
   mkdir,
   mkdtemp,
@@ -107,9 +137,13 @@ import {
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { ipcMain, type IpcMainInvokeEvent } from 'electron';
+import { ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
-import { IPC_CHANNELS, type WorktreeData } from '@canopy/desktop-shared/types';
+import {
+  IPC_CHANNELS,
+  type AppAdvisorAction,
+  type WorktreeData,
+} from '@canopy/desktop-shared/types';
 import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
 import type { W5CommitLogFileStore } from '../w5-commit-log-file-store';
@@ -119,8 +153,10 @@ import { ANIMAL_NAMES, getWorktreeIdClaimPrefix } from '../animals';
 import {
   getWorkspaceConfigPath,
   getWorkspaceIndexFilePath,
+  getWorkspaceWorktreeDir,
   getWorkspaceWorktreeRepoDir,
   getWorkspaceWorktreesFilePath,
+  getWorkspaceWorktreesRootDir,
   getWorktreeDataDir,
   getWorktreeDataRootDir,
   getWorktreeDir,
@@ -132,13 +168,19 @@ import {
   type SingleRepoWorktreeCreationOutcome,
 } from '../worktree-creation';
 import { WorktreeCreationRefusedError } from '../worktree-creation-selection';
-import { archiveSingleRepoWorktree } from '../worktree-service';
+import { readErrorClassification } from '@canopy/protocol/app-errors';
+import {
+  archiveSingleRepoWorktree,
+  createMultiRepoWorktree,
+  createSingleRepoWorktree,
+} from '../worktree-service';
 import { isWorktreePostCreateSetupActive } from '../../services/worktree-setup-runtime-projection';
 import {
   createDesktopRuntime,
   type DesktopCanopyDispatcher,
 } from '../../canopy-runtime/desktop-runtime';
 import { registerWorktreeHandlers } from '../../ipc/worktrees';
+import { requestAppAdvisorRendererTool } from '../../ipc/app-advisor';
 import { registerWorkspaceHandlers } from '../../ipc/workspaces';
 import { IpcAppErrorRejection } from '@canopy/protocol/app-errors/ipc-rejection';
 import { isRecord } from '../type-guards';
@@ -147,7 +189,84 @@ import {
   type AdvisorWorktreeActionCall,
 } from '../../app-advisor/advisor-worktree-actions';
 import { mainAdvisorWorktreeActionHost } from '../../app-advisor/advisor-worktree-action-host';
-import { getBotMonitorService } from '../../bots/monitors-host';
+import { getFallbackBotMonitorService as getBotMonitorService } from '../daemon-bots-route';
+import { CanopyClientError, type CanopyClient } from '@canopy/core-client';
+import {
+  connectCanopyClient,
+  connectCanopyFramedConnection,
+} from '@canopy/core-client/node';
+import { startCanopyDaemon } from '../../../../../core-daemon/src/daemon';
+import {
+  deriveLocalAuthorityIdentity,
+  hostLocalAuthorityObservation,
+} from '@canopy/core-platform';
+import {
+  createCanopyDesktopPeerProof,
+  createCanopyOwnerProof,
+} from '@canopy/core-transport';
+import {
+  CanopyOperationError,
+  type CanopyInstructionOptions,
+} from '@canopy/core-runtime';
+import {
+  CORE_MUTATION_FENCE_PUBLISH_SCHEMA_REVISION,
+  WORKER_GIT_COMMIT_SCHEMA_REVISION,
+  type WorkerGitCommitParams,
+  type WorkerGitCommitResult,
+  type WorkerGitOperationHandle,
+  type WorkerGitPushParams,
+  type WorkerGitWorktreeAddParams,
+} from '@canopy/protocol/canopy-core';
+import type { WorkspaceType } from '@canopy/desktop-shared/types';
+import {
+  createDaemonGitWriteRoute,
+  DAEMON_GIT_CHECKOUT_WRITE_PRODUCTION_SELECTION,
+  DAEMON_GIT_LIFECYCLE_DEADLINE_MS,
+  DAEMON_GIT_LIFECYCLE_PRODUCTION_SELECTION,
+  DAEMON_GIT_WRITE_PRODUCTION_SELECTION,
+  isWorktreeCreateGitCaller,
+  RoutedGitWriteDispatcher,
+  type DaemonGitWriteClient,
+  type DesktopGitWriteDispatcher,
+} from '../../canopy-runtime/daemon-git-write-route';
+import { ELECTRON_DAEMON_DEFINITIONS } from '../../canopy-runtime/electron-daemon-host';
+import { ELECTRON_DAEMON_OWNER_DEFINITIONS } from '../../canopy-runtime/electron-daemon-owner';
+import {
+  commitForLegacyIpc,
+  createGitCommitPhases,
+  createWorkerGitCommitPushAdapter,
+  isCommitCancelled,
+  isCommitOutcomeUnknown,
+  isCommitStagingFailure,
+  RoutedGitCommitError,
+  type GitCommitPhases,
+  type WorkerGitCommitPushDispatcher,
+} from '../../canopy-runtime/worker-git-commit-push-adapter';
+import {
+  beginGitActionCancellationScope,
+  finishGitActionCancellationScope,
+  requestGitActionCancellation,
+  GitActionCancelledError,
+  isGitActionCancelledError,
+} from '../../ipc/git-action-cancellation';
+import { getPrecommitFailureErrorText } from '../worktree-precommit-failure-hook';
+import { daemonGitRequestExecution } from '../../canopy-runtime/daemon-git-environment';
+import { createElectronDaemonCallerLifetime } from '../../canopy-runtime/electron-daemon-caller-lifetime';
+import { markUnreachable } from '../../canopy-runtime/electron-daemon-connection';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
+import {
+  installWorktreeCreateAddRoute,
+  routeWorktreeCreateAdd,
+} from '../../canopy-runtime/worktree-create-add-route';
+import { addCreatedWorktree } from '../../canopy-runtime/worker-git-worktree-adapter';
+import * as localGitMutations from '../../canopy-runtime/worker-git-local-mutations-dispatch';
+import * as workspacePersistence from '../workspace-persistence';
+import { runWithGitAttributeSources } from '../git-attribute-source-scope';
+import {
+  bridgeCaller,
+  FakeSender,
+  localCaller,
+} from '../../canopy-runtime/__tests__/daemon-files-route-harness';
 import {
   APP_ADVISOR_PROJECT_ID,
   projectIdForBotId,
@@ -1567,6 +1686,333 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
     }
 
     it(
+      "CAN-10087: a custom Bot's relayed create_from and create_from_link record the Bot from main's relay record; a person's, the Orchestrator's, another window's, a reused, an unknown and another action's relay record none",
+      async () => {
+        const botId = 'bot_01m8tdffjbbnz65jchh8st2gth';
+        const RELAY_WINDOW = 41;
+        let delivered = 0;
+        const webContents = Object.assign(new FakeSender(RELAY_WINDOW), {
+          send: (channel: string): void => {
+            if (channel === IPC_CHANNELS.appAdvisorToolRequest) delivered += 1;
+          },
+          isCrashed: (): boolean => false,
+          mainFrame: { isDestroyed: (): boolean => false, detached: false },
+        });
+        const relayWindow = {
+          isDestroyed: (): boolean => false,
+          webContents,
+        } as unknown as BrowserWindow;
+        const surfaces = {
+          getMainWindow: (): BrowserWindow => relayWindow,
+          getAppAdvisorWindow: (): null => null,
+          openAppAdvisorWindow: (): Promise<never> =>
+            Promise.reject(new Error('unused')),
+          ensureAppAdvisorWindow: (): Promise<never> =>
+            Promise.reject(new Error('unused')),
+        };
+        const relays: Array<() => Promise<unknown>> = [];
+        // The real relay main sends a renderer; it stays pending until the
+        // test aborts it, as a renderer still running the action does.
+        const relay = async (
+          requestId: string,
+          originProjectId: string,
+          action: AppAdvisorAction,
+        ): Promise<{ requestId: string; originChatId: string }> => {
+          const controller = new AbortController();
+          const before = delivered;
+          const settled = requestAppAdvisorRendererTool(
+            {
+              kind: 'dispatch_action',
+              requestId,
+              action,
+              originProjectId,
+              originWorktreeId: 'bot-worktree',
+              originChatTabId: 'bot-chat',
+            },
+            surfaces,
+            { signal: controller.signal, followChatDriver: false },
+          );
+          relays.push(() => {
+            controller.abort();
+            return settled;
+          });
+          while (delivered === before)
+            await new Promise((resolve) => setImmediate(resolve));
+          return { requestId, originChatId: 'bot-chat' };
+        };
+        const createFrom: AppAdvisorAction = {
+          type: 'worktree.create_from',
+          workspaceId: SINGLE,
+          source: 'branch',
+          reference: 'develop',
+        };
+        const fromWindow = (sender: number): IpcMainInvokeEvent =>
+          ({
+            sender: { id: sender, isDestroyed: (): boolean => false },
+          }) as unknown as IpcMainInvokeEvent;
+        const create = async (
+          channel: string,
+          request: Record<string, unknown>,
+          sender = RELAY_WINDOW,
+        ): Promise<WorktreeData> => {
+          const handler = handlers.get(channel);
+          if (!handler) throw new Error(`${channel} is unregistered`);
+          const answer = await handler(fromWindow(sender), {
+            existingWorktreeIds: [],
+            ...request,
+          });
+          await settleDetachedWork();
+          const workspaceId =
+            typeof request.projectId === 'string' ? request.projectId : MULTI;
+          return rowOf(workspaceId, idOf(answer));
+        };
+        const single = (
+          relayedAction: unknown,
+          sender?: number,
+        ): Promise<WorktreeData> =>
+          create(
+            IPC_CHANNELS.worktreeCreate,
+            { projectId: SINGLE, relayedAction },
+            sender,
+          );
+        try {
+          const byBot = await relay(
+            'request-bot',
+            projectIdForBotId(botId),
+            createFrom,
+          );
+          expect((await single(byBot)).createdBy).toEqual({
+            kind: 'bot',
+            botId,
+          });
+          // One relay stamps one create.
+          expect((await single(byBot)).createdBy).toBeUndefined();
+          // CAN-10092: the Bot now runs its limit of one task, so its next
+          // relayed create is refused in main and creates nothing.
+          const rowsBefore = (await readWorkspaceWorktrees(SINGLE)).length;
+          const atLimit = await relay(
+            'request-bot-at-limit',
+            projectIdForBotId(botId),
+            createFrom,
+          );
+          const refused = await single(atLimit).then(
+            () => {
+              throw new Error('Expected the create to be refused');
+            },
+            (error: unknown) => error,
+          );
+          if (!(refused instanceof IpcAppErrorRejection))
+            throw new Error('Expected an IPC app error rejection');
+          expect(refused.message).toContain(
+            'This Bot is at its limit of 1 task at once. It can start another when one finishes.',
+          );
+          // CAN-10101: classified, so every build presents the catalog
+          // sentence, never "Something went wrong."
+          const catalogSentence = {
+            title:
+              'This Bot is already running as many tasks as it can at once.',
+            description: 'It can start another when one finishes.',
+          };
+          expect(JSON.parse(refused.message)).toMatchObject({
+            appError: {
+              code: 'external.bot_work_limit',
+              kind: 'external',
+              copy: {
+                title:
+                  'This Bot is already running as many tasks as it can at once.',
+                description: 'It can start another when one finishes.',
+              },
+            },
+          });
+          // A stable build replaces the reason with the code and keeps the
+          // catalog sentence; the renderer's relay gives the Bot that sentence.
+          mockStableAppErrors = true;
+          try {
+            const stable = await single(
+              await relay(
+                'request-bot-at-limit-stable',
+                projectIdForBotId(botId),
+                createFrom,
+              ),
+            ).then(
+              () => {
+                throw new Error('Expected the create to be refused');
+              },
+              (error: unknown) => error,
+            );
+            if (!(stable instanceof IpcAppErrorRejection))
+              throw new Error('Expected an IPC app error rejection');
+            expect(JSON.parse(stable.message)).toMatchObject({
+              appError: {
+                code: 'external.bot_work_limit',
+                copy: catalogSentence,
+                detail: { message: 'external.bot_work_limit' },
+              },
+              legacy: `Error: ${catalogSentence.title} ${catalogSentence.description}`,
+            });
+            expect(stable.message).not.toContain('Something went wrong');
+          } finally {
+            mockStableAppErrors = false;
+          }
+          expect(await readWorkspaceWorktrees(SINGLE)).toHaveLength(rowsBefore);
+          // CAN-10092: the first Bot is at its limit of one task while its
+          // new worktree starts, so a second Bot makes the link create.
+          const linkBotId = 'bot_01m8tdffjbbnz65jchh8st2gtj';
+          const byBotLink = await relay(
+            'request-bot-link',
+            projectIdForBotId(linkBotId),
+            { type: 'worktree.create_from_link', url: 'https://example.com' },
+          );
+          const linkRow = await create(IPC_CHANNELS.workspaceCreateWorktree, {
+            workspaceId: MULTI,
+            baseBranch: 'develop',
+            relayedAction: byBotLink,
+          });
+          expect(linkRow.createdBy).toEqual({ kind: 'bot', botId: linkBotId });
+
+          // The Orchestrator's relay.
+          const byOrchestrator = await relay(
+            'request-orchestrator',
+            APP_ADVISOR_PROJECT_ID,
+            createFrom,
+          );
+          expect((await single(byOrchestrator)).createdBy).toBeUndefined();
+          // A Bot's relay named from another window.
+          const elsewhere = await relay(
+            'request-other-window',
+            projectIdForBotId(botId),
+            createFrom,
+          );
+          expect(
+            (await single(elsewhere, RELAY_WINDOW + 1)).createdBy,
+          ).toBeUndefined();
+          // A Bot's relay for an action that creates nothing here.
+          const settings = await relay(
+            'request-settings',
+            projectIdForBotId(botId),
+            {
+              type: 'worktree.get_settings',
+              projectId: SINGLE,
+              worktreeId: linkRow.uuid,
+            },
+          );
+          expect((await single(settings)).createdBy).toBeUndefined();
+          // A relay main never sent.
+          expect(
+            (
+              await single({
+                requestId: 'request-unknown',
+                originChatId: 'bot-chat',
+              })
+            ).createdBy,
+          ).toBeUndefined();
+          // A person's create with a forged creator in the payload.
+          const forged = await create(IPC_CHANNELS.worktreeCreate, {
+            projectId: SINGLE,
+            createdBy: { kind: 'bot', botId },
+            botId,
+          });
+          expect(forged.createdBy).toBeUndefined();
+        } finally {
+          await Promise.all(relays.map((abort) => abort()));
+        }
+      },
+      TEST_TIMEOUT_MS * 2,
+    );
+
+    it(
+      "CAN-10101: a workflow step's worktree is the Bot's task when a Bot's agent started the run: recorded, and refused pre-effect at the Bot's limit; a run with no Bot origin records none",
+      async () => {
+        const { runCreateWorktreeHostAction } =
+          await import('../../pipelines/host-create-worktree');
+        const stepBot = 'bot_01m8tdffjbbnz65jchh8st2gtk';
+        const artifacts = await mkdtemp(path.join(root, 'step-'));
+        const step = (
+          key: string,
+          originProjectId?: string,
+        ): ReturnType<typeof runCreateWorktreeHostAction> =>
+          runCreateWorktreeHostAction(
+            {
+              projectId: SINGLE,
+              branch: { kind: 'default' },
+              repair: false,
+              setup: 'skip',
+            },
+            {
+              executionId: `run-${key}`,
+              jobId: 'job',
+              stepId: 'create',
+              attempt: 0,
+              iteration: 0,
+              idempotencyKey: `step-${key}`,
+              ...(originProjectId !== undefined
+                ? {
+                    agentOrigin: {
+                      projectId: originProjectId,
+                      worktreeId: 'bot-worktree',
+                      chatId: 'bot-chat',
+                    },
+                  }
+                : {}),
+            },
+            {
+              assertTargetOwner: (): Promise<void> => Promise.resolve(),
+              getWindow: (): null => null,
+            },
+            new AbortController().signal,
+            {
+              deadlineAt: Date.now() + TEST_TIMEOUT_MS,
+              artifactsDir: path.join(artifacts, key),
+              registerTimeoutFinalizer: (): void => undefined,
+            },
+          );
+        const rowFor = async (
+          result: Awaited<ReturnType<typeof step>>,
+        ): Promise<WorktreeData | undefined> => {
+          expect(result.status).toBe('success');
+          await settleDetachedWork();
+          return (await readWorkspaceWorktrees(SINGLE)).find(
+            (row) => row.uuid === result.outputs.task_id,
+          );
+        };
+
+        const byBot = await rowFor(
+          await step('bot', projectIdForBotId(stepBot)),
+        );
+        expect(byBot?.createdBy).toEqual({ kind: 'bot', botId: stepBot });
+        // The Bot now runs its limit of one task (its new worktree starts):
+        // the next step is refused with the sentence and creates nothing.
+        const rowsBefore = (await readWorkspaceWorktrees(SINGLE)).length;
+        expect(
+          await step('bot-at-limit', projectIdForBotId(stepBot)),
+        ).toMatchObject({
+          status: 'failure',
+          failureReason: 'target_not_ready',
+          error:
+            'This Bot is at its limit of 1 task at once. It can start another when one finishes.',
+        });
+        expect(await readWorkspaceWorktrees(SINGLE)).toHaveLength(rowsBefore);
+        // An admission read that failed is its own classified refusal.
+        expect(
+          readErrorClassification(
+            new WorktreeCreationRefusedError(
+              'bot-work-limit-unreadable',
+              "This Bot's running tasks could not be read. Try again.",
+            ),
+          )?.code,
+        ).toBe('external.bot_work_limit_unreadable');
+        // A run no custom Bot's agent started records no creator and is
+        // never limited, the Orchestrator's included (as its relays).
+        expect((await rowFor(await step('person')))?.createdBy).toBeUndefined();
+        expect(
+          (await rowFor(await step('orchestrator', APP_ADVISOR_PROJECT_ID)))
+            ?.createdBy,
+        ).toBeUndefined();
+      },
+      TEST_TIMEOUT_MS * 2,
+    );
+
+    it(
       'IPC answers the git-pending reservation and starts post-create setup; the wire finishes Git first and starts none',
       async () => {
         const ipc = await invokeIpcCreate({
@@ -2206,4 +2652,3462 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
       TEST_TIMEOUT_MS,
     );
   });
+});
+
+/**
+ * CAN-9221: worktree create's `git worktree add` (worker.git.worktree.add,
+ * reached from worktree:create and workspace:create-worktree through
+ * core.worktree.create) on the daemon route. Only create's own caller is
+ * sent, once, on macOS and Linux, under main's runtime owner; every other
+ * caller, platform and unserved daemon stays in process, and a quit never
+ * sends an add that was not sent yet.
+ */
+describe('worktree create add on the daemon route (CAN-9221)', () => {
+  const AUTHORITY = 'daemon-authority';
+  const NOW = Date.parse('2026-12-05T00:00:00.000Z');
+  const createCaller: CanopyCallerDescriptor = {
+    principalId: 'core',
+    clientInstanceId: 'desktop-core-git',
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop',
+    grants: ['worker.git.worktree.write'],
+  };
+  const params: WorkerGitWorktreeAddParams = {
+    scope: { workspaceId: 'project', worktreeId: 'reserved' },
+    branch: 'topic',
+  };
+  const moded: WorkerGitWorktreeAddParams = {
+    ...params,
+    revision: 2,
+    startPoint: 'main',
+  };
+
+  interface Sent {
+    readonly name: string;
+    readonly params: unknown;
+    readonly options: unknown;
+  }
+
+  function fakeClient(
+    options: {
+      readonly offered?: boolean;
+      readonly revision?: number;
+      readonly reply?: () => Promise<unknown>;
+    } = {},
+  ): { client: DaemonGitWriteClient; sent: Sent[]; close: () => void } {
+    const sent: Sent[] = [];
+    const controller = new AbortController();
+    const client: DaemonGitWriteClient = {
+      signal: controller.signal,
+      manifest: {
+        has: (_kind, name) =>
+          (options.offered ?? true) && name === 'worker.git.worktree.add',
+        schemaRevisions: new Map(
+          options.revision === undefined
+            ? []
+            : [['worker.git.worktree.add', options.revision]],
+        ),
+      },
+      instruction: jest
+        .fn()
+        .mockImplementation(
+          (name: string, sentParams: unknown, sentOptions: unknown) => {
+            sent.push({ name, params: sentParams, options: sentOptions });
+            return (
+              options.reply ?? (() => Promise.resolve({ branch: 'topic-2' }))
+            )();
+          },
+        ),
+    };
+    return { client, sent, close: () => controller.abort() };
+  }
+
+  function harness(
+    options: {
+      readonly client?: DaemonGitWriteClient;
+      readonly connect?: () => Promise<{ client: DaemonGitWriteClient }>;
+      readonly platform?: 'darwin' | 'linux' | 'win32';
+      readonly type?: WorkspaceType | null;
+      readonly owner?: AbortController | null;
+    } = {},
+  ): {
+    run: (
+      caller: CanopyCallerDescriptor,
+      sent?: WorkerGitWorktreeAddParams,
+    ) => Promise<string>;
+    direct: string[];
+    owner: AbortController | null;
+  } {
+    const direct: string[] = [];
+    const owner =
+      options.owner === undefined ? new AbortController() : options.owner;
+    const route = createDaemonGitWriteRoute({
+      lifetime: createElectronDaemonCallerLifetime(),
+      connections: () => ({
+        get: (): Promise<{ client: DaemonGitWriteClient }> =>
+          options.connect?.() ??
+          Promise.resolve({ client: options.client ?? fakeClient().client }),
+      }),
+      hostContext: () => Promise.resolve({ authorityId: AUTHORITY }),
+      workspaceType: () =>
+        options.type === undefined ? 'single-repo' : options.type,
+      resolveWorktreeTargetIds: (projectId, worktreeId) => ({
+        projectId,
+        worktreeId,
+      }),
+      platform: options.platform ?? 'darwin',
+      ...(owner && { lifecycleOwner: owner.signal }),
+      now: () => NOW,
+    });
+    return {
+      run: (caller, sent = params) =>
+        route.runForLifecycle('worker.git.worktree.add', caller, sent, () => {
+          direct.push(caller.clientInstanceId);
+          return Promise.resolve('in-process');
+        }),
+      direct,
+      owner,
+    };
+  }
+
+  it('selects worktree create add on macOS, Linux and Windows, whose fetch may show a Git Credential Manager sign-in (CAN-9905)', () => {
+    expect(
+      Object.fromEntries(
+        Object.entries(DAEMON_GIT_LIFECYCLE_PRODUCTION_SELECTION).map(
+          ([platform, selected]) => [platform, [...selected]],
+        ),
+      ),
+    ).toEqual({
+      darwin: ['worker.git.worktree.add'],
+      linux: ['worker.git.worktree.add'],
+      win32: ['worker.git.worktree.add'],
+    });
+  });
+
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    "sends create's add once on %s through main's connection, with a deadline and the write environment, and never in process",
+    async (platform) => {
+      const { client, sent } = fakeClient({ revision: 2 });
+      const { run, direct } = harness({ client, platform });
+      await expect(run(createCaller)).resolves.toBe('topic-2');
+      await expect(run(createCaller, moded)).resolves.toBe('topic-2');
+      expect(direct).toEqual([]);
+      expect(sent).toMatchObject([
+        {
+          name: 'worker.git.worktree.add',
+          params: {
+            ...params,
+            scope: { ...params.scope, authorityId: AUTHORITY },
+          },
+          options: {
+            metadata: {
+              deadlineAt: new Date(
+                NOW + DAEMON_GIT_LIFECYCLE_DEADLINE_MS,
+              ).toISOString(),
+            },
+            execution: daemonGitRequestExecution('repository-write'),
+          },
+        },
+        expect.objectContaining({
+          params: {
+            ...moded,
+            scope: { ...moded.scope, authorityId: AUTHORITY },
+          },
+        }),
+      ]);
+    },
+  );
+
+  it("keeps every caller but create's own in process: a window, a bridge, and core callers of another instance or authority", async () => {
+    const sender = new FakeSender(7);
+    const callers: CanopyCallerDescriptor[] = [
+      localCaller(sender),
+      bridgeCaller(sender, 'controller-device'),
+      { ...createCaller, clientInstanceId: 'source-change' },
+      { ...createCaller, authorityId: 'another-authority' },
+      { ...createCaller, principalId: 'local-desktop-user' },
+    ];
+    const { client, sent } = fakeClient();
+    const { run, direct } = harness({ client });
+    for (const caller of callers) {
+      expect(isWorktreeCreateGitCaller(caller)).toBe(false);
+      await expect(run(caller)).resolves.toBe('in-process');
+    }
+    expect(isWorktreeCreateGitCaller(createCaller)).toBe(true);
+    expect(sent).toEqual([]);
+    expect(direct).toHaveLength(callers.length);
+  });
+
+  it('keeps a Cowork or unknown workspace, a scope with no worktree and a runtime without an owner in process', async () => {
+    const { client, sent } = fakeClient();
+    for (const options of [
+      { type: 'cowork' as const },
+      { type: null },
+      { owner: null },
+    ]) {
+      const { run, direct } = harness({ client, ...options });
+      await expect(run(createCaller)).resolves.toBe('in-process');
+      expect(direct).toEqual(['desktop-core-git']);
+    }
+    const { run, direct } = harness({ client });
+    await expect(
+      // A scope with no worktree, which only an untyped caller could send.
+      run(createCaller, {
+        ...params,
+        scope: { workspaceId: 'project' },
+      } as unknown as WorkerGitWorktreeAddParams),
+    ).resolves.toBe('in-process');
+    expect(direct).toEqual(['desktop-core-git']);
+    expect(sent).toEqual([]);
+  });
+
+  it('keeps the add in process when the daemon does not offer it, does not advertise its revision, or cannot be reached before dispatch', async () => {
+    const unoffered = fakeClient({ offered: false });
+    const unrevised = fakeClient({ revision: 1 });
+    // A daemon serving revision 2 cannot check the expected checkout name.
+    const older = fakeClient({ revision: 2 });
+    const runs = [
+      harness({ client: unoffered.client }).run(createCaller),
+      harness({ client: unrevised.client }).run(createCaller, moded),
+      harness({ client: older.client }).run(createCaller, {
+        ...moded,
+        revision: 3,
+        expectedCheckoutName: 'reserved',
+      }),
+      harness({
+        connect: () => {
+          const down = new Error('no daemon');
+          markUnreachable(down, 'connection_lost');
+          return Promise.reject(down);
+        },
+      }).run(createCaller),
+    ];
+    await expect(Promise.all(runs)).resolves.toEqual([
+      'in-process',
+      'in-process',
+      'in-process',
+      'in-process',
+    ]);
+    expect([...unoffered.sent, ...unrevised.sent, ...older.sent]).toEqual([]);
+  });
+
+  it('never sends an add once the app is quitting, and refuses one in flight as "may have completed" without a second send', async () => {
+    const quit = harness();
+    quit.owner?.abort();
+    await expect(quit.run(createCaller)).rejects.toMatchObject({
+      payload: { kind: 'cancelled' },
+    });
+    expect(quit.direct).toEqual([]);
+
+    let abort = (): void => undefined;
+    const inFlight = fakeClient({
+      reply: () => {
+        abort();
+        return Promise.reject(new Error('connection closed'));
+      },
+    });
+    const sending = harness({ client: inFlight.client });
+    abort = (): void => sending.owner?.abort();
+    await expect(sending.run(createCaller)).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
+    });
+    expect(inFlight.sent).toHaveLength(1);
+    expect(sending.direct).toEqual([]);
+  });
+
+  it('refuses a lost reply as "may have completed" and passes the daemon\'s own refusal through, never retrying in process', async () => {
+    const lost = fakeClient({
+      reply: () =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'unavailable',
+            message: 'lost',
+            retry: { kind: 'same_idempotency_key' },
+          }),
+        ),
+    });
+    const refused = fakeClient({
+      reply: () =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'failed_precondition',
+            message: 'held',
+            details: { fence: 'held' },
+            retry: { kind: 'never' },
+          }),
+        ),
+    });
+    const a = harness({ client: lost.client });
+    const b = harness({ client: refused.client });
+    await expect(a.run(createCaller)).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
+    });
+    await expect(b.run(createCaller)).rejects.toMatchObject({
+      payload: { kind: 'failed_precondition', details: { fence: 'held' } },
+    });
+    expect([...a.direct, ...b.direct]).toEqual([]);
+  });
+
+  it('runs create in process until composition installs the route, and stops when it is uninstalled', async () => {
+    const direct = (): Promise<string> => Promise.resolve('in-process');
+    await expect(
+      routeWorktreeCreateAdd(createCaller, params, direct),
+    ).resolves.toBe('in-process');
+    const uninstall = installWorktreeCreateAddRoute(() =>
+      Promise.resolve('routed'),
+    );
+    try {
+      await expect(
+        routeWorktreeCreateAdd(createCaller, params, direct),
+      ).resolves.toBe('routed');
+    } finally {
+      uninstall();
+    }
+    await expect(
+      routeWorktreeCreateAdd(createCaller, params, direct),
+    ).resolves.toBe('in-process');
+  });
+
+  describe("create's choice between the daemon and in process", () => {
+    type WorkspaceConfig = Awaited<
+      ReturnType<typeof workspacePersistence.readWorkspaceConfig>
+    >;
+    type LocalDispatcher = ReturnType<
+      typeof localGitMutations.activeLocalGitMutationDispatcher
+    >;
+    const scope = { workspaceId: 'project', worktreeId: 'reserved' };
+    const worktreePath = (): string =>
+      path.join(getWorkspaceWorktreesRootDir('project'), 'projected-name');
+    const inProcess = jest.fn(
+      (_name: string, params: { readonly branch: string }) =>
+        Promise.resolve({ branch: `in-process-${params.branch}` }),
+    );
+    const spies: jest.SpyInstance[] = [];
+    afterEach(() => {
+      for (const spy of spies.splice(0)) spy.mockRestore();
+      inProcess.mockClear();
+    });
+
+    /**
+     * The workspace's records: its member ids, a read that throws, or a
+     * manifest read as `absent` or `unreadable`, which both readers normalize
+     * to a config with no members instead of throwing.
+     */
+    function recorded(
+      members: readonly string[] | 'throws' | 'absent' | 'unreadable',
+    ): void {
+      const authority =
+        members === 'absent' || members === 'unreadable' ? members : 'ok';
+      const config = {
+        type:
+          typeof members === 'string' || members.length === 0
+            ? 'single-repo'
+            : 'multi-repo',
+        repoPath: '/repositories/project',
+        repos:
+          typeof members === 'string'
+            ? []
+            : members.map((id) => ({
+                id,
+                name: id,
+                repoPath: `/repositories/${id}`,
+              })),
+      } as unknown as WorkspaceConfig;
+      const read = <T>(value: T): Promise<T> =>
+        members === 'throws'
+          ? Promise.reject(new Error('The workspace config is unreadable.'))
+          : Promise.resolve(value);
+      spies.push(
+        jest
+          .spyOn(workspacePersistence, 'readWorkspaceConfig')
+          .mockImplementation(() => read(config)),
+        jest
+          .spyOn(workspacePersistence, 'readWorkspaceConfigDetailed')
+          .mockImplementation(() =>
+            read({
+              config,
+              authority,
+              ownerMalformed: false,
+              memoryMalformed: false,
+            }),
+          ),
+        jest
+          .spyOn(localGitMutations, 'activeLocalGitMutationDispatcher')
+          .mockReturnValue({
+            instruction: inProcess,
+          } as unknown as LocalDispatcher),
+      );
+    }
+
+    async function create(
+      addScope: WorkerGitWorktreeAddParams['scope'],
+      options: {
+        readonly worktreePath?: string;
+        readonly mode?: { kind: 'startPoint'; startPoint: string };
+        readonly reply?: () => Promise<string>;
+      } = {},
+    ): Promise<{ result: unknown; sent: WorkerGitWorktreeAddParams[] }> {
+      const sent: WorkerGitWorktreeAddParams[] = [];
+      const uninstall = installWorktreeCreateAddRoute(
+        (_caller, params): Promise<string> => {
+          sent.push(params);
+          return (options.reply ?? (() => Promise.resolve('routed')))();
+        },
+      );
+      try {
+        const result = await addCreatedWorktree(
+          {
+            scope: addScope,
+            repoPath: '/repositories/project',
+            worktreePath: options.worktreePath ?? worktreePath(),
+          },
+          'topic',
+          options.mode ? { mode: options.mode } : {},
+        ).then(
+          (branch) => branch as unknown,
+          (error: unknown) => error,
+        );
+        return { result, sent };
+      } finally {
+        uninstall();
+      }
+    }
+
+    it("sends the checkout name of create's projected folder as revision 3's expected name, and none for a folder outside the worktrees root", async () => {
+      recorded([]);
+      const named = await create(scope, {
+        mode: { kind: 'startPoint', startPoint: 'main' },
+      });
+      const outside = await create(scope, {
+        worktreePath: '/elsewhere/projected-name',
+      });
+      expect([named.result, outside.result]).toEqual(['routed', 'routed']);
+      expect([...named.sent, ...outside.sent]).toEqual([
+        {
+          scope,
+          branch: 'topic',
+          revision: 3,
+          startPoint: 'main',
+          expectedCheckoutName: 'projected-name',
+        },
+        { scope, branch: 'topic' },
+      ]);
+      expect(inProcess).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        'a member add whose member id is a legacy one',
+        ['legacy_repo'],
+        { ...scope, repoId: 'legacy_repo' },
+      ],
+      [
+        'a root add in a workspace with an unrelated legacy member',
+        ['web', 'legacy_repo'],
+        scope,
+      ],
+      ['an add whose workspace config read throws', 'throws', scope],
+      ['an add whose workspace manifest is absent', 'absent', scope],
+      [
+        'an add whose workspace manifest is unreadable, which reads as no members',
+        'unreadable',
+        scope,
+      ],
+    ] as const)(
+      'keeps %s in process, as develop does, without reaching the route',
+      async (_case, members, addScope) => {
+        recorded(members);
+        const { result, sent } = await create(addScope);
+        expect(sent).toEqual([]);
+        expect(result).toBe('in-process-topic');
+        expect(inProcess).toHaveBeenCalledTimes(1);
+        expect(inProcess.mock.calls[0]?.[1]).toEqual({
+          scope: addScope,
+          branch: 'topic',
+        });
+      },
+    );
+
+    it('still routes a multi-repository workspace whose member ids all pass the daemon rule, with the same params', async () => {
+      recorded(['web', 'api']);
+      const addScope = { ...scope, repoId: 'api' };
+      const { result, sent } = await create(addScope);
+      expect(result).toBe('routed');
+      expect(sent).toEqual([
+        {
+          scope: addScope,
+          branch: 'topic',
+          revision: 3,
+          expectedCheckoutName: 'projected-name',
+        },
+      ]);
+      expect(inProcess).not.toHaveBeenCalled();
+    });
+
+    it("surfaces the daemon's typed refusal when the records change after the check, and never retries in process", async () => {
+      recorded(['web']);
+      const refusal = new CanopyOperationError({
+        kind: 'failed_precondition',
+        code: 'worker.git.worktree.scopeUnsupported',
+        message: 'The workspace records do not resolve this scope.',
+        retry: { kind: 'never' },
+      });
+      const { result, sent } = await create(scope, {
+        reply: () => Promise.reject(refusal),
+      });
+      expect(sent).toHaveLength(1);
+      expect(result).toBe(refusal);
+      expect(inProcess).not.toHaveBeenCalled();
+    });
+
+    it("keeps an add that runs inside archive restore's Git attribute-source scope in process, without reaching the route", async () => {
+      recorded(['web']);
+      const { result, sent } = await runWithGitAttributeSources(
+        new Map([['/repositories/project', 'refs/heads/main']]),
+        () => create(scope),
+      );
+      expect(sent).toEqual([]);
+      expect(result).toBe('in-process-topic');
+      expect(inProcess).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("archive restore's attribute-source scope through the real create chain", () => {
+    let root: string;
+    let single: string;
+    let api: string;
+    let web: string;
+    let originalDataDir: string | undefined;
+    let uninstallRowSource: () => void;
+    let closeStore: (() => Promise<void>) | undefined;
+    let runtime: DesktopCanopyDispatcher;
+    let sent: WorkerGitWorktreeAddParams[];
+    let uninstallRoute: () => void;
+
+    beforeAll(() => {
+      uninstallRowSource = installDesktopWorktreeRowSource();
+    });
+    afterAll(() => uninstallRowSource());
+
+    beforeEach(async () => {
+      root = await mkdtemp(path.join(os.tmpdir(), 'canopy-create-scope-'));
+      const repos = path.join(root, 'repos');
+      await mkdir(repos, { recursive: true });
+      single = createRepository(repos, 'app');
+      api = createRepository(repos, 'api');
+      web = createRepository(repos, 'web');
+      originalDataDir = process.env.CANOPY_DATA_DIR;
+      process.env.CANOPY_DATA_DIR = await mkdtemp(path.join(root, 'data-'));
+      await writeJson(getWorkspaceIndexFilePath(), {
+        version: 1,
+        workspaces: [
+          {
+            id: SINGLE,
+            name: 'App',
+            type: 'single-repo',
+            color: 'blue',
+            collapsed: false,
+            order: 0,
+          },
+          {
+            id: MULTI,
+            name: 'Stack',
+            type: 'multi-repo',
+            color: 'green',
+            collapsed: false,
+            order: 1,
+          },
+        ],
+      });
+      await writeJson(getWorkspaceConfigPath(SINGLE), {
+        version: 1,
+        type: 'single-repo',
+        repoPath: single,
+      });
+      await writeJson(getWorkspaceConfigPath(MULTI), {
+        version: 1,
+        type: 'multi-repo',
+        repos: [
+          { id: 'api', name: 'api', repoPath: api },
+          { id: 'web', name: 'web', repoPath: web },
+        ],
+      });
+      closeStore = await installRoutedW5GoldenStore({
+        onStore: () => undefined,
+      });
+      runtime = createDesktopRuntime({ shutdownTimeoutMs: 25 });
+      sent = [];
+      uninstallRoute = installWorktreeCreateAddRoute(
+        (_caller, params): Promise<string> => {
+          sent.push(params);
+          return Promise.resolve(params.branch);
+        },
+      );
+    }, TEST_TIMEOUT_MS);
+
+    afterEach(async () => {
+      uninstallRoute();
+      await settleDetachedWork();
+      await runtime.shutdown();
+      await closeStore?.();
+      if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+      else process.env.CANOPY_DATA_DIR = originalDataDir;
+      await rm(root, { recursive: true, force: true });
+    }, TEST_TIMEOUT_MS);
+
+    const scopeOf = (...repos: string[]): ReadonlyMap<string, string> =>
+      new Map(
+        repos.map((repo) => [repo, git(repo, ['rev-parse', 'HEAD^{tree}'])]),
+      );
+    const restoreOptions = {
+      allowBaseBranchNetwork: false,
+      startPostCreateSetup: false,
+      seedPanelLayoutMode: false,
+      getWindow: () => null,
+      deferGitSetup: false,
+    } as const;
+
+    it(
+      "keeps a single-repository create's add in process inside the scope, so Git runs it under the scope",
+      async () => {
+        const outcome = await runWithGitAttributeSources(scopeOf(single), () =>
+          createSingleRepoWorktree({
+            workspaceId: SINGLE,
+            branchName: 'restore/scoped',
+            ...restoreOptions,
+          }),
+        ).catch((error: unknown) => error);
+        expect(sent).toEqual([]);
+        expect(outcome).not.toBeInstanceOf(Error);
+        expect(checkoutsOn(single, 'restore/scoped')).toHaveLength(1);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      "keeps every repository's add of a multi-repository create in process inside the scope",
+      async () => {
+        const outcome = await runWithGitAttributeSources(
+          scopeOf(api, web),
+          () =>
+            createMultiRepoWorktree({
+              workspaceId: MULTI,
+              branchName: 'restore/scoped',
+              ...restoreOptions,
+            }),
+        ).catch((error: unknown) => error);
+        expect(sent).toEqual([]);
+        expect(outcome).not.toBeInstanceOf(Error);
+        expect(checkoutsOn(api, 'restore/scoped')).toHaveLength(1);
+        expect(checkoutsOn(web, 'restore/scoped')).toHaveLength(1);
+      },
+      TEST_TIMEOUT_MS,
+    );
+  });
+});
+
+describe('daemon Git write route: commit and branch delete (CAN-4731)', () => {
+  const AUTHORITY = 'daemon-authority';
+  const HEAD_SHA = '1'.repeat(40);
+  const NEW_SHA = '2'.repeat(40);
+
+  interface Sent {
+    readonly name: string;
+    readonly params: unknown;
+    readonly options: unknown;
+  }
+
+  function makeFakeClient(
+    options: {
+      readonly offered?: readonly string[];
+      readonly revisions?: ReadonlyMap<string, number>;
+      readonly reply?: (
+        name: string,
+        params: unknown,
+        callOptions: unknown,
+      ) => Promise<unknown>;
+    } = {},
+  ): { client: DaemonGitWriteClient; sent: Sent[]; close: () => void } {
+    const sent: Sent[] = [];
+    const controller = new AbortController();
+    const offered = new Set(
+      options.offered ?? ['worker.git.commit', 'worker.git.branch.delete'],
+    );
+    const revisions =
+      options.revisions ??
+      new Map([['worker.git.commit', WORKER_GIT_COMMIT_SCHEMA_REVISION]]);
+    const client: DaemonGitWriteClient = {
+      signal: controller.signal,
+      manifest: {
+        has: (_kind, name) => offered.has(name),
+        schemaRevisions: revisions,
+      },
+      instruction: jest
+        .fn()
+        .mockImplementation(
+          (name: string, sentParams: unknown, sentOptions: unknown) => {
+            sent.push({ name, params: sentParams, options: sentOptions });
+            if (options.reply)
+              return options.reply(name, sentParams, sentOptions);
+            if (name === 'worker.git.commit')
+              return Promise.resolve({
+                operationId: 'op-commit',
+                kind: 'worker.git.commit',
+                status: 'completed',
+                headSha: NEW_SHA,
+              });
+            return Promise.resolve({ branch: 'feature' });
+          },
+        ),
+    };
+    return { client, sent, close: () => controller.abort() };
+  }
+
+  function makeDirect(): {
+    direct: DesktopGitWriteDispatcher;
+    calls: Sent[];
+  } {
+    const calls: Sent[] = [];
+    const direct = {
+      instruction: jest
+        .fn()
+        .mockImplementation(
+          (name: string, params: unknown, options: unknown) => {
+            calls.push({ name, params, options });
+            if (name === 'worker.git.commit')
+              return Promise.resolve({
+                operationId: 'direct-commit',
+                kind: 'worker.git.commit',
+                status: 'completed',
+                headSha: '3'.repeat(40),
+              });
+            return Promise.resolve({ branch: 'direct-branch' });
+          },
+        ),
+    } as unknown as DesktopGitWriteDispatcher;
+    return { direct, calls };
+  }
+
+  function makeDispatcher(
+    options: {
+      readonly client?: DaemonGitWriteClient;
+      readonly connect?: () => Promise<{ client: DaemonGitWriteClient }>;
+      readonly platform?: 'darwin' | 'linux' | 'win32';
+      readonly type?: WorkspaceType | null;
+      readonly sender?: FakeSender | null;
+      readonly track?: (pending: Promise<unknown>) => void;
+    } = {},
+  ): {
+    dispatcher: RoutedGitWriteDispatcher;
+    sender: FakeSender;
+    directCalls: Sent[];
+  } {
+    const sender = options.sender ?? new FakeSender(42);
+    const { direct, calls: directCalls } = makeDirect();
+    const route = createDaemonGitWriteRoute({
+      lifetime: createElectronDaemonCallerLifetime(),
+      connections: () => ({
+        get: (): Promise<{ client: DaemonGitWriteClient }> =>
+          options.connect?.() ??
+          Promise.resolve({
+            client: options.client ?? makeFakeClient().client,
+          }),
+      }),
+      hostContext: () => Promise.resolve({ authorityId: AUTHORITY }),
+      workspaceType: () =>
+        options.type === undefined ? 'single-repo' : options.type,
+      resolveWorktreeTargetIds: (projectId, worktreeId) => ({
+        projectId,
+        worktreeId,
+      }),
+      platform: options.platform ?? 'darwin',
+      track: options.track,
+    });
+    const dispatcher = new RoutedGitWriteDispatcher(
+      route,
+      direct,
+      options.sender === null ? undefined : { sender },
+    );
+    return { dispatcher, sender, directCalls };
+  }
+
+  it('selects all 9 git_mutations writes (including commit and branch delete) on macOS and Linux', () => {
+    const expected = [
+      'worker.git.checkout',
+      'worker.git.branch.rename',
+      'worker.git.branch.delete',
+      'worker.git.fetch',
+      'worker.git.pull',
+      'worker.git.commit',
+      'worker.git.push',
+      'worker.git.merge',
+      'worker.git.branch.create',
+    ].sort();
+    expect([...DAEMON_GIT_WRITE_PRODUCTION_SELECTION.darwin].sort()).toEqual(
+      expected,
+    );
+    expect([...DAEMON_GIT_WRITE_PRODUCTION_SELECTION.linux].sort()).toEqual(
+      expected,
+    );
+  });
+
+  // T1w (CAN-9905): Windows routes every Git write. The remote and
+  // content-writing ones (a Git LFS smudge may download) may need a Git
+  // Credential Manager sign-in, which their write environment asks for.
+  it('T1w: Windows selects every Git write that macOS and Linux select', () => {
+    for (const selection of [
+      DAEMON_GIT_WRITE_PRODUCTION_SELECTION,
+      DAEMON_GIT_CHECKOUT_WRITE_PRODUCTION_SELECTION,
+      DAEMON_GIT_LIFECYCLE_PRODUCTION_SELECTION,
+    ] as const) {
+      expect([...selection.win32].sort()).toEqual([...selection.darwin].sort());
+      expect([...selection.win32].sort()).toEqual([...selection.linux].sort());
+    }
+  });
+
+  it('T1w-env: a Windows write asks for a Git Credential Manager sign-in unless the user turned its prompts off; reads and POSIX never do', () => {
+    const switches = (
+      family: 'repository-read' | 'repository-write',
+      platform: 'darwin' | 'linux' | 'win32',
+    ): Record<string, string> => {
+      const { childEnvironment = {} } = daemonGitRequestExecution(
+        family,
+        platform,
+      );
+      return Object.fromEntries(
+        Object.entries(childEnvironment).filter(([key]) =>
+          ['GCM_INTERACTIVE', 'GIT_TERMINAL_PROMPT'].includes(
+            key.toUpperCase(),
+          ),
+        ),
+      );
+    };
+    const saved = process.env.GCM_INTERACTIVE;
+    try {
+      delete process.env.GCM_INTERACTIVE;
+      expect(switches('repository-write', 'win32')).toEqual({
+        GIT_TERMINAL_PROMPT: '0',
+        GCM_INTERACTIVE: 'auto',
+      });
+      for (const [family, platform] of [
+        ['repository-read', 'win32'],
+        ['repository-write', 'linux'],
+        ['repository-write', 'darwin'],
+      ] as const)
+        expect(switches(family, platform)).toEqual({
+          GIT_TERMINAL_PROMPT: '0',
+          GCM_INTERACTIVE: 'never',
+        });
+      for (const off of ['never', 'false', '0', 'No']) {
+        process.env.GCM_INTERACTIVE = off;
+        expect(switches('repository-write', 'win32')).toEqual({
+          GIT_TERMINAL_PROMPT: '0',
+          GCM_INTERACTIVE: 'never',
+        });
+      }
+      process.env.GCM_INTERACTIVE = 'always';
+      expect(switches('repository-write', 'win32')).toEqual({
+        GIT_TERMINAL_PROMPT: '0',
+        GCM_INTERACTIVE: 'auto',
+      });
+    } finally {
+      if (saved === undefined) delete process.env.GCM_INTERACTIVE;
+      else process.env.GCM_INTERACTIVE = saved;
+    }
+  });
+
+  it("T1w-remote: sends a window's fetch, pull, push, checkout and branch rename to the daemon on Windows", async () => {
+    const scope = { workspaceId: 'ws-1', worktreeId: 'wt-1' };
+    const fake = makeFakeClient({
+      offered: [
+        'worker.git.fetch',
+        'worker.git.pull',
+        'worker.git.push',
+        'worker.git.checkout',
+        'worker.git.branch.rename',
+      ],
+    });
+    const { dispatcher, sender, directCalls } = makeDispatcher({
+      client: fake.client,
+      platform: 'win32',
+    });
+    const caller = localCaller(sender);
+    const keyed = { caller, metadata: { idempotencyKey: 'win32-remote-key' } };
+    await dispatcher.instruction(
+      'worker.git.fetch',
+      { scope, prune: false },
+      { caller },
+    );
+    await dispatcher.instruction(
+      'worker.git.pull',
+      { scope, branch: 'main', strategy: 'fast-forward' },
+      { caller },
+    );
+    await dispatcher.instruction(
+      'worker.git.push',
+      {
+        scope,
+        remote: 'origin',
+        branch: 'main',
+        expectedLocalHeadSha: HEAD_SHA,
+        setUpstream: true,
+      },
+      keyed,
+    );
+    await dispatcher.instruction(
+      'worker.git.checkout',
+      { scope, branch: 'main' },
+      { caller },
+    );
+    await dispatcher.instruction(
+      'worker.git.branch.rename',
+      { scope, name: 'renamed' },
+      { caller },
+    );
+    expect(fake.sent.map((sent) => sent.name)).toEqual([
+      'worker.git.fetch',
+      'worker.git.pull',
+      'worker.git.push',
+      'worker.git.checkout',
+      'worker.git.branch.rename',
+    ]);
+    expect(directCalls).toEqual([]);
+  });
+
+  it('keeps non-window callers (bridge and mismatched sender) in process for every selected git_mutations operation', async () => {
+    const scope = { workspaceId: 'ws-1', worktreeId: 'wt-1' };
+    const repoScope = { workspaceId: 'ws-1' };
+    const otherSender = new FakeSender(999);
+    const nonWindowCallers = (sender: FakeSender): CanopyCallerDescriptor[] => [
+      bridgeCaller(sender, 'controller-1'),
+      localCaller(otherSender),
+    ];
+
+    for (const makeCaller of [
+      (s: FakeSender): CanopyCallerDescriptor => nonWindowCallers(s)[0],
+      (s: FakeSender): CanopyCallerDescriptor => nonWindowCallers(s)[1],
+    ]) {
+      const fake = makeFakeClient();
+      const { dispatcher, sender, directCalls } = makeDispatcher({
+        client: fake.client,
+        platform: 'darwin',
+      });
+      const caller = makeCaller(sender);
+      const keyed = { caller, metadata: { idempotencyKey: 'non-window-key' } };
+
+      await dispatcher.instruction(
+        'worker.git.checkout',
+        { scope, branch: 'main' },
+        { caller },
+      );
+      await dispatcher.instruction(
+        'worker.git.branch.rename',
+        { scope, name: 'renamed' },
+        { caller },
+      );
+      await dispatcher.instruction(
+        'worker.git.branch.delete',
+        { scope: repoScope, branch: 'old', deletion: { kind: 'merged' } },
+        { caller },
+      );
+      await dispatcher.instruction(
+        'worker.git.fetch',
+        { scope, prune: false },
+        { caller },
+      );
+      await dispatcher.instruction(
+        'worker.git.pull',
+        { scope, branch: 'main', strategy: 'fast-forward' },
+        { caller },
+      );
+      await dispatcher.instruction(
+        'worker.git.commit',
+        { scope, message: 'msg', expectedHeadSha: HEAD_SHA },
+        keyed,
+      );
+      await dispatcher.instruction(
+        'worker.git.push',
+        {
+          scope,
+          remote: 'origin',
+          branch: 'main',
+          expectedLocalHeadSha: HEAD_SHA,
+          setUpstream: true,
+        },
+        keyed,
+      );
+      await dispatcher.instruction(
+        'worker.git.merge',
+        { scope, sourceBranch: 'feat', baseBranch: 'main' },
+        { caller },
+      );
+      await dispatcher.instruction(
+        'worker.git.branch.create',
+        {
+          scope,
+          name: 'feat-new',
+          startPoint: { branch: 'main', remote: false },
+        },
+        { caller },
+      );
+
+      expect(fake.sent).toEqual([]);
+      expect(directCalls.map((c) => c.name)).toEqual([
+        'worker.git.checkout',
+        'worker.git.branch.rename',
+        'worker.git.branch.delete',
+        'worker.git.fetch',
+        'worker.git.pull',
+        'worker.git.commit',
+        'worker.git.push',
+        'worker.git.merge',
+        'worker.git.branch.create',
+      ]);
+    }
+  });
+
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    'routes worker.git.commit at revision 2 on %s for github:commit-and-push through commitForLegacyIpc with phases and returns headSha',
+    async (platform) => {
+      const { client, sent } = makeFakeClient();
+      const { dispatcher, sender, directCalls } = makeDispatcher({
+        client,
+        platform,
+      });
+      const events: string[] = [];
+      const phases: GitCommitPhases = {
+        stage: async (run) => {
+          events.push('stage:before');
+          await run();
+          events.push('stage:after');
+        },
+        commit: async (run) => {
+          events.push('commit:before');
+          const hash = await run();
+          events.push(`commit:after:${hash}`);
+          return hash;
+        },
+      };
+      const hash = await commitForLegacyIpc(
+        dispatcher,
+        {
+          scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+          message: 'feat: routed commit',
+          expectedHeadSha: HEAD_SHA,
+        },
+        {
+          caller: localCaller(sender),
+          metadata: { idempotencyKey: 'commit-key-1' },
+        },
+        phases,
+      );
+      expect(hash).toBe(NEW_SHA);
+      expect(directCalls).toEqual([]);
+      expect(events).toEqual([
+        'stage:before',
+        'stage:after',
+        'commit:before',
+        `commit:after:${NEW_SHA}`,
+      ]);
+      expect(sent).toMatchObject([
+        {
+          name: 'worker.git.commit',
+          params: {
+            scope: {
+              workspaceId: 'ws-1',
+              worktreeId: 'wt-1',
+              authorityId: AUTHORITY,
+            },
+            message: 'feat: routed commit',
+            expectedHeadSha: HEAD_SHA,
+            revision: WORKER_GIT_COMMIT_SCHEMA_REVISION,
+          },
+          options: {
+            metadata: { idempotencyKey: 'commit-key-1' },
+            execution: daemonGitRequestExecution('repository-write'),
+          },
+        },
+      ]);
+    },
+  );
+
+  it('keeps worker.git.commit in process without revision 2, on cowork/unoffered/unreachable, or for non-window callers', async () => {
+    const noRev2 = makeFakeClient({
+      revisions: new Map([['worker.git.commit', 1]]),
+    });
+    const unoffered = makeFakeClient({ offered: [] });
+    const valid = makeFakeClient();
+    const sender = new FakeSender(50);
+    const params = {
+      scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+      message: 'msg',
+      expectedHeadSha: HEAD_SHA,
+    };
+    const cases: Array<{
+      dispatcher: RoutedGitWriteDispatcher;
+      directCalls: Sent[];
+      caller: CanopyCallerDescriptor;
+    }> = [
+      {
+        ...makeDispatcher({ client: noRev2.client, sender }),
+        caller: localCaller(sender),
+      },
+      {
+        ...makeDispatcher({ client: unoffered.client, sender }),
+        caller: localCaller(sender),
+      },
+      {
+        ...makeDispatcher({ client: valid.client, type: 'cowork', sender }),
+        caller: localCaller(sender),
+      },
+      {
+        ...makeDispatcher({ client: valid.client, sender: null }),
+        caller: localCaller(sender),
+      },
+      {
+        ...makeDispatcher({ client: valid.client, sender }),
+        caller: bridgeCaller(sender, 'remote-1'),
+      },
+      {
+        ...makeDispatcher({
+          sender,
+          connect: () => {
+            const down = new Error('unreachable');
+            markUnreachable(down, 'connection_lost');
+            return Promise.reject(down);
+          },
+        }),
+        caller: localCaller(sender),
+      },
+    ];
+    for (const c of cases) {
+      await expect(
+        c.dispatcher.instruction('worker.git.commit', params, {
+          caller: c.caller,
+          metadata: { idempotencyKey: randomUUID() },
+        }),
+      ).resolves.toMatchObject({ operationId: 'direct-commit' });
+      expect(c.directCalls).toHaveLength(1);
+    }
+    expect([...valid.sent, ...noRev2.sent, ...unoffered.sent]).toEqual([]);
+  });
+
+  it('aborts commit in phases.stage before sending, delivers daemon failures to phases.commit, and refuses lost replies as mayHaveCompleted', async () => {
+    // 1. Pre-dispatch cancellation stops before sending anything to daemon and tracks nothing.
+    const untouched = makeFakeClient();
+    const trackedOnCancel: Promise<unknown>[] = [];
+    const a = makeDispatcher({
+      client: untouched.client,
+      track: (pending) => {
+        trackedOnCancel.push(pending);
+      },
+    });
+    const cancelError = new Error('cancelled before dispatch');
+    const commitHook = jest.fn();
+    await expect(
+      commitForLegacyIpc(
+        a.dispatcher,
+        {
+          scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+          message: 'cancel me',
+          expectedHeadSha: HEAD_SHA,
+        },
+        {
+          caller: localCaller(a.sender),
+          metadata: { idempotencyKey: 'cancel-key' },
+        },
+        {
+          stage: () => Promise.reject(cancelError),
+          commit: commitHook,
+        },
+      ),
+    ).rejects.toBe(cancelError);
+    expect(untouched.sent).toEqual([]);
+    expect(trackedOnCancel).toEqual([]);
+    expect(commitHook).not.toHaveBeenCalled();
+
+    // 2. Daemon failure with details.commitOutput unwraps to RoutedGitCommitError
+    //    in phases.commit so the pre-commit failure hook and UI error keep hook text;
+    //    a failure without commitOutput still reaches phases.commit as CanopyOperationError.
+    const hookFailureWithOutput = makeFakeClient({
+      reply: () =>
+        Promise.reject(
+          new CanopyClientError({
+            kind: 'internal',
+            message: 'The operation failed.',
+            details: {
+              gitFailure: 'hookRejected',
+              exitCode: 1,
+              commitOutput: 'eslint: src/foo.ts:9 unused variable',
+            },
+            retry: { kind: 'never' },
+          }),
+        ),
+    });
+    const trackedDuringHook: Promise<unknown>[] = [];
+    let notifyHookEntered: (() => void) | undefined;
+    const hookEntered = new Promise<void>((resolve) => {
+      notifyHookEntered = resolve;
+    });
+    let releaseHook: (() => void) | undefined;
+    const hookGate = new Promise<void>((resolve) => {
+      releaseHook = resolve;
+    });
+    const bOut = makeDispatcher({
+      client: hookFailureWithOutput.client,
+      track: (pending) => {
+        trackedDuringHook.push(pending);
+      },
+    });
+    const seenOutputErrors: unknown[] = [];
+    const failingCommit = commitForLegacyIpc(
+      bOut.dispatcher,
+      {
+        scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+        message: 'hook fails with output',
+        expectedHeadSha: HEAD_SHA,
+      },
+      {
+        caller: localCaller(bOut.sender),
+        metadata: { idempotencyKey: 'hook-output-key' },
+      },
+      {
+        stage: (run) => run(),
+        commit: async (run) => {
+          try {
+            return await run();
+          } catch (error) {
+            seenOutputErrors.push(error);
+            notifyHookEntered?.();
+            await hookGate;
+            throw error;
+          }
+        },
+      },
+    );
+    // Tracked promise settles with the daemon RPC, without waiting on hookGate.
+    await hookEntered;
+    expect(trackedDuringHook).toHaveLength(1);
+    await expect(trackedDuringHook[0]).rejects.toBeInstanceOf(
+      CanopyOperationError,
+    );
+    releaseHook?.();
+    await expect(failingCommit).rejects.toBeInstanceOf(RoutedGitCommitError);
+    expect(seenOutputErrors).toHaveLength(1);
+    expect(seenOutputErrors[0]).toBeInstanceOf(RoutedGitCommitError);
+    expect(getPrecommitFailureErrorText(seenOutputErrors[0])).toBe(
+      'eslint: src/foo.ts:9 unused variable',
+    );
+    expect(isCommitOutcomeUnknown(seenOutputErrors[0])).toBe(false);
+    expect(bOut.directCalls).toEqual([]);
+
+    // 2-unphased. Unphased commitForLegacyIpc also unwraps RoutedGitCommitError
+    //             and surfaces gpgFailed guidance when commitOutput is absent.
+    const unphasedOut = makeDispatcher({
+      client: hookFailureWithOutput.client,
+    });
+    await expect(
+      commitForLegacyIpc(
+        unphasedOut.dispatcher,
+        {
+          scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+          message: 'unphased hook fail',
+          expectedHeadSha: HEAD_SHA,
+        },
+        {
+          caller: localCaller(unphasedOut.sender),
+          metadata: { idempotencyKey: 'unphased-hook-key' },
+        },
+      ),
+    ).rejects.toMatchObject({
+      name: 'RoutedGitCommitError',
+      stderr: 'eslint: src/foo.ts:9 unused variable',
+      message: 'eslint: src/foo.ts:9 unused variable',
+    });
+
+    const gpgFailure = makeFakeClient({
+      reply: () =>
+        Promise.reject(
+          new CanopyClientError({
+            kind: 'internal',
+            message: 'The operation failed.',
+            details: {
+              gitFailure: 'gpgFailed',
+              exitCode: 128,
+              commitOutput: 'error: gpg failed to sign the data',
+            },
+            retry: { kind: 'never' },
+          }),
+        ),
+    });
+    const bGpg = makeDispatcher({ client: gpgFailure.client });
+    const gpgErr = await commitForLegacyIpc(
+      bGpg.dispatcher,
+      {
+        scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+        message: 'gpg fails',
+        expectedHeadSha: HEAD_SHA,
+      },
+      {
+        caller: localCaller(bGpg.sender),
+        metadata: { idempotencyKey: 'gpg-fail-key' },
+      },
+    ).then(
+      () => {
+        throw new Error('Expected gpg commit to fail');
+      },
+      (error: unknown) => error,
+    );
+    expect(gpgErr).toBeInstanceOf(RoutedGitCommitError);
+    expect(gpgErr instanceof Error ? gpgErr.message : '').toContain(
+      'non-interactively',
+    );
+    expect(gpgErr instanceof Error ? gpgErr.message : '').toContain(
+      'error: gpg failed to sign the data',
+    );
+
+    // 2-stage. A daemon staging failure (details.phase = 'stage') is flagged by
+    //          isCommitStagingFailure so ipc/github.ts skips the pre-commit hook.
+    const stageFailure = makeFakeClient({
+      reply: () =>
+        Promise.reject(
+          new CanopyClientError({
+            kind: 'internal',
+            message: 'The operation failed.',
+            details: { gitFailure: 'other', exitCode: 128, phase: 'stage' },
+            retry: { kind: 'never' },
+          }),
+        ),
+    });
+    const bStage = makeDispatcher({ client: stageFailure.client });
+    const stageErr = await commitForLegacyIpc(
+      bStage.dispatcher,
+      {
+        scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+        message: 'stage fails',
+        expectedHeadSha: HEAD_SHA,
+      },
+      {
+        caller: localCaller(bStage.sender),
+        metadata: { idempotencyKey: 'stage-fail-key' },
+      },
+      {
+        stage: (run) => run(),
+        commit: (run) => run(),
+      },
+    ).then(
+      () => {
+        throw new Error('Expected stage failure');
+      },
+      (error: unknown) => error,
+    );
+    expect(isCommitStagingFailure(stageErr)).toBe(true);
+    expect(isCommitOutcomeUnknown(stageErr)).toBe(false);
+
+    // 1b. If the requesting window closes during phases.stage before dispatch,
+    //     sendToDaemon cancels cleanly without invoking the daemon or reporting mayHaveCompleted.
+    const closedClient = makeFakeClient();
+    const trackedOnClose: Promise<unknown>[] = [];
+    const closing = makeDispatcher({
+      client: closedClient.client,
+      track: (pending) => {
+        trackedOnClose.push(pending);
+      },
+    });
+    const closeErr = await commitForLegacyIpc(
+      closing.dispatcher,
+      {
+        scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+        message: 'window closes in stage',
+        expectedHeadSha: HEAD_SHA,
+      },
+      {
+        caller: localCaller(closing.sender),
+        metadata: { idempotencyKey: 'close-in-stage-key' },
+      },
+      {
+        stage: (run) => {
+          closing.sender.destroy();
+          return run();
+        },
+        commit: (run) => run(),
+      },
+    ).then(
+      () => {
+        throw new Error('Expected close during stage to cancel');
+      },
+      (error: unknown) => error,
+    );
+    expect(closeErr).toMatchObject({
+      payload: { kind: 'cancelled', retry: { kind: 'never' } },
+    });
+    expect(isCommitCancelled(closeErr)).toBe(true);
+    expect(closedClient.sent).toEqual([]);
+    expect(trackedOnClose).toEqual([]);
+
+    // 2a. Daemon failure without commitOutput translates to CanopyOperationError and reaches phases.commit catch.
+    const hookFailure = makeFakeClient({
+      reply: () =>
+        Promise.reject(
+          new CanopyClientError({
+            kind: 'internal',
+            message: 'The operation failed.',
+            details: { gitFailure: 'hookRejected', exitCode: 1 },
+            retry: { kind: 'never' },
+          }),
+        ),
+    });
+    const b = makeDispatcher({ client: hookFailure.client });
+    const seenErrors: unknown[] = [];
+    await expect(
+      commitForLegacyIpc(
+        b.dispatcher,
+        {
+          scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+          message: 'hook fails',
+          expectedHeadSha: HEAD_SHA,
+        },
+        {
+          caller: localCaller(b.sender),
+          metadata: { idempotencyKey: 'hook-fail-key' },
+        },
+        {
+          stage: (run) => run(),
+          commit: async (run) => {
+            try {
+              return await run();
+            } catch (error) {
+              seenErrors.push(error);
+              throw error;
+            }
+          },
+        },
+      ),
+    ).rejects.toBeInstanceOf(CanopyOperationError);
+    expect(seenErrors).toHaveLength(1);
+    expect(seenErrors[0]).toMatchObject({
+      payload: {
+        kind: 'internal',
+        details: { gitFailure: 'hookRejected', exitCode: 1 },
+      },
+    });
+    // A real hook rejection is a pre-commit failure: the hook runs for it.
+    expect(isCommitOutcomeUnknown(seenErrors[0])).toBe(false);
+    expect(b.directCalls).toEqual([]);
+
+    // 2b. A lost reply or a reply without headSha inside the commit phase is
+    // outcome-unknown, so the pre-commit failure hook, onCommitted and downstream
+    // push steps do not run; the no-phases path also throws committedWithoutHeadSha.
+    const outcomeUnknownReplies: ReadonlyArray<() => Promise<unknown>> = [
+      () =>
+        Promise.reject(
+          new CanopyClientError({
+            kind: 'unavailable',
+            message: 'lost',
+            details: { idempotencyKey: 'phase-lost-key' },
+            retry: { kind: 'same_idempotency_key' },
+          }),
+        ),
+      () =>
+        Promise.resolve({
+          operationId: 'op-commit',
+          kind: 'worker.git.commit',
+          status: 'completed',
+        }),
+    ];
+    for (const reply of outcomeUnknownReplies) {
+      const unknown = makeDispatcher({
+        client: makeFakeClient({ reply }).client,
+      });
+      const phaseErrors: unknown[] = [];
+      const onCommitted = jest.fn();
+      const pushAfterCommit = jest.fn();
+      let commitPrepared = false;
+      const runCommitThenPush = async (): Promise<void> => {
+        await commitForLegacyIpc(
+          unknown.dispatcher,
+          {
+            scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+            message: 'outcome unknown',
+            expectedHeadSha: HEAD_SHA,
+          },
+          {
+            caller: localCaller(unknown.sender),
+            metadata: { idempotencyKey: 'phase-lost-key' },
+          },
+          {
+            stage: (run) => run(),
+            commit: async (run) => {
+              try {
+                const hash = await run();
+                onCommitted();
+                return hash;
+              } catch (error) {
+                phaseErrors.push(error);
+                throw error;
+              }
+            },
+          },
+        );
+        commitPrepared = true;
+        pushAfterCommit();
+      };
+      await expect(runCommitThenPush()).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      expect(phaseErrors).toHaveLength(1);
+      expect(isCommitOutcomeUnknown(phaseErrors[0])).toBe(true);
+      expect(onCommitted).not.toHaveBeenCalled();
+      expect(commitPrepared).toBe(false);
+      expect(pushAfterCommit).not.toHaveBeenCalled();
+      expect(unknown.directCalls).toEqual([]);
+    }
+    // No-phases path matches the phased path on a missing headSha reply.
+    const missingShaNoPhases = makeDispatcher({
+      client: makeFakeClient({
+        reply: () =>
+          Promise.resolve({
+            operationId: 'op-commit',
+            kind: 'worker.git.commit',
+            status: 'completed',
+          }),
+      }).client,
+    });
+    const missingShaErr = await commitForLegacyIpc(
+      missingShaNoPhases.dispatcher,
+      {
+        scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+        message: 'missing sha without phases',
+        expectedHeadSha: HEAD_SHA,
+      },
+      {
+        caller: localCaller(missingShaNoPhases.sender),
+        metadata: { idempotencyKey: 'no-phase-missing-sha' },
+      },
+    ).then(
+      () => {
+        throw new Error('Expected missing headSha to reject');
+      },
+      (error: unknown) => error,
+    );
+    expect(missingShaErr).toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        details: { outcomeUnknown: true },
+        retry: { kind: 'never' },
+      },
+    });
+    expect(isCommitOutcomeUnknown(missingShaErr)).toBe(true);
+
+    // 3. Lost reply refuses with details.outcomeUnknown: true and retry: never
+    //    (the daemon keeps no keyed commit receipts until CAN-4733, so a replay
+    //    would stage and commit again) without retrying in process.
+    const lost = makeFakeClient({
+      reply: () =>
+        Promise.reject(
+          new CanopyClientError({
+            kind: 'unavailable',
+            message: 'lost',
+            details: { idempotencyKey: 'lost-key' },
+            retry: { kind: 'same_idempotency_key' },
+          }),
+        ),
+    });
+    const c = makeDispatcher({ client: lost.client });
+    const lostErr = await c.dispatcher
+      .instruction(
+        'worker.git.commit',
+        {
+          scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+          message: 'lost reply',
+          expectedHeadSha: HEAD_SHA,
+        },
+        {
+          caller: localCaller(c.sender),
+          metadata: { idempotencyKey: 'lost-key' },
+        },
+      )
+      .then(
+        () => {
+          throw new Error('Expected lost commit reply to reject');
+        },
+        (error: unknown) => error,
+      );
+    expect(lostErr).toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        retry: { kind: 'never' },
+        details: { outcomeUnknown: true, idempotencyKey: 'lost-key' },
+      },
+    });
+    expect(isCommitOutcomeUnknown(lostErr)).toBe(true);
+    expect(c.directCalls).toEqual([]);
+  });
+
+  it(
+    'keeps pre-commit failure actions off on precondition refusals (routed vs in-process equivalence)',
+    async () => {
+      const staleHead = '1'.repeat(40);
+      const currentHead = '2'.repeat(40);
+      const makeIpcPhases = (): {
+        readonly phases: GitCommitPhases;
+        readonly failureHookErrors: unknown[];
+        readonly onCommitted: jest.Mock;
+      } => {
+        const failureHookErrors: unknown[] = [];
+        const onCommitted = jest.fn();
+        const phases = createGitCommitPhases({
+          onStage: () => undefined,
+          onCommit: () => undefined,
+          runGitStep: (run) => run(),
+          onCommitted,
+          isCancelled: isGitActionCancelledError,
+          onPrecommitFailure: (error) => {
+            failureHookErrors.push(error);
+            return Promise.resolve();
+          },
+        });
+        return { phases, failureHookErrors, onCommitted };
+      };
+
+      // 1. Stale HEAD (in-process): daemon-logic handler runs in-process;
+      //    head() returns currentHead but expectedHeadSha = staleHead → conflict.
+      //    No commit ran: failure hook must not fire (0 actions = in-process baseline).
+      const inProcessHandlers = createWorkerGitCommitPushAdapter({
+        authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+        resolveCheckout: () => Promise.resolve('/tmp/unused-repo'),
+        port: () => ({
+          currentBranch: (): Promise<string> => Promise.resolve('feature/test'),
+          head: (): Promise<string | null> => Promise.resolve(currentHead),
+          trackingHead: (): Promise<string | null> => Promise.resolve(null),
+          stageAll: (): Promise<void> => Promise.resolve(),
+          commit: (): Promise<string> =>
+            Promise.reject(new Error('commit must not run')),
+          push: (): Promise<void> => Promise.resolve(),
+        }),
+      });
+      function dispatchInProcess(
+        name: 'worker.git.commit',
+        params: WorkerGitCommitParams,
+        options: CanopyInstructionOptions,
+      ): Promise<WorkerGitCommitResult>;
+      function dispatchInProcess(
+        name: 'worker.git.push',
+        params: WorkerGitPushParams,
+        options: CanopyInstructionOptions,
+      ): Promise<WorkerGitOperationHandle>;
+      function dispatchInProcess(
+        ...args:
+          | [
+              name: 'worker.git.commit',
+              params: WorkerGitCommitParams,
+              options: CanopyInstructionOptions,
+            ]
+          | [
+              name: 'worker.git.push',
+              params: WorkerGitPushParams,
+              options: CanopyInstructionOptions,
+            ]
+      ): Promise<WorkerGitCommitResult | WorkerGitOperationHandle> {
+        if (args[0] === 'worker.git.commit') {
+          const [, params, options] = args;
+          return Promise.resolve().then(() =>
+            inProcessHandlers['worker.git.commit'](params, {
+              requestId: randomUUID(),
+              caller: options.caller,
+              metadata: options.metadata ?? { idempotencyKey: randomUUID() },
+              signal: new AbortController().signal,
+            }),
+          );
+        }
+        return Promise.reject(new Error(`unexpected op: ${args[0]}`));
+      }
+      const inProcessDispatcher: WorkerGitCommitPushDispatcher = {
+        instruction: dispatchInProcess,
+      };
+      const { sender } = makeDispatcher({ client: makeFakeClient().client });
+      const inProcessBranchRun = makeIpcPhases();
+      await expect(
+        commitForLegacyIpc(
+          inProcessDispatcher,
+          {
+            scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+            message: 'stale HEAD in-process',
+            expectedHeadSha: staleHead,
+          },
+          {
+            caller: localCaller(sender),
+            metadata: { idempotencyKey: 'branch-inproc-key' },
+          },
+          inProcessBranchRun.phases,
+        ),
+      ).rejects.toMatchObject({
+        payload: { kind: 'conflict', code: 'worker.git.commit.headChanged' },
+      });
+      expect(inProcessBranchRun.failureHookErrors).toHaveLength(0);
+
+      // 2. Stale HEAD (routed): daemon sends back 'conflict' for the same scenario.
+      //    Must give the same result as in-process: 0 failure hook actions.
+      const conflictClient = makeFakeClient({
+        reply: () =>
+          Promise.reject(
+            new CanopyClientError({
+              kind: 'conflict',
+              code: 'worker.git.commit.headChanged',
+              message: 'The branch changed. Start a new push.',
+              retry: {
+                kind: 'after_refresh',
+                resource: 'worker.git.branch.list',
+              },
+            }),
+          ),
+      });
+      const routedDispatcher = makeDispatcher({
+        client: conflictClient.client,
+      });
+      const routedBranchRun = makeIpcPhases();
+      await expect(
+        commitForLegacyIpc(
+          routedDispatcher.dispatcher,
+          {
+            scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+            message: 'stale HEAD routed',
+            expectedHeadSha: staleHead,
+          },
+          {
+            caller: localCaller(routedDispatcher.sender),
+            metadata: { idempotencyKey: 'branch-routed-key' },
+          },
+          routedBranchRun.phases,
+        ),
+      ).rejects.toMatchObject({
+        payload: { kind: 'conflict', code: 'worker.git.commit.headChanged' },
+      });
+      // Core assertion: routed must equal in-process (0 failure hook actions).
+      expect(routedBranchRun.failureHookErrors).toHaveLength(
+        inProcessBranchRun.failureHookErrors.length,
+      );
+      expect(routedBranchRun.failureHookErrors).toHaveLength(0);
+
+      // 3. Other precondition refusals on the routed path also skip the hook.
+      const nonCommitRoutedFailures: ReadonlyArray<{
+        readonly label: string;
+        readonly error: Error;
+      }> = [
+        {
+          label: 'fence held',
+          error: new CanopyClientError({
+            kind: 'failed_precondition',
+            message: 'This worktree is locked.',
+            details: { fence: 'held' },
+            retry: { kind: 'never' },
+          }),
+        },
+        {
+          label: 'scopeUnsupported',
+          error: new CanopyClientError({
+            kind: 'failed_precondition',
+            code: 'worker.git.commit.scopeUnsupported',
+            message: 'Scope unsupported.',
+            retry: { kind: 'never' },
+          }),
+        },
+        {
+          label: 'callerRefused',
+          error: new CanopyClientError({
+            kind: 'permission_denied',
+            code: 'worker.git.commit.callerRefused',
+            message: 'Caller refused.',
+            retry: { kind: 'never' },
+          }),
+        },
+        {
+          label: 'empty message',
+          error: new CanopyClientError({
+            kind: 'invalid_argument',
+            message: 'The commit message is empty.',
+            retry: { kind: 'never' },
+          }),
+        },
+        {
+          label: 'precondition git read failure',
+          error: new CanopyClientError({
+            kind: 'internal',
+            message: 'The operation failed.',
+            details: {
+              gitFailure: 'other',
+              exitCode: 128,
+              phase: 'precondition',
+            },
+            retry: { kind: 'never' },
+          }),
+        },
+        {
+          label: 'staging failure',
+          error: new CanopyClientError({
+            kind: 'internal',
+            message: 'The operation failed.',
+            details: { gitFailure: 'other', exitCode: 128, phase: 'stage' },
+            retry: { kind: 'never' },
+          }),
+        },
+        {
+          label: 'raw client transport error',
+          error: new Error('ECONNRESET before daemon reply'),
+        },
+      ];
+      for (const { label, error } of nonCommitRoutedFailures) {
+        const routedCase = makeDispatcher({
+          client: makeFakeClient({
+            reply: () => Promise.reject(error),
+          }).client,
+        });
+        const routedRun = makeIpcPhases();
+        await expect(
+          commitForLegacyIpc(
+            routedCase.dispatcher,
+            {
+              scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+              message: `refused: ${label}`,
+              expectedHeadSha: currentHead,
+            },
+            {
+              caller: localCaller(routedCase.sender),
+              metadata: { idempotencyKey: `refused-${label}` },
+            },
+            routedRun.phases,
+          ),
+        ).rejects.toBeDefined();
+        expect(routedRun.failureHookErrors).toEqual([]);
+        expect(routedRun.onCommitted).not.toHaveBeenCalled();
+      }
+
+      // 4. Cancellation via GitActionCancelledError skips the failure hook.
+      const cancelRun = makeIpcPhases();
+      await expect(
+        cancelRun.phases.commit(() =>
+          Promise.reject(new GitActionCancelledError()),
+        ),
+      ).rejects.toBeInstanceOf(GitActionCancelledError);
+      expect(cancelRun.failureHookErrors).toEqual([]);
+
+      // 5. Genuine commit-message failures DO run the pre-commit failure hook.
+      const genuineCommitFailures: ReadonlyArray<CanopyClientError> = [
+        new CanopyClientError({
+          kind: 'internal',
+          message: 'The operation failed.',
+          details: {
+            gitFailure: 'hookRejected',
+            exitCode: 1,
+            phase: 'commit',
+            commitOutput: 'eslint failed',
+          },
+          retry: { kind: 'never' },
+        }),
+        new CanopyClientError({
+          kind: 'internal',
+          message: 'The operation failed.',
+          details: { gitFailure: 'hookRejected', exitCode: 1, phase: 'commit' },
+          retry: { kind: 'never' },
+        }),
+        new CanopyClientError({
+          kind: 'failed_precondition',
+          code: 'worker.git.commit.nothingToCommit',
+          message: 'There are no changes to commit.',
+          retry: { kind: 'never' },
+        }),
+      ];
+      for (const clientError of genuineCommitFailures) {
+        const routedCase = makeDispatcher({
+          client: makeFakeClient({
+            reply: () => Promise.reject(clientError),
+          }).client,
+        });
+        const routedRun = makeIpcPhases();
+        await expect(
+          commitForLegacyIpc(
+            routedCase.dispatcher,
+            {
+              scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+              message: 'genuine commit-message failure',
+              expectedHeadSha: currentHead,
+            },
+            {
+              caller: localCaller(routedCase.sender),
+              metadata: { idempotencyKey: randomUUID() },
+            },
+            routedRun.phases,
+          ),
+        ).rejects.toBeDefined();
+        expect(routedRun.failureHookErrors).toHaveLength(1);
+        expect(routedRun.onCommitted).not.toHaveBeenCalled();
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    'routes worker.git.branch.delete on %s with recorded repository scope (no worktreeId)',
+    async (platform) => {
+      const { client, sent } = makeFakeClient();
+      const { dispatcher, sender, directCalls } = makeDispatcher({
+        client,
+        platform,
+      });
+      await expect(
+        dispatcher.instruction(
+          'worker.git.branch.delete',
+          {
+            scope: { workspaceId: 'ws-1', repoId: 'api' },
+            branch: 'feature',
+            deletion: { kind: 'tip', tip: HEAD_SHA },
+          },
+          { caller: localCaller(sender) },
+        ),
+      ).resolves.toEqual({ branch: 'feature' });
+      expect(directCalls).toEqual([]);
+      expect(sent).toMatchObject([
+        {
+          name: 'worker.git.branch.delete',
+          params: {
+            scope: {
+              workspaceId: 'ws-1',
+              repoId: 'api',
+              authorityId: AUTHORITY,
+            },
+            branch: 'feature',
+            deletion: { kind: 'tip', tip: HEAD_SHA },
+          },
+          options: {
+            execution: daemonGitRequestExecution('repository-write'),
+          },
+        },
+      ]);
+      // Ensure no worktreeId was injected on the repository scope.
+      const sentFirst = sent[0];
+      expect(sentFirst).toBeDefined();
+      expect(
+        (sentFirst?.params as { scope?: Record<string, unknown> } | undefined)
+          ?.scope,
+      ).not.toHaveProperty('worktreeId');
+    },
+  );
+
+  it('keeps worker.git.branch.delete in process on cowork, unoffered, unreachable, or non-window callers, and maps refusals and lost replies', async () => {
+    const valid = makeFakeClient();
+    const unoffered = makeFakeClient({ offered: [] });
+    const sender = new FakeSender(60);
+    const params = {
+      scope: { workspaceId: 'ws-1' },
+      branch: 'feature',
+      deletion: { kind: 'merged' as const },
+    };
+    for (const c of [
+      {
+        ...makeDispatcher({ client: valid.client, type: 'cowork', sender }),
+        caller: localCaller(sender),
+      },
+      {
+        ...makeDispatcher({ client: valid.client, type: null, sender }),
+        caller: localCaller(sender),
+      },
+      {
+        ...makeDispatcher({ client: unoffered.client, sender }),
+        caller: localCaller(sender),
+      },
+      {
+        ...makeDispatcher({ client: valid.client, sender: null }),
+        caller: localCaller(sender),
+      },
+      {
+        ...makeDispatcher({ client: valid.client, sender }),
+        caller: bridgeCaller(sender, 'remote-1'),
+      },
+    ]) {
+      await expect(
+        c.dispatcher.instruction('worker.git.branch.delete', params, {
+          caller: c.caller,
+        }),
+      ).resolves.toEqual({ branch: 'direct-branch' });
+      expect(c.directCalls).toHaveLength(1);
+    }
+    expect([...valid.sent, ...unoffered.sent]).toEqual([]);
+
+    // Refusal passthrough (checkedOut) without falling back to direct.
+    const refused = makeFakeClient({
+      reply: () =>
+        Promise.reject(
+          new CanopyClientError({
+            kind: 'failed_precondition',
+            code: 'worker.git.branch.checkedOut',
+            message: 'Branch is checked out.',
+            retry: {
+              kind: 'after_refresh',
+              resource: 'worker.git.branch.list',
+            },
+          }),
+        ),
+    });
+    const r = makeDispatcher({ client: refused.client });
+    await expect(
+      r.dispatcher.instruction('worker.git.branch.delete', params, {
+        caller: localCaller(r.sender),
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        code: 'worker.git.branch.checkedOut',
+      },
+    });
+    expect(r.directCalls).toEqual([]);
+
+    // Terminal retry.kind === 'never' answers on non-commit routed writes
+    // (both runRepository's branch.delete and run's checkout) and terminal
+    // outcomeUnknown commit answers are preserved as-is even if the requesting
+    // window closes as the reply arrives.
+    const definiteSender = new FakeSender(77);
+    const definiteOnAbort = makeFakeClient({
+      reply: () => {
+        definiteSender.destroy();
+        return Promise.reject(
+          new CanopyClientError({
+            kind: 'failed_precondition',
+            code: 'worker.git.branch.protected',
+            message: 'Branch is protected.',
+            retry: { kind: 'never' },
+          }),
+        );
+      },
+    });
+    const d = makeDispatcher({
+      client: definiteOnAbort.client,
+      sender: definiteSender,
+    });
+    await expect(
+      d.dispatcher.instruction('worker.git.branch.delete', params, {
+        caller: localCaller(definiteSender),
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        code: 'worker.git.branch.protected',
+        retry: { kind: 'never' },
+      },
+    });
+    expect(d.directCalls).toEqual([]);
+
+    const checkoutAbortSender = new FakeSender(78);
+    const checkoutAbortClient = makeFakeClient({
+      offered: ['worker.git.checkout'],
+      reply: () => {
+        checkoutAbortSender.destroy();
+        return Promise.reject(
+          new CanopyClientError({
+            kind: 'failed_precondition',
+            code: 'worker.git.checkout.dirty',
+            message: 'Working tree has uncommitted changes.',
+            retry: { kind: 'never' },
+          }),
+        );
+      },
+    });
+    const cAbort = makeDispatcher({
+      client: checkoutAbortClient.client,
+      sender: checkoutAbortSender,
+    });
+    await expect(
+      cAbort.dispatcher.instruction(
+        'worker.git.checkout',
+        {
+          scope: {
+            workspaceId: 'ws-1',
+            worktreeId: 'wt-1',
+          },
+          branch: 'main',
+        },
+        { caller: localCaller(checkoutAbortSender) },
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        code: 'worker.git.checkout.dirty',
+        retry: { kind: 'never' },
+      },
+    });
+    expect(cAbort.directCalls).toEqual([]);
+
+    const outcomeUnknownSender = new FakeSender(79);
+    const outcomeUnknownClient = makeFakeClient({
+      reply: () => {
+        outcomeUnknownSender.destroy();
+        return Promise.reject(
+          new CanopyClientError({
+            kind: 'internal',
+            message:
+              'The commit may have completed, but HEAD could not be read.',
+            details: { outcomeUnknown: true },
+            retry: { kind: 'never' },
+          }),
+        );
+      },
+    });
+    const uAbort = makeDispatcher({
+      client: outcomeUnknownClient.client,
+      sender: outcomeUnknownSender,
+    });
+    await expect(
+      uAbort.dispatcher.instruction(
+        'worker.git.commit',
+        {
+          scope: {
+            workspaceId: 'ws-1',
+            worktreeId: 'wt-1',
+          },
+          expectedHeadSha: 'a'.repeat(40),
+          message: 'feat: outcome unknown on abort',
+          revision: 2,
+        },
+        {
+          caller: localCaller(outcomeUnknownSender),
+          metadata: { idempotencyKey: 'outcome-unknown-abort-key' },
+        },
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'internal',
+        details: { outcomeUnknown: true },
+        retry: { kind: 'never' },
+      },
+    });
+    expect(uAbort.directCalls).toEqual([]);
+
+    // Client-local abort (`CanopyClientError({ kind: 'cancelled', retry: never })`)
+    // and transport-drop (`kind: 'internal', retry: never` with no domain code
+    // or daemon details) after dispatch MUST still map to mayHaveCompleted —
+    // never to plain `cancelled` or `internal` — because the write may have landed.
+    const commitClientAbortSender = new FakeSender(80);
+    const commitClientAbortClient = makeFakeClient({
+      reply: () => {
+        commitClientAbortSender.destroy();
+        return Promise.reject(
+          new CanopyClientError({
+            kind: 'cancelled',
+            message: 'The request was cancelled.',
+            retry: { kind: 'never' },
+          }),
+        );
+      },
+    });
+    const commitClientAbort = makeDispatcher({
+      client: commitClientAbortClient.client,
+      sender: commitClientAbortSender,
+    });
+    const commitAbortErr = await commitClientAbort.dispatcher
+      .instruction(
+        'worker.git.commit',
+        {
+          scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+          expectedHeadSha: 'a'.repeat(40),
+          message: 'feat: post-dispatch window close',
+          revision: 2,
+        },
+        {
+          caller: localCaller(commitClientAbortSender),
+          metadata: { idempotencyKey: 'post-dispatch-abort-key' },
+        },
+      )
+      .then(
+        () => {
+          throw new Error('Expected post-dispatch abort to reject');
+        },
+        (error: unknown) => error,
+      );
+    expect(commitAbortErr).toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        details: { outcomeUnknown: true },
+        retry: { kind: 'never' },
+      },
+    });
+    expect(isCommitOutcomeUnknown(commitAbortErr)).toBe(true);
+    expect(isCommitCancelled(commitAbortErr)).toBe(false);
+    expect(commitClientAbort.directCalls).toEqual([]);
+
+    // Even if a client-local abort error carried a non-operation code (e.g.
+    // `core.transport.aborted`), it must still map to mayHaveCompletedCommit
+    // rather than pass through as a plain `cancelled` error.
+    const codedAbortSender = new FakeSender(81);
+    const codedAbortClient = makeFakeClient({
+      reply: () => {
+        codedAbortSender.destroy();
+        return Promise.reject(
+          new CanopyClientError({
+            kind: 'cancelled',
+            code: 'core.transport.aborted',
+            message: 'The request was cancelled.',
+            retry: { kind: 'never' },
+          }),
+        );
+      },
+    });
+    const codedAbort = makeDispatcher({
+      client: codedAbortClient.client,
+      sender: codedAbortSender,
+    });
+    await expect(
+      codedAbort.dispatcher.instruction(
+        'worker.git.commit',
+        {
+          scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+          expectedHeadSha: 'a'.repeat(40),
+          message: 'feat: post-dispatch coded client abort',
+          revision: 2,
+        },
+        {
+          caller: localCaller(codedAbortSender),
+          metadata: { idempotencyKey: 'post-dispatch-coded-abort-key' },
+        },
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        details: { outcomeUnknown: true },
+        retry: { kind: 'never' },
+      },
+    });
+    expect(codedAbort.directCalls).toEqual([]);
+
+    const checkoutDropClient = makeFakeClient({
+      offered: ['worker.git.checkout'],
+      reply: () => {
+        checkoutDropClient.close();
+        return Promise.reject(
+          new CanopyClientError({
+            kind: 'internal',
+            message: 'The daemon connection closed.',
+            retry: { kind: 'never' },
+          }),
+        );
+      },
+    });
+    const checkoutDrop = makeDispatcher({ client: checkoutDropClient.client });
+    await expect(
+      checkoutDrop.dispatcher.instruction(
+        'worker.git.checkout',
+        {
+          scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+          branch: 'feature/drop',
+        },
+        { caller: localCaller(checkoutDrop.sender) },
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        retry: { kind: 'same_idempotency_key' },
+      },
+    });
+    expect(checkoutDrop.directCalls).toEqual([]);
+
+    // Lost reply -> mayHaveCompleted without retrying in process.
+    const lost = makeFakeClient({
+      reply: () => {
+        lost.close();
+        return Promise.reject(new Error('socket closed'));
+      },
+    });
+    const l = makeDispatcher({ client: lost.client });
+    await expect(
+      l.dispatcher.instruction('worker.git.branch.delete', params, {
+        caller: localCaller(l.sender),
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        retry: { kind: 'same_idempotency_key' },
+      },
+    });
+    expect(l.directCalls).toEqual([]);
+  });
+
+  const posix = process.platform === 'win32' ? it.skip : it;
+  posix(
+    'round-trips worker.git.commit (revision 2) and worker.git.branch.delete through RoutedGitWriteDispatcher to a real daemon socket and real Git repo',
+    async () => {
+      const root = await realpath(
+        await mkdtemp(path.join(os.tmpdir(), 'canopy-git-write-rt-')),
+      );
+      let daemon: Awaited<ReturnType<typeof startCanopyDaemon>> | undefined;
+      let ownerClient:
+        | CanopyClient<
+            typeof ELECTRON_DAEMON_OWNER_DEFINITIONS.queries,
+            typeof ELECTRON_DAEMON_OWNER_DEFINITIONS.instructions,
+            typeof ELECTRON_DAEMON_OWNER_DEFINITIONS.streams
+          >
+        | undefined;
+      let activity: { close(): void } | undefined;
+      let peerClient:
+        | CanopyClient<
+            typeof ELECTRON_DAEMON_DEFINITIONS.queries,
+            typeof ELECTRON_DAEMON_DEFINITIONS.instructions,
+            typeof ELECTRON_DAEMON_DEFINITIONS.streams
+          >
+        | undefined;
+      try {
+        const dataRoot = path.join(root, 'data');
+        const secureDataRoot = path.join(root, 'secure');
+        const homeDir = path.join(root, 'home');
+        const repoPath = path.join(root, 'repo');
+        const createdAt = '2026-12-10T00:00:00.000Z';
+        const worktreeName = 'wt-roundtrip';
+        const worktreeId = deriveWorktreeUuid('ws-rt', worktreeName, createdAt);
+        const worktreePath = path.join(
+          dataRoot,
+          'workspaces',
+          'ws-rt',
+          'worktrees',
+          worktreeName,
+        );
+        await mkdir(dataRoot, { recursive: true });
+        await chmod(dataRoot, 0o700);
+        await mkdir(secureDataRoot, { recursive: true });
+        await mkdir(homeDir, { recursive: true });
+        await mkdir(repoPath, { recursive: true });
+        await mkdir(path.dirname(worktreePath), { recursive: true });
+
+        // Initialize a real repo + linked worktree for the daemon's recorded scope.
+        git(repoPath, ['init', '-q', '-b', 'main']);
+        git(repoPath, ['config', 'user.name', 'Test']);
+        git(repoPath, ['config', 'user.email', 'test@example.invalid']);
+        await writeFile(path.join(repoPath, 'README.md'), 'base\n');
+        git(repoPath, ['add', '-A']);
+        git(repoPath, ['commit', '-qm', 'initial']);
+        git(repoPath, ['worktree', 'add', '-qb', 'feature', worktreePath]);
+        git(repoPath, ['branch', 'merged-to-delete', 'main']);
+
+        await writeJson(path.join(dataRoot, 'workspaces', 'index.json'), {
+          version: 1,
+          workspaces: [
+            {
+              id: 'ws-rt',
+              name: 'RT',
+              type: 'single-repo',
+              color: 'blue',
+              collapsed: false,
+              order: 0,
+            },
+          ],
+        });
+        await writeJson(
+          path.join(dataRoot, 'workspaces', 'ws-rt', 'workspace.json'),
+          {
+            version: 1,
+            type: 'single-repo',
+            repoPath,
+            repos: [],
+          },
+        );
+        await writeJson(
+          path.join(dataRoot, 'workspaces', 'ws-rt', 'worktrees.json'),
+          {
+            version: 1,
+            worktrees: [
+              {
+                id: worktreeName,
+                name: worktreeName,
+                branchName: 'feature',
+                baseBranch: 'main',
+                createdAt,
+              },
+            ],
+          },
+        );
+
+        const ownerSecret = randomBytes(32);
+        daemon = await startCanopyDaemon({
+          dataRoot,
+          secureDataRoot,
+          runtimeMode: 'dev',
+          buildVersion: 'test',
+          brandId: 'canopy',
+          coworkManagedDirName: '.canopy',
+          ownerSecret,
+          environment: {
+            HOME: homeDir,
+            TMPDIR: os.tmpdir(),
+            PATH: process.env.PATH ?? '/usr/bin:/bin',
+          },
+        });
+        const dataRootHash = createHash('sha256')
+          .update(dataRoot)
+          .digest('hex');
+        const secret = await readFile(daemon.descriptor.tokenRef, 'utf8');
+        const endpoint = {
+          kind: 'socket' as const,
+          path: daemon.descriptor.endpoint.path,
+          auth: { secret, dataRootHash },
+        };
+
+        // Publish an empty fence snapshot as the daemon owner.
+        ownerClient = await connectCanopyClient({
+          endpoint,
+          clientName: 'rt-owner',
+          clientVersion: '1',
+          definitions: ELECTRON_DAEMON_OWNER_DEFINITIONS,
+          ownerProof: (connectionId) =>
+            createCanopyOwnerProof(ownerSecret, connectionId, dataRootHash),
+        });
+        await ownerClient.instruction('core.client.lease.acquire', {
+          clientInstanceId: 'electron-main:owner',
+          interfaceKind: 'desktop',
+          label: 'owner',
+          interactive: false,
+          foreground: false,
+          renewalIntervalMs: 15_000,
+          _meta: { idempotencyKey: randomUUID() },
+        });
+        activity = await ownerClient.openStream(
+          'core.mutationFence.activity',
+          {},
+          { onFrame: () => undefined },
+        );
+        await ownerClient.instruction('core.mutationFence.publish', {
+          kind: 'snapshot',
+          epoch: 1,
+          fenced: [],
+          revision: CORE_MUTATION_FENCE_PUBLISH_SCHEMA_REVISION,
+        });
+
+        // Connect as the launching desktop's proven peer with ELECTRON_DAEMON_DEFINITIONS.
+        peerClient = await connectCanopyClient({
+          endpoint,
+          clientName: 'rt-peer',
+          clientVersion: '1',
+          definitions: ELECTRON_DAEMON_DEFINITIONS,
+          desktopPeerProof: (connectionId) =>
+            createCanopyDesktopPeerProof(
+              ownerSecret,
+              connectionId,
+              dataRootHash,
+            ),
+        });
+        await peerClient.instruction('core.client.lease.acquire', {
+          clientInstanceId: 'electron-main:window',
+          interfaceKind: 'desktop',
+          label: 'window',
+          interactive: true,
+          foreground: true,
+          renewalIntervalMs: 15_000,
+          _meta: { idempotencyKey: randomUUID() },
+        });
+
+        const { authorityId } = await deriveLocalAuthorityIdentity(
+          { brandId: 'canopy', dataRoot },
+          hostLocalAuthorityObservation(),
+        );
+        const sender = new FakeSender(99);
+        const { direct, calls: directCalls } = makeDirect();
+        const connectedPeer = peerClient;
+        const route = createDaemonGitWriteRoute({
+          lifetime: createElectronDaemonCallerLifetime(),
+          connections: () => ({
+            get: (): Promise<{ client: DaemonGitWriteClient }> =>
+              Promise.resolve({ client: connectedPeer }),
+          }),
+          hostContext: () => Promise.resolve({ authorityId }),
+          workspaceType: (id) => (id === 'ws-rt' ? 'single-repo' : null),
+          resolveWorktreeTargetIds: (projectId, wtId) => ({
+            projectId,
+            worktreeId: wtId,
+          }),
+          platform: process.platform === 'darwin' ? 'darwin' : 'linux',
+        });
+        const dispatcher = new RoutedGitWriteDispatcher(route, direct, {
+          sender,
+        });
+
+        // 1. Failing pre-commit hook over real daemon Unix socket surfaces its
+        //    diagnostic stderr to phases.commit and getPrecommitFailureErrorText.
+        await writeFile(path.join(worktreePath, 'added.txt'), 'hello daemon\n');
+        const beforeHead = git(worktreePath, ['rev-parse', 'HEAD']);
+        const preCommitHook = path.join(
+          repoPath,
+          '.git',
+          'hooks',
+          'pre-commit',
+        );
+        await writeFile(
+          preCommitHook,
+          '#!/bin/sh\necho "lint: src/added.ts:1 missing semicolon" >&2\nexit 1\n',
+        );
+        await chmod(preCommitHook, 0o755);
+        const hookPhaseErrors: unknown[] = [];
+        let nonLaunchingPeer:
+          | Awaited<ReturnType<typeof connectCanopyClient>>
+          | undefined;
+        let rawNonPeer:
+          | Awaited<ReturnType<typeof connectCanopyFramedConnection>>
+          | undefined;
+        try {
+          // Non-launching peer (no desktopPeerProof) has no worker.git.write
+          // grant on the real production daemon: its manifest omits
+          // worker.git.commit, and even a raw wire request bypassing the
+          // client manifest check is refused permission_denied by the daemon
+          // server before Git runs, never leaking details.commitOutput.
+          nonLaunchingPeer = await connectCanopyClient({
+            endpoint,
+            clientName: 'rt-non-launching-peer',
+            clientVersion: '1',
+            definitions: ELECTRON_DAEMON_DEFINITIONS,
+          });
+          await nonLaunchingPeer.instruction('core.client.lease.acquire', {
+            clientInstanceId: 'non-launching:cli',
+            interfaceKind: 'desktop',
+            label: 'non-launching',
+            interactive: true,
+            foreground: false,
+            renewalIntervalMs: 15_000,
+            _meta: { idempotencyKey: randomUUID() },
+          });
+          expect(
+            nonLaunchingPeer.manifest.has('operations', 'worker.git.commit'),
+          ).toBe(false);
+
+          rawNonPeer = await connectCanopyFramedConnection({ endpoint });
+          await rawNonPeer.send({
+            jsonrpc: '2.0',
+            id: 'init-1',
+            method: 'core.runtime.initialize',
+            params: {
+              client: {
+                name: 'raw-non-peer',
+                version: '1',
+                protocolVersions: [1],
+                capabilities: [],
+              },
+            },
+          });
+          await rawNonPeer.receive();
+          await rawNonPeer.send({
+            jsonrpc: '2.0',
+            id: 'lease-1',
+            method: 'core.client.lease.acquire',
+            params: {
+              clientInstanceId: 'raw-non-peer:cli',
+              interfaceKind: 'desktop',
+              label: 'raw-non-peer',
+              interactive: true,
+              foreground: false,
+              renewalIntervalMs: 15_000,
+              _meta: { idempotencyKey: randomUUID() },
+            },
+          });
+          await rawNonPeer.receive();
+          await rawNonPeer.send({
+            jsonrpc: '2.0',
+            id: 'commit-1',
+            method: 'worker.git.commit',
+            params: {
+              scope: { workspaceId: 'ws-rt', worktreeId },
+              message: 'ungranted peer must not run hook',
+              expectedHeadSha: beforeHead,
+              revision: WORKER_GIT_COMMIT_SCHEMA_REVISION,
+              _meta: { idempotencyKey: randomUUID() },
+            },
+          });
+          const rawReply = await rawNonPeer.receive();
+          expect(rawReply).toMatchObject({
+            id: 'commit-1',
+            error: { data: { kind: 'permission_denied' } },
+          });
+          expect(JSON.stringify(rawReply)).not.toContain('commitOutput');
+          expect(JSON.stringify(rawReply)).not.toContain('missing semicolon');
+
+          await expect(
+            commitForLegacyIpc(
+              dispatcher,
+              {
+                scope: { workspaceId: 'ws-rt', worktreeId },
+                message: 'blocked by pre-commit hook',
+                expectedHeadSha: beforeHead,
+              },
+              {
+                caller: localCaller(sender),
+                metadata: { idempotencyKey: randomUUID() },
+              },
+              {
+                stage: (run) => run(),
+                commit: async (run) => {
+                  try {
+                    return await run();
+                  } catch (error) {
+                    hookPhaseErrors.push(error);
+                    throw error;
+                  }
+                },
+              },
+            ),
+          ).rejects.toBeInstanceOf(RoutedGitCommitError);
+        } finally {
+          rawNonPeer?.close();
+          await nonLaunchingPeer?.close();
+          await rm(preCommitHook, { force: true });
+        }
+        expect(hookPhaseErrors).toHaveLength(1);
+        expect(getPrecommitFailureErrorText(hookPhaseErrors[0])).toContain(
+          'lint: src/added.ts:1 missing semicolon',
+        );
+        expect(isCommitOutcomeUnknown(hookPhaseErrors[0])).toBe(false);
+        expect(git(worktreePath, ['rev-parse', 'HEAD'])).toBe(beforeHead);
+
+        // 2. Round-trip worker.git.commit (rev 2) via commitForLegacyIpc.
+        const phasesSeen: string[] = [];
+        const newSha = await commitForLegacyIpc(
+          dispatcher,
+          {
+            scope: { workspaceId: 'ws-rt', worktreeId },
+            message: 'daemon routed commit',
+            expectedHeadSha: beforeHead,
+          },
+          {
+            caller: localCaller(sender),
+            metadata: { idempotencyKey: randomUUID() },
+          },
+          {
+            stage: async (run) => {
+              phasesSeen.push('stage');
+              await run();
+            },
+            commit: async (run) => {
+              phasesSeen.push('commit');
+              return run();
+            },
+          },
+        );
+        expect(newSha).toBe(git(worktreePath, ['rev-parse', 'HEAD']));
+        expect(newSha).not.toBe(beforeHead);
+        expect(git(worktreePath, ['log', '-1', '--format=%s'])).toBe(
+          'daemon routed commit',
+        );
+        expect(phasesSeen).toEqual(['stage', 'commit']);
+        expect(directCalls).toEqual([]);
+
+        // 3. Round-trip worker.git.branch.delete via RoutedGitWriteDispatcher.
+        await expect(
+          dispatcher.instruction(
+            'worker.git.branch.delete',
+            {
+              scope: { workspaceId: 'ws-rt' },
+              branch: 'merged-to-delete',
+              deletion: { kind: 'merged' },
+            },
+            { caller: localCaller(sender) },
+          ),
+        ).resolves.toEqual({ branch: 'merged-to-delete' });
+        expect(() =>
+          git(repoPath, [
+            'show-ref',
+            '--verify',
+            'refs/heads/merged-to-delete',
+          ]),
+        ).toThrow();
+        expect(directCalls).toEqual([]);
+      } finally {
+        activity?.close();
+        await peerClient?.close();
+        await ownerClient?.close();
+        await daemon?.stop('test');
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+});
+
+describe('CAN-9912 pre-dispatch cancellation during daemon connection setup', () => {
+  it('cancels a routed Git write if cancellation arrives while connections().get is pending, without calling send or direct', async () => {
+    let enteredConnect!: () => void;
+    const connectEntered = new Promise<void>((resolve) => {
+      enteredConnect = resolve;
+    });
+    let releaseConnect!: () => void;
+    const connectGate = new Promise<void>((resolve) => {
+      releaseConnect = resolve;
+    });
+    const sentOps: string[] = [];
+    const directOps: string[] = [];
+    const client: DaemonGitWriteClient = {
+      instruction: jest.fn().mockImplementation((name: string) => {
+        sentOps.push(name);
+        if (name === 'worker.git.action.cancel') {
+          return Promise.resolve({
+            accepted: false,
+            reason: 'not_active',
+          });
+        }
+        return Promise.resolve({});
+      }),
+      signal: new AbortController().signal,
+      manifest: {
+        has: () => true,
+        schemaRevisions: new Map(),
+      },
+    };
+    let firstConnect = true;
+    const lifetime = createElectronDaemonCallerLifetime();
+    const route = createDaemonGitWriteRoute({
+      lifetime,
+      connections: () => ({
+        get: async (): Promise<{ client: typeof client }> => {
+          if (firstConnect) {
+            firstConnect = false;
+            enteredConnect();
+            await connectGate;
+          }
+          return { client };
+        },
+      }),
+      hostContext: () => Promise.resolve({ authorityId: 'local-authority' }),
+      workspaceType: () => 'single-repo',
+      resolveWorktreeTargetIds: (projectId, worktreeId) => ({
+        projectId,
+        worktreeId,
+      }),
+      platform: 'darwin',
+    });
+    const sender = new FakeSender(42);
+    const caller = localCaller(sender);
+    const direct: DesktopGitWriteDispatcher = {
+      instruction: jest.fn().mockImplementation((name: string) => {
+        directOps.push(name);
+        return Promise.resolve({});
+      }),
+    };
+    const dispatcher = new RoutedGitWriteDispatcher(route, direct, {
+      sender,
+    });
+
+    const scope = beginGitActionCancellationScope({
+      projectId: 'ws-connect-cancel',
+      worktreeId: 'wt-connect-cancel',
+      operationId: 'op-connect-cancel',
+    });
+    try {
+      // Matches github.ts runGitStep: passes only dispatchId, no AbortSignal.
+      const pendingWrite = dispatcher.instruction(
+        'worker.git.fetch',
+        {
+          scope: {
+            workspaceId: 'ws-connect-cancel',
+            worktreeId: 'wt-connect-cancel',
+          },
+          prune: false,
+        },
+        {
+          caller: { ...caller, grants: ['worker.git.write'] },
+          metadata: {
+            dispatchId: formatGitActionDispatchId(scope.operationId, 'step-1'),
+          },
+        },
+      );
+      await connectEntered;
+
+      const localCancel = requestGitActionCancellation({
+        projectId: 'ws-connect-cancel',
+        worktreeId: 'wt-connect-cancel',
+        operationId: scope.operationId,
+      });
+      expect(localCancel).toEqual({
+        accepted: true,
+        reason: 'cancel_requested',
+      });
+      const remoteCancel = await route.cancelGitAction(
+        { ...caller, grants: ['worker.git.write'] },
+        { sender },
+        {
+          scope: {
+            workspaceId: 'ws-connect-cancel',
+            worktreeId: 'wt-connect-cancel',
+          },
+          operationId: scope.operationId,
+        },
+      );
+      expect(remoteCancel).toEqual({
+        accepted: true,
+        reason: 'cancel_requested',
+      });
+
+      releaseConnect();
+      await expect(pendingWrite).rejects.toMatchObject({
+        payload: { kind: 'cancelled' },
+      });
+      expect(sentOps.filter((op) => op === 'worker.git.fetch')).toEqual([]);
+      expect(directOps).toEqual([]);
+    } finally {
+      finishGitActionCancellationScope(
+        {
+          projectId: 'ws-connect-cancel',
+          worktreeId: 'wt-connect-cancel',
+          operationId: 'op-connect-cancel',
+        },
+        scope,
+      );
+      lifetime.disposeAll();
+    }
+  });
+});
+
+describe('Window Git writes during a daemon outage (CAN-9913 7.11af)', () => {
+  const { DAEMON_LEASE_REQUIRED_MESSAGE } = jest.requireActual<{
+    DAEMON_LEASE_REQUIRED_MESSAGE: string;
+  }>('@canopy/core-runtime/runtime/errors');
+  const scope = { workspaceId: 'ws-1', worktreeId: 'wt-1' };
+  const repository = { workspaceId: scope.workspaceId };
+  const lease = new CanopyClientError({
+    kind: 'not_found',
+    message: DAEMON_LEASE_REQUIRED_MESSAGE,
+    retry: { kind: 'never' },
+  });
+  const denied = new CanopyClientError({
+    kind: 'permission_denied',
+    message: 'Denied',
+    retry: { kind: 'never' },
+  });
+  const lost = new CanopyClientError({
+    kind: 'unavailable',
+    message: 'Reply lost',
+    retry: { kind: 'same_idempotency_key' },
+    details: { idempotencyKey: 'key' },
+  });
+
+  type Writes = Record<string, () => Promise<unknown>>;
+  function setup(
+    platform: 'linux' | 'darwin' | 'win32' | null,
+    options: {
+      outage?:
+        | 'latched'
+        | 'host_unavailable'
+        | 'start_failed'
+        | 'connection_lost'
+        | 'lease'
+        | 'closed';
+      refusal?: Error;
+      responseError?: Error;
+      unadvertised?: boolean;
+      caller?: 'bridge' | 'agent' | 'relay';
+      excluded?: boolean;
+      failClosed?: boolean;
+      reachable?: () => boolean;
+    } = {},
+  ): {
+    writes: Writes;
+    direct: jest.Mock;
+    send: jest.Mock;
+    hostContext: () => Promise<{ authorityId: string }>;
+    get: () => Promise<{ client: DaemonGitWriteClient }>;
+    route: ReturnType<typeof createDaemonGitWriteRoute>;
+    connection: AbortController;
+    request: { sender: FakeSender };
+    windowCaller: CanopyCallerDescriptor;
+  } {
+    const { outage } = options;
+    const sender = new FakeSender(42);
+    const caller = localCaller(sender);
+    if (options.caller === 'agent') caller.principalId = 'agent';
+    if (options.caller === 'relay') {
+      caller.principalId = 'local-desktop-renderer:main';
+      caller.clientInstanceId = 'renderer-relay:main';
+    }
+    const request = { sender };
+    const windowCaller =
+      options.caller === 'bridge' ? bridgeCaller(sender, 'controller') : caller;
+    const connection = new AbortController();
+    if (outage === 'closed') connection.abort();
+    const send = jest.fn().mockImplementation(() => {
+      if (options.responseError) return Promise.reject(options.responseError);
+      return Promise.resolve({ headSha: '1'.repeat(40) });
+    });
+    const client: DaemonGitWriteClient = {
+      signal: connection.signal,
+      manifest: {
+        has: () => !options.unadvertised,
+        schemaRevisions: new Map([
+          ['worker.git.commit', WORKER_GIT_COMMIT_SCHEMA_REVISION],
+        ]),
+      },
+      instruction: send,
+    };
+    const hostContext = jest.fn(() => {
+      if (outage === 'host_unavailable')
+        return Promise.reject(new Error('Host setup failed'));
+      return Promise.resolve({ authorityId: 'daemon' });
+    });
+    const get = jest.fn(() => {
+      if (outage === 'start_failed' || outage === 'connection_lost')
+        return Promise.reject(markUnreachable(new Error(), outage));
+      if (outage === 'lease') return Promise.reject(lease);
+      if (options.refusal) return Promise.reject(options.refusal);
+      return Promise.resolve({ client });
+    });
+    const route = createDaemonGitWriteRoute({
+      platform,
+      failClosed: options.failClosed ?? true,
+      reachable: options.reachable ?? ((): boolean => outage !== 'latched'),
+      lifetime: createElectronDaemonCallerLifetime(),
+      hostContext,
+      connections: () => ({ get }),
+      workspaceType: () => (options.excluded ? null : 'single-repo'),
+      resolveWorktreeTargetIds: (projectId, worktreeId) => ({
+        projectId,
+        worktreeId,
+      }),
+    });
+    const direct = jest.fn().mockResolvedValue(undefined);
+    const dispatcher = new RoutedGitWriteDispatcher(
+      route,
+      { instruction: direct },
+      request,
+    );
+    const plain = { caller: windowCaller };
+    const keyed = { ...plain, metadata: { idempotencyKey: 'key' } };
+    const head = '1'.repeat(40);
+    const writes: Writes = {
+      checkout: () =>
+        dispatcher.instruction(
+          'worker.git.checkout',
+          { scope, branch: 'main' },
+          plain,
+        ),
+      create: () =>
+        dispatcher.instruction(
+          'worker.git.branch.create',
+          { scope, name: 'new', startPoint: { branch: 'main', remote: false } },
+          plain,
+        ),
+      rename: () =>
+        dispatcher.instruction(
+          'worker.git.branch.rename',
+          { scope, name: 'new' },
+          plain,
+        ),
+      delete: () =>
+        dispatcher.instruction(
+          'worker.git.branch.delete',
+          { scope: repository, branch: 'old', deletion: { kind: 'merged' } },
+          plain,
+        ),
+      fetch: () =>
+        dispatcher.instruction(
+          'worker.git.fetch',
+          { scope, prune: false },
+          plain,
+        ),
+      pull: () =>
+        dispatcher.instruction(
+          'worker.git.pull',
+          { scope, branch: 'main', strategy: 'fast-forward' },
+          plain,
+        ),
+      merge: () =>
+        dispatcher.instruction(
+          'worker.git.merge',
+          { scope, sourceBranch: 'new', baseBranch: 'main' },
+          plain,
+        ),
+      commit: () =>
+        dispatcher.instruction(
+          'worker.git.commit',
+          { scope, message: 'msg', expectedHeadSha: head },
+          keyed,
+        ),
+      push: () =>
+        dispatcher.instruction(
+          'worker.git.push',
+          {
+            scope,
+            remote: 'origin',
+            branch: 'main',
+            expectedLocalHeadSha: head,
+            setUpstream: true,
+          },
+          keyed,
+        ),
+      attach: () =>
+        route.attachRemote(
+          windowCaller,
+          request,
+          { scope: repository, remoteUrl: 'https://example.org/repo.git' },
+          direct,
+        ),
+    };
+    return {
+      writes,
+      direct,
+      hostContext,
+      get,
+      send,
+      route,
+      connection,
+      request,
+      windowCaller,
+    };
+  }
+
+  for (const platform of ['darwin', 'linux', 'win32'] as const) {
+    it.each([
+      'latched',
+      'host_unavailable',
+      'start_failed',
+      'connection_lost',
+      'lease',
+      'closed',
+    ] as const)(
+      `${platform} refuses every selected write before dispatch on %s`,
+      async (outage) => {
+        const { writes, direct, hostContext, get, send } = setup(platform, {
+          outage,
+        });
+        for (const [name, write] of Object.entries(writes)) {
+          const keyed = name === 'commit' || name === 'push';
+          const result = write();
+          await expect(result).rejects.toBeInstanceOf(CanopyOperationError);
+          await expect(result).rejects.toMatchObject({
+            payload: {
+              kind: 'unavailable',
+              retry: { kind: keyed ? 'same_idempotency_key' : 'same_request' },
+              ...(keyed && { details: { idempotencyKey: 'key' } }),
+            },
+          });
+          await expect(result).rejects.not.toHaveProperty('payload.code');
+          await expect(result).rejects.not.toHaveProperty(
+            'payload.details.outcomeUnknown',
+          );
+        }
+        if (outage === 'latched') expect(hostContext).not.toHaveBeenCalled();
+        if (outage === 'latched' || outage === 'host_unavailable')
+          expect(get).not.toHaveBeenCalled();
+        expect(send).not.toHaveBeenCalled();
+        expect(direct).not.toHaveBeenCalled();
+      },
+    );
+
+    it(`${platform} sends advertised writes once and keeps unadvertised writes local`, async () => {
+      for (const unadvertised of [true, false]) {
+        const { writes, direct, send } = setup(platform, { unadvertised });
+        for (const write of Object.values(writes)) await write();
+        expect(send).toHaveBeenCalledTimes(unadvertised ? 0 : 10);
+        expect(direct).toHaveBeenCalledTimes(unadvertised ? 10 : 0);
+      }
+    });
+  }
+
+  it('keeps unselected platforms, excluded scopes and non-window callers local without dialing', async () => {
+    for (const test of [
+      setup(null),
+      setup('linux', { excluded: true }),
+      setup('linux', { caller: 'bridge' }),
+      setup('linux', { caller: 'agent' }),
+      setup('linux', { caller: 'relay' }),
+    ]) {
+      for (const write of Object.values(test.writes)) await write();
+      expect(test.hostContext).not.toHaveBeenCalled();
+      expect(test.direct).toHaveBeenCalledTimes(10);
+    }
+  });
+
+  it('retains the opt-out and propagates typed session refusals unchanged', async () => {
+    const local = setup('linux', { failClosed: false, outage: 'start_failed' });
+    const refused = setup('linux', { refusal: denied });
+    for (const write of Object.values(local.writes)) await write();
+    for (const write of Object.values(refused.writes))
+      await expect(write()).rejects.toBe(denied);
+    expect(local.direct).toHaveBeenCalledTimes(10);
+    expect(refused.direct).not.toHaveBeenCalled();
+  });
+
+  it.each(['disconnect', 'latch'])(
+    'does not send a commit after a %s during staging',
+    async (cause) => {
+      let reachable = true;
+      const { route, connection, direct, send, request, windowCaller } = setup(
+        'linux',
+        { reachable: () => reachable },
+      );
+      const pending = route.run(
+        'worker.git.commit',
+        scope,
+        windowCaller,
+        request,
+        send,
+        direct,
+        {
+          wrap: async (dispatch) => {
+            if (cause === 'disconnect') connection.abort();
+            else reachable = false;
+            return dispatch();
+          },
+        },
+      );
+      await expect(pending).rejects.toMatchObject({
+        payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+      });
+      expect(send).not.toHaveBeenCalled();
+      expect(direct).not.toHaveBeenCalled();
+    },
+  );
+
+  it('recognizes the pre-effect lease refusal and preserves typed refusals and lost replies', async () => {
+    const fenced = new CanopyClientError({
+      ...lease.payload,
+      retry: { kind: 'same_idempotency_key' },
+    });
+    for (const responseError of [lease, denied, lost, fenced]) {
+      const { writes, direct, send } = setup('linux', { responseError });
+      for (const [name, write] of Object.entries(writes)) {
+        const result = write();
+        if (responseError === denied) {
+          await expect(result).rejects.toMatchObject({
+            payload: denied.payload,
+          });
+        } else if (responseError === lease) {
+          await expect(result).rejects.toMatchObject({
+            payload: {
+              kind: 'unavailable',
+              retry: {
+                kind:
+                  name === 'commit' || name === 'push'
+                    ? 'same_idempotency_key'
+                    : 'same_request',
+              },
+            },
+          });
+        } else {
+          await expect(result).rejects.toMatchObject({
+            payload: {
+              kind: 'unavailable',
+              message:
+                'The Git change may have completed. Check the repository before trying again.',
+              retry: {
+                kind: name === 'commit' ? 'never' : 'same_idempotency_key',
+              },
+            },
+          });
+        }
+      }
+      expect(send).toHaveBeenCalledTimes(10);
+      expect(direct).not.toHaveBeenCalled();
+    }
+  });
+
+  /** What the window sees: the IPC rejection, decoded as the renderer does. */
+  async function presented(
+    channel: string,
+    thrown: unknown,
+  ): Promise<Record<string, unknown>> {
+    const { toIpcRejection } = await import('../../ipc/app-error-rejection');
+    const { decodeIpcAppError, formatIpcLegacyError } =
+      await import('@canopy/protocol/app-errors/ipc-rejection');
+    const rejection = toIpcRejection(channel, thrown);
+    const decoded = decodeIpcAppError(
+      formatIpcLegacyError(channel, `${rejection.name}: ${rejection.message}`),
+    );
+    return {
+      appErrorCode: isRecord(decoded?.appError)
+        ? decoded.appError.code
+        : undefined,
+      operationFailure: decoded?.operationFailure,
+    };
+  }
+
+  for (const platform of ['darwin', 'linux', 'win32'] as const) {
+    it(`${platform} presents every pre-send refusal as a background-service outage, never a defect`, async () => {
+      const { toAppError } = await import('@canopy/protocol/app-errors');
+      const { writes } = setup(platform, { outage: 'latched' });
+      for (const [name, write] of Object.entries(writes)) {
+        const keyed = name === 'commit' || name === 'push';
+        const thrown = await write().then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+        expect([
+          name,
+          await presented(IPC_CHANNELS.githubPull, thrown),
+        ]).toEqual([
+          name,
+          {
+            appErrorCode: 'external.background_service_unavailable',
+            operationFailure: {
+              status: 'unavailable',
+              code: keyed
+                ? 'worker.git.keyedWrite.daemonUnavailable'
+                : 'worker.git.write.daemonUnavailable',
+              retry: {
+                kind: keyed ? 'same_idempotency_key' : 'same_request',
+              },
+              effects: 'none',
+            },
+          },
+        ]);
+        // What a per-repository failure report records (reportRepoGitFailure).
+        expect([name, toAppError(thrown)?.code]).toEqual([
+          name,
+          'external.background_service_unavailable',
+        ]);
+      }
+    });
+
+    it(
+      `${platform} Pull runs no local Git when the daemon refuses between fetch and pull`,
+      async () => {
+        const { registerGitHubHandlers } = await import('../../ipc/github');
+        const { stopPolling } = await import('../github-poller');
+        const tmp = await mkdtemp(path.join(os.tmpdir(), 'canopy-711af-pull-'));
+        const savedDataDir = process.env.CANOPY_DATA_DIR;
+        process.env.CANOPY_DATA_DIR = path.join(tmp, 'data');
+        const uninstallRows = installDesktopWorktreeRowSource();
+        const handlers = new Map<
+          string,
+          (event: unknown, request: unknown) => Promise<unknown>
+        >();
+        const handle = jest
+          .spyOn(ipcMain, 'handle')
+          .mockImplementation((channel, handler) => {
+            handlers.set(channel, handler as never);
+          });
+        const projectId = 'ws-711af-pull';
+        const worktreeId = 'wt-711af-pull';
+        const runtime = createDesktopRuntime({ shutdownTimeoutMs: 25 });
+        try {
+          await writeJson(getWorkspaceIndexFilePath(), {
+            version: 1,
+            workspaces: [
+              {
+                id: projectId,
+                name: 'Pull',
+                type: 'single-repo',
+                color: 'blue',
+                collapsed: false,
+                order: 0,
+              },
+            ],
+          });
+          const source = createRepository(tmp, 'app');
+          await writeJson(getWorkspaceConfigPath(projectId), {
+            version: 1,
+            type: 'single-repo',
+            repoPath: source,
+          });
+          // The checkout trails origin/main, and develop is gone upstream: a
+          // local `git fetch --prune` would drop origin/develop.
+          const checkout = getWorkspaceWorktreeDir(projectId, worktreeId);
+          const origin = path.join(tmp, 'app.git');
+          await mkdir(path.dirname(checkout), { recursive: true });
+          execFileSync('git', [
+            'clone',
+            '-q',
+            '-o',
+            'origin',
+            origin,
+            checkout,
+          ]);
+          git(checkout, ['config', 'core.hooksPath', os.devNull]);
+          execFileSync('sh', ['-c', 'echo ahead >> README.md'], {
+            cwd: source,
+          });
+          git(source, ['commit', '-q', '-am', 'ahead']);
+          git(source, ['push', '-q', 'origin', 'main']);
+          git(checkout, ['fetch', '-q', 'origin']);
+          git(source, ['push', '-q', 'origin', '--delete', 'develop']);
+          const develop = git(checkout, [
+            'rev-parse',
+            'refs/remotes/origin/develop',
+          ]);
+          const head = git(checkout, ['rev-parse', 'HEAD']);
+
+          let reachable = true;
+          const test = setup(platform, { reachable: () => reachable });
+          test.send.mockImplementation((operation: string) => {
+            // The fetch reaches the daemon; it is lost before the pull.
+            if (operation === 'worker.git.fetch') reachable = false;
+            return Promise.resolve({});
+          });
+          registerGitHubHandlers(() => null, {
+            dispatcher: runtime,
+            resolveCaller: () => test.windowCaller,
+            gitWriteDispatcher: () =>
+              new RoutedGitWriteDispatcher(
+                test.route,
+                { instruction: test.direct },
+                test.request,
+              ),
+          });
+          const pull = handlers.get(IPC_CHANNELS.githubPull);
+          if (!pull) throw new Error('github:pull is unregistered');
+          const response = (await pull(test.request, {
+            projectId,
+            worktreeId,
+          })) as { failedRepos: unknown[] };
+
+          expect(
+            test.send.mock.calls.map(([operation]: unknown[]) => operation),
+          ).toEqual(['worker.git.fetch']);
+          expect(test.direct).not.toHaveBeenCalled();
+          expect(
+            git(checkout, ['rev-parse', 'refs/remotes/origin/develop']),
+          ).toBe(develop);
+          expect(git(checkout, ['rev-parse', 'HEAD'])).toBe(head);
+          expect(response.failedRepos).toEqual([
+            expect.objectContaining({ status: 'failed' }),
+          ]);
+        } finally {
+          stopPolling();
+          handle.mockRestore();
+          await runtime.shutdown();
+          uninstallRows();
+          if (savedDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+          else process.env.CANOPY_DATA_DIR = savedDataDir;
+          await rm(tmp, { recursive: true, force: true });
+        }
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      `${platform} rebase Pull keeps a lost reply's outage and runs no local Git after a conflict`,
+      async () => {
+        const { registerGitHubHandlers } = await import('../../ipc/github');
+        const { stopPolling } = await import('../github-poller');
+        const tmp = await mkdtemp(
+          path.join(os.tmpdir(), 'canopy-711af-rebase-'),
+        );
+        const savedDataDir = process.env.CANOPY_DATA_DIR;
+        process.env.CANOPY_DATA_DIR = path.join(tmp, 'data');
+        const uninstallRows = installDesktopWorktreeRowSource();
+        const handlers = new Map<
+          string,
+          (event: unknown, request: unknown) => Promise<unknown>
+        >();
+        const handle = jest
+          .spyOn(ipcMain, 'handle')
+          .mockImplementation((channel, handler) => {
+            handlers.set(channel, handler as never);
+          });
+        const projectId = 'ws-711af-rebase';
+        const worktreeId = 'wt-711af-rebase';
+        const runtime = createDesktopRuntime({ shutdownTimeoutMs: 25 });
+        try {
+          await writeJson(getWorkspaceIndexFilePath(), {
+            version: 1,
+            workspaces: [
+              {
+                id: projectId,
+                name: 'Rebase',
+                type: 'single-repo',
+                color: 'blue',
+                collapsed: false,
+                order: 0,
+              },
+            ],
+          });
+          const source = createRepository(tmp, 'app');
+          await writeJson(getWorkspaceConfigPath(projectId), {
+            version: 1,
+            type: 'single-repo',
+            repoPath: source,
+          });
+          // The checkout and origin/main both change README.md (diverged, so
+          // Pull rebases), and develop is gone upstream: a local
+          // `git fetch --prune` would drop origin/develop.
+          const checkout = getWorkspaceWorktreeDir(projectId, worktreeId);
+          const origin = path.join(tmp, 'app.git');
+          await mkdir(path.dirname(checkout), { recursive: true });
+          execFileSync('git', [
+            'clone',
+            '-q',
+            '-o',
+            'origin',
+            origin,
+            checkout,
+          ]);
+          git(checkout, ['config', 'core.hooksPath', os.devNull]);
+          git(checkout, ['config', 'user.name', 'Canopy Test']);
+          git(checkout, ['config', 'user.email', 'test@canopy.example']);
+          git(checkout, ['config', 'commit.gpgsign', 'false']);
+          execFileSync('sh', ['-c', 'echo mine > README.md'], {
+            cwd: checkout,
+          });
+          git(checkout, ['commit', '-q', '-am', 'mine']);
+          execFileSync('sh', ['-c', 'echo theirs > README.md'], {
+            cwd: source,
+          });
+          git(source, ['commit', '-q', '-am', 'theirs']);
+          git(source, ['push', '-q', 'origin', 'main']);
+          git(checkout, ['fetch', '-q', 'origin']);
+          git(source, ['push', '-q', 'origin', '--delete', 'develop']);
+          const develop = git(checkout, [
+            'rev-parse',
+            'refs/remotes/origin/develop',
+          ]);
+
+          const test = setup(platform);
+          test.send.mockImplementation((operation: string) => {
+            if (operation !== 'worker.git.pull') return Promise.resolve({});
+            // The daemon's rebase stops on the conflict; its reply is lost.
+            try {
+              git(checkout, ['rebase', 'origin/main']);
+            } catch {
+              // The conflict is the point.
+            }
+            return Promise.reject(lost);
+          });
+          const rebaseHead = (): string =>
+            git(checkout, ['rev-parse', 'REBASE_HEAD']);
+          registerGitHubHandlers(() => null, {
+            dispatcher: runtime,
+            resolveCaller: () => test.windowCaller,
+            gitWriteDispatcher: () =>
+              new RoutedGitWriteDispatcher(
+                test.route,
+                { instruction: test.direct },
+                test.request,
+              ),
+          });
+          const pull = handlers.get(IPC_CHANNELS.githubPull);
+          if (!pull) throw new Error('github:pull is unregistered');
+          const response = (await pull(test.request, {
+            projectId,
+            worktreeId,
+          })) as {
+            failedRepos: Array<{ error: string }>;
+            agentResolutionRepos?: unknown[];
+          };
+
+          expect(
+            test.send.mock.calls.map(([operation]: unknown[]) => operation),
+          ).toEqual(['worker.git.fetch', 'worker.git.pull']);
+          expect(test.direct).not.toHaveBeenCalled();
+          expect(
+            git(checkout, ['rev-parse', 'refs/remotes/origin/develop']),
+          ).toBe(develop);
+          // The conflicted rebase is left exactly as the daemon left it.
+          expect(rebaseHead()).toMatch(/^[0-9a-f]{40}$/);
+          expect(response.agentResolutionRepos ?? []).toEqual([]);
+          expect(response.failedRepos).toEqual([
+            expect.objectContaining({
+              error:
+                'The Git change may have completed. Check the repository before trying again.',
+            }),
+          ]);
+        } finally {
+          stopPolling();
+          handle.mockRestore();
+          await runtime.shutdown();
+          uninstallRows();
+          if (savedDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+          else process.env.CANOPY_DATA_DIR = savedDataDir;
+          await rm(tmp, { recursive: true, force: true });
+        }
+      },
+      TEST_TIMEOUT_MS,
+    );
+  }
 });

@@ -2,12 +2,12 @@ import { getAttentionTracker } from '../services/attention-tracker';
 import {
   artifactRepublishRuntimeFields,
   unattendedPluginOptions,
-} from './turn-account-resolution';
+} from '@canopy/core-runtime/node/agent/session';
 import {
   PIPELINE_EDITOR_TOOL_REGISTRY,
   type PipelineEditorToolKey,
 } from '@canopy/desktop-shared/lib/pipeline-editor-tools';
-import { approvalCheckForClaudeTool } from './claude-approval-adapter';
+import { approvalCheckForClaudeTool } from '@canopy/desktop-shared/node/claude/claude-approval-adapter';
 import { CURSOR_PLAN_MODE_STEERING } from '@canopy/desktop-shared/node/cursor/headless-policy';
 import { prepareCursorProfileDirectory } from '@canopy/desktop-shared/node/cursor/profile-directory';
 import { extractProposedPlan } from '@canopy/execution-engine/codex-plan-mode';
@@ -65,8 +65,8 @@ import type {
   AgentSession,
   AgentSessionOptions,
   AgentSessionSendOptions,
-} from './types';
-import { CursorEventBuffer } from './cursor-event-buffer';
+} from '@canopy/core-runtime/node/agent/session';
+import { CursorEventBuffer } from '@canopy/desktop-shared/node/agent/cursor-event-buffer';
 import { type ApprovalSessionHandle } from '../approvals/approval-service';
 import {
   runCursorTurn,
@@ -76,16 +76,18 @@ import {
 import {
   getTurnLifecycleProducer,
   releaseTurnLifecycleProducer,
-} from './provider-turn-lifecycle';
+} from '@canopy/core-runtime/node/agent/session';
 import {
   authorizeCursorMcpTool,
   authorizeCursorTool,
 } from '../cursor/tool-approval';
-import { buildCursorMcpServers } from '../cursor/mcp-servers';
+import { buildCursorMcpServers } from '@canopy/desktop-shared/node/cursor/mcp-servers';
 import {
+  createCursorForkContext,
+  cursorProcessForWorkerRun,
   recordCursorMcpCapabilities,
   resolveMcpExecutable,
-} from '../cursor/mcp-executable';
+} from '@canopy/core-runtime/node/agent/providers/cursor';
 import { getManagedCursorRuntime } from '../cursor/connection';
 import { cursorDataPolicyMessage } from '../cursor/model-data-policy';
 import { broadcastModelRegistryUpdated } from '../models/model-registry';
@@ -121,14 +123,12 @@ import {
 } from '@canopy/desktop-shared/node/cursor/inherited-capabilities';
 import { resolveInheritedCursorRoots } from '../cursor/inherited-roots';
 import { inheritedClaudePluginRefs } from '../plugins/inherited-cursor-plugins';
-import { readClaudeEnabledPlugins } from '../plugins/claude-enabled-plugins';
+import { readClaudeEnabledPlugins } from '@canopy/execution-engine/node/claude/claude-enabled-plugins';
 import { loadMarketplacesCacheOnly } from '../plugins/plugin-service';
 import { refreshInvocableInventoryAfterMutation } from '../plugins/invocable-inventory-service';
 import { verifyCursorVersion } from '../cursor/approval-check';
 import type { CursorProviderProcess } from '@canopy/desktop-shared/node/cursor/runtime-process';
-import { assertAgentWorkerContext } from '../agent-runs/agent-worker-context';
-import { cursorProcessForWorkerRun } from '../agent-runs/cursor-worker-runtime';
-import { CursorForkContext } from '../cursor/fork-context';
+import { assertAgentWorkerContext } from '@canopy/desktop-shared/node/lib/agent-worker-context';
 import { getWorktreeDataDir } from '../lib/paths';
 import { resolveWorktreeTargetIds } from '../lib/resolve-worktree';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
@@ -147,10 +147,10 @@ import {
 import {
   buildSessionKey,
   drainChatSessionEvents,
-  registerSession,
-} from './session-manager';
-import { observeRoutedTurnBinding } from './session-event-router';
-import { createOwnedTurnState } from './owned-turn-state';
+} from '@canopy/core-runtime/node/agent/session';
+import { registerSession } from '@canopy/desktop-shared/node/agent/session/session-manager';
+import { observeRoutedTurnBinding } from '@canopy/desktop-shared/node/agent/session/session-event-router';
+import { createOwnedTurnState } from '@canopy/desktop-shared/node/agent/session/owned-turn-state';
 
 /**
  * Fingerprint of the user's home-folder skills and commands the last Cursor
@@ -240,7 +240,7 @@ export class CursorProvider implements AgentProvider {
       opts.assistantMode === 'pipeline-editor' ? undefined : opts.sdkSessionId;
     let awaitingUser = false;
     let lifecycleProducerReleased = false;
-    const forkContext = new CursorForkContext(opts);
+    const forkContext = createCursorForkContext(opts);
     let selectedModel = opts.model;
     // Like the model, a level chosen during a turn applies to the next one.
     let thinkingLevel: ThinkingLevel | undefined = opts.thinkingLevel;

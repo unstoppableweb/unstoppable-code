@@ -49,6 +49,7 @@ import {
   parseEgressAllowedHosts,
   parseHostPorts,
 } from '@canopy/protocol/canopy-core/core';
+import { CORE_INTEGRATION_MCP_SCOPE_ACCOUNT_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core/core/integration/mcp-scope-claims';
 import type { RelayDefinitions } from './definitions';
 import type { InterfaceRelayOperationKind } from './interface-allowlist.generated';
 import type { RendererRelaySurface } from './surface-allowlist';
@@ -77,6 +78,16 @@ export const WEB_CORE_PIPELINE_RUN_RELAY_OPERATIONS: ReadonlySet<string> =
     // A cloud run's cost, from its ledger (CAN-6881).
     'core.cost.cloudRun.get',
   ]);
+
+/**
+ * Saving and ending the person's "All projects" account (CAN-7661), with the
+ * renderer's own idempotency key. Only the web core serves them, so the
+ * desktop core doesn't install them; not behind the cloud chats flag, since
+ * they decide which account this computer's projects take too.
+ */
+export const WEB_CORE_MCP_SCOPE_RELAY_OPERATIONS: ReadonlySet<string> = new Set(
+  Object.keys(CORE_INTEGRATION_MCP_SCOPE_ACCOUNT_INSTRUCTION_DEFINITIONS),
+);
 
 /**
  * What the renderer may call on the web core (CAN-4185 D5): cloud cowork
@@ -182,6 +193,7 @@ export const WEB_CORE_RELAY_OPERATIONS: ReadonlySet<string> = new Set([
   'core.managedDelegation.stop',
   'core.managedDelegation.stopAll',
   ...WEB_CORE_PIPELINE_RUN_RELAY_OPERATIONS,
+  ...WEB_CORE_MCP_SCOPE_RELAY_OPERATIONS,
 ]);
 
 function allowed<D>(map: Readonly<Record<string, D>>): Record<string, D> {
@@ -268,6 +280,7 @@ export const WEB_CORE_RELAY_DEFINITIONS: RelayDefinitions = {
       CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[
         'core.workspace.cowork.update'
       ],
+    ...CORE_INTEGRATION_MCP_SCOPE_ACCOUNT_INSTRUCTION_DEFINITIONS,
   },
   streams: allowed(
     composeCanopyStreamRegistries(
@@ -322,9 +335,10 @@ const CLOUD_CHATS_UNAVAILABLE: CanopyErrorPayload = {
 
 /**
  * The refusal for a web core call while its feature is off, or null. The
- * cloud chat operations need `canopyDesktopCloudChats`; the cloud run
- * operations don't (see `WEB_CORE_PIPELINE_RUN_RELAY_OPERATIONS`), nor does
- * ending a terminal (`WEB_CORE_TEARDOWN_RELAY_OPERATIONS`). Checked on every
+ * cloud chat operations need `canopyDesktopCloudChats`; the cloud run and
+ * "All projects" operations don't (see `WEB_CORE_PIPELINE_RUN_RELAY_OPERATIONS`
+ * and `WEB_CORE_MCP_SCOPE_RELAY_OPERATIONS`), nor does ending a terminal
+ * (`WEB_CORE_TEARDOWN_RELAY_OPERATIONS`). Checked on every
  * call, so the one connection serves both while either is on.
  */
 export function webCoreRelayRefuseCall(
@@ -332,6 +346,7 @@ export function webCoreRelayRefuseCall(
   cloudChatsEnabled: () => boolean,
 ): CanopyErrorPayload | null {
   return WEB_CORE_PIPELINE_RUN_RELAY_OPERATIONS.has(method) ||
+    WEB_CORE_MCP_SCOPE_RELAY_OPERATIONS.has(method) ||
     WEB_CORE_TEARDOWN_RELAY_OPERATIONS.has(method) ||
     cloudChatsEnabled()
     ? null

@@ -2510,3 +2510,457 @@ describe('code review state on core.review (CAN-4167 equivalence)', () => {
     });
   });
 });
+
+// CAN-9913 PR 7.11aa (folds 7.11h; Ruling 17:00 option b): this computer's own window's
+// code-review:get, routed to the daemon, fails closed on a daemon outage.
+// The real IPC handler and desktop dispatcher run; only the daemon session,
+// health, platform and the worktree row are doubled. A Remote Control
+// bridge is told apart by its caller alone, as in production.
+import type * as FailClosedHealth from '../canopy-runtime/electron-daemon-health';
+import type * as FailClosedAccess from '../canopy-runtime/electron-daemon-access';
+import type * as FailClosedConnection from '../canopy-runtime/electron-daemon-connection';
+import type * as FailClosedPlatform from '@canopy/core-platform';
+import type * as FailClosedRows from '../lib/workspace-persistence';
+import type * as FailClosedResolve from '../lib/resolve-worktree';
+import type * as FailClosedIpcCaller from '../canopy-runtime/desktop-ipc-caller';
+import type * as FailClosedCoreClient from '@canopy/core-client';
+
+describe('code-review:get fails closed on a daemon outage for a local window (CAN-9913 PR 7.11aa)', () => {
+  const WINDOW: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:1',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop',
+    grants: [],
+  };
+  const ON_DAEMON = {
+    review: { version: 1, armed: true, commentThreads: [], diagrams: {} },
+    fingerprint: 'fp-daemon',
+  };
+  const UNAVAILABLE = {
+    payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+  };
+
+  let health: typeof FailClosedHealth;
+  let access: typeof FailClosedAccess;
+  let markUnreachable: (typeof FailClosedConnection)['markUnreachable'];
+  let platform: typeof FailClosedPlatform;
+  let rows: typeof FailClosedRows;
+  let resolve: typeof FailClosedResolve;
+  let remoteBridgeCaller: (typeof FailClosedIpcCaller)['remoteBridgeCaller'];
+  let CanopyClientError: (typeof FailClosedCoreClient)['CanopyClientError'];
+
+  let latched = false;
+  let host = 'linux';
+  const noteFallback = jest.fn();
+  const filesContext = jest.fn<Promise<unknown>, []>();
+  const connect = jest.fn<Promise<{ client: unknown }>, [unknown, unknown]>();
+  const spies: jest.SpyInstance[] = [];
+
+  beforeAll(async () => {
+    health = await import('../canopy-runtime/electron-daemon-health');
+    access = await import('../canopy-runtime/electron-daemon-access');
+    ({ markUnreachable } =
+      await import('../canopy-runtime/electron-daemon-connection'));
+    platform = await import('@canopy/core-platform');
+    rows = await import('../lib/workspace-persistence');
+    resolve = await import('../lib/resolve-worktree');
+    ({ remoteBridgeCaller } =
+      await import('../canopy-runtime/desktop-ipc-caller'));
+    ({ CanopyClientError } = await import('@canopy/core-client'));
+  });
+
+  beforeEach(() => {
+    latched = false;
+    host = 'linux';
+    ipcCaller = WINDOW;
+    noteFallback.mockReset();
+    filesContext.mockReset().mockResolvedValue({ authorityId: 'local' });
+    connect.mockReset();
+    jest.mocked(logMainProcessWarn).mockClear();
+    const owner = new AbortController();
+    spies.push(
+      jest.spyOn(health, 'getElectronDaemonHealth').mockReturnValue({
+        setConsumerEnabled: (): void => undefined,
+        isLatched: (): boolean => latched,
+        noteFallback: (...args: unknown[]): void => {
+          noteFallback(...args);
+        },
+      } as unknown as ReturnType<
+        (typeof FailClosedHealth)['getElectronDaemonHealth']
+      >),
+      jest
+        .spyOn(access, 'getElectronDaemonFilesContext')
+        .mockImplementation(
+          () =>
+            filesContext() as ReturnType<
+              (typeof FailClosedAccess)['getElectronDaemonFilesContext']
+            >,
+        ),
+      jest.spyOn(access, 'getElectronDaemonConnections').mockReturnValue({
+        get: (caller: unknown, signal: unknown) => connect(caller, signal),
+      } as unknown as ReturnType<
+        (typeof FailClosedAccess)['getElectronDaemonConnections']
+      >),
+      jest.spyOn(access, 'getElectronDaemonCallerLifetime').mockReturnValue({
+        ownerFor: (): AbortSignal => owner.signal,
+      } as unknown as ReturnType<
+        (typeof FailClosedAccess)['getElectronDaemonCallerLifetime']
+      >),
+      jest
+        .spyOn(platform, 'hostPlatformOperatingSystem')
+        .mockImplementation(
+          () =>
+            host as ReturnType<
+              (typeof FailClosedPlatform)['hostPlatformOperatingSystem']
+            >,
+        ),
+      jest
+        .spyOn(rows, 'readWorkspaceWorktrees')
+        .mockResolvedValue([
+          { uuid: WORKTREE_ID, trackedBaseBranch: 'main' },
+        ] as unknown as Awaited<
+          ReturnType<(typeof FailClosedRows)['readWorkspaceWorktrees']>
+        >),
+      jest
+        .spyOn(resolve, 'resolveWorktreeTargetIds')
+        .mockImplementation((projectId: string, worktreeId: string) => ({
+          projectId,
+          worktreeId,
+        })),
+    );
+  });
+
+  afterEach(() => {
+    for (const spy of spies.splice(0)) spy.mockRestore();
+    ipcCaller = RENDERER;
+  });
+
+  function session(
+    answer: () => Promise<unknown>,
+    options: { signal?: AbortSignal; advertised?: boolean } = {},
+  ): {
+    client: unknown;
+    query: jest.Mock<Promise<unknown>, [string, unknown, unknown?]>;
+  } {
+    const query = jest.fn<Promise<unknown>, [string, unknown, unknown?]>(() =>
+      answer(),
+    );
+    return {
+      client: {
+        query,
+        signal: options.signal ?? new AbortController().signal,
+        manifest: { has: (): boolean => options.advertised ?? true },
+      },
+      query,
+    };
+  }
+  const refused = (payload: Record<string, unknown>) => (): Promise<never> =>
+    Promise.reject(
+      new CanopyClientError({
+        message: 'refused',
+        retry: { kind: 'never' },
+        ...payload,
+      } as ConstructorParameters<
+        (typeof FailClosedCoreClient)['CanopyClientError']
+      >[0]),
+    );
+  const get = (): Promise<CodeReviewGetResponse> =>
+    invoke<CodeReviewGetResponse>(IPC_CHANNELS.codeReviewGet, scope);
+  const inProcessReads = (): number =>
+    dispatcherCalls.calls().filter(([name]) => name === 'core.review.get')
+      .length;
+
+  it.each(['linux', 'darwin'])(
+    'refuses as unavailable while the daemon is latched on %s, reading nothing in process',
+    async (os) => {
+      host = os;
+      latched = true;
+      await expect(get()).rejects.toMatchObject(UNAVAILABLE);
+      expect(filesContext).not.toHaveBeenCalled();
+      expect(connect).not.toHaveBeenCalled();
+      expect(inProcessReads()).toBe(0);
+      expect(logMainProcessWarn).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each<[string, () => void, string]>([
+    [
+      'a daemon host that cannot be set up',
+      (): unknown => filesContext.mockRejectedValue(new Error('no host')),
+      'host_unavailable',
+    ],
+    [
+      'an unreachable daemon',
+      (): unknown =>
+        connect.mockRejectedValue(
+          markUnreachable(new Error('spawn failed'), 'start_failed'),
+        ),
+      'start_failed',
+    ],
+    [
+      'a session that closes under the read',
+      (): void => {
+        const closed = new AbortController();
+        closed.abort();
+        connect.mockResolvedValue({
+          client: session(refused({ kind: 'cancelled' }), {
+            signal: closed.signal,
+          }).client,
+        });
+      },
+      'connection_lost',
+    ],
+  ])(
+    'refuses as unavailable after %s, reading nothing in process',
+    async (_label, set, reason) => {
+      set();
+      await expect(get()).rejects.toMatchObject(UNAVAILABLE);
+      expect(noteFallback).toHaveBeenCalledWith('review_reads', reason);
+      expect(inProcessReads()).toBe(0);
+    },
+  );
+
+  it('refuses a read the daemon took after the lease lapsed as unavailable', async () => {
+    connect.mockResolvedValue({
+      client: session(refused({ kind: 'not_found' })).client,
+    });
+    await expect(get()).rejects.toMatchObject(UNAVAILABLE);
+    expect(inProcessReads()).toBe(0);
+  });
+
+  it.each([
+    [0, false],
+    [60_000, false],
+    [60_000, true],
+  ])(
+    'reloads a mounted window review on recovery after %i ms without a review update (late recovery refused: %s)',
+    async (outageMs, lateRefusal) => {
+      const { JSDOM } = await import('jsdom');
+      const { act, createElement } = await import('react');
+      const { toIpcRejection } = await import('../ipc/app-error-rejection');
+      const preload = await import('../../preload/ipc-app-errors');
+      const { useWorktreeReview } =
+        await import('../../renderer/src/components/code-review/useWorktreeReview');
+      const dom = new JSDOM('<!doctype html><main></main>');
+      const globals = globalThis as Record<string, unknown>;
+      const saved = ['window', 'document', 'IS_REACT_ACT_ENVIRONMENT'].map(
+        (key) => [key, globals[key]] as const,
+      );
+      const listeners = new Set<(status: { state: string }) => void>();
+      const read = jest.fn((request: typeof scope) =>
+        invoke<CodeReviewGetResponse>(
+          IPC_CHANNELS.codeReviewGet,
+          request,
+        ).catch((error: unknown) =>
+          preload.restoreIpcAppError(
+            new Error(
+              `Error invoking remote method '${IPC_CHANNELS.codeReviewGet}': ${String(toIpcRejection(IPC_CHANNELS.codeReviewGet, error))}`,
+            ),
+          ),
+        ),
+      );
+      Object.assign(dom.window, {
+        appErrors: {
+          resolveOperationFailure: preload.resolveIpcOperationFailure,
+        },
+        api: {
+          codeReview: { get: read, onUpdated: () => (): void => undefined },
+          remoteControl: { getContext: () => ({ mode: 'local' }) },
+          backgroundService: {
+            onStatusChanged: (
+              listener: (status: { state: string }) => void,
+            ) => {
+              listeners.add(listener);
+              return (): void => {
+                listeners.delete(listener);
+              };
+            },
+          },
+        },
+      });
+      function Review(): string {
+        const entry = useWorktreeReview(WORKSPACE_ID, WORKTREE_ID, true, false);
+        return (
+          entry.review?.diagrams.logicDiff?.derivedFromFingerprint ??
+          entry.error ??
+          ''
+        );
+      }
+      globals.window = dom.window;
+      globals.document = dom.window.document;
+      globals.IS_REACT_ACT_ENVIRONMENT = true;
+      try {
+        const { createRoot } = await import('react-dom/client');
+        const host = dom.window.document.body;
+        const root = createRoot(host);
+        jest.useFakeTimers({
+          doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'],
+        });
+        try {
+          latched = true;
+          await act(async () => {
+            root.render(createElement(Review));
+            await jest.advanceTimersByTimeAsync(0);
+          });
+          expect(read).toHaveBeenCalledTimes(1);
+          if (outageMs) {
+            await act(async () => jest.advanceTimersByTimeAsync(outageMs));
+          }
+          const attempts = read.mock.calls.length;
+          if (lateRefusal) {
+            // Retries are spent; health recovers before this session's lease
+            // does, so the recovery read is refused again.
+            await act(async () => {
+              for (const listener of [...listeners]) listener({ state: 'ok' });
+              await jest.advanceTimersByTimeAsync(0);
+            });
+            expect(read).toHaveBeenCalledTimes(attempts + 1);
+            expect(listeners.size).toBe(1);
+          }
+          expect(connect).not.toHaveBeenCalled();
+          latched = false;
+          const savedReview = {
+            fingerprint: ON_DAEMON.fingerprint,
+            review: {
+              ...ON_DAEMON.review,
+              armed: false,
+              diagrams: {
+                logicDiff: {
+                  derivedFromFingerprint: ON_DAEMON.fingerprint,
+                  status: 'ready',
+                  generatedAt: '2026-11-17T00:00:00.000Z',
+                  data: logicDiff,
+                },
+              },
+            },
+          };
+          connect.mockResolvedValue(
+            session(() => Promise.resolve(savedReview)),
+          );
+          if (lateRefusal) {
+            // No further status event: the re-armed bounded retry reads it.
+            await act(async () => jest.advanceTimersByTimeAsync(1_000));
+          } else {
+            await act(async () => {
+              for (const listener of [...listeners]) listener({ state: 'ok' });
+              await jest.advanceTimersByTimeAsync(0);
+            });
+          }
+          expect(host.textContent).toBe(ON_DAEMON.fingerprint);
+          expect(attempts).toBe(outageMs ? 6 : 1);
+          await act(async () => jest.advanceTimersByTimeAsync(60_000));
+          expect(read.mock.calls).toEqual(
+            Array(attempts + (lateRefusal ? 2 : 1)).fill([scope]),
+          );
+          expect(inProcessReads()).toBe(0);
+          expect(listeners.size).toBe(0);
+        } finally {
+          act(() => root.unmount());
+          jest.useRealTimers();
+        }
+      } finally {
+        for (const [key, value] of saved) globals[key] = value;
+        dom.window.close();
+      }
+    },
+  );
+
+  it("answers the daemon's review unchanged when it serves the read", async () => {
+    const daemon = session(() => Promise.resolve(ON_DAEMON));
+    connect.mockResolvedValue({ client: daemon.client });
+    await expect(get()).resolves.toMatchObject({
+      review: { armed: true },
+      fingerprint: 'fp-daemon',
+    });
+    expect(daemon.query.mock.calls[0]?.slice(0, 2)).toEqual([
+      'core.review.get',
+      { scope },
+    ]);
+    expect(inProcessReads()).toBe(0);
+  });
+
+  it.each<[string, () => void]>([
+    [
+      'a daemon that advertises no core.review.get',
+      (): unknown =>
+        connect.mockResolvedValue({
+          client: session(() => Promise.resolve(ON_DAEMON), {
+            advertised: false,
+          }).client,
+        }),
+    ],
+    [
+      "the daemon's capability_unavailable refusal",
+      (): unknown =>
+        connect.mockResolvedValue({
+          client: session(refused({ kind: 'capability_unavailable' })).client,
+        }),
+    ],
+    [
+      "the daemon's untracked-base refusal",
+      (): unknown =>
+        connect.mockResolvedValue({
+          client: session(
+            refused({
+              kind: 'unavailable',
+              code: 'core.review.untrackedBase',
+              details: { reason: 'UNTRACKED_BASE' },
+            }),
+          ).client,
+        }),
+    ],
+  ])('still reads in process after %s', async (_label, set) => {
+    set();
+    expect((await get()).fingerprint).not.toBe(ON_DAEMON.fingerprint);
+    expect(inProcessReads()).toBe(1);
+  });
+
+  it.each<[string, () => void]>([
+    [
+      'a worktree with no tracked base, even while latched',
+      (): void => {
+        latched = true;
+        jest
+          .mocked(rows.readWorkspaceWorktrees)
+          .mockResolvedValue([{ uuid: WORKTREE_ID }] as unknown as Awaited<
+            ReturnType<(typeof FailClosedRows)['readWorkspaceWorktrees']>
+          >);
+      },
+    ],
+    [
+      'Windows, where the read guard keeps it in process, even while latched',
+      (): void => {
+        host = 'win32';
+        latched = true;
+      },
+    ],
+    [
+      'a Remote Control bridge sender while the daemon is latched',
+      (): void => {
+        latched = true;
+        ipcCaller = remoteBridgeCaller(
+          { controllerDeviceId: 'phone-1', bridgeId: 1 },
+          [],
+        );
+      },
+    ],
+    [
+      'a Remote Control bridge sender after the daemon is found unreachable',
+      (): void => {
+        ipcCaller = remoteBridgeCaller(
+          { controllerDeviceId: 'phone-1', bridgeId: 1 },
+          [],
+        );
+        connect.mockRejectedValue(
+          markUnreachable(new Error('spawn failed'), 'start_failed'),
+        );
+      },
+    ],
+  ])('reads %s in process, never asking the daemon', async (_label, set) => {
+    set();
+    expect((await get()).fingerprint).not.toBe(ON_DAEMON.fingerprint);
+    expect(connect).not.toHaveBeenCalled();
+    expect(inProcessReads()).toBe(1);
+  });
+});

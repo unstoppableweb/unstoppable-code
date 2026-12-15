@@ -13,11 +13,12 @@ import {
 } from 'react';
 
 /**
- * Whether shared tooltips may stack. `stack` keeps each tooltip independent.
- * `single` shows one at a time per window: the tooltip or card that opens
- * closes the one already open, so a row's preview card can never sit over
- * another row's card or an unrelated control's tooltip. A row's card and the
- * tooltips of controls inside that row show together.
+ * Whether shared tooltips may stack. `single`, the default, shows one at a
+ * time per window: the tooltip or card that opens closes the one already
+ * open, so a row's preview card can never sit over another row's card or an
+ * unrelated control's tooltip. A row's card and the tooltips of controls
+ * inside that row show together. `stack` keeps each tooltip independent;
+ * only a tooltip the pointer has left is replaced.
  */
 export type TooltipStacking = 'stack' | 'single';
 
@@ -46,7 +47,7 @@ export const TOOLTIP_WARM_MS = 400;
 const HANDOFF_SLIDE_MS = 120;
 
 const DEFAULT_TOOLTIP_SETTINGS: TooltipSettings = {
-  stacking: 'stack',
+  stacking: 'single',
   openDelay: 0,
   closeDelay: 0,
 };

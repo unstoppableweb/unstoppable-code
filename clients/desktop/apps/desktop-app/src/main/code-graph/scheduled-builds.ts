@@ -64,7 +64,7 @@ function activeRuntime(): ScheduledCodeGraphBuildRuntime | null {
 export interface ScheduledCodeGraphBuild {
   projectId: string;
   worktreeId: string;
-  trigger: WorkerCodeGraphBackgroundBuild['trigger'];
+  trigger: Exclude<WorkerCodeGraphBackgroundBuild['trigger'], 'summary-repair'>;
   /** The bounded signal that asked for the build, for its origin. */
   refreshSource: string;
   observedFingerprint: string;
@@ -73,12 +73,6 @@ export interface ScheduledCodeGraphBuild {
   available(): boolean;
   /** Cleanup canceled the worktree's builds after the fingerprint was read. */
   canceled(): boolean;
-  /**
-   * `in-process` keeps the build in Electron main's graph hosts, as the
-   * performance harness needs (CAN-5719); `default` lets an eligible host
-   * send it to the daemon (CAN-5625). Absent means `default`.
-   */
-  placement?: 'default' | 'in-process';
 }
 
 /**
@@ -141,8 +135,7 @@ async function execute(
   if (control.signal.aborted) throw new Error('The run was cancelled.');
   try {
     await withDaemonCodeGraphRoute(
-      build.placement !== 'in-process' &&
-        selectDaemonCodeGraphForMain(build.projectId),
+      selectDaemonCodeGraphForMain(build.projectId),
       () =>
         runtime.instruction(
           'worker.codeGraph.build',

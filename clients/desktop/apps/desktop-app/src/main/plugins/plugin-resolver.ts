@@ -10,7 +10,7 @@ import { organizationSkillAllowed } from '../organization-capabilities/service';
 import {
   inheritedPluginMcpTransportDigest,
   inheritedPluginInstallDigest,
-} from '../agents/delegation/agent-mcp-fingerprint';
+} from '@canopy/desktop-shared/node/agent/delegation/agent-mcp-fingerprint';
 import type { AgentMcpHttpAuthPin } from '@canopy/desktop-shared/node/delegation/agent-artifacts';
 import { STANDALONE_CHAT_PROJECT_ID } from '@canopy/desktop-shared/types';
 import {
@@ -176,7 +176,7 @@ import type {
   PluginInfo,
   PluginManifest,
 } from '@canopy/execution-engine/types/plugins';
-import { createGeneratedSkillName } from './codex-plugin-compat';
+import { createGeneratedSkillName } from '@canopy/plugin-interop';
 import { scanPluginMods, resolveHooks } from './plugin-scanner';
 import { opencodeSupportsCommandHook } from '@canopy/plugin-interop/opencode-support';
 import { installPluginForPrincipal } from './remote-install-source-gate';
@@ -205,7 +205,7 @@ import { reportPluginLaunchFailure } from '../lib/plugin-launch-failure-reportin
 import {
   isPluginInstallRoot,
   registeredClaudePluginId,
-} from './claude-enabled-plugins';
+} from '@canopy/execution-engine/node/claude/claude-enabled-plugins';
 import { probeMcpHttpOAuthRequirement } from '../mcp/oauth-probe';
 import {
   mcpOAuthSubjectForRegistration,
@@ -213,7 +213,7 @@ import {
 } from '../mcp/oauth-credentials';
 import { pluginMcpServerContentHash } from '@canopy/execution-engine/node/plugins/plugin-mcp-content-hash';
 import { migratePluginMcpOAuthToken } from '../mcp/oauth-token-store';
-import { getDesktopCodexCapabilityStore } from '../codex/capability-store';
+import { getDesktopCodexCapabilityStore } from '@canopy/core-runtime/node/agent/providers/codex';
 import { materializeCodexPluginsOffMain } from './codex-plugin-materialization-runner';
 import type { SettingSource } from '@anthropic-ai/claude-agent-sdk';
 import {
@@ -226,7 +226,7 @@ import {
   resolveClaudeModAdmissionContext,
   resolveClaudeModConfigDirectory,
   type ClaudeModAdmissionContext,
-} from '../agents/claude-mod-admission-launch';
+} from '@canopy/desktop-shared/node/claude/claude-mod-admission-launch';
 import {
   isSkippedClaudeMod,
   type SkippedClaudeMod,

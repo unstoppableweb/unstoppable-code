@@ -19,6 +19,7 @@ import {
   CostUpdatedEventSchema,
   CostRefreshRequestSchema,
   type CanopyCallerDescriptor,
+  type CanopyQueryParams,
 } from '@canopy/protocol/canopy-core';
 import {
   type CostChatView,
@@ -32,9 +33,8 @@ import {
 } from '@canopy/protocol/cost-view';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { validateId } from '../lib/validation';
-import { safeOpaqueId } from '../cost-index/classifier';
 import { sendToWebContents } from '../lib/web-contents-send';
 import {
   dropCostScopeWatches,
@@ -52,64 +52,71 @@ function invalidInput(message: string): CostViewResult<never> {
   return { status: 'error', reason: 'INVALID_INPUT', message };
 }
 
-function callerWithCostReadGrant(
-  caller: CanopyCallerDescriptor,
-): CanopyCallerDescriptor {
-  return { ...caller, grants: [COST_GRANTS.read] };
-}
-
 function costViewError(
   error: unknown,
   fallbackMessage: string,
 ): CostViewResult<never> {
-  if (!(error instanceof CanopyOperationError)) {
-    return { status: 'error', reason: 'UNKNOWN', message: fallbackMessage };
+  if (error instanceof CanopyOperationError) {
+    const details = CostOperationErrorDetailsSchema.safeParse(
+      error.payload.details,
+    );
+    if (details.success) {
+      const { reason } = details.data;
+      return reason === 'no_scope' || reason === 'runtime_unavailable'
+        ? { status: 'unavailable', reason }
+        : { status: 'error', reason, message: error.payload.message };
+    }
   }
-  const details = CostOperationErrorDetailsSchema.safeParse(
-    error.payload.details,
-  );
-  if (!details.success) {
-    return { status: 'error', reason: 'UNKNOWN', message: fallbackMessage };
-  }
-  switch (details.data.reason) {
-    case 'no_scope':
-    case 'runtime_unavailable':
-      return { status: 'unavailable', reason: details.data.reason };
-    case 'NOT_FOUND':
-      return {
-        status: 'error',
-        reason: 'NOT_FOUND',
-        message: error.payload.message,
-      };
-    case 'SCOPE_SEALED':
-      return {
-        status: 'error',
-        reason: 'SCOPE_SEALED',
-        message: error.payload.message,
-      };
-    case 'UNKNOWN':
-      return {
-        status: 'error',
-        reason: 'UNKNOWN',
-        message: error.payload.message,
-      };
-    default:
-      return { status: 'error', reason: 'UNKNOWN', message: fallbackMessage };
+  return { status: 'error', reason: 'UNKNOWN', message: fallbackMessage };
+}
+
+async function runCostView<Value>(
+  run: () => Promise<unknown>,
+  schema: { parse(value: unknown): Value },
+  fallbackMessage: string,
+): Promise<CostViewResult<Value>> {
+  try {
+    return { status: 'ok', value: schema.parse(await run()) };
+  } catch (error) {
+    return costViewError(error, fallbackMessage);
   }
 }
 
-function scopeIdsAreValid(scope: CostScopeRef): boolean {
+function idsAreValid(
+  scope: CostScopeRef,
+  ids: readonly string[] = [],
+): boolean {
   try {
     validateId(scope.projectId, 'project ID');
-    if (scope.kind === 'entry') {
-      validateId(scope.worktreeId, 'worktree ID');
-    } else {
-      validateId(scope.containerId, 'container ID');
-    }
+    if (scope.kind === 'entry') validateId(scope.worktreeId, 'worktree ID');
+    else validateId(scope.containerId, 'container ID');
+    for (const id of ids) validateId(id, 'cost ID');
     return true;
   } catch {
     return false;
   }
+}
+
+/**
+ * The opaque-id shape the cost index (core-daemon cost-index/classifier.ts)
+ * keeps for subagents and delegations; IPC accepts the same.
+ */
+function safeOpaqueId(value: string): string | undefined {
+  const normalized = value.trim();
+  if (
+    !normalized ||
+    normalized.length > 240 ||
+    normalized === '.' ||
+    normalized === '..' ||
+    normalized.includes('/') ||
+    normalized.includes('\\') ||
+    Array.from(normalized).some((character) => {
+      const code = character.charCodeAt(0);
+      return code <= 0x1f || code === 0x7f;
+    })
+  )
+    return undefined;
+  return normalized;
 }
 
 // Provider subagent ids are not repository ids (Claude keeps its native
@@ -118,14 +125,28 @@ function subagentIdIsValid(subagentId: string | undefined): boolean {
   return subagentId === undefined || safeOpaqueId(subagentId) === subagentId;
 }
 
-function idsAreValid(scope: CostScopeRef, ids: readonly string[]): boolean {
-  if (!scopeIdsAreValid(scope)) return false;
-  try {
-    for (const id of ids) validateId(id, 'cost ID');
-    return true;
-  } catch {
-    return false;
-  }
+function runCostQuery<
+  Op extends
+    | 'core.cost.scope.get'
+    | 'core.cost.chat.get'
+    | 'core.cost.pipelineRun.get',
+  Value,
+>(
+  dispatcher: Pick<CostDispatcher, 'query'>,
+  caller: CanopyCallerDescriptor,
+  operation: Op,
+  params: CanopyQueryParams<Op>,
+  schema: { parse(value: unknown): Value },
+  fallbackMessage: string,
+): Promise<CostViewResult<Value>> {
+  return runCostView(
+    () =>
+      dispatcher.query(operation, params, {
+        caller: { ...caller, grants: [COST_GRANTS.read] },
+      }),
+    schema,
+    fallbackMessage,
+  );
 }
 
 export async function getCostScopeForView(
@@ -134,17 +155,17 @@ export async function getCostScopeForView(
   request: unknown,
 ): Promise<CostViewResult<CostScopeView>> {
   const params = CostScopeRequestSchema.safeParse(request);
-  if (!params.success || !scopeIdsAreValid(params.data.scope)) {
+  if (!params.success || !idsAreValid(params.data.scope)) {
     return invalidInput('Invalid cost scope.');
   }
-  try {
-    const result = await dispatcher.query('core.cost.scope.get', params.data, {
-      caller: callerWithCostReadGrant(caller),
-    });
-    return { status: 'ok', value: CostScopeGetResultSchema.parse(result) };
-  } catch (error) {
-    return costViewError(error, 'The cost scope could not be read.');
-  }
+  return runCostQuery(
+    dispatcher,
+    caller,
+    'core.cost.scope.get',
+    params.data,
+    CostScopeGetResultSchema,
+    'The cost scope could not be read.',
+  );
 }
 
 export async function getCostChatForView(
@@ -160,14 +181,14 @@ export async function getCostChatForView(
   ) {
     return invalidInput('Invalid chat cost request.');
   }
-  try {
-    const result = await dispatcher.query('core.cost.chat.get', params.data, {
-      caller: callerWithCostReadGrant(caller),
-    });
-    return { status: 'ok', value: CostChatGetResultSchema.parse(result) };
-  } catch (error) {
-    return costViewError(error, 'The chat cost could not be read.');
-  }
+  return runCostQuery(
+    dispatcher,
+    caller,
+    'core.cost.chat.get',
+    params.data,
+    CostChatGetResultSchema,
+    'The chat cost could not be read.',
+  );
 }
 
 export async function getCostPipelineRunForView(
@@ -182,19 +203,14 @@ export async function getCostPipelineRunForView(
   ) {
     return invalidInput('Invalid workflow run cost request.');
   }
-  try {
-    const result = await dispatcher.query(
-      'core.cost.pipelineRun.get',
-      params.data,
-      { caller: callerWithCostReadGrant(caller) },
-    );
-    return {
-      status: 'ok',
-      value: CostPipelineRunGetResultSchema.parse(result),
-    };
-  } catch (error) {
-    return costViewError(error, 'The workflow run cost could not be read.');
-  }
+  return runCostQuery(
+    dispatcher,
+    caller,
+    'core.cost.pipelineRun.get',
+    params.data,
+    CostPipelineRunGetResultSchema,
+    'The workflow run cost could not be read.',
+  );
 }
 
 export async function refreshCostForView(
@@ -203,7 +219,7 @@ export async function refreshCostForView(
   request: unknown,
 ): Promise<CostViewResult<CostRefreshReceipt>> {
   const params = CostRefreshRequestSchema.safeParse(request);
-  if (!params.success || !scopeIdsAreValid(params.data.scope)) {
+  if (!params.success || !idsAreValid(params.data.scope)) {
     return invalidInput('Invalid cost refresh request.');
   }
   const requestKey = randomUUID();
@@ -211,19 +227,15 @@ export async function refreshCostForView(
     ...params.data,
     _meta: { idempotencyKey: requestKey },
   });
-  try {
-    const result = await dispatcher.instruction(
-      'core.cost.index.refresh',
-      keyedParams,
-      {
-        caller: callerWithCostReadGrant(caller),
+  return runCostView(
+    () =>
+      dispatcher.instruction('core.cost.index.refresh', keyedParams, {
+        caller: { ...caller, grants: [COST_GRANTS.read] },
         metadata: { idempotencyKey: requestKey },
-      },
-    );
-    return { status: 'ok', value: CostIndexRefreshResultSchema.parse(result) };
-  } catch (error) {
-    return costViewError(error, 'The cost index could not be refreshed.');
-  }
+      }),
+    CostIndexRefreshResultSchema,
+    'The cost index could not be refreshed.',
+  );
 }
 
 export interface CostScopeWatchTarget {
@@ -265,8 +277,9 @@ function validCostUpdatedEvent(
   value: CostUpdatedEvent,
 ): CostUpdatedEvent | null {
   const parsed = CostUpdatedEventSchema.safeParse(value);
-  if (!parsed.success) return null;
-  if (!parsed.data.scopes.every(scopeIdsAreValid)) return null;
+  if (!parsed.success || !parsed.data.scopes.every((s) => idsAreValid(s))) {
+    return null;
+  }
   return parsed.data;
 }
 
@@ -288,15 +301,14 @@ export function createCostScopeWatchManager(
   const broadcast = (rawEvent: CostUpdatedEvent): void => {
     const event = validCostUpdatedEvent(rawEvent);
     if (event === null) return;
-    watchers.forEach((_entry, target) => {
-      if (target.isDestroyed()) {
-        removeTarget(target);
+    for (const target of watchers.keys()) {
+      if (target.isDestroyed()) removeTarget(target);
+    }
+    for (const target of getTargets()) {
+      if (!target.isDestroyed()) {
+        sendToWebContents(target, IPC_CHANNELS.costUpdated, event);
       }
-    });
-    getTargets().forEach((target) => {
-      if (target.isDestroyed()) return;
-      sendToWebContents(target, IPC_CHANNELS.costUpdated, event);
-    });
+    }
   };
   const unsubscribe = events.onCostUpdated(broadcast);
 
@@ -324,15 +336,14 @@ export function createCostScopeWatchManager(
       const key = costScopeKey(scope);
       const watchedScope = entry?.scopes.get(key);
       if (entry === undefined || watchedScope === undefined) return;
-      watchedScope.count -= 1;
-      if (watchedScope.count > 0) return;
+      if (--watchedScope.count > 0) return;
       entry.scopes.delete(key);
       events.unwatchCostScope(target.id, watchedScope.scope);
       if (entry.scopes.size === 0) removeTarget(target);
     },
     dispose(): void {
       unsubscribe();
-      Array.from(watchers.keys()).forEach(removeTarget);
+      for (const target of watchers.keys()) removeTarget(target);
     },
   };
 }
@@ -343,7 +354,7 @@ function validateWatchEvent(
   scopeValue: unknown,
 ): CostScopeRef | null {
   const scope = CostScopeRefSchema.safeParse(scopeValue);
-  if (!scope.success || !scopeIdsAreValid(scope.data)) return null;
+  if (!scope.success || !idsAreValid(scope.data)) return null;
   try {
     resolveCaller(event);
     return scope.data;

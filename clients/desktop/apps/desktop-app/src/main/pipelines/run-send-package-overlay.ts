@@ -11,6 +11,10 @@
  */
 import path from 'node:path';
 import type { PipelineHostActionCaller } from '@canopy/execution-engine/node/pipelines/executor/types';
+import {
+  filterPipelinePackageOverlayForStep,
+  loadPipelinePackageExecutionOverlay,
+} from '@canopy/execution-engine/node/pipelines/package-runtime';
 import type { PipelinePackageCapabilityOverlay } from '@canopy/execution-engine/types/pipeline';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 
@@ -29,16 +33,8 @@ export async function runSendPackageOverlay(
 ): Promise<PipelinePackageCapabilityOverlay | undefined> {
   // A composite's child step has no binding of its own.
   if (caller.childId !== undefined) return undefined;
-  const [
-    { loadExecutionState },
-    {
-      filterPipelinePackageOverlayForStep,
-      loadPipelinePackageExecutionOverlay,
-    },
-  ] = await Promise.all([
-    import('@canopy/execution-engine/node/pipelines/executor/execution-state'),
-    import('@canopy/execution-engine/node/pipelines/package-runtime'),
-  ]);
+  const { loadExecutionState } =
+    await import('@canopy/execution-engine/node/pipelines/executor/execution-state');
   const { getDataDir } = await import('../lib/paths');
   const state = await loadExecutionState(
     caller.executionId,

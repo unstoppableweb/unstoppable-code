@@ -1,3 +1,4 @@
+import { createGitHubCredentialLeasePort } from '../../git/github-credential-lease';
 // CAN-4109: the daemon's pull request reads lease the stored GitHub token
 // under the `github-api` purpose, one dispatch and one read operation at a
 // time, and no other operation or purpose crosses over.
@@ -5,7 +6,6 @@ import { mkdtemp, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  createGitHubCredentialLeasePort,
   type GitHubCredentialLeasePort,
   type GitHubCredentialLeaseRequest,
 } from '../../git/github-credential-lease';

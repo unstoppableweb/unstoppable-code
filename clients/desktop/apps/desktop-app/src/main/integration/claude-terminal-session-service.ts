@@ -1,4 +1,6 @@
+import { botModeToolRefusal } from '../app-advisor/bot-mode-gate';
 import { isAutomationRunInput } from '../agent-messaging/automation-run-source';
+import { registerChatTurnLivenessProbe } from '@canopy/core-runtime/node/agent/session';
 import { retainedTerminalInput } from '../agent-messaging/terminal-input';
 import {
   discardTerminalLaunchPrompt,
@@ -17,6 +19,7 @@ import {
 } from '@canopy/protocol/chat-targets';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import { isBotsExperimentEnabled } from '../bots/gate';
+import { isBotModesEnabled } from '../bots/bot-modes-rollout';
 import { botMemoryPromptFor } from '../bots/memory-prompt';
 import {
   botChatTurnGetsMemoryBlock,
@@ -49,14 +52,14 @@ import {
   clearPresentationTurn,
   presentationChatKey,
   stageTerminalPresentationTurn,
-} from '../canopy-tools/presentation-state';
+} from '@canopy/desktop-shared/node/lib/presentation-state';
 import {
   terminalPresentationPrompt,
   terminalPresentationTurnId,
   stripTerminalPresentationMarker,
 } from '@canopy/desktop-shared/lib/terminal-presentation';
 import { browserHandoffs } from '../browser/browser-handoffs';
-import { resolveSessionInterfaceTools } from '../agents/interface-tool-binding';
+import { resolveSessionInterfaceTools } from '@canopy/desktop-shared/node/agent/interface-tool-binding';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import path from 'node:path';
@@ -105,7 +108,7 @@ import {
   replaceClaudeModAdmissionSessionRecords,
   shouldReloadForClaudeModChange,
   spawnWithClaudeModsSkippedEvent,
-} from '../agents/claude-mod-admission-session';
+} from '@canopy/desktop-shared/node/lib/claude-mod-admission-session';
 import type {
   ClaudeTerminalHookCallbackBody,
   ClaudeTerminalHookEventName,
@@ -114,7 +117,7 @@ import { readChatTabsFile } from '../lib/chat-tabs-reader';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { writeChatTabsFile } from '../lib/chat-tabs';
 import { enqueueChatTabMutation } from '../lib/chat-tab-mutation-queue';
-import { resolveClaudeCodeSessionTranscriptPath } from '../lib/claude-project-paths';
+import { resolveClaudeCodeSessionTranscriptPath } from '@canopy/execution-engine/node/claude/claude-project-paths';
 import { isClaudeTuiChatsEnabled } from '../lib/claude-tui-chats';
 import {
   resolveWorktreeCwd,
@@ -211,7 +214,7 @@ import {
   approvalCheckForClaudeTool,
   CLAUDE_PLAN_MODE_BOOKKEEPING_CONTEXT,
   isClaudePlanModeBookkeepingTool,
-} from '../agents/claude-approval-adapter';
+} from '@canopy/desktop-shared/node/claude/claude-approval-adapter';
 import { APP_ADVISOR_TOOL_REGISTRY } from '@canopy/desktop-shared/lib/app-advisor-tools';
 import { assertUntrustedChatInput } from '../agent-messaging/untrusted-input';
 import { waitForWorktreeGitSetup } from '../lib/worktree-git-setup';
@@ -645,7 +648,7 @@ function toNodeSignal(value: string | null): NodeJS.Signals | null {
 export {
   claudeProjectDirCandidates,
   findClaudeCodeSessionTranscriptInProjectsDir,
-} from '../lib/claude-project-paths';
+} from '@canopy/execution-engine/node/claude/claude-project-paths';
 
 export function claudeCodeSessionTranscriptExists(
   sdkSessionId: string,
@@ -873,6 +876,16 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
   private chatSummaryScheduler: ClaudeTerminalChatSummaryScheduler = () => {};
 
   public constructor() {
+    // A queued prompt delivered to the terminal is still running while its
+    // terminal lives; the queue must not settle it as dead (CAN-9948).
+    registerChatTurnLivenessProbe((projectId, worktreeId, chatId) => {
+      const state = this.getState(projectId, worktreeId, chatId);
+      return (
+        state?.terminalId !== undefined &&
+        state.turnState !== 'exited' &&
+        state.turnState !== 'error'
+      );
+    });
     if (typeof workerTerminal.addEventListener === 'function') {
       workerTerminal.addEventListener((event) => {
         this.handleTerminalEvent(event);
@@ -1995,6 +2008,9 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
           : {}),
         ...(botMemorySession.tools
           ? { appAdvisorMemoryTools: { provider: 'claude' } }
+          : {}),
+        ...(botMemorySession.tools && isBotModesEnabled()
+          ? { appAdvisorDecisionTool: true }
           : {}),
       });
       routeRegistered = true;
@@ -4079,7 +4095,8 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       // modules into the terminal session service's initialization cycle.
       const { recordInterruptedChats } =
         await import('../lib/usage-limited-chats-registry');
-      const { isRealWorkspaceTarget } = await import('../lib/chat-targets');
+      const { isRealWorkspaceTarget } =
+        await import('@canopy/desktop-shared/node/lib/chat-targets');
       try {
         await recordInterruptedChats(
           interrupted
@@ -4286,6 +4303,22 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
         },
       };
     }
+    // Bot modes (CAN-10155): before the pass-through and any approval mode.
+    const modeChat = {
+      projectId: record.projectId,
+      cwd: record.cwd,
+      terminal: true,
+    };
+    const modeDenial = await botModeToolRefusal(modeChat, toolName, toolInput);
+    if (modeDenial !== null) {
+      return {
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: modeDenial,
+        },
+      };
+    }
     if (
       record.assistantMode === 'app-advisor' &&
       toolName === APP_ADVISOR_TOOL_REGISTRY.watch_command.claudeToolName
@@ -4421,6 +4454,11 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
         message: outcome.message ?? 'Approval check failed; denied by default.',
         ...(outcome.stopTurn ? { stopTurn: true } : {}),
       };
+    } else {
+      // The mode may have been lowered while the card was open.
+      const afterCard = await botModeToolRefusal(modeChat, toolName, toolInput);
+      if (afterCard !== null)
+        outcome = { decision: 'deny', message: afterCard };
     }
     if (outcome.decision === 'deny' && isClaudeCodeGraphToolName(toolName)) {
       record.codeGraphOrientationBlockedThisTurn = true;

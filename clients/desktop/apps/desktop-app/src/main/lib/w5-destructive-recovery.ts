@@ -42,9 +42,9 @@ import {
   getW5DestructiveLifecycleDir,
   getW5QuarantinedLifecycleDir,
   getWorkspaceDir,
-  getWorkspaceWorktreeDir,
   getWorktreeDataDir,
 } from './paths';
+import { resolveWorkspaceWorktreeDir } from './workspace-persistence';
 import { logMainProcessInfo, logMainProcessWarn } from './main-process-logging';
 import { archivedContainerIdOfWorktree } from './archived-container-of-worktree';
 import { createSerialQueue } from './w5-file-store';
@@ -1407,7 +1407,7 @@ export async function assertNoLegacyArchiveRecovery(
     staged.status === 'capturing' &&
     !staged.teardown &&
     (await directoryIdentity(
-      getWorkspaceWorktreeDir(workspaceId, worktreeId),
+      await resolveWorkspaceWorktreeDir(workspaceId, worktreeId),
     )) === null
   )
     return;
@@ -1988,7 +1988,10 @@ async function assertArchiveCleanupRecovery(
         record.directoryIdentity,
       ) ||
       (await directoryIdentity(
-        getWorkspaceWorktreeDir(record.workspaceId, record.worktreeId),
+        await resolveWorkspaceWorktreeDir(
+          record.workspaceId,
+          record.worktreeId,
+        ),
       )) !== null
     )
       throw recoveryRequired(record, 'assert-archive-cleanup-recovery');
@@ -2366,11 +2369,11 @@ export async function withDestructiveLifecycle<T>(
       }
       if (resumingArchiveCleanup && input.worktreeId) {
         const worktreeId = input.worktreeId;
-        const worktreePath = captured
-          ? runWithCapturedWorktreeKeys(captured, () =>
-              getWorkspaceWorktreeDir(input.workspaceId, worktreeId),
-            )
-          : getWorkspaceWorktreeDir(input.workspaceId, worktreeId);
+        const resolveWorktreePath = (): Promise<string> =>
+          resolveWorkspaceWorktreeDir(input.workspaceId, worktreeId);
+        const worktreePath = await (captured
+          ? runWithCapturedWorktreeKeys(captured, resolveWorktreePath)
+          : resolveWorktreePath());
         if ((await directoryIdentity(worktreePath)) !== null)
           throw recoveryRequired(lifecycle.record, 'check-identity');
       }
@@ -2667,6 +2670,8 @@ export async function destructiveStep<T>(
          * {@link runStepFreeChildLifecycles}, failure withdraws its journal.
          */
         stepFreeAsFirstChildStep?: boolean;
+        /** Names the step's script runs, recorded on the step (CAN-4737). */
+        executionId?: string;
       } = false,
 ): Promise<T> {
   return runDestructiveStep(phase, work, canonicalRemovalOrOptions, false);
@@ -2706,6 +2711,7 @@ async function runDestructiveStep<T>(
     phase,
     state: 'pending',
     ...(options.error ? { error: options.error } : {}),
+    ...(options.executionId ? { executionId: options.executionId } : {}),
   };
   await lifecycle
     .queue(async () => {
@@ -3843,6 +3849,7 @@ function boundDestructiveSteps(bound: Lifecycle): W5DestructiveSteps {
       assertBound();
       markDestructiveCleanupRequired();
     },
+    operationId: () => bound.record.operationId,
     acknowledgeCaptureRefusal() {
       assertBound();
       acknowledgeArchiveCaptureRefusal();
@@ -3863,6 +3870,7 @@ export const ambientDestructiveSteps: W5DestructiveSteps = {
   resumable: (phase, work) => resumableDestructiveStep(phase, work),
   stepFreeChildren: (work) => runStepFreeChildLifecycles(work),
   markCleanupRequired: markDestructiveCleanupRequired,
+  operationId: () => current()?.record.operationId,
   acknowledgeCaptureRefusal: acknowledgeArchiveCaptureRefusal,
 };
 

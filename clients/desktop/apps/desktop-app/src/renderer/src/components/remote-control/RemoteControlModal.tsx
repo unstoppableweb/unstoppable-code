@@ -50,7 +50,7 @@ import { REMOTE_CONTROL_LABEL } from '@canopy/protocol';
 import { GUEST_WORK_PRESERVED } from '@/lib/guest-cta-copy';
 import { brandText } from '@/lib/brand';
 import { isCanopyCloudConnected } from '@/lib/canopy-cloud';
-import { useSettingsLocationLabel } from '@/lib/navigation/settings-destinations';
+import { useCloudAccountSettingsLocation } from '@/lib/navigation/settings-destinations';
 import { Notice, Skeleton, Stack } from '@canopy/ui-shared/components';
 
 const CLOUD_NAME = `${brandText.appName} Cloud`;
@@ -166,7 +166,7 @@ export function RemoteControlModal({
   onOpenAccountSettings,
   onRequestSignIn,
 }: RemoteControlModalProps): JSX.Element {
-  const accountLocation = useSettingsLocationLabel('account');
+  const accountLocation = useCloudAccountSettingsLocation();
 
   const [cloudAccount, setCloudAccount] =
     useState<CanopyCloudAccountPublicState | null>(null);

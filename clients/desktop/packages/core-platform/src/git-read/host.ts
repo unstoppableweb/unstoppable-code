@@ -10,37 +10,47 @@ import {
   type GitIgnoredListingRequest,
   type GitIgnoreHostFailureCode,
   type GitIgnoreHostPort,
-} from '@canopy/core-runtime/node';
+} from '@canopy/core-runtime/node/filesystem/read-only-directory-inputs';
 import {
   GitRepositoryReadError,
   type GitExecutableSelectionFacts,
   type GitExecutableSelectionRequest,
+  type GitRepositoryBlobReadRequest,
+  type GitRepositoryBlobReadResult,
   type GitRepositoryReadPort,
   type GitRepositoryReadRequest,
 } from '@canopy/core-runtime/node/git';
 import {
-  GIT_LAZY_FETCH_DISABLED_WARNING,
+  GIT_DIRECTORY_ENTRY_FAILURE,
   gitRepositoryCommandFor,
   GitReadError,
   type GitReadEnvironment,
   isHostAbsolute,
+  lazyFetchRefused,
   type SelectedGit,
   validateEnvironment,
 } from './commands';
 import {
   createGitReadRunner,
+  type GitReadOutput,
   type GitReadRunner,
   type GitReadRunnerOptions,
 } from './runner';
 import {
   createGitSelection,
   DEFAULT_SELECTION_TIMING,
+  type GitCandidateVerdict,
   type GitSelection,
   NODE_SELECTION_IO,
   type SelectionAccount,
   type SelectionIo,
   type SelectionTiming,
 } from './selection';
+
+export { withGitSelectionSettlement } from './selection';
+export type { GitCandidateRejection, GitCandidateVerdict } from './selection';
+/** The host's own absolute-path rule, for callers that check a path first. */
+export { GIT_DIRECTORY_ENTRY_FAILURE, isHostAbsolute } from './commands';
 
 export interface GitReadHostCleanupReport {
   readonly kind: 'scratch_removal' | 'kill';
@@ -99,6 +109,16 @@ export interface GitReadHost {
     readSavedExecutablePath: (signal: AbortSignal) => Promise<string>,
     signal: AbortSignal,
   ): Promise<string>;
+  /**
+   * Settings' Browse (CAN-9912): validates one chosen file with this host's
+   * selection rules, runner and stop, keeping nothing. Rejects as
+   * `selectWriteExecutable` does when the host can't select.
+   */
+  validateExecutable(
+    this: void,
+    candidate: string,
+    signal: AbortSignal,
+  ): Promise<GitCandidateVerdict>;
   /** macOS and Linux x64/arm64: start the login-PATH refresh; otherwise a no-op. Never throws. */
   prewarm(this: void): void;
   lastFailure(this: void): GitIgnoreHostFailureCode | null;
@@ -396,14 +416,9 @@ export function createGitReadHostWith(
     return outcome.value;
   }
 
-  /**
-   * One repository read: selection, then the fixed command, under one request
-   * deadline from the call, as `check-ignore`. The runner's limits, group kill
-   * and host stop apply to the command.
-   */
-  async function readRepository(
-    request: GitRepositoryReadRequest,
-  ): Promise<string> {
+  async function runRepositoryCommand(
+    request: GitRepositoryReadRequest | GitRepositoryBlobReadRequest,
+  ): Promise<GitReadOutput> {
     checkClosureContext?.();
     const signal = fieldOf(request, 'signal');
     if (signal instanceof AbortSignal) signal.throwIfAborted();
@@ -462,7 +477,8 @@ export function createGitReadHostWith(
           throw error;
         throw new GitIgnoreHostError('git_unavailable');
       });
-      const output = await host.runner.run(command(selected.executable), {
+      const planned = command(selected.executable);
+      const output = await host.runner.run(planned, {
         cwd,
         environment,
         deadlineAt,
@@ -472,11 +488,15 @@ export function createGitReadHostWith(
         throw new GitReadError('exit_status', {
           exitCode: output.code,
           signal: output.signal,
-          lazyFetchBlocked: output.stderr.includes(
-            GIT_LAZY_FETCH_DISABLED_WARNING,
-          ),
+          lazyFetchBlocked: lazyFetchRefused(output.stderr),
+          // Git could not enter the -C folder: its own outcome, never Git's
+          // answer about the folder (CAN-9912).
+          directoryUnentered:
+            output.code === 128 &&
+            Reflect.get(planned, 'directory') !== undefined &&
+            output.stderr.includes(GIT_DIRECTORY_ENTRY_FAILURE),
         });
-      return output.stdout;
+      return output;
     } catch (error) {
       signal.throwIfAborted();
       const code = codeOf(error);
@@ -485,11 +505,59 @@ export function createGitReadHostWith(
         throw new GitRepositoryReadError(code, {
           exitCode: error.exitCode,
           lazyFetchBlocked: error.lazyFetchBlocked,
+          directoryUnentered: error.directoryUnentered,
         });
+      // A command that ran out of time stays out of time when its cleanup
+      // could not be confirmed (CAN-9912).
+      if (
+        code === 'cleanup_unconfirmed' &&
+        error instanceof GitReadError &&
+        error.expired !== undefined
+      )
+        throw new GitRepositoryReadError(code, { expired: error.expired });
       return failRead(code);
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * One repository read: selection, then the fixed command, under one request
+   * deadline from the call, as `check-ignore`. The runner's limits, group kill
+   * and host stop apply to the command.
+   */
+  async function readRepository(
+    request: GitRepositoryReadRequest,
+  ): Promise<string> {
+    return (await runRepositoryCommand(request)).stdout;
+  }
+
+  async function readRepositoryBytes(
+    request: GitRepositoryBlobReadRequest,
+  ): Promise<GitRepositoryBlobReadResult> {
+    const read = fieldOf(request, 'read');
+    if (fieldOf(read, 'kind') !== 'blob-content') {
+      throw new GitRepositoryReadError('invalid_request');
+    }
+    const output = await runRepositoryCommand(request);
+    return {
+      data: Buffer.from(output.stdoutBytes ?? new Uint8Array()),
+      truncated: output.stdoutTruncated === true,
+    };
+  }
+
+  async function validateExecutable(
+    candidate: string,
+    signal: AbortSignal,
+  ): Promise<GitCandidateVerdict> {
+    checkClosureContext?.();
+    signal.throwIfAborted();
+    if (stopped) throw new GitRepositoryReadError('stopped');
+    const host = readiness();
+    if (typeof host === 'string') throw new GitRepositoryReadError(host);
+    return untilAborted(host.selection.validateCandidate(candidate, signal), [
+      signal,
+    ]);
   }
 
   async function selectExecutable(
@@ -634,8 +702,13 @@ export function createGitReadHostWith(
 
   return Object.freeze({
     port: Object.freeze({ checkIgnoredPaths, listIgnoredPathEntries }),
-    repository: Object.freeze({ readRepository, selectExecutable }),
+    repository: Object.freeze({
+      readRepository,
+      readRepositoryBytes,
+      selectExecutable,
+    }),
     selectWriteExecutable,
+    validateExecutable,
     prewarm,
     lastFailure: (): GitIgnoreHostFailureCode | null => failure,
     selections: (): GitReadSelections =>

@@ -1,0 +1,98 @@
+import { useContext, type JSX } from 'react';
+import { COMPOSER_DENSITY_CLASS_NAMES } from '@canopy/ui-rich/editor';
+import {
+  ChatComposerShell,
+  ComposerDrawer,
+  ComposerHeroFrame,
+  Heading,
+  HomeSection,
+  Skeleton,
+  SlowLoadNote,
+  SuggestionRow,
+  Surface,
+} from '@canopy/ui-shared/components';
+import {
+  PlaceholderVisibilityContext,
+  SLOW_LOAD_NOTE_DELAY_MS,
+  useDelayedFlag,
+} from '@canopy/ui-shared/lib';
+import { GENERIC_FALLBACK_PROMPTS } from '@canopy/ui-shared/lib/mcp-prompt-index';
+import { HomeComposerContextRow } from './HomeComposerContextRow';
+import { homeHeadingComposerGap } from './homeGating';
+import { HOME_HEADINGS } from './homeHeadings';
+
+/** Home's display components without a live editor, project reads or requests. */
+export function HomeLoading(): JSX.Element | null {
+  const slow = useDelayedFlag(true, SLOW_LOAD_NOTE_DELAY_MS);
+  if (!useContext(PlaceholderVisibilityContext)) return null;
+  return (
+    <div className="home-loading-frame relative min-h-0 flex-1 overflow-hidden">
+      <Skeleton loading testId="home-loading">
+        <div className="home-loading-layout">
+          <Surface
+            data-page-scroll-gutter=""
+            variant="pane"
+            padding="roomy"
+            extent="parent"
+            className="relative flex w-full flex-col items-center justify-center overflow-hidden"
+          >
+            <ComposerHeroFrame
+              rhythm="spacious"
+              above={
+                <div className={homeHeadingComposerGap()}>
+                  <Heading
+                    level={1}
+                    variant="display"
+                    className="min-w-0 text-center"
+                  >
+                    {HOME_HEADINGS[1]}
+                  </Heading>
+                </div>
+              }
+              aboveContext={
+                // The real drawer tucks under the editor. Clip that extension
+                // so it can't show through the translucent loading surface.
+                <div className="overflow-hidden">
+                  <ComposerDrawer edge="top">
+                    <HomeComposerContextRow visible>
+                      <span className="flex h-8 items-center px-2">
+                        Current project and working branch
+                      </span>
+                    </HomeComposerContextRow>
+                  </ComposerDrawer>
+                </div>
+              }
+              composer={
+                <ChatComposerShell className="w-full">
+                  <div
+                    className={
+                      COMPOSER_DENSITY_CLASS_NAMES.comfortable.container
+                    }
+                  />
+                  <div className="h-12" />
+                </ChatComposerShell>
+              }
+              below={
+                <HomeSection sectionId="suggested-prompts" title="Suggestions">
+                  <div className="flex w-full flex-col">
+                    {GENERIC_FALLBACK_PROMPTS.home.slice(0, 3).map((prompt) => (
+                      <SuggestionRow key={prompt.id} icon={null} disabled>
+                        {prompt.text}
+                      </SuggestionRow>
+                    ))}
+                  </div>
+                </HomeSection>
+              }
+            />
+          </Surface>
+        </div>
+      </Skeleton>
+      <SlowLoadNote
+        show={slow}
+        className="absolute inset-x-0 bottom-4 text-center"
+      >
+        Still loading Home…
+      </SlowLoadNote>
+    </div>
+  );
+}

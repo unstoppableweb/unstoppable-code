@@ -16,7 +16,7 @@ import {
   startObservedHelperTask,
 } from '../lib/helper-observed-task';
 import { getSkillSuggestionsHelperDir } from '../lib/paths';
-import { isHelperNoBillingSourceError } from '../agents/helper-no-billing-source';
+import { isHelperNoBillingSourceError } from '@canopy/desktop-shared/node/agent/helper-no-billing-source';
 import type { LocalMemoryHelperModel } from '../memory/local/helper-model';
 import type { ChainCandidate, PromptCandidate } from './clustering';
 import { meetsGroupThreshold, MIN_CHAIN_CHATS } from './clustering';

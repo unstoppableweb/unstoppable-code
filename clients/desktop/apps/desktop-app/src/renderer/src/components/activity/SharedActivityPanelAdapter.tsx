@@ -14,12 +14,10 @@ import { requestComposerAction } from '@/lib/composerShortcutRequests';
 import { isCoworkChatTarget } from '@/lib/cowork';
 import { earlyAccessTitle } from '@/lib/earlyAccessTitles';
 import { usePanelHostState } from '@/lib/panels/panel-host-context';
-import { isActivitySectionAllowedForAccess } from '@/lib/shared-containers/panel-allowlist';
 import { useWorkspaceAccess } from '@/lib/workspace-access';
 import { useActivitySectionRevealStore } from '@/stores/activitySectionRevealStore';
 import { useActivityStore } from '@/stores/activityStore';
 import { useActivityCardStore } from '@/stores/activityCardStore';
-import { requestChangedFilesRefresh } from '@/stores/changedFilesRefreshRuntime';
 import {
   useActiveChatTabRenderState,
   useChatStore,
@@ -110,6 +108,7 @@ import {
 import { MemorySection } from './MemorySection';
 import { SettingsGearButton } from './RunOutputControls';
 import { useScriptsSectionHostModel } from './ScriptsSection';
+import { startScriptRunsHydration } from './script-runs-hydration';
 import { useAutoExpandActivityRail } from './useAutoExpandActivityRail';
 import { useActivitySectionOrder } from './useActivitySectionOrder';
 import {
@@ -325,8 +324,6 @@ function SharedActivityPanelAdapterContents({
   // Early access shows section names in sentence case.
 
   const costActivity = useContext(CostActivityScopeContext);
-  const isSharedContainer =
-    access.mode === 'read-only' && access.reason === 'shared-container';
 
   const storedSelection = useChatStore((state) => state.selectedWorktree);
   const selectedWorktree =
@@ -335,20 +332,6 @@ function SharedActivityPanelAdapterContents({
     ? `${selectedWorktree.projectId}/${selectedWorktree.worktreeId}`
     : null;
 
-  // Ordinary worktrees are hydrated by WorktreeManager. A recipient grid is
-  // page-like and does not become the app's global worktree selection, so it
-  // must explicitly hydrate the standard Changed Files store for its own
-  // viewer scope when mounted.
-  useEffect(() => {
-    if (!isSharedContainer || !selectedWorktree) {
-      return;
-    }
-    void requestChangedFilesRefresh(
-      selectedWorktree.projectId,
-      selectedWorktree.worktreeId,
-      { kind: 'automatic' },
-    ).catch(() => undefined);
-  }, [isSharedContainer, selectedWorktree]);
   const lastOutputWorktreeKeyRef = useRef<string | null>(null);
   // A scope whose client implements only some sections (a cloud chat) never
   // loads the others, so none of its ids reach the local bridge.
@@ -375,15 +358,14 @@ function SharedActivityPanelAdapterContents({
     if (!selectedWorktree || !selectedWorktreeKey) return;
 
     cancelOutputUnload(selectedWorktreeKey);
-    if (loadsScripts) {
-      void useScriptsStore
-        .getState()
-        .loadWorktreeRuns(
-          selectedWorktree.projectId,
-          selectedWorktree.worktreeId,
-        )
-        .catch(() => undefined);
-    }
+    const stopScriptsHydration = loadsScripts
+      ? startScriptRunsHydration({
+          projectId: selectedWorktree.projectId,
+          worktreeId: selectedWorktree.worktreeId,
+          loadWorktreeRuns: (pId, wtId) =>
+            useScriptsStore.getState().loadWorktreeRuns(pId, wtId),
+        })
+      : undefined;
     if (loadsHooks) {
       void useHooksStore
         .getState()
@@ -393,7 +375,10 @@ function SharedActivityPanelAdapterContents({
         )
         .catch(() => undefined);
     }
-    return (): void => scheduleOutputUnload(selectedWorktreeKey);
+    return (): void => {
+      stopScriptsHydration?.();
+      scheduleOutputUnload(selectedWorktreeKey);
+    };
   }, [selectedWorktree, selectedWorktreeKey, loadsScripts, loadsHooks]);
 
   const projectId = selectedWorktree?.projectId ?? null;
@@ -651,11 +636,8 @@ function SharedActivityPanelAdapterContents({
     todo: useTodoHeaderChrome(selectedChromeScope),
     plugins: { subtitle: undefined, collapsedIconColor: 'muted' as const },
     memory: { subtitle: undefined, collapsedIconColor: 'muted' as const },
-    notes: useNotesHeaderChrome(chromeScope.projectId, chromeScope.worktreeId),
-    prompts: usePromptsHeaderChrome(
-      chromeScope.projectId,
-      chromeScope.worktreeId,
-    ),
+    notes: useNotesHeaderChrome(chromeScope.projectId),
+    prompts: usePromptsHeaderChrome(chromeScope.projectId),
     attachments: useAttachmentsHeaderChrome(chromeScope),
     'workspace-files': useCloudWorkspaceFilesHeaderChrome(
       chromeScope.projectId,
@@ -670,6 +652,7 @@ function SharedActivityPanelAdapterContents({
       (summaryGenerating && pairedReads !== 'local'),
     'changed-files': changedFilesHeaderHasContent({
       totalCount: changedFilesTotalFileCount ?? 0,
+      notices: changedFilesSection.changedFiles?.notices,
     }),
     'pull-request': headerChrome['pull-request'].hasContent,
     'background-processes': processes.length > 0 || pairedNeedsUpdate,
@@ -714,15 +697,8 @@ function SharedActivityPanelAdapterContents({
     memory: true,
     plugins: true,
   };
-  // The shared-container recipient scope reuses this rail: a Cowork share
-  // takes the Cowork surface, and the access filter drops every section that
-  // only exists to write or to read live local state the replica lacks.
   const surface: ActivitySurface =
-    (projectId !== null && isCoworkChatTarget(projectId)) ||
-    (access.mode === 'read-only' &&
-      access.containerType === 'COWORK_WORK_ENTRY')
-      ? 'cowork'
-      : 'worktree';
+    projectId !== null && isCoworkChatTarget(projectId) ? 'cowork' : 'worktree';
   // CAN-2836: a code worktree's rail that Canopy seeded collapsed reopens
   // itself the first time the worktree produces work; a Cowork rail stays
   // collapsed until the user opens it (CAN-4793). Consumes `sectionHasContent`
@@ -776,7 +752,6 @@ function SharedActivityPanelAdapterContents({
     () =>
       getActivitySectionsForSurface(surface).filter(
         (section) =>
-          isActivitySectionAllowedForAccess(section.id, access) &&
           (!OPT_IN_ACTIVITY_SECTION_IDS.has(section.id) ||
             (scopeServesActivitySection(scopeCapabilities, section.id) &&
               projectServedOptIn.split(',').includes(section.id))) &&
@@ -787,7 +762,7 @@ function SharedActivityPanelAdapterContents({
             isBotProjectId(projectId)
           ),
       ),
-    [access, projectId, projectServedOptIn, scopeCapabilities, surface],
+    [projectId, projectServedOptIn, scopeCapabilities, surface],
   );
   const cardEmptyTitle = useMemo(
     () => partialScopeActivityCardEmptyTitle(scopeCapabilities, sections),
@@ -907,22 +882,21 @@ function SharedActivityPanelAdapterContents({
           ...(summary
             ? { summary: formatRelativeTime(summary.generatedAt) }
             : {}),
-          'changed-files':
-            diffStats && hasLineCounts ? (
-              <>
-                {diffStats.insertions > 0 ? (
-                  <span className="fg-success">+{diffStats.insertions}</span>
-                ) : null}
-                {diffStats.insertions > 0 && diffStats.deletions > 0
-                  ? ' '
-                  : null}
-                {diffStats.deletions > 0 ? (
-                  <span className="fg-destructive">-{diffStats.deletions}</span>
-                ) : null}
-              </>
-            ) : (
-              String(changedFilesTotalFileCount ?? 0)
-            ),
+          'changed-files': changedFilesSection.changedFiles?.notices?.length ? (
+            changedFilesHeaderSubtitle
+          ) : diffStats && hasLineCounts ? (
+            <>
+              {diffStats.insertions > 0 ? (
+                <span className="fg-success">+{diffStats.insertions}</span>
+              ) : null}
+              {diffStats.insertions > 0 && diffStats.deletions > 0 ? ' ' : null}
+              {diffStats.deletions > 0 ? (
+                <span className="fg-destructive">-{diffStats.deletions}</span>
+              ) : null}
+            </>
+          ) : (
+            (changedFilesTotalFileCount?.toString() ?? '')
+          ),
           'pull-request':
             pairedPrReads === 'update' ? 'Update needed' : String(prCount),
           'mcp-servers': String(

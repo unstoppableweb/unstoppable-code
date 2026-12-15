@@ -1,5 +1,7 @@
 import { setChatStateCommandPort } from '../../ipc/chat-state';
+import type * as SchedulePolicy from '../../automations/schedule-mutation-policy';
 import { createDesktopRuntime } from '../desktop-runtime';
+import { registerDaemonChatSessionsRouteSuite } from './daemon-chat-sessions-route-suite';
 import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,6 +16,7 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type { DispatchChatCommandOptions } from '../core-chat-command-adapter';
 import {
+  CORE_INSTRUCTION_DEFINITIONS,
   CoreChatCreateParamsSchema,
   CoreChatLifecycleResultSchema,
   CoreChatUpdateParamsSchema,
@@ -23,6 +26,8 @@ import {
   canopyUnavailableError,
   canopyCancelledError,
   CanopyOperationError,
+  createRuntimeProfileGraph,
+  defineRuntimeModule,
   type CanopyDispatcherInstructionParamsInput,
 } from '@canopy/core-runtime';
 import {
@@ -38,6 +43,47 @@ import {
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { remoteBridgeCaller } from '../desktop-ipc-caller';
 import type { DesktopInstructionDefinitions } from '../desktop-instruction-definitions';
+import {
+  createChatArchiveEffects,
+  withChatArchiveEffects,
+  type ChatArchiveBookkeepingPort,
+  type ChatArchiveCommandAdapter,
+  type ChatArchiveHostPorts,
+  type CoreChatArchiveEffects,
+} from '@canopy/core-runtime/node/chat/archive-effects';
+import type { CanopyHandlerContext } from '@canopy/core-runtime';
+import type {
+  CanopyInstructionResult,
+  CoreChatQueueSnapshotGetResult,
+} from '@canopy/protocol/canopy-core';
+import {
+  APP_ADVISOR_PROJECT_ID,
+  CODE_REVIEW_CHAT_PROJECT_ID,
+  PIPELINE_EDITOR_PROJECT_ID,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
+  SHARED_CONTAINER_VIEWER_PROJECT_ID,
+  STANDALONE_CHAT_PROJECT_ID,
+} from '@canopy/protocol/chat-targets';
+import type { ChatScopeGuard } from '../daemon-chat-route';
+import { ChatCommandKeyFingerprints } from '../chat-command-key-fingerprints';
+import { CanopyOutcomeUnknownError } from '@canopy/core-client/outcome';
+import { setChatLifecycleDaemonProbe } from '../core-chat-command-adapter';
+import {
+  chatLifecycleRoutesToDaemon,
+  DAEMON_CHAT_LIFECYCLE_PLATFORMS,
+  DAEMON_CHAT_LIFECYCLE_ROUTED_PATCH_FIELDS,
+  DAEMON_CHAT_LIFECYCLE_ROUTED_UPDATE_ACTIONS,
+  daemonRoutedLifecycle,
+  daemonChatLifecycleWrites,
+  type DaemonChatLifecycleWrites,
+} from '../daemon-chat-lifecycle-route';
+import { routeChatLifecycleInstructions } from '../daemon-chat-lifecycle-instructions-route';
+import type { ElectronDaemonClient } from '../electron-daemon-host';
+import { duplexPair } from 'node:stream';
+import { createCanopyClient } from '@canopy/core-client';
+import { createCanopyFramedConnection } from '@canopy/core-transport';
+import { serveCanopyControlStream } from '@canopy/core-runtime/node';
+import type * as StandaloneChatService from '../../services/standalone-chat-service';
 import {
   assertChatPairingAuthorized,
   ChatSendAuthorizationRevokedError,
@@ -1733,5 +1779,3395 @@ describe('chat.input_delivery_action through core.chat.inputDelivery.action (CAN
     } finally {
       await runtime.shutdown();
     }
+  });
+});
+
+// CAN-9199 S22: the archive bookkeeping moved into core-runtime behind host
+// ports, so a daemon chat host can run it. These cases drive it with fake
+// ports only: step order, the kept-session short-circuit, never throwing, the
+// archivedAt fence, secret revocation and the restore path.
+describe('core-runtime chat archive effects (CAN-9199 S22)', () => {
+  const target = { projectId: 'p', worktreeId: 'w', chatId: 'c' };
+
+  function fakeBookkeeping(failing: Set<string> = new Set()): {
+    bookkeeping: ChatArchiveBookkeepingPort;
+    calls: string[];
+  } {
+    const calls: string[] = [];
+    const record =
+      (name: string) =>
+      (...args: unknown[]): void => {
+        calls.push(name + ':' + JSON.stringify(args));
+        if (failing.has(name)) throw new Error(name + ' broke');
+      };
+    return {
+      calls,
+      bookkeeping: {
+        recordChatArchived: record('handback'),
+        cancelArchivedChatDeferredToolsReload: record('reload'),
+        removeArchivedChatDelegateWatchers: record('watchers'),
+        recordChatRestored: record('restored'),
+      },
+    };
+  }
+
+  it('runs the archive steps in order, and only the handback for a kept session', async () => {
+    const { bookkeeping, calls } = fakeBookkeeping();
+    const logError = jest.fn();
+    const loadBookkeeping = jest.fn(() => Promise.resolve(bookkeeping));
+    const effects = createChatArchiveEffects({ loadBookkeeping, logError });
+    await effects.archived(target, { archivedAt: 'T1', keepSession: false });
+    expect(calls).toEqual([
+      'handback:' + JSON.stringify([target, 'T1']),
+      'reload:' + JSON.stringify([target]),
+      'watchers:' + JSON.stringify([target]),
+    ]);
+    calls.length = 0;
+    await effects.archived(target, { archivedAt: 'T2', keepSession: true });
+    expect(calls).toEqual(['handback:' + JSON.stringify([target, 'T2'])]);
+    expect(loadBookkeeping).toHaveBeenCalledTimes(2);
+    expect(logError).not.toHaveBeenCalled();
+  });
+
+  it('logs a failed step and still runs the next, never throwing', async () => {
+    const { bookkeeping, calls } = fakeBookkeeping(
+      new Set(['handback', 'reload', 'watchers', 'restored']),
+    );
+    const logError = jest.fn<void, [string, unknown]>();
+    const effects = createChatArchiveEffects({
+      loadBookkeeping: () => Promise.resolve(bookkeeping),
+      logError,
+    });
+    await expect(
+      effects.archived(target, { archivedAt: 'T1', keepSession: false }),
+    ).resolves.toBeUndefined();
+    await expect(
+      effects.restored({ projectId: 'p', worktreeId: 'w' }, {
+        id: 'r',
+      } as never),
+    ).resolves.toBeUndefined();
+    expect(calls).toHaveLength(4);
+    expect(logError.mock.calls.map(([message]) => message)).toEqual([
+      '[core.chat.archive] Ledger handback failed for w/c:',
+      '[core.chat.archive] Deferred-tools reload cancel failed for w/c:',
+      '[core.chat.archive] Delegate watcher removal failed for w/c:',
+      '[core.chat.archive] Search index restore failed for w/r:',
+    ]);
+  });
+
+  function wrapped(options: {
+    outcome?: 'applied' | 'already_applied' | 'conflict';
+    archivedAt?: string;
+    entityId?: string;
+    tabs?: string[];
+    archives?: { chatId: string; archivedAt: string }[];
+    workflow?: boolean;
+    getStateFails?: boolean;
+  }): {
+    adapter: ChatArchiveCommandAdapter;
+    effects: { archived: jest.Mock; restored: jest.Mock };
+    host: ChatArchiveHostPorts & {
+      revokeClosedChatSecrets: jest.Mock;
+      logError: jest.Mock;
+    };
+    getState: jest.Mock;
+  } {
+    const result = {
+      commandId: 'cmd',
+      revision: 2,
+      outcome: options.outcome ?? ('applied' as const),
+      ...(options.archivedAt === undefined
+        ? {}
+        : { archivedAt: options.archivedAt }),
+      ...(options.entityId === undefined ? {} : { entityId: options.entityId }),
+    };
+    const inner: ChatArchiveCommandAdapter = {
+      instructions: {
+        'core.chat.archive': jest.fn(() => Promise.resolve(result)),
+        'core.chat.delete': jest.fn(() => Promise.resolve(result)),
+      },
+    };
+    const getState = jest.fn(() =>
+      options.getStateFails
+        ? Promise.reject(new Error('state unavailable'))
+        : Promise.resolve({
+            tabsFile: { tabs: (options.tabs ?? []).map((id) => ({ id })) },
+            archives: options.archives ?? [],
+          }),
+    );
+    const effects = {
+      archived: jest.fn((): Promise<void> => Promise.resolve()),
+      restored: jest.fn((): Promise<void> => Promise.resolve()),
+    };
+    const host = {
+      isWorkflowChatScope: jest.fn(() => options.workflow === true),
+      revokeClosedChatSecrets: jest.fn((): Promise<void> => Promise.resolve()),
+      logError: jest.fn(),
+    };
+    const adapter = withChatArchiveEffects(
+      inner,
+      () => ({ getState }) as never,
+      effects satisfies CoreChatArchiveEffects,
+      host,
+    );
+    return { adapter, effects, host, getState };
+  }
+
+  const params = (
+    action: Record<string, unknown>,
+  ): Record<string, unknown> => ({
+    projectId: 'p',
+    worktreeId: 'w',
+    commandId: 'cmd',
+    _meta: { idempotencyKey: 'cmd' },
+    action,
+  });
+
+  it('returns the adapter unchanged without effects', () => {
+    const inner: ChatArchiveCommandAdapter = {
+      instructions: {
+        'core.chat.archive': jest.fn(),
+        'core.chat.delete': jest.fn(),
+      },
+    };
+    expect(
+      withChatArchiveEffects(inner, () => null, null, {
+        isWorkflowChatScope: () => false,
+        revokeClosedChatSecrets: () => Promise.resolve(),
+        logError: () => undefined,
+      }),
+    ).toBe(inner);
+  });
+
+  it('revokes secrets and runs the fenced archive bookkeeping for a closed chat', async () => {
+    const { adapter, effects, host } = wrapped({
+      archivedAt: 'T1',
+      archives: [
+        { chatId: 'a', archivedAt: 'T1' },
+        { chatId: 'b', archivedAt: 'T0' },
+      ],
+    });
+    await adapter.instructions['core.chat.delete'](
+      params({
+        type: 'chat.close_tabs',
+        targets: [
+          { tabId: 'a', mode: 'archive' },
+          { tabId: 'b', mode: 'archive' },
+          { tabId: 'd', mode: 'discard' },
+        ],
+      }),
+    );
+    // b's entry belongs to an older archive: the fence skips it.
+    expect(host.revokeClosedChatSecrets.mock.calls).toEqual([
+      [{ projectId: 'p', worktreeId: 'w', chatId: 'd' }],
+      [{ projectId: 'p', worktreeId: 'w', chatId: 'a' }],
+    ]);
+    expect(effects.archived.mock.calls).toEqual([
+      [
+        { projectId: 'p', worktreeId: 'w', chatId: 'a' },
+        { archivedAt: 'T1', keepSession: false },
+      ],
+    ]);
+    expect(host.logError).not.toHaveBeenCalled();
+  });
+
+  it('keeps the session for a replay or keepSession, and skips a reopened chat', async () => {
+    const replay = wrapped({
+      outcome: 'already_applied',
+      archives: [{ chatId: 'a', archivedAt: 'T1' }],
+    });
+    await replay.adapter.instructions['core.chat.archive'](
+      params({ type: 'chat.archive_tab', tabId: 'a' }),
+    );
+    expect(replay.effects.archived).toHaveBeenCalledWith(
+      { projectId: 'p', worktreeId: 'w', chatId: 'a' },
+      { archivedAt: 'T1', keepSession: true },
+    );
+    const reopened = wrapped({
+      tabs: ['a'],
+      archives: [{ chatId: 'a', archivedAt: 'T1' }],
+    });
+    await reopened.adapter.instructions['core.chat.archive'](
+      params({ type: 'chat.archive_tab', tabId: 'a', keepSession: true }),
+    );
+    expect(reopened.effects.archived).not.toHaveBeenCalled();
+    expect(reopened.host.revokeClosedChatSecrets).not.toHaveBeenCalled();
+  });
+
+  it('leaves workflow secrets alone and runs nothing for an unapplied command', async () => {
+    const workflow = wrapped({
+      workflow: true,
+      archives: [{ chatId: 'a', archivedAt: 'T1' }],
+    });
+    await workflow.adapter.instructions['core.chat.delete'](
+      params({ type: 'chat.close_tab', tabId: 'a', mode: 'archive' }),
+    );
+    expect(workflow.host.revokeClosedChatSecrets).not.toHaveBeenCalled();
+    expect(workflow.effects.archived).toHaveBeenCalledTimes(1);
+    const conflict = wrapped({ outcome: 'conflict' });
+    await conflict.adapter.instructions['core.chat.archive'](
+      params({ type: 'chat.archive_tab', tabId: 'a' }),
+    );
+    expect(conflict.getState).not.toHaveBeenCalled();
+  });
+
+  it('runs the restore bookkeeping for the restored tab, falling back to the entity id', async () => {
+    const restore = wrapped({ entityId: 'new', tabs: ['new'] });
+    await restore.adapter.instructions['core.chat.archive'](
+      params({ type: 'chat.restore_archive', archiveEntryId: 'old' }),
+    );
+    expect(restore.effects.restored.mock.calls).toEqual([
+      [{ projectId: 'p', worktreeId: 'w' }, { id: 'new' }],
+    ]);
+    expect(restore.effects.archived).not.toHaveBeenCalled();
+  });
+
+  it('logs a failed state read and still returns the command result', async () => {
+    const failing = wrapped({ getStateFails: true });
+    await expect(
+      failing.adapter.instructions['core.chat.archive'](
+        params({ type: 'chat.archive_tab', tabId: 'a' }),
+      ),
+    ).resolves.toMatchObject({ outcome: 'applied' });
+    expect(failing.host.logError).toHaveBeenCalledWith(
+      '[core.chat.archive] Archive bookkeeping failed',
+      expect.any(Error),
+    );
+  });
+});
+
+describe('daemon chat lifecycle route (CAN-9199 S28)', () => {
+  type Receipt = CanopyInstructionResult<'core.chat.update'>;
+  type Operation =
+    | 'core.chat.create'
+    | 'core.chat.update'
+    | 'core.chat.fork'
+    | 'core.chat.archive';
+  const envelope = (
+    commandId: string,
+    action: Record<string, unknown>,
+    extra: Record<string, unknown> = {},
+  ): Record<string, unknown> => ({
+    projectId: 'project',
+    worktreeId: 'worktree',
+    commandId,
+    action,
+    _meta: { idempotencyKey: commandId },
+    ...extra,
+  });
+  const context = (commandId: string): CanopyHandlerContext => ({
+    requestId: `req-s28-${commandId}`,
+    caller,
+    metadata: { idempotencyKey: commandId },
+    signal: new AbortController().signal,
+  });
+  const receipt = (commandId: string, revision = 3): Receipt => ({
+    commandId,
+    revision,
+    outcome: 'applied',
+  });
+  const commandIdOf = (params: unknown): string =>
+    String(Reflect.get(Object(params), 'commandId'));
+  /** Workspace types the route reads: single-repo unless named here. */
+  const workspaceTypes: Record<string, string> = {
+    'cowork-ws': 'cowork',
+  };
+  const workspaceType = (projectId: string): string | null =>
+    workspaceTypes[projectId] ?? 'single-repo';
+
+  interface Harness {
+    inProcess: Record<Operation, jest.Mock<Promise<Receipt>, [unknown]>>;
+    write: jest.Mock<
+      ReturnType<DaemonChatLifecycleWrites['write']>,
+      Parameters<DaemonChatLifecycleWrites['write']>
+    >;
+    scopes: unknown[];
+    routed: ReturnType<typeof routeChatLifecycleInstructions>;
+  }
+
+  function harness(
+    route: 'daemon' | 'in_process' = 'daemon',
+    fingerprints?: ChatCommandKeyFingerprints,
+  ): Harness {
+    const inProcess = {
+      'core.chat.fork': jest.fn((params: unknown) =>
+        Promise.resolve(receipt(commandIdOf(params))),
+      ),
+      'core.chat.archive': jest.fn((params: unknown) =>
+        Promise.resolve(receipt(commandIdOf(params))),
+      ),
+      'core.chat.create': jest.fn((params: unknown) =>
+        Promise.resolve(receipt(commandIdOf(params))),
+      ),
+      'core.chat.update': jest.fn((params: unknown) =>
+        Promise.resolve(receipt(commandIdOf(params))),
+      ),
+    };
+    const write: Harness['write'] = jest.fn((routed, attempt) => {
+      attempt.markReached();
+      attempt.markDispatched();
+      return Promise.resolve(receipt(routed.params.commandId, 9));
+    });
+    const scopes: unknown[] = [];
+    const guard: ChatScopeGuard = (scope, run) => {
+      scopes.push(scope);
+      return run();
+    };
+    const routed = routeChatLifecycleInstructions(inProcess, guard, {
+      route: () => route,
+      platform: () => 'win32',
+      daemon: { write },
+      workspaceType,
+      ...(fingerprints && { fingerprints }),
+    });
+    return { inProcess, write, scopes, routed };
+  }
+
+  afterEach(() => setChatLifecycleDaemonProbe(null));
+
+  const fork = {
+    type: 'chat.fork_tab',
+    sourceTabId: 'original',
+    targetTabId: 'fork',
+  };
+  const restore = { type: 'chat.restore_archive', archiveEntryId: 'archive' };
+  const localCaller = {
+    ...caller,
+    clientInstanceId: 'electron-web-contents:1',
+  };
+  const bridge = {
+    ...caller,
+    principalId: 'remote-device:phone',
+    clientInstanceId: 'remote-bridge:7',
+  };
+
+  it.each([
+    ['core.chat.fork', fork],
+    ['core.chat.fork', { ...fork, atMessageId: 'anchor' }],
+    ['core.chat.archive', restore],
+  ] as const)(
+    'Batch 1 routes a local %s, keeps bridge calls local and never retries in main',
+    async (name, action) => {
+      const { routed, inProcess, write } = harness();
+      const params = envelope('cmd', action);
+      const local = { ...context('cmd'), caller: localCaller };
+      const probe = chatLifecycleRoutesToDaemon({
+        route: () => 'daemon',
+        workspaceType,
+      });
+      expect(probe(name, params, localCaller)).toBe(true);
+      expect(probe(name, params, bridge)).toBe(false);
+      await expect(routed[name](params, local)).resolves.toEqual(
+        receipt('cmd', 9),
+      );
+      expect(write.mock.calls[0][0]).toEqual({ operation: name, params });
+      write.mockRejectedValueOnce(new Error('refused'));
+      await expect(routed[name](params, local)).rejects.toThrow();
+      expect(inProcess[name]).not.toHaveBeenCalled();
+      await routed[name](params, { ...local, caller: bridge });
+      expect(inProcess[name]).toHaveBeenCalledTimes(1);
+      expect(write).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('Batch 1 retains fork extensions, portal, cowork and archive revocation, and validates new IDs and keys before sending', async () => {
+    const { routed, write, inProcess } = harness();
+    const local = { ...context('cmd'), caller: localCaller };
+    for (const extra of [
+      { cloneMode: 'continuation' },
+      { sourceSdkSessionId: 'session' },
+      { fastMode: false },
+      { syncWarning: 'warn' },
+      { destinationCreate: {} },
+    ])
+      await routed['core.chat.fork'](
+        envelope('cmd', { ...fork, ...extra }),
+        local,
+      );
+    for (const extra of [
+      { revision: 2 },
+      { origin: 'portal' },
+      { projectId: 'cowork-ws' },
+    ])
+      await routed['core.chat.fork'](envelope('cmd', fork, extra), local);
+    await routed['core.chat.archive'](
+      envelope('cmd', { type: 'chat.archive_tab', tabId: 'tab' }),
+      local,
+    );
+    expect(inProcess['core.chat.fork']).toHaveBeenCalledTimes(8);
+    expect(inProcess['core.chat.archive']).toHaveBeenCalledTimes(1);
+    await expect(
+      routed['core.chat.fork'](
+        envelope('cmd', { ...fork, targetTabId: 'é'.repeat(65) }),
+        local,
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+    await expect(
+      routed['core.chat.archive'](envelope('other', restore), local),
+    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('keeps every platform enabled and names what it routes', () => {
+    expect(DAEMON_CHAT_LIFECYCLE_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+    expect(DAEMON_CHAT_LIFECYCLE_ROUTED_UPDATE_ACTIONS).toEqual([
+      'chat.activate_tab',
+      'chat.dismiss_attention',
+      'chat.mark_all_archives_read',
+      'chat.mark_archive_read',
+      'chat.mark_read',
+      'chat.mark_unread',
+      'chat.patch_tab_settings',
+      'chat.reject_plan_implementation_delivery',
+      'chat.reorder_tabs',
+      'chat.set_approval_mode',
+      'chat.set_model',
+    ]);
+    expect(DAEMON_CHAT_LIFECYCLE_ROUTED_PATCH_FIELDS).toEqual([
+      'attentionDismissedAt',
+      'codexFastModeEnabled',
+      'customTitle',
+      'deferredToolsAllowed',
+      'description',
+      'fileDiffContext',
+      'fileViewMode',
+      'interfaceMode',
+      'modelConfig',
+      'pinned',
+      'planMode',
+      'pluginSelections',
+      'proposalMode',
+      'thinkingLevel',
+      'title',
+      'unread',
+    ]);
+  });
+
+  it('answers in process under the compiled in_process route', async () => {
+    const { inProcess, write, routed } = harness('in_process');
+    const params = envelope('c1', { type: 'chat.create_tab', tabId: 'tab' });
+    await expect(
+      routed['core.chat.create'](params, context('c1')),
+    ).resolves.toMatchObject({ revision: 3 });
+    expect(inProcess['core.chat.create']).toHaveBeenCalledWith(
+      params,
+      context('c1'),
+    );
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, Operation, Record<string, unknown>]>([
+    [
+      'plain create',
+      'core.chat.create',
+      { type: 'chat.create_tab', tabId: 'tab' },
+    ],
+    [
+      'activate',
+      'core.chat.update',
+      { type: 'chat.activate_tab', tabId: 'tab' },
+    ],
+    [
+      'mark read',
+      'core.chat.update',
+      { type: 'chat.mark_read', chatId: 'tab' },
+    ],
+    [
+      'terminal plan refusal',
+      'core.chat.update',
+      {
+        type: 'chat.reject_plan_implementation_delivery',
+        chatId: 'tab',
+        userMessageId: 'msg',
+      },
+    ],
+    [
+      'display patch',
+      'core.chat.update',
+      {
+        type: 'chat.patch_tab_settings',
+        tabId: 'tab',
+        patch: { customTitle: 'Renamed', pinned: true },
+      },
+    ],
+    // CAN-9199 B2-B: the live session port and the file roots.
+    [
+      'model change',
+      'core.chat.update',
+      {
+        type: 'chat.set_model',
+        tabId: 'tab',
+        model: 'm',
+        providerType: 'claude',
+      },
+    ],
+    [
+      'approval mode',
+      'core.chat.update',
+      { type: 'chat.set_approval_mode', tabId: 'tab', approvalMode: 'ask' },
+    ],
+    [
+      'plan mode patch',
+      'core.chat.update',
+      {
+        type: 'chat.patch_tab_settings',
+        tabId: 'tab',
+        patch: { planMode: true },
+      },
+    ],
+    [
+      'file tab',
+      'core.chat.create',
+      { type: 'chat.create_file_tab', tabId: 'file' },
+    ],
+    [
+      'plugin selections create',
+      'core.chat.create',
+      { type: 'chat.create_tab', tabId: 'tab', pluginSelections: {} },
+    ],
+  ])(
+    'sends a %s to the daemon with no fallback',
+    async (_label, operation, action) => {
+      const { inProcess, write, scopes, routed } = harness();
+      await expect(
+        routed[operation](envelope('d1', action), context('d1')),
+      ).resolves.toMatchObject({ revision: 9 });
+      expect(write).toHaveBeenCalledTimes(1);
+      const [sent, , signal, metadata] = write.mock.calls[0] ?? [];
+      expect(sent).toMatchObject({
+        operation,
+        params: { commandId: 'd1', action },
+      });
+      expect(signal).toBeInstanceOf(AbortSignal);
+      expect(metadata).toMatchObject({ idempotencyKey: 'd1' });
+      expect(scopes).toEqual([
+        { projectId: 'project', worktreeId: 'worktree' },
+      ]);
+      expect(inProcess[operation]).not.toHaveBeenCalled();
+
+      // A reached daemon's refusal stays typed; nothing falls back.
+      write.mockRejectedValueOnce(
+        new CanopyOperationError({
+          kind: 'capability_unavailable',
+          message: 'no',
+          retry: { kind: 'never' },
+        }),
+      );
+      await expect(
+        routed[operation](envelope('d2', action), context('d2')),
+      ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+      expect(inProcess[operation]).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each<[string, Operation, Record<string, unknown>]>([
+    [
+      'model change with settings',
+      'core.chat.update',
+      {
+        type: 'chat.set_model',
+        tabId: 'tab',
+        model: 'm',
+        providerType: 'claude',
+        executionHarness: 'claude',
+      },
+    ],
+    [
+      'auto-archive patch',
+      'core.chat.update',
+      {
+        type: 'chat.patch_tab_settings',
+        tabId: 'tab',
+        patch: { autoArchive: true },
+      },
+    ],
+    [
+      'seeded transcript create',
+      'core.chat.create',
+      {
+        type: 'chat.create_tab',
+        tabId: 'tab',
+        seedTab: { id: 'tab', messages: [{ id: 'm' }] },
+      },
+    ],
+  ])('keeps a %s in Electron main', async (_label, operation, action) => {
+    const { inProcess, write, routed } = harness();
+    await routed[operation](envelope('m1', action), context('m1'));
+    expect(inProcess[operation]).toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['a portal command', { origin: 'portal' }],
+    ['a web core revision', { revision: 2 }],
+    ['a Bot scope', { projectId: APP_ADVISOR_PROJECT_ID }],
+    ['a case-folded Bot scope', { projectId: 'APP-ADVISOR' }],
+    [
+      'a shared-container viewer scope',
+      { projectId: SHARED_CONTAINER_VIEWER_PROJECT_ID },
+    ],
+    [
+      'a case-folded viewer scope',
+      { projectId: SHARED_CONTAINER_VIEWER_PROJECT_ID.toUpperCase() },
+    ],
+    ['a plan-explore scope', { projectId: PLAN_EXPLORE_CHAT_PROJECT_ID }],
+    ['the standalone chat scope', { projectId: STANDALONE_CHAT_PROJECT_ID }],
+    ['a reserved app scope', { projectId: 'remote-preview' }],
+    ['a Cowork workspace', { projectId: 'cowork-ws' }],
+  ])('keeps %s in Electron main', async (_label, extra) => {
+    const { inProcess, write, routed } = harness();
+    for (const [operation, action] of [
+      ['core.chat.update', { type: 'chat.activate_tab', tabId: 'tab' }],
+      ['core.chat.create', { type: 'chat.create_tab', tabId: 'tab' }],
+    ] as const) {
+      await routed[operation](envelope('s1', action, extra), context('s1'));
+      expect(inProcess[operation]).toHaveBeenCalled();
+    }
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('keeps a workspace with no registered type in Electron main', () => {
+    expect(
+      daemonRoutedLifecycle(
+        'core.chat.update',
+        envelope('u1', { type: 'chat.activate_tab', tabId: 'tab' }),
+        () => null,
+      ),
+    ).toBeUndefined();
+  });
+
+  it('caps a routed new chat id at 128 UTF-8 bytes', async () => {
+    const { write, routed } = harness();
+    await expect(
+      routed['core.chat.create'](
+        envelope('cap-ok', { type: 'chat.create_tab', tabId: 'a'.repeat(128) }),
+        context('cap-ok'),
+      ),
+    ).resolves.toMatchObject({ revision: 9 });
+    await expect(
+      routed['core.chat.create'](
+        envelope('cap-long', {
+          type: 'chat.create_tab',
+          tabId: `${'a'.repeat(127)}é`,
+        }),
+        context('cap-long'),
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'invalid_argument',
+        details: { reason: 'id-too-long', length: 129, max: 128 },
+      },
+    });
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
+  it('binds one command key across the daemon and in-process sides', async () => {
+    const fingerprints = new ChatCommandKeyFingerprints();
+    const { port } = makePort();
+    const adapter = createCoreChatCommandAdapter(
+      () => port,
+      undefined,
+      fingerprints,
+    );
+    const { write, routed } = harness('daemon', fingerprints);
+    const activate = envelope('shared', {
+      type: 'chat.activate_tab',
+      tabId: 'tab',
+    });
+    await routed['core.chat.update'](activate, context('shared'));
+    expect(write).toHaveBeenCalledTimes(1);
+    // A main-retained action under the daemon-routed key conflicts...
+    await expect(
+      adapter.instructions['core.chat.update'](
+        envelope('shared', {
+          type: 'chat.set_model',
+          tabId: 'tab',
+          model: 'm',
+          providerType: 'claude',
+        }),
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
+    // ...and a daemon-routed action under a main-bound key conflicts too
+    // (another computer's read mark stays in main and commits there).
+    await expect(
+      adapter.instructions['core.chat.update'](
+        envelope(
+          'main-first',
+          { type: 'chat.mark_read', chatId: 'tab' },
+          { origin: 'portal' },
+        ),
+      ),
+    ).resolves.toMatchObject({ outcome: 'applied' });
+    await expect(
+      routed['core.chat.update'](
+        envelope('main-first', { type: 'chat.activate_tab', tabId: 'tab' }),
+        context('main-first'),
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the command key bound when the daemon outcome is unknown', async () => {
+    const fingerprints = new ChatCommandKeyFingerprints();
+    const { write, routed } = harness('daemon', fingerprints);
+    write.mockRejectedValueOnce(new CanopyOutcomeUnknownError());
+    const failure: unknown = await routed['core.chat.update'](
+      envelope('lost', { type: 'chat.activate_tab', tabId: 'tab' }),
+      context('lost'),
+    ).catch((error: unknown) => error);
+    // The route answers typed, keeping the unknown outcome as its cause.
+    expect(failure).toBeInstanceOf(CanopyOperationError);
+    expect(
+      failure instanceof CanopyOperationError ? failure.runtimeCause : failure,
+    ).toBeInstanceOf(CanopyOutcomeUnknownError);
+    // The daemon may have committed, so other params under the key conflict.
+    await expect(
+      routed['core.chat.update'](
+        envelope('lost', { type: 'chat.mark_read', chatId: 'tab' }),
+        context('lost'),
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
+    // A plain refusal releases the key: other params may reuse it.
+    write.mockRejectedValueOnce(
+      new CanopyOperationError({
+        kind: 'capability_unavailable',
+        message: 'no',
+        retry: { kind: 'never' },
+      }),
+    );
+    await expect(
+      routed['core.chat.update'](
+        envelope('refused', { type: 'chat.activate_tab', tabId: 'tab' }),
+        context('refused'),
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+    await expect(
+      routed['core.chat.update'](
+        envelope('refused', { type: 'chat.mark_read', chatId: 'tab' }),
+        context('refused'),
+      ),
+    ).resolves.toMatchObject({ revision: 9 });
+  });
+
+  it('keeps a sent command bound as unknown through a real client cancel or session teardown, and a same-key replay reconciles it', async () => {
+    // The daemon side: a core runtime served over the daemon control-stream
+    // code, whose keyed handler commits after the caller has given up.
+    const committed = new Map<string, Receipt>();
+    let calls = 0;
+    let entered: () => void = () => undefined;
+    let proceed: () => void = () => undefined;
+    let settled: () => void = () => undefined;
+    const hold = (): {
+      entered: Promise<void>;
+      settled: Promise<void>;
+    } => {
+      const gate = new Promise<void>((resolve) => {
+        proceed = resolve;
+      });
+      const result = {
+        entered: new Promise<void>((resolve) => {
+          entered = resolve;
+        }),
+        settled: new Promise<void>((resolve) => {
+          settled = resolve;
+        }),
+      };
+      held = gate;
+      return result;
+    };
+    let held: Promise<void> | null = null;
+    const update = CORE_INSTRUCTION_DEFINITIONS['core.chat.update'];
+    const runtime = createRuntimeProfileGraph({
+      profile: 'core',
+      identity: { runtimeId: 's28-test', hostId: 'local', authorityId: 's28' },
+      modules: [
+        defineRuntimeModule({
+          name: 'core.chat.s28-test',
+          plane: 'core',
+          definitions: {
+            queries: {},
+            instructions: { 'core.chat.update': update },
+            streams: {},
+          },
+          handlers: {
+            queries: {},
+            instructions: {
+              'core.chat.update': async (params) => {
+                calls += 1;
+                const prior = committed.get(params.commandId);
+                if (prior) return prior;
+                const gate = held;
+                held = null;
+                entered();
+                if (gate) await gate;
+                const done: Receipt = {
+                  commandId: params.commandId,
+                  revision: 40 + committed.size,
+                  outcome: 'applied',
+                };
+                committed.set(params.commandId, done);
+                settled();
+                return done;
+              },
+            },
+            streams: {},
+          },
+        }),
+      ],
+      principalFor: () => 'interface',
+      phaseDeadlineMs: 5_000,
+    });
+    await runtime.start();
+    const auth = { secret: 's28-lifecycle', dataRootHash: '0'.repeat(64) };
+    const sessions: { close(): Promise<void> }[] = [];
+    const connect = async (): Promise<ElectronDaemonClient> => {
+      const [clientWire, serverWire] = duplexPair();
+      const closed = new AbortController();
+      serverWire.once('close', () => closed.abort());
+      const chunks = serverWire[Symbol.asyncIterator]();
+      sessions.push(
+        serveCanopyControlStream({
+          stream: {
+            signal: closed.signal,
+            read: async (): Promise<Uint8Array | null> => {
+              const next = await chunks.next();
+              if (next.done) return null;
+              const value: unknown = next.value;
+              if (!(value instanceof Uint8Array)) throw new Error('bytes');
+              return value;
+            },
+            write: (bytes) =>
+              new Promise<void>((resolve, reject) =>
+                serverWire.write(bytes, (error) =>
+                  error ? reject(error) : resolve(),
+                ),
+              ),
+            close: (): Promise<void> => {
+              serverWire.destroy();
+              return Promise.resolve();
+            },
+          },
+          auth,
+          dispatcher: runtime.dispatcher,
+          operations: runtime.operations,
+          caller: {
+            principalId: 'local-desktop-user',
+            clientInstanceId: 'electron-main:chat-lifecycle',
+            authorityId: 's28',
+            interfaceKind: 'desktop',
+            grants: ['core.chat.write'],
+          },
+          obligations: { hold: () => (): void => undefined },
+          buildVersion: 'test',
+        }),
+      );
+      const client = await createCanopyClient({
+        connection: await createCanopyFramedConnection(clientWire, {
+          role: 'client',
+          auth,
+        }),
+        clientName: 's28-test',
+        clientVersion: '1',
+        definitions: {
+          queries: {},
+          instructions: { 'core.chat.update': update },
+          streams: {},
+        },
+      });
+      return client;
+    };
+    let client = await connect();
+    const fingerprints = new ChatCommandKeyFingerprints();
+    const inProcess = {
+      'core.chat.fork': jest.fn((params: unknown) =>
+        Promise.resolve(receipt(commandIdOf(params))),
+      ),
+      'core.chat.archive': jest.fn((params: unknown) =>
+        Promise.resolve(receipt(commandIdOf(params))),
+      ),
+      'core.chat.create': jest.fn(() => Promise.reject(new Error('main'))),
+      'core.chat.update': jest.fn(() => Promise.reject(new Error('main'))),
+    };
+    const routed = routeChatLifecycleInstructions(
+      inProcess,
+      (_scope, run) => run(),
+      {
+        route: () => 'daemon',
+        platform: () => 'linux',
+        workspaceType,
+        fingerprints,
+        daemon: daemonChatLifecycleWrites(() => Promise.resolve(client)),
+      },
+    );
+    const activate = { type: 'chat.activate_tab', tabId: 'tab' };
+    const unknownCause = (failure: unknown): unknown =>
+      failure instanceof CanopyOperationError ? failure.runtimeCause : failure;
+    try {
+      // 1. The caller cancels after dispatch, before the reply.
+      const first = hold();
+      const abort = new AbortController();
+      const cancelled = routed['core.chat.update'](envelope('sent', activate), {
+        ...context('sent'),
+        signal: abort.signal,
+      }).catch((error: unknown) => error);
+      await first.entered;
+      abort.abort();
+      const failure = await cancelled;
+      expect(failure).toBeInstanceOf(CanopyOperationError);
+      expect(unknownCause(failure)).toBeInstanceOf(CanopyOutcomeUnknownError);
+      // The daemon never heard the cancel, and commits.
+      proceed();
+      await first.settled;
+      expect(committed.get('sent')).toMatchObject({ outcome: 'applied' });
+      // The key stays bound: other params under it conflict, unsent.
+      await expect(
+        routed['core.chat.update'](
+          envelope('sent', { type: 'chat.mark_read', chatId: 'tab' }),
+          context('sent'),
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
+      expect(calls).toBe(1);
+      // The same-key replay reconciles to what the daemon committed.
+      await expect(
+        routed['core.chat.update'](envelope('sent', activate), context('sent')),
+      ).resolves.toEqual(committed.get('sent'));
+      expect(committed.size).toBe(1);
+
+      // 2. The session tears down after dispatch, before the reply.
+      const second = hold();
+      const torn = routed['core.chat.update'](
+        envelope('torn', activate),
+        context('torn'),
+      ).catch((error: unknown) => error);
+      await second.entered;
+      await client.close();
+      expect(unknownCause(await torn)).toBeInstanceOf(
+        CanopyOutcomeUnknownError,
+      );
+      proceed();
+      await second.settled;
+      client = await connect();
+      await expect(
+        routed['core.chat.update'](
+          envelope('torn', { type: 'chat.mark_unread', chatId: 'tab' }),
+          context('torn'),
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
+      await expect(
+        routed['core.chat.update'](envelope('torn', activate), context('torn')),
+      ).resolves.toEqual(committed.get('torn'));
+
+      // 3. A cancel before sending is definite: nothing ran, the key is free.
+      const early = new AbortController();
+      early.abort();
+      await expect(
+        routed['core.chat.update'](envelope('early', activate), {
+          ...context('early'),
+          signal: early.signal,
+        }),
+      ).rejects.toMatchObject({ payload: { kind: 'cancelled' } });
+      await expect(
+        routed['core.chat.update'](
+          envelope('early', { type: 'chat.mark_read', chatId: 'tab' }),
+          context('early'),
+        ),
+      ).resolves.toMatchObject({ commandId: 'early', outcome: 'applied' });
+      expect(inProcess['core.chat.update']).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+      await Promise.all(sessions.map((session) => session.close()));
+      await runtime.shutdown('test');
+    }
+  });
+
+  it('keeps a legacy command with trusted execution options in Electron main', async () => {
+    const { port, command } = makePort();
+    const adapter = createCoreChatCommandAdapter(() => port);
+    const request: ChatCommandRequest = {
+      schemaVersion: 1,
+      commandId: 'legacy',
+      projectId: 'project',
+      worktreeId: 'worktree',
+      command: { type: 'chat.activate_tab', tabId: 'tab' },
+    };
+    const first = harness();
+    first.inProcess['core.chat.update'].mockImplementation((params) =>
+      adapter.instructions['core.chat.update'](params),
+    );
+    await dispatchTrustedChatCommand(request, {
+      port,
+      caller,
+      executionOptions: { remoteController: true },
+      instruction: (name, params) =>
+        first.routed[name === 'core.chat.create' ? name : 'core.chat.update'](
+          params,
+          context(commandIdOf(params)),
+        ),
+    });
+    expect(first.write).not.toHaveBeenCalled();
+    expect(command).toHaveBeenCalledWith(request, { remoteController: true });
+
+    // Without execution options the same command goes to the daemon.
+    const second = harness();
+    await dispatchTrustedChatCommand(
+      { ...request, commandId: 'legacy-2' },
+      {
+        port,
+        caller,
+        instruction: (name, params) =>
+          second.routed[
+            name === 'core.chat.create' ? name : 'core.chat.update'
+          ](params, context(commandIdOf(params))),
+      },
+    );
+    expect(second.write).toHaveBeenCalledTimes(1);
+  });
+
+  it('never commits a daemon-routed legacy command through the port at shutdown', async () => {
+    const { port, command } = makePort();
+    setChatLifecycleDaemonProbe(
+      chatLifecycleRoutesToDaemon({
+        route: () => 'daemon',
+        platform: () => 'linux',
+        workspaceType,
+      }),
+    );
+    const request: ChatCommandRequest = {
+      schemaVersion: 1,
+      commandId: 'quit',
+      projectId: 'project',
+      worktreeId: 'worktree',
+      command: { type: 'chat.activate_tab', tabId: 'tab' },
+    };
+    // Shutting down before dispatch, and the daemon call refused meanwhile.
+    for (const refusal of [canopyUnavailableError(), canopyCancelledError()])
+      await expect(
+        dispatchTrustedChatCommand(request, {
+          port,
+          caller,
+          isShuttingDown: () => true,
+          instruction: (): Promise<ChatCommandResult> =>
+            Promise.reject(refusal),
+        }),
+      ).rejects.toBe(refusal);
+    expect(command).not.toHaveBeenCalled();
+
+    // A main-retained command still reaches the port at shutdown.
+    await dispatchTrustedChatCommand(
+      {
+        ...request,
+        commandId: 'quit-model',
+        // CAN-9199 B2-B: a harness pick keeps a model change in main.
+        command: {
+          type: 'chat.set_model',
+          tabId: 'tab',
+          model: 'm',
+          providerType: 'claude',
+          executionHarness: 'claude',
+        },
+      },
+      {
+        port,
+        caller,
+        isShuttingDown: () => true,
+        instruction: (): Promise<ChatCommandResult> =>
+          Promise.reject(canopyUnavailableError()),
+      },
+    );
+    expect(command).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a routed command whose idempotency key differs from its id', async () => {
+    const { write, routed } = harness();
+    await expect(
+      routed['core.chat.update'](
+        envelope('k1', { type: 'chat.activate_tab', tabId: 'tab' }),
+        context('other'),
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+    expect(write).not.toHaveBeenCalled();
+    expect(
+      daemonRoutedLifecycle(
+        'core.chat.update',
+        envelope('k2', { type: 'chat.activate_tab', tabId: 'tab' }),
+        workspaceType,
+      ),
+    ).toMatchObject({
+      operation: 'core.chat.update',
+      params: { commandId: 'k2' },
+    });
+  });
+});
+
+describe('daemon chat lifecycle route through the desktop dispatcher (CAN-9199 S28)', () => {
+  type Receipt = CanopyInstructionResult<'core.chat.update'>;
+  const params = (
+    commandId: string,
+    action: Record<string, unknown>,
+  ): CanopyDispatcherInstructionParamsInput<
+    DesktopInstructionDefinitions,
+    'core.chat.update'
+  > =>
+    CoreChatUpdateParamsSchema.parse({
+      projectId: 'project',
+      worktreeId: 'worktree',
+      commandId,
+      action,
+      _meta: { idempotencyKey: commandId },
+    });
+  const activate = { type: 'chat.activate_tab', tabId: 'tab' };
+  const markRead = { type: 'chat.mark_read', chatId: 'tab' };
+  const unknown = {
+    kind: 'unavailable',
+    message: 'The outcome is unknown.',
+    retry: { kind: 'never' },
+  };
+  const flush = (): Promise<void> =>
+    new Promise((resolve) => setImmediate(resolve));
+
+  afterEach(() => setChatLifecycleDaemonProbe(null));
+
+  it('answers a cancel or deadline after send as outcome unknown with the key bound, and a cancel before send as cancelled with the key free', async () => {
+    const { port, command } = makePort();
+    setChatStateCommandPort(port);
+    // The daemon: commits whatever reaches it, including after the caller
+    // has given up, and replays a committed key's receipt.
+    const committed = new Map<string, Receipt>();
+    let mode: 'reply' | 'hang_after_send' | 'hang_before_send' = 'reply';
+    let entered: () => void = () => undefined;
+    const commit = (commandId: string): Receipt => {
+      const prior = committed.get(commandId);
+      if (prior) return prior;
+      const done: Receipt = {
+        commandId,
+        revision: 50 + committed.size,
+        outcome: 'applied',
+      };
+      committed.set(commandId, done);
+      return done;
+    };
+    const write = jest.fn<
+      ReturnType<DaemonChatLifecycleWrites['write']>,
+      Parameters<DaemonChatLifecycleWrites['write']>
+    >(async (routed, attempt, signal) => {
+      attempt.markReached();
+      const { commandId } = routed.params;
+      if (mode === 'reply') {
+        attempt.markDispatched();
+        return commit(commandId);
+      }
+      const sent = mode === 'hang_after_send';
+      if (sent) attempt.markDispatched();
+      entered();
+      await new Promise<void>((resolve) =>
+        signal?.addEventListener('abort', () => resolve(), { once: true }),
+      );
+      // The caller's cancel never reaches a daemon that already has it.
+      if (sent) commit(commandId);
+      throw canopyCancelledError();
+    });
+    const runtime = createDesktopRuntime({
+      chatCommandPort: port,
+      chatLifecycleRoute: {
+        route: () => 'daemon',
+        platform: () => 'linux',
+        workspaceType: () => 'single-repo',
+        daemon: { write },
+      },
+    });
+    const call = (
+      commandId: string,
+      action: Record<string, unknown>,
+      options: { signal?: AbortSignal; deadlineAt?: string } = {},
+    ): Promise<unknown> =>
+      runtime.instruction('core.chat.update', params(commandId, action), {
+        caller,
+        metadata: {
+          idempotencyKey: commandId,
+          ...(options.deadlineAt && { deadlineAt: options.deadlineAt }),
+        },
+        ...(options.signal && { signal: options.signal }),
+      });
+    const hang = (next: typeof mode): Promise<void> => {
+      mode = next;
+      return new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+    };
+    try {
+      // 1. The caller cancels after the write left Electron main.
+      const sent = hang('hang_after_send');
+      const abort = new AbortController();
+      const cancelled = call('sent', activate, { signal: abort.signal }).catch(
+        (error: unknown) => error,
+      );
+      await sent;
+      abort.abort();
+      const failure = await cancelled;
+      expect(failure).toBeInstanceOf(CanopyOperationError);
+      expect(Reflect.get(Object(failure), 'payload')).toEqual(unknown);
+      await flush();
+      expect(committed.has('sent')).toBe(true);
+      // The key stays bound: other params under it conflict, unsent.
+      mode = 'reply';
+      await expect(call('sent', markRead)).rejects.toMatchObject({
+        payload: { kind: 'conflict' },
+      });
+      expect(write).toHaveBeenCalledTimes(1);
+      // The same-key replay reconciles to what the daemon committed.
+      await expect(call('sent', activate)).resolves.toEqual(
+        committed.get('sent'),
+      );
+
+      // 2. The caller's deadline passes after the write left.
+      const late = hang('hang_after_send');
+      const expired = call('late', activate, {
+        deadlineAt: new Date(Date.now() + 200).toISOString(),
+      }).catch((error: unknown) => error);
+      await late;
+      expect(Reflect.get(Object(await expired), 'payload')).toEqual(unknown);
+      await flush();
+      mode = 'reply';
+      await expect(call('late', markRead)).rejects.toMatchObject({
+        payload: { kind: 'conflict' },
+      });
+      await expect(call('late', activate)).resolves.toEqual(
+        committed.get('late'),
+      );
+
+      // 3. A cancel before the write leaves is definite: the key is free.
+      const early = hang('hang_before_send');
+      const stop = new AbortController();
+      const stopped = call('early', activate, { signal: stop.signal }).catch(
+        (error: unknown) => error,
+      );
+      await early;
+      stop.abort();
+      expect(await stopped).toMatchObject({ payload: { kind: 'cancelled' } });
+      await flush();
+      expect(committed.has('early')).toBe(false);
+      mode = 'reply';
+      await expect(call('early', markRead)).resolves.toMatchObject({
+        commandId: 'early',
+        outcome: 'applied',
+      });
+      expect(command).not.toHaveBeenCalled();
+    } finally {
+      await runtime.shutdown();
+      setChatStateCommandPort(null);
+    }
+  });
+
+  it('answers a reply committed after the deadline but before its timer fires as outcome unknown, not deadline_exceeded', async () => {
+    const { port } = makePort();
+    setChatStateCommandPort(port);
+    const committed = new Map<string, Receipt>();
+    const startedAt = Date.now();
+    const deadlineAt = startedAt + 60_000;
+    // A controlled clock: the deadline timer (60 s away in real time) never
+    // fires, while the dispatcher's own clock reads have passed it.
+    let now = startedAt;
+    const clock = jest.spyOn(Date, 'now').mockImplementation(() => now);
+    const write = jest.fn<
+      ReturnType<DaemonChatLifecycleWrites['write']>,
+      Parameters<DaemonChatLifecycleWrites['write']>
+    >((routed, attempt) => {
+      attempt.markReached();
+      attempt.markDispatched();
+      const { commandId } = routed.params;
+      const prior = committed.get(commandId);
+      if (prior) return Promise.resolve(prior);
+      // The daemon commits; its reply arrives once the deadline has passed.
+      now = deadlineAt + 1;
+      const done: Receipt = { commandId, revision: 70, outcome: 'applied' };
+      committed.set(commandId, done);
+      return Promise.resolve(done);
+    });
+    const runtime = createDesktopRuntime({
+      chatCommandPort: port,
+      chatLifecycleRoute: {
+        route: () => 'daemon',
+        platform: () => 'linux',
+        workspaceType: () => 'single-repo',
+        daemon: { write },
+      },
+    });
+    try {
+      const failure = await runtime
+        .instruction('core.chat.update', params('tardy', activate), {
+          caller,
+          metadata: {
+            idempotencyKey: 'tardy',
+            deadlineAt: new Date(deadlineAt).toISOString(),
+          },
+        })
+        .catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(CanopyOperationError);
+      expect(Reflect.get(Object(failure), 'payload')).toEqual(unknown);
+      expect(committed.has('tardy')).toBe(true);
+      // The same-key replay reconciles to what the daemon committed.
+      now = startedAt;
+      await expect(
+        runtime.instruction('core.chat.update', params('tardy', activate), {
+          caller,
+          metadata: { idempotencyKey: 'tardy' },
+        }),
+      ).resolves.toEqual(committed.get('tardy'));
+    } finally {
+      clock.mockRestore();
+      await runtime.shutdown();
+      setChatStateCommandPort(null);
+    }
+  });
+});
+
+// CAN-9199 B2-B: desktop routes of the live session operations.
+registerDaemonChatSessionsRouteSuite();
+
+describe('daemon-only chat state port and the main chat queue gate (CAN-9199 CQ-1)', () => {
+  const receipt = (
+    commandId: string,
+  ): { commandId: string; revision: number; outcome: 'applied' } => ({
+    commandId,
+    revision: 4,
+    outcome: 'applied' as const,
+  });
+
+  it('sends queue force and input delivery actions to core-daemon whole and never to main', async () => {
+    const { port, command } = makePort();
+    const instruction = jest.fn(
+      (_name: string, params: unknown): Promise<unknown> =>
+        Promise.resolve(receipt((params as { commandId: string }).commandId)),
+    );
+    const daemonOnly: DispatchChatCommandOptions = {
+      port,
+      caller,
+      daemonOnly: true,
+      instruction,
+    };
+    const force: ChatCommandRequest = {
+      schemaVersion: 1,
+      commandId: 'cq1-force',
+      projectId: SCOPE.projectId,
+      worktreeId: SCOPE.worktreeId,
+      command: {
+        type: 'chat.force_queued_message',
+        chatId: 'chat-1',
+        queuedMessageId: 'q-1',
+      },
+    };
+    await expect(
+      dispatchTrustedChatCommand(force, daemonOnly),
+    ).resolves.toEqual(receipt('cq1-force'));
+    expect(instruction).toHaveBeenLastCalledWith(
+      'core.chat.queue.entry.force',
+      expect.objectContaining({ commandId: 'cq1-force', entryId: 'q-1' }),
+      expect.objectContaining({ metadata: { idempotencyKey: 'cq1-force' } }),
+    );
+
+    const delivery = envelope(action(), 'cq1-delivery');
+    await expect(
+      dispatchTrustedChatCommand(delivery, daemonOnly),
+    ).resolves.toMatchObject({ commandId: 'cq1-delivery', outcome: 'applied' });
+    expect(instruction).toHaveBeenLastCalledWith(
+      'core.chat.inputDelivery.action',
+      coreParams(action(), 'cq1-delivery'),
+      expect.objectContaining({ caller }),
+    );
+    expect(command).not.toHaveBeenCalled();
+  });
+
+  it('refuses, without main, a command core-daemon cannot take whole', async () => {
+    const { port, command } = makePort();
+    const instruction = jest.fn();
+    const daemonOnly: DispatchChatCommandOptions = {
+      port,
+      caller,
+      daemonOnly: true,
+      instruction,
+    };
+    const refused: ChatCommandRequest[] = [
+      {
+        schemaVersion: 1,
+        commandId: 'cq1-unrouted',
+        projectId: SCOPE.projectId,
+        worktreeId: SCOPE.worktreeId,
+        command: {
+          type: 'chat.dismiss_question',
+          chatId: 'chat-1',
+          questionId: 'q',
+        },
+      },
+      // A standard send still carries host state the daemon route refuses.
+      {
+        schemaVersion: 1,
+        commandId: 'cq1-send',
+        projectId: SCOPE.projectId,
+        worktreeId: SCOPE.worktreeId,
+        command: {
+          type: 'chat.send_message',
+          chatId: 'chat-1',
+          userMessageId: 'msg-1',
+          text: 'hello',
+          attachmentPaths: ['/host/only/a.png'],
+        },
+      },
+      {
+        schemaVersion: 1,
+        commandId: 'cq1-portal-force',
+        projectId: SCOPE.projectId,
+        worktreeId: SCOPE.worktreeId,
+        origin: 'portal',
+        command: {
+          type: 'chat.force_queued_message',
+          chatId: 'chat-1',
+          queuedMessageId: 'q-1',
+        },
+      },
+    ];
+    for (const request of refused) {
+      await expect(
+        dispatchTrustedChatCommand(request, daemonOnly),
+      ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+    }
+    expect(instruction).not.toHaveBeenCalled();
+    expect(command).not.toHaveBeenCalled();
+  });
+
+  it('builds no main chat queue once compiled rows route chats to core-daemon', async () => {
+    for (const route of ['in_process', 'daemon'] as const) {
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock(
+          '@canopy/desktop-shared/node/agent-host-route/selector',
+          () => ({
+            selectAgentHostRoute: (): string => route,
+          }),
+        );
+        const { getChatQueueService, isMainChatQueueAdmitted } =
+          await import('../../services/chat-queue-service');
+        const { StorageWriteRefusedError } =
+          await import('@canopy/core-runtime/storage');
+        expect(isMainChatQueueAdmitted()).toBe(route === 'in_process');
+        if (route === 'in_process') {
+          expect(getChatQueueService()).toBe(getChatQueueService());
+          return;
+        }
+        let refusal: unknown;
+        try {
+          getChatQueueService();
+        } catch (error) {
+          refusal = error;
+        }
+        expect(refusal).toBeInstanceOf(StorageWriteRefusedError);
+        expect(refusal).toMatchObject({
+          namespaceId: 'chat_storage_v2',
+          writer: 'electron_main',
+          reason: 'daemon_owned',
+        });
+        // Refused every time, never built on a later call.
+        expect(() => getChatQueueService()).toThrow(StorageWriteRefusedError);
+      });
+    }
+  });
+});
+
+describe('daemon chat route admission (CAN-9199 CQ-2a)', () => {
+  const scope = { workspaceId: 'project-1', worktreeId: 'worktree-1' };
+  const window = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:7',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop' as const,
+    grants: ['core.chat.read' as const, 'core.chat.write' as const],
+  };
+  const desktopMain = { ...window, clientInstanceId: 'desktop-main:advisor' };
+  const remote = remoteBridgeCaller(
+    { controllerDeviceId: 'phone', bridgeId: 4 },
+    ['core.chat.read', 'core.chat.write'],
+  );
+  const portal = {
+    ...window,
+    principalId: 'portal-user',
+    clientInstanceId: 'portal:1',
+    interfaceKind: 'portal' as const,
+  };
+  const cli = {
+    ...window,
+    clientInstanceId: 'cli:1',
+    interfaceKind: 'cli' as const,
+  };
+  const foreign = { ...window, authorityId: 'remote-authority' };
+  const otherRenderer = {
+    ...window,
+    principalId: 'local-desktop-renderer:other',
+    clientInstanceId: 'renderer-relay:cq2a',
+  };
+  const context = (caller: unknown, key?: string): never =>
+    ({
+      caller,
+      metadata: key === undefined ? {} : { idempotencyKey: key },
+      signal: new AbortController().signal,
+    }) as never;
+  const passThrough = <T>(_scope: unknown, run: () => Promise<T>): Promise<T> =>
+    run();
+  const routed = {
+    route: (): 'daemon' => 'daemon',
+    platform: (): 'win32' => 'win32',
+  };
+  const receipt = { commandId: 'c', revision: 1, outcome: 'applied' };
+
+  /** Every routed chat write and read, with spies on what reaches the daemon. */
+  async function harness(): Promise<{
+    opened: [string, readonly string[]][];
+    instruction: jest.Mock;
+    query: jest.Mock;
+    daemonWrites: jest.Mock;
+    inProcess: jest.Mock;
+    writes: [string, (caller: unknown) => Promise<unknown>][];
+    reads: [string, (caller: unknown) => Promise<unknown>][];
+  }> {
+    const live = await import('../daemon-chat-live-turns-route');
+    const sessions = await import('../daemon-chat-sessions-route');
+    const reset = await import('../daemon-chat-lifecycle-instructions-route');
+    const queue = await import('../daemon-chat-queue-route');
+    const messaging = await import('../daemon-chat-messaging-route');
+    const opened: [string, readonly string[]][] = [];
+    const instruction = jest.fn((name: string) =>
+      Promise.resolve(
+        name === 'core.chat.turn.resume'
+          ? { disposition: 'stale' }
+          : name === 'core.chat.session.destroy'
+            ? { destroyed: true }
+            : name === 'core.chat.transientRetry.cancel'
+              ? { cancelled: false }
+              : receipt,
+      ),
+    );
+    const query = jest.fn(() =>
+      Promise.resolve({ snapshots: [], activeChatIds: [], sessions: [] }),
+    );
+    const openSession = jest.fn(
+      (clientInstanceId: string, grants: readonly string[]) => {
+        opened.push([clientInstanceId, grants]);
+        return Promise.resolve({ instruction, query } as never);
+      },
+    );
+    const daemonWrites = jest.fn(
+      (
+        _params: unknown,
+        attempt: { markReached(): void; markDispatched(): void },
+      ) => {
+        attempt.markReached();
+        attempt.markDispatched();
+        return Promise.resolve(receipt as never);
+      },
+    );
+    const inProcess = jest.fn(() => Promise.resolve('in-process'));
+    const options = { ...routed, openSession } as never;
+    const liveTurns = live.routeChatLiveTurnInstructions(
+      {
+        'core.chat.queue.entry.force': inProcess,
+        'core.chat.inputDelivery.action': inProcess,
+        'core.chat.question.respond': inProcess,
+      } as never,
+      passThrough,
+      options,
+    );
+    const resume = live.routeChatTurnResumeInstruction(options);
+    const snapshot = live.routeChatQueueSnapshotQuery(options);
+    const sessionOps = sessions.routeChatSessionOperations(options);
+    const resetOwner = reset.routeChatResetToPoint({
+      ...routed,
+      session: () => Promise.resolve({ instruction } as never),
+    });
+    const queueOps = queue.routeChatQueueInstructions(
+      {
+        'core.chat.queue.entry.cancel': inProcess,
+        'core.chat.queue.entry.update': inProcess,
+      } as never,
+      passThrough,
+      { ...routed, daemon: { cancel: daemonWrites, update: daemonWrites } },
+    );
+    const send = messaging.routeChatMessagingInstructions(
+      { 'core.chat.message.send': inProcess } as never,
+      passThrough,
+      { ...routed, daemon: { send: daemonWrites } },
+    );
+    const keyed = (key: string): Record<string, unknown> => ({
+      scope,
+      commandId: key,
+      chatId: 'chat-1',
+      _meta: { idempotencyKey: key },
+    });
+    const target = { scope, chatId: 'chat-1' };
+    const call =
+      (
+        handler: ((params: never, context: never) => unknown) | undefined,
+        params: unknown,
+        key?: string,
+      ) =>
+      // Async, so a handler's synchronous refusal still rejects.
+      async (caller: unknown): Promise<unknown> =>
+        await handler?.(params as never, context(caller, key));
+    return {
+      opened,
+      instruction,
+      query,
+      daemonWrites,
+      inProcess,
+      writes: [
+        [
+          'core.chat.queue.entry.force',
+          call(
+            liveTurns['core.chat.queue.entry.force'],
+            { ...keyed('cq2a-force'), entryId: 'admission:msg-1' },
+            'cq2a-force',
+          ),
+        ],
+        [
+          'core.chat.inputDelivery.action',
+          call(
+            liveTurns['core.chat.inputDelivery.action'],
+            {
+              ...keyed('cq2a-row'),
+              rowId: 'row-1',
+              rowRevision: 1,
+              action: 'dismiss',
+            },
+            'cq2a-row',
+          ),
+        ],
+        [
+          'core.chat.question.respond',
+          call(liveTurns['core.chat.question.respond'], {
+            chatId: 'chat-1',
+            questionId: 'question-1',
+            dismissed: true,
+          }),
+        ],
+        [
+          'core.chat.turn.resume',
+          call(resume, { ...target, userMessageId: 'msg-1' }),
+        ],
+        [
+          'core.chat.session.destroy',
+          call(sessionOps.instructions['core.chat.session.destroy'], target),
+        ],
+        [
+          'core.chat.transientRetry.cancel',
+          call(
+            sessionOps.instructions['core.chat.transientRetry.cancel'],
+            target,
+          ),
+        ],
+        [
+          'core.chat.resetToPoint',
+          call(resetOwner, { ...target, userMessageId: 'msg-1' }),
+        ],
+        [
+          'core.chat.queue.entry.cancel',
+          call(
+            queueOps['core.chat.queue.entry.cancel'],
+            { ...keyed('cq2a-cancel'), entryId: 'admission:msg-1' },
+            'cq2a-cancel',
+          ),
+        ],
+        [
+          'core.chat.queue.entry.update',
+          call(
+            queueOps['core.chat.queue.entry.update'],
+            {
+              ...keyed('cq2a-move'),
+              entryId: 'admission:msg-1',
+              mutation: { kind: 'move', beforeEntryId: 'admission:msg-2' },
+            },
+            'cq2a-move',
+          ),
+        ],
+        [
+          'core.chat.message.send',
+          call(
+            send['core.chat.message.send'],
+            { ...keyed('cq2a-send'), messageId: 'msg-3', text: 'Hi' },
+            'cq2a-send',
+          ),
+        ],
+      ],
+      reads: [
+        [
+          'core.chat.sessions.active.list',
+          call(sessionOps.queries['core.chat.sessions.active.list'], { scope }),
+        ],
+        [
+          'core.chat.session.contextUsage.get',
+          call(
+            sessionOps.queries['core.chat.session.contextUsage.get'],
+            target,
+          ),
+        ],
+        [
+          'core.chat.transientRetry.snapshot.get',
+          call(sessionOps.queries['core.chat.transientRetry.snapshot.get'], {}),
+        ],
+        ['core.chat.queue.snapshot.get', call(snapshot, { scope })],
+      ],
+    };
+  }
+
+  it('refuses every routed chat write from a caller it cannot vouch for before any daemon call', async () => {
+    const routes = await harness();
+    for (const caller of [remote, portal, cli, foreign, otherRenderer])
+      for (const [operation, invoke] of routes.writes)
+        await expect(invoke(caller)).rejects.toMatchObject({
+          payload: {
+            kind: 'capability_unavailable',
+            details: {
+              reason:
+                caller === remote
+                  ? 'remote_authorization_unbound'
+                  : 'caller_unbound',
+              operation,
+            },
+          },
+        });
+    // Ruling 17:46 Q2: a remote device's reads are refused too.
+    for (const caller of [remote, cli, foreign])
+      for (const [operation, invoke] of routes.reads)
+        await expect(invoke(caller)).rejects.toMatchObject({
+          payload: {
+            kind: 'capability_unavailable',
+            details: {
+              reason:
+                caller === remote
+                  ? 'remote_authorization_unbound'
+                  : 'caller_unbound',
+              operation,
+            },
+          },
+        });
+    expect(routes.opened).toEqual([]);
+    expect(routes.instruction).not.toHaveBeenCalled();
+    expect(routes.query).not.toHaveBeenCalled();
+    expect(routes.daemonWrites).not.toHaveBeenCalled();
+    expect(routes.inProcess).not.toHaveBeenCalled();
+
+    // Under in_process every route stays in process, whoever calls.
+    const live = await import('../daemon-chat-live-turns-route');
+    const inProcess = jest.fn(() => Promise.resolve('in-process'));
+    const local = live.routeChatLiveTurnInstructions(
+      { 'core.chat.queue.entry.force': inProcess } as never,
+      passThrough,
+      { route: () => 'in_process', platform: () => 'win32' },
+    );
+    await expect(
+      local['core.chat.queue.entry.force']?.(
+        {
+          scope,
+          commandId: 'k',
+          chatId: 'chat-1',
+          entryId: 'admission:msg-1',
+          _meta: { idempotencyKey: 'k' },
+        },
+        context(remote, 'k'),
+      ),
+    ).resolves.toBe('in-process');
+  });
+
+  it("serves this computer's windows and main features, on write sessions for writes and the read-only session for every read", async () => {
+    for (const caller of [window, desktopMain]) {
+      const routes = await harness();
+      for (const [, invoke] of routes.writes) await invoke(caller);
+      const writeSessions = new Set(routes.opened.map(([id]) => id));
+      const called = routes.instruction.mock.calls as unknown as [string][];
+      expect(called.map(([name]) => name)).toEqual([
+        'core.chat.queue.entry.force',
+        'core.chat.inputDelivery.action',
+        'core.chat.question.respond',
+        'core.chat.turn.resume',
+        'core.chat.session.destroy',
+        'core.chat.transientRetry.cancel',
+        'core.chat.resetToPoint',
+      ]);
+      expect(routes.daemonWrites).toHaveBeenCalledTimes(3);
+      expect(routes.inProcess).not.toHaveBeenCalled();
+      // A read never opens a session holding core.chat.write, this
+      // computer's own queue snapshot included.
+      routes.opened.length = 0;
+      for (const [, invoke] of routes.reads) {
+        await invoke(caller);
+        expect(routes.opened.at(-1)).toEqual([
+          'electron-main:chat-reads',
+          ['core.chat.read'],
+        ]);
+        expect(writeSessions.has(routes.opened.at(-1)?.[0] ?? '')).toBe(false);
+      }
+    }
+  });
+
+  it('reads for Portal on a read-only session, so it gets no host paths', async () => {
+    const routes = await harness();
+    for (const [, invoke] of routes.reads) await invoke(portal);
+    expect(routes.query).toHaveBeenCalledTimes(4);
+    expect(routes.opened.length).toBeGreaterThan(0);
+    for (const [, grants] of routes.opened)
+      expect(grants).toEqual(['core.chat.read']);
+    expect(routes.opened.map(([id]) => id)).toContain(
+      'electron-main:chat-reads',
+    );
+  });
+
+  it('opens only the client id and grants pairs develop already opens (CAN-10106 socket delta 0)', async () => {
+    // Daemon connections are keyed by client id and grants: a new pair is a
+    // new socket. Reads share the chat read route's electron-main:chat-reads
+    // session; writes keep each route's own session and grants.
+    const existing = new Set([
+      JSON.stringify(['electron-main:chat-reads', ['core.chat.read']]),
+      JSON.stringify([
+        'electron-main:chat-live-turns',
+        ['core.chat.read', 'core.chat.write'],
+      ]),
+      JSON.stringify([
+        'electron-main:chat-sessions',
+        ['core.chat.read', 'core.chat.write'],
+      ]),
+    ]);
+    const seen = new Set<string>();
+    for (const caller of [window, desktopMain]) {
+      const routes = await harness();
+      for (const [, invoke] of routes.writes) await invoke(caller);
+      for (const [, invoke] of routes.reads) await invoke(caller);
+      for (const pair of routes.opened) seen.add(JSON.stringify(pair));
+    }
+    const routes = await harness();
+    for (const [, invoke] of routes.reads) await invoke(portal);
+    for (const pair of routes.opened) seen.add(JSON.stringify(pair));
+    // Every route opens a pair develop has, and each of develop's is used.
+    expect([...seen].sort()).toEqual([...existing].sort());
+  });
+
+  it("reads the channel queue snapshot and a question's lookup on the read-only pair (CAN-10106 socket delta 0)", async () => {
+    const live = await import('../daemon-chat-live-turns-route');
+    const opened: [string, readonly string[]][] = [];
+    const query = jest.fn(() =>
+      Promise.resolve({ snapshots: [], pendingQuestions: [] }),
+    );
+    const options = {
+      ...routed,
+      openSession: (clientInstanceId: string, grants: readonly string[]) => {
+        opened.push([clientInstanceId, grants]);
+        return Promise.resolve({ instruction: jest.fn(), query } as never);
+      },
+    } as never;
+    const chat = { projectId: 'project-1', worktreeId: 'worktree-1' };
+    // chat:queue-get-snapshot and the main queue push read here.
+    await expect(
+      live.readDaemonChatQueueSnapshot(chat, options),
+    ).resolves.toEqual([]);
+    await expect(
+      live.respondDaemonChatQuestion(
+        { requestId: 'question-1', chats: [chat] },
+        options,
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'not_found' } });
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(opened).toEqual([
+      ['electron-main:chat-reads', ['core.chat.read']],
+      ['electron-main:chat-reads', ['core.chat.read']],
+    ]);
+  });
+
+  it('admits the local agent callers by exact shape and refuses every near miss, remote or unknown agent caller (Ruling 18:49)', async () => {
+    const agent = (clientInstanceId: string): typeof window => ({
+      ...window,
+      clientInstanceId,
+      interfaceKind: 'mcp' as never,
+      grants: ['core.chat.write' as const],
+    });
+    for (const id of [
+      'agent-chat-steer',
+      'agent-chat-send',
+      'agent-chat-creation',
+    ]) {
+      const routes = await harness();
+      for (const [, invoke] of routes.writes) await invoke(agent(id));
+      expect(routes.instruction).toHaveBeenCalledTimes(7);
+      expect(routes.daemonWrites).toHaveBeenCalledTimes(3);
+    }
+    const refused = (
+      reason: 'caller_unbound' | 'remote_authorization_unbound',
+    ): Record<string, unknown> => ({
+      payload: {
+        kind: 'capability_unavailable',
+        message: 'This caller cannot use the daemon chat host.',
+        details: { reason },
+      },
+    });
+    const routes = await harness();
+    for (const [caller, reason] of [
+      // Near misses: the right id on another interface, a lookalike id, another
+      // principal or authority.
+      [
+        { ...agent('agent-chat-steer'), interfaceKind: 'desktop' },
+        'caller_unbound',
+      ],
+      [agent('agent-chat-steer-2'), 'caller_unbound'],
+      [agent(' agent-chat-send'), 'caller_unbound'],
+      [
+        { ...agent('agent-chat-send'), principalId: 'agent-user' },
+        'caller_unbound',
+      ],
+      [
+        { ...agent('agent-chat-send'), authorityId: 'remote-authority' },
+        'caller_unbound',
+      ],
+      // A remote device with an admitted agent id stays refused (Q2).
+      [
+        { ...agent('agent-chat-send'), principalId: 'remote-device:phone' },
+        'remote_authorization_unbound',
+      ],
+      [
+        remoteBridgeCaller({ controllerDeviceId: 'phone', bridgeId: 4 }, [
+          'core.chat.write',
+        ]),
+        'remote_authorization_unbound',
+      ],
+      // An unknown agent caller.
+      [agent('agent-action:chat-1'), 'caller_unbound'],
+      [agent('desktop-main:agent'), 'caller_unbound'],
+    ] as const)
+      for (const [, invoke] of routes.writes)
+        await expect(invoke(caller)).rejects.toMatchObject(refused(reason));
+    expect(routes.instruction).not.toHaveBeenCalled();
+    expect(routes.daemonWrites).not.toHaveBeenCalled();
+    expect(routes.opened).toEqual([]);
+  });
+
+  it('admits agent-chat-creation by its own exact shape, and refuses its near misses (Ruling 19:17)', async () => {
+    const creation = {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'agent-chat-creation',
+      authorityId: 'local-desktop',
+      interfaceKind: 'mcp' as const,
+      grants: ['core.chat.write' as const],
+    };
+    // Admitted: main's agent chat creation, exactly as it mints its caller.
+    const admitted = await harness();
+    for (const [, invoke] of admitted.writes) await invoke(creation);
+    expect(admitted.instruction).toHaveBeenCalledTimes(7);
+    expect(admitted.daemonWrites).toHaveBeenCalledTimes(3);
+    // Near misses: a lookalike id, and the right id on the desktop interface.
+    const refused = await harness();
+    for (const caller of [
+      { ...creation, clientInstanceId: 'agent-chat-creation-2' },
+      { ...creation, interfaceKind: 'desktop' as const },
+    ])
+      for (const [, invoke] of refused.writes)
+        await expect(invoke(caller)).rejects.toMatchObject({
+          payload: {
+            kind: 'capability_unavailable',
+            message: 'This caller cannot use the daemon chat host.',
+            details: { reason: 'caller_unbound' },
+          },
+        });
+    expect(refused.instruction).not.toHaveBeenCalled();
+    expect(refused.daemonWrites).not.toHaveBeenCalled();
+  });
+
+  it("enforces a reader's projection on the routed queue snapshot through the real transport, even from a daemon that over-shares host paths", async () => {
+    const { CORE_QUERY_DEFINITIONS } =
+      await import('@canopy/protocol/canopy-core');
+    const live = await import('../daemon-chat-live-turns-route');
+    const row = {
+      id: 'q-1',
+      text: 'Next',
+      enqueuedAtMs: 1,
+      attachmentPaths: ['/host/only/a.png'],
+      fileReferences: [
+        { displayPath: 'src/a.ts', absolutePath: '/host/only/src/a.ts' },
+      ],
+      attachmentPromptContexts: [{ path: '/host/only/ctx.md' }],
+    };
+    // A daemon that answers every session with host paths, whatever its grant.
+    const runtime = createRuntimeProfileGraph({
+      profile: 'core',
+      identity: {
+        runtimeId: 'cq2a-proj',
+        hostId: 'local',
+        authorityId: 'cq2a',
+      },
+      modules: [
+        defineRuntimeModule({
+          name: 'core.chat.cq2a-projection-test',
+          plane: 'core',
+          definitions: {
+            queries: {
+              'core.chat.queue.snapshot.get':
+                CORE_QUERY_DEFINITIONS['core.chat.queue.snapshot.get'],
+            },
+            instructions: {},
+            streams: {},
+          },
+          handlers: {
+            queries: {
+              'core.chat.queue.snapshot.get': () =>
+                Promise.resolve({
+                  snapshots: [
+                    {
+                      projectId: 'project-1',
+                      worktreeId: 'worktree-1',
+                      chatId: 'chat-1',
+                      queue: [row],
+                    },
+                  ],
+                }),
+            },
+            instructions: {},
+            streams: {},
+          },
+        }),
+      ],
+      principalFor: () => 'interface',
+      phaseDeadlineMs: 5_000,
+    });
+    await runtime.start();
+    const auth = { secret: 'cq2a-projection', dataRootHash: '0'.repeat(64) };
+    const served: { close(): Promise<void> }[] = [];
+    const opened: [string, readonly string[]][] = [];
+    const openSession = async (
+      clientInstanceId: string,
+      grants: readonly string[],
+    ): Promise<never> => {
+      opened.push([clientInstanceId, grants]);
+      const [clientWire, serverWire] = duplexPair();
+      const closed = new AbortController();
+      serverWire.once('close', () => closed.abort());
+      const chunks = serverWire[Symbol.asyncIterator]();
+      served.push(
+        serveCanopyControlStream({
+          stream: {
+            signal: closed.signal,
+            read: async (): Promise<Uint8Array | null> => {
+              const next = await chunks.next();
+              if (next.done) return null;
+              const value: unknown = next.value;
+              if (!(value instanceof Uint8Array)) throw new Error('bytes');
+              return value;
+            },
+            write: (bytes) =>
+              new Promise<void>((resolve, reject) =>
+                serverWire.write(bytes, (error) =>
+                  error ? reject(error) : resolve(),
+                ),
+              ),
+            close: (): Promise<void> => {
+              serverWire.destroy();
+              return Promise.resolve();
+            },
+          },
+          auth,
+          dispatcher: runtime.dispatcher,
+          operations: runtime.operations,
+          caller: {
+            principalId: 'local-desktop-user',
+            clientInstanceId,
+            authorityId: 'cq2a',
+            interfaceKind: 'desktop',
+            // The daemon assigns main's proven peer its grants per
+            // connection; the descriptor's grants never reach it.
+            grants: ['core.chat.read', 'core.chat.write'] as never,
+          },
+          obligations: { hold: () => (): void => undefined },
+          buildVersion: 'test',
+        }),
+      );
+      return (await createCanopyClient({
+        connection: await createCanopyFramedConnection(clientWire, {
+          role: 'client',
+          auth,
+        }),
+        clientName: 'cq2a-projection',
+        clientVersion: '1',
+        definitions: {
+          queries: {
+            'core.chat.queue.snapshot.get':
+              CORE_QUERY_DEFINITIONS['core.chat.queue.snapshot.get'],
+          },
+          instructions: {},
+          streams: {},
+        },
+      })) as never;
+    };
+    try {
+      const snapshot = live.routeChatQueueSnapshotQuery({
+        ...routed,
+        openSession,
+      });
+      const read = async (
+        caller: unknown,
+      ): Promise<{ snapshots: { queue: Record<string, unknown>[] }[] }> => {
+        const result: unknown = await snapshot({ scope }, context(caller));
+        return result as { snapshots: { queue: Record<string, unknown>[] }[] };
+      };
+      // Portal and a read-only window get the non-writer projection.
+      for (const caller of [
+        portal,
+        { ...window, grants: ['core.chat.read' as const] },
+      ]) {
+        const { snapshots } = await read(caller);
+        expect(snapshots[0]?.queue).toEqual([
+          { id: 'q-1', text: 'Next', enqueuedAtMs: 1, hasAttachments: true },
+        ]);
+      }
+      // This computer's writer keeps the host rows, as in process.
+      const { snapshots } = await read(window);
+      expect(snapshots[0]?.queue).toEqual([row]);
+      // Every read, the writer's included, rides the read-only pair.
+      expect(opened).toEqual(
+        Array.from({ length: 3 }, () => [
+          'electron-main:chat-reads',
+          ['core.chat.read'],
+        ]),
+      );
+    } finally {
+      await Promise.all(served.map((session) => session.close()));
+      await runtime.shutdown('test');
+    }
+  });
+
+  it("forwards a recovered row's admission:<id> as the daemon queue's admission-<id>", async () => {
+    const routes = await harness();
+    for (const [, invoke] of routes.writes) await invoke(window);
+    const force = (
+      routes.instruction.mock.calls as unknown as [string, unknown][]
+    ).find(([name]) => name === 'core.chat.queue.entry.force');
+    expect(force?.[1]).toMatchObject({ entryId: 'admission-msg-1' });
+    const forwarded = routes.daemonWrites.mock.calls as unknown as [unknown][];
+    expect(forwarded[0]?.[0]).toMatchObject({
+      entryId: 'admission-msg-1',
+    });
+    expect(forwarded[1]?.[0]).toMatchObject({
+      entryId: 'admission-msg-1',
+      mutation: { kind: 'move', beforeEntryId: 'admission-msg-2' },
+    });
+  });
+});
+
+describe('main chat queue callers under the daemon route (CAN-9199 CQ-2c-0)', () => {
+  const wire = { workspaceId: 'project-1', worktreeId: 'worktree-1' };
+  const turnReader = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'desktop-main:agent-actions',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop' as const,
+    grants: ['core.chat.read' as const],
+  };
+  const routed = {
+    route: (): 'daemon' => 'daemon',
+    platform: (): 'win32' => 'win32',
+  };
+  const context = (caller: unknown): never =>
+    ({
+      caller,
+      metadata: {},
+      signal: new AbortController().signal,
+    }) as never;
+
+  /** The desktop owner of the snapshot read over an injected daemon session. */
+  async function snapshotRoute(answer: () => Promise<unknown>): Promise<{
+    opened: [string, readonly string[]][];
+    query: jest.Mock;
+    handler: (params: unknown, caller: unknown) => Promise<unknown>;
+  }> {
+    const live = await import('../daemon-chat-live-turns-route');
+    const opened: [string, readonly string[]][] = [];
+    const query = jest.fn(answer);
+    const handler = live.routeChatQueueSnapshotQuery({
+      ...routed,
+      openSession: (clientInstanceId: string, grants: readonly string[]) => {
+        opened.push([clientInstanceId, grants]);
+        return Promise.resolve({ query, instruction: jest.fn() } as never);
+      },
+    });
+    return {
+      opened,
+      query,
+      handler: async (params, caller): Promise<unknown> =>
+        await handler(params as never, context(caller)),
+    };
+  }
+
+  it("reads an agent action's turn from core-daemon as desktop-main:agent-actions and never builds main's queue", async () => {
+    await jest.isolateModulesAsync(async () => {
+      jest.doMock(
+        '@canopy/desktop-shared/node/agent-host-route/selector',
+        () => ({
+          selectAgentHostRoute: (): string => 'daemon',
+        }),
+      );
+      const terminalTurn = jest.fn((): string | undefined => undefined);
+      jest.doMock('../../integration/claude-terminal-session-service', () => ({
+        getClaudeTerminalSessionService: (): {
+          runningTurnUserMessageId: typeof terminalTurn;
+        } => ({
+          runningTurnUserMessageId: terminalTurn,
+        }),
+      }));
+      const queueService = await import('../../services/chat-queue-service');
+      const mainQueue = jest.spyOn(queueService, 'getChatQueueService');
+      const { resolveDesktopTurnKey } =
+        await import('../../agent-actions/desktop-environment-port');
+      let answer: () => Promise<unknown> = () =>
+        Promise.resolve({
+          snapshots: [],
+          runningTurns: [
+            { chatId: 'chat-2', userMessageId: 'other-turn' },
+            { chatId: 'chat-1', userMessageId: 'msg-running' },
+          ],
+        });
+      const route = await snapshotRoute(() => answer());
+      const runtime = {
+        query: jest.fn(
+          (name: string, params: unknown, options: { caller: unknown }) => {
+            expect(name).toBe('core.chat.queue.snapshot.get');
+            return route.handler(params, options.caller);
+          },
+        ),
+        instruction: jest.fn(),
+      };
+      const call = (chatId: string): never =>
+        ({ scope: { ...wire, chatId } }) as never;
+
+      await expect(
+        resolveDesktopTurnKey(call('chat-1'), () => runtime as never),
+      ).resolves.toBe('chat-1:msg-running');
+      expect(runtime.query).toHaveBeenCalledWith(
+        'core.chat.queue.snapshot.get',
+        { scope: wire, runningTurnsOnly: true },
+        { caller: turnReader },
+      );
+      expect(route.query).toHaveBeenCalledWith(
+        'core.chat.queue.snapshot.get',
+        { scope: wire, runningTurnsOnly: true },
+        expect.anything(),
+      );
+      // A read-only session of the live-turn route's existing main caller
+      // (CQ-2a): the turn read never rides a write grant or a new caller.
+      expect(route.opened).toEqual([
+        ['electron-main:chat-reads', ['core.chat.read']],
+      ]);
+      expect(terminalTurn).not.toHaveBeenCalled();
+
+      // No queued turn for the chat: the managed terminal's turn, as in process.
+      terminalTurn.mockReturnValue('terminal-turn');
+      await expect(
+        resolveDesktopTurnKey(call('chat-3'), () => runtime as never),
+      ).resolves.toBe('chat-3:terminal-turn');
+
+      // An unreachable daemon reads as no queued turn; nothing falls back to
+      // main's queue, and limited writes fail closed without a turn.
+      terminalTurn.mockReturnValue(undefined);
+      answer = (): Promise<unknown> =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'unavailable',
+            message: 'down',
+            retry: { kind: 'same_request', delayMs: 1_000 },
+          }),
+        );
+      await expect(
+        resolveDesktopTurnKey(call('chat-1'), () => runtime as never),
+      ).resolves.toBeUndefined();
+      expect(mainQueue).not.toHaveBeenCalled();
+    });
+  });
+
+  it("in process, reads the turn from main's own queue and never the dispatcher", async () => {
+    await jest.isolateModulesAsync(async () => {
+      jest.doMock(
+        '@canopy/desktop-shared/node/agent-host-route/selector',
+        () => ({
+          selectAgentHostRoute: (): string => 'in_process',
+        }),
+      );
+      const queueService = await import('../../services/chat-queue-service');
+      jest.spyOn(queueService, 'getChatQueueService').mockReturnValue({
+        runningTurnUserMessageId: () => 'main-turn',
+      } as never);
+      const { resolveDesktopTurnKey } =
+        await import('../../agent-actions/desktop-environment-port');
+      const runtime = { query: jest.fn(), instruction: jest.fn() };
+      await expect(
+        resolveDesktopTurnKey(
+          { scope: { ...wire, chatId: 'chat-1' } } as never,
+          () => runtime as never,
+        ),
+      ).resolves.toBe('chat-1:main-turn');
+      expect(runtime.query).not.toHaveBeenCalled();
+    });
+  });
+
+  it('admits a read-only main feature to the queue snapshot by its exact id only (Ruling 19:57 Q5)', async () => {
+    // What a daemon that ignored runningTurnsOnly would answer a session
+    // holding core.chat.write: queued rows with host paths.
+    const fullAnswer = {
+      snapshots: [
+        {
+          projectId: 'project-1',
+          worktreeId: 'worktree-1',
+          chatId: 'chat-1',
+          queue: [
+            {
+              id: 'q-1',
+              text: 'queued',
+              enqueuedAtMs: 1,
+              attachmentPaths: ['/host/only/secret.png'],
+              attachmentPromptContexts: ['/host/only/context'],
+            },
+          ],
+        },
+      ],
+      runningTurns: [{ chatId: 'chat-1', userMessageId: 'msg-running' }],
+    };
+    const route = await snapshotRoute(() => Promise.resolve(fullAnswer));
+    // The turn reader asks for running turns only, whatever its caller sent,
+    // and main keeps nothing else of the answer.
+    const answered = await route.handler({ scope: wire }, turnReader);
+    expect(answered).toEqual({
+      snapshots: [],
+      runningTurns: [{ chatId: 'chat-1', userMessageId: 'msg-running' }],
+    });
+    expect(JSON.stringify(answered)).not.toContain('/host/only/');
+    expect(route.query).toHaveBeenCalledWith(
+      'core.chat.queue.snapshot.get',
+      { scope: wire, runningTurnsOnly: true },
+      expect.anything(),
+    );
+    expect(route.opened).toEqual([
+      ['electron-main:chat-reads', ['core.chat.read']],
+    ]);
+    route.query.mockImplementation(() => Promise.resolve({ snapshots: [] }));
+    route.opened.length = 0;
+    route.query.mockClear();
+
+    const nearMisses: [string, unknown][] = [
+      [
+        'another main feature',
+        { ...turnReader, clientInstanceId: 'desktop-main:advisor' },
+      ],
+      [
+        'a longer id',
+        { ...turnReader, clientInstanceId: 'desktop-main:agent-actions2' },
+      ],
+      [
+        'a suffixed id',
+        { ...turnReader, clientInstanceId: 'desktop-main:agent-actions:x' },
+      ],
+      [
+        'a shorter id',
+        { ...turnReader, clientInstanceId: 'desktop-main:agent-action' },
+      ],
+      ['an agent interface', { ...turnReader, interfaceKind: 'mcp' }],
+      ['another principal', { ...turnReader, principalId: 'someone-else' }],
+      ['another authority', { ...turnReader, authorityId: 'remote-authority' }],
+      [
+        'a remote device',
+        remoteBridgeCaller({ controllerDeviceId: 'phone', bridgeId: 9 }, [
+          'core.chat.read',
+        ]),
+      ],
+    ];
+    for (const [label, caller] of nearMisses) {
+      const refused = await route.handler({ scope: wire }, caller).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect([label, refused instanceof CanopyOperationError]).toEqual([
+        label,
+        true,
+      ]);
+      const { payload } = refused as CanopyOperationError;
+      expect([label, payload.kind, payload.details]).toMatchObject([
+        label,
+        'capability_unavailable',
+        { operation: 'core.chat.queue.snapshot.get' },
+      ]);
+    }
+    expect(route.opened).toEqual([]);
+    expect(route.query).not.toHaveBeenCalled();
+
+    // This computer's windows read as before, with no turns-only narrowing.
+    await expect(
+      route.handler(
+        { scope: wire },
+        {
+          ...turnReader,
+          clientInstanceId: 'electron-web-contents:3',
+          grants: ['core.chat.read', 'core.chat.write'],
+        },
+      ),
+    ).resolves.toEqual({ snapshots: [] });
+    expect(route.query).toHaveBeenLastCalledWith(
+      'core.chat.queue.snapshot.get',
+      { scope: wire },
+      expect.anything(),
+    );
+  });
+
+  /**
+   * CAN-9910 row 35: an agent's schedule change is refused while its chat
+   * runs an automation run's turn. Under the daemon route main never builds
+   * its queue, so the check reads that fact from core-daemon.
+   */
+  async function automationTurnPolicy(options: {
+    terminalAutomation?: () => boolean;
+    registryComplete?: boolean;
+  }): Promise<{
+    policy: typeof SchedulePolicy;
+    mainQueue: jest.SpyInstance;
+    terminalAutomation: jest.Mock;
+  }> {
+    jest.doMock(
+      '@canopy/desktop-shared/node/agent-host-route/selector',
+      () => ({
+        selectAgentHostRoute: (): string => 'daemon',
+      }),
+    );
+    jest.doMock('../../bots/gate', () => ({
+      ...jest.requireActual<object>('../../bots/gate'),
+      isBotsExperimentEnabled: (): boolean => true,
+    }));
+    jest.doMock('../../lib/workspace-registry', () => ({
+      ...jest.requireActual<object>('../../lib/workspace-registry'),
+      getWorkspaceType: (projectId: string): string | null =>
+        projectId === 'project-1' ? 'single-repo' : null,
+      hasCompleteWorkspaceRegistryIndex: (): boolean =>
+        options.registryComplete ?? true,
+    }));
+    const terminalAutomation = jest.fn(
+      options.terminalAutomation ?? ((): boolean => false),
+    );
+    jest.doMock('../../integration/claude-terminal-session-service', () => ({
+      getClaudeTerminalSessionService: (): {
+        runningAutomationTurn: typeof terminalAutomation;
+      } => ({ runningAutomationTurn: terminalAutomation }),
+    }));
+    const queueService = await import('../../services/chat-queue-service');
+    const mainQueue = jest.spyOn(queueService, 'getChatQueueService');
+    const policy = await import('../../automations/schedule-mutation-policy');
+    return { policy, mainQueue, terminalAutomation };
+  }
+
+  it("answers whether the caller's chat runs an automation run's turn from core-daemon as desktop-main:agent-actions, never main's queue (CAN-9910 row 35)", async () => {
+    await jest.isolateModulesAsync(async () => {
+      const { policy, mainQueue, terminalAutomation } =
+        await automationTurnPolicy({});
+      let answer: () => Promise<unknown> = () =>
+        Promise.resolve({
+          snapshots: [],
+          runningTurns: [
+            { chatId: 'chat-2', userMessageId: 'other-turn', automation: true },
+            {
+              chatId: 'chat-1',
+              userMessageId: 'msg-running',
+              automation: true,
+            },
+            { chatId: 'chat-4', userMessageId: 'person-turn' },
+          ],
+        });
+      const route = await snapshotRoute(() => answer());
+      const runtime = {
+        query: jest.fn(
+          (name: string, params: unknown, options: { caller: unknown }) => {
+            expect(name).toBe('core.chat.queue.snapshot.get');
+            return route.handler(params, options.caller);
+          },
+        ),
+        instruction: jest.fn(),
+      };
+      const caller = (
+        chatId: string,
+      ): { projectId: string; worktreeId: string; chatId: string } => ({
+        projectId: 'project-1',
+        worktreeId: 'worktree-1',
+        chatId,
+      });
+
+      // The chat runs an automation run's turn: refused end to end, through
+      // the desktop route's reshaper, which keeps the field.
+      await expect(
+        policy.isRunningAutomationTurn(
+          caller('chat-1'),
+          () => runtime as never,
+        ),
+      ).resolves.toBe(true);
+      await expect(
+        policy.refusesAutomationTurnScheduleMutation(
+          caller('chat-1'),
+          () => runtime as never,
+        ),
+      ).resolves.toBe(true);
+      expect(runtime.query).toHaveBeenCalledWith(
+        'core.chat.queue.snapshot.get',
+        { scope: wire, runningTurnsOnly: true },
+        { caller: turnReader },
+      );
+      // Each read rides the live-turn route's read-only main session: no
+      // write grant and no new caller.
+      expect(route.opened.length).toBeGreaterThan(0);
+      for (const opened of route.opened)
+        expect(opened).toEqual([
+          'electron-main:chat-reads',
+          ['core.chat.read'],
+        ]);
+      // A person's turn, or no queue turn at all: the managed terminal's
+      // answer, as in process.
+      await expect(
+        policy.isRunningAutomationTurn(
+          caller('chat-4'),
+          () => runtime as never,
+        ),
+      ).resolves.toBe(false);
+      await expect(
+        policy.isRunningAutomationTurn(
+          caller('chat-3'),
+          () => runtime as never,
+        ),
+      ).resolves.toBe(false);
+      terminalAutomation.mockReturnValue(true);
+      await expect(
+        policy.isRunningAutomationTurn(
+          caller('chat-3'),
+          () => runtime as never,
+        ),
+      ).resolves.toBe(true);
+      terminalAutomation.mockReturnValue(false);
+
+      // A failed read rejects typed: never a silent "not an automation".
+      answer = (): Promise<unknown> =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'unavailable',
+            message: 'down',
+            retry: { kind: 'same_request', delayMs: 1_000 },
+          }),
+        );
+      await expect(
+        policy.isRunningAutomationTurn(
+          caller('chat-1'),
+          () => runtime as never,
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      await expect(
+        policy.refusesAutomationTurnScheduleMutation(
+          caller('chat-1'),
+          () => runtime as never,
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      expect(mainQueue).not.toHaveBeenCalled();
+    });
+  });
+
+  it('answers a chat scope core-daemon does not serve without a call, as no queue turn can run there under the daemon route, and still asks the managed terminal (CAN-9910 row 35, OQ5)', async () => {
+    await jest.isolateModulesAsync(async () => {
+      const { policy, terminalAutomation } = await automationTurnPolicy({});
+      // Main never builds its queue under the daemon route, for any scope.
+      const queueService = await import('../../services/chat-queue-service');
+      expect(queueService.isMainChatQueueAdmitted()).toBe(false);
+      expect(() => queueService.getChatQueueService()).toThrow(
+        'Storage write to chat_storage_v2 by electron_main refused: daemon_owned',
+      );
+      const runtime = { query: jest.fn(), instruction: jest.fn() };
+      // Decided and refused by the daemon (its suite pins the refusal).
+      for (const projectId of [
+        PIPELINE_EDITOR_PROJECT_ID,
+        PLAN_EXPLORE_CHAT_PROJECT_ID,
+        CODE_REVIEW_CHAT_PROJECT_ID,
+      ]) {
+        const caller = { projectId, worktreeId: 'worktree-1', chatId: 'c' };
+        terminalAutomation.mockReturnValue(false);
+        await expect(
+          policy.isRunningAutomationTurn(caller, () => runtime as never),
+        ).resolves.toBe(false);
+        terminalAutomation.mockReturnValue(true);
+        await expect(
+          policy.isRunningAutomationTurn(caller, () => runtime as never),
+        ).resolves.toBe(true);
+      }
+      expect(runtime.query).not.toHaveBeenCalled();
+    });
+  });
+
+  it('asks core-daemon for a workspace main has not typed yet, and a refusal rejects typed rather than answering "not an automation" (CAN-9910 row 35, OQ5)', async () => {
+    await jest.isolateModulesAsync(async () => {
+      // Main's first complete sidebar read has not happened yet.
+      const { policy } = await automationTurnPolicy({
+        registryComplete: false,
+      });
+      const refusal = new CanopyOperationError({
+        kind: 'capability_unavailable',
+        message: 'unserved',
+        retry: { kind: 'never' },
+      });
+      const runtime = {
+        query: jest.fn(() => Promise.reject(refusal)),
+        instruction: jest.fn(),
+      };
+      await expect(
+        policy.isRunningAutomationTurn(
+          { projectId: 'not-typed-yet', worktreeId: 'worktree-1', chatId: 'c' },
+          () => runtime as never,
+        ),
+      ).rejects.toBe(refusal);
+      expect(runtime.query).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("in process, answers from main's own queue and never the dispatcher (CAN-9910 row 35)", async () => {
+    await jest.isolateModulesAsync(async () => {
+      jest.doMock(
+        '@canopy/desktop-shared/node/agent-host-route/selector',
+        () => ({
+          selectAgentHostRoute: (): string => 'in_process',
+        }),
+      );
+      jest.doMock('../../integration/claude-terminal-session-service', () => ({
+        getClaudeTerminalSessionService: (): {
+          runningAutomationTurn: () => boolean;
+        } => ({ runningAutomationTurn: (): boolean => false }),
+      }));
+      const queueService = await import('../../services/chat-queue-service');
+      const mainAutomation = jest.fn(() => true);
+      jest.spyOn(queueService, 'getChatQueueService').mockReturnValue({
+        runningAutomationTurn: mainAutomation,
+      } as never);
+      const policy = await import('../../automations/schedule-mutation-policy');
+      const runtime = { query: jest.fn(), instruction: jest.fn() };
+      const caller = { ...wire, projectId: 'project-1', chatId: 'chat-1' };
+      await expect(
+        policy.isRunningAutomationTurn(caller, () => runtime as never),
+      ).resolves.toBe(true);
+      expect(mainAutomation).toHaveBeenCalledWith(caller);
+      expect(runtime.query).not.toHaveBeenCalled();
+    });
+  });
+
+  it("keeps one automation-run predicate: main's is core-runtime's, which the daemon queue uses (CAN-9910 row 35)", async () => {
+    const main = await import('../../agent-messaging/automation-run-source');
+    // Red until core-runtime exports the predicate.
+    const core =
+      (await import('@canopy/core-runtime/node/chat/queue/chat-queue-service')) as unknown as {
+        isAutomationRunInput: (request: unknown) => boolean;
+      };
+    expect(main.isAutomationRunInput).toBe(core.isAutomationRunInput);
+    expect(
+      core.isAutomationRunInput({
+        userMessageId: 'm-1',
+        agentSenderProvenance: {
+          acceptedInputId: 'm-1',
+          sender: { kind: 'pipeline', automationId: 'a-1' },
+        },
+      }),
+    ).toBe(true);
+    expect(
+      core.isAutomationRunInput({
+        userMessageId: 'm-1',
+        nativeAutomationRunInputId: 'm-1',
+      }),
+    ).toBe(true);
+    expect(core.isAutomationRunInput({ userMessageId: 'm-1' })).toBe(false);
+  });
+});
+
+describe('the standalone chat summary reads its queue from core-daemon (CAN-9199 CQ-2c-S)', () => {
+  const coworkId = 'cowork-1';
+  const entryId = 'entry-1';
+  const wire = { workspaceId: coworkId, worktreeId: entryId };
+  const hostPath = '/host/only/secret.png';
+  const queued = {
+    projectId: coworkId,
+    worktreeId: entryId,
+    chatId: 'chat-queued',
+    queue: [
+      {
+        id: 'q-1',
+        text: 'Next',
+        origin: 'user',
+        enqueuedAtMs: 1,
+        attachmentPaths: [hostPath],
+      },
+    ],
+    waitingDelegationIds: ['delegation-1'],
+  };
+  const chat = (id: string): Record<string, unknown> => ({
+    id,
+    title: id,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    lastMessageAt: '2026-12-02T00:00:00.000Z',
+    model: 'claude-opus-4-1',
+  });
+
+  /** The client side's modules, loaded in the service's own isolation. */
+  interface ClientModules {
+    createCanopyClient: typeof createCanopyClient;
+    createCanopyFramedConnection: typeof createCanopyFramedConnection;
+  }
+
+  /**
+   * A daemon over the real transport whose queue answers the cowork Work
+   * Entry: a full read names the queued row (with a host path only a
+   * writer may see), a turns-only read names the running chat. `answer`
+   * replaces both answers.
+   */
+  async function daemon(
+    answer?: (params: {
+      runningTurnsOnly?: true;
+    }) =>
+      | CoreChatQueueSnapshotGetResult
+      | Promise<CoreChatQueueSnapshotGetResult>,
+  ): Promise<{
+    reads: { params: unknown; grants: readonly string[] }[];
+    opened: [string, readonly string[]][];
+    connections: { get: jest.Mock };
+    useClient: (modules: ClientModules) => void;
+    close: () => Promise<void>;
+  }> {
+    const { CORE_QUERY_DEFINITIONS } =
+      await import('@canopy/protocol/canopy-core');
+    const reads: { params: unknown; grants: readonly string[] }[] = [];
+    const runtime = createRuntimeProfileGraph({
+      profile: 'core',
+      identity: { runtimeId: 'cq2cs', hostId: 'local', authorityId: 'cq2cs' },
+      modules: [
+        defineRuntimeModule({
+          name: 'core.chat.cq2cs-queue-test',
+          plane: 'core',
+          definitions: {
+            queries: {
+              'core.chat.queue.snapshot.get':
+                CORE_QUERY_DEFINITIONS['core.chat.queue.snapshot.get'],
+            },
+            instructions: {},
+            streams: {},
+          },
+          handlers: {
+            queries: {
+              'core.chat.queue.snapshot.get': (
+                params: { runningTurnsOnly?: true },
+                context: CanopyHandlerContext,
+              ) => {
+                reads.push({ params, grants: context.caller.grants });
+                if (answer) return Promise.resolve(answer(params));
+                if (params.runningTurnsOnly)
+                  return Promise.resolve({
+                    snapshots: [],
+                    runningTurns: [
+                      { chatId: 'chat-running', userMessageId: 'msg-1' },
+                    ],
+                  });
+                const writer =
+                  context.caller.grants.includes('core.chat.write');
+                return Promise.resolve({
+                  snapshots: [
+                    {
+                      ...queued,
+                      queue: queued.queue.map(({ attachmentPaths, ...row }) =>
+                        writer
+                          ? { ...row, attachmentPaths }
+                          : { ...row, hasAttachments: true as const },
+                      ),
+                    },
+                  ],
+                });
+              },
+            },
+            instructions: {},
+            streams: {},
+          },
+        }),
+      ],
+      principalFor: () => 'interface',
+      phaseDeadlineMs: 5_000,
+    });
+    await runtime.start();
+    const auth = { secret: 'cq2cs', dataRootHash: '0'.repeat(64) };
+    const served: { close(): Promise<void> }[] = [];
+    const opened: [string, readonly string[]][] = [];
+    // One @canopy/core-client instance on both sides of the route: the one
+    // the isolated service under test loads (a daemon refusal is then the
+    // CanopyClientError class the route converts).
+    let modules: ClientModules | undefined;
+    const connections = {
+      get: jest.fn(
+        async (caller: {
+          clientInstanceId: string;
+          grants: readonly string[];
+        }) => {
+          opened.push([caller.clientInstanceId, caller.grants]);
+          const [clientWire, serverWire] = duplexPair();
+          const closed = new AbortController();
+          serverWire.once('close', () => closed.abort());
+          const chunks = serverWire[Symbol.asyncIterator]();
+          served.push(
+            serveCanopyControlStream({
+              stream: {
+                signal: closed.signal,
+                read: async (): Promise<Uint8Array | null> => {
+                  const next = await chunks.next();
+                  if (next.done) return null;
+                  const value: unknown = next.value;
+                  if (!(value instanceof Uint8Array)) throw new Error('bytes');
+                  return value;
+                },
+                write: (bytes) =>
+                  new Promise<void>((resolve, reject) =>
+                    serverWire.write(bytes, (error) =>
+                      error ? reject(error) : resolve(),
+                    ),
+                  ),
+                close: (): Promise<void> => {
+                  serverWire.destroy();
+                  return Promise.resolve();
+                },
+              },
+              auth,
+              dispatcher: runtime.dispatcher,
+              operations: runtime.operations,
+              caller: {
+                principalId: 'local-desktop-user',
+                clientInstanceId: caller.clientInstanceId,
+                authorityId: 'cq2cs',
+                interfaceKind: 'desktop',
+                // The daemon grants the launching desktop's proven peer
+                // core.chat.write whatever it asked for (daemon.ts S20), so
+                // the full read may carry host paths to main.
+                grants: ['core.chat.read', 'core.chat.write'] as never,
+              },
+              obligations: { hold: () => (): void => undefined },
+              buildVersion: 'test',
+            }),
+          );
+          if (!modules) throw new Error('client modules not loaded');
+          const client = await modules.createCanopyClient({
+            connection: await modules.createCanopyFramedConnection(clientWire, {
+              role: 'client',
+              auth,
+            }),
+            clientName: 'cq2cs',
+            clientVersion: '1',
+            definitions: {
+              queries: {
+                'core.chat.queue.snapshot.get':
+                  CORE_QUERY_DEFINITIONS['core.chat.queue.snapshot.get'],
+              },
+              instructions: {},
+              streams: {},
+            },
+          });
+          return { client };
+        },
+      ),
+    };
+    return {
+      reads,
+      opened,
+      connections,
+      useClient: (loaded) => {
+        modules = loaded;
+      },
+      close: async (): Promise<void> => {
+        await Promise.all(served.map((session) => session.close()));
+        await runtime.shutdown('test');
+      },
+    };
+  }
+
+  /**
+   * The production sender, `listStandaloneChats` (desktopSessionSnapshot),
+   * over one cowork workspace with one Work Entry of three chats, the
+   * route and host platform forced; main's queue throws as CQ-1 makes it.
+   */
+  async function withStandaloneService(
+    route: 'daemon' | 'in_process',
+    platform: 'darwin' | 'linux' | 'win32',
+    host: {
+      connections: { get: jest.Mock };
+      useClient?: (modules: ClientModules) => void;
+      /** Main's daemon host context; a rejection is a session setup failure. */
+      filesContext?: () => Promise<{ authorityId: string }>;
+    },
+    run: (
+      service: typeof StandaloneChatService,
+      mainQueue: jest.Mock,
+      isolated: {
+        CanopyOperationError: typeof CanopyOperationError;
+      },
+    ) => Promise<void>,
+  ): Promise<void> {
+    await jest.isolateModulesAsync(async () => {
+      jest.doMock(
+        '@canopy/desktop-shared/node/agent-host-route/selector',
+        () => ({ selectAgentHostRoute: (): string => route }),
+      );
+      jest.doMock('@canopy/core-platform', () => ({
+        ...jest.requireActual<object>('@canopy/core-platform'),
+        hostPlatformOperatingSystem: (): string => platform,
+      }));
+      jest.doMock('../electron-daemon-access', () => ({
+        ...jest.requireActual<object>('../electron-daemon-access'),
+        getElectronDaemonFilesContext:
+          host.filesContext ??
+          ((): Promise<{ authorityId: string }> =>
+            Promise.resolve({ authorityId: 'cq2cs' })),
+        getElectronDaemonConnections: (): typeof host.connections =>
+          host.connections,
+      }));
+      jest.doMock('../../lib/cowork-workspace-crud', () => ({
+        ...jest.requireActual<object>('../../lib/cowork-workspace-crud'),
+        listCoworkWorkspacesAsChatProjects: (): Promise<unknown[]> =>
+          Promise.resolve([{ id: coworkId, name: 'Cowork' }]),
+      }));
+      jest.doMock('../../lib/cowork-work-entries', () => ({
+        ...jest.requireActual<object>('../../lib/cowork-work-entries'),
+        listWorkEntryChatSummaries: (): Promise<unknown[]> =>
+          Promise.resolve([
+            {
+              entryId,
+              title: 'Entry',
+              createdAt: '2026-12-01T00:00:00.000Z',
+              order: 0,
+              chats: [
+                chat('chat-queued'),
+                chat('chat-running'),
+                chat('chat-idle'),
+              ],
+            },
+            // An entry with no chat reads nothing.
+            {
+              entryId: 'entry-empty',
+              title: 'Empty',
+              createdAt: '2026-12-01T00:00:00.000Z',
+              order: 1,
+              chats: [],
+            },
+          ]),
+      }));
+      // Whole: the real module's import graph is cyclic under isolation.
+      jest.doMock('../../automations/service', () => ({
+        scheduledMessageChatKey: jest.fn(),
+        getAutomationsService: (): {
+          getScheduledMessagesIndex: () => Promise<undefined>;
+        } => ({
+          getScheduledMessagesIndex: () => Promise.resolve(undefined),
+        }),
+      }));
+      jest.doMock('../../services/chat-state-service', () => ({
+        ...jest.requireActual<object>('../../services/chat-state-service'),
+        getChatStateService: (): { getTurnState: () => undefined } => ({
+          getTurnState: () => undefined,
+        }),
+      }));
+      jest.doMock('../../auth/provider-auth-state', () => ({
+        ...jest.requireActual<object>('../../auth/provider-auth-state'),
+        peekRemoteControlProviderAvailability: (): object => ({}),
+      }));
+      const mainQueue = jest.fn((): object => ({
+        isTurnActive: ({ chatId }: { chatId: string }): boolean =>
+          chatId === 'chat-running',
+        getWorktreeSnapshots: (): unknown[] => [queued],
+      }));
+      if (route === 'daemon')
+        mainQueue.mockImplementation((): never => {
+          throw new Error('daemon_owned: main chat queue built');
+        });
+      jest.doMock('../../services/chat-queue-service', () => ({
+        ...jest.requireActual<object>('../../services/chat-queue-service'),
+        getChatQueueService: mainQueue,
+      }));
+      host.useClient?.({
+        createCanopyClient: (await import('@canopy/core-client'))
+          .createCanopyClient,
+        createCanopyFramedConnection: (await import('@canopy/core-transport'))
+          .createCanopyFramedConnection,
+      });
+      await run(
+        await import('../../services/standalone-chat-service'),
+        mainQueue,
+        {
+          CanopyOperationError: (
+            await import('@canopy/core-runtime/runtime/errors')
+          ).CanopyOperationError,
+        },
+      );
+    });
+  }
+
+  const facts = (
+    summaries: Record<string, unknown>[],
+  ): Record<string, unknown>[] =>
+    summaries.map(
+      ({
+        chatId,
+        hasActiveChat,
+        modelHarnessLocked,
+        waitingDelegationIds,
+      }) => ({
+        chatId,
+        hasActiveChat,
+        modelHarnessLocked,
+        ...(waitingDelegationIds === undefined ? {} : { waitingDelegationIds }),
+      }),
+    );
+  const expected = [
+    {
+      chatId: 'chat-queued',
+      hasActiveChat: false,
+      modelHarnessLocked: true,
+      waitingDelegationIds: ['delegation-1'],
+    },
+    { chatId: 'chat-running', hasActiveChat: true, modelHarnessLocked: false },
+    { chatId: 'chat-idle', hasActiveChat: false, modelHarnessLocked: false },
+  ];
+  // Under the daemon route main runs no session, so the daemon's running
+  // chat also locks its model and harness, as a live main session does.
+  const expectedDaemon = expected.map((summary) =>
+    summary.chatId === 'chat-running'
+      ? { ...summary, modelHarnessLocked: true }
+      : summary,
+  );
+
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    "builds a cowork Work Entry's summary from core-daemon's queue on %s, on main's read-only live-turns session, and never builds main's queue",
+    async (platform) => {
+      const host = await daemon();
+      try {
+        await withStandaloneService(
+          'daemon',
+          platform,
+          host,
+          async (service, mainQueue) => {
+            const peerGrants = ['core.chat.read', 'core.chat.write'];
+            for (const strict of [false, true]) {
+              host.reads.length = 0;
+              host.opened.length = 0;
+              const summaries = (await service.listStandaloneChats({
+                strict,
+              })) as unknown as Record<string, unknown>[];
+              expect(facts(summaries)).toEqual(expectedDaemon);
+              expect(JSON.stringify(summaries)).not.toContain('/host/only/');
+              // Two reads per Work Entry with a chat, rows then turns, on
+              // the existing read-only pair (no new caller id, socket delta 0).
+              expect(host.reads).toEqual([
+                { params: { scope: wire }, grants: peerGrants },
+                {
+                  params: { scope: wire, runningTurnsOnly: true },
+                  grants: peerGrants,
+                },
+              ]);
+              for (const pair of host.opened)
+                expect(pair).toEqual([
+                  'electron-main:chat-reads',
+                  ['core.chat.read'],
+                ]);
+            }
+            // The daemon sent the host path to the proven peer; main keeps
+            // only the reader's projection of the row.
+            const read = await service.readStandaloneDaemonQueue({
+              projectId: coworkId,
+              worktreeId: entryId,
+            });
+            expect(JSON.stringify(read?.snapshots)).not.toContain(
+              '/host/only/',
+            );
+            expect(read?.snapshots[0]?.queue).toEqual([
+              {
+                id: 'q-1',
+                text: 'Next',
+                origin: 'user',
+                enqueuedAtMs: 1,
+                hasAttachments: true,
+              },
+            ]);
+            expect([...(read?.runningChatIds ?? [])]).toEqual(['chat-running']);
+            expect(mainQueue).not.toHaveBeenCalled();
+          },
+        );
+      } finally {
+        await host.close();
+      }
+    },
+  );
+
+  it('keeps a chat active and locked when its last queued row starts a turn while the rows are read (no sample misses it)', async () => {
+    // The daemon dispatches chat-queued's only row while the full read is
+    // still sampling storage: the row leaves the queue, then its turn runs.
+    let dispatched = false;
+    let rowsPending = false;
+    let turnsReadDuringRows = false;
+    const host = await daemon(async (params) => {
+      if (params.runningTurnsOnly) {
+        if (rowsPending) turnsReadDuringRows = true;
+        return {
+          snapshots: [],
+          runningTurns: [
+            ...(dispatched
+              ? [{ chatId: 'chat-queued', userMessageId: 'q-1' }]
+              : []),
+            { chatId: 'chat-running', userMessageId: 'msg-1' },
+          ],
+        };
+      }
+      rowsPending = true;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      dispatched = true;
+      rowsPending = false;
+      return { snapshots: [] };
+    });
+    try {
+      await withStandaloneService(
+        'daemon',
+        'win32',
+        host,
+        async (service, mainQueue) => {
+          const summaries = (await service.listStandaloneChats({
+            strict: true,
+          })) as unknown as Record<string, unknown>[];
+          expect(turnsReadDuringRows).toBe(false);
+          expect(facts(summaries)).toEqual([
+            {
+              chatId: 'chat-queued',
+              hasActiveChat: true,
+              modelHarnessLocked: true,
+            },
+            {
+              chatId: 'chat-running',
+              hasActiveChat: true,
+              modelHarnessLocked: true,
+            },
+            {
+              chatId: 'chat-idle',
+              hasActiveChat: false,
+              modelHarnessLocked: false,
+            },
+          ]);
+          expect(mainQueue).not.toHaveBeenCalled();
+        },
+      );
+    } finally {
+      await host.close();
+    }
+  });
+
+  it('fails the snapshot typed when core-daemon cannot read the queue, strict or not, and never publishes an empty queue', async () => {
+    const host = await daemon(() => {
+      throw new CanopyOperationError({
+        kind: 'unavailable',
+        code: 'core.chat.queue.snapshot.unavailable',
+        message: 'The daemon chat queue host is not ready.',
+        retry: { kind: 'same_request', delayMs: 1_000 },
+      });
+    });
+    try {
+      await withStandaloneService(
+        'daemon',
+        'win32',
+        host,
+        async (service, mainQueue, isolated) => {
+          for (const strict of [false, true]) {
+            const refused = await service.listStandaloneChats({ strict }).then(
+              () => null,
+              (error: unknown) => error,
+            );
+            // The class the isolated route throws, not this file's copy.
+            expect(refused).toBeInstanceOf(isolated.CanopyOperationError);
+            expect((refused as CanopyOperationError).payload).toMatchObject({
+              kind: 'unavailable',
+              code: 'core.chat.queue.snapshot.unavailable',
+            });
+          }
+          expect(mainQueue).not.toHaveBeenCalled();
+        },
+      );
+    } finally {
+      await host.close();
+    }
+  });
+
+  it.each([
+    [
+      'the data folder cannot be prepared',
+      Object.assign(new Error('EACCES: permission denied, mkdir /host/only'), {
+        code: 'EACCES',
+      }),
+      'files',
+    ],
+    [
+      "this Windows account's identity cannot be read",
+      Object.assign(
+        new Error('Local account SID unavailable for C:\\Users\\host-only'),
+        { name: 'LocalAuthorityIdentityError' },
+      ),
+      'files',
+    ],
+    [
+      'the connection service rejects untyped',
+      new Error('spawn /host/only/canopy-daemon ENOENT'),
+      'connect',
+    ],
+    // Every row names all three columns: a shorter row would make jest-each
+    // pass `done` as the third argument and wait for it.
+  ] as [string, Error, 'files' | 'connect'][])(
+    'fails the snapshot typed unavailable when the daemon session cannot be opened because %s, strict or not',
+    async (_label, failure, where) => {
+      const connections = {
+        get: jest.fn((): Promise<never> => Promise.reject(failure)),
+      };
+      await withStandaloneService(
+        'daemon',
+        'win32',
+        {
+          connections,
+          ...(where === 'connect'
+            ? {}
+            : { filesContext: (): Promise<never> => Promise.reject(failure) }),
+        },
+        async (service, mainQueue, isolated) => {
+          for (const strict of [false, true]) {
+            const refused = await service.listStandaloneChats({ strict }).then(
+              () => null,
+              (error: unknown) => error,
+            );
+            expect(refused).toBeInstanceOf(isolated.CanopyOperationError);
+            const { payload } = refused as CanopyOperationError;
+            expect(payload).toMatchObject({
+              kind: 'unavailable',
+              details: { reason: 'host_unavailable' },
+              // A host failure a new attempt would only repeat.
+              retry: { kind: 'never' },
+            });
+            // A safe message: no host path or account name.
+            expect(JSON.stringify(payload)).not.toMatch(/host-only|\/host\//);
+          }
+          expect(connections.get).toHaveBeenCalledTimes(
+            where === 'connect' ? 2 : 0,
+          );
+          expect(mainQueue).not.toHaveBeenCalled();
+        },
+      );
+    },
+  );
+
+  it('keeps a tagged reason a new attempt can clear, and retries it, when the daemon session is lost while opening', async () => {
+    const connections = { get: jest.fn() };
+    await withStandaloneService(
+      'daemon',
+      'linux',
+      { connections },
+      async (service, mainQueue, isolated) => {
+        // The isolated route's own tag, as the connection service sets it.
+        const { markUnreachable } =
+          await import('../electron-daemon-connection');
+        connections.get.mockImplementation(() =>
+          Promise.reject(
+            markUnreachable(
+              new Error('socket /host/only/daemon.sock closed'),
+              'connection_lost',
+            ),
+          ),
+        );
+        for (const strict of [false, true]) {
+          const refused = await service.listStandaloneChats({ strict }).then(
+            () => null,
+            (error: unknown) => error,
+          );
+          expect(refused).toBeInstanceOf(isolated.CanopyOperationError);
+          const { payload } = refused as CanopyOperationError;
+          expect(payload).toMatchObject({
+            kind: 'unavailable',
+            details: { reason: 'connection_lost' },
+            retry: { kind: 'same_request' },
+          });
+          expect(JSON.stringify(payload)).not.toContain('/host/only/');
+        }
+        expect(mainQueue).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it("in process, reads main's own queue as before and opens no daemon session", async () => {
+    const connections = { get: jest.fn() };
+    await withStandaloneService(
+      'in_process',
+      'win32',
+      { connections },
+      async (service, mainQueue) => {
+        const summaries =
+          (await service.listStandaloneChats()) as unknown as Record<
+            string,
+            unknown
+          >[];
+        expect(facts(summaries)).toEqual(expected);
+        expect(mainQueue).toHaveBeenCalled();
+        expect(connections.get).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it('refuses the queue rows to a read-only standalone summary id and to a remote device, before any daemon call (Ruling 08:20 Q2)', async () => {
+    const live = await import('../daemon-chat-live-turns-route');
+    const query = jest.fn(() => Promise.resolve({ snapshots: [] }));
+    const opened: string[] = [];
+    const handler = live.routeChatQueueSnapshotQuery({
+      route: (): 'daemon' => 'daemon',
+      platform: (): 'win32' => 'win32',
+      openSession: (clientInstanceId: string) => {
+        opened.push(clientInstanceId);
+        return Promise.resolve({ query, instruction: jest.fn() } as never);
+      },
+    });
+    const nearMisses: [string, unknown][] = [
+      [
+        'a read-only desktop-main:standalone-chat-summary reader asking for full rows',
+        {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'desktop-main:standalone-chat-summary',
+          authorityId: 'local-desktop',
+          interfaceKind: 'desktop',
+          grants: ['core.chat.read'],
+        },
+      ],
+      [
+        'a remote paired device',
+        remoteBridgeCaller({ controllerDeviceId: 'phone', bridgeId: 3 }, [
+          'core.chat.read',
+          'core.chat.write',
+        ]),
+      ],
+    ];
+    for (const [label, caller] of nearMisses) {
+      let refused: unknown = null;
+      try {
+        await handler({ scope: wire }, {
+          caller,
+          metadata: {},
+          signal: new AbortController().signal,
+        } as never);
+      } catch (error) {
+        refused = error;
+      }
+      expect([label, refused instanceof CanopyOperationError]).toEqual([
+        label,
+        true,
+      ]);
+      expect([label, (refused as CanopyOperationError).payload.kind]).toEqual([
+        label,
+        'capability_unavailable',
+      ]);
+    }
+    expect(opened).toEqual([]);
+    expect(query).not.toHaveBeenCalled();
   });
 });

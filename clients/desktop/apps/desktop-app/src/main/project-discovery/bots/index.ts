@@ -1,5 +1,6 @@
 import {
-  isOrchestratorLabel,
+  botNameKey,
+  botNamesFor,
   ORCHESTRATOR_FORMER_LABEL,
 } from '@canopy/protocol';
 import { createHash } from 'node:crypto';
@@ -133,17 +134,19 @@ function metadataBinding<T>(
   );
 }
 
-/** Orchestrator still answers to its former name for agents that learned it. */
+/**
+ * Every name a Bot answers to (botNamesFor, CAN-10062). Orchestrator still
+ * answers to its former name for agents that learned it.
+ */
 function botNames(bot: RegisteredBot): readonly string[] {
   return bot.botId === APP_ADVISOR_BOT_ID
-    ? [bot.name, ORCHESTRATOR_FORMER_LABEL]
-    : [bot.name];
+    ? [...botNamesFor(bot), ORCHESTRATOR_FORMER_LABEL]
+    : botNamesFor(bot);
 }
 
 function botNameMatches(bot: RegisteredBot, name: string): boolean {
-  return bot.botId === APP_ADVISOR_BOT_ID
-    ? isOrchestratorLabel(name)
-    : name.toLowerCase() === bot.name.toLowerCase();
+  const key = botNameKey(name);
+  return botNames(bot).some((candidate) => botNameKey(candidate) === key);
 }
 
 /**

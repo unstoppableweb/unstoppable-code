@@ -24,11 +24,12 @@ import { validateId } from '../lib/validation';
  * name a chat or Task in the workspace of the Bot the request names, the
  * default Bot's when it names none (CAN-8614). Nor is `newWorkEntry`: the
  * Bot page shows the named Bot first and makes the new Task in that Bot's
- * own workspace, whose create main checks again (CAN-8682).
+ * own workspace, whose create main checks again (CAN-8682). Nor is
+ * `archivedOverview` without Empty trash: it opens the overview of the Bot
+ * the request names (CAN-9797).
  */
 const DEFAULT_BOT_REQUEST_FIELDS = [
   'archivedContainer',
-  'archivedOverview',
   'archiveWorkEntryId',
   'quickPrompt',
 ] as const satisfies readonly (keyof AppAdvisorWindowOpenRequest)[];
@@ -90,6 +91,19 @@ export async function admitBotWindowTarget(
     DEFAULT_BOT_REQUEST_FIELDS.some((field) => request?.[field] !== undefined)
   )
     throw new Error('A custom Bot opens only its own chats.');
+  // A custom Bot's own Archived and deleted overview, alone: Empty trash
+  // stays the default Bot's (CAN-9797).
+  const overview = request?.archivedOverview;
+  if (
+    overview !== undefined &&
+    (overview.openEmptyTrashConfirmation !== undefined ||
+      overview.requestId !== undefined ||
+      request?.chatId !== undefined ||
+      request?.workEntryId !== undefined ||
+      request?.newWorkEntry !== undefined ||
+      request?.openSettings !== undefined)
+  )
+    throw new Error('A custom Bot opens its archive overview alone.');
   const opensSettings = request?.openSettings === true;
   // Settings keep the Bot the window shows, so they cannot also open one of
   // this Bot's chats or Tasks, or a new one.
@@ -207,33 +221,46 @@ export async function resolveBotWindowChat(
 }
 
 /**
+ * Whether the one Bot renderer shows a custom Bot once an open request
+ * applies (CAN-9934): the Bot the request names; else, when no command it
+ * sends moves the renderer to the default Bot (`leavesShownBot`, see
+ * `appAdvisorWindowCommandKeepsShownBot`), the custom Bot the renderer last
+ * reported showing in its window UI state (`reportedBotId`).
+ */
+export function showsCustomBotAfterRequest(
+  target: BotWindowTarget | null,
+  {
+    leavesShownBot,
+    reportedBotId,
+  }: {
+    readonly leavesShownBot: boolean;
+    readonly reportedBotId: string | null | undefined;
+  },
+): boolean {
+  if (target !== null) return target.botId !== APP_ADVISOR_BOT_ID;
+  return (
+    !leavesShownBot &&
+    reportedBotId !== null &&
+    reportedBotId !== undefined &&
+    reportedBotId !== APP_ADVISOR_BOT_ID
+  );
+}
+
+/**
  * The layout an open request leaves the one Bot renderer in, from the layout
  * it asks for (`requested`, after the archive rule of
- * `appAdvisorRequestedLayout`). Only a request that names a custom Bot
- * changes (CAN-8614); the Orchestrator's requests keep what they ask for.
- * The floating panel lists only the Orchestrator's chats, so a custom Bot
- * never opens there: a request that asks for it, or that asks for no layout
- * while the renderer is hidden or floating, opens the docked page instead
- * (main falls back to the full window without a main window). A request that
- * opens one of the Bot's chats or Tasks while the separate (full) window
- * shows keeps that window, so the chat opens where the Bot already is.
- * `shown`: the layout showing now, `null` when hidden.
+ * `appAdvisorRequestedLayout`). This is the one place that keeps a custom Bot
+ * out of the legacy views: the floating panel lists only the Orchestrator's
+ * chats (CAN-8614), and the separate (full) window is the old Task layout the
+ * Bots view never shows (CAN-9934). So every request for a custom Bot opens
+ * the docked page, whatever layout it asks for or shows now (main falls back
+ * to the full window only without a main window). The Orchestrator's
+ * requests keep what they ask for. `customBot`: see
+ * `showsCustomBotAfterRequest`.
  */
 export function botWindowLayout(
   requested: AppAdvisorWindowLayout | undefined,
-  {
-    customBot,
-    selectsChat,
-    shown,
-  }: {
-    readonly customBot: boolean;
-    readonly selectsChat: boolean;
-    readonly shown: AppAdvisorWindowLayout | null;
-  },
+  customBot: boolean,
 ): AppAdvisorWindowLayout | undefined {
-  if (!customBot) return requested;
-  if (selectsChat && shown === 'full') return 'full';
-  if (requested === 'floating') return 'docked';
-  if (requested !== undefined) return requested;
-  return shown === null || shown === 'floating' ? 'docked' : undefined;
+  return customBot ? 'docked' : requested;
 }

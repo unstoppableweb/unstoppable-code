@@ -7,7 +7,8 @@ import {
   type WorkflowTarget,
 } from '@canopy/pipeline-interop/workflow-target';
 import { WORKFLOW_BOT_FILTER_UNCLASSIFIED_WARNING } from '@canopy/desktop-shared/lib/workflow-target';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyClientError } from '@canopy/core-client';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { portablePipelineTriggerTypes } from '@canopy/protocol/pipelines';
 import {
   callerProvenanceChatReadDecider,
@@ -131,7 +132,7 @@ import { resumePipelineExecutionFromMain } from '../pipelines/pipeline-resume-se
 import { CanopyCloudClientError } from '../canopy-cloud/client';
 import {
   discoverProjectPipelines,
-  loadProjectPipelineFromDisk,
+  loadProjectPipelineWithinBounds,
 } from '../pipelines/project-pipeline-discovery';
 import {
   listExecutionSummaries,
@@ -166,7 +167,7 @@ import {
 } from '../lib/plan-import';
 import { sendToWindow, type SendableBrowserWindow } from '../lib/window-send';
 import {
-  changeWorktreeHookPause,
+  changeListedHookPause,
   getWorktreePausedHookKeys,
   listHooks,
 } from '../services/hooks-service';
@@ -183,7 +184,7 @@ import {
   isAgentResourceAction,
   loadAgentPipelineById,
   withAgentPipelineTelemetry,
-  type AgentScheduleChangeAskContext,
+  type AgentScheduleChangeContext,
 } from './resource-actions';
 import type { WorktreeScriptAction } from './worktree-script-actions';
 import type { ScopedSidebarItemGroupAction } from './sidebar-item-group-actions';
@@ -704,8 +705,8 @@ export interface WorktreeActionRuntime {
    * Approvals an action raises go to this chat.
    */
   approvalChat?: { projectId: string; worktreeId: string; chatId: string };
-  /** CAN-7370: the calling turn's facts for a schedule change's card. */
-  scheduleChangeAsk?: AgentScheduleChangeAskContext;
+  /** Host facts about a schedule change; no change asks the person. */
+  scheduleChange?: AgentScheduleChangeContext;
   cwd: string;
   repoId?: string;
   /**
@@ -1027,12 +1028,21 @@ async function loadPipelineRows(
           agentPlace(runtime),
         ).catch((): null => null),
       ),
-    ...projectInfos.map(async (info) =>
+    ...projectInfos.map((info) =>
       info.filePath
-        ? {
-            info,
-            content: await loadProjectPipelineFromDisk(info.filePath),
-          }
+        ? loadProjectPipelineWithinBounds(runtime.cwd, info.filePath).then(
+            (content) => ({ info, content }),
+            (error: unknown): null => {
+              // Only a bounds refusal leaves the row out; any other failure
+              // still fails the list.
+              if (
+                error instanceof Error &&
+                error.name === 'ProjectPipelineFileRefusal'
+              )
+                return null;
+              throw error;
+            },
+          )
         : null,
     ),
   ]);
@@ -1541,10 +1551,15 @@ function hookPauseStorageRefusal(
 function hookPauseOperationRefusal(
   cause: unknown,
 ): AppAdvisorActionResponse | undefined {
-  if (!(cause instanceof CanopyOperationError)) return undefined;
-  const { code, message, retry, details } = cause.payload;
+  const payload =
+    cause instanceof CanopyOperationError || cause instanceof CanopyClientError
+      ? cause.payload
+      : undefined;
+  if (!payload) return undefined;
+  const { code, message, retry, details } = payload;
   const commitId = isRecord(details) ? details.commitId : undefined;
   switch (code) {
+    case 'core.hookConfig.idempotencyKeyReused':
     case 'core.worktree.idempotencyKeyReused':
       return {
         requestId: '',
@@ -1556,20 +1571,25 @@ function hookPauseOperationRefusal(
           retryable: false,
         },
       };
+    case 'core.hookConfig.notFound':
     case 'core.worktree.notFound':
       return error('not_found', message);
+    case 'core.hookConfig.readOnly':
     case 'core.worktree.readOnly':
       return error('read_only_source', message);
+    case 'core.hookConfig.requestInProgress':
     case 'core.worktree.requestInProgress':
       return retryableError(
         'in_progress',
         'Another change to this worktree list is still saving. Try again in a moment.',
       );
+    case 'core.hookConfig.recoveryRequired':
     case 'core.worktree.recoveryRequired':
       return error(
         'execution_failed',
         `Hook pauses can't be saved: an earlier change to this project's worktree list${typeof commitId === 'number' ? ` (commit ${commitId})` : ''} has not finished saving and needs workspace recovery.`,
       );
+    case 'core.hookConfig.outcomeExpired':
     case 'core.worktree.outcomeExpired':
       return error(
         'execution_failed',
@@ -1619,26 +1639,23 @@ async function setHookPaused(
   if (action.hookKey && !knownHookKeys.has(action.hookKey)) {
     return error('not_found', `Hook ${action.hookKey} was not found.`);
   }
-  const hookKeys =
+  const kind: 'pause' | 'resume' =
+    action.type === 'hook.pause' ? 'pause' : 'resume';
+  const selection: { kind: 'hook'; hookKey: string } | { kind: 'all' } =
     action.all === true
-      ? hooks.map((hook) => hook.hookKey)
-      : action.hookKey
-        ? [action.hookKey]
-        : [];
-  const change: { kind: 'pause' | 'resume'; hookKeys: string[] } = {
-    kind: action.type === 'hook.pause' ? 'pause' : 'resume',
-    hookKeys,
-  };
+      ? { kind: 'all' }
+      : { kind: 'hook', hookKey: action.hookKey ?? '' };
   let pausedHookKeys: string[];
   let worktree: WorktreeData | undefined;
   let changed = true;
   if (runtime.coreWrites) {
     try {
-      // Applied to the latest row, so a competing pause or resume is kept.
+      // Applied on core-daemon under the tool call's stable idempotency key.
       ({ pausedHookKeys, changed } = await runtime.coreWrites.setHooksPaused({
         workspaceId: runtime.projectId,
         worktreeId: runtime.worktreeId,
-        change,
+        kind,
+        selection,
       }));
     } catch (cause) {
       const refused = hookPauseOperationRefusal(cause);
@@ -1653,12 +1670,19 @@ async function setHookPaused(
       );
   } else {
     try {
-      ({ worktree, pausedHookKeys } = await changeWorktreeHookPause({
+      ({ pausedHookKeys } = await changeListedHookPause({
         projectId: runtime.projectId,
         worktreeId: runtime.worktreeId,
-        change,
+        kind,
+        selection:
+          selection.kind === 'all'
+            ? { all: true }
+            : { hookKey: selection.hookKey },
         source: 'app_advisor',
       }));
+      worktree = (await readWorkspaceWorktrees(runtime.projectId)).find((row) =>
+        isSavedReferenceOfWorktreeRow(row, runtime.worktreeId),
+      );
     } catch (cause) {
       if (
         cause instanceof RemoteControlServiceError &&
@@ -1666,7 +1690,8 @@ async function setHookPaused(
       ) {
         return error('not_found', cause.message);
       }
-      const refused = hookPauseStorageRefusal(cause);
+      const refused =
+        hookPauseOperationRefusal(cause) ?? hookPauseStorageRefusal(cause);
       if (refused) return refused;
       throw cause;
     }

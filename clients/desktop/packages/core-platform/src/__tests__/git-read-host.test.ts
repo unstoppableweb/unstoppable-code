@@ -1,6 +1,6 @@
 import { createChildServices } from '../supervision/child';
 import { createWindowsClosureWitness } from '../supervision/windows-closure';
-import { GitIgnoreHostError } from '@canopy/core-runtime/node';
+import { GitIgnoreHostError } from '@canopy/core-runtime/node/filesystem/read-only-directory-inputs';
 import { GitReadError, type GitReadCommand } from '../git-read/commands';
 import {
   createGitReadHost,
@@ -14,6 +14,7 @@ import type {
   GitReadRunner,
   GitReadRunnerOptions,
 } from '../git-read/runner';
+import * as gitReadHostSubpath from '@canopy/core-platform/git-read/host';
 import * as packageIndex from '../index';
 import {
   createWorld,
@@ -104,8 +105,9 @@ function request(
 }
 
 describe('createGitReadHost construction (R6 §2.5)', () => {
-  it('is exported from the package index', () => {
-    expect(packageIndex.createGitReadHost).toBe(createGitReadHost);
+  it('is exported from the daemon-only subpath, not the main package index', () => {
+    expect(gitReadHostSubpath.createGitReadHost).toBe(createGitReadHost);
+    expect('createGitReadHost' in packageIndex).toBe(false);
   });
 
   // CAN-7113: an unusable environment has its own code.
@@ -781,10 +783,11 @@ describe('createGitReadHost selections (Git receipt)', () => {
     ]);
   });
 
-  it('is exported from the package index with its limits', () => {
-    expect(packageIndex.GIT_READ_SELECTION_LIMITS).toBe(
+  it('is exported from the daemon-only subpath with its limits', () => {
+    expect(gitReadHostSubpath.GIT_READ_SELECTION_LIMITS).toBe(
       GIT_READ_SELECTION_LIMITS,
     );
+    expect('GIT_READ_SELECTION_LIMITS' in packageIndex).toBe(false);
     expect(GIT_READ_SELECTION_LIMITS).toEqual({ selections: 4, executableLength: 4096, versionLength: 256 }); // prettier-ignore
   });
 });
@@ -2370,4 +2373,48 @@ it('invalidates both contexts when a host crosses qualification runs', async () 
   });
   expect(first.accepts(first.finalize())).toBe(false);
   expect(second.accepts(second.finalize())).toBe(false);
+});
+
+// CAN-9913 PR 7.10c: on macOS and Linux the daemon's launch environment keeps
+// the desktop's CANOPY_GIT_EXECUTABLE, so daemon-run Git (reads and the routed
+// writes' executable) is the Git the desktop would run, as on Windows.
+describe('POSIX daemon launch keeps the CANOPY_GIT_EXECUTABLE override', () => {
+  it.each(['darwin', 'linux'] as const)(
+    '%s selects the launch override for reads and writes',
+    async (os) => {
+      const shim = '/home/tester/e2e/git-shim.sh';
+      const environment = createChildServices(os).childEnvironment({
+        source: snapshotFor(os, { CANOPY_GIT_EXECUTABLE: shim }),
+      });
+      expect(environment.CANOPY_GIT_EXECUTABLE).toBe(shim);
+      const world = createWorld(os, {
+        filesystem: {
+          [shim]: version('2.50.0'),
+          '/usr/bin/git': version('2.43.0'),
+        },
+      });
+      const { host, resolve } = fakeHost(world, { environment });
+      try {
+        await expect(resolve('')).resolves.toEqual({ resolved: shim });
+        await expect(
+          host.selectWriteExecutable(() => Promise.resolve(''), neverAborted()),
+        ).resolves.toBe(shim);
+        expect(world.ran).not.toContain('/usr/bin/git');
+      } finally {
+        await host.stop(neverAborted());
+      }
+    },
+  );
+
+  it.each(['darwin', 'linux'] as const)(
+    '%s launch drops a relative or control-bearing override',
+    (os) => {
+      for (const override of ['git-shim.sh', '/e2e/git\nshim']) {
+        const environment = createChildServices(os).childEnvironment({
+          source: snapshotFor(os, { CANOPY_GIT_EXECUTABLE: override }),
+        });
+        expect(environment).not.toHaveProperty('CANOPY_GIT_EXECUTABLE');
+      }
+    },
+  );
 });

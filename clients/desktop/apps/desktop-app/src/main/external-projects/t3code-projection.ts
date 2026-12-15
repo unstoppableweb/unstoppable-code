@@ -6,6 +6,7 @@ import type {
   PersistedChatBlock,
   PersistedChatMessage,
 } from '@canopy/desktop-shared/types';
+import { redactToolCallInput } from '@canopy/agent-transcript/lib/tool-call-input-redaction';
 import { isErrnoException, isRecord } from '../lib/type-guards';
 import { messageId, type ProjectedTranscript } from './chat-projection';
 import type {
@@ -65,7 +66,7 @@ function toolUse(
     type: 'tool_use',
     toolUseId,
     toolName,
-    input,
+    input: redactToolCallInput(input),
   };
   return { id, role: 'assistant', timestamp, blocks: [block] };
 }

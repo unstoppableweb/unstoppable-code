@@ -37,7 +37,10 @@ import {
 } from '@/lib/worktreeSessionPromptAutomations';
 import { useActivityStore } from '@/stores/activityStore';
 import { useProjectsStore } from '@/stores/projectsStore';
-import { DesktopBotCreatorMark } from '@/components/bots/DesktopBotCreatorMark';
+import {
+  DesktopBotCreatorMark,
+  useDesktopBotCreatorMarkShown,
+} from '@/components/bots/DesktopBotCreatorMark';
 import { useAppAdvisorWatchersStore } from '@/stores/appAdvisorWatchersStore';
 import { useAutomationsStore } from '@/stores/automationsStore';
 import { chatStoreRenderView, useChatStore } from '@/stores/chatStore';
@@ -473,10 +476,13 @@ function useBotCreatorOverrides(
     return project.worktrees.find((worktree) => worktree.uuid === worktreeId)
       ?.createdBy?.botId;
   });
+  // The row reserves room for the mark, so a mark that would render nothing
+  // (Bots off, or a deleted, unknown or archived Bot) passes no slot.
+  const markShown = useDesktopBotCreatorMarkShown(botId);
   const pinnedSurface = context.pinnedSurface;
   return useMemo(
     (): WorktreeRowOverrides | undefined =>
-      botId === undefined
+      botId === undefined || !markShown
         ? undefined
         : {
             creatorSlot: (
@@ -490,7 +496,7 @@ function useBotCreatorOverrides(
               />
             ),
           },
-    [botId, projectId, worktreeId, pinnedSurface],
+    [botId, markShown, projectId, worktreeId, pinnedSurface],
   );
 }
 

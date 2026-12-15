@@ -1,12 +1,14 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type JSX,
 } from 'react';
 import { useCapabilities } from '@canopy/app-state';
+import { automationRunHoldsActivity } from '@canopy/desktop-shared/lib/automation-run-phase';
 import type {
   ScheduledActivity,
   WorkflowEditSection,
@@ -24,6 +26,7 @@ import type { AutomationDraftSeed } from '@/lib/workflows/edit-target';
 import { useAutomationsStore } from '@/stores/automationsStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useProjectsStore } from '@/stores/projectsStore';
+import { addToast, type ToastMeta } from '@/stores/toastStore';
 import { useAutomationChatTargetAvailability } from '../../automations/useAutomationChatTargetAvailability';
 import {
   ActivityFormBody,
@@ -48,6 +51,7 @@ import {
   automationTriggerTitle,
 } from './automationDesignerModel';
 import { useAutomationActionCard } from './useAutomationActionCard';
+import { classifyAutomationRunNow } from './automationRunNowOutcome';
 import {
   useScheduleDrafts,
   type ScheduleDraftError,
@@ -82,6 +86,32 @@ function setSection(section: WorkflowEditSection): void {
 
 function goBack(): void {
   useNavigationStore.getState().closeWorkflowEdit();
+}
+
+const RUN_STARTED = 'Run started';
+const VIEW_RUN = 'View run';
+
+/**
+ * A recorded run's toast, whose View run opens that run in its automation.
+ * The toast can outlive the editor, so it keeps the run's own ids.
+ */
+function runToastMeta(
+  activityId: string,
+  runId: string,
+  actionTestId: string,
+): ToastMeta {
+  return {
+    action: {
+      label: VIEW_RUN,
+      testId: actionTestId,
+      onClick: (): void =>
+        useNavigationStore.getState().openAutomationEdit({ activityId, runId }),
+    },
+    // Feedback to the click, with the app in front: always in the app, and
+    // never a native banner.
+    forceInApp: true,
+    suppressOsNotification: true,
+  };
 }
 
 /**
@@ -291,10 +321,72 @@ function AutomationEditor({
   const runActive =
     activity !== null &&
     recentRuns.some(
-      (run) => run.activityId === activity.id && run.status === 'running',
+      (run) =>
+        run.activityId === activity.id && automationRunHoldsActivity(run),
     );
   const running =
     activity !== null && automations.runningActivityId === activity.id;
+
+  // CAN-8295: a Run now reply can wait for the run to finish. Only the
+  // latest press in this editor, still on the same automation, writes the
+  // notice; leaving the editor drops a pending one.
+  const runAttemptRef = useRef(0);
+  const editorActivityId = activity?.id ?? null;
+  useLayoutEffect(
+    () => (): void => {
+      runAttemptRef.current += 1;
+    },
+    [editorActivityId],
+  );
+  const { runNow } = automations;
+  const handleRunNow = useCallback(async (): Promise<void> => {
+    if (activity === null) return;
+    const activityId = activity.id;
+    const runName = activity.name.trim() || 'this automation';
+    runAttemptRef.current += 1;
+    const attempt = runAttemptRef.current;
+    // A new press retires the last press's error, not a save's.
+    setError(DRAFT_KEY, (current) => (current?.fromRun ? null : current));
+    const response = await runNow(activity);
+    const outcome = classifyAutomationRunNow(response, runName);
+    switch (outcome.kind) {
+      case 'none':
+        return;
+      case 'error': {
+        if (attempt !== runAttemptRef.current) return;
+        setError(DRAFT_KEY, {
+          message: outcome.message,
+          section: null,
+          fromRun: true,
+        });
+        return;
+      }
+      case 'started':
+        addToast(
+          RUN_STARTED,
+          'success',
+          undefined,
+          runToastMeta(
+            activityId,
+            outcome.runId,
+            'automation-run-started-view-run',
+          ),
+        );
+        return;
+      case 'skipped':
+        addToast(
+          outcome.message,
+          'info',
+          undefined,
+          runToastMeta(
+            activityId,
+            outcome.runId,
+            'automation-run-skipped-view-run',
+          ),
+        );
+        return;
+    }
+  }, [activity, runNow, setError]);
 
   const plan = resolveWorkflowEditPlan({
     kind: 'automation',
@@ -474,7 +566,7 @@ function AutomationEditor({
       actions={
         <NoticeButton
           variant="primary"
-          onClick={(): void => void automations.runNow(activity)}
+          onClick={(): void => void handleRunNow()}
           data-testid="automation-details-review-pipeline"
         >
           Review
@@ -510,9 +602,7 @@ function AutomationEditor({
         guard.clearError();
       }}
       // Run and Share stay in place on a draft, disabled until it is saved.
-      onRun={(): void => {
-        if (activity !== null) void automations.runNow(activity);
-      }}
+      onRun={(): void => void handleRunNow()}
       onShare={(): void => {
         if (activity !== null) automations.share(activity);
       }}

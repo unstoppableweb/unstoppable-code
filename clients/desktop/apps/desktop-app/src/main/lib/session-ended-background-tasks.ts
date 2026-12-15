@@ -2,7 +2,7 @@ import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
 import { logMainProcessError } from './main-process-logging';
 import { sendToAllWindows } from './window-send';
-import type { SessionStopCause } from '../agents/session-manager';
+import type { SessionStopCause } from '@canopy/core-runtime/node/agent/session';
 
 /**
  * Canopy-owned `reason` on a synthetic terminal task notification. The Claude

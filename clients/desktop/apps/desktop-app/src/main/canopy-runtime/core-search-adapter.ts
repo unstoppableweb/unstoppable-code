@@ -11,16 +11,26 @@ import {
   CORE_SEARCH_SNIPPET_MAX,
   CORE_SEARCH_SOURCES,
   CORE_SEARCH_TITLE_MAX,
+  type CanopyQueryHandlerMap,
   type CanopyQueryParams,
   type CanopyQueryResult,
   type CoreSearchHit,
 } from '@canopy/protocol/canopy-core';
+import type { CanopyHandlerContext } from '@canopy/core-runtime';
 import {
   canopyCapabilityUnavailableError,
   canopyInvalidArgumentError,
-} from '@canopy/core-runtime';
-import type { DesktopDomainAdapter } from './desktop-runtime';
+} from '@canopy/core-runtime/runtime/errors';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
+
+export type CoreSearchQueryHandlers = Pick<
+  CanopyQueryHandlerMap<CanopyHandlerContext>,
+  'core.search.query'
+>;
+
+export interface CoreSearchAdapter {
+  readonly queries: CoreSearchQueryHandlers;
+}
 
 /** The chat search index operations `core.search.query` reads. */
 export interface CoreSearchIndex {
@@ -73,16 +83,6 @@ function isoTimestamp(epochMs: number): string | null {
   return date.toISOString();
 }
 
-function refKind(
-  result: ChatSearchResult,
-): CoreSearchHit['document']['ref']['kind'] {
-  const documentKind =
-    result.documentKind ?? (result.source === 'plan' ? 'plan' : 'chat');
-  if (documentKind === 'plan') return 'plan';
-  if (documentKind === 'archived-container') return 'archive';
-  return 'chat';
-}
-
 /** D18 mapping; null when the entry cannot be represented (identifier or date out of bounds). */
 export function projectSearchHit(
   result: ChatSearchResult,
@@ -90,7 +90,14 @@ export function projectSearchHit(
 ): CoreSearchHit | null {
   const source = CORE_SOURCE_BY_INDEX_SOURCE[result.source];
   if (!source) return null;
-  const kind = refKind(result);
+  const docKind =
+    result.documentKind ?? (result.source === 'plan' ? 'plan' : 'chat');
+  const kind: CoreSearchHit['document']['ref']['kind'] =
+    docKind === 'plan'
+      ? 'plan'
+      : docKind === 'archived-container'
+        ? 'archive'
+        : 'chat';
   // Archived-container documents carry the container id as worktreeId; their
   // chatId is the index's shared '__container__' placeholder.
   const refId = kind === 'archive' ? result.worktreeId : result.chatId;
@@ -98,21 +105,22 @@ export function projectSearchHit(
   const updatedAt = isoTimestamp(result.updatedAt);
   if (updatedAt === null) return null;
   let archivedAt: string | null = null;
-  if (result.archivedAt !== null && result.archivedAt !== undefined) {
+  if (result.archivedAt != null) {
     archivedAt = isoTimestamp(result.archivedAt);
     if (archivedAt === null) return null;
   }
   const snippet = result.snippet.slice(0, CORE_SEARCH_SNIPPET_MAX);
-  const matches = result.matchRanges
-    .filter(
-      ({ start, end }) =>
-        Number.isInteger(start) &&
-        Number.isInteger(end) &&
-        start >= 0 &&
-        start <= end &&
-        end <= snippet.length,
+  const matches: Array<{ start: number; end: number }> = [];
+  for (const { start, end } of result.matchRanges) {
+    if (
+      Number.isInteger(start) &&
+      Number.isInteger(end) &&
+      start >= 0 &&
+      start <= end &&
+      end <= snippet.length
     )
-    .map(({ start, end }) => ({ start, end }));
+      matches.push({ start, end });
+  }
   return {
     document: {
       documentId: result.docId,
@@ -120,11 +128,11 @@ export function projectSearchHit(
       source,
       title: result.title.slice(0, CORE_SEARCH_TITLE_MAX),
       description:
-        result.description === null || result.description === undefined
+        result.description == null
           ? null
           : result.description.slice(0, CORE_SEARCH_DESCRIPTION_MAX),
       provider:
-        result.providerType === null || result.providerType === undefined
+        result.providerType == null
           ? null
           : result.providerType.slice(0, CORE_SEARCH_PROVIDER_MAX),
       updatedAt,
@@ -142,45 +150,41 @@ export function projectSearchHit(
   };
 }
 
-function visibilityContext(
-  scope: CanopyQueryParams<'core.search.query'>['scope'],
-): WorkspaceContext {
-  return scope.organizationId
-    ? {
-        kind: 'organization',
-        organizationId: scope.organizationId.toLowerCase(),
-      }
-    : { kind: 'personal' };
+export function validateCoreSearchParams(
+  params: CanopyQueryParams<'core.search.query'>,
+): void {
+  const { scope, cursor } = params;
+  if (
+    scope.targetId !== undefined ||
+    (scope.authorityId !== undefined &&
+      scope.authorityId !== LOCAL_DESKTOP_AUTHORITY_ID)
+  )
+    throw canopyCapabilityUnavailableError(
+      'The selected search authority or target is unavailable.',
+    );
+  if (cursor !== null)
+    throw canopyInvalidArgumentError(
+      'Search results have one page; send cursor null.',
+    );
 }
 
 export function createCoreSearchAdapter(
   index: () => Promise<CoreSearchIndex>,
-): DesktopDomainAdapter {
+): CoreSearchAdapter {
   return {
     queries: {
       'core.search.query': async (
         params: CanopyQueryParams<'core.search.query'>,
       ): Promise<CanopyQueryResult<'core.search.query'>> => {
-        const { query, scope, sources, cursor, limit } = params;
-        if (
-          scope.targetId !== undefined ||
-          (scope.authorityId !== undefined &&
-            scope.authorityId !== LOCAL_DESKTOP_AUTHORITY_ID)
-        )
-          throw canopyCapabilityUnavailableError(
-            'The selected search authority or target is unavailable.',
-          );
-        if (cursor !== null)
-          throw canopyInvalidArgumentError(
-            'Search results have one page; send cursor null.',
-          );
+        validateCoreSearchParams(params);
+        const { query, scope, sources, limit } = params;
         const searchIndex = await index();
         const indexRevision = searchIndex.getIndexRevision();
         if (sources.length === 0)
           return { indexRevision, hits: [], nextCursor: null };
         const wanted = new Set<CoreSearchSource>(sources);
         const narrowed =
-          CORE_SEARCH_SOURCES.some((source) => !wanted.has(source)) ||
+          wanted.size < CORE_SEARCH_SOURCES.length ||
           scope.workspaceId !== undefined ||
           scope.worktreeId !== undefined ||
           scope.chatId !== undefined;
@@ -191,14 +195,18 @@ export function createCoreSearchAdapter(
               ? CORE_SEARCH_INDEX_RESULT_MAX
               : Math.min(limit, CORE_SEARCH_INDEX_RESULT_MAX),
           },
-          visibilityContext(scope),
+          scope.organizationId
+            ? {
+                kind: 'organization',
+                organizationId: scope.organizationId.toLowerCase(),
+              }
+            : { kind: 'personal' },
           [],
         );
         const hits: CoreSearchHit[] = [];
         for (const result of results) {
           if (hits.length >= limit) break;
-          const source = CORE_SOURCE_BY_INDEX_SOURCE[result.source];
-          if (!source || !wanted.has(source)) continue;
+          if (!wanted.has(CORE_SOURCE_BY_INDEX_SOURCE[result.source])) continue;
           if (
             (scope.workspaceId !== undefined &&
               result.projectId !== scope.workspaceId) ||

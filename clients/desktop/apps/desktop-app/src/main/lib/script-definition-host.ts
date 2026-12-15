@@ -224,21 +224,24 @@ export const desktopScriptDefinitionsHost: CoreScriptDefinitionsHost = {
   async change({ target, change, idempotencyKey, expectedRevision, caller }) {
     const repo =
       target.kind === 'workspace-repo' ? { repoId: target.repoId } : {};
-    await updateWorkspaceScripts({
-      workspaceId: target.workspaceId,
-      change:
-        change.kind === 'set'
-          ? {
-              kind: 'definition',
-              ...repo,
-              name: change.name,
-              value: change.value,
-            }
-          : { kind: 'remove-definition', ...repo, name: change.name },
-      source: settingsSource(caller),
-      idempotencyKey,
-      ...(expectedRevision === undefined ? {} : { expectedRevision }),
-    });
+    await updateWorkspaceScripts(
+      {
+        workspaceId: target.workspaceId,
+        change:
+          change.kind === 'set'
+            ? {
+                kind: 'definition',
+                ...repo,
+                name: change.name,
+                value: change.value,
+              }
+            : { kind: 'remove-definition', ...repo, name: change.name },
+        source: settingsSource(caller),
+        idempotencyKey,
+        ...(expectedRevision === undefined ? {} : { expectedRevision }),
+      },
+      caller,
+    );
   },
   errorCode: scriptErrorCode,
 };

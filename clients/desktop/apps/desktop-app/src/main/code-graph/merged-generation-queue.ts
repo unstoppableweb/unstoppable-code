@@ -1,9 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { CanopyClientError } from '@canopy/core-client';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   codeGraphQueueChangedError,
-  codeGraphQueueItemNotFoundError,
   codeGraphQueueOrderInvalidError,
   codeGraphQueueUnavailableError,
   createCodeGraphBuildQueueWorker,
@@ -13,10 +12,16 @@ import {
   WORKER_CODE_GRAPH_QUEUE_MAX_ITEMS,
   type WorkerCodeGraphBuildCancelResult,
   type WorkerCodeGraphBuildQueue,
+  type WorkerCodeGraphBuildQueueGetParams,
   type WorkerCodeGraphQueueItem,
 } from '@canopy/protocol/canopy-core';
 import {
+  CODE_REVIEW_CHAT_PROJECT_ID,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
+} from '@canopy/desktop-shared/types';
+import {
   getDaemonCodeGraphQueue,
+  type DaemonCodeGraphQueueSession,
   type DaemonCodeGraphQueueSource,
 } from '../canopy-runtime/daemon-code-graph-queue';
 import { daemonUnreachableReason } from '../canopy-runtime/electron-daemon-connection';
@@ -26,18 +31,22 @@ import {
   reorderCodeGraphGenerationQueue,
   setCodeGraphGenerationQueueListener,
 } from './build-runner';
+import { connectDaemonCodeGraphQueue } from './daemon-code-graph-route';
 
 /*
- * Electron main's one generation queue across both graph hosts (CAN-5628):
- * its own scheduler, which still runs workspace base and fallback builds,
- * and the daemon's, which it follows on the code-graph session it already
- * holds. Running items come first (both hosts, by start time, the daemon's
- * first on a tie), then the daemon's queued items in its order, then
- * Electron main's. The revision is a counter that moves whenever either
- * half's revision changes or the daemon half attaches or detaches. A reorder
- * applies each host's items in the requested order, daemon first; the two
- * schedulers cannot commit together, so a later refusal after an earlier
- * success answers `queueChanged` and leaves the applied order in place.
+ * Electron main's generation queue (CAN-5628) is core-daemon's (CAN-9905):
+ * `worker.codeGraph.buildQueue.get` on Electron main's code-graph session, or
+ * the queue stream while one is open there. Plan-explore and code-review
+ * placeholder workspaces still build in Electron main's scheduler (Ruling
+ * 08:25 Q5) until L3's agent-host flip, so only their items are appended:
+ * running items first, then queued ones, the daemon's before main's in each,
+ * cut to 1,000. With no daemon the queue is unavailable; main's items alone
+ * are never shown as the queue. The revision is main's counter: it moves
+ * whenever either half's revision or the daemon connection changes, so a
+ * restarted daemon whose revisions start again never takes a reorder made
+ * against the queue before it. A reorder applies each host's items in the
+ * requested order, daemon first; a later refusal after an earlier success
+ * answers `queueChanged` and leaves the applied order in place.
  */
 
 /** Electron main's own half: its scheduler's queue and controls. */
@@ -46,9 +55,22 @@ export interface LocalGenerationQueue {
   reorder: CodeGraphBuildQueueWorker['reorder'];
   cancel: CodeGraphBuildQueueWorker['cancel'];
 }
+
+type QueueClient = DaemonCodeGraphQueueSession['client'];
+
+/** A code-graph session's connection, which also answers the queue read. */
+export type DaemonQueueClient = QueueClient & {
+  query(
+    name: 'worker.codeGraph.buildQueue.get',
+    params: WorkerCodeGraphBuildQueueGetParams,
+  ): Promise<WorkerCodeGraphBuildQueue>;
+};
+
 export interface MergedGenerationQueue {
-  /** Both hosts' queues as one revisioned queue (CAN-5628). */
-  queue(): WorkerCodeGraphBuildQueue;
+  /** Throws `codeGraphQueueUnavailableError` with no daemon. */
+  queue(): Promise<WorkerCodeGraphBuildQueue>;
+  /** The items known without asking the daemon, for diagnostics. */
+  knownItems(): readonly WorkerCodeGraphQueueItem[];
   /** Throws `codeGraphQueueChangedError` or `codeGraphQueueOrderInvalidError`. */
   reorder(
     expectedRevision: number,
@@ -58,25 +80,39 @@ export interface MergedGenerationQueue {
   cancel(queueItemId: string): Promise<WorkerCodeGraphBuildCancelResult>;
   /** Electron main's scheduler changed its queue. */
   noteLocalChange(): void;
-  /** Called with the merged queue whenever its revision changes. */
+  /** Called with the queue whenever its revision changes. */
   subscribe(listener: (queue: WorkerCodeGraphBuildQueue) => void): () => void;
 }
 
 type Host = 'local' | 'daemon';
 
+interface DaemonHalf {
+  readonly client: QueueClient;
+  readonly queue: WorkerCodeGraphBuildQueue;
+}
+
 interface MergedView {
   readonly queue: WorkerCodeGraphBuildQueue;
   readonly local: WorkerCodeGraphBuildQueue;
-  readonly daemon: WorkerCodeGraphBuildQueue | null;
+  readonly daemon: DaemonHalf;
   readonly owner: ReadonlyMap<string, Host>;
-  /** Queued ids the item cap cut from the view, per host, in host order. */
+  /** Queued ids not in the view, per host in host order, kept on reorder. */
   readonly cut: Readonly<Record<Host, readonly string[]>>;
 }
 
-const queuedIds = (queue: WorkerCodeGraphBuildQueue): string[] =>
-  queue.items
-    .filter((item) => item.state === 'queued')
-    .map((item) => item.queueItemId);
+const PLACEHOLDERS: ReadonlySet<string> = new Set([
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
+  CODE_REVIEW_CHAT_PROJECT_ID,
+]);
+
+const isPlaceholder = (item: WorkerCodeGraphQueueItem): boolean =>
+  item.workspaceIds.some((id) => PLACEHOLDERS.has(id));
+
+const isQueued = (item: WorkerCodeGraphQueueItem): boolean =>
+  item.state === 'queued';
+
+const queuedIds = (items: readonly WorkerCodeGraphQueueItem[]): string[] =>
+  items.filter(isQueued).map((item) => item.queueItemId);
 
 const sameOrder = (
   left: readonly string[],
@@ -85,75 +121,111 @@ const sameOrder = (
   left.length === right.length &&
   left.every((id, index) => id === right[index]);
 
-/** A daemon item's timing as of `now`, as Electron main times its own. */
-function retimed(
-  item: WorkerCodeGraphQueueItem,
-  now: number,
-): WorkerCodeGraphQueueItem {
-  const enqueuedAt = Date.parse(item.enqueuedAt);
-  const startedAt = item.startedAt === null ? null : Date.parse(item.startedAt);
-  return {
-    ...item,
-    timing: {
-      queueWaitMs: Math.max(0, (startedAt ?? now) - enqueuedAt),
-      runningMs: startedAt === null ? null : Math.max(0, now - startedAt),
-    },
-  };
+/** A failed daemon call's refusal; a daemon that dropped answers `unreachable`. */
+function daemonRefusal(
+  error: unknown,
+  client: QueueClient,
+  unreachable: (error: unknown) => CanopyOperationError,
+): unknown {
+  if (daemonUnreachableReason(error) !== null || client.signal.aborted)
+    return unreachable(error);
+  return error instanceof CanopyClientError
+    ? new CanopyOperationError(error.payload, error)
+    : error;
 }
+
+const isUnavailable = (error: unknown): boolean =>
+  error instanceof CanopyOperationError &&
+  error.payload.code === 'worker.codeGraph.queueUnavailable';
 
 export function createMergedGenerationQueue(input: {
   local: LocalGenerationQueue;
   daemon: DaemonCodeGraphQueueSource;
-  now?: () => number;
+  /** Electron main's code-graph session; rejects when it can't be reached. */
+  connect: () => Promise<DaemonQueueClient>;
 }): MergedGenerationQueue {
-  const now = input.now ?? Date.now;
   const listeners = new Set<(queue: WorkerCodeGraphBuildQueue) => void>();
+  const epochs = new WeakMap<QueueClient, number>();
+  let connections = 0;
   let revision = 0;
   let changeKey: string | null = null;
   let notifiedRevision: number | null = null;
-  // The daemon's items when its queue was last attached; while detached,
-  // controls for them answer queueUnavailable rather than reaching local.
-  let daemonIds: ReadonlySet<string> = new Set();
+  // The daemon's last answer while no stream is open on its connection.
+  let answered: DaemonHalf | null = null;
 
-  const view = (): MergedView => {
+  const epoch = (client: QueueClient): number => {
+    let value = epochs.get(client);
+    if (value === undefined) {
+      value = connections += 1;
+      epochs.set(client, value);
+    }
+    return value;
+  };
+
+  const streamed = (): DaemonHalf | null => {
+    const client = input.daemon.client();
+    const queue = input.daemon.current();
+    return client === null || queue === null ? null : { client, queue };
+  };
+
+  const known = (): DaemonHalf | null =>
+    streamed() ??
+    (answered !== null && !answered.client.signal.aborted ? answered : null);
+
+  const connect = async (): Promise<DaemonQueueClient> => {
+    try {
+      return await input.connect();
+    } catch (error) {
+      throw codeGraphQueueUnavailableError(error);
+    }
+  };
+
+  /** The daemon's queue now: the open stream's, or asked on the session. */
+  const read = async (): Promise<DaemonHalf> => {
+    const open = streamed();
+    if (open !== null) return open;
+    const client = await connect();
+    try {
+      answered = {
+        client,
+        queue: await client.query('worker.codeGraph.buildQueue.get', {}),
+      };
+    } catch (error) {
+      throw daemonRefusal(error, client, codeGraphQueueUnavailableError);
+    }
+    return answered;
+  };
+
+  const merge = (daemon: DaemonHalf): MergedView => {
     const local = input.local.queue();
-    const daemon = input.daemon.current();
-    if (daemon !== null)
-      daemonIds = new Set(daemon.items.map((item) => item.queueItemId));
-    const key = `${local.revision}:${daemon === null ? 'none' : daemon.revision}`;
+    const key = `${epoch(daemon.client)}:${daemon.queue.revision}:${local.revision}`;
     if (key !== changeKey) {
       changeKey = key;
       revision += 1;
     }
-    const at = now();
+    const shown = local.items.filter(isPlaceholder);
     const owner = new Map<string, Host>();
-    const daemonItems = (daemon?.items ?? []).map((item) => {
+    for (const item of daemon.queue.items)
       owner.set(item.queueItemId, 'daemon');
-      return retimed(item, at);
-    });
-    for (const item of local.items) owner.set(item.queueItemId, 'local');
-    const running = [
-      ...daemonItems.filter((item) => item.state === 'running'),
-      ...local.items.filter((item) => item.state === 'running'),
+    for (const item of shown) owner.set(item.queueItemId, 'local');
+    const items = [
+      ...daemon.queue.items.filter((item) => !isQueued(item)),
+      ...shown.filter((item) => !isQueued(item)),
+      ...daemon.queue.items.filter(isQueued),
+      ...shown.filter(isQueued),
     ];
-    // A stable sort keeps the daemon's running items first on a tie.
-    running.sort(
-      (left, right) =>
-        Date.parse(left.startedAt ?? left.enqueuedAt) -
-        Date.parse(right.startedAt ?? right.enqueuedAt),
-    );
-    const queued = [
-      ...daemonItems.filter((item) => item.state === 'queued'),
-      ...local.items.filter((item) => item.state === 'queued'),
-    ];
-    const items = [...running, ...queued];
-    const kept = items.slice(0, WORKER_CODE_GRAPH_QUEUE_MAX_ITEMS);
     const cut: Record<Host, string[]> = { local: [], daemon: [] };
     for (const item of items.slice(WORKER_CODE_GRAPH_QUEUE_MAX_ITEMS))
-      if (item.state === 'queued')
+      if (isQueued(item))
         cut[owner.get(item.queueItemId) ?? 'local'].push(item.queueItemId);
+    cut.local.push(
+      ...queuedIds(local.items.filter((item) => !isPlaceholder(item))),
+    );
     return {
-      queue: { revision, items: kept },
+      queue: {
+        revision,
+        items: items.slice(0, WORKER_CODE_GRAPH_QUEUE_MAX_ITEMS),
+      },
       local,
       daemon,
       owner,
@@ -162,7 +234,9 @@ export function createMergedGenerationQueue(input: {
   };
 
   const publish = (): void => {
-    const { queue } = view();
+    const daemon = known();
+    if (daemon === null) return;
+    const { queue } = merge(daemon);
     if (queue.revision === notifiedRevision) return;
     notifiedRevision = queue.revision;
     for (const listener of Array.from(listeners)) {
@@ -175,47 +249,60 @@ export function createMergedGenerationQueue(input: {
   };
 
   const reorderDaemon = async (
-    daemon: WorkerCodeGraphBuildQueue,
+    daemon: DaemonHalf,
     ordered: readonly string[],
-  ): Promise<void> => {
-    const client = input.daemon.client();
-    if (client === null) throw codeGraphQueueChangedError();
-    let reordered: WorkerCodeGraphBuildQueue;
+  ): Promise<DaemonHalf> => {
+    let queue: WorkerCodeGraphBuildQueue;
     try {
-      reordered = await client.instruction(
+      queue = await daemon.client.instruction(
         'worker.codeGraph.buildQueue.update',
         {
-          expectedRevision: daemon.revision,
+          expectedRevision: daemon.queue.revision,
           orderedQueueItemIds: [...ordered],
         },
         { metadata: { idempotencyKey: randomUUID() } },
       );
     } catch (error) {
-      // A connection that dropped under the request fails it untagged.
-      if (daemonUnreachableReason(error) !== null || client.signal.aborted)
-        throw codeGraphQueueChangedError();
-      if (!(error instanceof CanopyClientError)) throw error;
       if (
-        error.payload.code === 'worker.codeGraph.queueChanged' ||
-        error.payload.code === 'worker.codeGraph.queueOrderInvalid'
+        error instanceof CanopyClientError &&
+        (error.payload.code === 'worker.codeGraph.queueChanged' ||
+          error.payload.code === 'worker.codeGraph.queueOrderInvalid')
       )
         throw codeGraphQueueChangedError();
-      throw new CanopyOperationError(error.payload, error);
+      throw daemonRefusal(error, daemon.client, () =>
+        codeGraphQueueChangedError(),
+      );
     }
-    // A daemon half that detached meanwhile no longer holds what was asked.
-    if (input.daemon.client() !== client) throw codeGraphQueueChangedError();
-    input.daemon.note(reordered);
+    const next = { client: daemon.client, queue };
+    if (input.daemon.client() === daemon.client) input.daemon.note(queue);
+    else answered = next;
+    return next;
   };
 
-  input.daemon.subscribe(publish);
+  // A stream that attaches, moves or detaches replaces any earlier answer.
+  input.daemon.subscribe(() => {
+    answered = null;
+    publish();
+  });
 
   return {
-    queue: () => view().queue,
+    queue: async () => merge(await read()).queue,
+    knownItems: () => {
+      const daemon = known();
+      return daemon === null
+        ? input.local.queue().items.filter(isPlaceholder)
+        : merge(daemon).queue.items;
+    },
     async reorder(expectedRevision, orderedQueueItemIds) {
-      const current = view();
+      let current: MergedView;
+      try {
+        current = merge(await read());
+      } catch (error) {
+        throw isUnavailable(error) ? codeGraphQueueChangedError() : error;
+      }
       if (expectedRevision !== current.queue.revision)
         throw codeGraphQueueChangedError();
-      const visible = queuedIds(current.queue);
+      const visible = queuedIds(current.queue.items);
       if (
         new Set(orderedQueueItemIds).size !== orderedQueueItemIds.length ||
         orderedQueueItemIds.length !== visible.length ||
@@ -227,12 +314,13 @@ export function createMergedGenerationQueue(input: {
         split[current.owner.get(id) ?? 'local'].push(id);
       split.daemon.push(...current.cut.daemon);
       split.local.push(...current.cut.local);
-      if (
-        current.daemon !== null &&
-        !sameOrder(split.daemon, queuedIds(current.daemon))
+      const daemon = sameOrder(
+        split.daemon,
+        queuedIds(current.daemon.queue.items),
       )
-        await reorderDaemon(current.daemon, split.daemon);
-      if (!sameOrder(split.local, queuedIds(current.local))) {
+        ? current.daemon
+        : await reorderDaemon(current.daemon, split.daemon);
+      if (!sameOrder(split.local, queuedIds(current.local.items))) {
         const outcome = input.local.reorder(
           current.local.revision,
           split.local,
@@ -242,35 +330,30 @@ export function createMergedGenerationQueue(input: {
             ? codeGraphQueueChangedError(outcome.message)
             : codeGraphQueueOrderInvalidError(outcome.message);
       }
-      return view().queue;
+      return merge(daemon).queue;
     },
     async cancel(queueItemId) {
-      const current = view();
-      const owner =
-        current.owner.get(queueItemId) ??
-        (current.daemon === null && daemonIds.has(queueItemId)
-          ? 'daemon'
-          : 'local');
-      if (owner === 'daemon') {
-        const client = input.daemon.client();
-        if (client === null) throw codeGraphQueueUnavailableError();
-        try {
-          return await client.instruction(
-            'worker.codeGraph.build.cancel',
-            { queueItemId },
-            { metadata: { idempotencyKey: randomUUID() } },
-          );
-        } catch (error) {
-          if (daemonUnreachableReason(error) !== null || client.signal.aborted)
-            throw codeGraphQueueUnavailableError(error);
-          if (error instanceof CanopyClientError)
-            throw new CanopyOperationError(error.payload, error);
-          throw error;
-        }
+      // Main's own placeholder build cancels where it runs.
+      if (
+        input.local
+          .queue()
+          .items.some(
+            (item) => item.queueItemId === queueItemId && isPlaceholder(item),
+          )
+      ) {
+        const canceled = await input.local.cancel(queueItemId);
+        if (canceled !== null) return canceled;
       }
-      const canceled = await input.local.cancel(queueItemId);
-      if (canceled === null) throw codeGraphQueueItemNotFoundError();
-      return canceled;
+      const client = input.daemon.client() ?? (await connect());
+      try {
+        return await client.instruction(
+          'worker.codeGraph.build.cancel',
+          { queueItemId },
+          { metadata: { idempotencyKey: randomUUID() } },
+        );
+      } catch (error) {
+        throw daemonRefusal(error, client, codeGraphQueueUnavailableError);
+      }
     },
     noteLocalChange: publish,
     subscribe(listener): () => void {
@@ -284,7 +367,7 @@ export function createMergedGenerationQueue(input: {
 
 let desktop: MergedGenerationQueue | undefined;
 
-/** Electron main's one merged queue, over its build runner and the daemon source. */
+/** Electron main's one queue, over the daemon session and its own scheduler. */
 export function getDesktopGenerationQueue(): MergedGenerationQueue {
   if (desktop) return desktop;
   // Only the queue, reorder and cancel of the local half are used.
@@ -298,6 +381,7 @@ export function getDesktopGenerationQueue(): MergedGenerationQueue {
   const merged = createMergedGenerationQueue({
     local,
     daemon: getDaemonCodeGraphQueue(),
+    connect: connectDaemonCodeGraphQueue,
   });
   setCodeGraphGenerationQueueListener(() => merged.noteLocalChange());
   desktop = merged;

@@ -18,7 +18,6 @@
  * Read-only recipients do neither.
  */
 import type { JSX } from 'react';
-import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { Notice, NoticeButton } from '@canopy/ui-shared';
 import { PlanDiagramPanelView } from '@/components/plan-explore/PlanDiagramPanelView';
 import { PlanPanelView } from '@/components/plan-explore/PlanPanelView';
@@ -119,16 +118,12 @@ function PlanPanelLoadError({
 }
 
 /**
- * A shared-container recipient's plan panel scope is read-only, and so is a
- * plan of a task on another computer, read from there (CAN-7777).
+ * A read-only scope's plan panel is read-only, and so is a plan of a task on
+ * another computer, read from there (CAN-7777).
  */
 function usePlanPanelReadOnly(projectId: string): boolean {
   const workspaceReadOnly = useWorkspaceIsReadOnly();
-  return (
-    workspaceReadOnly ||
-    projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID ||
-    isPairedComputerId(projectId)
-  );
+  return workspaceReadOnly || isPairedComputerId(projectId);
 }
 
 function PlanPanelHostContent({

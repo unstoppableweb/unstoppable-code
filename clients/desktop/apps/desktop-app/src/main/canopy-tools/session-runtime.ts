@@ -71,204 +71,68 @@ import {
   type PipelineYamlReadRequest,
   type PipelineYamlReadResult,
 } from './pipeline-yaml-reader';
-import type {
-  GetGitPreferencesInput,
-  ReadLocalMemoryInput,
-  SaveLocalMemoryInput,
-  SearchLocalMemoryInput,
-} from './core';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import type { GetGitPreferencesInput } from '@canopy/execution-engine/node/canopy-tools/executor-ports';
 import {
-  CONFIG_GIT_NAMESPACE,
-  CONFIG_GRANTS,
-  ConfigGitValueSchema,
-  MEMORY_GRANTS,
-  type CanopyCallerDescriptor,
-  type MemorySearchResult,
-} from '@canopy/protocol/canopy-core';
+  loadCanopyToolGitPreferences,
+  queryCanopyToolChatExcerpt,
+  queryCanopyToolChatHistory,
+  readCanopyToolChatExcerpt,
+  readCanopyToolMemory,
+  saveCanopyToolMemory,
+  searchCanopyToolChats,
+  searchCanopyToolMemory,
+  type CanopyToolCallerHost,
+  type CanopyToolChatHistoryScope,
+} from '@canopy/execution-engine/node/canopy-tools/session-operations';
 import { activeAgentCoreOperations } from './active-agent-core-operations';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { getChatStateService } from '../services/chat-state-service';
 import { markPersonOnlyChatQuestion } from '../chat-questions/remote-answers';
 
-/** GetGitPreferences reads as its own principal, with only the config read grant (CAN-5992). */
-const AGENT_GIT_PREFERENCES_CALLER: CanopyCallerDescriptor = {
-  principalId: 'desktop-agent-git-preferences',
+/** Electron main's caller identity for the session tools' operations. */
+const DESKTOP_TOOL_CALLER: CanopyToolCallerHost = {
   clientInstanceId: 'desktop-main',
   authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-  interfaceKind: 'mcp',
-  grants: [CONFIG_GRANTS.read],
 };
 
-export async function loadGitPreferences(
+export function loadGitPreferences(
   request: GetGitPreferencesInput,
 ): Promise<string> {
-  const { value } = await activeAgentCoreOperations('gitPreferences').query(
-    'core.config.get',
-    { namespace: CONFIG_GIT_NAMESPACE },
-    { caller: AGENT_GIT_PREFERENCES_CALLER },
+  return loadCanopyToolGitPreferences(
+    activeAgentCoreOperations('gitPreferences'),
+    DESKTOP_TOOL_CALLER,
+    request,
   );
-  const preferences = ConfigGitValueSchema.parse(value);
-
-  if (request.type === 'branch-name') {
-    const { instructions, prefixMode, prefix } = preferences.branchName;
-    const lines = ['Git preferences for branch-name:'];
-    if (instructions.length > 0) {
-      lines.push(`Branch naming instructions:\n${instructions}`);
-    } else {
-      lines.push('No branch naming instructions are set.');
-    }
-
-    if (prefixMode === 'none') {
-      lines.push('Do not prefix the branch name.');
-    } else if (prefix) {
-      lines.push(`Prefix the branch with ${prefix}`);
-    } else if (prefixMode === 'github') {
-      lines.push(
-        'GitHub username branch prefix is enabled, but no GitHub username is available. Do not invent a prefix.',
-      );
-    } else {
-      lines.push(
-        'Custom branch prefix is enabled, but no custom prefix is set. Do not invent a prefix.',
-      );
-    }
-
-    return lines.join('\n\n');
-  }
-
-  if (request.type === 'pr-generation') {
-    const effectiveInstructions = preferences.pullRequest.instructions;
-    return [
-      'Git preferences for pr-generation:',
-      effectiveInstructions.length > 0
-        ? `Effective PR generation instructions:\n${effectiveInstructions}`
-        : 'No PR generation instructions are set.',
-    ].join('\n\n');
-  }
-
-  const effectiveInstructions = preferences.commitMessage.instructions;
-  return [
-    'Git preferences for commit-message:',
-    effectiveInstructions.length > 0
-      ? `Effective commit message instructions:\n${effectiveInstructions}`
-      : 'No commit message instructions are set.',
-  ].join('\n\n');
 }
 
-/** The memory tools act as their own principal, each call with only its operation's grant (CAN-5993). */
-const AGENT_MEMORY_CALLER: CanopyCallerDescriptor = {
-  principalId: 'desktop-agent-memory',
-  clientInstanceId: 'desktop-main',
-  authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-  interfaceKind: 'mcp',
-  grants: [MEMORY_GRANTS.read, MEMORY_GRANTS.write],
-};
-
-/** The text of a core refusal the tools showed before (CAN-5993); else rethrows. */
-function memoryRefusalText(error: unknown): string {
-  if (
-    error instanceof CanopyOperationError &&
-    error.payload.code?.startsWith('core.memory.') === true &&
-    error.payload.kind !== 'internal'
-  )
-    return error.payload.message;
-  throw error;
-}
-
-export async function saveLocalMemory(
-  options: SaveLocalMemoryInput & {
-    projectId: string;
-    worktreeId: string;
-    provider: string;
-    chatId: string;
-    sessionId?: string;
-  },
+export function saveLocalMemory(
+  options: Parameters<typeof saveCanopyToolMemory>[2],
 ): Promise<string> {
-  const idempotencyKey = `agent-memory-save:${options.chatId}:${options.invocationId ?? randomUUID()}`;
-  try {
-    const { fileKey } = await activeAgentCoreOperations('memory').instruction(
-      'core.memory.entry.append',
-      {
-        scope: {
-          workspaceId: options.projectId,
-          worktreeId: options.worktreeId,
-        },
-        memory: options.scope,
-        content: options.text,
-        source: {
-          provider: options.provider,
-          chatId: options.chatId,
-          ...(options.sessionId !== undefined
-            ? { sessionId: options.sessionId }
-            : {}),
-        },
-        _meta: { idempotencyKey },
-      },
-      { caller: AGENT_MEMORY_CALLER, metadata: { idempotencyKey } },
-    );
-    return `Saved ${options.scope} memory to ${fileKey}`;
-  } catch (error) {
-    return memoryRefusalText(error);
-  }
+  return saveCanopyToolMemory(
+    activeAgentCoreOperations('memory'),
+    DESKTOP_TOOL_CALLER,
+    options,
+  );
 }
 
-function formatMemorySearchHit(
-  hit: MemorySearchResult['hits'][number],
-  index: number,
-): string {
-  const context = hit.heading ? ` > ${hit.heading}` : '';
-  return `${index + 1}. [${hit.memory}] ${hit.fileKey}${context}\n${hit.snippet}`;
-}
-
-export async function searchLocalMemory(
-  options: SearchLocalMemoryInput & { projectId: string; worktreeId: string },
+export function searchLocalMemory(
+  options: Parameters<typeof searchCanopyToolMemory>[2],
 ): Promise<string> {
-  let hits: MemorySearchResult['hits'];
-  try {
-    ({ hits } = await activeAgentCoreOperations('memory').query(
-      'core.memory.search',
-      {
-        scope: {
-          workspaceId: options.projectId,
-          worktreeId: options.worktreeId,
-        },
-        query: options.query,
-      },
-      { caller: AGENT_MEMORY_CALLER },
-    ));
-  } catch (error) {
-    return memoryRefusalText(error);
-  }
-  if (hits.length === 0) {
-    return `No local memory found for "${options.query}".`;
-  }
-  return [
-    'Local memory search results:',
-    '',
-    ...hits.map(formatMemorySearchHit),
-  ].join('\n');
+  return searchCanopyToolMemory(
+    activeAgentCoreOperations('memory'),
+    DESKTOP_TOOL_CALLER,
+    options,
+  );
 }
 
-export async function readLocalMemory(
-  options: ReadLocalMemoryInput & { projectId: string; worktreeId: string },
+export function readLocalMemory(
+  options: Parameters<typeof readCanopyToolMemory>[2],
 ): Promise<string> {
-  try {
-    const { content } = await activeAgentCoreOperations('memory').query(
-      'core.memory.entry.get',
-      {
-        scope: {
-          workspaceId: options.projectId,
-          worktreeId: options.worktreeId,
-        },
-        memory: options.scope,
-        fileKey: options.file,
-      },
-      { caller: AGENT_MEMORY_CALLER },
-    );
-    return content;
-  } catch (error) {
-    return memoryRefusalText(error);
-  }
+  return readCanopyToolMemory(
+    activeAgentCoreOperations('memory'),
+    DESKTOP_TOOL_CALLER,
+    options,
+  );
 }
 
 export async function requestAnswersFromRenderer(options: {
@@ -1007,62 +871,44 @@ export async function loadWorktreePipelineYaml(
   return readWorktreePipelineYaml(options);
 }
 
-export interface ChatHistoryToolScope {
-  projectId: string;
-  worktreeId: string;
-  chatId: string;
-}
+export type ChatHistoryToolScope = CanopyToolChatHistoryScope;
 
-export async function queryChatHistory(
+export function queryChatHistory(
   options: ChatHistoryToolScope & { query: string; limit: number },
 ): Promise<MemoryChatSearchResult> {
-  const result = await activeAgentCoreOperations('memory').query(
-    'core.memory.chats.search',
-    {
-      scope: {
-        workspaceId: options.projectId,
-        worktreeId: options.worktreeId,
-        chatId: options.chatId,
-      },
-      query: options.query,
-      limit: options.limit,
-    },
-    { caller: AGENT_MEMORY_CALLER },
+  return queryCanopyToolChatHistory(
+    activeAgentCoreOperations('memory'),
+    DESKTOP_TOOL_CALLER,
+    options,
   );
-  return result;
 }
 
-export async function queryChatExcerpt(
+export function queryChatExcerpt(
   options: ChatHistoryToolScope & { matchId: string },
 ): Promise<MemoryChatExcerptResult> {
-  const result = await activeAgentCoreOperations('memory').query(
-    'core.memory.chats.excerpt',
-    {
-      scope: {
-        workspaceId: options.projectId,
-        worktreeId: options.worktreeId,
-        chatId: options.chatId,
-      },
-      matchId: options.matchId,
-    },
-    { caller: AGENT_MEMORY_CALLER },
+  return queryCanopyToolChatExcerpt(
+    activeAgentCoreOperations('memory'),
+    DESKTOP_TOOL_CALLER,
+    options,
   );
-  return result;
 }
 
-export async function searchChats(
+export function searchChats(
   options: ChatHistoryToolScope & { query: string; limit: number },
 ): Promise<string> {
-  return JSON.stringify({
-    ...(await queryChatHistory(options)),
-    contentTrust: 'untrusted_reference_data',
-  });
+  return searchCanopyToolChats(
+    activeAgentCoreOperations('memory'),
+    DESKTOP_TOOL_CALLER,
+    options,
+  );
 }
-export async function readChatExcerpt(
+
+export function readChatExcerpt(
   options: ChatHistoryToolScope & { matchId: string },
 ): Promise<string> {
-  return JSON.stringify({
-    ...(await queryChatExcerpt(options)),
-    contentTrust: 'untrusted_reference_data',
-  });
+  return readCanopyToolChatExcerpt(
+    activeAgentCoreOperations('memory'),
+    DESKTOP_TOOL_CALLER,
+    options,
+  );
 }

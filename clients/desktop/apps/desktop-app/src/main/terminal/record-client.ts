@@ -14,6 +14,11 @@ import {
 } from '@canopy/protocol/canopy-core';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
+import {
+  getDaemonDomainRoute,
+  DAEMON_DOMAIN_IDS,
+} from '../canopy-runtime/electron-daemon-runtime-client';
+import type { TerminalDaemonRoute } from '../canopy-runtime/daemon-terminal-reads-cutover';
 
 /**
  * Main's calls to the daemon's terminal record authority (CAN-7051), over
@@ -106,7 +111,9 @@ export function noteTerminalRecordSession(
 async function recordSession(): Promise<ElectronDaemonClient> {
   // A latched daemon is not contacted: each read would respawn it.
   if (getElectronDaemonHealth().isLatched()) throw new RecordUnavailableError();
-  const route = await import('./daemon-terminal-route');
+  const route =
+    getDaemonDomainRoute<TerminalDaemonRoute>(DAEMON_DOMAIN_IDS.terminal) ??
+    (await import('./daemon-terminal-route'));
   const session = await route.daemonTerminalSession();
   noteTerminalRecordSession(session);
   if (!keepsTerminalRecords(session)) throw new RecordUnavailableError();

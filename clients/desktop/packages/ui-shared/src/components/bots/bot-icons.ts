@@ -1,4 +1,5 @@
 import type { ComponentType } from 'react';
+import type { BotIconName } from '@canopy/protocol/bot-glyph';
 import {
   RocketLaunchIcon,
   BugReportIcon,
@@ -28,7 +29,7 @@ import {
 } from '../../icons/AppIcons';
 
 export interface BotIconOption {
-  readonly name: string;
+  readonly name: BotIconName;
   readonly label: string;
   readonly group: string;
   readonly icon: ComponentType<Parameters<typeof RocketLaunchIcon>[0]>;

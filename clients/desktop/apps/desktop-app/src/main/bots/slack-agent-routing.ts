@@ -6,6 +6,11 @@
 //   model call: the Bot's whole name, or a distinctive word of it (at least 4
 //   letters, not a generic word such as "bot"), as a whole word,
 //   case-insensitive. The longest match wins; a tie between Bots is no match.
+// - Only when no custom Bot is named, a whole name of the Orchestrator's
+//   (the person's name for it, or "Orchestrator", CAN-10062) that addresses
+//   it (leads the message, or has several words) routes to it, a thread
+//   included. A custom Bot whose name is one of those never routes by
+//   name: the Orchestrator keeps it.
 // - A thread stays with its agent. Only a new mention that addresses another
 //   Bot moves it there: the Bot's whole name, or its name leading the
 //   message ("design, mock the dark variant"). A word in passing ("can
@@ -29,6 +34,7 @@
 
 import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
 import { SLACK_FOLLOW_UP_NOTE_PREFIX } from '@canopy/protocol/remote-control/channels';
+import { botNameKey, botNamesFor } from '@canopy/protocol/ui-labels';
 
 /**
  * The lowest helper score that lets a Bot answer a new conversation; below
@@ -89,6 +95,8 @@ export interface SlackAgentChoice {
 export interface SlackAgentRoutingDeps {
   /** The owner's custom Bots that can answer now; empty while Bots are off. */
   bots(): Promise<readonly SlackRoutingBot[]>;
+  /** The Orchestrator's stored name (CAN-10062), null when unreadable. */
+  orchestratorName(): Promise<string | null>;
   /** The agent the chat's owner messages go to now, or null for a new one. */
   threadAgent(chatId: string): Promise<BotId | null>;
   recordThreadAgent(chatId: string, botId: BotId): Promise<void>;
@@ -226,6 +234,8 @@ export type SlackNameMatch =
 export function matchBotByName(
   rawRequest: string,
   bots: readonly SlackRoutingBot[],
+  /** Words no Bot routes by on their own: the Orchestrator's (CAN-10062). */
+  reservedWords: ReadonlySet<string> = new Set(),
 ): SlackNameMatch {
   const request = proseOf(rawRequest);
   const lead = leadIndex(request);
@@ -238,6 +248,12 @@ export function matchBotByName(
     let length = 0;
     let addressed = false;
     for (const [index, phrase] of namePhrases(bot.name).entries()) {
+      if (
+        index > 0 &&
+        phrase.length === 1 &&
+        reservedWords.has(phrase[0] ?? '')
+      )
+        continue;
       const found = findPhrase(request, phrase);
       if (found === null || found.length <= length) continue;
       length = found.length;
@@ -259,6 +275,49 @@ export function matchBotByName(
   return winners.length === 1
     ? { kind: 'match', botId: only.botId, addressed: only.addressed }
     : { kind: 'tie' };
+}
+
+/**
+ * The agent a request names (CAN-10062): a custom Bot as matchBotByName
+ * finds it, else the Orchestrator by one of its whole names. A custom Bot
+ * whose name is one of the Orchestrator's is left out, and no custom Bot
+ * matches by a word of its name that is one of them, so the Orchestrator
+ * keeps those names. Only a whole name that addresses it (leads the request,
+ * or has several words) counts: "the orchestrator failed" in passing, or a
+ * word of its custom name, leaves the message to the thread or the scores.
+ */
+export function matchSlackAgentByName(
+  rawRequest: string,
+  bots: readonly SlackRoutingBot[],
+  orchestratorNames: readonly string[],
+): SlackNameMatch {
+  const reserved = new Set(orchestratorNames.map(botNameKey));
+  // Its one-word names ("Orchestrator", "Jarvis") route to no custom Bot by
+  // a word of that Bot's name ("Orchestrator 2", "Jarvis Design").
+  const reservedWords = new Set(
+    orchestratorNames.flatMap((name) => {
+      const words = nameWords(name);
+      return words.length === 1 ? words : [];
+    }),
+  );
+  const custom = matchBotByName(
+    rawRequest,
+    bots.filter((bot) => !reserved.has(botNameKey(bot.name))),
+    reservedWords,
+  );
+  if (custom.kind !== 'none') return custom;
+  const request = proseOf(rawRequest);
+  const addressed = orchestratorNames.some((name) => {
+    const words = nameWords(name);
+    if (words.every((word) => GENERIC_NAME_WORDS.has(word))) return false;
+    const found = findPhrase(request, words);
+    return (
+      found !== null && (words.length > 1 || found.index === leadIndex(request))
+    );
+  });
+  return addressed
+    ? { kind: 'match', botId: APP_ADVISOR_BOT_ID, addressed: true }
+    : { kind: 'none' };
 }
 
 /**
@@ -315,7 +374,11 @@ export async function chooseSlackAgent(
     return { botId: thread ?? APP_ADVISOR_BOT_ID, reason: 'ambient' };
   }
   const request = slackRequestText(message.text);
-  const named = matchBotByName(request, bots);
+  const orchestratorNames = botNamesFor({
+    botId: APP_ADVISOR_BOT_ID,
+    name: (await deps.orchestratorName().catch(() => null)) ?? '',
+  });
+  const named = matchSlackAgentByName(request, bots, orchestratorNames);
   // A new conversation goes to any Bot it names; a thread moves only on a
   // new mention that addresses another Bot.
   if (
@@ -325,7 +388,11 @@ export async function chooseSlackAgent(
       (named.addressed && !isSlackFollowUpText(message.text)))
   ) {
     if (named.botId === thread) return { botId: thread, reason: 'name' };
-    if (await deps.available(named.botId)) {
+    // The Orchestrator has no Bot home to check.
+    if (
+      named.botId === APP_ADVISOR_BOT_ID ||
+      (await deps.available(named.botId))
+    ) {
       await deps.recordThreadAgent(message.chatId, named.botId);
       return { botId: named.botId, reason: 'name', checked: true };
     }

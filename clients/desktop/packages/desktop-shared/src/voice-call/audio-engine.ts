@@ -91,6 +91,12 @@ export class VoiceAudioEngine {
   readonly destination: AudioNode;
   /** The outgoing track's stream, for a peer connection (`stream` output). */
   readonly stream: MediaStream | null;
+  /**
+   * A side tap on every speech source, for {@link outputLevel}: never
+   * connected onward, so playback's gain and latency stay as they are.
+   */
+  private readonly analyser: AnalyserNode;
+  private readonly levelSamples: Float32Array<ArrayBuffer>;
   private asrPort: MessagePort | null = null;
   private ttsPort: MessagePort | null = null;
   private listening = true;
@@ -117,6 +123,21 @@ export class VoiceAudioEngine {
       this.destination = this.context.destination;
       this.stream = null;
     }
+    this.analyser = this.context.createAnalyser();
+    this.analyser.fftSize = 512;
+    this.levelSamples = new Float32Array(this.analyser.fftSize);
+  }
+
+  /**
+   * The speech playing now, from 0 to 1: the RMS of its waveform, scaled
+   * as the microphone's meter is. 0 once closed.
+   */
+  outputLevel(): number {
+    if (this.closed) return 0;
+    this.analyser.getFloatTimeDomainData(this.levelSamples);
+    let sum = 0;
+    for (const sample of this.levelSamples) sum += sample * sample;
+    return Math.min(1, Math.sqrt(sum / this.levelSamples.length) * 6);
   }
 
   attachPorts(asr: MessagePort, tts: MessagePort): void {
@@ -236,6 +257,7 @@ export class VoiceAudioEngine {
     const source = ctx.createBufferSource();
     source.buffer = buffer;
     source.connect(this.destination);
+    source.connect(this.analyser);
     const start = Math.max(now + 0.02, this.nextStart);
     source.start(start);
     this.nextStart = start + buffer.duration;

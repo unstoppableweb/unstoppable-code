@@ -4,7 +4,7 @@ import {
   type ObservabilityReadModel,
 } from '@canopy/core-runtime/observability';
 
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type {
   AgentAuditEntry,
   AgentAuditHistoryResponse,
@@ -20,6 +20,12 @@ import {
   visibleWorkflowEntries,
   withoutHiddenWorkflowEntries,
 } from '../pipeline-editor/workflow-scope-access';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
+import { isDaemonRoutableCaller } from './daemon-routable-caller';
+import {
+  readAuditTranscriptOnDaemon,
+  routeObservabilityReadsOnDaemon,
+} from './daemon-observability-read-route';
 
 /*
  * Registers `core.observability.*` (CAN-4137) over the observability service
@@ -33,7 +39,12 @@ type ReadModelResolver = () => Promise<ObservabilityReadModel>;
 
 async function loadObservabilityReadModel(): Promise<ObservabilityReadModel> {
   const { getObservabilityService } = await import('../observability');
-  return getObservabilityService();
+  const service = getObservabilityService();
+  return routeObservabilityReadsOnDaemon(
+    service,
+    () => service.readRouteState(),
+    (page) => service.enrichHistoryPage(page),
+  );
 }
 
 /** The most rows the service returns per history read. */
@@ -245,11 +256,33 @@ export function createCoreObservabilityAdapter(
           params,
           context,
         ),
-      'core.observability.audit.transcript.get': async (params, context) =>
-        (await resolve()).queries['core.observability.audit.transcript.get'](
+      'core.observability.audit.transcript.get': async (params, context) => {
+        const local = async (): ReturnType<
+          ObservabilityReadModel['loadTranscript']
+        > =>
+          (await resolve()).queries['core.observability.audit.transcript.get'](
+            params,
+            context,
+          );
+        const { caller } = context;
+        if (
+          readModel !== loadObservabilityReadModel ||
+          !(
+            (caller.clientInstanceId === 'local-memory-usefulness' &&
+              caller.principalId === 'local-desktop-user' &&
+              caller.interfaceKind === 'desktop' &&
+              caller.authorityId === LOCAL_DESKTOP_AUTHORITY_ID) ||
+            isDaemonRoutableCaller(caller)
+          )
+        )
+          return local();
+        const { getObservabilityService } = await import('../observability');
+        return readAuditTranscriptOnDaemon(
           params,
-          context,
-        ),
+          () => getObservabilityService().readRouteState(),
+          local,
+        );
+      },
       'core.observability.usage.query': async (params, context) =>
         (await resolve()).queries['core.observability.usage.query'](
           params,

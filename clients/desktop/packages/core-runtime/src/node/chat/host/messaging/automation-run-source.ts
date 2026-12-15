@@ -1,0 +1,1 @@
+export { isAutomationRunInput } from './port';

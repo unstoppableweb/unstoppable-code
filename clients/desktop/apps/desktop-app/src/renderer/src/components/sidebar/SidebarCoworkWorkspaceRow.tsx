@@ -95,10 +95,7 @@ import {
   noteChatIntent,
   type ChatPrefetchTarget,
 } from '@/stores/chat/chat-prefetch';
-import {
-  useMorePageOpen,
-  useSelectedCoworkEntryId,
-} from './useSelectedCoworkEntryId';
+import { useSelectedCoworkEntryId } from './useSelectedCoworkEntryId';
 import {
   EMPTY_ARCHIVED_CONTAINERS,
   EMPTY_PENDING_ARCHIVED_CONTAINERS,
@@ -108,13 +105,6 @@ import { openCoworkWorkEntryOnClick } from '@/lib/openCoworkWorkEntryFromSidebar
 import { openNewCoworkTaskFromSidebar } from '@/lib/openNewCoworkTaskFromSidebar';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useGitHubStore } from '@/stores/githubStore';
-import { InviteTeammateModal } from '@/components/shared/InviteTeammateModal';
-import { useSharedContainerEntryPointVisible } from '@/hooks/useSharedContainerEntryPointVisible';
-import { subscribeToSharedContainerInviteRequests } from '@/lib/sharedContainerInviteEvents';
-import {
-  sharedWorktreeKey,
-  useSharedContainersStore,
-} from '@/stores/sharedContainersStore';
 import { withSelectionGroupItems } from '@canopy/ui-app';
 import {
   DEFAULT_MENU_ROW_STYLE,
@@ -417,8 +407,7 @@ function SidebarWorkEntryMenuSurface({
         focusOnOpen={menu.openedFromKeyboard}
         motion="none"
         // Sized to the widest label instead of a fixed w-40, which wrapped
-        // longer actions such as "Invite a teammate" onto a second line
-        // inside the fixed-height rows. w-40 stays as the floor.
+        // longer actions onto a second line inside the fixed-height rows. w-40 stays as the floor.
         className="sidebar-instant-interactions w-45"
         data-testid={menu.popoverTestId}
       >
@@ -487,7 +476,7 @@ function SidebarWorkEntryMenuItems({
 /**
  * One Work Entry row, rendered by the shared `WorkEntryRow` (CAN-3053). This
  * host owns everything the shared row cannot: the store-derived status, the
- * sortable binding, the menu commands and the rename, removal and invite
+ * sortable binding, the menu commands and the rename and removal
  * dialogs. The menu surface (`SidebarWorkEntryMenuSurface`) leaves focus on
  * the ••• trigger like every other desktop row menu.
  */
@@ -514,13 +503,9 @@ function SidebarWorkEntryRowContent({
     targetId: entry.id,
     name: entry.title,
   });
-  const selectedWorkEntry = useStandaloneChatStore(
-    (s) =>
-      s.activeChatProjectId === workspaceId && s.activeWorkEntryId === entry.id,
-  );
-  const onChatPage = useNavigationStore((s) => s.activePage === 'chat');
-  const morePageOpen = useMorePageOpen();
-  const selected = onChatPage && !morePageOpen && selectedWorkEntry;
+  // The one answer the workspace row and the Chats section also read, so a
+  // docked Bot page or a More page in front leaves no entry row selected.
+  const selected = useSelectedCoworkEntryId(workspaceId) === entry.id;
   const isPinnedCopy = pinnedSurface !== undefined;
   const rowTestId = `sidebar-work-entry-${entry.id}`;
   const selectionBinding = isPinnedCopy ? undefined : workEntryMultiSelect;
@@ -543,36 +528,6 @@ function SidebarWorkEntryRowContent({
   const earlyAccess = useLabsExperimentEnabled('sidebar');
   const deleteTitle = deleteRetentionTooltip(effectiveRetentionDays);
   const [renaming, setRenaming] = useState(false);
-  const [invitingTeammate, setInvitingTeammate] = useState(false);
-  const sharedContainerInviteVisible = useSharedContainerEntryPointVisible();
-  // Cowork chats key as `(workspaceId, workEntryId)`, the same pair code
-  // worktrees use, so the shared-container lookup reuses the same key helper.
-  // Scalar selector: never returns a fresh object into a long sidebar list.
-  const isSharedWithTeammates = useSharedContainersStore((s) =>
-    Boolean(s.sharedWorktrees[sharedWorktreeKey(workspaceId, entry.id)]),
-  );
-  const showSharedBadge = sharedContainerInviteVisible && isSharedWithTeammates;
-  useEffect(() => {
-    if (isPinnedCopy || !sharedContainerInviteVisible) return;
-    const matchesThisRow = (request: {
-      projectId: string;
-      worktreeId: string;
-      containerType: string;
-    }): boolean =>
-      request.projectId === workspaceId &&
-      request.worktreeId === entry.id &&
-      request.containerType === 'COWORK_WORK_ENTRY';
-    return subscribeToSharedContainerInviteRequests(
-      (request) => {
-        if (!matchesThisRow(request)) return false;
-        setInvitingTeammate(true);
-        return true;
-      },
-      (request) => {
-        if (!matchesThisRow(request)) setInvitingTeammate(false);
-      },
-    );
-  }, [entry.id, isPinnedCopy, sharedContainerInviteVisible, workspaceId]);
   const {
     removalDisabledReason,
     confirmingRemoval,
@@ -610,13 +565,16 @@ function SidebarWorkEntryRowContent({
   // user-actionable, so it outranks the unread dot with the same orange dot
   // code worktree rows use. Cowork chats key as `(workspaceId, workEntryId)`,
   // so the question's worktreeId slot holds the entry id.
-  const hasPendingQuestion = useChatSidebarStore((s) =>
-    Object.values(s.pendingQuestions).some(
-      (q) =>
-        q.answeredAt === undefined &&
-        q.projectId === workspaceId &&
-        q.worktreeId === entry.id,
-    ),
+  // An open approval card blocks the chat the same way, so it shows the
+  // same orange dot (and no spinner).
+  const hasPendingQuestion = useChatSidebarStore(
+    (s) =>
+      Object.values(s.pendingQuestions).some(
+        (q) =>
+          q.answeredAt === undefined &&
+          q.projectId === workspaceId &&
+          q.worktreeId === entry.id,
+      ) || s.badgeKeys.toolApproval.split(',').includes(entryKey),
   );
   // A running turn draws the Working spinner; delegates and provider tasks
   // alone draw the background one (turn-state D15).
@@ -748,11 +706,6 @@ function SidebarWorkEntryRowContent({
               }}
               done={isDone}
               onToggleDone={(status): void => onSetStatus(entry.id, status)}
-              onShare={
-                sharedContainerInviteVisible
-                  ? (): void => setInvitingTeammate(true)
-                  : undefined
-              }
               onArchive={handleArchiveButton}
               archiveTitle={ARCHIVE_TOOLTIP}
               onDelete={handleDeleteButton}
@@ -782,7 +735,6 @@ function SidebarWorkEntryRowContent({
       entry.id,
       isDone,
       onSetStatus,
-      sharedContainerInviteVisible,
       deleteTitle,
       removalDisabledReason,
       selectionBinding,
@@ -870,7 +822,6 @@ function SidebarWorkEntryRowContent({
         backgroundTasks={backgroundTasks}
         hasPendingQuestion={hasPendingQuestion}
         hasUnread={hasUnread}
-        sharedWithTeammates={showSharedBadge}
         pinnedToTop={entryPinned}
         lastActivityAt={earlyAccess ? workEntryRecencyMs(entry) : undefined}
         pinnedSurface={pinnedSurface}
@@ -893,17 +844,6 @@ function SidebarWorkEntryRowContent({
         renderUnreadPreview={renderUnreadPreview}
         creatorSlot={creatorSlot}
       />
-      {invitingTeammate && (
-        <InviteTeammateModal
-          projectId={workspaceId}
-          worktreeId={entry.id}
-          containerType="COWORK_WORK_ENTRY"
-          containerName={entry.title}
-          onClose={() => {
-            setInvitingTeammate(false);
-          }}
-        />
-      )}
       {renaming && (
         <RenameDialog
           title={`Rename ${CHAT_UNIT_LABEL.toLowerCase()}`}
@@ -1527,13 +1467,10 @@ function SidebarCoworkWorkspaceRowImpl({
       // viewer (programmatic activations must not, so this lives on the click
       // handler rather than the selectWorktree funnel).
       openCoworkWorkEntryOnClick(item.id, entryId);
-      // Navigating unconditionally is deliberate here, and is *not* the same
-      // call as `openForkedContainer`, which skips navigation when the
-      // selection fails (see `open-forked-container.test.ts`). There, the user
-      // is elsewhere in the app and landing on the chat page would read as "the
-      // copy opened". Here the user clicked a row in the chat sidebar, so the
-      // chat page plus the failure toast is the recovery surface — the sidebar
-      // they need to retry from is only visible on it.
+      // Navigating unconditionally is deliberate: the user clicked a row in
+      // the chat sidebar, so the chat page plus the failure toast is the
+      // recovery surface — the sidebar they need to retry from is only
+      // visible on it.
       if (useNavigationStore.getState().activePage !== 'chat') {
         navigate('chat');
       }

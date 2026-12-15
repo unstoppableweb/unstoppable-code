@@ -1,4 +1,7 @@
-import type { ExecutionState } from '@canopy/execution-engine/types/pipeline';
+import type {
+  ExecutionState,
+  ExecutionSummary,
+} from '@canopy/execution-engine/types/pipeline';
 import type { PipelineStatusReason } from '@canopy/ui-shared/lib';
 
 export type PipelineRunRowState = {
@@ -377,4 +380,16 @@ export function mergePipelineRunRowEvent(
     ...(rerunContext === undefined ? {} : { rerun_context: rerunContext }),
     ...(pendingPauses === undefined ? {} : { pending_pauses: pendingPauses }),
   };
+}
+
+/** A parent omitted by the archive reader cannot provide navigation to its children. */
+export function archivedRootRuns(
+  runs: readonly ExecutionSummary[],
+): ExecutionSummary[] {
+  const ids = new Set(runs.map((run) => run.id));
+  return runs.filter(
+    (run) =>
+      run.parent_execution_id === undefined ||
+      !ids.has(run.parent_execution_id),
+  );
 }

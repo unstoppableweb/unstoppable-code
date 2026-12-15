@@ -1,4 +1,4 @@
-import { canopyPermissionDeniedError } from '@canopy/core-runtime';
+import { canopyPermissionDeniedError } from '@canopy/core-runtime/runtime/errors';
 import {
   CoreChatUpdateParamsSchema,
   type CanopyCallerDescriptor,

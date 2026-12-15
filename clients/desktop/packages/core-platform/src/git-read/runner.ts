@@ -8,6 +8,7 @@ import type {
   PlatformExecutionProcessServices,
   PlatformExecutionOutput,
 } from '@canopy/core-runtime';
+import { trackSelection } from './selection';
 import { createChildServices } from '../supervision/child';
 import {
   createExecutionProcessServices,
@@ -32,8 +33,10 @@ import {
   type GitReadCommand,
   type GitReadEnvironment,
   type GitReadPlan,
+  gitReadExpiryOf,
   isHostAbsolute,
   isRepositoryCommand,
+  requiresWindowsContainment,
   planGitReadCommand,
   readsWorkingTree,
   searchPath,
@@ -128,6 +131,8 @@ export interface GitReadOutput {
   readonly code: number | null;
   readonly signal: string | null;
   readonly stdout: string;
+  readonly stdoutBytes?: Uint8Array;
+  readonly stdoutTruncated?: boolean;
   readonly stderr: string;
   /** `abandoned`: a group member still held a pipe after the drain window. */
   readonly pipes: 'closed' | 'abandoned';
@@ -305,6 +310,49 @@ class StreamCapture {
   }
 }
 
+/** Raw byte capture for binary blob reads, with optional clean prefix cap. */
+class BinaryCapture {
+  private readonly chunks: Buffer[] = [];
+  private total = 0;
+  overflowed = false;
+  truncated = false;
+
+  constructor(
+    private readonly limit: number,
+    private readonly truncateOnLimit: boolean,
+  ) {}
+
+  /** Returns true when this chunk first crosses `limit`. */
+  write(chunk: Buffer): boolean {
+    if (this.overflowed || this.truncated || chunk.byteLength === 0)
+      return false;
+    const remaining = this.limit - this.total;
+    if (chunk.byteLength <= remaining) {
+      this.chunks.push(Buffer.from(chunk));
+      this.total += chunk.byteLength;
+      return false;
+    }
+    if (this.truncateOnLimit) {
+      if (remaining > 0) {
+        this.chunks.push(Buffer.from(chunk.subarray(0, remaining)));
+        this.total += remaining;
+      }
+      this.truncated = true;
+      return true;
+    }
+    this.overflowed = true;
+    return true;
+  }
+
+  end(): boolean {
+    return false;
+  }
+
+  bytes(): Uint8Array {
+    return Buffer.concat(this.chunks, this.total);
+  }
+}
+
 /**
  * Planning validates `executable`; anything but a string version or identity
  * is none.
@@ -448,7 +496,14 @@ export function createGitReadRunner(
       });
 
       const ops = supervisionFor(plan.env, options.operations);
-      const stdout = new StreamCapture(plan.maxBuffer);
+      const binaryStdout =
+        plan.binary === true
+          ? new BinaryCapture(plan.maxBuffer, plan.truncateOnMaxBuffer === true)
+          : null;
+      const textStdout =
+        binaryStdout === null ? new StreamCapture(plan.maxBuffer) : null;
+      const stdoutSink: StreamCapture | BinaryCapture =
+        binaryStdout ?? textStdout ?? new StreamCapture(plan.maxBuffer);
       const stderr = new StreamCapture(plan.maxBuffer);
       const timers = new Set<ReturnType<typeof setTimeout>>();
       let settled = false;
@@ -500,10 +555,17 @@ export function createGitReadRunner(
         // An unconfirmed root must not keep the host alive.
         if (!confirmed) child.unref();
         const failure = killFailure ?? cause?.error;
+        const truncatedStdout = binaryStdout?.truncated === true;
         const output: GitReadOutput = Object.freeze({
-          code: exit?.code ?? null,
-          signal: exit?.signal ?? null,
-          stdout: stdout.text(),
+          code: truncatedStdout ? 0 : (exit?.code ?? null),
+          signal: truncatedStdout ? null : (exit?.signal ?? null),
+          stdout: textStdout ? textStdout.text() : '',
+          ...(binaryStdout
+            ? {
+                stdoutBytes: binaryStdout.bytes(),
+                stdoutTruncated: truncatedStdout,
+              }
+            : {}),
           stderr: stderr.text(),
           pipes: pipesClosed ? 'closed' : 'abandoned',
         });
@@ -515,7 +577,13 @@ export function createGitReadRunner(
             signal.removeEventListener('abort', listener),
           );
           if (!confirmed)
-            reject(new GitReadError('cleanup_unconfirmed', { failure }));
+            reject(
+              new GitReadError('cleanup_unconfirmed', {
+                failure,
+                // The expiry outlives a kill failure (CAN-9912).
+                expired: gitReadExpiryOf(cause?.error),
+              }),
+            );
           else if (cause) reject(cause.error);
           else settle({ output });
         };
@@ -585,11 +653,15 @@ export function createGitReadRunner(
 
       const capture = (
         stream: NodeJS.ReadableStream | null,
-        sink: StreamCapture,
+        sink: StreamCapture | BinaryCapture,
         name: 'stdout' | 'stderr',
       ): void => {
         const overflow = (crossed: boolean): void => {
           if (!crossed) return;
+          if (sink instanceof BinaryCapture && sink.truncated) {
+            stop();
+            return;
+          }
           fail(new GitReadError('output_limit', { stream: name }));
           stop();
         };
@@ -598,7 +670,7 @@ export function createGitReadRunner(
         // Destroyed or failed pipes end the capture; exit decides the result.
         stream?.on('error', () => undefined);
       };
-      capture(child.stdout, stdout, 'stdout');
+      capture(child.stdout, stdoutSink, 'stdout');
       capture(child.stderr, stderr, 'stderr');
 
       // A stdin failure before the pipes close wins and settles promptly, as
@@ -672,11 +744,20 @@ export function createGitReadRunner(
     const stopBy = request.deadlineAt - timing.cleanupReserveMs;
     if (stopBy <= performance.now())
       throw new GitReadError('deadline_exceeded');
-    const lookup = resolveBareCommand(
-      os,
-      plan.file,
-      searchPath(os, plan.env),
-      isExecutable,
+    // A PATH stat (notably where.exe on a UNC share) cannot be cancelled.
+    // Charge the raw lookup through settlement, even if waitWithin wins.
+    const lookup = trackSelection(
+      resolveBareCommand(
+        os,
+        plan.file,
+        searchPath(os, plan.env),
+        (candidate) => {
+          signals.forEach((signal) => signal.throwIfAborted());
+          if (performance.now() >= stopBy)
+            throw new GitReadError('deadline_exceeded');
+          return isExecutable(candidate);
+        },
+      ),
     );
     const found = await waitWithin(lookup, stopBy, signals);
     if ('aborted' in found) throw found.aborted;
@@ -702,6 +783,7 @@ export function createGitReadRunner(
     kind: GitReadCommand['kind'],
     plan: GitReadPlan,
     request: GitReadRequest,
+    containedOnly = false,
   ): Promise<GitReadOutput> {
     const signals = signalsOf(request);
     signals.forEach((signal) => signal.throwIfAborted());
@@ -728,11 +810,22 @@ export function createGitReadRunner(
         { os: 'win32', nativePath: options.nativePath, windowsLauncher },
         { onRootTreeEmpty: observe },
       );
-    const stdout = new StreamCapture(plan.maxBuffer);
+    const binaryStdout =
+      plan.binary === true
+        ? new BinaryCapture(plan.maxBuffer, plan.truncateOnMaxBuffer === true)
+        : null;
+    const textStdout =
+      binaryStdout === null ? new StreamCapture(plan.maxBuffer) : null;
+    const stdoutSink: StreamCapture | BinaryCapture =
+      binaryStdout ?? textStdout ?? new StreamCapture(plan.maxBuffer);
     const stderr = new StreamCapture(plan.maxBuffer);
+    let signalTruncated: (() => void) | undefined;
+    const stdoutTruncatedPromise = new Promise<'truncated'>((resolve) => {
+      signalTruncated = (): void => resolve('truncated');
+    });
     const capture = async (
       stream: PlatformExecutionOutput | null,
-      sink: StreamCapture,
+      sink: StreamCapture | BinaryCapture,
       name: 'stdout' | 'stderr',
     ): Promise<void> => {
       if (!stream) return;
@@ -745,11 +838,17 @@ export function createGitReadRunner(
         }
         const overflow = sink.write(Buffer.from(chunk));
         stream.acknowledge(chunk.byteLength);
-        if (overflow) throw new GitReadError('output_limit', { stream: name });
+        if (overflow) {
+          if (sink instanceof BinaryCapture && sink.truncated) {
+            signalTruncated?.();
+            return;
+          }
+          throw new GitReadError('output_limit', { stream: name });
+        }
       }
     };
     type CapturedRoot = {
-      readonly outcome: ExecutionProcessRootExit;
+      readonly outcome: ExecutionProcessRootExit | 'truncated';
       readonly captured: Promise<void>;
     };
     type NotStarted = { readonly notStarted: ExecutionProcessError };
@@ -766,7 +865,7 @@ export function createGitReadRunner(
           async (child): Promise<CapturedRoot> => {
             const captured = activity.track(
               Promise.all([
-                capture(child.stdout, stdout, 'stdout'),
+                capture(child.stdout, stdoutSink, 'stdout'),
                 capture(child.stderr, stderr, 'stderr'),
               ]).then(() => undefined),
             );
@@ -783,12 +882,14 @@ export function createGitReadRunner(
             const outcome = await Promise.race([
               rootExited,
               completed,
+              stdoutTruncatedPromise,
               captured.then(() => rootExited),
             ]);
             if (
-              outcome.kind !== 'exited' ||
-              outcome.code === null ||
-              outcome.code === 259
+              outcome !== 'truncated' &&
+              (outcome.kind !== 'exited' ||
+                outcome.code === null ||
+                outcome.code === 259)
             )
               closure?.unsafe();
             return { outcome, captured };
@@ -816,25 +917,47 @@ export function createGitReadRunner(
       result = { value: exited.value };
     } else {
       const root = exited.value;
-      // Like POSIX, exit ends the command cap; only the drain window remains.
-      const drained = await waitWithin(
-        root.captured,
-        Math.min(performance.now() + timing.drainMs, request.deadlineAt),
-        signals,
-      );
-      if ('value' in drained || 'expired' in drained) {
-        const pipes = 'value' in drained ? 'closed' : 'abandoned';
-        if (pipes === 'abandoned') closure?.unsafe();
+      if (root.outcome === 'truncated' && binaryStdout) {
         result = {
           value: Object.freeze({
-            code: root.outcome.code,
-            signal: root.outcome.signal,
-            stdout: stdout.text(),
+            code: 0,
+            signal: null,
+            stdout: '',
+            stdoutBytes: binaryStdout.bytes(),
+            stdoutTruncated: true,
             stderr: stderr.text(),
-            pipes,
+            pipes: 'abandoned',
           }),
         };
-      } else result = drained;
+      } else {
+        // Like POSIX, exit ends the command cap; only the drain window remains.
+        const drained = await waitWithin(
+          root.captured,
+          Math.min(performance.now() + timing.drainMs, request.deadlineAt),
+          signals,
+        );
+        if ('value' in drained || 'expired' in drained) {
+          const pipes = 'value' in drained ? 'closed' : 'abandoned';
+          if (pipes === 'abandoned') closure?.unsafe();
+          const rootOutcome =
+            root.outcome === 'truncated' ? null : root.outcome;
+          result = {
+            value: Object.freeze({
+              code: rootOutcome?.code ?? 0,
+              signal: rootOutcome?.signal ?? null,
+              stdout: textStdout ? textStdout.text() : '',
+              ...(binaryStdout
+                ? {
+                    stdoutBytes: binaryStdout.bytes(),
+                    stdoutTruncated: binaryStdout.truncated,
+                  }
+                : {}),
+              stderr: stderr.text(),
+              pipes,
+            }),
+          };
+        } else result = drained;
+      }
     }
     const failure =
       'aborted' in result
@@ -889,6 +1012,9 @@ export function createGitReadRunner(
       const { value } = result;
       if ('notStarted' in value) {
         if (cleanupAbort) throw cleanupAbort.reason;
+        // CAN-9912: nothing ran; a contained-only read is refused, never run
+        // outside the job.
+        if (containedOnly) throw new GitReadError('unsupported_command');
         // Unconfirmed launch records keep the runner non-idle; the read still runs.
         return outputOf(
           execute(
@@ -913,6 +1039,8 @@ export function createGitReadRunner(
     if (!confirmed)
       throw new GitReadError('cleanup_unconfirmed', {
         failure: 'error' in cleaned ? cleaned.error : failure,
+        // The expiry outlives a failed shutdown (CAN-9912).
+        expired: 'expired' in result ? gitReadExpiryOf(failure) : undefined,
       });
     if ('aborted' in result) throw result.aborted;
     if ('expired' in result) throw failure;
@@ -1107,7 +1235,12 @@ export function createGitReadRunner(
       checked,
     );
     if (os === 'win32' && isRepositoryCommand(command.kind))
-      return executeWindowsRepository(command.kind, plan, checked);
+      return executeWindowsRepository(
+        command.kind,
+        plan,
+        checked,
+        requiresWindowsContainment(command),
+      );
     return outputOf(
       execute(
         command.kind,

@@ -4,6 +4,7 @@ import {
   selectedOrganizationId,
 } from './advisor-sharing-actions-host';
 import { mainPipelineReadPort } from './pipeline-read-port';
+import { loadCanopyCloudAccount } from '../lib/canopy-cloud-account-store';
 
 /**
  * The owners behind App Advisor's automation sharing actions (CAN-6003 part
@@ -38,11 +39,7 @@ export function mainAdvisorAutomationSharingHost(): AdvisorAutomationSharingHost
         request,
       ),
     accountCapabilities: async () =>
-      (
-        await (
-          await import('../lib/canopy-cloud-account-store')
-        ).loadCanopyCloudAccount()
-      )?.capabilities ?? [],
+      (await loadCanopyCloudAccount())?.capabilities ?? [],
     pipelines: mainPipelineReadPort,
     sharesChatAsWorkflow: () => true,
   };

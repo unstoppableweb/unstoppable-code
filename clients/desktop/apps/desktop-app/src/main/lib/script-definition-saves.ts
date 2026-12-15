@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   CORE_SCRIPT_GRANTS,
   CoreScriptTargetSchema,

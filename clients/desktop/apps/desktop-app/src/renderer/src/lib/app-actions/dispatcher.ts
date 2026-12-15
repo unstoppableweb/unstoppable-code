@@ -25,6 +25,7 @@ import {
 } from '@canopy/desktop-shared/lib/workflow-target';
 import { portablePipelineTriggerTypes } from '@canopy/protocol/pipelines';
 import { APP_ADVISOR_BOT_ID, isBotId } from '@canopy/protocol/chat-targets';
+import { findActiveCustomBot } from '@canopy/app-state/bots';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import {
   inlineFailureReason,
@@ -77,6 +78,12 @@ import {
   requestShare,
   useShareRequestStore,
 } from '@/stores/shareRequestStore';
+import { useBotShareDialogStore } from '@/stores/botShareDialogStore';
+import { botsExperimentOn } from '@/stores/chat/bot-write-admission';
+import {
+  ensureLabsExperimentsSubscription,
+  useLabsExperimentsStore,
+} from '@/stores/labsExperimentsStore';
 import { isMcpOAuthBrowserScope } from '@canopy/execution-engine/types/browser';
 import { dispatchChatHarnessAction } from '@/lib/chat-harness-actions';
 import {
@@ -97,7 +104,6 @@ import {
   openPipelineExecutionPanel,
   type OpenPipelineExecutionResult,
 } from '@/lib/panels/open-pipeline-execution';
-import { sharedContainerCanView } from '@/lib/shared-containers/panel-allowlist';
 import { isProjectStartPage } from '@canopy/protocol/start-page';
 import {
   browserReadTargetFailure,
@@ -446,8 +452,6 @@ import { isClaudeBackedChatTab } from '@/lib/chat-provider';
 import { isCoworkChatTarget } from '@/lib/cowork';
 import { hydratePersistedChatTab } from '@/lib/chatTabPersistence';
 import { useArchivedContainersStore } from '@/stores/archivedContainersStore';
-import { useSharedContainerReplicasStore } from '@/stores/sharedContainerReplicasStore';
-import { openSharedContainerInOwningContext } from '@/lib/openSharedContainerInOwningContext';
 import {
   openArchivedContainerSurface,
   openArchivedOverviewSurface,
@@ -478,8 +482,6 @@ import {
 import { importSharedSkill } from '@/lib/sharedSkillImport';
 import { resolveSharedResourceErrorMessage } from '@/lib/sharedResourceErrors';
 import { requestBrowserPanel } from '@/lib/browserPanelActivation';
-import { requestSharedContainerRevocationConfirmation } from '@/lib/sharedContainerRevocationConfirmationEvents';
-import { requestSharedContainerInvite } from '@/lib/sharedContainerInviteEvents';
 import {
   IN_APP_BROWSER_INVALID_URL_MESSAGE,
   isFileBrowserUrl,
@@ -526,12 +528,25 @@ import { chatBackendFor } from '@/stores/chat/backend';
 
 /**
  * A worktree failure as an agent reads it: the reason behind our sentence,
- * so it can tell a branch conflict from running setup.
+ * so it can tell a branch conflict from running setup. A stable build sends
+ * a classified error's code as its reason (CAN-10101); the agent then reads
+ * the catalog sentence, such as a Bot's work limit, instead of the bare code.
  */
 function worktreeFailureAgentText(
   failure: InlineFailure | null,
 ): string | null {
-  return inlineFailureReason(failure) ?? inlineFailureText(failure);
+  const reason = inlineFailureReason(failure);
+  const error = failure?.error;
+  if (
+    error !== undefined &&
+    typeof error !== 'string' &&
+    error.kind !== 'defect' &&
+    reason === error.code
+  )
+    return error.copy.description
+      ? `${error.copy.title} ${error.copy.description}`
+      : error.copy.title;
+  return reason ?? inlineFailureText(failure);
 }
 
 /**
@@ -715,6 +730,7 @@ const SETTINGS_SECTIONS = new Set([
   'ollama',
   'account-proxy',
   'git',
+  'linear',
   'plan-detection',
   'applications',
   'mcp',
@@ -794,15 +810,6 @@ const WORKTREE_GIT_ACTIONS = new Set<WorktreeGitAction>([
 ]);
 
 const CLOUD_NAME = `${brandText.appName} Cloud`;
-
-const SHARED_CONTAINERS_DISABLED_MESSAGE =
-  'Shared containers are not available.';
-
-function isSharedContainerRecipientEnabled(): boolean {
-  return useFeatureFlagsStore
-    .getState()
-    .isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers.key);
-}
 
 function claudeSettingsUnavailableError(): AppAdvisorActionError {
   return {
@@ -3723,34 +3730,6 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
       return (
         requireStrings(action, ['projectId', 'worktreeId', 'chatId']) ?? valid()
       );
-    case 'shared-containers.open_invite':
-      return (
-        requireStrings(action, ['projectId', 'worktreeId']) ??
-        (action.containerType !== 'CODE_WORKTREE' &&
-        action.containerType !== 'COWORK_WORK_ENTRY'
-          ? invalid('containerType')
-          : action.audience !== undefined &&
-              action.audience !== 'team' &&
-              action.audience !== 'organization' &&
-              action.audience !== 'public'
-            ? invalid('audience')
-            : valid())
-      );
-    case 'shared-containers.revoke_recipient':
-      // `organizationId` is absent for a personal container.
-      return (
-        requireStrings(action, ['containerId', 'recipientId']) ??
-        optionalStrings(action, ['organizationId']) ??
-        valid()
-      );
-    case 'shared-containers.open_received':
-      return (
-        requireStrings(action, ['containerId']) ??
-        optionalStrings(action, ['organizationId']) ??
-        valid()
-      );
-    case 'shared-containers.retry_received':
-      return requireStrings(action, ['containerId']) ?? valid();
     default:
       return { ok: false, message: `Unsupported action type ${type}.` };
   }
@@ -8725,6 +8704,90 @@ async function shareCustomSkillResult(
   }
 }
 
+const BOTS_OFF_SHARE_REFUSAL: AppAdvisorActionError = {
+  code: 'missing_capability',
+  message:
+    'Bots is off in Labs, so a Bot cannot be shared. The person can turn on Bots in Settings, then ask again.',
+};
+
+/**
+ * Opens a Bot's Share dialog for an agent (CAN-9548). Only the person's own
+ * active custom Bots open, and only while Bots is on in Labs; the default Bot
+ * is never shared. Opening shares nothing: the person picks who can see it
+ * and confirms in the dialog. Refusals never repeat the requested id.
+ */
+async function openBotShareDialogResult(botId: string): Promise<{
+  ok: boolean;
+  result?: AppAdvisorJson;
+  error?: AppAdvisorActionError;
+}> {
+  // No wait for Labs: a request that arrives before this window has its
+  // first Labs snapshot is refused for a retry, so a dialog never opens
+  // after the agent was already told the call timed out.
+  ensureLabsExperimentsSubscription();
+  if (!useLabsExperimentsStore.getState().hydrated)
+    return {
+      ok: false,
+      error: {
+        code: 'execution_failed',
+        message: 'This window is still starting. Try again.',
+        retryable: true,
+      },
+    };
+  if (!botsExperimentOn()) return { ok: false, error: BOTS_OFF_SHARE_REFUSAL };
+  if (botId === APP_ADVISOR_BOT_ID)
+    return {
+      ok: false,
+      error: {
+        code: 'invalid_target',
+        message:
+          "The default Bot can't be shared. Name one of the person's own custom Bots.",
+      },
+    };
+  // A fresh registry read: the Bot must be one of the person's own custom
+  // Bots and still active, never a Bot named by a share link.
+  const snapshot = (await ipcCanopyClient.bots?.list()) ?? {
+    status: 'unavailable',
+  };
+  if (snapshot.status !== 'ready')
+    return botsExperimentOn()
+      ? {
+          ok: false,
+          error: {
+            code: 'execution_failed',
+            message: "The person's Bots could not be read. Try again.",
+            retryable: true,
+          },
+        }
+      : { ok: false, error: BOTS_OFF_SHARE_REFUSAL };
+  if (findActiveCustomBot(snapshot, botId) === null)
+    return {
+      ok: false,
+      error: {
+        code: 'not_found',
+        message:
+          "No active custom Bot of the person's matches this id. Use bots.list for their custom Bots' ids.",
+      },
+    };
+  if (!useBotShareDialogStore.getState().open(botId))
+    return {
+      ok: false,
+      error: {
+        code: 'surface_unavailable',
+        message:
+          "The Bot's Share dialog is not available in this window yet. Try again.",
+        retryable: true,
+      },
+    };
+  return {
+    ok: true,
+    result: {
+      message:
+        'Share dialog requested for this Bot. The user chooses who can see it and confirms in the app; nothing is shared until they do.',
+    },
+  };
+}
+
 /**
  * Asks the mounted share host for the common skill or plugin dialog. Unlike
  * `skills.share_custom`, nothing is published here: the user picks the
@@ -8738,6 +8801,9 @@ async function openShareDialogResult(
   result?: AppAdvisorJson;
   error?: AppAdvisorActionError;
 }> {
+  // The Bot dialog has its own host (CAN-9548), not the common share host.
+  if (action.target.kind === 'bot')
+    return openBotShareDialogResult(action.target.botId);
   if (!canServeShare(useShareRequestStore.getState(), action.target)) {
     return {
       ok: false,
@@ -9919,6 +9985,23 @@ function createdProjectOpens(request: AppAdvisorActionRequest): boolean {
 }
 
 /**
+ * CAN-10087: names the relay a create runs for, so main records a calling
+ * Bot from its own relay record. Main ignores a reference it did not relay.
+ */
+function relayedActionOf(request: AppAdvisorActionRequest): {
+  relayedAction?: { requestId: string; originChatId: string };
+} {
+  return request.originChatTabId
+    ? {
+        relayedAction: {
+          requestId: request.requestId,
+          originChatId: request.originChatTabId,
+        },
+      }
+    : {};
+}
+
+/**
  * Creates the member's own private Cowork project in the selected
  * organization (CAN-3453) through the same store method the Add project
  * dialog uses, then opens it when `open` (see `createdProjectOpens`). Never
@@ -10696,19 +10779,22 @@ async function routeAction(
     case 'navigation.go_back':
     case 'navigation.go_forward': {
       // CAN-9059: Back on the docked Orchestrator page closes it, and reports
-      // success only when main says this request closed it.
+      // success only when main says this request closed it. CAN-9261: it
+      // steps history only when main says the page was already hidden.
       const dockClose =
         action.type === 'navigation.go_back'
           ? closeDockedAppAdvisorForBack()
           : null;
       if (dockClose !== null) {
-        const closed = await dockClose;
+        const outcome = await dockClose;
         // No history write marks the envelope stale for a dock close, so
         // re-read it before the response captures it.
         useCurrentUiStateStore.getState().recomputeEnvelope();
-        // The store applied main's reply before `dockClose` settled. If the
-        // page was already hidden, this Back steps history below instead.
-        if (!closed && useAppAdvisorStore.getState().open) {
+        // CAN-9261: only main's `already_hidden` lets this Back step history
+        // below; the store applied main's reply (not docked) before
+        // `dockClose` settled. Any other refusal (a floating panel still
+        // painting, a separate window) keeps the cursor.
+        if (outcome === 'refused') {
           return {
             ok: false,
             error: {
@@ -10718,7 +10804,7 @@ async function routeAction(
             },
           };
         }
-        if (closed) {
+        if (outcome === 'closed') {
           return {
             ok: true,
             result: { page: useNavigationStore.getState().activePage },
@@ -11581,6 +11667,7 @@ async function routeAction(
           select: false,
           background: !createdProjectOpens(request),
           ...linkCreateOptions,
+          ...relayedActionOf(request),
         });
       if (!created)
         return {
@@ -11646,6 +11733,7 @@ async function routeAction(
           background: !(action.select ?? createdProjectOpens(request)),
           ...resolved.createOptions,
           ...(action.baseBranch ? { baseBranch: action.baseBranch } : {}),
+          ...relayedActionOf(request),
         });
       if (!created) {
         const state = useProjectsStore.getState();
@@ -15456,7 +15544,7 @@ async function routeAction(
           id: action.id,
           enabled: false,
         });
-        return resolveAutomationMutation(result, action.type);
+        return await resolveAutomationMutation(result, action.type);
       } catch (error: unknown) {
         return automationExecutionFailure(error);
       }
@@ -15464,7 +15552,7 @@ async function routeAction(
     case 'automation.delete': {
       try {
         const result = await window.api.automations.delete({ id: action.id });
-        return resolveAutomationMutation(result);
+        return await resolveAutomationMutation(result);
       } catch (error: unknown) {
         return automationExecutionFailure(error);
       }
@@ -15494,287 +15582,10 @@ async function routeAction(
           return rejectAdvisorAutomationPolicy(policyError);
         }
         const result = await window.api.automations.runNow({ id: action.id });
-        return resolveAutomationMutation(result);
+        return await resolveAutomationMutation(result);
       } catch (error: unknown) {
         return automationExecutionFailure(error);
       }
-    }
-    case 'shared-containers.open_invite': {
-      // Opening the modal is not a share. The user still picks a recipient and
-      // confirms the disclosure inside it, so this action deliberately stops
-      // at "the invite surface is on screen".
-      if (
-        !useFeatureFlagsStore
-          .getState()
-          .isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers.key)
-      ) {
-        return {
-          ok: false,
-          error: {
-            code: 'surface_unavailable',
-            message: SHARED_CONTAINERS_DISABLED_MESSAGE,
-          },
-        };
-      }
-      await ensureProjectsHydrated();
-      const workspace = getWorkspaceOrError(action.projectId);
-      if ('error' in workspace) {
-        return { ok: false, error: workspace.error };
-      }
-      if (action.containerType === 'COWORK_WORK_ENTRY') {
-        if (workspace.type !== 'cowork') {
-          return {
-            ok: false,
-            error: {
-              code: 'invalid_target',
-              message: `Project ${action.projectId} is not a cowork project, so it has no Work Entries.`,
-            },
-          };
-        }
-        const { entries } = await window.api.workEntries.list({
-          projectId: action.projectId,
-        });
-        if (!entries.some((entry) => entry.id === action.worktreeId)) {
-          return {
-            ok: false,
-            error: {
-              code: 'not_found',
-              message: `Work Entry ${action.worktreeId} was not found in cowork project ${action.projectId}.`,
-            },
-          };
-        }
-      } else {
-        if (workspace.type === 'cowork') {
-          return {
-            ok: false,
-            error: {
-              code: 'invalid_target',
-              message: `Project ${action.projectId} is a cowork project and has no git worktrees.`,
-            },
-          };
-        }
-        if (
-          !workspace.worktrees.some(
-            (candidate) => candidate.uuid === action.worktreeId,
-          )
-        ) {
-          return {
-            ok: false,
-            error: {
-              code: 'not_found',
-              message: `Worktree ${action.worktreeId} was not found in project ${action.projectId}.`,
-            },
-          };
-        }
-      }
-      // The owning sidebar row renders the modal, and a collapsed workspace
-      // only keeps its selected row mounted — expand first so the requested
-      // row exists to render it.
-      if (workspace.collapsed) {
-        await useProjectsStore.getState().toggleCollapsed(action.projectId);
-      }
-      const inviteOpened = requestSharedContainerInvite({
-        projectId: action.projectId,
-        worktreeId: action.worktreeId,
-        containerType: action.containerType,
-        ...(action.audience ? { audience: action.audience } : {}),
-      });
-      if (!inviteOpened) {
-        return {
-          ok: false,
-          error: {
-            code: 'surface_unavailable',
-            message: 'The teammate invite dialog is not currently available.',
-            retryable: true,
-          },
-        };
-      }
-      return {
-        ok: true,
-        result: {
-          projectId: action.projectId,
-          worktreeId: action.worktreeId,
-          containerType: action.containerType,
-          opened: true,
-        },
-      };
-    }
-    case 'shared-containers.revoke_recipient': {
-      const confirmationOpened = requestSharedContainerRevocationConfirmation({
-        containerId: action.containerId,
-        recipientId: action.recipientId,
-        ...(action.organizationId
-          ? { organizationId: action.organizationId }
-          : {}),
-      });
-      if (!confirmationOpened) {
-        return {
-          ok: false,
-          error: {
-            code: 'surface_unavailable',
-            message:
-              'The teammate access confirmation dialog is not currently available.',
-            retryable: true,
-          },
-        };
-      }
-      return {
-        ok: true,
-        result: {
-          containerId: action.containerId,
-          recipientId: action.recipientId,
-          organizationId: action.organizationId ?? null,
-          confirmationOpened: true,
-        },
-      };
-    }
-    case 'shared-containers.open_received': {
-      if (!isSharedContainerRecipientEnabled()) {
-        return {
-          ok: false,
-          error: {
-            code: 'surface_unavailable',
-            message: SHARED_CONTAINERS_DISABLED_MESSAGE,
-          },
-        };
-      }
-      const sharedStore = useSharedContainerReplicasStore.getState();
-      const entry = sharedStore.entries.find(
-        (candidate) =>
-          candidate.container.id === action.containerId &&
-          candidate.organizationId === action.organizationId,
-      );
-      if (!entry) {
-        return {
-          ok: false,
-          error: {
-            code: 'not_found',
-            message: `Received shared container ${action.containerId} was not found.`,
-          },
-        };
-      }
-      if (!sharedContainerCanView(entry.container.capabilities)) {
-        return {
-          ok: false,
-          error: {
-            code: 'surface_unavailable',
-            message: 'This shared container is not available to view.',
-          },
-        };
-      }
-      // Accepting a share is the user's decision, not the assistant's: it
-      // authorizes cloning the publisher's repositories onto this machine.
-      // Advisor can point at the invitation; it cannot consent on their behalf.
-      if (!sharedStore.acceptedIds.includes(action.containerId)) {
-        return {
-          ok: false,
-          error: {
-            code: 'surface_unavailable',
-            message:
-              'This share is still an invitation. Ask the user to accept it in the "Shared with you" sidebar section first, which is what authorizes downloading it to this device.',
-          },
-        };
-      }
-      try {
-        await openSharedContainerInOwningContext({
-          mode: 'open',
-          resolveAccess: () =>
-            Promise.resolve({
-              ...entry.container,
-              ...(entry.organizationId
-                ? { organizationId: entry.organizationId }
-                : {}),
-              ...(entry.access ? { access: entry.access } : {}),
-            }),
-        });
-      } catch (error) {
-        return {
-          ok: false,
-          error: {
-            code: 'execution_failed',
-            message:
-              error instanceof Error
-                ? error.message
-                : 'The received share did not open.',
-            retryable: true,
-          },
-        };
-      }
-      const viewer = useSharedContainerReplicasStore.getState().viewer;
-      if (viewer?.containerId !== action.containerId || viewer.openError) {
-        return {
-          ok: false,
-          error: {
-            code: 'execution_failed',
-            message: viewer?.openError ?? 'The received share did not open.',
-            retryable: true,
-          },
-        };
-      }
-      return {
-        ok: true,
-        result: {
-          containerId: action.containerId,
-          ...(action.organizationId
-            ? { organizationId: action.organizationId }
-            : {}),
-          status: viewer.replica?.status ?? 'loading',
-        },
-      };
-    }
-    case 'shared-containers.retry_received': {
-      if (!isSharedContainerRecipientEnabled()) {
-        return {
-          ok: false,
-          error: {
-            code: 'surface_unavailable',
-            message: SHARED_CONTAINERS_DISABLED_MESSAGE,
-          },
-        };
-      }
-      const sharedStore = useSharedContainerReplicasStore.getState();
-      if (sharedStore.viewer?.containerId !== action.containerId) {
-        return {
-          ok: false,
-          error: {
-            code: 'invalid_target',
-            message: `Received shared container ${action.containerId} is not open.`,
-          },
-        };
-      }
-      const entry = sharedStore.entries.find(
-        (candidate) =>
-          candidate.container.id === action.containerId &&
-          candidate.organizationId === sharedStore.viewer?.organizationId,
-      );
-      if (!sharedContainerCanView(entry?.container.capabilities)) {
-        return {
-          ok: false,
-          error: {
-            code: 'surface_unavailable',
-            message: 'This shared container is not available to view.',
-          },
-        };
-      }
-      await sharedStore.retryContainer();
-      const viewer = useSharedContainerReplicasStore.getState().viewer;
-      if (viewer?.openError) {
-        return {
-          ok: false,
-          error: {
-            code: 'execution_failed',
-            message: viewer.openError,
-            retryable: true,
-          },
-        };
-      }
-      return {
-        ok: true,
-        result: {
-          containerId: action.containerId,
-          status: viewer?.replica?.status ?? 'loading',
-        },
-      };
     }
     case 'browser.profile.preview_clear':
     case 'browser.profile.clear':

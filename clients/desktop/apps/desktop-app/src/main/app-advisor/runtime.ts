@@ -4,7 +4,7 @@ import {
 } from '../automations/schedule-mutation-policy';
 import { createChatHistoryActionFamily } from '@canopy/agent-actions/families/chat-history';
 import { desktopChatHistoryPort } from '../agent-actions/desktop-chat-history-port';
-import { windowAgentInterfacePort } from '../agents/agent-interface-port';
+import { windowAgentInterfacePort } from '../agent-host-adapters/window-agent-interface-port';
 import {
   isTranscriptReadActionType,
   dispatchAdvisorTranscriptRead,
@@ -21,7 +21,7 @@ import {
   isAgentChatSendError,
 } from '../agent-messaging/send-orchestration';
 import { resolveWorkEntryForChat } from '../lib/cowork-work-entries';
-import { resolveAuthorizedChat } from '../project-discovery/chat-target';
+import { resolveAuthorizedChatTarget } from '../project-discovery/chat-target';
 import { DiscoveryError } from '../project-discovery/errors';
 import type { ProjectDiscoveryCaller } from '../project-discovery';
 import {
@@ -40,6 +40,7 @@ import {
   agentArtifactsForActionResult,
   withAgentArtifacts,
 } from '@canopy/desktop-shared/lib/agent-artifacts';
+import { BOT_SHARE_NEEDS_THIS_COMPUTER } from '@canopy/desktop-shared/lib/sharing-action-schema';
 import { isDelegationReadAction } from './delegation-read-actions';
 import { isAdvisorDelegationControlAction } from './advisor-delegation-control';
 import { isAdvisorPipelineAction } from './advisor-pipeline-actions';
@@ -118,6 +119,7 @@ import type { PipelineYamlReadResult } from '../canopy-tools/pipeline-yaml-reade
 import {
   getCachedAppAdvisorUiStateForChat,
   requestAppAdvisorRendererTool,
+  routeRendererToolRequest,
   takeAppAdvisorAnswerProvenance,
   takeAppAdvisorRemoteAnswer,
   requestCurrentAppAdvisorUiStateThroughLease,
@@ -162,6 +164,10 @@ import { appAdvisorActionDisposition } from '@canopy/desktop-shared/lib/app-advi
 import { APP_ADVISOR_ACTION_TEXTS } from './action-router';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { createApprovalSession } from '../approvals/approval-service';
+import {
+  installedItemUninstallApproval,
+  installedItemUninstallCheck,
+} from '../installed-items/installed-item-approval';
 import {
   advisorChatActionError,
   dispatchAdvisorChatAction,
@@ -267,7 +273,6 @@ const ACTION_WORKTREE_FIELDS: Partial<
   'plan.share': [['worktreeId', 'projectId']],
   'runs.share': [['worktreeId', 'projectId']],
   'runs.unshare': [['worktreeId', 'projectId']],
-  'shared-containers.open_invite': [['worktreeId', 'projectId']],
   'pipeline.list': [['worktreeId', 'projectId']],
   'pipeline.get': [['worktreeId', 'projectId']],
   'pipeline.execution_list_for_worktree': [['worktreeId', 'projectId']],
@@ -527,6 +532,14 @@ function resolveSnapshotWorktree(
   return { projectId: selected.projectId, worktreeId: selected.worktreeId };
 }
 
+/**
+ * WatchCommand's refusal when its chat has no folder to run the command in:
+ * no worktree is selected, or the selection is a Bot, whose own folder runs
+ * no command (CAN-9632). Fixed copy that never names the command (CAN-9797).
+ */
+export const NO_COMMAND_FOLDER_REFUSAL =
+  'This chat has no project worktree to run the command in. Select a project worktree, then watch the command.';
+
 async function resolveWorktreeToolTarget(
   projectId: string | undefined,
   worktreeId: string | undefined,
@@ -686,7 +699,6 @@ export function createAppAdvisorToolRuntime(
     kind: 'app_advisor',
     chatId: destination.chatId,
   };
-  const providerType = context?.providerType;
   let rememberedInterfaceTools: readonly InterfaceToolName[] | undefined;
   const boundInterfaceTools = async (): Promise<readonly InterfaceToolName[]> =>
     rememberedInterfaceTools ??
@@ -812,6 +824,7 @@ export function createAppAdvisorToolRuntime(
                 // Chat attribution so the pending-request registry can surface
                 // this question on the owning chat's portal summary (CAN-2565).
                 chatId: destination.chatId,
+                originWorktreeId: destination.worktreeId,
                 // A custom Bot's question opens that Bot (BOTS-09).
                 ...(isBotProjectId(destination.projectId)
                   ? { originProjectId: destination.projectId }
@@ -1389,7 +1402,9 @@ export function createAppAdvisorToolRuntime(
           readTabs: (projectId, worktreeId) =>
             reads.readTabs(projectId, worktreeId),
           sendToChat: async (target, text) => {
-            const authorized = await resolveAuthorizedChat(
+            // CAN-10128: the route-following target read; the send re-checks
+            // admission at its commit.
+            const authorized = await resolveAuthorizedChatTarget(
               {
                 projectId: target.projectId,
                 taskId: target.worktreeId,
@@ -1397,7 +1412,7 @@ export function createAppAdvisorToolRuntime(
               },
               { kind: 'app_advisor', chatId: destination.chatId },
             );
-            if (!authorized.row.capabilities.canSend)
+            if (!authorized.acceptsInput)
               throw new Error('This chat cannot receive messages.');
             await dispatchAgentChatSend(
               chatSendActionSchema.parse({
@@ -1499,6 +1514,7 @@ export function createAppAdvisorToolRuntime(
               chatId: destination.chatId,
             },
             requestKey: requestId,
+            ...(signal ? { signal } : {}),
           },
         );
         return { ...result, requestId };
@@ -1574,7 +1590,7 @@ export function createAppAdvisorToolRuntime(
         try {
           let control: z.output<typeof projectMessageControlActionSchema>;
           if (legacy) {
-            const target = await resolveAuthorizedChat(
+            const target = await resolveAuthorizedChatTarget(
               {
                 projectId: action.projectId,
                 taskId: action.worktreeId,
@@ -1660,14 +1676,8 @@ export function createAppAdvisorToolRuntime(
             control,
             {
               ...context,
-              // CAN-7370: the card shows where the Advisor's other cards do.
-              scheduleChangeAsk: {
-                toolUseId: requestId,
-                ...(signal ? { signal } : {}),
-                ...(providerType ? { provider: providerType } : {}),
-                approvalWindow: () =>
-                  surfaces.getAppAdvisorWindow() ?? surfaces.getMainWindow(),
-              },
+              // A stopped turn schedules nothing.
+              ...(signal ? { signal } : {}),
             },
           );
           return {
@@ -1745,7 +1755,7 @@ export function createAppAdvisorToolRuntime(
                 ok: false,
                 error: { code: 'not_found', message: 'Chat was not found.' },
               };
-            const target = await resolveAuthorizedChat(
+            const target = await resolveAuthorizedChatTarget(
               {
                 projectId: action.projectId,
                 taskId: owner.entryId,
@@ -1753,7 +1763,7 @@ export function createAppAdvisorToolRuntime(
               },
               { kind: 'app_advisor', chatId: destination.chatId },
             );
-            if (!target.row.capabilities.canSend)
+            if (!target.acceptsInput)
               return {
                 requestId,
                 ok: false,
@@ -2194,7 +2204,7 @@ export function createAppAdvisorToolRuntime(
           input: { ...createWithInlineWatchers.input, enabled: false },
         };
       }
-      // automation.run_now completes the dispatched run before the action
+      // automation.run_now reports the run to watchers before the action
       // returns, so its inline watchers must be armed BEFORE the dispatch —
       // and the two must stay atomic: if arming fails, do not run the
       // automation unwatched. Watchers match the automation's next run, not
@@ -2256,7 +2266,7 @@ export function createAppAdvisorToolRuntime(
       const dispatchAutomation = async (
         resourceAction: AppAdvisorAction,
         /** Host-only: this create's own enable after its inline watchers. */
-        approvedScheduleChange = false,
+        hostFollowUp = false,
       ): Promise<AppAdvisorActionResponse> => {
         const {
           appAdvisorAutomationRuntime,
@@ -2284,22 +2294,28 @@ export function createAppAdvisorToolRuntime(
         return dispatchAgentResourceAction(resourceAction, {
           ...appAdvisorAutomationRuntime(destination, surfaces.getMainWindow),
           ...(signal ? { signal } : {}),
-          // CAN-7370: a schedule change asks where the Advisor's other
-          // cards show (CAN-7262).
-          scheduleChangeAsk: {
-            toolUseId: requestId,
-            ...(context?.providerType
-              ? { provider: context.providerType }
-              : {}),
-            getWindow: () =>
-              surfaces.getAppAdvisorWindow() ?? surfaces.getMainWindow(),
-            ...(approvedScheduleChange ? { approved: true } : {}),
-            ...(createWithInlineWatchers
-              ? { requestedEnabled: requestedCreateEnabled }
-              : {}),
-          },
+          ...(hostFollowUp
+            ? { scheduleChange: { hostFollowUp: true as const } }
+            : {}),
         });
       };
+      // CAN-9548: a Bot's Share dialog opens only for the person at this
+      // computer. An Orchestrator chat driven from another computer would
+      // send it to that controller's window, which can't read or share this
+      // computer's Bots.
+      if (
+        action.type === 'sharing.open_dialog' &&
+        action.target.kind === 'bot' &&
+        routeRendererToolRequest(rendererRequest) !== null
+      )
+        return {
+          requestId,
+          ok: false,
+          error: {
+            code: 'surface_unavailable',
+            message: BOT_SHARE_NEEDS_THIS_COMPUTER,
+          },
+        };
       if (
         !action.type.startsWith('automation.') &&
         appAdvisorActionDisposition(action.type)?.kind === 'core' &&
@@ -2519,22 +2535,8 @@ export function createAppAdvisorToolRuntime(
       try {
         if (toolContext?.signal?.aborted) return false;
         const outcome = await approval.check(
-          { kind: 'tool', toolName: 'installed_items.uninstall' },
-          {
-            title: 'Uninstall installed item',
-            description:
-              request.target.kind === 'account-mcp'
-                ? 'Remove this connection and its login from the account.'
-                : request.target.kind === 'mcp-server'
-                  ? 'Remove this device server, every configuration and their sign-ins.'
-                  : 'Remove this installed item and its saved selections.',
-            details: {
-              kind: 'tool',
-              toolName: 'installed_items.uninstall',
-              inputSummary: JSON.stringify(request.target),
-            },
-            toolUseId: toolContext?.toolUseId,
-          },
+          installedItemUninstallCheck(request),
+          installedItemUninstallApproval(request, toolContext?.toolUseId),
         );
         return outcome.decision === 'allow' && !toolContext?.signal?.aborted;
       } finally {
@@ -2615,7 +2617,11 @@ export function createAppAdvisorToolRuntime(
         runtime,
         destination.chatId,
       );
-      if ('error' in target) throw new Error(target.error);
+      if ('error' in target)
+        throw new DiscoveryError(
+          'unsupported_action',
+          NO_COMMAND_FOLDER_REFUSAL,
+        );
       const cwd = resolveWorktreeCwd(target.projectId, target.worktreeId);
       const executionScope =
         await getAppAdvisorWatcherService().captureLocalExecutionScope({

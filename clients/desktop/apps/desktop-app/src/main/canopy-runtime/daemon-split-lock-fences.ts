@@ -3,12 +3,14 @@ import type {
   CanopyEffectiveManifest,
 } from '@canopy/core-client';
 import {
-  CORE_MUTATION_FENCE_PUBLISH_SCHEMA_REVISION,
+  CORE_MUTATION_FENCE_DATA_CLEANUP_SCHEMA_REVISION,
+  CORE_MUTATION_FENCE_WRITES_SCHEMA_REVISION,
   type CoreMutationFenceActivityItem,
   type CoreMutationFencePublishParams,
   type CoreMutationFencePublishResult,
   type CoreMutationFenceTarget,
   type CoreMutationFenceWrite,
+  type MutationFenceHold,
 } from '@canopy/protocol/canopy-core';
 import { isRecord } from '../lib/type-guards';
 import { touchWorkspaceTarget } from '../lib/workspace-activity';
@@ -18,6 +20,7 @@ import {
   setSplitLockFenceConfirmer,
   type HeldSplitLock,
 } from '../services/split-lock-service';
+import { onElectronDaemonLeaseActive } from './electron-daemon-access';
 import {
   daemonOwnerLifetime,
   getDaemonOwnerSession,
@@ -37,6 +40,13 @@ import {
  * so this bound only trips when the daemon is stuck or gone.
  */
 export const MUTATION_FENCE_ACK_TIMEOUT_MS = 2_000;
+
+/**
+ * How long a fence confirm waits to establish or recover the owner session
+ * when it is not yet open (process inspection, descriptor probe, handshake,
+ * lease acquisition). A warm session resolves immediately.
+ */
+export const MUTATION_FENCE_SESSION_TIMEOUT_MS = 10_000;
 
 const PUBLISH = 'core.mutationFence.publish';
 const ACTIVITY = 'core.mutationFence.activity';
@@ -93,12 +103,27 @@ export interface SplitLockFencePublisherOptions {
   /** Whether this app spawned the running daemon, so it may be its owner. */
   ownerPossible(): boolean;
   /** Opens or reuses the owner session. */
-  ownerSession(): Promise<FenceOwnerSession>;
+  ownerSession(options?: {
+    readonly reprobe?: boolean;
+  }): Promise<FenceOwnerSession>;
   /** The refusal that means this app is not the daemon's owner after all. */
   isOwnerUnavailable(error: unknown): boolean;
   /** The split locks held now. */
   locks(): HeldSplitLock[];
   ackTimeoutMs?: number;
+  /**
+   * How long a fence confirm waits to establish a cold owner session before
+   * publishing. Defaults to `MUTATION_FENCE_SESSION_TIMEOUT_MS` (or
+   * `ackTimeoutMs` when `ackTimeoutMs` is explicitly configured).
+   */
+  sessionTimeoutMs?: number;
+  /**
+   * Notifies when the app reaches or leases a live daemon, so `keepObserved`
+   * wakes immediately instead of sleeping through startup backoff.
+   */
+  onDaemonReady?(listener: () => void): () => void;
+  /** A hold confirm that failed; logged without altering the rejection. */
+  onHoldFailed?(error: unknown): void;
   /** A release that could not be delivered; the daemon keeps that fence. */
   onReleaseFailed?(error: unknown): void;
   /** Backoff while no owner session can be had: first and longest wait. */
@@ -113,6 +138,18 @@ export interface SplitLockFencePublisherOptions {
    * activity is recorded, and a write counts only after that.
    */
   onActivity?(write: CoreMutationFenceWrite): Promise<void>;
+  /**
+   * Runs after each new owner lease's snapshot is acknowledged, once the
+   * lease has settled: it can neither delay nor fail the lease, and a throw
+   * is logged.
+   */
+  afterSnapshot?(this: void): void;
+  /**
+   * Runs asynchronously once the same owner client has BOTH an acknowledged
+   * fence snapshot and an open activity stream, so callers waiting on
+   * `awaitingOwner` readiness can retry immediately.
+   */
+  onFenceReady?(this: void): void;
   now?: () => number;
 }
 
@@ -182,16 +219,47 @@ function isBusyRefusal(error: unknown): boolean {
   );
 }
 
+type PublishRevision = NonNullable<CoreMutationFencePublishParams['revision']>;
+
 /**
- * Whether the client's daemon advertises publish revision 2 (protocol rule
- * 5), so its acks can name writes this app hasn't counted. One that doesn't
- * gets revision 1 publishes, whose acks never do.
+ * The publish revision to send the client's daemon (protocol rule 5): the
+ * highest both serve. A daemon that advertises neither revision 2 nor 3 gets
+ * revision 1 publishes, whose acks never name writes.
  */
-function checksWrites(client: FenceOwnerClient): boolean {
-  return (
-    (client.manifest.schemaRevisions?.get(PUBLISH) ?? 1) >=
-    CORE_MUTATION_FENCE_PUBLISH_SCHEMA_REVISION
-  );
+function publishRevision(
+  client: FenceOwnerClient,
+): PublishRevision | undefined {
+  const advertised = client.manifest.schemaRevisions?.get(PUBLISH) ?? 1;
+  if (advertised >= CORE_MUTATION_FENCE_DATA_CLEANUP_SCHEMA_REVISION)
+    return CORE_MUTATION_FENCE_DATA_CLEANUP_SCHEMA_REVISION;
+  if (advertised >= CORE_MUTATION_FENCE_WRITES_SCHEMA_REVISION)
+    return CORE_MUTATION_FENCE_WRITES_SCHEMA_REVISION;
+  return undefined;
+}
+
+/** The holds a daemon below revision 3 serves; it is sent no other. */
+const HOLDS_BEFORE_DATA_CLEANUP: ReadonlySet<MutationFenceHold> = new Set([
+  'splitLock',
+  'archive',
+  'autoDelete',
+]);
+
+/**
+ * A publish for a daemon below revision 3: only the holds it serves are kept,
+ * so dataCleanup, and any hold added later, never reach it.
+ */
+function withoutDataCleanup(body: PublishBody): PublishBody {
+  const kept = (
+    targets: CoreMutationFenceTarget[],
+  ): CoreMutationFenceTarget[] =>
+    targets.filter(({ hold }) => HOLDS_BEFORE_DATA_CLEANUP.has(hold));
+  return body.kind === 'snapshot'
+    ? { kind: 'snapshot', fenced: kept(body.fenced) }
+    : {
+        kind: 'change',
+        fenced: kept(body.fenced),
+        released: kept(body.released),
+      };
 }
 
 /** An owner ack, and whether it was a revision 2 one that names writes. */
@@ -224,6 +292,11 @@ export function createSplitLockFencePublisher(
   options: SplitLockFencePublisherOptions,
 ): SplitLockFencePublisher {
   const ackTimeoutMs = options.ackTimeoutMs ?? MUTATION_FENCE_ACK_TIMEOUT_MS;
+  const sessionTimeoutMs =
+    options.sessionTimeoutMs ??
+    (options.ackTimeoutMs !== undefined
+      ? options.ackTimeoutMs
+      : MUTATION_FENCE_SESSION_TIMEOUT_MS);
   let epoch = 0;
   let queue: Promise<unknown> = Promise.resolve();
   const observed = new WeakSet<object>();
@@ -263,10 +336,125 @@ export function createSplitLockFencePublisher(
   };
   /**
    * The open activity stream and the client it is open on. While none is
-   * open, the daemon admits no write.
+   * open (or while `openStream` is still pending), the daemon admits no write.
    */
-  let activity: { client: FenceOwnerClient; close: () => void } | undefined;
+  let activity:
+    | { client: FenceOwnerClient; close: () => void; streamReady: boolean }
+    | undefined;
+  let snapshotAcked:
+    | { session: FenceOwnerSession; client: FenceOwnerClient; seq: number }
+    | undefined;
+  let leasedSession: FenceOwnerSession | undefined;
+  let snapshotInFlight:
+    | {
+        readonly session?: FenceOwnerSession;
+        readonly client: FenceOwnerClient;
+        readonly token: symbol;
+      }
+    | undefined;
+  let snapshotSeq = 0;
+  let readyNotifiedSeq = 0;
   let quit: AbortSignal | undefined;
+  const maybeNotifyFenceReady = (
+    session: FenceOwnerSession,
+    client: FenceOwnerClient,
+  ): void => {
+    const currentSnapshot = snapshotAcked;
+    const currentActivity = activity;
+    if (
+      session.signal.aborted ||
+      quit?.aborted ||
+      !currentSnapshot ||
+      currentSnapshot.session !== session ||
+      currentSnapshot.client !== client ||
+      !currentActivity ||
+      currentActivity.client !== client ||
+      !currentActivity.streamReady ||
+      readyNotifiedSeq === currentSnapshot.seq
+    ) {
+      return;
+    }
+    readyNotifiedSeq = currentSnapshot.seq;
+    const onFenceReady = options.onFenceReady;
+    if (onFenceReady)
+      setImmediate(() => {
+        if (
+          session.signal.aborted ||
+          quit?.aborted ||
+          snapshotAcked !== currentSnapshot ||
+          activity !== currentActivity ||
+          !currentActivity.streamReady
+        ) {
+          return;
+        }
+        try {
+          onFenceReady();
+        } catch {
+          // Readiness listeners must not interfere with fence maintenance.
+        }
+      });
+  };
+  const noteSnapshotAcked = (
+    session: FenceOwnerSession,
+    client: FenceOwnerClient,
+  ): void => {
+    if (session.signal.aborted || quit?.aborted) return;
+    snapshotSeq += 1;
+    snapshotAcked = { session, client, seq: snapshotSeq };
+    maybeNotifyFenceReady(session, client);
+  };
+  const scheduleAfterSnapshot = (session: FenceOwnerSession): void => {
+    const afterSnapshot = options.afterSnapshot;
+    if (!afterSnapshot || quit?.aborted || session.signal.aborted) return;
+    setImmediate(() => {
+      if (quit?.aborted || session.signal.aborted) return;
+      try {
+        afterSnapshot();
+      } catch (error) {
+        warnDataPurgeNotSwept(error);
+      }
+    });
+  };
+  const publishTrackedSnapshot = async (
+    client: FenceOwnerClient,
+    session?: FenceOwnerSession,
+  ): Promise<void> => {
+    const token = Symbol('fence-snapshot');
+    snapshotInFlight = { session, client, token };
+    try {
+      await send(
+        client,
+        {
+          kind: 'snapshot',
+          fenced: fencedNow(),
+        },
+        session,
+      );
+      if (session) {
+        scheduleAfterSnapshot(session);
+      }
+    } finally {
+      if (snapshotInFlight?.token === token) {
+        snapshotInFlight = undefined;
+      }
+    }
+  };
+  const ensureReplacementSnapshot = (
+    session: FenceOwnerSession,
+    client: FenceOwnerClient,
+  ): void => {
+    if (
+      leasedSession !== session ||
+      snapshotAcked?.client === client ||
+      snapshotInFlight?.client === client
+    ) {
+      return;
+    }
+    // Transport replacement on a same-lease resume (or recovery after a failed
+    // recovery snapshot): republish the snapshot on the live client so both
+    // `onFenceReady` and `afterSnapshot` fire once acknowledged.
+    void publishTrackedSnapshot(client, session).catch(() => undefined);
+  };
   /**
    * Opens the stream on the session's own client, the same object for as
    * long as one connection lasts, so a lease issue or a later look keeps a
@@ -281,15 +469,25 @@ export function createSplitLockFencePublisher(
       // lease or look at the session opens the stream.
       return;
     }
-    if (session.signal.aborted || quit?.aborted || activity?.client === client)
+    if (session.signal.aborted || quit?.aborted) return;
+    if (activity?.client === client) {
+      if (activity.streamReady) {
+        ensureReplacementSnapshot(session, client);
+      }
       return;
+    }
     activity?.close();
     let handle: FenceActivityHandle | undefined;
-    const opened = { client, close: (): void => handle?.close() };
+    const opened = {
+      client,
+      close: (): void => handle?.close(),
+      streamReady: false,
+    };
     activity = opened;
     const ended = (): void => {
       if (activity !== opened) return;
       activity = undefined;
+      readyNotifiedSeq = 0;
       opened.close();
     };
     try {
@@ -309,31 +507,57 @@ export function createSplitLockFencePublisher(
       if (activity === opened) activity = undefined;
       return;
     }
-    if (activity !== opened) handle.close();
-    else session.signal.addEventListener('abort', ended, { once: true });
+    if (activity !== opened || session.signal.aborted || quit?.aborted) {
+      handle.close();
+      if (activity === opened) activity = undefined;
+    } else {
+      opened.streamReady = true;
+      session.signal.addEventListener('abort', ended, { once: true });
+      if (leasedSession === session && snapshotAcked?.client !== client) {
+        ensureReplacementSnapshot(session, client);
+      } else {
+        maybeNotifyFenceReady(session, client);
+      }
+    }
   };
 
   const send = (
     client: FenceOwnerClient,
     body: PublishBody,
+    session?: FenceOwnerSession,
   ): Promise<FenceAck> => {
     const run = queue.then(async (): Promise<FenceAck> => {
-      epoch += 1;
-      // Revision 2 only when advertised (protocol rule 5). Unadvertised, a
+      // A revision only when advertised (protocol rule 5). Unadvertised, a
       // daemon that predates it fences as it did before revision 2, and one
       // that serves it unadvertised admits no write for a revision 1 set.
-      const revised = checksWrites(client);
+      const revision = publishRevision(client);
+      // Below revision 3 the daemon has no dataCleanup hold: it is left out,
+      // and a change that named nothing else is not sent at all.
+      const shaped =
+        (revision ?? 1) >= CORE_MUTATION_FENCE_DATA_CLEANUP_SCHEMA_REVISION
+          ? body
+          : withoutDataCleanup(body);
+      if (
+        shaped.kind === 'change' &&
+        shaped.fenced.length + shaped.released.length === 0 &&
+        body.kind === 'change' &&
+        body.fenced.length + body.released.length > 0
+      )
+        return {
+          result: { acknowledged: true, epoch },
+          checksWrites: revision !== undefined,
+        };
+      epoch += 1;
       const result = await client.instruction(
         PUBLISH,
-        revised
-          ? {
-              ...body,
-              epoch,
-              revision: CORE_MUTATION_FENCE_PUBLISH_SCHEMA_REVISION,
-            }
-          : { ...body, epoch },
+        revision === undefined
+          ? { ...shaped, epoch }
+          : { ...shaped, epoch, revision },
       );
-      return { result, checksWrites: revised };
+      if (body.kind === 'snapshot' && session) {
+        noteSnapshotAcked(session, client);
+      }
+      return { result, checksWrites: revision !== undefined };
     });
     queue = run.catch(() => undefined);
     // A refused change leaves the daemon waiting for a whole set: send one
@@ -342,10 +566,8 @@ export function createSplitLockFencePublisher(
     if (body.kind === 'change')
       run.catch((error: unknown) => {
         if (isBusyRefusal(error)) return;
-        send(client, {
-          kind: 'snapshot',
-          fenced: fencedNow(),
-        }).catch(() => undefined);
+        if (snapshotAcked?.client === client) snapshotAcked = undefined;
+        void publishTrackedSnapshot(client, session).catch(() => undefined);
       });
     return run;
   };
@@ -353,19 +575,30 @@ export function createSplitLockFencePublisher(
   const observe = (session: FenceOwnerSession): void => {
     if (observed.has(session)) return;
     observed.add(session);
+    session.signal.addEventListener(
+      'abort',
+      () => {
+        if (snapshotAcked?.session === session) snapshotAcked = undefined;
+        if (snapshotInFlight?.session === session) snapshotInFlight = undefined;
+        if (leasedSession === session) leasedSession = undefined;
+      },
+      { once: true },
+    );
     session.lease.register(REGISTRATION, async (_lease, client) => {
+      leasedSession = session;
+      if (snapshotAcked?.client === client) snapshotAcked = undefined;
+      const snapshotRun = publishTrackedSnapshot(client, session);
       void followActivity(session);
-      await send(client, {
-        kind: 'snapshot',
-        fenced: fencedNow(),
-      });
+      await snapshotRun;
     });
   };
 
-  const ownerSession = async (): Promise<FenceOwnerSession | undefined> => {
+  const ownerSession = async (sessionOptions?: {
+    readonly reprobe?: boolean;
+  }): Promise<FenceOwnerSession | undefined> => {
     if (!options.ownerPossible()) return undefined;
     try {
-      const session = await options.ownerSession();
+      const session = await options.ownerSession(sessionOptions);
       observe(session);
       return session;
     } catch (error) {
@@ -379,6 +612,12 @@ export function createSplitLockFencePublisher(
     const maxMs = options.retryMaxMs ?? 30_000;
     const recheckMs = options.recheckMs ?? 5_000;
     quit = stop;
+    let wake = new AbortController();
+    let woken = false;
+    const unsubscribeReady = options.onDaemonReady?.(() => {
+      woken = true;
+      wake.abort();
+    });
     stop.addEventListener(
       'abort',
       () => {
@@ -388,50 +627,80 @@ export function createSplitLockFencePublisher(
       { once: true },
     );
     let delayMs = initialMs;
-    while (!stop.aborted) {
-      const session = await ownerSession().catch(() => undefined);
-      // Quit while the request was out: start no wait at all.
-      if (stop.aborted) break;
-      if (session && !session.signal.aborted) {
-        delayMs = initialMs;
-        // An activity stream that ended opens again; writes wait meanwhile.
-        void followActivity(session);
-        // A session whose lease gave up stays open until the next request
-        // replaces it, so look again now and then as well as when it ends.
-        // A live session is reused, so its next look sends nothing.
-        await pause(recheckMs, AbortSignal.any([session.signal, stop]));
-        continue;
+    let reprobe = false;
+    try {
+      while (!stop.aborted) {
+        if (wake.signal.aborted) wake = new AbortController();
+        woken = false;
+        const session = await ownerSession(
+          reprobe ? { reprobe: true } : undefined,
+        ).catch(() => undefined);
+        reprobe = false;
+        // Quit while the request was out: start no wait at all.
+        if (stop.aborted) break;
+        if (session && !session.signal.aborted) {
+          delayMs = initialMs;
+          // An activity stream that ended opens again; writes wait meanwhile.
+          void followActivity(session);
+          // A session whose lease gave up stays open until the next request
+          // replaces it, so look again now and then as well as when it ends.
+          // A live session is reused, so its next look sends nothing.
+          await pause(recheckMs, AbortSignal.any([session.signal, stop]));
+          continue;
+        }
+        if (woken) {
+          delayMs = initialMs;
+          reprobe = true;
+          continue;
+        }
+        await pause(delayMs, AbortSignal.any([stop, wake.signal]));
+        if (wake.signal.aborted && !stop.aborted) {
+          delayMs = initialMs;
+          reprobe = true;
+          continue;
+        }
+        delayMs = Math.min(delayMs * 2, maxMs);
       }
-      await pause(delayMs, stop);
-      delayMs = Math.min(delayMs * 2, maxMs);
+    } finally {
+      unsubscribeReady?.();
     }
   };
 
   /** The daemon's ack, or undefined when this app is not its owner. */
-  const fence = (
+  const fence = async (
     fenced: CoreMutationFenceTarget,
-  ): Promise<FenceAck | undefined> =>
-    withTimeout(
-      (async (): Promise<FenceAck | undefined> => {
-        const session = await ownerSession();
-        if (!session) return undefined;
-        return await send(session.client, {
+  ): Promise<FenceAck | undefined> => {
+    const session = await withTimeout(
+      ownerSession({ reprobe: true }),
+      sessionTimeoutMs,
+    );
+    if (!session) return undefined;
+    return await withTimeout(
+      send(
+        session.client,
+        {
           kind: 'change',
           fenced: [fenced],
           released: [],
-        });
-      })(),
+        },
+        session,
+      ),
       ackTimeoutMs,
     );
+  };
   const release = (released: CoreMutationFenceTarget): void => {
     void (async (): Promise<void> => {
       const session = await ownerSession();
       if (!session) return;
-      await send(session.client, {
-        kind: 'change',
-        fenced: [],
-        released: [released],
-      });
+      await send(
+        session.client,
+        {
+          kind: 'change',
+          fenced: [],
+          released: [released],
+        },
+        session,
+      );
     })().catch((error: unknown) => options.onReleaseFailed?.(error));
   };
 
@@ -445,7 +714,13 @@ export function createSplitLockFencePublisher(
       const entry = holds.get(holdKey(fenced));
       if (entry) entry.count += 1;
       else holds.set(holdKey(fenced), { target: fenced, count: 1 });
-      const acked = await fence(fenced);
+      let acked: FenceAck | undefined;
+      try {
+        acked = await fence(fenced);
+      } catch (error) {
+        options.onHoldFailed?.(error);
+        throw error;
+      }
       if (hold !== 'autoDelete' || !acked) return;
       // A revision 1 ack can't name a write this app hasn't counted, so
       // Auto Delete waits for a daemon that advertises revision 2.
@@ -541,7 +816,22 @@ export function ownerFenceSession(
     },
     lease: {
       register: (key, issue) =>
-        session.lease.register(key, (lease, client) => issue(lease, client)),
+        session.lease.register(key, (lease, rawClient) => {
+          // ElectronDaemonSession.client returns a guarded Proxy around the
+          // underlying lease client; unify on the guarded client when it wraps
+          // this same connection so snapshot ack and activity stream identity
+          // agree in production.
+          let client: FenceOwnerClient = rawClient;
+          try {
+            const live = session.client;
+            if (live.manifest === rawClient.manifest) {
+              client = live;
+            }
+          } catch {
+            // Session closed or reconnecting; keep rawClient for this callback.
+          }
+          return issue(lease, client);
+        }),
     },
   };
 }
@@ -551,11 +841,65 @@ export function ownerFenceSession(
  * uncounted, so Auto Delete skips its worktree until a later touch records
  * it.
  */
+function warnDataPurgeNotSwept(error: unknown): void {
+  // eslint-disable-next-line no-console
+  console.warn('Failed to remove data deleted while the daemon was away.', {
+    error: error instanceof Error ? error.message : String(error),
+  });
+}
+
 function warnActivityNotCounted(error: unknown): void {
   // eslint-disable-next-line no-console
   console.warn('Failed to record a daemon write as worktree activity.', {
     error: error instanceof Error ? error.message : String(error),
   });
+}
+
+function warnHoldNotConfirmed(error: unknown): void {
+  // eslint-disable-next-line no-console
+  console.warn(
+    'Failed to confirm a worktree mutation fence hold on the daemon.',
+    {
+      error: error instanceof Error ? error.message : String(error),
+    },
+  );
+}
+
+let mutationFenceReadyGeneration = 0;
+const mutationFenceReadyListeners = new Set<() => void>();
+
+/**
+ * Monotonic generation incremented each time the daemon mutation fence reaches
+ * readiness (same owner client has both an acknowledged snapshot and an open
+ * activity stream). Callers can compare generations across an in-flight RPC so
+ * a readiness signal delivered before an earlier `awaitingOwner` refusal is
+ * never missed.
+ */
+export function getDaemonMutationFenceReadyGeneration(): number {
+  return mutationFenceReadyGeneration;
+}
+
+/**
+ * Subscribe to daemon mutation-fence readiness notifications emitted once the
+ * same owner client has both an acknowledged snapshot and an open activity
+ * stream.
+ */
+export function onDaemonMutationFenceReady(listener: () => void): () => void {
+  mutationFenceReadyListeners.add(listener);
+  return (): void => {
+    mutationFenceReadyListeners.delete(listener);
+  };
+}
+
+function notifyDaemonMutationFenceReady(): void {
+  mutationFenceReadyGeneration += 1;
+  for (const listener of Array.from(mutationFenceReadyListeners)) {
+    try {
+      listener();
+    } catch {
+      // Readiness listeners must not interfere with fence maintenance.
+    }
+  }
 }
 
 /**
@@ -581,9 +925,12 @@ export function installSplitLockFencePublisher(): () => void {
   };
   const publisher = createSplitLockFencePublisher({
     ownerPossible: isDaemonPipelineOwnerPossible,
-    ownerSession: async () => adapt(await getDaemonOwnerSession()),
+    ownerSession: async (sessionOptions) =>
+      adapt(await getDaemonOwnerSession(sessionOptions)),
     isOwnerUnavailable: isDaemonOwnerUnavailable,
     locks: getSplitLockedWorktrees,
+    onDaemonReady: onElectronDaemonLeaseActive,
+    onHoldFailed: warnHoldNotConfirmed,
     onActivity: async ({ workspaceId, worktreeId, at }) => {
       try {
         await touchWorkspaceTarget(workspaceId, worktreeId, at);
@@ -592,6 +939,18 @@ export function installSplitLockFencePublisher(): () => void {
         throw error;
       }
     },
+    // Worktrees whose data was deleted while no hold could be published are
+    // held, removed and released again on each new owner lease.
+    // Loaded on use, so the fence starts without the cleanup modules.
+    afterSnapshot: () => {
+      import('../lib/worktree-data-purge-queue')
+        .then(
+          ({ listWorktreePageThroughCore, sweepPendingWorktreeDataPurges }) =>
+            sweepPendingWorktreeDataPurges(listWorktreePageThroughCore),
+        )
+        .catch(warnDataPurgeNotSwept);
+    },
+    onFenceReady: notifyDaemonMutationFenceReady,
   });
   const stop = new AbortController();
   const ownerLifetime = daemonOwnerLifetime();

@@ -3601,6 +3601,47 @@ const QUERY_SCENARIOS: QueryScenarios = {
         }),
     },
     {
+      // CAN-8398 R-b: no host path reaches a host that reads `file` alone.
+      name: 'reads by root and path alone when the host takes it',
+      args: {
+        ...WORKTREE,
+        fileRootLocalId: 'repo-1',
+        relativePath: 'src/./App.ts',
+      },
+      ports: { rootRelativeFilesSupported: () => true },
+      calls: [
+        call(C.fileTreeRoots, WORKTREE),
+        call(C.fileReadContent, {
+          workspaceTarget: WORKTREE,
+          file: { fileRootId: 'repo-1', relativePath: 'src/App.ts' },
+        }),
+      ],
+      result: (value) =>
+        expect(value).toMatchObject({
+          fileRootLocalId: 'repo-1',
+          version: 'v1',
+        }),
+    },
+    {
+      // ...and a host without it still gets today's request, path first.
+      name: 'keeps the host path for a host that does not take it',
+      args: {
+        ...WORKTREE,
+        fileRootLocalId: 'repo-1',
+        relativePath: 'src/./App.ts',
+      },
+      ports: { rootRelativeFilesSupported: () => false },
+      calls: [
+        call(C.fileTreeRoots, WORKTREE),
+        call(C.fileReadContent, {
+          absolutePath: '/root/src/App.ts',
+          workspaceTarget: WORKTREE,
+          file: { fileRootId: 'repo-1', relativePath: 'src/App.ts' },
+        }),
+      ],
+      result: (value) => expect(value).toMatchObject({ version: 'v1' }),
+    },
+    {
       name: 'reads a host-local root without the catalog',
       args: {
         ...WORKTREE,
@@ -7156,6 +7197,81 @@ const SURFACE_COMPOSER_REQUEST = {
 };
 
 const EVENT_SCENARIOS: EventScenarios = {
+  'chat.gatewayTurnFailed': [
+    {
+      name: 'delivers only consistent root gateway evidence in the requested chat',
+      filter: { chatLocalId: 'chat-1' },
+      pushes: [
+        ...[
+          {
+            chatId: 'chat-1',
+            stage: 'before-dispatch',
+            nothingSent: true,
+            status: 400,
+          },
+          {
+            chatId: 'chat-1',
+            stage: 'gateway-response',
+            nothingSent: true,
+            status: 500,
+          },
+          { chatId: 'chat-1', stage: 'gateway-response', nothingSent: false },
+          {
+            chatId: 'chat-1',
+            stage: 'unknown',
+            nothingSent: false,
+            status: 500,
+          },
+          {
+            chatId: 'chat-1',
+            stage: 'before-dispatch',
+            nothingSent: true,
+            parent_tool_use_id: 'tool-1',
+          },
+          {
+            chatId: 'chat-1',
+            stage: 'before-dispatch',
+            nothingSent: true,
+            canopy_turn_user_message_id: 'another-turn',
+          },
+          {
+            chatId: 'chat-2',
+            stage: 'before-dispatch',
+            nothingSent: true,
+            status: 400,
+          },
+        ].map(({ chatId, ...failure }): [typeof C.chatEvent, unknown] => [
+          C.chatEvent,
+          {
+            ...WORKTREE,
+            chatId,
+            data: {
+              type: 'canopy_gateway_turn_failed',
+              turnUserMessageId: 'user-1',
+              gatewayOrganizationId: 'org-1',
+              gatewayName: 'Bob',
+              apiKey: 'must not be projected',
+              ...failure,
+            },
+          },
+        ]),
+      ],
+      expected: (events) => {
+        expect(events).toHaveLength(1);
+        expect(events[0]).toMatchObject({
+          ...WORKTREE,
+          chatId: 'chat-1',
+          turnUserMessageId: 'user-1',
+          gatewayOrganizationId: 'org-1',
+          gatewayName: 'Bob',
+          stage: 'before-dispatch',
+          nothingSent: true,
+          status: 400,
+        });
+        expect(events[0]).not.toHaveProperty('apiKey');
+      },
+    },
+  ],
   'chat.transientRetry': [
     {
       name: 'decodes automatic-retry state and drops malformed payloads',
@@ -8006,15 +8122,26 @@ describe('portable CanopyClient adapter (golden)', () => {
       'member:slackInterestTerms',
       context.fake.calls.map((entry) => entry.channel),
     );
-    // Slack off on the computer reads as off; a reply outside the schema
-    // fails; a refused channel reads as unsupported.
+    // Slack off on the computer reads as off, offered only when the host
+    // says Slack is offered there (a host that predates it never does); a
+    // reply outside the schema fails; a refused channel reads as
+    // unsupported.
     const off = harness(
       { [C.slackInterestListTerms]: () => ({ state: 'off' }) },
       { capabilities, slackInterestTermsSupported: () => true },
     );
     await expect(
       off.client.slackInterestTerms?.list({ kind: 'orchestrator' }),
-    ).resolves.toEqual({ kind: 'off' });
+    ).resolves.toEqual({ kind: 'off', offered: false });
+    const offered = harness(
+      {
+        [C.slackInterestListTerms]: () => ({ state: 'off', offered: true }),
+      },
+      { capabilities, slackInterestTermsSupported: () => true },
+    );
+    await expect(
+      offered.client.slackInterestTerms?.list({ kind: 'orchestrator' }),
+    ).resolves.toEqual({ kind: 'off', offered: true });
     const malformed = harness(
       {
         [C.slackInterestListTerms]: () => ({
@@ -8354,6 +8481,7 @@ describe('portable CanopyClient adapter (golden)', () => {
     const candidate = { candidate: 'candidate:1', sdpMid: '0' };
     await calls.addIce(start.callId, [candidate]);
     await calls.control(start.callId, 'mute');
+    await calls.handoff(start.callId, 'handoff_0123456789', 'confirm');
     await calls.hangup(start.callId);
     expect(context.fake.calls).toEqual([
       call(C.voiceCallSignal, { op: 'capabilities' }),
@@ -8372,6 +8500,12 @@ describe('portable CanopyClient adapter (golden)', () => {
         op: 'control',
         callId: start.callId,
         action: 'mute',
+      }),
+      call(C.voiceCallSignal, {
+        op: 'handoff',
+        callId: start.callId,
+        handoffId: 'handoff_0123456789',
+        action: 'confirm',
       }),
       call(C.voiceCallSignal, { op: 'hangup', callId: start.callId }),
     ]);
@@ -8455,6 +8589,8 @@ describe('portable CanopyClient adapter (golden)', () => {
       bots: listed.bots,
       writable: false,
     });
+    // No route for the person's placement writes: shared rows offer none.
+    expect(bots.servesPlacement).toBeUndefined();
     await expect(
       bots.updatePlacement({
         botId: 'app_advisor',
@@ -9055,10 +9191,18 @@ describe('portable CanopyClient adapter (golden)', () => {
       reason: null,
     };
     let announced: 'supported' | 'unsupported' | 'unknown' = 'unknown';
+    let shareRefusal = false;
     const context = harness(
       {
         [C.botsList]: () => ({ bots: [bot] }),
-        [C.botsArchive]: () => ({ ok: true, bot: archived }),
+        [C.botsArchive]: () =>
+          shareRefusal
+            ? {
+                ok: false,
+                reason: 'sharing_not_stopped',
+                message: 'Sharing couldn’t be stopped.',
+              }
+            : { ok: true, bot: archived },
         [C.botsUnarchive]: () => ({
           ok: false,
           reason: 'unknown_bot',
@@ -9115,14 +9259,77 @@ describe('portable CanopyClient adapter (golden)', () => {
       reason: 'unknown_bot',
       message: null,
     });
+    // CAN-9988: the share couldn't be stopped, so nothing was archived; the
+    // computer's own sentence is kept, and no sharing choice is sent.
+    shareRefusal = true;
+    await expect(bots.archive({ botId, stopSharing: false })).resolves.toEqual({
+      ok: false,
+      reason: 'sharing_not_stopped',
+      message: 'Sharing couldn’t be stopped.',
+    });
     expect(context.fake.calls.slice(2)).toEqual([
       call(C.botsList),
       call(C.botsArchiveProgress, { botId }),
       call(C.botsArchive, { botId }),
       call(C.botsUnarchive, { botId }),
+      call(C.botsArchive, { botId }),
     ]);
-    expect(notified.length).toBe(2);
+    expect(notified.length).toBe(3);
     off();
+    // The organization's suggested Bots (CAN-9877): only from a computer that
+    // announced them and while its link is up; anything else suggests none.
+    const request = {
+      organizationId: 'org-1',
+      expectedAccountId: 'account-1',
+    };
+    const suggested = {
+      botId: '00000000-0000-4000-8000-00000000e003',
+      name: 'Docs',
+    };
+    let suggests = false;
+    let link: 'active' | 'reconnecting' = 'active';
+    let reply: () => unknown = () => ({
+      bots: [{ ...suggested, description: 'dropped' }],
+    });
+    const suggesting = harness(
+      { [C.organizationSuggestedBotsList]: () => reply() },
+      {
+        botsSupport: () => 'supported',
+        suggestedBotsSupported: () => suggests,
+        subscribeConnectionStatus: (handler) => {
+          handler({ status: link, occurredAt: NOW });
+          return (): void => undefined;
+        },
+      },
+    );
+    const readSuggested = (): Promise<unknown> | undefined =>
+      suggesting.client.bots?.suggestedBots?.(request);
+    expect(await readSuggested()).toBeNull();
+    suggests = true;
+    link = 'reconnecting';
+    expect(await readSuggested()).toBeNull();
+    expect(suggesting.fake.calls).toEqual([]);
+    link = 'active';
+    expect(await readSuggested()).toEqual([suggested]);
+    expect(suggesting.fake.calls).toEqual([
+      call(C.organizationSuggestedBotsList, request),
+    ]);
+    reply = (): unknown => ({ bots: [{ name: 'No id' }] });
+    expect(await readSuggested()).toBeNull();
+    reply = (): unknown => {
+      throw new Error('offline');
+    };
+    expect(await readSuggested()).toBeNull();
+    let cues = 0;
+    const stop = suggesting.client.bots?.subscribe(() => {
+      cues += 1;
+    });
+    suggesting.fake.emit(C.organizationSuggestedBotsChanged);
+    expect(cues).toBe(1);
+    stop?.();
+    suggesting.fake.emit(C.organizationSuggestedBotsChanged);
+    expect(cues).toBe(1);
+    expect(bots).not.toHaveProperty('suggestedBots');
     // Other registry writes are not served over Remote Control.
     await expect(
       bots.delete({
@@ -9133,14 +9340,19 @@ describe('portable CanopyClient adapter (golden)', () => {
     ).resolves.toEqual({ ok: false, reason: 'unavailable' });
     expectWithinManifest(
       REMOTE_MEMBER_CHANNELS.bots,
-      context.fake.calls.map((entry) => entry.channel),
-      [],
+      [...context.fake.calls, ...suggesting.fake.calls].map(
+        (entry) => entry.channel,
+      ),
+      suggesting.fake.listened,
     );
     observe(
       observedInvokes,
       'member:bots',
-      context.fake.calls.map((entry) => entry.channel),
+      [...context.fake.calls, ...suggesting.fake.calls].map(
+        (entry) => entry.channel,
+      ),
     );
+    observe(observedListens, 'member:bots', suggesting.fake.listened);
     // A host without the announcement ports has no member.
     expect(harness().client.bots).toBeUndefined();
   });

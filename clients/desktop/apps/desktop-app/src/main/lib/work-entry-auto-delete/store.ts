@@ -6,35 +6,48 @@ import { guardBotStorage } from '../../bots/bot-entry-guard';
 import { writeFileAtomically } from '../atomic-file';
 import { getWorkspaceWorkEntryAutoDeleteFilePath } from '../paths';
 import { isErrnoException, isRecord } from '../type-guards';
+import { MERGED_HEAD_PATTERN } from './archive-on-merge';
 
-const armSchema = z.object({
-  targetId: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
-  targetKind: z.enum(['worktree', 'work-entry']),
-  mode: z.enum(['delete', 'archive']),
-  teardown: z.enum(['error', 'force']),
-  unmergedLocalBranchDelete: z.enum(['ask', 'error', 'force']),
-  state: z.enum(['armed', 'awaiting-branch-confirmation']),
-  armedAt: z.string().datetime(),
-  armedBy: z.object({
-    chatId: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
-    projectId: z.string().min(1).optional(),
-    worktreeId: z.string().min(1).optional(),
-  }),
-  identity: z.object({
-    createdAt: z.string().datetime(),
-    branchName: z.string().optional(),
-    uuid: z.string().optional(),
-  }),
-  confirmationId: z.uuid().optional(),
-  forceBranchPins: z
-    .array(z.object({ repoId: z.string(), branchName: z.string().nullable() }))
-    .optional(),
-  branchConfirmation: z
-    .array(z.object({ repoId: z.string(), branchName: z.string().nullable() }))
-    .optional(),
-  unmergedBranches: z.array(z.string()).optional(),
-  branchAnswer: z.enum(['delete-branch', 'keep-branch']).optional(),
-});
+const armSchema = z
+  .object({
+    targetId: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
+    targetKind: z.enum(['worktree', 'work-entry']),
+    mode: z.enum(['delete', 'archive']),
+    teardown: z.enum(['error', 'force']),
+    unmergedLocalBranchDelete: z.enum(['ask', 'error', 'force']),
+    state: z.enum(['armed', 'awaiting-branch-confirmation']),
+    armedAt: z.string().datetime(),
+    armedBy: z
+      .object({
+        chatId: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
+        projectId: z.string().min(1).optional(),
+        worktreeId: z.string().min(1).optional(),
+      })
+      .optional(),
+    mergedHead: z.string().regex(MERGED_HEAD_PATTERN).optional(),
+    identity: z.object({
+      createdAt: z.string().datetime(),
+      branchName: z.string().optional(),
+      uuid: z.string().optional(),
+    }),
+    confirmationId: z.uuid().optional(),
+    forceBranchPins: z
+      .array(
+        z.object({ repoId: z.string(), branchName: z.string().nullable() }),
+      )
+      .optional(),
+    branchConfirmation: z
+      .array(
+        z.object({ repoId: z.string(), branchName: z.string().nullable() }),
+      )
+      .optional(),
+    unmergedBranches: z.array(z.string()).optional(),
+    branchAnswer: z.enum(['delete-branch', 'keep-branch']).optional(),
+  })
+  // A chat armed it, or "Archive on merge" did: exactly one.
+  .refine(
+    (arm) => (arm.armedBy === undefined) !== (arm.mergedHead === undefined),
+  );
 
 export async function readArms(
   workspaceId: string,

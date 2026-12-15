@@ -6,10 +6,11 @@ import {
   ErrorBanner,
 } from '@canopy/ui-shared/components';
 import type { OrganizationDetail } from '@canopy/protocol/settings/organization';
-import { useSettingsClient } from '../host';
+import { useSettingsClient, useSettingsMultipleAiGateways } from '../host';
 import { useSettingsLoadFailure, type SettingsFailure } from '../errors';
 import { getOrganizationConfig } from '../organization/team-api';
 import { AiGatewayEditor } from './AiGatewayEditor';
+import { AiGatewayListEditor } from './AiGatewayList';
 import {
   organizationGatewayEditorConfig,
   personalGatewayEditorConfig,
@@ -28,6 +29,46 @@ import { OrganizationAiGatewayLoading } from './ai-gateway-skeleton';
  * operations, which refuse a save once Personal changes.
  */
 export function OrganizationAiGatewaySection({
+  detail,
+}: {
+  readonly detail: OrganizationDetail;
+}): JSX.Element {
+  const multiple = useSettingsMultipleAiGateways();
+  return multiple ? (
+    <OrganizationAiGatewayList detail={detail} />
+  ) : (
+    <OrganizationAiGatewaySingle detail={detail} />
+  );
+}
+
+/** The gateway list (CAN-10012), where the server keeps lists. */
+function OrganizationAiGatewayList({
+  detail,
+}: {
+  readonly detail: OrganizationDetail;
+}): JSX.Element {
+  const client = useSettingsClient();
+  const organizationAdapter = useOrganizationAiGatewayAdapter(
+    client,
+    detail.id,
+    detail.name,
+  );
+  const personalAdapter = usePersonalAiGatewayAdapter(client, detail.id);
+  // The fallback single editor names the section itself; the list names it
+  // here, so the page has one section whichever shows.
+  return (
+    <AiGatewayListEditor
+      key={detail.id}
+      adapter={
+        detail.isPersonal === true ? personalAdapter : organizationAdapter
+      }
+      single={<OrganizationAiGatewaySingle detail={detail} />}
+      testId="organization-ai-gateway-section"
+    />
+  );
+}
+
+function OrganizationAiGatewaySingle({
   detail,
 }: {
   readonly detail: OrganizationDetail;

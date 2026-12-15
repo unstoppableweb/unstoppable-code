@@ -1321,8 +1321,9 @@ describe('controlled native failures', () => {
       ['rooted-only executable', { executable: '\\controlled\\canopyd.exe' }],
       ['device executable', { executable: '\\\\?\\C:\\canopyd.exe' }],
       ['pipe executable', { executable: '\\\\.\\pipe\\canopyd' }],
-      ['startup claim on stdin', { stdin: '{"claim":null}' }],
-      ['empty stdin', { stdin: '' }],
+      ['oversized stdin', { stdin: 'x'.repeat(4097) }],
+      ['multi-byte stdin over the byte bound', { stdin: 'é'.repeat(2049) }],
+      ['NUL in stdin', { stdin: '{"claim":null}\0' }],
       [
         'case-duplicate environment names',
         { environment: { Path: 'C:\\a', PATH: 'C:\\b' } },
@@ -1336,6 +1337,56 @@ describe('controlled native failures', () => {
       );
       expect(error).toEqual(typed('invalid_argument'));
       expect(b.native.spawn).not.toHaveBeenCalled();
+    });
+
+    // CAN-5771 D19: the plain Windows spawn carries the owner handoff on its
+    // private stdin pipe, as on POSIX; no launcher channel is involved.
+    it.each([
+      [
+        'an owner handoff',
+        '{"claim":null,"owner":{"secret":"' + 'ab'.repeat(32) + '"}}',
+      ],
+      ['an empty payload', ''],
+      ['a payload at the 4096-byte bound', 'x'.repeat(4096)],
+    ])(
+      'passes %s on stdin to the plain native spawn once',
+      async (_, stdin) => {
+        const b = backend('win32');
+        // A channel-capable backend: the plain spawn still never uses it.
+        const spawnChannel = jest.fn();
+        Object.assign(b.native, {
+          spawnChannel,
+          channelRead: jest.fn(),
+          channelWrite: jest.fn(),
+          channelPeer: jest.fn(),
+          channelClose: jest.fn(),
+          connectLauncher: jest.fn(),
+        });
+        const child = await b.services.spawn({ ...windowsRequest, stdin });
+        expect(b.native.spawn).toHaveBeenCalledTimes(1);
+        expect(b.native.spawn).toHaveBeenCalledWith(
+          windowsRequest.executable,
+          [windowsRequest.executable, ...windowsRequest.args],
+          ['SystemRoot=C:\\Windows', 'PATH=C:\\Windows'],
+          stdin,
+        );
+        expect(spawnChannel).not.toHaveBeenCalled();
+        b.state('exited');
+        await child.terminate();
+      },
+    );
+
+    it('passes null stdin when the request carries no payload', async () => {
+      const b = backend('win32');
+      const child = await b.services.spawn(windowsRequest);
+      expect(b.native.spawn).toHaveBeenCalledWith(
+        windowsRequest.executable,
+        [windowsRequest.executable, ...windowsRequest.args],
+        ['SystemRoot=C:\\Windows', 'PATH=C:\\Windows'],
+        null,
+      );
+      b.state('exited');
+      await child.terminate();
     });
 
     it('keeps case-distinct environment names on darwin', async () => {

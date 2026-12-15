@@ -23,6 +23,11 @@ export async function migrationFirstFrame(
     while (offset < FIRST_FRAME.length) {
       const bytes = await channel.read(signal);
       signal.throwIfAborted();
+      // The channel's end before any prelude byte: the peer declined it (CAN-9055 B3-pre).
+      if (bytes === null && offset === 0)
+        throw Object.assign(new Error('Migration channel declined.'), {
+          declined: true,
+        });
       if (!bytes || bytes.length === 0)
         throw new Error('Migration channel refused.');
       const length = Math.min(bytes.length, FIRST_FRAME.length - offset);

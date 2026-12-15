@@ -65,21 +65,6 @@ export function TurnFileChipSpecimen(): JSX.Element {
               <Chip filename="notes.md" change="updated" />
             </Frame>
           </SpecimenCell>
-          <SpecimenCell label="Creating: busy, not openable">
-            <Frame>
-              <Chip pending />
-            </Frame>
-          </SpecimenCell>
-          <SpecimenCell label="Updating: busy, not openable">
-            <Frame>
-              <Chip pending change="updated" />
-            </Frame>
-          </SpecimenCell>
-          <SpecimenCell label="Waiting for approval: not busy yet">
-            <Frame>
-              <Chip pending waiting />
-            </Frame>
-          </SpecimenCell>
           <SpecimenCell label="Opening: the host’s status line">
             <Frame>
               <Chip opening status="Opening…" />
@@ -98,11 +83,6 @@ export function TurnFileChipSpecimen(): JSX.Element {
           <SpecimenCell label="Reveal control after the name">
             <Frame>
               <Chip reveal={REVEAL} />
-            </Frame>
-          </SpecimenCell>
-          <SpecimenCell label="Pending hides the reveal control">
-            <Frame>
-              <Chip pending reveal={REVEAL} />
             </Frame>
           </SpecimenCell>
           <SpecimenCell label="One-file card, share state unknown: its space is kept empty">
@@ -166,16 +146,6 @@ export function TurnFileChipSpecimen(): JSX.Element {
             className="flex items-center w-full"
           >
             <Chip presentation="summary" />
-          </Surface>
-        </SpecimenCell>
-        <SpecimenCell label="Creating" wide>
-          <Surface
-            variant="sunken"
-            corner="8"
-            padding="compact"
-            className="flex items-center w-full"
-          >
-            <Chip presentation="summary" pending />
           </Surface>
         </SpecimenCell>
       </SpecimenPanel>
@@ -372,20 +342,6 @@ function TurnFilesStatesPanel(): JSX.Element {
         <FilesSummary heading="1 file saved">
           <Chip filename="report.csv" />
         </FilesSummary>
-      </SpecimenCell>
-      <SpecimenCell
-        label="Files still being written, one waiting for approval"
-        wide
-      >
-        <FilesSummary
-          initiallyExpanded
-          heading="3 files changing"
-          changedFiles={[
-            <Chip key="a" filename="src/app.ts" change="updated" pending />,
-            <Chip key="b" filename="src/new.ts" pending />,
-            <Chip key="c" filename="src/held.ts" pending waiting />,
-          ]}
-        />
       </SpecimenCell>
       <SpecimenCell label="Open with nothing to list" wide>
         <FilesSummary initiallyExpanded heading="No files changed" />

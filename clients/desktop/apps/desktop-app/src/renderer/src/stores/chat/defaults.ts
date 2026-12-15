@@ -1162,16 +1162,3 @@ export function resolveProviderDefaults(
   const selection = provider === 'codex' ? byProvider.codex : byProvider.claude;
   return { model: selection.model, thinkingLevel: selection.thinkingLevel };
 }
-
-export function resolveFallbackModelForDeletedOllama(
-  projectId: string,
-  modelDefaults: ChatState['modelDefaults'],
-  availableOllamaModels: readonly ChatModel[],
-): ChatModel {
-  const nextOllamaModel = availableOllamaModels[0];
-  if (nextOllamaModel) {
-    return nextOllamaModel;
-  }
-
-  return resolveTabDefaults(projectId, modelDefaults).model ?? DEFAULT_MODEL;
-}

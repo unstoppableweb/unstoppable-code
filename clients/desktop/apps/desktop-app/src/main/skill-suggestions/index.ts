@@ -5,7 +5,7 @@ import {
   getAllActiveSessionInfos,
   hasActiveChatTurns,
   subscribeChatSessionActivity,
-} from '../agents/session-manager';
+} from '@canopy/core-runtime/node/agent/session';
 import { skillShareNudgeState } from '../agents/skill-share-nudge-state';
 import { recordSkillSuggestionTelemetry } from '../lib/desktop-telemetry';
 import { logMainProcessWarn } from '../lib/main-process-logging';

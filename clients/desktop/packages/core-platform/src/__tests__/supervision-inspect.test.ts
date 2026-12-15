@@ -468,3 +468,43 @@ describe('identifying a process that exits while it is read', () => {
     },
   );
 });
+
+describe('Windows proven termination composition (CAN-9905)', () => {
+  it('ends a process only by the identity the inspector reported for it', async () => {
+    const { createSupervisionServices } = await import('../supervision');
+    const windowsTerminate = jest.fn(
+      (pid: number): Promise<string> =>
+        Promise.resolve(`canopy-terminate-v1 ${pid} terminated\n`),
+    );
+    const services = createSupervisionServices('win32', {
+      kill: (): void => undefined,
+      windowsProcess: () => Promise.resolve(receipt()),
+      windowsTerminate,
+      systemRoot: () => 'C:\\Windows',
+      selfPid: 1000,
+    });
+    const seen = await services.inspectProcess({ pid: PID });
+    expect(seen).toEqual(R(`win32:v1:${PID}:${STARTED}`));
+    if (seen.state !== 'running') throw new Error('expected running');
+    await expect(
+      services.terminateIdentifiedProcess?.({
+        pid: PID,
+        startIdentity: seen.startIdentity,
+      }),
+    ).resolves.toEqual({ state: 'terminated' });
+    expect(windowsTerminate).toHaveBeenCalledWith(PID, TICKS, undefined);
+  });
+  it('is absent off Windows and on a Windows host without the helper', async () => {
+    const { createSupervisionServices } = await import('../supervision');
+    const windowsTerminate = jest.fn(() => Promise.resolve(''));
+    for (const os of ['linux', 'darwin'] as const)
+      expect(
+        'terminateIdentifiedProcess' in
+          createSupervisionServices(os, { windowsTerminate }),
+      ).toBe(false);
+    expect(
+      'terminateIdentifiedProcess' in createSupervisionServices('win32'),
+    ).toBe(false);
+    expect(windowsTerminate).not.toHaveBeenCalled();
+  });
+});

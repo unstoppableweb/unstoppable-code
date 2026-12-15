@@ -120,8 +120,8 @@ export type {
  *
  * A decision is plain data: it survives JSON serialization and carries no
  * closure. It is host-local, not a portable DTO: `health`, both
- * `recovery.expose-*` kinds and the composition kinds naming repositories or
- * `sourceRepoPath` carry host paths. Each record function admits its request
+ * `recovery.expose-*` kinds, `recovery.record-checkout-repository` and the
+ * composition kinds naming repositories or `sourceRepoPath` carry host paths. Each record function admits its request
  * on the host before building one; the decision itself is applied without
  * further validation. They are D9 internal decisions: no key, client
  * revision or idempotency guarantee. A composition decision commits in its

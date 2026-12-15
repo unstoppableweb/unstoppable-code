@@ -121,8 +121,3 @@ export async function requestChatApproval(
     return { decision: 'deny', message: NO_PROMPT_MESSAGE };
   }
 }
-
-/** Test-only: drops every enrolment so suites do not leak handles into each other. */
-export function resetApprovalSessionRegistryForTests(): void {
-  sessionsByChat.clear();
-}

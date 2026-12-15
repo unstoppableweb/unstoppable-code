@@ -72,13 +72,22 @@ export const COMPOSER_PROMPT_EDITOR_CONTAINER_CLASS =
  * prompt that just showed must not take focus.
  */
 export function isTypingOutside(root: Element | null): boolean {
-  const active = document.activeElement;
+  // The root's own document: a popped-out panel lives in another window's.
+  // Its elements may come from either window (content made in the opener
+  // keeps the opener's prototypes after it moves), so match by tag name.
+  const doc = root?.ownerDocument ?? document;
+  const active = doc.activeElement;
+  if (active === null || active === doc.body || root?.contains(active)) {
+    return false;
+  }
+  if (
+    active.tagName === 'INPUT' ||
+    active.tagName === 'TEXTAREA' ||
+    active.tagName === 'SELECT'
+  ) {
+    return true;
+  }
   return (
-    active instanceof HTMLElement &&
-    !root?.contains(active) &&
-    (active.isContentEditable ||
-      active instanceof HTMLInputElement ||
-      active instanceof HTMLTextAreaElement ||
-      active instanceof HTMLSelectElement)
+    active.closest('[contenteditable]:not([contenteditable="false"])') !== null
   );
 }

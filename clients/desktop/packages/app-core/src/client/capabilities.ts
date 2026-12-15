@@ -131,6 +131,12 @@ export interface CanopyCapabilities {
    */
   readonly marketplacePluginInstall?: boolean;
   /**
+   * Host can ask Codex to add a plugin from Codex's own official catalogs
+   * (CAN-7546). Only this computer's own desktop window can: Codex installs it
+   * here, and main refuses a paired caller. Default-deny; web denies.
+   */
+  readonly officialCodexPluginAdd?: boolean;
+  /**
    * Host can connect and run subscription providers (Claude, Codex, Cursor,
    * Copilot) for this chat, so the provider-choice list offers them. A host
    * without it shows those rows as available in the desktop app. Nothing is
@@ -862,6 +868,15 @@ export interface CanopyCapabilities {
   readonly artifactShareEmails?: boolean;
   /** Host supports creating and managing split pull requests. Default-deny. */
   readonly worktreeSplitPr?: boolean;
+  /**
+   * The owner can share this computer's worktrees and Cowork entries with
+   * people by email (live share, CAN-10120): the row's "Share…" and the
+   * header's Share button. Default-deny. Unconfigured (absent): no Share UI.
+   * Configured but unavailable (`canopy-live-share` off for the owner, or a
+   * host that isn't the entry's computer, such as a paired or cloud view):
+   * false, and no Share UI either.
+   */
+  readonly liveShareOwner?: boolean;
   /**
    * The worktree header can start agent chats about its pull request: Fix
    * failing checks, Resolve conflicts and Triage review comments (REG-3025).

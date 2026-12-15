@@ -311,6 +311,13 @@ export function createDaemonCloudAccountRoute(options: {
   admissionIdentity(
     client: DaemonCloudAccountClient,
   ): Promise<string | undefined>;
+  /**
+   * After `admissionIdentity` answered undefined: whether that was definite
+   * (signed out, or this client's reconciled custody does not hold the
+   * sign-in) rather than unsettled (no active lease, a reconciliation that
+   * failed or is still pending). Reads recorded state only.
+   */
+  admissionRefused(client: DaemonCloudAccountClient): boolean;
   /** Settles queued provisioning; tests and quit. */
   idle(): Promise<void>;
 } {
@@ -947,6 +954,28 @@ export function createDaemonCloudAccountRoute(options: {
       }
       return undefined;
     },
+    admissionRefused(client): boolean {
+      if (!options.selected || wanted?.digest === null) return true;
+      // Not usable(): that forgets an ended session, and this only reads.
+      for (const { session, owner } of sessions.values()) {
+        if (owner?.client !== client) continue;
+        let current: DaemonCloudAccountClient;
+        try {
+          current = session.client;
+        } catch {
+          return false;
+        }
+        return (
+          current === client &&
+          !session.signal.aborted &&
+          !client.signal.aborted &&
+          session.lease.state === 'active' &&
+          owner.outcome === 'reconciled' &&
+          owner.heldDigest !== wanted?.digest
+        );
+      }
+      return false;
+    },
     idle: async (): Promise<void> => {
       // Owners and rejection amendments extend a queue while it settles.
       await Promise.all(
@@ -960,4 +989,413 @@ export function createDaemonCloudAccountRoute(options: {
       );
     },
   };
+}
+
+/**
+ * CAN-6997: the daemon serves its Cloud account operations only to the
+ * launching desktop's proven peer. A reopened desktop first attaches to the
+ * daemon that outlived it without that proof. On the first such session, main
+ * takes the daemon over (owner handover, CAN-6986) and opens one session of
+ * its own for custody, under its own connection key and owner, so the account
+ * route observes a session that carries the proof. The feature session that
+ * triggered it is left to its owner: nothing here closes it. Without this, a
+ * sign-out or an account switch in the reopened app never reached the daemon.
+ *
+ * Each session is judged once (the connection service re-announces cached
+ * sessions on every get), the takeover runs once per process unless its open
+ * failed, and each warning is logged once.
+ */
+
+const PEER_PROBE_OPERATION = 'core.integration.cloudAccount.provision';
+
+export interface CloudAccountPeerSession {
+  readonly client: {
+    readonly manifest?: {
+      has(kind: 'operations', name: string): boolean;
+    };
+    /** The daemon instance the client reached (its handshake's epoch). */
+    readonly identity?: { readonly daemonEpoch?: string };
+  };
+}
+
+export interface CloudAccountCustodySession extends CloudAccountPeerSession {
+  /** Aborts when the session ends for good (not on an in-place lease swap). */
+  readonly signal: AbortSignal;
+}
+
+export interface CloudAccountPeerDeps {
+  /**
+   * Takes the running daemon over if this app did not spawn it (CAN-6986).
+   * `refused` is a definitive answer (not this app's daemon, another owner
+   * still running past the takeover budget); a transient failure throws.
+   * `fresh` asks for a new attach instead of a failed setup the owner
+   * connection still reuses, which may be another daemon's answer.
+   */
+  claimOwnership(options?: {
+    readonly fresh?: boolean;
+  }): Promise<'claimed' | 'refused'>;
+  /** This process spawned the running daemon or took it over. */
+  isLaunchingPeer(): boolean;
+  /**
+   * Opens main's own custody session under `owner`; its observation
+   * reconciles custody. Each open passes a new owner, so the connection
+   * service drops a session cached for the previous one and handshakes
+   * again: a session that reconnected to a replacement daemon before this
+   * app took it over keeps the ordinary-peer manifest it got then.
+   */
+  openCustodySession(owner: AbortSignal): Promise<CloudAccountCustodySession>;
+  /** The custody session owner's lifetime: retries stop when it ends. */
+  readonly signal: AbortSignal;
+  /** Backoff between attempts; injectable for tests. */
+  readonly delay?: (ms: number, signal: AbortSignal) => Promise<void>;
+  warn(message: string, error?: unknown): void;
+}
+
+export type CloudAccountPeerOutcome =
+  /** The session already reaches the account operations. */
+  | 'peer'
+  /** Main's own custody session is open and offers the custody operations. */
+  | 'custody_open'
+  /** A definitive refusal: this app is not the daemon's launching desktop. */
+  | 'not_peer'
+  /** The custody session could not be made ready; a later session retries. */
+  | 'unavailable'
+  /** The session is closed or recovering; its replacement is observed anew. */
+  | 'closed';
+
+/** Bounded: 4 attempts, 1 s, 2 s and 4 s apart. */
+export const CLOUD_ACCOUNT_CUSTODY_OPEN_BACKOFF_MS: readonly number[] = [
+  1_000, 2_000, 4_000,
+];
+
+type CustodyState = 'idle' | 'opening' | 'open';
+
+let custody: CustodyState = 'idle';
+/** The custody session `open` was adopted for; revalidated on every use. */
+let custodySession: CloudAccountCustodySession | undefined;
+/** The owner of the latest custody open; aborted when a newer one starts. */
+let custodyOwner: AbortController | undefined;
+/**
+ * The daemon instance whose takeover was definitively refused ('' when its
+ * epoch is unknown). Only that daemon is answered not_peer without a claim;
+ * a replacement another launcher started is claimed anew.
+ */
+let refusedDaemon: string | undefined;
+/** The last refused daemon that was warned about: one entry, not a history. */
+let warnedRefusal: string | undefined;
+/** The daemon the pending round was started for (undefined: re-arm). */
+let openingDaemon: string | undefined;
+/** Bumped per round; a stale round never writes the shared state. */
+let roundSeq = 0;
+let opening: Promise<CloudAccountPeerOutcome> | undefined;
+let judged = new WeakMap<object, CloudAccountPeerOutcome>();
+let warned = new Set<string>();
+
+function warnOnce(
+  deps: CloudAccountPeerDeps,
+  key: string,
+  message: string,
+  error?: unknown,
+): void {
+  if (warned.has(key)) return;
+  warned.add(key);
+  deps.warn(message, error);
+}
+
+function defaultDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(done, ms);
+    function done(): void {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    }
+    signal.addEventListener('abort', done, { once: true });
+  });
+}
+
+/** The daemon instance a session reached, '' when it names none. */
+function daemonOf(session: CloudAccountPeerSession): string {
+  try {
+    return session.client.identity?.daemonEpoch ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function offersCustody(session: CloudAccountPeerSession): boolean | null {
+  try {
+    return (
+      session.client.manifest?.has('operations', PEER_PROBE_OPERATION) === true
+    );
+  } catch {
+    return null;
+  }
+}
+
+/** Never rejects: a session observer's failure must stay contained. */
+export async function ensureCloudAccountPeerSession(
+  session: CloudAccountPeerSession,
+  deps: CloudAccountPeerDeps,
+): Promise<CloudAccountPeerOutcome> {
+  // Judged per client: a lease that reconnects in place, possibly to a
+  // daemon another launcher started, has a new client and is judged anew.
+  let client: object;
+  try {
+    client = session.client;
+  } catch {
+    return 'closed';
+  }
+  const seen = judged.get(client);
+  if (seen !== undefined) return seen;
+  const peer = offersCustody(session);
+  // Not cached: the recovered session is judged when it is announced again.
+  if (peer === null) return 'closed';
+  const daemon = daemonOf(session);
+  const outcome = peer ? 'peer' : await custodyFor(deps, daemon);
+  // Only what cannot change for this session is remembered: whether it is the
+  // proven peer itself, or a definitive refusal by this client's own daemon.
+  // Custody readiness is read live on every announcement, so a lost custody
+  // session or an exhausted recovery is never answered from a stale
+  // `custody_open`.
+  if (
+    outcome === 'peer' ||
+    (outcome === 'not_peer' && refusedDaemon === daemon)
+  )
+    judged.set(client, outcome);
+  return outcome;
+}
+
+/**
+ * An adopted custody session survives an in-place lease swap, which is also
+ * how a daemon replaced by a different launcher looks from here. It still
+ * holds custody only while this process is the running daemon's launching
+ * peer and the session is still offered the custody operations.
+ */
+function custodyStillHeld(
+  deps: CloudAccountPeerDeps,
+): 'held' | 'unreadable' | 'lost' {
+  const session = custodySession;
+  if (!session || session.signal.aborted) return 'lost';
+  let launching = false;
+  try {
+    launching = deps.isLaunchingPeer();
+  } catch {
+    launching = false;
+  }
+  if (!launching) return 'lost';
+  // Unreadable while its lease is replaced: that may be this daemon's lease
+  // swap or a replacement the launcher record cannot tell apart, so it is
+  // neither held nor lost until the manifest is readable again.
+  const offered = offersCustody(session);
+  return offered === null ? 'unreadable' : offered ? 'held' : 'lost';
+}
+
+/**
+ * The production claim over the shared owner connection (CAN-6986
+ * takeover): `fresh` probes again past a failed setup the connection still
+ * reuses; only a definitive owner refusal answers `refused`, anything else
+ * throws and stays retryable.
+ */
+export function createCloudAccountOwnerClaim(owner: {
+  getOwnerSession(options?: { readonly reprobe?: boolean }): Promise<unknown>;
+  isRefusedForGood(error: unknown): boolean | Promise<boolean>;
+}): CloudAccountPeerDeps['claimOwnership'] {
+  return async (options) => {
+    try {
+      await owner.getOwnerSession(
+        options?.fresh === true ? { reprobe: true } : undefined,
+      );
+      return 'claimed';
+    } catch (error) {
+      if (await owner.isRefusedForGood(error)) return 'refused';
+      throw error;
+    }
+  };
+}
+
+/** A new owner for the next custody open; the previous one is let go. */
+function nextCustodyOwner(deps: CloudAccountPeerDeps): AbortSignal {
+  custodyOwner?.abort();
+  custodyOwner = new AbortController();
+  return AbortSignal.any([deps.signal, custodyOwner.signal]);
+}
+
+function custodyFor(
+  deps: CloudAccountPeerDeps,
+  /** The announced session's daemon; absent when custody re-arms itself. */
+  daemon?: string,
+): Promise<CloudAccountPeerOutcome> {
+  if (custody === 'open') {
+    const held = custodyStillHeld(deps);
+    if (held === 'held') return Promise.resolve('custody_open');
+    if (held === 'unreadable') return Promise.resolve('closed');
+    // Replaced underneath: take the new daemon over and adopt anew. The
+    // round that adopted the old session is over, even if its promise has
+    // not finished settling.
+    custody = 'idle';
+    custodySession = undefined;
+    opening = undefined;
+    openingDaemon = undefined;
+  }
+  // Only a definitive refusal is cached, and only for the daemon that gave
+  // it: that daemon is not re-claimed per session or reconnect.
+  if (
+    refusedDaemon !== undefined &&
+    (daemon === undefined || daemon === refusedDaemon)
+  )
+    return Promise.resolve('not_peer');
+  if (opening) {
+    if (
+      daemon === undefined ||
+      openingDaemon === undefined ||
+      daemon === openingDaemon
+    )
+      return opening;
+    // A round for another daemon: its answer is not this daemon's. Once it
+    // settles, this daemon is judged on its own.
+    const pending = opening;
+    return pending.then(
+      () => custodyFor(deps, daemon),
+      () => custodyFor(deps, daemon),
+    );
+  }
+  custody = 'opening';
+  openingDaemon = daemon;
+  const seq = ++roundSeq;
+  // A finished round never clears a newer one's promise.
+  const round: Promise<CloudAccountPeerOutcome> = takeOver(
+    deps,
+    daemon,
+    () => seq === roundSeq,
+  ).finally(() => {
+    if (opening === round) {
+      opening = undefined;
+      openingDaemon = undefined;
+    }
+  });
+  opening = round;
+  return round;
+}
+
+async function takeOver(
+  deps: CloudAccountPeerDeps,
+  daemon: string | undefined,
+  /** False once a newer round started: this one only answers its callers. */
+  current: () => boolean,
+): Promise<CloudAccountPeerOutcome> {
+  const delay = deps.delay ?? defaultDelay;
+  let failure: unknown;
+  let refusals = 0;
+  for (
+    let attempt = 0;
+    attempt <= CLOUD_ACCOUNT_CUSTODY_OPEN_BACKOFF_MS.length;
+    attempt++
+  ) {
+    if (deps.signal.aborted) break;
+    let claim: 'claimed' | 'refused' | 'transient';
+    try {
+      // Always a fresh attach: the owner connection is shared with other
+      // callers, and a failed setup it still reuses may be another
+      // daemon's answer.
+      claim = await deps.claimOwnership({ fresh: true });
+    } catch (error) {
+      claim = 'transient';
+      failure = error;
+    }
+    let launching = false;
+    try {
+      launching = deps.isLaunchingPeer();
+    } catch {
+      launching = false;
+    }
+    // A definitive refusal holds even when the launcher record still names
+    // this app: it may remember spawning a daemon another launcher replaced.
+    if (claim === 'refused') {
+      // A fresh claim still joins an attach another caller has pending,
+      // possibly to the replaced daemon. Once that settled, a second fresh
+      // claim reaches the daemon running now: only its refusal is kept.
+      if (++refusals < 2) {
+        attempt--;
+        continue;
+      }
+      if (!current()) return 'not_peer';
+      custody = 'idle';
+      refusedDaemon = daemon ?? '';
+      if (warnedRefusal !== refusedDaemon) {
+        warnedRefusal = refusedDaemon;
+        deps.warn(
+          '[cloud-account] this app is not the daemon’s launching desktop; its account is not updated from this sign-in',
+        );
+      }
+      return 'not_peer';
+    }
+    if (launching) {
+      try {
+        const session = await deps.openCustodySession(nextCustodyOwner(deps));
+        // Ready only once the custody operations are offered to it.
+        if (offersCustody(session) === true && !session.signal.aborted) {
+          custody = 'open';
+          custodySession = session;
+          refusedDaemon = undefined;
+          watchCustodySession(session, deps);
+          return 'custody_open';
+        }
+        failure = new Error(
+          'The custody session offers no account operations.',
+        );
+      } catch (error) {
+        failure = error;
+      }
+    }
+    const wait = CLOUD_ACCOUNT_CUSTODY_OPEN_BACKOFF_MS[attempt];
+    if (wait === undefined) break;
+    await delay(wait, deps.signal);
+  }
+  // Bounded: a later session, or a lost custody session, starts a new round.
+  if (!current()) return 'unavailable';
+  custody = 'idle';
+  warnOnce(
+    deps,
+    'open',
+    '[cloud-account] opening the custody session as the proven peer failed',
+    failure,
+  );
+  return 'unavailable';
+}
+
+/** A custody session that ends for good clears readiness and re-arms recovery. */
+function watchCustodySession(
+  session: CloudAccountCustodySession,
+  deps: CloudAccountPeerDeps,
+): void {
+  session.signal.addEventListener(
+    'abort',
+    () => {
+      // Only the session in use: one already replaced has nothing to clear.
+      if (custody !== 'open' || custodySession !== session) return;
+      custody = 'idle';
+      custodySession = undefined;
+      if (!deps.signal.aborted) void custodyFor(deps);
+    },
+    { once: true },
+  );
+}
+
+/** Tests only: the per-process state. */
+export function resetCloudAccountPeerReattachForTests(): void {
+  custody = 'idle';
+  custodySession = undefined;
+  custodyOwner = undefined;
+  refusedDaemon = undefined;
+  warnedRefusal = undefined;
+  openingDaemon = undefined;
+  roundSeq = 0;
+  opening = undefined;
+  judged = new WeakMap();
+  warned = new Set();
 }

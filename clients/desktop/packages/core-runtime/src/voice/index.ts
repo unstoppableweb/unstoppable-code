@@ -27,11 +27,13 @@ export {
   voiceContextPrompt,
   type CoreVoiceConversationHandlers,
   type CoreVoiceConversationHost,
+  type VoiceActivityStep,
   type VoiceChatContext,
   type VoiceContextMessage,
   type VoiceConversationLimits,
   type VoiceHandoffTurnState,
   type VoiceModelRequest,
+  type VoiceTimingEvent,
   type VoiceTurnRecord,
 } from './conversation';
 export { PhraseChunker, classifyConfirmation, speakable } from './speech';

@@ -11,6 +11,7 @@ import { translateCanopyHandlerError } from './dispatcher';
 import {
   CanopyOperationError,
   canopyInvalidHandlerResultError,
+  stripEphemeralErrorDetails,
 } from './errors';
 import { dispatchTagScope, type DispatchTagScope } from './dispatch-tag-scope';
 import type { CanopyHandlerContext } from './types';
@@ -57,7 +58,9 @@ export function parseWorkerExecutorReceipt(
   }
   if (value.state === 'failed' && 'error' in value) {
     const error = CanopyErrorPayloadSchema.safeParse(value.error);
-    return error.success ? { state: 'failed', error: error.data } : undefined;
+    return error.success
+      ? { state: 'failed', error: stripEphemeralErrorDetails(error.data) }
+      : undefined;
   }
   return undefined;
 }
@@ -478,7 +481,9 @@ export function createWorkerExecutorReceipts(
         (error: unknown) => {
           settle({
             state: 'failed',
-            error: translateCanopyHandlerError(definition, error).payload,
+            error: stripEphemeralErrorDetails(
+              translateCanopyHandlerError(definition, error).payload,
+            ),
           });
           throw error;
         },
@@ -567,7 +572,9 @@ export function createWorkerExecutorReceipts(
         (error: unknown) => {
           settle({
             state: 'failed',
-            error: translateCanopyHandlerError(definition, error).payload,
+            error: stripEphemeralErrorDetails(
+              translateCanopyHandlerError(definition, error).payload,
+            ),
           });
           throw error;
         },

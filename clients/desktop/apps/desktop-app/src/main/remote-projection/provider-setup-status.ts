@@ -6,6 +6,12 @@ import {
   type RemoteControlProviderSetupStatuses,
 } from '@canopy/protocol/remote-control/shell';
 import { peekAntigravitySignIn } from '../antigravity/account';
+import {
+  onCursorReadCommitted,
+  peekCursorRuntimeAvailability,
+  probeCursorRuntimeStatus,
+  type CursorReadOutcome,
+} from '../cursor/runtime-availability';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { requestDesktopSessionSnapshotInvalidation } from '../services/desktop-session-snapshot-invalidation';
 
@@ -144,17 +150,25 @@ async function readAntigravityFacts(): Promise<ProviderSetupFacts> {
   };
 }
 
-async function readCursorFacts(): Promise<ProviderSetupFacts> {
+/**
+ * Reads Cursor through the one Cursor read point, the availability probe
+ * (daemon answers only). Its outcome, success or failure, commits Cursor's
+ * facts and publishes through {@link onCursorReadCommitted} when it is the
+ * newest completed Cursor read, so it resolves `null`; only a host with no
+ * pinned Cursor runtime answers here, as unsupported.
+ */
+async function readCursorFacts(): Promise<ProviderSetupFacts | null> {
   const { getCursorRuntimeArtifact } =
     await import('@canopy/desktop-shared/node/cursor/runtime-metadata');
   if (!getCursorRuntimeArtifact()) return { supported: false };
-  const { cursorConnectionStatus } = await import('../cursor/runtime-status');
-  const status = await cursorConnectionStatus();
-  return {
-    supported: status.supported,
-    installed: status.installed,
-    enabled: status.enabled,
-  };
+  try {
+    await probeCursorRuntimeStatus({ requireDaemon: true });
+  } catch (error) {
+    logMainProcessWarn('[provider-setup-status] Cursor status read failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  return null;
 }
 
 /**
@@ -185,10 +199,12 @@ async function readOpenCodeFacts(): Promise<ProviderSetupFacts> {
 }
 
 const READERS: Readonly<
-  Record<RemoteControlManagedProvider, () => Promise<ProviderSetupFacts>>
+  Record<
+    Exclude<RemoteControlManagedProvider, 'cursor'>,
+    () => Promise<ProviderSetupFacts>
+  >
 > = {
   antigravity: readAntigravityFacts,
-  cursor: readCursorFacts,
   copilot: readCopilotFacts,
   opencode: readOpenCodeFacts,
 };
@@ -231,6 +247,9 @@ function observeCatalog(): void {
  * is read when it opens, so it sees the facts as they are then.
  */
 export function publishProviderSetupProjections(): void {
+  // Every publisher records what Remote Control now holds for Cursor.
+  publishedCursorKey = cursorKey();
+  cursorPublishes += 1;
   requestDesktopSessionSnapshotInvalidation('provider-setup.facts');
   void import('../models/model-registry')
     .then(({ broadcastModelRegistryUpdated }) => {
@@ -243,16 +262,44 @@ export function publishProviderSetupProjections(): void {
     });
 }
 
+/**
+ * Each provider's newest read. A read stores its answer only while no newer
+ * read of the same provider has started, so a stalled full scan or an older
+ * overlapping read never overwrites a newer answer (CAN-9909).
+ */
+const readGenerations = new Map<RemoteControlManagedProvider, number>();
+
+function beginRead(provider: RemoteControlManagedProvider): number {
+  const generation = (readGenerations.get(provider) ?? 0) + 1;
+  readGenerations.set(provider, generation);
+  return generation;
+}
+
+/** Stores `read` if it is still the provider's newest; whether it changed. */
+function storeRead(
+  provider: RemoteControlManagedProvider,
+  generation: number,
+  read: ProviderSetupFacts,
+): boolean {
+  if (readGenerations.get(provider) !== generation) return false;
+  if (sameFacts(facts.get(provider), read)) return false;
+  facts = new Map(facts).set(provider, read);
+  return true;
+}
+
 async function readFacts(): Promise<boolean> {
-  const next = new Map(facts);
   let changed = false;
   for (const provider of REMOTE_CONTROL_MANAGED_PROVIDERS) {
+    if (provider === 'cursor') {
+      // Cursor commits and publishes on its own as its read completes,
+      // never with (or held for) the rest of this scan.
+      await refreshCursorSetupFacts();
+      continue;
+    }
+    const generation = beginRead(provider);
     try {
       const read = await READERS[provider]();
-      if (!sameFacts(next.get(provider), read)) {
-        next.set(provider, read);
-        changed = true;
-      }
+      if (storeRead(provider, generation, read)) changed = true;
     } catch (error) {
       logMainProcessWarn('[provider-setup-status] provider read failed', {
         provider,
@@ -260,10 +307,86 @@ async function readFacts(): Promise<boolean> {
       });
     }
   }
-  facts = next;
   refreshedAt = Date.now();
   if (changed) publishProviderSetupProjections();
   return changed;
+}
+
+/**
+ * What Remote Control last received for Cursor, recorded by every publisher.
+ * The invariant (CAN-9909): it always equals the newest completed Cursor
+ * read, success or failure, whatever full scans or overlapping reads do.
+ */
+let publishedCursorKey: string | undefined;
+let cursorPublishes = 0;
+
+/** Cursor's readiness as a projection would show it now. */
+function cursorKey(): string {
+  return JSON.stringify([
+    facts.get('cursor') ?? null,
+    peekCursorRuntimeAvailability() ?? null,
+  ]);
+}
+
+/** Publishes when Cursor's readiness moved since the last publish. */
+function publishCursorIfMoved(): boolean {
+  if (!primed || cursorKey() === publishedCursorKey) return false;
+  publishProviderSetupProjections();
+  return true;
+}
+
+function cursorFactsOf(outcome: CursorReadOutcome): ProviderSetupFacts {
+  if (!outcome.ok) return { supported: true, enabled: 'unreadable' };
+  return {
+    supported: outcome.status.supported,
+    installed: outcome.status.installed,
+    // Without the daemon's own answer the switch is unknown: not ready.
+    enabled: outcome.fromDaemon ? outcome.status.enabled : 'unreadable',
+  };
+}
+
+let committingCursorReads = false;
+/**
+ * Installs the one place Cursor's facts are written: as each Cursor read
+ * commits (the cached availability already moved with it), published right
+ * then. Installed on first use rather than at load, so merely loading this
+ * module has no side effects; Remote Control's first attach reads Cursor
+ * afresh anyway.
+ */
+function commitCursorReads(): void {
+  if (committingCursorReads) return;
+  committingCursorReads = true;
+  onCursorReadCommitted((outcome) => {
+    const read = cursorFactsOf(outcome);
+    if (!sameFacts(facts.get('cursor'), read))
+      facts = new Map(facts).set('cursor', read);
+    publishCursorIfMoved();
+  });
+}
+
+/**
+ * Re-reads Cursor alone (CAN-9909); the read commits and publishes Cursor's
+ * readiness itself if it is the newest completed Cursor read. Never waits on
+ * another provider or a full scan. Resolves whether it published.
+ */
+export async function refreshCursorSetupFacts(): Promise<boolean> {
+  commitCursorReads();
+  const before = cursorPublishes;
+  const unsupported = await readCursorFacts();
+  if (unsupported && !sameFacts(facts.get('cursor'), unsupported)) {
+    facts = new Map(facts).set('cursor', unsupported);
+    publishCursorIfMoved();
+  }
+  return cursorPublishes !== before;
+}
+
+/**
+ * After a Cursor status read, rejected ones included: publishes if Cursor's
+ * readiness moved since the last publish. Reads nothing itself.
+ */
+export function publishCursorReadinessIfChanged(): void {
+  commitCursorReads();
+  publishCursorIfMoved();
 }
 
 /**
@@ -276,6 +399,7 @@ async function readFacts(): Promise<boolean> {
 export async function refreshProviderSetupFacts(options?: {
   readonly fresh?: boolean;
 }): Promise<boolean> {
+  commitCursorReads();
   observeCatalog();
   if (options?.fresh === true && refreshing) {
     const older = refreshing;
@@ -327,6 +451,7 @@ async function readPlatformFacts(): Promise<void> {
  */
 export async function primeProviderSetupFacts(): Promise<void> {
   if (primed) return;
+  commitCursorReads();
   primed = true;
   try {
     await readPlatformFacts();
@@ -346,4 +471,6 @@ export function resetProviderSetupFactsForTesting(): void {
   refreshing = undefined;
   observingCatalog = false;
   primed = false;
+  readGenerations.clear();
+  publishedCursorKey = undefined;
 }

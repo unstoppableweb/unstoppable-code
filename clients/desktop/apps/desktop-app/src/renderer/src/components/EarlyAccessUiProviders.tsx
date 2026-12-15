@@ -26,7 +26,7 @@ export function EarlyAccessUiProviders({
     <PanelTabLiveReorderContext.Provider value={usePanelTabLiveReorder}>
       <StandardPresentationProvider>
         <ContextMenuPlacementProvider value="cursor">
-          <HostTooltipProvider stacking={'single'}>
+          <HostTooltipProvider>
             <LoadingIndicatorStyleProvider value={'spinner'}>
               <IconStyleProvider value={'central'}>
                 <ChatDetailProvider value={chatDetail}>

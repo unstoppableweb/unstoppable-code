@@ -4,6 +4,7 @@ import {
   createContext,
   memo,
   useContext,
+  useEffect,
   useLayoutEffect,
   useState,
   type JSX,
@@ -16,9 +17,16 @@ import {
   STEP_GROUP_NESTED_BODY_CLASS,
   StepRow,
 } from './chat/StepRow';
+import { useHeldLiveActivity } from './chat/held-live-activity';
 import type { ChatToolStepLive } from './chat/live-tool-activity';
 import { TOOL_APPROVAL_WAITING_LABEL } from './chat/tool-approval-wait';
 import { TurnOutcomeWords } from './chat/TurnOutcomeWords';
+
+/**
+ * How long new words carry their wipe mark: the wipe's 360ms
+ * (`canopy-step-words-in` in the tokens CSS) and a frame to spare.
+ */
+const WORDS_ARRIVING_MS = 400;
 
 /**
  * Set by a turn's timer footer row (`TurnFooterRow`) around its status line
@@ -147,6 +155,31 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
       setOpen((current) => (current === false ? null : current));
   }, [forceExpanded, forceExpandedFor]);
 
+  // What the line shows: `live`, held long enough to read (see the hook).
+  const shown = useHeldLiveActivity(live);
+  // The words are one element per thing said, so new words wipe in from the
+  // left: a call after "Thinking", the next call, the run's summary. Only a
+  // change wipes. A line is drawn as it is when it mounts, live or settled:
+  // an entrance would replay on every return to a running chat. The mark
+  // comes off once the wipe is over, or a row that left the view (where
+  // animations are dropped) would play it again on its way back.
+  const wordsKey = shown === undefined ? 'summary' : `live:${shown.id ?? ''}`;
+  const [seenKey, setSeenKey] = useState(wordsKey);
+  const [arrivingKey, setArrivingKey] = useState<string | null>(null);
+  if (seenKey !== wordsKey) {
+    setSeenKey(wordsKey);
+    setArrivingKey(wordsKey);
+  }
+  useEffect(() => {
+    if (arrivingKey === null) return undefined;
+    const timer = window.setTimeout(
+      () => setArrivingKey(null),
+      WORDS_ARRIVING_MS,
+    );
+    return (): void => window.clearTimeout(timer);
+  }, [arrivingKey]);
+  const arriving = arrivingKey === wordsKey ? '' : undefined;
+
   if (collapsedStepCount !== undefined && collapsedStepCount < 2) {
     return (
       <div className={STEP_GROUP_BODY_CLASS} data-testid="chat-tool-step-live">
@@ -156,13 +189,21 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
             {trailingActivity}
           </>,
         )}
-        {trailingActivity == null && live?.showWhenUngrouped && (
+        {trailingActivity == null && shown?.showWhenUngrouped && (
           <div className={`flex min-w-0 max-w-full${inset ? ' px-3' : ''}`}>
             <StepRow
               prioritizeDetail
               step
-              label={live.label}
-              icon={live.icon}
+              label={
+                <span
+                  key={wordsKey}
+                  className="canopy-step-words"
+                  data-arriving={arriving}
+                >
+                  {shown.label}
+                </span>
+              }
+              icon={shown.icon}
               running
               meta={footerLine}
             />
@@ -175,7 +216,7 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
   // does what it says and `aria-expanded` matches what shows.
   const isOpen = open ?? forceExpanded;
   const expandable = children !== undefined && children !== null;
-  const waiting = live?.waiting === true;
+  const waiting = shown?.waiting === true;
   return (
     <div
       data-testid="chat-tool-step-group"
@@ -183,19 +224,29 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
       data-live={live === undefined ? undefined : ''}
       data-tool-approval={waiting ? 'waiting' : undefined}
     >
-      <div className={`flex min-w-0 max-w-full${inset ? ' px-3' : ''}`}>
+      {/* A live line keeps a step row's 32px with or without an icon, so
+          nothing under it moves when "Thinking" gives way to a call. The
+          turn footer's own row already holds its height. */}
+      <div
+        className={`flex min-w-0 max-w-full${inset ? ' px-3' : ''}${shown !== undefined && !footerLine ? ' min-h-8 items-center' : ''}`}
+      >
         <StepRow
           prioritizeDetail
-          step={live !== undefined}
+          step={shown !== undefined}
           meta={footerLine}
-          icon={live === undefined ? icon : live.icon}
+          icon={shown === undefined ? icon : shown.icon}
           label={
-            <span data-testid="chat-tool-step-summary">
-              {live === undefined ? (
+            <span
+              key={wordsKey}
+              className="canopy-step-words"
+              data-arriving={arriving}
+              data-testid="chat-tool-step-summary"
+            >
+              {shown === undefined ? (
                 summary
               ) : (
                 <StepTenseProvider value={waiting ? 'waiting' : 'running'}>
-                  {live.label}
+                  {shown.label}
                 </StepTenseProvider>
               )}
             </span>
@@ -205,7 +256,7 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
               <span data-testid="chat-tool-step-waiting">
                 {TOOL_APPROVAL_WAITING_LABEL}
               </span>
-            ) : live === undefined &&
+            ) : shown === undefined &&
               (blockedCount > 0 || failedCount > 0 || interruptedCount > 0) ? (
               <TurnOutcomeWords
                 outcomes={{
@@ -217,7 +268,7 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
               />
             ) : undefined
           }
-          running={live !== undefined && !waiting}
+          running={shown !== undefined && !waiting}
           expandable={expandable}
           isOpen={isOpen}
           onToggle={(): void => setOpen(!isOpen)}

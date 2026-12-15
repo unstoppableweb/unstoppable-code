@@ -78,6 +78,15 @@ export function isApprovalPromptDecision(
   ) {
     return false;
   }
+  // CAN-9953: only together with Allow once, so no tool rule comes with it.
+  if (
+    value.botAlwaysAllow !== undefined &&
+    (value.botAlwaysAllow !== true ||
+      value.behavior !== 'allow' ||
+      value.scope !== 'once')
+  ) {
+    return false;
+  }
   return true;
 }
 

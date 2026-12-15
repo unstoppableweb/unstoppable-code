@@ -79,7 +79,11 @@ export function userMessagePresentation({
         ];
       }
       if (block.type === 'file_references') {
-        return block.references.map((reference) => `@${reference.displayPath}`);
+        // A pathless stand-in (a daemon archive keeps paths home) copies
+        // nothing rather than a bare `@`.
+        return block.references.flatMap((reference) =>
+          reference.displayPath.trim() ? [`@${reference.displayPath}`] : [],
+        );
       }
       return [];
     })
@@ -92,19 +96,9 @@ export function userMessageCopyText(message: PresentedMessage): string {
   return userMessagePresentation(message).copyText;
 }
 
-/**
- * The Read aloud key of an agent-sent message's footer: stable for the
- * message whatever run it is in, and apart from its turn's reply key.
- */
-export function agentSentReadKey(messageId: string): string {
-  return `${messageId}${AGENT_SENT_READ_KEY_SUFFIX}`;
-}
-
-const AGENT_SENT_READ_KEY_SUFFIX = ':agent-sent';
-
-/** The message an {@link agentSentReadKey} names, or null for another key. */
-export function agentSentReadKeyMessageId(key: string | null): string | null {
-  return key?.endsWith(AGENT_SENT_READ_KEY_SUFFIX)
-    ? key.slice(0, -AGENT_SENT_READ_KEY_SUFFIX.length)
-    : null;
-}
+// The Read aloud keys of agent-sent footers live with the shared frame that
+// draws them (CAN-9126).
+export {
+  agentSentReadKey,
+  agentSentReadKeyMessageId,
+} from '@canopy/ui-app/voice';

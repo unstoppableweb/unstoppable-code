@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import { useOptionalCanopyClient } from '@canopy/app-state';
+import { useSharedBotsSnapshot } from '@canopy/app-state/bots';
 import type { BotRecord } from '@canopy/protocol/canopy-core';
 import {
   BotIdentityDirectoryProvider,
@@ -142,6 +143,37 @@ export function ClientBotIdentityDirectoryProvider({
   return (
     <BotIdentityDirectoryProvider directory={directory}>
       <BotMonitorsProvider>{children}</BotMonitorsProvider>
+    </BotIdentityDirectoryProvider>
+  );
+}
+
+/**
+ * The Bot identity directory from the window's one shared Bots snapshot
+ * (`BotsSnapshotProvider`), for a host that already reads its Bots there and
+ * wants no second read (CAN-10102: web Remote Control). `null` while
+ * `enabled` is off (the host's Bots Labs choice: Bots off names every Bot,
+ * the Orchestrator included, as without Bots, as on desktop) or the snapshot
+ * is not ready. A Bot the snapshot lacks waits for its next read; it asks
+ * for none.
+ */
+export function SnapshotBotIdentityDirectoryProvider({
+  enabled,
+  children,
+}: {
+  readonly enabled: boolean;
+  readonly children: ReactNode;
+}): JSX.Element {
+  const snapshot = useSharedBotsSnapshot();
+  const directory = useMemo(
+    (): BotIdentityDirectory | null =>
+      enabled && snapshot.status === 'ready'
+        ? createBotIdentityDirectory(snapshot.bots)
+        : null,
+    [enabled, snapshot],
+  );
+  return (
+    <BotIdentityDirectoryProvider directory={directory}>
+      {children}
     </BotIdentityDirectoryProvider>
   );
 }

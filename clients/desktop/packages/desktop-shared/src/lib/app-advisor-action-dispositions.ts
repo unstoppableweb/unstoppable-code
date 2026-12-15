@@ -1721,10 +1721,6 @@ export const APP_ADVISOR_ACTION_DISPOSITIONS: Readonly<
     grants: Object.freeze(['core.config.write'] as const),
     revision: 'domain',
   }),
-  'shared-containers.open_invite': Object.freeze({ kind: 'presentation' }),
-  'shared-containers.open_received': Object.freeze({ kind: 'presentation' }),
-  'shared-containers.retry_received': Object.freeze({ kind: 'presentation' }),
-  'shared-containers.revoke_recipient': Object.freeze({ kind: 'presentation' }),
   'sharing.open_dialog': Object.freeze({ kind: 'presentation' }),
   'sidebar.item_groups.create': Object.freeze({
     kind: 'core',
@@ -1863,6 +1859,20 @@ export const APP_ADVISOR_ACTION_DISPOSITIONS: Readonly<
     kind: 'core',
     access: 'write',
     executor: 'resource',
+    grants: Object.freeze(['core.sharing.write'] as const),
+    revision: 'none',
+  }),
+  // Headless artifact sharing (2026-12-11): a Slack or Bot turn runs with no
+  // window, so publishing runs in main as the signed-in person with no lease.
+  'shared_artifact.list_audiences': Object.freeze({
+    kind: 'core',
+    access: 'read',
+    executor: 'shared-engine',
+  }),
+  'shared_artifact.publish': Object.freeze({
+    kind: 'core',
+    access: 'write',
+    executor: 'shared-engine',
     grants: Object.freeze(['core.sharing.write'] as const),
     revision: 'none',
   }),

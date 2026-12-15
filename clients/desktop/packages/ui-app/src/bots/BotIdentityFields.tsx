@@ -9,6 +9,7 @@ import {
 import {
   BotGlyphControl,
   FormField,
+  type BotAvatarGenerator,
   SettingsMultiSelect,
   TextInput,
 } from '@canopy/ui-shared/components';
@@ -48,6 +49,8 @@ export interface BotIdentityFieldsProps {
    * the name.
    */
   readonly renderDetails?: (details: ReactNode) => ReactNode;
+  /** The host's avatar generation (CAN-9946); absent, no Generate tab. */
+  readonly generateAvatar?: BotAvatarGenerator;
 }
 
 function nameMessage(error: NameError): string | null {
@@ -95,6 +98,7 @@ export function BotIdentityFields({
   nameRef,
   afterName,
   renderDetails,
+  generateAvatar,
 }: BotIdentityFieldsProps): JSX.Element {
   const id = useId();
   const nameText = nameMessage(nameError);
@@ -106,6 +110,7 @@ export function BotIdentityFields({
           value={glyph}
           onChange={onGlyphChange}
           disabled={disabled}
+          generateAvatar={generateAvatar}
         />
         <div className="min-w-0 flex-1">
           <FormField

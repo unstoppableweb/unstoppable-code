@@ -11,7 +11,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { createOpenCodeDiscoveryFetch } from '@canopy/desktop-shared/node/opencode/discovery-fetch';
-import { mcpToolDeclarationKey } from '../antigravity/external-mcp-schemas';
+import { mcpToolDeclarationKey } from '@canopy/core-runtime/node/agent/providers/antigravity';
 import {
   prepareTranslatedToolCall,
   type McpToolCallTranslation,

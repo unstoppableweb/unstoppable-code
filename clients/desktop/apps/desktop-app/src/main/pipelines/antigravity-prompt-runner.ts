@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { allowlistedErrnoOrOther } from '@canopy/core-runtime';
+import { allowlistedErrnoOrOther } from '@canopy/core-runtime/runtime/errors';
 import { runAntigravityPipelinePrompt } from '@canopy/desktop-shared/node/pipelines/antigravity-prompt-runner';
 import { antigravityReadRules } from '@canopy/desktop-shared/node/antigravity/tool-approval';
 import type {
@@ -7,11 +7,13 @@ import type {
   AntigravityPromptRunnerResult,
 } from '@canopy/execution-engine/node/pipelines/executor/types';
 import { createApprovalSession } from '../approvals/approval-service';
-import { authorizeAntigravityTool } from '../antigravity/tool-approval';
+import { authorizeAntigravityTool } from '@canopy/desktop-shared/node/antigravity/tool-approval';
 import { openAntigravityRuntime } from '../antigravity/runtime';
 import { isAntigravityConnectionEnabled } from '../antigravity/connection';
-import { openAntigravityExtensions } from '../antigravity/extensions';
-import { captureAntigravityCapabilitySnapshot } from '../antigravity/capability-snapshot';
+import {
+  captureAntigravityCapabilitySnapshot,
+  openAntigravityExtensions,
+} from '@canopy/core-runtime/node/agent/providers/antigravity';
 import { assertTurnAuthDependencies } from '../lib/auth-preflight';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 

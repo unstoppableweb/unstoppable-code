@@ -37,7 +37,7 @@ import type {
   DelegationRecordReader,
   DelegationRecordReadInput,
   ResolvedDelegationGeneration,
-} from './record-reader-contract';
+} from '@canopy/desktop-shared/node/agent/delegation/record-reader-contract';
 import type { DelegationRecordReadPort } from './repository-transcript-port';
 
 export type { DelegationRecordReadPort } from './repository-transcript-port';

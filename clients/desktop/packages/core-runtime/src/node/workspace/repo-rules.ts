@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type {
+  EditorSetupPresence,
   RepoRuleProposal,
   RepoRuleSkipped,
   RepoRulesBlocked,
@@ -77,6 +78,11 @@ export interface RepoRulesCheckoutReader {
   ): Promise<RepoRulesRead>;
   /** The repository IDs whose checkout root no longer exists. */
   missingCheckouts(repos: RepoRuleCheckout[]): Promise<string[]>;
+  /**
+   * Settings' editor setup hint (CAN-9912): whether the checkouts hold
+   * Cursor rule files, from file metadata only; no rule is opened.
+   */
+  presence(repos: RepoRuleCheckout[]): Promise<EditorSetupPresence>;
 }
 
 /**
@@ -249,11 +255,25 @@ export class RepoRulesPolicy {
       this.reviews.delete(key);
     }
   }
-  private async checkouts(
+  private checkouts(
     request: RepoRulesScanRequest,
   ): Promise<RepoRuleCheckout[]> {
+    return this.classified(() => this.resolve(request));
+  }
+  /**
+   * Settings' editor setup hint (CAN-9912) over the checkouts a scan would
+   * read: no policy is read and no review is opened; a resolver refusal is
+   * typed as an unavailable checkout.
+   */
+  async presence(request: RepoRulesScanRequest): Promise<EditorSetupPresence> {
+    return this.worker.presence(await this.checkouts(request));
+  }
+  /** A resolver refusal is typed as an unavailable checkout. */
+  private async classified(
+    load: () => Promise<RepoRuleCheckout[]>,
+  ): Promise<RepoRuleCheckout[]> {
     try {
-      return await this.resolve(request);
+      return await load();
     } catch (error) {
       if (error instanceof Error && !policyErrorCodes.has(error))
         policyErrorCodes.set(
@@ -436,14 +456,20 @@ export class RepoRulesPolicy {
   /**
    * The session prompt block for enabled policy. A failure rejects; the
    * session's caller decides that a chat still starts without the block.
+   * `repos` may be a loader, which runs only once the policy is enabled.
    */
   async compose(
     workspaceId: string,
-    repos?: RepoRuleCheckout[],
+    repos?: RepoRuleCheckout[] | (() => Promise<RepoRuleCheckout[]>),
   ): Promise<string> {
     const state = await this.store.read(workspaceId);
     if (!state.enabled) return '';
-    const checkouts = repos ?? (await this.resolve({ workspaceId }));
+    const checkouts = Array.isArray(repos)
+      ? repos
+      : await this.classified(
+          repos ??
+            ((): Promise<RepoRuleCheckout[]> => this.resolve({ workspaceId })),
+        );
     const read = await this.worker.readSession(
       checkouts,
       state.nestedDirectories,

@@ -4,7 +4,10 @@ import {
   type GitHubMergeQueueRequest,
   type GitHubMergeQueueResponse,
 } from '../../types/github';
-import { readMergeQueueEstimatedSeconds } from '../../lib/pr-merge-queue';
+import {
+  isoTimestampOrNull,
+  readMergeQueueEstimatedSeconds,
+} from '../../lib/pr-merge-queue';
 import { isGitHubRepositoryName } from '@canopy/protocol/reference-previews';
 import {
   getGitHubBroker,
@@ -29,7 +32,6 @@ const MAX_CACHED_QUEUES = 50;
 const MAX_BRANCH_LENGTH = 255;
 const MAX_TITLE_LENGTH = 1_024;
 const MAX_URL_LENGTH = 2_048;
-const MAX_TIMESTAMP_LENGTH = 64;
 const LOGIN_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:\[bot\])?$/;
 
 const MERGE_QUEUE_QUERY = `
@@ -126,14 +128,6 @@ function nonNegativeIntegerOrNull(value: unknown): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
     ? value
     : null;
-}
-
-function isoTimestampOrNull(value: unknown): string | null {
-  if (typeof value !== 'string' || value.length > MAX_TIMESTAMP_LENGTH) {
-    return null;
-  }
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
 }
 
 function readEntry(node: unknown): GitHubMergeQueueEntry | null {
@@ -336,6 +330,11 @@ export async function getGitHubMergeQueue(
   );
   inFlight.set(key, read);
   return read;
+}
+
+/** Drops cached responses only; reads in flight keep their generation. */
+export function dropGitHubMergeQueueReadCache(): void {
+  cache.clear();
 }
 
 /** Forget every cached queue; call when GitHub credentials change. */

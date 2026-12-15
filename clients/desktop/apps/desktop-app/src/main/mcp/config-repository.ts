@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { assertMcpConfigAdmission } from './config-writer-admission';
 import { basename, dirname, join } from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+import { mcpRemovalStatePin } from '@canopy/core-runtime/node/catalog/mcp-removal-handlers';
+import { CanopyOperationError } from '@canopy/core-runtime';
 import type { InspectMcpRemovalResult } from '@canopy/protocol/mcp-removal';
 import * as fs from 'node:fs/promises';
 import { renameWithRetry } from '@canopy/desktop-shared/node/lib/rename-with-retry';
@@ -27,7 +28,6 @@ import {
   serializeIndexOutput,
   serializeServerOutput,
   type IndexDocument,
-  type DocumentRead,
 } from './config-repository-format';
 import {
   assertMcpRemovalUnchanged,
@@ -53,17 +53,14 @@ export interface McpRemovalPlan extends McpPreparedRemoval {
 
 export type McpRemovalInspection = InspectMcpRemovalResult;
 
+/** How long main waits for the daemon's removal inspection before refusing. */
+export const MCP_REMOVAL_INSPECTION_DEADLINE_MS = 15_000;
+
 interface InspectedRemoval {
   serverId: string;
-  source: McpRemovalLeafIdentity | null;
-  indexState: string;
+  owner: string;
+  statePin: string;
   expires: number;
-}
-
-function inspectedIndexState(document: DocumentRead): string {
-  return 'text' in document
-    ? createHash('sha256').update(document.text).digest('hex')
-    : classifyIndexDocument(document).kind;
 }
 
 function removalIdentity(leaf: McpRemovalLeaf): McpRemovalLeafIdentity | null {
@@ -99,6 +96,11 @@ type RemoveStepObserver = <T>(
 ) => Promise<T>;
 const unobserved: RemoveStepObserver = (_step, run) => run();
 
+export type McpConfigProcessFileLock = <T>(
+  paths: readonly string[],
+  work: () => Promise<T>,
+) => Promise<T>;
+
 /** One instance per production writer. Always acquire server lease before disk queue. */
 export class McpConfigRepository {
   private readonly serverMutations = new Map<string, Promise<unknown>>();
@@ -112,6 +114,16 @@ export class McpConfigRepository {
     },
     private readonly disk: Disk,
     private readonly removalHost?: McpRemovalEvidenceHost,
+    private readonly withProcessFileLock?: McpConfigProcessFileLock,
+    private readonly inspection?: {
+      read(
+        id: string,
+        signal: AbortSignal,
+      ): Promise<McpRemovalInspection & { statePin?: string | undefined }>;
+      owner(): string;
+      /** Defaults to `MCP_REMOVAL_INSPECTION_DEADLINE_MS`. */
+      deadlineMs?: number;
+    },
   ) {}
 
   withServerMutation<T>(id: string, mutation: () => Promise<T>): Promise<T> {
@@ -127,6 +139,21 @@ export class McpConfigRepository {
   }
 
   private withDiskMutation<T>(mutation: () => Promise<T>): Promise<T> {
+    const run = (): Promise<T> =>
+      this.withProcessFileLock
+        ? this.withProcessFileLock([this.paths.index()], mutation)
+        : mutation();
+    const next = this.diskMutation.then(run, run);
+    this.diskMutation = next.catch((): void => undefined);
+    return next;
+  }
+
+  /**
+   * Serializes a core-daemon RPC against Electron's in-process disk queue
+   * without acquiring the cross-process OS lock in Electron (the daemon
+   * acquires the shared OS lock for the filesystem mutation itself).
+   */
+  withExternalDiskMutation<T>(mutation: () => Promise<T>): Promise<T> {
     const next = this.diskMutation.then(mutation, mutation);
     this.diskMutation = next.catch((): void => undefined);
     return next;
@@ -418,47 +445,75 @@ export class McpConfigRepository {
     });
   }
 
-  inspectRemoval(id: string): Promise<McpRemovalInspection> {
+  async inspectRemoval(id: string): Promise<McpRemovalInspection> {
     validateMcpRemovalId(id);
-    return this.withDiskMutation(async () => {
-      const host = this.requireRemovalHost();
-      const leaf = await host.source(id);
-      const target =
-        leaf.kind === 'unexpected'
-          ? 'unexpected'
-          : classifyServerDocument(await this.readServerDocument(id), id).kind;
-      const indexDocument = await this.readIndexDocument();
-      const index = classifyIndexDocument(indexDocument).kind;
-      const recoveries = await new McpConfigRemovalEvidence(host).find(id);
-      const token = randomUUID();
-      const now = Date.now();
-      for (const [key, value] of this.inspectedRemovals)
-        if (value.expires <= now) this.inspectedRemovals.delete(key);
-      if (this.inspectedRemovals.size >= 64) {
-        const first = this.inspectedRemovals.keys().next();
-        if (!first.done) this.inspectedRemovals.delete(first.value);
-      }
-      if (leaf.kind !== 'unexpected')
-        this.inspectedRemovals.set(token, {
-          serverId: id,
-          source: removalIdentity(leaf),
-          indexState: inspectedIndexState(indexDocument),
-          expires: now + 10 * 60 * 1000,
-        });
-      return {
-        serverId: id,
-        target,
-        index,
-        inspectedState: token,
-        scope: leaf.kind === 'unexpected' ? 'unavailable' : 'preserve-evidence',
-        recoveries: recoveries.map((receipt) => ({
-          recoveryId: receipt.recoveryId,
-          custody: receipt.custody,
-          credentials: receipt.credentials,
-          index: receipt.index,
-        })),
-      };
+    // A read, so it never holds the shared writer queue. The daemon does the
+    // inspection; force re-derives the pin under the writer lock before any
+    // custody step, so a stale pin only refuses. Only main can redeem a pin.
+    const owner = this.inspection?.owner();
+    const answer = await this.readInspection(id);
+    if (
+      !answer ||
+      answer.serverId !== id ||
+      owner === undefined ||
+      owner !== this.inspection?.owner() ||
+      (answer.scope === 'preserve-evidence' && !answer.statePin)
+    )
+      throw new CanopyOperationError({
+        kind: 'unavailable',
+        code: 'core.catalog.mcpServer.inspectionUnavailable',
+        message:
+          'Device MCP removal inspection is unavailable. No removal was attempted.',
+        retry: { kind: 'same_request' },
+      });
+    const { statePin, ...result } = answer;
+    if (!statePin || result.scope === 'unavailable') return result;
+    const now = Date.now();
+    for (const [key, value] of this.inspectedRemovals)
+      if (value.expires <= now) this.inspectedRemovals.delete(key);
+    if (this.inspectedRemovals.size >= 64) {
+      const first = this.inspectedRemovals.keys().next();
+      if (!first.done) this.inspectedRemovals.delete(first.value);
+    }
+    this.inspectedRemovals.set(result.inspectedState, {
+      serverId: id,
+      owner,
+      statePin,
+      expires: now + 10 * 60 * 1000,
     });
+    return result;
+  }
+
+  /** The daemon read, bounded: on expiry it is cancelled and refused. */
+  private async readInspection(
+    id: string,
+  ): Promise<
+    (McpRemovalInspection & { statePin?: string | undefined }) | undefined
+  > {
+    const inspection = this.inspection;
+    if (!inspection) return undefined;
+    const deadlineMs =
+      inspection.deadlineMs ?? MCP_REMOVAL_INSPECTION_DEADLINE_MS;
+    const cancel = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(
+          new CanopyOperationError({
+            kind: 'unavailable',
+            code: 'core.catalog.mcpServer.inspectionUnavailable',
+            message: `Device MCP removal inspection did not answer within ${deadlineMs} ms. No removal was attempted.`,
+            retry: { kind: 'same_request' },
+          }),
+        );
+        cancel.abort();
+      }, deadlineMs);
+    });
+    try {
+      return await Promise.race([inspection.read(id, cancel.signal), expired]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   prepareForcedRemoval(id: string, token: string): Promise<McpRemovalReceipt> {
@@ -470,17 +525,23 @@ export class McpConfigRepository {
       if (
         !inspected ||
         inspected.serverId !== id ||
+        inspected.owner !== this.inspection?.owner() ||
         inspected.expires <= Date.now()
       )
         throw new McpRemovalRefusedError('state_changed');
       const source = removalIdentity(await host.source(id));
-      if (!sameMcpRemovalLeaf(inspected.source, source))
-        throw new McpRemovalRefusedError('state_changed');
-      // A changed index can change the approved scope from complete removal to
-      // unresolved quarantine. Require a new inspection before preparing custody.
+      const indexDoc = await this.readIndexDocument();
+      const serverDoc = await this.readServerDocument(id);
       if (
-        inspected.indexState !==
-        inspectedIndexState(await this.readIndexDocument())
+        inspected.statePin !==
+        mcpRemovalStatePin(
+          token,
+          id,
+          source,
+          'text' in serverDoc ? serverDoc.text : null,
+          'text' in indexDoc ? indexDoc.text : null,
+          classifyIndexDocument(indexDoc).kind,
+        )
       )
         throw new McpRemovalRefusedError('state_changed');
       const evidence = new McpConfigRemovalEvidence(host);
@@ -490,10 +551,9 @@ export class McpConfigRepository {
         )
       )
         throw new McpRemovalRefusedError('previous_removal_pending');
-      const server = classifyServerDocument(
-        await this.readServerDocument(id),
-        id,
-      );
+      if (inspected.owner !== this.inspection?.owner())
+        throw new McpRemovalRefusedError('state_changed');
+      const server = classifyServerDocument(serverDoc, id);
       const configIds =
         server.kind === 'valid'
           ? server.value.file.server.configs.map((config) => config.id)

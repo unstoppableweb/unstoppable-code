@@ -22,7 +22,7 @@ import {
 import {
   resolveCloudAccountGatewayAuthorization,
   type CloudAccountHeaderAuthorization,
-} from '../cloud-account/authorization';
+} from '../cloud-account/gateway-authorization';
 import {
   createServer,
   type IncomingMessage,
@@ -358,6 +358,7 @@ function snapshotInferencePolicy(
 }
 
 interface CodexGatewayRouteFields {
+  trackGatewayTurn?: boolean;
   expiryHolds: number;
   quotaWaitController?: AbortController;
   waitForQuotaRecovery?: (signal: AbortSignal) => Promise<void>;
@@ -442,6 +443,7 @@ export interface GatewayDaemonRoutePolicy {
 interface CodexGatewayRouteOptionsBase {
   sessionId: string;
   upstreamUrl: string;
+  trackGatewayTurn?: boolean;
   /**
    * The current signal for whether the upstream may still be sent to. Read
    * before the token; once it aborts, nothing more is sent: the request in
@@ -786,6 +788,30 @@ export interface CodexGatewayRouteLease {
   readInferenceFailure?: () => OpenCodeGatewayInferenceFailure | undefined;
 }
 
+type GatewayRequestFailure =
+  | { stage: 'before-dispatch'; status?: number }
+  | { stage: 'gateway-response'; status: number }
+  | { stage: 'transport'; status?: never };
+
+export interface GatewayTurnEvidence {
+  dispatchedAttempts: number;
+  failure?: GatewayRequestFailure;
+}
+
+interface GatewayTurnTracking {
+  failures: Map<string, GatewayRequestFailure>;
+  dispatchedAttempts: number;
+  pending: number;
+  pendingMessages: number;
+  uncertain: boolean;
+}
+
+interface GatewayRequestTracking {
+  dispatchedAttempts: number;
+  dispatched(this: void): void;
+  outcome?: GatewayRequestFailure | 'success';
+}
+
 /** Body collection stopped because the route's upstream was withdrawn. */
 class RouteWithdrawnError extends Error {}
 
@@ -873,6 +899,8 @@ export class CodexGatewayProxyService {
   private server: Server | null = null;
   private port: number | null = null;
   private readonly routes = new Map<string, CodexGatewayRoute>();
+  private readonly gatewayTurns = new Map<string, GatewayTurnTracking>();
+  private readonly activeGatewayRequests = new Map<string, number>();
   private readonly expiryTimers = new Map<string, NodeJS.Timeout>();
   private startPromise: Promise<void> | null = null;
   /** Advances on shutdown, so a bind that settles later closes itself. */
@@ -895,6 +923,7 @@ export class CodexGatewayProxyService {
     const inferencePolicy = snapshotInferencePolicy(options.inferencePolicy);
     const route: CodexGatewayRoute = {
       ...options,
+      ...(options.trackGatewayTurn ? { trackGatewayTurn: true } : {}),
       expiryHolds: 0,
       ...(options.waitForQuotaRecovery
         ? { quotaWaitController: new AbortController() }
@@ -914,6 +943,7 @@ export class CodexGatewayProxyService {
     if (lifecycle !== this.lifecycle)
       throw new Error('AI Credits proxy shut down while registering a route');
     const routeId = randomBytes(24).toString('hex');
+    this.invalidateGatewayTurn(route.sessionId);
     this.routes.set(routeId, route);
     if (route.sessionId.startsWith('ephemeral:')) {
       const timer = setTimeout(
@@ -984,6 +1014,7 @@ export class CodexGatewayProxyService {
   }
 
   unregisterRoutesForSession(sessionId: string): void {
+    this.gatewayTurns.delete(sessionId);
     for (const [routeId, route] of Array.from(this.routes.entries())) {
       if (route.sessionId === sessionId) {
         this.removeRoute(routeId);
@@ -994,6 +1025,43 @@ export class CodexGatewayProxyService {
   /** Release one host-owned turn without revoking another turn's lease. */
   unregisterRoute(routeId: string): void {
     this.removeRoute(routeId);
+  }
+
+  startGatewayTurnEvidence(sessionId: string): void {
+    const prior = this.gatewayTurns.get(sessionId);
+    this.gatewayTurns.delete(sessionId);
+    let hasTrackedRoute = false;
+    for (const route of this.routes.values()) {
+      if (route.sessionId !== sessionId) continue;
+      if (!route.trackGatewayTurn) return;
+      hasTrackedRoute = true;
+    }
+    if (!hasTrackedRoute) return;
+    this.gatewayTurns.set(sessionId, {
+      dispatchedAttempts: 0,
+      failures: new Map(),
+      pending: 0,
+      pendingMessages: 0,
+      uncertain:
+        prior !== undefined || this.activeGatewayRequests.has(sessionId),
+    });
+  }
+
+  takeGatewayTurnEvidence(sessionId: string): GatewayTurnEvidence | undefined {
+    const turn = this.gatewayTurns.get(sessionId);
+    this.gatewayTurns.delete(sessionId);
+    if (!turn || turn.uncertain || turn.pending > 0 || turn.failures.size > 1)
+      return undefined;
+    const failure = turn.failures.values().next().value;
+    return {
+      dispatchedAttempts: turn.dispatchedAttempts,
+      ...(failure ? { failure } : {}),
+    };
+  }
+
+  private invalidateGatewayTurn(sessionId: string): void {
+    const turn = this.gatewayTurns.get(sessionId);
+    if (turn) turn.uncertain = true;
   }
 
   /**
@@ -1009,6 +1077,7 @@ export class CodexGatewayProxyService {
     for (const route of Array.from(this.routes.values()))
       route.quotaWaitController?.abort();
     this.routes.clear();
+    this.gatewayTurns.clear();
     for (const timer of Array.from(this.expiryTimers.values())) {
       clearTimeout(timer);
     }
@@ -1028,7 +1097,9 @@ export class CodexGatewayProxyService {
   }
 
   private removeRoute(routeId: string): void {
-    this.routes.get(routeId)?.quotaWaitController?.abort();
+    const route = this.routes.get(routeId);
+    if (route) this.invalidateGatewayTurn(route.sessionId);
+    route?.quotaWaitController?.abort();
     this.routes.delete(routeId);
     const timer = this.expiryTimers.get(routeId);
     if (timer) clearTimeout(timer);
@@ -1190,6 +1261,7 @@ export class CodexGatewayProxyService {
     budgetExpired: () => boolean;
     /** Sees every upstream response, retried ones included. */
     onResponse?: (response: Response) => void;
+    onDispatch?: () => void;
     inferenceRouteActive?: () => boolean;
     /** Daemon routes: a custody lease per attempt, applied as it is sent. */
     daemon?: DaemonAttemptHook;
@@ -1298,6 +1370,7 @@ export class CodexGatewayProxyService {
             };
           }
         }
+        options.onDispatch?.();
         const upstream = await fetch(options.upstreamUrl, init);
         try {
           options.onResponse?.(upstream);
@@ -1556,6 +1629,98 @@ export class CodexGatewayProxyService {
       );
       return;
     }
+    const apiPath = match?.[2] ?? '/';
+    if (!route.trackGatewayTurn) {
+      return this.relayRouteRequest(
+        request,
+        response,
+        routeId,
+        route,
+        requestUrl,
+        apiPath,
+      );
+    }
+    const turn = this.gatewayTurns.get(route.sessionId);
+    this.activeGatewayRequests.set(
+      route.sessionId,
+      (this.activeGatewayRequests.get(route.sessionId) ?? 0) + 1,
+    );
+    const finishRequest = (): void => {
+      const remaining =
+        (this.activeGatewayRequests.get(route.sessionId) ?? 1) - 1;
+      if (remaining > 0)
+        this.activeGatewayRequests.set(route.sessionId, remaining);
+      else this.activeGatewayRequests.delete(route.sessionId);
+    };
+    if (!turn) {
+      try {
+        return await this.relayRouteRequest(
+          request,
+          response,
+          routeId,
+          route,
+          requestUrl,
+          apiPath,
+        );
+      } finally {
+        finishRequest();
+      }
+    }
+    const messages = apiPath === '/v1/messages';
+    turn.pending += 1;
+    if (messages) {
+      if (turn.pendingMessages > 0) turn.uncertain = true;
+      turn.pendingMessages += 1;
+    }
+    const tracking: GatewayRequestTracking = {
+      dispatchedAttempts: 0,
+      dispatched() {
+        turn.dispatchedAttempts += 1;
+        tracking.dispatchedAttempts += 1;
+      },
+    };
+    try {
+      await this.relayRouteRequest(
+        request,
+        response,
+        routeId,
+        route,
+        requestUrl,
+        apiPath,
+        tracking,
+      );
+    } catch (error) {
+      if (tracking.dispatchedAttempts > 0)
+        tracking.outcome = { stage: 'transport' };
+      throw error;
+    } finally {
+      finishRequest();
+      turn.pending -= 1;
+      if (messages) {
+        turn.pendingMessages -= 1;
+        const outcome =
+          response.writableEnded || tracking.outcome !== 'success'
+            ? tracking.outcome
+            : undefined;
+        if (outcome === 'success') turn.failures.delete(routeId);
+        else if (outcome) turn.failures.set(routeId, outcome);
+        else if (tracking.dispatchedAttempts > 0)
+          turn.failures.set(routeId, { stage: 'transport' });
+        else turn.uncertain = true;
+      }
+    }
+  }
+
+  private async relayRouteRequest(
+    request: IncomingMessage,
+    response: ServerResponse,
+    routeId: string,
+    route: CodexGatewayRoute,
+    requestUrl: URL,
+    apiPath: string,
+    tracking?: GatewayRequestTracking,
+  ): Promise<void> {
+    const contentType = request.headers['content-type'] ?? '';
     const daemon = route.daemon;
     if (daemon) {
       const supplied =
@@ -1577,7 +1742,6 @@ export class CodexGatewayProxyService {
         return;
       }
     }
-    const apiPath = match?.[2] ?? '/';
     const requestQuery = requestUrl.search.slice(1);
     if (
       (requestQuery.length > 0 &&
@@ -1649,6 +1813,7 @@ export class CodexGatewayProxyService {
           ? await resolveCloudAccountGatewayAuthorization(resolveLegacyToken)
           : null;
       } catch (error) {
+        if (tracking) tracking.outcome = { stage: 'before-dispatch' };
         if (!inferenceRouteActive) throw error;
         resolved = null;
       }
@@ -1657,6 +1822,8 @@ export class CodexGatewayProxyService {
       credentialsAvailable = legacyAuthorization !== undefined;
     }
     if (!credentialsAvailable || upstreamSignal?.aborted) {
+      if (tracking)
+        tracking.outcome = { stage: 'before-dispatch', status: 401 };
       if (inferenceRouteActive) {
         route.inferenceFailure ??= { status: 401 };
         this.removeRoute(routeId);
@@ -1839,6 +2006,11 @@ export class CodexGatewayProxyService {
         countTokens: client.countTokens,
       });
       if (prepared.kind === 'respond') {
+        if (tracking)
+          tracking.outcome = {
+            stage: 'before-dispatch',
+            status: prepared.response.status,
+          };
         if (route.inferencePolicy)
           route.inferenceFailure ??= { status: prepared.response.status };
         await writeWebResponse(response, prepared.response);
@@ -1992,6 +2164,7 @@ export class CodexGatewayProxyService {
           signal: abortController.signal,
           clientGone: () => clientGone,
           budgetExpired: () => budgetExpired,
+          onDispatch: tracking?.dispatched,
           inferenceRouteActive,
           ...(daemonAttempt ? { daemon: daemonAttempt } : {}),
           // Every attempt is reported, so an account that answered a request
@@ -2062,6 +2235,8 @@ export class CodexGatewayProxyService {
       }
 
       if (outcome.kind === 'exhausted') {
+        if (tracking && tracking.dispatchedAttempts > 0)
+          tracking.outcome = { stage: 'transport' };
         if (inferenceRouteActive) {
           route.inferenceFailure ??= { status: 502 };
           this.removeRoute(routeId);
@@ -2117,6 +2292,15 @@ export class CodexGatewayProxyService {
             })
           ).response
         : outcome.response;
+      if (tracking) {
+        const status = outcome.response.status;
+        tracking.outcome =
+          status >= 400
+            ? { stage: 'gateway-response', status }
+            : upstream.ok
+              ? 'success'
+              : { stage: 'transport' };
+      }
       const upstreamInferenceFailure:
         | OpenCodeGatewayInferenceFailure
         | undefined =

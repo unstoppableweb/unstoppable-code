@@ -34,7 +34,10 @@ import type {
   SingleRepoSidebarItem,
 } from '@canopy/desktop-shared/types';
 import { readCanopyJson, writeCanopyJson } from './canopy-json';
-import { serializeWorkspaceMutation } from './chat-project-operation-queue';
+import {
+  isWorkspaceMutationBusyError,
+  serializeWorkspaceMutation,
+} from './chat-project-operation-queue';
 import { pathExists } from './fs-utils';
 import {
   resolveOptionalProjectInstructionFile,
@@ -356,7 +359,8 @@ export function convertWorkspaceType(
           isPreEffectRefusal: (error) =>
             error instanceof WorkspaceTypeConversionRefusedError ||
             error instanceof W5RevisionConflictError ||
-            error instanceof W5FileWriteRefusedError,
+            error instanceof W5FileWriteRefusedError ||
+            isWorkspaceMutationBusyError(error),
         },
         (outcome): void => {
           if (outcome !== null)

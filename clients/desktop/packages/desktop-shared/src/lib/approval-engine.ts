@@ -1924,6 +1924,29 @@ function sameToolAcrossRename(ruleName: string, checkName: string): boolean {
   );
 }
 
+/**
+ * Tool checks that extend another tool's action under their own identity: a
+ * denial saved for the base name also blocks the check, while allows never
+ * cross. An agent's
+ * uninstall that also removes linked copies (CAN-9864) has its own identity
+ * so an allow for the plain uninstall never grants removing copies, but a
+ * person who denied the plain uninstall denied this one too.
+ */
+const DENIALS_ALSO_BLOCKING: ReadonlyMap<string, readonly string[]> = new Map([
+  ['installed_items.uninstall_with_copies', ['installed_items.uninstall']],
+]);
+
+function deniedUnderBaseIdentity(
+  target: ApprovalRuleTarget,
+  check: ApprovalCheck,
+): boolean {
+  return (
+    target.kind === 'tool' &&
+    check.kind === 'tool' &&
+    (DENIALS_ALSO_BLOCKING.get(check.toolName) ?? []).includes(target.toolName)
+  );
+}
+
 function mcpToolName(server: string, tool: string): string {
   return `mcp__${server}__${tool}`;
 }
@@ -2156,8 +2179,14 @@ function findDenyMatch(
           )),
     );
   }
-  return denyRules.find((rule) =>
-    targetMatchesCheck(rule.target, check, workspaceRoot, pathCaseInsensitive),
+  return denyRules.find(
+    (rule) =>
+      targetMatchesCheck(
+        rule.target,
+        check,
+        workspaceRoot,
+        pathCaseInsensitive,
+      ) || deniedUnderBaseIdentity(rule.target, check),
   );
 }
 

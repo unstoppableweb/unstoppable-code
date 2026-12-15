@@ -7,7 +7,7 @@ import {
   ANTIGRAVITY_DELEGATE_MODEL_REQUIRED,
   antigravityChildAdmission,
   antigravityDelegateRawModel,
-} from '../../antigravity/delegation-admission';
+} from '@canopy/core-runtime/node/agent/providers/antigravity';
 import { isAntigravityConnectionEnabled } from '../../antigravity/connection';
 import { peekCursorAccount } from '../../cursor/connection';
 import { readPreferencesFile } from '../../lib/preferences-store';
@@ -40,11 +40,11 @@ import { getExecutionHarnessForModel } from '@canopy/desktop-shared/types';
 import { agentModelPluginIncompatibility } from '../../plugins/agent-model-compatibility';
 import { getAgentModel, listAgentModels } from '../agent-model-store';
 import { resolveAgentModelRuntime } from '../agent-model-runtime';
-import type { AgentSessionOptions } from '../types';
+import type { AgentSessionOptions } from '@canopy/core-runtime/node/agent/session';
 import { resolveSessionWorkOwner } from '../work-owner';
 import { materializeDelegationAgentPlugins } from './agent-projection';
-import { delegationAgentCapabilityError } from './agent-capability-error';
-import { isDelegationModelRejected } from './model-rejections';
+import { delegationAgentCapabilityError } from '@canopy/desktop-shared/node/agent/delegation/agent-capability-error';
+import { isDelegationModelRejected } from '@canopy/desktop-shared/node/agent/delegation/model-rejections';
 import {
   managedDelegationModelPolicyDiscoveryReason,
   readManagedDelegationModelPolicy,

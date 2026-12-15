@@ -2,50 +2,29 @@ import type { MemoryConsolidationMetrics } from '@canopy/protocol/local-memory';
 import type { UnresolvedTopicLink } from '@canopy/memory-consolidation/link-health';
 import { join } from 'node:path';
 import type { LocalMemoryConsolidationResult } from '@canopy/desktop-shared/types';
-import { isRecord } from '../../lib/type-guards';
+import {
+  CONSOLIDATION_STATE_FILENAME,
+  CONSOLIDATION_STATE_VERSION,
+  CONSOLIDATION_STATUS_FILENAME,
+  consolidationStatusProjection,
+  isConsolidationTimestamp as isTimestamp,
+  normalizeConsolidationState,
+  type ConsolidationState,
+} from '@canopy/memory-store/consolidation-status';
+import {
+  beginLocalMemoryConsolidationRun,
+  endLocalMemoryConsolidationRun,
+} from './consolidation-run-tracker';
 import type { RunConsolidationResult } from './consolidation-task';
 import {
   LocalMemoryWriteAdmissionError,
-  openContainedMemoryFile,
   readMemoryText,
   runWithMemoryWriteAdmission,
   writeMemoryFileAtomicallyUnlocked,
   type MemoryWriteAdmission,
 } from '@canopy/memory-store/memory-files';
 
-const CONSOLIDATION_STATE_VERSION = 1;
-const CONSOLIDATION_STATE_FILENAME = 'consolidation-state.json';
-const CONSOLIDATION_STATUS_FILENAME = 'consolidation-status.json';
-const STATUS_MAX_BYTES = 16 * 1024;
-const RUN_RESULTS: ReadonlySet<string> =
-  new Set<LocalMemoryConsolidationResult>([
-    'success',
-    'skipped',
-    'failed',
-    'cancelled',
-  ]);
-
-/**
- * Persisted per-scope consolidation state. `lastConsolidatedAt` and
- * `lastInputHash` describe the last successful run and always travel
- * together; the `lastRun*` fields describe the most recent run of any
- * outcome. Every field is optional so a scope whose only run failed can still
- * record why; files written before the run fields existed remain valid.
- */
-export interface ConsolidationState {
-  version: 1;
-  history?: Array<{
-    at: string;
-    result: LocalMemoryConsolidationResult;
-    metrics: MemoryConsolidationMetrics | null;
-  }>;
-  unresolvedLinks?: UnresolvedTopicLink[];
-  lastConsolidatedAt?: string;
-  lastInputHash?: string;
-  lastRunAt?: string;
-  lastResult?: LocalMemoryConsolidationResult;
-  lastReason?: string;
-}
+export type { ConsolidationState };
 
 export interface ConsolidationRunOutcome {
   result: LocalMemoryConsolidationResult;
@@ -55,115 +34,6 @@ export interface ConsolidationRunOutcome {
   at?: string;
   metrics?: MemoryConsolidationMetrics;
   unresolvedLinks?: UnresolvedTopicLink[];
-}
-
-function isTimestamp(value: unknown): value is string {
-  return typeof value === 'string' && Number.isFinite(Date.parse(value));
-}
-
-function isInputHash(value: unknown): value is string {
-  return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
-}
-
-function isRunResult(value: unknown): value is LocalMemoryConsolidationResult {
-  return typeof value === 'string' && RUN_RESULTS.has(value);
-}
-
-function isMetrics(value: unknown): value is MemoryConsolidationMetrics {
-  if (!isRecord(value)) return false;
-  return (
-    [
-      'indexBytes',
-      'topicCount',
-      'topicBytes',
-      'inputBytes',
-      'brokenLinkCount',
-      'orphanTopicCount',
-      'repairedLinkCount',
-    ].every(
-      (key) =>
-        typeof value[key] === 'number' &&
-        Number.isSafeInteger(value[key]) &&
-        value[key] >= 0,
-    ) &&
-    typeof value.growthBytes === 'number' &&
-    Number.isSafeInteger(value.growthBytes) &&
-    (value.growthRatio === null ||
-      (typeof value.growthRatio === 'number' &&
-        Number.isFinite(value.growthRatio)))
-  );
-}
-
-function metricsOnly(
-  value: MemoryConsolidationMetrics,
-): MemoryConsolidationMetrics {
-  return {
-    indexBytes: value.indexBytes,
-    topicCount: value.topicCount,
-    topicBytes: value.topicBytes,
-    inputBytes: value.inputBytes,
-    growthBytes: value.growthBytes,
-    growthRatio: value.growthRatio,
-    brokenLinkCount: value.brokenLinkCount,
-    orphanTopicCount: value.orphanTopicCount,
-    repairedLinkCount: value.repairedLinkCount,
-  };
-}
-
-function unresolvedLinks(value: unknown): UnresolvedTopicLink[] {
-  if (!Array.isArray(value)) return [];
-  return value
-    .filter(isRecord)
-    .filter(
-      (entry): entry is { source: string; target: string } =>
-        typeof entry.source === 'string' && typeof entry.target === 'string',
-    )
-    .map(({ source, target }) => ({ source, target }));
-}
-
-function normalizeConsolidationState(
-  value: unknown,
-): ConsolidationState | null {
-  if (!isRecord(value) || value.version !== CONSOLIDATION_STATE_VERSION) {
-    return null;
-  }
-  const state: ConsolidationState = { version: CONSOLIDATION_STATE_VERSION };
-  if (
-    isTimestamp(value.lastConsolidatedAt) &&
-    isInputHash(value.lastInputHash)
-  ) {
-    state.lastConsolidatedAt = value.lastConsolidatedAt;
-    state.lastInputHash = value.lastInputHash;
-  }
-  if (isTimestamp(value.lastRunAt) && isRunResult(value.lastResult)) {
-    state.lastRunAt = value.lastRunAt;
-    state.lastResult = value.lastResult;
-    if (typeof value.lastReason === 'string' && value.lastReason !== '') {
-      state.lastReason = value.lastReason;
-    }
-  }
-  if (Array.isArray(value.history)) {
-    state.history = value.history
-      .filter(isRecord)
-      .flatMap((entry) =>
-        isTimestamp(entry.at) &&
-        isRunResult(entry.result) &&
-        (entry.metrics === null || isMetrics(entry.metrics))
-          ? [
-              {
-                at: entry.at,
-                result: entry.result,
-                metrics:
-                  entry.metrics === null ? null : metricsOnly(entry.metrics),
-              },
-            ]
-          : [],
-      )
-      .slice(-30);
-  }
-  if (Array.isArray(value.unresolvedLinks))
-    state.unresolvedLinks = unresolvedLinks(value.unresolvedLinks);
-  return Object.keys(state).length > 1 ? state : null;
 }
 
 export async function readConsolidationState(
@@ -178,91 +48,6 @@ export async function readConsolidationState(
   } catch {
     return null;
   }
-}
-
-/** Read only a bounded projection of the recorded history, never retry data. */
-export async function readConsolidationStatusState(
-  scopeDir: string,
-): Promise<ConsolidationState | null> {
-  const readBounded = async (
-    filename: string,
-  ): Promise<ConsolidationState | null> => {
-    const path = join(scopeDir, filename);
-    const file = await openContainedMemoryFile(scopeDir, path).catch(
-      (error: unknown) => {
-        if (isNodeError(error, 'ENOENT')) return null;
-        throw error;
-      },
-    );
-    if (file === null) return null;
-    try {
-      const buffer = Buffer.alloc(STATUS_MAX_BYTES + 1);
-      const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
-      if (bytesRead > STATUS_MAX_BYTES) return null;
-      try {
-        return normalizeConsolidationState(
-          JSON.parse(buffer.toString('utf8', 0, bytesRead)),
-        );
-      } catch {
-        return null;
-      }
-    } finally {
-      await file.close();
-    }
-  };
-  return (
-    (await readBounded(CONSOLIDATION_STATUS_FILENAME)) ??
-    // Pre-feature state has only small run metadata. This bounded fallback
-    // preserves it without opening an arbitrarily large legacy retry payload.
-    (await readBounded(CONSOLIDATION_STATE_FILENAME))
-  );
-}
-
-function statusProjection(state: ConsolidationState): ConsolidationState {
-  const latest = state.history?.[state.history.length - 1];
-  return {
-    version: CONSOLIDATION_STATE_VERSION,
-    ...(latest &&
-    isTimestamp(latest.at) &&
-    isRunResult(latest.result) &&
-    (latest.metrics === null || isMetrics(latest.metrics))
-      ? {
-          history: [
-            {
-              at: new Date(latest.at).toISOString(),
-              result: latest.result,
-              metrics:
-                latest.metrics === null ? null : metricsOnly(latest.metrics),
-            },
-          ],
-        }
-      : {}),
-    ...(isTimestamp(state.lastConsolidatedAt) &&
-    isInputHash(state.lastInputHash)
-      ? {
-          lastConsolidatedAt: new Date(state.lastConsolidatedAt).toISOString(),
-          lastInputHash: state.lastInputHash,
-        }
-      : {}),
-    ...(isTimestamp(state.lastRunAt) && isRunResult(state.lastResult)
-      ? {
-          lastRunAt: new Date(state.lastRunAt).toISOString(),
-          lastResult: state.lastResult,
-        }
-      : {}),
-    ...(state.lastReason
-      ? { lastReason: state.lastReason.slice(0, 1024) }
-      : {}),
-  };
-}
-
-function isNodeError(error: unknown, code: string): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    error.code === code
-  );
 }
 
 export async function writeConsolidationState(
@@ -292,6 +77,10 @@ export async function writeConsolidationState(
             : {}),
         }
       : {}),
+    ...(state.lastResult !== 'success' &&
+    isTimestamp(state.failureEpisodeStartedAt)
+      ? { failureEpisodeStartedAt: state.failureEpisodeStartedAt }
+      : {}),
   };
   // Recorded by the scheduler, the manual trigger and the profile refresh
   // without the scope lock, so the temp file must survive a locked write's
@@ -306,7 +95,7 @@ export async function writeConsolidationState(
   await writeMemoryFileAtomicallyUnlocked(
     scopeDir,
     join(scopeDir, CONSOLIDATION_STATUS_FILENAME),
-    `${JSON.stringify(statusProjection(payload))}\n`,
+    `${JSON.stringify(consolidationStatusProjection(payload))}\n`,
   );
 }
 
@@ -348,10 +137,146 @@ export function consolidationRunOutcome(
   };
 }
 
+function isFailureResult(result: LocalMemoryConsolidationResult): boolean {
+  return result === 'failed' || result === 'cancelled';
+}
+
+function legacyFailureEpisodeStartedAt(
+  state: ConsolidationState | null,
+  fallbackAt: string,
+): string | undefined {
+  if (state === null || state.lastResult === 'success') return undefined;
+  const lastSuccessMs =
+    state.lastConsolidatedAt !== undefined
+      ? Date.parse(state.lastConsolidatedAt)
+      : Number.NaN;
+  let earliestAt: string | undefined;
+  let earliestMs = Number.POSITIVE_INFINITY;
+  if (state.history !== undefined) {
+    for (let index = state.history.length - 1; index >= 0; index -= 1) {
+      const entry = state.history[index];
+      if (entry.result === 'success') {
+        break;
+      }
+      if (!isFailureResult(entry.result)) continue;
+      const parsed = Date.parse(entry.at);
+      if (!Number.isFinite(parsed)) continue;
+      if (Number.isFinite(lastSuccessMs) && parsed < lastSuccessMs) {
+        continue;
+      }
+      if (parsed < earliestMs) {
+        earliestMs = parsed;
+        earliestAt = entry.at;
+      }
+    }
+  }
+  if (earliestAt !== undefined) {
+    return earliestAt;
+  }
+  if (state.lastResult !== undefined && isFailureResult(state.lastResult)) {
+    return fallbackAt;
+  }
+  return undefined;
+}
+
+function nextFailureEpisodeStartedAt(
+  previous: ConsolidationState | null,
+  result: LocalMemoryConsolidationResult,
+  at: string,
+): string | undefined {
+  if (result === 'success') {
+    return undefined;
+  }
+  const previousEpisodeStart =
+    previous?.lastResult === 'success'
+      ? undefined
+      : (previous?.failureEpisodeStartedAt ??
+        legacyFailureEpisodeStartedAt(previous, at));
+  if (isFailureResult(result)) {
+    return previousEpisodeStart ?? at;
+  }
+  // A skipped run neither starts a failure episode nor ends an active one.
+  return previousEpisodeStart;
+}
+
 /**
- * Records a finished run. A success replaces the last-consolidated pair;
- * any other outcome keeps the previous success intact and only updates the
- * last-run fields.
+ * Seeds and persists `failureEpisodeStartedAt` on a legacy failing or
+ * cancelled state file that has no saved failure-episode record. Uses the
+ * oldest failed or cancelled run in the retained history since the last
+ * success, or `now` when none is retained. Never falls back to
+ * `lastConsolidatedAt`. Returns the persisted state when a seed was written,
+ * or `null` when no migration was needed or another run owns the scope.
+ */
+export async function seedLegacyFailureEpisode(
+  scopeDir: string,
+  options: { now?: string; shouldContinue?: MemoryWriteAdmission } = {},
+): Promise<ConsolidationState | null> {
+  if (!beginLocalMemoryConsolidationRun(scopeDir)) {
+    return null;
+  }
+  try {
+    const previous = await readConsolidationState(scopeDir).catch(() => null);
+    if (
+      previous === null ||
+      previous.failureEpisodeStartedAt !== undefined ||
+      previous.lastResult === undefined ||
+      !isFailureResult(previous.lastResult)
+    ) {
+      return null;
+    }
+    const now = options.now ?? new Date().toISOString();
+    const failureEpisodeStartedAt = legacyFailureEpisodeStartedAt(
+      previous,
+      now,
+    );
+    if (!isTimestamp(failureEpisodeStartedAt)) {
+      return null;
+    }
+    const updated: Omit<ConsolidationState, 'version'> = {
+      ...(previous.history !== undefined ? { history: previous.history } : {}),
+      ...(previous.unresolvedLinks !== undefined
+        ? { unresolvedLinks: previous.unresolvedLinks }
+        : {}),
+      ...(previous.lastConsolidatedAt !== undefined &&
+      previous.lastInputHash !== undefined
+        ? {
+            lastConsolidatedAt: previous.lastConsolidatedAt,
+            lastInputHash: previous.lastInputHash,
+          }
+        : {}),
+      ...(previous.lastRunAt !== undefined && previous.lastResult !== undefined
+        ? {
+            lastRunAt: previous.lastRunAt,
+            lastResult: previous.lastResult,
+            ...(previous.lastReason !== undefined
+              ? { lastReason: previous.lastReason }
+              : {}),
+          }
+        : {}),
+      failureEpisodeStartedAt,
+    };
+    try {
+      if (options.shouldContinue) {
+        await runWithMemoryWriteAdmission(options.shouldContinue, () =>
+          writeConsolidationState(scopeDir, updated),
+        );
+      } else {
+        await writeConsolidationState(scopeDir, updated);
+      }
+    } catch (error) {
+      if (error instanceof LocalMemoryWriteAdmissionError) return null;
+      throw error;
+    }
+    return { version: CONSOLIDATION_STATE_VERSION, ...updated };
+  } finally {
+    endLocalMemoryConsolidationRun(scopeDir);
+  }
+}
+
+/**
+ * Records a finished run. A success replaces the last-consolidated pair and
+ * clears any active failure episode; any other outcome keeps the previous
+ * success intact and updates the last-run and failure-episode fields.
  */
 export async function recordConsolidationRun(
   scopeDir: string,
@@ -362,7 +287,7 @@ export async function recordConsolidationRun(
     try {
       const [{ readLocalMemoryState }, { measureMemoryConsolidation }] =
         await Promise.all([
-          import('./snapshots'),
+          import('@canopy/memory-store/snapshot-restore'),
           import('@canopy/memory-consolidation/metrics'),
         ]);
       const state = await readLocalMemoryState(scopeDir);
@@ -394,6 +319,11 @@ export async function recordConsolidationRun(
           lastInputHash: previous.lastInputHash,
         }
       : {};
+  const failureEpisodeStartedAt = nextFailureEpisodeStartedAt(
+    previous,
+    recorded.result,
+    at,
+  );
   const state: Omit<ConsolidationState, 'version'> = {
     ...(succeeded
       ? { lastConsolidatedAt: at, lastInputHash: outcome.inputHash }
@@ -415,6 +345,9 @@ export async function recordConsolidationRun(
     lastRunAt: at,
     lastResult: recorded.result,
     ...(recorded.reason !== undefined ? { lastReason: recorded.reason } : {}),
+    ...(failureEpisodeStartedAt !== undefined
+      ? { failureEpisodeStartedAt }
+      : {}),
   };
   try {
     if (outcome.shouldContinue) {

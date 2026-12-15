@@ -792,6 +792,9 @@ function OfferedTelegramMessagingApp({
                     brand.displayName,
                     onThisComputer,
                   )}
+                  // The links weren't read, so the row can't say whether
+                  // any is connected.
+                  dot={null}
                   testIdPrefix="telegram-link-ready"
                 >
                   <ErrorBanner

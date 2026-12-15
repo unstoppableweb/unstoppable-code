@@ -24,10 +24,10 @@ import {
   type CoreClientToolsUnregisterParamsSchema,
   type CoreClientToolsUnregisterResult,
 } from '@canopy/protocol/canopy-core';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { createInProcessCanopyClient } from '@canopy/core-runtime/runtime/in-process-client';
+import { paramsDeclareMeta } from '@canopy/core-runtime/runtime/request-metadata';
 import {
-  CanopyOperationError,
-  createInProcessCanopyClient,
-  paramsDeclareMeta,
   type CanopyStreamHandle,
   type InProcessCanopyClient,
 } from '@canopy/core-runtime';

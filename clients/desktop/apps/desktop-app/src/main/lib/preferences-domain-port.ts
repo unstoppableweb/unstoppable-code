@@ -1,11 +1,28 @@
 import {
   storedClientLocalValues,
+  type ExpectedEnablementGeneration,
   type PreferencesChange,
   type PreferencesRepository,
   type PreferencesUpdater,
 } from '@canopy/core-runtime/node/preferences';
 import type { StoredDomainPreferences } from '@canopy/desktop-shared/node/preferences/client-local-preferences';
 import type { LegacyClientLocalRead } from './client-preferences-store';
+
+/**
+ * Claude Mod host side effects captured at the exact moment a foreign
+ * preferences transition is discovered, preserved independently of any later
+ * own write that commits before the deferred foreign commit consumer runs.
+ */
+export interface ObservedClaudeModForeignEffect {
+  readonly reload: 'all' | 'skipped';
+  readonly bumpConsentEpoch: boolean;
+  /**
+   * True when `bumpClaudeModConsentEpoch()` already ran synchronously on
+   * discovery (before any CAS retry updater could observe the foreign state),
+   * so the deferred commit consumer should not bump the epoch a second time.
+   */
+  readonly consentEpochAlreadyBumped?: boolean;
+}
 
 /**
  * Who built a domain preferences patch (CAN-5722, slice E1).
@@ -21,11 +38,36 @@ export type DomainPreferencesWriteRoute = 'caller' | 'internal';
 export interface DomainPreferencesUpdateOptions {
   readonly route: DomainPreferencesWriteRoute;
   /**
+   * The updater checks a commit-time precondition (for example a namespace
+   * revision). It must run on every live attempt, never become a blind
+   * outbox patch. An unavailable or uncertain save is left to its caller
+   * to retry after reading again (CAN-8422).
+   */
+  readonly conditional?: boolean;
+  /**
    * Whether the updater's last `null` stood for a client-only save, which a
    * remote port answers without a round trip. Any other `null` is the
    * updater's decision on the document it ran on.
    */
   readonly isClientOnly?: () => boolean;
+  /**
+   * A workflow enablement save's precondition (CAN-8244 phase 01h3): the
+   * save applies only while the enablement chain from this generation is
+   * unbroken, judged inside the serialized commit that writes it. The
+   * in-process port hands the updater that commit's context, which it
+   * checks; the daemon port sends it for the daemon to check in its commit
+   * (CAN-8422) and never queues such a save for a blind replay. A broken
+   * chain rejects with `PreferencesEnablementChainBrokenError`.
+   */
+  readonly expectedEnablement?: ExpectedEnablementGeneration;
+}
+
+/** The commit refused a save whose enablement chain broke since it was read. */
+export class PreferencesEnablementChainBrokenError extends Error {
+  constructor() {
+    super('Workflow enablement changed since it was read; nothing was saved.');
+    this.name = 'PreferencesEnablementChainBrokenError';
+  }
 }
 
 /**
@@ -50,6 +92,7 @@ type RepositoryMembers =
   | 'readAuthority'
   | 'hasPersistedState'
   | 'stampGeneration'
+  | 'runSerialized'
   | 'flush'
   | 'idle'
   | 'isRecoveryLatched'
@@ -100,6 +143,25 @@ export interface PreferencesPort<T extends object> extends Pick<
   readLegacyClientLocal(): Promise<LegacyClientLocalRead>;
   /** The stored Usage analytics choice, and whether a read proved it. */
   readStoredProductAnalyticsChoice(): Promise<StoredProductAnalyticsChoice>;
+  /**
+   * Synchronize a cached remote preferences view with the authority (e.g.
+   * after another daemon operation committed a preference mutation) so
+   * subsequent reads observe the committed state before acting on it.
+   */
+  refresh?(): Promise<void>;
+  /**
+   * Attempt to drain any queued outbox saves to the daemon before a direct
+   * daemon preference instruction runs (CAN-9905). Absent in process.
+   */
+  drain?(): Promise<void>;
+  /**
+   * Whether queued outbox saves wait to drain to the daemon, after in-flight
+   * writes settle and any persisted outbox has loaded. Always `false` in
+   * process.
+   */
+  hasPendingOverlay(): Promise<boolean>;
+  /** Whether the daemon owns the preferences document behind this port. */
+  isDaemonOwned(): boolean;
 }
 
 /** Every domain preferences read and write in Electron main. */
@@ -125,6 +187,7 @@ export function createInProcessDomainPreferences(
     hasPersistedState: () => repository.hasPersistedState(),
     update: (updater, onCommitted) => repository.update(updater, onCommitted),
     stampGeneration: (isStopped) => repository.stampGeneration(isStopped),
+    runSerialized: (operation) => repository.runSerialized(operation),
     flush: () => repository.flush(),
     idle: () => repository.idle(),
     isRecoveryLatched: () => repository.isRecoveryLatched(),
@@ -142,6 +205,8 @@ export function createInProcessDomainPreferences(
     },
     readStoredProductAnalyticsChoice: () =>
       sources.readStoredProductAnalyticsChoice(),
+    hasPendingOverlay: () => Promise.resolve(false),
+    isDaemonOwned: () => false,
   };
 }
 

@@ -1,4 +1,6 @@
 import { ArchiveScheduleWarningHost } from '@/components/chat/ArchiveScheduleWarningHost';
+import { initializeDelegationActivityStore } from '@/stores/delegationActivityStore';
+import { initializeLiveBackgroundTaskStore } from '@/stores/liveBackgroundTaskStore';
 import { Surface } from '@canopy/ui-shared/components';
 import { MutedUserBubblesContext } from '@/components/chat/muted-user-bubbles-context';
 import { DesktopProviderSignInHost } from '@/components/auth/DesktopProviderSignInHost';
@@ -34,6 +36,7 @@ import { AppAdvisorWorkspaceSurface } from '@/components/app-advisor/AppAdvisorW
 import { startAppAdvisorNewEntry } from '@/components/app-advisor/appAdvisorNewEntry';
 import { OverlayLayerSlot } from '@/components/overlay-layer/OverlayLayerSlot';
 import { ChatShareHost } from '@/components/share/ChatShareHost';
+import { DesktopResourceContextProvider } from '@/components/DesktopResourceContextProvider';
 import { ToastContainer } from '@/components/shared/ToastContainer';
 import {
   selectArchivedOverviewWorkspaceForSurface,
@@ -110,7 +113,7 @@ import { APP_ADVISOR_PROJECT_ID } from '@canopy/desktop-shared/types';
 import type { BotId } from '@canopy/protocol/chat-targets';
 import { BotsSnapshotProvider } from '@canopy/app-state/bots';
 import { activeBotProjectId } from '@/lib/bots/active-bot';
-import { useShownBotReadWhileFocused } from '@/lib/bots/shown-bot-read';
+import { useSeenBotChatRead } from '@/lib/bots/shown-bot-read';
 import { installOrchestratorPrimaryReads } from '@/lib/bots/orchestrator-primary';
 import type { BotsSnapshot } from '@canopy/app-core';
 import { ipcCanopyClient } from '@/client/ipc-canopy-client';
@@ -230,7 +233,7 @@ export function AppAdvisorWindowApp(): JSX.Element {
   }, []);
   // A custom Bot's chats load when its page opens, often after the focus
   // broadcast: read them too, so its next reply alerts (CAN-8640).
-  useShownBotReadWhileFocused();
+  useSeenBotChatRead();
   // This renderer owns the Bots' composers, so a draft another window posts
   // for one of their chats lands here (CAN-9556 Rule D).
   useEffect(() => installChatDraftInbox(), []);
@@ -247,21 +250,25 @@ export function AppAdvisorWindowApp(): JSX.Element {
     const dispose = initializeClaudeTerminalChatSync();
     return dispose;
   }, []);
+  // The removal rule reads main's delegate and live background-task mirrors
+  // (CAN-9781). This window has its own stores, so it follows main's pushes
+  // itself; without them its task list offered Archive while work ran.
+  useEffect(() => {
+    const disposeActivity = initializeDelegationActivityStore();
+    const disposeLiveBackgroundTasks = initializeLiveBackgroundTaskStore();
+    return (): void => {
+      disposeLiveBackgroundTasks();
+      disposeActivity();
+    };
+  }, []);
 
   // This BrowserWindow has an isolated renderer/store instance, so it must
-  // hydrate and subscribe to feature flags independently of the main window.
-  // Without this bridge the store keeps its LaunchDarkly-disabled defaults,
-  // which makes fail-open UI such as the Claude terminal-mode toggle appear
-  // even when the authoritative snapshot has disabled it.
-  useEffect(() => {
-    void useFeatureFlagsStore.getState().hydrate();
-    const unsubscribe = window.api.featureFlags.onSnapshotChanged(
-      (snapshot) => {
-        useFeatureFlagsStore.getState().setSnapshot(snapshot);
-      },
-    );
-    return unsubscribe;
-  }, []);
+  // follow feature flags independently of the main window: the IPC snapshot,
+  // and core's values for the flags core owns or shares (CAN-4181). Without
+  // it the store keeps its LaunchDarkly-disabled defaults, which makes
+  // fail-open UI such as the Claude terminal-mode toggle appear even when the
+  // authoritative snapshot has disabled it.
+  useEffect(() => useFeatureFlagsStore.getState().follow(), []);
 
   // Same for the Personal/organization context: without it this window's
   // store never hydrates, and every surface gated on it (the plugin picker's
@@ -598,25 +605,30 @@ export function AppAdvisorWindowApp(): JSX.Element {
       if (command.type === 'open_archived_overview') {
         // Archive state is renderer-local. Cross-window requests must land
         // in this popout before opening either the overview or its
-        // user-owned destructive confirmation.
-        useStandaloneChatStore.getState().closeArchiveOverlay();
+        // user-owned destructive confirmation. It is the shown Bot's: the
+        // default Bot's, or the custom Bot whose `select_bot` carried it
+        // (CAN-9797).
+        const standalone = useStandaloneChatStore.getState();
+        const projectId =
+          standalone.scopedWorkspaceId ?? APP_ADVISOR_PROJECT_ID;
+        standalone.closeArchiveOverlay();
         const archivedStore = useArchivedContainersStore.getState();
         archivedStore.closeViewer();
-        archivedStore.openOverview(APP_ADVISOR_PROJECT_ID);
+        archivedStore.openOverview(projectId);
         let confirmationOpened = false;
         if (command.openEmptyTrashConfirmation === true) {
-          await archivedStore.loadForWorkspace(APP_ADVISOR_PROJECT_ID, {
+          await archivedStore.loadForWorkspace(projectId, {
             trailing: true,
             strict: true,
           });
           const refreshedArchiveState = useArchivedContainersStore.getState();
           const hasDeletedItems = (
-            refreshedArchiveState.byWorkspace[APP_ADVISOR_PROJECT_ID] ?? []
+            refreshedArchiveState.byWorkspace[projectId] ?? []
           ).some((entry) => entry.lockedAt === undefined);
           if (refreshedArchiveState.emptyTrashRun === null && hasDeletedItems) {
             useArchivedContainersStore
               .getState()
-              .requestEmptyTrashConfirmation(APP_ADVISOR_PROJECT_ID);
+              .requestEmptyTrashConfirmation(projectId);
             confirmationOpened = true;
           }
         }
@@ -697,70 +709,74 @@ export function AppAdvisorWindowApp(): JSX.Element {
   }, []);
 
   return (
-    <Surface
-      variant={floating || docked ? 'section' : 'app-pane'}
-      extent="viewport"
-      className="flex w-screen flex-col overflow-hidden"
-    >
-      <AppAdvisorWindowRuntimeBridge />
-      <ArchiveScheduleWarningHost />
-      {/* App Advisor's chat sits on its own raised panel, so its user
-          bubbles are flat and muted; docked, it is a normal chat page. */}
-      <MutedUserBubblesContext.Provider value={!docked}>
-        <AgentSentSenderOpenerProvider opener={appAdvisorWindowSenderOpener}>
-          <ClientBotIdentityDirectoryProvider>
-            {/* Names the Bot in this window's Bot chat alerts (CAN-8615). */}
-            <BotChatNamesSync />
-            {/* This window's Bot registry read: which Bots it may write
-                for and show (BOTS-09). */}
-            <BotsSnapshotProvider>
-              <BotWriteAdmissionSync />
-              <AppAdvisorWorkspaceSurface
-                settingsModalOpen={settings !== null}
-                onOpenSettings={(): void => setSettings({})}
-              />
-              {/* Inside the registry read: settings show how many
-                  workflows run in the Bot (BOTS-15). */}
-              {settings !== null && (
-                <AppAdvisorWindowSettings
-                  {...settings}
-                  onClose={(): void => setSettings(null)}
-                />
-              )}
-            </BotsSnapshotProvider>
-          </ClientBotIdentityDirectoryProvider>
-        </AgentSentSenderOpenerProvider>
-      </MutedUserBubblesContext.Provider>
-      <UsageLimitResumeModal />
-      <SurfaceFindHost />
-      {/* No-drag like the main window's corner (CAN-5711): a drag region
-          under a notification would take its clicks. */}
-      <div
-        className={`electron-no-drag ${getInAppNotificationContainerClasses(
-          notificationPlacement,
-          {
-            // The notification stack starts top corners below the header.
-            clearHeader: true,
-          },
-        )}`}
-        // The corner's own `z-toast` class must not freeze a Browser page
-        // under it: the slot below decides for its toasts.
-        data-canopy-browser-native-overlay="false"
+    // The selected Personal or organization context, for the share panels
+    // this window opens, as in the main window.
+    <DesktopResourceContextProvider>
+      <Surface
+        variant={floating || docked ? 'section' : 'app-pane'}
+        extent="viewport"
+        className="flex w-screen flex-col overflow-hidden"
       >
-        {/* Over a live Browser page the toasts move into a native overlay
-            layer above it, so the page keeps running under them. */}
-        <OverlayLayerSlot
-          slot="notifications"
-          placement={notificationPlacement}
+        <AppAdvisorWindowRuntimeBridge />
+        <ArchiveScheduleWarningHost />
+        {/* App Advisor's chat sits on its own raised panel, so its user
+          bubbles are flat and muted; docked, it is a normal chat page. */}
+        <MutedUserBubblesContext.Provider value={!docked}>
+          <AgentSentSenderOpenerProvider opener={appAdvisorWindowSenderOpener}>
+            <ClientBotIdentityDirectoryProvider>
+              {/* Names the Bot in this window's Bot chat alerts (CAN-8615). */}
+              <BotChatNamesSync />
+              {/* This window's Bot registry read: which Bots it may write
+                for and show (BOTS-09). */}
+              <BotsSnapshotProvider>
+                <BotWriteAdmissionSync />
+                <AppAdvisorWorkspaceSurface
+                  settingsModalOpen={settings !== null}
+                  onOpenSettings={(): void => setSettings({})}
+                />
+                {/* Inside the registry read: settings show how many
+                  workflows run in the Bot (BOTS-15). */}
+                {settings !== null && (
+                  <AppAdvisorWindowSettings
+                    {...settings}
+                    onClose={(): void => setSettings(null)}
+                  />
+                )}
+              </BotsSnapshotProvider>
+            </ClientBotIdentityDirectoryProvider>
+          </AgentSentSenderOpenerProvider>
+        </MutedUserBubblesContext.Provider>
+        <UsageLimitResumeModal />
+        <SurfaceFindHost />
+        {/* No-drag like the main window's corner (CAN-5711): a drag region
+          under a notification would take its clicks. */}
+        <div
+          className={`electron-no-drag ${getInAppNotificationContainerClasses(
+            notificationPlacement,
+            {
+              // The notification stack starts top corners below the header.
+              clearHeader: true,
+            },
+          )}`}
+          // The corner's own `z-toast` class must not freeze a Browser page
+          // under it: the slot below decides for its toasts.
+          data-canopy-browser-native-overlay="false"
         >
-          <ToastContainer placement={notificationPlacement} />
-        </OverlayLayerSlot>
-      </div>
-      <ResumeQueueModal />
-      <DesktopProviderSignInHost />
-      {/* Files and visuals share from here; skills, plugins and pipelines
+          {/* Over a live Browser page the toasts move into a native overlay
+            layer above it, so the page keeps running under them. */}
+          <OverlayLayerSlot
+            slot="notifications"
+            placement={notificationPlacement}
+          >
+            <ToastContainer placement={notificationPlacement} />
+          </OverlayLayerSlot>
+        </div>
+        <ResumeQueueModal />
+        <DesktopProviderSignInHost />
+        {/* Files and visuals share from here; skills, plugins and pipelines
           need the main window's inventory and editors. */}
-      <ChatShareHost hostWindow="orchestrator" />
-    </Surface>
+        <ChatShareHost hostWindow="orchestrator" />
+      </Surface>
+    </DesktopResourceContextProvider>
   );
 }

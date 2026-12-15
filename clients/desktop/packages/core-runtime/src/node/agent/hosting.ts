@@ -1,7 +1,9 @@
 import {
   evaluateStorageWrite,
   STORAGE_OWNERSHIP,
+  StorageWriteRefusedError,
   type StorageOwnershipRow,
+  type StorageWriteDecision,
 } from '../../storage';
 
 /**
@@ -37,4 +39,62 @@ export function isAgentDaemonHostingRequired(
   return AGENT_HOST_NAMESPACES.every(
     (namespace) => evaluateStorageWrite(namespace, 'daemon', rows).allowed,
   );
+}
+
+/*
+ * Which process may write chat storage (CAN-6995, chat host design §2.2
+ * item 2): the row policy alone, with no storage access, so a host's
+ * presence marker and the chat storage writers apply one gate. It lives
+ * beside the agent host predicate, which reads the same rows.
+ */
+
+/** The principals that open chat storage writers. */
+export type ChatStorageWriterPrincipal = 'electron_main' | 'daemon';
+
+/** The rows a chat writer writes: the scope tree and its manifest. */
+export const CHAT_STORAGE_WRITER_NAMESPACES = Object.freeze([
+  'chat_storage_v2',
+  'chat_storage_manifests',
+] as const);
+
+/**
+ * Throws `StorageWriteRefusedError` unless `principal` may write chat
+ * storage under `rows`.
+ *
+ * Every refusal is final except one: while a chat namespace has no row at
+ * all, Electron main keeps writing. That is today's state (no chat row has
+ * been added yet, CAN-7085), and Electron main is today's only chat writer;
+ * refusing it would stop every desktop chat. The daemon gets no such
+ * allowance: it writes chat storage only under a row that names it. Once a
+ * row exists, its decision applies to both, so a `daemon` row refuses
+ * Electron main with `daemon_owned`.
+ */
+export function assertChatStorageWriteAllowed(
+  principal: ChatStorageWriterPrincipal,
+  rows: readonly StorageOwnershipRow[] = STORAGE_OWNERSHIP,
+): void {
+  // Each namespace by literal, as every guarded agent host write names it
+  // (agent-host-namespaces golden); CHAT_STORAGE_WRITER_NAMESPACES lists the
+  // same two.
+  admitChatNamespace(
+    'chat_storage_v2',
+    principal,
+    evaluateStorageWrite('chat_storage_v2', principal, rows),
+  );
+  admitChatNamespace(
+    'chat_storage_manifests',
+    principal,
+    evaluateStorageWrite('chat_storage_manifests', principal, rows),
+  );
+}
+
+function admitChatNamespace(
+  namespace: (typeof CHAT_STORAGE_WRITER_NAMESPACES)[number],
+  principal: ChatStorageWriterPrincipal,
+  decision: StorageWriteDecision,
+): void {
+  if (decision.allowed) return;
+  if (decision.reason === 'unknown_namespace' && principal === 'electron_main')
+    return;
+  throw new StorageWriteRefusedError(namespace, principal, decision.reason);
 }

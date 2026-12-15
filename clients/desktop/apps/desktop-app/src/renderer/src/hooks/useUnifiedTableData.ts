@@ -37,7 +37,10 @@ import {
 import type { McpServerIndexEntry } from '@canopy/execution-engine/types/mcp-servers';
 import {
   computePluginShareableRef,
+  equivalentShareablePluginRefKeys,
   normalizeGitHubRepoRef,
+  pluginShareableRefKeys,
+  type PluginShareKeys,
   type ShareablePluginRef,
 } from '@canopy/execution-engine/plugin-refs';
 import { brandText } from '@/lib/brand';
@@ -50,6 +53,16 @@ import { useDesktopInstalledItemStatuses } from './useDesktopInstalledItemStatus
 // The rule lives with the shared plugin-ref helpers so the main process can
 // apply it for the portal; the renderer keeps this import path.
 export { computePluginShareableRef };
+
+/** The keys a share may name this row by; a skill row's is its ref's. */
+export function rowShareKeys(
+  row: UnifiedTableRow,
+): PluginShareKeys | undefined {
+  if (row.shareableRefKeys !== undefined) return row.shareableRefKeys;
+  if (row.shareableRef === undefined) return undefined;
+  const keys = equivalentShareablePluginRefKeys(row.shareableRef);
+  return { listed: keys, all: keys };
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -176,6 +189,11 @@ export interface UnifiedTableRowBase {
    * carry one because they are themselves portable refs.
    */
   shareableRef?: ShareablePluginRef;
+  /**
+   * The keys a share may name a plugin row by: as listed, and by its other
+   * names, as an older share named it (CAN-10001). Match shares through these.
+   */
+  shareableRefKeys?: PluginShareKeys;
   /**
    * Per-provider support for plugin rows. Populated by the plugin row builder
    * and used by provider-scoped selectors to determine whether a row should
@@ -817,6 +835,7 @@ export function useUnifiedTableData(
             lastUpdated: p.cachedAt ?? m.lastUpdated ?? '',
             original: p,
             shareableRef: computePluginShareableRef(p, m),
+            shareableRefKeys: pluginShareableRefKeys(p, m),
             providerSupport,
             packageKey: pickerPluginPackageKey(m, p),
             codexCompatDisabled: p.codexCompatDisabled,

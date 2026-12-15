@@ -1,5 +1,5 @@
 import type { JSX } from 'react';
-import { BotCreatorMarkSlot } from '@canopy/ui-app/bots';
+import { BotCreatorMarkSlot, useLiveCreatorBot } from '@canopy/ui-app/bots';
 import { useDesktopBotsSidebarContext } from './desktopBotsSidebarContext';
 
 /**
@@ -29,4 +29,17 @@ export function DesktopBotCreatorMark({
       {...(testIdSuffix === undefined ? {} : { testIdSuffix })}
     />
   );
+}
+
+/**
+ * Whether {@link DesktopBotCreatorMark} renders for `botId`: Bots is on and
+ * the directory names a live Bot. A worktree row reserves room for the mark
+ * (CAN-10133), so it passes the slot only when this holds.
+ */
+export function useDesktopBotCreatorMarkShown(
+  botId: string | undefined,
+): boolean {
+  const bots = useDesktopBotsSidebarContext();
+  const live = useLiveCreatorBot(bots === null ? undefined : botId);
+  return bots !== null && live !== null;
 }

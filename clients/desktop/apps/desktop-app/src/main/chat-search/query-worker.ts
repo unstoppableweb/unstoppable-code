@@ -1,5 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
-import type { ParentPort } from 'electron';
+import {
+  connectExecutionHostChannel,
+  type ConnectedExecutionHostChannel,
+} from '@canopy/core-platform/execution-host/channel';
 import type { ChatSearchQueryRequest } from '@canopy/desktop-shared/types';
 import { queryChatSearchDatabase, type AgentChatSearchFilter } from './query';
 
@@ -85,22 +88,25 @@ export function executeChatSearchQuery(
   }
 }
 
-function respondOnce(parentPort: ParentPort, payload: unknown): void {
+function respondOnce(
+  channel: ConnectedExecutionHostChannel,
+  payload: unknown,
+): void {
   const response = isWorkerRequest(payload)
     ? executeChatSearchQuery(payload)
     : { ok: false as const, message: 'Malformed chat-search query request.' };
   try {
-    parentPort.postMessage(response);
+    channel.postMessage(response);
   } finally {
-    process.exit(0);
+    channel.exit(0);
   }
 }
 
-const workerParentPort: ParentPort | undefined = process.parentPort;
-if (workerParentPort) {
-  workerParentPort.once('message', (event: unknown): void => {
+const workerChannel = connectExecutionHostChannel();
+if (workerChannel) {
+  workerChannel.once('message', (event: unknown): void => {
     respondOnce(
-      workerParentPort,
+      workerChannel,
       isRecord(event) && 'data' in event ? event.data : undefined,
     );
   });

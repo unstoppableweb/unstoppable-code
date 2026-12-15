@@ -5,7 +5,6 @@
  */
 import {
   describeCleanRun,
-  settledCleanRunSteps,
   getToolFamilyFromName,
   groupCleanSteps,
   stepKindOfToolCall,
@@ -118,7 +117,8 @@ function stepsOf(messages: readonly DisplayMessage[]): ToolStepBlock[] {
  * work: a tool call (failed ones too), a thought, a helper agent, a question
  * still waiting for its answer. A break is something the person reads or
  * acts on: a reply, an answered question, a plan, a visual, an app notice, a
- * sign-in recovery, a tool call `keepsOwnRow` keeps (an open Bot proposal).
+ * sign-in recovery, a tool call `keepsOwnRow` keeps (an open Bot proposal,
+ * a Bot's Decided row).
  */
 export function cleanBlockRole(
   block: DisplayBlock,
@@ -159,7 +159,8 @@ export function cleanBlockRole(
       ) {
         return 'break';
       }
-      // A Bot proposal card that waits for an answer stays in view too.
+      // A Bot proposal card that waits for an answer stays in view too, and
+      // so does a Bot's Decided row.
       if (keepsOwnRow?.(block) === true) return 'break';
       if (isAskUserQuestionToolName(block.toolName)) {
         return isAnsweredQuestion(block) ? 'break' : 'step';
@@ -310,8 +311,6 @@ export function describeCleanSteps(
   scope?: ToolDisplayScope,
   evidence?: TurnOutcomeEvidence,
   deniedToolUseIds?: ReadonlySet<string>,
-  /** Count only the steps already done (a running turn's Compact line). */
-  settledOnly = false,
 ): {
   label: string;
   failed: number;
@@ -358,9 +357,7 @@ export function describeCleanSteps(
       }
     }
   }
-  const { label, failed, blocked, interrupted, kind } = describeCleanRun(
-    settledOnly ? settledCleanRunSteps(steps) : steps,
-  );
+  const { label, failed, blocked, interrupted, kind } = describeCleanRun(steps);
   return { label, failed, blocked, interrupted, firstKind: kind };
 }
 

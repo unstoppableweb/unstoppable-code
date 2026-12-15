@@ -28,6 +28,7 @@ import {
   canopyCapabilityUnavailableError,
   canopyInternalError,
   canopyInvalidArgumentError,
+  stripEphemeralErrorDetails,
 } from '../../runtime/errors';
 import type { LocalWorkerTransport } from '../../runtime/local-worker-transport';
 import type { WorkerExecutorReceipt } from '../../runtime/worker-executor-receipts';
@@ -120,7 +121,7 @@ function digest(value: unknown): string {
 
 function errorPayload(error: unknown): CanopyErrorPayload {
   return error instanceof CanopyOperationError
-    ? error.payload
+    ? stripEphemeralErrorDetails(error.payload)
     : canopyInternalError().payload;
 }
 
@@ -460,9 +461,15 @@ export class LocalWorkerExecution {
     settlement: Settlement,
     value?: unknown,
   ): Promise<LocalWorkerDispatchResult> {
+    // Ephemeral `details.commitOutput` may contain secret-scanner matches and
+    // must never be persisted to the operation ledger (CAN-4731).
+    const persistedSettlement: Settlement =
+      settlement.error !== undefined
+        ? { ...settlement, error: stripEphemeralErrorDetails(settlement.error) }
+        : settlement;
     const settled = await this.options.operations.settleDispatch(
       delegationId,
-      settlement,
+      persistedSettlement,
     );
     const { operation } = settled.change;
     const { delegation } = settled;

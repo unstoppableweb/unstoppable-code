@@ -1,8 +1,11 @@
 import {
   createWorkspaceConfigNormalizer,
+  mcpScopeKeyForOwner,
   normalizeStringList,
+  ownedPluginDefaults,
   type WorkspaceConfigDetail,
 } from '@canopy/core-runtime/node/workspace/workspace-config-normalizer';
+import { CanopyOperationError } from '@canopy/core-runtime';
 
 export {
   normalizeCoworkSettings,
@@ -11,6 +14,7 @@ export {
 import {
   captureWorktreeKeys,
   runWithCapturedWorktreeKeys,
+  worktreeCheckoutName,
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { createW5RecordImageRepositories } from '@canopy/core-runtime/node/w5/record-image-repositories';
 import { readDesktopLocalSandboxEnabled } from '@canopy/core-platform/local-sandbox/labs-choice';
@@ -18,6 +22,7 @@ import { createDesktopLocalSandboxStore } from './desktop-local-sandbox-store';
 import { withW5RepositoryLock } from './w5-repository-locks';
 import {
   withW5Commit,
+  runW5ReadView,
   isDefiniteW5Refusal,
   type W5CommitOptions,
 } from './w5-commit-log-file-store';
@@ -31,9 +36,19 @@ import {
   publishSidebarItemGroupsChanged,
   type SidebarGroupRegistryReconciliation,
 } from './sidebar-item-groups';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  entryPresent,
+  initialWorktreeCheckoutRootIn,
+  SPOTLIGHT_EXCLUDED_WORKTREE_CHECKOUTS_DIR,
+} from '@canopy/core-runtime/node/workspace/worktree-checkout-location';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import { join } from 'node:path';
+import {
+  isWorkspaceWorktreeCheckoutRootKnown,
+  rememberWorkspaceWorktreeCheckoutRoot,
+} from '@canopy/desktop-shared/node/lib/worktree-checkout-roots';
 import { isDeepStrictEqual } from 'node:util';
-import { markForeignPipelineResultsSeen } from '../services/foreign-activity-sources';
 import {
   normalizeWorkspaceOwner,
   normalizeWorkspaceDetachedOwner,
@@ -61,6 +76,7 @@ import {
 import {
   normalizePluginSelectionTombstones,
   pluginSelectionsEqual,
+  hasLegacyAccountMcpRefs,
 } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import { MAX_ARCHIVE_RETENTION_DAYS } from '@canopy/desktop-shared/lib/archive-retention';
 import { normalizeScriptInputMap } from '@canopy/desktop-shared/scripts';
@@ -75,6 +91,7 @@ import { W5FileWriteRefusedError } from '@canopy/core-runtime/node/w5/commit-log
 import { readWorktreeList } from '@canopy/core-runtime/node/workspace/read-formats';
 import {
   w5RecordReadPaths,
+  getWorkspaceDir,
   getDataDir,
   getWorkspaceWorktreeDir,
   getWorkspacesRootDir,
@@ -122,7 +139,7 @@ import {
 } from '../plugins/project-plugin-defaults-cache';
 import { logMainProcessWarn } from './main-process-logging';
 import { runW5PreEffectUnit } from './w5-pre-effect-retry';
-import { addOrganizationSourceHookBindings } from './source-hook-context-bindings';
+import { addOrganizationSourceHookBindings } from '@canopy/core-runtime/node/workspace/source-hook-context-bindings';
 import { settleAll } from '@canopy/desktop-shared/node/lib/detached-work';
 import { notifyWorkspaceMemoryBindingChanged } from './workspace-memory-binding-events';
 import {
@@ -772,6 +789,67 @@ export async function readWorkspaceConfigDetailed(
   return (await readWorkspaceConfigState(workspaceId)).detail;
 }
 
+/**
+ * Reads a code workspace's manifest unless this process already has, so the
+ * synchronous checkout path helpers (`getWorkspaceWorktreesRootDir` and the
+ * paths built on it) resolve its recorded root. Call it before deriving a
+ * checkout path where nothing has read the manifest yet, such as startup
+ * recovery. Returns whether the root is known; a missing or unreadable
+ * manifest leaves `worktrees/` and is reported once.
+ */
+export async function loadWorkspaceWorktreeCheckoutRoot(
+  workspaceId: string,
+): Promise<boolean> {
+  if (isWorkspaceWorktreeCheckoutRootKnown(workspaceId)) return true;
+  const error = await readWorkspaceConfigState(workspaceId).then(
+    () => undefined,
+    (reason: unknown) => reason,
+  );
+  if (isWorkspaceWorktreeCheckoutRootKnown(workspaceId)) {
+    unknownCheckoutRootsLogged.delete(workspaceId);
+    return true;
+  }
+  if (!unknownCheckoutRootsLogged.has(workspaceId)) {
+    unknownCheckoutRootsLogged.add(workspaceId);
+    logMainProcessWarn(
+      'Project checkout root unknown: its manifest is missing or unreadable.',
+      { workspaceId, error },
+    );
+  }
+  return false;
+}
+
+/** Projects whose unknown checkout root this process already reported. */
+const unknownCheckoutRootsLogged = new Set<string>();
+
+/**
+ * {@link getWorkspaceWorktreeDir} after {@link loadWorkspaceWorktreeCheckoutRoot},
+ * for async callers that may run before anything read the manifest. When the
+ * manifest can't name the root, the checkout is looked for under both roots,
+ * so a caller deciding whether it exists doesn't miss one under
+ * `worktrees.noindex/`.
+ */
+export async function resolveWorkspaceWorktreeDir(
+  workspaceId: string,
+  worktreeId: string,
+): Promise<string> {
+  if (await loadWorkspaceWorktreeCheckoutRoot(workspaceId))
+    return getWorkspaceWorktreeDir(workspaceId, worktreeId);
+  // Unknown root: the helper resolves `worktrees/`.
+  const legacy = getWorkspaceWorktreeDir(workspaceId, worktreeId);
+  const spotlightExcluded = join(
+    getWorkspaceDir(workspaceId),
+    SPOTLIGHT_EXCLUDED_WORKTREE_CHECKOUTS_DIR,
+    worktreeCheckoutName(workspaceId, worktreeId),
+  );
+  // Only a proven absence counts, as at first write. When both roots hold
+  // the id, or neither does, the helper's `worktrees/` path stands.
+  return (await entryPresent(spotlightExcluded)) &&
+    !(await entryPresent(legacy))
+    ? spotlightExcluded
+    : legacy;
+}
+
 /** The normalized config together with the manifest read it came from. */
 const cachedWorkspaceConfig = createW5ImageReadCache<{
   detail: WorkspaceConfigDetail;
@@ -789,6 +867,11 @@ async function readWorkspaceConfigState(workspaceId: string): Promise<{
       return { detail: normalizeWorkspaceConfig(manifest), manifest };
     },
   );
+  if (detail.authority === 'ok')
+    rememberWorkspaceWorktreeCheckoutRoot(
+      workspaceId,
+      detail.config.worktreeCheckoutRoot,
+    );
   // Account references can change independently of the W5 image.
   return {
     detail:
@@ -816,6 +899,7 @@ export function readProjectPluginDefaults(
         defaults: {
           defaultPluginSelections: config.defaultPluginSelections,
           disabledGlobalPluginSelections: config.disabledGlobalPluginSelections,
+          mcpScopeFills: config.mcpScopeFills,
         },
         cacheable: authority !== 'unreadable',
       };
@@ -823,8 +907,11 @@ export function readProjectPluginDefaults(
   );
 }
 
-/** Legacy `account:<connectionId>` MCP refs read as `{ serverKey, configId }`. */
-async function withAccountMcpRefs(
+/**
+ * Legacy `account:<connectionId>` MCP refs read as `{ serverKey, configId }`.
+ * Also rewrites the daemon's settings reply (CAN-9912); it reads nothing else.
+ */
+export async function withAccountMcpRefs(
   config: WorkspaceConfigFile,
 ): Promise<WorkspaceConfigFile> {
   try {
@@ -1239,6 +1326,176 @@ export function setBeforeProjectPluginDefaultsChangeHandler(
   beforeProjectPluginDefaultsChange = handler;
 }
 
+/**
+ * Runs the registered pre-decision chat normalization before a workspace's
+ * `defaultPluginSelections` change on disk, preserving its friendly failure
+ * and diagnostics (used both by in-process manifest writes and by
+ * daemon-routed Cowork settings saves).
+ */
+export async function runBeforeProjectPluginDefaultsChange(
+  workspaceId: string,
+  previousDefaults: ChatTabPluginSelections | undefined,
+  previousProjectTombstones: PluginSelectionTombstones | undefined,
+): Promise<void> {
+  try {
+    await inMcpRefRewritePhase('normalization', async () =>
+      beforeProjectPluginDefaultsChange?.(
+        workspaceId,
+        previousDefaults,
+        previousProjectTombstones,
+      ),
+    );
+  } catch (error) {
+    logMainProcessWarn(
+      '[workspace-persistence] project default normalization failed',
+      { workspaceId, error },
+    );
+    throw recordMcpRefRewriteFailure(
+      new Error(PROJECT_PLUGIN_DEFAULTS_NORMALIZATION_FAILED),
+      'normalization',
+    );
+  }
+}
+
+/**
+ * CAN-9911: main's read of a project whose stored defaults hold a legacy
+ * `account:` ref main resolves, with the defaults it resolves them to (as
+ * main's own write saves them); null otherwise. The daemon cannot resolve
+ * these refs, so main decides a recommended connector's add on this read.
+ */
+export async function legacyAccountResolvedView(workspaceId: string): Promise<{
+  readonly config: WorkspaceConfigFile;
+  readonly resolved: ChatTabPluginSelections;
+} | null> {
+  const { detail, manifest } = await readWorkspaceConfigState(workspaceId);
+  if (manifest.authority !== 'ok' || detail.authority !== 'ok') return null;
+  const stored = normalizePluginSelections(
+    manifest.document.defaultPluginSelections,
+  );
+  if (!hasLegacyAccountMcpRefs(stored)) return null;
+  const resolved = normalizePluginSelections(
+    detail.config.defaultPluginSelections,
+  );
+  return pluginSelectionsEqual(resolved, stored)
+    ? null
+    : { config: detail.config, resolved };
+}
+
+/**
+ * The preimage for saving `next`, refused unless the captured view still
+ * decides it (`decide`): the owner, the person's accounts and the defaults
+ * are unchanged since main read them, so the save never restores defaults
+ * another writer changed, nor writes where the add would now skip (CAN-9911).
+ */
+export function prepareDaemonLegacyAccountSave(
+  workspaceId: string,
+  decide: (config: WorkspaceConfigFile) => ChatTabPluginSelections | null,
+  next: ChatTabPluginSelections,
+): Promise<string> {
+  return prepareDaemonPluginDefaultsSave(workspaceId, (config) => {
+    const decided = decide(config);
+    if (decided === null || !pluginSelectionsEqual(decided, next))
+      throw new CanopyOperationError({
+        kind: 'conflict',
+        message: 'Stale.',
+        retry: { kind: 'after_refresh', resource: 'workspaces' },
+      });
+    return next;
+  });
+}
+
+/** Preserve the existing account-ref canonicalization before a settings save. */
+export function normalizeWorkspacePluginDefaultsForSave(
+  selections: ChatTabPluginSelections,
+): Promise<ChatTabPluginSelections> {
+  return normalizeAccountMcpSelections(
+    normalizePluginSelections(selections),
+    undefined,
+    ACCOUNT_MCP_REF_LOADER_WAIT,
+  );
+}
+
+/**
+ * CAN-9912: prepare the legacy-chat effect before a daemon default-plugins
+ * decision. The config and raw preimage come from one fresh captured view.
+ * Chat writes run after the view closes. The daemon must refuse if anything
+ * replaced that preimage while normalization ran; main never saves it here.
+ */
+export async function prepareDaemonPluginDefaultsSave(
+  workspaceId: string,
+  /**
+   * The defaults the save leaves, or (CAN-9911) how the daemon's decision
+   * would change this view's config: null when it would write nothing.
+   */
+  change:
+    | ChatTabPluginSelections
+    | ((config: WorkspaceConfigFile) => ChatTabPluginSelections | null),
+): Promise<string> {
+  const { detail, manifest } = await runW5ReadView(
+    {
+      files: [{ kind: 'manifest', workspaceId }],
+      discoverWorkspaces: false,
+    },
+    async (view) => {
+      if (view.status !== 'captured')
+        throw new WorkspaceConfigUnreadableError();
+      return readWorkspaceConfigState(workspaceId);
+    },
+  );
+  if (manifest.authority === 'absent')
+    throw new CanopyOperationError({
+      kind: 'not_found',
+      code: 'core.workspace.notFound',
+      message: `Project ${workspaceId} not found.`,
+      retry: { kind: 'never' },
+    });
+  if (manifest.authority !== 'ok' || detail.authority !== 'ok')
+    throw new WorkspaceConfigUnreadableError();
+  const next = typeof change === 'function' ? change(detail.config) : change;
+  if (
+    next !== null &&
+    !pluginSelectionsEqual(
+      normalizePluginSelections(detail.config.defaultPluginSelections),
+      normalizePluginSelections(next),
+    )
+  ) {
+    await normalizeProjectChatsBeforeDefaultsChange(
+      workspaceId,
+      detail.config,
+      true,
+    );
+  }
+  return createHash('sha256').update(manifest.raw).digest('hex');
+}
+
+/** Preserve the existing failure message, warning and normalization phase. */
+async function normalizeProjectChatsBeforeDefaultsChange(
+  workspaceId: string,
+  previous: WorkspaceConfigFile,
+  required = false,
+): Promise<void> {
+  try {
+    await inMcpRefRewritePhase('normalization', async () => {
+      if (required && !beforeProjectPluginDefaultsChange)
+        throw new Error(PROJECT_PLUGIN_DEFAULTS_NORMALIZATION_FAILED);
+      await beforeProjectPluginDefaultsChange?.(
+        workspaceId,
+        previous.defaultPluginSelections,
+        previous.disabledGlobalPluginSelections,
+      );
+    });
+  } catch (error) {
+    logMainProcessWarn(
+      '[workspace-persistence] project default normalization failed',
+      { workspaceId, error },
+    );
+    throw recordMcpRefRewriteFailure(
+      new Error(PROJECT_PLUGIN_DEFAULTS_NORMALIZATION_FAILED),
+      'normalization',
+    );
+  }
+}
+
 function writeWorkspaceConfigSerialized(
   ...args: Parameters<typeof writeAdmittedWorkspaceConfig>
 ): Promise<void> {
@@ -1278,6 +1535,15 @@ async function writeAdmittedWorkspaceConfig(
   // the caller does not carry, such as `ownershipTransfer` (CAN-3563).
   if (previous.authority === 'unreadable')
     return refuseUnreadableWorkspaceConfig(manifest);
+  // A first manifest records where the code workspace's checkouts live;
+  // checkouts already in its directory keep their root.
+  const worktreeCheckoutRoot =
+    previous.authority === 'absent' && config.type !== 'cowork'
+      ? await initialWorktreeCheckoutRootIn(
+          getWorkspaceDir(workspaceId),
+          hostOperatingSystem(),
+        )
+      : undefined;
   const existing =
     config.personalCatalogId === undefined || ownership === 'preserve'
       ? previous
@@ -1292,6 +1558,22 @@ async function writeAdmittedWorkspaceConfig(
       !Object.prototype.hasOwnProperty.call(config, 'detachedOwner'))
       ? previous.config.detachedOwner
       : config.detachedOwner;
+  const owner = normalizeWorkspaceOwner(ownershipSource.owner);
+  const owned = ownedPluginDefaults(
+    config.defaultPluginSelections === undefined
+      ? undefined
+      : await normalizeAccountMcpSelections(
+          normalizePluginSelections(config.defaultPluginSelections),
+          undefined,
+          ACCOUNT_MCP_REF_LOADER_WAIT,
+        ),
+    // Only a change made to this very read may have changed the fills; any
+    // other config may hold older ones.
+    readFrom === undefined
+      ? previous.config.mcpScopeFills
+      : config.mcpScopeFills,
+    mcpScopeKeyForOwner(owner),
+  );
   const payload: WorkspaceConfigFile = {
     privateMemory: config.privateMemory ?? previous.config.privateMemory,
     privateMemoryManagedBy:
@@ -1317,14 +1599,7 @@ async function writeAdmittedWorkspaceConfig(
       config.itemSortMode === 'last-updated' ? 'last-updated' : undefined,
     externalPath: config.externalPath,
     cowork: config.type === 'cowork' ? config.cowork : undefined,
-    defaultPluginSelections:
-      config.defaultPluginSelections === undefined
-        ? undefined
-        : await normalizeAccountMcpSelections(
-            normalizePluginSelections(config.defaultPluginSelections),
-            undefined,
-            ACCOUNT_MCP_REF_LOADER_WAIT,
-          ),
+    defaultPluginSelections: owned.defaultPluginSelections,
     sharedTemplatePublicationKey: config.sharedTemplatePublicationKey,
     sharedTemplateExternalId: config.sharedTemplateExternalId,
     sharedTemplateContentHash: config.sharedTemplateContentHash,
@@ -1335,12 +1610,13 @@ async function writeAdmittedWorkspaceConfig(
       normalizePluginSelectionTombstones(config.disabledGlobalPluginSelections),
       ACCOUNT_MCP_REF_LOADER_WAIT,
     ),
+    mcpScopeFills: owned.mcpScopeFills,
     sourceRepoPath: config.sourceRepoPath,
     scripts: normalizeScriptInputMap(config.scripts),
     hooks: normalizeHookInputMap(config.hooks),
     suppressedRepoIds: normalizeSuppressedRepoIds(config.suppressedRepoIds),
     alwaysShow: config.alwaysShow,
-    owner: normalizeWorkspaceOwner(ownershipSource.owner),
+    owner,
     detachedOwner: normalizeWorkspaceDetachedOwner(detachedOwner),
     ownershipTransfer: normalizeWorkspaceOwnershipTransfer(
       ownershipSource.ownershipTransfer,
@@ -1392,24 +1668,10 @@ async function writeAdmittedWorkspaceConfig(
     normalizePluginSelections(payload.defaultPluginSelections),
   );
   if (defaultsChanged) {
-    try {
-      await inMcpRefRewritePhase('normalization', async () =>
-        beforeProjectPluginDefaultsChange?.(
-          workspaceId,
-          previous.config.defaultPluginSelections,
-          previous.config.disabledGlobalPluginSelections,
-        ),
-      );
-    } catch (error) {
-      logMainProcessWarn(
-        '[workspace-persistence] project default normalization failed',
-        { workspaceId, error },
-      );
-      throw recordMcpRefRewriteFailure(
-        new Error(PROJECT_PLUGIN_DEFAULTS_NORMALIZATION_FAILED),
-        'normalization',
-      );
-    }
+    await normalizeProjectChatsBeforeDefaultsChange(
+      workspaceId,
+      previous.config,
+    );
   }
   const layerChanged =
     defaultsChanged || projectPluginLayerChanged(previous.config, payload);
@@ -1417,7 +1679,16 @@ async function writeAdmittedWorkspaceConfig(
     // Sidebar loads and other readers do not take this writer's queue. Never
     // expose a truncated file: a reader would fall back to a default config
     // with no repositories, and a later save would persist it (CAN-3563).
-    await workspaceManifestRepository.replace(workspaceId, payload, manifest);
+    // Only the first write records the checkout root. It goes last, where
+    // every later write keeps it as an unknown field, so neither the desktop
+    // nor a hosted manifest edit reorders it.
+    await workspaceManifestRepository.replace(
+      workspaceId,
+      worktreeCheckoutRoot ? { ...payload, worktreeCheckoutRoot } : payload,
+      manifest,
+    );
+    if (previous.authority === 'absent')
+      rememberWorkspaceWorktreeCheckoutRoot(workspaceId, worktreeCheckoutRoot);
     await recordWorkspaceOwnerChange(workspaceId, manifest, payload.owner);
   } catch (error) {
     throw recordMcpRefRewriteFailure(error, 'manifestCommit');
@@ -1614,7 +1885,11 @@ export async function writeWorkspaceWorktrees(
       current.read,
     );
     // Announce only what the commit above made durable.
-    await afterW5Commit(() => {
+    await afterW5Commit(async (): Promise<void> => {
+      // Lazy: a static import pulls script-runner -> resource-monitor ->
+      // observability (and session-manager) into every importer of this file.
+      const { markForeignPipelineResultsSeen } =
+        await import('../services/foreign-activity-sources');
       for (const [worktreeId, newlySeen] of seen.newlySeen) {
         markForeignPipelineResultsSeen(workspaceId, worktreeId, newlySeen);
       }

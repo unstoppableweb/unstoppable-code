@@ -34,6 +34,13 @@ export interface BotsSidebarActionsOptions {
  */
 export interface BotsSidebarActions {
   readonly writable: boolean;
+  /**
+   * Whether the host serves the person's placement writes
+   * (`BotsClient.servesPlacement`): Pin to top, Pin to project, Hide from
+   * sidebar and Hidden Bots. Shared UI omits those controls when false;
+   * Settings and Archive follow `writable` and the host's own props.
+   */
+  readonly placementWritable: boolean;
   readonly setPinnedToTop: (bot: BotRecord, next: boolean) => void;
   /**
    * Hide from sidebar: hides the Bot's Bots section row only. The Bot keeps
@@ -167,10 +174,11 @@ export function useBotsSidebarActions(
 
   const writable =
     bots !== undefined && snapshot.status === 'ready' && snapshot.writable;
+  const placementWritable = writable && bots?.servesPlacement === true;
 
   const patch = useCallback(
     (bot: BotRecord, value: BotPlacementPatch): void => {
-      if (!writable || bots === undefined) return;
+      if (!placementWritable || bots === undefined) return;
       void run(bot, (idempotencyKey) =>
         bots.updatePlacement({
           botId: bot.botId,
@@ -180,12 +188,12 @@ export function useBotsSidebarActions(
         }),
       );
     },
-    [bots, run, writable],
+    [bots, run, placementWritable],
   );
 
   const setPins = useCallback(
     (bot: BotRecord, projectIds: string[]): void => {
-      if (!writable || bots === undefined) return;
+      if (!placementWritable || bots === undefined) return;
       void run(bot, (idempotencyKey) =>
         bots.setPlacementPins({
           botId: bot.botId,
@@ -195,7 +203,7 @@ export function useBotsSidebarActions(
         }),
       );
     },
-    [bots, run, writable],
+    [bots, run, placementWritable],
   );
 
   const setPinnedToTop = useCallback(
@@ -235,6 +243,7 @@ export function useBotsSidebarActions(
   return useMemo(
     () => ({
       writable,
+      placementWritable,
       setPinnedToTop,
       hideFromSidebar,
       archive,
@@ -246,6 +255,7 @@ export function useBotsSidebarActions(
     [
       archive,
       writable,
+      placementWritable,
       setPinnedToTop,
       hideFromSidebar,
       showInSidebar,

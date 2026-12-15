@@ -1,4 +1,5 @@
 import { automationAgentPluginsMatch } from '@/lib/agentSharing';
+import { extractIpcErrorMessage } from '@/lib/errors';
 import { modelPresetErrorMessage } from '@/lib/modelPresetErrors';
 import { Fieldset } from '@canopy/ui-shared/components';
 import { findInstalledAutomationAgent } from '@canopy/desktop-shared/lib/automation-agent';
@@ -16,6 +17,7 @@ import type {
   ChatTabPluginSelections,
   InstallAutomationPipelinesRequest,
   InstallAutomationPipelinesResponse,
+  InstallSharedAutomationResponse,
   PreviewAutomationPipelinesResponse,
 } from '@canopy/desktop-shared/types';
 import type { PipelineInfo } from '@canopy/execution-engine/types/pipeline';
@@ -32,7 +34,6 @@ import {
 import type { AutomationSessionTargetKind } from '@canopy/desktop-shared/lib/automation-target';
 import type { PipelineShareInstallPin } from '@canopy/protocol/pipelines';
 import type { ShareablePluginRef } from '@canopy/protocol/plugins';
-import { getShareablePluginRefKey } from '@canopy/protocol/plugins';
 import {
   planAutomationPipelineUpdate,
   shareApprovedRunCondition,
@@ -81,8 +82,13 @@ import {
   stagedActionPipelineId,
 } from './packagedPipelineInstall';
 import { InlinePipelineYamlPreview } from './InlinePipelineYamlPreview';
-import { buildShareablePluginDisplay } from '@canopy/execution-engine/plugin-refs';
 import {
+  buildShareablePluginDisplay,
+  equivalentShareablePluginRefKeys,
+  sharedPluginMatches,
+} from '@canopy/execution-engine/plugin-refs';
+import {
+  rowShareKeys,
   useUnifiedTableData,
   type UnifiedTableRow,
 } from '@/hooks/useUnifiedTableData';
@@ -109,6 +115,7 @@ const UPDATE_LABEL = 'Apply update';
 const ENABLE_FAILED_MESSAGE = `The ${ITEM_NOUN} couldn't be turned on, so it wasn't installed. Try again.`;
 // Follows main's refusal sentence when turning the new copy on is refused.
 const ENABLE_REFUSED_SUFFIX = `The ${ITEM_NOUN} wasn't installed.`;
+const LEFT_OFF_CLOSE_LABEL = 'Close';
 const SUBMIT_REASON_PROJECT = 'Choose a project to continue';
 const SUBMIT_REASON_COWORK_PROJECT = `Choose a ${CHAT_LABEL} project to continue`;
 const SUBMIT_REASON_PIPELINE = 'Choose a workflow to continue';
@@ -154,6 +161,44 @@ const SHARED_PIPELINE_CHANGED =
 
 /** Whether the wizard created a new local copy or updated an existing one. */
 export type InstallAutomationOutcome = 'installed' | 'updated';
+
+type InstallLeftOff = NonNullable<
+  Extract<InstallSharedAutomationResponse, { ok: true }>['leftOff']
+>;
+
+/**
+ * CAN-10131: what the dialog says when the copy was saved but left off for
+ * required plugins this computer doesn't have. Main names at most three, each
+ * from a closed allow-list; the rest are counted.
+ */
+function installLeftOffMessage(leftOff: InstallLeftOff): string {
+  const head = `${ITEM_NOUN.charAt(0).toUpperCase()}${ITEM_NOUN.slice(1)} installed, but it's off.`;
+  const turnOn = `then turn the ${ITEM_NOUN} on.`;
+  const named = leftOff.missingPlugins;
+  const total = Math.max(leftOff.missingCount, named.length, 1);
+  const several = total > 1;
+  const plugins = several ? 'the plugins' : 'the plugin';
+  if (named.length === 0)
+    return `${head} It needs ${several ? `${total} required plugins that aren't` : "a required plugin that isn't"} on this computer. Install ${several ? 'them' : 'it'}, ${turnOn}`;
+  const more = total - named.length;
+  const items = named.map(
+    (plugin) => `the ${plugin.pluginName} plugin from ${plugin.marketplace}`,
+  );
+  if (more > 0)
+    items.push(`${more} more required plugin${more === 1 ? '' : 's'}`);
+  const list =
+    items.length === 1
+      ? items[0]
+      : `${items.slice(0, -1).join(', ')}${items.length > 2 ? ',' : ''} and ${items[items.length - 1]}`;
+  const marketplaces = new Set(named.map((plugin) => plugin.marketplace));
+  const action =
+    more === 0 && named.every((plugin) => plugin.marketplaceAdded)
+      ? `Install ${several ? 'them' : 'it'}, ${turnOn}`
+      : more === 0 && named.every((plugin) => !plugin.marketplaceAdded)
+        ? `Add ${marketplaces.size > 1 ? 'those marketplaces' : 'that marketplace'} and install ${plugins}, ${turnOn}`
+        : `Add any marketplace that isn't added yet and install ${plugins}, ${turnOn}`;
+  return `${head} It needs ${list}. ${action}`;
+}
 
 interface InstallWorkspaceOption {
   id: string;
@@ -287,36 +332,10 @@ interface InstallSharedAutomationFormProps {
 }
 
 /**
- * Return the ref key for the discriminator-equivalent marketplace-plugin
- * form, mirroring the main-process `matchShareablePluginRef` fallback: a
- * provider-neutral `plugin` ref resolves through the Claude plugin path, so
- * `plugin` and `claude_plugin` refs with the same marketplace and name
- * identify the same installed plugin. Skill and Codex refs have no
- * equivalent form.
- */
-function equivalentDiscriminatorKey(ref: ShareablePluginRef): string | null {
-  if (ref.type === 'plugin') {
-    return getShareablePluginRefKey({
-      type: 'claude_plugin',
-      marketplace: ref.marketplace,
-      plugin_name: ref.plugin_name,
-    });
-  }
-  if (ref.type === 'claude_plugin') {
-    return getShareablePluginRefKey({
-      type: 'plugin',
-      marketplace: ref.marketplace,
-      plugin_name: ref.plugin_name,
-    });
-  }
-  return null;
-}
-
-/**
  * Reverse-resolve the document's portable plugin refs against the local
- * catalog rows. A ref is matched by structural equality with a row's
- * `shareableRef` (accepting the equivalent `plugin`/`claude_plugin`
- * discriminator on a miss); the row's own name is used to split its
+ * catalog rows through the shared plugin identity (`sharedPluginMatches`,
+ * accepting the equivalent `plugin`/`claude_plugin` discriminator and an
+ * installed plugin's own name); the row's own name is used to split its
  * selection key so identifiers containing separators survive intact.
  * Unmatched refs block the install (mirrors the shared-Agent import
  * doctrine: never silently drop).
@@ -330,12 +349,9 @@ function resolveLocalSelections(
   if (refs.length === 0) {
     return { ok: true, selections: undefined };
   }
-  const byRef = new Map<string, UnifiedTableRow>();
-  for (const row of rows) {
-    if ((row.kind === 'skill' || row.kind === 'plugin') && row.shareableRef) {
-      byRef.set(getShareablePluginRefKey(row.shareableRef), row);
-    }
-  }
+  const portable = rows.filter(
+    (row) => row.kind === 'skill' || row.kind === 'plugin',
+  );
   const selections: ChatTabPluginSelections = {
     collectionIds: [],
     skillRefs: [],
@@ -343,10 +359,12 @@ function resolveLocalSelections(
   };
   const missing: string[] = [];
   for (const ref of refs) {
-    const fallbackKey = equivalentDiscriminatorKey(ref);
-    const row =
-      byRef.get(getShareablePluginRefKey(ref)) ??
-      (fallbackKey !== null ? byRef.get(fallbackKey) : undefined);
+    // As listed, or by its own name, as an older share named it (CAN-10001).
+    const [row] = sharedPluginMatches(
+      equivalentShareablePluginRefKeys(ref),
+      portable,
+      rowShareKeys,
+    );
     if (!row) {
       missing.push(buildShareablePluginDisplay(ref).title);
       continue;
@@ -678,6 +696,12 @@ function InstallSharedAutomationForm({
     };
   }, [submitting]);
   const [error, setError] = useState<string | null>(null);
+  // CAN-10131: the copy was saved but left off; the dialog says why.
+  const [leftOff, setLeftOff] = useState<{
+    automationId: string;
+    message: string;
+  } | null>(null);
+  const leftOffReportedRef = useRef(false);
 
   // The recipient's local pipeline catalog backs curated and unresolved
   // rebinds. Shared refs are installed from their verified immutable pin.
@@ -1319,13 +1343,20 @@ function InstallSharedAutomationForm({
       ...(existingPipelines.length > 0 ? { existingPipelines } : {}),
     };
   };
+
   const runPipelineStage =
     async (): Promise<InstallAutomationPipelinesResponse> => {
       const install = window.api.automations.installCapabilityPackage?.bind(
         window.api.automations,
       );
       if (!install) throw new Error(PIPELINE_STAGE_FAILED);
-      return install({ stage: 'pipelines', ...pipelineStageRequest() });
+      return install({
+        stage: 'pipelines',
+        ...pipelineStageRequest(),
+        // CAN-10044 rule C3: Stage A installs the packaged workflow's pinned
+        // plugins only for the share reviewed here.
+        shareContentHash: detail.contentHash,
+      });
     };
   // The review reads Stage A's dry run: what each pipeline and its files
   // would become, and whether a local edit refuses an update.
@@ -1752,12 +1783,23 @@ function InstallSharedAutomationForm({
         submitInFlightRef.current = false;
         return;
       }
+      if (installed.leftOff !== undefined) {
+        // The in-flight guard stays set: the copy exists, so the dialog only
+        // explains it until the person closes it.
+        setLeftOff({
+          automationId: installed.automationId,
+          message: installLeftOffMessage(installed.leftOff),
+        });
+        return;
+      }
       onDone(installed.automationId, installed.outcome);
       onClose();
     } catch (err: unknown) {
+      // A stage main refuses (CAN-10044: a pin that can't be downloaded)
+      // reaches here through IPC: show main's message, not the wrapper.
       const errorMessage =
         err instanceof Error
-          ? modelPresetErrorMessage(err.message)
+          ? modelPresetErrorMessage(extractIpcErrorMessage(err))
           : 'Installation failed.';
       setError(errorMessage);
       submitInFlightRef.current = false;
@@ -1767,6 +1809,16 @@ function InstallSharedAutomationForm({
       // guard stays set after success so a late click can't install twice.
       setSubmitting(false);
     }
+  };
+
+  // CAN-10131: Close and every other close affordance report the kept copy once, so
+  // the Library reveals it, then close.
+  const finishLeftOff = (): void => {
+    if (leftOff !== null && !leftOffReportedRef.current) {
+      leftOffReportedRef.current = true;
+      onDone(leftOff.automationId, 'installed');
+    }
+    onClose();
   };
 
   // The one line under the inputs: the first genuine blocker, else the check
@@ -2280,20 +2332,33 @@ function InstallSharedAutomationForm({
       typeLabel={shareInstallTypeLabel('automation')}
       publisher={subtitle}
       description={description}
-      {...(hasInputs ? { inputs: inputFields } : {})}
-      blocker={blocker}
-      primary={{
-        label: isUpdate ? UPDATE_LABEL : INSTALL_LABEL,
-        testId: 'install-automation-submit',
-        spinnerTestId: 'install-automation-submit-spinner',
-        busy: submitting,
-        disabled: submitDisabled,
-        onClick: (): void => {
-          void handleSubmit();
-        },
-      }}
+      {...(hasInputs && leftOff === null ? { inputs: inputFields } : {})}
+      {...(leftOff === null
+        ? { blocker }
+        : {
+            status: leftOff.message,
+            statusTestId: 'install-automation-left-off',
+          })}
+      primary={
+        leftOff === null
+          ? {
+              label: isUpdate ? UPDATE_LABEL : INSTALL_LABEL,
+              testId: 'install-automation-submit',
+              spinnerTestId: 'install-automation-submit-spinner',
+              busy: submitting,
+              disabled: submitDisabled,
+              onClick: (): void => {
+                void handleSubmit();
+              },
+            }
+          : {
+              label: LEFT_OFF_CLOSE_LABEL,
+              testId: 'install-automation-left-off-close',
+              onClick: finishLeftOff,
+            }
+      }
       busy={submitting}
-      onClose={onClose}
+      onClose={leftOff === null ? onClose : finishLeftOff}
       titleId="install-shared-automation-title"
       dataTestId="install-shared-automation-modal"
     />

@@ -95,6 +95,9 @@ export function createWorktreeCreationActions({
             ...(options?.worktreeName === undefined
               ? {}
               : { worktreeName: options.worktreeName }),
+            ...(options?.relayedAction
+              ? { relayedAction: options.relayedAction }
+              : {}),
             sidebarItemGroupId: options?.sidebarItemGroupId,
             baseWorktreeId: options?.baseWorktreeId,
             baseBranch: options?.baseBranch,
@@ -169,6 +172,9 @@ export function createWorktreeCreationActions({
           ...(options?.worktreeName === undefined
             ? {}
             : { worktreeName: options.worktreeName }),
+          ...(options?.relayedAction
+            ? { relayedAction: options.relayedAction }
+            : {}),
           sidebarItemGroupId: options?.sidebarItemGroupId,
           baseWorktreeId: options?.baseWorktreeId,
           baseBranch: options?.baseBranch,

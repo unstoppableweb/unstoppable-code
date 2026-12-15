@@ -57,15 +57,15 @@ import {
 import {
   DelegationAgentCapabilityError,
   type DelegationAgentCapabilityErrorCode,
-} from './agent-capability-error';
-import { type DelegationCapabilityCache } from './capability-cache';
+} from '@canopy/desktop-shared/node/agent/delegation/agent-capability-error';
+import { type DelegationCapabilityCache } from '@canopy/desktop-shared/node/agent/delegation/capability-cache';
 import { delegationCapabilityIdForRef } from './capability-catalog';
 import { delegationCapabilityDisplayName } from '@canopy/desktop-shared/node/delegation/capability-grant';
 import {
   mcpTransportDigest,
   accountMcpTransportDigest,
   standaloneMcpTransportDigest,
-} from './agent-mcp-fingerprint';
+} from '@canopy/desktop-shared/node/agent/delegation/agent-mcp-fingerprint';
 
 const MAX_BYTES = 1_000_000;
 const MAX_FILES = 256;

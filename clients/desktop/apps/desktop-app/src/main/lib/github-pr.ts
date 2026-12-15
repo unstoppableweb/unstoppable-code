@@ -55,6 +55,7 @@ import {
 import { invalidateGitHubPullRequest } from './github-pr-read-model';
 import { isDuplicatePrError } from './github-pr-rejections';
 import {
+  closeGitHubPullRequest,
   createGitHubPullRequest,
   updateGitHubPullRequest,
 } from './github-pr-writes';
@@ -1787,31 +1788,13 @@ export async function listOpenPrsBasedOnBranchForRepo(
   }));
 }
 
-/**
- * Close a PR via the GitHub API. When `comment` is provided, posts it as an
- * issue comment before closing so the reason for closing is recorded on the
- * PR timeline.
- */
-export async function closePrForRepo(
-  repoPath: string,
+async function postPrCommentForRemote(
+  remote: GitHubRepositoryRef,
   prNumber: number,
-  comment?: string,
+  comment: string,
 ): Promise<void> {
-  const remoteUrl = await getRemoteUrl(repoPath);
-  if (!remoteUrl) {
-    throw new Error(`No remote URL found for repository at ${repoPath}`);
-  }
-
-  const remote = parseGitHubRemote(remoteUrl);
-  if (!remote) {
-    throw new Error(
-      `Could not parse GitHub remote URL: "${remoteUrl}" (repoPath: ${repoPath})`,
-    );
-  }
-
   const client = getGitHubClient();
-
-  if (comment) {
+  try {
     await client.enqueue(
       (octokit) =>
         octokit.issues.createComment({
@@ -1823,20 +1806,50 @@ export async function closePrForRepo(
       'high',
       { operation: 'mutation', idempotency: 'unsafe' },
     );
+  } finally {
+    invalidateGitHubPullRequest({ ...remote, number: prNumber });
+  }
+}
+
+/**
+ * Post an issue comment on a PR via the GitHub API and invalidate the cached
+ * pull request projection.
+ */
+export async function postPrCommentForRepo(
+  repoPath: string,
+  prNumber: number,
+  comment: string,
+  verifiedRepository?: GitHubRepositoryRef,
+): Promise<void> {
+  const remote = await resolvePullRequestWriteRepository(
+    repoPath,
+    verifiedRepository,
+  );
+  await postPrCommentForRemote(remote, prNumber, comment);
+}
+
+/**
+ * Direct GitHub API fallback to close a PR. When `comment` is provided, posts
+ * it as an issue comment before closing so the reason for closing is recorded
+ * on the PR timeline. Production IPC callers route closes through
+ * `dispatchedPullRequestClose` -> `core.pullRequest.close` on `core-daemon`.
+ */
+export async function closePrForRepo(
+  repoPath: string,
+  prNumber: number,
+  comment?: string,
+  verifiedRepository?: GitHubRepositoryRef,
+): Promise<void> {
+  const remote = await resolvePullRequestWriteRepository(
+    repoPath,
+    verifiedRepository,
+  );
+
+  if (comment) {
+    await postPrCommentForRemote(remote, prNumber, comment);
   }
 
-  await client.enqueue(
-    (octokit) =>
-      octokit.pulls.update({
-        owner: remote.owner,
-        repo: remote.repo,
-        pull_number: prNumber,
-        state: 'closed',
-      }),
-    'high',
-    { operation: 'mutation', idempotency: 'unsafe' },
-  );
-  invalidateGitHubPullRequest({ ...remote, number: prNumber });
+  await closeGitHubPullRequest({ ...remote, number: prNumber });
 }
 
 /**

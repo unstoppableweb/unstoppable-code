@@ -22,7 +22,7 @@
  * window.
  *
  * The entry is omitted wherever the list card cannot be offered: surfaces
- * without the plans section (Cowork), access that disallows it, and
+ * without the plans section (Cowork) and
  * `excludeKinds` containing `activity-card`. A surface that excludes `plan`
  * panels but can host the card shows the plain row.
  */
@@ -48,8 +48,6 @@ import {
   type PlanPanelScope,
 } from '@/lib/panels/plan-panel-open';
 import { layoutScopeServesActivitySection } from '@/lib/panels/scope-panel-kinds';
-import { isActivitySectionAllowedForAccess } from '@/lib/shared-containers/panel-allowlist';
-import { useWorkspaceAccess } from '@/lib/workspace-access';
 import { useActivityStore } from '@/stores/activityStore';
 import {
   findPanelByInstanceKey,
@@ -87,16 +85,14 @@ const PLANS_CARD_TEST_ID = `panel-add-menu-item-activity-card-${PLANS_SECTION_ID
 const NO_PLANS: readonly TrackedPlanData[] = [];
 
 /**
- * The plans list card definition when the menu's surface, access, and
+ * The plans list card definition when the menu's surface and
  * exclusions can offer it, else `null`.
  */
 function usePlansCardDefinition(
   worktreeKey: string,
   excludeKinds: readonly PanelKind[] | undefined,
 ): { readonly title: string } | null {
-  const access = useWorkspaceAccess();
   if (excludeKinds?.includes('activity-card') === true) return null;
-  if (!isActivitySectionAllowedForAccess(PLANS_SECTION_ID, access)) return null;
   // A scope that doesn't serve plans (a task on another computer, a cloud
   // task) offers no card, so its plans are never read from this computer.
   if (!layoutScopeServesActivitySection(worktreeKey, PLANS_SECTION_ID))

@@ -156,7 +156,10 @@ rejects relative/device paths before file/version probes and requires a
 `git.exe` basename before version probes. Rejection bookkeeping can still stat
 absolute candidates with other basenames; no override resolves through PATH.
 Invalid overrides fall back to discovery. No other Git settings or host PATH
-entries are inherited; macOS and Linux keep their existing allowlists.
+entries are inherited. macOS and Linux copy only an absolute, control-free
+`CANOPY_GIT_EXECUTABLE` (case-sensitive; anything else is omitted without
+blocking startup), so the daemon runs the Git the desktop runs; Git selection
+still validates it, and PATH is unchanged.
 
 This narrow allowlist is shared by all daemon hosts and becomes the startup
 snapshot for the daemon and its inherited subprocess environments. The inputs
@@ -568,8 +571,8 @@ desktop's arguments, environments, per-stream limits and kill signals: `git
 `getent passwd <uid>` and `where.exe git`. The package index exports none
 of it; its only caller is the [Git read host](#git-read-host).
 
-CAN-5943 additionally admits the exact fifteen repository kinds behind
-branch, remote, worktree-health and change-set queries on Windows. They use
+CAN-5943 and CAN-9905 admit the twenty-one repository kinds behind
+branch, remote, worktree-health, change-set and Git-fact queries on Windows. They use
 the staged CAN-5140 owned-child addon's suspended launch in a no-breakaway
 job. A launch that starts nothing (no addon, or a failed job, pipe or process
 creation) runs the read uncontained through Node spawn and taskkill instead
@@ -833,9 +836,16 @@ stash list and the status alone.
 
 CAN-7113: a non-zero exit answers `failure` (`authFailed`, `nonFastForward`,
 `hookRejected`, `nothingToCommit`, `gpgFailed` or `other`), classified from the
-last 16 KiB of Git's English stderr and its stdout, never returned. A signal
-exit is `exit_status` with an allowlisted `signal`; a spawn failure is
-`git_unavailable` with `{ errno, stage: 'spawn' }`.
+last 16 KiB of Git's English stderr and its stdout, never returned — with one
+bounded exception for local `commit-message` failures (which run with no vault
+lease or remote contact, CAN-4731), which carry a bounded, well-formed
+`commitOutput` tail (at most 12 KiB chars / 24 KiB JSON) that the recorded
+commit host forwards only to the daemon's own `daemon`/`core` caller on the
+serving authority (gated at the daemon boundary by `worker.git.write`, launching
+desktop peer only, and revision 2 only) so desktop pre-commit failure hooks and
+commit errors retain hook diagnostics. A signal exit is `exit_status` with an
+allowlisted `signal`; a spawn failure is `git_unavailable` with
+`{ errno, stage: 'spawn' }`.
 
 CAN-5882 adds `head-sha`, `tracking-head-sha`, `stage-all`, `commit-message`
 and `push-head`. They run `rev-parse --verify`, `add -A`, `commit -m` and

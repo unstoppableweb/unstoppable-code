@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import {
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -25,6 +26,11 @@ import {
 } from '@canopy/core-runtime/node/w5/commit-log';
 import { OWNED_CHILD_FILE } from '../supervision/owned-child';
 import { windowsW5ConfinedFileReader } from '../w5-confined-read';
+import {
+  windowsConfinedFs,
+  type ConfinedDirectoryListing,
+  type WindowsConfinedFs,
+} from '../windows-confined-fs';
 
 // Native Windows evidence for handle-confined W5 capture reads (CAN-5202).
 // Off Windows nothing runs. On Windows the suite builds the owned-child addon
@@ -146,6 +152,34 @@ function evidence(name: string, detail: unknown): void {
     `[confined-read evidence] ${name}: ${JSON.stringify(detail)}\n`,
   );
 }
+
+// Names the addon refuses itself (CAN-9905): no stream, separator, wildcard
+// or control syntax, no trailing dot or space, no reserved device name, and
+// no path past the NT limit. Depth and Unicode alone are no reason.
+const INVALID_NAMES: readonly (readonly string[])[] = [
+  ['..'],
+  ['.'],
+  ['alpha\\workspace.json'],
+  ['alpha/workspace.json'],
+  ['index.json:stream'],
+  ['index.json::$DATA'],
+  ['index.json.'],
+  ['index.json '],
+  ['alpha', 'a\u0001b'],
+  ['a*b'],
+  ['a?b'],
+  ['a|b'],
+  [''],
+  ['x'.repeat(256)],
+  ['CON'],
+  ['nul.json'],
+  ['alpha', 'Aux .json'],
+  ['COM1'],
+  ['lpt9.log'],
+  ['COM\u00b9'],
+  ['CONOUT$'],
+  Array.from({ length: 200 }, () => 'x'.repeat(200)),
+];
 
 const read = (
   components: readonly string[],
@@ -493,15 +527,8 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
       }
     };
     for (const args of [
-      [root, ['..'], LIMIT],
-      [root, ['.'], LIMIT],
-      [root, ['alpha\\workspace.json'], LIMIT],
-      [root, ['alpha/workspace.json'], LIMIT],
-      [root, ['index.json:stream'], LIMIT],
-      [root, ['index.json.'], LIMIT],
-      [root, [''], LIMIT],
+      ...INVALID_NAMES.map((names) => [root, names, LIMIT]),
       [root, [], LIMIT],
-      [root, ['a', 'b', 'c', 'd', 'e'], LIMIT],
       [root, ['index.json'], -1],
       [root, ['index.json'], 1.5],
       [root, ['index.json'], 64 * 1024 * 1024 + 1],
@@ -518,6 +545,78 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
     expect(
       Reflect.get(Object(call(root, ['index.json'], LIMIT)), 'state'),
     ).toBe('present');
+    // Depth, Unicode and lookalikes of reserved names are valid requests.
+    for (const names of [
+      ['a', 'b', 'c', 'd', 'e', 'f'],
+      ['Résumé final', '日本語'],
+      ['CONSOLE', 'nul_x', 'COM10'],
+    ])
+      expect([
+        names,
+        Reflect.get(Object(call(root, names, LIMIT)), 'state'),
+      ]).toEqual([names, 'absent']);
+  });
+
+  it('refuses a hard-linked file, even one whose other link is in the root', async () => {
+    linkSync(
+      path.join(outside, 'index.json'),
+      path.join(root, 'index.json.bak'),
+    );
+    const workspace = path.join(root, 'alpha', 'workspace.json');
+    linkSync(workspace, path.join(root, 'alpha', 'worktrees.json'));
+    for (const components of [
+      ['index.json.bak'],
+      ['alpha', 'worktrees.json'],
+      ['alpha', 'workspace.json'],
+    ])
+      expect([components, await read(components)]).toEqual([
+        components,
+        { state: 'unreadable', reason: 'unsafe-path' },
+      ]);
+    // With its second link gone, the file is one link again and reads.
+    rmSync(path.join(root, 'alpha', 'worktrees.json'));
+    expect(text(await read(['alpha', 'workspace.json']))).toBe('inside');
+  });
+
+  it('reads files below more than four components and with Unicode or space names', async () => {
+    const deep = ['d1', 'd2', 'd3', 'd4', 'd5', 'Résumé final', '日本語 dir'];
+    mkdirSync(path.join(root, ...deep), { recursive: true });
+    writeFileSync(path.join(root, ...deep, 'café notes.json'), 'deep inside');
+    writeFileSync(path.join(root, ' leading space'), 'spaced');
+    expect(text(await read([...deep, 'café notes.json']))).toBe('deep inside');
+    expect(text(await read([' leading space']))).toBe('spaced');
+    expect(await read([...deep, 'missing.json'])).toEqual({ state: 'absent' });
+    // Past MAX_PATH (260): 12 components of 30 characters.
+    const long = Array.from(
+      { length: 12 },
+      (_, at) => `${String(at).padStart(2, '0')}-${'l'.repeat(27)}`,
+    );
+    mkdirSync(path.join(root, ...long), { recursive: true });
+    writeFileSync(path.join(root, ...long, 'long.json'), 'long inside');
+    expect(path.join(root, ...long, 'long.json').length).toBeGreaterThan(260);
+    expect(text(await read([...long, 'long.json']))).toBe('long inside');
+    const viaAsync = await windowsConfinedFs('win32', addon)().readFile(
+      root,
+      [...long, 'long.json'],
+      LIMIT,
+    );
+    expect(viaAsync.state === 'present' && text(viaAsync)).toBe('long inside');
+    const listing = await windowsConfinedFs('win32', addon)().listDirectory(
+      root,
+      long,
+      16,
+    );
+    expect(listing).toEqual({
+      state: 'listed',
+      entries: [{ name: 'long.json', kind: 'file', size: 11 }],
+      truncated: false,
+    });
+    // A junction deep in the walk is refused like one at the top.
+    symlinkSync(outside, path.join(root, ...deep, 'link'), 'junction');
+    expect(await read([...deep, 'link', 'workspace.json'])).toEqual({
+      state: 'unreadable',
+      reason: 'unsafe-path',
+    });
   });
 
   it('never yields outside bytes while a workspace directory is repeatedly swapped for a junction', async () => {
@@ -813,5 +912,444 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
       log.close();
       rmSync(brand, { recursive: true, force: true });
     }
+  });
+
+  it('never captures a hard-linked file, even one whose other link is outside the root', async () => {
+    rmSync(path.join(root, 'index.json'));
+    linkSync(path.join(outside, 'index.json'), path.join(root, 'index.json'));
+    const log = W5CommitLog.open(path.join(dir, 'commit-log.sqlite'));
+    try {
+      const secret = Buffer.from('outside secret').toString('base64');
+      const result = await capture(log, root, false, await anchor(root));
+      expect(outcomes(result)).toEqual(['unsafe-path']);
+      expect(JSON.stringify(result)).not.toContain(secret);
+    } finally {
+      log.close();
+    }
+  });
+
+  // CAN-9905: the same walk off the JS thread, for the worktree residue
+  // report: listConfinedDirectory and readConfinedFileAsync.
+  describe('asynchronous confined listing and reads (CAN-9905)', () => {
+    let fs: WindowsConfinedFs;
+
+    beforeAll(() => {
+      fs = windowsConfinedFs('win32', addon)();
+      if (!fs.available)
+        throw new Error(`The asynchronous calls did not load from ${addon}`);
+    });
+
+    const list = (
+      components: readonly string[],
+      limit = 1024,
+      from = root,
+    ): Promise<ConfinedDirectoryListing> =>
+      fs.listDirectory(from, components, limit);
+
+    /** `name:kind:size` for each entry, sorted, or the refusal. */
+    const names = (listing: ConfinedDirectoryListing): unknown =>
+      listing.state === 'listed'
+        ? listing.entries
+            .map((entry) => `${entry.name}:${entry.kind}:${entry.size}`)
+            .sort()
+        : listing;
+
+    const outcome = (listing: ConfinedDirectoryListing): string =>
+      listing.state === 'unreadable' ? listing.reason : listing.state;
+
+    it('lists in-root directories with kinds and sizes, and reports absence, non-directories and the limit', async () => {
+      expect(names(await list([]))).toEqual([
+        'alpha:directory:0',
+        'index.json:file:6',
+      ]);
+      expect(names(await list(['alpha']))).toEqual(['workspace.json:file:6']);
+      expect(await list(['missing'])).toEqual({ state: 'absent' });
+      expect(await list(['missing', 'below'])).toEqual({ state: 'absent' });
+      expect(await list(['index.json'])).toEqual({
+        state: 'unreadable',
+        reason: 'not-directory',
+      });
+      expect(await list(['index.json', 'below'])).toEqual({
+        state: 'unreadable',
+        reason: 'io',
+      });
+      // Case-insensitive like every Win32 open, but the opened path must match.
+      expect(await list(['ALPHA'])).toEqual({
+        state: 'unreadable',
+        reason: 'unsafe-path',
+      });
+      const many = path.join(root, 'many');
+      mkdirSync(many);
+      for (const name of ['a', 'b', 'c', 'd', 'e'])
+        writeFileSync(path.join(many, name), name);
+      const two = await list(['many'], 2);
+      expect(two.state === 'listed' && two.entries.length).toBe(2);
+      expect(two.state === 'listed' && two.truncated).toBe(true);
+      const five = await list(['many'], 5);
+      expect(five.state === 'listed' && five.truncated).toBe(false);
+      expect(names(five)).toEqual(
+        ['a', 'b', 'c', 'd', 'e'].map((name) => `${name}:file:1`),
+      );
+      expect(await list(['many'], 0)).toEqual({
+        state: 'listed',
+        entries: [],
+        truncated: true,
+      });
+      mkdirSync(path.join(root, 'empty'));
+      expect(await list(['empty'], 0)).toEqual({
+        state: 'listed',
+        entries: [],
+        truncated: false,
+      });
+    });
+
+    it('lists a directory that spans many enumeration buffers, and truncates in a later buffer', async () => {
+      // 2000 names of 200 characters are about 1 MB of FileIdBothDirectoryInfo
+      // records: many 64 KiB buffers and several array growths.
+      const big = path.join(root, 'big');
+      mkdirSync(big);
+      const expected: string[] = [];
+      for (let at = 0; at < 2000; at += 1) {
+        const name = `${String(at).padStart(4, '0')}-${'n'.repeat(195)}`;
+        writeFileSync(path.join(big, name), '');
+        expected.push(`${name}:file:0`);
+      }
+      const all = await list(['big'], 65_536);
+      expect(all.state === 'listed' && all.truncated).toBe(false);
+      expect(names(all)).toEqual(expected.sort());
+      const some = await list(['big'], 1500);
+      expect(some.state === 'listed' && some.entries.length).toBe(1500);
+      expect(some.state === 'listed' && some.truncated).toBe(true);
+      const exact = await list(['big'], 2000);
+      expect(exact.state === 'listed' && exact.truncated).toBe(false);
+      expect(exact.state === 'listed' && exact.entries.length).toBe(2000);
+    }, 60_000);
+
+    it('lists symlinks and junctions as reparse entries and refuses listing through them', async () => {
+      symlinkSync(outside, path.join(root, 'junction'), 'junction');
+      symlinkSync(outside, path.join(root, 'directory-link'), 'dir');
+      symlinkSync(
+        path.join(outside, 'index.json'),
+        path.join(root, 'file-link'),
+        'file',
+      );
+      // Even to an in-root directory.
+      symlinkSync(
+        path.join(root, 'alpha'),
+        path.join(root, 'gamma'),
+        'junction',
+      );
+      expect(names(await list([]))).toEqual([
+        'alpha:directory:0',
+        'directory-link:reparse:0',
+        'file-link:reparse:0',
+        'gamma:reparse:0',
+        'index.json:file:6',
+        'junction:reparse:0',
+      ]);
+      for (const components of [
+        ['junction'],
+        ['directory-link'],
+        ['file-link'],
+        ['gamma'],
+        ['junction', 'workspace.json'],
+      ])
+        expect([components, await list(components)]).toEqual([
+          components,
+          { state: 'unreadable', reason: 'unsafe-path' },
+        ]);
+    });
+
+    it('refuses a listed root that is a junction or reached through one as changed, and a missing root as unavailable', async () => {
+      const alias = path.join(dir, 'alias');
+      symlinkSync(root, alias, 'junction');
+      const parentAlias = path.join(dir, 'parent-alias');
+      symlinkSync(dir, parentAlias, 'junction');
+      for (const from of [alias, path.join(parentAlias, 'workspaces')]) {
+        expect(await list([], 1024, from)).toEqual({ state: 'root-changed' });
+        expect(await list(['alpha'], 1024, from)).toEqual({
+          state: 'root-changed',
+        });
+      }
+      const plain = path.join(dir, 'plain-root');
+      writeFileSync(plain, 'not a directory');
+      expect(await list([], 1024, plain)).toEqual({ state: 'root-changed' });
+      for (const from of [path.join(dir, 'missing'), path.join(plain, 'below')])
+        expect(await list([], 1024, from)).toEqual({
+          state: 'root-unavailable',
+        });
+    });
+
+    it('reads as the synchronous reader does, without blocking the caller', async () => {
+      symlinkSync(outside, path.join(root, 'junction'), 'junction');
+      for (const [mode, expected] of [
+        ['head', 'ins'],
+        ['tail', 'ide'],
+      ] as const) {
+        const preview = await fs.readWindow(root, ['index.json'], 3, mode);
+        expect(preview.state === 'present' && text(preview)).toBe(expected);
+        expect(preview).toMatchObject({ truncated: true });
+        expect(
+          await fs.readWindow(root, ['junction', 'index.json'], 3, mode),
+        ).toEqual({ state: 'unreadable', reason: 'unsafe-path' });
+      }
+      expect(await fs.readWindow(root, ['index.json'], 3, 'full')).toEqual({
+        state: 'too-large',
+      });
+      expect(
+        await fs.readWindow(root, ['index.json'], 6, 'full'),
+      ).toMatchObject({ state: 'present', truncated: false });
+      const pending = fs.readFile(root, ['index.json'], LIMIT);
+      expect(pending).toBeInstanceOf(Promise);
+      const present = await pending;
+      expect(present.state === 'present' && text(present)).toBe('inside');
+      const nested = await fs.readFile(
+        root,
+        ['alpha', 'workspace.json'],
+        LIMIT,
+      );
+      expect(nested.state === 'present' && text(nested)).toBe('inside');
+      expect(
+        await fs.readFile(root, ['junction', 'index.json'], LIMIT),
+      ).toEqual({ state: 'unreadable', reason: 'unsafe-path' });
+      expect(await fs.readFile(root, ['alpha'], LIMIT)).toEqual({
+        state: 'unreadable',
+        reason: 'not-file',
+      });
+      expect(await fs.readFile(root, ['missing'], LIMIT)).toEqual({
+        state: 'absent',
+      });
+      expect(await fs.readFile(root, ['index.json'], 5)).toEqual({
+        state: 'too-large',
+      });
+      expect(
+        await fs.readFile(path.join(dir, 'missing'), ['index.json'], LIMIT),
+      ).toEqual({ state: 'root-unavailable' });
+      // Many at once share the pool without crossing results.
+      const results = await Promise.all(
+        Array.from({ length: 64 }, (_, at) =>
+          at % 2 === 0
+            ? fs
+                .readFile(root, ['index.json'], LIMIT)
+                .then((result) =>
+                  result.state === 'present' ? text(result) : result.state,
+                )
+            : list(['alpha']).then((listing) => JSON.stringify(names(listing))),
+        ),
+      );
+      expect(new Set(results)).toEqual(
+        new Set(['inside', JSON.stringify(['workspace.json:file:6'])]),
+      );
+    });
+
+    it('rejects invalid listing and asynchronous read requests in the addon itself', async () => {
+      const loaded = { exports: {} };
+      process.dlopen(loaded, addon);
+      const native: unknown = loaded.exports;
+      const started: Promise<unknown>[] = [];
+      const failure = (name: string, args: unknown[]): unknown => {
+        const call: unknown = Reflect.get(Object(native), name);
+        if (typeof call !== 'function') return `no ${name}`;
+        try {
+          const result: unknown = Reflect.apply(call, native, args);
+          // Settled before the test ends, so no call outlives the tree. The
+          // addon's promise is from Node's realm, not Jest's: check `then`.
+          const then: unknown = Reflect.get(Object(result), 'then');
+          if (typeof then === 'function') started.push(Promise.resolve(result));
+          return 'no error';
+        } catch (error) {
+          return Reflect.get(Object(error), 'code');
+        }
+      };
+      const shared = (bound: number): unknown[][] => [
+        ...INVALID_NAMES.map((names) => [root, names, bound]),
+        [root, ['alpha'], -1],
+        [root, ['alpha'], 1.5],
+        ['workspaces', ['alpha'], bound],
+        [`\\\\?\\${root}`, ['alpha'], bound],
+        [root.replaceAll('\\', '/'), ['alpha'], bound],
+        [root, ['alpha']],
+      ];
+      for (const args of [...shared(16), [root, ['alpha'], 65_537]])
+        expect([args, failure('listConfinedDirectory', args)]).toEqual([
+          args,
+          'ERR_CONFINED_LIST_ARGUMENT',
+        ]);
+      for (const args of [
+        ...shared(LIMIT),
+        [root, [], LIMIT],
+        [root, ['index.json'], 64 * 1024 * 1024 + 1],
+      ])
+        expect([args, failure('readConfinedFileAsync', args)]).toEqual([
+          args,
+          'ERR_CONFINED_READ_ARGUMENT',
+        ]);
+      expect(failure('listConfinedDirectory', [root, [], 65_536])).toBe(
+        'no error',
+      );
+      expect(
+        failure('readConfinedFileAsync', [root, ['index.json'], LIMIT]),
+      ).toBe('no error');
+      const settled = await Promise.allSettled(started);
+      expect(settled.map((result) => result.status)).toEqual([
+        'fulfilled',
+        'fulfilled',
+      ]);
+    });
+
+    it('refuses hard-linked files and walks deep and Unicode paths asynchronously', async () => {
+      linkSync(
+        path.join(outside, 'index.json'),
+        path.join(root, 'index.json.bak'),
+      );
+      expect(await fs.readFile(root, ['index.json.bak'], LIMIT)).toEqual({
+        state: 'unreadable',
+        reason: 'unsafe-path',
+      });
+      const deep = ['d1', 'd2', 'd3', 'd4', 'd5', 'Résumé final', '日本語 dir'];
+      mkdirSync(path.join(root, ...deep), { recursive: true });
+      writeFileSync(path.join(root, ...deep, 'café notes.json'), 'deep inside');
+      const nested = await fs.readFile(
+        root,
+        [...deep, 'café notes.json'],
+        LIMIT,
+      );
+      expect(nested.state === 'present' && text(nested)).toBe('deep inside');
+      expect(names(await list(deep))).toEqual(['café notes.json:file:11']);
+      // A listing names a hard link as a file; reading it is still refused.
+      expect(names(await list([]))).toContain('index.json.bak:file:14');
+    });
+
+    it('never lists outside names while a listed directory is repeatedly swapped for a junction', async () => {
+      writeFileSync(path.join(outside, 'outside-only'), 'outside secret');
+      const swap = race(path.join(root, 'alpha'), outside);
+      const tally: Record<string, number> = {};
+      const started = Date.now();
+      let attempts = 0;
+      while (
+        racing(swap, started, attempts, () => Boolean(tally['unsafe-path']))
+      ) {
+        attempts += 1;
+        const listing = await list(['alpha']);
+        const key = outcome(listing);
+        tally[key] = (tally[key] ?? 0) + 1;
+        // Only the in-root directory's own names may ever come back.
+        if (listing.state === 'listed')
+          expect(names(listing)).toEqual(['workspace.json:file:6']);
+      }
+      const count = await swap.stop();
+      evidence('list workspace-swap racer', count);
+      evidence('list workspace-swap results', tally);
+      expect(count.swapped).toBeGreaterThanOrEqual(MIN_SWAPS);
+      expect(tally['unsafe-path']).toBeGreaterThan(0);
+      // `root-changed` too: when the racer's junction cannot be set (EBUSY,
+      // a sharing violation with the listing's own handle), Node removes the
+      // empty directory it made, and a handle to a deleted directory is named
+      // outside the root, which the walk reads as root-level, as reads do.
+      expectOnly(tally, [
+        'listed',
+        'absent',
+        'unsafe-path',
+        'io',
+        'root-changed',
+      ]);
+      expect(names(await list(['alpha']))).toEqual(['workspace.json:file:6']);
+    }, 60_000);
+
+    it('never lists outside names while an ancestor of the root is repeatedly swapped for a junction', async () => {
+      const tree = path.join(dir, 'tree');
+      const decoy = path.join(dir, 'decoy');
+      mkdirSync(path.join(tree, 'workspaces', 'inner'), { recursive: true });
+      mkdirSync(path.join(decoy, 'workspaces', 'inner'), { recursive: true });
+      writeFileSync(path.join(tree, 'workspaces', 'inner', 'inside'), '');
+      writeFileSync(path.join(decoy, 'workspaces', 'inner', 'decoy-only'), '');
+      writeFileSync(path.join(decoy, 'workspaces', 'decoy-only'), '');
+      const nested = realpathSync.native(path.join(tree, 'workspaces'));
+      const swap = race(tree, decoy);
+      const tally: Record<string, number> = {};
+      const started = Date.now();
+      let attempts = 0;
+      while (
+        racing(swap, started, attempts, () => Boolean(tally['root-changed']))
+      ) {
+        attempts += 1;
+        // The root itself, then a directory below it, alternately.
+        const components = attempts % 2 === 0 ? [] : ['inner'];
+        const listing = await list(components, 1024, nested);
+        const key = outcome(listing);
+        tally[key] = (tally[key] ?? 0) + 1;
+        if (listing.state === 'listed')
+          expect(names(listing)).toEqual(
+            components.length === 0 ? ['inner:directory:0'] : ['inside:file:0'],
+          );
+      }
+      const count = await swap.stop();
+      evidence('list ancestor-swap racer', count);
+      evidence('list ancestor-swap results', tally);
+      expect(count.swapped).toBeGreaterThanOrEqual(MIN_SWAPS);
+      expect(tally['root-changed']).toBeGreaterThan(0);
+      expectOnly(tally, ['listed', 'root-changed', 'root-unavailable']);
+      expect(names(await list([], 1024, nested))).toEqual([
+        'inner:directory:0',
+      ]);
+    }, 60_000);
+
+    it('never yields outside bytes from asynchronous reads while a workspace directory is repeatedly swapped for a junction', async () => {
+      const swap = race(path.join(root, 'alpha'), outside);
+      const tally: Record<string, number> = {};
+      const started = Date.now();
+      let attempts = 0;
+      while (
+        racing(swap, started, attempts, () => Boolean(tally['unsafe-path']))
+      ) {
+        attempts += 1;
+        const result = await fs.readFile(
+          root,
+          ['alpha', 'workspace.json'],
+          LIMIT,
+        );
+        const key =
+          result.state === 'unreadable' ? result.reason : result.state;
+        tally[key] = (tally[key] ?? 0) + 1;
+        if (result.state === 'present')
+          expect(Buffer.from(result.bytes).toString('utf8')).toBe('inside');
+      }
+      const count = await swap.stop();
+      evidence('async-read workspace-swap racer', count);
+      evidence('async-read workspace-swap results', tally);
+      expect(count.swapped).toBeGreaterThanOrEqual(MIN_SWAPS);
+      expect(tally['unsafe-path']).toBeGreaterThan(0);
+      expectOnly(tally, READ_OUTCOMES);
+    }, 60_000);
+
+    it('survives a worker thread terminated with calls still pending', async () => {
+      const worker = new Worker(
+        `
+        const { parentPort, workerData } = require('node:worker_threads');
+        const loaded = { exports: {} };
+        process.dlopen(loaded, workerData.addon);
+        const native = loaded.exports;
+        native.listConfinedDirectory(workerData.root, [], 16).then((first) => {
+          for (let at = 0; at < 64; at++) {
+            native.listConfinedDirectory(workerData.root, ['alpha'], 16).catch(() => {});
+            native.readConfinedFileAsync(workerData.root, ['index.json'], 1024).catch(() => {});
+          }
+          parentPort.postMessage(first.state);
+          // Stay alive until terminated.
+          setInterval(() => {}, 1000);
+        });
+        `,
+        { eval: true, workerData: { addon, root } },
+      );
+      const exited = once(worker, 'exit');
+      const messages: unknown[] = await once(worker, 'message');
+      expect(messages).toEqual(['listed']);
+      await worker.terminate();
+      expect(await exited).toEqual([1]);
+      // The main thread's load still serves both calls afterwards.
+      expect(names(await list(['alpha']))).toEqual(['workspace.json:file:6']);
+      const after = await fs.readFile(root, ['index.json'], LIMIT);
+      expect(after.state === 'present' && text(after)).toBe('inside');
+    });
   });
 });

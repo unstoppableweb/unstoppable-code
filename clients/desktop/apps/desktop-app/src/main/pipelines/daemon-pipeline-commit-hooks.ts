@@ -304,9 +304,21 @@ export function daemonCommitHooksDone(state: ExecutionState): boolean {
  * every earlier claim and hook has finished, and the pending mark is cleared
  * only after a scan of a state the daemon adds nothing to.
  */
+/**
+ * Each run's scans, across all its followers: a recovery control's follower
+ * queues after the paused one's, so no earlier scan clears a newer mark.
+ */
+const scans = new Map<string, Promise<void>>();
+
+/** Resolves once every scan queued for `executionId` has run (CAN-9910 S3). */
+export function daemonCommitHookScansSettled(
+  executionId: string,
+): Promise<void> {
+  return scans.get(executionId) ?? Promise.resolve();
+}
+
 export class DaemonCommitHookFollower {
   private readonly handled = new Set<string>();
-  private chain: Promise<void> = Promise.resolve();
 
   public constructor(
     private readonly options: {
@@ -322,7 +334,7 @@ export class DaemonCommitHookFollower {
   public scan(state: ExecutionState): Promise<void> {
     const { executionId, executionsDir, scope, getWindow, ports } =
       this.options;
-    this.chain = this.chain.then(async () => {
+    const chain = daemonCommitHookScansSettled(executionId).then(async () => {
       try {
         await runDaemonCommitHooks({
           state,
@@ -342,6 +354,10 @@ export class DaemonCommitHookFollower {
         );
       }
     });
-    return this.chain;
+    scans.set(executionId, chain);
+    void chain.then(() => {
+      if (scans.get(executionId) === chain) scans.delete(executionId);
+    });
+    return chain;
   }
 }

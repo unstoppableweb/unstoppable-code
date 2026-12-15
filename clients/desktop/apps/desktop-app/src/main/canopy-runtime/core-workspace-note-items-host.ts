@@ -17,7 +17,6 @@ import {
 } from '@canopy/core-runtime/node/workspace/workspace-note-items';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { guardBotEntry } from '../bots/bot-entry-guard';
-import { logMainProcessWarn } from '../lib/main-process-logging';
 import { isPathInside } from '../lib/path-safety';
 import { getWorkspaceNotesDir, getWorkspacePromptsDir } from '../lib/paths';
 import {
@@ -41,10 +40,6 @@ import {
   saveWorkspacePrompt,
   assertWorkspaceItemWriteAllowed,
 } from '../lib/workspace-items';
-import {
-  removeSharedContainerScopeItemId,
-  replaceSharedContainerScopeItemId,
-} from '../shared-containers/file-scope-store';
 import { isWorkEntryWorkspace } from '../lib/workspace-registry';
 import {
   createWorkspaceItemsCallSlot,
@@ -148,21 +143,6 @@ function coworkItem(
     createdAt: meta.createdAt,
     updatedAt: meta.updatedAt,
   };
-}
-
-// Loaded lazily: desktop-runtime imports this host, and a static scheduler
-// import would pull the publish pipeline into every desktop-runtime importer.
-function scheduleWorkspaceItemPublication(projectId: string): void {
-  void import('../shared-containers/publish/scheduler')
-    .then(({ getSharedContainerPublishScheduler }) =>
-      getSharedContainerPublishScheduler().scheduleWorkspace(projectId),
-    )
-    .catch((error) =>
-      logMainProcessWarn(
-        '[shared-containers] failed to schedule workspace-item publication',
-        error,
-      ),
-    );
 }
 
 function errnoCode(error: unknown): unknown {
@@ -270,7 +250,6 @@ async function saveCoworkItem(
   { itemId, title, content }: TextItemWrite,
 ): Promise<WorkspaceNoteItem> {
   const { workspaceId } = scope;
-  // The Cowork writer rewrites selections and schedules publication itself.
   const meta =
     kind === 'note'
       ? await saveCoworkNote(workspaceId, title, content, itemId)
@@ -283,88 +262,21 @@ async function saveCodeItem(
   kind: CoreWorkspaceTextItemKind,
   { itemId, title, content, originWorktreeId }: TextItemWrite,
 ): Promise<WorkspaceNoteItem> {
-  const { workspaceId } = scope;
-  // The new ID once its pre-add wrote a worktree; an object, so the read
-  // after the save is not narrowed away.
-  const rename: { nextId?: string } = {};
   const request = {
-    workspaceId,
+    workspaceId: scope.workspaceId,
     title,
     content,
     ...(originWorktreeId !== null ? { originWorktreeId } : {}),
-    // A rename's new ID joins the original's selections before its file is
-    // installed, so a rename that fails at any later step is never published
-    // under an ID its exclusions miss (CAN-4735).
-    ...(itemId !== undefined
-      ? {
-          beforeRename: async (nextId: string): Promise<void> => {
-            await replaceSharedContainerScopeItemId(
-              workspaceId,
-              kind,
-              itemId,
-              nextId,
-              {
-                keepPrevious: true,
-                preAdd: true,
-                // Set once a worktree's pre-add is in place: a pre-add that
-                // lands anywhere and then fails is re-added below (in every
-                // worktree, so an exclusion added mid-rename is kept), and
-                // one that wrote nothing runs no re-add.
-                onInstalled: () => {
-                  rename.nextId = nextId;
-                },
-              },
-            );
-            // The rename goes ahead even where no worktree held the old ID.
-            rename.nextId = nextId;
-          },
-        }
-      : {}),
   };
-  let saved: WorkspaceNoteItem;
-  try {
-    saved =
-      kind === 'note'
-        ? await saveWorkspaceNote({
-            ...request,
-            ...(itemId !== undefined ? { noteId: itemId } : {}),
-          })
-        : await saveWorkspacePrompt({
-            ...request,
-            ...(itemId !== undefined ? { promptId: itemId } : {}),
-          });
-  } catch (error) {
-    // A sharing save since the pre-add may have dropped the new ID, and the
-    // new file and index may be in place, so the new ID joins again (it only
-    // adds) before the failure is reported. It runs in every worktree, not
-    // only those the pre-add wrote: one may have excluded the old ID since.
-    if (itemId !== undefined && rename.nextId !== undefined)
-      await replaceSharedContainerScopeItemId(
-        workspaceId,
-        kind,
-        itemId,
-        rename.nextId,
-        { keepPrevious: true },
-      ).catch((rejoinError: unknown) =>
-        logMainProcessWarn(
-          '[shared-containers] failed to keep a failed rename excluded',
-          rejoinError,
-        ),
-      );
-    throw error;
-  }
-  // The IPC channel always rewrote selections when an ID was named. A move,
-  // not a removal, so a list a concurrent save left with only the old ID
-  // still ends with the new one; normalization drops the pre-added duplicate.
-  if (itemId !== undefined)
-    await replaceSharedContainerScopeItemId(
-      workspaceId,
-      kind,
-      itemId,
-      saved.id,
-    );
-  scheduleWorkspaceItemPublication(workspaceId);
-  return saved;
+  return kind === 'note'
+    ? saveWorkspaceNote({
+        ...request,
+        ...(itemId !== undefined ? { noteId: itemId } : {}),
+      })
+    : saveWorkspacePrompt({
+        ...request,
+        ...(itemId !== undefined ? { promptId: itemId } : {}),
+      });
 }
 
 /**
@@ -480,7 +392,6 @@ export const desktopWorkspaceTextItemsHost: CoreWorkspaceTextItemsHost = {
   async delete(scope, kind, name) {
     const { workspaceId } = scope;
     if (isWorkEntry(scope)) {
-      // Cowork deletes leave selections and publication alone, as they always have.
       const dir = textItemStoreDir(scope, kind);
       const target = join(dir, `${name}.md`);
       if (!isPathInside(dir, target)) throw new Error(`Invalid ${kind} id`);
@@ -494,8 +405,6 @@ export const desktopWorkspaceTextItemsHost: CoreWorkspaceTextItemsHost = {
     await (kind === 'note'
       ? deleteWorkspaceNote(workspaceId, name)
       : deleteWorkspacePrompt(workspaceId, name));
-    await removeSharedContainerScopeItemId(workspaceId, kind, name);
-    scheduleWorkspaceItemPublication(workspaceId);
   },
 };
 

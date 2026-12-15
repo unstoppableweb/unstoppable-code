@@ -59,6 +59,7 @@ jest.mock('../../lib/approvals-persistence', (): unknown => ({
   readWorkspaceApprovals: (): Promise<unknown> =>
     Promise.resolve({ version: 1, rules: [] }),
   readWorkspaceApprovalsResult: (): Promise<unknown> =>
+    mockWorkspaceRead?.() ??
     Promise.resolve({ file: { version: 1, rules: [] }, status: 'ok' }),
   addWorkspaceApprovalRule: jest.fn(() => Promise.resolve()),
   getWorkspaceApprovalsFilePath: (): string => mockApprovalsFilePath,
@@ -69,17 +70,30 @@ jest.mock('../../lib/workspace-approvals-manifest', (): unknown => ({
 }));
 
 let mockPreferencesSave: Promise<void> = Promise.resolve();
+let mockGlobalApprovalRules: ApprovalRule[] = [];
+let mockWorkspaceRead: (() => Promise<unknown>) | null = null;
+let mockGlobalReads = 0;
 
 jest.mock('../../lib/preferences-store', (): unknown => ({
   readPreferencesFile: (): Promise<unknown> =>
     Promise.resolve({ globalApprovalRules: [] }),
-  readPreferencesFileDetailed: (): Promise<unknown> =>
-    Promise.resolve({
-      preferences: { globalApprovalRules: [] },
+  readPreferencesFileDetailed: (): Promise<unknown> => {
+    mockGlobalReads += 1;
+    return Promise.resolve({
+      preferences: { globalApprovalRules: mockGlobalApprovalRules },
       authority: 'ok',
-    }),
+    });
+  },
   peekPreferencesLoadError: (): null => null,
   updatePreferencesFile: jest.fn(() => mockPreferencesSave),
+}));
+
+jest.mock('../../canopy-runtime/daemon-approvals-route', (): unknown => ({
+  addApprovalRuleInDaemon: (
+    _req: unknown,
+    _sender: unknown,
+    inProcess: () => Promise<void>,
+  ): Promise<void> => inProcess(),
 }));
 
 jest.mock('../../observability', (): unknown => ({
@@ -1606,4 +1620,108 @@ describe('protected storage: a search over the workspace folder still asks, whil
       );
     },
   );
+});
+
+describe('a rule save that starts while a check loads its rules (CAN-9909)', () => {
+  afterEach(() => {
+    session?.dispose();
+    session = null;
+    mockGlobalApprovalRules = [];
+    mockWorkspaceRead = null;
+  });
+
+  it('never returns an allow from a global rule whose removal is in flight', async () => {
+    const { markGlobalApprovalRulesChanged, trackPreferencesAuthoritySave } =
+      await import('../rule-revisions');
+    mockGlobalApprovalRules = [
+      {
+        id: 'in-flight-allow',
+        behavior: 'allow',
+        target: { kind: 'tool', toolName: 'NotebookEdit' },
+        createdAt: '2026-12-12T00:00:00.000Z',
+        origin: 'settings',
+      },
+    ];
+    let releaseWorkspaceRead: () => void = () => undefined;
+    const workspaceReadHeld = new Promise<void>((resolve) => {
+      releaseWorkspaceRead = resolve;
+    });
+    let workspaceReads = 0;
+    mockWorkspaceRead = async (): Promise<unknown> => {
+      workspaceReads += 1;
+      if (workspaceReads === 1) await workspaceReadHeld;
+      return { file: { version: 1, rules: [] }, status: 'ok' };
+    };
+    mockGlobalReads = 0;
+    const handle = openSession();
+    if (handle.evaluate === undefined)
+      throw new Error('approval session has no evaluate');
+    const outcome = handle.evaluate(CHECK);
+    await until(() => workspaceReads === 1 && mockGlobalReads === 1);
+    // The global tier has loaded the allow; the removal enters its slot now.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    let commitRemoval: () => void = () => undefined;
+    const removal = new Promise<void>((resolve) => {
+      commitRemoval = resolve;
+    });
+    void trackPreferencesAuthoritySave(removal, { narrowsFileWrites: true });
+    releaseWorkspaceRead();
+    // Before the removal commits: an answer now must not be the allow.
+    const early = await Promise.race([
+      outcome,
+      new Promise<'pending'>((resolve) => {
+        setTimeout(() => resolve('pending'), 2_000);
+      }),
+    ]);
+    mockGlobalApprovalRules = [];
+    markGlobalApprovalRulesChanged();
+    commitRemoval();
+    expect(early === 'pending' ? await outcome : early).not.toBe('allow');
+  });
+});
+
+describe('a remembered global allow while the daemon cannot take it (CAN-9909)', () => {
+  afterEach(() => {
+    session?.dispose();
+    session = null;
+    mockRequestApprovalDecision.mockReset();
+  });
+
+  it('refuses the rule save and denies the check: the allow is never queued', async () => {
+    const { updatePreferencesFile } =
+      await import('../../lib/preferences-store');
+    // As the daemon-owned outbox answers while its owner connection is down
+    // (Windows, in process): a plain save is queued and reported saved; a
+    // conditional one is refused with a typed error and queues nothing.
+    jest
+      .mocked(updatePreferencesFile)
+      .mockImplementationOnce((_updater, _onCommitted, options) =>
+        options?.conditional === true
+          ? Promise.reject(
+              Object.assign(new Error("Couldn't save preferences."), {
+                code: 'PREFERENCES_CONDITIONAL_SAVE_UNSENT',
+              }),
+            )
+          : Promise.resolve(undefined as never),
+      );
+    const handle = openSession();
+    bridgeResolves({
+      kind: 'decision',
+      by: 'client',
+      decision: {
+        behavior: 'allow',
+        scope: 'global',
+        target: { kind: 'tool', toolName: 'NotebookEdit' },
+      },
+    });
+    await expect(handle.check(CHECK, DISPLAY)).resolves.toEqual({
+      decision: 'deny',
+      message: FAIL_CLOSED_MESSAGE,
+    });
+    expect(jest.mocked(updatePreferencesFile)).toHaveBeenLastCalledWith(
+      expect.any(Function),
+      undefined,
+      { route: 'internal', conditional: true },
+    );
+  });
 });

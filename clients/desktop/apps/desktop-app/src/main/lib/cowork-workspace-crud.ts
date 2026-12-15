@@ -1,3 +1,4 @@
+import { changedDefaultPreset } from '@canopy/core-runtime/node/w5/workspace-metadata/cowork-settings';
 import { z } from 'zod';
 import { destructiveStep } from './w5-destructive-recovery';
 import { afterW5Commit, currentW5CommitScope } from './w5-commit-scope';
@@ -31,12 +32,21 @@ import {
   recordCoworkTemplateShare,
   recordCoworkWorkspaceMetadata,
   recordNewCoworkWorkspace,
+  type CoworkSettingsPatch,
   type CoworkTemplateShareRecordSource,
   recordStagedCoworkWorkspace,
   publishCoworkWorkspaceRecord,
   discardCoworkWorkspaceRecord,
   provisionCoworkWorkspaceRecord,
 } from './cowork-workspace-records';
+import { resolveAutoArchiveDays } from '@canopy/desktop-shared/lib/archive-retention';
+import { normalizePluginSelections } from '@canopy/desktop-shared/lib/plugin-selections-normalization';
+import { pluginSelectionsEqual } from '@canopy/desktop-shared/lib/effective-plugin-selections';
+import {
+  ACCOUNT_MCP_REF_LOADER_WAIT,
+  normalizeAccountMcpSelections,
+} from '../mcp/account-catalog';
+import { touchAllWorkspaceTargets } from './workspace-activity';
 import { writeFile } from 'node:fs/promises';
 import { getWorktreeItemStore } from './worktree-item-store';
 import {
@@ -82,7 +92,10 @@ import {
   type SidebarItemsSnapshot,
 } from './sidebar-items';
 import { getSidebarItemsPreserveWorkspaceIds } from './sidebar-items-preservation';
-import { readWorkspaceConfigDetailed } from './workspace-persistence';
+import {
+  readWorkspaceConfigDetailed,
+  runBeforeProjectPluginDefaultsChange,
+} from './workspace-persistence';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { sendToAllWindows } from './window-send';
 import { IdentifierValidationError, validateId } from './validation';
@@ -612,8 +625,8 @@ async function createExternalCoworkWorkspaceSerialized(
 /**
  * Updates a cowork workspace's `name`/`color` (sidebar index entry) and its
  * `cowork` settings block (description/model/presets/search/retention). Also
- * recomputes `defaultPluginSelections` from the selected preset, mirroring
- * the legacy chat-project mirrored-selection behavior.
+ * sets `defaultPluginSelections` to the selected preset's when its plugins
+ * change, mirroring the legacy chat-project mirrored-selection behavior.
  */
 export async function updateCoworkWorkspace(
   req: UpdateChatProjectRequest,
@@ -672,13 +685,155 @@ function coworkSettingsRunner(
 }
 
 /** A refused decision: nothing landed, so no refresh is owed. */
-function isRefusedCoworkSettingsDecision(error: unknown): boolean {
+export function isRefusedCoworkSettingsDecision(error: unknown): boolean {
   return (
     error instanceof CoworkWorkspaceRecordRefusedError ||
     error instanceof W5RevisionConflictError ||
     error instanceof W5FileWriteRefusedError ||
     error instanceof IdentifierValidationError
   );
+}
+
+/**
+ * Holds the workspace mutation queue and archive lock around a daemon-routed
+ * Cowork settings save, so main's deletions and archive operations cannot race
+ * the daemon's manifest write (CAN-9912).
+ */
+export function withCoworkSettingsHold<T>(
+  workspaceId: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  return serializeWorkspaceMutation(() =>
+    withArchivedWorkspaceOperationLock(workspaceId, work),
+  );
+}
+
+/**
+ * Validates a Cowork settings save before contacting the daemon, matching
+ * `updateCoworkWorkspaceSettings`'s pre-reservation admission (CAN-9912).
+ */
+export function admitCoworkSettingsDaemonSave(
+  request: CoworkSettingsUpdateRequest,
+): CoworkSettingsPatch {
+  if (currentW5CommitScope())
+    throw new CoworkWorkspaceRecordRefusedError(
+      'invalid-request',
+      'Standalone Cowork settings changes cannot join a parent commit',
+    );
+  return admitCoworkSettingsChange(request);
+}
+
+/**
+ * Runs main's pre-decision host effects before a daemon-decided
+ * `core.workspace.cowork.update` (CAN-9912): canonicalizes legacy account MCP
+ * refs in incoming presets, stamps every Work Entry's recency when Auto Delete
+ * turns on, and normalizes legacy chats when preset-derived plugin defaults
+ * change. Caller holds {@link withCoworkSettingsHold}.
+ */
+export async function prepareCoworkSettingsDaemonSave(
+  workspaceId: string,
+  settings: CoworkSettingsPatch,
+): Promise<CoworkSettingsPatch> {
+  const presets = settings.presets
+    ? await Promise.all(
+        settings.presets.map(async (preset) => ({
+          ...preset,
+          pluginSelections: await normalizeAccountMcpSelections(
+            normalizePluginSelections(preset.pluginSelections),
+            undefined,
+            ACCOUNT_MCP_REF_LOADER_WAIT,
+          ),
+        })),
+      )
+    : undefined;
+  const prepared: CoworkSettingsPatch = {
+    ...settings,
+    ...(presets !== undefined ? { presets } : {}),
+  };
+  const { config, authority } = await readWorkspaceConfigDetailed(workspaceId);
+  if (authority !== 'ok' || config.type !== 'cowork') return prepared;
+
+  const prevCowork = config.cowork ?? {};
+  const nextCowork = {
+    ...prevCowork,
+    ...(prepared.description !== undefined && {
+      description: prepared.description,
+    }),
+    ...(prepared.defaultModel !== undefined && {
+      defaultModel: prepared.defaultModel,
+    }),
+    ...(prepared.defaultPresetId !== undefined && {
+      defaultPresetId: prepared.defaultPresetId,
+    }),
+    ...(prepared.presets !== undefined && { presets: prepared.presets }),
+    ...(prepared.archiveRetentionDays !== undefined && {
+      archiveRetentionDays: prepared.archiveRetentionDays,
+    }),
+    ...(prepared.autoArchiveDays !== undefined && {
+      autoArchiveDays: prepared.autoArchiveDays,
+    }),
+    ...(prepared.starterPrompts !== undefined && {
+      starterPrompts: prepared.starterPrompts,
+    }),
+    ...(prepared.startPage !== undefined &&
+      prepared.startPage !== null && { startPage: prepared.startPage }),
+  };
+  if (prepared.startPage === null) delete nextCowork.startPage;
+
+  if (
+    resolveAutoArchiveDays(
+      'cowork',
+      prevCowork.archiveRetentionDays,
+      prevCowork.autoArchiveDays,
+    ) === null &&
+    resolveAutoArchiveDays(
+      'cowork',
+      nextCowork.archiveRetentionDays,
+      nextCowork.autoArchiveDays,
+    ) !== null
+  ) {
+    try {
+      await touchAllWorkspaceTargets(workspaceId);
+    } catch (error) {
+      throw new CoworkWorkspaceRecordRefusedError(
+        'activity-unavailable',
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+
+  const selectedPreset = changedDefaultPreset(
+    prevCowork,
+    nextCowork,
+    normalizePluginSelections,
+  );
+  if (selectedPreset !== undefined) {
+    const nextDefaults = await normalizeAccountMcpSelections(
+      normalizePluginSelections(selectedPreset.pluginSelections),
+      undefined,
+      ACCOUNT_MCP_REF_LOADER_WAIT,
+    );
+    const defaultsChanged = !pluginSelectionsEqual(
+      normalizePluginSelections(config.defaultPluginSelections),
+      normalizePluginSelections(nextDefaults),
+    );
+    if (defaultsChanged) {
+      await runBeforeProjectPluginDefaultsChange(
+        workspaceId,
+        config.defaultPluginSelections,
+        config.disabledGlobalPluginSelections,
+      );
+    }
+  }
+
+  return prepared;
+}
+
+/** Post-save cache reconciliation after a daemon-decided Cowork settings save. */
+export function reconcileCoworkSettingsAfterDaemonSave(
+  workspaceId: string,
+): Promise<void> {
+  return reconcileCoworkSettings(workspaceId, false);
 }
 
 async function reconcileCoworkSettings(

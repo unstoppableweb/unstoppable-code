@@ -35,6 +35,7 @@ import {
   type NamedRootPath,
 } from './root-catalog';
 import { isUnreadablePathError } from './unreadable-path-error';
+import { worktreeCheckoutRootOfManifest } from '../workspace/worktree-checkout-location';
 
 export interface FilesystemScopeDependencies {
   dataRoot: string;
@@ -485,10 +486,11 @@ export async function readFilesystemScope(
       selected.workspaceId !== workspaceId
     )
       fail();
-    // The row read from this data root names the checkout and the storage.
+    // The manifest names the checkout root; the row read from this data root
+    // names the checkout and the storage.
     const home = paths.join(
       base,
-      'worktrees',
+      worktreeCheckoutRootOfManifest(config),
       worktreeCheckoutNameOfRow(selected),
     );
     attachmentSource = await attachments(

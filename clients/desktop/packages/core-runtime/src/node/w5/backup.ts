@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { isW5FilesystemCode, w5ErrorDiagnostics } from './error-diagnostics';
 import {
   mkdir,
   mkdtemp,
@@ -32,9 +33,25 @@ import {
   type WorkspaceFileRead,
 } from '../workspace/read-formats';
 import { CoreWorkspaceRecordsWorktreeIdSchema } from '@canopy/protocol/canopy-core';
+/**
+ * The issuer of production {@link W5ExclusiveMaintenance}: its held state
+ * proves an offline restore, so a restore asks the composition that minted
+ * the capability, never a second copy of maintenance state.
+ */
+export interface W5BackupMaintenanceHold {
+  isHeld(exclusive: W5ExclusiveMaintenance, dataRoot: string): Promise<boolean>;
+  isHostHeld(host: W5CommitLogHost, dataRoot: string): Promise<boolean>;
+  withRestoreStorage<T>(
+    exclusive: W5ExclusiveMaintenance,
+    dataRoot: string,
+    run: () => Promise<T>,
+  ): Promise<T>;
+}
 export interface W5BackupPlatform {
   readonly syncDirectory: (directory: string) => Promise<void>;
   readonly admit: W5StorageAdmission;
+  /** Absent outside a maintenance run: production restores then refuse. */
+  readonly maintenance?: W5BackupMaintenanceHold;
 }
 const backupPlatforms = new AsyncLocalStorage<W5BackupPlatform>();
 export function withW5BackupPlatform<T>(
@@ -72,12 +89,23 @@ export type W5BackupRefusal =
   | 'exclusive-required';
 
 export class W5BackupRefusedError extends Error {
+  declare readonly cause?: unknown;
+  readonly errorCode?: string;
   constructor(
     readonly reason: W5BackupRefusal,
     readonly resource: string,
+    readonly underlying?: unknown,
   ) {
     super(`W5 recovery refused (${reason}): ${resource}`);
+    const { errorCode } = w5ErrorDiagnostics(underlying);
+    if (isW5FilesystemCode(errorCode)) this.errorCode = errorCode;
     this.name = 'W5BackupRefusedError';
+    if (underlying !== undefined)
+      Object.defineProperty(this, 'cause', {
+        value: underlying,
+        configurable: true,
+        writable: true,
+      });
   }
 }
 
@@ -109,7 +137,7 @@ interface BackupFile {
   readonly namespace: Namespace;
   readonly byteLength: number;
   readonly sha256: string | null;
-  readonly schemaVersion: number | 'none';
+  readonly schemaVersion: 1 | 2 | 'none';
   readonly revisions: Readonly<Record<string, number>>;
 }
 export interface W5BackupRecord {
@@ -227,13 +255,14 @@ export async function readW5FileBytes(
         throw new W5BackupRefusedError('source-unreadable', path);
     } catch (error) {
       if (isErrnoException(error) && error.code === 'ENOENT') return null;
-      throw new W5BackupRefusedError('source-unreadable', path);
+      if (error instanceof W5BackupRefusedError) throw error;
+      throw new W5BackupRefusedError('source-unreadable', path, error);
     }
   }
   try {
     return await readFile(current);
-  } catch {
-    throw new W5BackupRefusedError('source-unreadable', path);
+  } catch (error) {
+    throw new W5BackupRefusedError('source-unreadable', path, error);
   }
 }
 /**
@@ -245,8 +274,8 @@ function readW5Document(bytes: Buffer, path: string): Record<string, unknown> {
   let value: unknown;
   try {
     value = JSON.parse(bytes.toString('utf8'));
-  } catch {
-    throw new W5BackupRefusedError('source-unreadable', path);
+  } catch (error) {
+    throw new W5BackupRefusedError('source-unreadable', path, error);
   }
   if (!isRecord(value))
     throw new W5BackupRefusedError('source-unreadable', path);
@@ -282,8 +311,8 @@ function readW5Image(
 }
 
 /**
- * Strict form for maintenance diagnosis, which builds paths from row ids;
- * backup capture and restore use {@link readW5Document}.
+ * Strict form for maintenance diagnosis and adoption, which build paths from
+ * row ids; backup capture and restore use {@link readW5Document}.
  */
 export function validateW5Document(
   bytes: Buffer,
@@ -316,8 +345,8 @@ export function validateW5Document(
         throw new W5BackupRefusedError('source-unreadable', path);
       try {
         validateId(row.id, 'row id');
-      } catch {
-        throw new W5BackupRefusedError('source-unreadable', path);
+      } catch (error) {
+        throw new W5BackupRefusedError('source-unreadable', path, error);
       }
       if (ids.has(row.id))
         throw new W5BackupRefusedError('source-unreadable', path);
@@ -411,6 +440,8 @@ function fileRevisions(
   const result: Record<string, number> = {};
   const namespace = namespaceFor(path);
   const workspaceId = path.split('/')[0];
+  if (workspaceId === undefined)
+    throw new W5BackupRefusedError('source-unreadable', path);
   if (namespace === 'workspace_index') {
     result.workspaces = position.revisions.workspaces ?? 0;
     for (const [key, revision] of Object.entries(position.revisions))
@@ -429,7 +460,7 @@ function fileRevisions(
       position.revisions[`worktrees:${workspaceId}`] ?? 0;
     for (const [key, revision] of Object.entries(position.revisions))
       if (key.startsWith(`worktree:${workspaceId}/`)) result[key] = revision;
-    if (workspaceId !== undefined && parsed !== null && raw !== null) {
+    if (namespace === 'worktree_list' && parsed !== null && raw !== null) {
       // Rows the reader skips stay in the copied bytes, unkeyed.
       const read = readWorktreeList({ state: 'present', raw }, workspaceId);
       if (read.authority !== 'ok')
@@ -464,8 +495,8 @@ async function scan(
   let entries;
   try {
     entries = await readdir(root, { withFileTypes: true });
-  } catch {
-    throw new W5BackupRefusedError('source-unreadable', 'workspaces');
+  } catch (error) {
+    throw new W5BackupRefusedError('source-unreadable', 'workspaces', error);
   }
   const listed = new Set(entries.map((entry) => entry.name));
   // An unlisted spelling that still opens is a case-insensitive alias of
@@ -476,7 +507,7 @@ async function scan(
       await lstat(join(root, id));
     } catch (error) {
       if (isErrnoException(error) && error.code === 'ENOENT') continue;
-      throw new W5BackupRefusedError('source-unreadable', id);
+      throw new W5BackupRefusedError('source-unreadable', id, error);
     }
     throw new W5BackupRefusedError('source-unreadable', id);
   }
@@ -955,12 +986,12 @@ export async function restoreW5Backup(
     if (request.source === 'offline_maintenance') {
       if (exclusiveRoots.get(request.exclusive) === resolve(context.dataRoot))
         return;
-      // Local import breaks the cycle with the sole production issuer.
-      const { isW5MaintenanceHeld, isW5MaintenanceHostHeld } =
-        await import('./maintenance');
+      // The composing maintenance run is the sole production issuer.
+      const maintenance = backupPlatform().maintenance;
       if (
-        (await isW5MaintenanceHeld(request.exclusive, context.dataRoot)) &&
-        (await isW5MaintenanceHostHeld(context.host, context.dataRoot))
+        maintenance &&
+        (await maintenance.isHeld(request.exclusive, context.dataRoot)) &&
+        (await maintenance.isHostHeld(context.host, context.dataRoot))
       )
         return;
     }
@@ -1023,7 +1054,8 @@ export async function restoreW5Backup(
       files.push({
         path: join(root, file.path),
         // Commit contents are text: non-UTF-8 bytes restore as the reader
-        // decodes them, not byte-identically.
+        // decodes them, not byte-identically. A version 1 worktree list
+        // restores as version 2.
         contents: bytes === null ? null : restoreDocumentContents(file, bytes),
         // The commit log fingerprints the text it reads, as the reader decodes it.
         previousFingerprint:
@@ -1088,8 +1120,10 @@ export async function restoreW5Backup(
       bindW5Storage('electron_main', admitW5BackupStorage).project,
       restore,
     );
-  const { withW5MaintenanceRestoreStorage } = await import('./maintenance');
-  return withW5MaintenanceRestoreStorage(
+  const maintenance = backupPlatform().maintenance;
+  if (!maintenance)
+    throw new W5BackupRefusedError('exclusive-required', 'offline maintenance');
+  return maintenance.withRestoreStorage(
     request.exclusive,
     context.dataRoot,
     restore,

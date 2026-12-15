@@ -43,6 +43,7 @@ import type {
 import { isPrMergeQueuePhase } from '../../types/github';
 import { REMOTE_CONTROL_PULL_REQUEST_CHECK_EXECUTION_STATES } from '@canopy/protocol/remote-control/shell';
 import { getWorkspaceItem } from './workspace-cli-reads';
+import { workspaceWorktreeCheckoutRootName } from './worktree-checkout-roots';
 import { cliRecordFileExists, readCliRecordFile } from './cli-record-images';
 import { listCodeGraphWorktreeRepositories } from '@canopy/code-graph/host/worktree-repositories';
 import type { CodeGraphRepositoryInput } from '@canopy/code-graph/types/code-graph';
@@ -73,26 +74,34 @@ export function getWorktreesFilePath(workspaceId: string): string {
   return path.join(getWorkspaceDir(workspaceId), 'worktrees.json');
 }
 
-export function getSingleRepoWorktreeDir(
+/**
+ * The workspace's checkout directory for a worktree, under the root its
+ * manifest records (read through `workspace-cli-reads` before any path is
+ * derived); see `./worktree-checkout-roots`.
+ */
+function getWorktreeCheckoutDir(
   workspaceId: string,
   worktreeId: string,
 ): string {
   return path.join(
     getWorkspaceDir(workspaceId),
-    'worktrees',
+    workspaceWorktreeCheckoutRootName(workspaceId),
     worktreeCheckoutName(workspaceId, worktreeId),
   );
+}
+
+export function getSingleRepoWorktreeDir(
+  workspaceId: string,
+  worktreeId: string,
+): string {
+  return getWorktreeCheckoutDir(workspaceId, worktreeId);
 }
 
 export function getMultiRepoWorktreeDir(
   workspaceId: string,
   worktreeId: string,
 ): string {
-  return path.join(
-    getWorkspaceDir(workspaceId),
-    'worktrees',
-    worktreeCheckoutName(workspaceId, worktreeId),
-  );
+  return getWorktreeCheckoutDir(workspaceId, worktreeId);
 }
 
 export function getMultiRepoRepoWorktreeDir(

@@ -1,4 +1,5 @@
 import { normalizeModelGatewayBaseUrl } from '@canopy/protocol/canopy-server';
+import { gatewayHostname } from '@canopy/protocol/model-gateway/discovery';
 import { mkdir, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
@@ -12,6 +13,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import {
   accountUsesDeviceModelGateway,
+  findOwnerGateway,
   gatewayRequirementForOwner,
   isModelExcludedByGatewayRequirement,
   isOrgGatewayRouteUsableByOwner,
@@ -21,6 +23,7 @@ import {
   soleEnforcingOrganizationId,
   type PersonalModelGatewayProjection,
   type OrganizationModelGateway,
+  type OwnerModelGatewayRoute,
   type ModelGatewayDeviceOptOuts,
   type ModelGatewayIndex,
   type ModelGatewayRequirement,
@@ -40,10 +43,7 @@ import { shouldRecordUnknownEnforcementOwner } from '../agents/work-owner';
 import { modelGatewayAccountFields } from '@canopy/desktop-shared/lib/org-enforced-parsing';
 import { readLocalModelGatewaySnapshot } from './local-model-gateway-store';
 import { readModelGatewayDeviceOptOuts } from './model-gateway-device-use';
-import {
-  resetModelGatewayEgressOriginsForTests,
-  setModelGatewayEgressOrigins,
-} from '../local-only/gateway-egress-origin';
+import { setModelGatewayEgressOrigins } from '../local-only/gateway-egress-origin';
 
 interface ModelGatewayMarkerFile {
   version: 1;
@@ -108,10 +108,11 @@ export async function readLocalModelGatewayProjection(): Promise<PersonalModelGa
 }
 let markerCache: ModelGatewayMarkerFile | null = null;
 /**
- * The personal gateway this computer holds a key for, as `organizationId` and
- * URL, when that key was saved for the gateway's current URL.
+ * The Personal gateways this computer holds a key for, each as
+ * `organizationId`, gateway and URL, when that key was saved for the
+ * gateway's current URL.
  */
-let personalKeyEndpoint: string | undefined;
+let personalKeyEndpoints: ReadonlySet<string> = new Set();
 /** Latest key refresh; an older one that finishes later is dropped. */
 let personalKeyRefresh = 0;
 let markerWriteQueue: Promise<void> = Promise.resolve();
@@ -314,11 +315,30 @@ function requirementFromMarker(
     : { kind: 'blocked', reason: 'organization-unavailable' };
 }
 
-function endpointKey(organizationId: string, baseUrl: string): string {
+function endpointKey(
+  organizationId: string,
+  gatewayId: string | undefined,
+  baseUrl: string,
+): string {
   return JSON.stringify([
     organizationId,
+    gatewayId ?? null,
     normalizeModelGatewayBaseUrl(baseUrl) ?? baseUrl,
   ]);
+}
+
+/**
+ * The label a gateway's models show under: the default keeps the owner's
+ * (its name, else the organization's or its host); another gateway uses its
+ * own unique name, else its host.
+ */
+function gatewayLabel(
+  gateway: OrganizationModelGateway,
+  route: OwnerModelGatewayRoute,
+  isDefault: boolean,
+): string {
+  if (isDefault) return gateway.organizationName;
+  return route.displayName ?? gatewayHostname(route.baseUrl);
 }
 
 function catalogGateways(
@@ -327,6 +347,8 @@ function catalogGateways(
   const gateways: Array<{
     organizationId: string;
     organizationName: string;
+    gatewayId?: string;
+    isDefault?: boolean;
     baseUrl: string;
     gatewayKind?: AiGatewayKind;
     models: readonly ModelGatewayModel[];
@@ -336,22 +358,29 @@ function catalogGateways(
   index.byOrganization.forEach((gateway, organizationId) => {
     if (gateway.unavailable || !gateway.baseUrl) return;
     const personal = organizationId === index.personalOrganizationId;
-    // Without a key for its current URL, a personal gateway can't send from
-    // this computer. "Use only my AI gateway" still blocks other models
-    // through the requirement; the picker offers adding the key instead.
-    if (
-      personal &&
-      personalKeyEndpoint !== endpointKey(organizationId, gateway.baseUrl)
-    )
-      return;
-    gateways.push({
-      organizationId,
-      personal,
-      organizationName: gateway.organizationName,
-      baseUrl: gateway.baseUrl,
-      ...(gateway.gatewayKind ? { gatewayKind: gateway.gatewayKind } : {}),
-      models: gateway.models,
-      promptCachePassthrough: gateway.promptCachePassthrough,
+    gateway.gateways.forEach((route, position) => {
+      if (!route.baseUrl) return;
+      // Without a key for its current URL, a personal gateway can't send
+      // from this computer. "Use only my AI gateways" still blocks other
+      // models through the requirement; the picker offers adding the key.
+      if (
+        personal &&
+        !personalKeyEndpoints.has(
+          endpointKey(organizationId, route.gatewayId, route.baseUrl),
+        )
+      )
+        return;
+      gateways.push({
+        organizationId,
+        personal,
+        organizationName: gatewayLabel(gateway, route, position === 0),
+        ...(route.gatewayId ? { gatewayId: route.gatewayId } : {}),
+        isDefault: position === 0,
+        baseUrl: route.baseUrl,
+        ...(route.gatewayKind ? { gatewayKind: route.gatewayKind } : {}),
+        models: route.models,
+        promptCachePassthrough: gateway.promptCachePassthrough,
+      });
     });
   });
   return gateways;
@@ -365,6 +394,7 @@ type ModelGatewayAccountInput = Pick<
   | 'organizations'
   | 'personalOrganizationId'
   | 'personalModelGateway'
+  | 'personalModelGateways'
   | 'personalModelGatewayEnforcementUnavailable'
 >;
 
@@ -387,6 +417,8 @@ function accountModelGatewayBaseUrls(
   }
   const personal = account.personalModelGateway?.baseUrl;
   if (personal !== undefined) baseUrls.push(personal);
+  for (const gateway of account.personalModelGateways ?? [])
+    baseUrls.push(gateway.baseUrl);
   return baseUrls;
 }
 
@@ -414,9 +446,7 @@ export function setCurrentModelGatewayAccount(
   ].filter((id): id is string => id !== undefined);
   const executionPolicy = (
     gateway: OrganizationModelGateway | undefined,
-  ):
-    | Omit<OrganizationModelGateway, 'organizationName' | 'displayName'>
-    | undefined =>
+  ): Record<string, unknown> | undefined =>
     gateway
       ? {
           baseUrl: gateway.baseUrl,
@@ -426,6 +456,13 @@ export function setCurrentModelGatewayAccount(
           promptCachePassthrough: gateway.promptCachePassthrough,
           models: gateway.models,
           unavailable: gateway.unavailable,
+          // Every gateway's URL, kind and models route sessions too.
+          gateways: gateway.gateways.map((route) => ({
+            gatewayId: route.gatewayId,
+            baseUrl: route.baseUrl,
+            gatewayKind: route.gatewayKind,
+            models: route.models,
+          })),
         }
       : undefined;
   const changedOrganizationIds = Array.from(allOrganizationIds).filter(
@@ -462,23 +499,32 @@ export function setCurrentModelGatewayAccount(
 export async function refreshPersonalGatewayKey(): Promise<boolean> {
   const refresh = ++personalKeyRefresh;
   const organizationId = currentIndex.personalOrganizationId;
-  const baseUrl = organizationId
-    ? currentIndex.byOrganization.get(organizationId)?.baseUrl
-    : undefined;
-  let next: string | undefined;
-  try {
-    if (
-      organizationId &&
-      baseUrl &&
-      (await hasUsableModelGatewayCredential(organizationId, baseUrl))
-    )
-      next = endpointKey(organizationId, baseUrl);
-  } catch {
-    // Unreadable secure storage holds no usable key.
+  const routes = organizationId
+    ? (currentIndex.byOrganization.get(organizationId)?.gateways ?? [])
+    : [];
+  const next = new Set<string>();
+  for (const route of routes) {
+    if (!organizationId || !route.baseUrl) continue;
+    try {
+      if (
+        await hasUsableModelGatewayCredential(
+          organizationId,
+          route.baseUrl,
+          route.gatewayId,
+        )
+      )
+        next.add(endpointKey(organizationId, route.gatewayId, route.baseUrl));
+    } catch {
+      // Unreadable secure storage holds no usable key.
+    }
   }
-  if (refresh !== personalKeyRefresh || next === personalKeyEndpoint)
+  if (
+    refresh !== personalKeyRefresh ||
+    (next.size === personalKeyEndpoints.size &&
+      Array.from(next).every((key) => personalKeyEndpoints.has(key)))
+  )
     return false;
-  personalKeyEndpoint = next;
+  personalKeyEndpoints = next;
   updateOrgGatewayModelCatalog(catalogGateways(currentIndex));
   return true;
 }
@@ -530,19 +576,24 @@ export function getCurrentModelGatewayIndex(): ModelGatewayIndex {
 
 /**
  * The kind of the gateway this account routes for an organization at this
- * URL, for a key check that names only the endpoint. Undefined when the
- * gateway isn't routed here or now sits at another URL.
+ * URL, for a key check. `gatewayId` names the gateway, since two can share a
+ * URL; omitted means the default. Undefined when the gateway isn't routed
+ * here or now sits at another URL.
  */
 export function currentModelGatewayKind(
   organizationId: string,
   baseUrl: string,
+  gatewayId?: string,
 ): AiGatewayKind | undefined {
   const id = normalizeUuid(organizationId);
-  const gateway = id ? currentIndex.byOrganization.get(id) : undefined;
-  if (!gateway?.baseUrl) return undefined;
-  return normalizeModelGatewayBaseUrl(gateway.baseUrl) ===
+  const route = findOwnerGateway(
+    id ? currentIndex.byOrganization.get(id) : undefined,
+    gatewayId,
+  );
+  if (!route?.baseUrl) return undefined;
+  return normalizeModelGatewayBaseUrl(route.baseUrl) ===
     normalizeModelGatewayBaseUrl(baseUrl)
-    ? gateway.gatewayKind
+    ? route.gatewayKind
     : undefined;
 }
 
@@ -684,14 +735,4 @@ export async function resolveHelperModelForEnforcedGateway(
       (candidate) => getExecutionHarnessForModel(candidate) === harness,
     ) ?? orgModels[0]
   );
-}
-
-export function resetModelGatewayStateForTests(): void {
-  currentIndex = resolveModelGatewayIndex(null);
-  resetModelGatewayEgressOriginsForTests();
-  markerCache = null;
-  personalKeyEndpoint = undefined;
-  personalKeyRefresh = 0;
-  markerWriteQueue = Promise.resolve();
-  unknownOwnerDiagnostics.clear();
 }

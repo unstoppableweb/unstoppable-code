@@ -2,7 +2,7 @@ import { browserHandoffs } from '../browser/browser-handoffs';
 import {
   capturePresentationTurn,
   showFilesPresentationPolicy,
-} from './presentation-state';
+} from '@canopy/desktop-shared/node/lib/presentation-state';
 import { randomUUID } from 'node:crypto';
 import { isAbsolute, normalize, resolve } from 'node:path';
 import type { BrowserWindow } from 'electron';
@@ -24,7 +24,7 @@ import type { AppAdvisorRendererToolSurfaces } from '../ipc/app-advisor';
 import {
   getSessionInterfaceToolRegistry,
   interfaceToolAudienceOf,
-} from '../agents/interface-tool-binding';
+} from '@canopy/desktop-shared/node/agent/interface-tool-binding';
 import {
   canopyJsonValueSchemaWithin,
   INTERFACE_TOOL_INPUT_MAX_BYTES,

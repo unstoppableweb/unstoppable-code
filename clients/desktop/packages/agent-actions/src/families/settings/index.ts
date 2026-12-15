@@ -277,7 +277,7 @@ const settingsOpenDispatchJsonSchema: AgentActionFamilyJsonSchema = {
     destination: {
       type: 'object',
       description:
-        'Settings destination for settings.open. Account pages: account, profile, digests, notifications, integrations, plugins, mcp, security, model-providers, ai-gateway, billing, labs, appearance. Organization pages: feed (the Timeline), statistics, digests, members, groups, projects, memory, transcripts (owners only, where available), settings (subtab ai-gateway for the AI gateway).',
+        'Settings destination for settings.open. Account pages: account, profile, digests, notifications, integrations (Connections: messaging apps and webhooks), git (GitHub), plugins, mcp, security, model-providers, ai-gateway, billing, labs, appearance. Organization pages: feed (the Timeline), statistics, digests, members, groups, projects, memory, transcripts (owners only, where available), settings (subtab ai-gateway for the AI gateway).',
       properties: {
         scope: {
           type: 'string',

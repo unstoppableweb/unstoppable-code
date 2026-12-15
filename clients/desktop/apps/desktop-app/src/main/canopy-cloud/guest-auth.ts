@@ -28,8 +28,6 @@ import {
 } from '../lib/canopy-cloud-account-store';
 import { isRecord } from '../lib/type-guards';
 import { getInstallId } from '../lib/install-identity';
-import { getSharedContainerReconciliationService } from '../shared-containers/reconciliation-service';
-import { organizationSnapshotTransition } from '../shared-containers/organization-snapshot-transition';
 
 /**
  * Parsed guest-mint response. Mirrors the desktop OAuth token response shape
@@ -279,40 +277,33 @@ async function performGuestMint(): Promise<GuestMintResult> {
   const response = parseGuestMintResponse(payload);
 
   const now = new Date().toISOString();
-  const saved = await saveCanopyCloudAccount(
-    {
-      apiKey: response.token,
-      authMode: 'guest',
-      credentialSource: 'guest',
-      serverApiKeyId: response.userApiKey.id,
-      capabilities: [...response.capabilities],
-      ...(response.memorySearchOrganizationExternalId
-        ? {
-            memorySearchOrganizationExternalId:
-              response.memorySearchOrganizationExternalId,
-          }
-        : {}),
-      memorySearchOrganizationExternalIds: [
-        ...response.memorySearchOrganizationExternalIds,
-      ],
-      account: response.account,
-      organizations: response.organizations,
-      teams: response.teams,
-      enforcedSettings: response.enforcedSettings,
-      telemetryEnforcementUnavailable:
-        response.telemetryEnforcementUnavailable === true,
-      modelGatewayEnforcementUnavailable:
-        response.modelGatewayEnforcementUnavailable,
-      orgBillingStates: response.orgBillingStates,
-      createdAt: now,
-      updatedAt: now,
-    },
-    (persist) =>
-      getSharedContainerReconciliationService().withReplicaPurgeFence(persist),
-    organizationSnapshotTransition(
-      response.organizations.map((organization) => organization.id),
-    ),
-  );
+  const saved = await saveCanopyCloudAccount({
+    apiKey: response.token,
+    authMode: 'guest',
+    credentialSource: 'guest',
+    serverApiKeyId: response.userApiKey.id,
+    capabilities: [...response.capabilities],
+    ...(response.memorySearchOrganizationExternalId
+      ? {
+          memorySearchOrganizationExternalId:
+            response.memorySearchOrganizationExternalId,
+        }
+      : {}),
+    memorySearchOrganizationExternalIds: [
+      ...response.memorySearchOrganizationExternalIds,
+    ],
+    account: response.account,
+    organizations: response.organizations,
+    teams: response.teams,
+    enforcedSettings: response.enforcedSettings,
+    telemetryEnforcementUnavailable:
+      response.telemetryEnforcementUnavailable === true,
+    modelGatewayEnforcementUnavailable:
+      response.modelGatewayEnforcementUnavailable,
+    orgBillingStates: response.orgBillingStates,
+    createdAt: now,
+    updatedAt: now,
+  });
 
   return resultFromSavedAccount(saved);
 }

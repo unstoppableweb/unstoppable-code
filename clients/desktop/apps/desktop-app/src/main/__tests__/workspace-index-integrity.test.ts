@@ -68,13 +68,16 @@ jest.mock('../observability', () => ({
 jest.mock('../services/desktop-structure-signal', () => ({
   scheduleDesktopStructureChanged: jest.fn(),
 }));
-jest.mock('../agents/session-manager', () => {
+import type * as AgentSessionModule from '@canopy/core-runtime/node/agent/session';
+jest.mock('@canopy/core-runtime/node/agent/session', () => {
   const subscribe = (): (() => void) => (): void => undefined;
   return {
+    ...jest.requireActual<typeof AgentSessionModule>(
+      '@canopy/core-runtime/node/agent/session',
+    ),
     getActiveChatIds: (): string[] => [],
     subscribeChatSessionActivity: subscribe,
     subscribeLiveBackgroundTasks: subscribe,
-    subscribeGlobalPluginDefaultsRevision: subscribe,
     subscribeSteeringEligibility: subscribe,
   };
 });
@@ -105,19 +108,59 @@ jest.mock('../pipelines/execution-runtime', () => ({}));
 jest.mock('../ledger/lifecycle', () => ({}));
 
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { CanopyClientError } from '@canopy/core-client';
+import {
+  CanopyOperationError,
+  type PlatformOperatingSystem,
+} from '@canopy/core-runtime';
+import { DAEMON_LEASE_REQUIRED_MESSAGE } from '@canopy/core-runtime/runtime/errors';
+import type { BackgroundServiceUnreachableReason } from '@canopy/desktop-shared/lib/background-service-status';
+import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import { remoteBridgeCaller } from '../canopy-runtime/desktop-ipc-caller';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import {
+  projectedWorkspaceMetadataCommands,
+  runWorkspaceMetadataProjection,
+  takeWorkspaceMetadataProjection,
+  WorkspaceMetadataProjectionAnswered,
+} from '../canopy-runtime/workspace-metadata-dispatch';
+import { saveDefaultPluginsAndVisibility } from '../lib/workspace-default-plugins-save';
+import {
+  createDaemonWorkspaceMetadataRoute,
+  forwardedIdempotencyKey,
+  mayHaveBeenSaved,
+  registerDaemonWorkspaceMetadataRoute,
+  routeWorkspaceRepositoryAdd,
+  routeWorkspaceRepositoryRemove,
+  sendWorkspaceReorder,
+  sendWorkspaceUpdate,
+} from '../lib/daemon-workspace-metadata-route';
+import { onScriptActionsRepositoryAdd } from '../services/script-actions-lifecycle';
 import os from 'node:os';
 import path from 'node:path';
+import { ipcMain } from 'electron';
 import {
   DEFAULT_COWORK_WORKSPACE_ID,
+  IPC_CHANNELS,
+  SHARED_CONTAINER_VIEWER_PROJECT_ID,
   type CoworkSidebarItem,
   type SidebarItem,
 } from '@canopy/desktop-shared/types';
+import {
+  serializeChatProjectOperation,
+  serializeWorkspaceMutation,
+} from '../lib/chat-project-operation-queue';
+import { registerChatProjectHandlers } from '../ipc/chat-projects';
+import { mainAdvisorChatReadHost } from '../app-advisor/advisor-chat-read-host';
+import { sidebarItemGroupsService } from '../services/sidebar-item-groups-service';
+import { getSidebarItemGroupsFilePath } from '../lib/paths';
 import { listCoworkWorkspacesAsChatProjects } from '../lib/cowork-workspace-crud';
 import {
+  assertCoworkChatRootPresent,
   checkCoworkExternalFolder,
   withWorkspaceDirectoryWrite,
 } from '../lib/cowork-folder-guard';
-import { sendStandaloneChatMessage } from '../services/standalone-chat-service';
+import { STANDALONE_CHAT_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import {
   getArchivedContainerManifestPath,
   getWorktreeDiscoveryFilePath,
@@ -144,7 +187,6 @@ import {
   setWorkspaceActivitySectionOrder,
   writeAllSidebarItems,
 } from '../lib/sidebar-items';
-import { reorderWorkspaces } from '../lib/workspace-metadata';
 import {
   existsSync,
   mkdirSync,
@@ -649,13 +691,12 @@ describe('workspace index integrity (real fs)', () => {
     await expect(checkCoworkExternalFolder(workspaceId)).rejects.toMatchObject(
       refusal,
     );
-    const send = { chatId, userMessageId: 'message-1', message: 'hello' };
     await expect(
-      sendStandaloneChatMessage({ ...send, projectLocalId: workspaceId }),
+      assertCoworkChatRootPresent(workspaceId, 'entry-1'),
     ).rejects.toMatchObject(refusal);
-    await expect(sendStandaloneChatMessage(send)).rejects.toMatchObject(
-      refusal,
-    );
+    await expect(
+      assertCoworkChatRootPresent(STANDALONE_CHAT_PROJECT_ID, workspaceId),
+    ).rejects.toMatchObject(refusal);
     expect(existsSync(home)).toBe(false);
     mkdirSync(home);
     const write = jest.fn();
@@ -752,27 +793,8 @@ describe('workspace index integrity (real fs)', () => {
       ).toMatchObject({ futureField: 'kept', pinned: true });
     });
 
-    it('keeps an unreadable entry when reordering visible projects', async () => {
-      expect(
-        await reorderWorkspaces({
-          visibleWorkspaceIds: ['alpha', 'beta', 'gamma'],
-          activeWorkspaceId: 'gamma',
-          overWorkspaceId: 'alpha',
-        }),
-      ).toEqual({ workspaceIds: ['gamma', 'alpha', 'beta'] });
-
-      expect(await readIndexIds()).toEqual([
-        'gamma',
-        'alpha',
-        'beta',
-        'future',
-      ]);
-      expect(
-        (await readIndexDocument()).workspaces.find(
-          (entry) => entry.id === 'alpha',
-        ),
-      ).toMatchObject({ futureField: 'kept' });
-    });
+    // Reordering is decided only by the daemon since CAN-9912 C1: its
+    // unreadable-entry case is daemon-w5.test.ts "whole-order reorder".
   });
 });
 
@@ -1494,5 +1516,1455 @@ describe('workspace cleanup persistence integrity', () => {
       'user data',
     );
     expect(await revision()).toBe(1);
+  });
+});
+
+describe('sidebar snapshot persistence integrity (CAN-9870)', () => {
+  const originalDataDir = process.env.CANOPY_DATA_DIR;
+  let dataDir = '';
+
+  function deferred<T = void>(): {
+    promise: Promise<T>;
+    resolve: (value: T) => void;
+    reject: (error: unknown) => void;
+  } {
+    let resolve!: (value: T) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function raceTimeout<T>(
+    promise: Promise<T>,
+    ms: number,
+  ): Promise<T | 'timed_out'> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<'timed_out'>((resolve) => {
+      timer = setTimeout(() => resolve('timed_out'), ms);
+    });
+    return Promise.race([promise, timeout]).finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+    });
+  }
+
+  beforeEach(async () => {
+    dataDir = await mkdtemp(path.join(os.tmpdir(), 'canopy-op-queue-'));
+    process.env.CANOPY_DATA_DIR = dataDir;
+    __resetSidebarItemsStateForTests();
+    await writeAllSidebarItems([
+      coworkItem(DEFAULT_COWORK_WORKSPACE_ID, 0),
+      coworkItem('alpha', 1),
+    ]);
+  });
+
+  afterEach(async () => {
+    await settleDetachedWork();
+    if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = originalDataDir;
+    __resetSidebarItemsStateForTests();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  it('lists projects and group membership during a blocked write without rewriting the sidecar', async () => {
+    const workEntriesPath = getWorkspaceWorkEntriesFilePath('alpha');
+    await writeFile(
+      workEntriesPath,
+      JSON.stringify({
+        version: 1,
+        entries: [{ id: 'entry-1', createdAt: '2026-01-01T00:00:00.000Z' }],
+      }),
+      'utf8',
+    );
+    const groupsPath = getSidebarItemGroupsFilePath('alpha');
+    const staleSidecar = JSON.stringify(
+      {
+        version: 1,
+        groups: [
+          {
+            id: 'grp-00000000-0000-4000-8000-000000000001',
+            name: 'Focus',
+            color: 'blue',
+            collapsed: false,
+            memberIds: ['entry-1', 'deleted-entry'],
+          },
+        ],
+      },
+      null,
+      2,
+    );
+    await writeFile(groupsPath, staleSidecar, 'utf8');
+
+    const registeredHandlers = new Map<
+      string,
+      Parameters<typeof ipcMain.handle>[1]
+    >();
+    const handleSpy = jest
+      .spyOn(ipcMain, 'handle')
+      .mockImplementation((channel, listener) => {
+        registeredHandlers.set(channel, listener);
+      });
+    registerChatProjectHandlers({
+      dispatcher: {
+        instruction: () => Promise.reject(new Error('unexpected instruction')),
+        query: () => Promise.reject(new Error('unexpected query')),
+      },
+      resolveCaller: () => {
+        throw new Error('unexpected resolveCaller');
+      },
+    });
+    const chatProjectListHandler = registeredHandlers.get(
+      IPC_CHANNELS.chatProjectList,
+    );
+    expect(chatProjectListHandler).toBeDefined();
+    const advisorReadHost = mainAdvisorChatReadHost({
+      chatId: 'advisor-test',
+      readUiState: () => Promise.resolve(null),
+    });
+
+    const writeEntered = deferred();
+    const releaseWrite = deferred();
+    const blockedWrite = serializeChatProjectOperation(async () => {
+      writeEntered.resolve(undefined);
+      await releaseWrite.promise;
+    });
+    await writeEntered.promise;
+
+    try {
+      const invokeListIds = async (): Promise<string[]> => {
+        if (!chatProjectListHandler) {
+          throw new Error('chat-project:list handler was not registered');
+        }
+        const raw: unknown = await Reflect.apply(
+          chatProjectListHandler,
+          undefined,
+          [{ sender: { id: 1 } }],
+        );
+        if (
+          typeof raw !== 'object' ||
+          raw === null ||
+          !('projects' in raw) ||
+          !Array.isArray(raw.projects)
+        ) {
+          throw new Error('Unexpected chat-project:list response');
+        }
+        return raw.projects.map((project: unknown) => {
+          if (
+            typeof project !== 'object' ||
+            project === null ||
+            !('id' in project) ||
+            typeof project.id !== 'string'
+          ) {
+            throw new Error('Unexpected chat project entry');
+          }
+          return project.id;
+        });
+      };
+      const listedIds = await raceTimeout(invokeListIds(), 2000);
+      expect(listedIds).toEqual([DEFAULT_COWORK_WORKSPACE_ID, 'alpha']);
+
+      const advisorProjects = await raceTimeout(
+        advisorReadHost.listChatProjects(),
+        2000,
+      );
+      expect(advisorProjects).not.toBe('timed_out');
+      if (advisorProjects !== 'timed_out') {
+        expect(advisorProjects.map((project) => project.id)).toEqual([
+          DEFAULT_COWORK_WORKSPACE_ID,
+          'alpha',
+        ]);
+      }
+
+      const groups = await raceTimeout(
+        sidebarItemGroupsService.list({ workspaceLocalId: 'alpha' }),
+        2000,
+      );
+      expect(groups).not.toBe('timed_out');
+      if (groups !== 'timed_out') {
+        expect(groups).toHaveLength(1);
+        expect(groups[0]?.memberIds).toEqual(['entry-1']);
+      }
+
+      const described = await raceTimeout(
+        sidebarItemGroupsService.describe({ workspaceLocalId: 'alpha' }),
+        2000,
+      );
+      expect(described).not.toBe('timed_out');
+      if (described !== 'timed_out') {
+        expect(described).toHaveLength(1);
+        expect(described[0]?.memberIds).toEqual(['entry-1']);
+      }
+
+      const listedItems = await raceTimeout(
+        sidebarItemGroupsService.listItems({
+          scope: { workspaceLocalId: 'alpha' },
+          groupId: 'grp-00000000-0000-4000-8000-000000000001',
+        }),
+        2000,
+      );
+      expect(listedItems).not.toBe('timed_out');
+      if (listedItems !== 'timed_out') {
+        expect(listedItems.items.map((item) => item.id)).toEqual(['entry-1']);
+      }
+
+      // Pure reads normalize in memory without reconciling or rewriting disk.
+      expect(await readFile(groupsPath, 'utf8')).toBe(staleSidecar);
+    } finally {
+      handleSpy.mockRestore();
+      releaseWrite.resolve(undefined);
+      await blockedWrite;
+    }
+  });
+});
+
+// CAN-9912 C1: `core.workspace.update` and `core.workspace.reorder` are
+// decided only by the daemon. A window's or Remote Control bridge's save
+// (Ruling 19:32 R1), the projects save's whole order (schema revision 2) and
+// a wire caller's keyed call are sent on main's session; nothing runs in
+// process, so an unreachable daemon, one that doesn't offer the operation or
+// revision, or a lost answer leaves the index as it was.
+describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
+  let dataDir: string;
+  let originalDataDir: string | undefined;
+  let unregister: (() => void) | undefined;
+  const window: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:1',
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop',
+    grants: [],
+  };
+  const bridge = remoteBridgeCaller(
+    { controllerDeviceId: 'phone', bridgeId: 7 },
+    [],
+  );
+  const workspace = {
+    workspaceId: 'alpha',
+    name: 'Renamed',
+    kind: 'cowork',
+    repositorySources: [],
+    settings: {},
+  };
+
+  interface Sent {
+    readonly operation: string;
+    readonly params: unknown;
+    readonly idempotencyKey: string;
+  }
+
+  function daemon(
+    options: {
+      readonly offered?: readonly string[];
+      readonly reorderRevision?: number;
+      readonly answer?: (operation: string) => unknown;
+      readonly unreachable?: boolean;
+    } = {},
+  ): Sent[] {
+    const sent: Sent[] = [];
+    unregister?.();
+    unregister = registerDaemonWorkspaceMetadataRoute(
+      createDaemonWorkspaceMetadataRoute({
+        platform: 'linux',
+        session: () =>
+          options.unreachable
+            ? Promise.reject(new Error('ECONNREFUSED'))
+            : Promise.resolve({
+                signal: new AbortController().signal,
+                manifest: {
+                  has: (_kind: string, operation: string) =>
+                    (
+                      options.offered ?? [
+                        'core.workspace.update',
+                        'core.workspace.reorder',
+                      ]
+                    ).includes(operation),
+                  schemaRevisions: new Map([
+                    ['core.workspace.reorder', options.reorderRevision ?? 2],
+                  ]),
+                },
+                instruction: ((
+                  operation: string,
+                  params: unknown,
+                  call: { metadata: { idempotencyKey: string } },
+                ): Promise<unknown> => {
+                  sent.push({
+                    operation,
+                    params,
+                    idempotencyKey: call.metadata.idempotencyKey,
+                  });
+                  try {
+                    return Promise.resolve(
+                      options.answer
+                        ? options.answer(operation)
+                        : operation === 'core.workspace.update'
+                          ? workspace
+                          : { acknowledged: true },
+                    );
+                  } catch (error) {
+                    return Promise.reject(
+                      error instanceof Error ? error : new Error(String(error)),
+                    );
+                  }
+                }) as never,
+              } as never),
+        unreachableReason: (error) =>
+          error instanceof Error && error.message === 'ECONNREFUSED'
+            ? 'connect_timeout'
+            : null,
+      }),
+    );
+    return sent;
+  }
+
+  /** The IPC projection; its dispatcher must never be reached. */
+  function commands(
+    caller: CanopyCallerDescriptor,
+  ): ReturnType<typeof projectedWorkspaceMetadataCommands> {
+    return projectedWorkspaceMetadataCommands({
+      dispatcher: {
+        instruction: () => {
+          throw new Error('Decided in process.');
+        },
+      } as never,
+      caller,
+    });
+  }
+
+  function payload(error: unknown): unknown {
+    return error instanceof CanopyOperationError ? error.payload : error;
+  }
+
+  beforeEach(async () => {
+    __resetSidebarItemsStateForTests();
+    originalDataDir = process.env.CANOPY_DATA_DIR;
+    dataDir = await mkdtemp(path.join(os.tmpdir(), 'canopy-c1-'));
+    process.env.CANOPY_DATA_DIR = dataDir;
+    await writeAllSidebarItems(
+      ['alpha', 'beta', 'gamma'].map((id, order) => coworkItem(id, order)),
+    );
+  });
+
+  afterEach(async () => {
+    unregister?.();
+    unregister = undefined;
+    if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = originalDataDir;
+    __resetSidebarItemsStateForTests();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  it('sends a window or bridge save, a move and the whole order, and writes nothing in process', async () => {
+    const sent = daemon();
+    const index = await readFile(getWorkspaceIndexFilePath());
+    for (const caller of [window, bridge]) {
+      await commands(caller).saveMetadata({
+        workspaceId: 'alpha',
+        patch: { name: 'Renamed', alwaysShow: true },
+        source: 'desktop_canopy_client',
+      });
+      await commands(caller).saveOrder({
+        visibleWorkspaceIds: ['alpha', 'beta', 'gamma'],
+        activeWorkspaceId: 'gamma',
+        overWorkspaceId: 'alpha',
+      });
+      await commands(caller).saveWorkspaceOrder(['gamma', 'alpha', 'beta']);
+    }
+    expect(sent.map(({ operation, params }) => [operation, params])).toEqual(
+      [0, 1].flatMap(() => [
+        [
+          'core.workspace.update',
+          expect.objectContaining({
+            workspaceId: 'alpha',
+            patch: { name: 'Renamed', alwaysShow: true },
+          }),
+        ],
+        [
+          'core.workspace.reorder',
+          {
+            visibleWorkspaceIds: ['alpha', 'beta', 'gamma'],
+            activeWorkspaceId: 'gamma',
+            overWorkspaceId: 'alpha',
+          },
+        ],
+        [
+          'core.workspace.reorder',
+          { workspaceOrder: ['gamma', 'alpha', 'beta'] },
+        ],
+      ]),
+    );
+    // A fresh key per save.
+    expect(new Set(sent.map(({ idempotencyKey }) => idempotencyKey)).size).toBe(
+      sent.length,
+    );
+    // An empty whole order has no slot to fill: nothing is sent.
+    await commands(window).saveWorkspaceOrder([]);
+    expect(sent).toHaveLength(6);
+    expect(await readFile(getWorkspaceIndexFilePath())).toEqual(index);
+  });
+
+  it('leaves a legacy id out of a move or order so it never blocks the others', async () => {
+    const sent = daemon();
+    await commands(window).saveOrder({
+      visibleWorkspaceIds: ['alpha', 'Legacy_Project', 'beta'],
+      activeWorkspaceId: 'beta',
+      overWorkspaceId: 'alpha',
+    });
+    await commands(bridge).saveWorkspaceOrder(['beta', 'Legacy_Project']);
+    // Only legacy ids named: nothing to move, nothing sent.
+    await commands(window).saveWorkspaceOrder(['Legacy_Project']);
+    expect(sent.map(({ params }) => params)).toEqual([
+      {
+        visibleWorkspaceIds: ['alpha', 'beta'],
+        activeWorkspaceId: 'beta',
+        overWorkspaceId: 'alpha',
+      },
+      { workspaceOrder: ['beta'] },
+    ]);
+  });
+
+  it('refuses with nothing sent and nothing written in process', async () => {
+    const index = await readFile(getWorkspaceIndexFilePath());
+    const move = {
+      visibleWorkspaceIds: ['alpha', 'beta'],
+      activeWorkspaceId: 'beta',
+      overWorkspaceId: 'alpha',
+    };
+
+    daemon({ unreachable: true });
+    const unreachable = await commands(window)
+      .saveOrder(move)
+      .catch((error: unknown) => error);
+    expect(payload(unreachable)).toMatchObject({
+      kind: 'unavailable',
+      retry: { kind: 'same_idempotency_key' },
+    });
+
+    let sent = daemon({ offered: [] });
+    await expect(
+      commands(window).saveMetadata({
+        workspaceId: 'alpha',
+        patch: { pinned: true },
+        source: 'desktop_canopy_client',
+      }),
+    ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+    expect(sent).toEqual([]);
+
+    // A daemon that predates revision 2 is never sent the whole order.
+    sent = daemon({ reorderRevision: 1 });
+    await expect(
+      commands(window).saveWorkspaceOrder(['beta', 'alpha']),
+    ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+    expect(sent).toEqual([]);
+
+    // Main's own admission still runs first: a caller that is neither a
+    // window nor a bridge, and a read-only scope, are refused before a send.
+    sent = daemon();
+    await expect(
+      commands({
+        ...window,
+        principalId: 'remote-device:phone',
+        clientInstanceId: 'remote-core:1',
+      }).saveOrder(move),
+    ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+    await expect(
+      commands(bridge).saveMetadata({
+        workspaceId: SHARED_CONTAINER_VIEWER_PROJECT_ID,
+        patch: { pinned: true },
+        source: 'desktop_canopy_client',
+      }),
+    ).rejects.toMatchObject({
+      payload: { details: { reason: 'read-only-scope' } },
+    });
+    expect(sent).toEqual([]);
+    expect(await readFile(getWorkspaceIndexFilePath())).toEqual(index);
+  });
+
+  // project:save-default-plugins and workspace:save-default-plugins pass the
+  // window's saveMetadata to saveDefaultPluginsAndVisibility: the plugins
+  // change (core.workspace.plugins.update) lands first, then Always show is
+  // core.workspace.update, decided only by the daemon.
+  it('project:save-default-plugins and workspace:save-default-plugins send Always show to the daemon after the plugins change', async () => {
+    const sent = daemon();
+    const order: string[] = [];
+    await saveDefaultPluginsAndVisibility(
+      {
+        projectId: 'alpha',
+        defaultPluginSelections: {
+          collectionIds: [],
+          skillRefs: [],
+          pluginRefs: [],
+        },
+        alwaysShow: false,
+      },
+      'project_settings',
+      () => {
+        order.push('core.workspace.plugins.update');
+        return Promise.resolve({} as never);
+      },
+      async (update) => {
+        await commands(window).saveMetadata(update);
+        order.push(sent.at(-1)?.operation ?? 'none');
+      },
+    );
+    expect(order).toEqual([
+      'core.workspace.plugins.update',
+      'core.workspace.update',
+    ]);
+    expect(sent.map(({ params }) => params)).toEqual([
+      expect.objectContaining({
+        workspaceId: 'alpha',
+        patch: { alwaysShow: false },
+      }),
+    ]);
+  });
+
+  it('queues a routed save behind a workspace mutation in flight, as the in-process command did', async () => {
+    const sent = daemon();
+    let release = (): void => undefined;
+    const held = serializeWorkspaceMutation(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const save = commands(bridge).saveMetadata({
+      workspaceId: 'alpha',
+      patch: { pinned: true },
+      source: 'desktop_canopy_client',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(sent).toEqual([]);
+    release();
+    await held;
+    await save;
+    expect(sent.map(({ operation }) => operation)).toEqual([
+      'core.workspace.update',
+    ]);
+  });
+
+  it('sends nothing for a metadata save with no field, as the in-process command answered it', async () => {
+    const sent = daemon();
+    await commands(bridge).saveMetadata({
+      workspaceId: 'alpha',
+      patch: {},
+      source: 'desktop_canopy_client',
+    });
+    expect(sent).toEqual([]);
+    // A name the wire can't carry is refused, untyped, with nothing sent.
+    await expect(
+      commands(window).saveMetadata({
+        workspaceId: 'alpha',
+        patch: { name: 'n'.repeat(257) },
+        source: 'desktop_canopy_client',
+      }),
+    ).rejects.toThrow('Project names can be at most 256 characters.');
+    expect(sent).toEqual([]);
+  });
+
+  it("keeps the daemon's requestInProgress answer for a forwarded keyed retry", async () => {
+    daemon({
+      answer: () => {
+        throw new CanopyOperationError({
+          kind: 'conflict',
+          code: 'core.workspace.requestInProgress',
+          message: 'This change is still being saved.',
+          retry: { kind: 'same_idempotency_key' },
+        });
+      },
+    });
+    const forwarded = forwardedIdempotencyKey(
+      { principalId: 'local-desktop-renderer:main' },
+      'relay-key',
+    );
+    const busy = await sendWorkspaceReorder({
+      workspaceOrder: ['beta', 'alpha'],
+      idempotencyKey: forwarded,
+    }).catch((error: unknown) => error);
+    expect(payload(busy)).toMatchObject({
+      code: 'core.workspace.requestInProgress',
+      retry: { kind: 'same_idempotency_key' },
+    });
+    // The outcome is unknown, so main still refreshes as after a lost answer.
+    expect(mayHaveBeenSaved(busy)).toBe(true);
+  });
+
+  it('refuses a lost answer as "may have been saved", keyed by the caller', async () => {
+    daemon({
+      answer: () => {
+        throw new Error('socket closed');
+      },
+    });
+    const lost = await commands(window)
+      .saveOrder({
+        visibleWorkspaceIds: ['alpha', 'beta'],
+        activeWorkspaceId: 'beta',
+        overWorkspaceId: 'alpha',
+      })
+      .catch((error: unknown) => error);
+    expect(mayHaveBeenSaved(lost)).toBe(true);
+    expect(payload(lost)).toMatchObject({
+      kind: 'unavailable',
+      retry: { kind: 'after_refresh', resource: 'workspaces' },
+    });
+
+    // A wire caller's own key, scoped to its principal, is resent as is, so
+    // its same-key retry replays the daemon's decision.
+    const forwarded = forwardedIdempotencyKey(
+      { principalId: 'local-desktop-renderer:main' },
+      'relay-key',
+    );
+    expect(forwarded).not.toBe(
+      forwardedIdempotencyKey({ principalId: 'agent:1' }, 'relay-key'),
+    );
+    const keyed = await sendWorkspaceReorder({
+      workspaceOrder: ['beta', 'alpha'],
+      idempotencyKey: forwarded,
+    }).catch((error: unknown) => error);
+    expect(payload(keyed)).toMatchObject({
+      kind: 'unavailable',
+      details: { idempotencyKey: forwarded },
+      retry: { kind: 'same_idempotency_key' },
+    });
+    const sent = daemon();
+    await sendWorkspaceUpdate({
+      workspaceId: 'alpha',
+      patch: { name: 'Renamed' },
+      idempotencyKey: forwarded,
+    });
+    expect(sent.map(({ idempotencyKey }) => idempotencyKey)).toEqual([
+      forwarded,
+    ]);
+  });
+});
+
+// CAN-9913 PRs 7.11ab and 7.11ag: fresh repository adds and removals,
+// `workspace:save-plan-detection`
+// (`core.workspace.planDetection.update`) and `workspace:set-private-memory`
+// (`core.workspace.privateMemory.update`) fail closed for this computer's own
+// windows during daemon outages (latched, host setup failure, dial failure,
+// disconnect during acquisition, or a pre-dispatch lapsed lease), refusing
+// with `unavailable` and `retry: { kind: 'same_request' }` without running
+// local commands. Remote Control bridges, non-window callers, unselected
+// hosts and unadvertised daemons keep their path.
+describe('workspace settings and repository changes fail closed on daemon outage (CAN-9913)', () => {
+  let dataDir: string;
+  let originalDataDir: string | undefined;
+  let unregister: (() => void) | undefined;
+  const windowCaller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:1',
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop',
+    grants: [],
+  };
+  const bridgeCaller = remoteBridgeCaller(
+    { controllerDeviceId: 'phone', bridgeId: 7 },
+    [],
+  );
+  const nonWindowCaller: CanopyCallerDescriptor = {
+    principalId: 'agent:1',
+    clientInstanceId: 'agent:1',
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop',
+    grants: [],
+  };
+
+  interface Sent {
+    readonly operation: string;
+    readonly params: unknown;
+    readonly idempotencyKey: string;
+  }
+
+  function setupRoute(
+    options: {
+      readonly platform?: PlatformOperatingSystem | null;
+      readonly reachable?: () => boolean;
+      readonly isRepositoryAddPeerProven?: () => boolean;
+      readonly sessionError?: Error;
+      readonly unreachableReasons?: ReadonlyMap<
+        unknown,
+        BackgroundServiceUnreachableReason
+      >;
+      readonly offered?: readonly string[];
+      readonly answer?: (operation: string, params: unknown) => unknown;
+    } = {},
+  ): {
+    readonly sent: Sent[];
+    readonly sessionCalls: jest.Mock;
+    readonly onFallback: jest.Mock<void, [BackgroundServiceUnreachableReason]>;
+  } {
+    const sent: Sent[] = [];
+    const onFallback = jest.fn<void, [BackgroundServiceUnreachableReason]>();
+    const sessionCalls = jest.fn(() =>
+      options.sessionError !== undefined
+        ? Promise.reject(options.sessionError)
+        : Promise.resolve({
+            signal: new AbortController().signal,
+            manifest: {
+              has: (_kind: string, operation: string) =>
+                (
+                  options.offered ?? [
+                    'core.workspace.planDetection.update',
+                    'core.workspace.privateMemory.update',
+                  ]
+                ).includes(operation),
+            },
+            instruction: ((
+              operation: string,
+              params: unknown,
+              call: { metadata: { idempotencyKey: string } },
+            ): Promise<unknown> => {
+              sent.push({
+                operation,
+                params,
+                idempotencyKey: call.metadata.idempotencyKey,
+              });
+              try {
+                return Promise.resolve(
+                  options.answer
+                    ? options.answer(operation, params)
+                    : operation === 'core.workspace.privateMemory.update'
+                      ? {
+                          workspaceId: 'alpha',
+                          privateMemory:
+                            (params as { privateMemory?: boolean })
+                              .privateMemory ?? true,
+                        }
+                      : {},
+                );
+              } catch (error) {
+                return Promise.reject(
+                  error instanceof Error ? error : new Error(String(error)),
+                );
+              }
+            }) as never,
+          } as never),
+    );
+    unregister?.();
+    unregister = registerDaemonWorkspaceMetadataRoute(
+      createDaemonWorkspaceMetadataRoute({
+        platform: options.platform === undefined ? 'linux' : options.platform,
+        reachable: options.reachable,
+        isRepositoryAddPeerProven: options.isRepositoryAddPeerProven,
+        session: sessionCalls,
+        unreachableReason: (error) =>
+          options.unreachableReasons?.get(error) ?? null,
+        onFallback,
+      }),
+    );
+    return { sent, sessionCalls, onFallback };
+  }
+
+  function commands(
+    caller: CanopyCallerDescriptor,
+    allowLocal = false,
+  ): {
+    readonly api: ReturnType<typeof projectedWorkspaceMetadataCommands>;
+    readonly localInstruction: jest.Mock;
+  } {
+    const localInstruction = jest.fn(async (operation: string) => {
+      if (!allowLocal) throw new Error('Decided in process.');
+      const projection = takeWorkspaceMetadataProjection(
+        operation as
+          | 'core.workspace.planDetection.update'
+          | 'core.workspace.privateMemory.update',
+      );
+      if (projection) await runWorkspaceMetadataProjection(projection);
+      throw new WorkspaceMetadataProjectionAnswered();
+    });
+    return {
+      api: projectedWorkspaceMetadataCommands({
+        dispatcher: {
+          instruction: localInstruction,
+        } as never,
+        caller,
+      }),
+      localInstruction,
+    };
+  }
+
+  function payload(error: unknown): unknown {
+    return error instanceof CanopyOperationError ? error.payload : error;
+  }
+
+  async function snapshotRecords(): Promise<{
+    readonly index: Buffer;
+    readonly manifest: Buffer;
+  }> {
+    return {
+      index: await readFile(getWorkspaceIndexFilePath()),
+      manifest: await readFile(getWorkspaceConfigPath('alpha')),
+    };
+  }
+
+  beforeEach(async () => {
+    __resetSidebarItemsStateForTests();
+    originalDataDir = process.env.CANOPY_DATA_DIR;
+    dataDir = await mkdtemp(path.join(os.tmpdir(), 'canopy-711ab-'));
+    process.env.CANOPY_DATA_DIR = dataDir;
+    await writeAllSidebarItems([coworkItem('alpha', 0)]);
+    mkdirSync(path.dirname(getWorkspaceConfigPath('alpha')), {
+      recursive: true,
+    });
+    await writeFile(
+      getWorkspaceConfigPath('alpha'),
+      JSON.stringify({ version: 1, type: 'cowork' }),
+    );
+  });
+
+  afterEach(async () => {
+    unregister?.();
+    unregister = undefined;
+    if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = originalDataDir;
+    __resetSidebarItemsStateForTests();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const add = {
+    workspaceId: 'alpha',
+    repository: { repoPath: '/repos/mobile' },
+    source: 'workspace_settings',
+    organizationSynced: false,
+  } as const;
+  const removal = {
+    workspaceId: 'alpha',
+    repoId: 'mobile',
+    source: 'workspace_settings',
+    organizationSynced: false,
+  } as const;
+  const repositoryOps = [
+    'core.workspace.repository.add',
+    'core.workspace.repository.remove',
+  ];
+
+  describe.each(['darwin', 'linux', 'win32'] as const)(
+    'repository membership on %s',
+    (platform) => {
+      it.each([
+        'latched',
+        'host_unavailable',
+        'connect_timeout',
+        'connection_lost',
+        'lease_lapsed',
+      ] as const)(
+        'refuses fresh add and remove on %s before dispatch',
+        async (reason) => {
+          const before = await snapshotRecords();
+          const failure = new Error(reason);
+          const { sent, sessionCalls } = setupRoute({
+            platform,
+            offered: repositoryOps,
+            reachable: () => reason !== 'latched',
+            ...(reason === 'latched' || reason === 'lease_lapsed'
+              ? {}
+              : {
+                  sessionError: failure,
+                  unreachableReasons: new Map([[failure, reason]]),
+                }),
+            answer: () => {
+              throw new CanopyClientError({
+                kind: 'not_found',
+                message: DAEMON_LEASE_REQUIRED_MESSAGE,
+                retry: { kind: 'never' },
+              });
+            },
+          });
+          const { api, localInstruction } = commands(windowCaller);
+          const notified = jest.fn();
+          const unsubscribe = onScriptActionsRepositoryAdd(notified);
+          try {
+            const errors = [
+              await api.saveRepositoryAdd(add).catch((error: unknown) => error),
+              await api
+                .saveRepositoryRemoval(removal)
+                .catch((error: unknown) => error),
+            ];
+            for (const error of errors) {
+              expect(mayHaveBeenSaved(error)).toBe(false);
+              expect(payload(error)).toMatchObject({
+                kind: 'unavailable',
+                details: { reason },
+                retry: { kind: 'same_request' },
+              });
+            }
+            expect(localInstruction).not.toHaveBeenCalled();
+            expect(notified).not.toHaveBeenCalled();
+            expect(sessionCalls).toHaveBeenCalledTimes(
+              reason === 'latched' ? 0 : 2,
+            );
+            expect(sent.map(({ operation }) => operation)).toEqual(
+              reason === 'lease_lapsed' ? repositoryOps : [],
+            );
+            expect(await snapshotRecords()).toEqual(before);
+          } finally {
+            unsubscribe();
+          }
+        },
+      );
+    },
+  );
+
+  it('keeps the original add key and selection across outages after a lost reply', async () => {
+    let reachable = true;
+    const disconnected = new Error('dropped during acquisition');
+    const { sent, sessionCalls } = setupRoute({
+      offered: repositoryOps,
+      unreachableReasons: new Map([[disconnected, 'connection_lost']]),
+      reachable: () => reachable,
+      answer: () => {
+        if (sent.length === 1) throw new Error('lost reply');
+        throw new CanopyClientError({
+          kind: 'not_found',
+          message: DAEMON_LEASE_REQUIRED_MESSAGE,
+          retry: { kind: 'never' },
+        });
+      },
+    });
+    const { api, localInstruction } = commands(windowCaller);
+    async function expectUncertainAdd(): Promise<void> {
+      const error = await api
+        .saveRepositoryAdd(add)
+        .catch((failure: unknown) => failure);
+      expect(mayHaveBeenSaved(error)).toBe(true);
+      expect(payload(error)).toMatchObject({
+        kind: 'unavailable',
+        details: { idempotencyKey: sent[0]?.idempotencyKey },
+        retry: { kind: 'same_idempotency_key' },
+      });
+    }
+
+    await expectUncertainAdd(); // Lost reply.
+    reachable = false;
+    await expect(api.saveRepositoryRemoval(removal)).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        details: { reason: 'latched' },
+        retry: { kind: 'same_request' },
+      },
+    });
+    await expectUncertainAdd(); // A refused removal must not forget the add.
+    reachable = true;
+    sessionCalls.mockRejectedValueOnce(disconnected);
+    await expectUncertainAdd(); // Disconnected before sending.
+    await expectUncertainAdd(); // Lease lapsed before dispatch.
+    reachable = false;
+    await expectUncertainAdd(); // The lease refusal did not clear the key.
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toEqual(sent[0]);
+    expect(localInstruction).not.toHaveBeenCalled();
+  });
+
+  it.each(['accepted', 'lost reply', 'refused'])(
+    'orders an add retry behind another window’s pending removal (%s)',
+    async (outcome) => {
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const { sent } = setupRoute({
+        offered: repositoryOps,
+        answer: async (operation) => {
+          if (sent.length === 1) throw new Error('lost add reply');
+          if (operation === 'core.workspace.repository.remove') {
+            entered.resolve();
+            await release.promise;
+            if (outcome === 'lost reply') throw new Error('lost removal reply');
+            if (outcome === 'refused')
+              throw new CanopyClientError({
+                kind: 'not_found',
+                message: DAEMON_LEASE_REQUIRED_MESSAGE,
+                retry: { kind: 'never' },
+              });
+            return { removed: { id: 'mobile', name: 'mobile' } };
+          }
+          // Reusing a committed key replays the original receipt.
+          const replay =
+            sent.at(-1)?.idempotencyKey === sent[0]?.idempotencyKey;
+          return {
+            repository: { id: replay ? 'mobile' : 'mobile-2', name: 'mobile' },
+          };
+        },
+      });
+      const { api, localInstruction } = commands(windowCaller);
+      const other = commands({
+        ...windowCaller,
+        clientInstanceId: 'electron-web-contents:2',
+      });
+      const notified = jest.fn();
+      const unsubscribe = onScriptActionsRepositoryAdd(notified);
+      try {
+        await expect(api.saveRepositoryAdd(add)).rejects.toMatchObject({
+          payload: { retry: { kind: 'same_idempotency_key' } },
+        });
+        const removing = other.api
+          .saveRepositoryRemoval(removal)
+          .catch((error: unknown) => payload(error));
+        await entered.promise;
+        const retry = api.saveRepositoryAdd(add);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const pendingSends = sent.length;
+        const pendingNotifications = notified.mock.calls.length;
+        release.resolve();
+        const [result, added] = await Promise.all([removing, retry]);
+        if (outcome === 'accepted') expect(result).toBeUndefined();
+        else
+          expect(result).toMatchObject({
+            kind: 'unavailable',
+            retry: {
+              kind: outcome === 'refused' ? 'same_request' : 'after_refresh',
+            },
+          });
+        const id = outcome === 'refused' ? 'mobile' : 'mobile-2';
+        expect(added.id).toBe(id);
+        expect(notified).toHaveBeenCalledTimes(1);
+        expect(notified).toHaveBeenCalledWith({
+          projectId: 'alpha',
+          repoIds: [id],
+          operationId: added.scriptActionsOperationId,
+        });
+        expect(pendingSends).toBe(2);
+        expect(pendingNotifications).toBe(0);
+        expect(sent).toHaveLength(3);
+        if (outcome === 'refused') expect(sent[2]).toEqual(sent[0]);
+        else {
+          expect(sent[2]?.idempotencyKey).not.toBe(sent[0]?.idempotencyKey);
+          expect(sent[2]?.params).not.toEqual(sent[0]?.params);
+        }
+        expect(localInstruction).not.toHaveBeenCalled();
+        expect(other.localInstruction).not.toHaveBeenCalled();
+      } finally {
+        release.resolve();
+        unsubscribe();
+      }
+    },
+  );
+
+  it('finishes an in-flight add retry and its notification before removal', async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const events: string[] = [];
+    const { sent } = setupRoute({
+      offered: repositoryOps,
+      answer: async (operation) => {
+        if (sent.length === 1) throw new Error('lost add reply');
+        if (operation === 'core.workspace.repository.remove') {
+          events.push('remove');
+          return { removed: { id: 'mobile', name: 'mobile' } };
+        }
+        entered.resolve();
+        await release.promise;
+        return { repository: { id: 'mobile', name: 'mobile' } };
+      },
+    });
+    const { api } = commands(windowCaller);
+    const unsubscribe = onScriptActionsRepositoryAdd(({ repoIds }) => {
+      events.push(...repoIds);
+    });
+    try {
+      await expect(api.saveRepositoryAdd(add)).rejects.toMatchObject({
+        payload: { retry: { kind: 'same_idempotency_key' } },
+      });
+      const retry = api.saveRepositoryAdd(add);
+      await entered.promise;
+      const removing =
+        commands(windowCaller).api.saveRepositoryRemoval(removal);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      release.resolve();
+      const [added] = await Promise.all([retry, removing]);
+      expect(added.id).toBe('mobile');
+      expect(sent[1]).toEqual(sent[0]);
+      expect(events).toEqual(['mobile', 'remove']);
+    } finally {
+      release.resolve();
+      unsubscribe();
+    }
+  });
+
+  it('keeps other workspaces independent and refuses queued work if the route closes', async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const { sent } = setupRoute({
+      offered: repositoryOps,
+      answer: async () => {
+        if (sent.length === 1) {
+          entered.resolve();
+          await release.promise;
+        }
+        return { removed: { id: 'mobile', name: 'mobile' } };
+      },
+    });
+    const { api, localInstruction } = commands(windowCaller);
+    const removing = api.saveRepositoryRemoval(removal);
+    await entered.promise;
+    const queued = api.saveRepositoryAdd(add);
+    try {
+      await api.saveRepositoryRemoval({ ...removal, workspaceId: 'beta' });
+      expect(sent.map(({ operation }) => operation)).toEqual([
+        'core.workspace.repository.remove',
+        'core.workspace.repository.remove',
+      ]);
+      unregister?.();
+    } finally {
+      release.resolve();
+    }
+    await removing;
+    await expect(queued).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+    });
+    expect(localInstruction).not.toHaveBeenCalled();
+  });
+
+  it('keeps a retained add at capacity after a refused removal', async () => {
+    const { sent } = setupRoute({
+      offered: repositoryOps,
+      answer: (operation) => {
+        if (operation === 'core.workspace.repository.remove')
+          throw new CanopyClientError({
+            kind: 'not_found',
+            message: DAEMON_LEASE_REQUIRED_MESSAGE,
+            retry: { kind: 'never' },
+          });
+        throw new Error('lost add reply');
+      },
+    });
+    const { api } = commands(windowCaller);
+    const lost = { payload: { retry: { kind: 'same_idempotency_key' } } };
+    await expect(api.saveRepositoryAdd(add)).rejects.toMatchObject(lost);
+    for (let i = 1; i < 128; i++) {
+      await expect(
+        api.saveRepositoryAdd({
+          ...add,
+          repository: { repoPath: `/repos/other-${i}` },
+        }),
+      ).rejects.toMatchObject(lost);
+    }
+    await expect(api.saveRepositoryRemoval(removal)).rejects.toMatchObject({
+      payload: { retry: { kind: 'same_request' } },
+    });
+    await expect(api.saveRepositoryAdd(add)).rejects.toMatchObject(lost);
+    expect(sent.at(-1)).toEqual(sent[0]);
+  });
+
+  it('keeps organization sync and unproven attached adds in process', async () => {
+    const { sent, sessionCalls } = setupRoute({
+      offered: repositoryOps,
+      isRepositoryAddPeerProven: () => false,
+    });
+    await expect(
+      routeWorkspaceRepositoryAdd(
+        { ...add, organizationSynced: true },
+        windowCaller,
+      ),
+    ).resolves.toBeNull();
+    await expect(
+      routeWorkspaceRepositoryRemove(
+        { ...removal, organizationSynced: true },
+        windowCaller,
+      ),
+    ).resolves.toBe(false);
+    for (const caller of [bridgeCaller, nonWindowCaller]) {
+      await expect(
+        routeWorkspaceRepositoryAdd(add, caller),
+      ).resolves.toBeNull();
+      await expect(
+        routeWorkspaceRepositoryRemove(removal, caller),
+      ).resolves.toBe(false);
+    }
+    expect(sessionCalls).not.toHaveBeenCalled();
+    await expect(
+      routeWorkspaceRepositoryAdd(add, windowCaller),
+    ).resolves.toBeNull();
+    expect(sessionCalls).toHaveBeenCalledTimes(1);
+    expect(sent).toEqual([]);
+  });
+
+  it('refuses latched outages with zero session dial, zero local fallback, and unchanged records for both settings', async () => {
+    const before = await snapshotRecords();
+    const { sent, sessionCalls, onFallback } = setupRoute({
+      reachable: () => false,
+    });
+    const { api, localInstruction } = commands(windowCaller);
+
+    const planError = await api
+      .updatePlanDetection({
+        workspaceId: 'alpha',
+        planDetection: { disabledRuleIds: ['rule-a'] },
+        source: 'desktop',
+      })
+      .catch((error: unknown) => error);
+    const memoryError = await api
+      .updatePrivateMemory({
+        workspaceId: 'alpha',
+        privateMemory: true,
+        source: 'workspace_settings',
+      })
+      .catch((error: unknown) => error);
+
+    for (const error of [planError, memoryError]) {
+      expect(mayHaveBeenSaved(error)).toBe(false);
+      expect(payload(error)).toMatchObject({
+        kind: 'unavailable',
+        details: { reason: 'latched' },
+        retry: { kind: 'same_request' },
+      });
+    }
+    expect(sessionCalls).not.toHaveBeenCalled();
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(sent).toEqual([]);
+    expect(localInstruction).not.toHaveBeenCalled();
+    expect(await snapshotRecords()).toEqual(before);
+  });
+
+  it.each<BackgroundServiceUnreachableReason>([
+    'host_unavailable',
+    'connect_timeout',
+    'connection_lost',
+  ])(
+    'refuses %s during acquisition for both settings with zero instructions and unchanged records',
+    async (reason) => {
+      const before = await snapshotRecords();
+      const failure = new Error(`daemon-${reason}`);
+      const { sent, sessionCalls, onFallback } = setupRoute({
+        sessionError: failure,
+        unreachableReasons: new Map([[failure, reason]]),
+      });
+      const { api, localInstruction } = commands(windowCaller);
+
+      const planError = await api
+        .updatePlanDetection({
+          workspaceId: 'alpha',
+          planDetection: { disabledRuleIds: ['rule-a'] },
+          source: 'desktop',
+        })
+        .catch((error: unknown) => error);
+      const memoryError = await api
+        .updatePrivateMemory({
+          workspaceId: 'alpha',
+          privateMemory: true,
+          source: 'workspace_settings',
+        })
+        .catch((error: unknown) => error);
+
+      for (const error of [planError, memoryError]) {
+        expect(mayHaveBeenSaved(error)).toBe(false);
+        expect(payload(error)).toMatchObject({
+          kind: 'unavailable',
+          details: { reason },
+          retry: { kind: 'same_request' },
+        });
+      }
+      expect(sessionCalls).toHaveBeenCalledTimes(2);
+      expect(onFallback.mock.calls).toEqual([[reason], [reason]]);
+      expect(sent).toEqual([]);
+      expect(localInstruction).not.toHaveBeenCalled();
+      expect(await snapshotRecords()).toEqual(before);
+    },
+  );
+
+  it('refuses a pre-dispatch lapsed lease as unavailable (same_request) without equating domain not_found or unclassified errors', async () => {
+    const before = await snapshotRecords();
+    const { api, localInstruction } = commands(windowCaller);
+
+    setupRoute({
+      answer: () => {
+        throw new CanopyClientError({
+          kind: 'not_found',
+          message: DAEMON_LEASE_REQUIRED_MESSAGE,
+          retry: { kind: 'never' },
+        });
+      },
+    });
+    const planLeaseError = await api
+      .updatePlanDetection({
+        workspaceId: 'alpha',
+        planDetection: { disabledRuleIds: ['rule-a'] },
+        source: 'desktop',
+      })
+      .catch((error: unknown) => error);
+    const memoryLeaseError = await api
+      .updatePrivateMemory({
+        workspaceId: 'alpha',
+        privateMemory: true,
+        source: 'workspace_settings',
+      })
+      .catch((error: unknown) => error);
+    for (const error of [planLeaseError, memoryLeaseError]) {
+      expect(mayHaveBeenSaved(error)).toBe(false);
+      expect(payload(error)).toMatchObject({
+        kind: 'unavailable',
+        details: { reason: 'lease_lapsed' },
+        retry: { kind: 'same_request' },
+      });
+    }
+
+    // A domain not_found must not be turned into a lease outage.
+    setupRoute({
+      answer: () => {
+        throw new CanopyClientError({
+          kind: 'not_found',
+          code: 'core.workspace.notFound',
+          message: 'Project was not found.',
+          retry: { kind: 'never' },
+        });
+      },
+    });
+    const domainNotFound = await api
+      .updatePrivateMemory({
+        workspaceId: 'alpha',
+        privateMemory: true,
+        source: 'workspace_settings',
+      })
+      .catch((error: unknown) => error);
+    expect(payload(domainNotFound)).toMatchObject({
+      kind: 'not_found',
+      code: 'core.workspace.notFound',
+      retry: { kind: 'never' },
+    });
+
+    // An unclassified session acquisition error still propagates as is.
+    const unexpected = new Error('unexpected-session-bug');
+    const { onFallback } = setupRoute({ sessionError: unexpected });
+    await expect(
+      api.updatePlanDetection({
+        workspaceId: 'alpha',
+        planDetection: { disabledRuleIds: ['rule-a'] },
+        source: 'desktop',
+      }),
+    ).rejects.toBe(unexpected);
+    expect(onFallback).not.toHaveBeenCalled();
+
+    expect(localInstruction).not.toHaveBeenCalled();
+    expect(await snapshotRecords()).toEqual(before);
+  });
+
+  it('routes a selected window on Windows and preserves Remote Control, non-window, and missing-operation paths', async () => {
+    const win = setupRoute({ platform: 'win32' });
+    const winCmds = commands(windowCaller);
+    await winCmds.api.updatePlanDetection({
+      workspaceId: 'alpha',
+      planDetection: { disabledRuleIds: ['rule-win'] },
+      source: 'desktop',
+    });
+    const winMemory = await winCmds.api.updatePrivateMemory({
+      workspaceId: 'alpha',
+      privateMemory: true,
+      source: 'workspace_settings',
+    });
+    expect(winMemory).toEqual({ workspaceId: 'alpha', privateMemory: true });
+    expect(win.sent.map(({ operation }) => operation)).toEqual([
+      'core.workspace.planDetection.update',
+      'core.workspace.privateMemory.update',
+    ]);
+    expect(winCmds.localInstruction).not.toHaveBeenCalled();
+
+    // Remote Control bridge and non-window callers keep their in-process path
+    // even while the daemon is latched unreachable.
+    const latched = setupRoute({ reachable: () => false });
+    for (const caller of [bridgeCaller, nonWindowCaller]) {
+      const local = commands(caller, true);
+      await local.api.updatePlanDetection({
+        workspaceId: 'alpha',
+        planDetection: { disabledRuleIds: ['rule-rc'] },
+        source: 'desktop',
+      });
+      const memory = await local.api.updatePrivateMemory({
+        workspaceId: 'alpha',
+        privateMemory: true,
+        source: 'workspace_settings',
+      });
+      expect(memory).toEqual({ workspaceId: 'alpha', privateMemory: true });
+      expect(local.localInstruction).toHaveBeenCalledTimes(2);
+    }
+    expect(latched.sessionCalls).not.toHaveBeenCalled();
+    expect(latched.sent).toEqual([]);
+
+    // A daemon that does not advertise the operation still falls back in process.
+    const unadvertised = setupRoute({ offered: [] });
+    const localWindow = commands(windowCaller, true);
+    await localWindow.api.updatePlanDetection({
+      workspaceId: 'alpha',
+      planDetection: { disabledRuleIds: ['rule-unadvertised'] },
+      source: 'desktop',
+    });
+    const unadvertisedMemory = await localWindow.api.updatePrivateMemory({
+      workspaceId: 'alpha',
+      privateMemory: false,
+      source: 'workspace_settings',
+    });
+    expect(unadvertisedMemory).toEqual({
+      workspaceId: 'alpha',
+      privateMemory: false,
+    });
+    expect(unadvertised.sent).toEqual([]);
+    expect(localWindow.localInstruction).toHaveBeenCalledTimes(2);
+  });
+
+  it('propagates definite post-send refusals and refuses lost or malformed answers without replay or local fallback', async () => {
+    const before = await snapshotRecords();
+    const { api, localInstruction } = commands(windowCaller);
+
+    const conflictRoute = setupRoute({
+      answer: () => {
+        throw new CanopyClientError({
+          kind: 'conflict',
+          code: 'core.workspace.revisionConflict',
+          message: 'Project changed elsewhere.',
+          retry: { kind: 'after_refresh', resource: 'workspaces' },
+        });
+      },
+    });
+    const conflict = await api
+      .updatePlanDetection({
+        workspaceId: 'alpha',
+        planDetection: { disabledRuleIds: ['rule-a'] },
+        source: 'desktop',
+      })
+      .catch((error: unknown) => error);
+    expect(mayHaveBeenSaved(conflict)).toBe(false);
+    expect(payload(conflict)).toMatchObject({
+      kind: 'conflict',
+      code: 'core.workspace.revisionConflict',
+    });
+    expect(conflictRoute.sent).toHaveLength(1);
+
+    const lostRoute = setupRoute({
+      answer: () => {
+        throw new Error('socket closed');
+      },
+    });
+    const lost = await api
+      .updatePlanDetection({
+        workspaceId: 'alpha',
+        planDetection: { disabledRuleIds: ['rule-a'] },
+        source: 'desktop',
+      })
+      .catch((error: unknown) => error);
+    expect(mayHaveBeenSaved(lost)).toBe(true);
+    expect(payload(lost)).toMatchObject({
+      kind: 'unavailable',
+      retry: { kind: 'after_refresh', resource: 'workspaces' },
+    });
+    expect(lostRoute.sent).toHaveLength(1);
+
+    const malformedRoute = setupRoute({
+      answer: () => ({ unexpected: true }),
+    });
+    const malformed = await api
+      .updatePrivateMemory({
+        workspaceId: 'alpha',
+        privateMemory: true,
+        source: 'workspace_settings',
+      })
+      .catch((error: unknown) => error);
+    expect(mayHaveBeenSaved(malformed)).toBe(true);
+    expect(payload(malformed)).toMatchObject({
+      kind: 'unavailable',
+      retry: { kind: 'after_refresh', resource: 'workspaces' },
+    });
+    expect(malformedRoute.sent).toHaveLength(1);
+
+    expect(localInstruction).not.toHaveBeenCalled();
+    expect(await snapshotRecords()).toEqual(before);
   });
 });

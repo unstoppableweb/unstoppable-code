@@ -1,13 +1,16 @@
 import { IdentifierValidationError } from '@canopy/core-runtime/node/identifiers';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   createWorkEntryLifecycleHandlers,
   WorkEntryRemovalRefusedError,
+  WorkEntryUpdateRefusedError,
   WorkEntryWorkspaceRefusedError,
   type WorkEntryLifecycleHost,
   type WorkEntryRemovalRefusal,
 } from '@canopy/core-runtime/node/work-entries';
 import type * as WorkEntryRepositoryModule from '../lib/work-entry-repository';
 import type { DesktopDomainAdapter } from './desktop-runtime';
+import { LiveDelegationsError } from '@canopy/core-runtime/node/agent/session';
 
 /*
  * `core.workEntry` writes on the in-process desktop dispatcher (CAN-4727).
@@ -28,11 +31,7 @@ async function removalRefusal(
   error: Error,
   entryId: string,
 ): Promise<WorkEntryRemovalRefusal | undefined> {
-  const [{ PrimaryChatProtectedError }, { LiveDelegationsError }] =
-    await Promise.all([
-      import('../bots/primary-chat'),
-      import('../agents/delegation/activity'),
-    ]);
+  const { PrimaryChatProtectedError } = await import('../bots/primary-chat');
   if (
     error instanceof PrimaryChatProtectedError ||
     error.message === 'The legacy App Advisor global slot cannot be deleted'
@@ -44,6 +43,16 @@ async function removalRefusal(
     return 'incarnationChanged';
   return undefined;
 }
+
+/**
+ * The two refusals the runtime-start reservation gives a rename or a status
+ * change while the entry is being removed. Both are raised before the update
+ * writes anything.
+ */
+const REMOVAL_IN_PROGRESS_MESSAGES: ReadonlySet<string> = new Set([
+  'This worktree is being archived. Retry after archiving finishes.',
+  'This workspace target is being automatically deleted. Retry after deletion finishes.',
+]);
 
 export const DESKTOP_WORK_ENTRY_HOST: WorkEntryLifecycleHost = {
   async resolveWorkspace(workspaceId) {
@@ -103,6 +112,34 @@ export const DESKTOP_WORK_ENTRY_HOST: WorkEntryLifecycleHost = {
       throw error;
     }
   },
+  // The existing update path; the summary and telemetry refresh are adapted
+  // from work-entry-mutations.ts and fire after every call that gets past the
+  // checks, written or not.
+  async update(workspaceId, entryId, patch) {
+    const { updateWorkEntry } = await import('../lib/cowork-work-entries');
+    let updated: boolean;
+    try {
+      updated = await updateWorkEntry(workspaceId, entryId, patch);
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        REMOVAL_IN_PROGRESS_MESSAGES.has(error.message)
+      )
+        throw new WorkEntryUpdateRefusedError('removalInProgress', error);
+      throw error;
+    }
+    if (!isBotProjectId(workspaceId)) {
+      const { emitStandaloneWorkEntrySummary } =
+        await import('../services/standalone-chat-service');
+      emitStandaloneWorkEntrySummary();
+    }
+    const { getTelemetrySyncService } =
+      await import('../services/telemetry-sync-service');
+    void getTelemetrySyncService()
+      .refreshWorktreeMetadata(workspaceId, entryId)
+      .catch(() => undefined);
+    return updated;
+  },
   async isRetired(workspaceId) {
     const { workEntryRepository } = await loadRepository();
     return workEntryRepository.isRetired(workspaceId);
@@ -121,6 +158,7 @@ export function createCoreWorkEntryAdapter(
     instructions: {
       'core.workEntry.reorder': handlers['core.workEntry.reorder'],
       'core.workEntry.delete': handlers['core.workEntry.delete'],
+      'core.workEntry.update': handlers['core.workEntry.update'],
     },
   };
 }

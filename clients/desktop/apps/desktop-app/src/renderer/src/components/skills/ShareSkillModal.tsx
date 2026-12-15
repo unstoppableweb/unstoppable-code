@@ -35,8 +35,12 @@ import {
 } from '@/lib/share-links';
 import { skillPackageHasContent } from '@canopy/desktop-shared/lib/skill-package-content';
 import {
+  currentShareLink,
+  useOpenedShareLink,
   missingRemoteShareCanBeRecreated,
   readSharedResourceErrorStatus,
+  writtenShareLinkOf,
+  type WrittenShareLink,
 } from '@/lib/sharedResourceErrors';
 import { canManagePublicLink } from '@/components/shared/share/canManagePublicLink';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
@@ -123,6 +127,10 @@ export function ShareSkillModal({
   // refuses to ship a package reviewed against different bytes.
   const analyzedRawSkill = useRef<string | null>(null);
   const pendingShared = useRef<{ detail: SharedSkillDetail } | null>(null);
+  // The last share this dialog wrote (CAN-10116); `skill.remote` keeps the
+  // link the dialog opened with.
+  const writtenLink = useRef<WrittenShareLink | null>(null);
+  const openedLink = useOpenedShareLink(skill.remote);
   const isCustomSource = skill.sourceId === 'custom:app';
   const skillPath = `${skill.sourceId}/${skill.name}`;
 
@@ -132,9 +140,10 @@ export function ShareSkillModal({
       setRemoteDetail(null);
       assertCurrent?.();
       setRemoteLink(null);
-      if (!skill.remote?.remoteId) return { status: 'ready' } as const;
+      const link = currentShareLink(writtenLink.current, skillPath, openedLink);
+      if (!link?.remoteId) return { status: 'ready' } as const;
       try {
-        const detail = await window.skills.getShared(skill.remote.remoteId);
+        const detail = await window.skills.getShared(link.remoteId);
         assertCurrent?.();
         setRemoteDetail(detail);
         // Best effort: without the local hash the panel still offers
@@ -160,12 +169,12 @@ export function ShareSkillModal({
         return { status: 'ready' } as const;
       } catch (error: unknown) {
         return readSharedResourceErrorStatus(error) === 404 &&
-          (await missingRemoteShareCanBeRecreated(skill.remote?.accountId))
+          (await missingRemoteShareCanBeRecreated(link.accountId))
           ? ({ status: 'ready' } as const)
           : existingShareLoadFailure('skill', error);
       }
     },
-    [skill.remote?.accountId, skill.remote?.remoteId, skillPath],
+    [openedLink, skillPath],
   );
 
   const existingShare = useMemo(
@@ -267,13 +276,14 @@ export function ShareSkillModal({
       // Build the share payload from the exact SKILL.md bytes: the server
       // hashes the raw bytes and the SHA-256 must round-trip identically.
       const outgoingRawSkill = await window.skills.readRawSkill(skillPath);
+      const link = currentShareLink(writtenLink.current, skillPath, openedLink);
       void sha256Hex(outgoingRawSkill).then(setLocalHash, () => undefined);
       // Taking a linked skill down to "Only me" with its stored text keeps the
       // cloud's package: committing it again would send nothing new, and
       // would refuse a skill stored before the secret check (CAN-7226).
       const keepsStoredPackage = skillShareKeepsStoredPackage({
         scope: input.scope,
-        linked: skill.remote !== undefined,
+        linked: link !== undefined,
         outgoingRawSkill,
         stored: remoteDetail,
       });
@@ -317,9 +327,25 @@ export function ShareSkillModal({
       };
       // A new share; with "Only me" it may not reuse an identical skill the
       // account already shares more widely (CAN-7037).
+      // Main links the skill only to a share it can update, and creating is
+      // content-addressed, so an unlinked create returns the same row again.
+      // Main's link names the connected account: a new share's creator, or
+      // the account an updated link already named.
+      const recordWritten = (
+        written: SharedSkillDetail,
+        accountId: string | undefined,
+      ): SharedSkillDetail => {
+        if (written.canUpdate)
+          writtenLink.current = writtenShareLinkOf(
+            skillPath,
+            written,
+            accountId,
+          );
+        return written;
+      };
       const createShared = async (): Promise<SharedSkillDetail> => {
         try {
-          return unwrapShareOperationResult(
+          const created = unwrapShareOperationResult(
             await window.skills.createShared({
               sourceSkillId: skillPath,
               rawSkill: outgoingRawSkill,
@@ -328,6 +354,7 @@ export function ShareSkillModal({
               ...skillShareCreateAudience(input.scope),
             }),
           );
+          return recordWritten(created, created.createdBy.id);
         } catch (error) {
           const refusal = skillShareCreateRefusal(error);
           throw refusal === null ? error : new Error(refusal);
@@ -343,30 +370,33 @@ export function ShareSkillModal({
             }
           : undefined;
       let detail: SharedSkillDetail;
-      if (skill.remote) {
+      if (link) {
         try {
           input.assertAllowed?.();
-          detail = unwrapShareOperationResult(
-            await window.skills.updateShared({
-              sourceSkillId: skillPath,
-              skillId: skill.remote.remoteId,
-              rawSkill: outgoingRawSkill,
-              expectedContentHash:
-                remoteDetail?.contentHash ?? skill.remote.contentHash,
-              ...(revokePublicShare ? { revokePublicShare } : {}),
-              ...ownerFields,
-              ...packageFields,
-              ...(keepsStoredPackage ? { preservePackage: true } : {}),
-              // "Only me" refuses a link published since the dialog loaded.
-              ...skillShareUpdateAudience(input.scope, remoteDetail),
-            }),
+          detail = recordWritten(
+            unwrapShareOperationResult(
+              await window.skills.updateShared({
+                sourceSkillId: skillPath,
+                skillId: link.remoteId,
+                rawSkill: outgoingRawSkill,
+                expectedContentHash:
+                  remoteDetail?.contentHash ?? link.contentHash,
+                ...(revokePublicShare ? { revokePublicShare } : {}),
+                ...ownerFields,
+                ...packageFields,
+                ...(keepsStoredPackage ? { preservePackage: true } : {}),
+                // "Only me" refuses a link published since the dialog loaded.
+                ...skillShareUpdateAudience(input.scope, remoteDetail),
+              }),
+            ),
+            link.accountId,
           );
         } catch (error: unknown) {
           const status = readSharedResourceErrorStatus(error);
           if (status === 409) throw new ShareConflictError();
           if (
             status !== 404 ||
-            !(await missingRemoteShareCanBeRecreated(skill.remote.accountId))
+            !(await missingRemoteShareCanBeRecreated(link.accountId))
           )
             throw error;
           input.assertAllowed?.();
@@ -422,7 +452,7 @@ export function ShareSkillModal({
         ...(publicLinkFailed ? { publicLinkFailed: true } : {}),
       };
     },
-    [remoteDetail, skill, skillPath],
+    [openedLink, remoteDetail, skill, skillPath],
   );
 
   const retryPublicLink = useCallback(

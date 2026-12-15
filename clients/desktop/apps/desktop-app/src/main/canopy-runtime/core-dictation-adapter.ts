@@ -4,30 +4,42 @@ import {
   type CoreDictationHandlers,
   type CoreDictationHost,
 } from '@canopy/core-runtime/dictation';
+import { daemonSpeechModelsRoute } from '../voice/daemon-speech-models-route';
 
 /*
- * Registers `core.dictation.*` over the speech model store Electron main
- * hosts (CAN-7231). The store loads on the first call, never when the runtime
- * is built, and one handler set serves every caller so one download runs at
- * a time.
+ * Registers `core.dictation.*` on the desktop dispatcher (CAN-7231, CAN-9909).
+ * In production (no injected host), all 4 operations forward fail-closed to
+ * core-daemon, which is the single writer of `<dataDir>/dictation/models`.
+ * Tests may still supply an injected `CoreDictationHost`.
  */
 
 type DictationHostResolver = () => Promise<CoreDictationHost>;
 
-async function loadDesktopDictationHost(): Promise<CoreDictationHost> {
-  const [{ createDesktopDictationHost }, { desktopSpeechModelHostOptions }] =
-    await Promise.all([
-      import('../voice/speech-model-host'),
-      import('../voice/speech-model-source'),
-    ]);
-  return createDesktopDictationHost(desktopSpeechModelHostOptions());
-}
-
 export function createCoreDictationAdapter(
-  resolveHost: DictationHostResolver = loadDesktopDictationHost,
+  resolveHost?: DictationHostResolver,
   resolveOptions: () => Promise<CoreDictationHandlerOptions> = (): Promise<CoreDictationHandlerOptions> =>
     Promise.resolve({}),
 ): Pick<CoreDictationHandlers, 'queries' | 'instructions'> {
+  if (!resolveHost) {
+    return {
+      queries: {
+        'core.dictation.model.status.get': () =>
+          daemonSpeechModelsRoute().dictationStatus(),
+      },
+      instructions: {
+        'core.dictation.model.install': (params, context) =>
+          daemonSpeechModelsRoute().dictationInstall(
+            params.trigger,
+            context.caller,
+          ),
+        'core.dictation.model.install.cancel': (_params, context) =>
+          daemonSpeechModelsRoute().dictationCancel(context.caller),
+        'core.dictation.model.remove': (_params, context) =>
+          daemonSpeechModelsRoute().dictationRemove(context.caller),
+      },
+    };
+  }
+
   let handlers: Promise<CoreDictationHandlers> | null = null;
   const resolve = (): Promise<CoreDictationHandlers> => {
     handlers ??= Promise.all([resolveHost(), resolveOptions()]).then(

@@ -148,17 +148,12 @@ function desktopChoiceRead(dataRoot: string): DesktopChoiceRead {
         () => readDesktopLocalSandboxChoice(dataRoot),
       ),
     };
-  const cached = desktopChoices.get(dataRoot);
-  if (cached) return cached;
-  const read: DesktopChoiceRead = {
-    choice: readLocalSandboxChoice(dataRoot).catch((error: unknown) => {
-      if (desktopChoices.get(dataRoot) === read)
-        desktopChoices.delete(dataRoot);
-      throw error;
-    }),
-  };
-  desktopChoices.set(dataRoot, read);
-  return read;
+  // Only this process's own writes are cached. Core-daemon writes the file
+  // from another process (CAN-9905), so every other read goes to disk and an
+  // admission is ordered by that write's atomic replace, not by a snapshot.
+  return (
+    desktopChoices.get(dataRoot) ?? { choice: readLocalSandboxChoice(dataRoot) }
+  );
 }
 
 export function readDesktopLocalSandboxEnabled(

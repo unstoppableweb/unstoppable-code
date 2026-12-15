@@ -1,8 +1,6 @@
 import type { ApprovalRule } from '@canopy/desktop-shared/types';
-import {
-  AdmittedTurnApprovals,
-  type CoreChatTurnApprovalAuthority,
-} from '@canopy/core-runtime/node/agent/turns';
+import { AdmittedTurnApprovals } from '@canopy/core-runtime/node/agent/turns/admitted-turn-approvals';
+import { type CoreChatTurnApprovalAuthority } from '@canopy/core-runtime/node/agent/turns';
 import { approvalPolicyWorkspaceId } from '../approvals/approval-rule-sources';
 import {
   getApprovalDefaultsRevision,

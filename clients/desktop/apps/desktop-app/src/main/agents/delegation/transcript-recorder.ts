@@ -1,6 +1,10 @@
 import { type AgentDelegationTranscriptItem } from '@canopy/protocol/delegation';
 import { DELEGATION_TRANSCRIPT_LIMITS } from '@canopy/desktop-shared/node/delegation/types';
-import { sameDelegationItem } from './item-changes';
+import {
+  redactToolCallInput,
+  redactToolResultOutput,
+} from '@canopy/agent-transcript/lib/tool-call-input-redaction';
+import { sameDelegationItem } from '@canopy/desktop-shared/node/agent/delegation/item-changes';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -111,7 +115,11 @@ export class DelegationTranscriptRecorder {
       return;
     }
     const item: AgentDelegationTranscriptItem = {
-      ...content,
+      // Every recorded tool input is masked here, so the delegation log and
+      // its live events never carry a recognised credential (CAN-9834).
+      ...(content.type === 'tool'
+        ? { ...content, input: redactToolCallInput(content.input) }
+        : content),
       id,
       sequence: prior?.sequence ?? this.ordinal + 1,
       occurredAt: prior?.occurredAt ?? Date.now(),
@@ -215,16 +223,9 @@ export class DelegationTranscriptRecorder {
         this.delta(id, 'text', string(delta.text));
       if (id && delta?.type === 'thinking_delta')
         this.delta(id, 'thinking', string(delta.thinking));
-      if (id && delta?.type === 'input_json_delta') {
-        const prior = this.items.get(id);
-        if (prior?.type === 'tool')
-          this.update(id, {
-            ...prior,
-            input:
-              (prior.input === '{}' ? '' : prior.input) +
-              string(delta.partial_json),
-          });
-      }
+      // A streaming tool input is not recorded: a partial input can end
+      // mid-credential, where masking cannot recognise it. The completed
+      // `assistant` event records the whole, masked input (CAN-9834).
     }
     if (
       (event.type === 'assistant' || event.type === 'user') &&
@@ -269,7 +270,12 @@ export class DelegationTranscriptRecorder {
           id,
           {
             ...prior,
-            output: output(block.content),
+            // Text that repeats the call's input is masked as it is
+            // (CAN-9904).
+            output: redactToolResultOutput(
+              prior.toolName,
+              output(block.content),
+            ),
             isError: block.is_error === true,
           },
           true,

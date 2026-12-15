@@ -119,6 +119,7 @@ export function parseCodexSpeedCatalogModel(
     typeof entry.displayName === 'string' ? entry.displayName.trim() : '';
   const reasoningEfforts = readCodexModelReasoningEfforts(
     entry.supportedReasoningEfforts,
+    model,
   );
   return {
     id: id ?? model ?? '',
@@ -146,11 +147,16 @@ function isUnknownArray(value: unknown): value is readonly unknown[] {
   return Array.isArray(value);
 }
 
-function readCodexModelReasoningEfforts(value: unknown): string[] | undefined {
+function readCodexModelReasoningEfforts(
+  value: unknown,
+  model: string | null,
+): string[] | undefined {
   if (!isUnknownArray(value)) return undefined;
   const efforts: string[] = [];
   for (const entry of value) {
     const effort = isRecord(entry) ? entry.reasoningEffort : entry;
+    // A legacy id can label a model but cannot prove its runtime slug.
+    if (!model && effort === 'persistent') continue;
     if (
       isBoundedString(effort) &&
       !efforts.includes(effort) &&
@@ -524,6 +530,43 @@ export function matchCodexSpeedCatalogModel(
     if (byId.kind !== 'none') return byId;
   }
   return { kind: 'none' };
+}
+
+/** A current, unambiguous native catalog must affirm the resolved model's effort. */
+export function supportsCodexPersistentEffort(
+  catalog: CodexSpeedCatalog | null,
+  route: CodexSpeedRouteFacts,
+  now: number,
+): boolean {
+  if (
+    !catalog ||
+    catalog.status !== 'ready' ||
+    catalog.truncated ||
+    catalog.error !== undefined ||
+    catalog.fetchedAt === null ||
+    !Number.isFinite(catalog.fetchedAt) ||
+    catalog.fetchedAt > now ||
+    catalog.expiresAt === null ||
+    !Number.isFinite(catalog.expiresAt) ||
+    catalog.expiresAt <= now ||
+    route.modelSelection !== 'explicit' ||
+    route.routeProfile !== 'codex-native' ||
+    route.harness !== 'codex' ||
+    route.modelSource !== 'codex-managed' ||
+    !route.runtimeModel
+  ) {
+    return false;
+  }
+  const models = catalog.models.filter(
+    (entry) => entry.model === route.runtimeModel,
+  );
+  return (
+    models.length > 0 &&
+    models.every(
+      (entry) =>
+        !entry.hidden && entry.reasoningEfforts?.includes('persistent'),
+    )
+  );
 }
 
 /** Route profiles the Codex `model/list` catalog describes. */

@@ -1,4 +1,4 @@
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import {
   ConfigAccountProxyValueSchema,

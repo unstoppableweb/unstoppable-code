@@ -14,6 +14,7 @@ import type {
   BrowserServiceEvent,
   BrowserSessionSnapshot,
 } from '@canopy/desktop-shared/types';
+import { isCustomBotProject } from '@canopy/protocol/chat-targets';
 import {
   ensureBrowserWorktreeHydrated,
   findWorktreeKeyForBrowser,
@@ -600,8 +601,12 @@ async function handleAppLinkOpenRequest(
     event.source === 'app-link' &&
     (typeof document === 'undefined' ||
       document.body.dataset.rendererSurface !== 'app-advisor');
+  // A custom Bot's docked page cannot show a Browser panel, and the separate
+  // window that could is not the Bots view (CAN-9934): decline so main opens
+  // its links in the system browser, as the Orchestrator's replies do.
   const handled =
     selection !== null &&
+    !isCustomBotProject(selection.projectId) &&
     (!mainWindowAppLink || isLinkBrowserTargetAvailable());
   const accepted = await window.api.browser
     .resolveOpenLinkRequest({

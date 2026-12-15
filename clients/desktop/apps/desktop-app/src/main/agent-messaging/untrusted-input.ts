@@ -23,6 +23,10 @@ const FORBIDDEN_CHAT_INPUT_FIELDS = [
   'watcherPartSnapshots',
   'turnOverride',
   'automationDispatch',
+  // Main-only: voice mode's quick turns (lookup handoffs).
+  'quickTurn',
+  // Main-only (CAN-7735): only main's own retry classifies itself.
+  'systemInitiation',
   'nativeAutomationRunInputId',
   'executionHarnessChoice',
   // Main-owned provider-switch state (CAN-6445): a caller must not pick which

@@ -870,6 +870,12 @@ interface CodeGraphBasePublicationInput {
   generationId?: string;
   /** Host fact: flushing needs a write handle, as on Windows. */
   flushRequiresWriteHandle?: boolean;
+  /**
+   * CAN-9912 commit fence: runs synchronously right before the generation
+   * enters `generations/` and right before `current.json` switches. When it
+   * throws nothing is published and the attempt stays private.
+   */
+  beforeSwitch?: () => void;
 }
 
 /**
@@ -937,6 +943,7 @@ export async function installCodeGraphBaseGeneration(
   const generationDir = path.join(generationsDir, generationId);
   const writeHandle = input.flushRequiresWriteHandle === true;
   await mkdir(generationsDir, { recursive: true });
+  input.beforeSwitch?.();
   await rename(input.stagingDir, generationDir);
   const manifest: PublishedCodeGraphBase = {
     manifestVersion: 1,
@@ -964,6 +971,7 @@ export async function installCodeGraphBaseGeneration(
       'utf8',
     );
     await fsyncPath(temporaryManifestPath, writeHandle);
+    input.beforeSwitch?.();
   } catch (error) {
     // Nothing was switched: `current.json` still names the prior generation.
     // Recovery scans `generations/`, so move this unreferenced one back out

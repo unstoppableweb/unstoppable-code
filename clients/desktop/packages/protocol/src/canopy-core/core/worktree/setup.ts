@@ -29,7 +29,11 @@ export const CoreWorktreeSetupCancelErrorSchema =
     retry: CanopyQueryRetryDirectiveSchema,
   });
 
-/** Desktop in-process only (CAN-4097, CAN-3745 RC-15); daemon placement is CAN-4737's. */
+/**
+ * Served in process by Electron main (CAN-4097, CAN-3745 RC-15), and by the
+ * daemon to the launching desktop's proven peer, whose own setup cancel
+ * sends it there on macOS (CAN-4737).
+ */
 export const CORE_WORKTREE_SETUP_INSTRUCTIONS = {
   'core.worktree.setup.cancel': defineCanopyInstruction({
     plane: 'core',

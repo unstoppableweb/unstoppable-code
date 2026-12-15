@@ -7,7 +7,12 @@ import {
   listMcpRemovalCandidatesThroughCore,
   inspectMcpRemovalThroughCore,
   forceMcpRemovalThroughCore,
+  mcpHarnessInstallRecordsThroughCore,
 } from '../canopy-runtime/mcp-removal-dispatch';
+import {
+  getProxyStateThroughCore,
+  applyProxyPortThroughCore,
+} from '../canopy-runtime/mcp-proxy-dispatch';
 import { z } from 'zod';
 import {
   ACCOUNT_MCP_LABEL_MAX_LENGTH,
@@ -37,9 +42,18 @@ import {
 import { isConclusiveAccountRead } from '@canopy/desktop-shared/lib/canopy-cloud-account-read';
 import {
   loadCanopyCloudAccountPublicState,
+  peekCanopyCloudAccountId,
   peekCanopyCloudAccountIdentity,
   subscribeCanopyCloudAccountChanges,
 } from '../lib/canopy-cloud-account-store';
+import {
+  getAccountMcpConnectionOnRoute,
+  listAccountMcpConnectionsOnRoute,
+  listAccountMcpUpstreamToolsOnRoute,
+  removeAccountMcpConnectionOnRoute,
+  disconnectAccountMcpConnectionOnRoute,
+  setAccountMcpConnectionToolsOnRoute,
+} from '../lib/daemon-mcp-account-route';
 import {
   listAccountMcpConnections,
   startAccountMcpConnection,
@@ -54,6 +68,11 @@ import {
   updateAccountMcpConnection,
 } from '../canopy-cloud/mcp-connections';
 import { rewriteMcpServerRefs } from '../mcp/server-ref-rewrite';
+import {
+  excludeMcpScopeClaimProjects,
+  readMcpScopeProjects,
+  startMcpScopeAccountFills,
+} from '../mcp/scope-account-fill-runner';
 import { getMcpHttpAuthDefault } from '@canopy/execution-engine/lib/mcp-http-auth';
 import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
 import {
@@ -76,8 +95,10 @@ import {
 import { sameMcpRemovalLeaf } from '../mcp/config-removal-evidence';
 import {
   MCP_REMOVAL_GRANT,
+  McpScopeFillSchema,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
+import { MCP_SCOPE_CLAIM_EXCLUSIONS_MAX } from '@canopy/protocol/canopy-core/core/integration/mcp-scope-claims';
 import type {
   ForceMcpRemovalRequest,
   ForceMcpRemovalResult,
@@ -90,6 +111,18 @@ import {
   McpConfigNotFoundError,
   McpConfigStateError,
 } from '../mcp/config-repository-format';
+import {
+  checkMcpServerHealthInDaemon,
+  deleteMcpServerInDaemon,
+  getMcpServerToolsInDaemon,
+  isMcpServerDaemonProbeEligible,
+  listDetectedMcpServersInDaemon,
+  listMcpServerStatusesInDaemon,
+  loadMcpServerInDaemon,
+  loadMcpServerIndexInDaemon,
+  saveMcpServerInDaemon,
+  testMcpServerConnectionInDaemon,
+} from '../lib/daemon-mcp-server-route';
 import type { BrowserWindow, IpcMainInvokeEvent, WebContents } from 'electron';
 import { DEFAULT_MCP_HTTP_AUTH_HANDLER } from '@canopy/desktop-shared/types';
 import { MCP_SERVER_CHANNELS } from '@canopy/desktop-shared/constants/mcp-server-channels';
@@ -126,6 +159,7 @@ import type {
   StartMcpOAuthPluginTarget,
   McpHttpAuthHandler,
   ProviderConnectorProvider,
+  McpScopeProjectsRead,
 } from '@canopy/execution-engine/types/mcp-servers';
 import {
   AccountMcpConnectionError,
@@ -142,11 +176,9 @@ import {
 } from '../mcp/server-secret-view';
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import { StoredSecretError } from '../lib/stored-secrets';
-import { getRemoteImageCacheDir } from '../lib/paths';
 import {
   readPreferencesFile,
   readPreferencesFileDetailed,
-  writePreferencesFile,
   updatePreferencesFile,
 } from '../lib/preferences-store';
 import { getMcpHttpProxyService } from '../mcp/http-proxy-service';
@@ -176,7 +208,11 @@ import {
 } from '../lib/main-process-logging';
 import { sendToAllWindows } from '../lib/window-send';
 import { confirmSetUpHarnesses } from '../lib/confirm-set-up-harnesses';
-import { listDetectedMcpServersForSelections } from '../plugins/mcp-inventory';
+import {
+  listDetectedMcpServersForSelections,
+  overlayDetectedStandaloneOAuthState,
+  selectionNeedsMainOnlyDetectedInventory,
+} from '../plugins/mcp-inventory';
 import {
   buildPluginHttpMcpServerForAuth,
   type PluginHttpMcpServerForAuth,
@@ -208,8 +244,13 @@ import {
   refreshCuratedMcpServers,
 } from '../mcp/curated-catalog';
 import {
+  getDaemonMcpCuratedEvents,
+  listCuratedMcpServersInDaemon,
+  refreshCuratedMcpServersInDaemon,
+  resolveRemoteImageInDaemon,
+} from '../lib/daemon-mcp-curated-route';
+import {
   MCP_HARNESS_STAGERS,
-  createMcpHarnessInstallStore,
   forgetMcpServerHarnessInstalls,
   installMcpServerForHarnesses,
   resyncMcpServerHarnessInstalls,
@@ -217,10 +258,6 @@ import {
   withMcpHarnessInstalls,
   type McpHarnessInstallDeps,
 } from '../mcp/harness-installs';
-import {
-  configureRemoteImageDiskCache,
-  resolveRemoteImageDataUrl,
-} from '../mcp/remote-image-cache';
 import {
   MCP_ACCEPT_HEADER,
   discoverHttpTools,
@@ -240,11 +277,13 @@ import { MCP_MAX_RESPONSE_BYTES as MCP_DISCOVERY_MAX_RESPONSE_BYTES } from '@can
 import {
   listMcpServerStatuses,
   clearMcpServerAuthHealthCache,
+  daemonMcpServerStatusNeedsLocalResolution,
   getMcpServerHealth,
   getMcpServerHealthGeneration,
   recordMcpServerHealth,
+  shouldHydrateDaemonMcpServerHealth,
 } from '../mcp/connection-status';
-import { refreshCodexSessionsAfterMcpOAuth } from '../agents/session-manager';
+import { refreshCodexSessionsAfterMcpOAuth } from '@canopy/core-runtime/node/agent/session';
 import { MCP_ACCOUNT_RECONNECT_DETAIL } from '../mcp/account-copy';
 import {
   captureMcpRefRewriteOutcome,
@@ -321,6 +360,57 @@ const keyedDeviceStart = deviceOAuthTarget
   })
   .strict();
 
+/** Main's own account connection list, projected to its non-secret summary. */
+async function listAccountMcpConnectionSummaries(): Promise<
+  AccountMcpConnectionSummary[]
+> {
+  const connections = await listAccountMcpConnections();
+  return connections.map(
+    ({
+      id,
+      serverKey,
+      configId,
+      displayName,
+      status,
+      kind,
+      authMode,
+      upstreamHost,
+      hasExtraHeaders,
+      label,
+      isDefault,
+    }): AccountMcpConnectionSummary => ({
+      id,
+      serverKey,
+      configId,
+      displayName,
+      status,
+      kind,
+      ...(authMode === undefined ? {} : { authMode }),
+      ...(upstreamHost === undefined ? {} : { upstreamHost }),
+      ...(hasExtraHeaders === undefined ? {} : { hasExtraHeaders }),
+      // Several accounts per connector (CAN-6226); absent on older clouds.
+      ...(label ? { label } : {}),
+      ...(isDefault === undefined ? {} : { isDefault }),
+    }),
+  );
+}
+
+/**
+ * A local window's sender id, the only caller the MCP account daemon route
+ * serves; a remote-bridge window (or main) runs in process (CAN-9911 S12).
+ */
+function accountWindowSenderId(event: IpcMainInvokeEvent): number | undefined {
+  return resolveRemoteBridgeSender(event.sender) === null
+    ? event.sender.id
+    : undefined;
+}
+
+/** This computer's own window (CAN-9913 7.11ap): not a Remote Control bridge window, not main (no sender). */
+function isLocalWindowCall(event: IpcMainInvokeEvent | undefined): boolean {
+  const sender = event?.sender;
+  return sender != null && resolveRemoteBridgeSender(sender) === null;
+}
+
 function assertLocalOAuthCaller(event: IpcMainInvokeEvent): void {
   if (resolveRemoteBridgeSender(event.sender) !== null)
     throw new Error('Open this sign-in on the desktop.');
@@ -345,10 +435,12 @@ function remoteOAuthSignIn(
   return target;
 }
 
-// One Add for every harness (CAN-6815): records beside the index.
-const harnessInstallStore = createMcpHarnessInstallStore();
+// One Add for every harness (CAN-6815): records beside the index, written by
+// the core (CAN-3166 S14). Main stages each harness and keeps the checks that
+// need this process; the core commits the outcome.
+const harnessInstallRecords = mcpHarnessInstallRecordsThroughCore;
 const harnessInstallDeps: McpHarnessInstallDeps = {
-  store: harnessInstallStore,
+  records: harnessInstallRecords,
   loadServer: (serverId) =>
     readServer(serverId).catch((): undefined => undefined),
   compatibility: async (file) => {
@@ -594,11 +686,12 @@ function removalService(
       });
     },
     removed: async (serverId) => {
-      await forgetMcpServerHarnessInstalls(harnessInstallStore, serverId).catch(
-        (error: unknown) => {
-          logMainProcessError('MCP harness install cleanup failed', error);
-        },
-      );
+      await forgetMcpServerHarnessInstalls(
+        harnessInstallRecords,
+        serverId,
+      ).catch((error: unknown) => {
+        logMainProcessError('MCP harness install cleanup failed', error);
+      });
       await notifyConfigIndexChanged().catch((error: unknown) => {
         logMainProcessError('MCP inventory notification failed', error);
       });
@@ -2075,6 +2168,7 @@ function healthFromConnectionTest(
 export async function saveMcpServer(
   server: SaveMcpServerRequest,
   sender: 'local' | 'controller' = 'local',
+  isUpdate = Boolean(server.definition.id),
 ): Promise<McpServerFile> {
   const id = server.definition.id || randomUUID();
   if (!SAFE_ID_RE.test(id)) throw new Error(`Invalid MCP server id: ${id}`);
@@ -2083,7 +2177,7 @@ export async function saveMcpServer(
   const saved = await configRepository.withServerMutation(id, async () => {
     // Kept stored secrets resolve against the server as stored now, inside
     // its lease, so a value kept here is the one this save replaces.
-    const current = server.definition.id
+    const current = isUpdate
       ? (await configRepository.readServerForMutation(id))?.server
       : undefined;
     const sent = { definition, configs: server.configs };
@@ -2105,7 +2199,7 @@ export async function saveMcpServer(
   // Every harness it was installed for is checked against the saved
   // definition (CAN-6817). The save already succeeded, so a failure here is
   // only logged; the record keeps its last result.
-  if (server.definition.id)
+  if (isUpdate)
     await resyncMcpServerHarnessInstalls(harnessInstallDeps, id).catch(
       (error: unknown) => {
         logMainProcessWarn(
@@ -2661,6 +2755,9 @@ async function verifyDeviceTools(
 export function registerMcpServerHandlers(
   getWindow: () => BrowserWindow | null,
 ): void {
+  // Each account list the cloud sends gives this computer's projects their
+  // "All projects" accounts (CAN-7661).
+  startMcpScopeAccountFills();
   const attempts = new McpOAuthAttempts((flowId) =>
     getMcpOAuthCoordinator().cancel(flowId),
   );
@@ -2805,11 +2902,7 @@ export function registerMcpServerHandlers(
 
   registerIpcHandler(
     MCP_SERVER_CHANNELS.GET_PROXY_STATE,
-    async (): Promise<McpProxyState> => {
-      const prefs = await readPreferencesFile();
-      proxy.setPreferredPort(prefs.mcpProxyPort);
-      return proxy.getState();
-    },
+    (): Promise<McpProxyState> => getProxyStateThroughCore(),
   );
 
   registerIpcHandler(
@@ -2818,30 +2911,7 @@ export function registerMcpServerHandlers(
       if (!isValidProxyPort(port)) {
         throw new Error('Port must be an integer between 1 and 65535.');
       }
-
-      const previous = await readPreferencesFile();
-      let persistedPort = false;
-      try {
-        await proxy.assertPortAvailable(port);
-        await writePreferencesFile({ mcpProxyPort: port });
-        persistedPort = true;
-        if (proxy.isRunning()) {
-          await proxy.updatePort(port);
-        } else {
-          proxy.setPreferredPort(port);
-        }
-      } catch (error: unknown) {
-        if (persistedPort) {
-          await writePreferencesFile({ mcpProxyPort: previous.mcpProxyPort });
-        }
-        if (!proxy.isRunning()) {
-          proxy.setPreferredPort(previous.mcpProxyPort);
-        }
-        throw error instanceof Error
-          ? error
-          : new Error('Could not apply MCP proxy port.');
-      }
-      return proxy.getState();
+      return applyProxyPortThroughCore(port);
     },
   );
 
@@ -3063,10 +3133,14 @@ export function registerMcpServerHandlers(
   );
   registerIpcHandler(
     MCP_SERVER_CHANNELS.GET_ACCOUNT,
-    async (_event, id: unknown): Promise<AccountMcpConnection> => {
+    async (event, id: unknown): Promise<AccountMcpConnection> => {
       assertAccountEnabled();
       validateId(id, 'MCP account connection id');
-      return getAccountMcpConnection(id);
+      return getAccountMcpConnectionOnRoute(
+        id,
+        accountWindowSenderId(event),
+        () => getAccountMcpConnection(id),
+      );
     },
   );
   registerIpcHandler(
@@ -3114,22 +3188,30 @@ export function registerMcpServerHandlers(
   registerIpcHandler(
     MCP_SERVER_CHANNELS.REMOVE_ACCOUNT,
     async (
-      _event,
+      event,
       id: unknown,
       options: unknown,
     ): Promise<RemoveAccountMcpConnectionResponse> => {
       assertAccountEnabled();
       validateId(id, 'MCP account connection id');
-      const result = await removeAccountMcpConnection(
-        id,
+      const parsed =
         z
           .object({ unlessConnected: z.boolean().optional() })
           .strict()
           .optional()
-          .parse(options) ?? {},
-      );
-      accountChanged();
-      return result;
+          .parse(options) ?? {};
+      try {
+        return await removeAccountMcpConnectionOnRoute(
+          id,
+          parsed,
+          accountWindowSenderId(event),
+          () => removeAccountMcpConnection(id, parsed),
+        );
+      } finally {
+        // An interrupted daemon removal may have completed: drop local
+        // account caches and bindings either way (CAN-9911 S12).
+        accountChanged();
+      }
     },
   );
   registerIpcHandler(
@@ -3140,36 +3222,110 @@ export function registerMcpServerHandlers(
   );
   registerIpcHandler(
     MCP_SERVER_CHANNELS.DISCONNECT_ACCOUNT,
-    async (_event, id: unknown): Promise<void> => {
+    async (event, id: unknown): Promise<void> => {
       assertAccountEnabled();
       validateId(id, 'MCP account connection id');
-      await disconnectAccountMcpConnection(id);
-      accountChanged();
+      try {
+        await disconnectAccountMcpConnectionOnRoute(
+          id,
+          accountWindowSenderId(event),
+          () => disconnectAccountMcpConnection(id),
+        );
+      } finally {
+        // An interrupted daemon disconnect may have completed: drop local
+        // account caches and bindings either way (CAN-9911 S12).
+        accountChanged();
+      }
     },
   );
   registerIpcHandler(
     MCP_SERVER_CHANNELS.SET_ACCOUNT_TOOLS,
     async (
-      _event,
+      event,
       id: unknown,
       tools: unknown,
     ): Promise<AccountMcpConnection> => {
       assertAccountEnabled();
       validateId(id, 'MCP account connection id');
-      const result = await setAccountMcpConnectionTools(
-        id,
-        z.array(z.string().min(1).max(256)).max(1000).nullable().parse(tools),
-      );
-      accountChanged();
-      return result;
+      const parsed = z
+        .array(z.string().min(1).max(256))
+        .max(1000)
+        .nullable()
+        .parse(tools);
+      try {
+        return await setAccountMcpConnectionToolsOnRoute(
+          id,
+          parsed,
+          accountWindowSenderId(event),
+          () => setAccountMcpConnectionTools(id, parsed),
+        );
+      } finally {
+        // An interrupted daemon tools.set may have applied: refresh local
+        // account state either way (CAN-9911 S12).
+        accountChanged();
+      }
     },
   );
   registerIpcHandler(
     MCP_SERVER_CHANNELS.LIST_ACCOUNT_UPSTREAM_TOOLS,
-    async (_event, id: unknown): Promise<AccountMcpUpstreamTool[]> => {
+    async (event, id: unknown): Promise<AccountMcpUpstreamTool[]> => {
       assertAccountEnabled();
       validateId(id, 'MCP account connection id');
-      return listAccountMcpUpstreamTools(id);
+      return listAccountMcpUpstreamToolsOnRoute(
+        id,
+        accountWindowSenderId(event),
+        () => listAccountMcpUpstreamTools(id),
+      );
+    },
+  );
+  // The Projects editor's "All projects" on this computer (CAN-8553).
+  const { claimId: scopeUuid, scopeKey: scopeKeySchema } =
+    McpScopeFillSchema.shape;
+  const scopeServerKey = z.string().min(1).max(256);
+  // Every project on this computer, of any scope.
+  const scopeProjectIds = z.array(z.string().min(1).max(256)).max(20_000);
+  registerIpcHandler(
+    MCP_SERVER_CHANNELS.READ_SCOPE_PROJECTS,
+    async (_event, request: unknown): Promise<McpScopeProjectsRead | null> => {
+      assertAccountEnabled();
+      const parsed = z
+        .strictObject({
+          serverKey: scopeServerKey,
+          scopeKey: scopeKeySchema,
+          projectIds: scopeProjectIds,
+          fresh: z.boolean().optional(),
+          releaseHold: scopeUuid.optional(),
+        })
+        .parse(request);
+      parsed.projectIds.forEach((id) => validateId(id, 'projectId'));
+      return readMcpScopeProjects(parsed);
+    },
+  );
+  registerIpcHandler(
+    MCP_SERVER_CHANNELS.EXCLUDE_SCOPE_CLAIM_PROJECTS,
+    async (_event, request: unknown): Promise<void> => {
+      assertAccountEnabled();
+      const parsed = z
+        .strictObject({
+          accountId: z.string().min(1).max(256),
+          scopeKey: scopeKeySchema,
+          serverKey: scopeServerKey,
+          claimId: scopeUuid,
+          expectedClaimId: scopeUuid.nullable(),
+          projects: z
+            .array(
+              z.strictObject({
+                projectId: z.string().min(1).max(256),
+                storedFill: z.unknown(),
+              }),
+            )
+            .max(MCP_SCOPE_CLAIM_EXCLUSIONS_MAX),
+        })
+        .parse(request);
+      parsed.projects.forEach(({ projectId }) =>
+        validateId(projectId, 'projectId'),
+      );
+      await excludeMcpScopeClaimProjects(parsed);
     },
   );
   registerIpcHandler(
@@ -3204,15 +3360,28 @@ export function registerMcpServerHandlers(
     MCP_SERVER_CHANNELS.LOAD_INDEX,
     // Records join device rows before account inventory nests matching
     // device copies under their account rows, so those copies keep them.
-    async (): Promise<McpServersIndexFile> =>
-      withAccountMcpInventory(
+    async (event): Promise<McpServersIndexFile> => {
+      const { value: device } = await loadMcpServerIndexInDaemon(
+        async () => ({
+          index: await readIndexWithUrlBackfill(),
+          backfilled: false,
+        }),
+        {
+          windowCall: isLocalWindowCall(event),
+          serializeDaemonCall: (fn) =>
+            configRepository.withExternalDiskMutation(fn),
+        },
+      );
+      if (device.backfilled) await notifyConfigIndexChanged();
+      return withAccountMcpInventory(
         withMcpHarnessInstalls(
-          await readIndexWithUrlBackfill(),
-          await harnessInstallStore
-            .read()
+          device.index,
+          await harnessInstallRecords
+            .list()
             .catch((): Record<string, never> => ({})),
         ),
-      ),
+      );
+    },
   );
 
   // One Add for every harness (CAN-6815). The renderer calls these only
@@ -3300,70 +3469,108 @@ export function registerMcpServerHandlers(
     },
   );
 
+  getDaemonMcpCuratedEvents().subscribe((event) => {
+    if (event.kind === 'curatedRefreshed') {
+      accountChanged();
+      return;
+    }
+    if (event.kind === 'authChanged') {
+      sendToAllWindows(MCP_SERVER_CHANNELS.AUTH_CHANGED);
+      return;
+    }
+    if (event.kind === 'serverRemoved') {
+      void notifyConfigIndexChanged().catch((error: unknown) => {
+        logMainProcessError('MCP inventory notification failed', error);
+      });
+    }
+  });
+
   registerIpcHandler(MCP_SERVER_CHANNELS.LIST_CURATED, async () =>
-    listCuratedMcpServers(),
+    listCuratedMcpServersInDaemon(),
   );
 
   registerIpcHandler(
     MCP_SERVER_CHANNELS.REFRESH_CURATED,
     async (): Promise<Awaited<ReturnType<typeof refreshCuratedMcpServers>>> => {
-      const catalog = await refreshCuratedMcpServers();
+      const catalog = await refreshCuratedMcpServersInDaemon(() =>
+        refreshCuratedMcpServers(),
+      );
       accountChanged();
       return catalog;
     },
   );
 
-  // Resolved logos persist across launches with the app's other caches.
-  configureRemoteImageDiskCache(getRemoteImageCacheDir());
   registerIpcHandler(
     MCP_SERVER_CHANNELS.RESOLVE_REMOTE_IMAGE,
-    async (_event, url: string, options?: unknown) =>
-      resolveRemoteImageDataUrl(
-        url,
+    async (_event, url: string, options?: unknown) => {
+      const enhanced =
         typeof options === 'object' &&
-          options !== null &&
-          'enhanced' in options &&
-          options.enhanced === true,
-      ),
+        options !== null &&
+        'enhanced' in options &&
+        options.enhanced === true;
+      return resolveRemoteImageInDaemon({ url, enhanced });
+    },
   );
 
-  registerIpcHandler(MCP_SERVER_CHANNELS.LIST_STATUS, async () =>
-    listMcpServerStatuses(),
-  );
+  registerIpcHandler(MCP_SERVER_CHANNELS.LIST_STATUS, async (event) => {
+    const { value: daemonStatuses, servedByDaemon } =
+      await listMcpServerStatusesInDaemon(listMcpServerStatuses, {
+        windowCall: isLocalWindowCall(event),
+      });
+    if (!servedByDaemon) return daemonStatuses;
+    for (const entry of daemonStatuses) {
+      if (entry.lastCheckedAt && shouldHydrateDaemonMcpServerHealth(entry)) {
+        const generation = getMcpServerHealthGeneration(entry.serverId);
+        recordMcpServerHealth(
+          {
+            serverId: entry.serverId,
+            status:
+              entry.reachability === 'unreachable' ? 'unhealthy' : 'healthy',
+            message:
+              entry.reachability === 'unreachable'
+                ? 'Server unreachable'
+                : 'Server is responding',
+            checkedAt: entry.lastCheckedAt,
+          },
+          generation,
+        );
+      }
+    }
+    if (!accountMcpConnectionsAvailable()) {
+      const needsLocalStatus = daemonStatuses.some(
+        daemonMcpServerStatusNeedsLocalResolution,
+      );
+      if (!needsLocalStatus) return daemonStatuses;
+    }
+    return listMcpServerStatuses();
+  });
 
   registerIpcHandler(
     MCP_SERVER_CHANNELS.LIST_ACCOUNT_CONNECTIONS,
-    async (): Promise<AccountMcpConnectionSummary[]> => {
+    async (event): Promise<AccountMcpConnectionSummary[]> => {
+      // A refresh renews main's account cache on either path, as on develop,
+      // so main's own readers (auth preflight, proxy binding) keep current
+      // rows when the daemon serves the window (CAN-9911).
       invalidateAccountMcpConnections();
-      const connections = await listAccountMcpConnections();
-      return connections.map(
-        ({
-          id,
-          serverKey,
-          configId,
-          displayName,
-          status,
-          kind,
-          authMode,
-          upstreamHost,
-          hasExtraHeaders,
-          label,
-          isDefault,
-        }): AccountMcpConnectionSummary => ({
-          id,
-          serverKey,
-          configId,
-          displayName,
-          status,
-          kind,
-          ...(authMode === undefined ? {} : { authMode }),
-          ...(upstreamHost === undefined ? {} : { upstreamHost }),
-          ...(hasExtraHeaders === undefined ? {} : { hasExtraHeaders }),
-          // Several accounts per connector (CAN-6226); absent on older clouds.
-          ...(label ? { label } : {}),
-          ...(isDefault === undefined ? {} : { isDefault }),
-        }),
+      const account = peekCanopyCloudAccountId();
+      let inProcess = false;
+      const connections = await listAccountMcpConnectionsOnRoute(
+        accountWindowSenderId(event),
+        () => {
+          inProcess = true;
+          return listAccountMcpConnectionSummaries();
+        },
       );
+      if (inProcess) return connections;
+      // Awaited like develop's list, so the cache is ready when the window
+      // gets its answer; a failed renewal leaves the cache empty, as a failed
+      // develop refresh did, without failing the daemon's answer.
+      await listAccountMcpConnections().catch(() => undefined);
+      // An account switch while the cache renewed makes these rows another
+      // account's: refuse them, as develop's list does on a switch.
+      if (peekCanopyCloudAccountId() !== account)
+        throw new AccountMcpConnectionError('account-changed');
+      return connections;
     },
   );
 
@@ -3371,11 +3578,16 @@ export function registerMcpServerHandlers(
   // Replies never carry stored secrets (CAN-4411); see server-secret-view.
   registerIpcHandler(
     MCP_SERVER_CHANNELS.LOAD_SERVER,
-    async (_event, id: string): Promise<McpServerFileView> => {
+    async (event, id: string): Promise<McpServerFileView> => {
       if (!id || !SAFE_ID_RE.test(id)) {
         throw new Error(`Invalid MCP server id: ${id}`);
       }
-      return projectMcpServerFile(await readServer(id));
+      const { value } = await loadMcpServerInDaemon(
+        id,
+        async () => projectMcpServerFile(await readServer(id)),
+        { windowCall: isLocalWindowCall(event) },
+      );
+      return value;
     },
   );
 
@@ -3394,14 +3606,91 @@ export function registerMcpServerHandlers(
           : undefined;
       const scope =
         requested === undefined ? undefined : captureHarnessSaveScope();
-      const saved = await saveMcpServer(server, local ? 'local' : 'controller');
+      const sender: 'local' | 'controller' = local ? 'local' : 'controller';
+      const isUpdate = Boolean(server.definition.id);
+      let savedInProcess: McpServerFile | undefined;
+      const { value: projected, servedByDaemon } = await saveMcpServerInDaemon(
+        {
+          definition: server.definition,
+          configs: server.configs,
+          ...(server.accountConnectionId !== undefined
+            ? { accountConnectionId: server.accountConnectionId }
+            : {}),
+          ...(server.accountRouting !== undefined
+            ? { accountRouting: server.accountRouting }
+            : {}),
+          sender,
+        },
+        async (assignedId) => {
+          const fallbackRequest =
+            !isUpdate && assignedId
+              ? {
+                  ...server,
+                  definition: { ...server.definition, id: assignedId },
+                }
+              : server;
+          savedInProcess = await saveMcpServer(
+            fallbackRequest,
+            sender,
+            isUpdate,
+          );
+          return projectMcpServerFile(savedInProcess);
+        },
+        {
+          windowCall: isLocalWindowCall(event),
+          serializeDaemonCall: (assignedId, fn) =>
+            configRepository.withServerMutation(assignedId, () =>
+              configRepository.withExternalDiskMutation(fn),
+            ),
+          ...(!isUpdate
+            ? {
+                reconcileAfterSendFailure: (
+                  assignedId: string,
+                ): Promise<McpServerFileView | undefined> =>
+                  configRepository.withServerMutation(assignedId, async () => {
+                    const existing =
+                      await configRepository.readServerForMutation(assignedId);
+                    if (!existing) return undefined;
+                    const index = await configRepository.readIndex();
+                    if (
+                      !index.servers.some((entry) => entry.id === assignedId)
+                    ) {
+                      return undefined;
+                    }
+                    return projectMcpServerFile(existing);
+                  }),
+              }
+            : {}),
+        },
+      );
+      if (servedByDaemon) {
+        const savedId = projected.server.definition.id;
+        if (isUpdate) {
+          await resyncMcpServerHarnessInstalls(
+            harnessInstallDeps,
+            savedId,
+          ).catch((error: unknown) => {
+            logMainProcessWarn(
+              '[mcp-harness-installs]',
+              `Could not update the install record: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          });
+        }
+        await notifyConfigIndexChanged();
+        savedInProcess =
+          scope?.isCurrent() &&
+          scope.identity === requested?.harnessInstallAccountId
+            ? await readServer(savedId).catch((): undefined => undefined)
+            : undefined;
+      }
       const harnessInstallReceipt =
+        savedInProcess &&
         scope?.isCurrent() &&
         scope.identity === requested?.harnessInstallAccountId
-          ? scope.receipt(saved)
+          ? scope.receipt(savedInProcess)
           : undefined;
       return {
-        ...projectMcpServerFile(saved),
+        ...projected,
         ...(harnessInstallReceipt === undefined
           ? {}
           : { harnessInstallReceipt }),
@@ -3428,21 +3717,100 @@ export function registerMcpServerHandlers(
   // Delete server
   registerIpcHandler(
     MCP_SERVER_CHANNELS.DELETE_SERVER,
-    async (_event, id: string) => {
+    async (event, id: string) => {
       if (!id || !SAFE_ID_RE.test(id)) {
         throw new Error(`Invalid MCP server id: ${id}`);
       }
-      await configRepository.withServerMutation(id, () =>
-        deleteMcpServerAndOAuthTokens(id),
-      );
+      await configRepository.withServerMutation(id, async () => {
+        const plan = await prepareStrictDeviceRemoval(id);
+        let servedByDaemon = false;
+        try {
+          ({ servedByDaemon } = await deleteMcpServerInDaemon(
+            id,
+            () => deleteMcpServerAndOAuthTokens(id, plan),
+            {
+              windowCall: isLocalWindowCall(event),
+              serializeDaemonCall: (fn) =>
+                configRepository.withExternalDiskMutation(fn),
+            },
+          ));
+        } catch (error) {
+          // A refused, unavailable or unconfirmed delete leaves the stored
+          // sign-in untouched (CAN-9913 7.11ap).
+          if (!(error instanceof McpOrdinaryRemovalError)) throw error;
+          const phase =
+            error.phase === 'preflight'
+              ? 'removalPreflight'
+              : error.phase === 'revalidation'
+                ? 'removalRevalidation'
+                : error.phase;
+          throw recordMcpRefRewriteFailure(
+            error,
+            phase,
+            error.phase === 'preflight' && error.effects === 'none'
+              ? 'removalRefused'
+              : 'retirementFailed',
+          );
+        }
+        if (servedByDaemon) {
+          // The daemon confirmed the delete; only main holds the OAuth
+          // tokens, so clear them now. The in-process path clears its own.
+          const cleared = await Promise.allSettled(
+            plan.configIds.map((configId) => clearMcpOAuthToken(id, configId)),
+          );
+          await forgetMcpServerHarnessInstalls(harnessInstallRecords, id).catch(
+            (error: unknown) => {
+              logMainProcessError('MCP harness install cleanup failed', error);
+            },
+          );
+          await notifyConfigIndexChanged().catch((error: unknown) => {
+            logMainProcessError('MCP inventory notification failed', error);
+          });
+          if (cleared.some((entry) => entry.status === 'rejected')) {
+            throw recordMcpRefRewriteFailure(
+              new McpOrdinaryRemovalError(
+                'tokenClear',
+                'unknown',
+                'credentials_failed',
+              ),
+              'tokenClear',
+              'retirementFailed',
+            );
+          }
+        }
+      });
     },
   );
+
+  const canProbeInDaemon = async (
+    serverId: string,
+    configId: string | undefined,
+  ): Promise<boolean> => {
+    try {
+      const resolved = await resolveDefinitionForTest(serverId, configId);
+      const oauthRevision = resolved.config
+        ? await getMcpOAuthTokenRevision(serverId, resolved.config.id)
+        : undefined;
+      const handler =
+        resolved.definition.type === 'http'
+          ? await resolveStandaloneHttpHandler(resolved.baseDefinition)
+          : undefined;
+      return isMcpServerDaemonProbeEligible({
+        type: resolved.definition.type,
+        handler,
+        hasConfig: resolved.config !== undefined,
+        oauthRevision,
+      });
+    } catch {
+      return false;
+    }
+  };
 
   // Health check
   registerIpcHandler(
     MCP_SERVER_CHANNELS.CHECK_HEALTH,
     async (
-      _event,
+      event,
       serverId: string,
       configId?: string,
     ): Promise<McpServerHealthCheckResult> => {
@@ -3453,41 +3821,58 @@ export function registerMcpServerHandlers(
         throw new Error(`Invalid MCP server config id: ${configId}`);
       }
 
-      const startTime = Date.now();
-      const resolved = await resolveDefinitionForTest(serverId, configId);
-      const { definition: def, baseDefinition, config } = resolved;
+      const runInProcess = async (): Promise<McpServerHealthCheckResult> => {
+        const startTime = Date.now();
+        const resolved = await resolveDefinitionForTest(serverId, configId);
+        const { definition: def, baseDefinition, config } = resolved;
 
-      let result: McpServerHealthCheckResult;
-      let healthGeneration: number;
-      if (def.type === 'http') {
-        const handler = await resolveStandaloneHttpHandler(baseDefinition);
-        // Local handlers probe the endpoint directly; account handlers use
-        // a temporary loopback route that supplies the cloud credential.
-        const probeDefinition =
-          handler === 'canopy' && config
-            ? await withStoredOAuthAuthorization(def, config)
-            : def;
-        healthGeneration = getMcpServerHealthGeneration(serverId);
-        const run = (
-          probe: McpServerDefinitionData,
-        ): ReturnType<typeof checkHttpHealth> =>
-          checkHttpHealth(serverId, config?.id ?? configId, probe, startTime);
-        result =
-          handler === 'account' && config
-            ? await withAccountMcpProxy(
-                baseDefinition,
-                config,
-                getMcpHttpProxyService(),
-                (await readPreferencesFile()).mcpProxyPort,
-                run,
-              )
-            : await run(probeDefinition);
-      } else {
-        healthGeneration = getMcpServerHealthGeneration(serverId);
-        result = await checkCommandHealth(serverId, configId, def, startTime);
+        let result: McpServerHealthCheckResult;
+        let healthGeneration: number;
+        if (def.type === 'http') {
+          const handler = await resolveStandaloneHttpHandler(baseDefinition);
+          // Local handlers probe the endpoint directly; account handlers use
+          // a temporary loopback route that supplies the cloud credential.
+          const probeDefinition =
+            handler === 'canopy' && config
+              ? await withStoredOAuthAuthorization(def, config)
+              : def;
+          healthGeneration = getMcpServerHealthGeneration(serverId);
+          const run = (
+            probe: McpServerDefinitionData,
+          ): ReturnType<typeof checkHttpHealth> =>
+            checkHttpHealth(serverId, config?.id ?? configId, probe, startTime);
+          result =
+            handler === 'account' && config
+              ? await withAccountMcpProxy(
+                  baseDefinition,
+                  config,
+                  getMcpHttpProxyService(),
+                  (await readPreferencesFile()).mcpProxyPort,
+                  run,
+                )
+              : await run(probeDefinition);
+        } else {
+          healthGeneration = getMcpServerHealthGeneration(serverId);
+          result = await checkCommandHealth(serverId, configId, def, startTime);
+        }
+        recordMcpServerHealth(result, healthGeneration);
+        return result;
+      };
+
+      if (!(await canProbeInDaemon(serverId, configId))) {
+        return runInProcess();
       }
-      recordMcpServerHealth(result, healthGeneration);
-      return result;
+      const healthGeneration = getMcpServerHealthGeneration(serverId);
+      const { value, servedByDaemon } = await checkMcpServerHealthInDaemon(
+        serverId,
+        configId,
+        runInProcess,
+        { windowCall: isLocalWindowCall(event) },
+      );
+      if (servedByDaemon) {
+        recordMcpServerHealth(value, healthGeneration);
+      }
+      return value;
     },
   );
 
@@ -3501,8 +3886,34 @@ export function registerMcpServerHandlers(
     ): Promise<
       McpServerTestConnectionResult | VerifyMcpOAuthConnectionResult
     > => {
-      if (typeof serverId === 'string')
-        return testMcpServerConnection(serverId, configId);
+      if (typeof serverId === 'string') {
+        if (!serverId || !SAFE_ID_RE.test(serverId)) {
+          throw new Error(`Invalid MCP server id: ${serverId}`);
+        }
+        if (configId && !SAFE_ID_RE.test(configId)) {
+          throw new Error(`Invalid MCP server config id: ${configId}`);
+        }
+        if (!(await canProbeInDaemon(serverId, configId))) {
+          return testMcpServerConnection(serverId, configId);
+        }
+        const healthGeneration = getMcpServerHealthGeneration(serverId);
+        const { value, servedByDaemon } = await testMcpServerConnectionInDaemon(
+          serverId,
+          configId,
+          () => testMcpServerConnection(serverId, configId),
+          { windowCall: isLocalWindowCall(event) },
+        );
+        if (
+          servedByDaemon &&
+          recordMcpServerHealth(
+            healthFromConnectionTest(value),
+            healthGeneration,
+          )
+        ) {
+          notifyDesktopInventoryChanged(['mcp_servers']);
+        }
+        return value;
+      }
       const target = deviceOAuthVerification.parse(serverId);
       assertLocalOAuthCaller(event);
       if (event.sender.isDestroyed()) return { status: 'failed' };
@@ -3563,7 +3974,7 @@ export function registerMcpServerHandlers(
   registerIpcHandler(
     MCP_SERVER_CHANNELS.GET_TOOLS,
     async (
-      _event,
+      event,
       serverId: string,
       configId?: string,
     ): Promise<McpServerToolsCacheEntry | null> => {
@@ -3614,22 +4025,75 @@ export function registerMcpServerHandlers(
         throw new Error(`Config ${configId} not found on server ${serverId}`);
       }
       if (!config) return null;
-      return getMcpToolsCacheEntry(
+      const oauthRevision = await getMcpOAuthTokenRevision(serverId, config.id);
+      const indexEntry = await readMcpAccountIndexEntry(serverId);
+      const preferences = await readPreferencesFile();
+      const effectiveHandler = getMcpHttpAuthDefault(
+        file.server.definition,
+        indexEntry,
+        preferences.mcpHttpAuthDefaultHandler ?? DEFAULT_MCP_HTTP_AUTH_HANDLER,
+      );
+      if (effectiveHandler === 'account') {
+        return getMcpToolsCacheEntry(
+          serverId,
+          config.id,
+          await mcpToolsSourceFingerprint(
+            file.server.definition,
+            config,
+            oauthRevision,
+          ),
+        );
+      }
+      const { value } = await getMcpServerToolsInDaemon(
         serverId,
         config.id,
-        await mcpToolsSourceFingerprint(
-          file.server.definition,
-          config,
-          await getMcpOAuthTokenRevision(serverId, config.id),
-        ),
+        oauthRevision,
+        async () =>
+          getMcpToolsCacheEntry(
+            serverId,
+            config.id,
+            await mcpToolsSourceFingerprint(
+              file.server.definition,
+              config,
+              oauthRevision,
+            ),
+          ),
+        { windowCall: isLocalWindowCall(event) },
       );
+      return value;
     },
   );
 
   registerIpcHandler(
     MCP_SERVER_CHANNELS.LIST_DETECTED,
-    async (_event, request: ListDetectedMcpServersRequest) =>
-      listDetectedMcpServersForSelections(request.selections),
+    async (event, request: ListDetectedMcpServersRequest) => {
+      const selections = request.selections;
+      if (await selectionNeedsMainOnlyDetectedInventory(selections)) {
+        return listDetectedMcpServersForSelections(selections);
+      }
+      const { value, servedByDaemon } = await listDetectedMcpServersInDaemon(
+        {
+          collectionIds: selections.collectionIds,
+          ...(selections.bundleIds !== undefined
+            ? { bundleIds: selections.bundleIds }
+            : {}),
+          pluginRefs: selections.pluginRefs,
+          ...(selections.mcpServerRefs !== undefined
+            ? { mcpServerRefs: selections.mcpServerRefs }
+            : {}),
+          ...(selections.mcpHttpAuthPreferences !== undefined
+            ? { mcpHttpAuthPreferences: selections.mcpHttpAuthPreferences }
+            : {}),
+        },
+        () => listDetectedMcpServersForSelections(selections),
+        { windowCall: isLocalWindowCall(event) },
+      );
+      if (!servedByDaemon) return value;
+      return {
+        servers: await overlayDetectedStandaloneOAuthState(value.servers),
+        warnings: value.warnings,
+      };
+    },
   );
 
   registerIpcHandler(

@@ -12,6 +12,7 @@ import {
 import { refusingExecutionSecretSource } from '@canopy/core-runtime/node/execution-secrets';
 import { pipelineLaunchRefusedError } from '@canopy/core-runtime/node/pipeline';
 import {
+  PIPELINE_HOST_CONTROL_DEFINITIONS,
   PIPELINE_HOST_DEFINITIONS,
   createPipelineHostModule,
   prepareNativePipelineSurvival,
@@ -46,8 +47,14 @@ export const DAEMON_PIPELINE_HOST_BUDGET: ExecutionHostBudget = {
   rssMb: 2048,
 };
 
-/** Every `worker.pipeline.*` operation the daemon serves (CAN-5086). */
-export const DAEMON_PIPELINE_DEFINITIONS = PIPELINE_HOST_DEFINITIONS;
+/** Every `worker.pipeline.*` operation the daemon serves (CAN-5086, CAN-9910 S3). */
+export const DAEMON_PIPELINE_DEFINITIONS = {
+  ...PIPELINE_HOST_DEFINITIONS,
+  instructions: {
+    ...PIPELINE_HOST_DEFINITIONS.instructions,
+    ...PIPELINE_HOST_CONTROL_DEFINITIONS,
+  },
+};
 
 export interface DaemonPipelineOptions {
   /** Launches budgeted execution hosts: the daemon relaunched in entry mode. */
@@ -242,13 +249,14 @@ async function resolveLaunch(
 }
 
 /**
- * `worker.pipeline.execution.*` over a supervised pipeline host (CAN-5086):
- * start, get (with its detail, CAN-6117), list, cancel and events for
- * host-local launches its leased clients send. Recovery controls, the sweep and the checkpoint are not served
- * (D10). Host steps are settled by the daemon's owner over
- * `worker.pipeline.hostRequests` (CAN-5771). Phase 5 checkpoints every running execution, then stops
- * the host; running executions hold the daemon up until then (D15). The
- * composition is the one the cloud runner shares (CAN-6173).
+ * `worker.pipeline.*` over a supervised pipeline host (CAN-5086, CAN-9910 S3):
+ * start, get (with its detail, CAN-6117), list, cancel, events, resume, retry,
+ * matrixJob.retry and matrixVariant.cancel for host-local launches from
+ * leased clients. Only the owner can sweep or checkpoint. The owner also
+ * settles host steps over `worker.pipeline.hostRequests` (CAN-5771). Phase 5 checkpoints
+ * every running execution, then stops the host; running executions hold the
+ * daemon up until then (D15). The composition is the one the cloud runner
+ * shares (CAN-6173).
  */
 export function createDaemonPipelineModule(
   options: DaemonPipelineOptions,
@@ -333,6 +341,7 @@ export function createDaemonPipelineModule(
     supervisor,
     ...(options.owner && { owner: options.owner }),
     secrets: refusingExecutionSecretSource,
+    serveControls: true,
     stopHosts: async (): Promise<void> => {
       await options.hosts.shutdown();
       await options.shutdown?.();

@@ -934,6 +934,22 @@ export function hasChatAuthoredPayload(state: FormState): boolean {
 }
 
 /**
+ * CAN-9862: the chat of a usage check ("Resume chat when … is back"), found
+ * by the same test as main's `isUsageResumeAction`; `undefined` for any other
+ * automation. The check was made for one chat's interruption and main
+ * refuses a save that changes its chat, so the form shows this destination
+ * read-only instead of the Target controls.
+ */
+export function usageCheckFormTarget(
+  state: FormState,
+): WorktreeSessionTarget | undefined {
+  return state.actionType === 'worktree_session_prompt' &&
+    state.resumeWhen === 'provider_usage_clear'
+    ? state.worktreeSessionTarget
+    : undefined;
+}
+
+/**
  * The workspace a workspace-category form state targets. `standalone_prompt`
  * stores the cowork workspace id in `chatProjectId` (cowork workspaces ARE
  * the standalone chat projects); `worktree_session_prompt` carries it on the

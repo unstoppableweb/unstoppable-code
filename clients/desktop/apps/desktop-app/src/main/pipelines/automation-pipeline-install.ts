@@ -23,7 +23,7 @@ import type {
   Pipeline,
   PipelineInfo,
 } from '@canopy/execution-engine/types/pipeline';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type { PipelineDefinitionInstall } from '@canopy/core-runtime/node/pipeline';
 import { SHARED_AUTOMATION_ACTION_PIPELINE_KEY } from '@canopy/protocol/automations';
 import {
@@ -262,6 +262,14 @@ async function planAutomationPipelines(
     existingPipelines?: AutomationExistingPipelineInstall[];
   },
   options: AutomationPipelineInstallOptions,
+  /**
+   * Runs once the package's pipelines are read and checked, before any
+   * decision on where they go (Stage A's pin step).
+   */
+  beforeDecide?: (
+    documents: readonly PackagedPipelineDocument[],
+    packageDigest: string,
+  ) => Promise<void>,
 ): Promise<PlannedAutomationPipelines> {
   const download = await downloadAutomationCapabilityPackage(request);
   const resources = packagedPipelineResources(download.manifest);
@@ -280,20 +288,28 @@ async function planAutomationPipelines(
   // A recorded pipeline edited since it was installed refuses the whole
   // install, before anything is written. One that already has the new YAML
   // is not an edit.
-  for (const [key, recorded] of Array.from(recordedByKey)) {
-    const current = currentPipelineHash(recorded.localPipelineId);
-    if (
-      current !== undefined &&
-      current !== recorded.expectedContentHash &&
-      current !== resourceByKey.get(key)?.pipelineContentHash
-    ) {
-      throw new Error(AUTOMATION_PIPELINE_LOCAL_CHANGES_MESSAGE);
+  const assertRecordedUnedited = (): void => {
+    for (const [key, recorded] of Array.from(recordedByKey)) {
+      const current = currentPipelineHash(recorded.localPipelineId);
+      if (
+        current !== undefined &&
+        current !== recorded.expectedContentHash &&
+        current !== resourceByKey.get(key)?.pipelineContentHash
+      ) {
+        throw new Error(AUTOMATION_PIPELINE_LOCAL_CHANGES_MESSAGE);
+      }
     }
-  }
+  };
+  assertRecordedUnedited();
   const packagePath = await cacheAutomationCapabilityPackage(download);
   const documents: PackagedPipelineDocument[] = [];
   for (const resource of resources) {
     documents.push(await readPackagedPipeline(packagePath, resource));
+  }
+  if (beforeDecide) {
+    await beforeDecide(documents, download.digest);
+    // It may take a while (a download): check the recorded pipelines again.
+    assertRecordedUnedited();
   }
 
   // Decide where each pipeline goes, still without writing.
@@ -366,7 +382,32 @@ export async function installAutomationPipelines(
     const committed: CommittedMarkerClear[] = [];
     const response = await installPlannedAutomationPipelines(
       intent,
-      await planAutomationPipelines(request, options),
+      await planAutomationPipelines(
+        request,
+        options,
+        // CAN-10044 rule C3: the packaged workflow's pinned plugins install
+        // before any pipeline, record or file is written; a refused pin
+        // refuses the whole stage.
+        async (documents, packageDigest) => {
+          const { installPackagedWorkflowPluginPins } =
+            await import('../automations/shared-automation-install');
+          const action = documents.find(
+            (document) =>
+              document.key === SHARED_AUTOMATION_ACTION_PIPELINE_KEY,
+          );
+          await installPackagedWorkflowPluginPins({
+            remoteId: request.remoteId,
+            source:
+              request.source ?? (request.publicShare ? 'public' : 'shared'),
+            // IPC input: anything but text is an older caller's "none".
+            ...(typeof request.shareContentHash === 'string'
+              ? { shareContentHash: request.shareContentHash }
+              : {}),
+            packageDigest,
+            ...(action ? { action } : {}),
+          });
+        },
+      ),
       committed,
     );
     await intent.finish(committed);

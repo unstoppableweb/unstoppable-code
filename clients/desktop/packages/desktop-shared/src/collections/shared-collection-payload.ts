@@ -43,7 +43,11 @@ import {
   isBuiltInPluginMarketplaceId,
   type PluginInfo,
 } from '@canopy/execution-engine/types/plugins';
-import { parseShareableGitHubSource } from '@canopy/execution-engine/plugin-refs';
+import {
+  listedPluginName,
+  parseShareableGitHubSource,
+  type SharedPluginRow,
+} from '@canopy/execution-engine/plugin-refs';
 import type { PipelinePackageEnvironmentRequirement } from '@canopy/protocol/pipelines';
 
 export { MCP_SHARE_BLOCKED_MESSAGE };
@@ -330,8 +334,11 @@ export interface ConvertLocalCollectionInput {
   config: CollectionConfig;
   /** Local custom-skill metadata catalog (from `window.skills.loadSkills`). */
   installedSkills: InstalledSkillInfo[];
-  /** Marketplace catalog used to resolve portable plugin refs. */
-  marketplaces: Array<{ id: string; sourceUrl: string }>;
+  /**
+   * Marketplace catalog used to resolve portable plugin refs. Its `plugins`
+   * give a plugin's listed name (CAN-10032).
+   */
+  marketplaces: ReadonlyArray<CollectionShareMarketplace>;
   /**
    * Optional plugin catalog used to look up plugin metadata when only the
    * marketplace id is recorded (current local Collections store
@@ -451,9 +458,16 @@ function skillRefToEditable(
   };
 }
 
+/** A marketplace as a Collection share reads it. */
+export interface CollectionShareMarketplace {
+  readonly id: string;
+  readonly sourceUrl: string;
+  readonly plugins?: readonly SharedPluginRow[];
+}
+
 function pluginRefToEditable(
   ref: CollectionPluginRef,
-  marketplaces: Array<{ id: string; sourceUrl: string }>,
+  marketplaces: ReadonlyArray<CollectionShareMarketplace>,
 ): EditableCollectionItem {
   const marketplace = marketplaces.find(
     (candidate) => candidate.id === ref.marketplaceId,
@@ -463,6 +477,13 @@ function pluginRefToEditable(
       `Cannot share Collection: marketplace for plugin "${ref.pluginName}" is not installed locally.`,
     );
   }
+  // Named as its marketplace lists it, which another computer can install
+  // (CAN-10032).
+  const row = marketplace.plugins?.find(({ name }) => name === ref.pluginName);
+  const pluginName =
+    row === undefined
+      ? ref.pluginName
+      : listedPluginName(row).trim() || ref.pluginName;
   if (
     isBuiltInPluginMarketplaceId(marketplace.id) ||
     marketplace.sourceUrl === BUILTIN_PLUGIN_MARKETPLACE_SOURCE_URL
@@ -470,7 +491,7 @@ function pluginRefToEditable(
     return {
       kind: 'external_plugin',
       marketplace: { type: 'builtin', id: 'app' },
-      pluginName: ref.pluginName,
+      pluginName,
     };
   }
   // STRICT parse, not the permissive `parseGitHubRepo`: a shared Collection is
@@ -488,7 +509,7 @@ function pluginRefToEditable(
   return {
     kind: 'external_plugin',
     marketplace: { type: 'github', repo },
-    pluginName: ref.pluginName,
+    pluginName,
   };
 }
 

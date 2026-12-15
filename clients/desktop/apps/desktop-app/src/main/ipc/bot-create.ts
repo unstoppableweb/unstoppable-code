@@ -18,7 +18,7 @@
  */
 import type { IpcMainInvokeEvent } from 'electron';
 import { z } from 'zod';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type {
   BotCreateFailureReason,
   BotCreateResponse,
@@ -33,6 +33,7 @@ import {
   BOT_PLACEMENT_MAX_PINS,
   BotDescriptionSchema,
   BotGlyphSchema,
+  BotGlyphWriteSchema,
   BotNameSchema,
   type BotRecord,
   type CanopyCallerDescriptor,
@@ -58,8 +59,8 @@ const PERSON_CALLER: CanopyCallerDescriptor = {
   grants: [BOT_GRANTS.read, BOT_GRANTS.write],
 };
 
-/** The dialog's request, also journaled by a legacy task migration. */
-export const BotCreateRequestSchema = z.strictObject({
+/** The dialog's request shape; extended with write-time glyph rules below. */
+const BotCreateRequestSchema = z.strictObject({
   idempotencyKey: z
     .string()
     .min(8)
@@ -71,7 +72,16 @@ export const BotCreateRequestSchema = z.strictObject({
   pins: z.array(z.string().min(1).max(512)).max(BOT_PLACEMENT_MAX_PINS),
   instructions: z.string().max(BOT_CREATE_MAX_INSTRUCTIONS_LENGTH).optional(),
 });
-export type BotCreateFields = z.output<typeof BotCreateRequestSchema>;
+type BotCreateFields = z.output<typeof BotCreateRequestSchema>;
+
+/**
+ * The request as it first arrives from the dialog: its glyph meets the write
+ * rule. The journal keeps the lenient schema above, so a migration journaled
+ * before the rule still reads.
+ */
+export const BotCreateEntryRequestSchema = BotCreateRequestSchema.extend({
+  glyph: BotGlyphWriteSchema.optional(),
+});
 
 /** Registry refusals the dialog shows as they are. */
 const REGISTRY_REASONS: readonly BotCreateFailureReason[] = [
@@ -83,9 +93,9 @@ const REGISTRY_REASONS: readonly BotCreateFailureReason[] = [
 
 /** What creating a Bot as the person reads and writes. */
 export interface BotCreateDependencies {
-  runtime: () => Pick<DesktopCanopyDispatcher, 'instruction'>;
-  readInstructions: (botId: BotId) => Promise<AppAdvisorClaudeMdLoadResponse>;
-  saveInstructions: (
+  runtime: () => Pick<DesktopCanopyDispatcher, 'instruction' | 'query'>;
+  readInstructions?: (botId: BotId) => Promise<AppAdvisorClaudeMdLoadResponse>;
+  saveInstructions?: (
     botId: BotId,
     request: AppAdvisorClaudeMdSaveRequest,
   ) => Promise<unknown>;
@@ -154,22 +164,44 @@ export async function createBotAsPerson(
 }
 
 /** Saves the person's text unless the home already holds it; false on failure. */
-export async function saveBotInstructionsAsPerson(
+async function saveBotInstructionsAsPerson(
   dependencies: Pick<
     BotCreateDependencies,
     'readInstructions' | 'saveInstructions'
-  >,
+  > & { readonly runtime?: BotCreateDependencies['runtime'] },
   botId: BotId,
   instructions: string | undefined,
 ): Promise<boolean> {
   if (instructions === undefined) return true;
   try {
-    const current = await dependencies.readInstructions(botId);
-    if (current.content !== instructions)
-      await dependencies.saveInstructions(botId, {
-        content: instructions,
-        revision: current.revision,
-      });
+    if (dependencies.readInstructions && dependencies.saveInstructions) {
+      const current = await dependencies.readInstructions(botId);
+      if (current.content !== instructions)
+        await dependencies.saveInstructions(botId, {
+          content: instructions,
+          revision: current.revision,
+        });
+      return true;
+    }
+    if (!dependencies.runtime) return false;
+    const runtime = dependencies.runtime();
+    const current = await runtime.query(
+      'core.bots.settings.get',
+      { botId },
+      { caller: PERSON_CALLER },
+    );
+    if (current.instructions.content !== instructions) {
+      await runtime.instruction(
+        'core.bots.settings.save',
+        {
+          botId,
+          kind: 'instructions',
+          content: instructions,
+          revision: current.instructions.revision,
+        },
+        { caller: PERSON_CALLER },
+      );
+    }
     return true;
   } catch {
     return false;
@@ -182,7 +214,7 @@ export function createBotCreateHandler(
   return async (event, request) => {
     if (!dependencies.isTrustedSender(event))
       throw new Error('New Bot creates only in this computer’s app window.');
-    const parsed = BotCreateRequestSchema.safeParse(request);
+    const parsed = BotCreateEntryRequestSchema.safeParse(request);
     if (!parsed.success) throw new Error('Invalid New Bot request.');
     if (!dependencies.isEnabled())
       return { ok: false, reason: 'experiment_off' };

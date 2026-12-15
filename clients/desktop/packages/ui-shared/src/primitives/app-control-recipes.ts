@@ -70,19 +70,18 @@ export const APP_CONTROL_RECIPES = {
     'focus-ring flex min-w-0 flex-1 items-center gap-2 rounded-row text-left',
   'sidebar-worktree-reorder':
     'focus-ring h-4 w-4 cursor-grab rounded active:cursor-grabbing',
-  'summary-preview-open':
-    'focus-ring flex w-full cursor-pointer flex-col gap-2 text-left',
+  'summary-preview-open': 'focus-ring flex w-full flex-col gap-2 text-left',
   'team-open':
-    'flex w-full cursor-pointer flex-wrap items-center justify-between gap-3 rounded-md border px-4 py-3 text-left transition-colors hover:bg-secondary',
+    'flex w-full flex-wrap items-center justify-between gap-3 rounded-md border px-4 py-3 text-left transition-colors hover:bg-secondary',
   'transcript-file-open':
-    'focus-ring inline cursor-pointer break-all rounded-sm disabled:cursor-progress fg-accent underline decoration-accent/30 decoration-1 underline-offset-4 transition-[text-decoration-color] hover:decoration-current focus-visible:decoration-current',
+    'focus-ring inline break-all rounded-sm disabled:cursor-progress fg-accent underline decoration-accent/30 decoration-1 underline-offset-4 hover:decoration-current focus-visible:decoration-current',
   'work-row-drawer-header':
-    'focus-visible:outline focus-visible:outline-1 focus-visible:outline-fg-quaternary focus-visible:-outline-offset-1 outline-none group/header flex h-9 min-w-0 flex-1 items-center gap-2.5 text-left rounded-drawer-row pl-2.75',
+    'focus-visible:outline focus-visible:outline-1 focus-visible:outline-line-focus focus-visible:-outline-offset-1 outline-none group/header flex h-9 min-w-0 flex-1 items-center gap-2.5 text-left rounded-drawer-row pl-2.75',
   'work-row-modal-header':
-    'focus-visible:outline focus-visible:outline-1 focus-visible:outline-fg-quaternary focus-visible:-outline-offset-1 outline-none group/header flex h-9 min-w-0 flex-1 items-center gap-2.5 text-left rounded-lg pl-3',
+    'focus-visible:outline focus-visible:outline-1 focus-visible:outline-line-focus focus-visible:-outline-offset-1 outline-none group/header flex h-9 min-w-0 flex-1 items-center gap-2.5 text-left rounded-lg pl-3',
   'work-row-open-overlay':
-    'focus-visible:outline focus-visible:outline-1 focus-visible:outline-fg-quaternary focus-visible:-outline-offset-1 outline-none absolute inset-0 rounded-drawer-row',
-  'workflow-run-open': 'absolute inset-0 cursor-pointer rounded-lg',
+    'focus-visible:outline focus-visible:outline-1 focus-visible:outline-line-focus focus-visible:-outline-offset-1 outline-none absolute inset-0 rounded-drawer-row',
+  'workflow-run-open': 'absolute inset-0 rounded-lg',
   'workflow-step-open': 'focus-ring flex min-w-0 flex-1 rounded-sm',
   'activity-group-disclosure-compact': `focus-ring flex ${COMPACT_ACTIVITY_ITEM_CLASS_NAME} fg-primary pointer-coarse:min-h-11`,
   'profile-photo-edit-private': `group relative rounded-full disabled:cursor-not-allowed ${REPLAY_BLOCK_CLASS}`,

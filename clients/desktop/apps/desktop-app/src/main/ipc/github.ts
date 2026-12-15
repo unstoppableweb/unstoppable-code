@@ -1,4 +1,8 @@
+import { randomUUID } from 'node:crypto';
+import { WorkerGitCheckoutScopeSchema } from '@canopy/protocol/canopy-core';
+import { routeWindowGitActionCancel } from '../canopy-runtime/daemon-checkout-write-route';
 import { readWorktreeBranchPublication } from '../canopy-runtime/worker-git-dispatch';
+import { isDaemonGitWriteOutage } from '../canopy-runtime/daemon-git-write-route';
 import {
   recordGitCommitTelemetry,
   recordPullRequestOpenedTelemetry,
@@ -114,6 +118,10 @@ import type {
   GitActionOperationRequest,
   GitHubMergeQueueRequest,
   GitHubMergeQueueResponse,
+  ClosePrRequest,
+  ReopenPrRequest,
+  ReplacePrLabelsRequest,
+  RequestPrReviewersRequest,
 } from '@canopy/desktop-shared/types/github';
 import {
   DEFAULT_MERGE_QUEUE_AGENT_HANDLING,
@@ -144,9 +152,13 @@ import {
   listUserReposForIpc,
   getMergeQueueForIpc,
   resolvePullRequestForIpc,
+  withGrant,
   type GitHubPullRequestIpcDispatcher,
 } from '../canopy-runtime/github-pull-request-dispatch';
+import { CORE_PULL_REQUEST_GRANTS } from '@canopy/protocol/canopy-core';
+import { parsePullRequestId } from '@canopy/core-runtime/node/github';
 import {
+  dispatchedPullRequestClose,
   dispatchedPullRequestCreate,
   dispatchedPullRequestMerge,
   type PullRequestMergeStep,
@@ -156,7 +168,10 @@ import {
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { listWorkspaceWorktreeRepoEntries } from '../lib/worktree-repo-entries';
-import { readWorkspaceConfig } from '../lib/workspace-persistence';
+import {
+  readWorkspaceConfigForIpc,
+  type WorkspaceReadIpcOptions,
+} from './workspace-reads';
 import { isMultiRepoWorkspace } from '../lib/workspace-registry';
 import {
   getCurrentBranch,
@@ -179,7 +194,6 @@ import {
   commitWithMessage,
   getUncommittedDiff,
 } from '../lib/git';
-import { getSharedContainerPublishScheduler } from '../shared-containers/publish/scheduler';
 import {
   resolveEffectiveBaseBranchForRepo,
   resolveRepoDefaultBranch,
@@ -252,8 +266,13 @@ import {
   projectSplitPrProgress,
   setSplitPrRuntimeProjection,
 } from '../services/split-pr-runtime-projection';
-import { hasActiveChatWorkForWorktree } from '../agents/session-manager';
-import { listExecutionSummaries } from '@canopy/execution-engine/node/pipelines/executor/execution-state';
+import { agentSessionRuntime } from '@canopy/core-runtime/node/agent/session';
+import {
+  listExecutionSummaries,
+  loadExecutionState,
+} from '@canopy/execution-engine/node/pipelines/executor/execution-state';
+import { isKnownOrphanedExecution } from '@canopy/execution-engine/node/pipelines/executor/owner-fence';
+import { isExecutionRunningAnywhere } from '../pipelines/pipeline-execution-registry';
 import { getDataDir } from '../lib/paths';
 import {
   mergeWorktreeRepository,
@@ -262,9 +281,10 @@ import {
 } from '../canopy-runtime/worker-git-sync-dispatch';
 import type { WorkerGitMergeDispatcher } from '../canopy-runtime/worker-git-merge-adapter';
 import type { WorkerGitSyncDispatcher } from '../canopy-runtime/worker-git-sync-adapter';
-import type {
-  WorkerGitCommitPushDispatcher,
-  GitCommitPhases,
+import {
+  createGitCommitPhases,
+  type WorkerGitCommitPushDispatcher,
+  type GitCommitPhases,
 } from '../canopy-runtime/worker-git-commit-push-adapter';
 import {
   commitWorktreeRepository,
@@ -278,27 +298,6 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
   });
-}
-
-async function scheduleSharedContainerPublicationAfterPush(
-  projectId: string,
-  worktreeId: string,
-): Promise<void> {
-  try {
-    await getSharedContainerPublishScheduler().scheduleKnown(
-      projectId,
-      worktreeId,
-    );
-  } catch (error) {
-    logMainProcessWarn(
-      '[shared-containers] publication scheduling after push failed',
-      {
-        projectId,
-        worktreeId,
-        error: error instanceof Error ? error.message : String(error),
-      },
-    );
-  }
 }
 
 async function getGithubRepoMergeQueueKey(repoPath: string): Promise<string> {
@@ -631,6 +630,7 @@ function buildManualResolutionErrorMessage(args: {
 async function resolveRepoEntries(
   projectId: string,
   cwd: string,
+  workspaceRead?: WorkspaceReadIpcOptions,
 ): Promise<RepoEntry[]> {
   await guardBotEntry(projectId, [cwd]);
   if (isMultiRepoWorkspace(projectId)) {
@@ -647,7 +647,11 @@ async function resolveRepoEntries(
     }));
   }
 
-  const config = await readWorkspaceConfig(projectId).catch(() => null);
+  const config = await readWorkspaceConfigForIpc(
+    projectId,
+    'ipc-github',
+    workspaceRead,
+  ).catch(() => null);
   const sourceRepoPath = config?.type === 'single-repo' ? config.repoPath : '';
   const repoName = sourceRepoPath ? basename(sourceRepoPath) : basename(cwd);
 
@@ -692,6 +696,7 @@ function filterRepoEntriesByIds(
 
 async function resolveRequestedRepoEntries(
   request: WorktreeRepoOperationRequest,
+  workspaceRead?: WorkspaceReadIpcOptions,
 ): Promise<{ cwd: string; repoEntries: RepoEntry[] }> {
   validateId(request.projectId, 'projectId');
   validateId(request.worktreeId, 'worktreeId');
@@ -699,7 +704,7 @@ async function resolveRequestedRepoEntries(
 
   const cwd = resolveWorktreeCwd(request.projectId, request.worktreeId);
   const repoEntries = filterRepoEntriesByIds(
-    await resolveRepoEntries(request.projectId, cwd),
+    await resolveRepoEntries(request.projectId, cwd, workspaceRead),
     request.repoIds,
   );
 
@@ -714,15 +719,22 @@ async function resolveRequestedRepoEntries(
   return { cwd, repoEntries };
 }
 
-async function resolveAllRepoEntries(request: {
-  projectId: string;
-  worktreeId: string;
-}): Promise<{ cwd: string; repoEntries: RepoEntry[] }> {
+async function resolveAllRepoEntries(
+  request: {
+    projectId: string;
+    worktreeId: string;
+  },
+  workspaceRead?: WorkspaceReadIpcOptions,
+): Promise<{ cwd: string; repoEntries: RepoEntry[] }> {
   validateId(request.projectId, 'projectId');
   validateId(request.worktreeId, 'worktreeId');
 
   const cwd = resolveWorktreeCwd(request.projectId, request.worktreeId);
-  const repoEntries = await resolveRepoEntries(request.projectId, cwd);
+  const repoEntries = await resolveRepoEntries(
+    request.projectId,
+    cwd,
+    workspaceRead,
+  );
 
   return { cwd, repoEntries };
 }
@@ -833,33 +845,22 @@ async function commitRepoChanges(args: {
     );
   }
 
-  const phases: GitCommitPhases = {
-    stage: async (run) => {
-      sendProgress('staging', repoName);
-      await args.cancellation.runGitStep(run);
-    },
-    commit: async (run) => {
-      sendProgress('committing', repoName);
-      try {
-        return await args.cancellation.runGitStep(async () => {
-          const hash = await run();
-          args.onCommitted();
-          return hash;
-        });
-      } catch (error) {
-        if (isGitActionCancelledError(error)) throw error;
-        await triggerWorktreePrecommitFailureHook({
-          projectId,
-          worktreeId,
-          repo: { repoPath, repoId, repoName },
-          error,
-          commitMessage: message,
-          getWindow: args.getWindow,
-        }).catch(() => {});
-        throw error;
-      }
-    },
-  };
+  const phases = createGitCommitPhases({
+    onStage: () => sendProgress('staging', repoName),
+    onCommit: () => sendProgress('committing', repoName),
+    runGitStep: (run) => args.cancellation.runGitStep(run),
+    onCommitted: args.onCommitted,
+    isCancelled: isGitActionCancelledError,
+    onPrecommitFailure: (error) =>
+      triggerWorktreePrecommitFailureHook({
+        projectId,
+        worktreeId,
+        repo: { repoPath, repoId, repoName },
+        error,
+        commitMessage: message,
+        getWindow: args.getWindow,
+      }),
+  });
   if (args.mutate) return args.mutate(message, phases);
   await phases.stage(() => stageAllChanges(repoPath));
   return phases.commit(() => commitWithMessage(repoPath, message));
@@ -913,6 +914,27 @@ function gitShippingRepoCount(
     originalCount >= targetCount
     ? originalCount
     : targetCount;
+}
+
+/**
+ * Replay hands off its start hold to a handle before persistStart installs
+ * running. A daemon can also outlive its follower across an app restart.
+ * Re-read only pending candidates without a handle, since summaries omit
+ * the owner and the run may have advanced since the scan.
+ */
+async function pendingExecutionBlocksSplit(
+  id: string,
+  dir: string,
+): Promise<boolean> {
+  if (isExecutionRunningAnywhere(id)) return true;
+  const state = await loadExecutionState(id, dir);
+  if (state?.status !== 'pending')
+    return state?.status === 'running' || state?.status === 'paused';
+  return (
+    state.owner_pid !== undefined &&
+    state.owner_pid !== process.pid &&
+    !(await isKnownOrphanedExecution(state))
+  );
 }
 
 export function registerGitHubHandlers(
@@ -1061,33 +1083,34 @@ export function registerGitHubHandlers(
     projectId: string,
     worktreeId: string,
   ): Promise<void> {
-    if (hasActiveChatWorkForWorktree(projectId, worktreeId)) {
+    if (
+      agentSessionRuntime().hasActiveChatWorkForWorktree(projectId, worktreeId)
+    ) {
       throw new SplitStartBlockedError(
         'Cannot start a Split PR while a chat is still working in this worktree. Wait for it to finish first.',
         { workspaceId: projectId, worktreeId, blocker: 'active-chat' },
       );
     }
 
-    let hasActivePipelineExecution = false;
-    try {
-      const summaries = await listExecutionSummaries(
-        join(getDataDir(), 'pipeline-executions'),
-      );
-      hasActivePipelineExecution = summaries.some(
-        (summary) =>
-          summary.project_id === projectId &&
-          summary.worktree_id === worktreeId &&
-          (summary.status === 'running' || summary.status === 'paused'),
-      );
-    } catch {
-      // A failure to enumerate executions must not silently allow a start that
-      // could race a real run; but it also must not hard-block every start on
-      // a transient FS error. Treat an unreadable executions dir as "no known
-      // active pipeline execution" — the renderer pre-gate plus the guarded pipeline
-      // chokepoints remain in place.
-      hasActivePipelineExecution = false;
-    }
-    if (hasActivePipelineExecution) {
+    const dir = join(getDataDir(), 'pipeline-executions');
+    // Preserve the existing transient directory error policy. Once a pending
+    // run is known, a failed owner read must not silently admit the split.
+    const summaries = await listExecutionSummaries(dir).catch(() => []);
+    for (const summary of summaries) {
+      if (
+        summary.project_id !== projectId ||
+        summary.worktree_id !== worktreeId
+      )
+        continue;
+      if (
+        summary.status !== 'running' &&
+        summary.status !== 'paused' &&
+        !(
+          summary.status === 'pending' &&
+          (await pendingExecutionBlocksSplit(summary.id, dir))
+        )
+      )
+        continue;
       throw new SplitStartBlockedError(
         'Cannot start a Split PR while a workflow is running or paused in this worktree. Wait for it to finish or cancel it first.',
         { workspaceId: projectId, worktreeId, blocker: 'running-pipeline' },
@@ -1272,6 +1295,8 @@ export function registerGitHubHandlers(
     commitMessage?: string;
   }): Promise<AgentRebaseResolutionRepo> {
     const { entry, request, prefs, branchName, error, commitMessage } = args;
+    // A daemon outage or lost reply keeps its own error and runs no local Git (7.11af).
+    if (isDaemonGitWriteOutage(error)) throw error;
     const kind = await classifyPullRebaseFailure(entry.repoPath);
     const rawMessage = error instanceof Error ? error.message : String(error);
     const stderr = extractGitStderr(error);
@@ -1609,6 +1634,7 @@ export function registerGitHubHandlers(
       request: CreatePrRequest,
       createPullRequest: PullRequestCreateStep,
       readPublication?: (repo: RepoEntry) => Promise<boolean | null>,
+      workspaceRead?: WorkspaceReadIpcOptions,
     ): Promise<CreatePrResponse> => {
       if (
         request.skipPush &&
@@ -1631,8 +1657,10 @@ export function registerGitHubHandlers(
           // store resets its own copy (CAN-1528 L2).
           beginPrCreationProgress(request.projectId, request.worktreeId);
           try {
-            const { cwd, repoEntries } =
-              await resolveRequestedRepoEntries(request);
+            const { cwd, repoEntries } = await resolveRequestedRepoEntries(
+              request,
+              workspaceRead,
+            );
             const repoCount = gitShippingRepoCount(
               new Set(repoEntries.map((entry) => entry.repoPath)).size,
               request.telemetryRepoCount,
@@ -1879,6 +1907,7 @@ export function registerGitHubHandlers(
             },
             routing,
           ),
+        { dispatcher: runtime.dispatcher, caller },
       );
     },
   );
@@ -1959,24 +1988,45 @@ export function registerGitHubHandlers(
 
   registerIpcHandler(
     IPC_CHANNELS.githubCancelGitAction,
-    (
-      _event: IpcMainInvokeEvent,
+    async (
+      event: IpcMainInvokeEvent,
       request: CancelGitActionRequest,
-    ): CancelGitActionResponse => {
+    ): Promise<CancelGitActionResponse> => {
       validateId(request.projectId, 'projectId');
       validateId(request.worktreeId, 'worktreeId');
       validateId(request.operationId, 'operationId');
-      return requestGitActionCancellation(request);
+      const local = requestGitActionCancellation(request);
+      const parsedScope = WorkerGitCheckoutScopeSchema.safeParse({
+        workspaceId: request.projectId,
+        worktreeId: request.worktreeId,
+      });
+      if (parsedScope.success && event.sender) {
+        const remote = await routeWindowGitActionCancel(
+          runtime.resolveCaller(event),
+          { sender: event.sender },
+          { scope: parsedScope.data, operationId: request.operationId },
+        ).catch(() => null);
+        if (
+          !local.accepted &&
+          remote !== null &&
+          (remote.accepted ||
+            (local.reason === 'not_active' && remote.reason === 'refreshing'))
+        ) {
+          return remote;
+        }
+      }
+      return local;
     },
   );
 
   registerIpcHandler(
     IPC_CHANNELS.githubGenerateCommitMessages,
     async (
-      _event: IpcMainInvokeEvent,
+      event: IpcMainInvokeEvent,
       request: GenerateCommitMessagesRequest,
     ): Promise<GenerateCommitMessagesResponse> => {
       assertWritableScope(request.projectId);
+      const caller = runtime.resolveCaller(event);
       return runCancellableGitAction(
         request,
         () => ({
@@ -1986,8 +2036,10 @@ export function registerGitHubHandlers(
           cancelled: true,
         }),
         async (scope): Promise<GenerateCommitMessagesResponse> => {
-          const { cwd, repoEntries } =
-            await resolveRequestedRepoEntries(request);
+          const { cwd, repoEntries } = await resolveRequestedRepoEntries(
+            request,
+            { dispatcher: runtime.dispatcher, caller },
+          );
           const prefs = await readPreferencesFile();
           // NON-throwing, and deliberately so: this sits OUTSIDE the per-repo
           // try/catch below, so a throw here rejects the whole
@@ -2155,6 +2207,7 @@ export function registerGitHubHandlers(
       request: CommitAndPushRequest,
     ): Promise<CommitAndPushResponse> => {
       assertWritableScope(request.projectId);
+      const caller = runtime.resolveCaller(event);
       return runCancellableGitAction(
         request,
         () => ({
@@ -2169,7 +2222,10 @@ export function registerGitHubHandlers(
           const skippedRepos: CommitAndPushSkippedRepo[] = [];
           const failedRepos: CommitAndPushFailedRepo[] = [];
           const agentResolutionRepos: CommitAndPushAgentResolutionRepo[] = [];
-          const { repoEntries } = await resolveRequestedRepoEntries(request);
+          const { repoEntries } = await resolveRequestedRepoEntries(request, {
+            dispatcher: runtime.dispatcher,
+            caller,
+          });
           const repoCount = gitShippingRepoCount(
             new Set(repoEntries.map((entry) => entry.repoPath)).size,
             request.telemetryRepoCount,
@@ -2215,7 +2271,7 @@ export function registerGitHubHandlers(
                 }
 
                 const commitHash = await commitRepoAndEmitProgress({
-                  caller: runtime.resolveCaller(event),
+                  caller,
                   dispatcher: gitWrites(event),
                   entry,
                   request,
@@ -2253,10 +2309,11 @@ export function registerGitHubHandlers(
                 await scope.runGitStep(() =>
                   fetchWorktreeRepository(
                     gitWrites(event),
-                    runtime.resolveCaller(event),
+                    caller,
                     request,
                     entry,
                     { prune: false },
+                    { operationId: scope.operationId },
                   ),
                 );
               } catch (error) {
@@ -2303,10 +2360,13 @@ export function registerGitHubHandlers(
                     await scope.runGitStep(() =>
                       pullWorktreeRepository(
                         gitWrites(event),
-                        runtime.resolveCaller(event),
+                        caller,
                         request,
                         entry,
                         { branch: branchName, strategy: 'rebase' },
+                        {
+                          operationId: scope.operationId,
+                        },
                       ),
                     );
                   } catch (pullErr) {
@@ -2331,14 +2391,11 @@ export function registerGitHubHandlers(
                 await scope.runGitStep(() =>
                   pushWorktreeRepository(
                     gitWrites(event),
-                    runtime.resolveCaller(event),
+                    caller,
                     request,
                     entry,
+                    { operationId: scope.operationId },
                   ),
-                );
-                await scheduleSharedContainerPublicationAfterPush(
-                  request.projectId,
-                  request.worktreeId,
                 );
 
                 sendRepoCommitProgress(request, 'done', repoName);
@@ -2358,10 +2415,11 @@ export function registerGitHubHandlers(
                   await scope.runGitStep(() =>
                     pullWorktreeRepository(
                       gitWrites(event),
-                      runtime.resolveCaller(event),
+                      caller,
                       request,
                       entry,
                       { branch: branchName, strategy: 'rebase' },
+                      { operationId: scope.operationId },
                     ),
                   );
                 } catch (pullErr) {
@@ -2388,7 +2446,7 @@ export function registerGitHubHandlers(
 
               await assertHeadUnchanged();
               const commitHash = await commitRepoAndEmitProgress({
-                caller: runtime.resolveCaller(event),
+                caller,
                 dispatcher: gitWrites(event),
                 entry,
                 request,
@@ -2417,14 +2475,11 @@ export function registerGitHubHandlers(
               await scope.runGitStep(() =>
                 pushWorktreeRepository(
                   gitWrites(event),
-                  runtime.resolveCaller(event),
+                  caller,
                   request,
                   entry,
+                  { operationId: scope.operationId },
                 ),
-              );
-              await scheduleSharedContainerPublicationAfterPush(
-                request.projectId,
-                request.worktreeId,
               );
 
               sendRepoCommitProgress(request, 'done', repoName);
@@ -2485,6 +2540,7 @@ export function registerGitHubHandlers(
       request: PushOnlyRequest,
     ): Promise<PushOnlyResponse> => {
       assertWritableScope(request.projectId);
+      const caller = runtime.resolveCaller(event);
       if (
         (request.establishUpstream || request.pullFirst) &&
         (!request.expectedHeadBranch?.trim() || !request.repoIds?.length)
@@ -2499,7 +2555,10 @@ export function registerGitHubHandlers(
           cancelled: true,
         }),
         async (scope): Promise<PushOnlyResponse> => {
-          const { repoEntries } = await resolveRequestedRepoEntries(request);
+          const { repoEntries } = await resolveRequestedRepoEntries(request, {
+            dispatcher: runtime.dispatcher,
+            caller,
+          });
           const result = await runRemoteRepoOperation<
             PushOnlyRepoResult,
             PushOnlySkippedRepo['reason']
@@ -2555,10 +2614,11 @@ export function registerGitHubHandlers(
                   await scope.runGitStep(() =>
                     fetchWorktreeRepository(
                       gitWrites(event),
-                      runtime.resolveCaller(event),
+                      caller,
                       request,
                       entry,
                       { prune: false },
+                      { operationId: scope.operationId },
                     ),
                   );
                 } catch (error) {
@@ -2574,10 +2634,11 @@ export function registerGitHubHandlers(
                   await scope.runGitStep(() =>
                     pullWorktreeRepository(
                       gitWrites(event),
-                      runtime.resolveCaller(event),
+                      caller,
                       request,
                       entry,
                       { branch, strategy: 'rebase' },
+                      { operationId: scope.operationId },
                     ),
                   );
                 }
@@ -2589,13 +2650,10 @@ export function registerGitHubHandlers(
               }
               await pushWorktreeRepository(
                 gitWrites(event),
-                runtime.resolveCaller(event),
+                caller,
                 request,
                 entry,
-              );
-              await scheduleSharedContainerPublicationAfterPush(
-                request.projectId,
-                request.worktreeId,
+                { operationId: scope.operationId },
               );
             },
             buildSuccess: (entry): PushOnlyRepoResult => ({
@@ -2623,6 +2681,9 @@ export function registerGitHubHandlers(
       request: WorktreePullRequest,
     ): Promise<PullResponse> => {
       assertWritableScope(request.projectId);
+      // Resolved before any repository's Git: an untracked sender is
+      // refused here, not reported per repository.
+      const caller = runtime.resolveCaller(event);
       return runCancellableGitAction(
         request,
         () => ({
@@ -2633,11 +2694,11 @@ export function registerGitHubHandlers(
           cancelled: true,
         }),
         async (scope): Promise<PullResponse> => {
-          const { repoEntries } = await resolveAllRepoEntries(request);
+          const { repoEntries } = await resolveAllRepoEntries(request, {
+            dispatcher: runtime.dispatcher,
+            caller,
+          });
           const prefs = await readPreferencesFile();
-          // Resolved before any repository's Git: an untracked sender is
-          // refused here, not reported per repository.
-          const caller = runtime.resolveCaller(event);
           const successRepos: PullRepoResult[] = [];
           const skippedRepos: PullSkippedRepo[] = [];
           const failedRepos: PullResponse['failedRepos'] = [];
@@ -2663,6 +2724,7 @@ export function registerGitHubHandlers(
                   request,
                   entry,
                   { prune: true },
+                  { operationId: scope.operationId },
                 ),
               );
             } catch (error) {
@@ -2706,6 +2768,7 @@ export function registerGitHubHandlers(
                       request,
                       entry,
                       { branch: branchName, strategy: 'rebase' },
+                      { operationId: scope.operationId },
                     ),
                   );
                   successRepos.push({
@@ -2737,6 +2800,7 @@ export function registerGitHubHandlers(
                   request,
                   entry,
                   { branch: branchName, strategy: 'fast-forward' },
+                  { operationId: scope.operationId },
                 ),
               );
               sendRepoCommitProgress(request, 'done', entry.repoName);
@@ -2752,9 +2816,11 @@ export function registerGitHubHandlers(
               // post-error local stats refresh hides the stale Pull action. Best
               // effort through fetchOrigin's swallowing path: recorded debt
               // (CAN-5517), not worker.git.fetch, which reports failures.
-              await scope.runGitStep(() =>
-                fetchOrigin(entry.repoPath, { prune: true }),
-              );
+              // A daemon outage or lost reply runs no local Git (7.11af).
+              if (!isDaemonGitWriteOutage(err))
+                await scope.runGitStep(() =>
+                  fetchOrigin(entry.repoPath, { prune: true }),
+                );
               pushFailedRepoAndEmitProgress(
                 failedRepos,
                 request,
@@ -2801,6 +2867,8 @@ export function registerGitHubHandlers(
       request: MergeLocalBranchesRequest,
     ): Promise<MergeLocalBranchesResponse> => {
       assertWritableScope(request.projectId);
+      // Match github:pull: reject untracked senders once, before repository Git.
+      const caller = runtime.resolveCaller(event);
       return runCancellableGitAction(
         request,
         () => ({
@@ -2810,9 +2878,10 @@ export function registerGitHubHandlers(
           cancelled: true,
         }),
         async (scope): Promise<MergeLocalBranchesResponse> => {
-          // Match github:pull: reject untracked senders once, before repository Git.
-          const caller = runtime.resolveCaller(event);
-          const { repoEntries } = await resolveRequestedRepoEntries(request);
+          const { repoEntries } = await resolveRequestedRepoEntries(request, {
+            dispatcher: runtime.dispatcher,
+            caller,
+          });
           const repos: MergeLocalBranchRepoResult[] = [];
           const skippedRepos: MergeLocalBranchSkippedRepo[] = [];
           const failedRepos: MergeLocalBranchFailedRepo[] = [];
@@ -2908,6 +2977,7 @@ export function registerGitHubHandlers(
                     sourceBranch: resolvedBranchName,
                     baseBranch: resolvedBaseBranch,
                   },
+                  { operationId: scope.operationId },
                 ),
               );
               repos.push({
@@ -2964,6 +3034,7 @@ export function registerGitHubHandlers(
     run: async (
       request: MergePrRequest,
       mergePullRequest: PullRequestMergeStep,
+      workspaceRead?: WorkspaceReadIpcOptions,
     ): Promise<MergePrResponse> => {
       const dryRun = request.dryRun === true;
       const verifiedRepos: MergePrVerifiedRepo[] = [];
@@ -3037,7 +3108,10 @@ export function registerGitHubHandlers(
           cancelled: true,
         }),
         async (scope): Promise<MergePrResponse> => {
-          const { repoEntries } = await resolveRequestedRepoEntries(request);
+          const { repoEntries } = await resolveRequestedRepoEntries(
+            request,
+            workspaceRead,
+          );
           const repoCount = new Set(repoEntries.map((entry) => entry.repoPath))
             .size;
 
@@ -3509,12 +3583,112 @@ export function registerGitHubHandlers(
     IPC_CHANNELS.githubMergePr,
     (event, request: MergePrRequest) => {
       assertWritableScope(request.projectId);
+      const caller = runtime.resolveCaller(event);
       return mergeWorktreePr.run(
         request,
-        dispatchedPullRequestMerge(runtime.dispatcher, () =>
-          runtime.resolveCaller(event),
-        ),
+        dispatchedPullRequestMerge(runtime.dispatcher, () => caller),
+        { dispatcher: runtime.dispatcher, caller },
       );
+    },
+  );
+
+  registerIpcHandler(
+    IPC_CHANNELS.githubClosePr,
+    async (event, request: ClosePrRequest) => {
+      validateId(request.projectId, 'projectId');
+      const prId = parsePullRequestId(request.pullRequestId);
+      if (prId === null || prId.repository.workspaceId !== request.projectId)
+        throw new Error('pullRequestId does not belong to projectId');
+      assertWritableScope(request.projectId);
+      await guardBotEntry(request.projectId);
+      const caller = withGrant(
+        runtime.resolveCaller(event),
+        CORE_PULL_REQUEST_GRANTS.lifecycleWrite,
+      );
+      const result = await runtime.dispatcher.instruction(
+        'core.pullRequest.close',
+        {
+          pullRequestId: request.pullRequestId,
+          expectedRevision: request.expectedRevision,
+        },
+        { caller, metadata: { idempotencyKey: randomUUID() } },
+      );
+      return { pullRequestId: result.pullRequestId };
+    },
+  );
+
+  registerIpcHandler(
+    IPC_CHANNELS.githubReopenPr,
+    async (event, request: ReopenPrRequest) => {
+      validateId(request.projectId, 'projectId');
+      const prId = parsePullRequestId(request.pullRequestId);
+      if (prId === null || prId.repository.workspaceId !== request.projectId)
+        throw new Error('pullRequestId does not belong to projectId');
+      assertWritableScope(request.projectId);
+      await guardBotEntry(request.projectId);
+      const caller = withGrant(
+        runtime.resolveCaller(event),
+        CORE_PULL_REQUEST_GRANTS.lifecycleWrite,
+      );
+      const result = await runtime.dispatcher.instruction(
+        'core.pullRequest.reopen',
+        {
+          pullRequestId: request.pullRequestId,
+          expectedRevision: request.expectedRevision,
+        },
+        { caller, metadata: { idempotencyKey: randomUUID() } },
+      );
+      return { pullRequestId: result.pullRequestId };
+    },
+  );
+
+  registerIpcHandler(
+    IPC_CHANNELS.githubReplacePrLabels,
+    async (event, request: ReplacePrLabelsRequest) => {
+      validateId(request.projectId, 'projectId');
+      const prId = parsePullRequestId(request.pullRequestId);
+      if (prId === null || prId.repository.workspaceId !== request.projectId)
+        throw new Error('pullRequestId does not belong to projectId');
+      assertWritableScope(request.projectId);
+      await guardBotEntry(request.projectId);
+      const caller = withGrant(
+        runtime.resolveCaller(event),
+        CORE_PULL_REQUEST_GRANTS.write,
+      );
+      const result = await runtime.dispatcher.instruction(
+        'core.pullRequest.labels.replace',
+        {
+          pullRequestId: request.pullRequestId,
+          labels: [...request.labels],
+        },
+        { caller, metadata: { idempotencyKey: randomUUID() } },
+      );
+      return { pullRequestId: result.pullRequestId };
+    },
+  );
+
+  registerIpcHandler(
+    IPC_CHANNELS.githubRequestPrReviewers,
+    async (event, request: RequestPrReviewersRequest) => {
+      validateId(request.projectId, 'projectId');
+      const prId = parsePullRequestId(request.pullRequestId);
+      if (prId === null || prId.repository.workspaceId !== request.projectId)
+        throw new Error('pullRequestId does not belong to projectId');
+      assertWritableScope(request.projectId);
+      await guardBotEntry(request.projectId);
+      const caller = withGrant(
+        runtime.resolveCaller(event),
+        CORE_PULL_REQUEST_GRANTS.write,
+      );
+      const result = await runtime.dispatcher.instruction(
+        'core.pullRequest.reviewers.request',
+        {
+          pullRequestId: request.pullRequestId,
+          reviewers: [...request.reviewers],
+        },
+        { caller, metadata: { idempotencyKey: randomUUID() } },
+      );
+      return { pullRequestId: result.pullRequestId };
     },
   );
 
@@ -3841,6 +4015,7 @@ export function registerGitHubHandlers(
     plan: SplitWorkflowApproveRequest['plan'];
     snapshot: SplitWorkflowApproveRequest['snapshot'];
     operation: string;
+    caller: CanopyCallerDescriptor;
   }): Promise<SplitPrExecuteResponse> {
     if (!isSplitLocked(request.projectId, request.worktreeId)) {
       throw new SplitLockError(
@@ -3882,6 +4057,11 @@ export function registerGitHubHandlers(
           sendSplitPrProgress(event, controller);
         },
         getWindow,
+        closePr: dispatchedPullRequestClose(
+          runtime.dispatcher,
+          () => request.caller,
+          request.projectId,
+        ),
       });
       if (
         splitPrAbortControllers.get(key) === controller &&
@@ -3943,7 +4123,7 @@ export function registerGitHubHandlers(
   registerIpcHandler(
     IPC_CHANNELS.githubSplitWorkflowStart,
     async (
-      _event: IpcMainInvokeEvent,
+      event: IpcMainInvokeEvent,
       request: SplitWorkflowStartRequest,
     ): Promise<SplitWorkflowStartResult> => {
       validateId(request.projectId, 'projectId');
@@ -3951,6 +4131,11 @@ export function registerGitHubHandlers(
       validateId(request.worktreeId, 'worktreeId');
 
       const mode = request.mode ?? 'plan';
+      // Resolve the caller eagerly before acquiring the lock or awaiting so
+      // an untracked sender cannot lock the worktree and a window reload
+      // mid-execution cannot invalidate the caller descriptor.
+      const resumeCaller =
+        mode === 'resume' ? runtime.resolveCaller(event) : null;
       // Resolve the lock key first, so taking the lock below stays
       // synchronous with the Git action check.
       const splitLock = await prepareSplitLock(
@@ -3990,6 +4175,18 @@ export function registerGitHubHandlers(
       // NOT release the lock the first start holds, so this acquire is
       // intentionally outside the release-on-failure block below.
       await splitLock.acquire();
+      // The blocker check above read the run list before the lock was held,
+      // so a workflow could start in between. Read it again under the lock,
+      // which now refuses new starts, and back out if one became active.
+      try {
+        await assertNoInFlightSplitBlockers(
+          request.projectId,
+          request.worktreeId,
+        );
+      } catch (error) {
+        releaseSplitLock(request.projectId, request.worktreeId);
+        throw error;
+      }
       setSplitPrRuntimeProjection(
         request.projectId,
         request.worktreeId,
@@ -4015,7 +4212,11 @@ export function registerGitHubHandlers(
       // the lock on settle). The engine's fingerprint gate + persisted map
       // handle resume-vs-mismatch.
       if (mode === 'resume') {
-        if (request.plan === undefined || request.snapshot === undefined) {
+        if (
+          resumeCaller === null ||
+          request.plan === undefined ||
+          request.snapshot === undefined
+        ) {
           // A resume with no stored plan is a programming error at the call
           // site — there is nothing to execute, so release the lock we just
           // took rather than stranding the worktree.
@@ -4031,6 +4232,7 @@ export function registerGitHubHandlers(
           plan: request.plan,
           snapshot: request.snapshot,
           operation: 'resuming a split',
+          caller: resumeCaller,
         });
         return { mode: 'resume', result };
       }
@@ -4080,12 +4282,13 @@ export function registerGitHubHandlers(
   registerIpcHandler(
     IPC_CHANNELS.githubSplitWorkflowApprove,
     async (
-      _event: IpcMainInvokeEvent,
+      event: IpcMainInvokeEvent,
       request: SplitWorkflowApproveRequest,
     ): Promise<SplitPrExecuteResponse> => {
       validateId(request.projectId, 'projectId');
       assertWritableScope(request.projectId);
       validateId(request.worktreeId, 'worktreeId');
+      const caller = runtime.resolveCaller(event);
 
       return executeApprovedSplitUnderLock({
         projectId: request.projectId,
@@ -4093,6 +4296,7 @@ export function registerGitHubHandlers(
         plan: request.plan,
         snapshot: request.snapshot,
         operation: 'approving a split',
+        caller,
       });
     },
   );
@@ -4419,7 +4623,6 @@ async function processRepoForPr(
   if (!skipPush) {
     onProgress?.('pushing');
     await cancellation.runGitStep(() => pushBranchWithAuthFailure(repoPath));
-    await scheduleSharedContainerPublicationAfterPush(projectId, worktreeId);
   }
   onPushCompleted?.();
 

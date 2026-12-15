@@ -1,10 +1,14 @@
 import {
   APP_ADVISOR_FLOATING_DEFAULT_SIZE,
+  type AppAdvisorDockOnlyCloseOutcome,
   type AppAdvisorFloatingSize,
   type AppAdvisorWindowLayout,
   type AppAdvisorWindowOpenRequest,
 } from '@canopy/desktop-shared/types';
-import type { AppAdvisorFloatingShowResult } from './advisor-host';
+import type {
+  AppAdvisorFloatingShowResult,
+  AppAdvisorViewPlacement,
+} from './advisor-host';
 
 /**
  * Early access: App Advisor opens as a chat panel floating inside the main
@@ -181,19 +185,27 @@ export function appAdvisorCloseLeavesBubble({
 }
 
 /**
- * Whether main refuses a close because it is dock-only (CAN-9059: Back closes
- * the docked page and nothing else) and App Advisor is not docked right now.
+ * Why main refuses a dock-only close (CAN-9059: Back closes the docked page
+ * and nothing else), or null when the close goes ahead: a plain close, or the
+ * page is docked. CAN-9261: decided from main's placement record, never from
+ * whether a panel has painted. Only `hidden` is `already_hidden`, which lets
+ * Back step history; every other placement (a floating panel, including one
+ * still painting, or the separate window, shown or not) is `refused`.
  * `options` is untrusted renderer input; anything but `{ onlyIfDocked: true }`
  * reads as a plain close, which is never refused here.
  */
-export function appAdvisorDockOnlyCloseRefused({
+export function appAdvisorDockOnlyCloseRefusal({
   options,
-  docked,
+  placement,
 }: {
   readonly options: unknown;
-  readonly docked: boolean;
-}): boolean {
-  return isAppAdvisorDockOnlyClose(options) && !docked;
+  /** The view host's placement (`AppAdvisorViewPlacement`). */
+  readonly placement: AppAdvisorWindowLayout | 'hidden';
+}): Exclude<AppAdvisorDockOnlyCloseOutcome, 'closed'> | null {
+  if (!isAppAdvisorDockOnlyClose(options) || placement === 'docked') {
+    return null;
+  }
+  return placement === 'hidden' ? 'already_hidden' : 'refused';
 }
 
 /** Whether untrusted close `options` ask for a dock-only close (Back). */
@@ -208,14 +220,68 @@ export function isAppAdvisorDockOnlyClose(options: unknown): boolean {
 
 /**
  * Where an open request leaves App Advisor after asking for the floating
- * panel. Superseded means a newer move (a close, another open) replaced it
- * while the panel painted: the open shows nothing, rather than falling back
- * to the full window, which is only for a missing main window.
+ * panel. Superseded means a newer open or a close replaced it while the
+ * panel painted: the open shows nothing, rather than falling back to the
+ * full window, which is only for a missing main window.
  */
-export function appAdvisorLayoutAfterFloatingShow(
+function appAdvisorLayoutAfterFloatingShow(
   result: AppAdvisorFloatingShowResult,
 ): AppAdvisorWindowLayout | 'superseded' {
   if (result === 'shown') return 'floating';
   if (result === 'superseded') return 'superseded';
+  return 'full';
+}
+
+/** What placing App Advisor for an open needs from its view host. */
+interface AppAdvisorLayoutHost {
+  readonly placement: AppAdvisorViewPlacement;
+  readonly painting: boolean;
+  showDocked(): boolean;
+  showFloating(
+    stillWanted: () => boolean,
+  ): Promise<AppAdvisorFloatingShowResult>;
+  showFull(): void;
+}
+
+/**
+ * Early access: puts the App Advisor view where an open's resolved `layout`
+ * leaves it. Floating shows it as a panel inside the main window and docked
+ * as the main window's page, hiding the full window first if it was
+ * showing; full moves it back into the full window, which the caller shows.
+ * Returns the layout, or `superseded` when a newer move (a close, another
+ * open) replaced this open, so the caller shows nothing.
+ */
+export async function placeAppAdvisorView(
+  host: AppAdvisorLayoutHost,
+  layout: AppAdvisorWindowLayout,
+  options: {
+    /** Hides the full window if it is showing. */
+    readonly hideFullWindow: () => Promise<void>;
+    readonly stillWanted: () => boolean;
+  },
+): Promise<AppAdvisorWindowLayout | 'superseded'> {
+  // CAN-9542: an open that a newer open or a close replaced never changes
+  // what shows. Checked before every move and after every await (the full
+  // window's hide checks after its own flush).
+  const replaced = (): boolean => !options.stillWanted();
+  if (replaced()) return 'superseded';
+  if (layout === 'floating' || layout === 'docked') {
+    // Painting out of sight is not showing yet: an older open's paint wait
+    // that a newer open replaced leaves the view there, so this open shows
+    // it itself.
+    if (host.placement === layout && !host.painting) return layout;
+    await options.hideFullWindow();
+    if (replaced()) return 'superseded';
+    if (layout === 'docked') {
+      if (host.showDocked()) return 'docked';
+    } else {
+      const shown = appAdvisorLayoutAfterFloatingShow(
+        await host.showFloating(options.stillWanted),
+      );
+      if (shown !== 'full') return shown;
+    }
+  }
+  if (replaced()) return 'superseded';
+  host.showFull();
   return 'full';
 }

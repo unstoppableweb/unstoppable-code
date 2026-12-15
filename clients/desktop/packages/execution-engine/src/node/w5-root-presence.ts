@@ -70,7 +70,10 @@ function captureConfiguredWindowsHost(): W5RootPresenceWindowsHost | undefined {
 async function inspectSelf(
   windowsHostConfig: W5RootPresenceWindowsHost | undefined,
 ): Promise<PlatformProcessInspection> {
-  const platform = await import('@canopy/core-platform');
+  const [platform, { createPlatformEndpointServices }] = await Promise.all([
+    import('@canopy/core-platform/platform-services'),
+    import('@canopy/core-platform/endpoints'),
+  ]);
   const os = platform.hostPlatformOperatingSystem();
   if (os === 'win32' && windowsHostConfig === undefined) {
     throw new Error('W5 root presence Windows host paths are not configured.');
@@ -83,7 +86,7 @@ async function inspectSelf(
         }
       : {};
   return platform
-    .hostPlatformServices(platform.createPlatformEndpointServices(os), host)
+    .hostPlatformServices(createPlatformEndpointServices(os), host)
     .supervision.inspectProcess({ pid: process.pid });
 }
 

@@ -38,8 +38,8 @@ export const WORKFLOW_RUN_POLL_INTERVAL_MS = 2_000;
  * computer's slow reads never hold another's slots (CAN-9641).
  */
 const MAX_IN_FLIGHT_READS = 2;
-/** A paired read can fail in transit: read again this often while shown. */
-const PAIRED_READ_RETRIES = 3;
+/** A read can fail in transit or while the local daemon restarts: retry while shown. */
+const FAILED_READ_RETRIES = 3;
 
 const UNLOADED_ENTRY: WorkflowRunCacheEntry = Object.freeze({
   loaded: false,
@@ -125,7 +125,10 @@ export function acquireWorkflowRun(target: WorkflowRunCacheTarget): () => void {
     activeConsumerKeys += 1;
     ensureActivityStoreSubscription();
     refreshStatus(record);
-    if (isNonTerminal(record)) enqueueRead(record);
+    if (isNonTerminal(record)) {
+      record.failedReads = 0;
+      enqueueRead(record);
+    }
   }
 
   let released = false;
@@ -270,12 +273,13 @@ function clearRetry(record: CacheRecord): void {
   record.retry = null;
 }
 
-/** Reads a paired run again after a failed read, a few times, while shown. */
-function retryPairedRead(record: CacheRecord): void {
+/** Reads a run again after a failed read, a few times, while shown. */
+function retryFailedRead(record: CacheRecord): void {
   if (
-    !record.target.pairedChat ||
+    record.consumers === 0 ||
     record.retry !== null ||
-    record.failedReads >= PAIRED_READ_RETRIES
+    record.failedReads >= FAILED_READ_RETRIES ||
+    !isNonTerminal(record)
   )
     return;
   record.failedReads += 1;
@@ -419,7 +423,10 @@ function handleReadResult(
     liveProcess: hasLiveCurrentProcess(record.target),
     now: Date.now(),
   });
-  if (state !== null) record.failedReads = 0;
+  if (state !== null) {
+    record.failedReads = 0;
+    clearRetry(record);
+  }
   const nextEntry: WorkflowRunCacheEntry = {
     loaded: true,
     state: nextState,
@@ -439,7 +446,7 @@ function handleReadResult(
 
 function handleReadFailure(record: CacheRecord, generation: number): void {
   if (generation !== cacheGeneration) return;
-  retryPairedRead(record);
+  retryFailedRead(record);
   if (record.entry.loaded) return;
   const status = workflowRunStatus(null, {
     liveProcess: hasLiveCurrentProcess(record.target),

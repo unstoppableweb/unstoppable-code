@@ -95,6 +95,8 @@ export interface ModelGatewayCredentialPort {
       readonly organizationId: string;
       readonly baseUrl: string;
       readonly secret: string;
+      /** The gateway in the owner's list; omitted means the default. */
+      readonly gatewayId?: string;
     },
     options: { readonly signal: AbortSignal },
   ): Promise<CredentialProbeOutcome>;
@@ -818,31 +820,46 @@ function starFailure(
   }
 }
 
+/** The host ports `core.integration.sourceRepository.star` needs, alone. */
+export type SourceRepositoryStarHost = Pick<
+  CoreIntegrationHost,
+  'sourceRepository' | 'starRepository'
+>;
+
 /**
  * `core.integration.sourceRepository.star`: stars the brand's own repository
  * with the GitHub CLI. The repository comes from the host, never the caller.
+ * The core daemon serves it from this handler alone (CAN-9907).
  */
+export function createSourceRepositoryStarHandler(
+  host: SourceRepositoryStarHost,
+): CoreIntegrationInstructionHandlers['core.integration.sourceRepository.star'] {
+  return async (_params, context) => {
+    const repository = host.sourceRepository;
+    if (repository === null)
+      throw new CanopyOperationError({
+        kind: 'capability_unavailable',
+        code: 'core.integration.sourceRepository.unavailable',
+        message: 'This build declares no source repository to star.',
+        retry: { kind: 'never' },
+      });
+    const outcome = await host.starRepository(repository, {
+      signal: context.signal,
+    });
+    if (outcome.kind !== 'starred') throw starFailure(outcome);
+    return {
+      repository: { owner: repository.owner, repo: repository.repo },
+    };
+  };
+}
+
+/** `core.integration.*` instructions over the full host. */
 export function createCoreIntegrationInstructionHandlers(
   host: CoreIntegrationHost,
 ): CoreIntegrationInstructionHandlers {
   return {
-    'core.integration.sourceRepository.star': async (_params, context) => {
-      const repository = host.sourceRepository;
-      if (repository === null)
-        throw new CanopyOperationError({
-          kind: 'capability_unavailable',
-          code: 'core.integration.sourceRepository.unavailable',
-          message: 'This build declares no source repository to star.',
-          retry: { kind: 'never' },
-        });
-      const outcome = await host.starRepository(repository, {
-        signal: context.signal,
-      });
-      if (outcome.kind !== 'starred') throw starFailure(outcome);
-      return {
-        repository: { owner: repository.owner, repo: repository.repo },
-      };
-    },
+    'core.integration.sourceRepository.star':
+      createSourceRepositoryStarHandler(host),
     // The secret goes to the kind's probe alone.
     'core.integration.credential.validate': async (params, context) => {
       const options = { signal: context.signal };
@@ -863,6 +880,8 @@ export function createCoreIntegrationInstructionHandlers(
                 organizationId: params.organizationId,
                 baseUrl: params.baseUrl,
                 secret: params.secret,
+                // Two gateways can share a URL: the check names the gateway.
+                ...(params.gatewayId ? { gatewayId: params.gatewayId } : {}),
               },
               options,
             ),

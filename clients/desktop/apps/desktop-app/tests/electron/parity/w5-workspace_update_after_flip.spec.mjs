@@ -200,6 +200,64 @@ test('workspace_update_after_flip/normal: workspace:update-metadata and workspac
   }
 });
 
+test('workspace_update_after_flip/concurrent_client: a stale pin from the sidebar is refused as a revision conflict and the window reloads what is on disk (CAN-3798)', async () => {
+  test.setTimeout(90_000);
+  // Its own unseeded data root: an index seeded before launch predates the
+  // commit log, and then no workspace in it publishes a revision.
+  const ownDataDir = mkdtempSync(
+    path.join(os.tmpdir(), 'canopy-w5-update-revision-'),
+  );
+  const launched = await launchW5App({ userDataDir: ownDataDir });
+  const { window } = launched;
+  try {
+    // A workspace born in the commit log (the Multi-Repo dialog's create),
+    // so the load publishes its revision; then the window's store loads and
+    // holds it.
+    const id = 'gamma-multi';
+    await window.evaluate((request) => window.api.createWorkspace(request), {
+      name: 'Gamma Multi',
+    });
+    await window.evaluate(() => window.__canopyProjectsTestApi.loadProjects());
+    expect(
+      await window.evaluate(
+        async () => (await window.api.loadProjects()).revisions?.workspaces,
+      ),
+    ).toHaveProperty(id);
+    const header = window.getByTestId(`sidebar-project-header-${id}`);
+    await expect(header).toBeVisible();
+
+    // Another client pins it; this window's store still holds the old
+    // revision and shows it unpinned.
+    await window.evaluate(
+      (request) => window.api.updateWorkspaceMetadata(request),
+      { workspaceId: id, pinned: true },
+    );
+    expect(readIndexEntry(ownDataDir, id)).toMatchObject({ pinned: true });
+
+    await header.click({ button: 'right' });
+    const pinItem = window.getByTestId('workspace-toggle-pin-menu-item');
+    await expect(pinItem).toContainText('Pin to top');
+    await pinItem.click();
+
+    // Refused: the existing notice shows, and the reload brings the window
+    // to the pinned value on disk instead of rolling it back to unpinned.
+    await expect(window.getByText('Failed to pin')).toBeVisible();
+    await expect
+      .poll(async () => {
+        await header.click({ button: 'right' });
+        const label = await window
+          .getByTestId('workspace-toggle-pin-menu-item')
+          .textContent();
+        await window.keyboard.press('Escape');
+        return label;
+      })
+      .toContain('Unpin');
+    expect(readIndexEntry(ownDataDir, id)).toMatchObject({ pinned: true });
+  } finally {
+    await closeCanopy(launched.electronApp, ownDataDir);
+  }
+});
+
 test('workspace_update_after_flip/normal: workspace:delete removes the index entry and the workspace directory but not the repository', async () => {
   test.setTimeout(90_000);
   const launched = await launchW5App({ userDataDir });

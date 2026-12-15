@@ -13,6 +13,8 @@ export const MCP_SERVER_CHANNELS = {
   SET_ACCOUNT_TOOLS: 'mcp-servers:set-account-tools',
   LIST_ACCOUNT_UPSTREAM_TOOLS: 'mcp-servers:list-account-upstream-tools',
   AWAIT_ACCOUNT: 'mcp-servers:await-account',
+  READ_SCOPE_PROJECTS: 'mcp-servers:read-scope-projects',
+  EXCLUDE_SCOPE_CLAIM_PROJECTS: 'mcp-servers:exclude-scope-claim-projects',
   LOAD_INDEX: 'mcp-servers:load-index',
   LOAD_SERVER: 'mcp-servers:load-server',
   SAVE_SERVER: 'mcp-servers:save-server',

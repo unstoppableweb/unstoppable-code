@@ -9,6 +9,7 @@ import {
   CanopyJsonValueSchema,
 } from '../shared';
 import { canopyJsonValueSchemaWithin } from '../../errors';
+import { CoreChatScopeReadOnlySchema } from './read-only';
 
 const id = z.string().min(1).max(512);
 const revision = z.number().int().nonnegative();
@@ -69,6 +70,7 @@ export const CoreChatTabSettingsSchema = z.object({
   planMode: z.boolean(),
   approvalMode: z.enum(['ask', 'auto', 'full-access']).nullable(),
   interfaceMode: z.enum(['canopy', 'claude-code', 'auto']).nullable(),
+  /** The name the user set for the chat, if any. */
   customTitle: z.string().nullable(),
 });
 export type CoreChatTabSettings = z.output<typeof CoreChatTabSettingsSchema>;
@@ -85,6 +87,9 @@ export const CoreChatTabUsageSchema = z.object({
   cacheReadInputTokens: usageCount,
   cacheCreationInputTokens: usageCount,
   totalCostUsd: z.number().min(0),
+  /** Total session and API time in ms; an older host leaves them out (CAN-9199). */
+  durationMs: usageCount.optional(),
+  durationApiMs: usageCount.optional(),
   numTurns: usageCount,
   model: z.string().max(256),
 });
@@ -108,10 +113,103 @@ export type CoreChatNoBillingSource = z.output<
   typeof CoreChatNoBillingSourceSchema
 >;
 
+/**
+ * Stored facts that chat rows and agent messaging read about a chat tab:
+ * counts, flags and model ids only, never message or dropped text (CAN-10126,
+ * CAN-10128). Both desktop hosts send it on every chat tab, even empty, and
+ * the web core does not; a reader that needs it treats a chat tab without it
+ * as from a host that does not project it.
+ */
+export const CoreChatTabFactsSchema = z.object({
+  description: z.string().optional(),
+  /** Whether any plugin, skill, collection or MCP server is selected; absent when the chat has no selections record. */
+  hasPluginSelections: z.boolean().optional(),
+  /** The undelivered message of an expired session; absent when the session is current. */
+  staleSession: z
+    .object({
+      droppedMessageLength: z.number().int().nonnegative(),
+      droppedFileReferenceCount: z.number().int().nonnegative(),
+      droppedInputMode: z.enum(['typed', 'voice']).optional(),
+    })
+    .optional(),
+  /** CAN-10128: the stored message count; current desktop hosts always send it. */
+  messageCount: z.number().int().nonnegative().optional(),
+  /** CAN-10128: the default model the tab was stamped with, when stored. */
+  defaultStampModel: z.string().optional(),
+  /** CAN-10128: whether a person chose the model or the billing source, when stored. */
+  modelExplicitlyChosen: z.boolean().optional(),
+  billingExplicitlyChosen: z.boolean().optional(),
+  /**
+   * CAN-10128: how the chat's newest turns ended, by root user message id,
+   * newest first and at most `CHAT_TURN_OUTCOME_LIMIT`. Ids, the stored
+   * outcome word and times only; current desktop hosts always send it.
+   */
+  turnOutcomes: z
+    .array(
+      z.object({
+        turnId: z.string(),
+        outcome: z.string(),
+        settledAt: z.number(),
+      }),
+    )
+    .optional(),
+  /**
+   * CAN-10128: the input ledger evidence App Advisor chat watchers recover
+   * from. Ids, times and the outcome word only; current desktop hosts always
+   * send it.
+   */
+  watcherInputs: z
+    .object({
+      /** The chat's first input, when it started its own turn: id and start time. */
+      start: z
+        .object({ inputId: z.string(), occurredAt: z.number() })
+        .nullable(),
+      /**
+       * Ledger inputs, newest accepted first, at most
+       * `CHAT_WATCHER_INPUT_LIMIT`: each input's acceptance time and the
+       * settled turns it started, in stored order.
+       */
+      rows: z.array(
+        z.object({
+          inputId: z.string(),
+          acceptedAt: z.number(),
+          settled: z.array(
+            z.object({ outcome: z.string(), settledAt: z.number() }),
+          ),
+        }),
+      ),
+      /** Whether older inputs were left out. */
+      truncated: z.boolean(),
+    })
+    .optional(),
+});
+export type CoreChatTabFacts = z.output<typeof CoreChatTabFactsSchema>;
+export type CoreChatWatcherInputs = NonNullable<
+  CoreChatTabFacts['watcherInputs']
+>;
+
+/**
+ * The evidence behind a chat's runtime status, as flags only: no error text,
+ * code or turn id (CAN-10126). Both desktop hosts send it on every runtime
+ * record; the web core does not.
+ */
+export const CoreChatRuntimeEvidenceSchema = z.object({
+  hasError: z.boolean(),
+  /** The recorded error is an interruption (a restart or a lost session). */
+  interrupted: z.boolean(),
+  hasActiveTurn: z.boolean(),
+  /** The chat's live session can take a queued message as a steer. */
+  canSteer: z.boolean(),
+});
+export type CoreChatRuntimeEvidence = z.output<
+  typeof CoreChatRuntimeEvidenceSchema
+>;
+
 export const CoreChatTabSummarySchema = z.object({
   trackedPlanImplementation:
     TrackedPlanImplementationSchema.nullable().optional(),
   chatId: id,
+  /** The label shown: the custom title when set, else the stored title. */
   title: z.string(),
   kind: z.enum(['chat', 'file']),
   createdAt: z.string(),
@@ -126,16 +224,28 @@ export const CoreChatTabSummarySchema = z.object({
   noBillingSource: CoreChatNoBillingSourceSchema.optional(),
   /** The chat's committed transcript revision; reread transcript pages whose revision differs (CAN-4111). */
   transcriptRevision: z.number().int().nonnegative().optional(),
+  /** The title the chat persisted, before any custom title (CAN-9138). */
+  storedTitle: z.string().optional(),
+  readOnly: z.boolean().optional(),
+  facts: CoreChatTabFactsSchema.optional(),
 });
 
 export const CoreChatArchiveSummarySchema = z.object({
   chatId: id,
+  /** The label shown: the custom title when set, else the stored title. */
   title: z.string(),
   archivedAt: z.string(),
   createdAt: z.string(),
   turnCount: z.number().int().nonnegative(),
   unread: z.boolean(),
   restorable: z.boolean(),
+  /** The title the chat persisted, before any custom title (CAN-9138). */
+  storedTitle: z.string().optional(),
+  /** The name the user set for the chat, if any (CAN-9138). */
+  customTitle: z.string().optional(),
+  description: z.string().optional(),
+  providerId: z.string().optional(),
+  modelId: z.string().optional(),
 });
 
 export const CoreChatRuntimeSummarySchema = z.object({
@@ -152,11 +262,30 @@ export const CoreChatRuntimeSummarySchema = z.object({
     'interrupted',
   ]),
   queuedMessageIds: z.array(id),
+  /**
+   * CAN-10128: each queued user message's queue id and user message id, as
+   * App Advisor chat watchers match them; current desktop hosts always send it.
+   */
+  queuedInputs: z
+    .array(z.object({ queueId: z.string(), inputId: z.string() }))
+    .optional(),
   lastActivityAt: z.number().optional(),
   /** The running turn's id, as `core.chat.turn.cancel` takes it; absent when none runs or the core does not report it (CAN-4185). */
   activeTurnId: id.optional(),
   /** Whether the core holds this chat's queued entries for editing (`lock`); absent when it does not say, which clients read as unsupported (CAN-6106). */
   queuedEditHold: z.boolean().optional(),
+  /** The chat's automatic transient-error retry while one is live, as the desktop core reports it; absent when none runs (CAN-7735). */
+  transientRetry: z
+    .strictObject({
+      provider: z.string(),
+      active: z.boolean(),
+      attempt: z.number().int().positive(),
+      maxAttempts: z.number().int().positive(),
+      nextRetryAt: z.number().nullable(),
+      exhausted: z.boolean(),
+    })
+    .optional(),
+  evidence: CoreChatRuntimeEvidenceSchema.optional(),
 });
 
 /** A decimal integer as Core writes it (REST reads it the same way), never converted to a number. */
@@ -232,6 +361,8 @@ export const CoreChatSnapshotGetResultSchema = z.object({
   revision,
   /** Resumes `core.chat.events` for this scope right after `revision` (CAN-4111). */
   eventsCursor: CanopyStreamCursorSchema.optional(),
+  /** Present when this scope is served read-only, and why (CAN-6995 S6c-1). */
+  readOnly: CoreChatScopeReadOnlySchema.optional(),
   /**
    * The opened chat's Core session, at revision 2 for a chat Core runs a
    * session for; a continued chat names its next session (CAN-6509).

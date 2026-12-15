@@ -229,6 +229,7 @@ export const labsExperimentsSnapshotSchema = z
     choicesReady: z.boolean(),
     earlyAccessEnabled: z.boolean(),
     updatedAt: z.iso.datetime(),
+    sandboxWritePending: z.literal(true).optional(),
     experiments: z
       .array(
         experimentMetadataSchema.extend({

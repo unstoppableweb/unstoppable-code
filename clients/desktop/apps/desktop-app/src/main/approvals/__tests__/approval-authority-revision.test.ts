@@ -116,4 +116,53 @@ describe('approval authority revision', () => {
     unsubscribeThrowing();
     unsubscribe();
   });
+
+  it('overlapping uncertain saves keep the most restrictive authority snapshot', async () => {
+    const { createApprovalRuleRevisions } =
+      await import('@canopy/core-runtime/node/agent/approvals');
+    const revisions = createApprovalRuleRevisions();
+    const base = {
+      createdAt: '2026-12-10T00:00:00.000Z',
+      origin: 'settings' as const,
+    };
+    const allowA = {
+      ...base,
+      id: 'allow-a',
+      behavior: 'allow' as const,
+      target: { kind: 'file-write' as const, path: 'a/**' },
+    };
+    const allowB = {
+      ...base,
+      id: 'allow-b',
+      behavior: 'allow' as const,
+      target: { kind: 'file-write' as const, path: 'b/**' },
+    };
+    const denyC = {
+      ...base,
+      id: 'deny-c',
+      behavior: 'deny' as const,
+      target: { kind: 'command' as const, pattern: 'rm *' },
+    };
+    const defaults = {
+      worktree: 'full-access' as const,
+      cowork: 'auto' as const,
+      appAdvisor: 'auto' as const,
+    };
+    // An earlier uncertain save latched a snapshot holding both allows.
+    revisions.markPreferencesAuthorityUnconfirmed({
+      globalApprovalRules: [allowA, allowB],
+      approvalDefaults: defaults,
+    });
+    // A later uncertain removal of allow-b (with a new deny and a narrower
+    // default) must still take effect rather than being ignored.
+    revisions.markPreferencesAuthorityUnconfirmed({
+      globalApprovalRules: [allowA, denyC],
+      approvalDefaults: { ...defaults, worktree: 'ask' },
+    });
+    const { confirmed } = await revisions.readPreferencesApprovalAuthority(() =>
+      Promise.resolve(null),
+    );
+    expect(confirmed?.globalApprovalRules).toEqual([allowA, denyC]);
+    expect(confirmed?.approvalDefaults.worktree).toBe('ask');
+  });
 });

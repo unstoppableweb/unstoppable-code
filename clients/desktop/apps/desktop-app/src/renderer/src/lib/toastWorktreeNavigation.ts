@@ -34,7 +34,7 @@ export function navigateToToastWorktree(
     return true;
   }
 
-  // An archive or shared-container viewer would stay on top of the worktree.
+  // An archive viewer would stay on top of the worktree.
   dismissPageLikeViewers();
   useNavigationStore.getState().navigate('main');
   useChatStore.getState().selectWorktree(projectId, worktreeId);

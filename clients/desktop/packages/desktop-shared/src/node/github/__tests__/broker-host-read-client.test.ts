@@ -5,7 +5,10 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isGitHubQueryDocument } from '@canopy/core-runtime/node/github/daemon-github-broker';
-import { GITHUB_PULL_REQUEST_READ_DOCUMENTS } from '../github-pr-read-model';
+import {
+  GITHUB_PULL_REQUEST_READ_DOCUMENTS,
+  onGitHubPullRequestInvalidated,
+} from '../github-pr-read-model';
 import { GITHUB_MERGE_QUEUE_READ_DOCUMENT } from '../merge-queue-read-model';
 import {
   GitHubRequestError,
@@ -23,9 +26,13 @@ import {
   type GitHubWriteResponse,
 } from '../pull-request-write-client';
 import {
+  closeGitHubPullRequest,
   createGitHubPullRequest,
   findOpenGitHubPullRequestForBranch,
   readGitHubBranchHead,
+  reopenGitHubPullRequest,
+  replaceGitHubPullRequestLabels,
+  requestGitHubPullRequestReviewers,
   updateGitHubPullRequest,
 } from '../pull-request-writes';
 
@@ -738,4 +745,85 @@ describe('the shared merge over the write client (CAN-9259)', () => {
     expect(sent[2]?.body).toEqual({ merge_method: 'rebase', sha: head });
     warn.mockRestore();
   });
+});
+
+describe('shared PR writers invalidate the cached read even when the response is lost (CAN-9912)', () => {
+  const writerRef = { owner: 'canopy', repo: 'app', number: 77 };
+
+  const lostResponseClient = (
+    operation: GitHubPullRequestWriteOperation,
+    applied: () => void,
+  ): GitHubClient => ({
+    async enqueue(fn) {
+      await fn(
+        createGitHubPullRequestWriteClient({
+          operation,
+          send: () => {
+            applied();
+            return Promise.reject(new Error('response lost after apply'));
+          },
+        }),
+      );
+      throw new Error('unreachable');
+    },
+  });
+
+  it.each([
+    [
+      'updateGitHubPullRequest',
+      'core.pullRequest.update' as const,
+      (client: GitHubClient): Promise<unknown> =>
+        updateGitHubPullRequest(writerRef, { title: 'Updated' }, client),
+    ],
+    [
+      'closeGitHubPullRequest',
+      'core.pullRequest.close' as const,
+      (client: GitHubClient): Promise<unknown> =>
+        closeGitHubPullRequest(writerRef, client),
+    ],
+    [
+      'reopenGitHubPullRequest',
+      'core.pullRequest.reopen' as const,
+      (client: GitHubClient): Promise<unknown> =>
+        reopenGitHubPullRequest(writerRef, client),
+    ],
+    [
+      'replaceGitHubPullRequestLabels',
+      'core.pullRequest.labels.replace' as const,
+      (client: GitHubClient): Promise<unknown> =>
+        replaceGitHubPullRequestLabels(writerRef, ['bug'], client),
+    ],
+    [
+      'requestGitHubPullRequestReviewers',
+      'core.pullRequest.reviewers.request' as const,
+      (client: GitHubClient): Promise<unknown> =>
+        requestGitHubPullRequestReviewers(writerRef, ['octocat'], client),
+    ],
+  ])(
+    '%s invalidates the PR cache when the write applies but its response is lost',
+    async (_name, operation, run) => {
+      const invalidated: Array<{
+        owner: string;
+        repo: string;
+        number: number;
+      }> = [];
+      const unsubscribe = onGitHubPullRequestInvalidated((ref) => {
+        invalidated.push(ref);
+      });
+      let appliedCount = 0;
+      try {
+        await expect(
+          run(
+            lostResponseClient(operation, () => {
+              appliedCount += 1;
+            }),
+          ),
+        ).rejects.toThrow('response lost after apply');
+        expect(appliedCount).toBe(1);
+        expect(invalidated).toEqual([writerRef]);
+      } finally {
+        unsubscribe();
+      }
+    },
+  );
 });

@@ -1,11 +1,11 @@
 import type { ExecutionHandle } from '@canopy/execution-engine/node/pipelines/executor';
-import type { getAllActiveSessionInfos } from '../agents/session-manager';
 import type { getAppAdvisorWatcherService } from '../app-advisor/watchers';
 import type {
   AutomationsService,
   BotScheduleTurnOffAttempt,
 } from '../automations/service';
 import type { ChatQueueService } from '../services/chat-queue-service';
+import type * as DaemonScopeQueueModule from '../canopy-runtime/daemon-chat-scope-queue-deletion';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
   BotTurnsRunningError,
@@ -16,7 +16,13 @@ import {
   type BotArchiveTarget,
 } from './archive';
 import { isBotsExperimentEnabled } from './gate';
-import { getBotRegistryStore } from './registry-store';
+import { getBotRegistryStore } from './store-runtime';
+import {
+  destroySession,
+  getAllActiveSessionInfos,
+} from '@canopy/core-runtime/node/agent/session';
+import { BOT_PRIMARY_SCOPE_ID } from '@canopy/protocol/chat-targets';
+import { selectAgentHostRoute } from '@canopy/desktop-shared/node/agent-host-route/selector';
 
 /**
  * BOTS-56: the archive's stops in Electron main, each through the path the
@@ -109,6 +115,9 @@ function queuedMessagesStop(
   signal: AbortSignal,
   shared: SharedAttemptState,
 ): BotActivityStop {
+  // The route main's queue admission follows (isMainChatQueueAdmitted).
+  if (selectAgentHostRoute() === 'daemon')
+    return daemonQueuedMessagesStop(target, signal);
   const freezes: { commit(): void; rollback(options?: object): void }[] = [];
   const queue = async (): Promise<ChatQueueService> =>
     (await import('../services/chat-queue-service')).getChatQueueService();
@@ -139,34 +148,94 @@ function queuedMessagesStop(
   };
 }
 
+/**
+ * CAN-9913 7.11bq: under the daemon agent host route main holds no chat
+ * queue (CQ-1); the Bot's queued messages are on core-daemon, in its Primary
+ * scope and each of its Work Entries. Each scope with rows is held under a
+ * `service` scope fence: commit discards its queued sends, rollback restores
+ * them, and a held scope counts 0, as a frozen one does in process. A daemon
+ * that cannot be read or fenced (unreachable, latched, an older build, or a
+ * live turn refusing the fence) fails the step typed, so the archive rolls
+ * back; nothing falls back to main. A send queued after the stop in a scope
+ * it did not hold fails the recount, so the archive fails closed.
+ */
+function daemonQueuedMessagesStop(
+  target: BotArchiveTarget,
+  signal: AbortSignal,
+): BotActivityStop {
+  const holds = new Map<string, (commit: boolean) => Promise<void>>();
+  const unheld = async (): Promise<
+    [typeof DaemonScopeQueueModule, { projectId: string; worktreeId: string }[]]
+  > => {
+    // Destructured straight off the import so the CAN-4727 writer-caller scan
+    // sees a named read, not the whole module.
+    const { listWorkEntryIds } = await import('../lib/cowork-work-entries');
+    const queue =
+      await import('../canopy-runtime/daemon-chat-scope-queue-deletion');
+    const ids = [
+      BOT_PRIMARY_SCOPE_ID,
+      ...(await listWorkEntryIds(target.projectId)),
+    ];
+    return [
+      queue,
+      ids
+        .filter((id) => !holds.has(id))
+        .map((worktreeId) => ({ projectId: target.projectId, worktreeId })),
+    ];
+  };
+  const release = async (commit: boolean): Promise<void> => {
+    const held = [...holds.values()];
+    holds.clear();
+    await Promise.all(held.map((settle) => settle(commit)));
+  };
+  return {
+    kind: 'queued_messages',
+    count: async () => {
+      const [queue, scopes] = await unheld();
+      let count = 0;
+      for (const scope of scopes)
+        count += await queue.countDaemonScopeQueue(scope);
+      return count;
+    },
+    stop: async () => {
+      const [queue, scopes] = await unheld();
+      for (const scope of scopes) {
+        // A fence placed after the rollback would never be released.
+        if (signal.aborted) return;
+        if ((await queue.countDaemonScopeQueue(scope)) === 0) continue;
+        const settle = await queue.holdDaemonScopeQueue(scope);
+        if (signal.aborted) return settle(false);
+        holds.set(scope.worktreeId, settle);
+      }
+    },
+    commit: () => release(true),
+    rollback: () => release(false),
+  };
+}
+
 function turnsStop(
   target: BotArchiveTarget,
   signal: AbortSignal,
   shared: SharedAttemptState,
 ): BotActivityStop {
-  const live = async (): Promise<ReturnType<typeof getAllActiveSessionInfos>> =>
-    (await import('../agents/session-manager'))
-      .getAllActiveSessionInfos()
-      .filter((info) => info.projectId === target.projectId);
+  const live = (): ReturnType<typeof getAllActiveSessionInfos> =>
+    getAllActiveSessionInfos().filter(
+      (info) => info.projectId === target.projectId,
+    );
   return {
     kind: 'turns',
-    count: async () => (await live()).length,
+    count: () => Promise.resolve().then(() => live().length),
     // The person's Stop settles each running turn, then the session ends as
     // when its chat is closed, which also ends crons living in the provider
     // process. The transcript stays and the chat resumes on its next send.
     stop: async () => {
-      const [
-        { stopChatForUser },
-        { getMainWindow },
-        { destroySession },
-        { getChatQueueService },
-      ] = await Promise.all([
-        import('../ipc/chat'),
-        import('../lib/main-window-focus'),
-        import('../agents/session-manager'),
-        import('../services/chat-queue-service'),
-      ]);
-      for (const info of await live()) {
+      const [{ stopChatForUser }, { getMainWindow }, { getChatQueueService }] =
+        await Promise.all([
+          import('../ipc/chat'),
+          import('../lib/main-window-focus'),
+          import('../services/chat-queue-service'),
+        ]);
+      for (const info of live()) {
         const request = {
           projectId: info.projectId,
           worktreeId: info.worktreeId,
@@ -196,11 +265,13 @@ function turnsStop(
  * so no new turn starts behind the check.
  */
 function runningTurnsGuard(target: BotArchiveTarget): BotActivityStop {
-  const running = async (): Promise<number> =>
-    (await import('../agents/session-manager'))
-      .getAllActiveSessionInfos()
-      .filter((info) => info.projectId === target.projectId && info.turnActive)
-      .length;
+  const running = (): Promise<number> =>
+    Promise.resolve().then(
+      () =>
+        getAllActiveSessionInfos().filter(
+          (info) => info.projectId === target.projectId && info.turnActive,
+        ).length,
+    );
   return {
     kind: 'turns',
     count: running,
@@ -249,8 +320,9 @@ function watchersStop(
     // BOTS-21: once the Bot is archived its task monitors end, with any
     // update not yet sent. Rollback keeps them: the Bot is active again.
     commit: async () => {
-      const { getBotMonitorService } = await import('./monitors-host');
-      await getBotMonitorService().endForBot(target.botId);
+      const { endBotMonitorsForBotInDaemon } =
+        await import('../lib/daemon-bots-route');
+      await endBotMonitorsForBotInDaemon(target.botId);
     },
     rollback: noop,
   };

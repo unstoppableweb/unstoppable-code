@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import installerModule from '../src/main/antigravity/runtime-installer.ts';
+import installerModule from '../../../packages/desktop-shared/src/node/antigravity/runtime-installer.ts';
 import artifactsModule from '../../../packages/desktop-shared/src/node/antigravity/runtime-artifacts.ts';
 import runtimeModule from '../../../packages/desktop-shared/src/node/antigravity/runtime.ts';
 import spawnModule from '../../../packages/desktop-shared/src/node/provider-process/spawn.ts';
@@ -17,6 +17,7 @@ try {
   const managedRootDir = join(scratch, 'managed');
   const installer = new installerModule.AntigravityRuntimeInstaller({
     root: managedRootDir,
+    allowDownload: () => true,
     artifact,
   });
   const signal = AbortSignal.timeout(180_000);

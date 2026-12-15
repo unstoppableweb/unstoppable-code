@@ -5,6 +5,7 @@ import type {
 import { toShortcutPlatform } from '@canopy/protocol/shortcuts';
 import {
   clampModelThinkingLevel,
+  providerFallbackThinkingLevels,
   type ThinkingLevel,
 } from '@canopy/protocol/thinking';
 import { DAEMON_PREFERENCE_MODEL_PINS } from './preference-model-pins.generated';
@@ -84,5 +85,22 @@ export function createDaemonPreferenceModelFacts(
     isNativePreferenceOption: (model) => byId.has(model),
     ollamaEnabled: () => ollamaEnabled,
     shortcutPlatform: () => shortcutPlatform,
+  };
+}
+
+/**
+ * The thinking levels offered for a pinned model id (or alias), matching the
+ * daemon's static model pins (CAN-9905).
+ */
+export function createDaemonPreferenceThinkingLevels(
+  pins: DaemonPreferenceModelPins = DAEMON_PREFERENCE_MODEL_PINS,
+): (model: string) => readonly ThinkingLevel[] {
+  const byId = new Map(pins.models.map((pin) => [pin.id, pin]));
+  const aliases = new Map(Object.entries(pins.aliases));
+  return (model: string): readonly ThinkingLevel[] => {
+    const resolved = aliases.get(model) ?? model;
+    const pin = byId.get(resolved);
+    if (!pin) return providerFallbackThinkingLevels(undefined);
+    return pin.thinkingLevels ?? providerFallbackThinkingLevels(pin.harness);
   };
 }

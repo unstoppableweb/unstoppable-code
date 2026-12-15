@@ -78,7 +78,6 @@ import {
   getWorktreeTerminalStateFilePath,
 } from '../lib/paths';
 import {
-  beginDirectoryDeletion,
   captureDirectoryEffects,
   directoryDeletionSince,
   directoryEffectsAdmitted,
@@ -1637,7 +1636,6 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
     TerminalRecordOutboxEntry & { client: WorkerTerminalRecordClient }
   >();
   private readonly readRevisions = new Map<string, number>();
-  private readonly recipientFenceWrites = new Map<string, Promise<void>>();
   private readonly metadataWrites = new Map<string, Promise<void>>();
 
   /** Worktrees of a retired project that a new lifetime started in again. */
@@ -2671,23 +2669,6 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
       intents !== undefined &&
       !intents.some((intent) => intent.lifetimeIds?.includes(scope.lifetimeId))
     );
-  }
-
-  private writeRecipientFence(
-    key: string,
-    write: () => Promise<void>,
-  ): Promise<void> {
-    const run = (this.recipientFenceWrites.get(key) ?? Promise.resolve())
-      .catch(() => undefined)
-      .then(write);
-    this.recipientFenceWrites.set(key, run);
-    void run
-      .finally(() => {
-        if (this.recipientFenceWrites.get(key) === run)
-          this.recipientFenceWrites.delete(key);
-      })
-      .catch(() => undefined);
-    return run;
   }
 
   private recipientState(
@@ -5693,164 +5674,6 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
     for (const outbox of this.outboxState.scopes)
       retainRetiredOutboxIdentities(retirement, outbox);
     return retirement;
-  }
-
-  /** Drops this lifetime's writes and durably queues retirement (§5.12). */
-  public retireRecipientTerminalRecord(worktreeId: string): Promise<boolean> {
-    const projectId = SHARED_CONTAINER_VIEWER_PROJECT_ID;
-    const key = worktreeKey(projectId, worktreeId);
-    const epoch = (this.readRevisions.get(key) ?? 0) + 1;
-    this.readRevisions.set(key, epoch);
-    const evidence = beginDirectoryDeletion(
-      dirname(recipientTerminalRetirementPath(projectId, worktreeId)),
-    );
-    // Before any await: a quit seal during the purge must omit this lifetime.
-    const retiring = this.scopes.get(key)?.lifetimeId;
-    this.outbox?.denyRecipient(
-      {
-        projectId,
-        worktreeId,
-        lifetimeIds: retiring === undefined ? [] : [retiring],
-      },
-      (id) => this.scopes.get(key)?.lifetimeId === id,
-    );
-    const previous = this.recipientFences.get(key);
-    this.recipientFences.set(key, null);
-    const state: RecipientAdmissionState = {
-      epoch,
-      target: { projectId, worktreeId, key },
-      discovered: false,
-      settled: false,
-    };
-    this.recipientAdmissions.set(key, state);
-    for (const [id, lease] of this.seeded)
-      if (lease.scope.key === key) this.revokeSeed(id);
-    const run = (this.recipientPurges.get(key) ?? Promise.resolve(true))
-      .catch(() => false)
-      .then(() =>
-        this.retireRecipientTerminalRecordOnce(
-          worktreeId,
-          previous,
-          state,
-          evidence,
-        ),
-      )
-      .finally(() => evidence.settle('cleanup-debt'));
-    this.recipientPurges.set(key, run);
-    void run
-      .finally(() => {
-        if (this.recipientPurges.get(key) === run)
-          this.recipientPurges.delete(key);
-        this.reconcileRetries();
-      })
-      .catch(() => undefined);
-    this.reconcileRetries();
-    return run;
-  }
-
-  private async retireRecipientTerminalRecordOnce(
-    worktreeId: string,
-    previous: WorkerTerminalRecordRetireParams[] | null | undefined,
-    state: RecipientAdmissionState,
-    evidence: ReturnType<typeof beginDirectoryDeletion>,
-  ): Promise<boolean> {
-    const projectId = SHARED_CONTAINER_VIEWER_PROJECT_ID;
-    const key = worktreeKey(projectId, worktreeId);
-    const path = recipientTerminalRetirementPath(projectId, worktreeId);
-    let retained = previous ?? [];
-    let bytes: Buffer | null = null;
-    let unread: { code: string | undefined } | undefined;
-    try {
-      bytes = await readFileIfPresent(path);
-    } catch (error) {
-      // The in-memory privacy fence remains closed.
-      unread = { code: errorCode(error) };
-    }
-    try {
-      if (bytes)
-        retained =
-          recipientRetirements(JSON.parse(bytes.toString('utf8'))) ?? retained;
-    } catch {
-      /* A malformed journal names no retirement to keep. */
-    }
-    let captured: WorkerTerminalRecordRetireParams | undefined;
-    const durable = await this.retireTerminalRecord(
-      { projectId, worktreeId },
-      async (retirement) => {
-        captured = retirement;
-        // Also before an await: it may name a lifetime that started mid-purge.
-        this.outbox?.denyRecipient(
-          { ...retirement, worktreeId },
-          (id) => this.scopes.get(key)?.lifetimeId === id,
-        );
-        const intents = this.retainRecipientIntents(key, [
-          ...retained,
-          retirement,
-        ]);
-        if (this.recipientAdmissions.get(key) === state) {
-          this.recipientFences.set(key, intents);
-          state.discovered = true;
-        }
-        if (unread) {
-          // Replacing a journal it could not read may drop an earlier
-          // lifetime's intents; this retirement is then unjournaled, as on a
-          // failed write.
-          logMainProcessWarn(
-            'Kept the unreadable recipient terminal retirement fence',
-            unread,
-          );
-          return;
-        }
-        try {
-          await this.writeRecipientFence(key, async () => {
-            assertAdmittedWriter(
-              'terminal_replay_witness',
-              'electron_main',
-              'main/terminal/persistence',
-              STORAGE_OWNERSHIP,
-            );
-            await evidence.writeEvidence(path, async (lease) => {
-              await lease.mkdir(dirname(path));
-              await lease.install(
-                path,
-                JSON.stringify({ version: 1, recipientRetirements: intents }),
-                {
-                  encoding: 'utf8',
-                  durable: true,
-                  admittedWriter: {
-                    namespace: 'terminal_replay_witness',
-                    writer: 'electron_main',
-                    module: 'main/terminal/persistence',
-                  },
-                },
-              );
-            });
-          });
-        } catch (error) {
-          // Accepted residual (never-refuse/q-46 A): if journal, outbox and scrub
-          // all fail, prior-account plaintext may be readable after restart.
-          // Local scrubbing alone also cannot retire unjournaled authority history.
-          logMainProcessWarn(
-            'Could not persist the recipient terminal retirement fence',
-            { code: errorCode(error) },
-          );
-        }
-      },
-    );
-    try {
-      await this.outbox?.scrubRecipient(
-        { ...captured, projectId, worktreeId },
-        (id) => this.scopes.get(key)?.lifetimeId === id,
-      );
-    } catch (error) {
-      logMainProcessWarn(
-        'Could not scrub recipient terminal outbox artifacts',
-        {
-          code: errorCode(error),
-        },
-      );
-    }
-    return durable;
   }
 
   /** Drops this lifetime's writes and durably queues retirement (§5.12). */

@@ -1,8 +1,5 @@
 import { isAbsolute, relative, resolve, sep } from 'node:path';
-import {
-  APP_ADVISOR_PROJECT_ID,
-  isBotProjectId,
-} from '@canopy/protocol/chat-targets';
+import { isCustomBotProject } from '@canopy/protocol/chat-targets';
 import { getAppWorkspacesRootDir } from '../lib/paths';
 import type { BotArchivedEntryRestore } from './deletion';
 
@@ -15,9 +12,7 @@ import type { BotArchivedEntryRestore } from './deletion';
  */
 
 /** Whether `projectId` is a user-defined Bot (not the default Bot). */
-export function isCustomBotProject(projectId: string): boolean {
-  return projectId !== APP_ADVISOR_PROJECT_ID && isBotProjectId(projectId);
-}
+export { isCustomBotProject };
 
 /**
  * For a custom Bot project: the Bot is active with the `bots` experiment on,

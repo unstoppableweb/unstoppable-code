@@ -16,7 +16,7 @@ import type {
   CoreChatTurnApproval,
   TurnEventSink,
 } from '@canopy/core-runtime/node/agent/turns';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { readFilesystemScope } from '@canopy/core-runtime/node';
 import {
   PIPELINE_EDITOR_PROJECT_ID,
@@ -26,22 +26,33 @@ import { getActiveDesktopRuntimeIfAccepting } from '../canopy-runtime/desktop-ru
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { stopChatTurnExactly } from '../canopy-runtime/chat-turn-stop';
 import { getDaemonScopeResolver } from '../canopy-runtime/daemon-scope-resolver';
-import type { AgentSessionOptions } from '../agents/types';
+import type { AgentSessionOptions } from '@canopy/core-runtime/node/agent/session';
 import {
   getChatTurnAuditStatus,
   isRootTerminalChatEventData,
   readCodexRootThreadId,
   readCodexRootTurnId,
-} from '../lib/chat-turn-audit';
+} from '@canopy/desktop-shared/node/lib/chat-turn-audit';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { resolveWorktreeTargetIds } from '../lib/resolve-worktree';
 import { isRecord } from '../lib/type-guards';
 import type { ServedTurnRecord } from './served-turn';
 import { SERVED_TURN_SURFACES } from './served-turn-surfaces';
-import { StagedAgentRun, discardStagedAgentRun } from './staged-agent-run';
+import {
+  AgentRunClosedError,
+  StagedAgentRun,
+  discardStagedAgentRun,
+} from './staged-agent-run';
 import type { ChatTurnAdmittedRules } from './turn-approval-revision';
-import { toPortableTurnLaunch } from './turn-launch';
-import { stageTurn, type TurnLaunchShadow } from './turn-worker-host';
+import { toPortableTurnLaunch, type ClaudeTurnRead } from './turn-launch';
+import {
+  SessionPolicyUnsettledError,
+  forgetServedTurnRun,
+  stageTurn,
+  turnSessionAwaitsNewRoute,
+  turnSessionPreparations,
+  type TurnLaunchShadow,
+} from './turn-worker-host';
 import type { ServedRunRouteState } from './turn-route-registry';
 import { beginServedTurnHandle } from './served-turn-handle';
 import {
@@ -97,6 +108,8 @@ export interface BeginChatTurnRunRequest {
 }
 
 export interface ChatTurnLaunchInput {
+  /** Absent on staged sends. An unavailable read keeps the turn local. */
+  claude?: ClaudeTurnRead;
   surface: WorkerAgentTurnLaunch['surface'];
   options: AgentSessionOptions;
   /** chatTurnApprovalRevision before the caller read the turn's approval. */
@@ -115,7 +128,10 @@ export interface ServedTurnInput {
   readonly record: ServedTurnRecord;
   readonly route: ServedRunRouteState;
   readonly transcript: ChatTurnEventHandler;
-  /** Writes the turn's accepted marker durably; the core calls it once. */
+  /**
+   * Writes the turn's accepted marker durably; the core calls it once, after
+   * the provider has the prompt. Its dispatch retries a failed write.
+   */
   readonly acceptedWriter: () => Promise<void>;
 }
 
@@ -140,8 +156,23 @@ export interface ChatTurnRunHandle {
   /** Aborted when the run is cancelled; checked before the provider send. */
   readonly signal: AbortSignal;
   execute<T>(fn: () => T | Promise<T>): Promise<T>;
+  /**
+   * Hands the prompt over: refuses, sending nothing, once the run is
+   * cancelled or while {@link awaitsNewSession}.
+   */
   executeSync<T>(fn: () => T): T;
-  /** Wrap the dispatch's provider event handler; call once per run. */
+  /**
+   * A policy or AI gateway change reached the turn's session before its
+   * prompt left (CAN-9961). Ask with no await between the answer and
+   * `executeSync`, and prepare again while true.
+   */
+  awaitsNewSession(): boolean;
+  /**
+   * Acquires and sets up the session again under the changed policy; limited
+   * per run, then rejects. A Stop meanwhile settles the run cancelled.
+   */
+  prepareAgain<T>(prepare: () => Promise<T>): Promise<T>;
+  /** Wrap the dispatch's provider event handler; once per acquisition. */
   observe(
     handler: ChatTurnEventHandler,
   ): (data: unknown, markPersistenceSettled?: () => void) => Promise<void>;
@@ -152,9 +183,10 @@ export interface ChatTurnRunHandle {
   /** The dispatch ended without settling: failed when `error` is given, else cancelled. No-op once accepted or settled. */
   abandon(error?: unknown): void;
   /**
-   * Settles when the turn is accepted, or rejects with the run's pre-send
-   * failure if it ends first. A staged run resolves at once: its dispatch
-   * sends and accepts the turn itself.
+   * Settles once the provider has the prompt and its marker was tried, or
+   * rejects with the run's pre-send failure. A marker that could not be
+   * written never rejects it (CAN-9964). A staged run resolves at once: its
+   * dispatch sends and accepts the turn itself.
    */
   untilAccepted(): Promise<void>;
 }
@@ -309,8 +341,14 @@ async function prepareTurnLaunch(
   const root = await findWorkerRoot(request.scope, input.options.cwd);
   if (root === null) return null;
   const admissionId = randomUUID();
+  if (input.claude && request.providerId !== 'claude') return null;
+  // Loaded lazily: its billing and settings imports close a cycle through
+  // the daemon owner when loaded with this module.
+  const { deriveClaudeTurnRouting } = await import('./turn-launch-routing');
   const built = toPortableTurnLaunch(input.options, {
+    ...(input.claude ? { claude: input.claude } : {}),
     cwdRootId: root.id,
+    claudeRouting: deriveClaudeTurnRouting,
     surface: input.surface,
     approval: { admissionId, policyRevision: input.approvalRevision },
     prompt: {
@@ -474,6 +512,7 @@ export async function beginChatTurnRun(
       : undefined;
   stageTurn(turnRunId, {
     run: staged,
+    served: { scope, turnId },
     attach: (sink) => {
       sinkRef = sink;
     },
@@ -507,6 +546,7 @@ export async function beginChatTurnRun(
     );
   } catch (cause) {
     discardStagedAgentRun(turnRunId);
+    forgetServedTurnRun(turnRunId);
     if (isTurnRunActive(cause)) throw cause;
     throw new TurnWorkerUnavailableError({ cause });
   }
@@ -541,6 +581,11 @@ export async function beginChatTurnRun(
   });
 
   let observed = false;
+  const prepareSessionAgain = turnSessionPreparations({
+    scope,
+    turnId,
+    ended: () => controller.signal.aborted || settled,
+  });
   const handle: ChatTurnRunHandle = {
     turnRunId,
     served: false,
@@ -551,11 +596,25 @@ export async function beginChatTurnRun(
     // run: a cancelled run never sends.
     executeSync: <T>(fn: () => T): T => {
       controller.signal.throwIfAborted();
+      if (turnSessionAwaitsNewRoute(scope))
+        throw new SessionPolicyUnsettledError();
       return staged.executeSync(fn);
+    },
+    awaitsNewSession: () => turnSessionAwaitsNewRoute(scope),
+    prepareAgain: async (prepare) => {
+      observed = false;
+      try {
+        return await prepareSessionAgain(prepare);
+      } catch (error) {
+        if (error instanceof AgentRunClosedError) settleOnce('cancelled');
+        throw error;
+      }
     },
     observe: (handler) => {
       if (observed)
-        throw new Error('A chat turn run observes one event handler.');
+        throw new Error(
+          'A chat turn run observes one event handler per acquisition.',
+        );
       observed = true;
       handlerRef = handler;
       return async (data, mark): Promise<void> => {

@@ -514,8 +514,10 @@ export interface WorktreeRowProps {
   trailingIconSlot?: ReactNode;
   /**
    * The creator mark of a worktree a Bot created (BOTS-21), right after the
-   * title, left of the pin and status. The label line's action reserve keeps
-   * it left of the hover actions. Absent, the row renders as before.
+   * title, left of the pin and status. The row reserves the hover action
+   * width at rest too, so the mark never moves on hover (CAN-10133). Pass it
+   * only when it renders something: an empty slot still costs that reserve.
+   * Absent, the row renders as before.
    */
   creatorSlot?: ReactNode;
   /** Click handler on the warning button (e.g. open branch info modal). */
@@ -2356,6 +2358,42 @@ function WorktreeRowImpl(
     actionChipAlwaysVisible && actionChipSlot !== undefined;
   const renderRightStatusIndicator =
     hasRightStatusIndicator && !hasAlwaysVisibleActionChip;
+  // A creator badge (the Bot mark) sits right after the title, so its x
+  // position is set by whatever follows it. Rows that reveal hover actions
+  // hold it still by reserving the action width at rest too (CAN-10133):
+  // the label line's reserve is the hover padding minus the line's 4px gap,
+  // and the two-line title line rests at the hover padding (less the
+  // wrapper's resting `pr-7` when the status rail shows), then drops to zero
+  // on hover, when the wrapper itself takes the hover padding.
+  const holdsCreatorStill = creatorSlot != null && actionChipSlot !== undefined;
+  const creatorReserveWidth =
+    actionChipButtonCount <= 1
+      ? 'w-7'
+      : actionChipButtonCount === 2
+        ? 'w-14'
+        : actionChipButtonCount === 3
+          ? 'w-21'
+          : 'w-28';
+  const creatorTitleLineReserve =
+    !holdsCreatorStill || hasAlwaysVisibleActionChip
+      ? ''
+      : `${
+          renderRightStatusIndicator
+            ? actionChipButtonCount <= 1
+              ? 'pointer-fine:pr-1'
+              : actionChipButtonCount === 2
+                ? 'pointer-fine:pr-8'
+                : actionChipButtonCount === 3
+                  ? 'pointer-fine:pr-15'
+                  : 'pointer-fine:pr-22'
+            : actionChipButtonCount <= 1
+              ? 'pointer-fine:pr-8'
+              : actionChipButtonCount === 2
+                ? 'pointer-fine:pr-15'
+                : actionChipButtonCount === 3
+                  ? 'pointer-fine:pr-22'
+                  : 'pointer-fine:pr-29'
+        } pointer-fine:group-hover:pr-0 pointer-fine:group-focus-within:pr-0`;
 
   // First match wins. Lifecycle phases come first; then a question or tool
   // approval, which outrank work in progress exactly as the status rail's
@@ -3456,7 +3494,11 @@ function WorktreeRowImpl(
             // the row never changes height when the slot appears, empties,
             // or hides under the hover action chips.
             className={`flex min-h-5 items-center gap-1 ${
-              actionChipSlot !== undefined ? actionChipHoverPadding : ''
+              // A creator row's reserve is the stack below, held at rest
+              // too; a second hover padding here would double it.
+              actionChipSlot !== undefined && !holdsCreatorStill
+                ? actionChipHoverPadding
+                : ''
             }`}
           >
             {/* Done titles keep the same text color as every other row — the
@@ -3498,163 +3540,204 @@ function WorktreeRowImpl(
             {/* Last element before the status cluster, so an idle row lands
                 it exactly where the ••• appears and a busy row sits it just
                 left of the spinner/dot. The coarse reserve already lives on
-                the wrapper above and the label line carries
-                `actionChipHoverPadding` for the fine-pointer states, so no
-                extra reserve is needed here. */}
+                the wrapper above and the fine-pointer reserve lives on the
+                label line (`actionChipHoverPadding`) or, on a creator row,
+                in the stack below, so no extra reserve is needed here. */}
             {!focusedStatus && sharedTitleBadge}
-            {hasTrailingMeta && (
+            {/* A creator row stacks the trailing meta over a fixed reserve
+                (the hover chip width less the line gap), so the cell is as
+                wide as the wider of the two at rest and on hover and the
+                creator badge never
+                moves (CAN-10133). On hover the meta turns invisible instead
+                of leaving the flow, and the cell trails a status cluster so
+                the cluster still slides beside the actions. Other rows keep
+                the meta as a plain flex child. */}
+            {(hasTrailingMeta || holdsCreatorStill) && (
               <span
-                className={`ml-auto inline-flex h-5 shrink-0 items-center gap-1.5 group-data-[worktree-single-line=true]:mr-0.5 ${
-                  actionChipSlot !== undefined
-                    ? 'group-hover/sidebar-item:hidden group-focus-within/sidebar-item:hidden pointer-coarse:hidden'
-                    : ''
-                }`}
-                data-testid={withTestIdSuffix(
-                  'worktree-row-trailing-meta',
-                  testIdSuffix,
-                )}
+                className={
+                  holdsCreatorStill
+                    ? 'ml-auto grid shrink-0 items-center pointer-coarse:hidden pointer-fine:group-hover:order-last pointer-fine:group-focus-within:order-last'
+                    : 'contents'
+                }
+                data-testid={
+                  holdsCreatorStill
+                    ? withTestIdSuffix(
+                        'worktree-row-creator-reserve',
+                        testIdSuffix,
+                      )
+                    : undefined
+                }
               >
-                {focusedDraft && (
+                {holdsCreatorStill && (
                   <span
-                    className={`${TRAILING_GLYPH_SLOT_CLASS} fg-quaternary ${
-                      lastActivityAt === undefined ? 'pr-1' : ''
+                    aria-hidden="true"
+                    className={`col-start-1 row-start-1 h-5 ${creatorReserveWidth}`}
+                  />
+                )}
+                {hasTrailingMeta && (
+                  <span
+                    className={`inline-flex h-5 shrink-0 items-center gap-1.5 group-data-[worktree-single-line=true]:mr-0.5 ${
+                      holdsCreatorStill
+                        ? 'col-start-1 row-start-1 justify-self-end group-hover/sidebar-item:invisible group-focus-within/sidebar-item:invisible'
+                        : `ml-auto ${
+                            actionChipSlot !== undefined
+                              ? 'group-hover/sidebar-item:hidden group-focus-within/sidebar-item:hidden pointer-coarse:hidden'
+                              : ''
+                          }`
                     }`}
-                    role="img"
-                    aria-label="Draft pull request"
                     data-testid={withTestIdSuffix(
-                      'worktree-row-draft',
+                      'worktree-row-trailing-meta',
                       testIdSuffix,
                     )}
                   >
-                    <GitDraftIcon size={BRANCH_GLYPH_SIZE_PX} />
-                  </span>
-                )}
-                {focusedClosed && (
-                  <span
-                    className={`${TRAILING_GLYPH_SLOT_CLASS} fg-destructive ${
-                      lastActivityAt === undefined ? 'pr-1' : ''
-                    }`}
-                    role="img"
-                    aria-label="Closed pull request"
-                    data-testid={withTestIdSuffix(
-                      'worktree-row-closed',
-                      testIdSuffix,
+                    {focusedDraft && (
+                      <span
+                        className={`${TRAILING_GLYPH_SLOT_CLASS} fg-quaternary ${
+                          lastActivityAt === undefined ? 'pr-1' : ''
+                        }`}
+                        role="img"
+                        aria-label="Draft pull request"
+                        data-testid={withTestIdSuffix(
+                          'worktree-row-draft',
+                          testIdSuffix,
+                        )}
+                      >
+                        <GitDraftIcon size={BRANCH_GLYPH_SIZE_PX} />
+                      </span>
                     )}
-                  >
-                    <GitPullRequestClosedIcon size={BRANCH_GLYPH_SIZE_PX} />
-                  </span>
-                )}
-                {focusedOpenPr && lastKnownPrStatus !== undefined && (
-                  <span
-                    className={`${TRAILING_GLYPH_SLOT_CLASS} ${
-                      (lastKnownPrStatus.ciStatus ??
-                        lastKnownPrStatus.checkStatus) === 'failing' ||
-                      lastKnownPrStatus.reviewStatus === 'changes_requested'
-                        ? 'fg-destructive'
-                        : 'fg-quaternary'
-                    } ${lastActivityAt === undefined ? 'pr-1' : ''}`}
-                    role="img"
-                    aria-label="Open pull request"
-                    data-testid={withTestIdSuffix(
-                      'worktree-row-open-pr',
-                      testIdSuffix,
+                    {focusedClosed && (
+                      <span
+                        className={`${TRAILING_GLYPH_SLOT_CLASS} fg-destructive ${
+                          lastActivityAt === undefined ? 'pr-1' : ''
+                        }`}
+                        role="img"
+                        aria-label="Closed pull request"
+                        data-testid={withTestIdSuffix(
+                          'worktree-row-closed',
+                          testIdSuffix,
+                        )}
+                      >
+                        <GitPullRequestClosedIcon size={BRANCH_GLYPH_SIZE_PX} />
+                      </span>
                     )}
-                  >
-                    <GitPullRequestIcon size={BRANCH_GLYPH_SIZE_PX} />
-                  </span>
-                )}
-                {focusedPrConflicts && (
-                  <span
-                    className={`${TRAILING_GLYPH_SLOT_CLASS} fg-destructive ${
-                      lastActivityAt === undefined ? 'pr-1' : ''
-                    }`}
-                    role="img"
-                    aria-label="Merge conflicts"
-                    data-testid={withTestIdSuffix(
-                      'worktree-row-conflicts',
-                      testIdSuffix,
+                    {focusedOpenPr && lastKnownPrStatus !== undefined && (
+                      <span
+                        className={`${TRAILING_GLYPH_SLOT_CLASS} ${
+                          (lastKnownPrStatus.ciStatus ??
+                            lastKnownPrStatus.checkStatus) === 'failing' ||
+                          lastKnownPrStatus.reviewStatus === 'changes_requested'
+                            ? 'fg-destructive'
+                            : 'fg-quaternary'
+                        } ${lastActivityAt === undefined ? 'pr-1' : ''}`}
+                        role="img"
+                        aria-label="Open pull request"
+                        data-testid={withTestIdSuffix(
+                          'worktree-row-open-pr',
+                          testIdSuffix,
+                        )}
+                      >
+                        <GitPullRequestIcon size={BRANCH_GLYPH_SIZE_PX} />
+                      </span>
                     )}
-                  >
-                    <GitMergeConflictIcon size="xs" />
-                  </span>
-                )}
-                {focusedMergeQueue && lastKnownPrStatus !== undefined && (
-                  <span
-                    className={`${TRAILING_GLYPH_SLOT_CLASS} fg-warning ${
-                      lastActivityAt === undefined ? 'pr-1' : ''
-                    }`}
-                    role="img"
-                    aria-label={focusedMergeQueueAriaLabel(lastKnownPrStatus)}
-                    data-testid={withTestIdSuffix(
-                      'worktree-row-merge-queue',
-                      testIdSuffix,
+                    {focusedPrConflicts && (
+                      <span
+                        className={`${TRAILING_GLYPH_SLOT_CLASS} fg-destructive ${
+                          lastActivityAt === undefined ? 'pr-1' : ''
+                        }`}
+                        role="img"
+                        aria-label="Merge conflicts"
+                        data-testid={withTestIdSuffix(
+                          'worktree-row-conflicts',
+                          testIdSuffix,
+                        )}
+                      >
+                        <GitMergeConflictIcon size="xs" />
+                      </span>
                     )}
-                  >
-                    <GitMergeQueueIcon size={BRANCH_GLYPH_SIZE_PX} />
-                  </span>
-                )}
-                {focusedChecksPassing && (
-                  <span
-                    className={`${TRAILING_GLYPH_SLOT_CLASS} fg-success ${
-                      lastActivityAt === undefined ? 'pr-1' : ''
-                    }`}
-                    role="img"
-                    aria-label={
-                      (lastKnownPrStatus?.ciStatus ??
-                        lastKnownPrStatus?.checkStatus) === 'passing'
-                        ? 'Checks passing'
-                        : lastKnownPrStatus?.reviewStatus === 'approved'
-                          ? 'Approved'
-                          : 'Ready to merge'
-                    }
-                    data-testid={withTestIdSuffix(
-                      'worktree-row-checks-passing',
-                      testIdSuffix,
+                    {focusedMergeQueue && lastKnownPrStatus !== undefined && (
+                      <span
+                        className={`${TRAILING_GLYPH_SLOT_CLASS} fg-warning ${
+                          lastActivityAt === undefined ? 'pr-1' : ''
+                        }`}
+                        role="img"
+                        aria-label={focusedMergeQueueAriaLabel(
+                          lastKnownPrStatus,
+                        )}
+                        data-testid={withTestIdSuffix(
+                          'worktree-row-merge-queue',
+                          testIdSuffix,
+                        )}
+                      >
+                        <GitMergeQueueIcon size={BRANCH_GLYPH_SIZE_PX} />
+                      </span>
                     )}
-                  >
-                    <CircleCheckIcon size={16} />
-                  </span>
-                )}
-                {focusedMerged && (
-                  <span
-                    // The special (purple) ink, the merged state's color.
-                    className={`${TRAILING_GLYPH_SLOT_CLASS} fg-special ${
-                      lastActivityAt === undefined ? 'pr-1' : ''
-                    }`}
-                    role="img"
-                    aria-label="Merged"
-                    data-testid={withTestIdSuffix(
-                      'worktree-row-merged',
-                      testIdSuffix,
+                    {focusedChecksPassing && (
+                      <span
+                        className={`${TRAILING_GLYPH_SLOT_CLASS} fg-success ${
+                          lastActivityAt === undefined ? 'pr-1' : ''
+                        }`}
+                        role="img"
+                        aria-label={
+                          (lastKnownPrStatus?.ciStatus ??
+                            lastKnownPrStatus?.checkStatus) === 'passing'
+                            ? 'Checks passing'
+                            : lastKnownPrStatus?.reviewStatus === 'approved'
+                              ? 'Approved'
+                              : 'Ready to merge'
+                        }
+                        data-testid={withTestIdSuffix(
+                          'worktree-row-checks-passing',
+                          testIdSuffix,
+                        )}
+                      >
+                        <CircleCheckIcon size={16} />
+                      </span>
                     )}
-                  >
-                    <GitMergeIcon size={BRANCH_GLYPH_SIZE_PX} />
-                  </span>
-                )}
-                {/* Pinned sits last, beside the age, so its center lands on
+                    {focusedMerged && (
+                      <span
+                        // The special (purple) ink, the merged state's color.
+                        className={`${TRAILING_GLYPH_SLOT_CLASS} fg-special ${
+                          lastActivityAt === undefined ? 'pr-1' : ''
+                        }`}
+                        role="img"
+                        aria-label="Merged"
+                        data-testid={withTestIdSuffix(
+                          'worktree-row-merged',
+                          testIdSuffix,
+                        )}
+                      >
+                        <GitMergeIcon size={BRANCH_GLYPH_SIZE_PX} />
+                      </span>
+                    )}
+                    {/* Pinned sits last, beside the age, so its center lands on
                     the hover Pin button's icon while the age sits under
                     Archive's. */}
-                {focusedPinned && (
-                  <span
-                    className={`${TRAILING_GLYPH_SLOT_CLASS} fg-secondary ${
-                      lastActivityAt === undefined ? 'pr-0.5' : ''
-                    }`}
-                    role="img"
-                    aria-label="Pinned"
-                    data-testid={withTestIdSuffix(
-                      'worktree-row-pinned',
-                      testIdSuffix,
+                    {focusedPinned && (
+                      <span
+                        className={`${TRAILING_GLYPH_SLOT_CLASS} fg-secondary ${
+                          lastActivityAt === undefined ? 'pr-0.5' : ''
+                        }`}
+                        role="img"
+                        aria-label="Pinned"
+                        data-testid={withTestIdSuffix(
+                          'worktree-row-pinned',
+                          testIdSuffix,
+                        )}
+                      >
+                        <PinFilledIcon size={16} />
+                      </span>
                     )}
-                  >
-                    <PinFilledIcon size={16} />
+                    {lastActivityAt !== undefined && (
+                      <SidebarRowAge
+                        lastActivityAt={lastActivityAt}
+                        hidesForActions={false}
+                        testId={withTestIdSuffix(
+                          'worktree-row-age',
+                          testIdSuffix,
+                        )}
+                      />
+                    )}
                   </span>
-                )}
-                {lastActivityAt !== undefined && (
-                  <SidebarRowAge
-                    lastActivityAt={lastActivityAt}
-                    hidesForActions={false}
-                    testId={withTestIdSuffix('worktree-row-age', testIdSuffix)}
-                  />
                 )}
               </span>
             )}
@@ -4172,7 +4255,10 @@ function WorktreeRowImpl(
               : ''
         }`}
       >
-        <div className="flex items-center gap-1">
+        {/* A creator row tops this line up to the hover reserve at rest,
+            so the creator badge holds still when the wrapper's padding
+            grows on hover (CAN-10133). */}
+        <div className={`flex items-center gap-1 ${creatorTitleLineReserve}`}>
           <p
             title={nativeTitles ? branchName || undefined : undefined}
             data-testid="worktree-row-title"

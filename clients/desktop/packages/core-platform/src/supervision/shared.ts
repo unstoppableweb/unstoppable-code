@@ -26,6 +26,12 @@ export interface SupervisionOperations {
     pid: number,
     signal?: AbortSignal,
   ) => Promise<string>;
+  /** The helper's `--terminate` receipt (CAN-9905). */
+  readonly windowsTerminate?: (
+    pid: number,
+    ticks: string,
+    signal?: AbortSignal,
+  ) => Promise<string>;
 }
 
 export const NODE_SUPERVISION: SupervisionOperations = {

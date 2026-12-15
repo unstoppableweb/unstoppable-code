@@ -11,7 +11,10 @@ import {
 } from 'react';
 import type { IDisposable } from '../../lib/disposable';
 import { DragAndDropObserver } from '../../panels/dnd-observer';
-import { PANEL_CONTENT_ADOPTED_EVENT } from '../../panels/panel-content-adoption';
+import {
+  moveNodeKeepingFocus,
+  PANEL_CONTENT_ADOPTED_EVENT,
+} from '../../panels/panel-content-adoption';
 import {
   computeDropTarget,
   type DropTargetResult,
@@ -113,8 +116,6 @@ export interface PanelGroupProps {
   getTabTitle?: (tab: PanelTabModel) => string;
   isTabTitlePrivate?: (tab: PanelTabModel) => boolean;
   renderTabAccessibleStatus?: (tab: PanelTabModel) => ReactNode;
-  /** Persistent attention remains visible when a fill tab shrinks to its icon. */
-  renderTabAttention?: (tab: PanelTabModel) => ReactNode;
   /**
    * Optional per-tab RICH tooltip renderer, forwarded to the tab bar AND the
    * collapsed icon bar. A non-null result replaces the plain/native tooltip
@@ -210,7 +211,7 @@ const AdoptedPanelTabContent = memo(function AdoptedPanelTabContent({
     // Idempotent adopt: re-appending an already-adopted child would still
     // detach/re-insert it in the DOM, so skip when we are already the parent.
     if (container.parentElement !== wrapper) {
-      wrapper.appendChild(container);
+      moveNodeKeepingFocus(wrapper, container);
       // The move reset every scroll offset inside the container. Let content
       // that owns its scroll position reapply it before the next paint.
       const EventConstructor = container.ownerDocument.defaultView?.Event;
@@ -335,7 +336,6 @@ function PanelGroupComponent({
   getTabTitle,
   isTabTitlePrivate,
   renderTabAccessibleStatus,
-  renderTabAttention,
   renderTabTooltip,
   renderTabHoverCard,
   renderTabTrailing,
@@ -693,7 +693,6 @@ function PanelGroupComponent({
             renderTabTooltip={renderTabTooltip}
             renderTabHoverCard={renderTabHoverCard}
             renderTabTrailing={renderTabTrailing}
-            renderTabAttention={renderTabAttention}
             canCloseTab={canCloseTab}
             canDragTab={canDragTab}
             addTab={addTab}

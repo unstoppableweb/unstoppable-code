@@ -89,10 +89,10 @@ export interface GitHubCloudInlineHost extends GitHubCloudHostPorts {
   readonly kind: 'inline';
 }
 
-/** Connect continues on the web Integrations page in the browser. */
+/** Connect continues on the web page that shows the card, in the browser. */
 export interface GitHubCloudBrowserHost {
   readonly kind: 'browser';
-  /** Opens the web Integrations page in the browser. */
+  /** Opens the web page showing this card (Git, or Connections) in the browser. */
   readonly continueInBrowser: () => void;
   /** No repository listing here. */
   readonly repositories: null;
@@ -130,24 +130,33 @@ export function GitHubCloudHostProvider({
   );
 }
 
-/** The web Integrations page, where a browser handoff continues. */
+const GIT_PATH = settingsRouteToPath({ scope: 'account', page: 'git' });
 const INTEGRATIONS_PATH = settingsRouteToPath({
   scope: 'account',
   page: 'integrations',
 });
 
+/**
+ * A browser handoff continues on the web page showing the card: Git, or
+ * Connections where the server predates the Git page and still shows the
+ * card there (that server has no `/account/git`).
+ */
 function useBrowserHandoffHost(): GitHubCloudBrowserHost {
   const host = useSettingsHost();
   const navigation = host.useNavigation();
+  const pathname = host.usePathname();
+  const path = pathname.startsWith(INTEGRATIONS_PATH)
+    ? INTEGRATIONS_PATH
+    : GIT_PATH;
   return useMemo(
     (): GitHubCloudBrowserHost => ({
       kind: 'browser',
       continueInBrowser: (): void => {
-        navigation.openExternal(`${host.webOrigin()}${INTEGRATIONS_PATH}`);
+        navigation.openExternal(`${host.webOrigin()}${path}`);
       },
       repositories: null,
     }),
-    [host, navigation],
+    [host, navigation, path],
   );
 }
 

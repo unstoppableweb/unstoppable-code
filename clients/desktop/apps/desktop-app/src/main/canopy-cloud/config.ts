@@ -79,10 +79,6 @@ export function assertCanopyCloudBaseUrlProtocol(baseUrl: string): void {
   );
 }
 
-export function resetCanopyCloudBaseUrlCacheForTest(): void {
-  cachedCanopyCloudBaseUrl = null;
-}
-
 /**
  * Whether `error` is the cloud chokepoint's local-only refusal. Handlers that
  * the renderer calls on a timer or on mount use it to return their "off"
@@ -92,6 +88,11 @@ export function isCloudOffInLocalOnlyBuild(error: unknown): boolean {
   return (
     error instanceof CanopyCloudConfigError && error.code === 'local-only-build'
   );
+}
+
+/** Whether this is a local-only build, where the cloud is off. */
+export function isCanopyCloudOffInLocalOnlyBuild(): boolean {
+  return isLocalOnlyBuild();
 }
 
 export function getCanopyCloudBaseUrl(): string {

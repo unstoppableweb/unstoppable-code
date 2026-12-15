@@ -8,16 +8,16 @@ import type {
 } from '@canopy/protocol/canopy-core';
 
 /*
- * The daemon's half of Electron main's merged generation queue (CAN-5628).
+ * The daemon's queue stream for Electron main's generation queue (CAN-5628).
  * It rides the code-graph session Electron main already holds and never
  * opens, leases or starts one, so it never keeps a daemon alive (CAN-5690's
- * rule). While that session is live it follows
+ * rule); the queue read opens the session (CAN-9905). While it is live it follows
  * `worker.codeGraph.buildQueue.events` on its connection. A daemon that does
  * not serve the stream (an older build) refuses it, and that connection is
  * not asked again. A stream that ended (the daemon stops a lease's streams
  * when the lease ends) is not reopened on that connection until a lease is
- * next active, when `reattach()` runs (CAN-9281). With no stream the daemon
- * queue is null and the merged view shows Electron main's alone.
+ * next active, when `reattach()` runs (CAN-9281). With no stream the queue
+ * read asks the daemon on the session instead.
  */
 
 /** The stream and queue controls the source uses, on a daemon session's connection. */

@@ -1,3 +1,16 @@
+import type { DesktopCanopyDispatcher } from './desktop-runtime';
+import {
+  createChatCommandDispatchOptions,
+  dispatchTrustedChatCommand,
+} from './core-chat-command-adapter';
+import {
+  daemonChatSnapshot,
+  daemonTranscriptPage,
+  daemonTranscriptBlocks,
+} from './daemon-chat-view';
+import { isLegacyChatEvent } from './daemon-chat-events-route';
+import { legacyChatStateEvent } from '@canopy/core-runtime/node/chat/state/services/chat-event-projection';
+import { logMainProcessError } from '../lib/main-process-logging';
 import type {
   CanopyQueryHandlerMap,
   CanopyQueryResult,
@@ -16,18 +29,40 @@ import type {
   ChatTabUsage,
   PersistedChatTab,
 } from '@canopy/desktop-shared/types';
-import { projectChatRuntime } from '../services/chat-state-projection';
+import {
+  projectChatRuntime,
+  projectChatRuntimeEvidence,
+  chatQueuedInputs,
+  projectChatTabFacts,
+} from '@canopy/core-runtime/node/chat/state/services/chat-event-projection';
 import { persistedTabProvider } from '../lib/terminal-driven-chat';
 import {
   CanopyOperationError,
   canopyCapabilityUnavailableError,
   canopyInvalidArgumentError,
   canopyInternalError,
-} from '@canopy/core-runtime';
-import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
+} from '@canopy/core-runtime/runtime/errors';
+import {
+  desktopChatReader,
+  LOCAL_DESKTOP_AUTHORITY_ID,
+} from './desktop-runtime-identity';
 import { chatDisplayLabel } from '@canopy/protocol';
-import type { ChatEventReplayLog } from './chat-event-replay-log';
+import type { ChatEventReplayLog } from '@canopy/core-runtime/node/chat/state/services/chat-event-replay-log';
 import { unservedRevision } from './core-chat-read-adapter';
+import { canonicalDaemonChatScope } from '../lib/cowork-migration-map';
+import { CODE_REVIEW_CHAT_PROJECT_ID } from '@canopy/protocol/chat-targets';
+
+/**
+ * CAN-9909 8a-H SC-5a: before a code review scope goes to the daemon, main's
+ * own namespace reconciliation (its startup migration) settles, as main's
+ * cold loads wait for it. The daemon refuses the scope until it has finished.
+ */
+async function qualifyReviewScope(projectId: string): Promise<void> {
+  if (projectId !== CODE_REVIEW_CHAT_PROJECT_ID) return;
+  const { ensureCodeReviewNamespaceQualification } =
+    await import('../lib/code-review-storage-admission');
+  await ensureCodeReviewNamespaceQualification();
+}
 
 export interface ChatStateProjectionCapture {
   captureState(result: ChatStateSnapshot): void;
@@ -124,6 +159,8 @@ export function projectChatTabUsage(
       Number.isFinite(usage.totalCostUsd) && usage.totalCostUsd >= 0
         ? usage.totalCostUsd
         : 0,
+    durationMs: usageCount(usage.durationMs),
+    durationApiMs: usageCount(usage.durationApiMs),
     numTurns: usageCount(usage.numTurns),
     model: typeof usage.model === 'string' ? usage.model.slice(0, 256) : '',
   };
@@ -169,6 +206,7 @@ function projectChatTabExtras(
   | 'usage'
   | 'usageLimit'
   | 'noBillingSource'
+  | 'facts'
 > {
   if ((tab.kind ?? 'chat') !== 'chat') return {};
   const todos = projectChatTodos(tab.transcript?.todos);
@@ -183,6 +221,7 @@ function projectChatTabExtras(
     ...(usage === undefined ? {} : { usage }),
     ...(usageLimit === undefined ? {} : { usageLimit }),
     ...(noBillingSource === undefined ? {} : { noBillingSource }),
+    facts: projectChatTabFacts(tab),
   };
 }
 
@@ -204,9 +243,14 @@ function projectSnapshot(
     runtimeByChatId[id] = {
       status: projectedRuntime.status,
       queuedMessageIds: projectedRuntime.queuedMessageIds,
+      queuedInputs: chatQueuedInputs(runtime),
       ...(projectedRuntime.lastActivityAt === undefined
         ? {}
         : { lastActivityAt: projectedRuntime.lastActivityAt }),
+      ...(projectedRuntime.transientRetry === undefined
+        ? {}
+        : { transientRetry: projectedRuntime.transientRetry }),
+      evidence: projectChatRuntimeEvidence(projectedRuntime),
     };
   }
   return {
@@ -235,6 +279,8 @@ function projectSnapshot(
         ...(tab.transcript?.transcriptRevision === undefined
           ? {}
           : { transcriptRevision: tab.transcript.transcriptRevision }),
+        storedTitle: tab.title,
+        ...(tab.readOnly === undefined ? {} : { readOnly: tab.readOnly }),
       })),
     },
     archives: selectedArchives.map((archive) => ({
@@ -248,6 +294,17 @@ function projectSnapshot(
       turnCount: archive.turnCount,
       unread: archive.unread,
       restorable: archive.restorable,
+      storedTitle: archive.title,
+      ...(archive.customTitle === undefined
+        ? {}
+        : { customTitle: archive.customTitle }),
+      ...(archive.description === undefined
+        ? {}
+        : { description: archive.description }),
+      ...(archive.providerType === undefined
+        ? {}
+        : { providerId: archive.providerType }),
+      ...(archive.model === undefined ? {} : { modelId: archive.model }),
     })),
     runtimeByChatId,
     queue: snapshot.queue
@@ -389,4 +446,198 @@ export function createCoreChatStateAdapter(
       };
     },
   };
+}
+
+/**
+ * The installed compatibility port on a daemon-owned build. IPC itself still
+ * uses each window's caller, capture and delivery barriers. Direct port users
+ * have no window identity, so use main's own principal and never invent one.
+ */
+export function createDaemonChatStatePort(
+  dispatcher: DesktopCanopyDispatcher,
+): ChatStateCommandPort {
+  const caller = desktopChatReader('chat-state-port');
+  const port: ChatStateCommandPort = {
+    getState: async ({ projectId: workspaceId, worktreeId }) => {
+      await qualifyReviewScope(workspaceId);
+      return daemonChatSnapshot(
+        await dispatcher.query(
+          'core.chat.snapshot.get',
+          { scope: { workspaceId, worktreeId } },
+          { caller },
+        ),
+      );
+    },
+    getTranscriptPage: async ({
+      projectId: workspaceId,
+      worktreeId,
+      chatId,
+      standaloneHistory,
+      ...params
+    }) =>
+      daemonTranscriptPage(
+        await dispatcher.query(
+          'core.chat.transcript.page',
+          {
+            ...params,
+            scope: { workspaceId, worktreeId, chatId },
+            standaloneHistory: standaloneHistory || undefined,
+          },
+          { caller },
+        ),
+      ),
+    getTranscriptBlocks: async (
+      {
+        projectId: workspaceId,
+        worktreeId,
+        chatId,
+        standaloneHistory,
+        ...params
+      },
+      signal,
+    ) =>
+      daemonTranscriptBlocks(
+        await dispatcher.query(
+          'core.chat.transcript.blocks.page',
+          {
+            ...params,
+            scope: { workspaceId, worktreeId, chatId },
+            standaloneHistory: standaloneHistory || undefined,
+          },
+          { caller, signal },
+        ),
+      ),
+    searchTranscript: (
+      { projectId: workspaceId, worktreeId, chatId, target, query },
+      signal,
+    ) =>
+      dispatcher.query(
+        'core.chat.transcript.search',
+        { scope: { workspaceId, worktreeId, chatId }, target, query },
+        { caller, signal },
+      ),
+    // The dispatcher supplies its own request ID. IPC cancellation follows
+    // the original abort signal.
+    readToolOutput: (request, signal) => {
+      const {
+        projectId: workspaceId,
+        worktreeId,
+        chatId,
+        requestId,
+        standaloneHistory,
+        ...params
+      } = request;
+      void requestId;
+      return dispatcher.query(
+        'core.chat.toolOutput.read',
+        {
+          ...params,
+          scope: { workspaceId, worktreeId, chatId },
+          standaloneHistory: standaloneHistory || undefined,
+        },
+        { caller, signal },
+      );
+    },
+    readTranscriptContent: (request, signal) => {
+      const {
+        projectId: workspaceId,
+        worktreeId,
+        chatId,
+        requestId,
+        standaloneHistory,
+        ...params
+      } = request;
+      void requestId;
+      return dispatcher.query(
+        'core.chat.content.read',
+        {
+          ...params,
+          scope: { workspaceId, worktreeId, chatId },
+          standaloneHistory: standaloneHistory || undefined,
+        },
+        { caller, signal },
+      );
+    },
+    readVisual: async (
+      {
+        projectId: workspaceId,
+        worktreeId,
+        chatId,
+        standaloneHistory,
+        reference,
+        ...params
+      },
+      signal,
+    ) => {
+      const { data, ...range } = await dispatcher.query(
+        'core.chat.visual.read',
+        {
+          ...params,
+          scope: { workspaceId, worktreeId, chatId },
+          standaloneHistory: standaloneHistory || undefined,
+          reference: {
+            ...reference,
+            heights: reference.heights?.map(([w, h]): [number, number] => [
+              w,
+              h,
+            ]),
+          },
+        },
+        { caller, signal },
+      );
+      const bytes = Buffer.from(data, 'base64');
+      if (
+        bytes.length !== range.length ||
+        range.offset !== params.offset ||
+        range.byteLength !== reference.byteLength ||
+        range.sha256 !== reference.sha256
+      )
+        throw canopyInternalError();
+      return { ...range, bytes };
+    },
+    // A legacy standalone-chat scope commands its cowork workspace's `home`
+    // scope (CAN-9909 8a-H SC-2); routed reads canonicalise in
+    // daemon-chat-route.ts `readChatOnDaemon`.
+    command: (request, executionOptions) =>
+      dispatchTrustedChatCommand(canonicalDaemonChatScope(request), {
+        ...createChatCommandDispatchOptions(port, dispatcher, {
+          ...caller,
+          grants: ['core.chat.write'],
+        }),
+        daemonOnly: true,
+        executionOptions,
+      }),
+    subscribe: (listener) => {
+      const controller = new AbortController();
+      const { signal } = controller;
+      const opened = dispatcher.openStream(
+        'core.chat.events',
+        { scope: 'all' },
+        {
+          caller,
+          signal,
+          onFrame: (frame) => {
+            if (
+              !signal.aborted &&
+              frame.kind === 'item' &&
+              isLegacyChatEvent(frame.item)
+            )
+              listener(legacyChatStateEvent(frame.item));
+          },
+        },
+      );
+      void opened.catch((error: unknown) => {
+        if (!signal.aborted)
+          logMainProcessError('[chat-state] subscription failed', error);
+      });
+      return (): void => {
+        controller.abort();
+        void opened.then(
+          (handle) => handle.close(),
+          () => undefined,
+        );
+      };
+    },
+  };
+  return port;
 }

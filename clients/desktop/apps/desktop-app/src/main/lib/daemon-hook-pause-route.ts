@@ -1,10 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { CanopyClientError } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import {
-  CanopyOperationError,
-  type PlatformOperatingSystem,
-} from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { type PlatformOperatingSystem } from '@canopy/core-runtime';
 import type { WorktreeHooksSetPausedRequest } from '@canopy/core-runtime/node/w5/workspace-metadata/hook-pause';
 import {
   ScriptHookSettingsRefusedError,
@@ -38,13 +36,15 @@ import { isWritableScope } from './read-only-scope';
  * or its outcome is unknown, and never after no change or a refusal.
  */
 
-/** Which hosts send hook pauses to the daemon. Windows stays in process. */
+/** Which hosts send hook pauses to the daemon. */
 export const DAEMON_HOOK_PAUSE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
   darwin: true,
   linux: true,
-  win32: false,
+  // CAN-9905: Windows main is the proven peer of the daemon it spawned
+  // (CAN-5771 D19, #13001); an attached desktop is no peer and falls back pre-send.
+  win32: true,
 };
 
 const SET_PAUSED = 'core.worktree.hooks.setPaused';

@@ -1,3 +1,4 @@
+import { CODEX_APP_SERVER_FEATURE_CONFIG_ARGS } from './app-server-features';
 import type { CodexSpawnEnvironmentPolicy } from './profile';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import * as os from 'node:os';
@@ -20,10 +21,12 @@ import {
 import { extractApprovalThreadId } from './approval-thread-id';
 import type { ClientNotification } from './generated/ClientNotification';
 import type { ClientRequest } from './generated/ClientRequest';
+import type { PlanType } from './generated/PlanType';
+import type { AccountUpdateReason } from './generated/v2/AccountUpdateReason';
+import type { SpendControlLimitSnapshot } from './generated/v2/SpendControlLimitSnapshot';
 import type { JsonValue } from './generated/serde_json/JsonValue';
 import type { AccountRateLimitsUpdatedNotification } from './generated/v2/AccountRateLimitsUpdatedNotification';
 import type { AccountUpdatedNotification } from './generated/v2/AccountUpdatedNotification';
-import type { CurrentTimeReadResponse } from './generated/v2/CurrentTimeReadResponse';
 import type { McpServerElicitationRequestResponse } from './generated/v2/McpServerElicitationRequestResponse';
 import type { MarketplaceAddResponse } from './generated/v2/MarketplaceAddResponse';
 import type { MarketplaceRemoveResponse } from './generated/v2/MarketplaceRemoveResponse';
@@ -47,6 +50,7 @@ import {
   type CodexRuntimeStoppedDiagnostic,
   type CodexRuntimeThreadCloseWaitDiagnostic,
 } from './host-hooks';
+import { sharedMarketplaceGuardArgs } from '../plugins/catalog-read-health';
 import {
   DEFAULT_LONG_STDOUT_HOLD_THRESHOLD_MS,
   DEFAULT_OWNER_LANE_HIGH_WATER_BYTES,
@@ -77,6 +81,8 @@ import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 type JsonRpcId = number | string;
 
 const CODEX_PROCESS_RECOVERY_HANDLER_QUIESCENCE_TIMEOUT_MS = 30_000;
+/** Counts every app-server started by any connection; see `beforeSend`. */
+let startedProcessCount = 0;
 const MAX_RETAINED_RESPONSES = 32;
 const RETAINED_RESPONSE_TIMEOUT_MS = 10 * 60_000;
 export const CODEX_APP_SERVER_MIN_LIFETIME_BEFORE_PRESSURE_SUSPEND_MS = 120_000;
@@ -356,7 +362,7 @@ export type CodexAppServerLateResponse =
   | { kind: 'success'; value: unknown }
   | { kind: 'error'; error: Error };
 
-interface SoftRequestTimeout {
+export interface SoftRequestTimeout {
   onLateResponse: (outcome: CodexAppServerLateResponse) => void;
 }
 
@@ -572,6 +578,53 @@ function readRecord(
 function readArray(record: Record<string, unknown>, key: string): unknown[] {
   const value = record[key];
   return Array.isArray(value) ? value : [];
+}
+
+const PLAN_TYPES = new Map<string, PlanType>(
+  Object.entries({
+    free: 'free',
+    go: 'go',
+    plus: 'plus',
+    pro: 'pro',
+    prolite: 'prolite',
+    promax: 'promax',
+    team: 'team',
+    self_serve_business_prolite: 'self_serve_business_prolite',
+    self_serve_business_usage_based: 'self_serve_business_usage_based',
+    business: 'business',
+    ent26: 'ent26',
+    hc_consumption: 'hc_consumption',
+    law: 'law',
+    finserv: 'finserv',
+    enterprise_cbp_automation: 'enterprise_cbp_automation',
+    enterprise_cbp_usage_based: 'enterprise_cbp_usage_based',
+    enterprise: 'enterprise',
+    edu: 'edu',
+    edu_plus: 'edu_plus',
+    edu_pro: 'edu_pro',
+    sci: 'sci',
+    sci_plus: 'sci_plus',
+    unknown: 'unknown',
+  } satisfies { [Plan in PlanType]: Plan }),
+);
+
+export function parsePlanType(value: unknown): PlanType | null {
+  return typeof value === 'string' ? (PLAN_TYPES.get(value) ?? null) : null;
+}
+
+export function parseAccountUpdateReason(
+  value: unknown,
+): AccountUpdateReason | null {
+  return value === 'workspaceRoutingReady' || value === 'unknown'
+    ? value
+    : null;
+}
+
+export function parseSpendControlUnit(
+  value: unknown,
+): SpendControlLimitSnapshot['unit'] | null {
+  if (value === undefined) return 'credit';
+  return value === 'credit' || value === 'usd' ? value : null;
 }
 
 function isFallbackMcpApprovalRequest(
@@ -944,6 +997,7 @@ function isThreadMutationMethod(method: string): boolean {
 
 export class CodexAppServerConnection {
   private process: ChildProcessWithoutNullStreams | null = null;
+  private processNumber = 0;
   private stdout: Transform | null = null;
   /**
    * Per-owner notification admission over the shared stdout: one owner's
@@ -1067,12 +1121,10 @@ export class CodexAppServerConnection {
         onAdmissionFailure: (error): void => {
           // Lanes are discarded whenever the worker changes, so a live lane
           // always belongs to the current process.
-          const proc = this.process;
-          this.failAll(error);
-          if (proc) this.terminateProcess(proc, 'SIGTERM');
+          this.failAllAndTerminate(error);
         },
         onDeliveryFailure: (error): void => {
-          this.failAll(error);
+          this.failAllAndTerminate(error);
         },
         reportLongHold: (report): void => {
           this.recordStdoutHold(report);
@@ -1573,7 +1625,7 @@ export class CodexAppServerConnection {
       signal?: AbortSignal;
       cancelInFlight?: boolean;
       softTimeout?: SoftRequestTimeout;
-      beforeSend?: () => void;
+      beforeSend?: (processNumber: number) => void;
     },
   ): Promise<AppServerRequestResponse<TMethod>>;
   async request<TMethod extends AppServerRequestMethod>(
@@ -1588,9 +1640,10 @@ export class CodexAppServerConnection {
       softTimeout?: SoftRequestTimeout;
       /**
        * Runs at the last synchronous point before the request is written,
-       * after any wait for initialization; throwing sends nothing.
+       * after any wait for initialization; throwing sends nothing. Only
+       * the process this number names gets the request and can answer it.
        */
-      beforeSend?: () => void;
+      beforeSend?: (processNumber: number) => void;
     } = {},
   ): Promise<unknown> {
     if (method !== 'thread/resume') {
@@ -1791,7 +1844,7 @@ export class CodexAppServerConnection {
       rejectOnOwnerFailure?: boolean;
       signal?: AbortSignal;
       cancelInFlight?: boolean;
-      beforeSend?: () => void;
+      beforeSend?: (processNumber: number) => void;
     },
   ): Promise<unknown> {
     if (opts.signal?.aborted) {
@@ -1826,7 +1879,7 @@ export class CodexAppServerConnection {
     if (opts.signal?.aborted) {
       throw abortSignalError(opts.signal);
     }
-    opts.beforeSend?.();
+    opts.beforeSend?.(this.processNumber);
     return this.sendRequest(method, params, opts);
   }
 
@@ -2175,7 +2228,15 @@ export class CodexAppServerConnection {
           await this.waitForExternalAuthTransition();
         if (!this.shouldContinueStartupRetryLoop())
           throw new Error('Codex app-server startup cancelled');
-        this.startProcess();
+        // CAN-10040: read at every spawn, never cached; see the guard.
+        const env = this.spawnEnvironment();
+        const guardArgs = await sharedMarketplaceGuardArgs({
+          environment: env,
+          dataDir: () => getCodexRuntimeHostHooks().sharedPluginDataDir?.(),
+        });
+        if (!this.shouldContinueStartupRetryLoop())
+          throw new Error('Codex app-server startup cancelled');
+        this.startProcess(env, guardArgs);
         await this.requestInitializeWithTimeout();
         const notification: ClientNotification = { method: 'initialized' };
         this.send(notification);
@@ -3198,7 +3259,35 @@ export class CodexAppServerConnection {
     this.idleTimer.unref();
   }
 
-  private startProcess(): void {
+  /** The environment the app-server is spawned with. */
+  private spawnEnvironment(): NodeJS.ProcessEnv {
+    return this.options.environmentPolicy === 'restricted'
+      ? // The allowlist carries no proxy variables, but Codex still
+        // reads the system proxy, so loopback is bypassed here too.
+        applyLoopbackProxyBypass(
+          { ...this.extraEnv },
+          { replaceWindowsBypassList: true },
+        )
+      : // Codex reaches the gateway proxy over loopback; on Windows
+        // this also sets NO_PROXY when the user has none (CAN-9084).
+        applyLoopbackProxyBypass(
+          {
+            ...getEnhancedEnv({
+              environment: false,
+              ...(this.options.includeCanopySecrets === false
+                ? { includeCanopySecrets: false }
+                : {}),
+            }),
+            ...this.extraEnv,
+          },
+          { replaceWindowsBypassList: true },
+        );
+  }
+
+  private startProcess(
+    env: NodeJS.ProcessEnv,
+    guardArgs: readonly string[],
+  ): void {
     if (this.process) return;
     this.ownerLanes.discardAll();
     this.closing = false;
@@ -3212,41 +3301,24 @@ export class CodexAppServerConnection {
       getBundledCodexBinaryPath(),
       [
         'app-server',
-        // Canopy lists plugins itself; skip the startup catalog prefetch.
-        '-c',
-        'features.plugin_discovery_prefetch=false',
+        // Canopy lists plugins itself, and keeps plugin skill descriptions.
+        // See app-server-features.ts.
+        ...CODEX_APP_SERVER_FEATURE_CONFIG_ARGS,
         ...(this.configArgs ?? []),
+        // CAN-10040: after configArgs, since Codex applies `-c` in order.
+        ...guardArgs,
       ],
       {
         cwd: resolveCodexAppServerSpawnCwd(),
-        env:
-          this.options.environmentPolicy === 'restricted'
-            ? // The allowlist carries no proxy variables, but Codex still
-              // reads the system proxy, so loopback is bypassed here too.
-              applyLoopbackProxyBypass(
-                { ...this.extraEnv },
-                { replaceWindowsBypassList: true },
-              )
-            : // Codex reaches the gateway proxy over loopback; on Windows
-              // this also sets NO_PROXY when the user has none (CAN-9084).
-              applyLoopbackProxyBypass(
-                {
-                  ...getEnhancedEnv({
-                    environment: false,
-                    ...(this.options.includeCanopySecrets === false
-                      ? { includeCanopySecrets: false }
-                      : {}),
-                  }),
-                  ...this.extraEnv,
-                },
-                { replaceWindowsBypassList: true },
-              ),
+        env,
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: hostOperatingSystem() !== 'win32',
         windowsHide: true,
       },
     );
     this.process = proc;
+    startedProcessCount += 1;
+    this.processNumber = startedProcessCount;
     this.loadedRootThreadIds.clear();
     getCodexRuntimeHostHooks().registerProcessOwner(proc);
     if (typeof proc.pid === 'number') {
@@ -3286,8 +3358,10 @@ export class CodexAppServerConnection {
       }
       const text = rawText.trim();
       if (!text) return;
+      const logStderr = getCodexRuntimeHostHooks().logAppServerStderr;
+      if (logStderr) logStderr(text);
       // eslint-disable-next-line no-console
-      console.warn('[codex-app-server]', text);
+      else console.warn('[codex-app-server]', text);
     });
     const handleProcessError = (error: Error, transport = 'process'): void => {
       // A failed kill also emits 'error'. A process that is still running
@@ -3422,7 +3496,9 @@ export class CodexAppServerConnection {
       try {
         this.handleLine(line);
       } catch (error) {
-        this.failAll(error instanceof Error ? error : new Error(String(error)));
+        this.failAllAndTerminate(
+          error instanceof Error ? error : new Error(String(error)),
+        );
       }
     });
   }
@@ -3475,7 +3551,7 @@ export class CodexAppServerConnection {
     const handle = (): void => {
       void this.handleServerRequest(requestId, method, request).catch(
         (error: unknown) =>
-          this.failAll(
+          this.failAllAndTerminate(
             error instanceof Error ? error : new Error(String(error)),
           ),
       );
@@ -3610,10 +3686,11 @@ export class CodexAppServerConnection {
         return;
       }
       case 'currentTime/read': {
-        const result: CurrentTimeReadResponse = {
-          currentTimeAt: Math.floor(Date.now() / 1000),
-        };
-        this.send({ id: requestId, result });
+        // Compatibility reply for older Codex binaries.
+        this.send({
+          id: requestId,
+          result: { currentTimeAt: Math.floor(Date.now() / 1000) },
+        });
         return;
       }
       default:
@@ -4289,7 +4366,7 @@ export class CodexAppServerConnection {
         // failure: the restart or recovery that discarded it settles turns.
         if (error instanceof TranscriptAdmissionDiscardedError) return;
         if (this.process === proc && this.clients.has(owner))
-          this.failAll(
+          this.failAllAndTerminate(
             error instanceof Error ? error : new Error(String(error)),
           );
       });
@@ -4806,6 +4883,14 @@ export class CodexAppServerConnection {
     }
   }
 
+  /** Fails every request and ends the process, which would otherwise keep
+   * running the requests it was sent with no one left to hear the answer. */
+  private failAllAndTerminate(error: Error): void {
+    const proc = this.process;
+    this.failAll(error);
+    if (proc) this.terminateProcess(proc, 'SIGTERM');
+  }
+
   private failAll(error: Error): void {
     this.rejectAllPendingRequests(error);
     for (const client of Array.from(this.clients)) {
@@ -5162,7 +5247,9 @@ export class CodexAppServerConnection {
     const pid = proc.pid;
     if (pid === undefined) return;
     if (await waitForProcessGroupDrain(pid, INTERRUPT_PROCESS_GRACE_MS)) return;
-    signalExitedProcessGroup(pid, 'SIGKILL');
+    const signalGroup = getCodexRuntimeHostHooks().signalExitedAppServerGroup;
+    if (signalGroup) await signalGroup(proc, 'SIGKILL');
+    else signalExitedProcessGroup(pid, 'SIGKILL');
     await waitForProcessGroupDrain(pid, INTERRUPT_PROCESS_GRACE_MS);
   }
 

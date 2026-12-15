@@ -6,18 +6,25 @@
  *
  * A call's audio moves on the MessagePort main hands over at `init`,
  * straight to and from the call's media window; main sees only text and
- * control messages. Dictation's audio comes from main, which relays the
- * composer's microphone as the dictation helper on Linux receives it.
- * Nothing here writes audio or text anywhere.
+ * control messages, except the paid cloud voice's audio, which main fetches
+ * from the web core and passes here to post on that port. Dictation's audio
+ * comes from main, which relays the composer's microphone as the dictation
+ * helper on Linux receives it. Nothing here writes audio or text anywhere.
  */
 import type { MessagePortMain, ParentPort } from 'electron';
-import type { AsrModelFiles, TtsModelFiles } from './config';
+import {
+  localTtsFiles,
+  type AsrModelFiles,
+  type LocalTtsFiles,
+  type TtsModelFiles,
+} from './config';
+import { kokoroReadings } from './kokoro-readings';
 import {
   loadMoonshineDictation,
   loadMoonshineRecognizer,
   type DictationRecognizer,
 } from './moonshine-asr';
-import { loadMoonshineSynthesizer } from './moonshine-tts';
+import { loadMoonshineSynthesizer, type Synthesizer } from './moonshine-tts';
 import {
   isSpeechWorkerCommand,
   MAX_TRANSCRIPT,
@@ -31,6 +38,13 @@ import {
 
 /** Phrases a paced output may synthesize ahead of playback. */
 const PACED_AHEAD = 4;
+/** Cloud phrases main synthesizes at once for one session. */
+const CLOUD_IN_FLIGHT = 2;
+/**
+ * A cloud phrase main has not answered by now counts as a fallback. A
+ * backstop: main's own deadline for a phrase (18 s) is shorter.
+ */
+const CLOUD_ANSWER_TIMEOUT_MS = 20_000;
 
 function send(parent: ParentPort, event: SpeechWorkerEvent): void {
   parent.postMessage(event);
@@ -171,13 +185,43 @@ async function runDictation(
   for (const command of waiting.splice(0)) apply(command);
 }
 
+interface TtsJob {
+  readonly id: string;
+  readonly text: string;
+  readonly epoch: number;
+  readonly kokoroReadings: boolean;
+  /** Cloud mode: asked of main (`synthesize`), answered or not. */
+  requested: boolean;
+  /** Cloud mode: main's audio, waiting for earlier phrases to be posted. */
+  audio: { samples: Float32Array; sampleRate: number } | null;
+  /** Cloud mode: the backstop for main's answer. */
+  timer: NodeJS.Timeout | null;
+  /** When `speak` asked for it, for its `phrase-audio` timing. */
+  readonly askedAt: number;
+}
+
+/**
+ * Synthesis for one engine. A local config speaks with Kokoro, as it always
+ * has. A cloud config starts in cloud mode: each phrase goes to main as
+ * `synthesize`, up to {@link CLOUD_IN_FLIGHT} at once, and its audio is
+ * posted in phrase order. Main's first `fallback` (or a phrase it leaves
+ * unanswered) switches the session to Kokoro: every phrase not yet posted,
+ * earlier or later than the failed one, is then spoken locally in order, and
+ * any cloud answer that arrives afterwards is dropped, so the voice never
+ * switches back. Only a new `output` port (the next read aloud) starts in
+ * cloud mode again; a cancel never does, so a call that fell back stays on
+ * the local voice.
+ */
 async function runTts(
   parent: ParentPort,
   initialPort: MessagePortMain | undefined,
   files: TtsModelFiles,
 ): Promise<void> {
-  const tts = await loadMoonshineSynthesizer(files);
-  const queue: { id: string; text: string; epoch: number }[] = [];
+  let local: LocalTtsFiles | null = localTtsFiles(files);
+  let tts: Synthesizer | null = null;
+  let loading = false;
+  let mode: 'cloud' | 'local' = files.kind;
+  const pending: TtsJob[] = [];
   let epoch = 0;
   let busy = false;
   // A call's port arrives with `init`; read aloud sends one per session.
@@ -188,25 +232,80 @@ async function runTts(
 
   const post = (message: VoiceSpeechAudio): void => port?.postMessage(message);
 
-  async function drain(): Promise<void> {
+  const clearTimer = (job: TtsJob): void => {
+    if (job.timer !== null) clearTimeout(job.timer);
+    job.timer = null;
+  };
+
+  /** Loads Kokoro once its files are known; a failure in local mode ends the session. */
+  const loadLocal = (): void => {
+    if (tts !== null || loading || local === null) return;
+    loading = true;
+    loadMoonshineSynthesizer(local).then(
+      (loaded) => {
+        loading = false;
+        tts = loaded;
+        void drainLocal();
+      },
+      () => {
+        loading = false;
+        // Cloud mode keeps speaking; a fallback tries the load again. In
+        // local mode this ends the session the way a failed load always has.
+        if (mode === 'local') failLocal();
+      },
+    );
+  };
+
+  /** Kokoro could not load after a fallback: the existing load error. */
+  const failLocal = (): void => {
+    for (const job of pending) clearTimer(job);
+    pending.length = 0;
+    send(parent, { type: 'error', code: 'model_load_failed', epoch });
+  };
+
+  /** Posts one phrase's audio (or none) and its `end`. */
+  const postPhrase = (
+    job: TtsJob,
+    audio: { samples: Float32Array; sampleRate: number } | null,
+  ): void => {
+    if (audio !== null && job.epoch === epoch) {
+      post({
+        type: 'audio',
+        id: job.id,
+        epoch: job.epoch,
+        sampleRate: audio.sampleRate,
+        samples: audio.samples,
+      });
+      send(parent, {
+        type: 'phrase-audio',
+        id: job.id,
+        waitMs: Date.now() - job.askedAt,
+      });
+    }
+    // Every phrase ends with `end`, audio or not. A paced output counts it
+    // ahead until the window reports it `played`; the window acknowledges
+    // an empty `end` at once (VoiceAudioEngine finishIfDone), so a phrase
+    // that failed frees its slot too. A window that left an empty `end`
+    // unacknowledged would stall synthesis after PACED_AHEAD failures.
+    post({ type: 'end', id: job.id, epoch: job.epoch });
+    if (paced) ahead += 1;
+  };
+
+  async function drainLocal(): Promise<void> {
     if (busy) return;
     busy = true;
     try {
       for (;;) {
+        if (mode !== 'local' || tts === null) break;
         if (paced && ahead >= PACED_AHEAD) break;
-        const job = queue.shift();
+        const job = pending.shift();
         if (!job) break;
         if (job.epoch !== epoch) continue;
+        let audio: { samples: Float32Array; sampleRate: number } | null = null;
         try {
-          const { samples, sampleRate } = tts.synthesize(job.text);
-          if (job.epoch === epoch)
-            post({
-              type: 'audio',
-              id: job.id,
-              epoch: job.epoch,
-              sampleRate,
-              samples,
-            });
+          audio = tts.synthesize(
+            job.kokoroReadings ? kokoroReadings(job.text) : job.text,
+          );
         } catch {
           send(parent, {
             type: 'error',
@@ -214,14 +313,7 @@ async function runTts(
             epoch: job.epoch,
           });
         }
-        // Every phrase ends with `end`, audio or not. A paced output counts
-        // it ahead until the window reports it `played`; the window
-        // acknowledges an empty `end` at once (VoiceAudioEngine
-        // finishIfDone), so a phrase that failed above frees its slot too.
-        // A window that left an empty `end` unacknowledged would stall
-        // synthesis after PACED_AHEAD failures.
-        post({ type: 'end', id: job.id, epoch: job.epoch });
-        if (paced) ahead += 1;
+        postPhrase(job, audio);
         // Synthesis blocks this process; a cancel that arrived meanwhile is
         // read before the next phrase starts.
         await new Promise<void>((done) => setImmediate(done));
@@ -230,6 +322,73 @@ async function runTts(
       busy = false;
     }
   }
+
+  /** Cloud mode: posts answered phrases in order, then asks for more. */
+  const pumpCloud = (): void => {
+    if (mode !== 'cloud') return;
+    // A phrase from another epoch is skipped, as in local mode: asked of
+    // main, it would be billed, and its answer is dropped, so it would hold
+    // the queue until the backstop fell back.
+    for (let index = pending.length - 1; index >= 0; index -= 1) {
+      const job = pending[index];
+      if (job === undefined || job.epoch === epoch) continue;
+      clearTimer(job);
+      pending.splice(index, 1);
+    }
+    for (;;) {
+      const head = pending[0];
+      if (head === undefined || head.audio === null) break;
+      pending.shift();
+      postPhrase(head, head.audio);
+    }
+    let inFlight = 0;
+    let requested = 0;
+    for (const job of pending) {
+      if (!job.requested) continue;
+      requested += 1;
+      if (job.audio === null) inFlight += 1;
+    }
+    for (const job of pending) {
+      if (inFlight >= CLOUD_IN_FLIGHT) break;
+      // Phrases asked of main count toward the paced output's lead, so a
+      // stopped read aloud wastes at most a few billed phrases.
+      if (paced && ahead + requested >= PACED_AHEAD) break;
+      if (job.requested) continue;
+      job.requested = true;
+      inFlight += 1;
+      requested += 1;
+      job.timer = setTimeout(() => {
+        job.timer = null;
+        if (mode === 'cloud' && pending.includes(job)) fallBack();
+      }, CLOUD_ANSWER_TIMEOUT_MS);
+      send(parent, {
+        type: 'synthesize',
+        id: job.id,
+        epoch: job.epoch,
+        text: job.text,
+      });
+    }
+  };
+
+  /** Switches the session to the local voice, once. */
+  const fallBack = (): void => {
+    if (mode !== 'cloud') return;
+    mode = 'local';
+    // Unposted cloud audio, even of a later phrase, is spoken again locally:
+    // posting it after a local phrase would switch the voice back.
+    for (const job of pending) {
+      clearTimer(job);
+      job.requested = false;
+      job.audio = null;
+    }
+    if (tts !== null) void drainLocal();
+    else loadLocal();
+  };
+
+  const pump = (): void => {
+    if (mode === 'cloud') pumpCloud();
+    else void drainLocal();
+  };
 
   parent.on(
     'message',
@@ -242,23 +401,67 @@ async function runTts(
         port = next;
         paced = data.paced === true;
         ahead = 0;
+        // A new session tries the configured voice again.
+        mode = files.kind;
         port.on('message', ({ data: message }: { data: unknown }) => {
           if (!isVoiceSpeechPlayed(message)) return;
           ahead = Math.max(0, ahead - 1);
-          void drain();
+          pump();
         });
         port.start();
       } else if (data.type === 'speak') {
-        queue.push({ id: data.id, text: data.text, epoch: data.epoch });
-        void drain();
+        pending.push({
+          id: data.id,
+          text: data.text,
+          epoch: data.epoch,
+          kokoroReadings: data.kokoroReadings === true,
+          requested: false,
+          audio: null,
+          timer: null,
+          askedAt: Date.now(),
+        });
+        pump();
+      } else if (data.type === 'synthesized') {
+        // After a fallback, or for a phrase cancelled or unknown: dropped.
+        if (mode !== 'cloud' || data.epoch !== epoch) return;
+        const job = pending.find(
+          (candidate) =>
+            candidate.id === data.id &&
+            candidate.epoch === data.epoch &&
+            candidate.requested &&
+            candidate.audio === null,
+        );
+        if (job === undefined) return;
+        clearTimer(job);
+        if (
+          data.outcome === 'audio' &&
+          data.samples !== undefined &&
+          data.sampleRate !== undefined
+        ) {
+          job.audio = { samples: data.samples, sampleRate: data.sampleRate };
+          pumpCloud();
+        } else fallBack();
+      } else if (data.type === 'local-voices') {
+        local ??= data.tts;
+        loadLocal();
       } else if (data.type === 'cancel') {
         // Never backwards: a late cancel can't clear a newer session.
         epoch = Math.max(epoch, data.epoch);
-        queue.length = 0;
+        for (const job of pending) clearTimer(job);
+        pending.length = 0;
         ahead = 0;
       }
     },
   );
+  if (files.kind === 'local') {
+    // As always: ready once the voice loaded; a failed load rejects.
+    tts = await loadMoonshineSynthesizer(files);
+    void drainLocal();
+  } else {
+    // The cloud voice is ready at once. The local voice loads beside it
+    // for a fallback, or waits for `local-voices` when not installed.
+    loadLocal();
+  }
   port?.start();
   send(parent, { type: 'ready' });
 }

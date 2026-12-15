@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type { WorkerGitRepositoryCreationName } from '@canopy/core-runtime/node/git';
 import type { GitCloneProgressUpdate } from '../lib/git-clone-progress';
 

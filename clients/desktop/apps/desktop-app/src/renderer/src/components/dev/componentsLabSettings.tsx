@@ -7,6 +7,8 @@ import {
   ErrorBanner,
   GoogleSubscriptionRow,
   LabsBadge,
+  ProviderStatusDot,
+  type ProviderStatusDotTone,
   QuietSecondaryButtons,
   SettingsBackButton,
   SettingsButtonRow,
@@ -32,6 +34,36 @@ import {
 } from './componentsLabParts';
 
 const noop = (): void => undefined;
+
+/** Every tone of a connection's dot after its name. */
+const CONNECTION_DOT_SPECIMENS: readonly {
+  readonly tone: ProviderStatusDotTone;
+  readonly title: string;
+  readonly subtitle: string;
+}[] = [
+  { tone: 'connected', title: 'Connected', subtitle: 'Signed in as someone.' },
+  { tone: 'signed-out', title: 'Not connected', subtitle: 'Not connected.' },
+  {
+    tone: 'idle',
+    title: 'Turned off',
+    subtitle: 'Paused. Messages don’t start work.',
+  },
+  {
+    tone: 'failed',
+    title: 'Login failed',
+    subtitle: 'Log in again to keep it working.',
+  },
+  {
+    tone: 'pending',
+    title: 'Connecting',
+    subtitle: 'Checking with the service…',
+  },
+  {
+    tone: 'connected',
+    title: 'A connection with a long name that wraps onto a second line',
+    subtitle: 'The dot stays after the name.',
+  },
+];
 
 /** Back button and button rows: the drill-in pieces of a Settings list. */
 /** Every state of a row's own failure (`SettingsRowFailure`). */
@@ -163,6 +195,23 @@ export function SettingsPagesSpecimen(): JSX.Element {
             }
             onClick={noop}
           />
+        </SettingsRowsGroup>
+      </SpecimenPanel>
+      <SpecimenPanel title="SettingsMarkLabel, a connection's dot after its name">
+        <SettingsRowsGroup>
+          {CONNECTION_DOT_SPECIMENS.map((specimen) => (
+            <SettingsRowsRow
+              key={specimen.title}
+              label={
+                <SettingsMarkLabel
+                  mark={<ExperimentIcon size="md" className="shrink-0" />}
+                  title={specimen.title}
+                  status={<ProviderStatusDot tone={specimen.tone} />}
+                  subtitle={specimen.subtitle}
+                />
+              }
+            />
+          ))}
         </SettingsRowsGroup>
       </SpecimenPanel>
       <SpecimenPanel title="SettingsRowFailure: a row's failure in its subtitle">

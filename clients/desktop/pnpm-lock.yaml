@@ -221,6 +221,9 @@ importers:
       ansi_up:
         specifier: ^6.0.6
         version: 6.0.6
+      builder-util-runtime:
+        specifier: 9.5.1
+        version: 9.5.1(patch_hash=24aa7ce6b2a37dd3ac402553705ed169ff843be1b8ef3217abd0046e018900da)(supports-color@8.1.1)
       electron-log:
         specifier: ^5.4.4
         version: 5.4.4
@@ -233,6 +236,9 @@ importers:
       js-yaml:
         specifier: ^4.1.1
         version: 4.1.1
+      jsonc-parser:
+        specifier: 3.3.1
+        version: 3.3.1
       launchdarkly-node-client-sdk:
         specifier: ^3.3.1
         version: 3.3.1
@@ -245,9 +251,6 @@ importers:
       node-pty:
         specifier: ^1.1.0
         version: 1.1.0(patch_hash=84c50a4e56ecee91dd45f334195a26b4cad64664d82b41941dd03b4f4fa8b779)
-      ollama:
-        specifier: ^0.6.3
-        version: 0.6.3
       openpgp:
         specifier: 6.3.2
         version: 6.3.2
@@ -363,9 +366,6 @@ importers:
       builder-util:
         specifier: 26.16.0
         version: 26.16.0(supports-color@8.1.1)
-      builder-util-runtime:
-        specifier: 9.5.1
-        version: 9.5.1(patch_hash=24aa7ce6b2a37dd3ac402553705ed169ff843be1b8ef3217abd0046e018900da)(supports-color@8.1.1)
       colorjs.io:
         specifier: ^0.6.1
         version: 0.6.1
@@ -447,6 +447,9 @@ importers:
       '@canopy/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
+      launchdarkly-node-client-sdk:
+        specifier: ^3.3.1
+        version: 3.3.1
 
   apps/desktop-app:
     dependencies:
@@ -465,9 +468,6 @@ importers:
       '@canopy/app-state':
         specifier: workspace:*
         version: link:../../packages/app-state
-      '@canopy/artifact-crypto':
-        specifier: workspace:*
-        version: link:../../packages/artifact-crypto
       '@canopy/code-graph':
         specifier: workspace:*
         version: link:../../packages/code-graph
@@ -723,6 +723,12 @@ importers:
       '@canopy/protocol':
         specifier: workspace:*
         version: link:../protocol
+      '@streamparser/json':
+        specifier: 0.0.26
+        version: 0.0.26
+      ignore:
+        specifier: ^5.3.2
+        version: 5.3.2
       js-yaml:
         specifier: ^4.1.1
         version: 4.1.1
@@ -762,6 +768,9 @@ importers:
       '@canopy/agent-actions':
         specifier: workspace:*
         version: link:../agent-actions
+      '@canopy/agent-transcript':
+        specifier: workspace:*
+        version: link:../agent-transcript
       '@canopy/artifact-crypto':
         specifier: workspace:*
         version: link:../artifact-crypto
@@ -807,6 +816,9 @@ importers:
       jsonc-parser:
         specifier: 3.3.1
         version: 3.3.1
+      tar:
+        specifier: ^8.0.2
+        version: 8.0.5
       yauzl:
         specifier: ^2.10.0
         version: 2.10.0
@@ -819,6 +831,9 @@ importers:
       '@agentclientprotocol/sdk':
         specifier: 1.4.0
         version: 1.4.0(zod@4.3.6)
+      '@canopy/agent-actions':
+        specifier: workspace:*
+        version: link:../agent-actions
       '@canopy/agent-transcript':
         specifier: workspace:*
         version: link:../agent-transcript
@@ -907,6 +922,21 @@ importers:
       '@canopy/protocol':
         specifier: workspace:*
         version: link:../protocol
+      js-yaml:
+        specifier: ^4.1.1
+        version: 4.1.1
+      mdast-util-from-markdown:
+        specifier: 2.0.3
+        version: 2.0.3(supports-color@8.1.1)
+      mdast-util-gfm:
+        specifier: 3.1.0
+        version: 3.1.0(supports-color@8.1.1)
+      micromark-extension-gfm:
+        specifier: 3.0.0
+        version: 3.0.0
+      zod:
+        specifier: 4.3.6
+        version: 4.3.6
 
   packages/pipeline-interop:
     dependencies:
@@ -4574,8 +4604,8 @@ packages:
   hoist-non-react-statics@3.3.2:
     resolution: {integrity: sha512-/gGivxi8JPKWNm/W0jSmzcMPpfpPLc3dY/6GxhX2hQ9iGj3aDfklV4ET7NjKpSinLpJ5vafa9iiGIEZg10SfBw==}
 
-  hono@4.13.26:
-    resolution: {integrity: sha512-VHFrQfA69ha3J0bpxZ0P0GgoKVv6vMH6kmhYC5jmWfRrDt3z5GspR7UrCSyDAc63reI9VvsfdWvPUXjzNU3xYQ==}
+  hono@4.13.27:
+    resolution: {integrity: sha512-5C6wX4P3eIpQpE7bLNu5ED904q9OrKPP4DkXBlu/PAW20332ttTi/bbZF9j5PC60g7jkSxe6BOzkB6XLciq2mQ==}
     engines: {node: '>=16.9.0'}
 
   hosted-git-info@4.1.0:
@@ -5485,9 +5515,6 @@ packages:
   object-keys@1.1.1:
     resolution: {integrity: sha512-NuAESUOUMrlIXOfHKzD6bpPu3tYt3xvjNdRIQ+FeT0lNb4K8WR70CaDxhuNguS2XG+GjkyMwOzsN5ZktImfhLA==}
     engines: {node: '>= 0.4'}
-
-  ollama@0.6.3:
-    resolution: {integrity: sha512-KEWEhIqE5wtfzEIZbDCLH51VFZ6Z3ZSa6sIOg/E/tBV8S51flyqBOXi+bRxlOYKDf8i327zG9eSTb8IJxvm3Zg==}
 
   on-finished@2.4.1:
     resolution: {integrity: sha512-oVlzkg3ENAhCk2zdv7IJwd/QUD4z2RxRwpkcGY8psCVcCYZNq4wYnVWALHM+brtuJjePWiYF/ClmuDr8Ch5+kg==}
@@ -6464,9 +6491,6 @@ packages:
     engines: {node: '>=18'}
     deprecated: Use @exodus/bytes instead for a more spec-conformant and faster implementation
 
-  whatwg-fetch@3.6.20:
-    resolution: {integrity: sha512-EqhiFU6daOA8kpjOWTL0olhVOF3i7OrFzSYiGsEMB8GcXS+RrzauAERX65xMeNWVqxA6HXH2m69Z9LaKKdisfg==}
-
   whatwg-mimetype@4.0.0:
     resolution: {integrity: sha512-QaKxh0eNIi2mE9p2vEdzfagOKHCcj1pJ56EEHGQOVxp8r9/iszLUUV7v89x9O1p/T+NlTM5W7jW6+cz4Fq1YVg==}
     engines: {node: '>=18'}
@@ -7411,9 +7435,9 @@ snapshots:
     dependencies:
       graphql: 16.13.2
 
-  '@hono/node-server@1.19.19(hono@4.13.26)':
+  '@hono/node-server@1.19.19(hono@4.13.27)':
     dependencies:
-      hono: 4.13.26
+      hono: 4.13.27
 
   '@iconify/types@2.0.0': {}
 
@@ -7854,7 +7878,7 @@ snapshots:
 
   '@modelcontextprotocol/sdk@1.32.2(supports-color@8.1.1)(zod@4.3.6)':
     dependencies:
-      '@hono/node-server': 1.19.19(hono@4.13.26)
+      '@hono/node-server': 1.19.19(hono@4.13.27)
       ajv: 8.20.0
       ajv-formats: 3.0.1(ajv@8.20.0)
       content-type: 1.0.5
@@ -7864,7 +7888,7 @@ snapshots:
       eventsource-parser: 3.0.8
       express: 5.2.1(supports-color@8.1.1)
       express-rate-limit: 8.7.2(express@5.2.1(supports-color@8.1.1))(supports-color@8.1.1)
-      hono: 4.13.26
+      hono: 4.13.27
       jose: 6.2.3
       json-schema-typed: 8.0.2
       pkce-challenge: 5.0.1
@@ -10068,7 +10092,7 @@ snapshots:
     dependencies:
       react-is: 16.13.1
 
-  hono@4.13.26: {}
+  hono@4.13.27: {}
 
   hosted-git-info@4.1.0:
     dependencies:
@@ -11290,10 +11314,6 @@ snapshots:
   object-keys@1.1.1:
     optional: true
 
-  ollama@0.6.3:
-    dependencies:
-      whatwg-fetch: 3.6.20
-
   on-finished@2.4.1:
     dependencies:
       ee-first: 1.1.1
@@ -12309,8 +12329,6 @@ snapshots:
   whatwg-encoding@3.1.1:
     dependencies:
       iconv-lite: 0.6.3
-
-  whatwg-fetch@3.6.20: {}
 
   whatwg-mimetype@4.0.0: {}
 

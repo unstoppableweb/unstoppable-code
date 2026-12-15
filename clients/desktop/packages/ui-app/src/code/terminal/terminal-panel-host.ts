@@ -1,4 +1,6 @@
+import type { JSX } from 'react';
 import type { TerminalSession } from '@canopy/protocol/terminal';
+import type { ErrorBannerProps } from '@canopy/ui-shared/components';
 
 /**
  * Host placement and mount policy for a shared terminal panel. Mount may read
@@ -72,4 +74,11 @@ export interface TerminalPanelHost {
    * that sets nothing (desktop) sees no change.
    */
   onStartingChange?: (starting: boolean) => void;
+  /**
+   * Renders the surface's error banners in place of the shared `ErrorBanner`.
+   * Desktop passes its own, which offers Restart app beside a terminal the
+   * background service refused (CAN-9913 PR 7.11f). Optional; a host that sets
+   * nothing gets the shared banner.
+   */
+  ErrorBanner?: (props: ErrorBannerProps) => JSX.Element | null;
 }

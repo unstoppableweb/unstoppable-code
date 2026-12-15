@@ -24,6 +24,11 @@ import type {
   DialogOpenResult,
 } from '../remote-protocol';
 import { RpcPublicError } from '../transport/rpc-peer';
+import {
+  cancelDeferredPresentation,
+  hasDeferredPresentation,
+  revealWindow,
+} from '../../lib/main-window-focus';
 import { uploadLocalFiles } from './upload-local-files';
 import {
   sendToWebContents,
@@ -54,6 +59,11 @@ export interface RemoteControlWindows {
   ): void;
   /** Reloads a computer's windows after its session was re-established. */
   reload(deviceId: string): void;
+  /**
+   * A computer's session ended: settles its pending path pickers as
+   * cancelled and drops every reveal it left waiting for the person.
+   */
+  endSession?(deviceId: string): void;
   /**
    * Shows, creates hidden, or hides the App Advisor window for a computer
    * whose window is open.
@@ -228,11 +238,7 @@ export class RemoteMachineWindows implements RemoteControlWindows {
   open(host: RemoteWindowHost): void {
     const existing = this.windows.get(host.deviceId);
     if (existing && !existing.isDestroyed()) {
-      if (this.options.keepHidden?.() !== true) {
-        if (existing.isMinimized()) existing.restore();
-        existing.show();
-        existing.focus();
-      }
+      if (this.options.keepHidden?.() !== true) revealWindow(existing);
       return;
     }
     this.hosts.set(host.deviceId, host);
@@ -244,9 +250,10 @@ export class RemoteMachineWindows implements RemoteControlWindows {
     // resize exposes, and it follows the paired computer's theme color as
     // soon as this window's renderer publishes it.
     window.once('ready-to-show', () => {
-      if (this.options.keepHidden?.() !== true) window.show();
+      if (this.options.keepHidden?.() !== true) revealWindow(window);
     });
     window.on('closed', () => {
+      cancelDeferredPresentation(window);
       if (this.windows.get(host.deviceId) === window) {
         this.windows.delete(host.deviceId);
       }
@@ -283,15 +290,17 @@ export class RemoteMachineWindows implements RemoteControlWindows {
     }
     if (params.action === 'focus_main') {
       if (this.options.keepHidden?.() !== true) {
-        if (main.isMinimized()) main.restore();
-        main.show();
-        main.focus();
+        revealWindow(main, { stillWanted: this.sameSession(deviceId) });
       }
       return Promise.resolve(this.appAdvisorState(deviceId));
     }
     const existing = this.appAdvisorWindows.get(deviceId);
     if (params.action === 'close') {
-      if (existing && !existing.window.isDestroyed()) existing.window.hide();
+      if (existing && !existing.window.isDestroyed()) {
+        // A close wins over an open still waiting for the person to return.
+        cancelDeferredPresentation(existing.window);
+        existing.window.hide();
+      }
       return Promise.resolve(this.appAdvisorState(deviceId));
     }
     const record =
@@ -299,14 +308,12 @@ export class RemoteMachineWindows implements RemoteControlWindows {
         ? existing
         : this.createAppAdvisorWindow(host);
     if (params.action === 'open' && this.options.keepHidden?.() !== true) {
-      const window = record.window;
-      if (window.isMinimized()) window.restore();
-      if (params.background === true || params.focus === false) {
-        if (!window.isVisible()) window.showInactive();
-      } else {
-        window.show();
-        window.focus();
-      }
+      // A paired computer's agent can ask for this window: while the person
+      // is in another app it waits for them, as this computer's does.
+      revealWindow(record.window, {
+        focus: params.background !== true && params.focus !== false,
+        stillWanted: this.sameSession(deviceId),
+      });
     }
     return Promise.resolve(this.appAdvisorState(deviceId));
   }
@@ -333,7 +340,14 @@ export class RemoteMachineWindows implements RemoteControlWindows {
   private appAdvisorState(deviceId: string): AppAdvisorWindowStateParams {
     const window = this.appAdvisorWindows.get(deviceId)?.window;
     if (!window || window.isDestroyed()) return { open: false, focused: false };
-    return { open: window.isVisible(), focused: window.isFocused() };
+    // An open waiting for the person counts as open, so a toggle closes it;
+    // a minimized one does not, so a toggle opens (restores) it.
+    return {
+      open:
+        window.isVisible() ||
+        (!window.isMinimized() && hasDeferredPresentation(window)),
+      focused: window.isFocused(),
+    };
   }
 
   private createAppAdvisorWindow(
@@ -354,6 +368,7 @@ export class RemoteMachineWindows implements RemoteControlWindows {
     window.on('focus', report);
     window.on('blur', report);
     window.on('close', (event) => {
+      cancelDeferredPresentation(window);
       if (this.options.isQuitting?.() === true) return;
       const main = this.windows.get(host.deviceId);
       if (!main || main.isDestroyed()) return;
@@ -361,6 +376,7 @@ export class RemoteMachineWindows implements RemoteControlWindows {
       window.hide();
     });
     window.on('closed', () => {
+      cancelDeferredPresentation(window);
       if (this.appAdvisorWindows.get(host.deviceId) === record) {
         this.appAdvisorWindows.delete(host.deviceId);
         this.options.onAppAdvisorStateChanged(host.deviceId, {
@@ -490,7 +506,66 @@ export class RemoteMachineWindows implements RemoteControlWindows {
     );
   }
 
+  /** Bumped when a computer's session ends; waiting reveals compare it. */
+  private readonly sessionEpochs = new Map<string, number>();
+
+  /** One check per window shared by its pickers' waiting reveals. */
+  private readonly pickerChecks = new WeakMap<BrowserWindow, () => boolean>();
+
+  /**
+   * A picker reveal's check: this computer still has a picker open and the
+   * window still shows it. Shared, so many pending pickers add one entry.
+   */
+  private pickerCheck(deviceId: string, window: BrowserWindow): () => boolean {
+    const cached = this.pickerChecks.get(window);
+    if (cached) return cached;
+    const check = (): boolean =>
+      this.windows.get(deviceId) === window &&
+      Array.from(this.pickers.values()).some(
+        (picker) => picker.deviceId === deviceId,
+      );
+    this.pickerChecks.set(window, check);
+    return check;
+  }
+
+  /** One check per computer and session, shared by its waiting reveals. */
+  private readonly sessionChecks = new Map<
+    string,
+    { epoch: number; check: () => boolean }
+  >();
+
+  /** A waiting reveal's check: the computer's session has not ended since. */
+  private sameSession(deviceId: string): () => boolean {
+    const epoch = this.sessionEpochs.get(deviceId) ?? 0;
+    const cached = this.sessionChecks.get(deviceId);
+    if (cached?.epoch === epoch) return cached.check;
+    const check = (): boolean =>
+      (this.sessionEpochs.get(deviceId) ?? 0) === epoch;
+    this.sessionChecks.set(deviceId, { epoch, check });
+    return check;
+  }
+
+  endSession(deviceId: string): void {
+    this.sessionEpochs.set(
+      deviceId,
+      (this.sessionEpochs.get(deviceId) ?? 0) + 1,
+    );
+    // The session's own reveals expire through their session check; a
+    // window the person opened here keeps its waiting first show.
+    this.cancelPickers(deviceId);
+  }
+
+  private cancelPickers(deviceId: string): void {
+    for (const [requestId, picker] of Array.from(this.pickers)) {
+      if (picker.deviceId !== deviceId) continue;
+      this.pickers.delete(requestId);
+      picker.resolve(null);
+    }
+  }
+
   reload(deviceId: string): void {
+    // The reloaded page forgets its pickers.
+    this.cancelPickers(deviceId);
     const window = this.windows.get(deviceId);
     if (window && !window.isDestroyed()) window.webContents.reload();
     const appAdvisor = this.appAdvisorWindows.get(deviceId)?.window;
@@ -544,8 +619,13 @@ export class RemoteMachineWindows implements RemoteControlWindows {
         IPC_CHANNELS.remoteControlPathPickerRequest,
         request,
       );
-      window.focus();
+      // Waits for the person while they are in another app, and only for
+      // as long as this picker is still open (a session that ends drops it).
+      if (this.options.keepHidden?.() === true) return;
+      revealWindow(window, { stillWanted: this.pickerCheck(deviceId, window) });
     });
+    // A resolved picker's waiting reveal expires through its check above,
+    // leaving any newer request for this window in place.
     return path === null
       ? { canceled: true, filePaths: [] }
       : { canceled: false, filePaths: [path] };

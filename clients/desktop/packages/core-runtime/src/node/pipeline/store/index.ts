@@ -80,14 +80,13 @@ export {
   type OwnerFlipRecordRead,
   type RowWriteDecision,
 } from '../../../storage/owner-records';
-export {
-  PIPELINE_DEFINITIONS_BACKUP_MEMBERS,
-  PIPELINE_DEFINITIONS_ROLLBACK_MIGRATION,
-  backupPipelineDefinitions,
-  restorePipelineDefinitionsBackup,
-  type PipelineDefinitionsBackupOptions,
-  type PipelineDefinitionsNewerLoss,
-  type PipelineDefinitionsRestoreOptions,
-  type PipelineDefinitionsRestoreResult,
-  type PipelineDefinitionsWriterLock,
+// The backup and restore runtime is
+// `@canopy/core-runtime/node/pipeline/store/definitions-backup`, so Electron
+// main, which never runs it, does not load it through this entry.
+export type {
+  PipelineDefinitionsBackupOptions,
+  PipelineDefinitionsNewerLoss,
+  PipelineDefinitionsRestoreOptions,
+  PipelineDefinitionsRestoreResult,
+  PipelineDefinitionsWriterLock,
 } from './definitions-backup';

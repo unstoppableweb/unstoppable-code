@@ -1,15 +1,8 @@
 import type { BrowserWindow } from 'electron';
-import {
-  IPC_CHANNELS,
-  type TaskCreator,
-  type WorktreeData,
-} from '@canopy/desktop-shared/types';
-import {
-  APP_ADVISOR_BOT_ID,
-  botIdForProjectId,
-} from '@canopy/protocol/chat-targets';
-import { windowAgentInterfacePort } from '../agents/agent-interface-port';
-import { startCreationMonitor } from '../bots/monitors-host';
+import { IPC_CHANNELS, type WorktreeData } from '@canopy/desktop-shared/types';
+import { creatingBot } from '../lib/creating-bot';
+import { windowAgentInterfacePort } from '../agent-host-adapters/window-agent-interface-port';
+import { startCreationMonitorInDaemon } from '../lib/daemon-bots-route';
 import { createAgentChatWorktree } from '../lib/agent-chat-worktree';
 import {
   launchCiCheckFixChat,
@@ -23,24 +16,16 @@ import {
 } from '../lib/sidebar-items';
 import { sendToAllWindows } from '../lib/window-send';
 import { readWorkspaceWorktrees } from '../lib/workspace-persistence';
-import { setWorktreeHooksPaused } from '../lib/workspace-script-hook-settings';
 import { updateWorktree } from '../lib/worktree-update';
 import { readPreferencesFile } from '../lib/preferences-store';
-import { changeWorktreeHookPause } from '../services/hooks-service';
+import {
+  getDaemonHooksConfigRoute,
+  unwrapHookConfigError,
+} from '../canopy-runtime/daemon-hooks-config-route';
+import { RemoteControlServiceError } from '../services/remote-control-service-error';
 import { isSplitLocked } from '../services/split-lock-service';
 import { getWorktreeDiffStatsOnly } from '../lib/worktree-service';
 import type { AdvisorWorktreeActionHost } from './advisor-worktree-actions';
-
-/** The custom Bot whose chat is in `chatProjectId`, or undefined. */
-function creatingBot(
-  chatProjectId: string | undefined,
-): TaskCreator | undefined {
-  const botId =
-    chatProjectId === undefined ? null : botIdForProjectId(chatProjectId);
-  return botId === null || botId === APP_ADVISOR_BOT_ID
-    ? undefined
-    : { kind: 'bot', botId };
-}
 
 /**
  * The main owners behind App Advisor's moved worktree actions (CAN-5997).
@@ -86,20 +71,26 @@ export function mainAdvisorWorktreeActionHost(options: {
       return worktree;
     },
     setPausedHookKeys: async (request) => {
-      const { worktree } = await changeWorktreeHookPause(
-        {
-          projectId: request.projectId,
+      try {
+        await getDaemonHooksConfigRoute().setPaused({
+          workspaceId: request.projectId,
           worktreeId: request.worktreeId,
-          change: { kind: 'replace', pausedHookKeys: request.pausedHookKeys },
-          source: 'app_advisor',
-        },
-        (change) =>
-          setWorktreeHooksPaused({
-            ...change,
-            idempotencyKey: request.idempotencyKey,
-          }),
-      );
+          pausedHookKeys: [...request.pausedHookKeys],
+          _meta: { idempotencyKey: request.idempotencyKey },
+        });
+      } catch (error) {
+        unwrapHookConfigError(error, { mapNotFoundToRemoteControl: true });
+      }
       announce(request.projectId);
+      const worktree = (await readWorktrees(request.projectId)).find(
+        (row) => row.uuid === request.worktreeId,
+      );
+      if (!worktree) {
+        throw new RemoteControlServiceError(
+          'not_found',
+          `Worktree ${request.worktreeId} not found in project ${request.projectId}`,
+        );
+      }
       return worktree;
     },
     verifySourceStatus: async (projectId, worktreeId) => {
@@ -134,7 +125,7 @@ export function mainAdvisorWorktreeActionHost(options: {
       if (!creator) return created;
       // BOTS-21: the worktree is committed, so monitoring never fails the
       // creation. A keyed replay finds the monitor already running.
-      const monitoring = await startCreationMonitor(creator, {
+      const monitoring = await startCreationMonitorInDaemon(creator, {
         projectId: request.workspaceId,
         taskId: created.worktreeId,
         title: null,

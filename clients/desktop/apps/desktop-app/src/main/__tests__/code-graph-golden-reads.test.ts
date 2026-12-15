@@ -24,7 +24,10 @@ import {
   goldenPath,
 } from '@canopy/code-graph/__tests__/golden/golden-file';
 import { createCodeGraphReadService } from '@canopy/code-graph/host/read-service';
-import type { CodeGraphServiceRead } from '@canopy/code-graph/host/read-service';
+import type {
+  CodeGraphReadServiceHost,
+  CodeGraphServiceRead,
+} from '@canopy/code-graph/host/read-service';
 import { createGoldenNormalizer } from '@canopy/code-graph/__tests__/golden/normalize';
 import {
   GOLDEN_READ_CASES,
@@ -44,6 +47,7 @@ import type {
 } from '../code-graph/build-runner';
 import { executeCodeGraphRead } from '../code-graph/read-worker';
 import { createCodeGraphReadServiceWorker } from '@canopy/code-graph/host/read-worker';
+import { createCodeGraphSnapshotWorker } from '@canopy/code-graph/host/snapshot-service';
 import { createWorkerCodeGraphReadAdapter } from '../canopy-runtime/worker-code-graph-read-adapter';
 import { readWorktreeCodeGraph } from '../code-graph/graph-reads';
 import { CodeGraphReadFailureError } from '../code-graph/read-runner';
@@ -68,6 +72,16 @@ import {
 } from '@canopy/code-graph/host/build-scheduler';
 import type * as DaemonBuildStatusModule from '../code-graph/daemon-code-graph-build-status';
 import type * as DaemonBuildStatusHostModule from '../code-graph/daemon-code-graph-build-status-host';
+import type * as DaemonCodeGraphRouteModule from '../code-graph/daemon-code-graph-route';
+import type * as GraphReadsModule from '../code-graph/graph-reads';
+import type { CodeGraphReadDispatcher } from '../code-graph/graph-reads';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import { PLAN_EXPLORE_CHAT_PROJECT_ID } from '@canopy/desktop-shared/types';
+import type * as MergedGenerationQueueModule from '../code-graph/merged-generation-queue';
+import type * as BuildRunnerModule from '../code-graph/build-runner';
+import type * as CodeGraphRuntimeModule from '@canopy/core-runtime/node/code-graph';
+import type * as CoreClientModule from '@canopy/core-client';
+import type * as CoreStorageModule from '@canopy/core-runtime/storage';
 import type {
   CanopyInstructionOptions,
   CanopyQueryOptions,
@@ -81,6 +95,7 @@ import {
   type WorkerCodeGraphBuildQueueGetParams,
   type WorkerCodeGraphBuildQueueUpdateParams,
   type WorkerCodeGraphBuildResult,
+  type WorkerCodeGraphQueryParams,
 } from '@canopy/protocol/canopy-core';
 import type { WorkerCodeGraphDispatcher } from '../canopy-runtime/worker-code-graph-adapter';
 import { createDaemonCodeGraphQueueSource } from '../canopy-runtime/daemon-code-graph-queue';
@@ -425,6 +440,452 @@ describe('code-graph build and read goldens', () => {
     }
     expect(Object.keys(results).length).toBeGreaterThan(20);
     expect(normalize(results)).toEqual(expected);
+  });
+
+  // CAN-9905: Electron main's agent graph reads (the agent tools) and the
+  // Claude orientation's build-stamp read open the main daemon route, as its
+  // status reads do; the renderer summary keeps its own route. Main's read
+  // modules load in an isolated registry with the route's selection and the
+  // daemon session replaced: the fake daemon answers from the fixture graphs
+  // over the real worker read handlers, and main's in-process reads are
+  // recorded.
+  describe('agent reads on the main daemon route (CAN-9905)', () => {
+    type AgentReadExclusion =
+      | 'platform'
+      | 'latched'
+      | 'workspace'
+      | 'unavailable'
+      | null;
+
+    interface AgentRoute {
+      readonly reads: typeof GraphReadsModule;
+      readonly daemonQueries: WorkerCodeGraphQueryParams[];
+      /** Each query main's own read worker answered. */
+      readonly inProcessQueries: unknown[];
+      /** Each daemon build state the renderer summary combined. */
+      readonly combinedBuildStates: string[];
+      /** The `codeGraph.*` route counters. */
+      routeCounters(): Record<string, number>;
+      /** The read failure class of the isolated registry. */
+      readonly ReadFailure: typeof CodeGraphReadFailureError;
+    }
+
+    const unreachable = new Error('The daemon could not be reached.');
+    const ROUTE_MODULE = '../code-graph/daemon-code-graph-route';
+    const STATUS_HOST_MODULE =
+      '../code-graph/daemon-code-graph-build-status-host';
+
+    function goldenReadHost(): CodeGraphReadServiceHost {
+      return {
+        scheduler: { run: ({ request }) => executeCodeGraphRead(request) },
+        dbPath: ({ worktreeId }) => fixture.dbPaths[worktreeId as GoldenGraph],
+        hasGraph: ({ worktreeId }) =>
+          existsSync(fixture.dbPaths[worktreeId as GoldenGraph]),
+        buildState: () => 'idle',
+        worktreeRoot: () => fixture.repo,
+        repositories: () =>
+          Promise.resolve([{ repoId: GOLDEN_REPO_ID, rootPath: fixture.repo }]),
+        resourcesDir: () => fixture.resourcesDir,
+        now: () => new Date(0),
+      };
+    }
+
+    async function onAgentRoute(
+      options: {
+        daemon?: 'serve' | 'unreachable';
+        exclusion?: (projectId: string) => AgentReadExclusion;
+      },
+      body: (route: AgentRoute) => Promise<void>,
+    ): Promise<void> {
+      const daemonQueries: WorkerCodeGraphQueryParams[] = [];
+      const inProcessQueries: unknown[] = [];
+      const combinedBuildStates: string[] = [];
+      const readHost = goldenReadHost();
+      const worker = createCodeGraphReadServiceWorker(
+        createCodeGraphReadService(readHost),
+      );
+      let daemon: CodeGraphReadDispatcher | null = null;
+      const daemonCaller: CanopyCallerDescriptor = {
+        principalId: 'golden-daemon',
+        clientInstanceId: 'golden-daemon',
+        authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+        interfaceKind: 'desktop',
+        grants: [WORKER_CODE_GRAPH_GRANTS.read],
+      };
+      const served = (): CodeGraphReadDispatcher => {
+        if (daemon === null) throw new Error('the fake daemon is not up');
+        return daemon;
+      };
+      try {
+        await jest.isolateModulesAsync(async () => {
+          jest.doMock(ROUTE_MODULE, () => {
+            const actual =
+              jest.requireActual<typeof DaemonCodeGraphRouteModule>(
+                ROUTE_MODULE,
+              );
+            return {
+              ...actual,
+              selectDaemonAgentCodeGraphReadExclusion:
+                options.exclusion ?? ((): AgentReadExclusion => null),
+              selectDaemonCodeGraph: (): boolean => true,
+              noteDaemonCodeGraphBuildExcluded: (): void => undefined,
+              noteDaemonCodeGraphBuildSettled: (): void => undefined,
+              createCodeGraphDaemonRoute: (): null => null,
+              combinedCodeGraphBuildState: (
+                main: Parameters<typeof actual.combinedCodeGraphBuildState>[0],
+                inDaemon: Parameters<
+                  typeof actual.combinedCodeGraphBuildState
+                >[1],
+              ): ReturnType<typeof actual.combinedCodeGraphBuildState> => {
+                combinedBuildStates.push(inDaemon);
+                return actual.combinedCodeGraphBuildState(main, inDaemon);
+              },
+              noteDaemonCodeGraphFallback: (error: unknown): boolean =>
+                error === unreachable,
+              queryCodeGraphInDaemon: (
+                params: WorkerCodeGraphQueryParams,
+              ): ReturnType<typeof actual.queryCodeGraphInDaemon> => {
+                daemonQueries.push(params);
+                if (options.daemon === 'unreachable')
+                  return Promise.reject(unreachable);
+                return served().query('worker.codeGraph.query', params, {
+                  caller: daemonCaller,
+                });
+              },
+              readCodeGraphScopeInDaemon: (
+                operation: 'worker.codeGraph.status.get',
+                params: { scope: { workspaceId: string; worktreeId: string } },
+              ): ReturnType<
+                typeof actual.readCodeGraphScopeInDaemon<'worker.codeGraph.status.get'>
+              > =>
+                options.daemon === 'unreachable'
+                  ? Promise.reject(unreachable)
+                  : served().query(operation, params, { caller: daemonCaller }),
+            };
+          });
+          // A worktree summary takes the daemon's build state only when the
+          // daemon served its read (CAN-9905); record what it was given.
+          jest.doMock(STATUS_HOST_MODULE, () => {
+            const actual =
+              jest.requireActual<typeof DaemonBuildStatusHostModule>(
+                STATUS_HOST_MODULE,
+              );
+            return {
+              ...actual,
+              worktreeCodeGraphBuildState: (
+                ...args: Parameters<typeof actual.worktreeCodeGraphBuildState>
+              ): ReturnType<typeof actual.worktreeCodeGraphBuildState> => {
+                if (args[2] !== undefined) combinedBuildStates.push(args[2]);
+                return actual.worktreeCodeGraphBuildState(...args);
+              },
+            };
+          });
+          const { createCanopyDispatcher } =
+            await import('@canopy/core-runtime');
+          const {
+            createWorkerCodeGraphReadHandlers,
+            createWorkerCodeGraphSnapshotHandlers,
+          } = await import('@canopy/core-runtime/node/code-graph');
+          const {
+            WORKER_CODE_GRAPH_READ_QUERY_DEFINITIONS,
+            WORKER_CODE_GRAPH_WRITE_INSTRUCTION_DEFINITIONS,
+          } = await import('@canopy/protocol/canopy-core');
+          // Compose reads and snapshot transfers as core-daemon does.
+          const readHandlers = createWorkerCodeGraphReadHandlers(worker);
+          const snapshotHandlers = createWorkerCodeGraphSnapshotHandlers(
+            createCodeGraphSnapshotWorker(readHost),
+          );
+          daemon = createCanopyDispatcher({
+            profile: 'worker',
+            definitions: {
+              queries: WORKER_CODE_GRAPH_READ_QUERY_DEFINITIONS,
+              instructions: WORKER_CODE_GRAPH_WRITE_INSTRUCTION_DEFINITIONS,
+              streams: {},
+            },
+            handlers: {
+              queries: {
+                ...readHandlers.queries,
+                ...snapshotHandlers.queries,
+              },
+              instructions: snapshotHandlers.instructions,
+              streams: {},
+            },
+          });
+          const { createWorkerCodeGraphReadAdapter: inProcessAdapter } =
+            await import('../canopy-runtime/worker-code-graph-read-adapter');
+          const { installCodeGraphReadDispatcherForTests: install } =
+            await import('./helpers/code-graph-read-dispatcher');
+          const counters =
+            await import('@canopy/desktop-shared/node/work-counters');
+          const { CodeGraphReadFailureError: ReadFailure } =
+            await import('@canopy/code-graph/host/read-failure');
+          const reads = await import('../code-graph/graph-reads');
+          const inProcess: typeof worker = {
+            ...worker,
+            query: (params, signal) => {
+              inProcessQueries.push(params);
+              return worker.query(params, signal);
+            },
+          };
+          const uninstall = install(
+            inProcessAdapter(() => Promise.resolve(inProcess)),
+          );
+          counters.resetWorkCounters();
+          try {
+            await body({
+              reads,
+              daemonQueries,
+              inProcessQueries,
+              combinedBuildStates,
+              routeCounters: () =>
+                Object.fromEntries(
+                  Object.entries(counters.snapshotWorkCounters().route).filter(
+                    ([key]) => key.startsWith('codeGraph.'),
+                  ),
+                ),
+              ReadFailure,
+            });
+          } finally {
+            uninstall();
+          }
+        });
+      } finally {
+        jest.dontMock(ROUTE_MODULE);
+        jest.dontMock(STATUS_HOST_MODULE);
+      }
+    }
+
+    // G1: every worktree read an agent tool sends takes the daemon route and
+    // answers as recorded, refusals included, and the agent tools send theirs.
+    it('serves agent graph reads from the daemon as recorded', async () => {
+      const recorded: unknown = JSON.parse(
+        readFileSync(goldenPath('reads'), 'utf8'),
+      );
+      if (typeof recorded !== 'object' || recorded === null)
+        throw new Error('The reads golden is not an object.');
+      await onAgentRoute({}, async (route) => {
+        const results: Record<string, unknown> = {};
+        const expected: Record<string, unknown> = {};
+        for (const readCase of GOLDEN_READ_CASES) {
+          const read = serviceRead(readCase.read);
+          if (read === null || readCase.graph === 'base') continue;
+          try {
+            const { result } = await route.reads.readAgentWorktreeCodeGraph(
+              { projectId: 'golden', worktreeId: readCase.graph },
+              'query',
+              read,
+            );
+            results[readCase.name] = { ok: true, result };
+          } catch (error) {
+            if (!(error instanceof route.ReadFailure)) throw error;
+            results[readCase.name] = {
+              ok: false,
+              code: error.readFailure,
+              message: 'The retained Code Graph could not be read. Try again.',
+            };
+          }
+          expected[readCase.name] = Reflect.get(recorded, readCase.name);
+        }
+        const count = Object.keys(results).length;
+        expect(count).toBeGreaterThan(20);
+        expect(normalize(results)).toEqual(expected);
+        expect(route.daemonQueries).toHaveLength(count);
+        expect(route.inProcessQueries).toEqual([]);
+        const counters = route.routeCounters();
+        expect(
+          (counters['codeGraph.query.daemon.served'] ?? 0) +
+            (counters['codeGraph.query.daemon.refused'] ?? 0),
+        ).toBe(count);
+        expect(counters['codeGraph.query.daemon.served']).toBeGreaterThan(0);
+
+        // The agent tools' own read takes the route with its granted table.
+        route.daemonQueries.length = 0;
+        const { searchCodeGraph } =
+          await import('../canopy-tools/code-graph-runtime');
+        const search = await searchCodeGraph(
+          { projectId: 'golden', worktreeId: 'worktree' },
+          { query: 'greet' },
+        );
+        expect(search.status).toBe('ok');
+        expect(route.daemonQueries).toEqual([
+          expect.objectContaining({
+            scope: { workspaceId: 'golden', worktreeId: 'worktree' },
+            queryKind: 'search',
+          }),
+        ]);
+        expect(route.inProcessQueries).toEqual([]);
+      });
+    });
+
+    // G2: the Claude orientation reads the build stamp through the route.
+    it('serves the orientation build-stamp read from the daemon', async () => {
+      await onAgentRoute({}, async (route) => {
+        const orientation =
+          await import('../lib/claude-code-graph-orientation');
+        const graph = { instance: '1:2', content: '3:4' };
+        orientation.setClaudeCodeGraphOrientationReadersForTests({
+          resolveRepositoryRoots: () => Promise.resolve([fixture.repo]),
+          readGraphIdentity: () => Promise.resolve(graph),
+          readHeadIdentity: () => Promise.resolve(fixture.head),
+        });
+        const scope = {
+          projectId: 'golden',
+          worktreeId: 'worktree',
+          chatId: 'chat',
+          cwd: fixture.repo,
+          turn: {},
+        };
+        try {
+          await orientation.recordClaudeCodeGraphOrientation(scope);
+          // Only a stamped graph orients durably, past the recording turn.
+          await expect(
+            orientation.isClaudeCodeGraphOrientationCurrent({
+              ...scope,
+              turn: {},
+            }),
+          ).resolves.toBe(true);
+        } finally {
+          orientation.resetClaudeCodeGraphOrientationForTests();
+        }
+        expect(route.daemonQueries).toEqual([
+          {
+            scope: { workspaceId: 'golden', worktreeId: 'worktree' },
+            queryKind: 'fingerprint-metadata',
+            read: { kind: 'build-stamp' },
+          },
+        ]);
+        expect(route.inProcessQueries).toEqual([]);
+        expect(route.routeCounters()).toEqual({
+          'codeGraph.query.daemon.served': 1,
+        });
+      });
+    });
+
+    // G3: an excluded read and an unreachable daemon read in process; a
+    // refusal from a reached daemon is the answer, never retried in process.
+    it('keeps excluded and unreachable agent reads in process, and refusals final', async () => {
+      const stamp = { kind: 'build-stamp' } as const;
+      await onAgentRoute(
+        {
+          exclusion: (projectId) =>
+            projectId === 'placeholder' ? 'workspace' : null,
+        },
+        async (route) => {
+          const { result } = await route.reads.readAgentWorktreeCodeGraph(
+            { projectId: 'placeholder', worktreeId: 'worktree' },
+            'fingerprint-metadata',
+            stamp,
+          );
+          expect(result.kind).toBe('fingerprint-metadata');
+          expect(route.daemonQueries).toEqual([]);
+          expect(route.inProcessQueries).toHaveLength(1);
+          expect(route.routeCounters()).toEqual({
+            'codeGraph.query.in_process.workspace': 1,
+          });
+        },
+      );
+      await onAgentRoute({ daemon: 'unreachable' }, async (route) => {
+        const { result } = await route.reads.readAgentWorktreeCodeGraph(
+          { projectId: 'golden', worktreeId: 'worktree' },
+          'fingerprint-metadata',
+          stamp,
+        );
+        expect(result.kind).toBe('fingerprint-metadata');
+        expect(route.daemonQueries).toHaveLength(1);
+        expect(route.inProcessQueries).toHaveLength(1);
+        expect(route.routeCounters()).toEqual({
+          'codeGraph.query.daemon.fallback': 1,
+        });
+      });
+      await onAgentRoute({}, async (route) => {
+        const refused = route.reads.readAgentWorktreeCodeGraph(
+          { projectId: 'golden', worktreeId: 'missing' },
+          'fingerprint-metadata',
+          stamp,
+        );
+        await expect(refused).rejects.toBeInstanceOf(route.ReadFailure);
+        await expect(refused).rejects.toMatchObject({
+          readFailure: 'database-error',
+        });
+        expect(route.daemonQueries).toHaveLength(1);
+        expect(route.inProcessQueries).toEqual([]);
+        expect(route.routeCounters()).toEqual({
+          'codeGraph.query.daemon.refused': 1,
+        });
+      });
+    });
+
+    // G4: the renderer worktree summary opens its own route; the shared read
+    // under it must not open another, or the summary would report in process.
+    it('keeps the renderer summary on its own daemon route', async () => {
+      const handlers = new Map<
+        string,
+        (event: unknown, raw: unknown) => Promise<unknown>
+      >();
+      await onAgentRoute({}, async (route) => {
+        jest.doMock('../ipc/register', () => ({
+          registerIpcHandler: (
+            channel: string,
+            handler: (event: unknown, raw: unknown) => Promise<unknown>,
+          ): void => {
+            handlers.set(channel, handler);
+          },
+        }));
+        jest.doMock('../ipc/workspace-reads', () => ({
+          readSidebarItemsForIpc: (): Promise<unknown[]> =>
+            Promise.resolve([
+              {
+                id: 'golden',
+                type: 'single-repo',
+                name: 'Golden',
+                worktrees: [{ uuid: 'worktree' }],
+              },
+            ]),
+        }));
+        jest.doMock('../code-graph/merged-generation-queue', () => ({
+          getDesktopGenerationQueue: (): {
+            subscribe: () => () => void;
+          } => ({
+            subscribe: (): (() => void) => () => undefined,
+          }),
+        }));
+        try {
+          const { IPC_CHANNELS } = await import('@canopy/desktop-shared/types');
+          const { registerCodeGraphHandlers } =
+            await import('../ipc/code-graph');
+          registerCodeGraphHandlers({
+            dispatcher: {} as WorkerCodeGraphDispatcher,
+            resolveCaller: () => ({
+              principalId: 'golden-renderer',
+              clientInstanceId: 'golden-renderer',
+              authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+              interfaceKind: 'desktop',
+              grants: [WORKER_CODE_GRAPH_GRANTS.read],
+            }),
+          });
+          const summary = handlers.get(
+            IPC_CHANNELS.codeGraphGetWorktreeSummary,
+          );
+          if (summary === undefined)
+            throw new Error('the summary handler was not registered');
+          await summary(
+            { sender: {} },
+            { workspaceId: 'golden', worktreeId: 'worktree' },
+          );
+        } finally {
+          jest.dontMock('../ipc/register');
+          jest.dontMock('../ipc/workspace-reads');
+          jest.dontMock('../code-graph/merged-generation-queue');
+        }
+        expect(route.daemonQueries).toEqual([
+          expect.objectContaining({ queryKind: 'ui-summary' }),
+        ]);
+        expect(route.inProcessQueries).toEqual([]);
+        // The summary took the daemon's build state: it read as daemon.
+        expect(route.combinedBuildStates).toEqual(['idle']);
+        expect(route.routeCounters()).toEqual({});
+      });
+    });
   });
 });
 
@@ -1494,6 +1955,466 @@ describe('CAN-9459: the generation queue handlers have no rollout gate', () => {
   });
 });
 
+describe('CAN-9905: core-daemon serves the generation queue', () => {
+  // S3: `worker.codeGraph.buildQueue.get` is a daemon query on Electron
+  // main's code-graph session, and reorder and cancel go to the daemon
+  // directly. Electron main appends only its own placeholder builds
+  // (plan-explore and code-review, Ruling 08:25 Q5). With no daemon the queue
+  // fails closed (Q3); the revision is main's own counter, so a restarted
+  // daemon whose revisions start again never takes a stale reorder (Q8); and
+  // a queue over 1,000 items is cut to 1,000, keeping the cut tail on reorder
+  // (Q9).
+  type MergedModule = typeof MergedGenerationQueueModule;
+  type QueueWorkerModule = typeof CodeGraphRuntimeModule;
+  type ClientModule = typeof CoreClientModule;
+  const BUILD_RUNNER_MODULE = '../code-graph/build-runner';
+
+  interface Loaded {
+    merged: MergedModule;
+    worker: QueueWorkerModule;
+    client: ClientModule;
+  }
+
+  async function load(): Promise<Loaded> {
+    let loaded: Loaded | null = null;
+    try {
+      await jest.isolateModulesAsync(async () => {
+        // Electron main's scheduler is the in-memory local half below.
+        jest.doMock(BUILD_RUNNER_MODULE, () => ({
+          getCodeGraphBuildQueueStatus: (): {
+            revision: number;
+            entries: never[];
+          } => ({ revision: 0, entries: [] }),
+          reorderCodeGraphGenerationQueue: (): { revision: number } => ({
+            revision: 0,
+          }),
+          cancelCodeGraphQueueItem: (): Promise<null> => Promise.resolve(null),
+          setCodeGraphGenerationQueueListener: (): void => undefined,
+        }));
+        loaded = {
+          merged: await import('../code-graph/merged-generation-queue'),
+          worker: await import('@canopy/core-runtime/node/code-graph'),
+          client: await import('@canopy/core-client'),
+        };
+      });
+    } finally {
+      jest.dontMock(BUILD_RUNNER_MODULE);
+    }
+    if (loaded === null) throw new Error('the generation queue did not load');
+    return loaded;
+  }
+
+  const item = (
+    queueItemId: string,
+    state: 'queued' | 'running',
+    workspaceId = 'workspace-1',
+  ): WorkerCodeGraphBuildQueue['items'][number] => ({
+    queueItemId,
+    graphScope: 'worktree',
+    workspaceIds: [workspaceId],
+    worktreeId: 'worktree-1',
+    repositoryId: null,
+    workspaceLabel: null,
+    label: null,
+    trigger: 'manual',
+    priority: 'worktree',
+    state,
+    reorderable: state === 'queued',
+    enqueuedAt: '2026-12-14T00:00:00.000Z',
+    startedAt: state === 'running' ? '2026-12-14T00:00:01.000Z' : null,
+    timing: { queueWaitMs: 1000, runningMs: state === 'running' ? 7 : null },
+  });
+
+  const queuedIds = (queue: WorkerCodeGraphBuildQueue): string[] =>
+    queue.items
+      .filter((entry) => entry.state === 'queued')
+      .map((entry) => entry.queueItemId);
+
+  /** A daemon connection serving its own queue, recording each call. */
+  function daemon(
+    loaded: Loaded,
+    initial: WorkerCodeGraphBuildQueue,
+  ): {
+    readonly client: Parameters<
+      MergedModule['createMergedGenerationQueue']
+    >[0]['connect'] extends () => Promise<infer Client>
+      ? Client
+      : never;
+    readonly state: { queue: WorkerCodeGraphBuildQueue };
+    readonly calls: Array<{ name: string; params: unknown }>;
+  } {
+    const { CanopyClientError } = loaded.client;
+    const refusal = (
+      error: ReturnType<QueueWorkerModule['codeGraphQueueChangedError']>,
+    ): Promise<never> => Promise.reject(new CanopyClientError(error.payload));
+    const state = { queue: initial };
+    const calls: Array<{ name: string; params: unknown }> = [];
+    const client = {
+      signal: new AbortController().signal,
+      openStream: (): Promise<never> =>
+        Promise.reject(new Error('Unknown stream')),
+      query: (
+        name: string,
+        params: unknown,
+      ): Promise<WorkerCodeGraphBuildQueue> => {
+        calls.push({ name, params });
+        return Promise.resolve(state.queue);
+      },
+      instruction: (
+        name: string,
+        params: unknown,
+      ): Promise<
+        WorkerCodeGraphBuildQueue | WorkerCodeGraphBuildCancelResult
+      > => {
+        calls.push({ name, params });
+        if (name === 'worker.codeGraph.buildQueue.update') {
+          const update = params as WorkerCodeGraphBuildQueueUpdateParams;
+          if (update.expectedRevision !== state.queue.revision)
+            return refusal(loaded.worker.codeGraphQueueChangedError());
+          const byId = new Map(
+            state.queue.items.map((entry) => [entry.queueItemId, entry]),
+          );
+          state.queue = {
+            revision: state.queue.revision + 1,
+            items: [
+              ...state.queue.items.filter((entry) => entry.state !== 'queued'),
+              ...update.orderedQueueItemIds.flatMap((id) => {
+                const entry = byId.get(id);
+                return entry === undefined ? [] : [entry];
+              }),
+            ],
+          };
+          return Promise.resolve(state.queue);
+        }
+        const { queueItemId } = params as WorkerCodeGraphBuildCancelParams;
+        const held = state.queue.items.find(
+          (entry) => entry.queueItemId === queueItemId,
+        );
+        if (held === undefined)
+          return refusal(loaded.worker.codeGraphQueueItemNotFoundError());
+        return Promise.resolve({ queueItemId, canceledState: held.state });
+      },
+    } as never;
+    return { client, state, calls };
+  }
+
+  /** Electron main's own scheduler half, holding only placeholder builds. */
+  function local(initial: WorkerCodeGraphBuildQueue): {
+    readonly half: Parameters<
+      MergedModule['createMergedGenerationQueue']
+    >[0]['local'];
+    readonly calls: string[];
+  } {
+    let queue = initial;
+    const calls: string[] = [];
+    return {
+      calls,
+      half: {
+        queue: () => queue,
+        reorder: (expectedRevision, ordered) => {
+          calls.push(`reorder ${expectedRevision} ${ordered.join(',')}`);
+          queue = { ...queue, revision: queue.revision + 1 };
+          return { ok: true, queue };
+        },
+        cancel: (queueItemId) => {
+          calls.push(`cancel ${queueItemId}`);
+          const held = queue.items.find(
+            (entry) => entry.queueItemId === queueItemId,
+          );
+          return Promise.resolve(
+            held === undefined
+              ? null
+              : { queueItemId, canceledState: held.state },
+          );
+        },
+      },
+    };
+  }
+
+  const PLACEHOLDER = PLAN_EXPLORE_CHAT_PROJECT_ID;
+
+  it("get, reorder and cancel answer the daemon's queue, with main's placeholder builds appended", async () => {
+    const loaded = await load();
+    const main = local({
+      revision: 3,
+      items: [
+        item('main-running', 'running', PLACEHOLDER),
+        item('main-queued', 'queued', PLACEHOLDER),
+        // Only placeholder builds stay in main; anything else is not shown.
+        item('main-stray', 'queued'),
+      ],
+    });
+    const core = daemon(loaded, {
+      revision: 5,
+      items: [
+        item('daemon-running', 'running'),
+        item('daemon-1', 'queued'),
+        item('daemon-2', 'queued'),
+      ],
+    });
+    const merged = loaded.merged.createMergedGenerationQueue({
+      local: main.half,
+      daemon: createDaemonCodeGraphQueueSource(),
+      connect: () => Promise.resolve(core.client),
+    });
+
+    const queue = await merged.queue();
+    // The daemon's items exactly as it answered them, then main's.
+    expect(queue.items).toEqual([
+      item('daemon-running', 'running'),
+      item('main-running', 'running', PLACEHOLDER),
+      item('daemon-1', 'queued'),
+      item('daemon-2', 'queued'),
+      item('main-queued', 'queued', PLACEHOLDER),
+    ]);
+    expect(core.calls).toEqual([
+      { name: 'worker.codeGraph.buildQueue.get', params: {} },
+    ]);
+
+    // The desktop dispatcher's query is the daemon's answer.
+    const { createWorkerCodeGraphAdapter } =
+      await import('../canopy-runtime/worker-code-graph-adapter');
+    const adapter = createWorkerCodeGraphAdapter(
+      () => Promise.reject(new Error('main builds nothing here')),
+      () => Promise.resolve(merged),
+    );
+    await expect(
+      adapter.queries['worker.codeGraph.buildQueue.get']({}, {} as never),
+    ).resolves.toEqual(queue);
+
+    core.calls.length = 0;
+    const reordered = await merged.reorder(queue.revision, [
+      'main-queued',
+      'daemon-2',
+      'daemon-1',
+    ]);
+    expect(core.calls).toEqual([
+      { name: 'worker.codeGraph.buildQueue.get', params: {} },
+      {
+        name: 'worker.codeGraph.buildQueue.update',
+        params: {
+          expectedRevision: 5,
+          orderedQueueItemIds: ['daemon-2', 'daemon-1'],
+        },
+      },
+    ]);
+    // Main's own order did not change, so main's scheduler is not asked.
+    expect(main.calls).toEqual([]);
+    expect(queuedIds(reordered)).toEqual([
+      'daemon-2',
+      'daemon-1',
+      'main-queued',
+    ]);
+
+    core.calls.length = 0;
+    await expect(merged.cancel('daemon-1')).resolves.toEqual({
+      queueItemId: 'daemon-1',
+      canceledState: 'queued',
+    });
+    await expect(merged.cancel('main-queued')).resolves.toEqual({
+      queueItemId: 'main-queued',
+      canceledState: 'queued',
+    });
+    expect(core.calls).toEqual([
+      {
+        name: 'worker.codeGraph.build.cancel',
+        params: { queueItemId: 'daemon-1' },
+      },
+    ]);
+    expect(main.calls).toEqual(['cancel main-queued']);
+    await expect(merged.cancel('nobody')).rejects.toMatchObject({
+      payload: { code: 'worker.codeGraph.queueItemNotFound' },
+    });
+  });
+
+  it('daemon unreachable: get answers queueUnavailable, reorder queueChanged, cancel queueUnavailable', async () => {
+    const loaded = await load();
+    const main = local({
+      revision: 1,
+      items: [item('main-queued', 'queued', PLACEHOLDER)],
+    });
+    const merged = loaded.merged.createMergedGenerationQueue({
+      local: main.half,
+      daemon: createDaemonCodeGraphQueueSource(),
+      connect: () =>
+        Promise.reject(new Error('Desktop daemon is unreachable.')),
+    });
+    // Main's placeholder builds alone are never shown as the whole queue.
+    await expect(merged.queue()).rejects.toMatchObject({
+      payload: { code: 'worker.codeGraph.queueUnavailable' },
+    });
+    await expect(merged.reorder(1, ['main-queued'])).rejects.toMatchObject({
+      payload: { code: 'worker.codeGraph.queueChanged' },
+    });
+    await expect(merged.cancel('daemon-1')).rejects.toMatchObject({
+      payload: { code: 'worker.codeGraph.queueUnavailable' },
+    });
+    // Main's own placeholder build still cancels where it runs.
+    await expect(merged.cancel('main-queued')).resolves.toEqual({
+      queueItemId: 'main-queued',
+      canceledState: 'queued',
+    });
+    expect(main.calls).toEqual(['cancel main-queued']);
+  });
+
+  it('a queue over 1,000 items projects 1,000 and a reorder keeps the cut tail', async () => {
+    const loaded = await load();
+    const { WorkerCodeGraphBuildQueueSchema } =
+      await import('@canopy/protocol/canopy-core');
+    const entry = (
+      id: string,
+      status: 'queued' | 'running',
+    ): CodeGraphRuntimeModule.CodeGraphSchedulerQueueEntry => ({
+      id,
+      scope: 'worktree',
+      workspaceIds: ['workspace-1'],
+      worktreeId: id,
+      trigger: 'manual',
+      queuedAt: 0,
+      startedAt: status === 'running' ? 1 : null,
+      status,
+      reorderable: status === 'queued',
+      priority: 'worktree',
+    });
+    const queued = Array.from({ length: 1_004 }, (_, index) =>
+      entry(`queued-${index}`, 'queued'),
+    );
+    const reorders: string[][] = [];
+    const worker = loaded.worker.createCodeGraphBuildQueueWorker(
+      {
+        build: () => Promise.reject(new Error('not used')),
+        queueStatus: () => ({
+          revision: 9,
+          entries: [entry('running', 'running'), ...queued],
+        }),
+        reorderQueue: (request) => {
+          reorders.push(request.orderedQueuedEntryIds);
+          return { revision: 10 };
+        },
+        cancelQueueItem: () => Promise.resolve(null),
+        cancelWorktree: () => Promise.resolve(0),
+      },
+      () => 2,
+    );
+    const queue = worker.queue();
+    expect(queue.items).toHaveLength(1_000);
+    expect(WorkerCodeGraphBuildQueueSchema.safeParse(queue).success).toBe(true);
+    const visible = queuedIds(queue);
+    expect(visible).toHaveLength(999);
+    expect(worker.reorder(9, [...visible].reverse()).ok).toBe(true);
+    expect(reorders).toEqual([
+      [
+        ...[...visible].reverse(),
+        'queued-999',
+        'queued-1000',
+        'queued-1001',
+        'queued-1002',
+        'queued-1003',
+      ],
+    ]);
+
+    // The merged view cuts at 1,000 too, and keeps main's cut tail in place.
+    const main = local({
+      revision: 1,
+      items: [item('main-queued', 'queued', PLACEHOLDER)],
+    });
+    const core = daemon(loaded, {
+      revision: 9,
+      items: [
+        item('daemon-running', 'running'),
+        ...Array.from({ length: 999 }, (_, index) =>
+          item(`daemon-${index}`, 'queued'),
+        ),
+      ],
+    });
+    const merged = loaded.merged.createMergedGenerationQueue({
+      local: main.half,
+      daemon: createDaemonCodeGraphQueueSource(),
+      connect: () => Promise.resolve(core.client),
+    });
+    const view = await merged.queue();
+    expect(view.items).toHaveLength(1_000);
+    expect(
+      view.items.some((entry) => entry.queueItemId === 'main-queued'),
+    ).toBe(false);
+    await merged.reorder(view.revision, [...queuedIds(view)].reverse());
+    expect(main.calls).toEqual([]);
+  });
+
+  it("main's runner admits only worktree graph writes, and refuses them once core-daemon owns the store", async () => {
+    // CAN-6985: workspace base graphs build in core-daemon only, so no key
+    // of main's scheduler is exempt from the worktree_code_graph admission.
+    const decisions: string[] = [];
+    let runner: typeof BuildRunnerModule | null = null;
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock('@canopy/core-runtime/storage', () => ({
+          ...jest.requireActual<typeof CoreStorageModule>(
+            '@canopy/core-runtime/storage',
+          ),
+          evaluateStorageWrite: (
+            namespace: string,
+            writer: string,
+          ): { allowed: false; reason: string } => {
+            decisions.push(`${namespace} ${writer}`);
+            return { allowed: false, reason: 'core-daemon owns it' };
+          },
+        }));
+        runner = await import('../code-graph/build-runner');
+      });
+    } finally {
+      jest.dontMock('@canopy/core-runtime/storage');
+    }
+    if (runner === null) throw new Error('the build runner did not load');
+    const { runCodeGraphWorkerBuild, requestCodeGraphSummaryRepair } =
+      runner as typeof BuildRunnerModule;
+    for (const key of [`${PLACEHOLDER}/worktree-1`, 'base:/repo'])
+      await expect(
+        runCodeGraphWorkerBuild(key, {} as never),
+      ).rejects.toMatchObject({ reason: 'unavailable' });
+    await expect(
+      requestCodeGraphSummaryRepair({ key: 'base:/repo' } as never),
+    ).resolves.toMatchObject({ ok: false, reason: 'unavailable' });
+    expect(decisions).toEqual(
+      Array.from({ length: 3 }, () => 'worktree_code_graph utility_process'),
+    );
+  });
+
+  it('a restarted daemon never accepts a reorder at a pre-restart revision', async () => {
+    const loaded = await load();
+    const main = local({ revision: 0, items: [] });
+    const before = daemon(loaded, {
+      revision: 4,
+      items: [item('before-1', 'queued'), item('before-2', 'queued')],
+    });
+    // The restarted daemon's revisions started again and reached the same one.
+    const after = daemon(loaded, {
+      revision: 4,
+      items: [item('after-1', 'queued'), item('after-2', 'queued')],
+    });
+    let current = before;
+    const merged = loaded.merged.createMergedGenerationQueue({
+      local: main.half,
+      daemon: createDaemonCodeGraphQueueSource(),
+      connect: () => Promise.resolve(current.client),
+    });
+    const seen = await merged.queue();
+    current = after;
+    await expect(
+      merged.reorder(seen.revision, ['before-2', 'before-1']),
+    ).rejects.toMatchObject({
+      payload: { code: 'worker.codeGraph.queueChanged' },
+    });
+    expect(
+      after.calls.filter(
+        (call) => call.name === 'worker.codeGraph.buildQueue.update',
+      ),
+    ).toEqual([]);
+    const fresh = await merged.queue();
+    expect(fresh.revision).toBeGreaterThan(seen.revision);
+  });
+});
+
 describe('CAN-9281: the daemon generation queue follows its lease', () => {
   // CAN-9281: the daemon's half of Electron main's merged generation queue
   // opens its stream again once a lease is next active, whether the lease
@@ -1797,5 +2718,997 @@ describe('CAN-9281: the daemon generation queue follows its lease', () => {
     leases.fire();
     await flushQueueTicks();
     expect(daemon.opened()).toBe(1);
+  });
+});
+
+// CAN-9905 (Ruling 11:29): workspace base summaries are read by the daemon
+// alone (CAN-5621). The renderer summary opens the route and overlays main's
+// own base build state; with no daemon to answer it is explicitly unavailable.
+describe('workspace base summaries on the daemon route (CAN-9905)', () => {
+  const ROUTE_MODULE = '../code-graph/daemon-code-graph-route';
+  const BUILD_RUNNER_MODULE = '../code-graph/build-runner';
+  const BUILD_KEY = 'base:golden-base';
+  const unreachable = new Error('The daemon could not be reached.');
+  type WorkerCodeGraphQueryResult = Awaited<
+    ReturnType<typeof DaemonCodeGraphRouteModule.queryCodeGraphInDaemon>
+  >;
+  const daemonAnswer: WorkerCodeGraphQueryResult = {
+    presence: 'absent',
+    buildState: 'idle',
+    result: {
+      kind: 'workspace-base-summary',
+      value: {
+        repositories: [
+          {
+            repoId: GOLDEN_REPO_ID,
+            state: 'read',
+            buildKey: BUILD_KEY,
+            buildState: 'idle',
+            published: false,
+            behindCheckout: false,
+            summary: { state: 'missing' },
+          },
+        ],
+      },
+    },
+  };
+
+  interface BaseSummaryRead {
+    readonly summary: unknown;
+    readonly daemonQueries: WorkerCodeGraphQueryParams[];
+    readonly inProcessQueries: unknown[];
+    readonly combinedBuildStates: string[];
+    readonly routeCounters: Record<string, number>;
+  }
+
+  async function readBaseSummary(
+    daemon: 'serve' | 'unreachable',
+    workspaceId = 'golden',
+  ): Promise<BaseSummaryRead> {
+    const handlers = new Map<
+      string,
+      (event: unknown, raw: unknown) => Promise<unknown>
+    >();
+    const daemonQueries: WorkerCodeGraphQueryParams[] = [];
+    const inProcessQueries: unknown[] = [];
+    const combinedBuildStates: string[] = [];
+    let summary: unknown;
+    let routeCounters: Record<string, number> = {};
+    // Main's read service, which serves no workspace base.
+    const worker = createCodeGraphReadServiceWorker(
+      createCodeGraphReadService({
+        scheduler: {
+          run: () => Promise.reject(new Error('no graph read runs here')),
+        },
+        dbPath: () => '',
+        hasGraph: () => false,
+        buildState: () => 'idle',
+        worktreeRoot: () => '',
+        repositories: () => Promise.resolve([]),
+        resourcesDir: () => '',
+        now: () => new Date(0),
+      }),
+    );
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock(ROUTE_MODULE, () => {
+          const actual =
+            jest.requireActual<typeof DaemonCodeGraphRouteModule>(ROUTE_MODULE);
+          return {
+            ...actual,
+            createCodeGraphDaemonRoute: (): null => null,
+            noteDaemonCodeGraphBuildSettled: (): void => undefined,
+            noteDaemonCodeGraphFallback: (error: unknown): boolean =>
+              error === unreachable,
+            combinedCodeGraphBuildState: (
+              main: Parameters<typeof actual.combinedCodeGraphBuildState>[0],
+              inDaemon: Parameters<
+                typeof actual.combinedCodeGraphBuildState
+              >[1],
+            ): ReturnType<typeof actual.combinedCodeGraphBuildState> => {
+              combinedBuildStates.push(`${main}/${inDaemon}`);
+              return actual.combinedCodeGraphBuildState(main, inDaemon);
+            },
+            queryCodeGraphInDaemon: (
+              params: WorkerCodeGraphQueryParams,
+            ): Promise<WorkerCodeGraphQueryResult> => {
+              daemonQueries.push(params);
+              return daemon === 'unreachable'
+                ? Promise.reject(unreachable)
+                : Promise.resolve(daemonAnswer);
+            },
+          };
+        });
+        // Main queued this base's build; the daemon that read it is idle.
+        jest.doMock(BUILD_RUNNER_MODULE, () => ({
+          ...jest.requireActual<Record<string, unknown>>(BUILD_RUNNER_MODULE),
+          getCodeGraphSourceBuildState: (key: string): string =>
+            key === BUILD_KEY ? 'queued' : 'idle',
+        }));
+        jest.doMock('../ipc/register', () => ({
+          registerIpcHandler: (
+            channel: string,
+            handler: (event: unknown, raw: unknown) => Promise<unknown>,
+          ): void => {
+            handlers.set(channel, handler);
+          },
+        }));
+        jest.doMock('../ipc/workspace-reads', () => ({
+          readSidebarItemsForIpc: (): Promise<unknown[]> =>
+            Promise.resolve([
+              {
+                id: 'golden',
+                type: 'single-repo',
+                name: 'Golden',
+                repoPath: '/golden',
+                worktrees: [],
+              },
+              { id: 'cowork', type: 'cowork', name: 'Cowork', worktrees: [] },
+            ]),
+        }));
+        jest.doMock('../code-graph/merged-generation-queue', () => ({
+          getDesktopGenerationQueue: (): {
+            subscribe: () => () => void;
+          } => ({
+            subscribe: (): (() => void) => () => undefined,
+          }),
+        }));
+        const { createWorkerCodeGraphReadAdapter: inProcessAdapter } =
+          await import('../canopy-runtime/worker-code-graph-read-adapter');
+        const { installCodeGraphReadDispatcherForTests: install } =
+          await import('./helpers/code-graph-read-dispatcher');
+        const counters =
+          await import('@canopy/desktop-shared/node/work-counters');
+        const { IPC_CHANNELS } = await import('@canopy/desktop-shared/types');
+        const { registerCodeGraphHandlers } = await import('../ipc/code-graph');
+        const uninstall = install(
+          inProcessAdapter(() =>
+            Promise.resolve({
+              ...worker,
+              query: (params, signal) => {
+                inProcessQueries.push(params);
+                return worker.query(params, signal);
+              },
+            }),
+          ),
+        );
+        counters.resetWorkCounters();
+        try {
+          registerCodeGraphHandlers({
+            dispatcher: {} as WorkerCodeGraphDispatcher,
+            resolveCaller: () => ({
+              principalId: 'golden-renderer',
+              clientInstanceId: 'golden-renderer',
+              authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+              interfaceKind: 'desktop',
+              grants: [WORKER_CODE_GRAPH_GRANTS.read],
+            }),
+          });
+          const read = handlers.get(IPC_CHANNELS.codeGraphGetWorkspaceSummary);
+          if (read === undefined)
+            throw new Error('the workspace summary handler was not registered');
+          summary = await read({ sender: {} }, { workspaceId });
+          routeCounters = Object.fromEntries(
+            Object.entries(counters.snapshotWorkCounters().route).filter(
+              ([key]) => key.startsWith('codeGraph.'),
+            ),
+          );
+        } finally {
+          uninstall();
+        }
+      });
+    } finally {
+      for (const name of [
+        ROUTE_MODULE,
+        BUILD_RUNNER_MODULE,
+        '../ipc/register',
+        '../ipc/workspace-reads',
+        '../code-graph/merged-generation-queue',
+      ])
+        jest.dontMock(name);
+    }
+    return {
+      summary,
+      daemonQueries,
+      inProcessQueries,
+      combinedBuildStates,
+      routeCounters,
+    };
+  }
+
+  // G-B2: the summary reaches the daemon, and main's queued base build
+  // overlays the daemon's idle.
+  it('reads the summary from the daemon with main build state overlaid', async () => {
+    const read = await readBaseSummary('serve');
+    expect(read.daemonQueries).toEqual([
+      {
+        scope: { kind: 'workspace_base', workspaceId: 'golden' },
+        queryKind: 'ui-summary',
+        read: { kind: 'summary' },
+      },
+    ]);
+    expect(read.inProcessQueries).toEqual([]);
+    expect(read.combinedBuildStates).toEqual(['queued/idle']);
+    expect(read.summary).toMatchObject({
+      scope: 'workspace-shadow',
+      snapshotState: 'missing',
+      buildState: 'queued',
+    });
+    expect(read.routeCounters).toEqual({ 'codeGraph.query.daemon.served': 1 });
+  });
+
+  // CAN-4738: main's base store registers the repo-shadow pin hooks; until
+  // it loads, a pin is denied.
+  it('registers the repo-shadow pin hooks when the base store loads', async () => {
+    const shadowDir = mkdtempSync(path.join(tmpdir(), 'code-graph-pin-'));
+    const input = {
+      shadowDir,
+      identity: {
+        repoId: GOLDEN_REPO_ID,
+        canonicalRepoRoot: shadowDir,
+        customLanguagesFingerprint: '0'.repeat(64),
+      },
+    };
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const seeds = await import('@canopy/code-graph/host/base-seed');
+        await expect(
+          seeds.readAcceptedCodeGraphBaseForPin(input),
+        ).resolves.toEqual({ state: 'unavailable' });
+        await expect(
+          seeds.drainCodeGraphBaseSeedsForPin(shadowDir),
+        ).rejects.toThrow();
+        await import('../lib/code-graph-base-store');
+        await expect(
+          seeds.readAcceptedCodeGraphBaseForPin(input),
+        ).resolves.toEqual({ state: 'unprepared' });
+        await expect(
+          seeds.drainCodeGraphBaseSeedsForPin(shadowDir),
+        ).resolves.toBeUndefined();
+      });
+    } finally {
+      rmSync(shadowDir, { recursive: true, force: true });
+    }
+  });
+
+  // CAN-9905 S1b: a cowork project has no bases. Its summary is refused as
+  // not found before any daemon or in-process read, as on develop.
+  it('refuses a cowork summary as not found without reading any base', async () => {
+    const read = await readBaseSummary('serve', 'cowork');
+    expect(read.daemonQueries).toEqual([]);
+    expect(read.inProcessQueries).toEqual([]);
+    expect(read.summary).toEqual({
+      ok: false,
+      code: 'invalid-request',
+      message: 'Project not found.',
+    });
+    expect(read.routeCounters).toEqual({});
+  });
+
+  // G-B2: main serves no workspace base, so an unreachable daemon is an
+  // explicit unavailable state, never an empty list.
+  it('answers unavailable when the daemon cannot be reached', async () => {
+    const read = await readBaseSummary('unreachable');
+    expect(read.daemonQueries).toHaveLength(1);
+    expect(read.inProcessQueries).toHaveLength(1);
+    expect(read.summary).toEqual({
+      ok: false,
+      code: 'unavailable',
+      message:
+        "Project Code Graph summaries can't be read right now. Try again.",
+    });
+    expect(read.routeCounters).toEqual({
+      'codeGraph.query.daemon.fallback': 1,
+    });
+  });
+});
+
+// CAN-9905 S1a: Electron main's base maintenance cadence (CAN-5619), pinned
+// before the base builds move to core-daemon.
+describe('CAN-9905: workspace base maintenance cadence', () => {
+  const items = [
+    {
+      id: 'alpha',
+      type: 'single-repo',
+      name: 'Alpha',
+      repoPath: '/alpha',
+      worktrees: [],
+    },
+    {
+      id: 'beta',
+      type: 'multi-repo',
+      name: 'Beta',
+      sourceRepoPath: '/beta',
+      repos: [{ id: 'api', name: 'api', repoPath: '/api' }],
+      worktrees: [],
+    },
+    { id: 'gamma', type: 'cowork', name: 'Gamma', worktrees: [] },
+  ];
+
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.dontMock('../lib/code-graph-availability');
+  });
+
+  it('cycles 10 s after start or a change, 15 min after a cycle, at once on reconcile, never after shutdown', async () => {
+    jest.useFakeTimers();
+    const runs: string[] = [];
+    const cancels: string[] = [];
+    await jest.isolateModulesAsync(async () => {
+      jest.doMock('../lib/code-graph-availability', () => ({
+        isCodeGraphAvailableForWorkspace: (): boolean => true,
+      }));
+      const cadence = await import('../code-graph/base-maintenance-runs');
+      type Runtime = Parameters<
+        typeof cadence.setBaseMaintenanceRuntimeForTests
+      >[0];
+      cadence.setBaseMaintenanceRuntimeForTests({
+        instruction: (): Promise<never> =>
+          Promise.reject(new Error('no build runs here')),
+        initiatedWork: {
+          submit: (input: {
+            scope: { workspaceId: string };
+          }): Promise<{ disposition: 'skipped' }> => {
+            runs.push(input.scope.workspaceId);
+            return Promise.resolve({ disposition: 'skipped' });
+          },
+          cancelWhere: (
+            _: unknown,
+            cancel: { reason: string },
+          ): Promise<number> => {
+            cancels.push(cancel.reason);
+            return Promise.resolve(0);
+          },
+        },
+      } as unknown as Runtime);
+      const sidebar = items as unknown as Parameters<
+        typeof cadence.syncCodeGraphBaseRepositories
+      >[0];
+      try {
+        // A sync before start schedules nothing; cowork has no bases.
+        cadence.syncCodeGraphBaseRepositories(sidebar);
+        await jest.advanceTimersByTimeAsync(60_000);
+        expect(runs).toEqual([]);
+        cadence.startCodeGraphBaseMaintenance();
+        await jest.advanceTimersByTimeAsync(9_999);
+        expect(runs).toEqual([]);
+        await jest.advanceTimersByTimeAsync(1);
+        expect(runs).toEqual(['alpha', 'beta']);
+        // An unchanged sync keeps the cadence: 15 min, then 10 s.
+        cadence.syncCodeGraphBaseRepositories(sidebar);
+        await jest.advanceTimersByTimeAsync(15 * 60_000 + 9_999);
+        expect(runs).toHaveLength(2);
+        await jest.advanceTimersByTimeAsync(1);
+        expect(runs).toHaveLength(4);
+        // A changed repository reschedules 10 s out.
+        const [first, ...rest] = sidebar;
+        cadence.syncCodeGraphBaseRepositories([
+          { ...first, repoPath: '/alpha-moved' } as typeof first,
+          ...rest,
+        ]);
+        await jest.advanceTimersByTimeAsync(10_000);
+        expect(runs).toHaveLength(6);
+        // Availability changed: a cycle now.
+        await cadence.reconcileCodeGraphBaseMaintenance();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(runs).toHaveLength(8);
+        await cadence.shutdownCodeGraphBaseMaintenance();
+        expect(cancels).toEqual(['The app is shutting down.']);
+        await jest.advanceTimersByTimeAsync(60 * 60_000);
+        expect(runs).toHaveLength(8);
+      } finally {
+        cadence.setBaseMaintenanceRuntimeForTests(null);
+      }
+    });
+  });
+});
+
+// CAN-9905 S1: every workspace base build (a refresh, maintenance or a
+// summary repair) goes to core-daemon; main builds none, even as a fallback.
+describe('CAN-9905: workspace base graphs build in core-daemon only', () => {
+  const ROUTE_MODULE = '../code-graph/daemon-code-graph-route';
+  const unreachable = new Error('The daemon could not be reached.');
+  const scope = { kind: 'workspace_base', workspaceId: 'golden' } as const;
+  const answer: WorkerCodeGraphBuildResult = {
+    kind: 'workspace_base',
+    repositories: [{ repositoryId: GOLDEN_REPO_ID, outcome: 'built' }],
+  };
+
+  type BaseExclusion = ReturnType<
+    typeof DaemonCodeGraphRouteModule.selectDaemonCodeGraphForMainExclusion
+  >;
+
+  async function buildBase(
+    daemon: 'serve' | 'unreachable',
+    options: {
+      /** Main's local route state for the base build: `null` sends it. */
+      exclusion?: BaseExclusion;
+      /** The requests sent, in order, as scope and idempotency key. */
+      requests?: readonly {
+        graphScope: WorkerCodeGraphBuildParams['graphScope'];
+        key: string;
+      }[];
+    } = {},
+  ): Promise<{
+    sent: unknown[];
+    inProcessLoads: number;
+    outcome: unknown;
+    outcomes: unknown[];
+  }> {
+    const sent: unknown[] = [];
+    let inProcessLoads = 0;
+    const outcomes: unknown[] = [];
+    const requests = options.requests ?? [
+      { graphScope: scope, key: 'golden-base-build' },
+    ];
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock(ROUTE_MODULE, () => ({
+          ...jest.requireActual<typeof DaemonCodeGraphRouteModule>(
+            ROUTE_MODULE,
+          ),
+          createCodeGraphDaemonRoute: (): null => null,
+          noteDaemonCodeGraphBuildSettled: (): void => undefined,
+          noteDaemonCodeGraphFallback: (error: unknown): boolean =>
+            error === unreachable,
+          selectDaemonCodeGraphForMainExclusion: (): BaseExclusion =>
+            options.exclusion ?? null,
+          buildCodeGraphInDaemon: (
+            graphScope: unknown,
+          ): Promise<WorkerCodeGraphBuildResult> => {
+            sent.push(graphScope);
+            return daemon === 'serve'
+              ? Promise.resolve(answer)
+              : Promise.reject(unreachable);
+          },
+        }));
+        const { createWorkerCodeGraphAdapter } =
+          await import('../canopy-runtime/worker-code-graph-adapter');
+        const adapter = createWorkerCodeGraphAdapter(
+          () => {
+            inProcessLoads += 1;
+            return Promise.reject(new Error('main builds no base graph'));
+          },
+          () => Promise.reject(new Error('no queue is read here')),
+        );
+        for (const { graphScope, key } of requests)
+          outcomes.push(
+            await Promise.resolve(
+              adapter.instructions['worker.codeGraph.build'](
+                { graphScope },
+                {
+                  requestId: 'golden-base-build',
+                  caller: {
+                    principalId: 'golden-renderer',
+                    clientInstanceId: 'golden-renderer',
+                    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+                    interfaceKind: 'desktop',
+                    grants: [WORKER_CODE_GRAPH_GRANTS.write],
+                  },
+                  metadata: { idempotencyKey: key },
+                  signal: new AbortController().signal,
+                },
+              ),
+            ).catch((error: unknown) => error),
+          );
+      });
+    } finally {
+      jest.dontMock(ROUTE_MODULE);
+    }
+    return { sent, inProcessLoads, outcome: outcomes[0], outcomes };
+  }
+
+  // R1-6
+  it('code-graph:build-workspace answers from the daemon and main starts no base host', async () => {
+    const built = await buildBase('serve');
+    expect(built.sent).toEqual([scope]);
+    expect(built.outcome).toEqual(answer);
+    expect(built.inProcessLoads).toBe(0);
+  });
+
+  // R1-7
+  it('daemon unreachable: build-workspace answers unavailable, no in-process base build', async () => {
+    const built = await buildBase('unreachable');
+    expect(built.sent).toEqual([scope]);
+    expect(built.outcome).toMatchObject({
+      payload: { code: 'worker.codeGraph.unavailable' },
+    });
+    expect(built.inProcessLoads).toBe(0);
+  });
+
+  it.each(['latched', 'platform'] as const)(
+    'daemon %s: build-workspace answers unavailable without contacting the daemon',
+    async (exclusion) => {
+      const built = await buildBase('serve', { exclusion });
+      expect(built.sent).toEqual([]);
+      expect(built.outcome).toMatchObject({
+        payload: { code: 'worker.codeGraph.unavailable' },
+      });
+      expect(built.inProcessLoads).toBe(0);
+    },
+  );
+
+  it('a resent base build joins its key, and other parameters under the key are refused', async () => {
+    const other = { kind: 'workspace_base', workspaceId: 'other' } as const;
+    const built = await buildBase('serve', {
+      requests: [
+        { graphScope: scope, key: 'maintenance-run-1' },
+        { graphScope: scope, key: 'maintenance-run-1' },
+        { graphScope: other, key: 'maintenance-run-1' },
+        { graphScope: scope, key: 'maintenance-run-2' },
+      ],
+    });
+    expect(built.sent).toEqual([scope, scope]);
+    expect(built.outcomes[0]).toEqual(answer);
+    expect(built.outcomes[1]).toEqual(answer);
+    expect(built.outcomes[2]).toMatchObject({
+      payload: { code: 'worker.codeGraph.idempotencyKeyReused' },
+    });
+    expect(built.outcomes[3]).toEqual(answer);
+  });
+});
+
+describe('CAN-9905: core-daemon alone serves code-graph snapshot export and import', () => {
+  // Electron main kept an in-process copy of both, reachable only through the
+  // renderer relay. The desktop dispatcher now registers neither, so a call
+  // is refused as an unknown operation before any read-host task starts. The
+  // daemon's code-graph-conformance test keeps the served behavior.
+  const EXPORT = 'worker.codeGraph.snapshot.export';
+  const IMPORT = 'worker.codeGraph.snapshot.import';
+  interface NamedDispatcher {
+    query(
+      name: string,
+      params: unknown,
+      options: CanopyQueryOptions,
+    ): Promise<unknown>;
+    instruction(
+      name: string,
+      params: unknown,
+      options: CanopyInstructionOptions,
+    ): Promise<unknown>;
+  }
+  const caller: CanopyCallerDescriptor = {
+    principalId: 'desktop-code-graph-reads',
+    clientInstanceId: 'desktop-main',
+    authorityId: 'golden',
+    interfaceKind: 'desktop',
+    grants: [WORKER_CODE_GRAPH_GRANTS.read, WORKER_CODE_GRAPH_GRANTS.write],
+  };
+
+  it('refuses both as unknown on the desktop dispatcher and starts no read-host task', async () => {
+    const { createCanopyDispatcher } = await import('@canopy/core-runtime');
+    const protocol = await import('@canopy/protocol/canopy-core');
+    const { DESKTOP_QUERY_DEFINITIONS } =
+      await import('../canopy-runtime/desktop-query-definitions');
+    const { DESKTOP_INSTRUCTION_DEFINITIONS } =
+      await import('../canopy-runtime/desktop-instruction-definitions');
+    const load = jest.fn(() =>
+      Promise.reject(new Error('The read host started.')),
+    );
+    const adapter = createWorkerCodeGraphReadAdapter(load);
+    // The desktop dispatcher's worker.codeGraph read and write definitions.
+    const served = (desktop: object, domain: object): object =>
+      Object.fromEntries(
+        Object.entries(desktop).filter(([name]) => name in domain),
+      );
+    const dispatcher = (
+      createCanopyDispatcher as unknown as (options: object) => NamedDispatcher
+    )({
+      profile: 'core+worker',
+      definitions: {
+        queries: served(
+          DESKTOP_QUERY_DEFINITIONS,
+          protocol.WORKER_CODE_GRAPH_READ_QUERY_DEFINITIONS,
+        ),
+        instructions: served(
+          DESKTOP_INSTRUCTION_DEFINITIONS,
+          protocol.WORKER_CODE_GRAPH_WRITE_INSTRUCTION_DEFINITIONS,
+        ),
+        streams: {},
+      },
+      handlers: {
+        queries: adapter.queries,
+        instructions: adapter.instructions,
+        streams: {},
+      },
+    });
+    const scope = { workspaceId: 'golden', worktreeId: 'head' };
+
+    await expect(
+      dispatcher.query(EXPORT, { scope }, { caller }),
+    ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+    await expect(
+      dispatcher.instruction(
+        IMPORT,
+        { scope, snapshot: {} },
+        { caller, metadata: { idempotencyKey: 'golden-import' } },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+    expect(load).not.toHaveBeenCalled();
+    expect(Object.keys(DESKTOP_QUERY_DEFINITIONS)).not.toContain(EXPORT);
+    expect(Object.keys(DESKTOP_INSTRUCTION_DEFINITIONS)).not.toContain(IMPORT);
+  });
+});
+
+describe('Desktop code graph read composition', () => {
+  it('loads without the daemon snapshot codec and exposes no snapshot operations', async () => {
+    const loadCodec = jest.fn(() => ({}));
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock('@canopy/code-graph/snapshot/envelope', loadCodec);
+        const { desktopCodeGraphReadWorker } =
+          await import('../code-graph/read-service-host');
+        expect(loadCodec).not.toHaveBeenCalled();
+        expect('exportSnapshot' in desktopCodeGraphReadWorker).toBe(false);
+        expect('importSnapshot' in desktopCodeGraphReadWorker).toBe(false);
+      });
+    } finally {
+      jest.dontMock('@canopy/code-graph/snapshot/envelope');
+    }
+    const { createWorkerCodeGraphReadHandlers } =
+      await import('@canopy/core-runtime/node/code-graph');
+    const neverCalled = jest.fn(() => {
+      throw new Error('Unexpected read worker call.');
+    });
+    const readHandlers = createWorkerCodeGraphReadHandlers({
+      status: neverCalled,
+      query: neverCalled,
+      validateLanguages: neverCalled,
+    });
+    expect('instructions' in readHandlers).toBe(false);
+    expect(Object.keys(readHandlers.queries)).not.toContain(
+      'worker.codeGraph.snapshot.export',
+    );
+    const adapter = createWorkerCodeGraphReadAdapter(() =>
+      Promise.reject(new Error('The read host started.')),
+    );
+    expect(Object.keys(adapter.queries)).not.toContain(
+      'worker.codeGraph.snapshot.export',
+    );
+    expect(Object.keys(adapter.instructions)).toEqual([]);
+  });
+});
+
+describe('CAN-9905: every worktree graph build runs in core-daemon', () => {
+  const ROUTE_MODULE = '../code-graph/daemon-code-graph-route';
+  const BUILD_RUNNER_MODULE = '../code-graph/build-runner';
+  const PLACEHOLDER = 'plan-explore-chat';
+  const unreachable = new Error('The daemon could not be reached.');
+  type WorktreeScope = Extract<
+    WorkerCodeGraphBuildParams['graphScope'],
+    { kind: 'worktree' }
+  >;
+  const BUILT: WorkerCodeGraphBuildResult = {
+    kind: 'worktree',
+    filesParsed: 0,
+    filesUnchanged: 0,
+    filesSkipped: 0,
+    filesRemoved: 0,
+    parseFailures: 0,
+    symbolCount: 0,
+    edgeCount: 0,
+    durationMs: 0,
+    lastBuildAt: null,
+    derivedPending: false,
+    customLanguageDiagnostics: null,
+    derivedWarnings: null,
+  } as WorkerCodeGraphBuildResult;
+
+  interface Run {
+    /** Every `worker.codeGraph.build` scope the daemon received. */
+    readonly daemon: WorktreeScope[];
+    /** Work Electron main's own graph hosts were asked for. */
+    readonly main: string[];
+    readonly answer: unknown;
+  }
+
+  /** The daemon's answer to a seed or a repair, as the slice's protocol defines it. */
+  function daemonAnswer(scope: WorktreeScope): unknown {
+    if (scope.mode === 'seed')
+      return {
+        kind: 'worktree_seed',
+        status: 'seeded',
+        source: 'workspace-shadow',
+      };
+    if (scope.background?.trigger === 'summary-repair')
+      return { kind: 'worktree_repair', active: true };
+    return BUILT;
+  }
+
+  async function run(
+    daemon: 'serve' | 'unreachable',
+    act: (
+      handlers: Map<string, (event: unknown, raw: unknown) => Promise<unknown>>,
+    ) => Promise<unknown>,
+    // Why the retained summary is pending: its projection needs a repair,
+    // or no build has committed (the summary a build answers with here).
+    pending: 'projection-missing' | 'build-incomplete' = 'build-incomplete',
+  ): Promise<Run> {
+    const handlers = new Map<
+      string,
+      (event: unknown, raw: unknown) => Promise<unknown>
+    >();
+    const daemonScopes: WorktreeScope[] = [];
+    const main: string[] = [];
+    let answer: unknown;
+    const mocked = [
+      ROUTE_MODULE,
+      BUILD_RUNNER_MODULE,
+      '../code-graph/graph-reads',
+      '../lib/code-graph-availability',
+      '../lib/e2e-gate',
+      '../ipc/register',
+      '../ipc/workspace-reads',
+      '../code-graph/merged-generation-queue',
+    ];
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock(ROUTE_MODULE, () => ({
+          ...jest.requireActual<typeof DaemonCodeGraphRouteModule>(
+            ROUTE_MODULE,
+          ),
+          createCodeGraphDaemonRoute: (): null => null,
+          noteDaemonCodeGraphFallback: (error: unknown): boolean =>
+            error === unreachable,
+          buildCodeGraphInDaemon: (scope: WorktreeScope): Promise<unknown> => {
+            daemonScopes.push(scope);
+            return daemon === 'unreachable'
+              ? Promise.reject(unreachable)
+              : Promise.resolve(daemonAnswer(scope));
+          },
+        }));
+        jest.doMock(BUILD_RUNNER_MODULE, () => ({
+          ...jest.requireActual<Record<string, unknown>>(BUILD_RUNNER_MODULE),
+          getCodeGraphSourceBuildState: (): string => 'idle',
+          isCodeGraphSummaryRepairActive: (): boolean => true,
+          requestCodeGraphSummaryRepair: (): Promise<unknown> => {
+            main.push('summary-repair');
+            return Promise.resolve({ ok: true });
+          },
+          runCodeGraphWorkerEagerSeed: (): Promise<unknown> => {
+            main.push('eager-seed');
+            return Promise.resolve({
+              ok: true,
+              status: 'seeded',
+              source: 'workspace-shadow',
+              durationMs: 0,
+            });
+          },
+        }));
+        jest.doMock('../code-graph/graph-reads', () => ({
+          ...jest.requireActual<Record<string, unknown>>(
+            '../code-graph/graph-reads',
+          ),
+          readWorktreeCodeGraph: (): Promise<unknown> =>
+            Promise.resolve({
+              presence: 'present',
+              buildState: 'idle',
+              result: {
+                kind: 'readonly-summary',
+                value: {
+                  state: 'pending',
+                  reason: pending,
+                  observed: {
+                    schemaVersion: null,
+                    extractorVersion: null,
+                    projectionRevision: null,
+                    lastBuildAt: 1,
+                    completedBuildAt: 1,
+                    derivedAt: null,
+                  },
+                  diagnostics: null,
+                },
+              },
+            }),
+        }));
+        jest.doMock('../lib/code-graph-availability', () => ({
+          ...jest.requireActual<Record<string, unknown>>(
+            '../lib/code-graph-availability',
+          ),
+          isCodeGraphAvailableForWorkspace: (): boolean => true,
+        }));
+        jest.doMock('../lib/e2e-gate', () => ({
+          ...jest.requireActual<Record<string, unknown>>('../lib/e2e-gate'),
+          isE2eBuild: (): boolean => false,
+        }));
+        jest.doMock('../ipc/register', () => ({
+          registerIpcHandler: (
+            channel: string,
+            handler: (event: unknown, raw: unknown) => Promise<unknown>,
+          ): void => {
+            handlers.set(channel, handler);
+          },
+        }));
+        jest.doMock('../ipc/workspace-reads', () => ({
+          readSidebarItemsForIpc: (): Promise<unknown[]> =>
+            Promise.resolve(
+              ['golden', PLACEHOLDER].map((id) => ({
+                id,
+                type: 'single-repo',
+                name: id,
+                repoPath: '/golden',
+                worktrees: [{ uuid: 'task' }],
+              })),
+            ),
+        }));
+        jest.doMock('../code-graph/merged-generation-queue', () => ({
+          getDesktopGenerationQueue: (): {
+            subscribe: () => () => void;
+          } => ({
+            subscribe: (): (() => void) => () => undefined,
+          }),
+        }));
+        const { createWorkerCodeGraphAdapter } =
+          await import('../canopy-runtime/worker-code-graph-adapter');
+        const { registerCodeGraphHandlers } = await import('../ipc/code-graph');
+        // Electron main's own build hosts, recorded.
+        const adapter = createWorkerCodeGraphAdapter(() =>
+          Promise.resolve({
+            build: (): Promise<WorkerCodeGraphBuildResult> => {
+              main.push('build');
+              return Promise.resolve(BUILT);
+            },
+            queueStatus: () => ({ revision: 0, entries: [] }),
+            reorderQueue: () => ({ ok: true, revision: 0 }),
+            cancelQueueItem: () => Promise.resolve(null),
+            cancelWorktree: () => Promise.resolve(0),
+          } as never),
+        );
+        const dispatcher = {
+          instruction: (
+            name: string,
+            params: unknown,
+            options: CanopyInstructionOptions,
+          ): Promise<unknown> =>
+            Promise.resolve(
+              (
+                adapter.instructions as Record<
+                  string,
+                  (params: unknown, context: unknown) => unknown
+                >
+              )[name](params, {
+                requestId: 'golden',
+                caller: options.caller,
+                metadata: options.metadata ?? {},
+                signal: new AbortController().signal,
+              }),
+            ),
+        } as unknown as WorkerCodeGraphDispatcher;
+        registerCodeGraphHandlers({
+          dispatcher,
+          resolveCaller: () => ({
+            principalId: 'golden-renderer',
+            clientInstanceId: 'golden-renderer',
+            authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+            interfaceKind: 'desktop',
+            grants: [WORKER_CODE_GRAPH_GRANTS.write],
+          }),
+        });
+        answer = await act(handlers);
+      });
+    } finally {
+      for (const name of mocked) jest.dontMock(name);
+    }
+    return { daemon: daemonScopes, main, answer };
+  }
+
+  const anyMessage: unknown = expect.any(String);
+
+  /** A request from a sender that is not one of this app's windows, as the remote-control bridge and Portal are. */
+  const BRIDGE_EVENT = { sender: {} };
+
+  async function buildWorktree(
+    daemon: 'serve' | 'unreachable',
+    workspaceId = 'golden',
+  ): Promise<Run> {
+    const { IPC_CHANNELS } = await import('@canopy/desktop-shared/types');
+    return run(daemon, (handlers) => {
+      const build = handlers.get(IPC_CHANNELS.codeGraphBuildWorktree);
+      if (build === undefined) throw new Error('no build handler');
+      return build(BRIDGE_EVENT, { workspaceId, worktreeId: 'task' });
+    });
+  }
+
+  // R2-1: the pending summary's repair is asked of the daemon, never main.
+  it('repairs a pending worktree summary on the daemon', async () => {
+    const { IPC_CHANNELS } = await import('@canopy/desktop-shared/types');
+    const read = await run(
+      'serve',
+      (handlers) => {
+        const summary = handlers.get(IPC_CHANNELS.codeGraphGetWorktreeSummary);
+        if (summary === undefined) throw new Error('no summary handler');
+        return summary(BRIDGE_EVENT, {
+          workspaceId: 'golden',
+          worktreeId: 'task',
+        });
+      },
+      'projection-missing',
+    );
+    expect(read.main).toEqual([]);
+    expect(read.daemon).toEqual([
+      {
+        kind: 'worktree',
+        workspaceId: 'golden',
+        worktreeId: 'task',
+        mode: 'incremental',
+        background: { trigger: 'summary-repair' },
+      },
+    ]);
+    expect(read.answer).toMatchObject({ snapshotState: 'summary-pending' });
+  });
+
+  // R2-2 (Q3): fail closed, with no in-process build.
+  it('answers unavailable when the daemon cannot be reached, and main builds nothing', async () => {
+    const built = await buildWorktree('unreachable');
+    expect(built.main).toEqual([]);
+    expect(built.daemon).toHaveLength(1);
+    expect(built.answer).toEqual({
+      ok: false,
+      code: 'unavailable',
+      message: anyMessage,
+    });
+  });
+
+  // R2-3 (Q4): the remote-control bridge and Portal build like own windows.
+  it('sends a remote-control bridge build to the daemon', async () => {
+    const built = await buildWorktree('serve');
+    expect(built.main).toEqual([]);
+    expect(built.daemon).toEqual([
+      {
+        kind: 'worktree',
+        workspaceId: 'golden',
+        worktreeId: 'task',
+        mode: 'verified',
+      },
+    ]);
+  });
+
+  // R2-4 (Q5 NO): placeholder workspaces keep Electron main's build until
+  // the agent host can resolve them in the daemon.
+  it('keeps a plan-explore placeholder workspace build in process', async () => {
+    const built = await buildWorktree('serve', PLACEHOLDER);
+    expect(built.daemon).toEqual([]);
+    expect(built.main).toEqual(['build']);
+  });
+
+  // R2-5 (Q6): eager seed on an archived restore installs the seed through
+  // the daemon, with the same answer.
+  it('eager-seeds a restored worktree through the daemon', async () => {
+    const seeded = await run('serve', async () => {
+      const { eagerSeedNewWorktreeCodeGraph } =
+        await import('../lib/code-graph-eager-seed');
+      return eagerSeedNewWorktreeCodeGraph({
+        workspaceId: 'golden',
+        worktreeId: 'task',
+        baseWorktreeId: 'base',
+      });
+    });
+    expect(seeded.main).toEqual([]);
+    expect(seeded.daemon).toEqual([
+      {
+        kind: 'worktree',
+        workspaceId: 'golden',
+        worktreeId: 'task',
+        mode: 'seed',
+        seedFrom: 'base',
+      },
+    ]);
+    expect(seeded.answer).toEqual({
+      status: 'seeded',
+      source: 'workspace-shadow',
+    });
+    const failed = await run('unreachable', async () => {
+      const { eagerSeedNewWorktreeCodeGraph } =
+        await import('../lib/code-graph-eager-seed');
+      return eagerSeedNewWorktreeCodeGraph({
+        workspaceId: 'golden',
+        worktreeId: 'task',
+      });
+    });
+    expect(failed.main).toEqual([]);
+    expect(failed.answer).toEqual({
+      status: 'failed',
+      message: anyMessage,
+    });
   });
 });

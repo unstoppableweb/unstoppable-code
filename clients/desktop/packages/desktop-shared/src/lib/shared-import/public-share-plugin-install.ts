@@ -1,4 +1,4 @@
-import type { SharedImportPort } from './port';
+import { SHARED_PLUGIN_PIN_UNAVAILABLE, type SharedImportPort } from './port';
 import {
   getShareablePluginRefKey,
   type ShareablePluginRef,
@@ -10,10 +10,21 @@ import type {
   PluginsCache,
 } from '@canopy/execution-engine/types/plugins';
 import type { InstalledSkillInfo } from '../../types/skills';
-import { computePluginShareableRef } from '@canopy/execution-engine/plugin-refs';
+import type { PinnedShareablePluginRef } from '@canopy/protocol';
+import {
+  equivalentShareablePluginRefKeys,
+  pluginShareableRefKeys,
+  sharedPluginMatches,
+} from '@canopy/execution-engine/plugin-refs';
 import { entryIdForSelection } from '../capability-entry-id';
-import { pluginNeedsInstall } from '@canopy/protocol/plugins';
-import { importSharedMarketplacePlugin } from './shared-plugin-marketplace-import';
+import {
+  codexRefMarketplaces,
+  pluginNeedsInstall,
+} from '@canopy/protocol/plugins';
+import {
+  importSharedMarketplacePlugin,
+  recordSharedHostedPlugin,
+} from './shared-plugin-marketplace-import';
 
 export type SharedPluginInstallTarget =
   | { entity: 'skill'; sourceId: string; skillName: string }
@@ -38,28 +49,6 @@ function pluginInstallTarget(
       marketplaces,
     ),
   };
-}
-
-function equivalentRefKeys(ref: ShareablePluginRef): Set<string> {
-  const keys = new Set([getShareablePluginRefKey(ref)]);
-  if (ref.type === 'plugin') {
-    keys.add(
-      getShareablePluginRefKey({
-        type: 'claude_plugin',
-        marketplace: ref.marketplace,
-        plugin_name: ref.plugin_name,
-      }),
-    );
-  } else if (ref.type === 'claude_plugin') {
-    keys.add(
-      getShareablePluginRefKey({
-        type: 'plugin',
-        marketplace: ref.marketplace,
-        plugin_name: ref.plugin_name,
-      }),
-    );
-  }
-  return keys;
 }
 
 function installedSkillRef(
@@ -100,16 +89,17 @@ function findPluginInCache(
   ref: Exclude<ShareablePluginRef, { type: 'skill' }>,
   cache: PluginsCache,
 ): CatalogPluginMatch | null {
-  const targetKeys = equivalentRefKeys(ref);
-  for (const marketplace of cache.marketplaces) {
-    for (const plugin of marketplace.plugins) {
-      const candidate = computePluginShareableRef(plugin, marketplace);
-      if (candidate && targetKeys.has(getShareablePluginRefKey(candidate))) {
-        return { marketplace, plugin };
-      }
-    }
-  }
-  return null;
+  // As listed, or by an installed plugin's own name, as an older link named
+  // it (CAN-10001).
+  const rows = cache.marketplaces.flatMap((marketplace) =>
+    marketplace.plugins.map((plugin) => ({ marketplace, plugin })),
+  );
+  const [found] = sharedPluginMatches(
+    equivalentShareablePluginRefKeys(ref),
+    rows,
+    ({ marketplace, plugin }) => pluginShareableRefKeys(plugin, marketplace),
+  );
+  return found ?? null;
 }
 
 function applicableBuiltInProviders(
@@ -173,15 +163,18 @@ function findCodexPlugin(
   ref: Extract<ShareablePluginRef, { type: 'codex_plugin' }>,
   marketplaces: MarketplaceInfo[],
 ): { marketplace: MarketplaceInfo; plugin: PluginInfo } | null {
-  const marketplace = marketplaces.find(
-    (entry) =>
-      entry.id.trim().toLowerCase() === ref.marketplace.id.trim().toLowerCase(),
-  );
-  const plugin = marketplace?.plugins.find(
-    (entry) =>
-      entry.name.trim().toLowerCase() === ref.plugin_name.trim().toLowerCase(),
-  );
-  return marketplace && plugin ? { marketplace, plugin } : null;
+  for (const marketplace of codexRefMarketplaces(
+    ref.marketplace.id,
+    marketplaces,
+  )) {
+    const plugin = marketplace.plugins.find(
+      (entry) =>
+        entry.name.trim().toLowerCase() ===
+        ref.plugin_name.trim().toLowerCase(),
+    );
+    if (plugin) return { marketplace, plugin };
+  }
+  return null;
 }
 
 /** Whether installing a shared ref ran an install or found it in place. */
@@ -205,13 +198,37 @@ export async function installSharedPluginRef(
  */
 export async function installSharedPluginRefWithOutcome(
   port: SharedImportPort,
-  ref: ShareablePluginRef,
+  ref: PinnedShareablePluginRef,
 ): Promise<{
   target: SharedPluginInstallTarget;
   outcome: SharedPluginInstallOutcome;
 }> {
-  const existing = await findInstalledSharedPluginTarget(port, ref);
-  if (existing) return { target: existing, outcome: 'already-available' };
+  if (ref.type === 'skill') {
+    const existing = await findInstalledSkill(port, ref);
+    if (existing) return { target: existing, outcome: 'already-available' };
+  } else {
+    const cache = await loadPluginCache(port, true);
+    const found = cache ? findPluginInCache(ref, cache) : null;
+    const existing = cache ? findInstalledPluginInCache(ref, cache) : null;
+    // CAN-10044: a pinned plugin fetched from its own source goes on to
+    // main, which keeps the person's own copy and otherwise downloads the pin.
+    const pinned =
+      ref.type !== 'codex_plugin' &&
+      ref.revision !== undefined &&
+      found?.plugin.externalSource !== undefined;
+    if (found && existing && !pinned) {
+      // A plugin its marketplace hosts is recorded even when it is in place
+      // (CAN-10027).
+      if (ref.type !== 'codex_plugin')
+        await recordSharedHostedPlugin(
+          port,
+          ref,
+          found.marketplace.id,
+          found.plugin,
+        );
+      return { target: existing, outcome: 'already-available' };
+    }
+  }
 
   if (ref.type === 'skill') {
     if (ref.source.type !== 'github') {
@@ -248,7 +265,8 @@ export async function installSharedPluginRefWithOutcome(
       if (!sourceUrl) {
         throw new Error('This Codex plugin cannot be installed automatically.');
       }
-      const installed = await port.plugins.installPlugin(
+      const installed = await port.plugins.installSharedPlugin(
+        ref,
         found.marketplace.id,
         found.plugin.name,
         sourceUrl,
@@ -277,6 +295,9 @@ export async function installSharedPluginRefWithOutcome(
   }
 
   if (ref.marketplace.type === 'builtin') {
+    // A built-in plugin has no commit to pin: invalid, never dropped.
+    if (ref.revision !== undefined)
+      throw new Error(SHARED_PLUGIN_PIN_UNAVAILABLE);
     const cache = await loadPluginCache(port);
     const found = cache ? findPluginInCache(ref, cache) : null;
     if (!cache || !found) {
@@ -325,10 +346,12 @@ export async function installSharedPluginRefWithOutcome(
     };
   }
 
+  // CAN-10044: a commit the share pins goes to the install with it.
   const imported = await importSharedMarketplacePlugin(
     port,
     ref.marketplace,
     ref.plugin_name,
+    ref.revision === undefined ? {} : { revision: ref.revision },
   );
   const cache =
     (await loadPluginCache(port, true)) ?? (await loadPluginCache(port, false));

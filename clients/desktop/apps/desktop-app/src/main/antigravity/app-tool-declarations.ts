@@ -1,6 +1,6 @@
 import type { JsonValue } from '@canopy/execution-engine/node/codex-runtime/generated/serde_json/JsonValue';
 import type { CanopyRouteTool } from '../mcp/canopy-route-tools';
-import { antigravityAdvertisedSchema } from './mcp-schema';
+import { antigravityAdvertisedSchema } from '@canopy/core-runtime/node/agent/providers/antigravity';
 
 // agy 1.5.1 drops larger declarations when several MCP servers share a
 // session. These summaries accompany the canonical parameter names and types.

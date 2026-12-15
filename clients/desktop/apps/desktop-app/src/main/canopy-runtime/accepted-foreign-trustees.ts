@@ -3,7 +3,7 @@ import { createDesktopInstrumentationOperationKey } from '@canopy/desktop-instru
 import {
   startDesktopOperation,
   succeedDesktopOperation,
-} from '@canopy/desktop-instrumentation/electron/main';
+} from '@canopy/desktop-instrumentation/node';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 
 /** Which of the folders that opt into `foreignTrustees: 'accept'` was admitted. */

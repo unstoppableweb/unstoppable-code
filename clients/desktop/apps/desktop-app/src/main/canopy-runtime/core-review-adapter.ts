@@ -1,17 +1,16 @@
-import { posix } from 'node:path';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
-  CanopyOperationError,
   type CanopyDispatcherHandlerMap,
   type CanopyDispatcherInstructionHandlerMap,
 } from '@canopy/core-runtime';
-import { KeyedOutcomes } from '@canopy/core-runtime/node/operations';
-import { reviewFingerprintRefusal } from '@canopy/core-runtime/node/review';
+import { KeyedOutcomes } from '@canopy/core-runtime/node/operations/keyed-outcomes';
+import {
+  reviewFingerprintRefusal,
+  reviewGetResult,
+  reviewRecord,
+} from '@canopy/core-runtime/node/review';
 import {
   REVIEW_ERROR_CODES,
-  ReviewAnnotationSchema,
-  ReviewAnnotationsArtifactSchema,
-  ReviewCommentThreadSchema,
-  ReviewDiagramArtifactSchema,
   type CodeReviewRecord,
   type ReviewScope,
 } from '@canopy/protocol/canopy-core';
@@ -139,78 +138,6 @@ function storedThreads(threads: readonly unknown[]): ReviewCommentThread[] {
   });
 }
 
-type AnnotationsRecord = NonNullable<CodeReviewRecord['annotations']>;
-type DiagramsRecord = CodeReviewRecord['diagrams'];
-type DiagramRecord = NonNullable<DiagramsRecord['logicDiff']>;
-
-/**
- * The annotations as `core.review` answers them. A path is normalised before
- * the repository-relative check, so `./src/a.ts` names `src/a.ts`; one whose
- * path still isn't repository-relative is left out on its own and counted in
- * `skippedAnnotations`.
- */
-function annotationsRecord(
-  artifact: NonNullable<CodeReviewFile['annotations']>,
-): AnnotationsRecord | undefined {
-  const stored = artifact.data?.annotations ?? [];
-  const annotations = stored.flatMap((annotation) => {
-    const parsed = ReviewAnnotationSchema.safeParse({
-      ...annotation,
-      filePath: posix.normalize(annotation.filePath),
-    });
-    return parsed.success ? [parsed.data] : [];
-  });
-  const skipped = stored.length - annotations.length;
-  const parsed = ReviewAnnotationsArtifactSchema.safeParse({
-    derivedFromFingerprint: artifact.derivedFromFingerprint,
-    status: artifact.status,
-    data: artifact.data === null ? null : { ...artifact.data, annotations },
-    ...(artifact.generatedAt === undefined
-      ? {}
-      : { generatedAt: artifact.generatedAt }),
-    ...(artifact.error === undefined ? {} : { error: artifact.error }),
-    ...(skipped > 0 ? { skippedAnnotations: skipped } : {}),
-  });
-  return parsed.success ? parsed.data : undefined;
-}
-
-function diagramRecord(artifact: unknown): DiagramRecord | undefined {
-  const parsed = ReviewDiagramArtifactSchema.safeParse(artifact);
-  return parsed.success ? parsed.data : undefined;
-}
-
-/**
- * The stored review as `core.review` answers it, and how many stored threads
- * that leaves out: one persistence reads whose anchor path isn't
- * repository-relative. Persistence keeps such a thread on disk.
- */
-function reviewRecord(file: CodeReviewFile): {
-  review: CodeReviewRecord;
-  skippedCommentThreads: number;
-} {
-  const commentThreads = file.commentThreads.flatMap((thread) => {
-    const parsed = ReviewCommentThreadSchema.safeParse(thread);
-    return parsed.success ? [parsed.data] : [];
-  });
-  const diagrams: DiagramsRecord = {};
-  const logicDiff = diagramRecord(file.diagrams.logicDiff);
-  if (logicDiff) diagrams.logicDiff = logicDiff;
-  const dataModelDiff = diagramRecord(file.diagrams.dataModelDiff);
-  if (dataModelDiff) diagrams.dataModelDiff = dataModelDiff;
-  const annotations = file.annotations && annotationsRecord(file.annotations);
-  return {
-    review: {
-      version: 1,
-      armed: file.armed,
-      ...(file.armedAt === undefined ? {} : { armedAt: file.armedAt }),
-      commentThreads,
-      ...(annotations ? { annotations } : {}),
-      diagrams,
-    },
-    skippedCommentThreads: file.commentThreads.length - commentThreads.length,
-  };
-}
-
 export interface CoreReviewAdapterOptions {
   operations?: DesktopReviewOperations;
   publish?: (change: DispatchedReviewChange) => Promise<void>;
@@ -283,17 +210,7 @@ export function createCoreReviewAdapter({
             throw reviewFingerprintRefusal(error);
           }),
         ]);
-        const { review, skippedCommentThreads } = reviewRecord(stored.review);
-        const skipped =
-          (stored.skippedCommentThreads ?? 0) + skippedCommentThreads;
-        return {
-          review,
-          fingerprint,
-          ...(skipped > 0 ? { skippedCommentThreads: skipped } : {}),
-          ...(stored.mutationFailure
-            ? { stateFailure: stored.mutationFailure.reason }
-            : {}),
-        };
+        return reviewGetResult(stored, fingerprint);
       },
     },
     instructions: {

@@ -24,6 +24,19 @@ export function isUserTurnBoundary(message: {
   );
 }
 
+/**
+ * The system row that says why this prompt was never sent. The window that
+ * sent it and the saved chat use one id, so they show one row (CAN-9973).
+ */
+export function unsentPromptErrorId(userMessageId: string): string {
+  return `${userMessageId}-send-error`;
+}
+
+/** The closed timer of a turn no provider accepted, shared the same way. */
+export function unacceptedTurnTimerId(userMessageId: string): string {
+  return `${userMessageId}-turn-timer`;
+}
+
 /** A child-directed user message never starts a new root chat turn. */
 export function isRootUserTurnBoundary(
   message: Parameters<typeof isUserTurnBoundary>[0] & {

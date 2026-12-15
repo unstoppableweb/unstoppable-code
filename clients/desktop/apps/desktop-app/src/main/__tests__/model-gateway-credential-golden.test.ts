@@ -16,6 +16,13 @@ import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { z } from 'zod';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import {
+  AgentHostHooksNotConfiguredError,
+  agentHostHooks,
+  configureAgentHostHooks,
+  resetAgentHostHooksForTests,
+  type AgentHostHooks,
+} from '@canopy/core-runtime/node/agent/host-hooks';
+import {
   CANOPY_INSTRUCTION_DEFINITIONS,
   CanopyErrorPayloadSchema,
 } from '@canopy/protocol/canopy-core';
@@ -24,7 +31,7 @@ import {
   ModelGatewayCredentialSaveResultSchema,
 } from '@canopy/protocol/canopy-core/core';
 import { SettingsOperationError } from '@canopy/protocol/settings';
-import type * as Instrumentation from '@canopy/desktop-instrumentation/electron/main';
+import type * as Instrumentation from '@canopy/desktop-instrumentation/node';
 import type { saveModelGatewayCredentialInOrder } from '../ipc/settings';
 import type { ModelGatewayCredentialSaveRun } from '../lib/model-gateway-credential-save-outcome';
 import { getModelGatewayCredentialStorePath } from '../lib/paths';
@@ -44,6 +51,9 @@ import {
   SELF_HOSTED_BOB_URL,
   ORGANIZATION_ID,
   REFUSED_ORGANIZATION_ID,
+  BOB_GATEWAY_ID,
+  LITELLM_GATEWAY_ID,
+  LITELLM_2_GATEWAY_ID,
   installModelGatewayHarness,
   type GatewayTarget,
   type ModelGatewayHarness,
@@ -52,6 +62,7 @@ import {
 import { secretPaths } from './helpers/secret-evidence';
 import * as gatewayCredentialStore from '../lib/model-gateway-credential-store';
 import * as localModelGatewayStore from '../lib/local-model-gateway-store';
+import { createSettingsWriteFollowUps } from '../services/account-organization-settings-orchestration';
 
 jest.setTimeout(30_000);
 
@@ -64,9 +75,9 @@ jest.mock('../lib/github-pat-env', () => ({
   initializeGitHubPatEnvRuntime: jest.fn(),
 }));
 const mockReports: unknown[] = [];
-jest.mock('@canopy/desktop-instrumentation/electron/main', () => ({
+jest.mock('@canopy/desktop-instrumentation/node', () => ({
   ...jest.requireActual<typeof Instrumentation>(
-    '@canopy/desktop-instrumentation/electron/main',
+    '@canopy/desktop-instrumentation/node',
   ),
   reportMainAppError: (...args: unknown[]): void => {
     mockReports.push(args);
@@ -235,7 +246,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await runtime.close();
-  harness.restore();
+  await harness.restore();
 });
 
 beforeEach(() => {
@@ -2427,5 +2438,508 @@ describe('gateway key save secret redaction', () => {
           .sort(),
       ).toEqual(['authorization', 'x-api-key']);
     }
+  });
+});
+
+// CAN-9909: a turn's gateway 401 marks the saved key rejected and refreshes
+// every key banner through the agent host. The bookkeeping and the push are
+// best-effort, so neither replaces the provider's HTTP error; the host is read
+// only when there is a change to push, and a missing host still throws.
+describe('gateway keys under one owner with several gateways (CAN-10012)', () => {
+  const BOB_KEY = 'gw_bob_key_0123456789';
+  const LITELLM_KEY = 'gw_litellm_key_0123456789';
+  const LITELLM_2_KEY = 'gw_litellm2_key_0123456789';
+
+  async function saveFor(
+    organizationId: string,
+    gatewayId: string,
+    baseUrl: string,
+    apiKey: string,
+    kind: 'ibm-bob' | 'litellm',
+  ): Promise<unknown> {
+    return ipcSave({ organizationId, baseUrl, apiKey, kind, gatewayId });
+  }
+
+  async function keys(organizationId: string): Promise<unknown> {
+    const load = async (gatewayId?: string): Promise<unknown> => {
+      const record = await gatewayCredentialStore.loadModelGatewayCredential(
+        organizationId,
+        undefined,
+        gatewayId,
+      );
+      return record
+        ? { key: record.apiKey, rejected: record.lastError !== undefined }
+        : null;
+    };
+    return {
+      default: await load(),
+      bob: await load(BOB_GATEWAY_ID),
+      litellm: await load(LITELLM_GATEWAY_ID),
+      litellm2: await load(LITELLM_2_GATEWAY_ID),
+    };
+  }
+
+  type Slot = [unknown, string | undefined];
+  const sortedSlots = (entries: Slot[]): Slot[] =>
+    entries.sort((left, right) =>
+      JSON.stringify(left).localeCompare(JSON.stringify(right)),
+    );
+
+  /** Each record's slot key and the gateway it names, as the file holds them. */
+  async function slots(): Promise<Slot[]> {
+    const file = z
+      .object({
+        version: z.literal(2),
+        records: z.record(
+          z.string(),
+          z.object({ gatewayId: z.string().optional() }),
+        ),
+      })
+      .parse(
+        JSON.parse(
+          await readFile(getModelGatewayCredentialStorePath(), 'utf8'),
+        ),
+      );
+    return sortedSlots(
+      Object.entries(file.records).map(
+        ([slot, record]): Slot => [
+          z.array(z.string()).parse(JSON.parse(slot)),
+          record.gatewayId,
+        ],
+      ),
+    );
+  }
+
+  it('keeps IBM Bob and two LiteLLMs at one URL apart: their keys, rejections, default changes and removals', async () => {
+    // A fresh key file: keys earlier cases saved say nothing here.
+    await rm(getModelGatewayCredentialStorePath(), { force: true });
+    gatewayCredentialStore.resetModelGatewayCredentialStoreForTests();
+    const organizationId = await harness.useGatewayList([
+      BOB_GATEWAY_ID,
+      LITELLM_GATEWAY_ID,
+      LITELLM_2_GATEWAY_ID,
+    ]);
+    harness.answer('models');
+    harness.answerIbmBob('models');
+    expect(
+      await saveFor(
+        organizationId,
+        BOB_GATEWAY_ID,
+        SELF_HOSTED_BOB_URL,
+        BOB_KEY,
+        'ibm-bob',
+      ),
+    ).toEqual(SAVED);
+    expect(
+      await saveFor(
+        organizationId,
+        LITELLM_GATEWAY_ID,
+        GATEWAY_URL,
+        LITELLM_KEY,
+        'litellm',
+      ),
+    ).toEqual(SAVED);
+    expect(
+      await saveFor(
+        organizationId,
+        LITELLM_2_GATEWAY_ID,
+        GATEWAY_URL,
+        LITELLM_2_KEY,
+        'litellm',
+      ),
+    ).toEqual(SAVED);
+    const fresh = (key: string): unknown => ({ key, rejected: false });
+    expect(await keys(organizationId)).toEqual({
+      default: fresh(BOB_KEY),
+      bob: fresh(BOB_KEY),
+      litellm: fresh(LITELLM_KEY),
+      litellm2: fresh(LITELLM_2_KEY),
+    });
+    // The file keeps version 2: the default in the legacy slot, naming its
+    // gateway, and every other gateway in its own slot.
+    expect(await slots()).toEqual(
+      sortedSlots([
+        [[HARNESS_ACCOUNT_ID, organizationId], BOB_GATEWAY_ID],
+        [
+          [HARNESS_ACCOUNT_ID, organizationId, 'gateway', LITELLM_GATEWAY_ID],
+          LITELLM_GATEWAY_ID,
+        ],
+        [
+          [HARNESS_ACCOUNT_ID, organizationId, 'gateway', LITELLM_2_GATEWAY_ID],
+          LITELLM_2_GATEWAY_ID,
+        ],
+      ]),
+    );
+    // A gateway's key is checked against its own policy, never another's:
+    // Bob's URL is no URL of the second LiteLLM.
+    expect(
+      await saveFor(
+        organizationId,
+        LITELLM_2_GATEWAY_ID,
+        SELF_HOSTED_BOB_URL,
+        'gw_wrong_gateway_0123',
+        'ibm-bob',
+      ),
+    ).toEqual({ rejected: 'Error: AI gateway authorization is unavailable' });
+    // A 401 from the second LiteLLM marks only its key.
+    expect(
+      await gatewayCredentialStore.markModelGatewayCredentialRejected(
+        organizationId,
+        'Gateway returned HTTP 401.',
+        undefined,
+        undefined,
+        LITELLM_2_GATEWAY_ID,
+      ),
+    ).toBe(true);
+    expect(await keys(organizationId)).toEqual({
+      default: fresh(BOB_KEY),
+      bob: fresh(BOB_KEY),
+      litellm: fresh(LITELLM_KEY),
+      litellm2: { key: LITELLM_2_KEY, rejected: true },
+    });
+    // LiteLLM becomes the default: no key moves to another gateway, and
+    // saving the new default's key keeps Bob's.
+    await harness.useGatewayList([
+      LITELLM_GATEWAY_ID,
+      BOB_GATEWAY_ID,
+      LITELLM_2_GATEWAY_ID,
+    ]);
+    expect(await keys(organizationId)).toEqual({
+      default: fresh(LITELLM_KEY),
+      bob: fresh(BOB_KEY),
+      litellm: fresh(LITELLM_KEY),
+      litellm2: { key: LITELLM_2_KEY, rejected: true },
+    });
+    const replaced = 'gw_litellm_key_replaced_01';
+    expect(
+      await saveFor(
+        organizationId,
+        LITELLM_GATEWAY_ID,
+        GATEWAY_URL,
+        replaced,
+        'litellm',
+      ),
+    ).toEqual(SAVED);
+    expect(await keys(organizationId)).toEqual({
+      default: fresh(replaced),
+      bob: fresh(BOB_KEY),
+      litellm: fresh(replaced),
+      litellm2: { key: LITELLM_2_KEY, rejected: true },
+    });
+    // Removing the second LiteLLM through the settings service deletes its
+    // key alone: the remove's follow-up clears it on this computer before
+    // the account refresh.
+    const followUp = createSettingsWriteFollowUps({
+      refreshWithRetry: () => Promise.resolve(),
+    })(
+      'organization.settings.ai-gateways.remove',
+      {
+        organizationId,
+        gatewayId: LITELLM_2_GATEWAY_ID,
+        expectedRevision: 'r1',
+      },
+      HARNESS_ACCOUNT_ID,
+    );
+    expect(followUp).not.toBeNull();
+    await followUp?.();
+    expect(await keys(organizationId)).toEqual({
+      default: fresh(replaced),
+      bob: fresh(BOB_KEY),
+      litellm: fresh(replaced),
+      litellm2: null,
+    });
+  });
+  // CAN-10041: another device made a gateway the default. Claiming against
+  // the current account files the keys the way older builds read them: the
+  // new default's key in the legacy slot, the old default's in its own slot.
+  it("moves a new default's key into the legacy slot after moving the old default's key to its own slot", async () => {
+    await rm(getModelGatewayCredentialStorePath(), { force: true });
+    gatewayCredentialStore.resetModelGatewayCredentialStoreForTests();
+    const organizationId = await harness.useGatewayList([
+      LITELLM_GATEWAY_ID,
+      BOB_GATEWAY_ID,
+    ]);
+    harness.answer('models');
+    harness.answerIbmBob('models');
+    expect(
+      await saveFor(
+        organizationId,
+        LITELLM_GATEWAY_ID,
+        GATEWAY_URL,
+        LITELLM_KEY,
+        'litellm',
+      ),
+    ).toEqual(SAVED);
+    expect(
+      await saveFor(
+        organizationId,
+        BOB_GATEWAY_ID,
+        SELF_HOSTED_BOB_URL,
+        BOB_KEY,
+        'ibm-bob',
+      ),
+    ).toEqual(SAVED);
+    expect(await slots()).toEqual(
+      sortedSlots([
+        [[HARNESS_ACCOUNT_ID, organizationId], LITELLM_GATEWAY_ID],
+        [
+          [HARNESS_ACCOUNT_ID, organizationId, 'gateway', BOB_GATEWAY_ID],
+          BOB_GATEWAY_ID,
+        ],
+      ]),
+    );
+
+    await harness.useGatewayList([BOB_GATEWAY_ID, LITELLM_GATEWAY_ID]);
+    const { loadCanopyCloudAccount } =
+      await import('../lib/canopy-cloud-account-store');
+    await gatewayCredentialStore.claimLegacyModelGatewayCredentials(
+      await loadCanopyCloudAccount(),
+    );
+    expect(await slots()).toEqual(
+      sortedSlots([
+        [[HARNESS_ACCOUNT_ID, organizationId], BOB_GATEWAY_ID],
+        [
+          [HARNESS_ACCOUNT_ID, organizationId, 'gateway', LITELLM_GATEWAY_ID],
+          LITELLM_GATEWAY_ID,
+        ],
+      ]),
+    );
+    // Each key still loads for its own gateway, and only for it.
+    const fresh = (key: string): unknown => ({ key, rejected: false });
+    expect(await keys(organizationId)).toEqual({
+      default: fresh(BOB_KEY),
+      bob: fresh(BOB_KEY),
+      litellm: fresh(LITELLM_KEY),
+      litellm2: null,
+    });
+  });
+});
+
+describe("routing one owner's several gateways (CAN-10012)", () => {
+  it("sends each gateway's model to its own gateway with its own key and protocol, default first", async () => {
+    await rm(getModelGatewayCredentialStorePath(), { force: true });
+    gatewayCredentialStore.resetModelGatewayCredentialStoreForTests();
+    const organizationId = await harness.useGatewayList([
+      LITELLM_GATEWAY_ID,
+      BOB_GATEWAY_ID,
+      LITELLM_2_GATEWAY_ID,
+    ]);
+    harness.answer('models');
+    harness.answerIbmBob('models');
+    for (const [gatewayId, baseUrl, apiKey, kind] of [
+      [BOB_GATEWAY_ID, SELF_HOSTED_BOB_URL, 'gw_route_bob_0123', 'ibm-bob'],
+      [LITELLM_GATEWAY_ID, GATEWAY_URL, 'gw_route_litellm_0123', 'litellm'],
+      [LITELLM_2_GATEWAY_ID, GATEWAY_URL, 'gw_route_litellm2_0123', 'litellm'],
+    ] as const)
+      expect(
+        await ipcSave({ organizationId, baseUrl, apiKey, kind, gatewayId }),
+      ).toEqual(SAVED);
+    const { setCurrentModelGatewayAccount, getCurrentModelGatewayIndex } =
+      await import('../lib/model-gateway-state');
+    const { loadCanopyCloudAccount } =
+      await import('../lib/canopy-cloud-account-store');
+    const { resolveGatewayModelEntry, orgGatewayModelId } =
+      await import('@canopy/execution-engine/lib/gateway-model-availability');
+    const { resolveOrgGatewayCredential, orgGatewayInferenceAdapterOption } =
+      await import('../agents/ai-credits-routing');
+    const { listOrgGatewayModelsForOrganization } =
+      await import('@canopy/desktop-shared/lib/org-model-gateway');
+    const { AI_GATEWAY_MODELS } = await import('@canopy/desktop-shared/types');
+    setCurrentModelGatewayAccount(await loadCanopyCloudAccount());
+    const owner = { kind: 'organization', organizationId } as const;
+    const route = async (modelId: string): Promise<unknown> => {
+      const entry = resolveGatewayModelEntry(
+        orgGatewayModelId(modelId, organizationId),
+      );
+      if (!entry) return null;
+      const credential = await resolveOrgGatewayCredential(entry, owner);
+      return {
+        gatewayId: entry.aiGatewayId ?? null,
+        default: entry.defaultAiGateway !== false,
+        baseUrl: credential.baseUrl,
+        key: credential.apiKey,
+        adapter:
+          orgGatewayInferenceAdapterOption(entry).inferenceAdapter?.kind ??
+          null,
+      };
+    };
+    expect({
+      bob: await route('org-bob-fast'),
+      litellm: await route('org-litellm-opus'),
+      litellm2: await route('org-litellm2-opus'),
+    }).toEqual({
+      // Bob through its Chat Completions adapter, with Bob's key alone.
+      bob: {
+        gatewayId: BOB_GATEWAY_ID,
+        default: false,
+        baseUrl: SELF_HOSTED_BOB_URL,
+        key: 'gw_route_bob_0123',
+        adapter: 'ibm-bob',
+      },
+      // LiteLLM passthrough; two at one URL keep their own keys.
+      litellm: {
+        gatewayId: LITELLM_GATEWAY_ID,
+        default: true,
+        baseUrl: GATEWAY_URL,
+        key: 'gw_route_litellm_0123',
+        adapter: null,
+      },
+      litellm2: {
+        gatewayId: LITELLM_2_GATEWAY_ID,
+        default: false,
+        baseUrl: GATEWAY_URL,
+        key: 'gw_route_litellm2_0123',
+        adapter: null,
+      },
+    });
+    // Default and helper order: the default gateway first, then the others
+    // in list order (decision 9).
+    expect(
+      listOrgGatewayModelsForOrganization(AI_GATEWAY_MODELS, organizationId),
+    ).toEqual([
+      orgGatewayModelId('org-litellm-opus', organizationId),
+      orgGatewayModelId('org-bob-fast', organizationId),
+      orgGatewayModelId('org-litellm2-opus', organizationId),
+    ]);
+    expect(
+      getCurrentModelGatewayIndex()
+        .byOrganization.get(organizationId)
+        ?.gateways.map((gateway) => gateway.gatewayId),
+    ).toEqual([LITELLM_GATEWAY_ID, BOB_GATEWAY_ID, LITELLM_2_GATEWAY_ID]);
+    setCurrentModelGatewayAccount(null);
+  });
+});
+
+describe('gateway key rejection from a turn', () => {
+  const REJECTED = {
+    validated: false,
+    lastError: 'Gateway returned HTTP 401.',
+  };
+
+  // The desktop runtime installed Electron's hooks; each case starts with no
+  // host, and they come back afterwards.
+  let composed: AgentHostHooks | undefined;
+  beforeEach(() => {
+    try {
+      composed = agentHostHooks();
+    } catch {
+      composed = undefined;
+    }
+    resetAgentHostHooksForTests();
+  });
+  afterEach(() => {
+    resetAgentHostHooksForTests();
+    if (composed) configureAgentHostHooks(composed);
+  });
+
+  function hostHooks(
+    publish: (organizationId: string) => void,
+  ): AgentHostHooks {
+    return {
+      wakeLock: { acquire: () => undefined, release: () => undefined },
+      publishClaudeModSurfacePush: () => undefined,
+      publishModelGatewayCredentialChanged: publish,
+    };
+  }
+
+  async function savedKey(): Promise<{
+    organizationId: string;
+    version: string;
+  }> {
+    const organizationId = await harness.useTarget('organization');
+    harness.answer('models');
+    expect(
+      await ipcSave({ organizationId, baseUrl: GATEWAY_URL, apiKey: SECRET }),
+    ).toEqual(SAVED);
+    const saved =
+      await gatewayCredentialStore.loadModelGatewayCredential(organizationId);
+    if (!saved) throw new Error('The saved gateway key did not load');
+    return { organizationId, version: saved.updatedAt };
+  }
+
+  async function keyState(organizationId: string): Promise<unknown> {
+    const record =
+      await gatewayCredentialStore.loadModelGatewayCredential(organizationId);
+    return record
+      ? {
+          validated: record.validated ?? null,
+          lastError: record.lastError ?? null,
+        }
+      : null;
+  }
+
+  it('marks a 401 once and pushes the change; a 403 or an older key changes and pushes nothing', async () => {
+    const { markOrgGatewayCredentialRejected } =
+      await import('../agents/ai-credits-routing');
+    const { organizationId, version } = await savedKey();
+    const accepted = await keyState(organizationId);
+    const published: string[] = [];
+    // No host yet: with nothing to push, the host is never read.
+    const forbidden = await markOrgGatewayCredentialRejected(
+      organizationId,
+      403,
+      version,
+    );
+    const stale = await markOrgGatewayCredentialRejected(
+      organizationId,
+      401,
+      '2000-01-01T00:00:00.000Z',
+    );
+    const unchanged = await keyState(organizationId);
+    configureAgentHostHooks(hostHooks((id) => published.push(id)));
+    const rejected = await markOrgGatewayCredentialRejected(
+      organizationId,
+      401,
+      version,
+      HARNESS_ACCOUNT_ID,
+    );
+    expect({
+      accepted,
+      forbidden,
+      stale,
+      unchanged,
+      rejected,
+      after: await keyState(organizationId),
+      published,
+    }).toEqual({
+      accepted: { validated: true, lastError: null },
+      forbidden: undefined,
+      stale: undefined,
+      unchanged: { validated: true, lastError: null },
+      rejected: undefined,
+      after: REJECTED,
+      published: [organizationId],
+    });
+  });
+
+  it('keeps the HTTP error when the push fails, and throws when no host was composed', async () => {
+    const { markOrgGatewayCredentialRejected } =
+      await import('../agents/ai-credits-routing');
+    const pushFails = await savedKey();
+    configureAgentHostHooks(
+      hostHooks(() => {
+        throw new Error('window destroyed');
+      }),
+    );
+    await expect(
+      markOrgGatewayCredentialRejected(
+        pushFails.organizationId,
+        401,
+        pushFails.version,
+      ),
+    ).resolves.toBeUndefined();
+    expect(await keyState(pushFails.organizationId)).toEqual(REJECTED);
+
+    resetAgentHostHooksForTests();
+    const noHost = await savedKey();
+    await expect(
+      markOrgGatewayCredentialRejected(
+        noHost.organizationId,
+        401,
+        noHost.version,
+      ),
+    ).rejects.toBeInstanceOf(AgentHostHooksNotConfiguredError);
+    // The bookkeeping ran before the composition error surfaced.
+    expect(await keyState(noHost.organizationId)).toEqual(REJECTED);
   });
 });

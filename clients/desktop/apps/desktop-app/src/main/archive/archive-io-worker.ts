@@ -1,6 +1,9 @@
 import { destructiveFailureCode } from '../lib/destructive-failure-context';
 import { archiveErrorFrames } from '../lib/archive-error-frames';
-import type { ParentPort } from 'electron';
+import {
+  connectExecutionHostChannel,
+  type ExecutionHostChannel,
+} from '@canopy/core-platform/execution-host/channel';
 import type { FileHandle } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { sep } from 'node:path';
@@ -129,7 +132,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export function startArchiveIoWorker(
-  parentPort: ParentPort,
+  parentPort: ExecutionHostChannel,
   exitProcess: (code: number) => void = (code) => process.exit(code),
 ): void {
   // Electron patches `fs` in utility processes too, treating `*.asar` files as
@@ -409,5 +412,7 @@ export function startArchiveIoWorker(
   });
 }
 
-const workerParentPort: ParentPort | undefined = process.parentPort;
-if (workerParentPort) startArchiveIoWorker(workerParentPort);
+const workerChannel = connectExecutionHostChannel();
+if (workerChannel) {
+  startArchiveIoWorker(workerChannel, (code) => workerChannel.exit(code));
+}

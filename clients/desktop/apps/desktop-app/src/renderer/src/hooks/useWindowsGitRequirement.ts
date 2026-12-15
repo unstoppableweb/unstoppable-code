@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import { resolveIpcOperationFailure } from '@/lib/ipc-operation-failure';
+import { useLocalBackgroundServiceNotice } from '@/components/background-service/useLocalBackgroundServiceNotice';
 import type {
   GitExecutableInstallProgress,
   GitExecutableStatus,
@@ -12,6 +15,8 @@ import type {
  * - `checking` — the initial `getGitExecutableStatus()` probe is in flight. The
  *   shell stays blocked while this resolves so a supported build can never reach
  *   onboarding/the main shell before Git is confirmed.
+ * - `service-unavailable` — the daemon could not answer. Only recovery can
+ *   establish whether this computer needs Git.
  * - `required` — Git is required for this build but not yet usable.
  * - `installing` — a Windows installer is running or macOS is waiting for Git.
  * - `detected` — Git became usable after a forced recheck; the gate shows the
@@ -22,6 +27,10 @@ import type {
 export type WindowsGitGateState =
   | { kind: 'not-required' }
   | { kind: 'checking' }
+  | {
+      kind: 'service-unavailable';
+      service?: ReturnType<typeof useLocalBackgroundServiceNotice>;
+    }
   | { kind: 'required'; status: GitExecutableStatus }
   | {
       kind: 'installing';
@@ -56,7 +65,11 @@ interface WindowsGitRequirementOptions {
 }
 
 /** Which top-level startup surface App.tsx should render. */
-export type StartupGateView = 'loading' | 'git-gate' | 'app';
+export type StartupGateView =
+  | 'loading'
+  | 'git-gate'
+  | 'service-unavailable'
+  | 'app';
 
 const INITIAL_INSTALL_PROGRESS: GitExecutableInstallProgress = {
   phase: 'starting',
@@ -68,6 +81,12 @@ function requiresGit(): boolean {
     window.platform === 'win32' ||
     window.platform === 'darwin' ||
     window.platform === 'linux'
+  );
+}
+
+function isServiceOutage(error: unknown): boolean {
+  return (
+    resolveIpcOperationFailure(error)?.code === 'worker.git.daemonUnavailable'
   );
 }
 
@@ -122,6 +141,7 @@ export function resolveStartupGateView(
   if (gate.kind === 'not-required') {
     return 'app';
   }
+  if (gate.kind === 'service-unavailable') return gate.kind;
   return 'git-gate';
 }
 
@@ -137,6 +157,32 @@ export function useWindowsGitRequirement(
   const [state, setState] = useState<WindowsGitGateState>(() =>
     enabled && requiresGit() ? { kind: 'checking' } : { kind: 'not-required' },
   );
+  const waitingForService = enabled && state.kind === 'service-unavailable';
+  const service = useLocalBackgroundServiceNotice(waitingForService);
+  const [probe, setProbe] = useState(0);
+  const recovery = useRef({ sequence: -1, retries: 0 });
+  // A healthy push can precede adoption of the replacement lease. Activation
+  // has no second push, so allow a bounded recheck on the same sequence.
+  useEffect(() => {
+    // Each refusal creates a fresh state even when React batches checking
+    // with the refusal and the service notice stays identical.
+    if (state.kind !== 'service-unavailable') return;
+    const status = service?.status;
+    if (status?.state !== 'ok' || status.retry === 'running') return;
+    if (status.sequence > recovery.current.sequence) {
+      recovery.current = { sequence: status.sequence, retries: 0 };
+      setProbe((previous) => previous + 1);
+      return;
+    }
+    const delay = [250, 1000, 3000][recovery.current.retries];
+    if (delay === undefined) return;
+    const timer = setTimeout(() => {
+      recovery.current.retries++;
+      setProbe((previous) => previous + 1);
+    }, delay);
+    return (): void => clearTimeout(timer);
+  }, [service, state]);
+
   const unsubscribeRef = useRef<(() => void) | null>(null);
   const mountedRef = useRef(true);
   const installGenerationRef = useRef(0);
@@ -188,6 +234,10 @@ export function useWindowsGitRequirement(
         })
         .catch((error: unknown) => {
           if (cancelled) return;
+          if (isServiceOutage(error)) {
+            setState({ kind: 'service-unavailable' });
+            return;
+          }
           // A failed startup probe must not silently fall through to the shell
           // on supported platforms; surface a recoverable gate instead.
           setState({
@@ -207,22 +257,37 @@ export function useWindowsGitRequirement(
       clearProgressSubscription();
       stopInstallPolling();
     };
-  }, [clearProgressSubscription, enabled, stopInstallPolling]);
+  }, [clearProgressSubscription, enabled, probe, stopInstallPolling]);
 
   const recheck = useCallback(async (): Promise<void> => {
     if (!enabled || !requiresGit()) return;
+    if (waitingForService) {
+      if (service?.onRetry) {
+        // Even a closed lease with no visible health warning needs a new attach.
+        await service.onRetry().catch((error: unknown) => {
+          reportClientAppError(error);
+        });
+      } else {
+        setProbe((previous) => previous + 1);
+      }
+      return;
+    }
     safeSetState({ kind: 'checking' });
     try {
       const status = await window.api.redetectGitExecutable();
       safeSetState(resolveRecheckState(status));
     } catch (error: unknown) {
+      if (isServiceOutage(error)) {
+        safeSetState({ kind: 'service-unavailable' });
+        return;
+      }
       safeSetState({
         kind: 'error',
         status: null,
         message: errorMessage(error, 'No valid Git installation was detected.'),
       });
     }
-  }, [enabled, safeSetState]);
+  }, [enabled, safeSetState, service, waitingForService]);
 
   const browse = useCallback(async (): Promise<void> => {
     if (!enabled || !requiresGit()) return;
@@ -275,7 +340,12 @@ export function useWindowsGitRequirement(
               safeSetState({ kind: 'not-required' });
               return;
             }
-          } catch {
+          } catch (error) {
+            if (active() && isServiceOutage(error)) {
+              stopInstallPolling();
+              safeSetState({ kind: 'service-unavailable' });
+              return;
+            }
             /* Transient detection failures are retried silently. */
           }
           if (active())
@@ -368,7 +438,10 @@ export function useWindowsGitRequirement(
       : state;
 
   return {
-    state: visibleState,
+    state:
+      visibleState.kind === 'service-unavailable'
+        ? { ...visibleState, service }
+        : visibleState,
     recheck,
     browse,
     autoInstall,

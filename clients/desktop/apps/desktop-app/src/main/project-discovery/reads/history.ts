@@ -1,4 +1,3 @@
-import type { TranscriptPage } from '@canopy/agent-transcript/transcript-storage';
 import type {
   HistoryResult,
   VisibleMessage,
@@ -14,12 +13,13 @@ import type { ReadCursor, ReadLocator } from './cursor-store';
 import {
   RAW_PAGE_BUDGET,
   turnLookup,
+  type ReadPage,
   type TranscriptReader,
 } from './transcript';
 
 interface LocatedMessage {
   message: VisibleMessage;
-  source: TranscriptPage['messages'][number];
+  source: ReadPage['messages'][number];
   ordinal: number;
   locator: ReadLocator;
 }

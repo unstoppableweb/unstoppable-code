@@ -12,6 +12,7 @@ import {
 } from '@canopy/protocol/chat-targets';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
 import { logMainProcessError } from '../lib/main-process-logging';
+import { workflowRunOutcome } from './workflow-run-outcome';
 
 /** The run-result fields that name a chat an automation sent to. */
 export type AutomationRunChatFields = Pick<
@@ -110,5 +111,37 @@ export function noteAutomationPipelineEvent(event: ExecutionEvent): void {
         'Failed to record the chat an automation pipeline sent to',
         error,
       ),
+    );
+}
+
+/**
+ * End the run that started an execution with its outcome (CAN-9951), from the
+ * settled event: each execution's end once, in its stored state.
+ */
+export function settleAutomationPipelineRun(event: ExecutionEvent): void {
+  const { state, executionId } = event;
+  if (
+    state.initiator?.kind !== 'automation' ||
+    workflowRunOutcome(state.status) === null
+  )
+    return;
+  settleRun(executionId, state);
+}
+
+/** End the run of a paused execution deleted with its worktree. */
+export function settleDiscardedPipelineRun(executionId: string): void {
+  settleRun(executionId, 'discarded');
+}
+
+function settleRun(
+  executionId: string,
+  end: ExecutionState | 'discarded',
+): void {
+  void import('./service')
+    .then(({ getAutomationsService }) =>
+      getAutomationsService().settleWorkflowRun(executionId, end),
+    )
+    .catch((error: unknown) =>
+      logMainProcessError('Failed to record how a workflow ended', error),
     );
 }

@@ -519,6 +519,11 @@ export interface InstalledItemMutationOutcome {
    * a notice that offers Repair takes the report, and keep retry otherwise.
    */
   readonly cleanupIncomplete?: true;
+  /**
+   * The item is uninstalled, but this many copies its Add linked stay
+   * installed as their own items (CAN-9832). Still `ok`: the item is gone.
+   */
+  readonly copiesNotRemoved?: number;
 }
 
 export interface InstalledItemStatusController {
@@ -536,7 +541,12 @@ export interface InstalledItemStatusController {
     target: InstalledItemTarget,
     status: InstalledItemStatus,
   ) => Promise<InstalledItemMutationOutcome>;
+  /**
+   * `companions`: the linked copies the confirmation listed, removed with a
+   * plugin (CAN-9832). Without it every copy stays installed.
+   */
   readonly uninstall: (
     target: InstalledItemUninstallTarget,
+    companions?: UninstallInstalledItemRequest['companions'],
   ) => Promise<InstalledItemMutationOutcome>;
 }

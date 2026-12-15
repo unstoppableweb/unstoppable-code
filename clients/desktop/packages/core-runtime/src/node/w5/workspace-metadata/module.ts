@@ -1,5 +1,7 @@
 import {
+  CORE_WORKSPACE_METADATA_SCHEMA_REVISIONS,
   CoreWorkspaceUpdateResultSchema,
+  type CanopyCallerDescriptor,
   type CoreWorkspaceRepositoryAddParams,
 } from '@canopy/protocol/canopy-core';
 import { posix, win32 } from 'node:path';
@@ -19,6 +21,10 @@ import {
   CoreWorkspaceAddressRefusedError,
   type CoreWorkspaceAddressRefusal,
 } from '../../workspace/metadata-wire-errors';
+import {
+  projectW5HostPathFingerprint,
+  W5HostPathProjectionError,
+} from '../host-path-fingerprint';
 import { WorkspaceConfigUnreadableError } from '../workspace-manifest-repository';
 import {
   assertW5DaemonHostingAdmitted,
@@ -54,11 +60,27 @@ export const W5_HOSTED_METADATA_OPERATIONS: readonly string[] = Object.keys(
   CORE_WORKSPACE_METADATA_COMMAND_DEFINITIONS,
 );
 
+/**
+ * The marker only the launching desktop's proven peer holds (CAN-9912).
+ * `core.workspace.write` reaches every same-user peer on the W5 host
+ * (tracked before W15), so a daemon `core.workspace.repository.add` requires
+ * this marker too: a window, bridge, Portal or CLI connection never reaches
+ * it.
+ */
+export const DAEMON_REPOSITORY_ADD_PEER_GRANT =
+  'core.workspace.repository.write';
+export const DAEMON_REPOSITORY_ADD_CALLER_GRANTS: Readonly<
+  CanopyCallerDescriptor['grants']
+> = [DAEMON_REPOSITORY_ADD_PEER_GRANT];
+
 export interface W5HostedMetadataModuleOptions extends W5DaemonMetadataBindingOptions {
   /**
    * The trusted projection of a caller's repository selection to a host
-   * path (D8). Absent, as in every production daemon today, a repository
-   * add is `capability_unavailable`; undefined means an unknown selection.
+   * path (D8). Absent on the production daemon, which serves peer-only
+   * `core.workspace.repository.add` via host-reserved
+   * `_meta.repositorySelectionPath` (`DAEMON_REPOSITORY_ADD_PEER_GRANT`) and
+   * returns `permission_denied` to non-peers; undefined means an unknown
+   * selection.
    */
   readonly projectRepositorySelection?: (
     selectionId: string,
@@ -132,6 +154,22 @@ function selectionUnavailable(): CanopyOperationError {
   });
 }
 
+function repositoryAddDenied(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'permission_denied',
+    message: 'Adding a repository is unavailable on this host.',
+    retry: { kind: 'never' },
+  });
+}
+
+function unprojectableSelectionPath(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'capability_unavailable',
+    message: 'The selected folder cannot be used on this host.',
+    retry: { kind: 'never' },
+  });
+}
+
 function selectionUnknown(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'not_found',
@@ -183,6 +221,34 @@ function createW5DaemonWorkspaceMetadataHost(
           ? `Project ${workspaceId} not found.`
           : new WorkspaceConfigUnreadableError().message,
       );
+  }
+
+  /**
+   * An unreadable index, or a named workspace stored more than once, is
+   * refused before any key is reserved: a whole order can't place a
+   * duplicated id's rows (RR5).
+   */
+  async function admitIndex(workspaceOrder: readonly string[]): Promise<void> {
+    const { entries, authority, unreadableRowIds } = await binding.index.read();
+    if (authority === 'unreadable')
+      throw new CoreWorkspaceAddressRefusedError(
+        'index-unavailable',
+        INDEX_UNAVAILABLE_MESSAGE,
+      );
+    const named = new Set(workspaceOrder);
+    const seen = new Set<string>();
+    for (const id of [
+      ...entries.map((entry) => entry.id),
+      ...(unreadableRowIds ?? []),
+    ]) {
+      if (!named.has(id)) continue;
+      if (seen.has(id))
+        throw new CoreWorkspaceAddressRefusedError(
+          'duplicate-workspace',
+          `More than one project is stored as ${id}. Repair the project list and try again.`,
+        );
+      seen.add(id);
+    }
   }
 
   /** A workspace the organization multi-repo sync covers has no wire form yet. */
@@ -267,6 +333,19 @@ function createW5DaemonWorkspaceMetadataHost(
         : CoreWorkspaceUpdateResultSchema.parse(outcome.workspace);
     },
     async reorder(input, call) {
+      if ('workspaceOrder' in input) {
+        // Schema revision 2 (CAN-9912): the sidebar save's whole order. A
+        // named workspace not in the index keeps no slot, as the save it
+        // replaces left it, so only the index itself is addressed.
+        await commands(call, {
+          admitAddress: () => admitIndex(input.workspaceOrder),
+        }).metadata.reorder({
+          source: 'projects_save',
+          workspaceOrder: input.workspaceOrder,
+          ...boundary(input, call),
+        });
+        return;
+      }
       await commands(call, {
         admitAddress: async () => {
           await admitWorkspace(input.activeWorkspaceId, 'not-found');
@@ -316,11 +395,45 @@ function createW5DaemonWorkspaceMetadataHost(
       };
     },
     async addRepository(input, call) {
-      const { repository } = input;
-      const project = repositorySelectionPort();
-      let selected: Promise<string> | undefined;
-      // The selection resolves only for a new decision, once across its
-      // stale-file retries, so a keyed retry replays after it expired.
+      const { repository, repositorySelectionPath } = input;
+      const isDesktopPeer = call.caller.grants.includes(
+        DAEMON_REPOSITORY_ADD_PEER_GRANT,
+      );
+      let reference = repository.selection.selectionId;
+      let resolveRepoPath: () => Promise<string>;
+      if (repositorySelectionPath !== undefined) {
+        if (!isDesktopPeer) throw repositoryAddDenied();
+        let pathFingerprint: string;
+        try {
+          pathFingerprint = projectW5HostPathFingerprint(
+            repositorySelectionPath,
+            options.pathFlavor,
+          );
+        } catch (error) {
+          if (error instanceof W5HostPathProjectionError)
+            throw unprojectableSelectionPath();
+          throw error;
+        }
+        // Path-free receipt parameter fingerprint: binds both the opaque
+        // selection and the projected path hash, so a same-key retry with a
+        // different folder refuses as key-reused without placing the raw host
+        // path in receipt parameters (stored outcomes retain host-local
+        // `repoPath` per DQ-7(i) and are projected path-free on the wire).
+        reference = `${repository.selection.selectionId}:${pathFingerprint}`;
+        resolveRepoPath = (): Promise<string> => {
+          assertDerivedValuesFit(repository, repositorySelectionPath);
+          return Promise.resolve(repositorySelectionPath);
+        };
+      } else if (options.projectRepositorySelection) {
+        const project = repositorySelectionPort();
+        let selected: Promise<string> | undefined;
+        // The selection resolves only for a new decision, once across its
+        // stale-file retries, so a keyed retry replays after it expired.
+        resolveRepoPath = (): Promise<string> =>
+          (selected ??= selectedRepoPath(project, repository));
+      } else {
+        throw isDesktopPeer ? selectionUnavailable() : repositoryAddDenied();
+      }
       const added = await commands(call, {
         admitAddress: async () => {
           await admitWorkspace(input.workspaceId, 'not-found');
@@ -332,13 +445,13 @@ function createW5DaemonWorkspaceMetadataHost(
           workspaceId: input.workspaceId,
           source: 'workspace_settings',
           repository: {
-            reference: repository.selection.selectionId,
+            reference,
             ...(repository.id !== undefined && { id: repository.id }),
             ...(repository.name !== undefined && { name: repository.name }),
           },
           ...boundary(input, call),
         },
-        () => (selected ??= selectedRepoPath(project, repository)),
+        resolveRepoPath,
       );
       return { repository: projectW5Repository(added) };
     },
@@ -395,6 +508,8 @@ export function createW5HostedMetadata(
         ),
         streams: {},
       },
+      // Revision 2 of `core.workspace.reorder`: the whole-order form.
+      schemaRevisions: CORE_WORKSPACE_METADATA_SCHEMA_REVISIONS,
     }),
   };
 }

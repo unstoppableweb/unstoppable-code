@@ -117,6 +117,38 @@ function comparisonRef(value: string): string {
   return value;
 }
 
+/** The only transports the patch's lazy fetch may use (CAN-8939). */
+const REVIEW_PATCH_TRANSPORTS = ['file', 'git', 'http', 'https', 'ssh'];
+
+/**
+ * `GIT_ALLOW_PROTOCOL` for the patch's read, set last over any inherited
+ * value by both hosts. Git then takes this list alone and ignores every
+ * `protocol.*` setting, so `ext`, `fd` and any other remote helper are
+ * refused whatever the user's config, or the environment the host inherited,
+ * allows.
+ */
+export const REVIEW_PATCH_GIT_ALLOW_PROTOCOL =
+  REVIEW_PATCH_TRANSPORTS.join(':');
+
+/**
+ * The patch's transport settings, the same list as
+ * {@link REVIEW_PATCH_GIT_ALLOW_PROTOCOL}. On their own they are a default
+ * narrowing only: a user's explicit `protocol.<name>.allow` or an inherited
+ * `GIT_ALLOW_PROTOCOL` would win over them, which is why the environment
+ * variable is set too. The empty `core.askPass` stops a configured askpass
+ * helper, and Git's fallback to `SSH_ASKPASS`, from running for the fetch.
+ */
+const REVIEW_PATCH_PROTOCOLS: readonly string[] = Object.freeze([
+  '-c',
+  'protocol.allow=never',
+  ...REVIEW_PATCH_TRANSPORTS.flatMap((name) => [
+    '-c',
+    `protocol.${name}.allow=always`,
+  ]),
+  '-c',
+  'core.askPass=',
+]);
+
 /** The argv of a {@link GitReviewFingerprintRead}, after the Git executable. */
 export function gitReviewFingerprintReadArgs(
   read: GitReviewFingerprintRead,
@@ -152,6 +184,7 @@ export function gitReviewFingerprintReadArgs(
     case 'review-patch':
       return [
         ...REVIEW_READ_PREFIX,
+        ...REVIEW_PATCH_PROTOCOLS,
         'diff',
         '--no-ext-diff',
         '--no-textconv',

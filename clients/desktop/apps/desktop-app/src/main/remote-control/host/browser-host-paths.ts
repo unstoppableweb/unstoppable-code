@@ -536,12 +536,14 @@ export function projectBrowserResult(channel: string, value: unknown): unknown {
 
 /**
  * A push's arguments as a browser controller may see them. A clone job push
- * carries only the projected job list.
+ * carries only the projected job list, and a suggested Bots push nothing: it
+ * is the browser's cue to read its own projection again (CAN-9877).
  */
 export function projectBrowserPush(
   channel: string,
   args: readonly unknown[],
 ): unknown[] {
+  if (channel === IPC_CHANNELS.organizationSuggestedBotsChanged) return [];
   if (channel === IPC_CHANNELS.antigravityRuntimeProgress)
     return [antigravityStatusWithoutPath(args[0])];
   if (channel === IPC_CHANNELS.codexLoginState)

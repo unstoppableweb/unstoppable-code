@@ -12,7 +12,7 @@ import {
   createApprovalSession,
   type ApprovalSessionHandle,
 } from '../approvals/approval-service';
-import { authorizeOpenCodeNativeTool } from '../opencode/tool-approval';
+import { authorizeOpenCodeNativeTool } from '@canopy/desktop-shared/node/opencode/tool-approval';
 
 export async function runDesktopOpenCodePipelinePrompt(
   request: OpenCodePromptRunnerRequest,

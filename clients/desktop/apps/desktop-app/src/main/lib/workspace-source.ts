@@ -6,15 +6,14 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { overlaySourceRepos } from '@canopy/core-runtime/node/workspace/source-overlay';
 import { readCanopyJson, hasManifestRepos } from './canopy-json';
-import { computeWorkspaceDriftIssues } from './workspace-drift';
-import { getWorkspaceWorktreeRootRepoDir } from './paths';
-import { resolveProjectReferenceRepoPath } from './project-reference-repo';
-import { readWorkspaceConfig } from './workspace-persistence';
 import {
-  getCachedStatus,
-  requestRefresh,
-} from './workspace-reference-repo-poller';
-import { resolveWorkspaceReferenceRepoPath } from './workspace-reference-repo';
+  readWorkspaceConfig,
+  withAccountMcpRefs,
+} from './workspace-persistence';
+import {
+  readWorkspaceSettingsInDaemon,
+  resolveWorkspaceReferenceRepoPath,
+} from './workspace-reference-repo';
 
 export interface EffectiveWorkspaceConfig {
   sourceRepoPath?: string;
@@ -112,59 +111,21 @@ export async function readEffectiveWorkspaceConfig(
   };
 }
 
+/**
+ * `workspace:read-settings-data`, answered by core-daemon (CAN-9912). Main
+ * only rewrites legacy `account:<id>` plugin refs in the reply, as its own
+ * config read does; nothing is read in process.
+ */
 export async function readWorkspaceSettingsData(
   workspaceId: string,
   worktreeId?: string,
 ): Promise<WorkspaceSettingsDataResponse> {
-  const config = await readWorkspaceConfig(workspaceId);
-  let referenceRepoPath: string | undefined;
-  let manifest: WorkspaceSettingsDataResponse['manifest'] = null;
-  let referenceRepoStatus: WorkspaceSettingsDataResponse['referenceRepoStatus'];
-
-  if (config.type === 'single-repo' && config.repoPath) {
-    referenceRepoPath = await resolveProjectReferenceRepoPath(config.repoPath);
-    manifest = await readCanopyJson(referenceRepoPath);
-  } else if (config.sourceRepoPath) {
-    referenceRepoPath = await resolveWorkspaceReferenceRepoPath(
-      config.sourceRepoPath,
-    );
-    requestRefresh(workspaceId);
-    referenceRepoStatus = getCachedStatus(workspaceId);
-  }
-  const [effective, drift] = await Promise.all([
-    readEffectiveWorkspaceConfig(workspaceId),
-    computeWorkspaceDriftIssues(workspaceId, worktreeId),
-  ]);
-
-  // When inspecting a specific worktree, read the manifest from that worktree's
-  // checkout so the "Source Controlled" view shows branch-specific content.
-  const fallbackManifest =
-    config.type === 'single-repo' ? manifest : effective.manifest;
-
-  let resolvedManifest: WorkspaceSettingsDataResponse['manifest'] =
-    fallbackManifest;
-  if (worktreeId) {
-    const worktreeRepoDir = getWorkspaceWorktreeRootRepoDir(
-      workspaceId,
-      worktreeId,
-    );
-    const worktreeManifest = await readCanopyJson(worktreeRepoDir);
-    if (worktreeManifest !== null) {
-      resolvedManifest = worktreeManifest;
-    }
-  }
-
+  const response = (await readWorkspaceSettingsInDaemon(
+    workspaceId,
+    worktreeId,
+  )) as unknown as WorkspaceSettingsDataResponse;
   return {
-    manifest: resolvedManifest,
-    localConfig: effective.localConfig,
-    effectiveRepos: effective.repos,
-    sourceRepoPath: effective.sourceRepoPath,
-    referenceRepoPath,
-    referenceRepoStatus,
-    suppressedManifestRepos: effective.suppressedManifestRepos,
-    unresolvedManifestRepoIds: effective.unresolvedManifestRepoIds,
-    driftIssues: drift.issues,
-    driftTargetPath: drift.targetCanopyJsonPath,
-    driftWorktreeId: worktreeId,
+    ...response,
+    localConfig: await withAccountMcpRefs(response.localConfig),
   };
 }

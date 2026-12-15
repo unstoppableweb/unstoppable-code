@@ -1,7 +1,7 @@
 import type { BrowserWindow } from 'electron';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type { DesktopSessionSnapshotArgs } from '@canopy/desktop-shared/types';
-import { subscribeChatSessionActivity } from '../agents/session-manager';
+import { subscribeChatSessionActivity } from '@canopy/core-runtime/node/agent/session';
 import { subscribePipelineLifecycleTransitions } from '../pipelines/pipeline-execution-event-broadcaster';
 import { subscribeToActiveCountChange } from '../pipelines/pipeline-execution-registry';
 import { buildDesktopSessionSnapshot } from '../services/desktop-session-snapshot-service';

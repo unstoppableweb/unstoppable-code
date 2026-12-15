@@ -10,6 +10,7 @@ import {
 } from '@canopy/protocol/feature-flags';
 import { useClaudeMods } from '@canopy/ui-app/capability';
 import { desktopMemorySyncClient } from '@/client/ipc-local-memory-client';
+import { useBotAlwaysAllowSettingShown } from '@/components/bots/useBotAlwaysAllowSettingShown';
 import { isDesktopSharedSidebarEnabled } from '@/components/sidebar/desktop-shared-sidebar-flag';
 import { useAiCreditsAvailability } from '@/hooks/useAiCreditsAvailability';
 import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
@@ -128,6 +129,7 @@ export function useSettingsSearchFacts(): SettingsSearchFacts {
   const steerByDefault = useLabsExperimentEnabled(
     STEER_BY_DEFAULT_EXPERIMENT.id,
   );
+  const bots = useBotAlwaysAllowSettingShown();
   useEffect(() => {
     ensureLabsExperimentsSubscription();
   }, []);
@@ -173,6 +175,7 @@ export function useSettingsSearchFacts(): SettingsSearchFacts {
       prefs !== null && creditsModelRowShown(prefs, credits.eligible),
     memorySync: memorySync === true,
     steerByDefault,
+    bots,
     labs,
     openInApps: openInApps ?? NO_IDS,
   };

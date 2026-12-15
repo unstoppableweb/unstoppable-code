@@ -1,7 +1,8 @@
 'use client';
 
-import type { JSX, MouseEvent, ReactNode } from 'react';
-import { Notice, NoticeButton } from '../primitives/Notice';
+import { useState, type JSX, type MouseEvent, type ReactNode } from 'react';
+import { Button, type ButtonVariant } from '../primitives/Button';
+import { Notice } from '../primitives/Notice';
 
 /** One button on a suggestion card. */
 export interface SuggestionCardAction {
@@ -74,37 +75,17 @@ export function SuggestionCard({
         }
         actions={
           <>
-            <NoticeButton
+            <SuggestionActionButton
               variant="secondary"
-              disabled={secondaryAction.disabled}
-              busy={secondaryAction.busy}
-              busyLabel={secondaryAction.busyLabel}
-              onClick={secondaryAction.onClick}
-              data-testid={secondaryAction.testId}
-            >
-              {secondaryAction.label}
-            </NoticeButton>
-            <NoticeButton
-              variant="primary"
-              disabled={primaryAction.disabled}
-              busy={primaryAction.busy}
-              busyLabel={primaryAction.busyLabel}
-              onClick={primaryAction.onClick}
-              data-testid={primaryAction.testId}
-            >
-              {primaryAction.label}
-            </NoticeButton>
+              action={secondaryAction}
+            />
+            <SuggestionActionButton variant="primary" action={primaryAction} />
             {permanentDismiss ? (
               <div className="basis-full">
-                <NoticeButton
+                <SuggestionActionButton
                   variant="secondary"
-                  disabled={permanentDismiss.disabled}
-                  busy={permanentDismiss.busy}
-                  onClick={permanentDismiss.onClick}
-                  data-testid={permanentDismiss.testId}
-                >
-                  {permanentDismiss.label}
-                </NoticeButton>
+                  action={permanentDismiss}
+                />
               </div>
             ) : null}
           </>
@@ -113,5 +94,39 @@ export function SuggestionCard({
         {body}
       </Notice>
     </div>
+  );
+}
+
+/**
+ * One card answer: the 28px toast `Button`. While busy it keeps the label it
+ * had at rest, so a retry whose label changes as the work starts (`Try
+ * again` back to `Turn on notifications`) holds its width under the spinner.
+ */
+function SuggestionActionButton({
+  variant,
+  action,
+}: {
+  readonly variant: ButtonVariant;
+  readonly action: SuggestionCardAction;
+}): JSX.Element {
+  const busy = action.busy === true;
+  const [restingLabel, setRestingLabel] = useState<ReactNode>(action.label);
+  if (!busy && restingLabel !== action.label) {
+    setRestingLabel(action.label);
+  }
+  return (
+    <Button
+      variant={variant}
+      size="sm"
+      disabled={action.disabled}
+      loading={busy}
+      loadingLabel={action.busyLabel}
+      loadingSpinnerOnly
+      busyAppearance="preserved"
+      onClick={action.onClick}
+      data-testid={action.testId}
+    >
+      {busy ? restingLabel : action.label}
+    </Button>
   );
 }

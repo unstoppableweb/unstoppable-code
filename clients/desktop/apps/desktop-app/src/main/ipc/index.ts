@@ -55,7 +55,7 @@ import { registerChatHandlers } from './chat';
 import { registerChatProjectHandlers } from './chat-projects';
 import { registerChatSearchHandlers } from './chat-search';
 import { registerChatPersistenceHandlers } from './chat-persistence';
-import { registerChatStateHandlers } from './chat-state';
+import { registerWindowChatState } from './register-window-chat-state';
 import { remoteBridgeWindows } from '../remote-control/host/bridge-window';
 import { registerChatEventOutputHandlers } from './chat-event-output';
 import { registerSessionTransferHandlers } from './session-transfer';
@@ -66,7 +66,6 @@ import { registerArchivedWorkEntryHandlers } from './work-entries-archived';
 import { registerActivityPanelHandlers } from './activity-panel';
 import { registerPlansHandlers } from './plans';
 import { registerRunsHandlers } from './runs';
-import { registerSharedContainerHandlers } from './shared-containers';
 import { registerDetectedPlansHandlers } from './detected-plans';
 import { registerCodeReviewHandlers } from './code-review';
 import { registerPlanFileVisibilityHandlers } from './plan-file-visibility';
@@ -160,7 +159,6 @@ import { registerAppAdvisorWatcherHandlers } from './app-advisor-watchers';
 import { registerInitiatedPresentation } from '../app-advisor/initiated-presentation-registration';
 import { registerPipelineEditorHandlers } from './pipeline-editor';
 import { registerAutomationsHandlers } from './automations';
-import { registerSlowActionHandlers } from './slow-actions';
 import { registerAppWindowHandlers } from './app-window';
 import type { UnsavedCloseGuard } from '../lifecycle/unsaved-close-guard';
 import { registerBrowserHandlers } from './browser';
@@ -171,6 +169,7 @@ import { registerWorkspaceContextHandlers } from './workspace-context';
 import { registerSharedMultiRepoHandlers } from './org-shared-multi-repo';
 import { registerOrgProjectsHandlers } from './org-projects';
 import { registerCloudProjectsHandlers } from './cloud-projects';
+import { registerLiveShareHandlers } from './live-share';
 import { registerSharedArtifactsHandlers } from './shared-artifacts';
 import { registerCloudChatsHandlers } from './cloud-chats';
 import { registerCloudCopyHandlers } from './cloud-copy';
@@ -326,7 +325,6 @@ export function registerAllIpcHandlers(
     canopyRuntime.resolveCaller,
   );
   registerRunsHandlers(canopyRuntime.dispatcher, canopyRuntime.resolveCaller);
-  registerSharedContainerHandlers(canopyRuntime);
   registerDetectedPlansHandlers(
     getMainWindow,
     canopyRuntime.dispatcher,
@@ -400,22 +398,20 @@ export function registerAllIpcHandlers(
   registerChatSearchHandlers();
   registerAgentModelHandlers(getMainWindow);
   registerChatPersistenceHandlers(getMainWindow, canopyRuntime);
-  if (accessors.chatStatePort) {
-    closeChatStatePush = registerChatStateHandlers(
-      accessors.chatStatePort,
-      () => [
-        accessors.getMainWindow(),
-        accessors.getAppAdvisorWindow(),
-        // Each remote session's bridge declares its controller's scopes.
-        ...remoteBridgeWindows(),
-      ],
-      {
-        dispatcher: canopyRuntime.dispatcher,
-        resolveCaller: canopyRuntime.resolveCaller,
-        installScopePinProvider: accessors.installScopePinProvider,
-      },
-    );
-  }
+  closeChatStatePush = registerWindowChatState(
+    accessors.chatStatePort,
+    () => [
+      accessors.getMainWindow(),
+      accessors.getAppAdvisorWindow(),
+      // Each remote session's bridge declares its controller's scopes.
+      ...remoteBridgeWindows(),
+    ],
+    {
+      dispatcher: canopyRuntime.dispatcher,
+      resolveCaller: canopyRuntime.resolveCaller,
+      installScopePinProvider: accessors.installScopePinProvider,
+    },
+  );
   // CAN-4174: an automation's accepted send opens the Orchestrator window.
   const initiatedPresentation = registerInitiatedPresentation({
     dispatcher: canopyRuntime.dispatcher,
@@ -512,13 +508,15 @@ export function registerAllIpcHandlers(
   registerAppAdvisorHandlers(
     accessors,
     accessors.appAdvisorWorkspaceOperations,
+    // A reloaded main window learns its parked Bots through the chat port.
+    () => accessors.chatStatePort?.workingBotScopes?.(),
   );
   registerAppAdvisorWatcherHandlers(accessors);
   registerPipelineEditorHandlers();
   registerAutomationsHandlers(accessors);
   registerFeedbackHandlers();
-  registerTurnFeedbackHandlers();
-  registerOrgMemoryHandlers();
+  registerTurnFeedbackHandlers(canopyRuntime.dispatcher);
+  registerOrgMemoryHandlers(canopyRuntime.dispatcher);
   registerResourceMonitorHandlers(
     canopyRuntime.dispatcher,
     canopyRuntime.resolveCaller,
@@ -529,7 +527,6 @@ export function registerAllIpcHandlers(
     canopyRuntime.resolveCaller,
   );
   registerMemoryDiagnosticsHandlers();
-  registerSlowActionHandlers(getMainWindow);
   registerWorkerHandlers(accessors);
   registerWakeLockHandlers(getMainWindow);
   registerRecommendedPluginHandlers(canopyRuntime);
@@ -551,6 +548,7 @@ export function registerAllIpcHandlers(
   );
   registerCloudCopyHandlers(canopyRuntime.resolveRelaySurface);
   registerSharedArtifactsHandlers(canopyRuntime.resolveRelaySurface);
+  registerLiveShareHandlers(canopyRuntime.resolveRelaySurface);
   registerCloudReachBackHandlers(canopyRuntime.resolveRelaySurface);
   registerSharedMultiRepoHandlers(canopyRuntime);
   const closeAccountOrganizationSettings =

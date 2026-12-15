@@ -342,7 +342,8 @@ function describeAutomationAction(
   const phrases = action
     ? automationActionPhrases(action, names)
     : deletedAutomationPhrases(run);
-  if (status === 'running' || status === 'queued') return phrases.running;
+  if (status === 'running' || status === 'queued' || status === 'waiting')
+    return phrases.running;
   return status === 'failure' ? phrases.failed : phrases.done;
 }
 
@@ -493,7 +494,8 @@ function buildAutomationRow(
     recorded !== 'running' &&
     input.executionsKnown !== false;
   // While the linked execution is retained it is the live source of truth:
-  // the automation's own record ends when the pipeline is dispatched.
+  // the automation's own record keeps the first end of its workflow, and only
+  // `running` while that workflow is paused (CAN-9951).
   const status: WorkflowRunStatus = execution
     ? workflowRunStatusFromPipeline(execution.status)
     : recorded;

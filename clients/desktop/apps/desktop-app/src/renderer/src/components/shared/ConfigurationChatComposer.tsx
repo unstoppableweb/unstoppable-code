@@ -92,6 +92,7 @@ import { ChatPluginsModal } from '@/components/chat/ChatPluginsModal';
 import { ShareablePluginSelector } from './ShareablePluginSelector';
 import {
   getShareablePluginRefKey,
+  samePluginRefKeys,
   type ShareablePluginRef,
 } from '@canopy/execution-engine/plugin-refs';
 import { buildPluginMentionAbsolutePath } from '@canopy/desktop-shared/lib/plugin-mention';
@@ -209,7 +210,12 @@ function ComposerInstance({
     selections: ChatTabPluginSelections;
     unresolved: boolean;
   } | null>(null);
-  const portablePending = useRef<ShareablePluginRef | null>(null);
+  // The ref an enabled capability is recorded by, and the keys that name the
+  // same plugin, an older share's own-name ref included (CAN-10032).
+  const portablePending = useRef<{
+    readonly ref: ShareablePluginRef;
+    readonly keys: ReadonlySet<string>;
+  } | null>(null);
   const portableMentions = useRef<Map<string, ShareablePluginRef>>(new Map());
   const locatorMap = useRef(
     configuredReferenceLocatorMap(
@@ -544,11 +550,9 @@ function ComposerInstance({
                 ...current,
                 plugins: [
                   ...(current.plugins ?? []).filter(
-                    (ref) =>
-                      getShareablePluginRefKey(ref) !==
-                      getShareablePluginRefKey(portable),
+                    (ref) => !portable.keys.has(getShareablePluginRefKey(ref)),
                   ),
-                  portable,
+                  portable.ref,
                 ],
               }
             : { ...current, pluginSelections: selections };
@@ -617,7 +621,15 @@ function ComposerInstance({
             setError('This capability is local only. Use a local override.');
             return 'resolve-failed';
           }
-          portablePending.current = result.data;
+          portablePending.current = {
+            ref: result.data,
+            keys: samePluginRefKeys(
+              result.data,
+              entry.enableRef.kind === 'plugin'
+                ? entry.enableRef.pluginName
+                : undefined,
+            ),
+          };
         }
         return inventory.runInventoryCommand(entry);
       })()
@@ -842,8 +854,9 @@ function ComposerInstance({
                     plugins: [
                       ...(current.plugins ?? []).filter(
                         (existing) =>
-                          getShareablePluginRefKey(existing) !==
-                          getShareablePluginRefKey(portable),
+                          !samePluginRefKeys(portable, ref.pluginName).has(
+                            getShareablePluginRefKey(existing),
+                          ),
                       ),
                       portable,
                     ],

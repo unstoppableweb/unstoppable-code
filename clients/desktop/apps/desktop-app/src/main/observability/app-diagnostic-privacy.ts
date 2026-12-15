@@ -27,6 +27,8 @@ const IDENTIFIER_KEY =
  */
 const IDENTIFIER_DIRECTORIES = [
   'workspaces',
+  // The worktree checkout root of code workspaces created on macOS.
+  'worktrees\\.noindex',
   'worktrees',
   'worktree-data',
   'chat-storage-v2',

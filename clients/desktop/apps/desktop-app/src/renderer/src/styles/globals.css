@@ -221,6 +221,13 @@
   background-color: transparent;
 }
 
+/* Sticky section headers keep painting the preview surface itself. The Bots
+ * header stays seated under the Chats header (CAN-10098), and a transparent
+ * Chats header would show its label through. */
+.app-sidebar-material.app-sidebar-preview-surface .bg-sidebar.sticky {
+  background-color: var(--bg-tertiary);
+}
+
 /* The revealed sidebar slides in as a whole panel rather than growing its
  * width, so nothing in the flex row ever changes size.
  *
@@ -833,11 +840,12 @@ body[data-app-advisor-docked] {
 /* An open workflow (CAN-4319) is laid out like a worktree page: its bar sits
  * on the window in the top bar row, and the assistant and the editor below it
  * are two cards, one gap apart, so the assistant reads as its own panel. The
- * page's card gives way while the bar shows. */
+ * page's card gives way while the bar shows. Suspense keeps the old bar in
+ * the DOM while the next route loads. */
 [data-window-layout='inset']
   main[data-main-frame='card']:has(
     [data-testid='workflow-edit-toolbar']:not([data-main-page-hidden] *)
-  ) {
+  ):not(:has([data-main-route-loading])) {
   --bg-base: transparent;
   margin: 0;
   border-radius: 0;
@@ -1030,6 +1038,18 @@ html[data-platform='darwin'] .app-sidebar-material .bg-sidebar:not(.sticky) {
   font-size: 11px !important;
 }
 
+/* A diff of prose (a Bot's instructions): wrap at words, no sideways scroll.
+   The library sets a 1000px min-width on its table. */
+.diff-wrap-prose .diff-content-view table {
+  min-width: unset !important;
+  table-layout: fixed !important;
+  width: 100% !important;
+}
+.diff-wrap-prose .diff-content-view pre {
+  white-space: pre-wrap !important;
+  overflow-wrap: anywhere !important;
+}
+
 /* Reveal the gutter "+" comment affordance on row hover. `group-hover` can't
    drive this because react-diff-viewer-continued renders its own <tr> rows
    with no row-class prop to attach the Tailwind `group` marker to. */
@@ -1058,6 +1078,111 @@ tr:has(td[data-review-selected]) td:first-child {
       color-mix(in srgb, var(--fg-accent) 12%, transparent),
       color-mix(in srgb, var(--fg-accent) 12%, transparent)
     );
+}
+
+/* Match the live pane's height through the skeleton's content-sized wrappers. */
+.home-loading-frame {
+  container-type: size;
+}
+
+.home-loading-layout {
+  height: 100cqh;
+}
+
+/* One alpha mask for both paints. The solid U knocks out the ray, so
+   their resting opacities are 56% and 24%, with peaks of 100% and 43%. */
+.app-loading-mark {
+  display: block;
+  position: relative;
+  width: 64px;
+  height: 64px;
+  mask-size: contain;
+  mask-repeat: no-repeat;
+  overflow: hidden;
+}
+
+.app-loading-mark::before,
+.app-loading-mark::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+
+.app-loading-mark::before {
+  background: var(--fg-secondary);
+  opacity: 0.56;
+}
+
+@keyframes app-loading-sweep {
+  from {
+    transform: translateX(-56.25%);
+  }
+  to {
+    transform: translateX(56.25%);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .app-loading-mark::after {
+    --edge: color-mix(in srgb, var(--fg-primary) 14%, transparent);
+    --core: color-mix(in srgb, var(--fg-primary) 86%, transparent);
+    inset-inline: -50%;
+    background: linear-gradient(
+      108deg,
+      transparent calc(50% - 30px),
+      var(--edge) calc(50% - 22px),
+      var(--core) calc(50% - 7.5px),
+      var(--fg-primary) calc(50% - 2.5px) calc(50% + 2.5px),
+      var(--core) calc(50% + 7.5px),
+      var(--edge) calc(50% + 22px),
+      transparent calc(50% + 30px)
+    );
+    animation: app-loading-sweep 2s linear -0.4s infinite;
+  }
+}
+
+@media (forced-colors: active) {
+  .app-loading-mark::before {
+    forced-color-adjust: none;
+    background: CanvasText;
+  }
+  .app-loading-mark::after {
+    display: none;
+  }
+}
+
+[data-startup-handoff] {
+  position: fixed;
+  inset: 0;
+}
+
+@keyframes startup-dissolve {
+  to {
+    opacity: 0;
+  }
+}
+
+[data-startup-handoff='leaving'] {
+  --dissolve: 120ms;
+  pointer-events: none;
+  animation: startup-dissolve 175ms var(--ease-out) var(--dissolve) forwards;
+}
+
+[data-startup-handoff='leaving'] .app-loading-logo {
+  animation: startup-dissolve var(--dissolve) linear forwards;
+}
+
+.app-loading-mark[data-paused]::after,
+[data-startup-handoff='leaving'] .app-loading-mark::after,
+[data-startup-handoff='leaving'] .onboarding-logo-pulse {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-startup-handoff='leaving'] {
+    animation: none;
+    display: none;
+  }
 }
 
 @keyframes onboarding-logo-pulse {
@@ -1398,18 +1523,8 @@ tr:has(td[data-review-selected]) td:first-child {
  *
  * `syntax` also type-checks the value, so a malformed write falls back to the
  * initial value instead of silently dropping the mask. */
-@property --sidebar-new-task-mask-start {
-  syntax: '<length>';
-  inherits: false;
-  initial-value: -12px;
-}
-
-@property --sidebar-new-task-mask-end {
-  syntax: '<length>';
-  inherits: false;
-  initial-value: 0px;
-}
-
+/* `--sidebar-new-task-mask-start` and `-end` are registered beside
+ * `.sidebar-new-task-scroll-mask` in @canopy/ui-shared's canopy-tokens-core.css. */
 @property --sidebar-chats-bottom-cut {
   syntax: '<length>';
   inherits: false;
@@ -1496,24 +1611,8 @@ tr:has(td[data-review-selected]) td:first-child {
   initial-value: 0px;
 }
 
-/* Mirror the development-footer edge directly below fixed New task. The
- * scroll-synchronized stops keep the 12px ramp pinned to the viewport edge
- * while masking only primary navigation; More and Workspaces remain outside
- * this transparent material-safe mask. */
-.sidebar-new-task-scroll-mask {
-  --sidebar-new-task-mask-start: -12px;
-  --sidebar-new-task-mask-end: 0px;
-  -webkit-mask-image: linear-gradient(
-    to bottom,
-    transparent var(--sidebar-new-task-mask-start),
-    black var(--sidebar-new-task-mask-end)
-  );
-  mask-image: linear-gradient(
-    to bottom,
-    transparent var(--sidebar-new-task-mask-start),
-    black var(--sidebar-new-task-mask-end)
-  );
-}
+/* `.sidebar-new-task-scroll-mask` (the top menu's scroll fade) lives in
+ * @canopy/ui-shared/styles/canopy-tokens-core.css, shared with the portal. */
 
 /* The Chats section (CAN-2363) sits above the project list and scrolls under
  * the sticky Projects controls like the nav rows do, so it shares that top
@@ -2088,9 +2187,8 @@ tr:has(td[data-review-selected]) td:first-child {
  *   data-work-card-stack: single | first | middle | last
  *   data-work-card-seam: the gap above a joined card, `block` inside one
  *     row (the column's gap-1) or `row` between rows (the transcript's gap-2)
- *   data-work-card-shared-width: the stack spans rows; its rows hold only
- *     stacked cards, so the one width widens nothing else
- * A lone card keeps its own shape and width. The cards' inset ring lets the
+ * Every card spans the column, so a stack shares one width. A lone card
+ * keeps its own shape. The cards' inset ring lets the
  * next card overlap the last by one hairline. The web transcript does not
  * mount WorkCard yet; move these rules beside the shared component when it
  * does. */
@@ -2103,10 +2201,6 @@ tr:has(td[data-review-selected]) td:first-child {
 [data-chat-work-card][data-work-card-stack='last'] [data-work-card-status] {
   border-top-left-radius: 0;
   border-top-right-radius: 0;
-}
-[data-chat-work-card][data-work-card-shared-width] [data-work-card-status] {
-  width: 36rem;
-  max-width: 100%;
 }
 [data-chat-work-card][data-work-card-stack='middle'] [data-work-card-item],
 [data-chat-work-card][data-work-card-stack='last'] [data-work-card-item] {

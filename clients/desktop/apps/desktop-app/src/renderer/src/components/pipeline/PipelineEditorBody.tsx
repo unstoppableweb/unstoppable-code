@@ -313,6 +313,16 @@ export function PipelineEditorNotices({
       {session.duplicateError}
     </Notice>
   );
+  const shareErrorNotice = session.shareError !== null && (
+    <Notice
+      errorSource="pipeline-editor-share-read-error"
+      intent="destructive"
+      className={EDITOR_NOTICE_PLACEMENT}
+      data-testid="pipeline-editor-share-read-error"
+    >
+      {session.shareError}
+    </Notice>
+  );
   const errorNotice = session.error && (
     <Notice
       errorSource="pipeline-editor-notices-session"
@@ -345,6 +355,7 @@ export function PipelineEditorNotices({
             : 'Duplicate it to make changes.'}
         </Notice>
         {duplicateErrorNotice}
+        {shareErrorNotice}
         {children}
       </div>
     );
@@ -357,6 +368,7 @@ export function PipelineEditorNotices({
       )}
       {errorNotice}
       {duplicateErrorNotice}
+      {shareErrorNotice}
       <SharedPipelineNotice
         count={sharedUserCount}
         {...(offerSharedDuplicate && session.canDuplicate

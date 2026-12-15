@@ -1,9 +1,8 @@
 import { useFileTabUiStore } from '@/stores/fileTabUiStore';
-import {
-  SHARED_CONTAINER_VIEWER_PROJECT_ID,
-  type ChangedFileInfo,
-  type FileDiffSource,
-  type TurnDiffData,
+import type {
+  ChangedFileInfo,
+  FileDiffSource,
+  TurnDiffData,
 } from '@canopy/desktop-shared/types';
 import type { FileDiffContext } from '@canopy/desktop-shared/types/code-review';
 import { useChatStore } from '@/stores/chatStore';
@@ -21,23 +20,10 @@ export async function openFileInDiff(
   turnDiff?: TurnDiffData,
 ): Promise<string | null> {
   try {
-    const root =
-      scope.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID
-        ? await window.api.getFileTreeRoots(scope).then(({ roots }) => {
-            const match = file.repoId
-              ? roots.find((candidate) => candidate.repoId === file.repoId)
-              : roots.length === 1
-                ? roots[0]
-                : undefined;
-            if (!match) {
-              throw new Error('Diff root is unavailable.');
-            }
-            return match.absolutePath;
-          })
-        : await window.api.getWorktreePath({
-            ...scope,
-            repoId: file.repoId,
-          });
+    const root = await window.api.getWorktreePath({
+      ...scope,
+      repoId: file.repoId,
+    });
     const absolutePath = `${root.replace(/\\/g, '/').replace(/\/+$/, '')}/${file.path}`;
     const state = useChatStore.getState();
     const comparablePath = (value: string): string => {

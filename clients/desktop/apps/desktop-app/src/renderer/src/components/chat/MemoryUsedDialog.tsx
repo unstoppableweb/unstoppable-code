@@ -1,4 +1,4 @@
-import { memo, useEffect, useState, type JSX } from 'react';
+import { memo, useEffect, useState, type JSX, type RefObject } from 'react';
 import { ErrorBanner, Surface } from '@canopy/ui-shared/components';
 import {
   CheckCircle2,
@@ -26,6 +26,11 @@ import { Button } from '@canopy/ui-shared/components';
 interface MemoryUsedDialogProps {
   memory: AppliedOrgMemoryTurn;
   onClose: () => void;
+  /**
+   * Where focus goes on close when the control that opened the dialog is
+   * gone, as a turn's live header is once the turn finishes.
+   */
+  restoreFocusRef?: RefObject<HTMLElement | null>;
 }
 
 interface MemoryUsedButtonProps {
@@ -201,20 +206,18 @@ function FactFeedbackControls({
             <ThumbsDown aria-hidden="true" className="size-3" />
           </Button>
         </Tooltip>
-        <Tooltip label="Comment on this memory">
-          <Button
-            variant="ghost"
-            size="compact"
-            aria-expanded={commentOpen}
-            aria-label="Comment on this memory"
-            data-testid="memory-feedback-comment-toggle"
-            disabled={submitting}
-            onClick={(): void => setCommentOpen((value) => !value)}
-          >
-            <MessageSquare aria-hidden="true" className="size-3" />
-            Comment
-          </Button>
-        </Tooltip>
+        <Button
+          variant="ghost"
+          size="compact"
+          aria-expanded={commentOpen}
+          aria-label="Comment on this memory"
+          data-testid="memory-feedback-comment-toggle"
+          disabled={submitting}
+          onClick={(): void => setCommentOpen((value) => !value)}
+        >
+          <MessageSquare aria-hidden="true" className="size-3" />
+          Comment
+        </Button>
         {submitting ? (
           <span className="inline-flex items-center gap-1 fg-secondary">
             <LoadingSpinner sizePx={12} />
@@ -319,6 +322,7 @@ function useManagedMemoryOrganizationId(
 function MemoryUsedDialogImpl({
   memory,
   onClose,
+  restoreFocusRef,
 }: MemoryUsedDialogProps): JSX.Element {
   useCurrentUiStateReporter('chat.memoryUsedDialog', {
     open: true,
@@ -333,6 +337,9 @@ function MemoryUsedDialogImpl({
   return (
     <DialogModal
       onClose={onClose}
+      // Focus moves into the dialog and comes back on close.
+      trapFocus
+      restoreFocusRef={restoreFocusRef}
       title="Memories used"
       maxWidth="lg"
       dataTestId="memory-used-dialog"

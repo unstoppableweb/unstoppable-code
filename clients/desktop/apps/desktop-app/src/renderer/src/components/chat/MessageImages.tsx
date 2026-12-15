@@ -10,7 +10,7 @@ import { useAttachmentHover } from '@/hooks/useAttachmentHover';
 import { getFilenameFromPath } from '@/lib/file-type';
 import type { SentAttachment } from '@/hooks/useSentAttachments';
 import { isCloudAttachmentPath } from '@/cloud-chats/cloud-chat-attachments';
-import { useWorkspaceAccess } from '@/lib/workspace-access';
+import { useWorkspaceIsReadOnly } from '@/lib/workspace-access';
 import { useGitHubStore } from '@/stores/githubStore';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { isLegacyWorkflowArchiveScopeId } from '@canopy/protocol/chat-targets';
@@ -101,21 +101,15 @@ export function MessageImages({
   // read through the chat's own worktree, which need not be the selected one
   // (a chat in a pulled-out panel).
   // A read-only transcript's videos cannot be read for the viewer: a
-  // published chat's byte reader serves the sealed copy's repositories only,
-  // and a retained chat's review scope has no file roots. There the viewer
-  // holds the images. A published chat may not hand a file to another app
-  // either; a retained chat's files are this computer's own, so its videos
-  // open in their default app, as they did before the viewer.
-  const access = useWorkspaceAccess();
-  const readOnly = access.mode === 'read-only';
-  const sealed = readOnly && access.reason === 'shared-container';
+  // retained chat's review scope has no file roots, so there the viewer holds
+  // the images. A retained chat's files are this computer's own, so its
+  // videos open in their default app, as they did before the viewer.
+  const readOnly = useWorkspaceIsReadOnly();
   const {
     open: openViewer,
     viewer,
     tileLightbox,
-  } = useDesktopMediaViewer(chatTarget ?? undefined, {
-    canOpenExternal: !sealed,
-  });
+  } = useDesktopMediaViewer(chatTarget ?? undefined);
   const media = useMemo(
     () =>
       attachments.flatMap((attachment) =>
@@ -186,9 +180,7 @@ export function MessageImages({
                 ...(onOpen === undefined
                   ? {}
                   : readOnly && attachment.kind === 'video'
-                    ? sealed
-                      ? {}
-                      : { onOpen }
+                    ? { onOpen }
                     : {
                         onOpen: (): void => openMedia(absolutePath),
                         lightbox: lightboxFor(absolutePath),

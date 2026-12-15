@@ -14,7 +14,7 @@ import {
 import {
   CANOPY_RUNTIME_QUERY_DEFINITIONS,
   CANOPY_RUNTIME_STREAM_DEFINITIONS,
-} from '@canopy/core-runtime';
+} from '@canopy/core-runtime/kernel/canopy-runtime';
 import type { CanopyFramedConnection } from '@canopy/core-transport/types';
 import { DESKTOP_INSTRUCTION_DEFINITIONS } from '../desktop-instruction-definitions';
 import { DESKTOP_QUERY_DEFINITIONS } from '../desktop-query-definitions';

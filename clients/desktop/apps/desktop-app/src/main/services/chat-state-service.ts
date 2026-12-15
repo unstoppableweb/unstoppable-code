@@ -1,12 +1,15 @@
+import '../lib/chat-storage-host-ports';
 import { basename, isAbsolute, resolve } from 'node:path';
+import { outsideW5LockFreeStep } from '@canopy/core-runtime/node/w5/repository-locks';
 import {
   WorkflowSettingsPublicationConflictError,
   workflowSettingsPublishGuard,
 } from '../pipeline-editor/workflow-settings-commit';
 import { setChatScopeSealedStorageProvider } from '../lib/chat-scope-file-codec';
 import {
-  isLegacyPipelineEditorScope,
   isReadOnlyWorkflowArchiveScope,
+  isRetiredScopeRefusedCommand,
+  isTurnStartingCommand,
   retiredChatScopeReason,
 } from '../lib/retired-chat-scope-guard';
 import { getWorkflowSealedStorage } from '../pipeline-editor/workflow-sealed-storage';
@@ -22,7 +25,6 @@ import { keepRemoteSeedFields } from '../lib/remote-seed-tab-fields';
 import { clearTruncatedForkUsage } from '../lib/historical-fork-usage';
 import { stripPendingBind } from '../lib/remote-turn-pending-bind';
 import type { CapturedTranscriptPreview } from '../lib/chat-transcript-log';
-import type * as PrimaryChatModule from '../bots/primary-chat';
 import {
   REMOTE_QUESTION_ANSWER_REFUSAL,
   remoteQuestionAnswerRefused,
@@ -45,7 +47,7 @@ import { isPersistedChatMessageVisible } from '@canopy/agent-transcript/lib/mess
 import type {
   ChildStreamCompatibilityPageRequest,
   ChildStreamCompatibilityPageReply,
-} from '../agents/delegation/record-reader-contract';
+} from '@canopy/desktop-shared/node/agent/delegation/record-reader-contract';
 import type { DelegationRegistryOperations } from '../lib/chat-delta-journal/delegation-registry-api';
 import { checkWatcherDeliveryIngress } from './active-chat-input';
 import {
@@ -54,6 +56,11 @@ import {
 } from './chat-provider-sessions';
 import { assertUntrustedChatInput } from '../agent-messaging/untrusted-input';
 import { automationDispatchRequestFields } from '../agent-messaging/automation-dispatch';
+import {
+  isTransientRetryStateEventData,
+  TRANSIENT_RETRY_STATE_EVENT_TYPE,
+  type ChatTransientRetryRuntime,
+} from '@canopy/desktop-shared/types';
 import {
   revalidateAgentSenderRequest,
   parseAgentSenderProvenance,
@@ -66,6 +73,11 @@ import {
   changesAuthority,
 } from '../agent-messaging/sender-context';
 import { chatCommandFingerprint } from '../canopy-runtime/chat-command-key-fingerprints';
+import {
+  chatScopeWritesUnservedError,
+  createChatScopeRoute,
+  type ChatScopeRoute,
+} from '../canopy-runtime/daemon-chat-scope-route';
 import {
   withLegacyChatMessageCommand,
   agentSendAcceptanceReceipt,
@@ -104,14 +116,19 @@ import type {
   DelegationRun,
   DelegationRunItems,
 } from '../lib/chat-delegation-log';
-import { persistedDelegationSnapshot } from '../agents/delegation/card-persistence';
+import { persistedDelegationSnapshot } from '@canopy/agent-transcript';
 import { CHAT_CUSTOM_TITLE_MAX_LENGTH } from '@canopy/protocol';
 import { validateQuestionControlAnswers } from '@canopy/protocol/remote-control/shell';
 import type { ChatTurnLifecycleEvent } from '@canopy/protocol/canopy-core';
 import {
   setTurnLifecycleEndedLookup,
   setTurnLifecycleSink,
-} from '../agents/provider-turn-lifecycle';
+  chatCloseBlockReason,
+  destroySession,
+  getActiveChatIds,
+  getSession,
+  markChatSessionIdle,
+} from '@canopy/core-runtime/node/agent/session';
 import {
   bindChatTurnOwnership,
   getChatTurnOwnership,
@@ -142,7 +159,7 @@ import {
 } from './visual-tool-identity';
 import { publishForeignChatActivity } from './foreign-activity-sources';
 import { requestDesktopSessionSnapshotInvalidation } from './desktop-session-snapshot-invalidation';
-import type { AgentSession } from '../agents/types';
+import type { AgentSession } from '@canopy/core-runtime/node/agent/session';
 import { settleInputExecution } from './chat-input-delivery-state';
 import type { ChatTurnStopIdentity } from '../lib/chat-turn-cancel';
 import {
@@ -154,7 +171,6 @@ import {
   recordProviderEventApplied,
   recordProviderEventIngested,
 } from '@canopy/desktop-shared/node/work-counters';
-import { searchTranscriptMessages } from '@canopy/agent-transcript/lib/transcript-search';
 import type {
   ChatStateV2Backend as ChatStateV2BackendType,
   ChildStreamContentRange,
@@ -168,7 +184,7 @@ import type {
   TranscriptStreamDescriptor,
 } from '@canopy/protocol/canopy-core';
 import type { ChatStorageV2 } from '../lib/chat-storage-v2';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { isE2eBuild } from '../lib/e2e-gate';
 import { isChatFormat4PromotionEnabled } from './chat-format4-promotion-flag';
 import { isChatFormat4SweepEnabled } from './chat-format4-sweep-flag';
@@ -176,7 +192,7 @@ import { recordChatFormat4Outcome } from './chat-format4-telemetry';
 import { recordChatStorageFailure } from './chat-storage-failure-telemetry';
 import { startChatFormat4Sweep } from './chat-format4-sweep';
 import { installChatScopeResidencyE2eHook } from './chat-scope-residency-e2e';
-import { BACKGROUND_WORK_CHAT_REFUSAL } from '../agents/delegation/activity';
+import { BACKGROUND_WORK_CHAT_REFUSAL } from '@canopy/core-runtime/node/agent/session';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -210,7 +226,7 @@ import {
   activeTabCloseSuccessor,
   isEditableChatTab,
 } from '@canopy/agent-transcript/lib/tab-close-successor';
-import { toolResultNeedsRead } from '../lib/chat-transcript-artifacts';
+import { toolResultNeedsRead } from '@canopy/core-runtime/node/chat/storage/chat-transcript-artifacts';
 import { remoteControlToolOccurrenceId } from '@canopy/protocol/remote-control/shell';
 import {
   PROVIDER_EVENT_ADMISSION_MAX_TOOLS,
@@ -232,7 +248,6 @@ import {
   parseAgentTranscriptLines,
   buildHandoffSummaryInput,
   setTranscriptModelResolver,
-  type TranscriptReducerState,
 } from '@canopy/agent-transcript';
 import {
   CONTINUATION_SUMMARY_STALE_MESSAGE,
@@ -343,7 +358,6 @@ import {
   PIPELINE_EDITOR_PROJECT_ID,
   PIPELINE_EDITOR_WORKTREE_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
-  SHARED_CONTAINER_VIEWER_PROJECT_ID,
   resolveKnownModel,
   resolveModelAlias,
   resolveRuntimeModel,
@@ -389,15 +403,12 @@ import {
   withCodexSpeed,
 } from '@canopy/execution-engine/lib/codex-speed';
 import {
-  defineChatTabMetadataProperty,
-  isSafeChatTabMetadataKey,
-} from '@canopy/desktop-shared/chat-tab-metadata';
-import {
   clearAskUserRequestCancellation,
   forgetPendingRequest,
   isAskUserRequestCancelled,
   isOrphanedSecretRequest,
   isPendingRequestClosed,
+  isPendingRequestOpen,
   rejectRequest,
   resolveRequest,
 } from '../mcp/pending-requests';
@@ -411,11 +422,11 @@ import {
   isRootTerminalChatEventData,
   isTerminalChatEventData,
   isUserAbortResult,
-} from '../lib/chat-turn-audit';
+} from '@canopy/desktop-shared/node/lib/chat-turn-audit';
 import {
+  chatStateChangedEventFromCommit,
   projectChatRuntime,
-  projectChatStateChanges,
-} from './chat-state-projection';
+} from '@canopy/core-runtime/node/chat/state/services/chat-event-projection';
 import {
   ensureChatTabsRequiredDurability,
   notifyChatTabsMaterialized,
@@ -444,7 +455,11 @@ import {
   withoutTurnEnd,
   type TurnEnds,
 } from '../lib/chat-turn-ends';
-import { isUserTurnBoundary } from '@canopy/agent-transcript/lib/turn-boundary';
+import {
+  isUserTurnBoundary,
+  unacceptedTurnTimerId,
+  unsentPromptErrorId,
+} from '@canopy/agent-transcript/lib/turn-boundary';
 import { preserveSettledTurnTimers } from '../lib/settled-turn-timer-guard';
 import {
   hasShutdownRecordForTurn,
@@ -455,15 +470,15 @@ import {
   installChatTranscriptRewriteRateDiagnosticSink,
 } from './chat-transcript-rewrite-diagnostics';
 import { chatEventDroppedDiagnostic } from '../lib/chat-event-drop-diagnostics';
-import { isRealWorkspaceTarget } from '../lib/chat-targets';
+import { isRealWorkspaceTarget } from '@canopy/desktop-shared/node/lib/chat-targets';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { browserHandoffs } from '../browser/browser-handoffs';
 import {
   forgetPresentationChat,
   presentationChatKey,
-} from '../canopy-tools/presentation-state';
+} from '@canopy/desktop-shared/node/lib/presentation-state';
 import { withWorkspaceTargetRuntimeStartReservation } from '../lib/workspace-target-exclusion';
-import { classifyProviderRunEvent } from '../lib/provider-run-reconciliation';
+import { classifyProviderRunEvent } from '@canopy/desktop-shared/node/lib/provider-run-reconciliation';
 // Type-only: erased at compile time, so it cannot create the import cycle
 // the lazy `recordDiagnostic` default below deliberately avoids.
 import type { SessionDiagnosticRecord } from '../observability/service';
@@ -514,17 +529,31 @@ import type {
 import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
 import { remoteEditRefused } from './remote-edit-refusal';
 import {
-  SHOW_VISUAL_TOOL_KEY,
   type StageVisualDocument,
   type VisualStagingSidecar,
   type VisualStagingTarget,
   type VisualToolIdentityResolver,
-} from '../lib/chat-visual-contracts';
+} from '@canopy/core-runtime/node/chat/storage/chat-visual-contracts';
 import {
   CHAT_ADDRESS_CHANGED_INSTRUCTION_ID,
   withChatAddressChangedInstruction,
 } from '@canopy/desktop-shared/lib/chat-address-prompt';
 import { agentChatAddress } from '../lib/agent-chat-address';
+import {
+  buildTabMetadataPatch,
+  eventMutationId,
+  isFreshArchivedStart,
+  isNativeVisualToolResultEvent,
+  isSamePersistedValue,
+  mergePromptMessages,
+  transcriptState,
+  unacceptedEndRowIds,
+  visualResolverForEvent,
+} from '@canopy/core-runtime/node/chat/state/services/provider-event-helpers';
+export {
+  createShowVisualToolKeyResolver,
+  isNativeVisualToolResultEvent,
+} from '@canopy/core-runtime/node/chat/state/services/provider-event-helpers';
 
 setTranscriptModelResolver({
   resolveModelAlias,
@@ -728,6 +757,10 @@ export interface ChatStateServiceOptions {
     target: ChatScopeKey & { chatId: string },
   ) => Promise<AgentSession | undefined>;
   repository?: ChatStateRepositoryPort;
+  /** Where the scope flush and deletion fence run (CAN-9199 S27a); the compiled route by default. */
+  scopeRoute?: ChatScopeRoute;
+  /** Revokes a deleted scope's chat secrets (CAN-9055); `revokeScopeChatSecrets` by default. */
+  revokeScopeSecrets?: (scope: ChatScopeKey) => Promise<void>;
   now?: () => number;
   createId?: () => string;
   dispatch?: (
@@ -813,6 +846,7 @@ export interface TrustedChatCommandExecutionOptions extends ChatCommandExecution
    * answer reaches the waiting tool as an agent's.
    */
   answeredByPerson?: true;
+  staleQuestionSettlement?: true;
   /**
    * Set only by the secret request form's channels (`secretRequest.submit`
    * and `.decline`), after the values are stored. A RequestSecrets question
@@ -878,133 +912,6 @@ const ARCHIVE_BACKEND_CACHE_LIMIT = 16;
 /** Longest a streaming chat's persisted runtime.lastActivityAt may lag. */
 const PROVIDER_ACTIVITY_PERSIST_INTERVAL_MS = 10_000;
 const EMPTY_SHOW_VISUAL_TOOL_NAMES: ReadonlySet<string> = new Set();
-
-function isSuccessfulToolResult(value: unknown): boolean {
-  return (
-    isRecord(value) &&
-    value.type === 'tool_result' &&
-    value.isError !== true &&
-    value.is_error !== true
-  );
-}
-
-function hasSuccessfulToolResult(value: unknown): boolean {
-  return Array.isArray(value) && value.some(isSuccessfulToolResult);
-}
-
-function cursorSnapshotHasToolResult(data: Record<string, unknown>): boolean {
-  if (
-    hasSuccessfulToolResult(data.content) ||
-    hasSuccessfulToolResult(data.blocks)
-  )
-    return true;
-  if (!isRecord(data.message)) return false;
-  return (
-    hasSuccessfulToolResult(data.message.content) ||
-    hasSuccessfulToolResult(data.message.blocks)
-  );
-}
-
-function cursorPatchHasToolResult(data: Record<string, unknown>): boolean {
-  if (!Array.isArray(data.patches)) return false;
-  return data.patches.some(
-    (patch) => isRecord(patch) && isSuccessfulToolResult(patch.block),
-  );
-}
-
-/**
- * The ACP harnesses whose sessions record trusted ShowVisual invocations in
- * a turn ledger.
- */
-function isAcpVisualProvider(provider: unknown): boolean {
-  return provider === 'cursor' || provider === 'opencode';
-}
-
-/** True only for native provider result events that can safely admit visuals. */
-export function isNativeVisualToolResultEvent(event: {
-  providerType?: string;
-  source?: string;
-  data: unknown;
-}): boolean {
-  if (event.source === 'terminal' || !isRecord(event.data)) return false;
-  const data = event.data;
-  if (
-    data.type === 'claude_terminal_transcript_sync' ||
-    data.type === 'result' ||
-    data.type === 'error'
-  )
-    return false;
-  if (event.providerType === 'claude' && data.type === 'user') {
-    const message = isRecord(data.message) ? data.message : undefined;
-    return (
-      hasSuccessfulToolResult(message?.content) ||
-      hasSuccessfulToolResult(data.content)
-    );
-  }
-  if (event.providerType === 'codex' && data.type === 'codex') {
-    if (!isRecord(data.event) || data.event.type !== 'item.completed')
-      return false;
-    const item = data.event.item;
-    return (
-      isRecord(item) &&
-      item.type === 'dynamic_tool_call' &&
-      item.success !== false &&
-      item.status !== 'failed' &&
-      item.status !== 'error'
-    );
-  }
-  if (
-    !isAcpVisualProvider(event.providerType) &&
-    !isAcpVisualProvider(data.provider)
-  )
-    return false;
-  if (data.type === 'canopy_assistant_patch')
-    return cursorPatchHasToolResult(data);
-  return data.type === 'assistant' && cursorSnapshotHasToolResult(data);
-}
-
-/** Resolves only an exact injected provider tool name; empty is fail-closed. */
-export function createShowVisualToolKeyResolver(
-  knownToolNames: ReadonlySet<string>,
-): VisualToolIdentityResolver {
-  return (call) =>
-    call.toolName !== undefined && knownToolNames.has(call.toolName)
-      ? SHOW_VISUAL_TOOL_KEY
-      : undefined;
-}
-
-function visualResolverForEvent(
-  input: ProviderEventInput,
-  claudeToolNames: ReadonlySet<string>,
-  codexToolNames: ReadonlySet<string>,
-  cursorToolUse?: (target: VisualToolTarget, toolUseId: string) => boolean,
-): VisualToolIdentityResolver {
-  const data = isRecord(input.data) ? input.data : {};
-  if (input.providerType === 'claude' && data.type === 'user')
-    return createShowVisualToolKeyResolver(claudeToolNames);
-  if (input.providerType === 'codex' && data.type === 'codex')
-    return (call) =>
-      call.codexCallId && call.toolName && codexToolNames.has(call.toolName)
-        ? SHOW_VISUAL_TOOL_KEY
-        : undefined;
-  if (
-    (isAcpVisualProvider(input.providerType) ||
-      (input.providerType === undefined &&
-        isAcpVisualProvider(data.provider))) &&
-    (data.type === 'canopy_assistant_patch' || data.type === 'assistant')
-  ) {
-    const target = {
-      projectId: input.projectId,
-      worktreeId: input.worktreeId,
-      chatId: input.chatId,
-    };
-    return (call) =>
-      cursorToolUse?.(target, call.toolUseId)
-        ? SHOW_VISUAL_TOOL_KEY
-        : undefined;
-  }
-  return () => undefined;
-}
 
 /** Restores trusted prior refs and strips any ref supplied by parsed data. */
 export function preserveProviderVisualReferences(
@@ -1236,11 +1143,6 @@ function withoutPersistedTabRole(tab: PersistedChatTab): PersistedChatTab {
   return roleFreeTab;
 }
 
-type PrimaryChatGuard = Pick<
-  typeof PrimaryChatModule,
-  'isRegistryPrimaryChat' | 'PrimaryChatProtectedError'
->;
-
 interface ChatScopeFiles {
   readonly tabsFile: ChatTabsFile;
   readonly archivesFile: ArchivedChatsFile;
@@ -1255,16 +1157,6 @@ function scopeTracksPlan(state: ChatScopeFiles, planId: string): boolean {
     ...state.tabsFile.tabs,
     ...state.archivesFile.archived.map(({ tab }) => tab),
   ].some(({ trackedPlanId }) => trackedPlanId === planId);
-}
-
-function findScopeTab(
-  state: ChatScopeFiles,
-  tabId: string,
-): PersistedChatTab | undefined {
-  return (
-    state.tabsFile.tabs.find((tab) => tab.id === tabId) ??
-    state.archivesFile.archived.find((entry) => entry.tab.id === tabId)?.tab
-  );
 }
 
 /** Why a Primary handoff's fork is refused inside its transaction. */
@@ -1282,118 +1174,8 @@ type RemoteContinuation = (
 const PRIMARY_HANDOFF_CHANGED_MESSAGE =
   'The Primary chat changed while it was being handed off.';
 
-/** Throws `PrimaryChatProtectedError` when any listed tab is protected in `state`. */
-function assertTabsUnprotectedIn(
-  scope: ChatScopeKey,
-  state: ChatScopeFiles,
-  tabIds: Iterable<string>,
-  operation: PrimaryChatProtectedOperation,
-  guard: PrimaryChatGuard,
-): void {
-  for (const tabId of tabIds) {
-    if (
-      findScopeTab(state, tabId)?.role === 'primary' ||
-      guard.isRegistryPrimaryChat(scope.projectId, scope.worktreeId, tabId)
-    )
-      throw new guard.PrimaryChatProtectedError(operation);
-  }
-}
-
-/**
- * The Primary refusals of a compatibility state replacement, computed from
- * `state`: removing a protected tab or archive entry, turning a protected
- * chat into a file tab, archiving a protected chat, or marking it to
- * auto-archive. Synchronous, so a transaction can run it on its own state.
- */
-function assertCompatibilityStateUnprotected(
-  scope: ChatScopeKey,
-  state: ChatScopeFiles,
-  tabsFile: ChatTabsFile,
-  archivesFile: ArchivedChatsFile,
-  guard: PrimaryChatGuard,
-): void {
-  const incomingLiveIds = new Set(tabsFile.tabs.map((tab) => tab.id));
-  const incomingArchiveIds = new Set(
-    archivesFile.archived.map((entry) => entry.tab.id),
-  );
-  assertTabsUnprotectedIn(
-    scope,
-    state,
-    [
-      ...state.tabsFile.tabs
-        .filter((tab) => !incomingLiveIds.has(tab.id))
-        .map((tab) => tab.id),
-      ...state.archivesFile.archived
-        .filter(
-          (entry) =>
-            !incomingArchiveIds.has(entry.tab.id) &&
-            !incomingLiveIds.has(entry.tab.id),
-        )
-        .map((entry) => entry.tab.id),
-      ...chatTabsBecomingFiles(state.tabsFile.tabs, tabsFile.tabs),
-    ],
-    'delete',
-    guard,
-  );
-  const stateArchiveIds = new Set(
-    state.archivesFile.archived.map((entry) => entry.tab.id),
-  );
-  // A new archive entry for a chat that is not archived yet is an archive.
-  assertTabsUnprotectedIn(
-    scope,
-    state,
-    [...incomingArchiveIds].filter((tabId) => !stateArchiveIds.has(tabId)),
-    'archive',
-    guard,
-  );
-  assertTabsUnprotectedIn(
-    scope,
-    state,
-    tabsFile.tabs
-      .filter(
-        (tab) =>
-          tab.autoArchive === true &&
-          state.tabsFile.tabs.find((candidate) => candidate.id === tab.id)
-            ?.autoArchive !== true,
-      )
-      .map((tab) => tab.id),
-    'auto_archive',
-    guard,
-  );
-}
-
-/** The incoming tabs with each stored Primary role kept, read from `state`. */
-function withPreservedPrimaryRoles(
-  tabsFile: ChatTabsFile,
-  state: ChatScopeFiles,
-): ChatTabsFile {
-  return {
-    ...tabsFile,
-    tabs: tabsFile.tabs.map((tab) =>
-      preservePersistedPrimaryRole(tab, findScopeTab(state, tab.id)),
-    ),
-  };
-}
-
-/** The incoming archive entries with each stored Primary role kept. */
-function withPreservedArchivePrimaryRoles(
-  archivesFile: ArchivedChatsFile,
-  state: ChatScopeFiles,
-): ArchivedChatsFile {
-  return {
-    ...archivesFile,
-    archived: archivesFile.archived.map((entry) => ({
-      ...entry,
-      tab: preservePersistedPrimaryRole(
-        entry.tab,
-        findScopeTab(state, entry.tab.id),
-      ),
-    })),
-  };
-}
-
 /** IDs of chat tabs that an incoming tab list turns into file tabs. */
-function chatTabsBecomingFiles(
+export function chatTabsBecomingFiles(
   current: readonly PersistedChatTab[],
   incoming: readonly PersistedChatTab[],
 ): string[] {
@@ -1405,7 +1187,7 @@ function chatTabsBecomingFiles(
     .map((tab) => tab.id);
 }
 
-function preservePersistedPrimaryRole(
+export function preservePersistedPrimaryRole(
   incoming: PersistedChatTab,
   existing: PersistedChatTab | undefined,
 ): PersistedChatTab {
@@ -1450,6 +1232,40 @@ function trustedSendDenyRulesField(
 ): Pick<PersistedChatTab, 'sessionApprovalRules'> {
   const denies = (rules ?? []).filter((rule) => rule.behavior === 'deny');
   return denies.length > 0 ? { sessionApprovalRules: denies } : {};
+}
+
+type TransientRetryLiveness = (target: {
+  projectId: string;
+  worktreeId: string;
+  chatId: string;
+}) => boolean;
+
+let transientRetryLiveness: TransientRetryLiveness = () => false;
+
+/**
+ * Which chats a live automatic retry backs (CAN-7735), registered by the host
+ * that composes the retry scheduler; until one does, none is live.
+ */
+export function setTransientRetryLiveness(
+  liveness: TransientRetryLiveness | null,
+): void {
+  transientRetryLiveness = liveness ?? ((): boolean => false);
+}
+
+function sameTransientRetry(
+  stored: ChatTransientRetryRuntime | undefined,
+  next: ChatTransientRetryRuntime | null,
+): boolean {
+  if (stored === undefined || next === null)
+    return stored === undefined && next === null;
+  return (
+    stored.provider === next.provider &&
+    stored.active === next.active &&
+    stored.attempt === next.attempt &&
+    stored.maxAttempts === next.maxAttempts &&
+    stored.nextRetryAt === next.nextRetryAt &&
+    stored.exhausted === next.exhausted
+  );
 }
 
 /**
@@ -2183,6 +1999,27 @@ function recordUnacceptedTurnEnd(
   };
 }
 
+/** The sentence the window showed for a prompt that was never sent. */
+function unsentPromptErrorRow(
+  chatId: string,
+  userMessageId: string,
+  reason: string,
+  timestamp: number,
+  afterMessageId = userMessageId,
+): ChatCoreMutation {
+  return {
+    type: 'message.upserted',
+    chatId,
+    afterMessageId,
+    message: {
+      id: unsentPromptErrorId(userMessageId),
+      role: 'system',
+      timestamp,
+      blocks: [{ type: 'text', text: reason }],
+    },
+  };
+}
+
 function closeUnacceptedTurnTimer(
   tab: PersistedChatTab,
   userMessageId: string,
@@ -2206,7 +2043,7 @@ function closeUnacceptedTurnTimer(
         chatId: tab.id,
         afterMessageId: userMessageId,
         message: {
-          id: `${userMessageId}-turn-timer`,
+          id: unacceptedTurnTimerId(userMessageId),
           role: 'system',
           timestamp: completedAt,
           blocks: [{ type: 'turn_timer', startedAt, completedAt }],
@@ -2477,6 +2314,70 @@ function turnOverrideRequestFields(
   };
 }
 
+type QuestionSendSettlement =
+  | { kind: 'async'; questionId: string; answers: McpQuestionAnswer[] }
+  | {
+      kind: 'stale';
+      question: PersistedPendingQuestion;
+      answers: McpQuestionAnswer[];
+    };
+
+type AsyncQuestionSend = Extract<QuestionSendSettlement, { kind: 'async' }>;
+type StaleQuestionSend = Extract<QuestionSendSettlement, { kind: 'stale' }>;
+
+function hasDurableQuestionSendOwnership(
+  current: Pick<CanonicalChatState, 'tabsFile' | 'runtimeByChatId'>,
+  chatId: string,
+  userMessageId: string,
+): boolean {
+  const tab = current.tabsFile.tabs.find(
+    (candidate) => candidate.id === chatId,
+  );
+  const ledger = tab?.inputDelivery;
+  if (
+    isInputLedger(ledger) &&
+    ledger.rows.some(
+      (row) =>
+        row.id === userMessageId || row.payload.userMessageId === userMessageId,
+    )
+  )
+    return true;
+  if (tab?.messages.some((message) => message.id === userMessageId))
+    return true;
+  const runtime = current.runtimeByChatId[chatId];
+  return (
+    runtime?.queuedMessageIds.includes(userMessageId) === true ||
+    runtime?.queuedMessages?.some(
+      (message) =>
+        message.request.userMessageId === userMessageId &&
+        message.admitting !== true,
+    ) === true
+  );
+}
+
+function persistedBlockingAnswers(
+  record: PersistedPendingQuestion,
+  answers: readonly McpQuestionAnswer[],
+  useStoredText = false,
+): McpQuestionAnswer[] {
+  return answers.map((answer, index) => {
+    const matched =
+      typeof answer.questionId === 'string' && answer.questionId.length > 0
+        ? record.questions.find(
+            (candidate) => candidate.id === answer.questionId,
+          )
+        : record.questions[index];
+    return {
+      ...answer,
+      ...(matched?.id ? { questionId: matched.id } : {}),
+      ...(useStoredText && matched ? { question: matched.question } : {}),
+      ...(answer.freeformText && (!matched || matched.secret === true)
+        ? { freeformText: '[hidden]' }
+        : {}),
+    };
+  });
+}
+
 function admittedSendRequest(
   scope: ChatScopeKey,
   command: SendMessageCommand,
@@ -2484,7 +2385,7 @@ function admittedSendRequest(
   {
     asyncAnswer,
   }: {
-    asyncAnswer?: { questionId: string; answers: McpQuestionAnswer[] };
+    asyncAnswer?: AsyncQuestionSend;
   },
 ): ChatSendMessageRequest {
   // An automation's own send (CAN-4549) keeps the native send's reading of a
@@ -2624,8 +2525,23 @@ function admittedSendRequest(
       : {}),
     // Claimed at acceptance, by whichever send commits first.
     startsNewTrackedChat: true,
+    // A quick turn keeps the chat's settings here; the turn caps them once
+    // they are resolved (`quickTurnModelConfig`).
+    ...(command.quickTurn === true ? { quickTurn: true as const } : {}),
     ...turnOverrideRequestFields(command.turnOverride, canonical),
+    ...initiationRequestFields(command),
+  };
+}
+
+/** The initiation fields a send carries, shared by its request and banner. */
+function initiationRequestFields(
+  command: SendMessageCommand,
+): Partial<ChatSendMessageRequest> {
+  return {
     ...automationDispatchRequestFields(command.automationDispatch),
+    ...(command.systemInitiation
+      ? { initiationSource: command.systemInitiation.initiationSource }
+      : {}),
   };
 }
 
@@ -2703,48 +2619,6 @@ function awaitingSetupKey(
 
 function chatScopeLifecycleKey(scope: ChatScopeKey): string {
   return `${scope.projectId}\u0000${scope.worktreeId}`;
-}
-
-/** Commands that can start or continue a provider turn in a chat. */
-function isTurnStartingCommand(command: ChatCommand): boolean {
-  return (
-    command.type === 'chat.send_message' ||
-    command.type === 'chat.force_queued_message' ||
-    command.type === 'chat.steer_queued_message' ||
-    command.type === 'chat.input_delivery_action' ||
-    command.type === 'chat.answer_question'
-  );
-}
-
-/**
- * Commands a retired chat scope (a legacy plan chat) refuses: every turn
- * start plus the other commands that write user messages into a chat.
- * Closing, archiving and dismissing stay allowed so old chats can be cleaned
- * up.
- */
-function isRetiredScopeRefusedCommand(
-  command: ChatCommand,
-  scope: ChatScopeKey,
-): boolean {
-  return (
-    isTurnStartingCommand(command) ||
-    command.type === 'chat.commit_terminal_initial_prompt' ||
-    command.type === 'chat.fork_tab' ||
-    command.type === 'chat.import_session' ||
-    // The legacy Pipeline Editor scope (phase 01g3) also starts no new chat,
-    // brings back no archived one, truncates no transcript before Phase 03
-    // migrates it and holds no scheduled send.
-    (isLegacyPipelineEditorScope(scope.projectId, scope.worktreeId) &&
-      (command.type === 'chat.create_tab' ||
-        command.type === 'chat.create_file_tab' ||
-        command.type === 'chat.restore_archive' ||
-        command.type === 'chat.reset_to_point' ||
-        // A settings patch may rename or tune an earlier chat, but holds no
-        // scheduled send there either.
-        (command.type === 'chat.patch_tab_settings' &&
-          'scheduledSendDraft' in command.patch) ||
-        command.type === 'chat.set_scheduled_send_draft'))
-  );
 }
 
 /** A close command that never creates a replacement tab. */
@@ -2935,241 +2809,6 @@ function restoreUserMessage(
   };
 }
 
-function eventMutationId(input: ProviderEventInput): string {
-  if (input.mutationId) return input.mutationId;
-  return createHash('sha256')
-    .update(input.projectId)
-    .update('\u0000')
-    .update(input.worktreeId)
-    .update('\u0000')
-    .update(input.chatId)
-    .update('\u0000')
-    .update(JSON.stringify(input.data))
-    .digest('hex');
-}
-
-function transcriptState(
-  tab: PersistedChatTab,
-  runtime: ChatRuntimeState | undefined,
-): TranscriptReducerState {
-  return {
-    messages: tab.messages,
-    status:
-      runtime?.status === 'failed'
-        ? 'error'
-        : runtime &&
-            ['starting', 'streaming', 'awaiting_input', 'completing'].includes(
-              runtime.status,
-            )
-          ? 'streaming'
-          : 'idle',
-    error: runtime?.error?.message ?? null,
-    planMode: tab.planMode ?? false,
-    ...(tab.providerType ? { providerType: tab.providerType } : {}),
-    ...(tab.sdkSessionId ? { sdkSessionId: tab.sdkSessionId } : {}),
-    ...(tab.model ? { model: tab.model } : {}),
-    ...(tab.usage ? { usage: tab.usage } : {}),
-    ...(tab.agentUsage ? { agentUsage: tab.agentUsage } : {}),
-    ...(tab.claudeConnectorAvailability
-      ? { claudeConnectorAvailability: tab.claudeConnectorAvailability }
-      : {}),
-    ...(tab.llmProviderUsageLimitBanner
-      ? { llmProviderUsageLimitBanner: tab.llmProviderUsageLimitBanner }
-      : {}),
-  };
-}
-
-function mergePromptMessages(
-  messages: readonly PersistedChatMessage[],
-  data: Record<string, unknown>,
-  pendingQuestions: readonly PersistedPendingQuestion[] = [],
-): PersistedChatMessage[] {
-  const next = [...messages];
-  const imported = Array.isArray(data.canopy_persisted_messages)
-    ? data.canopy_persisted_messages
-    : [];
-  for (const candidate of imported) {
-    if (!isPersistedChatMessage(candidate)) continue;
-    const question = pendingQuestions.find(
-      (pending) =>
-        pending.answeredAt !== undefined &&
-        (pending.requestId === data.canopy_async_question_id ||
-          ('answerUserMessageId' in pending &&
-            pending.answerUserMessageId === data.canopy_turn_user_message_id)),
-    );
-    const answers = question?.answers;
-    const message: PersistedChatMessage =
-      question && answers && candidate.id === data.canopy_turn_user_message_id
-        ? {
-            ...candidate,
-            blocks: candidate.blocks.map((block) =>
-              block.type === 'text'
-                ? {
-                    ...block,
-                    asyncQuestionAnswer: {
-                      requestId: question.requestId,
-                      startsTurn: true,
-                      answers,
-                    },
-                    ...(block.steering
-                      ? {
-                          steering: {
-                            ...block.steering,
-                            startsTurn: true,
-                          },
-                        }
-                      : {}),
-                  }
-                : block,
-            ),
-          }
-        : candidate;
-    const index = next.findIndex((current) => current.id === message.id);
-    if (index < 0) next.push(message);
-    else {
-      const existing = next[index];
-      if (!existing) {
-        next.push(message);
-        continue;
-      }
-      const answerBlock = existing.blocks.find(
-        (block) => block.type === 'text' && block.asyncQuestionAnswer,
-      );
-      const asyncQuestionAnswer =
-        answerBlock?.type === 'text'
-          ? answerBlock.asyncQuestionAnswer
-          : undefined;
-      const steering =
-        answerBlock?.type === 'text' ? answerBlock.steering : undefined;
-      const withAnswerDecoration: PersistedChatMessage = asyncQuestionAnswer
-        ? {
-            ...message,
-            blocks: message.blocks.map((block) =>
-              block.type === 'text'
-                ? {
-                    ...block,
-                    asyncQuestionAnswer,
-                    ...(steering
-                      ? {
-                          steering: {
-                            ...steering,
-                            startsTurn: asyncQuestionAnswer.startsTurn,
-                          },
-                        }
-                      : {}),
-                  }
-                : block,
-            ),
-          }
-        : message;
-      const {
-        inputMode: candidateInputMode,
-        userMessageSource: candidateUserMessageSource,
-        timestamp: _candidateTimestamp,
-        ...candidateFields
-      } = withAnswerDecoration;
-      void _candidateTimestamp;
-      const normalized: PersistedChatMessage = {
-        ...candidateFields,
-        timestamp: existing.timestamp,
-        ...(existing.userMessageSource !== undefined
-          ? { userMessageSource: existing.userMessageSource }
-          : candidateUserMessageSource !== undefined
-            ? { userMessageSource: candidateUserMessageSource }
-            : {}),
-        ...(existing.inputMode !== undefined
-          ? { inputMode: existing.inputMode }
-          : candidateInputMode !== undefined && candidateInputMode !== 'typed'
-            ? { inputMode: candidateInputMode }
-            : {}),
-        ...(existing.autoResume !== undefined
-          ? { autoResume: existing.autoResume }
-          : {}),
-        ...(existing.watcherFired !== undefined
-          ? { watcherFired: existing.watcherFired }
-          : {}),
-        ...(existing.attachmentPaths !== undefined
-          ? { attachmentPaths: existing.attachmentPaths }
-          : {}),
-        ...(existing.attachmentPromptContexts !== undefined
-          ? { attachmentPromptContexts: existing.attachmentPromptContexts }
-          : {}),
-        // Another computer's input stays marked (CAN-8335).
-        ...(existing.remoteInput === true ? { remoteInput: true } : {}),
-      };
-      next[index] = isSamePersistedValue(existing, normalized)
-        ? existing
-        : normalized;
-    }
-  }
-  // Only a real user-prompt event establishes a new turn. Queued prompts and
-  // answers may have been submitted during an earlier turn; move their boundary
-  // to the actual dispatch position while retaining structured answer data.
-  const promptIndex = next.findIndex(
-    (message) => message.id === data.canopy_turn_user_message_id,
-  );
-  const prompt = next[promptIndex];
-  if (
-    prompt &&
-    (promptIndex < next.length - 1 ||
-      prompt.blocks.some(
-        (block) =>
-          block.type === 'text' &&
-          block.asyncQuestionAnswer?.startsTurn === false,
-      ))
-  ) {
-    next.splice(promptIndex, 1);
-    next.push({
-      ...prompt,
-      blocks: prompt.blocks.map((block) =>
-        block.type === 'text' && block.asyncQuestionAnswer
-          ? {
-              ...block,
-              asyncQuestionAnswer: {
-                ...block.asyncQuestionAnswer,
-                startsTurn: true,
-              },
-              ...(block.steering
-                ? {
-                    steering: {
-                      ...block.steering,
-                      startsTurn: true,
-                    },
-                  }
-                : {}),
-            }
-          : block,
-      ),
-    });
-  }
-  return next;
-}
-
-/**
- * Structural equality of persisted JSON data, independent of key order and
- * object prototypes; an undefined member is equivalent to an absent one.
- */
-function isSamePersistedValue(left: unknown, right: unknown): boolean {
-  if (Object.is(left, right)) return true;
-  if (Array.isArray(left) || Array.isArray(right)) {
-    return (
-      Array.isArray(left) &&
-      Array.isArray(right) &&
-      left.length === right.length &&
-      left.every((item, index) => isSamePersistedValue(item, right[index]))
-    );
-  }
-  if (!isRecord(left) || !isRecord(right)) return false;
-  const leftKeys = Object.keys(left).filter((key) => left[key] !== undefined);
-  const rightKeys = Object.keys(right).filter(
-    (key) => right[key] !== undefined,
-  );
-  return (
-    leftKeys.length === rightKeys.length &&
-    leftKeys.every((key) => isSamePersistedValue(left[key], right[key]))
-  );
-}
-
 /** Whether a provider runtime patch only advances a recent activity time. */
 function isRecentActivityOnlyRuntime(
   current: ChatRuntimeState | undefined,
@@ -3207,7 +2846,34 @@ function removeAdmittingRuntimeEntry(
     : runtimeWithoutQueuedMessages;
 }
 
+/**
+ * The runtime after one provider event. A chat's automatic retry state
+ * (CAN-7735) is written only by the retry service, so every runtime this
+ * builds keeps the stored value.
+ */
 function runtimeForEvent(
+  current: ChatRuntimeState | undefined,
+  data: unknown,
+  now: number,
+  turnUserMessageId?: string,
+  codexRootThreadId?: string,
+  turnHasVisibleOutput?: boolean,
+): ChatRuntimeState {
+  const next = reduceRuntimeForEvent(
+    current,
+    data,
+    now,
+    turnUserMessageId,
+    codexRootThreadId,
+    turnHasVisibleOutput,
+  );
+  const transientRetry = current?.transientRetry;
+  return transientRetry && next.transientRetry === undefined
+    ? { ...next, transientRetry }
+    : next;
+}
+
+function reduceRuntimeForEvent(
   current: ChatRuntimeState | undefined,
   data: unknown,
   now: number,
@@ -3721,44 +3387,6 @@ function applyTrustedEventMetadata(
   return tab;
 }
 
-const NON_METADATA_TAB_KEYS = new Set([
-  'id',
-  'messages',
-  'createdAt',
-  'kind',
-  'filePath',
-  'role',
-]);
-
-/**
- * Build the smallest canonical mutation for provider-owned tab metadata.
- * Provider reduction intentionally carries the existing transcript alongside
- * metadata, but journaling that whole tab turns every usage/session update
- * into an O(transcript) record. Missing optional fields are encoded as null so
- * replay removes them rather than retaining stale metadata.
- */
-function buildTabMetadataPatch(
-  current: PersistedChatTab,
-  next: PersistedChatTab,
-): ChatTabMetadataPatch {
-  const patch: ChatTabMetadataPatch = {};
-  const keys = new Set([...Object.keys(current), ...Object.keys(next)]);
-  for (const key of Array.from(keys)) {
-    if (!isSafeChatTabMetadataKey(key) || NON_METADATA_TAB_KEYS.has(key)) {
-      continue;
-    }
-    const currentValue: unknown = Reflect.get(current, key);
-    const nextValue: unknown = Reflect.get(next, key);
-    if (isDeepStrictEqual(currentValue, nextValue)) continue;
-    defineChatTabMetadataProperty(
-      patch,
-      key,
-      nextValue === undefined ? null : nextValue,
-    );
-  }
-  return patch;
-}
-
 function canFollowSettledProviderTurn(
   data: Record<string, unknown>,
   turnUserMessageId?: string,
@@ -3801,27 +3429,6 @@ function archiveTurnFence(
     ...(closedTurnId ? { closedTurnId } : {}),
     ...(tab.sdkSessionId ? { providerSessionId: tab.sdkSessionId } : {}),
   };
-}
-
-/**
- * A fresh start for this auto-archive incarnation: not the turn it closed,
- * not a recovered restart, and started after its cutoff. A legacy or unknown
- * fence authorizes no automatic restoration.
- */
-function isFreshArchivedStart(
-  entry: ArchivedChatEntry | undefined,
-  turn: Pick<PersistedChatTurnState, 'current'> | undefined,
-): boolean {
-  const fence = entry?.turnFence;
-  const start = turn?.current;
-  return (
-    entry?.tab.autoArchive === true &&
-    fence?.version === 1 &&
-    start !== undefined &&
-    start.id !== fence.closedTurnId &&
-    start.origin !== 'restart' &&
-    start.startedAtMs > fence.archivedAtMs
-  );
 }
 
 function shouldResumeAutoArchivedChat(data: Record<string, unknown>): boolean {
@@ -4079,6 +3686,8 @@ function withRequiredCodexProposal(
 export class ChatStateService implements ChatStateCommandPort {
   public readonly inputDelivery: ChatInputDeliveryCoordinator;
   private readonly repository: ChatStateRepositoryPort;
+  private readonly scopeRoute: ChatScopeRoute;
+  private readonly revokeScopeSecrets: (scope: ChatScopeKey) => Promise<void>;
   private readonly uninstallScopeResidencyHook: () => void;
   private readonly getChatCloseBlockReasonChecker: () => Promise<ChatCloseBlockReasonChecker>;
   private defaultChatCloseBlockReasonChecker:
@@ -4194,6 +3803,10 @@ export class ChatStateService implements ChatStateCommandPort {
   private readonly pendingQuestionScopes = new Map<
     string,
     ChatScopeKey & { chatId: string }
+  >();
+  private readonly questionSettlementsInFlight = new Map<
+    string,
+    Promise<ChatCommandResult>
   >();
   private readonly pendingChatTabsProjections = new Map<
     string,
@@ -4352,27 +3965,24 @@ export class ChatStateService implements ChatStateCommandPort {
     } else {
       this.getChatCloseBlockReasonChecker =
         (): Promise<ChatCloseBlockReasonChecker> => {
-          // `background-work` imports session-manager, whose provider runtime
-          // graph reaches this service. Keep that graph lazy and resolve it
-          // before entering the synchronous repository transaction callback.
-          this.defaultChatCloseBlockReasonChecker ??= Promise.all([
-            import('../agents/background-work'),
-            import('../integration/claude-terminal-session-service'),
-          ]).then(
-            ([
-              { chatCloseBlockReason },
-              { getClaudeTerminalSessionService },
-            ]): ChatCloseBlockReasonChecker =>
-              (projectId, worktreeId, chatId) =>
-                chatCloseBlockReason(projectId, worktreeId, chatId) ??
-                (getClaudeTerminalSessionService().runningAutomationTurn({
-                  projectId,
-                  worktreeId,
-                  chatId,
-                })
-                  ? 'terminal'
-                  : null),
-          );
+          // The Claude terminal service imports this service. Keep that graph
+          // lazy and resolve it before entering the synchronous repository
+          // transaction callback.
+          this.defaultChatCloseBlockReasonChecker ??=
+            import('../integration/claude-terminal-session-service').then(
+              ({
+                getClaudeTerminalSessionService,
+              }): ChatCloseBlockReasonChecker =>
+                (projectId, worktreeId, chatId) =>
+                  chatCloseBlockReason(projectId, worktreeId, chatId) ??
+                  (getClaudeTerminalSessionService().runningAutomationTurn({
+                    projectId,
+                    worktreeId,
+                    chatId,
+                  })
+                    ? 'terminal'
+                    : null),
+            );
           return this.defaultChatCloseBlockReasonChecker;
         };
     }
@@ -4400,6 +4010,9 @@ export class ChatStateService implements ChatStateCommandPort {
     // vault; the chat storage modules can't load it themselves, because
     // utility workers bundle them too.
     setChatScopeSealedStorageProvider(getWorkflowSealedStorage);
+    this.scopeRoute = options.scopeRoute ?? createChatScopeRoute();
+    this.revokeScopeSecrets =
+      options.revokeScopeSecrets ?? revokeScopeChatSecrets;
     this.repository =
       options.repository ??
       new ChatStateV2Repository({
@@ -4423,11 +4036,7 @@ export class ChatStateService implements ChatStateCommandPort {
         hasLiveDependency: async (scope): Promise<boolean> => {
           // Lazy by design: these local services import the chat-state singleton,
           // so static imports here would reintroduce an initialization cycle.
-          const [{ getActiveChatIds }, { getChatQueueService }] =
-            await Promise.all([
-              import('../agents/session-manager'),
-              import('./chat-queue-service'),
-            ]);
+          const { getChatQueueService } = await import('./chat-queue-service');
           return (
             getActiveChatIds(scope.projectId, scope.worktreeId).length > 0 ||
             getChatQueueService().getWorktreeSnapshots(
@@ -4674,12 +4283,8 @@ export class ChatStateService implements ChatStateCommandPort {
     this.cleanupSession =
       options.cleanupSession ??
       (async (target): Promise<void> => {
-        // Lazy by design: session-manager owns provider sessions that call back
-        // into this service; defer both sides until cleanup is actually needed.
-        const [{ cancelChatTurn }, { destroySession }] = await Promise.all([
-          import('../lib/chat-turn-cancel'),
-          import('../agents/session-manager'),
-        ]);
+        // Lazy by design: chat-turn-cancel reaches back into this service.
+        const { cancelChatTurn } = await import('../lib/chat-turn-cancel');
         try {
           await cancelChatTurn(target);
         } finally {
@@ -4817,13 +4422,10 @@ export class ChatStateService implements ChatStateCommandPort {
         ): Promise<ChatStateCommit> => this.transactWithTurnHandoff(...args),
       },
       options.inputSession ??
-        (async (target): Promise<AgentSession | undefined> => {
-          // Lazy by design: session-manager imports this chat-state singleton;
-          // defer the reverse edge to break that initialization cycle. The
-          // packaged Electron main build exercises this local import path.
-          const { getSession } = await import('../agents/session-manager');
-          return getSession(target.projectId, target.worktreeId, target.chatId);
-        }),
+        ((target): Promise<AgentSession | undefined> =>
+          Promise.resolve().then(() =>
+            getSession(target.projectId, target.worktreeId, target.chatId),
+          )),
       this.authorizeSend,
       options.onInputPickup ??
         (async (target, row, event): Promise<void> => {
@@ -5177,6 +4779,18 @@ export class ChatStateService implements ChatStateCommandPort {
     scope: ChatTurnStateScope,
   ): PersistedChatTurnState | undefined {
     return this.turnHandoff.getState(scope);
+  }
+
+  /**
+   * The `<projectId>/<worktreeId>` of every Bot scope with a chat in a turn,
+   * for a main window that just loaded: a turn parked on the person sends it
+   * no event (CAN-9962). What to read, not who waits.
+   */
+  public workingBotScopes(): string[] {
+    const scopes = new Set<string>();
+    for (const { projectId, worktreeId } of this.turnHandoff.runningScopes())
+      if (isBotProjectId(projectId)) scopes.add(`${projectId}/${worktreeId}`);
+    return [...scopes];
   }
 
   public onTurnStateChange(
@@ -5709,6 +5323,7 @@ export class ChatStateService implements ChatStateCommandPort {
           tab.inputDelivery,
         );
     }
+    await this.clearStaleTransientRetryRuntime(scope);
   }
 
   private async requestPersistedBackgroundSnapshots(
@@ -5753,9 +5368,9 @@ export class ChatStateService implements ChatStateCommandPort {
       if (this.persistedBackgroundSnapshotRequests.has(key)) continue;
       this.persistedBackgroundSnapshotRequests.add(key);
       try {
-        const { requestBackgroundSnapshot } =
-          await import('../agents/claude-turn-lifecycle');
-        requestBackgroundSnapshot({
+        const { claudeRuntime } =
+          await import('@canopy/core-runtime/node/agent/providers/claude');
+        claudeRuntime().requestBackgroundSnapshot({
           provider,
           ...scope,
           chatId: tab.id,
@@ -6248,22 +5863,6 @@ export class ChatStateService implements ChatStateCommandPort {
     return { userMessageId, abandoned };
   }
 
-  /** {@link provisionalTurnIds} of a chat as its current state reports them. */
-  public async provisionalTurnUserMessageIds(
-    target: ChatScopeKey & { chatId: string },
-  ): Promise<ReadonlySet<string>> {
-    const { getChatQueueService } = await import('./chat-queue-service');
-    const state = await this.repository.getState(target, {
-      chatIds: [target.chatId],
-      pageOnly: true,
-    });
-    return provisionalTurnIds(
-      state,
-      target.chatId,
-      getChatQueueService().dispatchingUserMessageId(target),
-    );
-  }
-
   /** Whether a live or auto-archived chat durably contains one message id.
    * A bounded point lookup: it never loads or pages the whole transcript. */
   public hasTranscriptMessage(
@@ -6576,17 +6175,18 @@ export class ChatStateService implements ChatStateCommandPort {
     );
   }
 
+  /**
+   * One search path for every host: the daemon's `core.chat.transcript.search`
+   * also calls `repository.search`, which overlays format 4 stream-backed
+   * cards the way other primary display reads do (CAN-9199 S19).
+   */
   public searchTranscript(
     request: ChatTranscriptSearchRequest,
     signal?: AbortSignal,
   ): Promise<ChatTranscriptSearchResult> {
     if (request.target && request.target.chatId !== request.chatId)
       return Promise.reject(new Error('Unknown child stream'));
-    if (request.target?.kind === 'delegation')
-      return this.repository.search(request, signal);
-    return this.consumeTranscript(request, request.chatId, false, (messages) =>
-      searchTranscriptMessages(messages, request.query, signal),
-    );
+    return this.repository.search(request, signal);
   }
 
   public async getTranscriptPage(
@@ -6953,15 +6553,16 @@ export class ChatStateService implements ChatStateCommandPort {
     // Both host registries depend on the installed chat-state port. Resolve
     // them after repository startup to avoid a circular module initializer.
     const [
-      { getActiveChatIds },
       { getChatQueueService },
       { getClaudeTerminalSessionService },
       { getE2eInjectedLiveTurnChatIds },
     ] = await Promise.all([
-      import('../agents/session-manager'),
       import('./chat-queue-service'),
       import('../integration/claude-terminal-session-service'),
-      import('../lib/e2e-injected-turns'),
+      // Gate the import itself so production never retains the fixture module.
+      __CANOPY_E2E__
+        ? import('../lib/e2e-injected-turns')
+        : { getE2eInjectedLiveTurnChatIds: (): string[] => [] },
     ]);
     const queueService = getChatQueueService();
     const memoryQueueIds = new Map(
@@ -7676,11 +7277,7 @@ export class ChatStateService implements ChatStateCommandPort {
     );
     if (
       retiredReason !== null &&
-      (isReadOnlyWorkflowArchiveScope(
-        requested.projectId,
-        requested.worktreeId,
-      ) ||
-        isRetiredScopeRefusedCommand(requested.command, requested))
+      isRetiredScopeRefusedCommand(requested.command, requested)
     ) {
       // Canonical command hosts (the chat-command IPC, the portal) reach this
       // service directly: refuse a retired scope's command (a legacy plan
@@ -7719,9 +7316,7 @@ export class ChatStateService implements ChatStateCommandPort {
       if (refusal) return refusal;
       throw error;
     }
-    if (envelope.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
-      await this.assertViewerCommandAllowed(envelope);
-    }
+    assertWritableScope(envelope.projectId);
     const lifecycleKey = chatScopeLifecycleKey(envelope);
     const isSendCommand = isTurnStartingCommand(envelope.command);
     if (isSendCommand && !this.isScopeDeletionBlocking(lifecycleKey)) {
@@ -7732,83 +7327,6 @@ export class ChatStateService implements ChatStateCommandPort {
     return this.commandWithinScopeActivity(
       envelope,
       workflowRestoreStart ? { ...options, workflowRestoreStart } : options,
-    );
-  }
-
-  /**
-   * The shared-container viewer scope is read-only content, but its view state
-   * is recipient-local: tab activation, order and read markers, plus file tabs
-   * the recipient opens beside the published chats (the standard file viewer
-   * keeps its tab identity here). Every other command, and any file-tab
-   * command aimed at a published chat, fails closed.
-   */
-  private async assertViewerCommandAllowed(
-    envelope: ChatCommandEnvelope<ChatCommand>,
-  ): Promise<void> {
-    const command = envelope.command;
-    switch (command.type) {
-      case 'chat.activate_tab':
-      case 'chat.reorder_tabs':
-      case 'chat.mark_read':
-      case 'chat.mark_unread':
-      case 'chat.dismiss_attention':
-      case 'chat.create_file_tab':
-        return;
-      case 'chat.patch_tab_settings': {
-        const fileViewKeys = new Set<string>([
-          'fileViewMode',
-          'fileDiffContext',
-          'filePath',
-          'title',
-        ]);
-        if (
-          Object.keys(command.patch).every((key) => fileViewKeys.has(key)) &&
-          (await this.viewerTabsAreFileTabs(envelope, [command.tabId]))
-        ) {
-          return;
-        }
-        break;
-      }
-      case 'chat.close_tab':
-        if (
-          command.mode === 'discard_empty' &&
-          command.replacementTab === undefined &&
-          command.replacementTabId === undefined &&
-          (await this.viewerTabsAreFileTabs(envelope, [command.tabId]))
-        ) {
-          return;
-        }
-        break;
-      case 'chat.close_tabs':
-        if (
-          command.replacementTab === undefined &&
-          command.replacementTabId === undefined &&
-          command.targets.every((target) => target.mode === 'discard_empty') &&
-          (await this.viewerTabsAreFileTabs(
-            envelope,
-            command.targets.map((target) => target.tabId),
-          ))
-        ) {
-          return;
-        }
-        break;
-      default:
-        break;
-    }
-    assertWritableScope(envelope.projectId);
-  }
-
-  private async viewerTabsAreFileTabs(
-    scope: ChatScopeKey,
-    tabIds: readonly string[],
-  ): Promise<boolean> {
-    if (tabIds.length === 0) return false;
-    const { tabs } = await this.getCompatibilityTabs(
-      { projectId: scope.projectId, worktreeId: scope.worktreeId },
-      { chatIds: tabIds, pageOnly: true },
-    );
-    return tabIds.every(
-      (tabId) => tabs.find((tab) => tab.id === tabId)?.kind === 'file',
     );
   }
 
@@ -9274,6 +8792,20 @@ export class ChatStateService implements ChatStateCommandPort {
         ),
       };
     }
+    // A prompt sent again and accepted no longer failed (CAN-9973).
+    const resentId =
+      data.type === CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE &&
+      typeof data.canopy_turn_user_message_id === 'string' &&
+      tab.unacceptedTurnEnds?.[data.canopy_turn_user_message_id]
+        ? data.canopy_turn_user_message_id
+        : undefined;
+    if (resentId !== undefined) {
+      const stale = unacceptedEndRowIds(resentId);
+      base = {
+        ...base,
+        messages: base.messages.filter(({ id }) => !stale.includes(id)),
+      };
+    }
     let messageSequence = 0;
     const createMessageId = (): string =>
       `${input.chatId}:${mutationId}:${messageSequence++}`;
@@ -10338,6 +9870,65 @@ export class ChatStateService implements ChatStateCommandPort {
   }
 
   /**
+   * Records a chat's automatic transient-error retry in its runtime
+   * (CAN-7735), the whole value each time, or clears it with `null`. An
+   * unchanged value commits nothing.
+   */
+  public async commitTransientRetryState(
+    target: { projectId: string; worktreeId: string; chatId: string },
+    state: ChatTransientRetryRuntime | null,
+  ): Promise<void> {
+    await this.repository.transactWith(
+      { projectId: target.projectId, worktreeId: target.worktreeId },
+      (current) => {
+        if (!current.tabsFile.tabs.some((tab) => tab.id === target.chatId))
+          return [];
+        const runtime = current.runtimeByChatId[target.chatId];
+        if (sameTransientRetry(runtime?.transientRetry, state)) return [];
+        const { transientRetry: _stored, ...rest } = runtime ?? {
+          status: 'idle' as const,
+          queuedMessageIds: [],
+        };
+        void _stored;
+        return [
+          {
+            type: 'runtime.patched' as const,
+            chatId: target.chatId,
+            runtime: state ? { ...rest, transientRetry: state } : rest,
+          },
+        ];
+      },
+      { source: 'automation', chatIds: [target.chatId] },
+    );
+  }
+
+  /**
+   * Clears each stored retry state no live retry backs, such as one left by
+   * an earlier run of the app (CAN-7735). A malformed value is dropped too.
+   */
+  public async clearStaleTransientRetryRuntime(
+    scope: ChatScopeKey,
+  ): Promise<void> {
+    const state = await this.repository.getState(scope);
+    const stored = state.tabsFile.tabs.filter(
+      (tab) => state.runtimeByChatId[tab.id]?.transientRetry !== undefined,
+    );
+    if (stored.length === 0) return;
+    for (const tab of stored) {
+      const value = state.runtimeByChatId[tab.id]?.transientRetry;
+      if (
+        isTransientRetryStateEventData({
+          type: TRANSIENT_RETRY_STATE_EVENT_TYPE,
+          ...value,
+        }) &&
+        transientRetryLiveness({ ...scope, chatId: tab.id })
+      )
+        continue;
+      await this.commitTransientRetryState({ ...scope, chatId: tab.id }, null);
+    }
+  }
+
+  /**
    * Saves one side of a voice mode turn (CAN-8468) as a `system` message
    * holding a `voice_turn` block, so the chat's own agent never receives it.
    * Saving the same turn again, or one the person removed, changes nothing.
@@ -10560,35 +10151,11 @@ export class ChatStateService implements ChatStateCommandPort {
     forgetPendingRequest(requestId);
   }
 
-  public async answerPendingQuestion(
+  public getPendingQuestionScope(
     requestId: string,
-    answers: readonly McpQuestionAnswer[],
-    dismiss = false,
-  ): Promise<boolean> {
-    const target = this.pendingQuestionScopes.get(requestId);
-    if (!target) return false;
-    const result = await this.command({
-      schemaVersion: 1,
-      commandId: this.createId(),
-      projectId: target.projectId,
-      worktreeId: target.worktreeId,
-      command: dismiss
-        ? {
-            type: 'chat.dismiss_question',
-            chatId: target.chatId,
-            questionId: requestId,
-          }
-        : {
-            type: 'chat.answer_question',
-            chatId: target.chatId,
-            questionId: requestId,
-            answers: [...answers],
-          },
-    });
-    if (dismiss && result.outcome === 'applied') {
-      this.pendingQuestionScopes.delete(requestId);
-    }
-    return result.outcome === 'applied' || result.outcome === 'already_applied';
+  ): (ChatScopeKey & { chatId: string }) | undefined {
+    const scope = this.pendingQuestionScopes.get(requestId);
+    return scope && { ...scope };
   }
 
   /** Durable correlation before a trusted tool input crosses to a managed terminal. */
@@ -11619,7 +11186,12 @@ export class ChatStateService implements ChatStateCommandPort {
         const dispatchWasReleased =
           !turnActive &&
           previous.status === 'starting' &&
-          (previousDispatchingRow !== undefined || dispatchRowReturnedToQueue);
+          (previousDispatchingRow !== undefined ||
+            dispatchRowReturnedToQueue ||
+            // Its prompt is in the transcript, but it was never sent (CAN-9964).
+            (mutation?.type === 'cancel' &&
+              mutation.keepPromptAsFailed === true &&
+              mutation.request.userMessageId === dispatchedUserMessageId));
         const {
           error: _previousError,
           emptyCompletionRecovery: _previousEmptyCompletionRecovery,
@@ -12069,7 +11641,16 @@ export class ChatStateService implements ChatStateCommandPort {
               : []),
             // A refused prompt that stays is a failed turn (CAN-8775).
             ...(mutation.keepPromptAsFailed
-              ? []
+              ? mutation.lastErrorMessage
+                ? [
+                    unsentPromptErrorRow(
+                      scope.chatId,
+                      mutation.request.userMessageId,
+                      mutation.lastErrorMessage,
+                      this.now(),
+                    ),
+                  ]
+                : []
               : [
                   {
                     type: 'message.removed' as const,
@@ -12439,11 +12020,16 @@ export class ChatStateService implements ChatStateCommandPort {
     scope: ChatScopeKey,
     chatId: string,
     message: PersistedChatMessage,
+    options?: { readonly canAppend?: () => boolean },
   ): Promise<'written' | 'exists' | 'busy' | 'missing'> {
     let outcome: 'written' | 'exists' | 'busy' | 'missing' = 'missing';
     await this.repository.transactWith(
       scope,
       (current, _revision, context) => {
+        if (options?.canAppend && !options.canAppend()) {
+          outcome = 'missing';
+          return [];
+        }
         const tab = current.tabsFile.tabs.find(
           (candidate) => candidate.id === chatId,
         );
@@ -12613,6 +12199,38 @@ export class ChatStateService implements ChatStateCommandPort {
       },
     );
     return commit.state.tabsFile;
+  }
+
+  /**
+   * Updates saved fields of a scope's chats, open and archived, in one
+   * commit, leaving transcripts alone. `update` answers null for a chat to
+   * leave as it is, and may change only what a metadata patch can carry.
+   */
+  public async updateChatsMetadata(
+    scope: ChatScopeKey,
+    update: (tab: PersistedChatTab) => PersistedChatTab | null,
+  ): Promise<void> {
+    await this.repository.transactWith(
+      scope,
+      (current): ChatCoreMutation[] => [
+        ...current.tabsFile.tabs.flatMap((tab): ChatCoreMutation[] => {
+          const next = update(tab);
+          const patch = next && tabMetadataPatch(tab, next);
+          return patch
+            ? [{ type: 'tab.metadata_patched', tabId: tab.id, patch }]
+            : [];
+        }),
+        ...current.archivesFile.archived.flatMap(
+          (entry): ChatCoreMutation[] => {
+            const tab = update(entry.tab);
+            return tab
+              ? [{ type: 'archive.upserted', entry: { ...entry, tab } }]
+              : [];
+          },
+        ),
+      ],
+      { source: 'migration' },
+    );
   }
 
   /** Retire a review before its tracked plan is revised in the plan store. */
@@ -12875,6 +12493,21 @@ export class ChatStateService implements ChatStateCommandPort {
     return (await this.repository.getState(scope, selection)).tabsFile;
   }
 
+  /**
+   * Live tabs read at or past `revision`, a daemon commit to this scope,
+   * through the read-only committed reader: no writer claim on the
+   * daemon-owned files (#13487).
+   */
+  public async getCompatibilityTabsAt(
+    scope: ChatScopeKey,
+    revision: number,
+    selection: ChatReadSelection = {},
+  ): Promise<ChatTabsFile> {
+    return (
+      await this.repository.getCommittedStateAt(scope, revision, selection)
+    ).tabsFile;
+  }
+
   /** Main-internal preflight for operations that can damage a Primary chat. */
   public async assertPrimaryTabsUnprotected(
     scope: ChatScopeKey,
@@ -13073,7 +12706,7 @@ export class ChatStateService implements ChatStateCommandPort {
       },
     );
     // An archived chat's agent secrets go with it, as on the command path
-    // (core-chat-archive-effects.ts).
+    // (core-runtime node/chat/archive-effects).
     await revokeClosedChatSecrets({ ...scope, chatId: entry.tab.id });
     return commit.state.archivesFile;
   }
@@ -13281,156 +12914,6 @@ export class ChatStateService implements ChatStateCommandPort {
         ];
       },
       { source: 'automation' },
-    );
-  }
-
-  public async replaceCompatibilityState(
-    scope: ChatScopeKey,
-    tabsFile: ChatTabsFile,
-    archivesFile: ArchivedChatsFile,
-  ): Promise<void> {
-    const loaded = await this.repository.getState(scope);
-    if (
-      tabsFile.tabs.length === 0 &&
-      archivesFile.archived.length === 0 &&
-      loaded.tabsFile.tabs.length === 0 &&
-      loaded.archivesFile.archived.length === 0
-    ) {
-      return;
-    }
-    const primaryGuard = await import('../bots/primary-chat');
-    // Early, typed refusal; the transaction checks again against its own
-    // state, which is the authoritative check (R1-D01).
-    assertCompatibilityStateUnprotected(
-      scope,
-      loaded,
-      tabsFile,
-      archivesFile,
-      primaryGuard,
-    );
-    this.turnHandoff.invalidateScope(scope);
-    await this.repository.transactWith(
-      scope,
-      (current) => {
-        assertCompatibilityStateUnprotected(
-          scope,
-          current,
-          tabsFile,
-          archivesFile,
-          primaryGuard,
-        );
-        const replacementTabsFile = withPreservedPrimaryRoles(
-          tabsFile,
-          current,
-        );
-        const replacementArchivesFile = withPreservedArchivePrimaryRoles(
-          archivesFile,
-          current,
-        );
-        const mutations: ChatCoreMutation[] = [];
-        const nextTabIds = new Set(
-          replacementTabsFile.tabs.map((tab) => tab.id),
-        );
-        for (const tab of current.tabsFile.tabs) {
-          if (!nextTabIds.has(tab.id)) {
-            mutations.push({ type: 'tab.removed', tabId: tab.id });
-          }
-        }
-        for (const tab of replacementTabsFile.tabs) {
-          const retained =
-            current.tabsFile.tabs.find(
-              (candidate) => candidate.id === tab.id,
-            ) ??
-            current.archivesFile.archived.find(
-              (entry) => entry.tab.id === tab.id,
-            )?.tab;
-          mutations.push({
-            type: 'tab.created',
-            tab: {
-              ...tab,
-              ...(retained?.automaticTitleState
-                ? { automaticTitleState: retained.automaticTitleState }
-                : {}),
-            },
-            replaceTranscript: true,
-          });
-        }
-        if (replacementTabsFile.tabs.length > 0) {
-          mutations.push({
-            type: 'tab.order_changed',
-            tabIds: replacementTabsFile.tabs.map((tab) => tab.id),
-          });
-          mutations.push({
-            type: 'tab.active_changed',
-            activeTabId: nextTabIds.has(replacementTabsFile.activeTabId)
-              ? replacementTabsFile.activeTabId
-              : replacementTabsFile.tabs[0].id,
-            ...(replacementTabsFile.lastActiveEditableChatId
-              ? {
-                  lastActiveEditableChatId:
-                    replacementTabsFile.lastActiveEditableChatId,
-                }
-              : {}),
-            ...(replacementTabsFile.lastActiveChatProvider
-              ? {
-                  lastActiveChatProvider:
-                    replacementTabsFile.lastActiveChatProvider,
-                }
-              : {}),
-          });
-        }
-        const incomingQuestions = new Set(
-          (replacementTabsFile.pendingQuestions ?? []).map(
-            (question) => question.requestId,
-          ),
-        );
-        for (const question of current.tabsFile.pendingQuestions ?? []) {
-          if (!incomingQuestions.has(question.requestId)) {
-            mutations.push({
-              type: 'pending_question.removed',
-              requestId: question.requestId,
-              chatId: question.chatId,
-            });
-          }
-        }
-        for (const question of replacementTabsFile.pendingQuestions ?? []) {
-          mutations.push({ type: 'pending_question.upserted', question });
-        }
-        const nextArchiveIds = new Set(
-          replacementArchivesFile.archived.map((entry) => entry.tab.id),
-        );
-        for (const entry of current.archivesFile.archived) {
-          if (!nextArchiveIds.has(entry.tab.id)) {
-            mutations.push({
-              type: 'archive.removed',
-              archiveEntryId: entry.tab.id,
-              chatId: entry.tab.id,
-            });
-          }
-        }
-        for (const entry of [...replacementArchivesFile.archived].reverse()) {
-          const retained =
-            current.tabsFile.tabs.find((tab) => tab.id === entry.tab.id) ??
-            current.archivesFile.archived.find(
-              (candidate) => candidate.tab.id === entry.tab.id,
-            )?.tab;
-          mutations.push({
-            type: 'archive.upserted',
-            entry: {
-              ...entry,
-              tab: {
-                ...entry.tab,
-                ...(retained?.automaticTitleState
-                  ? { automaticTitleState: retained.automaticTitleState }
-                  : {}),
-              },
-            },
-            replaceTranscript: true,
-          });
-        }
-        return mutations;
-      },
-      { source: 'import', checkpoint: true, fullTranscript: true },
     );
   }
 
@@ -13825,6 +13308,7 @@ export class ChatStateService implements ChatStateCommandPort {
     ...args: Parameters<ChatStateService['copyStorageChatsInternal']>
   ): Promise<void> {
     const [source, destination] = args;
+    this.refuseScopeWritesUnderDaemonRoute(source, destination);
     if (
       isReadOnlyWorkflowArchiveScope(
         destination.projectId,
@@ -13926,6 +13410,7 @@ export class ChatStateService implements ChatStateCommandPort {
     ) => Promise<void>,
     appendToPublishedCapture = false,
   ): Promise<void> {
+    this.refuseScopeWritesUnderDaemonRoute(scope);
     await this.repository.captureScope(
       scope,
       destination,
@@ -13942,6 +13427,7 @@ export class ChatStateService implements ChatStateCommandPort {
     archivesFile: ArchivedChatsFile,
     options: ChatStorageImportOptions = {},
   ): Promise<void> {
+    this.refuseScopeWritesUnderDaemonRoute(scope);
     if (isReadOnlyWorkflowArchiveScope(scope.projectId, scope.worktreeId)) {
       throw new WorkflowChatScopeAccessError();
     }
@@ -13996,14 +13482,23 @@ export class ChatStateService implements ChatStateCommandPort {
     );
   }
 
-  public flushScope(projectId: string, worktreeId: string): Promise<void> {
-    return this.repository.flushScope({ projectId, worktreeId });
-  }
-
-  public flushScopeForArchivedContainerCaptureDuringDeletion(
+  public async flushScope(
     projectId: string,
     worktreeId: string,
   ): Promise<void> {
+    // CAN-9199 S27a: the daemon owns the chat store under the daemon route.
+    // An undecided owner rejects here, before main's repository (Run 4 I1).
+    if (this.scopeRoute.isDaemon({ projectId, worktreeId }))
+      return this.scopeRoute.flush({ projectId, worktreeId });
+    return this.repository.flushScope({ projectId, worktreeId });
+  }
+
+  public async flushScopeForArchivedContainerCaptureDuringDeletion(
+    projectId: string,
+    worktreeId: string,
+  ): Promise<void> {
+    // CAN-9199 S27b: the capture this flush precedes is not served yet.
+    this.refuseScopeWritesUnderDaemonRoute({ projectId, worktreeId });
     return this.repository.flushScope(
       { projectId, worktreeId },
       { allowDuringScopeDeletion: true },
@@ -14104,6 +13599,47 @@ export class ChatStateService implements ChatStateCommandPort {
     scope: ChatScopeKey,
     operation: () => Promise<T>,
   ): Promise<T> {
+    // CAN-9199 S27a: a caller's cleanup writes chat storage here (provider
+    // teardown, archive capture), which the daemon serves only from S27b on.
+    // Refused before any fence, so nothing is left half deleted.
+    this.refuseScopeWritesUnderDaemonRoute(scope);
+    return this.withScopeDeletionLifecycle(scope, operation);
+  }
+
+  /** Whether the daemon owns this scope's chat storage now (scope route). */
+  public isDaemonScope(scope: ChatScopeKey): boolean {
+    return this.scopeRoute.isDaemon(scope);
+  }
+
+  /**
+   * CAN-9909 8a-H SC-5a: the deletion lifecycle for a cleanup whose only chat
+   * storage write is `deleteScope`, which takes the daemon's fenced wipe
+   * under the daemon route. Unlike `runWithScopeDeletionLifecycle` it is not
+   * refused there: it holds main's admission and the daemon's service fence.
+   */
+  public async runWithRoutedScopeDeletionLifecycle<T>(
+    scope: ChatScopeKey,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    return this.withScopeDeletionLifecycle(scope, operation);
+  }
+
+  /**
+   * Under the daemon route, refuses a chat storage write Electron main would
+   * make on a scope the daemon owns: capture, import, copy and the cleanups
+   * that run them inside a fence (CAN-9199 S27b). No I/O.
+   */
+  private refuseScopeWritesUnderDaemonRoute(
+    ...scopes: readonly ChatScopeKey[]
+  ): void {
+    if (scopes.some((scope) => this.scopeRoute.isDaemon(scope)))
+      throw chatScopeWritesUnservedError();
+  }
+
+  private async withScopeDeletionLifecycle<T>(
+    scope: ChatScopeKey,
+    operation: () => Promise<T>,
+  ): Promise<T> {
     if (scope.projectId === CODE_REVIEW_CHAT_PROJECT_ID)
       noteCodeReviewNamespaceEffect('cleanup');
     const lifecycleKey = chatScopeLifecycleKey(scope);
@@ -14113,7 +13649,10 @@ export class ChatStateService implements ChatStateCommandPort {
     );
     try {
       await this.waitForScopeActivityDrain(lifecycleKey);
-      return await operation();
+      // CAN-9199 S27a: the daemon's admission closes too under its route.
+      return this.scopeRoute.isDaemon(scope)
+        ? await this.scopeRoute.withFence(scope, 'service', operation)
+        : await operation();
     } finally {
       const remaining = (this.deletingScopeIds.get(lifecycleKey) ?? 1) - 1;
       if (remaining <= 0) {
@@ -14132,6 +13671,7 @@ export class ChatStateService implements ChatStateCommandPort {
     scope: ChatScopeKey,
     operation: () => Promise<T>,
   ): Promise<T> {
+    // CAN-9199 S27a: refused under the daemon route before any fence (S27b).
     return this.runWithScopeDeletionLifecycle(scope, async () => {
       return this.repository.runWithScopeDeletion(scope, async () => {
         return operation();
@@ -14146,6 +13686,7 @@ export class ChatStateService implements ChatStateCommandPort {
     messageIds: readonly string[],
     allowDuringScopeDeletion = false,
   ): Promise<void> {
+    this.refuseScopeWritesUnderDaemonRoute(scope);
     await this.assertPrimaryTabsUnprotected(scope, [chatId], 'delete');
     await this.repository.transactWith(
       scope,
@@ -14153,10 +13694,24 @@ export class ChatStateService implements ChatStateCommandPort {
         const tab = current.tabsFile.tabs.find(
           (candidate) => candidate.id === chatId,
         );
+        // A send that failed unsent is recorded on the chat it leaves
+        // (CAN-9973); that record is this send's too.
+        const unsentIds = messageIds.filter(
+          (id) => tab?.unacceptedTurnEnds?.[id] === 'failed',
+        );
+        const ownRowIds = [
+          ...messageIds,
+          ...unsentIds.flatMap(unacceptedEndRowIds),
+        ];
+        const runtime = current.runtimeByChatId[chatId];
         if (
           !tab ||
-          current.runtimeByChatId[chatId]?.activeTurn ||
-          tab.messages.some((message) => !messageIds.includes(message.id)) ||
+          (runtime?.activeTurn &&
+            !(
+              runtime.status === 'failed' &&
+              unsentIds.includes(runtime.activeTurn.userMessageId)
+            )) ||
+          tab.messages.some((message) => !ownRowIds.includes(message.id)) ||
           (tab.inputDelivery !== undefined &&
             (!isInputLedger(tab.inputDelivery) ||
               tab.inputDelivery.rows.length > 0))
@@ -14179,6 +13734,34 @@ export class ChatStateService implements ChatStateCommandPort {
    * provider sessions before entering this boundary.
    */
   public async deleteScope(scope: ChatScopeKey): Promise<void> {
+    if (this.scopeRoute.isDaemon(scope)) {
+      // CAN-9199 S27a: the daemon wipes its scope inside its own storage
+      // fence, with the same Primary chat check; the projection and the
+      // chat secrets stay here. Once the daemon confirms the wipe the
+      // secrets go, even if ending the service fence then fails.
+      let wiped = false;
+      try {
+        await this.withScopeDeletionLifecycle(scope, async () => {
+          const removed = await this.scopeRoute.wipe(scope);
+          wiped = true;
+          this.noteScopeRemovedTabs(scope, new Set(removed));
+        });
+      } catch (error) {
+        // CAN-9199 CQ-2c-0: a confirmed wipe is the deletion's outcome. Its
+        // chats are gone and the wipe already discarded their queued sends,
+        // so the service fence's failed end (which the route still reports
+        // as a failure to every other fenced operation) only stays a
+        // diagnostic here.
+        if (!wiped) throw error;
+        logMainProcessWarn(
+          '[chat-state] Ending the service fence after a confirmed scope wipe failed',
+          error,
+        );
+      } finally {
+        if (wiped) await this.revokeScopeSecrets(scope);
+      }
+      return;
+    }
     await this.runWithScopeDeletion(scope, async () => {
       // A whole-scope wipe may remove a Primary chat only after its Bot is
       // deleted (D6). Checked inside the deletion fence and the transaction,
@@ -14229,21 +13812,29 @@ export class ChatStateService implements ChatStateCommandPort {
           },
         );
       await this.repository.deleteEmptyScope(scope);
-      const key = `${scope.projectId}\u0000${scope.worktreeId}`;
-      const active = this.activeChatTabsProjections.get(key);
-      if (
-        active?.generation === (this.projectionGenerationByScope.get(key) ?? 0)
-      ) {
-        active.projection.changedTabIds.forEach((id) => removedTabIds.add(id));
-        active.projection.removedTabIds.forEach((id) => removedTabIds.add(id));
-      }
-      this.scopesAwaitingProjectionReadmission
-        .get(key)
-        ?.forEach((id) => removedTabIds.add(id));
-      this.scopesAwaitingProjectionReadmission.set(key, removedTabIds);
+      this.noteScopeRemovedTabs(scope, removedTabIds);
     });
     // The scope's chats are gone, so are the secrets people gave them.
-    await revokeScopeChatSecrets(scope);
+    await this.revokeScopeSecrets(scope);
+  }
+
+  /** Holds a deleted scope's tabs out of the projection until it is readmitted. */
+  private noteScopeRemovedTabs(
+    scope: ChatScopeKey,
+    removedTabIds: Set<string>,
+  ): void {
+    const key = `${scope.projectId}\u0000${scope.worktreeId}`;
+    const active = this.activeChatTabsProjections.get(key);
+    if (
+      active?.generation === (this.projectionGenerationByScope.get(key) ?? 0)
+    ) {
+      active.projection.changedTabIds.forEach((id) => removedTabIds.add(id));
+      active.projection.removedTabIds.forEach((id) => removedTabIds.add(id));
+    }
+    this.scopesAwaitingProjectionReadmission
+      .get(key)
+      ?.forEach((id) => removedTabIds.add(id));
+    this.scopesAwaitingProjectionReadmission.set(key, removedTabIds);
   }
 
   private async createTab(
@@ -15422,7 +15013,7 @@ export class ChatStateService implements ChatStateCommandPort {
           ...tab,
           model: command.model,
           providerType: command.providerType,
-          modelExplicitlyChosen: true,
+          ...(command.notice ? {} : { modelExplicitlyChosen: true }),
           messages:
             command.notice &&
             !tab.messages.some((message) => message.id === command.notice?.id)
@@ -15568,7 +15159,7 @@ export class ChatStateService implements ChatStateCommandPort {
     scope: ChatScopeKey,
     envelope: ChatCommandEnvelope,
     options: TrustedChatCommandExecutionOptions = {},
-    asyncAnswer?: { questionId: string; answers: McpQuestionAnswer[] },
+    questionSettlement?: QuestionSendSettlement,
   ): Promise<ChatCommandResult> {
     // Every send, an answer's included, starts nothing in a retired scope:
     // refused before the answer or its admission is written.
@@ -15618,7 +15209,7 @@ export class ChatStateService implements ChatStateCommandPort {
           envelope,
           command,
           options,
-          asyncAnswer,
+          questionSettlement,
         ),
       undefined,
       options,
@@ -15691,7 +15282,7 @@ export class ChatStateService implements ChatStateCommandPort {
    * inspection is conservative: failure cannot prove that the provider never
    * accepted the already-claimed input.
    */
-  private async hasDurableAsyncAnswerOwnership(
+  private async hasDurableAnswerOwnership(
     scope: ChatScopeKey,
     chatId: string,
     userMessageId: string,
@@ -15700,31 +15291,7 @@ export class ChatStateService implements ChatStateCommandPort {
       const current = await this.repository.getState(scope, {
         chatIds: [chatId],
       });
-      const tab = current.tabsFile.tabs.find(
-        (candidate) => candidate.id === chatId,
-      );
-      const ledger = tab?.inputDelivery;
-      const row = isInputLedger(ledger)
-        ? ledger.rows.find(
-            (candidate) =>
-              candidate.id === userMessageId ||
-              candidate.payload.userMessageId === userMessageId,
-          )
-        : undefined;
-      // Even a cancelled row can own a queue-restoration or user-edit handoff;
-      // only the absence of a durable row proves no claim crossed this boundary.
-      if (row) return true;
-      if (tab?.messages.some((message) => message.id === userMessageId))
-        return true;
-      const runtime = current.runtimeByChatId[chatId];
-      return (
-        runtime?.queuedMessageIds.includes(userMessageId) === true ||
-        runtime?.queuedMessages?.some(
-          (message) =>
-            message.request.userMessageId === userMessageId &&
-            message.admitting !== true,
-        ) === true
-      );
+      return hasDurableQuestionSendOwnership(current, chatId, userMessageId);
     } catch {
       return true;
     }
@@ -15790,7 +15357,7 @@ export class ChatStateService implements ChatStateCommandPort {
   }
 
   /** Remove only the transient acceptance marker, never a durable queue row. */
-  private async retireAsyncAnswerAdmission(
+  private async retireQuestionSendAdmission(
     scope: ChatScopeKey,
     chatId: string,
     userMessageId: string,
@@ -15821,7 +15388,7 @@ export class ChatStateService implements ChatStateCommandPort {
       { type: 'chat.send_message' }
     >,
     options: TrustedChatCommandExecutionOptions,
-    asyncAnswer?: { questionId: string; answers: McpQuestionAnswer[] },
+    questionSettlement?: QuestionSendSettlement,
   ): Promise<ChatCommandResult> {
     const key = JSON.stringify([
       scope.projectId,
@@ -15846,7 +15413,7 @@ export class ChatStateService implements ChatStateCommandPort {
       envelope,
       command,
       options,
-      asyncAnswer,
+      questionSettlement,
     );
     this.acceptedSendsInFlight.set(key, send);
     try {
@@ -15864,9 +15431,14 @@ export class ChatStateService implements ChatStateCommandPort {
       ChatCommandEnvelope['command'],
       { type: 'chat.send_message' }
     >,
-    options: ChatCommandExecutionOptions,
-    asyncAnswer?: { questionId: string; answers: McpQuestionAnswer[] },
+    options: TrustedChatCommandExecutionOptions,
+    questionSettlement?: QuestionSendSettlement,
   ): Promise<ChatCommandResult> {
+    const asyncAnswer =
+      questionSettlement?.kind === 'async' ? questionSettlement : undefined;
+    const staleAnswer =
+      questionSettlement?.kind === 'stale' ? questionSettlement : undefined;
+    let staleQuestionAtAdmission: PersistedPendingQuestion | undefined;
     const implementation = command.trackedPlanImplementation;
     if (
       implementation !== undefined &&
@@ -15929,6 +15501,18 @@ export class ChatStateService implements ChatStateCommandPort {
           'Only an automation’s own send carries automation dispatch facts.',
         );
     }
+    if (
+      command.systemInitiation &&
+      (command.systemInitiation.origin.kind !== 'system' ||
+        command.automationDispatch ||
+        command.agentSent ||
+        command.agentSenderProvenance ||
+        command.remoteInput)
+    )
+      throw new AgentSenderContextError(
+        'validation_failed',
+        'Only a send main starts on its own carries a system initiation.',
+      );
     command = withTurnOverrideTabSettings(command);
     if (
       command.agentSent ||
@@ -16058,7 +15642,7 @@ export class ChatStateService implements ChatStateCommandPort {
         : undefined;
     if (pendingPlanReviewApproval) {
       if (
-        asyncAnswer ||
+        questionSettlement ||
         command.planMode === true ||
         options.canCommitSend?.() === false ||
         !matchesOpenCodePlanReview(
@@ -16194,18 +15778,43 @@ export class ChatStateService implements ChatStateCommandPort {
             };
             return [];
           }
-          const question = asyncAnswer
-            ? (current.tabsFile.pendingQuestions ?? []).find(
-                (candidate) =>
-                  candidate.chatId === tab.id &&
-                  candidate.requestId === asyncAnswer.questionId,
-              )
-            : undefined;
-          if (asyncAnswer && (!question || question.answeredAt !== undefined)) {
+          const questionId =
+            staleAnswer?.question.requestId ?? asyncAnswer?.questionId;
+          const question =
+            questionId !== undefined
+              ? (current.tabsFile.pendingQuestions ?? []).find(
+                  (candidate) =>
+                    candidate.chatId === tab.id &&
+                    candidate.requestId === questionId,
+                )
+              : undefined;
+          if (
+            questionSettlement &&
+            (!question || question.answeredAt !== undefined)
+          ) {
             precommitResult = {
               outcome: question ? 'already_applied' : 'not_found',
             };
             return [];
+          }
+          if (staleAnswer) {
+            if (isQuestionForOtherOwner(question)) {
+              precommitResult = {
+                outcome: 'rejected',
+                reason: OTHER_QUESTION_OWNER_MESSAGE,
+              };
+              return [];
+            }
+            if (
+              !question ||
+              !isSamePersistedValue(question, staleAnswer.question) ||
+              isPendingRequestOpen(question.requestId) ||
+              isAskUserRequestCancelled(question.requestId)
+            ) {
+              precommitResult = { outcome: 'rejected' };
+              return [];
+            }
+            staleQuestionAtAdmission = question;
           }
           const priorImplementation = tab.trackedPlanImplementation;
           if (
@@ -16306,7 +15915,7 @@ export class ChatStateService implements ChatStateCommandPort {
               tab.executionHarness === 'cursor' ||
               implementationSource === undefined ||
               command.planMode === true ||
-              asyncAnswer
+              questionSettlement
             ) {
               precommitResult = {
                 outcome: 'rejected',
@@ -16346,7 +15955,7 @@ export class ChatStateService implements ChatStateCommandPort {
           const approval = command.planReviewApproval;
           if (
             approval &&
-            (asyncAnswer ||
+            (questionSettlement ||
               command.planMode === true ||
               !matchesOpenCodePlanReview(
                 tab,
@@ -16364,15 +15973,15 @@ export class ChatStateService implements ChatStateCommandPort {
           // Optional additive metadata on the retained answered question lets
           // every native prompt builder recover the answer after durable dequeue,
           // even builders that do not echo the request's asyncQuestionId.
-          const answeredQuestion:
-            | (PersistedPendingQuestion & { answerUserMessageId: string })
-            | undefined =
-            question && asyncAnswer
+          const answeredQuestion =
+            question && questionSettlement
               ? {
                   ...question,
-                  answers: asyncAnswer.answers,
+                  answers: questionSettlement.answers,
                   answeredAt: timestamp,
-                  answerUserMessageId: command.userMessageId,
+                  ...(asyncAnswer
+                    ? { answerUserMessageId: command.userMessageId }
+                    : {}),
                 }
               : undefined;
           const acceptanceMutations: ChatCoreMutation[] = [
@@ -16563,11 +16172,26 @@ export class ChatStateService implements ChatStateCommandPort {
             ...expectedRevisionOption(envelope),
           },
           chatIds: [command.chatId],
-          ...(options.canCommitSend || terminalTurnState
+          ...(options.canCommitSend || terminalTurnState || staleAnswer
             ? {
                 beforePublish: (): void => {
                   if (options.canCommitSend?.() === false)
                     throw new ChatSendAuthorizationRevokedError();
+                  if (staleQuestionAtAdmission) {
+                    if (isQuestionForOtherOwner(staleQuestionAtAdmission))
+                      throw new Error(OTHER_QUESTION_OWNER_MESSAGE);
+                    if (
+                      isPendingRequestOpen(
+                        staleQuestionAtAdmission.requestId,
+                      ) ||
+                      isAskUserRequestCancelled(
+                        staleQuestionAtAdmission.requestId,
+                      )
+                    )
+                      throw new Error(
+                        'The question is no longer eligible for message admission.',
+                      );
+                  }
                   // And once more as it publishes, after storage is prepared.
                   if (terminalDrives(terminalCheckedTab))
                     throw new ChatSendAuthorizationRevokedError(
@@ -16714,17 +16338,28 @@ export class ChatStateService implements ChatStateCommandPort {
       } catch (error) {
         // A remote sender unpaired before its held prompt committed: undo
         // its admission and reject it, as a refused dispatch is (CAN-7877).
-        if (!(error instanceof ChatSendAuthorizationRevokedError)) throw error;
+        if (
+          !staleAnswer &&
+          !(error instanceof ChatSendAuthorizationRevokedError)
+        )
+          throw error;
+        const reason = error instanceof Error ? error.message : String(error);
         const rollback = await this.rollbackAdmission(
           scope,
           envelope,
           command,
           { previousPlanTracking, previousPlanReview },
-          error.message,
+          reason,
           undefined,
+          staleAnswer && { answer: staleAnswer, timestamp },
         );
+        if (rollback.retained)
+          return commandResult(envelope, rollback.revision, 'applied', {
+            entityId: command.chatId,
+            messageId: command.userMessageId,
+          });
         return commandResult(envelope, rollback.revision, 'rejected', {
-          reason: error.message,
+          reason,
         });
       }
       if (installed) {
@@ -16747,7 +16382,7 @@ export class ChatStateService implements ChatStateCommandPort {
         previousPlanTracking,
         previousPlanReview,
       },
-      asyncAnswer,
+      questionSettlement,
       options.canCommitSend,
     );
   }
@@ -17091,13 +16726,13 @@ export class ChatStateService implements ChatStateCommandPort {
           !(await this.repository.hasMutation(
             scope,
             `${command.chatId}:${command.userMessageId}:accepted`,
-          ))
+          )) &&
+          // The queue may have ended it already (CAN-9973).
+          !(await this.hasUnacceptedTurnEnd(scope, command))
         ) {
-          await this.endUnacceptedTurn(
-            scope,
-            command,
+          await this.endUnsentTurn(
+            { ...scope, ...command },
             held.timestamp,
-            'failed',
             error instanceof Error ? error.message : String(error),
           );
         }
@@ -17262,6 +16897,42 @@ export class ChatStateService implements ChatStateCommandPort {
     );
   }
 
+  /** Whether this turn's unaccepted end is recorded, or is being saved. */
+  private async hasUnacceptedTurnEnd(
+    scope: ChatScopeKey,
+    command: { chatId: string; userMessageId: string },
+  ): Promise<boolean> {
+    if (this.unrecordedTurnEnds.has(awaitingSetupKey(scope, command)))
+      return true;
+    const state = await this.repository.getState(scope, {
+      chatIds: [command.chatId],
+    });
+    return (
+      state.tabsFile.tabs.find(({ id }) => id === command.chatId)
+        ?.unacceptedTurnEnds?.[command.userMessageId] !== undefined
+    );
+  }
+
+  /**
+   * Ends a committed prompt that failed before any provider had it, and keeps
+   * the reason after it in the transcript, as the window shows it (CAN-9973).
+   */
+  public endUnsentTurn(
+    request: ChatScopeKey & { chatId: string; userMessageId: string },
+    startedAt: number,
+    reason: string,
+  ): Promise<void> {
+    return this.endUnacceptedTurn(
+      { projectId: request.projectId, worktreeId: request.worktreeId },
+      request,
+      startedAt,
+      'failed',
+      reason,
+      0,
+      true,
+    );
+  }
+
   /**
    * Ends a turn no provider accepted. One commit records how it ended on its
    * chat (`unacceptedTurnEnds`, which turnOutcome reports) and, while no
@@ -17278,12 +16949,25 @@ export class ChatStateService implements ChatStateCommandPort {
     outcome: 'cancelled' | 'failed',
     reason: string,
     attempt = 0,
+    keepsReason = false,
   ): Promise<void> {
     const occurredAt = this.now();
     const endKey = awaitingSetupKey(scope, command);
     this.unrecordedTurnEnds.add(endKey);
     let acceptedMeanwhile = false;
     try {
+      // Sent again and accepted while this save waited to be tried again,
+      // even if a newer prompt was accepted since (CAN-9973).
+      if (
+        attempt > 0 &&
+        (await this.repository.hasMutation(
+          scope,
+          `${command.chatId}:${command.userMessageId}:accepted`,
+        ))
+      ) {
+        this.unrecordedTurnEnds.delete(endKey);
+        return;
+      }
       await this.repository.transactWith(
         scope,
         (current) => {
@@ -17312,8 +16996,26 @@ export class ChatStateService implements ChatStateCommandPort {
             ],
             occurredAt,
           );
+          // The window shows the reason after the turn's closed timer.
+          const lastRowId = ended.mutations
+            .flatMap((mutation) =>
+              mutation.type === 'message.upserted' ? [mutation.message.id] : [],
+            )
+            .pop();
           return [
             ...ended.mutations,
+            ...(keepsReason &&
+            tab.messages.some(({ id }) => id === command.userMessageId)
+              ? [
+                  unsentPromptErrorRow(
+                    tab.id,
+                    command.userMessageId,
+                    reason,
+                    occurredAt,
+                    lastRowId,
+                  ),
+                ]
+              : []),
             ...(ended.runtime !== undefined && ended.runtime !== runtime
               ? [
                   {
@@ -17327,7 +17029,11 @@ export class ChatStateService implements ChatStateCommandPort {
         },
         {
           source: 'provider',
-          mutationId: unacceptedTurnMutationId(command, outcome),
+          // The same prompt can fail unsent again after a Resume, with
+          // another reason; only one end's own retries share an id.
+          mutationId: keepsReason
+            ? `${unacceptedTurnMutationId(command, outcome)}:${startedAt}`
+            : unacceptedTurnMutationId(command, outcome),
           checkpoint: true,
           chatIds: [command.chatId],
         },
@@ -17347,6 +17053,7 @@ export class ChatStateService implements ChatStateCommandPort {
               outcome,
               reason,
               attempt + 1,
+              keepsReason,
             );
           },
           Math.min(1_000 * 2 ** attempt, 30_000),
@@ -17413,9 +17120,7 @@ export class ChatStateService implements ChatStateCommandPort {
     envelope: ChatCommandEnvelope,
     command: SendMessageCommand,
     timestamp: number,
-    asyncAnswer:
-      | { questionId: string; answers: McpQuestionAnswer[] }
-      | undefined,
+    asyncAnswer: AsyncQuestionSend | undefined,
     options: { cancelledBeforeDispatch: boolean; startsTurn: boolean },
     canCommit?: ChatPairingCheck,
   ): Promise<boolean> {
@@ -17464,14 +17169,15 @@ export class ChatStateService implements ChatStateCommandPort {
           !turnAlreadyActive;
         // An automation's own send (CAN-4549) keeps its banner directly ahead
         // of the prompt; the dispatch funnels skip it once the prompt exists.
-        const automationBanner = command.automationDispatch
-          ? buildAutomationInfoMessage(
-              automationDispatchRequestFields(command.automationDispatch),
-              command.userMessageId,
-              tab.messages,
-              timestamp,
-            )
-          : null;
+        const automationBanner =
+          command.automationDispatch || command.systemInitiation
+            ? buildAutomationInfoMessage(
+                initiationRequestFields(command),
+                command.userMessageId,
+                tab.messages,
+                timestamp,
+              )
+            : null;
         const mutations: ChatCoreMutation[] = [
           ...(automationBanner &&
           !tab.messages.some(({ id }) => id === automationBanner.id)
@@ -17563,14 +17269,27 @@ export class ChatStateService implements ChatStateCommandPort {
     },
     reason: string,
     retryAttempt: number | undefined,
-  ): Promise<{ revision: number }> {
-    return this.repository.transactWith(
+    stale?: { answer: StaleQuestionSend; timestamp: number },
+  ): Promise<{ revision: number; retained: boolean }> {
+    let retained = false;
+    const commit = await this.repository.transactWith(
       scope,
       (current): ChatCoreMutation[] => {
         const tab = current.tabsFile.tabs.find(
           (candidate) => candidate.id === command.chatId,
         );
         if (!tab) return [];
+        if (
+          stale &&
+          hasDurableQuestionSendOwnership(
+            current,
+            tab.id,
+            command.userMessageId,
+          )
+        ) {
+          retained = true;
+          return [];
+        }
         const mutations: ChatCoreMutation[] = tab.messages.some(
           (message) => message.id === command.userMessageId,
         )
@@ -17619,6 +17338,26 @@ export class ChatStateService implements ChatStateCommandPort {
           runtime,
           command.userMessageId,
         );
+        if (stale && runtimeAfterAdmission !== runtime) {
+          const question = current.tabsFile.pendingQuestions?.find(
+            (candidate) =>
+              candidate.chatId === tab.id &&
+              candidate.requestId === stale.answer.question.requestId,
+          );
+          if (
+            question &&
+            question.answeredAt === stale.timestamp &&
+            isSamePersistedValue(question.answers, stale.answer.answers)
+          ) {
+            const { answeredAt, answers, ...unanswered } = question;
+            void answeredAt;
+            void answers;
+            mutations.push({
+              type: 'pending_question.upserted',
+              question: unanswered,
+            });
+          }
+        }
         if (runtimeAfterAdmission && runtimeAfterAdmission !== runtime) {
           mutations.push({
             type: 'runtime.patched',
@@ -17640,6 +17379,7 @@ export class ChatStateService implements ChatStateCommandPort {
         chatIds: [command.chatId],
       },
     );
+    return { revision: commit.revision, retained };
   }
 
   private async dispatchAdmitted(
@@ -17656,9 +17396,13 @@ export class ChatStateService implements ChatStateCommandPort {
       /** The review a plan-approving send cleared at admission. */
       previousPlanReview?: ChatTabMetadataPatch;
     },
-    asyncAnswer?: { questionId: string; answers: McpQuestionAnswer[] },
+    questionSettlement?: QuestionSendSettlement,
     canCommit?: ChatPairingCheck,
   ): Promise<ChatCommandResult> {
+    const asyncAnswer =
+      questionSettlement?.kind === 'async' ? questionSettlement : undefined;
+    const staleAnswer =
+      questionSettlement?.kind === 'stale' ? questionSettlement : undefined;
     const { request, timestamp } = admitted;
     let { installedStartingRuntime } = admitted;
     const commitImmediatePrompt = async (options: {
@@ -17678,6 +17422,7 @@ export class ChatStateService implements ChatStateCommandPort {
       )
         installedStartingRuntime = true;
     };
+    let dispatchFailure: string | undefined;
     try {
       // Answers use the same queue-aware dispatch hook as every other input.
       // It owns active-session delivery and calls the prompt commit only after
@@ -17689,7 +17434,7 @@ export class ChatStateService implements ChatStateCommandPort {
         canCommit,
       );
       if (asyncAnswer) {
-        await this.retireAsyncAnswerAdmission(
+        await this.retireQuestionSendAdmission(
           scope,
           command.chatId,
           command.userMessageId,
@@ -17766,7 +17511,7 @@ export class ChatStateService implements ChatStateCommandPort {
       const reason = error instanceof Error ? error.message : String(error);
       if (asyncAnswer) {
         if (
-          await this.hasDurableAsyncAnswerOwnership(
+          await this.hasDurableAnswerOwnership(
             scope,
             command.chatId,
             command.userMessageId,
@@ -17888,7 +17633,20 @@ export class ChatStateService implements ChatStateCommandPort {
           admitted,
           reason,
           retryAttempt,
+          staleAnswer && { answer: staleAnswer, timestamp },
         );
+        if (rollback.retained) {
+          await this.retireQuestionSendAdmission(
+            scope,
+            command.chatId,
+            command.userMessageId,
+            `${this.mutationKeyOf(envelope)}:answer-admission-retained`,
+          ).catch(() => undefined);
+          return commandResult(envelope, rollback.revision, 'applied', {
+            entityId: command.chatId,
+            messageId: command.userMessageId,
+          });
+        }
         return commandResult(envelope, rollback.revision, 'rejected', {
           reason,
         });
@@ -17966,6 +17724,7 @@ export class ChatStateService implements ChatStateCommandPort {
             chatIds: [command.chatId],
           },
         );
+        dispatchFailure = reason;
       } else {
         await this.endUnacceptedTurn(
           scope,
@@ -17974,6 +17733,7 @@ export class ChatStateService implements ChatStateCommandPort {
           'failed',
           reason,
         );
+        dispatchFailure = reason;
         if (command.agentSenderProvenance)
           await this.repository.transactWith(
             scope,
@@ -17996,6 +17756,9 @@ export class ChatStateService implements ChatStateCommandPort {
     return commandResult(envelope, revision, 'applied', {
       entityId: command.chatId,
       messageId: command.userMessageId,
+      ...(dispatchFailure === undefined
+        ? {}
+        : { turnDispatch: 'failed' as const, reason: dispatchFailure }),
     });
   }
 
@@ -18419,6 +18182,45 @@ export class ChatStateService implements ChatStateCommandPort {
         'rejected',
       );
     }
+    const key = JSON.stringify([
+      scope.projectId,
+      scope.worktreeId,
+      command.chatId,
+      command.questionId,
+    ]);
+    for (
+      let previous = this.questionSettlementsInFlight.get(key);
+      previous;
+      previous = this.questionSettlementsInFlight.get(key)
+    ) {
+      await previous.catch(() => undefined);
+    }
+    const settlement = this.settleQuestion(
+      scope,
+      envelope,
+      command,
+      dismiss,
+      options,
+    );
+    this.questionSettlementsInFlight.set(key, settlement);
+    try {
+      return await settlement;
+    } finally {
+      if (this.questionSettlementsInFlight.get(key) === settlement)
+        this.questionSettlementsInFlight.delete(key);
+    }
+  }
+
+  private async settleQuestion(
+    scope: ChatScopeKey,
+    envelope: ChatCommandEnvelope,
+    command: Extract<
+      ChatCommand,
+      { type: 'chat.answer_question' | 'chat.dismiss_question' }
+    >,
+    dismiss: boolean,
+    options: TrustedChatCommandExecutionOptions,
+  ): Promise<ChatCommandResult> {
     const remoteRefusal = await this.refuseRemoteQuestionAnswer(
       scope,
       envelope,
@@ -18522,8 +18324,77 @@ export class ChatStateService implements ChatStateCommandPort {
               },
             },
             options,
-            { questionId: pending.requestId, answers },
+            { kind: 'async', questionId: pending.requestId, answers },
           );
+        }
+        if (
+          pending &&
+          !secretRequest &&
+          options.staleQuestionSettlement === true &&
+          options.answeredByPerson === true &&
+          options.agentSent === undefined &&
+          options.remoteController !== true &&
+          options.remoteInput !== true &&
+          options.canCommitSend === undefined &&
+          !isPendingRequestOpen(pending.requestId)
+        ) {
+          if (pending.answeredAt !== undefined)
+            return commandResult(
+              envelope,
+              await this.repository.getRevision(scope),
+              'already_applied',
+            );
+          if (
+            command.answers.length !== pending.questions.length ||
+            command.answers.some(
+              (answer, index) =>
+                !answer ||
+                !Array.isArray(answer.selectedOptions) ||
+                answer.selectedOptions.some(
+                  (option) => typeof option !== 'string',
+                ) ||
+                (answer.freeformText !== undefined &&
+                  typeof answer.freeformText !== 'string') ||
+                (answer.questionId !== undefined &&
+                  answer.questionId !== pending.questions[index]?.id),
+            )
+          )
+            throw new Error('Invalid question answer');
+          const error = validateQuestionControlAnswers(
+            pending.questions,
+            command.answers,
+          );
+          if (error) throw new Error(error);
+          const answers = persistedBlockingAnswers(
+            pending,
+            command.answers,
+            true,
+          );
+          const result = await this.sendMessage(
+            scope,
+            {
+              ...envelope,
+              command: {
+                type: 'chat.send_message',
+                chatId: command.chatId,
+                userMessageId: `answer-${envelope.commandId}`,
+                text: formatAskUserAnswers(answers),
+              },
+            },
+            options,
+            { kind: 'stale', question: pending, answers },
+          );
+          if (result.outcome !== 'applied') return result;
+          this.observeTurnPause({
+            ...scope,
+            chatId: command.chatId,
+            type: 'PauseClosed',
+            ownerKind: 'question',
+            ownerId: pending.requestId,
+            atMs: this.now(),
+          });
+          const accepted = { ...result, sentAsMessage: true as const };
+          return accepted;
         }
       }
       const pauseQuestion = (state.tabsFile.pendingQuestions ?? []).find(
@@ -18543,7 +18414,13 @@ export class ChatStateService implements ChatStateCommandPort {
       // A local answer's commit carries the closed pause. A guarded one
       // closes it only once the answer has committed: an observation queued
       // here would still be saved after a refusal.
-      if (!canCommit && !ownerBound) this.observeTurnPause(pauseClosed);
+      const closePauseAfterCommit =
+        canCommit !== undefined ||
+        ownerBound ||
+        (dismiss &&
+          pauseQuestion !== undefined &&
+          !isPendingRequestOpen(pauseQuestion.requestId));
+      if (!closePauseAfterCommit) this.observeTurnPause(pauseClosed);
       const commit = await this.transactWithTurnHandoff(
         scope,
         (current) => {
@@ -18558,6 +18435,15 @@ export class ChatStateService implements ChatStateCommandPort {
           question = currentQuestion;
           if (!currentQuestion) {
             noOpOutcome = 'not_found';
+            return [];
+          }
+          if (
+            options.secretRequestSettlement !== true &&
+            currentQuestion.questions.some(
+              (entry) => entry.secretRequest !== undefined,
+            )
+          ) {
+            noOpOutcome = 'rejected';
             return [];
           }
           if (
@@ -18601,33 +18487,7 @@ export class ChatStateService implements ChatStateCommandPort {
           }
           const persistedAnswers =
             command.type === 'chat.answer_question'
-              ? command.answers.map((answer, index) => {
-                  const suppliedQuestionId =
-                    typeof answer.questionId === 'string' &&
-                    answer.questionId.length > 0
-                      ? answer.questionId
-                      : undefined;
-                  const matchedQuestion = suppliedQuestionId
-                    ? currentQuestion.questions.find(
-                        (candidate) => candidate.id === suppliedQuestionId,
-                      )
-                    : currentQuestion.questions[index];
-                  const persistedAnswer =
-                    typeof matchedQuestion?.id === 'string' &&
-                    matchedQuestion.id.length > 0
-                      ? { ...answer, questionId: matchedQuestion.id }
-                      : answer;
-                  if (!answer.freeformText) {
-                    return persistedAnswer;
-                  }
-                  if (
-                    matchedQuestion !== undefined &&
-                    matchedQuestion.secret !== true
-                  ) {
-                    return persistedAnswer;
-                  }
-                  return { ...persistedAnswer, freeformText: '[hidden]' };
-                })
+              ? persistedBlockingAnswers(currentQuestion, command.answers)
               : [];
           return dismiss && currentQuestion.delivery !== 'async'
             ? [
@@ -18689,7 +18549,7 @@ export class ChatStateService implements ChatStateCommandPort {
         undefined,
         false,
         undefined,
-        canCommit !== undefined || ownerBound,
+        closePauseAfterCommit,
       );
       if (noOpOutcome) {
         return commandResult(envelope, commit.revision, noOpOutcome, {
@@ -18702,7 +18562,7 @@ export class ChatStateService implements ChatStateCommandPort {
       }
       if (
         commit.applied &&
-        (canCommit || ownerBound) &&
+        closePauseAfterCommit &&
         question.delivery !== 'async'
       )
         this.observeTurnPause(pauseClosed);
@@ -19087,12 +18947,8 @@ export class ChatStateService implements ChatStateCommandPort {
       await this.cleanupClosedChatSession({ ...scope, chatId: tabId });
       return;
     }
-    // session-manager owns provider sessions that call back into this service.
-    const [{ markChatSessionIdle }, { releaseArchivedChatSessionWhenIdle }] =
-      await Promise.all([
-        import('../agents/session-manager'),
-        import('../lib/archived-chat-session-release'),
-      ]);
+    const { releaseArchivedChatSessionWhenIdle } =
+      await import('../lib/archived-chat-session-release');
     markChatSessionIdle(scope.projectId, scope.worktreeId, tabId);
     releaseArchivedChatSessionWhenIdle({ ...scope, chatId: tabId }, this);
   }
@@ -19720,15 +19576,15 @@ export class ChatStateService implements ChatStateCommandPort {
     chatId: string,
   ): Promise<() => boolean> {
     const [
-      { getActiveChatIds },
       { getChatQueueService },
       { getClaudeTerminalSessionService },
       { getE2eInjectedLiveTurnChatIds },
     ] = await Promise.all([
-      import('../agents/session-manager'),
       import('./chat-queue-service'),
       import('../integration/claude-terminal-session-service'),
-      import('../lib/e2e-injected-turns'),
+      __CANOPY_E2E__
+        ? import('../lib/e2e-injected-turns')
+        : { getE2eInjectedLiveTurnChatIds: (): string[] => [] },
     ]);
     return () => {
       const terminal = getClaudeTerminalSessionService().getState(
@@ -19907,6 +19763,25 @@ export class ChatStateService implements ChatStateCommandPort {
           : source.messages.length - 1;
         if (atIndex < 0) {
           missingSourceOrAnchor = true;
+          return [];
+        }
+        // The renderer anchors on its last visible row. Hidden trailing rows
+        // do not invalidate the summary; a visible append while dispatch waits does.
+        if (
+          remoteContinuation === undefined &&
+          command.cloneMode === 'continuation' &&
+          command.destinationTab?.forkedFrom?.continuedFromProvider !==
+            undefined &&
+          source.messages
+            .slice(atIndex + 1)
+            .some((_, offset) =>
+              isPersistedChatMessageVisible(
+                source.messages,
+                atIndex + 1 + offset,
+              ),
+            )
+        ) {
+          handoffRefusal = { reason: CONTINUATION_SUMMARY_STALE_MESSAGE };
           return [];
         }
         handoffRefusal = primaryHandoff?.refusal(source, atIndex) ?? null;
@@ -20456,61 +20331,16 @@ export class ChatStateService implements ChatStateCommandPort {
         error,
       );
     }
-    const transcriptResetChatIds =
-      commit.transcriptResets === undefined
-        ? new Set(
-            commit.record.mutations.flatMap((mutation) =>
-              mutation.type === 'messages.replaced' ||
-              mutation.type === 'message.removed'
-                ? [mutation.chatId]
-                : [],
-            ),
-          )
-        : new Set(commit.transcriptResets);
-    const event: ChatStateChangedEvent = {
-      schemaVersion: 1,
-      eventId: this.createId(),
-      occurredAt: commit.record.occurredAt,
-      projectId: commit.projectId,
-      worktreeId: commit.worktreeId,
-      baseRevision: commit.baseRevision,
-      revision: commit.revision,
-      changes: [
-        ...projectChatStateChanges(commit.record.mutations, {
-          snapshot: commit.state,
-          ...(commit.markerRaisedChatIds
-            ? { markerRaisedChatIds: commit.markerRaisedChatIds }
-            : {}),
-        }),
-        ...(commit.cardChanges ?? []),
-        ...(commit.initiatedChanges ?? []),
-        ...commit.state.tabsFile.tabs.flatMap((tab) =>
-          tab.transcript && changedTabIds.has(tab.id)
-            ? [
-                {
-                  type: 'transcript.updated' as const,
-                  chatId: tab.id,
-                  transcript: tab.transcript,
-                  reset: transcriptResetChatIds.has(tab.id),
-                },
-              ]
-            : [],
-        ),
-      ],
-    };
-    // An advance that changed nothing a window shows still carries a change:
-    // its chat's unchanged transcript descriptor. Applying it is a no-op, and
-    // the event keeps subscribers' revision chain whole, so they do not
-    // resync (`ChatStateCommit.advancedChatIds`).
-    if (event.changes.length === 0)
-      for (const tab of commit.state.tabsFile.tabs)
-        if (tab.transcript && commit.advancedChatIds?.includes(tab.id))
-          event.changes.push({
-            type: 'transcript.updated',
-            chatId: tab.id,
-            transcript: tab.transcript,
-            reset: false,
-          });
+    // The shared projection (CAN-9199 S26) the daemon chat host also
+    // publishes; an advance that changed nothing a window shows still carries
+    // its chat's unchanged transcript descriptor
+    // (`ChatStateCommit.advancedChatIds`).
+    const event = chatStateChangedEventFromCommit(
+      commit,
+      this.createId(),
+      toArchivedChatSummary,
+      changedTabIds,
+    );
     wait.phase('subscriber_publication');
     for (const listener of Array.from(this.listeners)) {
       try {
@@ -20573,7 +20403,11 @@ export class ChatStateService implements ChatStateCommandPort {
       pending.removedTabIds.add(id);
     }
     if (!this.runningChatTabsProjections.has(key)) {
-      queueMicrotask(() => void this.drainChatTabsProjections(key));
+      // Nothing awaits the projections, so they may wait for locks the
+      // committing caller holds (CAN-7661).
+      outsideW5LockFreeStep(() =>
+        queueMicrotask(() => void this.drainChatTabsProjections(key)),
+      );
     }
   }
 

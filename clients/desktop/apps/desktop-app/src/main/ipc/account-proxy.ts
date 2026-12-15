@@ -12,6 +12,7 @@ import type {
 import { accountProxyRemoteSignInFor } from '../account-proxy/remote-sign-in';
 import { validateId } from '../lib/validation';
 import { registerIpcHandler } from './register';
+import { buildChatSessionKey } from '@canopy/core-runtime/node/agent/session';
 
 const MAX_URL_LENGTH = 2048;
 const MAX_KEY_LENGTH = 4096;
@@ -158,15 +159,11 @@ export function registerAccountProxyHandlers(): void {
     IPC_CHANNELS.accountProxySessionAccounts,
     async (_event, request: unknown) => {
       const chat = parseChatRequest(request);
-      const [
-        { getAccountProxySessionAccounts },
-        { findAccountProxyAccount },
-        { buildChatSessionKey },
-      ] = await Promise.all([
-        import('../account-proxy/attribution'),
-        import('../account-proxy/service'),
-        import('../agents/session-key'),
-      ]);
+      const [{ getAccountProxySessionAccounts }, { findAccountProxyAccount }] =
+        await Promise.all([
+          import('../account-proxy/attribution'),
+          import('../account-proxy/service'),
+        ]);
       return getAccountProxySessionAccounts(
         buildChatSessionKey(chat.projectId, chat.worktreeId, chat.chatId),
         findAccountProxyAccount,

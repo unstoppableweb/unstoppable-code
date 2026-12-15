@@ -25,6 +25,7 @@
 #include <spawn.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
@@ -1763,6 +1764,594 @@ done:
   return make_bool(env, true);
 }
 
+#define CONFINED_WRITE_MAX_SEGMENTS 64
+#define CONFINED_WRITE_MAX_BYTES (8u * 1024u * 1024u)
+
+static bool write_all_fd(int fd, const uint8_t *data, size_t length,
+                         const char **code) {
+  size_t written = 0;
+  while (written < length) {
+    ssize_t step = write(fd, data + written, length - written);
+    if (step < 0) {
+      if (errno == EINTR) continue;
+      *code = memory_errno_code(errno);
+      return false;
+    }
+    if (step == 0) {
+      *code = "EIO";
+      return false;
+    }
+    written += (size_t)step;
+  }
+  return true;
+}
+
+static bool deadline_expired(double deadline_ms) {
+  if (!(deadline_ms > 0.0)) return false;
+  struct timespec now;
+  if (clock_gettime(CLOCK_REALTIME, &now) != 0) return false;
+  double now_ms = (double)now.tv_sec * 1000.0 + (double)now.tv_nsec / 1e6;
+  return now_ms >= deadline_ms;
+}
+
+typedef struct {
+  napi_async_work work;
+  napi_deferred deferred;
+  napi_ref cancel_ref;
+  const uint8_t *cancel_ptr;
+  char *anchor;
+  char *expected_root;
+  char **dirs;
+  size_t dir_count;
+  char *filename;
+  char *temp_name;
+  uint8_t *content;
+  size_t content_len;
+  double deadline_ms;
+  const char *code;
+} confined_write_job;
+
+static bool confined_write_cancelled(const confined_write_job *job) {
+  return job->cancel_ptr != NULL &&
+         __atomic_load_n(job->cancel_ptr, __ATOMIC_ACQUIRE) != 0;
+}
+
+static void confined_write_free(confined_write_job *job) {
+  if (!job) return;
+  free(job->anchor);
+  free(job->expected_root);
+  free_vector(job->dirs);
+  free(job->filename);
+  free(job->temp_name);
+  free(job->content);
+  free(job);
+}
+
+static bool revalidate_confined_chain(const char *anchor,
+                                      const char *expected_root, char **dirs,
+                                      size_t dir_count, const int *opened_fds,
+                                      const dev_t *dir_dev,
+                                      const ino_t *dir_ino) {
+  int check_fd = open(anchor, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (check_fd < 0) return false;
+  struct stat st;
+  if (fstat(check_fd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_nlink == 0 ||
+      (st.st_mode & S_IWOTH) != 0 || st.st_dev != dir_dev[0] ||
+      st.st_ino != dir_ino[0] || !memory_identity(&st, expected_root)) {
+    close(check_fd);
+    return false;
+  }
+  for (size_t i = 0; i < dir_count; i++) {
+    int next_fd = openat(check_fd, dirs[i],
+                         O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    close(check_fd);
+    if (next_fd < 0) return false;
+    if (fstat(next_fd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_nlink == 0 ||
+        (st.st_mode & S_IWOTH) != 0 || st.st_dev != dir_dev[i + 1] ||
+        st.st_ino != dir_ino[i + 1]) {
+      close(next_fd);
+      return false;
+    }
+    check_fd = next_fd;
+  }
+  close(check_fd);
+  for (size_t i = 0; i <= dir_count; i++) {
+    if (fstat(opened_fds[i], &st) != 0 || !S_ISDIR(st.st_mode) ||
+        st.st_nlink == 0 || (st.st_mode & S_IWOTH) != 0 ||
+        st.st_dev != dir_dev[i] || st.st_ino != dir_ino[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static int renameat_noreplace(int dirfd, const char *from, const char *to) {
+#if defined(__APPLE__)
+  return renameatx_np(dirfd, from, dirfd, to, RENAME_EXCL);
+#elif defined(__linux__) && defined(SYS_renameat2)
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1U << 0)
+#endif
+  return (int)syscall(SYS_renameat2, dirfd, from, dirfd, to,
+                      (unsigned int)RENAME_NOREPLACE);
+#else
+  (void)dirfd;
+  (void)from;
+  (void)to;
+  errno = ENOSYS;
+  return -1;
+#endif
+}
+
+// Creates a new directory with atomically proven creator identity by staging
+// a private 0700 directory, capturing its fd + (st_dev, st_ino) while private,
+// and installing it with no-replace semantics (renameatx_np RENAME_EXCL on
+// Darwin, renameat2 RENAME_NOREPLACE on Linux). Only directories installed via
+// this no-replace path set `*out_created = true` for rollback reclamation.
+static int create_or_open_dir_confined(const char *anchor,
+                                       const char *expected_root, char **dirs,
+                                       size_t seg_idx, const int *opened_fds,
+                                       const dev_t *dir_dev,
+                                       const ino_t *dir_ino,
+                                       const char *temp_name, int *out_fd,
+                                       struct stat *out_st, bool *out_created) {
+  int parent_fd = opened_fds[seg_idx];
+  const char *name = dirs[seg_idx];
+  *out_fd = -1;
+  *out_created = false;
+  if (!revalidate_confined_chain(anchor, expected_root, dirs, seg_idx,
+                                 opened_fds, dir_dev, dir_ino)) {
+    return -2;
+  }
+  char stage_name[256];
+  int formatted =
+      snprintf(stage_name, sizeof stage_name, ".d.%zu.%s", seg_idx, temp_name);
+  if (formatted > 0 && (size_t)formatted < sizeof stage_name &&
+      strcmp(stage_name, name) != 0 && mkdirat(parent_fd, stage_name, 0700) == 0) {
+    int stage_fd = openat(parent_fd, stage_name,
+                          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat stage_st;
+    // Empty directories report st_nlink == 1 on Btrfs/APFS/FUSE and 2 on
+    // ext4/XFS; require st_nlink > 0 so unlinked directories are refused while
+    // every POSIX filesystem is supported.
+    bool stage_ok = stage_fd >= 0 && fstat(stage_fd, &stage_st) == 0 &&
+                    S_ISDIR(stage_st.st_mode) &&
+                    (stage_st.st_mode & S_IWOTH) == 0 &&
+                    stage_st.st_uid == geteuid() && stage_st.st_nlink > 0;
+    if (stage_ok) {
+      if (renameat_noreplace(parent_fd, stage_name, name) == 0) {
+        *out_fd = stage_fd;
+        *out_st = stage_st;
+        *out_created = true;
+        return 0;
+      }
+      int saved_errno = errno;
+      struct stat rb_st;
+      if (revalidate_confined_chain(anchor, expected_root, dirs, seg_idx,
+                                    opened_fds, dir_dev, dir_ino) &&
+          fstatat(parent_fd, stage_name, &rb_st, AT_SYMLINK_NOFOLLOW) == 0 &&
+          S_ISDIR(rb_st.st_mode) && rb_st.st_dev == stage_st.st_dev &&
+          rb_st.st_ino == stage_st.st_ino) {
+        unlinkat(parent_fd, stage_name, AT_REMOVEDIR);
+      }
+      close(stage_fd);
+      if (saved_errno == EEXIST) {
+        int existing = openat(parent_fd, name,
+                              O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (existing < 0) return -1;
+        if (fstat(existing, out_st) != 0 || !S_ISDIR(out_st->st_mode) ||
+            (out_st->st_mode & S_IWOTH) != 0) {
+          close(existing);
+          errno = EACCES;
+          return -2;
+        }
+        *out_fd = existing;
+        return 0;
+      }
+      if (saved_errno != ENOSYS && saved_errno != ENOTSUP &&
+          saved_errno != EOPNOTSUPP && saved_errno != EINVAL) {
+        errno = saved_errno;
+        return -1;
+      }
+    } else {
+      if (stage_fd >= 0) close(stage_fd);
+      errno = EACCES;
+      return -2;
+    }
+  }
+  // Fallback when staging name could not be formed or filesystem lacks
+  // no-replace directory rename: create/open without claiming rollback ownership.
+  if (!revalidate_confined_chain(anchor, expected_root, dirs, seg_idx,
+                                 opened_fds, dir_dev, dir_ino)) {
+    return -2;
+  }
+  if (mkdirat(parent_fd, name, 0700) != 0 && errno != EEXIST) return -1;
+  int child = openat(parent_fd, name,
+                     O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (child < 0) return -1;
+  if (fstat(child, out_st) != 0 || !S_ISDIR(out_st->st_mode) ||
+      (out_st->st_mode & S_IWOTH) != 0) {
+    close(child);
+    return -2;
+  }
+  *out_fd = child;
+  return 0;
+}
+
+static void confined_write_execute(napi_env env, void *data) {
+  (void)env;
+  confined_write_job *job = (confined_write_job *)data;
+  int fds[CONFINED_WRITE_MAX_SEGMENTS + 1];
+  dev_t dir_dev[CONFINED_WRITE_MAX_SEGMENTS + 1];
+  ino_t dir_ino[CONFINED_WRITE_MAX_SEGMENTS + 1];
+  bool created[CONFINED_WRITE_MAX_SEGMENTS];
+  for (size_t i = 0; i <= CONFINED_WRITE_MAX_SEGMENTS; i++) fds[i] = -1;
+  memset(dir_dev, 0, sizeof dir_dev);
+  memset(dir_ino, 0, sizeof dir_ino);
+  memset(created, 0, sizeof created);
+  int temp_fd = -1;
+  bool temp_created = false;
+  bool temp_identity_valid = false;
+  struct stat temp_info;
+  memset(&temp_info, 0, sizeof temp_info);
+  bool committed = false;
+  const char *code = "ERR_MEMORY_FOLDER_COMMIT";
+
+  if (confined_write_cancelled(job)) {
+    code = "ERR_OPERATION_CANCELLED";
+    goto done;
+  }
+  if (deadline_expired(job->deadline_ms)) {
+    code = "ERR_DEADLINE_EXCEEDED";
+    goto done;
+  }
+
+  fds[0] = open(job->anchor, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fds[0] < 0) {
+    code = errno == ENOENT ? "ENOENT" : MEMORY_FOLDER_CHANGED;
+    goto done;
+  }
+  struct stat anchor_info;
+  if (fstat(fds[0], &anchor_info) != 0 || !S_ISDIR(anchor_info.st_mode) ||
+      (anchor_info.st_mode & S_IWOTH) != 0 ||
+      !memory_identity(&anchor_info, job->expected_root)) {
+    code = MEMORY_FOLDER_CHANGED;
+    goto done;
+  }
+  dir_dev[0] = anchor_info.st_dev;
+  dir_ino[0] = anchor_info.st_ino;
+
+  for (size_t i = 0; i < job->dir_count; i++) {
+    if (confined_write_cancelled(job)) {
+      code = "ERR_OPERATION_CANCELLED";
+      goto done;
+    }
+    if (deadline_expired(job->deadline_ms)) {
+      code = "ERR_DEADLINE_EXCEEDED";
+      goto done;
+    }
+    int child = openat(fds[i], job->dirs[i],
+                       O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat dir_info;
+    if (child < 0 && errno == ENOENT) {
+      int rc = create_or_open_dir_confined(
+          job->anchor, job->expected_root, job->dirs, i, fds, dir_dev, dir_ino,
+          job->temp_name, &child, &dir_info, &created[i]);
+      if (rc == -2) {
+        code = MEMORY_FOLDER_CHANGED;
+        goto done;
+      }
+      if (rc != 0) {
+        code = errno == ENOENT ? "ENOENT" : memory_errno_code(errno);
+        goto done;
+      }
+    } else if (child < 0) {
+      code = errno == ENOENT ? "ENOENT" : memory_errno_code(errno);
+      goto done;
+    } else if (fstat(child, &dir_info) != 0 || !S_ISDIR(dir_info.st_mode) ||
+               (dir_info.st_mode & S_IWOTH) != 0) {
+      close(child);
+      code = MEMORY_FOLDER_CHANGED;
+      goto done;
+    }
+    fds[i + 1] = child;
+    dir_dev[i + 1] = dir_info.st_dev;
+    dir_ino[i + 1] = dir_info.st_ino;
+  }
+
+  int parent_fd = fds[job->dir_count];
+  struct stat dest_info;
+  if (fstatat(parent_fd, job->filename, &dest_info, AT_SYMLINK_NOFOLLOW) == 0) {
+    if (!S_ISREG(dest_info.st_mode)) {
+      code = MEMORY_FOLDER_CHANGED;
+      goto done;
+    }
+  } else if (errno != ENOENT) {
+    code = memory_errno_code(errno);
+    goto done;
+  }
+
+  // Revalidate anchor and every ancestor directory identity BEFORE creating the
+  // temp file so a parent directory already moved outside dataRoot never even
+  // receives a staged payload.
+  if (!revalidate_confined_chain(job->anchor, job->expected_root, job->dirs,
+                                 job->dir_count, fds, dir_dev, dir_ino)) {
+    code = MEMORY_FOLDER_CHANGED;
+    goto done;
+  }
+
+  temp_fd = openat(parent_fd, job->temp_name,
+                   O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (temp_fd < 0) {
+    code = memory_errno_code(errno);
+    goto done;
+  }
+  temp_created = true;
+
+  if (fstat(temp_fd, &temp_info) != 0 || !S_ISREG(temp_info.st_mode) ||
+      temp_info.st_nlink != 1) {
+    code = MEMORY_FOLDER_CHANGED;
+    goto done;
+  }
+  temp_identity_valid = true;
+
+  if (job->content_len > 0 &&
+      !write_all_fd(temp_fd, job->content, job->content_len, &code))
+    goto done;
+
+  while (fsync(temp_fd) != 0) {
+    if (errno == EINTR) continue;
+    code = memory_errno_code(errno);
+    goto done;
+  }
+  if (close(temp_fd) != 0) {
+    temp_fd = -1;
+    code = memory_errno_code(errno);
+    goto done;
+  }
+  temp_fd = -1;
+
+  struct stat temp_after;
+  if (fstatat(parent_fd, job->temp_name, &temp_after, AT_SYMLINK_NOFOLLOW) !=
+          0 ||
+      !S_ISREG(temp_after.st_mode) || temp_after.st_nlink != 1 ||
+      temp_after.st_dev != temp_info.st_dev ||
+      temp_after.st_ino != temp_info.st_ino) {
+    code = MEMORY_FOLDER_CHANGED;
+    goto done;
+  }
+
+  struct stat dest_after;
+  if (fstatat(parent_fd, job->filename, &dest_after, AT_SYMLINK_NOFOLLOW) ==
+      0) {
+    if (!S_ISREG(dest_after.st_mode)) {
+      code = MEMORY_FOLDER_CHANGED;
+      goto done;
+    }
+  } else if (errno != ENOENT) {
+    code = memory_errno_code(errno);
+    goto done;
+  }
+
+  // Revalidate anchor and every ancestor directory identity after fsync() so
+  // a concurrent move of the opened directory out of dataRoot is refused
+  // before publication. Newly created directories are 0700 (owner-only) and
+  // world-writable directories are refused; POSIX has no atomic kernel lock
+  // against a same-UID process renaming an already-opened directory after this
+  // check, so revalidating immediately before the cancel/deadline boundary and
+  // renameat() is the tightest confinement boundary POSIX permits.
+  if (!revalidate_confined_chain(job->anchor, job->expected_root, job->dirs,
+                                 job->dir_count, fds, dir_dev, dir_ino)) {
+    code = MEMORY_FOLDER_CHANGED;
+    goto done;
+  }
+
+  // Final publish boundary: check cancellation and deadline immediately before
+  // renameat() with no intervening filesystem syscalls.
+  if (confined_write_cancelled(job)) {
+    code = "ERR_OPERATION_CANCELLED";
+    goto done;
+  }
+  if (deadline_expired(job->deadline_ms)) {
+    code = "ERR_DEADLINE_EXCEEDED";
+    goto done;
+  }
+
+  if (renameat(parent_fd, job->temp_name, parent_fd, job->filename) != 0) {
+    code = memory_errno_code(errno);
+    goto done;
+  }
+  committed = true;
+  temp_created = false;
+  code = NULL;
+
+done:
+  if (temp_fd >= 0) close(temp_fd);
+  if (!committed) {
+    // Only unlink the atomically created temp file and any directory installed
+    // via no-replace staging when the parent chain is still confined under the
+    // pinned dataRoot AND the named entry still matches the exact (st_dev,
+    // st_ino) captured from the descriptor this job created.
+    if (temp_created && temp_identity_valid && fds[job->dir_count] >= 0 &&
+        revalidate_confined_chain(job->anchor, job->expected_root, job->dirs,
+                                  job->dir_count, fds, dir_dev, dir_ino)) {
+      struct stat rb_st;
+      if (fstatat(fds[job->dir_count], job->temp_name, &rb_st,
+                  AT_SYMLINK_NOFOLLOW) == 0 &&
+          S_ISREG(rb_st.st_mode) && rb_st.st_dev == temp_info.st_dev &&
+          rb_st.st_ino == temp_info.st_ino) {
+        unlinkat(fds[job->dir_count], job->temp_name, 0);
+      }
+    }
+    for (size_t i = job->dir_count; i > 0; i--) {
+      if (created[i - 1] && fds[i - 1] >= 0 && fds[i] >= 0 &&
+          revalidate_confined_chain(job->anchor, job->expected_root, job->dirs,
+                                    i - 1, fds, dir_dev, dir_ino)) {
+        struct stat rb_st;
+        if (fstatat(fds[i - 1], job->dirs[i - 1], &rb_st,
+                    AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISDIR(rb_st.st_mode) && rb_st.st_dev == dir_dev[i] &&
+            rb_st.st_ino == dir_ino[i]) {
+          unlinkat(fds[i - 1], job->dirs[i - 1], AT_REMOVEDIR);
+        }
+      }
+    }
+  }
+  for (size_t i = 0; i <= CONFINED_WRITE_MAX_SEGMENTS; i++) {
+    if (fds[i] >= 0) close(fds[i]);
+  }
+  job->code = code;
+}
+
+static void confined_write_complete(napi_env env, napi_status status,
+                                    void *data) {
+  confined_write_job *job = (confined_write_job *)data;
+  if (job->cancel_ref != NULL) napi_delete_reference(env, job->cancel_ref);
+  napi_delete_async_work(env, job->work);
+  const char *code = job->code;
+  if (status != napi_ok && code == NULL) code = "ERR_OPERATION_CANCELLED";
+  if (code != NULL) {
+    napi_value err_code = NULL, err_msg = NULL, err = NULL;
+    if (napi_create_string_utf8(env, code, NAPI_AUTO_LENGTH, &err_code) ==
+            napi_ok &&
+        napi_create_string_utf8(env, "Confined atomic write refused.",
+                                NAPI_AUTO_LENGTH, &err_msg) == napi_ok &&
+        napi_create_error(env, err_code, err_msg, &err) == napi_ok) {
+      napi_reject_deferred(env, job->deferred, err);
+    }
+  } else {
+    napi_resolve_deferred(env, job->deferred, make_bool(env, true));
+  }
+  confined_write_free(job);
+}
+
+// confinedWriteAtomic(anchor, expectedRootIdentity, directorySegments,
+//                     filename, tempName, content, deadlineEpochMs[, cancelFlag]):
+// executes the entire atomic file write lifecycle on the libuv worker pool so
+// blocking disk I/O and fsync never stall the daemon event loop, checking
+// cancellation and deadline immediately before renameat().
+static napi_value confined_write_atomic(napi_env env, napi_callback_info info) {
+  size_t argc = 8;
+  napi_value args[8];
+  if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok ||
+      (argc != 7 && argc != 8)) {
+    throw_code(env, "ERR_MEMORY_FOLDER_COMMIT", "Confined atomic write refused.");
+    return NULL;
+  }
+
+  confined_write_job *job = calloc(1, sizeof *job);
+  if (!job) {
+    throw_code(env, "EIO", "Confined atomic write refused.");
+    return NULL;
+  }
+
+  job->anchor = copy_string(env, args[0]);
+  job->expected_root = copy_string(env, args[1]);
+  job->dirs = copy_vector(env, args[2], 0);
+  job->filename = copy_string(env, args[3]);
+  job->temp_name = copy_string(env, args[4]);
+  bool is_buffer = false;
+  void *content_ptr = NULL;
+  size_t content_len = 0;
+  if (!job->anchor || job->anchor[0] != '/' || !job->expected_root ||
+      !job->expected_root[0] || !job->dirs || !job->filename ||
+      !job->temp_name || !memory_component(job->filename) ||
+      !memory_component(job->temp_name) ||
+      !strcmp(job->filename, job->temp_name) ||
+      napi_is_buffer(env, args[5], &is_buffer) != napi_ok || !is_buffer ||
+      napi_get_buffer_info(env, args[5], &content_ptr, &content_len) !=
+          napi_ok ||
+      content_len > CONFINED_WRITE_MAX_BYTES ||
+      napi_get_value_double(env, args[6], &job->deadline_ms) != napi_ok) {
+    confined_write_free(job);
+    throw_code(env, "ERR_MEMORY_FOLDER_COMMIT", "Confined atomic write refused.");
+    return NULL;
+  }
+
+  while (job->dirs[job->dir_count]) {
+    if (job->dir_count >= CONFINED_WRITE_MAX_SEGMENTS ||
+        !memory_component(job->dirs[job->dir_count])) {
+      confined_write_free(job);
+      throw_code(env, "ERR_MEMORY_FOLDER_COMMIT",
+                 "Confined atomic write refused.");
+      return NULL;
+    }
+    job->dir_count++;
+  }
+
+  if (content_len > 0) {
+    job->content = malloc(content_len);
+    if (!job->content) {
+      confined_write_free(job);
+      throw_code(env, "EIO", "Confined atomic write refused.");
+      return NULL;
+    }
+    memcpy(job->content, content_ptr, content_len);
+    job->content_len = content_len;
+  }
+
+  if (argc == 8) {
+    napi_valuetype cancel_type = napi_undefined;
+    if (napi_typeof(env, args[7], &cancel_type) != napi_ok) {
+      confined_write_free(job);
+      throw_code(env, "ERR_MEMORY_FOLDER_COMMIT",
+                 "Confined atomic write refused.");
+      return NULL;
+    }
+    if (cancel_type != napi_undefined && cancel_type != napi_null) {
+      napi_typedarray_type array_type;
+      size_t array_len = 0;
+      void *array_data = NULL;
+      napi_value backing = NULL;
+      bool is_arraybuffer = true;
+      // Require SharedArrayBuffer-backed Uint8Array (non-detachable) so the
+      // libuv worker never dereferences a detached ArrayBuffer pointer.
+      if (napi_get_typedarray_info(env, args[7], &array_type, &array_len,
+                                   &array_data, &backing, NULL) != napi_ok ||
+          array_type != napi_uint8_array || array_len < 1 ||
+          array_data == NULL || backing == NULL ||
+          napi_is_arraybuffer(env, backing, &is_arraybuffer) != napi_ok ||
+          is_arraybuffer ||
+          napi_create_reference(env, args[7], 1, &job->cancel_ref) != napi_ok) {
+        confined_write_free(job);
+        throw_code(env, "ERR_MEMORY_FOLDER_COMMIT",
+                   "Confined atomic write refused.");
+        return NULL;
+      }
+      job->cancel_ptr = (const uint8_t *)array_data;
+    }
+  }
+
+  napi_value promise = NULL;
+  napi_value work_name = NULL;
+  if (napi_create_promise(env, &job->deferred, &promise) != napi_ok ||
+      napi_create_string_utf8(env, "canopy.confinedWriteAtomic",
+                              NAPI_AUTO_LENGTH, &work_name) != napi_ok ||
+      napi_create_async_work(env, NULL, work_name, confined_write_execute,
+                             confined_write_complete, job,
+                             &job->work) != napi_ok) {
+    if (job->cancel_ref != NULL) napi_delete_reference(env, job->cancel_ref);
+    confined_write_free(job);
+    throw_code(env, "EIO", "Confined atomic write refused.");
+    return NULL;
+  }
+  if (napi_queue_async_work(env, job->work) != napi_ok) {
+    napi_delete_async_work(env, job->work);
+    if (job->cancel_ref != NULL) napi_delete_reference(env, job->cancel_ref);
+    napi_value err_code = NULL, err_msg = NULL, err = NULL;
+    if (napi_create_string_utf8(env, "EIO", NAPI_AUTO_LENGTH, &err_code) ==
+            napi_ok &&
+        napi_create_string_utf8(env, "Confined atomic write refused.",
+                                NAPI_AUTO_LENGTH, &err_msg) == napi_ok &&
+        napi_create_error(env, err_code, err_msg, &err) == napi_ok) {
+      napi_reject_deferred(env, job->deferred, err);
+    }
+    confined_write_free(job);
+    return promise;
+  }
+  return promise;
+}
+
 // socketPeer(fd) -> { uid, pid } | null: the credentials the kernel recorded
 // when the peer connected an accepted local stream socket (CAN-6986). Null when
 // the kernel reports none, so callers refuse.
@@ -1832,6 +2421,8 @@ NAPI_MODULE_INIT() {
       {"channelClose", NULL, channel_close, NULL, NULL, NULL, napi_enumerable,
        inst},
       {"folderEntryCommit", NULL, folder_entry_commit, NULL, NULL, NULL,
+       napi_enumerable, inst},
+      {"confinedWriteAtomic", NULL, confined_write_atomic, NULL, NULL, NULL,
        napi_enumerable, inst},
       {"socketPeer", NULL, socket_peer, NULL, NULL, NULL, napi_enumerable,
        inst},

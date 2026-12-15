@@ -26,7 +26,7 @@ const STATUSES: readonly WorkCardStatus[] = [
 
 const BRANCH: readonly WorkCardRow[] = [
   { label: 'Project', value: 'Desktop client' },
-  { label: 'Branch', value: 'feat/inline-task-cards', mono: true },
+  { label: 'Branch', value: 'feat/inline-task-cards' },
 ];
 
 const LONG_TITLE =
@@ -36,7 +36,6 @@ const LONG_ROWS: readonly WorkCardRow[] = [
   {
     label: 'Branch',
     value: 'sergii/can-8874-show-work-a-bot-starts-as-inline-task-cards',
-    mono: true,
   },
 ];
 
@@ -62,7 +61,7 @@ export function WorkCardSpecimen(): JSX.Element {
       </SpecimenPanel>
       <SpecimenPanel
         title="Kinds and rows"
-        hint="Unread after a reply, a worktree with its branch, a run without Open."
+        hint="Unread after a reply, a worktree with its branch, a run the host can't open (Open disabled)."
       >
         <SpecimenCell label="Replied, unread" wide>
           <WorkCard
@@ -84,7 +83,7 @@ export function WorkCardSpecimen(): JSX.Element {
             onOpen={noop}
           />
         </SpecimenCell>
-        <SpecimenCell label="No Open" wide>
+        <SpecimenCell label="Open disabled" wide>
           <WorkCard
             icon={<WorkflowIcon />}
             kind="Workflow run"

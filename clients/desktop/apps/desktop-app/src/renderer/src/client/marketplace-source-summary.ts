@@ -21,6 +21,7 @@ import type {
   PluginInfo,
   PluginProvider,
 } from '@canopy/execution-engine/types/plugins';
+import { CODEX_PINNED_MARKETPLACE_REMOVE_REASON } from '@canopy/protocol/plugins';
 import { brandText } from '@/lib/brand';
 import { parseGitHubRepo } from '@/lib/format';
 
@@ -217,7 +218,14 @@ export function toMarketplaceSource(
     // Legacy rules: curated rows never update; managed rows never remove.
     actions: {
       update: marketplace.curated !== true,
-      remove: !managed && marketplace.removable !== false,
+      remove:
+        !managed &&
+        marketplace.removable !== false &&
+        marketplace.codexPinned !== true,
+      // Codex refuses to remove a share-pinned marketplace (CAN-10137).
+      ...(!managed && marketplace.codexPinned === true
+        ? { removeBlockedReason: CODEX_PINNED_MARKETPLACE_REMOVE_REASON }
+        : {}),
     },
     plugins: marketplace.plugins.map(toMarketplaceSourcePlugin),
     providerStatus: {

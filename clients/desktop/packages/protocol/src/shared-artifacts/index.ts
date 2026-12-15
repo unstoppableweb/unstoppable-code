@@ -149,19 +149,6 @@ export type SharedArtifactPosterMediaType =
 export const MAX_SHARED_ARTIFACT_POSTER_BYTES = 512 * 1024;
 export const MAX_SHARED_ARTIFACT_POSTER_DIMENSION = 1280;
 
-/**
- * Why desktop main refused the automation editor's artifact grant for a
- * workflow's authorship (CAN-8019, CAN-8014): an agent last wrote it, or its
- * authorship markers can't be read. Main answers them as
- * `artifactRepublishFailure.code`; shared UI maps each to its own copy.
- */
-export const SHARED_ARTIFACT_AUTO_UPDATE_FAILURE_CODES = {
-  workflowAgentWritten: 'workflowAgentWritten',
-  workflowAuthorshipUnreadable: 'workflowAuthorshipUnreadable',
-} as const;
-export type SharedArtifactAutoUpdateFailureCode =
-  (typeof SHARED_ARTIFACT_AUTO_UPDATE_FAILURE_CODES)[keyof typeof SHARED_ARTIFACT_AUTO_UPDATE_FAILURE_CODES];
-
 /** A newer save superseded the editor's pending publishing request. */
 export const SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED =
   'publishingRequestSuperseded';

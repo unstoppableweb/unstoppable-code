@@ -1,7 +1,6 @@
 import type { RedeemedExecutionSecrets } from '@canopy/core-runtime/node/execution-secrets';
-import { lstat, mkdir } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { setBrandEnv } from '@canopy/execution-engine/brand/env';
-import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
 import type {
   WorkerScriptContext,
   WorkerScriptExecuteParams,
@@ -14,11 +13,9 @@ import { getEnhancedEnv } from '../pipelines/config-paths';
 import { resolveMemberCheckoutPath } from './member-checkout-path';
 import {
   getAppAdvisorHomeDir,
-  getSharedContainerRunRepoDir,
   getWorkspaceWorktreeRootRepoDir,
   getWorktreeDir,
 } from './paths';
-import { buildSharedContainerRunEnv } from './shared-container-run-env';
 import { validateId } from './validation';
 import { readWorkspaceConfig } from './workspace-persistence';
 import { buildWorktreeDataEnv } from './worktree-data-env';
@@ -35,8 +32,7 @@ function validIds(...ids: string[]): boolean {
 /**
  * The desktop's projection of a `worker.script.execute` scope and context
  * onto its trusted checkouts and environments (CAN-4143). Scripts run with
- * the worktree data environment; a shared-container run gets exactly the
- * declared variables its recipient assigned, supplied by the redeemed launch.
+ * the worktree data environment.
  */
 export async function resolveScriptExecutionPlace(
   scope: WorkerScriptExecuteParams['scope'],
@@ -99,30 +95,8 @@ export async function resolveScriptExecutionPlace(
         }),
       };
     }
-    case 'shared-container': {
-      if (workspaceId !== SHARED_CONTAINER_VIEWER_PROJECT_ID)
-        throw scriptContextUnavailableError();
-      // The run copy's own repository ID rule, which admits the workspace
-      // root's reserved ID.
-      let cwd: string;
-      try {
-        cwd = getSharedContainerRunRepoDir(worktreeId, context.repoId);
-      } catch {
-        throw scriptContextUnavailableError();
-      }
-      const cwdInfo = await lstat(cwd).catch(() => null);
-      if (!cwdInfo || !cwdInfo.isDirectory() || cwdInfo.isSymbolicLink())
-        throw scriptContextUnavailableError();
-      const declared = new Set(context.environmentKeys);
-      return {
-        cwd,
-        env: buildSharedContainerRunEnv(
-          worktreeId,
-          Object.fromEntries(
-            Object.entries(secrets.env).filter(([key]) => declared.has(key)),
-          ),
-        ),
-      };
-    }
+    case 'shared-container':
+      // Retired with whole-workspace sharing (CAN-10121).
+      throw scriptContextUnavailableError();
   }
 }

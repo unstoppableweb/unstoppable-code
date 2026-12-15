@@ -226,6 +226,25 @@ const CODES = [
   'core.catalog.recommendedConnectors.notEditor',
 ] as const;
 
+/**
+ * CAN-9911: codes a core that relays these operations with its own cloud
+ * credential (core-daemon) answers before any cloud call. `hostUnattached`:
+ * this host has no cloud endpoint or provisioned credential, the cloud does
+ * not serve the operation, or the caller is not the launching desktop's
+ * proven peer. `accountMismatch`: the credential is not the account the
+ * caller expected (`_meta.expectedCloudAccountId`). Both are safe to run
+ * again elsewhere; nothing was sent.
+ */
+const RECOMMENDED_CONNECTORS_PRE_EFFECT_CODES = [
+  'core.catalog.recommendedConnectors.hostUnattached',
+  'core.catalog.recommendedConnectors.accountMismatch',
+] as const;
+
+const MEMBER_CODES = [
+  ...CODES,
+  ...RECOMMENDED_CONNECTORS_PRE_EFFECT_CODES,
+] as const;
+
 export const RECOMMENDED_CONNECTOR_PROJECTS_CODES = [
   ...CODES,
   /** Newly added server is not in the brand's hosted-connectable catalog. */
@@ -502,6 +521,12 @@ export type CatalogRecommendedConnectorProjectsUpdateResult = z.output<
   typeof CatalogRecommendedConnectorProjectsUpdateResultSchema
 >;
 
+/** CAN-9911: the admin operations a relaying core (core-daemon) serves. */
+const RELAYED_PROJECTS_CODES = [
+  ...RECOMMENDED_CONNECTOR_PROJECTS_CODES,
+  ...RECOMMENDED_CONNECTORS_PRE_EFFECT_CODES,
+] as const;
+
 export const CORE_CATALOG_RECOMMENDED_CONNECTORS_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
     'core.catalog.recommendedConnectors.list': defineCanopyQuery({
@@ -513,7 +538,7 @@ export const CORE_CATALOG_RECOMMENDED_CONNECTORS_QUERY_DEFINITIONS =
       requiredGrants: [CATALOG_GRANTS.read],
       params: CatalogRecommendedConnectorsListParamsSchema,
       result: CatalogRecommendedConnectorsListResultSchema,
-      error: inherentOperationErrorSchema(CODES),
+      error: inherentOperationErrorSchema(MEMBER_CODES),
     }),
     'core.catalog.recommendedConnectors.candidates': defineCanopyQuery({
       plane: 'core',
@@ -524,7 +549,7 @@ export const CORE_CATALOG_RECOMMENDED_CONNECTORS_QUERY_DEFINITIONS =
       requiredGrants: [CATALOG_GRANTS.read],
       params: CatalogRecommendedConnectorCandidatesParamsSchema,
       result: CatalogRecommendedConnectorCandidatesResultSchema,
-      error: inherentOperationErrorSchema(CODES),
+      error: inherentOperationErrorSchema(MEMBER_CODES),
     }),
     'core.catalog.recommendedConnectors.organization.list': defineCanopyQuery({
       plane: 'core',
@@ -535,7 +560,7 @@ export const CORE_CATALOG_RECOMMENDED_CONNECTORS_QUERY_DEFINITIONS =
       requiredGrants: [CATALOG_GRANTS.read],
       params: CatalogOrganizationRecommendedConnectorsListParamsSchema,
       result: CatalogOrganizationRecommendedConnectorsListResultSchema,
-      error: inherentOperationErrorSchema(RECOMMENDED_CONNECTOR_PROJECTS_CODES),
+      error: inherentOperationErrorSchema(RELAYED_PROJECTS_CODES),
     }),
   });
 
@@ -550,7 +575,7 @@ export const CORE_CATALOG_RECOMMENDED_CONNECTORS_INSTRUCTION_DEFINITIONS =
       requiredGrants: [CATALOG_GRANTS.write],
       params: CatalogRecommendedConnectorsDismissParamsSchema,
       result: CatalogRecommendedConnectorsDismissResultSchema,
-      error: keyedOperationErrorSchema(CODES),
+      error: keyedOperationErrorSchema(MEMBER_CODES),
     }),
     'core.catalog.recommendedConnectors.projects.update':
       defineCanopyInstruction({
@@ -562,6 +587,6 @@ export const CORE_CATALOG_RECOMMENDED_CONNECTORS_INSTRUCTION_DEFINITIONS =
         requiredGrants: [CATALOG_GRANTS.write],
         params: CatalogRecommendedConnectorProjectsUpdateParamsSchema,
         result: CatalogRecommendedConnectorProjectsUpdateResultSchema,
-        error: keyedOperationErrorSchema(RECOMMENDED_CONNECTOR_PROJECTS_CODES),
+        error: keyedOperationErrorSchema(RELAYED_PROJECTS_CODES),
       }),
   });

@@ -31,10 +31,7 @@ import type { PipelineAgentAuthor } from '@canopy/execution-engine/types/pipelin
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
-import {
-  readPipelineLocalMetadata,
-  setUserPipelineOwnerAutomation,
-} from '../pipelines/pipeline-local-metadata-store';
+import { setUserPipelineOwnerAutomation } from '../pipelines/pipeline-local-metadata-store';
 import { getStoredPipelineBySource } from '../pipelines/pipeline-service';
 import { agentDispatchTargetRefusal } from './agent-dispatch-target';
 import {
@@ -57,6 +54,7 @@ import {
 import { projectOwnedChatAutomation } from './owned-chat-projection';
 import {
   isSharedByOtherSchedules,
+  ownedPipelineFacts,
   scheduledUserPipelineId,
   sharedPipelineRelease,
 } from './workflow-schedules';
@@ -74,12 +72,14 @@ const PERSON = { agentAuthor: null } as const;
 /**
  * Who is saving through the form, as the host derived it. CAN-7409:
  * `provenance` is the history's author for this save. CAN-8019 (A11): only
- * the renderer's editor handlers pass `personEditor`, the one caller allowed
- * to set `artifactRepublish`; an install that reuses this save does not.
+ * the renderer's editor handlers pass `personEditor` and `artifactBinder`,
+ * which lets the save set `artifactRepublish`; an install that reuses this
+ * save does not.
  */
 export interface FormSaveCaller {
   readonly provenance?: WorkflowProvenanceAuthor;
   readonly personEditor?: true;
+  readonly artifactBinder?: true;
 }
 
 /** Keeps a save's grant failure on the response a later step returns. */
@@ -153,13 +153,29 @@ export async function createAutomationFromForm(
   );
 }
 
+/**
+ * CAN-9819 Rule V: a routine a shared Bot's Add just wrote on, with the
+ * person's consent, converts as the form's create converts its save. One a
+ * keyed create returned (`created: false`) is left to the startup
+ * migration: this revision guard would cover only edits made after it.
+ */
+export async function convertCreatedSharedBotRoutine(
+  created: AutomationMutationResponse,
+  service: AutomationsService = getAutomationsService(),
+): Promise<AutomationMutationResponse> {
+  if (!created.ok || created.created === false) return created;
+  return convertSaved(created, service);
+}
+
 /** Who writes an update, and the guard and context it writes with. */
 interface UpdateWriter {
   provenance?: WorkflowProvenanceAuthor;
   /** `undefined` keeps the record's author (CAN-5782). */
   agentAuthor: PipelineAgentAuthor | null | undefined;
-  /** CAN-8019: a person's editor, the only writer of `artifactRepublish`. */
+  /** A person's automation editor. */
   personEditor?: true;
+  /** CAN-8019: the editor or an agent, the writers of `artifactRepublish`. */
+  artifactBinder?: true;
   authorize?: (activity: ScheduledActivity) => Promise<boolean>;
   callerContext?: WorkspaceContext;
   /** CAN-8174: an agent's write, held to the per-Bot schedule limit. */
@@ -206,6 +222,7 @@ function writeUpdate(
     agentAuthor: writer.agentAuthor,
     provenance: writer.provenance,
     ...(writer.personEditor ? { personEditor: writer.personEditor } : {}),
+    ...(writer.artifactBinder ? { artifactBinder: writer.artifactBinder } : {}),
     ...(writer.botScheduleLimit
       ? { botScheduleLimit: writer.botScheduleLimit }
       : {}),
@@ -479,6 +496,9 @@ export async function updateAutomationFromForm(
       agentAuthor: writer.agentAuthor,
       provenance: writer.provenance,
       ...(writer.personEditor ? { personEditor: writer.personEditor } : {}),
+      ...(writer.artifactBinder
+        ? { artifactBinder: writer.artifactBinder }
+        : {}),
       ...(release ? { releasesOwnedPipeline: release } : {}),
     },
   );
@@ -531,15 +551,23 @@ export async function createAutomationForAgent(
   service: AutomationsService = getAutomationsService(),
 ): Promise<AutomationMutationResponse> {
   // The service refuses an agent's target without `dispatch` after its
-  // access check, so a refusal never reveals a workflow's triggers.
-  const created = await service.create(request, trusted);
+  // access check, so a refusal never reveals a workflow's triggers. An agent
+  // may bind `artifactRepublish` itself (CAN-8019, amended 2026-12-11).
+  const created = await service.create(request, {
+    ...trusted,
+    artifactBinder: true,
+  });
   if (!created.ok || !created.activity) return created;
   if (!convertsToOwnedChatPipeline(created.activity)) return created;
-  return convertSaved(
+  // The conversion's response doesn't carry the save's grant failure.
+  return withArtifactRepublishFailure(
     created,
-    service,
-    undefined,
-    trusted.provenance ?? undefined,
+    await convertSaved(
+      created,
+      service,
+      undefined,
+      trusted.provenance ?? undefined,
+    ),
   );
 }
 
@@ -559,7 +587,7 @@ export const OWNED_PIPELINE_HAND_EDITED =
  * would, when the agent may write that native action. Once D11 would refuse
  * its runs, it converts back to the native action and the pipeline is
  * deleted. Its chat action is the one sent, else the one its pipeline stands
- * for, with the grant's settings in place of whatever a hand edit set.
+ * for, with the settings `ownedPipelineAuthority` lets it keep.
  *
  * The workflow assistant's update in a turn the person started
  * (`agentAuthor: null`) is the person's. It clears an author that names a
@@ -570,9 +598,12 @@ export const OWNED_PIPELINE_HAND_EDITED =
  */
 export async function updateAutomationForAgent(
   request: AutomationUpdateRequest,
-  writer: AgentUpdateWriter,
+  agentWriter: AgentUpdateWriter,
   service: AutomationsService = getAutomationsService(),
 ): Promise<AutomationMutationResponse> {
+  // An agent may bind or clear `artifactRepublish` itself (CAN-8019,
+  // amended 2026-12-11).
+  const writer: AgentUpdateWriter = { ...agentWriter, artifactBinder: true };
   if (writer.agentAuthor !== null)
     return updateAutomationAs(request, writer, service);
   const snapshot = writer.callerContext
@@ -610,11 +641,32 @@ export async function updateAutomationForAgent(
     : response;
 }
 
+/**
+ * CAN-9953: the person takes back what a Bot changed without a card. Written
+ * as the Bot's own update, so the routine keeps its agent author and the
+ * limits on its runs, which a person's save would lift; the history names
+ * the person, and the per-Bot limit on an agent's writes doesn't apply.
+ */
+export async function undoAgentAutomationUpdate(
+  request: AutomationUpdateRequest,
+  stored: ScheduledActivity,
+  writer: Pick<UpdateWriter, 'authorize' | 'callerContext'>,
+  service: AutomationsService,
+): Promise<AutomationMutationResponse> {
+  return updateAutomationAs(
+    request,
+    {
+      ...writer,
+      agentAuthor: stored.agentAuthor,
+      provenance: DESKTOP_SCHEDULE_AUTHOR,
+    },
+    service,
+  );
+}
+
 async function updateAutomationAs(
   request: AutomationUpdateRequest,
-  writer: Omit<AgentUpdateWriter, 'agentAuthor'> & {
-    agentAuthor: PipelineAgentAuthor | null | undefined;
-  },
+  writer: UpdateWriter & Pick<AgentUpdateWriter, 'authorizeNative'>,
   service: AutomationsService,
 ): Promise<AutomationMutationResponse> {
   // What the agent may see: its caller's context, not the selected one.
@@ -645,7 +697,10 @@ async function updateAutomationAs(
       updated.activity &&
       convertsToOwnedChatPipeline(updated.activity)
     )
-      return convertSaved(updated, service, undefined, writer.provenance);
+      return withArtifactRepublishFailure(
+        updated,
+        await convertSaved(updated, service, undefined, writer.provenance),
+      );
     return updated;
   }
   // CAN-5782: while other schedules share the pipeline, a chat action would
@@ -694,17 +749,14 @@ async function updateAutomationAs(
         )
       : null;
   // CAN-5479: the authority the automation has, which an agent's write
-  // keeps: its native grant's, never what a hand edit put in its pipeline.
+  // keeps: its native grant's, and only while the workflow is the one it was
+  // given for (CAN-9959), never what an agent put in its pipeline.
   const authority =
-    fromPipeline === null
+    fromPipeline === null || current === undefined
       ? undefined
       : ownedPipelineAuthority(
           stored.id,
-          readPipelineLocalMetadata({
-            type: 'stored',
-            source: 'user',
-            value: owned,
-          }),
+          ownedPipelineFacts(owned, current.content),
           fromPipeline,
         );
   const chat =

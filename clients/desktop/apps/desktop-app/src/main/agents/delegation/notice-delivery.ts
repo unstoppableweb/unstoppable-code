@@ -13,12 +13,12 @@ import type {
   StoredDelegation,
 } from '@canopy/desktop-shared/node/delegation/broker';
 import type { DelegationParentContext } from '@canopy/desktop-shared/node/delegation';
-import { ChildMessageAdmissionRefusedError } from './child-messages';
-import type { ManagedChildMessageInbox } from './child-messages';
+import { ChildMessageAdmissionRefusedError } from '@canopy/desktop-shared/node/agent/delegation/child-messages';
+import type { ManagedChildMessageInbox } from '@canopy/desktop-shared/node/agent/delegation/child-messages';
 import {
   DelegationNoticeBatcher,
   type BatchableNotice,
-} from './notice-batcher';
+} from '@canopy/desktop-shared/node/agent/delegation/notice-batcher';
 import {
   noticeBatchId,
   noticeId,

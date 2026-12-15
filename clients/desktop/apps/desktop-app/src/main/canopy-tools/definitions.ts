@@ -83,6 +83,7 @@ import {
 import { CANOPY_INJECTED_TOOL_REGISTRY } from '@canopy/execution-engine/lib/canopy-injected-tools';
 import {
   validateAutomationActionForWrite,
+  validateAutomationArtifactRepublishRequest,
   validateAutomationCreateRequest,
   validateAutomationIfCommand,
   validateAutomationTrigger,
@@ -545,12 +546,14 @@ export function findScopedUiOnlyField(value: unknown): string | null {
   return null;
 }
 
+// CAN-8019 (amended 2026-12-11): an agent may bind `artifactRepublish`.
 const AUTOMATION_CREATE_FIELDS = new Set([
   'name',
   'schedule',
   'action',
   'enabled',
   'ifCommand',
+  'artifactRepublish',
 ]);
 const AUTOMATION_UPDATE_FIELDS = new Set([
   'name',
@@ -558,6 +561,7 @@ const AUTOMATION_UPDATE_FIELDS = new Set([
   'action',
   'enabled',
   'ifCommand',
+  'artifactRepublish',
 ]);
 
 /**
@@ -606,7 +610,8 @@ const genericAutomationUpdateSchema = z.custom<
     (patch.action === undefined ||
       validateAutomationActionForWrite(patch.action) === null) &&
     (patch.enabled === undefined || typeof patch.enabled === 'boolean') &&
-    validateAutomationIfCommand(patch.ifCommand) === null
+    validateAutomationIfCommand(patch.ifCommand) === null &&
+    validateAutomationArtifactRepublishRequest(patch.artifactRepublish) === null
   );
 });
 

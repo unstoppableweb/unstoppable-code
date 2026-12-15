@@ -26,9 +26,8 @@ import {
   setMemorySyncProjectMemory,
   settleMemorySyncConflict,
   restoreMemorySyncRevision,
-  startMemorySyncBroadcasts,
   updateMemorySyncSettings,
-} from '../memory/sync/controls';
+} from '../lib/daemon-memory-sync-route';
 import { registerIpcHandler } from './register';
 
 function record(value: unknown): Record<string, unknown> {
@@ -127,7 +126,6 @@ function revisionNumber(value: unknown, key: string): number {
 }
 
 export function registerMemorySyncHandlers(): void {
-  startMemorySyncBroadcasts();
   registerIpcHandler<[], MemorySyncState>(IPC_CHANNELS.memorySyncGetState, () =>
     getMemorySyncState(),
   );

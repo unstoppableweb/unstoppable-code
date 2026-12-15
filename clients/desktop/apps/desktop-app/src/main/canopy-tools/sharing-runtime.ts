@@ -6,6 +6,7 @@ import type {
   AppAdvisorActionResponse,
 } from '@canopy/desktop-shared/types';
 import {
+  BOT_SHARE_NEEDS_THIS_COMPUTER,
   sharingOpenDialogSchema,
   type SharingArtifactAgentTarget,
   type SharingArtifactResolvedTarget,
@@ -15,7 +16,7 @@ import type { SharedArtifactSource } from '@canopy/protocol/shared-artifacts';
 import {
   getSessionInterfaceToolRegistry,
   interfaceToolAudience,
-} from '../agents/interface-tool-binding';
+} from '@canopy/desktop-shared/node/agent/interface-tool-binding';
 import { presentAppAdvisorAction } from '../app-advisor/presentation-tools';
 import { resolveRemoteControlChatAssetFileTarget } from '../services/files-service';
 import { findSharedArtifactVisual } from '../shared-artifacts/chat-visuals';
@@ -27,6 +28,8 @@ import { getAgentShareRegistry } from '../shared-artifacts/agent-shares';
 import type { WorktreeActionRuntime } from './worktree-actions';
 
 const SHARE_REQUESTED = 'Share dialog requested; the user confirms in the app.';
+const BOT_SHARE_REQUESTED =
+  'Share dialog requested for this Bot. The user chooses who can see it and confirms in the app; nothing is shared until they do.';
 const ARTIFACT_SHARE_REQUESTED =
   'Share dialog requested. The user chooses who can see the artifact and confirms in the app; nothing is published until they do. If they share or stop sharing, the outcome and any link are posted to this chat.';
 
@@ -44,7 +47,7 @@ function refused(message: string): ArtifactResolution {
  * `relativePath` so a caller can refuse it by name (CAN-8079, R4).
  */
 async function workspaceFileLocator(
-  runtime: WorktreeActionRuntime,
+  runtime: ArtifactSourceScope,
   path: string,
 ): Promise<
   | { fileRootLocalId: string; relativePath: string; isDirectory: boolean }
@@ -135,6 +138,12 @@ async function resolveArtifactTarget(
   };
 }
 
+/** The chat and workspace an agent's artifact source resolves in. */
+export type ArtifactSourceScope = Pick<
+  WorktreeActionRuntime,
+  'projectId' | 'worktreeId' | 'chatId' | 'cwd'
+>;
+
 export type ArtifactAgentSourceResolution =
   | {
       readonly ok: true;
@@ -146,7 +155,7 @@ export type ArtifactAgentSourceResolution =
 /**
  * An agent's artifact source, resolved with the calling chat's trusted scope,
  * never with tool input (CAN-8018; shared with `shared_artifact.republish`,
- * CAN-8019). A visual must be one this chat showed. A file path, absolute or
+ * CAN-8019, and `shared_artifact.publish`). A visual must be one this chat showed. A file path, absolute or
  * relative to the chat's directory, must resolve with symlinks followed
  * inside one of this worktree's file roots, and map to a supported kind; an
  * absolute or `..` path outside them, or a symlink that leaves them, is
@@ -157,7 +166,7 @@ export type ArtifactAgentSourceResolution =
  */
 export async function resolveArtifactAgentSource(
   agentSource: SharingArtifactAgentTarget['source'],
-  runtime: WorktreeActionRuntime,
+  runtime: ArtifactSourceScope,
 ): Promise<ArtifactAgentSourceResolution> {
   const refusedSource = (message: string): ArtifactAgentSourceResolution => ({
     ok: false,
@@ -263,6 +272,21 @@ export async function openShareDialog(
       ok: false,
       error: { code: 'invalid_target', message: 'Invalid sharing target.' },
     };
+  // CAN-9548: a chat driven from another computer has nobody here to
+  // confirm a Bot's share, and that window can neither read this computer's
+  // Bots nor share them.
+  if (
+    parsed.data.target.kind === 'bot' &&
+    interfaceToolAudience(runtime.chatId) !== undefined
+  )
+    return {
+      requestId,
+      ok: false,
+      error: {
+        code: 'surface_unavailable',
+        message: BOT_SHARE_NEEDS_THIS_COMPUTER,
+      },
+    };
   let presented: Extract<AppAdvisorAction, { type: 'sharing.open_dialog' }> =
     parsed.data;
   // The agent share main waits on (CAN-8230): the window reports it once
@@ -315,7 +339,9 @@ export async function openShareDialog(
             message:
               presented.target.kind === 'artifact'
                 ? ARTIFACT_SHARE_REQUESTED
-                : SHARE_REQUESTED,
+                : presented.target.kind === 'bot'
+                  ? BOT_SHARE_REQUESTED
+                  : SHARE_REQUESTED,
           },
         }
       : response;

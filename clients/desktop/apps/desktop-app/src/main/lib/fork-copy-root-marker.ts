@@ -1,11 +1,4 @@
-import {
-  lstat,
-  readFile,
-  realpath,
-  rename,
-  rm,
-  writeFile,
-} from 'node:fs/promises';
+import { lstat, readFile, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { MULTI_REPO_CHILD_RELATIVE_PATH } from './org-project-setup-journal';
@@ -121,58 +114,6 @@ export async function readForkCopyRootMarker(
   const lasting = await readMarkerFile(join(root, '.git', MARKER_FILENAME));
   if (lasting !== 'absent') return lasting;
   return readMarkerFile(join(root, STAGING_MARKER_FILENAME));
-}
-
-/** Written into a root the fork just created, before any other effect there. */
-export async function writeForkCopyRootMarker(
-  root: string,
-  marker: ForkCopyRootMarker,
-): Promise<void> {
-  await writeFile(join(root, STAGING_MARKER_FILENAME), JSON.stringify(marker), {
-    flag: 'wx',
-    mode: 0o600,
-  });
-}
-
-/** Move the marker to its lasting home once the root's `.git` exists. */
-export async function settleForkCopyRootMarker(root: string): Promise<void> {
-  await rename(
-    join(root, STAGING_MARKER_FILENAME),
-    join(root, '.git', MARKER_FILENAME),
-  );
-}
-
-/**
- * Record that the copy staged under `root` was published (CAN-4856), so a later
- * copy of the same key moves past it instead of re-staging it. Replaces the
- * lasting marker atomically; a root without this key's marker is left alone,
- * and an unreadable marker throws.
- */
-export async function publishForkCopyRootMarker(
-  root: string,
-  creationKey: string,
-): Promise<void> {
-  const marker = await readForkCopyRootMarker(root);
-  // A publish that cannot happen fails the copy rather than leave this key's
-  // finished root unpublished, where a later copy could re-stage it.
-  if (marker === null)
-    throw new Error('Organization copy marker could not be read');
-  // A root with no marker is never re-staged or removed on a copy's behalf
-  // (it reads as not this copy's), so it has nothing to protect here.
-  if (marker === 'absent') return;
-  if (marker.creationKey !== creationKey || marker.published) return;
-  const lasting = join(root, '.git', MARKER_FILENAME);
-  const pending = `${lasting}.publishing`;
-  try {
-    await writeFile(pending, JSON.stringify({ ...marker, published: true }), {
-      mode: 0o600,
-    });
-    await rename(pending, lasting);
-  } catch (error) {
-    // The lasting marker is unchanged; leave no partial copy in `.git`.
-    await rm(pending, { force: true }).catch((): void => {});
-    throw error;
-  }
 }
 
 /**

@@ -8,6 +8,7 @@ import {
 } from '../remote-control/host/bridge-window';
 import { app } from 'electron';
 import { createHash } from 'node:crypto';
+import { automationRunHoldsActivity } from '@canopy/desktop-shared/lib/automation-run-phase';
 import { automationShareContentKey } from '@canopy/desktop-shared/lib/automation-sharing';
 import { publishAutoDeleteActivity } from '../lib/work-entry-auto-delete/activity';
 import { collectScheduledAutomationTargetKeys } from '../lib/auto-archive';
@@ -18,7 +19,11 @@ import {
   toShareOperationResult,
   withShareStage,
 } from '../sharing/share-operation-result';
-import { assertInstalledResourceShare } from '../lib/resource-install-context';
+import {
+  assertInstalledResourceContext,
+  assertInstalledResourceShare,
+} from '../lib/resource-install-context';
+import { listAutomationRunsInDaemon } from '../lib/daemon-automation-run-route';
 import { assertResourceShareDestination } from '../lib/resource-share-context';
 import {
   assertResourceContextSnapshot,
@@ -43,6 +48,7 @@ import {
   type AutomationCancelRunRequest,
   type AutomationDeleteRequest,
   type AutomationMutationResponse,
+  type AutomationRemoteMetadata,
   type AutomationRunNowRequest,
   type AutomationScheduleMoveRequest,
   type AutomationScheduleMoveResponse,
@@ -134,7 +140,10 @@ const MoveModelsSchema = z.strictObject({
   choices: CloudModelChoicesSchema,
 });
 import { desktopWebCoreBindingOptions, signedInAccountId } from './cloud-chats';
-import { getAutomationsService } from '../automations/service';
+import {
+  getAutomationsService,
+  getAutomationRunArchive,
+} from '../automations/service';
 import { logMainProcessError } from '../lib/main-process-logging';
 import {
   createSharedAutomation,
@@ -449,17 +458,22 @@ async function writeRemoteMetadataFromDetail(
   activityId: string,
   detail: SharedAutomationDetail,
   localContentHash: string | undefined,
+  expectedRemote?: Readonly<AutomationRemoteMetadata>,
 ): Promise<void> {
-  await getAutomationsService().setActivityRemoteMetadata(activityId, {
-    accountId: detail.createdBy.id,
-    remoteId: detail.id,
-    contentHash: detail.contentHash,
-    ...(localContentHash === undefined ? {} : { localContentHash }),
-    shareScope: detail.shareScope,
-    // Server-canonical share/update time — the local clock can drift from
-    // the timestamps the server reports in list/detail responses.
-    sharedAt: detail.updatedAt,
-  });
+  await getAutomationsService().setActivityRemoteMetadata(
+    activityId,
+    {
+      accountId: detail.createdBy.id,
+      remoteId: detail.id,
+      contentHash: detail.contentHash,
+      ...(localContentHash === undefined ? {} : { localContentHash }),
+      shareScope: detail.shareScope,
+      // Server-canonical share/update time — the local clock can drift from
+      // the timestamps the server reports in list/detail responses.
+      sharedAt: detail.updatedAt,
+    },
+    expectedRemote,
+  );
 }
 
 export async function listAutomationsForCaller(
@@ -540,6 +554,28 @@ export async function updateSharedAutomationForCaller(
   validateId(activityId, 'automation id');
   validateId(updateRequest.automationId, 'shared automation id');
   return toShareOperationResult(async () => {
+    if (updateRequest.keepsPublishedContent === true) {
+      const expectedRemote = await withShareStage('access', async () => {
+        await assertSharedAutomationsSupported();
+        const remote =
+          await getAutomationsService().getActivityRemoteMetadata(activityId);
+        if (remote?.remoteId !== updateRequest.automationId) {
+          throw new ShareOperationError(
+            'unavailable',
+            'The local automation is no longer linked to this share.',
+          );
+        }
+        return remote;
+      });
+      const detail = await updateSharedAutomation(updateRequest);
+      await writeRemoteMetadataFromDetail(
+        activityId,
+        detail,
+        undefined,
+        expectedRemote,
+      );
+      return detail;
+    }
     const localContentHash = await automationLocalContentHash(activityId);
     await withShareStage('access', assertSharedAutomationsSupported);
     const detail = await updateSharedAutomation(updateRequest);
@@ -582,16 +618,16 @@ function projectPublishedAutomations(
 /**
  * The one caller value of a form save, from one reading of its sender: the
  * history's author (CAN-7409) and, CAN-8019 (A11), whether it is the
- * person's own automation editor. A Remote Control controller's call reaches
- * these handlers through the hidden bridge renderer and is not that editor,
- * so it never manages a standing republish grant. Invariant: the bridge is
+ * person's own automation editor, which may manage a standing republish
+ * grant. A Remote Control controller's call reaches these handlers through
+ * the hidden bridge renderer and is not that editor, so it never does. Invariant: the bridge is
  * the only renderer that relays someone other than this computer's person; a
  * new one must be excluded here too.
  */
 function formSaveCaller(sender: { id: number }): SharedAutomationInstaller {
   const provenance = automationIpcAuthor(sender);
   return provenance.via === 'desktop'
-    ? { provenance, personEditor: true }
+    ? { provenance, personEditor: true, artifactBinder: true }
     : { provenance };
 }
 
@@ -627,7 +663,7 @@ export function registerAutomationsHandlers(
           stored.activities,
           new Set(
             stored.recentRuns
-              .filter((run) => run.status === 'running')
+              .filter(automationRunHoldsActivity)
               .map((run) => run.activityId),
           ),
           project,
@@ -699,7 +735,24 @@ export function registerAutomationsHandlers(
     AutomationRunHistoryResponse
   >(IPC_CHANNELS.automationsListRuns, async (_event, request) => {
     const safeRequest = validateRunHistoryRequest(request);
-    const response = await service.listRuns(safeRequest);
+    if (resourceContextEnabled()) {
+      const existing = await service.findActivityForBackgroundAuthorization(
+        safeRequest.activityId,
+      );
+      if (existing) {
+        await service.assertActivityResourceContext(safeRequest.activityId);
+      } else {
+        await assertInstalledResourceContext(
+          'automations',
+          safeRequest.activityId,
+          (remoteId) => getSharedAutomation(remoteId),
+        );
+      }
+    }
+    await getAutomationRunArchive().waitForPendingWrites(
+      safeRequest.activityId,
+    );
+    const response = await listAutomationRunsInDaemon(safeRequest);
     return JSON.parse(JSON.stringify(response)) as AutomationRunHistoryResponse;
   });
 
@@ -957,12 +1010,16 @@ export function registerAutomationsHandlers(
     IPC_CHANNELS.automationsSharedDelete,
     async (_event, request) => deleteSharedAutomationForCaller(request),
   );
-  registerIpcHandler<[string], SharedAutomationPublicShareInfo>(
+  registerIpcHandler<[string, string?], SharedAutomationPublicShareInfo>(
     IPC_CHANNELS.automationsPublicSharePublish,
-    async (_event, automationId): Promise<SharedAutomationPublicShareInfo> => {
+    async (
+      _event,
+      automationId,
+      expectedContentHash,
+    ): Promise<SharedAutomationPublicShareInfo> => {
       validateId(automationId, 'shared automation id');
       await assertSharedAutomationsSupported();
-      return publishAutomationPublicShare(automationId);
+      return publishAutomationPublicShare(automationId, expectedContentHash);
     },
   );
   registerIpcHandler<[string], void>(

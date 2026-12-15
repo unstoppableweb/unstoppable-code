@@ -1,8 +1,8 @@
 import type { PersistedChatTab } from '@canopy/desktop-shared/types';
 import { chatClaudeConfigDir } from '../lib/chat-claude-config-dir';
-import { readClaudeDeliveryHistory } from '../agents/claude-delivery-history';
-import { readCodexDeliveryHistory } from '../codex/delivery-history';
-import type { SteeringTarget } from '../agents/types';
+import { claudeRuntime } from '@canopy/core-runtime/node/agent/providers/claude';
+import { readCodexDeliveryHistory } from '@canopy/core-runtime/node/agent/providers/codex';
+import type { SteeringTarget } from '@canopy/core-runtime/node/agent/session';
 
 /** A false `not-found` resends a message, so doubtful evidence is `unreadable`. */
 export type DeliveryHistoryVerdict = 'found' | 'not-found' | 'unreadable';
@@ -33,7 +33,7 @@ export async function readDeliveryHistory(
         attemptId: query.attemptId,
         previousRun: query.previousRun,
       })
-    : readClaudeDeliveryHistory({
+    : claudeRuntime().readClaudeDeliveryHistory({
         configDir: await chatClaudeConfigDir(query),
         sessionId: query.target.sessionId,
         cwd: query.cwd,

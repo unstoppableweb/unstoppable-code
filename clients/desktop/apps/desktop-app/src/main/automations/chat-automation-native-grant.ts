@@ -220,20 +220,37 @@ export function nativeGrantContentHash(content: unknown): string {
     .digest('hex')}`;
 }
 
+/** An owned pipeline as an agent's update read it. */
+export interface OwnedPipelineFacts {
+  metadata: PipelineLocalMetadata;
+  /** The stored content, which the update replaces. */
+  content: Pipeline;
+  /** Whether who wrote the content last is recorded and can be read. */
+  writerKnown: boolean;
+}
+
 /**
  * The authority an agent's update of an owned pipeline must keep: the
- * grant's, else none once an agent has written the pipeline, else (only a
- * person and main have written it) its own.
+ * grant's while the stored content is the content it was minted for, else
+ * none (CAN-9959): whoever wrote that content since, the grant was not given
+ * for it. Without a grant, none once an agent has or may have written the
+ * pipeline, else (only a person and main have written it) its own.
+ *
+ * The content decides, not the revision: a save of the same content, or a
+ * rebuilt index, moves the revision and changes nothing a person allowed.
+ * A run still needs both (`resolvePipelineNativeGrant`).
  */
 export function ownedPipelineAuthority(
   automationId: string,
-  metadata: PipelineLocalMetadata,
-  fromPipeline: ChatAutomationAction,
+  { metadata, content, writerKnown }: OwnedPipelineFacts,
+  fromPipeline: AutomationAction,
 ): PipelineNativeGrantAuthority | undefined {
   const grant = metadata.nativeGrant;
   if (grant !== undefined && grant.automationId === automationId)
-    return authorityOf(grant);
-  if (metadata.agentAuthor !== undefined) return undefined;
+    return grant.contentHash === nativeGrantContentHash(content)
+      ? authorityOf(grant)
+      : undefined;
+  if (metadata.agentAuthor !== undefined || !writerKnown) return undefined;
   return nativeGrantAuthority(fromPipeline);
 }
 

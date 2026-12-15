@@ -12,6 +12,7 @@ import {
 } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useWorkspaceCapabilities } from '@canopy/app-state';
+import type { AppError } from '@canopy/protocol/app-errors';
 import type { TerminalShellProfileId } from '@canopy/protocol/terminal';
 import {
   Button,
@@ -53,7 +54,7 @@ import {
   usePanelVisible,
 } from '../panels/panel-contexts';
 import { requestTerminalFocus } from './terminal-focus-intent';
-import { terminalShellUnavailableMessage } from './terminal-shell-unavailable';
+import { terminalFailureDisplay } from './terminal-shell-unavailable';
 import {
   ensureTerminalExitSubscription,
   registerTerminalClientLifecycle,
@@ -196,9 +197,10 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
   } | null>(null);
   const restartFocusPendingRef = useRef(false);
   const ownsRecoveryUi = host.ownsRecoveryUi === true;
+  const Banner = host.ErrorBanner ?? ErrorBanner;
   const [starting, setStarting] = useState(false);
   const [restarting, setRestarting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | AppError | null>(null);
   const [paneRevision, setPaneRevision] = useState(0);
   const [hydrationRetry, setHydrationRetry] = useState(0);
   const worktreeKey = makeWorktreePanelKey(projectId, worktreeId);
@@ -431,7 +433,7 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
   const reportFailure = useCallback(
     (error: unknown, message: string, origin: RecoveryOrigin): void => {
       if (!host.ownsRecoveryUi)
-        setError(terminalShellUnavailableMessage(error) ?? message);
+        setError(terminalFailureDisplay(error, message));
       else if (origin === 'surface') host.onRecoveryError?.(error);
     },
     [host],
@@ -838,9 +840,10 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
                     : undefined
                 }
                 onRestoreFailed={(error: unknown): void => {
-                  // Only a chosen shell that cannot start is worth a message;
-                  // any other lazy-restore failure keeps the read-only bar.
-                  const reason = terminalShellUnavailableMessage(error);
+                  // Only a chosen shell that cannot start, or a restore the
+                  // background service refused, is worth a message; any other
+                  // lazy-restore failure keeps the read-only bar.
+                  const reason = terminalFailureDisplay(error, null);
                   if (reason !== null && !ownsRecoveryUi) setError(reason);
                 }}
                 restarting={restarting}
@@ -852,9 +855,13 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
               />
               {!ownsRecoveryUi && error && (
                 <div className="pointer-events-none absolute inset-x-3 top-3 z-10">
-                  <ErrorBanner
+                  <Banner
                     errorSource="terminal-panel-error"
-                    className=""
+                    // The overlay passes clicks through; a refusal's banner
+                    // takes them for its Restart app action.
+                    className={
+                      typeof error === 'string' ? '' : 'pointer-events-auto'
+                    }
                     error={error}
                     blockMessageFromReplay
                     testId="terminal-panel-error"
@@ -876,7 +883,7 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
           <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2">
             {error && (
               <div className="w-full max-w-sm px-3">
-                <ErrorBanner
+                <Banner
                   errorSource="terminal-panel-surface"
                   className=""
                   error={error}

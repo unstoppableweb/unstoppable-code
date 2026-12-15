@@ -5,7 +5,7 @@ import {
   type AccountMcpConnection,
   type McpServerIndexEntry,
 } from '@canopy/protocol/mcp-servers';
-import { WORKSPACE_LABEL, WORKSPACE_LABEL_PLURAL } from '@canopy/protocol';
+import { WORKSPACE_LABEL } from '@canopy/protocol';
 import type { UnifiedEntrySurface } from '@canopy/ui-shared';
 
 // The account naming rules are shared with the cloud catalog (CAN-6226).
@@ -315,28 +315,6 @@ export function toggledAccountSelection(
 }
 
 const PROJECT_NOUN = WORKSPACE_LABEL.toLowerCase();
-
-/**
- * The action that adds a signed-in MCP server to a project's default plugins.
- * Every chat in that project uses it from its next message.
- */
-export function workspaceDefaultMcpLabel(workspaceName?: string): string {
-  const name = workspaceName?.trim();
-  return name ? `Add to ${name}` : `Add to this ${PROJECT_NOUN}`;
-}
-
-/** Where a signed-in MCP server is on by default, named project by project. */
-export function mcpWorkspaceDefaultsStatus(
-  workspaceNames: readonly string[],
-): string {
-  const names = workspaceNames.map((name): string => name.trim());
-  if (names.length === 0) return `Not in any ${PROJECT_NOUN} yet.`;
-  if (names.length === 1) return `Enabled in ${names[0]}.`;
-  if (names.length === 2) return `Enabled in ${names[0]} and ${names[1]}.`;
-  if (names.length === 3)
-    return `Enabled in ${names[0]}, ${names[1]}, and ${names[2]}.`;
-  return `Enabled in ${names[0]}, ${names[1]}, and ${String(names.length - 2)} more ${WORKSPACE_LABEL_PLURAL.toLowerCase()}.`;
-}
 
 /** Why a signed-in server that is in no project is not used yet. */
 export const MCP_WORKSPACE_DEFAULTS_HINT = `Chats use it once you add it to a ${PROJECT_NOUN} or turn it on in a chat.`;

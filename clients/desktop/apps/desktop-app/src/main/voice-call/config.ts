@@ -1,3 +1,4 @@
+import type { CloudSpeechModelId } from '@canopy/protocol/canopy-core';
 import type { VoiceCallUnavailableReason } from '@canopy/protocol/remote-control';
 
 /**
@@ -33,12 +34,38 @@ export interface AsrModelFiles {
  * worker asks the Moonshine module which files the voice needs and reads
  * them from `root`.
  */
-export interface TtsModelFiles {
+export interface LocalTtsFiles {
+  readonly kind: 'local';
   readonly root: string;
   /** A Kokoro voice id such as `af_heart`, never a path. */
   readonly voice: string;
   /** A multiple of the voice's normal pace; absent means 1. */
   readonly speed?: number;
+}
+
+/**
+ * The paid cloud voice (`core.voice.speech.synthesize`): the worker asks main
+ * for each phrase and falls back to the local voice for the rest of the
+ * session when main says so. `local` is the local voice to fall back to, or
+ * null when its files are not installed (read aloud downloads them on a
+ * fallback and sends them with `local-voices`).
+ */
+export interface CloudTtsConfig {
+  readonly kind: 'cloud';
+  readonly modelId: CloudSpeechModelId;
+  /** A catalog voice id such as `el_bella`. */
+  readonly voiceId: string;
+  /** The chosen speed; main clamps it to the model's steps per request. */
+  readonly speed?: number;
+  readonly local: LocalTtsFiles | null;
+}
+
+/** What synthesis speaks with: the local voice, or the cloud voice. */
+export type TtsModelFiles = LocalTtsFiles | CloudTtsConfig;
+
+/** The local voice a synthesis config speaks with, or falls back to. */
+export function localTtsFiles(files: TtsModelFiles): LocalTtsFiles | null {
+  return files.kind === 'local' ? files : files.local;
 }
 
 export interface VoiceCallConfig {

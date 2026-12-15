@@ -33,7 +33,8 @@ const PATCH_UNAVAILABLE = new Set([
  *   {@link ReviewFingerprintUnavailableError}, which `core.review.get`
  *   answers as `unavailable`;
  * - any other host failure (no usable Git, a stopped host) rejects as is,
- *   so the desktop may read the review in process instead.
+ *   so `core.review.get` answers it as `internal` with no code, and the
+ *   desktop surfaces that answer: it never retries the read in process.
  */
 export function daemonReviewFingerprintReader(
   git: Pick<GitRepositoryReader, 'read'>,

@@ -95,7 +95,12 @@ export type W5WorktreeCreationResult =
       worktreeId: string;
       branchName: string;
       repairIssues: W5WorktreeRepairIssue[];
-    };
+    }
+  /**
+   * Maintenance settled the create without a worktree and kept its files
+   * (CAN-7263). Its key replays a refusal, so this never reaches the wire.
+   */
+  | { status: 'create-abandoned'; branchName?: string };
 
 /** `core.worktree.update`'s result. */
 export interface W5WorktreeUpdateResult {
@@ -182,12 +187,37 @@ function decodeRepairIssues(
   });
 }
 
-/** The v1 created and needs-repair worktree receipts. */
+const CREATE_ABANDONED_FIELDS: ReadonlySet<string> = new Set([
+  'status',
+  'version',
+  'workspaceKind',
+  'branchName',
+]);
+
+/** The v1 created, needs-repair and create-abandoned worktree receipts. */
 function projectWorktreeCreationV1(
   stored: unknown,
   context: W5WorktreeOutcomeContext,
 ): W5WorktreeCreationResult {
   const input = object(stored, '');
+  if (input.status === 'create-abandoned') {
+    // It names no worktree: a record, id or response would be a created one.
+    for (const key of Object.keys(input))
+      if (!CREATE_ABANDONED_FIELDS.has(key))
+        throw new W5OutcomeDecodeError(key);
+    if (input.workspaceKind !== undefined)
+      oneOf(
+        input.workspaceKind,
+        ['single-repo', 'multi-repo'],
+        'workspaceKind',
+      );
+    return input.branchName === undefined
+      ? { status: 'create-abandoned' }
+      : {
+          status: 'create-abandoned',
+          branchName: text(input.branchName, 'branchName'),
+        };
+  }
   if (input.status === 'needs-repair') {
     oneOf(input.workspaceKind, ['multi-repo'], 'workspaceKind');
     const worktreeId = text(input.worktreeId, 'worktreeId');

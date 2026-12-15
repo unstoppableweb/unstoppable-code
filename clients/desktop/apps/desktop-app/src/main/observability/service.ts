@@ -1,3 +1,7 @@
+import {
+  isTrackedPipelineProvider,
+  projectAuditTranscript,
+} from '@canopy/core-runtime/node/audit-transcript';
 import { isErrnoException } from '../lib/type-guards';
 import {
   assertRetainedLibraryAuditAccess,
@@ -37,12 +41,12 @@ import {
 import { mergeAgentModelConfig } from '@canopy/execution-engine/lib/codex-speed';
 import { USAGE_RESUME_FRESHNESS_MS } from '@canopy/desktop-shared/lib/usage-limit-resume-outlook';
 import type { OpenCodeUpdateDiagnostics } from '@canopy/desktop-shared/node/opencode/update-diagnostics';
-import type { DelegationMetric } from '../agents/delegation/metrics';
+import type { DelegationMetric } from '@canopy/desktop-shared/node/agent/delegation/metrics';
 import {
   isClaudeChildFrame,
   isRootAgentContinuationEvent,
   isTerminalChatEventData,
-} from '../lib/chat-turn-audit';
+} from '@canopy/desktop-shared/node/lib/chat-turn-audit';
 import {
   isAgentDelegationTranscript,
   type AgentDelegationTranscript,
@@ -153,10 +157,6 @@ import {
   type UsageMetricsViewResponse,
   type UsageTabSummaryRequest,
   type UsageTabSummaryResponse,
-  type SharedContainerPublicationErrorReason,
-  type SharedContainerPublicationStatus,
-  type SharedContainerReplicaPurgeReason,
-  type SharedContainerTrackingChange,
   type UsageTimeseriesRequest,
   type UsageTimeseriesResponse,
   type OrgProjectLinksUnknownReason,
@@ -165,7 +165,6 @@ import {
 import { isInternalChatRequest } from '@canopy/desktop-shared/lib/internal-chat-row';
 import { getCodeReviewTargetSync } from '../lib/code-review-registry';
 import { getPlanExploreTargetSync } from '../lib/plan-explore-registry';
-import type { SharedContainerType } from '@canopy/protocol/shared-containers';
 import type {
   OrgProjectAutoConversionEvent,
   OrgProjectAutoConversionSkipReason,
@@ -177,7 +176,6 @@ import {
   botMemoryOriginForAuditEntry,
   type BotMemoryOrigin,
 } from '../memory/local/bot-memory-remote';
-import { bucketEntries } from '@canopy/desktop-shared/lib/auditTimeBucket';
 import { getToolCategory } from '@canopy/desktop-shared/lib/turn-utils';
 import {
   computeAccountKey,
@@ -201,6 +199,10 @@ import {
 } from '@canopy/desktop-shared/lib/subscription-usage';
 import { recordNativeSubscriptionRestored } from '../agents/native-account-change';
 import {
+  maskCodexInput,
+  ToolInputEventRedactor,
+} from '@canopy/desktop-shared/node/lib/tool-input-event-redaction';
+import {
   startQuotaObservation,
   type QuotaObservation,
 } from '../agents/ai-credits-quota-state';
@@ -214,7 +216,7 @@ import type {
 import {
   parseGetAccountRateLimitsPayload,
   parseGetAccountResponsePayload,
-} from '../codex/app-server-client';
+} from '@canopy/core-runtime/node/agent/providers/codex';
 import {
   codexLongContextThreshold,
   computeCodexObservedCost,
@@ -265,7 +267,7 @@ import type {
   ClaudeOauthCredentialsReadFailureReason,
   ClaudeOauthCredentialsReadFailureSource,
 } from '../auth/claude-oauth-credentials';
-import { PLAN_MODE_DEVELOPER_INSTRUCTIONS } from '../codex/plan-mode-instructions';
+import { PLAN_MODE_DEVELOPER_INSTRUCTIONS } from '@canopy/execution-engine/codex-plan-mode';
 import type { TranscriptIndexRecord } from './types';
 import {
   mayPruneAuditDayFile,
@@ -275,6 +277,7 @@ import {
 } from './audit-stream-hooks';
 import { appendJsonlLines } from './jsonl-append';
 import {
+  bucketEntries,
   buildAuditDayWindow,
   buildUsageMetricsResponse,
   compareEntries,
@@ -356,8 +359,10 @@ import type {
   CloudOAuthDiagnosticOutcome,
   CloudOAuthDiagnosticStage,
   CloudOAuthFailureClass,
+  CloudOAuthMethod,
   CloudOAuthProviderError,
 } from './types';
+import type { DesktopSignInErrorCode } from '@canopy/protocol/canopy-server/desktop-sign-in';
 
 const RECENT_ENTRY_LIMIT = 200;
 /** CAN-5828: interface tool call provenance kept per audit entry. */
@@ -383,25 +388,6 @@ interface PlanUsageTarget {
 const MAX_RETAINED_PIPELINE_ENTRIES = 256;
 const MAX_CODEX_SUBAGENT_CHAT_STATES = 128;
 const MAX_CODEX_PIPELINE_SUBAGENT_TRACKERS = 128;
-
-// Typed as a full record so a new provider must be listed before it compiles.
-const TRACKED_PIPELINE_PROVIDERS: Readonly<Record<AgentProviderType, true>> = {
-  claude: true,
-  codex: true,
-  ollama: true,
-  cursor: true,
-  opencode: true,
-  copilot: true,
-  antigravity: true,
-};
-
-// Persisted execution state can carry a provider from a newer app version.
-function isTrackedPipelineProvider(value: string): value is AgentProviderType {
-  return Object.prototype.hasOwnProperty.call(
-    TRACKED_PIPELINE_PROVIDERS,
-    value,
-  );
-}
 
 function isOrganizationGatewayModel(model: string | undefined): boolean {
   if (!model) return false;
@@ -561,8 +547,6 @@ const REMOTE_APP_DIAGNOSTIC_KINDS = new Set<AppDiagnosticRecord['kind']>([
   'renderer_origin_storage_migration_failed',
   'ledger_sync_failed',
   'ledger_lifecycle_failed',
-  'shared_container_org_fork_failed',
-  'shared_container_listing_blocked',
 ]);
 
 const LEDGER_SYNC_CODES = new Set([
@@ -654,6 +638,9 @@ const NON_ERROR_CLOUD_OAUTH_OUTCOMES = new Set<CloudOAuthDiagnosticOutcome>([
   'cancelled',
   'replaced',
   'timeout',
+  // A server refusal (wrong password, pending account, closed sign-up) is an
+  // expected answer the person sees in the app, not a product fault.
+  'refused',
 ]);
 
 interface PendingAutonomousTurn {
@@ -940,6 +927,8 @@ export interface ChatTranscriptStartOptions {
 }
 
 interface TranscriptSidecarState {
+  /** Masks this sidecar's raw events; made for its first one. */
+  redactor?: ToolInputEventRedactor;
   workflowIdentity?: WorkflowTranscriptIdentity;
   key: string;
   request: AgentAuditTranscriptRequest;
@@ -956,6 +945,68 @@ interface TranscriptSidecarState {
   delegationItems?: AgentDelegationTranscript['transcript'];
   delegationContentSuppressed?: boolean;
   delegationStatus?: AgentDelegationTranscript['snapshot']['status'];
+}
+
+/**
+ * `event` with the input of each Codex item it carries, its own or its
+ * turn's, masked as a routed chat's is; `event` itself when none was. An
+ * app-server notification's `method` names the input its params hold when
+ * they carry no item: typed text, a patch, the turn's diff (CAN-9978).
+ */
+function maskedCodexItems(
+  event: Record<string, unknown>,
+  method?: string,
+): Record<string, unknown> {
+  const maskItem = (item: unknown): unknown =>
+    isRecord(item) ? maskCodexInput(item.type, item) : item;
+  if (isRecord(event.item)) {
+    const item = maskItem(event.item);
+    return item === event.item ? event : { ...event, item };
+  }
+  const turn = event.turn;
+  if (!isRecord(turn) || !Array.isArray(turn.items))
+    return maskCodexInput(method, event);
+  const before: readonly unknown[] = turn.items;
+  const items = before.map(maskItem);
+  return items.every((item, index) => item === before[index])
+    ? event
+    : { ...event, turn: { ...turn, items } };
+}
+
+/**
+ * The records to store for a raw provider event: its tool inputs, and the
+ * parts of its tool results that repeat them, masked as a routed chat's are
+ * (CAN-9904). Helper, pipeline and terminal events never pass the session
+ * event router; a routed event is already masked and comes back the same.
+ *
+ * A pipeline step stores a Codex event bare, and a helper stores the
+ * app-server's notification, with the event in its `params` (CAN-9972).
+ */
+function maskedTranscriptRecords(
+  state: TranscriptSidecarState,
+  payload: unknown,
+): unknown[] {
+  // A truncated sidecar stores nothing more, so its record is not masked.
+  if (state.budget.truncated) return [payload];
+  const redactor = (state.redactor ??= new ToolInputEventRedactor());
+  if (
+    isRecord(payload) &&
+    payload.type === 'agent_loop_event' &&
+    isRecord(payload.event)
+  ) {
+    const inner = payload.event;
+    return redactor
+      .apply(inner)
+      .map((event) => (event === inner ? payload : { ...payload, event }));
+  }
+  if (!isRecord(payload)) return redactor.apply(payload);
+  if (typeof payload.method === 'string' && isRecord(payload.params)) {
+    const params = maskedCodexItems(payload.params, payload.method);
+    return redactor.apply(
+      params === payload.params ? payload : { ...payload, params },
+    );
+  }
+  return redactor.apply(maskedCodexItems(payload));
 }
 
 interface TranscriptSidecarBudget {
@@ -1206,39 +1257,6 @@ export interface AppDiagnosticRecord {
     | 'cloud_oauth_login_failed'
     | 'cloud_oauth_callback_rejected'
     | 'shared_run_comments_registry_unreadable'
-    /**
-     * The server refused a "shared with me" listing for one organization
-     * because that org's Teams entitlement has lapsed (CAN-2551). Benign and
-     * expected: the desktop deliberately queries EVERY organization, including
-     * ones it believes are lapsed, because that 403 is what drives the replica
-     * purge — so this fires on every listing for any lapsed org, not only on a
-     * stale local snapshot. `listing-diagnostics.ts` therefore records it at
-     * most once per org per 5-minute window, which keeps a persistently lapsed
-     * account from flooding app-events. Never worktree-scoped — a
-     * shared-container listing is account/org-wide.
-     */
-    | 'shared_container_listing_blocked'
-    /**
-     * A transient cloud or network failure prevented one organization's
-     * shared-container listing from completing. Recorded with bounded
-     * deduplication and without server response prose.
-     */
-    | 'shared_container_listing_unavailable'
-    /**
-     * Purging replicas of organizations a refreshed account snapshot no longer
-     * lists failed before the account was saved. The snapshot (capabilities,
-     * memberships, billing states, enforced settings) is saved anyway and the
-     * purge is retried by the next refresh. Carries the local error message
-     * only; never a worktree id.
-     */
-    | 'shared_container_org_reconcile_deferred'
-    /**
-     * A new organization copy of a shared container failed unexpectedly
-     * (CAN-4781). Carries the stable refusal code when there is one and the
-     * error names, codes and frames of the failure, its cause and every
-     * member of an incomplete rollback; never a message, path or id.
-     */
-    | 'shared_container_org_fork_failed'
     /**
      * The org-enforced telemetry policy could not be read (locked keychain,
      * unavailable `safeStorage`, corrupt account file). The read fails through
@@ -1678,13 +1696,10 @@ export interface AppDiagnosticRecord {
   cloudOAuthAppVersion?: string | null;
   cloudOAuthLoopbackPort?: number;
   cloudOAuthClientDeviceId?: string;
-  /**
-   * Organization whose shared-container listing was refused, for a
-   * `shared_container_listing_blocked` or
-   * `shared_container_listing_unavailable` diagnostic. An organization id is
-   * account-scoped, not worktree-scoped, so it is allowed in app-events.
-   */
-  sharedContainerOrganizationId?: string;
+  /** In-app sign-in method (CAN-10018); a closed vocabulary. */
+  cloudOAuthMethod?: CloudOAuthMethod;
+  /** Closed server refusal code for a `refused` outcome (CAN-10018). */
+  cloudOAuthRefusal?: DesktopSignInErrorCode;
   /** `feature_flags_*` only: consecutive failed LaunchDarkly starts. */
   featureFlagFailedAttempts?: number;
   /**
@@ -1926,10 +1941,6 @@ export interface SessionDiagnosticRecord {
     | 'chat_command_failed'
     | 'empty_turn_completion'
     | 'auth_resume_outcome'
-    | 'shared_container_publish_transition'
-    | 'shared_container_preview_failure'
-    | 'shared_container_replica_purged'
-    | 'shared_container_tracking_changed'
     | 'telemetry_target_dropped_cross_org'
     | 'telemetry_target_dropped_ownership_unknown'
     | 'archive_io_operation'
@@ -2050,7 +2061,8 @@ export interface SessionDiagnosticRecord {
     | 'edit-locked-head'
     | 'auth-pause'
     | 'backlog-wait-failed'
-    | 'background-work';
+    | 'background-work'
+    | 'turn-ownership';
   queueDrainRetryAtMs?: number;
   queueDrainWakeEvent?:
     | 'provider-terminal-or-session-activity'
@@ -2060,7 +2072,8 @@ export interface SessionDiagnosticRecord {
     | 'recovery-finalizer'
     | 'head-edit-unlocked'
     | 'authentication-resumed'
-    | 'native-background-work-ended';
+    | 'native-background-work-ended'
+    | 'turn-ownership-admits';
   turnCount?: number;
   pendingMessageCount?: number;
   /** Names of incompatible options only; never their values. */
@@ -2361,35 +2374,6 @@ export interface SessionDiagnosticRecord {
   authResumeTrigger?: 'auto' | 'user';
   /** `auth_resume_outcome` only: dependency ids the stopped turn was blocked on. */
   authResumeDependencyIds?: string[];
-  /**
-   * `shared_container_publish_transition` only (CAN-2551). The publisher UI was
-   * reduced to one quiet line, so the detailed transitions an owner used to
-   * read on screen are recorded here instead. Publishing is worktree-scoped,
-   * which is why this is a session diagnostic and not an app event - global
-   * `app-events/` must never carry a worktree id.
-   */
-  sharedContainerId?: string;
-  sharedContainerOrganizationId?: string;
-  sharedContainerType?: SharedContainerType;
-  sharedContainerPublishFrom?: SharedContainerPublicationStatus | 'none';
-  sharedContainerPublishTo?: SharedContainerPublicationStatus;
-  sharedContainerRevision?: number;
-  sharedContainerPublishErrorReason?: SharedContainerPublicationErrorReason;
-  /**
-   * `shared_container_replica_purged` only. A recipient's viewer closing is
-   * indistinguishable from a bug unless the teardown says why, so every purge
-   * records the reason main acted on. The reason deliberately stays off the
-   * IPC broadcast itself - the renderer decides on scope alone.
-   */
-  sharedContainerPurgeReason?: SharedContainerReplicaPurgeReason;
-  /**
-   * `shared_container_tracking_changed` only. An open recipient viewer that
-   * stops receiving the publisher's updates looks exactly like one the
-   * recipient closed, so every arm and release of its live tracking is
-   * recorded, with the cause of a release folded into the value. Open/close
-   * frequency only - never per pull or per realtime signal.
-   */
-  sharedContainerTrackingChange?: SharedContainerTrackingChange;
   importedEventCount?: number;
   transcriptPath?: string;
   compactionAppended?: boolean;
@@ -2647,6 +2631,8 @@ function reportAppDiagnosticToDesktopInstrumentation(
         cloud_oauth_correlation_id: event.cloudOAuthCorrelationId,
         cloud_oauth_platform: event.cloudOAuthPlatform,
         cloud_oauth_app_version: event.cloudOAuthAppVersion,
+        cloud_oauth_method: event.cloudOAuthMethod,
+        cloud_oauth_refusal: event.cloudOAuthRefusal,
       },
     },
   );
@@ -3709,6 +3695,11 @@ async function assertWorkflowAuditTranscriptAccess(
     throw new WorkflowChatScopeAccessError();
 }
 
+export interface ObservabilityReadRouteState {
+  readonly pendingWrites: boolean;
+  readonly generation: number;
+}
+
 export class ObservabilityService {
   private readonly listeners = new Set<
     (event: AgentObservabilityUpdateEvent) => void
@@ -3840,6 +3831,8 @@ export class ObservabilityService {
   private retentionDaysLoadPromise: Promise<void> | null = null;
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private flushPromise: Promise<void> | null = null;
+  private lastFlushFailed = false;
+  private routeReadGeneration = 0;
   private flushWindowStartedAt: number | null = null;
   private scheduledWriteBytes = 0;
   private persistedSnapshot: SerializedObservabilitySnapshot | null = null;
@@ -4259,11 +4252,33 @@ export class ObservabilityService {
   private readonly scopePurgeGenerations = new Map<string, number>();
 
   /**
+   * Read-only state for the daemon observability read route (CAN-9905). While
+   * Electron main stays the single writer, any pending write, active turn or
+   * generation advance during a daemon read sends the caller back in process.
+   */
+  readRouteState(): ObservabilityReadRouteState {
+    return {
+      pendingWrites:
+        this.disposing ||
+        this.plansAwaitingCountedIds !== null ||
+        this.transcriptStates.size > 0 ||
+        this.openEntries.size > 0 ||
+        this.pendingPersistedEntries.length > 0 ||
+        this.pendingUsageMetricEvents.length > 0 ||
+        this.flushPromise !== null ||
+        this.flushTimer !== null ||
+        this.lastFlushFailed,
+      generation: this.routeReadGeneration,
+    };
+  }
+
+  /**
    * Bump the history generation for every purge. Sealed scopes are keyed by
    * worktree id alone, so only a workflow-project purge clears that scope's
    * availability or invalidates its in-flight reads.
    */
   private finishWorktreePurge(projectId: string, worktreeId: string): void {
+    this.routeReadGeneration += 1;
     this.persistedHistoryGeneration += 1;
     if (projectId !== PIPELINE_EDITOR_PROJECT_ID) return;
     for (const path of Array.from(this.workflowTranscriptAvailability.keys()))
@@ -4275,6 +4290,36 @@ export class ObservabilityService {
   /** Whether this sealed scope was purged after `generation` was captured. */
   private scopePurgedSince(scopeId: string, generation: number): boolean {
     return (this.scopePurgeGenerations.get(scopeId) ?? 0) > generation;
+  }
+
+  /**
+   * A history page the daemon read from the persisted audit rows (CAN-9905),
+   * as main publishes it: workflow transcript availability is probed and
+   * projected (Vault-sealed sidecars stay in main, CAN-9055), and the context
+   * workspace and current worktree owners are set, exactly as for a page read
+   * in process. The daemon route discards the result if a write or purge
+   * lands meanwhile.
+   */
+  async enrichHistoryPage(
+    page: AgentAuditHistoryResponse,
+  ): Promise<AgentAuditHistoryResponse> {
+    for (const entry of page.entries)
+      await this.hydrateWorkflowTranscriptAvailability(entry);
+    return {
+      ...page,
+      entries: page.entries.map((entry) => this.publishHistoryEntry(entry)),
+    };
+  }
+
+  /** One history row as the service publishes it. */
+  private publishHistoryEntry(entry: AgentAuditEntry): AgentAuditEntry {
+    const projected = this.projectTranscriptAvailability(entry);
+    const contextWorkspaceId = resolveAuditContextWorkspaceId(projected);
+    return withCurrentWorktreeOwner(
+      contextWorkspaceId === undefined
+        ? projected
+        : { ...projected, contextWorkspaceId },
+    );
   }
 
   private async loadHistoryPage(
@@ -4386,16 +4431,7 @@ export class ObservabilityService {
     // again from live rows, so the response neither regresses a finalized row
     // nor returns a row that no longer matches the request.
     const { filtered, startIndex, page } = selectPage();
-    const entries = page
-      .map((entry) => this.projectTranscriptAvailability(entry))
-      .map((entry): AgentAuditEntry => {
-        const contextWorkspaceId = resolveAuditContextWorkspaceId(entry);
-        return withCurrentWorktreeOwner(
-          contextWorkspaceId === undefined
-            ? entry
-            : { ...entry, contextWorkspaceId },
-        );
-      });
+    const entries = page.map((entry) => this.publishHistoryEntry(entry));
     const nextCursor =
       startIndex + limit < filtered.length
         ? filtered[startIndex + limit - 1]?.id
@@ -5218,127 +5254,20 @@ export class ObservabilityService {
           .some((line) => isPersistedTranscriptContentLine(line)),
       );
 
-    const rawLines = contents.split('\n');
-    const lines: string[] = [];
-    let providerHint: AgentProviderType | undefined;
-    let truncated = false;
-    let storedBytes = Buffer.byteLength(contents, 'utf8');
-    const injectedPrompts: AgentTranscriptInjectedPrompt[] = [];
-
-    for (let index = 0; index < rawLines.length; index += 1) {
-      const line = rawLines[index];
-      const trimmed = line.trim();
-      if (trimmed.length === 0) {
-        continue;
-      }
-
-      const parsed = safeJsonParse(trimmed);
-      if (!parsed) {
-        continue;
-      }
-
-      if (parsed.type === 'canopy_transcript_truncated') {
-        truncated = true;
-        storedBytes -= Buffer.byteLength(`${trimmed}\n`, 'utf8');
-        continue;
-      }
-
-      if (parsed.type === 'canopy_injected_prompt') {
-        const provider = readString(parsed, 'provider');
-        const kind = readString(parsed, 'kind');
-        const applicationCondition = readString(
-          parsed,
-          'application_condition',
-        );
-        const text = readString(parsed, 'text');
-        const validKind =
-          kind === 'system_prompt_append' ||
-          kind === 'plan_mode_developer_instructions' ||
-          kind === 'org_memory' ||
-          kind === 'local_memory';
-        const validCondition =
-          applicationCondition === 'claude_system_prompt_append_each_turn' ||
-          applicationCondition === 'codex_first_turn_without_session_id' ||
-          applicationCondition === 'helper_task_system_prompt' ||
-          applicationCondition === 'pipeline_step_system_prompt' ||
-          applicationCondition === 'plan_mode_enabled' ||
-          applicationCondition === 'org_memory_enabled_for_turn' ||
-          applicationCondition === 'local_memory_enabled_for_turn' ||
-          applicationCondition === 'local_memory_withheld_for_turn';
-        if (
-          provider !== undefined &&
-          isTrackedPipelineProvider(provider) &&
-          validKind &&
-          validCondition &&
-          (text || (kind === 'local_memory' && text === ''))
-        ) {
-          injectedPrompts.push({
-            kind,
-            provider,
-            applicationCondition,
-            text,
-          });
-        }
-        storedBytes -= Buffer.byteLength(`${trimmed}\n`, 'utf8');
-        continue;
-      }
-
-      if (parsed.type === 'canopy_user_prompt') {
-        const provider = readString(parsed, 'provider');
-        if (
-          provider === 'claude' ||
-          provider === 'codex' ||
-          provider === 'ollama' ||
-          provider === 'cursor' ||
-          provider === 'opencode'
-        ) {
-          providerHint = provider;
-        }
-      }
-
-      lines.push(trimmed);
-    }
-
-    if (lines.length === 0) {
-      return { type: 'not_available' };
-    }
-
-    const fallbackRecentEntry = this.recentEntries.find(
-      (entry) => entry.id === request.id,
-    );
-    const dedupedInjectedPrompts = injectedPrompts.filter(
-      (prompt, index, prompts) =>
-        prompts.findIndex(
-          (candidate) =>
-            candidate.kind === prompt.kind &&
-            candidate.provider === prompt.provider &&
-            candidate.applicationCondition === prompt.applicationCondition &&
-            candidate.text === prompt.text,
-        ) === index,
-    );
-    const openTranscript = Array.from(this.transcriptStates.values()).find(
+    const recent = this.recentEntries.find((entry) => entry.id === request.id);
+    const open = Array.from(this.transcriptStates.values()).find(
       (state) =>
         state.request.id === request.id &&
         state.request.eventType === request.eventType &&
         state.request.startedAt === request.startedAt,
     );
-
-    return {
-      type: 'success',
-      lines,
-      providerHint: providerHint ?? fallbackRecentEntry?.provider,
-      truncation: {
-        truncated,
-        maxBytes: TRANSCRIPT_MAX_BYTES,
-        storedBytes: Math.max(0, storedBytes),
-      },
-      // A sealed workflow transcript shows only what was authenticated from the
-      // sealed file; an in-memory prompt whose sealed write failed never shows.
-      injectedPrompts:
-        dedupedInjectedPrompts.length > 0 || sealedPath
-          ? dedupedInjectedPrompts
-          : (openTranscript?.injectedPrompts ?? []),
-    };
+    // For sealed workflow transcripts only authenticated lines may contribute prompts.
+    return projectAuditTranscript(
+      contents,
+      TRANSCRIPT_MAX_BYTES,
+      recent?.provider,
+      sealedPath ? [] : open?.injectedPrompts,
+    );
   }
 
   /**
@@ -5402,6 +5331,7 @@ export class ObservabilityService {
       }
     }
     this.pendingUsageMetricEvents.push(projectWorkflowUsageEvent(event));
+    this.routeReadGeneration += 1;
     this.emit({ type: 'usage', usage: this.buildUsageOverview() });
     this.scheduleFlush(estimatePendingRecordBytes(event));
   }
@@ -7669,7 +7599,8 @@ export class ObservabilityService {
   appendTranscriptRecord(key: string, payload: unknown): void {
     const transcriptState = this.transcriptStates.get(key);
     if (transcriptState) {
-      this.enqueueTranscriptRecord(transcriptState, payload);
+      for (const record of maskedTranscriptRecords(transcriptState, payload))
+        this.enqueueTranscriptRecord(transcriptState, record);
     }
 
     const openEntry = this.openEntries.get(key);
@@ -9208,6 +9139,8 @@ export class ObservabilityService {
     const flushPromise = this.enqueuePersistenceTask(
       async (): Promise<void> => {
         failed = await this.runFlush();
+        this.lastFlushFailed = failed;
+        this.routeReadGeneration += 1;
       },
     );
     this.flushPromise = flushPromise;
@@ -10166,6 +10099,7 @@ export class ObservabilityService {
   }
 
   private upsertRecentEntry(entry: AgentAuditEntry): void {
+    this.routeReadGeneration += 1;
     const nextEntries = this.recentEntries.filter(
       (existingEntry) => existingEntry.id !== entry.id,
     );
@@ -10261,6 +10195,7 @@ export class ObservabilityService {
       ...this.projectTranscriptAvailability(entry),
     });
     this.pendingPersistedEntries.push(pending);
+    this.routeReadGeneration += 1;
     // A held plan event counts on the latest version of its pinned turn.
     for (const held of this.plansAwaitingCountedIds ?? []) {
       if (held.target?.entry.id === entry.id && held.target.entry !== entry) {
@@ -11857,7 +11792,10 @@ export class ObservabilityService {
     this.retentionDaysLoadPromise = this.host
       .readAuditRetentionDays()
       .then((days) => {
-        if (days !== undefined) this.retentionDays = days;
+        if (days !== undefined && days !== this.retentionDays) {
+          this.retentionDays = days;
+          this.routeReadGeneration += 1;
+        }
       })
       .catch(() => {})
       .finally(() => {

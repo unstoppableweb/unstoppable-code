@@ -30,6 +30,7 @@ import type * as PipelineSources from '../pipelines/pipeline-install-context';
 import type * as WorktreeResolver from '../lib/resolve-worktree';
 import type * as ProjectPipelines from '../pipelines/project-pipeline-discovery';
 import type * as PackageAnalysis from '../pipelines/pipeline-package-service';
+import { serializeAgentArtifactReceipt } from '@canopy/desktop-shared/lib/agent-artifacts';
 
 export interface DesktopCapabilityPackageDeps {
   createArtifacts?: (
@@ -309,8 +310,6 @@ async function createRepairArtifacts(
   if (!runtime) throw new Error('The calling chat context is unavailable.');
   const { skillReceipt, pipelineReceipt } =
     await import('../canopy-tools/resource-actions');
-  const { serializeAgentArtifactReceipt } =
-    await import('@canopy/desktop-shared/lib/agent-artifacts');
   const subject = input.subject;
   const receipt =
     subject.kind === 'skill'

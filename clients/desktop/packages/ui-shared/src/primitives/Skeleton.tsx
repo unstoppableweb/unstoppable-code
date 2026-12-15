@@ -1,4 +1,5 @@
 import {
+  useContext,
   useLayoutEffect,
   useRef,
   useSyncExternalStore,
@@ -9,6 +10,7 @@ import {
 import { Skeleton as MeasuredSkeleton } from 'skullet/react';
 import { Ghost } from 'skullet/internal';
 import { useReducedMotion } from '../lib/reduced-motion';
+import { PlaceholderVisibilityContext } from '../lib/useDelayedFlag';
 
 /**
  * Spread onto an element inside a `Skeleton` to draw it as itself while the
@@ -52,6 +54,7 @@ function useMeasurable(): boolean {
 
 /** Text that is only a separator: a bullet, a bar, a dash or a slash. */
 const SEPARATOR_TEXT = /^[•·|/\-–—]$/u;
+const SEPARATOR_ATTRIBUTE = 'data-skeleton-separator';
 /** At or under this size (px) a mark without text is a dot or an icon. */
 const SMALL_MARK_PX = 18;
 const DROP_ATTRIBUTE = 'data-skeleton-drop';
@@ -79,12 +82,11 @@ function isChip(element: Element): boolean {
 
 /**
  * Whether an element of the measured copy is a detail low fidelity leaves
- * out: a separator, or a small mark (a status dot, an icon) on a line that
- * also holds text, so the line draws as one bar.
+ * out: a small mark (a status dot, an icon) on a line that also holds text,
+ * so the line draws as one bar.
  */
 function isLowFidelityDetail(element: Element): boolean {
   const text = element.textContent?.trim() ?? '';
-  if (SEPARATOR_TEXT.test(text)) return true;
   if (text !== '') return false;
   const { width, height } = element.getBoundingClientRect();
   // No layout box yet (a hidden tab): decide once it has one.
@@ -169,7 +171,7 @@ const SAMPLE_TEST_ID = 'data-skeleton-testid';
  */
 function hideSampleTestIds(root: HTMLElement): void {
   for (const element of root.querySelectorAll(
-    '[skullet-loading] [data-testid]',
+    ':is([skullet-loading], [data-skeleton-sample]) [data-testid]',
   )) {
     element.setAttribute(
       SAMPLE_TEST_ID,
@@ -207,7 +209,13 @@ function uncheckedSignature(element: Element): string | null {
   if (element.hasAttribute(SKULLET_IGNORE)) return null;
   const signature = plainSignature(element);
   if (checkedPlain.get(element) === signature) return null;
-  if (element.closest(`[${DROP_ATTRIBUTE}], [skullet-own]`)) return null;
+  if (
+    element.closest(
+      `[${DROP_ATTRIBUTE}], [${SEPARATOR_ATTRIBUTE}], [skullet-own]`,
+    )
+  ) {
+    return null;
+  }
   if (element.closest(`[${CHIP_ATTRIBUTE}]`)) return null;
   return signature;
 }
@@ -237,11 +245,11 @@ function markLowFidelityDetails(root: HTMLElement): void {
   const candidates = Array.from(root.querySelectorAll('[skullet-ghost] *'));
   for (let round = 0; round < MAX_MARKING_ROUNDS; round += 1) {
     const ignored: Element[] = [];
+    const separators: Element[] = [];
     const dropped: Element[] = [];
     const chips: Element[] = [];
     const plain: [Element, string][] = [];
-    // The element last dropped or made a chip this round: what is inside it
-    // is left alone, as it is once the mark is written.
+    // Leave the contents of a separator, dropped detail or chip alone.
     let marked: Element | null = null;
     for (const element of candidates) {
       if (marked?.contains(element)) continue;
@@ -251,6 +259,10 @@ function markLowFidelityDetails(root: HTMLElement): void {
       // beside it off the line the loaded row draws it on.
       if (isEmptySlot(element) || isWideField(element)) {
         ignored.push(element);
+      } else if (SEPARATOR_TEXT.test(element.textContent?.trim() ?? '')) {
+        // Keep the separator's space and flex gaps through reveal.
+        separators.push(element);
+        marked = element;
       } else if (isLowFidelityDetail(element)) {
         dropped.push(element);
         marked = element;
@@ -262,12 +274,19 @@ function markLowFidelityDetails(root: HTMLElement): void {
       }
     }
     for (const element of ignored) element.setAttribute(SKULLET_IGNORE, '');
+    for (const element of separators) {
+      element.setAttribute(SEPARATOR_ATTRIBUTE, '');
+      element.setAttribute(SKULLET_IGNORE, '');
+    }
     for (const element of dropped) element.setAttribute(DROP_ATTRIBUTE, '');
     for (const element of chips) {
       element.setAttribute(CHIP_ATTRIBUTE, '');
       element.setAttribute(SKULLET_BLOCK, '');
     }
-    if (ignored.length + dropped.length + chips.length === 0) {
+    if (
+      ignored.length + separators.length + dropped.length + chips.length ===
+      0
+    ) {
       // Nothing moved since these were read: they stay plain until they change.
       for (const [element, signature] of plain) {
         checkedPlain.set(element, signature);
@@ -496,16 +515,21 @@ export function Skeleton({
   testId,
 }: SkeletonProps): JSX.Element {
   const measurable = useMeasurable();
+  const placeholderVisible = useContext(PlaceholderVisibilityContext);
+  const shouldMeasure = measurable && placeholderVisible;
   const reducedMotion = useReducedMotion();
   const statusRef = useRef<HTMLDivElement>(null);
   // The measured copy this skeleton has already tried to mark on mount.
   const seenCopyRef = useRef<Element | null>(null);
-  // Every render: a parent's render can change the sample. Nothing is
-  // measured or written here unless an element is still unchecked.
+  // A parent can change the sample on any render, even during the delay.
   useLayoutEffect(() => {
     const root = statusRef.current;
-    if (!loading || !measurable || !root) return;
+    if (!loading || !root) return;
     hideSampleTestIds(root);
+    if (!shouldMeasure) {
+      seenCopyRef.current = null;
+      return;
+    }
     const copy = root.querySelector('[skullet-ghost]');
     const mounted = copy !== seenCopyRef.current;
     seenCopyRef.current = copy;
@@ -522,13 +546,13 @@ export function Skeleton({
   });
   useLayoutEffect(() => {
     const root = statusRef.current;
-    if (!loading || !measurable || !root) return undefined;
+    if (!loading || !shouldMeasure || !root) return undefined;
     const stopWatchingBars = watchDrawnBars(root);
     return (): void => {
       stopWatchingBars();
       stopAwaitingLayout(root);
     };
-  }, [loading, measurable, reducedMotion]);
+  }, [loading, shouldMeasure, reducedMotion]);
   if (!loading) {
     return <div className={className}>{children}</div>;
   }
@@ -541,12 +565,17 @@ export function Skeleton({
       className={className}
     >
       <span className="sr-only">{label}</span>
-      {measurable ? (
+      {shouldMeasure ? (
         <MeasuredSkeleton key={reducedMotion ? 'still' : 'pulsing'} loading>
           {children}
         </MeasuredSkeleton>
       ) : (
-        <div aria-hidden="true" inert className="invisible">
+        <div
+          aria-hidden="true"
+          inert
+          className="invisible relative"
+          data-skeleton-sample=""
+        >
           {children}
         </div>
       )}

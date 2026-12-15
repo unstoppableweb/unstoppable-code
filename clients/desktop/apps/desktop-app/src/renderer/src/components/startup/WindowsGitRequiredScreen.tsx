@@ -2,6 +2,12 @@ import { TextLink, Surface } from '@canopy/ui-shared/components';
 import type { JSX } from 'react';
 import { Button, DownloadIcon } from '@canopy/ui-shared';
 import { Folder, RefreshCw } from 'lucide-react';
+import {
+  BACKGROUND_SERVICE_COPY_DIAGNOSTICS_LABEL,
+  backgroundServiceDiagnostics,
+  backgroundServiceNoticeCopy,
+} from '@canopy/ui-shared/lib';
+import { DesktopRestartAppAction } from '@/components/shared/DesktopRestartAppAction';
 import { BrandLogo } from '@/components/BrandLogo';
 import {
   GIT_LINUX_INSTALL_URL,
@@ -11,6 +17,7 @@ import { brandText } from '@/lib/brand';
 import type { WindowsGitGateState } from '@/hooks/useWindowsGitRequirement';
 import { MonitorDownIcon as AppCatalogMonitorDownIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
+  CopyDetailsButton,
   Divider,
   ErrorBanner,
   Heading,
@@ -335,6 +342,44 @@ export function WindowsGitRequiredScreen({
   onCancelInstall,
   brandName = brandText.appName,
 }: WindowsGitRequiredScreenProps): JSX.Element {
+  if (state.kind === 'service-unavailable') {
+    const status = state.service?.status;
+    const restart = status?.recovery === 'restart_app';
+    const copy = backgroundServiceNoticeCopy(
+      status?.retry ?? 'idle',
+      status?.recovery,
+      false,
+      status?.reason === 'endpoint_repair_required'
+        ? state.service?.repairCommand
+        : undefined,
+      false,
+      status?.reason === 'data_folder_shared',
+    );
+    return (
+      <ScreenShell>
+        <ErrorBanner
+          className="w-full"
+          testId="git-gate-error"
+          errorSource="git-gate-error"
+          error={`${copy.title}. ${copy.message}`}
+          onRetry={restart ? undefined : onRecheck}
+          retrying={status?.retry === 'running'}
+          secondaryAction={
+            status && (
+              <CopyDetailsButton
+                details={backgroundServiceDiagnostics({
+                  status,
+                  place: 'this-computer',
+                })}
+                label={BACKGROUND_SERVICE_COPY_DIAGNOSTICS_LABEL}
+              />
+            )
+          }
+          primaryAction={restart ? <DesktopRestartAppAction /> : undefined}
+        />
+      </ScreenShell>
+    );
+  }
   if (
     window.platform === 'darwin' &&
     (state.kind === 'required' ||

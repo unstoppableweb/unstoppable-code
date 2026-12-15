@@ -39,7 +39,7 @@ import {
   billedProviderFor,
   effectiveTabAiCreditsRouting,
 } from './effective-ai-credits-routing';
-import type { AgentSessionOptions } from './types';
+import type { AgentSessionOptions } from '@canopy/core-runtime/node/agent/session';
 
 /**
  * Cache-only outcome of a confirmed native sign-out for a provider with no

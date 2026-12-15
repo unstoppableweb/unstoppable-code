@@ -40,20 +40,26 @@ import {
 /**
  * Scheduled-message descriptor. When present, the bubble renders the derived
  * one-time `worktree_session_prompt` scheduled-send variant (a single
- * "Sends 6:00 PM" row over the prompt, clamped like a sent message) and routes
- * Edit/Clear/Interrupt to the automation-backed handlers rather than the
- * chat-queue handlers. Recurring automations never render as a bubble; they
- * surface as `ScheduledAutomationsNotice` above the composer.
+ * "Sends 6:00 PM" row over the prompt, clamped like a sent message) with the
+ * shared scheduled footer (Change time, Cancel schedule, Send now) routed to
+ * the automation-backed handlers rather than the chat-queue handlers.
+ * Recurring automations never render as a bubble; they surface as
+ * `ScheduledAutomationsNotice` above the composer.
  */
 export interface ScheduledMessageBubbleDescriptor {
   automationId: string;
   activityName: string;
   scheduledAt: string;
-  /** While true, the Interrupt action is mid-flight (runNow + disable). */
+  /** While true, the Send now action is mid-flight (runNow + disable). */
   running?: boolean;
-  onEdit: () => void;
+  /**
+   * The chat's foreground turn is streaming or dispatching, so Send now queues
+   * behind it without a confirmation. Separate from `running`.
+   */
+  turnRunning?: boolean;
+  onEdit?: () => void;
   onClear: () => void;
-  onInterrupt: () => void;
+  onSendNow: () => void;
   /**
    * CAN-5782: the message is read-only here because other schedules share
    * its workflow; it has no Edit and links to that Workflow page instead.
@@ -154,12 +160,8 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
     .join('\n');
 
   const handleForce = useCallback((): void => {
-    if (scheduled) {
-      scheduled.onInterrupt();
-      return;
-    }
     onForce?.(index);
-  }, [index, onForce, scheduled]);
+  }, [index, onForce]);
 
   const handleRetry = useCallback((): void => {
     onRetry?.(index);
@@ -175,7 +177,7 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
 
   const handleEdit = useCallback((): void => {
     if (scheduled) {
-      scheduled.onEdit();
+      scheduled.onEdit?.();
       return;
     }
     onEdit?.(index, message);
@@ -204,7 +206,9 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
   );
 
   const showEdit = isScheduled
-    ? !anyEditing && scheduled?.onOpenWorkflow === undefined
+    ? !anyEditing &&
+      scheduled.onEdit !== undefined &&
+      scheduled.onOpenWorkflow === undefined
     : !message.pendingSend &&
       !message.editLocked &&
       Boolean(onEdit) &&
@@ -215,10 +219,11 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
     ? undefined
     : queuedMessageHeldElsewhereReason(message.waitingReason, heldOn);
   const canSendHere = canForce && heldElsewhere === undefined;
-  const showInterrupt = isScheduled
-    ? true
-    : !message.pendingSend && Boolean(canSendHere && onForce) && !anyEditing;
-  // The scheduled variant keeps its own Interrupt (run now) action.
+  const showInterrupt =
+    !isScheduled &&
+    !message.pendingSend &&
+    Boolean(canSendHere && onForce) &&
+    !anyEditing;
   const showRetry = !isScheduled && canSendHere && Boolean(onRetry);
   const showRunNow = !isScheduled && canSendHere && Boolean(onRunNow);
 
@@ -246,7 +251,19 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
       settingsHeld={isScheduled ? undefined : settingsHeld}
       pending={!isScheduled && message.pendingSend === true}
       anyEditing={!isScheduled && anyEditing}
-      interruptDisabled={scheduled?.running === true}
+      scheduled={
+        scheduled
+          ? {
+              occurrenceKey: `${scheduled.automationId}:${scheduled.scheduledAt}`,
+              sendTimeLabel: scheduledLabel,
+              onChangeTime: showEdit ? handleEdit : undefined,
+              onCancelSchedule: handleClear,
+              onSendNow: scheduled.onSendNow,
+              turnRunning: scheduled.turnRunning === true,
+              sendNowBusy: scheduled.running === true,
+            }
+          : undefined
+      }
     />
   );
 
@@ -300,19 +317,17 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
             }
             botColor={botTint}
           >
+            {/* A scheduled row's Change time and Cancel schedule sit in its
+                footer at rest, so its corner keeps only Copy. */}
             <QueuedMessageActions
               placement="corner"
               variant="badge"
               cornerLeading={<BubbleCopyBadge copyText={copyText} />}
-              onEdit={showEdit ? handleEdit : undefined}
-              onCancel={onClear || scheduled ? handleClear : undefined}
+              onEdit={showEdit && !isScheduled ? handleEdit : undefined}
+              onCancel={onClear && !isScheduled ? handleClear : undefined}
               pending={message.pendingSend === true}
-              editLabel={
-                isScheduled ? 'Edit scheduled message' : 'Edit queued message'
-              }
-              cancelLabel={
-                isScheduled ? 'Clear scheduled message' : 'Clear queued message'
-              }
+              editLabel="Edit queued message"
+              cancelLabel="Clear queued message"
             />
             <QueuedMessageContent
               label={
@@ -360,6 +375,9 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
                 ? { senderLabel: message.heldRemoteSenderLabel }
                 : {})}
               {...(!isScheduled && heldOn ? { heldOn } : {})}
+              {...(!isScheduled && message.steerRefusal
+                ? { steerRefusal: message.steerRefusal }
+                : {})}
             >
               {isScheduled ? (
                 // Keep the sent bubble's clamp for long scheduled prompts.

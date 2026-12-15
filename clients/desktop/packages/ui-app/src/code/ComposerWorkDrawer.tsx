@@ -295,13 +295,14 @@ export function ComposerWorkDrawer({
   // showed, so its rows leave with it.
   const [lastKey, setLastKey] = useState<string | null>(null);
   if (selected !== null && selected !== lastKey) setLastKey(selected);
-  // An open drawer stays open until the user closes it. Its card shows the
-  // kind last opened while that kind has work, and otherwise the first kind
-  // that does; the choice is kept, so its work coming back shows it again.
+  // The card shows the kind the user last opened, only while that kind has
+  // work here. Without it the card stays shut rather than opening another
+  // kind (Queued opened in one chat never opens Running in the next); the
+  // choice is kept, so its work coming back shows it again.
   const open =
     selected === null
       ? null
-      : (shown.find(({ key }) => key === selected) ?? shown[0] ?? null);
+      : (shown.find(({ key }) => key === selected) ?? null);
   const expanded = open !== null;
   const shownKind = open ?? shown.find(({ key }) => key === lastKey) ?? null;
   // The execution controls (View tree, Stop all): the same element for every
@@ -621,7 +622,7 @@ export function ComposerWorkDrawer({
                   {/* The pill's own inset and gap, as every
                         icon-first capsule: the glyph at its default size leads
                         the label, with no slot or spinner override. */}
-                  {glyph ? <StatusGlyph tone="state" state={glyph} /> : null}
+                  {glyph ? <StatusGlyph state={glyph} /> : null}
                   <span className={attention ? 'fg-warning-strong' : undefined}>
                     {label}
                   </span>

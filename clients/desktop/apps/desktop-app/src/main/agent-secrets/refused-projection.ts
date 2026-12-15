@@ -9,6 +9,7 @@ import type {
   AiCreditsNoBillingSourceEventData,
   AiCreditsRoutingStatusEventData,
   AiCreditsUsageLimitEventData,
+  GatewayTurnFailedEventData,
   NoBillingSourceErrorEventData,
   SetAutoArchiveRequestedEventData,
   TransientRetryStateEventData,
@@ -428,6 +429,18 @@ const TRANSIENT_RETRY = {
   exhausted: 'boolean',
 } as const satisfies Census<TransientRetryStateEventData>;
 
+const GATEWAY_TURN_FAILED = {
+  ...STAMPED,
+  type: 'token',
+  turnUserMessageId: 'id',
+  gatewayOrganizationId: 'id',
+  gatewayName: 'label',
+  stage: 'token',
+  nothingSent: 'boolean',
+  status: 'number',
+  providerErrorDetail: PROVIDER_TEXT,
+} as const satisfies Census<GatewayTurnFailedEventData>;
+
 const AUTO_ARCHIVE = {
   ...STAMPED,
   type: 'token',
@@ -463,6 +476,7 @@ const CANOPY_EVENT_KINDS = {
     availability: 'connectorAvailability',
   },
   canopy_transient_retry_state: TRANSIENT_RETRY,
+  canopy_gateway_turn_failed: GATEWAY_TURN_FAILED,
   canopy_set_auto_archive_requested: AUTO_ARCHIVE,
   canopy_child_tools_ended: CHILD_TOOLS_ENDED,
   canopy_turn_usage: PROVIDER_USAGE,

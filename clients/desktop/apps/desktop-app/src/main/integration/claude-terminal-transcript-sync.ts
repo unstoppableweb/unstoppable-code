@@ -1,5 +1,10 @@
 import { z } from 'zod';
 import {
+  isToolResultTextEchoTool,
+  redactToolCallInput,
+  redactToolResultOutput,
+} from '@canopy/agent-transcript/lib/tool-call-input-redaction';
+import {
   projectChatWatcherAddressSchema,
   botChatWatcherAddressSchema,
 } from '@canopy/desktop-shared/lib/chat-watcher-contracts';
@@ -41,7 +46,7 @@ import { readChatTabsFile } from '../lib/chat-tabs-reader';
 import { writeChatTabsFile } from '../lib/chat-tabs';
 import { enqueueChatTabMutation } from '../lib/chat-tab-mutation-queue';
 import { CLAUDE_SYNTHETIC_MODEL_SENTINEL } from '../lib/claude-synthetic';
-import { getClaudeCodeProjectsDir } from '../lib/claude-project-paths';
+import { getClaudeCodeProjectsDir } from '@canopy/execution-engine/node/claude/claude-project-paths';
 import {
   getClaudeTerminalRuntimeDir,
   getCoworkWorkspaceRootDir,
@@ -170,8 +175,17 @@ interface CursorFile {
   transcriptIdentity?: TranscriptFileIdentity;
   offset: number;
   importedEventIds: string[];
+  /**
+   * The tools of recent calls whose result text can repeat their input, by
+   * call id: a call and its result often arrive in different syncs
+   * (CAN-9904).
+   */
+  toolNames?: Record<string, string>;
   updatedAt: number;
 }
+
+/** Names kept in {@link CursorFile.toolNames}, at most. */
+const MAX_CURSOR_TOOL_NAMES = 64;
 
 interface TranscriptFileIdentity {
   dev?: number;
@@ -539,7 +553,7 @@ function projectAssistantContent(content: unknown): PersistedChatBlock[] {
           type: 'tool_use',
           toolUseId: readStringField(item, 'id') ?? stableId(item),
           toolName: readStringField(item, 'name') ?? 'unknown',
-          input: stringifyValue(item.input ?? {}),
+          input: redactToolCallInput(stringifyValue(item.input ?? {})),
         });
         break;
     }
@@ -547,21 +561,75 @@ function projectAssistantContent(content: unknown): PersistedChatBlock[] {
   return blocks;
 }
 
-function projectToolResults(content: unknown): PersistedChatBlock[] {
+/**
+ * Keeps the tool of each call in a transcript event whose result text can
+ * repeat its input, so the result's text is masked as the input is.
+ */
+function rememberToolNames(
+  event: unknown,
+  toolNames: Map<string, string>,
+): void {
+  if (!isRecord(event)) return;
+  const message = isRecord(event.message) ? event.message : undefined;
+  const content = message?.content ?? event.content;
+  const blocks: readonly unknown[] = Array.isArray(content) ? content : [];
+  for (const item of [event, ...blocks]) {
+    if (readStringField(item, 'type') !== 'tool_use') continue;
+    const id = readStringField(item, 'id');
+    const name = readStringField(item, 'name');
+    if (!id || !name || !isToolResultTextEchoTool(name)) continue;
+    // Newest last: the cursor keeps the last of them.
+    toolNames.delete(id);
+    toolNames.set(id, name);
+  }
+}
+
+/**
+ * Projected rows masked as a row projected now is. Rows stored before the
+ * masking compare equal to their replay only in this form.
+ */
+function maskedRows(
+  messages: readonly PersistedChatMessage[],
+): PersistedChatMessage[] {
+  const toolNames = new Map<string, string>();
+  return messages.map((message) => ({
+    ...message,
+    blocks: message.blocks.map((block) => {
+      if (block.type === 'tool_use') {
+        toolNames.set(block.toolUseId, block.toolName);
+        return { ...block, input: redactToolCallInput(block.input) };
+      }
+      if (block.type !== 'tool_result') return block;
+      const toolName = toolNames.get(block.toolUseId);
+      return {
+        ...block,
+        output: redactToolResultOutput(toolName, block.output),
+      };
+    }),
+  }));
+}
+
+function projectToolResults(
+  content: unknown,
+  toolNames: ReadonlyMap<string, string>,
+): PersistedChatBlock[] {
   const items = Array.isArray(content) ? content : [content];
   const blocks: PersistedChatBlock[] = [];
   for (const item of items) {
     if (!isRecord(item) || readStringField(item, 'type') !== 'tool_result') {
       continue;
     }
+    const toolUseId = readStringField(item, 'tool_use_id') ?? stableId(item);
+    const toolName =
+      readStringField(item, 'tool_name') ?? readStringField(item, 'name') ?? '';
     blocks.push({
       type: 'tool_result',
-      toolUseId: readStringField(item, 'tool_use_id') ?? stableId(item),
-      toolName:
-        readStringField(item, 'tool_name') ??
-        readStringField(item, 'name') ??
-        '',
-      output: contentText(item.content),
+      toolUseId,
+      toolName,
+      output: redactToolResultOutput(
+        toolNames.get(toolUseId) ?? toolName,
+        contentText(item.content),
+      ),
       isError: readBooleanField(item, 'is_error') ?? false,
     });
   }
@@ -743,6 +811,16 @@ async function readTranscriptSlice(
   }
 }
 
+function readToolNames(value: unknown): Record<string, string> {
+  return isRecord(value)
+    ? Object.fromEntries(
+        Object.entries(value).filter(
+          (entry): entry is [string, string] => typeof entry[1] === 'string',
+        ),
+      )
+    : {};
+}
+
 async function readCursor(cursorPath: string): Promise<CursorFile> {
   try {
     const parsed: unknown = JSON.parse(await readFile(cursorPath, 'utf8'));
@@ -760,6 +838,7 @@ async function readCursor(cursorPath: string): Promise<CursorFile> {
               (value): value is string => typeof value === 'string',
             )
           : [],
+        toolNames: readToolNames(parsed.toolNames),
         updatedAt:
           typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
       };
@@ -770,14 +849,20 @@ async function readCursor(cursorPath: string): Promise<CursorFile> {
   return { version: 1, offset: 0, importedEventIds: [], updatedAt: Date.now() };
 }
 
+/**
+ * `toolNames` carries call names from a call's event to its result's, which
+ * names no tool; this adds the event's own calls to it.
+ */
 function projectEventToMessage(
   event: unknown,
+  toolNames: Map<string, string>,
   options?: {
     hasExtractedAttachments?: boolean;
     suppressDeferredToolsReloadContinuation?: boolean;
   },
 ): PersistedChatMessage | null {
   if (!isRecord(event)) return null;
+  rememberToolNames(event, toolNames);
   const type = readStringField(event, 'type');
   const role = readStringField(event, 'role');
   const message = isRecord(event.message) ? event.message : undefined;
@@ -809,6 +894,7 @@ function projectEventToMessage(
   if (type === 'user' || role === 'user' || messageRole === 'user') {
     const toolResultBlocks = projectToolResults(
       messageContent ?? event.content,
+      toolNames,
     );
     if (toolResultBlocks.length > 0) {
       const chainUuid = claudeChainUuid(event);
@@ -837,7 +923,10 @@ function projectEventToMessage(
             type: 'tool_result',
             toolUseId: sourceToolUseId,
             toolName: '',
-            output,
+            output: redactToolResultOutput(
+              toolNames.get(sourceToolUseId),
+              output,
+            ),
             isError: false,
           },
         ],
@@ -908,13 +997,18 @@ function projectEventToMessage(
           type: 'tool_use',
           toolUseId: readStringField(event, 'id') ?? stableId(event),
           toolName: readStringField(event, 'name') ?? 'unknown',
-          input: stringifyValue(event.input ?? {}),
+          input: redactToolCallInput(stringifyValue(event.input ?? {})),
         },
       ],
     };
   }
 
   if (type === 'tool_result') {
+    const toolUseId = readStringField(event, 'tool_use_id') ?? stableId(event);
+    const toolName =
+      readStringField(event, 'tool_name') ??
+      readStringField(event, 'name') ??
+      '';
     return {
       id: stableId(event),
       role: 'system',
@@ -922,12 +1016,12 @@ function projectEventToMessage(
       blocks: [
         {
           type: 'tool_result',
-          toolUseId: readStringField(event, 'tool_use_id') ?? stableId(event),
-          toolName:
-            readStringField(event, 'tool_name') ??
-            readStringField(event, 'name') ??
-            '',
-          output: contentText(event.content ?? event.output),
+          toolUseId,
+          toolName,
+          output: redactToolResultOutput(
+            toolNames.get(toolUseId) ?? toolName,
+            contentText(event.content ?? event.output),
+          ),
           isError: readBooleanField(event, 'is_error') ?? false,
         },
       ],
@@ -1007,16 +1101,19 @@ function projectEventToMessage(
 }
 
 /**
- * Pure projection of one Claude Code transcript record into a persisted chat
+ * Projection of one Claude Code transcript record into a persisted chat
  * message, shared with the bulk project import (CAN-2439) so imported
  * histories render exactly like terminal-mode chats. Returns `null` for
- * records that carry no conversation content.
+ * records that carry no conversation content. Pass one `toolNames` map for a
+ * whole file, its records in order: each record's calls are added to it, and
+ * a result is masked by its call's tool.
  */
 export function projectClaudeTranscriptEventToMessage(
   event: unknown,
+  toolNames: Map<string, string>,
   options?: { hasExtractedAttachments?: boolean },
 ): PersistedChatMessage | null {
-  return projectEventToMessage(event, options);
+  return projectEventToMessage(event, toolNames, options);
 }
 
 /**
@@ -1096,7 +1193,7 @@ function dropReplayedExistingPrefix(
   existing: PersistedChatMessage[],
   incoming: PersistedChatMessage[],
 ): PersistedChatMessage[] {
-  const existingComparable = comparableMessages(existing);
+  const existingComparable = comparableMessages(maskedRows(existing));
   const incomingComparable = comparableMessages(incoming);
   const max = Math.min(existingComparable.length, incomingComparable.length);
   for (let count = max; count > 0; count -= 1) {
@@ -1201,6 +1298,7 @@ async function syncClaudeTerminalTranscriptUnlocked(
     cursor.transcriptIdentity;
   const messages: PersistedChatMessage[] = [];
   const importedEvents: unknown[] = [];
+  const toolNames = new Map(Object.entries(cursor.toolNames ?? {}));
   let detectedModel: ChatModel | undefined;
   let detectedPlanMode: boolean | undefined;
   const persistChatState = input.persistChatState !== false;
@@ -1278,7 +1376,11 @@ async function syncClaudeTerminalTranscriptUnlocked(
         try {
           const parsed: unknown = JSON.parse(line);
           const id = stableId(parsed);
-          if (imported.has(id)) continue;
+          if (imported.has(id)) {
+            // Its result may still be new.
+            rememberToolNames(parsed, toolNames);
+            continue;
+          }
           imported.add(id);
           // Terminal-initiated settings changes: `/model` stdout lines and
           // permission-mode entries reflect TUI-side switches the Canopy
@@ -1321,7 +1423,7 @@ async function syncClaudeTerminalTranscriptUnlocked(
             event = extracted.event;
             attachmentPaths = extracted.attachmentPaths;
           }
-          const projectedMessage = projectEventToMessage(event, {
+          const projectedMessage = projectEventToMessage(event, toolNames, {
             hasExtractedAttachments: attachmentPaths.length > 0,
             suppressDeferredToolsReloadContinuation,
           });
@@ -1520,6 +1622,9 @@ async function syncClaudeTerminalTranscriptUnlocked(
           transcriptIdentity,
           offset,
           importedEventIds: Array.from(imported).slice(-500),
+          toolNames: Object.fromEntries(
+            Array.from(toolNames).slice(-MAX_CURSOR_TOOL_NAMES),
+          ),
           updatedAt: Date.now(),
         },
         null,

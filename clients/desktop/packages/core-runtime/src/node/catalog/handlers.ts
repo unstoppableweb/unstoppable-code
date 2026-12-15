@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   type CORE_CATALOG_INSTRUCTION_DEFINITIONS,
   type CORE_CATALOG_QUERY_DEFINITIONS,
@@ -263,6 +264,14 @@ function refusalError(
   if (!(error instanceof CatalogHostRefusedError)) return null;
   const build = map[error.refusal];
   return build ? build(error.cause) : null;
+}
+
+/** A downstream failure whose effect may have run: retry the same key. */
+function mayHaveCompleted(error: unknown): boolean {
+  return (
+    error instanceof CanopyOperationError &&
+    error.payload.retry.kind === 'same_idempotency_key'
+  );
 }
 
 const exactlyBoth = (providers: readonly string[]): boolean =>
@@ -546,10 +555,24 @@ export function createCoreCatalogHandlers(options: {
             const parsed = CatalogSourceUpsertResultSchema.safeParse(outcome);
             return parsed.success ? parsed.data : null;
           },
-          effect: async () => {
+          // An add whose outcome is unknown leaves the upsert open; a
+          // same-key retry reconciles under the derived key (CAN-9911 S1).
+          unsettled: mayHaveCompleted,
+          effect: async (attempt) => {
             try {
-              return await host.addGitSource(repository);
+              return await host.addGitSource(repository, {
+                idempotencyKey: `catalog-source-upsert:${createHash('sha256')
+                  .update(params._meta.idempotencyKey)
+                  .digest('hex')}`,
+                ...(attempt?.reconcile === true && { reconcile: true }),
+              });
             } catch (error) {
+              if (mayHaveCompleted(error))
+                throw fail(
+                  'unavailable',
+                  'The source may have been added. Retry with the same key to finish it.',
+                  { retry: { kind: 'same_idempotency_key' }, cause: error },
+                );
               throw (
                 refusalError(error, {
                   'source-invalid': (cause) =>

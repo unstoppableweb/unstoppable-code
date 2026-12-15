@@ -17,7 +17,10 @@ import {
   PREFERENCES_NAMESPACE_ID,
 } from '../preferences/family';
 import { documentGeneration } from '../preferences/generation';
-import { w5ManifestImagePath } from '../w5/record-image-repositories';
+import {
+  CoreWorkspaceRecordsWorkspaceIdSchema,
+  w5ManifestImagePath,
+} from '../w5/record-image-repositories';
 import type {
   ExclusiveMaintenanceTarget,
   ExclusiveMaintenanceTargetRoot,
@@ -680,8 +683,13 @@ function dataDescriptor(
  * `externalPath`, else its managed `home/`, plus the App Advisor home. Reads
  * each on-disk `workspace.json` image as is, without the W5 commit log, and
  * every workspace folder whether indexed or not, so no bound folder is
- * missed. An unreadable manifest throws: the window refuses
- * `root-unavailable` and never treats the set as empty.
+ * missed. Entries whose names are not W5 workspace IDs (`index.json` and
+ * its siblings) are skipped: no W5 record path can address such a name, so
+ * it holds no Cowork binding the window could miss. Keep this filter at the
+ * schema; a looser one hands `index.json` to `w5ManifestImagePath`, which
+ * throws and refuses every window. An unreadable manifest
+ * throws: the window refuses `root-unavailable` and never treats the set as
+ * empty.
  */
 async function coworkRoots(
   dataRoot: string,
@@ -694,7 +702,7 @@ async function coworkRoots(
   };
   const ids = [...((await read.readDirectory(workspaces)) ?? [])].sort();
   for (const id of ids) {
-    if (!isPathComponent(id)) continue;
+    if (!CoreWorkspaceRecordsWorkspaceIdSchema.safeParse(id).success) continue;
     const bytes = await read.readFile(w5ManifestImagePath(workspaces, id));
     if (!bytes) continue;
     const manifest: unknown = JSON.parse(new TextDecoder().decode(bytes));

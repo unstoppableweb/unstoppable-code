@@ -6,6 +6,9 @@ import {
 import {
   computePluginShareableRef,
   getShareablePluginRefKey,
+  ownShareRefKeys,
+  pluginShareableRefKeys,
+  sharedPluginMatches,
   type ShareablePluginRef,
 } from '@canopy/execution-engine/plugin-refs';
 import {
@@ -45,6 +48,8 @@ import {
 /** What the existing plugin share dialog needs. */
 export interface PluginShareTarget {
   pluginRef: ShareablePluginRef;
+  /** Every key an earlier share of it may carry (CAN-10032). */
+  refKeys?: readonly string[];
   name: string;
   description?: string | null;
 }
@@ -113,6 +118,7 @@ function pluginActivation(
       kind: 'plugin',
       target: {
         pluginRef,
+        refKeys: ownShareRefKeys(found.match.plugin, found.match.marketplace),
         name: target.displayName,
         description: found.match.plugin.description,
       },
@@ -156,17 +162,20 @@ export function createMarketplaceEntryShareResolver(
   const sharedPlugins = new Map(
     (sources.sharedPlugins ?? []).map((plugin) => [plugin.externalId, plugin]),
   );
-  const pluginRefs = new Map<string, MarketplaceEntryShareResolution[]>();
-  for (const marketplace of sources.marketplaces)
-    for (const plugin of marketplace.plugins) {
-      const ref = computePluginShareableRef(plugin, marketplace);
-      if (!ref) continue;
-      const key = getShareablePluginRefKey(ref);
-      pluginRefs.set(key, [
-        ...(pluginRefs.get(key) ?? []),
-        plugins.plugin(marketplace.id, plugin.name),
-      ]);
-    }
+  // As listed, or by its own name, as a share from before named it
+  // (CAN-10001).
+  const pluginRows = sources.marketplaces.flatMap((marketplace) =>
+    marketplace.plugins.flatMap((plugin) => {
+      const keys = pluginShareableRefKeys(plugin, marketplace);
+      return keys === undefined
+        ? []
+        : [{ keys, resolution: plugins.plugin(marketplace.id, plugin.name) }];
+    }),
+  );
+  const pluginsSharedAs = (refKey: string): MarketplaceEntryShareResolution[] =>
+    sharedPluginMatches([refKey], pluginRows, ({ keys }) => keys).map(
+      ({ resolution }) => resolution,
+    );
   const skillTarget = (
     matches: readonly (typeof sources.skills)[number][],
   ): MarketplaceShareResolution => {
@@ -219,9 +228,7 @@ export function createMarketplaceEntryShareResolver(
         const summary = sharedPlugins.get(ref.pluginId);
         if (summary?.canUpdate === false) return blocked(REASONS.pluginOwner);
         const matches =
-          summary?.canUpdate === true
-            ? (pluginRefs.get(summary.refKey) ?? [])
-            : [];
+          summary?.canUpdate === true ? pluginsSharedAs(summary.refKey) : [];
         return matches.length === 1 && matches[0]
           ? pluginActivation(matches[0], plugins)
           : blocked(REASONS.unavailable);

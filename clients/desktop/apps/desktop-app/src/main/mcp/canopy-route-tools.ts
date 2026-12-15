@@ -14,6 +14,15 @@ import {
 } from '@canopy/agent-actions';
 import { isRunWithSecretsSupported } from '../agent-secrets/feature-gate';
 import {
+  RUN_CHECK_DESCRIPTION,
+  runCheckJsonSchema,
+} from '../app-advisor/run-check-definitions';
+import { isBotModesEnabled } from '../bots/bot-modes-rollout';
+import {
+  RECORD_DECISION_DESCRIPTION,
+  RECORD_DECISION_JSON_SCHEMA,
+} from '../bots/decision-tool';
+import {
   SHOW_CAPABILITIES_DESCRIPTION,
   showCapabilitiesJsonSchema,
 } from '../canopy-tools/show-capabilities';
@@ -26,19 +35,22 @@ import {
 import { BRAND } from '@canopy/brand/current';
 import {
   CANOPY_INJECTED_TOOL_REGISTRY,
-  CANOPY_INJECTED_TOOL_SURFACE_ALLOWLISTS,
   getCanonicalCanopyToolKey,
   isAgentSecretInjectedToolKey,
   isCodeGraphInjectedToolKey,
   isLedgerInjectedToolKey,
   type CanopyInjectedToolKey,
-  type CanopyInjectedToolSurface,
 } from '@canopy/execution-engine/lib/canopy-injected-tools';
+import {
+  CANOPY_INJECTED_TOOL_SURFACE_ALLOWLISTS,
+  type CanopyInjectedToolSurface,
+} from '@canopy/execution-engine/lib/canopy-injected-tool-surfaces';
 import {
   APP_ADVISOR_TOOL_ENTRIES,
   getCanonicalAppAdvisorToolKey,
   isAppAdvisorLedgerToolKey,
-  isAppAdvisorMemoryToolKey,
+  isAppAdvisorBotChatToolKey,
+  isAppAdvisorDecisionToolKey,
   type AppAdvisorToolKey,
 } from '@canopy/desktop-shared/lib/app-advisor-tools';
 import {
@@ -50,7 +62,7 @@ import { isClaudeWorkerToolExposed } from '../integration/claude-worker-tool-exp
 import { pipelineAgentActionToolDefinitions } from '../canopy-tools/pipeline-agent-actions';
 import { isRecord } from './integration-http';
 import { antigravityAppToolDeclaration } from '../antigravity/app-tool-declarations';
-import { hasInterfaceTool } from '../agents/interface-tool-binding';
+import { hasInterfaceTool } from '@canopy/desktop-shared/node/agent/interface-tool-binding';
 import { isPipelineEditorToolAdvertised } from '../pipeline-editor/tool-advertisement';
 import type { CanopyInjectedToolTextResult } from '../canopy-tools/core';
 import {
@@ -176,6 +188,8 @@ import {
   watchGitHubItemsJsonSchema as appAdvisorWatchGitHubItemsJsonSchema,
   APP_ADVISOR_SET_PROJECT_WORK_ENTRY_AUTO_DELETE_DESCRIPTION,
   appAdvisorSetProjectWorkEntryAutoDeleteJsonSchema,
+  RUN_APPROVED_ACTION_DESCRIPTION,
+  runApprovedActionJsonSchema,
 } from '../app-advisor/definitions';
 import {
   AUTOMATION_CREATE_DESCRIPTION,
@@ -614,6 +628,22 @@ export const APP_ADVISOR_TERMINAL_TOOL_DEFINITIONS: Readonly<
     description: READ_BOT_CHAT_MEMORY_DESCRIPTION,
     inputSchema: READ_BOT_CHAT_MEMORY_JSON_SCHEMA,
   },
+  // Listed only on a Bot chat route whose session started with the memory
+  // tools; refused while Bot modes are off (CAN-10157).
+  run_approved_action: {
+    description: RUN_APPROVED_ACTION_DESCRIPTION,
+    inputSchema: runApprovedActionJsonSchema,
+  },
+  // Listed only while the Bot modes switch is on (CAN-10170).
+  run_check: {
+    description: RUN_CHECK_DESCRIPTION,
+    inputSchema: runCheckJsonSchema,
+  },
+  // Listed only on a Bot chat route whose session started with it.
+  record_decision: {
+    description: RECORD_DECISION_DESCRIPTION,
+    inputSchema: RECORD_DECISION_JSON_SCHEMA,
+  },
 };
 
 export const APP_ADVISOR_TERMINAL_MCP_TOOLS = APP_ADVISOR_TOOL_ENTRIES.map(
@@ -848,15 +878,25 @@ export function getCanopyRouteTools(
             ) {
               return false;
             }
-            // The memory tools only for a Bot chat session that started
-            // with them (BOTS-25 phase 02c).
+            // The memory tools and RunApprovedAction only for a Bot chat
+            // session that started with them (BOTS-25 phase 02c).
             if (
               key !== null &&
-              isAppAdvisorMemoryToolKey(key) &&
+              isAppAdvisorBotChatToolKey(key) &&
               route.appAdvisorMemoryTools === undefined
             ) {
               return false;
             }
+            // RecordDecision only for a Bot chat session that started with
+            // it (CAN-10156).
+            if (
+              key !== null &&
+              isAppAdvisorDecisionToolKey(key) &&
+              route.appAdvisorDecisionTool !== true
+            ) {
+              return false;
+            }
+            if (key === 'run_check' && !isBotModesEnabled()) return false;
             // Cursor cannot carry provider context into a fork, and a
             // managed terminal runtime is built without the fork.
             if (

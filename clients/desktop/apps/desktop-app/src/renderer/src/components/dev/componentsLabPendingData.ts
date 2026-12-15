@@ -59,7 +59,6 @@ export const PENDING_UNIFICATIONS: readonly PendingUnification[] = [
     copies: [
       `${UI_APP}/code/composer/RemoteControlDirectoryPicker.tsx`,
       `${UI_APP}/sharing/InviteTeammateDialog.tsx`,
-      `${DESKTOP}/shared/invite-teammate/LinkSharingSection.tsx`,
     ],
     planned:
       'PickerSearchList for the 8 search pickers and 2 palettes, shared parts for / and @, and the small menus onto Menu',

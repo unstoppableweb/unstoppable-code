@@ -1,5 +1,6 @@
 import type { PipelineReadPort } from '@canopy/desktop-shared/lib/automation-share/port';
 import { isRetiredTemporaryWorkspace } from '@canopy/desktop-shared/lib/workspace-visibility';
+import { readWorkspaceSettingsDataForCaller } from '../ipc/workspaces';
 
 /**
  * Reading an automation's workflow in Electron main (CAN-6003): the owners
@@ -36,9 +37,7 @@ export const mainPipelineReadPort: PipelineReadPort = {
       };
     },
     getWorkspaceSettingsData: async (request) =>
-      (await import('../ipc/workspaces')).readWorkspaceSettingsDataForCaller(
-        request,
-      ),
+      readWorkspaceSettingsDataForCaller(request),
     automations: {
       resolveSharedPipelineInstallPin: async (request) =>
         (await import('../ipc/automations')).resolveSharedPipelinePinForCaller(

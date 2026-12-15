@@ -6,8 +6,9 @@ import {
   type FeatureFlagSnapshot,
 } from '@canopy/protocol/feature-flags';
 import { writeFileAtomicallySync } from '@canopy/execution-engine/node/lib/atomic-file';
+import type { MainCrashCapturePolicy } from '../../node/crash-dumps/types';
 
-export type MainCrashCapturePolicy = 'allow' | 'deny' | 'unavailable';
+export type { MainCrashCapturePolicy };
 
 const CRASH_DUMP_NAME = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.dmp$/i;
 

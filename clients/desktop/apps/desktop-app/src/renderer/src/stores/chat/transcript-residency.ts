@@ -24,7 +24,6 @@
 // - Eviction never writes main, never changes revisioned sync ownership, the
 //   queue, settings or metadata, and adds no persisted field.
 
-import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { loadedSubagentSummary } from '@canopy/agent-transcript/lib/subagent-tree/native-inputs';
 import {
   collectWorkflowRunLocations,
@@ -427,7 +426,7 @@ export function sweepChatTranscriptResidency(
   pruneRecency(state.worktreeChats);
 
   const selected = state.selectedWorktree;
-  if (!selected || selected.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
+  if (!selected) {
     return [];
   }
   const scopeKey = chatScopeKey(selected.projectId, selected.worktreeId);

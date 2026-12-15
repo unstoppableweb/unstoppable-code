@@ -23,7 +23,7 @@ import {
   pluginEntryId,
   skillEntryId,
 } from '@canopy/protocol/canopy-core';
-import { setTurnLifecycleHostRestartLookup } from '../agents/provider-turn-lifecycle';
+import { setTurnLifecycleHostRestartLookup } from '@canopy/core-runtime/node/agent/session';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import type { DesktopDeferredToolReloadPayload } from './reload-host';

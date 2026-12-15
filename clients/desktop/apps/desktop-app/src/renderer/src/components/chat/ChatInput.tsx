@@ -123,6 +123,7 @@ import {
   useQuestionPromptClosed,
 } from '@canopy/ui-shared/components/chat/question-prompt-progress';
 import { isTypingOutside } from './ComposerPrompt';
+import { useRefocusAfterPromptClose } from '@canopy/ui-shared/components/chat/useRefocusAfterPromptClose';
 import {
   selectComposerQuestion,
   useComposerQuestionPrompt,
@@ -139,7 +140,10 @@ import { useChatAgentSecrets } from '@/hooks/useChatAgentSecrets';
 import { useWebCoreChatSecrets } from '@/hooks/useWebCoreChatSecrets';
 import { usePastedSecretGuard } from './usePastedSecretGuard';
 import { useActivityStore } from '@/stores/activityStore';
-import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
+import {
+  pendingQuestionForComposer,
+  useAppAdvisorStore,
+} from '@/stores/appAdvisorStore';
 import { useComposerQuestions } from './useComposerQuestions';
 import {
   Editor,
@@ -205,6 +209,7 @@ import {
 import {
   OrganizationItemsLeftOutNotice,
   type OrganizationItemLeftOut,
+  PluginsPickerDefaultsChangedError,
   RecommendedConnectorsHintHost,
   useRecommendedConnectorCues,
 } from '@canopy/ui-app/capability';
@@ -326,8 +331,11 @@ import {
 import { useTerminalComposerMode } from '@canopy/ui-app/code/composer/terminal-mode';
 import {
   OnboardingTipSlot,
+  SteerByDefaultTip,
+  useSteerByDefaultTipLatch,
   type OnboardingTipContext,
 } from '@canopy/ui-app/onboarding-tips';
+import { SendWhileRunningTipToggle } from '@/components/settings/SendWhileRunningSettingsRow';
 import type { OnboardingTipId } from '@canopy/protocol/onboarding-tips';
 import { runCommandInTerminal } from '@canopy/ui-app/script-actions/run-command-in-terminal';
 import {
@@ -433,7 +441,6 @@ import { SkillSuggestionBannerHost } from './SkillSuggestionBannerHost';
 import {
   AiCreditsRoutingStatusBanner,
   SubscriptionAvailabilityNotice,
-  type SessionRoutingEnd,
 } from './AiCreditsRoutingStatusBanner';
 import { useSubscriptionSwitch } from './useSubscriptionSwitch';
 import { useEffectiveAiCreditsRouting } from '@/hooks/useEffectiveAiCreditsRouting';
@@ -445,7 +452,10 @@ import { ModelUnlockPendingBanner } from './ModelUnlockPendingBanner';
 import { ModelGatewayKeyBanner } from './ModelGatewayKeyBanner';
 import { ApprovalsUpgradeNotice } from './ApprovalsUpgradeNotice';
 import { ToolApprovalDock } from './ToolApprovalDock';
-import { canApprovalTakeFocus } from '@canopy/ui-shared/lib/approval-focus-policy';
+import {
+  canApprovalTakeFocus,
+  typedRecently,
+} from '@canopy/ui-shared/lib/approval-focus-policy';
 import { hasPendingApprovalForChat } from '@/stores/chat/pending-approvals';
 import { ChatBackgroundTray } from './ChatBackgroundTray';
 import { useComposerWorkDrawerLink } from './composer-work-drawer-context';
@@ -460,9 +470,15 @@ import {
   strandedSwitchTarget,
   useStrandedGatewayModel,
 } from '@/lib/strandedGatewayModel';
+import { useLocalModelUnavailable } from '@/lib/localModelAvailability';
 import { FirstSendFailedSlot } from './FirstSendFailedSlot';
 import { usePanelHostState } from '@/lib/panels/panel-host-context';
 import { TransientRetryBanner } from './TransientRetryBanner';
+import { GatewayTurnFailedSlot } from './GatewayTurnFailedSlot';
+import {
+  latestGatewayTurnId,
+  useGatewayTurnFailure,
+} from '@/stores/gatewayTurnFailureStore';
 import { openClaudeModPluginDetails } from './open-claude-mod-plugin-details';
 import { ScheduledAutomationsNotice } from './ScheduledAutomationsNotice';
 import { TryItSignInBanner } from './TryItSignInBanner';
@@ -496,6 +512,7 @@ import {
   isOrgGatewayRoute,
   resolveGatewayModelEntry,
   parseOrgGatewayModelId,
+  resolveOrgGatewayAiGatewayId,
   resolveOrgGatewayOrganizationId,
 } from '@canopy/execution-engine/lib/gateway-model-availability';
 import {
@@ -515,8 +532,10 @@ import {
 } from '@/lib/chatMessageSendTelemetry';
 import { notifyAcceptedWorktreeTurn } from '@/components/onboarding-tips/homeSendEvents';
 import {
+  resolveAiCreditsDuration,
   resolveChatBillingFramework,
   resolveCreditsModelRoutability,
+  type AiCreditsDuration,
   type ChatBillingResolution,
   type BillingFramework,
 } from '@/lib/chatBillingFramework';
@@ -620,7 +639,8 @@ import { ChatDropOverlay } from './ChatDropOverlay';
 import { useChatFileDrop } from './useChatFileDrop';
 import {
   ComposerVoiceModeButton,
-  ComposerVoiceModeRow,
+  ComposerVoiceModeFailure,
+  ComposerVoiceModeSurface,
   useComposerVoiceMode,
 } from '@canopy/ui-app/voice';
 import {
@@ -741,11 +761,20 @@ import {
   STEER_BY_DEFAULT_EXPERIMENT,
 } from '@canopy/protocol/experiments';
 import {
+  formatShortcut,
+  matchesShortcut,
+} from '@canopy/ui-shared/lib/shortcuts';
+import {
   composerSteerIntent,
   decideDesktopRunningTurnSend,
+  desktopRunningTurnSendWays,
+  type RunningTurnSendWay,
   useRunningTurnSendChoice,
 } from '@/stores/chat/running-turn-send';
-import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
+import {
+  useLabsExperimentEnabled,
+  useLabsExperimentKnownOff,
+} from '@/stores/labsExperimentsStore';
 import { nextMsgId } from '@/stores/chat/ids';
 import { ChatStateNotices } from './ChatStateNotices';
 import { hasPendingQuestionForChat } from '@/stores/chat/pending-questions';
@@ -776,9 +805,18 @@ import {
   useCloudChatUploading,
 } from '@/lib/chatAttachments';
 import { stageLinearTicketAttachment } from '@/lib/linearTicketStaging';
+import {
+  addStagedDraftAttachments,
+  captureDraftAttachmentTarget,
+  discardRemovedDraftAttachment,
+  isDraftAttachmentStagingTarget,
+  reserveDraftAttachmentSubmission,
+  stageDraftAttachments,
+  type DraftAttachmentChatTarget,
+  type DraftAttachmentSubmission,
+} from '@/lib/draftAttachmentStaging';
 import { ComposerPlusMenu } from '@/components/shared/ComposerPlusMenu';
 import { dispatchBrowserViewBoundsInvalidated } from '@/lib/browserViewBounds';
-import { hasForkedContainerFocus } from '@/lib/shared-containers/forked-container-focus';
 import {
   findPendingUsageLimitResume,
   findStoppedUsageLimitCheck,
@@ -800,7 +838,10 @@ import {
   usageLimitResumeReadReply,
   type UsageLimitNoticeIdentity,
 } from '@/lib/usageLimitResumePlan';
-import { USAGE_LIMIT_RESUME_COPY } from '@canopy/ui-shared/components';
+import {
+  USAGE_LIMIT_RESUME_COPY,
+  resumeAtLabel,
+} from '@canopy/ui-shared/components';
 import { USAGE_RESUME_NOT_PENDING } from '@canopy/desktop-shared/lib/usage-limit-resume-outlook';
 import type { UsageLimitResumeInterruption } from '@canopy/desktop-shared/types';
 import type { BillingLane } from '@canopy/desktop-shared/lib/default-model-lane';
@@ -854,6 +895,11 @@ const LinearTicketPickerModal = lazy(() =>
     default: m.LinearTicketPickerModal,
   })),
 );
+
+/** Send's tooltip while a turn runs: what the key does with the message. */
+function runningTurnSendLabel(mode: 'steer' | 'queue'): string {
+  return mode === 'steer' ? 'Steer' : 'Queue';
+}
 
 function getPendingPlanText(pendingExit: PendingPlanExit): string {
   const input = pendingExit.toolInput;
@@ -1561,7 +1607,9 @@ function ChatInputContent({
   // Focus the editor whenever the selected worktree or active tab changes so
   // the user can start typing immediately after clicking a worktree in the
   // sidebar or creating/switching tabs. A copy that just opened keeps the
-  // focus it was given (CAN-4782).
+  // focus it was given (CAN-4782). A composer that mounts while the person
+  // types in another field (a second chat's composer, a terminal) leaves
+  // their focus alone.
   const worktreeKey = selectedWorktree
     ? `${selectedWorktree.projectId}/${selectedWorktree.worktreeId}`
     : null;
@@ -1578,7 +1626,7 @@ function ChatInputContent({
         editingState?.autoFocus === false ||
         doc.activeElement?.closest('[data-testid="tool-approval-dock"]') !=
           null ||
-        hasForkedContainerFocus(doc)
+        isTypingOutside(composerRootRef.current)
       ) {
         return;
       }
@@ -1934,6 +1982,9 @@ function ChatInputContent({
   const selectedGatewayOrganizationId =
     resolveOrgGatewayOrganizationId(model ?? fallbackModel) ??
     parseOrgGatewayModelId(model ?? fallbackModel)?.organizationId;
+  const selectedAiGatewayId = resolveOrgGatewayAiGatewayId(
+    model ?? fallbackModel,
+  );
   const providerType = tab?.providerType;
   const readOnly = tab?.readOnly ?? false;
   const filesGuestGate = useDesktopFilesGuestGate(
@@ -2215,9 +2266,10 @@ function ChatInputContent({
       composerProjectId,
     );
   }, [composerProjectId, continueSourceView, continueTargetProvider]);
-  // A custom Bot's Primary never switches in place: on Claude and Codex it
-  // continues in a new chat, its handoff, which main makes the Primary
-  // (CAN-7402). Undefined for every other chat.
+  // A custom Bot's Primary and an Orchestrator chat never switch in place: on
+  // Claude and Codex they continue in a new chat. For the Primary that is its
+  // handoff, which main makes the Primary (CAN-7402). Undefined for every other
+  // chat.
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
   const composerTabIsPrimary = useChatTabRenderState(
     composerChatTarget,
@@ -2232,15 +2284,20 @@ function ChatInputContent({
       ? state.contexts[composerProjectId]
       : undefined,
   );
-  const primaryHandoffEligibility = useMemo(() => {
+  const newChatContinueEligibility = useMemo(() => {
     if (
-      composerTabIsPrimary !== true ||
+      (composerTabIsPrimary !== true &&
+        composerProjectId !== APP_ADVISOR_PROJECT_ID) ||
       continueTargetProvider === undefined ||
       !isContinuableHarnessPair(lockedProvider, continueTargetProvider)
     )
       return undefined;
+    const source: ContinuableTabLike =
+      composerTabIsPrimary === true
+        ? { ...continueSourceView, role: 'primary' }
+        : continueSourceView;
     return canContinueOnOtherHarness(
-      { ...continueSourceView, role: 'primary' },
+      source,
       continueTargetProvider,
       composerProjectId,
       { worktreeId: composerWorktreeId, botsEnabled },
@@ -2255,27 +2312,28 @@ function ChatInputContent({
     lockedProvider,
   ]);
   // Whether a pick of `picked` opens the switch dialog: an in-place switch,
-  // or a Bot Primary's handoff (Claude and Codex only).
+  // or a continue in a new chat (Claude and Codex only).
   const opensProviderChangeDialog = useCallback(
     (picked: AgentProviderType): boolean =>
       lockedProvider !== undefined &&
       ((continueEligibility?.ok === true &&
         canSwitchProviderInPlace(lockedProvider, picked)) ||
-        (primaryHandoffEligibility?.ok === true &&
+        (newChatContinueEligibility?.ok === true &&
           isContinuableHarnessPair(lockedProvider, picked))),
-    [continueEligibility, lockedProvider, primaryHandoffEligibility],
+    [continueEligibility, lockedProvider, newChatContinueEligibility],
   );
   // A transient block (busy, queued, a pending plan) explains the locked rows;
-  // a Bot Primary reads its handoff's.
+  // a chat that only continues in a new chat reads that check's.
   const providerChangeEligibility =
-    primaryHandoffEligibility ?? continueEligibility;
+    newChatContinueEligibility ?? continueEligibility;
   const providerChangeBlock =
     providerChangeEligibility?.ok === false &&
     providerChangeEligibility.code !== 'not-continuable'
       ? providerChangeEligibility.reason
       : undefined;
-  // The dialog of a Bot Primary offers only its handoff, never a switch.
-  const continueIsPrimaryHandoff = primaryHandoffEligibility !== undefined;
+  // The dialog of a Bot Primary or an Orchestrator chat offers only a new
+  // chat, never a switch.
+  const continuesInNewChatOnly = newChatContinueEligibility !== undefined;
   // Bind the pending continue to the chat it was opened FOR, not to whatever
   // chat happens to be active at confirm time. Not every surface remounts the
   // composer on a chat switch: Plan Explore and Pipeline Assistant render a
@@ -3009,6 +3067,16 @@ function ChatInputContent({
     tab ?? undefined,
     strandedSwitchModel,
   );
+  // CAN-8293 — this local chat's Ollama model can't run right now. The chat
+  // keeps it, and sending still fails locally; this says why before typing.
+  // Local projects only: a paired computer's Ollama isn't readable here.
+  const savedLocalModelUnavailable = useLocalModelUnavailable(
+    !nonLocalProject && !readOnly && !isEditingQueued ? model : undefined,
+  );
+  const localModelUnavailable =
+    pendingModelChange === undefined || pendingModelChange.model === model
+      ? savedLocalModelUnavailable
+      : null;
   // Why the web core refused this cloud chat's last send (CAN-6364).
   const sendRefusalTarget = useMemo(
     () =>
@@ -3596,7 +3664,10 @@ function ChatInputContent({
   // App Advisor asks through its own store rather than the chat's MCP
   // questions: its composer takes the question its chat asked, and one whose
   // chat is not in this Work Entry (or names none), so a question is never
-  // out of sight; it answers through that store.
+  // out of sight. It never takes another Bot's question (CAN-9867), nor an
+  // Orchestrator question another Work Entry asked (CAN-9517), except a
+  // custom Bot's or the Primary's while the page can't show those; it
+  // answers through that store.
   const isAppAdvisorComposer =
     composerProjectId !== undefined && isBotProjectId(composerProjectId);
   const appAdvisorEntryTabIds = useChatStore(
@@ -3608,6 +3679,9 @@ function ChatInputContent({
         : [],
     ),
   );
+  // The page leaves the Orchestrator's Primary and every custom Bot once Labs
+  // reports Bots off (`BotWriteAdmissionSync`, BOTS-20).
+  const botsKnownOff = useLabsExperimentKnownOff(BOTS_EXPERIMENT_ID);
   // CAN-8111: a new local chat that starts on a replacement for the saved
   // default says so. A chat with messages, or whose model someone picked,
   // does not.
@@ -3642,12 +3716,13 @@ function ChatInputContent({
   );
   const appAdvisorQuestion = useAppAdvisorStore((s) =>
     isAppAdvisorComposer && !isEditingQueued && !readOnly
-      ? s.pendingQuestions.find(
-          (entry) =>
-            entry.chatId === undefined ||
-            entry.chatId === tab?.id ||
-            !appAdvisorEntryTabIds.includes(entry.chatId),
-        )
+      ? pendingQuestionForComposer(s.pendingQuestions, {
+          projectId: composerProjectId,
+          worktreeId: composerWorktreeId,
+          chatId: tab?.id,
+          entryTabIds: appAdvisorEntryTabIds,
+          primaryShown: !botsKnownOff,
+        })
       : undefined,
   );
   const appAdvisorPending = useMemo(
@@ -3773,10 +3848,26 @@ function ChatInputContent({
     supportedThinkingLevels,
   });
   const chatSendDisabled = scopeCapabilities.chatSend === false;
+  // The turn a Stop was pressed for, so Stop keeps its slot until that turn
+  // ends even if the person types (a local cancel has no pending state of
+  // its own). Null once nothing runs.
+  const runningTurnId = useChatTabRenderState(
+    composerChatTarget,
+    ({ runtime }) => runtime?.activeTurn?.userMessageId ?? null,
+  );
+  const [stopPressedForTurn, setStopPressedForTurn] = useState<
+    string | null | undefined
+  >(undefined);
+  useEffect(() => {
+    if (!isStreaming) setStopPressedForTurn(undefined);
+  }, [isStreaming]);
+  const stopPressedHere =
+    stopPressedForTurn !== undefined && stopPressedForTurn === runningTurnId;
   const handleCancelRunningChat = useCallback((): void => {
     if (chatSendDisabled) return;
+    setStopPressedForTurn(runningTurnId);
     void cancelSession(targetOverride);
-  }, [cancelSession, chatSendDisabled, targetOverride]);
+  }, [cancelSession, chatSendDisabled, runningTurnId, targetOverride]);
   useCancelRunningChatShortcut({
     // A cloud Stop already sent waits for its turn to end.
     enabled: isStreaming && !chatSendDisabled && cloudStop !== 'stopping',
@@ -3854,6 +3945,12 @@ function ChatInputContent({
   const [pluginsModalOrganization, setPluginsModalOrganization] = useState<
     OrganizationLayerView | undefined
   >(undefined);
+  // The project layer the modal's save is split against, when the chat
+  // inherits one (null: the project has none), which main checks the stored
+  // defaults against (CAN-9977). Undefined: the chat inherits no project layer.
+  const [pluginsModalProjectBase, setPluginsModalProjectBase] = useState<
+    ChatTabPluginSelections | null | undefined
+  >(undefined);
   const openPluginsModal = useCallback(async (): Promise<void> => {
     if (webCoreProjectId !== undefined) {
       if (cloudPluginsTarget !== null) setPluginsModalOpen(true);
@@ -3906,6 +4003,16 @@ function ChatInputContent({
         ];
     }
     setPluginsModalOrganization(organizationView ?? undefined);
+    setPluginsModalProjectBase(
+      globalOverlayEligible &&
+        overlayProjectId !== undefined &&
+        overlayWorktreeId !== undefined &&
+        tabInheritsProjectDefaults
+        ? projectDefaults
+          ? normalizePluginSelections(projectDefaults)
+          : null
+        : undefined,
+    );
     setPluginsModalInheritedLayers(
       globalOverlayEligible
         ? {
@@ -4254,6 +4361,18 @@ function ChatInputContent({
             entry,
             runningTurnSendChoice,
           ).mode,
+  );
+  // What ⌘↵ sends instead while a turn runs; null when it would queue too.
+  const runningTurnOtherWay = useChatTabRenderState(
+    composerChatTarget,
+    (entry) =>
+      composerChatTarget === null || onSendMessage || isTerminalMode
+        ? null
+        : desktopRunningTurnSendWays(
+            composerChatTarget.projectId,
+            entry,
+            runningTurnSendChoice,
+          ).otherWay,
   );
   const terminalCommand = terminalMode.command;
   const composerCommands = useMemo(
@@ -4723,6 +4842,9 @@ function ChatInputContent({
       modalOpen:
         doc.querySelector('[aria-modal="true"]') !== null ||
         doc.body.dataset.sidebarMenuOpen === 'true',
+      // Timed by useRefocusAfterPromptClose below, which follows the
+      // composer into a popped-out window's document.
+      typedRecently: typedRecently(doc),
     });
   }, [editor, isComposerVisible]);
   // After the last approval that owned focus is answered, focus returns to
@@ -4824,13 +4946,46 @@ function ChatInputContent({
       aiCreditsRoutingMode,
     ],
   );
+  // How long this chat stays on AI Credits (CAN-7484, CAN-8724). One answer
+  // feeds both the card and the picker's chat-wide switch: the resolved
+  // framework first, then this chat's effective routing, then the account
+  // mode. A reset on an inactive or persistent record is ignored.
+  const aiCreditsRoutingScope = aiCreditsRoutingInEffect
+    ? tab?.aiCreditsRouting?.scope
+    : undefined;
+  const aiCreditsRoutingRawResetsAt =
+    aiCreditsRoutingScope === 'session'
+      ? tab?.aiCreditsRouting?.resetsAt
+      : undefined;
+  const aiCreditsDuration = useMemo<AiCreditsDuration | undefined>(
+    () =>
+      resolveAiCreditsDuration({
+        framework: billingResolution.framework,
+        routingInEffect: aiCreditsRoutingInEffect,
+        routingScope: aiCreditsRoutingScope,
+        routingResetsAt:
+          aiCreditsRoutingRawResetsAt !== undefined
+            ? normalizeEpochMs(aiCreditsRoutingRawResetsAt)
+            : undefined,
+        aiCreditsRoutingMode,
+      }),
+    [
+      billingResolution.framework,
+      aiCreditsRoutingInEffect,
+      aiCreditsRoutingScope,
+      aiCreditsRoutingRawResetsAt,
+      aiCreditsRoutingMode,
+    ],
+  );
   // One owner for the credit notice slot: a held message, then the No
   // billing source notice, then the "Using AI Credits" card.
+  // Only a presented credits-held queue row is a held message (CAN-8894). A
+  // pending refusal still suppresses the card, as a no-billing-source state.
   const creditNotice = creditNoticeVisibility({
-    creditHeld:
-      tab?.queuedCreditHeld === true ||
+    creditHeld: tab?.queuedCreditHeld === true,
+    noBillingSource:
+      billingResolution.lockKind === 'no-billing-source' ||
       tab?.aiCreditsNoBillingSource !== undefined,
-    noBillingSource: billingResolution.lockKind === 'no-billing-source',
     aiCreditsBannerVisible: billingResolution.aiCreditsBannerVisible,
   });
   // Nothing can pay for the next turn (billing setup gate, 2026-11-25): the
@@ -4931,6 +5086,7 @@ function ChatInputContent({
   ]);
   const aiCreditsCardExpected = creditNoticeVisibility({
     creditHeld: tab?.queuedCreditHeld === true,
+    noBillingSource: tab?.aiCreditsNoBillingSource !== undefined,
     aiCreditsBannerVisible: aiCreditsCardExpectedWhenFunded,
   }).aiCreditsBannerVisible;
   const billingControl = useMemo<
@@ -4942,6 +5098,7 @@ function ChatInputContent({
         lockedReason?: string;
         lockKind?: ChatBillingResolution['lockKind'];
         provider: AgentProviderType;
+        duration?: AiCreditsDuration;
       }
     | undefined
   >(() => {
@@ -4966,11 +5123,13 @@ function ChatInputContent({
           : {}),
       // A started Auto lane lock cannot offer the probe-recovery action.
       ...(lockKind && !autoLaneLocked ? { lockKind } : {}),
+      ...(aiCreditsDuration ? { duration: aiCreditsDuration } : {}),
       onChange: (nextFramework): void => {
         selectBillingFramework(nextFramework, bannerTarget);
       },
     };
   }, [
+    aiCreditsDuration,
     autoSelected,
     bannerTarget,
     billingProvider,
@@ -5087,17 +5246,6 @@ function ChatInputContent({
     target: pairedComputerProjectId !== undefined ? null : bannerTarget,
     live: pairedComputerProjectId === undefined && usesCommittedChatState,
   });
-  // The routing card states when "just this chat" routing ends (CAN-7484).
-  // Memoized on the reset time so the card does not re-render with ChatInput.
-  const sessionRoutingActive =
-    aiCreditsRoutingInEffect && tab?.aiCreditsRouting?.scope === 'session';
-  const sessionRoutingResetsAt = tab?.aiCreditsRouting?.resetsAt;
-  const sessionRoutingEnd = useMemo<SessionRoutingEnd | undefined>(() => {
-    if (!sessionRoutingActive) return undefined;
-    return sessionRoutingResetsAt !== undefined
-      ? { resetsAt: normalizeEpochMs(sessionRoutingResetsAt) }
-      : {};
-  }, [sessionRoutingActive, sessionRoutingResetsAt]);
   const creditRefusal =
     pairedComputerProjectId !== undefined
       ? null
@@ -5224,6 +5372,46 @@ function ChatInputContent({
   const usageLimitBanner = showUsageLimitForProvider
     ? storedUsageLimitBanner
     : null;
+  const gatewayFailure = useGatewayTurnFailure(bannerTarget);
+  const currentGatewayTurnId = useChatStore((state) => {
+    if (gatewayFailure === null || bannerTarget === null) return undefined;
+    const gatewayTab = state.worktreeChats[
+      `${bannerTarget.projectId}/${bannerTarget.worktreeId}`
+    ]?.tabs.find((candidate) => candidate.id === bannerTarget.chatId);
+    return latestGatewayTurnId(gatewayTab?.messages);
+  });
+  const currentGatewayFailure =
+    gatewayFailure !== null &&
+    gatewayFailure.gatewayOrganizationId === selectedGatewayOrganizationId &&
+    gatewayFailure.turnUserMessageId === currentGatewayTurnId
+      ? gatewayFailure
+      : null;
+  const gatewayFailureSupersedesLimit =
+    currentGatewayFailure !== null &&
+    usageLimitBanner?.provider === 'claude' &&
+    usageLimitBanner.interruptedTurnId !==
+      currentGatewayFailure.turnUserMessageId;
+  const gatewayResumeResetAt =
+    gatewayFailureSupersedesLimit && usageLimitBanner?.resetsAt !== undefined
+      ? normalizeEpochMs(usageLimitBanner.resetsAt)
+      : undefined;
+  const [expiredGatewayResumeReset, setExpiredGatewayResumeReset] = useState<
+    number | undefined
+  >();
+  useEffect(() => {
+    if (gatewayResumeResetAt === undefined) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const checkReset = (): void => {
+      const remaining = gatewayResumeResetAt - Date.now();
+      if (remaining <= 0) {
+        setExpiredGatewayResumeReset(gatewayResumeResetAt);
+      } else {
+        timer = setTimeout(checkReset, Math.min(remaining, 2_147_483_647));
+      }
+    };
+    checkReset();
+    return (): void => clearTimeout(timer);
+  }, [gatewayResumeResetAt]);
   // In-chat resume for a turn an app close interrupted (CAN-5177). The
   // banner above, when visible, already offers Resume and takes precedence.
   const interruptedTurnResumeUserMessageId =
@@ -6430,6 +6618,12 @@ function ChatInputContent({
   const scheduledSendDraft = isEditingQueued
     ? editingScheduledSendDraft
     : (tab?.scheduledSendDraft ?? null);
+  // Send creates a one-time schedule instead of sending now, as handleSend
+  // decides: a staged schedule on a live chat, outside queued-message edits.
+  const sendSchedules =
+    !isEditingQueued &&
+    tab?.scheduledSendDraft?.runAt !== undefined &&
+    sessionChatTarget !== null;
 
   const handleClearScheduledSend = useCallback((): void => {
     setScheduleSendError(null);
@@ -6457,79 +6651,185 @@ function ChatInputContent({
     [isEditingQueued, sessionChatTarget, setScheduledSendDraft],
   );
 
+  // A cloud chat's files upload to this composer's chat as they are attached
+  // (CAN-6175 R6); nothing reads them from a path. Files left out say why
+  // beside the composer, as the web composer does. A staged Cowork file that
+  // could not be published at submit says so here too (CAN-9371).
+  const [attachmentProblems, setAttachmentProblems] = useState<
+    readonly string[]
+  >(NO_ATTACHMENT_PROBLEMS);
+  useEffect(() => {
+    setAttachmentProblems(NO_ATTACHMENT_PROBLEMS);
+  }, [tabId]);
+  const showDraftPromotionProblem = useCallback((): void => {
+    setAttachmentProblems((current) => [
+      ...new Set([...current, ATTACHMENT_IMPORT_ERROR_MESSAGE]),
+    ]);
+  }, []);
+
   const handleScheduledSend = useCallback(
     async (
       trimmedText: string,
       outboundReferences: SerializedFileReference[],
       runAtIso: string,
       stagedSelectionIds: readonly string[],
+      draftSubmission: DraftAttachmentSubmission | null,
+      submittedRevision: number,
+      liveRevertAttachment: string | undefined,
     ): Promise<void> => {
       if (!sessionChatTarget) return;
+      const scheduleTargetKey = composerRecoveryKey(sessionChatTarget);
+      const showingSubmittedChat = (): boolean =>
+        recoveryContextRef.current.key === scheduleTargetKey &&
+        draftSubmission?.isCurrentDraft() !== false;
+      const restoreTiles = (tiles: readonly AttachmentMeta[] | null): void => {
+        if (tiles && tiles.length > 0)
+          useChatStore
+            .getState()
+            .addPendingAttachments([...tiles], sessionChatTarget);
+      };
+      const restoreBeforeSchedule = async (): Promise<void> => {
+        if (draftSubmission)
+          restoreTiles(await draftSubmission.settlePreDispatchFailure());
+      };
       if (!supportsScheduledSends) {
+        await restoreBeforeSchedule();
         setScheduleSendError(
           'This harness does not support scheduled messages. Choose another model or clear the schedule.',
         );
         return;
       }
       const inputMode = dictationInputModeRef.current;
-      const cwd = getCwdFromFileIndex(
-        await resolveSubmissionFileRepos(outboundReferences.length > 0),
-        selectedRepoId,
-      );
-      const rewritten = rewriteFileReferencesForCwd(
-        trimmedText,
-        outboundReferences,
-        cwd,
-      );
-      const userAttachmentPaths = pendingAttachments.map(
+      let scheduledAttachments: readonly AttachmentMeta[] = pendingAttachments;
+      let rewritten: ReturnType<typeof rewriteFileReferencesForCwd>;
+      try {
+        const cwd = getCwdFromFileIndex(
+          await resolveSubmissionFileRepos(outboundReferences.length > 0),
+          selectedRepoId,
+        );
+        rewritten = rewriteFileReferencesForCwd(
+          trimmedText,
+          outboundReferences,
+          cwd,
+        );
+      } catch (error) {
+        await restoreBeforeSchedule();
+        throw error;
+      }
+      if (draftSubmission) {
+        if (
+          modelChangeKey &&
+          useChatStore.getState().pendingModelChanges[modelChangeKey]
+        ) {
+          await restoreBeforeSchedule();
+          return;
+        }
+        try {
+          scheduledAttachments = await draftSubmission.promote();
+        } catch (error) {
+          reportClientAppError(error, {
+            source: 'chat_input.draft_attachment_promote',
+          });
+          await restoreBeforeSchedule();
+          if (showingSubmittedChat()) {
+            setScheduleSendError('Could not schedule message.');
+            showDraftPromotionProblem();
+          }
+          return;
+        }
+        if (
+          modelChangeKey &&
+          useChatStore.getState().pendingModelChanges[modelChangeKey]
+        ) {
+          await restoreBeforeSchedule();
+          return;
+        }
+      }
+      const userAttachmentPaths = scheduledAttachments.map(
         (attachment) => attachment.absolutePath,
       );
-      const revertAttachmentPath = tab?.pendingRevertAttachmentPath;
+      const revertAttachmentPath = draftSubmission
+        ? liveRevertAttachment
+        : tab?.pendingRevertAttachmentPath;
       const combinedAttachmentPaths = revertAttachmentPath
         ? [revertAttachmentPath, ...userAttachmentPaths]
         : userAttachmentPaths;
-      const attachmentPromptContexts =
-        attachmentPromptContextsFromMeta(pendingAttachments);
-      setScheduleSendError(null);
-      const response = await createAutomationActivity({
-        name: 'Scheduled message',
-        schedule: { kind: 'one_time', runAt: runAtIso, timezone: 'local' },
-        action: {
-          type: 'worktree_session_prompt',
-          workspaceId: sessionChatTarget.projectId,
-          worktreeId: sessionChatTarget.worktreeId,
-          chatId: sessionChatTarget.chatId,
-          prompt: rewritten.text,
-          ...(rewritten.fileReferences.length > 0
-            ? { fileReferences: rewritten.fileReferences }
-            : {}),
-          ...(combinedAttachmentPaths.length > 0
-            ? { attachmentPaths: combinedAttachmentPaths }
-            : {}),
-          ...(attachmentPromptContexts ? { attachmentPromptContexts } : {}),
-          inputMode,
-          purpose: 'scheduled_send',
-          ...buildWorktreeSessionDisplayFields(),
-        },
-      });
+      const attachmentPromptContexts = attachmentPromptContextsFromMeta([
+        ...scheduledAttachments,
+      ]);
+      if (!draftSubmission || showingSubmittedChat())
+        setScheduleSendError(null);
+      let response: Awaited<ReturnType<typeof createAutomationActivity>>;
+      let scheduleInvoked = false;
+      try {
+        const request: Parameters<typeof createAutomationActivity>[0] = {
+          name: 'Scheduled message',
+          schedule: { kind: 'one_time', runAt: runAtIso, timezone: 'local' },
+          action: {
+            type: 'worktree_session_prompt',
+            workspaceId: sessionChatTarget.projectId,
+            worktreeId: sessionChatTarget.worktreeId,
+            chatId: sessionChatTarget.chatId,
+            prompt: rewritten.text,
+            ...(rewritten.fileReferences.length > 0
+              ? { fileReferences: rewritten.fileReferences }
+              : {}),
+            ...(combinedAttachmentPaths.length > 0
+              ? { attachmentPaths: combinedAttachmentPaths }
+              : {}),
+            ...(attachmentPromptContexts ? { attachmentPromptContexts } : {}),
+            inputMode,
+            purpose: 'scheduled_send',
+            ...buildWorktreeSessionDisplayFields(),
+          },
+        };
+        scheduleInvoked = true;
+        response = await createAutomationActivity(request);
+      } catch (error) {
+        if (scheduleInvoked) {
+          if (draftSubmission) restoreTiles(draftSubmission.settleAmbiguous());
+        } else {
+          await restoreBeforeSchedule();
+        }
+        throw error;
+      }
       if (!response.ok) {
         // Keep editor content, attachments, and schedule intact on failure.
-        setScheduleSendError('Could not schedule message.');
+        if (draftSubmission) restoreTiles(draftSubmission.settleAmbiguous());
+        if (!draftSubmission || showingSubmittedChat())
+          setScheduleSendError('Could not schedule message.');
         return;
       }
+      draftSubmission?.settleAccepted();
       // Success: clear editor draft, attachments, the synthetic revert
       // attachment, and the staged schedule — never sending immediately.
-      dictationInputModeRef.current = 'typed';
-      messageHistoryNavigationRef.current = null;
-      resetEditor(editor);
-      setValue(createEmptyValue());
-      if (tabId) {
-        useChatStore.getState().clearTabDraft(tabId);
+      if (draftSubmission?.isCurrentDraft() === false) return;
+      if (
+        !draftSubmission ||
+        (showingSubmittedChat() &&
+          draftRevisionRef.current === submittedRevision)
+      ) {
+        dictationInputModeRef.current = 'typed';
+        messageHistoryNavigationRef.current = null;
+        resetEditor(editor);
+        setValue(createEmptyValue());
+        if (tabId) useChatStore.getState().clearTabDraft(tabId);
       }
-      useChatStore
-        .getState()
-        .clearScheduledSendComposerState(sessionChatTarget);
       const chatStore = useChatStore.getState();
+      if (draftSubmission) {
+        const liveTab = chatStore.worktreeChats[
+          `${sessionChatTarget.projectId}/${sessionChatTarget.worktreeId}`
+        ]?.tabs.find((candidate) => candidate.id === sessionChatTarget.chatId);
+        if (
+          liveRevertAttachment &&
+          liveTab?.pendingRevertAttachmentPath === liveRevertAttachment
+        )
+          chatStore.reservePendingRevertAttachment(sessionChatTarget);
+        if (liveTab?.scheduledSendDraft?.runAt === runAtIso)
+          void chatStore.setScheduledSendDraft(null, sessionChatTarget);
+      } else {
+        chatStore.clearScheduledSendComposerState(sessionChatTarget);
+      }
       for (const selectionId of stagedSelectionIds) {
         chatStore.removePendingEditorSelection(
           sessionChatTarget.chatId,
@@ -6539,8 +6839,10 @@ function ChatInputContent({
     },
     [
       buildWorktreeSessionDisplayFields,
+      showDraftPromotionProblem,
       createAutomationActivity,
       editor,
+      modelChangeKey,
       pendingAttachments,
       resolveSubmissionFileRepos,
       selectedRepoId,
@@ -7076,7 +7378,12 @@ function ChatInputContent({
     tabId,
   );
 
+  // Which key sent this press: Enter (and Send) the way the person's setting
+  // says while a turn runs, ⌘↵ the other way. Read once, then reset.
+  const nextSendWayRef = useRef<RunningTurnSendWay>('enter');
   const handleSend = useCallback(() => {
+    const way = nextSendWayRef.current;
+    nextSendWayRef.current = 'enter';
     if (!editingState && tab?.firstSendPreparing) return;
     if (cloudUploading || cloudChatDeleted) return;
     // A paired computer's send carries the fence of this press, before the
@@ -7127,15 +7434,21 @@ function ChatInputContent({
       (selectedWorktree && tabId
         ? { ...selectedWorktree, chatId: tabId }
         : undefined);
+    const scheduledRunAt = tab?.scheduledSendDraft?.runAt;
+    const scheduledTarget =
+      scheduledRunAt && sessionChatTarget ? sessionChatTarget : undefined;
+    const snapshotTarget = scheduledTarget ?? attachmentTarget;
+    const liveTab = snapshotTarget
+      ? useChatStore
+          .getState()
+          .worktreeChats[
+            `${snapshotTarget.projectId}/${snapshotTarget.worktreeId}`
+          ]?.tabs.find((candidate) => candidate.id === snapshotTarget.chatId)
+      : undefined;
     const submittedAttachments =
       !editingState && !isTerminalMode && !tab?.scheduledSendDraft?.runAt
         ? attachmentTarget
-          ? (useChatStore
-              .getState()
-              .worktreeChats[
-                `${attachmentTarget.projectId}/${attachmentTarget.worktreeId}`
-              ]?.tabs.find((candidate) => candidate.id === attachmentTarget.chatId)
-              ?.pendingAttachments ?? [])
+          ? (liveTab?.pendingAttachments ?? [])
           : pendingAttachments
         : [];
     if (
@@ -7212,6 +7525,20 @@ function ChatInputContent({
         ? useBotComposerContextStore.getState().take(attachmentTarget.projectId)
         : undefined;
     let submittedRevertAttachmentPath: string | undefined;
+    // CAN-9371: staged tiles in this snapshot are reserved for this send and
+    // published into the project just before dispatch. Settled exactly once.
+    const snapshot = scheduledTarget
+      ? (liveTab?.pendingAttachments ?? [])
+      : submittedAttachments;
+    const draftSubmission =
+      reserveComposerInputs || scheduledTarget
+        ? reserveDraftAttachmentSubmission(snapshotTarget, snapshot)
+        : null;
+    if (draftSubmission === false) {
+      submittingDraftRevisionsRef.current.delete(submittedDraftRevision);
+      showDraftPromotionProblem();
+      return;
+    }
     if (reserveComposerInputs) {
       const chatStore = useChatStore.getState();
       submittedRevertAttachmentPath =
@@ -7219,13 +7546,18 @@ function ChatInputContent({
       for (const selectionId of stagedSelectionIds) {
         if (tabId) chatStore.removePendingEditorSelection(tabId, selectionId);
       }
-      for (const attachment of submittedAttachments) {
+    }
+    if (reserveComposerInputs || draftSubmission) {
+      const chatStore = useChatStore.getState();
+      for (const attachment of snapshot) {
         chatStore.removePendingAttachment(
           attachment.absolutePath,
-          attachmentTarget,
+          snapshotTarget,
         );
       }
     }
+    // Set just before the send call: a throw after it may have reached main.
+    let dispatchInvoked = false;
     const recoveryKey =
       !editingState && !isTerminalMode && attachmentTarget
         ? composerRecoveryKey(attachmentTarget)
@@ -7235,25 +7567,48 @@ function ChatInputContent({
       ? composerRecoveryStore.beginSubmission(recoveryKey)
       : undefined;
     let reservedInputsSettled = false;
-    const restoreReservedInputs = (): void => {
-      if (!reserveComposerInputs || reservedInputsSettled) return;
+    /**
+     * `dispatchMayHaveRun` marks a refusal after the send call was made: its
+     * published copies stay, and only those return as ordinary tiles.
+     */
+    const restoreReservedInputs = (dispatchMayHaveRun = false): void => {
+      if ((!reserveComposerInputs && !draftSubmission) || reservedInputsSettled)
+        return;
       reservedInputsSettled = true;
       const chatStore = useChatStore.getState();
-      if (tabId) {
+      const restoreOtherInputs =
+        reserveComposerInputs && draftSubmission?.isCurrentDraft() !== false;
+      if (tabId && restoreOtherInputs) {
         for (const selection of stagedSelections) {
           chatStore.addPendingEditorSelection(tabId, selection);
         }
       }
-      if (submittedAttachments.length > 0) {
+      if (draftSubmission && dispatchMayHaveRun) {
+        const restorable = draftSubmission.settleAmbiguous();
+        if (restorable && restorable.length > 0)
+          chatStore.addPendingAttachments(restorable, snapshotTarget);
+      } else if (draftSubmission) {
+        // Rolls back this attempt's copies first; a retired draft gets none.
+        void draftSubmission.settlePreDispatchFailure().then((restorable) => {
+          if (restorable && restorable.length > 0)
+            useChatStore
+              .getState()
+              .addPendingAttachments(restorable, snapshotTarget);
+        });
+      } else if (submittedAttachments.length > 0) {
         chatStore.addPendingAttachments(submittedAttachments, attachmentTarget);
       }
-      if (submittedRevertAttachmentPath) {
+      if (restoreOtherInputs && submittedRevertAttachmentPath) {
         chatStore.restorePendingRevertAttachment(
           submittedRevertAttachmentPath,
           attachmentTarget,
         );
       }
-      if (submittedContextProject !== undefined && attachmentTarget) {
+      if (
+        restoreOtherInputs &&
+        submittedContextProject !== undefined &&
+        attachmentTarget
+      ) {
         useBotComposerContextStore
           .getState()
           .restore(attachmentTarget.projectId, submittedContextProject);
@@ -7266,7 +7621,7 @@ function ChatInputContent({
     // saw running. `messaging.ts` drops it if that turn is no longer running.
     const steerIntent =
       !onSendMessage && !editingState && !isTerminalMode && attachmentTarget
-        ? composerSteerIntent(useChatStore.getState(), attachmentTarget)
+        ? composerSteerIntent(useChatStore.getState(), attachmentTarget, way)
         : undefined;
 
     const submission = pendingSendRef.current.then(async (): Promise<void> => {
@@ -7351,13 +7706,15 @@ function ChatInputContent({
       // Scheduled send: when a one-time schedule is staged on a supported live
       // chat, create a `worktree_session_prompt` automation instead of sending
       // now. The handler owns editor/attachment cleanup (only on success).
-      const scheduledRunAt = tab?.scheduledSendDraft?.runAt;
-      if (scheduledRunAt && sessionChatTarget) {
+      if (scheduledRunAt && scheduledTarget) {
         await handleScheduledSend(
           expanded.text,
           expanded.fileReferences,
           scheduledRunAt,
           stagedSelectionIds,
+          draftSubmission,
+          submittedDraftRevision,
+          liveTab?.pendingRevertAttachmentPath,
         );
         return;
       }
@@ -7407,19 +7764,6 @@ function ChatInputContent({
         rewritten.fileReferences.length > 0
           ? rewritten.fileReferences
           : undefined;
-      const attachmentPaths =
-        submittedAttachments.length > 0 || submittedRevertAttachmentPath
-          ? [
-              ...(submittedRevertAttachmentPath
-                ? [submittedRevertAttachmentPath]
-                : []),
-              ...submittedAttachments.map(
-                (attachment) => attachment.absolutePath,
-              ),
-            ]
-          : undefined;
-      const attachmentPromptContexts =
-        attachmentPromptContextsFromMeta(submittedAttachments);
       const removeStagedSelections = (): void => {
         if (
           reserveComposerInputs ||
@@ -7435,6 +7779,7 @@ function ChatInputContent({
       /** Puts the submitted draft back; `false` when the composer moved on. */
       const restoreRejectedDraft = (): boolean => {
         restoreReservedInputs();
+        if (draftSubmission?.isCurrentDraft() === false) return false;
         if (
           !canRestoreComposerDraft({
             submittedTarget: recoveryKey,
@@ -7478,6 +7823,52 @@ function ChatInputContent({
           effectivePluginSelections?.pluginRefs ?? [],
         ),
       );
+      if (
+        draftSubmission &&
+        (!draftSubmission.isCurrentDraft() ||
+          (modelChangeKey &&
+            useChatStore.getState().pendingModelChanges[modelChangeKey]))
+      ) {
+        restoreRejectedDraft();
+        return;
+      }
+      // Staged tiles become project copies here, one file at a time and in
+      // tile order. No private path reaches dispatch, recovery or history.
+      let sentAttachments = submittedAttachments;
+      if (draftSubmission) {
+        try {
+          sentAttachments = await draftSubmission.promote();
+        } catch (error) {
+          reportClientAppError(error, {
+            source: 'chat_input.draft_attachment_promote',
+          });
+          restoreRejectedDraft();
+          if (
+            draftSubmission.isCurrentDraft() &&
+            recoveryContextRef.current.key === recoveryKey
+          )
+            showDraftPromotionProblem();
+          return;
+        }
+        if (
+          modelChangeKey &&
+          useChatStore.getState().pendingModelChanges[modelChangeKey]
+        ) {
+          restoreRejectedDraft();
+          return;
+        }
+      }
+      const attachmentPaths =
+        sentAttachments.length > 0 || submittedRevertAttachmentPath
+          ? [
+              ...(submittedRevertAttachmentPath
+                ? [submittedRevertAttachmentPath]
+                : []),
+              ...sentAttachments.map((attachment) => attachment.absolutePath),
+            ]
+          : undefined;
+      const attachmentPromptContexts =
+        attachmentPromptContextsFromMeta(sentAttachments);
       const acceptSend = (): void => {
         setHintDraftSession((current) => current + 1);
         reservedInputsSettled = true;
@@ -7492,6 +7883,7 @@ function ChatInputContent({
           void getGitHubStarPromptStore()?.getState().noteTurnSent();
       };
       if (onSendMessage) {
+        dispatchInvoked = true;
         await onSendMessage(
           rewritten.text,
           outboundFileReferences,
@@ -7499,7 +7891,8 @@ function ChatInputContent({
           attachmentPaths,
           attachmentPromptContexts,
         );
-        acceptSend();
+        draftSubmission?.settleAccepted();
+        if (draftSubmission?.isCurrentDraft() !== false) acceptSend();
       } else {
         // Recorded with the final outbound text, before dispatch can emit a
         // refusal, so a no-billing abort can hand this submission back
@@ -7512,7 +7905,7 @@ function ChatInputContent({
                 {
                   editorValue: submittedEditorValue,
                   reservedInputs: {
-                    attachments: submittedAttachments,
+                    attachments: sentAttachments,
                     selections: stagedSelections,
                     revertAttachmentPath: submittedRevertAttachmentPath,
                   },
@@ -7547,7 +7940,15 @@ function ChatInputContent({
             recoveryGeneration,
           );
         const acceptNativeSend = (): void => {
-          if (!isCurrentRecovery()) return;
+          if (draftSubmission) {
+            if (!draftSubmission.settleAccepted()) return;
+            reservedInputsSettled = true;
+          }
+          if (
+            !isCurrentRecovery() ||
+            draftSubmission?.isCurrentDraft() === false
+          )
+            return;
           acceptSend();
           if (submittedPlanMode)
             void getPlanModeHintStore().getState().markTried();
@@ -7570,17 +7971,24 @@ function ChatInputContent({
             location,
           );
         };
+        const acceptTerminalQueue = draftSubmission
+          ? (): void => {
+              acceptNativeSend();
+              releaseRecovery();
+            }
+          : undefined;
         const rejectNativeDispatch = (): void => {
           // Returning the send's own reservations is not a new user edit.
+          // Dispatch may have reached main, so published copies stay.
           if (recoveryKey && recoveryGeneration !== undefined) {
-            restoreRejectedComposerInputs(
-              recoveryKey,
-              recoveryGeneration,
-              restoreReservedInputs,
+            restoreRejectedComposerInputs(recoveryKey, recoveryGeneration, () =>
+              restoreReservedInputs(true),
             );
           } else {
-            restoreReservedInputs();
+            restoreReservedInputs(true);
           }
+          // Recovery may own the restore; the staged originals still retire.
+          draftSubmission?.settleAmbiguous();
         };
         const rejectNativePreDispatch = (): boolean => {
           // A newer send only supersedes editor recovery, never ownership of
@@ -7592,10 +8000,11 @@ function ChatInputContent({
           return restoreRejectedDraft();
         };
         try {
+          dispatchInvoked = true;
           await sendMessage(
             rewritten.text,
             outboundFileReferences,
-            targetOverride,
+            draftSubmission ? attachmentTarget : targetOverride,
             inputMode,
             attachmentPaths || attachmentPromptContexts
               ? {
@@ -7613,6 +8022,7 @@ function ChatInputContent({
                   reservedRevertAttachmentPath: submittedRevertAttachmentPath,
                   userMessageId: recoveryUserMessageId,
                   onDispatchAccepted: acceptNativeSend,
+                  onTerminalQueueAccepted: acceptTerminalQueue,
                   onQueuedWithoutDispatch: queueNativeSend,
                   onDispatchRejected: rejectNativeDispatch,
                   onPreDispatchRejected: rejectNativePreDispatch,
@@ -7644,13 +8054,14 @@ function ChatInputContent({
     // A later draft must reach the host after this one, including when prompt
     // expansion or plugin activation took longer than the next key press.
     pendingSendRef.current = submission.catch(() => {
-      restoreReservedInputs();
+      restoreReservedInputs(dispatchInvoked);
     });
     void submission.then(
       () => submittingDraftRevisionsRef.current.delete(submittedDraftRevision),
       () => submittingDraftRevisionsRef.current.delete(submittedDraftRevision),
     );
   }, [
+    showDraftPromotionProblem,
     botsEnabled,
     billingSendBlocked,
     cloudUploading,
@@ -7702,6 +8113,10 @@ function ChatInputContent({
     onSendMessage,
     useChatStore,
   ]);
+  const handleSendOtherWay = useCallback((): void => {
+    nextSendWayRef.current = 'other-way';
+    handleSend();
+  }, [handleSend]);
 
   // CAN-5348: a no-billing refusal before any agent work hands the refused
   // submission back to this composer once send cleanup and the tab's draft
@@ -7926,8 +8341,8 @@ function ChatInputContent({
     voice.state === 'connecting' || voice.state === 'listening';
   // Voice mode (CAN-8468): in this computer's own writable chats only, never
   // a paired computer's, a cloud chat or a read-only one. While it runs it
-  // owns the box: the live words and its controls replace the editor and the
-  // toolbar.
+  // owns the box: its bar replaces the editor and the toolbar, or its view
+  // covers the chat pane (`VoiceModeViewHost`) when the pane is narrow.
   const voiceMode = useComposerVoiceMode(
     sessionChatTarget,
     sessionChatTarget !== null &&
@@ -8034,15 +8449,6 @@ function ChatInputContent({
   const editingAddAttachmentsRef = useRef(editingState?.onAddAttachments);
   editingAddAttachmentsRef.current = editingState?.onAddAttachments;
 
-  // A cloud chat's files upload to this composer's chat as they are attached
-  // (CAN-6175 R6); nothing reads them from a path. Files left out say why
-  // beside the composer, as the web composer does.
-  const [attachmentProblems, setAttachmentProblems] = useState<
-    readonly string[]
-  >(NO_ATTACHMENT_PROBLEMS);
-  useEffect(() => {
-    setAttachmentProblems(NO_ATTACHMENT_PROBLEMS);
-  }, [tabId]);
   const attachWebCoreFiles = useCallback(
     (
       target: { projectId: string; worktreeId: string },
@@ -8087,6 +8493,30 @@ function ChatInputContent({
     [tabId],
   );
 
+  // CAN-9371: a new message in a local Cowork project stages its pasted,
+  // dropped and browsed files privately until Send. Eligibility picks the
+  // import route only; a staged tile stays staged if the mode changes.
+  const draftStagingTargetFor = useCallback(
+    (
+      target: { projectId: string; worktreeId: string } | null | undefined,
+    ): DraftAttachmentChatTarget | null => {
+      const chatId = targetOverride?.chatId ?? tabId;
+      if (!target || chatId === undefined) return null;
+      const candidate = {
+        projectId: target.projectId,
+        worktreeId: target.worktreeId,
+        chatId,
+      };
+      return isDraftAttachmentStagingTarget(candidate, {
+        terminalMode: isTerminalMode,
+        editing: editingState !== undefined,
+      })
+        ? candidate
+        : null;
+    },
+    [editingState, isTerminalMode, tabId, targetOverride],
+  );
+
   const handleImportAttachments = useCallback(async () => {
     if (filesGuestGate.interceptAttachment() || readOnly) return;
     const isCurrent = filesGuestGate.captureAccess();
@@ -8094,6 +8524,25 @@ function ChatInputContent({
     if (!attachmentTarget) return;
     if (isWebCoreScope(attachmentTarget.projectId)) {
       attachWebCoreFiles(attachmentTarget, null, isCurrent);
+      return;
+    }
+    const stagingTarget = draftStagingTargetFor(attachmentTarget);
+    if (stagingTarget) {
+      const canStage = captureDraftAttachmentTarget(stagingTarget, isCurrent);
+      try {
+        const staged = await stageDraftAttachments(
+          stagingTarget,
+          [],
+          undefined,
+          canStage,
+        );
+        addStagedDraftAttachments(stagingTarget, staged, canStage);
+      } catch (error) {
+        reportClientAppError(error, {
+          source: 'chat_input.browse_attachments',
+        });
+        if (canStage()) showDraftPromotionProblem();
+      }
       return;
     }
     const attachments = await importChatAttachments(
@@ -8111,8 +8560,10 @@ function ChatInputContent({
     );
   }, [
     attachWebCoreFiles,
+    draftStagingTargetFor,
     filesGuestGate,
     readOnly,
+    showDraftPromotionProblem,
     selectedWorktree,
     targetOverride,
   ]);
@@ -8274,18 +8725,33 @@ function ChatInputContent({
 
       event.preventDefault();
 
+      const stagingTarget = draftStagingTargetFor(attachmentTarget);
+      const canStage = stagingTarget
+        ? captureDraftAttachmentTarget(stagingTarget, isCurrent)
+        : isCurrent;
       void createClipboardAttachments(blobFiles, 'clipboard-image')
         .then((clipboardItems) =>
-          isCurrent()
-            ? importChatAttachments(
-                attachmentTarget,
-                filePaths,
-                clipboardItems,
-                isCurrent,
-              )
-            : [],
+          !canStage()
+            ? []
+            : stagingTarget
+              ? stageDraftAttachments(
+                  stagingTarget,
+                  filePaths,
+                  clipboardItems,
+                  canStage,
+                )
+              : importChatAttachments(
+                  attachmentTarget,
+                  filePaths,
+                  clipboardItems,
+                  isCurrent,
+                ),
         )
         .then((attachments) => {
+          if (stagingTarget) {
+            addStagedDraftAttachments(stagingTarget, attachments, canStage);
+            return;
+          }
           if (!isCurrent()) return;
           addPendingAttachmentsAndRefreshIndex(
             attachmentTarget,
@@ -8298,7 +8764,7 @@ function ChatInputContent({
           const reported = reportClientAppError(error, {
             source: 'chat_input.paste_attachments',
           });
-          if (!isCurrent()) return;
+          if (!canStage()) return;
           // The report's own error, so the toast links it instead of
           // recording the same failure a second time.
           addToast(ATTACHMENT_IMPORT_ERROR_MESSAGE, 'error', undefined, {
@@ -8309,6 +8775,7 @@ function ChatInputContent({
     },
     [
       attachWebCoreFiles,
+      draftStagingTargetFor,
       filesGuestGate,
       interceptSecretPaste,
       readOnly,
@@ -8353,13 +8820,28 @@ function ChatInputContent({
         }
       }
 
+      const stagingTarget = draftStagingTargetFor(wt);
+      const canStage = stagingTarget
+        ? captureDraftAttachmentTarget(stagingTarget, isCurrent)
+        : isCurrent;
       void createClipboardAttachments(blobFiles, 'dropped-file')
         .then((clipboardItems) =>
-          isCurrent()
-            ? importChatAttachments(wt, filePaths, clipboardItems, isCurrent)
-            : [],
+          !canStage()
+            ? []
+            : stagingTarget
+              ? stageDraftAttachments(
+                  stagingTarget,
+                  filePaths,
+                  clipboardItems,
+                  canStage,
+                )
+              : importChatAttachments(wt, filePaths, clipboardItems, isCurrent),
         )
         .then((attachments) => {
+          if (stagingTarget) {
+            addStagedDraftAttachments(stagingTarget, attachments, canStage);
+            return;
+          }
           if (!isCurrent()) return;
           addPendingAttachmentsAndRefreshIndex(
             wt,
@@ -8372,7 +8854,7 @@ function ChatInputContent({
           const reported = reportClientAppError(error, {
             source: 'chat_input.drop_attachments',
           });
-          if (!isCurrent()) return;
+          if (!canStage()) return;
           // The report's own error, so the toast links it instead of
           // recording the same failure a second time.
           addToast(ATTACHMENT_IMPORT_ERROR_MESSAGE, 'error', undefined, {
@@ -8638,6 +9120,13 @@ function ChatInputContent({
     focusEditorAfterPlanCardRef.current = false;
     focusEditor(editor);
   }, [planCardOpen, questionPromptOpen, editor]);
+  // A prompt that closes on its own also moves the editor out of its row;
+  // focus goes back if that dropped it mid-typing.
+  useRefocusAfterPromptClose(planCardOpen || questionPromptOpen, {
+    rootRef: composerRootRef,
+    focusEditor: (): void => focusEditor(editor),
+    canFocus: isComposerVisible,
+  });
 
   // A prompt that shows (a question, its next step, or a waiting plan) puts
   // the cursor in the composer's input, ready for a typed answer or note. It
@@ -9129,6 +9618,28 @@ function ChatInputContent({
 
     if (!isEditingQueued && handleMessageHistoryKeyDown(e)) return;
 
+    // ⌘/Ctrl+Enter while a turn runs: send the way Enter doesn't.
+    if (
+      isStreaming &&
+      !isEditingQueued &&
+      !sendSchedules &&
+      runningTurnOtherWay !== null &&
+      matchesShortcut(
+        {
+          key: e.key,
+          shiftKey: e.shiftKey,
+          altKey: e.altKey,
+          metaKey: e.metaKey,
+          ctrlKey: e.ctrlKey,
+          isComposing: e.nativeEvent.isComposing,
+        },
+        'send-message-other-way',
+      )
+    ) {
+      e.preventDefault();
+      handleSendOtherWay();
+      return;
+    }
     if (e.key === 'Enter' && !e.shiftKey && !e.metaKey) {
       e.preventDefault();
       handleSend();
@@ -9346,6 +9857,24 @@ function ChatInputContent({
     composerRootRef,
     composerShortcutsEnabled && !isEditingQueued && !readOnly,
   );
+  // The one-time heads-up that this send steers the running turn, with the
+  // same "When a turn is running" picker Settings shows (CAN-7355).
+  const steerByDefaultTipLatch = useSteerByDefaultTipLatch();
+  const renderSteerByDefaultTip = (
+    appearance: 'drawer' | 'notice',
+  ): JSX.Element | null =>
+    composerChatTarget === null ? null : (
+      <SteerByDefaultTip
+        chatTargetKey={`${composerChatTarget.projectId}/${composerChatTarget.worktreeId}/${composerChatTarget.chatId}`}
+        latch={steerByDefaultTipLatch}
+        runningTurnSendMode={runningTurnSendMode}
+        steerByDefaultEnabled={runningTurnSendChoice.steerByDefaultEnabled}
+        canSend={draftHasSendableContent}
+        active={hintActivity.active}
+        toggle={<SendWhileRunningTipToggle />}
+        appearance={appearance}
+      />
+    );
   const hint = usePlanModeSuggestion({
     suggestionsClaimApi: useSuggestionsClaimApi(),
     text: serializedDraft.text,
@@ -9549,7 +10078,18 @@ function ChatInputContent({
   );
   const composerControls =
     voiceModeActive && voiceMode !== null ? (
-      <ComposerVoiceModeRow voiceMode={voiceMode} />
+      <ComposerVoiceModeSurface
+        voiceMode={voiceMode}
+        promptKey={
+          approvalPending
+            ? 'approval'
+            : questionPromptOpen && activeQuestion !== undefined
+              ? `question:${activeQuestion.requestId}`
+              : planCardOpen
+                ? `plan:${planRequestKey ?? ''}`
+                : null
+        }
+      />
     ) : dictationRowShown ? (
       <DictationComposerRow
         phase={
@@ -9796,9 +10336,58 @@ function ChatInputContent({
               pending={false}
               blockedReason="Sending is not enabled on this paired computer"
             />
-          ) : isStreaming ? (
+          ) : isStreaming &&
+            draftHasSendableContent &&
+            composerShortcutsEnabled &&
+            !cancelShortcutArmed &&
+            !stopPressedHere &&
+            cloudStop === undefined ? (
+            // Typed while a turn runs: Send takes Stop's place and names what
+            // Enter does, and ⌘↵ when this chat can steer. Esc still stops.
+            // A Stop already pressed, armed or refused keeps its slot, and so
+            // does a pane that doesn't own Esc (an inactive split pane).
             <>
-              {renderVoiceButton()}
+              {renderDictationButton()}
+              <ComposerSendButton
+                kind="send"
+                onSend={handleSend}
+                disabled={
+                  isResourceGuardBlocked ||
+                  tab?.firstSendPreparing === true ||
+                  cloudUploading ||
+                  cloudChatDeleted
+                }
+                pending={pendingModelChange !== undefined}
+                actionLabel={
+                  sendSchedules
+                    ? 'Schedule'
+                    : runningTurnSendLabel(runningTurnSendMode)
+                }
+                {...(runningTurnOtherWay === null || sendSchedules
+                  ? {}
+                  : {
+                      moreShortcuts: [
+                        {
+                          label: runningTurnSendLabel(runningTurnOtherWay),
+                          shortcut: formatShortcut('send-message-other-way'),
+                        },
+                      ],
+                      onSendOtherWay: handleSendOtherWay,
+                    })}
+                {...(isResourceGuardBlocked
+                  ? { blockedReason: resourceGuardMessage ?? 'Send message' }
+                  : cloudUploading
+                    ? { blockedReason: 'Attachments are uploading' }
+                    : cloudChatDeleted
+                      ? { blockedReason: 'This chat was deleted' }
+                      : {})}
+                dataTestId="chat-running-turn-send"
+              />
+            </>
+          ) : isStreaming ? (
+            // Beside Stop only the microphone: voice mode waits for the turn.
+            <>
+              {renderDictationButton()}
               <ComposerSendButton
                 kind="stop"
                 onStop={handleCancelRunningChat}
@@ -9907,6 +10496,10 @@ function ChatInputContent({
             renders them while it hides the main composer, so a refresh
             error never hides during a queued edit. */}
         {chatStateNotices}
+        {/* Why voice mode ended early here, with Try again. */}
+        {isEditingQueued ? null : (
+          <ComposerVoiceModeFailure voiceMode={voiceMode} />
+        )}
         <ComposerNoticeRank kind="model-unavailable">
           {unbillableModelSwitch ? (
             <ModelUnavailableNotice
@@ -9934,8 +10527,35 @@ function ChatInputContent({
               </Notice>
             )
           ) : null}
+          {!unbillableModelSwitch &&
+          !strandedGatewayModel &&
+          !isEditingQueued &&
+          localModelUnavailable ? (
+            <ModelUnavailableNotice
+              testId="chat-input-local-model-unavailable"
+              modelLabel={localModelUnavailable.modelLabel}
+              reason={localModelUnavailable.reason}
+              primaryAction={
+                localModelUnavailable.actionable
+                  ? {
+                      label: 'Open settings',
+                      onClick: (): void => openSettings('ollama'),
+                      testId: 'chat-input-local-model-unavailable-settings',
+                    }
+                  : undefined
+              }
+              // A chat with conversation is locked to its provider, so the
+              // picker can't move it; an empty one can still choose.
+              {...(lockedProvider === undefined
+                ? { onChooseModel: openModelPicker }
+                : {})}
+            />
+          ) : null}
         </ComposerNoticeRank>
-        {!unbillableModelSwitch && !strandedGatewayModel && modelReplacement ? (
+        {!unbillableModelSwitch &&
+        !strandedGatewayModel &&
+        !localModelUnavailable &&
+        modelReplacement ? (
           <ComposerNoticeRank kind="model-replaced">
             <NewChatModelReplacedNotice
               replacement={modelReplacement}
@@ -10313,7 +10933,11 @@ function ChatInputContent({
           <>
             <ComposerNoticeRank kind="usage-limit">
               <AiCreditsUsageLimitBanner
-                target={showUsageLimitForProvider ? bannerTarget : null}
+                target={
+                  showUsageLimitForProvider && !gatewayFailureSupersedesLimit
+                    ? bannerTarget
+                    : null
+                }
                 providerChoice={providerChoiceContext}
                 {...(billingResolution.framework !== null
                   ? {
@@ -10360,7 +10984,9 @@ function ChatInputContent({
                                       ? 'Codex'
                                       : 'Claude',
                                   )
-                                : null)),
+                                : stoppedUsageLimitCheck === 'refused'
+                                  ? USAGE_LIMIT_RESUME_COPY.refused
+                                  : null)),
                         scheduledForLabel: formatUsageLimitTimeLabel(
                           existingResumeAutomation?.nextRunAt,
                         ),
@@ -10379,6 +11005,37 @@ function ChatInputContent({
             </ComposerNoticeRank>
             <ComposerNoticeRank kind="transient-retry">
               <TransientRetryBanner target={bannerTarget} />
+            </ComposerNoticeRank>
+            {/* A failed gateway-routed Claude turn (CAN-9268). Ranks above
+                the connector notice, so that can't displace its Try again. */}
+            <ComposerNoticeRank kind="gateway-turn-failed">
+              <GatewayTurnFailedSlot
+                target={bannerTarget}
+                failure={currentGatewayFailure}
+                providerChoice={providerChoiceContext}
+                sourceKey={`${billingProvider}\u0000${modelForBilling}\u0000${billingResolution.framework ?? ''}\u0000${selectedGatewayOrganizationId ?? ''}`}
+                {...(gatewayFailureSupersedesLimit &&
+                usageLimitBanner !== null &&
+                (gatewayResumeResetAt === undefined ||
+                  gatewayResumeResetAt !== expiredGatewayResumeReset) &&
+                canScheduleUsageLimitResume &&
+                !existingResumeAutomation
+                  ? {
+                      resume: {
+                        label: resumeAtLabel(
+                          formatUsageLimitTimeLabel(
+                            usageLimitBanner.resetsAt,
+                          ) ?? undefined,
+                        ),
+                        onResume: (): void => {
+                          void handleScheduleResume();
+                        },
+                        inFlight: scheduleResumeInFlight,
+                        disabled: usageLimitResumeInterruptionReading,
+                      },
+                    }
+                  : {})}
+              />
             </ComposerNoticeRank>
             {sessionChatTarget !== null &&
               effectiveProviderType === 'claude' &&
@@ -10425,8 +11082,8 @@ function ChatInputContent({
                 {...(billingAccountChangedAt !== undefined
                   ? { accountChangedAt: billingAccountChangedAt }
                   : {})}
-                {...(sessionRoutingEnd !== undefined
-                  ? { sessionRouting: sessionRoutingEnd }
+                {...(aiCreditsDuration !== undefined
+                  ? { duration: aiCreditsDuration }
                   : {})}
                 {...(aiCreditsCardVisible &&
                 interruptedTurnPending &&
@@ -10465,6 +11122,7 @@ function ChatInputContent({
               <ComposerNoticeRank kind="gateway-key">
                 <ModelGatewayKeyBanner
                   selectedGatewayOrganizationId={selectedGatewayOrganizationId}
+                  selectedAiGatewayId={selectedAiGatewayId}
                 />
               </ComposerNoticeRank>
             ) : null}
@@ -10507,6 +11165,8 @@ function ChatInputContent({
                   target={bannerTarget}
                   queuedCreditHeld={creditNotice.queuedCreditNoticeVisible}
                   persistedRefusal={creditRefusal}
+                  interruptedTurn={tab?.aiCreditsRefusalInterrupted === true}
+                  hasSendableDraft={draftHasSendableContent}
                   gatewayOnlyModel={isGatewayOnlyModel(modelForBilling)}
                   effectiveBillingFramework={
                     billingResolution.framework ?? null
@@ -10516,7 +11176,9 @@ function ChatInputContent({
                   aiCreditsCardVisible={aiCreditsCardVisible}
                   aiCreditsCardExpected={aiCreditsCardExpected}
                   signedOutNoSource={
-                    billingResolution.lockKind === 'no-billing-source'
+                    billingResolution.lockKind === 'no-billing-source' &&
+                    (tab?.aiCreditsRefusalInterrupted !== true ||
+                      signedOutNoSourceWhenFunded)
                   }
                   {...(signedOutNoSourceWhenFunded
                     ? { onCreditsArrived: handleSignedOutCreditsArrived }
@@ -10697,6 +11359,7 @@ function ChatInputContent({
                   it shows. */}
               <ComposerNoticeClaimed>
                 <PlanModeHint hint={hint} appearance="notice" />
+                {renderSteerByDefaultTip('notice')}
                 <GitHubStarPrompt
                   prompt={starPrompt}
                   appName={brandText.appName}
@@ -10770,6 +11433,7 @@ function ChatInputContent({
       {!compactQueue && !isEditingQueued && (
         <ComposerDrawer edge="top" data-testid="chat-input-composer-drawer">
           <PlanModeHint hint={hint} />
+          {renderSteerByDefaultTip('drawer')}
           <GitHubStarPrompt
             prompt={starPrompt}
             appName={brandText.appName}
@@ -10875,6 +11539,9 @@ function ChatInputContent({
                 useChatStore
                   .getState()
                   .removePendingAttachment(absolutePath, targetOverride);
+                // Only a registered, unreserved staged tile has a private
+                // copy to discard; ordinary tiles never touch the disk.
+                discardRemovedDraftAttachment(absolutePath);
               }
             }}
           />
@@ -11049,6 +11716,7 @@ function ChatInputContent({
                     currentModel={
                       pendingModelChange?.model ?? model ?? fallbackModel
                     }
+                    localModelUnavailableReason={localModelUnavailable?.reason}
                     executionHarness={draftExecutionHarness}
                     onModelChange={handleModelChange}
                     {...(inheritedDefaultModel
@@ -11070,7 +11738,7 @@ function ChatInputContent({
                     lockedProviderBehavior={
                       continueEligibility?.ok === true
                         ? 'continue'
-                        : primaryHandoffEligibility?.ok === true
+                        : newChatContinueEligibility?.ok === true
                           ? 'continue-new-chat'
                           : 'disabled'
                     }
@@ -11418,6 +12086,12 @@ function ChatInputContent({
                   ...(pluginsModalInheritedLayers
                     ? { disabledGlobalPluginSelections: tombstones }
                     : {}),
+                  // The layer this save was split against (CAN-9977).
+                  ...(appliedProjectDefaults
+                    ? { basedOnProjectDefaults: appliedProjectDefaults }
+                    : pluginsModalProjectBase !== undefined
+                      ? { basedOnProjectDefaults: pluginsModalProjectBase }
+                      : {}),
                   deferredToolsAllowed,
                   materializeCodexThread: shouldMaterializeCodexThread({
                     providerType: effectiveProviderType,
@@ -11428,6 +12102,20 @@ function ChatInputContent({
                   expectedCurrentThreadId: liveTab.sdkSessionId,
                   ...(selectedRepoId ? { selectedRepoId } : {}),
                 });
+                const { defaultsChanged } = response;
+                if (defaultsChanged) {
+                  // Nothing was saved. The picker shows the chat against the
+                  // project's stored defaults, with the person's edits, and
+                  // its next save is split against them.
+                  const stored = normalizePluginSelections(
+                    defaultsChanged.projectDefaults,
+                  );
+                  setPluginsModalProjectBase(stored);
+                  setPluginsModalInheritedLayers((layers) =>
+                    layers ? { ...layers, projectDefaults: stored } : layers,
+                  );
+                  throw new PluginsPickerDefaultsChangedError();
+                }
                 setPluginSelections(
                   response.pluginSelections,
                   watcherDestination,
@@ -11533,9 +12221,10 @@ function ChatInputContent({
                 <span>Your files aren't changed.</span>
               </span>
             }
-            {...(continueIsPrimaryHandoff
+            {...(continuesInNewChatOnly
               ? {
-                  // A Bot Primary only continues in a new chat (CAN-7402).
+                  // A Bot Primary (CAN-7402) or an Orchestrator chat only continues
+                  // in a new chat.
                   confirmLabel: 'Start new chat',
                   confirmTestId: 'continue-on-provider-confirm',
                   onConfirm: handleConfirmContinue,
@@ -11551,7 +12240,7 @@ function ChatInputContent({
               ? { errorRecordingDisabled: true as const }
               : { errorSource: 'chat-input-continue-draft' })}
             onCancel={closeContinueDialog}
-            {...(!continueIsPrimaryHandoff &&
+            {...(!continuesInNewChatOnly &&
             // A paired computer's chat switches in place only: the new
             // chat's summary would run on this computer (CAN-8345).
             pairedComputerProjectId === undefined &&

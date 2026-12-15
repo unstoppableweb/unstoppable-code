@@ -25,11 +25,6 @@ const LEGACY_MODEL_PRESET_MESSAGES: ReadonlyArray<
       'This model preset changed while you were reviewing it. Refresh and review it again.',
   ],
   [
-    /^Shared Agent references unavailable plugin "(.+)"\. Install it before importing this Agent\.$/,
-    (match) =>
-      `This model preset uses the plugin "${match[1]}", which isn't available. Install it, then try again.`,
-  ],
-  [
     /^An Agent named "(.+)" already exists\.$/,
     (match) => `A model preset named "${match[1]}" already exists.`,
   ],

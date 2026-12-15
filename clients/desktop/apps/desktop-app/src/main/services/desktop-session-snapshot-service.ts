@@ -47,6 +47,28 @@ function isOverviewTarget(target: RemoteControlTarget | undefined): boolean {
   );
 }
 
+type SnapshotChatSummary =
+  RemoteControlSessionShellState['chatSummaries'][number];
+type SnapshotStandaloneChat =
+  RemoteControlSessionShellState['standaloneChats'][number];
+
+/**
+ * A row as `compactChats` sends it, without its model catalog and
+ * capability details. The catalog alone was about 115 KB on every row, so a
+ * computer with many chats sent a snapshot a phone could not read.
+ */
+function compactChatRow<
+  Row extends SnapshotChatSummary | SnapshotStandaloneChat,
+>(row: Row): Row {
+  const compact = { ...row };
+  delete compact.availableModels;
+  delete compact.providerAvailability;
+  delete compact.pluginSelectionsDetail;
+  delete compact.claudeConnectorAvailability;
+  delete compact.inputDelivery;
+  return compact;
+}
+
 function isActivityId(value: string): boolean {
   try {
     validateId(value, 'activityId');
@@ -88,7 +110,7 @@ export function __resetDesktopSessionSnapshotCoalescersForTests(): void {
 }
 
 /**
- * The five known arguments only, so the coalescing key and the build are
+ * The six known arguments only, so the coalescing key and the build are
  * derived from the same object. `undefined` arguments (the unscoped
  * overview) stay distinct from `{}`. A remote controller's arguments arrive
  * as JSON without validation, so `null` can reach here; the build has always
@@ -119,6 +141,9 @@ function normalizeSnapshotArgs(
     ...(args.noticesOnly === undefined
       ? {}
       : { noticesOnly: args.noticesOnly }),
+    ...(args.compactChats === undefined
+      ? {}
+      : { compactChats: args.compactChats }),
   };
   // An absent field encodes as `[]`, so it never merges with an explicit
   // value such as `null`.
@@ -132,6 +157,7 @@ function normalizeSnapshotArgs(
       field(normalized.worktreeLocalId),
       field(normalized.standaloneChatLocalId),
       field(normalized.noticesOnly),
+      field(normalized.compactChats),
     ]),
     args: normalized,
   };
@@ -245,8 +271,13 @@ function desktopNoticesSnapshot(): RemoteControlSessionShellState {
 async function composeDesktopSessionSnapshot(
   args?: DesktopSessionSnapshotArgs,
 ): Promise<RemoteControlSessionShellState> {
-  const { includeChatSummaries, standaloneChatLocalId, noticesOnly, ...scope } =
-    args ?? {};
+  const {
+    includeChatSummaries,
+    standaloneChatLocalId,
+    noticesOnly,
+    compactChats,
+    ...scope
+  } = args ?? {};
   if (noticesOnly === true) return desktopNoticesSnapshot();
   const target = args === undefined ? undefined : scope;
   const includeStandalone =
@@ -450,7 +481,10 @@ async function composeDesktopSessionSnapshot(
     workspaces: snapshotWorkspaces,
     worktrees,
     chatProjects: [],
-    standaloneChats,
+    standaloneChats:
+      compactChats === true
+        ? standaloneChats.map(compactChatRow)
+        : standaloneChats,
     scriptDescriptors: [],
     scriptRuns: [],
     hookDescriptors: [],
@@ -459,7 +493,8 @@ async function composeDesktopSessionSnapshot(
     pipelines: [],
     pipelineRuns: [],
     chatMessages: [],
-    chatSummaries,
+    chatSummaries:
+      compactChats === true ? chatSummaries.map(compactChatRow) : chatSummaries,
     terminalSessions: [],
     terminalBuffers: {},
     changedFiles: {},

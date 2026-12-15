@@ -1,7 +1,17 @@
 import { z } from 'zod';
 import { hasHostAbsolutePath, isHostAbsolutePath } from './host-paths';
 import { CanopyWorkspaceScopeSchema } from '../../common';
-import { CanopyStreamCursorSchema } from '../../definitions';
+import {
+  CanopyStreamCursorSchema,
+  CanopyStreamEndSchema,
+  defineCanopyInstruction,
+  defineCanopyInstructionRegistry,
+  defineCanopyQuery,
+  defineCanopyQueryRegistry,
+  defineCanopyStream,
+  defineCanopyStreamRegistry,
+} from '../../definitions';
+import { CORE_WORKSPACE_LOCAL_REPOSITORY_GRANTS } from './local-repositories';
 import { MODEL_LIBRARY_ACCESS_VALUES } from '../../../models/model-library-access';
 import {
   CanopyErrorPayloadSchema,
@@ -252,6 +262,26 @@ export const CoreWorkspaceListResultSchema = z
   })
   .catchall(CanopyJsonValueSchema);
 export const CoreWorkspaceGetResultSchema = CoreWorkspaceSchema;
+/**
+ * `core.workspace.drift.summary.get` (CAN-9910): whether a worktree's root
+ * manifest still matches the project's tracking, as counts only. No path,
+ * repository URL or message reaches the wire.
+ */
+export const CoreWorkspaceDriftSummaryGetParamsSchema = z.strictObject({
+  workspaceId: id,
+  worktreeId: id,
+});
+export const CoreWorkspaceDriftSummaryGetResultSchema = z.strictObject({
+  hasDrift: z.boolean(),
+  blockingIssueCount: count,
+  warningIssueCount: count,
+});
+export type CoreWorkspaceDriftSummaryGetParams = z.output<
+  typeof CoreWorkspaceDriftSummaryGetParamsSchema
+>;
+export type CoreWorkspaceDriftSummaryGetResult = z.output<
+  typeof CoreWorkspaceDriftSummaryGetResultSchema
+>;
 export const CoreWorkspaceErrorSchema = CanopyErrorPayloadSchema.extend({
   code: z
     .enum([
@@ -262,3 +292,185 @@ export const CoreWorkspaceErrorSchema = CanopyErrorPayloadSchema.extend({
     .optional(),
   retry: CanopyQueryRetryDirectiveSchema,
 });
+
+/**
+ * Served by core-daemon only (CAN-9910), so it stays out of the core query
+ * catalog every runtime registers; Electron main admits it for its route.
+ */
+export const CORE_WORKSPACE_DRIFT_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
+  'core',
+  {
+    'core.workspace.drift.summary.get': defineCanopyQuery({
+      plane: 'core',
+      domain: 'workspace',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: ['core.workspace.read'],
+      params: CoreWorkspaceDriftSummaryGetParamsSchema,
+      result: CoreWorkspaceDriftSummaryGetResultSchema,
+      error: CoreWorkspaceErrorSchema,
+    }),
+  },
+);
+
+/** A reference repository's health, as the desktop status event carries it. */
+export const CoreWorkspaceReferenceRepoStatusSchema = z.strictObject({
+  referenceRepoPath: z.string(),
+  shadowPath: z.string().optional(),
+  healthy: z.boolean(),
+  warnings: z.array(
+    z.strictObject({
+      code: z.literal('shadow-sync-failed'),
+      message: z.string(),
+    }),
+  ),
+  lastCheckedAt: z.string(),
+  remoteUrl: z.string().optional(),
+  defaultBranch: z.string().optional(),
+  didAutoPull: z.boolean().optional(),
+});
+export type CoreWorkspaceReferenceRepoStatus = z.output<
+  typeof CoreWorkspaceReferenceRepoStatusSchema
+>;
+// A project's settings documents can outgrow a plain 32 KiB JSON value.
+const settingsJson = canopyJsonValueSchemaWithin(4 * 1024 * 1024);
+const workspaceIds = z.array(id).max(4096);
+export const CoreWorkspaceSettingsGetResultSchema = z.strictObject({
+  manifest: settingsJson,
+  localConfig: settingsJson,
+  effectiveRepos: z.array(settingsJson),
+  sourceRepoPath: z.string().optional(),
+  referenceRepoPath: z.string().optional(),
+  referenceRepoStatus:
+    CoreWorkspaceReferenceRepoStatusSchema.nullable().optional(),
+  suppressedManifestRepos: z.array(settingsJson),
+  unresolvedManifestRepoIds: z.array(z.string()),
+  driftIssues: z.array(settingsJson),
+  driftTargetPath: z.string(),
+  driftWorktreeId: id.optional(),
+});
+export type CoreWorkspaceSettingsGetResult = z.output<
+  typeof CoreWorkspaceSettingsGetResultSchema
+>;
+export const CoreWorkspaceReferenceRepoStatusEventsItemSchema = z.strictObject({
+  workspaceId: id,
+  status: CoreWorkspaceReferenceRepoStatusSchema.nullable(),
+  didUpdateReferenceRepo: z.boolean(),
+});
+export type CoreWorkspaceReferenceRepoStatusEventsItem = z.output<
+  typeof CoreWorkspaceReferenceRepoStatusEventsItemSchema
+>;
+const referenceRepo = {
+  plane: 'core',
+  domain: 'workspace',
+  version: 1,
+  placement: 'core-only',
+  // No operation code of its own.
+  error: CanopyErrorPayloadSchema.omit({ code: true }),
+} as const;
+
+/**
+ * The project settings read and the reference repository status owner on
+ * core-daemon (CAN-9912), sent by Electron main's route. The window relay
+ * lists them too, but the local repository read is granted only to the
+ * launching desktop's proven peer, so no window or Remote Control principal
+ * is served. Every id is checked against the daemon's own records; no path
+ * crosses in params. A core operation names core grants only, so whatever
+ * starts shadow writes (the refresh, the tracked set, a settings read's
+ * refresh) also needs the caller's `worker.git.write`, checked by the handler.
+ */
+/** The most files one baseline file index page carries, over all its repos. */
+export const CORE_WORKSPACE_BASELINE_FILE_INDEX_PAGE_FILES = 25_000;
+const hostPath = z.string().min(1).max(4_096);
+const pathName = z.string().max(4_096);
+/** One page of a Home baseline file index: every repo, this page's files. */
+export const CoreWorkspaceBaselineFileIndexGetResultSchema = z.strictObject({
+  repos: z
+    .array(
+      z.strictObject({
+        repoId: id,
+        repoName: pathName,
+        absolutePath: hostPath,
+        rootKind: z.enum(['git-repo', 'workspace-root']),
+        files: z
+          .array(
+            z.strictObject({
+              relativePath: hostPath,
+              filename: pathName,
+              absolutePath: hostPath,
+              isIgnored: z.boolean(),
+            }),
+          )
+          .max(CORE_WORKSPACE_BASELINE_FILE_INDEX_PAGE_FILES),
+      }),
+    )
+    .max(256),
+  nextCursor: id.nullable(),
+});
+export type CoreWorkspaceBaselineFileIndexGetResult = z.output<
+  typeof CoreWorkspaceBaselineFileIndexGetResultSchema
+>;
+export const CORE_WORKSPACE_SETTINGS_QUERY_DEFINITIONS =
+  defineCanopyQueryRegistry('core', {
+    'core.workspace.settings.get': defineCanopyQuery({
+      ...referenceRepo,
+      idempotency: 'inherent',
+      requiredGrants: [CORE_WORKSPACE_LOCAL_REPOSITORY_GRANTS.read],
+      params: z.strictObject({ workspaceId: id, worktreeId: id.optional() }),
+      result: CoreWorkspaceSettingsGetResultSchema,
+    }),
+    // CAN-9912 G3: may fetch a shadow, so the handler also needs Git write.
+    'core.workspace.baselineFileIndex.get': defineCanopyQuery({
+      ...referenceRepo,
+      idempotency: 'inherent',
+      requiredGrants: [CORE_WORKSPACE_LOCAL_REPOSITORY_GRANTS.read],
+      params: z.strictObject({
+        workspaceId: id,
+        repoId: id.optional(),
+        force: z.boolean().optional(),
+        cursor: id.optional(),
+      }),
+      result: CoreWorkspaceBaselineFileIndexGetResultSchema,
+    }),
+  });
+export const CORE_WORKSPACE_REFERENCE_REPO_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('core', {
+    'core.workspace.referenceRepo.refresh': defineCanopyInstruction({
+      ...referenceRepo,
+      idempotency: 'inherent',
+      requiredGrants: [CORE_WORKSPACE_LOCAL_REPOSITORY_GRANTS.read],
+      params: z.strictObject({ workspaceId: id, force: z.boolean() }),
+      result: z.strictObject({}),
+    }),
+    'core.workspace.referenceRepo.tracked.sync': defineCanopyInstruction({
+      ...referenceRepo,
+      idempotency: 'inherent',
+      requiredGrants: [CORE_WORKSPACE_LOCAL_REPOSITORY_GRANTS.read],
+      params: z.strictObject({
+        workspaceIds,
+        preserveWorkspaceIds: workspaceIds,
+      }),
+      result: z.strictObject({}),
+    }),
+  });
+export const CORE_WORKSPACE_REFERENCE_REPO_STREAM_DEFINITIONS =
+  defineCanopyStreamRegistry('core', {
+    'core.workspace.referenceRepo.status.events': defineCanopyStream({
+      ...referenceRepo,
+      idempotency: 'inherent',
+      requiredGrants: [CORE_WORKSPACE_LOCAL_REPOSITORY_GRANTS.read],
+      // Each item is a whole status; a reopened stream replays nothing.
+      params: z.strictObject({
+        cursor: CanopyStreamCursorSchema.nullable().optional(),
+      }),
+      openResult: z.strictObject({
+        subscriptionId: id,
+        acceptedCursor: CanopyStreamCursorSchema.nullable(),
+      }),
+      item: CoreWorkspaceReferenceRepoStatusEventsItemSchema,
+      end: CanopyStreamEndSchema.extend({
+        error: referenceRepo.error.nullable(),
+      }),
+    }),
+  });

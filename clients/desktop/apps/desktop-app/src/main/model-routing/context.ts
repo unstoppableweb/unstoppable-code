@@ -13,7 +13,7 @@ import {
   readCodexSpeedRecord,
 } from '@canopy/execution-engine/lib/codex-speed';
 import { extname } from 'node:path';
-import { assertAutoRoutingCodexSpeed } from '../codex/speed-policy';
+import { assertAutoRoutingCodexSpeed } from '@canopy/core-runtime/node/agent/providers/codex';
 
 const IMAGE_EXTENSIONS = new Set([
   '.png',

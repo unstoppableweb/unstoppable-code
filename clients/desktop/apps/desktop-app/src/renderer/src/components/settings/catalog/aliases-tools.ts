@@ -1,9 +1,8 @@
 import type { SettingsSectionAliases } from './types';
 
 /**
- * Sections whose rows now live on the connections, git, terminal, files,
- * browser tabs: a request for one opens that tab, scrolled to the row that
- * replaced it.
+ * Sections whose rows now live on the git, terminal, files, browser tabs: a
+ * request for one opens that tab, scrolled to the row that replaced it.
  */
 export const TOOLS_SECTION_ALIASES: SettingsSectionAliases = {
   // Environments: the list under Presets on the Terminal tab.

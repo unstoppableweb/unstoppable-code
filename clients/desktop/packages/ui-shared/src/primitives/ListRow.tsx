@@ -273,6 +273,7 @@ function ListRowContent({
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="truncate">{children}</span>
           <span
+            data-list-row-description=""
             className={`truncate ${sizeClassNames.description} fg-secondary ${DISABLED_INK_CLASS_NAME}`}
           >
             {description}
@@ -590,6 +591,7 @@ export const ListRowStatic = forwardRef<HTMLDivElement, ListRowStaticProps>(
         rootRef={ref}
       >
         <div
+          data-disabled={disabled ? '' : undefined}
           className={joinClassNames(
             'min-w-0 flex-1',
             ROW_CLASS_NAME,
@@ -722,7 +724,7 @@ function compositeListRowClassName(
 ): string {
   switch (props.presentation) {
     case 'workflow-card':
-      return 'focus-ring cursor-pointer';
+      return 'focus-ring';
     case 'sidebar-activity':
       return 'focus-ring rounded-row outline-none';
     case 'inline-actions':
@@ -741,7 +743,7 @@ function compositeListRowClassName(
         archived: 'fg-tertiary hover:bg-subtle',
         active: 'fg-secondary hover:bg-subtle',
       }[state];
-      return `focus-ring group group/sidebar-item flex w-full min-w-0 cursor-pointer items-center ${heightClass} gap-1.5 rounded-row px-1.5 text-left text-s transition-colors ${stateClass}${menuMarked && state !== 'selected' ? ' bg-subtle' : ''} ${archiving ? 'pointer-events-none opacity-50' : ''}`;
+      return `focus-ring group group/sidebar-item flex w-full min-w-0 items-center ${heightClass} gap-1.5 rounded-row px-1.5 text-left text-s transition-colors ${stateClass}${menuMarked && state !== 'selected' ? ' bg-subtle' : ''} ${archiving ? 'pointer-events-none opacity-50' : ''}`;
     }
     case 'work-entry': {
       const {

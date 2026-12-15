@@ -1,7 +1,7 @@
 import type { DynamicToolCallResponse } from '@canopy/execution-engine/node/codex-runtime/generated/v2/DynamicToolCallResponse';
 import type { DynamicToolSpec } from '@canopy/execution-engine/node/codex-runtime/generated/v2/DynamicToolSpec';
 import type { CodexHostToolPolicy } from '@canopy/execution-engine/node/codex-runtime/thread-handle';
-import { defineCodexFunctionToolSpec } from '../codex/dynamic-tool-spec';
+import { defineCodexFunctionToolSpec } from '@canopy/core-runtime/node/agent/providers/codex';
 import type {
   PipelineAgentActionToolDefinition,
   PipelineAgentActionToolKey,

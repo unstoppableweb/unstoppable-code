@@ -28,7 +28,8 @@ const SEALED = 'daemon closure sealed';
  * Trash requests, the platform's helper launches, check the run's closure
  * context and are refused once sealed. Assertions already held end with their own release. Tree
  * termination is never offered: nothing in the daemon uses it, and its
- * taskkill has no edge.
+ * taskkill has no edge. A proven termination of one process (CAN-9905) is
+ * gated like the reads: refused as unverifiable once sealed, nothing ended.
  */
 export function createClosureGate(
   raw: PlatformServices,
@@ -65,6 +66,18 @@ export function createClosureGate(
       if (sealed) return { kind: 'unavailable', reason: SEALED };
       return supervision.readProcessTable(request);
     },
+    ...(supervision.terminateIdentifiedProcess && {
+      terminateIdentifiedProcess: async (request) => {
+        checkContext();
+        if (sealed) return { state: 'unverifiable', reason: SEALED };
+        return (
+          supervision.terminateIdentifiedProcess?.(request) ?? {
+            state: 'unverifiable',
+            reason: 'Proven termination is unavailable.',
+          }
+        );
+      },
+    }),
     ...(supervision.listProcessGroup && {
       listProcessGroup: async (request) => {
         checkContext();

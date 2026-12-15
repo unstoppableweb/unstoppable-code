@@ -115,6 +115,44 @@ export function isPreferencesEnablementChainUnbroken(
   );
 }
 
+/**
+ * The enablement snapshot a save's updater sees inside the serialized commit
+ * (`PreferencesUpdateContext`): the stored generation and chain, never a read
+ * taken before the commit. `generation` null is a document whose generation
+ * is unreadable, which no chain check accepts.
+ */
+export function enablementSnapshotOfCommit(
+  context: {
+    readonly persisted: boolean;
+    readonly generation: number | null;
+  } & PreferencesEnablementChain,
+  disabledPipelineIds: readonly string[],
+): PreferencesEnablementSnapshot {
+  if (!context.persisted)
+    return {
+      status: 'absent',
+      generation: 0,
+      lastEnablementAwareGeneration: null,
+      enablementChainSinceGeneration: null,
+      disabledPipelineIds,
+    };
+  if (context.generation === null)
+    return {
+      status: 'unreadable',
+      generation: 0,
+      lastEnablementAwareGeneration: null,
+      enablementChainSinceGeneration: null,
+      disabledPipelineIds: [],
+    };
+  return {
+    status: 'ok',
+    generation: context.generation,
+    lastEnablementAwareGeneration: context.lastEnablementAwareGeneration,
+    enablementChainSinceGeneration: context.enablementChainSinceGeneration,
+    disabledPipelineIds,
+  };
+}
+
 /** Only `ENOENT` is absent: any other failure may hide a newer generation. */
 export async function readPreferencesGeneration(
   document: PreferencesDocument,

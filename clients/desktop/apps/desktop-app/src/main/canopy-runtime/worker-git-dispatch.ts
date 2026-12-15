@@ -3,11 +3,11 @@ import {
   withWorkingDirectoryReadCheck,
 } from '@canopy/desktop-shared/node/lib/working-directory';
 import { isWorktreeReadAvailable } from '../lib/worktree-read-availability';
+import { rethrowGitReadOutage } from '../lib/git-error-classification';
 import { isWorkspaceTargetRemovalPending } from '../lib/workspace-target-exclusion';
 import {
   CODE_REVIEW_CHAT_PROJECT_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
-  SHARED_CONTAINER_VIEWER_PROJECT_ID,
   type ChangedFileInfo,
   type CreateBranchRequest,
   type CreateBranchResponse,
@@ -33,10 +33,16 @@ import {
   type WorkerGitBranchListParams,
   type WorkerGitBranchListResult,
   type WorkerGitCheckoutScope,
+  type WorkerGitExecutableGetResult,
   type WorkerGitRemoteGetResult,
   type WorkerGitWorktreeHealthGetResult,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import {
+  ensureGitExecutablePublished,
+  isGitExecutablePlatformNative,
+} from '../lib/git-executable';
 import {
   GitCheckoutCreationError,
   type GitChangeSetSample,
@@ -52,12 +58,10 @@ import {
   getMergeBaseForBranch,
   getRemoteDefaultBranch,
   getRemoteUrl,
-  listBranches,
   readBranchPublication,
   renameBranch,
   resolveDiffStatsBase,
 } from '../lib/git';
-import { resolveFreshDefaultBranch } from '../lib/git-default-branch';
 import {
   legacyCommittedFiles,
   legacyUncommittedFiles,
@@ -74,7 +78,6 @@ import { assertMemberCheckoutIdentity } from '../lib/member-checkout-identity';
 import { findRecordedRepository } from '../lib/workspace-recorded-repo';
 import { remoteUrlOfRemoteOrigin } from '../lib/github-remote-origin';
 import {
-  checkUnrecordedWorktreeHealth,
   completeWorktreeHealthCheck,
   retryWorktreeHealthCheck,
 } from '../lib/worktree-health';
@@ -190,14 +193,6 @@ export async function listWorktreeBranches(
   return withWorkingDirectoryReadCheck(
     () => !isWorkspaceTargetRemovalPending(target.projectId, target.worktreeId),
     async () => {
-      if (target.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
-        // Compatibility debt (CAN-4107 D9): run directories are not workspace
-        // records, so the viewer keeps the direct listing.
-        return listBranches(resolveWorktreeRepoPath({ ...target, repoId }), {
-          resolveDefaultBranch: resolveFreshDefaultBranch,
-          exactWorktreeBaseBranch,
-        });
-      }
       try {
         const result = await queryBranchList(
           dispatcher,
@@ -275,22 +270,66 @@ export async function listHomeBranchTargets(
   }
 }
 
+/** The in-process projection's status, told apart from a daemon answer. */
+interface InProcessGitExecutableStatus {
+  readonly inProcess: GitExecutableStatus;
+}
+
+/**
+ * A revision 2 daemon answer in the legacy status shape. The daemon runs on
+ * this host, and only a native platform is routed, so the platform is main's.
+ */
+export function legacyGitExecutableStatus(
+  result: WorkerGitExecutableGetResult,
+): GitExecutableStatus {
+  return {
+    platform: hostPlatformOperatingSystem(),
+    required: result.required,
+    ready: result.ready,
+    path: result.path ?? null,
+    version: result.version,
+    source: result.source,
+    wingetAvailable: result.wingetAvailable,
+    checkedAt: result.checkedAt,
+    ...(!result.ready && result.message ? { error: result.message } : {}),
+  };
+}
+
 /**
  * `git-executable:status` (`recheck` false) and `git-executable:redetect`
- * (`recheck` true): the legacy status of the shared detection, byte for byte.
+ * (`recheck` true). With a daemon route, a local window's call reports the
+ * daemon's selection with its path and message (CAN-9905), and main's own
+ * detection runs in the background only if main has published no Git yet.
+ * Unselected reads use shared detection. A selected outage stays typed.
  */
 export async function getGitExecutableStatus(
   dispatcher: WorkerGitDispatcher,
   caller: CanopyCallerDescriptor,
   request: { recheck: boolean },
+  routing?: GitReadRouteRequest,
 ): Promise<GitExecutableStatus> {
+  const options = { caller: gitReadCaller(caller) };
+  const direct = async (): Promise<InProcessGitExecutableStatus> => ({
+    inProcess: (
+      await queryGitExecutableForLegacyIpc(
+        dispatcher,
+        { recheck: request.recheck },
+        options,
+      )
+    ).legacyResult,
+  });
   try {
-    const { legacyResult } = await queryGitExecutableForLegacyIpc(
-      dispatcher,
+    if (!routing || !isGitExecutablePlatformNative())
+      return (await direct()).inProcess;
+    const result = await routing.route.executable(
       { recheck: request.recheck },
-      { caller: gitReadCaller(caller) },
+      options,
+      routing,
+      direct,
     );
-    return legacyResult;
+    if ('inProcess' in result) return result.inProcess;
+    void ensureGitExecutablePublished({ force: request.recheck });
+    return legacyGitExecutableStatus(result);
   } catch (error) {
     throw hostError(error);
   }
@@ -302,8 +341,8 @@ export async function getGitExecutableStatus(
  * failure at that path answer `null`, as the direct read did.
  * A caller that needs only the endpoint (`github:resolve-pull-request`,
  * CAN-4729) passes the daemon Git route: a recorded path the route selects
- * answers the daemon's network endpoint, and a failed read there answers
- * `null`. The daemon withholds a local remote's URL, so main reads it here.
+ * answers the daemon's network endpoint. An outage rejects before the caller
+ * binds the PR to an origin. Local remote URLs stay with main.
  */
 export async function readRepositoryRemoteUrl(
   dispatcher: WorkerGitDispatcher,
@@ -316,7 +355,7 @@ export async function readRepositoryRemoteUrl(
       caller,
       repoPath,
       endpointRoute,
-    ).catch(() => undefined);
+    ).catch(rethrowGitReadOutage);
     if (routed === undefined) return { remoteUrl: null };
     if (
       routed !== null &&
@@ -389,20 +428,16 @@ export async function readRoutedRepositoryRemote(
 /**
  * Which path a `worktree:health-check` scope takes. A code-review or
  * plan-explore scope is checked as the real worktree it borrows (CAN-5460).
- * Compatibility debt: a borrowed shared-container run directory has no
- * worktree records (CAN-4107 D9), and validated ids may be longer than a
- * canonical scope carries (CAN-5136), so these keep the direct check.
+ * Compatibility debt: validated ids may be longer than a canonical scope
+ * carries (CAN-5136), so these keep the direct check.
  */
 function worktreeHealthRoute(
   projectId: string,
   worktreeId: string,
 ):
-  | { kind: 'run-directory' }
   | { kind: 'direct'; target: WorktreeTargetIds }
   | { kind: 'dispatch'; scope: { workspaceId: string; worktreeId: string } } {
   const target = resolveRegisteredChatWorktree(projectId, worktreeId);
-  if (target.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID)
-    return { kind: 'run-directory' };
   const scope = {
     workspaceId: target.projectId,
     worktreeId: target.worktreeId,
@@ -428,8 +463,6 @@ export async function checkWorktreeHealth(
   assertWritableScope(request.projectId);
   validateId(request.worktreeId, 'worktreeId');
   const route = worktreeHealthRoute(request.projectId, request.worktreeId);
-  if (route.kind === 'run-directory')
-    return checkUnrecordedWorktreeHealth(request.projectId, request.worktreeId);
   if (route.kind === 'direct')
     return retryWorktreeHealthCheck(
       route.target.projectId,

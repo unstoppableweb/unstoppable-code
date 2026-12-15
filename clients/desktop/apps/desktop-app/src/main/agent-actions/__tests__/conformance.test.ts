@@ -1,16 +1,16 @@
+import type * as InMemoryApprovalDaemonModule from '../../__tests__/helpers/in-memory-approval-daemon';
 import {
   registerApprovalSecretConsumer,
+  resetPendingApprovalsForTests,
   resolveApprovalSecretInput,
   resolveApproval,
   resolveApprovalFromMain,
   pendingApprovalRequests,
 } from '../../approvals/pending-approvals';
-import {
-  getDesktopApprovalBroker,
-  resetDesktopApprovalBrokerForTests,
-} from '../../approvals/approval-broker';
-import { windowApprovalPort } from '../../approvals/prompt-bridge';
-import { windowAgentInterfacePort } from '../../agents/agent-interface-port';
+import { requestApprovalDecision } from '../../approvals/prompt-bridge';
+import { getApprovalAuthorityRevision } from '../../approvals/rule-revisions';
+import { sharedApprovalDaemon } from '../../__tests__/helpers/in-memory-approval-daemon';
+import { windowAgentInterfacePort } from '../../agent-host-adapters/window-agent-interface-port';
 import {
   resetDesktopChatWaitsForTest,
   setDesktopChatWaitPresence,
@@ -58,6 +58,24 @@ const mockWatcherState: {
 };
 
 let mockChatPort: unknown = null;
+
+// The production core-daemon approval module behind main's route, in-process:
+// only the transport is replaced (CAN-9909).
+jest.mock(
+  '../../canopy-runtime/daemon-approval-pending-route',
+  (): unknown =>
+    jest
+      .requireActual<
+        typeof InMemoryApprovalDaemonModule
+      >('../../__tests__/helpers/in-memory-approval-daemon')
+      .sharedApprovalDaemon().route,
+);
+
+/** Ends every open approval, as a daemon restart would. */
+function resetApprovals(): void {
+  resetPendingApprovalsForTests();
+  sharedApprovalDaemon().disconnect();
+}
 
 jest.mock('../../lib/workspace-registry', () => ({
   ...jest.requireActual<object>('../../lib/workspace-registry'),
@@ -333,6 +351,7 @@ import { SharedArtifactHostedError } from '../../shared-artifacts/hosted-client'
 import {
   SHARED_ARTIFACT_ERROR_CODES,
   SharedRunCommentStateSchema,
+  type SharedArtifact,
   type SharedRunCommentState,
 } from '@canopy/protocol/canopy-core';
 import { getChatStateService } from '../../services/chat-state-service';
@@ -1160,6 +1179,7 @@ describe('desktop agent action host', () => {
 // The port's own checks are the artifact republish binding goldens'.
 describe('shared artifact republish on chat surfaces', () => {
   const ARTIFACT = '6f1c2a3e-4b5d-4e6f-8a7b-9c0d1e2f3a4b';
+  const ORGANIZATION = '7a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d';
   const automation: ScheduledActivity = {
     version: 1,
     id: 'automation-1',
@@ -1190,8 +1210,9 @@ describe('shared artifact republish on chat surfaces', () => {
   };
 
   function chatSurface(
-    executionScope: 'worktree' | 'directory',
+    executionScope: 'worktree' | 'directory' | 'orchestrator',
     automationRun?: { readonly automationId: string },
+    drivenRemotely = false,
   ): {
     execute: (
       key: 'search_actions' | 'dispatch_action',
@@ -1201,39 +1222,71 @@ describe('shared artifact republish on chat surfaces', () => {
     calls: string[];
   } {
     const calls: string[] = [];
-    const runtime: CanopyInjectedToolRuntime = {
-      requestUserAnswers: () => Promise.resolve([]),
-      loadScriptOutput: () => Promise.resolve({ found: false, lines: [] }),
-      worktreeActionRuntime: {
-        projectId: 'project-1',
-        worktreeId: 'worktree-1',
-        chatId: 'chat-1',
-        cwd: '/conformance/worktree',
-        getWindow: () => null,
-        interfacePort: windowAgentInterfacePort(() => null),
-        executionScope,
-        ...(automationRun ? { automationRun } : {}),
-      },
-    };
+    // An Orchestrator, Bot or Slack turn has no worktree runtime: main sets
+    // the source scope from its own chat or a task it named.
+    const runtime: CanopyInjectedToolRuntime =
+      executionScope === 'orchestrator'
+        ? {
+            requestUserAnswers: () => Promise.resolve([]),
+            loadScriptOutput: () =>
+              Promise.resolve({ found: false, lines: [] }),
+            sharedArtifactSourceScope: {
+              projectId: 'project-1',
+              worktreeId: 'worktree-1',
+              chatId: 'advisor-chat',
+              cwd: '/conformance/worktree',
+            },
+          }
+        : {
+            requestUserAnswers: () => Promise.resolve([]),
+            loadScriptOutput: () =>
+              Promise.resolve({ found: false, lines: [] }),
+            worktreeActionRuntime: {
+              projectId: 'project-1',
+              worktreeId: 'worktree-1',
+              chatId: 'chat-1',
+              cwd: '/conformance/worktree',
+              getWindow: () => null,
+              interfacePort: windowAgentInterfacePort(() => null),
+              executionScope,
+              ...(automationRun ? { automationRun } : {}),
+            },
+          };
+    const published = (scope: string, isPublic: boolean): SharedArtifact =>
+      ({
+        id: ARTIFACT,
+        title: 'Weekly report',
+        shareScope: scope,
+        owner: {
+          type: 'organization',
+          organizationId: ORGANIZATION,
+          name: 'Acme',
+        },
+        public: { enabled: isPublic },
+        publicSharingAllowed: true,
+        takedown: null,
+        latestRevision: { revisionNumber: 1 },
+      }) as unknown as SharedArtifact;
     const sharedArtifacts = createDesktopSharedArtifactsPort({
       findActivity: (id) => {
         calls.push(`find:${id}`);
         return Promise.resolve(id === automation.id ? automation : undefined);
       },
-      workflowRefused: () => false,
       pipelineRun: () => Promise.resolve(undefined),
       signedInAccount: () => Promise.resolve('account-1'),
-      drivenRemotely: () => false,
-      resolveSource: (source) => {
-        calls.push(`resolve:${source.type}`);
+      drivenRemotely: () => drivenRemotely,
+      resolveSource: (source, scope) => {
+        calls.push(`resolve:${source.type}:${scope.chatId}`);
         return Promise.resolve({
           ok: true,
           source: {
             type: 'workspaceFile',
             projectId: 'project-1',
             worktreeId: 'worktree-1',
+            fileRootLocalId: 'repo-1',
             relativePath: 'reports/weekly.html',
           },
+          title: 'weekly.html',
         });
       },
       // Production publication is off (P8), as a run there answers.
@@ -1250,6 +1303,32 @@ describe('shared artifact republish on chat surfaces', () => {
       }),
       markRefused: () => Promise.resolve(),
       recordPublished: () => Promise.resolve(),
+      publishDeps: () => ({
+        publisher: {
+          findBySource: (): Promise<null> => Promise.resolve(null),
+          create: (input): Promise<SharedArtifact> => {
+            calls.push(
+              `create:${input.title}:${input.audience.scope}:${String(input.public)}`,
+            );
+            return Promise.resolve(
+              published(input.audience.scope, input.public === true),
+            );
+          },
+          revise: (): Promise<never> =>
+            Promise.reject(new Error('no existing artifact')),
+        },
+        updateAudience: (): Promise<never> =>
+          Promise.reject(new Error('not called')),
+        setPublic: (): Promise<never> =>
+          Promise.reject(new Error('not called')),
+        origin: (): Promise<string> =>
+          Promise.resolve('https://canopy.example'),
+      }),
+      audiences: () =>
+        Promise.resolve({
+          options: [{ scope: 'organization', id: ORGANIZATION, name: 'Acme' }],
+          truncated: false,
+        }),
     });
     const surface = createDesktopAgentActionSurface(runtime, {
       ports: { ...desktopAgentActionPorts(), sharedArtifacts },
@@ -1313,11 +1392,80 @@ describe('shared artifact republish on chat surfaces', () => {
       });
       expect(chat.calls).toEqual([
         'find:automation-1',
-        'resolve:file',
+        'resolve:file:chat-1',
         'publish:automation-1:grant-1',
       ]);
     },
   );
+
+  // Headless publish (2026-12-11): any chat publishes with the audience the
+  // person chose, with no dialog, and gets the link back. A chat driven from
+  // another computer and a windowless Orchestrator or Slack turn publish too.
+  it.each([
+    ['worktree', false, 'chat-1'],
+    ['directory', true, 'chat-1'],
+    ['orchestrator', false, 'advisor-chat'],
+  ] as const)(
+    'a %s chat (driven remotely: %s) publishes for the chosen audience and answers the link',
+    async (executionScope, remote, chatId) => {
+      const chat = chatSurface(executionScope, undefined, remote);
+      expect(chat.capabilities()).toEqual(
+        expect.arrayContaining([
+          'shared_artifact.publish',
+          'shared_artifact.list_audiences',
+        ]),
+      );
+      await expect(
+        chat.execute('dispatch_action', {
+          action: { type: 'shared_artifact.list_audiences' },
+        }),
+      ).resolves.toMatchObject({
+        ok: true,
+        result: {
+          audiences: [{ scope: 'organization', id: ORGANIZATION }],
+        },
+      });
+      await expect(
+        chat.execute('dispatch_action', {
+          action: {
+            type: 'shared_artifact.publish',
+            source: { type: 'file', path: 'reports/weekly.html' },
+            audience: { scope: 'organization', organizationId: ORGANIZATION },
+            public: true,
+          },
+        }),
+      ).resolves.toMatchObject({
+        ok: true,
+        result: {
+          status: 'created',
+          artifactId: ARTIFACT,
+          url: `https://canopy.example/share/artifacts/${ARTIFACT}`,
+          access: { audience: 'public' },
+        },
+      });
+      expect(chat.calls).toEqual([
+        `resolve:file:${chatId}`,
+        'create:weekly.html:organization:true',
+      ]);
+    },
+  );
+
+  it('asks for an audience before creating a new artifact, publishing nothing', async () => {
+    const chat = chatSurface('worktree');
+    await expect(
+      chat.execute('dispatch_action', {
+        action: {
+          type: 'shared_artifact.publish',
+          source: { type: 'visual', visualId: 'vis_1' },
+        },
+      }),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'validation_failed' },
+      result: { status: 'refused', reason: 'audienceRequired' },
+    });
+    expect(chat.calls).toEqual(['resolve:visual:chat-1']);
+  });
 });
 
 // These boundary contracts are part of the desktop settings action host: a replayable
@@ -1474,12 +1622,12 @@ describe('shared run comments desktop boundaries', () => {
     return first;
   }
 
-  function answer(
+  async function answer(
     event: ApprovalRequestEvent,
     behavior: 'allow' | 'deny',
     stopTurn?: true,
-  ): void {
-    expect(
+  ): Promise<void> {
+    await expect(
       resolveApproval(
         event.requestId,
         { behavior, scope: 'once', ...(stopTurn ? { stopTurn } : {}) },
@@ -1487,7 +1635,7 @@ describe('shared run comments desktop boundaries', () => {
         chat,
         event.policyRevision,
       ),
-    ).toBe(true);
+    ).resolves.toBe(true);
   }
 
   beforeAll(async () => {
@@ -1517,7 +1665,7 @@ describe('shared run comments desktop boundaries', () => {
   let pause: jest.SpyInstance;
   beforeEach(() => {
     sender.send.mockClear();
-    resetDesktopApprovalBrokerForTests();
+    resetApprovals();
     pause = jest
       .spyOn(getChatStateService(), 'commitTurnPause')
       .mockResolvedValue(undefined);
@@ -1568,7 +1716,7 @@ describe('shared run comments desktop boundaries', () => {
       toolName: 'shared_run.comment.create',
     });
     expect(dispatcher.instruction).not.toHaveBeenCalled();
-    answer(asked, 'allow');
+    await answer(asked, 'allow');
     const outcome = await written;
     expect(outcome.ok).toBe(true);
     expect(outcome.result?.comments?.commentThreads).toHaveLength(1);
@@ -1591,7 +1739,7 @@ describe('shared run comments desktop boundaries', () => {
   it('sends nothing when the person declines, and stops no turn', async () => {
     const { dispatcher, dispatch } = setup();
     const written = dispatch(create);
-    answer(await card(), 'deny');
+    await answer(await card(), 'deny');
     const declined = await written;
     expect(declined).toMatchObject({
       ok: false,
@@ -1606,7 +1754,7 @@ describe('shared run comments desktop boundaries', () => {
   it('stops the calling turn, and only it, on Deny and stop, and sends nothing', async () => {
     const { dispatcher, dispatch } = setup();
     const written = dispatch(create);
-    answer(await card(), 'deny', true);
+    await answer(await card(), 'deny', true);
     await expect(written).resolves.toMatchObject({
       ok: false,
       error: { code: 'authorization_conflict' },
@@ -1624,10 +1772,10 @@ describe('shared run comments desktop boundaries', () => {
 
     // With no known calling turn there is nothing to name: refused, no Stop.
     sender.send.mockClear();
-    resetDesktopApprovalBrokerForTests();
+    resetApprovals();
     const unknown = setup({ turnKnown: false });
     const refused = unknown.dispatch(create);
-    answer(await card(), 'deny', true);
+    await answer(await card(), 'deny', true);
     await expect(refused).resolves.toMatchObject({
       ok: false,
       error: { code: 'authorization_conflict' },
@@ -1640,7 +1788,7 @@ describe('shared run comments desktop boundaries', () => {
       terminalTurn: 'turn-message-1',
     });
     const written = dispatch(create);
-    answer(await card(), 'deny', true);
+    await answer(await card(), 'deny', true);
     await expect(written).resolves.toMatchObject({
       ok: false,
       error: { code: 'authorization_conflict' },
@@ -1655,10 +1803,10 @@ describe('shared run comments desktop boundaries', () => {
 
     // The terminal running another turn: the native exact-turn Stop as before.
     sender.send.mockClear();
-    resetDesktopApprovalBrokerForTests();
+    resetApprovals();
     const other = setup({ terminalTurn: 'turn-message-2' });
     const refused = other.dispatch(create);
-    answer(await card(), 'deny', true);
+    await answer(await card(), 'deny', true);
     await expect(refused).resolves.toMatchObject({ ok: false });
     expect(other.terminal.interruptTurn).not.toHaveBeenCalled();
     expect(other.dispatcher.instruction).toHaveBeenCalledWith(
@@ -1677,10 +1825,10 @@ describe('shared run comments desktop boundaries', () => {
     expect(asking.dispatcher.instruction).not.toHaveBeenCalled();
 
     sender.send.mockClear();
-    resetDesktopApprovalBrokerForTests();
+    resetApprovals();
     const approved = setup();
     const written = approved.dispatch(create);
-    answer(await card(), 'allow');
+    await answer(await card(), 'allow');
     approved.controller.abort();
     await expect(written).resolves.toMatchObject({
       ok: false,
@@ -1790,7 +1938,7 @@ describe('shared run comments desktop boundaries', () => {
     );
     expect(outcome).toMatchObject({ decision: 'allow' });
     expect(cards()).toHaveLength(1);
-    answer(asked, 'deny');
+    await answer(asked, 'deny');
     await written;
   });
 
@@ -1800,14 +1948,14 @@ describe('shared run comments desktop boundaries', () => {
     const firstCard = await card();
     const second = dispatch(create);
     await new Promise((resolve) => setTimeout(resolve, 50));
-    answer(firstCard, 'allow');
+    await answer(firstCard, 'allow');
     await expect(first).resolves.toMatchObject({ ok: true });
     // The chat's session asks one card at a time: the second attempt's is next.
     for (let i = 0; i < 200 && cards().length < 2; i += 1)
       await new Promise((resolve) => setTimeout(resolve, 5));
     const [, secondCard] = cards();
     if (!secondCard) throw new Error('the second attempt was not asked');
-    answer(secondCard, 'allow');
+    await answer(secondCard, 'allow');
     expect(await within(second)).toMatchObject({ ok: true });
     expect(dispatcher.instruction).toHaveBeenCalledTimes(2);
   });
@@ -1946,7 +2094,7 @@ describe('shared run comments desktop boundaries', () => {
       kind: 'tool',
       toolName: 'shared_run.comment.create',
     });
-    answer(asked, 'deny');
+    await answer(asked, 'deny');
     await written;
   });
 
@@ -2084,7 +2232,7 @@ describe('AI gateway desktop action boundaries', () => {
       chatId: 'chat',
     };
     resetDesktopChatWaitsForTest({ noClientMode: 'wait' });
-    resetDesktopApprovalBrokerForTests();
+    resetApprovals();
     const sender = {
       isCrashed: (): boolean => false,
       isDestroyed: (): boolean => false,
@@ -2093,30 +2241,37 @@ describe('AI gateway desktop action boundaries', () => {
     };
     const window = { isDestroyed: (): boolean => false, webContents: sender };
     const bindingId = '33333333-3333-4333-8333-333333333333';
-    const handle = getDesktopApprovalBroker().open({
-      owner: 'gateway-session',
-      scope: {
-        workspaceId: identity.projectId,
-        worktreeId: identity.worktreeId,
-        chatId: identity.chatId,
-      },
-      presentation: (id) => ({
+    setDesktopChatWaitPresence({
+      getMainWindow: () => window,
+      remoteControllerAttached: () => false,
+    });
+    const consume = jest.fn<void, [string]>();
+    let requestId = '';
+    const decision = requestApprovalDecision({
+      sessionKey: 'gateway-session',
+      event: {
         ...identity,
-        requestId: id,
         provider: 'claude',
         title: 'Connect AI gateway gateway.example?',
         details: { kind: 'tool', toolName: 'settings.ai_gateway.connect' },
         secretInput: { kind: 'secret-input', bindingId, label: 'API key' },
-      }),
-      port: windowApprovalPort(() => window),
-      timeoutMs: null,
+      },
+      getWindow: () => window,
       revalidate: () => Promise.resolve('prompt'),
+      onRegistered: (id) => {
+        requestId = id;
+        expect(registerApprovalSecretConsumer(id, consume)).toBe(true);
+      },
     });
-    const { requestId } = handle;
+    for (
+      let i = 0;
+      i < 200 && pendingApprovalRequests([sender]).length === 0;
+      i += 1
+    )
+      await new Promise((resolve) => setTimeout(resolve, 5));
     const responder = { id: 'webcontents:1', owners: [sender] };
-    const consume = jest.fn<void, [string]>();
-    expect(registerApprovalSecretConsumer(requestId, consume)).toBe(true);
     const [card] = pendingApprovalRequests([sender]);
+    expect(card?.requestId).toBe(requestId);
     const request = {
       ...identity,
       requestId,
@@ -2127,7 +2282,7 @@ describe('AI gateway desktop action boundaries', () => {
     expect(JSON.stringify(pendingApprovalRequests([sender]))).not.toContain(
       request.secret,
     );
-    expect(
+    await expect(
       resolveApproval(
         requestId,
         { behavior: 'allow', scope: 'once' },
@@ -2135,31 +2290,64 @@ describe('AI gateway desktop action boundaries', () => {
         identity,
         request.policyRevision,
       ),
-    ).toBe(false);
-    expect(
-      resolveApprovalFromMain(requestId, 'gateway-session', {
-        behavior: 'allow',
-        scope: 'once',
+    ).resolves.toBe(false);
+    // The request is pending and reachable by host release, which the
+    // daemon refuses for a secret card: it settles only with its secret.
+    await expect(
+      resolveApprovalFromMain(
+        requestId,
+        'gateway-session',
+        { behavior: 'allow', scope: 'once' },
+        getApprovalAuthorityRevision(),
+      ),
+    ).resolves.toBe(false);
+    const daemon = sharedApprovalDaemon();
+    await expect(
+      (
+        daemon.route.hostReleaseApprovalInDaemon as (
+          params: unknown,
+        ) => Promise<{ settled: boolean }>
+      )({
+        requestId,
+        sessionKey: 'gateway-session',
+        decision: { behavior: 'allow', scope: 'once' },
       }),
-    ).toBe(false);
-    expect(
+    ).resolves.toEqual({ settled: false });
+    expect(pendingApprovalRequests([sender])).toHaveLength(1);
+    await expect(
       resolveApprovalSecretInput(request, { id: 'other', owners: [{}] }),
-    ).toBe(false);
-    expect(
+    ).resolves.toBe(false);
+    await expect(
       resolveApprovalSecretInput(
         { ...request, bindingId: requestId },
         responder,
       ),
-    ).toBe(false);
-    expect(resolveApprovalSecretInput(request, responder)).toBe(true);
-    await expect(handle.settled).resolves.toMatchObject({
-      state: 'allowed',
+    ).resolves.toBe(false);
+    await expect(resolveApprovalSecretInput(request, responder)).resolves.toBe(
+      true,
+    );
+    await expect(decision).resolves.toMatchObject({
+      kind: 'decision',
       decision: { behavior: 'allow', scope: 'once' },
     });
     expect(consume).toHaveBeenCalledWith(request.secret);
-    expect(resolveApprovalSecretInput(request, responder)).toBe(false);
+    // The accepted secret crossed to the broker exactly once.
+    expect(
+      daemon.calls.filter(
+        ({ op, params }) =>
+          op === 'core.approval.pending.secretInput' &&
+          typeof params === 'object' &&
+          params !== null &&
+          'requestId' in params &&
+          params.requestId === requestId,
+      ),
+    ).toHaveLength(1);
+    await expect(resolveApprovalSecretInput(request, responder)).resolves.toBe(
+      false,
+    );
     expect(pendingApprovalRequests([sender])).toEqual([]);
-    resetDesktopApprovalBrokerForTests();
+    setDesktopChatWaitPresence(null);
+    resetApprovals();
   });
   it('settings:save-canopy-cloud-api-key retains separate Personal policy without adding it to team enforcement', () => {
     const fields = modelGatewayAccountFields({

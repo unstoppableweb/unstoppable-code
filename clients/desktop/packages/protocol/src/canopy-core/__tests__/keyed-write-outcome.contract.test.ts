@@ -5,6 +5,7 @@ import {
   isRebuildAdmissionRefusal,
   isUnknownKeyedWriteOutcome,
   KEYED_WRITE_OUTCOME_SHAPES,
+  NOT_ADMITTED_MARKS,
   NOT_APPLIED_MARKS,
   type CanopyErrorPayload,
 } from '..';
@@ -65,5 +66,31 @@ describe('keyed write outcomes (CAN-7196)', () => {
         sameKey({ code: 'core.operationLedger.unavailable' }),
       ),
     ).toBe(false);
+  });
+
+  it('reads only the exact not-admitted codes as refusals of an unavailable, never-retried answer (CAN-9199 S27a)', () => {
+    const never = (code?: CanopyErrorPayload['code']): CanopyErrorPayload => ({
+      kind: 'unavailable',
+      message: 'Answered.',
+      retry: { kind: 'never' },
+      ...(code !== undefined && { code }),
+    });
+    expect(NOT_ADMITTED_MARKS.map((mark) => mark.code)).toEqual([
+      'core.chat.scope.storageUnresolved',
+    ]);
+    expect(
+      isUnknownKeyedWriteOutcome(never('core.chat.scope.storageUnresolved')),
+    ).toBe(false);
+    // A lost reply, an unmarked code and another kind with the code stay as
+    // they were.
+    expect(isUnknownKeyedWriteOutcome(never())).toBe(true);
+    expect(isUnknownKeyedWriteOutcome(never('core.chat.hostQuitting'))).toBe(
+      true,
+    );
+    expect(
+      isUnknownKeyedWriteOutcome(
+        sameKey({ code: 'core.chat.scope.storageUnresolved' }),
+      ),
+    ).toBe(true);
   });
 });

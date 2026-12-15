@@ -10,17 +10,14 @@ import {
   type FilesystemLinkIo,
   type FilesystemLinkResolved,
 } from '@canopy/core-runtime/node';
-import {
-  CanopyOperationError,
-  type CanopyHandlerContext,
-} from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { type CanopyHandlerContext } from '@canopy/core-runtime';
 import type {
   CanopyQueryHandlerMap,
   CanopyWorkspaceScope,
   WorkerFilesystemFileReadResult,
   WorkerFilesystemLinkResolveResult,
 } from '@canopy/protocol/canopy-core';
-import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
 import {
   getFileBrowserRoots,
   type FileBrowserRootsResult,
@@ -112,14 +109,6 @@ export function createWorkerFilesystemReadAdapter(
     const { projectId, worktreeId } = requireDesktopScope(scope);
     validateId(projectId, 'projectId');
     validateId(worktreeId, 'worktreeId');
-    // The sealed viewer reads through its no-follow replica reader only.
-    if (projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID)
-      throw new CanopyOperationError({
-        kind: 'capability_unavailable',
-        message:
-          'The shared-container viewer reads files through its own reader.',
-        retry: { kind: 'never' },
-      });
     return (
       options.projection?.roots(projectId, worktreeId) ??
       (await services.getFileBrowserRoots(projectId, worktreeId))

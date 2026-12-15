@@ -269,6 +269,7 @@ export function TurnOutcomeControl({
   if (!outcomes || !hasTurnOutcomes(outcomes)) return null;
 
   const words = formatTurnOutcomeWords(outcomes, recoveredFailed);
+  const hasSteps = (outcomeSteps?.length ?? 0) > 0;
   const jump = (toolUseId?: string): void => {
     setDismissed(true);
     onJumpToOutcome?.(toolUseId);
@@ -323,7 +324,7 @@ export function TurnOutcomeControl({
     </ControlButton>
   ) : (
     <span
-      tabIndex={0}
+      tabIndex={hasSteps ? 0 : undefined}
       className="focus-ring rounded-sm whitespace-nowrap"
       {...triggerProps}
     >
@@ -334,26 +335,34 @@ export function TurnOutcomeControl({
   return (
     <span className={`inline-flex flex-shrink-0 ${STEP_ROW_DETAIL_INK_CLASS}`}>
       <HoverCard
+        // Without loaded steps the card could only say the counts again, so
+        // the words stand alone: a tooltip never repeats a visible label.
+        // Suppressing instead of unwrapping keeps the trigger mounted, so
+        // focus stays on it when paged steps arrive.
+        suppressed={!hasSteps}
         content={
           <TurnOutcomeTooltip
             outcomes={outcomes}
+            recoveredFailed={recoveredFailed}
             steps={outcomeSteps}
             onSelectStep={onJumpToOutcome ? jump : undefined}
           />
         }
         deferUntilInteraction
-        // Without a jump the entries are plain rows, and without loaded steps
-        // there are only count sentences: a description to read, not a
-        // surface to move into.
-        interactive={
-          onJumpToOutcome !== undefined && (outcomeSteps?.length ?? 0) > 0
-        }
+        // Without a jump the entries are plain rows: a description to read,
+        // not a surface to move into. A suppressed card can't open, so the
+        // trigger mustn't announce a collapsed disclosure either.
+        interactive={hasSteps && onJumpToOutcome !== undefined}
         containEvents
         open={dismissed ? false : undefined}
         onOpenChange={(open): void => {
           shownRef.current = open;
         }}
         triggerOpenKeys={OUTCOME_TOOLTIP_OPEN_KEYS}
+        // The Tooltip's fill and corners; the rows carry the 10px by 6px
+        // inset of its title and description pair, so a hovered row's fill
+        // sits 4px inside the edge.
+        surfacePadding="frame"
         surfaceClassName="w-max min-w-45 max-w-80"
         triggerWrapperClassName="z-10 flex-shrink-0"
         dataTestId="turn-outcome-tooltip-surface"
@@ -527,6 +536,8 @@ export function CollapsedTurnSummary({
             recoveredFailed={recoveredFailed}
             outcomeSteps={outcomeSteps}
             onJumpToOutcome={onJumpToOutcome}
+            // Right after the header's chevron: no "·" before the words.
+            leadingSeparator={false}
           />
         ) : undefined
       }

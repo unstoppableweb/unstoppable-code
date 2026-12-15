@@ -1,6 +1,7 @@
 import { memo, type JSX, type ReactNode } from 'react';
 import {
   ChatToolStepGroup,
+  liveThinkingActivity,
   liveToolCallActivity,
   stepKindIcon,
   useToolApprovalWait,
@@ -18,6 +19,7 @@ import {
   stepsBeforeLiveWindow,
   type CleanStepSegment,
 } from './tool-step-groups';
+import { codexAgentState } from './agent-block-state';
 
 type CleanStepsSegment = Extract<CleanStepSegment, { kind: 'steps' }>;
 
@@ -37,8 +39,7 @@ function liveActivity(
   approvalWait: ToolApprovalWait,
 ): ChatToolStepLive {
   const thinking = {
-    label: workingLabel ?? 'Thinking',
-    icon: null,
+    ...liveThinkingActivity(workingLabel),
     showWhenUngrouped: true,
   };
   const messages = segment?.messages ?? [];
@@ -53,6 +54,7 @@ function liveActivity(
       if (block.type === 'tool_use' && block.result === undefined) {
         if (isAskUserQuestionToolName(block.toolName)) {
           return {
+            id: block.toolUseId,
             label: 'Waiting for your answer',
             icon: <QuestionMarkIcon />,
           };
@@ -64,12 +66,23 @@ function liveActivity(
         block.result === undefined
       ) {
         return {
+          id: block.toolUseId,
           label:
             block.type === 'agent'
               ? block.description
                 ? replayBlocked(block.description)
                 : 'Running a helper agent'
               : block.workflowName,
+          icon: <AgentIcon />,
+        };
+      }
+      // A Codex helper runs until its status says otherwise; it has no
+      // result of its own.
+      if (block.type === 'codex_agent' && codexAgentState(block).running) {
+        const words = block.description || block.displayName;
+        return {
+          id: block.callId,
+          label: words ? replayBlocked(words) : 'Running a helper agent',
           icon: <AgentIcon />,
         };
       }
@@ -87,14 +100,13 @@ function liveActivity(
  * Clean chat look: one closed line for every step between two replies.
  * Done, it counts what the run did ("Ran 4 commands, read 2 files · 1
  * failed"); as the running turn's tail (`live`) it shimmers what the turn is
- * doing now in the same place. Without a segment it is the running turn's
- * "Thinking" line, which the next run takes over in place.
+ * doing now in the same place, and still opens to the run's steps. Without a
+ * segment it is the running turn's "Thinking" line, which the next run takes
+ * over in place.
  */
 export const CleanToolStepGroup = memo(function CleanToolStepGroup({
   segment,
-  activityOf,
   alwaysFolded = false,
-  settledOnly = false,
   live,
   workingLabel,
   forceExpanded = false,
@@ -111,21 +123,11 @@ export const CleanToolStepGroup = memo(function CleanToolStepGroup({
 }: {
   segment?: CleanStepsSegment;
   /**
-   * Compact: the turn's one status line stands apart from its runs, and
-   * reads what the turn does now from this run without drawing it.
-   */
-  activityOf?: CleanStepsSegment;
-  /**
    * Compact: the run is one closed line from its first step to its last, so
-   * its rows never swap for a line as steps arrive.
+   * its rows never swap for a line as steps arrive. While it is the running
+   * turn's tail (`live`) that line says what the turn does now.
    */
   alwaysFolded?: boolean;
-  /**
-   * Compact, on the running turn's last run: the line counts only the steps
-   * already done and stays away until one is, since the status line says
-   * what runs now.
-   */
-  settledOnly?: boolean;
   /** The run is the running turn's tail. */
   live: boolean;
   /** Replaces "Thinking" while the turn waits on something else. */
@@ -170,10 +172,8 @@ export const CleanToolStepGroup = memo(function CleanToolStepGroup({
         scope,
         outcomeEvidence,
         deniedToolUseIds,
-        settledOnly,
       )
     : undefined;
-  if (settledOnly && done?.label === '' && !forceExpanded) return <></>;
   const countedSteps = segment
     ? (hidden ?? segment.messages).reduce(
         (count, message) =>
@@ -200,20 +200,17 @@ export const CleanToolStepGroup = memo(function CleanToolStepGroup({
       trailingActivity={trailingActivity}
       bareChildren={bareChildren}
       collapsedStepCount={
-        // Compact keeps a run one closed line, except a run that only
-        // thought: its thoughts stay their own rows, one click from the text.
-        segment && (!alwaysFolded || countedSteps === 0)
+        // Compact keeps a run one closed line, except a finished run that
+        // only thought: its thoughts stay their own rows, one click from the
+        // text. The running turn's tail is a line even then, so a thought
+        // never swaps a row for a line when the first call follows it.
+        segment && (!alwaysFolded || (countedSteps === 0 && !live))
           ? countedSteps
           : undefined
       }
       {...(live && hidden === undefined
         ? {
-            live: liveActivity(
-              segment ?? activityOf,
-              workingLabel,
-              scope,
-              approvalWait,
-            ),
+            live: liveActivity(segment, workingLabel, scope, approvalWait),
           }
         : {})}
     >

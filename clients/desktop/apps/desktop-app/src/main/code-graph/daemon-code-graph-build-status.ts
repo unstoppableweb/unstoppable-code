@@ -43,6 +43,8 @@ export interface DaemonCodeGraphBuildStatusSource {
   observe(session: DaemonCodeGraphBuildStatusSession): void;
   /** Follows an observed session again once it is live, as after its lease reconnects. */
   reattach(): void;
+  /** Whether the attached daemon last reported this worktree building. */
+  isBuilding(key: string): boolean;
   close(): void;
 }
 
@@ -220,6 +222,7 @@ export function createDaemonCodeGraphBuildStatusSource(
       ensure();
     },
     reattach: (): void => ensure(),
+    isBuilding: (key): boolean => building.has(key),
     close(): void {
       closed = true;
       stopFollowingLeases();
@@ -241,6 +244,11 @@ export function installDaemonCodeGraphBuildStatusHost(
 ): DaemonCodeGraphBuildStatusSource {
   source ??= createDaemonCodeGraphBuildStatusSource(host);
   return source;
+}
+
+/** Whether the daemon is building this worktree, as its status stream last said (CAN-9905). */
+export function isDaemonCodeGraphBuilding(key: string): boolean {
+  return source?.isBuilding(key) === true;
 }
 
 /** Closes Electron main's source at shutdown; nothing to close before a host is installed. */

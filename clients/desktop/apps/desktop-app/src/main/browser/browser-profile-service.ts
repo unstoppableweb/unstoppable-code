@@ -28,7 +28,8 @@ import {
   type BrowserTaskOwner,
 } from '@canopy/desktop-shared/node/browser-profiles/owners';
 import type { BrowserSessionSnapshot } from '@canopy/execution-engine/types/browser';
-import { getDataDir, getWorkspaceWorktreeDir } from '../lib/paths';
+import { getDataDir } from '../lib/paths';
+import { resolveWorkspaceWorktreeDir } from '../lib/workspace-persistence';
 import { readWorktreeStagedGitQuarantine } from './staged-git-quarantine';
 
 export interface BrowserProfileOpenContext {
@@ -212,9 +213,11 @@ export class BrowserProfileService implements BrowserProfileAuthority {
           // the next archive of this owner adopts the crashed retirement. Other
           // tasks must not inherit this owner's uncertainty.
           if (staged?.teardown) continue;
+          // Recovery can run before anything read this project's manifest, which
+          // names the checkout root; when it still can't, both roots are checked.
           try {
             await lstat(
-              getWorkspaceWorktreeDir(
+              await resolveWorkspaceWorktreeDir(
                 currentIds.projectId,
                 currentIds.worktreeId,
               ),

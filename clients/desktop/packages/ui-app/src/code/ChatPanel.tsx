@@ -1035,6 +1035,9 @@ export function ChatPanel({
                         ? { senderLabel: message.heldRemoteSenderLabel }
                         : {})}
                       {...(queuedHeldOn ? { heldOn: queuedHeldOn } : {})}
+                      {...(message.steerRefusal
+                        ? { steerRefusal: message.steerRefusal }
+                        : {})}
                       layout="inline"
                     />
                   ) : undefined

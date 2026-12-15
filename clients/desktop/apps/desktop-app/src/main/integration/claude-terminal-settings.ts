@@ -45,8 +45,8 @@ import {
 } from './claude-terminal-hooks';
 import { buildRtkHookWrapperScript } from './rtk-hook-wrapper';
 import { resolveSessionWorkOwner } from '../agents/work-owner';
-import { claudeManagedSettingsGuard } from '../agents/claude-managed-settings';
-import { resolveClaudeModAdmissionContext } from '../agents/claude-mod-admission-launch';
+import { claudeManagedSettingsGuard } from '@canopy/desktop-shared/node/claude/claude-managed-settings';
+import { resolveClaudeModAdmissionContext } from '@canopy/desktop-shared/node/claude/claude-mod-admission-launch';
 import { desktopTerminalEnvironmentFor } from '../terminal/worker-terminal';
 import {
   mergeClaudeModAdmissionSettings,

@@ -1,5 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { MCP_SHARE_BLOCKED_MESSAGE } from '@canopy/protocol/collections';
+import {
+  COLLECTION_SHARE_SCOPES,
+  MCP_SHARE_BLOCKED_MESSAGE,
+  type CollectionConfig,
+  type CollectionMcpRef,
+  type CollectionShareScope,
+} from '@canopy/protocol/collections';
 import {
   PIPELINE_PACKAGE_MAX_INVOCATION_DISMISSALS,
   isDismissibleInvocationToken,
@@ -8,6 +14,7 @@ import {
   CATALOG_COLLECTION_ERROR_CODES,
   CATALOG_COLLECTION_OPERATION_CODES,
   CatalogCollectionDeleteResultSchema,
+  CatalogCollectionEntrySchema,
   CatalogCollectionImportResultSchema,
   CatalogCollectionUpsertResultSchema,
   collectionEntryId,
@@ -193,6 +200,113 @@ export interface CollectionEntryDraft {
   name: string;
   description: string;
   members: CatalogCollectionMembers;
+}
+
+/** A stored config as main's store and the daemon's read it (CAN-9911 S-E2). */
+export type RevisedCollection = CollectionConfig & { revision: string };
+
+const isShareScope = (value: string): value is CollectionShareScope =>
+  COLLECTION_SHARE_SCOPES.some((scope) => scope === value);
+
+export function storedEntry(
+  collection: RevisedCollection,
+): StoredCollectionEntry {
+  const { sharedSource, remote } = collection;
+  return {
+    kind: 'collection',
+    entryId: collectionEntryId(collection.id),
+    revision: collection.revision,
+    name: collection.name,
+    description: collection.description,
+    members: {
+      skills: collection.skills.map(({ sourceId, skillName }) => ({
+        sourceId,
+        skillName,
+      })),
+      plugins: collection.plugins.map(({ marketplaceId, pluginName }) => ({
+        marketplaceId,
+        pluginName,
+      })),
+      mcpServers: collection.mcpServers.map(({ serverId, configId }) => ({
+        serverId,
+        configId,
+      })),
+    },
+    ...(collection.createdAt === undefined
+      ? {}
+      : { createdAt: collection.createdAt }),
+    updatedAt: collection.updatedAt,
+    sharedSource: sharedSource
+      ? {
+          remoteId: sharedSource.remoteId,
+          contentHash: sharedSource.contentHash ?? null,
+          fromPublicShare: sharedSource.fromPublicShare ?? false,
+          fetchedAt: sharedSource.fetchedAt,
+        }
+      : null,
+    share:
+      remote && isShareScope(remote.shareScope)
+        ? {
+            remoteId: remote.remoteId,
+            contentHash: remote.contentHash,
+            shareScope: remote.shareScope,
+            sharedAt: remote.sharedAt,
+            ...(remote.accountId === undefined
+              ? {}
+              : { accountId: remote.accountId }),
+          }
+        : null,
+  };
+}
+
+/** The stored entry, or null when the contract can't carry it. */
+export function projected(
+  collection: RevisedCollection,
+): StoredCollectionEntry | null {
+  try {
+    const entry = storedEntry(collection);
+    return CatalogCollectionEntrySchema.safeParse({
+      ...entry,
+      unresolvedMembers: [],
+    }).success
+      ? entry
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The contract's MCP member has no `owner` (an organization's connection), so
+ * a replace maps each member onto a stored ref with the same ids, in stored
+ * order, and keeps that ref whole. Null when an edit changes how many members
+ * share ids with an organization's ref: which ref it means, or whose a new
+ * one is, can't be known.
+ */
+export function withStoredOwners(
+  members: CollectionEntryDraft['members']['mcpServers'],
+  stored: readonly CollectionMcpRef[],
+): CollectionMcpRef[] | null {
+  const idsOf = (ref: { serverId: string; configId: string }): string =>
+    `${ref.serverId}\u0000${ref.configId}`;
+  const storedByIds = new Map<string, CollectionMcpRef[]>();
+  for (const ref of stored)
+    storedByIds.set(idsOf(ref), [...(storedByIds.get(idsOf(ref)) ?? []), ref]);
+  const counts = new Map<string, number>();
+  for (const member of members)
+    counts.set(idsOf(member), (counts.get(idsOf(member)) ?? 0) + 1);
+  for (const [ids, refs] of storedByIds) {
+    const count = counts.get(ids) ?? 0;
+    if (count === 0 || count === refs.length) continue;
+    if (refs.some((ref) => ref.owner !== undefined)) return null;
+  }
+  return members.map(
+    (member) =>
+      storedByIds.get(idsOf(member))?.shift() ?? {
+        serverId: member.serverId,
+        configId: member.configId,
+      },
+  );
 }
 
 /** The local collection store behind `core.catalog.entry.*` (CAN-4170 PR 3b). */

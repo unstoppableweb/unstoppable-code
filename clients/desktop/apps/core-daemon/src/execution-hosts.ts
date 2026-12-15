@@ -1,12 +1,22 @@
 import { isSea } from 'node:sea';
 import { dirname, join, resolve } from 'node:path';
-import type { PlatformExecutionProcessServices } from '@canopy/core-runtime';
+import type {
+  PlatformExecutionProcessServices,
+  PlatformOperatingSystem,
+} from '@canopy/core-runtime';
 import {
   createOwnedProcessHostPort,
+  ReportedExecutionHost,
   type OwnedExecutionHostPort,
+  type ExecutionHostProcess,
   type ExecutionHostShellCommand,
   type ExecutionHostShellEntries,
 } from '@canopy/core-platform/execution-host';
+import type { InProcessExecutionHostLauncher } from '@canopy/core-platform/execution-host/in-process-channel';
+import {
+  launchInProcessDaemonAgentHost,
+  type DaemonAgentHostTestComposition,
+} from './agent-host-in-process';
 import {
   DAEMON_BUNDLED_PIPELINES_DIRECTORY,
   DAEMON_EXECUTION_HOST_ENTRIES,
@@ -107,4 +117,230 @@ export function daemonBundledPipelinesDir(): string {
         'dist/core-daemon',
         ...DAEMON_BUNDLED_PIPELINES_DIRECTORY,
       );
+}
+
+const POSIX_AGENT_KEYS = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'TZ',
+  'TMPDIR',
+]);
+const WINDOWS_AGENT_KEYS = new Set(
+  [
+    'PATH',
+    'PATHEXT',
+    'SystemRoot',
+    'SystemDrive',
+    'windir',
+    'ComSpec',
+    'TEMP',
+    'TMP',
+    'USERPROFILE',
+    'HOMEDRIVE',
+    'HOMEPATH',
+    'APPDATA',
+    'LOCALAPPDATA',
+    'USERNAME',
+    'NUMBER_OF_PROCESSORS',
+    'PROCESSOR_ARCHITECTURE',
+  ].map((name) => name.toUpperCase()),
+);
+
+const agentEnvironment = Symbol('agent environment');
+type AgentHostEnvironment = Readonly<Record<string, string>> & {
+  readonly [agentEnvironment]: PlatformOperatingSystem;
+};
+// A copied symbol (or a type assertion) is not proof of filter provenance.
+const filtered = new WeakSet<AgentHostEnvironment>();
+
+export function agentHostEnvironment(
+  inherited: Readonly<Record<string, string | undefined>>,
+  os: PlatformOperatingSystem,
+):
+  | { ok: true; env: AgentHostEnvironment }
+  | { ok: false; reason: 'ambiguous_environment' } {
+  const values: Record<string, string> = {};
+  const seen = new Set<string>();
+  for (const [name, value] of Object.entries(inherited)) {
+    if (os === 'win32') {
+      const key = name.toUpperCase();
+      if (!WINDOWS_AGENT_KEYS.has(key)) continue;
+      if (seen.has(key)) return { ok: false, reason: 'ambiguous_environment' };
+      seen.add(key);
+    } else if (!POSIX_AGENT_KEYS.has(name)) continue;
+    if (value !== undefined) values[name] = value;
+  }
+  const env = Object.freeze({ ...values, [agentEnvironment]: os });
+  filtered.add(env);
+  return { ok: true, env };
+}
+
+/** One agent host launch: its filtered env and its diagnostic name. */
+export interface DaemonAgentHostLaunchRequest {
+  readonly serviceName: string;
+  readonly env: AgentHostEnvironment;
+}
+
+export interface DaemonAgentHostPort {
+  launch(request: DaemonAgentHostLaunchRequest): ExecutionHostProcess;
+  shutdown(): Promise<void>;
+}
+
+export class UnfilteredAgentEnvironmentError extends Error {
+  constructor() {
+    super('The agent host requires a filtered environment.');
+  }
+}
+
+/**
+ * Throws unless `env` is one {@link agentHostEnvironment} returned for `os`:
+ * a copy, a forged brand or another platform's env is refused.
+ */
+export function assertAgentHostEnvironment(
+  env: AgentHostEnvironment,
+  os: PlatformOperatingSystem,
+): void {
+  if (!filtered.has(env) || env[agentEnvironment] !== os)
+    throw new UnfilteredAgentEnvironmentError();
+}
+
+export type { DaemonAgentHostTestComposition } from './agent-host-in-process';
+
+declare const __CANOPY_COMPILED_RUNTIME__: boolean | undefined;
+
+let testComposition: DaemonAgentHostTestComposition | undefined;
+/** Every in-process agent host not yet exited, across ports. */
+const liveHosts = new Set<InProcessAgentHost>();
+
+/**
+ * Installs a test composition for the agent hosts launched after it, until
+ * `restore`. `live` counts the in-process agent hosts that have not exited.
+ */
+export function installDaemonAgentHostTestComposition(
+  composition: DaemonAgentHostTestComposition,
+): { live(): number; restore(): void } {
+  if (
+    typeof __CANOPY_COMPILED_RUNTIME__ !== 'undefined' &&
+    __CANOPY_COMPILED_RUNTIME__
+  )
+    throw new Error('A compiled daemon takes no agent host test composition.');
+  testComposition = composition;
+  return {
+    live: () => liveHosts.size,
+    restore: () => {
+      if (testComposition === composition) testComposition = undefined;
+    },
+  };
+}
+
+/**
+ * An agent host served inside the daemon, as an execution host process: it
+ * starts on a later turn (`spawn`), and messages posted before then wait for
+ * it. `kill` before `spawn` stops nothing, as for a process host; the caller
+ * kills again from `spawn`, and a host killed there never receives what was
+ * queued. Once started, `kill` disconnects its channel: the host stops its
+ * runs, its Codex runtime and its CLIs, then `exit` follows.
+ */
+class InProcessAgentHost extends ReportedExecutionHost {
+  private launcher: InProcessExecutionHostLauncher | null = null;
+  private readonly queued: unknown[] = [];
+  private killed = false;
+  private launched = false;
+  readonly gone: Promise<void>;
+
+  constructor(
+    start: (host: InProcessAgentHost) => InProcessExecutionHostLauncher,
+  ) {
+    super();
+    liveHosts.add(this);
+    let gone = (): void => undefined;
+    this.gone = new Promise((resolve) => {
+      gone = resolve;
+    });
+    this.once('exit', () => {
+      liveHosts.delete(this);
+      gone();
+    });
+    setImmediate(() => {
+      this.launched = true;
+      this.reportSpawn();
+      if (this.killed) {
+        this.reportExit(1);
+        return;
+      }
+      const launcher = start(this);
+      launcher.onMessage((message) => this.reportMessage(message));
+      launcher.onExit((code) => this.reportExit(code));
+      this.launcher = launcher;
+      for (const message of this.queued.splice(0))
+        launcher.postMessage(message);
+    });
+  }
+
+  get pid(): number | undefined {
+    return undefined;
+  }
+
+  postMessage(message: unknown): void {
+    if (this.exited || this.killed)
+      throw new Error('The agent host can no longer receive messages.');
+    if (this.launcher) this.launcher.postMessage(message);
+    else this.queued.push(structuredClone(message));
+  }
+
+  kill(): boolean {
+    if (this.exited || !this.launched) return false;
+    if (this.killed) return true;
+    this.killed = true;
+    this.queued.length = 0;
+    // Still being set up on this turn: it reports its exit itself.
+    this.launcher?.disconnect();
+    return true;
+  }
+}
+
+/**
+ * The daemon's agent host port (CAN-9909 8a-H): each host is served inside
+ * the daemon, never as a separate process, on an in-process channel. The
+ * launch must carry an env {@link agentHostEnvironment} filtered for this
+ * platform; the host builds every provider child's env from it. `cwd` is the
+ * daemon's data root, which the host's Codex runtime keeps its capability
+ * store under. `services` and `shell` are not used: nothing is launched.
+ * `shutdown` stops every host still running and waits for its exit.
+ */
+export function createDaemonAgentHostPort(
+  options: Omit<DaemonExecutionHostPortOptions, 'environment'> & {
+    readonly os: PlatformOperatingSystem;
+  },
+): DaemonAgentHostPort {
+  const hosts = new Set<InProcessAgentHost>();
+  return {
+    launch({ env }) {
+      assertAgentHostEnvironment(env, options.os);
+      const environment: Record<string, string> = { ...env };
+      const composition = testComposition;
+      const host = new InProcessAgentHost(() =>
+        launchInProcessDaemonAgentHost({
+          dataRoot: options.cwd,
+          os: options.os,
+          environment,
+          ...(composition && { composition }),
+        }),
+      );
+      hosts.add(host);
+      host.once('exit', () => hosts.delete(host));
+      return host;
+    },
+    async shutdown() {
+      const live = [...hosts];
+      for (const host of live)
+        if (!host.kill()) host.once('spawn', () => host.kill());
+      await Promise.all(live.map((host) => host.gone));
+    },
+  };
 }

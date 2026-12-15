@@ -1,5 +1,5 @@
 import { isSea } from 'node:sea';
-import { win32, type PlatformPath } from 'node:path';
+import { posix, win32, type PlatformPath } from 'node:path';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import { DAEMON_W5_CONFINEMENT_ADDON_FILE } from './w5-worker-file';
@@ -17,7 +17,9 @@ export const daemonHostLocation = (): DaemonLocation => ({
   argv1: process.argv[1],
 });
 
-function isWindowsLocalDrivePath(value: string | undefined): value is string {
+export function isWindowsLocalDrivePath(
+  value: string | undefined,
+): value is string {
   return (
     typeof value === 'string' &&
     /^[A-Za-z]:\\/.test(value) &&
@@ -47,4 +49,20 @@ export function daemonOwnedChildAddon(
     win32.dirname(win32.normalize(anchor)),
     DAEMON_W5_CONFINEMENT_ADDON_FILE,
   );
+}
+
+/**
+ * The fully qualified owned-child addon beside the daemon on every supported
+ * platform (Darwin, Linux, Windows), used for handle-relative folder entry
+ * commits.
+ */
+export function daemonFolderCommitAddon(
+  os: PlatformOperatingSystem | null = hostOperatingSystem(),
+  location = daemonHostLocation(),
+): string | undefined {
+  if (os === 'win32') return daemonOwnedChildAddon(os, location);
+  if (os !== 'darwin' && os !== 'linux') return undefined;
+  const directory = companionDirectory(posix, location);
+  if (directory === '') return undefined;
+  return posix.join(directory, DAEMON_W5_CONFINEMENT_ADDON_FILE);
 }

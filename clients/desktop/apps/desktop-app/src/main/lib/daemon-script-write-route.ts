@@ -1,10 +1,6 @@
 import { createHash } from 'node:crypto';
-import { CanopyClientError } from '@canopy/core-client';
-import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import {
-  CanopyOperationError,
-  type PlatformOperatingSystem,
-} from '@canopy/core-runtime';
+import { canopyUnavailableError } from '@canopy/core-runtime/runtime/errors';
+import { type PlatformOperatingSystem } from '@canopy/core-runtime';
 import { recordScriptWriteRoute } from '@canopy/desktop-shared/node/work-counters';
 import type {
   CanopyCallerDescriptor,
@@ -13,50 +9,32 @@ import type {
 } from '@canopy/protocol/canopy-core';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
-import { isDaemonRoutableCaller } from '../canopy-runtime/daemon-routable-caller';
+import {
+  forDaemonScriptScope,
+  selectsScriptRuns,
+  selectedScriptRoute,
+  scriptRouteError,
+} from './daemon-script-read-route';
 
 /**
  * Electron main's clear of a finished script run on the daemon (CAN-7663).
  * Both hosts change the run logs under the same cross-process lock
  * (CAN-5839), so on a selected host the daemon removes the run, sent with the
- * caller's key. Only a daemon unreachable before the send clears in process;
- * once sent, the daemon's answer, or its loss, is the answer. Each clear is
- * counted where it ran in the `route` work counters.
+ * caller's key. A daemon that is latched or can't be reached before the send
+ * fails the clear closed as `unavailable`, so a retry with the same key
+ * reaches the daemon, and nothing is cleared in process (CAN-9913); once
+ * sent, the daemon's answer, or its loss, is the answer. Each clear is
+ * counted in the `route` work counters.
  */
 
-/** Which hosts clear script runs on the daemon. Windows stays in process. */
+/** Which hosts clear script runs on the daemon. macOS, Linux and Windows. */
 export const DAEMON_SCRIPT_WRITE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
   darwin: true,
   linux: true,
-  win32: false,
+  win32: true,
 };
-
-function hostPlatform(): PlatformOperatingSystem | null {
-  try {
-    return hostPlatformOperatingSystem();
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Reads only local state: a selected host, a worktree scope with no other
- * authority or target, and the daemon not latched unreachable.
- */
-export function selectDaemonScriptWrite(
-  scope: WorkerScriptExecutionClearParams['scope'],
-): boolean {
-  const platform = hostPlatform();
-  return (
-    platform !== null &&
-    DAEMON_SCRIPT_WRITE_PLATFORMS[platform] === true &&
-    scope.authorityId === undefined &&
-    scope.targetId === undefined &&
-    !getElectronDaemonHealth().isLatched()
-  );
-}
 
 /**
  * The key a routed clear is sent with. The daemon scopes keys per peer, and
@@ -67,60 +45,81 @@ export function forwardedClearKey(
   principalId: string,
   idempotencyKey: string,
 ): string {
+  return forwardedScriptKey(
+    'worker.script.execution.clear',
+    principalId,
+    idempotencyKey,
+  );
+}
+
+export function forwardedScriptKey(
+  operation: string,
+  principalId: string,
+  idempotencyKey: string,
+): string {
   return createHash('sha256')
-    .update('worker.script.execution.clear\0')
-    .update(principalId)
-    .update('\0')
-    .update(idempotencyKey)
+    .update(`${operation}\0${principalId}\0${idempotencyKey}`)
     .digest('hex');
 }
 
 /**
- * One run's clear: the daemon's answer for a window of main's own renderer on
- * a selected host, else `inProcess`.
+ * A write may only report a pre-send outage until it has a session.
+ * After that point a lost response must never cause a local replay.
  */
-export async function clearScriptRunInDaemon(
+export async function writeToDaemon<T>(
+  selected: boolean,
+  send: (session: ElectronDaemonClient) => Promise<T>,
+  inProcess: () => Promise<T>,
+  record: (outcome: Parameters<typeof recordScriptWriteRoute>[1]) => void,
+  scope?: WorkerScriptExecutionClearParams['scope'],
+): Promise<T> {
+  const route = await selectedScriptRoute(selected, scope);
+  if (!route) {
+    record('direct');
+    return inProcess();
+  }
+  let session: ElectronDaemonClient | undefined;
+  try {
+    if (!getElectronDaemonHealth().isLatched()) {
+      session = await route.daemonScriptSession();
+      const result = await send(session);
+      record('daemon.served');
+      return result;
+    }
+  } catch (error) {
+    if (session || !route.noteDaemonScriptFallback(error)) {
+      record('daemon.failed');
+      // Definition writes preserve a non-outage session acquisition error.
+      throw session || scope ? scriptRouteError(error) : error;
+    }
+  }
+  record('daemon.unavailable');
+  throw canopyUnavailableError(
+    scope
+      ? undefined
+      : "The background service isn't reachable, so this change wasn't confirmed. Try again.",
+    { kind: 'same_idempotency_key' },
+  );
+}
+
+export function clearScriptRunInDaemon(
   params: WorkerScriptExecutionClearParams,
   caller: CanopyCallerDescriptor,
   idempotencyKey: string,
   inProcess: () => Promise<WorkerScriptExecutionClearResult>,
 ): Promise<WorkerScriptExecutionClearResult> {
-  if (
-    !isDaemonRoutableCaller(caller) ||
-    !selectDaemonScriptWrite(params.scope)
-  ) {
-    recordScriptWriteRoute('clear', 'direct');
-    return inProcess();
-  }
-  const route = await import('./daemon-script-route');
-  if (!route.isDaemonScriptRunLogPlace(params.scope)) {
-    recordScriptWriteRoute('clear', 'direct');
-    return inProcess();
-  }
-  let session: ElectronDaemonClient;
-  try {
-    session = await route.daemonScriptSession();
-  } catch (error) {
-    if (route.noteDaemonScriptFallback(error)) {
-      recordScriptWriteRoute('clear', 'daemon.fallback');
-      return inProcess();
-    }
-    recordScriptWriteRoute('clear', 'daemon.failed');
-    throw error;
-  }
-  let answer: WorkerScriptExecutionClearResult;
-  try {
-    answer = await session.instruction(
-      'worker.script.execution.clear',
-      params,
-      { metadata: { idempotencyKey } },
-    );
-  } catch (error) {
-    recordScriptWriteRoute('clear', 'daemon.failed');
-    throw error instanceof CanopyClientError
-      ? new CanopyOperationError(error.payload, error)
-      : error;
-  }
-  recordScriptWriteRoute('clear', 'daemon.served');
-  return answer;
+  return writeToDaemon(
+    selectsScriptRuns(DAEMON_SCRIPT_WRITE_PLATFORMS, params.scope, caller),
+    (session) =>
+      session.instruction(
+        'worker.script.execution.clear',
+        forDaemonScriptScope(params),
+        {
+          metadata: { idempotencyKey },
+        },
+      ),
+    inProcess,
+    (outcome) => recordScriptWriteRoute('clear', outcome),
+    params.scope,
+  );
 }

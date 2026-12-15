@@ -12,7 +12,17 @@ import {
   useOptionalCanopyClient,
   useOrchestratorSettingsDraft,
 } from '@canopy/app-state';
+import {
+  useDefaultBotIdentity,
+  useSharedBotsSnapshot,
+} from '@canopy/app-state/bots';
+import {
+  OrchestratorAvatarField,
+  OrchestratorAvatarSaveFailure,
+  OrchestratorNameField,
+} from '@canopy/ui-app/bots';
 import { OrchestratorSettingsModal } from '@canopy/ui-app/orchestrator/OrchestratorSettingsModal';
+import { generateDesktopBotAvatar } from '@/lib/bots/desktop-bots-client';
 import { ORCHESTRATOR_SLACK_AGENT } from '@canopy/ui-app/orchestrator/SlackInterestTermsPanel';
 import { InsertOrchestrationGuidance } from '@canopy/ui-app/orchestrator/InsertOrchestrationGuidance';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
@@ -83,6 +93,20 @@ export function AppAdvisorSettingsModal({
     useModelFallbacks(),
     'orchestrator',
   );
+  // CAN-10020 / CAN-10062: with Bots on, the default Bot's avatar and name
+  // are edited here and saved with Save, through the same route as a custom
+  // Bot's.
+  const avatar = useDefaultBotIdentity(
+    botsEnabled && client?.capabilities.bots === true ? client.bots : undefined,
+    useSharedBotsSnapshot(),
+  );
+  const saving = draft.saving || avatar.saving;
+  // Save runs the draft after the avatar answers: the draft as it is then.
+  const latestDraft = useRef(draft);
+  useEffect(() => {
+    latestDraft.current = draft;
+  }, [draft]);
+  const dirty = draft.isDirty || avatar.dirty;
   // BOTS-15: these settings are the default Bot's. No count with Bots off.
   const workflowCount = useBotWorkflowCounts()?.get(APP_ADVISOR_BOT_ID);
   useEffect(() => {
@@ -156,77 +180,92 @@ export function AppAdvisorSettingsModal({
       formLayout="stack"
       {...(workflowCount === undefined ? {} : { workflowCount })}
       defaults={
-        prefs && shownModel ? (
-          <Stack gap="section">
-            {modelReplaced ? (
-              <ModelReplacedNotice
-                {...modelReplacedNoticeFacts(modelReplaced)}
-                scope={defaultBotModel ? 'defaultBot' : 'orchestrator'}
-                onChooseModel={(): void => {
-                  modelSelectRef.current?.focus();
-                  modelSelectRef.current?.click();
-                }}
-                testId="app-advisor-settings-model-replaced"
-              />
-            ) : null}
-            <ModelThinkingPreferenceRow
-              modelSelectRef={modelSelectRef}
-              {...orchestratorStartModelRowCopy(defaultBotModel)}
-              model={shownModel.model}
-              thinkingLevel={shownModel.thinkingLevel}
-              defaultThinkingLevel="high"
-              includeOllama={true}
-              includeCursor
-              onModelChange={(model, thinkingLevel) =>
-                defaultBotModel
-                  ? saveDefaultBotModel(() => ({ model, thinkingLevel }))
-                  : savePreferences({
-                      appAdvisorModel: model,
-                      appAdvisorThinkingLevel: thinkingLevel,
-                    })
-              }
-              onThinkingChange={(thinkingLevel) =>
-                defaultBotModel
-                  ? // Only the level is saved, against the saved model, even
-                    // while a stand-in shows; the seed clamps it to whichever
-                    // model a chat starts on. Once another window changed
-                    // the model, nothing is saved.
-                    saveDefaultBotModel((stored) =>
-                      stored.model ===
-                      (defaultBotRow?.configuredModel ?? shownModel.model)
-                        ? { ...stored, thinkingLevel }
-                        : null,
-                    )
-                  : savePreferences({ appAdvisorThinkingLevel: thinkingLevel })
-              }
-            />
-            <SettingsPluginPicker
-              label={ORCHESTRATOR_PLUGINS_LABEL}
-              selectionCopy={ORCHESTRATOR_PLUGINS_SELECTION_COPY}
-              description={`Loaded when ${ORCHESTRATOR_LABEL} starts a new chat.`}
-              selections={prefs.appAdvisorPluginSelections}
-              onChange={(selections: ChatTabPluginSelections) =>
-                savePreferences({ appAdvisorPluginSelections: selections })
-              }
-            />
-          </Stack>
-        ) : prefsError ? (
-          <ErrorState
-            space="panel"
-            message="Couldn't load preferences."
-            onRetry={(): void => {
-              setPrefsRetrying(true);
-              setPrefsAttempt((attempt) => attempt + 1);
-            }}
-            retrying={prefsRetrying}
-            testId="app-advisor-preferences-load-error"
-            retryTestId="app-advisor-preferences-load-retry"
+        <Stack gap="section">
+          <OrchestratorAvatarField
+            avatar={avatar}
+            generateAvatar={generateDesktopBotAvatar}
+            disabled={saving}
+            testIdPrefix="app-advisor"
           />
-        ) : (
-          <div className="py-8 text-center text-s fg-secondary">
-            Loading preferences...
-          </div>
-        )
+          <OrchestratorNameField
+            identity={avatar}
+            disabled={saving}
+            testIdPrefix="app-advisor"
+          />
+          {prefs && shownModel ? (
+            <Stack gap="section">
+              {modelReplaced ? (
+                <ModelReplacedNotice
+                  {...modelReplacedNoticeFacts(modelReplaced)}
+                  scope={defaultBotModel ? 'defaultBot' : 'orchestrator'}
+                  onChooseModel={(): void => {
+                    modelSelectRef.current?.focus();
+                    modelSelectRef.current?.click();
+                  }}
+                  testId="app-advisor-settings-model-replaced"
+                />
+              ) : null}
+              <ModelThinkingPreferenceRow
+                modelSelectRef={modelSelectRef}
+                {...orchestratorStartModelRowCopy(defaultBotModel)}
+                model={shownModel.model}
+                thinkingLevel={shownModel.thinkingLevel}
+                defaultThinkingLevel="high"
+                includeOllama={true}
+                includeCursor
+                onModelChange={(model, thinkingLevel) =>
+                  defaultBotModel
+                    ? saveDefaultBotModel(() => ({ model, thinkingLevel }))
+                    : savePreferences({
+                        appAdvisorModel: model,
+                        appAdvisorThinkingLevel: thinkingLevel,
+                      })
+                }
+                onThinkingChange={(thinkingLevel) =>
+                  defaultBotModel
+                    ? // Only the level is saved, against the saved model, even
+                      // while a stand-in shows; the seed clamps it to whichever
+                      // model a chat starts on. Once another window changed
+                      // the model, nothing is saved.
+                      saveDefaultBotModel((stored) =>
+                        stored.model ===
+                        (defaultBotRow?.configuredModel ?? shownModel.model)
+                          ? { ...stored, thinkingLevel }
+                          : null,
+                      )
+                    : savePreferences({
+                        appAdvisorThinkingLevel: thinkingLevel,
+                      })
+                }
+              />
+              <SettingsPluginPicker
+                label={ORCHESTRATOR_PLUGINS_LABEL}
+                selectionCopy={ORCHESTRATOR_PLUGINS_SELECTION_COPY}
+                description={`Loaded when ${ORCHESTRATOR_LABEL} starts a new chat.`}
+                selections={prefs.appAdvisorPluginSelections}
+                onChange={(selections: ChatTabPluginSelections) =>
+                  savePreferences({ appAdvisorPluginSelections: selections })
+                }
+              />
+            </Stack>
+          ) : prefsError ? (
+            <ErrorState
+              space="panel"
+              message="Couldn't load preferences."
+              onRetry={(): void => {
+                setPrefsRetrying(true);
+                setPrefsAttempt((attempt) => attempt + 1);
+              }}
+              retrying={prefsRetrying}
+              testId="app-advisor-preferences-load-error"
+              retryTestId="app-advisor-preferences-load-retry"
+            />
+          ) : (
+            <div className="py-8 text-center text-s fg-secondary">
+              Loading preferences...
+            </div>
+          )}
+        </Stack>
       }
       instructionsAction={
         botsEnabled ? (
@@ -260,10 +299,24 @@ export function AppAdvisorSettingsModal({
       onAutoArchiveEnabledChange={draft.setAutoArchiveEnabled}
       autoArchiveDays={draft.autoArchiveDays}
       onAutoArchiveDaysChange={draft.setAutoArchiveDays}
-      showSave={draft.isDirty || draft.saveError !== null}
-      saveDisabled={draft.saving || !draft.isDirty}
-      saving={draft.saving}
-      onSave={() => void draft.save()}
+      showSave={dirty || draft.saveError !== null || avatar.failure !== null}
+      saveDisabled={saving || !dirty || avatar.nameError !== null}
+      saving={saving}
+      onSave={(): void => {
+        // The avatar first, as a custom Bot's identity saves before its
+        // instructions; a refused avatar leaves the rest to save again.
+        void avatar.save().then((saved) => {
+          const current = latestDraft.current;
+          if (saved && current.isDirty) return current.save();
+          return undefined;
+        });
+      }}
+      error={
+        <OrchestratorAvatarSaveFailure
+          avatar={avatar}
+          testIdPrefix="app-advisor"
+        />
+      }
       footerError={
         <DesktopErrorBanner
           errorSource="app-advisor-settings-save-error"

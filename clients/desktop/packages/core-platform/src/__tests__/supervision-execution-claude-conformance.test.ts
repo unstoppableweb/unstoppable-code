@@ -556,7 +556,10 @@ describe('Claude process-host conformance', () => {
     send({ type: 'stdin-end', requestId: 'steady' });
     await exited('steady');
     expect(of('steady', 'exit')).toHaveLength(1);
-  });
+    // Two real children and a crash signal: on a busy CI shard this ran past
+    // Jest's 5 s default. Each wait above allows 10 s, so a hang now fails
+    // with the wait's label ("crash exit" or "steady exit"), not Jest's.
+  }, 30_000);
 
   it('kills every active tree before shutdown completes', async () => {
     const files = [path.join(dir, 'down-a'), path.join(dir, 'down-b')];

@@ -92,13 +92,13 @@ import {
 import {
   assertWorkspaceCanBeRemoved,
   assertWorktreeCanBeRemoved,
-} from '../agents/background-work';
+} from '@canopy/core-runtime/node/agent/session';
 import {
   assertNoLiveDelegationsInWorkspace,
   assertNoLiveDelegationsInWorktree,
   LiveDelegationsError,
-} from '../agents/delegation/activity';
-import { destroyWorktreeSessions } from '../agents/session-manager';
+} from '@canopy/core-runtime/node/agent/session';
+import { destroyWorktreeSessions } from '@canopy/core-runtime/node/agent/session';
 import {
   captureLedgerWorkspaceIncarnations,
   notifyLedgerWorkspaceDeleted,
@@ -113,8 +113,8 @@ import {
   getWorkspaceDir,
 } from './paths';
 import { isPathInside } from './path-safety';
-import { cleanupUnreferencedRepoShadows } from './repo-shadow';
-import { syncCodeGraphBaseRepositories } from './code-graph-base-manager';
+import { reconcileRepoShadowsInDaemon } from './workspace-reference-repo';
+import { syncCodeGraphBaseRepositories } from '../code-graph/base-maintenance-runs';
 import {
   cancelCodeGraphReadsForWorkspace,
   fenceCodeGraphReadsForWorkspace,
@@ -1411,9 +1411,9 @@ async function deleteWorkspaceWithTerminalRetirement(
   scheduleDesktopStructureChanged('structural.workspace-deletion');
   publishWorktreeLifecycleChange('workspace-deleted');
 
-  // Best-effort, non-blocking: reap repo shadows for repos no remaining
-  // workspace references. Re-read sidebar items after deletion so the deleted
-  // workspace's repos no longer count as referenced.
+  // Best-effort, non-blocking: the daemon reaps the shadows of repositories
+  // its own records no longer reference, waiting for any live lease, and
+  // retires the Code Graph bases beside each one (CAN-9905).
   try {
     const remainingSidebarItems = await readAllSidebarItems();
     const { items: remainingItems } = remainingSidebarItems;
@@ -1422,9 +1422,7 @@ async function deleteWorkspaceWithTerminalRetirement(
       new Set(getSidebarItemsPreserveWorkspaceIds(remainingSidebarItems)),
     );
     trackDetachedWork(() =>
-      cleanupUnreferencedRepoShadows(
-        collectReferencedRepoPaths(remainingItems),
-      ).catch(() => undefined),
+      reconcileRepoShadowsInDaemon('workspaceDeleted').catch(() => undefined),
     );
   } catch (error) {
     // The workspace is already deleted; reading the remaining projects and
@@ -1447,21 +1445,4 @@ async function deleteWorkspaceWithTerminalRetirement(
       skillSuggestions,
     },
   };
-}
-
-function collectReferencedRepoPaths(items: SidebarItem[]): string[] {
-  const paths: string[] = [];
-  for (const item of items) {
-    if (item.type === 'single-repo') {
-      paths.push(item.repoPath);
-    } else if (item.type === 'multi-repo') {
-      if (item.sourceRepoPath) {
-        paths.push(item.sourceRepoPath);
-      }
-      for (const repo of item.repos) {
-        paths.push(repo.repoPath);
-      }
-    }
-  }
-  return paths;
 }

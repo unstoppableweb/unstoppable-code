@@ -1,5 +1,6 @@
 import { recordedErrorOf } from '@canopy/ui-shared';
 import { McpNeedsYouSection, type McpNeedsYouHost } from './McpNeedsYouSection';
+import { RecommendedConnectorsSection } from './RecommendedConnectorsSection';
 export type { McpNeedsYouHost } from './McpNeedsYouSection';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { MARKETPLACE_SHARE_BLOCKED_REASONS } from '@canopy/protocol/sharing';
@@ -55,6 +56,7 @@ import {
   PluginsDiscoveryListLoading,
   SearchEmptyState,
   UninstallConfirmDialog,
+  InstalledItemRemovalScope,
   type CustomizeRowMenuItem,
   type CustomizeRowSplitAction,
   type CustomizeRowFailure,
@@ -81,7 +83,11 @@ import {
   createdByViewer,
   formatDateOrEmpty,
   bundledSkillStatusReason,
+  copiesNotRemovedMessage,
+  entryRemovalPlan,
   installedItemTargetKey,
+  type InstalledItemRemovalPlan,
+  type InstalledItemSnapshotState,
   isBundledSkill,
   isPluginServerResult,
   installedStatusFilterEmptyText,
@@ -375,6 +381,15 @@ export interface CustomizeTabSectionsProps {
       /** Exact targets that can be confirmed now; dispatch rechecks authority. */
       readonly canConfirm: (target: InstalledItemUninstallTarget) => boolean;
     };
+    /**
+     * The host's installed-item snapshot, so a row's confirmation lists the
+     * linked copies its uninstall removes, as the detail page does
+     * (`entryRemovalPlan`, CAN-9864). Without it the row lists none and sends
+     * none.
+     */
+    readonly snapshot?: InstalledItemSnapshotState;
+    /** Shows a warning that outlives the closed confirmation, as a toast. */
+    readonly onWarning?: (message: string) => void;
   };
   /**
    * Narrows Installed; ignored on tabs whose rows carry no status, and
@@ -447,8 +462,11 @@ export interface CustomizeTabSectionsProps {
    */
   readonly onClearSearch?: () => void;
 
-  /** One-shot scroll target, honored once data settles. */
-  readonly focusSection?: CustomizeSectionId | null;
+  /**
+   * One-shot scroll target, honored once data settles. `recommended` is
+   * All's "Recommended by" section, revealed once its own read lands.
+   */
+  readonly focusSection?: CustomizeSectionId | 'recommended' | null;
   /** True while the data that decides the focus target is still loading. */
   readonly focusPending?: boolean;
   readonly onFocusSectionSettled?: () => void;
@@ -528,6 +546,12 @@ interface PendingRemoval {
   /** The host's `removalScope` when it opened; another scope never confirms it. */
   readonly scope: string | undefined;
   readonly outcomeScope?: object;
+  /**
+   * Captured with the target: the copies the confirmation lists are the
+   * `companions` its Confirm sends, even if the snapshot changes meanwhile.
+   * Main removes only those still linked to the item (CAN-9832).
+   */
+  readonly plan: InstalledItemRemovalPlan;
 }
 
 /**
@@ -1421,14 +1445,17 @@ function CustomizeTabSectionsBody(
     [workflowActions],
   );
 
-  const focusTargetDomId = focusSection
-    ? (model.sections.find((section) => section.id === focusSection)?.domId ??
-      null)
-    : null;
+  const focusTargetDomId =
+    focusSection && focusSection !== 'recommended'
+      ? (model.sections.find((section) => section.id === focusSection)?.domId ??
+        null)
+      : null;
   useEffect(() => {
     // Behind the settle spinner no section exists, so the request waits.
     if (
       !focusSection ||
+      // The Recommended section spends it once its own read lands.
+      (focusSection === 'recommended' && tab === 'all') ||
       !onFocusSectionSettled ||
       loading ||
       focusPending ||
@@ -1458,6 +1485,7 @@ function CustomizeTabSectionsBody(
     onFocusSectionSettled,
     expansionScope,
     onInstalledExpandedChange,
+    tab,
   ]);
 
   // Preserve the bound callbacks when filtering leaves update membership unchanged.
@@ -1771,6 +1799,7 @@ function CustomizeTabSectionsBody(
             description: item.uninstallDescription,
             scope: removalScope,
             outcomeScope: removalOutcome?.scopeFor(target),
+            plan: entryRemovalPlan(entry, state, entryStatus.snapshot),
           });
         },
       };
@@ -2133,7 +2162,7 @@ function CustomizeTabSectionsBody(
   function renderRemovalDialog(): ReactNode {
     const onUninstall = entryStatus?.onUninstall;
     if (!activeRemoval) return null;
-    const { entry, target, description } = activeRemoval;
+    const { entry, target, description, plan } = activeRemoval;
     const verb = removalVerb(entry, target);
     return (
       <UninstallConfirmDialog
@@ -2142,9 +2171,17 @@ function CustomizeTabSectionsBody(
           : { errorSource: 'customize-row-remove' })}
         title={removalConfirmTitle(entry, target)}
         message={
-          entry.kind === 'collection'
-            ? 'This removes the collection grouping. Skills, plugins and MCP servers you already use are kept.'
-            : (description ?? `This removes ${entry.name}.`)
+          entry.kind === 'collection' ? (
+            'This removes the collection grouping. Skills, plugins and MCP servers you already use are kept.'
+          ) : plan.rows.length > 1 ? (
+            <InstalledItemRemovalScope
+              itemName={entry.name}
+              rows={plan.rows}
+              testId="customize-row-remove-scope"
+            />
+          ) : (
+            (description ?? `This removes ${entry.name}.`)
+          )
         }
         confirmLabel={verb}
         confirmDisabled={
@@ -2170,7 +2207,14 @@ function CustomizeTabSectionsBody(
             setSubmittedRemoval(activeRemoval);
           }
           const reportCleanup = captureMcpDeleteCleanupReporter();
-          const outcome = await onUninstall(target);
+          const outcome = await onUninstall(
+            target,
+            plan.companions.length > 0 ? plan.companions : undefined,
+          );
+          // The item is gone; a linked copy main kept stays installed as its
+          // own item, said in the same fixed copy on every surface.
+          if (outcome.ok && outcome.copiesNotRemoved !== undefined)
+            entryStatus?.onWarning?.(copiesNotRemovedMessage(entry.name));
           if (
             removalOutcome !== undefined &&
             committedRemoval.current?.pending !== activeRemoval
@@ -3171,6 +3215,28 @@ function CustomizeTabSectionsBody(
         host={props.mcpNeedsYou}
         hidden={needsYouHidden}
         onVisibleChange={setNeedsYouVisible}
+      />
+    ) : tab === 'all' ? (
+      // What the sidebar's Customize dot counts, for every member (CAN-9875).
+      <RecommendedConnectorsSection
+        key={contextKey}
+        host={props.mcpNeedsYou}
+        hidden={needsYouHidden}
+        reveal={focusSection === 'recommended'}
+        onRevealSettled={onFocusSectionSettled}
+        McpServerLogoComponent={McpServerLogoComponent}
+        entryFor={(serverKey) => {
+          const value = entries.find(
+            ({ ref }) => ref.type === 'curated-mcp' && ref.key === serverKey,
+          );
+          return (
+            value && {
+              value,
+              open: (): void => onSelectEntry(value),
+              href: hrefForEntry?.(value),
+            }
+          );
+        }}
       />
     ) : null;
   // One stable place in every branch: a search or filter that empties the

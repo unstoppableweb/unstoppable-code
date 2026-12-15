@@ -59,10 +59,7 @@ export function mainAdvisorCollectionSharingHost(options: {
       return convertLocalCollectionToEditable({
         config,
         installedSkills: skills.data,
-        marketplaces: marketplaces.data.marketplaces.map((marketplace) => ({
-          id: marketplace.id,
-          sourceUrl: marketplace.sourceUrl,
-        })),
+        marketplaces: marketplaces.data.marketplaces,
       }).editable;
     },
     payload: async (editable) =>

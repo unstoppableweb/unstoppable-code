@@ -29,7 +29,9 @@ export type SharedBotRoutineField =
   | 'prompt'
   | 'references'
   | 'model'
-  | 'plugins';
+  | 'plugins'
+  | 'workflow'
+  | 'inputs';
 
 /**
  * Where in the Bot a finding is. A routine is named by its 1-based position,
@@ -57,7 +59,11 @@ export interface BotContentFinding {
 export interface SharedBotScreeningResult {
   /** Secrets: the share is refused while any remain. */
   blocked: BotContentFinding[];
-  /** Local paths and email addresses: shown, never blocking. */
+  /**
+   * Local paths and email addresses. Main still shares them; the Share
+   * dialog lists them with the secrets as problems and offers Share only once
+   * none remain (CAN-10029).
+   */
   warnings: BotContentFinding[];
 }
 
@@ -93,7 +99,8 @@ function glyphText(glyph: SharedBotDocument['glyph']): string {
  * expression or a slice of the prompt (a reference's `displayText`); the
  * CAN-9524 screening golden lists them and fails on any other string. A
  * routine id only has a loose id pattern, which an access key also fits, so
- * it is screened.
+ * it is screened. A workflow routine's text is screened whole, and its
+ * input names one per line; its source and hash are fixed in shape.
  */
 function screenedTexts(doc: SharedBotDocument): ScreenedText[] {
   const texts: ScreenedText[] = [
@@ -109,6 +116,11 @@ function screenedTexts(doc: SharedBotDocument): ScreenedText[] {
     };
     routine('id', id);
     routine('name', name);
+    if (action.kind === 'workflow') {
+      routine('workflow', action.pipeline.rawPipeline);
+      routine('inputs', action.inputNames.join('\n'));
+      continue;
+    }
     routine('prompt', action.prompt);
     routine(
       'references',
@@ -174,17 +186,42 @@ function addSecretFindings(
   into.add({ part, line: low, kind: 'secret', rule: whole });
 }
 
+/** The warning kinds one line trips: a local path, an email address. */
+function lineWarningKinds(line: string): BotContentFindingKind[] {
+  return [
+    ...(sharedContainerDefinitionTextContainsMachinePath(line)
+      ? (['local-path'] as const)
+      : []),
+    ...(EMAIL_PATTERN.test(line) ? (['email'] as const) : []),
+  ];
+}
+
+/**
+ * Every kind one line trips on its own, uncapped: the screener's per-line
+ * checks. A secret only a run of lines trips is not seen here; callers check
+ * the whole text with `findSharedTextCredentialRule` too (CAN-10030).
+ */
+export function screenSharedBotLine(
+  line: string,
+): readonly BotContentFindingKind[] {
+  return [
+    ...(findSharedTextCredentialRule(line) === null
+      ? []
+      : (['secret'] as const)),
+    ...lineWarningKinds(line),
+  ];
+}
+
 function addWarningFindings(
   into: FindingList,
   part: SharedBotScreenedPart,
   lines: readonly string[],
 ): void {
   for (const [index, line] of lines.entries()) {
-    if (into.full) return;
-    if (sharedContainerDefinitionTextContainsMachinePath(line))
-      into.add({ part, line: index + 1, kind: 'local-path' });
-    if (EMAIL_PATTERN.test(line))
-      into.add({ part, line: index + 1, kind: 'email' });
+    for (const kind of lineWarningKinds(line)) {
+      if (into.full) return;
+      into.add({ part, line: index + 1, kind });
+    }
   }
 }
 
@@ -229,6 +266,10 @@ function partPhrase(part: SharedBotScreenedPart): string {
       return `the model of ${routine}`;
     case 'plugins':
       return `a plugin of ${routine}`;
+    case 'workflow':
+      return `the workflow of ${routine}`;
+    case 'inputs':
+      return `an input name of ${routine}`;
   }
 }
 

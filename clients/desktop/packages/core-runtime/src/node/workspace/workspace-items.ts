@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
+  CORE_WORKSPACE_ITEM_IMPORT_INLINE_MAX_BYTES,
   CORE_WORKSPACE_ITEM_KINDS,
   CORE_WORKSPACE_ITEM_RESOURCE,
   type CanopyErrorKind,
@@ -105,6 +106,7 @@ export interface CoreWorkspaceItemProvider {
     expectedRevision: number,
     signal: AbortSignal,
   ): Promise<void>;
+  supportsDelete?(scope: CoreWorkspaceItemScope): boolean;
 }
 
 /** The written fields of a text item `upsert`. */
@@ -128,6 +130,11 @@ export type CoreWorkspaceAttachmentImportSource =
       readonly kind: 'item';
       readonly scope: CoreWorkspaceItemAdmittedScope;
       readonly name: string;
+    }
+  | {
+      readonly kind: 'inline';
+      readonly filename: string;
+      readonly bytes: Uint8Array;
     };
 
 /** Attachment host failures the core tells apart; anything else is by errno. */
@@ -141,7 +148,7 @@ export type CoreWorkspaceAttachmentHostFailure =
  */
 export interface CoreWorkspaceAttachmentsHost {
   /** An opaque key for the scope's store (the core decides when one exists). */
-  storeKey(scope: CoreWorkspaceItemAdmittedScope): string;
+  storeKey(scope: CoreWorkspaceItemAdmittedScope): string | null;
   /** The store's top-level files, newest first; a missing store is empty. */
   list(
     scope: CoreWorkspaceItemAdmittedScope,
@@ -151,6 +158,8 @@ export interface CoreWorkspaceAttachmentsHost {
     scope: CoreWorkspaceItemAdmittedScope,
     source: CoreWorkspaceAttachmentImportSource,
   ): Promise<CoreWorkspaceAttachmentEntry>;
+  /** Delete one stored attachment by its exact file name. */
+  delete?(scope: CoreWorkspaceItemAdmittedScope, name: string): Promise<void>;
   classifyFailure(error: unknown): CoreWorkspaceAttachmentHostFailure | null;
   /**
    * Refuses an import the host's policy denies for the scope, before an
@@ -158,6 +167,11 @@ export interface CoreWorkspaceAttachmentsHost {
    * fresh import would serve. Absent, every admitted scope may import.
    */
   authorizeImport?(scope: CoreWorkspaceItemScope): Promise<void>;
+  supportsDelete?(scope: CoreWorkspaceItemScope): boolean;
+  deleteEntry?(
+    scope: CoreWorkspaceItemAdmittedScope,
+    name: string,
+  ): Promise<boolean>;
 }
 
 export interface CoreWorkspaceItemHandlerOptions {
@@ -357,6 +371,26 @@ export function createAttachmentItemProvider(
   return {
     storeKey,
     findEntry,
+    supportsDelete: (scope) =>
+      Boolean(
+        host.delete !== undefined ||
+        (host.deleteEntry !== undefined && host.supportsDelete?.(scope)),
+      ),
+    async delete(ref, scope, expectedRevision, signal) {
+      if (!host.delete && (!host.deleteEntry || !host.supportsDelete?.(scope)))
+        throw kindUnavailable('attachment');
+      if (signal.aborted) throw canopyCancelledError();
+      const entry = await findEntry(ref, scope);
+      if (!entry) throw workspaceItemNotFound();
+      if (expectedRevision !== 0) throw workspaceItemRevisionConflict(0);
+      if (signal.aborted) throw canopyCancelledError();
+      if (host.deleteEntry && host.supportsDelete?.(scope)) {
+        if (!(await host.deleteEntry(scope, entry.name)))
+          throw workspaceItemNotFound();
+      } else {
+        await host.delete?.(scope, entry.name);
+      }
+    },
     async list(scope) {
       if (storeKey(scope) === null) return [];
       return (await host.list(scope)).map((entry) =>
@@ -579,7 +613,16 @@ export function createCoreWorkspaceItemHandlers(
     if (signal.aborted) return null;
     let hostSource: CoreWorkspaceAttachmentImportSource;
     if (source.kind === 'host') hostSource = source;
-    else {
+    else if (source.kind === 'inline') {
+      const bytes = Buffer.from(source.dataBase64, 'base64');
+      if (bytes.byteLength > CORE_WORKSPACE_ITEM_IMPORT_INLINE_MAX_BYTES)
+        return failed('core.workspace.item.writeFailed');
+      hostSource = {
+        kind: 'inline',
+        filename: source.filename,
+        bytes,
+      };
+    } else {
       const ref = decodeWorkspaceItemId(source.itemId);
       if (!ref) return failed('core.workspace.item.invalidItemId');
       if (ref.kind !== 'attachment')
@@ -725,7 +768,8 @@ export function createCoreWorkspaceItemHandlers(
         'The item ID is malformed.',
       );
     const kindProvider = provider(ref.kind);
-    if (!kindProvider?.delete) throw kindUnavailable(ref.kind);
+    if (!kindProvider?.delete || kindProvider.supportsDelete?.(ref) === false)
+      throw kindUnavailable(ref.kind);
     const scope = admitWorkspaceItemScope(scopes, ref, ref.kind, 'write');
     if (kindProvider.storeKey(scope) === null) throw workspaceItemNotFound();
     await kindProvider.delete(ref, scope, expectedRevision, signal);

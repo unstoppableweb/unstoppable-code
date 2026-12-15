@@ -13,15 +13,15 @@ import {
   removeWorkEntryRow,
 } from '../lib/cowork-work-entries';
 import { createExternalCoworkWorkspace } from '../lib/cowork-workspace-crud';
-import { readAllSidebarItems } from '../lib/sidebar-items';
 import { assertFolderIsImportable } from '../lib/workspace-service';
 import { createWorkspace } from '../lib/workspace-creation';
-import { cleanupPersistedWorktreeData } from '../lib/worktree-data-cleanup';
+import { rollbackWorkEntryWithCleanupHolds } from '../lib/worktree-data-cleanup';
 import {
   archiveSingleRepoWorktree,
   createSingleRepoWorktree,
 } from '../lib/worktree-service';
 import { readExternalProjectImportLedger } from './ledger';
+import { readSidebarItemsViaRuntime } from './workspace-reads';
 
 /*
  * The desktop ports of core's external project registration (CAN-4096 D):
@@ -40,7 +40,10 @@ export const externalProjectRegistrationPorts: ExternalProjectRegistrationPorts<
         return false;
       }
     },
-    readItems: async () => (await readAllSidebarItems()).items,
+    // A refused workspace read fails the registration rather than risk
+    // registering a folder that already has a workspace.
+    readItems: async () =>
+      await readSidebarItemsViaRuntime('external-project-registration'),
     rootPath: (item) =>
       item.type === 'single-repo'
         ? item.repoPath
@@ -88,11 +91,9 @@ export const externalProjectChatDestinationPort: ExternalProjectChatDestinationP
       const { withBrowserTaskOwnerRemoval } =
         await import('../browser/browser-profile-lifecycle');
       await withBrowserTaskOwnerRemoval(workspaceId, worktreeId, async () => {
-        try {
-          await cleanupPersistedWorktreeData(workspaceId, worktreeId);
-        } finally {
-          await removeWorkEntryRow(workspaceId, worktreeId);
-        }
+        await rollbackWorkEntryWithCleanupHolds(workspaceId, worktreeId, () =>
+          removeWorkEntryRow(workspaceId, worktreeId),
+        );
       });
     },
     createWorktree: async (workspaceId, existingWorktreeNames) =>

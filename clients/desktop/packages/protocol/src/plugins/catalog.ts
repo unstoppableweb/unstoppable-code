@@ -163,6 +163,17 @@ export interface PluginDetails {
   mcpServers: PluginMcpServerInfo[];
   lspServers: PluginLspServerInfo[];
   hasReadme: boolean;
+  /**
+   * Whether the plugin's folder has a root `.app.json` app config. Absent
+   * when nothing looked: details saved before the scan recorded it, or a
+   * folder that wasn't there.
+   */
+  rootApp?: boolean;
+  /**
+   * The scan met a part it couldn't list, or one some harness skips, so the
+   * lists above may leave something out.
+   */
+  scanGaps?: true;
 }
 
 // ---- Provider Support Types ----
@@ -461,6 +472,13 @@ export type MarketplaceSourceType =
  *   `(claude.state === 'valid' ? ['claude'] : []).concat(codex.state === 'valid' ? ['codex'] : [])`.
  *   An empty array means the marketplace is broken on every provider.
  */
+/**
+ * Why a `codexPinned` marketplace offers no Remove, and the refusal when
+ * one is asked for anyway (CAN-10137).
+ */
+export const CODEX_PINNED_MARKETPLACE_REMOVE_REASON =
+  "This marketplace is pinned for items installed from a share, so it can't be removed.";
+
 export interface MarketplaceInfo {
   /** Server provenance when available; absence is not proof of Personal ownership. */
   owner?: ResourceOwner;
@@ -489,6 +507,11 @@ export interface MarketplaceInfo {
    * removable.
    */
   removable?: boolean;
+  /**
+   * Served only, never persisted: Codex runs with this marketplace pinned
+   * for a share (CAN-10040), so it refuses to remove it (CAN-10137).
+   */
+  codexPinned?: true;
   installLocation: string;
   lastUpdated?: string;
   pluginCount: number;

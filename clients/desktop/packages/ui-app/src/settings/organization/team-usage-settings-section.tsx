@@ -44,14 +44,12 @@ import {
 import {
   canEditOrgEnforcedSettings,
   canEditUsageStatsConfig,
-  canManageExternalShares,
   canViewUsageStats,
 } from '@canopy/protocol/settings/organization-permissions';
 import { useSettingsBrand, useSettingsClient } from '../host';
 import { useSettingsErrorCopy } from '../errors';
 import {
   getOrgBillingSummary,
-  updateAllowExternalContainerSharing,
   updateAllowPublicArtifactSharing,
   updateEnforceMemberDataSharing,
   updateEnforcedSync,
@@ -59,7 +57,6 @@ import {
 } from './team-api';
 import type { SettingsFailure } from '../errors';
 import { Surface } from '@canopy/ui-shared/components';
-import { TeamExternalSharesList } from './team-external-shares-list';
 import {
   DATA_SHARING_TITLE,
   DataSharingScopeRow,
@@ -255,7 +252,6 @@ function EnforcedSettingsCard({
   const errorCopy = useSettingsErrorCopy(USAGE_SETTINGS_ERROR_SCOPE);
   const [savingKey, setSavingKey] = useState<DataSharingScopeKey | null>(null);
   const [savingMaster, setSavingMaster] = useState(false);
-  const [savingExternalSharing, setSavingExternalSharing] = useState(false);
   const [savingPublicArtifacts, setSavingPublicArtifacts] = useState(false);
   const [error, setError] = useState<SettingsFailure | null>(null);
   // Shared artifacts (CAN-8018): offered only where the host can read them,
@@ -310,7 +306,6 @@ function EnforcedSettingsCard({
 
   const orgId = detail.id;
   const enforcing = detail.enforceMemberDataSharing === true;
-  const allowExternalSharing = detail.allowExternalContainerSharing === true;
   const allowPublicArtifacts = detail.allowPublicArtifactSharing === true;
   const showPublicArtifacts =
     artifactsHost !== null &&
@@ -319,14 +314,10 @@ function EnforcedSettingsCard({
   const enforcedSync = detail.enforcedSync ?? NO_ENFORCED_SYNC;
   // ANY in-flight save freezes the whole card. A per-scope PATCH is a full
   // four-scope replacement, so a second toggle started mid-flight would send the
-  // first scope's PRE-toggle value back and silently revert it. The external
-  // sharing save is included too: each save spreads the render-time `detail`
+  // first scope's PRE-toggle value back and silently revert it. The public
+  // artifacts save is included too: each save spreads the render-time `detail`
   // into `onDetailChange`, so two overlapping saves would revert each other.
-  const saving =
-    savingMaster ||
-    savingKey !== null ||
-    savingExternalSharing ||
-    savingPublicArtifacts;
+  const saving = savingMaster || savingKey !== null || savingPublicArtifacts;
 
   /**
    * The configuration the SERVER last confirmed, which is what the next PATCH
@@ -411,27 +402,6 @@ function EnforcedSettingsCard({
       // Held open through the save so the confirm button carries the busy state;
       // the error banner behind it is what reports a failure.
       setPendingConfirm(null);
-    }
-  };
-
-  const saveExternalSharing = async (next: boolean): Promise<void> => {
-    try {
-      setSavingExternalSharing(true);
-      setError(null);
-      const config = await updateAllowExternalContainerSharing(
-        client,
-        orgId,
-        next,
-      );
-      onDetailChange({
-        ...detail,
-        allowExternalContainerSharing:
-          config.allowExternalContainerSharing === true,
-      });
-    } catch (err) {
-      reportError(err, 'update sharing outside the organization');
-    } finally {
-      setSavingExternalSharing(false);
     }
   };
 
@@ -625,24 +595,6 @@ function EnforcedSettingsCard({
             </Surface>
           ) : null}
 
-          <SettingsRowsRow
-            label="Allow sharing outside the organization"
-            description="Members can share worktrees and Cowork work by email with people outside this organization."
-            control={
-              <ToggleSwitch
-                label="Allow sharing outside the organization"
-                checked={allowExternalSharing}
-                // Independent of plan coverage, so only an in-flight save
-                // holds it.
-                disabled={saving}
-                dataTestId="allow-external-container-sharing-checkbox"
-                onChange={(next) => void saveExternalSharing(next)}
-              />
-            }
-          />
-          {canManageExternalShares(detail.viewerRole) ? (
-            <TeamExternalSharesList orgId={orgId} />
-          ) : null}
           {showPublicArtifacts ? (
             <>
               <AllowPublicArtifactsSettingRow

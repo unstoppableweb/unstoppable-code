@@ -1,3 +1,4 @@
+import { automationIdsShownRunning } from '@canopy/desktop-shared/lib/automation-run-phase';
 import type {
   AutomationAction,
   ScheduledActivity,
@@ -8,6 +9,7 @@ import type {
   PipelineInfo,
 } from '@canopy/execution-engine/types/pipeline';
 import type { WorkflowTarget } from '@canopy/pipeline-interop/workflow-target';
+import { usageWaitLabel } from '@canopy/desktop-shared/lib/automation-usage-wait';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import {
@@ -658,6 +660,7 @@ function projectAutomationRow(
   const sharer = installed ? input.sharerForInstalled?.(activity) : undefined;
   const attention = automationAttention(activity, chain, input);
   const next = input.nextRun(activity, new Date(input.now));
+  const waitingLabel = usageWaitLabel(activity);
   const projectId = activityProjectId(activity);
   const projectName = projectId ? input.projectName(projectId) : undefined;
   const runsIn = automationRunsIn(activity, input);
@@ -693,6 +696,7 @@ function projectAutomationRow(
     ...(attention ? { attention } : {}),
     ...(lastRun ? { lastRun } : {}),
     ...(next ? { nextRunAt: next.getTime() } : {}),
+    ...(waitingLabel ? { waitingLabel } : {}),
     changedAt: parseTime(activity.updatedAt),
     enabled: activity.enabled,
     ...(projectId ? { projectId } : {}),
@@ -845,6 +849,10 @@ function projectWorkflowPageRow(
     return next ? [next.getTime()] : [];
   });
   const nextRunAt = nextRuns.length > 0 ? Math.min(...nextRuns) : undefined;
+  // CAN-9815: any schedule that waits for a usage reset, not just the first.
+  const waitingLabel = scheduleRows.find(
+    (entry) => entry.waitingLabel !== undefined,
+  )?.waitingLabel;
   const running = schedules.some((activity) =>
     runningActivityIds.has(activity.id),
   );
@@ -865,11 +873,13 @@ function projectWorkflowPageRow(
     nextRunAt: _nextRunAt,
     lastRun: _lastRun,
     runsIn: _runsIn,
+    waitingLabel: _waitingLabel,
     ...rest
   } = row;
   void _nextRunAt;
   void _lastRun;
   void _runsIn;
+  void _waitingLabel;
   return {
     ...rest,
     ...(runsIn ? { runsIn } : {}),
@@ -889,6 +899,7 @@ function projectWorkflowPageRow(
         ? { lastRun: latest }
         : {}),
     ...(nextRunAt !== undefined ? { nextRunAt } : {}),
+    ...(waitingLabel ? { waitingLabel } : {}),
     actions: row.actions.filter((action) => action !== 'toggle'),
   };
 }
@@ -1017,11 +1028,7 @@ function scheduledUserPipelineIds(
 export function projectLibraryRows(
   input: LibraryProjectionInput,
 ): readonly WorkflowLibraryRow[] {
-  const runningActivityIds = new Set(
-    input.recentRuns
-      .filter((run) => run.status === 'running')
-      .map((run) => run.activityId),
-  );
+  const runningActivityIds = automationIdsShownRunning(input.recentRuns);
   const latest = latestExecutions(input.executions);
   // A share and the user's added copy of it are one row: the added copy.
   const installedRemoteIds =

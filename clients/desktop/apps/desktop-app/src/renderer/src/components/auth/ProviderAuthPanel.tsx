@@ -35,6 +35,7 @@ import {
   Notice,
   ProviderRowLabel,
   ProviderStatusDot,
+  type ProviderStatusDotTone,
   SettingsMarkLabel,
   SettingsSelect,
   type SettingsSelectOption,
@@ -79,10 +80,9 @@ export type AuthProviderId = 'github' | 'codex' | 'claude';
  * onboarding wizard. `row` is one settings row for a `SettingsGroup` on
  * Settings → Accounts: mark, name, and status line on the leading side, the
  * sign-in action on the trailing side, and any provider detail under it.
- * `card` (GitHub only) is rows of the Connections GitHub card: this
- * computer's sign-in row first, then its sign-in method and, in token mode,
- * the token, each a row of its own, then `children` (the card's other rows:
- * the account linked on the web).
+ * `card` (GitHub only) is the rows of GitHub on this computer on the Git
+ * page: the sign-in row, then its sign-in method and, in token mode, the
+ * token, each a row of its own.
  */
 export type ProviderAuthPanelLayout = 'panel' | 'row' | 'card';
 
@@ -100,8 +100,6 @@ interface ProviderAuthPanelProps {
    * panel: their Settings row is `ProviderSignInRow` on Providers.
    */
   layout?: ProviderAuthPanelLayout;
-  /** `card` layout: rows placed after this computer's GitHub sign-in rows. */
-  children?: ReactNode;
 }
 
 export function ProviderAuthPanel({
@@ -109,7 +107,6 @@ export function ProviderAuthPanel({
   onStatusChange,
   compact = false,
   layout = 'panel',
-  children,
 }: ProviderAuthPanelProps): JSX.Element {
   if (provider === 'github') {
     return (
@@ -117,9 +114,7 @@ export function ProviderAuthPanel({
         onStatusChange={onStatusChange}
         compact={compact}
         layout={layout}
-      >
-        {children}
-      </GitHubAuthPanel>
+      />
     );
   }
   if (provider === 'codex') {
@@ -277,7 +272,6 @@ interface GitHubAuthPanelProps {
   onStatusChange?: (authenticated: boolean) => void;
   compact?: boolean;
   layout: ProviderAuthPanelLayout;
-  children?: ReactNode;
 }
 
 const GITHUB_SIGN_IN_METHOD_OPTIONS: readonly SettingsSelectOption<GitHubAuthMode>[] =
@@ -311,7 +305,6 @@ function GitHubAuthPanel({
   onStatusChange,
   compact = false,
   layout,
-  children,
 }: GitHubAuthPanelProps): JSX.Element {
   const [ghRefreshKey, setGhRefreshKey] = useState(0);
   const [loginOpen, setLoginOpen] = useState(false);
@@ -692,13 +685,27 @@ function GitHubAuthPanel({
     const username = ghStatus?.username ? (
       <span className={POSTHOG_REPLAY_BLOCK_CLASS}>{ghStatus.username}</span>
     ) : null;
+    // The dot after the name (forms.md: a connection row shows its state as
+    // a dot after its name): none while the saved token or the CLI is read,
+    // blue while a token saves, red when it can't be saved or read.
     let subtitle: ReactNode;
+    let tone: ProviderStatusDotTone | null;
     if (ghMode === 'pat') {
       subtitle = patAuthenticated
         ? 'Signed in with a personal access token.'
         : 'Paste a personal access token to log in.';
+      tone = !patLoaded
+        ? null
+        : patError
+          ? 'failed'
+          : patSaving
+            ? 'pending'
+            : patAuthenticated
+              ? 'connected'
+              : 'signed-out';
     } else if (ghMode === null || loading) {
       subtitle = 'Checking the GitHub CLI…';
+      tone = null;
     } else if (ghStatus.envOverride) {
       subtitle = username ? (
         <>
@@ -708,18 +715,21 @@ function GitHubAuthPanel({
       ) : (
         `Signed in with ${ghStatus.envOverrideName ?? 'GITHUB_TOKEN'}.`
       );
+      tone = 'connected';
     } else if (ghStatus.authenticated) {
       subtitle = username ? (
         <>Signed in as {username} with the GitHub CLI.</>
       ) : (
         'Signed in with the GitHub CLI.'
       );
+      tone = 'connected';
     } else {
       subtitle = (
         <StatusLabel>
           {ghStatus.error || 'Not signed in to the GitHub CLI.'}
         </StatusLabel>
       );
+      tone = ghStatus.error ? 'failed' : 'signed-out';
     }
     const missing = missingRequiredPermissions(permissions);
     return (
@@ -736,6 +746,14 @@ function GitHubAuthPanel({
                 />
               }
               title="GitHub"
+              status={
+                tone ? (
+                  <ProviderStatusDot
+                    tone={tone}
+                    data-testid="auth-panel-github-status-dot"
+                  />
+                ) : undefined
+              }
               subtitle={subtitle}
             />
           }
@@ -831,9 +849,6 @@ function GitHubAuthPanel({
             )}
           </SettingsRow>
         ) : null}
-        {/* After every row of this computer's sign-in, so its method is
-            not read as the linked account's. */}
-        {children}
       </>
     );
   }

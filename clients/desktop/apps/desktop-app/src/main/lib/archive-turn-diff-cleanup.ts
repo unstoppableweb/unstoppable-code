@@ -33,7 +33,7 @@ import {
   assertNotSplitDestinationWorktreeClaimed,
   hasWorkspaceDeletionLease,
 } from '../services/split-lock-service';
-import { assertWorktreeCanBeRemoved } from '../agents/background-work';
+import { assertWorktreeCanBeRemoved } from '@canopy/core-runtime/node/agent/session';
 import { isWritableScope } from './read-only-scope';
 
 const TURN_DIFF_WARNING =

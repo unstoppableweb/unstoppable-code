@@ -20,13 +20,15 @@ import {
 async function waitForE2eHookChatPersistBarrier(
   tab: PersistedChatTab,
 ): Promise<void> {
+  if (!__CANOPY_E2E__) {
+    return;
+  }
   const titlePrefix = process.env.CANOPY_E2E_HOOK_CHAT_PERSIST_DELAY_TITLE;
   const delayMs = Number.parseInt(
     process.env.CANOPY_E2E_HOOK_CHAT_PERSIST_DELAY_MS ?? '',
     10,
   );
   if (
-    !__CANOPY_E2E__ ||
     !titlePrefix ||
     !tab.title.startsWith(titlePrefix) ||
     !Number.isFinite(delayMs) ||

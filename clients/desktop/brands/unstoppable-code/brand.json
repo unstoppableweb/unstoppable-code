@@ -240,6 +240,7 @@
   },
   "assets": {
     "logoSvg": "./logo.svg",
+    "loadingMaskSvg": "./loading-mask.svg",
     "wordmarkSvg": "./wordmark.svg",
     "appIconPng": "./app-icon.png",
     "webIconPng": "./web-icon.png",
@@ -247,7 +248,8 @@
     "faviconDarkSvg": "./favicon-dark.svg",
     "windowsIconIco": "./icon-full.ico",
     "linuxIconDir": "./icons",
-    "macIconIcns": "./icon.icns"
+    "macIconIcns": "./icon.icns",
+    "macIconComposer": "./app-icon.icon"
   },
   "linux": {
     "maintainerEmail": "support@unstoppabledomains.com"

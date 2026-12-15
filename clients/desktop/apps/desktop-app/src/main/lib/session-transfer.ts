@@ -84,18 +84,15 @@ import {
   type PortablePluginSelections,
 } from '../plugins/workspace-template-authoring';
 import { prepareDesktopWorkspaceTemplateRefs } from '../plugins/workspace-template-import';
-import {
-  loadShareablePluginCatalog,
-  resolveShareablePluginRefs,
-} from '../plugins/shareable-plugin-resolution';
+import { matchSharedImportRefs } from '../plugins/shareable-plugin-resolution';
 import {
   getMcpServerStatusByCatalogId,
   getMcpServerStatusByName,
 } from '../mcp/connection-status';
-import { getActiveChatIds } from '../agents/session-manager';
+import { getActiveChatIds } from '@canopy/core-runtime/node/agent/session';
 import type { CanopyCloudCredentialContext } from '../canopy-cloud/client';
 import { getCanopyCloudBaseUrl } from '../canopy-cloud/config';
-import { publishCodexReconstructionSeed } from '../codex/reconstruction-seed-store';
+import { publishCodexReconstructionSeed } from '@canopy/core-runtime/node/agent/providers/codex';
 import { getCodexRuntimeService } from '../codex/runtime-service';
 import {
   deleteSessionExport as deleteCloudSessionExport,
@@ -117,8 +114,13 @@ import {
   claudeProjectDirCandidates,
   getClaudeCodeProjectsDir,
   resolveClaudeCodeSessionTranscriptPath,
-} from './claude-project-paths';
+} from '@canopy/execution-engine/node/claude/claude-project-paths';
 import { findCodexRolloutFiles } from './codex-session-artifacts';
+import {
+  WORKER_GIT_PATCH_MAX_CHARS,
+  WorkerGitCheckoutScopeSchema,
+} from '@canopy/protocol/canopy-core';
+import { routeCorePatchApply } from '../canopy-runtime/daemon-checkout-write-route';
 import {
   applyPatch3Way,
   doesLocalBranchExist,
@@ -140,7 +142,7 @@ import { validateAbsolutePath } from './validation';
 import { startProjectWorktreePostCreateSetup } from './project-worktree-runtime';
 import { startWorkspaceWorktreePostCreateSetup } from './workspace-worktree-runtime';
 import { detachedWorkCallback } from '@canopy/desktop-shared/node/lib/detached-work';
-import { cleanupPersistedWorktreeData } from './worktree-data-cleanup';
+import { rollbackWorkEntryWithCleanupHolds } from './worktree-data-cleanup';
 import {
   archiveMultiRepoWorktree,
   archiveSingleRepoWorktree,
@@ -152,13 +154,18 @@ import {
   packSessionBundle,
   unpackSessionBundle,
 } from './session-bundle-archive';
+import {
+  discardStaleSessionImportArtifacts,
+  SESSION_EXPORT_PREFIX,
+  STAGED_IMPORT_PREFIX,
+} from './session-import-artifacts-cleanup';
+
+export { discardStaleSessionImportArtifacts };
 
 const MANIFEST_FILE_NAME = 'canopy-session.json';
 const CODEX_SESSION_BUNDLE_PREFIX = 'provider/codex/sessions/';
 export const CODEX_SESSION_SCAN_ENTRY_LIMIT = 10_000;
 const IMPORT_ID_PREFIX = 'chat-import';
-const STAGED_IMPORT_PREFIX = 'canopy-session-import-';
-const SESSION_EXPORT_PREFIX = 'canopy-session-export-';
 const SESSION_TRANSFER_OWNER_SEPARATOR = '-';
 let importedChatIdCounter = 0;
 type StagedImportRecord = {
@@ -448,18 +455,17 @@ export function sanitizeTabForExport(
 
 async function resolvePortableSessionSelections(
   portable: PortablePluginSelections,
-  installMissing: boolean,
+  purpose: 'preview' | 'select' | 'install',
 ): Promise<{
   selections: NonNullable<PersistedChatTab['pluginSelections']>;
   readiness: ChatSessionImportCapabilityReadiness[];
 }> {
-  if (installMissing) {
+  if (purpose === 'install') {
     await prepareDesktopWorkspaceTemplateRefs(portable.refs);
   }
-  const matches = resolveShareablePluginRefs(
-    portable.refs,
-    await loadShareablePluginCatalog(),
-  );
+  const matches = await matchSharedImportRefs(portable.refs, {
+    preview: purpose === 'preview',
+  });
   const selections: NonNullable<PersistedChatTab['pluginSelections']> = {
     collectionIds: [],
     skillRefs: [],
@@ -1269,61 +1275,6 @@ export async function discardAllStagedSessionImports(): Promise<void> {
   }
 }
 
-function sessionTransferArtifactOwnerPid(name: string): number | null {
-  const prefix = [STAGED_IMPORT_PREFIX, SESSION_EXPORT_PREFIX].find((value) =>
-    name.startsWith(value),
-  );
-  if (!prefix) {
-    return null;
-  }
-  const ownerMatch = /^(\d+)-/.exec(name.slice(prefix.length));
-  if (!ownerMatch) {
-    return null;
-  }
-  const ownerPid = Number(ownerMatch[1]);
-  return Number.isSafeInteger(ownerPid) && ownerPid > 0 ? ownerPid : null;
-}
-
-function isProcessAlive(pid: number): boolean {
-  if (pid === process.pid) {
-    return true;
-  }
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return !(
-      error &&
-      typeof error === 'object' &&
-      'code' in error &&
-      error.code === 'ESRCH'
-    );
-  }
-}
-
-export async function discardStaleSessionImportArtifacts(
-  tempRoot: string = tmpdir(),
-): Promise<void> {
-  const entries = await readdir(tempRoot, { withFileTypes: true });
-  const staleArtifactNames = entries
-    .filter(
-      (entry) =>
-        (entry.name.startsWith(STAGED_IMPORT_PREFIX) &&
-          (entry.name.endsWith('.tar.gz') || !entry.name.includes('.'))) ||
-        (entry.isDirectory() && entry.name.startsWith(SESSION_EXPORT_PREFIX)),
-    )
-    .filter((entry) => {
-      const ownerPid = sessionTransferArtifactOwnerPid(entry.name);
-      return ownerPid === null || !isProcessAlive(ownerPid);
-    })
-    .map((entry) => entry.name);
-  await Promise.allSettled(
-    staleArtifactNames.map((name) =>
-      rm(join(tempRoot, name), { recursive: true, force: true }),
-    ),
-  );
-}
-
 export async function stageCloudSessionExport(
   exportId: string,
 ): Promise<string> {
@@ -1885,7 +1836,7 @@ async function inspectBundleForWorkspace(
     ? (
         await resolvePortableSessionSelections(
           bundle.manifest.tab.portablePluginSelections,
-          false,
+          'preview',
         )
       ).readiness
     : undefined;
@@ -2230,14 +2181,11 @@ export async function importChatSession(
               inspected.workspace.id,
               worktree.id,
               async () => {
-                try {
-                  await cleanupPersistedWorktreeData(
-                    inspected.workspace.id,
-                    worktree.id,
-                  );
-                } finally {
-                  await removeWorkEntryRow(inspected.workspace.id, worktree.id);
-                }
+                await rollbackWorkEntryWithCleanupHolds(
+                  inspected.workspace.id,
+                  worktree.id,
+                  () => removeWorkEntryRow(inspected.workspace.id, worktree.id),
+                );
               },
             );
           })()
@@ -2306,10 +2254,25 @@ async function finalizeImportedSession(args: {
     }
     const patchPath = resolve(inspected.rootPath, repo.diffFile);
     try {
-      const { appliedWithConflicts } = await applyPatch3Way(
-        requireCheckoutPath(destination),
-        await readFile(patchPath, 'utf8'),
-      );
+      const patchText = await readFile(patchPath, 'utf8');
+      const checkoutPath = requireCheckoutPath(destination);
+      const parsedScope = WorkerGitCheckoutScopeSchema.safeParse({
+        workspaceId: inspected.workspace.id,
+        worktreeId: worktree.id,
+        ...(destination.repoId && destination.repoId !== WORKSPACE_ROOT_REPO_ID
+          ? { repoId: destination.repoId }
+          : {}),
+      });
+      const { appliedWithConflicts } =
+        parsedScope.success &&
+        patchText.length > 0 &&
+        patchText.length <= WORKER_GIT_PATCH_MAX_CHARS &&
+        !patchText.includes('\0')
+          ? await routeCorePatchApply(
+              { scope: parsedScope.data, patch: patchText, mode: 'three-way' },
+              () => applyPatch3Way(checkoutPath, patchText),
+            )
+          : await applyPatch3Way(checkoutPath, patchText);
       if (appliedWithConflicts) {
         warnings.push(
           `Changes for ${repo.name} were applied with conflict markers; resolve the conflicts in the new worktree before continuing.`,
@@ -2482,7 +2445,7 @@ async function finalizeImportedSession(args: {
   if (baseTab.portablePluginSelections) {
     const resolved = await resolvePortableSessionSelections(
       baseTab.portablePluginSelections,
-      installMissing,
+      installMissing ? 'install' : 'select',
     );
     baseTab.pluginSelections = resolved.selections;
     const missing = resolved.readiness.filter(

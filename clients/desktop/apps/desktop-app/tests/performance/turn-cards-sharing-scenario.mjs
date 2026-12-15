@@ -243,6 +243,10 @@ export async function prepareTurnCardsSharing(
     '../../src/main/lib/chat-storage-v2.ts',
     import.meta.url,
   );
+  const { releaseChatScopeWriterLock } = tsRequire(
+    '../../../../packages/core-runtime/src/node/chat/storage/chat-delta-journal/writer-lock.ts',
+    import.meta.url,
+  );
   // Chat storage sits under the worktree's storage key, not its UUID.
   const storage = new ChatStorageV2(workspaceRoot, worktreeStorageKey);
   await storage.migrate(async () => ({
@@ -275,6 +279,10 @@ export async function prepareTurnCardsSharing(
   const tab = indexes.live.tabs.find((entry) => entry.id === CHAT_ID);
   if (Object.keys(tab?.turnDiffs ?? {}).length !== turns)
     throw new Error('Turn cards fixture did not keep its turn diffs');
+  // The seed takes the scope's cross-process writer lock, which this harness
+  // process would hold until it exits; hand it back so main can write the
+  // scope after launch.
+  await releaseChatScopeWriterLock(storage.directory);
 
   const reset = await fetch(
     `${PERFORMANCE_MOCK_BASE_URL}/__mock/shared-artifacts/reset`,
@@ -585,7 +593,6 @@ export function turnCardsSharingScenarios({
   worktreeId,
   worktreeStorageKey,
   worktreeBranch,
-  selectWorktreeOptions,
 }) {
   return {
     [TURN_CARDS_SHARING_SCENARIO]: {
@@ -609,7 +616,7 @@ export function turnCardsSharingScenarios({
         });
         await publishSharedFiles(page, fixture);
         await openMainPage(page);
-        await app.selectWorktree(worktreeBranch, selectWorktreeOptions);
+        await app.selectWorktree(worktreeBranch);
         const tab = page.getByTestId(`panel-tab-panel-chat-${CHAT_ID}`);
         await tab.click();
         await expect(tab).toHaveAttribute('aria-selected', 'true');

@@ -5,16 +5,20 @@ import type {
 } from '@canopy/core-runtime/node/script/execution';
 import { randomUUID } from 'node:crypto';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import { KeyedOutcomes } from '@canopy/core-runtime/node/operations';
+import { KeyedOutcomes } from '@canopy/core-runtime/node/operations/keyed-outcomes';
 import {
   createWorkerScriptHandlers,
   idempotencyKeyReusedError,
 } from '@canopy/core-runtime/node/script/execution';
 import { recordScriptStopRoute } from '@canopy/desktop-shared/node/work-counters';
 import type {
+  CanopyCallerDescriptor,
   WorkerScriptExecutionClearResult,
   WorkerScriptExecutionStopResult,
+  WorkerScriptScope,
 } from '@canopy/protocol/canopy-core';
+import type { ElectronDaemonClient } from './electron-daemon-host';
+import type { forDaemonScriptScope } from '../lib/daemon-script-read-route';
 import { recordDaemonRoute } from './daemon-route-telemetry';
 import {
   currentDaemonScriptRoute,
@@ -69,63 +73,67 @@ export function createWorkerScriptAdapter(
     reusedError: idempotencyKeyReusedError,
     forget: (): boolean => true,
   });
+  const runRead = async <T>(
+    op: 'get' | 'list' | 'groupMembers',
+    scope: WorkerScriptScope,
+    caller: CanopyCallerDescriptor,
+    daemon: (
+      session: ElectronDaemonClient,
+      forScope: typeof forDaemonScriptScope,
+    ) => Promise<T>,
+    local: (queries: WorkerScriptHandlers['queries']) => Promise<T> | T,
+  ): Promise<T> => {
+    const reads = await import('../lib/daemon-script-read-route');
+    return reads.readScriptRunsInDaemon(
+      op,
+      scope,
+      caller,
+      (session) => daemon(session, reads.forDaemonScriptScope),
+      async () => local((await handlers()).queries),
+    );
+  };
   return {
     queries: {
       // The daemon reads the same run logs, never signalling a run's process
       // as it reads (CAN-7663).
-      'worker.script.execution.get': async (params, context) => {
-        const reads = await import('../lib/daemon-script-read-route');
-        return reads.readScriptRunsInDaemon(
+      'worker.script.execution.get': (params, context) =>
+        runRead(
           'get',
           params.scope,
           context.caller,
-          (session) =>
-            session.query('worker.script.execution.get', params, {
+          (session, forScope) =>
+            session.query('worker.script.execution.get', forScope(params), {
               signal: context.signal,
             }),
-          async () =>
-            (await handlers()).queries['worker.script.execution.get'](
-              params,
-              context,
-            ),
-        );
-      },
-      'worker.script.execution.list': async (params, context) => {
-        const reads = await import('../lib/daemon-script-read-route');
-        return reads.readScriptRunsInDaemon(
+          (queries) => queries['worker.script.execution.get'](params, context),
+        ),
+      'worker.script.execution.list': (params, context) =>
+        runRead(
           'list',
           params.scope,
           context.caller,
-          (session) =>
-            session.query('worker.script.execution.list', params, {
+          (session, forScope) =>
+            session.query('worker.script.execution.list', forScope(params), {
               signal: context.signal,
             }),
-          async () =>
-            (await handlers()).queries['worker.script.execution.list'](
-              params,
-              context,
-            ),
-        );
-      },
+          (queries) => queries['worker.script.execution.list'](params, context),
+        ),
       // Read from the shared run logs and the host's process table, so the
       // daemon answers it on a selected host (CAN-7663).
-      'worker.script.execution.groupMembers': async (params, context) => {
-        const reads = await import('../lib/daemon-script-read-route');
-        return reads.readScriptRunsInDaemon(
+      'worker.script.execution.groupMembers': (params, context) =>
+        runRead(
           'groupMembers',
           params.scope,
           context.caller,
-          (session) =>
-            session.query('worker.script.execution.groupMembers', params, {
-              signal: context.signal,
-            }),
-          async () =>
-            (await handlers()).queries['worker.script.execution.groupMembers'](
-              params,
-              context,
+          (session, forScope) =>
+            session.query(
+              'worker.script.execution.groupMembers',
+              forScope(params),
+              { signal: context.signal },
             ),
-        );
-      },
+          (queries) =>
+            queries['worker.script.execution.groupMembers'](params, context),
+        ),
     },
     instructions: {
       // The daemon branch needs no keyed replay: LocalWorkerExecution never

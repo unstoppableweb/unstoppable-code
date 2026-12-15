@@ -1,5 +1,5 @@
 import {
-  isScriptRunChildIdentified,
+  isScriptRunChildProven,
   type ScriptRunChildStop,
   type ScriptRunChildStopMode,
   type ScriptRunGroupListing,
@@ -542,7 +542,7 @@ export function toWorkerScriptExecution(
       : {}),
     ...(meta.orphaned && meta.child && meta.outcome !== 'lost'
       ? {
-          orphanIdentity: isScriptRunChildIdentified(meta.child)
+          orphanIdentity: isScriptRunChildProven(meta.child)
             ? ('recorded' as const)
             : ('unverifiable' as const),
         }
@@ -1105,7 +1105,8 @@ export class ScriptRunLogStore {
     );
     if (typeof found === 'string') return found;
     const { child } = found;
-    const identified = isScriptRunChildIdentified(child);
+    // A full POSIX record, or a Windows start identity (CAN-9905).
+    const identified = isScriptRunChildProven(child);
     const fence = this.options.writerFence;
     if (!stopsRunOf(fence, found.spawner)) return 'not_owner';
     if (!identified && fence?.refusesUnidentifiedStop) return 'unverifiable';

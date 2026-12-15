@@ -1,6 +1,6 @@
 import { lstat, readdir, unlink } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
-import type { MainCrashCapturePolicy } from '@canopy/desktop-instrumentation/electron/main';
+import type { MainCrashCapturePolicy } from '@canopy/desktop-instrumentation/node';
 import { isMissingFileError } from '../lib/fs-utils';
 import { isPathInside } from '../lib/path-safety';
 

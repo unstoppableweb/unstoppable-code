@@ -1,4 +1,4 @@
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type { DesktopDomainAdapter } from './desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import { isArchiveRecoveryReviewer } from './archive-recovery-reviewer';

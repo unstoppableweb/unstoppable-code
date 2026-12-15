@@ -23,7 +23,8 @@ import {
   type BotEffectAdmission,
 } from './bot-effect-admission';
 import { isBotsExperimentEnabled } from './gate';
-import { getBotRegistryStore, type BotRegistryStore } from './registry-store';
+import { writeBotPrimary } from './primary-writer';
+import { getBotRegistryStore, type BotRegistryStore } from './store-runtime';
 
 const provisioningByBot = new Map<BotId, Promise<void>>();
 const readyByBotRevision = new Map<BotId, Map<number, Promise<void>>>();
@@ -161,8 +162,9 @@ async function provision(
       chatId: null,
       revision: primaryRevision,
     });
+    // CAN-9910: through core-daemon, the Bot registry's one writer.
     await admitBotEffect(assignment, (assertCurrent) =>
-      store.setPrimary(botId, 0, assignedChatId, gated(assertCurrent)),
+      writeBotPrimary(botId, 0, assignedChatId, gated(assertCurrent)),
     );
 
     const afterSet = await readCurrentBot(store, botId);

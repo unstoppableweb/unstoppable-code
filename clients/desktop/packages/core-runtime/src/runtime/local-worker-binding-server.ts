@@ -53,6 +53,11 @@ export interface ServeLocalWorkerBindingOptions {
 export interface LocalWorkerBindingServer {
   /** Aborts once the binding has stopped; the reason is the typed error. */
   readonly signal: AbortSignal;
+  /**
+   * Resolves once every query dispatch in flight now has returned (CAN-9912).
+   * A drained query's dispatch returns only after its handler settles.
+   */
+  queriesSettled(): Promise<void>;
   close(error?: CanopyOperationError): void;
 }
 
@@ -75,6 +80,7 @@ export function serveLocalWorkerBinding({
   Object.freeze(caller);
   const operations = bindOperations(definitions);
   const served = new Map<CanopyJsonRpcId, AbortController>();
+  const queries = new Set<Promise<void>>();
   const stopped = new AbortController();
   let closed = false;
   let active = 0;
@@ -304,9 +310,19 @@ export function serveLocalWorkerBinding({
         signal,
         ...hostExecutionOption(execution),
       };
-      const result = instruction
-        ? await dispatcher.instruction(method, input, options)
-        : await dispatcher.query(method, input, options);
+      let result: unknown;
+      if (instruction)
+        result = await dispatcher.instruction(method, input, options);
+      else {
+        const dispatched = dispatcher.query(method, input, options);
+        const tracked = dispatched.then(
+          () => undefined,
+          () => undefined,
+        );
+        queries.add(tracked);
+        void tracked.then(() => queries.delete(tracked));
+        result = await dispatched;
+      }
       response = { jsonrpc: '2.0', id, result };
     } catch (error) {
       response = errorResponse(id, error, operation?.definition);
@@ -364,6 +380,9 @@ export function serveLocalWorkerBinding({
   else void read().catch(transportFailure);
   return {
     signal: stopped.signal,
+    queriesSettled: async (): Promise<void> => {
+      await Promise.all(queries);
+    },
     close: (error = canopyUnavailableError()): void => stop(error),
   };
 }

@@ -1,3 +1,4 @@
+import { AI_GATEWAY_LIST_CAPABILITY } from '@canopy/protocol/canopy-server';
 import { UpgradePersonalOrganizationRequestSchema } from '@canopy/protocol/organizations';
 import {
   SettingsOperationError,
@@ -11,10 +12,13 @@ import { ORGANIZATION_SETTINGS_OPERATIONS } from '@canopy/protocol/settings/oper
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { CanopyCloudClientError } from '../canopy-cloud/client';
 import type { PersonalOrganizationUpgradeService } from './personal-organization-upgrade';
-import type {
-  OrganizationDefaultsSettingsCalls,
-  OrganizationTranscriptSettingsCalls,
-  ProjectSetupSettingsCalls,
+import {
+  createWebCoreOrganizationDefaultsSettingsCalls,
+  createWebCoreOrganizationTranscriptSettingsCalls,
+  createWebCoreProjectSetupSettingsCalls,
+  type OrganizationDefaultsSettingsCalls,
+  type OrganizationTranscriptSettingsCalls,
+  type ProjectSetupSettingsCalls,
 } from '../organization-capabilities/web-core-calls';
 import { organizationTranscriptsOrchestration } from './organization-transcripts-settings';
 import { organizationConnectionsOrchestration } from './organization-connections-settings';
@@ -93,22 +97,16 @@ export function createSettingsOrchestratedOperations(
     (
       await import('./personal-organization-upgrade-host')
     ).getPersonalOrganizationUpgradeService(),
-  getProjectDefaultsCalls: () => Promise<OrganizationDefaultsSettingsCalls> = async () =>
-    (
-      await import('../organization-capabilities/web-core-calls')
-    ).createWebCoreOrganizationDefaultsSettingsCalls(),
-  getProjectSetupCalls: () => Promise<ProjectSetupSettingsCalls> = async () =>
-    (
-      await import('../organization-capabilities/web-core-calls')
-    ).createWebCoreProjectSetupSettingsCalls(),
+  getProjectDefaultsCalls: () => Promise<OrganizationDefaultsSettingsCalls> = () =>
+    Promise.resolve(createWebCoreOrganizationDefaultsSettingsCalls()),
+  getProjectSetupCalls: () => Promise<ProjectSetupSettingsCalls> = () =>
+    Promise.resolve(createWebCoreProjectSetupSettingsCalls()),
   getOrganizationConnectionsCalls: () => Promise<OrganizationConnectionsCalls> = async () =>
     (
       await import('../shared-connections/organization-connections-calls')
     ).createWebCoreOrganizationConnectionsCalls(),
-  getOrganizationTranscriptCalls: () => Promise<OrganizationTranscriptSettingsCalls> = async () =>
-    (
-      await import('../organization-capabilities/web-core-calls')
-    ).createWebCoreOrganizationTranscriptSettingsCalls(),
+  getOrganizationTranscriptCalls: () => Promise<OrganizationTranscriptSettingsCalls> = () =>
+    Promise.resolve(createWebCoreOrganizationTranscriptSettingsCalls()),
 ): SettingsOrchestrationResolver {
   return (name, validatedInput): SettingsOrchestratedOperation | null => {
     // The Connectors page (CAN-6245) through the web core.
@@ -160,10 +158,14 @@ export interface SettingsWriteFollowUpEffects {
   refresh: SettingsWriteFollowUp;
   /** Like `refresh`, retrying a superseded or offline miss in the background. */
   refreshWithRetry(operationName: SettingsOperationName): Promise<void>;
-  /** Delete this device's stored key for a removed gateway. */
+  /**
+   * Delete this device's stored key for a removed gateway: `gatewayId`'s,
+   * or without it the owner's default gateway's.
+   */
   clearRemovedGatewayKey(
     organizationId: string,
     accountId: string,
+    gatewayId?: string,
   ): Promise<unknown>;
   /**
    * Read the organization's shared skills and plugins again on this device
@@ -197,12 +199,19 @@ const DEFAULT_SETTINGS_WRITE_FOLLOW_UP_EFFECTS: SettingsWriteFollowUpEffects = {
     await refreshAccountAfterSettingsWrite(operationName);
     await finishWorkspaceContextProcessing();
   },
-  clearRemovedGatewayKey: async (organizationId, accountId) => {
+  clearRemovedGatewayKey: async (organizationId, accountId, gatewayId) => {
     const { clearModelGatewayCredentialForRemovedGateway } =
       await import('../ipc/settings');
+    // A single-gateway removal removes only the default (CAN-10011), so on
+    // a server that lists gateways only the default's key goes; the account
+    // still names the old default until the refresh after this clear.
+    const removed =
+      gatewayId ?? (await currentDefaultGatewayId(organizationId));
     return clearModelGatewayCredentialForRemovedGateway(
       organizationId,
       accountId,
+      undefined,
+      removed === undefined ? undefined : { gatewayId: removed },
     );
   },
   refreshOrganizationCapabilities: async (organizationId) => {
@@ -216,6 +225,51 @@ const DEFAULT_SETTINGS_WRITE_FOLLOW_UP_EFFECTS: SettingsWriteFollowUpEffects = {
     await refreshProjectCapabilities(projectId);
   },
 };
+
+/** The owner's default gateway id while the account lists gateways. */
+async function currentDefaultGatewayId(
+  organizationId: string,
+): Promise<string | undefined> {
+  const { readCanopyCloudAccountWithStatus } =
+    await import('../lib/canopy-cloud-account-store');
+  const read = await readCanopyCloudAccountWithStatus();
+  if (
+    read.status !== 'ok' ||
+    !read.entry?.capabilities.includes(AI_GATEWAY_LIST_CAPABILITY)
+  )
+    return undefined;
+  const { defaultModelGatewayId } =
+    await import('../lib/model-gateway-credential-store');
+  return defaultModelGatewayId(read.entry, organizationId);
+}
+
+/** The gateway a validated list remove names, with its organization. */
+function removedListGateway(
+  name: SettingsOperationName,
+  validatedInput: unknown,
+): { organizationId: string; gatewayId: string } | null {
+  if (name === 'account.settings.ai-gateways.remove') {
+    const input =
+      ACCOUNT_SETTINGS_OPERATIONS[name].input.safeParse(validatedInput);
+    return input.success
+      ? {
+          organizationId: input.data.expectedOrganizationId,
+          gatewayId: input.data.gatewayId,
+        }
+      : null;
+  }
+  if (name === 'organization.settings.ai-gateways.remove') {
+    const input =
+      ORGANIZATION_SETTINGS_OPERATIONS[name].input.safeParse(validatedInput);
+    return input.success
+      ? {
+          organizationId: input.data.organizationId,
+          gatewayId: input.data.gatewayId,
+        }
+      : null;
+  }
+  return null;
+}
 
 /**
  * The organization whose gateway a validated write removes (its URL set to
@@ -275,8 +329,13 @@ function inBackground(
  * setup save one of that project's.
  */
 export function createSettingsWriteFollowUps(
-  effects: SettingsWriteFollowUpEffects = DEFAULT_SETTINGS_WRITE_FOLLOW_UP_EFFECTS,
+  /** Effects to replace; the rest are the app's own. */
+  overrides: Partial<SettingsWriteFollowUpEffects> = {},
 ): SettingsWriteFollowUpResolver {
+  const effects: SettingsWriteFollowUpEffects = {
+    ...DEFAULT_SETTINGS_WRITE_FOLLOW_UP_EFFECTS,
+    ...overrides,
+  };
   return (name, validatedInput, accountId): SettingsWriteFollowUp | null => {
     switch (name) {
       case 'account.settings.ai-gateway.update':
@@ -299,6 +358,42 @@ export function createSettingsWriteFollowUps(
               {
                 operation: name,
                 organizationId: removedOrganizationId,
+                errorName:
+                  error instanceof Error
+                    ? error.constructor.name
+                    : typeof error,
+              },
+            );
+          }
+          await effects.refreshWithRetry(name);
+        };
+      }
+      // A gateway list write (CAN-10012). Removing one deletes only its key
+      // on this device, before the refresh shows it gone.
+      case 'account.settings.ai-gateways.create':
+      case 'account.settings.ai-gateways.update':
+      case 'account.settings.ai-gateways.make-default':
+      case 'organization.settings.ai-gateways.create':
+      case 'organization.settings.ai-gateways.update':
+      case 'organization.settings.ai-gateways.make-default':
+        return () => effects.refreshWithRetry(name);
+      case 'account.settings.ai-gateways.remove':
+      case 'organization.settings.ai-gateways.remove': {
+        const removed = removedListGateway(name, validatedInput);
+        if (removed === null) return () => effects.refreshWithRetry(name);
+        return async (): Promise<void> => {
+          try {
+            await effects.clearRemovedGatewayKey(
+              removed.organizationId,
+              accountId,
+              removed.gatewayId,
+            );
+          } catch (error) {
+            logMainProcessWarn(
+              '[settings] Removed AI gateway key clear failed',
+              {
+                operation: name,
+                organizationId: removed.organizationId,
                 errorName:
                   error instanceof Error
                     ? error.constructor.name

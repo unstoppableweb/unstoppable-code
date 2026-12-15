@@ -1,3 +1,4 @@
+import { CONFIG_GRANTS } from '@canopy/protocol/canopy-core/core/config/operations';
 import { agentProcessIdleTimeoutMinutes } from '@canopy/desktop-shared/lib/agent-idle-timeout';
 import {
   applyPreferenceSaveRules,
@@ -23,19 +24,11 @@ import type {
   MessagingChannelListeningRequest,
 } from '@canopy/protocol/messaging-channels';
 import { setMessagingChannelListening } from '../lib/messaging-channel-listening';
-import { DATA_SHARING_OPT_IN_SCOPES } from '@canopy/ui-shared/lib/data-sharing-features';
-import { normalizeUuid } from '@canopy/execution-engine/lib/workspace-owner';
-import type { TelemetryEnforcement } from '@canopy/desktop-shared/lib/telemetry-enforcement';
 import type {
   DataSharingOptInResult,
   DataSharingOptInDismissResult,
-  TelemetryScopeKey,
 } from '@canopy/desktop-shared/types';
-import {
-  DataSharingOptInError,
-  requireDataSharingOptInAuthority,
-  requireDataSharingPersonalOptInAuthority,
-} from '../lib/data-sharing-opt-in-authority';
+import { enableTelemetrySharingForFeatureInDaemon } from '../lib/daemon-telemetry-sharing-route';
 import { broadcastPreferencesChanged } from '../lib/preferences-broadcast';
 import { getMainWindow } from '../lib/main-window-focus';
 import { sendToWindow } from '../lib/window-send';
@@ -53,7 +46,6 @@ import { nativeTheme, shell } from 'electron';
 import { isCuratedCatalogKey } from '@canopy/protocol/plugin-catalog';
 import {
   IPC_CHANNELS,
-  initCursorModels,
   isOllamaModel,
   type PreferencesData,
   type PreferencesSavePatch,
@@ -84,24 +76,31 @@ import {
 import { normalizeProviderDefaults } from '@canopy/desktop-shared/node/preferences/model-normalizers';
 import { validateId } from '../lib/validation';
 import { pluginSelectionsEqual } from '@canopy/desktop-shared/lib/effective-plugin-selections';
+import { bumpGlobalPluginDefaultsRevision } from '../plugins/plugin-defaults-revision';
 import {
-  bumpGlobalPluginDefaultsRevision,
+  agentSessionRuntime,
   markCodexSessionsForNextTurnRecreation,
-  markManagedDelegationSessionsForNextTurnRecreation,
   updateClaudeSessionIdleTimeoutMinutes,
-  updateCodexSessionIdleTimeoutMinutes,
-} from '../agents/session-manager';
+} from '@canopy/core-runtime/node/agent/session';
 import {
-  updateManagedDelegationPolicy,
-  updateManagedDelegationMaxConcurrent,
-  updateManagedDelegationMaxDepth,
-  updateManagedDelegationLifetimeLimit,
-} from '../agents/delegation/service';
+  normalizeManagedDelegationLifetimeLimit,
+  normalizeManagedDelegationMaxConcurrent,
+  normalizeManagedDelegationMaxDepth,
+} from '@canopy/protocol/delegation/discovery';
+import {
+  selectDaemonDelegationControl,
+  updateDelegationPolicyInDaemon,
+} from '../canopy-runtime/daemon-delegation-control-route';
+import { isDaemonControlFallback } from '../canopy-runtime/core-managed-delegation-adapter';
+import { commitDelegationPolicyIntent } from '../agents/delegation/lifecycle';
 import { getMcpHttpProxyService } from '../mcp/http-proxy-service';
 import { updatePerformanceLimitsFromPreferences } from '../lib/performance-limits';
 import { setAppAdvisorProjectAgentAccess } from '../lib/app-advisor-project-agent-access';
 import { applyOneWindowChoice } from '../lib/one-window-switch';
-import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
+import {
+  isRemoteBridgeSender,
+  resolveRemoteBridgeSender,
+} from '../remote-control/host/bridge-window';
 import {
   electronPreferenceNativeEffects,
   type PreferenceNativeEffects,
@@ -152,10 +151,6 @@ import { replicaAwareLocalMemoryScopeDir } from '../memory/local/scope-resolver'
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { resolveManagedDelegationMode } from '../agents/delegation/gate';
 import { broadcastModelRegistryUpdated } from '../models/model-registry';
-// Zero top-level imports of its own — defers `runtime-status` (and the
-// `__CANOPY_CURSOR_CLI__` build constant it reads) internally, matching
-// `ipc/cursor-connection.ts`. A static import here is safe.
-import { refreshCursorRuntimeAvailability } from '../cursor/runtime-availability';
 import {
   detachedWorkCallback,
   trackDetachedWork,
@@ -182,28 +177,209 @@ interface PendingManagedDelegationPolicyUpdate {
   completion: Promise<void>;
 }
 
+type ManagedDelegationPolicyDelivery = Parameters<
+  typeof updateDelegationPolicyInDaemon
+>[0];
+
+const MAX_MANAGED_DELEGATION_POLICY_RECONCILE_ATTEMPTS = 12;
+
+/** Committed fields the daemon has not confirmed yet, newest value per field. */
+let unsyncedManagedDelegationPolicy: ManagedDelegationPolicyDelivery = {};
+/** Bumped whenever a failed delivery adds fields to the unsynced snapshot. */
+let unsyncedManagedDelegationPolicyEpoch = 0;
+let managedDelegationPolicyReconcileTimer: ReturnType<
+  typeof setTimeout
+> | null = null;
+
+function clearManagedDelegationPolicyReconcileTimer(): void {
+  if (managedDelegationPolicyReconcileTimer !== null) {
+    clearTimeout(managedDelegationPolicyReconcileTimer);
+    managedDelegationPolicyReconcileTimer = null;
+  }
+}
+
+/**
+ * Keeps a failed policy delivery (mode or limits) for reconciliation: the
+ * snapshot keeps the newest value per field and retries with backoff until the
+ * daemon accepts it or a bounded number of attempts fail.
+ */
+function retainUnsyncedManagedDelegationPolicy(
+  update: ManagedDelegationPolicyDelivery,
+): void {
+  unsyncedManagedDelegationPolicy = {
+    ...unsyncedManagedDelegationPolicy,
+    ...update,
+  };
+  unsyncedManagedDelegationPolicyEpoch += 1;
+  scheduleManagedDelegationPolicyReconcile();
+}
+
+function scheduleManagedDelegationPolicyReconcile(
+  delayMs = 1_000,
+  attempt = 1,
+): void {
+  clearManagedDelegationPolicyReconcileTimer();
+  if (attempt > MAX_MANAGED_DELEGATION_POLICY_RECONCILE_ATTEMPTS) {
+    logMainProcessWarn(
+      '[preferences] Managed delegation policy reconciliation gave up; the next preference change retries it',
+    );
+    // Backstop: settle the retained change in process, so an Off never
+    // leaves live delegates running. Settlement resolves every field against
+    // the newest committed intent, so it cannot reopen admission.
+    const retained = unsyncedManagedDelegationPolicy;
+    if (Object.keys(retained).length > 0)
+      void import('../agents/delegation/service')
+        .then(({ settleManagedDelegationPolicyUpdate }) =>
+          settleManagedDelegationPolicyUpdate(retained),
+        )
+        .catch((error: unknown) => {
+          logMainProcessWarn(
+            '[preferences] Managed delegation policy in-process backstop failed',
+            error,
+          );
+        });
+    return;
+  }
+  managedDelegationPolicyReconcileTimer = setTimeout(() => {
+    managedDelegationPolicyReconcileTimer = null;
+    const epoch = unsyncedManagedDelegationPolicyEpoch;
+    const snapshot = unsyncedManagedDelegationPolicy;
+    const generation = managedDelegationPolicyGeneration;
+    void updateDelegationPolicyInDaemon(snapshot)
+      .then(
+        () => undefined,
+        async (error: unknown) => {
+          // No daemon or owner: settle the retained change in process.
+          if (!isDaemonControlFallback(error, { repeatable: true }))
+            throw error;
+          const { settleManagedDelegationPolicyUpdate } =
+            await import('../agents/delegation/service');
+          await settleManagedDelegationPolicyUpdate(snapshot);
+        },
+      )
+      .then(
+        () => {
+          if (epoch === unsyncedManagedDelegationPolicyEpoch) {
+            unsyncedManagedDelegationPolicy = {};
+          }
+          if (generation === managedDelegationPolicyGeneration) {
+            managedDelegationRevocationIncomplete = false;
+          }
+        },
+        (error: unknown) => {
+          logMainProcessWarn(
+            '[preferences] Managed delegation policy reconciliation retry failed',
+            error,
+          );
+          scheduleManagedDelegationPolicyReconcile(
+            Math.min(delayMs * 2, 30_000),
+            attempt + 1,
+          );
+        },
+      );
+  }, delayMs);
+  managedDelegationPolicyReconcileTimer.unref?.();
+}
+
+/** Sends one committed change, folding in any still-unsynced fields. */
+function deliverManagedDelegationPolicy(
+  update: ManagedDelegationPolicyDelivery,
+): Promise<void> {
+  if (!selectDaemonDelegationControl()) {
+    // Daemon control not selected (unknown host platform): the delegation
+    // service applies the change (and any Off revocation) in process.
+    return import('../agents/delegation/service').then(
+      async ({ settleManagedDelegationPolicyUpdate }) => {
+        await settleManagedDelegationPolicyUpdate(update);
+      },
+    );
+  }
+  const delivery = { ...unsyncedManagedDelegationPolicy, ...update };
+  const epoch = unsyncedManagedDelegationPolicyEpoch;
+  return updateDelegationPolicyInDaemon(delivery)
+    .then(
+      () => undefined,
+      async (error: unknown) => {
+        // No daemon or owner to reach the live runners: the delegation
+        // service applies the change (and any Off revocation) in process.
+        if (!isDaemonControlFallback(error, { repeatable: true })) throw error;
+        const { settleManagedDelegationPolicyUpdate } =
+          await import('../agents/delegation/service');
+        await settleManagedDelegationPolicyUpdate(delivery);
+      },
+    )
+    .then(
+      () => {
+        if (epoch === unsyncedManagedDelegationPolicyEpoch) {
+          unsyncedManagedDelegationPolicy = {};
+          clearManagedDelegationPolicyReconcileTimer();
+        }
+      },
+      (error: unknown) => {
+        retainUnsyncedManagedDelegationPolicy(delivery);
+        throw error;
+      },
+    );
+}
+
 function beginManagedDelegationPolicyUpdate(
   commit: PreferenceCommitEffectInput,
 ): PendingManagedDelegationPolicyUpdate | undefined {
   const normalized = commit.next;
-  if (commitTouches(commit, ['managedDelegationMaxDepth'])) {
-    updateManagedDelegationMaxDepth(normalized.managedDelegationMaxDepth);
+  const maxDepth = commitTouches(commit, ['managedDelegationMaxDepth'])
+    ? normalizeManagedDelegationMaxDepth(normalized.managedDelegationMaxDepth)
+    : undefined;
+  const maxConcurrent = commitTouches(commit, [
+    'managedDelegationMaxConcurrent',
+  ])
+    ? normalizeManagedDelegationMaxConcurrent(
+        normalized.managedDelegationMaxConcurrent,
+      )
+    : undefined;
+  const lifetimeLimit = commitTouches(commit, [
+    'managedDelegationLifetimeLimit',
+  ])
+    ? normalizeManagedDelegationLifetimeLimit(
+        normalized.managedDelegationLifetimeLimit,
+      )
+    : undefined;
+  const touchesMode = commitTouches(commit, ['managedDelegationMode']);
+  const mode = touchesMode
+    ? resolveManagedDelegationMode(normalized.managedDelegationMode)
+    : undefined;
+  if (
+    maxDepth === undefined &&
+    maxConcurrent === undefined &&
+    lifetimeLimit === undefined &&
+    mode === undefined
+  ) {
+    return undefined;
   }
-  if (commitTouches(commit, ['managedDelegationMaxConcurrent'])) {
-    updateManagedDelegationMaxConcurrent(
-      normalized.managedDelegationMaxConcurrent,
-    );
+  const update: ManagedDelegationPolicyDelivery = {
+    ...(mode !== undefined ? { mode } : {}),
+    ...(maxDepth !== undefined ? { maxDepth } : {}),
+    ...(maxConcurrent !== undefined ? { maxConcurrent } : {}),
+    ...(lifetimeLimit !== undefined ? { lifetimeLimit } : {}),
+  };
+  // Apply the committed change on the execution host at once and record it as
+  // the newest intent: switching to 'off' fails closed and new limits hold
+  // even if daemon delivery is delayed or fails, and a stale daemon request
+  // settles against this intent instead of reopening admission.
+  commitDelegationPolicyIntent(update);
+  if (mode === undefined) {
+    void deliverManagedDelegationPolicy(update).catch((error: unknown) => {
+      logMainProcessWarn(
+        '[preferences] Managed delegation policy update failed; reconciliation will retry',
+        error,
+      );
+    });
+    return undefined;
   }
-  if (commitTouches(commit, ['managedDelegationLifetimeLimit'])) {
-    updateManagedDelegationLifetimeLimit(
-      normalized.managedDelegationLifetimeLimit,
-    );
-  }
-  if (!commitTouches(commit, ['managedDelegationMode'])) return undefined;
-  const mode = resolveManagedDelegationMode(normalized.managedDelegationMode);
   const generation = ++managedDelegationPolicyGeneration;
-  markManagedDelegationSessionsForNextTurnRecreation(mode);
-  const completion = updateManagedDelegationPolicy(mode).then(
+  agentSessionRuntime().markManagedDelegationSessionsForNextTurnRecreation(
+    mode,
+  );
+  const completion = deliverManagedDelegationPolicy(update).then(
     () => {
       if (generation === managedDelegationPolicyGeneration) {
         managedDelegationRevocationIncomplete = false;
@@ -214,7 +390,7 @@ function beginManagedDelegationPolicyUpdate(
         managedDelegationRevocationIncomplete = mode === 'off';
       }
       logMainProcessWarn(
-        '[preferences] Managed delegation revocation failed; continuing preference side effects',
+        '[preferences] Managed delegation revocation failed; reconciliation will retry',
         error,
       );
     },
@@ -423,28 +599,12 @@ async function applyCommitConnectionEffects(
     notifyAccountProxyPreferencesChanged();
   }
   if (commitChanged(commit, 'opencodeEnabled')) {
-    const { revokeOpenCodeRuntimes } = await import('../opencode/connection');
-    await revokeOpenCodeRuntimes();
-    broadcastModelRegistryUpdated();
-  }
-  if (commitChanged(commit, 'cursorEnabled')) {
-    // Preferences can be changed without using the Connect/Disconnect UI
-    // — `harnesses-settings.spec.mjs` exercises exactly this generic
-    // `preferencesSave` path with `{ cursorEnabled: false }`. Both
-    // directions refresh and notify below; only disabling additionally
-    // withdraws the cached selectable models, since enabling here (with
-    // no accompanying sign-in) has no catalog to populate.
-    if (!next.cursorEnabled) {
-      // Drain pending discovery before withdrawing its selectable models.
-      const { invalidateCursorModels } = await import('../cursor/models');
-      await invalidateCursorModels();
-      initCursorModels([]);
-    }
-    // Portal projects `providerAvailability.cursor` from the cached
-    // preflight; refresh it so the broadcast that follows does not
-    // re-project a stale hint in either direction.
-    await refreshCursorRuntimeAvailability();
-    broadcastModelRegistryUpdated();
+    // Only the daemon writes it (CAN-9909); main's own setup's echo revokes
+    // nothing.
+    const { handleOpenCodeEnabledCommitted } =
+      await import('../opencode/connection');
+    if (await handleOpenCodeEnabledCommitted(next.opencodeEnabled === true))
+      broadcastModelRegistryUpdated();
   }
   if (
     commitTouches(commit, ['globalPluginSelections']) &&
@@ -803,7 +963,7 @@ async function applyCommitSideEffects(
     await import('../services/telemetry-sync-service');
   await getTelemetrySyncService().refreshScopeFromPreferences();
   // One idle timeout for every provider (Settings, Advanced).
-  updateCodexSessionIdleTimeoutMinutes(
+  agentSessionRuntime().updateCodexSessionIdleTimeoutMinutes(
     agentProcessIdleTimeoutMinutes(normalized),
   );
   updateClaudeSessionIdleTimeoutMinutes(
@@ -870,6 +1030,8 @@ const PREFERENCE_SAVE_REFUSALS: Record<PreferenceSaveRefusedKey, string> = {
     'The account proxy connection must be changed with accountProxy.connect.',
   copilotAccount:
     'The Copilot account must be changed with copilotConnection.connect.',
+  cursorEnabled:
+    'Cursor must be connected or disconnected with cursorConnection.connect or cursorConnection.disconnect.',
 };
 
 /**
@@ -884,6 +1046,8 @@ export async function savePreferencesPatch(
   precondition?: (latest: PreferencesData) => void,
 ): Promise<PreferencesSaveResult | PreferencesData> {
   const { usageData: usageDataPatch, ...otherPreferences } = input;
+  // A pre-check: the daemon runs the same rules as the owner (CAN-8422), and
+  // this one refuses or drops a key before a save can wait in the outbox.
   // The rules count the patch's keys as the side-effect view below holds
   // them: `usageData` only when it is set, even to `{}`.
   const saveRules = applyPreferenceSaveRules(
@@ -987,7 +1151,7 @@ export async function savePreferencesPatch(
     },
     // The save rules above already ran on this caller's patch; it is never
     // classified (CAN-5722).
-    { route: 'caller' },
+    { route: 'caller', conditional: precondition !== undefined },
   );
   const saveGeneration = ++preferencesSaveGeneration;
   const commit: PreferenceCommitChange = {
@@ -1212,9 +1376,12 @@ export function registerPreferenceHandlers(
       if (resolveRemoteBridgeSender(event.sender) === null)
         return savePreferencesPatch(preferences, options);
       // The one-window switch belongs to the computer in front of the
-      // person (CAN-7755): a paired computer's save never changes it.
+      // person (CAN-7755): a paired computer's save never changes it. Nor
+      // does it change the default Bot mode (CAN-10151), like the per-Bot
+      // mode, whose channel Remote Control blocks.
       const fromPairedComputer = { ...preferences };
       delete fromPairedComputer.oneWindowEnabled;
+      delete fromPairedComputer.defaultBotMode;
       // Checked inside the commit, against the stored default, and before
       // anything is written: none of a refused patch is applied.
       return savePreferencesPatch(fromPairedComputer, options, (latest) => {
@@ -1230,90 +1397,15 @@ export function registerPreferenceHandlers(
   registerIpcHandler(
     IPC_CHANNELS.telemetrySharingEnableForFeature,
     async (_event, request: unknown): Promise<DataSharingOptInResult> => {
-      if (!isRecord(request) || !isDataSharingOptInFeature(request.feature))
-        return { status: 'refused', reason: 'invalid-request' };
-      const feature = request.feature;
-      // `null` asks for the personal ("Just me") audience, which only shared
-      // projects support: personal work has no organization to share with.
-      const personal = request.organizationId === null;
-      if (personal && feature !== 'shared-projects')
-        return { status: 'refused', reason: 'invalid-request' };
-      const organizationId = personal
-        ? null
-        : normalizeUuid(request.organizationId);
-      if (!personal && !organizationId)
-        return { status: 'refused', reason: 'invalid-request' };
-      const changedScopes: TelemetryScopeKey[] = [];
-      const skippedScopes: TelemetryScopeKey[] = [];
-      const requireAuthority =
-        async (): Promise<TelemetryEnforcement | null> => {
-          try {
-            if (organizationId !== null)
-              return await requireDataSharingOptInAuthority(organizationId);
-            await requireDataSharingPersonalOptInAuthority();
-            return null;
-          } catch (error) {
-            if (error instanceof DataSharingOptInError) throw error;
-            throw new DataSharingOptInError('account-unavailable');
-          }
-        };
-      try {
-        await requireAuthority();
-        await updatePreferencesFile(
-          async (previous) => {
-            changedScopes.length = 0;
-            skippedScopes.length = 0;
-            if (peekPreferencesLoadError() !== null)
-              throw new DataSharingOptInError('preferences-unavailable');
-            const enforcement = await requireAuthority();
-            if (enforcement?.prohibited.metadata)
-              throw new DataSharingOptInError('organization-prohibited');
-            const telemetrySharing = { ...previous.telemetrySharing };
-            for (const scope of DATA_SHARING_OPT_IN_SCOPES[feature]) {
-              if (enforcement === null) {
-                // Personal: raise Off to Just me only; never lower a broader
-                // audience the user already chose.
-                if (telemetrySharing[scope] === 'off') {
-                  changedScopes.push(scope);
-                  telemetrySharing[scope] = 'private';
-                }
-              } else if (enforcement.prohibited[scope]) {
-                skippedScopes.push(scope);
-              } else {
-                if (telemetrySharing[scope] !== 'organization')
-                  changedScopes.push(scope);
-                telemetrySharing[scope] = 'organization';
-              }
-            }
-            return {
-              telemetrySharing,
-              ...(changedScopes.length
-                ? {
-                    dataSharingOptInHistory: [
-                      ...(previous.dataSharingOptInHistory ?? []),
-                      {
-                        enabledAt: new Date().toISOString(),
-                        sharing: { ...previous.telemetrySharing },
-                      },
-                    ],
-                  }
-                : {}),
-            };
-          },
-          () => {
-            ++preferencesSaveGeneration;
-          },
-        );
-      } catch (error) {
-        return {
-          status: 'refused',
-          reason:
-            error instanceof DataSharingOptInError
-              ? error.reason
-              : 'save-failed',
-        };
+      // CAN-9905 / CAN-6997: core-daemon is the sole authority and writer for
+      // telemetry-sharing opt-in. Main never reads local cloud custody or
+      // writes preferences locally here.
+      const result = await enableTelemetrySharingForFeatureInDaemon(request);
+      if (result.status !== 'saved') {
+        return result;
       }
-      // Persistence is complete. A retry also applies effects on a no-op write.
+      // Persistence is complete on the daemon. Refresh main's view and apply
+      // runtime/broadcast side effects (a retry also applies effects on a no-op write).
       const normalized = await readLatestPreferencesFile();
       broadcastPreferencesSynced(preferencesSaveResult(normalized));
       broadcastPreferencesChanged();
@@ -1321,14 +1413,14 @@ export function registerPreferenceHandlers(
         await applyPreferenceSideEffects(normalized, {
           telemetrySharing: normalized.telemetrySharing,
         });
-        return { status: 'saved', changedScopes, skippedScopes };
+        return result;
       } catch {
         const persisted = await readLatestPreferencesFile();
         broadcastPreferencesSynced(preferencesSaveResult(persisted));
         return {
           status: 'saved-application-failed',
-          changedScopes,
-          skippedScopes,
+          changedScopes: result.changedScopes,
+          skippedScopes: result.skippedScopes,
         };
       }
     },
@@ -1342,11 +1434,14 @@ export function registerPreferenceHandlers(
       if (!isRecord(request) || !isDataSharingOptInFeature(request.feature))
         return { status: 'refused', reason: 'invalid-request' };
       const feature = request.feature;
+      let preferencesUnavailable = false;
       try {
         await updatePreferencesFile(
           (previous) => {
-            if (peekPreferencesLoadError() !== null)
-              throw new DataSharingOptInError('preferences-unavailable');
+            if (peekPreferencesLoadError() !== null) {
+              preferencesUnavailable = true;
+              throw new Error('preferences-unavailable');
+            }
             return {
               dataSharingOptInHints: {
                 ...previous.dataSharingOptInHints,
@@ -1363,14 +1458,12 @@ export function registerPreferenceHandlers(
         );
         broadcastPreferencesChanged();
         return { status: 'saved' };
-      } catch (error) {
+      } catch {
         return {
           status: 'refused',
-          reason:
-            error instanceof DataSharingOptInError &&
-            error.reason === 'preferences-unavailable'
-              ? 'preferences-unavailable'
-              : 'save-failed',
+          reason: preferencesUnavailable
+            ? 'preferences-unavailable'
+            : 'save-failed',
         };
       }
     },
@@ -1413,12 +1506,17 @@ export function registerPreferenceHandlers(
   // Narrow reads for controllers that are not served `preferences:load`
   // (CAN-7434): projections of the read-only `core.config.get` namespaces.
   // Tunneled invokes use the same local caller; which controller may invoke
-  // a channel is the host's channel authorization, not this caller.
+  // a channel is the host's channel authorization, not this caller. This
+  // computer's own windows fail closed on a daemon outage; a Remote Control
+  // bridge keeps its path (CAN-9913 PR 7.11n).
   registerIpcHandler<[], OnboardingTipsState>(
     IPC_CHANNELS.preferencesLoadOnboardingTips,
-    async () => {
+    async (event) => {
       const state = parseOnboardingTipsState(
-        await readPreferenceConfigNamespace('onboardingTips'),
+        await readPreferenceConfigNamespace(
+          'onboardingTips',
+          isRemoteBridgeSender(event.sender),
+        ),
       );
       if (state === null) throw new Error('Invalid onboarding tips state.');
       return state;
@@ -1427,9 +1525,12 @@ export function registerPreferenceHandlers(
 
   registerIpcHandler<[], SuggestionsState>(
     IPC_CHANNELS.preferencesLoadSuggestions,
-    async () => {
+    async (event) => {
       const state = parseSuggestionsState(
-        await readPreferenceConfigNamespace('suggestions'),
+        await readPreferenceConfigNamespace(
+          'suggestions',
+          isRemoteBridgeSender(event.sender),
+        ),
       );
       if (state === null) throw new Error('Invalid suggestions state.');
       return state;
@@ -1552,18 +1653,22 @@ export function registerPreferenceHandlers(
 
 /**
  * A read-only preferences namespace through `core.config.get` on the desktop
- * dispatcher. Loaded on use, so this module's static graph stays as it was.
+ * dispatcher. Keep the runtime lazy, but import protocol constants by name so
+ * Promise.all does not retain the entire canopy-core export namespace.
  */
 async function readPreferenceConfigNamespace(
   namespace: 'onboardingTips' | 'suggestions',
+  remoteBridge: boolean,
 ): Promise<unknown> {
   const [
-    { CONFIG_GRANTS },
     { getActiveDesktopRuntime },
-    { LOCAL_DESKTOP_AUTHORITY_ID },
+    {
+      DESKTOP_MAIN_PREFERENCES_CLIENT_INSTANCE_ID,
+      DESKTOP_MAIN_WINDOW_PREFERENCES_CLIENT_INSTANCE_ID,
+      LOCAL_DESKTOP_AUTHORITY_ID,
+    },
     { preserveRuntimeCauseError },
   ] = await Promise.all([
-    import('@canopy/protocol/canopy-core'),
     import('../canopy-runtime/desktop-runtime'),
     import('../canopy-runtime/desktop-runtime-identity'),
     import('../canopy-runtime/runtime-cause-error'),
@@ -1575,7 +1680,9 @@ async function readPreferenceConfigNamespace(
       {
         caller: {
           principalId: 'local-desktop-user',
-          clientInstanceId: 'desktop-main-preferences',
+          clientInstanceId: remoteBridge
+            ? DESKTOP_MAIN_PREFERENCES_CLIENT_INSTANCE_ID
+            : DESKTOP_MAIN_WINDOW_PREFERENCES_CLIENT_INSTANCE_ID,
           authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
           interfaceKind: 'desktop',
           grants: [CONFIG_GRANTS.read],

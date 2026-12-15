@@ -1,9 +1,12 @@
 import { createW5RecordImageReaders } from '@canopy/core-runtime/node/w5/record-image-repositories';
+import type { BigIntStats } from 'node:fs';
 import { lstat, readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
-import type { StoredDelegation } from '@canopy/desktop-shared/node/delegation/broker';
 import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
-import { FileDelegationStorage } from '@canopy/desktop-shared/node/delegation/storage';
+import {
+  FileDelegationStorage,
+  type DelegationRecordVersionCounts,
+} from '@canopy/desktop-shared/node/delegation/storage';
 import {
   APP_ADVISOR_WORKTREE_ID,
   APP_ADVISOR_PROJECT_ID,
@@ -37,7 +40,9 @@ import { parseWorkEntriesFile } from '../../lib/cowork-work-entries-file';
 import { isE2eBuild } from '../../lib/e2e-gate';
 import { logMainProcessInfo } from '../../lib/main-process-logging';
 import {
-  readStartupStreamRepairCutoff,
+  boundStartupStreamRepairCheckpointScopes,
+  readStartupStreamRepairState,
+  type StartupStreamRepairCheckpointState,
   writeStartupStreamRepairCheckpoint,
 } from './startup-stream-repair-checkpoint';
 
@@ -46,12 +51,28 @@ export interface StartupStreamRepairScope {
   readonly worktreeId: string;
   readonly identity: string;
   readonly runsDirectory?: string;
+  /**
+   * The runs directory's exact dev and inode as discovery read them. The
+   * repair pass must open this same directory, or the scope fails.
+   */
+  readonly expectedRunsDirectory?: {
+    readonly dev: bigint;
+    readonly ino: bigint;
+  };
   readonly revalidateScope: () => boolean | Promise<boolean>;
 }
 
 export interface StartupStreamRepairCandidate {
   readonly scope: StartupStreamRepairScope;
   readonly runsDirectory?: string;
+  /**
+   * The runs directory's dev and inode as discovery read them. The count
+   * must open this same directory, or the scope fails.
+   */
+  readonly expectedRunsDirectory?: {
+    readonly dev: bigint;
+    readonly ino: bigint;
+  };
 }
 
 export interface StartupStreamRepairDiscovery {
@@ -59,6 +80,10 @@ export interface StartupStreamRepairDiscovery {
   readonly provisionalRecordCount: number;
   readonly failed: number;
   readonly complete: boolean;
+  /**
+   * Positive version 3 record counts per scope (`<projectId>/<worktreeId>`).
+   */
+  readonly streamRecordCounts: Readonly<Record<string, number>>;
 }
 
 export interface StartupStreamRepairSummary {
@@ -73,11 +98,16 @@ export interface StartupStreamRepairScopeResult {
   readonly repaired: number;
   readonly failed: number;
   readonly skipped: boolean;
+  /** Version 3 records that the repair read observed, when it completed. */
+  readonly observedStreamRecords?: number;
 }
 
 interface ReadOnlyResult {
   readonly missing: boolean;
-  readonly records: readonly Pick<StoredDelegation, 'version'>[];
+  readonly counts: Pick<DelegationRecordVersionCounts, 'v3'> &
+    Partial<Pick<DelegationRecordVersionCounts, 'v1' | 'v2'>>;
+  /** Records the scan could not read or validate; each fails its scope. */
+  readonly damaged?: number;
 }
 
 interface DiscoveryScope extends StartupStreamRepairScope {
@@ -88,12 +118,29 @@ interface JobDiscovery {
   readonly scopes: readonly StartupStreamRepairScope[];
   readonly failed: number;
   readonly complete: boolean;
+  readonly streamRecordCounts?: Readonly<Record<string, number>>;
+}
+
+/** What the job writes with a checkpoint (checkpoint version 2). */
+export interface StartupStreamRepairCheckpointDetails {
+  readonly scopes: Readonly<Record<string, number>>;
+  /** Keep this earlier cutoff instead of advancing it (the zero-count guard). */
+  readonly keepCutoff?: number;
 }
 
 export interface StartupStreamRepairJobDependencies {
   readonly discover: () => Promise<JobDiscovery>;
-  readonly readCheckpoint: (now: number) => Promise<number | undefined>;
-  readonly writeCheckpoint: (passStartedAt: number) => Promise<void>;
+  /**
+   * ONE read of the last checkpoint per pass: its cutoff and, for version 2,
+   * its per-scope record counts come from the same file.
+   */
+  readonly readRepairCheckpoint: (
+    now: number,
+  ) => Promise<StartupStreamRepairCheckpointState | undefined>;
+  readonly writeCheckpoint: (
+    passStartedAt: number,
+    details?: StartupStreamRepairCheckpointDetails,
+  ) => Promise<void>;
   readonly repairScope: (
     scope: StartupStreamRepairScope,
     cutoff: number | undefined,
@@ -159,12 +206,19 @@ function shouldSkipSealedWorkflowScope(
   );
 }
 
-function identityOf(info: Awaited<ReturnType<typeof lstat>>): string {
+/** Exact (bigint) dev and inode text; every revalidation compares this. */
+function identityOf(info: BigIntStats): string {
   return `${String(info.dev)}:${String(info.ino)}`;
 }
 
 type DirectoryIdentityRead =
-  | { readonly kind: 'present'; readonly identity: string }
+  | {
+      readonly kind: 'present';
+      readonly identity: string;
+      /** Exact (unrounded) dev and inode, for the expected-directory check. */
+      readonly dev: bigint;
+      readonly ino: bigint;
+    }
   | { readonly kind: 'missing' }
   | { readonly kind: 'invalid' }
   | { readonly kind: 'error' };
@@ -173,9 +227,16 @@ async function readDirectoryIdentity(
   directory: string,
 ): Promise<DirectoryIdentityRead> {
   try {
-    const info = await lstat(directory);
+    const info = await lstat(directory, { bigint: true });
     return info.isDirectory()
-      ? { kind: 'present', identity: identityOf(info) }
+      ? {
+          kind: 'present',
+          // The exact text of identityOf: the revalidation reads admit repair
+          // writes, so they never compare rounded values.
+          identity: identityOf(info),
+          dev: info.dev,
+          ino: info.ino,
+        }
       : { kind: 'invalid' };
   } catch (error) {
     return errnoCode(error) === 'ENOENT'
@@ -254,8 +315,8 @@ async function revalidateIndexedScope(
   if (!current || current.createdAt !== createdAt) return false;
   try {
     const [scopeInfo, runsInfo] = await Promise.all([
-      lstat(scopeDirectory),
-      lstat(runsDirectory),
+      lstat(scopeDirectory, { bigint: true }),
+      lstat(runsDirectory, { bigint: true }),
     ]);
     return (
       scopeInfo.isDirectory() &&
@@ -278,9 +339,9 @@ async function revalidateAppManagedScope(
 ): Promise<boolean> {
   try {
     const [workspaceInfo, scopeInfo, runsInfo] = await Promise.all([
-      lstat(appWorkspaceDirectory),
-      lstat(scopeDirectory),
-      lstat(runsDirectory),
+      lstat(appWorkspaceDirectory, { bigint: true }),
+      lstat(scopeDirectory, { bigint: true }),
+      lstat(runsDirectory, { bigint: true }),
     ]);
     return (
       workspaceInfo.isDirectory() &&
@@ -368,9 +429,11 @@ async function revalidateWorkEntryScope(
   }
   try {
     const [workspaceInfo, scopeInfo, runsInfo] = await Promise.all([
-      appManaged ? lstat(appWorkspaceDirectory) : Promise.resolve(undefined),
-      lstat(scopeDirectory),
-      lstat(runsDirectory),
+      appManaged
+        ? lstat(appWorkspaceDirectory, { bigint: true })
+        : Promise.resolve(undefined),
+      lstat(scopeDirectory, { bigint: true }),
+      lstat(runsDirectory, { bigint: true }),
     ]);
     return (
       (!appManaged ||
@@ -427,8 +490,10 @@ async function workEntryScopeCandidates(
     const workspaceIdentity = appWorkspaceIdentity;
     candidates.push({
       runsDirectory,
+      expectedRunsDirectory: { dev: runsRead.dev, ino: runsRead.ino },
       scope: {
         projectId,
+        expectedRunsDirectory: { dev: runsRead.dev, ino: runsRead.ino },
         worktreeId: entry.id,
         identity: `${entry.createdAt}:${workspaceIdentity ?? 'workspace'}:${scopeIdentity}:${runsIdentity}`,
         runsDirectory,
@@ -483,8 +548,10 @@ async function appAdvisorGlobalCandidate(
   const runsIdentity = runsRead.identity;
   return {
     runsDirectory,
+    expectedRunsDirectory: { dev: runsRead.dev, ino: runsRead.ino },
     scope: {
       projectId,
+      expectedRunsDirectory: { dev: runsRead.dev, ino: runsRead.ino },
       worktreeId,
       identity: `${workspaceIdentity}:${scopeIdentity}:${runsIdentity}`,
       runsDirectory,
@@ -515,8 +582,8 @@ async function revalidateCoworkHomeScope(
     return false;
   try {
     const [scopeInfo, runsInfo] = await Promise.all([
-      lstat(scopeDirectory),
-      lstat(runsDirectory),
+      lstat(scopeDirectory, { bigint: true }),
+      lstat(runsDirectory, { bigint: true }),
     ]);
     return (
       scopeInfo.isDirectory() &&
@@ -550,8 +617,10 @@ async function coworkHomeCandidate(
   const runsIdentity = runsRead.identity;
   return {
     runsDirectory,
+    expectedRunsDirectory: { dev: runsRead.dev, ino: runsRead.ino },
     scope: {
       projectId,
+      expectedRunsDirectory: { dev: runsRead.dev, ino: runsRead.ino },
       worktreeId,
       identity: `${worktreeId}:${scopeIdentity}:${runsIdentity}`,
       runsDirectory,
@@ -649,8 +718,10 @@ async function indexedScopeCandidates(
       const identity = `${worktree.createdAt}:${scopeIdentity}:${runsIdentity}`;
       candidates.push({
         runsDirectory,
+        expectedRunsDirectory: { dev: runsRead.dev, ino: runsRead.ino },
         scope: {
           projectId,
+          expectedRunsDirectory: { dev: runsRead.dev, ino: runsRead.ino },
           worktreeId: worktree.uuid,
           identity,
           runsDirectory,
@@ -769,9 +840,11 @@ async function appManagedScopeCandidates(
         const runsIdentity = runsRead.identity;
         candidates.push({
           runsDirectory,
+          expectedRunsDirectory: { dev: runsRead.dev, ino: runsRead.ino },
           scope: {
             projectId,
             worktreeId,
+            expectedRunsDirectory: { dev: runsRead.dev, ino: runsRead.ino },
             identity: `${workspaceIdentity}:${scopeIdentity}:${runsIdentity}`,
             runsDirectory,
             revalidateScope: (): Promise<boolean> =>
@@ -802,17 +875,22 @@ export async function createStartupStreamRepairDiscovery(
   ) => Promise<ReadOnlyResult>,
 ): Promise<StartupStreamRepairDiscovery> {
   const scopes: DiscoveryScope[] = [];
+  const streamRecordCounts: Record<string, number> = {};
   let failed = 0;
   for (const candidate of candidates) {
     try {
       const result = await readOnly(candidate);
       if (result.missing) continue;
-      const provisionalRecordCount = result.records.reduce(
-        (count, record) => count + (record.version === 3 ? 1 : 0),
-        0,
-      );
-      if (provisionalRecordCount > 0)
+      // A damaged record fails the scope (the pass stays incomplete), but its
+      // healthy version 3 records are still repaired.
+      if ((result.damaged ?? 0) > 0) failed += 1;
+      const provisionalRecordCount = result.counts.v3;
+      if (provisionalRecordCount > 0) {
+        streamRecordCounts[
+          `${candidate.scope.projectId}/${candidate.scope.worktreeId}`
+        ] = provisionalRecordCount;
         scopes.push({ ...candidate.scope, provisionalRecordCount });
+      }
     } catch {
       failed += 1;
     }
@@ -825,6 +903,7 @@ export async function createStartupStreamRepairDiscovery(
     ),
     failed,
     complete: failed === 0,
+    streamRecordCounts,
   };
 }
 
@@ -863,16 +942,25 @@ export async function discoverStartupStreamRepairScopes(): Promise<JobDiscovery>
   const discovery = await createStartupStreamRepairDiscovery(
     candidates,
     async (candidate): Promise<ReadOnlyResult> => {
-      if (!candidate.runsDirectory) return { missing: true, records: [] };
-      const loaded = await new FileDelegationStorage(candidate.runsDirectory, {
+      if (!candidate.runsDirectory) return { missing: true, counts: { v3: 0 } };
+      // Version prefixes only: discovery needs no record bodies (CAN-7164).
+      // The count must open the directory discovery identified.
+      return new FileDelegationStorage(candidate.runsDirectory, {
         create: false,
-      }).loadReadOnly();
-      return loaded;
+        ...(candidate.expectedRunsDirectory
+          ? { expectedDirectory: candidate.expectedRunsDirectory }
+          : {}),
+      }).countVersionsReadOnly();
     },
   );
   if (!discovery.complete) complete = false;
   failed += discovery.failed;
-  return { scopes: discovery.scopes, failed, complete };
+  return {
+    scopes: discovery.scopes,
+    failed,
+    complete,
+    streamRecordCounts: discovery.streamRecordCounts,
+  };
 }
 
 export function createStartupStreamRepairJob(
@@ -891,9 +979,17 @@ export function createStartupStreamRepairJob(
     let failed = 0;
     let complete = true;
     let scopes: readonly StartupStreamRepairScope[] = [];
+    let streamRecordCounts: Readonly<Record<string, number>> | undefined;
+    let cutoff: number | undefined;
+    // The per-scope numbers of the last checkpoint (version 2 only): the
+    // version 3 records that a pass audited and covered.
+    let previous: Readonly<Record<string, number>> | undefined;
+    // The version 3 records that each scope's repair read observed.
+    const observedStream = new Map<string, number>();
     try {
       const discovery = await dependencies.discover();
       scopes = discovery.scopes;
+      streamRecordCounts = discovery.streamRecordCounts;
       discovered = scopes.length;
       failed += discovery.failed;
       complete = discovery.complete && discovery.failed === 0;
@@ -906,12 +1002,14 @@ export function createStartupStreamRepairJob(
       skipped += scopes.length;
       complete = false;
     } else {
-      let cutoff: number | undefined;
       try {
-        cutoff = await dependencies.readCheckpoint(passStartedAt);
+        const state = await dependencies.readRepairCheckpoint(passStartedAt);
+        cutoff = state?.cutoff;
+        previous = state?.scopes;
       } catch {
         // An unreadable checkpoint is a full-audit condition, not a failed pass.
         cutoff = undefined;
+        previous = undefined;
       }
       for (let index = 0; index < scopes.length; index += 1) {
         const scope = scopes[index];
@@ -921,8 +1019,19 @@ export function createStartupStreamRepairJob(
           complete = false;
           break;
         }
+        // Per-scope coverage: with version 2 counts, the saved cutoff applies
+        // only to a scope whose version 3 records the last checkpoint saved as
+        // audited and covered. Omitted scopes and scopes saved as zero in a
+        // previous checkpoint are audited in full. No v2 map: global cutoff.
+        const key = `${scope.projectId}/${scope.worktreeId}`;
+        const scopeCutoff =
+          previous === undefined || (previous[key] ?? 0) > 0
+            ? cutoff
+            : undefined;
         try {
-          const result = await dependencies.repairScope(scope, cutoff);
+          const result = await dependencies.repairScope(scope, scopeCutoff);
+          if (result.observedStreamRecords !== undefined)
+            observedStream.set(key, result.observedStreamRecords);
           repaired += result.repaired;
           failed += result.failed;
           if (result.skipped) {
@@ -939,7 +1048,41 @@ export function createStartupStreamRepairJob(
 
     if (complete && !stopped) {
       try {
-        await dependencies.writeCheckpoint(passStartedAt);
+        const discoveredStream = streamRecordCounts ?? {};
+        // Compare against the whole scan before bounding saved coverage.
+        // A real drop retains the cutoff. Dropped scopes are omitted so they
+        // receive a full audit if they return.
+        const streamDropped = Array.from(observedStream).some(
+          ([key, records]): boolean => records < (discoveredStream[key] ?? 0),
+        );
+        const dropped =
+          streamDropped ||
+          (streamRecordCounts !== undefined &&
+            previous !== undefined &&
+            Object.entries(previous).some(
+              ([key, records]): boolean =>
+                records > 0 && (discoveredStream[key] ?? 0) === 0,
+            ));
+        const counts =
+          streamRecordCounts === undefined
+            ? undefined
+            : boundStartupStreamRepairCheckpointScopes(
+                Object.entries(streamRecordCounts).filter(
+                  ([key, records]): boolean =>
+                    records > 0 &&
+                    (observedStream.get(key) ?? records) >= records,
+                ),
+              );
+        if (!dropped)
+          await dependencies.writeCheckpoint(
+            passStartedAt,
+            counts ? { scopes: counts } : undefined,
+          );
+        else if (cutoff !== undefined)
+          await dependencies.writeCheckpoint(passStartedAt, {
+            scopes: counts ?? {},
+            keepCutoff: cutoff,
+          });
       } catch {
         failed += 1;
       }
@@ -990,7 +1133,7 @@ let processJob: StartupStreamRepairJob | undefined;
 function defaultJob(): StartupStreamRepairJob {
   processJob ??= createStartupStreamRepairJob({
     discover: discoverStartupStreamRepairScopes,
-    readCheckpoint: readStartupStreamRepairCutoff,
+    readRepairCheckpoint: readStartupStreamRepairState,
     writeCheckpoint: writeStartupStreamRepairCheckpoint,
     repairScope: async (
       scope,

@@ -25,8 +25,23 @@ import {
 // behind the core boundary. It drives the real IPC handlers, client, outbox
 // file and encrypted account store on the suite's own data roots; only IPC
 // registration, the cloud base URL, the work-owner lookup, the replica fences
-// and fetch are replaced. Every credential here is a fake.
+// and fetch are replaced. Every credential here is a fake. Since B3a the IPC
+// handlers are projections over core.feedback.* on a real dispatcher, which
+// owns the local-only refusal and the memory access gate for every caller.
 import { app, safeStorage } from 'electron';
+import {
+  CanopyOperationError,
+  createCanopyDispatcher,
+} from '@canopy/core-runtime';
+import {
+  CORE_FEEDBACK_INSTRUCTION_DEFINITIONS,
+  CORE_FEEDBACK_QUERY_DEFINITIONS,
+  FEEDBACK_GRANTS,
+} from '@canopy/protocol/canopy-core/core';
+import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
+import type * as FeedbackAdapter from '../../canopy-runtime/core-feedback-adapter';
+import type { FeedbackDispatcher } from '../../ipc/turn-feedback';
 import {
   existsSync,
   mkdirSync,
@@ -53,9 +68,14 @@ import {
 import { getTurnFeedbackOutboxFilePath } from '../../lib/paths';
 import { resetCanopyCloudSessionCredential } from '../../canopy-cloud/session-status';
 import { registerTurnFeedbackHandlers } from '../../ipc/turn-feedback';
+import { RENDERER_RELAY_GRANTS } from '../../ipc/canopy-core-relay';
+import { RENDERER_RELAY_LIMITS } from '../../canopy-runtime/renderer-relay/relay';
 import { registerFeedbackHandlers } from '../../ipc/feedback';
 import { registerOrgMemoryHandlers } from '../../ipc/org-memory';
-import { subscribeTurnFeedbackFlush } from '../turn-feedback-client';
+import {
+  flushTurnFeedbackOutbox,
+  subscribeTurnFeedbackFlush,
+} from '../turn-feedback-client';
 
 type Handler = (event: unknown, ...args: unknown[]) => unknown;
 const handlers = new Map<string, Handler>();
@@ -71,24 +91,92 @@ jest.mock('../../canopy-cloud/config', () => ({
 }));
 const ORG = '11111111-1111-4111-8111-111111111111';
 const OTHER_ORG = '77777777-7777-4777-8777-777777777777';
+// A test may hold the work-owner lookup open to act while a rating waits on it.
+const mockWorkOwnerHold: { value: Promise<void>; reached: boolean } = {
+  value: Promise.resolve(),
+  reached: false,
+};
 jest.mock('../../agents/work-owner', () => ({
   ...jest.requireActual<typeof WorkOwner>('../../agents/work-owner'),
-  resolveAiCreditsScopeOwner: (): Promise<object> =>
-    Promise.resolve({ kind: 'organization', organizationId: ORG }),
+  resolveAiCreditsScopeOwner: async (): Promise<object> => {
+    mockWorkOwnerHold.reached = true;
+    await mockWorkOwnerHold.value;
+    return { kind: 'organization', organizationId: ORG };
+  },
 }));
-jest.mock('../../shared-containers/organization-snapshot-transition', () => ({
-  organizationSnapshotTransition:
-    (): ((persist: () => Promise<unknown>) => Promise<unknown>) =>
-    (persist: () => Promise<unknown>): Promise<unknown> =>
-      persist(),
+
+// The build profile the owner and the cloud chokepoint read.
+const mockLocalOnly = { value: false };
+jest.mock('../../local-only/profile', () => ({
+  ...jest.requireActual<object>('../../local-only/profile'),
+  isLocalOnlyBuild: (): boolean => mockLocalOnly.value,
 }));
-jest.mock('../../shared-containers/reconciliation-service', () => ({
-  getSharedContainerReconciliationService: (): object => ({
-    withReplicaPurgeFence: (
-      persist: () => Promise<unknown>,
-    ): Promise<unknown> => persist(),
-  }),
-}));
+
+let dispatcher: FeedbackDispatcher | null = null;
+/** core.feedback.* on a real dispatcher over the desktop adapter. */
+function feedbackDispatcher(): FeedbackDispatcher {
+  const { createCoreFeedbackAdapter } = jest.requireActual<
+    typeof FeedbackAdapter
+  >('../../canopy-runtime/core-feedback-adapter');
+  const owner = createCoreFeedbackAdapter();
+  return createCanopyDispatcher({
+    profile: 'core',
+    definitions: {
+      queries: CORE_FEEDBACK_QUERY_DEFINITIONS,
+      instructions: CORE_FEEDBACK_INSTRUCTION_DEFINITIONS,
+      streams: {},
+    },
+    handlers: {
+      queries: owner.queries,
+      instructions: owner.instructions,
+      streams: {},
+    },
+  });
+}
+// The IPC projections get this one dispatcher; it is built on first use.
+const projected = {
+  query: ((...args: Parameters<FeedbackDispatcher['query']>) =>
+    (dispatcher ??= feedbackDispatcher()).query(
+      ...args,
+    )) as FeedbackDispatcher['query'],
+  instruction: ((...args: Parameters<FeedbackDispatcher['instruction']>) =>
+    (dispatcher ??= feedbackDispatcher()).instruction(
+      ...args,
+    )) as FeedbackDispatcher['instruction'],
+};
+
+// The IPC window caller's grants (desktop-ipc-caller.ts): no feedback grant.
+const WINDOW_GRANTS: CanopyCallerDescriptor['grants'] = [
+  'worker.filesystem.read',
+  'core.workspace.read',
+  'core.chat.read',
+  'core.chat.write',
+  'core.worktree.read',
+];
+function relayCaller(
+  grants: CanopyCallerDescriptor['grants'],
+): CanopyCallerDescriptor {
+  return {
+    principalId: 'local-desktop-renderer:main',
+    clientInstanceId: 'renderer-relay:golden',
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop',
+    grants,
+  };
+}
+// The main window's relay caller: unnarrowed, it holds every grant the relay's
+// operations require (ipc/canopy-core-relay.ts, renderer-relay/relay.ts).
+const FEEDBACK_CALLER = relayCaller([...RENDERER_RELAY_GRANTS]);
+
+async function refusal(call: Promise<unknown>): Promise<string> {
+  try {
+    await call;
+  } catch (error) {
+    if (error instanceof CanopyOperationError) return error.payload.kind;
+    throw error;
+  }
+  throw new Error('expected a refusal');
+}
 
 const suiteRoot = realpathSync(mkdtempSync(join(tmpdir(), 'feedback-golden-')));
 const ISOLATED_DIRS = {
@@ -141,7 +229,8 @@ interface Sent {
 }
 type Reply = { status: number; json?: unknown } | 'offline';
 let sent: Sent[] = [];
-let serve: (request: Sent) => Reply = () => 'offline';
+// A reply may be held open to run a step while that request is in flight.
+let serve: (request: Sent) => Reply | Promise<Reply> = () => 'offline';
 
 async function signIn(entry: CanopyCloudAccountEntry | null): Promise<void> {
   await clearCanopyCloudAccount();
@@ -187,7 +276,7 @@ const UNBOUND_FEEDBACK_ID = '3e1c0f4b-5a6d-4b8c-9d9e-0f1a2b3c4d5e';
 const RATE = {
   clientUserMessageId: 'msg-1-1795150000000',
   clientChatId: 'chat-golden',
-  rating: 'down',
+  rating: 'down' as const,
   provider: 'claude',
   model: 'claude-golden',
   eventType: 'worktree_chat',
@@ -233,22 +322,21 @@ beforeAll(() => {
       workOwner: headers.get(AI_CREDITS_WORK_OWNER_HEADER),
     };
     sent.push(request);
-    const reply = serve(request);
-    if (reply === 'offline')
-      return Promise.reject(new TypeError('fetch failed'));
-    return Promise.resolve(
-      new Response(JSON.stringify(reply.json ?? {}), {
+    return Promise.resolve(serve(request)).then((reply) => {
+      if (reply === 'offline') throw new TypeError('fetch failed');
+      return new Response(JSON.stringify(reply.json ?? {}), {
         status: reply.status,
         headers: { 'content-type': 'application/json' },
-      }),
-    );
+      });
+    });
   });
-  registerTurnFeedbackHandlers();
+  registerTurnFeedbackHandlers(projected);
   registerFeedbackHandlers();
-  registerOrgMemoryHandlers();
+  registerOrgMemoryHandlers(projected);
 });
 
 beforeEach(async () => {
+  mockLocalOnly.value = false;
   sent = [];
   serve = (): Reply => 'offline';
   resetOutbox();
@@ -461,7 +549,7 @@ describe('turn feedback as the desktop serves it (CAN-4171)', () => {
       `GET /api/v1/feedback/turns?clientChatId=${RATE.clientChatId}`,
     ]);
 
-    // Another account on this machine neither sees nor clears it.
+    // Another account on this machine neither sees, amends nor clears it.
     await signIn(ACCOUNT_B);
     serve = (): Reply => ({ status: 200, json: { feedback: [] } });
     expect(
@@ -469,6 +557,19 @@ describe('turn feedback as the desktop serves it (CAN-4171)', () => {
         clientChatId: RATE.clientChatId,
       }),
     ).toEqual({ feedback: [] });
+    const queuedEntry = outbox()?.entries;
+    expect(
+      await invoke(IPC_CHANNELS.turnFeedbackDetail, {
+        clientUserMessageId: RATE.clientUserMessageId,
+        comment: 'not mine',
+      }),
+    ).toEqual({ recorded: false, queued: false });
+    expect(
+      await invoke(IPC_CHANNELS.turnFeedbackClear, {
+        clientUserMessageId: RATE.clientUserMessageId,
+      }),
+    ).toEqual({ cleared: true });
+    expect(outbox()?.entries).toEqual(queuedEntry);
     await signIn(ACCOUNT_A);
     expect(
       await invoke(IPC_CHANNELS.turnFeedbackClear, {
@@ -583,6 +684,43 @@ describe('turn feedback as the desktop serves it (CAN-4171)', () => {
       ['msg-a2', ACCOUNT_A.account?.id],
       ['msg-a3', ACCOUNT_A.account?.id],
     ]);
+  });
+
+  it('stops a flush when the account changes mid-run, so no later entry uploads under the new account', async () => {
+    serve = (): Reply => 'offline';
+    await signIn(null);
+    for (const id of ['msg-s1', 'msg-s2'])
+      await invoke(IPC_CHANNELS.turnFeedbackRate, {
+        ...RATE,
+        clientUserMessageId: id,
+      });
+    await signIn(ACCOUNT_A);
+
+    // The first upload is held open while another account signs in.
+    let release = (): void => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    sent = [];
+    serve = async (): Promise<Reply> => {
+      await held;
+      return { status: 200, json: { feedbackId: UNBOUND_FEEDBACK_ID } };
+    };
+    const flush = flushTurnFeedbackOutbox();
+    await until(() => sent.length === 1);
+    await signIn(ACCOUNT_B);
+    release();
+    await flush;
+
+    expect(
+      sent.map(({ method, body }) => [
+        method,
+        (body as { clientUserMessageId: string }).clientUserMessageId,
+      ]),
+    ).toEqual([['POST', 'msg-s1']]);
+    expect(outbox()?.entries.map((entry) => entry.clientUserMessageId)).toEqual(
+      ['msg-s2'],
+    );
   });
 });
 
@@ -745,6 +883,346 @@ describe('product and org-memory feedback as the desktop serves them (CAN-4171)'
       await invoke(IPC_CHANNELS.orgMemoryFeedbackSubmit, {
         ...request,
         organizationExternalId: undefined,
+      }),
+    ).toEqual({ recorded: false });
+    expect(sent).toEqual([]);
+  });
+});
+
+describe('core.feedback.* on the desktop dispatcher (CAN-4171 B3a)', () => {
+  const MEMORY = {
+    kind: 'memory_fact',
+    organizationExternalId: ORG,
+    searchId: '55555555-5555-4555-8555-555555555555',
+    factId: '66666666-6666-4666-8666-666666666666',
+    rating: 'like',
+  } as const;
+  const owner = (): FeedbackDispatcher => (dispatcher ??= feedbackDispatcher());
+
+  it('serves every operation with the IPC results, and lists only the contract fields', async () => {
+    serve = ({ method }): Reply => {
+      if (method === 'DELETE') return { status: 200, json: { deleted: true } };
+      if (method === 'GET')
+        return {
+          status: 200,
+          json: {
+            feedback: [
+              {
+                feedbackId: FEEDBACK_ID,
+                clientUserMessageId: RATE.clientUserMessageId,
+                rating: 'down',
+                hasComment: true,
+                comment: 'server-only text',
+                accountId: 'server-only id',
+                createdAt: '2026-11-20T00:00:00.000Z',
+                updatedAt: '2026-11-20T00:00:00.000Z',
+              },
+            ],
+          },
+        };
+      return { status: 200, json: { feedbackId: FEEDBACK_ID, recorded: true } };
+    };
+    const caller = { caller: FEEDBACK_CALLER };
+    expect(
+      await owner().instruction('core.feedback.turn.rate', RATE, caller),
+    ).toEqual({ recorded: true, queued: false, feedbackId: FEEDBACK_ID });
+    expect(
+      await owner().instruction(
+        'core.feedback.turn.update',
+        {
+          clientUserMessageId: RATE.clientUserMessageId,
+          feedbackId: FEEDBACK_ID,
+          reason: 'got-stuck',
+        },
+        caller,
+      ),
+    ).toEqual({ recorded: true, queued: false });
+    expect(
+      await owner().query(
+        'core.feedback.turn.list',
+        { clientChatId: RATE.clientChatId },
+        caller,
+      ),
+    ).toEqual({
+      feedback: [
+        {
+          feedbackId: FEEDBACK_ID,
+          clientUserMessageId: RATE.clientUserMessageId,
+          rating: 'down',
+          hasComment: true,
+          createdAt: '2026-11-20T00:00:00.000Z',
+          updatedAt: '2026-11-20T00:00:00.000Z',
+        },
+      ],
+    });
+    expect(
+      await owner().instruction(
+        'core.feedback.turn.delete',
+        {
+          clientUserMessageId: RATE.clientUserMessageId,
+          feedbackId: FEEDBACK_ID,
+        },
+        caller,
+      ),
+    ).toEqual({ cleared: true });
+    expect(
+      await owner().instruction('core.feedback.submit', MEMORY, {
+        ...caller,
+        metadata: { idempotencyKey: '88888888-8888-4888-8888-888888888888' },
+      }),
+    ).toEqual({ recorded: true });
+    expect(sent.map(({ method, path }) => `${method} ${path}`)).toEqual([
+      'POST /api/v1/feedback/turns',
+      `PATCH /api/v1/feedback/turns/${FEEDBACK_ID}`,
+      `GET /api/v1/feedback/turns?clientChatId=${RATE.clientChatId}`,
+      `DELETE /api/v1/feedback/turns/${FEEDBACK_ID}`,
+      `POST /api/v1/${BRAND.web.apiNamespace}/memory/feedback`,
+    ]);
+  });
+
+  it('keeps a long list within the row cap and the relay reply limit, dropping the first server rows before a queued rating', async () => {
+    await invoke(IPC_CHANNELS.turnFeedbackRate, RATE);
+    const list = async (
+      rows: number,
+      id: (n: number) => string,
+    ): Promise<{ clientUserMessageId: string }[]> => {
+      serve = (): Reply => ({
+        status: 200,
+        json: {
+          feedback: Array.from({ length: rows }, (_, n) => ({
+            feedbackId: id(n),
+            clientUserMessageId: id(n),
+            rating: 'up',
+            hasComment: false,
+            createdAt: '2026-11-20T00:00:00.000Z',
+            updatedAt: '2026-11-20T00:00:00.000Z',
+          })),
+        },
+      });
+      const { feedback } = await owner().query(
+        'core.feedback.turn.list',
+        { clientChatId: RATE.clientChatId },
+        { caller: FEEDBACK_CALLER },
+      );
+      expect(feedback.at(-1)?.clientUserMessageId).toBe(
+        RATE.clientUserMessageId,
+      );
+      expect(
+        Buffer.byteLength(JSON.stringify({ feedback })),
+      ).toBeLessThanOrEqual(RENDERER_RELAY_LIMITS.maxReplyBytes);
+      return feedback;
+    };
+    // Short rows: the row cap binds.
+    const short = await list(6_000, (n) => `msg-server-${n}`);
+    expect(short).toHaveLength(5_000);
+    expect(short[0]?.clientUserMessageId).toBe('msg-server-1001');
+    // Longest ids: the relay's reply limit binds first.
+    const long = await list(5_000, (n) => `${n}-`.padEnd(128, 'x'));
+    expect(long.length).toBeLessThan(5_000);
+  });
+
+  it('settles a rating for the account it was sent as, when another account signs in mid-request', async () => {
+    await invoke(IPC_CHANNELS.turnFeedbackRate, RATE);
+    expect(outbox()?.entries).toHaveLength(1);
+    let release = (): void => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    sent = [];
+    serve = async (): Promise<Reply> => {
+      await held;
+      return { status: 200, json: { feedbackId: FEEDBACK_ID } };
+    };
+    const rated = invoke(IPC_CHANNELS.turnFeedbackRate, RATE);
+    await until(() => sent.length === 1);
+    await signIn(ACCOUNT_B);
+    release();
+    expect(await rated).toEqual({
+      recorded: true,
+      queued: false,
+      feedbackId: FEEDBACK_ID,
+    });
+    expect(outbox()?.entries).toEqual([]);
+  });
+
+  it('neither sends nor queues a rating whose call was cancelled', async () => {
+    let release = (): void => undefined;
+    mockWorkOwnerHold.reached = false;
+    mockWorkOwnerHold.value = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const cancel = new AbortController();
+    const rated = owner().instruction('core.feedback.turn.rate', RATE, {
+      caller: FEEDBACK_CALLER,
+      signal: cancel.signal,
+    });
+    await until(() => mockWorkOwnerHold.reached);
+    cancel.abort();
+    expect(await refusal(rated)).toBe('cancelled');
+    release();
+    mockWorkOwnerHold.value = Promise.resolve();
+    // The handler runs on after the refusal; wait out an offline send and
+    // queue in full, so nothing it does lands in a later test.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(sent).toEqual([]);
+    expect(outbox()).toBeNull();
+  });
+
+  it('gives the main relay caller both feedback grants, and refuses a caller without them', async () => {
+    expect(RENDERER_RELAY_GRANTS).toEqual(
+      expect.arrayContaining([FEEDBACK_GRANTS.read, FEEDBACK_GRANTS.write]),
+    );
+    const window = { caller: relayCaller(WINDOW_GRANTS) };
+    const read = { caller: relayCaller([FEEDBACK_GRANTS.read]) };
+    for (const call of [
+      owner().instruction('core.feedback.turn.rate', RATE, window),
+      owner().instruction('core.feedback.turn.rate', RATE, read),
+      owner().instruction(
+        'core.feedback.turn.delete',
+        { clientUserMessageId: RATE.clientUserMessageId },
+        window,
+      ),
+      owner().query(
+        'core.feedback.turn.list',
+        { clientChatId: RATE.clientChatId },
+        window,
+      ),
+      owner().instruction('core.feedback.submit', MEMORY, {
+        ...window,
+        metadata: { idempotencyKey: '99999999-9999-4999-8999-999999999999' },
+      }),
+    ])
+      expect(await refusal(call)).toBe('permission_denied');
+    expect(sent).toEqual([]);
+    expect(outbox()).toBeNull();
+  });
+
+  it('refuses turn feedback in a local-only build at the owner, for IPC and the relay alike', async () => {
+    mockLocalOnly.value = true;
+    serve = (): Reply => ({ status: 200, json: { feedbackId: FEEDBACK_ID } });
+    expect(await invoke(IPC_CHANNELS.turnFeedbackRate, RATE)).toEqual({
+      recorded: false,
+      queued: false,
+    });
+    expect(
+      await refusal(
+        owner().instruction('core.feedback.turn.rate', RATE, {
+          caller: FEEDBACK_CALLER,
+        }),
+      ),
+    ).toBe('failed_precondition');
+    expect(sent).toEqual([]);
+    expect(outbox()).toBeNull();
+  });
+
+  it('neither amends nor queues a detail update whose call was cancelled mid-request', async () => {
+    await invoke(IPC_CHANNELS.turnFeedbackRate, RATE);
+    let release = (): void => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    sent = [];
+    serve = async (): Promise<Reply> => {
+      await held;
+      return { status: 503 };
+    };
+    const cancel = new AbortController();
+    const updated = owner().instruction(
+      'core.feedback.turn.update',
+      {
+        clientUserMessageId: RATE.clientUserMessageId,
+        feedbackId: FEEDBACK_ID,
+        comment: 'late note',
+      },
+      { caller: FEEDBACK_CALLER, signal: cancel.signal },
+    );
+    await until(() => sent.length === 1);
+    cancel.abort();
+    expect(await refusal(updated)).toBe('cancelled');
+    release();
+    // Wait out the 503 and its fallback in full, so nothing lands in a later test.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(outbox()?.entries[0]?.comment).toBeUndefined();
+  });
+
+  it('neither clears a queued rating nor deletes the hosted one for a cancelled delete', async () => {
+    serve = (): Reply => 'offline';
+    await invoke(IPC_CHANNELS.turnFeedbackRate, RATE);
+    expect(outbox()?.entries).toHaveLength(1);
+    sent = [];
+    const cancel = new AbortController();
+    const cleared = owner().instruction(
+      'core.feedback.turn.delete',
+      {
+        clientUserMessageId: RATE.clientUserMessageId,
+        feedbackId: FEEDBACK_ID,
+      },
+      { caller: FEEDBACK_CALLER, signal: cancel.signal },
+    );
+    cancel.abort();
+    expect(await refusal(cleared)).toBe('cancelled');
+    // The handler runs on after the refusal; wait it out in full.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(sent).toEqual([]);
+    expect(outbox()?.entries).toHaveLength(1);
+  });
+
+  it('answers cleared for a delete retried after the rating is gone, and not for another failure', async () => {
+    let deletes = 0;
+    serve = ({ method }): Reply =>
+      method !== 'DELETE'
+        ? 'offline'
+        : deletes++ === 0
+          ? { status: 200, json: { deleted: true } }
+          : { status: 404, json: { error: 'Not found' } };
+    const clear = (): Promise<unknown> =>
+      owner().instruction(
+        'core.feedback.turn.delete',
+        {
+          clientUserMessageId: RATE.clientUserMessageId,
+          feedbackId: FEEDBACK_ID,
+        },
+        { caller: FEEDBACK_CALLER },
+      );
+    expect(await clear()).toEqual({ cleared: true });
+    expect(await clear()).toEqual({ cleared: true });
+    serve = (): Reply => ({ status: 403, json: {} });
+    expect(await clear()).toEqual({ cleared: false });
+  });
+
+  it('checks organization access again on a same-key submit retry', async () => {
+    serve = (): Reply => ({ status: 200, json: { recorded: true } });
+    const retry = {
+      caller: FEEDBACK_CALLER,
+      metadata: { idempotencyKey: '13131313-1313-4131-8131-131313131313' },
+    };
+    expect(
+      await owner().instruction('core.feedback.submit', MEMORY, retry),
+    ).toEqual({ recorded: true });
+    // The same account loses memory search in the organization.
+    await signIn(
+      account('account-a', {
+        memorySearchOrganizationExternalIds: [OTHER_ORG],
+      }),
+    );
+    sent = [];
+    expect(
+      await owner().instruction('core.feedback.submit', MEMORY, retry),
+    ).toEqual({ recorded: false });
+    expect(sent).toEqual([]);
+  });
+
+  it('refuses memory feedback for an organization the account cannot search, at the owner', async () => {
+    await signIn(
+      account('account-c', {
+        memorySearchOrganizationExternalIds: [OTHER_ORG],
+      }),
+    );
+    serve = (): Reply => ({ status: 200, json: { recorded: true } });
+    expect(
+      await owner().instruction('core.feedback.submit', MEMORY, {
+        caller: FEEDBACK_CALLER,
+        metadata: { idempotencyKey: '12121212-1212-4121-8121-121212121212' },
       }),
     ).toEqual({ recorded: false });
     expect(sent).toEqual([]);

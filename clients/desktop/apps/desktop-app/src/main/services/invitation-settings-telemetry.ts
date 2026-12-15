@@ -1,6 +1,6 @@
 import type { SettingsWriteObserver } from './account-organization-settings';
 import { ORGANIZATION_SETTINGS_OPERATIONS } from '@canopy/protocol/settings/operations-organization';
-import { isDesktopPostHogOperationCaptureEnabled } from '@canopy/desktop-instrumentation/electron/main';
+import { isDesktopPostHogOperationCaptureEnabled } from '@canopy/desktop-instrumentation/node';
 import {
   recordInviteAcceptTelemetry,
   recordInviteSendTelemetry,

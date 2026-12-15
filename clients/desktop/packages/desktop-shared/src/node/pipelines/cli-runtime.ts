@@ -40,8 +40,10 @@ import {
   codexTranscriptEventsHaveAgentActivity,
   createCodexCapabilitySnapshotId,
   createCodexCapabilitySnapshotIds,
+  configureCodexRuntimeHostHooks,
   createCodexRuntimeService,
   CodexCapabilityStore,
+  getCodexRuntimeHostHooks,
   CodexHttpMcpProxyService,
   type CodexMcpLauncherCommand,
   type CodexStdioMcpLaunchRoute,
@@ -224,6 +226,14 @@ function getCliCodexRuntimeService(): CodexRuntimeService {
     .collectGarbage()
     .then(() => undefined)
     .catch(() => undefined);
+  const hooks = getCodexRuntimeHostHooks();
+  // CAN-10040: the share record, so the guard overrides only share-named
+  // marketplaces in the CLI's app-servers. A host that set it keeps its own.
+  if (!hooks.sharedPluginDataDir)
+    configureCodexRuntimeHostHooks({
+      ...hooks,
+      sharedPluginDataDir: getCanopyDataDir,
+    });
   cliCodexRuntimeService ??= createCodexRuntimeService({
     capabilityStore: cliCodexCapabilityStore,
     mcpLauncher,

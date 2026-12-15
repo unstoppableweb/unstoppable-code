@@ -22,6 +22,10 @@ import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
 import { validateWorktreeChatScope } from '../lib/validation';
 import { organizationProjectsAvailable } from '../local-only/hosted-features';
+import {
+  isWorkflowChatScope,
+  workflowScopePinnedOwner,
+} from '../pipeline-editor/workflow-scope-access';
 
 const PERSONAL_WORK_OWNER: WorkOwner = { kind: 'personal' };
 
@@ -86,8 +90,6 @@ export async function resolveWorkOwner(
   // CAN-8244 phase 01f1: a workflow assistant scope works for the owner
   // pinned when it was created, never for live navigation.
   if (projectId === PIPELINE_EDITOR_PROJECT_ID && worktreeId) {
-    const { isWorkflowChatScope, workflowScopePinnedOwner } =
-      await import('../pipeline-editor/workflow-scope-access');
     if (isWorkflowChatScope(projectId, worktreeId)) {
       const pinned = await workflowScopePinnedOwner(worktreeId);
       if (!pinned)
@@ -328,8 +330,4 @@ export async function resolveAiCreditsScopeOwner(
         context,
       )
     : undefined;
-}
-
-export function __resetSessionWorkOwnersForTests(): void {
-  sessionCaptures.clear();
 }

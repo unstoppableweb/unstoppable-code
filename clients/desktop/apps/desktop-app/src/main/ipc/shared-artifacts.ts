@@ -37,7 +37,7 @@ import {
   settleAgentShare,
 } from '../shared-artifacts/agent-shares';
 import {
-  createSharedArtifactPublisher,
+  getSharedArtifactPublisher,
   MAX_SHARED_ARTIFACT_UI_KEY_LENGTH,
 } from '../shared-artifacts/publish';
 import { registerIpcHandler } from './register';
@@ -111,7 +111,7 @@ function parse<T>(schema: z.ZodType<T>, value: unknown): T {
 export function registerSharedArtifactsHandlers(
   resolveSurface: (event: RendererRelayEvent) => RendererRelaySurfaceResolution,
 ): void {
-  const publisher = createSharedArtifactPublisher();
+  const publisher = getSharedArtifactPublisher();
   // The resolver throws for any sender that isn't one of this computer's
   // window pages (an iframe, a Remote Control window, anything unknown).
   const requireAppWindow = (event: RendererRelayEvent): void => {

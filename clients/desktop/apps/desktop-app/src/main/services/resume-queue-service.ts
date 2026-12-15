@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { RESUME_START_SPACING_MS } from '@canopy/desktop-shared/lib/usage-limit-resume-outlook';
 import type {
   ResumeQueueEntry,
   ResumeQueueItem,
@@ -462,7 +463,7 @@ export class ResumeQueueService {
         error = failure instanceof Error ? failure.message : String(failure);
       }
       await this.finish(entry.id, status, error);
-      this.nextStartAt = this.deps.now() + 10000;
+      this.nextStartAt = this.deps.now() + RESUME_START_SPACING_MS;
     } finally {
       this.busy = false;
       this.dispatchingId = undefined;

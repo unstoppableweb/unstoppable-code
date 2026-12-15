@@ -12,10 +12,7 @@ import { nativeImage, shell, type IpcMainInvokeEvent } from 'electron';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type { ChatImageBlockReadRequest } from '@canopy/desktop-shared/types';
 import { readChatTabsFile } from '../lib/chat-tabs-reader';
-import {
-  PIPELINE_EDITOR_PROJECT_ID,
-  SHARED_CONTAINER_VIEWER_PROJECT_ID,
-} from '@canopy/desktop-shared/types';
+import { PIPELINE_EDITOR_PROJECT_ID } from '@canopy/desktop-shared/types';
 import type {
   FileDocumentBytesRequest,
   FileDocumentBytesResponse,
@@ -58,20 +55,19 @@ import {
   selectedWorkflowSelectionRevisionNow,
   WorkflowChatScopeAccessError,
 } from '../pipeline-editor/workflow-scope-access';
-import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
+import {
+  remoteBridgeCommitGuard,
+  resolveRemoteBridgeSender,
+} from '../remote-control/host/bridge-window';
 import { isDaemonRoutableWindowSender } from '../canopy-runtime/daemon-routable-caller';
 import {
   validateAbsolutePath,
   validateId,
   validateMessageAnchorId,
 } from '../lib/validation';
-import {
-  assertPathOutsideSharedContainerReplicas,
-  assertWritableScope,
-} from '../lib/read-only-scope';
-import { readWorkspaceConfig } from '../lib/workspace-persistence';
+import { assertWritableScope } from '../lib/read-only-scope';
 import { getWorkspaceType } from '../lib/workspace-registry';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   WORKER_FILESYSTEM_GRANTS,
   type CanopyCallerDescriptor,
@@ -79,26 +75,24 @@ import {
 import {
   classifyFileContentKind,
   fileUrlToAbsolutePath,
-  hasGitPathSegment,
-  markdownLinkCandidatePath,
 } from '@canopy/core-runtime/node';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { toLegacyFileSaveError } from '../canopy-runtime/worker-filesystem-mutation-adapter';
 import { legacyOperationError } from '../canopy-runtime/daemon-error-carrier';
+import { legacyFilesReadUnavailable } from '../canopy-runtime/daemon-files-route';
 import { canonicalFileContent } from '@canopy/desktop-shared/file-content-projection';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { registerIpcHandler } from './register';
+import {
+  isWorkspaceNotFoundError,
+  readWorkspaceConfigForIpc,
+  type WorkspaceReadIpcOptions,
+} from './workspace-reads';
 import {
   secretSafeView,
   secretViewFileHoldsSecrets,
   SecretViewUnavailableError,
 } from '../agent-secrets/view-redaction';
-import {
-  readSharedContainerViewerFile,
-  resolveSharedContainerViewerFileForRead,
-} from '../shared-containers/read/viewer-root';
-import { getSharedContainerReader } from '../shared-containers/read/reader';
-import { resolveRemoteControlFileLink } from '../services/files-service';
 import { guardBotEntry, guardStoredBotPath } from '../bots/bot-entry-guard';
 
 type FileContentKind = FilePreviewResponse['kind'];
@@ -289,54 +283,8 @@ function createFileUrlFromAbsolutePath(pathValue: string): URL {
 export { fileUrlToAbsolutePath };
 
 /**
- * The sealed shared-container viewer keeps its no-follow replica reader; it
- * shares only the engine's link-to-path rule.
- */
-async function resolveViewerFileReference(
-  request: FileReferenceResolveRequest,
-): Promise<FileReferenceResolveResponse> {
-  const { roots } = await getFileBrowserRoots(
-    request.projectId,
-    request.worktreeId,
-  );
-  const resolvedPath = markdownLinkCandidatePath(
-    request.baseFilePath,
-    request.href,
-    roots.map((root) => ({
-      id: root.repoId,
-      name: root.repoName,
-      absolutePath: root.absolutePath,
-    })),
-  );
-  if (!resolvedPath || hasGitPathSegment(resolvedPath)) {
-    return null;
-  }
-  try {
-    const resolved = await resolveSharedContainerViewerFileForRead(
-      request.worktreeId,
-      resolvedPath,
-    );
-    const info = await getSharedContainerReader().store.lstatEntryForRead(
-      resolved.root.revisionRoot,
-      resolved.target,
-    );
-    if (info.isSymbolicLink() || (!info.isFile() && !info.isDirectory())) {
-      return null;
-    }
-    return {
-      absolutePath: resolved.target,
-      filename: basename(resolved.target),
-      kind: info.isDirectory() ? 'directory' : 'file',
-    };
-  } catch {
-    return null;
-  }
-}
-
-/**
  * `mode: 'transcript'` (CAN-5038): agent transcript link text matched to one
- * file across the roots, for `IpcCanopyClient`'s `file.resolveLink`. The
- * sealed viewer answers through the Portal resolver's replica branch.
+ * file across the roots, for `IpcCanopyClient`'s `file.resolveLink`.
  */
 async function resolveTranscriptFileReference(
   dispatcher: FilePreviewDispatcher,
@@ -344,32 +292,6 @@ async function resolveTranscriptFileReference(
   event: IpcMainInvokeEvent,
   request: FileReferenceResolveRequest,
 ): Promise<FileReferenceResolveResponse> {
-  if (request.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
-    const link = await resolveRemoteControlFileLink(request);
-    if (!link) return null;
-    const { rootMap } = await getFileBrowserRoots(
-      request.projectId,
-      request.worktreeId,
-    );
-    const root = rootMap.get(link.fileRootLocalId);
-    if (!root) return null;
-    const absolutePath = join(
-      root.absolutePath,
-      ...link.relativePath.split('/'),
-    );
-    const filename = basename(absolutePath);
-    return {
-      absolutePath,
-      filename,
-      kind: 'file',
-      canonical: {
-        fileRootId: link.fileRootLocalId,
-        relativePath: link.relativePath,
-        name: filename,
-        kind: 'file',
-      },
-    };
-  }
   const { canonicalResult, legacyResult } =
     await dispatcher.queryLinkResolveForLegacyIpc(
       {
@@ -412,8 +334,6 @@ async function resolveFileReference(
       event,
       request,
     );
-  if (request.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID)
-    return resolveViewerFileReference(request);
   const { legacyResult } = await dispatcher.queryLinkResolveForLegacyIpc(
     {
       scope: { workspaceId: request.projectId, worktreeId: request.worktreeId },
@@ -566,13 +486,24 @@ async function readChatImageBlock(
 async function buildAllowedSaveRoots(
   projectId: string,
   worktreeId: string,
+  workspaceRead?: WorkspaceReadIpcOptions,
 ): Promise<string[]> {
   const workspaceType = getWorkspaceType(projectId);
   if (workspaceType === 'multi-repo') {
-    const config = await readWorkspaceConfig(projectId);
+    let repos: ReadonlyArray<{ readonly id: string }> = [];
+    try {
+      const config = await readWorkspaceConfigForIpc(
+        projectId,
+        'ipc-file-preview',
+        workspaceRead,
+      );
+      repos = config.repos;
+    } catch (error) {
+      if (!isWorkspaceNotFoundError(error)) throw toLegacyFileSaveError(error);
+    }
     const roots: string[] = [
       resolveWorktreeCwd(projectId, worktreeId),
-      ...config.repos.map((repo) =>
+      ...repos.map((repo) =>
         getWorkspaceWorktreeRepoDir(projectId, worktreeId, repo.id),
       ),
     ];
@@ -708,61 +639,10 @@ async function readTextContent(
   };
 }
 
-async function readViewerFileContent(
-  request: FileContentRequest,
-): Promise<FileContentResponse> {
-  const opened = await readSharedContainerViewerFile(
-    request.workspaceTarget?.worktreeId ?? '',
-    request.absolutePath,
-  );
-  const kind = classifyExtension(request.absolutePath);
-  if (kind === 'unsupported') {
-    return buildUnsupportedResponse(
-      opened.filename,
-      opened.sizeBytes,
-      opened.modifiedAtMs,
-    );
-  }
-  if (kind === 'image') {
-    if (opened.sizeBytes > MAX_IMAGE_BYTES) {
-      return buildUnsupportedResponse(
-        opened.filename,
-        opened.sizeBytes,
-        opened.modifiedAtMs,
-      );
-    }
-    const mime =
-      IMAGE_MIME_MAP[extname(request.absolutePath).toLowerCase()] ??
-      'application/octet-stream';
-    return {
-      kind: 'image',
-      content: `data:${mime};base64,${opened.bytes.toString('base64')}`,
-      filename: opened.filename,
-      sizeBytes: opened.sizeBytes,
-      truncated: false,
-      modifiedAtMs: opened.modifiedAtMs,
-    };
-  }
-  const slice = opened.bytes.subarray(0, MAX_FULL_TEXT_BYTES);
-  if (slice.includes(0)) {
-    return buildUnsupportedResponse(
-      opened.filename,
-      opened.sizeBytes,
-      opened.modifiedAtMs,
-    );
-  }
-  return {
-    kind,
-    content: slice.toString('utf8'),
-    filename: opened.filename,
-    sizeBytes: opened.sizeBytes,
-    truncated: opened.sizeBytes > MAX_FULL_TEXT_BYTES,
-    modifiedAtMs: opened.modifiedAtMs,
-  };
-}
-
 /** The legacy text of a canonical read failure: its runtime cause, as before. */
 export function rethrowLegacyFileReadError(error: unknown): never {
+  const outage = legacyFilesReadUnavailable(error);
+  if (outage) throw outage;
   if (error instanceof CanopyOperationError) {
     if (error.runtimeCause instanceof Error) throw error.runtimeCause;
     throw legacyOperationError(error);
@@ -780,6 +660,14 @@ type FilePreviewDispatcher = Pick<
 >;
 
 /**
+ * A scoped read naming only its root and a path inside it, never this
+ * computer's path, as a browser sends it (CAN-8398 R-a).
+ */
+type FileOnlyContentRequest = Omit<FileContentRequest, 'absolutePath'> & {
+  absolutePath?: undefined;
+};
+
+/**
  * The scoped workspace branch: a projection over
  * `worker.filesystem.file.read` on the desktop dispatcher (CAN-4099).
  */
@@ -787,7 +675,7 @@ async function readScopedFileContent(
   dispatcher: FilePreviewDispatcher,
   resolveCaller: DesktopIpcCallerResolver,
   event: IpcMainInvokeEvent,
-  request: FileContentRequest,
+  request: FileContentRequest | FileOnlyContentRequest,
   target: ShowFilesWorkspaceTarget,
 ): Promise<FileContentResponse> {
   validateId(target.projectId, 'projectId');
@@ -800,7 +688,9 @@ async function readScopedFileContent(
             workspaceId: target.projectId,
             worktreeId: target.worktreeId,
           },
-          absolutePath: request.absolutePath,
+          ...(request.absolutePath !== undefined && {
+            absolutePath: request.absolutePath,
+          }),
           ...(request.file && {
             file: {
               fileRootId: request.file.fileRootId,
@@ -866,12 +756,16 @@ export async function readLocalFileContent(
  * isn't one of the worktree's.
  */
 async function viewedFilePath(request: {
-  absolutePath: string;
+  absolutePath?: string;
   workspaceTarget?: { projectId: string; worktreeId: string };
   file?: { fileRootId: string; relativePath: string };
 }): Promise<string> {
   const target = request.workspaceTarget;
-  if (!request.file || !target) return request.absolutePath;
+  if (!request.file || !target) {
+    if (request.absolutePath === undefined)
+      throw new SecretViewUnavailableError();
+    return request.absolutePath;
+  }
   const { roots } = await getFileBrowserRoots(
     target.projectId,
     target.worktreeId,
@@ -886,7 +780,7 @@ async function viewedFilePath(request: {
 function withSecretSafeView<
   Event,
   Request extends {
-    absolutePath: string;
+    absolutePath?: string;
     workspaceTarget?: { projectId: string; worktreeId: string };
     file?: { fileRootId: string; relativePath: string };
   },
@@ -898,10 +792,13 @@ function withSecretSafeView<
     const response = await handler(event, request);
     if (!response.content) return response;
     const viewed = await viewedFilePath(request);
-    const paths =
-      viewed === request.absolutePath
-        ? [viewed]
-        : [viewed, request.absolutePath];
+    const paths = [
+      ...new Set(
+        [viewed, request.absolutePath].filter(
+          (path): path is string => path !== undefined,
+        ),
+      ),
+    ];
     if (
       response.kind !== 'text' &&
       response.kind !== 'markdown' &&
@@ -1012,7 +909,6 @@ export function registerFilePreviewHandlers(
     IPC_CHANNELS.fileShowInFinder,
     async (_event, request: ShowInFinderRequest): Promise<void> => {
       if (request.projectId) assertWritableScope(request.projectId);
-      await assertPathOutsideSharedContainerReplicas(request.absolutePath);
       const allowedPath = await resolveAllowedShowInFinderPath(request);
       shell.showItemInFolder(allowedPath);
     },
@@ -1130,41 +1026,6 @@ export function registerFilePreviewHandlers(
         };
       }
       const maxBytes = documentPreviewMaxBytes(request.absolutePath);
-      if (
-        request.workspaceTarget?.projectId ===
-        SHARED_CONTAINER_VIEWER_PROJECT_ID
-      ) {
-        try {
-          const opened = await readSharedContainerViewerFile(
-            request.workspaceTarget.worktreeId,
-            request.absolutePath,
-          );
-          if (opened.sizeBytes > maxBytes) {
-            return {
-              status: 'too-large',
-              maxBytes,
-              sizeBytes: opened.sizeBytes,
-            };
-          }
-          // A shared folder's document holding an agent secret value is
-          // refused like a local one.
-          await secretSafeView({
-            kind: 'bytes',
-            bytes: opened.bytes,
-            paths: [request.absolutePath],
-          });
-          return {
-            status: 'ready',
-            bytes: Uint8Array.from(opened.bytes),
-            filename: opened.filename,
-            sizeBytes: opened.sizeBytes,
-            modifiedAtMs: opened.modifiedAtMs,
-          };
-        } catch (error) {
-          if (getErrorCode(error) === 'ENOENT') return { status: 'missing' };
-          throw error;
-        }
-      }
       let fileHandle: FileHandle | undefined;
       try {
         const opened = await openWorkspaceDocumentFile(request);
@@ -1238,22 +1099,24 @@ export function registerFilePreviewHandlers(
     withSecretSafeView(
       async (
         event,
-        request: FileContentRequest,
+        request: FileContentRequest | FileOnlyContentRequest,
       ): Promise<FileContentResponse> => {
-        validateAbsolutePath(request.absolutePath, 'absolutePath');
-        if (
-          request.workspaceTarget?.projectId ===
-          SHARED_CONTAINER_VIEWER_PROJECT_ID
-        ) {
-          try {
-            return await readViewerFileContent(request);
-          } catch (error) {
-            if (getErrorCode(error) === 'ENOENT') {
-              return buildMissingResponse(basename(request.absolutePath));
-            }
-            throw error;
-          }
+        const target = request.workspaceTarget;
+        const requestPath = request.absolutePath;
+        if (requestPath === undefined) {
+          // A scoped read may name only its file, read by the dispatcher
+          // (CAN-8398 R-a); every other read still names its path.
+          if (request.file && target && request.allowedRoot === undefined)
+            return readScopedFileContent(
+              dispatcher,
+              resolveCaller,
+              event,
+              request,
+              target,
+            );
+          throw new Error('Invalid absolutePath: must be an absolute path');
         }
+        validateAbsolutePath(requestPath, 'absolutePath');
         if (
           request.allowedRoot !== 'codex-generated-images' &&
           request.workspaceTarget
@@ -1268,7 +1131,7 @@ export function registerFilePreviewHandlers(
         }
         // BOTS-49: an unscoped read of a custom Bot's folder needs an active
         // Bot and never reaches through a link.
-        let absolutePath = await guardStoredBotPath(request.absolutePath);
+        let absolutePath = await guardStoredBotPath(requestPath);
         let fileHandle: FileHandle | undefined;
         let fileStat: Stats;
         try {
@@ -1339,6 +1202,14 @@ export function registerFilePreviewHandlers(
       event,
       request: SaveFileContentRequest,
     ): Promise<SaveFileContentResponse> => {
+      // Authenticate synchronously before any await so a mid-request navigation
+      // does not detach `event.senderFrame` or touch target reservations.
+      let caller: CanopyCallerDescriptor;
+      try {
+        caller = resolveCaller(event);
+      } catch (error) {
+        throw toLegacyFileSaveError(error);
+      }
       const { withWorkspaceTargetRuntimeStartReservation } =
         await import('../lib/workspace-target-exclusion');
       return withWorkspaceTargetRuntimeStartReservation(
@@ -1357,6 +1228,7 @@ export function registerFilePreviewHandlers(
             const roots = await buildAllowedSaveRoots(
               request.projectId,
               request.worktreeId,
+              { dispatcher, caller },
             );
             const { touchWorkspaceTarget } =
               await import('../lib/workspace-activity');
@@ -1386,15 +1258,10 @@ export function registerFilePreviewHandlers(
             throw new Error('File content cannot contain null bytes');
           }
 
-          let caller: CanopyCallerDescriptor;
-          try {
-            caller = resolveCaller(event);
-          } catch (error) {
-            throw toLegacyFileSaveError(error);
-          }
           const allowedRoots = await buildAllowedSaveRoots(
             request.projectId,
             request.worktreeId,
+            { dispatcher, caller },
           );
           const resolvedSavePath = await ensureFileIsWithinAllowedRoots(
             request.absolutePath,
@@ -1439,17 +1306,23 @@ export function registerFilePreviewHandlers(
             {
               caller: { ...caller, grants: [WORKER_FILESYSTEM_GRANTS.write] },
             },
+            // CAN-9912: a paired controller's save goes to the daemon only
+            // while its session may still commit, or is refused.
+            {
+              sender: event.sender,
+              mayCommit: remoteBridgeCommitGuard(event.sender),
+            },
           );
-          if (saved === 'unrouted') {
-            // Save-only roots, unresolved managed targets, unreadable roots
-            // and POSIX names the write path check refuses keep the direct
-            // write (CAN-4100 debt).
-            const { touchWorkspaceTarget } =
-              await import('../lib/workspace-activity');
-            await touchWorkspaceTarget(request.projectId, request.worktreeId);
-            await writeFile(resolvedSavePath, request.content, 'utf8');
-          }
-          // Stat after the write, as before: the renderer's next stamp.
+          if (saved !== 'unrouted')
+            return { filename: basename(request.absolutePath), ...saved };
+          // Save-only roots, unresolved managed targets, unreadable roots
+          // and POSIX names the write path check refuses keep the direct
+          // write (CAN-4100 debt).
+          const { touchWorkspaceTarget } =
+            await import('../lib/workspace-activity');
+          await touchWorkspaceTarget(request.projectId, request.worktreeId);
+          await writeFile(resolvedSavePath, request.content, 'utf8');
+          // Only the direct write lacks a worker stamp.
           const savedStat = await stat(resolvedSavePath);
           return {
             filename: basename(request.absolutePath),

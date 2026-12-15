@@ -1,6 +1,9 @@
 'use client';
 
-import type { ItemHarnessInstalls } from '@canopy/protocol/plugins';
+import type {
+  HarnessCompatibility,
+  ItemHarnessInstalls,
+} from '@canopy/protocol/plugins';
 import type { PluginMcpNavigationTarget } from '@canopy/ui-shared/components';
 import {
   linkRecordedError,
@@ -19,6 +22,7 @@ import {
 } from 'react';
 import type {
   BuiltInProviderInstallStatus,
+  HarnessCompatibilityHarness,
   MarketplacePluginExternalSource,
   PluginMcpServerInfo,
   PluginProvider,
@@ -64,7 +68,12 @@ import {
   useDetailActionSlots,
   type DetailMoreMenuItem,
 } from '@canopy/ui-shared/components';
-import type { MarketplaceShareAction } from '@canopy/ui-shared/lib';
+import {
+  ownHarnessSource,
+  scannedAppConnectors,
+  type MarketplaceShareAction,
+  type WorksWithSource,
+} from '@canopy/ui-shared/lib';
 import type { HostAction } from '@canopy/ui-shared/lib/host-action';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
@@ -203,6 +212,14 @@ export interface PluginDetailHostProps {
      */
     error?: ReactNode;
   }) => JSX.Element;
+  /**
+   * Codex installs this listing itself (an official Codex plugin), so Add
+   * runs the provider install for Codex, its refusals show as sent, and no
+   * Works with row offers the provider install. `takeStart` answers true once,
+   * when the page should start the Add itself; the host keeps that answer,
+   * because this component unmounts while the plugin's row is missing.
+   */
+  codexNativeAdd?: { readonly takeStart: () => boolean };
   headerIcon?: ReactNode;
   /** Page hosts own an h1; nested desktop panels retain the default h2. */
   titleAs?: 'h1' | 'h2';
@@ -226,6 +243,12 @@ export interface PluginDetailHostProps {
   statusContent?: ReactNode;
   /** Where the plugin runs, one row per harness, after the Status row. */
   harnessRows?: readonly PluginHarnessConnectionRow[];
+  /**
+   * The rating sessions load the plugin by (`pluginHarnessCompatibility`),
+   * for Works with's support labels: never the catalog's own, which can call
+   * a harness native that loads a converted copy.
+   */
+  harnessCompatibility?: HarnessCompatibility;
   /** The "Shared by you" section, after the install area. */
   sharedContent?: ReactNode;
   /**
@@ -252,9 +275,18 @@ export interface PluginDetailHostProps {
   /**
    * New Customize: installs the native copies an installed plugin is
    * missing for harnesses a copy would serve. Omit where the host can't, and
-   * those rows only say what Add brings.
+   * those rows only say what Add brings. Called with the harnesses whose rows
+   * offered that Add.
    */
-  onAddHarnessCopies?: () => void;
+  onAddHarnessCopies?: (
+    promised: readonly HarnessCompatibilityHarness[],
+  ) => void;
+  /**
+   * The harnesses the host knows are not set up (CAN-9849): their Works with
+   * rows say why instead of promising a copy an Add can't install. Omit
+   * where the host can't tell.
+   */
+  harnessesNotSetUp?: readonly HarnessCompatibilityHarness[];
   /** Installed MCP rows hidden behind this plugin; each opens its settings. */
   bundledServerRows?: readonly UnifiedEntryBundledServerRow[];
   relatedItems?: readonly PluginDetailRelatedItem[];
@@ -381,6 +413,7 @@ function useBuiltInInstall(
   plugin: PluginDetailHostPlugin,
   onInstall: PluginDetailHostProps['onInstall'],
   onPluginUpdated: PluginDetailHostProps['onPluginUpdated'],
+  codexNative: boolean,
 ): BuiltInInstall {
   const [installing, setInstalling] = useState<PluginProvider[] | null>(null);
   const [message, setMessage] = useState<BuiltInInstall['message']>(null);
@@ -458,7 +491,10 @@ function useBuiltInInstall(
       setMessage({
         tone: 'error',
         ...(recordedErrorOf(error) ? { recorded: true as const } : {}),
-        text: `Could not install plugin: ${errorMessage(error)}`,
+        // Codex may have added it all the same, so the host's text stands alone.
+        text: codexNative
+          ? errorMessage(error)
+          : `Could not install plugin: ${errorMessage(error)}`,
       });
     } finally {
       setInstalling(null);
@@ -505,6 +541,7 @@ export function PluginDetailHost({
   idlePrimaryAction,
   renderPrimaryAction,
   renderProviderCatalog,
+  codexNativeAdd,
   headerIcon,
   titleAs = 'h2',
   authorDisplay,
@@ -517,6 +554,7 @@ export function PluginDetailHost({
   worksWithNotice,
   statusContent,
   harnessRows,
+  harnessCompatibility,
   sharedContent,
   mcpServerHealth,
   installContent,
@@ -525,6 +563,7 @@ export function PluginDetailHost({
   alternatives,
   onOpenEntryId,
   onAddHarnessCopies,
+  harnessesNotSetUp,
   bundledServerRows,
   relatedItems = [],
   relatedContent,
@@ -543,8 +582,29 @@ export function PluginDetailHost({
   const [installError, setInstallError] = useState('');
   const [compatError, setCompatError] = useState('');
   const [compatBusy, setCompatBusy] = useState(false);
-  const builtIn = useBuiltInInstall(plugin, onInstall, onPluginUpdated);
+  const builtIn = useBuiltInInstall(
+    plugin,
+    onInstall,
+    onPluginUpdated,
+    codexNativeAdd !== undefined,
+  );
   const providerAddInFlight = useRef(false);
+  const installToProviders = (): void => {
+    if (
+      !onInstall ||
+      builtIn.installable.length === 0 ||
+      builtIn.installing !== null ||
+      providerAddInFlight.current
+    )
+      return;
+    providerAddInFlight.current = true;
+    void builtIn.install(builtIn.installable).finally(() => {
+      providerAddInFlight.current = false;
+    });
+  };
+  useEffect(() => {
+    if (codexNativeAdd?.takeStart()) installToProviders();
+  });
   const actionSlots = useDetailActionSlots();
   // Rows bodies offer to the ⋯ menu (the web install panel's Reinstall).
   const contributedMore = useDetailMoreItemContributions();
@@ -634,12 +694,26 @@ export function PluginDetailHost({
           alternatives,
           onOpenEntryId,
           onAddHarnessCopies,
+          harnessesNotSetUp,
         )
       : undefined;
   for (const entryId of discoveryTable?.usedCopies ?? [])
     usedAlternatives.add(entryId);
   const mcpServerVia = discoveryTable?.mcpServerVia ?? [];
-  const linkedHarnessRows =
+  const worksWithSource: WorksWithSource | undefined = sourceName
+    ? {
+        marketplace: {
+          name: sourceName,
+          ...(onOpenSource ? { onOpen: onOpenSource } : {}),
+        },
+        compatibility: harnessCompatibility,
+        // Codex is the harness that runs them, so its own version says.
+        appConnectors: scannedAppConnectors(
+          plugin.facets?.codex?.details ?? plugin.details,
+        ),
+      }
+    : undefined;
+  const linkedRows =
     discoveryTable?.rows ??
     harnessRows?.map((row) => {
       if (
@@ -662,6 +736,12 @@ export function PluginDetailHost({
         },
       };
     });
+  const linkedHarnessRows = linkedRows?.map((row) =>
+    // Another copy serves this harness; its row already names that copy.
+    'support' in row && row.support === 'copy'
+      ? row
+      : { ...row, ...ownHarnessSource(row, worksWithSource) },
+  );
   const otherAlternatives = alternatives?.filter(
     (alternative) =>
       !alternative.marketplaceVariant &&
@@ -786,20 +866,10 @@ export function PluginDetailHost({
   // right of the chrome row on the overview and member views alike.
   const canInstall = onInstall !== undefined;
   const showInstallPrompt = canInstall && needsInstall;
-  const builtInPanel = plugin.builtIn === true || plugin.curated === true;
-  const installToProviders = (): void => {
-    if (
-      !canInstall ||
-      builtIn.installable.length === 0 ||
-      builtIn.installing !== null ||
-      providerAddInFlight.current
-    )
-      return;
-    providerAddInFlight.current = true;
-    void builtIn.install(builtIn.installable).finally(() => {
-      providerAddInFlight.current = false;
-    });
-  };
+  const builtInPanel =
+    plugin.builtIn === true ||
+    plugin.curated === true ||
+    codexNativeAdd !== undefined;
   if (renderProviderCatalog && builtInPanel && !showInstallPrompt)
     return renderProviderCatalog({
       onInstall: installToProviders,
@@ -952,11 +1022,16 @@ export function PluginDetailHost({
   };
   // The Works with table is where a provider install starts, so the built-in
   // install lives on its row rather than in a second table.
-  const harnessRowsWithActions = linkedHarnessRows?.map((plain) => {
-    const row = plain.id === 'codex' ? withCodexCompat(plain) : plain;
+  const readRows = linkedHarnessRows?.map((plain) =>
+    plain.id === 'codex' ? withCodexCompat(plain) : plain,
+  );
+  const anyHarnessInstalled =
+    readRows?.some((row) => row.installation === 'Installed') ?? false;
+  const harnessRowsWithActions = readRows?.map((row) => {
     // A host that owns installation (the Portal's install panel) installs
     // there, so the rows offer no built-in install of their own.
-    if (!canInstall || !builtInPanel || installContent) return row;
+    if (!canInstall || !builtInPanel || installContent || codexNativeAdd)
+      return row;
     // Another copy serves this harness; its own page installs it.
     if ('support' in row && row.support === 'copy') return row;
     // Cursor and OpenCode load the Claude package when there is one, else the
@@ -972,14 +1047,28 @@ export function PluginDetailHost({
     if (!provider?.available || row.installation === 'Not supported')
       return row;
     const label = providerLabel(provider.provider);
+    const installing = builtIn.installing?.includes(provider.provider) === true;
+    // A plain Add only where the row's own app is missing a plugin another
+    // harness has. Cursor's row names the app it installs to; a row the app
+    // recorded itself, or whose converted copy failed, isn't missing it.
+    const plainAdd =
+      direct !== undefined &&
+      !provider.installed &&
+      row.installation === 'Not installed' &&
+      !(direct === 'codex' && compatibilityError !== '') &&
+      anyHarnessInstalled;
     return {
       ...row,
       alternative: {
-        label: builtIn.installing?.includes(provider.provider)
-          ? `Installing to ${label}…`
-          : provider.installed
-            ? `Reinstall in ${label}`
-            : `Install to ${label}`,
+        label: plainAdd
+          ? installing
+            ? 'Adding…'
+            : 'Add'
+          : installing
+            ? `Installing to ${label}…`
+            : provider.installed
+              ? `Reinstall in ${label}`
+              : `Install to ${label}`,
         iconOnly: provider.installed,
         onOpen: (): void => {
           if (builtIn.installing === null)

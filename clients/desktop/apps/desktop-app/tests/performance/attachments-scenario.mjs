@@ -14,6 +14,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { crc32, deflateSync } from 'node:zlib';
 import { expect } from '@playwright/test';
+import { openActivitySectionTab } from '../electron/workflowRunsSection.mjs';
 import { signInRealCloudAccount } from './cloud-sign-in.mjs';
 
 /*
@@ -22,8 +23,8 @@ import { signInRealCloudAccount } from './cloud-sign-in.mjs';
  * Opt-in. Two Cowork projects: a small one that is open at the start, and one
  * whose attachments folder holds ATTACHMENTS_PICTURES pictures of mixed sizes
  * and ATTACHMENTS_FILES other files. The measured window opens the large
- * project's work entry from the small one with the Activity rail's
- * Attachments section showing, waits until the section settles, then
+ * project's work entry from the small one with its Attachments section tab
+ * showing, waits until the section settles, then
  * wheel-scrolls the section to its end and back at a fixed step and cadence.
  * The section lists rows and reads no file's picture; the scenario counts
  * the `file:read-preview` calls main receives meanwhile, failed ones too,
@@ -55,7 +56,7 @@ const SETTLE_QUIET_MS = 500;
 const SETTLE_TIMEOUT_MS = 180_000;
 const CREATED_AT = '2026-11-10T12:00:00.000Z';
 const ITEM = '[data-testid="workspace-attachments-item"]';
-const SECTION = '[data-testid="activity-section-attachments"]';
+const SECTION = '[data-testid="activity-card-section-attachments"]';
 const SMALL = Object.freeze({
   workspace: 'perf-attachments-small',
   entry: 'perf-attachments-small-entry',
@@ -313,16 +314,9 @@ async function expandProject(page, project) {
     .waitFor({ state: 'visible', timeout: 15_000 });
 }
 
-/** The Activity rail open on the Attachments section, its items showing. */
+/** The Attachments section open as its own tab, its items showing. */
 async function showAttachments(page) {
-  const section = page.locator(SECTION);
-  if (!(await section.isVisible().catch(() => false))) {
-    await page
-      .getByTestId('panel-group-group-activity')
-      .getByTestId('panel-group-expand-group-activity')
-      .click({ timeout: 10_000 });
-  }
-  await section.waitFor({ state: 'visible', timeout: 30_000 });
+  const section = await openActivitySectionTab(page, 'attachments');
   try {
     await page
       .locator(ITEM)
@@ -451,9 +445,9 @@ export function attachmentsScenarios({
         await expandProject(page, SMALL);
         await expandProject(page, LARGE);
         await countPreviewReads(electronApp);
-        // Each work entry keeps its own panel layout: open the Activity rail
-        // in the large one too, as a returning user's layout would have it,
-        // so the measured open shows the section without opening the rail.
+        // Each work entry keeps its own panel layout: open the Attachments
+        // tab in the large one too, as a returning user's layout would have
+        // it, so the measured open shows the section without opening it.
         await page.getByTestId(`sidebar-work-entry-${LARGE.entry}`).click();
         await page
           .getByText(LARGE.text)

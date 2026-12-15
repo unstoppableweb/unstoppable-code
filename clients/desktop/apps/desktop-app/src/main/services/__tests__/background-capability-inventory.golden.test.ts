@@ -8,7 +8,20 @@
  * refuses by itself; a plugin it can't decode is missing.
  * An organization's shared connection is in no local inventory: it is
  * authorized by its organization, so a watcher in that organization arms.
+ *
+ * CAN-9911 R1: the daemon's resource context guard. Main's policy service and
+ * the daemon's copy of its account and membership check answer the same
+ * verdicts on the same inputs; the daemon guard checks a local Collection's
+ * management on its own workspace context and fails closed when its account
+ * epoch moves; core.catalog.entry delete and the management read run it
+ * before any effect; and main reads the daemon's typed refusal as its own,
+ * recording resource_context_denied.
+ *
+ * CAN-9911 S-E2: the daemon also serves the entry read and upsert behind the
+ * guard and a fence on its own account epoch, declines to main what only main
+ * can check, and main's own check before the send is gone (cutover).
  */
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type * as WorkspacePersistence from '../../lib/workspace-persistence';
@@ -29,7 +42,10 @@ jest.mock('../../skills/skill-service', () => ({
 import { backgroundExecutionDeniedMessage } from '@canopy/desktop-shared/node/background-execution-context';
 import {
   decideResourceContext,
+  normalizeResourceContextSubjectName,
+  type InstallReceipt,
   type ResourceContextDecision,
+  type ResourceContextInput,
 } from '@canopy/execution-engine/lib/resource-context-policy';
 import { createBackgroundCapabilityResolver } from '../background-capability-context';
 import { authorizeBackgroundExecution } from '../background-execution-context';
@@ -62,6 +78,52 @@ import {
   normalizeHookInputMap as desktopNormalizeHookInputMap,
   normalizePluginSelections,
 } from '@canopy/desktop-shared/node/lib/canopy-json';
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { CanopyClientError } from '@canopy/core-client';
+import {
+  createCanopyDispatcher,
+  type CanopyDispatcher,
+} from '@canopy/core-runtime';
+import type { DaemonCloudAccountServices } from '@canopy/core-runtime/node/cloud-account/daemon-services';
+import { OperationService } from '@canopy/core-runtime/node/operations';
+import { OperationLedger } from '@canopy/core-runtime/node/operations/ledger';
+import {
+  createCoreWorkspaceContextModule,
+  workspaceContextStoreOf,
+  type DaemonWorkspaceContextStore,
+} from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
+import {
+  createDaemonResourceContextGuard,
+  decideAccountResourceContext,
+  type DaemonResourceContextGuardOptions,
+  type ResourceContextAccount,
+} from '@canopy/core-runtime/node/workspace/resource-context-guard';
+import { classifyResourceOwner } from '@canopy/execution-engine/lib/resource-context';
+import {
+  CATALOG_COLLECTION_STORE_GRANT,
+  CATALOG_GRANTS,
+  CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_COLLECTION_QUERY_DEFINITIONS,
+  type CanopyCallerDescriptor,
+  type CoreWorkspaceContextSnapshot,
+} from '@canopy/protocol/canopy-core';
+import {
+  PERSONAL_WORKSPACE_CONTEXT,
+  serializeWorkspaceContext,
+  type WorkspaceContext,
+} from '@canopy/protocol/workspace-context';
+import { createDaemonCollectionStore } from '../../../../../core-daemon/src/catalog-collections';
+import { createDaemonCatalogCollectionEntries } from '../../../../../core-daemon/src/catalog-collection-entries';
+import type * as EntryRouteModule from '../../canopy-runtime/daemon-collection-entry-route';
 
 const grant = (): Promise<ResourceContextDecision> =>
   Promise.resolve({ allow: true });
@@ -91,6 +153,13 @@ const notReady: ResourceContextDecision = {
   reason: 'unknown-provenance',
   transient: true,
 };
+
+// The resolver loads the plugin inventory lazily, and that module graph is
+// most of Electron main. Load it once here, under its own timeout, so the
+// first case's 5 s budget measures the resolver and not a cold module load.
+beforeAll(async () => {
+  await import('../../plugins/plugin-service');
+}, 60_000);
 
 beforeEach(() => {
   for (const name of [
@@ -645,5 +714,1376 @@ describe('hook contexts bound by a daemon save (CAN-4413)', () => {
         "from '@canopy/core-runtime/node/w5/workspace-metadata/hook-change'",
       );
     });
+  });
+});
+
+const ORG_A = '6f1c2a3e-1111-4a2b-8c3d-000000000001';
+const ORG_B = '6f1c2a3e-2222-4a2b-8c3d-000000000002';
+const ORG_P = '6f1c2a3e-3333-4a2b-8c3d-000000000003';
+const ORG: WorkspaceContext = { kind: 'organization', organizationId: ORG_A };
+/** Execution-engine's policy core, as the daemon's ports pass it in. */
+const policy = {
+  classifyResourceOwner,
+  decideResourceContext,
+  normalizeResourceContextSubjectName,
+};
+const ID = '0f8fad5b-d9cb-469f-a165-70867728950e';
+const receipt = (
+  ownerContext: WorkspaceContext,
+  extra: Partial<InstallReceipt> = {},
+): InstallReceipt => ({
+  family: 'collections',
+  remoteId: 'remote-1',
+  shareScope: ownerContext.kind === 'personal' ? 'private' : 'organization',
+  ownerContext,
+  hash: 'h1',
+  authorizedAt: '2026-12-13T10:00:00.000Z',
+  localResourceIds: [ID],
+  ...extra,
+});
+const entry = (
+  capabilities: string[],
+): NonNullable<ResourceContextAccount['entry']> => ({
+  capabilities,
+  personalOrganizationId: ORG_P,
+  organizations: [{ id: ORG_A }],
+  accountId: 'acct-1',
+});
+
+describe('CAN-9911 R1: main and daemon resource context policy parity', () => {
+  const accounts: Record<string, ResourceContextAccount> = {
+    legacy: { status: 'ok', entry: entry([]) },
+    strict: { status: 'ok', entry: entry(['resource-context-v1']) },
+    signedOut: { status: 'ok', entry: null },
+    outage: { status: 'unavailable', entry: null },
+  };
+  const owners: Record<string, unknown> = {
+    local: { type: 'user', id: 'local', name: null },
+    member: { type: 'organization', id: ORG_A, name: null },
+    personalOrg: { type: 'organization', id: ORG_P, name: null },
+    departed: { type: 'organization', id: ORG_B, name: null },
+    system: { type: 'system' },
+    missing: undefined,
+  };
+  const provenances: Record<string, InstallReceipt | undefined> = {
+    none: undefined,
+    personal: receipt(PERSONAL_WORKSPACE_CONTEXT),
+    member: receipt(ORG),
+    departed: receipt({ kind: 'organization', organizationId: ORG_B }),
+    unreadable: { family: 'collections' } as unknown as InstallReceipt,
+  };
+  const invocations: Record<
+    string,
+    Omit<ResourceContextInput['invocation'], 'context'>
+  > = {
+    foreground: { mode: 'foreground' },
+    background: { mode: 'background' },
+    backgroundOrg: {
+      mode: 'background',
+      executionContext: serializeWorkspaceContext(ORG),
+    },
+    backgroundBad: { mode: 'background', executionContext: 'nonsense' },
+    backgroundBound: { mode: 'background', boundBindingId: 'b1' },
+  };
+  const selections: Record<string, WorkspaceContext> = {
+    personal: PERSONAL_WORKSPACE_CONTEXT,
+    org: ORG,
+  };
+
+  const mockRecord = jest.fn();
+  let mockAccount: ResourceContextAccount;
+  let mockSelected: WorkspaceContext;
+  let mockEpochs: number[];
+  let decide: (
+    input: ResourceContextInput,
+  ) => Promise<{ allow: boolean; reason?: string }>;
+
+  beforeAll(async () => {
+    jest.resetModules();
+    jest.doMock('../../local-only/hosted-features', () => ({
+      organizationProjectsAvailable: (): boolean => true,
+    }));
+    jest.doMock('../../observability', () => ({
+      getObservabilityService: (): object => ({
+        recordSessionDiagnostic: mockRecord,
+      }),
+    }));
+    jest.doMock('../../lib/canopy-cloud-account-store', () => ({
+      readCanopyCloudAccountWithStatus: (): Promise<object> =>
+        Promise.resolve(
+          mockAccount.status === 'ok'
+            ? { status: 'ok', entry: mockAccount.entry }
+            : { status: 'unavailable', error: new Error('locked') },
+        ),
+    }));
+    jest.doMock('../../lib/workspace-context-service', () => ({
+      getWorkspaceContextService: (): object => ({
+        initialize: (): Promise<void> => Promise.resolve(),
+        whenIdle: (): Promise<void> => Promise.resolve(),
+        accountEpoch: (): number => mockEpochs.shift() ?? 1,
+        getState: (): object => ({ context: mockSelected }),
+      }),
+    }));
+    await jest.isolateModulesAsync(async () => {
+      const policy = await import('../resource-context-policy-service');
+      decide = (input): Promise<{ allow: boolean; reason?: string }> =>
+        policy.getResourceContextPolicyService().decide(input);
+    });
+  });
+  afterAll(() => {
+    jest.resetModules();
+  });
+
+  it('pins both copies to the same verdict on every input', async () => {
+    let rows = 0;
+    const verdicts = new Set<string>();
+    for (const [, account] of Object.entries(accounts))
+      for (const [, owner] of Object.entries(owners))
+        for (const [, provenance] of Object.entries(provenances))
+          for (const [, invocation] of Object.entries(invocations))
+            for (const [, selected] of Object.entries(selections))
+              for (const epochMoved of [false, true]) {
+                const input = {
+                  resource: {
+                    owner,
+                    ...(provenance && { provenance }),
+                    subject: { kind: 'plugin', name: ' Team\u0007kit ' },
+                  },
+                  invocation: { ...invocation, context: selected },
+                } as ResourceContextInput;
+                mockAccount = account;
+                mockSelected = selected;
+                mockEpochs = epochMoved ? [1, 2] : [1, 1];
+                const main = await decide(input);
+                const daemon = decideAccountResourceContext(
+                  policy,
+                  input,
+                  account,
+                  selected,
+                  epochMoved,
+                );
+                expect({ input, epochMoved, daemon }).toEqual({
+                  input,
+                  epochMoved,
+                  daemon: main,
+                });
+                verdicts.add(main.allow ? 'allow' : (main.reason ?? ''));
+                rows += 1;
+              }
+    expect(rows).toBe(4 * 6 * 5 * 5 * 2 * 2);
+    // The table reaches every reason, not just one verdict.
+    expect([...verdicts]).toEqual(
+      expect.arrayContaining([
+        'allow',
+        'access-removed',
+        'context-mismatch',
+        'unknown-provenance',
+        'unsupported-target',
+      ]),
+    );
+  });
+
+  it('pins the verdicts a membership change makes', () => {
+    const local = { type: 'user', id: 'local', name: null };
+    const of = (
+      owner: unknown,
+      account: ResourceContextAccount,
+      selected: WorkspaceContext,
+      provenance?: InstallReceipt,
+    ): unknown =>
+      decideAccountResourceContext(
+        policy,
+        {
+          resource: { owner, ...(provenance && { provenance }) },
+          invocation: { mode: 'foreground', context: selected },
+        },
+        account,
+        selected,
+        false,
+      );
+    expect(of(local, accounts.strict, PERSONAL_WORKSPACE_CONTEXT)).toEqual({
+      allow: true,
+    });
+    expect(of(owners.departed, accounts.strict, ORG)).toEqual({
+      allow: false,
+      reason: 'access-removed',
+    });
+    expect(of(owners.member, accounts.outage, ORG)).toEqual({
+      allow: false,
+      reason: 'access-removed',
+    });
+    expect(
+      of(
+        owners.member,
+        accounts.strict,
+        PERSONAL_WORKSPACE_CONTEXT,
+        provenances.member,
+      ),
+    ).toEqual({ allow: false, reason: 'context-mismatch' });
+  });
+});
+
+describe('CAN-9911 R1: the daemon resource context guard', () => {
+  const snapshot = (
+    accountEpoch: number,
+    context: WorkspaceContext = PERSONAL_WORKSPACE_CONTEXT,
+    revision = 3,
+  ): CoreWorkspaceContextSnapshot => ({
+    context,
+    revision,
+    organizations: [],
+    accountEpoch,
+  });
+  const guard = (
+    over: Partial<DaemonResourceContextGuardOptions<InstallReceipt>> & {
+      snapshots?: CoreWorkspaceContextSnapshot[];
+      available?: boolean;
+      /** The account main last synced to the daemon's context. */
+      synced?: string | null;
+    } = {},
+  ): ReturnType<typeof createDaemonResourceContextGuard> => {
+    const snapshots = over.snapshots ?? [snapshot(1)];
+    return createDaemonResourceContextGuard({
+      policy,
+      context: {
+        get: () =>
+          Promise.resolve(
+            (snapshots.length > 1 ? snapshots.shift() : snapshots[0]) ??
+              snapshot(1),
+          ),
+        organizationProjectsAvailable: () => over.available ?? true,
+        accountId: () => ('synced' in over ? (over.synced ?? null) : 'acct-1'),
+      },
+      account:
+        over.account ??
+        (() =>
+          Promise.resolve({
+            status: 'ok',
+            entry: entry(['resource-context-v1']),
+          })),
+      findReceipt: over.findReceipt ?? (() => Promise.resolve(undefined)),
+      refresh: over.refresh ?? (() => Promise.resolve({ outcome: 'applied' })),
+    });
+  };
+  const refused = (byPolicy: boolean, reason: string): object => ({
+    name: 'ResourceContextRefusal',
+    message: `Resource unavailable (${reason})`,
+    reason,
+    policy: byPolicy,
+  });
+
+  it('allows a local Collection in Personal and a member organization install in its organization', async () => {
+    await expect(guard().assertLocalCollectionManagement(ID)).resolves.toBe(
+      undefined,
+    );
+    await expect(
+      guard({
+        snapshots: [snapshot(1, ORG)],
+        findReceipt: () =>
+          Promise.resolve({ accountId: 'acct-1', receipt: receipt(ORG) }),
+      }).assertLocalCollectionManagement(ID),
+    ).resolves.toBe(undefined);
+  });
+
+  it('declines to main before main ever synced the context, and checks nothing when organization projects are off', async () => {
+    const findReceipt = jest.fn();
+    await expect(
+      guard({
+        snapshots: [snapshot(0)],
+        findReceipt,
+      }).assertLocalCollectionManagement(ID),
+    ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+    await expect(
+      guard({
+        available: false,
+        snapshots: [snapshot(1, ORG)],
+        findReceipt,
+      }).assertLocalCollectionManagement(ID),
+    ).resolves.toBe(undefined);
+    expect(findReceipt).not.toHaveBeenCalled();
+  });
+
+  it('declines to main while custody is absent or still on another account, and keeps a custody outage fail-closed', async () => {
+    const findReceipt = jest.fn(() =>
+      Promise.resolve({ accountId: 'acct-1', receipt: receipt(ORG) }),
+    );
+    const declined = { payload: { kind: 'capability_unavailable' } };
+    // Context ready for acct-1 while custody is not provisioned yet.
+    await expect(
+      guard({
+        snapshots: [snapshot(1, ORG)],
+        account: () => Promise.resolve({ status: 'ok', entry: null }),
+        findReceipt,
+      }).assertLocalCollectionManagement(ID),
+    ).rejects.toMatchObject(declined);
+    // Context ready for acct-1 while custody still holds the previous account.
+    await expect(
+      guard({
+        snapshots: [snapshot(1, ORG)],
+        account: () =>
+          Promise.resolve({
+            status: 'ok',
+            entry: { ...entry(['resource-context-v1']), accountId: 'acct-0' },
+          }),
+        findReceipt,
+      }).assertLocalCollectionManagement(ID),
+    ).rejects.toMatchObject(declined);
+    // Context synced signed out while custody still holds an account.
+    await expect(
+      guard({ synced: null, findReceipt }).assertLocalCollectionManagement(ID),
+    ).rejects.toMatchObject(declined);
+    expect(findReceipt).not.toHaveBeenCalled();
+    // A real custody outage stays a refusal, never a decline.
+    await expect(
+      guard({
+        snapshots: [snapshot(1, ORG)],
+        account: () => Promise.resolve({ status: 'unavailable', entry: null }),
+        findReceipt,
+      }).assertLocalCollectionManagement(ID),
+    ).rejects.toMatchObject(refused(false, 'access-removed'));
+    // Signed out on both sides is coherent: the policy decides.
+    await expect(
+      guard({
+        synced: null,
+        account: () => Promise.resolve({ status: 'ok', entry: null }),
+      }).assertLocalCollectionManagement(ID),
+    ).resolves.toBe(undefined);
+  });
+
+  it('fails closed when its own account epoch moves while it reads the account', async () => {
+    await expect(
+      guard({
+        snapshots: [snapshot(1), snapshot(2)],
+      }).assertLocalCollectionManagement(ID),
+    ).rejects.toMatchObject(refused(true, 'access-removed'));
+  });
+
+  it('keeps the account epoch refusal when custody would decline to main', async () => {
+    const findReceipt = jest.fn();
+    for (const custody of [null, 'acct-0']) {
+      await expect(
+        guard({
+          snapshots: [snapshot(1), snapshot(2)],
+          account: () =>
+            Promise.resolve({
+              status: 'ok',
+              entry:
+                custody === null
+                  ? null
+                  : { ...entry(['resource-context-v1']), accountId: custody },
+            }),
+          findReceipt,
+        }).assertLocalCollectionManagement(ID),
+      ).rejects.toMatchObject(refused(true, 'access-removed'));
+    }
+    expect(findReceipt).not.toHaveBeenCalled();
+  });
+
+  it("establishes a same-account membership gain with the daemon's own refresh before a terminal membership denial", async () => {
+    // Custody's membership list predates an accepted invitation to ORG_A.
+    const stale = { ...entry(['resource-context-v1']), organizations: [] };
+    const run = (
+      outcome: string,
+      gained: boolean,
+      snapshots = [snapshot(1, ORG)],
+      custody = 'acct-1',
+    ): Promise<void> => {
+      let refreshed = false;
+      return guard({
+        snapshots,
+        account: () =>
+          Promise.resolve({
+            status: 'ok',
+            entry:
+              refreshed && gained
+                ? { ...entry(['resource-context-v1']), accountId: custody }
+                : stale,
+          }),
+        findReceipt: () =>
+          Promise.resolve({ accountId: 'acct-1', receipt: receipt(ORG) }),
+        refresh: () => {
+          refreshed = true;
+          return Promise.resolve({ outcome });
+        },
+      }).assertLocalCollectionManagement(ID);
+    };
+    const declined = { payload: { kind: 'capability_unavailable' } };
+    // The daemon's probe applied the gain: the management check passes.
+    await expect(run('applied', true)).resolves.toBe(undefined);
+    await expect(run('superseded', true)).resolves.toBe(undefined);
+    // A verified membership list without it stays a terminal denial.
+    await expect(run('applied', false)).rejects.toMatchObject(
+      refused(true, 'access-removed'),
+    );
+    // A rejected or forbidden credential stays a terminal denial.
+    for (const outcome of ['unauthenticated', 'forbidden'])
+      await expect(run(outcome, true)).rejects.toMatchObject(
+        refused(true, 'access-removed'),
+      );
+    // Freshness unknown: main checks the call itself.
+    for (const outcome of ['offline', 'unavailable', 'stale-probe'])
+      await expect(run(outcome, true)).rejects.toMatchObject(declined);
+    // Custody moved to another account during the refresh: main checks.
+    await expect(
+      run('applied', true, [snapshot(1, ORG)], 'acct-2'),
+    ).rejects.toMatchObject(declined);
+    // The account epoch moved during the refresh: refused, never declined.
+    for (const outcome of ['applied', 'offline'])
+      await expect(
+        run(outcome, true, [
+          snapshot(1, ORG),
+          snapshot(1, ORG),
+          snapshot(2, ORG),
+        ]),
+      ).rejects.toMatchObject(refused(true, 'access-removed'));
+    // The selection moved during the refresh.
+    await expect(
+      run('applied', true, [
+        snapshot(1, ORG),
+        snapshot(1, ORG),
+        snapshot(1, PERSONAL_WORKSPACE_CONTEXT, 4),
+      ]),
+    ).rejects.toMatchObject(refused(false, 'context-mismatch'));
+  });
+
+  it('declines to main when the refresh answers an invalid snapshot or anything unknown, never a denial on stale custody (R1 review)', async () => {
+    const stale = { ...entry(['resource-context-v1']), organizations: [] };
+    for (const outcome of ['invalid-snapshot', 'no-key', 'inactive', 'new'])
+      await expect(
+        guard({
+          snapshots: [snapshot(1, ORG)],
+          account: () => Promise.resolve({ status: 'ok', entry: stale }),
+          findReceipt: () =>
+            Promise.resolve({ accountId: 'acct-1', receipt: receipt(ORG) }),
+          refresh: () => Promise.resolve({ outcome }),
+        }).assertLocalCollectionManagement(ID),
+      ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+  });
+
+  it('refuses a moved selection, another account install, an organization install in Personal and unreadable receipts', async () => {
+    await expect(
+      guard({
+        snapshots: [
+          snapshot(1, PERSONAL_WORKSPACE_CONTEXT, 3),
+          snapshot(1, ORG, 4),
+        ],
+      }).assertLocalCollectionManagement(ID),
+    ).rejects.toMatchObject(refused(false, 'context-mismatch'));
+    await expect(
+      guard({
+        findReceipt: () =>
+          Promise.resolve({ accountId: 'acct-2', receipt: receipt(ORG) }),
+      }).assertLocalCollectionManagement(ID),
+    ).rejects.toMatchObject(refused(false, 'access-removed'));
+    await expect(
+      guard({
+        findReceipt: () =>
+          Promise.resolve({ accountId: 'acct-1', receipt: receipt(ORG) }),
+      }).assertLocalCollectionManagement(ID),
+    ).rejects.toMatchObject(refused(true, 'context-mismatch'));
+    await expect(
+      guard({
+        findReceipt: () => Promise.reject(new Error('Unreadable receipt')),
+      }).assertLocalCollectionManagement(ID),
+    ).rejects.toMatchObject(refused(false, 'receipt-unreadable'));
+    // A custody outage is strict and knows no membership.
+    await expect(
+      guard({
+        snapshots: [snapshot(1, ORG)],
+        account: () => Promise.reject(new Error('vault locked')),
+        findReceipt: () =>
+          Promise.resolve({ accountId: 'acct-1', receipt: receipt(ORG) }),
+      }).assertLocalCollectionManagement(ID),
+    ).rejects.toMatchObject(refused(false, 'access-removed'));
+  });
+});
+
+describe('CAN-9911 R1: core.catalog.entry runs the daemon guard before any effect', () => {
+  let root: string;
+  beforeEach(async () => {
+    root = await realpath(await mkdtemp(join(tmpdir(), 'canopy-r1-')));
+    await mkdir(join(root, 'collections'), { recursive: true });
+    await writeFile(
+      join(root, 'collections', `collection-${ID}.json`),
+      JSON.stringify({
+        version: 2,
+        collection: {
+          revision: 'rev-1',
+          id: ID,
+          name: 'Team kit',
+          description: '',
+          skills: [],
+          plugins: [],
+          mcpServers: [],
+          updatedAt: '2026-12-13T10:00:00.000Z',
+        },
+      }),
+    );
+  });
+  afterEach(() => rm(root, { recursive: true, force: true }));
+
+  const peer: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-main:collection-entries',
+    authorityId: 'local',
+    interfaceKind: 'desktop',
+    grants: [
+      CATALOG_GRANTS.read,
+      CATALOG_GRANTS.write,
+      CATALOG_COLLECTION_STORE_GRANT,
+    ],
+  };
+  const sync = {
+    accountId: 'acct-1',
+    personalOrganizationId: ORG_P,
+    organizations: [{ id: ORG_A, name: 'A', role: 'MEMBER' as const }],
+    organizationProjectsAvailable: true,
+  };
+  const services: OperationService[] = [];
+  afterEach(() => {
+    for (const service of services.splice(0)) service.close();
+  });
+  type Daemon = CanopyDispatcher<
+    typeof CORE_CATALOG_COLLECTION_QUERY_DEFINITIONS,
+    Pick<
+      typeof CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS,
+      'core.catalog.entry.delete' | 'core.catalog.entry.upsert'
+    >,
+    Record<never, never>
+  >;
+  const compose = (
+    read: () => Promise<unknown>,
+    custody: (record: object) => object | null = (record) => record,
+    refresh: () => Promise<object> = () =>
+      Promise.resolve({ outcome: 'applied' }),
+  ): { daemon: Daemon; store: DaemonWorkspaceContextStore } => {
+    const operations = new OperationService({
+      openLedger: (): OperationLedger =>
+        OperationLedger.open(join(root, 'operations.sqlite')),
+    });
+    services.push(operations);
+    const workspaceContext = createCoreWorkspaceContextModule({
+      dataRoot: root,
+    });
+    const record = {
+      accountId: 'acct-1',
+      personalOrganizationId: ORG_P,
+      entry: {
+        capabilities: ['resource-context-v1'],
+        organizations: [{ id: ORG_A, name: 'A' }],
+      },
+    };
+    const cloudAccount = {
+      custody: {
+        read: async (): Promise<object> => {
+          await read();
+          return { kind: 'ok', document: { record: custody(record) } };
+        },
+      },
+      refresher: { refresh },
+    } as unknown as DaemonCloudAccountServices;
+    const daemon: Daemon = createCanopyDispatcher({
+      profile: 'core',
+      definitions: {
+        queries: CORE_CATALOG_COLLECTION_QUERY_DEFINITIONS,
+        instructions: {
+          'core.catalog.entry.delete':
+            CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[
+              'core.catalog.entry.delete'
+            ],
+          'core.catalog.entry.upsert':
+            CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[
+              'core.catalog.entry.upsert'
+            ],
+        },
+        streams: {},
+      },
+      handlers: createDaemonCatalogCollectionEntries({
+        store: createDaemonCollectionStore({
+          dataRoot: root,
+          platform: { flushDirectory: () => Promise.resolve(undefined) },
+        }),
+        operations,
+        workspaceContext,
+        cloudAccount,
+        dataRoot: root,
+      }).handlers,
+    });
+    const store = workspaceContextStoreOf(workspaceContext);
+    if (!store) throw new Error('The context module has no store.');
+    return { daemon, store };
+  };
+  const remove = (daemon: Daemon, key: string): Promise<unknown> =>
+    daemon.instruction(
+      'core.catalog.entry.delete',
+      {
+        kind: 'collection',
+        entryId: `collection:${ID}`,
+        expectedRevision: 'rev-1',
+        _meta: { idempotencyKey: key },
+      },
+      { caller: peer, metadata: { idempotencyKey: key } },
+    );
+  const stored = (): Promise<string> =>
+    readFile(join(root, 'collections', `collection-${ID}.json`), 'utf8');
+  const manage = (daemon: Daemon): Promise<unknown> =>
+    daemon.query(
+      'core.catalog.entry.get',
+      { kind: 'collection', read: 'management', entryId: `collection:${ID}` },
+      { caller: peer },
+    );
+
+  it.each([
+    ['absent', (): null => null],
+    [
+      'still on the previous account',
+      (record: object): object => ({ ...record, accountId: 'acct-0' }),
+    ],
+  ])(
+    'declines to main, deleting nothing, while the context is ready but custody is %s',
+    async (_, custody) => {
+      const { daemon, store } = compose(() => Promise.resolve(), custody);
+      await store.syncAccount(sync);
+      await store.set(ORG);
+      await writeFile(
+        join(root, 'resource-install-receipts.json'),
+        JSON.stringify({ version: 1, byAccount: { 'acct-1': [receipt(ORG)] } }),
+      );
+      const declined = { payload: { kind: 'capability_unavailable' } };
+      await expect(manage(daemon)).rejects.toMatchObject(declined);
+      await expect(remove(daemon, 'd'.repeat(32))).rejects.toMatchObject(
+        declined,
+      );
+      await expect(stored()).resolves.toContain('rev-1');
+    },
+  );
+
+  it("serves an invitation accepted on the same account once the daemon's own refresh confirms the membership, deleting only then", async () => {
+    let gained = false;
+    const refresh = jest.fn(() => {
+      gained = true;
+      return Promise.resolve({ outcome: 'applied' });
+    });
+    const { daemon, store } = compose(
+      () => Promise.resolve(),
+      (record) =>
+        gained
+          ? record
+          : {
+              ...record,
+              entry: {
+                capabilities: ['resource-context-v1'],
+                organizations: [],
+              },
+            },
+      refresh,
+    );
+    // Main synced the accepted invitation's organization; custody has not.
+    await store.syncAccount(sync);
+    await store.set(ORG);
+    await writeFile(
+      join(root, 'resource-install-receipts.json'),
+      JSON.stringify({ version: 1, byAccount: { 'acct-1': [receipt(ORG)] } }),
+    );
+    await expect(manage(daemon)).resolves.toBeDefined();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    await expect(remove(daemon, 'f'.repeat(32))).resolves.toMatchObject({
+      deleted: true,
+    });
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops the daemon's account refresh when the caller goes away, not only at its 15 s bound (R1 review)", async () => {
+    const caller = new AbortController();
+    let seen: AbortSignal | undefined;
+    const { daemon, store } = compose(
+      () => Promise.resolve(),
+      (record) => ({
+        ...record,
+        entry: { capabilities: ['resource-context-v1'], organizations: [] },
+      }),
+      ((signal: AbortSignal) => {
+        seen = signal;
+        caller.abort();
+        return Promise.resolve({ outcome: 'offline' });
+      }) as never,
+    );
+    await store.syncAccount(sync);
+    await store.set(ORG);
+    await writeFile(
+      join(root, 'resource-install-receipts.json'),
+      JSON.stringify({ version: 1, byAccount: { 'acct-1': [receipt(ORG)] } }),
+    );
+    await expect(
+      daemon.query(
+        'core.catalog.entry.get',
+        { kind: 'collection', read: 'management', entryId: `collection:${ID}` },
+        { caller: peer, signal: caller.signal },
+      ),
+    ).rejects.toBeDefined();
+    expect(seen?.aborted).toBe(true);
+    await expect(stored()).resolves.toContain('rev-1');
+  });
+
+  it('refuses a stale account epoch, deleting nothing, while custody is still on the previous account', async () => {
+    let onRead = (): Promise<unknown> => Promise.resolve();
+    const { daemon, store } = compose(
+      () => onRead(),
+      (record) => ({ ...record, accountId: 'acct-0' }),
+    );
+    await store.syncAccount(sync);
+    await store.set(ORG);
+    await writeFile(
+      join(root, 'resource-install-receipts.json'),
+      JSON.stringify({ version: 1, byAccount: { 'acct-1': [receipt(ORG)] } }),
+    );
+    // The account changes while the guard reads custody.
+    onRead = (): Promise<unknown> => store.syncAccount(sync);
+    await expect(remove(daemon, 'e'.repeat(32))).rejects.toMatchObject({
+      payload: {
+        kind: 'permission_denied',
+        code: 'core.catalog.entryUnreadable',
+        message: 'Resource unavailable (access-removed)',
+      },
+    });
+    await expect(stored()).resolves.toContain('rev-1');
+  });
+
+  it('refuses an organization install in Personal and a stale account epoch, deleting nothing, and declines before any sync', async () => {
+    let onRead = (): Promise<unknown> => Promise.resolve();
+    const { daemon, store } = compose(() => onRead());
+    await expect(remove(daemon, 'a'.repeat(32))).rejects.toMatchObject({
+      payload: { kind: 'capability_unavailable' },
+    });
+    await store.syncAccount(sync);
+    await writeFile(
+      join(root, 'resource-install-receipts.json'),
+      JSON.stringify({ version: 1, byAccount: { 'acct-1': [receipt(ORG)] } }),
+    );
+    await expect(
+      daemon.query(
+        'core.catalog.entry.get',
+        { kind: 'collection', read: 'management', entryId: `collection:${ID}` },
+        { caller: peer },
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'permission_denied',
+        code: 'core.catalog.entryUnreadable',
+        message: 'Resource unavailable (context-mismatch)',
+      },
+    });
+    await store.set(ORG);
+    // The account changes while the guard reads custody.
+    onRead = (): Promise<unknown> => store.syncAccount(sync);
+    await expect(remove(daemon, 'b'.repeat(32))).rejects.toMatchObject({
+      payload: {
+        kind: 'permission_denied',
+        code: 'core.catalog.entryUnreadable',
+        message: 'Resource unavailable (access-removed)',
+      },
+    });
+    await expect(stored()).resolves.toContain('rev-1');
+    onRead = (): Promise<unknown> => Promise.resolve();
+    await expect(remove(daemon, 'c'.repeat(32))).resolves.toMatchObject({
+      deleted: true,
+    });
+  });
+});
+
+describe('CAN-9911 R1: main reads the daemon guard refusal as its own', () => {
+  const mockRecord = jest.fn();
+  const mockInProcess = jest.fn();
+  let mockRefusal: Error;
+  // The route's own copy of the client error class.
+  let ClientError: typeof CanopyClientError;
+  let withDelete: typeof EntryRouteModule.withDaemonCollectionEntryDelete;
+
+  beforeAll(async () => {
+    jest.resetModules();
+    jest.doMock('../../observability', () => ({
+      getObservabilityService: (): object => ({
+        recordSessionDiagnostic: mockRecord,
+      }),
+    }));
+    jest.doMock('../../collections/collection-store', () => ({
+      readCollectionSharedSource: (): Promise<null> => Promise.resolve(null),
+      noteCollectionEntryDeleteInDaemon: jest.fn(),
+    }));
+    jest.doMock('../../lib/daemon-mcp-curated-route', () => ({
+      selectDaemonMcpCurated: (): boolean => true,
+    }));
+    jest.doMock('../../lib/paths', () => ({
+      getDataDir: (): string => '/data',
+      isSameDataRoot: (): Promise<boolean> => Promise.resolve(true),
+    }));
+    jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
+      getElectronDaemonHealth: (): object => ({
+        setConsumerEnabled: jest.fn(),
+        noteFallback: jest.fn(),
+      }),
+    }));
+    jest.doMock('../../canopy-runtime/daemon-routable-caller', () => ({
+      isDaemonRoutableCaller: (): boolean => true,
+    }));
+    jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
+      getElectronDaemonFilesContext: (): Promise<object> =>
+        Promise.resolve({ authorityId: 'local', canonicalDataRoot: '/data' }),
+      getElectronDaemonConnections: (): object => ({
+        get: (): Promise<object> =>
+          Promise.resolve({
+            client: {
+              manifest: { has: (): boolean => true },
+              signal: new AbortController().signal,
+              instruction: (): Promise<never> => Promise.reject(mockRefusal),
+            },
+          }),
+      }),
+    }));
+    await jest.isolateModulesAsync(async () => {
+      ({ CanopyClientError: ClientError } =
+        await import('@canopy/core-client'));
+      ({ withDaemonCollectionEntryDelete: withDelete } =
+        await import('../../canopy-runtime/daemon-collection-entry-route'));
+    });
+  });
+  afterAll(() => {
+    jest.resetModules();
+  });
+
+  const call = async (key: string): Promise<unknown> =>
+    withDelete(mockInProcess)(
+      {
+        kind: 'collection',
+        entryId: `collection:${ID}`,
+        expectedRevision: 'rev-1',
+        _meta: { idempotencyKey: key },
+      } as never,
+      { caller: { grants: [] }, signal: new AbortController().signal } as never,
+    );
+
+  it('answers entryUnreadable, records a policy denial once and never runs the delete in process', async () => {
+    mockRefusal = new ClientError({
+      kind: 'permission_denied',
+      code: 'core.catalog.entryUnreadable',
+      message: 'Resource unavailable (context-mismatch)',
+      retry: { kind: 'never' },
+    });
+    await expect(call('d'.repeat(32))).rejects.toMatchObject({
+      payload: { code: 'core.catalog.entryUnreadable' },
+    });
+    expect(mockRecord).toHaveBeenCalledTimes(1);
+    expect(mockRecord).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: 'resource_context_denied',
+        sessionKey: 'resource-context-policy',
+        reason: 'context-mismatch',
+      }),
+    );
+    mockRefusal = new ClientError({
+      kind: 'failed_precondition',
+      code: 'core.catalog.entryUnreadable',
+      message: 'Resource unavailable (receipt-unreadable)',
+      retry: { kind: 'never' },
+    });
+    await expect(call('e'.repeat(32))).rejects.toMatchObject({
+      payload: { code: 'core.catalog.entryUnreadable' },
+    });
+    expect(mockRecord).toHaveBeenCalledTimes(1);
+    expect(mockInProcess).not.toHaveBeenCalled();
+  });
+});
+
+describe('CAN-9911 S-E2: the daemon guard on a Collection entry read or write', () => {
+  const at = (
+    accountEpoch: number,
+    context: WorkspaceContext = PERSONAL_WORKSPACE_CONTEXT,
+  ): CoreWorkspaceContextSnapshot => ({
+    context,
+    revision: 3,
+    organizations: [],
+    accountEpoch,
+  });
+  const guard = (
+    snapshots: CoreWorkspaceContextSnapshot[],
+    installed = false,
+  ): ReturnType<typeof createDaemonResourceContextGuard> =>
+    createDaemonResourceContextGuard({
+      policy,
+      context: {
+        get: () =>
+          Promise.resolve(
+            (snapshots.length > 1 ? snapshots.shift() : snapshots[0]) ?? at(1),
+          ),
+        organizationProjectsAvailable: () => true,
+        accountId: () => 'acct-1',
+      },
+      account: () =>
+        Promise.resolve({
+          status: 'ok',
+          entry: entry(['resource-context-v1']),
+        }),
+      findReceipt: () =>
+        Promise.resolve(
+          installed
+            ? {
+                accountId: 'acct-1',
+                receipt: receipt(PERSONAL_WORKSPACE_CONTEXT),
+              }
+            : undefined,
+        ),
+      refresh: () => Promise.resolve({ outcome: 'applied' }),
+    });
+
+  it('declines an installed Collection to main, whose hosted share main re-reads', async () => {
+    await expect(
+      guard([at(1)], true).assertLocalCollectionEntry(ID),
+    ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+  });
+
+  it('fences the call: its check refuses once the account epoch or selection moved', async () => {
+    const still = await guard([at(1)]).assertLocalCollectionEntry(ID);
+    await expect(still()).resolves.toBe(undefined);
+    const epoch = await guard([at(1), at(1), at(2)]).assertLocalCollectionEntry(
+      ID,
+    );
+    await expect(epoch()).rejects.toMatchObject({
+      name: 'ResourceContextRefusal',
+      reason: 'access-removed',
+      policy: true,
+    });
+    const moved = await guard([
+      at(1),
+      at(1),
+      at(1, ORG),
+    ]).assertLocalCollectionEntry(ID);
+    await expect(moved()).rejects.toMatchObject({
+      reason: 'context-mismatch',
+      policy: false,
+    });
+  });
+});
+
+describe('CAN-9911 S-E2: core.catalog.entry read and upsert on the daemon under enforcement', () => {
+  const SKILL = { sourceId: 'custom:app', skillName: 'kit' };
+  let root: string;
+  let onList: () => Promise<unknown>;
+  const file = (): string => join(root, 'collections', `collection-${ID}.json`);
+  const write = (extra: object = {}, revision = 'rev-1'): Promise<void> =>
+    writeFile(
+      file(),
+      JSON.stringify({
+        version: 2,
+        collection: {
+          revision,
+          id: ID,
+          name: 'Team kit',
+          description: '',
+          skills: [],
+          plugins: [],
+          mcpServers: [],
+          updatedAt: '2026-12-13T10:00:00.000Z',
+          ...extra,
+        },
+      }),
+    );
+  beforeEach(async () => {
+    root = await realpath(await mkdtemp(join(tmpdir(), 'canopy-se2-')));
+    await mkdir(join(root, 'collections'), { recursive: true });
+    onList = (): Promise<unknown> => Promise.resolve();
+    await write();
+  });
+  afterEach(() => rm(root, { recursive: true, force: true }));
+  const services: OperationService[] = [];
+  afterEach(() => {
+    for (const service of services.splice(0)) service.close();
+  });
+  const peer: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-main:collection-entries',
+    authorityId: 'local',
+    interfaceKind: 'desktop',
+    grants: [
+      CATALOG_GRANTS.read,
+      CATALOG_GRANTS.write,
+      CATALOG_COLLECTION_STORE_GRANT,
+    ],
+  };
+  type Daemon = CanopyDispatcher<
+    typeof CORE_CATALOG_COLLECTION_QUERY_DEFINITIONS,
+    Pick<
+      typeof CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS,
+      'core.catalog.entry.delete' | 'core.catalog.entry.upsert'
+    >,
+    Record<never, never>
+  >;
+  const compose = async (): Promise<{
+    daemon: Daemon;
+    store: DaemonWorkspaceContextStore;
+  }> => {
+    const operations = new OperationService({
+      openLedger: (): OperationLedger =>
+        OperationLedger.open(join(root, 'operations.sqlite')),
+    });
+    services.push(operations);
+    const workspaceContext = createCoreWorkspaceContextModule({
+      dataRoot: root,
+    });
+    const record = {
+      accountId: 'acct-1',
+      personalOrganizationId: ORG_P,
+      entry: {
+        capabilities: ['resource-context-v1'],
+        organizations: [{ id: ORG_A, name: 'A' }],
+      },
+    };
+    const cloudAccount = {
+      custody: {
+        read: (): Promise<object> =>
+          Promise.resolve({ kind: 'ok', document: { record } }),
+      },
+      refresher: {
+        refresh: (): Promise<object> => Promise.resolve({ outcome: 'applied' }),
+      },
+    } as unknown as DaemonCloudAccountServices;
+    // The daemon's installed catalog, which resolves the skill member too.
+    const pluginReads = {
+      name: 'core.catalog.plugin.read',
+      plane: 'core',
+      definitions: { queries: {}, instructions: {}, streams: {} },
+      handlers: {
+        queries: {
+          'core.catalog.plugin.catalog.list': async (): Promise<object> => {
+            await onList();
+            return {
+              collections: [],
+              skills: [{ ...SKILL, name: SKILL.skillName }],
+              plugins: [],
+              mcpServers: [],
+              deviceMcpServerIds: [],
+            };
+          },
+        },
+        instructions: {},
+        streams: {},
+      },
+    } as never;
+    const daemon: Daemon = createCanopyDispatcher({
+      profile: 'core',
+      definitions: {
+        queries: CORE_CATALOG_COLLECTION_QUERY_DEFINITIONS,
+        instructions: {
+          'core.catalog.entry.delete':
+            CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[
+              'core.catalog.entry.delete'
+            ],
+          'core.catalog.entry.upsert':
+            CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[
+              'core.catalog.entry.upsert'
+            ],
+        },
+        streams: {},
+      },
+      handlers: createDaemonCatalogCollectionEntries({
+        store: createDaemonCollectionStore({
+          dataRoot: root,
+          platform: { flushDirectory: () => Promise.resolve(undefined) },
+        }),
+        operations,
+        workspaceContext,
+        cloudAccount,
+        dataRoot: root,
+        pluginReads,
+      }).handlers,
+    } as never) as unknown as Daemon;
+    const store = workspaceContextStoreOf(workspaceContext);
+    if (!store) throw new Error('The context module has no store.');
+    await store.syncAccount({
+      accountId: 'acct-1',
+      personalOrganizationId: ORG_P,
+      organizations: [{ id: ORG_A, name: 'A', role: 'MEMBER' as const }],
+      organizationProjectsAvailable: true,
+    });
+    return { daemon, store };
+  };
+  const read = (
+    daemon: Daemon,
+    mode: 'entry' | 'management' = 'entry',
+  ): Promise<unknown> =>
+    daemon.query(
+      'core.catalog.entry.get',
+      { kind: 'collection', read: mode, entryId: `collection:${ID}` },
+      { caller: peer },
+    );
+  const upsert = (
+    daemon: Daemon,
+    key: string,
+    over: object = {},
+  ): Promise<unknown> =>
+    daemon.instruction(
+      'core.catalog.entry.upsert',
+      {
+        kind: 'collection',
+        entryId: `collection:${ID}`,
+        expectedRevision: 'rev-1',
+        name: 'Renamed kit',
+        description: '',
+        members: { skills: [], plugins: [], mcpServers: [] },
+        sharedRevision: null,
+        _meta: { idempotencyKey: key },
+        ...over,
+      } as never,
+      { caller: peer, metadata: { idempotencyKey: key } },
+    );
+  const remove = (
+    daemon: Daemon,
+    key: string,
+    over: object,
+  ): Promise<unknown> =>
+    daemon.instruction(
+      'core.catalog.entry.delete',
+      {
+        kind: 'collection',
+        entryId: `collection:${ID}`,
+        _meta: { idempotencyKey: key },
+        ...over,
+      } as never,
+      { caller: peer, metadata: { idempotencyKey: key } },
+    );
+  const declined = { payload: { kind: 'capability_unavailable' } };
+  const stored = (): Promise<string> => readFile(file(), 'utf8');
+
+  it('serves a local Collection in Personal: its entry read, a replace and a create', async () => {
+    const { daemon } = await compose();
+    await expect(read(daemon)).resolves.toMatchObject({
+      read: 'entry',
+      entry: {
+        entryId: `collection:${ID}`,
+        revision: 'rev-1',
+        unresolvedMembers: [],
+      },
+    });
+    await expect(upsert(daemon, 'a'.repeat(32))).resolves.toMatchObject({
+      entry: { name: 'Renamed kit', unresolvedMembers: [] },
+    });
+    await expect(stored()).resolves.toContain('Renamed kit');
+    await expect(
+      upsert(daemon, 'b'.repeat(32), {
+        entryId: null,
+        expectedRevision: null,
+        name: 'New kit',
+      }),
+    ).resolves.toMatchObject({
+      entry: { name: 'New kit', sharedSource: null },
+    });
+  });
+
+  it('declines a shared source, skill members and an installed Collection to main, writing nothing', async () => {
+    const { daemon } = await compose();
+    await expect(
+      upsert(daemon, 'c'.repeat(32), {
+        members: { skills: [SKILL], plugins: [], mcpServers: [] },
+      }),
+    ).rejects.toMatchObject(declined);
+    await expect(stored()).resolves.toContain('"rev-1"');
+    await write({
+      sharedSource: {
+        remoteId: 'remote-1',
+        fetchedAt: '2026-12-13T10:00:00.000Z',
+      },
+    });
+    await expect(read(daemon)).rejects.toMatchObject(declined);
+    await expect(upsert(daemon, 'd'.repeat(32))).rejects.toMatchObject(
+      declined,
+    );
+    await expect(stored()).resolves.toContain('"rev-1"');
+    await write();
+    await writeFile(
+      join(root, 'resource-install-receipts.json'),
+      JSON.stringify({
+        version: 1,
+        byAccount: { 'acct-1': [receipt(PERSONAL_WORKSPACE_CONTEXT)] },
+      }),
+    );
+    await expect(read(daemon)).rejects.toMatchObject(declined);
+  });
+
+  it('writes nothing when its account epoch moves before the write', async () => {
+    const { daemon, store } = await compose();
+    onList = (): Promise<unknown> =>
+      store.syncAccount({
+        accountId: 'acct-1',
+        personalOrganizationId: ORG_P,
+        organizations: [{ id: ORG_A, name: 'A', role: 'MEMBER' as const }],
+        organizationProjectsAvailable: true,
+      });
+    await expect(upsert(daemon, 'e'.repeat(32))).rejects.toMatchObject({
+      payload: {
+        kind: 'permission_denied',
+        code: 'core.catalog.entryUnreadable',
+        message: 'Resource unavailable (access-removed)',
+      },
+    });
+    await expect(stored()).resolves.toContain('"rev-1"');
+  });
+
+  it('refuses the stored bytes modes and declines a shared source to main, deleting nothing (cutover)', async () => {
+    const { daemon } = await compose();
+    const bytes = '{"version":2,"collection":';
+    await writeFile(file(), bytes);
+    const unreadable = {
+      payload: {
+        kind: 'failed_precondition',
+        code: 'core.catalog.entryUnreadable',
+      },
+    };
+    await expect(read(daemon, 'management')).rejects.toMatchObject(unreadable);
+    await expect(
+      remove(daemon, 'f'.repeat(32), {
+        expectedStoredBytesHash: createHash('sha256')
+          .update(bytes)
+          .digest('hex'),
+      }),
+    ).rejects.toMatchObject(unreadable);
+    await expect(stored()).resolves.toBe(bytes);
+    await write({
+      sharedSource: {
+        remoteId: 'remote-1',
+        fetchedAt: '2026-12-13T10:00:00.000Z',
+      },
+    });
+    await expect(read(daemon, 'management')).rejects.toMatchObject(declined);
+    await expect(
+      remove(daemon, '0'.repeat(32), { expectedRevision: 'rev-1' }),
+    ).rejects.toMatchObject(declined);
+    await expect(stored()).resolves.toContain('"rev-1"');
+  });
+});
+
+describe('CAN-9911 S-E2: main sends the entry write and read to the daemon with no check of its own', () => {
+  const mockInProcess = jest.fn();
+  const mockNoted = jest.fn();
+  let mockAnswer: () => Promise<unknown>;
+  let ClientError: typeof CanopyClientError;
+  let route: typeof EntryRouteModule;
+
+  beforeAll(async () => {
+    jest.resetModules();
+    jest.doMock('../../observability', () => ({
+      getObservabilityService: (): object => ({
+        recordSessionDiagnostic: jest.fn(),
+      }),
+    }));
+    jest.doMock('../../collections/collection-store', () => ({
+      // Main's former check refuses: the cutover never asks it.
+      checkCollectionEntryBeforeDaemon: (): Promise<object> =>
+        Promise.resolve({ refused: true }),
+      readCollectionSharedSource: (): Promise<null> => Promise.resolve(null),
+      noteCollectionEntryDeleteInDaemon: jest.fn(),
+      noteCollectionEntryWriteInDaemon: mockNoted,
+    }));
+    jest.doMock('../../lib/daemon-mcp-curated-route', () => ({
+      selectDaemonMcpCurated: (): boolean => true,
+    }));
+    jest.doMock('../../lib/paths', () => ({
+      getDataDir: (): string => '/data',
+      isSameDataRoot: (): Promise<boolean> => Promise.resolve(true),
+    }));
+    jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
+      getElectronDaemonHealth: (): object => ({
+        setConsumerEnabled: jest.fn(),
+        noteFallback: jest.fn(),
+      }),
+    }));
+    jest.doMock('../../canopy-runtime/daemon-routable-caller', () => ({
+      isDaemonRoutableCaller: (): boolean => true,
+    }));
+    jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
+      getElectronDaemonFilesContext: (): Promise<object> =>
+        Promise.resolve({ authorityId: 'local', canonicalDataRoot: '/data' }),
+      getElectronDaemonConnections: (): object => ({
+        get: (): Promise<object> =>
+          Promise.resolve({
+            client: {
+              manifest: { has: (): boolean => true },
+              signal: new AbortController().signal,
+              query: (): Promise<unknown> => mockAnswer(),
+              instruction: (): Promise<unknown> => mockAnswer(),
+            },
+          }),
+      }),
+    }));
+    await jest.isolateModulesAsync(async () => {
+      ({ CanopyClientError: ClientError } =
+        await import('@canopy/core-client'));
+      route =
+        await import('../../canopy-runtime/daemon-collection-entry-route');
+    });
+  });
+  afterAll(() => {
+    jest.resetModules();
+  });
+  const context = {
+    caller: { grants: [] },
+    signal: new AbortController().signal,
+  } as never;
+  const answer = { entry: { entryId: `collection:${ID}`, name: 'Kit' } };
+  const params = {
+    kind: 'collection',
+    entryId: null,
+    expectedRevision: null,
+    name: 'Kit',
+    description: '',
+    members: { skills: [], plugins: [], mcpServers: [] },
+    sharedRevision: null,
+    _meta: { idempotencyKey: 'a'.repeat(32) },
+  } as never;
+
+  it('answers an upsert the daemon wrote, notes the inventory, and runs one in process only when declined', async () => {
+    mockAnswer = (): Promise<unknown> => Promise.resolve(answer);
+    await expect(
+      route.withDaemonCollectionEntryUpsert(mockInProcess)(params, context),
+    ).resolves.toEqual(answer);
+    expect(mockNoted).toHaveBeenCalledTimes(1);
+    expect(mockInProcess).not.toHaveBeenCalled();
+    mockAnswer = (): Promise<unknown> =>
+      Promise.reject(
+        new ClientError({
+          kind: 'capability_unavailable',
+          message: 'This Collection operation runs in the desktop app.',
+          retry: { kind: 'never' },
+        }),
+      );
+    mockInProcess.mockResolvedValue(answer);
+    await expect(
+      route.withDaemonCollectionEntryUpsert(mockInProcess)(params, context),
+    ).resolves.toEqual(answer);
+    expect(mockInProcess).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends the entry read and passes the management answer through, with no check of its own', async () => {
+    const management = {
+      read: 'management',
+      entryId: `collection:${ID}`,
+      storedBytesHash: 'a'.repeat(64),
+    };
+    mockAnswer = (): Promise<unknown> => Promise.resolve(management);
+    mockInProcess.mockClear();
+    const get = route.withDaemonCollectionEntryGet(mockInProcess);
+    await expect(
+      get(
+        { kind: 'collection', read: 'management', entryId: `collection:${ID}` },
+        context,
+      ),
+    ).resolves.toEqual(management);
+    mockAnswer = (): Promise<unknown> =>
+      Promise.resolve({ read: 'entry', ...answer });
+    await expect(
+      get(
+        { kind: 'collection', read: 'entry', entryId: `collection:${ID}` },
+        context,
+      ),
+    ).resolves.toEqual({ read: 'entry', ...answer });
+    expect(mockInProcess).not.toHaveBeenCalled();
   });
 });

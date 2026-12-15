@@ -67,6 +67,7 @@ import {
 import { withPipelineScheduleGuard } from '../pipelines/pipeline-schedule-guard';
 import { automationSendCaller } from './automation-send';
 import { chatPluginPortability } from './chat-plugin-portability';
+import { isReviewHeld } from './review-hold';
 import {
   nativeGrantAuthority,
   nativeGrantContentHash,
@@ -185,12 +186,17 @@ export function ownedChatConversionRefusal(
 
 /**
  * Whether the activity converts: the shared converter accepts it, and any run
- * restriction is exactly the one its action implies.
+ * restriction is exactly the one its action implies. CAN-9833: a routine held
+ * for review never converts, so no workflow exists for it until the person
+ * turns it on; every conversion checks this on the record it converts.
  */
 export function convertsToOwnedChatPipeline(
   activity: ScheduledActivity,
 ): boolean {
-  return ownedChatConversionRefusal(activity) === undefined;
+  return (
+    !isReviewHeld(activity) &&
+    ownedChatConversionRefusal(activity) === undefined
+  );
 }
 
 /**

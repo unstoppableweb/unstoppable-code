@@ -12,18 +12,47 @@ import {
   CoreWorkspaceMcpAccountRefSchema,
   CoreWorkspaceMcpRefIdSchema,
   type CatalogRecommendedConnectorsDismissResult,
+  type CanopyCallerDescriptor,
+  type CatalogRecommendedConnectorsUseHereResult,
 } from '@canopy/protocol/canopy-core';
+import { CanopyClientError } from '@canopy/core-client';
+import { CanopyOperationError } from '@canopy/core-runtime';
 import { z } from 'zod';
 import {
+  currentRecommendationAccount,
   dismissRecommendedConnector,
   listRecommendedConnectors,
   recommendationAccountGone,
   isRecommendationAccount,
   requireRecommendationAccount,
 } from '../organization-capabilities/web-core-calls';
+import {
+  IN_PROCESS,
+  WRITE_GRANTS,
+  daemonNotOfferedError,
+  daemonUnavailableError,
+  dismissRecommendedConnectorInDaemon,
+  listRecommendedConnectorsInDaemon,
+  onDaemonSession,
+  selectDaemonMcpCuratedPeer,
+} from '../lib/daemon-mcp-curated-route';
+import { daemonUnreachableReason } from '../canopy-runtime/electron-daemon-connection';
+import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
+import { afterSave } from '../canopy-runtime/electron-daemon-worktree-settings-access';
+import { routeDefaultPluginsSave } from '../canopy-runtime/workspace-guarded-dispatch';
+import { assertWritableScope } from '../lib/read-only-scope';
+import {
+  mcpAccountAddSelections,
+  prepareLegacyMcpAccountAdd,
+} from '../lib/workspace-plugin-defaults';
+import {
+  WorkspaceConfigUnreadableError,
+  prepareDaemonLegacyAccountSave,
+  prepareDaemonPluginDefaultsSave,
+} from '../lib/workspace-persistence';
 import { withSignedInCanopyCloudAccount } from '../lib/canopy-cloud-account-store';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
-import { projectedWorkspaceGuardedCommands } from '../canopy-runtime/workspace-guarded-dispatch';
+import { isDaemonRoutableWindowCaller } from '../canopy-runtime/daemon-routable-caller';
 import { validateId } from '../lib/validation';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { registerIpcHandler } from './register';
@@ -52,6 +81,120 @@ const UseHereArgs = z.tuple([
     }),
   }),
 ]);
+
+/**
+ * A recommended connector's "use here" (CAN-9911) is decided by the daemon's
+ * W5 host, the workspace manifest's only writer, on every platform the
+ * curated peer routes select (`DAEMON_MCP_CURATED_PEER_PLATFORMS`: macOS,
+ * Linux and Windows). Main keeps what only main has: the signed-in account
+ * fence (its caller holds it across the send), the project chats'
+ * normalization against the manifest preimage the daemon checks, and the
+ * plugin-defaults refresh after. It fails closed: an unselected host, a
+ * latched or unreachable daemon, another data root or a daemon without the
+ * host is a typed refusal, never an in-process write.
+ */
+const USE_HERE = 'core.catalog.recommendedConnectors.useHere';
+
+/** A skip's answer, as the daemon maps its own (CAN-9911). */
+const SKIP_OUTCOMES = {
+  ownerChanged: 'excluded',
+  unresolvedSelection: 'unresolved',
+  alreadySelected: 'skipped',
+} as const;
+
+async function useRecommendedConnectorHereInDaemon(
+  request: z.output<typeof UseHereArgs>[0],
+  caller: CanopyCallerDescriptor,
+): Promise<CatalogRecommendedConnectorsUseHereResult> {
+  const workspaceId = request.projectId;
+  assertWritableScope(workspaceId);
+  if (!selectDaemonMcpCuratedPeer()) throw daemonUnavailableError();
+  let sent = false;
+  try {
+    const answer = await onDaemonSession(
+      async (session): Promise<CatalogRecommendedConnectorsUseHereResult> => {
+        // An attached desktop that isn't the proven peer is not offered it.
+        if (!session.manifest.has('operations', USE_HERE))
+          throw daemonNotOfferedError();
+        // The request's ref, replaceConfigIds and expectedOwner, as main's
+        // own add took them.
+        const change = {
+          ...request,
+          kind: 'addMcpAccount' as const,
+          onlyIfNoneSelected: true,
+        };
+        // Legacy account refs only main can resolve: main decides on its
+        // resolved read, as its own add did. A skip answers here, writing
+        // nothing; an add saves the resolved defaults with the account added.
+        const legacy = await prepareLegacyMcpAccountAdd(workspaceId, change);
+        if (legacy.kind === 'unchanged') return { outcome: 'unchanged' };
+        if (legacy.kind === 'skipped')
+          return { outcome: SKIP_OUTCOMES[legacy.skipped] };
+        if (legacy.kind === 'save') {
+          // One daemon decision, bound to the read main decided on.
+          if (
+            (await routeDefaultPluginsSave(
+              { workspaceId },
+              legacy.next,
+              caller,
+              () =>
+                prepareDaemonLegacyAccountSave(
+                  workspaceId,
+                  (config) => mcpAccountAddSelections(config, change),
+                  legacy.next,
+                ),
+            )) === null
+          )
+            throw daemonUnavailableError();
+          return { outcome: 'added' };
+        }
+        const pluginDefaultsPreimage = await prepareDaemonPluginDefaultsSave(
+          workspaceId,
+          (config) => mcpAccountAddSelections(config, change),
+        );
+        sent = true;
+        return session.instruction(USE_HERE, request, {
+          signal: session.signal,
+          metadata: { pluginDefaultsPreimage },
+        });
+      },
+      WRITE_GRANTS,
+    );
+    // Another data root: nothing was sent, and nothing runs in process.
+    if (answer === IN_PROCESS) throw daemonUnavailableError();
+    return answer;
+  } catch (error) {
+    // An unreadable project file refuses as main's own add did.
+    if (error instanceof WorkspaceConfigUnreadableError)
+      throw new CanopyOperationError({
+        kind: 'failed_precondition',
+        message: error.message,
+        retry: { kind: 'never' },
+      });
+    const reason = daemonUnreachableReason(error);
+    if (reason !== null)
+      getElectronDaemonHealth().noteFallback('catalog_mcp_curated', reason);
+    // Lost before or after the send (the add is inherently idempotent, so
+    // the same request may be asked again), or an uncoded not_found: the
+    // lease's, required or expired (the daemon's own carries
+    // recommendedConnectors.notFound).
+    if (
+      reason !== null ||
+      (error instanceof CanopyClientError &&
+        error.payload.kind === 'not_found' &&
+        error.payload.code === undefined)
+    )
+      throw daemonUnavailableError();
+    throw error;
+  } finally {
+    // The daemon may have written the manifest: refresh main's views of it.
+    if (sent)
+      await afterSave({
+        operation: 'core.workspace.plugins.update',
+        workspaceId,
+      });
+  }
+}
 
 async function reply<T extends object>(
   call: () => Promise<T>,
@@ -82,10 +225,26 @@ export function registerRecommendedConnectorsHandlers(runtime: {
       ...args: unknown[]
     ): Promise<RecommendedConnectorsListIpcResult> => {
       const [params] = ListArgs.parse(args);
-      return reply(
-        (): ReturnType<typeof listRecommendedConnectors> =>
-          listRecommendedConnectors(params),
-      );
+      return reply(async () => {
+        // The key and the account it names come from one credential read: the
+        // daemon serves only that account and refuses before any cloud call
+        // otherwise, so the label always names the account read (CAN-9911).
+        const account = await currentRecommendationAccount();
+        if (account === null || account.accountId === null)
+          return listRecommendedConnectors(params);
+        const { accountKey, accountId } = account;
+        let fallbackAccountKey: string | undefined;
+        const value = await listRecommendedConnectorsInDaemon(
+          params,
+          accountId,
+          async () => {
+            const direct = await listRecommendedConnectors(params);
+            fallbackAccountKey = direct.accountKey;
+            return direct.value;
+          },
+        );
+        return { accountKey: fallbackAccountKey ?? accountKey, value };
+      });
     },
   );
   registerIpcHandler(
@@ -99,12 +258,25 @@ export function registerRecommendedConnectorsHandlers(runtime: {
       return reply(
         async (): Promise<{
           value: CatalogRecommendedConnectorsDismissResult;
-        }> => ({
-          value: await dismissRecommendedConnector(accountKey, {
-            ...params,
-            _meta: { idempotencyKey },
-          }),
-        }),
+        }> => {
+          // Bind the daemon's dismiss to the account `accountKey` names: the
+          // daemon refuses before any cloud call when its credential is
+          // another account's (CAN-9911).
+          const accountId = await requireRecommendationAccount(accountKey);
+          const dismissParams = { ...params, _meta: { idempotencyKey } };
+          const inProcess =
+            (): Promise<CatalogRecommendedConnectorsDismissResult> =>
+              dismissRecommendedConnector(accountKey, dismissParams);
+          return {
+            value: accountId
+              ? await dismissRecommendedConnectorInDaemon(
+                  dismissParams,
+                  accountId,
+                  inProcess,
+                )
+              : await inProcess(),
+          };
+        },
       );
     },
   );
@@ -126,44 +298,23 @@ export function registerRecommendedConnectorsHandlers(runtime: {
             | 'unresolved';
         }> => {
           await requireRecommendationAccount(request.accountKey);
-          // The guarded add through core.workspace.plugins.update: inside
-          // the workspace's write queue it skips a project that already
+          // Only the local window's own request; nothing runs in process.
+          const caller = runtime.resolveCaller(event);
+          if (!isDaemonRoutableWindowCaller(caller))
+            throw new Error('Not local.');
+          // The daemon decides the guarded add on its W5 host (CAN-9911):
+          // inside the workspace's write it skips a project that already
           // selects one of the member's accounts or is no longer the
           // organization project read. The account fence is held across the
-          // whole write, so sign-out or another account waits for it and it
+          // whole call, so sign-out or another account waits for it and it
           // never lands for an account or credential that changed meanwhile:
           // the key is checked again under the fence.
           const outcome = await withSignedInCanopyCloudAccount(
             (signedIn) => isRecommendationAccount(request.accountKey, signedIn),
-            () =>
-              projectedWorkspaceGuardedCommands({
-                dispatcher: runtime.dispatcher,
-                caller: runtime.resolveCaller(event),
-              }).updatePlugins({
-                workspaceId: request.projectId,
-                change: {
-                  kind: 'addMcpAccount',
-                  ref: request.ref,
-                  replaceConfigIds: request.replaceConfigIds,
-                  onlyIfNoneSelected: true,
-                  expectedOwner: request.expectedOwner,
-                },
-                source: 'recommended_connectors',
-              }),
+            () => useRecommendedConnectorHereInDaemon(request, caller),
           );
           if (outcome === undefined) throw recommendationAccountGone();
-          return {
-            outcome:
-              outcome.skipped === 'ownerChanged'
-                ? 'excluded'
-                : outcome.skipped === 'unresolvedSelection'
-                  ? 'unresolved'
-                  : outcome.skipped === 'alreadySelected'
-                    ? 'skipped'
-                    : outcome.written
-                      ? 'added'
-                      : 'unchanged',
-          };
+          return outcome;
         },
       );
     },

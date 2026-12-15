@@ -721,6 +721,45 @@ function stepModelValue(
   return typeof fallback === 'string' ? fallback : '';
 }
 
+function admittedModelHarness(
+  name: string,
+  model: string,
+  actions: ReadonlyMap<string, readonly DaemonModelHarness[]>,
+): DaemonModelHarness | undefined {
+  if (
+    getModelSource(model) === 'ollama' &&
+    !DAEMON_OLLAMA_MODEL_ACTIONS.has(name)
+  )
+    return undefined;
+  const resolved = getExecutionHarnessForModel(model);
+  return actions.get(name)?.find((candidate) => candidate === resolved);
+}
+
+/**
+ * The only desktop model action whose harness can change with the refreshed
+ * environment is a top-level commit without an explicit commit_model. Even
+ * a blank input pins the runner default and bypasses the preference.
+ */
+export function admitsDaemonCommitPreference(
+  pipeline: DaemonClassifiedPipeline,
+  env: Readonly<Record<string, string>>,
+): boolean {
+  const name = 'git-commit-push';
+  const spec = DAEMON_ACTION_MODEL_INPUTS.get(name);
+  if (!spec) return false;
+  const model =
+    getBrandEnv(env, spec.preferenceEnvSuffix)?.trim() || spec.runnerDefault;
+  return !Object.values(pipeline.jobs).some((job) =>
+    job.steps.some(
+      (step) =>
+        step.uses?.toLowerCase() === BUILTIN_ACTION_PREFIX + name &&
+        step.with?.[spec.input] === undefined &&
+        (pipeline.model_aliases?.some((alias) => alias.id === model) ||
+          !admittedModelHarness(name, model, DAEMON_OWNER_HOOK_MODEL_ACTIONS)),
+    ),
+  );
+}
+
 /** The model checks for a step of portable model action `name` (CAN-5095 D5a, CAN-5831, CAN-5832). */
 function classifyModelStep(
   pipeline: DaemonClassifiedPipeline,
@@ -792,14 +831,7 @@ function classifyModelStep(
   if (model.length === 0) {
     harness = 'claude';
   } else {
-    if (
-      getModelSource(model) === 'ollama' &&
-      !DAEMON_OLLAMA_MODEL_ACTIONS.has(name)
-    )
-      return 'model_provider';
-    const resolved = getExecutionHarnessForModel(model);
-    const allowed = tally.actions.get(name) ?? [];
-    const admitted = allowed.find((candidate) => candidate === resolved);
+    const admitted = admittedModelHarness(name, model, tally.actions);
     if (admitted === undefined) return 'model_provider';
     harness = admitted;
   }

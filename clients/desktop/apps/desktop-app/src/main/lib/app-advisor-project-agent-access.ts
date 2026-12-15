@@ -53,13 +53,6 @@ export function onAppAdvisorProjectAgentAccessChange(
   return () => accessChangeListeners.delete(listener);
 }
 
-export function getAppAdvisorProjectAgentAccessSnapshot(): AppAdvisorProjectAgentAccess {
-  return {
-    mode: currentAccess.mode,
-    selectedOwners: currentAccess.selectedOwners.map((owner) => ({ ...owner })),
-  };
-}
-
 export type AppAdvisorAccessDecision =
   | { allowed: true }
   | { allowed: false; reason: 'advisor_access_disabled' | 'owner_unknown' };
@@ -123,8 +116,4 @@ export async function decideAppAdvisorAccessForCaller(
     return { allowed: false, reason: 'advisor_access_disabled' };
   }
   return { allowed: true };
-}
-
-export function resetAppAdvisorProjectAgentAccessForTests(): void {
-  setAppAdvisorProjectAgentAccess(undefined);
 }

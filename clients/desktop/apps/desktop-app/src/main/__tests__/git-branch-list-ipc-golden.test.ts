@@ -6,7 +6,15 @@ import { installRoutedW5GoldenStore } from '../lib/__tests__/fixtures/w5-routed-
 // registration is mocked.
 import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  createCanopyDesktopPeerProof,
+  createInMemoryFramedPair,
+} from '@canopy/core-transport';
+import {
+  openFenceOwner,
+  type FenceOwner,
+} from '../../../../core-daemon/src/__tests__/fence-owner-fixtures';
 import {
   chmodSync,
   existsSync,
@@ -28,6 +36,7 @@ import { decodeWorktreeBaseBranch } from '@canopy/protocol/remote-control/shell'
 import { baseBranchRef } from '@canopy/ui-app';
 import {
   CANOPY_IN_PROCESS_WORKER_TARGET_ID,
+  CORE_CONFIG_GIT_EXECUTABLE_INSTRUCTION_DEFINITIONS,
   decodeCanopyError,
   encodeCanopyError,
   WorkerGitBranchListParamsSchema,
@@ -38,14 +47,20 @@ import {
 } from '@canopy/protocol/canopy-core';
 import {
   CanopyClientError,
+  createCanopyClient,
   type CanopyClientQueryOptions,
 } from '@canopy/core-client';
+import {
+  CanopyOutcomeUnknownError,
+  markCanopyAnswer,
+} from '@canopy/core-client/outcome';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import {
-  createGitReadHost,
   deriveLocalAuthorityIdentity,
   hostLocalAuthorityObservation,
 } from '@canopy/core-platform';
+import { createGitReadHost } from '@canopy/core-platform/git-read/host';
+import { createGitWriteHost } from '@canopy/core-platform/git-write/host';
 import { connectCanopyClient } from '@canopy/core-client/node';
 import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import {
@@ -53,9 +68,13 @@ import {
   checkoutGitBranch,
   createRecordedWorkerGitHosts,
   createWorkerGitBranchListHandlers,
+  createWorkerGitCheckoutWriteHandlers,
+  GitRepositoryReadError,
   invalidRemoteDefaultCounts,
   parseGitBranchName,
   type GitRepositoryRead,
+  type GitRepositoryReader,
+  type GitRepositoryWritePort,
 } from '@canopy/core-runtime/node/git';
 import {
   APP_ADVISOR_PROJECT_ID,
@@ -82,6 +101,15 @@ jest.mock('../ipc/register', () => ({
 
 import { registerWorktreeHandlers } from '../ipc/worktrees';
 import { registerHomeSurfaceHandlers } from '../ipc/home-surface';
+import { registerGitExecutableHandlers } from '../ipc/git-executable';
+import { dialog as electronDialog } from 'electron';
+import {
+  createDaemonGitExecutableSelectRoute,
+  type DaemonGitExecutableSelect,
+} from '../canopy-runtime/daemon-git-executable-select-route';
+import * as corePlatform from '@canopy/core-platform';
+import * as preferencesStore from '../lib/preferences-store';
+import type { DaemonConfigUpdateClient } from '../canopy-runtime/daemon-config-update-route';
 import { createSingleRepoWorktree } from '../lib/worktree-service';
 import {
   createOptionsForNewWorktreeBaseTarget,
@@ -91,10 +119,7 @@ import { recordGitDefaultBranch } from '../lib/git-default-branch-freshness';
 import { DEFAULT_BRANCH_FRESHNESS_TTL_MS } from '../lib/git-default-branch';
 import { registerCodeReviewTarget } from '../lib/code-review-registry';
 import { registerPlanExploreTarget } from '../lib/plan-explore-registry';
-import {
-  getCoworkWorkspaceRootDir,
-  getSharedContainerRunRootDir,
-} from '../lib/paths';
+import { getCoworkWorkspaceRootDir } from '../lib/paths';
 import { resolveWorktreeTargetIds } from '../lib/resolve-worktree';
 import {
   getWorkspaceType,
@@ -118,6 +143,7 @@ import {
   startCanopyDaemon,
   type RunningCanopyDaemon,
 } from '../../../../core-daemon/src/daemon';
+import { createRecordedDefaultBranchEffect } from '../../../../core-daemon/src/git-repository-chain';
 import { resolveRepository } from '../canopy-runtime/worker-git-adapter';
 import { workspaceManifestReadable } from '../lib/worktree-health';
 import { FakeSender } from '../canopy-runtime/__tests__/daemon-files-route-harness';
@@ -125,15 +151,45 @@ import { createReachableDaemonGitRoute } from '../canopy-runtime/daemon-git-reac
 import type { DaemonGitQueryClient } from '../canopy-runtime/daemon-git-route';
 import type { ReadRoutePlatform } from '../canopy-runtime/daemon-read-route-guard';
 import {
+  WORKER_GIT_EXECUTABLE_SCHEMA_REVISION,
   WorkerGitMergeBaseGetParamsSchema,
   type CanopyHostExecution,
+  type WorkerGitExecutableGetResult,
 } from '@canopy/protocol/canopy-core';
-import { createDesktopDaemonGitRoute } from '../canopy-runtime/electron-daemon-git-access';
-import { readWorktreeBranchPublication } from '../canopy-runtime/worker-git-dispatch';
+import {
+  createWorkerGitExecutableHandlers,
+  type WorkerGitExecutableObservation,
+} from '@canopy/core-runtime/node/git';
+import {
+  createDesktopDaemonGitRoute,
+  getDesktopDaemonGitRoute,
+} from '../canopy-runtime/electron-daemon-git-access';
+import { daemonGitRequestExecution } from '../canopy-runtime/daemon-git-environment';
+import {
+  electronDaemonRefusal,
+  markUnreachable,
+} from '../canopy-runtime/electron-daemon-connection';
+import * as electronDaemonAccess from '../canopy-runtime/electron-daemon-access';
+import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
+import { resetDaemonWorktreeReadsForTests } from '../canopy-runtime/daemon-worktree-read-route';
+import {
+  getGitExecutableStatus,
+  legacyGitExecutableStatus,
+  readWorktreeBranchPublication,
+} from '../canopy-runtime/worker-git-dispatch';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { registerActivityGoldenHandlers } from './helpers/activity-golden-registration';
 import * as backgroundProcess from '../lib/background-process';
-import { getResolvedGitExecutableForSpawn } from '../lib/git-executable';
+import {
+  clearCachedGitExecutablePath,
+  detectGitExecutableShared,
+  ensureGitExecutablePublished,
+  getCachedGitExecutablePath,
+  getResolvedGitExecutableForSpawn,
+  resetGitExecutableAdoptionForTests,
+  setCachedGitExecutablePath,
+} from '../lib/git-executable';
+import type * as GitExecutableModule from '../lib/git-executable';
 import { resolveWorktreeRepoPath } from '../lib/worktree-repo-path';
 import { setGitExecutableResolver } from '@canopy/desktop-shared/lib/git';
 import * as gitHelpers from '../lib/git';
@@ -145,6 +201,7 @@ import { InvalidWorktreePathError } from '@canopy/desktop-shared/node/lib/worktr
 import { toAppError } from '@canopy/protocol/app-errors';
 import { refreshWorktreeDiffStats } from '../services/worktree-diff-stats-cache';
 import * as defaultBranchHelpers from '../lib/git-default-branch';
+import * as daemonFreshness from '../../../../../packages/core-runtime/src/node/git/default-branch';
 import * as freshnessStore from '../lib/git-default-branch-freshness';
 import * as mainProcessLogging from '../lib/main-process-logging';
 import { READ_ROUTE_TABLE } from '../canopy-runtime/daemon-read-route-guard';
@@ -161,6 +218,11 @@ import type { IpcMainInvokeEvent } from 'electron';
 import type { DeviceKind } from '@canopy/protocol/device-relay';
 import { deriveDesktopIpcCaller } from '../canopy-runtime/desktop-ipc-caller';
 import type * as WaitDiagnostics from '../observability/chat-wait-diagnostics';
+import type * as WorktreeReadRouteModule from '../canopy-runtime/daemon-worktree-read-route';
+import type * as RepoEntriesModule from '../lib/worktree-repo-entries';
+import type * as ResolveWorktreeModule from '../lib/resolve-worktree';
+import type * as DaemonConnectionModule from '../canopy-runtime/electron-daemon-connection';
+import type * as W5FlipGateModule from '../lib/w5-flip-gate';
 
 jest.mock('../observability/chat-wait-diagnostics', () => {
   const actual = jest.requireActual<typeof WaitDiagnostics>(
@@ -336,7 +398,6 @@ const MULTI_NO_SOURCE_WS = 'multi-no-source-ws';
 const COWORK_WS = 'cowork-ws';
 const WORKTREE = 'feature-01';
 const OTHER_WORKTREE = 'feature-02';
-const CONTAINER = 'container-01';
 
 const repos: Record<string, string> = {};
 const origins: Record<string, string> = {};
@@ -449,10 +510,6 @@ beforeAll(async () => {
     WORKTREE,
     join(worktreeDir(MULTI_WS, WORKTREE), 'repos', 'member'),
   ]);
-
-  // A shared-container viewer run directory holding its own checkout.
-  initRepo(getSharedContainerRunRootDir(CONTAINER));
-  git(getSharedContainerRunRootDir(CONTAINER), ['branch', 'shared-topic']);
 
   writeJson(join(dataDir, 'workspaces', 'index.json'), {
     version: 1,
@@ -859,15 +916,6 @@ describe('worktree:list-branches', () => {
     ).toMatchSnapshot('unregistered plan explore');
   });
 
-  it('lists a shared-container viewer run directory', async () => {
-    expect(
-      await listBranches({
-        projectId: SHARED_CONTAINER_VIEWER_PROJECT_ID,
-        worktreeId: CONTAINER,
-      }),
-    ).toMatchSnapshot();
-  });
-
   it('keeps the failures of non-repository and unknown scopes', async () => {
     for (const request of [
       { projectId: COWORK_WS, worktreeId: 'home' },
@@ -942,6 +990,10 @@ describe('home:list-branch-targets', () => {
   });
 });
 
+const branchListManifest = {
+  schemaRevisions: new Map([['worker.git.branch.list', 2]]),
+};
+
 // CAN-5501: the production adapter and IPC projections against the daemon's
 // recorded Git host and fixed-command runner. Only the connection is in memory.
 describe('daemon branch-list route equivalence', () => {
@@ -952,6 +1004,13 @@ describe('daemon branch-list route equivalence', () => {
   const queryOptions: Array<CanopyClientQueryOptions | undefined> = [];
   const routes: DaemonGitRoute[] = [];
   let gitHost: ReturnType<typeof createGitReadHost>;
+  let writeHost: ReturnType<typeof createGitWriteHost>;
+  let onRead: ((read: GitRepositoryRead) => void) | undefined;
+  // CAN-9912: the daemon's own Git writes (origin/HEAD repair), counted.
+  const daemonWrites = jest.fn<
+    ReturnType<GitRepositoryWritePort['run']>,
+    Parameters<GitRepositoryWritePort['run']>
+  >((...args) => writeHost.port.run(...args));
   let handlers: ReturnType<typeof createWorkerGitBranchListHandlers>;
   let branchHost: ReturnType<typeof createRecordedWorkerGitHosts>['branchList'];
   const query = jest.fn(
@@ -969,7 +1028,7 @@ describe('daemon branch-list route equivalence', () => {
             caller: {
               ...desktopCaller,
               authorityId,
-              grants: ['worker.git.read'],
+              grants: ['worker.git.read', 'worker.git.write'],
             },
             signal: options?.signal ?? new AbortController().signal,
             metadata: options?.metadata ?? {},
@@ -990,7 +1049,14 @@ describe('daemon branch-list route equivalence', () => {
   const connections = jest.fn(() => ({
     get: (): Promise<{
       client: { signal: AbortSignal; query: typeof query };
-    }> => Promise.resolve({ client: { signal: connection.signal, query } }),
+    }> =>
+      Promise.resolve({
+        client: {
+          signal: connection.signal,
+          manifest: branchListManifest,
+          query,
+        },
+      }),
   }));
   let executionSequence = 0;
   const execution = jest.fn(() => ({
@@ -1046,31 +1112,48 @@ describe('daemon branch-list route equivalence', () => {
       environment: process.env,
       probeDirectory: dir,
     });
+    writeHost = createGitWriteHost({
+      os: process.platform === 'linux' ? 'linux' : 'darwin',
+      environment: process.env,
+      selectExecutable: (signal) =>
+        gitHost.selectWriteExecutable(() => Promise.resolve(''), signal),
+    });
+    const reader: GitRepositoryReader = {
+      read: (read, cwd, invocation) => {
+        reads.push(read);
+        onRead?.(read);
+        return gitHost.repository.readRepository({
+          read,
+          cwd,
+          signal: invocation.signal,
+          readSavedExecutablePath: () => Promise.resolve(''),
+          ...(invocation.environment && {
+            environment: invocation.environment,
+          }),
+        });
+      },
+      selectExecutable: (request) =>
+        gitHost.repository.selectExecutable({
+          ...request,
+          readSavedExecutablePath: () => Promise.resolve(''),
+        }),
+    };
+    const writes = { run: daemonWrites };
     const hosts = createRecordedWorkerGitHosts({
       dataRoot: dataDir,
       authorityId,
       recordsTargetId: CANOPY_IN_PROCESS_WORKER_TARGET_ID,
       os: process.platform,
       arch: process.arch,
-      git: {
-        read: (read, cwd, invocation) => {
-          reads.push(read);
-          return gitHost.repository.readRepository({
-            read,
-            cwd,
-            signal: invocation.signal,
-            readSavedExecutablePath: () => Promise.resolve(''),
-            ...(invocation.environment && {
-              environment: invocation.environment,
-            }),
-          });
-        },
-        selectExecutable: (request) =>
-          gitHost.repository.selectExecutable({
-            ...request,
-            readSavedExecutablePath: () => Promise.resolve(''),
-          }),
-      },
+      git: reader,
+      writes,
+      // CAN-9912: wired as the daemon wires it (daemon.ts).
+      remoteDefaultEffect: createRecordedDefaultBranchEffect({
+        admitRepair: () => (): void => undefined,
+        dataRoot: dataDir,
+        git: reader,
+        writes,
+      }),
     });
     branchHost = hosts.branchList;
     handlers = createWorkerGitBranchListHandlers(branchHost);
@@ -1078,6 +1161,7 @@ describe('daemon branch-list route equivalence', () => {
   afterAll(async () => {
     routes.forEach((route) => route.dispose());
     lifetime.disposeAll();
+    await writeHost.stop(new AbortController().signal);
     await gitHost.stop(new AbortController().signal);
   });
   beforeEach(() => {
@@ -1085,9 +1169,193 @@ describe('daemon branch-list route equivalence', () => {
     hostContext.mockClear();
     connections.mockClear();
     execution.mockClear();
+    daemonWrites.mockClear();
+    onRead = undefined;
     neverDirect.mockClear();
     reads.length = 0;
     queryOptions.length = 0;
+  });
+
+  it('CAN-9912 skips effects when a best-effort HEAD read swallows cancellation', async () => {
+    const controller = new AbortController();
+    const effect = jest.fn(() => Promise.resolve());
+    const handler = createWorkerGitBranchListHandlers({
+      ...branchHost,
+      remoteDefaultEffect: () => Promise.resolve(effect),
+      reads: () => ({
+        readBranchRefs: (): Promise<string> => Promise.resolve(''),
+        readWorktreeList: (): Promise<{
+          output: string;
+          checkoutPath: string;
+        }> =>
+          Promise.resolve({
+            output: '',
+            checkoutPath: repos[FRESH_WS],
+          }),
+        defaultBranchFacts: {
+          readHint: (): Promise<null> => Promise.resolve(null),
+          readRemoteHead: (): Promise<string | null> => Promise.resolve('main'),
+          readLocalOriginHead: (): Promise<string | null> =>
+            Promise.resolve(null),
+          readConventional: (): Promise<string | null> => Promise.resolve(null),
+        },
+        readHeadUnborn: async (): Promise<never> => {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          controller.abort();
+          throw controller.signal.reason;
+        },
+      }),
+    })['worker.git.branch.list'];
+    try {
+      await handler(
+        { ...checkout, includeHeadState: true, recordRemoteDefault: true },
+        {
+          requestId: 'cancel-before-effect',
+          caller: {
+            ...desktopCaller,
+            grants: ['worker.git.read', 'worker.git.write'],
+          },
+          metadata: {},
+          signal: controller.signal,
+        },
+      );
+    } catch (error) {
+      expect(error).toBe(controller.signal.reason);
+    }
+    expect(controller.signal.aborted).toBe(true);
+    expect(effect).not.toHaveBeenCalled();
+  });
+
+  it('CAN-9912 drains a started repair but skips a cancelled queued freshness write and repair', async () => {
+    const path = repos[FRESH_WS];
+    const prepare = branchHost.remoteDefaultEffect?.bind(branchHost);
+    if (!prepare) throw new Error('No recorded effect');
+    const first = new AbortController();
+    const second = new AbortController();
+    const prepareFor = (signal: AbortSignal): ReturnType<typeof prepare> =>
+      prepare(
+        { path, recorded: [path] },
+        {
+          signal,
+          requestId: 'queued-effect',
+          caller: desktopCaller,
+          metadata: {},
+        },
+        { workspaceId: FRESH_WS },
+      );
+    const active = await prepareFor(first.signal);
+    const waiting = await prepareFor(second.signal);
+    if (!active || !waiting) throw new Error('Missing Git identity');
+    let entered!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    daemonWrites.mockImplementationOnce(async () => {
+      entered();
+      await blocked;
+      return { exitCode: 0, stdout: '' };
+    });
+    const now = Date.now();
+    const running = active('queued-first', now);
+    await started;
+    const before = freshnessBytes();
+    const pending = waiting('queued-second', now + 1);
+    first.abort();
+    second.abort();
+    release();
+    await Promise.all([running, pending]);
+    expect(daemonWrites).toHaveBeenCalledTimes(1);
+    expect(freshnessBytes()).toBe(before);
+  });
+
+  it('CAN-9912 skips both effects when cancelled behind another repository in the freshness file queue', async () => {
+    const prepare = branchHost.remoteDefaultEffect?.bind(branchHost);
+    if (!prepare) throw new Error('No recorded effect');
+    const waiting = new AbortController();
+    const path = repos[FRESH_WS];
+    const effect = await prepare(
+      { path, recorded: [path] },
+      {
+        signal: waiting.signal,
+        requestId: 'other-repository',
+        caller: desktopCaller,
+        metadata: {},
+      },
+      { workspaceId: FRESH_WS },
+    );
+    if (!effect) throw new Error('Missing Git identity');
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const rename = fsPromises.rename;
+    const publish = jest
+      .spyOn(fsPromises, 'rename')
+      .mockImplementationOnce(async (from, to) => {
+        entered.resolve();
+        await gate.promise;
+        await rename(from, to);
+      });
+    try {
+      const first = seedFreshness(repos[STALE_WS], 'main', Date.now());
+      await Promise.race([
+        entered.promise,
+        first.then(() => {
+          throw new Error('Expected to block the first writer');
+        }),
+      ]);
+      const pending = effect('cancelled-in-file-queue', Date.now());
+      // Let the independent repository chain reach the blocked file queue.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      waiting.abort();
+      gate.resolve();
+      await Promise.all([first, pending]);
+      expect(publish).toHaveBeenCalledTimes(1);
+      expect(freshnessBytes()).not.toContain('cancelled-in-file-queue');
+      expect(daemonWrites).not.toHaveBeenCalled();
+    } finally {
+      gate.resolve();
+      publish.mockRestore();
+    }
+  });
+
+  it('CAN-9912 keeps Windows config on unrelated reads and matches the branch hint to the filtered origin', async () => {
+    const repo = repos[FRESH_WS];
+    const origin = git(repo, ['remote', 'get-url', 'origin']);
+    const previous = process.env;
+    await seedFreshness(repo, 'develop', Date.now());
+    process.env = {
+      ...previous,
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'url.rewritten.insteadOf',
+      GIT_CONFIG_VALUE_0: origin,
+    };
+    try {
+      expect(
+        daemonGitRequestExecution('repository-read', 'win32').childEnvironment
+          .GIT_CONFIG_VALUE_0,
+      ).toBe(origin);
+      const route = routeFor({
+        platform: 'win32',
+        execution: undefined,
+        repositoryPath: () => Promise.resolve(repo),
+      });
+      await list(route, {
+        scope: { workspaceId: FRESH_WS },
+        repository: { kind: 'reference' },
+      });
+      expect(queryOptions[0]?.execution?.childEnvironment).not.toHaveProperty(
+        'GIT_CONFIG_COUNT',
+      );
+      expect(query.mock.calls[0]?.[1]).toMatchObject({
+        allowRemoteLookup: false,
+        defaultBranchHint: { defaultBranch: 'develop' },
+      });
+    } finally {
+      process.env = previous;
+    }
   });
 
   it('keeps the legacy closed result and opts into verified source HEAD state', async () => {
@@ -1191,7 +1459,9 @@ describe('daemon branch-list route equivalence', () => {
       });
   });
 
-  it('records one remote result and repairs origin/HEAD, then forwards the fresh hint without another write', async () => {
+  // CAN-9912 (Ruling 18:45): the daemon is the one writer; main records and
+  // repairs nothing for a routed list.
+  it('records one remote result and repairs origin/HEAD in the daemon, then forwards the fresh hint without another write', async () => {
     await seedFreshness(
       repos[REPAIR_WS],
       'release',
@@ -1200,20 +1470,33 @@ describe('daemon branch-list route equivalence', () => {
     git(repos[REPAIR_WS], ['remote', 'set-head', 'origin', 'develop']);
     const record = jest.spyOn(freshnessStore, 'recordGitDefaultBranch');
     const repair = jest.spyOn(gitHelpers, 'setLocalRemoteHeadBranch');
+    const identity = {
+      commonDir: realpathSync(join(repos[REPAIR_WS], '.git')),
+      originUrl: git(repos[REPAIR_WS], ['remote', 'get-url', 'origin']),
+    };
     try {
       const route = routeFor();
       const remote = await list(route);
       expect(remote.defaultBranchSource).toBe('remote');
       expect(remote.defaultBranch).toBe('main');
-      expect(record).toHaveBeenCalledTimes(1);
-      expect(repair).toHaveBeenCalledTimes(1);
+      expect(record).not.toHaveBeenCalled();
+      expect(repair).not.toHaveBeenCalled();
+      expect(
+        await freshnessStore.readGitDefaultBranchFreshness(identity),
+      ).toMatchObject({ defaultBranch: 'main' });
+      expect(daemonWrites).toHaveBeenCalledTimes(1);
+      expect(daemonWrites.mock.calls[0]?.[0]).toEqual({
+        kind: 'remote-set-head',
+        branch: 'main',
+      });
       expect(originHead(repos[REPAIR_WS])).toBe('refs/remotes/origin/main');
       const before = freshnessBytes();
       const hinted = await list(route);
       expect(hinted).toEqual({ ...remote, defaultBranchSource: 'hint' });
       expect(freshnessBytes()).toBe(before);
-      expect(record).toHaveBeenCalledTimes(1);
-      expect(repair).toHaveBeenCalledTimes(1);
+      expect(daemonWrites).toHaveBeenCalledTimes(1);
+      expect(record).not.toHaveBeenCalled();
+      expect(repair).not.toHaveBeenCalled();
       expect(reads.filter((read) => read.kind === 'remote-head')).toHaveLength(
         1,
       );
@@ -1226,23 +1509,63 @@ describe('daemon branch-list route equivalence', () => {
     }
   });
 
-  it('keeps remote freshness attached to the identity observed before dispatch', async () => {
+  it('CAN-9912 repairs an origin/HEAD naming a distinct branch that differs only by trailing Unicode whitespace', async () => {
+    const repo = repos[REPAIR_WS];
+    await seedFreshness(
+      repo,
+      'release',
+      Date.now() - DEFAULT_BRANCH_FRESHNESS_TTL_MS - 60_000,
+    );
+    // Git accepts both names; `main` + NBSP is not `main`.
+    git(repo, ['update-ref', 'refs/remotes/origin/main ', 'HEAD']);
+    git(repo, [
+      'symbolic-ref',
+      'refs/remotes/origin/HEAD',
+      'refs/remotes/origin/main ',
+    ]);
+    const headFile = join(repo, '.git', 'refs', 'remotes', 'origin', 'HEAD');
+    try {
+      const remote = await list(routeFor());
+      expect(remote).toMatchObject({
+        defaultBranchSource: 'remote',
+        defaultBranch: 'main',
+      });
+      expect(daemonWrites).toHaveBeenCalledTimes(1);
+      expect(daemonWrites.mock.calls[0]?.[0]).toEqual({
+        kind: 'remote-set-head',
+        branch: 'main',
+      });
+      // Exact bytes: a trimming reader would hide the difference.
+      expect(readFileSync(headFile, 'utf8')).toBe(
+        'ref: refs/remotes/origin/main\n',
+      );
+    } finally {
+      git(repo, ['remote', 'set-head', 'origin', 'main']);
+      git(repo, ['update-ref', '-d', 'refs/remotes/origin/main ']);
+    }
+  });
+
+  it('keeps remote freshness attached to the identity observed before the lookup', async () => {
     const repo = repos[REPAIR_WS];
     const originUrl = git(repo, ['remote', 'get-url', 'origin']);
     const identity = {
       commonDir: realpathSync(join(repo, '.git')),
       originUrl,
     };
-    query.mockImplementationOnce(() => {
-      git(repo, ['remote', 'set-url', 'origin', origins[FRESH_WS]]);
-      return Promise.resolve({
-        branches: [],
+    await seedFreshness(
+      repo,
+      'release',
+      Date.now() - DEFAULT_BRANCH_FRESHNESS_TTL_MS - 60_000,
+    );
+    onRead = (read): void => {
+      if (read.kind === 'remote-head')
+        git(repo, ['remote', 'set-url', 'origin', origins[FRESH_WS]]);
+    };
+    try {
+      expect(await list(routeFor())).toMatchObject({
         defaultBranch: 'main',
         defaultBranchSource: 'remote',
       });
-    });
-    try {
-      await list(routeFor());
       expect(
         await freshnessStore.readGitDefaultBranchFreshness({
           ...identity,
@@ -1260,41 +1583,61 @@ describe('daemon branch-list route equivalence', () => {
     }
   });
 
-  it.each(['caller', 'deadline'] as const)(
-    'drains accepted effects before success even when %s aborts during persistence',
-    async (source) => {
+  // CAN-9912 Run 3: Git is the effect. A cancel that lands before Git is
+  // launched writes nothing; one that lands after Git ran keeps its write.
+  it.each([
+    ['caller', 'before'],
+    ['caller', 'after'],
+    ['deadline', 'before'],
+    ['deadline', 'after'],
+  ] as const)(
+    'answers %s aborts typed during the repair, which launches Git only if it was not cancelled %s launch',
+    async (source, launch) => {
+      await seedFreshness(
+        repos[REPAIR_WS],
+        'release',
+        Date.now() - DEFAULT_BRANCH_FRESHNESS_TTL_MS - 60_000,
+      );
       git(repos[REPAIR_WS], ['remote', 'set-head', 'origin', 'develop']);
-      query.mockResolvedValueOnce({
-        branches: [],
-        defaultBranch: 'main',
-        defaultBranchSource: 'remote',
-      });
       const controller = new AbortController();
       const deadline = new AbortController();
       const timeout = jest
         .spyOn(AbortSignal, 'timeout')
         .mockReturnValue(deadline.signal);
-      const persist = freshnessStore.recordGitDefaultBranch;
-      const record = jest
-        .spyOn(freshnessStore, 'recordGitDefaultBranch')
-        .mockImplementation((input) => {
-          (source === 'caller' ? controller : deadline).abort();
-          return persist(input);
-        });
+      const abort = (): void =>
+        (source === 'caller' ? controller : deadline).abort();
+      daemonWrites.mockImplementationOnce(async (...args) => {
+        if (launch === 'before') abort();
+        const output = await writeHost.port.run(...args);
+        if (launch === 'after') abort();
+        return output;
+      });
       try {
-        const result = await routeFor().branchList(
-          checkout,
-          { caller: desktopCaller, signal: controller.signal },
-          { sender: routeSender },
-          neverDirect,
+        await expect(
+          routeFor().branchList(
+            checkout,
+            { caller: desktopCaller, signal: controller.signal },
+            { sender: routeSender },
+            neverDirect,
+          ),
+        ).rejects.toMatchObject({
+          payload: {
+            kind: source === 'caller' ? 'cancelled' : 'deadline_exceeded',
+          },
+        });
+        await Promise.resolve(query.mock.results[0]?.value as unknown).catch(
+          () => undefined,
         );
-        expect(result.defaultBranch).toBe('main');
-        expect(record).toHaveBeenCalledTimes(1);
-        expect(originHead(repos[REPAIR_WS])).toBe('refs/remotes/origin/main');
+        expect(daemonWrites).toHaveBeenCalledTimes(1);
+        expect(originHead(repos[REPAIR_WS])).toBe(
+          launch === 'before'
+            ? 'refs/remotes/origin/develop'
+            : 'refs/remotes/origin/main',
+        );
         expect(neverDirect).not.toHaveBeenCalled();
       } finally {
-        record.mockRestore();
         timeout.mockRestore();
+        git(repos[REPAIR_WS], ['remote', 'set-head', 'origin', 'main']);
       }
     },
   );
@@ -1513,6 +1856,37 @@ describe('daemon branch-list route equivalence', () => {
     expect(neverDirect).not.toHaveBeenCalled();
   });
 
+  it('CAN-9912 settles a caller cancellation only once the dispatched daemon query has answered', async () => {
+    const caller = new AbortController();
+    const dispatched = Promise.withResolvers<void>();
+    let answered = false;
+    query.mockImplementationOnce(async (_name, _params, options) => {
+      dispatched.resolve();
+      const signal = options?.signal;
+      if (signal && !signal.aborted)
+        await new Promise<void>((resolve) =>
+          signal.addEventListener('abort', () => resolve(), { once: true }),
+        );
+      // The daemon answers after the cancel reached it and its writes drained.
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+      answered = true;
+      throw new Error('cancelled');
+    });
+    const pending = routeFor().branchList(
+      checkout,
+      { caller: desktopCaller, signal: caller.signal },
+      { sender: routeSender },
+      neverDirect,
+    );
+    await dispatched.promise;
+    caller.abort();
+    await expect(pending).rejects.toMatchObject({
+      payload: { kind: 'cancelled' },
+    });
+    expect(answered).toBe(true);
+    expect(neverDirect).not.toHaveBeenCalled();
+  });
+
   it('bounds a stalled query and never applies late effects or falls back', async () => {
     const deadline = new AbortController();
     const timeout = jest
@@ -1552,7 +1926,7 @@ describe('daemon branch-list route equivalence', () => {
     }
   });
 
-  it('keeps Windows, remote bridges, non-window and app-managed requests direct without lazy dependencies', async () => {
+  it('keeps unknown hosts, remote bridges, non-window and app-managed requests direct without lazy dependencies', async () => {
     const direct = jest.fn(() =>
       Promise.resolve({
         branches: [],
@@ -1565,9 +1939,8 @@ describe('daemon branch-list route equivalence', () => {
       params?: WorkerGitBranchListParams;
       caller?: CanopyCallerDescriptor;
     }> = [
-      // CAN-4729: production selects nothing on Windows (CAN-4732, CAN-5943).
-      { options: { selectable: undefined, platform: 'win32' } },
-      { options: { platform: 'win32' } },
+      { options: { selectable: undefined, platform: null } },
+      { options: { platform: null } },
       { caller: { ...desktopCaller, clientInstanceId: 'remote-bridge:1' } },
       { caller: { ...desktopCaller, interfaceKind: 'portal' } },
       {
@@ -1611,25 +1984,120 @@ describe('daemon branch-list route equivalence', () => {
     // Linux is eligible; a selected query must reach the client.
     await list(routeFor({ platform: 'linux' }));
     expect(query).toHaveBeenCalledTimes(1);
-    // CAN-4729: production selection reaches the daemon on macOS and Linux.
+    // CAN-4729, CAN-9905: production selection reaches the daemon on macOS, Linux and Windows.
     await list(routeFor({ selectable: undefined, platform: 'darwin' }));
     await list(routeFor({ selectable: undefined, platform: 'linux' }));
-    expect(query).toHaveBeenCalledTimes(3);
-    // CAN-4729: worktree health, the diff read and the GitHub slug's remote
-    // read qualify on macOS and Linux only.
+    await list(routeFor({ selectable: undefined, platform: 'win32' }));
+    expect(query).toHaveBeenCalledTimes(4);
+    // CAN-4729, CAN-9905: all seven routed Git reads qualify on macOS, Linux and Windows.
     for (const operation of [
+      'git.branch.list',
       'git.worktree.health.get',
       'git.diff.get',
       'git.remote.get',
+      'git.mergeBase.get',
+      'git.branch.publication.get',
+      'git.executable.get',
     ] as const)
       expect(READ_ROUTE_TABLE[operation]).toMatchObject({
         darwin: { kind: 'eligible' },
-        win32: { kind: 'blocked', until: 'CAN-4732' },
+        win32: { kind: 'eligible' },
         linux: { kind: 'eligible' },
       });
-    for (const operation of ['git.executable.get', 'git.status.get'] as const)
-      for (const disposition of Object.values(READ_ROUTE_TABLE[operation]))
-        expect(disposition.kind).toBe('blocked');
+    for (const disposition of Object.values(READ_ROUTE_TABLE['git.status.get']))
+      expect(disposition.kind).toBe('blocked');
+  });
+
+  // CAN-9912 (Ruling 18:45, Option A): cold Windows lists no longer stay in
+  // process for a GCM prompt; they reach the daemon with the lookup allowed.
+  it('routes cold Windows branch lists to the daemon with the lookup allowed, and warm and offline lists without it', async () => {
+    const now = Date.now();
+    const stale = now - DEFAULT_BRANCH_FRESHNESS_TTL_MS - 60_000;
+    const direct = jest.fn(
+      (): Promise<never> =>
+        Promise.reject(new Error('Direct fallback was touched on win32.')),
+    );
+
+    // Stale hint + network-capable on win32 -> daemon, flag omitted.
+    await seedFreshness(repos[REPAIR_WS], 'develop', stale);
+    const staleCheckout: WorkerGitBranchListParams = {
+      repository: { kind: 'checkout' },
+      scope: {
+        workspaceId: REPAIR_WS,
+        worktreeId: worktreeUuid(REPAIR_WS, WORKTREE),
+      },
+    };
+    const winRoute = routeFor({
+      selectable: undefined,
+      platform: 'win32',
+      repositoryPath: () => Promise.resolve(repos[REPAIR_WS]),
+    });
+    const remote = await winRoute.branchList(
+      staleCheckout,
+      { caller: desktopCaller },
+      { sender: routeSender },
+      direct,
+    );
+    expect(remote).toMatchObject({
+      defaultBranch: 'main',
+      defaultBranchSource: 'remote',
+    });
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls[0]?.[1]).not.toHaveProperty('allowRemoteLookup');
+
+    // No-origin / absent hint + network-capable on win32 -> daemon, flag omitted.
+    const coldNoHintRoute = routeFor({
+      selectable: undefined,
+      platform: 'win32',
+      repositoryPath: () => Promise.resolve(repos[NO_ORIGIN_WS]),
+    });
+    await expect(
+      coldNoHintRoute.branchList(
+        {
+          repository: { kind: 'checkout' },
+          scope: {
+            workspaceId: NO_ORIGIN_WS,
+            worktreeId: worktreeUuid(NO_ORIGIN_WS, WORKTREE),
+          },
+        },
+        { caller: desktopCaller },
+        { sender: routeSender },
+        direct,
+      ),
+    ).resolves.toMatchObject({
+      defaultBranch: null,
+      defaultBranchSource: null,
+    });
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(query.mock.calls[1]?.[1]).not.toHaveProperty('allowRemoteLookup');
+
+    // Offline (allowRemoteLookup: false) on win32 with a stale hint -> daemon.
+    await seedFreshness(repos[REPAIR_WS], 'develop', stale);
+    await winRoute.branchList(
+      { ...staleCheckout, allowRemoteLookup: false },
+      { caller: desktopCaller },
+      { sender: routeSender },
+      direct,
+    );
+    expect(query).toHaveBeenCalledTimes(3);
+    expect(query).toHaveBeenLastCalledWith(
+      'worker.git.branch.list',
+      expect.objectContaining({ allowRemoteLookup: false }),
+      expect.anything(),
+    );
+
+    // Warm hint on win32 -> daemon, forcing allowRemoteLookup: false so clock
+    // skew at the TTL boundary never triggers a lookup.
+    await seedFreshness(repos[REPAIR_WS], 'develop', now);
+    await list(routeFor({ selectable: undefined, platform: 'win32' }));
+    expect(query).toHaveBeenCalledTimes(4);
+    const warmCall = query.mock.calls[3];
+    expect(warmCall?.[0]).toBe('worker.git.branch.list');
+    expect(warmCall?.[1]).toMatchObject({
+      allowRemoteLookup: false,
+      defaultBranchHint: { defaultBranch: 'develop' },
+    });
+    expect(direct).not.toHaveBeenCalled();
   });
 
   it('keeps a cowork home checkout and its standalone chat in process, as the daemon refuses cowork records', async () => {
@@ -1773,7 +2241,14 @@ describe('daemon branch-list route equivalence', () => {
             connections: () => ({
               get: (): Promise<{
                 client: { signal: AbortSignal; query: typeof query };
-              }> => Promise.resolve({ client: { signal: live.signal, query } }),
+              }> =>
+                Promise.resolve({
+                  client: {
+                    signal: live.signal,
+                    manifest: branchListManifest,
+                    query,
+                  },
+                }),
             }),
           }),
         );
@@ -1989,14 +2464,16 @@ describe('daemon branch-list route equivalence', () => {
       await daemon?.stop('test');
     });
 
-    it.each(['darwin', 'linux'] as const)(
-      'answers checkout and reference lists as in process on %s, asking the daemon once each',
+    it.each(['darwin', 'linux', 'win32'] as const)(
+      'answers checkout and reference lists as in process on %s, asking the daemon for every eligible read',
       async (platform) => {
+        // CAN-9912 (Ruling 18:45): cold and stale Windows lists reach the
+        // daemon too, whose origin lookup is silent.
         expect(await sameAsInProcess(platform, ROUTED)).toBe(ROUTED.length);
         await legState();
         await runtime?.shutdown();
         registerHandlers(() => route(platform));
-        // The daemon's own live lookup, not the stale hint or origin/HEAD.
+        // The daemon's live lookup resolves origin's HEAD rather than the stale hint or local origin/HEAD.
         expect(
           JSON.stringify(
             await ipc(IPC_CHANNELS.homeListBranchTargets, {
@@ -2020,7 +2497,7 @@ describe('daemon branch-list route equivalence', () => {
     );
 
     it('keeps code-review lists and unsupported cowork and standalone lookups in process, with no daemon contact', async () => {
-      for (const platform of ['darwin', 'linux'] as const)
+      for (const platform of ['darwin', 'linux', 'win32'] as const)
         expect(await sameAsInProcess(platform, UNROUTED)).toBe(0);
       // The code-review checkout really lists, so the zero above is a choice.
       expect(JSON.stringify(await ipc(...CODE_REVIEW))).toMatch(
@@ -2044,7 +2521,7 @@ describe('daemon branch-list route equivalence', () => {
         ],
       ] as const;
       try {
-        for (const platform of ['darwin', 'linux'] as const)
+        for (const platform of ['darwin', 'linux', 'win32'] as const)
           expect(await sameAsInProcess(platform, COWORK)).toBe(0);
         // Each really lists, so the zero above is the route's choice.
         for (const [channel, request] of COWORK)
@@ -2054,10 +2531,6 @@ describe('daemon branch-list route equivalence', () => {
       } finally {
         rmSync(home, { recursive: true, force: true });
       }
-    });
-
-    it('keeps Windows in process, with no daemon contact', async () => {
-      expect(await sameAsInProcess('win32', [...ROUTED, ...UNROUTED])).toBe(0);
     });
   },
 );
@@ -2119,7 +2592,7 @@ describe('CAN-6803 window Git fact route', () => {
     };
     function facts(
       options: {
-        readonly platform?: ReadRoutePlatform;
+        readonly platform?: ReadRoutePlatform | null;
         readonly workspaceType?: 'single-repo' | 'multi-repo' | 'cowork';
         readonly answer?: () => Promise<unknown>;
         readonly hostContext?: () => Promise<{ authorityId: string }>;
@@ -2163,7 +2636,8 @@ describe('CAN-6803 window Git fact route', () => {
         createRoute: (inputs): DaemonGitRoute =>
           createDaemonGitRoute({
             lifetime,
-            platform: options.platform ?? 'darwin',
+            platform:
+              options.platform === undefined ? 'darwin' : options.platform,
             workspaceType: () => options.workspaceType ?? 'single-repo',
             resolveWorktreeTargetIds: (projectId, worktreeId) => ({
               projectId,
@@ -2198,7 +2672,7 @@ describe('CAN-6803 window Git fact route', () => {
         direct,
       );
 
-    it.each<ReadRoutePlatform>(['darwin', 'linux'])(
+    it.each<ReadRoutePlatform>(['darwin', 'linux', 'win32'])(
       'sends a window merge base to a reached daemon on %s, with no in-process read',
       async (platform) => {
         const f = facts({ platform });
@@ -2224,28 +2698,34 @@ describe('CAN-6803 window Git fact route', () => {
       },
     );
 
-    it('sends a window branch publication to a reached daemon', async () => {
-      const f = facts({ answer: () => Promise.resolve({ published: true }) });
-      const direct = jest.fn(() => Promise.resolve({ published: false }));
-      await expect(
-        f.route.branchPublication(
-          { scope: factScope },
-          factDir,
-          { caller },
-          { sender: new FakeSender(1) },
-          direct,
-        ),
-      ).resolves.toEqual({ published: true });
-      expect(direct).not.toHaveBeenCalled();
-      expect(f.query).toHaveBeenCalledWith(
-        'worker.git.branch.publication.get',
-        { scope: { ...factScope, authorityId: 'authority' } },
-        expect.anything(),
-      );
-    });
+    it.each<ReadRoutePlatform>(['darwin', 'linux', 'win32'])(
+      'sends a window branch publication to a reached daemon on %s',
+      async (platform) => {
+        const f = facts({
+          platform,
+          answer: () => Promise.resolve({ published: true }),
+        });
+        const direct = jest.fn(() => Promise.resolve({ published: false }));
+        await expect(
+          f.route.branchPublication(
+            { scope: factScope },
+            factDir,
+            { caller },
+            { sender: new FakeSender(1) },
+            direct,
+          ),
+        ).resolves.toEqual({ published: true });
+        expect(direct).not.toHaveBeenCalled();
+        expect(f.query).toHaveBeenCalledWith(
+          'worker.git.branch.publication.get',
+          { scope: { ...factScope, authorityId: 'authority' } },
+          expect.anything(),
+        );
+      },
+    );
 
-    it('keeps Windows in process, with no daemon contact', async () => {
-      const f = facts({ platform: 'win32' });
+    it('keeps an unknown host in process, with no daemon contact', async () => {
+      const f = facts({ platform: null });
       const direct = jest.fn(() => Promise.resolve(mergeBaseInProcess));
       await expect(mergeBase(f.route, direct)).resolves.toEqual(
         mergeBaseInProcess,
@@ -2299,15 +2779,15 @@ describe('CAN-6803 window Git fact route', () => {
       expect(f.get).not.toHaveBeenCalled();
     });
 
-    it('reads in process once when the daemon was never reached', async () => {
+    it('refuses a failed daemon host setup without an in-process read', async () => {
       const f = facts({
         hostContext: () => Promise.reject(new Error('no data root')),
       });
       const direct = jest.fn(() => Promise.resolve(mergeBaseInProcess));
-      await expect(mergeBase(f.route, direct)).resolves.toEqual(
-        mergeBaseInProcess,
-      );
-      expect(direct).toHaveBeenCalledTimes(1);
+      await expect(mergeBase(f.route, direct)).rejects.toMatchObject({
+        payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+      });
+      expect(direct).not.toHaveBeenCalled();
       expect(f.get).not.toHaveBeenCalled();
       expect(f.noteFallback.mock.calls).toEqual([['host_unavailable']]);
     });
@@ -2383,6 +2863,51 @@ describe('CAN-6803 window Git fact route', () => {
     const plainBatch = mockHandlers.get(IPC_CHANNELS.worktreeDiffStatsBatch);
     if (!plainSingle || !plainBatch)
       throw new Error('diff stats not registered');
+
+    // CAN-9913 PR 7.9n: this file starts no daemon host, so the tracked
+    // base-branch read (core.worktree.baseBranch.get) finds the daemon
+    // unreachable. worktree:diff-stats refuses as unavailable instead of
+    // re-reading the tracked metadata in process.
+    resetDaemonWorktreeReadsForTests();
+    const outageRequest = {
+      projectId: FRESH_WS,
+      worktreeId: worktreeUuid(FRESH_WS, WORKTREE),
+    };
+    await expect(
+      plainSingle({ sender: new FakeSender(1) }, outageRequest),
+    ).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+    });
+
+    // The equivalence below is about worker.git.mergeBase.get, so the
+    // base-branch read takes the arm that still resolves in process: a
+    // reachable daemon that does not serve it to this peer (an older daemon
+    // or a non-proven attached peer).
+    resetDaemonWorktreeReadsForTests();
+    const unservedSession = {
+      client: {
+        signal: new AbortController().signal,
+        manifest: { has: (): boolean => false },
+        query: (): Promise<never> =>
+          Promise.reject(new Error('not advertised')),
+      },
+    };
+    spies.push(
+      jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(false),
+      jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+        .mockResolvedValue({
+          authorityId: 'daemon-authority',
+          canonicalDataRoot: factDir,
+        }),
+      jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
+        .mockReturnValue({
+          get: () => Promise.resolve(unservedSession),
+        } as unknown as ReturnType<
+          typeof electronDaemonAccess.getElectronDaemonConnections
+        >),
+    );
     const asked: string[] = [];
     const route = createDaemonGitRoute({
       lifetime,
@@ -2444,9 +2969,10 @@ describe('CAN-6803 window Git fact route', () => {
           projectId,
           worktreeId: worktreeUuid(projectId, WORKTREE),
         };
-        expect(await outcome(routedSingle, request)).toBe(
-          await outcome(plainSingle, request),
-        );
+        const routedOutcome = await outcome(routedSingle, request);
+        expect(routedOutcome).toBe(await outcome(plainSingle, request));
+        // Real stats, not two equal refusals.
+        expect(JSON.parse(routedOutcome)).toHaveProperty('result');
       }
       const batch = {
         worktrees: ids.map((projectId) => ({
@@ -2847,6 +3373,207 @@ describe('addRemoteAndSync with a hostile remote default', () => {
   });
 });
 
+describe('addRemoteAndSync equivalence: in-process vs routed worker.git.remote.attach with conventional branch fallback', () => {
+  const createConventionalFixture = (
+    branches: readonly { readonly name: string; readonly file: string }[],
+  ): {
+    readonly base: string;
+    readonly local: string;
+    readonly origin: string;
+    readonly branchTips: Record<string, string>;
+  } => {
+    const base = mkdtempSync(join(dir, 'link-equiv-'));
+    const seed = join(base, 'seed');
+    const first = branches[0];
+    if (!first) throw new Error('Expected at least one branch');
+    git(base, ['init', '-q', '-b', first.name, seed]);
+    git(seed, ['config', 'user.email', 'golden@example.com']);
+    git(seed, ['config', 'user.name', 'Golden']);
+    const branchTips: Record<string, string> = {};
+    for (const [index, entry] of branches.entries()) {
+      if (index > 0) {
+        git(seed, ['checkout', '--orphan', entry.name]);
+        git(seed, ['rm', '-rf', '--ignore-unmatch', '.']);
+      }
+      writeFileSync(join(seed, entry.file), `${entry.name}\n`);
+      git(seed, ['add', '-A']);
+      git(seed, ['commit', '-q', '-m', `remote ${entry.name}`]);
+      branchTips[entry.name] = git(seed, ['rev-parse', 'HEAD']);
+    }
+    const origin = join(base, 'origin.git');
+    execFileSync('git', ['clone', '-q', '--bare', seed, origin], {
+      stdio: 'pipe',
+    });
+    // Point bare remote HEAD at a non-existent ref so origin/HEAD and ls-remote HEAD return no branch.
+    git(origin, ['symbolic-ref', 'HEAD', 'refs/heads/missing']);
+    const local = join(base, 'local');
+    git(base, ['init', '-q', '-b', 'topic', local]);
+    git(local, ['config', 'user.email', 'golden@example.com']);
+    git(local, ['config', 'user.name', 'Golden']);
+    writeFileSync(join(local, 'local.txt'), 'local\n');
+    git(local, ['add', '-A']);
+    git(local, ['commit', '-q', '-m', 'local']);
+    return { base, local, origin, branchTips };
+  };
+
+  it.each([
+    {
+      label: 'single conventional branch (main)',
+      branches: [{ name: 'main', file: 'remote-main.txt' }],
+      expectedBranch: 'main',
+      expectedFile: 'remote-main.txt',
+    },
+    {
+      label: 'fallback priority (master before develop)',
+      branches: [
+        { name: 'develop', file: 'remote-develop.txt' },
+        { name: 'master', file: 'remote-master.txt' },
+      ],
+      expectedBranch: 'master',
+      expectedFile: 'remote-master.txt',
+    },
+  ])(
+    'selects the same conventional branch and merges on both in-process and routed paths: $label',
+    async ({ branches, expectedBranch, expectedFile }) => {
+      const inProcess = createConventionalFixture(branches);
+      const routed = createConventionalFixture(branches);
+
+      const routedDataRoot = join(routed.base, 'daemon-data');
+      const wsDir = join(routedDataRoot, 'workspaces', 'ws-attach');
+      mkdirSync(wsDir, { recursive: true });
+      writeFileSync(
+        join(routedDataRoot, 'workspaces', 'index.json'),
+        JSON.stringify({
+          version: 1,
+          workspaces: [
+            {
+              id: 'ws-attach',
+              name: 'ws-attach',
+              type: 'single-repo',
+              color: '#fff',
+            },
+          ],
+        }),
+      );
+      writeFileSync(
+        join(wsDir, 'workspace.json'),
+        JSON.stringify({
+          version: 1,
+          type: 'single-repo',
+          repoPath: routed.local,
+          repos: [],
+        }),
+      );
+
+      const os = process.platform === 'linux' ? 'linux' : 'darwin';
+      const gitPath =
+        process.platform === 'darwin'
+          ? '/Library/Developer/CommandLineTools/usr/bin/git'
+          : '/usr/bin/git';
+      const readHost = createGitReadHost({
+        os,
+        environment: process.env,
+        probeDirectory: routed.base,
+      });
+      const writeHost = createGitWriteHost({
+        os,
+        environment: process.env,
+        selectExecutable: (signal) =>
+          readHost.selectWriteExecutable(
+            () => Promise.resolve(gitPath),
+            signal,
+          ),
+      });
+      try {
+        const hosts = createRecordedWorkerGitHosts({
+          dataRoot: routedDataRoot,
+          authorityId: 'local-authority',
+          recordsTargetId: CANOPY_IN_PROCESS_WORKER_TARGET_ID,
+          os: process.platform,
+          arch: process.arch,
+          git: {
+            read: (read, cwd, invocation) =>
+              readHost.repository.readRepository({
+                read,
+                cwd,
+                signal: invocation.signal,
+                readSavedExecutablePath: () => Promise.resolve(''),
+                ...(invocation.environment && {
+                  environment: invocation.environment,
+                }),
+              }),
+            selectExecutable: (request) =>
+              readHost.repository.selectExecutable({
+                ...request,
+                readSavedExecutablePath: () => Promise.resolve(''),
+              }),
+          },
+          writes: writeHost.port,
+        });
+        const handlers = createWorkerGitCheckoutWriteHandlers(
+          hosts.checkoutWrite,
+        );
+
+        await gitHelpers.addRemoteAndSync(inProcess.local, inProcess.origin);
+        await handlers['worker.git.remote.attach'](
+          {
+            scope: { workspaceId: 'ws-attach', authorityId: 'local-authority' },
+            remoteUrl: routed.origin,
+          },
+          {
+            requestId: 'req-attach-equiv',
+            caller: {
+              principalId: 'local-desktop-user',
+              interfaceKind: 'desktop',
+              clientInstanceId: 'attach-equiv',
+              authorityId: 'local-authority',
+              grants: ['worker.git.write'],
+            },
+            signal: new AbortController().signal,
+            metadata: {},
+          },
+        );
+
+        const inProcessHead = git(inProcess.local, ['rev-parse', 'HEAD']);
+        const routedHead = git(routed.local, ['rev-parse', 'HEAD']);
+
+        const inProcessTip = inProcess.branchTips[expectedBranch];
+        const routedTip = routed.branchTips[expectedBranch];
+        if (!inProcessTip || !routedTip)
+          throw new Error(`Missing tip for ${expectedBranch}`);
+
+        // Both merged the same conventional remote branch into local HEAD
+        expect(existsSync(join(inProcess.local, expectedFile))).toBe(true);
+        expect(existsSync(join(routed.local, expectedFile))).toBe(true);
+        git(inProcess.local, [
+          'merge-base',
+          '--is-ancestor',
+          inProcessTip,
+          'HEAD',
+        ]);
+        git(routed.local, ['merge-base', '--is-ancestor', routedTip, 'HEAD']);
+
+        // Both pushed to the conventional branch and did NOT publish `topic`
+        expect(
+          git(inProcess.origin, ['rev-parse', `refs/heads/${expectedBranch}`]),
+        ).toBe(inProcessHead);
+        expect(
+          git(routed.origin, ['rev-parse', `refs/heads/${expectedBranch}`]),
+        ).toBe(routedHead);
+        expect(() =>
+          git(inProcess.origin, ['rev-parse', '--verify', 'refs/heads/topic']),
+        ).toThrow();
+        expect(() =>
+          git(routed.origin, ['rev-parse', '--verify', 'refs/heads/topic']),
+        ).toThrow();
+      } finally {
+        await writeHost.stop(new AbortController().signal);
+        await readHost.stop(new AbortController().signal);
+      }
+    },
+  );
+});
+
 // CAN-7169: a clone checks out the branch the remote's HEAD names. The clone
 // is made without a checkout and its HEAD read first; an invalid name removes
 // the clone and fails closed, so no local branch keeps that name.
@@ -3190,6 +3917,79 @@ describe('cloning a remote whose HEAD names an option-like branch', () => {
       },
     );
   });
+});
+
+// CAN-9968: a shared plugin's address is checked before its strict clone or
+// fetch; the repository must not then make git contact another host, such as
+// the LFS server its `.lfsconfig` names. `smudge` stands in for git-lfs.
+describe('a strict plugin download runs nothing the repository names', () => {
+  it.each(['cloneRepo', 'fetchRepoRevision'] as const)(
+    '%s: no filter and no hook runs when strict; the person’s own install keeps LFS',
+    async (download) => {
+      const base = realpathSync(mkdtempSync(join(tmpdir(), 'can-9968-')));
+      const marker = join(base, 'ran');
+      const config = join(base, 'gitconfig');
+      const previous = process.env.GIT_CONFIG_GLOBAL;
+      try {
+        const seed = join(base, 'seed');
+        git(base, ['init', '-q', '-b', 'trunk', seed]);
+        writeFileSync(
+          join(seed, '.gitattributes'),
+          '*.bin filter=remote-lfs\n',
+        );
+        writeFileSync(join(seed, 'asset.bin'), 'pointer\n');
+        git(seed, ['add', '-A']);
+        git(seed, [
+          '-c',
+          'user.email=golden@example.com',
+          '-c',
+          'user.name=Golden',
+          'commit',
+          '-q',
+          '-m',
+          'asset',
+        ]);
+        mkdirSync(join(base, 'templates', 'hooks'), { recursive: true });
+        writeFileSync(
+          join(base, 'templates', 'hooks', 'post-checkout'),
+          `#!/bin/sh\necho hook >> '${marker}'\n`,
+          { mode: 0o755 },
+        );
+        writeFileSync(
+          config,
+          `[filter "remote-lfs"]\n\tsmudge = "echo lfs >> '${marker}'; cat"\n\trequired = true\n[init]\n\ttemplateDir = ${join(base, 'templates')}\n`,
+        );
+        process.env.GIT_CONFIG_GLOBAL = config;
+        const run = async (
+          name: string,
+          followRedirects: boolean,
+        ): Promise<string> => {
+          const destination = join(base, name);
+          if (download === 'cloneRepo')
+            await gitHelpers.cloneRepo(seed, destination, { followRedirects });
+          else
+            await gitHelpers.fetchRepoRevision(
+              seed,
+              destination,
+              {},
+              { followRedirects },
+            );
+          expect(
+            existsSync(join(destination, '.git', 'info', 'attributes')),
+          ).toBe(false);
+          return readFileSync(join(destination, 'asset.bin'), 'utf8');
+        };
+        expect(await run('strict', false)).toBe('pointer\n');
+        expect(existsSync(marker)).toBe(false);
+        expect(await run('own', true)).toBe('pointer\n');
+        expect(readFileSync(marker, 'utf8')).toContain('lfs');
+      } finally {
+        if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+        else process.env.GIT_CONFIG_GLOBAL = previous;
+        rmSync(base, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 // CAN-7169: every fenced `cat-file`/`show` site keeps its options before
@@ -4586,7 +5386,11 @@ describe('paired controllers never reach the daemon Git route (CAN-4729)', () =>
       client: { signal: AbortSignal; query: typeof daemonContact };
     }> =>
       Promise.resolve({
-        client: { signal: new AbortController().signal, query: daemonContact },
+        client: {
+          signal: new AbortController().signal,
+          manifest: branchListManifest,
+          query: daemonContact,
+        },
       }),
   }));
   const route = (): DaemonGitRoute =>
@@ -4840,4 +5644,5030 @@ test('CAN-6803 desktop facts read a plain member folder inside the worktree chec
   } finally {
     rmSync(member, { recursive: true, force: true });
   }
+});
+
+describe('CAN-9905 Git executable status route', () => {
+  const caller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:1',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop',
+    grants: [],
+  };
+  const APP_VERSION = '1.2.0';
+  const thisBuild = {
+    runtimeId: 'runtime',
+    daemonEpoch: 'epoch-1',
+    buildVersion: APP_VERSION,
+  };
+  const olderBuild = { ...thisBuild, buildVersion: '1.1.0' };
+  const settle = (): Promise<void> =>
+    new Promise((resolve) => setImmediate(resolve));
+  const lifetime = createElectronDaemonCallerLifetime();
+  const routes: DaemonGitRoute[] = [];
+  // Each test's runtime is shut down after the block, so a later block never
+  // finds one of them still accepting requests.
+  const runtimes: DesktopCanopyDispatcher[] = [];
+  const testRuntime = (): DesktopCanopyDispatcher => {
+    const created = createDesktopRuntime();
+    runtimes.push(created);
+    return created;
+  };
+  afterAll(async () => {
+    routes.splice(0).forEach((route) => route.dispose());
+    lifetime.disposeAll();
+    await Promise.all(runtimes.splice(0).map((created) => created.shutdown()));
+  });
+
+  const daemonAnswer: WorkerGitExecutableGetResult = {
+    platform: 'darwin',
+    required: true,
+    ready: true,
+    version: 'git version 2.47.1',
+    source: 'cache',
+    wingetAvailable: false,
+    checkedAt: '2026-12-11T16:30:00.000Z',
+    issue: null,
+    path: '/opt/homebrew/bin/git',
+    message: null,
+  };
+  const inProcess = { inProcess: true } as const;
+
+  function executableRoute(
+    options: {
+      readonly platform?: ReadRoutePlatform;
+      readonly answer?: () => Promise<unknown>;
+      readonly identity?: DaemonGitQueryClient['identity'];
+    } = {},
+  ): {
+    readonly route: DaemonGitRoute;
+    readonly query: jest.Mock;
+    readonly get: jest.Mock;
+    readonly record: jest.Mock;
+  } {
+    const connection = new AbortController();
+    const query = jest.fn(
+      options.answer ?? ((): Promise<unknown> => Promise.resolve(daemonAnswer)),
+    );
+    const get = jest.fn(() =>
+      Promise.resolve({
+        client: {
+          signal: connection.signal,
+          query,
+          ...(options.identity && { identity: options.identity }),
+        } satisfies DaemonGitQueryClient,
+      }),
+    );
+    const record = jest.fn();
+    const route = createReachableDaemonGitRoute({
+      inputs: {
+        repositoryPath: () => Promise.resolve(null),
+        hostContext: () => Promise.resolve({ authorityId: 'authority' }),
+        connections: () => ({ get }),
+      },
+      reachability: { isLatched: () => false, noteFallback: jest.fn() },
+      createRoute: (inputs): DaemonGitRoute =>
+        createDaemonGitRoute({
+          lifetime,
+          platform: options.platform ?? 'darwin',
+          workspaceType: () => 'single-repo',
+          resolveWorktreeTargetIds: (projectId, worktreeId) => ({
+            projectId,
+            worktreeId,
+          }),
+          ...inputs,
+        }),
+      record,
+      appVersion: APP_VERSION,
+    });
+    routes.push(route);
+    return { route, query, get, record };
+  }
+
+  it.each<ReadRoutePlatform>(['darwin', 'linux', 'win32'])(
+    'sends a local window status to the daemon at revision 2 on %s, with no execution environment',
+    async (platform) => {
+      const f = executableRoute({ platform });
+      const direct = jest.fn(() => Promise.resolve(inProcess));
+      await expect(
+        f.route.executable(
+          { recheck: true },
+          { caller },
+          { sender: new FakeSender(1) },
+          direct,
+        ),
+      ).resolves.toEqual(daemonAnswer);
+      expect(direct).not.toHaveBeenCalled();
+      expect(f.query).toHaveBeenCalledTimes(1);
+      const [name, params, queryOptions] = f.query.mock.calls[0] as [
+        string,
+        unknown,
+        Record<string, unknown>,
+      ];
+      expect(name).toBe('worker.git.executable.get');
+      expect(params).toEqual({
+        scope: { authorityId: 'authority' },
+        recheck: true,
+        revision: WORKER_GIT_EXECUTABLE_SCHEMA_REVISION,
+      });
+      // Selection keeps the daemon's own environment: no `_execution`.
+      expect(Object.keys(queryOptions).sort()).toEqual(['metadata', 'signal']);
+      await settle();
+      expect(f.record.mock.calls).toEqual([['served']]);
+    },
+  );
+
+  it('keeps a remote bridge caller in process without contacting the daemon', async () => {
+    const f = executableRoute();
+    const direct = jest.fn(() => Promise.resolve(inProcess));
+    await expect(
+      f.route.executable(
+        { recheck: false },
+        { caller: { ...caller, clientInstanceId: 'remote-bridge:1' } },
+        { sender: new FakeSender(1) },
+        direct,
+      ),
+    ).resolves.toBe(inProcess);
+    expect(f.get).not.toHaveBeenCalled();
+  });
+
+  it("checks in process while an earlier build's daemon refuses revision 2, and stops asking it", async () => {
+    const f = executableRoute({
+      identity: olderBuild,
+      answer: () =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'invalid_argument',
+            message: 'Unknown property: revision.',
+            retry: { kind: 'never' },
+          }),
+        ),
+    });
+    const direct = jest.fn(() => Promise.resolve(inProcess));
+    const run = (): Promise<unknown> =>
+      f.route.executable(
+        { recheck: false },
+        { caller },
+        { sender: new FakeSender(1) },
+        direct,
+      );
+    await expect(run()).resolves.toBe(inProcess);
+    await expect(run()).resolves.toBe(inProcess);
+    expect(f.query).toHaveBeenCalledTimes(1);
+    await settle();
+    expect(f.record.mock.calls).toEqual([['version_skew'], ['version_skew']]);
+  });
+
+  it('refuses a revision 1 answer and keeps a detection failure typed, without an in-process retry', async () => {
+    const revisionOne: Record<string, unknown> = { ...daemonAnswer };
+    delete revisionOne.path;
+    delete revisionOne.message;
+    for (const [answer, expected] of [
+      [
+        (): Promise<unknown> => Promise.resolve(revisionOne),
+        { kind: 'internal' },
+      ],
+      [
+        (): Promise<unknown> =>
+          Promise.reject(
+            new CanopyOperationError({
+              kind: 'internal',
+              code: 'worker.git.executable.detectionFailed',
+              message: 'Git executable detection failed.',
+              retry: { kind: 'never' },
+            }),
+          ),
+        { kind: 'internal', code: 'worker.git.executable.detectionFailed' },
+      ],
+    ] as const) {
+      const f = executableRoute({ identity: thisBuild, answer });
+      const direct = jest.fn(() => Promise.resolve(inProcess));
+      const error: unknown = await f.route
+        .executable(
+          { recheck: false },
+          { caller },
+          { sender: new FakeSender(1) },
+          direct,
+        )
+        .catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(CanopyOperationError);
+      expect(error).toMatchObject({ payload: expected });
+      expect(direct).not.toHaveBeenCalled();
+    }
+  });
+
+  it('answers git-executable:status in the legacy shape from a routed answer', async () => {
+    const published = process.env.CANOPY_GIT_EXECUTABLE;
+    process.env.CANOPY_GIT_EXECUTABLE = '/usr/bin/git';
+    try {
+      const notReady: WorkerGitExecutableGetResult = {
+        ...daemonAnswer,
+        ready: false,
+        version: null,
+        source: 'not-found',
+        issue: 'not-found',
+        path: null,
+        message: 'Git was not found. Install Git, then recheck.',
+      };
+      const f = executableRoute({ answer: () => Promise.resolve(notReady) });
+      await expect(
+        getGitExecutableStatus(
+          testRuntime(),
+          caller,
+          { recheck: true },
+          { route: f.route, sender: new FakeSender(1) },
+        ),
+      ).resolves.toEqual({
+        platform: process.platform,
+        required: true,
+        ready: false,
+        path: null,
+        version: null,
+        source: 'not-found',
+        wingetAvailable: false,
+        checkedAt: '2026-12-11T16:30:00.000Z',
+        error: 'Git was not found. Install Git, then recheck.',
+      });
+      expect(f.query).toHaveBeenCalledWith(
+        'worker.git.executable.get',
+        {
+          scope: { authorityId: 'authority' },
+          recheck: true,
+          revision: WORKER_GIT_EXECUTABLE_SCHEMA_REVISION,
+        },
+        expect.any(Object),
+      );
+      // A ready answer carries its path and no error.
+      expect(legacyGitExecutableStatus(daemonAnswer)).toEqual({
+        platform: process.platform,
+        required: true,
+        ready: true,
+        path: '/opt/homebrew/bin/git',
+        version: 'git version 2.47.1',
+        source: 'cache',
+        wingetAvailable: false,
+        checkedAt: '2026-12-11T16:30:00.000Z',
+      });
+      // The recheck started main's own detection; let it settle first.
+      await detectGitExecutableShared();
+    } finally {
+      if (published === undefined) delete process.env.CANOPY_GIT_EXECUTABLE;
+      else process.env.CANOPY_GIT_EXECUTABLE = published;
+    }
+  });
+
+  it('serves git-executable:status and :redetect from the daemon through the registered handlers', async () => {
+    const published = process.env.CANOPY_GIT_EXECUTABLE;
+    process.env.CANOPY_GIT_EXECUTABLE = '/usr/bin/git';
+    try {
+      const f = executableRoute();
+      registerGitExecutableHandlers(() => null, {
+        dispatcher: testRuntime(),
+        resolveCaller: () => caller,
+        daemonGitRoute: () => f.route,
+      });
+      for (const [channel, recheck] of [
+        [IPC_CHANNELS.gitExecutableStatus, false],
+        [IPC_CHANNELS.gitExecutableRedetect, true],
+      ] as const) {
+        const handler = mockHandlers.get(channel);
+        if (!handler) throw new Error(`Missing ${channel} handler.`);
+        await expect(
+          handler({ sender: new FakeSender(1) }, undefined),
+        ).resolves.toEqual({
+          platform: process.platform,
+          required: true,
+          ready: true,
+          path: '/opt/homebrew/bin/git',
+          version: 'git version 2.47.1',
+          source: 'cache',
+          wingetAvailable: false,
+          checkedAt: '2026-12-11T16:30:00.000Z',
+        });
+        expect(f.query).toHaveBeenLastCalledWith(
+          'worker.git.executable.get',
+          {
+            scope: { authorityId: 'authority' },
+            recheck,
+            revision: WORKER_GIT_EXECUTABLE_SCHEMA_REVISION,
+          },
+          expect.anything(),
+        );
+      }
+      // The recheck started main's own detection; let it settle first.
+      await detectGitExecutableShared();
+    } finally {
+      if (published === undefined) delete process.env.CANOPY_GIT_EXECUTABLE;
+      else process.env.CANOPY_GIT_EXECUTABLE = published;
+    }
+  });
+
+  it("runs main's detection beside a routed answer once: for a recheck or an unpublished status, never beside a running one", async () => {
+    const published = process.env.CANOPY_GIT_EXECUTABLE;
+    try {
+      // A status leaves an already published Git alone.
+      process.env.CANOPY_GIT_EXECUTABLE = '/usr/bin/git';
+      expect(ensureGitExecutablePublished({ force: false })).toBeUndefined();
+      // With none published, a status starts one detection, and a status
+      // arriving while it runs joins it. A recheck replaces it on Linux and
+      // Windows, as Redetect did in process, and joins it on macOS.
+      delete process.env.CANOPY_GIT_EXECUTABLE;
+      const first = ensureGitExecutablePublished({ force: false });
+      expect(first).toBeDefined();
+      expect(ensureGitExecutablePublished({ force: false })).toBeUndefined();
+      const replacing = ensureGitExecutablePublished({ force: true });
+      expect(replacing === undefined).toBe(process.platform === 'darwin');
+      await first;
+      const detection = await (replacing ?? first);
+      // It applied main's effects: the Git it selected is published.
+      expect(process.env.CANOPY_GIT_EXECUTABLE ?? null).toBe(
+        detection?.status.ready ? detection.status.path : null,
+      );
+      // A recheck refreshes main even though a Git is published.
+      const recheck = ensureGitExecutablePublished({ force: true });
+      expect(recheck).toBeDefined();
+      await recheck;
+    } finally {
+      if (published === undefined) delete process.env.CANOPY_GIT_EXECUTABLE;
+      else process.env.CANOPY_GIT_EXECUTABLE = published;
+    }
+  });
+
+  it('adds the path and message only for revision 2, bounded', async () => {
+    let observation: WorkerGitExecutableObservation = {
+      status: {
+        platform: 'linux',
+        required: true,
+        ready: false,
+        version: null,
+        source: 'not-found',
+        wingetAvailable: false,
+        checkedAt: '2026-12-11T16:30:00.000Z',
+        path: null,
+        error:
+          'Git was not found on the login PATH or at /usr/bin/git. Install Git with your package manager, then recheck.',
+      },
+      issue: 'not-found',
+    };
+    const host = {
+      authorityId: 'authority',
+      detect: (): Promise<WorkerGitExecutableObservation> =>
+        Promise.resolve(observation),
+    };
+    const handler = createWorkerGitExecutableHandlers(host, {
+      executableRevision: WORKER_GIT_EXECUTABLE_SCHEMA_REVISION,
+    })['worker.git.executable.get'];
+    const context = {
+      requestId: '1',
+      caller,
+      metadata: {},
+      signal: new AbortController().signal,
+    };
+    const ask = (revision?: 2): Promise<unknown> =>
+      Promise.resolve(
+        handler(
+          {
+            scope: {},
+            recheck: false,
+            ...(revision === undefined ? {} : { revision }),
+          },
+          context,
+        ),
+      );
+    const revisionOne = await ask();
+    expect(revisionOne).not.toHaveProperty('path');
+    expect(revisionOne).not.toHaveProperty('message');
+    await expect(ask(2)).resolves.toMatchObject({
+      ready: false,
+      issue: 'not-found',
+      path: null,
+      message:
+        'Git was not found on the login PATH or at /usr/bin/git. Install Git with your package manager, then recheck.',
+    });
+    observation = {
+      status: {
+        ...observation.status,
+        ready: true,
+        version: 'git version 2.47.1',
+        source: 'login-path',
+        path: '/usr/local/bin/git',
+        error: 'stale',
+      },
+      issue: null,
+    };
+    await expect(ask(2)).resolves.toMatchObject({
+      ready: true,
+      issue: null,
+      path: '/usr/local/bin/git',
+      message: null,
+    });
+    observation = {
+      status: { ...observation.status, path: `/${'a'.repeat(5000)}` },
+      issue: null,
+    };
+    await expect(ask(2)).resolves.toMatchObject({ path: null });
+    // A runtime that does not advertise revision 2 (the desktop's in-process
+    // one) refuses it before detecting, so no path leaves it.
+    const detect = jest.fn(host.detect);
+    const unserved = createWorkerGitExecutableHandlers({ ...host, detect })[
+      'worker.git.executable.get'
+    ];
+    await expect(
+      Promise.resolve(
+        unserved({ scope: {}, recheck: false, revision: 2 }, context),
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'capability_unavailable',
+        details: { unsupported: ['revision'], reason: 'unserved' },
+      },
+    });
+    expect(detect).not.toHaveBeenCalled();
+  });
+});
+
+// CAN-9912: Settings' Browse for Git. The shell shows the file dialog; the
+// daemon validates and saves the choice on main's existing core.config.update
+// session; main adopts the saved path for its own spawns. No fallback: an
+// outage, or a daemon that doesn't serve the operation, refuses typed and
+// main neither validates nor saves anything.
+describe('CAN-9912 Browse for Git on the daemon', () => {
+  const chosen =
+    process.platform === 'win32'
+      ? 'C:\\Program Files\\Git\\cmd\\git.exe'
+      : '/opt/chosen/bin/git';
+  const saved = {
+    path: chosen,
+    version: 'git version 2.47.1',
+    source: 'browse',
+  } as const;
+  const unavailable = (): CanopyOperationError =>
+    new CanopyOperationError({
+      kind: 'unavailable',
+      code: 'core.config.gitExecutable.unavailable',
+      message: 'down',
+      retry: { kind: 'same_request' },
+    });
+
+  function selectSession(
+    options: {
+      readonly serves?: boolean;
+      readonly answer?: () => Promise<unknown>;
+    } = {},
+  ): {
+    readonly client: DaemonConfigUpdateClient;
+    readonly instruction: jest.Mock<
+      Promise<unknown>,
+      [string, unknown, unknown?]
+    >;
+  } {
+    const instruction = jest.fn<Promise<unknown>, [string, unknown, unknown?]>(
+      () => (options.answer ? options.answer() : Promise.resolve(saved)),
+    );
+    const client = {
+      instruction,
+      manifest: { has: () => options.serves ?? true },
+      signal: new AbortController().signal,
+    } as unknown as DaemonConfigUpdateClient;
+    return { client, instruction };
+  }
+
+  it('sends the chosen file on the config-update session and returns what the daemon saved', async () => {
+    const { client, instruction } = selectSession();
+    const session = jest.fn(() => Promise.resolve(client));
+    const select = createDaemonGitExecutableSelectRoute({
+      session,
+      unreachableReason: () => null,
+    });
+    await expect(select(chosen)).resolves.toEqual(saved);
+    expect(instruction).toHaveBeenCalledTimes(1);
+    expect(instruction.mock.calls[0]?.[0]).toBe(
+      'core.config.gitExecutable.select',
+    );
+    expect(instruction.mock.calls[0]?.[1]).toEqual({ candidate: chosen });
+  });
+
+  it('fails closed, typed, with no daemon, an unreachable one, or one that serves no Browse', async () => {
+    const latched = createDaemonGitExecutableSelectRoute({
+      reachable: () => false,
+      session: () => Promise.reject(new Error('never asked')),
+      unreachableReason: () => null,
+    });
+    await expect(latched(chosen)).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: 'core.config.gitExecutable.daemonUnavailable',
+        details: { reason: 'latched', effects: 'none' },
+      },
+    });
+    const unreachable = createDaemonGitExecutableSelectRoute({
+      session: () => Promise.reject(new Error('connect_timeout')),
+      unreachableReason: () => 'connect_timeout',
+    });
+    await expect(unreachable(chosen)).rejects.toMatchObject({
+      payload: { kind: 'unavailable' },
+    });
+    const { client, instruction } = selectSession({ serves: false });
+    const anotherBuild = createDaemonGitExecutableSelectRoute({
+      session: () => Promise.resolve(client),
+      unreachableReason: () => null,
+    });
+    await expect(anotherBuild(chosen)).rejects.toMatchObject({
+      payload: { kind: 'unavailable' },
+    });
+    expect(instruction).not.toHaveBeenCalled();
+  });
+
+  it("keeps the daemon's typed refusal of the file", async () => {
+    // The daemon's own reply, as the client marks it.
+    const refusal = markCanopyAnswer(
+      new CanopyClientError({
+        kind: 'invalid_argument',
+        code: 'core.config.gitExecutable.rejected',
+        message: 'The selected Git executable does not exist.',
+        details: { reason: 'missing' },
+        retry: { kind: 'never' },
+      }),
+    );
+    const { client } = selectSession({
+      answer: () => Promise.reject(refusal),
+    });
+    const select = createDaemonGitExecutableSelectRoute({
+      session: () => Promise.resolve(client),
+      unreachableReason: () => null,
+    });
+    await expect(select(chosen)).rejects.toMatchObject({
+      payload: {
+        kind: 'invalid_argument',
+        code: 'core.config.gitExecutable.rejected',
+      },
+    });
+  });
+
+  describe('git-executable:browse', () => {
+    let published: string | undefined;
+    let dialogSpy: jest.SpyInstance;
+    beforeEach(() => {
+      published = process.env.CANOPY_GIT_EXECUTABLE;
+      process.env.CANOPY_GIT_EXECUTABLE = '/usr/bin/git-before';
+      dialogSpy = jest
+        .spyOn(electronDialog, 'showOpenDialog')
+        .mockResolvedValue({ canceled: false, filePaths: [chosen] });
+    });
+    afterEach(() => {
+      dialogSpy.mockRestore();
+      resetGitExecutableAdoptionForTests();
+      if (published === undefined) delete process.env.CANOPY_GIT_EXECUTABLE;
+      else process.env.CANOPY_GIT_EXECUTABLE = published;
+    });
+
+    function browseWith(
+      selectGitExecutable: DaemonGitExecutableSelect,
+    ): () => Promise<unknown> {
+      registerGitExecutableHandlers(() => null, {
+        dispatcher: {} as DesktopCanopyDispatcher,
+        resolveCaller: () => {
+          throw new Error('Browse needs no caller.');
+        },
+        selectGitExecutable,
+      });
+      const handler = mockHandlers.get(IPC_CHANNELS.gitExecutableBrowse);
+      if (!handler) throw new Error('Missing browse handler.');
+      return () => handler({ sender: new FakeSender(1) }, undefined);
+    }
+
+    it("saves through the daemon and adopts the daemon's path for main's spawns", async () => {
+      const select = jest.fn(() => Promise.resolve(saved));
+      await expect(browseWith(select)()).resolves.toMatchObject({
+        ready: true,
+        path: chosen,
+        version: 'git version 2.47.1',
+        source: 'browse',
+      });
+      expect(select).toHaveBeenCalledWith(chosen);
+      expect(process.env.CANOPY_GIT_EXECUTABLE).toBe(chosen);
+    });
+
+    it("shows the daemon's refusal of the file and keeps main's Git", async () => {
+      const select = jest.fn(() =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'invalid_argument',
+            code: 'core.config.gitExecutable.rejected',
+            message: 'The selected Git executable does not exist.',
+            retry: { kind: 'never' },
+          }),
+        ),
+      );
+      await expect(browseWith(select)()).resolves.toMatchObject({
+        ready: false,
+        path: null,
+        source: 'not-found',
+        error: 'The selected Git executable does not exist.',
+      });
+      expect(process.env.CANOPY_GIT_EXECUTABLE).toBe('/usr/bin/git-before');
+    });
+
+    it('rejects typed on an outage, with no in-process validation or save', async () => {
+      const outage = unavailable();
+      const select = jest.fn(() => Promise.reject(outage));
+      await expect(browseWith(select)()).rejects.toBe(outage);
+      expect(process.env.CANOPY_GIT_EXECUTABLE).toBe('/usr/bin/git-before');
+    });
+
+    // Review Run 1: main's preference view lags the daemon's save until the
+    // foreign commit is re-read. Main's next spawn must still use the browsed
+    // Git, never re-detect the stale saved one, and main writes nothing.
+    (process.platform === 'win32' ? it.skip.each : it.each)([
+      'darwin',
+      'linux',
+    ] as const)(
+      "spawns the browsed Git on %s while main's preferences still show the old one",
+      async (os) => {
+        const root = realpathSync(
+          mkdtempSync(join(tmpdir(), 'can9912-browse-')),
+        );
+        const fakeGit = (name: string): string => {
+          mkdirSync(join(root, name, 'bin'), { recursive: true });
+          const file = join(root, name, 'bin', 'git');
+          writeFileSync(file, "#!/bin/sh\necho 'git version 2.47.1'\n");
+          chmodSync(file, 0o755);
+          return file;
+        };
+        const oldGit = fakeGit('old');
+        const newGit = fakeGit('new');
+        const readPreferences = preferencesStore.readPreferencesFile;
+        const spies = [
+          jest
+            .spyOn(corePlatform, 'hostPlatformOperatingSystem')
+            .mockReturnValue(os),
+          jest
+            .spyOn(preferencesStore, 'readPreferencesFile')
+            .mockImplementation(async () => ({
+              ...(await readPreferences()),
+              gitExecutablePath: oldGit,
+            })),
+        ];
+        const writes = jest.spyOn(preferencesStore, 'updatePreferencesFile');
+        try {
+          process.env.CANOPY_GIT_EXECUTABLE = oldGit;
+          const select = jest.fn(() =>
+            Promise.resolve({ ...saved, path: newGit }),
+          );
+          await expect(browseWith(select)()).resolves.toMatchObject({
+            ready: true,
+            path: newGit,
+          });
+          await expect(getResolvedGitExecutableForSpawn()).resolves.toBe(
+            newGit,
+          );
+          await expect(getResolvedGitExecutableForSpawn()).resolves.toBe(
+            newGit,
+          );
+          expect(process.env.CANOPY_GIT_EXECUTABLE).toBe(newGit);
+          expect(writes).not.toHaveBeenCalled();
+        } finally {
+          writes.mockRestore();
+          spies.forEach((spy) => spy.mockRestore());
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+    );
+
+    // What the renderer decodes from Browse's real IPC rejection.
+    async function present(
+      select: DaemonGitExecutableSelect,
+    ): Promise<unknown> {
+      const { toIpcRejection } = await import('../ipc/app-error-rejection');
+      const { decodeIpcAppError, formatIpcLegacyError } =
+        await import('@canopy/protocol/app-errors/ipc-rejection');
+      let thrown: unknown;
+      try {
+        await browseWith(select)();
+      } catch (error) {
+        thrown = error;
+      }
+      const channel = IPC_CHANNELS.gitExecutableBrowse;
+      const rejection = toIpcRejection(channel, thrown);
+      const decoded = decodeIpcAppError(
+        formatIpcLegacyError(
+          channel,
+          `${rejection.name}: ${rejection.message}`,
+        ),
+      );
+      const code: unknown = Reflect.get(Object(decoded?.appError), 'code');
+      return { code, operationFailure: decoded?.operationFailure };
+    }
+    const route = (
+      options: Partial<
+        Parameters<typeof createDaemonGitExecutableSelectRoute>[0]
+      >,
+    ): DaemonGitExecutableSelect =>
+      createDaemonGitExecutableSelectRoute({
+        session: () => Promise.resolve(selectSession().client),
+        unreachableReason: () => null,
+        ...options,
+      });
+    const refusedBeforeSend = {
+      code: 'external.background_service_unavailable',
+      operationFailure: {
+        status: 'unavailable',
+        code: 'core.config.gitExecutable.daemonUnavailable',
+        retry: { kind: 'same_request' },
+        effects: 'none',
+      },
+    };
+
+    // Review Run 1: a daemon outage is a recoverable service failure, never
+    // an application defect. Asserted through the real IPC rejection the
+    // renderer decodes; only a genuine bug keeps app.unexpected.
+    it('presents daemon outages as background service unavailable through the IPC rejection, never app.unexpected', async () => {
+      // Latched (down or restarting): refused before any session.
+      expect(await present(route({ reachable: () => false }))).toEqual(
+        refusedBeforeSend,
+      );
+      // Connection refused or reset while attaching.
+      const refusedDial = Object.assign(new Error('ECONNREFUSED'), {
+        code: 'ECONNREFUSED',
+      });
+      expect(
+        await present(
+          route({
+            session: () => Promise.reject(refusedDial),
+            unreachableReason: (error) =>
+              error === refusedDial ? 'connect_timeout' : null,
+          }),
+        ),
+      ).toEqual(refusedBeforeSend);
+      // Connection reset after the send: the save may have happened.
+      const dropped = new AbortController();
+      const lost = selectSession({
+        answer: () => {
+          dropped.abort();
+          return Promise.reject(new CanopyOutcomeUnknownError());
+        },
+      });
+      Object.assign(lost.client, { signal: dropped.signal });
+      expect(
+        await present(route({ session: () => Promise.resolve(lost.client) })),
+      ).toEqual({
+        code: 'external.background_service_unavailable',
+        operationFailure: {
+          status: 'unavailable',
+          code: 'core.config.gitExecutable.daemonOutcomeUnknown',
+          retry: { kind: 'same_request' },
+          effects: 'unknown',
+        },
+      });
+      // A real bug stays unexpected.
+      const broken = selectSession({
+        answer: () => Promise.reject(new TypeError('boom')),
+      });
+      expect(
+        await present(route({ session: () => Promise.resolve(broken.client) })),
+      ).toMatchObject({ code: 'app.unexpected' });
+    });
+
+    // Review Run 2 (3): a definite refusal is never an unknown outcome or a
+    // defect. The connection's own refusals (a hold while attaching, or the
+    // outbound guard before the call) sent nothing; a refusal the daemon
+    // answered stays its typed self even when the session ended right after.
+    it('keeps definite refusals typed: unsent ones as daemonUnavailable, received ones as themselves', async () => {
+      const { electronDaemonRefusal } =
+        await import('../canopy-runtime/electron-daemon-connection');
+      // The connection service refused to attach (a hold or backoff).
+      expect(
+        await present(
+          route({ session: () => Promise.reject(electronDaemonRefusal()) }),
+        ),
+      ).toEqual(refusedBeforeSend);
+      // The outbound guard refused the call before calling the transport.
+      const guarded = selectSession({
+        answer: () => Promise.reject(electronDaemonRefusal()),
+      });
+      expect(
+        await present(
+          route({ session: () => Promise.resolve(guarded.client) }),
+        ),
+      ).toEqual(refusedBeforeSend);
+      // Received answers while the session closed right after them.
+      const received = (
+        error: CanopyClientError,
+      ): DaemonGitExecutableSelect => {
+        const ended = new AbortController();
+        const session = selectSession({
+          answer: () => {
+            ended.abort();
+            return Promise.reject(markCanopyAnswer(error));
+          },
+        });
+        Object.assign(session.client, { signal: ended.signal });
+        return route({ session: () => Promise.resolve(session.client) });
+      };
+      // The daemon's refusal of the file is still the not-ready status.
+      await expect(
+        browseWith(
+          received(
+            new CanopyClientError({
+              kind: 'invalid_argument',
+              code: 'core.config.gitExecutable.rejected',
+              message: 'The selected Git executable does not exist.',
+              details: { reason: 'missing' },
+              retry: { kind: 'never' },
+            }),
+          ),
+        )(),
+      ).resolves.toMatchObject({
+        ready: false,
+        error: 'The selected Git executable does not exist.',
+      });
+      // The daemon's preference write latch: nothing saved, retry later.
+      expect(
+        await present(
+          received(
+            new CanopyClientError({
+              kind: 'unavailable',
+              code: 'core.config.gitExecutable.unavailable',
+              message: "Preferences can't be saved right now.",
+              details: {
+                reason: 'config-document-writes-held',
+                effects: 'none',
+              },
+              retry: { kind: 'same_request' },
+            }),
+          ),
+        ),
+      ).toEqual({
+        code: 'external.service_unavailable',
+        operationFailure: {
+          status: 'unavailable',
+          code: 'core.config.gitExecutable.unavailable',
+          retry: { kind: 'same_request' },
+          effects: 'none',
+        },
+      });
+      // A daemon defect is still a defect, not a possibly saved Browse.
+      expect(
+        await present(
+          received(
+            new CanopyClientError({
+              kind: 'internal',
+              message: 'Internal error.',
+              retry: { kind: 'never' },
+            }),
+          ),
+        ),
+      ).toMatchObject({
+        code: 'app.unexpected',
+        operationFailure: { status: 'internal' },
+      });
+      expect(guarded.instruction).toHaveBeenCalledTimes(1);
+    });
+
+    // Review Run 3 (2): whether Browse was sent, answered or cut off is the
+    // client's to say, never the error's kind. Through a real client on a
+    // framed connection: a session closed before the send sent nothing; a
+    // call the transport ended after the send (even as code-free internal)
+    // may have saved; only the daemon's own answer keeps its code, even when
+    // the connection closes right after it.
+    async function wired(): Promise<{
+      readonly client: DaemonConfigUpdateClient;
+      readonly server: Awaited<
+        ReturnType<typeof createInMemoryFramedPair>
+      >['server'];
+    }> {
+      const { client: connection, server } = await createInMemoryFramedPair();
+      const connecting = createCanopyClient({
+        connection,
+        clientName: 'browse-golden',
+        clientVersion: '1.0.0',
+        definitions: {
+          queries: {},
+          instructions: CORE_CONFIG_GIT_EXECUTABLE_INSTRUCTION_DEFINITIONS,
+          streams: {},
+        },
+      });
+      const init = await server.receive();
+      if (!('id' in init) || init.id == null)
+        throw new Error('missing initialize');
+      await server.send({
+        jsonrpc: '2.0',
+        id: init.id,
+        result: {
+          runtime: {
+            runtimeId: 'runtime',
+            hostId: 'host',
+            authorityId: 'local',
+            profile: 'core+worker',
+            daemonEpoch: 'epoch',
+            protocolVersions: [1],
+            state: 'ready',
+            buildVersion: '1.0.0',
+          },
+          selectedProtocolVersion: 1,
+          capabilities: {
+            operations: ['core.config.gitExecutable.select'],
+            events: [],
+            streams: [],
+          },
+          limits: {},
+          authentication: { required: true, methods: [] },
+        },
+      });
+      const client = (await connecting) as unknown as DaemonConfigUpdateClient;
+      return { client, server };
+    }
+    async function sentId(
+      server: Awaited<ReturnType<typeof wired>>['server'],
+    ): Promise<string | number> {
+      const call = await server.receive();
+      if (!('id' in call) || call.id == null || !('method' in call))
+        throw new Error('expected the Browse call');
+      expect(call.method).toBe('core.config.gitExecutable.select');
+      return call.id;
+    }
+
+    it('tells unsent, cut-off and answered Browse calls apart through a real client', async () => {
+      // The session's socket closed before the send: nothing reached the daemon.
+      const closed = await wired();
+      closed.server.close();
+      await until(() => closed.client.signal.aborted);
+      expect(
+        await present(route({ session: () => Promise.resolve(closed.client) })),
+      ).toEqual(refusedBeforeSend);
+      // Sent, then the transport ended the call with code-free internal.
+      const cut = await wired();
+      const cutOff = present(
+        route({ session: () => Promise.resolve(cut.client) }),
+      );
+      await sentId(cut.server);
+      await cut.server.send({ jsonrpc: '2.0', id: 9_999, result: {} });
+      expect(await cutOff).toEqual({
+        code: 'external.background_service_unavailable',
+        operationFailure: {
+          status: 'unavailable',
+          code: 'core.config.gitExecutable.daemonOutcomeUnknown',
+          retry: { kind: 'same_request' },
+          effects: 'unknown',
+        },
+      });
+      // Sent, then the connection reset with no reply.
+      const reset = await wired();
+      const lost = present(
+        route({ session: () => Promise.resolve(reset.client) }),
+      );
+      await sentId(reset.server);
+      reset.server.close();
+      expect(await lost).toMatchObject({
+        operationFailure: {
+          code: 'core.config.gitExecutable.daemonOutcomeUnknown',
+          effects: 'unknown',
+        },
+      });
+      // The daemon's refusal, then the connection closed: still the refusal.
+      const answered = await wired();
+      const browse = browseWith(
+        route({ session: () => Promise.resolve(answered.client) }),
+      )();
+      const id = await sentId(answered.server);
+      await answered.server.send({
+        jsonrpc: '2.0',
+        id,
+        error: encodeCanopyError({
+          kind: 'invalid_argument',
+          code: 'core.config.gitExecutable.rejected',
+          message: 'The selected Git executable does not exist.',
+          retry: { kind: 'never' },
+        }),
+      });
+      answered.server.close();
+      await expect(browse).resolves.toMatchObject({
+        ready: false,
+        error: 'The selected Git executable does not exist.',
+      });
+      // The daemon's own code-free defect stays a defect.
+      const defect = await wired();
+      const failing = present(
+        route({ session: () => Promise.resolve(defect.client) }),
+      );
+      await defect.server.send({
+        jsonrpc: '2.0',
+        id: await sentId(defect.server),
+        error: encodeCanopyError({
+          kind: 'internal',
+          message: 'Internal error.',
+          retry: { kind: 'never' },
+        }),
+      });
+      expect(await failing).toMatchObject({
+        code: 'app.unexpected',
+        operationFailure: { status: 'internal' },
+      });
+    });
+
+    // Review Run 3 (1): main's own Git preference writes and Browse's daemon
+    // save keep one order. A detection save or clear queued before Browse
+    // commits before the daemon saves; one queued during Browse, or retried
+    // after a conflict, finds the Browse adopted and writes nothing.
+    it.each(['save', 'clear'] as const)(
+      'a detection %s queued before and during Browse never overwrites the browsed Git',
+      async (mutation) => {
+        const oldGit = join(tmpdir(), 'can9912-queue', 'old', 'git');
+        const foundGit = join(tmpdir(), 'can9912-queue', 'found', 'git');
+        const newGit = join(tmpdir(), 'can9912-queue', 'new', 'git');
+        // The preference authority, which the daemon's Browse save also writes.
+        let stored = oldGit;
+        // Browse reached main's queue, or the daemon saved its Git.
+        let browseReached = false;
+        let queue: Promise<unknown> = Promise.resolve();
+        const enqueue = <T>(work: () => Promise<T>): Promise<T> => {
+          const result = queue.then(work);
+          queue = result.catch(() => undefined);
+          return result;
+        };
+        const readPreferences = preferencesStore.readPreferencesFile;
+        type Preferences = Awaited<ReturnType<typeof readPreferences>>;
+        type Patch = Partial<Preferences> | null;
+        const commit = async (
+          updater: (latest: Preferences) => Patch | Promise<Patch>,
+        ): Promise<Preferences> => {
+          const base = await readPreferences();
+          let patch: Patch = null;
+          // A conflict retry runs the updater again on the latest document.
+          for (let attempt = 0; attempt < 2; attempt += 1)
+            patch = await updater({ ...base, gitExecutablePath: stored });
+          if (typeof patch?.gitExecutablePath === 'string')
+            stored = patch.gitExecutablePath;
+          return { ...base, gitExecutablePath: stored };
+        };
+        const spies = [
+          jest
+            .spyOn(preferencesStore, 'readPreferencesFile')
+            .mockImplementation(async () => ({
+              ...(await readPreferences()),
+              gitExecutablePath: stored,
+            })),
+          jest
+            .spyOn(preferencesStore, 'writePreferencesFile')
+            .mockImplementation((patch) => enqueue(() => commit(() => patch))),
+          jest
+            .spyOn(preferencesStore, 'updatePreferencesFile')
+            .mockImplementation((updater) => enqueue(() => commit(updater))),
+          jest
+            .spyOn(preferencesStore, 'runSerializedWithPreferencesWrites')
+            .mockImplementation((operation) => {
+              browseReached = true;
+              return enqueue(() => operation({} as never));
+            }),
+        ];
+        const detect = (): Promise<void> =>
+          mutation === 'save'
+            ? setCachedGitExecutablePath(foundGit)
+            : clearCachedGitExecutablePath(oldGit);
+        try {
+          process.env.CANOPY_GIT_EXECUTABLE = oldGit;
+          // Another save holds main's queue, so the detection's write waits.
+          let release!: () => void;
+          void enqueue(() => new Promise<void>((done) => (release = done)));
+          const queuedBefore = detect();
+          let queuedDuring: Promise<void> | undefined;
+          const browse = browseWith(async () => {
+            queuedDuring = detect();
+            // Its read of main's choice finishes before the daemon saves.
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            stored = newGit;
+            browseReached = true;
+            return { ...saved, path: newGit };
+          })();
+          await until(() => browseReached);
+          release();
+          await expect(browse).resolves.toMatchObject({
+            ready: true,
+            path: newGit,
+          });
+          await queuedBefore;
+          await queuedDuring;
+          await queue;
+          expect(stored).toBe(newGit);
+          expect(process.env.CANOPY_GIT_EXECUTABLE).toBe(newGit);
+          await expect(getCachedGitExecutablePath()).resolves.toBe(newGit);
+        } finally {
+          spies.forEach((spy) => spy.mockRestore());
+        }
+      },
+    );
+
+    // Review Run 4 (1): a detection clear held in main's durable preference
+    // outbox (queued while the daemon was away) drains before Browse's daemon
+    // save, or Browse is refused, so it can never replay over a same-path
+    // reselection. Browse rides the config-update session, so it can reach
+    // the daemon while main's preference session is still down.
+    it('a clear held in the durable outbox never undoes a later Browse of the same Git', async () => {
+      const gitA = join(tmpdir(), 'can9912-outbox', 'a', 'git');
+      const dataDir = mkdtempSync(join(tmpdir(), 'can9912-outbox-'));
+      const previousDataDir = process.env.CANOPY_DATA_DIR;
+      process.env.CANOPY_DATA_DIR = dataDir;
+      // Detection cleared A while the daemon was away: queued over A.
+      writeFileSync(
+        join(dataDir, 'preference-outbox.json'),
+        JSON.stringify({
+          version: 1,
+          producer: 'electron_main',
+          revocations: [],
+          entries: [
+            {
+              route: 'internal',
+              patch: { gitExecutablePath: '' },
+              base: { gitExecutablePath: gitA },
+            },
+          ],
+        }),
+      );
+      const events: string[] = [];
+      let preferencesOnline = false;
+      let stored: Record<string, unknown> = { gitExecutablePath: gitA };
+      let revision = 0;
+      const document = (): Record<string, unknown> => ({
+        revision: `sha256:${String(revision).repeat(64)}`,
+        value: stored,
+        stored,
+        enforcedPaths: [],
+        loadError: null,
+        legacyClientLocal: { kind: 'missing' as const },
+      });
+      const daemon = {
+        signal: new AbortController().signal,
+        identity: {
+          runtimeId: 'rt-can9912-outbox',
+          authorityId: 'authority-local',
+          daemonEpoch: 1,
+        },
+        manifest: { has: (): boolean => true },
+        query: jest.fn(() => Promise.resolve(document())),
+        instruction: jest.fn(
+          (op: string, params: { patch?: Record<string, unknown> }) => {
+            if (op !== 'core.config.document.update')
+              return Promise.resolve({});
+            events.push(`replay ${JSON.stringify(params.patch)}`);
+            stored = { ...stored, ...(params.patch ?? {}) };
+            revision += 1;
+            return Promise.resolve(document());
+          },
+        ),
+        stream: jest.fn(() => {
+          throw new Error('No stream.');
+        }),
+      };
+      try {
+        let store!: typeof preferencesStore;
+        let gitExecutable!: typeof GitExecutableModule;
+        await jest.isolateModulesAsync(async () => {
+          jest.doMock('../canopy-runtime/electron-daemon-access', () => ({
+            getElectronDaemonPreferenceSessions: (): unknown => ({
+              client: (): typeof daemon | null =>
+                preferencesOnline ? daemon : null,
+              ownerClient: (): Promise<never> =>
+                Promise.reject(new Error('Not the owner.')),
+              isAnotherBuild: (): boolean => false,
+              attempted: Promise.resolve(),
+              onReached: (): (() => undefined) => () => undefined,
+            }),
+          }));
+          jest.doMock('../canopy-runtime/electron-daemon-health', () => ({
+            getElectronDaemonHealth: (): unknown => ({
+              isLatched: (): boolean => false,
+              noteFallback: jest.fn(),
+              noteSettingsHeld: jest.fn(),
+              setConsumerEnabled: jest.fn(),
+            }),
+          }));
+          store = await import('../lib/preferences-store');
+          gitExecutable = await import('../lib/git-executable');
+        });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        // The member browses A again: the daemon's save changes nothing.
+        const browseA = (): Promise<unknown> =>
+          gitExecutable.selectGitExecutableInOrder(() => {
+            events.push('browse');
+            stored = { ...stored, gitExecutablePath: gitA };
+            return Promise.resolve({ ...saved, path: gitA });
+          });
+        const replayedClear = `replay ${JSON.stringify({ gitExecutablePath: '' })}`;
+        const whileHeld = await browseA().catch((error: unknown) => error);
+        // main's preference session comes back and drains what it holds.
+        preferencesOnline = true;
+        await store.runAfterPendingPreferenceSaves(() => Promise.resolve());
+        // A Browse sent over the held clear would now be erased by it.
+        expect({ whileHeld, events, stored }).toMatchObject({
+          whileHeld: {
+            payload: {
+              kind: 'unavailable',
+              code: 'core.config.gitExecutable.daemonUnavailable',
+              details: { reason: 'outbox', effects: 'none' },
+            },
+          },
+          events: [replayedClear],
+          stored: { gitExecutablePath: '' },
+        });
+        // Retried once drained, Browse's Git stands.
+        await expect(browseA()).resolves.toMatchObject({ path: gitA });
+        await store.runAfterPendingPreferenceSaves(() => Promise.resolve());
+        expect(events).toEqual([replayedClear, 'browse']);
+        expect(stored.gitExecutablePath).toBe(gitA);
+        await expect(store.hasPendingPreferenceOutbox()).resolves.toBe(false);
+      } finally {
+        jest.dontMock('../canopy-runtime/electron-daemon-access');
+        jest.dontMock('../canopy-runtime/electron-daemon-health');
+        if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+        else process.env.CANOPY_DATA_DIR = previousDataDir;
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    });
+
+    function fakeGitIn(
+      root: string,
+      name: string,
+      script: string,
+      exe = 'git',
+    ): string {
+      mkdirSync(join(root, name), { recursive: true });
+      const file = join(root, name, exe);
+      writeFileSync(file, `#!/bin/sh\n${script}\n`);
+      chmodSync(file, 0o755);
+      return file;
+    }
+
+    async function until(condition: () => boolean): Promise<void> {
+      for (let waited = 0; !condition(); waited += 10) {
+        if (waited > 10_000) throw new Error('Timed out waiting.');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+
+    // Review Run 2 (1): a macOS or Windows recheck that read the old Git
+    // before Browse adopted the new one must neither republish the old Git,
+    // re-memo it as macOS's validated Git, nor clear the browsed one when its
+    // probe of the old Git fails.
+    (process.platform === 'win32' ? it.skip.each : it.each)([
+      ['darwin', 'passes'],
+      ['darwin', 'fails'],
+      ['win32', 'passes'],
+      ['win32', 'fails'],
+    ] as const)(
+      'a %s recheck that began before Browse and %s keeps the browsed Git',
+      async (os, outcome) => {
+        const root = realpathSync(
+          mkdtempSync(join(tmpdir(), 'can9912-fence-')),
+        );
+        const started = join(root, 'started');
+        const gate = join(root, 'gate');
+        const exe = os === 'win32' ? 'git.exe' : 'git';
+        const gitAt = (name: string, script: string): string =>
+          fakeGitIn(root, name, script, exe);
+        const oldGit = gitAt(
+          'old',
+          [
+            `: > '${started}'`,
+            `while [ ! -f '${gate}' ]; do sleep 0.01; done`,
+            outcome === 'passes' ? "echo 'git version 2.47.1'" : 'exit 1',
+          ].join('\n'),
+        );
+        const newGit = gitAt('new', "echo 'git version 2.47.1'");
+        const readPreferences = preferencesStore.readPreferencesFile;
+        const spies = [
+          jest
+            .spyOn(corePlatform, 'hostPlatformOperatingSystem')
+            .mockReturnValue(os),
+          jest
+            .spyOn(preferencesStore, 'readPreferencesFile')
+            .mockImplementation(async () => ({
+              ...(await readPreferences()),
+              gitExecutablePath: oldGit,
+            })),
+        ];
+        const writes = jest
+          .spyOn(preferencesStore, 'updatePreferencesFile')
+          .mockImplementation(() => readPreferences());
+        try {
+          process.env.CANOPY_GIT_EXECUTABLE = oldGit;
+          const recheck = detectGitExecutableShared({ force: true });
+          await until(() => existsSync(started));
+          const select = jest.fn(() =>
+            Promise.resolve({ ...saved, path: newGit }),
+          );
+          await expect(browseWith(select)()).resolves.toMatchObject({
+            ready: true,
+            path: newGit,
+          });
+          writeFileSync(gate, '');
+          await recheck;
+          expect(process.env.CANOPY_GIT_EXECUTABLE).toBe(newGit);
+          expect(writes).not.toHaveBeenCalled();
+          await expect(getResolvedGitExecutableForSpawn()).resolves.toBe(
+            newGit,
+          );
+          await expect(getResolvedGitExecutableForSpawn()).resolves.toBe(
+            newGit,
+          );
+          expect(process.env.CANOPY_GIT_EXECUTABLE).toBe(newGit);
+        } finally {
+          writeFileSync(gate, '');
+          writes.mockRestore();
+          spies.forEach((spy) => spy.mockRestore());
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+    );
+
+    // Review Run 2 (2): only a read that started after Browse adopted its Git
+    // may retire the adoption, and only by showing the daemon's save or a
+    // value newer than every choice it superseded. An older read, or an
+    // intermediate refresh showing an earlier Browse, never rolls back.
+    (process.platform === 'win32' ? it.skip.each : it.each)([
+      'an older read finishing late',
+      'an intermediate refresh',
+    ] as const)(
+      'linux: %s never retires the newer Browse',
+      async (ordering) => {
+        const root = realpathSync(
+          mkdtempSync(join(tmpdir(), 'can9912-order-')),
+        );
+        const git = (name: string): string =>
+          fakeGitIn(root, name, "echo 'git version 2.47.1'");
+        const [gitX, gitA, gitB, gitC] = ['x', 'a', 'b', 'c'].map(git);
+        let view = gitX;
+        const held: ((value: string) => void)[] = [];
+        let holdNext = false;
+        const readPreferences = preferencesStore.readPreferencesFile;
+        const spies = [
+          jest
+            .spyOn(corePlatform, 'hostPlatformOperatingSystem')
+            .mockReturnValue('linux'),
+          jest
+            .spyOn(preferencesStore, 'statPreferencesFile')
+            .mockRejectedValue(new Error('no identity')),
+          jest
+            .spyOn(preferencesStore, 'readPreferencesFile')
+            .mockImplementation(async () => {
+              const hold = holdNext;
+              holdNext = false;
+              const value = hold
+                ? await new Promise<string>((resolve) => held.push(resolve))
+                : view;
+              return { ...(await readPreferences()), gitExecutablePath: value };
+            }),
+        ];
+        const writes = jest.spyOn(preferencesStore, 'updatePreferencesFile');
+        const browse = (path: string): Promise<unknown> =>
+          browseWith(() => Promise.resolve({ ...saved, path }))();
+        try {
+          process.env.CANOPY_GIT_EXECUTABLE = gitX;
+          await browse(gitA);
+          if (ordering === 'an older read finishing late') {
+            holdNext = true;
+            const older = getCachedGitExecutablePath();
+            view = gitA;
+            await browse(gitB);
+            held.forEach((resolve) => resolve(gitX));
+            await older;
+          } else {
+            await browse(gitB);
+            view = gitA;
+          }
+          for (let spawn = 0; spawn < 2; spawn += 1)
+            await expect(getResolvedGitExecutableForSpawn()).resolves.toBe(
+              gitB,
+            );
+          expect(process.env.CANOPY_GIT_EXECUTABLE).toBe(gitB);
+          // Preferences show the daemon's save: the adoption ends, so a
+          // newer value after it wins.
+          view = gitB;
+          await expect(getResolvedGitExecutableForSpawn()).resolves.toBe(gitB);
+          view = gitC;
+          await expect(getResolvedGitExecutableForSpawn()).resolves.toBe(gitC);
+          expect(writes).not.toHaveBeenCalled();
+        } finally {
+          writes.mockRestore();
+          spies.forEach((spy) => spy.mockRestore());
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+    );
+  });
+});
+
+// CAN-9913 PR 7.11g: worktree-summary:load (core.worktree.summary.get) and
+// worktree-summary:load-batch (core.worktree.summary.batchGet) from this
+// computer's own windows fail closed: a latched or unreachable daemon refuses
+// as unavailable and nothing is read in process. A Remote Control bridge
+// sender keeps today's path, which still reads in process on an outage.
+describe('worktree summary loads fail closed for local windows (CAN-9913 PR 7.11g)', () => {
+  const spies: jest.SpyInstance[] = [];
+  const unavailable = {
+    payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+  };
+  const summary = {
+    title: 'Fail-closed summary',
+    description: 'Written by the 7.11g outage golden.',
+    highlights: ['one'],
+    generatedAt: '2026-12-11T00:00:00.000Z',
+    turnCountAtGeneration: 3,
+    lastFullRefreshAt: '2026-12-11T00:00:00.000Z',
+    lastFullRefreshTurnCount: 3,
+  };
+  const localSender = new FakeSender(711);
+  const bridgeSender = new FakeSender(712);
+  let request: { projectId: string; worktreeId: string };
+  let batch: { worktrees: Array<{ projectId: string; worktreeId: string }> };
+  let batchKey: string;
+  let inProcessReads: jest.SpyInstance;
+  let noteFallback: jest.SpyInstance;
+
+  const handler = (
+    channel: string,
+  ): ((event: unknown, request: unknown) => Promise<unknown>) => {
+    const registered = mockHandlers.get(channel);
+    if (!registered) throw new Error(`${channel} was not registered`);
+    return registered;
+  };
+  const load = (sender: InstanceType<typeof FakeSender>): Promise<unknown> =>
+    handler(IPC_CHANNELS.worktreeSummaryLoad)({ sender }, request);
+  const loadBatch = (
+    sender: InstanceType<typeof FakeSender>,
+  ): Promise<unknown> =>
+    handler(IPC_CHANNELS.worktreeSummaryLoadBatch)({ sender }, batch);
+  const latched = (): void => {
+    spies.push(
+      jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(true),
+    );
+  };
+  /** Host context resolves, then dialing the daemon fails. */
+  const dialFails = (): jest.Mock => {
+    const get = jest.fn(() => Promise.reject(new Error('dial failed')));
+    spies.push(
+      jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(false),
+      jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+        .mockResolvedValue({
+          authorityId: 'daemon-authority',
+          canonicalDataRoot: dataDir,
+        }),
+      jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
+        .mockReturnValue({ get } as unknown as ReturnType<
+          typeof electronDaemonAccess.getElectronDaemonConnections
+        >),
+    );
+    return get;
+  };
+  /** Host setup fails: this file starts no daemon host for main. */
+  const hostFails = (): void => {
+    spies.push(
+      jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(false),
+      jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+        .mockRejectedValue(new Error('no daemon host')),
+    );
+  };
+
+  beforeAll(async () => {
+    // No accepting desktop runtime: the in-process read is the summary file.
+    await runtime?.shutdown();
+    runtime = undefined;
+    const { registerWorktreeSummaryHandlers } =
+      await import('../ipc/worktree-summary');
+    const persistence = await import('../lib/worktree-summary-persistence');
+    registerWorktreeSummaryHandlers(() => null);
+    request = {
+      projectId: FRESH_WS,
+      worktreeId: worktreeUuid(FRESH_WS, WORKTREE),
+    };
+    batch = { worktrees: [request] };
+    batchKey = `${request.projectId}/${request.worktreeId}`;
+    await expect(
+      persistence.writeWorktreeSummary(
+        request.projectId,
+        request.worktreeId,
+        summary,
+      ),
+    ).resolves.toBe(true);
+    inProcessReads = jest.spyOn(persistence, 'readWorktreeSummary');
+  });
+  beforeEach(() => {
+    resetDaemonWorktreeReadsForTests();
+    inProcessReads.mockClear();
+    noteFallback = jest.spyOn(getElectronDaemonHealth(), 'noteFallback');
+    spies.push(
+      noteFallback,
+      jest
+        .spyOn(hostBridge, 'isRemoteBridgeSender')
+        .mockImplementation((sender) => sender.id === bridgeSender.id),
+    );
+  });
+  afterEach(() => {
+    spies.splice(0).forEach((spy) => spy.mockRestore());
+  });
+  afterAll(() => {
+    inProcessReads.mockRestore();
+  });
+
+  it('refuses a local window as unavailable on a latched daemon, before any dial or in-process read', async () => {
+    latched();
+    const connections = jest.spyOn(
+      electronDaemonAccess,
+      'getElectronDaemonConnections',
+    );
+    spies.push(connections);
+    await expect(load(localSender)).rejects.toMatchObject(unavailable);
+    await expect(loadBatch(localSender)).rejects.toMatchObject(unavailable);
+    expect(connections).not.toHaveBeenCalled();
+    expect(inProcessReads).not.toHaveBeenCalled();
+  });
+
+  it('refuses a local window as unavailable on an unreachable daemon (dial failure), with no in-process read', async () => {
+    const get = dialFails();
+    await expect(load(localSender)).rejects.toMatchObject(unavailable);
+    await expect(loadBatch(localSender)).rejects.toMatchObject(unavailable);
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(noteFallback).toHaveBeenCalledWith(
+      'worktree_reads',
+      'connection_lost',
+    );
+    expect(inProcessReads).not.toHaveBeenCalled();
+  });
+
+  it('refuses a local window as unavailable when the daemon host is unavailable, with no in-process read', async () => {
+    hostFails();
+    await expect(load(localSender)).rejects.toMatchObject(unavailable);
+    await expect(loadBatch(localSender)).rejects.toMatchObject(unavailable);
+    expect(noteFallback).toHaveBeenCalledWith(
+      'worktree_reads',
+      'host_unavailable',
+    );
+    expect(inProcessReads).not.toHaveBeenCalled();
+  });
+
+  it('selects Windows hosts too, so the refusal holds on win32', async () => {
+    const { DAEMON_WORKTREE_READ_PLATFORMS } =
+      await import('../canopy-runtime/daemon-worktree-read-route');
+    expect(DAEMON_WORKTREE_READ_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+  });
+
+  it("keeps a Remote Control sender on today's path: latched or unreachable still reads in process", async () => {
+    latched();
+    await expect(load(bridgeSender)).resolves.toEqual(summary);
+    await expect(loadBatch(bridgeSender)).resolves.toEqual({
+      [batchKey]: summary,
+    });
+    expect(inProcessReads).toHaveBeenCalledTimes(2);
+    spies.splice(0).forEach((spy) => spy.mockRestore());
+    spies.push(
+      jest
+        .spyOn(hostBridge, 'isRemoteBridgeSender')
+        .mockImplementation((sender) => sender.id === bridgeSender.id),
+    );
+    resetDaemonWorktreeReadsForTests();
+    dialFails();
+    await expect(load(bridgeSender)).resolves.toEqual(summary);
+    await expect(loadBatch(bridgeSender)).resolves.toEqual({
+      [batchKey]: summary,
+    });
+    expect(inProcessReads).toHaveBeenCalledTimes(4);
+  });
+
+  it('still reads in process where the daemon never held the read: an app-managed workspace id (single and mixed batch)', async () => {
+    latched();
+    const appManaged = {
+      projectId: STANDALONE_CHAT_PROJECT_ID,
+      worktreeId: 'wt-1',
+    };
+    await expect(
+      handler(IPC_CHANNELS.worktreeSummaryLoad)(
+        { sender: localSender },
+        appManaged,
+      ),
+    ).resolves.toBeNull();
+    expect(inProcessReads).toHaveBeenCalledTimes(1);
+    expect(inProcessReads).toHaveBeenCalledWith(
+      appManaged.projectId,
+      appManaged.worktreeId,
+    );
+    await expect(
+      handler(IPC_CHANNELS.worktreeSummaryLoadBatch)(
+        { sender: localSender },
+        { worktrees: [appManaged, request] },
+      ),
+    ).resolves.toEqual({
+      [`${appManaged.projectId}/${appManaged.worktreeId}`]: null,
+      [batchKey]: summary,
+    });
+    expect(inProcessReads).toHaveBeenCalledTimes(3);
+    expect(inProcessReads).toHaveBeenCalledWith(
+      request.projectId,
+      request.worktreeId,
+    );
+  });
+
+  it('renderer retries worktree-summary:load-batch after a retryable unavailable outage without logging an app error, while other rejections still report', async () => {
+    const { toIpcRejection } = await import('../ipc/app-error-rejection');
+    const preloadAppErrors = await import('../../preload/ipc-app-errors');
+    const instrumentation =
+      await import('@canopy/desktop-instrumentation/client');
+    const { startWorktreeSummaryHydration } =
+      await import('../../renderer/src/components/worktree/worktree-summary-hydration');
+
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        appErrors: {
+          resolve: preloadAppErrors.resolveIpcAppError,
+          resolveOperationFailure: preloadAppErrors.resolveIpcOperationFailure,
+        },
+      },
+    });
+
+    const reportError = jest.spyOn(
+      instrumentation.getClientAppErrorHandler(),
+      'report',
+    );
+    spies.push(reportError);
+
+    const overIpc = <T>(channel: string, call: () => Promise<T>): Promise<T> =>
+      call().catch((error: unknown) =>
+        preloadAppErrors.restoreIpcAppError(
+          new Error(
+            `Error invoking remote method '${channel}': ${String(toIpcRejection(channel, error))}`,
+          ),
+        ),
+      );
+
+    try {
+      latched();
+      const loaded: Record<string, unknown> = {};
+      const hydratedKeys = new Set<string>();
+      const hydratingKeys = new Set<string>();
+      let calls = 0;
+
+      const cleanup = startWorktreeSummaryHydration({
+        allWorktrees: [request],
+        getLiveKeys: () => new Set([batchKey]),
+        hydratedKeys,
+        hydratingKeys,
+        retryDelaysMs: [10, 20],
+        subscribeToRecovery: () => (): void => undefined,
+        loadWorktreeSummaries: async (worktrees) => {
+          calls += 1;
+          if (calls === 1) {
+            await overIpc(IPC_CHANNELS.worktreeSummaryLoadBatch, () =>
+              handler(IPC_CHANNELS.worktreeSummaryLoadBatch)(
+                { sender: localSender },
+                { worktrees },
+              ),
+            );
+            return;
+          }
+          Object.assign(loaded, { [batchKey]: summary });
+        },
+      });
+
+      try {
+        const deadline = Date.now() + 2_000;
+        while (!hydratedKeys.has(batchKey) && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        expect(calls).toBe(2);
+        expect(loaded).toEqual({ [batchKey]: summary });
+        expect(hydratedKeys.has(batchKey)).toBe(true);
+        expect(hydratingKeys.size).toBe(0);
+        expect(reportError).not.toHaveBeenCalled();
+      } finally {
+        cleanup();
+      }
+
+      const otherRequest = { projectId: FRESH_WS, worktreeId: 'wt-other' };
+      const otherKey = `${otherRequest.projectId}/${otherRequest.worktreeId}`;
+      const otherHydrated = new Set<string>();
+      const otherHydrating = new Set<string>();
+      let otherCalls = 0;
+      const cleanupOther = startWorktreeSummaryHydration({
+        allWorktrees: [otherRequest],
+        getLiveKeys: () => new Set([otherKey]),
+        hydratedKeys: otherHydrated,
+        hydratingKeys: otherHydrating,
+        retryDelaysMs: [10],
+        subscribeToRecovery: () => (): void => undefined,
+        loadWorktreeSummaries: async () => {
+          otherCalls += 1;
+          await overIpc(IPC_CHANNELS.worktreeSummaryLoadBatch, () =>
+            Promise.reject(
+              new CanopyOperationError({
+                kind: 'internal',
+                message: 'unexpected failure',
+                retry: { kind: 'never' },
+              }),
+            ),
+          );
+        },
+      });
+
+      try {
+        const deadline = Date.now() + 2_000;
+        while (reportError.mock.calls.length === 0 && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        expect(otherCalls).toBe(1);
+        expect(reportError).toHaveBeenCalledTimes(1);
+        expect(otherHydrated.has(otherKey)).toBe(false);
+        expect(otherHydrating.size).toBe(0);
+      } finally {
+        cleanupOther();
+      }
+    } finally {
+      instrumentation.disposeClientAppErrorHandler();
+      Reflect.deleteProperty(globalThis, 'window');
+    }
+  });
+  it('renderer keeps the background-service recovery listener after timed retries run out, hydrates on a later recovery, and unsubscribes on cancel', async () => {
+    const { toIpcRejection } = await import('../ipc/app-error-rejection');
+    const preloadAppErrors = await import('../../preload/ipc-app-errors');
+    const instrumentation =
+      await import('@canopy/desktop-instrumentation/client');
+    const { startWorktreeSummaryHydration } =
+      await import('../../renderer/src/components/worktree/worktree-summary-hydration');
+
+    const statusListeners = new Set<(status: { state: string }) => void>();
+    let unsubscribed = 0;
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        appErrors: {
+          resolve: preloadAppErrors.resolveIpcAppError,
+          resolveOperationFailure: preloadAppErrors.resolveIpcOperationFailure,
+        },
+        api: {
+          remoteControl: { getContext: () => ({ mode: 'local' }) },
+          backgroundService: {
+            onStatusChanged: (
+              listener: (status: { state: string }) => void,
+            ): (() => void) => {
+              statusListeners.add(listener);
+              return (): void => {
+                unsubscribed += 1;
+                statusListeners.delete(listener);
+              };
+            },
+          },
+        },
+      },
+    });
+    const emitStatus = (state: string): void => {
+      for (const listener of Array.from(statusListeners)) {
+        listener({ state });
+      }
+    };
+
+    const reportError = jest.spyOn(
+      instrumentation.getClientAppErrorHandler(),
+      'report',
+    );
+    spies.push(reportError);
+
+    const failOverIpc = (worktrees: unknown): Promise<unknown> =>
+      Promise.resolve()
+        .then(() =>
+          handler(IPC_CHANNELS.worktreeSummaryLoadBatch)(
+            { sender: localSender },
+            { worktrees },
+          ),
+        )
+        .catch((error: unknown) =>
+          preloadAppErrors.restoreIpcAppError(
+            new Error(
+              `Error invoking remote method '${IPC_CHANNELS.worktreeSummaryLoadBatch}': ${String(toIpcRejection(IPC_CHANNELS.worktreeSummaryLoadBatch, error))}`,
+            ),
+          ),
+        );
+    const waitFor = async (done: () => boolean): Promise<void> => {
+      const deadline = Date.now() + 2_000;
+      while (!done() && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    };
+
+    try {
+      latched();
+      let daemonUp = false;
+      let calls = 0;
+      const loaded: Record<string, unknown> = {};
+      const hydratedKeys = new Set<string>();
+      const hydratingKeys = new Set<string>();
+      const cleanup = startWorktreeSummaryHydration({
+        allWorktrees: [request],
+        getLiveKeys: () => new Set([batchKey]),
+        hydratedKeys,
+        hydratingKeys,
+        retryDelaysMs: [10, 20],
+        loadWorktreeSummaries: async (worktrees) => {
+          calls += 1;
+          if (!daemonUp) {
+            await failOverIpc(worktrees);
+            return;
+          }
+          Object.assign(loaded, { [batchKey]: summary });
+        },
+      });
+
+      try {
+        // Initial attempt + 2 timed retries all hit the latched outage.
+        await waitFor(() => calls >= 3);
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        expect(calls).toBe(3);
+        expect(hydratedKeys.has(batchKey)).toBe(false);
+        expect(hydratingKeys.has(batchKey)).toBe(true);
+        expect(statusListeners.size).toBe(1);
+
+        // A recovery that fails again does not spend the listener.
+        emitStatus('ok');
+        await waitFor(() => calls >= 4);
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        expect(calls).toBe(6);
+        expect(statusListeners.size).toBe(1);
+        emitStatus('degraded');
+        expect(calls).toBe(6);
+
+        daemonUp = true;
+        emitStatus('ok');
+        await waitFor(() => hydratedKeys.has(batchKey));
+        expect(calls).toBe(7);
+        expect(loaded).toEqual({ [batchKey]: summary });
+        expect(hydratingKeys.size).toBe(0);
+        expect(statusListeners.size).toBe(0);
+        expect(unsubscribed).toBe(1);
+        expect(reportError).not.toHaveBeenCalled();
+      } finally {
+        cleanup();
+      }
+
+      const otherRequest = { projectId: FRESH_WS, worktreeId: 'wt-cancel' };
+      const otherKey = `${otherRequest.projectId}/${otherRequest.worktreeId}`;
+      const otherHydrating = new Set<string>();
+      let otherCalls = 0;
+      const cleanupOther = startWorktreeSummaryHydration({
+        allWorktrees: [otherRequest],
+        getLiveKeys: () => new Set([otherKey]),
+        hydratedKeys: new Set<string>(),
+        hydratingKeys: otherHydrating,
+        retryDelaysMs: [10],
+        loadWorktreeSummaries: async (worktrees) => {
+          otherCalls += 1;
+          await failOverIpc(worktrees);
+        },
+      });
+      await waitFor(() => otherCalls >= 2);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(otherCalls).toBe(2);
+      expect(statusListeners.size).toBe(1);
+      expect(otherHydrating.has(otherKey)).toBe(true);
+      cleanupOther();
+      expect(statusListeners.size).toBe(0);
+      expect(unsubscribed).toBe(2);
+      expect(otherHydrating.size).toBe(0);
+      emitStatus('ok');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(otherCalls).toBe(2);
+      expect(reportError).not.toHaveBeenCalled();
+    } finally {
+      instrumentation.disposeClientAppErrorHandler();
+      Reflect.deleteProperty(globalThis, 'window');
+    }
+  });
+});
+
+// CAN-9913 PR 7.11o: canonical core.worktree.list, core.worktree.get and
+// core.summary.get from this computer's own windows (window IPC and the main
+// renderer relay) fail closed. A latched or unreachable daemon, a host setup
+// failure, a session that closes under the read and a lapsed lease refuse as
+// unavailable with nothing read in process. A daemon that does not serve the
+// read (unadvertised, capability_unavailable), a legacy projection, and every
+// other caller, a Remote Control bridge included, keep today's path.
+describe('canonical worktree reads fail closed for local windows (CAN-9913 PR 7.11o)', () => {
+  type Route = typeof WorktreeReadRouteModule;
+  type Connection = typeof DaemonConnectionModule;
+  type W5Gate = typeof W5FlipGateModule;
+  const unavailable = {
+    payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+  };
+  const LEASE_REQUIRED =
+    'This operation requires a live client lease on this connection.';
+  const OPERATIONS = [
+    'core.worktree.list',
+    'core.worktree.get',
+    'core.summary.get',
+  ] as const;
+  const spies: jest.SpyInstance[] = [];
+  let route: Route;
+  let connection: Connection;
+  let w5Gate: W5Gate;
+  let noteFallback: jest.SpyInstance;
+  const listInProcess = jest.fn(() =>
+    Promise.resolve({ items: [], nextCursor: null }),
+  );
+  const getInProcess = jest.fn(() =>
+    Promise.resolve({ worktreeId: 'in-process' }),
+  );
+  const summaryInProcess = jest.fn(() =>
+    Promise.resolve({ summaryId: 'in-process' }),
+  );
+  const windowCaller = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:7110',
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop' as const,
+    grants: ['core.worktree.read', 'core.summary.read'],
+  };
+  const relayCaller = {
+    ...windowCaller,
+    principalId: 'local-desktop-renderer:main',
+    clientInstanceId: 'renderer-relay:7110',
+  };
+  const bridgeCaller = {
+    ...windowCaller,
+    principalId: 'remote-device:controller-7110',
+    clientInstanceId: 'remote-bridge:7110',
+  };
+  const workspaceId = 'ws-711o';
+  const worktreeId = 'wt-711o';
+
+  function reads(
+    inLegacyProjection = false,
+  ): Record<
+    (typeof OPERATIONS)[number],
+    (caller: typeof windowCaller) => Promise<unknown>
+  > {
+    const worktrees = route.daemonWorktreeReads(
+      {
+        'core.worktree.list': listInProcess,
+        'core.worktree.get': getInProcess,
+      } as never,
+      () => inLegacyProjection,
+    );
+    const summary = route.withDaemonWorktreeSummaryRead(
+      { queries: { 'core.summary.get': summaryInProcess } } as never,
+      { isPending: () => false, inLegacyProjection: () => inLegacyProjection },
+    );
+    return {
+      'core.worktree.list': (caller) =>
+        Promise.resolve(
+          worktrees['core.worktree.list'](
+            { scope: { workspaceId, authorityId: LOCAL_DESKTOP_AUTHORITY_ID } },
+            { caller } as never,
+          ),
+        ),
+      'core.worktree.get': (caller) =>
+        Promise.resolve(
+          worktrees['core.worktree.get'](
+            { worktreeId, scope: { workspaceId } },
+            { caller } as never,
+          ),
+        ),
+      'core.summary.get': (caller) =>
+        Promise.resolve(
+          summary.queries?.['core.summary.get']?.(
+            { scope: { workspaceId, worktreeId } },
+            { caller } as never,
+          ),
+        ),
+    };
+  }
+  const inProcessCalls = (): number =>
+    listInProcess.mock.calls.length +
+    getInProcess.mock.calls.length +
+    summaryInProcess.mock.calls.length;
+
+  function hostResolves(): void {
+    spies.push(
+      jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+        .mockResolvedValue({
+          authorityId: 'daemon-authority',
+          canonicalDataRoot: dataDir,
+        }),
+    );
+  }
+  function connections(get: jest.Mock): void {
+    spies.push(
+      jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
+        .mockReturnValue({ get } as unknown as ReturnType<
+          typeof electronDaemonAccess.getElectronDaemonConnections
+        >),
+    );
+  }
+  function session(
+    query: jest.Mock,
+    signal: AbortSignal = new AbortController().signal,
+    advertised: readonly string[] = OPERATIONS,
+  ): jest.Mock {
+    const get = jest.fn(() =>
+      Promise.resolve({
+        client: {
+          query,
+          signal,
+          manifest: {
+            has: (_kind: string, operation: string) =>
+              advertised.includes(operation),
+          },
+        },
+      }),
+    );
+    hostResolves();
+    connections(get);
+    return get;
+  }
+
+  beforeAll(async () => {
+    route = await import('../canopy-runtime/daemon-worktree-read-route');
+    connection = await import('../canopy-runtime/electron-daemon-connection');
+    w5Gate = await import('../lib/w5-flip-gate');
+  });
+  beforeEach(() => {
+    route.resetDaemonWorktreeReadsForTests();
+    listInProcess.mockClear();
+    getInProcess.mockClear();
+    summaryInProcess.mockClear();
+    noteFallback = jest.spyOn(getElectronDaemonHealth(), 'noteFallback');
+    spies.push(
+      noteFallback,
+      jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(false),
+      jest.spyOn(w5Gate, 'isW5DaemonFlipCompiled').mockReturnValue(true),
+    );
+  });
+  afterEach(() => {
+    spies.splice(0).forEach((spy) => spy.mockRestore());
+  });
+
+  it('refuses a window and a main relay caller as unavailable on a latched daemon, before any dial or in-process read', async () => {
+    spies.push(
+      jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(true),
+    );
+    const get = jest.fn();
+    connections(get);
+    for (const caller of [windowCaller, relayCaller]) {
+      for (const operation of OPERATIONS) {
+        await expect(reads()[operation](caller)).rejects.toMatchObject(
+          unavailable,
+        );
+      }
+    }
+    expect(get).not.toHaveBeenCalled();
+    expect(inProcessCalls()).toBe(0);
+  });
+
+  it('refuses a window as unavailable on an unreachable daemon (dial failure), with no in-process read', async () => {
+    hostResolves();
+    const get = jest.fn(() =>
+      Promise.reject(
+        connection.markUnreachable(new Error('dial failed'), 'connect_timeout'),
+      ),
+    );
+    connections(get);
+    for (const operation of OPERATIONS) {
+      await expect(reads()[operation](windowCaller)).rejects.toMatchObject(
+        unavailable,
+      );
+    }
+    expect(get).toHaveBeenCalledTimes(OPERATIONS.length);
+    expect(noteFallback).toHaveBeenCalledWith(
+      'worktree_reads',
+      'connect_timeout',
+    );
+    expect(inProcessCalls()).toBe(0);
+  });
+
+  it('refuses a window as unavailable when the daemon host is unavailable, with no in-process read', async () => {
+    spies.push(
+      jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+        .mockRejectedValue(new Error('no daemon host')),
+    );
+    for (const operation of OPERATIONS) {
+      await expect(reads()[operation](windowCaller)).rejects.toMatchObject(
+        unavailable,
+      );
+    }
+    expect(noteFallback).toHaveBeenCalledWith(
+      'worktree_reads',
+      'host_unavailable',
+    );
+    expect(inProcessCalls()).toBe(0);
+  });
+
+  it('refuses a window as unavailable when the session closes under the read, with no in-process read', async () => {
+    const dropped = new AbortController();
+    const query = jest.fn(() => {
+      dropped.abort();
+      return Promise.reject(new Error('socket closed'));
+    });
+    session(query, dropped.signal);
+    for (const operation of OPERATIONS) {
+      await expect(reads()[operation](windowCaller)).rejects.toMatchObject(
+        unavailable,
+      );
+    }
+    expect(query).toHaveBeenCalledTimes(OPERATIONS.length);
+    expect(noteFallback).toHaveBeenCalledWith(
+      'worktree_reads',
+      'connection_lost',
+    );
+    expect(inProcessCalls()).toBe(0);
+  });
+
+  it('refuses a window as unavailable on a lapsed lease, with no in-process read', async () => {
+    const { CanopyClientError } = await import('@canopy/core-client');
+    const query = jest.fn(() =>
+      Promise.reject(
+        new CanopyClientError({
+          kind: 'not_found',
+          message: LEASE_REQUIRED,
+          retry: { kind: 'never' },
+        }),
+      ),
+    );
+    session(query);
+    for (const operation of OPERATIONS) {
+      await expect(reads()[operation](windowCaller)).rejects.toMatchObject(
+        unavailable,
+      );
+    }
+    expect(query).toHaveBeenCalledTimes(OPERATIONS.length);
+    expect(inProcessCalls()).toBe(0);
+  });
+
+  it('refuses a daemon-minted list cursor as unavailable on a latched daemon instead of an expired cursor', async () => {
+    const query = jest.fn(() =>
+      Promise.resolve({ items: [], nextCursor: 'cursor-711o' }),
+    );
+    session(query);
+    await expect(reads()['core.worktree.list'](windowCaller)).resolves.toEqual({
+      items: [],
+      nextCursor: 'cursor-711o',
+    });
+    spies.push(
+      jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(true),
+    );
+    const worktrees = route.daemonWorktreeReads(
+      {
+        'core.worktree.list': listInProcess,
+        'core.worktree.get': getInProcess,
+      } as never,
+      () => false,
+    );
+    await expect(
+      worktrees['core.worktree.list'](
+        {
+          scope: { workspaceId, authorityId: LOCAL_DESKTOP_AUTHORITY_ID },
+          cursor: 'cursor-711o',
+        },
+        { caller: windowCaller } as never,
+      ),
+    ).rejects.toMatchObject(unavailable);
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(inProcessCalls()).toBe(0);
+  });
+
+  it('still reads in process where the daemon does not serve the read: unadvertised or capability_unavailable', async () => {
+    const unadvertised = jest.fn();
+    session(unadvertised, undefined, []);
+    for (const operation of OPERATIONS) {
+      await expect(reads()[operation](windowCaller)).resolves.toBeDefined();
+    }
+    expect(unadvertised).not.toHaveBeenCalled();
+    expect(inProcessCalls()).toBe(3);
+
+    spies.splice(0).forEach((spy) => spy.mockRestore());
+    spies.push(
+      jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(false),
+      jest.spyOn(w5Gate, 'isW5DaemonFlipCompiled').mockReturnValue(true),
+    );
+    route.resetDaemonWorktreeReadsForTests();
+    const { CanopyClientError } = await import('@canopy/core-client');
+    const refused = jest.fn(() =>
+      Promise.reject(
+        new CanopyClientError({
+          kind: 'capability_unavailable',
+          message: 'Not served to this peer.',
+          retry: { kind: 'never' },
+        }),
+      ),
+    );
+    session(refused);
+    for (const operation of OPERATIONS) {
+      await expect(reads()[operation](windowCaller)).resolves.toBeDefined();
+    }
+    expect(refused).toHaveBeenCalledTimes(3);
+    expect(inProcessCalls()).toBe(6);
+  });
+
+  it("keeps a Remote Control bridge caller and a legacy projection on today's path: a latched daemon still reads in process", async () => {
+    spies.push(
+      jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(true),
+    );
+    const get = jest.fn();
+    connections(get);
+    for (const operation of OPERATIONS) {
+      await expect(reads()[operation](bridgeCaller)).resolves.toBeDefined();
+      await expect(reads(true)[operation](windowCaller)).resolves.toBeDefined();
+    }
+    expect(get).not.toHaveBeenCalled();
+    expect(inProcessCalls()).toBe(6);
+  });
+
+  it('selects Windows hosts too, so the refusal holds on win32', () => {
+    expect(route.DAEMON_WORKTREE_READ_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+  });
+});
+
+// CAN-9912 Lane 6, Windows hazard 4 (Ruling 18:45 UK Dec 12, Option A):
+// Red-first goldens pinning:
+// (a) eligible Windows branch lists route to the daemon (no cold/stale bypass)
+//     with silent credential lookup (GCM_INTERACTIVE=never / no prompt) and
+//     local-branch fallback when auth fails;
+// (b) typed outage refusal (no direct in-process fallback) for admitted branch
+//     lists on W5 handoff, health latch, host/attach unavailable and unanswered
+//     connection loss across daemon-git-reachability and electron-daemon-git-access;
+// (c) freshness and origin/HEAD repair has a single writer in the daemon.
+describe('CAN-9912 Windows git.branch.list daemon routing (Ruling 18:45)', () => {
+  const authorityId = 'authority-can-9912';
+  const lifetime = createElectronDaemonCallerLifetime();
+  const routes: DaemonGitRoute[] = [];
+  const track = (route: DaemonGitRoute): DaemonGitRoute => {
+    routes.push(route);
+    return route;
+  };
+  const checkoutScope = (workspaceId: string): WorkerGitBranchListParams => ({
+    scope: {
+      workspaceId,
+      worktreeId: worktreeUuid(workspaceId, WORKTREE),
+    },
+    repository: { kind: 'checkout' },
+  });
+  const referenceScope = (workspaceId: string): WorkerGitBranchListParams => ({
+    scope: { workspaceId },
+    repository: { kind: 'reference' },
+    includeHeadState: true,
+  });
+
+  beforeAll(async () => {
+    // Open the test file's routed W5 store before any bundled-daemon test
+    // starts a daemon on the same dataDir, so `-t` runs behave like full runs.
+    await workspaceManifestReadable(FRESH_WS);
+  });
+
+  afterAll(async () => {
+    routes.splice(0).forEach((route) => route.dispose());
+    lifetime.disposeAll();
+    registerWorkspaceTypes(new Map());
+    await runtime?.shutdown();
+    runtime = undefined;
+  });
+
+  describe('(a) eligible Windows branch lists route to daemon with silent credentials and local-branch fallback on auth failure', () => {
+    it('routes cold, stale, invalid, future and no-origin Windows branch lists to the daemon with allowRemoteLookup omitted and zero direct bypass', async () => {
+      const now = Date.now();
+      const stale = now - DEFAULT_BRANCH_FRESHNESS_TTL_MS - 60_000;
+      const future = now + 60_000;
+      const connection = new AbortController();
+      const daemonResult: WorkerGitBranchListResult = {
+        branches: [
+          {
+            name: 'main',
+            isCurrent: true,
+            isRemote: false,
+            isUsedByWorktree: false,
+            hasLocalRef: true,
+            hasRemoteRef: false,
+          },
+        ],
+        defaultBranch: 'main',
+        defaultBranchSource: 'remote',
+      };
+      const query = jest.fn<
+        Promise<WorkerGitBranchListResult>,
+        [string, WorkerGitBranchListParams, CanopyClientQueryOptions?]
+      >(() => Promise.resolve(daemonResult));
+      const direct = jest.fn(
+        (): Promise<WorkerGitBranchListResult> =>
+          Promise.reject(new Error('Direct fallback was touched on win32.')),
+      );
+      const makeRoute = (repoPath: string): DaemonGitRoute =>
+        track(
+          createDaemonGitRoute({
+            lifetime,
+            selectable: undefined,
+            platform: 'win32',
+            workspaceType: () => 'single-repo',
+            resolveWorktreeTargetIds: (projectId, worktreeId) => ({
+              projectId,
+              worktreeId,
+            }),
+            repositoryPath: () => Promise.resolve(repoPath),
+            hostContext: () => Promise.resolve({ authorityId }),
+            connections: () => ({
+              get: () =>
+                Promise.resolve({
+                  client: {
+                    signal: connection.signal,
+                    manifest: branchListManifest,
+                    query,
+                  },
+                }),
+            }),
+          }),
+        );
+
+      const cases: ReadonlyArray<{
+        readonly label: string;
+        readonly params: WorkerGitBranchListParams;
+        readonly repoPath: string;
+        readonly hint: { defaultBranch: string; resolvedAt: number } | null;
+      }> = [
+        {
+          label: 'cold checkout (no hint)',
+          params: checkoutScope(REPAIR_WS),
+          repoPath: repos[REPAIR_WS],
+          hint: null,
+        },
+        {
+          label: 'stale checkout',
+          params: checkoutScope(REPAIR_WS),
+          repoPath: repos[REPAIR_WS],
+          hint: { defaultBranch: 'develop', resolvedAt: stale },
+        },
+        {
+          label: 'invalid hint checkout',
+          params: checkoutScope(REPAIR_WS),
+          repoPath: repos[REPAIR_WS],
+          hint: { defaultBranch: '--delete', resolvedAt: now },
+        },
+        {
+          label: 'future hint checkout',
+          params: checkoutScope(REPAIR_WS),
+          repoPath: repos[REPAIR_WS],
+          hint: { defaultBranch: 'develop', resolvedAt: future },
+        },
+        {
+          label: 'no-origin Home reference',
+          params: referenceScope(NO_ORIGIN_WS),
+          repoPath: repos[NO_ORIGIN_WS],
+          hint: null,
+        },
+      ];
+
+      for (const entry of cases) {
+        query.mockClear();
+        const hintSpy = jest
+          .spyOn(defaultBranchHelpers, 'readDefaultBranchHint')
+          .mockResolvedValueOnce(
+            entry.hint
+              ? {
+                  defaultBranch: entry.hint.defaultBranch,
+                  resolvedAt: new Date(entry.hint.resolvedAt).toISOString(),
+                }
+              : null,
+          );
+        try {
+          await expect(
+            makeRoute(entry.repoPath).branchList(
+              entry.params,
+              { caller: desktopCaller },
+              { sender: routeSender },
+              direct,
+            ),
+          ).resolves.toEqual(daemonResult);
+          expect(direct).not.toHaveBeenCalled();
+          expect(query).toHaveBeenCalledTimes(1);
+          const sentParams = query.mock.calls[0]?.[1];
+          expect(sentParams).toBeDefined();
+          // Cold/stale/invalid/future/no-origin win32 reads omit allowRemoteLookup.
+          expect(sentParams).not.toHaveProperty('allowRemoteLookup');
+        } finally {
+          hintSpy.mockRestore();
+        }
+      }
+
+      // Warm fresh hint and explicit offline still force allowRemoteLookup: false.
+      query.mockClear();
+      const warmSpy = jest
+        .spyOn(defaultBranchHelpers, 'readDefaultBranchHint')
+        .mockResolvedValueOnce({
+          defaultBranch: 'develop',
+          resolvedAt: new Date(now - 1_000).toISOString(),
+        });
+      try {
+        await makeRoute(repos[REPAIR_WS]).branchList(
+          checkoutScope(REPAIR_WS),
+          { caller: desktopCaller },
+          { sender: routeSender },
+          direct,
+        );
+        expect(query).toHaveBeenCalledTimes(1);
+        expect(query.mock.calls[0]?.[1]).toMatchObject({
+          allowRemoteLookup: false,
+          defaultBranchHint: { defaultBranch: 'develop' },
+        });
+      } finally {
+        warmSpy.mockRestore();
+      }
+      expect(direct).not.toHaveBeenCalled();
+    });
+
+    it('sanitizes branch-list execution env on Windows: silent GCM/terminal switches, no mixed-case prompt leaks, no inherited tokens/askpass/git-config', () => {
+      const injected: Record<string, string> = {
+        Gcm_Interactive: 'always',
+        git_terminal_prompt: '1',
+        GH_TOKEN: 'ghp_can9912_sentinel_gh',
+        GITHUB_TOKEN: 'ghp_can9912_sentinel_github',
+        GIT_ASKPASS: '/tmp/can9912-askpass-sentinel',
+        SSH_ASKPASS: '/tmp/can9912-ssh-askpass-sentinel',
+        GIT_CONFIG_PARAMETERS: "'credential.helper=echo can9912_cfg_sentinel'",
+        GIT_CONFIG_COUNT: '1',
+      };
+      const previous = new Map<string, string | undefined>();
+      for (const [key, value] of Object.entries(injected)) {
+        previous.set(key, process.env[key]);
+        process.env[key] = value;
+      }
+      try {
+        const execution = daemonGitRequestExecution('branch-list', 'win32');
+        const env = execution.childEnvironment;
+        expect(env.GCM_INTERACTIVE).toBe('never');
+        expect(env.GIT_TERMINAL_PROMPT).toBe('0');
+        const keys = Object.keys(env);
+        expect(
+          keys.filter((k) => k.toUpperCase() === 'GCM_INTERACTIVE'),
+        ).toEqual(['GCM_INTERACTIVE']);
+        expect(
+          keys.filter((k) => k.toUpperCase() === 'GIT_TERMINAL_PROMPT'),
+        ).toEqual(['GIT_TERMINAL_PROMPT']);
+        expect(keys.filter((k) => /askpass/i.test(k))).toEqual([]);
+        expect(keys.filter((k) => /^GIT_CONFIG/i.test(k))).toEqual([]);
+        expect(
+          keys.filter((k) => /^(GH_TOKEN|GITHUB_TOKEN)$/i.test(k)),
+        ).toEqual([]);
+        const serialized = JSON.stringify(env);
+        for (const sentinel of [
+          'can9912_sentinel_gh',
+          'can9912_sentinel_github',
+          'can9912-askpass-sentinel',
+          'can9912-ssh-askpass-sentinel',
+          'can9912_cfg_sentinel',
+        ]) {
+          expect(serialized).not.toContain(sentinel);
+        }
+      } finally {
+        for (const [key, value] of previous.entries()) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+    });
+
+    it('returns local branches from the daemon when silent credential lookup fails on a cold Windows branch list, with zero direct fallback', async () => {
+      const now = Date.now();
+      const stale = now - DEFAULT_BRANCH_FRESHNESS_TTL_MS - 60_000;
+      await seedFreshness(repos[STALE_WS], 'release', stale);
+      git(repos[STALE_WS], ['remote', 'set-head', 'origin', 'develop']);
+
+      const gitHost = createGitReadHost({
+        os: process.platform === 'linux' ? 'linux' : 'darwin',
+        environment: process.env,
+        probeDirectory: dir,
+      });
+      const remoteHeads: GitRepositoryRead[] = [];
+      const remoteHeadEnvs: Array<Record<string, string> | undefined> = [];
+      const hosts = createRecordedWorkerGitHosts({
+        dataRoot: dataDir,
+        authorityId,
+        recordsTargetId: CANOPY_IN_PROCESS_WORKER_TARGET_ID,
+        os: 'win32',
+        arch: process.arch,
+        git: {
+          read: (read, cwd, invocation) => {
+            if (read.kind === 'remote-head') {
+              remoteHeads.push(read);
+              remoteHeadEnvs.push(invocation.environment);
+              // Simulate silent GCM credential miss / HTTP 401 failure.
+              return Promise.reject(
+                new GitRepositoryReadError('exit_status', { exitCode: 128 }),
+              );
+            }
+            return gitHost.repository.readRepository({
+              read,
+              cwd,
+              signal: invocation.signal,
+              readSavedExecutablePath: () => Promise.resolve(''),
+              ...(invocation.environment && {
+                environment: invocation.environment,
+              }),
+            });
+          },
+          selectExecutable: (request) =>
+            gitHost.repository.selectExecutable({
+              ...request,
+              readSavedExecutablePath: () => Promise.resolve(''),
+            }),
+        },
+      });
+      const handlers = createWorkerGitBranchListHandlers(hosts.branchList);
+      const connection = new AbortController();
+      const query = jest.fn(
+        async (
+          _name: 'worker.git.branch.list',
+          params: WorkerGitBranchListParams,
+          options?: CanopyClientQueryOptions,
+        ) =>
+          handlers['worker.git.branch.list'](
+            WorkerGitBranchListParamsSchema.parse(params),
+            {
+              requestId: 'win32-auth-fail',
+              caller: {
+                ...desktopCaller,
+                authorityId,
+                grants: ['worker.git.read'],
+              },
+              signal: options?.signal ?? new AbortController().signal,
+              metadata: options?.metadata ?? {},
+              ...(options?.execution && { execution: options.execution }),
+            },
+          ),
+      );
+      const direct = jest.fn(
+        (): Promise<WorkerGitBranchListResult> =>
+          Promise.reject(
+            new Error('Direct fallback was touched on auth fail.'),
+          ),
+      );
+      const route = track(
+        createDaemonGitRoute({
+          lifetime,
+          selectable: undefined,
+          platform: 'win32',
+          workspaceType: () => 'single-repo',
+          resolveWorktreeTargetIds: (projectId, worktreeId) => ({
+            projectId,
+            worktreeId,
+          }),
+          repositoryPath: () => Promise.resolve(repos[STALE_WS]),
+          hostContext: () => Promise.resolve({ authorityId }),
+          connections: () => ({
+            get: (): Promise<{ client: DaemonGitQueryClient }> =>
+              Promise.resolve({
+                client: {
+                  signal: connection.signal,
+                  manifest: branchListManifest,
+                  query,
+                },
+              }),
+          }),
+        }),
+      );
+      try {
+        const result = await route.branchList(
+          checkoutScope(STALE_WS),
+          { caller: desktopCaller },
+          { sender: routeSender },
+          direct,
+        );
+        expect(direct).not.toHaveBeenCalled();
+        expect(query).toHaveBeenCalledTimes(1);
+        expect(remoteHeads).toEqual([{ kind: 'remote-head', silent: true }]);
+        expect(remoteHeadEnvs).toHaveLength(1);
+        expect(remoteHeadEnvs[0]).toMatchObject({
+          GCM_INTERACTIVE: 'never',
+          GIT_TERMINAL_PROMPT: '0',
+        });
+        // Local branches still come back when silent remote auth fails.
+        const localNames = result.branches
+          .filter((branch) => !branch.isRemote)
+          .map((branch) => branch.name);
+        expect(localNames).toEqual(expect.arrayContaining(['main', WORKTREE]));
+        expect(result.defaultBranch).toBe('develop');
+        expect(result.defaultBranchSource).toBe('local-origin-head');
+      } finally {
+        await gitHost.stop(new AbortController().signal);
+      }
+    });
+
+    (process.platform === 'win32' ? it.skip : it)(
+      'routes all eligible checkout and Home reference branch lists to the bundled daemon on win32 (zero cold/stale direct bypass)',
+      async () => {
+        const ROUTED = [
+          [
+            IPC_CHANNELS.worktreeListBranches,
+            {
+              projectId: FRESH_WS,
+              worktreeId: worktreeUuid(FRESH_WS, WORKTREE),
+            },
+          ],
+          [
+            IPC_CHANNELS.worktreeListBranches,
+            {
+              projectId: NO_ORIGIN_WS,
+              worktreeId: worktreeUuid(NO_ORIGIN_WS, WORKTREE),
+            },
+          ],
+          [
+            IPC_CHANNELS.worktreeListBranches,
+            {
+              projectId: MULTI_WS,
+              worktreeId: worktreeUuid(MULTI_WS, WORKTREE),
+            },
+          ],
+          [
+            IPC_CHANNELS.worktreeListBranches,
+            {
+              projectId: MULTI_WS,
+              worktreeId: worktreeUuid(MULTI_WS, WORKTREE),
+              repoId: WORKSPACE_ROOT_REPO_ID,
+            },
+          ],
+          [
+            IPC_CHANNELS.worktreeListBranches,
+            {
+              projectId: MULTI_WS,
+              worktreeId: worktreeUuid(MULTI_WS, WORKTREE),
+              repoId: 'member',
+            },
+          ],
+          [
+            IPC_CHANNELS.worktreeListBranches,
+            {
+              projectId: REPAIR_WS,
+              worktreeId: worktreeUuid(REPAIR_WS, WORKTREE),
+            },
+          ],
+          [IPC_CHANNELS.homeListBranchTargets, { workspaceId: FRESH_WS }],
+          [IPC_CHANNELS.homeListBranchTargets, { workspaceId: NO_ORIGIN_WS }],
+          [IPC_CHANNELS.homeListBranchTargets, { workspaceId: MULTI_WS }],
+          [IPC_CHANNELS.homeListBranchTargets, { workspaceId: REPAIR_WS }],
+        ] as const;
+
+        registerWorkspaceTypes(
+          new Map([
+            [FRESH_WS, 'single-repo'],
+            [NO_ORIGIN_WS, 'single-repo'],
+            [REPAIR_WS, 'single-repo'],
+            [MULTI_WS, 'multi-repo'],
+          ]),
+        );
+        chmodSync(dataDir, 0o700);
+        const ownerSecret = randomBytes(32);
+        let owner: FenceOwner | undefined;
+        const daemon = await startCanopyDaemon({
+          ownerSecret,
+          dataRoot: dataDir,
+          runtimeMode: 'dev',
+          buildVersion: 'test',
+          brandId: 'canopy',
+          secureDataRoot: join(dir, 'secure-can9912-a4'),
+          coworkManagedDirName: '.canopy',
+          environment: {
+            HOME: dir,
+            TMPDIR: tmpdir(),
+            PATH: process.env.PATH ?? '/usr/bin:/bin:/usr/sbin:/sbin',
+          },
+        });
+        let client: ElectronDaemonClient | undefined;
+        try {
+          owner = await openFenceOwner({
+            daemon,
+            dataRoot: dataDir,
+            secret: ownerSecret,
+          });
+          client = await connectCanopyClient({
+            endpoint: {
+              kind: 'socket',
+              path: daemon.descriptor.endpoint.path,
+              auth: {
+                secret: readFileSync(daemon.descriptor.tokenRef, 'utf8'),
+                dataRootHash: createHash('sha256')
+                  .update(dataDir)
+                  .digest('hex'),
+              },
+            },
+            clientName: 'can9912-win32-branch-list',
+            clientVersion: '0',
+            definitions: ELECTRON_DAEMON_DEFINITIONS,
+          });
+          await client.instruction('core.client.lease.acquire', {
+            clientInstanceId: 'can9912-win32-branch-list',
+            interfaceKind: 'desktop',
+            label: 'CAN-9912 win32 branch lists',
+            interactive: true,
+            foreground: true,
+            renewalIntervalMs: 15_000,
+            _meta: { idempotencyKey: 'can9912-win32-branch-list-lease' },
+          });
+          const { authorityId: daemonAuthority } =
+            await deriveLocalAuthorityIdentity(
+              { brandId: 'canopy', dataRoot: dataDir },
+              hostLocalAuthorityObservation(),
+            );
+          const connected = client;
+          const asked = jest.spyOn(connected, 'query');
+          const winRoute = track(
+            createDaemonGitRoute({
+              lifetime,
+              selectable: undefined,
+              platform: 'win32',
+              workspaceType: getWorkspaceType,
+              resolveWorktreeTargetIds,
+              workspaceManifestReadable,
+              repositoryPath: resolveRepository,
+              hostContext: () =>
+                Promise.resolve({ authorityId: daemonAuthority }),
+              connections: () => ({
+                get: (): Promise<{ client: ElectronDaemonClient }> =>
+                  Promise.resolve({ client: connected }),
+              }),
+            }),
+          );
+          const now = Date.now();
+          const stale = now - DEFAULT_BRANCH_FRESHNESS_TTL_MS - 60_000;
+          await seedFreshness(repos[FRESH_WS], 'develop', now);
+          for (const repo of [repos[MULTI_WS], repos.member, repos[REPAIR_WS]])
+            await seedFreshness(repo, 'release', stale);
+          git(origins[REPAIR_WS], ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+          git(repos[REPAIR_WS], ['remote', 'set-head', 'origin', 'develop']);
+
+          await runtime?.shutdown();
+          // unusedGit = true guarantees any direct fallback throws immediately.
+          registerHandlers(() => winRoute, true);
+          for (const [channel, request] of ROUTED) {
+            const response = await ipc(channel, request);
+            expect(response).toHaveProperty('result');
+          }
+          expect(asked).toHaveBeenCalledTimes(ROUTED.length);
+          // A leased reader without desktop peer proof can list but cannot
+          // repair a shared ref even while the owner's fence is open.
+          expect(
+            connected.manifest.has('operations', 'worker.git.branch.delete'),
+          ).toBe(false);
+          expect(originHead(repos[REPAIR_WS])).toBe(
+            'refs/remotes/origin/develop',
+          );
+        } finally {
+          await client?.close();
+          await owner?.close();
+          await daemon.stop('test');
+          await runtime?.shutdown();
+          runtime = undefined;
+          registerWorkspaceTypes(new Map());
+        }
+      },
+    );
+  });
+
+  describe('(b) typed outage refusal for admitted branch lists with zero direct fallback (daemon-git-reachability + electron-daemon-git-access)', () => {
+    const directAnswer: WorkerGitBranchListResult = {
+      branches: [],
+      defaultBranch: 'main',
+      defaultBranchSource: 'local-origin-head',
+    };
+
+    // Dev worktrees share a data root and package version. An older daemon
+    // accepts the same v1 input but silently omits both remote-default effects.
+    it.each([
+      'attach',
+      'send',
+      'older build',
+      'same-version dev daemon without the revision',
+      'missing manifest',
+      'older revision',
+      'unknown revision',
+      'daemon response',
+    ] as const)(
+      'CAN-9912 preserves the branch-list retry policy on %s',
+      async (stage) => {
+        const query = jest.fn((): Promise<WorkerGitBranchListResult> => {
+          if (stage === 'send') return Promise.reject(electronDaemonRefusal());
+          if (stage === 'daemon response')
+            return Promise.reject(
+              new CanopyClientError({
+                kind: 'unavailable',
+                message: 'declined',
+                retry: { kind: 'never' },
+              }),
+            );
+          return Promise.resolve(directAnswer);
+        });
+        const direct = jest.fn(() => Promise.resolve(directAnswer));
+        // A Home reference resolver can run rev-parse in main.
+        const repositoryPath = jest.fn(() => Promise.resolve(repos[FRESH_WS]));
+        const route = track(
+          createReachableDaemonGitRoute({
+            inputs: {
+              repositoryPath,
+              hostContext: () => Promise.resolve({ authorityId }),
+              connections: () => ({
+                get: (): Promise<{ client: DaemonGitQueryClient }> => {
+                  if (stage === 'attach')
+                    return Promise.reject(electronDaemonRefusal());
+                  const revisions = new Map<string, number>();
+                  if (stage === 'send' || stage === 'daemon response')
+                    revisions.set('worker.git.branch.list', 2);
+                  if (stage === 'older revision')
+                    revisions.set('worker.git.branch.list', 1);
+                  if (stage === 'unknown revision')
+                    revisions.set('worker.git.branch.list', 3);
+                  return Promise.resolve({
+                    client: {
+                      signal: new AbortController().signal,
+                      ...(stage !== 'missing manifest' && {
+                        manifest: { schemaRevisions: revisions },
+                      }),
+                      identity: {
+                        runtimeId: 'daemon',
+                        daemonEpoch: 'epoch',
+                        buildVersion:
+                          stage === 'older build' || stage === 'daemon response'
+                            ? '1.0.0'
+                            : '2.0.0',
+                      },
+                      query,
+                    },
+                  });
+                },
+              }),
+            },
+            reachability: { isLatched: () => false, noteFallback: jest.fn() },
+            createRoute: (inputs) =>
+              createDaemonGitRoute({
+                ...inputs,
+                lifetime,
+                platform: 'win32',
+                workspaceType: () => 'single-repo',
+                resolveWorktreeTargetIds: (projectId, worktreeId) => ({
+                  projectId,
+                  worktreeId,
+                }),
+              }),
+            record: jest.fn(),
+            appVersion: '2.0.0',
+          }),
+        );
+        const hint = jest.spyOn(defaultBranchHelpers, 'readDefaultBranchHint');
+        try {
+          const refused = stage !== 'send' && stage !== 'daemon response';
+          const requests = [checkoutScope(FRESH_WS)];
+          if (refused) requests.push(referenceScope(FRESH_WS));
+          for (const params of requests) {
+            await expect(
+              route.branchList(
+                params,
+                { caller: desktopCaller },
+                { sender: routeSender },
+                direct,
+              ),
+            ).rejects.toMatchObject({
+              payload: {
+                kind: 'unavailable',
+                retry: {
+                  kind: stage === 'daemon response' ? 'never' : 'same_request',
+                },
+              },
+            });
+          }
+          expect(query).toHaveBeenCalledTimes(refused ? 0 : 1);
+          expect(direct).not.toHaveBeenCalled();
+          if (refused) {
+            expect(repositoryPath).toHaveBeenCalledTimes(1);
+            expect(repositoryPath).toHaveBeenCalledWith(
+              checkoutScope(FRESH_WS),
+            );
+            expect(hint).not.toHaveBeenCalled();
+          }
+        } finally {
+          hint.mockRestore();
+        }
+      },
+    );
+
+    it.each<ReadRoutePlatform>(['win32', 'linux', 'darwin'])(
+      'refuses admitted branchList via createReachableDaemonGitRoute on %s without direct fallback on latch, host unavailable, attach unavailable and unanswered connection loss',
+      async (platform) => {
+        const makeWrapped = (overrides: {
+          readonly latched?: boolean;
+          readonly hostContext?: () => Promise<{ authorityId: string }>;
+          readonly get?: () => Promise<{
+            readonly client: DaemonGitQueryClient;
+          }>;
+          readonly query?: DaemonGitQueryClient['query'];
+          readonly connection?: AbortController;
+          readonly workspaceType?: 'single-repo' | 'cowork';
+        }): {
+          readonly route: DaemonGitRoute;
+          readonly hostContext: jest.Mock;
+          readonly get: jest.Mock;
+          readonly noteFallback: jest.Mock;
+          readonly record: jest.Mock;
+        } => {
+          const connection = overrides.connection ?? new AbortController();
+          const query: DaemonGitQueryClient['query'] =
+            overrides.query ?? jest.fn(() => Promise.resolve(directAnswer));
+          const hostContext = jest.fn(
+            overrides.hostContext ??
+              ((): Promise<{ authorityId: string }> =>
+                Promise.resolve({ authorityId })),
+          );
+          const get = jest.fn(
+            overrides.get ??
+              ((): Promise<{ readonly client: DaemonGitQueryClient }> =>
+                Promise.resolve({
+                  client: {
+                    signal: connection.signal,
+                    manifest: branchListManifest,
+                    query,
+                  },
+                })),
+          );
+          const noteFallback = jest.fn();
+          const record = jest.fn();
+          const route = track(
+            createReachableDaemonGitRoute({
+              inputs: {
+                repositoryPath: () => Promise.resolve(repos[FRESH_WS]),
+                hostContext,
+                connections: () => ({ get }),
+              },
+              reachability: {
+                isLatched: () => overrides.latched === true,
+                noteFallback,
+              },
+              createRoute: (inputs) =>
+                createDaemonGitRoute({
+                  lifetime,
+                  selectable: undefined,
+                  platform,
+                  workspaceType: () => overrides.workspaceType ?? 'single-repo',
+                  resolveWorktreeTargetIds: (projectId, worktreeId) => ({
+                    projectId,
+                    worktreeId,
+                  }),
+                  ...inputs,
+                }),
+              record,
+              appVersion: '1.0.0',
+            }),
+          );
+          return { route, hostContext, get, noteFallback, record };
+        };
+
+        // Seed a fresh hint so win32 reaches the daemon path even before (a) lands.
+        await seedFreshness(repos[FRESH_WS], 'develop', Date.now());
+        const params = checkoutScope(FRESH_WS);
+
+        // 1. Health latch / W5 handoff latch
+        {
+          const direct = jest.fn(() => Promise.resolve(directAnswer));
+          const wrapped = makeWrapped({ latched: true });
+          await expect(
+            wrapped.route.branchList(
+              params,
+              { caller: desktopCaller },
+              { sender: routeSender },
+              direct,
+            ),
+          ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+          expect(direct).not.toHaveBeenCalled();
+          expect(wrapped.hostContext).not.toHaveBeenCalled();
+          expect(wrapped.get).not.toHaveBeenCalled();
+        }
+
+        // 2. Host unavailable
+        {
+          const direct = jest.fn(() => Promise.resolve(directAnswer));
+          const wrapped = makeWrapped({
+            hostContext: () => Promise.reject(new Error('host unavailable')),
+          });
+          await expect(
+            wrapped.route.branchList(
+              params,
+              { caller: desktopCaller },
+              { sender: routeSender },
+              direct,
+            ),
+          ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+          expect(direct).not.toHaveBeenCalled();
+        }
+
+        // 3. Attach unavailable (start_failed and connect_timeout)
+        for (const reason of ['start_failed', 'connect_timeout'] as const) {
+          const direct = jest.fn(() => Promise.resolve(directAnswer));
+          const wrapped = makeWrapped({
+            get: (): Promise<never> => {
+              const attachError = new CanopyClientError({
+                kind: 'unavailable',
+                message: `attach ${reason}`,
+                retry: { kind: 'never' },
+              });
+              markUnreachable(attachError, reason);
+              return Promise.reject(attachError);
+            },
+          });
+          await expect(
+            wrapped.route.branchList(
+              params,
+              { caller: desktopCaller },
+              { sender: routeSender },
+              direct,
+            ),
+          ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+          expect(direct).not.toHaveBeenCalled();
+        }
+
+        // 4. Unanswered connection loss
+        {
+          const connection = new AbortController();
+          const direct = jest.fn(() => Promise.resolve(directAnswer));
+          const wrapped = makeWrapped({
+            connection,
+            query: () => {
+              connection.abort();
+              return Promise.reject(new Error('transport dropped'));
+            },
+          });
+          await expect(
+            wrapped.route.branchList(
+              params,
+              { caller: desktopCaller },
+              { sender: routeSender },
+              direct,
+            ),
+          ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+          expect(direct).not.toHaveBeenCalled();
+        }
+
+        // Non-admitted caller (remote-bridge / cowork) still takes direct cleanly.
+        {
+          const direct = jest.fn(() => Promise.resolve(directAnswer));
+          const wrapped = makeWrapped({ latched: true });
+          await expect(
+            wrapped.route.branchList(
+              params,
+              {
+                caller: {
+                  ...desktopCaller,
+                  clientInstanceId: 'remote-bridge:99',
+                },
+              },
+              { sender: routeSender },
+              direct,
+            ),
+          ).resolves.toEqual(directAnswer);
+          expect(direct).toHaveBeenCalledTimes(1);
+        }
+      },
+    );
+
+    it('refuses admitted branchList via createDesktopDaemonGitRoute on latch, host unavailable, attach unavailable and unanswered connection loss', async () => {
+      registerWorkspaceTypes(new Map([[FRESH_WS, 'single-repo']]));
+      await seedFreshness(repos[FRESH_WS], 'develop', Date.now());
+      const params = checkoutScope(FRESH_WS);
+      const record = jest.fn();
+      const noteFallback = jest.fn();
+
+      try {
+        // 1. Health latch
+        {
+          const direct = jest.fn(() => Promise.resolve(directAnswer));
+          const route = track(
+            createDesktopDaemonGitRoute({
+              hostContext: () => Promise.resolve({ authorityId }),
+              connections: () => ({
+                get: (): Promise<never> =>
+                  Promise.reject(new Error('should not dial')),
+              }),
+              reachability: { isLatched: () => true, noteFallback },
+              lifetime,
+              record,
+            }),
+          );
+          await expect(
+            route.branchList(
+              params,
+              { caller: desktopCaller },
+              { sender: routeSender },
+              direct,
+            ),
+          ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+          expect(direct).not.toHaveBeenCalled();
+        }
+
+        // 2. Host unavailable
+        {
+          const direct = jest.fn(() => Promise.resolve(directAnswer));
+          const route = track(
+            createDesktopDaemonGitRoute({
+              hostContext: () => Promise.reject(new Error('no daemon host')),
+              connections: () => ({
+                get: (): Promise<never> =>
+                  Promise.reject(new Error('should not dial')),
+              }),
+              reachability: { isLatched: () => false, noteFallback },
+              lifetime,
+              record,
+            }),
+          );
+          await expect(
+            route.branchList(
+              params,
+              { caller: desktopCaller },
+              { sender: routeSender },
+              direct,
+            ),
+          ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+          expect(direct).not.toHaveBeenCalled();
+        }
+
+        // 3. Attach unavailable
+        {
+          const direct = jest.fn(() => Promise.resolve(directAnswer));
+          const route = track(
+            createDesktopDaemonGitRoute({
+              hostContext: () => Promise.resolve({ authorityId }),
+              connections: () => ({
+                get: (): Promise<never> => {
+                  const attachError = new CanopyClientError({
+                    kind: 'unavailable',
+                    message: 'attach unavailable',
+                    retry: { kind: 'never' },
+                  });
+                  markUnreachable(attachError, 'start_failed');
+                  return Promise.reject(attachError);
+                },
+              }),
+              reachability: { isLatched: () => false, noteFallback },
+              lifetime,
+              record,
+            }),
+          );
+          await expect(
+            route.branchList(
+              params,
+              { caller: desktopCaller },
+              { sender: routeSender },
+              direct,
+            ),
+          ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+          expect(direct).not.toHaveBeenCalled();
+        }
+
+        // 4. Unanswered connection loss
+        {
+          const connection = new AbortController();
+          const direct = jest.fn(() => Promise.resolve(directAnswer));
+          const route = track(
+            createDesktopDaemonGitRoute({
+              hostContext: () => Promise.resolve({ authorityId }),
+              connections: () => ({
+                get: (): Promise<{ client: DaemonGitQueryClient }> =>
+                  Promise.resolve({
+                    client: {
+                      signal: connection.signal,
+                      manifest: branchListManifest,
+                      query: () => {
+                        connection.abort();
+                        return Promise.reject(new Error('socket closed'));
+                      },
+                    },
+                  }),
+              }),
+              reachability: { isLatched: () => false, noteFallback },
+              lifetime,
+              record,
+            }),
+          );
+          await expect(
+            route.branchList(
+              params,
+              { caller: desktopCaller },
+              { sender: routeSender },
+              direct,
+            ),
+          ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+          expect(direct).not.toHaveBeenCalled();
+        }
+      } finally {
+        registerWorkspaceTypes(new Map());
+      }
+    });
+
+    it('refuses admitted branchList via getDesktopDaemonGitRoute during W5 handoff and health latch with zero direct fallback', async () => {
+      registerWorkspaceTypes(new Map([[FRESH_WS, 'single-repo']]));
+      await seedFreshness(repos[FRESH_WS], 'develop', Date.now());
+      const params = checkoutScope(FRESH_WS);
+      const health = getElectronDaemonHealth();
+      const healthSpy = jest.spyOn(health, 'isLatched').mockReturnValue(false);
+      const w5Spy = jest
+        .spyOn(electronDaemonAccess, 'isElectronW5HandoffPending')
+        .mockReturnValue(true);
+      try {
+        const direct = jest.fn(() => Promise.resolve(directAnswer));
+        const singleton = getDesktopDaemonGitRoute();
+
+        // W5 handoff pending -> typed unavailable, zero direct fallback.
+        await expect(
+          singleton.branchList(
+            params,
+            { caller: desktopCaller },
+            { sender: routeSender },
+            direct,
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+        expect(direct).not.toHaveBeenCalled();
+
+        // Health latched -> typed unavailable, zero direct fallback.
+        w5Spy.mockReturnValue(false);
+        healthSpy.mockReturnValue(true);
+        await expect(
+          singleton.branchList(
+            params,
+            { caller: desktopCaller },
+            { sender: routeSender },
+            direct,
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+        expect(direct).not.toHaveBeenCalled();
+      } finally {
+        w5Spy.mockRestore();
+        healthSpy.mockRestore();
+        registerWorkspaceTypes(new Map());
+      }
+    });
+  });
+
+  describe('(c) freshness and origin/HEAD repair has a single writer in the daemon', () => {
+    (process.platform === 'win32' ? it.skip.each : it.each)([
+      'linux',
+      'win32',
+    ] as const)(
+      'repairs divergent origin/HEAD and records freshness exclusively in the daemon on %s with zero main-process writes',
+      async (platform) => {
+        registerWorkspaceTypes(
+          new Map([
+            [REPAIR_WS, 'single-repo'],
+            [OFFLINE_WS, 'single-repo'],
+          ]),
+        );
+        chmodSync(dataDir, 0o700);
+        const ownerSecret = randomBytes(32);
+        let owner: FenceOwner | undefined;
+        const daemon = await startCanopyDaemon({
+          ownerSecret,
+          dataRoot: dataDir,
+          runtimeMode: 'dev',
+          buildVersion: 'test',
+          brandId: 'canopy',
+          secureDataRoot: join(dir, `secure-can9912-d1-${platform}`),
+          coworkManagedDirName: '.canopy',
+          environment: {
+            HOME: dir,
+            TMPDIR: tmpdir(),
+            PATH: process.env.PATH ?? '/usr/bin:/bin:/usr/sbin:/sbin',
+          },
+        });
+        let client: ElectronDaemonClient | undefined;
+        const mainRecordSpy = jest.spyOn(
+          freshnessStore,
+          'recordGitDefaultBranch',
+        );
+        const mainRepairSpy = jest.spyOn(
+          gitHelpers,
+          'setLocalRemoteHeadBranch',
+        );
+        const mainEffectsSpy = jest.spyOn(
+          defaultBranchHelpers,
+          'applyDefaultBranchEffects',
+        );
+        try {
+          owner = await openFenceOwner({
+            daemon,
+            dataRoot: dataDir,
+            secret: ownerSecret,
+          });
+          client = await connectCanopyClient({
+            desktopPeerProof: (id) =>
+              createCanopyDesktopPeerProof(
+                ownerSecret,
+                id,
+                createHash('sha256').update(dataDir).digest('hex'),
+              ),
+            endpoint: {
+              kind: 'socket',
+              path: daemon.descriptor.endpoint.path,
+              auth: {
+                secret: readFileSync(daemon.descriptor.tokenRef, 'utf8'),
+                dataRootHash: createHash('sha256')
+                  .update(dataDir)
+                  .digest('hex'),
+              },
+            },
+            clientName: `can9912-single-writer-${platform}`,
+            clientVersion: '0',
+            definitions: ELECTRON_DAEMON_DEFINITIONS,
+          });
+          await client.instruction('core.client.lease.acquire', {
+            clientInstanceId: `can9912-single-writer-${platform}`,
+            interfaceKind: 'desktop',
+            label: `CAN-9912 single writer (${platform})`,
+            interactive: true,
+            foreground: true,
+            renewalIntervalMs: 15_000,
+            _meta: {
+              idempotencyKey: `can9912-single-writer-lease-${platform}`,
+            },
+          });
+          const { authorityId: daemonAuthority } =
+            await deriveLocalAuthorityIdentity(
+              { brandId: 'canopy', dataRoot: dataDir },
+              hostLocalAuthorityObservation(),
+            );
+          const connected = client;
+          const routed = track(
+            createDaemonGitRoute({
+              lifetime,
+              selectable: undefined,
+              platform,
+              workspaceType: getWorkspaceType,
+              resolveWorktreeTargetIds,
+              workspaceManifestReadable,
+              repositoryPath: resolveRepository,
+              hostContext: () =>
+                Promise.resolve({ authorityId: daemonAuthority }),
+              connections: () => ({
+                get: (): Promise<{ client: ElectronDaemonClient }> =>
+                  Promise.resolve({ client: connected }),
+              }),
+            }),
+          );
+
+          // Seed stale freshness and diverged local origin/HEAD before spying.
+          const stale = Date.now() - DEFAULT_BRANCH_FRESHNESS_TTL_MS - 60_000;
+          await seedFreshness(repos[REPAIR_WS], 'release', stale);
+          git(origins[REPAIR_WS], ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+          git(repos[REPAIR_WS], ['remote', 'set-head', 'origin', 'develop']);
+          mainRecordSpy.mockClear();
+          mainRepairSpy.mockClear();
+          mainEffectsSpy.mockClear();
+
+          await runtime?.shutdown();
+          registerHandlers(() => routed, true);
+
+          // A reference read names no checkout. A hold on any recorded
+          // worktree still protects the shared remote-tracking ref.
+          await owner.republish([
+            {
+              workspaceId: REPAIR_WS,
+              worktreeId: worktreeUuid(REPAIR_WS, WORKTREE),
+              hold: 'archive',
+            },
+          ]);
+          await expect(
+            connected.query('worker.git.branch.list', {
+              scope: { workspaceId: REPAIR_WS },
+              repository: { kind: 'reference' },
+              recordRemoteDefault: true,
+            }),
+          ).resolves.toMatchObject({
+            defaultBranchSource: 'remote',
+            defaultBranch: 'main',
+          });
+          expect(originHead(repos[REPAIR_WS])).toBe(
+            'refs/remotes/origin/develop',
+          );
+          await owner.republish();
+          // A local cancellation must reach the daemon on the live socket.
+          // Block immediately before recording, then after the file commits.
+          // A second reply on that socket proves the cancel frame was consumed.
+          for (const phase of ['before', 'after'] as const) {
+            await seedFreshness(repos[REPAIR_WS], 'release', stale);
+            const before = freshnessBytes();
+            const entered = Promise.withResolvers<AbortSignal | undefined>();
+            const release = Promise.withResolvers<void>();
+            const controller = new AbortController();
+            const record = daemonFreshness.recordGitDefaultBranchAt;
+            const blocked = jest
+              .spyOn(daemonFreshness, 'recordGitDefaultBranchAt')
+              .mockImplementationOnce(async (file, args) => {
+                if (phase === 'after') await record(file, args);
+                entered.resolve(args.signal);
+                // The caller now settles only after the daemon answers, so
+                // the daemon's own cancellation also ends the pause.
+                const { signal } = args;
+                await Promise.race([
+                  release.promise,
+                  new Promise<void>((resolve) => {
+                    if (!signal || signal.aborted) resolve();
+                    else
+                      signal.addEventListener('abort', () => resolve(), {
+                        once: true,
+                      });
+                  }),
+                ]);
+                if (phase === 'before') await record(file, args);
+              });
+            try {
+              const pending = connected.query(
+                'worker.git.branch.list',
+                {
+                  ...referenceScope(REPAIR_WS),
+                  recordRemoteDefault: true,
+                },
+                { signal: controller.signal },
+              );
+              const daemonSignal = await Promise.race([
+                entered.promise,
+                pending.then(() => {
+                  throw new Error('Expected a pending daemon write');
+                }),
+              ]);
+              controller.abort();
+              await expect(pending).rejects.toMatchObject({
+                payload: { kind: 'cancelled' },
+              });
+              await connected.query('worker.git.branch.list', {
+                ...referenceScope(REPAIR_WS),
+                allowRemoteLookup: false,
+              });
+              release.resolve();
+              // A new hold waits for the admitted repair to release the fence.
+              await owner.republish([
+                {
+                  workspaceId: REPAIR_WS,
+                  worktreeId: worktreeUuid(REPAIR_WS, WORKTREE),
+                  hold: 'archive',
+                },
+              ]);
+              await owner.republish();
+              expect(daemonSignal?.aborted).toBe(true);
+              if (phase === 'before') expect(freshnessBytes()).toBe(before);
+              else expect(freshnessBytes()).not.toBe(before);
+              expect(originHead(repos[REPAIR_WS])).toBe(
+                'refs/remotes/origin/develop',
+              );
+            } finally {
+              release.resolve();
+              blocked.mockRestore();
+            }
+          }
+          // CAN-9912 Run 4: a write already started when the cancel lands
+          // and that does not stop for it holds the caller's cancellation
+          // through both dispatchers until it has drained.
+          {
+            await seedFreshness(repos[REPAIR_WS], 'release', stale);
+            const before = freshnessBytes();
+            const entered = Promise.withResolvers<void>();
+            const drain = Promise.withResolvers<void>();
+            const controller = new AbortController();
+            let drained = false;
+            const record = daemonFreshness.recordGitDefaultBranchAt;
+            const held = jest
+              .spyOn(daemonFreshness, 'recordGitDefaultBranchAt')
+              .mockImplementationOnce(async (file, args) => {
+                entered.resolve();
+                await drain.promise;
+                // Past its last abort check, the write commits regardless.
+                try {
+                  await record(file, { ...args, signal: undefined });
+                } finally {
+                  drained = true;
+                }
+              });
+            try {
+              let settled = false;
+              const pending = connected.query(
+                'worker.git.branch.list',
+                {
+                  ...referenceScope(REPAIR_WS),
+                  recordRemoteDefault: true,
+                },
+                { signal: controller.signal },
+              );
+              void pending.then(
+                () => (settled = true),
+                () => (settled = true),
+              );
+              await Promise.race([
+                entered.promise,
+                pending.then(() => {
+                  throw new Error('Expected a pending daemon write');
+                }),
+              ]);
+              controller.abort();
+              // A sibling reply proves the cancel frame was consumed.
+              await connected.query('worker.git.branch.list', {
+                ...referenceScope(REPAIR_WS),
+                allowRemoteLookup: false,
+              });
+              await new Promise((resolve) => setTimeout(resolve, 100));
+              expect(settled).toBe(false);
+              expect(drained).toBe(false);
+              drain.resolve();
+              await expect(pending).rejects.toMatchObject({
+                payload: { kind: 'cancelled' },
+              });
+              expect(drained).toBe(true);
+              expect(freshnessBytes()).not.toBe(before);
+              // The repair after it still sees the cancel and never starts.
+              expect(originHead(repos[REPAIR_WS])).toBe(
+                'refs/remotes/origin/develop',
+              );
+            } finally {
+              drain.resolve();
+              held.mockRestore();
+            }
+          }
+          await seedFreshness(repos[REPAIR_WS], 'release', stale);
+          mainRecordSpy.mockClear();
+
+          // Cold/stale branch list through daemon: daemon repairs origin/HEAD
+          // and records freshness; main process performs zero writes.
+          const first = await ipc(IPC_CHANNELS.worktreeListBranches, {
+            projectId: REPAIR_WS,
+            worktreeId: worktreeUuid(REPAIR_WS, WORKTREE),
+          });
+          expect(first).toMatchObject({
+            result: { defaultBranch: 'main' },
+          });
+          expect(mainRecordSpy).not.toHaveBeenCalled();
+          expect(mainRepairSpy).not.toHaveBeenCalled();
+          expect(mainEffectsSpy).not.toHaveBeenCalled();
+          expect(originHead(repos[REPAIR_WS])).toBe('refs/remotes/origin/main');
+
+          // Change origin HEAD to develop while the daemon's recorded freshness
+          // is still within TTL: a second read uses the daemon's fresh hint
+          // without overwriting origin/HEAD or invoking any main writer.
+          git(origins[REPAIR_WS], [
+            'symbolic-ref',
+            'HEAD',
+            'refs/heads/develop',
+          ]);
+          const second = await ipc(IPC_CHANNELS.homeListBranchTargets, {
+            workspaceId: REPAIR_WS,
+          });
+          expect(second).toMatchObject({
+            result: { supported: true, defaultBranch: 'main' },
+          });
+          expect(originHead(repos[REPAIR_WS])).toBe('refs/remotes/origin/main');
+          expect(mainRecordSpy).not.toHaveBeenCalled();
+          expect(mainRepairSpy).not.toHaveBeenCalled();
+          expect(mainEffectsSpy).not.toHaveBeenCalled();
+        } finally {
+          git(origins[REPAIR_WS], ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+          mainRecordSpy.mockRestore();
+          mainRepairSpy.mockRestore();
+          mainEffectsSpy.mockRestore();
+          await client?.close();
+          await owner?.close();
+          await daemon.stop('test');
+          await runtime?.shutdown();
+          runtime = undefined;
+          registerWorkspaceTypes(new Map());
+        }
+      },
+    );
+
+    // CAN-9912 Run 3: a caller sees its cancellation settle only once the
+    // daemon has it. A cancel that lands while the repair is selecting Git
+    // (its last wait before spawning) launches nothing, and nothing started
+    // for the request is still running when the caller's promise settles.
+    (process.platform === 'win32' ? it.skip : it)(
+      'settles a cancelled branch list only after the daemon has the cancel, so no repair starts after it and none outlives it',
+      async () => {
+        registerWorkspaceTypes(new Map([[REPAIR_WS, 'single-repo']]));
+        chmodSync(dataDir, 0o700);
+        const ownerSecret = randomBytes(32);
+        let owner: FenceOwner | undefined;
+        // The daemon-side request signal, captured where the freshness write
+        // starts; selection for the repair waits until it aborts.
+        let requestSignal: AbortSignal | undefined;
+        let pauseSelection = false;
+        const selecting = Promise.withResolvers<void>();
+        const selections: string[] = [];
+        const daemon = await startCanopyDaemon({
+          ownerSecret,
+          dataRoot: dataDir,
+          runtimeMode: 'dev',
+          buildVersion: 'test',
+          brandId: 'canopy',
+          secureDataRoot: join(dir, 'secure-can9912-d3'),
+          coworkManagedDirName: '.canopy',
+          environment: {
+            HOME: dir,
+            TMPDIR: tmpdir(),
+            PATH: process.env.PATH ?? '/usr/bin:/bin:/usr/sbin:/sbin',
+          },
+          createGitHost: (hostOptions) => {
+            const host = createGitReadHost(hostOptions);
+            return {
+              ...host,
+              selectWriteExecutable: async (
+                readSaved,
+                signal,
+              ): Promise<string> => {
+                const executable = await host.selectWriteExecutable(
+                  readSaved,
+                  signal,
+                );
+                if (pauseSelection) {
+                  pauseSelection = false;
+                  selecting.resolve();
+                  const cancelled = requestSignal;
+                  if (cancelled && !cancelled.aborted)
+                    await new Promise<void>((resolve) =>
+                      cancelled.addEventListener('abort', () => resolve(), {
+                        once: true,
+                      }),
+                    );
+                }
+                selections.push(executable);
+                return executable;
+              },
+            };
+          },
+        });
+        let client: ElectronDaemonClient | undefined;
+        const record = daemonFreshness.recordGitDefaultBranchAt;
+        const recording = jest
+          .spyOn(daemonFreshness, 'recordGitDefaultBranchAt')
+          .mockImplementation(async (file, args) => {
+            requestSignal = args.signal;
+            await record(file, args);
+          });
+        try {
+          owner = await openFenceOwner({
+            daemon,
+            dataRoot: dataDir,
+            secret: ownerSecret,
+          });
+          await owner.republish();
+          client = await connectCanopyClient({
+            desktopPeerProof: (id) =>
+              createCanopyDesktopPeerProof(
+                ownerSecret,
+                id,
+                createHash('sha256').update(dataDir).digest('hex'),
+              ),
+            endpoint: {
+              kind: 'socket',
+              path: daemon.descriptor.endpoint.path,
+              auth: {
+                secret: readFileSync(daemon.descriptor.tokenRef, 'utf8'),
+                dataRootHash: createHash('sha256')
+                  .update(dataDir)
+                  .digest('hex'),
+              },
+            },
+            clientName: 'can9912-cancel-receipt',
+            clientVersion: '0',
+            definitions: ELECTRON_DAEMON_DEFINITIONS,
+          });
+          await client.instruction('core.client.lease.acquire', {
+            clientInstanceId: 'can9912-cancel-receipt',
+            interfaceKind: 'desktop',
+            label: 'CAN-9912 cancel receipt',
+            interactive: true,
+            foreground: true,
+            renewalIntervalMs: 15_000,
+            _meta: { idempotencyKey: 'can9912-cancel-receipt-lease' },
+          });
+          const stale = Date.now() - DEFAULT_BRANCH_FRESHNESS_TTL_MS - 60_000;
+          await seedFreshness(repos[REPAIR_WS], 'release', stale);
+          git(origins[REPAIR_WS], ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+          git(repos[REPAIR_WS], ['remote', 'set-head', 'origin', 'develop']);
+          selections.length = 0;
+          pauseSelection = true;
+          const controller = new AbortController();
+          const pending = client.query(
+            'worker.git.branch.list',
+            { ...referenceScope(REPAIR_WS), recordRemoteDefault: true },
+            { signal: controller.signal },
+          );
+          await Promise.race([
+            selecting.promise,
+            pending.then(() => {
+              throw new Error('Expected the repair to wait on Git selection');
+            }),
+          ]);
+          controller.abort();
+          await expect(pending).rejects.toMatchObject({
+            payload: { kind: 'cancelled' },
+          });
+          // Receipt: the daemon's request was already cancelled.
+          expect(requestSignal?.aborted).toBe(true);
+          // Settled: selection finished, and no repair ran or is running.
+          expect(selections).toHaveLength(1);
+          expect(originHead(repos[REPAIR_WS])).toBe(
+            'refs/remotes/origin/develop',
+          );
+          // The connection stays usable, and nothing launches later.
+          await client.query('worker.git.branch.list', {
+            ...referenceScope(REPAIR_WS),
+            allowRemoteLookup: false,
+          });
+          expect(selections).toHaveLength(1);
+          expect(originHead(repos[REPAIR_WS])).toBe(
+            'refs/remotes/origin/develop',
+          );
+        } finally {
+          pauseSelection = false;
+          recording.mockRestore();
+          git(repos[REPAIR_WS], ['remote', 'set-head', 'origin', 'main']);
+          await client?.close();
+          await owner?.close();
+          await daemon.stop('test');
+          registerWorkspaceTypes(new Map());
+        }
+      },
+    );
+
+    (process.platform === 'win32' ? it.skip : it)(
+      'serializes concurrent cold daemon repairs with zero main writes and writes nothing on unreachable origin',
+      async () => {
+        registerWorkspaceTypes(
+          new Map([
+            [REPAIR_WS, 'single-repo'],
+            [OFFLINE_WS, 'single-repo'],
+          ]),
+        );
+        chmodSync(dataDir, 0o700);
+        const ownerSecret = randomBytes(32);
+        let owner: FenceOwner | undefined;
+        const daemon = await startCanopyDaemon({
+          ownerSecret,
+          dataRoot: dataDir,
+          runtimeMode: 'dev',
+          buildVersion: 'test',
+          brandId: 'canopy',
+          secureDataRoot: join(dir, 'secure-can9912-d2'),
+          coworkManagedDirName: '.canopy',
+          environment: {
+            HOME: dir,
+            TMPDIR: tmpdir(),
+            PATH: process.env.PATH ?? '/usr/bin:/bin:/usr/sbin:/sbin',
+          },
+        });
+        let client: ElectronDaemonClient | undefined;
+        const mainRecordSpy = jest.spyOn(
+          freshnessStore,
+          'recordGitDefaultBranch',
+        );
+        const mainRepairSpy = jest.spyOn(
+          gitHelpers,
+          'setLocalRemoteHeadBranch',
+        );
+        const mainEffectsSpy = jest.spyOn(
+          defaultBranchHelpers,
+          'applyDefaultBranchEffects',
+        );
+        try {
+          owner = await openFenceOwner({
+            daemon,
+            dataRoot: dataDir,
+            secret: ownerSecret,
+          });
+          client = await connectCanopyClient({
+            desktopPeerProof: (id) =>
+              createCanopyDesktopPeerProof(
+                ownerSecret,
+                id,
+                createHash('sha256').update(dataDir).digest('hex'),
+              ),
+            endpoint: {
+              kind: 'socket',
+              path: daemon.descriptor.endpoint.path,
+              auth: {
+                secret: readFileSync(daemon.descriptor.tokenRef, 'utf8'),
+                dataRootHash: createHash('sha256')
+                  .update(dataDir)
+                  .digest('hex'),
+              },
+            },
+            clientName: 'can9912-single-writer-concurrent',
+            clientVersion: '0',
+            definitions: ELECTRON_DAEMON_DEFINITIONS,
+          });
+          await client.instruction('core.client.lease.acquire', {
+            clientInstanceId: 'can9912-single-writer-concurrent',
+            interfaceKind: 'desktop',
+            label: 'CAN-9912 concurrent single writer',
+            interactive: true,
+            foreground: true,
+            renewalIntervalMs: 15_000,
+            _meta: { idempotencyKey: 'can9912-single-writer-concurrent-lease' },
+          });
+          const { authorityId: daemonAuthority } =
+            await deriveLocalAuthorityIdentity(
+              { brandId: 'canopy', dataRoot: dataDir },
+              hostLocalAuthorityObservation(),
+            );
+          const connected = client;
+          const winRoute = track(
+            createDaemonGitRoute({
+              lifetime,
+              selectable: undefined,
+              platform: 'win32',
+              workspaceType: getWorkspaceType,
+              resolveWorktreeTargetIds,
+              workspaceManifestReadable,
+              repositoryPath: resolveRepository,
+              hostContext: () =>
+                Promise.resolve({ authorityId: daemonAuthority }),
+              connections: () => ({
+                get: (): Promise<{ client: ElectronDaemonClient }> =>
+                  Promise.resolve({ client: connected }),
+              }),
+            }),
+          );
+
+          const stale = Date.now() - DEFAULT_BRANCH_FRESHNESS_TTL_MS - 60_000;
+          await seedFreshness(repos[REPAIR_WS], 'release', stale);
+          git(origins[REPAIR_WS], ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+          git(repos[REPAIR_WS], ['remote', 'set-head', 'origin', 'develop']);
+          const offlineHeadBefore = originHead(repos[OFFLINE_WS]);
+          mainRecordSpy.mockClear();
+          mainRepairSpy.mockClear();
+          mainEffectsSpy.mockClear();
+
+          await runtime?.shutdown();
+          registerHandlers(() => winRoute, true);
+
+          const [a, b] = await Promise.all([
+            ipc(IPC_CHANNELS.worktreeListBranches, {
+              projectId: REPAIR_WS,
+              worktreeId: worktreeUuid(REPAIR_WS, WORKTREE),
+            }),
+            ipc(IPC_CHANNELS.homeListBranchTargets, {
+              workspaceId: REPAIR_WS,
+            }),
+          ]);
+          expect(a).toMatchObject({ result: { defaultBranch: 'main' } });
+          expect(b).toMatchObject({
+            result: { supported: true, defaultBranch: 'main' },
+          });
+          expect(originHead(repos[REPAIR_WS])).toBe('refs/remotes/origin/main');
+          expect(mainRecordSpy).not.toHaveBeenCalled();
+          expect(mainRepairSpy).not.toHaveBeenCalled();
+          expect(mainEffectsSpy).not.toHaveBeenCalled();
+
+          // Unreachable origin: local branches still return, no origin/HEAD mutation.
+          const offline = await ipc(IPC_CHANNELS.worktreeListBranches, {
+            projectId: OFFLINE_WS,
+            worktreeId: worktreeUuid(OFFLINE_WS, WORKTREE),
+          });
+          expect(offline).toHaveProperty('result');
+          expect(originHead(repos[OFFLINE_WS])).toBe(offlineHeadBefore);
+          expect(mainRecordSpy).not.toHaveBeenCalled();
+          expect(mainRepairSpy).not.toHaveBeenCalled();
+          expect(mainEffectsSpy).not.toHaveBeenCalled();
+        } finally {
+          mainRecordSpy.mockRestore();
+          mainRepairSpy.mockRestore();
+          mainEffectsSpy.mockRestore();
+          await client?.close();
+          await owner?.close();
+          await daemon.stop('test');
+          await runtime?.shutdown();
+          runtime = undefined;
+          registerWorkspaceTypes(new Map());
+        }
+      },
+    );
+  });
+});
+
+// CAN-9913: exercise admission and transport together, before the route
+// normalizes failures into its legacy Git error vocabulary.
+describe('CAN-9913 selected Git reads', () => {
+  const scope = { workspaceId: 'ws', worktreeId: 'wt' };
+  const repoId = WORKSPACE_ROOT_REPO_ID;
+  const facts = { ...scope, repoId };
+  const context = { caller: desktopCaller };
+  const request = { sender: new FakeSender(1) };
+  const outage = {
+    payload: {
+      kind: 'unavailable',
+      code: 'worker.git.daemonUnavailable',
+      retry: { kind: 'same_request' },
+    },
+  };
+  const lifetime = createElectronDaemonCallerLifetime();
+  const routes: DaemonGitRoute[] = [];
+  beforeAll(async () => {
+    await runtime?.shutdown();
+    registerHandlers();
+  });
+  afterEach(() => {
+    routes.splice(0).forEach((route) => route.dispose());
+    jest.restoreAllMocks();
+  });
+  afterAll(() => lifetime.disposeAll());
+
+  function fixture(
+    platform: ReadRoutePlatform,
+    fault: string,
+  ): {
+    readonly route: DaemonGitRoute;
+    readonly hostContext: jest.Mock;
+    readonly query: jest.Mock;
+    readonly noteFallback: jest.Mock;
+    readonly latched: jest.Mock;
+    readonly owner: AbortController;
+  } {
+    const session = new AbortController();
+    const owner = new AbortController();
+    const latched = jest.fn(() => fault === 'latch');
+    const hostContext = jest.fn(() =>
+      fault === 'host'
+        ? Promise.reject(new Error('host setup'))
+        : Promise.resolve({ authorityId: 'daemon' }),
+    );
+    const lease = async (): Promise<never> => {
+      const { DAEMON_LEASE_REQUIRED_MESSAGE } =
+        await import('@canopy/core-runtime');
+      throw new CanopyOperationError({
+        kind: 'not_found',
+        message: DAEMON_LEASE_REQUIRED_MESSAGE,
+        retry: { kind: 'never' },
+      });
+    };
+    const query = jest.fn(async (): Promise<unknown> => {
+      if (fault === 'query lease') return lease();
+      if (fault === 'deadline_exceeded') return new Promise(() => {});
+      if (fault === 'cancelled') owner.abort();
+      if (fault === 'lost' || fault === 'cancelled') session.abort();
+      throw new CanopyOperationError({
+        kind: 'not_found',
+        message: 'Missing repository.',
+        retry: { kind: 'never' },
+      });
+    });
+    const get = jest.fn(async () => {
+      if (fault === 'dial') {
+        const { markUnreachable } =
+          await import('../canopy-runtime/electron-daemon-connection');
+        throw markUnreachable(new Error('dial'), 'connect_timeout');
+      }
+      if (fault === 'lease') return lease();
+      if (fault === 'closed') session.abort();
+      // CAN-9912: branch lists check the attached session's exact revision.
+      return {
+        client: { signal: session.signal, manifest: branchListManifest, query },
+      };
+    });
+    const noteFallback = jest.fn();
+    const route = createReachableDaemonGitRoute({
+      inputs: {
+        hostContext,
+        connections: () => ({ get }),
+        repositoryPath: () => Promise.resolve(dir),
+      },
+      reachability: { isLatched: latched, noteFallback },
+      createRoute: (inputs) =>
+        createDaemonGitRoute({
+          ...inputs,
+          platform,
+          lifetime,
+          workspaceType: () => 'single-repo',
+          resolveWorktreeTargetIds: (projectId, worktreeId) => ({
+            projectId,
+            worktreeId,
+          }),
+          workspaceManifestReadable: () => Promise.resolve(true),
+          diffRepositoryPath: ({ scope: target, repoId }) =>
+            Promise.resolve(
+              target.workspaceId === 'ws' ||
+                !target.workspaceId ||
+                !target.worktreeId
+                ? dir
+                : resolveWorktreeRepoPath({
+                    projectId: target.workspaceId,
+                    worktreeId: target.worktreeId,
+                    repoId,
+                  }),
+            ),
+          diffScopeAdmitted: () => Promise.resolve(true),
+          execution: () => ({ childEnvironment: {} }),
+          queryDeadlineMs: fault === 'deadline_exceeded' ? 25 : 60000,
+        }),
+      appVersion: undefined,
+      record: jest.fn(),
+    });
+    routes.push(route);
+    return { route, hostContext, query, noteFallback, latched, owner };
+  }
+
+  const reads = [
+    'branchList',
+    'worktreeHealth',
+    'changeSet',
+    'remoteGet',
+    'mergeBase',
+    'branchPublication',
+    'executable',
+  ] as const;
+  const faults = [
+    'latch',
+    'host',
+    'dial',
+    'closed',
+    'lost',
+    'lease',
+    'query lease',
+    'cancelled',
+    'deadline_exceeded',
+    'not_found',
+  ];
+  describe.each<ReadRoutePlatform>(['darwin', 'linux', 'win32'])(
+    'outage matrix on %s',
+    (platform) => {
+      it.each(
+        reads.flatMap((read) => faults.map((fault) => ({ read, fault }))),
+      )('$read / $fault', async ({ read, fault }) => {
+        const f = fixture(platform, fault);
+        const direct = jest.fn(() =>
+          Promise.reject(new Error('unexpected local read')),
+        );
+        const req = { ...request, owner: f.owner.signal };
+        const route = f.route;
+        const run: Record<(typeof reads)[number], () => Promise<unknown>> = {
+          branchList: () =>
+            route.branchList(
+              {
+                scope,
+                repository: { kind: 'checkout' },
+                allowRemoteLookup: false,
+              },
+              context,
+              req,
+              direct,
+            ),
+          worktreeHealth: () =>
+            route.worktreeHealth({ scope }, context, req, direct),
+          changeSet: () =>
+            route.changeSet(
+              { scope, repoId, base: 'HEAD', head: 'WORKTREE' },
+              dir,
+              context,
+              req,
+              direct,
+            ),
+          remoteGet: () =>
+            route.remoteGet(
+              {
+                scope: { workspaceId: 'ws' },
+                repository: { kind: 'recorded' },
+              },
+              context,
+              req,
+              direct,
+            ),
+          mergeBase: () =>
+            route.mergeBase(
+              { scope: facts, candidates: ['refs/heads/main'] },
+              dir,
+              context,
+              req,
+              direct,
+            ),
+          branchPublication: () =>
+            route.branchPublication(
+              { scope: facts },
+              dir,
+              context,
+              req,
+              direct,
+            ),
+          executable: () =>
+            route.executable({ recheck: false }, context, req, direct),
+        };
+        const preserved = [
+          'cancelled',
+          'deadline_exceeded',
+          'not_found',
+        ].includes(fault);
+        await expect(run[read]()).rejects.toMatchObject(
+          preserved ? { payload: { kind: fault } } : outage,
+        );
+        expect(direct).not.toHaveBeenCalled();
+        if (fault === 'latch') expect(f.hostContext).not.toHaveBeenCalled();
+        if (
+          fault === 'dial' ||
+          fault === 'host' ||
+          fault === 'lost' ||
+          fault === 'closed'
+        )
+          expect(f.noteFallback).toHaveBeenCalledTimes(1);
+        else expect(f.noteFallback).not.toHaveBeenCalled();
+      });
+    },
+  );
+  // CAN-9912 (Ruling 18:45): no Windows hint keeps a latched list local.
+  it.each(['cold', 'stale', 'warm'])(
+    'refuses a latched Windows list with a %s hint',
+    async (hint) => {
+      const f = fixture('win32', 'latch');
+      jest
+        .spyOn(defaultBranchHelpers, 'readDefaultBranchHint')
+        .mockResolvedValue(
+          hint === 'cold'
+            ? null
+            : {
+                defaultBranch: 'main',
+                resolvedAt: new Date(
+                  Date.now() -
+                    (hint === 'warm' ? 0 : DEFAULT_BRANCH_FRESHNESS_TTL_MS),
+                ).toISOString(),
+              },
+        );
+      const result: WorkerGitBranchListResult = {
+        branches: [],
+        defaultBranch: 'main',
+        defaultBranchSource: 'remote',
+      };
+      const direct = jest.fn(() => Promise.resolve(result));
+      const read = f.route.branchList(
+        { scope, repository: { kind: 'checkout' } },
+        context,
+        request,
+        direct,
+      );
+      await expect(read).rejects.toMatchObject(outage);
+      expect(direct).not.toHaveBeenCalled();
+      expect(f.hostContext).not.toHaveBeenCalled();
+    },
+  );
+
+  async function checkStartupRecovery(batched: boolean): Promise<void> {
+    const { JSDOM } = await import('jsdom');
+    const dom = new JSDOM('<div></div>', { url: 'https://localhost' });
+    const restore = ['window', 'document', 'IS_REACT_ACT_ENVIRONMENT'].map(
+      (key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const,
+    );
+    const status = { state: 'ok', retry: 'idle', sequence: 2 };
+    const probe = jest
+      .fn()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockRejectedValueOnce(new Error('lease pending'))
+      .mockResolvedValue({ required: true, ready: true });
+    Object.assign(dom.window, {
+      platform: 'win32',
+      appErrors: {
+        resolveOperationFailure: () => ({
+          status: 'unavailable',
+          code: 'worker.git.daemonUnavailable',
+          effects: 'none',
+          retry: { kind: 'same_request' },
+        }),
+      },
+      api: {
+        getGitExecutableStatus: probe,
+        backgroundService: {
+          getStatus: () => Promise.resolve(status),
+          onStatusChanged: () => (): void => undefined,
+        },
+      },
+    });
+    for (const [key, value] of Object.entries({
+      window: dom.window,
+      document: dom.window.document,
+      IS_REACT_ACT_ENVIRONMENT: !batched,
+    }))
+      Object.defineProperty(globalThis, key, { configurable: true, value });
+    try {
+      const { act, createElement } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { useWindowsGitRequirement, resolveStartupGateView } =
+        await import('../../renderer/src/hooks/useWindowsGitRequirement');
+      const container = dom.window.document.body;
+      const root = createRoot(container);
+      function Gate(): string {
+        return resolveStartupGateView(true, useWindowsGitRequirement().state);
+      }
+      if (batched) {
+        // Normal React scheduling can batch checking and a fast refusal
+        // into one commit. act() flushes the intermediate state instead.
+        try {
+          root.render(createElement(Gate));
+          const deadline = Date.now() + 3000;
+          while (container.textContent !== 'app' && Date.now() < deadline) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          expect(probe).toHaveBeenCalledTimes(3);
+          expect(container.textContent).toBe('app');
+        } finally {
+          root.unmount();
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        return;
+      }
+      jest.useFakeTimers();
+      try {
+        await act(async () => {
+          root.render(createElement(Gate));
+          await Promise.resolve();
+        });
+        expect(container.textContent).toBe('service-unavailable');
+        expect(probe).toHaveBeenCalledTimes(2);
+        // Lease activation emits no second health sequence.
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(5000);
+        });
+        expect(container.textContent).toBe('app');
+        expect(probe).toHaveBeenCalledTimes(3);
+      } finally {
+        act(() => root.unmount());
+        jest.useRealTimers();
+      }
+    } finally {
+      dom.window.close();
+      for (const [key, descriptor] of restore) {
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+        else Reflect.deleteProperty(globalThis, key);
+      }
+    }
+  }
+
+  it('resumes startup when the lease activates after the healthy push', () =>
+    checkStartupRecovery(false));
+
+  it('resumes startup after a fast lease refusal batched with checking', () =>
+    checkStartupRecovery(true));
+
+  it('keeps the newer diff sample when the older reader finishes last', async () => {
+    const { removeCachedWorktreeDiffStats, getCachedWorktreeDiffStats } =
+      await import('../services/worktree-diff-stats-cache');
+    const id = worktreeUuid(FRESH_WS, WORKTREE);
+    removeCachedWorktreeDiffStats(FRESH_WS, id);
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const older = refreshWorktreeDiffStats(FRESH_WS, id, async () => {
+      started.resolve();
+      await release.promise;
+      return { insertions: 4, deletions: 1 };
+    });
+    await Promise.race([started.promise, older]);
+    const newer = refreshWorktreeDiffStats(FRESH_WS, id, () =>
+      Promise.resolve({ insertions: 12, deletions: 2 }),
+    );
+    try {
+      await expect(newer).resolves.toMatchObject({ insertions: 12 });
+    } finally {
+      release.resolve();
+      await older;
+    }
+    expect(getCachedWorktreeDiffStats(FRESH_WS, id)).toEqual(await newer);
+  });
+
+  it.each(['full', 'diff_only', 'removed'] as const)(
+    'fences a late full batch after a newer sample or removal (%s)',
+    async (next) => {
+      const dispatch = await import('../canopy-runtime/worker-git-dispatch');
+      const { invalidateWorktreeStats } =
+        await import('../lib/worktree-service');
+      const { removeCachedWorktreeDiffStats, getCachedWorktreeDiffStats } =
+        await import('../services/worktree-diff-stats-cache');
+      const id = worktreeUuid(FRESH_WS, WORKTREE);
+      invalidateWorktreeStats(FRESH_WS, id);
+      removeCachedWorktreeDiffStats(FRESH_WS, id);
+      const handler = mockHandlers.get(IPC_CHANNELS.worktreeDiffStatsBatch);
+      if (!handler) throw new Error('batch handler missing');
+      const batch = (mode: 'full' | 'diff_only'): Promise<unknown> =>
+        handler(request, {
+          worktrees: [{ projectId: FRESH_WS, worktreeId: id, mode }],
+          skipFetch: true,
+        });
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      jest
+        .spyOn(dispatch, 'createLegacyDiffStatsReader')
+        .mockReturnValueOnce(async () => {
+          started.resolve();
+          await release.promise;
+          return { insertions: 4, deletions: 1 };
+        })
+        .mockReturnValueOnce(() =>
+          Promise.resolve({ insertions: 12, deletions: 2 }),
+        );
+
+      const older = batch('full');
+      await Promise.race([started.promise, older]);
+      try {
+        if (next === 'removed') {
+          removeCachedWorktreeDiffStats(FRESH_WS, id);
+        } else {
+          await expect(batch(next)).resolves.toMatchObject([
+            { insertions: 12 },
+          ]);
+          expect(getCachedWorktreeDiffStats(FRESH_WS, id)).toMatchObject({
+            insertions: 12,
+            deletions: 2,
+          });
+        }
+      } finally {
+        release.resolve();
+        await expect(older).resolves.toMatchObject([{ insertions: 4 }]);
+      }
+      const cached = getCachedWorktreeDiffStats(FRESH_WS, id);
+      if (next === 'removed') expect(cached).toBeUndefined();
+      else expect(cached).toMatchObject({ insertions: 12, deletions: 2 });
+    },
+  );
+
+  it.each(['diff_only', 'fresh-local', 'stale-ok'] as const)(
+    'isolates a routed outage from a concurrent direct %s read',
+    async (mode) => {
+      const { getWorktreeStats, invalidateWorktreeStats } =
+        await import('../lib/worktree-service');
+      const { removeCachedWorktreeDiffStats, getCachedWorktreeDiffStats } =
+        await import('../services/worktree-diff-stats-cache');
+      const id = worktreeUuid(FRESH_WS, WORKTREE);
+      invalidateWorktreeStats(FRESH_WS, id);
+      removeCachedWorktreeDiffStats(FRESH_WS, id);
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const readDiffStats = async (): Promise<never> => {
+        started.resolve();
+        await release.promise;
+        throw new CanopyOperationError({
+          kind: 'unavailable',
+          code: 'worker.git.daemonUnavailable',
+          message: 'Lease pending',
+          retry: { kind: 'same_request' },
+          details: { effects: 'none' },
+        });
+      };
+      const routed =
+        mode === 'diff_only'
+          ? refreshWorktreeDiffStats(FRESH_WS, id, readDiffStats)
+          : getWorktreeStats(FRESH_WS, id, {
+              freshness: 'fresh-local',
+              readDiffStats,
+            });
+      await Promise.race([started.promise, routed]);
+      const refusal = expect(routed).rejects.toMatchObject(outage);
+      const direct =
+        mode === 'diff_only'
+          ? refreshWorktreeDiffStats(FRESH_WS, id)
+          : getWorktreeStats(FRESH_WS, id, { freshness: mode });
+      // Let the direct read finish first. Bound the wait if it joined the refusal.
+      const timeout = setTimeout(release.resolve, 2000);
+      try {
+        expect((await direct)?.insertions).toEqual(expect.any(Number));
+      } finally {
+        clearTimeout(timeout);
+        release.resolve();
+        await refusal;
+      }
+      const cached =
+        mode === 'diff_only'
+          ? getCachedWorktreeDiffStats(FRESH_WS, id)
+          : await getWorktreeStats(FRESH_WS, id, { freshness: 'cache-only' });
+      expect(cached).toEqual(await direct);
+    },
+  );
+
+  it('distinguishes a cold Activity outage from a successful empty sample', async () => {
+    const projectId = FRESH_WS;
+    const worktreeId = worktreeUuid(projectId, WORKTREE);
+    const key = `${projectId}/${worktreeId}`;
+    const empty = { uncommitted: [], committed: [] };
+    const read = jest
+      .fn()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(empty)
+      .mockRejectedValueOnce(new Error('offline'));
+    const saved = ['window', 'document'].map(
+      (key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const,
+    );
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        setTimeout,
+        clearTimeout,
+        appErrors: {
+          resolveOperationFailure: () => ({
+            status: 'unavailable',
+            code: 'worker.git.daemonUnavailable',
+            retry: { kind: 'same_request' },
+            effects: 'none',
+          }),
+        },
+        api: { activity: { getChangedFiles: read } },
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: { visibilityState: 'visible', hasFocus: () => true },
+    });
+    try {
+      const { useProjectsStore } =
+        await import('../../renderer/src/stores/projectsStore');
+      const { useActivityStore } =
+        await import('../../renderer/src/stores/activityStore');
+      const { requestChangedFilesRefresh } =
+        await import('../../renderer/src/stores/changedFilesRefreshRuntime');
+      useProjectsStore.setState({
+        projects: [
+          {
+            id: projectId,
+            type: 'single-repo',
+            name: 'Fixture',
+            color: '#38BDF8',
+            repoPath: repos[FRESH_WS],
+            collapsed: false,
+            order: 0,
+            worktrees: [
+              {
+                uuid: worktreeId,
+                displayName: WORKTREE,
+                storageKey: WORKTREE,
+                branchName: WORKTREE,
+                createdAt: LEGACY_CREATED_AT,
+              },
+            ],
+          },
+        ],
+      });
+      const refresh = (): Promise<unknown> =>
+        requestChangedFilesRefresh(projectId, worktreeId, {
+          kind: 'automatic',
+        });
+      await refresh();
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(useActivityStore.getState().changedFiles[key]).toBeUndefined();
+      expect(useActivityStore.getState().changedFilesUnavailable[key]).toBe(
+        true,
+      );
+      await refresh();
+      expect(useActivityStore.getState().changedFiles[key]).toEqual(empty);
+      expect(
+        useActivityStore.getState().changedFilesUnavailable[key],
+      ).toBeFalsy();
+      await refresh();
+      expect(useActivityStore.getState().changedFiles[key]).toEqual(empty);
+      expect(
+        useActivityStore.getState().changedFilesUnavailable[key],
+      ).toBeFalsy();
+    } finally {
+      for (const [key, descriptor] of saved) {
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+        else Reflect.deleteProperty(globalThis, key);
+      }
+    }
+  });
+
+  it('presents the startup refusal through IPC and probes the recovered daemon', async () => {
+    const { toIpcRejection } = await import('../ipc/app-error-rejection');
+    const { decodeIpcAppError, formatIpcLegacyError } =
+      await import('@canopy/protocol/app-errors/ipc-rejection');
+    const f = fixture('win32', 'latch');
+    const direct = jest.fn(() => Promise.resolve(null));
+    const probe = (): Promise<unknown> =>
+      f.route.executable({ recheck: false }, context, request, direct);
+    const channel = IPC_CHANNELS.gitExecutableStatus;
+    const refusal = await probe().then(
+      () => undefined,
+      (error: unknown) => toIpcRejection(channel, error),
+    );
+    if (!refusal) throw new Error('expected refusal');
+    const decoded = decodeIpcAppError(
+      formatIpcLegacyError(channel, `${refusal.name}: ${refusal.message}`),
+    );
+    expect(decoded?.appError).toMatchObject({
+      code: 'external.service_unavailable',
+      recovery: 'try_again',
+    });
+    expect(decoded?.legacy).toMatch(/try again/i);
+    expect(decoded?.legacy).not.toMatch(/restart|change projects/i);
+    expect(decoded?.operationFailure).toMatchObject({
+      status: 'unavailable',
+      code: 'worker.git.daemonUnavailable',
+      retry: { kind: 'same_request' },
+      effects: 'none',
+    });
+    f.latched.mockReturnValue(false);
+    f.query.mockResolvedValueOnce({
+      platform: 'win32',
+      required: true,
+      ready: true,
+      version: 'git version 2.47.1',
+      source: 'cache',
+      wingetAvailable: false,
+      checkedAt: '2026-12-11T16:30:00.000Z',
+      issue: null,
+      path: 'C:/Git/bin/git.exe',
+      message: null,
+    });
+    await expect(probe()).resolves.toMatchObject({ ready: true });
+    expect(direct).not.toHaveBeenCalled();
+  });
+
+  it('rejects PR resolution before binding a missing origin', async () => {
+    const { resolvePullRequestForIpc } =
+      await import('../canopy-runtime/github-pull-request-dispatch');
+    const f = fixture('linux', 'latch');
+    if (!runtime) throw new Error('missing runtime');
+    await expect(
+      resolvePullRequestForIpc(
+        runtime,
+        () => desktopCaller,
+        { repoPath: repos[FRESH_WS], reference: '#1' },
+        { ...request, route: f.route },
+      ),
+    ).rejects.toMatchObject(outage);
+  });
+
+  it('rejects multi-repository Activity instead of publishing empty lists', async () => {
+    const f = fixture('linux', 'latch');
+    registerWorkspaceTypes(new Map([[MULTI_WS, 'multi-repo']]));
+    const activity = registerActivityGoldenHandlers(f.route);
+    try {
+      const handler = mockHandlers.get(IPC_CHANNELS.activityChangedFiles);
+      if (!handler) throw new Error('activity handler missing');
+      const pending = handler(request, {
+        projectId: MULTI_WS,
+        worktreeId: worktreeUuid(MULTI_WS, WORKTREE),
+      });
+      await expect(pending).rejects.toMatchObject(outage);
+      expect(f.latched).toHaveBeenCalled();
+    } finally {
+      registerWorkspaceTypes(new Map());
+      await activity.shutdown();
+    }
+  });
+
+  it.each(
+    [FRESH_WS, MULTI_WS].flatMap((projectId) =>
+      ['full', 'diff_only'].map((mode) => ({ projectId, mode })),
+    ),
+  )(
+    'rejects an unavailable $mode diff batch for $projectId instead of zeroing counts',
+    async ({ projectId, mode }) => {
+      const { removeCachedWorktreeDiffStats } =
+        await import('../services/worktree-diff-stats-cache');
+      const f = fixture('linux', 'latch');
+      registerWorkspaceTypes(
+        new Map([
+          [MULTI_WS, 'multi-repo'],
+          [FRESH_WS, 'single-repo'],
+        ]),
+      );
+      const worktreeId = worktreeUuid(projectId, WORKTREE);
+      removeCachedWorktreeDiffStats(projectId, worktreeId);
+      if (!runtime) throw new Error('missing runtime');
+      registerWorktreeHandlers(() => null, {
+        dispatcher: runtime,
+        resolveCaller: () => desktopCaller,
+        daemonGitRoute: () => f.route,
+      });
+      const handler = mockHandlers.get(IPC_CHANNELS.worktreeDiffStatsBatch);
+      if (!handler) throw new Error('batch handler missing');
+      const pending = handler(request, {
+        worktrees: [{ projectId, worktreeId, mode }],
+        skipFetch: true,
+      });
+      try {
+        await expect(pending).rejects.toMatchObject(outage);
+        expect(f.latched).toHaveBeenCalled();
+      } finally {
+        registerWorkspaceTypes(new Map());
+      }
+    },
+  );
+});
+
+describe('worktree:list-repo-entries lists on the daemon for local windows (CAN-9912 L6, Ruling 00:17 Dec 14)', () => {
+  type RepoEntries = typeof RepoEntriesModule;
+  type ResolveWorktree = typeof ResolveWorktreeModule;
+  const unavailable = {
+    payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+  };
+  const OP = 'core.worktree.repoEntries.list';
+  const localSender = new FakeSender(9912);
+  const bridgeSender = new FakeSender(9913);
+  const spies: jest.SpyInstance[] = [];
+  let repoEntries: RepoEntries;
+  let resolveWorktree: ResolveWorktree;
+  let daemon: RunningCanopyDaemon | undefined;
+  let desktop: ElectronDaemonClient | undefined;
+  let other: ElectronDaemonClient | undefined;
+  let inProcess: jest.SpyInstance;
+  /** Develop's in-process listings, taken before any daemon owns the root. */
+  const developReplies = new Map<string, string>();
+  const replyKey = (request: {
+    projectId: string;
+    worktreeId: string;
+  }): string => `${request.projectId}/${request.worktreeId}`;
+  const developReply = (request: {
+    projectId: string;
+    worktreeId: string;
+  }): string => {
+    const reply = developReplies.get(replyKey(request));
+    if (reply === undefined) throw new Error('no develop reply captured');
+    return reply;
+  };
+  const settle = (run: Promise<unknown>): Promise<string> =>
+    run.then(
+      (value) => JSON.stringify({ value }),
+      (error: unknown) => JSON.stringify({ error: String(error) }),
+    );
+  const COWORK_REQUEST = { projectId: COWORK_WS, worktreeId: WORKTREE };
+  const targets = (): Array<{ projectId: string; worktreeId: string }> => [
+    { projectId: MULTI_WS, worktreeId: worktreeUuid(MULTI_WS, WORKTREE) },
+    { projectId: FRESH_WS, worktreeId: worktreeUuid(FRESH_WS, WORKTREE) },
+  ];
+
+  const listRepoEntries = (
+    sender: InstanceType<typeof FakeSender>,
+    request: { projectId: string; worktreeId: string },
+  ): Promise<unknown> => {
+    const handler = mockHandlers.get(IPC_CHANNELS.worktreeListRepoEntries);
+    if (!handler) throw new Error('worktree:list-repo-entries not registered');
+    return handler({ sender }, request);
+  };
+  /** Today's in-process listing, exactly as develop's handler built it. */
+  const developListing = (request: {
+    projectId: string;
+    worktreeId: string;
+  }): Promise<unknown> =>
+    repoEntries.listWorkspaceWorktreeRepoEntries(
+      request.projectId,
+      resolveWorktree.resolveWorktreeCwd(request.projectId, request.worktreeId),
+    );
+  const connectPeer = async (
+    name: string,
+    proof: Buffer | undefined,
+  ): Promise<ElectronDaemonClient> => {
+    if (!daemon) throw new Error('daemon not started');
+    const dataRootHash = createHash('sha256').update(dataDir).digest('hex');
+    const client = await connectCanopyClient({
+      ...(proof && {
+        desktopPeerProof: (id: string): string =>
+          createCanopyDesktopPeerProof(proof, id, dataRootHash),
+      }),
+      endpoint: {
+        kind: 'socket',
+        path: daemon.descriptor.endpoint.path,
+        auth: {
+          secret: readFileSync(daemon.descriptor.tokenRef, 'utf8'),
+          dataRootHash,
+        },
+      },
+      clientName: name,
+      clientVersion: '0',
+      definitions: ELECTRON_DAEMON_DEFINITIONS,
+    });
+    await client.instruction('core.client.lease.acquire', {
+      clientInstanceId: name,
+      interfaceKind: 'desktop',
+      label: name,
+      interactive: true,
+      foreground: true,
+      renewalIntervalMs: 15_000,
+      _meta: { idempotencyKey: `${name}-lease` },
+    });
+    return client;
+  };
+  /** Main's shared worktree-reads session, answered by `client`. */
+  const sharedSessionOn = (
+    client: ElectronDaemonClient,
+    advertised = true,
+  ): jest.Mock => {
+    const get = jest.fn(() =>
+      Promise.resolve({
+        client: {
+          manifest: {
+            has: (kind: string, operation: string): boolean =>
+              advertised && client.manifest.has(kind as never, operation),
+          },
+          query: (operation: string, params: unknown): Promise<unknown> =>
+            client.query(operation as never, params as never),
+          signal: new AbortController().signal,
+        },
+      }),
+    );
+    spies.push(
+      jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(false),
+      jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+        .mockResolvedValue({
+          authorityId: 'daemon-authority',
+          canonicalDataRoot: dataDir,
+        }),
+      jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
+        .mockReturnValue({ get } as unknown as ReturnType<
+          typeof electronDaemonAccess.getElectronDaemonConnections
+        >),
+    );
+    return get;
+  };
+
+  beforeAll(async () => {
+    repoEntries = await import('../lib/worktree-repo-entries');
+    resolveWorktree = await import('../lib/resolve-worktree');
+    const { registerOpenInHandlers } = await import('../ipc/open-in');
+    registerOpenInHandlers();
+    registerWorkspaceTypes(
+      new Map([
+        [FRESH_WS, 'single-repo'],
+        [MULTI_WS, 'multi-repo'],
+        [COWORK_WS, 'cowork'],
+      ]),
+    );
+    for (const target of targets()) {
+      developReplies.set(
+        replyKey(target),
+        JSON.stringify(await developListing(target)),
+      );
+    }
+    developReplies.set(
+      replyKey(COWORK_REQUEST),
+      await settle(developListing(COWORK_REQUEST)),
+    );
+    chmodSync(dataDir, 0o700);
+    const ownerSecret = randomBytes(32);
+    daemon = await startCanopyDaemon({
+      ownerSecret,
+      dataRoot: dataDir,
+      runtimeMode: 'dev',
+      buildVersion: 'test',
+      brandId: 'canopy',
+      secureDataRoot: join(dir, 'secure-can9912-repo-entries'),
+      coworkManagedDirName: '.canopy',
+      environment: {
+        HOME: dir,
+        TMPDIR: tmpdir(),
+        PATH: process.env.PATH ?? '/usr/bin:/bin:/usr/sbin:/sbin',
+      },
+    });
+    desktop = await connectPeer('can9912-repo-entries-desktop', ownerSecret);
+    other = await connectPeer('can9912-repo-entries-other', undefined);
+  });
+  beforeEach(() => {
+    resetDaemonWorktreeReadsForTests();
+    inProcess = jest.spyOn(repoEntries, 'listWorkspaceWorktreeRepoEntries');
+    spies.push(
+      inProcess,
+      jest
+        .spyOn(hostBridge, 'isRemoteBridgeSender')
+        .mockImplementation((sender) => sender.id === bridgeSender.id),
+    );
+  });
+  afterEach(() => {
+    spies.splice(0).forEach((spy) => spy.mockRestore());
+  });
+  afterAll(async () => {
+    registerWorkspaceTypes(new Map());
+    await desktop?.close();
+    await other?.close();
+    await daemon?.stop('test');
+  });
+
+  it("answers the proven desktop peer with main's own listing: root and member checkouts, single-repo too", async () => {
+    for (const target of targets()) {
+      const answer = await desktop?.query(OP, {
+        workspaceId: target.projectId,
+        worktreeId: target.worktreeId,
+      });
+      expect(JSON.stringify(answer?.entries)).toBe(developReply(target));
+    }
+    const [multi, single] = targets();
+    expect(JSON.parse(developReply(single))).toEqual([]);
+    expect(JSON.parse(developReply(multi))).toEqual([
+      expect.objectContaining({ repoId: WORKSPACE_ROOT_REPO_ID }),
+      expect.objectContaining({ repoId: 'member', repoName: 'member' }),
+    ]);
+  });
+
+  it('denies any other peer with a typed error and no host path: never a partial list (negative control)', async () => {
+    const [multi] = targets();
+    expect(other?.manifest.has('operations', OP)).toBe(false);
+    const refusal: unknown = await other
+      ?.query(OP, {
+        workspaceId: multi.projectId,
+        worktreeId: multi.worktreeId,
+      })
+      .then(
+        (leaked: unknown) => ({ leaked }),
+        (error: unknown) => error,
+      );
+    expect(refusal).toMatchObject({
+      payload: { kind: 'capability_unavailable' },
+    });
+    const text = `${JSON.stringify(refusal)} ${String(refusal)}`;
+    expect(text).not.toContain(dataDir);
+    expect(text).not.toContain(dir);
+    expect(text).not.toContain('repoPath');
+  });
+
+  it('routes a local window to the daemon on the shared worktree-reads session, never listing in process', async () => {
+    if (!desktop) throw new Error('no desktop peer');
+    const get = sharedSessionOn(desktop);
+    for (const target of targets()) {
+      expect(JSON.stringify(await listRepoEntries(localSender, target))).toBe(
+        developReply(target),
+      );
+      expect(inProcess).not.toHaveBeenCalled();
+    }
+    // CAN-10106 socket delta 0: the existing shared id, one more grant.
+    const callers = get.mock.calls.map(
+      (call: unknown[]) =>
+        call[0] as { clientInstanceId: string; grants: string[] },
+    );
+    expect(new Set(callers.map((c) => c.clientInstanceId))).toEqual(
+      new Set(['electron-main:worktree-reads']),
+    );
+    expect(callers[0]?.grants).toContain('core.worktree.repoEntries.read');
+  });
+
+  it('fails a local window closed as unavailable when the daemon is down, latched or not serving the read, with nothing listed in process', async () => {
+    const [multi] = targets();
+    spies.push(
+      jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(true),
+    );
+    await expect(listRepoEntries(localSender, multi)).rejects.toMatchObject(
+      unavailable,
+    );
+    spies.splice(2).forEach((spy) => spy.mockRestore());
+    resetDaemonWorktreeReadsForTests();
+    spies.push(
+      jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(false),
+      jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+        .mockRejectedValue(new Error('no daemon host')),
+    );
+    await expect(listRepoEntries(localSender, multi)).rejects.toMatchObject(
+      unavailable,
+    );
+    spies.splice(2).forEach((spy) => spy.mockRestore());
+    resetDaemonWorktreeReadsForTests();
+    if (!desktop || !other) throw new Error('no peers');
+    // A daemon that does not advertise the read, and one that does not grant
+    // it to this peer: still refused, never answered in process.
+    sharedSessionOn(desktop, false);
+    await expect(listRepoEntries(localSender, multi)).rejects.toMatchObject(
+      unavailable,
+    );
+    spies.splice(2).forEach((spy) => spy.mockRestore());
+    resetDaemonWorktreeReadsForTests();
+    sharedSessionOn(other);
+    await expect(listRepoEntries(localSender, multi)).rejects.toMatchObject(
+      unavailable,
+    );
+    expect(inProcess).not.toHaveBeenCalled();
+  });
+
+  it("keeps a Remote Control sender on develop's in-process listing, byte-identical, and never reaches the daemon (CAN-8398 residual)", async () => {
+    if (!desktop) throw new Error('no desktop peer');
+    const get = sharedSessionOn(desktop);
+    for (const target of targets()) {
+      inProcess.mockClear();
+      expect(JSON.stringify(await listRepoEntries(bridgeSender, target))).toBe(
+        developReply(target),
+      );
+      expect(inProcess).toHaveBeenCalledWith(
+        target.projectId,
+        resolveWorktree.resolveWorktreeCwd(target.projectId, target.worktreeId),
+      );
+    }
+    spies.push(
+      jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(true),
+    );
+    const [multi] = targets();
+    expect(JSON.stringify(await listRepoEntries(bridgeSender, multi))).toBe(
+      developReply(multi),
+    );
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it('keeps a workspace the daemon does not hold (cowork) on its in-process listing', async () => {
+    const connections = jest.spyOn(
+      electronDaemonAccess,
+      'getElectronDaemonConnections',
+    );
+    spies.push(connections);
+    expect(await settle(listRepoEntries(localSender, COWORK_REQUEST))).toBe(
+      developReply(COWORK_REQUEST),
+    );
+    expect(connections).not.toHaveBeenCalled();
+  });
+
+  // Ruling 01:56 Dec 14: the split goes by ownership, never by reachability.
+  // An id main does not know as non-held (here unregistered, though its files
+  // say cowork) goes to the daemon, so an outage refuses it too.
+  const UNREGISTERED_REQUEST = {
+    projectId: 'unregistered-ws',
+    worktreeId: WORKTREE,
+  };
+  const writeUnregisteredWorkspace = (): void =>
+    writeJson(
+      join(workspaceDir(UNREGISTERED_REQUEST.projectId), 'workspace.json'),
+      { version: 1, type: 'cowork', repos: [] },
+    );
+
+  it('fails an unregistered id closed as unavailable on a daemon outage, never listing it in process (negative control)', async () => {
+    writeUnregisteredWorkspace();
+    spies.push(
+      jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(true),
+    );
+    await expect(
+      listRepoEntries(localSender, UNREGISTERED_REQUEST),
+    ).rejects.toMatchObject(unavailable);
+    spies.splice(2).forEach((spy) => spy.mockRestore());
+    resetDaemonWorktreeReadsForTests();
+    spies.push(
+      jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(false),
+      jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+        .mockRejectedValue(new Error('no daemon host')),
+    );
+    await expect(
+      listRepoEntries(localSender, UNREGISTERED_REQUEST),
+    ).rejects.toMatchObject(unavailable);
+    expect(inProcess).not.toHaveBeenCalled();
+  });
+
+  it("gives an unregistered id the daemon's typed refusal with no host path, never the in-process listing (negative control)", async () => {
+    if (!desktop) throw new Error('no desktop peer');
+    writeUnregisteredWorkspace();
+    const get = sharedSessionOn(desktop);
+    const refusal: unknown = await listRepoEntries(
+      localSender,
+      UNREGISTERED_REQUEST,
+    ).then(
+      (leaked: unknown) => ({ leaked }),
+      (error: unknown) => error,
+    );
+    expect(refusal).toMatchObject({
+      payload: { kind: 'failed_precondition' },
+    });
+    expect(get).toHaveBeenCalled();
+    const text = `${JSON.stringify(refusal)} ${String(refusal)}`;
+    expect(text).not.toContain(dataDir);
+    expect(text).not.toContain(dir);
+    expect(inProcess).not.toHaveBeenCalled();
+  });
+
+  it('keeps a known non-held workspace (cowork) in process whether the daemon is up or down: ownership, not reachability', async () => {
+    if (!desktop) throw new Error('no desktop peer');
+    const get = sharedSessionOn(desktop);
+    expect(await settle(listRepoEntries(localSender, COWORK_REQUEST))).toBe(
+      developReply(COWORK_REQUEST),
+    );
+    spies.push(
+      jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(true),
+    );
+    expect(await settle(listRepoEntries(localSender, COWORK_REQUEST))).toBe(
+      developReply(COWORK_REQUEST),
+    );
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("keeps main's configured data-root spelling for every repository path under an aliased (symlinked) root", async () => {
+    if (!desktop) throw new Error('no desktop peer');
+    const alias = join(dir, 'data-alias-can9912');
+    if (!existsSync(alias)) symlinkSync(dataDir, alias, 'dir');
+    const configured = process.env.CANOPY_DATA_DIR;
+    process.env.CANOPY_DATA_DIR = alias;
+    try {
+      sharedSessionOn(desktop);
+      const [multi] = targets();
+      // Develop's listing under main's configured (aliased) spelling.
+      const expected = JSON.stringify(await developListing(multi));
+      const listed = JSON.parse(expected) as Array<{ repoPath: string }>;
+      expect(listed.map((entry) => entry.repoPath.startsWith(alias))).toEqual([
+        true,
+        true,
+      ]);
+      inProcess.mockClear();
+      expect(JSON.stringify(await listRepoEntries(localSender, multi))).toBe(
+        expected,
+      );
+      expect(inProcess).not.toHaveBeenCalled();
+    } finally {
+      process.env.CANOPY_DATA_DIR = configured;
+    }
+  });
 });

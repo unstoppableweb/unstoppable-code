@@ -96,18 +96,6 @@ exports[`reference repository health reports the shadow and origin of a source w
 }
 `;
 
-exports[`reference repository health rethrows a remote read failure inside a repository 1`] = `
-{
-  "error": {
-    "code": 128,
-    "message": "Command failed: <git> remote get-url origin
-fatal: bad boolean config value 'notabool' for 'remote.origin.mirror'
-",
-    "name": "Error",
-  },
-}
-`;
-
 exports[`reference repository health syncs the shadow of a source repository with an origin 1`] = `
 {
   "json": "{"referenceRepoPath":"<root>/clones/source","shadowPath":"<root>/data/repo-shadows/<key>/checkout","healthy":true,"warnings":[],"lastCheckedAt":"<time>","remoteUrl":"<root>/origins/source.git","defaultBranch":"main"}",

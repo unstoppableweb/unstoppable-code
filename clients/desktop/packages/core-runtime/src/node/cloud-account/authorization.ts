@@ -4,86 +4,21 @@ import {
   projectCloudAccountAccess,
   type CloudAccountAccessRead,
 } from './access';
+import {
+  applyCloudAccountHeader,
+  CloudAccountAuthorizationError,
+  type CloudAccountHeaderAuthorization,
+} from './gateway-authorization';
 
-export type CloudAccountAuthorizationRefusal =
-  | 'closed'
-  | 'inactive'
-  | 'unavailable'
-  | 'signed-out'
-  | 'session-expired'
-  | 'stale-lease';
-
-export class CloudAccountAuthorizationError extends Error {
-  constructor(readonly reason: CloudAccountAuthorizationRefusal) {
-    super('Cloud account authorization is unavailable.');
-    this.name = 'CloudAccountAuthorizationError';
-  }
-}
-
-export function applyCloudAccountHeader(headers: Headers, key: string): void {
-  headers.delete('authorization');
-  const value = key.trimEnd();
-  // Validate before Headers.set: its TypeError can quote the credential.
-  if (!value || !/^[\x20-\x7e]+$/.test(value))
-    throw new CloudAccountAuthorizationError('unavailable');
-  headers.set('authorization', `Bearer ${value}`);
-}
-
-export interface CloudAccountHeaderAuthorization {
-  readonly credentialVersion?: string;
-  apply(headers: Headers): void;
-  release(): void;
-}
-
-/** Compatibility input from Electron and third-party gateway hosts. */
-export type CloudAccountGatewayCredential =
-  | string
-  | { readonly token: string; readonly credentialVersion?: string }
-  | CloudAccountHeaderAuthorization
-  | null;
-
-export interface CloudAccountGatewayAuthorization {
-  readonly authorization: CloudAccountHeaderAuthorization;
-  /** Custody leases must be reacquired after body collection and retry waits. */
-  readonly revalidateBeforeAttempt: boolean;
-}
-
-/** Normalize legacy credentials here so the shared proxy never holds a key. */
-export async function resolveCloudAccountGatewayAuthorization(
-  resolveToken: () => Promise<CloudAccountGatewayCredential>,
-): Promise<CloudAccountGatewayAuthorization | null> {
-  const credential = await resolveToken();
-  if (!credential) return null;
-  if (typeof credential !== 'string' && 'apply' in credential)
-    return { authorization: credential, revalidateBeforeAttempt: true };
-  let key: string | null =
-    typeof credential === 'string' ? credential : credential.token;
-  const credentialVersion =
-    typeof credential === 'string' ? undefined : credential.credentialVersion;
-  let applied: Headers | undefined;
-  return {
-    revalidateBeforeAttempt: false,
-    authorization: {
-      credentialVersion,
-      apply: (headers: Headers): void => {
-        if (key === null) {
-          applied?.delete('authorization');
-          headers.delete('authorization');
-          throw new CloudAccountAuthorizationError('stale-lease');
-        }
-        const credential = key;
-        key = null;
-        applyCloudAccountHeader(headers, credential);
-        applied = headers;
-      },
-      release: (): void => {
-        applied?.delete('authorization');
-        applied = undefined;
-        key = null;
-      },
-    },
-  };
-}
+export {
+  applyCloudAccountHeader,
+  CloudAccountAuthorizationError,
+  resolveCloudAccountGatewayAuthorization,
+  type CloudAccountAuthorizationRefusal,
+  type CloudAccountGatewayAuthorization,
+  type CloudAccountGatewayCredential,
+  type CloudAccountHeaderAuthorization,
+} from './gateway-authorization';
 
 /** One request's credential presentation; callers receive a handle, not a token. */
 export interface CloudAccountAuthorizationLease extends CloudAccountHeaderAuthorization {

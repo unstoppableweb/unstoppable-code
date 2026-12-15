@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { app, type IpcMainInvokeEvent } from 'electron';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { UPDATE_CHANNEL_FOR_FLAVOR } from '@canopy/core-runtime/update';
 import {
   UPDATE_GRANTS,

@@ -95,8 +95,8 @@ import {
 import type { PipelineNativeGrant } from './pipeline-local-metadata-store';
 import type { ExistingTabDispatchOptions } from '../agent-messaging/turn-override';
 import type { PipelineSenderSource } from '../agent-messaging/sender-context';
+import { NO_BOT_MODE_ORIGINS } from '@canopy/protocol/bots/bot-mode-origins';
 import { ADVISOR_ACCESS_DISABLED_MESSAGE } from '../lib/app-advisor-project-agent-access';
-import { readChatTabsFile } from '../lib/chat-tabs-reader';
 import {
   logMainProcessError,
   logMainProcessWarn,
@@ -395,14 +395,12 @@ async function resolveSendTarget(
     );
   }
   if (chatId !== undefined) {
-    // An unreadable tabs file is an error, never proof the chat is missing.
-    const { tabs } = await readChatTabsFile(
-      resolved.tabsProjectId,
-      resolved.taskId,
-    );
+    // An unreadable task is an error, never proof the chat is missing.
+    // CAN-10128: route-following, so a daemon-served task reads the daemon.
+    const { readTaskTabs } = await import('../project-discovery/runtime-state');
+    const tabs = await readTaskTabs(resolved.tabsProjectId, resolved.taskId);
     const tab = tabs.find(
-      (candidate) =>
-        candidate.id === chatId && (candidate.kind ?? 'chat') === 'chat',
+      (candidate) => candidate.chatId === chatId && candidate.kind === 'chat',
     );
     if (!tab) {
       await checkMissingTargetAuthor(source, requested);
@@ -476,6 +474,8 @@ function senderSource(
     ...(trusted.agentOrigin !== undefined
       ? { agentOrigin: trusted.agentOrigin }
       : {}),
+    // CAN-10162 C2a carries the run's stored set (`bot_mode_origins`) here.
+    botModeOrigins: NO_BOT_MODE_ORIGINS,
   };
 }
 
@@ -589,7 +589,7 @@ async function resolveExistingChatOverride(
         chatNotInTask(chatId, target.taskId),
       );
     }
-    throw error;
+    throw (await settingsUnservedRefusal(error)) ?? error;
   }
   const modelConfig = modelConfigOf(settings);
   try {
@@ -616,6 +616,20 @@ async function resolveExistingChatOverride(
   } catch (error) {
     throw validation(messageOf(error));
   }
+}
+
+/**
+ * CAN-10128: a daemon-served chat's settings refusal as a typed not-ready
+ * refusal; undefined for any other error.
+ */
+async function settingsUnservedRefusal(
+  error: unknown,
+): Promise<PipelineHostRefusal | undefined> {
+  const { TaskChatSettingsUnservedError } =
+    await import('../project-discovery/runtime-state');
+  return error instanceof TaskChatSettingsUnservedError
+    ? new PipelineHostRefusal('target_not_ready', error.message)
+    : undefined;
 }
 
 /** The runtime an existing chat's turn runs on, for its prompt's references. */
@@ -685,7 +699,9 @@ async function finishExistingChat(
       },
     );
   } catch (error) {
-    throw validation(messageOf(error));
+    throw (
+      (await settingsUnservedRefusal(error)) ?? validation(messageOf(error))
+    );
   }
   return {
     // An empty override (`{ version: 1 }`) leaves the chat's own settings.
@@ -1298,10 +1314,13 @@ async function resolveSend(
     > => {
       const { resolveBackgroundChatPluginSelections } =
         await import('../plugins/global-plugin-overlay');
+      // Only an automation's run reads it, and loads none of the accounts
+      // an "All projects" fill put in the project (CAN-10104).
       return resolveBackgroundChatPluginSelections(chatSelections, {
         projectId: target.tabsProjectId,
         worktreeId: target.taskId,
         chatId,
+        accountResolution: 'unattended',
       });
     };
   } else {
@@ -1349,18 +1368,19 @@ async function resolveSend(
     > => {
       if (projectId === undefined) return newChatSelections;
       const [
-        { readAllSidebarItems },
+        { readAutomationProjectDefaults },
         { mergePluginSelections },
         { withoutAccountsPickedOver },
       ] = await Promise.all([
-        import('../lib/sidebar-items'),
+        import('../plugins/global-plugin-overlay'),
         import('../lib/plugin-selection-utils'),
         import('@canopy/desktop-shared/lib/effective-plugin-selections'),
       ]);
-      const { items } = await readAllSidebarItems();
-      const inherited = items.find(
-        (item) => item.id === projectId,
-      )?.defaultPluginSelections;
+      // As the new chat's session inherits them (CAN-10104); a layer that
+      // can't be read gives the session none either.
+      const inherited = await readAutomationProjectDefaults(projectId).catch(
+        () => undefined,
+      );
       // The chat's own account pick stands in for the project's other
       // account of that connector, as its session layers them.
       return newChatSelections

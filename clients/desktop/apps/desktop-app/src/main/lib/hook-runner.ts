@@ -104,6 +104,15 @@ export interface RunHookOptions {
 
 const activeHookRuns = new Map<string, ActiveHookRun[]>();
 const activeHookRunListeners = new Set<() => void>();
+const externalActiveHookRunProviders = new Set<
+  () => Array<{ projectId: string; worktreeId: string }>
+>();
+let hooksHeldForShutdown = false;
+
+/** Returns whether `holdHooksForShutdown()` has stopped new hook starts. */
+export function isHooksHeldForShutdown(): boolean {
+  return hooksHeldForShutdown;
+}
 
 function notifyActiveHookRunsChanged(): void {
   activeHookRunListeners.forEach((listener): void => {
@@ -115,6 +124,24 @@ function notifyActiveHookRunsChanged(): void {
       // Ignore listener failures.
     }
   });
+}
+
+/**
+ * Registers an external active-hook provider (such as daemon-hosted runs) so
+ * runtime status and Auto Delete observe active hooks across execution hosts.
+ */
+export function registerExternalActiveHookRunProvider(
+  provider: () => Array<{ projectId: string; worktreeId: string }>,
+): () => void {
+  externalActiveHookRunProviders.add(provider);
+  return (): void => {
+    externalActiveHookRunProviders.delete(provider);
+  };
+}
+
+/** Notifies runtime-status and Auto Delete subscribers when an external hook starts or settles. */
+export function notifyExternalActiveHookRunsChanged(): void {
+  notifyActiveHookRunsChanged();
 }
 
 export function subscribeActiveHookRunsChanged(
@@ -130,7 +157,7 @@ export function listActiveHookRunTargets(): Array<{
   projectId: string;
   worktreeId: string;
 }> {
-  return Array.from(activeHookRuns.values()).flatMap((runs) =>
+  const local = Array.from(activeHookRuns.values()).flatMap((runs) =>
     runs
       .filter((run) => run.running)
       .map((run) => ({
@@ -138,6 +165,10 @@ export function listActiveHookRunTargets(): Array<{
         worktreeId: run.worktreeId,
       })),
   );
+  const external = Array.from(externalActiveHookRunProviders).flatMap(
+    (provider) => provider(),
+  );
+  return [...local, ...external];
 }
 
 function buildActiveKey(
@@ -517,8 +548,85 @@ function toRunResult(response: HookRunResponse): InitiatedWorkRunResult {
   };
 }
 
-/** Runs an accepted hook's actions in order; the engine owns its queue. */
+/** Shared per-target FIFO admission queue spanning Electron and daemon hook runs. */
+const sharedHookTargetQueues = new Map<string, Promise<void>>();
+
+export function serializeHookTargetExecution<T>(
+  scope: {
+    projectId: string;
+    worktreeId: string;
+    target: 'project' | 'workspace-root' | 'workspace-repo';
+    repoId?: string;
+  },
+  run: () => Promise<T>,
+): Promise<T> {
+  const key = `${scope.projectId}\0${scope.worktreeId}\0${scope.target}\0${scope.target === 'workspace-repo' ? (scope.repoId ?? '') : ''}`;
+  const previous = sharedHookTargetQueues.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const nextTail = previous.then(() => gate);
+  sharedHookTargetQueues.set(key, nextTail);
+  return previous.then(async () => {
+    try {
+      return await run();
+    } finally {
+      release();
+      if (sharedHookTargetQueues.get(key) === nextTail) {
+        sharedHookTargetQueues.delete(key);
+      }
+    }
+  });
+}
+
+export interface DaemonHookTeardownHandlers {
+  readonly stopForRepoTarget: (args: {
+    projectId: string;
+    worktreeId: string;
+    repoId: string;
+  }) => Promise<void>;
+  readonly stopForWorktree: (args: {
+    projectId: string;
+    worktreeId: string;
+  }) => Promise<void>;
+  readonly stopAll: () => Promise<void>;
+}
+
+const daemonHookTeardowns = new Set<DaemonHookTeardownHandlers>();
+
+/**
+ * Connects daemon-hosted hook runs to Electron's worktree, repository and
+ * shutdown teardown hooks so removing a checkout awaits daemon cancellation.
+ */
+export function registerDaemonHookTeardown(
+  handlers: DaemonHookTeardownHandlers,
+): () => void {
+  daemonHookTeardowns.add(handlers);
+  return (): void => {
+    daemonHookTeardowns.delete(handlers);
+  };
+}
+
 async function executeHookActions(
+  options: RunHookOptions,
+  control: InitiatedWorkRunControl,
+  activeRun: ActiveHookRun,
+): Promise<HookRunResponse> {
+  return serializeHookTargetExecution(
+    {
+      projectId: options.projectId,
+      worktreeId: options.worktreeId,
+      target: options.hook.target,
+      ...(options.hook.repoId !== undefined
+        ? { repoId: options.hook.repoId }
+        : {}),
+    },
+    () => executeHookActionsSerialized(options, control, activeRun),
+  );
+}
+
+async function executeHookActionsSerialized(
   options: RunHookOptions,
   control: InitiatedWorkRunControl,
   registeredRun: ActiveHookRun,
@@ -1094,14 +1202,19 @@ export async function stopHooksForRepoTarget(args: {
       run.worktreeId === args.worktreeId &&
       run.hook.repoId === args.repoId,
   );
-  await cancelHookRuns(
-    (run) =>
-      run.scope.workspaceId === args.projectId &&
-      run.scope.worktreeId === args.worktreeId &&
-      run.scope.repoId === args.repoId,
-    runs,
-    'The repository was removed from this worktree.',
-  );
+  await Promise.all([
+    cancelHookRuns(
+      (run) =>
+        run.scope.workspaceId === args.projectId &&
+        run.scope.worktreeId === args.worktreeId &&
+        run.scope.repoId === args.repoId,
+      runs,
+      'The repository was removed from this worktree.',
+    ),
+    ...Array.from(daemonHookTeardowns, (handler) =>
+      handler.stopForRepoTarget(args),
+    ),
+  ]);
 }
 
 export async function stopHooksForWorktree(args: {
@@ -1112,21 +1225,30 @@ export async function stopHooksForWorktree(args: {
     (run) =>
       run.projectId === args.projectId && run.worktreeId === args.worktreeId,
   );
-  await cancelHookRuns(
-    (run) =>
-      run.scope.workspaceId === args.projectId &&
-      run.scope.worktreeId === args.worktreeId,
-    runs,
-    'The worktree is closing.',
-  );
+  await Promise.all([
+    cancelHookRuns(
+      (run) =>
+        run.scope.workspaceId === args.projectId &&
+        run.scope.worktreeId === args.worktreeId,
+      runs,
+      'The worktree is closing.',
+    ),
+    ...Array.from(daemonHookTeardowns, (handler) =>
+      handler.stopForWorktree(args),
+    ),
+  ]);
 }
 
 export function stopAllRunningHooks(): void {
   const runs = registeredRunsWhere(() => true);
-  if (runs.length === 0) return;
-  void cancelHookRuns(() => true, runs, 'The app is shutting down.').catch(
-    () => {},
-  );
+  if (runs.length > 0) {
+    void cancelHookRuns(() => true, runs, 'The app is shutting down.').catch(
+      () => {},
+    );
+  }
+  for (const handler of daemonHookTeardowns) {
+    void handler.stopAll().catch(() => {});
+  }
 }
 
 /**
@@ -1135,16 +1257,21 @@ export function stopAllRunningHooks(): void {
  * after the restart (CAN-4145).
  */
 export function holdHooksForShutdown(): void {
+  hooksHeldForShutdown = true;
   try {
     getHookInitiatedWork().stopStarting();
   } catch {
     // No runtime is accepting work, so nothing can start.
   }
   const runs = registeredRunsWhere((run) => run.running);
-  if (runs.length === 0) return;
-  void cancelHookRuns(
-    (run) => run.started,
-    runs,
-    'The app is shutting down.',
-  ).catch(() => {});
+  if (runs.length > 0) {
+    void cancelHookRuns(
+      (run) => run.started,
+      runs,
+      'The app is shutting down.',
+    ).catch(() => {});
+  }
+  for (const handler of daemonHookTeardowns) {
+    void handler.stopAll().catch(() => {});
+  }
 }

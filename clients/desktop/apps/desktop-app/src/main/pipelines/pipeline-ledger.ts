@@ -1,10 +1,8 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { WorkerPipelineOwnerLedgerOperation } from '@canopy/protocol/canopy-core';
 import { BRAND } from '@canopy/brand/current';
-import {
-  CANOPY_INJECTED_TOOL_REGISTRY,
-  CANOPY_MCP_TOOL_TIMEOUT_MS,
-} from '@canopy/execution-engine/lib/canopy-injected-tools';
+import { CANOPY_INJECTED_TOOL_REGISTRY } from '@canopy/execution-engine/lib/canopy-injected-tools';
+import { CANOPY_MCP_TOOL_TIMEOUT_MS } from '@canopy/execution-engine/lib/canopy-injected-tool-surfaces';
 import type {
   ApprovalRule,
   ApprovalCheck,

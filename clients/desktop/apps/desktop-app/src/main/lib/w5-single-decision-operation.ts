@@ -4,7 +4,7 @@ import {
   type W5SingleDecisionInput,
   type W5SingleDecisionOperation,
 } from '@canopy/core-runtime/node/w5/single-decision-operation';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { w5DaemonReceiptCaller } from '@canopy/core-runtime/node/w5/workspace-metadata/receipt-caller';
 import { IdentifierValidationError } from './validation';
 import type { W5CommitOptions } from './w5-commit-scope';

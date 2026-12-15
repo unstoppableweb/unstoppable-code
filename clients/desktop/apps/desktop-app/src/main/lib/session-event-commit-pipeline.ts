@@ -22,7 +22,7 @@
  *   ({@link SessionEventCommitPipeline.drained}) and then runs alone, so it
  *   reads and changes the turn's state exactly as before.
  */
-import { hasErroredToolResult } from './tool-result-entries';
+import { hasErroredToolResult } from '@canopy/desktop-shared/node/lib/tool-result-entries';
 import { isRecord } from './type-guards';
 
 /** Codex item events streamed inside a turn. */

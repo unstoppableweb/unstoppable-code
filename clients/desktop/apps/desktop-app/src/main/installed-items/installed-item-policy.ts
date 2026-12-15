@@ -7,7 +7,7 @@ import {
 import type { PreferencesData } from '@canopy/desktop-shared/types';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { loadMarketplacesCacheOnly } from '../plugins/plugin-service';
-import { readClaudeDisabledInstalledPlugins } from '../plugins/claude-enabled-plugins';
+import { readClaudeDisabledInstalledPlugins } from '@canopy/execution-engine/node/claude/claude-enabled-plugins';
 import { listCodexPlugins } from '../plugins/codex-marketplace-service';
 import { withOptionalCodex } from '../codex/codex-executable-availability';
 import {

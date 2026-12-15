@@ -400,13 +400,21 @@ export const pipelineInstallJournalEnvironment: PipelineInstallJournalEnvironmen
   finalizeCommittedImportReceipt: (commitReceiptCiphertext, context) =>
     finalizeDesktopCommittedImportReceipt(commitReceiptCiphertext, context),
   installRecords: {
-    storePath: () => getPipelinePackageInstallStorePath(),
-    find: (storePath, owner) =>
-      findCapabilityPackageInstallByOwner(storePath, owner),
-    upsert: (storePath, record) =>
-      upsertCapabilityPackageInstall(storePath, record),
-    remove: (storePath, owner) =>
-      removeCapabilityPackageInstall(storePath, owner),
+    find: (owner) =>
+      findCapabilityPackageInstallByOwner(
+        getPipelinePackageInstallStorePath(),
+        owner,
+      ),
+    upsert: (record) =>
+      upsertCapabilityPackageInstall(
+        getPipelinePackageInstallStorePath(),
+        record,
+      ),
+    remove: (owner) =>
+      removeCapabilityPackageInstall(
+        getPipelinePackageInstallStorePath(),
+        owner,
+      ),
   },
   installReceipts: (accountId) => createResourceInstallReceiptsStore(accountId),
   isInstallReceipt: (value) => isInstallReceipt(value),

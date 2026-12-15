@@ -144,20 +144,12 @@ import {
   RocketLaunchIcon,
   TemporaryMultiRepoIcon,
   SplitIcon,
-  ShareIcon,
   SplitPrIcon,
   TrashIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { CHAT_UNIT_LABEL_PLURAL } from '@canopy/protocol';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { useSplitPrReadiness } from '@/hooks/useSplitPrReadiness';
-import { useSharedContainerEntryPointVisible } from '@/hooks/useSharedContainerEntryPointVisible';
-import { subscribeToSharedContainerInviteRequests } from '@/lib/sharedContainerInviteEvents';
-import {
-  sharedWorktreeKey,
-  useSharedContainersStore,
-} from '@/stores/sharedContainersStore';
-import { InviteTeammateModal } from '@/components/shared/InviteTeammateModal';
 import { SPLIT_PR_BLOCKER_COPY } from '@/lib/splitPrEligibilityInputs';
 import {
   buildIdleWatcherChatRows,
@@ -680,34 +672,6 @@ function WorktreeItemContent({
   // (kept for the retention window) or Archive (kept until deleted).
   const [removalMode, setRemovalMode] = useState<WorktreeRemovalMode>('delete');
   const [showBranchesModal, setShowBranchesModal] = useState(false);
-  const [showInviteTeammateModal, setShowInviteTeammateModal] = useState(false);
-  const sharedContainerInviteVisible = useSharedContainerEntryPointVisible();
-  // Scalar selector: a boolean, never a fresh object, so a long sidebar list
-  // does not re-render on unrelated shared-container store updates.
-  const isSharedWithTeammates = useSharedContainersStore((s) =>
-    Boolean(s.sharedWorktrees[sharedWorktreeKey(projectId, worktree.uuid)]),
-  );
-  useEffect(() => {
-    if (pinnedCopy || !sharedContainerInviteVisible) return;
-    const matchesThisRow = (request: {
-      projectId: string;
-      worktreeId: string;
-      containerType: string;
-    }): boolean =>
-      request.projectId === projectId &&
-      request.worktreeId === worktree.uuid &&
-      request.containerType === 'CODE_WORKTREE';
-    return subscribeToSharedContainerInviteRequests(
-      (request) => {
-        if (!matchesThisRow(request)) return false;
-        setShowInviteTeammateModal(true);
-        return true;
-      },
-      (request) => {
-        if (!matchesThisRow(request)) setShowInviteTeammateModal(false);
-      },
-    );
-  }, [pinnedCopy, projectId, sharedContainerInviteVisible, worktree.uuid]);
   const [pendingBranchInfoRename, setPendingBranchInfoRename] =
     useState<WorktreeBranchInfoDialogPendingRename | null>(null);
   const [pendingBranchInfoLabelEdit, setPendingBranchInfoLabelEdit] =
@@ -1726,15 +1690,6 @@ function WorktreeItemContent({
         testId: automationId('worktree-actions-menu-info'),
       },
     ];
-    if (sharedContainerInviteVisible) {
-      items.push({
-        key: 'invite',
-        label: 'Share',
-        icon: <ShareIcon />,
-        onSelect: (): void => setShowInviteTeammateModal(true),
-        testId: automationId('worktree-actions-menu-invite'),
-      });
-    }
     if (onLaunch) {
       items.push({
         key: 'launch',
@@ -2338,9 +2293,6 @@ function WorktreeItemContent({
         hasMismatch={hasMismatch}
         setupPhase={sharedSetupPhase}
         lastKnownPrStatus={lastKnownPrStatus}
-        sharedWithTeammates={
-          sharedContainerInviteVisible && isSharedWithTeammates
-        }
         pinnedToTop={worktree.pinned === true}
         // Early access: the idle row shows its last-activity age, the same
         // watermark the Last updated sort uses.
@@ -2484,18 +2436,6 @@ function WorktreeItemContent({
             setRemovalMode('delete');
           }}
           onConfirm={confirmRemoval}
-        />
-      )}
-
-      {showInviteTeammateModal && (
-        <InviteTeammateModal
-          projectId={projectId}
-          worktreeId={worktree.uuid}
-          containerType="CODE_WORKTREE"
-          containerName={displayBranch}
-          onClose={() => {
-            setShowInviteTeammateModal(false);
-          }}
         />
       )}
 

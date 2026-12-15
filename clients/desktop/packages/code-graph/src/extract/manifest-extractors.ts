@@ -80,7 +80,9 @@ function parseJsonOrThrow(source: string, relativePath: string): unknown {
   }
 }
 
-function buildFileSymbol(input: NonCodeExtractorInput): CodeGraphSymbolRecord {
+export function buildFileSymbol(
+  input: NonCodeExtractorInput,
+): CodeGraphSymbolRecord {
   const fileId = fileRowId(input.repoId, input.relativePath);
   const qualifiedName = fileQualifiedName(input.relativePath);
   return {
@@ -124,7 +126,7 @@ function buildFileRecord(
   };
 }
 
-function countNewlinesBefore(source: string, index: number): number {
+export function countNewlinesBefore(source: string, index: number): number {
   let count = 0;
   for (let i = 0; i < index; i += 1) {
     if (source.charCodeAt(i) === 10) {

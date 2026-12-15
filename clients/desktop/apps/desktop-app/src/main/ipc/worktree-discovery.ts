@@ -21,10 +21,10 @@ import {
   type WorktreeDiscoveryRequest,
 } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
-import { discoverCodexWorktreeEnvironment } from '../agents/codex-discovery';
+import { discoverCodexWorktreeEnvironment } from '@canopy/core-runtime/node/agent/providers/codex';
 import { discoverWorktreeEnvironment } from '../agents/sdk-discovery';
-import type { ClaudeModLaunchPluginRequest } from '../agents/claude-mod-admission-launch';
-import { resolveClaudeCompatibleInvocation } from '../ollama/claude-compatible';
+import type { ClaudeModLaunchPluginRequest } from '@canopy/desktop-shared/node/claude/claude-mod-admission-launch';
+import { resolveClaudeCompatibleInvocation } from '@canopy/desktop-shared/node/claude/ollama-claude-compatible';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { ensureAppAdvisorHomeScaffold } from '../lib/app-advisor-workspace';
 import { sendToWindow, type SendableBrowserWindow } from '../lib/window-send';

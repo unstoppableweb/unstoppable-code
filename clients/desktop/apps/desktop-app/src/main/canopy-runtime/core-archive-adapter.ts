@@ -1,12 +1,10 @@
-import {
-  CanopyOperationError,
-  type CanopyHandlerContext,
-} from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { type CanopyHandlerContext } from '@canopy/core-runtime';
 import type {
   ArchiveContainerSummary,
   ArchiveChatGetResult,
 } from '@canopy/protocol/canopy-core';
-import { KeyedOutcomes } from '@canopy/core-runtime/node/operations';
+import { KeyedOutcomes } from '@canopy/core-runtime/node/operations/keyed-outcomes';
 import { sanitizePersistedChatMessages } from '@canopy/agent-transcript/lib/message-sanitization';
 import { serializeLegacyChatHistoryMessage } from '@canopy/desktop-shared/lib/chat-history-serialization';
 import type {

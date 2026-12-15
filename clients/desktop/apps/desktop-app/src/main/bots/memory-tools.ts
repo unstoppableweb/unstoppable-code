@@ -4,7 +4,7 @@ import {
   saveBotChatMemoryInputSchema,
   searchMemoryInputSchema,
 } from '@canopy/agent-actions';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   MEMORY_GRANTS,
   type CanopyCallerDescriptor,

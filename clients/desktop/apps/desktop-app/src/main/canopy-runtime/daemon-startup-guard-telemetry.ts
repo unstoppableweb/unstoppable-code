@@ -2,7 +2,7 @@ import { createDesktopInstrumentationOperationKey } from '@canopy/desktop-instru
 import {
   startDesktopOperation,
   succeedDesktopOperation,
-} from '@canopy/desktop-instrumentation/electron/main';
+} from '@canopy/desktop-instrumentation/node';
 import type { CanopyStartupGuardRecovery } from '@canopy/core-transport/node';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import {

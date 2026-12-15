@@ -646,6 +646,7 @@ export function useMcpNeedsYouHost({
           (curatedError === null &&
             curatedServers.some((entry): boolean => entry.key === serverKey) &&
             hasConnectTarget(serverKey))),
+      connectorsLoaded: catalogReady,
       openAccount,
       canSignIn: (connectionId): boolean => {
         if (!curatedAccounts.has(connectionId)) return true;

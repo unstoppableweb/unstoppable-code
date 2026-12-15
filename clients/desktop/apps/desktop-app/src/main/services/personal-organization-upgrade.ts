@@ -372,7 +372,7 @@ export function createPersonalOrganizationUpgradeService(
             (w) => w.workspaceId === entry.workspaceId,
           );
           if (!workspace) {
-            if (invalidConfig) return endInvalidConfig([entry]);
+            if (invalidConfig) return await endInvalidConfig([entry]);
             entry.outcome = 'workspace-not-found';
             delete entry.reason;
             await save();

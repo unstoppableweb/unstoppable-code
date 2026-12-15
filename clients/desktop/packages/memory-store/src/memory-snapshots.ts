@@ -212,6 +212,14 @@ export async function listLocalMemorySnapshots(
   return summaries;
 }
 
+/** The snapshot a read named has no readable manifest. */
+export class LocalMemorySnapshotNotFoundError extends Error {
+  constructor() {
+    super("Couldn't find that memory snapshot.");
+    this.name = 'LocalMemorySnapshotNotFoundError';
+  }
+}
+
 export async function readLocalMemorySnapshot(
   scopeDir: string,
   id: string,
@@ -222,7 +230,7 @@ export async function readLocalMemorySnapshot(
   }
   const manifest = await readManifest(scopeDir, id, dataDir);
   if (manifest === null) {
-    throw new Error("Couldn't find that memory snapshot.");
+    throw new LocalMemorySnapshotNotFoundError();
   }
   const root = join(snapshotsDir(scopeDir), id);
   const requiredText = async (path: string): Promise<string> => {

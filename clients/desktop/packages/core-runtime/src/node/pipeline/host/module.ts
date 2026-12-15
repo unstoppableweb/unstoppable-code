@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   WORKER_PIPELINE_INSTRUCTION_DEFINITIONS,
   WORKER_PIPELINE_LIST_LIMIT_MAX,
@@ -14,14 +15,28 @@ import {
   type WorkerPipelineExecutionHandoffExportResult,
   type WorkerPipelineExecutionHandoffImportParams,
   type WorkerPipelineExecutionHandoffImportResult,
+  type WorkerPipelineExecutionResumeParams,
+  type WorkerPipelineExecutionRetryParams,
   type WorkerPipelineExecutionTranscriptExportParams,
   type WorkerPipelineExecutionTranscriptExportResult,
+  type WorkerPipelineControlResult,
+  type WorkerPipelineRecoveryCheckpointResult,
+  type WorkerPipelineRecoverySweepParams,
+  type WorkerPipelineRecoverySweepResult,
+  type WorkerPipelineMatrixJobRetryParams,
+  type WorkerPipelineMatrixVariantCancelParams,
+  type CanopyHostExecution,
 } from '@canopy/protocol/canopy-core';
+import { stableStringify } from '@canopy/protocol/plans';
 import {
   defineRuntimeModule,
   type RuntimeModule,
 } from '../../../kernel/runtime-profile-graph';
-import type { CanopyRuntimeHandlerMaps } from '../../../runtime/types';
+import { CanopyOperationError } from '../../../runtime/errors';
+import type {
+  CanopyHandlerContext,
+  CanopyRuntimeHandlerMaps,
+} from '../../../runtime/types';
 import type { ExecutionSecretSource } from '../../execution-secrets';
 import {
   createPipelineOwnerChannel,
@@ -34,6 +49,7 @@ import {
 import {
   createWorkerPipelineHandlers,
   pipelineCapabilitiesRefusedError,
+  pipelineControlRequestReusedError,
   pipelineDataBusyError,
   pipelineExecutionNotFoundError,
   pipelineHandoffBusyError,
@@ -41,14 +57,14 @@ import {
 } from '../execution/worker-pipelines';
 import {
   PipelineHostSupervisor,
+  type ControlSecretEnv,
   type PipelineHostSupervisorOptions,
 } from './supervisor';
 
 /**
  * Every `worker.pipeline.*` operation a supervised pipeline host serves
  * (CAN-5086): the daemon's set, which a cloud runner serves too (CAN-6173).
- * The daemon serves no recovery control, sweep or checkpoint (D10): the app
- * that started a run resumes it.
+ * Only the daemon adds the host-local control and owner recovery operations.
  */
 export const PIPELINE_HOST_DEFINITIONS = {
   queries: {
@@ -80,6 +96,31 @@ export const PIPELINE_HOST_DEFINITIONS = {
     'worker.pipeline.hostRequests':
       WORKER_PIPELINE_STREAM_DEFINITIONS['worker.pipeline.hostRequests'],
   },
+};
+
+/**
+ * The execution-control operations the daemon also serves for daemon-started
+ * runs (CAN-9910 S3). The cloud runner serves them too under
+ * {@link PIPELINE_RUNNER_DEFINITIONS}; the daemon exposes them when
+ * {@link PipelineHostModuleOptions.serveControls} is true.
+ */
+export const PIPELINE_HOST_CONTROL_DEFINITIONS = {
+  'worker.pipeline.execution.resume':
+    WORKER_PIPELINE_INSTRUCTION_DEFINITIONS['worker.pipeline.execution.resume'],
+  'worker.pipeline.execution.retry':
+    WORKER_PIPELINE_INSTRUCTION_DEFINITIONS['worker.pipeline.execution.retry'],
+  'worker.pipeline.matrixJob.retry':
+    WORKER_PIPELINE_INSTRUCTION_DEFINITIONS['worker.pipeline.matrixJob.retry'],
+  'worker.pipeline.matrixVariant.cancel':
+    WORKER_PIPELINE_INSTRUCTION_DEFINITIONS[
+      'worker.pipeline.matrixVariant.cancel'
+    ],
+  'worker.pipeline.recovery.checkpoint':
+    WORKER_PIPELINE_INSTRUCTION_DEFINITIONS[
+      'worker.pipeline.recovery.checkpoint'
+    ],
+  'worker.pipeline.recovery.sweep':
+    WORKER_PIPELINE_INSTRUCTION_DEFINITIONS['worker.pipeline.recovery.sweep'],
 };
 
 /**
@@ -143,6 +184,13 @@ export interface PipelineHostModuleOptions {
   readonly journal?: PipelineEventJournal;
   /** Phase 5, after the supervisor stopped: stops what its hosts ran on. */
   readonly stopHosts?: () => Promise<void>;
+  /**
+   * Serve the execution-control operations in
+   * {@link PIPELINE_HOST_CONTROL_DEFINITIONS}: resume, retry, matrixJob.retry,
+   * matrixVariant.cancel, and the desktop owner's sweep and checkpoint.
+   * Cloud runners keep their own operation set.
+   */
+  readonly serveControls?: boolean;
   /**
    * Serve a cloud runner's own operations under
    * {@link PIPELINE_RUNNER_DEFINITIONS}: one run's checkpoint (CAN-6199),
@@ -255,6 +303,90 @@ export interface PipelineHostModule {
   readonly owner: PipelineOwnerChannel;
 }
 
+type WithReceipt<Result> = (
+  operation: string,
+  params: { readonly requestId: string },
+  run: () => Promise<Result>,
+) => Promise<Result>;
+
+/** Aborts when the call does or once its `deadlineAt` passes. */
+function callEndSignal(context: CanopyHandlerContext): AbortSignal {
+  const { deadlineAt } = context.metadata;
+  const deadline = deadlineAt === undefined ? NaN : Date.parse(deadlineAt);
+  if (Number.isNaN(deadline)) return context.signal;
+  return AbortSignal.any([
+    context.signal,
+    AbortSignal.timeout(Math.max(0, deadline - Date.now())),
+  ]);
+}
+
+// Share concurrent sends and replay bounded successful outcomes after a lost
+// reply. Digest the canonical request so a sweep never retains an ID batch.
+function createReceipts<Result>(conflict: () => Error): WithReceipt<Result> {
+  interface ReceiptEntry {
+    fingerprint: string;
+    result: Result;
+  }
+  interface InFlightEntry {
+    fingerprint: string;
+    promise: Promise<Result>;
+  }
+  const RECEIPTS_MAX = 256;
+  const receipts = new Map<string, ReceiptEntry>();
+  const inFlight = new Map<string, InFlightEntry>();
+  return (
+    operation: string,
+    params: { readonly requestId: string },
+    run: () => Promise<Result>,
+  ): Promise<Result> => {
+    const { requestId } = params;
+    // Transport metadata (`_meta`) may differ on a lost-reply resend; every
+    // other parameter is part of the request's identity.
+    const fingerprint = createHash('sha256')
+      .update(
+        stableStringify({
+          operation,
+          params: Object.fromEntries(
+            Object.entries(params).filter(([name]) => name !== '_meta'),
+          ),
+        }),
+      )
+      .digest('hex');
+    const known = receipts.get(requestId) ?? inFlight.get(requestId);
+    if (known && known.fingerprint !== fingerprint)
+      return Promise.reject(conflict());
+    const cached = receipts.get(requestId);
+    if (cached) return Promise.resolve(cached.result);
+    const existing = inFlight.get(requestId);
+    if (existing) return existing.promise;
+    const p = run().then(
+      (result) => {
+        inFlight.delete(requestId);
+        receipts.set(requestId, { fingerprint, result });
+        if (receipts.size > RECEIPTS_MAX) {
+          const oldest = receipts.keys().next();
+          if (!oldest.done) receipts.delete(oldest.value);
+        }
+        return result;
+      },
+      (err: unknown) => {
+        inFlight.delete(requestId);
+        throw err;
+      },
+    );
+    inFlight.set(requestId, { fingerprint, promise: p });
+    return p;
+  };
+}
+
+function recoveryRequestConflict(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'conflict',
+    message: 'This request ID was already used for a different request.',
+    retry: { kind: 'never' },
+  });
+}
+
 /**
  * `worker.pipeline.*` over a supervised pipeline host: the composition the
  * daemon (CAN-5086) and the cloud runner (CAN-6173, decision P1) share. Phase
@@ -327,6 +459,89 @@ export function createPipelineHostModule(
       throw pipelineHandoffBusyError();
     return current !== null;
   };
+  const withReceipt = createReceipts<WorkerPipelineControlResult>(
+    pipelineControlRequestReusedError,
+  );
+  const withCheckpoint = createReceipts<WorkerPipelineRecoveryCheckpointResult>(
+    recoveryRequestConflict,
+  );
+  const withSweep = createReceipts<WorkerPipelineRecoverySweepResult>(
+    recoveryRequestConflict,
+  );
+  // TODO CAN-9910 S4: add replay authorization (definition existence, worktree
+  // split-lock, target validation) before each controlLocalRun call. The daemon
+  // host cannot call authorizePipelineReplay (Electron-specific); authorization
+  // data must be passed with the control request or the daemon must implement
+  // its own equivalent policy checks (finding CAN-9910 S3 #4).
+  // A control's secrets come only with the control, redeemed by its owner
+  // for this control; no launch's earlier secrets are replayed (CAN-9910 S3).
+  type ControlContext = {
+    readonly signal: AbortSignal;
+    readonly execution?: CanopyHostExecution;
+  };
+  const secretsOf = (context: ControlContext): ControlSecretEnv =>
+    context.execution?.pipelineControl;
+  const controlHandlers = options.serveControls
+    ? {
+        'worker.pipeline.execution.resume': (
+          params: WorkerPipelineExecutionResumeParams,
+          context: ControlContext,
+        ): Promise<WorkerPipelineControlResult> =>
+          withReceipt('worker.pipeline.execution.resume', params, () =>
+            supervisor.controlLocalRun(
+              { operation: 'worker.pipeline.execution.resume', params },
+              context.signal,
+              secretsOf(context),
+            ),
+          ),
+        'worker.pipeline.execution.retry': (
+          params: WorkerPipelineExecutionRetryParams,
+          context: ControlContext,
+        ): Promise<WorkerPipelineControlResult> =>
+          withReceipt('worker.pipeline.execution.retry', params, () =>
+            supervisor.controlLocalRun(
+              { operation: 'worker.pipeline.execution.retry', params },
+              context.signal,
+              secretsOf(context),
+            ),
+          ),
+        'worker.pipeline.matrixJob.retry': (
+          params: WorkerPipelineMatrixJobRetryParams,
+          context: ControlContext,
+        ): Promise<WorkerPipelineControlResult> =>
+          withReceipt('worker.pipeline.matrixJob.retry', params, () =>
+            supervisor.retryJobLocal(
+              params,
+              context.signal,
+              secretsOf(context),
+            ),
+          ),
+        'worker.pipeline.matrixVariant.cancel': (
+          params: WorkerPipelineMatrixVariantCancelParams,
+          context: ControlContext,
+        ): Promise<WorkerPipelineControlResult> =>
+          withReceipt('worker.pipeline.matrixVariant.cancel', params, () =>
+            supervisor.cancelVariantLocal(
+              params,
+              context.signal,
+              secretsOf(context),
+            ),
+          ),
+        'worker.pipeline.recovery.checkpoint': (
+          params: { requestId: string },
+          context: CanopyHandlerContext,
+        ): Promise<WorkerPipelineRecoveryCheckpointResult> =>
+          withCheckpoint('worker.pipeline.recovery.checkpoint', params, () =>
+            supervisor.checkpointOwner(callEndSignal(context)),
+          ),
+        'worker.pipeline.recovery.sweep': (
+          params: WorkerPipelineRecoverySweepParams,
+        ): Promise<WorkerPipelineRecoverySweepResult> =>
+          withSweep('worker.pipeline.recovery.sweep', params, () =>
+            supervisor.sweep(params),
+          ),
+      }
+    : null;
   const runnerOperations = options.runnerOperations;
   const runnerHandlers: PipelineRunnerOnlyHandlers | null = runnerOperations
     ? {
@@ -410,7 +625,21 @@ export function createPipelineHostModule(
             instructions: { ...handlers.instructions, ...runnerHandlers },
           },
         }
-      : { definitions: PIPELINE_HOST_DEFINITIONS, handlers }),
+      : controlHandlers
+        ? {
+            definitions: {
+              ...PIPELINE_HOST_DEFINITIONS,
+              instructions: {
+                ...PIPELINE_HOST_DEFINITIONS.instructions,
+                ...PIPELINE_HOST_CONTROL_DEFINITIONS,
+              },
+            },
+            handlers: {
+              ...handlers,
+              instructions: { ...handlers.instructions, ...controlHandlers },
+            },
+          }
+        : { definitions: PIPELINE_HOST_DEFINITIONS, handlers }),
   });
   return { module, handlers, runnerHandlers, supervisor, owner };
 }

@@ -1,19 +1,11 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
 import { configureCodexAppServerProcessRegistry } from '@canopy/execution-engine/node/agent-host/process/codex-app-server-process-registry';
-import { getCodexAppServerPidsFilePath } from '../lib/paths';
+import { daemonProcessPidStore } from '../agents/claude-process-registry';
 import { killChildProcessGroup } from '../lib/process-kill';
 
-// The registry moved to the execution engine (CAN-6995); Electron main keeps its PID file and process-group kill here.
+// The registry moved to the execution engine (CAN-6995). Its PID records live
+// on core-daemon, their single writer (CAN-9909); main keeps its process-group kill.
 configureCodexAppServerProcessRegistry({
-  store: {
-    read: () => readFile(getCodexAppServerPidsFilePath(), 'utf8'),
-    write: async (text) => {
-      const filePath = getCodexAppServerPidsFilePath();
-      await mkdir(dirname(filePath), { recursive: true });
-      await writeFile(filePath, text, 'utf8');
-    },
-  },
+  store: daemonProcessPidStore('codex_app_server'),
   killChildProcessGroup,
 });
 

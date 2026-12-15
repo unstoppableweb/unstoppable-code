@@ -87,7 +87,6 @@ import {
   worktreeIdForSavedReference,
   worktreeSavedReferences,
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
-import { sharedContainerOwnerKey } from '../shared-containers/owner-scope';
 import {
   MAX_TELEMETRY_ATTENTION_PER_REQUEST,
   MAX_TELEMETRY_CLIENT_ID_LENGTH,
@@ -261,7 +260,7 @@ export const TELEMETRY_SYNC_DEBOUNCE_MS = 60_000;
  * The debounce used to be the only delay in the system, so a batch the server
  * could never accept was re-sent every 60 seconds forever — in staging that was
  * 52-59 identical `P2020`s per hour, all day. The ladder mirrors
- * `ai-gateway-models/service.ts` and caps at 15 minutes; the first entry is
+ * core-runtime `model-gateway-catalog/service.ts` and caps at 15 minutes; the first entry is
  * deliberately `TELEMETRY_SYNC_DEBOUNCE_MS` so a single blip retries on the
  * normal cadence and only a sustained outage backs off.
  */
@@ -488,14 +487,9 @@ interface SyncMapWorktree {
   // Keyed by target key (`scopeTargetKey`): 'private' | `team:<id>` | `org:<id>`.
   targets: Record<string, SyncMapTarget>;
   /**
-   * First server worktree chosen as the shared-container identity for each org.
-   * Target maps accumulate as telemetry scope changes; freezing the first
-   * usable id prevents a later, higher-priority target from orphaning grants
-   * that are unique by server worktree id.
-   *
-   * Keyed by organization id, or by `PERSONAL_SHARED_CONTAINER_OWNER_KEY`
-   * (`'personal'`, never a UUID) for a personal container, which anchors to
-   * the user-owned `private` target.
+   * Server worktree ids earlier builds froze as shared-container identities,
+   * keyed by organization id or `'personal'`. Nothing reads them now; the
+   * field stays so a saved map keeps loading and round-trips unchanged.
    */
   sharedContainerAnchors?: Record<string, string>;
 }
@@ -955,10 +949,6 @@ export class TelemetrySyncService {
   // Serializes disk writes and uploads so the queue/sync-map stay consistent.
   private ioChain: Promise<void> = Promise.resolve();
   private flushChain: Promise<void> = Promise.resolve();
-  private readonly sharedContainerAnchorReservations = new Map<
-    string,
-    Promise<boolean>
-  >();
 
   private unsubscribeObservability: (() => void) | null = null;
 
@@ -2511,107 +2501,6 @@ export class TelemetrySyncService {
     }
   }
 
-  /**
-   * Resolve the server telemetry worktree used as a shared-container anchor.
-   * This probe is deliberately read-only: opening or cancelling an invite
-   * must not freeze a fallback target before a grant actually exists.
-   *
-   * `organizationId` absent means a personal container. Its server worktree
-   * must be user-owned, so only the `private` target is a candidate; its
-   * anchor is stored under the personal owner key.
-   */
-  resolveServerWorktreeExternalId(
-    projectId: string,
-    worktreeId: string,
-    organizationId: string | undefined,
-    selectedOrganizationTeamIds: readonly string[] = [],
-  ): string | null {
-    const anchorKey = sharedContainerOwnerKey(organizationId);
-    const slotKey = this.syncMapWorktreeSlotKey(projectId, worktreeId);
-    const worktree = this.syncMap.workspaces[projectId]?.worktrees[slotKey];
-    const existingAnchor = worktree?.sharedContainerAnchors?.[anchorKey];
-    if (existingAnchor) return existingAnchor;
-    const targets = worktree?.targets;
-    const anchorsReservedByOtherOrganizations = new Set(
-      Object.entries(worktree?.sharedContainerAnchors ?? {})
-        .filter(([candidateAnchorKey]) => candidateAnchorKey !== anchorKey)
-        .map(([, externalId]) => externalId),
-    );
-    const selectedTeamExternalId =
-      organizationId === undefined
-        ? undefined
-        : [...selectedOrganizationTeamIds]
-            .sort()
-            .map((teamId) => targets?.[`team:${teamId}`]?.externalId)
-            .find(
-              (externalId): externalId is string =>
-                typeof externalId === 'string' &&
-                !anchorsReservedByOtherOrganizations.has(externalId),
-            );
-    const resolved = [
-      organizationId === undefined
-        ? undefined
-        : targets?.[`org:${organizationId}`]?.externalId,
-      selectedTeamExternalId,
-      targets?.private?.externalId,
-    ].find(
-      (externalId): externalId is string =>
-        typeof externalId === 'string' &&
-        !anchorsReservedByOtherOrganizations.has(externalId),
-    );
-    return resolved ?? null;
-  }
-
-  /**
-   * Reverse of {@link resolveServerWorktreeExternalId}: the whole
-   * `serverWorktreeExternalId -> local (projectId, worktreeId)` map for one
-   * organization, built in a single pass.
-   *
-   * This is the only supported form of the reverse mapping. Callers resolve a
-   * page of server containers at once, so they build this once and look up
-   * from it. The owned-target listing pages up to
-   * `MAX_OWNED_TARGET_PAGE_SIZE * MAX_OWNED_TARGET_MAX_PAGES` containers per
-   * organization and runs for every organization during startup hydration, all
-   * on the Electron main thread; a per-container scan made that
-   * O(worktrees x containers), while one index makes it
-   * O(worktrees + containers). Do not "simplify" this back into a scan per
-   * container, and do not reintroduce a single-lookup wrapper that rebuilds
-   * the whole index to answer one id.
-   *
-   * Only frozen `sharedContainerAnchors` are indexed, never the mutable
-   * `targets` map. An anchor is the identity a grant was actually created
-   * against, so matching it is exact, while matching a target would let
-   * ordinary telemetry scope churn attribute someone else's container to a
-   * local worktree. An id that is absent from the returned map is "not ours",
-   * which the caller must treat as a skip rather than as an error.
-   *
-   * Tie-break: if two local worktrees somehow anchored the same external id
-   * for the same organization, the first in workspace-then-worktree insertion
-   * order wins - which is why an existing key is never overwritten. That is
-   * exactly what a linear first-match scan over the same object graph returned.
-   */
-  buildLocalWorktreeIndexByServerExternalId(
-    organizationId: string | undefined,
-  ): ReadonlyMap<string, { projectId: string; worktreeId: string }> {
-    const anchorKey = sharedContainerOwnerKey(organizationId);
-    const index = new Map<string, { projectId: string; worktreeId: string }>();
-    for (const [projectId, workspace] of Object.entries(
-      this.syncMap.workspaces,
-    )) {
-      for (const [worktreeId, worktree] of Object.entries(
-        workspace.worktrees,
-      )) {
-        const anchor = worktree.sharedContainerAnchors?.[anchorKey];
-        if (anchor === undefined || index.has(anchor)) continue;
-        index.set(anchor, {
-          projectId,
-          worktreeId: worktreeIdForSavedReference(projectId, worktreeId),
-        });
-      }
-    }
-    return index;
-  }
-
   private syncMapWorktreeSlotKey(
     projectId: string,
     currentWorktreeId: string,
@@ -2626,185 +2515,6 @@ export class TelemetrySyncService {
       savedReferences.find(
         (savedWorktreeId) => worktrees?.[savedWorktreeId] !== undefined,
       ) ?? currentWorktreeId
-    );
-  }
-
-  /**
-   * Identify a permanent cross-organization anchor conflict after normal
-   * resolution has exhausted every eligible target. Returns null whenever the
-   * selected organization already owns an anchor or any candidate remains
-   * available, so callers do not mislabel ordinary sync lag as a conflict.
-   */
-  resolveSharedContainerAnchorConflictOrganizationId(
-    projectId: string,
-    worktreeId: string,
-    organizationId: string | undefined,
-    selectedOrganizationTeamIds: readonly string[] = [],
-  ): string | null {
-    const anchorKey = sharedContainerOwnerKey(organizationId);
-    const slotKey = this.syncMapWorktreeSlotKey(projectId, worktreeId);
-    const worktree = this.syncMap.workspaces[projectId]?.worktrees[slotKey];
-    if (!worktree || worktree.sharedContainerAnchors?.[anchorKey]) {
-      return null;
-    }
-    const candidates = (
-      organizationId === undefined
-        ? [worktree.targets?.private?.externalId]
-        : [
-            worktree.targets?.[`org:${organizationId}`]?.externalId,
-            ...[...selectedOrganizationTeamIds]
-              .sort()
-              .map(
-                (teamId) => worktree.targets?.[`team:${teamId}`]?.externalId,
-              ),
-            worktree.targets?.private?.externalId,
-          ]
-    ).filter((externalId): externalId is string => Boolean(externalId));
-    if (candidates.length === 0) return null;
-
-    const anchorsByExternalId = new Map(
-      Object.entries(worktree.sharedContainerAnchors ?? {})
-        .filter(([candidateAnchorKey]) => candidateAnchorKey !== anchorKey)
-        .map(([candidateOrganizationId, externalId]) => [
-          externalId,
-          candidateOrganizationId,
-        ]),
-    );
-    if (candidates.some((externalId) => !anchorsByExternalId.has(externalId))) {
-      return null;
-    }
-    return anchorsByExternalId.get(candidates[0]) ?? null;
-  }
-
-  /**
-   * Durably reserve the target immediately before creating a remote grant.
-   * Opening/cancelling remains read-only, while a process crash after this
-   * write can no longer strand a successful remote grant under a lost target.
-   */
-  async reserveSharedContainerAnchor(
-    projectId: string,
-    worktreeId: string,
-    organizationId: string | undefined,
-    externalId: string,
-  ): Promise<boolean> {
-    const anchorKey = sharedContainerOwnerKey(organizationId);
-    const reservationKey = JSON.stringify([projectId, worktreeId, anchorKey]);
-    // A failed writer rolls its optimistic in-memory anchor back. Later callers
-    // must wait for that outcome before deciding an anchor already exists;
-    // otherwise they can proceed to the remote mutation against an anchor that
-    // was never durably saved.
-    while (this.sharedContainerAnchorReservations.has(reservationKey)) {
-      try {
-        await this.sharedContainerAnchorReservations.get(reservationKey);
-      } catch {
-        // The waiting caller gets its own persistence attempt below.
-      }
-    }
-    const reservation = this.persistSharedContainerAnchorReservation(
-      projectId,
-      worktreeId,
-      anchorKey,
-      externalId,
-    );
-    this.sharedContainerAnchorReservations.set(reservationKey, reservation);
-    try {
-      return await reservation;
-    } finally {
-      if (
-        this.sharedContainerAnchorReservations.get(reservationKey) ===
-        reservation
-      ) {
-        this.sharedContainerAnchorReservations.delete(reservationKey);
-      }
-    }
-  }
-
-  private async persistSharedContainerAnchorReservation(
-    projectId: string,
-    worktreeId: string,
-    anchorKey: string,
-    externalId: string,
-  ): Promise<boolean> {
-    const slotKey = this.syncMapWorktreeSlotKey(projectId, worktreeId);
-    const worktree = this.syncMap.workspaces[projectId]?.worktrees[slotKey];
-    if (!worktree) {
-      throw new Error('Cannot persist an anchor for an unknown worktree.');
-    }
-    if (worktree.sharedContainerAnchors?.[anchorKey]) return false;
-    if (
-      Object.entries(worktree.sharedContainerAnchors ?? {}).some(
-        ([candidateAnchorKey, candidateExternalId]) =>
-          candidateAnchorKey !== anchorKey &&
-          candidateExternalId === externalId,
-      )
-    ) {
-      throw new Error(
-        'Cannot persist an anchor already reserved by another organization.',
-      );
-    }
-    const isKnownTarget = Object.values(worktree.targets).some(
-      (target) => target.externalId === externalId,
-    );
-    if (!isKnownTarget) {
-      throw new Error('Cannot persist an anchor for an unknown sync target.');
-    }
-    const hadAnchors = worktree.sharedContainerAnchors !== undefined;
-    worktree.sharedContainerAnchors ??= {};
-    worktree.sharedContainerAnchors[anchorKey] = externalId;
-    try {
-      await this.saveSyncMap();
-    } catch (error) {
-      delete worktree.sharedContainerAnchors[anchorKey];
-      if (
-        !hadAnchors &&
-        Object.keys(worktree.sharedContainerAnchors).length === 0
-      ) {
-        delete worktree.sharedContainerAnchors;
-      }
-      throw error;
-    }
-    return true;
-  }
-
-  /** Release a reservation after the remote grant is known not to exist. */
-  async releaseSharedContainerAnchor(
-    projectId: string,
-    worktreeId: string,
-    organizationId: string | undefined,
-    externalId: string,
-  ): Promise<void> {
-    const anchorKey = sharedContainerOwnerKey(organizationId);
-    const slotKey = this.syncMapWorktreeSlotKey(projectId, worktreeId);
-    const worktree = this.syncMap.workspaces[projectId]?.worktrees[slotKey];
-    const anchors = worktree?.sharedContainerAnchors;
-    if (!worktree || anchors?.[anchorKey] !== externalId) return;
-    delete anchors[anchorKey];
-    if (Object.keys(anchors).length === 0) {
-      delete worktree.sharedContainerAnchors;
-    }
-    try {
-      await this.saveSyncMap();
-    } catch (error) {
-      worktree.sharedContainerAnchors ??= {};
-      worktree.sharedContainerAnchors[anchorKey] = externalId;
-      throw error;
-    }
-  }
-
-  /**
-   * Owner keys (organization ids, or the personal owner key) that already
-   * anchor a shared container for this worktree, in the order they were
-   * first reserved. The first shared container fixes a worktree's owner, so
-   * eligibility reads this before offering an organization picker.
-   */
-  listSharedContainerAnchorKeys(
-    projectId: string,
-    worktreeId: string,
-  ): string[] {
-    const slotKey = this.syncMapWorktreeSlotKey(projectId, worktreeId);
-    return Object.keys(
-      this.syncMap.workspaces[projectId]?.worktrees[slotKey]
-        ?.sharedContainerAnchors ?? {},
     );
   }
 

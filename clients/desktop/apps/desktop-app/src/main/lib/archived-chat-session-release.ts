@@ -3,9 +3,9 @@ import type {
   ChatTabsFile,
 } from '@canopy/desktop-shared/types';
 import {
-  releaseChatSessionWhenIdle,
+  agentSessionRuntime,
   type IdleChatSessionReleaseDecision,
-} from '../agents/session-manager';
+} from '@canopy/core-runtime/node/agent/session';
 import { deferredToolsReloadCoordinator } from '../deferred-tools/reload-coordinator';
 import type { ChatScopeKey } from '../services/chat-state-contracts';
 
@@ -42,7 +42,7 @@ export function releaseArchivedChatSessionWhenIdle(
   target: ArchivedChatTarget,
   chatState: ArchivedChatStateReads,
 ): void {
-  releaseChatSessionWhenIdle(target, () =>
+  agentSessionRuntime().releaseChatSessionWhenIdle(target, () =>
     confirmArchivedChatRelease(target, chatState),
   );
 }

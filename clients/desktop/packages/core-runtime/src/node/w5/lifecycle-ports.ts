@@ -322,6 +322,19 @@ export type WorktreeRecoveryDecision =
       createdAt: string;
       /** A host path. */
       worktreePath: string;
+    }
+  | {
+      /**
+       * A member checkout repair or add-repository made, or repair verified,
+       * from `repositoryPath`: an existing `creation.checkouts` entry for
+       * `checkoutPath` naming another repository is rewritten to name it.
+       */
+      kind: 'recovery.record-checkout-repository';
+      createdAt: string;
+      /** A host path. */
+      checkoutPath: string;
+      /** A host path. */
+      repositoryPath: string;
     };
 
 /** The row decisions whose outcome is a `CoreWorktreeRecordOutcome`. */

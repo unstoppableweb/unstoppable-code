@@ -4,7 +4,7 @@ import {
   type AgentTranscriptReadOwner,
   type AgentTranscriptReadPort,
 } from '@canopy/agent-actions';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type { CanopyInjectedToolRuntime } from '../canopy-tools/core';
 import {
   agentActionCaller,

@@ -2,7 +2,9 @@
 
 import { toggledAccountSelection } from '../../capability/accountMcpRows';
 import {
+  PLUGINS_PICKER_CHANGED_NOTICE,
   PLUGINS_PICKER_SAVE_ERROR,
+  PluginsPickerDefaultsChangedError,
   PluginsPickerFooter,
 } from '../../capability/PluginsPickerFooter';
 import { Count } from '@canopy/ui-shared/primitives/Badge';
@@ -183,9 +185,18 @@ export interface RemoteControlPluginsPickerProps {
   /** The host records a failed load itself; the picker shows it unrecorded. */
   loadFailureRecorded?: boolean;
   brandDisplayName: string;
+  /** `base` names what the draft started from (CAN-9977). */
   onChange: (
     selections: RemoteControlChatTabPluginSelections,
+    base: PluginsPickerSaveBase,
   ) => void | Promise<void>;
+  /**
+   * The host's stamp of the project defaults `selections` was worked out
+   * from. The picker takes it with `selections` when its draft starts and
+   * hands it back on Save, so the host can refuse a save made against
+   * defaults that changed meanwhile (CAN-9977).
+   */
+  defaultsRevision?: string;
   /**
    * The host's `onChange` or `deferredTools.save` already records a failed
    * save before it rethrows. The failure banner still shows, but does not
@@ -241,11 +252,61 @@ export interface RemoteControlPluginsPickerProps {
   ownerDocument?: Document;
 }
 
+/** What a Save's draft started from, for the host's stale-save check. */
+export interface PluginsPickerSaveBase {
+  readonly defaultsRevision?: string;
+}
+
 interface PickerDraft {
   collectionIds: Set<string>;
   skillKeys: Set<string>;
   pluginKeys: Set<string>;
   mcpKeys: Set<string>;
+}
+
+function draftOf(
+  selections: RemoteControlChatTabPluginSelections,
+): PickerDraft {
+  return {
+    collectionIds: new Set(selections.collectionIds),
+    skillKeys: new Set(
+      selections.skillRefs.map((ref) => skillKey(ref.sourceId, ref.skillName)),
+    ),
+    pluginKeys: new Set(
+      selections.pluginRefs.map((ref) =>
+        pluginKey(ref.marketplaceId, ref.pluginName),
+      ),
+    ),
+    mcpKeys: new Set(
+      (selections.mcpServerRefs ?? []).map((ref) =>
+        mcpKey(ref.serverId, ref.configId),
+      ),
+    ),
+  };
+}
+
+/**
+ * The person's edits since `baseline` (what they checked and unchecked),
+ * applied to `fresh`, the selection as it now is (CAN-9977).
+ */
+function rebasedDraft(
+  fresh: PickerDraft,
+  baseline: PickerDraft,
+  draft: PickerDraft,
+): PickerDraft {
+  const rebase = (name: DraftSetName): Set<string> =>
+    new Set([
+      ...[...fresh[name]].filter(
+        (key) => draft[name].has(key) || !baseline[name].has(key),
+      ),
+      ...[...draft[name]].filter((key) => !baseline[name].has(key)),
+    ]);
+  return {
+    collectionIds: rebase('collectionIds'),
+    skillKeys: rebase('skillKeys'),
+    pluginKeys: rebase('pluginKeys'),
+    mcpKeys: rebase('mcpKeys'),
+  };
 }
 
 type DraftSetName = keyof PickerDraft;
@@ -805,6 +866,7 @@ const RemoteControlPluginsPickerContent = memo(
     loadFailureRecorded = false,
     brandDisplayName,
     onChange,
+    defaultsRevision,
     saveFailureRecorded = false,
     onOpen,
     ownerDocument,
@@ -926,32 +988,53 @@ const RemoteControlPluginsPickerContent = memo(
       ],
     );
 
+    // What the draft started from: the selection and the defaults stamp, read
+    // together from the same props (CAN-9977).
+    const baseKey = JSON.stringify([selections, defaultsRevision ?? null]);
+    const baseline = useRef<{
+      readonly key: string;
+      readonly draft: PickerDraft;
+      readonly defaultsRevision: string | undefined;
+    } | null>(null);
+    // A save was refused over changed defaults: when the host shows the chat
+    // anew, the person's edits move onto it instead of saving over it.
+    const [rebaseAfterFailure, setRebaseAfterFailure] = useState(false);
+    const [changedNotice, setChangedNotice] = useState(false);
     const initializeDraft = useCallback((): void => {
       generation.current += 1;
       savingRef.current = false;
       setSaving(false);
       setSaveError(false);
       setDraftAllowed(null);
-      setDraft({
-        collectionIds: new Set(selections.collectionIds),
-        skillKeys: new Set(
-          selections.skillRefs.map((ref) =>
-            skillKey(ref.sourceId, ref.skillName),
-          ),
-        ),
-        pluginKeys: new Set(
-          selections.pluginRefs.map((ref) =>
-            pluginKey(ref.marketplaceId, ref.pluginName),
-          ),
-        ),
-        mcpKeys: new Set(
-          (selections.mcpServerRefs ?? []).map((ref) =>
-            mcpKey(ref.serverId, ref.configId),
-          ),
-        ),
-      });
+      setRebaseAfterFailure(false);
+      setChangedNotice(false);
+      const started = draftOf(selections);
+      baseline.current = { key: baseKey, draft: started, defaultsRevision };
+      setDraft(started);
       onOpen?.();
-    }, [onOpen, selections]);
+    }, [onOpen, selections, baseKey, defaultsRevision]);
+    useEffect(() => {
+      const started = baseline.current;
+      if (
+        !open ||
+        !rebaseAfterFailure ||
+        draft === null ||
+        started === null ||
+        started.key === baseKey
+      )
+        return;
+      const fresh = draftOf(selections);
+      baseline.current = { key: baseKey, draft: fresh, defaultsRevision };
+      setDraft(rebasedDraft(fresh, started.draft, draft));
+      setRebaseAfterFailure(false);
+    }, [
+      open,
+      rebaseAfterFailure,
+      draft,
+      baseKey,
+      selections,
+      defaultsRevision,
+    ]);
     const wasOpen = useRef(false);
     useEffect(() => {
       if (open === wasOpen.current) return;
@@ -1275,9 +1358,16 @@ const RemoteControlPluginsPickerContent = memo(
       savingRef.current = true;
       setSaving(true);
       setSaveError(false);
+      setChangedNotice(false);
+      const startedRevision = baseline.current?.defaultsRevision;
       let pending: void | Promise<void>;
       try {
-        pending = onChange(next);
+        pending = onChange(
+          next,
+          startedRevision === undefined
+            ? {}
+            : { defaultsRevision: startedRevision },
+        );
       } catch {
         // A synchronous throw is a failed save too.
         savingRef.current = false;
@@ -1301,11 +1391,14 @@ const RemoteControlPluginsPickerContent = memo(
           setSaving(false);
           handleClose();
         },
-        () => {
+        (error: unknown) => {
           if (generation.current !== currentGeneration) return;
           savingRef.current = false;
           setSaving(false);
-          setSaveError(true);
+          const changed = error instanceof PluginsPickerDefaultsChangedError;
+          setSaveError(!changed);
+          setChangedNotice(changed);
+          setRebaseAfterFailure(changed);
         },
       );
     }, [
@@ -1499,6 +1592,16 @@ const RemoteControlPluginsPickerContent = memo(
                     className=""
                     error={PLUGINS_PICKER_SAVE_ERROR}
                   />
+                </div>
+              )}
+              {changedNotice && !saveError && (
+                <div className="pt-3">
+                  <Notice
+                    role="status"
+                    data-testid="remote-control-plugins-changed"
+                  >
+                    {PLUGINS_PICKER_CHANGED_NOTICE}
+                  </Notice>
                 </div>
               )}
               {!loading && !catalog && !loadError && (

@@ -5,14 +5,11 @@ import {
   type WorktreeSelection,
 } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
-import { isSameWorkspaceContext } from '@canopy/protocol/workspace-context';
 import { getSidebarScopingContext } from '@/components/sidebar/useSidebarScopingContext';
-import { sharedContainerHomeContext } from '@/lib/shared-containers/home-context';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useProjectsStore } from '@/stores/projectsStore';
-import { useSharedContainerReplicasStore } from '@/stores/sharedContainerReplicasStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { selectionBelongsToContext } from './standaloneChatSelection';
@@ -61,7 +58,6 @@ export function syncSelectionForContextChange(
     departing && selectionFitsContext(departing, previous) ? departing : null,
   );
   clearCurrentSelection();
-  closeShareViewerOutside(next);
   restoreSelectionForContext(nextKey, next);
 }
 
@@ -85,34 +81,6 @@ function selectionFitsContext(
     );
   }
   return selectionBelongsToContext(selection, projects, context);
-}
-
-/**
- * A share viewer shows one share's content; it is not part of the remembered
- * selection, so it closes whenever the entered context is not the share's
- * home context. An accepted share's home is the context it was accepted in
- * (its acceptance record), so a viewer opened in a round that classified an
- * organization share as direct stays open in that organization. Without a
- * record the access path decides: direct shares belong to Personal,
- * organization shares to the organization that shared them.
- */
-function closeShareViewerOutside(context: WorkspaceContext): void {
-  const replicas = useSharedContainerReplicasStore.getState();
-  const viewer = replicas.viewer;
-  if (viewer === null) {
-    return;
-  }
-  const { state, hydrated } = useWorkspaceContextStore.getState();
-  const home = sharedContainerHomeContext(
-    { access: viewer.access, organizationId: viewer.organizationId },
-    replicas.acceptedRecords[viewer.containerId],
-    // Memberships that have not loaded are not "no memberships".
-    hydrated ? state.organizations : undefined,
-  );
-  if (home !== null && isSameWorkspaceContext(context, home)) {
-    return;
-  }
-  replicas.closeViewer();
 }
 
 function clearCurrentSelection(): void {
@@ -153,22 +121,6 @@ function restoreSelectionForContext(
       restorationListeners.forEach((listener): void => listener());
       void restoreCoworkSelection(nextKey, restored).finally((): void => {
         pendingSelectionRestorations -= 1;
-        if (pendingSelectionRestorations === 0) {
-          const navigation = useNavigationStore.getState();
-          const request = navigation.pendingForkedContainerFocus;
-          const selected = useChatStore.getState().selectedWorktree;
-          // No consumer may remain mounted after a user deselects during
-          // restoration. Retire that request before a later visit can focus it.
-          if (
-            request !== undefined &&
-            (request.accountEpoch !==
-              useWorkspaceContextStore.getState().accountEpoch ||
-              request.page !== navigation.activePage ||
-              selected?.projectId !== request.projectId ||
-              selected.worktreeId !== request.worktreeId)
-          )
-            navigation.consumeForkedContainerFocus(request.nonce);
-        }
         restorationListeners.forEach((listener): void => listener());
       });
       return;
@@ -198,7 +150,6 @@ export function reconcileSelectionWithScoping(
     clearCurrentSelection();
     restoreSelectionForContext(serializeWorkspaceContext(context), context);
   }
-  closeShareViewerOutside(context);
 }
 
 /**
@@ -350,23 +301,8 @@ export function installWorkspaceContextSelectionSync(): () => void {
       reconcileSelectionWithScoping(previous);
     }
   });
-  // A share accepted or opened just before a switch can mount its viewer only
-  // after the switch already ran, so a viewer that appears while scoping is
-  // active is checked against the active context as well.
-  const unsubscribeViewer = useSharedContainerReplicasStore.subscribe(
-    (state, previous): void => {
-      if (state.viewer === null || state.viewer === previous.viewer) {
-        return;
-      }
-      const context = getSidebarScopingContext();
-      if (context !== undefined) {
-        closeShareViewerOutside(context);
-      }
-    },
-  );
   return (): void => {
     unsubscribeContext();
     unsubscribeFlags();
-    unsubscribeViewer();
   };
 }

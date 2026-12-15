@@ -1,3 +1,4 @@
+import { currentMcpRemovalAdmission } from './mcp-removal-admission';
 import {
   isOrganizationSkillSourceId,
   withOnlyAllowedOrganizationRefs,
@@ -18,8 +19,9 @@ import {
   type CatalogSnapshotRead,
   type CatalogSourceRecord,
   type CoreCatalogHost,
+  type CoreMcpRemovalHost,
 } from '@canopy/core-runtime/node/catalog';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { isStorageOutcomeUnknownError } from '@canopy/core-runtime/storage';
 import {
   CatalogEntrySchema,
@@ -66,6 +68,7 @@ import { logMainProcessWarn } from '../lib/main-process-logging';
 import { pluginDefaultsWorkspaceId } from '../plugins/plugin-defaults-revision';
 import type { CachedPluginCatalog } from '../services/plugin-catalog-service';
 import { runningCatalogRefresh } from './core-catalog-mutation-host';
+import { bumpGlobalPluginDefaultsRevision } from '../plugins/plugin-defaults-revision';
 
 /** What the desktop catalog host reads and writes; tests inject fakes. Defaults load lazily. */
 export interface DesktopCatalogHostDeps {
@@ -165,10 +168,6 @@ const defaultDeps: Omit<
       await import('../lib/preferences-store')
     ).updatePreferencesFileWithPrevious(updater),
   afterGlobalSelectionChanged: async (next) => {
-    // session-manager imports plugin resolution; load it lazily, as the
-    // curated defaults seeding in plugin-service does.
-    const { bumpGlobalPluginDefaultsRevision } =
-      await import('../agents/session-manager');
     bumpGlobalPluginDefaultsRevision();
     const { broadcastPreferencesSynced } =
       await import('../lib/preferences-broadcast');
@@ -849,5 +848,28 @@ export function createDesktopCatalogHost(
     refreshSources: () => Promise.reject(new Error(MUTATIONS_LATER)),
     findPlugin: () => Promise.reject(new Error(MUTATIONS_LATER)),
     installPlugin: () => Promise.reject(new Error(MUTATIONS_LATER)),
+  };
+}
+
+/** Lazy imports keep catalog startup independent of MCP inventory and OAuth state. */
+export function createDesktopMcpRemovalHost(): CoreMcpRemovalHost {
+  return {
+    candidates: async () => {
+      const { listDeviceMcpRemovalCandidates } =
+        await import('../ipc/mcp-servers');
+      return listDeviceMcpRemovalCandidates();
+    },
+    inspect: async (request) => {
+      const { inspectDeviceMcpRemoval } = await import('../ipc/mcp-servers');
+      return inspectDeviceMcpRemoval(request);
+    },
+    force: async (request, caller) => {
+      const { forceDeviceMcpRemoval } = await import('../ipc/mcp-servers');
+      return forceDeviceMcpRemoval(
+        request,
+        caller,
+        currentMcpRemovalAdmission(),
+      );
+    },
   };
 }

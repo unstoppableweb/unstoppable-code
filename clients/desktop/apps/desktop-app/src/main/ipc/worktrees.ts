@@ -1,4 +1,7 @@
-import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
+import { CanopyOperationError } from '@canopy/core-runtime';
+import { rethrowGitReadOutage } from '../lib/git-error-classification';
+import { relayedActionCreator } from './app-advisor';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import {
   remoteBridgeCommitGuard,
   usesExactWorktreeBaseCatalogue,
@@ -66,12 +69,17 @@ import { assertWritableScope } from '../lib/read-only-scope';
 import { registerIpcHandler } from './register';
 import type { DaemonGitRoute } from '../canopy-runtime/daemon-git-route';
 import {
+  archiveTeardownOption,
   archiveWorktree,
   checkWorktreeRemovalAdmission,
 } from '../lib/worktree-archive';
 import { withTypedArchiveRefusal } from '../lib/worktree-discard';
 import { assertMutuallyExclusiveWorktreeBaseSources } from './worktree-create-validation';
-import { resolveEffectiveBaseBranchForRepo } from '../lib/worktree-base-branches';
+import {
+  resolveEffectiveBaseBranchForRepo,
+  resolveUntrackedBaseBranch,
+} from '../lib/worktree-base-branches';
+import { readWorktreeBaseBranchInDaemon } from '../canopy-runtime/daemon-worktree-read-route';
 import {
   aggregateMultiRepoDiffStats as aggregateMultiRepoDiffStatsService,
   getWorktreeStats,
@@ -86,13 +94,14 @@ import {
   renameWorktreeBranch,
   WorktreeBranchRenameRefusedError,
 } from '../lib/worktree-branch-rename';
+import { BRANCH_RENAME_DAEMON_UNAVAILABLE_CODE } from '../lib/daemon-worktree-branch-rename-route';
 import { recordWorktreeCrudTelemetry } from '../lib/desktop-telemetry';
 import { nudgeCodeGraphRefreshAfterDiffStats } from '../lib/code-graph-scheduler';
 import { getForegroundWorktreeKey } from '../lib/github-poller';
-import { getActiveChatIds } from '../agents/session-manager';
+import { getActiveChatIds } from '@canopy/core-runtime/node/agent/session';
 import {
   invalidateWorktreeDiffStats,
-  primeWorktreeDiffStats,
+  beginWorktreeDiffStatsPrime,
   refreshWorktreeDiffStats,
   removeCachedWorktreeDiffStats,
 } from '../services/worktree-diff-stats-cache';
@@ -103,6 +112,57 @@ function refreshCachedDiffStats(workspaceId: string, worktreeId: string): void {
   validateId(worktreeId, 'worktreeId');
   invalidateWorktreeDiffStats(workspaceId, worktreeId);
   trackDetachedWork(() => refreshWorktreeDiffStats(workspaceId, worktreeId));
+}
+
+/** The daemon has no tracked metadata for this worktree: it tracks none. */
+function isWorktreeReadAnswer(error: unknown): boolean {
+  if (!(error instanceof CanopyOperationError)) return false;
+  const code = error.payload.code;
+  return (
+    code === 'core.worktree.notFound' || code === 'core.worktree.invalidState'
+  );
+}
+
+/**
+ * A single-repo worktree's diff-stats base (CAN-9912, CAN-9913 PR 7.9n): the
+ * daemon's tracked base branch where it serves the read, else the repo's
+ * default branch from Git. A daemon that cannot answer (latched, unreachable,
+ * a lost session or lapsed lease) refuses the read as unavailable; nothing
+ * re-reads the tracked metadata in process. Main resolves in process only
+ * where the daemon does not serve this read (unselected host, sentinel or
+ * viewer workspace, an older daemon or a non-proven attached peer).
+ */
+async function resolveDiffStatsBaseBranch(params: {
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly worktreePath: string;
+}): Promise<string | undefined> {
+  let daemonBase: Awaited<ReturnType<typeof readWorktreeBaseBranchInDaemon>>;
+  try {
+    daemonBase = await readWorktreeBaseBranchInDaemon({
+      workspaceId: params.projectId,
+      worktreeId: params.worktreeId,
+    });
+  } catch (error) {
+    if (!isWorktreeReadAnswer(error)) throw error;
+    return (await resolveUntrackedBaseBranch(params.worktreePath)) ?? undefined;
+  }
+  if (daemonBase === null || daemonBase.isMultiRepo) {
+    return (
+      (
+        await resolveEffectiveBaseBranchForRepo({
+          projectId: params.projectId,
+          worktreeId: params.worktreeId,
+          repoPath: params.worktreePath,
+        })
+      ).branch ?? undefined
+    );
+  }
+  return (
+    daemonBase.resolvedTrackedBranch ??
+    (await resolveUntrackedBaseBranch(params.worktreePath)) ??
+    undefined
+  );
 }
 
 /**
@@ -218,6 +278,12 @@ export function registerWorktreeHandlers(
       if (request.worktreeName !== undefined) {
         validateId(request.worktreeName, 'worktreeName');
       }
+      // CAN-10087: a Bot's relayed create records the Bot, from main's own
+      // record of the relay; the request never names a creator.
+      const createdBy = relayedActionCreator(
+        request.relayedAction,
+        event.sender.id,
+      );
       const response = (
         await projectedWorkspaceLifecycleCommands({
           dispatcher: runtime.dispatcher,
@@ -237,6 +303,7 @@ export function registerWorktreeHandlers(
             createWorktreeFromSelection({
               workspaceId: request.projectId,
               workspaceKind: 'single-repo',
+              ...(createdBy ? { createdBy } : {}),
               ...resolveWorktreeCreationSelection(
                 {
                   baseWorktreeId: request.baseWorktreeId,
@@ -417,6 +484,7 @@ export function registerWorktreeHandlers(
         request.expectedRemainingWorktreeOrder,
         'expectedRemainingWorktreeOrder',
       );
+      const teardown = archiveTeardownOption(request.runTeardown);
 
       // Resolved first, so an untrusted sender changes nothing.
       const lifecycle = projectedWorkspaceLifecycleCommands({
@@ -461,6 +529,7 @@ export function registerWorktreeHandlers(
                       expectedRemainingWorktreeOrder:
                         request.expectedRemainingWorktreeOrder,
                       repoPath: request.repoPath,
+                      ...teardown,
                     },
                     { telemetryParent: 'inherit' },
                   ),
@@ -539,14 +608,14 @@ export function registerWorktreeHandlers(
             return result.stats;
           }
 
-          const effectiveBaseBranch = await resolveEffectiveBaseBranchForRepo({
+          const baseBranch = await resolveDiffStatsBaseBranch({
             projectId: request.projectId,
             worktreeId: request.worktreeId,
-            repoPath: worktreePath,
+            worktreePath,
           });
           const stats = await readDiffStats(
             { repoId: WORKSPACE_ROOT_REPO_ID, repoPath: worktreePath },
-            effectiveBaseBranch.branch ?? undefined,
+            baseBranch,
           );
           nudgeCodeGraphRefreshAfterDiffStats(
             request.projectId,
@@ -593,6 +662,10 @@ export function registerWorktreeHandlers(
                 mode: 'diff_only',
               };
             }
+            const prime = beginWorktreeDiffStatsPrime(
+              worktree.projectId,
+              worktree.worktreeId,
+            );
             const stats = await getWorktreeStats(
               worktree.projectId,
               worktree.worktreeId,
@@ -602,10 +675,7 @@ export function registerWorktreeHandlers(
                 readDiffStats,
               },
             );
-            primeWorktreeDiffStats(worktree.projectId, worktree.worktreeId, {
-              insertions: stats.insertions,
-              deletions: stats.deletions,
-            });
+            prime(stats);
             if (
               shouldNudgeCodeGraphForWorktree(
                 worktree.projectId,
@@ -619,6 +689,7 @@ export function registerWorktreeHandlers(
             }
             return stats;
           } catch (error) {
+            rethrowGitReadOutage(error);
             reportSampledDiffStatsFailure(error);
             return {
               projectId: worktree.projectId,
@@ -679,13 +750,21 @@ export function registerWorktreeHandlers(
             worktreeBranchRenameGit(branchWrites(event), () =>
               runtime.resolveCaller(event),
             ),
+            runtime.resolveCaller(event),
           ),
         );
       } catch (error) {
-        // The checkout's branch was renamed even when its row is gone.
+        // The checkout's branch may have been renamed even when metadata
+        // recording failed (`not-found` in process, `recoveryRequired` or
+        // uncertain `same_idempotency_key` on the daemon route). A pre-send
+        // daemon outage sent nothing (CAN-9913 PR 7.11e).
         if (
-          error instanceof WorktreeBranchRenameRefusedError &&
-          error.reason === 'not-found'
+          (error instanceof WorktreeBranchRenameRefusedError &&
+            error.reason === 'not-found') ||
+          (error instanceof CanopyOperationError &&
+            (error.payload.code === 'core.worktree.recoveryRequired' ||
+              (error.payload.retry.kind === 'same_idempotency_key' &&
+                error.payload.code !== BRANCH_RENAME_DAEMON_UNAVAILABLE_CODE)))
         ) {
           refreshCachedDiffStats(request.projectId, request.worktreeId);
         }

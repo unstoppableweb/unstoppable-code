@@ -1,4 +1,10 @@
 import { worktreeRemovalIntent } from '@canopy/protocol/remote-control/shell/worktree-recovery';
+import { relayedActionCreator } from './app-advisor';
+import {
+  isSafeWorkerGitRemoteUrl,
+  WorkerGitRecordedRepositoryScopeSchema,
+} from '@canopy/protocol/canopy-core';
+import { routeWindowRemoteAttach } from '../canopy-runtime/daemon-checkout-write-route';
 import { sourceChangeGit } from '../canopy-runtime/worker-git-worktree-adapter';
 import type { ScriptActionsAddMetadata } from '@canopy/protocol/script-actions';
 import { normalizeRepositoryCloneUrl } from '@canopy/protocol/remote-control/shell';
@@ -132,19 +138,31 @@ import {
 } from './worktree-create-validation';
 import { assertNotSplitLocked } from '../services/split-lock-service';
 import { WORKTREE_LIST_STORAGE, withStorageAdmission } from '../lib/w5-storage';
-import { readWorkspaceConfig } from '../lib/workspace-persistence';
-import { reconcileWorktreeRecovery } from '../lib/worktree-repair';
+import {
+  reconcileWorktreeRecovery,
+  recordCheckoutRepository,
+} from '../lib/worktree-repair';
 import { settleWorktreeGitSetup } from '../lib/worktree-git-setup';
 import { getOrgMemberMultiRepoSync } from '../lib/org-member-multi-repo-sync-deps';
-import { resolveProjectStartPage } from '../lib/project-start-page';
+import {
+  checkTrackedFolderInDaemon,
+  resolveStartPageInDaemon,
+} from '../lib/daemon-local-repository-route';
+import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import { convertWorkspaceType } from '../lib/workspace-type-conversion';
+import { convertToSingleRepoOnDaemon } from '../canopy-runtime/electron-daemon-workspace-type-convert-access';
+import { readWorkspaceDriftSummaryInDaemon } from '../lib/daemon-workspace-read-route';
 import { saveDefaultPluginsAndVisibility } from '../lib/workspace-default-plugins-save';
 import { readWorkspaceRepoOrThrow } from '../lib/workspace-script-config';
 import { setWorkspacePrivateMemory } from '../memory/local/private-memory-setting';
 import { sendToAllWindows } from '../lib/window-send';
 import { deleteWorkspaceById } from '../lib/workspace-deletion';
 import { registerIpcHandler } from './register';
-import { archiveWorktree } from '../lib/worktree-archive';
+import { readWorkspaceConfigForIpc } from './workspace-reads';
+import {
+  archiveTeardownOption,
+  archiveWorktree,
+} from '../lib/worktree-archive';
 import { refreshBranchOnConfirmedBranchRefusal } from '../lib/worktree-branch-watcher';
 import { withTypedArchiveRefusal } from '../lib/worktree-discard';
 import { readWorkspaceScriptCommands } from '../lib/script-source-info';
@@ -174,28 +192,24 @@ import {
   readWorkspaceSettingsData,
   readEffectiveWorkspaceConfig,
 } from '../lib/workspace-source';
-import { readWorkspaceDriftSummary } from '../lib/workspace-drift';
 import { applySourceChanges } from '../lib/workspace-source-changes';
-import { resolveWorkspaceReferenceRepoPath } from '../lib/workspace-reference-repo';
+import {
+  refreshReferenceRepoInDaemon,
+  requestRefresh,
+  resolveWorkspaceReferenceRepoPath,
+} from '../lib/workspace-reference-repo';
 import { computeWorkspaceReadinessAudit } from '../lib/workspace-readiness';
 import {
   initializeWorkspaceSourceRepo,
   repairWorkspaceRootWorktree,
 } from '../lib/workspace-source-control';
-import {
-  requestRefresh,
-  resolveWarning,
-} from '../lib/workspace-reference-repo-poller';
 import { queueTrackedGitHubWorktreeSync } from '../lib/post-archive-sync';
 import { startWorkspaceWorktreePostCreateSetup } from '../lib/workspace-worktree-runtime';
 import { startProjectWorktreePostCreateSetup } from '../lib/project-worktree-runtime';
 import { sendToWindow } from '../lib/window-send';
 import { pathExists } from '../lib/fs-utils';
 import { safeRemoveWorktree } from '../lib/safe-remove-worktree';
-import {
-  checkAddWorkspaceFromFolder,
-  type AddWorkspaceFromRemoteProgress,
-} from '../lib/workspace-service';
+import { type AddWorkspaceFromRemoteProgress } from '../lib/workspace-service';
 import { createWorkspace } from '../lib/workspace-creation';
 import {
   combineWorktreeWithWorkspace,
@@ -416,6 +430,16 @@ export async function readWorkspaceSettingsDataForCaller(
   return readWorkspaceSettingsData(request.workspaceId, request.worktreeId);
 }
 
+/** The Remote Control device behind an IPC call, or null for this computer's windows. */
+function remoteControllerOf(sender: unknown): string | null {
+  return typeof sender === 'object' &&
+    sender !== null &&
+    'id' in sender &&
+    typeof sender.id === 'number'
+    ? resolveRemoteBridgeSender({ id: sender.id })
+    : null;
+}
+
 export function registerWorkspaceHandlers(
   getWindow: () => BrowserWindow | null,
   runtime: {
@@ -457,10 +481,19 @@ export function registerWorkspaceHandlers(
   registerIpcHandler(
     IPC_CHANNELS.workspaceCheckAddFromFolder,
     async (
-      _event,
+      event,
       request: CheckAddWorkspaceFromFolderRequest,
-    ): Promise<AddWorkspaceFromFolderCheck> =>
-      checkAddWorkspaceFromFolder(request),
+    ): Promise<AddWorkspaceFromFolderCheck> => {
+      // CAN-9912: answered by the core daemon; app-advisor keeps main's reader.
+      const repoPath = request?.repoPath;
+      if (typeof repoPath !== 'string' || !isAbsolute(repoPath)) {
+        throw new Error('repoPath must be an absolute path');
+      }
+      return checkTrackedFolderInDaemon(
+        repoPath,
+        remoteControllerOf(event.sender),
+      );
+    },
   );
 
   registerIpcHandler(
@@ -701,9 +734,16 @@ export function registerWorkspaceHandlers(
 
   registerIpcHandler(
     IPC_CHANNELS.workspaceAttachOrigin,
-    async (_event, request: WorkspaceAttachOriginRequest): Promise<void> => {
+    async (event, request: WorkspaceAttachOriginRequest): Promise<void> => {
       validateId(request.workspaceId, 'workspaceId');
-      const config = await readWorkspaceConfig(request.workspaceId);
+      const config = await readWorkspaceConfigForIpc(
+        request.workspaceId,
+        'ipc-workspaces',
+        {
+          dispatcher: runtime.dispatcher,
+          caller: runtime.resolveCaller(event),
+        },
+      );
       if (config.temporary === true) {
         throw new Error(
           'Promote this temporary project before attaching a remote.',
@@ -713,10 +753,28 @@ export function registerWorkspaceHandlers(
         throw new Error('Project does not have a source repository');
       }
 
+      const remoteUrl = request.remoteUrl.trim();
+      if (!isSafeWorkerGitRemoteUrl(remoteUrl)) {
+        throw new Error('Invalid remote URL.');
+      }
       const referenceRepoPath = await resolveWorkspaceReferenceRepoPath(
         config.sourceRepoPath,
       );
-      await addRemoteAndSync(referenceRepoPath, request.remoteUrl.trim());
+      const attachDirect = (): Promise<void> =>
+        addRemoteAndSync(referenceRepoPath, remoteUrl);
+      const parsedScope = WorkerGitRecordedRepositoryScopeSchema.safeParse({
+        workspaceId: request.workspaceId,
+      });
+      if (parsedScope.success) {
+        await routeWindowRemoteAttach(
+          runtime.resolveCaller(event),
+          event.sender ? { sender: event.sender } : undefined,
+          { scope: parsedScope.data, remoteUrl },
+          attachDirect,
+        );
+      } else {
+        await attachDirect();
+      }
     },
   );
 
@@ -769,7 +827,7 @@ export function registerWorkspaceHandlers(
     IPC_CHANNELS.workspaceSetStartPage,
     async (event, request): Promise<void> => {
       validateId(request.workspaceId, 'workspaceId');
-      await metadataCommands(event).updateMetadata({
+      await metadataCommands(event).saveMetadata({
         workspaceId: request.workspaceId,
         patch: {
           // Omitted clears the local override; null explicitly disables it.
@@ -810,12 +868,16 @@ export function registerWorkspaceHandlers(
     ResolveProjectStartPageResponse
   >(
     IPC_CHANNELS.startPageResolve,
-    async (_event, request): Promise<ResolveProjectStartPageResponse> => {
+    async (event, request): Promise<ResolveProjectStartPageResponse> => {
       validateId(request.projectId, 'projectId');
       if (request.worktreeId !== undefined) {
         validateId(request.worktreeId, 'worktreeId');
       }
-      return resolveProjectStartPage(request);
+      // CAN-9912: answered by the core daemon.
+      return resolveStartPageInDaemon(
+        request,
+        remoteControllerOf(event.sender),
+      );
     },
   );
 
@@ -826,7 +888,8 @@ export function registerWorkspaceHandlers(
       request: WorkspaceResolveReferenceRepoWarningRequest,
     ): Promise<void> => {
       validateId(request.workspaceId, 'workspaceId');
-      await resolveWarning(request.workspaceId, request.warningCode);
+      // Every warning resolves by a forced probe; its code is not needed.
+      await refreshReferenceRepoInDaemon(request.workspaceId, true);
     },
   );
 
@@ -834,6 +897,7 @@ export function registerWorkspaceHandlers(
     IPC_CHANNELS.workspaceRequestReferenceRepoRefresh,
     (_event, request: WorkspaceRequestReferenceRepoRefreshRequest): void => {
       validateId(request.workspaceId, 'workspaceId');
+      // A hint: best effort, never a failed call or a daemon health mark.
       requestRefresh(request.workspaceId, request.force ?? false);
     },
   );
@@ -893,12 +957,18 @@ export function registerWorkspaceHandlers(
   registerIpcHandler(
     IPC_CHANNELS.workspaceReadDriftSummary,
     async (
-      _event,
+      event,
       request: ReadWorkspaceDriftSummaryRequest,
     ): Promise<ReadWorkspaceDriftSummaryResponse> => {
       validateId(request.workspaceId, 'workspaceId');
       validateId(request.worktreeId, 'worktreeId');
-      return readWorkspaceDriftSummary(request.workspaceId, request.worktreeId);
+      // CAN-9910: the daemon serves the counts; no in-process read. Checkpoint:
+      // checkpoints/files/2026-12-13-CAN-9910-workspace-drift-summary-daemon.md
+      // (next: settings drift details, still in process in workspace-source).
+      return readWorkspaceDriftSummaryInDaemon(
+        { workspaceId: request.workspaceId, worktreeId: request.worktreeId },
+        runtime.resolveCaller(event),
+      );
     },
   );
 
@@ -909,6 +979,7 @@ export function registerWorkspaceHandlers(
 
       const targetType =
         request.targetType === 'multi-repo' ? 'multi-repo' : 'single-repo';
+      const caller = runtime.resolveCaller(event);
       await sourceCompositionCommands(event).convertType(
         {
           workspaceId: request.workspaceId,
@@ -917,13 +988,21 @@ export function registerWorkspaceHandlers(
             claudeMdMode: request.claudeMdMode,
           }),
         },
-        () =>
-          convertWorkspaceType({
+        async () => {
+          // CAN-9912: the daemon decides a window's conversion to
+          // single-repo where selected; to multi-repo stays in process.
+          if (
+            targetType === 'single-repo' &&
+            (await convertToSingleRepoOnDaemon(request.workspaceId, caller))
+          )
+            return;
+          await convertWorkspaceType({
             workspaceId: request.workspaceId,
             targetType,
             claudeMdMode: request.claudeMdMode,
             source: 'workspace_settings',
-          }),
+          });
+        },
       );
       recordWorkspaceCrudTelemetry({
         action: 'convert',
@@ -1258,11 +1337,12 @@ export function registerWorkspaceHandlers(
           request.repoPath,
           // `addToSourceControl` is deprecated and ignored: a repository
           // enters `canopy.json` through `workspace:apply-source-changes`.
-          async () => {
-            const added = await commands.addRepository({
+          async ({ organizationSynced }) => {
+            const added = await commands.saveRepositoryAdd({
               workspaceId: request.workspaceId,
               source: 'workspace_settings',
               repository: { repoPath: request.repoPath },
+              organizationSynced,
             });
             scriptActionsOperationId = added.scriptActionsOperationId;
             return added;
@@ -1289,11 +1369,12 @@ export function registerWorkspaceHandlers(
       await getOrgMemberMultiRepoSync().removeRepo(
         request.workspaceId,
         request.repoId,
-        async (): Promise<void> => {
-          await commands.removeRepository({
+        async ({ organizationSynced }): Promise<void> => {
+          await commands.saveRepositoryRemoval({
             workspaceId: request.workspaceId,
             repoId: request.repoId,
             source: 'workspace_settings',
+            organizationSynced,
           });
         },
       );
@@ -1325,6 +1406,12 @@ export function registerWorkspaceHandlers(
         validateId(request.worktreeName, 'worktreeName');
       }
 
+      // CAN-10087: a Bot's relayed create records the Bot, from main's own
+      // record of the relay; the request never names a creator.
+      const createdBy = relayedActionCreator(
+        request.relayedAction,
+        event.sender.id,
+      );
       const response = (
         await lifecycleCommands(event).createWorktree(
           {
@@ -1341,6 +1428,7 @@ export function registerWorkspaceHandlers(
             createWorktreeFromSelection({
               workspaceId: request.workspaceId,
               workspaceKind: 'multi-repo',
+              ...(createdBy ? { createdBy } : {}),
               ...resolveWorktreeCreationSelection(
                 {
                   baseWorktreeId: request.baseWorktreeId,
@@ -1588,6 +1676,26 @@ export function registerWorkspaceHandlers(
           throw new Error(reasons);
         }
 
+        // Each target folder that exists was just made from `repo.repoPath`
+        // or passed `assertRegisteredWorktree` for it, so its record names it
+        // (CAN-9520), before a retained creation completes.
+        if (repairedRow)
+          for (const { dirName, repo } of repairTargets) {
+            const checkoutPath = getWorkspaceWorktreeRepoDir(
+              request.workspaceId,
+              request.worktreeId,
+              dirName,
+            );
+            if (await pathExists(checkoutPath))
+              await recordCheckoutRepository({
+                workspaceId: request.workspaceId,
+                worktreeId: request.worktreeId,
+                createdAt: repairedRow.createdAt,
+                checkoutPath,
+                repositoryPath: repo.repoPath,
+              });
+          }
+
         await assertRetainedIncarnation();
         let createdAt: string | undefined;
         if (retainedCreation?.creation && retainedOperationId) {
@@ -1758,6 +1866,7 @@ export function registerWorkspaceHandlers(
           );
         }
       }
+      const teardown = archiveTeardownOption(request.runTeardown);
 
       const lifecycle = lifecycleCommands(event);
       const response = await refreshBranchOnConfirmedBranchRefusal(
@@ -1777,6 +1886,7 @@ export function registerWorkspaceHandlers(
                     worktreeId: request.worktreeId,
                     source: 'multi_repo',
                     expectedKind: 'multi-repo',
+                    ...teardown,
                     expectedCreatedAt: request.expectedCreatedAt,
                     expectedBranchName: request.expectedBranchName,
                     deleteBranch: request.deleteBranch,
@@ -1880,10 +1990,12 @@ export function registerWorkspaceHandlers(
     async (event, request: SaveDefaultPluginsRequest): Promise<void> => {
       validateId(request.projectId, 'project id');
       const commands = guardedCommands(event);
+      const metadata = metadataCommands(event);
       await saveDefaultPluginsAndVisibility(
         request,
         'workspace_settings',
         (update) => commands.updatePlugins(update),
+        (update) => metadata.saveMetadata(update),
       );
     },
   );

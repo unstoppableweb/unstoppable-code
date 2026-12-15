@@ -32,7 +32,7 @@ import {
   type WorktreeCompatibilitySymlink,
   type WorktreeData,
 } from '@canopy/desktop-shared/types';
-import { getActiveChatIds } from '../agents/session-manager';
+import { getActiveChatIds } from '@canopy/core-runtime/node/agent/session';
 import {
   discardLedgerMoveIntent,
   LEDGER_INTENT_REFUSING_WAIT_MS,

@@ -169,7 +169,7 @@ export async function resolveLocalMemoryRunModel(
       { helperNoBillingSourceMessage },
     ] = await Promise.all([
       import('../../agents/no-billing-source-refusal'),
-      import('../../agents/helper-no-billing-source'),
+      import('@canopy/desktop-shared/node/agent/helper-no-billing-source'),
     ]);
     if (
       isNoBillingSourceRefusalCached(

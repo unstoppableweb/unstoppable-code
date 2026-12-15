@@ -2,20 +2,31 @@ import { CanopyClientError } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
   CanopyOperationError,
+  canopyPermissionDeniedError,
+} from '@canopy/core-runtime/runtime/errors';
+import {
+  type CanopyHandlerContext,
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
 import {
   createAnnotationPathProjection,
   type AnnotationFileRoot,
 } from '@canopy/core-runtime/node/annotations';
-import { isDaemonAnnotationsWriter } from '@canopy/core-runtime/node/annotations/daemon-writer-row';
+import {
+  isDaemonAnnotationScope,
+  isDaemonAnnotationsWriter,
+  readIndexedProjects,
+} from '@canopy/core-runtime/node/annotations/daemon-writer-row';
 import { STORAGE_OWNERSHIP } from '@canopy/core-runtime/storage';
 import {
   ANNOTATION_ERROR_CODES,
   ANNOTATION_GRANTS,
   AnnotationFileRefSchema,
+  type AnnotationEntityPath,
+  type AnnotationFileRef,
   type AnnotationScope,
   type CanopyCallerDescriptor,
+  type CanopyQueryResult,
 } from '@canopy/protocol/canopy-core';
 import type { CoreAnnotationAdapter } from '../canopy-runtime/core-annotation-adapter';
 import {
@@ -29,6 +40,7 @@ import {
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { isDaemonRoutableCaller } from '../canopy-runtime/daemon-routable-caller';
+import { logMainProcessWarn } from './main-process-logging';
 import { getDataDir, isAppManagedChatWorkspace } from './paths';
 import { getWorkspaceType } from './workspace-registry';
 
@@ -50,9 +62,10 @@ import { getWorkspaceType } from './workspace-registry';
  * answer.
  * The writes follow the file_annotations row. While it names Electron main
  * (every build today) they run in process, as before. Where it names the
- * daemon, the window and main's own relay write on the daemon through main's
- * writer session, and every other caller is refused before anything is
- * written; nothing falls back to an in-process write.
+ * daemon, every caller main admits with the write grant (the windows, the
+ * agent comment tools, an agent action, a remote device's bridge) writes on
+ * the daemon through main's writer session; nothing falls back to an
+ * in-process write.
  */
 
 /** Which hosts read annotations from the daemon. Windows stays in process. */
@@ -82,12 +95,30 @@ export function selectDaemonAnnotationReads(): boolean {
   );
 }
 
-/** A saved project's own scope; main resolves every other one in process. */
-function isDaemonScope(scope: AnnotationScope): boolean {
-  return (
-    !isAppManagedChatWorkspace(scope.projectId) &&
-    getWorkspaceType(scope.projectId) !== null
-  );
+/**
+ * A saved project's own scope; main resolves every other one in process.
+ * Reads, writes and main's own write gate all ask this, and the owner flip
+ * skips the state files it rejects, so each file keeps one writer.
+ */
+export async function isDaemonScope(
+  scope: AnnotationScope,
+  // A write fails closed to the daemon; a read stays with main, which owns
+  // every store until the rows name the daemon.
+  access: 'write' | 'read' = 'write',
+): Promise<boolean> {
+  const id = scope.projectId;
+  // A Bot's and the app's own scopes first: never the daemon's, never a disk read.
+  if (isAppManagedChatWorkspace(id) || !isDaemonAnnotationScope(id, true))
+    return false;
+  if (getWorkspaceType(id) !== null) return true;
+  // Before the turn-on main owns every store: a read it can't place stays here.
+  if (access === 'read' && !daemonOwnsAnnotations()) return false;
+  // Main's list may predate a project another client saved. An index that
+  // is unreadable, or has a row that may be this one's, sends a write to the
+  // daemon, whose refusal beats an unadmitted caller.
+  const placed = (await readIndexedProjects(getDataDir()))?.(id);
+  if (placed === 'served') return true;
+  return placed !== 'unlisted' && access === 'write';
 }
 
 // Host handles resolve only in the process that issued them. A false hit is
@@ -95,6 +126,35 @@ function isDaemonScope(scope: AnnotationScope): boolean {
 // inside a string value the match would be escaped as \"kind\":\"host\".
 function hasHostHandle(value: unknown): boolean {
   return JSON.stringify(value).includes('"kind":"host"');
+}
+
+/** The file refs a write carries where the daemon resolves them. */
+interface WriteFileRefs {
+  readonly file?: AnnotationFileRef;
+  readonly annotations?: readonly { readonly filePath: AnnotationEntityPath }[];
+  readonly commentThreads?: readonly {
+    readonly anchor: { readonly filePath?: AnnotationEntityPath };
+  }[];
+}
+
+/**
+ * Whether a write names a host file in a ref the daemon resolves (a request's
+ * or document's file, an annotation's and a thread anchor's file path). A
+ * false hit refuses the write for good, so other fields, kept verbatim, are
+ * never matched.
+ */
+function writesHostFile(
+  params: WriteFileRefs & { readonly document?: WriteFileRefs },
+): boolean {
+  return [params, params.document].some(
+    (refs) =>
+      refs !== undefined &&
+      [
+        refs.file,
+        ...(refs.annotations ?? []).map(({ filePath }) => filePath),
+        ...(refs.commentThreads ?? []).map(({ anchor }) => anchor.filePath),
+      ].some((ref) => typeof ref === 'object' && ref.kind === 'host'),
+  );
 }
 
 /** Main's file roots for a scope, as the caller's decoding reads them. */
@@ -184,9 +244,9 @@ export async function readAnnotationsInDaemon<T>(
   roots: AnnotationRootsReader,
 ): Promise<T> {
   if (
-    !isDaemonScope(scope) ||
     hasHostHandle(params) ||
-    !selectDaemonAnnotationReads()
+    !selectDaemonAnnotationReads() ||
+    !(await isDaemonScope(scope, 'read'))
   )
     return inProcess();
   let answer: T | typeof IN_PROCESS;
@@ -208,7 +268,7 @@ export async function readAnnotationsInDaemon<T>(
     : answer;
 }
 
-/** Whether the daemon writes annotations on this host; no build's rows name it yet. */
+/** Whether the daemon writes annotations on this host: outside Windows since the turn-on. */
 function daemonOwnsAnnotations(): boolean {
   return isDaemonAnnotationsWriter(
     STORAGE_OWNERSHIP,
@@ -228,15 +288,46 @@ function daemonOwnedRefusal(): CanopyOperationError {
 }
 
 /**
- * Whether a write goes to the daemon: only where the row names it, and only
- * for a routable caller; any other caller is refused there. The row is read
+ * The daemon owns this scope's state file, and the write names a host file
+ * handle only main resolves: refused before anything is sent.
+ */
+function hostFileRefusal(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'failed_precondition',
+    code: ANNOTATION_ERROR_CODES.HOST_FILE,
+    message:
+      "Comments on a file outside the project's folders can't be changed.",
+    details: { reason: 'HOST_FILE' },
+    retry: { kind: 'never' },
+  });
+}
+
+/**
+ * Whether a write goes to the daemon: only where the row names it and the
+ * daemon serves the scope (as for reads). Every caller main admits goes
+ * there: the windows, the agent comment tools, an agent action and a remote
+ * device's bridge. Main has already checked each caller's own scope (its
+ * session or bridge) and its write grant (the dispatcher). The row is read
  * per call, so a flip needs no new adapter.
  */
-function writesInDaemon(caller: CanopyCallerDescriptor | undefined): boolean {
-  if (!daemonOwnsAnnotations()) return false;
-  if (!isDaemonRoutableCaller(caller)) throw daemonOwnedRefusal();
+async function writesInDaemon(
+  params: { readonly scope: AnnotationScope } & WriteFileRefs & {
+      readonly document?: WriteFileRefs;
+    },
+  caller: CanopyCallerDescriptor | undefined,
+): Promise<boolean> {
+  if (!daemonOwnsAnnotations() || !(await isDaemonScope(params.scope)))
+    return false;
+  if (caller === undefined) throw daemonOwnedRefusal();
+  // The write is sent under main's writer session, which holds more than the
+  // caller, so the caller's own grant is checked again here.
+  if (!caller.grants.includes(ANNOTATION_GRANTS.write))
+    throw canopyPermissionDeniedError();
+  if (writesHostFile(params)) throw hostFileRefusal();
   return true;
 }
+
+let aliasedRootLogged = false;
 
 /** An annotation write on the daemon, through main's writer session; never in process. */
 async function writeAnnotationsInDaemon<T>(
@@ -248,8 +339,17 @@ async function writeAnnotationsInDaemon<T>(
   } catch (error) {
     throw unwritten(error);
   }
-  // The daemon would record its own spelling of each path.
-  if (context.canonicalDataRoot !== getDataDir()) throw daemonOwnedRefusal();
+  // The daemon would record its own spelling of each path, and stored paths
+  // are absolute, so one state file would mix two spellings (known limit).
+  if (context.canonicalDataRoot !== getDataDir()) {
+    if (!aliasedRootLogged) {
+      aliasedRootLogged = true;
+      logMainProcessWarn(
+        'Annotation writes refused: data root reached through an alias',
+      );
+    }
+    throw daemonOwnedRefusal();
+  }
   const caller: CanopyCallerDescriptor = {
     principalId: 'local-desktop-user',
     clientInstanceId: 'electron-main:annotation-writes',
@@ -311,32 +411,84 @@ export function withDaemonAnnotationReads(
 ): CoreAnnotationAdapter {
   const inProcess = adapter.queries;
   const writes = adapter.instructions;
+  // The daemon's host handles resolve only in the daemon, so after a routed
+  // write whose answer carries them, main reads the saved document itself.
+  // The daemon has acknowledged the write: a failed read is outcome-unknown,
+  // never not-found, or a retry would repeat the write.
+  const savedInMain = async (
+    scope: AnnotationScope,
+    context: CanopyHandlerContext,
+    file: () => Promise<AnnotationFileRef>,
+  ): Promise<CanopyQueryResult<'core.annotation.document.get'>> => {
+    try {
+      return await inProcess['core.annotation.document.get'](
+        { scope, file: await file() },
+        context,
+      );
+    } catch (error) {
+      throw outcomeUnknown(error);
+    }
+  };
   return {
     instructions: {
-      'core.annotation.document.save': async (params, context) =>
-        writesInDaemon(context?.caller)
-          ? writeAnnotationsInDaemon((client) =>
-              client.instruction('core.annotation.document.save', params),
+      'core.annotation.document.save': async (params, context) => {
+        if (!(await writesInDaemon(params, context?.caller)))
+          return writes['core.annotation.document.save'](params, context);
+        const saved = await writeAnnotationsInDaemon((client) =>
+          client.instruction('core.annotation.document.save', params),
+        );
+        return hasHostHandle(saved)
+          ? savedInMain(params.scope, context, () =>
+              Promise.resolve(saved.document.file),
             )
-          : writes['core.annotation.document.save'](params, context),
-      'core.annotation.document.append': async (params, context) =>
-        writesInDaemon(context?.caller)
-          ? writeAnnotationsInDaemon((client) =>
-              client.instruction('core.annotation.document.append', params),
+          : saved;
+      },
+      'core.annotation.document.append': async (params, context) => {
+        if (!(await writesInDaemon(params, context?.caller)))
+          return writes['core.annotation.document.append'](params, context);
+        const saved = await writeAnnotationsInDaemon((client) =>
+          client.instruction('core.annotation.document.append', params),
+        );
+        return hasHostHandle(saved)
+          ? savedInMain(params.scope, context, () =>
+              Promise.resolve(saved.document.file),
             )
-          : writes['core.annotation.document.append'](params, context),
-      'core.annotation.document.dismiss': async (params, context) =>
-        writesInDaemon(context?.caller)
-          ? writeAnnotationsInDaemon((client) =>
-              client.instruction('core.annotation.document.dismiss', params),
+          : saved;
+      },
+      'core.annotation.document.dismiss': async (params, context) => {
+        if (!(await writesInDaemon(params, context?.caller)))
+          return writes['core.annotation.document.dismiss'](params, context);
+        const saved = await writeAnnotationsInDaemon((client) =>
+          client.instruction('core.annotation.document.dismiss', params),
+        );
+        return hasHostHandle(saved)
+          ? savedInMain(params.scope, context, () =>
+              Promise.resolve(saved.document.file),
             )
-          : writes['core.annotation.document.dismiss'](params, context),
-      'core.annotation.thread.reply': async (params, context) =>
-        writesInDaemon(context?.caller)
-          ? writeAnnotationsInDaemon((client) =>
-              client.instruction('core.annotation.thread.reply', params),
-            )
-          : writes['core.annotation.thread.reply'](params, context),
+          : saved;
+      },
+      'core.annotation.thread.reply': async (params, context) => {
+        if (!(await writesInDaemon(params, context?.caller)))
+          return writes['core.annotation.thread.reply'](params, context);
+        const saved = await writeAnnotationsInDaemon((client) =>
+          client.instruction('core.annotation.thread.reply', params),
+        );
+        if (!hasHostHandle(saved)) return saved;
+        // A reply may name an out-of-folder thread, whose file only main's
+        // own read of the thread resolves.
+        const { document } = await savedInMain(
+          params.scope,
+          context,
+          async () =>
+            (
+              await inProcess['core.annotation.thread.get'](
+                { scope: params.scope, threadId: params.threadId },
+                context,
+              )
+            ).file,
+        );
+        return { resolved: saved.resolved, document };
+      },
     },
     queries: {
       'core.annotation.document.get': (params, context) =>

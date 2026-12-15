@@ -1,190 +1,99 @@
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { MEMORY_SYNC_STATE_FILENAME } from '@canopy/protocol/memory-sync';
 import {
-  MEMORY_SYNC_LIMITS,
-  MEMORY_SYNC_STATE_FILENAME,
-  type MemoryDocumentChange,
-  type MemoryUsageAggregate,
-} from '@canopy/protocol/memory-sync';
-import type { MemoryConsolidationResult } from '@canopy/memory-consolidation/run';
-import type { MemoryConsolidationMeasurement } from '@canopy/protocol/local-memory/metrics';
+  LocalMemoryReplicaUnavailableError,
+  type LocalMemoryReplicaHooks as EngineHooks,
+} from '@canopy/memory-store/sync/replica-hooks';
+export * from '@canopy/memory-store/sync/replica-hooks';
 import { isNodeError } from '@canopy/memory-store/memory-files';
+import {
+  setMemoryStoreReplicaSaveOptionsProvider,
+  type SaveInboxNoteOptions,
+} from '@canopy/memory-store/store';
+import { setMemoryUsageReplicaHookProvider } from '@canopy/memory-store/usage';
 
-/*
- * How local memory writes reach the memory sync engine. The engine installs
- * these hooks; without them (every build until sync is on, and every
- * device-local scope) a write is only a file write. Note hooks run inside the
- * writer's scope lock, before the file changes, so the queued operation and
- * the file can never disagree after a crash (design §10.2, §10.3).
- */
-
-export interface LocalMemoryNoteOrigin {
-  projectId?: string;
-  organizationId?: string;
-}
-
-export type LocalMemoryNoteChange =
-  /** A new note: `content` is the file about to be written. */
-  | { kind: 'put'; fileKey: string; content: string }
-  /** An edited note: `content` replaces `previousContent` at `fileKey`. */
-  | {
-      kind: 'replace';
-      fileKey: string;
-      previousContent: string;
-      content: string;
-    }
-  /** A deleted note: `content` is the file about to be removed. */
-  | { kind: 'tombstone'; fileKey: string; content: string };
-
-/**
- * A writer found its folder no longer a synced replica (its account signed
- * out or sync turned off) after it decided to queue a change there, so it
- * writes nothing rather than a change the outbox never sends.
- */
-export class LocalMemoryReplicaUnavailableError extends Error {
-  constructor() {
-    super('Memory changed since you opened it. Refresh and try again.');
-    this.name = 'LocalMemoryReplicaUnavailableError';
-  }
-}
-
-/** Why sync cannot carry a note as edited. */
-export type LocalMemoryNoteUnsyncableReason = 'too_large' | 'empty' | 'invalid';
-
-const UNSYNCABLE_NOTE_MESSAGES: Record<
-  LocalMemoryNoteUnsyncableReason,
-  string
-> = {
-  too_large: `This note is too large to sync. Shorten it to ${MEMORY_SYNC_LIMITS.noteBodyMaxBytes / 1024} KiB or less and try again.`,
-  empty: "This note can't sync without any text. Add text, or delete the note.",
-  invalid: "This note can't sync as edited. Change it and try again.",
-};
-
-/**
- * An edit of a synced note that sync cannot carry, refused before anything
- * changes: accepting it would leave the edit on this device and the note it
- * replaced in the cloud.
- */
-export class LocalMemoryNoteUnsyncableError extends Error {
-  constructor(readonly reason: LocalMemoryNoteUnsyncableReason) {
-    super(UNSYNCABLE_NOTE_MESSAGES[reason]);
-    this.name = 'LocalMemoryNoteUnsyncableError';
-  }
-}
-
-/** How a leased commit of a consolidation run ended. */
-export type LocalMemorySyncedCommitOutcome =
-  /** The cloud accepted it and the replica applied it. */
-  | 'committed'
-  /**
-   * Memory changed meanwhile (another commit, a consumed note, a use of a
-   * pruned topic): run again.
-   */
-  | 'changed'
-  /** The lease is gone: drop the output. */
-  | 'lost'
-  /** The cloud refused it as it is; the same output would be refused again. */
-  | 'refused';
-
-/**
- * A note the cloud holds as pending, by the file key it is read from: its ID
- * and, for an import, the hash of the body the cloud holds.
- */
-export interface LocalMemorySyncedNote {
-  noteId: string;
-  contentHash: string | null;
-}
-
-/**
- * A consolidation run of a synced replica, held under the scope's lease
- * (design §11, §12.1). The run reads the replica as today; only its apply
- * differs: the plan becomes document changes committed to the cloud.
- */
-export interface LocalMemorySyncedConsolidation {
-  /** The notes and imports the cloud holds as pending: only these may be consumed. */
-  consumable: ReadonlyMap<string, LocalMemorySyncedNote>;
-  /** The same listing read again now, to check a run's inputs before it commits. */
-  listConsumable(): Promise<ReadonlyMap<string, LocalMemorySyncedNote>>;
-  /** The scope's usage across devices, from the lease grant (design §15). */
-  usage: MemoryUsageAggregate;
-  /** False once the lease is lost or past its hard cap. */
-  shouldContinue(): boolean;
-  commit(request: {
-    consolidation: MemoryConsolidationMeasurement;
-    changes: MemoryDocumentChange[];
-    consumedNoteIds: string[];
-    /**
-     * The topics `changes` deletes as unused. The cloud refuses the commit
-     * (`changed`) when any was used after the usage aggregate was read.
-     */
-    prunedTopicPaths: string[];
-    model: { modelId: string; thinkingLevel?: string } | null;
-    inputHash: string | null;
-    /**
-     * Whether everything the run read is still as it read it, checked just
-     * before the commit is sent; false drops the run as `changed`.
-     */
-    inputsCurrent: () => Promise<boolean>;
-  }): Promise<LocalMemorySyncedCommitOutcome>;
-}
-
-export interface LocalMemoryReplicaHooks {
-  /**
-   * Front matter a note saved into `scopeDir` carries (its device), or null
-   * when the folder is not a synced replica.
-   */
-  noteFields(scopeDir: string): Readonly<Record<string, string>> | null;
-  /**
-   * The account whose synced replica `scopeDir` is now, or null when the
-   * folder is not one (signed out, sync off or never a replica).
-   */
-  replicaAccountId(scopeDir: string): string | null;
-  /**
-   * Queues the change; the caller holds the scope's write lock. Rejects with
-   * {@link LocalMemoryReplicaUnavailableError} when `scopeDir` is no longer
-   * a synced replica, and with {@link LocalMemoryNoteUnsyncableError}, before
-   * writing anything, for an edit of a synced note that sync cannot carry.
-   */
-  queueNoteChange(
-    scopeDir: string,
-    change: LocalMemoryNoteChange,
-  ): Promise<void>;
-  /**
-   * Finishes the deletes and edits a crash or failure cut short in
-   * `scopeDir`; the caller holds the scope's write lock, and calls it before
-   * reading a note it changes, so no change builds on a note whose last
-   * change is not on disk yet.
-   */
-  settleNoteChanges(scopeDir: string): Promise<void>;
-  /** Drops a queued new note whose file could not be written. */
-  dropNoteChange(scopeDir: string, noteId: string): Promise<void>;
-  /** After a note or document write and its lock: the engine syncs soon. */
-  noteChanged(scopeDir: string): void;
-  /** Uses counted in `usage.json`, added to the scope's usage deltas. */
-  usageRecorded(
-    scopeDir: string,
-    counts: ReadonlyMap<string, number>,
-    usedAt: string,
-  ): void;
-  /**
-   * Runs `run` holding the scope's consolidation lease. Resolves `run`'s
-   * result, or a cancelled one when the lease cannot be taken now.
-   */
+export interface LocalMemoryReplicaHooks extends Omit<
+  EngineHooks,
+  'runSyncedConsolidation'
+> {
   runSyncedConsolidation(
     scopeDir: string,
     reason: 'scheduled' | 'manual',
-    run: (
-      consolidation: LocalMemorySyncedConsolidation,
-    ) => Promise<MemoryConsolidationResult>,
-  ): Promise<MemoryConsolidationResult>;
+    /** The scheduler's own run admission, rechecked until the run ends. */
+    shouldContinue?: () => boolean | Promise<boolean>,
+  ): ReturnType<EngineHooks['runSyncedConsolidation']>;
 }
 
 let hooks: LocalMemoryReplicaHooks | null = null;
+
+/**
+ * Where synced scopes live is core-daemon's answer (CAN-9910 M3). Until it
+ * arrives, and while it is re-read, account scopes are unresolved: a write
+ * waits instead of falling back to the device-local folder.
+ */
+export interface LocalMemoryRoutingGate {
+  /** The desktop account whose routing the daemon must confirm. */
+  accountId(): string | null;
+  /** Refresh under the local lock in case an invalidation is still in transit. */
+  confirm?(): Promise<void>;
+  /** Resolves once routing is known; rejects when it is not known in time. */
+  settled(): Promise<void>;
+  /** Whether routing is being re-read now. */
+  pending(): boolean;
+}
+
+let routing: LocalMemoryRoutingGate | null = null;
+
+export function setLocalMemoryRoutingGate(
+  next: LocalMemoryRoutingGate | null,
+): void {
+  routing = next;
+}
+
+export function localMemoryRoutingAccount(): string | null {
+  return routing?.accountId() ?? null;
+}
+
+export async function localMemoryRoutingSettled(
+  account = localMemoryRoutingAccount(),
+): Promise<void> {
+  await routing?.settled();
+  if (account !== localMemoryRoutingAccount() || routing?.pending())
+    throw new LocalMemoryReplicaUnavailableError();
+}
+
+export async function confirmDeviceLocalRouting(): Promise<void> {
+  if (localMemoryRoutingAccount() !== null) await routing?.confirm?.();
+  if (routing?.pending()) throw new LocalMemoryReplicaUnavailableError();
+}
+
+const desktopReplicaSaveOptions: SaveInboxNoteOptions = {
+  replicaHooks: () => hooks,
+  replicaUnavailableError: () => new LocalMemoryReplicaUnavailableError(),
+  routingAccountId: localMemoryRoutingAccount,
+  confirmDeviceLocal: confirmDeviceLocalRouting,
+  routingSettled: localMemoryRoutingSettled,
+  routingPending: () => routing?.pending() ?? false,
+};
+
+function syncMemoryStoreReplicaProviders(): void {
+  setMemoryStoreReplicaSaveOptionsProvider(() => desktopReplicaSaveOptions);
+  setMemoryUsageReplicaHookProvider(() =>
+    hooks
+      ? (scopeDir, counts, usedAt): void =>
+          hooks?.usageRecorded(scopeDir, counts, usedAt)
+      : null,
+  );
+}
+
+syncMemoryStoreReplicaProviders();
 
 export function setLocalMemoryReplicaHooks(
   next: LocalMemoryReplicaHooks | null,
 ): void {
   hooks = next;
+  syncMemoryStoreReplicaProviders();
 }
 
 export function localMemoryReplicaHooks(): LocalMemoryReplicaHooks | null {

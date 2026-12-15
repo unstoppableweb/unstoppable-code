@@ -1,12 +1,12 @@
-import { readdir } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ChatStorageV2 } from './chat-storage-v2';
 import {
-  chatIndexRecord,
   chatManifestRecord,
   chatScopeSealing,
   readChatScopeRecordText,
 } from './chat-scope-file-codec';
+import { readLiveIndexFromDisk } from './chat-delta-journal/live-index-segments';
 import { summarizeDeltaJournal } from './chat-delta-journal/reader';
 import {
   assertNoNewerChatStorageManifest,
@@ -112,11 +112,13 @@ export async function readChatStorageDiscoveryIndex(
     const live: unknown = JSON.parse(JSON.stringify(indexes.live));
     return { ...parseLiveIndex(live), pendingJournal: false };
   }
-  const index: unknown = JSON.parse(
-    await readChatScopeRecordText(
-      chatIndexRecord(sealing, 'live-index.json'),
-      join(root, 'chat-storage-v2', scopeId, 'live-index.json'),
-    ),
+  const scopeDirectory = join(root, 'chat-storage-v2', scopeId);
+  const { live: index } = await readLiveIndexFromDisk(
+    scopeDirectory,
+    sealing,
+    await readFile(join(scopeDirectory, 'live-index.json')),
+    'live-index.json',
+    () => readFile(join(scopeDirectory, 'live-index.json')),
   );
   return { ...parseLiveIndex(index), pendingJournal: false };
 }

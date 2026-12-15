@@ -13,11 +13,14 @@ import {
 import {
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { rename as fsRename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { APP_SCOPE_PROJECT_IDS } from '@canopy/protocol/chat-targets';
@@ -29,6 +32,11 @@ import {
 } from '../daemon-pull-request-host';
 import type * as StoreModule from '../pr-state-store';
 import type { GitHubRequestHandle } from '../request-handle';
+import { createDaemonWorkspaceContextStore } from '../../workspace/daemon-workspace-context';
+import {
+  RepoRulesStateStore,
+  repoRulesStoreErrorCode,
+} from '../../workspace/repo-rules-store';
 
 const QUERY =
   'query Status($owner: String!) { repository(owner: $owner) { id } }';
@@ -62,6 +70,10 @@ beforeEach(() => {
       'core.pullRequest.create': [],
       'core.pullRequest.update': [],
       'core.pullRequest.merge': [QUERY],
+      'core.pullRequest.close': [],
+      'core.pullRequest.reopen': [],
+      'core.pullRequest.labels.replace': [],
+      'core.pullRequest.reviewers.request': [],
     },
     log: () => undefined,
     transport: async ({ audience, method, path, body }) => {
@@ -921,5 +933,436 @@ describe('PR state store path containment (CAN-4176)', () => {
       );
     expect(refusal).toBeInstanceOf(Error);
     expect((refusal as Error).message).not.toContain('secret-name');
+  });
+});
+
+describe('Windows rename retry across PR state, repo-rules and workspace-context stores (CAN-9912)', () => {
+  const EXPECTED_WIN32_DELAYS = [50, 100, 150, 200, 250, 300, 350, 400, 450];
+
+  function errnoError(code: string): NodeJS.ErrnoException {
+    return Object.assign(new Error(`${code}: simulated rename failure`), {
+      code,
+    });
+  }
+
+  function makeTempRoot(prefix: string): string {
+    return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  }
+
+  describe('createGitHubPrStateWriter (pr-state-store.ts)', () => {
+    it('retries transient EPERM/EBUSY/EACCES on win32 with bounded backoff then succeeds', async () => {
+      const { createGitHubPrStateWriter } = await import('../pr-state-store');
+      const data = makeTempRoot('pr-state-win32-retry-');
+      try {
+        const stateDir = join(
+          data,
+          'workspaces',
+          'w1',
+          'worktree-data',
+          'wt1',
+          'github-pr',
+          'repo',
+        );
+        const failures = ['EPERM', 'EBUSY', 'EACCES'];
+        const delays: number[] = [];
+        const writes: string[] = [];
+        let calls = 0;
+        const writer = createGitHubPrStateWriter({
+          isStateDir: (dir) => dir === stateDir,
+          onWrite: (write) => writes.push(`${write.op} ${write.path}`),
+          platform: 'win32',
+          sleep: (ms) => {
+            delays.push(ms);
+            return Promise.resolve();
+          },
+          rename: async (from, to) => {
+            calls += 1;
+            const code = failures[calls - 1];
+            if (code) throw errnoError(code);
+            await fsRename(from, to);
+          },
+        });
+        await writer.mkdir(stateDir, { recursive: true });
+        await writer.writeFile(
+          join(stateDir, 'current.next.json'),
+          '{"ok":true}',
+          'utf8',
+        );
+        await writer.rename(
+          join(stateDir, 'current.next.json'),
+          join(stateDir, 'current.json'),
+        );
+        expect(calls).toBe(4);
+        expect(delays).toEqual([50, 100, 150]);
+        expect(readFileSync(join(stateDir, 'current.json'), 'utf8')).toBe(
+          '{"ok":true}',
+        );
+        expect(writes).toEqual([
+          `mkdir ${stateDir}`,
+          `writeFile ${join(stateDir, 'current.next.json')}`,
+          `rename ${join(stateDir, 'current.json')}`,
+        ]);
+      } finally {
+        rmSync(data, { recursive: true, force: true });
+      }
+    });
+
+    it('surfaces the final error after 10 attempts when win32 rename always fails', async () => {
+      const { createGitHubPrStateWriter } = await import('../pr-state-store');
+      const data = makeTempRoot('pr-state-win32-fail-');
+      try {
+        const stateDir = join(
+          data,
+          'workspaces',
+          'w1',
+          'worktree-data',
+          'wt1',
+          'github-pr',
+          'repo',
+        );
+        const delays: number[] = [];
+        const writes: string[] = [];
+        let calls = 0;
+        const writer = createGitHubPrStateWriter({
+          isStateDir: (dir) => dir === stateDir,
+          onWrite: (write) => writes.push(write.op),
+          platform: 'win32',
+          sleep: (ms) => {
+            delays.push(ms);
+            return Promise.resolve();
+          },
+          rename: () => {
+            calls += 1;
+            return Promise.reject(errnoError('EBUSY'));
+          },
+        });
+        await writer.mkdir(stateDir, { recursive: true });
+        await writer.writeFile(
+          join(stateDir, 'current.next.json'),
+          '{}',
+          'utf8',
+        );
+        await expect(
+          writer.rename(
+            join(stateDir, 'current.next.json'),
+            join(stateDir, 'current.json'),
+          ),
+        ).rejects.toMatchObject({ code: 'EBUSY' });
+        expect(calls).toBe(10);
+        expect(delays).toEqual(EXPECTED_WIN32_DELAYS);
+        expect(writes).toEqual(['mkdir', 'writeFile']);
+      } finally {
+        rmSync(data, { recursive: true, force: true });
+      }
+    });
+
+    it('does not retry non-transient errors on win32 or transient errors on POSIX', async () => {
+      const { createGitHubPrStateWriter } = await import('../pr-state-store');
+      const data = makeTempRoot('pr-state-no-retry-');
+      try {
+        const stateDir = join(
+          data,
+          'workspaces',
+          'w1',
+          'worktree-data',
+          'wt1',
+          'github-pr',
+          'repo',
+        );
+        mkdirSync(stateDir, { recursive: true });
+        writeFileSync(join(stateDir, 'current.next.json'), '{}');
+
+        for (const [platform, code] of [
+          ['win32', 'ENOENT'],
+          ['linux', 'EPERM'],
+          ['darwin', 'EBUSY'],
+        ] as const) {
+          const delays: number[] = [];
+          let calls = 0;
+          const writer = createGitHubPrStateWriter({
+            isStateDir: (dir) => dir === stateDir,
+            platform,
+            sleep: (ms) => {
+              delays.push(ms);
+              return Promise.resolve();
+            },
+            rename: () => {
+              calls += 1;
+              return Promise.reject(errnoError(code));
+            },
+          });
+          await expect(
+            writer.rename(
+              join(stateDir, 'current.next.json'),
+              join(stateDir, 'current.json'),
+            ),
+          ).rejects.toMatchObject({ code });
+          expect(calls).toBe(1);
+          expect(delays).toEqual([]);
+        }
+      } finally {
+        rmSync(data, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe('RepoRulesStateStore (repo-rules-store.ts)', () => {
+    it('retries transient EPERM/EBUSY on win32 then succeeds and flushes durably', async () => {
+      const data = makeTempRoot('repo-rules-win32-retry-');
+      try {
+        const delays: number[] = [];
+        const flushed: string[] = [];
+        const failures = ['EPERM', 'EBUSY'];
+        let calls = 0;
+        const store = new RepoRulesStateStore({
+          pathFor: (workspaceId): string =>
+            join(data, 'workspaces', workspaceId, 'repo-rules.json'),
+          writer: 'daemon',
+          dataRoot: (): string => data,
+          flush: (dir): Promise<void> => {
+            flushed.push(dir);
+            return Promise.resolve();
+          },
+          platform: 'win32',
+          sleep: (ms): Promise<void> => {
+            delays.push(ms);
+            return Promise.resolve();
+          },
+          rename: async (from, to): Promise<void> => {
+            calls += 1;
+            const code = failures[calls - 1];
+            if (code) throw errnoError(code);
+            await fsRename(from, to);
+          },
+        });
+        const saved = await store.update('ws-1', (current) =>
+          Promise.resolve({
+            version: 1,
+            enabled: true,
+            revision: current.revision + 1,
+            disabledRuleIds: [],
+            reviewed: {},
+            nestedDirectories: {},
+          }),
+        );
+        expect(saved.enabled).toBe(true);
+        expect(saved.revision).toBe(1);
+        expect(calls).toBe(3);
+        expect(delays).toEqual([50, 100]);
+        expect(flushed).toContain(join(data, 'workspaces', 'ws-1'));
+        expect(await store.read('ws-1')).toMatchObject({
+          enabled: true,
+          revision: 1,
+        });
+        expect(
+          readdirSync(join(data, 'workspaces', 'ws-1')).filter((name) =>
+            name.endsWith('.tmp'),
+          ),
+        ).toEqual([]);
+      } finally {
+        rmSync(data, { recursive: true, force: true });
+      }
+    });
+
+    it('cleans up the temp file and raises saveFailed after 10 failed win32 attempts', async () => {
+      const data = makeTempRoot('repo-rules-win32-fail-');
+      try {
+        const delays: number[] = [];
+        let calls = 0;
+        const store = new RepoRulesStateStore({
+          pathFor: (workspaceId): string =>
+            join(data, 'workspaces', workspaceId, 'repo-rules.json'),
+          writer: 'daemon',
+          dataRoot: (): string => data,
+          flush: (): Promise<void> => Promise.resolve(),
+          platform: 'win32',
+          sleep: (ms): Promise<void> => {
+            delays.push(ms);
+            return Promise.resolve();
+          },
+          rename: (): Promise<void> => {
+            calls += 1;
+            return Promise.reject(errnoError('EPERM'));
+          },
+        });
+        let caught: unknown;
+        try {
+          await store.update('ws-1', (current) =>
+            Promise.resolve({
+              version: 1,
+              enabled: true,
+              revision: current.revision + 1,
+              disabledRuleIds: [],
+              reviewed: {},
+              nestedDirectories: {},
+            }),
+          );
+        } catch (error) {
+          caught = error;
+        }
+        expect(repoRulesStoreErrorCode(caught)).toBe(
+          'core.workspace.repoRules.saveFailed',
+        );
+        expect(calls).toBe(10);
+        expect(delays).toEqual(EXPECTED_WIN32_DELAYS);
+        expect(
+          readdirSync(join(data, 'workspaces', 'ws-1')).filter((name) =>
+            name.endsWith('.tmp'),
+          ),
+        ).toEqual([]);
+      } finally {
+        rmSync(data, { recursive: true, force: true });
+      }
+    });
+
+    it('does not retry non-transient errors on win32 or transient errors on POSIX', async () => {
+      const data = makeTempRoot('repo-rules-no-retry-');
+      try {
+        for (const [workspaceId, platform, code] of [
+          ['ws-exdev', 'win32', 'EXDEV'],
+          ['ws-linux', 'linux', 'EBUSY'],
+        ] as const) {
+          const delays: number[] = [];
+          let calls = 0;
+          const store = new RepoRulesStateStore({
+            pathFor: (id): string =>
+              join(data, 'workspaces', id, 'repo-rules.json'),
+            writer: 'daemon',
+            dataRoot: (): string => data,
+            flush: (): Promise<void> => Promise.resolve(),
+            platform,
+            sleep: (ms): Promise<void> => {
+              delays.push(ms);
+              return Promise.resolve();
+            },
+            rename: (): Promise<void> => {
+              calls += 1;
+              return Promise.reject(errnoError(code));
+            },
+          });
+          let caught: unknown;
+          try {
+            await store.update(workspaceId, (current) =>
+              Promise.resolve({
+                version: 1,
+                enabled: true,
+                revision: current.revision + 1,
+                disabledRuleIds: [],
+                reviewed: {},
+                nestedDirectories: {},
+              }),
+            );
+          } catch (error) {
+            caught = error;
+          }
+          expect(repoRulesStoreErrorCode(caught)).toBe(
+            'core.workspace.repoRules.saveFailed',
+          );
+          expect(calls).toBe(1);
+          expect(delays).toEqual([]);
+          expect(
+            readdirSync(join(data, 'workspaces', workspaceId)).filter((name) =>
+              name.endsWith('.tmp'),
+            ),
+          ).toEqual([]);
+        }
+      } finally {
+        rmSync(data, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe('createDaemonWorkspaceContextStore (daemon-workspace-context.ts)', () => {
+    it('keeps identical win32 retry and non-win32 single-attempt behavior via shared helper', async () => {
+      const winRoot = makeTempRoot('workspace-ctx-win32-');
+      const posixRoot = makeTempRoot('workspace-ctx-posix-');
+      try {
+        const winDelays: number[] = [];
+        const winFailures = ['EPERM', 'EBUSY'];
+        let winCalls = 0;
+        const winStore = createDaemonWorkspaceContextStore({
+          dataRoot: winRoot,
+          os: 'win32',
+          sleep: (ms) => {
+            winDelays.push(ms);
+            return Promise.resolve();
+          },
+          rename: async (from, to) => {
+            winCalls += 1;
+            const code = winFailures[winCalls - 1];
+            if (code) throw errnoError(code);
+            await fsRename(from, to);
+          },
+        });
+        await winStore.syncAccount({
+          accountId: 'acct-1',
+          organizations: [{ id: 'org-1', name: 'Acme', role: 'OWNER' }],
+          organizationProjectsAvailable: true,
+        });
+        await winStore.set({ kind: 'organization', organizationId: 'org-1' });
+        expect(winCalls).toBe(3);
+        expect(winDelays).toEqual([50, 100]);
+        expect(
+          JSON.parse(
+            readFileSync(join(winRoot, 'workspace-context.json'), 'utf8'),
+          ),
+        ).toMatchObject({ version: 1 });
+        expect(
+          readdirSync(winRoot).filter((name) => name.endsWith('.tmp')),
+        ).toEqual([]);
+
+        const failDelays: number[] = [];
+        let failCalls = 0;
+        const failStore = createDaemonWorkspaceContextStore({
+          dataRoot: posixRoot,
+          os: 'win32',
+          sleep: (ms) => {
+            failDelays.push(ms);
+            return Promise.resolve();
+          },
+          rename: () => {
+            failCalls += 1;
+            return Promise.reject(errnoError('EACCES'));
+          },
+        });
+        await failStore.syncAccount({
+          accountId: 'acct-2',
+          organizations: [{ id: 'org-2', name: 'Beta', role: 'OWNER' }],
+          organizationProjectsAvailable: true,
+        });
+        await failStore.set({ kind: 'organization', organizationId: 'org-2' });
+        expect(failCalls).toBe(10);
+        expect(failDelays).toEqual(EXPECTED_WIN32_DELAYS);
+        expect(
+          readdirSync(posixRoot).filter((name) => name.endsWith('.tmp')),
+        ).toEqual([]);
+
+        const posixDelays: number[] = [];
+        let posixCalls = 0;
+        const posixStore = createDaemonWorkspaceContextStore({
+          dataRoot: posixRoot,
+          os: 'linux',
+          sleep: (ms) => {
+            posixDelays.push(ms);
+            return Promise.resolve();
+          },
+          rename: () => {
+            posixCalls += 1;
+            return Promise.reject(errnoError('EPERM'));
+          },
+        });
+        await posixStore.syncAccount({
+          accountId: 'acct-3',
+          organizations: [{ id: 'org-3', name: 'Gamma', role: 'OWNER' }],
+          organizationProjectsAvailable: true,
+        });
+        await posixStore.set({ kind: 'organization', organizationId: 'org-3' });
+        expect(posixCalls).toBe(1);
+        expect(posixDelays).toEqual([]);
+      } finally {
+        rmSync(winRoot, { recursive: true, force: true });
+        rmSync(posixRoot, { recursive: true, force: true });
+      }
+    });
   });
 });

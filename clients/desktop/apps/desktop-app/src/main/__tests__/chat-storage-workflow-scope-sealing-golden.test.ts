@@ -113,6 +113,7 @@ import {
   setChatScopeSealedStorageProvider,
 } from '../lib/chat-scope-file-codec';
 import * as directorySync from '../lib/fsync-directory';
+import { peekObservabilityService } from '../observability';
 import * as cooperativeJson from '@canopy/core-runtime/node/chat/storage/cooperative-json';
 import {
   ChatTranscriptLog,
@@ -126,7 +127,7 @@ import {
 import {
   SealedChatScopeLegacyFileError,
   migrateLegacyChatScope,
-} from '../lib/legacy-chat-migration';
+} from '@canopy/core-runtime/node/chat/state/lib/legacy-chat-migration';
 import {
   WorkflowAssistantChatScopeUnavailableError,
   resolveChatArchivesFilePath,
@@ -348,14 +349,21 @@ describe('workflow assistant chat scope sealing golden', () => {
   });
 
   afterEach(async () => {
-    if (previousDataDirForSuite === undefined)
-      delete process.env.CANOPY_DATA_DIR;
-    else process.env.CANOPY_DATA_DIR = previousDataDirForSuite;
-    resetResolvedCanopyDataDirForTests();
-    jest.restoreAllMocks();
-    setChatScopeSealedStorageForTesting(null);
-    await rm(dataDir, { recursive: true, force: true });
-    await rm(keysDir, { recursive: true, force: true });
+    try {
+      // Chat state records observability diagnostics that the service writes
+      // into `<dataDir>/agent-observability` on its own timer; let them land
+      // here before the directory goes, or a later write races its removal.
+      await peekObservabilityService()?.flush();
+    } finally {
+      if (previousDataDirForSuite === undefined)
+        delete process.env.CANOPY_DATA_DIR;
+      else process.env.CANOPY_DATA_DIR = previousDataDirForSuite;
+      resetResolvedCanopyDataDirForTests();
+      jest.restoreAllMocks();
+      setChatScopeSealedStorageForTesting(null);
+      await rm(dataDir, { recursive: true, force: true });
+      await rm(keysDir, { recursive: true, force: true });
+    }
   });
 
   it('seals a version 2 scope and reads it back after a restart', async () => {

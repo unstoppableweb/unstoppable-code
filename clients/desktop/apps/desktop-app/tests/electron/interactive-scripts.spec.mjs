@@ -5,6 +5,7 @@ import { expect, test } from '@playwright/test';
 import { CanopyAppDriver } from './canopyApp.mjs';
 import { seedDemoWorkspaces } from './demoWorkspaces.mjs';
 import { launchCanopy } from './launchCanopy.mjs';
+import { openActivitySectionTab } from './workflowRunsSection.mjs';
 import {
   FIXTURE_DIR,
   WORKTREE_ID,
@@ -45,7 +46,10 @@ async function launchFixture(mode) {
     await app.waitForShell({ timeout: 30_000 });
     await app.openMainPage();
     await app.selectWorktree(WORKTREE_ID);
-    const entry = window
+    // Advanced layouts no longer seed an Activity rail. Scripts opens as its
+    // own tab from the Add menu (panel-add-menu-item-activity-card-scripts).
+    const scripts = await openActivitySectionTab(window, 'scripts');
+    const entry = scripts
       .getByTestId('activity-scripts-entry')
       .filter({ hasText: 'Runner Contract' });
     await entry.getByTestId('activity-scripts-run').click();
@@ -53,7 +57,16 @@ async function launchFixture(mode) {
     const output = window.getByTestId('terminal-pane').locator('.xterm-rows');
     await expect(output).toBeVisible();
     await expect(entry).toContainText('Running in terminal');
-    return { electronApp, userDataDir, dir, window, workspace, entry, output };
+    return {
+      electronApp,
+      userDataDir,
+      dir,
+      window,
+      workspace,
+      scripts,
+      entry,
+      output,
+    };
   } catch (error) {
     await cleanupFixture(electronApp, userDataDir, dir);
     throw error;
@@ -83,8 +96,16 @@ async function persistedRun(window, workspace) {
 }
 
 test('streams stdout and stderr before failure and preserves partial lines', async () => {
-  const { electronApp, userDataDir, dir, window, workspace, entry, output } =
-    await launchFixture('stream');
+  const {
+    electronApp,
+    userDataDir,
+    dir,
+    window,
+    workspace,
+    scripts,
+    entry,
+    output,
+  } = await launchFixture('stream');
   try {
     await expect(output).toContainText('RUNNER_STDOUT_READY');
     await expect(output).toContainText('RUNNER_STDERR_READY');
@@ -104,9 +125,9 @@ test('streams stdout and stderr before failure and preserves partial lines', asy
       timedOut: false,
     });
     expect(run.completedAt).toBeTruthy();
-    await window.getByTestId('activity-scripts-completed-toggle').click();
+    await scripts.getByTestId('activity-scripts-completed-toggle').click();
     await expect(
-      window.getByTestId('activity-scripts-completed'),
+      scripts.getByTestId('activity-scripts-completed'),
     ).toContainText('Exit 23');
     expect(run.outputLines.join('\n')).toContain(
       'RUNNER_SPLIT_COMPLETE\nRUNNER_FINAL_TAIL',
@@ -118,8 +139,16 @@ test('streams stdout and stderr before failure and preserves partial lines', asy
 
 for (const mode of ['cooperative', 'ignore-term']) {
   test(`cancels a script and reaps its owned descendant (${mode})`, async () => {
-    const { electronApp, userDataDir, dir, window, workspace, entry, output } =
-      await launchFixture(mode);
+    const {
+      electronApp,
+      userDataDir,
+      dir,
+      window,
+      workspace,
+      scripts,
+      entry,
+      output,
+    } = await launchFixture(mode);
     try {
       await expect(output).toContainText('RUNNER_DESCENDANT_READY');
       expect(readOwnedPids(dir).every(processExists)).toBe(true);
@@ -133,9 +162,9 @@ for (const mode of ['cooperative', 'ignore-term']) {
       const run = await persistedRun(window, workspace);
       expect(run).toMatchObject({ status: 'cancelled', timedOut: false });
       expect(run.completedAt).toBeTruthy();
-      await window.getByTestId('activity-scripts-completed-toggle').click();
+      await scripts.getByTestId('activity-scripts-completed-toggle').click();
       await expect(
-        window.getByTestId('activity-scripts-completed'),
+        scripts.getByTestId('activity-scripts-completed'),
       ).toContainText('Stopped');
       expect(run.outputLines.join('\n')).toContain('RUNNER_DESCENDANT_READY');
       // Interactive scripts use the terminal engine's immediate forced kill;

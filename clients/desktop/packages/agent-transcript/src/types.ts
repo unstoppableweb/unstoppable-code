@@ -21,7 +21,7 @@ import type {
   DelegationMessageAuthor,
 } from '@canopy/protocol/delegation';
 import type { PersistedToolOutputReference } from '@canopy/protocol/canopy-core/core';
-import type { ThinkingLevel } from '@canopy/protocol/thinking';
+import type { StandardThinkingLevel } from '@canopy/protocol/thinking';
 import type { AgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import type { ClaudeAiCreditsFallbackErrorCode } from '@canopy/protocol/llm-gateway';
 import type {
@@ -296,8 +296,8 @@ export interface DelegatedAgentCallBlock extends AgentDelegationSnapshot {
   selectedModelId: string;
   runtimeModelId: string;
   targetHarnessId: string;
-  requestedThinkingLevel?: ThinkingLevel;
-  effectiveThinkingLevel?: ThinkingLevel;
+  requestedThinkingLevel?: StandardThinkingLevel;
+  effectiveThinkingLevel?: StandardThinkingLevel;
   description: string;
   prompt: string;
   executionMode: 'foreground' | 'background';
@@ -511,6 +511,15 @@ export type PersistedChatBlock =
       };
       /** Render literally without interpreting provider-controlled Markdown. */
       verbatim?: boolean;
+      /**
+       * CAN-10156: on a system message only, the person's Override of one
+       * Bot RecordDecision call. Read through `readBotDecisionOverrideMarker`
+       * (`@canopy/desktop-shared/lib/bot-decisions`); `text` is its label.
+       */
+      botDecisionOverride?: {
+        toolUseId: string;
+        kind: 'undo' | 'dont-repeat';
+      };
       /**
        * Structured authentication failure this text reports (CAN-1814).
        * Optional and additive: absent on every block persisted before the

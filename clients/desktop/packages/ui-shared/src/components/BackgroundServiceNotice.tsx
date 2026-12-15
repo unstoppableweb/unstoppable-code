@@ -26,7 +26,7 @@ import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
 import { useDelayedFlag } from '../lib/useDelayedFlag';
 import { CopyButton } from '../primitives/CopyButton';
 import { InlineCode } from '../primitives/InlineCode';
-import { NoticeButton } from '../primitives/Notice';
+import { Button } from '../primitives/Button';
 import { ToastCardNotice } from '../primitives/ToastNotice';
 import { TRY_AGAIN_LABEL, TRYING_AGAIN_LABEL } from '../primitives/useRetry';
 
@@ -101,8 +101,8 @@ function StartupBackupNotice({
           })}
           label={BACKGROUND_SERVICE_COPY_DIAGNOSTICS_LABEL}
           variant="secondary"
-          // The toast\'s 32px action row, like the `NoticeButton`s beside it.
-          size="md"
+          // The toast's 28px action row, like the buttons beside it.
+          size="sm"
           dataTestId="startup-backup-notice-copy-diagnostics"
           {...(writeClipboard === undefined ? {} : { write: writeClipboard })}
         />
@@ -152,8 +152,8 @@ function SettingsHeldNotice({
           })}
           label={BACKGROUND_SERVICE_COPY_DIAGNOSTICS_LABEL}
           variant="secondary"
-          // The toast\'s 32px action row, like the `NoticeButton`s beside it.
-          size="md"
+          // The toast's 28px action row, like the buttons beside it.
+          size="sm"
           dataTestId="settings-held-notice-copy-diagnostics"
           {...(writeClipboard === undefined ? {} : { write: writeClipboard })}
         />
@@ -202,8 +202,8 @@ function OperationTrackingLostNotice({
           })}
           label={BACKGROUND_SERVICE_COPY_DIAGNOSTICS_LABEL}
           variant="secondary"
-          // The toast\'s 32px action row, like the `NoticeButton`s beside it.
-          size="md"
+          // The toast's 28px action row, like the buttons beside it.
+          size="sm"
           dataTestId="operation-tracking-lost-notice-copy-diagnostics"
           {...(writeClipboard === undefined ? {} : { write: writeClipboard })}
         />
@@ -281,32 +281,38 @@ function BackgroundServiceUnavailableNotice({
             })}
             label={BACKGROUND_SERVICE_COPY_DIAGNOSTICS_LABEL}
             variant="secondary"
-            // The toast\'s 32px action row, like the `NoticeButton`s beside it.
-            size="md"
+            // The toast's 28px action row, like the buttons beside it.
+            size="sm"
             dataTestId="background-service-notice-copy-diagnostics"
             {...(writeClipboard === undefined ? {} : { write: writeClipboard })}
           />
           {restartApp && onRestart ? (
-            <NoticeButton
+            <Button
               variant="primary"
-              busy={restarting}
-              busyLabel={BACKGROUND_SERVICE_RESTARTING_LABEL}
+              size="sm"
+              loading={restarting}
+              loadingLabel={BACKGROUND_SERVICE_RESTARTING_LABEL}
+              loadingSpinnerOnly
+              busyAppearance="preserved"
               onClick={restart}
               data-testid="background-service-notice-restart"
             >
               {BACKGROUND_SERVICE_RESTART_LABEL}
-            </NoticeButton>
+            </Button>
           ) : null}
           {!restartApp && onRetry ? (
-            <NoticeButton
+            <Button
               variant="primary"
-              busy={retrying || status.retry === 'running'}
-              busyLabel={TRYING_AGAIN_LABEL}
+              size="sm"
+              loading={retrying || status.retry === 'running'}
+              loadingLabel={TRYING_AGAIN_LABEL}
+              loadingSpinnerOnly
+              busyAppearance="preserved"
               onClick={retry}
               data-testid="background-service-notice-retry"
             >
               {TRY_AGAIN_LABEL}
-            </NoticeButton>
+            </Button>
           ) : null}
         </>
       }

@@ -1,6 +1,6 @@
 import type { PinnedCommittedTranscript } from '../../lib/chat-transcript-log';
-import type { LearningTurn } from './transcript-learning-state';
-import { CHAT_LEARNING_WORKER_LIMITS } from './transcript-learning-protocol';
+import type { LearningTurn } from '@canopy/core-runtime/node/memory/transcript-learning/state';
+import { CHAT_LEARNING_WORKER_LIMITS } from '@canopy/core-runtime/node/memory/transcript-learning/protocol';
 
 /** The canonical service pins handles; only the thread reads/parses their bytes.
  * Uncommitted/journaled rows are deferred, never copied from main to the thread.

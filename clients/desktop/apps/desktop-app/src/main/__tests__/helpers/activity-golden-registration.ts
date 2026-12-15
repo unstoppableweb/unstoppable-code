@@ -36,10 +36,24 @@ export function registerActivityGoldenHandlers(
   const runtime = createDesktopRuntime();
   registerActivityPanelHandlers(() => null, {
     dispatcher: runtime,
-    resolveCaller: (event): CanopyCallerDescriptor =>
-      Reflect.get(event, 'remoteDeviceId') === undefined
-        ? desktopCaller
-        : remoteCaller,
+    resolveCaller: (event): CanopyCallerDescriptor => {
+      if (Reflect.get(event, 'remoteDeviceId') === undefined)
+        return desktopCaller;
+      // CAN-9912: an event marked `remoteBridge` resolves as production's
+      // bridge caller does, on the sender's `remote-bridge:<id>` instance.
+      const sender: unknown = Reflect.get(event, 'sender');
+      const named: unknown = Reflect.get(event, 'remoteBridgeId');
+      const id: unknown =
+        typeof named === 'number'
+          ? named
+          : sender !== null && typeof sender === 'object'
+            ? Reflect.get(sender, 'id')
+            : undefined;
+      return Reflect.get(event, 'remoteBridge') === true &&
+        typeof id === 'number'
+        ? { ...remoteCaller, clientInstanceId: `remote-bridge:${String(id)}` }
+        : remoteCaller;
+    },
     ...(daemonGitRoute && {
       daemonGitRoute: (): DaemonGitRoute => daemonGitRoute,
     }),

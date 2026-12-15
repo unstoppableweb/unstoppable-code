@@ -1,10 +1,18 @@
-import { Dot, SidebarProjectsReturn } from '@canopy/ui-shared/components';
 import {
-  recommendedConnectorsNeedConnecting,
+  Dot,
+  SidebarProjectsReturn,
+  Tooltip,
+} from '@canopy/ui-shared/components';
+import {
+  RECOMMENDED_CONNECTORS_DOT_LABEL,
+  recommendedConnectorsCueLabel,
+  recommendedConnectorsToConnect,
   useRecommendedConnectorCues,
 } from '@canopy/ui-app/capability';
 import { SidebarWorkspaceHoverPanel } from '@canopy/ui-shared/components';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { OrchestratorName } from '@canopy/ui-app/orchestrator/OrchestratorName';
+import { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import {
   Fragment,
   lazy,
@@ -22,6 +30,7 @@ import { createPortal } from 'react-dom';
 import { deriveSidebarNavRegions } from '@canopy/desktop-shared/lib/sidebar-nav-layout';
 import { WORKSPACE_LABEL_PLURAL } from '@canopy/protocol/ui-labels';
 import {
+  AppAdvisorIcon,
   ChevronDownIcon,
   EditBigIcon,
   ExperimentIcon,
@@ -82,6 +91,9 @@ import {
 import { botsNavHiddenKeys } from '@/components/bots/bots-nav';
 import { DesktopBotsSidebarProvider } from '@/components/bots/desktopBotsSidebarContext';
 import { useDesktopBotsSidebar } from '@/components/bots/useDesktopBotsSidebar';
+import { useBotChatsTracked } from '@/lib/bots/bot-chats-tracked';
+import { botAwaitsQuestion } from '@/lib/bots/question-waiting';
+import { useChatStore } from '@/stores/chatStore';
 import {
   useLabsExperimentEnabled,
   useLabsHiddenSidebarKeys,
@@ -150,7 +162,11 @@ import {
   isChatsContentOccluded,
 } from '@canopy/ui-app/sidebar';
 import { formatShortcut as formatShortcutHint } from '@canopy/ui-shared/lib/shortcuts';
-import { shouldShowProjectsPin } from '@canopy/ui-app/sidebar';
+import {
+  SIDEBAR_NAVIGATION_MASK_EDGE_PX,
+  shouldShowProjectsPin,
+  sidebarNavigationMaskStops,
+} from '@canopy/ui-app/sidebar';
 import {
   PROJECTS_HEADER_SELECTOR,
   PROJECTS_PIN_SELECTOR,
@@ -163,7 +179,10 @@ import { isDesktopSidebarShadowEnabled } from './desktop-sidebar-shadow-flag';
 import { devPagesEntryTarget, isDevPage } from '@/components/pages/dev-pages';
 import { isDesktopSharedSidebarEnabled } from './desktop-shared-sidebar-flag';
 import { localPlatform } from '@/lib/local-platform';
-import { useIsPageAvailable } from '@/lib/navigation/page-availability';
+import {
+  isPageAvailable,
+  useIsPageAvailable,
+} from '@/lib/navigation/page-availability';
 
 const DesktopSidebarShadowPanel = lazy(() =>
   import('./DesktopSidebarShadowPanel').then((module) => ({
@@ -229,7 +248,6 @@ export interface AppSidebarProps {
 const SEARCH_SHORTCUT = formatShortcutHint('open-command-palette');
 const NEW_TASK_SHORTCUT = formatShortcutHint('new-task');
 const STICKY_CONTROLS_TOP_PX = 1;
-const NEW_TASK_MASK_EDGE_PX = 12;
 const DEFAULT_WHEEL_LINE_HEIGHT_PX = 16;
 const WORKSPACE_HEADER_TOP_VAR = '--sidebar-workspace-header-top';
 /**
@@ -1541,7 +1559,7 @@ function resetCachedStickyWorkspaceRailLayout(viewport: HTMLElement): void {
 
   layout.primaryNavigation?.style.setProperty(
     '--sidebar-new-task-mask-start',
-    `-${NEW_TASK_MASK_EDGE_PX}px`,
+    `-${SIDEBAR_NAVIGATION_MASK_EDGE_PX}px`,
   );
   layout.primaryNavigation?.style.setProperty(
     '--sidebar-new-task-mask-end',
@@ -2126,26 +2144,21 @@ function syncStickyWorkspaceRail(
   const viewportMetrics = getStickyViewportMetrics(viewport);
   const { primaryNavigation } = layout;
   if (primaryNavigation) {
-    const rawMaskStart =
-      scrollTop > 0
-        ? scrollTop - layout.primaryNavigationOffsetTop
-        : -NEW_TASK_MASK_EDGE_PX;
-    // Once scrolled past the nav block, it is completely masked off-screen;
-    // clamping keeps steady-state scrolling from rewriting these vars on
-    // every wheel event.
-    const maskStart =
-      layout.primaryNavigationHeight > 0
-        ? Math.min(rawMaskStart, layout.primaryNavigationHeight)
-        : rawMaskStart;
+    // The stops are shared with the portal's rail (CAN-10098).
+    const stops = sidebarNavigationMaskStops(
+      scrollTop,
+      layout.primaryNavigationOffsetTop,
+      layout.primaryNavigationHeight,
+    );
     setStylePropertyIfChanged(
       primaryNavigation,
       '--sidebar-new-task-mask-start',
-      `${maskStart}px`,
+      `${stops.start}px`,
     );
     setStylePropertyIfChanged(
       primaryNavigation,
       '--sidebar-new-task-mask-end',
-      `${maskStart + NEW_TASK_MASK_EDGE_PX}px`,
+      `${stops.end}px`,
     );
   }
 
@@ -2167,7 +2180,7 @@ function syncStickyWorkspaceRail(
     const rawChatsMaskStart =
       scrollTop > 0
         ? scrollTop + chatsHeaderBottom - layout.chatsSectionOffsetTop
-        : -NEW_TASK_MASK_EDGE_PX;
+        : -SIDEBAR_NAVIGATION_MASK_EDGE_PX;
     const chatsMaskStart =
       layout.chatsSectionHeight > 0
         ? Math.min(rawChatsMaskStart, layout.chatsSectionHeight)
@@ -2180,7 +2193,7 @@ function syncStickyWorkspaceRail(
     setStylePropertyIfChanged(
       chatsSection,
       '--sidebar-new-task-mask-end',
-      `${chatsMaskStart + NEW_TASK_MASK_EDGE_PX}px`,
+      `${chatsMaskStart + SIDEBAR_NAVIGATION_MASK_EDGE_PX}px`,
     );
     // Chats sits above the project list, so a long list (Show all) can reach
     // the selected-item bottom pin — whose surface is transparent on the
@@ -2787,11 +2800,23 @@ export function AppSidebar({
   const initializeObservability = useObservabilityStore(
     (state) => state.initialize,
   );
-  const appAdvisorButtonLabel = appAdvisorThinking
-    ? `${ORCHESTRATOR_LABEL}: thinking`
-    : appAdvisorUnread
-      ? `${ORCHESTRATOR_LABEL}: unread`
-      : ORCHESTRATOR_LABEL;
+  // CAN-9517: an Orchestrator question waits in its chat unopened, so its
+  // row shows it, Bots on or off, rolled up like its spinner: a question its
+  // Primary or any of its chats waits on, listed or not, folded or not.
+  useBotChatsTracked();
+  const appAdvisorQuestionWaiting = useChatStore((s) =>
+    botAwaitsQuestion(s, APP_ADVISOR_PROJECT_ID),
+  );
+  // The row shows the person's name for it (CAN-10062); its labels keep
+  // "Orchestrator", a name it always answers to, so session replay never
+  // records the person's text.
+  const appAdvisorButtonLabel = appAdvisorQuestionWaiting
+    ? `${ORCHESTRATOR_LABEL}: waiting for you`
+    : appAdvisorThinking
+      ? `${ORCHESTRATOR_LABEL}: thinking`
+      : appAdvisorUnread
+        ? `${ORCHESTRATOR_LABEL}: unread`
+        : ORCHESTRATOR_LABEL;
   const workersButtonLabel = workersActive
     ? 'Claude workers: active'
     : 'Claude workers';
@@ -2811,18 +2836,24 @@ export function AppSidebar({
   // only appears on pages whose experiment is on.
   const labsOwnedKeys = useLabsOwnedSidebarKeys();
   // Customize waits on the member while a recommendation still needs a
-  // connection (CAN-8460 phase 05a).
+  // connection (CAN-8460 phase 05a): the same rule and read Customize's
+  // "Recommended by" section lists (CAN-9875).
   const recommendations = useRecommendedConnectorCues({});
-  const recommendedNeedConnecting =
-    recommendations !== null &&
-    recommendedConnectorsNeedConnecting(recommendations);
+  const recommendedToConnect =
+    recommendations === null
+      ? []
+      : recommendedConnectorsToConnect(recommendations);
+  const recommendedCue =
+    recommendedToConnect.length > 0
+      ? recommendedConnectorsCueLabel(recommendedToConnect)
+      : null;
   const navKeyMarker = (key: string): JSX.Element | null =>
     labsOwnedKeys.includes(key) ? (
       <SidebarNavMarker kind="labs" />
-    ) : key === 'plugins' && recommendedNeedConnecting ? (
+    ) : key === 'plugins' && recommendedCue !== null ? (
       <Dot
         tone="attention"
-        label="Recommended tools to connect"
+        label={RECOMMENDED_CONNECTORS_DOT_LABEL}
         className="ml-auto"
         data-testid="sidebar-nav-attention"
       />
@@ -2854,6 +2885,7 @@ export function AppSidebar({
     appAdvisorOpen,
     appAdvisorThinking,
     appAdvisorUnread,
+    appAdvisorQuestionWaiting,
     onOpenAppAdvisor: onAppAdvisorClick,
     onOpenBotsList: openBotsList,
   });
@@ -2955,12 +2987,21 @@ export function AppSidebar({
     setMoreOpen(false);
   };
 
-  // Thinking outranks unread outranks open, in both regions.
-  const appAdvisorStatus: MenuItemStatus | undefined = appAdvisorThinking
-    ? 'active'
-    : appAdvisorUnread
-      ? 'unread'
-      : undefined;
+  // A waiting question outranks thinking outranks unread outranks open, in
+  // both regions. Unread's tint inks like thinking's, so the question also
+  // shows the sidebar's orange question dot right after the label, where the
+  // row's hover actions never cover it; the row's gap spaces it (CAN-9517).
+  const appAdvisorStatus: MenuItemStatus | undefined = appAdvisorQuestionWaiting
+    ? 'unread'
+    : appAdvisorThinking
+      ? 'active'
+      : appAdvisorUnread
+        ? 'unread'
+        : undefined;
+  // Decorative: the row's accessible label says the question waits.
+  const appAdvisorQuestionDot = appAdvisorQuestionWaiting ? (
+    <Dot tone="attention" data-testid="sidebar-nav-app-advisor-question" />
+  ) : null;
 
   // App Advisor keeps its bespoke thinking/unread/open treatment in either
   // region, its orbit turning while it works; only padding, testid, onboarding
@@ -2970,6 +3011,14 @@ export function AppSidebar({
     region: 'main' | 'more',
   ): JSX.Element => {
     const isMain = region === 'main';
+    // CAN-10020: the orbit turns while it works; a picked avatar never spins,
+    // so the row shows the orbit until the work ends.
+    const icon = appAdvisorThinking ? (
+      // The nav defs' own size (getSidebarNavItemDefs' default).
+      <AppAdvisorIcon size={16} />
+    ) : (
+      def.icon
+    );
     if (!isMain) {
       return (
         <MenuItem
@@ -2982,14 +3031,15 @@ export function AppSidebar({
           selected={appAdvisorStatus === undefined && appAdvisorOpen}
         >
           <MenuItemIcon>
-            <RunningGlyph running={appAdvisorThinking}>{def.icon}</RunningGlyph>
+            <RunningGlyph running={appAdvisorThinking}>{icon}</RunningGlyph>
           </MenuItemIcon>
-          {def.label}
+          <OrchestratorName />
+          {appAdvisorQuestionDot}
         </MenuItem>
       );
     }
     const rowIcon = (
-      <RunningGlyph running={appAdvisorThinking}>{def.icon}</RunningGlyph>
+      <RunningGlyph running={appAdvisorThinking}>{icon}</RunningGlyph>
     );
     // On its page (docked in this window) the selected chat under the row
     // carries the selection, as a project's selected chat does; an empty new
@@ -3028,7 +3078,8 @@ export function AppSidebar({
           iconClassName="relative"
           icon={rowIcon}
         >
-          {def.label}
+          <OrchestratorName />
+          {appAdvisorQuestionDot}
         </SidebarNavRow>
         {/* New chat and, with chats, the fold chevron: revealed on hover
             like a project row's actions, and inset 2px from the row's edge
@@ -3088,12 +3139,29 @@ export function AppSidebar({
   // anchor, and the click wrapper differ between the main nav and the More menu.
   // The shared row rule: a row enters its page, and the current row returns
   // its section to the root (the Workflows row is current on all its tabs).
-  const activateNavPage = (page: NavigationPage, current: boolean): void =>
+  const activateNavPage = (page: NavigationPage, current: boolean): void => {
+    // While Customize's dot shows, its row opens All at the recommendations,
+    // from another page or from anywhere in Customize. Leaving the docked
+    // Orchestrator follows from the page request, as for any navigation.
+    if (
+      page === 'plugins' &&
+      recommendedCue !== null &&
+      isPageAvailable('plugins')
+    ) {
+      useNavigationStore.getState().openPluginsNavigation({
+        kind: 'marketplace-browse',
+        tab: 'all',
+        query: '',
+        focusSection: 'recommended',
+      });
+      return;
+    }
     activateSidebarNavItem({
       active: current,
       onSelect: () => onNavigate(page),
       onReturnToRoot: () => onReturnToSectionRoot(page),
     });
+  };
 
   // While a worker runs, the shared spinner takes the Claude logo's place in
   // the slot (a turning logo would read oddly), as compact worktree rows do.
@@ -3163,7 +3231,7 @@ export function AppSidebar({
     if (key === 'workers') return renderWorkersButton(def, 'main');
     const page = NAV_PAGE_FOR_KEY[key];
     if (!page) return null;
-    return (
+    const row = (
       <SidebarNavRow
         key={def.key}
         onClick={(): void =>
@@ -3177,6 +3245,21 @@ export function AppSidebar({
         {def.label}
         {navKeyMarker(key)}
       </SidebarNavRow>
+    );
+    // The dot says why on hover and focus. An organization's name is
+    // account data, kept out of session replay.
+    return key === 'plugins' && recommendedCue !== null ? (
+      <Tooltip
+        key={def.key}
+        label={recommendedCue}
+        placement="right"
+        className="w-full"
+        replayBlock
+      >
+        {row}
+      </Tooltip>
+    ) : (
+      row
     );
   };
 

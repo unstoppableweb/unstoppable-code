@@ -1,4 +1,9 @@
 import type { PlatformOperatingSystem } from '../../../platform/platform-services';
+import {
+  emptyChatInstallSlot,
+  installIntoChatSlot,
+  type ChatInstallSlot,
+} from '../install-slot';
 
 /** What the delegation store reads from its host: the OS and the brand's tool namespace. */
 export interface DelegationHostPorts {
@@ -29,22 +34,26 @@ export class DelegationHostPortsConflictError extends Error {
   }
 }
 
-let installed: DelegationHostPorts | undefined;
+const portsSlot: ChatInstallSlot<DelegationHostPorts> =
+  emptyChatInstallSlot<DelegationHostPorts>();
 
-/** Installs the host's ports once; installing the same ports again is a no-op. */
-export function installDelegationHostPorts(ports: DelegationHostPorts): void {
-  if (installed === undefined) {
-    installed = ports;
-    return;
-  }
-  if (
-    installed.operatingSystem !== ports.operatingSystem ||
-    installed.toolsNamespace !== ports.toolsNamespace
-  )
-    throw new DelegationHostPortsConflictError();
+/**
+ * Installs the host's ports once, as `installIntoChatSlot` does; ports with the
+ * same members join the live installation. Returns the uninstall handle.
+ */
+export function installDelegationHostPorts(
+  ports: DelegationHostPorts,
+): () => void {
+  return installIntoChatSlot(portsSlot, ports, {
+    conflict: () => new DelegationHostPortsConflictError(),
+    same: (installed, next) =>
+      installed.operatingSystem === next.operatingSystem &&
+      installed.toolsNamespace === next.toolsNamespace,
+  });
 }
 
 function hostPorts(): DelegationHostPorts {
+  const installed = portsSlot.installed;
   if (installed === undefined) throw new DelegationHostPortsUnavailableError();
   return installed;
 }

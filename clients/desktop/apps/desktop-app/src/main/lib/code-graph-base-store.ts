@@ -1,22 +1,27 @@
-import { createHash } from 'node:crypto';
-import * as path from 'node:path';
 import {
-  codeGraphBaseVariantHash,
   getCodeGraphBaseVariantDir,
-  readPublishedCodeGraphBase,
   type CodeGraphBaseIdentity,
   type CodeGraphSeedSource,
-  type ValidatedCodeGraphBase,
 } from '@canopy/code-graph/base-graph';
-import { copyPublishedCodeGraphBaseForSeed } from '@canopy/code-graph/host/base-seed';
+import {
+  copyPublishedCodeGraphBaseForSeed,
+  drainCodeGraphBaseSeedCopies,
+  readAcceptedCodeGraphBase,
+  registerCodeGraphBasePinHooks,
+} from '@canopy/code-graph/host/base-seed';
 import { resolveWorkspaceReferenceRepoPath } from './workspace-reference-repo';
 import { getRepoShadowDir } from './repo-shadow';
-import { CODE_GRAPH_BASE_RUNNER_KEY_PREFIX } from '../code-graph/base-runner-key';
+
+// A repo-shadow pin drains main's seed copies and reads the accepted bases
+// through these (CAN-4738).
+registerCodeGraphBasePinHooks({
+  drainSeedCopies: drainCodeGraphBaseSeedCopies,
+  readAccepted: readAcceptedCodeGraphBase,
+});
 
 const variantLocks = new Map<string, Promise<unknown>>();
-const retiringShadowDirs = new Set<string>();
 
-export function withCodeGraphBaseVariantLock<T>(
+function withCodeGraphBaseVariantLock<T>(
   variantDir: string,
   fn: () => Promise<T>,
 ): Promise<T> {
@@ -86,39 +91,12 @@ export async function withCodeGraphBaseVariantLeases<T>(
     if (lease === undefined) {
       return fn(leases);
     }
-    const shadowDir = getRepoShadowDir(lease.identity.canonicalRepoRoot);
-    if (retiringShadowDirs.has(shadowDir)) {
-      return Promise.reject(
-        new Error('code-graph base seed cancelled: repository is retiring'),
-      );
-    }
-    return withCodeGraphBaseVariantLock(lease.variantDir, () => {
-      if (retiringShadowDirs.has(shadowDir)) {
-        throw new Error(
-          'code-graph base seed cancelled: repository is retiring',
-        );
-      }
-      return acquire(index + 1);
-    });
+    return withCodeGraphBaseVariantLock(lease.variantDir, () =>
+      acquire(index + 1),
+    );
   };
 
   return acquire(0);
-}
-
-export function codeGraphBaseRunnerKey(
-  canonicalRepoRoot: string,
-  identity: Pick<
-    CodeGraphBaseIdentity,
-    'repoId' | 'customLanguagesFingerprint'
-  >,
-): string {
-  const shadowKey = path.basename(getRepoShadowDir(canonicalRepoRoot));
-  const variantHash = codeGraphBaseVariantHash(identity);
-  const scopedHash = createHash('sha256')
-    .update(`${shadowKey}\0${variantHash}`)
-    .digest('hex')
-    .slice(0, 32);
-  return `${CODE_GRAPH_BASE_RUNNER_KEY_PREFIX}${scopedHash}`;
 }
 
 export function codeGraphBaseVariantDir(
@@ -132,44 +110,6 @@ export function codeGraphBaseVariantDir(
     getRepoShadowDir(canonicalRepoRoot),
     identity,
   );
-}
-
-/**
- * Main-process read of the current generation's manifest. It never opens
- * SQLite; callers that need counts or rows read the database off-main.
- */
-export async function readCompatibleCodeGraphBase(input: {
-  canonicalRepoRoot: string;
-  repoId: string;
-  customLanguagesFingerprint: string;
-}): Promise<ValidatedCodeGraphBase | null> {
-  const identity = { ...input, canonicalRepoRoot: input.canonicalRepoRoot };
-  const variantDir = codeGraphBaseVariantDir(input.canonicalRepoRoot, identity);
-  return withCodeGraphBaseVariantLock(variantDir, () =>
-    readPublishedCodeGraphBase({
-      variantDir,
-      identity,
-      validation: 'manifest-only',
-    }),
-  );
-}
-
-/** Prevents new seed leases and drains copies before the shadow is removed. */
-export async function retireCodeGraphBaseVariants(
-  canonicalRepoRoot: string,
-): Promise<void> {
-  const shadowDir = getRepoShadowDir(canonicalRepoRoot);
-  retiringShadowDirs.add(shadowDir);
-  const prefix = `${shadowDir}${path.sep}`;
-  await Promise.all(
-    Array.from(variantLocks.entries())
-      .filter(([variantDir]) => variantDir.startsWith(prefix))
-      .map(([, lock]) => lock.catch(() => undefined)),
-  );
-}
-
-export function allowCodeGraphBaseVariants(canonicalRepoRoot: string): void {
-  retiringShadowDirs.delete(getRepoShadowDir(canonicalRepoRoot));
 }
 
 /**
@@ -188,15 +128,9 @@ export async function copyCompatibleCodeGraphBaseForSeed(input: {
     input.canonicalRepoPath,
   );
   const shadowDir = getRepoShadowDir(canonicalRepoRoot);
-  if (retiringShadowDirs.has(shadowDir)) {
-    throw new Error('code-graph base seed cancelled: repository is retiring');
-  }
   const identity = { ...input, canonicalRepoRoot };
   const variantDir = codeGraphBaseVariantDir(canonicalRepoRoot, identity);
   return withCodeGraphBaseVariantLock(variantDir, async () => {
-    if (retiringShadowDirs.has(shadowDir)) {
-      throw new Error('code-graph base seed cancelled: repository is retiring');
-    }
     return copyPublishedCodeGraphBaseForSeed({
       shadowDir,
       identity,

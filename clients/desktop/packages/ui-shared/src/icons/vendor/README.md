@@ -6,13 +6,14 @@ Raw upstream SVGs behind `../AppGlyphs.generated.tsx` and the mobile
 below; `pnpm run icons:check` fails when a file is missing, unused, or out of
 step with the generated module. Do not edit these files by hand.
 
-| Directory       | Source                                                                                                  | Pin                                               | License                                       |
-| --------------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------- | --------------------------------------------- |
-| `lucide/`       | [lucide-icons/lucide](https://github.com/lucide-icons/lucide), `lucide-static` raw `icons/<name>.svg`   | `1.59.0`                                          | ISC and Feather-derived MIT, `lucide/LICENSE` |
-| `material/`     | Legacy Material Symbols generator support; license retained, no current app SVGs                        | commit `49d4db35df873165d6bd6ba09b063c7dafbac2f4` | Apache-2.0, `material/LICENSE`                |
-| `simple-icons/` | [simple-icons](https://www.npmjs.com/package/simple-icons) `icons/<slug>.svg`                           | `16.35.0`                                         | CC0-1.0, `simple-icons/LICENSE`               |
-| `lobehub/`      | [@lobehub/icons-static-svg](https://www.npmjs.com/package/@lobehub/icons-static-svg) `icons/<slug>.svg` | `1.95.1`                                          | MIT, `lobehub/LICENSE`                        |
-| `octicons/`     | [@primer/octicons](https://www.npmjs.com/package/@primer/octicons) `build/svg/<name>-24.svg`            | `19.40.0`                                         | MIT, `octicons/LICENSE`                       |
+| Directory       | Source                                                                                                                                                          | Pin                                               | License                                       |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- | --------------------------------------------- |
+| `lucide/`       | [lucide-icons/lucide](https://github.com/lucide-icons/lucide), `lucide-static` raw `icons/<name>.svg`                                                           | `1.59.0`                                          | ISC and Feather-derived MIT, `lucide/LICENSE` |
+| `material/`     | Legacy Material Symbols generator support; license retained, no current app SVGs                                                                                | commit `49d4db35df873165d6bd6ba09b063c7dafbac2f4` | Apache-2.0, `material/LICENSE`                |
+| `simple-icons/` | [simple-icons](https://www.npmjs.com/package/simple-icons) `icons/<slug>.svg`                                                                                   | `16.35.0`                                         | CC0-1.0, `simple-icons/LICENSE`               |
+| `lobehub/`      | [@lobehub/icons-static-svg](https://www.npmjs.com/package/@lobehub/icons-static-svg) `icons/<slug>.svg`                                                         | `1.95.1`                                          | MIT, `lobehub/LICENSE`                        |
+| `octicons/`     | [@primer/octicons](https://www.npmjs.com/package/@primer/octicons) `build/svg/<name>-24.svg`                                                                    | `19.40.0`                                         | MIT, `octicons/LICENSE`                       |
+| `lucide-next/`  | [lucide-icons/lucide](https://github.com/lucide-icons/lucide), `lucide-static` raw `icons/<name>.svg`, for glyphs newer than the `lucide/` pin (Bot mode icons) | `1.91.0`                                          | ISC, `lucide-next/LICENSE`                    |
 
 ## Lucide
 

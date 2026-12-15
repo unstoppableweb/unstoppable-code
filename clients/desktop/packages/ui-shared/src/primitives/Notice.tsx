@@ -48,12 +48,11 @@ import {
 export type NoticeButtonVariant = 'primary' | 'secondary';
 
 /**
- * The capsule size of a notice's actions: `sm` (28px) on banners, matching
- * the composer's own capsules; `md` (32px) in a toast, where the buttons have
- * their own row and a larger target; `compact` (28px with the 13px label) on
- * a settings page, matching the page's own buttons.
+ * The capsule size of a notice's actions: `sm` (28px) on banners and in a
+ * toast, matching the composer's own capsules; `compact` (28px with the 13px
+ * label) on a settings page, matching the page's own buttons.
  */
-export type NoticeButtonSize = 'sm' | 'md' | 'compact';
+export type NoticeButtonSize = 'sm' | 'compact';
 
 /** The size the enclosing `Notice` gives its actions; `null` outside one. */
 const NoticeButtonSizeContext = createContext<NoticeButtonSize | null>(null);
@@ -108,8 +107,9 @@ export interface NoticeButtonProps extends ButtonHTMLAttributes<HTMLButtonElemen
 }
 
 /**
- * The action control inside a `Notice`: the shared `Button` capsule, 28px on
- * a banner and 32px in a toast (the `Notice` sets the size for its actions).
+ * The action control inside a `Notice`: the shared `Button` capsule at the
+ * size its `Notice` sets for its actions. A toast's actions use `Button`
+ * directly at `sm` instead (see the Toasts section of docs/design/feedback.md).
  * Order the alternatives first and the single `primary` last.
  */
 export const NoticeButton = forwardRef<HTMLButtonElement, NoticeButtonProps>(
@@ -394,11 +394,11 @@ function defaultIcon(intent: NoticeIntent): JSX.Element {
   switch (intent) {
     case 'attention':
     case 'destructive':
-      return <WarningIcon size={16} aria-hidden="true" />;
+      return <WarningIcon size="sm" aria-hidden="true" />;
     case 'positive':
-      return <CircleCheckIcon size={16} aria-hidden="true" />;
+      return <CircleCheckIcon size="sm" aria-hidden="true" />;
     default:
-      return <InfoIcon size={16} aria-hidden="true" />;
+      return <InfoIcon size="sm" aria-hidden="true" />;
   }
 }
 
@@ -431,13 +431,13 @@ export type NoticeShape =
 const NoticeShapeContext = createContext<NoticeShape>('default');
 
 /**
- * Composer and settings actions use the 13px compact pill. Toast actions
- * have a taller target. The default uses the 14px label.
+ * Composer and settings actions use the 13px compact pill. The default and
+ * toast actions use the 14px label at 28px.
  */
 const ACTION_SIZE_BY_SHAPE: Record<NoticeShape, NoticeButtonSize> = {
   default: 'sm',
   composer: 'compact',
-  toast: 'md',
+  toast: 'sm',
   settings: 'compact',
   menu: 'compact',
   row: 'compact',
@@ -682,6 +682,10 @@ export function Notice({
       : 'status');
   const live = resolvedRole !== 'none';
   const hasActions = actions !== undefined && actions !== null;
+  // A row line with no buttons beside it is plain text: no inset to centre
+  // it on a button's height. The glyph and the copy share the inset.
+  const lineInset =
+    detailGap === 'inline' || !rowShape || hasActions ? 'pt-1.25' : '';
   const trailingActions = hasActions && actionsPlacement === 'trailing';
   const actionNodes = hasActions ? (
     <NoticeButtonSizeContext.Provider value={actionSize}>
@@ -771,7 +775,7 @@ export function Notice({
             {resolvedIcon !== null && (
               <span
                 aria-hidden="true"
-                className={`shrink-0 pt-1.25 ${
+                className={`shrink-0 ${lineInset} ${
                   composerShape ? 'w-8' : 'w-4'
                 } ${INTENT_ICON_CLASS[intent]}`}
               >
@@ -900,7 +904,7 @@ export function Notice({
           data-testid={dismissTestId}
           className={toastShape ? 'mt-px' : pullControlsIn ? '-mr-1' : ''}
         >
-          <CloseMediumIcon size={16} aria-hidden="true" />
+          <CloseMediumIcon size="sm" aria-hidden="true" />
         </Button>
       )}
     </div>

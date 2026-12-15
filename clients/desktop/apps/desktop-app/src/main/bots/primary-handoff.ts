@@ -11,7 +11,8 @@ import {
 } from './bot-effect-admission';
 import { readBotPrimary } from './primary-chat';
 import { ensureBotPrimaryReady } from './primary-provisioning';
-import { getBotRegistryStore } from './registry-store';
+import { writeBotPrimary } from './primary-writer';
+import { getBotRegistryStore } from './store-runtime';
 
 /**
  * Primary handoff (BOTS-24, 07-primary-chat.md › Handoff): continuing a Bot's
@@ -96,6 +97,28 @@ export function runPrimaryHandoffExclusive<Result>(
   return run;
 }
 
+/** Whether the registry names `destinationChatId` as this claim's next Primary. */
+async function registryNamesHandoff(
+  claim: PrimaryHandoffClaim,
+  destinationChatId: string,
+): Promise<boolean> {
+  try {
+    const store = getBotRegistryStore();
+    await store.loadForRead();
+    const record = store
+      .snapshot()
+      .find((candidate) => candidate.botId === claim.botId);
+    return (
+      record !== undefined &&
+      record.deletedAt === null &&
+      record.primaryChatId === destinationChatId &&
+      record.primaryRevision === claim.revision + 1
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Makes `destinationChatId` the Bot's Primary: one registry write, fenced by
  * the claim's revision and admitted only while the claim still holds, then
@@ -109,16 +132,16 @@ export async function promotePrimaryHandoff(
   claim: PrimaryHandoffClaim,
   destinationChatId: string,
 ): Promise<boolean> {
-  const store = getBotRegistryStore();
   const admission = captureLocalBotEffectAdmission(claim.botId);
   try {
+    // CAN-9910: through core-daemon, the Bot registry's one writer.
     await admitBotEffect(
       admission.withBot(claim.botId, {
         chatId: claim.sourceChatId,
         revision: claim.revision,
       }),
       (assertCurrent) =>
-        store.setPrimary(
+        writeBotPrimary(
           claim.botId,
           claim.revision,
           destinationChatId,
@@ -126,11 +149,15 @@ export async function promotePrimaryHandoff(
         ),
     );
   } catch (error) {
-    logMainProcessWarn(
-      '[bots] Primary handoff left the destination an ordinary chat:',
-      error,
-    );
-    return false;
+    // A connection lost after the send can hide a write the daemon did
+    // commit: the registry, read again, is the answer.
+    if (!(await registryNamesHandoff(claim, destinationChatId))) {
+      logMainProcessWarn(
+        '[bots] Primary handoff left the destination an ordinary chat:',
+        error,
+      );
+      return false;
+    }
   }
   try {
     await ensureBotPrimaryReady(claim.botId, admission);

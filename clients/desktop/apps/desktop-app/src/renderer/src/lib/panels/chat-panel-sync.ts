@@ -99,7 +99,6 @@ import {
   focusAuxWindowForLayout,
   revealPanel,
 } from './panel-reveal';
-import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { schedulePanelGroupFocus } from './panel-focus';
 import { subscribeFilePanelOpen } from './file-panel-open-intent';
 
@@ -113,29 +112,6 @@ let pendingSweep = false;
 let installed = false;
 let unsubscribeChat: (() => void) | null = null;
 let unsubscribePanels: (() => void) | null = null;
-/**
- * Mounted page-like overlay owners (see `reconcilesAsMountedOwner`),
- * ref-counted per worktree key. A shared-container recipient has its own
- * explicit panel owner and must reconcile without impersonating app
- * navigation. Ordinary grids are not tracked: they reconcile as the selected
- * worktree.
- */
-const mountedOwnerRefCounts = new Map<string, number>();
-
-/**
- * Whether a mounted grid owner reconciles even while it is not the selected
- * worktree. Only the shared-container recipient overlay does. An ordinary grid
- * is keyed by the selected worktree, so it is swept through the selection.
- * When the selection moves, its previous grid stays mounted until React
- * commits the switch, and the sweep that the selection change schedules runs
- * before that. Reconciling the outgoing grid there would materialize panels
- * and drive tab selection for a worktree the user just left, flipping its
- * panels and chat tabs.
- */
-function reconcilesAsMountedOwner(projectId: string): boolean {
-  return projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID;
-}
-
 /**
  * Per-worktree binding snapshot from the END of the last sweep:
  * `worktreeKey → (instanceKey → bound chat tab id)` across the layout
@@ -1447,9 +1423,6 @@ function runSweep(): void {
     if (selected) {
       selections.set(`${selected.projectId}/${selected.worktreeId}`, selected);
     }
-    for (const worktreeKey of Array.from(mountedOwnerRefCounts.keys())) {
-      selections.set(worktreeKey, splitWorktreeKey(worktreeKey));
-    }
     for (const selection of Array.from(selections.values())) {
       const worktreeKey = `${selection.projectId}/${selection.worktreeId}`;
       if (hasPendingAttentionLanding(worktreeKey)) continue;
@@ -1504,12 +1477,6 @@ function runSweep(): void {
 
         // (b) chat/file tabs with no bound panel → materialize one.
         const addedInstanceKeys = new Set<string>();
-        // A recipient share restores the publisher's layout on its first
-        // sweep. A published chat the layout leaves out still gets a tab, but
-        // must not take the active tab the publisher left selected.
-        const preserveRestoredSelection =
-          !seenBefore &&
-          selection.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID;
         const documentsGroup = usesDocumentsGroup(worktreeKey);
         const requestedFileTabId = pendingFileOpenIntents.get(worktreeKey);
         pendingFileOpenIntents.delete(worktreeKey);
@@ -1558,9 +1525,8 @@ function runSweep(): void {
           // place without moving the user's tab or focused group, including
           // when the user comes back to a worktree it was added to.
           const activate =
-            !preserveRestoredSelection &&
             tab.id ===
-              useChatStore.getState().worktreeChats[worktreeKey]?.activeTabId;
+            useChatStore.getState().worktreeChats[worktreeKey]?.activeTabId;
           if (findPanelByInstanceKey(worktreeKey, instanceKey) !== null) {
             if (tab.kind === 'file') {
               const hint = pendingFilePanelPlacements.get(tab.id);
@@ -1749,19 +1715,13 @@ function runSweep(): void {
           // interaction → select AND focus. Ordinary worktrees preserve the
           // historical first-sweep behavior of re-activating the chat-store
           // tab within its group, unless the group restored an unbound panel
-          // (a Browser) as its selection. The shared-container viewer keeps
-          // the restored panel selection verbatim: its persisted active tab
-          // is recipient-local view state, and must win over the projected
-          // chat manifest's active tab after restart.
+          // (a Browser) as its selection.
           const interactionDrive =
             landingDrive ||
             chatActiveChanged ||
             explicitFileOpen ||
-            (addedInstanceKeys.has(instanceKey) && !preserveRestoredSelection);
-          const shouldDrive =
-            interactionDrive ||
-            (!seenBefore &&
-              selection.projectId !== SHARED_CONTAINER_VIEWER_PROJECT_ID);
+            addedInstanceKeys.has(instanceKey);
+          const shouldDrive = interactionDrive || !seenBefore;
           if (shouldDrive) {
             let canReveal = true;
             if (
@@ -1975,52 +1935,14 @@ export function initChatPanelSync(): void {
 }
 
 /**
- * Registers a mounted panel-grid owner with the bidirectional bridge.
- *
- * Every grid installs the bridge, but only a page-like overlay is tracked as
- * an owner. An ordinary grid must be keyed by `selectedWorktree` (or by the
- * selection it is about to become); the bridge reconciles it through the
- * selection and sweeps on install and on every selection change, so a grid
- * mounted for an owner that is never selected is never reconciled.
- * Ref-counting keeps nested/remounted overlay hosts from unregistering one
- * another.
- */
-export function registerChatPanelSyncOwner(worktreeKey: string): () => void {
-  initChatPanelSync();
-  if (!reconcilesAsMountedOwner(splitWorktreeKey(worktreeKey).projectId)) {
-    return (): void => undefined;
-  }
-  mountedOwnerRefCounts.set(
-    worktreeKey,
-    (mountedOwnerRefCounts.get(worktreeKey) ?? 0) + 1,
-  );
-  scheduleSweep();
-  let disposed = false;
-  return (): void => {
-    if (disposed) return;
-    disposed = true;
-    const remaining = (mountedOwnerRefCounts.get(worktreeKey) ?? 1) - 1;
-    if (remaining > 0) mountedOwnerRefCounts.set(worktreeKey, remaining);
-    else mountedOwnerRefCounts.delete(worktreeKey);
-  };
-}
-
-/**
- * The worktree keys this bridge reconciles right now: the selected worktree
- * plus every registered page-like overlay owner (see
- * {@link registerChatPanelSyncOwner}). Other bridges that reconcile panel
- * content against a worktree's data (plan panels) use the same owner set.
+ * The worktree keys this bridge reconciles right now: the selected worktree.
+ * An ordinary grid is keyed by the selected worktree, so it is swept through
+ * the selection. Other bridges that reconcile panel content against a
+ * worktree's data (plan panels) use the same owner set.
  */
 export function getChatPanelSyncOwnerKeys(): string[] {
-  const keys = new Set<string>();
   const selected = activeChatSelection(useChatStore.getState());
-  if (selected) {
-    keys.add(`${selected.projectId}/${selected.worktreeId}`);
-  }
-  for (const worktreeKey of Array.from(mountedOwnerRefCounts.keys())) {
-    keys.add(worktreeKey);
-  }
-  return Array.from(keys);
+  return selected ? [`${selected.projectId}/${selected.worktreeId}`] : [];
 }
 
 export function requestFilePanelPlacementBesideChat(
@@ -2217,8 +2139,8 @@ export function placeFilePanelsBesideChat(
 /**
  * Forgets a worktree's active-tab history, so its next sweep counts as a
  * first sweep and keeps the selection its restored layout carries. Called when
- * a shared-container viewer closes: the next open loads a layout main may
- * have reset, and a remembered selection would override it.
+ * a worktree's layout is disposed: the next open loads a layout main may have
+ * reset, and a remembered selection would override it.
  */
 export function forgetChatPanelSyncWorktree(worktreeKey: string): void {
   lastChatActiveTabId.delete(worktreeKey);
@@ -2245,7 +2167,6 @@ export function resetChatPanelSyncForTests(): void {
   lastActiveChatKindTabId.clear();
   lastPanelActiveTabId.clear();
   lastHiddenChatTabIds = new Set();
-  mountedOwnerRefCounts.clear();
   pendingFilePanelPlacements.clear();
   for (const chatTabId of Array.from(chatTabsAwaitingReplacementClose.keys())) {
     releaseReplacementCloseSuppression(chatTabId);

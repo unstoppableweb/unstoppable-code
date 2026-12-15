@@ -7,8 +7,11 @@ import type {
   AgentJson,
 } from '@canopy/agent-actions';
 import {
+  aiGatewayListSchema,
   gatewayModelsSchema,
   personalAiGatewayConfigSchema,
+  type AiGatewayEntry,
+  type AiGatewayList,
   personalAiGatewayKindSchema,
   personalAiGatewayUseInCloudChatsSchema,
   type AiGatewayScope,
@@ -25,7 +28,11 @@ import {
   resolveAiGatewayPreset,
   type AiGatewayKind,
 } from '@canopy/protocol/model-gateway/presets';
-import { MODEL_GATEWAY_MAX_MODELS } from '@canopy/protocol/canopy-server';
+import {
+  AI_GATEWAY_LIST_CAPABILITY,
+  MODEL_GATEWAY_MAX_GATEWAYS,
+  MODEL_GATEWAY_MAX_MODELS,
+} from '@canopy/protocol/canopy-server';
 import { organizationConfigDetailSchema } from '@canopy/protocol/settings/organization';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type { CanopyInjectedToolRuntime } from '../canopy-tools/core';
@@ -65,6 +72,16 @@ interface DiscoveryReceipt {
   sessionKey: string;
   expiresAt: number;
   models: DiscoveredGatewayModel[];
+  /**
+   * The gateway the discovery is bound to (CAN-10012): one of the owner's,
+   * `new` for a gateway to add, or absent for the default.
+   */
+  gateway?: string;
+  /**
+   * A new gateway's key, held in main's memory only until update adds the
+   * gateway and keeps it in that gateway's slot, or the receipt expires.
+   */
+  pendingApiKey?: string;
 }
 const discoveries = new Map<string, DiscoveryReceipt>();
 function json(value: unknown): AgentJson {
@@ -99,15 +116,63 @@ interface GatewayBackend {
   onScopeChange(abort: () => void): () => void;
   readConfig(signal: AbortSignal): Promise<GatewayRead>;
   connect(
-    input: { baseUrl: string; kind?: AiGatewayKind; apiKey?: string },
+    input: {
+      baseUrl: string;
+      kind?: AiGatewayKind;
+      apiKey?: string;
+      gatewayId?: string;
+      saveKey?: boolean;
+    },
     signal: AbortSignal,
   ): Promise<AiGatewayConnectionResult>;
+  /** The owner's gateways, or null where the server keeps only one. */
+  readList(signal: AbortSignal): Promise<AiGatewayList | null>;
+  /**
+   * A list write through the settings service, whose follow-up for a
+   * `remove` deletes that gateway's key on this computer (best effort).
+   */
+  writeList(change: GatewayListWrite): Promise<AiGatewayList>;
   write(input: {
     expectedRevision: string;
     patch: Omit<GatewayPatch, 'addDiscovered' | 'useOnThisComputer'>;
     models: PersonalAiGatewayConfig['models'];
     replaceModels: boolean;
   }): Promise<void>;
+}
+
+/** One write to an owner's gateway list (CAN-10011 operations). */
+type GatewayListWrite =
+  | {
+      kind: 'create';
+      expectedListRevision: string;
+      fields: GatewayListFields & {
+        baseUrl: string;
+        models: PersonalAiGatewayConfig['models'];
+      };
+    }
+  | {
+      kind: 'update';
+      gatewayId: string;
+      expectedRevision: string;
+      fields: GatewayListFields;
+    }
+  | { kind: 'remove'; gatewayId: string; expectedRevision: string }
+  | { kind: 'make-default'; gatewayId: string; expectedListRevision: string };
+
+interface GatewayListFields {
+  displayName?: string | null;
+  baseUrl?: string;
+  kind?: AiGatewayKind | null;
+  models?: PersonalAiGatewayConfig['models'];
+  enabled?: boolean;
+}
+
+/** The name an approval shows for one gateway: its name, else its host. */
+function gatewayTitle(gateway: AiGatewayEntry): string {
+  const host = new URL(gateway.baseUrl).hostname;
+  return gateway.displayName && gateway.displayName !== host
+    ? `${gateway.displayName} (${host})`
+    : host;
 }
 
 /** A Personal update names the gateway kind `kind`. */
@@ -219,6 +284,81 @@ async function hostedGatewayBackend(
             { organizationId, ...input },
             signal,
           ),
+    readList: async (signal) => {
+      if (!account.capabilities.includes(AI_GATEWAY_LIST_CAPABILITY))
+        return null;
+      const list = aiGatewayListSchema.parse(
+        scope.kind === 'personal'
+          ? await executeSettingsOperation(
+              session,
+              'account.settings.ai-gateways.list',
+              {},
+              { signal },
+            )
+          : await executeSettingsOperation(
+              session,
+              'organization.settings.ai-gateways.list',
+              { organizationId },
+              { signal },
+            ),
+      );
+      if (list.organizationId !== organizationId)
+        throw new Error('Stale gateway scope');
+      return list;
+    },
+    writeList: async (change) => {
+      const service = (
+        await import('../services/account-organization-settings-host')
+      ).getAccountOrganizationSettingsService();
+      const owner =
+        scope.kind === 'personal'
+          ? { expectedOrganizationId: organizationId }
+          : { organizationId };
+      const prefix =
+        scope.kind === 'personal'
+          ? 'account.settings.ai-gateways'
+          : 'organization.settings.ai-gateways';
+      const request =
+        change.kind === 'create'
+          ? {
+              operation: `${prefix}.create`,
+              input: {
+                ...owner,
+                expectedListRevision: change.expectedListRevision,
+                ...change.fields,
+              },
+            }
+          : change.kind === 'update'
+            ? {
+                operation: `${prefix}.update`,
+                input: {
+                  ...owner,
+                  gatewayId: change.gatewayId,
+                  expectedRevision: change.expectedRevision,
+                  ...change.fields,
+                },
+              }
+            : change.kind === 'remove'
+              ? {
+                  operation: `${prefix}.remove`,
+                  input: {
+                    ...owner,
+                    gatewayId: change.gatewayId,
+                    expectedRevision: change.expectedRevision,
+                  },
+                }
+              : {
+                  operation: `${prefix}.make-default`,
+                  input: {
+                    ...owner,
+                    gatewayId: change.gatewayId,
+                    expectedListRevision: change.expectedListRevision,
+                  },
+                };
+      const result = await service.write({ accountId, ...request });
+      if (!result.ok) throw new Error('Gateway update failed');
+      return aiGatewayListSchema.parse(result.result);
+    },
     write: async ({ expectedRevision, patch, models, replaceModels }) => {
       const service = (
         await import('../services/account-organization-settings-host')
@@ -302,11 +442,21 @@ async function deviceGatewayBackend(
       gateway: await readLocalModelGateway(),
       gatewayKind: await readLocalModelGatewayKind(),
     }),
-    connect: (input, signal) =>
+    // The device gateway stays single (CAN-10010): no gateway id, and a
+    // connect always keeps the key.
+    connect: ({ baseUrl, kind, apiKey }, signal) =>
       connectDeviceGateway(
-        { expectedOrganizationId: organizationId, ...input },
+        {
+          expectedOrganizationId: organizationId,
+          baseUrl,
+          ...(kind ? { kind } : {}),
+          ...(apiKey ? { apiKey } : {}),
+        },
         signal,
       ),
+    readList: () => Promise.resolve(null),
+    writeList: () =>
+      Promise.reject(new Error("This computer's AI gateway is a single one.")),
     write: async ({ expectedRevision, patch, models, replaceModels }) => {
       await requireDeviceScope();
       await updateLocalModelGateway({
@@ -317,6 +467,50 @@ async function deviceGatewayBackend(
       });
     },
   };
+}
+
+const SINGLE_GATEWAY_SERVER =
+  'This account keeps one AI gateway per owner. Omit gatewayId and newGateway.';
+
+/**
+ * `models` plus the receipt's discovered models it doesn't have, with IDs
+ * unique across the owner's gateways (`reservedIds`). Discovery lists whole
+ * catalogs, but a gateway saves at most MODEL_GATEWAY_MAX_MODELS: a preset
+ * falls back to its suggestions.
+ */
+function addDiscoveredModels(
+  current: PersonalAiGatewayConfig['models'],
+  receipt: DiscoveryReceipt,
+  organizationId: string,
+  reservedIds: readonly string[],
+): PersonalAiGatewayConfig['models'] {
+  const models = [...current];
+  let adding = receipt.models.filter(
+    (discovered) => !models.some((model) => model.gatewayId === discovered.id),
+  );
+  if (models.length + adding.length > MODEL_GATEWAY_MAX_MODELS) {
+    const room = Math.max(0, MODEL_GATEWAY_MAX_MODELS - models.length);
+    const pending = adding;
+    adding = (
+      resolveAiGatewayPreset(receipt.baseUrl, receipt.kind)
+        ?.suggestedModelIds ?? []
+    )
+      .flatMap((id) => pending.filter((discovered) => discovered.id === id))
+      .slice(0, room);
+    if (adding.length === 0)
+      throw new Error(
+        `Too many models to add: the gateway lists ${receipt.models.length} and a gateway can have up to ${MODEL_GATEWAY_MAX_MODELS}. Pass explicit models.`,
+      );
+  }
+  for (const discovered of adding)
+    models.push(
+      suggestGatewayModel(discovered, models, organizationId, {
+        baseUrl: receipt.baseUrl,
+        kind: receipt.kind,
+        reservedIds,
+      }),
+    );
+  return models;
 }
 
 export async function executeDesktopAiGateway(
@@ -360,7 +554,10 @@ export async function executeDesktopAiGateway(
   try {
     signal.throwIfAborted();
     if (action.type === 'settings.ai_gateway.get') {
-      const { gateway, gatewayKind, useOn } = await readConfig();
+      const [{ gateway, gatewayKind, useOn }, list] = await Promise.all([
+        readConfig(),
+        backend.readList(signal),
+      ]);
       await backend.authorize('read');
       signal.throwIfAborted();
       return json({
@@ -368,6 +565,14 @@ export async function executeDesktopAiGateway(
         gateway,
         ...(gateway && gatewayKind ? { gatewayKind } : {}),
         ...useOn,
+        // Every gateway of the owner, the default first (CAN-10012).
+        ...(list
+          ? {
+              gateways: list.gateways,
+              listRevision: list.revision,
+              canAddGateway: list.canAddGateway,
+            }
+          : {}),
       });
     }
     if (!identity || !getWindow()) return { status: 'key_required' };
@@ -380,24 +585,51 @@ export async function executeDesktopAiGateway(
     };
     if (action.type === 'settings.ai_gateway.connect') {
       const host = new URL(action.baseUrl).hostname;
+      const newGateway = action.newGateway === true;
+      let target: AiGatewayEntry | undefined;
+      if (action.gatewayId !== undefined || newGateway) {
+        const list = await backend.readList(signal);
+        if (!list) throw new Error(SINGLE_GATEWAY_SERVER);
+        if (action.gatewayId !== undefined) {
+          target = list.gateways.find(
+            (gateway) => gateway.gatewayId === action.gatewayId,
+          );
+          if (!target) throw new Error('AI gateway not found.');
+        } else if (
+          list.gateways.length >= MODEL_GATEWAY_MAX_GATEWAYS ||
+          (list.gateways.length > 0 && !list.canAddGateway)
+        )
+          throw new Error("Adding another AI gateway isn't available.");
+      }
+      // A new gateway's key has no slot until update adds the gateway, so a
+      // keyless connect is refused before anything is probed.
+      let connectedKey: string | undefined;
       const result = await requestSecretInputApproval({
         sessionKey,
         signal,
         getWindow,
         event: {
           ...event,
-          title: `Connect AI gateway ${host}?`,
+          title: target
+            ? `Connect AI gateway ${gatewayTitle(target)}?`
+            : newGateway
+              ? `Connect a new AI gateway at ${host}?`
+              : `Connect AI gateway ${host}?`,
           details: { kind: 'tool', toolName: 'settings.ai_gateway.connect' },
         },
-        consume: async (secret) => {
+        consume: async (secret): Promise<AiGatewayConnectionResult> => {
           signal.throwIfAborted();
+          if (newGateway && !secret) return { status: 'key_required' };
           await backend.authorize(intent);
+          connectedKey = secret || undefined;
           return aiGatewayConnectionResultSchema.parse(
             await backend.connect(
               {
                 baseUrl: action.baseUrl,
                 ...(action.gatewayKind ? { kind: action.gatewayKind } : {}),
                 ...(secret ? { apiKey: secret } : {}),
+                ...(target ? { gatewayId: target.gatewayId } : {}),
+                ...(newGateway ? { saveKey: false } : {}),
               },
               signal,
             ),
@@ -412,6 +644,7 @@ export async function executeDesktopAiGateway(
         if (receipt.expiresAt < Date.now() || receipt.accountId !== accountId)
           discoveries.delete(id);
       if (discoveries.size >= 64) discoveries.clear();
+      if (newGateway && !connectedKey) return { status: 'key_required' };
       discoveries.set(discoveryId, {
         accountId,
         organizationId,
@@ -420,8 +653,288 @@ export async function executeDesktopAiGateway(
         ...(action.gatewayKind ? { kind: action.gatewayKind } : {}),
         models: result.models,
         expiresAt: Date.now() + 5 * 60_000,
+        ...(target ? { gateway: target.gatewayId } : {}),
+        ...(newGateway ? { gateway: 'new', pendingApiKey: connectedKey } : {}),
       });
-      return json({ ...result, discoveryId });
+      return json({
+        ...result,
+        discoveryId,
+        ...(target ? { gatewayId: target.gatewayId } : {}),
+      });
+    }
+    let approvalId: string | undefined;
+    const cancel = (): void => {
+      if (approvalId) cancelApproval(approvalId, 'gateway_update_cancelled');
+    };
+    /** Ask the person to approve exactly this change. */
+    const approve = async (title: string): Promise<boolean> => {
+      signal.addEventListener('abort', cancel, { once: true });
+      try {
+        const result = await requestApprovalDecision({
+          sessionKey,
+          getWindow,
+          timeoutMs: 120_000,
+          event: {
+            ...event,
+            title,
+            details: {
+              kind: 'tool',
+              toolName: 'settings.ai_gateway.update',
+              inputSummary: title,
+            },
+          },
+          // No tool policy applies to this prompt: a policy change shows it
+          // again at the new revision and never decides it (CAN-4129).
+          revalidate: () => Promise.resolve('prompt'),
+          onRegistered: (id) => {
+            approvalId = id;
+            if (signal.aborted) cancel();
+          },
+        });
+        return (
+          result.kind === 'decision' && result.decision.behavior === 'allow'
+        );
+      } finally {
+        signal.removeEventListener('abort', cancel);
+      }
+    };
+    /** A discovery bound to this account, scope, session, gateway and URL. */
+    const discoveryFor = (
+      gateway: string | undefined,
+      baseUrl: string | null,
+    ): DiscoveryReceipt => {
+      const receipt = action.discoveryId
+        ? discoveries.get(action.discoveryId)
+        : undefined;
+      if (
+        !receipt ||
+        receipt.accountId !== accountId ||
+        receipt.organizationId !== organizationId ||
+        receipt.sessionKey !== sessionKey ||
+        receipt.gateway !== gateway ||
+        receipt.baseUrl !== baseUrl ||
+        receipt.expiresAt < Date.now()
+      )
+        throw new Error('Stale gateway discovery');
+      return receipt;
+    };
+    if (action.gatewayId !== undefined || action.newGateway === true) {
+      const list = await backend.readList(signal);
+      if (!list) throw new Error(SINGLE_GATEWAY_SERVER);
+      const { addDiscovered, makeDefault, ...fields } = action.patch;
+      // Model ids stay unique across the owner's gateways.
+      const reservedIds = (exceptGatewayId?: string): string[] =>
+        list.gateways.flatMap((gateway) =>
+          gateway.gatewayId === exceptGatewayId
+            ? []
+            : gateway.models.map((model) => model.id),
+        );
+      if (action.newGateway === true) {
+        if (list.revision !== action.expectedRevision)
+          throw new Error('Stale gateway revision');
+        const pending = action.discoveryId
+          ? discoveries.get(action.discoveryId)
+          : undefined;
+        const receipt = discoveryFor(
+          'new',
+          fields.baseUrl ?? pending?.baseUrl ?? null,
+        );
+        const kind =
+          fields.gatewayKind === undefined ? receipt.kind : fields.gatewayKind;
+        const models = gatewayModelsSchema.parse(
+          addDiscovered
+            ? addDiscoveredModels(
+                fields.models ?? [],
+                receipt,
+                organizationId,
+                reservedIds(),
+              )
+            : (fields.models ?? []),
+        );
+        if (models.length === 0) throw new Error('Select a model to add');
+        const name = fields.displayName ?? null;
+        const host = new URL(receipt.baseUrl).hostname;
+        const title = `Add AI gateway ${name && name !== host ? `${name} (${host})` : host} with ${models.length} models${fields.enabled === false ? '; leave it off' : ''}?`;
+        if (!(await approve(title))) {
+          // A denied add drops the key it held, not only on expiry.
+          receipt.pendingApiKey = undefined;
+          if (action.discoveryId) discoveries.delete(action.discoveryId);
+          return { status: 'denied' };
+        }
+        signal.throwIfAborted();
+        await backend.authorize(intent);
+        if (receipt.expiresAt < Date.now())
+          throw new Error('Stale gateway discovery');
+        const saved = await backend.writeList({
+          kind: 'create',
+          expectedListRevision: action.expectedRevision,
+          fields: {
+            baseUrl: receipt.baseUrl,
+            models,
+            ...(name === null ? {} : { displayName: name }),
+            ...(kind ? { kind } : {}),
+            ...(fields.enabled === undefined
+              ? {}
+              : { enabled: fields.enabled }),
+          },
+        });
+        const created = saved.gateways.find(
+          (gateway) =>
+            !list.gateways.some(
+              (previous) => previous.gatewayId === gateway.gatewayId,
+            ),
+        );
+        const apiKey = receipt.pendingApiKey;
+        receipt.pendingApiKey = undefined;
+        if (action.discoveryId) discoveries.delete(action.discoveryId);
+        // Keep the key in the new gateway's own slot on this computer.
+        let keySaved = false;
+        if (created && apiKey) {
+          const connected = await backend
+            .connect(
+              {
+                baseUrl: created.baseUrl,
+                ...(created.kind ? { kind: created.kind } : {}),
+                apiKey,
+                // By id even for a first gateway: the cached account may
+                // still name another default.
+                gatewayId: created.gatewayId,
+              },
+              signal,
+            )
+            .catch(() => null);
+          keySaved = connected?.status === 'connected';
+        }
+        return json({
+          status: 'created',
+          organizationId,
+          ...(created ? { gatewayId: created.gatewayId } : {}),
+          keySaved,
+        });
+      }
+      const target = list.gateways.find(
+        (gateway) => gateway.gatewayId === action.gatewayId,
+      );
+      if (!target) throw new Error('AI gateway not found.');
+      if (makeDefault) {
+        if (Object.keys(fields).length > 0 || addDiscovered)
+          throw new Error('Make a gateway the default on its own.');
+        if (list.revision !== action.expectedRevision)
+          throw new Error('Stale gateway revision');
+        if (target.isDefault)
+          return json({
+            status: 'updated',
+            organizationId,
+            gatewayId: target.gatewayId,
+          });
+        const title = `Make ${gatewayTitle(target)} your default AI gateway? Cloud chats switch to it.`;
+        if (!(await approve(title))) return { status: 'denied' };
+        signal.throwIfAborted();
+        await backend.authorize(intent);
+        await backend.writeList({
+          kind: 'make-default',
+          gatewayId: target.gatewayId,
+          expectedListRevision: action.expectedRevision,
+        });
+        return json({
+          status: 'updated',
+          organizationId,
+          gatewayId: target.gatewayId,
+        });
+      }
+      if (target.revision !== action.expectedRevision)
+        throw new Error('Stale gateway revision');
+      if (fields.baseUrl === null) {
+        if (Object.keys(fields).length > 1 || addDiscovered)
+          throw new Error('Remove a gateway on its own.');
+        const next = target.isDefault
+          ? list.gateways.find(
+              (gateway) =>
+                gateway.gatewayId !== target.gatewayId && gateway.enabled,
+            )
+          : undefined;
+        const title = `Remove AI gateway ${gatewayTitle(target)}?${next ? ` ${gatewayTitle(next)} becomes your default gateway.` : ''}`;
+        if (!(await approve(title))) return { status: 'denied' };
+        signal.throwIfAborted();
+        await backend.authorize(intent);
+        await backend.writeList({
+          kind: 'remove',
+          gatewayId: target.gatewayId,
+          expectedRevision: action.expectedRevision,
+        });
+        return json({
+          status: 'removed',
+          organizationId,
+          gatewayId: target.gatewayId,
+        });
+      }
+      const baseUrl = fields.baseUrl ?? target.baseUrl;
+      const receipt = addDiscovered
+        ? discoveryFor(target.gatewayId, baseUrl)
+        : undefined;
+      const kind =
+        fields.gatewayKind === undefined && receipt?.kind
+          ? receipt.kind
+          : fields.gatewayKind;
+      const models = gatewayModelsSchema.parse(
+        receipt
+          ? addDiscoveredModels(
+              fields.models ?? target.models,
+              receipt,
+              organizationId,
+              reservedIds(target.gatewayId),
+            )
+          : (fields.models ?? target.models),
+      );
+      const enabled = fields.enabled ?? target.enabled;
+      if (enabled && models.length === 0)
+        throw new Error('Select a model before enabling');
+      const changes = [
+        ...(fields.enabled === undefined || fields.enabled === target.enabled
+          ? []
+          : [enabled ? 'turn it on' : 'turn it off']),
+        // The kind picks the protocol and discovery the gateway is used with.
+        ...(kind === undefined || kind === (target.kind ?? null)
+          ? []
+          : [
+              kind === null
+                ? 'clear its gateway type'
+                : `save it as ${resolveAiGatewayPreset(null, kind)?.name ?? kind}`,
+            ]),
+      ];
+      const title = `Save ${gatewayTitle({
+        ...target,
+        baseUrl,
+        displayName:
+          fields.displayName === undefined
+            ? target.displayName
+            : fields.displayName,
+      })} with ${models.length} models${changes.length ? `; ${changes.join('; ')}` : ''}?`;
+      if (!(await approve(title))) return { status: 'denied' };
+      signal.throwIfAborted();
+      await backend.authorize(intent);
+      if (receipt && receipt.expiresAt < Date.now())
+        throw new Error('Stale gateway discovery');
+      await backend.writeList({
+        kind: 'update',
+        gatewayId: target.gatewayId,
+        expectedRevision: action.expectedRevision,
+        fields: {
+          ...(fields.displayName === undefined
+            ? {}
+            : { displayName: fields.displayName }),
+          ...(fields.baseUrl === undefined ? {} : { baseUrl }),
+          ...(kind === undefined ? {} : { kind }),
+          ...(fields.models === undefined && !receipt ? {} : { models }),
+          ...(fields.enabled === undefined ? {} : { enabled }),
+        },
+      });
+      if (action.discoveryId) discoveries.delete(action.discoveryId);
+      return json({
+        status: 'updated',
+        organizationId,
+        gatewayId: target.gatewayId,
+      });
     }
     const { gateway: current, useOn } = await readConfig();
     if ((current?.revision ?? 'absent') !== action.expectedRevision)
@@ -438,50 +951,21 @@ export async function executeDesktopAiGateway(
     let models = patch.models ?? current?.models ?? [];
     let reusedReceipt: DiscoveryReceipt | undefined;
     if (addDiscovered) {
-      const receipt = action.discoveryId
-        ? discoveries.get(action.discoveryId)
-        : undefined;
-      if (
-        !receipt ||
-        receipt.accountId !== accountId ||
-        receipt.organizationId !== organizationId ||
-        receipt.sessionKey !== sessionKey ||
-        receipt.baseUrl !== baseUrl ||
-        receipt.expiresAt < Date.now()
-      )
-        throw new Error('Stale gateway discovery');
+      // The default's discovery only: another gateway's names its gatewayId.
+      const receipt = discoveryFor(undefined, baseUrl);
       reusedReceipt = receipt;
       // Models discovered the Bob way save as Bob unless the patch says.
       if (receipt.kind && patch.gatewayKind === undefined)
         patch = { ...patch, gatewayKind: receipt.kind };
-      models = [...models];
-      let adding = receipt.models.filter(
-        (discovered) =>
-          !models.some((model) => model.gatewayId === discovered.id),
+      const list = await backend.readList(signal).catch(() => null);
+      models = addDiscoveredModels(
+        models,
+        receipt,
+        organizationId,
+        (list?.gateways ?? []).flatMap((gateway) =>
+          gateway.isDefault ? [] : gateway.models.map((model) => model.id),
+        ),
       );
-      // Discovery lists whole catalogs, but a gateway saves at most
-      // MODEL_GATEWAY_MAX_MODELS: a preset falls back to its suggestions.
-      if (models.length + adding.length > MODEL_GATEWAY_MAX_MODELS) {
-        const room = Math.max(0, MODEL_GATEWAY_MAX_MODELS - models.length);
-        const pending = adding;
-        adding = (
-          resolveAiGatewayPreset(receipt.baseUrl, receipt.kind)
-            ?.suggestedModelIds ?? []
-        )
-          .flatMap((id) => pending.filter((discovered) => discovered.id === id))
-          .slice(0, room);
-        if (adding.length === 0)
-          throw new Error(
-            `Too many models to add: the gateway lists ${receipt.models.length} and a gateway can have up to ${MODEL_GATEWAY_MAX_MODELS}. Pass explicit models.`,
-          );
-      }
-      for (const discovered of adding)
-        models.push(
-          suggestGatewayModel(discovered, models, organizationId, {
-            baseUrl: receipt.baseUrl,
-            kind: receipt.kind,
-          }),
-        );
     }
     models = gatewayModelsSchema.parse(models);
     const enabled = patch.enabled ?? current?.enabled ?? false;
@@ -534,40 +1018,7 @@ export async function executeDesktopAiGateway(
       removing && current?.baseUrl
         ? `Remove AI gateway ${new URL(current.baseUrl).hostname}${policyChanges.length ? `; ${policyChanges.join('; ')}` : ''}?`
         : `Save ${baseUrl ? new URL(baseUrl).hostname : 'AI gateway'} with ${models.length} models${policyChanges.length ? `; ${policyChanges.join('; ')}` : ''}?`;
-    let approvalId: string | undefined;
-    const cancel = (): void => {
-      if (approvalId) cancelApproval(approvalId, 'gateway_update_cancelled');
-    };
-    signal.addEventListener('abort', cancel, { once: true });
-    let approved = false;
-    try {
-      const result = await requestApprovalDecision({
-        sessionKey,
-        getWindow,
-        timeoutMs: 120_000,
-        event: {
-          ...event,
-          title,
-          details: {
-            kind: 'tool',
-            toolName: 'settings.ai_gateway.update',
-            inputSummary: title,
-          },
-        },
-        // No tool policy applies to this prompt: a policy change shows it
-        // again at the new revision and never decides it (CAN-4129).
-        revalidate: () => Promise.resolve('prompt'),
-        onRegistered: (id) => {
-          approvalId = id;
-          if (signal.aborted) cancel();
-        },
-      });
-      approved =
-        result.kind === 'decision' && result.decision.behavior === 'allow';
-    } finally {
-      signal.removeEventListener('abort', cancel);
-    }
-    if (!approved) return { status: 'denied' };
+    if (!(await approve(title))) return { status: 'denied' };
     signal.throwIfAborted();
     await backend.authorize(intent);
     signal.throwIfAborted();

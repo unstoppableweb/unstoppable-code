@@ -1,5 +1,17 @@
 import { createHash } from 'node:crypto';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { codexProfileDigest } from './profile-digest-key';
+
+/**
+ * Locate existing Codex state before a runtime has reported its canonical home.
+ * This read-only fallback never creates a spawn profile or starts a process.
+ */
+export function resolveCodexHomeFromEnvironment(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  return env.CODEX_HOME?.trim() || join(env.HOME ?? homedir(), '.codex');
+}
 
 export type CodexSpawnEnvironmentPolicy = 'inherit' | 'restricted';
 
@@ -16,6 +28,13 @@ export interface CodexSpawnProfileRequest {
   experimentalSwitches?: Record<string, boolean | number | string>;
   configArgs?: string[];
   includeCanopySecrets?: boolean;
+  /**
+   * Keeps the selected provider's base URL off the app-server's command line
+   * (CAN-9909). The thread config, sent over the app-server's stdin, still
+   * carries it. Set for routes whose URL path is a route capability, such as
+   * an AI Credits or account-proxy loopback route.
+   */
+  threadOnlyProviderBaseUrl?: boolean;
 }
 
 export interface CodexResolvedSpawnProfile {

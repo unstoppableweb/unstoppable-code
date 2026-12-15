@@ -8,10 +8,6 @@ export interface WorktreeSurfaceVisibilityInput {
   readonly archivedViewerOpen: boolean;
   /** The "Archived and deleted" overview overlay is open. */
   readonly archivedOverviewOpen: boolean;
-  /** The recipient's Past shares overlay is open. */
-  readonly sharedContainerPastSharesOpen: boolean;
-  /** The shared-container viewer overlay is open. */
-  readonly sharedContainerViewerOpen: boolean;
 }
 
 /**
@@ -28,8 +24,6 @@ export function isWorktreeSurfaceVisible(
     !input.settingsOpen &&
     !input.splitLocked &&
     !input.archivedViewerOpen &&
-    !input.archivedOverviewOpen &&
-    !input.sharedContainerPastSharesOpen &&
-    !input.sharedContainerViewerOpen
+    !input.archivedOverviewOpen
   );
 }

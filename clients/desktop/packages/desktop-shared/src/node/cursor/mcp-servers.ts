@@ -1,3 +1,5 @@
+import { constants } from 'node:fs';
+import { access, stat } from 'node:fs/promises';
 import * as path from 'node:path';
 import type { McpServer } from '@agentclientprotocol/sdk';
 import { BRAND } from '@canopy/brand/current';
@@ -5,6 +7,40 @@ import {
   cursorCanopyMcpServerNames,
   type CursorCanopyServerMode,
 } from '../../lib/cursor-mcp-tool-call';
+
+/**
+ * Resolves an MCP server command the way the Cursor child would find it: bare
+ * names against the child's PATH, relative paths against the definition's own
+ * directory when it declares one (a plugin's root), otherwise the worktree.
+ * ACP requires an absolute executable path. Windows PATH lookup would also need
+ * `PATHEXT` expansion and recognition of backslash separators.
+ */
+export async function resolveMcpExecutable(
+  command: string,
+  pathValue: string | undefined,
+  cwd: string,
+  fallbackCwd: string,
+): Promise<string | null> {
+  if (command.includes('\0') || command.length === 0) return null;
+  // A relative declared directory must never widen the search to the
+  // Electron process's own cwd; fall back to the worktree instead.
+  const candidates = command.includes('/')
+    ? [path.resolve(path.isAbsolute(cwd) ? cwd : fallbackCwd, command)]
+    : (pathValue ?? '')
+        .split(path.delimiter)
+        .filter(Boolean)
+        .map((directory) => path.join(directory, command));
+  for (const candidate of candidates) {
+    try {
+      if (!(await stat(candidate)).isFile()) continue;
+      await access(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      /* Try the next PATH entry. */
+    }
+  }
+  return null;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);

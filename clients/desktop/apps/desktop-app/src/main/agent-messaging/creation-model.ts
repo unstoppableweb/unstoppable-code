@@ -46,8 +46,8 @@ type CreateTabSeed = Omit<
 
 /**
  * Check an explicitly selected model against the target project and work
- * owner, as `setStandaloneChatModel` and the turn would, before anything is
- * allocated. Throws a typed refusal; never writes an entry, tab or input.
+ * owner, as the turn would, before anything is allocated. Throws a typed
+ * refusal; never writes an entry, tab or input.
  */
 export async function resolveCreationModelSelection(
   requested: string,

@@ -1,6 +1,6 @@
 import type { CodexPipelinePromptPorts } from '@canopy/execution-engine/node/pipelines/codex-pipeline-prompt';
 import { resolveAiCreditsRoutingOverride } from '../agents/ai-credits-routing';
-import { getCodexGatewayProxyService } from '../agents/codex-gateway-proxy-service';
+import { getCodexGatewayProxyService } from '@canopy/core-runtime/node/agent/providers/codex';
 import { getCodexRuntimeService } from '../codex/runtime-service';
 import { resolveCodexRuntimeEnvironmentProfile } from '../lib/user-environment-runtime';
 import { getMcpHttpProxyService } from '../mcp/http-proxy-service';

@@ -7,6 +7,11 @@ import {
   createPolledChannel,
   type OwnedChildChannel,
 } from '../supervision/owned-child';
+import {
+  sealedDaemonResource,
+  teamIdentifierRequirement,
+  teamRequirement,
+} from './static-requirements';
 
 /**
  * Launcher-channel peer evidence (CAN-4504 §3.1–3.2). Darwin only;
@@ -119,6 +124,17 @@ export type EvidenceCapture =
 /** The daemon's end of the launcher channel (fd 3). */
 export type LauncherChannel = ByteChannel;
 
+/**
+ * A signed file's static cdhash, or why it can't be trusted (CAN-9055 B1).
+ * `seal` only from the sealed read: the app's seal does not vouch for it.
+ */
+export type StaticCdhashRead =
+  | { readonly ok: true; readonly cdhash: string }
+  | {
+      readonly ok: false;
+      readonly reason: 'requirement' | 'seal' | 'unavailable';
+    };
+
 export type LauncherChannelClaim =
   | { readonly ok: true; readonly channel: LauncherChannel }
   | { readonly ok: false; readonly reason: PeerRefusalReason };
@@ -147,6 +163,26 @@ export interface PeerIdentityServices {
     channel: OwnedChildChannel,
     requirement: DaemonRequirement,
   ): EvidenceCapture;
+  /**
+   * The cdhash of the signed file at absolute `file`, after strict static
+   * validation against Developer ID, `team` and `identifier`. Any failure is
+   * a refusal, never a guess, so the caller sets no expectation.
+   */
+  readStaticCdhash(
+    file: string,
+    identity: { readonly team: string; readonly identifier: string },
+  ): StaticCdhashRead;
+  /**
+   * The packaged daemon's cdhash, vouched for by the app bundle at absolute
+   * `app` (CAN-9921): the daemon is `Contents/Resources/bin/<identifier>`,
+   * the app's seal records its content, the whole app strictly validates
+   * under `team` with its nested code, and the daemon strictly validates
+   * under `team` and `identifier`. Any failure is a refusal, never a guess.
+   */
+  readSealedDaemonCdhash(
+    app: string,
+    identity: { readonly team: string; readonly identifier: string },
+  ): StaticCdhashRead;
 }
 
 const UNSUPPORTED = 'Peer identity is unavailable on this host.';
@@ -246,6 +282,13 @@ interface PeerIdentityNative {
   launcherEvidence(handle: object, requirement: string): unknown;
   checkGuest(token: Buffer, requirement: string): unknown;
   captureGuest?(token: Buffer, requirement: string): unknown;
+  staticCdhash?(file: string, requirement: string): unknown;
+  sealedDaemonCdhash?(
+    app: string,
+    resource: string,
+    appRequirement: string,
+    daemonRequirement: string,
+  ): unknown;
 }
 
 const METHODS = [
@@ -309,6 +352,23 @@ function refusal(value: unknown): PeerRefusalReason | undefined {
   const known = REFUSALS.find((item) => item === reason);
   if (!known) throw fail('unavailable', UNSUPPORTED);
   return known;
+}
+
+/** A native static read: a well-formed cdhash, else a known refusal. */
+function staticRead(result: unknown): StaticCdhashRead {
+  const cdhash = field(result, 'cdhash');
+  if (
+    field(result, 'state') === 'satisfied' &&
+    typeof cdhash === 'string' &&
+    CDHASH.test(cdhash)
+  )
+    return { ok: true, cdhash };
+  const reason = field(result, 'reason');
+  return {
+    ok: false,
+    reason:
+      reason === 'requirement' || reason === 'seal' ? reason : 'unavailable',
+  };
 }
 
 const integer = (value: unknown): value is number =>
@@ -431,6 +491,46 @@ export function createPeerIdentityServices(options: {
         'launcher',
         field(result, 'pid'),
         field(result, 'pidversion'),
+      );
+    },
+    readStaticCdhash(file, { team, identifier }) {
+      if (
+        !path.isAbsolute(file) ||
+        !TEAM.test(team) ||
+        !IDENTIFIER.test(identifier)
+      )
+        throw fail('invalid_argument', INVALID);
+      const loaded = load();
+      // An addon from before CAN-9055 B1 has no static read: unavailable.
+      return staticRead(
+        call(() =>
+          loaded.staticCdhash?.(
+            file,
+            teamIdentifierRequirement(team, identifier),
+          ),
+        ),
+      );
+    },
+    readSealedDaemonCdhash(app, { team, identifier }) {
+      if (
+        !path.isAbsolute(app) ||
+        path.normalize(app) !== app ||
+        !app.endsWith('.app') ||
+        !TEAM.test(team) ||
+        !IDENTIFIER.test(identifier)
+      )
+        throw fail('invalid_argument', INVALID);
+      const loaded = load();
+      // An addon from before CAN-9921 has no sealed read: unavailable.
+      return staticRead(
+        call(() =>
+          loaded.sealedDaemonCdhash?.(
+            app,
+            sealedDaemonResource(identifier),
+            teamRequirement(team),
+            teamIdentifierRequirement(team, identifier),
+          ),
+        ),
       );
     },
     captureDaemonEvidence(channel, required) {

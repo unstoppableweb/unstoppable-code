@@ -61,7 +61,15 @@ export interface CatalogMutationRequest<Result extends CanopyJsonValue> {
   keyReused: () => CanopyOperationError;
   /** Parses a recorded outcome; null when it does not parse. */
   decode: (outcome: unknown) => Result | null;
-  effect: () => Promise<Result>;
+  /** `reconcile` is true when an earlier attempt's outcome is unknown. */
+  effect: (attempt?: { readonly reconcile: boolean }) => Promise<Result>;
+  /**
+   * An effect failure whose downstream outcome is unknown (CAN-9911 S1).
+   * It is not recorded: the operation stays running, and a same-key retry
+   * in this process runs the effect again to reconcile, or joins the attempt
+   * already doing so. A restart reconciles it as interrupted.
+   */
+  unsettled?: (error: unknown) => boolean;
 }
 
 type TerminalOutcome =
@@ -170,9 +178,16 @@ export class CatalogMutationRuns {
   private readonly operations: OperationServicePort;
   /** Terminal outcomes whose ledger write failed, by operation id. */
   private readonly unrecorded = new Map<string, TerminalOutcome>();
+  /** Unsettled operations: the attempt running, or null between attempts. */
+  private readonly unsettled = new Map<string, Promise<unknown> | null>();
 
-  constructor(options: { operations: OperationServicePort }) {
+  /** `ownerRegistered`: the ledger owner's session claims the domain. */
+  constructor(options: {
+    operations: OperationServicePort;
+    ownerRegistered?: boolean;
+  }) {
     this.operations = options.operations;
+    if (options.ownerRegistered) return;
     this.operations.registerDomain({
       domain: CORE_CATALOG_DOMAIN,
       kinds: [...CORE_CATALOG_MUTATION_KINDS],
@@ -192,27 +207,8 @@ export class CatalogMutationRuns {
   ): Promise<Result> {
     const admitted = await this.admit(request, request.scope);
     const operationId = admitted.operation.operationId;
-    if (admitted.status === 'accepted') {
-      let result: Result;
-      try {
-        result = await request.effect();
-      } catch (error) {
-        const { payload, thrown } = failure(error);
-        const errorReference = await this.finishQuietly(operationId, {
-          status: 'failed',
-          error: payload,
-        });
-        throw withReference(thrown, errorReference);
-      }
-      const terminal = terminalOf(result);
-      const errorReference = await this.finishQuietly(operationId, terminal);
-      if (terminal.status === 'failed')
-        throw withReference(
-          new CanopyOperationError(terminal.error),
-          errorReference,
-        );
-      return result;
-    }
+    if (admitted.status === 'accepted')
+      return this.attempt(operationId, request, false);
     if (admitted.status === 'replay-expired') throw finishedError();
     if (admitted.status === 'replay')
       return replay(
@@ -220,6 +216,9 @@ export class CatalogMutationRuns {
         request,
         await this.storedReference(operationId),
       );
+    if (this.unsettled.has(operationId))
+      return (await (this.unsettled.get(operationId) ??
+        this.attempt(operationId, request, true))) as Result;
     const unrecorded = await this.settleUnrecorded(operationId);
     const settled =
       unrecorded ?? (await this.operations.waitForTerminal(operationId));
@@ -228,6 +227,46 @@ export class CatalogMutationRuns {
       request,
       unrecorded?.errorReference ?? (await this.storedReference(operationId)),
     );
+  }
+
+  /** Runs the effect once and records its outcome, unless it is unsettled. */
+  private attempt<Result extends CanopyJsonValue>(
+    operationId: string,
+    request: CatalogMutationRequest<Result>,
+    reconcile: boolean,
+  ): Promise<Result> {
+    const running = (async (): Promise<Result> => {
+      // Registered below before the effect starts, so joiners share it.
+      await Promise.resolve();
+      let result: Result;
+      try {
+        result = await request.effect({ reconcile });
+      } catch (error) {
+        if (request.unsettled?.(error)) {
+          this.unsettled.set(operationId, null);
+          throw error;
+        }
+        this.unsettled.delete(operationId);
+        const { payload, thrown } = failure(error);
+        const errorReference = await this.finishQuietly(operationId, {
+          status: 'failed',
+          error: payload,
+        });
+        throw withReference(thrown, errorReference);
+      }
+      this.unsettled.delete(operationId);
+      const terminal = terminalOf(result);
+      const errorReference = await this.finishQuietly(operationId, terminal);
+      if (terminal.status === 'failed')
+        throw withReference(
+          new CanopyOperationError(terminal.error),
+          errorReference,
+        );
+      return result;
+    })();
+    // Joiners of an unsettled operation share this attempt while it runs.
+    if (request.unsettled) this.unsettled.set(operationId, running);
+    return running;
   }
 
   /**

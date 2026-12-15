@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { utilityProcess } from 'electron';
 import {
   BrowserInventoryQueue,
   type BrowserInventoryWorker,
 } from '@canopy/desktop-shared/node/browser-profiles/inventory-queue';
+import { forkHelperProcess } from '../lib/helper-process';
 import {
   getResourceMonitorService,
   type ResourceRegistrationHandle,
@@ -12,7 +12,7 @@ import {
 
 /** One app-lifetime queue; labels and resource metadata contain no visited sites. */
 export const browserInventoryQueue = new BrowserInventoryQueue(() => {
-  const child = utilityProcess.fork(
+  const child = forkHelperProcess(
     join(__dirname, 'browser-profile-inventory-worker.js'),
     [],
     {

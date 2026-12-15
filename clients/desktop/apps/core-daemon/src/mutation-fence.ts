@@ -12,10 +12,11 @@ import {
   type WorktreeRootLookup,
 } from '@canopy/core-runtime/node';
 import {
+  CORE_MUTATION_FENCE_DATA_CLEANUP_SCHEMA_REVISION,
   CORE_MUTATION_FENCE_INSTRUCTION_DEFINITIONS,
-  CORE_MUTATION_FENCE_PUBLISH_SCHEMA_REVISION,
   CORE_MUTATION_FENCE_SCHEMA_REVISIONS,
   CORE_MUTATION_FENCE_STREAM_DEFINITIONS,
+  CORE_MUTATION_FENCE_WRITES_SCHEMA_REVISION,
   CanopyWorkspaceScopeSchema,
   MUTATION_FENCE_RESERVED_WORKSPACE_IDS,
   type CanopyWorkspaceScope,
@@ -135,12 +136,15 @@ const HELD_MESSAGES: Record<MutationFenceHold, string> = {
     'This workspace target is being automatically deleted. Retry after deletion finishes.',
   archive: 'This worktree is being archived. Retry after archiving finishes.',
   splitLock: 'This worktree is locked while a pull request is being split.',
+  dataCleanup:
+    "This worktree's data is being deleted. Retry after deletion finishes.",
 };
 
-/** Several holds on one worktree: the refusal names Auto Delete, then archive, then a split lock. */
+/** Several holds on one key: the refusal names Auto Delete, then archive, then data cleanup, then a split lock. */
 function heldBy(holds: ReadonlySet<MutationFenceHold>): MutationFenceHold {
   if (holds.has('autoDelete')) return 'autoDelete';
   if (holds.has('archive')) return 'archive';
+  if (holds.has('dataCleanup')) return 'dataCleanup';
   return 'splitLock';
 }
 
@@ -242,6 +246,12 @@ export interface MutationFenceRegistryOptions {
   readonly onAwaitingOwnerOverdue?: (waitedMs: number) => void;
   /** A live owner's set ended a waiting spell reported as overdue. */
   readonly onAwaitingOwnerRecovered?: (waitedMs: number) => void;
+  /**
+   * An owner's publish lifted the dataCleanup hold on `key`: the worktree's
+   * data is gone, though its row may still be listed for a moment (CAN-9910).
+   * Never throws into a publish.
+   */
+  readonly onDataCleanupReleased?: (key: string) => void;
 }
 
 /**
@@ -294,12 +304,12 @@ export function createMutationFenceRegistry(
           ]
         : [];
     });
-  /** `writes` goes only to a revision 2 publisher (protocol rule 5). */
+  /** `writes` goes only to a revision 2 or later publisher (protocol rule 5). */
   const acknowledgement = (
     params: CoreMutationFencePublishParams,
     writes: CoreMutationFenceWrite[],
   ): CoreMutationFencePublishResult =>
-    params.revision === CORE_MUTATION_FENCE_PUBLISH_SCHEMA_REVISION &&
+    (params.revision ?? 1) >= CORE_MUTATION_FENCE_WRITES_SCHEMA_REVISION &&
     writes.length > 0
       ? { acknowledged: true, epoch: params.epoch, writes }
       : { acknowledged: true, epoch: params.epoch };
@@ -337,7 +347,7 @@ export function createMutationFenceRegistry(
       live.some(
         ([owner, fences]) =>
           !fences.published ||
-          fences.revision < CORE_MUTATION_FENCE_PUBLISH_SCHEMA_REVISION ||
+          fences.revision < CORE_MUTATION_FENCE_WRITES_SCHEMA_REVISION ||
           (subscribers.get(owner)?.size ?? 0) === 0,
       )
     );
@@ -359,6 +369,15 @@ export function createMutationFenceRegistry(
     }
   };
 
+  /** Every key a dataCleanup hold fences, across all owners' sets. */
+  const dataCleanupKeys = (): Set<string> => {
+    const held = new Set<string>();
+    for (const fences of owners.values())
+      for (const [key, holds] of fences.keys)
+        if (holds.has('dataCleanup')) held.add(key);
+    return held;
+  };
+
   const hasLiveSnapshot = (): boolean =>
     Array.from(owners.values()).some(
       (fences) => fences.live && fences.published,
@@ -372,6 +391,13 @@ export function createMutationFenceRegistry(
       [];
     for (const target of targets) {
       const id = targetId(target);
+      // A data hold is released under the key it was placed under: the
+      // worktree's row, and with it a legacy storage key, may be gone by now.
+      const held = target.hold === 'dataCleanup' ? placed?.get(id) : undefined;
+      if (held !== undefined) {
+        keys.push({ id, key: held, hold: target.hold });
+        continue;
+      }
       try {
         keys.push({ id, key: await resolveKey(target), hold: target.hold });
       } catch (error) {
@@ -398,6 +424,21 @@ export function createMutationFenceRegistry(
     { clientInstanceId: owner, leaseId: lease }: MutationFenceOwner,
     params: CoreMutationFencePublishParams,
   ): Promise<CoreMutationFencePublishResult> => {
+    // A hold the publisher's revision does not carry is refused before
+    // anything is read or applied: the owner's set and epoch stay as they were.
+    if (
+      (params.revision ?? 1) <
+        CORE_MUTATION_FENCE_DATA_CLEANUP_SCHEMA_REVISION &&
+      [
+        ...params.fenced,
+        ...(params.kind === 'change' ? params.released : []),
+      ].some(({ hold }) => hold === 'dataCleanup')
+    )
+      throw new CanopyOperationError({
+        kind: 'invalid_argument',
+        message: `The dataCleanup hold needs publish revision ${CORE_MUTATION_FENCE_DATA_CLEANUP_SCHEMA_REVISION}.`,
+        retry: { kind: 'never' },
+      });
     if (endedWhilePublishing.has(lease)) throw leaseEndedRefusal();
     const digest = digestOf(params);
     const current = owners.get(owner);
@@ -498,6 +539,10 @@ export function createMutationFenceRegistry(
     );
     for (const { id, key } of fenced) placed.set(id, key);
     for (const { id } of released) placed.delete(id);
+    // Every data hold kept before this publish, across owners, so the ones
+    // it lifts (a change, a snapshot without them, or a new lease's snapshot
+    // replacing the set) are reported once it applies.
+    const heldBefore = dataCleanupKeys();
     // A change from a lease that has not snapshotted leaves the set
     // incomplete, so writes wait for that lease's snapshot.
     const published = params.kind === 'snapshot' || (own && current.published);
@@ -514,6 +559,18 @@ export function createMutationFenceRegistry(
     // A live owner's snapshot is the whole truth; ended owners' fences go.
     if (published)
       for (const [id, fences] of owners) if (!fences.live) owners.delete(id);
+    // The data holds this publish lifted: the data is gone, so a late write
+    // can't recreate it before the worktree's row goes (CAN-9910).
+    if (options.onDataCleanupReleased) {
+      const heldAfter = dataCleanupKeys();
+      for (const key of heldBefore)
+        if (!heldAfter.has(key))
+          try {
+            options.onDataCleanupReleased(key);
+          } catch {
+            // Observation only.
+          }
+    }
     noteState();
     // New writes to these keys are refused from here; the ack waits for the
     // ones admitted before.
@@ -685,8 +742,14 @@ function scopeOf(params: unknown): CanopyWorkspaceScope | undefined {
   return parsed.success ? parsed.data : undefined;
 }
 
-/** The hook pause names its worktree in its params, not a scope (CAN-8885). */
-function hookPauseScopeOf(params: unknown): CanopyWorkspaceScope | undefined {
+/**
+ * Hosted worktree writes (`core.worktree.hooks.setPaused`, CAN-8885;
+ * `core.worktree.branch.rename`, CAN-3820) name their worktree in top-level
+ * params rather than a nested `scope`.
+ */
+function worktreeWriteScopeOf(
+  params: unknown,
+): CanopyWorkspaceScope | undefined {
   if (
     typeof params !== 'object' ||
     params === null ||
@@ -719,15 +782,41 @@ function namesNoWorktree(error: unknown): boolean {
   );
 }
 
+const HOOK_PAUSE_OPERATIONS: ReadonlySet<string> = new Set([
+  'core.worktree.hooks.setPaused',
+  'core.hookConfig.pause.change',
+  'core.hookConfig.pause.set',
+]);
+
 /** A hook pause for a missing worktree, refused as the settings boundary refuses it. */
-function hookPauseNotFound(scope: CanopyWorkspaceScope): CanopyOperationError {
+function hookPauseNotFound(
+  scope: CanopyWorkspaceScope,
+  operation: string,
+): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'not_found',
-    code: 'core.worktree.notFound',
+    code: operation.startsWith('core.hookConfig.')
+      ? 'core.hookConfig.notFound'
+      : 'core.worktree.notFound',
     message: `Worktree ${scope.worktreeId ?? ''} not found in project ${scope.workspaceId}`,
     details: { reason: 'not-found' },
     retry: { kind: 'never' },
   });
+}
+
+/** A branch rename whose worktree checkout cannot be resolved from trusted records. */
+function branchRenameCheckoutUnavailable(cause: unknown): CanopyOperationError {
+  return new CanopyOperationError(
+    {
+      kind: 'failed_precondition',
+      code: 'core.worktree.invalidState',
+      message:
+        'The selected scope cannot be resolved from trusted workspace records.',
+      details: { reason: 'checkout-unavailable' },
+      retry: { kind: 'after_refresh', resource: 'core.worktree.get' },
+    },
+    cause,
+  );
 }
 
 /** Each worktree Git write's declared code for a scope the records lack (CAN-9499). */
@@ -744,6 +833,29 @@ const GIT_SCOPE_UNSUPPORTED_CODES: ReadonlyMap<
   ['worker.git.pull', 'worker.git.pull.scopeUnsupported'],
   ['worker.git.commit', 'worker.git.commit.scopeUnsupported'],
   ['worker.git.push', 'worker.git.push.scopeUnsupported'],
+  [
+    'worker.git.checkout.file.revert',
+    'worker.git.checkoutWrite.scopeUnsupported',
+  ],
+  [
+    'worker.git.checkout.snapshot.restore',
+    'worker.git.checkoutWrite.scopeUnsupported',
+  ],
+  [
+    'worker.git.checkout.turnRef.persist',
+    'worker.git.checkoutWrite.scopeUnsupported',
+  ],
+  ['worker.git.checkout.reset', 'worker.git.checkoutWrite.scopeUnsupported'],
+  ['worker.git.checkout.clean', 'worker.git.checkoutWrite.scopeUnsupported'],
+  [
+    'worker.git.checkout.paths.restore',
+    'worker.git.checkoutWrite.scopeUnsupported',
+  ],
+  [
+    'worker.git.checkout.paths.remove',
+    'worker.git.checkoutWrite.scopeUnsupported',
+  ],
+  ['worker.git.patch.apply', 'worker.git.checkoutWrite.scopeUnsupported'],
 ]);
 
 /** A Git write for a missing worktree, refused as the daemon's Git host refuses it. */
@@ -775,11 +887,20 @@ function gitScopeUnsupported(
  * The Git writes that change a repository's shared refs, and so may change
  * any of its worktrees (CAN-4731): a merge writes into the worktree where its
  * base branch is checked out, and a branch delete names no worktree at all.
- * Each is admitted against every recorded worktree of its workspace.
+ * A worktree add creates or checks out its branch and names a worktree whose
+ * checkout does not exist yet (CAN-9221). Each is admitted against every
+ * recorded worktree of its workspace.
  */
 export const REPOSITORY_SCOPED_GIT_WRITES: ReadonlySet<string> = new Set([
+  // Only the optional repair enters this guard. origin/HEAD is shared.
+  'worker.git.branch.list',
   'worker.git.merge',
   'worker.git.branch.delete',
+  'worker.git.worktree.add',
+  'worker.git.remote.attach',
+  // CAN-9912: a repository shadow changes only its own checkout under the
+  // data root and its registration in the repository's shared Git directory.
+  'worker.git.checkout.repoShadow.ensure',
 ]);
 
 /**
@@ -880,19 +1001,30 @@ export function createMutationFenceGuard(options: {
   readonly listRecordedWorktrees?: RecordedWorktreeList;
 }): RuntimeInstructionGuard {
   return async (operation, params) => {
-    const hookPause = operation === 'core.worktree.hooks.setPaused';
+    const hookPause = HOOK_PAUSE_OPERATIONS.has(operation);
+    const branchRename = operation === 'core.worktree.branch.rename';
+    const worktreeWrite = hookPause || branchRename;
     if (
-      !hookPause &&
+      !worktreeWrite &&
       !operation.startsWith('worker.filesystem.') &&
       !operation.startsWith('worker.git.')
     )
       return;
-    const scope = hookPause ? hookPauseScopeOf(params) : scopeOf(params);
+    // Reconcile names no scope: it acts only on repositories the records
+    // name, each under its own shadow lock, and never while the owner's
+    // fences are unpublished.
+    if (operation === 'worker.git.checkout.repoShadow.reconcile') {
+      options.registry.assertReady();
+      return;
+    }
+    const scope = worktreeWrite
+      ? worktreeWriteScopeOf(params)
+      : scopeOf(params);
     const repositoryScoped = REPOSITORY_SCOPED_GIT_WRITES.has(operation);
     // Any other Git write's fence is its worktree's, so it must name one.
     if (
       !scope?.workspaceId ||
-      ((hookPause || operation.startsWith('worker.git.')) &&
+      ((worktreeWrite || operation.startsWith('worker.git.')) &&
         !repositoryScoped &&
         scope.worktreeId === undefined)
     )
@@ -905,10 +1037,19 @@ export function createMutationFenceGuard(options: {
         message: 'This scope is read-only.',
         retry: { kind: 'never' },
       });
+    // Cancellation never mutates repository state and must still reach queued
+    // or active Git writes even if a fence landed after they started (CAN-9912).
+    if (operation === 'worker.git.action.cancel') return;
     if (repositoryScoped)
       return admitRepository(
         scope.workspaceId,
-        scope,
+        // CAN-9912: a branch list's repair writes only the shared
+        // origin/HEAD, never a worktree. Naming none admits every key
+        // fence-only, so browsing branches reports and records no activity
+        // and no Auto Delete clock is reset.
+        operation === 'worker.git.branch.list'
+          ? { workspaceId: scope.workspaceId }
+          : scope,
         options.listRecordedWorktrees,
         options.registry,
         options.lookupWorktreeRoot,
@@ -921,7 +1062,10 @@ export function createMutationFenceGuard(options: {
         options.lookupWorktreeRoot,
       );
     } catch (error) {
-      if (hookPause && namesNoWorktree(error)) throw hookPauseNotFound(scope);
+      if (hookPause && namesNoWorktree(error))
+        throw hookPauseNotFound(scope, operation);
+      if (branchRename && namesNoWorktree(error))
+        throw branchRenameCheckoutUnavailable(error);
       const gitCode = GIT_SCOPE_UNSUPPORTED_CODES.get(operation);
       if (gitCode && namesNoWorktree(error))
         throw gitScopeUnsupported(gitCode, error);

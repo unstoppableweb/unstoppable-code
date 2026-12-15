@@ -57,10 +57,7 @@ import {
   type RedeemedExecutionSecrets,
 } from '../../../execution-secrets';
 import {
-  PipelineEventJournal,
-  createPipelineOwnerChannel,
   createWorkerPipelineHandlers,
-  withPipelineEventJournal,
   isTerminalPipelineExecution,
   pipelineExecutionNotFoundError,
   pipelineLaunchUnavailableError,
@@ -72,6 +69,11 @@ import {
   type PipelineExecutionWorker,
   type PipelineOwnerChannel,
 } from '../../execution';
+import {
+  PipelineEventJournal,
+  withPipelineEventJournal,
+} from '../../execution/event-journal';
+import { createPipelineOwnerChannel } from '../../execution/owner-channel';
 import {
   PipelineHostSupervisor,
   createPipelineRelaySession,

@@ -15,6 +15,15 @@ export interface ScriptShellHost {
   /** The host operating system, as Node names it. */
   platform(): string;
   findExecutable(name: string): string | null;
+  /**
+   * `name` on the run environment's own PATH. A host whose PATH is not the
+   * user's (the daemon starts with a filtered one) looks there first, so a
+   * run finds the shells the user installed (CAN-9905).
+   */
+  findExecutableInEnvironment?(
+    name: string,
+    environment: Readonly<Record<string, string | undefined>>,
+  ): string | null;
   /** Git for Windows' `bash.exe`, when installed. */
   windowsGitBash(): string | null;
   /** Quote a script path for `cmd.exe /d /s /c`. */
@@ -51,8 +60,8 @@ function buildPowerShellScript(script: string): string {
  * goldens):
  *
  * - Windows runs Git Bash only when `shell.windows` asks for it, and refuses
- *   without it; otherwise PowerShell (`pwsh.exe`, then `powershell.exe`)
- *   from a temporary script that maps failures to an exit code, or `cmd`
+ *   without it; otherwise PowerShell (`pwsh.exe`, then `powershell.exe`,
+ *   each first on the run's own PATH, then the host's) from a temporary script that maps failures to an exit code, or `cmd`
  *   when asked or when no PowerShell is found.
  * - Linux runs `shell.linux` from PATH (Bash by default, then `/bin/bash`)
  *   and refuses a missing zsh rather than falling back.
@@ -74,6 +83,10 @@ export function buildScriptShellCommand(
   const platform = host.platform();
   if (platform === 'win32') {
     const requestedShell = shell?.windows;
+    const environment = options?.environment;
+    const find = (name: string): string | null =>
+      (environment && host.findExecutableInEnvironment?.(name, environment)) ||
+      host.findExecutable(name);
     if (requestedShell === 'bash') {
       const bash = host.windowsGitBash();
       if (bash === null) {
@@ -88,15 +101,12 @@ export function buildScriptShellCommand(
     };
     const defaultPowerShell =
       requestedShell === undefined
-        ? (host.findExecutable('pwsh.exe') ??
-          host.findExecutable('powershell.exe'))
+        ? (find('pwsh.exe') ?? find('powershell.exe'))
         : null;
     if (requestedShell === 'powershell' || defaultPowerShell) {
       const pwsh =
         requestedShell === 'powershell'
-          ? (host.findExecutable('pwsh.exe') ??
-            host.findExecutable('powershell.exe') ??
-            'powershell.exe')
+          ? (find('pwsh.exe') ?? find('powershell.exe') ?? 'powershell.exe')
           : defaultPowerShell;
       const scriptPath = join(tempDir, 'canopy-script.ps1');
       writeFileSync(scriptPath, buildPowerShellScript(script), 'utf8');

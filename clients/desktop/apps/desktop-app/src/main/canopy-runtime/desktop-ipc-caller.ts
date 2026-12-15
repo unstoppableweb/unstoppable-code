@@ -1,5 +1,5 @@
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
-import { canopyPermissionDeniedError } from '@canopy/core-runtime';
+import { canopyPermissionDeniedError } from '@canopy/core-runtime/runtime/errors';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 
 export interface DesktopIpcFrame {

@@ -94,14 +94,22 @@ async function retireCodeReviewTargetWithDirectory(
   };
   assertIdentity();
   const service = getChatStateService();
-  await service.runWithScopeDeletionLifecycle(scope, async () => {
+  // CAN-9909 8a-H SC-5a: under the daemon route the daemon owns the scope's
+  // chats, so its fenced wipe (`deleteScope`) removes them; the rest stays here.
+  const routed = service.isDaemonScope(scope);
+  const lifecycle = routed
+    ? service.runWithRoutedScopeDeletionLifecycle.bind(service)
+    : service.runWithScopeDeletionLifecycle.bind(service);
+  const deletion = <T>(operation: () => Promise<T>): Promise<T> =>
+    routed ? operation() : service.runWithScopeDeletion(scope, operation);
+  await lifecycle(scope, async () => {
     assertIdentity();
     await markCodeReviewTargetRetiring(registryPath, scopeKey, owner);
     assertIdentity();
     // Service admission is closed, but teardown can still settle repository writes.
     await cleanupLiveWorktreeState(scope.projectId, scopeKey);
     assertIdentity();
-    await service.runWithScopeDeletion(scope, async () => {
+    await deletion(async () => {
       await service.deleteScope(scope);
       onCommitted();
       assertIdentity();
@@ -157,7 +165,9 @@ async function keepCodeReviewTarget(
     projectId: CODE_REVIEW_CHAT_PROJECT_ID,
     worktreeId: scopeKey,
   };
-  await getChatStateService().runWithScopeDeletionLifecycle(scope, async () => {
+  const service = getChatStateService();
+  // Writes no chat storage, so it runs under the daemon route too (SC-5a).
+  await service.runWithRoutedScopeDeletionLifecycle(scope, async () => {
     await detachCodeReviewTarget(registryPath, scopeKey, owner);
     await cleanupLiveWorktreeState(scope.projectId, scopeKey);
   });

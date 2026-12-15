@@ -41,8 +41,13 @@ import {
 } from '../project-discovery/owner-policy';
 import {
   resolveAuthorizedWatcherChat,
+  watcherChatIdentity,
   type AuthorizedWatcherChatIdentity,
 } from '../project-discovery/chat-target';
+import {
+  readTaskWatcherChats,
+  WatcherChatUnreadableError,
+} from '../project-discovery/runtime-state';
 import {
   isDiscoverableWorkEntry,
   isDiscoverableWorktree,
@@ -89,7 +94,12 @@ export type ChatWatcherAccessDecision =
       context?: AuthorizedWatcherChatIdentity;
       botAdmission?: BotEffectAdmission;
     }
-  | { allowed: false; reason: ChatWatcherAvailability };
+  | {
+      allowed: false;
+      reason: ChatWatcherAvailability;
+      /** CAN-10128: the chat state could not be read; not a denial. */
+      stateUnreadable?: true;
+    };
 
 export type LegacyChatWatcherAccessResolution =
   | {
@@ -341,24 +351,20 @@ async function inspectResource(
     }
     let context: AuthorizedWatcherChatIdentity | undefined;
     if ('chatId' in address && address.taskId !== undefined) {
-      const snapshot = await coherentRead(epoch, () => {
+      const taskId = address.taskId;
+      const chats = await coherentRead(epoch, () => {
         recordWatcherAccessRead('taskSnapshot');
-        return readCommittedTaskSnapshot(bot.projectId, address.taskId);
+        // The daemon does not serve Bot scopes, so this stays main's
+        // committed read, projected as every watcher chat is (CAN-10128).
+        return readTaskWatcherChats(bot.projectId, taskId);
       });
-      const tab = snapshot.tabsFile.tabs.find(
-        (candidate) =>
-          candidate.id === address.chatId && candidate.kind !== 'file',
+      context = watcherChatIdentity(
+        bot.projectId,
+        taskId,
+        chats,
+        address.chatId,
       );
-      if (!tab) throw new ChatWatcherAccessError('runtime_unavailable');
-      context = {
-        scope: {
-          workspaceId: bot.projectId,
-          worktreeId: address.taskId,
-          chatId: tab.id,
-        },
-        tab,
-        snapshot,
-      };
+      if (!context) throw new ChatWatcherAccessError('runtime_unavailable');
     }
     if (sample.taskMembershipId !== undefined)
       assertLiveScope(bot.projectId, sample.taskMembershipId);
@@ -374,7 +380,7 @@ async function inspectResource(
         membershipTaskId ?? null,
         taskCreatedAt ?? null,
         'chatId' in address ? address.chatId : null,
-        context?.tab.createdAt ?? null,
+        context?.createdAt ?? null,
         sample.primaryRevision ?? null,
       ]),
       ...(context ? { context } : {}),
@@ -448,7 +454,7 @@ async function inspectResource(
       incarnation,
       address.taskId ?? null,
       taskCreatedAt ?? null,
-      context?.tab.createdAt ?? null,
+      context?.createdAt ?? null,
     ]),
     ...(context ? { context } : {}),
   };
@@ -626,6 +632,12 @@ export async function decideChatWatcherAccess(
         error instanceof PrimaryChangedDuringRead
       )
         continue;
+      if (error instanceof WatcherChatUnreadableError)
+        return {
+          allowed: false,
+          reason: failureReason(error),
+          stateUnreadable: true,
+        };
       return { allowed: false, reason: failureReason(error) };
     }
   }

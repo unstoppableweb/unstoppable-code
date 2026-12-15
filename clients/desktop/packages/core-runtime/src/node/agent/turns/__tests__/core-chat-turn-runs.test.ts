@@ -1203,6 +1203,92 @@ describe('a served turn has the core as its one accepted-marker writer (CAN-9113
     }
   });
 
+  it('a served cancellation settles accepted without writing a marker (CAN-9909)', async () => {
+    /** Aborts during admission or inside the post-admit revision check; the caller's ledger cancel is held until the end. */
+    async function cancelledServed(
+      stopDuring: 'admission' | 'revalidation',
+    ): Promise<void> {
+      const controller = new AbortController();
+      let reads = 0;
+      const approvals: CoreChatTurnApprovalAuthority<string> = {
+        ...authority(),
+        currentRevision: (): number => {
+          reads += 1;
+          // The second read is the post-admit check; the revision is unchanged.
+          if (stopDuring === 'revalidation' && reads === 2) controller.abort();
+          return 3;
+        },
+      };
+      let runs = 0;
+      const marker = jest.fn(() => Promise.resolve());
+      const h = composeServed(
+        {
+          run: async (run, _signal, sink) => {
+            runs += 1;
+            await sink({
+              kind: 'accepted',
+              turnRunId: run.turnRunId,
+              sequence: 0,
+            });
+            return {
+              turnRunId: run.turnRunId,
+              eventCount: 1,
+              status: 'completed',
+            };
+          },
+        },
+        { approvals, acceptedWriter: marker },
+      );
+      const admitted = deferred();
+      const admitGate = deferred();
+      const admit = h.operations.admit.bind(h.operations);
+      jest.spyOn(h.operations, 'admit').mockImplementation(async (input) => {
+        admitted.resolve();
+        await admitGate.promise;
+        return admit(input);
+      });
+      const cancelHeld = deferred();
+      const cancel = h.operations.cancel.bind(h.operations);
+      jest.spyOn(h.operations, 'cancel').mockImplementation(async (...args) => {
+        await cancelHeld.promise;
+        return cancel(...args);
+      });
+      try {
+        const begun = h.turns.begin(servedRequest(h.writer), {
+          signal: controller.signal,
+        });
+        await admitted.promise;
+        if (stopDuring === 'admission') controller.abort();
+        admitGate.resolve();
+        const run = await begun;
+        const settled = await settledWithin(run.settled);
+        expect(settled).toEqual({
+          status: 'cancelled',
+          ref: run.ref,
+          eventCount: null,
+        });
+        await expect(settledWithin(run.accepted)).resolves.toEqual(settled);
+        expect(runs).toBe(0);
+        expect(marker).not.toHaveBeenCalled();
+        expect(approvals.admitted.size).toBe(0);
+        expect(h.turns.servingFor('run')).toBeNull();
+        expect(h.turns.sinkFor('run')).toBeNull();
+        expect(h.turns.isAdmitting(scope, 'message')).toBe(false);
+        expect(await h.operations.get(run.ref.operationId)).toMatchObject({
+          status: 'cancelled',
+        });
+        expect(await h.operations.listDelegations(run.ref.operationId)).toEqual(
+          [],
+        );
+      } finally {
+        cancelHeld.resolve();
+        h.close();
+      }
+    }
+    await cancelledServed('admission');
+    await cancelledServed('revalidation');
+  });
+
   it("a served run that fails or is stopped before acceptance resolves accepted to the run's own result, never leaving it pending", async () => {
     const failing = composeServed(
       { run: () => Promise.reject(new Error('The session did not start.')) },
@@ -1532,6 +1618,42 @@ it('cancellation while reading a refused dispatch wins over its typed failure', 
       status: 'cancelled',
     });
     expect(h.turns.sinkFor('run')).toBeNull();
+  } finally {
+    h.close();
+  }
+});
+
+it('an already aborted begin creates no operation (CAN-4115)', async () => {
+  let runs = 0;
+  const h = compose(join(root, 'ledger.sqlite'), {
+    run: (run) => {
+      runs += 1;
+      return Promise.resolve({
+        turnRunId: run.turnRunId,
+        eventCount: 0,
+        status: 'completed',
+      });
+    },
+  });
+  try {
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      h.turns.begin(request(), { signal: controller.signal }),
+    ).rejects.toMatchObject({
+      payload: { kind: 'cancelled', retry: { kind: 'never' } },
+    });
+    expect((await h.operations.list({ limit: 10 })).items).toEqual([]);
+    expect(runs).toBe(0);
+    expect(h.turns.isAdmitting(scope, 'message')).toBe(false);
+    const again = await h.turns.begin(
+      request(undefined, { turnRunId: 'run-2' }),
+    );
+    expect(await again.settled).toMatchObject({ status: 'completed' });
+    expect(
+      await h.localWorker.listDelegations(again.ref.operationId),
+    ).toHaveLength(1);
+    expect(runs).toBe(1);
   } finally {
     h.close();
   }

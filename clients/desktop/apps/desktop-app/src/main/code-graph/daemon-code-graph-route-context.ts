@@ -1,7 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { CanopyClientError } from '@canopy/core-client';
-import { CanopyOperationError } from '@canopy/core-runtime';
-import type * as DaemonRouteModule from './daemon-code-graph-route';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { codeGraphUnavailableError } from '@canopy/core-runtime/node/code-graph';
+import {
+  getDaemonDomainRoute,
+  DAEMON_DOMAIN_IDS,
+} from '../canopy-runtime/electron-daemon-runtime-client';
+import type { CodeGraphDaemonRoute } from './daemon-code-graph-route';
 
 /**
  * The daemon route a renderer code-graph build or summary read opened
@@ -100,30 +105,43 @@ export function currentDaemonCodeGraphRoute():
   return routes.getStore();
 }
 
+/** The daemon route module, for work Electron main sends on its own. */
+export async function daemonCodeGraphRoute(): Promise<CodeGraphDaemonRoute> {
+  return (
+    getDaemonDomainRoute<CodeGraphDaemonRoute>(DAEMON_DOMAIN_IDS.codeGraph) ??
+    (await import('./daemon-code-graph-route'))
+  );
+}
+
 /**
  * A dispatcher handler's daemon branch: an operation the open route may take
  * goes to the daemon, and runs in process only when the daemon can't be
  * reached; any refusal from a reached daemon is the operation's answer.
+ * Without `inProcess` (worktree builds, CAN-9905) the operation goes to the
+ * daemon with or without a route, and an unreachable daemon is refused as
+ * unavailable: it fails closed.
  */
 export async function onDaemonCodeGraphRoute<T>(
-  inDaemon: (daemon: typeof DaemonRouteModule) => Promise<T>,
-  inProcess: () => Promise<T>,
+  inDaemon: (daemon: CodeGraphDaemonRoute) => Promise<T>,
+  inProcess?: () => Promise<T>,
 ): Promise<T> {
   const route = routes.getStore();
-  if (route === undefined || !route.claim()) return inProcess();
-  const daemon = await import('./daemon-code-graph-route');
+  const claimed = route?.claim() === true;
+  if (!claimed && inProcess) return inProcess();
+  const daemon = await daemonCodeGraphRoute();
   try {
     const answer = await inDaemon(daemon);
-    route.servedByDaemon();
+    if (claimed) route?.servedByDaemon();
     return answer;
   } catch (error) {
     if (!daemon.noteDaemonCodeGraphFallback(error)) {
-      route.refusedByDaemon?.();
+      if (claimed) route?.refusedByDaemon?.();
       throw error instanceof CanopyClientError
         ? new CanopyOperationError(error.payload, error)
         : error;
     }
   }
-  route.fellBack?.();
+  if (claimed) route?.fellBack?.();
+  if (!inProcess) throw codeGraphUnavailableError();
   return inProcess();
 }

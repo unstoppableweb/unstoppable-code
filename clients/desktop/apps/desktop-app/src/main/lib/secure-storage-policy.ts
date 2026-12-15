@@ -280,10 +280,23 @@ export function getSecretStoragePolicy(
   });
 }
 
-/** Historical plaintext exception for environment values only, never tokens. */
+/**
+ * Historical plaintext exception for environment values only, never tokens.
+ *
+ * The exception still applies when an Electron `safeStorage` provider exists
+ * and reports encryption unavailable. When there is no Electron `safeStorage`
+ * context at all (e.g. before app readiness or outside Electron), `encode()`
+ * throws `SafeStorageWriteError` instead of writing plaintext.
+ */
 export function getEnvironmentValueWritePolicy(): EnvironmentValueWritePolicy {
-  const availability = (): boolean =>
-    nativeAvailability(getReadableSafeStorage({ requireSecureProvider: true }));
+  const availability = (): boolean => {
+    const storage = getReadableSafeStorage({ requireSecureProvider: true });
+    if (storage === null) {
+      // Refuse the plaintext exception when no Electron safeStorage context exists.
+      throw new SafeStorageWriteError({ state: 'unavailable', backend: null });
+    }
+    return nativeAvailability(storage);
+  };
   let encryptionAvailable = false;
   let availabilityFailure: Error | undefined;
   try {

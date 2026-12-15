@@ -21,6 +21,10 @@ import {
   type ScriptHookSettingsRefusal,
 } from '../w5/workspace-metadata/settings';
 import { worktreeCheckoutName } from '../w5/worktree-storage-keys';
+import {
+  LEGACY_WORKTREE_CHECKOUTS_DIR,
+  worktreeCheckoutRootOfManifest,
+} from '../workspace/worktree-checkout-location';
 import type { CoreWorkspaceMetadataHost } from '../workspace/metadata-commands';
 import {
   referenceRepoRoot,
@@ -104,6 +108,8 @@ interface WorkspaceRepoView {
 }
 
 interface WorkspaceConfigView {
+  /** The directory, inside the workspace directory, holding its checkouts. */
+  readonly checkoutRoot: string;
   readonly sourceRepoPath: string | undefined;
   readonly scripts: ScriptSourceMap | undefined;
   readonly repos: readonly WorkspaceRepoView[];
@@ -123,6 +129,7 @@ interface ResolutionPaths {
 }
 
 const EMPTY_CONFIG: WorkspaceConfigView = {
+  checkoutRoot: LEGACY_WORKTREE_CHECKOUTS_DIR,
   sourceRepoPath: undefined,
   scripts: undefined,
   repos: [],
@@ -152,6 +159,7 @@ function workspaceConfigView(read: WorkspaceManifestRead): WorkspaceConfigView {
   if (read.authority !== 'ok') return EMPTY_CONFIG;
   const { document } = read;
   return {
+    checkoutRoot: worktreeCheckoutRootOfManifest(document),
     sourceRepoPath:
       typeof document.sourceRepoPath === 'string'
         ? document.sourceRepoPath
@@ -377,15 +385,15 @@ export function createDaemonScriptDefinitionsHost(
     });
   }
 
-  function worktreePaths(
+  async function worktreePaths(
     target: CoreScriptTarget,
-  ): ResolutionPaths | undefined {
+  ): Promise<ResolutionPaths | undefined> {
     if (!target.worktreeId || target.kind === 'project') return undefined;
     const workspaceRootPath = join(
       dataRoot,
       'workspaces',
       target.workspaceId,
-      'worktrees',
+      (await readConfig(target.workspaceId)).checkoutRoot,
       worktreeCheckoutName(target.workspaceId, target.worktreeId),
     );
     return target.kind === 'workspace-root'
@@ -406,12 +414,12 @@ export function createDaemonScriptDefinitionsHost(
         case 'project':
           throw inProcessOnly('A project script target');
         case 'workspace-root':
-          return resolveRoot(target.workspaceId, worktreePaths(target));
+          return resolveRoot(target.workspaceId, await worktreePaths(target));
         case 'workspace-repo':
           return resolveRepo(
             target.workspaceId,
             target.repoId,
-            worktreePaths(target),
+            await worktreePaths(target),
           );
       }
     },
@@ -426,7 +434,7 @@ export function createDaemonScriptDefinitionsHost(
         case 'project':
           throw inProcessOnly('A project script target');
         case 'workspace-root': {
-          const paths = worktreePaths(target);
+          const paths = await worktreePaths(target);
           const [resolved, layers] = await Promise.all([
             resolveRoot(target.workspaceId, paths),
             rootLayers(target.workspaceId, name, paths),
@@ -434,7 +442,7 @@ export function createDaemonScriptDefinitionsHost(
           return { resolved, layers };
         }
         case 'workspace-repo': {
-          const paths = worktreePaths(target);
+          const paths = await worktreePaths(target);
           const [resolved, layers] = await Promise.all([
             resolveRepo(target.workspaceId, target.repoId, paths),
             repoLayers(target.workspaceId, target.repoId, name, paths),

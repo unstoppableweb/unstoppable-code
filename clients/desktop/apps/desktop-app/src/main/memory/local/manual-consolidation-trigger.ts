@@ -45,7 +45,7 @@ import {
   type LocalMemoryHelperModel,
 } from './helper-model';
 import { BotMemoryUnavailableError, isBotMemoryAdmitted } from './policy';
-import { isHelperNoBillingSourceError } from '../../agents/helper-no-billing-source';
+import { isHelperNoBillingSourceError } from '@canopy/desktop-shared/node/agent/helper-no-billing-source';
 import {
   clearConsolidatedMemory,
   consolidatedMemoryClearedState,
@@ -72,7 +72,7 @@ import {
   runVerifiedLocalMemoryWrite,
   saveLocalMemorySnapshot,
   writeLocalMemoryStateExactly,
-} from './snapshots';
+} from '@canopy/memory-store/snapshot-restore';
 import {
   isLocalMemorySnapshotId,
   type LocalMemoryState,
@@ -186,7 +186,7 @@ async function resolveManualRunModel(
  * memory model or turn memory off meanwhile; resolving here keeps saved
  * memory from going to a model the user has since replaced.
  */
-async function resolveQueuedRunModel(
+export async function resolveQueuedRunModel(
   request: LocalMemoryScopeRequest,
 ): Promise<
   { helperModel: LocalMemoryHelperModel } | { refusal: ConsolidationRunOutcome }
@@ -887,6 +887,11 @@ export async function runManualLocalMemoryRebuild(
   }
 }
 
+export interface LocalMemoryRestoreOptions {
+  /** The caller already holds the scope's restore run reservation. */
+  readonly reservationHeld?: boolean;
+}
+
 /**
  * Replaces the scope's index and topics with a snapshot, after snapshotting
  * what it replaces. A scope that is consolidating or rebuilding is left
@@ -896,7 +901,11 @@ export async function restoreManualLocalMemorySnapshot(
   request: LocalMemoryScopeRequest,
   snapshotId: string,
   precondition?: () => Promise<void>,
+  options?: LocalMemoryRestoreOptions,
 ): Promise<LocalMemorySnapshotRestoreResponse> {
+  // A caller that already holds the scope's run reservation (the daemon
+  // route's fallback) keeps it, so no run can start between the two.
+  const reservationHeld = options?.reservationHeld === true;
   if (!isLocalMemorySnapshotId(snapshotId)) {
     throw new Error('Choose a memory snapshot.');
   }
@@ -924,7 +933,10 @@ export async function restoreManualLocalMemorySnapshot(
   ) {
     return cancelled;
   }
-  if (!beginLocalMemoryConsolidationRun(scopeDir, 'restore')) {
+  if (
+    !reservationHeld &&
+    !beginLocalMemoryConsolidationRun(scopeDir, 'restore')
+  ) {
     return {
       status: 'skipped',
       reason: 'already-running',
@@ -950,7 +962,7 @@ export async function restoreManualLocalMemorySnapshot(
     if (!botScope) localMemoryReplicaHooks()?.noteChanged(scopeDir);
     return { status: 'restored', previousSnapshotId };
   } finally {
-    endLocalMemoryConsolidationRun(scopeDir);
+    if (!reservationHeld) endLocalMemoryConsolidationRun(scopeDir);
     broadcastLocalMemoryChanged(request);
   }
 }

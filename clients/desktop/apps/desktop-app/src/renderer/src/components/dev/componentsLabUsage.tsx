@@ -565,8 +565,8 @@ export function TooltipHandoffSection(): JSX.Element {
             {row}
           </TooltipProvider>
         </SpecimenCell>
-        <SpecimenCell label="stacking single: one tooltip at a time">
-          <TooltipProvider stacking="single">{row}</TooltipProvider>
+        <SpecimenCell label="stacking stack: tooltips stay independent">
+          <TooltipProvider stacking="stack">{row}</TooltipProvider>
         </SpecimenCell>
       </SpecimenGrid>
     </SpecimenPanel>

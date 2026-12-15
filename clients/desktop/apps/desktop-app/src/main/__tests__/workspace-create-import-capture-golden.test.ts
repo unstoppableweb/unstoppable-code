@@ -19,6 +19,7 @@ jest.mock('node:worker_threads', () =>
     .createTsxWorkerThreads(),
 );
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -71,8 +72,11 @@ import type * as LockChatSearch from '../chat-search/service';
 import type * as LockWindowSend from '../lib/window-send';
 import type * as LockSnapshotInvalidation from '../services/desktop-session-snapshot-invalidation';
 import type * as LockDiskUsage from '../lib/archived-container-disk-usage';
+import type * as LockCostRoute from '../lib/daemon-cost-read-route';
+import type * as LockCostHost from '../../../../core-daemon/src/cost-index/host';
+import type * as LockCostMaintenance from '../../../../core-daemon/src/cost-index/maintenance';
 import type * as LockBotsGate from '../bots/gate';
-import type * as LockBotRegistryStore from '../bots/registry-store';
+import type * as LockBotRegistryStore from '../bots/store-runtime';
 import type * as LockDispatch from '../canopy-runtime/workspace-lifecycle-dispatch';
 import type * as LockContracts from '@canopy/desktop-shared/lib/archived-container-contracts';
 import type * as LockSharedTypes from '@canopy/desktop-shared/types';
@@ -102,6 +106,7 @@ import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-wor
 import { listWorkEntryIds } from '../lib/cowork-work-entries';
 import { discoverExternalProjects } from '../external-projects/discovery';
 import { importExternalProjects } from '../external-projects/import';
+import { readCodexReconstructionSeed } from '@canopy/core-runtime/node/agent/providers/codex';
 import { closeChatSearchService } from '../chat-search/service';
 import { disposeElectronDaemonConnections } from '../canopy-runtime/electron-daemon-access';
 import { CORE_WORKSPACE_LIFECYCLE_CALLER_REFUSED_MESSAGE } from '@canopy/core-runtime/node/workspace/lifecycle-commands';
@@ -116,8 +121,15 @@ import {
   type AdvisorWorkspaceActionHost,
 } from '../app-advisor/advisor-workspace-actions';
 import { qualifyId } from '@canopy/protocol/authority-qualified-id';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import { createDaemonLocalRepositoryModule } from '@canopy/core-runtime/node/workspace/local-repositories';
+import type { CanopyHandlerContext } from '@canopy/core-runtime';
+import * as localRepositoryRoute from '../lib/daemon-local-repository-route';
+import { resolveProjectStartPage } from '../lib/project-start-page';
+import { checkAddWorkspaceFromFolder } from '../lib/workspace-service';
+import { readCanopyJson } from '@canopy/desktop-shared/node/lib/canopy-json';
 import { dispatchWorktreeAction } from '../canopy-tools/worktree-actions';
-import { windowAgentInterfacePort } from '../agents/agent-interface-port';
+import { windowAgentInterfacePort } from '../agent-host-adapters/window-agent-interface-port';
 import { PAIRED_TRACKED_PLAN_REFUSAL } from '@canopy/desktop-shared/lib/app-advisor-tracked-plan-results';
 
 jest.setTimeout(120_000);
@@ -250,6 +262,60 @@ async function reservedIds(): Promise<string[]> {
   );
 }
 
+/*
+ * CAN-9912 L6-3: workspace:check-add-from-folder and start-page:resolve are
+ * the core daemon's. Here the route answers with the daemon's own module over
+ * this suite's data root, so the IPC answer is what the daemon reads from the
+ * W5 records main wrote; the route's fail-closed session handling is pinned
+ * in git-remote-golden.test.ts.
+ */
+function daemonLocalRepositoryModule(): ReturnType<
+  typeof createDaemonLocalRepositoryModule
+> {
+  return createDaemonLocalRepositoryModule({
+    platform: hostPlatformOperatingSystem(),
+    dataRoot: dataDir,
+    git: {
+      read: (read, cwd) => {
+        const flag =
+          read.kind === 'git-dir'
+            ? '--git-dir'
+            : read.kind === 'common-dir'
+              ? '--git-common-dir'
+              : undefined;
+        if (!flag) throw new Error(`unexpected git read ${read.kind}`);
+        return Promise.resolve(git(cwd, 'rev-parse', flag));
+      },
+    },
+    canopyJson: {
+      read: async (dirPath) => {
+        try {
+          const file = await readCanopyJson(dirPath);
+          return file === null
+            ? { kind: 'missing' }
+            : { kind: 'valid', path: dirPath, file };
+        } catch (error) {
+          return { kind: 'invalid', path: dirPath, message: String(error) };
+        }
+      },
+    },
+    gitTimeoutMs: 10_000,
+  });
+}
+
+let startPageRoute: jest.SpyInstance | undefined;
+let importCheckRoute: jest.SpyInstance | undefined;
+
+function onDaemon(name: string, params: object): Promise<unknown> {
+  const handler = daemonLocalRepositoryModule().handlers.queries[name];
+  if (!handler) return Promise.reject(new Error(`${name} is not served`));
+  return Promise.resolve(
+    handler(params, {
+      signal: new AbortController().signal,
+    } as unknown as CanopyHandlerContext),
+  );
+}
+
 beforeAll(() => {
   dir = realpathSync(mkdtempSync(join(tmpdir(), 'create-capture-')));
   dataDir = join(dir, 'data');
@@ -295,6 +361,30 @@ afterAll(async () => {
 });
 
 beforeEach(() => {
+  // Per test: a test here restores all mocks.
+  startPageRoute = jest
+    .spyOn(localRepositoryRoute, 'resolveStartPageInDaemon')
+    .mockImplementation(async ({ projectId, worktreeId }) => {
+      const answer = (await onDaemon('core.workspace.startPage.resolve', {
+        workspaceId: projectId,
+        ...(worktreeId !== undefined && { worktreeId }),
+      })) as {
+        resolved: Awaited<
+          ReturnType<typeof localRepositoryRoute.resolveStartPageInDaemon>
+        >;
+      };
+      return answer.resolved;
+    });
+  importCheckRoute = jest
+    .spyOn(localRepositoryRoute, 'checkTrackedFolderInDaemon')
+    .mockImplementation(
+      (repoPath) =>
+        onDaemon('core.workspace.import.check', {
+          repoPath,
+        }) as ReturnType<
+          typeof localRepositoryRoute.checkTrackedFolderInDaemon
+        >,
+    );
   gate();
   adds.length = 0;
 });
@@ -409,8 +499,52 @@ describe('archived container lock through core.archive.container.update (CAN-925
         'isBotsExperimentEnabled',
       )
       .mockReturnValue(true);
+    // CAN-9905: the archive list's sealed total comes from the cost index on
+    // core-daemon, which reads a container's legacy cost folder in place.
+    // Answer core.cost.retained.get with the daemon's own read over this root.
+    jest
+      .spyOn(
+        jest.requireActual<typeof LockCostRoute>(
+          '../lib/daemon-cost-read-route',
+        ),
+        'onCostDaemon',
+      )
+      .mockImplementation((operation, call) => {
+        if (operation !== 'core.cost.retained.get')
+          return Promise.reject(new Error(`unexpected ${operation}`));
+        const { createDaemonCostIndexHost } = jest.requireActual<
+          typeof LockCostHost
+        >('../../../../core-daemon/src/cost-index/host');
+        const { readRetainedCost } = jest.requireActual<
+          typeof LockCostMaintenance
+        >('../../../../core-daemon/src/cost-index/maintenance');
+        const host = createDaemonCostIndexHost({
+          dataRoot: paths.getDataDir(),
+          loadExecutionState: () => Promise.resolve(null),
+        });
+        return call({
+          query: async (
+            _name: string,
+            params: {
+              projectId: string;
+              containers: { containerId: string; incarnation: string }[];
+            },
+          ) => ({
+            containers: await Promise.all(
+              params.containers.map((container) =>
+                readRetainedCost(
+                  host,
+                  params.projectId,
+                  container.containerId,
+                  container.incarnation,
+                ),
+              ),
+            ),
+          }),
+        } as never);
+      });
     const store = jest
-      .requireActual<typeof LockBotRegistryStore>('../bots/registry-store')
+      .requireActual<typeof LockBotRegistryStore>('../bots/store-runtime')
       .getBotRegistryStore();
     jest.spyOn(store, 'loadForRead').mockResolvedValue(undefined);
     jest.spyOn(store, 'snapshot').mockReturnValue([
@@ -1164,7 +1298,59 @@ test('CAN-8697: a symlink, trailing-slash or `..` form of a tracked repository i
     expect(
       await ipc(IPC_CHANNELS.workspaceCheckAddFromFolder, { repoPath: alias }),
     ).toEqual({ status: 'already-tracked', workspaceId, owner: null });
+    // Main's reader, which the app advisor keeps, answers the same.
+    expect(await checkAddWorkspaceFromFolder({ repoPath: alias })).toEqual({
+      status: 'already-tracked',
+      workspaceId,
+      owner: null,
+    });
   }
+  // A Git checkout no project tracks.
+  const untracked = repository('untracked');
+  expect(
+    await ipc(IPC_CHANNELS.workspaceCheckAddFromFolder, {
+      repoPath: untracked,
+    }),
+  ).toEqual(await checkAddWorkspaceFromFolder({ repoPath: untracked }));
+  // start-page:resolve, answered by the daemon module, matches main's
+  // resolver for the projects main just recorded, with and without a page.
+  writeFileSync(
+    join(linkedTarget, 'canopy.json'),
+    JSON.stringify({
+      version: 1,
+      startPage: { kind: 'file', path: 'docs/START.md' },
+    }),
+  );
+  for (const projectId of ['aliased', 'linked-link']) {
+    const inMain = await resolveProjectStartPage({ projectId });
+    expect(await ipc(IPC_CHANNELS.startPageResolve, { projectId })).toEqual(
+      inMain,
+    );
+  }
+  expect(await resolveProjectStartPage({ projectId: 'linked-link' })).toEqual({
+    startPage: { kind: 'file', path: 'docs/START.md' },
+    source: 'source',
+  });
+  // Both IPC handlers sent through the daemon route, never main's readers.
+  expect(importCheckRoute).toHaveBeenCalledWith(untracked, null);
+  expect(startPageRoute).toHaveBeenCalledWith(
+    { projectId: 'linked-link' },
+    null,
+  );
+  // A route refusal is the IPC answer: nothing is read in process.
+  const refused = new Error('The background service is unavailable.');
+  importCheckRoute?.mockRejectedValueOnce(refused);
+  startPageRoute?.mockRejectedValueOnce(refused);
+  expect(
+    await rejection(
+      ipc(IPC_CHANNELS.workspaceCheckAddFromFolder, { repoPath: untracked }),
+    ),
+  ).toMatchObject({ message: refused.message });
+  expect(
+    await rejection(
+      ipc(IPC_CHANNELS.startPageResolve, { projectId: 'aliased' }),
+    ),
+  ).toMatchObject({ message: refused.message });
   expect(indexIds()).toEqual(ids);
 });
 
@@ -1476,6 +1662,105 @@ test('external import registers a Git folder without a manifest and a plain fold
   }
 });
 
+// CAN-9884: the seed an imported Codex chat continues from is sent back to
+// Codex, so its tool-call input is masked as the transcript's is (CAN-9834).
+test('an imported Codex chat whose tool call holds a token stores its reconstruction seed without the token', async () => {
+  const fixture = realpathSync(
+    mkdtempSync(join(homedir(), '.canopy-create-capture-')),
+  );
+  const savedCodexHome = process.env.CODEX_HOME;
+  // Built at runtime so the public-export credential scan sees no literal token.
+  const token = 'ghp_' + 'SEEDFAKEcan9884Abcdefghijklmnopqrstuvwx';
+  const command = `curl -H "Authorization: Bearer ${token}" https://api.github.com/user`;
+  // CAN-9886: no text pattern recognises it; its secret-named key masks it.
+  const plain = ['s3', 'cr3t', 'can9886'].join('');
+  try {
+    const folder = join(fixture, 'seed-notes');
+    mkdirSync(folder);
+    const codexHome = join(fixture, 'codex');
+    process.env.CODEX_HOME = codexHome;
+    const id = '01a16b49-4d4b-7460-aee8-869cae209884';
+    const file = writeRollout(codexHome, id, folder);
+    const timestamp = '2026-11-03T10:00:01.000Z';
+    const items = [
+      {
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_text', text: 'Call the API' }],
+      },
+      {
+        type: 'function_call',
+        name: 'shell',
+        arguments: JSON.stringify({
+          command: ['bash', '-lc', command],
+          token: [plain],
+          api_key: { value: plain },
+          env: { GITHUB_TOKEN: [plain] },
+        }),
+        call_id: 'call_9884',
+      },
+      { type: 'function_call_output', call_id: 'call_9884', output: '{}' },
+    ];
+    writeFileSync(
+      file,
+      `${readFileSync(file, 'utf8')}${items
+        .map((payload) =>
+          JSON.stringify({ timestamp, type: 'response_item', payload }),
+        )
+        .join('\n')}\n`,
+    );
+    const seeds = join(dataDir, 'codex-reconstruction-seeds', 'v1');
+    const before = new Set(existsSync(seeds) ? readdirSync(seeds) : []);
+    const scan = await discoverExternalProjects({ providers: ['codex'] });
+    const candidate = scan.candidates.find((c) => c.rootPath === folder);
+    const { results } = await importExternalProjects({
+      scanId: scan.scanId,
+      selections: [{ candidateId: candidate?.id ?? folder, importChats: true }],
+    });
+    expect(results).toMatchObject([
+      { status: 'imported', chatsImported: 1, chatsSkipped: 0 },
+    ]);
+
+    const [seedFile, ...others] = readdirSync(seeds).filter(
+      (name) => !before.has(name),
+    );
+    expect(others).toEqual([]);
+    const stored = readFileSync(join(seeds, seedFile), 'utf8');
+    expect(stored).not.toContain(token);
+    expect(stored).not.toContain(plain);
+    const seed: unknown = JSON.parse(stored);
+    const seedItems: unknown =
+      isRecord(seed) && Array.isArray(seed.items) ? seed.items : [];
+    const call: unknown = Array.isArray(seedItems) ? seedItems[1] : null;
+    expect(call).toMatchObject({ type: 'function_call', call_id: 'call_9884' });
+    const args: unknown =
+      isRecord(call) && typeof call.arguments === 'string'
+        ? JSON.parse(call.arguments)
+        : null;
+    expect(args).toEqual({
+      command: ['bash', '-lc', 'curl -H "Authorization: <redacted>'],
+      token: '<redacted>',
+      api_key: '<redacted>',
+      env: { GITHUB_TOKEN: '<redacted>' },
+    });
+    // The other items are kept as they were.
+    expect(seedItems).toMatchObject([items[0], {}, items[2]]);
+
+    // A seed written before masking is masked when it is read for Codex.
+    const legacy = JSON.stringify({ version: 1, items });
+    const legacyId = createHash('sha256').update(legacy).digest('hex');
+    writeFileSync(join(seeds, `${legacyId}.json`), legacy);
+    const read = await readCodexReconstructionSeed(legacyId);
+    expect(JSON.stringify(read)).not.toContain(token);
+    expect(JSON.stringify(read)).not.toContain(plain);
+    expect(read).toEqual(seedItems);
+  } finally {
+    if (savedCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = savedCodexHome;
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
 test("CAN-7777: App Advisor's tracked-plan reads refuse a paired task's ids as plans it can't read here, and read nothing", async () => {
   const real = mainAdvisorWorkspaceActionHost({ chatId: 'bot-chat' });
   const reads = jest.fn(() => Promise.reject(new Error('read a paired plan')));
@@ -1577,4 +1862,186 @@ test('quit inside a background clone job keeps its checkout and identity; a retr
     repoPath: '<root>/quit/gamma-2',
   });
   expect(readdirSync(destinationDir).sort()).toEqual(['gamma', 'gamma-2']);
+});
+
+test("CAN-9912 L6-3: a project's start page refresh re-reads its cached pages a few at a time and never reports stale pages as refreshed", async () => {
+  // After a start page save, the renderer re-reads every page it cached for
+  // the project over start-page:resolve (main's own window session).
+  let running = 0;
+  let peak = 0;
+  const refused = new Set(['wt-7', 'wt-150']);
+  const resolveProjectStartPage = jest.fn(
+    async (request: { projectId: string; worktreeId?: string }) => {
+      running += 1;
+      peak = Math.max(peak, running);
+      await new Promise((resolve) => setImmediate(resolve));
+      running -= 1;
+      if (request.worktreeId && refused.has(request.worktreeId))
+        throw new Error('The background service is unavailable.');
+      return {
+        startPage: { kind: 'file', path: 'docs/NEW.md' },
+        source: 'local',
+      };
+    },
+  );
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: { api: { resolveProjectStartPage } },
+  });
+  try {
+    const { useStartPageStore, START_PAGE_REFRESH_CONCURRENCY } =
+      await import('../../renderer/src/stores/startPageStore');
+    const old = {
+      startPage: { kind: 'file', path: 'docs/OLD.md' },
+      source: 'local',
+    } as const;
+    const cached: Record<string, typeof old> = { proj: old };
+    for (let index = 0; index < 200; index += 1)
+      cached[`proj:wt-${index}`] = old;
+    useStartPageStore.setState({ resolved: { ...cached, other: old } });
+
+    const refresh = useStartPageStore.getState().refreshProject('proj');
+    await expect(refresh).rejects.toThrow();
+    // Every cached page was asked again, a few at a time.
+    expect(resolveProjectStartPage).toHaveBeenCalledTimes(201);
+    expect(START_PAGE_REFRESH_CONCURRENCY).toBeLessThanOrEqual(8);
+    expect(peak).toBeLessThanOrEqual(START_PAGE_REFRESH_CONCURRENCY);
+    const { resolved } = useStartPageStore.getState();
+    // Answered pages are fresh; a page that could not be re-read is dropped,
+    // never kept as the pre-save answer; other projects are untouched.
+    expect(resolved['proj:wt-0']?.startPage).toEqual({
+      kind: 'file',
+      path: 'docs/NEW.md',
+    });
+    expect('proj:wt-7' in resolved).toBe(false);
+    expect('proj:wt-150' in resolved).toBe(false);
+    expect(resolved.other).toBe(old);
+
+    // With every page answered, the refresh resolves.
+    refused.clear();
+    resolveProjectStartPage.mockClear();
+    await expect(
+      useStartPageStore.getState().refreshProject('proj'),
+    ).resolves.toBeUndefined();
+    expect(resolveProjectStartPage).toHaveBeenCalledTimes(199);
+  } finally {
+    Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('CAN-9912 start page: a refused refresh read does not drop or report a page a newer read answered', async () => {
+  const OLD = {
+    startPage: { kind: 'file', path: 'docs/OLD.md' },
+    source: 'local',
+  } as const;
+  const NEW = {
+    startPage: { kind: 'file', path: 'docs/NEW.md' },
+    source: 'local',
+  } as const;
+  interface Call {
+    readonly key: string;
+    resolve(value: unknown): void;
+    reject(error: Error): void;
+  }
+  // One deferred reply per start-page:resolve call.
+  const calls: Call[] = [];
+  const resolveProjectStartPage = jest.fn(
+    (request: { projectId: string; worktreeId?: string }) =>
+      new Promise((resolve, reject) => {
+        calls.push({
+          key: request.worktreeId
+            ? `${request.projectId}:${request.worktreeId}`
+            : request.projectId,
+          resolve,
+          reject,
+        });
+      }),
+  );
+  const take = (key: string): Call => {
+    const index = calls.findIndex((call) => call.key === key);
+    expect(index).toBeGreaterThanOrEqual(0);
+    return calls.splice(index, 1)[0];
+  };
+  const turns = async (count = 20): Promise<void> => {
+    for (let turn = 0; turn < count; turn += 1)
+      await new Promise((resolve) => setImmediate(resolve));
+  };
+  const refused = (): Error =>
+    new Error('The background service is unavailable.');
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: { api: { resolveProjectStartPage } },
+  });
+  try {
+    const { useStartPageStore } =
+      await import('../../renderer/src/stores/startPageStore');
+    const store = useStartPageStore.getState();
+    useStartPageStore.setState({
+      resolved: { deck: OLD, 'deck:wt-0': OLD, 'deck:wt-1': OLD },
+    });
+
+    // The refresh re-reads all three; wt-1's reply is held open.
+    const refresh = store.refreshProject('deck');
+    await turns();
+    expect(calls.map((call) => call.key).sort()).toEqual([
+      'deck',
+      'deck:wt-0',
+      'deck:wt-1',
+    ]);
+    take('deck:wt-0').reject(refused());
+    await turns();
+    // A newer single read of wt-0, in the same epoch, answers NEW.
+    const single = store.refresh('deck', 'wt-0');
+    await turns();
+    take('deck:wt-0').resolve(NEW);
+    expect(await single).toEqual(NEW);
+    take('deck').resolve(NEW);
+    take('deck:wt-1').resolve(NEW);
+    // The older refused read neither drops that answer nor is reported.
+    await expect(refresh).resolves.toBeUndefined();
+    expect(useStartPageStore.getState().resolved['deck:wt-0']).toEqual(NEW);
+
+    // Mirror: a single read answers first, then the refresh's newer read of
+    // the same page is refused: that page is dropped and reported.
+    const first = store.refresh('deck', 'wt-0');
+    await turns();
+    take('deck:wt-0').resolve(NEW);
+    await first;
+    const again = store.refreshProject('deck');
+    await turns();
+    take('deck:wt-0').reject(refused());
+    take('deck').resolve(NEW);
+    take('deck:wt-1').resolve(NEW);
+    await expect(again).rejects.toThrow(
+      '1 start page(s) could not be refreshed',
+    );
+    expect('deck:wt-0' in useStartPageStore.getState().resolved).toBe(false);
+    expect(calls).toHaveLength(0);
+
+    // Refresh A's read of wt-0 is refused; a newer single read of it starts;
+    // refresh B moves the epoch before that read answers. A does not report
+    // the page the newer read answered.
+    useStartPageStore.setState({
+      resolved: { deck: OLD, 'deck:wt-0': OLD, 'deck:wt-1': OLD },
+    });
+    const a = store.refreshProject('deck');
+    await turns();
+    take('deck:wt-0').reject(refused());
+    await turns();
+    const late = store.refresh('deck', 'wt-0');
+    await turns();
+    const b = store.refreshProject('deck');
+    await turns();
+    take('deck:wt-0').resolve(NEW);
+    await late;
+    take('deck').resolve(NEW);
+    take('deck:wt-1').resolve(NEW);
+    await expect(a).resolves.toBeUndefined();
+    for (const key of ['deck', 'deck:wt-0', 'deck:wt-1'])
+      take(key).resolve(NEW);
+    await expect(b).resolves.toBeUndefined();
+    expect(calls).toHaveLength(0);
+  } finally {
+    Reflect.deleteProperty(globalThis, 'window');
+  }
 });

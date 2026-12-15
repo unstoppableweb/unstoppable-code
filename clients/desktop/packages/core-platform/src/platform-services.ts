@@ -9,7 +9,10 @@ import type {
 import { createPlatformPathServices } from './paths';
 import { createPowerServices, type PowerHostOptions } from './power';
 import { createSecureFileServices } from './secure-files';
-import { windowsProcessObserver } from './supervision/windows-process';
+import {
+  windowsProcessObserver,
+  windowsProcessTerminator,
+} from './supervision/windows-process';
 import { createSupervisionServices } from './supervision';
 
 interface HostPolicy {
@@ -84,6 +87,10 @@ export function createPlatformServices(
       platform === 'win32' && host.windowsProcessPath
         ? {
             windowsProcess: windowsProcessObserver(
+              host.windowsProcessPath,
+              host.ownedChildPath,
+            ),
+            windowsTerminate: windowsProcessTerminator(
               host.windowsProcessPath,
               host.ownedChildPath,
             ),

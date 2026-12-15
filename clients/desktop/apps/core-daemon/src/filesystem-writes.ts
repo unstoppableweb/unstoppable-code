@@ -32,8 +32,10 @@ export function asWriteScopeError(error: unknown): unknown {
 /** Trusted roots; the core's mutation fence admits each write before it reaches here. */
 export function createDaemonFilesystemWriteHost(
   resolveScope: FilesystemScopeResolver,
+  fileWriteLockDirectory?: string,
+  replaceScope?: Parameters<FilesystemScopeResolver>[0],
 ): FilesystemEntryMutationHost {
-  const roots: FilesystemEntryMutationHost['roots'] = async (scope) => {
+  const readRoots: FilesystemEntryMutationHost['roots'] = async (scope) => {
     try {
       const dependencies = await resolveScope(scope, 'directory');
       // As in Files read snapshots, visibility hides empty attachments, not trusted roots.
@@ -51,9 +53,17 @@ export function createDaemonFilesystemWriteHost(
       throw asWriteScopeError(error);
     }
   };
+  // Only a single replacement gets a scoped host. Its admission and target
+  // resolution need the same trusted catalog, with no host work in between.
+  // Never reuse a snapshot for a later instruction or another scope.
+  let snapshot: ReturnType<typeof readRoots> | undefined;
+  const roots: FilesystemEntryMutationHost['roots'] = (scope) =>
+    scope === replaceScope ? (snapshot ??= readRoots(scope)) : readRoots(scope);
   return {
     os: hostPlatformOperatingSystem(),
     roots,
+    // Shared with desktop main, so their replaces of one file serialize.
+    ...(fileWriteLockDirectory !== undefined && { fileWriteLockDirectory }),
     assertMutable: async (scope) => {
       // Admission is the core's mutation fence (CAN-4730 E2-G); this checks the root.
       await roots(scope);

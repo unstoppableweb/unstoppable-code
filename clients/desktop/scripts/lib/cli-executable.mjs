@@ -1,3 +1,5 @@
+import { isPeImageForArch } from './pe-signature.mjs';
+
 // Shared standalone CLI format validation. Release targets remain the
 // packager's responsibility; accepting ELF here does not enable an archive.
 export function assertCliExecutable(target, bytes, label) {
@@ -57,5 +59,27 @@ export function assertCliExecutable(target, bytes, label) {
   const machOMagics = new Set(['feedface', 'feedfacf', 'cefaedfe', 'cffaedfe']);
   if (!machOMagics.has(magic)) {
     throw new Error(`Expected Mach-O executable at ${label} (${target})`);
+  }
+}
+
+const NODE_SEA_FUSE = 'NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2';
+const ACTIVE_SEA_FUSE = Buffer.from(`${NODE_SEA_FUSE}:1`, 'ascii');
+const INACTIVE_SEA_FUSE = Buffer.from(`${NODE_SEA_FUSE}:0`, 'ascii');
+
+export function assertWin32PeImage(target, bytes, label) {
+  const arch = target.startsWith('win32-') ? target.slice('win32-'.length) : '';
+  if (!isPeImageForArch(bytes, arch))
+    throw new Error(
+      `Expected ${arch || target} PE32+ image at ${label} (${target})`,
+    );
+}
+
+export function assertActiveSeaExecutable(target, bytes, label) {
+  assertCliExecutable(target, bytes, label);
+  if (target === 'win32-arm64') assertWin32PeImage(target, bytes, label);
+  if (bytes.includes(INACTIVE_SEA_FUSE) || !bytes.includes(ACTIVE_SEA_FUSE)) {
+    throw new Error(
+      `SEA executable is missing active Node SEA fuse (${NODE_SEA_FUSE}:1) at ${label} (${target})`,
+    );
   }
 }

@@ -80,9 +80,8 @@ const environmentKey = z
  *
  * - `project`, `workspace-root` and `workspace-repo` run in that checkout
  *   with the worktree's data environment.
- * - `shared-container` runs in the container's run copy of `repoId` with
- *   exactly the declared `environmentKeys` the recipient assigned, and no
- *   other variable: the values stay on the worker.
+ * - `shared-container` is retired (CAN-10121). It still parses at version
+ *   1 so an older build's request reaches the host, which refuses it.
  * - `automation-home` is an automation If Command gate, run in the
  *   automation home with the login-shell environment; its scope is unused.
  */

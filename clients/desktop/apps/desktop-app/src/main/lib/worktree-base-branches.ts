@@ -103,6 +103,32 @@ async function getSingleRepoId(repoPath: string): Promise<string> {
   return basename(repoRoot);
 }
 
+/**
+ * The base branch of a single-repo worktree that tracks none: the remote
+ * default branch, else the local default. Reads Git only, never the
+ * workspace's tracked metadata.
+ */
+export async function resolveUntrackedBaseBranch(
+  repoPath: string,
+  options: { allowRemoteLookup?: boolean } = {},
+): Promise<string | null> {
+  const remoteDefaultBranch = nonemptyBranchName(
+    await resolveFreshDefaultBranch(repoPath, {
+      allowRemoteLookup: options.allowRemoteLookup,
+    }).catch(() => null),
+  );
+  if (remoteDefaultBranch) {
+    return remoteDefaultBranch;
+  }
+
+  const currentBranch = nonemptyBranchName(
+    await getCurrentBranch(repoPath).catch(() => null),
+  );
+  return getLocalDefaultBranch(repoPath, currentBranch ?? undefined).catch(
+    () => null,
+  );
+}
+
 async function resolveConfiguredBaseBranch(
   params: {
     projectId: string;
@@ -117,23 +143,9 @@ async function resolveConfiguredBaseBranch(
     if (state.trackedBaseBranch) {
       return state.trackedBaseBranch;
     }
-
-    const remoteDefaultBranch = nonemptyBranchName(
-      await resolveFreshDefaultBranch(params.repoPath, {
-        allowRemoteLookup: params.allowRemoteLookup,
-      }).catch(() => null),
-    );
-    if (remoteDefaultBranch) {
-      return remoteDefaultBranch;
-    }
-
-    const currentBranch = nonemptyBranchName(
-      await getCurrentBranch(params.repoPath).catch(() => null),
-    );
-    return getLocalDefaultBranch(
-      params.repoPath,
-      currentBranch ?? undefined,
-    ).catch(() => null);
+    return resolveUntrackedBaseBranch(params.repoPath, {
+      allowRemoteLookup: params.allowRemoteLookup,
+    });
   }
 
   let resolvedRepoId = params.repoId;

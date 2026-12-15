@@ -31,6 +31,7 @@ import type {
   StartMcpOAuthLoginResponse,
   StartDeviceMcpOAuthResult,
   McpOAuthAttemptKey,
+  McpScopeProjectsRead,
 } from '@canopy/execution-engine/types/mcp-servers';
 
 export type { McpServersAPI };
@@ -110,6 +111,13 @@ export function createMcpServersAPI(): McpServersAPI {
       id,
     ): Promise<AccountMcpUpstreamTool[]> =>
       ipcRenderer.invoke(MCP_SERVER_CHANNELS.LIST_ACCOUNT_UPSTREAM_TOOLS, id),
+    readScopeProjects: (request): Promise<McpScopeProjectsRead | null> =>
+      ipcRenderer.invoke(MCP_SERVER_CHANNELS.READ_SCOPE_PROJECTS, request),
+    excludeScopeClaimProjects: (request): Promise<void> =>
+      ipcRenderer.invoke(
+        MCP_SERVER_CHANNELS.EXCLUDE_SCOPE_CLAIM_PROJECTS,
+        request,
+      ),
     awaitAccountConnection: (
       id,
       options,

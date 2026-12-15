@@ -132,6 +132,12 @@ export function createChildServices(
           'XDG_RUNTIME_DIR',
         ])
           if (path.posix.isAbsolute(read(key) ?? '')) take(key);
+      // CAN-9913 PR 7.10c: the Git the desktop runs (its published or
+      // inherited override), as on Windows. Optional: a missing, relative or
+      // control-bearing value is omitted, never fatal; Git selection still
+      // validates it. PATH is unchanged.
+      const git = read('CANOPY_GIT_EXECUTABLE');
+      if (git && safe(git, absolute)) env.CANOPY_GIT_EXECUTABLE = git;
     }
     env.PATH = [...pathEntries, ...system].join(delimiter);
     return Object.freeze(env);

@@ -100,6 +100,12 @@ export const settingsBootstrapSchema = z.looseObject({
     billingEnabled: z.boolean(),
     digestsEnabled: z.boolean(),
     integrationsEnabled: z.boolean(),
+    /**
+     * This deployment offers GitHub for cloud work: the Git page
+     * (`/account/git`) is listed. Absent from servers before the page,
+     * which hides it (desktop still shows this computer's Git settings).
+     */
+    gitEnabled: z.boolean().optional(),
     /** Cloud managed delegation is on: the Delegation page is listed (CAN-7571). */
     delegationEnabled: z.boolean().optional(),
     /**

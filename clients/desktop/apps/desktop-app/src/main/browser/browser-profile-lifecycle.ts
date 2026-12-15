@@ -13,7 +13,7 @@ import { getBrowserProfileService } from './browser-profile-service';
 import { getBrowserService } from './browser-service-registry';
 import { readWorktreeStagedGitQuarantine } from './staged-git-quarantine';
 import { lstat } from 'node:fs/promises';
-import { getWorkspaceWorktreeDir } from '../lib/paths';
+import { resolveWorkspaceWorktreeDir } from '../lib/workspace-persistence';
 import { KeyedAsyncLock } from '../lib/keyed-async-lock';
 
 // Serialize admission, not disposal: a renderer save can need the archive lock
@@ -204,9 +204,14 @@ export async function settleFailedTaskBrowserRetirement(
       return;
     }
     if (staged?.teardown) return; // An incomplete quarantine requires the existing Git recovery path.
+    // Recovery can run before anything read this project's manifest, which
+    // names the checkout root; when it still can't, both roots are checked.
     try {
       await lstat(
-        getWorkspaceWorktreeDir(currentIds.projectId, currentIds.worktreeId),
+        await resolveWorkspaceWorktreeDir(
+          currentIds.projectId,
+          currentIds.worktreeId,
+        ),
       );
     } catch {
       return;

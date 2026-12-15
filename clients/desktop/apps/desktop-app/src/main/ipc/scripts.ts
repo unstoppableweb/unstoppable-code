@@ -1,4 +1,5 @@
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron';
+import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import {
   IPC_CHANNELS,
   type LoadWorktreeScriptRunsRequest,
@@ -6,6 +7,7 @@ import {
   type SaveWorkspacePlanDetectionRequest,
   type SaveWorkspaceRepoScriptsRequest,
   type SaveWorkspaceScriptsRequest,
+  type ScriptCompleteEvent,
   type ScriptRunRequest,
   type ScriptRunLogRequest,
   type ScriptRunLogResponse,
@@ -20,6 +22,7 @@ import {
   readScriptRunTail,
   runScript,
   stopScript,
+  stopWorktreeScripts,
 } from '../services/scripts-service';
 import { validateId } from '../lib/validation';
 import { registerIpcHandler } from './register';
@@ -39,7 +42,10 @@ import {
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import { rendererContentsOf } from '../lib/renderer-surface';
-import { withDaemonScriptRoute } from '../lib/daemon-script-route-context';
+import {
+  scriptRunHistoryCaller,
+  withDaemonScriptRoute,
+} from '../lib/daemon-script-route-context';
 import {
   selectDaemonScripts,
   type DaemonScriptRouteContext,
@@ -81,6 +87,10 @@ export function registerScriptHandlers(
           rendererContentsOf(window.webContents) === event.sender,
       ),
   });
+  const windowRunReader = (
+    event: IpcMainInvokeEvent,
+  ): CanopyCallerDescriptor | undefined =>
+    scriptRunHistoryCaller(runtime.resolveCaller(event));
   registerIpcHandler(
     IPC_CHANNELS.scriptRun,
     async (event, request: ScriptRunRequest): Promise<ScriptRunResponse> =>
@@ -123,16 +133,23 @@ export function registerScriptHandlers(
     async (
       event,
       request: ScriptStopRequest,
-    ): Promise<ScriptRunResponse | null> =>
-      stopScript(request, {
-        onRendererComplete: (complete) => {
+    ): Promise<ScriptRunResponse | null> => {
+      const options = {
+        onRendererComplete: (complete: ScriptCompleteEvent): void => {
+          if (event.sender.isDestroyed()) return;
           sendToWebContents(
             event.sender,
             IPC_CHANNELS.scriptComplete,
             complete,
           );
         },
-      }),
+      };
+      if (request.scriptKey === '' && windowRunReader(event) !== undefined) {
+        await stopWorktreeScripts(request, options);
+        return null;
+      }
+      return stopScript(request, options);
+    },
   );
 
   registerIpcHandler(
@@ -160,9 +177,10 @@ export function registerScriptHandlers(
   registerIpcHandler(
     IPC_CHANNELS.scriptLoadWorktreeRuns,
     async (
-      _event,
+      event,
       request: LoadWorktreeScriptRunsRequest,
-    ): Promise<ScriptRunSnapshot[]> => loadWorktreeScriptRuns(request),
+    ): Promise<ScriptRunSnapshot[]> =>
+      loadWorktreeScriptRuns(request, windowRunReader(event)),
   );
 
   // One script's latest run as its log tail, the read Portal's script log
@@ -171,17 +189,20 @@ export function registerScriptHandlers(
   registerIpcHandler(
     IPC_CHANNELS.scriptReadRunLog,
     async (
-      _event,
+      event,
       request: ScriptRunLogRequest,
     ): Promise<ScriptRunLogResponse> => {
       if (typeof request.scriptKey !== 'string' || !request.scriptKey) {
         throw new Error('scriptKey is required.');
       }
-      const { lines } = await readScriptRunTail({
-        projectId: request.projectId,
-        worktreeId: request.worktreeId,
-        scriptKey: request.scriptKey,
-      });
+      const { lines } = await readScriptRunTail(
+        {
+          projectId: request.projectId,
+          worktreeId: request.worktreeId,
+          scriptKey: request.scriptKey,
+        },
+        windowRunReader(event),
+      );
       return { lines };
     },
   );

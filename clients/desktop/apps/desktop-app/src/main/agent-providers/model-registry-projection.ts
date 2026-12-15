@@ -1,7 +1,5 @@
-import {
-  CanopyOperationError,
-  type CanopyQueryOptions,
-} from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { type CanopyQueryOptions } from '@canopy/core-runtime';
 import {
   WORKER_AGENT_GRANTS,
   type CanopyCallerDescriptor,

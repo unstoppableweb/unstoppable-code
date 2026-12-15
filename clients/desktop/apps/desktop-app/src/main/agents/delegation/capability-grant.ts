@@ -1,7 +1,7 @@
 import {
   selectHomeCapabilityOverlay,
   mergeHomeCapabilityOverlay,
-} from './home-overlay';
+} from '@canopy/desktop-shared/node/agent/delegation/home-overlay';
 import type {
   AgentDelegationSpawnRequest,
   DelegationCapabilityChoice,
@@ -29,7 +29,7 @@ import type { DelegationCapabilityDiscovery } from '@canopy/desktop-shared/node/
 import { resolveEffectivePluginSelectionRefs } from '../../plugins/plugin-resolver';
 import { resolveEffectiveChatPluginSelections } from '../../plugins/global-plugin-overlay';
 import { pluginDefaultsWorkspaceId } from '../../plugins/plugin-defaults-revision';
-import type { AgentSessionOptions } from '../types';
+import type { AgentSessionOptions } from '@canopy/core-runtime/node/agent/session';
 import type {
   DelegationCapabilityLayer,
   DelegationCapabilityItemResult,
@@ -39,7 +39,7 @@ import type {
 import {
   DelegationAgentCapabilityError,
   delegationCapabilitySkipReason,
-} from './agent-capability-error';
+} from '@canopy/desktop-shared/node/agent/delegation/agent-capability-error';
 import {
   delegationCapabilityRefKey,
   type DelegationCapabilityCatalog,
@@ -169,6 +169,10 @@ export async function resolveRootCallerCapabilities(
       projectId: owner.projectId,
       worktreeId: owner.worktreeId,
       chatId: owner.chatId,
+      // An automation's sub-agents load no more than it does (CAN-10104).
+      ...(owner.accountResolution === 'unattended'
+        ? { accountResolution: owner.accountResolution }
+        : {}),
     },
     owner.applyGlobalPluginDefaults === true,
   );

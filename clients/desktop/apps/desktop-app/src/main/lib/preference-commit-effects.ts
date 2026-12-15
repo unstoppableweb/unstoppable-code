@@ -4,6 +4,7 @@ import { trackDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work
 import { markGlobalApprovalRulesChanged } from '../approvals/rule-revisions';
 import { applyOneWindowChoice } from './one-window-switch';
 import type { PreferenceNativeEffects } from './preference-native-effects';
+import type { ObservedClaudeModForeignEffect } from './preferences-domain-port';
 import { broadcastPreferencesChanged } from './preferences-broadcast';
 import { publishCommittedPreferences } from './preferences-committed';
 import { commitSuggestionsGate } from './suggestions-gate';
@@ -46,7 +47,8 @@ export interface ForeignPreferenceCommit extends DomainPreferenceChange {
   readonly revision: number;
   readonly changedKeys: ReadonlySet<string>;
   /**
-   * False while saves are queued over it: approval authority stays
+   * False while saves are queued over it, or while what is served was read
+   * before a global approval rule commit: approval authority stays
    * unconfirmed. Asked when the commit applies, in write order.
    */
   readonly confirmsAuthority?: () => boolean;
@@ -55,6 +57,11 @@ export interface ForeignPreferenceCommit extends DomainPreferenceChange {
    * process's saves, so `next` can predate them.
    */
   readonly latest?: () => DomainValues;
+  /**
+   * Claude Mod host effects captured on discovery, preserved independently of
+   * any later own write that merged before the foreign commit consumer ran.
+   */
+  readonly claudeModEffect?: ObservedClaudeModForeignEffect;
 }
 
 export type PreferenceHostEffectInput = {
@@ -81,7 +88,9 @@ export type PreferenceCommitChange = PreferenceCommitEffectInput & {
 export type ForeignPreferenceCommitChange = Extract<
   PreferenceCommitChange,
   { readonly origin: 'foreign' }
->;
+> & {
+  readonly claudeModEffect?: ObservedClaudeModForeignEffect;
+};
 
 /** This computer's half of the commit effects. */
 export interface PreferenceCommitHost {
@@ -180,7 +189,7 @@ export async function settleDomainPreferenceCommit({
     // All admitted writers invalidate in serialized commit order. A late
     // discovery or sign-in cannot restore a disconnected model catalog.
     const { retireAntigravityConnection } =
-      await import('../antigravity/connection-generation');
+      await import('@canopy/core-runtime/node/agent/providers/antigravity');
     // The generation changes before this commit settles. A disconnect
     // notifies running delegates synchronously; they stop themselves.
     retireAntigravityConnection(next.googleSubscriptionDisconnected === true);
@@ -376,9 +385,58 @@ export function applyForeignCommitOrdered(
   registeredHost?.applyCommitOrdered(commit);
 }
 
+/**
+ * Decide whether a foreign preferences commit changed Claude Mod consent state
+ * so active Claude sessions reload even when a daemon-side mutation settles
+ * asynchronously (e.g. after a lost instruction reply or from another client).
+ */
+function claudeModReloadEffectForForeignCommit(
+  commit: ForeignPreferenceCommitChange,
+): ObservedClaudeModForeignEffect | null {
+  const admissionsChanged = commit.changedKeys.has('claudeModAdmissions');
+  const disabledChanged = commit.changedKeys.has('claudeModsDisabled');
+  if (!admissionsChanged && !disabledChanged) return null;
+
+  const prevAdmissions = commit.previous.claudeModAdmissions ?? [];
+  const nextAdmissions = commit.next.claudeModAdmissions ?? [];
+  const nextByPlugin = new Map(
+    nextAdmissions.map((entry) => [entry.pluginId, entry.contentDigest]),
+  );
+  const anyRemovedOrChanged = prevAdmissions.some(
+    (entry) => nextByPlugin.get(entry.pluginId) !== entry.contentDigest,
+  );
+  const sessionModRemoved = prevAdmissions.some(
+    (entry) =>
+      entry.pluginId.endsWith('@claude-session') &&
+      !nextByPlugin.has(entry.pluginId),
+  );
+  const killSwitchEnabled =
+    disabledChanged && commit.next.claudeModsDisabled === true;
+
+  return {
+    reload: disabledChanged || anyRemovedOrChanged ? 'all' : 'skipped',
+    bumpConsentEpoch: sessionModRemoved || killSwitchEnabled,
+  };
+}
+
 /** After the write queue: the corrective focus-shortcut write waits on it. */
 export async function applyForeignHostEffects(
   commit: ForeignPreferenceCommitChange,
 ): Promise<void> {
+  const modEffect =
+    commit.claudeModEffect ?? claudeModReloadEffectForForeignCommit(commit);
+  if (modEffect !== null) {
+    if (
+      modEffect.bumpConsentEpoch &&
+      modEffect.consentEpochAlreadyBumped !== true
+    ) {
+      const { bumpClaudeModConsentEpoch } =
+        await import('@canopy/desktop-shared/node/claude/claude-mod-consent-epoch');
+      bumpClaudeModConsentEpoch();
+    }
+    const { reloadClaudeChatsForModChange } =
+      await import('./claude-mod-admission-service');
+    await reloadClaudeChatsForModChange(modEffect.reload);
+  }
   await registeredHost?.applyCommitEffects(commit);
 }

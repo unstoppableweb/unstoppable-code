@@ -79,7 +79,7 @@ export interface PipelineLocalMetadata {
    * CAN-5479: the authority the chat action of the automation that owns this
    * pipeline set when main last generated it. An agent-originated run of
    * exactly that revision keeps it, where D11 would refuse it; an agent's
-   * update converts back with it, never with a hand-edited pipeline's.
+   * update keeps it only while the content is the same (CAN-9959).
    * Written by main alone, never from a request body; a person's own save
    * of the pipeline clears it.
    */

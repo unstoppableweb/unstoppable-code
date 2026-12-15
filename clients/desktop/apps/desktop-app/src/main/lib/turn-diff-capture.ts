@@ -17,7 +17,13 @@ import {
   diffTreeObjects,
   setGitTreeSnapshotRuntime,
 } from './git-tree-snapshot';
-import { persistTurnRefThroughWorker } from '../canopy-runtime/worker-git-local-mutations-dispatch';
+import {
+  WORKER_GIT_TURN_REF_MAX_PAIR_START_TREES,
+  WorkerGitCheckoutScopeSchema,
+  WorkerGitObjectIdSchema,
+} from '@canopy/protocol/canopy-core';
+import { routeCoreTurnRefPersist } from '../canopy-runtime/daemon-checkout-write-route';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { getResolvedGitExecutableForSpawn } from './git-executable';
 import { mapWithConcurrency } from './concurrency';
 
@@ -133,16 +139,51 @@ async function captureRepoTree(
   projectId: string,
   worktreeId: string,
   pairStartTrees?: readonly string[],
+  repoId?: string,
 ): Promise<string> {
   const treeSha = await captureWorkingTreeSha(repoPath);
-  await persistTurnRefThroughWorker(
-    repoPath,
-    projectId,
+  // CAN-9912 G2b: main never writes a turn ref. Where the daemon does not
+  // take the write, the ref is refused and not written; the diff is still
+  // captured, and only a remote pair read of this turn is refused.
+  const refused = new CanopyOperationError({
+    kind: 'unavailable',
+    message: "This turn's snapshot wasn't recorded by the background service.",
+    retry: { kind: 'never' },
+  });
+  const parsedScope = WorkerGitCheckoutScopeSchema.safeParse({
+    workspaceId: projectId,
     worktreeId,
-    treeSha,
-    undefined,
-    pairStartTrees,
-  );
+    ...(repoId ? { repoId } : {}),
+  });
+  const treeOk = WorkerGitObjectIdSchema.safeParse(treeSha).success;
+  const pairsOk =
+    pairStartTrees === undefined ||
+    (pairStartTrees.length <= WORKER_GIT_TURN_REF_MAX_PAIR_START_TREES &&
+      pairStartTrees.every(
+        (tree) => WorkerGitObjectIdSchema.safeParse(tree).success,
+      ));
+  try {
+    if (!(parsedScope.success && treeOk && pairsOk)) throw refused;
+    await routeCoreTurnRefPersist(
+      {
+        scope: parsedScope.data,
+        treeSha,
+        ...(pairStartTrees?.length
+          ? { pairStartTrees: [...pairStartTrees] }
+          : {}),
+      },
+      () => Promise.reject(refused),
+    );
+  } catch (error) {
+    if (error !== refused) throw error;
+    // eslint-disable-next-line no-console
+    console.warn('[turn-diff-capture] turn ref not written', {
+      workspaceId: projectId,
+      worktreeId,
+      ...(repoId && { repoId }),
+      error,
+    });
+  }
   return treeSha;
 }
 
@@ -150,9 +191,10 @@ async function captureRepoSnapshot(
   repoPath: string,
   projectId: string,
   worktreeId: string,
+  repoId?: string,
 ): Promise<{ treeSha: string; headCommitSha?: string }> {
   const [treeSha, headCommitSha] = await Promise.all([
-    captureRepoTree(repoPath, projectId, worktreeId),
+    captureRepoTree(repoPath, projectId, worktreeId, undefined, repoId),
     captureHeadCommitSha(repoPath),
   ]);
   return {
@@ -205,6 +247,7 @@ async function captureTurnStartInContext(
           entry.repoPath,
           projectId,
           worktreeId,
+          entry.repoId,
         );
         return {
           repoPath: entry.repoPath,
@@ -315,6 +358,7 @@ async function diffAgainstTurnStart(
           previousEnd === undefined
             ? [repo.treeSha]
             : [repo.treeSha, previousEnd],
+          repo.repoId,
         );
         const label = (file: ChangedFileInfo): ChangedFileInfo => ({
           ...file,
@@ -379,6 +423,11 @@ async function diffAgainstTurnStart(
           }),
     };
   } catch (error: unknown) {
+    // This end has no saved tree (e.g. its turn ref was refused during a
+    // daemon outage), so the previous end is no longer a wake's baseline:
+    // diffing from it would file this turn's edits under the next wake. The
+    // next end diffs only from the turn's start and becomes the new baseline.
+    lastEndTrees.delete(startSnapshot);
     // eslint-disable-next-line no-console
     console.error(
       '[turn-diff-capture] failed to capture turn end diff:',

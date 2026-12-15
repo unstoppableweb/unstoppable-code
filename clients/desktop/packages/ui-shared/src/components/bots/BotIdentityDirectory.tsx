@@ -9,9 +9,10 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
-import type {
-  BotColor,
-  BotGlyph as BotGlyphValue,
+import {
+  botGlyphColor,
+  type BotColor,
+  type BotGlyph as BotGlyphValue,
 } from '@canopy/protocol/bot-glyph';
 import {
   isBotLive,
@@ -113,9 +114,9 @@ export function useBotIdentity(botId: string | undefined): BotIdentity | null {
   return identity;
 }
 
-/** The identity color of a glyph; the default glyph has none, so no tint. */
+/** The identity color of a glyph; the default mark and images tint nothing. */
 export function botTintColor(glyph: BotGlyphValue): BotColor | null {
-  return glyph.kind === 'default' ? null : glyph.color;
+  return botGlyphColor(glyph);
 }
 
 /**

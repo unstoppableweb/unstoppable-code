@@ -34,7 +34,7 @@ import {
 import {
   isHelperNoBillingSourceError,
   type HelperNoBillingSourceProvider,
-} from '../agents/helper-no-billing-source';
+} from '@canopy/desktop-shared/node/agent/helper-no-billing-source';
 import {
   isGatewayOnlyModel,
   resolveGatewayModelEntry,

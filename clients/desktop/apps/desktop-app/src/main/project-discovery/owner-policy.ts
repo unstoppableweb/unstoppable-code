@@ -1,5 +1,5 @@
 import { isAbsolute } from 'node:path';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type {
   ProjectOwnerContext,
   SidebarItem,

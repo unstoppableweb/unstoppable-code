@@ -1,4 +1,4 @@
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   PIPELINE_GRANTS,
   type CanopyCallerDescriptor,

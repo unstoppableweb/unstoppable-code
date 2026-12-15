@@ -7,6 +7,7 @@ import { PrStatusBar } from '@/components/github/PrStatusBar';
 import { WorktreeLaunchButton } from '@/components/activity/WorktreeLaunchButton';
 import { CollapsedTitlebarToggle } from '@/components/sidebar/CollapsedTitlebarToggle';
 import { WorkspaceLayoutControls } from '@/components/panels/WorkspaceLayoutControls';
+import { DesktopLiveShareButton } from '@/live-share/DesktopLiveShareButton';
 
 export interface WorktreeTopBarProps {
   projectId: string;
@@ -60,10 +61,16 @@ export const WorktreeTopBar = memo(function WorktreeTopBar({
         <WorktreeLaunchButton projectId={projectId} worktreeId={worktreeId} />
       }
       trailingAccessory={
-        <WorkspaceLayoutControls
-          projectId={projectId}
-          worktreeId={worktreeId}
-        />
+        <>
+          <DesktopLiveShareButton
+            projectId={projectId}
+            worktreeId={worktreeId}
+          />
+          <WorkspaceLayoutControls
+            projectId={projectId}
+            worktreeId={worktreeId}
+          />
+        </>
       }
     />
   );

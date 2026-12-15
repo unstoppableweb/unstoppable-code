@@ -79,6 +79,24 @@ export function previewApprovalTargetLabel(
   return { text, truncated };
 }
 
+/**
+ * An app action's own plain words, for every surface that names a request
+ * without showing its card. Null for any other request. The action name and
+ * raw input stay behind the card's Details.
+ */
+export function appActionApprovalWords(
+  pending: Pick<ApprovalPromptRequest, 'title' | 'description' | 'details'>,
+): string | null {
+  if (
+    pending.details.kind !== 'tool' ||
+    pending.details.presentation !== 'app-action'
+  )
+    return null;
+  return pending.description
+    ? `${pending.title} ${pending.description}`
+    : pending.title;
+}
+
 /** The one-line context an arrival announcement names after the title. */
 function approvalAnnouncementContext(
   details: ApprovalPromptRequest['details'],
@@ -110,8 +128,12 @@ function approvalAnnouncementContext(
  * then the command, path, or tool on one bounded line.
  */
 export function approvalAnnouncementText(
-  pending: Pick<ApprovalPromptRequest, 'title' | 'details'>,
+  pending: Pick<ApprovalPromptRequest, 'title' | 'description' | 'details'>,
 ): string {
+  const words = appActionApprovalWords(pending);
+  // Whole but for the card's own budget: the access it asks for comes last.
+  if (words !== null)
+    return `Approval needed: ${previewApprovalContent(words).text}`;
   const titlePreview = previewApprovalTargetLabel(pending.title);
   const title = `Approval needed: ${titlePreview.text}${titlePreview.truncated ? '…' : ''}`;
   const context = approvalAnnouncementContext(pending.details).trim();

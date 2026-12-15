@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import {
   APP_ADVISOR_PROJECT_ID,
@@ -166,6 +166,9 @@ function normalizeEntry(value: unknown): UsageLimitedChatEntry | null {
     ...(value.accountProxyAutoResumeSuppressed === true
       ? { accountProxyAutoResumeSuppressed: true }
       : {}),
+    ...(typeof value.usageResumeAutoArmedAt === 'number'
+      ? { usageResumeAutoArmedAt: value.usageResumeAutoArmedAt }
+      : {}),
     ...(typeof value.accountProxyConnectionId === 'string' &&
     value.accountProxyConnectionId
       ? { accountProxyConnectionId: value.accountProxyConnectionId }
@@ -234,13 +237,11 @@ function enqueueWrite(
     };
     const filePath = getUsageLimitedChatsFilePath();
     await mkdir(dirname(filePath), { recursive: true });
-    if (strict) {
-      await writeFileAtomically(filePath, JSON.stringify(next, null, 2), {
-        encoding: 'utf8',
-      });
-    } else {
-      await writeFile(filePath, JSON.stringify(next, null, 2), 'utf8');
-    }
+    // CAN-10174 rule D: always replaced whole, so a read outside this chain
+    // sees the old file or the new one, never a partial one.
+    await writeFileAtomically(filePath, JSON.stringify(next, null, 2), {
+      encoding: 'utf8',
+    });
   };
   // Run `attempt` regardless of whether the prior write succeeded or failed,
   // then catch so `writeChain` (and the promise returned to the caller) is
@@ -254,6 +255,89 @@ function enqueueWrite(
   return strict ? pending : next;
 }
 
+const usageLimitRecordedListeners = new Set<
+  (target: UsageLimitedChatTarget) => void
+>();
+
+/**
+ * CAN-10174: told after each usage-limit record's write settles. A listener
+ * runs synchronously and must not await, so it never holds the record back.
+ */
+export function subscribeUsageLimitRecorded(
+  listener: (target: UsageLimitedChatTarget) => void,
+): () => void {
+  usageLimitRecordedListeners.add(listener);
+  return () => {
+    usageLimitRecordedListeners.delete(listener);
+  };
+}
+
+function sameInterruption(
+  entry: UsageLimitedChatEntry,
+  target: UsageLimitedChatTarget,
+  interruption: { detectedAt: number; userMessageId?: string },
+): boolean {
+  return (
+    sameTarget(entry, target) &&
+    entry.detectedAt === interruption.detectedAt &&
+    entry.interruptedUserMessageId === interruption.userMessageId
+  );
+}
+
+/**
+ * CAN-10174 rule B: claims this exact interruption for its Bot's setting,
+ * decided from the stored file inside the write chain. True only for the one
+ * claim that stamped it; a stamped, newer or missing interruption is false.
+ * Rejects when the claim could not be saved.
+ */
+export async function claimUsageResumeAutoArm(
+  target: UsageLimitedChatTarget,
+  interruption: { detectedAt: number; userMessageId: string },
+  armedAt: number,
+): Promise<boolean> {
+  let claimed = false;
+  await enqueueWrite(
+    (entries) =>
+      entries.map((entry) => {
+        if (
+          !sameInterruption(entry, target, interruption) ||
+          entry.usageResumeAutoArmedAt !== undefined
+        )
+          return entry;
+        claimed = true;
+        return { ...entry, usageResumeAutoArmedAt: armedAt };
+      }),
+    true,
+  );
+  return claimed;
+}
+
+/**
+ * CAN-10174 R2: undoes the claim of this exact interruption, after the
+ * Bot's setting was turned off and its check deleted, so turning it on
+ * again arms the stop again. A newer interruption keeps its own claim.
+ * Rejects when the release could not be saved.
+ */
+export async function releaseUsageResumeAutoArm(
+  target: UsageLimitedChatTarget,
+  interruption: { detectedAt: number; userMessageId: string },
+): Promise<void> {
+  await enqueueWrite(
+    (entries) =>
+      entries.map((entry) => {
+        if (
+          !sameInterruption(entry, target, interruption) ||
+          entry.usageResumeAutoArmedAt === undefined
+        )
+          return entry;
+        const released = { ...entry };
+        delete released.usageResumeAutoArmedAt;
+        return released;
+      }),
+    true,
+  );
+}
+
 export async function recordUsageLimitedChat(
   entry: UsageLimitedChatEntry,
 ): Promise<void> {
@@ -261,10 +345,29 @@ export async function recordUsageLimitedChat(
     ...entry,
     worktreeId: currentWorktreeId(entry),
   };
-  await enqueueWrite((entries) => [
-    ...entries.filter((e) => !sameTarget(e, currentEntry)),
-    currentEntry,
-  ]);
+  await enqueueWrite((entries) => {
+    // The same interruption recorded again keeps its claim (rule B).
+    const claim = entries.find((e) =>
+      sameInterruption(e, currentEntry, {
+        detectedAt: currentEntry.detectedAt,
+        userMessageId: currentEntry.interruptedUserMessageId,
+      }),
+    )?.usageResumeAutoArmedAt;
+    return [
+      ...entries.filter((e) => !sameTarget(e, currentEntry)),
+      claim === undefined
+        ? currentEntry
+        : { ...currentEntry, usageResumeAutoArmedAt: claim },
+    ];
+  });
+  if (!currentEntry.resumeReason || currentEntry.resumeReason === 'usage_limit')
+    for (const listener of usageLimitRecordedListeners) {
+      try {
+        listener(currentEntry);
+      } catch {
+        // A listener never fails the record.
+      }
+    }
   // A usage limit is the purest form of "you are the blocker": the agent cannot
   // make progress until a human switches accounts or waits out the reset.
   // `app_shutdown` is excluded — that is the app stopping, not the user being
@@ -341,7 +444,7 @@ function startedAfter(
  * later interruption.
  */
 export async function recordInterruptedChats(
-  entries: InterruptedChatRecord[],
+  entries: readonly InterruptedChatRecord[],
 ): Promise<void> {
   const currentEntries = entries.map((entry) => ({
     ...entry,

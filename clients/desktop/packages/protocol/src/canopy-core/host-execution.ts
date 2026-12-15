@@ -20,6 +20,14 @@ import { boundedRecord } from './bounded-record';
  */
 export const CANOPY_HOST_EXECUTION_MEMBER = '_execution';
 
+/** The recovery controls a daemon serves for the runs it started (CAN-9910 S3). */
+export const CANOPY_PIPELINE_CONTROL_OPERATIONS = Object.freeze([
+  'worker.pipeline.execution.resume',
+  'worker.pipeline.execution.retry',
+  'worker.pipeline.matrixJob.retry',
+  'worker.pipeline.matrixVariant.cancel',
+] as const);
+
 /**
  * The operations whose request envelope admits `_execution`: the
  * `worker.git.*` operations whose Git children run with the forwarded
@@ -38,6 +46,9 @@ export const CANOPY_HOST_EXECUTION_OPERATIONS: ReadonlySet<string> = new Set([
   'worker.git.branch.publication.get',
   // CAN-4729: its change-set reads run with the repository reads' environment.
   'worker.git.diff.get',
+  // CAN-8939: the review patch's lazy fetch runs with the repository reads'
+  // environment, as Electron main's does; the other review reads run no fetch.
+  'core.review.get',
   'worker.git.checkout',
   'worker.git.branch.create',
   'worker.git.branch.rename',
@@ -52,13 +63,45 @@ export const CANOPY_HOST_EXECUTION_OPERATIONS: ReadonlySet<string> = new Set([
   'worker.git.worktree.add',
   'worker.git.worktree.remove',
   'worker.git.worktree.prune',
+  // CAN-9912: remaining checkout/remote Git writes run with the forwarded environment.
+  'worker.git.checkout.file.revert',
+  'worker.git.checkout.snapshot.restore',
+  'worker.git.checkout.turnRef.persist',
+  'worker.git.checkout.reset',
+  'worker.git.checkout.clean',
+  'worker.git.checkout.paths.restore',
+  'worker.git.checkout.paths.remove',
+  'worker.git.patch.apply',
+  'worker.git.remote.attach',
+  // CAN-9912: repository shadows run non-interactive with the forwarded environment.
+  'worker.git.checkout.repoShadow.ensure',
+  'worker.git.checkout.repoShadow.reconcile',
   // CAN-5087: keyed, but `_execution` is outside params, so a keyed repeat joins the running execution and never runs it with another environment.
   'worker.script.execute',
+  // CAN-3166: keyed manual hook run carries the worktree child environment in `_execution`; a keyed repeat joins the running execution.
+  'core.initiatedWork.hookRun.start',
   // CAN-5086: a pipeline start carries its launch in pipelineLaunch; keyed, but a keyed replay never runs a launch again.
   'worker.pipeline.execution.start',
   // CAN-5095: an owner request's answer carries its capabilities in pipelineOwnerValues.
   // CAN-5771: the owner's settlement carries its host-local values; idempotency inherent, so a repeat answers already_settled.
   'worker.pipeline.hostRequest.respond',
+  // CAN-9910 S3: a recovery control carries its freshly redeemed secrets in
+  // pipelineControl; keyed, but its receipt binds the params only, so a keyed
+  // repeat replays the outcome and never runs the control with other secrets.
+  ...CANOPY_PIPELINE_CONTROL_OPERATIONS,
+  // CAN-9909 P1: the Ollama operations that may start `ollama serve` or search
+  // the login PATH run with main's child environment; the reads and writes
+  // are inherent or idempotency none, so nothing replays a stale environment.
+  'core.ollama.state.get',
+  'core.ollama.models.refresh',
+  'core.ollama.model.install',
+  'core.ollama.model.remove',
+  'core.ollama.configuration.set',
+  'core.ollama.executablePath.set',
+  'core.ollama.installation.detect',
+  'core.ollama.install',
+  'core.ollama.server.prepare',
+  'core.ollama.environment.refresh',
 ]);
 
 /** Bounds well below one 8 MiB frame and macOS `ARG_MAX`. */
@@ -513,25 +556,57 @@ export const CanopyHostExecutionSchema = z.strictObject({
   pipelineOwnerValues: WorkerPipelineOwnerValuesSchema.optional(),
   /** Only {@link CANOPY_HOST_EXECUTION_MEMBER_OPERATIONS}.pipelineHostStep accepts it (CAN-5771). */
   pipelineHostStep: WorkerPipelineHostStepValuesSchema.optional(),
+  /**
+   * A recovery control's execution secrets, redeemed by the owner for this
+   * control only (CAN-9910 S3): the daemon never replays a launch's earlier
+   * secrets, so a rotated or revoked secret is not reused.
+   */
+  pipelineControl: z
+    .strictObject({
+      secretEnv: CanopyChildEnvironmentSchema,
+      /** The run's current public environment, as the app's own resume uses. */
+      env: CanopyChildEnvironmentSchema.optional(),
+      /**
+       * The Codex app-server profile resolved for this control, secrets
+       * included. A run keeps no earlier profile, so a Codex step of a
+       * control without one does not start.
+       */
+      codexEnvironment: z
+        .strictObject({
+          environment: CanopyChildEnvironmentSchema,
+          logicalWorkspaceEnvironmentId: z.string().min(1).max(512),
+        })
+        .optional(),
+      /**
+       * The owner admitted no new start: a variant cancel is recorded, and a
+       * run it would have continued stays paused for a later Resume.
+       */
+      holdPaused: z.literal(true).optional(),
+    })
+    .optional(),
 });
 
 /**
- * The one operation that accepts each `_execution` member besides
+ * The operations that accept each `_execution` member besides
  * `childEnvironment`, and the refusal any other operation answers (CAN-5771).
  * A member missing here is refused everywhere.
  */
 export const CANOPY_HOST_EXECUTION_MEMBER_OPERATIONS = Object.freeze({
   pipelineLaunch: Object.freeze({
-    operation: CANOPY_PIPELINE_LAUNCH_OPERATION,
+    operations: [CANOPY_PIPELINE_LAUNCH_OPERATION],
     refusal: 'This operation does not accept a pipeline launch.',
   }),
   pipelineOwnerValues: Object.freeze({
-    operation: CANOPY_PIPELINE_OWNER_VALUES_OPERATION,
+    operations: [CANOPY_PIPELINE_OWNER_VALUES_OPERATION],
     refusal: 'This operation does not accept pipeline owner values.',
   }),
   pipelineHostStep: Object.freeze({
-    operation: 'worker.pipeline.hostRequest.respond',
+    operations: ['worker.pipeline.hostRequest.respond'],
     refusal: 'This operation does not accept host step values.',
+  }),
+  pipelineControl: Object.freeze({
+    operations: CANOPY_PIPELINE_CONTROL_OPERATIONS,
+    refusal: 'This operation does not accept workflow control secrets.',
   }),
 } as const);
 

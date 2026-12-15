@@ -2,6 +2,7 @@ import type {
   PersistedChatBlock,
   PersistedChatMessage,
 } from '@canopy/desktop-shared/types';
+import { redactToolCallInput } from '@canopy/agent-transcript/lib/tool-call-input-redaction';
 import { isRecord } from '../lib/type-guards';
 import {
   firstUserText,
@@ -139,7 +140,7 @@ function contentMessages(
     type: 'tool_use',
     toolUseId,
     toolName,
-    input,
+    input: redactToolCallInput(input),
   });
   if (state.status === 'completed' || state.status === 'error') {
     const isError = state.status === 'error';

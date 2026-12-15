@@ -11,6 +11,7 @@ import {
   projectClaudeTranscriptEventToMessage,
   stripClaudeTranscriptInlineAttachments,
 } from '../integration/claude-terminal-transcript-sync';
+import { redactToolCallInput } from '@canopy/agent-transcript/lib/tool-call-input-redaction';
 import { isRecord } from '../lib/type-guards';
 import { summarizeTitle } from './claude-discovery';
 
@@ -129,6 +130,7 @@ export async function projectClaudeTranscriptFile(
   const warnings: string[] = [];
   let title: string | null = null;
   const messages: PersistedChatMessage[] = [];
+  const toolNames = new Map<string, string>();
   for (const record of records) {
     if (record.type === 'ai-title' && typeof record.aiTitle === 'string') {
       title ??= summarizeTitle(record.aiTitle);
@@ -142,7 +144,7 @@ export async function projectClaudeTranscriptFile(
     const { event, attachmentPaths, hadAttachments } = options.attachmentsDir
       ? await extractAttachments(record, options.attachmentsDir, warnings)
       : stripAttachments(record);
-    const message = projectClaudeTranscriptEventToMessage(event, {
+    const message = projectClaudeTranscriptEventToMessage(event, toolNames, {
       hasExtractedAttachments: hadAttachments,
     });
     if (!message) continue;
@@ -373,7 +375,7 @@ function codexToolCallMessage(
     type: 'tool_use',
     toolUseId: callId,
     toolName: name,
-    input: codexToolCallInput(payload),
+    input: redactToolCallInput(codexToolCallInput(payload)),
   };
   return { id, role: 'assistant', timestamp, blocks: [block] };
 }

@@ -48,6 +48,29 @@ export interface WorkEntryRemovalConfirmation {
 }
 
 /**
+ * Why a Work Entry cannot be archived, deleted or migrated right now, or
+ * undefined. The one renderer read of the removal rule (CAN-9781): every row,
+ * menu and confirmation that offers those actions asks it, on every window.
+ * A chat in this entry with live managed delegates keeps the entry working
+ * (and unremovable) even after its own turn ended. Cowork chats key as
+ * `(workspaceId, workEntryId)`.
+ */
+export function useWorkEntryRemovalDisabledReason(
+  workspaceId: string,
+  entryId: string,
+): string | undefined {
+  const hasLiveDelegates = useDelegationActivityStore((state) =>
+    selectWorktreeHasLiveDelegates(state, workspaceId, entryId),
+  );
+  const hasLiveProviderWork = useLiveBackgroundTaskStore((state) =>
+    selectWorktreeProviderBlocksClose(state, workspaceId, entryId),
+  );
+  return removalBlockedReason(
+    hasLiveDelegates ? 'delegates' : hasLiveProviderWork ? 'background' : null,
+  );
+}
+
+/**
  * A Work Entry's Archive or Delete confirmation: the open dialog, the live
  * work that blocks removal, and the re-check that runs before the entry is
  * removed. One definition for the sidebar's chat rows and the More page's
@@ -86,17 +109,9 @@ export function useWorkEntryRemovalConfirmation({
       ]);
   }, [confirmingRemoval, entryId, workspaceId]);
 
-  // A chat in this entry with live managed delegates keeps the entry working
-  // (and unremovable) even after its own turn ended. Cowork chats key as
-  // `(workspaceId, workEntryId)`.
-  const hasLiveDelegates = useDelegationActivityStore((state) =>
-    selectWorktreeHasLiveDelegates(state, workspaceId, entryId),
-  );
-  const hasLiveProviderWork = useLiveBackgroundTaskStore((state) =>
-    selectWorktreeProviderBlocksClose(state, workspaceId, entryId),
-  );
-  const removalDisabledReason = removalBlockedReason(
-    hasLiveDelegates ? 'delegates' : hasLiveProviderWork ? 'background' : null,
+  const removalDisabledReason = useWorkEntryRemovalDisabledReason(
+    workspaceId,
+    entryId,
   );
   useEffect(() => {
     if (removalDisabledReason === undefined) setRemovalCheckReason(undefined);

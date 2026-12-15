@@ -47,6 +47,15 @@ export interface CloudAccountAuthoritySnapshot {
   readonly credentialGeneration: number;
   readonly sessionExpired: boolean;
   readonly provenance?: CloudAccountProvenance;
+  /**
+   * The authority's own decision that this generation's credential is
+   * refused: an expired session, a recorded rejected or forbidden outcome,
+   * or a refusal not yet durable (its write queued, busy or failed), from a
+   * broker/sign-in refusal or a probe's own rejected or forbidden result
+   * until a newer probe accepts the credential. Nothing may be sent under
+   * it; absent when the credential is not refused.
+   */
+  readonly credentialRefused?: true;
 }
 
 export type CloudAccountAuthorityRead =
@@ -244,6 +253,28 @@ export function createCloudAccountAuthority(options: {
   const unverifiedDigests = new Map<string, number>();
   // Refusal takes effect even when its durable write is queued or busy.
   const pendingRefusals = new Map<number, number>();
+  // A probe's explicit refusal (rejected or forbidden) of a credential, by
+  // digest: effective before its write is admitted or lands, until a newer
+  // probe accepts the credential.
+  const probeRefusals = new Map<string, number>();
+  function refuseByProbe(
+    record: CloudAccountRecord,
+    probe: CloudAccountSessionProbe,
+  ): void {
+    const digest = cloudAccountCredentialDigest(record.apiKey);
+    probeRefusals.set(
+      digest,
+      Math.max(probe.sequence, probeRefusals.get(digest) ?? -1),
+    );
+  }
+  function acceptByProbe(
+    record: CloudAccountRecord,
+    probe: CloudAccountSessionProbe,
+  ): void {
+    const digest = cloudAccountCredentialDigest(record.apiKey);
+    if (probe.sequence > (probeRefusals.get(digest) ?? -1))
+      probeRefusals.delete(digest);
+  }
   // Per generation, the newest observation whose policy save did not commit:
   // the stored policy may be older than what Cloud answered.
   const unavailablePolicyGenerations = new Map<number, number>();
@@ -296,6 +327,7 @@ export function createCloudAccountAuthority(options: {
       probe.sequence > (unverifiedDigests.get(digest) ?? -1)
     )
       unverifiedDigests.delete(digest);
+    if (proof.credential === 'accepted') acceptByProbe(record, probe);
   }
   const invalidateCustody = (): void => {
     for (const listener of invalidationListeners) emit(listener);
@@ -504,11 +536,22 @@ export function createCloudAccountAuthority(options: {
     const current = await held();
     if (current.kind !== 'ok') return current;
     const { record, credentialGeneration } = current.document;
+    const view = effective(current.document);
+    const stored = current.document.provenance;
+    const refused =
+      view.sessionExpired ||
+      pendingRefusals.has(credentialGeneration) ||
+      (record !== null &&
+        probeRefusals.has(cloudAccountCredentialDigest(record.apiKey))) ||
+      (stored?.credentialGeneration === credentialGeneration &&
+        (stored.credential === 'rejected' ||
+          stored.credential === 'forbidden'));
     return {
       kind: 'ok',
       record,
       credentialGeneration,
-      ...effective(current.document),
+      ...view,
+      ...(refused ? { credentialRefused: true as const } : {}),
     };
   }
 
@@ -1164,6 +1207,9 @@ export function createCloudAccountAuthority(options: {
     ): Promise<CloudAccountRejectionResult> => {
       if (outcome !== 'accepted' && session.isCurrent(probe)) {
         distrust(expected, probe);
+        // An explicit refusal is effective now, not once its write lands.
+        if (outcome === 'rejected' || outcome === 'forbidden')
+          refuseByProbe(expected, probe);
         accountChanged();
       }
       return serial(async (): Promise<CloudAccountRejectionResult> => {
@@ -1196,7 +1242,10 @@ export function createCloudAccountAuthority(options: {
         if (saved.kind !== 'committed') return saved;
         // Acceptance alone can still withdraw membership and policy.
         if (outcome === 'accepted')
-          settleAndNotify(current.document, saved.document, () => false);
+          settleAndNotify(current.document, saved.document, () => {
+            acceptByProbe(record, probe);
+            return false;
+          });
         return { kind: 'recorded' };
       });
     },

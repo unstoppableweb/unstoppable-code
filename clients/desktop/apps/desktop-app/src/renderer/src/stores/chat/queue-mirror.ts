@@ -195,6 +195,9 @@ export function hostQueueViewsToQueuedMessages(
       message.heldRemoteSenderLabel
         ? { heldRemoteSenderLabel: message.heldRemoteSenderLabel }
         : {}),
+      ...(message.waitingReason === 'steer_unavailable' && message.steerRefusal
+        ? { steerRefusal: message.steerRefusal }
+        : {}),
       ...(message.retryable === true ? { retryable: true } : {}),
       ...(message.retryBlockedReason
         ? { retryBlockedReason: message.retryBlockedReason }

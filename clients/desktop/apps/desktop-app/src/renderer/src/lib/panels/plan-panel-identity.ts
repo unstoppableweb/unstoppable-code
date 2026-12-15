@@ -97,8 +97,8 @@ export function planDiagramSeed(plan: PlanPanelSource): ContentPanelSeed {
 }
 
 /**
- * Whether a project can host plan panels. Plans belong to code worktrees
- * (including a shared-container recipient's read-only view); Cowork, Bots,
+ * Whether a project can host plan panels. Plans belong to code worktrees;
+ * Cowork, Bots,
  * and the legacy plan-explore chat scope have no tracked plans.
  */
 export function isPlanPanelScope(projectId: string): boolean {

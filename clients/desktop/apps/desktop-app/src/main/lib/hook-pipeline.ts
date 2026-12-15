@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { OperationCancelRefusedError } from '@canopy/core-runtime/node/operations';
+import { OperationCancelRefusedError } from '@canopy/core-runtime/node/operations/service';
 import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import type { HookQueueHost } from '@canopy/core-runtime/node/initiated-work';
 import { getHookQueue } from './hook-initiated-work';
@@ -60,7 +60,7 @@ import { getStoredPipelineBySource } from '../pipelines/pipeline-service';
 import {
   getCreatedAt,
   getProjectPipelineId,
-  loadProjectPipelineFromDisk,
+  loadProjectPipelineWithinBounds,
 } from '../pipelines/project-pipeline-discovery';
 import {
   startPipelineExecutionFromMain,
@@ -167,6 +167,7 @@ interface QueuedHookPipelineInvocation {
   recoveryOrder?: number;
   recovering: boolean;
   cancelPending: boolean;
+  cancellationCleanup?: Promise<void>;
   starting: boolean;
   projectId: string;
   worktreeId: string;
@@ -317,7 +318,7 @@ async function resolveHookPipeline(args: {
   }
 
   const [content, fileStats] = await Promise.all([
-    loadProjectPipelineFromDisk(validated.data.filePath),
+    loadProjectPipelineWithinBounds(args.cwd, validated.data.filePath),
     stat(validated.data.filePath),
   ]);
   const relativeFilePath = path
@@ -538,6 +539,16 @@ async function drainOnce(): Promise<void> {
     let marked: 'started' | 'ended';
     try {
       marked = await getHookQueue().markStarting(invocation.operationId);
+      if (marked === 'ended') {
+        if (
+          invocation.cancellationCleanup ||
+          (await getHookQueue().reconcileCancelledPipeline(
+            invocation.operationId,
+            invocation.queueId,
+          ))
+        )
+          await completeCancellation(invocation);
+      }
     } catch (error) {
       invocation.starting = false;
       suppressActiveCountDrain = true;
@@ -553,7 +564,8 @@ async function drainOnce(): Promise<void> {
       return;
     }
     if (marked === 'ended') {
-      queuedHookPipelines.shift();
+      // A cancellation event may already have removed this invocation.
+      if (queuedHookPipelines[0] === invocation) queuedHookPipelines.shift();
       releaseExecutionReservation(invocation.options.executionId);
       continue;
     }
@@ -889,6 +901,30 @@ export async function launchHookPipeline(args: {
   };
 }
 
+function reportCancellation(invocation: QueuedHookPipelineInvocation): void {
+  if (invocation.cancelled) return;
+  invocation.cancelled = true;
+  emitQueueEvent(invocation, {
+    type: 'cancelled',
+    queueId: invocation.queueId,
+  });
+}
+
+function completeCancellation(
+  invocation: QueuedHookPipelineInvocation,
+): Promise<void> {
+  // A replay can arrive while either the original reply or a drain's
+  // readback is still pending. All three join the same cleanup.
+  return (invocation.cancellationCleanup ??= getHookQueue()
+    .removeCancelledPipelinePayload(invocation.queueId)
+    .then(() => {
+      const index = queuedHookPipelines.indexOf(invocation);
+      if (index >= 0) queuedHookPipelines.splice(index, 1);
+      reportCancellation(invocation);
+      scheduleDrain();
+    }));
+}
+
 export async function cancelQueuedHookPipeline(
   queueId: string,
 ): Promise<boolean> {
@@ -897,6 +933,7 @@ export async function cancelQueuedHookPipeline(
   );
   if (
     !invocation ||
+    invocation.cancelPending ||
     invocation.starting ||
     isExecutionReservedBy(invocation.options.executionId, 'pipeline-start')
   )
@@ -906,18 +943,19 @@ export async function cancelQueuedHookPipeline(
     await invocation.admission;
     if (!invocation.operationId)
       throw new Error('The queued workflow was not recorded.');
-    await getHookQueue().finishCancelled(invocation.operationId, queueId);
-  } catch (error) {
+    if (
+      !(await getHookQueue().cancelQueuedPipeline(
+        invocation.operationId,
+        queueId,
+      ))
+    )
+      return false;
+    await completeCancellation(invocation);
+    return true;
+  } finally {
     invocation.cancelPending = false;
     scheduleDrain();
-    throw error;
   }
-  const index = queuedHookPipelines.indexOf(invocation);
-  if (index >= 0) queuedHookPipelines.splice(index, 1);
-  invocation.cancelled = true;
-  emitQueueEvent(invocation, { type: 'cancelled', queueId });
-  scheduleDrain();
-  return true;
 }
 
 async function hasPipelineExecutionState(
@@ -1044,6 +1082,9 @@ export function registerHookPipelineQueueHost(
       invocation.operationId = ref.operationId;
       invocation.recoveryOrder = reservation.recoveryOrder;
       invocation.recovering = true;
+      // The daemon records queued after recovery. Cancel waits for that
+      // transition just as a new invocation waits for admission.
+      invocation.admission = released;
       invocation.enqueuedAt = payload.enqueuedAt;
       const index = queuedHookPipelines.findIndex(
         (entry) =>
@@ -1087,6 +1128,20 @@ export function registerHookPipelineQueueHost(
       }
       return { status: 'lost' };
     },
+    cancelled(ref): void {
+      const invocation = queuedHookPipelines.find(
+        (entry) =>
+          entry.queueId === ref.queueId &&
+          entry.operationId === ref.operationId,
+      );
+      if (!invocation) return;
+      void completeCancellation(invocation).catch((error: unknown) => {
+        logMainProcessWarn(
+          '[hook-pipeline] Could not clear a cancelled workflow.',
+          error,
+        );
+      });
+    },
     cancel(ref): Promise<void> {
       const reservation = recoveringHookPipelines.get(ref.queueId);
       if (reservation) {
@@ -1114,8 +1169,7 @@ export function registerHookPipelineQueueHost(
         );
       if (invocation) {
         queuedHookPipelines.splice(index, 1);
-        invocation.cancelled = true;
-        emitQueueEvent(invocation, { type: 'cancelled', queueId: ref.queueId });
+        reportCancellation(invocation);
         scheduleDrain();
       }
       return Promise.resolve();

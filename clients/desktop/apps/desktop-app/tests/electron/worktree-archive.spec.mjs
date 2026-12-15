@@ -401,18 +401,50 @@ test('shared rail stays current during continuous snapshot invalidations', async
 
     await electronApp.evaluate(({ ipcMain }) => {
       const channel = 'desktop:session-snapshot';
+      const delaySnapshot = async (invoke, event, ...args) => {
+        const snapshot = await invoke(event, ...args);
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        return snapshot;
+      };
+      globalThis.__restoreRailFreshness?.();
+      const b2Override = globalThis.__CANOPY_E2E_B2_OVERRIDE__;
+      if (b2Override && typeof b2Override.overrideInvoke === 'function') {
+        const restore = b2Override.overrideInvoke(
+          channel,
+          (forward, event, ...args) => delaySnapshot(forward, event, ...args),
+        );
+        let restored = false;
+        globalThis.__restoreRailFreshness = () => {
+          if (restored) return;
+          restored = true;
+          try {
+            restore();
+          } finally {
+            delete globalThis.__restoreRailFreshness;
+          }
+        };
+        return;
+      }
       // Electron has no public handler getter; retain real captures, delaying only replies.
       const original = ipcMain._invokeHandlers.get(channel);
       if (!original) throw new Error('Missing snapshot handler');
+      const wrapped = (event, ...args) =>
+        delaySnapshot(original, event, ...args);
       ipcMain.removeHandler(channel);
-      ipcMain.handle(channel, async (event, ...args) => {
-        const snapshot = await original(event, ...args);
-        await new Promise((resolve) => setTimeout(resolve, 300));
-        return snapshot;
-      });
+      ipcMain.handle(channel, wrapped);
+      const installed = ipcMain._invokeHandlers.get(channel);
+      let restored = false;
       globalThis.__restoreRailFreshness = () => {
-        ipcMain.removeHandler(channel);
-        ipcMain.handle(channel, original);
+        if (restored) return;
+        restored = true;
+        try {
+          if (ipcMain._invokeHandlers.get(channel) === installed) {
+            ipcMain.removeHandler(channel);
+            ipcMain.handle(channel, original);
+          }
+        } finally {
+          delete globalThis.__restoreRailFreshness;
+        }
       };
     });
     await window.evaluate(() => {

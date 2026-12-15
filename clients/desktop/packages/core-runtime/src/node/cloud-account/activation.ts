@@ -1,15 +1,32 @@
-/**
- * Production selection (CAN-6997). Mike accepted the split design in q-43;
- * Keep off until managed macOS/Linux survival qualifies and generation fences
- * become required for provision/disconnect (including version-skewed clients).
- */
-export const CLOUD_ACCOUNT_AUTHORITY_ACTIVATION_SELECTED: boolean = false;
+import type { PlatformOperatingSystem } from '../../platform/platform-services';
 
-/** E2E qualification never selects production or a runtime writer reclaim. */
+/**
+ * Production selection (CAN-6997), per platform. The daemon holds the Cloud
+ * account on every platform: provision and disconnect require the generation
+ * fence (CAN-9094), only the launching desktop's proven peer may seed it, and
+ * handlers reach Cloud through the request port (`request-port.ts`).
+ */
+export const CLOUD_ACCOUNT_AUTHORITY_ACTIVATION_PLATFORMS: Readonly<
+  Record<PlatformOperatingSystem, boolean>
+> = {
+  darwin: true,
+  linux: true,
+  win32: true,
+};
+
+/**
+ * Production selection: a boolean literal, as the route census reads it
+ * (scripts/core-daemon-census/daemon-routes.mjs, activation families). It is
+ * true because every platform above is selected; core-runtime reads no host
+ * platform (check:platform-boundary). Turning a platform off above means
+ * setting this false too, until per-platform callers pass their own OS.
+ */
+export const CLOUD_ACCOUNT_AUTHORITY_ACTIVATION_SELECTED: boolean = true;
+
+/** E2E builds keep their lanes' runtime opt-in instead of production selection. */
 declare const __CANOPY_E2E__: boolean | undefined;
 
 export const CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED: boolean =
-  CLOUD_ACCOUNT_AUTHORITY_ACTIVATION_SELECTED ||
-  (typeof __CANOPY_E2E__ !== 'undefined' &&
-    __CANOPY_E2E__ &&
-    process.env.CANOPY_E2E_DAEMON_CLOUD_ACCOUNT === '1');
+  typeof __CANOPY_E2E__ !== 'undefined' && __CANOPY_E2E__
+    ? process.env.CANOPY_E2E_DAEMON_CLOUD_ACCOUNT === '1'
+    : CLOUD_ACCOUNT_AUTHORITY_ACTIVATION_SELECTED;

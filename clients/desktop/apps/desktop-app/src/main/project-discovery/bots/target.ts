@@ -30,6 +30,7 @@ import {
 } from '../../lib/project-owner';
 import { getWorkspaceContextService } from '../../lib/workspace-context-service';
 import type { BotChatReadContext } from '../chat-target';
+import { chatTurnOutcomes } from '@canopy/core-runtime/node/chat/state/services/chat-event-projection';
 import { DiscoveryError } from '../errors';
 import type { ProjectDiscoveryCaller } from '../index';
 import { readProjectEntries } from '../sources';
@@ -209,6 +210,7 @@ async function bindBotRead(
       tab,
       snapshot,
       row,
+      turnOutcomes: chatTurnOutcomes(tab),
     };
     return await admitBotEffect(admission, () => ({
       admission,

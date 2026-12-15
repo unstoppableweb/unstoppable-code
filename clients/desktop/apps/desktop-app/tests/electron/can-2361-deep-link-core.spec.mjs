@@ -51,6 +51,47 @@ test('cold argv waits for startup consent before opening its destination', async
   }
 });
 
+// CAN-10111: onboarding and a share landing are modal overlays on one layer.
+// A link that lands while onboarding is open waits for it to close, so the
+// landing never takes onboarding's clicks, and then shows; the link is kept.
+test('a share link opened during onboarding waits until onboarding closes', async () => {
+  const { electronApp, userDataDir } = await launchCanopy({
+    freshOnboarding: true,
+    applicationArgs: [`${BRAND_SCHEME}://share/skills/${UUID}`],
+    env: {
+      CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
+        'canopy-desktop-split-step-onboarding': true,
+      }),
+    },
+  });
+  try {
+    const window = await electronApp.firstWindow();
+    const primary = window.getByTestId('onboarding-primary-action');
+    // Main holds the link until the terms, the first step's Get started.
+    await expect(primary).toHaveText(/^Get started/);
+    await primary.click();
+    await expect
+      .poll(() =>
+        window.evaluate(
+          () =>
+            window.__canopyNavigationTestApi?.getPendingShareInstall() ?? null,
+        ),
+      )
+      .toEqual({ entity: 'skill', externalId: UUID, intent: 'install' });
+    // A plain click: a landing over onboarding would intercept it.
+    await expect(primary).toHaveText(/^Next/);
+    await expect(window.getByTestId('deep-link-share-landing')).toHaveCount(0);
+    await primary.click();
+    await expect(primary).toHaveText(/^Skip/);
+    await expect(window.getByTestId('deep-link-share-landing')).toHaveCount(0);
+    await primary.click();
+    await expect(primary).toHaveCount(0);
+    await expect(window.getByTestId('deep-link-share-landing')).toBeVisible();
+  } finally {
+    await closeCanopy(electronApp, userDataDir);
+  }
+});
+
 test('warm second-instance routes with modeled minimized state while the real window stays hidden', async () => {
   const { electronApp, userDataDir } = await launchCanopy();
   let model;

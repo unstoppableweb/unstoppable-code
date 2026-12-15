@@ -29,11 +29,7 @@ export interface SettingsDestinationOptions {
   readonly scrollTo?: string;
 }
 
-type HostedAccountPage =
-  | 'account'
-  | 'integrations'
-  | 'notifications'
-  | 'profile';
+type HostedAccountPage = 'account' | 'git' | 'notifications' | 'profile';
 
 function openSettingsDestination(
   hostedPage: HostedAccountPage,
@@ -65,11 +61,20 @@ export function openCloudAccountSettings(
   openSettingsDestination('account', 'account', options);
 }
 
-/** GitHub and Linear on this computer. */
-export function openIntegrationSettings(
+/** The GitHub sign-in, with this computer's Git settings. */
+export function openGitHubSettings(
   options: SettingsDestinationOptions = {},
 ): void {
-  openSettingsDestination('integrations', 'account', options);
+  openSettingsDestination('git', 'git', options);
+}
+
+/** The Linear key and agent access. A local tab in every layout. */
+export function openLinearSettings(
+  options: SettingsDestinationOptions = {},
+): void {
+  const navigation = useNavigationStore.getState();
+  if (options.scrollTo === undefined) navigation.openSettings('linear');
+  else navigation.openSettings('linear', { scrollTo: options.scrollTo });
 }
 
 /** In-app, OS and promotional notification settings. */
@@ -87,17 +92,20 @@ export function openPersonalCatalogSettings(
 }
 
 /**
- * Where copy should send someone for the cloud account or GitHub and
- * Linear, matching the rail they will see. A hook so the copy follows the
- * rail when the hosted client changes after first render.
+ * Where copy should send someone for the cloud account, matching the rail
+ * they will see. A hook so the copy follows the rail when the hosted client
+ * changes after first render. Linear is its own tab in every layout
+ * (`LINEAR_SETTINGS_LOCATION`).
  */
-export function useSettingsLocationLabel(
-  kind: 'account' | 'integrations',
-): string {
-  // Without hosted settings both are sections of the Providers page.
-  if (!useHostedSettingsAvailable()) return 'Settings → Providers';
-  return kind === 'account' ? 'Settings → Account' : 'Settings → Connections';
+export function useCloudAccountSettingsLocation(): string {
+  // Without hosted settings the cloud account is a section of Providers.
+  return useHostedSettingsAvailable()
+    ? 'Settings → Account'
+    : 'Settings → Providers';
 }
+
+/** Where copy sends someone to add their Linear key. */
+export const LINEAR_SETTINGS_LOCATION = 'Settings → Linear';
 
 // ---------------------------------------------------------------------------
 // Hosted pages with a web fallback

@@ -1,11 +1,15 @@
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import * as path from 'node:path';
 import {
   createCanopyDispatcher,
   CanopyOperationError,
 } from '@canopy/core-runtime';
+import { DAEMON_LEASE_REQUIRED_MESSAGE } from '@canopy/core-runtime/runtime/errors';
 import {
+  CANOPY_INSTRUCTION_DEFINITIONS,
+  CoreWorkspaceRepoRulesApplyErrorSchema,
   PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
+  PIPELINE_DEFINITION_QUERY_DEFINITIONS,
   PIPELINE_GRANTS,
   type CanopyCallerDescriptor,
   type PipelineDefinitionImportParams,
@@ -15,6 +19,10 @@ import {
   BROWSER_CONTROLLER_CHANNELS,
   REMOTE_COMMAND_CHANNELS,
 } from '@canopy/protocol/remote-control/channels';
+import {
+  createCorePipelineDefinitionHandlers,
+  pipelineDefinitionReplayKey,
+} from '@canopy/core-runtime/node/pipeline';
 import type * as ImportModule from '../daemon-pipeline-definition-import';
 import type { DaemonPipelineOwnerImportClient } from '../daemon-pipeline-definition-import';
 import {
@@ -22,13 +30,46 @@ import {
   type ElectronDaemonClient,
 } from '../electron-daemon-host';
 import { INTERFACE_RELAY_ALLOWLIST } from '../renderer-relay/interface-allowlist.generated';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
+import {
+  createDaemonWorkspaceMetadataRoute,
+  registerDaemonWorkspaceMetadataRoute,
+  type DaemonWorkspaceMetadataClient,
+} from '../../lib/daemon-workspace-metadata-route';
+import { createOrgMemberMultiRepoSync } from '../../lib/org-member-multi-repo-sync';
+import { readWorkspaceConfig } from '../../lib/workspace-persistence';
+import type * as WorkspaceRepositories from '../../lib/workspace-repositories';
 import { CanopyClientError } from '@canopy/core-client';
+import {
+  createDaemonWorkspaceTypeConvertRoute,
+  DAEMON_WORKSPACE_TYPE_CONVERT_PLATFORMS,
+  mayHaveBeenConverted,
+  registerDaemonWorkspaceTypeConvertRoute,
+  routeWorkspaceSingleRepoConversion,
+  type DaemonWorkspaceTypeConvertClient,
+} from '../../lib/daemon-workspace-type-convert-route';
 import { ScriptHookSettingsRefusedError } from '@canopy/core-runtime/node/w5/workspace-metadata/settings';
 import type { CoreWorkspaceHooksUpdateParams } from '@canopy/protocol/canopy-core';
-import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
+import {
+  IPC_CHANNELS,
+  SHARED_CONTAINER_VIEWER_PROJECT_ID,
+} from '@canopy/desktop-shared/types';
+import {
+  decodeIpcAppError,
+  formatIpcLegacyError,
+} from '@canopy/protocol/app-errors/ipc-rejection';
+import {
+  createDaemonWorkspaceRepoRulesRoute,
+  daemonWorkspaceRepoRulesRoute,
+  DAEMON_WORKSPACE_REPO_RULES_PLATFORMS,
+  registerDaemonWorkspaceRepoRulesRoute,
+  type DaemonWorkspaceRepoRulesClient,
+} from '../../lib/daemon-workspace-repo-rules-route';
+import { composeWorktreeRepoRules } from '../../repo-rules/host';
+import { registerIpcHandler } from '../../ipc/register';
+import { registerRepoRulesHandlers } from '../../ipc/repo-rules';
 import {
   createDaemonHookSettingsRoute,
   DAEMON_HOOK_SETTINGS_PLATFORMS,
@@ -38,9 +79,85 @@ import {
   type DaemonHookSettingsRoute,
   type DaemonHookSettingsRouteOptions,
 } from '../../lib/daemon-hook-settings-route';
+import {
+  createDaemonWorkspaceScriptsRoute,
+  DAEMON_WORKSPACE_SCRIPTS_PLATFORMS,
+  registerDaemonWorkspaceScriptsRoute,
+  routeWorkspaceScriptsUpdate,
+  type DaemonWorkspaceScriptsClient,
+  type DaemonWorkspaceScriptsRoute,
+  type DaemonWorkspaceScriptsRouteOptions,
+} from '../../lib/daemon-workspace-scripts-route';
+import {
+  DAEMON_SPEECH_MODELS_PLATFORMS,
+  createDaemonSpeechModelsRoute,
+  registerDaemonSpeechModelsRoute,
+  type DaemonSpeechModelsClient,
+} from '../../voice/daemon-speech-models-route';
+import { createCoreDictationAdapter } from '../core-dictation-adapter';
+import { createCoreVoiceAdapter } from '../core-voice-adapter';
+import {
+  VOICE_DICTATION_PREFERENCE_KEYS,
+  assertVoiceDictationPreferencesDaemonOwned,
+  setVoiceDictationDaemonOwnershipOverrideForTests,
+  updatePreferencesFileWithPrevious,
+} from '../../lib/preferences-store';
+import { isDaemonPreferencesWriter } from '@canopy/core-runtime/node/preferences/daemon-writer-row';
+import {
+  RELEASE_SPEECH_MODEL_BASE_URL,
+  resolveSpeechModelBaseUrl,
+} from '@canopy/core-runtime/node/dictation';
+import { W5CommitRefusedError } from '@canopy/core-runtime/node/w5/commit-log/errors';
+import { W5RevisionConflictError } from '@canopy/core-runtime/node/w5/commit-log-file-store';
+import type { CoreWorkspaceScriptsUpdateParams } from '@canopy/protocol/canopy-core';
+import {
+  createDaemonHookPauseRoute,
+  DAEMON_HOOK_PAUSE_PLATFORMS,
+  type DaemonHookPauseClient,
+} from '../../lib/daemon-hook-pause-route';
+import {
+  createDaemonWorktreeSettingsRoute,
+  DAEMON_WORKTREE_SETTINGS_PLATFORMS,
+  registerDaemonWorktreeSettingsRoute,
+  routeCoworkSettingsUpdate,
+  routeWorkspaceRetentionUpdate,
+  routeWorktreeMove,
+  routeWorktreeUpdate,
+  WORKTREE_SETTINGS_DAEMON_UNAVAILABLE_CODE,
+  type DaemonWorktreeSettingsClient,
+} from '../../lib/daemon-worktree-settings-route';
+import {
+  createDaemonOperationListRoute,
+  registerDaemonOperationListRoute,
+  routeOperationList,
+  type DaemonOperationListClient,
+  type DaemonOperationListRoute,
+  type DaemonOperationListRouteOptions,
+} from '../../lib/daemon-operation-list-route';
+import { registerDesktopDaemonOperationListRoute } from '../electron-daemon-operation-access';
+import type * as RuntimeAccess from '../desktop-runtime-access';
+import {
+  listPipelineExecutionControls,
+  listPipelineExecutionInitiatedRuns,
+} from '../../pipelines/pipeline-worker-dispatch';
+import { PipelineTransientRetries } from '../../pipelines/transient-error-retry-scheduler';
+import { CORE_PIPELINE_CONTROL_KIND } from '@canopy/core-runtime/node/pipeline';
+import type * as DaemonAccess from '../electron-daemon-access';
+import type * as DaemonHealth from '../electron-daemon-health';
+import { markUnreachable } from '../electron-daemon-connection';
+import {
+  CORE_INITIATED_WORK_RUN_KIND,
+  OPERATION_GRANTS,
+} from '@canopy/protocol/canopy-core';
+import type * as Operations from '@canopy/core-runtime/node/operations';
+import type {
+  CoreOperationListParams,
+  CoreOperationListResult,
+} from '@canopy/protocol/canopy-core';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../desktop-runtime-identity';
 import { projectedWorkspaceGuardedCommands } from '../workspace-guarded-dispatch';
 import {
+  projectedWorkspaceMetadataCommands,
   runWorkspaceMetadataProjection,
   takeWorkspaceMetadataProjection,
   WorkspaceMetadataProjectionAnswered,
@@ -59,6 +176,45 @@ import {
   PIPELINE_DEFINITION_DESKTOP_CALLER,
   PIPELINE_DEFINITION_REMOTE_CONTROL_CALLER,
 } from '../pipeline-definition-dispatch';
+import { createDaemonWorkspaceContextStore } from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
+import { encodeStoredWorkspaceItemId } from '@canopy/core-runtime/node/workspace/workspace-item-ids';
+import type { CanopyClientStreamFrame } from '@canopy/core-client';
+import {
+  CORE_WORKSPACE_ITEM_IMPORT_INLINE_MAX_BYTES,
+  type CoreWorkspaceContextEvent,
+  type CoreWorkspaceContextSetParams,
+  type CoreWorkspaceContextSnapshot,
+  type CoreWorkspaceContextSyncAccountParams,
+  type CoreWorkspaceItem,
+  type CoreWorkspaceItemDeleteParams,
+  type CoreWorkspaceItemDeleteResult,
+  type CoreWorkspaceItemGetParams,
+  type CoreWorkspaceItemImportParams,
+  type CoreWorkspaceItemImportResult,
+  type CoreWorkspaceItemListParams,
+  type CoreWorkspaceItemListResult,
+} from '@canopy/protocol/canopy-core';
+import * as DaemonWorkspaceItemsRoute from '../daemon-workspace-items-route';
+import {
+  createDaemonWorkspaceItemsRoute,
+  DAEMON_WORKSPACE_ITEMS_PLATFORMS,
+  type DaemonWorkspaceItemsClient,
+  type DaemonWorkspaceItemsSession,
+  type DaemonWorkspaceItemsStreamHandle,
+} from '../daemon-workspace-items-route';
+import {
+  importAttachmentsForIpc,
+  type WorkspaceItemsDispatcher,
+} from '../workspace-item-attachments-dispatch';
+import {
+  createWorkspaceContextService,
+  WorkspaceContextError,
+  type WorkspaceContextBroadcast,
+} from '../../lib/workspace-context-service';
+import { readWorkspaceContextSnapshotForIpc } from '../../ipc/workspace-context';
+import * as CanopyCloudAccountStore from '../../lib/canopy-cloud-account-store';
+import * as DesktopPaths from '../../lib/paths';
+import * as HostedFeatures from '../../local-only/hosted-features';
 
 /*
  * CAN-7523: the import's desktop half. Electron main sends it to the daemon
@@ -68,11 +224,40 @@ import {
  * as the import's grant as a stopgap until E1 (CAN-4729).
  */
 
+jest.mock('../../ipc/register', () => ({ registerIpcHandler: jest.fn() }));
+
 const NOT_OWNER = new Error('This app is not the daemon owner.');
 jest.mock('../electron-daemon-owner', () => ({
   ...jest.requireActual<object>('../electron-daemon-owner'),
   isDaemonOwnerUnavailable: (error: unknown): boolean => error === NOT_OWNER,
 }));
+
+// CAN-9912: main's in-process repository boundary, observed. It runs the real
+// command unless a test replaces it: Jest's W5 store is direct, and a direct
+// write to a daemon-owned row is refused, where production commits it
+// through the daemon's record port.
+jest.mock('../../lib/workspace-repositories', () => {
+  const actual = jest.requireActual<typeof WorkspaceRepositories>(
+    '../../lib/workspace-repositories',
+  );
+  return {
+    ...actual,
+    addWorkspaceRepository: jest.fn(actual.addWorkspaceRepository),
+    removeWorkspaceRepository: jest.fn(actual.removeWorkspaceRepository),
+  };
+});
+const mockAddWorkspaceRepository = jest.requireMock<
+  typeof WorkspaceRepositories
+>('../../lib/workspace-repositories')
+  .addWorkspaceRepository as jest.MockedFunction<
+  typeof WorkspaceRepositories.addWorkspaceRepository
+>;
+const mockRemoveWorkspaceRepository = jest.requireMock<
+  typeof WorkspaceRepositories
+>('../../lib/workspace-repositories')
+  .removeWorkspaceRepository as jest.MockedFunction<
+  typeof WorkspaceRepositories.removeWorkspaceRepository
+>;
 
 const IMPORT = 'core.pipeline.definition.import';
 const MAIN = path.join(__dirname, '..', '..');
@@ -339,6 +524,8 @@ describe('hook settings saves on the daemon route (CAN-4413)', () => {
       reply: () => Promise<unknown>,
       overrides: Partial<DaemonHookSettingsRouteOptions> & {
         offered?: boolean;
+        /** False: the daemon offers the hook save but no peer-only write. */
+        peer?: boolean;
         context?: string;
       } = {},
     ): Harness {
@@ -352,8 +539,10 @@ describe('hook settings saves on the daemon route (CAN-4413)', () => {
         manifest: {
           has: (kind: string, name: string): boolean =>
             kind === 'operations' &&
-            name === 'core.workspace.hooks.update' &&
-            overrides.offered !== false,
+            overrides.offered !== false &&
+            (name === 'core.workspace.hooks.update' ||
+              (name === 'core.worktree.hooks.setPaused' &&
+                overrides.peer !== false)),
         },
       } as unknown as DaemonHookSettingsClient;
       const session = jest.fn<Promise<DaemonHookSettingsClient>, []>(() =>
@@ -390,11 +579,11 @@ describe('hook settings saves on the daemon route (CAN-4413)', () => {
         (error: unknown) => error,
       );
 
-    it('R1 selects macOS and Linux, and keeps Windows in process', () => {
+    it('R1 selects macOS, Linux and Windows (CAN-9905)', () => {
       expect(DAEMON_HOOK_SETTINGS_PLATFORMS).toEqual({
         darwin: true,
         linux: true,
-        win32: false,
+        win32: true,
       });
     });
 
@@ -425,9 +614,8 @@ describe('hook settings saves on the daemon route (CAN-4413)', () => {
       expect(clears.instruction.mock.calls[0]?.[1]).toEqual(CLEARS_HOOKS);
     });
 
-    it('R4 keeps the save in process on Windows, on an unknown platform and while the daemon is latched, never opening a session', async () => {
+    it('R4 keeps the save in process on an unknown platform and while the daemon is latched, never opening a session', async () => {
       for (const overrides of [
-        { platform: 'win32' as const },
         { platform: null },
         { reachable: (): boolean => false },
       ]) {
@@ -447,6 +635,25 @@ describe('hook settings saves on the daemon route (CAN-4413)', () => {
       const notOffered = harness(() => Promise.resolve({}), { offered: false });
       await expect(notOffered.run()).resolves.toBe(false);
       expect(notOffered.instruction).not.toHaveBeenCalled();
+    });
+
+    it("R5w sends on Windows as the spawned daemon's peer, and keeps the save in process before the send when attached but not spawned (CAN-9905)", async () => {
+      const spawned = harness(() => Promise.resolve({}), {
+        platform: 'win32',
+        context: ORG,
+      });
+      await expect(spawned.run()).resolves.toBe(true);
+      expect(spawned.instruction).toHaveBeenCalledTimes(1);
+      // An attached desktop is no proven peer. The daemon still offers it the
+      // hook save (core.workspace.write) but not the peer-only hook pause, and
+      // would refuse the save after the send, so nothing is sent.
+      const attached = harness(() => Promise.resolve({}), {
+        platform: 'win32',
+        peer: false,
+      });
+      await expect(attached.run()).resolves.toBe(false);
+      expect(attached.instruction).not.toHaveBeenCalled();
+      expect(attached.onFallback).not.toHaveBeenCalled();
     });
 
     it('R6 refuses a lost answer as "may have completed" after one send', async () => {
@@ -682,26 +889,29 @@ describe('hook settings saves on the daemon route (CAN-4413)', () => {
       expect(refused).toMatchObject({ reason: 'read-only-scope' });
     });
 
-    it("F4 every hook settings channel saves through the window's projected core.workspace.hooks.update", () => {
+    it('F4 every hook settings channel routes directly through the daemon-backed hooks service (CAN-9909)', () => {
       // project:save-hooks, workspace:save-hooks and workspace:save-repo-hooks
-      // each hand their update to guardedCommands(event).updateHooks, which is
-      // the projection F1-F3 drive, so the event's own caller decides the route.
+      // enforce assertWritableScope and route directly through the core.hookConfig.*
+      // daemon service functions with no guardedCommands dual-path fallback.
       const source = readFileSync(
         join(__dirname, '../../ipc/hooks.ts'),
         'utf8',
       );
-      for (const channel of [
-        'projectSaveHooks',
-        'workspaceSaveHooks',
-        'workspaceSaveRepoHooks',
-      ]) {
+      for (const [channel, serviceFn] of [
+        ['projectSaveHooks', 'saveProjectHooksFromService'],
+        ['workspaceSaveHooks', 'saveWorkspaceHooksFromService'],
+        ['workspaceSaveRepoHooks', 'saveWorkspaceRepoHooksFromService'],
+      ] as const) {
         const at = source.indexOf(`IPC_CHANNELS.${channel},`);
         expect(at).toBeGreaterThan(-1);
         const handler = source.slice(
           at,
           source.indexOf('registerIpcHandler(', at),
         );
-        expect(handler).toContain('guardedCommands(event).updateHooks(update)');
+        expect(handler).toContain('runtime.resolveCaller(event)');
+        expect(handler).toContain('assertWritableScope(');
+        expect(handler).toContain(`${serviceFn}(request)`);
+        expect(handler).not.toContain('guardedCommands(');
       }
     });
 
@@ -724,6 +934,1538 @@ describe('hook settings saves on the daemon route (CAN-4413)', () => {
       }
       expect(run).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('workspace script saves on the daemon route (CAN-9912)', () => {
+  /**
+   * Electron main sends the local window's own script saves that reach
+   * `updateWorkspaceScripts` to the daemon on every host. Workspace targets
+   * already go to the daemon through `core.script.definition.*` (CAN-7973),
+   * so this route carries the window's project-target saves. A daemon latched
+   * or unreachable before the send, or one that doesn't offer the operation,
+   * keeps the save in process; after the send nothing falls back. Refusals
+   * keep the in-process boundary's types, so `core.script.*` codes survive,
+   * and a sent save marks the manifest dirty in main's read cache.
+   */
+  const KEY = 'golden-scripts-key';
+  interface ScriptsHarness {
+    readonly run: () => Promise<boolean>;
+    readonly instruction: jest.Mock<
+      Promise<unknown>,
+      [string, unknown, unknown]
+    >;
+    readonly session: jest.Mock;
+    readonly onFallback: jest.Mock;
+    readonly afterSend: jest.Mock;
+    readonly connection: AbortController;
+  }
+  const PARAMS: CoreWorkspaceScriptsUpdateParams = {
+    workspaceId: 'golden-ws',
+    expectedRevision: 3,
+    change: { kind: 'definition', name: 'build', value: 'make build' },
+  };
+
+  function harness(
+    reply: () => Promise<unknown>,
+    overrides: Partial<DaemonWorkspaceScriptsRouteOptions> & {
+      offered?: boolean;
+    } = {},
+  ): ScriptsHarness {
+    const connection = new AbortController();
+    const instruction = jest.fn<Promise<unknown>, [string, unknown, unknown]>(
+      () => reply(),
+    );
+    const client = {
+      instruction,
+      signal: connection.signal,
+      manifest: {
+        has: (kind: string, name: string): boolean =>
+          kind === 'operations' &&
+          overrides.offered !== false &&
+          name === 'core.workspace.scripts.update',
+      },
+    } as unknown as DaemonWorkspaceScriptsClient;
+    const session = jest.fn<Promise<DaemonWorkspaceScriptsClient>, []>(() =>
+      Promise.resolve(client),
+    );
+    const onFallback = jest.fn();
+    const afterSend = jest.fn();
+    const route = createDaemonWorkspaceScriptsRoute({
+      platform: 'linux',
+      session,
+      unreachableReason: (error) =>
+        error instanceof Error && error.message === 'unreachable'
+          ? 'connection_lost'
+          : null,
+      onFallback,
+      afterSend,
+      ...overrides,
+    });
+    return {
+      run: (): Promise<boolean> => route.run(PARAMS, KEY),
+      instruction,
+      session,
+      onFallback,
+      afterSend,
+      connection,
+    };
+  }
+
+  const refusedWith =
+    (payload: ConstructorParameters<typeof CanopyClientError>[0]) =>
+    (): Promise<unknown> =>
+      Promise.reject(new CanopyClientError(payload));
+  const caught = (pending: Promise<unknown>): Promise<unknown> =>
+    pending.then(
+      () => 'answered',
+      (error: unknown) => error,
+    );
+
+  it('SC1 selects macOS, Linux and Windows, and sends the save once with its key', async () => {
+    expect(DAEMON_WORKSPACE_SCRIPTS_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+    const h = harness(() => Promise.resolve({}));
+    await expect(h.run()).resolves.toBe(true);
+    expect(h.instruction.mock.calls).toEqual([
+      [
+        'core.workspace.scripts.update',
+        PARAMS,
+        { signal: h.connection.signal, metadata: { idempotencyKey: KEY } },
+      ],
+    ]);
+    expect(h.afterSend.mock.calls).toEqual([['golden-ws']]);
+  });
+
+  it('SC2 keeps the save in process before the send: unknown platform, latched, unreachable or not offered', async () => {
+    for (const overrides of [
+      { platform: null },
+      { reachable: (): boolean => false },
+    ]) {
+      const h = harness(() => Promise.resolve({}), overrides);
+      await expect(h.run()).resolves.toBe(false);
+      expect(h.session).not.toHaveBeenCalled();
+    }
+    const unreachable = harness(() => Promise.resolve({}), {
+      session: () => Promise.reject(new Error('unreachable')),
+    });
+    await expect(unreachable.run()).resolves.toBe(false);
+    expect(unreachable.onFallback.mock.calls).toEqual([['connection_lost']]);
+    const notOffered = harness(() => Promise.resolve({}), { offered: false });
+    await expect(notOffered.run()).resolves.toBe(false);
+    expect(notOffered.instruction).not.toHaveBeenCalled();
+    expect(notOffered.afterSend).not.toHaveBeenCalled();
+  });
+
+  it('SC3 refuses a lost answer as "may have completed" after one send, and still marks the manifest dirty', async () => {
+    for (const reply of [
+      (): Promise<unknown> => Promise.reject(new Error('socket closed')),
+      refusedWith({
+        kind: 'unavailable',
+        message: 'lost',
+        retry: { kind: 'same_idempotency_key' },
+      }),
+    ]) {
+      const h = harness(reply);
+      await expect(caught(h.run())).resolves.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          details: { idempotencyKey: KEY },
+          retry: { kind: 'same_idempotency_key' },
+        },
+      });
+      expect(h.instruction).toHaveBeenCalledTimes(1);
+      expect(h.afterSend.mock.calls).toEqual([['golden-ws']]);
+    }
+  });
+
+  it('SC4 types settings, revision and commit refusals as the in-process boundary does', async () => {
+    const notFound = await caught(
+      harness(
+        refusedWith({
+          kind: 'not_found',
+          code: 'core.workspace.repositoryNotFound',
+          message: 'Repo r not found in project golden-ws',
+          details: { reason: 'not-found' },
+          retry: { kind: 'never' },
+        }),
+      ).run(),
+    );
+    expect(notFound).toBeInstanceOf(ScriptHookSettingsRefusedError);
+    expect(notFound).toMatchObject({ reason: 'not-found' });
+    const conflict = await caught(
+      harness(
+        refusedWith({
+          kind: 'conflict',
+          code: 'core.workspace.revisionConflict',
+          message: 'This was changed since it was read. Reload and try again.',
+          details: { resource: 'manifest:golden-ws', expected: 3, actual: 4 },
+          retry: { kind: 'after_refresh', resource: 'core.workspace.get' },
+        }),
+      ).run(),
+    );
+    expect(conflict).toBeInstanceOf(W5RevisionConflictError);
+    for (const [code, kind, retry, reason, details] of [
+      [
+        'core.workspace.idempotencyKeyReused',
+        'conflict',
+        'never',
+        'key-reused',
+        undefined,
+      ],
+      [
+        'core.workspace.outcomeExpired',
+        'failed_precondition',
+        'never',
+        'outcome-expired',
+        undefined,
+      ],
+      [
+        'core.workspace.recoveryRequired',
+        'failed_precondition',
+        'never',
+        'recovery-required',
+        undefined,
+      ],
+      [
+        'core.workspace.recoveryRequired',
+        'failed_precondition',
+        'never',
+        'unapplied-change',
+        { reason: 'unapplied-change' },
+      ],
+      [
+        'core.workspace.requestInProgress',
+        'unavailable',
+        'same_idempotency_key',
+        'in-progress',
+        undefined,
+      ],
+    ] as const) {
+      const refused = await caught(
+        harness(
+          refusedWith({
+            kind,
+            code,
+            message: 'refused',
+            ...(details && { details }),
+            retry: { kind: retry },
+          }),
+        ).run(),
+      );
+      expect(refused).toBeInstanceOf(W5CommitRefusedError);
+      expect(refused).toMatchObject({ reason });
+    }
+    await expect(
+      caught(
+        harness(
+          refusedWith({
+            kind: 'permission_denied',
+            message: 'Not allowed.',
+            retry: { kind: 'never' },
+          }),
+        ).run(),
+      ),
+    ).resolves.toMatchObject({ payload: { kind: 'permission_denied' } });
+  });
+
+  describe('only the local window takes the route', () => {
+    let sent: unknown[];
+    let unregister: () => void;
+    const route: DaemonWorkspaceScriptsRoute = {
+      run: (params, key) => {
+        sent.push([params, key]);
+        return Promise.resolve(true);
+      },
+    };
+    beforeEach(() => {
+      sent = [];
+      unregister = registerDaemonWorkspaceScriptsRoute(route);
+    });
+    afterEach(() => unregister());
+
+    const request = {
+      workspaceId: 'golden-ws',
+      change: { kind: 'definition' as const, name: 'build', value: 'make' },
+      source: 'desktop' as const,
+      idempotencyKey: KEY,
+    };
+
+    it("SC5 sends the window's own save with its key, and keeps every other caller, read-only and fence-reserved workspaces in process", async () => {
+      const sender = new FakeSender(7);
+      const local = localCaller(sender);
+      await expect(routeWorkspaceScriptsUpdate(request, local)).resolves.toBe(
+        true,
+      );
+      expect(sent).toEqual([
+        [{ workspaceId: 'golden-ws', change: request.change }, KEY],
+      ]);
+      sent = [];
+      for (const caller of [
+        undefined,
+        bridgeCaller(sender, 'controller'),
+        { ...local, principalId: 'remote-device:controller' },
+        { ...local, principalId: 'local-desktop-renderer:main' },
+      ])
+        await expect(
+          routeWorkspaceScriptsUpdate(request, caller),
+        ).resolves.toBe(false);
+      await expect(
+        routeWorkspaceScriptsUpdate(
+          { ...request, workspaceId: SHARED_CONTAINER_VIEWER_PROJECT_ID },
+          local,
+        ),
+      ).resolves.toBe(false);
+      expect(sent).toEqual([]);
+    });
+  });
+
+  it('SC6 main registers the route with the metadata saves, drains it at quit, and marks the manifest dirty after a send', () => {
+    const runtime = readFileSync(
+      join(__dirname, '../desktop-runtime.ts'),
+      'utf8',
+    );
+    expect(runtime).toContain('registerDesktopDaemonWorkspaceScriptsRoute(');
+    expect(runtime).toContain('unregisterScriptsRoute();');
+    const access = readFileSync(
+      join(__dirname, '../electron-daemon-workspace-scripts-access.ts'),
+      'utf8',
+    );
+    expect(access).toContain(
+      "markDesktopW5ReadCacheDirty([{ kind: 'manifest', workspaceId }])",
+    );
+  });
+
+  it('SC7 core.script.definition.upsert and core.script.definition.delete hand the caller to the route', () => {
+    // A project target's upsert or delete is not sent as
+    // core.script.definition.* (CAN-7973); its change reaches
+    // updateWorkspaceScripts with the caller, which sends the window's own
+    // change as core.workspace.scripts.update.
+    const host = readFileSync(
+      join(__dirname, '../../lib/script-definition-host.ts'),
+      'utf8',
+    );
+    expect(host).toMatch(
+      /await updateWorkspaceScripts\(\s*\{[\s\S]*?\},\s*caller,\s*\);/,
+    );
+    const boundary = readFileSync(
+      join(__dirname, '../../lib/workspace-script-hook-settings.ts'),
+      'utf8',
+    );
+    expect(boundary).toContain(
+      'await routeWorkspaceScriptsUpdate(request, routeCaller)',
+    );
+  });
+});
+
+describe('peer-gated worktree writes on Windows (CAN-9905)', () => {
+  /**
+   * Since CAN-5771 D19 Windows main is the proven peer of the daemon it
+   * spawned, so the hook pause and the worktree settings saves are selected
+   * there too. A desktop that only attached is no peer: the daemon offers it
+   * none of the peer-only writes (and offers the retention save, whose marker
+   * it checks only after the send), so each stays in process before the send.
+   */
+  function client(offered: readonly string[]): {
+    readonly session: () => Promise<
+      DaemonHookPauseClient & DaemonWorktreeSettingsClient
+    >;
+    readonly instruction: jest.Mock;
+  } {
+    const instruction = jest.fn(() =>
+      Promise.resolve({ changed: false, paused: true }),
+    );
+    const ops = new Set(offered);
+    const value = {
+      instruction,
+      signal: new AbortController().signal,
+      manifest: {
+        has: (kind: string, name: string): boolean =>
+          kind === 'operations' && ops.has(name),
+      },
+    } as unknown as DaemonHookPauseClient & DaemonWorktreeSettingsClient;
+    return { session: () => Promise.resolve(value), instruction };
+  }
+  const unreachableReason = (): null => null;
+
+  it('selects the hook pause and the worktree settings saves on every host', () => {
+    expect(DAEMON_HOOK_PAUSE_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+    expect(DAEMON_WORKTREE_SETTINGS_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+  });
+
+  it('keeps a Windows hook pause in process before the send when attached but not spawned', async () => {
+    const attached = client([]);
+    const afterWrite = jest.fn(() => Promise.resolve());
+    const route = createDaemonHookPauseRoute({
+      platform: 'win32',
+      session: attached.session,
+      unreachableReason,
+      afterWrite,
+    });
+    await expect(
+      route.run({
+        workspaceId: 'golden-ws',
+        worktreeId: 'golden-wt',
+        paused: true,
+        _meta: { idempotencyKey: 'golden-key' },
+      } as unknown as Parameters<typeof route.run>[0]),
+    ).resolves.toBeUndefined();
+    expect(attached.instruction).not.toHaveBeenCalled();
+    expect(afterWrite).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, readonly string[], boolean]>([
+    [
+      "sends a Windows retention save as the spawned daemon's peer",
+      ['core.workspace.retention.update', 'core.worktree.update'],
+      true,
+    ],
+    [
+      'keeps a Windows retention save in process before the send when attached but not spawned',
+      ['core.workspace.retention.update'],
+      false,
+    ],
+  ])('%s', async (_label, offered, sends) => {
+    const daemon = client(offered);
+    const route = createDaemonWorktreeSettingsRoute({
+      platform: 'win32',
+      session: daemon.session,
+      unreachableReason,
+      readWorktreeRevision: () => Promise.resolve(null),
+    });
+    const call = jest.fn(() => Promise.resolve({ ok: true }));
+    const prepare = jest.fn(() => call);
+    const answer = await route.send(
+      {
+        operation: 'core.workspace.retention.update',
+        workspaceId: 'golden-ws',
+      },
+      prepare,
+    );
+    expect(answer).toEqual(sends ? { result: { ok: true } } : null);
+    expect(call).toHaveBeenCalledTimes(sends ? 1 : 0);
+    expect(prepare).toHaveBeenCalledTimes(sends ? 1 : 0);
+  });
+});
+
+describe("a sidebar save's createdAt guard and branch grouping's order on the worktree update route (CAN-9912)", () => {
+  /*
+   * core.worktree.update schema revision 2 carries `expectedCreatedAt` and
+   * `worktreeOrder`, so the local window's save naming either (the
+   * IPC_CHANNELS.projectsSave sidebar save, projects:save) is decided by
+   * the daemon with its patch. It is sent only to a daemon advertising the
+   * revision; an older one, and any caller but main's own windows (a Remote
+   * Control bridge included), keep the in-process call.
+   */
+  const instruction = jest.fn<
+    Promise<unknown>,
+    [string, Record<string, unknown>, unknown]
+  >(() => Promise.resolve({}));
+  let revision: number | undefined = 2;
+  let unregister: () => void = () => undefined;
+  const window: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:1',
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop',
+    grants: [],
+  };
+  const save = {
+    workspaceId: 'golden-ws',
+    worktreeId: 'golden-wt',
+    patch: { pinned: true },
+    expectedCreatedAt: '2026-12-12T00:00:00.000Z',
+    worktreeOrder: ['golden-wt', 'golden-other'],
+  };
+
+  beforeEach(() => {
+    instruction.mockClear();
+    revision = 2;
+    unregister = registerDaemonWorktreeSettingsRoute(
+      createDaemonWorktreeSettingsRoute({
+        platform: 'win32',
+        session: () =>
+          Promise.resolve({
+            instruction,
+            signal: new AbortController().signal,
+            manifest: {
+              has: (kind: string, name: string): boolean =>
+                kind === 'operations' && name === 'core.worktree.update',
+              schemaRevisions:
+                revision === undefined
+                  ? undefined
+                  : new Map([['core.worktree.update', revision]]),
+            },
+          } as unknown as DaemonWorktreeSettingsClient),
+        unreachableReason: () => null,
+        readWorktreeRevision: () =>
+          Promise.resolve({ status: 'eligible', revision: 7 } as never),
+      }),
+    );
+  });
+  afterEach(() => unregister());
+
+  it('sends both fields with the patch and the row revision to a daemon advertising revision 2, on every host', async () => {
+    await expect(routeWorktreeUpdate(save, window)).resolves.toBe(true);
+    expect(instruction).toHaveBeenCalledTimes(1);
+    expect(instruction.mock.calls[0]?.[0]).toBe('core.worktree.update');
+    expect(instruction.mock.calls[0]?.[1]).toMatchObject({
+      scope: { workspaceId: 'golden-ws' },
+      worktreeId: 'golden-wt',
+      expectedRevision: 7,
+      expectedCreatedAt: '2026-12-12T00:00:00.000Z',
+      worktreeOrder: ['golden-wt', 'golden-other'],
+      patch: { pinned: true },
+    });
+  });
+
+  it('keeps the save in process on a daemon without the revision, and for any caller but a window', async () => {
+    for (const advertised of [undefined, 1]) {
+      revision = advertised;
+      await expect(routeWorktreeUpdate(save, window)).resolves.toBe(false);
+    }
+    revision = 2;
+    for (const caller of [
+      undefined,
+      { ...window, principalId: 'remote-device:golden' },
+      { ...window, clientInstanceId: 'remote-bridge:golden' },
+    ])
+      await expect(routeWorktreeUpdate(save, caller)).resolves.toBe(false);
+    expect(instruction).not.toHaveBeenCalled();
+    // A plain save still goes, whatever the advertised revision.
+    revision = undefined;
+    await expect(
+      routeWorktreeUpdate(
+        {
+          workspaceId: 'golden-ws',
+          worktreeId: 'golden-wt',
+          patch: {
+            pinned: true,
+          },
+        },
+        window,
+      ),
+    ).resolves.toBe(true);
+  });
+
+  it("keeps a branch grouping change in process, since only main's registry reconciler keeps the stack's sidebar group membership", async () => {
+    for (const branchGroupingOverride of ['ungroup', 'group', null])
+      await expect(
+        routeWorktreeUpdate(
+          { ...save, patch: { branchGroupingOverride } },
+          window,
+        ),
+      ).resolves.toBe(false);
+    expect(instruction).not.toHaveBeenCalled();
+  });
+
+  it('a routed list refusal preserves the project in a sidebar save, as an unreadable registry does in process', () => {
+    const adapter = readFileSync(
+      join(__dirname, '../../lib/sidebar-save-adapter.ts'),
+      'utf8',
+    );
+    expect(adapter).toContain("error.reason === 'worktrees-unavailable'");
+  });
+
+  it('the guarded dispatch no longer keeps a save naming either field in process', () => {
+    const dispatch = readFileSync(
+      join(__dirname, '../workspace-guarded-dispatch.ts'),
+      'utf8',
+    );
+    expect(dispatch).not.toContain(
+      'request.expectedCreatedAt === undefined &&',
+    );
+    expect(dispatch).not.toContain('request.worktreeOrder === undefined &&');
+  });
+});
+
+describe("an organization project's repository removal stays on main's org sync (CAN-9912)", () => {
+  /**
+   * The window's repository removal reaches the daemon's hosted
+   * `core.workspace.repository.remove` on macOS and Linux (CAN-9912). The
+   * daemon refuses an organization-owned multi-repo project, whose removal
+   * main's org sync must push to the organization, so main keeps that one
+   * in process: the sync removes it there and updates the organization's
+   * list. A Personal project's removal is still sent.
+   */
+  const ORGANIZATION_ID = '11111111-1111-4111-8111-111111111111';
+  const PROJECT_ID = '22222222-2222-4222-8222-222222222222';
+  const WINDOW: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:7',
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop',
+    grants: ['core.workspace.write'],
+  };
+
+  let dataDir = '';
+  let originalDataDir: string | undefined;
+  let unregister: () => void = () => undefined;
+  const instruction = jest.fn<Promise<unknown>, [string, unknown, unknown]>();
+
+  const manifestPath = (workspaceId: string): string =>
+    join(dataDir, 'workspaces', workspaceId, 'workspace.json');
+  const repoIds = (workspaceId: string): string[] =>
+    (
+      JSON.parse(readFileSync(manifestPath(workspaceId), 'utf8')) as {
+        repos: { id: string }[];
+      }
+    ).repos.map(({ id }) => id);
+
+  beforeEach(() => {
+    instruction.mockReset();
+    // As the daemon answers: it refuses an organization's multi-repo project's
+    // repository changes, and decides its other metadata saves.
+    instruction.mockImplementation((operation, params) =>
+      (operation === 'core.workspace.repository.remove' ||
+        operation === 'core.workspace.repository.add') &&
+      (params as { workspaceId: string }).workspaceId === 'org-multi'
+        ? Promise.reject(
+            new CanopyClientError({
+              kind: 'capability_unavailable',
+              message:
+                "An organization project's repositories can't be changed this way yet.",
+              details: { reason: 'organization-owned' },
+              retry: { kind: 'never' },
+            }),
+          )
+        : Promise.resolve(
+            operation === 'core.workspace.repository.remove'
+              ? { removed: { id: 'api', name: 'api', repoPath: '/repos/api' } }
+              : operation === 'core.workspace.repository.add'
+                ? { repository: { id: 'mobile', name: 'mobile' } }
+                : {},
+          ),
+    );
+    const parent = mkdtempSync(join(tmpdir(), 'can9912-org-remove-'));
+    dataDir = join(parent, 'data');
+    const root = join(dataDir, 'workspaces');
+    const repos = [
+      { id: 'api', name: 'api', repoPath: '/repos/api' },
+      { id: 'web', name: 'web', repoPath: '/repos/web' },
+    ];
+    mkdirSync(join(root, 'org-multi'), { recursive: true });
+    mkdirSync(join(root, 'personal-multi'), { recursive: true });
+    writeFileSync(
+      join(root, 'index.json'),
+      JSON.stringify({
+        version: 1,
+        workspaces: ['org-multi', 'personal-multi'].map((id, order) => ({
+          id,
+          name: id,
+          type: 'multi-repo',
+          color: '#7C3AED',
+          collapsed: false,
+          order,
+        })),
+      }),
+    );
+    writeFileSync(
+      manifestPath('org-multi'),
+      JSON.stringify({
+        version: 1,
+        type: 'multi-repo',
+        repos,
+        owner: {
+          type: 'organization',
+          organizationId: ORGANIZATION_ID,
+          projectId: PROJECT_ID,
+          instanceId: '33333333-3333-4333-8333-333333333333',
+          bindingGeneration: 1,
+        },
+      }),
+    );
+    writeFileSync(
+      manifestPath('personal-multi'),
+      JSON.stringify({ version: 1, type: 'multi-repo', repos }),
+    );
+    originalDataDir = process.env.CANOPY_DATA_DIR;
+    process.env.CANOPY_DATA_DIR = dataDir;
+    const client = {
+      instruction,
+      signal: new AbortController().signal,
+      manifest: {
+        has: (kind: string, name: string): boolean =>
+          kind === 'operations' &&
+          (name === 'core.workspace.repository.add' ||
+            name === 'core.workspace.repository.remove' ||
+            name === 'core.workspace.update'),
+      },
+    } as unknown as DaemonWorkspaceMetadataClient;
+    unregister = registerDaemonWorkspaceMetadataRoute(
+      createDaemonWorkspaceMetadataRoute({
+        platform: 'linux',
+        session: () => Promise.resolve(client),
+        unreachableReason: () => null,
+      }),
+    );
+  });
+  afterEach(() => {
+    unregister();
+    if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = originalDataDir;
+    rmSync(join(dataDir, '..'), { recursive: true, force: true });
+  });
+
+  /** The window's commands; an in-process save runs its own projection. */
+  const windowCommands = (): ReturnType<
+    typeof projectedWorkspaceMetadataCommands
+  > =>
+    projectedWorkspaceMetadataCommands({
+      caller: WINDOW,
+      dispatcher: {
+        instruction: jest.fn(async (operation: string): Promise<never> => {
+          const projection = takeWorkspaceMetadataProjection(
+            operation as 'core.workspace.repository.remove',
+          );
+          if (projection) await runWorkspaceMetadataProjection(projection);
+          throw new WorkspaceMetadataProjectionAnswered();
+        }),
+        query: jest.fn(),
+      } as never,
+    });
+
+  /**
+   * `workspace:remove-repo` as main serves it: the org sync around the save,
+   * handing the save its own decision. `readConfig` is the sync's read.
+   */
+  function removeRepo(
+    workspaceId: string,
+    updateRepositories: jest.Mock,
+    revert: { removeRepo: jest.Mock; restoreRepo: jest.Mock },
+    readConfig: typeof readWorkspaceConfig = readWorkspaceConfig,
+  ): Promise<void> {
+    const commands = windowCommands();
+    const sync = createOrgMemberMultiRepoSync({
+      readConfig,
+      readRemoteUrl: (path) =>
+        Promise.resolve(`https://github.com/acme/${basename(path)}.git`),
+      catalog: {
+        refresh: () =>
+          Promise.resolve({ projects: [], stale: false, error: null } as never),
+      },
+      organizationName: () => 'Acme',
+      updateRepositories,
+      revert,
+    });
+    return sync.removeRepo(workspaceId, 'api', ({ organizationSynced }) =>
+      commands.saveRepositoryRemoval({
+        workspaceId,
+        repoId: 'api',
+        source: 'workspace_settings',
+        organizationSynced,
+      }),
+    );
+  }
+
+  it("O1 removes an organization project's repository in process and updates the organization, sending nothing to the daemon", async () => {
+    const updateRepositories = jest.fn(() => Promise.resolve('updated'));
+    const revert = { removeRepo: jest.fn(), restoreRepo: jest.fn() };
+    mockRemoveWorkspaceRepository.mockClear();
+    mockRemoveWorkspaceRepository.mockImplementationOnce(() =>
+      Promise.resolve({
+        removed: { id: 'api', name: 'api', repoPath: '/repos/api' },
+      }),
+    );
+    await expect(
+      removeRepo('org-multi', updateRepositories, revert),
+    ).resolves.toBeUndefined();
+    expect(instruction).not.toHaveBeenCalled();
+    // Main's in-process boundary decided it, inside the org sync.
+    expect(mockRemoveWorkspaceRepository.mock.calls).toEqual([
+      [
+        {
+          workspaceId: 'org-multi',
+          repoId: 'api',
+          source: 'workspace_settings',
+        },
+      ],
+    ]);
+    expect(updateRepositories.mock.calls).toEqual([[PROJECT_ID, []]]);
+    expect(revert.removeRepo).not.toHaveBeenCalled();
+    expect(revert.restoreRepo).not.toHaveBeenCalled();
+  });
+
+  it("O2 still sends a Personal project's removal to the daemon, once, writing nothing in process", async () => {
+    const updateRepositories = jest.fn();
+    mockRemoveWorkspaceRepository.mockClear();
+    await removeRepo('personal-multi', updateRepositories, {
+      removeRepo: jest.fn(),
+      restoreRepo: jest.fn(),
+    });
+    expect(mockRemoveWorkspaceRepository).not.toHaveBeenCalled();
+    expect(instruction.mock.calls).toHaveLength(1);
+    expect(instruction.mock.calls[0]?.slice(0, 2)).toEqual([
+      'core.workspace.repository.remove',
+      { workspaceId: 'personal-multi', repoId: 'api' },
+    ]);
+    // The daemon decides it; this fake daemon wrote nothing.
+    expect(repoIds('personal-multi')).toEqual(['api', 'web']);
+    expect(updateRepositories).not.toHaveBeenCalled();
+  });
+
+  it("O4 follows the sync's own read: a project that became an organization's after it is refused by the daemon, nothing removed or pushed", async () => {
+    // The sync read the project as Personal (no owner); it is the
+    // organization's by the time the save runs, so the daemon decides it.
+    const personalRead = async (
+      workspaceId: string,
+    ): ReturnType<typeof readWorkspaceConfig> => {
+      const config = await readWorkspaceConfig(workspaceId);
+      return { ...config, owner: undefined };
+    };
+    const updateRepositories = jest.fn();
+    mockRemoveWorkspaceRepository.mockClear();
+    await expect(
+      removeRepo(
+        'org-multi',
+        updateRepositories,
+        { removeRepo: jest.fn(), restoreRepo: jest.fn() },
+        personalRead,
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'capability_unavailable',
+        details: { reason: 'organization-owned' },
+      },
+    });
+    expect(instruction.mock.calls.map(([operation]) => operation)).toEqual([
+      'core.workspace.repository.remove',
+    ]);
+    expect(mockRemoveWorkspaceRepository).not.toHaveBeenCalled();
+    expect(updateRepositories).not.toHaveBeenCalled();
+    expect(repoIds('org-multi')).toEqual(['api', 'web']);
+  });
+
+  it("O3 sends an organization project's other metadata saves to the daemon: only its repository changes are org-synced", async () => {
+    await windowCommands().saveMetadata({
+      workspaceId: 'org-multi',
+      patch: { name: 'Renamed' },
+      source: 'desktop_canopy_client',
+    });
+    expect(instruction.mock.calls.map(([operation]) => operation)).toEqual([
+      'core.workspace.update',
+    ]);
+    expect(instruction.mock.calls[0]?.[1]).toMatchObject({
+      workspaceId: 'org-multi',
+      patch: { name: 'Renamed' },
+    });
+  });
+
+  it("O5 routes Personal repository adds to the daemon with host-reserved path and same-key retry, keeps org-owned adds on main's org sync, and refuses host paths on main's in-process host", async () => {
+    const updateRepositories = jest.fn(() =>
+      Promise.resolve('updated' as const),
+    );
+    const revert = { removeRepo: jest.fn(), restoreRepo: jest.fn() };
+    const sync = createOrgMemberMultiRepoSync({
+      readConfig: readWorkspaceConfig,
+      readRemoteUrl: () => Promise.resolve(null),
+      catalog: {
+        refresh: () =>
+          Promise.resolve({ projects: [], stale: false, error: null } as never),
+      },
+      organizationName: () => 'Acme',
+      updateRepositories,
+      revert,
+    });
+    mockAddWorkspaceRepository.mockClear();
+    mockAddWorkspaceRepository.mockImplementationOnce(() =>
+      Promise.resolve({
+        id: 'mobile',
+        name: 'mobile',
+        repoPath: '/repos/mobile',
+        scriptActionsOperationId: 'op-1',
+      }),
+    );
+    const orgAdded = await sync.addRepo(
+      'org-multi',
+      '/repos/mobile',
+      ({ organizationSynced }) =>
+        windowCommands().saveRepositoryAdd({
+          workspaceId: 'org-multi',
+          source: 'workspace_settings',
+          repository: { repoPath: '/repos/mobile' },
+          organizationSynced,
+        }),
+    );
+    expect(orgAdded).toMatchObject({ id: 'mobile', repoPath: '/repos/mobile' });
+    expect(instruction).not.toHaveBeenCalled();
+    expect(mockAddWorkspaceRepository).toHaveBeenCalledTimes(1);
+
+    mockAddWorkspaceRepository.mockClear();
+    let scriptActionsOperationId: string | undefined;
+    const personalAdded = await sync.addRepo(
+      'personal-multi',
+      '/repos/mobile',
+      async ({ organizationSynced }) => {
+        const added = await windowCommands().saveRepositoryAdd({
+          workspaceId: 'personal-multi',
+          source: 'workspace_settings',
+          repository: { repoPath: '/repos/mobile' },
+          organizationSynced,
+        });
+        scriptActionsOperationId = added.scriptActionsOperationId;
+        return added;
+      },
+    );
+    expect(personalAdded).toMatchObject({
+      id: 'mobile',
+      name: 'mobile',
+      repoPath: '/repos/mobile',
+    });
+    expect(typeof scriptActionsOperationId).toBe('string');
+    expect(mockAddWorkspaceRepository).not.toHaveBeenCalled();
+    expect(instruction).toHaveBeenCalledTimes(1);
+    expect(instruction.mock.calls[0]?.[0]).toBe(
+      'core.workspace.repository.add',
+    );
+    expect(instruction.mock.calls[0]?.[2]).toMatchObject({
+      metadata: {
+        repositorySelectionPath: '/repos/mobile',
+      },
+    });
+    const firstAddMeta = (
+      instruction.mock.calls[0]?.[2] as {
+        metadata?: { idempotencyKey?: unknown };
+      }
+    )?.metadata;
+    expect(typeof firstAddMeta?.idempotencyKey).toBe('string');
+
+    // A lost reply after send refuses as unavailable with same_idempotency_key
+    // (never falls back in process) and reuses the same key + selectionId on retry.
+    instruction.mockRejectedValueOnce(new Error('socket closed'));
+    await expect(
+      windowCommands().saveRepositoryAdd({
+        workspaceId: 'personal-multi',
+        source: 'workspace_settings',
+        repository: { repoPath: '/repos/retry-me' },
+        organizationSynced: false,
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        retry: { kind: 'same_idempotency_key' },
+      },
+    });
+    expect(mockAddWorkspaceRepository).not.toHaveBeenCalled();
+    await windowCommands().saveRepositoryAdd({
+      workspaceId: 'personal-multi',
+      source: 'workspace_settings',
+      repository: { repoPath: '/repos/retry-me' },
+      organizationSynced: false,
+    });
+    const firstRetrySend = instruction.mock.calls[1];
+    const secondRetrySend = instruction.mock.calls[2];
+    expect(firstRetrySend?.[1]).toEqual(secondRetrySend?.[1]);
+    expect(firstRetrySend?.[2]).toEqual(secondRetrySend?.[2]);
+
+    // An uncertain add followed by a repository removal clears the retained
+    // attempt so a later re-add mints a fresh key instead of replaying an old
+    // receipt for a removed repository.
+    instruction.mockRejectedValueOnce(new Error('socket closed'));
+    await expect(
+      windowCommands().saveRepositoryAdd({
+        workspaceId: 'personal-multi',
+        source: 'workspace_settings',
+        repository: { repoPath: '/repos/readd-after-remove' },
+        organizationSynced: false,
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        retry: { kind: 'same_idempotency_key' },
+      },
+    });
+    const callBeforeRemove = instruction.mock.calls[3];
+    await windowCommands().saveRepositoryRemoval({
+      workspaceId: 'personal-multi',
+      repoId: 'mobile',
+      source: 'workspace_settings',
+      organizationSynced: false,
+    });
+    await windowCommands().saveRepositoryAdd({
+      workspaceId: 'personal-multi',
+      source: 'workspace_settings',
+      repository: { repoPath: '/repos/readd-after-remove' },
+      organizationSynced: false,
+    });
+    const callAfterRemove = instruction.mock.calls[5];
+    expect(callAfterRemove?.[1]).not.toEqual(callBeforeRemove?.[1]);
+    expect(callAfterRemove?.[2]).not.toEqual(callBeforeRemove?.[2]);
+
+    // A definite refusal clears the attempt so a later add mints a new key,
+    // and host-only source/oversized paths stay in process before send.
+    instruction.mockRejectedValueOnce(
+      new CanopyClientError({
+        kind: 'already_exists',
+        message: 'Repository already added to this project.',
+        retry: { kind: 'never' },
+      }),
+    );
+    await expect(
+      windowCommands().saveRepositoryAdd({
+        workspaceId: 'personal-multi',
+        source: 'workspace_settings',
+        repository: { repoPath: '/repos/definite-refusal' },
+        organizationSynced: false,
+      }),
+    ).rejects.toMatchObject({ payload: { kind: 'already_exists' } });
+    const refusedCall = instruction.mock.calls[6];
+    await windowCommands().saveRepositoryAdd({
+      workspaceId: 'personal-multi',
+      source: 'workspace_settings',
+      repository: { repoPath: '/repos/definite-refusal' },
+      organizationSynced: false,
+    });
+    expect(instruction.mock.calls[7]?.[2]).not.toEqual(refusedCall?.[2]);
+
+    mockAddWorkspaceRepository.mockClear();
+    mockAddWorkspaceRepository.mockResolvedValueOnce({
+      id: 'sourced',
+      name: 'sourced',
+      repoPath: '/repos/sourced',
+    });
+    await windowCommands().saveRepositoryAdd({
+      workspaceId: 'personal-multi',
+      source: 'workspace_settings',
+      repository: { repoPath: '/repos/sourced', source: 'manifest' },
+      organizationSynced: false,
+    });
+    expect(mockAddWorkspaceRepository).toHaveBeenCalledTimes(1);
+
+    // On Windows (win32: true), a session that is not peer-proven (reopened
+    // desktop attached to an already-running daemon without peer proof) stays
+    // in process before send rather than hitting permission_denied.
+    // Once a send has reached the daemon and failed uncertainly, a retry that
+    // finds the daemon unreachable preserves its key and never falls back.
+    let reachable = true;
+    let peerProven = false;
+    const winClient = {
+      instruction,
+      signal: new AbortController().signal,
+      manifest: {
+        has: (kind: string, name: string): boolean =>
+          kind === 'operations' && name === 'core.workspace.repository.add',
+      },
+    } as unknown as DaemonWorkspaceMetadataClient;
+    const unregisterWin = registerDaemonWorkspaceMetadataRoute(
+      createDaemonWorkspaceMetadataRoute({
+        platform: 'win32',
+        reachable: () => reachable,
+        isRepositoryAddPeerProven: () => peerProven,
+        session: () => Promise.resolve(winClient),
+        unreachableReason: () => null,
+      }),
+    );
+    try {
+      mockAddWorkspaceRepository.mockClear();
+      mockAddWorkspaceRepository.mockResolvedValueOnce({
+        id: 'attached-win',
+        name: 'attached-win',
+        repoPath: 'C:\\repos\\attached',
+      });
+      const beforeWinCalls = instruction.mock.calls.length;
+      const attachedFallback = await windowCommands().saveRepositoryAdd({
+        workspaceId: 'personal-multi',
+        source: 'workspace_settings',
+        repository: { repoPath: 'C:\\repos\\attached' },
+        organizationSynced: false,
+      });
+      expect(attachedFallback.id).toBe('attached-win');
+      expect(instruction.mock.calls.length).toBe(beforeWinCalls);
+      expect(mockAddWorkspaceRepository).toHaveBeenCalledTimes(1);
+
+      // Proven Windows peer routes to daemon; after an uncertain send, a retry
+      // while unreachable refuses with same_idempotency_key (never falls back
+      // in process) and keeps the exact key + selectionId for recovery.
+      peerProven = true;
+      mockAddWorkspaceRepository.mockClear();
+      instruction.mockRejectedValueOnce(new Error('pipe broken'));
+      await expect(
+        windowCommands().saveRepositoryAdd({
+          workspaceId: 'personal-multi',
+          source: 'workspace_settings',
+          repository: { repoPath: 'C:\\repos\\spawned' },
+          organizationSynced: false,
+        }),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          retry: { kind: 'same_idempotency_key' },
+        },
+      });
+      const winFirstCall = instruction.mock.calls[beforeWinCalls];
+      reachable = false;
+      await expect(
+        windowCommands().saveRepositoryAdd({
+          workspaceId: 'personal-multi',
+          source: 'workspace_settings',
+          repository: { repoPath: 'C:\\repos\\spawned' },
+          organizationSynced: false,
+        }),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          retry: { kind: 'same_idempotency_key' },
+        },
+      });
+      expect(mockAddWorkspaceRepository).not.toHaveBeenCalled();
+      expect(instruction.mock.calls.length).toBe(beforeWinCalls + 1);
+      reachable = true;
+      await windowCommands().saveRepositoryAdd({
+        workspaceId: 'personal-multi',
+        source: 'workspace_settings',
+        repository: { repoPath: 'C:\\repos\\spawned' },
+        organizationSynced: false,
+      });
+      const winRecoveryCall = instruction.mock.calls[beforeWinCalls + 1];
+      expect(winRecoveryCall?.[1]).toEqual(winFirstCall?.[1]);
+      expect(winRecoveryCall?.[2]).toEqual(winFirstCall?.[2]);
+    } finally {
+      unregisterWin();
+    }
+
+    // Main's in-process host refuses repositorySelectionPath from any caller.
+    const { desktopWorkspaceMetadataHost } =
+      await import('../../lib/workspace-metadata-host');
+    await expect(
+      desktopWorkspaceMetadataHost.addRepository(
+        {
+          workspaceId: 'personal-multi',
+          repository: {
+            selection: {
+              kind: 'local_picker_selection',
+              selectionId: 'sel-1',
+            },
+          },
+          repositorySelectionPath: '/repos/mobile',
+        },
+        { caller: WINDOW, idempotencyKey: 'in-process-key' },
+      ),
+    ).rejects.toMatchObject({ reason: 'invalid-request' });
+  });
+});
+
+describe('operation list reads on the daemon route (CAN-9238)', () => {
+  /*
+   * CAN-9238: on macOS and Linux, Electron main's transient-retry readers send
+   * core.operation.list to the daemon on main's own peer session, which asks
+   * only for the read grant. Windows, a latched daemon, a session found
+   * unreachable before the send and a daemon that doesn't offer the operation
+   * read in process. Once the query is sent, its failure is the answer: no
+   * in-process retry. The route never sends any other core.operation.* call.
+   */
+  // The jest setup turns the compiled table off for every suite; this one
+  // reads the real one, as production selects on it.
+  const { DAEMON_OPERATION_LEDGER_PLATFORMS } = jest.requireActual<
+    typeof Operations
+  >('@canopy/core-runtime/node/operations');
+  const PARAMS: CoreOperationListParams = {
+    scope: { executionId: 'golden-execution' },
+    kinds: ['golden-kind'],
+    pageSize: 50,
+  };
+  const PAGE = {
+    items: [],
+    nextCursor: null,
+    eventsCursor: { daemonEpoch: 'golden-ledger', sequence: 7 },
+  } as unknown as CoreOperationListResult;
+
+  interface Harness {
+    readonly route: DaemonOperationListRoute;
+    readonly query: jest.Mock;
+    readonly instruction: jest.Mock;
+    readonly openStream: jest.Mock;
+    readonly session: jest.Mock;
+    readonly onFallback: jest.Mock;
+  }
+
+  function harness(
+    reply: () => Promise<unknown>,
+    overrides: Partial<DaemonOperationListRouteOptions> & {
+      offered?: boolean;
+    } = {},
+  ): Harness {
+    const query = jest.fn(() => reply());
+    const instruction = jest.fn();
+    const openStream = jest.fn();
+    const client = {
+      query,
+      instruction,
+      openStream,
+      manifest: {
+        has: (kind: string, name: string): boolean =>
+          kind === 'operations' &&
+          name === 'core.operation.list' &&
+          overrides.offered !== false,
+      },
+    } as unknown as DaemonOperationListClient;
+    const session = jest.fn(() => Promise.resolve(client));
+    const onFallback = jest.fn();
+    const route = createDaemonOperationListRoute({
+      platform: 'darwin',
+      platforms: DAEMON_OPERATION_LEDGER_PLATFORMS,
+      session,
+      unreachableReason: (error) =>
+        error instanceof Error && error.message === 'unreachable'
+          ? 'connection_lost'
+          : null,
+      onFallback,
+      ...overrides,
+    });
+    return { route, query, instruction, openStream, session, onFallback };
+  }
+
+  it('L1 sends the list only on the ledger-owner platforms, Windows included (CAN-9905)', async () => {
+    for (const platform of ['darwin', 'linux', 'win32'] as const) {
+      expect(DAEMON_OPERATION_LEDGER_PLATFORMS[platform]).toBe(true);
+      const h = harness(() => Promise.resolve(PAGE), { platform });
+      const answer = await h.route.list(PARAMS);
+      expect(answer).toBe(PAGE);
+      expect(h.query).toHaveBeenCalledTimes(1);
+      // A platform the map turns off reads in process, with no daemon contact.
+      const off = harness(() => Promise.resolve(PAGE), {
+        platform,
+        platforms: { ...DAEMON_OPERATION_LEDGER_PLATFORMS, [platform]: false },
+      });
+      expect(await off.route.list(PARAMS)).toBeNull();
+      expect(off.session).not.toHaveBeenCalled();
+    }
+  });
+
+  it('L1 reads in process before the send: latched, unreachable, or not offered', async () => {
+    const latched = harness(() => Promise.resolve(PAGE), {
+      reachable: () => false,
+    });
+    expect(await latched.route.list(PARAMS)).toBeNull();
+    expect(latched.session).not.toHaveBeenCalled();
+
+    const unreachable = harness(() => Promise.resolve(PAGE), {
+      session: () => Promise.reject(new Error('unreachable')),
+    });
+    expect(await unreachable.route.list(PARAMS)).toBeNull();
+    expect(unreachable.onFallback).toHaveBeenCalledTimes(1);
+    expect(unreachable.onFallback).toHaveBeenCalledWith('connection_lost');
+
+    const notOffered = harness(() => Promise.resolve(PAGE), { offered: false });
+    expect(await notOffered.route.list(PARAMS)).toBeNull();
+    expect(notOffered.query).not.toHaveBeenCalled();
+  });
+
+  it('L1 answers a failure after the send with the typed error and no in-process retry', async () => {
+    const refusal = new CanopyClientError({
+      kind: 'unavailable',
+      message: 'golden refusal',
+      retry: { kind: 'never' },
+    } as never);
+    const h = harness(() => Promise.reject(refusal));
+    await expect(h.route.list(PARAMS)).rejects.toBe(refusal);
+    expect(h.query).toHaveBeenCalledTimes(1);
+    expect(h.onFallback).not.toHaveBeenCalled();
+
+    const lost = harness(() => Promise.reject(new Error('unreachable')));
+    await expect(lost.route.list(PARAMS)).rejects.toThrow('unreachable');
+    expect(lost.onFallback).not.toHaveBeenCalled();
+  });
+
+  it('L2 sends the caller params unchanged and returns the page as the daemon gave it', async () => {
+    const h = harness(() => Promise.resolve(PAGE));
+    expect(await h.route.list(PARAMS)).toBe(PAGE);
+    expect(h.query).toHaveBeenCalledWith(
+      'core.operation.list',
+      PARAMS,
+      undefined,
+    );
+  });
+
+  describe('the production route at the connections seam', () => {
+    const recorded = {
+      query: jest.fn<Promise<unknown>, [string, ...unknown[]]>(),
+      instruction: jest.fn(),
+      openStream: jest.fn(),
+    };
+    let offered = true;
+    let reply: () => Promise<unknown> = () => Promise.resolve(PAGE);
+    let attach: () => Promise<unknown> = () => Promise.resolve();
+    const get = jest.fn(async () => {
+      await attach();
+      return {
+        client: {
+          ...recorded,
+          manifest: {
+            has: (kind: string, name: string): boolean =>
+              kind === 'operations' &&
+              name === 'core.operation.list' &&
+              offered,
+          },
+        },
+      };
+    });
+    const health = {
+      setConsumerEnabled: jest.fn(),
+      isLatched: (): boolean => false,
+      noteFallback: jest.fn(),
+    };
+    const spies: jest.SpyInstance[] = [];
+    let unregister: () => void = () => undefined;
+    beforeEach(() => {
+      offered = true;
+      reply = (): Promise<unknown> => Promise.resolve(PAGE);
+      attach = (): Promise<unknown> => Promise.resolve();
+      recorded.query.mockImplementation(() => reply());
+      const access = jest.requireActual<typeof DaemonAccess>(
+        '../electron-daemon-access',
+      );
+      spies.push(
+        jest
+          .spyOn(access, 'getElectronDaemonConnections')
+          .mockReturnValue({ get } as never),
+        jest
+          .spyOn(access, 'getElectronDaemonFilesContext')
+          .mockResolvedValue({ authorityId: 'golden-authority' } as never),
+        jest
+          .spyOn(
+            jest.requireActual<typeof DaemonHealth>(
+              '../electron-daemon-health',
+            ),
+            'getElectronDaemonHealth',
+          )
+          .mockReturnValue(health as never),
+      );
+      unregister = registerDesktopDaemonOperationListRoute({
+        platform: 'darwin',
+        platforms: DAEMON_OPERATION_LEDGER_PLATFORMS,
+      });
+    });
+    afterEach(() => {
+      unregister();
+      for (const spy of spies.splice(0)) spy.mockRestore();
+      for (const mock of [
+        get,
+        recorded.query,
+        recorded.instruction,
+        recorded.openStream,
+        health.setConsumerEnabled,
+        health.noteFallback,
+      ])
+        mock.mockClear();
+    });
+
+    it('asks only for the read grant and sends nothing but the list, whatever the outcome', async () => {
+      expect(await routeOperationList(PARAMS)).toBe(PAGE);
+
+      reply = (): Promise<unknown> =>
+        Promise.reject(new Error('golden refusal'));
+      await expect(routeOperationList(PARAMS)).rejects.toThrow(
+        'golden refusal',
+      );
+
+      offered = false;
+      expect(await routeOperationList(PARAMS)).toBeNull();
+
+      const gone = markUnreachable(new Error('gone'), 'connection_lost');
+      attach = (): Promise<unknown> => Promise.reject(gone);
+      expect(await routeOperationList(PARAMS)).toBeNull();
+      expect(health.noteFallback).toHaveBeenCalledTimes(1);
+
+      expect(get).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'electron-main:operation-list',
+          interfaceKind: 'desktop',
+          grants: [OPERATION_GRANTS.read],
+        }),
+        expect.anything(),
+      );
+      expect(recorded.instruction).not.toHaveBeenCalled();
+      expect(recorded.openStream).not.toHaveBeenCalled();
+      expect(recorded.query).toHaveBeenCalledTimes(2);
+      for (const call of recorded.query.mock.calls)
+        expect(call[0]).toBe('core.operation.list');
+    });
+  });
+
+  it("the transient-retry readers take the route's answer and read in process only when nothing was sent", async () => {
+    const refusal = new Error('golden refusal');
+    const IN_PROCESS = { ...PAGE, items: [] };
+    const inProcess = jest.fn(() => Promise.resolve(IN_PROCESS));
+    const runtime = jest
+      .spyOn(
+        jest.requireActual<typeof RuntimeAccess>('../desktop-runtime-access'),
+        'getDesktopCanopyRuntime',
+      )
+      .mockReturnValue({ query: inProcess } as never);
+    const through = async <T>(
+      h: Harness,
+      read: () => Promise<T>,
+    ): Promise<T> => {
+      const unregister = registerDaemonOperationListRoute(h.route);
+      try {
+        return await read();
+      } finally {
+        unregister();
+      }
+    };
+    try {
+      const sent = harness(() => Promise.resolve(PAGE));
+      expect(
+        await through(sent, () =>
+          listPipelineExecutionInitiatedRuns('golden-execution'),
+        ),
+      ).toBe(PAGE.items);
+      expect(sent.query).toHaveBeenCalledWith(
+        'core.operation.list',
+        {
+          scope: { executionId: 'golden-execution' },
+          kinds: [CORE_INITIATED_WORK_RUN_KIND],
+          pageSize: 50,
+        },
+        undefined,
+      );
+
+      const refused = harness(() => Promise.reject(refusal));
+      await expect(
+        through(refused, () =>
+          listPipelineExecutionControls('golden-execution'),
+        ),
+      ).rejects.toBe(refusal);
+      expect(inProcess).not.toHaveBeenCalled();
+
+      const notOffered = harness(() => Promise.resolve(PAGE), {
+        offered: false,
+      });
+      expect(
+        await through(notOffered, () =>
+          listPipelineExecutionControls('golden-execution'),
+        ),
+      ).toBe(IN_PROCESS.items);
+      expect(inProcess).toHaveBeenCalledTimes(1);
+      expect(inProcess).toHaveBeenCalledWith(
+        'core.operation.list',
+        {
+          scope: { executionId: 'golden-execution' },
+          kinds: [CORE_PIPELINE_CONTROL_KIND],
+          pageSize: 50,
+        },
+        {
+          caller: expect.objectContaining({
+            grants: [OPERATION_GRANTS.read],
+          }) as unknown,
+        },
+      );
+    } finally {
+      runtime.mockRestore();
+    }
+  });
+
+  it('a list failure in the startup re-arm skips that execution only and start stays quiet', async () => {
+    const engine = {
+      acceptOccurrence: jest.fn(),
+      runAccepted: jest.fn(),
+      cancelWhere: jest.fn(),
+      liveRuns: jest.fn(() => []),
+      registerResumer: jest.fn(),
+      whenRecovered: jest.fn(() => Promise.resolve()),
+      waitForRun: jest.fn(),
+    };
+    const paused = (id: string, reasonId: string): unknown => ({
+      id,
+      status: 'paused',
+      status_reasons: [
+        {
+          id: reasonId,
+          kind: 'provider_temporarily_unavailable',
+          source: { job_id: 'golden-job', step_id: 'golden-step' },
+        },
+      ],
+    });
+    const listRetryRuns = jest.fn((executionId: string) =>
+      executionId === 'golden-refused'
+        ? Promise.reject(new Error('golden refusal'))
+        : Promise.resolve([]),
+    );
+    const readPreferences = jest.fn(() =>
+      Promise.resolve({ autoRetryTransientErrorsPipelines: false }),
+    );
+    const resume = jest.fn();
+    const retries = new PipelineTransientRetries(engine as never);
+    expect(() =>
+      retries.start({
+        resume,
+        readPreferences: readPreferences as never,
+        listRetryRuns,
+        listExecutionControls: jest.fn(),
+        readExecution: jest.fn(),
+        listPausedExecutions: () =>
+          Promise.resolve([
+            paused('golden-refused', '00000000-0000-4000-8000-000000000001'),
+            paused('golden-rearmed', '00000000-0000-4000-8000-000000000002'),
+          ] as never),
+        getWindow: () => null,
+      }),
+    ).not.toThrow();
+    await retries.whenRecovered();
+    expect(listRetryRuns.mock.calls).toEqual([
+      ['golden-refused'],
+      ['golden-rearmed'],
+    ]);
+    // Only the second execution reaches its retry schedule.
+    expect(readPreferences).toHaveBeenCalledTimes(1);
+    expect(engine.acceptOccurrence).not.toHaveBeenCalled();
+    expect(resume).not.toHaveBeenCalled();
+  });
+
+  it('main registers the operation list route before it starts the transient retries', () => {
+    const source = readFileSync(
+      path.join(__dirname, '..', '..', 'index.ts'),
+      'utf8',
+    );
+    const register = source.indexOf(
+      'registerDesktopDaemonOperationListRoute();',
+    );
+    const start = source.indexOf('startPipelineTransientRetries(');
+    expect(register).toBeGreaterThan(-1);
+    expect(
+      source.indexOf(
+        'registerDesktopDaemonOperationListRoute();',
+        register + 1,
+      ),
+    ).toBe(-1);
+    expect(start).toBeGreaterThan(register);
+  });
+
+  it('the route and its session name no core.operation.* call but the list', () => {
+    const root = path.join(__dirname, '..', '..');
+    const sources = [
+      path.join(root, 'lib', 'daemon-operation-list-route.ts'),
+      path.join(root, 'canopy-runtime', 'electron-daemon-operation-access.ts'),
+    ];
+    const named = sources.map((file) => [
+      ...new Set(
+        readFileSync(file, 'utf8').match(/core\.operation\.[A-Za-z]+/g),
+      ),
+    ]);
+    expect(named[0]).toEqual(['core.operation.list']);
+    expect(
+      Object.keys(
+        jest.requireActual<Record<string, unknown>>(
+          '../electron-daemon-operation-access',
+        ),
+      ),
+    ).toEqual(['registerDesktopDaemonOperationListRoute']);
+    for (const names of named)
+      for (const name of names) expect(name).toBe('core.operation.list');
   });
 });
 
@@ -840,3 +2582,4825 @@ function mainSourcesImporting(module: string): string[] {
   walk(MAIN);
   return found;
 }
+
+describe('owner receipts in process (CAN-7524 with CAN-8244)', () => {
+  const UPSERT = 'core.pipeline.definition.upsert';
+  const key = pipelineDefinitionReplayKey(
+    PIPELINE_DEFINITION_DESKTOP_CALLER,
+    'draft',
+  );
+  const receipt = {
+    kind: 'definition',
+    definitionId: 'draft-definition',
+    revision: 1,
+    checksum: 'draft-checksum',
+    enabled: true,
+  } as const;
+  /** Record, read and unpin a receipt on a fresh in-process dispatcher. */
+  const receiptCalls = async (
+    caller: CanopyCallerDescriptor,
+  ): Promise<unknown[]> => {
+    const handlers = createCorePipelineDefinitionHandlers({
+      authorityId: PIPELINE_DEFINITION_DESKTOP_CALLER.authorityId ?? '',
+      load: () => Promise.reject(new Error('No write runs here.')),
+    });
+    const dispatcher = createCanopyDispatcher({
+      profile: 'core',
+      definitions: {
+        queries: PIPELINE_DEFINITION_QUERY_DEFINITIONS,
+        instructions: PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
+        streams: {},
+      },
+      handlers: { ...handlers, streams: {} },
+    });
+    const meta = { _meta: { idempotencyKey: 'k' } };
+    const options = { caller, metadata: { idempotencyKey: 'k' } };
+    // Each settles on its own, whatever the one before answered.
+    const settle = (call: Promise<unknown>): Promise<unknown> =>
+      call.catch((error: unknown) => error);
+    return [
+      await settle(
+        dispatcher.instruction(
+          'core.pipeline.definition.receipt.recordRecovered',
+          {
+            operation: UPSERT,
+            key,
+            fingerprint: 'f'.repeat(64),
+            receipt,
+            pinnedUntilPromoted: true,
+            ...meta,
+          },
+          options,
+        ),
+      ),
+      await settle(
+        dispatcher.query(
+          'core.pipeline.definition.receipt.get',
+          { operation: UPSERT, key },
+          { caller },
+        ),
+      ),
+      await settle(
+        dispatcher.instruction(
+          'core.pipeline.definition.receipt.unpin',
+          { operation: UPSERT, key, ...meta },
+          options,
+        ),
+      ),
+    ];
+  };
+
+  it("lets main's desktop caller keep receipts, and refuses agents, Remote Control, windows and the CLI", async () => {
+    expect(PIPELINE_DEFINITION_DESKTOP_CALLER.grants).toContain(
+      PIPELINE_GRANTS.ownerImport,
+    );
+    expect(await receiptCalls(PIPELINE_DEFINITION_DESKTOP_CALLER)).toEqual([
+      {},
+      { status: 'found', fingerprint: 'f'.repeat(64), receipt },
+      { unpinned: true },
+    ]);
+    const window: CanopyCallerDescriptor = {
+      ...PIPELINE_DEFINITION_DESKTOP_CALLER,
+      principalId: 'window:main',
+      grants: [PIPELINE_GRANTS.read, PIPELINE_GRANTS.write],
+    };
+    const denied = { payload: { kind: 'permission_denied' } };
+    for (const caller of [
+      PIPELINE_DEFINITION_AGENT_CALLER,
+      PIPELINE_DEFINITION_REMOTE_CONTROL_CALLER,
+      window,
+      { ...window, principalId: 'local-user', interfaceKind: 'cli' as const },
+    ]) {
+      expect(caller.grants).not.toContain(PIPELINE_GRANTS.ownerImport);
+      expect(await receiptCalls(caller)).toMatchObject([
+        denied,
+        denied,
+        denied,
+      ]);
+    }
+  });
+});
+
+describe('workspace items and context daemon route (CAN-9912)', () => {
+  const ACME_ORG_ID = '11111111-1111-4111-8111-111111111111';
+  const BETA_ORG_ID = '22222222-2222-4222-8222-222222222222';
+  type ContextStore = ReturnType<typeof createDaemonWorkspaceContextStore>;
+
+  function makeAccountEntry(
+    accountId: string,
+    organizations: readonly {
+      id: string;
+      name: string;
+      role: 'OWNER' | 'ADMIN' | 'MEMBER';
+    }[],
+  ): CanopyCloudAccountStore.CanopyCloudAccountEntry {
+    return {
+      apiKey: `key-${accountId}`,
+      capabilities: [],
+      account: {
+        id: accountId,
+        email: `${accountId}@example.com`,
+        name: accountId,
+        role: 'DEVELOPER',
+      },
+      organizations: organizations.map((org) => ({
+        id: org.id,
+        name: org.name,
+        slug: org.id,
+        role: org.role,
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      })),
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+  }
+
+  function createContextStream(
+    store: ContextStore,
+    signal?: AbortSignal,
+  ): DaemonWorkspaceItemsStreamHandle {
+    const queue: CanopyClientStreamFrame<CoreWorkspaceContextEvent, unknown>[] =
+      [];
+    const waiters: Array<() => void> = [];
+    let closed = false;
+    let seq = 0;
+
+    const wake = (): void => {
+      while (waiters.length > 0) {
+        waiters.shift()?.();
+      }
+    };
+
+    const unsubscribe = store.subscribe((event) => {
+      if (closed) return;
+      seq += 1;
+      queue.push({
+        kind: 'item',
+        cursor: { daemonEpoch: 'epoch-1', sequence: seq },
+        item: event,
+      });
+      wake();
+    });
+
+    const close = (): void => {
+      if (closed) return;
+      closed = true;
+      unsubscribe();
+      wake();
+    };
+
+    if (signal?.aborted) {
+      close();
+    } else {
+      signal?.addEventListener('abort', close, { once: true });
+    }
+
+    const frames: AsyncIterable<
+      CanopyClientStreamFrame<CoreWorkspaceContextEvent, unknown>
+    > = {
+      [Symbol.asyncIterator](): AsyncIterator<
+        CanopyClientStreamFrame<CoreWorkspaceContextEvent, unknown>
+      > {
+        return {
+          async next(): Promise<
+            IteratorResult<
+              CanopyClientStreamFrame<CoreWorkspaceContextEvent, unknown>
+            >
+          > {
+            while (queue.length === 0 && !closed) {
+              await new Promise<void>((resolve) => {
+                waiters.push(resolve);
+              });
+            }
+            const nextFrame = queue.shift();
+            if (nextFrame !== undefined) {
+              return { value: nextFrame, done: false };
+            }
+            return { value: undefined, done: true };
+          },
+        };
+      },
+    };
+
+    return { frames, close };
+  }
+
+  function createStoreBackedClient(
+    store: ContextStore,
+    options: {
+      readonly onGet?: (
+        params: CoreWorkspaceItemGetParams,
+      ) => Promise<CoreWorkspaceItem>;
+      readonly onImport?: (
+        params: CoreWorkspaceItemImportParams,
+      ) => Promise<CoreWorkspaceItemImportResult>;
+      readonly advertisedOperations?: ReadonlySet<string>;
+      /** Answers a set instead of the store; `lose` drops the connection. */
+      readonly onSet?: (
+        params: CoreWorkspaceContextSetParams,
+        lose: () => void,
+      ) => Promise<CoreWorkspaceContextSnapshot> | undefined;
+    } = {},
+  ): {
+    readonly client: DaemonWorkspaceItemsClient;
+    readonly abort: () => void;
+    readonly openStreamCount: () => number;
+  } {
+    const controller = new AbortController();
+    const identity = { epoch: Math.random() };
+    let streamsOpened = 0;
+
+    function query(
+      name: 'core.workspace.item.get',
+      params: CoreWorkspaceItemGetParams,
+    ): Promise<CoreWorkspaceItem>;
+    function query(
+      name: 'core.workspace.item.list',
+      params: CoreWorkspaceItemListParams,
+    ): Promise<CoreWorkspaceItemListResult>;
+    function query(
+      name: 'core.workspace.context.get',
+      params: Record<string, never>,
+    ): Promise<CoreWorkspaceContextSnapshot>;
+    function query(
+      name: string,
+      params?:
+        | CoreWorkspaceItemGetParams
+        | CoreWorkspaceItemListParams
+        | Record<string, never>,
+    ): Promise<
+      | CoreWorkspaceItem
+      | CoreWorkspaceItemListResult
+      | CoreWorkspaceContextSnapshot
+    > {
+      if (name === 'core.workspace.context.get') return store.get();
+      if (
+        name === 'core.workspace.item.get' &&
+        params !== undefined &&
+        'itemId' in params &&
+        typeof params.itemId === 'string' &&
+        options.onGet
+      ) {
+        return options.onGet({ itemId: params.itemId });
+      }
+      return Promise.reject(new Error(`Unexpected query ${name}`));
+    }
+
+    function instruction(
+      name: 'core.workspace.item.import',
+      params: CoreWorkspaceItemImportParams,
+    ): Promise<CoreWorkspaceItemImportResult>;
+    function instruction(
+      name: 'core.workspace.item.delete',
+      params: CoreWorkspaceItemDeleteParams,
+    ): Promise<CoreWorkspaceItemDeleteResult>;
+    function instruction(
+      name: 'core.workspace.context.set',
+      params: CoreWorkspaceContextSetParams,
+    ): Promise<CoreWorkspaceContextSnapshot>;
+    function instruction(
+      name: 'core.workspace.context.syncAccount',
+      params: CoreWorkspaceContextSyncAccountParams,
+    ): Promise<CoreWorkspaceContextSnapshot>;
+    function instruction(
+      name: string,
+      input:
+        | CoreWorkspaceItemImportParams
+        | CoreWorkspaceItemDeleteParams
+        | CoreWorkspaceContextSetParams
+        | CoreWorkspaceContextSyncAccountParams,
+    ): Promise<
+      | CoreWorkspaceItemImportResult
+      | CoreWorkspaceItemDeleteResult
+      | CoreWorkspaceContextSnapshot
+    > {
+      if (name === 'core.workspace.context.set' && 'context' in input) {
+        return (
+          options.onSet?.(input, () => controller.abort()) ??
+          store.set(input.context, input.expectedRevision)
+        );
+      }
+      if (
+        name === 'core.workspace.context.syncAccount' &&
+        'accountId' in input
+      ) {
+        return store.syncAccount(input);
+      }
+      if (
+        name === 'core.workspace.item.import' &&
+        'sources' in input &&
+        options.onImport
+      ) {
+        return options.onImport(input);
+      }
+      return Promise.reject(new Error(`Unexpected instruction ${name}`));
+    }
+
+    const client: DaemonWorkspaceItemsClient = {
+      signal: controller.signal,
+      identity,
+      manifest: {
+        has: (_kind, name) =>
+          options.advertisedOperations
+            ? options.advertisedOperations.has(name)
+            : true,
+      },
+      query,
+      instruction,
+      openStream: (_name, _params, streamOptions) => {
+        streamsOpened += 1;
+        const combined = streamOptions?.signal
+          ? AbortSignal.any([controller.signal, streamOptions.signal])
+          : controller.signal;
+        return Promise.resolve(createContextStream(store, combined));
+      },
+    };
+
+    return {
+      client,
+      abort: () => controller.abort(),
+      openStreamCount: () => streamsOpened,
+    };
+  }
+
+  function createReconnectableSession(initial: DaemonWorkspaceItemsClient): {
+    readonly session: DaemonWorkspaceItemsSession;
+    reconnect(next: DaemonWorkspaceItemsClient): void;
+  } {
+    const sessionController = new AbortController();
+    let current = initial;
+    let leaseSeq = 1;
+    const registrations = new Map<
+      string,
+      (
+        lease: { readonly leaseId: string },
+        connected: DaemonWorkspaceItemsClient,
+      ) => void | Promise<void>
+    >();
+
+    const session: DaemonWorkspaceItemsSession = {
+      signal: sessionController.signal,
+      get client(): DaemonWorkspaceItemsClient {
+        return current;
+      },
+      lease: {
+        register(key, issue) {
+          registrations.set(key, issue);
+          void issue({ leaseId: `lease-${leaseSeq}` }, current);
+          return () => {
+            if (registrations.get(key) === issue) {
+              registrations.delete(key);
+            }
+          };
+        },
+      },
+    };
+
+    return {
+      session,
+      reconnect(next) {
+        current = next;
+        leaseSeq += 1;
+        for (const issue of registrations.values()) {
+          void issue({ leaseId: `lease-${leaseSeq}` }, current);
+        }
+      },
+    };
+  }
+
+  let dataRoot: string;
+
+  beforeEach(() => {
+    dataRoot = mkdtempSync(join(tmpdir(), 'canopy-can9912-route-'));
+    jest
+      .spyOn(DesktopPaths, 'getWorkspaceContextFilePath')
+      .mockReturnValue(join(dataRoot, 'workspace-context.json'));
+    jest
+      .spyOn(HostedFeatures, 'organizationProjectsAvailable')
+      .mockReturnValue(true);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    rmSync(dataRoot, { recursive: true, force: true });
+  });
+
+  it('T1w selects every platform: Windows main is the spawned daemon proven peer since CAN-5771 D19', () => {
+    expect(DAEMON_WORKSPACE_ITEMS_PLATFORMS).toMatchObject({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+  });
+
+  it('T1a keeps an attached win32 desktop item import and delete in process before the send (CAN-9905)', async () => {
+    // A desktop that did not spawn the daemon sends no peer proof. With W5
+    // composed it still holds core.workspace.read/write, so the item ops are
+    // advertised, but neither the peer-only context ops nor the item write
+    // marker are: the route must not send a write the daemon would refuse
+    // with permission_denied after the send.
+    const store = createDaemonWorkspaceContextStore({ dataRoot });
+    const onImport = jest.fn(() => Promise.resolve({ outcomes: [] }));
+    const attached = createStoreBackedClient(store, {
+      advertisedOperations: new Set([
+        'core.workspace.item.get',
+        'core.workspace.item.list',
+        'core.workspace.item.import',
+        'core.workspace.item.delete',
+      ]),
+      onImport,
+    });
+    const instructionSpy = jest.spyOn(attached.client, 'instruction');
+    const { session } = createReconnectableSession(attached.client);
+    const route = createDaemonWorkspaceItemsRoute({
+      platform: () => 'win32',
+      isLatched: () => false,
+      noteFallback: () => undefined,
+      setConsumerEnabled: () => undefined,
+      getFilesContext: () => Promise.resolve({ authorityId: 'local' }),
+      getSession: () => Promise.resolve(session),
+      onLeaseActive: () => (): void => undefined,
+    });
+    const itemId = encodeStoredWorkspaceItemId({
+      workspaceId: 'proj-1',
+      worktreeId: 'wt-1',
+      kind: 'attachment',
+      name: 'photo.png',
+    });
+    if (itemId === null) throw new Error('Expected encoded attachment ID.');
+    const importFallback = jest.fn(() => Promise.resolve({ outcomes: [] }));
+    await expect(
+      route.importWorkspaceItems(
+        {
+          workspaceId: 'proj-1',
+          worktreeId: 'wt-1',
+          kind: 'attachment',
+          sources: [
+            {
+              kind: 'inline',
+              filename: 'photo.png',
+              dataBase64: Buffer.from('png').toString('base64'),
+            },
+          ],
+        },
+        'attached-import',
+        importFallback,
+      ),
+    ).resolves.toEqual({ outcomes: [] });
+    expect(importFallback).toHaveBeenCalledTimes(1);
+
+    const deleteFallback = jest.fn(() =>
+      Promise.resolve({ deleted: true } as never),
+    );
+    await expect(
+      route.deleteWorkspaceItem(
+        { itemId, expectedRevision: 1 },
+        'attached-delete',
+        deleteFallback,
+      ),
+    ).resolves.toEqual({ deleted: true });
+    expect(deleteFallback).toHaveBeenCalledTimes(1);
+    expect(onImport).not.toHaveBeenCalled();
+    expect(instructionSpy).not.toHaveBeenCalled();
+  });
+
+  it('converges desktop and daemon contexts on equal-revision A -> B -> A account roundtrip', async () => {
+    const accountA = makeAccountEntry('acct-a', [
+      { id: ACME_ORG_ID, name: 'Acme', role: 'OWNER' },
+    ]);
+    const accountB = makeAccountEntry('acct-b', []);
+    const accountEvents: {
+      emit:
+        | ((
+            entry: CanopyCloudAccountStore.CanopyCloudAccountEntry | null,
+          ) => void)
+        | null;
+    } = { emit: null };
+    jest
+      .spyOn(CanopyCloudAccountStore, 'readCanopyCloudAccountWithStatus')
+      .mockResolvedValue({ status: 'ok', entry: accountA });
+    jest
+      .spyOn(CanopyCloudAccountStore, 'subscribeCanopyCloudAccountChanges')
+      .mockImplementation((listener) => {
+        accountEvents.emit = listener;
+        return (): void => {
+          accountEvents.emit = null;
+        };
+      });
+
+    const store = createDaemonWorkspaceContextStore({ dataRoot });
+    const daemonClient = createStoreBackedClient(store);
+    const { session } = createReconnectableSession(daemonClient.client);
+    const route = createDaemonWorkspaceItemsRoute({
+      platform: () => 'darwin',
+      isLatched: () => false,
+      noteFallback: () => undefined,
+      setConsumerEnabled: () => undefined,
+      getFilesContext: () => Promise.resolve({ authorityId: 'local' }),
+      getSession: () => Promise.resolve(session),
+      onLeaseActive: () => (): void => undefined,
+    });
+
+    const service = createWorkspaceContextService({
+      daemonBridge: route.workspaceContextBridge,
+    });
+    try {
+      await service.initialize();
+      await service.setContext({
+        kind: 'organization',
+        organizationId: ACME_ORG_ID,
+      });
+      expect(service.getState()).toMatchObject({
+        context: { kind: 'organization', organizationId: ACME_ORG_ID },
+        revision: 1,
+      });
+
+      accountEvents.emit?.(accountB);
+      await service.whenIdle();
+      expect(service.getState()).toMatchObject({
+        context: { kind: 'personal' },
+        revision: 2,
+      });
+
+      // Return to A: both desktop and daemon fence to revision 3, and desktop
+      // must adopt the daemon's restored Acme selection at equal revision 3.
+      accountEvents.emit?.(accountA);
+      await service.whenIdle();
+
+      expect(service.getState()).toMatchObject({
+        context: { kind: 'organization', organizationId: ACME_ORG_ID },
+        revision: 3,
+      });
+      const daemonSnapshot = await route.getWorkspaceContext(() =>
+        Promise.reject(new Error('unexpected local fallback')),
+      );
+      expect(daemonSnapshot).toMatchObject({
+        context: { kind: 'organization', organizationId: ACME_ORG_ID },
+        revision: 3,
+      });
+    } finally {
+      service.dispose();
+      store.dispose();
+    }
+  });
+
+  it('re-syncs account state and re-opens context events on daemon reconnect and after initial sync fallback', async () => {
+    const accountA = makeAccountEntry('acct-a', [
+      { id: ACME_ORG_ID, name: 'Acme', role: 'OWNER' },
+    ]);
+    jest
+      .spyOn(CanopyCloudAccountStore, 'readCanopyCloudAccountWithStatus')
+      .mockResolvedValue({ status: 'ok', entry: accountA });
+    jest
+      .spyOn(CanopyCloudAccountStore, 'subscribeCanopyCloudAccountChanges')
+      .mockReturnValue(() => undefined);
+
+    // Part 1: crash/respawn reconnect on an existing leased session.
+    const store1 = createDaemonWorkspaceContextStore({ dataRoot });
+    const client1 = createStoreBackedClient(store1);
+    const managed = createReconnectableSession(client1.client);
+    const route = createDaemonWorkspaceItemsRoute({
+      platform: () => 'darwin',
+      isLatched: () => false,
+      noteFallback: () => undefined,
+      setConsumerEnabled: () => undefined,
+      getFilesContext: () => Promise.resolve({ authorityId: 'local' }),
+      getSession: () => Promise.resolve(managed.session),
+      onLeaseActive: () => (): void => undefined,
+    });
+
+    const service = createWorkspaceContextService({
+      daemonBridge: route.workspaceContextBridge,
+    });
+    const broadcasts: WorkspaceContextBroadcast[] = [];
+    service.subscribe((event) => broadcasts.push(event));
+
+    const store2 = createDaemonWorkspaceContextStore({ dataRoot });
+    const client2 = createStoreBackedClient(store2);
+    try {
+      await service.initialize();
+      await service.setContext({
+        kind: 'organization',
+        organizationId: ACME_ORG_ID,
+      });
+      expect(service.getState()).toMatchObject({
+        context: { kind: 'organization', organizationId: ACME_ORG_ID },
+        revision: 1,
+      });
+
+      // Simulate daemon crash + respawn into fresh store2 (initially accountId=null, rev 0).
+      client1.abort();
+      store1.dispose();
+      managed.reconnect(client2.client);
+
+      // Context read awaits account re-sync and returns the restored org + memberships.
+      const afterRestart = await route.getWorkspaceContext(() =>
+        Promise.reject(new Error('unexpected local fallback')),
+      );
+      expect(afterRestart).toMatchObject({
+        context: { kind: 'organization', organizationId: ACME_ORG_ID },
+        revision: 1,
+        organizations: [{ id: ACME_ORG_ID, name: 'Acme', role: 'OWNER' }],
+      });
+
+      // Switch using the previously issued revision (1) succeeds on the fresh daemon.
+      const switched = await service.setContext({ kind: 'personal' }, 1);
+      expect(switched).toMatchObject({
+        context: { kind: 'personal' },
+        revision: 2,
+      });
+
+      // External switch on the replacement daemon reaches desktop via re-opened stream.
+      expect(client2.openStreamCount()).toBeGreaterThanOrEqual(1);
+      await store2.set(
+        { kind: 'organization', organizationId: ACME_ORG_ID },
+        2,
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(service.getState()).toMatchObject({
+        context: { kind: 'organization', organizationId: ACME_ORG_ID },
+        revision: 3,
+      });
+      expect(
+        broadcasts.some(
+          (event) =>
+            event.revision === 3 &&
+            event.context.kind === 'organization' &&
+            event.context.organizationId === ACME_ORG_ID,
+        ),
+      ).toBe(true);
+    } finally {
+      service.dispose();
+      store2.dispose();
+    }
+
+    // Part 2: recovery when initial syncAccount fell back while daemon was unavailable.
+    const store3 = createDaemonWorkspaceContextStore({ dataRoot });
+    const client3 = createStoreBackedClient(store3);
+    const { session: session3 } = createReconnectableSession(client3.client);
+    let daemonAvailable = false;
+    const recoveryRoute = createDaemonWorkspaceItemsRoute({
+      platform: () => 'darwin',
+      isLatched: () => false,
+      noteFallback: () => undefined,
+      setConsumerEnabled: () => undefined,
+      getFilesContext: () => Promise.resolve({ authorityId: 'local' }),
+      getSession: () => {
+        if (daemonAvailable) return Promise.resolve(session3);
+        const unreachable = new Error('daemon starting');
+        markUnreachable(unreachable, 'start_failed');
+        return Promise.reject(unreachable);
+      },
+      onLeaseActive: () => (): void => undefined,
+    });
+    const recoveryService = createWorkspaceContextService({
+      daemonBridge: recoveryRoute.workspaceContextBridge,
+    });
+    try {
+      await recoveryService.initialize();
+      daemonAvailable = true;
+
+      // Without any new account event, the first daemon context read syncs
+      // account A and returns its persisted selection + memberships.
+      const synced = await recoveryRoute.getWorkspaceContext(() =>
+        Promise.reject(new Error('unexpected local fallback')),
+      );
+      expect(synced).toMatchObject({
+        context: { kind: 'organization', organizationId: ACME_ORG_ID },
+        revision: 3,
+        organizations: [{ id: ACME_ORG_ID, name: 'Acme', role: 'OWNER' }],
+      });
+    } finally {
+      recoveryService.dispose();
+      store3.dispose();
+    }
+  });
+
+  it('does not fall back locally or duplicate attachments when an import response is lost after commit', async () => {
+    const attachmentsDir = join(
+      dataRoot,
+      'workspaces',
+      'proj-1',
+      'attachments',
+      'wt-1',
+    );
+    mkdirSync(attachmentsDir, { recursive: true });
+
+    const store = createDaemonWorkspaceContextStore({ dataRoot });
+    let abortClient = (): void => undefined;
+    const daemonClient = createStoreBackedClient(store, {
+      onImport: () => {
+        // Simulate daemon committing photo.png before connection drops.
+        writeFileSync(join(attachmentsDir, 'photo.png'), Buffer.from('png'));
+        abortClient();
+        return Promise.reject(
+          new CanopyClientError({
+            kind: 'unavailable',
+            message: 'Connection closed before response arrived.',
+            retry: { kind: 'same_idempotency_key' },
+          }),
+        );
+      },
+    });
+    abortClient = daemonClient.abort;
+    const { session } = createReconnectableSession(daemonClient.client);
+    const route = createDaemonWorkspaceItemsRoute({
+      platform: () => 'darwin',
+      isLatched: () => false,
+      noteFallback: () => undefined,
+      setConsumerEnabled: () => undefined,
+      getFilesContext: () => Promise.resolve({ authorityId: 'local' }),
+      getSession: () => Promise.resolve(session),
+      onLeaseActive: () => (): void => undefined,
+    });
+
+    const inProcess = jest.fn(() => {
+      writeFileSync(join(attachmentsDir, 'photo-2.png'), Buffer.from('png'));
+      return Promise.resolve({ outcomes: [] });
+    });
+
+    try {
+      await expect(
+        route.importWorkspaceItems(
+          {
+            workspaceId: 'proj-1',
+            worktreeId: 'wt-1',
+            kind: 'attachment',
+            sources: [
+              {
+                kind: 'inline',
+                filename: 'photo.png',
+                dataBase64: Buffer.from('png').toString('base64'),
+              },
+            ],
+          },
+          'import-key-1',
+          inProcess,
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          retry: { kind: 'same_idempotency_key' },
+          details: { idempotencyKey: 'import-key-1' },
+        },
+      });
+      expect(inProcess).not.toHaveBeenCalled();
+      expect(readdirSync(attachmentsDir)).toEqual(['photo.png']);
+
+      // Pre-dispatch refusal (operation not advertised) still falls back safely.
+      const olderClient = createStoreBackedClient(store, {
+        advertisedOperations: new Set<string>(),
+      });
+      const { session: olderSession } = createReconnectableSession(
+        olderClient.client,
+      );
+      const olderRoute = createDaemonWorkspaceItemsRoute({
+        platform: () => 'darwin',
+        isLatched: () => false,
+        noteFallback: () => undefined,
+        setConsumerEnabled: () => undefined,
+        getFilesContext: () => Promise.resolve({ authorityId: 'local' }),
+        getSession: () => Promise.resolve(olderSession),
+        onLeaseActive: () => (): void => undefined,
+      });
+      const fallbackResult: CoreWorkspaceItemImportResult = { outcomes: [] };
+      const preDispatchInProcess = jest.fn(() =>
+        Promise.resolve(fallbackResult),
+      );
+      await expect(
+        olderRoute.importWorkspaceItems(
+          {
+            workspaceId: 'proj-1',
+            worktreeId: 'wt-1',
+            kind: 'attachment',
+            sources: [
+              {
+                kind: 'inline',
+                filename: 'photo.png',
+                dataBase64: Buffer.from('png').toString('base64'),
+              },
+            ],
+          },
+          'import-key-2',
+          preDispatchInProcess,
+        ),
+      ).resolves.toBe(fallbackResult);
+      expect(preDispatchInProcess).toHaveBeenCalledTimes(1);
+    } finally {
+      store.dispose();
+    }
+  });
+
+  it('publishes desktop accountEpoch consistently across IPC get, set, and broadcasts so hydrated windows accept valid switches', async () => {
+    const accountA = makeAccountEntry('acct-a', [
+      { id: ACME_ORG_ID, name: 'Acme', role: 'OWNER' },
+    ]);
+    const accountB = makeAccountEntry('acct-b', []);
+    const accountEvents: {
+      emit:
+        | ((
+            entry: CanopyCloudAccountStore.CanopyCloudAccountEntry | null,
+          ) => void)
+        | null;
+    } = { emit: null };
+    jest
+      .spyOn(CanopyCloudAccountStore, 'readCanopyCloudAccountWithStatus')
+      .mockResolvedValue({ status: 'ok', entry: accountA });
+    jest
+      .spyOn(CanopyCloudAccountStore, 'subscribeCanopyCloudAccountChanges')
+      .mockImplementation((listener) => {
+        accountEvents.emit = listener;
+        return (): void => {
+          accountEvents.emit = null;
+        };
+      });
+
+    const store1 = createDaemonWorkspaceContextStore({ dataRoot });
+    const client1 = createStoreBackedClient(store1);
+    const managed = createReconnectableSession(client1.client);
+    const route = createDaemonWorkspaceItemsRoute({
+      platform: () => 'darwin',
+      isLatched: () => false,
+      noteFallback: () => undefined,
+      setConsumerEnabled: () => undefined,
+      getFilesContext: () => Promise.resolve({ authorityId: 'local' }),
+      getSession: () => Promise.resolve(managed.session),
+      onLeaseActive: () => (): void => undefined,
+    });
+    const service = createWorkspaceContextService({
+      daemonBridge: route.workspaceContextBridge,
+    });
+
+    // Mirror the renderer's workspaceContextStore.applyBroadcast epoch check:
+    // any broadcast with accountEpoch < mainAccountEpoch is discarded.
+    interface HydratedWindowMirror {
+      mainAccountEpoch: number | null;
+      context:
+        | { kind: 'personal' }
+        | { kind: 'organization'; organizationId: string };
+      revision: number;
+      applyBroadcast(broadcast: WorkspaceContextBroadcast): void;
+    }
+    const hydratedWindow: HydratedWindowMirror = {
+      mainAccountEpoch: null,
+      context: { kind: 'personal' },
+      revision: 0,
+      applyBroadcast(broadcast: WorkspaceContextBroadcast): void {
+        if (
+          broadcast.accountEpoch !== undefined &&
+          this.mainAccountEpoch !== null &&
+          broadcast.accountEpoch < this.mainAccountEpoch
+        ) {
+          return;
+        }
+        this.context = broadcast.context;
+        this.revision = broadcast.revision;
+        if (broadcast.accountEpoch !== undefined) {
+          this.mainAccountEpoch = broadcast.accountEpoch;
+        }
+      },
+    };
+    service.subscribe((broadcast) => hydratedWindow.applyBroadcast(broadcast));
+
+    const store2 = createDaemonWorkspaceContextStore({ dataRoot });
+    const client2 = createStoreBackedClient(store2);
+    try {
+      await service.initialize();
+      // Daemon's internal syncAccount bumped its own epoch to 1, while desktop
+      // authority generation stays 0 until a real account change.
+      expect((await store1.get()).accountEpoch).toBe(1);
+      expect(service.accountEpoch()).toBe(0);
+
+      const hydrated = await readWorkspaceContextSnapshotForIpc(
+        service,
+        (inProcess) => route.getWorkspaceContext(inProcess),
+      );
+      expect(hydrated.accountEpoch).toBe(0);
+      hydratedWindow.mainAccountEpoch = hydrated.accountEpoch ?? null;
+      hydratedWindow.context = hydrated.context;
+      hydratedWindow.revision = hydrated.revision;
+
+      // Switch context: broadcast carries desktop epoch 0, so the hydrated
+      // window accepts it instead of dropping it against daemon epoch 1.
+      await service.setContext({
+        kind: 'organization',
+        organizationId: ACME_ORG_ID,
+      });
+      expect(hydratedWindow).toMatchObject({
+        mainAccountEpoch: 0,
+        context: { kind: 'organization', organizationId: ACME_ORG_ID },
+        revision: 1,
+      });
+
+      // Reconnect to a replacement daemon store (bumping daemon epoch again)
+      // and re-hydrate: IPC get still exposes desktop epoch 0, and subsequent
+      // broadcasts continue to apply.
+      client1.abort();
+      store1.dispose();
+      managed.reconnect(client2.client);
+
+      const rehydrated = await readWorkspaceContextSnapshotForIpc(
+        service,
+        (inProcess) => route.getWorkspaceContext(inProcess),
+      );
+      expect(rehydrated.accountEpoch).toBe(0);
+      hydratedWindow.mainAccountEpoch = rehydrated.accountEpoch ?? null;
+
+      await service.setContext({ kind: 'personal' }, 1);
+      expect(hydratedWindow).toMatchObject({
+        mainAccountEpoch: 0,
+        context: { kind: 'personal' },
+        revision: 2,
+      });
+
+      // Real account change advances desktop epoch to 1 across broadcasts and IPC get.
+      accountEvents.emit?.(accountB);
+      await service.whenIdle();
+      expect(service.accountEpoch()).toBe(1);
+      expect(hydratedWindow.mainAccountEpoch).toBe(1);
+      const afterAccountChange = await readWorkspaceContextSnapshotForIpc(
+        service,
+        (inProcess) => route.getWorkspaceContext(inProcess),
+      );
+      expect(afterAccountChange.accountEpoch).toBe(1);
+    } finally {
+      service.dispose();
+      store1.dispose();
+      store2.dispose();
+    }
+  });
+
+  it('reconciles acknowledged fallback writes against a surviving daemon without rewinding the revision fence', async () => {
+    const accountA = makeAccountEntry('acct-a', [
+      { id: ACME_ORG_ID, name: 'Acme', role: 'OWNER' },
+    ]);
+    const accountB = makeAccountEntry('acct-b', []);
+    const accountEvents: {
+      emit:
+        | ((
+            entry: CanopyCloudAccountStore.CanopyCloudAccountEntry | null,
+          ) => void)
+        | null;
+    } = { emit: null };
+    jest
+      .spyOn(CanopyCloudAccountStore, 'readCanopyCloudAccountWithStatus')
+      .mockResolvedValue({ status: 'ok', entry: accountA });
+    jest
+      .spyOn(CanopyCloudAccountStore, 'subscribeCanopyCloudAccountChanges')
+      .mockImplementation((listener) => {
+        accountEvents.emit = listener;
+        return (): void => {
+          accountEvents.emit = null;
+        };
+      });
+
+    // One surviving daemon store stays alive in memory across the temporary disconnect.
+    const survivingStore = createDaemonWorkspaceContextStore({ dataRoot });
+    const client1 = createStoreBackedClient(survivingStore);
+    const managed = createReconnectableSession(client1.client);
+    let daemonAvailable = true;
+    const route = createDaemonWorkspaceItemsRoute({
+      platform: () => 'darwin',
+      isLatched: () => false,
+      noteFallback: () => undefined,
+      setConsumerEnabled: () => undefined,
+      getFilesContext: () => Promise.resolve({ authorityId: 'local' }),
+      getSession: () => {
+        if (daemonAvailable) return Promise.resolve(managed.session);
+        const unreachable = new Error('daemon temporarily unreachable');
+        markUnreachable(unreachable, 'start_failed');
+        return Promise.reject(unreachable);
+      },
+      onLeaseActive: () => (): void => undefined,
+    });
+    const service = createWorkspaceContextService({
+      daemonBridge: route.workspaceContextBridge,
+    });
+
+    try {
+      await service.initialize();
+      await service.setContext({
+        kind: 'organization',
+        organizationId: ACME_ORG_ID,
+      });
+      expect(service.getState()).toMatchObject({
+        context: { kind: 'organization', organizationId: ACME_ORG_ID },
+        revision: 1,
+      });
+
+      // Temporarily lose daemon reachability and switch locally to Personal/rev 2.
+      daemonAvailable = false;
+      const localFallback = await service.setContext({ kind: 'personal' }, 1);
+      expect(localFallback).toMatchObject({
+        context: { kind: 'personal' },
+        revision: 2,
+      });
+      // Surviving daemon still has pre-fallback Acme/rev 1 in memory before reconnect.
+      expect(await survivingStore.get()).toMatchObject({
+        context: { kind: 'organization', organizationId: ACME_ORG_ID },
+        revision: 1,
+      });
+
+      // Reconnect a replacement client to the SAME surviving daemon store.
+      const client2 = createStoreBackedClient(survivingStore);
+      client1.abort();
+      daemonAvailable = true;
+      managed.reconnect(client2.client);
+
+      const afterReconnect = await readWorkspaceContextSnapshotForIpc(
+        service,
+        (inProcess) => route.getWorkspaceContext(inProcess),
+      );
+      expect(afterReconnect).toMatchObject({
+        context: { kind: 'personal' },
+        revision: 2,
+      });
+      expect(service.getState()).toMatchObject({
+        context: { kind: 'personal' },
+        revision: 2,
+      });
+      expect(await survivingStore.get()).toMatchObject({
+        context: { kind: 'personal' },
+        revision: 2,
+      });
+
+      // Delayed stale revision 1 must be rejected, while current revision 2 succeeds.
+      await expect(
+        service.setContext(
+          { kind: 'organization', organizationId: ACME_ORG_ID },
+          1,
+        ),
+      ).rejects.toThrow(WorkspaceContextError);
+      await expect(
+        service.setContext(
+          { kind: 'organization', organizationId: ACME_ORG_ID },
+          2,
+        ),
+      ).resolves.toMatchObject({
+        context: { kind: 'organization', organizationId: ACME_ORG_ID },
+        revision: 3,
+      });
+
+      // Second fallback write followed by cross-account A -> B -> A on the
+      // surviving daemon reloads disk persistence instead of restoring stale Acme.
+      daemonAvailable = false;
+      await service.setContext({ kind: 'personal' }, 3);
+      expect(service.getState()).toMatchObject({
+        context: { kind: 'personal' },
+        revision: 4,
+      });
+
+      daemonAvailable = true;
+      accountEvents.emit?.(accountB);
+      await service.whenIdle();
+      expect(service.getState()).toMatchObject({
+        context: { kind: 'personal' },
+        revision: 5,
+      });
+
+      accountEvents.emit?.(accountA);
+      await service.whenIdle();
+      expect(service.getState()).toMatchObject({
+        context: { kind: 'personal' },
+        revision: 6,
+      });
+      expect(await survivingStore.get()).toMatchObject({
+        context: { kind: 'personal' },
+        revision: 6,
+      });
+    } finally {
+      service.dispose();
+      survivingStore.dispose();
+    }
+  });
+
+  it.each([
+    ['the renderer, which sends its revision', 1, 2],
+    ['a deep link, which sends none', undefined, undefined],
+  ] as const)(
+    'refuses a set from %s that was sent before the connection was lost when the resumed daemon reads it after a later switch (CAN-10139)',
+    async (_caller, lostRevision, laterRevision) => {
+      const accountA = makeAccountEntry('acct-a', [
+        { id: ACME_ORG_ID, name: 'Acme', role: 'OWNER' },
+      ]);
+      jest
+        .spyOn(CanopyCloudAccountStore, 'readCanopyCloudAccountWithStatus')
+        .mockResolvedValue({ status: 'ok', entry: accountA });
+      jest
+        .spyOn(CanopyCloudAccountStore, 'subscribeCanopyCloudAccountChanges')
+        .mockImplementation(() => (): void => undefined);
+
+      // A window's switch (workspace-context:set, IPC_CHANNELS.workspaceContextSet)
+      // reaches core.workspace.context.set through this service and route.
+      const survivingStore = createDaemonWorkspaceContextStore({ dataRoot });
+      // The daemon stalls after reading one set: the connection drops before
+      // its reply, and the set stays in the daemon's buffer.
+      const buffered: CoreWorkspaceContextSetParams[] = [];
+      let loseNextSet = false;
+      const client1 = createStoreBackedClient(survivingStore, {
+        onSet: (params, lose) => {
+          if (!loseNextSet) return undefined;
+          loseNextSet = false;
+          buffered.push(params);
+          lose();
+          return Promise.reject(new Error('connection dropped'));
+        },
+      });
+      const managed = createReconnectableSession(client1.client);
+      const route = createDaemonWorkspaceItemsRoute({
+        platform: () => 'darwin',
+        isLatched: () => false,
+        noteFallback: () => undefined,
+        setConsumerEnabled: () => undefined,
+        getFilesContext: () => Promise.resolve({ authorityId: 'local' }),
+        getSession: () => Promise.resolve(managed.session),
+        onLeaseActive: () => (): void => undefined,
+      });
+      const service = createWorkspaceContextService({
+        daemonBridge: route.workspaceContextBridge,
+      });
+
+      try {
+        await service.initialize();
+        await service.setContext({
+          kind: 'organization',
+          organizationId: ACME_ORG_ID,
+        });
+        expect(await survivingStore.get()).toMatchObject({ revision: 1 });
+
+        // Sent, then lost: main falls back and switches to Personal itself.
+        loseNextSet = true;
+        await expect(
+          service.setContext({ kind: 'personal' }, lostRevision),
+        ).resolves.toMatchObject({
+          context: { kind: 'personal' },
+          revision: 2,
+        });
+        expect(buffered).toHaveLength(1);
+
+        // Reconnected, the person switches back to Acme.
+        managed.reconnect(createStoreBackedClient(survivingStore).client);
+        await expect(
+          service.setContext(
+            { kind: 'organization', organizationId: ACME_ORG_ID },
+            laterRevision,
+          ),
+        ).resolves.toMatchObject({
+          context: { kind: 'organization', organizationId: ACME_ORG_ID },
+          revision: 3,
+        });
+
+        // The resumed daemon now reads the buffered set: it is stale.
+        const [late] = buffered;
+        if (late === undefined) throw new Error('Expected a buffered set.');
+        await expect(
+          survivingStore.set(late.context, late.expectedRevision),
+        ).rejects.toThrow('Workspace context changed elsewhere');
+        expect(await survivingStore.get()).toMatchObject({
+          context: { kind: 'organization', organizationId: ACME_ORG_ID },
+          revision: 3,
+        });
+      } finally {
+        service.dispose();
+        survivingStore.dispose();
+      }
+    },
+  );
+
+  it('preserves the cross-account revision fence across a signed-out daemon restart', async () => {
+    const accountA = makeAccountEntry('acct-a', [
+      { id: ACME_ORG_ID, name: 'Acme', role: 'OWNER' },
+    ]);
+    const accountB = makeAccountEntry('acct-b', [
+      { id: BETA_ORG_ID, name: 'Beta', role: 'OWNER' },
+    ]);
+    const accountEvents: {
+      emit:
+        | ((
+            entry: CanopyCloudAccountStore.CanopyCloudAccountEntry | null,
+          ) => void)
+        | null;
+    } = { emit: null };
+    jest
+      .spyOn(CanopyCloudAccountStore, 'readCanopyCloudAccountWithStatus')
+      .mockResolvedValue({ status: 'ok', entry: accountA });
+    jest
+      .spyOn(CanopyCloudAccountStore, 'subscribeCanopyCloudAccountChanges')
+      .mockImplementation((listener) => {
+        accountEvents.emit = listener;
+        return (): void => {
+          accountEvents.emit = null;
+        };
+      });
+
+    const store1 = createDaemonWorkspaceContextStore({ dataRoot });
+    const client1 = createStoreBackedClient(store1);
+    const managed = createReconnectableSession(client1.client);
+    const route = createDaemonWorkspaceItemsRoute({
+      platform: () => 'darwin',
+      isLatched: () => false,
+      noteFallback: () => undefined,
+      setConsumerEnabled: () => undefined,
+      getFilesContext: () => Promise.resolve({ authorityId: 'local' }),
+      getSession: () => Promise.resolve(managed.session),
+      onLeaseActive: () => (): void => undefined,
+    });
+    const service = createWorkspaceContextService({
+      daemonBridge: route.workspaceContextBridge,
+    });
+
+    const store2 = createDaemonWorkspaceContextStore({ dataRoot });
+    const client2 = createStoreBackedClient(store2);
+    try {
+      await service.initialize();
+      await service.setContext({
+        kind: 'organization',
+        organizationId: ACME_ORG_ID,
+      });
+      await service.setContext({ kind: 'personal' }, 1);
+      expect(service.getState()).toMatchObject({
+        context: { kind: 'personal' },
+        revision: 2,
+      });
+
+      // Sign out cleanly, then replace the daemon while desktop stays signed out.
+      accountEvents.emit?.(null);
+      await service.whenIdle();
+      expect(service.getState()).toMatchObject({
+        context: { kind: 'personal' },
+        revision: 0,
+        organizations: [],
+      });
+
+      client1.abort();
+      store1.dispose();
+      managed.reconnect(client2.client);
+
+      // Sign in as previously unseen account B on the fresh replacement daemon.
+      accountEvents.emit?.(accountB);
+      await service.whenIdle();
+
+      expect(service.getState()).toMatchObject({
+        context: { kind: 'personal' },
+        revision: 3,
+        organizations: [{ id: BETA_ORG_ID, name: 'Beta', role: 'OWNER' }],
+      });
+      expect(await store2.get()).toMatchObject({
+        context: { kind: 'personal' },
+        revision: 3,
+      });
+
+      // Stale requests minted under account A (revision 0 or 2) must be rejected on B.
+      await expect(
+        service.setContext(
+          { kind: 'organization', organizationId: BETA_ORG_ID },
+          0,
+        ),
+      ).rejects.toMatchObject({ code: 'stale-revision' });
+      await expect(
+        service.setContext(
+          { kind: 'organization', organizationId: BETA_ORG_ID },
+          2,
+        ),
+      ).rejects.toMatchObject({ code: 'stale-revision' });
+
+      // A request at B's fenced revision (3) succeeds.
+      await expect(
+        service.setContext(
+          { kind: 'organization', organizationId: BETA_ORG_ID },
+          3,
+        ),
+      ).resolves.toMatchObject({
+        context: { kind: 'organization', organizationId: BETA_ORG_ID },
+        revision: 4,
+      });
+    } finally {
+      service.dispose();
+      store1.dispose();
+      store2.dispose();
+    }
+
+    // Even when account A stayed at revision 0 before sign-out and the fresh
+    // daemon connects lazily on account B sign-in, B must fence past revision 0.
+    const zeroRevDir = mkdtempSync(join(tmpdir(), 'canopy-can9912-fence0-'));
+    jest
+      .spyOn(DesktopPaths, 'getWorkspaceContextFilePath')
+      .mockReturnValue(join(zeroRevDir, 'workspace-context.json'));
+    const store3 = createDaemonWorkspaceContextStore({ dataRoot: zeroRevDir });
+    const client3 = createStoreBackedClient(store3);
+    const store4 = createDaemonWorkspaceContextStore({ dataRoot: zeroRevDir });
+    const client4 = createStoreBackedClient(store4);
+    let activeClient = client3.client;
+    const lazySession: DaemonWorkspaceItemsSession = {
+      signal: new AbortController().signal,
+      get client(): DaemonWorkspaceItemsClient {
+        return activeClient;
+      },
+      lease: {
+        register() {
+          return () => undefined;
+        },
+      },
+    };
+    const lazyRoute = createDaemonWorkspaceItemsRoute({
+      platform: () => 'darwin',
+      isLatched: () => false,
+      noteFallback: () => undefined,
+      setConsumerEnabled: () => undefined,
+      getFilesContext: () => Promise.resolve({ authorityId: 'local' }),
+      getSession: () => Promise.resolve(lazySession),
+      onLeaseActive: () => (): void => undefined,
+    });
+    const lazyService = createWorkspaceContextService({
+      daemonBridge: lazyRoute.workspaceContextBridge,
+    });
+    try {
+      await lazyService.initialize();
+      expect(lazyService.getState().revision).toBe(0);
+
+      accountEvents.emit?.(null);
+      await lazyService.whenIdle();
+
+      client3.abort();
+      store3.dispose();
+      activeClient = client4.client;
+
+      accountEvents.emit?.(accountB);
+      await lazyService.whenIdle();
+
+      expect(lazyService.getState().revision).toBe(1);
+      await expect(
+        lazyService.setContext(
+          { kind: 'organization', organizationId: BETA_ORG_ID },
+          0,
+        ),
+      ).rejects.toMatchObject({ code: 'stale-revision' });
+    } finally {
+      lazyService.dispose();
+      store3.dispose();
+      store4.dispose();
+      rmSync(zeroRevDir, { recursive: true, force: true });
+    }
+  });
+
+  it('re-syncs membership-only fallback updates on an existing client so joined orgs succeed and removed orgs are rejected', async () => {
+    const initialAccount = makeAccountEntry('acct-a', [
+      { id: ACME_ORG_ID, name: 'Acme', role: 'OWNER' },
+    ]);
+    const updatedAccount = makeAccountEntry('acct-a', [
+      { id: BETA_ORG_ID, name: 'Beta', role: 'OWNER' },
+    ]);
+    const accountEvents: {
+      emit:
+        | ((
+            entry: CanopyCloudAccountStore.CanopyCloudAccountEntry | null,
+          ) => void)
+        | null;
+    } = { emit: null };
+    jest
+      .spyOn(CanopyCloudAccountStore, 'readCanopyCloudAccountWithStatus')
+      .mockResolvedValue({ status: 'ok', entry: initialAccount });
+    jest
+      .spyOn(CanopyCloudAccountStore, 'subscribeCanopyCloudAccountChanges')
+      .mockImplementation((listener) => {
+        accountEvents.emit = listener;
+        return (): void => {
+          accountEvents.emit = null;
+        };
+      });
+
+    const store = createDaemonWorkspaceContextStore({ dataRoot });
+    const existingClient = createStoreBackedClient(store);
+    const { session } = createReconnectableSession(existingClient.client);
+    let latched = false;
+    const route = createDaemonWorkspaceItemsRoute({
+      platform: () => 'darwin',
+      isLatched: () => latched,
+      noteFallback: () => undefined,
+      setConsumerEnabled: () => undefined,
+      getFilesContext: () => Promise.resolve({ authorityId: 'local' }),
+      getSession: () => Promise.resolve(session),
+      onLeaseActive: () => (): void => undefined,
+    });
+    const service = createWorkspaceContextService({
+      daemonBridge: route.workspaceContextBridge,
+    });
+
+    try {
+      await service.initialize();
+      expect(service.getState()).toMatchObject({
+        context: { kind: 'personal' },
+        revision: 0,
+        organizations: [{ id: ACME_ORG_ID, name: 'Acme', role: 'OWNER' }],
+      });
+
+      // Latch daemon routing off while Personal remains selected, then apply a
+      // membership-only update that joins Beta (X) and removes Acme (Y).
+      latched = true;
+      accountEvents.emit?.(updatedAccount);
+      await service.whenIdle();
+
+      expect(service.getState()).toMatchObject({
+        context: { kind: 'personal' },
+        revision: 0,
+        organizations: [{ id: BETA_ORG_ID, name: 'Beta', role: 'OWNER' }],
+      });
+
+      // Resume routing on the SAME live client: removed org Acme must be
+      // rejected, and newly joined org Beta must be accepted.
+      latched = false;
+      await expect(
+        service.setContext({
+          kind: 'organization',
+          organizationId: ACME_ORG_ID,
+        }),
+      ).rejects.toMatchObject({ code: 'unknown-organization' });
+
+      expect(service.getState().organizations).toEqual([
+        { id: BETA_ORG_ID, name: 'Beta', role: 'OWNER' },
+      ]);
+
+      await expect(
+        service.setContext({
+          kind: 'organization',
+          organizationId: BETA_ORG_ID,
+        }),
+      ).resolves.toMatchObject({
+        context: { kind: 'organization', organizationId: BETA_ORG_ID },
+        revision: 1,
+        organizations: [{ id: BETA_ORG_ID, name: 'Beta', role: 'OWNER' }],
+      });
+
+      const afterSwitch = await readWorkspaceContextSnapshotForIpc(
+        service,
+        (inProcess) => route.getWorkspaceContext(inProcess),
+      );
+      expect(afterSwitch).toMatchObject({
+        context: { kind: 'organization', organizationId: BETA_ORG_ID },
+        revision: 1,
+        organizations: [{ id: BETA_ORG_ID, name: 'Beta', role: 'OWNER' }],
+      });
+    } finally {
+      service.dispose();
+      store.dispose();
+    }
+  });
+
+  it('does not mask unexpected non-Canopy exceptions from attachment import as unavailable', async () => {
+    const store = createDaemonWorkspaceContextStore({ dataRoot });
+    const bug = new TypeError('unexpected local import bug');
+    const daemonClient = createStoreBackedClient(store, {
+      onImport: () => Promise.reject(bug),
+    });
+    const { session } = createReconnectableSession(daemonClient.client);
+    const route = createDaemonWorkspaceItemsRoute({
+      platform: () => 'darwin',
+      isLatched: () => false,
+      noteFallback: () => undefined,
+      setConsumerEnabled: () => undefined,
+      getFilesContext: () => Promise.resolve({ authorityId: 'local' }),
+      getSession: () => Promise.resolve(session),
+      onLeaseActive: () => (): void => undefined,
+    });
+    const inProcess = jest.fn(() => Promise.resolve({ outcomes: [] }));
+
+    try {
+      await expect(
+        route.importWorkspaceItems(
+          {
+            workspaceId: 'proj-1',
+            worktreeId: 'wt-1',
+            kind: 'attachment',
+            sources: [
+              {
+                kind: 'inline',
+                filename: 'photo.png',
+                dataBase64: Buffer.from('png').toString('base64'),
+              },
+            ],
+          },
+          'import-key-unexpected',
+          inProcess,
+        ),
+      ).rejects.toBe(bug);
+      expect(inProcess).not.toHaveBeenCalled();
+    } finally {
+      store.dispose();
+    }
+  });
+
+  it('fails closed on unverified not_found and capability_unavailable errors in isFallbackRefusal', async () => {
+    const store = createDaemonWorkspaceContextStore({ dataRoot });
+    const attachmentsDir = join(
+      dataRoot,
+      'workspaces',
+      'proj-1',
+      'attachments',
+      'wt-1',
+    );
+    mkdirSync(attachmentsDir, { recursive: true });
+    const validAttachmentItemId = encodeStoredWorkspaceItemId({
+      workspaceId: 'proj-1',
+      worktreeId: 'wt-1',
+      kind: 'attachment',
+      name: 'photo.png',
+    });
+    if (validAttachmentItemId === null) {
+      throw new Error('Expected encoded workspace attachment ID.');
+    }
+    const importParams: CoreWorkspaceItemImportParams = {
+      workspaceId: 'proj-1',
+      worktreeId: 'wt-1',
+      kind: 'attachment',
+      sources: [
+        {
+          kind: 'inline',
+          filename: 'photo.png',
+          dataBase64: Buffer.from('png').toString('base64'),
+        },
+      ],
+    };
+
+    try {
+      // 1. Code-less domain not_found must fail closed (not treated as lapsed lease).
+      const unverifiedNotFoundClient = createStoreBackedClient(store, {
+        onGet: () =>
+          Promise.reject(
+            new CanopyClientError({
+              kind: 'not_found',
+              message: 'Attachment not found.',
+              retry: { kind: 'never' },
+            }),
+          ),
+        onImport: () =>
+          Promise.reject(
+            new CanopyClientError({
+              kind: 'not_found',
+              message: 'Attachment folder not found.',
+              retry: { kind: 'never' },
+            }),
+          ),
+      });
+      const { session: s1 } = createReconnectableSession(
+        unverifiedNotFoundClient.client,
+      );
+      const r1 = createDaemonWorkspaceItemsRoute({
+        platform: () => 'darwin',
+        isLatched: () => false,
+        noteFallback: () => undefined,
+        setConsumerEnabled: () => undefined,
+        getFilesContext: () => Promise.resolve({ authorityId: 'local' }),
+        getSession: () => Promise.resolve(s1),
+        onLeaseActive: () => (): void => undefined,
+      });
+      const fallbackGet = jest.fn(() =>
+        Promise.reject(new Error('unexpected fallback')),
+      );
+      const fallbackImport = jest.fn(() => Promise.resolve({ outcomes: [] }));
+
+      await expect(
+        r1.getWorkspaceItem({ itemId: validAttachmentItemId }, fallbackGet),
+      ).rejects.toMatchObject({
+        payload: { kind: 'not_found', message: 'Attachment not found.' },
+      });
+      expect(fallbackGet).not.toHaveBeenCalled();
+
+      await expect(
+        r1.importWorkspaceItems(importParams, 'import-key-nf', fallbackImport),
+      ).rejects.toMatchObject({
+        payload: { kind: 'not_found', message: 'Attachment folder not found.' },
+      });
+      expect(fallbackImport).not.toHaveBeenCalled();
+
+      // 2. Post-admission lease eviction during import must NOT fall back and duplicate files.
+      const evictedLeaseClient = createStoreBackedClient(store, {
+        onImport: () => {
+          writeFileSync(join(attachmentsDir, 'photo.png'), Buffer.from('png'));
+          return Promise.reject(
+            new CanopyClientError({
+              kind: 'not_found',
+              message: 'The client lease expired.',
+              retry: { kind: 'never' },
+            }),
+          );
+        },
+      });
+      const { session: s2 } = createReconnectableSession(
+        evictedLeaseClient.client,
+      );
+      const r2 = createDaemonWorkspaceItemsRoute({
+        platform: () => 'darwin',
+        isLatched: () => false,
+        noteFallback: () => undefined,
+        setConsumerEnabled: () => undefined,
+        getFilesContext: () => Promise.resolve({ authorityId: 'local' }),
+        getSession: () => Promise.resolve(s2),
+        onLeaseActive: () => (): void => undefined,
+      });
+      const dupFallback = jest.fn(() => {
+        writeFileSync(join(attachmentsDir, 'photo-2.png'), Buffer.from('png'));
+        return Promise.resolve({ outcomes: [] });
+      });
+
+      await expect(
+        r2.importWorkspaceItems(
+          importParams,
+          'import-key-evicted',
+          dupFallback,
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          retry: { kind: 'same_idempotency_key' },
+          details: { idempotencyKey: 'import-key-evicted' },
+        },
+      });
+      expect(dupFallback).not.toHaveBeenCalled();
+      expect(readdirSync(attachmentsDir)).toEqual(['photo.png']);
+
+      // 3. Code-less capability_unavailable when manifest advertises the op fails closed.
+      const advertisedCapClient = createStoreBackedClient(store, {
+        advertisedOperations: new Set([
+          'core.workspace.item.get',
+          'core.workspace.item.import',
+          // The proven peer's marker (see lacksPeerItemWrite).
+          'core.workspace.context.get',
+        ]),
+        onGet: () =>
+          Promise.reject(
+            new CanopyClientError({
+              kind: 'capability_unavailable',
+              message: 'Backend storage disabled.',
+              retry: { kind: 'never' },
+            }),
+          ),
+        onImport: () =>
+          Promise.reject(
+            new CanopyClientError({
+              kind: 'capability_unavailable',
+              message:
+                'core.workspace.item.import is not available on this connection.',
+              retry: { kind: 'never' },
+            }),
+          ),
+      });
+      const { session: s3 } = createReconnectableSession(
+        advertisedCapClient.client,
+      );
+      const r3 = createDaemonWorkspaceItemsRoute({
+        platform: () => 'darwin',
+        isLatched: () => false,
+        noteFallback: () => undefined,
+        setConsumerEnabled: () => undefined,
+        getFilesContext: () => Promise.resolve({ authorityId: 'local' }),
+        getSession: () => Promise.resolve(s3),
+        onLeaseActive: () => (): void => undefined,
+      });
+      const capFallbackGet = jest.fn(() =>
+        Promise.reject(new Error('unexpected fallback')),
+      );
+      const capFallbackImport = jest.fn(() =>
+        Promise.resolve({ outcomes: [] }),
+      );
+
+      await expect(
+        r3.getWorkspaceItem({ itemId: validAttachmentItemId }, capFallbackGet),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'capability_unavailable',
+          message: 'Backend storage disabled.',
+        },
+      });
+      expect(capFallbackGet).not.toHaveBeenCalled();
+
+      await expect(
+        r3.importWorkspaceItems(
+          importParams,
+          'import-key-cap',
+          capFallbackImport,
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'capability_unavailable',
+          message:
+            'core.workspace.item.import is not available on this connection.',
+        },
+      });
+      expect(capFallbackImport).not.toHaveBeenCalled();
+
+      // 4. Genuine pre-dispatch LEASE_REQUIRED and unadvertised capability_unavailable still fall back.
+      const preDispatchClient = createStoreBackedClient(store, {
+        advertisedOperations: new Set<string>(),
+        onGet: () =>
+          Promise.reject(
+            new CanopyClientError({
+              kind: 'capability_unavailable',
+              message:
+                'core.workspace.item.get is not available on this connection.',
+              retry: { kind: 'never' },
+            }),
+          ),
+        onImport: () =>
+          Promise.reject(
+            new CanopyClientError({
+              kind: 'not_found',
+              message:
+                'This operation requires a live client lease on this connection.',
+              retry: { kind: 'never' },
+            }),
+          ),
+      });
+      const { session: s4 } = createReconnectableSession(
+        preDispatchClient.client,
+      );
+      const r4 = createDaemonWorkspaceItemsRoute({
+        platform: () => 'darwin',
+        isLatched: () => false,
+        noteFallback: () => undefined,
+        setConsumerEnabled: () => undefined,
+        getFilesContext: () => Promise.resolve({ authorityId: 'local' }),
+        getSession: () => Promise.resolve(s4),
+        onLeaseActive: () => (): void => undefined,
+      });
+      const fallbackItem: CoreWorkspaceItem = {
+        itemId: validAttachmentItemId,
+        workspaceId: 'proj-1',
+        worktreeId: 'wt-1',
+        kind: 'attachment',
+        title: 'photo.png',
+        content: null,
+        artifactId: null,
+        mediaType: null,
+        sizeBytes: 3,
+        origin: {},
+        revision: 0,
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      };
+      const okFallbackGet = jest.fn(() => Promise.resolve(fallbackItem));
+      await expect(
+        r4.getWorkspaceItem({ itemId: validAttachmentItemId }, okFallbackGet),
+      ).resolves.toBe(fallbackItem);
+      expect(okFallbackGet).toHaveBeenCalledTimes(1);
+
+      const leaseRequiredClient = createStoreBackedClient(store, {
+        onImport: () =>
+          Promise.reject(
+            new CanopyClientError({
+              kind: 'not_found',
+              message:
+                'This operation requires a live client lease on this connection.',
+              retry: { kind: 'never' },
+            }),
+          ),
+      });
+      const { session: s5 } = createReconnectableSession(
+        leaseRequiredClient.client,
+      );
+      const r5 = createDaemonWorkspaceItemsRoute({
+        platform: () => 'darwin',
+        isLatched: () => false,
+        noteFallback: () => undefined,
+        setConsumerEnabled: () => undefined,
+        getFilesContext: () => Promise.resolve({ authorityId: 'local' }),
+        getSession: () => Promise.resolve(s5),
+        onLeaseActive: () => (): void => undefined,
+      });
+      const okFallbackImport = jest.fn(() => Promise.resolve({ outcomes: [] }));
+      await expect(
+        r5.importWorkspaceItems(
+          importParams,
+          'import-key-lease-req',
+          okFallbackImport,
+        ),
+      ).resolves.toEqual({ outcomes: [] });
+      expect(okFallbackImport).toHaveBeenCalledTimes(1);
+    } finally {
+      store.dispose();
+    }
+  });
+
+  it('persists the kept daemon selection when keepDaemonSelection wins during reconcile', async () => {
+    const store1 = createDaemonWorkspaceContextStore({ dataRoot });
+    try {
+      await store1.syncAccount({
+        accountId: 'acct-a',
+        organizations: [{ id: ACME_ORG_ID, name: 'Acme', role: 'OWNER' }],
+        organizationProjectsAvailable: true,
+      });
+      await store1.set({ kind: 'organization', organizationId: ACME_ORG_ID });
+      await store1.set({ kind: 'personal' }, 1);
+      await store1.set(
+        { kind: 'organization', organizationId: ACME_ORG_ID },
+        2,
+      );
+      expect(await store1.get()).toMatchObject({
+        context: { kind: 'organization', organizationId: ACME_ORG_ID },
+        revision: 3,
+      });
+
+      // Simulate a stale local fallback write on disk (Personal at rev 2) while
+      // the surviving daemon holds Acme at rev 3, then reconcile with revisionFloor 4.
+      writeFileSync(
+        join(dataRoot, 'workspace-context.json'),
+        `${JSON.stringify(
+          {
+            version: 1,
+            byAccount: {
+              'acct-a': {
+                context: 'personal',
+                revision: 2,
+              },
+            },
+          },
+          null,
+          2,
+        )}\n`,
+      );
+
+      const reconciled = await store1.syncAccount({
+        accountId: 'acct-a',
+        organizations: [{ id: ACME_ORG_ID, name: 'Acme', role: 'OWNER' }],
+        organizationProjectsAvailable: true,
+        reconcile: {
+          reloadPersisted: true,
+          selection: { context: { kind: 'personal' }, revision: 2 },
+          revisionFloor: 4,
+        },
+      });
+      expect(reconciled).toMatchObject({
+        context: { kind: 'organization', organizationId: ACME_ORG_ID },
+        revision: 4,
+      });
+    } finally {
+      store1.dispose();
+    }
+
+    // Fresh daemon store after restart must restore the kept Acme selection at rev 4.
+    const store2 = createDaemonWorkspaceContextStore({ dataRoot });
+    try {
+      const restored = await store2.syncAccount({
+        accountId: 'acct-a',
+        organizations: [{ id: ACME_ORG_ID, name: 'Acme', role: 'OWNER' }],
+        organizationProjectsAvailable: true,
+      });
+      expect(restored).toMatchObject({
+        context: { kind: 'organization', organizationId: ACME_ORG_ID },
+        revision: 4,
+      });
+    } finally {
+      store2.dispose();
+    }
+  });
+
+  it('batches inline attachment imports by cumulative raw byte budget so messages stay below frame limits', async () => {
+    jest
+      .spyOn(DaemonWorkspaceItemsRoute, 'selectDaemonWorkspaceItems')
+      .mockReturnValue(true);
+    const twoMiB = Buffer.alloc(2 * 1024 * 1024, 0x61);
+    const files = ['a.bin', 'b.bin', 'c.bin'].map((name) => {
+      const filePath = join(dataRoot, name);
+      writeFileSync(filePath, twoMiB);
+      return filePath;
+    });
+
+    const batches: CoreWorkspaceItemImportParams['sources'][] = [];
+    const dispatcher: WorkspaceItemsDispatcher = {
+      query: () => Promise.reject(new Error('unexpected query')),
+      instruction: ((name: string, params: unknown) => {
+        if (name !== 'core.workspace.item.import') {
+          return Promise.reject(new Error(`unexpected instruction ${name}`));
+        }
+        const typed = params as CoreWorkspaceItemImportParams;
+        batches.push(typed.sources);
+        const outcomes = typed.sources.map((source) => {
+          if (source.kind !== 'inline') {
+            throw new Error(`expected inline source, got ${source.kind}`);
+          }
+          const itemId = encodeStoredWorkspaceItemId({
+            workspaceId: typed.workspaceId,
+            worktreeId: typed.worktreeId,
+            kind: 'attachment',
+            name: source.filename,
+          });
+          return {
+            status: 'imported' as const,
+            item: {
+              itemId: itemId ?? `attachment:proj-1@wt-1:${source.filename}`,
+              workspaceId: typed.workspaceId,
+              worktreeId: typed.worktreeId,
+              kind: 'attachment' as const,
+              title: source.filename,
+              content: null,
+              artifactId: null,
+              mediaType: null,
+              sizeBytes: Buffer.from(source.dataBase64, 'base64').byteLength,
+              origin: {},
+              revision: 0,
+              createdAt: '2026-01-01T00:00:00.000Z',
+              updatedAt: '2026-01-01T00:00:00.000Z',
+            },
+          };
+        });
+        return Promise.resolve({ outcomes });
+      }) as WorkspaceItemsDispatcher['instruction'],
+    };
+
+    const imported = await importAttachmentsForIpc(
+      dispatcher,
+      {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-web-contents:1',
+        authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+        interfaceKind: 'desktop',
+        grants: [],
+      },
+      {
+        scope: { workspaceId: 'proj-1', worktreeId: 'wt-1' },
+        filePaths: files,
+        clipboardItems: [],
+      },
+    );
+
+    expect(imported.map((item) => item.filename)).toEqual([
+      'a.bin',
+      'b.bin',
+      'c.bin',
+    ]);
+    expect(batches.length).toBe(2);
+    for (const batch of batches) {
+      const batchBytes = batch.reduce(
+        (sum, source) =>
+          sum +
+          (source.kind === 'inline'
+            ? Buffer.from(source.dataBase64, 'base64').byteLength
+            : 0),
+        0,
+      );
+      expect(batchBytes).toBeLessThanOrEqual(
+        CORE_WORKSPACE_ITEM_IMPORT_INLINE_MAX_BYTES,
+      );
+    }
+  });
+});
+
+describe('workspace attachment writes fail closed on daemon outage (CAN-9913 PR 7.11x)', () => {
+  const IMPORT = 'core.workspace.item.import';
+  const DELETE = 'core.workspace.item.delete';
+  const importParams: CoreWorkspaceItemImportParams = {
+    workspaceId: 'proj-1',
+    worktreeId: 'wt-1',
+    kind: 'attachment',
+    sources: [
+      {
+        kind: 'inline',
+        filename: 'photo.png',
+        dataBase64: Buffer.from('png').toString('base64'),
+      },
+    ],
+  };
+  const itemId = encodeStoredWorkspaceItemId({
+    workspaceId: 'proj-1',
+    worktreeId: 'wt-1',
+    kind: 'attachment',
+    name: 'photo.png',
+  });
+  if (itemId === null) throw new Error('Expected encoded attachment ID.');
+  const deleteParams: CoreWorkspaceItemDeleteParams = {
+    itemId,
+    expectedRevision: 1,
+  };
+  const GET = 'core.workspace.item.get';
+  const LIST = 'core.workspace.item.list';
+  const listParams: CoreWorkspaceItemListParams = {
+    workspaceId: 'proj-1',
+    worktreeId: 'wt-1',
+    kinds: ['attachment'],
+    cursor: null,
+    limit: 50,
+  };
+  const leaseRequired = (): CanopyClientError =>
+    new CanopyClientError({
+      kind: 'not_found',
+      message: DAEMON_LEASE_REQUIRED_MESSAGE,
+      retry: { kind: 'never' },
+    });
+
+  type Outage =
+    | 'latched'
+    | 'host_unavailable'
+    | 'start_failed'
+    | 'connection_lost'
+    | 'lease_lapsed';
+  const OUTAGES: readonly Outage[] = [
+    'latched',
+    'host_unavailable',
+    'start_failed',
+    'connection_lost',
+    'lease_lapsed',
+  ];
+
+  function harness(options: {
+    readonly failClosed?: boolean;
+    readonly platform?: 'darwin' | 'linux' | 'win32' | null;
+    readonly outage?: Outage;
+    readonly disconnected?: boolean;
+    readonly advertised?: (operation: string) => boolean;
+    readonly instruction?: (name: string) => Promise<unknown>;
+    readonly query?: () => Promise<unknown>;
+  }): {
+    readonly route: ReturnType<typeof createDaemonWorkspaceItemsRoute>;
+    readonly getSession: jest.Mock;
+    readonly instruction: jest.Mock;
+    readonly query: jest.Mock;
+  } {
+    const { outage } = options;
+    const instruction = jest.fn();
+    instruction.mockImplementation((name: string) =>
+      outage === 'lease_lapsed'
+        ? Promise.reject(leaseRequired())
+        : options.instruction
+          ? options.instruction(name)
+          : Promise.resolve(
+              name === IMPORT ? { outcomes: [] } : { deleted: true },
+            ),
+    );
+    // Attachment reads answer like writes: a lapsed lease refuses them.
+    const query = jest.fn((name: string) =>
+      name !== GET && name !== LIST
+        ? undefined
+        : outage === 'lease_lapsed'
+          ? Promise.reject(leaseRequired())
+          : options.query
+            ? options.query()
+            : Promise.resolve({ items: [], nextCursor: null }),
+    );
+    const client: DaemonWorkspaceItemsClient = {
+      signal: options.disconnected
+        ? AbortSignal.abort()
+        : new AbortController().signal,
+      manifest: {
+        has: (_kind: string, operation: string): boolean =>
+          options.advertised ? options.advertised(operation) : true,
+      },
+      query: query as unknown as DaemonWorkspaceItemsClient['query'],
+      instruction,
+      openStream: jest.fn(() => Promise.reject(new Error('no stream'))),
+    };
+    const session: DaemonWorkspaceItemsSession = {
+      signal: client.signal,
+      client,
+      lease: { register: () => (): void => undefined },
+    };
+    const getSession = jest.fn(() =>
+      outage === 'start_failed' || outage === 'connection_lost'
+        ? Promise.reject(markUnreachable(new Error('dial'), outage))
+        : Promise.resolve(session),
+    );
+    const route = createDaemonWorkspaceItemsRoute({
+      platform: () =>
+        options.platform === undefined ? 'linux' : options.platform,
+      isLatched: () => outage === 'latched',
+      noteFallback: jest.fn(),
+      setConsumerEnabled: () => undefined,
+      getFilesContext: () =>
+        outage === 'host_unavailable'
+          ? Promise.reject(new Error('no host'))
+          : Promise.resolve({ authorityId: 'local' }),
+      getSession,
+      onLeaseActive: () => (): void => undefined,
+      ...(options.failClosed === undefined
+        ? {}
+        : { failClosed: options.failClosed }),
+    });
+    return { route, getSession, instruction, query };
+  }
+
+  const unavailable = (
+    reason: string,
+    idempotencyKey?: string,
+  ): Record<string, unknown> => ({
+    payload: {
+      kind: 'unavailable',
+      message: 'The background service is unavailable. Try again.',
+      details:
+        idempotencyKey === undefined ? { reason } : { idempotencyKey, reason },
+      retry: {
+        kind:
+          idempotencyKey === undefined
+            ? 'same_request'
+            : 'same_idempotency_key',
+      },
+    },
+  });
+
+  describe.each(['darwin', 'linux', 'win32'] as const)('on %s', (platform) => {
+    it('keeps the platform selected (win32 stays on)', () => {
+      expect(DAEMON_WORKSPACE_ITEMS_PLATFORMS[platform]).toBe(true);
+    });
+
+    it.each(OUTAGES)(
+      'workspace-items:import-attachments and worktree:import-attachments refuse %s without a local write',
+      async (outage) => {
+        const { route, instruction } = harness({
+          failClosed: true,
+          platform,
+          outage,
+        });
+        const inProcess = jest.fn(() => Promise.resolve({ outcomes: [] }));
+        const refusal = route
+          .importWorkspaceItems(importParams, 'import-key', inProcess)
+          .catch((error: unknown) => error);
+        await expect(refusal).resolves.toBeInstanceOf(CanopyOperationError);
+        await expect(refusal).resolves.toMatchObject(
+          unavailable(outage, 'import-key'),
+        );
+        await expect(refusal).resolves.not.toHaveProperty('payload.code');
+        expect(inProcess).not.toHaveBeenCalled();
+        expect(instruction).toHaveBeenCalledTimes(
+          outage === 'lease_lapsed' ? 1 : 0,
+        );
+      },
+    );
+
+    it.each(OUTAGES)(
+      'workspace-items:delete-attachment refuses %s without a local write',
+      async (outage) => {
+        const { route, instruction } = harness({
+          failClosed: true,
+          platform,
+          outage,
+        });
+        const inProcess = jest.fn(() =>
+          Promise.resolve({ deleted: true } as const),
+        );
+        const refusal = route
+          .deleteWorkspaceItem(deleteParams, 'delete-key', inProcess)
+          .catch((error: unknown) => error);
+        await expect(refusal).resolves.toBeInstanceOf(CanopyOperationError);
+        await expect(refusal).resolves.toMatchObject(
+          unavailable(outage, 'delete-key'),
+        );
+        await expect(refusal).resolves.not.toHaveProperty('payload.code');
+        expect(inProcess).not.toHaveBeenCalled();
+        expect(instruction).toHaveBeenCalledTimes(
+          outage === 'lease_lapsed' ? 1 : 0,
+        );
+      },
+    );
+
+    it.each(OUTAGES)(
+      'attachment get and list (workspace-items:list-attachments) refuse %s without a local read',
+      async (outage) => {
+        const { route, query } = harness({
+          failClosed: true,
+          platform,
+          outage,
+        });
+        const inProcess = jest.fn();
+        for (const read of [
+          route.getWorkspaceItem({ itemId }, inProcess),
+          route.listWorkspaceItems(listParams, inProcess),
+        ]) {
+          const refusal = read.catch((error: unknown) => error);
+          await expect(refusal).resolves.toBeInstanceOf(CanopyOperationError);
+          await expect(refusal).resolves.toMatchObject(unavailable(outage));
+          await expect(refusal).resolves.not.toHaveProperty('payload.code');
+        }
+        expect(inProcess).not.toHaveBeenCalled();
+        expect(query).toHaveBeenCalledTimes(outage === 'lease_lapsed' ? 2 : 0);
+      },
+    );
+
+    it('attachment get and list refuse a connection lost under the read', async () => {
+      const { route, query } = harness({
+        failClosed: true,
+        platform,
+        query: () =>
+          Promise.reject(
+            markUnreachable(new Error('socket closed'), 'connection_lost'),
+          ),
+      });
+      const inProcess = jest.fn();
+      await expect(
+        route.getWorkspaceItem({ itemId }, inProcess),
+      ).rejects.toMatchObject(unavailable('connection_lost'));
+      await expect(
+        route.listWorkspaceItems(listParams, inProcess),
+      ).rejects.toMatchObject(unavailable('connection_lost'));
+      expect(inProcess).not.toHaveBeenCalled();
+      expect(query).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it('refuses a session already closed before either send', async () => {
+    const { route, instruction } = harness({
+      failClosed: true,
+      disconnected: true,
+    });
+    const inProcess = jest.fn();
+    await expect(
+      route.importWorkspaceItems(importParams, 'k', inProcess),
+    ).rejects.toMatchObject(unavailable('connection_lost', 'k'));
+    await expect(
+      route.deleteWorkspaceItem(deleteParams, 'k', inProcess),
+    ).rejects.toMatchObject(unavailable('connection_lost', 'k'));
+    await expect(
+      route.getWorkspaceItem({ itemId }, inProcess),
+    ).rejects.toMatchObject(unavailable('connection_lost'));
+    await expect(
+      route.listWorkspaceItems(listParams, inProcess),
+    ).rejects.toMatchObject(unavailable('connection_lost'));
+    expect(inProcess).not.toHaveBeenCalled();
+    expect(instruction).not.toHaveBeenCalled();
+  });
+
+  it('asks for the same request when the caller sent no key', async () => {
+    const { route } = harness({ failClosed: true, outage: 'latched' });
+    const inProcess = jest.fn();
+    await expect(
+      route.importWorkspaceItems(importParams, undefined, inProcess),
+    ).rejects.toMatchObject(unavailable('latched'));
+    await expect(
+      route.deleteWorkspaceItem(deleteParams, undefined, inProcess),
+    ).rejects.toMatchObject(unavailable('latched'));
+    expect(inProcess).not.toHaveBeenCalled();
+  });
+
+  it('fails closed through the window registration and keeps other callers in process', async () => {
+    const healthSpy = jest
+      .spyOn(
+        jest
+          .requireActual<typeof DaemonHealth>('../electron-daemon-health')
+          .getElectronDaemonHealth(),
+        'isLatched',
+      )
+      .mockReturnValue(true);
+    try {
+      const inProcessImport = jest.fn(() => Promise.resolve({ outcomes: [] }));
+      const inProcessDelete = jest.fn(() =>
+        Promise.resolve({ deleted: true } as const),
+      );
+      const inProcessGet = jest.fn(() => Promise.resolve({ local: true }));
+      const inProcessList = jest.fn(() =>
+        Promise.resolve({ items: [], nextCursor: null }),
+      );
+      const wrapped = DaemonWorkspaceItemsRoute.withDaemonWorkspaceItems({
+        queries: {
+          [GET]: inProcessGet as never,
+          [LIST]: inProcessList,
+        },
+        instructions: {
+          [IMPORT]: inProcessImport,
+          'core.workspace.item.upsert': jest.fn(),
+          [DELETE]: inProcessDelete,
+        },
+      });
+      const context = (
+        caller: CanopyCallerDescriptor,
+      ): Parameters<(typeof wrapped.instructions)[typeof IMPORT]>[1] => ({
+        requestId: 'item-write',
+        signal: new AbortController().signal,
+        caller,
+        metadata: { idempotencyKey: 'win-key' },
+      });
+      const windowCaller = localCaller({ id: 7 });
+      const relayCaller = {
+        ...windowCaller,
+        principalId: 'local-desktop-renderer:main',
+        clientInstanceId: 'renderer-relay:main-1',
+      };
+      // A latch must not divert IPC imports to local host handles before routing.
+      const dispatch = jest.fn();
+      dispatch.mockImplementation(
+        (name: string, params: CoreWorkspaceItemImportParams) => {
+          expect(name).toBe(IMPORT);
+          return wrapped.instructions[IMPORT](params, context(windowCaller));
+        },
+      );
+      await expect(
+        importAttachmentsForIpc(
+          { query: jest.fn(), instruction: dispatch },
+          windowCaller,
+          {
+            scope: { workspaceId: 'proj-1', worktreeId: 'wt-1' },
+            filePaths: [],
+            clipboardItems: [
+              { filename: 'photo.png', data: Buffer.from('png') },
+            ],
+          },
+        ),
+      ).rejects.toMatchObject(unavailable('latched', 'win-key'));
+      for (const caller of [windowCaller, relayCaller]) {
+        await expect(
+          wrapped.instructions[IMPORT](importParams, context(caller)),
+        ).rejects.toMatchObject(unavailable('latched', 'win-key'));
+        await expect(
+          wrapped.instructions[DELETE](deleteParams, context(caller)),
+        ).rejects.toMatchObject(unavailable('latched', 'win-key'));
+        await expect(
+          wrapped.queries[GET]({ itemId }, context(caller)),
+        ).rejects.toMatchObject(unavailable('latched'));
+        await expect(
+          wrapped.queries[LIST](listParams, context(caller)),
+        ).rejects.toMatchObject(unavailable('latched'));
+      }
+      expect(inProcessImport).not.toHaveBeenCalled();
+      expect(inProcessDelete).not.toHaveBeenCalled();
+      expect(inProcessGet).not.toHaveBeenCalled();
+      expect(inProcessList).not.toHaveBeenCalled();
+      // Notes and prompts stay in process for a window too (CAN-4735).
+      await expect(
+        wrapped.queries[LIST](
+          { ...listParams, kinds: ['note'] },
+          context(windowCaller),
+        ),
+      ).resolves.toEqual({ items: [], nextCursor: null });
+      expect(inProcessList).toHaveBeenCalledTimes(1);
+
+      // Remote Control bridge and agent callers never take the route.
+      const remoteCaller = bridgeCaller({ id: 3 }, 'phone-1');
+      const agentCaller = PIPELINE_DEFINITION_AGENT_CALLER;
+      const itemImport = {
+        ...importParams,
+        sources: [{ kind: 'item' as const, itemId: deleteParams.itemId }],
+      };
+      for (const caller of [remoteCaller, agentCaller]) {
+        await expect(
+          wrapped.instructions[IMPORT](itemImport, context(caller)),
+        ).resolves.toEqual({ outcomes: [] });
+        await expect(
+          wrapped.instructions[DELETE](deleteParams, context(caller)),
+        ).resolves.toEqual({ deleted: true });
+        await expect(
+          wrapped.queries[GET]({ itemId }, context(caller)),
+        ).resolves.toEqual({ local: true });
+        await expect(
+          wrapped.queries[LIST](listParams, context(caller)),
+        ).resolves.toEqual({ items: [], nextCursor: null });
+      }
+      expect(inProcessImport).toHaveBeenCalledTimes(2);
+      expect(inProcessDelete).toHaveBeenCalledTimes(2);
+      expect(inProcessGet).toHaveBeenCalledTimes(2);
+      expect(inProcessList).toHaveBeenCalledTimes(3);
+    } finally {
+      healthSpy.mockRestore();
+    }
+  });
+
+  describe.each(['darwin', 'linux', 'win32'] as const)(
+    'a multi-batch import interrupted after a confirmed batch on %s',
+    (platform) => {
+      it.each(['lease_lapsed', 'start_failed'] as const)(
+        'a retry after %s on batch 2 replays batch 1 instead of importing copies',
+        async (outage) => {
+          const h = harness({ failClosed: true, platform });
+          // Sends the daemon answers before the outage starts.
+          let budget = 1;
+          const session = (await h.getSession()) as DaemonWorkspaceItemsSession;
+          h.getSession.mockImplementation(() =>
+            outage === 'start_failed' && budget === 0
+              ? Promise.reject(markUnreachable(new Error('dial'), outage))
+              : Promise.resolve(session),
+          );
+          // An in-memory daemon with the item replay rule: a repeated key
+          // replays its first result, a new key suffixes taken names.
+          const stored: string[] = [];
+          const replay = new Map<string, { params: string; result: unknown }>();
+          const keys: string[] = [];
+          h.instruction.mockImplementation(
+            (
+              name: string,
+              params: CoreWorkspaceItemImportParams,
+              options: { metadata: { idempotencyKey: string } },
+            ) => {
+              expect(name).toBe(IMPORT);
+              if (budget === 0) return Promise.reject(leaseRequired());
+              budget -= 1;
+              const key = options.metadata.idempotencyKey;
+              keys.push(key);
+              const hit = replay.get(key);
+              if (hit !== undefined) {
+                expect(hit.params).toBe(JSON.stringify(params));
+                return Promise.resolve(hit.result);
+              }
+              const outcomes = params.sources.map((source) => {
+                if (source.kind !== 'inline') throw new Error('inline only');
+                let title = source.filename;
+                for (let n = 2; stored.includes(title); n++)
+                  title = `${n}-${source.filename}`;
+                stored.push(title);
+                return {
+                  status: 'imported' as const,
+                  item: {
+                    itemId: `attachment:proj-1@wt-1:${title}`,
+                    workspaceId: params.workspaceId,
+                    worktreeId: params.worktreeId,
+                    kind: 'attachment' as const,
+                    title,
+                    content: null,
+                    artifactId: null,
+                    mediaType: null,
+                    sizeBytes: 4,
+                    origin: {},
+                    revision: 0,
+                    createdAt: '2026-01-01T00:00:00.000Z',
+                    updatedAt: '2026-01-01T00:00:00.000Z',
+                  },
+                };
+              });
+              const result = { outcomes };
+              replay.set(key, { params: JSON.stringify(params), result });
+              return Promise.resolve(result);
+            },
+          );
+          const inProcess = jest.fn(() => Promise.resolve({ outcomes: [] }));
+          const dispatcher: WorkspaceItemsDispatcher = {
+            query: () => Promise.reject(new Error('unexpected query')),
+            instruction: ((
+              name: string,
+              params: CoreWorkspaceItemImportParams,
+              options: { metadata: { idempotencyKey: string } },
+            ) => {
+              expect(name).toBe(IMPORT);
+              return h.route.importWorkspaceItems(
+                params,
+                options.metadata.idempotencyKey,
+                inProcess,
+              );
+            }) as WorkspaceItemsDispatcher['instruction'],
+          };
+          // 101 sources plan two batches: 100 and 1.
+          const names = Array.from({ length: 101 }, (_, i) => `f${i}.txt`);
+          const request = {
+            scope: { workspaceId: 'proj-1', worktreeId: 'wt-1' },
+            filePaths: [],
+            clipboardItems: names.map((filename) => ({
+              filename,
+              data: Buffer.from(filename),
+            })),
+          };
+          const caller = localCaller({ id: 7 });
+
+          await expect(
+            importAttachmentsForIpc(dispatcher, caller, request),
+          ).rejects.toMatchObject({
+            payload: {
+              kind: 'unavailable',
+              details: { reason: outage },
+              retry: { kind: 'same_idempotency_key' },
+            },
+          });
+          // Batch 1 stays confirmed on the daemon; nothing ran in process.
+          expect(stored).toEqual(names.slice(0, 100));
+          expect(inProcess).not.toHaveBeenCalled();
+
+          budget = Number.POSITIVE_INFINITY;
+          const imported = await importAttachmentsForIpc(
+            dispatcher,
+            caller,
+            request,
+          );
+          expect(imported.map((item) => item.filename)).toEqual(names);
+          // The retry replayed batch 1 under its first key: no copies.
+          expect(stored).toEqual(names);
+          expect(keys[1]).toBe(keys[0]);
+          expect(inProcess).not.toHaveBeenCalled();
+
+          // A finished import frees its keys: importing again makes copies.
+          await importAttachmentsForIpc(dispatcher, caller, request);
+          expect(stored).toHaveLength(202);
+          expect(stored).toContain('2-f0.txt');
+        },
+      );
+    },
+  );
+
+  describe.each(['darwin', 'linux', 'win32'] as const)(
+    'interrupted imports keep retry state per attempt on %s',
+    (platform) => {
+      // An in-memory daemon with the item replay rule: a repeated key replays
+      // its first result, a new key suffixes taken names. `answer` sends are
+      // answered; after that every send is refused with `outage`.
+      function daemon(outage: 'lease_lapsed' | 'start_failed'): {
+        readonly state: {
+          answer: number;
+          abortAfter: number;
+          stored: string[];
+        };
+        readonly dispatcher: WorkspaceItemsDispatcher;
+        readonly inProcess: jest.Mock;
+        readonly sessionReady: Promise<void>;
+      } {
+        const h = harness({ failClosed: true, platform });
+        const state = {
+          answer: Number.POSITIVE_INFINITY,
+          // Sources a send copies before a disconnect aborts the rest.
+          abortAfter: Number.POSITIVE_INFINITY,
+          stored: [] as string[],
+        };
+        const replay = new Map<string, { params: string; result: unknown }>();
+        let session: DaemonWorkspaceItemsSession | null = null;
+        const sessionReady = (
+          h.getSession() as Promise<DaemonWorkspaceItemsSession>
+        ).then((value) => {
+          session = value;
+        });
+        h.getSession.mockImplementation(() =>
+          outage === 'start_failed' && state.answer <= 0
+            ? Promise.reject(markUnreachable(new Error('dial'), outage))
+            : Promise.resolve(session),
+        );
+        h.instruction.mockImplementation(
+          (
+            name: string,
+            params: CoreWorkspaceItemImportParams,
+            options: { metadata: { idempotencyKey: string } },
+          ) => {
+            expect(name).toBe(IMPORT);
+            if (state.answer <= 0) return Promise.reject(leaseRequired());
+            state.answer -= 1;
+            const key = options.metadata.idempotencyKey;
+            const hit = replay.get(key);
+            if (hit !== undefined) {
+              expect(hit.params).toBe(JSON.stringify(params));
+              return Promise.resolve(hit.result);
+            }
+            const aborted = state.abortAfter < params.sources.length;
+            const outcomes = params.sources.map((source, index) => {
+              if (source.kind !== 'inline') throw new Error('inline only');
+              if (index >= state.abortAfter)
+                return { status: 'notAttempted' as const };
+              let title = source.filename;
+              for (let n = 2; state.stored.includes(title); n++)
+                title = `${n}-${source.filename}`;
+              state.stored.push(title);
+              return {
+                status: 'imported' as const,
+                item: {
+                  itemId: `attachment:proj-1@wt-1:${title}`,
+                  workspaceId: params.workspaceId,
+                  worktreeId: params.worktreeId,
+                  kind: 'attachment' as const,
+                  title,
+                  content: null,
+                  artifactId: null,
+                  mediaType: null,
+                  sizeBytes: 4,
+                  origin: {},
+                  revision: 0,
+                  createdAt: '2026-01-01T00:00:00.000Z',
+                  updatedAt: '2026-01-01T00:00:00.000Z',
+                },
+              };
+            });
+            const result = { outcomes };
+            replay.set(key, { params: JSON.stringify(params), result });
+            state.abortAfter = Number.POSITIVE_INFINITY;
+            // The copies landed and the key holds them; the reply is lost.
+            if (aborted) return Promise.reject(leaseRequired());
+            return Promise.resolve(result);
+          },
+        );
+        const inProcess = jest.fn(() => Promise.resolve({ outcomes: [] }));
+        const dispatcher: WorkspaceItemsDispatcher = {
+          query: () => Promise.reject(new Error('unexpected query')),
+          instruction: ((
+            name: string,
+            params: CoreWorkspaceItemImportParams,
+            options: { metadata: { idempotencyKey: string } },
+          ) => {
+            expect(name).toBe(IMPORT);
+            return h.route.importWorkspaceItems(
+              params,
+              options.metadata.idempotencyKey,
+              inProcess,
+            );
+          }) as WorkspaceItemsDispatcher['instruction'],
+        };
+        return { state, dispatcher, inProcess, sessionReady };
+      }
+      const requestOf = (
+        names: readonly string[],
+      ): Parameters<typeof importAttachmentsForIpc>[2] => ({
+        scope: { workspaceId: 'proj-1', worktreeId: 'wt-1' },
+        filePaths: [],
+        clipboardItems: names.map((filename) => ({
+          filename,
+          data: Buffer.from(filename),
+        })),
+      });
+      const refused = (outage: string): Record<string, unknown> => ({
+        payload: {
+          kind: 'unavailable',
+          details: { reason: outage },
+          retry: { kind: 'same_idempotency_key' },
+        },
+      });
+
+      it.each(['lease_lapsed', 'start_failed'] as const)(
+        'two concurrent imports interrupted by %s each replay only their own batches',
+        async (outage) => {
+          const d = daemon(outage);
+          await d.sessionReady;
+          const caller = localCaller({ id: 7 });
+          // 101 sources plan two batches: 100 and 1.
+          const names = Array.from({ length: 101 }, (_, i) => `f${i}.txt`);
+          const request = requestOf(names);
+          const both = (): Promise<
+            PromiseSettledResult<
+              Awaited<ReturnType<typeof importAttachmentsForIpc>>
+            >[]
+          > =>
+            Promise.allSettled([
+              importAttachmentsForIpc(d.dispatcher, caller, request),
+              importAttachmentsForIpc(d.dispatcher, caller, request),
+            ]);
+
+          // Both first batches land, both second batches are refused.
+          d.state.answer = 2;
+          for (const result of await both()) {
+            expect(result.status).toBe('rejected');
+            if (result.status === 'rejected')
+              expect(result.reason).toMatchObject(refused(outage));
+          }
+          expect(d.state.stored).toHaveLength(200);
+
+          // A repeated outage keeps each attempt's confirmed progress.
+          d.state.answer = 0;
+          for (const result of await both())
+            expect(result.status).toBe('rejected');
+          expect(d.state.stored).toHaveLength(200);
+
+          d.state.answer = Number.POSITIVE_INFINITY;
+          for (const result of await both()) {
+            expect(result.status).toBe('fulfilled');
+            if (result.status === 'fulfilled')
+              expect(result.value).toHaveLength(101);
+          }
+          // Two imports of 101 files: each name once plus one copy, no more.
+          expect(d.state.stored).toHaveLength(202);
+          expect(new Set(d.state.stored).size).toBe(202);
+          expect(d.state.stored.filter((t) => t.startsWith('3-'))).toEqual([]);
+          expect(d.inProcess).not.toHaveBeenCalled();
+        },
+      );
+
+      it.each(['lease_lapsed', 'start_failed'] as const)(
+        'a retry after %s that replays a partly attempted batch imports the rest',
+        async (outage) => {
+          const d = daemon(outage);
+          await d.sessionReady;
+          const caller = localCaller({ id: 7 });
+          const names = ['a.txt', 'b.txt', 'c.txt'];
+          const request = requestOf(names);
+
+          // A disconnect lands a.txt, leaves b and c unattempted, and loses
+          // the reply.
+          d.state.abortAfter = 1;
+          await expect(
+            importAttachmentsForIpc(d.dispatcher, caller, request),
+          ).rejects.toMatchObject(refused('lease_lapsed'));
+          expect(d.state.stored).toEqual(['a.txt']);
+
+          // The retry replays a.txt and must not drop b.txt and c.txt.
+          const imported = await importAttachmentsForIpc(
+            d.dispatcher,
+            caller,
+            request,
+          );
+          expect(imported.map((item) => item.filename)).toEqual(names);
+          expect(d.state.stored).toEqual(names);
+          expect(d.inProcess).not.toHaveBeenCalled();
+        },
+      );
+
+      describe.each([
+        ['in reverse order', true],
+        ['in the same order', false],
+      ] as const)(
+        'overlapping interrupted imports retried %s',
+        (_order, reverse) => {
+          it.each(['lease_lapsed', 'start_failed'] as const)(
+            'after %s each replay only their own confirmed batches',
+            async (outage) => {
+              const d = daemon(outage);
+              await d.sessionReady;
+              const caller = localCaller({ id: 7 });
+              // 201 sources plan three batches: 100, 100 and 1. Both imports
+              // share the first batch and differ after it.
+              const first = Array.from({ length: 100 }, (_, i) => `f${i}.txt`);
+              const tail = (prefix: string): string[] =>
+                Array.from(
+                  { length: 101 },
+                  (_, i) => `${prefix}${i + 100}.txt`,
+                );
+              const a = requestOf([...first, ...tail('a')]);
+              const b = requestOf([...first, ...tail('b')]);
+
+              // Each import lands two batches, then its third is refused.
+              for (const request of [a, b]) {
+                d.state.answer = 2;
+                await expect(
+                  importAttachmentsForIpc(d.dispatcher, caller, request),
+                ).rejects.toMatchObject(refused(outage));
+              }
+              const confirmed = [
+                ...first,
+                ...tail('a').slice(0, 100),
+                ...first.map((name) => `2-${name}`),
+                ...tail('b').slice(0, 100),
+              ];
+
+              d.state.answer = Number.POSITIVE_INFINITY;
+              for (const request of reverse ? [b, a] : [a, b]) {
+                const imported = await importAttachmentsForIpc(
+                  d.dispatcher,
+                  caller,
+                  request,
+                );
+                expect(imported).toHaveLength(201);
+              }
+              // Only each import's unsent last file is new: 402 writes.
+              expect(d.state.stored).toHaveLength(402);
+              expect(d.state.stored.slice(0, 400)).toEqual(confirmed);
+              expect([...d.state.stored.slice(400)].sort()).toEqual([
+                'a200.txt',
+                'b200.txt',
+              ]);
+              expect(new Set(d.state.stored).size).toBe(402);
+              expect(d.inProcess).not.toHaveBeenCalled();
+            },
+          );
+        },
+      );
+    },
+  );
+
+  describe('positive controls', () => {
+    it.each(OUTAGES)(
+      'without failClosed a %s write still runs in process',
+      async (outage) => {
+        const { route } = harness({ outage });
+        const inImport = jest.fn(() => Promise.resolve({ outcomes: [] }));
+        const inDelete = jest.fn(() =>
+          Promise.resolve({ deleted: true } as const),
+        );
+        await expect(
+          route.importWorkspaceItems(importParams, 'k', inImport),
+        ).resolves.toEqual({ outcomes: [] });
+        await expect(
+          route.deleteWorkspaceItem(deleteParams, 'k', inDelete),
+        ).resolves.toEqual({ deleted: true });
+        expect(inImport).toHaveBeenCalledTimes(1);
+        expect(inDelete).toHaveBeenCalledTimes(1);
+        const inRead = jest.fn(() => Promise.resolve({ local: true }));
+        await route.getWorkspaceItem({ itemId }, inRead as never);
+        await route.listWorkspaceItems(listParams, inRead as never);
+        expect(inRead).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it('an unselected host keeps both writes in process', async () => {
+      const { route, getSession } = harness({
+        failClosed: true,
+        platform: null,
+        outage: 'latched',
+      });
+      const inImport = jest.fn(() => Promise.resolve({ outcomes: [] }));
+      const inDelete = jest.fn(() =>
+        Promise.resolve({ deleted: true } as const),
+      );
+      await route.importWorkspaceItems(importParams, 'k', inImport);
+      await route.deleteWorkspaceItem(deleteParams, 'k', inDelete);
+      expect(inImport).toHaveBeenCalledTimes(1);
+      expect(inDelete).toHaveBeenCalledTimes(1);
+      expect(getSession).not.toHaveBeenCalled();
+    });
+
+    it('a daemon that does not advertise the import or the peer marker keeps the write in process', async () => {
+      const { route, instruction } = harness({
+        failClosed: true,
+        advertised: (operation) =>
+          operation !== IMPORT && operation !== 'core.workspace.context.get',
+      });
+      const inImport = jest.fn(() => Promise.resolve({ outcomes: [] }));
+      const inDelete = jest.fn(() =>
+        Promise.resolve({ deleted: true } as const),
+      );
+      await route.importWorkspaceItems(importParams, 'k', inImport);
+      await route.deleteWorkspaceItem(deleteParams, 'k', inDelete);
+      expect(inImport).toHaveBeenCalledTimes(1);
+      expect(inDelete).toHaveBeenCalledTimes(1);
+      expect(instruction).not.toHaveBeenCalled();
+    });
+
+    it('an unadvertised-operation refusal before dispatch keeps the delete in process', async () => {
+      const { route, instruction } = harness({
+        failClosed: true,
+        advertised: (operation) => operation !== DELETE,
+        instruction: () =>
+          Promise.reject(
+            new CanopyClientError({
+              kind: 'capability_unavailable',
+              message: `${DELETE} is not available on this connection.`,
+              retry: { kind: 'never' },
+            }),
+          ),
+      });
+      const inDelete = jest.fn(() =>
+        Promise.resolve({ deleted: true } as const),
+      );
+      await expect(
+        route.deleteWorkspaceItem(deleteParams, 'k', inDelete),
+      ).resolves.toEqual({ deleted: true });
+      expect(instruction).toHaveBeenCalledTimes(1);
+      expect(inDelete).toHaveBeenCalledTimes(1);
+    });
+
+    it('typed refusals and post-send import outcomes are unchanged', async () => {
+      const conflict = {
+        kind: 'conflict' as const,
+        code: 'core.workspace.item.revisionConflict' as const,
+        message: 'Revision conflict.',
+        retry: { kind: 'never' as const },
+      };
+      const typed = harness({
+        failClosed: true,
+        instruction: () => Promise.reject(new CanopyClientError(conflict)),
+      });
+      const inProcess = jest.fn();
+      await expect(
+        typed.route.deleteWorkspaceItem(deleteParams, 'k', inProcess),
+      ).rejects.toMatchObject({ payload: conflict });
+      await expect(
+        typed.route.importWorkspaceItems(importParams, 'k', inProcess),
+      ).rejects.toMatchObject({ payload: conflict });
+
+      const lost = harness({
+        failClosed: true,
+        instruction: () =>
+          Promise.reject(
+            markUnreachable(new Error('socket closed'), 'connection_lost'),
+          ),
+      });
+      const lostImport = lost.route.importWorkspaceItems(
+        importParams,
+        'k',
+        inProcess,
+      );
+      await expect(lostImport).rejects.toThrow('may have completed');
+      await expect(lostImport).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          details: { idempotencyKey: 'k' },
+          retry: { kind: 'same_idempotency_key' },
+        },
+      });
+      expect(inProcess).not.toHaveBeenCalled();
+      // A delete that lost its reply still follows its original recovery path.
+      const recoverDelete = jest.fn(() =>
+        Promise.resolve({ deleted: true } as const),
+      );
+      await lost.route.deleteWorkspaceItem(deleteParams, 'k', recoverDelete);
+      expect(recoverDelete).toHaveBeenCalledTimes(1);
+    });
+
+    it('a healthy daemon answers both writes', async () => {
+      const { route, instruction } = harness({ failClosed: true });
+      const inProcess = jest.fn();
+      await expect(
+        route.importWorkspaceItems(importParams, 'k', inProcess),
+      ).resolves.toEqual({ outcomes: [] });
+      await expect(
+        route.deleteWorkspaceItem(deleteParams, 'k', inProcess),
+      ).resolves.toEqual({ deleted: true });
+      const options = { metadata: { idempotencyKey: 'k' } };
+      expect(instruction).toHaveBeenCalledTimes(2);
+      expect(instruction).toHaveBeenNthCalledWith(
+        1,
+        IMPORT,
+        importParams,
+        options,
+      );
+      expect(instruction).toHaveBeenNthCalledWith(
+        2,
+        DELETE,
+        deleteParams,
+        options,
+      );
+      expect(inProcess).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe("a window's conversion to single-repo on the daemon route (CAN-9912)", () => {
+  const TYPE_CONVERT = 'core.workspace.type.convert';
+  const instruction = jest.fn<Promise<unknown>, [string, unknown, unknown]>();
+  const session = jest.fn<Promise<DaemonWorkspaceTypeConvertClient>, []>();
+  let offered = true;
+  /** False: the daemon offers the conversion but no peer-only write. */
+  let peer = true;
+  let unregister: () => void = () => undefined;
+
+  function register(
+    overrides: Partial<
+      Parameters<typeof createDaemonWorkspaceTypeConvertRoute>[0]
+    > = {},
+  ): void {
+    unregister();
+    unregister = registerDaemonWorkspaceTypeConvertRoute(
+      createDaemonWorkspaceTypeConvertRoute({
+        platform: 'linux',
+        session,
+        unreachableReason: (error) =>
+          error instanceof Error && error.message === 'unreachable'
+            ? 'connection_lost'
+            : null,
+        ...overrides,
+      }),
+    );
+  }
+
+  beforeEach(() => {
+    offered = true;
+    peer = true;
+    instruction.mockReset();
+    session.mockReset().mockImplementation(() =>
+      Promise.resolve({
+        instruction,
+        signal: new AbortController().signal,
+        manifest: {
+          has: (kind: string, name: string): boolean =>
+            offered &&
+            kind === 'operations' &&
+            (name === TYPE_CONVERT ||
+              (name === 'core.worktree.hooks.setPaused' && peer)),
+        },
+      } as unknown as DaemonWorkspaceTypeConvertClient),
+    );
+    register();
+  });
+  afterEach(() => unregister());
+
+  const window = (): ReturnType<typeof localCaller> =>
+    localCaller(new FakeSender(7));
+
+  it('C1 selects macOS, Linux and Windows, whose spawns now prove the peer the daemon requires (CAN-9905)', () => {
+    expect(DAEMON_WORKSPACE_TYPE_CONVERT_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+  });
+
+  it("C2 sends the window's conversion once, keyed, and answers the daemon's decision", async () => {
+    instruction.mockResolvedValue({
+      workspaceId: 'golden-ws',
+      kind: 'single_repo',
+    });
+    await expect(
+      routeWorkspaceSingleRepoConversion('golden-ws', window()),
+    ).resolves.toBe(true);
+    expect(instruction).toHaveBeenCalledTimes(1);
+    const [operation, params, options] = instruction.mock.calls[0] ?? [];
+    expect(operation).toBe(TYPE_CONVERT);
+    expect(params).toMatchObject({
+      workspaceId: 'golden-ws',
+      targetKind: 'single_repo',
+    });
+    const key = (options as { metadata: { idempotencyKey: string } }).metadata
+      .idempotencyKey;
+    expect((params as { _meta: { idempotencyKey: string } })._meta).toEqual({
+      idempotencyKey: key,
+    });
+  });
+
+  it('C3 keeps it in process on an unknown platform, a daemon that does not offer it, or a session that is no proven peer, never sending', async () => {
+    register({ platform: null });
+    await expect(
+      routeWorkspaceSingleRepoConversion('golden-ws', window()),
+    ).resolves.toBe(false);
+    expect(session).not.toHaveBeenCalled();
+    register();
+    offered = false;
+    await expect(
+      routeWorkspaceSingleRepoConversion('golden-ws', window()),
+    ).resolves.toBe(false);
+    // Offered the conversion but not the peer-only hook pause: a desktop
+    // that attached without spawning, as after a reopen, on every platform.
+    offered = true;
+    peer = false;
+    for (const platform of ['win32', 'linux', 'darwin'] as const) {
+      register({ platform });
+      await expect(
+        routeWorkspaceSingleRepoConversion('golden-ws', window()),
+      ).resolves.toBe(false);
+    }
+    expect(instruction).not.toHaveBeenCalled();
+  });
+
+  it('C3a fails closed on a latched or unreachable daemon on darwin, linux and win32 (CAN-9913 PR 7.11ac): unavailable, same_request, nothing sent or converted', async () => {
+    const outage = {
+      payload: {
+        kind: 'unavailable',
+        retry: { kind: 'same_request' },
+      },
+    };
+    const reasonOf = (
+      error: unknown,
+    ): 'host_unavailable' | 'connection_lost' | null =>
+      error instanceof Error && error.message === 'host'
+        ? 'host_unavailable'
+        : error instanceof Error && error.message === 'unreachable'
+          ? 'connection_lost'
+          : null;
+    for (const platform of ['darwin', 'linux', 'win32'] as const) {
+      const onFallback = jest.fn();
+      // Latched: no session is opened.
+      register({ platform, reachable: (): boolean => false, onFallback });
+      const latched = await routeWorkspaceSingleRepoConversion(
+        'golden-ws',
+        window(),
+      ).catch((error: unknown) => error);
+      expect(latched).toMatchObject({
+        ...outage,
+        payload: { ...outage.payload, details: { reason: 'latched' } },
+      });
+      expect(mayHaveBeenConverted(latched)).toBe(false);
+      expect(session).not.toHaveBeenCalled();
+      // Host setup failure, then a failed dial or a dropped session while
+      // attaching: refused before any send.
+      register({ platform, unreachableReason: reasonOf, onFallback });
+      for (const [message, reason] of [
+        ['host', 'host_unavailable'],
+        ['unreachable', 'connection_lost'],
+      ] as const) {
+        session.mockRejectedValueOnce(new Error(message));
+        const refused = await routeWorkspaceSingleRepoConversion(
+          'golden-ws',
+          window(),
+        ).catch((error: unknown) => error);
+        expect(refused).toMatchObject({
+          ...outage,
+          payload: { ...outage.payload, details: { reason } },
+        });
+        expect(
+          (refused as { payload: { details: object } }).payload.details,
+        ).not.toHaveProperty('idempotencyKey');
+        expect(mayHaveBeenConverted(refused)).toBe(false);
+        expect(onFallback).toHaveBeenLastCalledWith(reason);
+      }
+      // No known outage: the session error propagates unchanged.
+      const unknown = new Error('boom');
+      session.mockRejectedValueOnce(unknown);
+      await expect(
+        routeWorkspaceSingleRepoConversion('golden-ws', window()),
+      ).rejects.toBe(unknown);
+      session.mockClear();
+    }
+    expect(instruction).not.toHaveBeenCalled();
+  });
+
+  it("C3b sends a Windows window's conversion on the proven peer's session", async () => {
+    register({ platform: 'win32' });
+    instruction.mockResolvedValue({
+      workspaceId: 'golden-ws',
+      kind: 'single_repo',
+    });
+    await expect(
+      routeWorkspaceSingleRepoConversion('golden-ws', window()),
+    ).resolves.toBe(true);
+    expect(instruction).toHaveBeenCalledTimes(1);
+    expect(instruction.mock.calls[0]?.[0]).toBe(TYPE_CONVERT);
+  });
+
+  it('C4 never converts in process after the send: a lost answer is "may have been converted" with its key, and a typed refusal keeps its payload', async () => {
+    instruction.mockRejectedValueOnce(new Error('socket closed'));
+    const lost = await routeWorkspaceSingleRepoConversion(
+      'golden-ws',
+      window(),
+    ).catch((error: unknown) => error);
+    expect(mayHaveBeenConverted(lost)).toBe(true);
+    const sentOptions = instruction.mock.calls[0]?.[2] as
+      | { metadata: { idempotencyKey: string } }
+      | undefined;
+    const key = sentOptions?.metadata.idempotencyKey;
+    expect(lost).toMatchObject({
+      payload: { kind: 'unavailable', details: { idempotencyKey: key } },
+    });
+    instruction.mockRejectedValueOnce(
+      new CanopyClientError({
+        kind: 'failed_precondition',
+        message: 'Remove all worktrees before converting this project',
+        details: { reason: 'has-worktrees' },
+        retry: { kind: 'after_refresh', resource: 'core.workspace.get' },
+      }),
+    );
+    const refused = await routeWorkspaceSingleRepoConversion(
+      'golden-ws',
+      window(),
+    ).catch((error: unknown) => error);
+    expect(mayHaveBeenConverted(refused)).toBe(false);
+    expect(refused).toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        message: 'Remove all worktrees before converting this project',
+      },
+    });
+  });
+
+  it('C5 keeps every caller but the local window, and a read-only workspace, in process', async () => {
+    const sender = new FakeSender(7);
+    const local = localCaller(sender);
+    for (const caller of [
+      undefined,
+      bridgeCaller(sender, 'controller'),
+      { ...local, principalId: 'remote-device:controller' },
+      { ...local, principalId: 'local-desktop-renderer:main' },
+    ])
+      await expect(
+        routeWorkspaceSingleRepoConversion('golden-ws', caller),
+      ).resolves.toBe(false);
+    await expect(
+      routeWorkspaceSingleRepoConversion('shared-container-viewer', local),
+    ).resolves.toBe(false);
+    expect(session).not.toHaveBeenCalled();
+  });
+
+  it("C6 the window's IPC sends only the conversion to single-repo, and main registers the route with its metadata saves", () => {
+    const ipc = readFileSync(
+      join(__dirname, '../../ipc/workspaces.ts'),
+      'utf8',
+    );
+    // workspace:convert-type, registered as IPC_CHANNELS.workspaceConvertType.
+    expect(ipc).toContain('IPC_CHANNELS.workspaceConvertType');
+    expect(ipc).toContain(
+      "targetType === 'single-repo' &&\n            (await convertToSingleRepoOnDaemon(request.workspaceId, caller))",
+    );
+    const runtime = readFileSync(
+      join(__dirname, '../desktop-runtime.ts'),
+      'utf8',
+    );
+    expect(runtime).toContain(
+      'registerDesktopDaemonWorkspaceTypeConvertRoute(trackRoutedMetadataSave)',
+    );
+    expect(runtime).toContain('unregisterTypeConvertRoute();');
+  });
+});
+
+describe("a new chat's repository rules on the daemon route (CAN-9912)", () => {
+  /*
+   * The daemon owns workspace_repo_rules, so main composes a new chat's
+   * rules block through core.workspace.repoRules.compose, sending only the
+   * chat's identifiers. Nothing reads the policy or a checkout in process:
+   * without the daemon the chat starts without the block.
+   */
+  const COMPOSE = 'core.workspace.repoRules.compose';
+  const query = jest.fn<Promise<unknown>, [string, unknown, unknown]>();
+  const session = jest.fn<Promise<DaemonWorkspaceRepoRulesClient>, []>();
+  let offered = true;
+  let unregister: () => void = () => undefined;
+
+  function register(
+    overrides: Partial<
+      Parameters<typeof createDaemonWorkspaceRepoRulesRoute>[0]
+    > = {},
+  ): void {
+    unregister();
+    unregister = registerDaemonWorkspaceRepoRulesRoute(
+      createDaemonWorkspaceRepoRulesRoute({
+        platform: 'linux',
+        session,
+        unreachableReason: (error) =>
+          error instanceof Error && error.message === 'unreachable'
+            ? 'connection_lost'
+            : null,
+        ...overrides,
+      }),
+    );
+  }
+
+  beforeEach(() => {
+    offered = true;
+    query.mockReset();
+    session.mockReset().mockImplementation(() =>
+      Promise.resolve({
+        query,
+        signal: new AbortController().signal,
+        manifest: {
+          has: (kind: string, name: string): boolean =>
+            offered && kind === 'operations' && name === COMPOSE,
+        },
+      } as unknown as DaemonWorkspaceRepoRulesClient),
+    );
+    register();
+  });
+  afterEach(() => unregister());
+
+  it('R1 selects macOS, Linux and Windows', () => {
+    expect(DAEMON_WORKSPACE_REPO_RULES_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+  });
+
+  it("R2 sends the chat's identifiers once, the workspace root as no member, and answers the daemon's block", async () => {
+    query.mockResolvedValue({ block: '# Imported repository instructions' });
+    await expect(
+      composeWorktreeRepoRules('golden-ws', 'golden-wt', 'repo-a'),
+    ).resolves.toBe('# Imported repository instructions');
+    await expect(
+      composeWorktreeRepoRules('golden-ws', 'golden-wt', '__workspace_root__'),
+    ).resolves.toBe('# Imported repository instructions');
+    await expect(
+      composeWorktreeRepoRules('golden-ws', 'golden-wt', undefined),
+    ).resolves.toBe('# Imported repository instructions');
+    expect(query.mock.calls.map(([name, params]) => [name, params])).toEqual([
+      [
+        COMPOSE,
+        {
+          workspaceId: 'golden-ws',
+          worktreeId: 'golden-wt',
+          selectedRepoId: 'repo-a',
+        },
+      ],
+      [COMPOSE, { workspaceId: 'golden-ws', worktreeId: 'golden-wt' }],
+      [COMPOSE, { workspaceId: 'golden-ws', worktreeId: 'golden-wt' }],
+    ]);
+  });
+
+  it('R3 never composes in process: an unknown platform, a latched or unreachable daemon, or one that does not offer compose rejects unavailable without sending', async () => {
+    for (const overrides of [
+      { platform: null },
+      { reachable: (): boolean => false },
+    ]) {
+      register(overrides);
+      await expect(
+        composeWorktreeRepoRules('golden-ws', 'golden-wt', undefined),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    }
+    register();
+    session.mockRejectedValueOnce(new Error('unreachable'));
+    await expect(
+      composeWorktreeRepoRules('golden-ws', 'golden-wt', undefined),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    offered = false;
+    await expect(
+      composeWorktreeRepoRules('golden-ws', 'golden-wt', undefined),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    unregister();
+    await expect(
+      composeWorktreeRepoRules('golden-ws', 'golden-wt', undefined),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it("R4 keeps a typed refusal's payload, and a lost answer is unavailable", async () => {
+    const refusal = {
+      kind: 'failed_precondition',
+      code: 'core.workspace.repoRules.checkoutUnavailable',
+      message: 'The checkout is unavailable.',
+      retry: { kind: 'never' },
+    } as const;
+    query.mockRejectedValueOnce(new CanopyClientError(refusal));
+    await expect(
+      composeWorktreeRepoRules('golden-ws', 'golden-wt', undefined),
+    ).rejects.toMatchObject({ payload: refusal });
+    query.mockRejectedValueOnce(new Error('socket closed'));
+    await expect(
+      composeWorktreeRepoRules('golden-ws', 'golden-wt', undefined),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+  });
+
+  const workspace = { workspaceId: 'golden-ws' };
+  const checkout = { ...workspace, worktreeId: 'golden-wt' };
+  const scanId = '12840372-1549-4332-b7b9-d0c224c395ae';
+  const preview = { ...workspace, scanId, ruleId: 'rule' };
+  const apply = { ...workspace, enabled: true, scanId };
+  const local: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'golden-window',
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop',
+    grants: ['core.workspace.read', 'core.workspace.write'],
+  };
+
+  it('R5 keeps every repo-rules relay operation local-only, even with workspace grants', async () => {
+    const { createDesktopRuntime } = await import('../desktop-runtime');
+    const runtime = createDesktopRuntime({ shutdownTimeoutMs: 25 });
+    register();
+    try {
+      const refusal = {
+        payload: {
+          kind: 'permission_denied',
+          code: 'core.workspace.repoRules.localOnly',
+          message: 'Editor setup is available on the local desktop.',
+          retry: { kind: 'never' },
+        },
+      };
+      for (const principalId of [
+        'remote-device:golden',
+        'local-desktop-renderer:main',
+        'portal:golden',
+      ]) {
+        const caller = { ...local, principalId };
+        for (const [name, params] of [
+          ['core.workspace.repoRules.scan', checkout],
+          ['core.workspace.repoRules.preview', preview],
+          ['core.workspace.repoRules.check', workspace],
+          ['core.workspace.repoRules.status', workspace],
+          ['core.workspace.repoRules.presence', checkout],
+          [COMPOSE, checkout],
+        ] as const) {
+          expect(INTERFACE_RELAY_ALLOWLIST.authority.query).toContain(name);
+          await expect(
+            runtime.query(name, params, { caller }),
+          ).rejects.toMatchObject(refusal);
+        }
+        expect(INTERFACE_RELAY_ALLOWLIST.authority.instruction).toContain(
+          'core.workspace.repoRules.apply',
+        );
+        await expect(
+          runtime.instruction('core.workspace.repoRules.apply', apply, {
+            caller,
+          }),
+        ).rejects.toMatchObject(refusal);
+      }
+      expect(session).not.toHaveBeenCalled();
+      const readOnly = INTERFACE_RELAY_ALLOWLIST['read-only'];
+      for (const kind of ['query', 'instruction', 'stream'] as const)
+        expect(
+          readOnly[kind].filter((name) =>
+            name.startsWith('core.workspace.repoRules.'),
+          ),
+        ).toEqual([]);
+      query.mockResolvedValue({ block: '' });
+      await expect(
+        runtime.query(COMPOSE, checkout, { caller: local }),
+      ).resolves.toEqual({ block: '' });
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
+  function windowIpc(): {
+    authorize: jest.Mock<Promise<unknown>, [string]>;
+    setCaller(next: CanopyCallerDescriptor): void;
+    invoke(channel: string, input: unknown): Promise<unknown>;
+  } {
+    const handlers = new Map<
+      string,
+      (event: unknown, input: unknown) => Promise<unknown>
+    >();
+    jest.mocked(registerIpcHandler).mockImplementation((channel, handler) => {
+      handlers.set(channel, handler as never);
+    });
+    let caller = local;
+    const authorize = jest.fn<Promise<unknown>, [string]>((name) => {
+      if (name === 'core.workspace.get')
+        return Promise.resolve({ kind: 'git' });
+      if (name === 'core.worktree.get') return Promise.resolve(workspace);
+      throw new Error('Unexpected in-process query: ' + name);
+    });
+    registerRepoRulesHandlers({ query: authorize } as never, () => caller);
+    return {
+      authorize,
+      setCaller(next: CanopyCallerDescriptor): void {
+        caller = next;
+      },
+      invoke(channel: string, input: unknown): Promise<unknown> {
+        const handler = handlers.get(channel);
+        if (!handler) throw new Error('Missing channel ' + channel);
+        return handler({}, input);
+      },
+    };
+  }
+
+  it('R7 sends all six authorized window operations directly, keeping the review bound to the scanning window', async () => {
+    const ipc = windowIpc();
+    const instruction = jest.fn().mockResolvedValue({ enabled: true });
+    session.mockResolvedValue({
+      query,
+      instruction,
+      signal: new AbortController().signal,
+      manifest: { has: () => true },
+    } as unknown as DaemonWorkspaceRepoRulesClient);
+    register({ platform: 'win32' });
+    query
+      .mockResolvedValueOnce({ scanId })
+      .mockResolvedValueOnce({ body: 'rule' })
+      .mockResolvedValueOnce({ enabled: false })
+      .mockResolvedValueOnce({ blocked: [] })
+      .mockResolvedValueOnce({ cursorRulesPresent: true });
+    await expect(
+      ipc.invoke(IPC_CHANNELS.repoRulesScan, checkout),
+    ).resolves.toEqual({ scanId });
+    ipc.setCaller({ ...local, clientInstanceId: 'other-window' });
+    for (const [channel, request] of [
+      [IPC_CHANNELS.repoRulesPreview, preview],
+      [IPC_CHANNELS.repoRulesApply, apply],
+    ] as const)
+      await expect(ipc.invoke(channel, request)).rejects.toThrow(
+        'This review is unavailable or expired. Scan again.',
+      );
+    ipc.setCaller(local);
+    await expect(
+      ipc.invoke(IPC_CHANNELS.repoRulesPreview, preview),
+    ).resolves.toEqual({ body: 'rule' });
+    await expect(
+      ipc.invoke(IPC_CHANNELS.repoRulesStatus, workspace),
+    ).resolves.toEqual({ enabled: false });
+    await expect(
+      ipc.invoke(IPC_CHANNELS.repoRulesCheck, workspace),
+    ).resolves.toEqual({ blocked: [] });
+    await expect(
+      ipc.invoke(IPC_CHANNELS.editorSetupPresence, checkout),
+    ).resolves.toEqual({ cursorRulesPresent: true });
+    await expect(
+      ipc.invoke(IPC_CHANNELS.repoRulesApply, apply),
+    ).resolves.toEqual({ enabled: true });
+    expect(query.mock.calls.map(([name, params]) => [name, params])).toEqual([
+      ['core.workspace.repoRules.scan', checkout],
+      ['core.workspace.repoRules.preview', preview],
+      ['core.workspace.repoRules.status', workspace],
+      ['core.workspace.repoRules.check', workspace],
+      ['core.workspace.repoRules.presence', checkout],
+    ]);
+    expect(instruction).toHaveBeenCalledTimes(1);
+    expect(instruction).toHaveBeenCalledWith(
+      'core.workspace.repoRules.apply',
+      apply,
+      expect.anything(),
+    );
+    expect(
+      ipc.authorize.mock.calls.filter(([name]) => name === 'core.worktree.get'),
+    ).toHaveLength(2);
+  });
+
+  it('R8 denies remote IPC before authorization and answers absent only for a failed presence read', async () => {
+    const ipc = windowIpc();
+    ipc.setCaller({ ...local, principalId: 'remote-device:golden' });
+    await expect(
+      ipc.invoke(IPC_CHANNELS.editorSetupPresence, checkout),
+    ).rejects.toThrow('Editor setup is available on the local desktop.');
+    expect(ipc.authorize).not.toHaveBeenCalled();
+    ipc.setCaller(local);
+    // The test session advertises compose alone.
+    await expect(
+      daemonWorkspaceRepoRulesRoute().presence(checkout),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(query).not.toHaveBeenCalled();
+    session.mockClear();
+    register({ reachable: () => false });
+    await expect(
+      daemonWorkspaceRepoRulesRoute().presence(checkout),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    for (const state of ['latched', 'unregistered']) {
+      if (state === 'unregistered') unregister();
+      await expect(
+        ipc.invoke(IPC_CHANNELS.editorSetupPresence, checkout),
+      ).resolves.toEqual({ cursorRulesPresent: false });
+      await expect(
+        ipc.invoke(IPC_CHANNELS.repoRulesStatus, workspace),
+      ).rejects.toThrow('Editor setup is unavailable right now. Try again.');
+      await expect(
+        ipc.invoke(IPC_CHANNELS.repoRulesApply, {
+          ...workspace,
+          enabled: false,
+        }),
+      ).rejects.toThrow('Editor setup is unavailable right now. Try again.');
+    }
+    expect(session).not.toHaveBeenCalled();
+    const source = readFileSync(
+      join(__dirname, '../../ipc/repo-rules.ts'),
+      'utf8',
+    );
+    expect(source).not.toContain('repo-rules/worker');
+    expect(source).not.toContain('resolveRepoRuleCheckouts');
+  });
+
+  describe('an unavailable daemon is retryable, a lost apply is not (CAN-9912 L6)', () => {
+    const retryable = {
+      payload: {
+        kind: 'unavailable',
+        message: 'Editor setup is unavailable right now. Try again.',
+        retry: { kind: 'same_request' },
+      },
+    };
+
+    it('R9 answers every unsent failure, and a lost read, as unavailable to retry with the same request', async () => {
+      for (const overrides of [
+        { platform: null },
+        { reachable: (): boolean => false },
+      ]) {
+        register(overrides);
+        await expect(
+          daemonWorkspaceRepoRulesRoute().status(workspace),
+        ).rejects.toMatchObject(retryable);
+      }
+      register();
+      session.mockRejectedValueOnce(new Error('unreachable'));
+      await expect(
+        daemonWorkspaceRepoRulesRoute().compose(checkout),
+      ).rejects.toMatchObject(retryable);
+      // The test session advertises compose alone.
+      await expect(
+        daemonWorkspaceRepoRulesRoute().check(workspace),
+      ).rejects.toMatchObject(retryable);
+      query.mockRejectedValueOnce(new Error('socket closed'));
+      await expect(
+        daemonWorkspaceRepoRulesRoute().compose(checkout),
+      ).rejects.toMatchObject(retryable);
+      // The client's own errors when the connection drops after the send.
+      for (const lost of [
+        { kind: 'cancelled', message: 'The operation was cancelled.' },
+        { kind: 'unavailable', message: 'Connection closed.' },
+        { kind: 'deadline_exceeded', message: 'The request deadline passed.' },
+        { kind: 'not_found', message: 'The client lease expired.' },
+      ] as const) {
+        query.mockRejectedValueOnce(
+          new CanopyClientError({ ...lost, retry: { kind: 'never' } }),
+        );
+        await expect(
+          daemonWorkspaceRepoRulesRoute().compose(checkout),
+        ).rejects.toMatchObject(retryable);
+      }
+      // An overloaded daemon's own retry, with its delay, is kept.
+      const overloaded = {
+        kind: 'resource_exhausted',
+        message: 'Too many requests in flight on this connection.',
+        retry: { kind: 'same_request', delayMs: 100 },
+      } as const;
+      query.mockRejectedValueOnce(new CanopyClientError(overloaded));
+      await expect(
+        daemonWorkspaceRepoRulesRoute().compose(checkout),
+      ).rejects.toMatchObject({ payload: overloaded });
+      unregister();
+      await expect(
+        daemonWorkspaceRepoRulesRoute().status(workspace),
+      ).rejects.toMatchObject(retryable);
+      // No registration answers before the review check.
+      await expect(
+        daemonWorkspaceRepoRulesRoute().preview(preview, 'golden-window'),
+      ).rejects.toMatchObject(retryable);
+    });
+
+    it('R9 answers an unsent apply as unavailable that is never retried', async () => {
+      // CoreWorkspaceRepoRulesApplyErrorSchema admits never and after_refresh only.
+      const neverRetried = {
+        payload: { ...retryable.payload, retry: { kind: 'never' } },
+      };
+      const instruction = jest.fn();
+      const refusedUnsent = async (): Promise<void> => {
+        const error: unknown = await daemonWorkspaceRepoRulesRoute()
+          .apply({ ...workspace, enabled: false }, 'golden-window')
+          .then(
+            () => null,
+            (rejection: unknown) => rejection,
+          );
+        expect(error).toMatchObject(neverRetried);
+        expect(
+          CoreWorkspaceRepoRulesApplyErrorSchema.safeParse(
+            (error as CanopyOperationError).payload,
+          ).success,
+        ).toBe(true);
+      };
+      for (const overrides of [
+        { platform: null },
+        { reachable: (): boolean => false },
+      ]) {
+        register(overrides);
+        await refusedUnsent();
+      }
+      register();
+      session.mockRejectedValueOnce(new Error('unreachable'));
+      await refusedUnsent();
+      // A daemon that does not offer apply.
+      session.mockResolvedValueOnce({
+        query,
+        instruction,
+        signal: new AbortController().signal,
+        manifest: { has: () => false },
+      } as unknown as DaemonWorkspaceRepoRulesClient);
+      await refusedUnsent();
+      unregister();
+      await refusedUnsent();
+      // No registration answers before the review check.
+      await expect(
+        daemonWorkspaceRepoRulesRoute().apply(apply, 'golden-window'),
+      ).rejects.toMatchObject(neverRetried);
+      expect(instruction).not.toHaveBeenCalled();
+    });
+
+    it('R9 keeps an unsent apply unavailable and never retried through the desktop dispatcher', async () => {
+      // The dispatcher checks every refusal against the operation's error
+      // schema and rewrites one it does not admit into `internal`. Settings'
+      // IPC skips that check, so the relay path is asserted here.
+      const { createDesktopRuntime } = await import('../desktop-runtime');
+      const runtime = createDesktopRuntime({ shutdownTimeoutMs: 25 });
+      const instruction = jest.fn();
+      const unsentApply = {
+        payload: {
+          kind: 'unavailable',
+          message: 'Editor setup is unavailable right now. Try again.',
+          retry: { kind: 'never' },
+        },
+      };
+      try {
+        const applyOnDispatcher = (): Promise<unknown> =>
+          runtime.instruction(
+            'core.workspace.repoRules.apply',
+            { ...workspace, enabled: false },
+            { caller: local },
+          );
+        for (const overrides of [
+          { platform: null },
+          { reachable: (): boolean => false },
+        ]) {
+          register(overrides);
+          await expect(applyOnDispatcher()).rejects.toMatchObject(unsentApply);
+        }
+        register();
+        session.mockRejectedValueOnce(new Error('unreachable'));
+        await expect(applyOnDispatcher()).rejects.toMatchObject(unsentApply);
+        // A daemon that does not offer apply.
+        session.mockResolvedValueOnce({
+          query,
+          instruction,
+          signal: new AbortController().signal,
+          manifest: { has: () => false },
+        } as unknown as DaemonWorkspaceRepoRulesClient);
+        await expect(applyOnDispatcher()).rejects.toMatchObject(unsentApply);
+        unregister();
+        await expect(applyOnDispatcher()).rejects.toMatchObject(unsentApply);
+        // A read on the same dispatcher keeps its same-request retry.
+        await expect(
+          runtime.query('core.workspace.repoRules.status', workspace, {
+            caller: local,
+          }),
+        ).rejects.toMatchObject(retryable);
+        expect(instruction).not.toHaveBeenCalled();
+      } finally {
+        await runtime.shutdown();
+      }
+    });
+
+    it('R10 never retries an apply whose answer was lost after the send', async () => {
+      const instruction = jest
+        .fn()
+        .mockRejectedValue(new Error('socket closed'));
+      session.mockResolvedValue({
+        query,
+        instruction,
+        signal: new AbortController().signal,
+        manifest: { has: () => true },
+      } as unknown as DaemonWorkspaceRepoRulesClient);
+      register();
+      await expect(
+        daemonWorkspaceRepoRulesRoute().apply(
+          { ...workspace, enabled: false },
+          'golden-window',
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          code: 'core.workspace.repoRules.outcomeUnknown',
+          retry: { kind: 'never' },
+        },
+      });
+      expect(instruction).toHaveBeenCalledTimes(1);
+    });
+
+    it("R10 answers the client's own error for a dropped connection as an apply outcome unknown, and keeps the daemon's refusals", async () => {
+      const instruction = jest.fn();
+      session.mockResolvedValue({
+        query,
+        instruction,
+        signal: new AbortController().signal,
+        manifest: { has: () => true },
+      } as unknown as DaemonWorkspaceRepoRulesClient);
+      register();
+      const sendApply = (): Promise<unknown> =>
+        daemonWorkspaceRepoRulesRoute().apply(
+          { ...workspace, enabled: false },
+          'golden-window',
+        );
+      for (const lost of [
+        { kind: 'cancelled', message: 'The operation was cancelled.' },
+        { kind: 'unavailable', message: 'Connection closed.' },
+        { kind: 'deadline_exceeded', message: 'The request deadline passed.' },
+        // An admitted call whose lease expired or moved may still have saved.
+        { kind: 'not_found', message: 'The client lease expired.' },
+        {
+          kind: 'failed_precondition',
+          message: 'The client lease moved to another connection.',
+        },
+      ] as const) {
+        instruction.mockRejectedValueOnce(
+          new CanopyClientError({ ...lost, retry: { kind: 'never' } }),
+        );
+        await expect(sendApply()).rejects.toMatchObject({
+          payload: {
+            kind: 'unavailable',
+            code: 'core.workspace.repoRules.outcomeUnknown',
+            retry: { kind: 'never' },
+          },
+        });
+      }
+      for (const refusal of [
+        {
+          kind: 'conflict',
+          code: 'core.workspace.repoRules.policyChanged',
+          message: 'The policy changed.',
+          retry: { kind: 'never' },
+        },
+        {
+          kind: 'internal',
+          code: 'core.workspace.repoRules.saveFailed',
+          message: 'The policy could not be saved.',
+          retry: { kind: 'never' },
+        },
+        {
+          kind: 'permission_denied',
+          message: 'Missing grant.',
+          retry: { kind: 'never' },
+        },
+      ] as const) {
+        instruction.mockRejectedValueOnce(new CanopyClientError(refusal));
+        await expect(sendApply()).rejects.toMatchObject({ payload: refusal });
+      }
+      expect(instruction).toHaveBeenCalledTimes(8);
+    });
+
+    it('R11 answers an apply the daemon refused before admitting it as not applied, never as an unknown outcome', async () => {
+      // The daemon's own refusal as a draining dispatcher answers it.
+      const APPLY_OP = 'core.workspace.repoRules.apply';
+      const handler = jest.fn();
+      const daemon = createCanopyDispatcher({
+        profile: 'core',
+        definitions: {
+          queries: {},
+          instructions: {
+            [APPLY_OP]: CANOPY_INSTRUCTION_DEFINITIONS[APPLY_OP],
+          },
+          streams: {},
+        },
+        handlers: {
+          queries: {},
+          instructions: { [APPLY_OP]: handler },
+          streams: {},
+        },
+      });
+      daemon.drainInstructions();
+      const draining: unknown = await Promise.resolve()
+        .then(() =>
+          daemon.instruction(
+            APPLY_OP,
+            { ...workspace, enabled: false },
+            { caller: local },
+          ),
+        )
+        .then(
+          () => null,
+          (rejection: unknown) => rejection,
+        );
+      expect(handler).not.toHaveBeenCalled();
+      expect(draining).toBeInstanceOf(CanopyOperationError);
+      // The apply error schema declares the runtime's not-admitted code, so
+      // the draining runtime's refusal carries it (repoRules.apply.md).
+      expect((draining as CanopyOperationError).payload).toMatchObject({
+        kind: 'unavailable',
+        code: 'core.runtime.notAdmitted',
+        retry: { kind: 'never' },
+      });
+      const referenceId = 'ERR-0123ABCD';
+      const instruction = jest.fn();
+      session.mockResolvedValue({
+        query,
+        instruction,
+        signal: new AbortController().signal,
+        manifest: { has: () => true },
+      } as unknown as DaemonWorkspaceRepoRulesClient);
+      register();
+      const sendApply = (): Promise<unknown> =>
+        daemonWorkspaceRepoRulesRoute()
+          .apply({ ...workspace, enabled: false }, 'golden-window')
+          .then(
+            () => null,
+            (rejection: unknown) => rejection,
+          );
+      const notApplied = {
+        kind: 'unavailable',
+        message: 'Editor setup is unavailable right now. Try again.',
+        retry: { kind: 'never' },
+      };
+      // Kind and code decide, never the words (repoRules.apply.md "Errors").
+      for (const refused of [
+        { ...(draining as CanopyOperationError).payload, referenceId },
+        {
+          kind: 'not_found',
+          code: 'core.runtime.notAdmitted',
+          message: DAEMON_LEASE_REQUIRED_MESSAGE,
+          referenceId,
+          retry: { kind: 'never' },
+        },
+        {
+          kind: 'unavailable',
+          code: 'core.runtime.notAdmitted',
+          message: 'Reworded by a later daemon.',
+          retry: { kind: 'never' },
+        },
+      ] as const) {
+        instruction.mockRejectedValueOnce(new CanopyClientError(refused));
+        const error = await sendApply();
+        expect(error).toBeInstanceOf(CanopyOperationError);
+        const { payload } = error as CanopyOperationError;
+        expect(payload).toEqual(notApplied);
+        expect(
+          CoreWorkspaceRepoRulesApplyErrorSchema.safeParse(payload).success,
+        ).toBe(true);
+      }
+      // The same words, even referenced, without the code may have saved.
+      for (const lost of [
+        {
+          kind: 'unavailable',
+          message: 'The runtime is unavailable.',
+          referenceId,
+          retry: { kind: 'never' },
+        },
+        {
+          kind: 'not_found',
+          message: DAEMON_LEASE_REQUIRED_MESSAGE,
+          referenceId,
+          retry: { kind: 'never' },
+        },
+        {
+          kind: 'unavailable',
+          message: 'The outcome is unknown.',
+          referenceId,
+          retry: { kind: 'never' },
+        },
+        {
+          kind: 'not_found',
+          message: 'The client lease expired.',
+          referenceId,
+          retry: { kind: 'never' },
+        },
+      ] as const) {
+        instruction.mockRejectedValueOnce(new CanopyClientError(lost));
+        await expect(sendApply()).resolves.toMatchObject({
+          payload: {
+            kind: 'unavailable',
+            code: 'core.workspace.repoRules.outcomeUnknown',
+            retry: { kind: 'never' },
+          },
+        });
+      }
+      expect(instruction).toHaveBeenCalledTimes(7);
+      await daemon.shutdown();
+    });
+  });
+
+  it('R6 main keeps no policy, path resolver or checkout reader of its own', () => {
+    const read = (file: string): string =>
+      readFileSync(join(__dirname, '../../repo-rules', file), 'utf8');
+    // CAN-9912: editor-setup:presence went to the daemon with its reader.
+    expect(existsSync(join(__dirname, '../../repo-rules/worker.ts'))).toBe(
+      false,
+    );
+    expect(read('host.ts')).not.toContain('resolveRepoRuleCheckouts');
+    for (const file of ['state.ts', 'host.ts']) {
+      const source = read(file);
+      expect(source).not.toContain('getWorkspaceRepoRulesStatePath');
+      expect(source).not.toContain('repo-rules-store');
+      expect(source).not.toContain('RepoRulesPolicy(');
+      expect(source).not.toContain('REPO_RULES_SESSION_READER');
+    }
+  });
+});
+
+describe('worktree settings and retention fail closed on daemon outage (CAN-9913 PR 7.11ah)', () => {
+  const sender = new FakeSender(11);
+  const windowCaller = localCaller(sender);
+  const updateRequest = {
+    workspaceId: 'golden-ws',
+    worktreeId: 'golden-wt',
+    patch: { pinned: true },
+  };
+  const moveRequest = {
+    workspaceId: 'golden-ws',
+    activeWorktreeId: 'golden-wt-a',
+    overWorktreeId: 'golden-wt-b',
+  };
+  const retentionRequest = {
+    workspaceId: 'golden-ws',
+    patch: { archiveRetentionDays: 14 },
+  };
+  const refused = (reason: string, message: string): Error =>
+    new Error(`${reason}:${message}`);
+
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    'refuses all three local-window writes with unavailable (latched) on %s without opening a session or reading revisions',
+    async (platform) => {
+      const session = jest.fn<Promise<DaemonWorktreeSettingsClient>, []>();
+      const onFallback = jest.fn();
+      const readWorktreeRevision = jest.fn(() =>
+        Promise.resolve({ status: 'eligible', revision: 3 } as never),
+      );
+      const afterSave = jest.fn(() => Promise.resolve());
+      const unregister = registerDaemonWorktreeSettingsRoute(
+        createDaemonWorktreeSettingsRoute({
+          platform,
+          reachable: () => false,
+          session,
+          unreachableReason: () => 'host_unavailable',
+          onFallback,
+          readWorktreeRevision,
+          afterSave,
+        }),
+      );
+      try {
+        for (const run of [
+          (): Promise<unknown> =>
+            routeWorktreeUpdate(updateRequest, windowCaller),
+          (): Promise<unknown> => routeWorktreeMove(moveRequest, windowCaller),
+          (): Promise<unknown> =>
+            routeWorkspaceRetentionUpdate(
+              retentionRequest,
+              windowCaller,
+              refused,
+            ),
+        ]) {
+          const error = await run().catch((caught: unknown) => caught);
+          expect(error).toBeInstanceOf(CanopyOperationError);
+          expect(error).toMatchObject({
+            payload: {
+              kind: 'unavailable',
+              code: WORKTREE_SETTINGS_DAEMON_UNAVAILABLE_CODE,
+              message: 'The background service is unavailable. Try again.',
+              details: { reason: 'latched', effects: 'none' },
+              retry: { kind: 'same_request' },
+            },
+          });
+        }
+        expect(session).not.toHaveBeenCalled();
+        expect(onFallback).not.toHaveBeenCalled();
+        expect(readWorktreeRevision).not.toHaveBeenCalled();
+        expect(afterSave).not.toHaveBeenCalled();
+      } finally {
+        unregister();
+      }
+    },
+  );
+
+  it.each([
+    ['darwin', 'host_unavailable'],
+    ['darwin', 'connection_lost'],
+    ['linux', 'host_unavailable'],
+    ['linux', 'connection_lost'],
+    ['win32', 'host_unavailable'],
+    ['win32', 'connection_lost'],
+  ] as const)(
+    'records fallback and refuses all three local-window writes on %s when session acquisition fails with %s',
+    async (platform, reason) => {
+      const session = jest.fn<Promise<DaemonWorktreeSettingsClient>, []>(() =>
+        Promise.reject(new Error(`daemon ${reason}`)),
+      );
+      const onFallback = jest.fn();
+      const readWorktreeRevision = jest.fn(() =>
+        Promise.resolve({ status: 'eligible', revision: 3 } as never),
+      );
+      const afterSave = jest.fn(() => Promise.resolve());
+      const unregister = registerDaemonWorktreeSettingsRoute(
+        createDaemonWorktreeSettingsRoute({
+          platform,
+          reachable: () => true,
+          session,
+          unreachableReason: () => reason,
+          onFallback,
+          readWorktreeRevision,
+          afterSave,
+        }),
+      );
+      try {
+        for (const run of [
+          (): Promise<unknown> =>
+            routeWorktreeUpdate(updateRequest, windowCaller),
+          (): Promise<unknown> => routeWorktreeMove(moveRequest, windowCaller),
+          (): Promise<unknown> =>
+            routeWorkspaceRetentionUpdate(
+              retentionRequest,
+              windowCaller,
+              refused,
+            ),
+        ]) {
+          const error = await run().catch((caught: unknown) => caught);
+          expect(error).toBeInstanceOf(CanopyOperationError);
+          expect(error).toMatchObject({
+            payload: {
+              kind: 'unavailable',
+              code: WORKTREE_SETTINGS_DAEMON_UNAVAILABLE_CODE,
+              message: 'The background service is unavailable. Try again.',
+              details: { reason, effects: 'none' },
+              retry: { kind: 'same_request' },
+            },
+          });
+        }
+        expect(session).toHaveBeenCalledTimes(3);
+        expect(onFallback.mock.calls).toEqual([[reason], [reason], [reason]]);
+        expect(readWorktreeRevision).not.toHaveBeenCalled();
+        expect(afterSave).not.toHaveBeenCalled();
+      } finally {
+        unregister();
+      }
+    },
+  );
+
+  it('keeps unselected hosts, Remote Control and non-window callers, keyed retries, reserved workspaces, and branchGroupingOverride in process even during an outage', async () => {
+    const session = jest.fn<Promise<DaemonWorktreeSettingsClient>, []>();
+    const onFallback = jest.fn();
+    const afterSave = jest.fn(() => Promise.resolve());
+
+    const unregisterUnselected = registerDaemonWorktreeSettingsRoute(
+      createDaemonWorktreeSettingsRoute({
+        platform: null,
+        reachable: () => false,
+        session,
+        unreachableReason: () => 'host_unavailable',
+        onFallback,
+        readWorktreeRevision: () => Promise.resolve(null),
+        afterSave,
+      }),
+    );
+    try {
+      await expect(
+        routeWorktreeUpdate(updateRequest, windowCaller),
+      ).resolves.toBe(false);
+      await expect(routeWorktreeMove(moveRequest, windowCaller)).resolves.toBe(
+        false,
+      );
+      await expect(
+        routeWorkspaceRetentionUpdate(retentionRequest, windowCaller, refused),
+      ).resolves.toBeNull();
+    } finally {
+      unregisterUnselected();
+    }
+
+    const unregisterSelected = registerDaemonWorktreeSettingsRoute(
+      createDaemonWorktreeSettingsRoute({
+        platform: 'darwin',
+        reachable: () => false,
+        session,
+        unreachableReason: () => 'host_unavailable',
+        onFallback,
+        readWorktreeRevision: () => Promise.resolve(null),
+        afterSave,
+      }),
+    );
+    try {
+      for (const caller of [
+        undefined,
+        bridgeCaller(sender, 'controller'),
+        { ...windowCaller, principalId: 'remote-device:controller' },
+        { ...windowCaller, clientInstanceId: 'electron-main:advisor' },
+      ]) {
+        await expect(routeWorktreeUpdate(updateRequest, caller)).resolves.toBe(
+          false,
+        );
+        await expect(routeWorktreeMove(moveRequest, caller)).resolves.toBe(
+          false,
+        );
+        await expect(
+          routeWorkspaceRetentionUpdate(retentionRequest, caller, refused),
+        ).resolves.toBeNull();
+      }
+      await expect(
+        routeWorktreeUpdate(
+          { ...updateRequest, idempotencyKey: 'caller-key' },
+          windowCaller,
+        ),
+      ).resolves.toBe(false);
+      await expect(
+        routeWorktreeMove(
+          { ...moveRequest, idempotencyKey: 'caller-key' },
+          windowCaller,
+        ),
+      ).resolves.toBe(false);
+      await expect(
+        routeWorkspaceRetentionUpdate(
+          { ...retentionRequest, idempotencyKey: 'caller-key' },
+          windowCaller,
+          refused,
+        ),
+      ).resolves.toBeNull();
+      await expect(
+        routeWorktreeUpdate(
+          { ...updateRequest, workspaceId: SHARED_CONTAINER_VIEWER_PROJECT_ID },
+          windowCaller,
+        ),
+      ).resolves.toBe(false);
+      await expect(
+        routeWorktreeUpdate(
+          { ...updateRequest, patch: { branchGroupingOverride: 'group' } },
+          windowCaller,
+        ),
+      ).resolves.toBe(false);
+      expect(session).not.toHaveBeenCalled();
+      expect(onFallback).not.toHaveBeenCalled();
+      expect(afterSave).not.toHaveBeenCalled();
+    } finally {
+      unregisterSelected();
+    }
+  });
+
+  it('keeps unadvertised ops, attached non-peer retention, null prepare, and non-unreachable session error rethrow unchanged', async () => {
+    const instruction = jest.fn(() => Promise.resolve({}));
+    const afterSave = jest.fn(() => Promise.resolve());
+    let offered = new Set<string>();
+    const unregisterOffered = registerDaemonWorktreeSettingsRoute(
+      createDaemonWorktreeSettingsRoute({
+        platform: 'win32',
+        reachable: () => true,
+        session: () =>
+          Promise.resolve({
+            instruction,
+            signal: new AbortController().signal,
+            manifest: {
+              has: (kind: string, name: string): boolean =>
+                kind === 'operations' && offered.has(name),
+            },
+          } as unknown as DaemonWorktreeSettingsClient),
+        unreachableReason: () => null,
+        readWorktreeRevision: () => Promise.resolve(null),
+        afterSave,
+      }),
+    );
+    try {
+      await expect(
+        routeWorktreeUpdate(updateRequest, windowCaller),
+      ).resolves.toBe(false);
+      await expect(routeWorktreeMove(moveRequest, windowCaller)).resolves.toBe(
+        false,
+      );
+      await expect(
+        routeWorkspaceRetentionUpdate(retentionRequest, windowCaller, refused),
+      ).resolves.toBeNull();
+
+      // Attached non-peer advertises retention without peer-only core.worktree.update.
+      offered = new Set(['core.workspace.retention.update']);
+      await expect(
+        routeWorkspaceRetentionUpdate(retentionRequest, windowCaller, refused),
+      ).resolves.toBeNull();
+
+      // Null revision returns null from prepare -> keeps in process.
+      offered = new Set(['core.worktree.update']);
+      await expect(
+        routeWorktreeUpdate(updateRequest, windowCaller),
+      ).resolves.toBe(false);
+      expect(instruction).not.toHaveBeenCalled();
+      expect(afterSave).not.toHaveBeenCalled();
+    } finally {
+      unregisterOffered();
+    }
+
+    const unexpected = new Error('unexpected session failure');
+    const onFallback = jest.fn();
+    const unregisterUnexpected = registerDaemonWorktreeSettingsRoute(
+      createDaemonWorktreeSettingsRoute({
+        platform: 'linux',
+        reachable: () => true,
+        session: () => Promise.reject(unexpected),
+        unreachableReason: () => null,
+        onFallback,
+        readWorktreeRevision: () => Promise.resolve(null),
+        afterSave,
+      }),
+    );
+    try {
+      await expect(
+        routeWorktreeUpdate(updateRequest, windowCaller),
+      ).rejects.toBe(unexpected);
+      await expect(routeWorktreeMove(moveRequest, windowCaller)).rejects.toBe(
+        unexpected,
+      );
+      await expect(
+        routeWorkspaceRetentionUpdate(retentionRequest, windowCaller, refused),
+      ).rejects.toBe(unexpected);
+      expect(onFallback).not.toHaveBeenCalled();
+      expect(afterSave).not.toHaveBeenCalled();
+    } finally {
+      unregisterUnexpected();
+    }
+  });
+
+  it.each(['latched', 'connection_lost'] as const)(
+    'presents %s daemon outages as external.background_service_unavailable through registered worktree settings and retention IPC handlers',
+    async (outage) => {
+      const electron = await import('electron');
+      const { registerWorktreeHandlers } = await import('../../ipc/worktrees');
+      const { registerWorkspaceHandlers } =
+        await import('../../ipc/workspaces');
+      const handlers = new Map<
+        string,
+        (event: unknown, request: unknown) => Promise<unknown>
+      >();
+      const handle = jest
+        .spyOn(electron.ipcMain, 'handle')
+        .mockImplementation(((
+          channel: string,
+          handler: (event: unknown, request: unknown) => Promise<unknown>,
+        ) => {
+          handlers.set(channel, handler);
+        }) as never);
+      const instruction = jest.fn(() =>
+        Promise.reject(new Error('unexpected in-process fallback')),
+      );
+      const afterSave = jest.fn(() => Promise.resolve());
+      const unregister = registerDaemonWorktreeSettingsRoute(
+        createDaemonWorktreeSettingsRoute({
+          platform: 'darwin',
+          reachable: () => outage !== 'latched',
+          session: () => Promise.reject(new Error(`daemon ${outage}`)),
+          unreachableReason: () =>
+            outage === 'latched' ? null : 'connection_lost',
+          readWorktreeRevision: () => Promise.resolve(null),
+          afterSave,
+        }),
+      );
+      try {
+        const actualRegister = jest.requireActual<{
+          registerIpcHandler: typeof registerIpcHandler;
+        }>('../../ipc/register');
+        const mockedRegister = jest.mocked(registerIpcHandler);
+        const previousImpl = mockedRegister.getMockImplementation();
+        mockedRegister.mockImplementation(actualRegister.registerIpcHandler);
+        try {
+          registerWorktreeHandlers(() => null, {
+            dispatcher: { instruction } as never,
+            resolveCaller: () => windowCaller,
+          });
+          registerWorkspaceHandlers(() => null, {
+            dispatcher: { instruction } as never,
+            resolveCaller: () => windowCaller,
+          });
+        } finally {
+          if (previousImpl) {
+            mockedRegister.mockImplementation(previousImpl);
+          } else {
+            mockedRegister.mockReset();
+          }
+          handle.mockRestore();
+        }
+        const ipcEvent = {
+          sender: { id: 11, isDestroyed: (): boolean => false },
+        };
+        const cases: readonly (readonly [string, unknown])[] = [
+          [
+            IPC_CHANNELS.worktreeSetPinned,
+            { projectId: 'golden-ws', worktreeId: 'golden-wt', pinned: true },
+          ],
+          [IPC_CHANNELS.worktreeReorder, moveRequest],
+          [
+            IPC_CHANNELS.workspaceSetArchiveRetention,
+            { workspaceId: 'golden-ws', archiveRetentionDays: 14 },
+          ],
+        ];
+        for (const [channel, request] of cases) {
+          const handler = handlers.get(channel);
+          if (!handler) throw new Error(`${channel} handler missing`);
+          const rejection = await handler(ipcEvent, request).then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+          expect(rejection).toBeInstanceOf(Error);
+          if (!(rejection instanceof Error)) continue;
+          const decoded = decodeIpcAppError(
+            formatIpcLegacyError(
+              channel,
+              `${rejection.name}: ${rejection.message}`,
+            ),
+          );
+          expect(decoded?.appError).toMatchObject({
+            code: 'external.background_service_unavailable',
+          });
+          expect(decoded?.operationFailure).toEqual({
+            status: 'unavailable',
+            code: WORKTREE_SETTINGS_DAEMON_UNAVAILABLE_CODE,
+            retry: { kind: 'same_request' },
+            effects: 'none',
+          });
+        }
+        expect(instruction).not.toHaveBeenCalled();
+        expect(afterSave).not.toHaveBeenCalled();
+      } finally {
+        unregister();
+      }
+    },
+  );
+
+  it('keeps Cowork outage payloads unchanged and propagates a throwing successful Cowork afterSave once', async () => {
+    const refreshError = new Error('cowork refresh failed');
+    const afterSave = jest.fn(() => Promise.reject(refreshError));
+    const instruction = jest.fn(() =>
+      Promise.resolve({
+        workspaceId: 'golden-ws',
+        revision: 2,
+        settings: {},
+      }),
+    );
+    const unregisterOutage = registerDaemonWorktreeSettingsRoute(
+      createDaemonWorktreeSettingsRoute({
+        platform: 'darwin',
+        reachable: () => false,
+        session: jest.fn<Promise<DaemonWorktreeSettingsClient>, []>(),
+        unreachableReason: () => 'host_unavailable',
+        readWorktreeRevision: () => Promise.resolve(null),
+      }),
+    );
+    try {
+      const outageError = await routeCoworkSettingsUpdate(
+        {
+          workspaceId: 'golden-ws',
+          prepareSettings: () => Promise.resolve({}),
+        },
+        windowCaller,
+        refused,
+      ).catch((caught: unknown) => caught);
+      expect(outageError).toBeInstanceOf(CanopyOperationError);
+      if (outageError instanceof CanopyOperationError) {
+        expect(outageError.payload.code).toBeUndefined();
+        expect(outageError.payload.retry).toEqual({
+          kind: 'same_idempotency_key',
+        });
+        expect(outageError.payload.details).toMatchObject({
+          reason: 'latched',
+        });
+      }
+    } finally {
+      unregisterOutage();
+    }
+
+    const unregisterRefresh = registerDaemonWorktreeSettingsRoute(
+      createDaemonWorktreeSettingsRoute({
+        platform: 'darwin',
+        reachable: () => true,
+        session: () =>
+          Promise.resolve({
+            instruction,
+            signal: new AbortController().signal,
+            manifest: {
+              has: (kind: string, name: string): boolean =>
+                kind === 'operations' &&
+                name === 'core.workspace.cowork.update',
+            },
+          } as unknown as DaemonWorktreeSettingsClient),
+        unreachableReason: () => null,
+        readWorktreeRevision: () => Promise.resolve(null),
+        afterSave,
+      }),
+    );
+    try {
+      await expect(
+        routeCoworkSettingsUpdate(
+          {
+            workspaceId: 'golden-ws',
+            prepareSettings: () => Promise.resolve({}),
+          },
+          windowCaller,
+          refused,
+        ),
+      ).rejects.toBe(refreshError);
+      expect(instruction).toHaveBeenCalledTimes(1);
+      expect(afterSave).toHaveBeenCalledTimes(1);
+    } finally {
+      unregisterRefresh();
+    }
+  });
+});
+
+describe('daemon speech models route and voice/dictation preferences single writer (CAN-9909)', () => {
+  const localCaller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-main:voice-golden',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop',
+    grants: [
+      'core.dictation.read',
+      'core.dictation.write',
+      'core.voice.read',
+      'core.voice.write',
+    ],
+  };
+  const remoteCaller: CanopyCallerDescriptor = {
+    ...localCaller,
+    principalId: 'remote-device:phone-golden',
+    clientInstanceId: 'remote-session:phone-golden',
+    interfaceKind: 'desktop',
+  };
+  const contextOf = (
+    caller: CanopyCallerDescriptor,
+  ): {
+    readonly requestId: string;
+    readonly caller: CanopyCallerDescriptor;
+    readonly metadata: Record<string, never>;
+    readonly signal: AbortSignal;
+  } => ({
+    requestId: 'voice-golden-req',
+    caller,
+    metadata: {},
+    signal: new AbortController().signal,
+  });
+
+  const sampleDictationStatus = {
+    state: 'notInstalled' as const,
+    model: {
+      id: 'moonshine-medium-streaming-en-v1',
+      displayName: 'Moonshine Medium Streaming (English)',
+      architecture: 'medium-streaming',
+      language: 'en',
+      sizeBytes: 1024,
+      license: 'MIT',
+    },
+    progress: null,
+    failure: null,
+    sourceConfigured: true,
+    extraFilesStored: false,
+    revision: 1,
+  };
+
+  const sampleVoiceStatus = {
+    state: 'notInstalled' as const,
+    model: {
+      id: 'kokoro-en-us-v1',
+      displayName: 'Kokoro English Voices',
+      language: 'en-US',
+      sizeBytes: 2048,
+      license: 'Apache-2.0',
+      voices: [{ id: 'af_heart', label: 'Heart' }],
+    },
+    progress: null,
+    failure: null,
+    sourceConfigured: true,
+    extraFilesStored: false,
+    revision: 1,
+  };
+
+  it('selects darwin, linux, and win32 and declares all 8 operations on ELECTRON_DAEMON_DEFINITIONS', () => {
+    expect(DAEMON_SPEECH_MODELS_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+    expect(ELECTRON_DAEMON_DEFINITIONS.queries).toHaveProperty([
+      'core.dictation.model.status.get',
+    ]);
+    expect(ELECTRON_DAEMON_DEFINITIONS.queries).toHaveProperty([
+      'core.voice.model.status.get',
+    ]);
+    for (const op of [
+      'core.dictation.model.install',
+      'core.dictation.model.install.cancel',
+      'core.dictation.model.remove',
+      'core.voice.model.install',
+      'core.voice.model.install.cancel',
+      'core.voice.model.remove',
+    ]) {
+      expect(ELECTRON_DAEMON_DEFINITIONS.instructions).toHaveProperty([op]);
+    }
+  });
+
+  it('routes all 8 dictation and voice model operations to core-daemon and preserves typed errors', async () => {
+    const queryOps: string[] = [];
+    const instructionOps: string[] = [];
+    const fakeClient: DaemonSpeechModelsClient = {
+      query: ((op: string) => {
+        queryOps.push(op);
+        return Promise.resolve(
+          op === 'core.dictation.model.status.get'
+            ? sampleDictationStatus
+            : sampleVoiceStatus,
+        );
+      }) as DaemonSpeechModelsClient['query'],
+      instruction: ((op: string) => {
+        instructionOps.push(op);
+        if (op === 'core.voice.model.install') {
+          return Promise.reject(
+            new CanopyClientError({
+              kind: 'failed_precondition',
+              code: 'core.voice.sourceUnavailable',
+              message: 'No voice model source configured.',
+              retry: { kind: 'never' },
+            }),
+          );
+        }
+        return Promise.resolve(
+          op.startsWith('core.dictation.')
+            ? sampleDictationStatus
+            : sampleVoiceStatus,
+        );
+      }) as DaemonSpeechModelsClient['instruction'],
+      signal: new AbortController().signal,
+      manifest: {
+        has: (kind, name): boolean =>
+          kind === 'operations' &&
+          (name.startsWith('core.dictation.model.') ||
+            name.startsWith('core.voice.model.')),
+      },
+    };
+
+    const unregister = registerDaemonSpeechModelsRoute(
+      createDaemonSpeechModelsRoute({
+        platform: 'win32',
+        reachable: () => true,
+        session: () => Promise.resolve(fakeClient),
+        unreachableReason: () => null,
+      }),
+    );
+    try {
+      const dictation = createCoreDictationAdapter();
+      const voice = createCoreVoiceAdapter();
+
+      await expect(
+        dictation.queries['core.dictation.model.status.get'](
+          {},
+          contextOf(localCaller),
+        ),
+      ).resolves.toEqual(sampleDictationStatus);
+      await expect(
+        dictation.instructions['core.dictation.model.install'](
+          { trigger: 'user' },
+          contextOf(localCaller),
+        ),
+      ).resolves.toEqual(sampleDictationStatus);
+      await expect(
+        dictation.instructions['core.dictation.model.install.cancel'](
+          {},
+          contextOf(localCaller),
+        ),
+      ).resolves.toEqual(sampleDictationStatus);
+      await expect(
+        dictation.instructions['core.dictation.model.remove'](
+          {},
+          contextOf(localCaller),
+        ),
+      ).resolves.toEqual(sampleDictationStatus);
+
+      await expect(
+        voice.queries['core.voice.model.status.get'](
+          {},
+          contextOf(localCaller),
+        ),
+      ).resolves.toEqual(sampleVoiceStatus);
+      await expect(
+        voice.instructions['core.voice.model.install'](
+          {},
+          contextOf(localCaller),
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'failed_precondition',
+          code: 'core.voice.sourceUnavailable',
+        },
+      });
+      await expect(
+        voice.instructions['core.voice.model.install.cancel'](
+          {},
+          contextOf(localCaller),
+        ),
+      ).resolves.toEqual(sampleVoiceStatus);
+      await expect(
+        voice.instructions['core.voice.model.remove'](
+          {},
+          contextOf(localCaller),
+        ),
+      ).resolves.toEqual(sampleVoiceStatus);
+
+      expect(queryOps).toHaveLength(2);
+      expect(instructionOps).toHaveLength(6);
+    } finally {
+      unregister();
+    }
+  });
+
+  it('keeps status revision strictly monotonic across a daemon session restart', async () => {
+    const makeClient = (
+      dictationRevision: number,
+      voiceRevision: number,
+    ): DaemonSpeechModelsClient => ({
+      query: ((op: string) =>
+        Promise.resolve(
+          op === 'core.dictation.model.status.get'
+            ? { ...sampleDictationStatus, revision: dictationRevision }
+            : { ...sampleVoiceStatus, revision: voiceRevision },
+        )) as DaemonSpeechModelsClient['query'],
+      instruction: ((op: string) =>
+        Promise.resolve(
+          op.startsWith('core.dictation.')
+            ? { ...sampleDictationStatus, revision: dictationRevision }
+            : { ...sampleVoiceStatus, revision: voiceRevision },
+        )) as DaemonSpeechModelsClient['instruction'],
+      signal: new AbortController().signal,
+      manifest: {
+        has: (kind, name): boolean =>
+          kind === 'operations' &&
+          (name.startsWith('core.dictation.model.') ||
+            name.startsWith('core.voice.model.')),
+      },
+    });
+
+    let activeClient = makeClient(42, 7);
+    const route = createDaemonSpeechModelsRoute({
+      platform: 'darwin',
+      reachable: () => true,
+      session: () => Promise.resolve(activeClient),
+      unreachableReason: () => null,
+    });
+
+    const beforeRestart = await route.dictationStatus();
+    expect(beforeRestart.revision).toBe(42);
+    const voiceBeforeRestart = await route.voiceStatus();
+    expect(voiceBeforeRestart.revision).toBe(7);
+
+    // Simulate a daemon restart where the new session's slot revisions start again at 0.
+    activeClient = makeClient(0, 0);
+    const afterRestart = await route.dictationStatus();
+    expect(afterRestart.revision).toBe(43);
+    const voiceAfterRestart = await route.voiceStatus();
+    expect(voiceAfterRestart.revision).toBe(8);
+
+    // Subsequent ticks on the restarted session keep increasing from the lifted offset.
+    activeClient = {
+      ...activeClient,
+      query: ((op: string) =>
+        Promise.resolve(
+          op === 'core.dictation.model.status.get'
+            ? { ...sampleDictationStatus, revision: 1 }
+            : { ...sampleVoiceStatus, revision: 2 },
+        )) as DaemonSpeechModelsClient['query'],
+    };
+    const nextTick = await route.dictationStatus();
+    expect(nextTick.revision).toBeGreaterThan(afterRestart.revision);
+  });
+
+  it('refuses remote-device write callers before reaching core-daemon and fails closed when unreachable', async () => {
+    const session = jest.fn<Promise<DaemonSpeechModelsClient>, []>();
+    const unregister = registerDaemonSpeechModelsRoute(
+      createDaemonSpeechModelsRoute({
+        platform: 'linux',
+        reachable: () => false,
+        session,
+        unreachableReason: () => 'host_unavailable',
+      }),
+    );
+    try {
+      const dictation = createCoreDictationAdapter();
+      const voice = createCoreVoiceAdapter();
+
+      const invocations: readonly (() => Promise<unknown>)[] = [
+        async (): Promise<unknown> =>
+          await dictation.instructions['core.dictation.model.install'](
+            { trigger: 'user' },
+            contextOf(remoteCaller),
+          ),
+        async (): Promise<unknown> =>
+          await dictation.instructions['core.dictation.model.install.cancel'](
+            {},
+            contextOf(remoteCaller),
+          ),
+        async (): Promise<unknown> =>
+          await dictation.instructions['core.dictation.model.remove'](
+            {},
+            contextOf(remoteCaller),
+          ),
+        async (): Promise<unknown> =>
+          await voice.instructions['core.voice.model.install'](
+            {},
+            contextOf(remoteCaller),
+          ),
+        async (): Promise<unknown> =>
+          await voice.instructions['core.voice.model.install.cancel'](
+            {},
+            contextOf(remoteCaller),
+          ),
+        async (): Promise<unknown> =>
+          await voice.instructions['core.voice.model.remove'](
+            {},
+            contextOf(remoteCaller),
+          ),
+      ];
+      for (const invoke of invocations) {
+        await expect(invoke()).rejects.toMatchObject({
+          payload: { kind: 'permission_denied' },
+        });
+      }
+      expect(session).not.toHaveBeenCalled();
+
+      // Local callers fail closed when daemon is unreachable (no in-process write fallback).
+      await expect(
+        dictation.queries['core.dictation.model.status.get'](
+          {},
+          contextOf(localCaller),
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      await expect(
+        dictation.instructions['core.dictation.model.install'](
+          { trigger: 'user' },
+          contextOf(localCaller),
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      await expect(
+        voice.queries['core.voice.model.status.get'](
+          {},
+          contextOf(localCaller),
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      await expect(
+        voice.instructions['core.voice.model.remove'](
+          {},
+          contextOf(localCaller),
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      expect(session).not.toHaveBeenCalled();
+    } finally {
+      unregister();
+    }
+  });
+
+  it('proves Electron main refuses in-process writes for every voice/dictation preference key and gates dev model overrides', async () => {
+    expect(isDaemonPreferencesWriter()).toBe(true);
+    const expectedKeys = [
+      'voiceDictationEnabled',
+      'voiceReadAloudVoice',
+      'voiceSpeakingSpeed',
+      'voiceSpeechModel',
+      'voiceCloudVoice',
+      'voiceAgentModel',
+      'voiceHandoffAsksFirst',
+      'voiceMicrophoneDeviceId',
+    ] as const;
+    expect([...VOICE_DICTATION_PREFERENCE_KEYS]).toEqual(expectedKeys);
+
+    for (const key of expectedKeys) {
+      expect(() =>
+        assertVoiceDictationPreferencesDaemonOwned({ [key]: true }, false),
+      ).toThrow(/core-daemon|daemon/i);
+      expect(() =>
+        assertVoiceDictationPreferencesDaemonOwned({ [key]: true }, true),
+      ).not.toThrow();
+    }
+    expect(() =>
+      assertVoiceDictationPreferencesDaemonOwned(
+        { cursorEnabled: true },
+        false,
+      ),
+    ).not.toThrow();
+
+    // Exercise the production updatePreferencesFileWithPrevious entry point directly
+    // and assert the exact guard refusal (cannot match a generic daemon outage) with no write committed.
+    const commitObserver = jest.fn();
+    setVoiceDictationDaemonOwnershipOverrideForTests(false);
+    try {
+      await expect(
+        updatePreferencesFileWithPrevious(
+          () => ({ voiceDictationEnabled: true }),
+          commitObserver,
+        ),
+      ).rejects.toThrow(
+        'Preference "voiceDictationEnabled" is owned by core-daemon and cannot be written in process by Electron main.',
+      );
+      expect(commitObserver).not.toHaveBeenCalled();
+    } finally {
+      setVoiceDictationDaemonOwnershipOverrideForTests(null);
+    }
+
+    // Dev override applies to packaged development/internal SEA daemons, never stable/rc, and rejects UNC file URLs.
+    expect(
+      resolveSpeechModelBaseUrl({
+        env: { CANOPY_DEV_SPEECH_MODEL_BASE_URL: 'file:///tmp/models' },
+        envPrefixes: ['CANOPY'],
+        isPackaged: true,
+        flavor: 'development',
+      }),
+    ).toBe('file:///tmp/models');
+    expect(
+      resolveSpeechModelBaseUrl({
+        env: { CANOPY_DEV_SPEECH_MODEL_BASE_URL: 'file:///tmp/models' },
+        envPrefixes: ['CANOPY'],
+        isPackaged: true,
+        flavor: 'stable',
+      }),
+    ).toBe(RELEASE_SPEECH_MODEL_BASE_URL);
+    expect(
+      resolveSpeechModelBaseUrl({
+        env: { CANOPY_DEV_SPEECH_MODEL_BASE_URL: 'file://evil.example/share' },
+        envPrefixes: ['CANOPY'],
+        isPackaged: false,
+        flavor: 'development',
+      }),
+    ).toBe(RELEASE_SPEECH_MODEL_BASE_URL);
+  });
+});

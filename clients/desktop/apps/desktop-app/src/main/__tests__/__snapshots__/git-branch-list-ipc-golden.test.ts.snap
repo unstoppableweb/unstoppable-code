@@ -451,35 +451,6 @@ exports[`worktree:list-branches lists a repository without origin and no default
 }
 `;
 
-exports[`worktree:list-branches lists a shared-container viewer run directory 1`] = `
-{
-  "freshnessFileChanged": false,
-  "outcome": {
-    "result": {
-      "branches": [
-        {
-          "hasLocalRef": true,
-          "hasRemoteRef": false,
-          "isCurrent": true,
-          "isRemote": false,
-          "isUsedByWorktree": false,
-          "name": "main",
-        },
-        {
-          "hasLocalRef": true,
-          "hasRemoteRef": false,
-          "isCurrent": false,
-          "isRemote": false,
-          "isUsedByWorktree": false,
-          "name": "shared-topic",
-        },
-      ],
-      "defaultBranch": null,
-    },
-  },
-}
-`;
-
 exports[`worktree:list-branches records a remote default without stored knowledge and repairs origin/HEAD 1`] = `
 {
   "freshnessFileChanged": true,

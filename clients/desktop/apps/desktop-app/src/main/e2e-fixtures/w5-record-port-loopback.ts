@@ -1,7 +1,7 @@
 import { duplexPair, type Duplex } from 'node:stream';
 import { createCanopyClient } from '@canopy/core-client';
+import { createRuntimeProfileGraph } from '@canopy/core-runtime/kernel/runtime-profile-graph';
 import {
-  createRuntimeProfileGraph,
   type PlatformByteStream,
   type RuntimeProfileGraph,
 } from '@canopy/core-runtime';

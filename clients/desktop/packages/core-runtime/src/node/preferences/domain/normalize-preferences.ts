@@ -1,4 +1,5 @@
 import { CopilotHostSelectionSchema } from '@canopy/protocol/copilot-selection';
+import { parseBotMode } from '@canopy/protocol/bots/bot-mode';
 import {
   migrateLegacyPlanModeHintRecord,
   normalizeGitHubStarPromptRecord,
@@ -42,6 +43,10 @@ import {
 import { normalizeManagedDelegationModelPolicy } from '@canopy/protocol/delegation/model-policy';
 import { reconcileSidebarNavLayout } from '@canopy/protocol/sidebar';
 import type { ChatModel } from '@canopy/protocol/chat-models';
+import {
+  isCloudSpeechModelId,
+  isCloudSpeechVoiceId,
+} from '@canopy/protocol/canopy-core';
 import {
   APPROVAL_DEFAULT_SURFACES,
   normalizeApprovalRules,
@@ -369,6 +374,8 @@ function normalizeDomainPreferenceFields(
   const orgSharingNoticesSeen = normalizeOrgSharingNoticesSeen(
     data?.orgSharingNoticesSeen,
   );
+  // CAN-10151: only a Bot mode; anything else reads as not set.
+  const defaultBotMode = parseBotMode(data?.defaultBotMode);
 
   return {
     cursorEnabled: data?.cursorEnabled === true,
@@ -468,6 +475,7 @@ function normalizeDomainPreferenceFields(
       providerDefaults.defaultChatModelByProvider,
       modelSelectionValidation,
     ),
+    ...(defaultBotMode === undefined ? {} : { defaultBotMode }),
     defaultWorktreeProvider: providerDefaults.defaultWorktreeProvider,
     defaultWorktreeModelByProvider:
       providerDefaults.defaultWorktreeModelByProvider,
@@ -1086,6 +1094,17 @@ function normalizeDomainPreferenceFields(
     data.voiceSpeakingSpeed >= VOICE_SPEAKING_SPEED_MIN &&
     data.voiceSpeakingSpeed <= VOICE_SPEAKING_SPEED_MAX
       ? { voiceSpeakingSpeed: data.voiceSpeakingSpeed }
+      : {}),
+    // A model or voice this build's catalog doesn't list (a downgrade, or a
+    // voice later removed) is dropped, which speaks with the default.
+    ...(data?.voiceSpeechModel === 'local' ||
+    (typeof data?.voiceSpeechModel === 'string' &&
+      isCloudSpeechModelId(data.voiceSpeechModel))
+      ? { voiceSpeechModel: data.voiceSpeechModel }
+      : {}),
+    ...(typeof data?.voiceCloudVoice === 'string' &&
+    isCloudSpeechVoiceId(data.voiceCloudVoice)
+      ? { voiceCloudVoice: data.voiceCloudVoice }
       : {}),
     ...(() => {
       const model = normalizePersistableModelSelection(data?.voiceAgentModel);

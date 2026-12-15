@@ -266,58 +266,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     runsCommentsSetStatus: 'tunnel',
     runsCommentsMarkSeen: 'tunnel',
     runsCommentsUpdated: 'tunnel',
-    sharedContainersEligibility: 'tunnel',
-    sharedContainersPrepareGithub: 'tunnel',
-    sharedContainersPreview: 'tunnel',
-    sharedContainersSaveFileScope: 'tunnel',
-    sharedContainersInvite: 'tunnel',
-    sharedContainersGetLink: 'tunnel',
-    sharedContainersSetLink: 'tunnel',
-    sharedContainersResetLink: 'tunnel',
-    sharedContainersResolveLink: 'tunnel',
-    sharedContainersClaimLink: 'tunnel',
-    sharedContainersSearchMembers: 'tunnel',
-    sharedContainersListRecipients: 'tunnel',
-    sharedContainersRevokeRecipient: 'tunnel',
-    sharedContainersListByMe: 'tunnel',
-    sharedContainersListOwnedTargets: 'tunnel',
-    sharedContainersListWithMe: 'tunnel',
-    sharedContainersOpen: 'tunnel',
-    sharedContainersReplicaState: 'tunnel',
-    sharedContainersListAccepted: 'tunnel',
-    sharedContainersAccept: 'tunnel',
-    sharedContainersRunStatus: 'tunnel',
-    sharedContainersAllowRun: 'tunnel',
-    sharedContainersRevokeRun: 'tunnel',
-    sharedContainersSaveRunEnvironment: 'tunnel',
-    sharedContainersRefreshRunCopy: 'tunnel',
-    sharedContainersFork: 'tunnel',
-    sharedContainersReadForkProvenance: 'tunnel',
-    sharedContainersDismiss: 'tunnel',
-    sharedContainersListDismissed: 'tunnel',
-    sharedContainersListOwnerDepartures: 'tunnel',
-    sharedContainersDismissOwnerDeparture: 'tunnel',
-    sharedContainersRestore: 'tunnel',
-    sharedContainersRetry: 'tunnel',
-    sharedContainersClose: 'tunnel',
-    sharedContainersReadRevisionMetadata: 'tunnel',
-    sharedContainersListChats: 'tunnel',
-    sharedContainersReadChat: 'tunnel',
-    sharedContainersListPlans: 'tunnel',
-    sharedContainersReadPlan: 'tunnel',
-    sharedContainersListNotes: 'tunnel',
-    sharedContainersReadNote: 'tunnel',
-    sharedContainersListPrompts: 'tunnel',
-    sharedContainersReadPrompt: 'tunnel',
-    sharedContainersListAttachments: 'tunnel',
-    sharedContainersReadAttachment: 'tunnel',
-    sharedContainersListRepositories: 'tunnel',
-    sharedContainersListRepositoryTree: 'tunnel',
-    sharedContainersReadOverlayDiff: 'tunnel',
-    sharedContainersReplicaChanged: 'tunnel',
-    sharedContainersSyncPhase: 'tunnel',
-    sharedContainersPublicationChanged: 'tunnel',
-    sharedContainersInboxChanged: 'tunnel',
     worktreeSummaryLoad: 'tunnel',
     worktreeSummaryLoadBatch: 'tunnel',
     worktreeSummaryRefresh: 'tunnel',
@@ -783,6 +731,10 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     settingsStartCanopyCloudOAuthLogin: 'blocked',
     // OAuth browser/callback happens on B's machine
     settingsCancelCanopyCloudOAuthLogin: 'blocked',
+    // B's sign-in methods; only B's own account screen asks
+    settingsCanopyCloudSignInMethods: 'blocked',
+    // signs B in to another account, or carries B's password or second factor
+    settingsCanopyCloudSignInStep: 'blocked',
     // would sever B's cloud identity, breaking the remote session
     settingsDisconnectCanopyCloudAccount: 'blocked',
     // would sever B's cloud identity, breaking the remote session
@@ -897,6 +849,10 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     githubStartPrCommentTriage: 'tunnel',
     githubStartCiCheckFix: 'tunnel',
     githubUpdatePrBaseBranch: 'tunnel',
+    githubClosePr: 'tunnel',
+    githubReopenPr: 'tunnel',
+    githubReplacePrLabels: 'tunnel',
+    githubRequestPrReviewers: 'tunnel',
     githubListUserRepos: 'tunnel',
     githubResolvePullRequest: 'tunnel',
     githubListPullRequests: 'tunnel',
@@ -975,12 +931,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     memoryDiagnosticsGetStatus: 'blocked',
     memoryDiagnosticsCreateReport: 'blocked',
     memoryDiagnosticsRevealReport: 'blocked',
-    // slow-action UI tracker of the renderer
-    slowActionSnapshot: 'local',
-    // slow-action UI tracker of the renderer
-    slowActionEvent: 'local',
-    // slow-action UI tracker of the renderer
-    slowActionClear: 'local',
     wakeLockGetState: 'tunnel',
     wakeLockStateChanged: 'tunnel',
     ollamaGetState: 'tunnel',
@@ -1049,6 +999,8 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     voiceReadAloud: 'local',
     // read aloud plays on this machine's speakers
     voiceReadAloudEvent: 'local',
+    // whether this machine's speech can use the paid cloud voice (its Voice
+    // tab; remote calls hear it through the call's audio)
     // A paired phone's voice call (mobile controllers only): signaling in,
     // that call's events out. controllerInvokeDecision refuses other kinds
     // and main refuses this computer's own windows.
@@ -1110,6 +1062,8 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     workspaceAttachmentsList: 'tunnel',
     workspaceAttachmentsImport: 'tunnel',
     workspaceAttachmentsDelete: 'tunnel',
+    workspaceAttachmentsDiscardDraft: 'blocked',
+    workspaceAttachmentsRollbackPromoted: 'blocked',
     terminalOutput: 'tunnel',
     terminalSpawned: 'tunnel',
     terminalExit: 'tunnel',
@@ -1269,10 +1223,12 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     organizationCapabilitiesLayerChanged: 'tunnel',
     recommendedConnectorsList: 'local',
     recommendedConnectorsDismiss: 'local',
-    // The signed-in account's own organization's suggested Bots (CAN-9817):
-    // hosted state each host reads for itself, never this computer's.
-    organizationSuggestedBotsList: 'local',
-    organizationSuggestedBotsChanged: 'local',
+    // The organization's suggested Bots that aren't added on this computer
+    // (CAN-9817), for web Remote Control's Bots list (CAN-9877). A browser
+    // gets ids and names and an empty cue; every other controller is refused
+    // both (`controller-profile.ts`).
+    organizationSuggestedBotsList: 'tunnel',
+    organizationSuggestedBotsChanged: 'tunnel',
     // Use here writes this computer's project defaults for the signed-in
     // account's Needs you (CAN-8460); a paired browser's Use here is 04c.
     recommendedConnectorsUseHere: 'local',
@@ -1280,6 +1236,8 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     // only this computer's own windows reach it; main refuses bridges too.
     botProposalGet: 'blocked',
     botProposalAnswer: 'blocked',
+    // CAN-10156: an Override is the person's own click on this computer.
+    botDecisionOverride: 'blocked',
     // CAN-7400: the visible Bots, read as the controller's own principal
     // with only the Bots read grant.
     botsList: 'tunnel',
@@ -1311,11 +1269,18 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     botsDelete: 'blocked',
     botsSettingsLoad: 'blocked',
     botsSettingsSave: 'blocked',
+    // CAN-9946: an avatar is generated on this computer's helper model for
+    // its own Bot settings and New Bot; the web edits no Bot identity.
+    botsGenerateAvatar: 'blocked',
+    botsGenerateAvatarCancel: 'blocked',
     // CAN-9525: sharing a Bot publishes it as this computer's person, so only
     // this computer's own windows reach it; main refuses bridges too.
     botsShareGetState: 'blocked',
     botsSharePublish: 'blocked',
     botsShareStop: 'blocked',
+    // CAN-10030: fixing sends Bot instruction lines to this computer's
+    // helper model; only this computer's own windows reach it.
+    botsShareFixLines: 'blocked',
     // CAN-9527: adding a shared Bot writes a Bot and installs plugins.
     botsShareInspectImport: 'blocked',
     botsShareImport: 'blocked',
@@ -1367,6 +1332,11 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     cloudChatsReconnect: 'blocked',
     // Shared artifacts publish this computer's files and visuals under its
     // own account (CAN-8018); a window showing another computer never does.
+    // Live share (CAN-10120) is its own session over the relay, admitted by
+    // grant; a window showing another computer never shares or views here.
+    liveShareOwner: 'blocked',
+    liveShareViewer: 'blocked',
+    liveShareEvent: 'blocked',
     sharedArtifactsGet: 'blocked',
     sharedArtifactsList: 'blocked',
     sharedArtifactsCreate: 'blocked',
@@ -1719,6 +1689,10 @@ export const MCP_SERVER_REMOTE_DISPOSITIONS: RemoteDispositions<
   SET_ACCOUNT_TOOLS: 'tunnel',
   LIST_ACCOUNT_UPSTREAM_TOOLS: 'tunnel',
   AWAIT_ACCOUNT: 'tunnel',
+  // "All projects" saves its claim over the relay, which a controlling window
+  // can't use: its Projects editor offers no "All projects" (CAN-8553).
+  READ_SCOPE_PROJECTS: 'blocked',
+  EXCLUDE_SCOPE_CLAIM_PROJECTS: 'blocked',
   LOAD_INDEX: 'tunnel',
   LOAD_SERVER: 'tunnel',
   SAVE_SERVER: 'tunnel',

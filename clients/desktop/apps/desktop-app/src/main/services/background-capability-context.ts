@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED } from '@canopy/core-runtime/node/cloud-account/activation';
 import { BRAND } from '@canopy/brand/current';
 import { parseAgentRouteModelId } from '@canopy/protocol/agents';
 import { PIPELINE_PACKAGE_VERSION_HEADER } from '@canopy/protocol/pipelines';
@@ -17,7 +18,7 @@ import {
 import type { AgentModelDefinition } from '@canopy/execution-engine/types/agent-models';
 import {
   normalizeMcpServerFile,
-  type AccountMcpConnection,
+  type AccountMcpConnectionSummary,
   type McpServerRef,
 } from '@canopy/execution-engine/types/mcp-servers';
 import {
@@ -154,26 +155,25 @@ export function createBackgroundCapabilityResolver(
   }
 
   let accountConnectionsPromise:
-    | Promise<AccountMcpConnection[] | ResourceContextDecision>
+    | Promise<AccountMcpConnectionSummary[] | ResourceContextDecision>
     | undefined;
   function accountConnections(): Promise<
-    AccountMcpConnection[] | ResourceContextDecision
+    AccountMcpConnectionSummary[] | ResourceContextDecision
   > {
     return (accountConnectionsPromise ??= (async (): Promise<
-      AccountMcpConnection[] | ResourceContextDecision
+      AccountMcpConnectionSummary[] | ResourceContextDecision
     > => {
       // Defer cloud MCP inventory until a selection names an account server.
       const { accountMcpConnectionsAvailable } =
         await import('../mcp/account-catalog');
       if (!accountMcpConnectionsAvailable()) return missing;
-      const { listAccountMcpConnections } =
-        await import('../canopy-cloud/mcp-connections');
+      const { listAccountMcpConnectionsOnMain, isAccountMcpListUnavailable } =
+        await import('../mcp/account-mcp-main-route');
       try {
-        return await listAccountMcpConnections();
+        return await listAccountMcpConnectionsOnMain();
       } catch (error) {
-        const { isTransientCanopyCloudFailure } =
-          await import('../canopy-cloud/client');
-        if (isTransientCanopyCloudFailure(error)) return unavailable;
+        // An outage is transient, never "deleted" (CAN-9911 S12-G).
+        if (isAccountMcpListUnavailable(error)) return unavailable;
         throw error;
       }
     })());
@@ -340,27 +340,42 @@ export function createBackgroundCapabilityResolver(
       await import('../canopy-cloud/package-version-negotiation');
     let detail: { owner?: unknown };
     try {
-      detail = await withPackageVersionNegotiation((version) =>
-        requestCanopyCloudJson<{ owner?: unknown }>(
-          `/api/v1/${BRAND.web.apiNamespace}/pipelines/${encodeURIComponent(remoteId)}`,
-          { headers: { [PIPELINE_PACKAGE_VERSION_HEADER]: String(version) } },
-        ),
-      );
+      // With Cloud custody selected the daemon is the only sender (CAN-9910).
+      detail = CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED
+        ? await (
+            await import('../pipelines/daemon-shared-route')
+          ).sharedPipelineDaemon.get(remoteId)
+        : await withPackageVersionNegotiation((version) =>
+            requestCanopyCloudJson<{ owner?: unknown }>(
+              `/api/v1/${BRAND.web.apiNamespace}/pipelines/${encodeURIComponent(remoteId)}`,
+              {
+                headers: {
+                  [PIPELINE_PACKAGE_VERSION_HEADER]: String(version),
+                },
+              },
+            ),
+          );
     } catch (error) {
       if (isTransientCanopyCloudFailure(error)) return unavailable;
       if (
         error instanceof CanopyCloudClientError &&
-        error.isValidatedServerError &&
-        (error.status === 403 || error.status === 404)
+        ((error.isValidatedServerError &&
+          (error.status === 403 || error.status === 404)) ||
+          // The daemon route's sign-out or account change.
+          error.message === 'Workflow unavailable (access-removed)')
       )
         return { allow: false, reason: 'access-removed' };
       throw error;
     }
     const after = await readCanopyCloudAccountWithStatus();
     if (after.status !== 'ok') return unavailable;
+    // The daemon route fences the credential itself, so a same-account
+    // renewal it retried through is a lag; only an account change removes
+    // access (which would turn off the schedule).
     if (
       after.entry?.account?.id !== accountId ||
-      after.entry?.apiKey !== before.entry?.apiKey
+      (!CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED &&
+        after.entry?.apiKey !== before.entry?.apiKey)
     )
       return { allow: false, reason: 'access-removed' };
     return authorize({ owner: detail.owner });

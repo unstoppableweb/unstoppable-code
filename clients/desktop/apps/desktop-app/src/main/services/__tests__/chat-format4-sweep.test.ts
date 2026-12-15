@@ -13,8 +13,9 @@ import {
   stat,
   writeFile,
 } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative, sep } from 'node:path';
+import { basename, dirname, join, relative, sep } from 'node:path';
 import {
   CODE_REVIEW_CHAT_PROJECT_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
@@ -802,17 +803,44 @@ describe('what the sweep touches (CAN-7178 PR 1b; S4 and S5 are check:chat-forma
     await seedV3(WORKTREE);
     await seedV2(COWORK);
     const before = await filesUnder(dataDir);
-    const result = await sweep(recordingTarget()).runPass();
+    const target = recordingTarget();
+    const result = await sweep(target).runPass();
     expect(result.status).toBe('complete');
     const added = (await filesUnder(dataDir)).filter(
       (path) => !before.includes(path),
     );
-    const scopeRoots = [WORKTREE, COWORK].map((scope) =>
+    const scopes = [WORKTREE, COWORK];
+    const promoted = scopes.filter((scope) =>
+      target.calls.includes(`${scope.projectId}/${scope.worktreeId}`),
+    );
+    expect(promoted).toEqual(scopes);
+    const scopeRoots = promoted.map((scope) =>
       relative(dataDir, resolveStore(scope).directory),
     );
+    // CAN-6995: writing a scope takes its cross-process writer lock, one file
+    // per scope beside chat-storage-v2/, never inside the scope directory:
+    // scope digests, copies and bundles open every file in a scope, and
+    // opening the lock file drops the POSIX lock that file holds. So each
+    // promoted scope has exactly its own lock file, and nothing else is new.
+    const lockOf = (scope: ChatScopeKey): string => {
+      const directory = relative(dataDir, resolveStore(scope).directory);
+      return join(
+        dirname(dirname(directory)),
+        'chat-storage-writer-locks',
+        `${basename(directory)}.lock`,
+      );
+    };
+    const locks = promoted.map(lockOf);
+    for (const lock of locks)
+      expect(existsSync(join(dataDir, lock))).toBe(true);
+    const lockFiles = (await filesUnder(dataDir)).filter((path) =>
+      path.split(sep).includes('chat-storage-writer-locks'),
+    );
+    expect(lockFiles.sort()).toEqual([...locks].sort());
     const outside = added.filter(
       (path) =>
         !scopeRoots.some((root) => path.startsWith(`${root}${sep}`)) &&
+        !locks.includes(path) &&
         path !== relative(dataDir, chatFormat4SweepDonePath(dataDir)) &&
         path !== 'chat-format4-sweep-state.json',
     );
@@ -1339,10 +1367,8 @@ describe('format 4 promotion telemetry (CAN-6217)', () => {
   beforeAll(async () => {
     try {
       await jest.isolateModulesAsync(async () => {
-        jest.doMock('@canopy/desktop-instrumentation/electron/main', () => ({
-          ...jest.requireActual<object>(
-            '@canopy/desktop-instrumentation/electron/main',
-          ),
+        jest.doMock('@canopy/desktop-instrumentation/node', () => ({
+          ...jest.requireActual<object>('@canopy/desktop-instrumentation/node'),
           startDesktopOperation: (...args: unknown[]): unknown =>
             startDesktopOperation(...args),
           succeedDesktopOperation: (...args: unknown[]): unknown =>
@@ -1363,7 +1389,7 @@ describe('format 4 promotion telemetry (CAN-6217)', () => {
       });
     } finally {
       // The isolated registry is dropped on return; only the mock flag outlives it.
-      jest.dontMock('@canopy/desktop-instrumentation/electron/main');
+      jest.dontMock('@canopy/desktop-instrumentation/node');
     }
   });
 

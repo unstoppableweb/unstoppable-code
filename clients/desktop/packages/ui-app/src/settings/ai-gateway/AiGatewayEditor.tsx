@@ -159,13 +159,22 @@ interface ConfiguredAiGatewayProps {
   readonly onConfigChange: (config: AiGatewayEditorConfig) => void;
   /** The setup card shown once the gateway is removed. */
   readonly setupRef: RefObject<HTMLElement | null>;
+  /**
+   * `list` is one gateway's body in an owner's gateway list (CAN-10012):
+   * its name, URL, key and models, without the owner-level switches the
+   * list shows above it. Removal asks the list, which confirms it.
+   */
+  readonly variant?: 'single' | 'list';
+  readonly onRequestRemove?: () => void;
 }
 
-function ConfiguredAiGateway({
+export function ConfiguredAiGateway({
   adapter,
   config,
   onConfigChange,
   setupRef,
+  variant = 'single',
+  onRequestRemove,
 }: ConfiguredAiGatewayProps): JSX.Element {
   const errorCopy = useSettingsErrorCopy(AI_GATEWAY_ERROR_SCOPE);
   const { maskClassName } = useSettingsPrivacy();
@@ -236,6 +245,174 @@ function ConfiguredAiGateway({
   const preset = resolveAiGatewayPreset(config.baseUrl, config.gatewayKind);
   const lastModel = config.enabled && config.models.length === 1;
 
+  const identityRows = (
+    <div className={SETTINGS_CARD_GROUP_CLASS}>
+      <div className={SETTINGS_CARD_ROW_CLASS}>
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <div className={joinClassNames('max-w-80', maskClassName)}>
+            <InlineTextInput
+              aria-label="Name"
+              value={config.displayName ?? ''}
+              maxLength={MODEL_GATEWAY_MAX_DISPLAY_NAME_LENGTH}
+              placeholder={adapter.fallbackName ?? host}
+              disabled={saving}
+              data-testid="ai-gateway-name-input"
+              onCommit={(value) => void submitName(value)}
+            />
+          </div>
+          {/* A preset's mark and name already say which gateway it
+              is; a custom URL, or a preset away from its default URL,
+              needs the URL to tell. */}
+          {preset && !isCustomPresetUrl(preset, config.baseUrl) ? null : (
+            <p
+              className={joinClassNames(
+                'truncate font-mono text-xs fg-secondary',
+                maskClassName,
+              )}
+              data-testid="ai-gateway-url"
+            >
+              {config.baseUrl}
+            </p>
+          )}
+        </div>
+      </div>
+      {KeyRow ? (
+        <div
+          className={SETTINGS_CARD_ROW_CLASS}
+          data-testid="ai-gateway-key-row"
+        >
+          <span className="text-s font-medium fg-primary">
+            {personal ? 'API key' : 'Your API key'}
+          </span>
+          <KeyRow
+            organizationId={adapter.organizationId}
+            baseUrl={config.baseUrl}
+            gatewayKind={config.gatewayKind}
+            {...(config.gatewayId ? { gatewayId: config.gatewayId } : {})}
+            revision={keyRevision}
+            label={personal ? 'API key' : 'Your API key'}
+          />
+        </div>
+      ) : cloudKeys !== false ? null : (
+        // Where cloud chats take a key, this pointer would send members
+        // to the desktop app for a key they can save here.
+        <div className={SETTINGS_CARD_ROW_CLASS}>
+          <p
+            className="text-s fg-secondary"
+            data-testid="ai-gateway-desktop-key"
+          >
+            Add your key in the desktop app.
+          </p>
+        </div>
+      )}
+      {personal || variant === 'list' ? null : (
+        <div className={SETTINGS_CARD_ROW_CLASS}>
+          <span className="text-s font-medium fg-primary">
+            Offer to members
+          </span>
+          <ToggleSwitch
+            label="Offer to members"
+            checked={config.enabled}
+            disabled={saving}
+            dataTestId="ai-gateway-offer-toggle"
+            onChange={(next) => void apply({ enabled: next })}
+          />
+        </div>
+      )}
+    </div>
+  );
+  const modelDialogs = (
+    <>
+      {refreshOpen ? (
+        <AiGatewayRefreshDialog
+          adapter={adapter}
+          config={config}
+          onClose={() => setRefreshOpen(false)}
+          onAdd={async (models) => {
+            const ok = await apply({
+              models: [...latestRef.current.models, ...models],
+            });
+            if (ok) setRefreshOpen(false);
+            return ok;
+          }}
+          onKeySaved={() => setKeyRevision((revision) => revision + 1)}
+        />
+      ) : null}
+      {editing ? (
+        <EditGatewayModelDialog
+          model={editing}
+          busy={saving}
+          error={error}
+          onClose={() => setEditing(null)}
+          onSave={async (edited) => {
+            const ok = await apply({
+              models: latestRef.current.models.map((model) =>
+                model.id === edited.id ? edited : model,
+              ),
+            });
+            if (ok) setEditing(null);
+          }}
+        />
+      ) : null}
+    </>
+  );
+  const modelList = (
+    <GatewayModelList
+      models={config.models}
+      busy={saving}
+      canRemove={!lastModel}
+      onEdit={setEditing}
+      onRemove={(id) =>
+        void apply({
+          models: latestRef.current.models.filter((model) => model.id !== id),
+        })
+      }
+    />
+  );
+
+  if (variant === 'list')
+    return (
+      <div className="flex flex-col gap-4" data-testid="ai-gateway-list-body">
+        <ErrorBanner
+          errorSource="ai-gateway-list-body"
+          error={error?.copy}
+          details={error?.details}
+        />
+        {identityRows}
+        <div className="flex flex-col gap-2" data-testid="ai-gateway-models">
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-s font-medium fg-primary">
+              {`Models (${config.models.length})`}
+            </span>
+            <Button
+              type="button"
+              variant="secondary"
+              size="compact"
+              disabled={saving}
+              data-testid="ai-gateway-refresh-models"
+              onClick={() => setRefreshOpen(true)}
+            >
+              Refresh models
+            </Button>
+          </div>
+          <div className={SETTINGS_CARD_GROUP_CLASS}>{modelList}</div>
+        </div>
+        <div className="flex">
+          <Button
+            type="button"
+            variant="destructive"
+            size="compact"
+            disabled={saving}
+            data-testid="ai-gateway-remove"
+            onClick={() => onRequestRemove?.()}
+          >
+            Remove gateway
+          </Button>
+        </div>
+        {modelDialogs}
+      </div>
+    );
+
   return (
     <div className="flex flex-col gap-10" data-testid="ai-gateway-configured">
       <section className={SETTINGS_CARD_CLASS}>
@@ -270,79 +447,7 @@ function ConfiguredAiGateway({
           error={removeOpen ? undefined : error?.copy}
           details={error?.details}
         />
-        <div className={SETTINGS_CARD_GROUP_CLASS}>
-          <div className={SETTINGS_CARD_ROW_CLASS}>
-            <div className="flex min-w-0 flex-1 flex-col gap-1">
-              <div className={joinClassNames('max-w-80', maskClassName)}>
-                <InlineTextInput
-                  aria-label="Name"
-                  value={config.displayName ?? ''}
-                  maxLength={MODEL_GATEWAY_MAX_DISPLAY_NAME_LENGTH}
-                  placeholder={adapter.fallbackName ?? host}
-                  disabled={saving}
-                  data-testid="ai-gateway-name-input"
-                  onCommit={(value) => void submitName(value)}
-                />
-              </div>
-              {/* A preset's mark and name already say which gateway it
-                  is; a custom URL, or a preset away from its default URL,
-                  needs the URL to tell. */}
-              {preset && !isCustomPresetUrl(preset, config.baseUrl) ? null : (
-                <p
-                  className={joinClassNames(
-                    'truncate font-mono text-xs fg-secondary',
-                    maskClassName,
-                  )}
-                  data-testid="ai-gateway-url"
-                >
-                  {config.baseUrl}
-                </p>
-              )}
-            </div>
-          </div>
-          {KeyRow ? (
-            <div
-              className={SETTINGS_CARD_ROW_CLASS}
-              data-testid="ai-gateway-key-row"
-            >
-              <span className="text-s font-medium fg-primary">
-                {personal ? 'API key' : 'Your API key'}
-              </span>
-              <KeyRow
-                organizationId={adapter.organizationId}
-                baseUrl={config.baseUrl}
-                gatewayKind={config.gatewayKind}
-                revision={keyRevision}
-                label={personal ? 'API key' : 'Your API key'}
-              />
-            </div>
-          ) : cloudKeys !== false ? null : (
-            // Where cloud chats take a key, this pointer would send members
-            // to the desktop app for a key they can save here.
-            <div className={SETTINGS_CARD_ROW_CLASS}>
-              <p
-                className="text-s fg-secondary"
-                data-testid="ai-gateway-desktop-key"
-              >
-                Add your key in the desktop app.
-              </p>
-            </div>
-          )}
-          {personal ? null : (
-            <div className={SETTINGS_CARD_ROW_CLASS}>
-              <span className="text-s font-medium fg-primary">
-                Offer to members
-              </span>
-              <ToggleSwitch
-                label="Offer to members"
-                checked={config.enabled}
-                disabled={saving}
-                dataTestId="ai-gateway-offer-toggle"
-                onChange={(next) => void apply({ enabled: next })}
-              />
-            </div>
-          )}
-        </div>
+        {identityRows}
       </section>
 
       <AiGatewaySurfaceStatus
@@ -399,21 +504,7 @@ function ConfiguredAiGateway({
             ? 'Used by the desktop app, and by cloud chats once a key is saved.'
             : 'Used by the desktop app.'}
         </p>
-        <div className={SETTINGS_CARD_GROUP_CLASS}>
-          <GatewayModelList
-            models={config.models}
-            busy={saving}
-            canRemove={!lastModel}
-            onEdit={setEditing}
-            onRemove={(id) =>
-              void apply({
-                models: latestRef.current.models.filter(
-                  (model) => model.id !== id,
-                ),
-              })
-            }
-          />
-        </div>
+        <div className={SETTINGS_CARD_GROUP_CLASS}>{modelList}</div>
       </section>
 
       {personal ? (
@@ -506,37 +597,7 @@ function ConfiguredAiGateway({
         />
       ) : null}
 
-      {refreshOpen ? (
-        <AiGatewayRefreshDialog
-          adapter={adapter}
-          config={config}
-          onClose={() => setRefreshOpen(false)}
-          onAdd={async (models) => {
-            const ok = await apply({
-              models: [...latestRef.current.models, ...models],
-            });
-            if (ok) setRefreshOpen(false);
-            return ok;
-          }}
-          onKeySaved={() => setKeyRevision((revision) => revision + 1)}
-        />
-      ) : null}
-      {editing ? (
-        <EditGatewayModelDialog
-          model={editing}
-          busy={saving}
-          error={error}
-          onClose={() => setEditing(null)}
-          onSave={async (edited) => {
-            const ok = await apply({
-              models: latestRef.current.models.map((model) =>
-                model.id === edited.id ? edited : model,
-              ),
-            });
-            if (ok) setEditing(null);
-          }}
-        />
-      ) : null}
+      {modelDialogs}
     </div>
   );
 }

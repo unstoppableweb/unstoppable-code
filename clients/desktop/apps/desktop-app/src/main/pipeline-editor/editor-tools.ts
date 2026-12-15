@@ -8,11 +8,12 @@ import {
   PIPELINE_EDITOR_WORKTREE_ID,
   type PipelineEditorRendererToolResponse,
 } from '@canopy/desktop-shared/types';
-import { getSessionInterfaceToolRegistry } from '../agents/interface-tool-binding';
+import { getSessionInterfaceToolRegistry } from '@canopy/desktop-shared/node/agent/interface-tool-binding';
 import {
   pipelineEditorOutcomeToResponse,
   pipelineEditorSurfaceUnavailableResponse,
 } from '../ipc/pipeline-editor';
+import { getActiveSessionCapabilityProfile } from '@canopy/desktop-shared/node/agent/session/session-manager';
 
 export type PipelineEditorInterfaceToolName = Extract<
   InterfaceToolName,
@@ -41,18 +42,17 @@ function inputSchemaFor(
  * created with, in its own scope: the shared editor chat's, or a workflow
  * assistant scope's.
  */
-export async function boundPipelineEditorInterfaceTools(
+export function boundPipelineEditorInterfaceTools(
   chatId: string,
   worktreeId: string = PIPELINE_EDITOR_WORKTREE_ID,
 ): Promise<readonly InterfaceToolName[]> {
-  const { getActiveSessionCapabilityProfile } =
-    await import('../agents/session-manager');
-  return (
-    getActiveSessionCapabilityProfile(
-      PIPELINE_EDITOR_PROJECT_ID,
-      worktreeId,
-      chatId,
-    )?.interfaceTools ?? []
+  return Promise.resolve().then(
+    () =>
+      getActiveSessionCapabilityProfile(
+        PIPELINE_EDITOR_PROJECT_ID,
+        worktreeId,
+        chatId,
+      )?.interfaceTools ?? [],
   );
 }
 

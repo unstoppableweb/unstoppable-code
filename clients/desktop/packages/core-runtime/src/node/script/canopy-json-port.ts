@@ -6,6 +6,10 @@
  * readCanopyJson: no file is missing, and a file that fails validation is
  * invalid as a whole.
  */
+import type {
+  ApprovalMode,
+  ApprovalRule,
+} from '@canopy/protocol/approval-policy';
 import type { HookAction } from '../workspace/workspace-config-types';
 import type { ScriptSourceMap } from './definitions';
 
@@ -23,6 +27,11 @@ export interface CanopyJsonScriptsView {
   /** Source-controlled hooks, a hook source layer (CAN-9076). */
   readonly hooks?: Readonly<Record<string, HookAction[]>>;
   readonly repos?: readonly CanopyJsonRepoEntryView[];
+  /** Repo-committed approval defaults and deny rules (CAN-3166). */
+  readonly approvals?: {
+    readonly defaultMode?: ApprovalMode;
+    readonly rules?: readonly ApprovalRule[];
+  };
 }
 
 export type CanopyJsonReadVerdict =

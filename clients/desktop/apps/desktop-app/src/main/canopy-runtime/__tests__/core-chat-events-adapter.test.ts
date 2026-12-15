@@ -1,3 +1,7 @@
+import { join } from 'node:path';
+import { computeTurnSummary } from '@canopy/desktop-shared/lib/turn-utils';
+import { resolveCodexHomeFromEnvironment } from '@canopy/core-platform/codex-home';
+import { createDaemonChatEvents } from '../../../../../core-daemon/src/chat-host-events';
 import { initialChatTurnState } from '@canopy/agent-transcript/turn';
 import type { PersistedChatTurnState } from '@canopy/agent-transcript/turn';
 import type {
@@ -16,6 +20,12 @@ import type {
 } from '@canopy/protocol/canopy-core';
 import type { CanopyStreamFrame } from '@canopy/core-runtime';
 import { createDesktopRuntime } from '../desktop-runtime';
+import { CanopyClientError } from '@canopy/core-client';
+import {
+  createChatEventsRoute,
+  DAEMON_CHAT_EVENTS_PLATFORMS,
+  type DaemonChatEventsSession,
+} from '../daemon-chat-events-route';
 
 type ChatFrame = CanopyStreamFrame<
   CanopyStreamItem<'core.chat.events'>,
@@ -1067,5 +1077,548 @@ describe('core.chat.events desktop stream', () => {
     } while (terminal.kind === 'item');
     expect(terminal).toMatchObject({ kind: 'end', outcome: 'cancelled' });
     await runtime.shutdown();
+  });
+});
+
+describe('core.chat.events under the daemon agent host route (CAN-9199 S26)', () => {
+  type DaemonFrame = Parameters<
+    Parameters<DaemonChatEventsSession['open']>[1]['onFrame']
+  >[0];
+
+  // The route admits main's own legacy chat push (CAN-9199 read admission).
+  const daemonRouteCaller = {
+    ...caller,
+    principalId: 'local-desktop-user',
+    interfaceKind: 'desktop' as const,
+  };
+
+  function daemonHarness(
+    open: DaemonChatEventsSession['open'],
+    platform: 'darwin' | 'linux' | 'win32' = 'linux',
+  ): {
+    runtime: ReturnType<typeof createDesktopRuntime>;
+    subscribe: jest.Mock;
+  } {
+    const subscribe = jest.fn(() => (): void => undefined);
+    const port: ChatStateCommandPort = {
+      getState: jest.fn(),
+      getTranscriptPage: jest.fn(),
+      searchTranscript: jest.fn(),
+      readToolOutput: jest.fn(),
+      readVisual: jest.fn(),
+      command: jest.fn(),
+      subscribe,
+    };
+    const runtime = createDesktopRuntime({
+      getChatStatePort: () => port,
+      chatEventsRoute: {
+        route: () => 'daemon',
+        platform: () => platform,
+        daemon: { open },
+      },
+    });
+    return { runtime, subscribe };
+  }
+
+  const daemonItem = {
+    schemaVersion: 1 as const,
+    eventId: 'daemon-event-7',
+    occurredAt: '2026-12-11T00:00:00.000Z',
+    projectId: 'project-1',
+    worktreeId: 'worktree-1',
+    baseRevision: 6,
+    revision: 7,
+    changes: [{ type: 'tab.removed' as const, tabId: 'tab-7' }],
+  };
+
+  it('selects the daemon on macOS, Linux and Windows alike', () => {
+    expect(DAEMON_CHAT_EVENTS_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+    for (const platform of ['darwin', 'linux', 'win32'] as const)
+      expect(
+        createChatEventsRoute({
+          route: () => 'daemon',
+          platform: () => platform,
+        }).selected(),
+      ).toBe(true);
+    expect(
+      createChatEventsRoute({
+        route: () => 'in_process',
+        platform: () => 'linux',
+      }).selected(),
+    ).toBe(false);
+  });
+
+  it('restores a saved image, file mentions and older history in a paged fork event', async () => {
+    const home = resolveCodexHomeFromEnvironment();
+    if (!home) throw new Error('Missing image home');
+    const saved = join(home, 'generated_images', 'thread', 'saved.png');
+    const events = createDaemonChatEvents();
+    const { runtime } = daemonHarness(async (params, options, attempt) => {
+      attempt.markReached();
+      const close = await events.open(
+        params,
+        { caller, requestId: 'fork', metadata: {}, signal: options.signal },
+        {
+          emit: (item, assigned) => {
+            const cursor = { daemonEpoch: 'fork', sequence: 1 };
+            assigned?.(cursor);
+            options.onFrame({ kind: 'item', cursor, item });
+            return cursor;
+          },
+          emitAt: jest.fn(),
+          end: jest.fn(),
+          endAt: jest.fn(),
+        },
+      );
+      return { close };
+    });
+    const opened = await runtime.openChatEventsForLegacyIpc(
+      { scope: 'all' },
+      { caller: daemonRouteCaller },
+    );
+    try {
+      const { projectId, worktreeId, occurredAt } = daemonItem;
+      // The repository publishes the newest bounded turn page, not all 302 rows.
+      const transcriptWindow = {
+        view: 'turns' as const,
+        before: 300,
+        totalMessages: 302,
+        transcriptRevision: 7,
+        messageOrdinals: { prompt: 300, answer: 301 },
+        turns: [
+          {
+            id: 'prompt',
+            start: 300,
+            end: 302,
+            complete: true,
+            summary: computeTurnSummary([]),
+            finalMessageIds: ['answer'],
+          },
+        ],
+      };
+      const tab = {
+        id: 'fork',
+        title: 'Fork: Source',
+        createdAt: occurredAt,
+        forkedFrom: { projectId, worktreeId, chatId: 'source' },
+        transcriptLoaded: true,
+        transcriptWindow,
+        messages: [
+          {
+            id: 'prompt',
+            role: 'user' as const,
+            timestamp: 0,
+            blocks: [
+              {
+                type: 'file_references' as const,
+                references: [
+                  {
+                    displayPath: 'src/index.ts',
+                    absolutePath: '/private/src/index.ts',
+                  },
+                  {
+                    displayPath: '/private/notes.md',
+                    absolutePath: '/private/notes.md',
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            id: 'answer',
+            role: 'assistant' as const,
+            timestamp: 1,
+            blocks: [
+              { type: 'image' as const, path: saved, alt: 'Saved' },
+              {
+                type: 'image' as const,
+                path: join(home, 'private.png'),
+                alt: 'Other',
+              },
+            ],
+          },
+        ],
+      };
+      events.publish({
+        projectId,
+        worktreeId,
+        baseRevision: 0,
+        revision: 1,
+        applied: true,
+        record: {
+          v: 1,
+          revision: 1,
+          mutationId: 'fork',
+          occurredAt,
+          source: 'renderer-command',
+          mutations: [{ type: 'tab.created', tab }],
+        },
+        state: {
+          tabsFile: { version: 1, tabs: [tab], activeTabId: tab.id },
+          archivesFile: { version: 1, archived: [] },
+          runtimeByChatId: {},
+        },
+      });
+      const frame = await nextFrame(
+        opened.handle.frames[Symbol.asyncIterator](),
+      );
+      if (frame.kind !== 'item') throw new Error('Expected a fork event');
+      expect(JSON.stringify(frame.item)).not.toContain('"path"');
+      const change = opened.takeLegacyEvent(frame.cursor)?.changes[0];
+      if (change?.type !== 'tab.upserted') throw new Error('Expected fork tab');
+      expect(JSON.stringify(frame.item)).not.toContain('/private/');
+      expect(change.tab).toMatchObject({
+        transcriptLoaded: true,
+        transcriptWindow,
+        messages: [
+          {
+            id: 'prompt',
+            blocks: [
+              {
+                type: 'file_references',
+                references: [
+                  { displayPath: 'src/index.ts', absolutePath: '' },
+                  { displayPath: 'notes.md', absolutePath: '' },
+                ],
+              },
+            ],
+          },
+          { id: 'answer' },
+        ],
+      });
+      expect(change.tab.messages[1]?.blocks).toEqual([
+        { type: 'image', path: saved, alt: 'Saved' },
+        { type: 'image', path: '', alt: 'Other' },
+      ]);
+    } finally {
+      opened.handle.close();
+      events.close();
+      await runtime.shutdown();
+    }
+  });
+
+  it("forwards the daemon's batches at the daemon's cursors to the stream and the legacy push, never subscribing in process", async () => {
+    let deliver: (frame: DaemonFrame) => void = () => undefined;
+    const close = jest.fn();
+    const open = jest.fn<
+      ReturnType<DaemonChatEventsSession['open']>,
+      Parameters<DaemonChatEventsSession['open']>
+    >((_params, options, attempt) => {
+      attempt.markReached();
+      deliver = options.onFrame;
+      return Promise.resolve({ close });
+    });
+    const { runtime, subscribe } = daemonHarness(open);
+    const cursor = { daemonEpoch: 'chat-daemon-1', sequence: 6 };
+    const opened = await runtime.openChatEventsForLegacyIpc(
+      { scope: 'all', cursor },
+      { caller: daemonRouteCaller },
+    );
+    try {
+      expect(open).toHaveBeenCalledWith(
+        { scope: 'all', cursor },
+        expect.anything(),
+        expect.anything(),
+      );
+      deliver({
+        kind: 'item',
+        cursor: { daemonEpoch: 'chat-daemon-1', sequence: 7 },
+        item: daemonItem,
+      });
+      const frames = opened.handle.frames[Symbol.asyncIterator]();
+      const frame = await nextFrame(frames);
+      expect(frame).toMatchObject({
+        kind: 'item',
+        cursor: { daemonEpoch: 'chat-daemon-1', sequence: 7 },
+        item: daemonItem,
+      });
+      expect(opened.takeLegacyEvent(frame.cursor)).toEqual(daemonItem);
+      deliver({
+        kind: 'end',
+        cursor: { daemonEpoch: 'chat-daemon-1', sequence: 7 },
+        outcome: 'error',
+        error: {
+          kind: 'failed_precondition',
+          code: 'core.chat.snapshotRequired',
+          message:
+            'The chat event stream lost its place. Read a chat snapshot.',
+          retry: { kind: 'after_refresh', resource: 'core.chat.snapshot.get' },
+        },
+      });
+      expect(await nextFrame(frames)).toMatchObject({
+        kind: 'end',
+        error: { code: 'core.chat.snapshotRequired' },
+      });
+      expect(subscribe).not.toHaveBeenCalled();
+    } finally {
+      opened.handle.close();
+      await runtime.shutdown();
+    }
+  });
+
+  it('ends typed when the daemon is unreachable or refuses, and never falls back in process', async () => {
+    const unreachable = daemonHarness(() =>
+      Promise.reject(new Error('The daemon is not running.')),
+    );
+    const refusing = daemonHarness((_params, _options, attempt) => {
+      attempt.markReached();
+      return Promise.reject(
+        new CanopyClientError({
+          kind: 'permission_denied',
+          message: 'Workflow assistant chats are not read here.',
+          retry: { kind: 'never' },
+        }),
+      );
+    }, 'win32');
+    try {
+      const down = await unreachable.runtime.openStream(
+        'core.chat.events',
+        { scope: { projectId: 'project-1', worktreeId: 'worktree-1' } },
+        { caller: daemonRouteCaller },
+      );
+      expect(
+        await nextFrame(down.frames[Symbol.asyncIterator]()),
+      ).toMatchObject({ kind: 'end', outcome: 'error' });
+      down.close();
+      const refused = await refusing.runtime.openStream(
+        'core.chat.events',
+        { scope: 'all' },
+        { caller: daemonRouteCaller },
+      );
+      expect(
+        await nextFrame(refused.frames[Symbol.asyncIterator]()),
+      ).toMatchObject({
+        kind: 'end',
+        error: { kind: 'permission_denied' },
+      });
+      refused.close();
+      expect(unreachable.subscribe).not.toHaveBeenCalled();
+      expect(refusing.subscribe).not.toHaveBeenCalled();
+    } finally {
+      await unreachable.runtime.shutdown();
+      await refusing.runtime.shutdown();
+    }
+  });
+});
+
+describe('chat queue push under the daemon agent host route (CAN-9199 CQ-2a)', () => {
+  const push = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-main-chat-push',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop' as const,
+    grants: ['core.chat.read' as const],
+  };
+  const window = { ...push, clientInstanceId: 'electron-web-contents:7' };
+  const batch = (
+    revision: number,
+    changes: Record<string, unknown>[],
+  ): Record<string, unknown> => ({
+    schemaVersion: 1,
+    eventId: `queue-event-${revision}`,
+    occurredAt: '2026-12-13T00:00:00.000Z',
+    projectId: 'project-1',
+    worktreeId: 'worktree-1',
+    baseRevision: revision - 1,
+    revision,
+    changes,
+  });
+  const runtime = (chatId: string): Record<string, unknown> => ({
+    type: 'runtime.patched',
+    chatId,
+    runtime: { status: 'queued', queuedMessageIds: [] },
+  });
+  const settle = (): Promise<void> =>
+    new Promise((resolve) => setTimeout(resolve, 20));
+
+  async function open(
+    caller: typeof push,
+    queueRefresh: {
+      read: jest.Mock;
+      send: jest.Mock;
+    },
+  ): Promise<(item: Record<string, unknown>) => void> {
+    let onFrame: ((frame: never) => void) | undefined;
+    const openDaemon: DaemonChatEventsSession['open'] = (
+      _params,
+      options,
+      attempt,
+    ) => {
+      attempt.markReached();
+      onFrame = options.onFrame;
+      return Promise.resolve({ close: () => undefined });
+    };
+    const route = createChatEventsRoute({
+      route: () => 'daemon',
+      platform: () => 'linux',
+      daemon: { open: openDaemon },
+      queueRefresh: { ...queueRefresh, delayMs: 0 },
+    } as never);
+    let sequence = 0;
+    await route.open(
+      { scope: 'all' },
+      {
+        caller,
+        requestId: 'cq2a-push',
+        metadata: {},
+        signal: new AbortController().signal,
+      },
+      {
+        emit: jest.fn(),
+        emitAt: jest.fn((cursor: unknown) => cursor),
+        end: jest.fn(),
+        endAt: jest.fn(),
+      } as never,
+      () => undefined,
+    );
+    return (item) =>
+      onFrame?.({
+        kind: 'item',
+        cursor: { daemonEpoch: 'cq2a', sequence: (sequence += 1) },
+        item,
+      } as never);
+  }
+
+  it("sends each touched chat's daemon queue to the windows once per debounce, an emptied queue as empty, and holds no copy", async () => {
+    const snapshot = {
+      projectId: 'project-1',
+      worktreeId: 'worktree-1',
+      chatId: 'chat-1',
+      queue: [{ id: 'q-1', text: 'Next', enqueuedAtMs: 1 }],
+    };
+    const read = jest.fn(() => Promise.resolve([snapshot]));
+    const send = jest.fn();
+    const emit = await open(push, { read, send });
+    emit(batch(2, [runtime('chat-1')]));
+    emit(batch(3, [runtime('chat-2'), { type: 'tab.metadata_patched' }]));
+    await settle();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledWith({
+      projectId: 'project-1',
+      worktreeId: 'worktree-1',
+    });
+    expect(send.mock.calls).toEqual([
+      [snapshot],
+      [
+        {
+          projectId: 'project-1',
+          worktreeId: 'worktree-1',
+          chatId: 'chat-2',
+          queue: [],
+        },
+      ],
+    ]);
+    // A batch that touches no runtime reads nothing.
+    emit(batch(4, [{ type: 'tab.removed', tabId: 'tab-1' }]));
+    await settle();
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads nothing for another subscriber's stream, and a failed read pushes nothing", async () => {
+    const read = jest.fn(() => Promise.reject(new Error('daemon gone')));
+    const send = jest.fn();
+    const windowStream = await open(window, { read, send });
+    windowStream(batch(2, [runtime('chat-1')]));
+    await settle();
+    expect(read).not.toHaveBeenCalled();
+    const legacy = await open(push, { read, send });
+    legacy(batch(2, [runtime('chat-1')]));
+    await settle();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('follows a failed queue read once with the batches that arrived during it, in order, and stops when nothing newer arrives', async () => {
+    const first = Promise.withResolvers<never>();
+    const snapshot = (chatId: string): Record<string, unknown> => ({
+      projectId: 'project-1',
+      worktreeId: 'worktree-1',
+      chatId,
+      queue: [{ id: `q-${chatId}`, text: 'Next', enqueuedAtMs: 1 }],
+    });
+    const read = jest
+      .fn()
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() =>
+        Promise.resolve([snapshot('chat-1'), snapshot('chat-2')]),
+      )
+      .mockImplementation(() => Promise.reject(new Error('daemon gone')));
+    const send = jest.fn();
+    const emit = await open(push, { read, send });
+    emit(batch(2, [runtime('chat-1')]));
+    await settle();
+    expect(read).toHaveBeenCalledTimes(1);
+    // A newer batch arrives while that read runs, then the read fails.
+    emit(batch(3, [runtime('chat-2')]));
+    first.reject(new Error('daemon busy'));
+    await settle();
+    // One follow-up, with no third event, delivers both chats in order.
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(
+      send.mock.calls.map(([event]) => (event as { chatId: string }).chatId),
+    ).toEqual(['chat-1', 'chat-2']);
+    // A failed read with nothing newer during it is not retried in a loop.
+    emit(batch(4, [runtime('chat-3')]));
+    await settle();
+    await settle();
+    expect(read).toHaveBeenCalledTimes(3);
+  });
+
+  it("delivers the daemon queue push only to this computer's own windows: no bridge and no send observer, so Remote Control never mirrors its host paths", async () => {
+    const route = await import('../daemon-chat-events-route');
+    const { observeWebContentsSends } =
+      await import('../../lib/web-contents-send');
+    const { createMainWindowPushSource } =
+      await import('../../remote-control/host/main-window-pushes');
+    interface FakeWindow {
+      isDestroyed(): boolean;
+      webContents: { id: number; isDestroyed(): boolean; send: jest.Mock };
+    }
+    const window = (id: number): FakeWindow => ({
+      isDestroyed: (): boolean => false,
+      webContents: { id, isDestroyed: (): boolean => false, send: jest.fn() },
+    });
+    const main = window(1);
+    const bridge = window(2);
+    const observed = jest.fn();
+    const stopObserving = observeWebContentsSends(observed);
+    const mirrored = jest.fn();
+    const stopMirror = createMainWindowPushSource(
+      () => main.webContents,
+    ).subscribe(mirrored, { terminalOutput: false });
+    try {
+      const event = {
+        projectId: 'project-1',
+        worktreeId: 'worktree-1',
+        chatId: 'chat-1',
+        queue: [
+          {
+            id: 'q-1',
+            text: 'Next',
+            enqueuedAtMs: 1,
+            attachmentPaths: ['/host/only/a.png'],
+          },
+        ],
+      };
+      route.deliverLocalChatQueueUpdate(
+        [main, bridge] as never,
+        event as never,
+        (contents) => contents === bridge.webContents,
+      );
+      expect(main.webContents.send).toHaveBeenCalledWith(
+        'chat:queue-updated',
+        event,
+      );
+      expect(bridge.webContents.send).not.toHaveBeenCalled();
+      expect(observed).not.toHaveBeenCalled();
+      expect(mirrored).not.toHaveBeenCalled();
+    } finally {
+      stopMirror();
+      stopObserving();
+    }
   });
 });

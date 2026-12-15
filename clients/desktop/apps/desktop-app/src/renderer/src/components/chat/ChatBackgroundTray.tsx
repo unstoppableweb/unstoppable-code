@@ -1,7 +1,4 @@
-import {
-  reportClientAppError,
-  resolveClientAppError,
-} from '@canopy/desktop-instrumentation/client';
+import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
 import { extractIpcErrorMessage } from '@/lib/errors';
 import { toAppError } from '@canopy/protocol/app-errors';
 import { inlineFailure } from '@/lib/inline-app-error';
@@ -10,7 +7,6 @@ import {
   useCallback,
   useEffect,
   useMemo,
-  useState,
   type JSX,
   type ReactNode,
 } from 'react';
@@ -59,7 +55,10 @@ import {
   type ChatBackgroundPullRequest,
   type ChatBackgroundRunReceipt,
 } from '@/stores/chatBackgroundWorkStore';
-import { usePipelineRunsStore } from '@/stores/pipelineRunsStore';
+import {
+  isExecutionRecordMissing,
+  usePipelineRunsStore,
+} from '@/stores/pipelineRunsStore';
 import { usePipelineExecutionSummaryInterest } from '@/stores/pipelineDetailCoordinator';
 import { gitActionFailureRaiser, useGitHubStore } from '@/stores/githubStore';
 import { openPipelineExecutionFromUi } from '@/lib/panels/open-pipeline-execution';
@@ -95,31 +94,8 @@ const EMPTY_AGENTS: readonly BackgroundTrayAgent[] = [];
 const EMPTY_RUNS: Readonly<Record<string, ChatBackgroundRunReceipt>> = {};
 const EMPTY_PULL_REQUESTS: Readonly<Record<string, ChatBackgroundPullRequest>> =
   {};
-const EMPTY_EXECUTION_IDS: ReadonlySet<string> = new Set();
-/**
- * Run rows the tray is loading, shared so a re-render or another tray
- * doesn't ask again. Each read resolves to whether main holds no record of
- * the run (deleted with its worktree, say).
- */
-const requestedExecutionRows = new Map<string, Promise<boolean>>();
-
-/**
- * Loads a run's row; resolves `true` only when main answers that it has no
- * record of the run. A failed read is not proof the run is gone.
- */
-async function loadRowReportsMissing(executionId: string): Promise<boolean> {
-  try {
-    const row = await usePipelineRunsStore
-      .getState()
-      .loadExecutionRowState(executionId);
-    if (row !== null) return false;
-    const result = await window.pipelines.getExecution(executionId);
-    return result.success && result.data == null;
-  } catch (error: unknown) {
-    reportClientAppError(error);
-    return false;
-  }
-}
+/** Run rows the tray asked for, so a re-render doesn't ask again. */
+const requestedExecutionRows = new Set<string>();
 
 export interface ChatBackgroundTrayProps {
   readonly target: {
@@ -322,43 +298,30 @@ export function ChatBackgroundTray({
       ),
     ),
   );
-  // Runs main has no record of. Their receipts say only how they started,
-  // so they are not listed; a run that is in fact live comes back
-  // with its next execution event, which fills its row.
-  const [missingExecutionIds, setMissingExecutionIds] =
-    useState<ReadonlySet<string>>(EMPTY_EXECUTION_IDS);
+  // Runs main has no record of (CAN-9866). Their receipts say only how they
+  // started, so they are not listed; their cards stay in their turns. A run
+  // that is in fact live comes back with its next execution event.
+  const missing = usePipelineRunsStore(
+    useShallow((state) =>
+      executionIds.map((id) => isExecutionRecordMissing(state, id)),
+    ),
+  );
   // The tray loads a run's row itself: the transcript card that otherwise
   // loads it may sit in an unmounted turn. A run main has no record of is
   // not asked about again each time another run's row loads.
   const unloadedKey = executionIds
-    .filter(
-      (id, index) =>
-        states[index] === undefined && !missingExecutionIds.has(id),
-    )
+    .filter((_, index) => states[index] === undefined && !missing[index])
     .join('\0');
   useEffect(() => {
-    if (unloadedKey === '') return undefined;
-    let cancelled = false;
+    if (unloadedKey === '') return;
     for (const executionId of unloadedKey.split('\0')) {
-      let read = requestedExecutionRows.get(executionId);
-      if (read === undefined) {
-        read = loadRowReportsMissing(executionId).finally(() =>
-          requestedExecutionRows.delete(executionId),
-        );
-        requestedExecutionRows.set(executionId, read);
-      }
-      void read.then((missing): void => {
-        if (cancelled || !missing) return;
-        setMissingExecutionIds((current) =>
-          current.has(executionId)
-            ? current
-            : new Set([...current, executionId]),
-        );
-      });
+      if (requestedExecutionRows.has(executionId)) continue;
+      requestedExecutionRows.add(executionId);
+      void usePipelineRunsStore
+        .getState()
+        .loadExecutionRowState(executionId)
+        .finally(() => requestedExecutionRows.delete(executionId));
     }
-    return (): void => {
-      cancelled = true;
-    };
   }, [unloadedKey]);
   // GitHub state comes from the watcher summaries main already broadcasts,
   // as the run card reads it; never a request of its own.
@@ -488,7 +451,7 @@ export function ChatBackgroundTray({
       const known = state?.status ?? summaryStatuses[index];
       if (known !== undefined) seenStatusKeys.add(receipt.dedupeKey);
       // A run main has no record of would otherwise stay "running" forever.
-      else if (missingExecutionIds.has(receipt.executionId)) return [];
+      else if (missing[index]) return [];
       return [
         pipelineBackgroundTrayRun(
           receipt.dedupeKey,

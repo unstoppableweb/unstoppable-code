@@ -30,7 +30,10 @@ import {
   dispatchTrustedChatCommand,
 } from '../canopy-runtime/core-chat-command-adapter';
 import { getChatStateCommandPort } from '../ipc/chat-state';
-import { logMainProcessWarn } from '../lib/main-process-logging';
+import {
+  logMainProcessInfo,
+  logMainProcessWarn,
+} from '../lib/main-process-logging';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { readWorkspaceConfig } from '../lib/workspace-persistence';
 import {
@@ -42,6 +45,7 @@ import { createOrchestratorChatReads } from '../remote-control/host/hosted-chat-
 import { readChatTurnStatus } from '../remote-control/host/hosted-orchestrator-desktop';
 import { remoteBridgeSenderLabel } from '../remote-control/host/remote-sender-label';
 import { getChatStateService } from '../services/chat-state-service';
+import { readHandoffActivity } from './handoff-activity';
 import { readHandoffReply } from '../voice-call/handoff-reply';
 import { VoiceReplyModelUnavailableError } from '../voice-call/conversation';
 import {
@@ -286,6 +290,7 @@ export function createDesktopVoiceAgentHost(): CoreVoiceConversationHost {
           userMessageId: message.messageId,
           text: message.text,
           inputMode: 'voice',
+          ...(message.quick ? { quickTurn: true as const } : {}),
         },
       };
       // As the caller of the voice operation that sends it (CAN-8638),
@@ -344,6 +349,15 @@ export function createDesktopVoiceAgentHost(): CoreVoiceConversationHost {
       if (!pairingHolds(reader)) throw new VoiceChatUnavailableError();
       return readHandoffReply(reads, { ...target, userMessageId: messageId });
     },
+    // Step labels only (no tool output, file contents or host paths), for a
+    // caller the host still lets read the chat.
+    async handoffActivity(target, messageId, reader) {
+      if (!pairingHolds(reader)) throw new VoiceChatUnavailableError();
+      return readHandoffActivity(reads, {
+        ...target,
+        userMessageId: messageId,
+      });
+    },
     async sentMessageId(target, text, sentAfter) {
       const page = await reads.transcriptPage({
         projectId: target.projectId,
@@ -358,6 +372,10 @@ export function createDesktopVoiceAgentHost(): CoreVoiceConversationHost {
         throw new VoiceAgentUnavailableError(UNAVAILABLE_MESSAGE);
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), MODEL_TIMEOUT_MS);
+      // Core stops a run it no longer waits for (a summary past its limit).
+      const abort = (): void => controller.abort();
+      if (request.signal?.aborted) abort();
+      request.signal?.addEventListener('abort', abort, { once: true });
       try {
         return await runReplyModel(choice, {
           // The chat's project decides the work owner: its organization's
@@ -380,10 +398,19 @@ export function createDesktopVoiceAgentHost(): CoreVoiceConversationHost {
         throw error;
       } finally {
         clearTimeout(timer);
+        request.signal?.removeEventListener('abort', abort);
       }
     },
     async handoffAsksFirst() {
       return (await readPreferencesFile()).voiceHandoffAsksFirst === true;
+    },
+    timing(event) {
+      logMainProcessInfo(
+        event.kind === 'reply'
+          ? 'Voice mode reply timing'
+          : 'Voice mode handoff timing',
+        event,
+      );
     },
     newId: () => randomUUID(),
     now: () => Date.now(),

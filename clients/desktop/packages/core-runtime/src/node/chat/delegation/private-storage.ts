@@ -108,7 +108,9 @@ const verified = new Set<string>();
 
 /** Windows ignores POSIX mode bits, so a private delegation directory is
  * checked by its DACL instead: no allow entry for a broad principal. Verified
- * once per directory and process. A no-op on POSIX. */
+ * once per directory IDENTITY (path plus dev and inode) and process, so a
+ * replacement directory at an approved path is checked again; the identity
+ * must not change during the ACL read. A no-op on POSIX. */
 export async function assertPrivateDirectoryAcl(
   directory: string,
   options: {
@@ -117,11 +119,19 @@ export async function assertPrivateDirectoryAcl(
   } = {},
 ): Promise<void> {
   if ((options.platform ?? hostOperatingSystem()) !== 'win32') return;
-  const key = path.win32.resolve(directory).toLowerCase();
+  const before = await fs.lstat(directory, { bigint: true });
+  const key = `${path.win32.resolve(directory).toLowerCase()}|${String(before.dev)}:${String(before.ino)}`;
   if (verified.has(key)) return;
   const sddl = await (options.readSddl ?? readWindowsDirectorySddl)(directory);
   if (broadAllowEntries(sddl).length)
     throw new Error('Delegation storage directory is not private');
+  const after = await fs.lstat(directory, { bigint: true });
+  if (
+    !after.isDirectory() ||
+    after.dev !== before.dev ||
+    after.ino !== before.ino
+  )
+    throw new Error('Delegation storage directory changed during the scan');
   verified.add(key);
 }
 

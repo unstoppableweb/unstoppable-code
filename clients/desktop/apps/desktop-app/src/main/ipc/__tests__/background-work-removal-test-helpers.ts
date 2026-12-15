@@ -1,4 +1,4 @@
-import type { LiveBackgroundTaskOwner } from '../../agents/session-manager';
+import type { LiveBackgroundTaskOwner } from '@canopy/core-runtime/node/agent/session';
 
 export function createLiveBackgroundTaskOwner(
   projectId: string,

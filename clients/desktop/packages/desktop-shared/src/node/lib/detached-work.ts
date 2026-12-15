@@ -19,6 +19,7 @@ import {
   inheritStorageAdmission,
   outsideStorageAdmission,
 } from '@canopy/execution-engine/node/lib/storage-admission';
+import { outsideW5LockFreeStep } from '@canopy/core-runtime/node/w5/repository-locks';
 
 type Settled<T extends readonly unknown[]> = {
   -readonly [K in keyof T]: Awaited<T[K]>;
@@ -110,7 +111,8 @@ export async function settleEach(
 export function trackDetachedWork(start: () => PromiseLike<unknown>): void {
   const begun: { work?: Promise<unknown> } = {};
   const admitted = inheritStorageAdmission(() => {
-    begun.work = Promise.resolve(start());
+    // Not awaited by its starter, so it may wait for locks the starter holds.
+    begun.work = Promise.resolve(outsideW5LockFreeStep(start));
     return begun.work;
   });
   // `start` ran synchronously; if it threw, only `admitted` carries that.
@@ -133,10 +135,13 @@ export function detachedWorkCallback(
   start: () => PromiseLike<unknown> | undefined,
 ): () => void {
   return (): void =>
-    outsideStorageAdmission(() => {
-      const work = start();
-      if (work) trackDetachedWork(() => work);
-    });
+    outsideStorageAdmission(() =>
+      // Not awaited by its starter, so it may wait for locks the starter holds.
+      outsideW5LockFreeStep(() => {
+        const work = start();
+        if (work) trackDetachedWork(() => work);
+      }),
+    );
 }
 
 /** Resolves once every tracked detached work item has settled. */

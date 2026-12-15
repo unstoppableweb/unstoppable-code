@@ -1,4 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
+import {
+  admitChatStorageWriter,
+  type ChatStorageWriterAdmission,
+} from './chat-delta-journal/writer-lock';
 import { mkdir, rename, rm, stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -153,7 +157,7 @@ const RETAINED_PAYLOAD_BYTES = 8 * 1024 * 1024;
 type ValidatedPayloads = ReadonlyMap<number, readonly PersistedChatMessage[]>;
 type UncommittedIdsByWrite = ReadonlyMap<number, readonly string[]>;
 
-export interface ChatStorageTransactionsOptions {
+export interface ChatStorageTransactionsOptions extends ChatStorageWriterAdmission {
   /** Overrides {@link RETAINED_PAYLOAD_BYTES}; tests use it to force rereads. */
   retainedPayloadBytes?: number;
 }
@@ -339,6 +343,7 @@ export class ChatStorageTransactions {
   private readonly sealing: ChatScopeSealing;
   private readonly journalRecord: ChatScopeRecord;
   private readonly retainedPayloadBytes: number;
+  private readonly admission: ChatStorageWriterAdmission;
   private deltaJournalClear?: () => boolean;
   /** Registered format-4 children share their parent chat's artifact owner. */
   public async childArtifactSnapshot(
@@ -480,6 +485,14 @@ export class ChatStorageTransactions {
     );
     this.retainedPayloadBytes =
       options.retainedPayloadBytes ?? RETAINED_PAYLOAD_BYTES;
+    this.admission = {
+      ...(options.writerPrincipal
+        ? { writerPrincipal: options.writerPrincipal }
+        : {}),
+      ...(options.ownershipRows
+        ? { ownershipRows: options.ownershipRows }
+        : {}),
+    };
   }
 
   /**
@@ -602,16 +615,21 @@ export class ChatStorageTransactions {
     // Admission refuses a delta-journal (version 3) scope with
     // ChatStorageNewerFormatError: version 2 transactions never write into
     // one (its journal writer does), so loading or committing fails closed.
-    await this.store.migrate(() =>
-      Promise.reject(
-        new Error('Scope must migrate before accepting v2 transactions'),
-      ),
+    await this.store.migrate(
+      () =>
+        Promise.reject(
+          new Error('Scope must migrate before accepting v2 transactions'),
+        ),
+      undefined,
+      this.admission,
     );
     const text = await readChatScopeRecordText(
       this.journalRecord,
       this.journalPath,
     );
     if (!text.trim()) return;
+    // Rolling a pending record forward writes the scope (CAN-6995).
+    await admitChatStorageWriter(this.store.directory, this.admission);
     const parsed: unknown = JSON.parse(text);
     // The pending record carries the live, archive, and recovery indexes.
     recordChatStorageIndexParses(3);
@@ -700,6 +718,9 @@ export class ChatStorageTransactions {
     const requestedAt = performance.now();
     return this.serial(async () => {
       const startedAt = performance.now();
+      // Before recovery or any write: the rows admit this process and it
+      // holds the scope's cross-process writer lock (CAN-6995).
+      await admitChatStorageWriter(this.store.directory, this.admission);
       await this.recover();
       const current = await this.store.committedIndexSummary();
       if (current.revision !== expectedRevision)

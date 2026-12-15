@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { withGitRequestContextEnv } from '@canopy/desktop-shared/node/git-request-context';
 import {
   copyFile,
@@ -8,7 +9,7 @@ import {
   unlink,
   utimes,
 } from 'node:fs/promises';
-import { isAbsolute, join, sep } from 'node:path';
+import { isAbsolute, join, resolve, sep } from 'node:path';
 import { devNull, tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import type {
@@ -97,6 +98,441 @@ let gitTreeSnapshotRuntime: GitTreeSnapshotRuntime = {
   environment: (): NodeJS.ProcessEnv => process.env,
 };
 
+/** Default short TTL for coalesced per-repo `git status` reads (CAN-9870). */
+export const GIT_STATUS_COALESCE_TTL_MS = 250;
+const GIT_STATUS_CACHE_MAX_ENTRIES = 256;
+const CLEAN_SNAPSHOT_CACHE_MAX_ENTRIES = 256;
+const REPO_WRITE_GENERATION_MAX_ENTRIES = 1024;
+const CLEAN_WORKING_TREE_STATUS_ARGS = [
+  'status',
+  '--porcelain=v2',
+  '--branch',
+  '-z',
+  '--untracked-files=normal',
+  '--ignore-submodules=none',
+] as const;
+const GLOBAL_GIT_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  '-C',
+  '-c',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--super-prefix',
+  '--config-env',
+  '--attr-source',
+  '--exec-path',
+  '--list-cmds',
+]);
+const PURE_READ_GIT_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  'status',
+  'diff',
+  'diff-tree',
+  'diff-files',
+  'diff-index',
+  'rev-parse',
+  'rev-list',
+  'ls-files',
+  'ls-tree',
+  'ls-remote',
+  'cat-file',
+  'show',
+  'show-ref',
+  'for-each-ref',
+  'log',
+  'merge-base',
+  'merge-tree',
+  'name-rev',
+  'describe',
+  'range-diff',
+  'blame',
+  'check-attr',
+  'check-ignore',
+  'check-ref-format',
+  'version',
+]);
+const CONFIG_READ_FLAGS: ReadonlySet<string> = new Set([
+  '--get',
+  '--get-all',
+  '--get-regexp',
+  '--list',
+  '-l',
+]);
+const CONFIG_WRITE_FLAGS: ReadonlySet<string> = new Set([
+  '--unset',
+  '--unset-all',
+  '--add',
+  '--replace-all',
+  '--remove-section',
+  '--rename-section',
+]);
+const BRANCH_WRITE_FLAGS: ReadonlySet<string> = new Set([
+  '-d',
+  '-D',
+  '-m',
+  '-M',
+  '-c',
+  '-C',
+  '-f',
+  '-u',
+  '--force',
+  '--delete',
+  '--move',
+  '--copy',
+  '--set-upstream-to',
+  '--unset-upstream',
+]);
+
+export interface CoalescedGitStatusOptions {
+  attributes?: GitSnapshotAttributeOptions;
+  env?: NodeJS.ProcessEnv;
+  /**
+   * Maximum age of a cached status result in ms. Defaults to
+   * `GIT_STATUS_COALESCE_TTL_MS`. `0` coalesces in-flight calls only and
+   * never reads from or writes to the TTL cache.
+   */
+  ttlMs?: number;
+  /**
+   * When `true`, bypasses both the TTL cache and any already-in-flight status
+   * so the launched `git status` is guaranteed to start after the caller
+   * entered (required for freshness-critical snapshot and pre-write guards
+   * that must observe external filesystem edits).
+   */
+  fresh?: boolean;
+  /** Trim stdout before returning/caching (defaults to `false`). */
+  trim?: boolean;
+  /** Clock override for deterministic testing (defaults to `Date.now`). */
+  now?: () => number;
+  /**
+   * Namespace isolating non-snapshot callers (e.g. `lib/git.ts`) from
+   * `snapshotGitEnv` entries when supplying a custom `run`.
+   */
+  runnerKey?: string;
+  /** Custom status runner (defaults to `runGitCommandText`). */
+  run?: () => Promise<string>;
+}
+
+interface InFlightStatusEntry {
+  readonly promise: Promise<string>;
+  readonly generation: string;
+  readonly repoPath: string;
+  populateTtl: boolean;
+}
+
+interface CachedStatusEntry {
+  readonly output: string;
+  readonly completedAt: number;
+  readonly generation: string;
+  readonly repoPath: string;
+}
+
+interface CleanSnapshotEntry {
+  readonly headOid: string;
+  readonly treeSha: string;
+  readonly indexPath: string;
+  readonly indexFingerprint: string;
+  readonly generation: string;
+}
+
+let globalWriteGeneration = 0;
+const repoWriteGenerations = new Map<string, number>();
+const inFlightGitStatus = new Map<string, InFlightStatusEntry>();
+const gitStatusTtlCache = new Map<string, CachedStatusEntry>();
+const lastCleanSnapshots = new Map<string, CleanSnapshotEntry>();
+
+function normalizeRepoCachePath(repoPath: string): string {
+  const resolved = resolve(repoPath);
+  return hostPlatformOperatingSystem() === 'win32'
+    ? resolved.toLowerCase()
+    : resolved;
+}
+
+function getRepoGenerationKey(normalizedRepoPath: string): string {
+  return `${String(globalWriteGeneration)}:${String(repoWriteGenerations.get(normalizedRepoPath) ?? 0)}`;
+}
+
+/**
+ * Invalidates coalesced `git status` entries and clean-repo snapshot state for
+ * `repoPath` (or every repository when omitted). Any in-flight status started
+ * before invalidation will not populate the TTL cache when it settles, and
+ * callers arriving after invalidation start a fresh status command.
+ */
+export function invalidateGitStatusCache(repoPath?: string): void {
+  if (repoPath === undefined) {
+    globalWriteGeneration += 1;
+    repoWriteGenerations.clear();
+    inFlightGitStatus.clear();
+    gitStatusTtlCache.clear();
+    lastCleanSnapshots.clear();
+    return;
+  }
+  const normalized = normalizeRepoCachePath(repoPath);
+  if (
+    !repoWriteGenerations.has(normalized) &&
+    repoWriteGenerations.size >= REPO_WRITE_GENERATION_MAX_ENTRIES
+  ) {
+    globalWriteGeneration += 1;
+    repoWriteGenerations.clear();
+    inFlightGitStatus.clear();
+    gitStatusTtlCache.clear();
+    lastCleanSnapshots.clear();
+    return;
+  }
+  repoWriteGenerations.set(
+    normalized,
+    (repoWriteGenerations.get(normalized) ?? 0) + 1,
+  );
+  for (const [key, entry] of inFlightGitStatus) {
+    if (entry.repoPath === normalized) {
+      inFlightGitStatus.delete(key);
+    }
+  }
+  for (const [key, entry] of gitStatusTtlCache) {
+    if (entry.repoPath === normalized) {
+      gitStatusTtlCache.delete(key);
+    }
+  }
+  lastCleanSnapshots.delete(normalized);
+}
+
+/**
+ * Returns `true` when `args` invoke a Git command that may mutate checkout,
+ * index, or visible ref state (fail-safe: unrecognized commands return `true`).
+ * Private `refs/app/` turn-diff bookkeeping ref updates do not invalidate
+ * working-tree status or clean-snapshot state.
+ */
+export function isGitWriteSubcommand(args: readonly string[]): boolean {
+  let index = 0;
+  while (index < args.length) {
+    const token = args[index];
+    if (token === undefined) break;
+    if (token === '--version' || token === '-v') return false;
+    if (GLOBAL_GIT_VALUE_OPTIONS.has(token)) {
+      index += 2;
+      continue;
+    }
+    if (token.startsWith('-')) {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  const subcommand = args[index];
+  if (subcommand === undefined) return true;
+  if (PURE_READ_GIT_SUBCOMMANDS.has(subcommand)) return false;
+
+  const rest = args.slice(index + 1);
+  if (subcommand === 'hash-object') {
+    return rest.includes('-w') || rest.includes('--write');
+  }
+  if (subcommand === 'config') {
+    return (
+      !rest.some((arg) => CONFIG_READ_FLAGS.has(arg)) ||
+      rest.some((arg) => CONFIG_WRITE_FLAGS.has(arg))
+    );
+  }
+  if (subcommand === 'worktree') {
+    const firstNonOption = rest.find((arg) => !arg.startsWith('-'));
+    return firstNonOption !== 'list';
+  }
+  if (subcommand === 'stash') {
+    const firstNonOption = rest.find((arg) => !arg.startsWith('-'));
+    return firstNonOption !== 'list' && firstNonOption !== 'show';
+  }
+  if (subcommand === 'branch') {
+    const isList = rest.includes('--list') || rest.includes('--show-current');
+    const hasWriteFlag = rest.some(
+      (arg) =>
+        BRANCH_WRITE_FLAGS.has(arg) || arg.startsWith('--set-upstream-to='),
+    );
+    return !isList || hasWriteFlag;
+  }
+  if (subcommand === 'remote') {
+    if (
+      rest.length === 0 ||
+      rest.every((arg) => arg === '-v' || arg === '--verbose')
+    ) {
+      return false;
+    }
+    const firstNonOption = rest.find((arg) => !arg.startsWith('-'));
+    return firstNonOption !== 'get-url' && firstNonOption !== 'show';
+  }
+  if (subcommand === 'update-ref') {
+    let refIndex = 0;
+    while (refIndex < rest.length) {
+      const arg = rest[refIndex];
+      if (arg === undefined) return true;
+      if (arg === '--' || arg === '--end-of-options') {
+        refIndex += 1;
+        break;
+      }
+      if (arg === '-d' || arg === '--no-deref') {
+        refIndex += 1;
+        continue;
+      }
+      if (arg.startsWith('-')) return true;
+      break;
+    }
+    const targetRef = rest[refIndex];
+    return targetRef === undefined || !targetRef.startsWith('refs/app/');
+  }
+  return true;
+}
+
+function buildStatusCacheKey(
+  normalizedRepoPath: string,
+  gitArgs: readonly string[],
+  runnerKey: string,
+  trim: boolean,
+  env: NodeJS.ProcessEnv | undefined,
+): string {
+  const envEntries = env
+    ? Object.keys(env)
+        .filter((name) => /^(GIT_|LC_|LANG$)/i.test(name))
+        .sort()
+        .map((name) => [name, env[name] ?? null])
+    : null;
+  return JSON.stringify([
+    normalizedRepoPath,
+    runnerKey,
+    trim,
+    gitArgs,
+    envEntries,
+  ]);
+}
+
+function pruneGitStatusCache(nowMs: number): void {
+  if (gitStatusTtlCache.size < GIT_STATUS_CACHE_MAX_ENTRIES) return;
+  for (const [key, entry] of gitStatusTtlCache) {
+    const age = nowMs - entry.completedAt;
+    if (
+      entry.generation !== getRepoGenerationKey(entry.repoPath) ||
+      age < 0 ||
+      age >= GIT_STATUS_COALESCE_TTL_MS
+    ) {
+      gitStatusTtlCache.delete(key);
+    }
+  }
+  while (gitStatusTtlCache.size >= GIT_STATUS_CACHE_MAX_ENTRIES) {
+    const oldestKey = gitStatusTtlCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    gitStatusTtlCache.delete(oldestKey);
+  }
+}
+
+/**
+ * Coalesces concurrent `git status` calls for the same repository, arguments,
+ * and environment into a single in-flight subprocess, with optional short-TTL
+ * reuse invalidated by writes. Rejections propagate to every coalesced caller
+ * and are never cached.
+ */
+export function runCoalescedGitStatus(
+  repoPath: string,
+  gitArgs: readonly string[],
+  options: CoalescedGitStatusOptions = {},
+): Promise<string> {
+  if (!options.run && gitTreeSnapshotRuntime.signal?.aborted) {
+    return Promise.reject(new Error(ARCHIVED_GIT_DIFF_CANCELLED_MESSAGE));
+  }
+  const normalizedRepoPath = normalizeRepoCachePath(repoPath);
+  const ttlMs = options.ttlMs ?? GIT_STATUS_COALESCE_TTL_MS;
+  const fresh = options.fresh === true;
+  const trim = options.trim ?? false;
+  const now = options.now ?? Date.now;
+  const runnerKey = options.runnerKey ?? (options.run ? 'custom' : 'snapshot');
+  const effectiveEnv = options.run
+    ? options.env
+    : (options.env ?? snapshotGitEnv(options.attributes));
+  const cacheKey = buildStatusCacheKey(
+    normalizedRepoPath,
+    gitArgs,
+    runnerKey,
+    trim,
+    effectiveEnv,
+  );
+  const generation = getRepoGenerationKey(normalizedRepoPath);
+
+  if (!fresh && ttlMs > 0) {
+    const cached = gitStatusTtlCache.get(cacheKey);
+    if (cached) {
+      const age = now() - cached.completedAt;
+      if (cached.generation === generation && age >= 0 && age < ttlMs) {
+        return Promise.resolve(cached.output);
+      }
+      gitStatusTtlCache.delete(cacheKey);
+    }
+  }
+
+  if (!fresh) {
+    const existing = inFlightGitStatus.get(cacheKey);
+    if (existing) {
+      if (existing.generation === generation) {
+        if (ttlMs > 0) existing.populateTtl = true;
+        return existing.promise;
+      }
+      inFlightGitStatus.delete(cacheKey);
+    }
+  }
+
+  let rawPromise: Promise<string>;
+  try {
+    rawPromise = options.run
+      ? options.run()
+      : runGitCommandText({
+          repoPath,
+          gitArgs: [...gitArgs],
+          env: effectiveEnv ?? snapshotGitEnv(options.attributes),
+          trim,
+        });
+  } catch (error: unknown) {
+    return Promise.reject(
+      error instanceof Error ? error : new Error(String(error)),
+    );
+  }
+
+  const entryState = { populateTtl: ttlMs > 0 };
+  const cleanupInFlight = (): void => {
+    if (inFlightGitStatus.get(cacheKey)?.promise === tracked) {
+      inFlightGitStatus.delete(cacheKey);
+    }
+  };
+  const tracked: Promise<string> = rawPromise.then(
+    (output) => {
+      cleanupInFlight();
+      if (
+        entryState.populateTtl &&
+        getRepoGenerationKey(normalizedRepoPath) === generation
+      ) {
+        const completedAt = now();
+        pruneGitStatusCache(completedAt);
+        gitStatusTtlCache.set(cacheKey, {
+          output,
+          completedAt,
+          generation,
+          repoPath: normalizedRepoPath,
+        });
+      }
+      return output;
+    },
+    (error: unknown) => {
+      cleanupInFlight();
+      throw error;
+    },
+  );
+  const storedEntry: InFlightStatusEntry = {
+    promise: tracked,
+    generation,
+    repoPath: normalizedRepoPath,
+    get populateTtl(): boolean {
+      return entryState.populateTtl;
+    },
+    set populateTtl(value: boolean) {
+      entryState.populateTtl = value;
+    },
+  };
+  inFlightGitStatus.set(cacheKey, storedEntry);
+  return tracked;
+}
+
 export function setGitTreeSnapshotRuntime(
   runtime?: GitTreeSnapshotRuntime,
 ): void {
@@ -105,6 +541,7 @@ export function setGitTreeSnapshotRuntime(
       Promise.resolve(process.env.CANOPY_GIT_EXECUTABLE?.trim() || 'git'),
     environment: (): NodeJS.ProcessEnv => process.env,
   };
+  invalidateGitStatusCache();
 }
 
 export function archiveGitEnv(
@@ -311,7 +748,10 @@ async function runGitWithEnvAndInput(
 async function clearWorktreeOnlyIndexFlags(
   repoPath: string,
   env: NodeJS.ProcessEnv,
-): Promise<string[]> {
+): Promise<{
+  absentSkipWorktreePaths: string[];
+  hadWorktreeOnlyFlags: boolean;
+}> {
   const entries = await runGitWithEnv(repoPath, ['ls-files', '-v', '-z'], env);
   const parsedEntries = entries
     .split('\0')
@@ -366,7 +806,11 @@ async function clearWorktreeOnlyIndexFlags(
       `${paths.join('\0')}\0`,
     );
   }
-  return absentSkipWorktreePaths;
+  return {
+    absentSkipWorktreePaths,
+    hadWorktreeOnlyFlags:
+      assumeUnchangedPaths.length > 0 || skipWorktreeCandidates.length > 0,
+  };
 }
 
 async function runGit(
@@ -375,19 +819,6 @@ async function runGit(
   attributes: GitSnapshotAttributeOptions = {},
 ): Promise<string> {
   return runGitWithEnv(repoPath, args, snapshotGitEnv(attributes));
-}
-
-async function runGitRawText(
-  repoPath: string,
-  args: string[],
-  attributes: GitSnapshotAttributeOptions = {},
-): Promise<string> {
-  return runGitCommandText({
-    repoPath,
-    gitArgs: args,
-    env: snapshotGitEnv(attributes),
-    trim: false,
-  });
 }
 
 /**
@@ -963,7 +1394,7 @@ export async function assertWorktreeSnapshotSupported(
       ? '--ignore-submodules=none'
       : '--ignore-submodules=dirty';
   const [porcelainV1, porcelainV2] = await Promise.all([
-    runGitRawText(
+    runCoalescedGitStatus(
       repoPath,
       [
         'status',
@@ -972,9 +1403,9 @@ export async function assertWorktreeSnapshotSupported(
         '--untracked-files=no',
         ignoreSubmodules,
       ],
-      support.attributes,
+      { attributes: support.attributes, ttlMs: 0, fresh: true, trim: false },
     ),
-    runGitRawText(
+    runCoalescedGitStatus(
       repoPath,
       [
         // `reportsDirtySubmodule` reads Git's recursion from this status.
@@ -985,7 +1416,7 @@ export async function assertWorktreeSnapshotSupported(
         '--untracked-files=no',
         ignoreSubmodules,
       ],
-      support.attributes,
+      { attributes: support.attributes, ttlMs: 0, fresh: true, trim: false },
     ),
   ]);
 
@@ -1305,111 +1736,116 @@ export async function restoreIndexAndWorkingTreeSnapshot(args: {
   attributes?: GitSnapshotAttributeOptions;
 }): Promise<void> {
   const attributes = args.attributes ?? {};
-  await Promise.all([
-    assertGitObject(args.repoPath, args.headCommit, 'commit'),
-    assertGitObject(args.repoPath, args.indexSnapshotCommit, 'commit'),
-    assertGitObject(args.repoPath, args.worktreeSnapshotCommit, 'commit'),
-  ]);
-  if (attributes.attributeSource !== undefined) {
-    // The destination's own configuration (`includeIf`, for one) can add
-    // attributes its reference repository lacks. Its checkout ignored them
-    // (`scopedWorktreeAddLaunch`), so no filter has run; the caller rolls the
-    // destination back.
-    await assertNoExternalTransformingAttributeInTrees(
-      args.repoPath,
-      [
-        'HEAD',
-        args.headCommit,
-        args.indexSnapshotCommit,
-        args.worktreeSnapshotCommit,
-      ],
-      attributes.attributeSource,
-    );
-  }
-  if (args.preserveDescendantHead) {
-    const currentHead = await runGit(args.repoPath, ['rev-parse', 'HEAD']);
-    const mergeBase = await runGit(args.repoPath, [
-      'merge-base',
-      args.headCommit,
-      currentHead,
+  invalidateGitStatusCache(args.repoPath);
+  try {
+    await Promise.all([
+      assertGitObject(args.repoPath, args.headCommit, 'commit'),
+      assertGitObject(args.repoPath, args.indexSnapshotCommit, 'commit'),
+      assertGitObject(args.repoPath, args.worktreeSnapshotCommit, 'commit'),
     ]);
-    if (mergeBase !== args.headCommit) {
-      throw new Error(
-        `Local branch no longer contains archived commit ${args.headCommit.slice(0, 8)}.`,
+    if (attributes.attributeSource !== undefined) {
+      // The destination's own configuration (`includeIf`, for one) can add
+      // attributes its reference repository lacks. Its checkout ignored them
+      // (`scopedWorktreeAddLaunch`), so no filter has run; the caller rolls the
+      // destination back.
+      await assertNoExternalTransformingAttributeInTrees(
+        args.repoPath,
+        [
+          'HEAD',
+          args.headCommit,
+          args.indexSnapshotCommit,
+          args.worktreeSnapshotCommit,
+        ],
+        attributes.attributeSource,
       );
     }
-    if (currentHead !== args.headCommit) {
-      // Restore reuses a policy archive's branch only at the archived commit
-      // (`resolveRestoreBranch`); one that moved since must not reach the
-      // cherry-picks below, which read the in-tree attributes.
-      if (attributes.attributeSource !== undefined)
-        throw worktreeSnapshotRefusal(
-          GIT_CAPTURE_TRANSFORMING_ATTRIBUTE,
-          `Cannot restore an archive that ignores in-tree Git attributes onto a branch that moved past archived commit ${args.headCommit.slice(0, 8)}.`,
+    if (args.preserveDescendantHead) {
+      const currentHead = await runGit(args.repoPath, ['rev-parse', 'HEAD']);
+      const mergeBase = await runGit(args.repoPath, [
+        'merge-base',
+        args.headCommit,
+        currentHead,
+      ]);
+      if (mergeBase !== args.headCommit) {
+        throw new Error(
+          `Local branch no longer contains archived commit ${args.headCommit.slice(0, 8)}.`,
         );
-      let restoredIndexTree = `${currentHead}^{tree}`;
-      if (args.indexSnapshotCommit !== args.headCommit) {
-        await runGit(args.repoPath, [
-          ...getBytePreservingGitConfig(),
-          'cherry-pick',
-          '--no-commit',
-          args.indexSnapshotCommit,
-        ]);
-        restoredIndexTree = await runGit(args.repoPath, ['write-tree']);
       }
-      if (args.worktreeSnapshotCommit !== args.indexSnapshotCommit) {
-        await runGit(args.repoPath, [
-          ...getBytePreservingGitConfig(),
-          'cherry-pick',
-          '--no-commit',
-          args.worktreeSnapshotCommit,
-        ]);
-        await runGit(args.repoPath, [
-          ...getBytePreservingGitConfig(),
-          'read-tree',
-          '--reset',
-          restoredIndexTree,
-        ]);
+      if (currentHead !== args.headCommit) {
+        // Restore reuses a policy archive's branch only at the archived commit
+        // (`resolveRestoreBranch`); one that moved since must not reach the
+        // cherry-picks below, which read the in-tree attributes.
+        if (attributes.attributeSource !== undefined)
+          throw worktreeSnapshotRefusal(
+            GIT_CAPTURE_TRANSFORMING_ATTRIBUTE,
+            `Cannot restore an archive that ignores in-tree Git attributes onto a branch that moved past archived commit ${args.headCommit.slice(0, 8)}.`,
+          );
+        let restoredIndexTree = `${currentHead}^{tree}`;
+        if (args.indexSnapshotCommit !== args.headCommit) {
+          await runGit(args.repoPath, [
+            ...getBytePreservingGitConfig(),
+            'cherry-pick',
+            '--no-commit',
+            args.indexSnapshotCommit,
+          ]);
+          restoredIndexTree = await runGit(args.repoPath, ['write-tree']);
+        }
+        if (args.worktreeSnapshotCommit !== args.indexSnapshotCommit) {
+          await runGit(args.repoPath, [
+            ...getBytePreservingGitConfig(),
+            'cherry-pick',
+            '--no-commit',
+            args.worktreeSnapshotCommit,
+          ]);
+          await runGit(args.repoPath, [
+            ...getBytePreservingGitConfig(),
+            'read-tree',
+            '--reset',
+            restoredIndexTree,
+          ]);
+        }
+        return;
       }
-      return;
     }
-  }
 
-  await rewriteCheckoutForAttributes(args.repoPath, attributes);
-  await runGit(
-    args.repoPath,
-    [...getBytePreservingGitConfig(), 'reset', '--hard', args.headCommit],
-    attributes,
-  );
-  await runGit(
-    args.repoPath,
-    [
-      ...getBytePreservingGitConfig(),
-      'read-tree',
-      '--reset',
-      '-u',
-      args.worktreeSnapshotCommit,
-    ],
-    attributes,
-  );
-  if (attributes.attributeSource !== undefined) {
-    await installIndexWithoutStatData(
+    await rewriteCheckoutForAttributes(args.repoPath, attributes);
+    await runGit(
       args.repoPath,
-      args.indexSnapshotCommit,
+      [...getBytePreservingGitConfig(), 'reset', '--hard', args.headCommit],
       attributes,
     );
-    return;
+    await runGit(
+      args.repoPath,
+      [
+        ...getBytePreservingGitConfig(),
+        'read-tree',
+        '--reset',
+        '-u',
+        args.worktreeSnapshotCommit,
+      ],
+      attributes,
+    );
+    if (attributes.attributeSource !== undefined) {
+      await installIndexWithoutStatData(
+        args.repoPath,
+        args.indexSnapshotCommit,
+        attributes,
+      );
+      return;
+    }
+    await runGit(
+      args.repoPath,
+      [
+        ...getBytePreservingGitConfig(),
+        'read-tree',
+        '--reset',
+        args.indexSnapshotCommit,
+      ],
+      attributes,
+    );
+  } finally {
+    invalidateGitStatusCache(args.repoPath);
   }
-  await runGit(
-    args.repoPath,
-    [
-      ...getBytePreservingGitConfig(),
-      'read-tree',
-      '--reset',
-      args.indexSnapshotCommit,
-    ],
-    attributes,
-  );
 }
 
 async function getGitDir(repoPath: string): Promise<string> {
@@ -1442,22 +1878,149 @@ async function cleanupTempIndex(indexPath: string): Promise<void> {
   ]);
 }
 
+function parseCleanWorkingTreeHeadOid(
+  porcelainV2BranchZ: string,
+): string | null {
+  let headOid: string | null = null;
+  for (const record of porcelainV2BranchZ.split('\0')) {
+    if (record.length === 0) continue;
+    if (!record.startsWith('# ')) {
+      return null;
+    }
+    if (record.startsWith('# branch.oid ')) {
+      const candidate = record.slice('# branch.oid '.length);
+      if (GIT_OBJECT_ID_RE.test(candidate)) {
+        headOid = candidate;
+      }
+    }
+  }
+  return headOid;
+}
+
+async function probeCleanWorkingTreeHeadOid(
+  repoPath: string,
+): Promise<string | null> {
+  try {
+    const output = await runCoalescedGitStatus(
+      repoPath,
+      [...getBytePreservingGitConfig(), ...CLEAN_WORKING_TREE_STATUS_ARGS],
+      {
+        env: { ...archiveGitEnv(), GIT_OPTIONAL_LOCKS: '0' },
+        ttlMs: 0,
+        fresh: true,
+        trim: false,
+      },
+    );
+    return parseCleanWorkingTreeHeadOid(output);
+  } catch (error: unknown) {
+    if (gitTreeSnapshotRuntime.signal?.aborted) {
+      throw error;
+    }
+    return null;
+  }
+}
+
+async function readIndexStatFingerprint(
+  indexPath: string,
+): Promise<string | null> {
+  try {
+    const info = await stat(indexPath, { bigint: true });
+    return `${String(info.dev)}:${String(info.ino)}:${String(info.size)}:${String(info.mtimeNs)}:${String(info.ctimeNs)}`;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveHeadCommitAndTree(
+  repoPath: string,
+): Promise<{ headOid: string; headTreeSha: string } | null> {
+  try {
+    const output = await runGit(repoPath, [
+      'rev-parse',
+      'HEAD^{commit}',
+      'HEAD^{tree}',
+    ]);
+    const lines = output.split(/\r?\n/);
+    const headOid = lines[0]?.trim() ?? '';
+    const headTreeSha = lines[1]?.trim() ?? '';
+    if (GIT_OBJECT_ID_RE.test(headOid) && GIT_OBJECT_ID_RE.test(headTreeSha)) {
+      return { headOid, headTreeSha };
+    }
+    return null;
+  } catch (error: unknown) {
+    if (gitTreeSnapshotRuntime.signal?.aborted) {
+      throw error;
+    }
+    return null;
+  }
+}
+
+function recordCleanSnapshot(
+  normalizedRepoPath: string,
+  entry: CleanSnapshotEntry,
+): void {
+  if (
+    !lastCleanSnapshots.has(normalizedRepoPath) &&
+    lastCleanSnapshots.size >= CLEAN_SNAPSHOT_CACHE_MAX_ENTRIES
+  ) {
+    const oldestKey = lastCleanSnapshots.keys().next().value;
+    if (oldestKey !== undefined) {
+      lastCleanSnapshots.delete(oldestKey);
+    }
+  }
+  lastCleanSnapshots.set(normalizedRepoPath, entry);
+}
+
 export async function captureWorkingTreeSha(
   repoPath: string,
   attributes: GitSnapshotAttributeOptions = {},
 ): Promise<string> {
+  const normalizedRepoPath = normalizeRepoCachePath(repoPath);
+  const canUseCleanFastPath = attributes.attributeSource === undefined;
+  const generationBefore = getRepoGenerationKey(normalizedRepoPath);
+
+  if (canUseCleanFastPath) {
+    const cached = lastCleanSnapshots.get(normalizedRepoPath);
+    if (cached) {
+      if (cached.generation === generationBefore) {
+        const [cleanHeadOid, currentIndexFp] = await Promise.all([
+          probeCleanWorkingTreeHeadOid(repoPath),
+          readIndexStatFingerprint(cached.indexPath),
+        ]);
+        if (
+          cleanHeadOid !== null &&
+          cleanHeadOid === cached.headOid &&
+          currentIndexFp !== null &&
+          currentIndexFp === cached.indexFingerprint &&
+          getRepoGenerationKey(normalizedRepoPath) === generationBefore
+        ) {
+          return cached.treeSha;
+        }
+      }
+      lastCleanSnapshots.delete(normalizedRepoPath);
+    }
+  }
+
   const indexPath = join(tmpdir(), `canopy-idx-${randomUUID()}`);
-  const gitDir = await getGitDir(repoPath);
+  const [gitDir, repoIndexPath] = await Promise.all([
+    getGitDir(repoPath),
+    getGitPath(repoPath, 'index'),
+  ]);
   const env = buildGitEnv(indexPath, repoPath, gitDir, attributes);
-  const repoIndexPath = await getGitPath(repoPath, 'index');
 
   try {
     let absentSkipWorktreePaths: string[] = [];
+    let indexFpBefore: string | null = null;
+    let canRecordCleanSnapshot = false;
     if (await pathExists(repoIndexPath)) {
       // Git rehashes entries no older than the index file's own mtime. A copy
       // gets a new mtime, so keep the source's: same-size edits made in the
       // same timestamp tick as its last write would otherwise look clean. Read
       // it before copying, so a concurrent rewrite only makes it older.
+      if (canUseCleanFastPath) {
+        indexFpBefore = await readIndexStatFingerprint(repoIndexPath);
+        canRecordCleanSnapshot = indexFpBefore !== null;
+      }
       const sourceIndex = await stat(repoIndexPath);
       await copyFile(repoIndexPath, indexPath);
       await utimes(indexPath, sourceIndex.atime, sourceIndex.mtime);
@@ -1467,6 +2030,7 @@ export async function captureWorkingTreeSha(
         env,
       );
       if (unmergedEntries.length > 0) {
+        canRecordCleanSnapshot = false;
         // A conflicted index cannot be written as a tree. Seed from HEAD and
         // let add --all collapse the working copy back to stage-zero entries.
         await runGitWithEnv(
@@ -1478,10 +2042,11 @@ export async function captureWorkingTreeSha(
         // Clear only flags that can hide on-disk edits. Rebuilding via
         // write-tree/read-tree would discard the copied index's stat cache and
         // force every snapshot caller to rehash the entire worktree.
-        absentSkipWorktreePaths = await clearWorktreeOnlyIndexFlags(
-          repoPath,
-          env,
-        );
+        const flagResult = await clearWorktreeOnlyIndexFlags(repoPath, env);
+        absentSkipWorktreePaths = flagResult.absentSkipWorktreePaths;
+        if (flagResult.hadWorktreeOnlyFlags) {
+          canRecordCleanSnapshot = false;
+        }
         const autocrlf = await runGitWithEnv(
           repoPath,
           ['config', '--default', 'false', '--get', 'core.autocrlf'],
@@ -1492,6 +2057,7 @@ export async function captureWorkingTreeSha(
           autocrlf === 'input' ||
           attributes.attributeSource !== undefined
         ) {
+          canRecordCleanSnapshot = false;
           // A copied stat-clean index may still point at a blob normalized
           // under the checkout's own attributes or autocrlf. Re-read its tree
           // with byte-preserving config so the subsequent add must hash the
@@ -1536,6 +2102,32 @@ export async function captureWorkingTreeSha(
       ].join('\0')}\0`,
     );
     const treeSha = await runGitWithEnv(repoPath, ['write-tree'], env);
+
+    if (
+      canRecordCleanSnapshot &&
+      indexFpBefore !== null &&
+      getRepoGenerationKey(normalizedRepoPath) === generationBefore
+    ) {
+      const [headInfo, indexFpAfter] = await Promise.all([
+        resolveHeadCommitAndTree(repoPath),
+        readIndexStatFingerprint(repoIndexPath),
+      ]);
+      if (
+        headInfo !== null &&
+        headInfo.headTreeSha === treeSha &&
+        indexFpAfter === indexFpBefore &&
+        getRepoGenerationKey(normalizedRepoPath) === generationBefore
+      ) {
+        recordCleanSnapshot(normalizedRepoPath, {
+          headOid: headInfo.headOid,
+          treeSha,
+          indexPath: repoIndexPath,
+          indexFingerprint: indexFpAfter,
+          generation: generationBefore,
+        });
+      }
+    }
+
     return treeSha;
   } finally {
     await cleanupTempIndex(indexPath);
@@ -1547,6 +2139,12 @@ export async function diffTreeObjects(
   startTree: string,
   endTree: string,
 ): Promise<ChangedFileInfo[]> {
+  if (gitTreeSnapshotRuntime.signal?.aborted) {
+    throw new Error(ARCHIVED_GIT_DIFF_CANCELLED_MESSAGE);
+  }
+  if (startTree === endTree && GIT_OBJECT_ID_RE.test(startTree)) {
+    return [];
+  }
   const startTreeRef = `${startTree}^{tree}`;
   const endTreeRef = `${endTree}^{tree}`;
 

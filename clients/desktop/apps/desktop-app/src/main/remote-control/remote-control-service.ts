@@ -15,13 +15,17 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import {
   DEVICE_RELAY_FEATURE_DEVICE_KIND,
+  DEVICE_RELAY_FEATURE_LIVE_SHARE,
   deviceKindOrDefault,
   type DeviceKind,
   type DevicePlatform,
   type DeviceRelayDeviceInfo,
   type DeviceRelayTokenResponse,
 } from '@canopy/protocol/device-relay';
-import { wakeLockHolder, wakeLockHolderKey } from '@canopy/core-runtime';
+import {
+  wakeLockHolder,
+  wakeLockHolderKey,
+} from '@canopy/core-runtime/power/wake-lock-policy';
 import { getRemoteChannelDisposition } from '@canopy/desktop-shared/remote-control/channel-dispositions';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import {
@@ -92,6 +96,7 @@ import {
   RemoteHostSession,
   type RemoteSecretRequestPort,
 } from './host/host-session';
+import type { ControllerBotIdentityRead } from './host/controller-bot-identity';
 import type { MainWindowPushSource } from './host/main-window-pushes';
 import type { RemoteUploadStore } from './host/uploads';
 import { TunnelBudget, TunnelDialer } from './host/tunnel-dialer';
@@ -172,6 +177,8 @@ export interface McpSignInListener {
 export interface RemoteRelayFactoryOptions {
   fetchToken: () => Promise<DeviceRelayTokenResponse>;
   deviceInfo: () => DeviceRelayDeviceInfo;
+  /** What this device serves beyond relaying (`live-share`, CAN-10120). */
+  features: () => readonly string[];
   onStatusChange: (status: RelayConnectionStatus, detail?: string) => void;
   onPeersChange: () => void;
   onDiagnostic: (diagnostic: RelayClientDiagnostic) => void;
@@ -186,7 +193,23 @@ export interface RemoteInventorySyncChange {
   deletePendingForUserIds: readonly string[];
 }
 
+/**
+ * Live share's host side as Remote Control's relay carries it (CAN-10120).
+ * Remote Control's "Allow incoming" does not gate it (D4): the relay runs
+ * while this computer hosts live shares, advertises `live-share`, and hands
+ * the live-share traffic to the attached transport, which shares nothing
+ * with paired controllers.
+ */
+export interface RemoteLiveShareHosting {
+  /** Whether this computer hosts live shares now. */
+  hosting(): boolean;
+  /** Serves live-share viewers over one relay; returns the detach. */
+  attach(relay: RemoteRelay, identity: () => DeviceKeyPair): () => void;
+}
+
 export interface RemoteControlServiceDeps {
+  /** Live share hosting over the same relay (CAN-10120); absent in tests. */
+  liveShare?: RemoteLiveShareHosting;
   recordPairing?: PairingTelemetryRecorder;
   /** Host product events (`remote_control:*`); bounded values only. */
   recordTelemetry?: RemoteControlTelemetryRecorder;
@@ -221,6 +244,28 @@ export interface RemoteControlServiceDeps {
    */
   wakeLock?: RemoteWakeLock;
   deviceName: () => string;
+  /**
+   * The Orchestrator's custom name for a phone's hello (CAN-10102). `read`
+   * answers from the Bots registry as last read, undefined without a custom
+   * name; `refresh` re-reads it when a phone's session opens, so a rename
+   * shows by the phone's next hello. Absent, phones show "Orchestrator".
+   */
+  orchestratorName?: {
+    readonly read: () => string | undefined;
+    readonly refresh: () => void;
+  };
+  /**
+   * A chat's Bot for a phone's `chat:get-state`, from the Bots registry as
+   * `orchestratorName.refresh` last loaded it. Absent, phones get no Bot
+   * identity and fall back to their own marks.
+   */
+  chatBotIdentity?: ControllerBotIdentityRead;
+  /**
+   * The Orchestrator's Primary chat ID a person's send may address, null
+   * while the Bots experiment is off, for a phone's `bots:list`. Absent,
+   * phones read null and open a new Orchestrator chat.
+   */
+  orchestratorPrimaryChatId?: () => Promise<string | null>;
   platform: DevicePlatform;
   /** Called when whether paired computers may update this one changes. */
   onRemoteUpdatesAllowedChange?: () => void;
@@ -291,6 +336,8 @@ export interface RemoteControlServiceDeps {
      * sends keep the system instructions they carry (CAN-9188).
      */
     fullControl: boolean,
+    /** The controller's kind: a browser's voice calls open quietly. */
+    controllerKind: DeviceKind,
   ) => Promise<HostBridge>;
   /**
    * Releases the queued-message edit holds a closed session took
@@ -642,6 +689,8 @@ export class RemoteControlService {
   private relay: RemoteRelay | null = null;
   private sessions: RemoteSessionManager | null = null;
   private relayAccount: string | null = null;
+  /** Detaches the live-share host transport from the running relay. */
+  private liveShareDetach: (() => void) | null = null;
   /** Every key `relayAccount`'s account was known by when last checked. */
   private relayAccountKeys: ReadonlySet<string> = new Set();
   private hostWakeLockHeld = false;
@@ -868,7 +917,8 @@ export class RemoteControlService {
       (settings.allowIncoming ||
         settings.pairedHosts.length > 0 ||
         this.discoveryUntil > this.now() ||
-        this.pairingInProgress());
+        this.pairingInProgress() ||
+        this.deps.liveShare?.hosting() === true);
     if (wanted && account !== null && !this.relay) {
       await this.startRelay(account);
     } else if (!wanted && this.relay) {
@@ -1064,6 +1114,10 @@ export class RemoteControlService {
     const relay = this.deps.createRelay({
       fetchToken: () => this.deps.fetchToken(identity.deviceId),
       deviceInfo: () => this.deviceInfo(),
+      features: () =>
+        this.deps.liveShare?.hosting() === true
+          ? [DEVICE_RELAY_FEATURE_LIVE_SHARE]
+          : [],
       onStatusChange: (status, detail) => {
         if (status !== this.relayStatus) {
           this.deps.log?.('Remote control relay status changed', {
@@ -1115,6 +1169,8 @@ export class RemoteControlService {
     this.sessions.onSessionStateChange((session, state) =>
       this.handleSessionStateChange(session, state),
     );
+    this.liveShareDetach =
+      this.deps.liveShare?.attach(relay, () => identity) ?? null;
     relay.start();
   }
 
@@ -1219,6 +1275,8 @@ export class RemoteControlService {
     if (this.pairingInProgress()) this.cancelOutgoing();
     this.sessions?.dispose();
     this.sessions = null;
+    this.liveShareDetach?.();
+    this.liveShareDetach = null;
     for (const timer of this.presenceGraceTimers.values()) clearTimeout(timer);
     this.presenceGraceTimers.clear();
     this.relay?.stop();
@@ -2377,6 +2435,8 @@ export class RemoteControlService {
               this.webPreviewBudget(attributedDeviceId).limits.maxStreams,
           }
         : {};
+    // Before the phone's hello, which names its Orchestrator (CAN-10102).
+    if (grant.kind === 'mobile') this.deps.orchestratorName?.refresh();
     // Every window of the session takes and releases edit holds as one owner.
     const holdOwner = `remote-session:${randomUUID()}`;
     const hostSession = new RemoteHostSession({
@@ -2398,6 +2458,7 @@ export class RemoteControlService {
             grant.kindAuthenticated &&
             grant.rootDeviceId === null &&
             !hostSession.isOneWindow,
+          grant.kind,
         ),
       onAppAdvisorWindowState: (state): void => appAdvisor?.applyState(state),
       mainWindowPushes: this.deps.mainWindowPushes,
@@ -2415,6 +2476,14 @@ export class RemoteControlService {
         name: this.deps.deviceName(),
         platform: this.deps.platform,
       }),
+      orchestratorName: (): string | undefined =>
+        this.deps.orchestratorName?.read(),
+      ...(this.deps.chatBotIdentity
+        ? { chatBotIdentity: this.deps.chatBotIdentity }
+        : {}),
+      ...(this.deps.orchestratorPrimaryChatId
+        ? { orchestratorPrimaryChatId: this.deps.orchestratorPrimaryChatId }
+        : {}),
       relayQueuedBytes: (): number | undefined => this.relay?.queuedBytes,
       onClose: (reason): void => {
         // Its holds go with it, however it ends: a disconnect, a crashed
@@ -3125,6 +3194,19 @@ export class RemoteControlService {
     return (await this.ensureIdentity()).deviceId;
   }
 
+  /**
+   * This computer's relay identity and device info, for a live-share viewer
+   * connection of its own (CAN-10120): the same key, so the relay attests
+   * the same device the token names.
+   */
+  async liveShareViewerIdentity(): Promise<{
+    identity: DeviceKeyPair;
+    deviceInfo: () => DeviceRelayDeviceInfo;
+  }> {
+    const identity = await this.ensureIdentity();
+    return { identity, deviceInfo: () => this.deviceInfo() };
+  }
+
   /** Whether this computer holds a pairing with a hosted controller. */
   hasHostedController(): boolean {
     return (
@@ -3423,6 +3505,8 @@ export class RemoteControlService {
       onSessionEnded: (reason): void => {
         signIns?.closeAll();
         mcpSignIns?.closeAll();
+        // The ended session's pickers and waiting reveals no longer apply.
+        this.deps.windows.endSession?.(host.deviceId);
         if (reason === 'released') this.webPreviews?.close(host.deviceId);
         this.deps.log?.('Remote control host connection ended', { reason });
       },

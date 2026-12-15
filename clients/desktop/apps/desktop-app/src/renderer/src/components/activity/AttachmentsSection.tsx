@@ -156,8 +156,7 @@ function AuthenticatedAttachmentsSection({
 }: ActivitySectionRenderProps & {
   readonly gate: DesktopFilesGuestGate;
 }): JSX.Element {
-  // Read-only scopes (the shared-container recipient) list and open the
-  // published attachments without import, drop, mention, reveal or delete.
+  // Read-only scopes list and open the attachments without import, drop, mention, reveal or delete.
   const readOnly = useWorkspaceIsReadOnly();
   const key = `${projectId}/${worktreeId}`;
   const frameless = useActivitySectionChrome() === 'frameless';
@@ -312,8 +311,8 @@ function AuthenticatedAttachmentsSection({
         const attachment = byFilename.get(row.id);
         if (attachment === undefined) return undefined;
         const size = formatByteSize(attachment.sizeBytes);
-        // A shared container's copy carries no creation time: the row then
-        // shows the size alone, not "Invalid Date".
+        // An attachment without a creation time shows the size alone, not
+        // "Invalid Date".
         const created = new Date(attachment.createdAt);
         if (Number.isNaN(created.getTime())) return size;
         const date = created.toLocaleDateString(undefined, {
@@ -355,7 +354,7 @@ function AuthenticatedAttachmentsSection({
           }
         : {}),
       // Images and videos open in the in-app viewer; known document types
-      // in their default app (OPENS_IN_DEFAULT_APP). A read-only folder (a shared container's sealed copy)
+      // in their default app (OPENS_IN_DEFAULT_APP). A read-only folder
       // may not hand a file to another app, and the app's file viewer has
       // no root for that folder to read it through, so there only media
       // opens; a document shows its preview on hover instead.

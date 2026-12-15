@@ -54,6 +54,7 @@ export interface GitHubPullRequestOctokit {
       title?: string;
       body?: string;
       base?: string;
+      state?: 'closed' | 'open';
     }): Promise<{ data: { html_url: string } }>;
     list(params: {
       owner: string;
@@ -62,6 +63,20 @@ export interface GitHubPullRequestOctokit {
       state: 'open';
       per_page: number;
     }): Promise<{ data: readonly { number: number; html_url: string }[] }>;
+    requestReviewers(params: {
+      owner: string;
+      repo: string;
+      pull_number: number;
+      reviewers?: string[];
+    }): Promise<{ data: { number: number; html_url: string } }>;
+  };
+  issues: {
+    setLabels(params: {
+      owner: string;
+      repo: string;
+      issue_number: number;
+      labels?: string[];
+    }): Promise<{ data: unknown }>;
   };
   /** GitHub's `data` member; each caller reads what it needs from it. */
   graphql(query: string, variables: Record<string, unknown>): Promise<unknown>;

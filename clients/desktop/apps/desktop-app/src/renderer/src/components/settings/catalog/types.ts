@@ -61,6 +61,8 @@ export interface SettingsSearchFacts {
   readonly memorySync: boolean;
   /** Labs › Steer by default is on, so Models shows its Composer section. */
   readonly steerByDefault: boolean;
+  /** Permissions shows its Bots section (`useBotAlwaysAllowSettingShown`). */
+  readonly bots: boolean;
   /** Labs experiments main has confirmed as listed, by id. */
   readonly labs: ReadonlySet<string>;
   /** Apps found on this computer for "Open in", by id. */

@@ -9,10 +9,10 @@ import {
   type CoreClientToolsUnregisterResult,
   type InterfaceToolName,
 } from '@canopy/protocol/canopy-core';
-import type {
-  AppAdvisorRendererToolCancellation,
-  AppAdvisorRendererToolRequest,
-  PipelineEditorRendererToolRequest,
+import {
+  type AppAdvisorRendererToolCancellation,
+  type AppAdvisorRendererToolRequest,
+  type PipelineEditorRendererToolRequest,
 } from '@canopy/desktop-shared/types';
 import {
   createDesktopInterfaceLeases,
@@ -22,14 +22,13 @@ import {
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createCoreOperationAdapter } from '../../core-operation-adapter';
+import { createCoreOperationAdapter } from '../../../../__tests__/local-core-operation-adapter';
 import { createDesktopRuntime } from '../../desktop-runtime';
 import { createInterimInMemoryBindingProvider } from '../../renderer-relay/interim-in-memory-binding';
 import {
   createRendererRelay,
   type RendererRelayEvent,
 } from '../../renderer-relay/relay';
-
 type LeaseEvent = 'did-navigate' | 'render-process-gone' | 'destroyed';
 
 class FakeWebContents implements InterfaceLeaseWebContents {

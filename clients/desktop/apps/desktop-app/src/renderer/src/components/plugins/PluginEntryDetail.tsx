@@ -25,7 +25,10 @@ import {
 import { CuratedMcpConnectionDetail } from './CuratedMcpConnectionDetail';
 import { MarketplaceSkillDetail } from '../share/MarketplaceSkillDetail';
 import { flattenMcpServerRows } from '@canopy/desktop-shared/lib/mcp-server-rows';
-import { PluginDetailView } from '../pages/PluginDetailView';
+import {
+  PluginDetailView,
+  type OfficialCodexAdd,
+} from '../pages/PluginDetailView';
 import { SharedSkillDetailModal } from '../pages/SkillsTab';
 import { InstalledSkillDetail } from '../skills/InstalledSkillDetail';
 import {
@@ -118,6 +121,7 @@ import {
 import {
   marketplaceDisplayName,
   pluginStandInCandidate,
+  scannedAppConnectors,
   type MarketplaceShareAction,
 } from '@canopy/ui-shared/lib';
 import { applyPluginUpdateToMarketplaceCaches } from '../../hooks/useMarketplaceList';
@@ -160,6 +164,10 @@ import type { AccountMcpDetailSignIn } from '../mcp/useAccountMcpActionRequests'
 import { accountMcpConnectionKey } from '@/hooks/useAccountMcpActions';
 import { pluginHarnessSupport } from '@/lib/tryItRuntime';
 import {
+  loadedHarnessCompatibility,
+  officialCodexListing,
+} from '@/lib/pluginInstallStatus';
+import {
   buildTryItPrompt,
   CURATED_MCP_TRY_IT_SOURCE_ID,
   LOCAL_MCP_TRY_IT_SOURCE_ID,
@@ -192,6 +200,7 @@ import {
   type SharedPluginSummary,
 } from '@canopy/protocol/plugins';
 import { computePluginShareableRef } from '@/hooks/useUnifiedTableData';
+import { ownShareRefKeys } from '@canopy/execution-engine/plugin-refs';
 import type { WorkspaceTemplateShareSummary } from '@canopy/protocol/workspace-templates';
 import {
   SharedAgentLayoutDetail,
@@ -233,6 +242,11 @@ export interface PluginEntryDetailProps {
   presentation?: 'modal' | 'page';
   /** Opens the add/configuration flow immediately when the card CTA initiated it. */
   initialIntent?: 'view' | 'add';
+  /** Set where the host can add official Codex plugins (CAN-7546). */
+  officialCodexAdd?: Pick<OfficialCodexAdd, 'refresh'> & {
+    /** The person clicked Add on the tile that opened this page. */
+    readonly startNow: boolean;
+  };
   mcpTarget?: PluginMcpNavigationTarget;
   /**
    * The entry's Share: the host's share flow for a resolved target (a plugin,
@@ -807,6 +821,7 @@ function PluginEntryDetailContent({
   entry,
   presentation = 'modal',
   initialIntent = 'view',
+  officialCodexAdd,
   mcpTarget,
   shareAction,
   preferCatalogDetail = false,
@@ -883,21 +898,26 @@ function PluginEntryDetailContent({
   // Local overrides: an install or compatibility toggle re-renders the
   // detail immediately, while the shared cache write below keeps every other
   // surface (row states, install counters) in agreement.
-  const [pluginOverride, setPluginOverride] = useState<PluginInfo | null>(null);
+  const [updatedPlugin, setUpdatedPlugin] = useState<PluginInfo | null>(null);
   const [pluginAddOpen, setPluginAddOpen] = useState(false);
+  // One click, one Add: a refresh can drop the row and a later one bring it
+  // back, and the page must not start again then (CAN-7546).
+  const officialAddStarted = useRef(false);
   const [curatedEditorOpen, setCuratedEditorOpen] = useState(false);
   const [curatedDetailBusy, setCuratedDetailBusy] = useState(false);
-  const activeEntryId = useRef<string | null>(null);
+  // The host mounts one detail per opened item. The item's own id can change
+  // while it is open: an uninstalled plugin goes back to its listing's name.
+  const detailOpen = useRef(false);
   useLayoutEffect(() => {
-    activeEntryId.current = entry.id;
+    detailOpen.current = true;
     return (): void => {
-      activeEntryId.current = null;
+      detailOpen.current = false;
     };
-  }, [entry.id]);
+  }, []);
   // A Status row's uninstall may end after the user opened another detail;
   // it closes only the detail that started it (CAN-7362).
   const closeAfterUninstall = (): void => {
-    if (activeEntryId.current === entry.id) onClose();
+    if (detailOpen.current) onClose();
   };
   const [selectedAccountConnectionId, setSelectedAccountConnectionId] =
     useState<string | null | undefined>(undefined);
@@ -1051,6 +1071,10 @@ function PluginEntryDetailContent({
     () => resolvePlugin(marketplaces, ref),
     [marketplaces, ref],
   );
+  // An update renames the row it belongs to; it says nothing of a row that has
+  // since moved on, such as the listing an uninstalled plugin went back to.
+  const pluginOverride =
+    updatedPlugin?.name === resolved?.plugin.name ? updatedPlugin : null;
   const catalogReadComponent = useMemo(():
     | PluginDetailReadComponent
     | undefined => {
@@ -1092,8 +1116,15 @@ function PluginEntryDetailContent({
     );
     if (!shareableRef) return undefined;
     const refKey = getShareablePluginRefKey(shareableRef);
-    return ownSharedPlugins.find(
-      (share) => share.canDelete === true && share.refKey === refKey,
+    // An older share named it by its own name (CAN-10032).
+    const refKeys = ownShareRefKeys(
+      pluginOverride ?? resolved.plugin,
+      resolved.marketplace,
+    );
+    const own = ownSharedPlugins.filter((share) => share.canDelete === true);
+    return (
+      own.find((share) => share.refKey === refKey) ??
+      own.find((share) => refKeys.includes(share.refKey))
     );
   }, [ownSharedPlugins, pluginOverride, resolved]);
 
@@ -1753,7 +1784,7 @@ function PluginEntryDetailContent({
     marketplacePluginName: string,
     updated: PluginInfo,
   ): void => {
-    setPluginOverride(updated);
+    setUpdatedPlugin(updated);
     // Keyed by the ORIGINAL marketplace plugin name: a provider install can
     // rename the returned plugin, and the cache row is still filed under the
     // name the marketplace advertises.
@@ -1860,16 +1891,26 @@ function PluginEntryDetailContent({
       discovery: customizeLogoPlate,
       notAddedYet,
     });
+    const codexListing = officialCodexListing(
+      officialCodexAdd !== undefined,
+      resolved.marketplace,
+      currentPlugin,
+    );
+    // An official Codex listing stays here until it is added: the full page
+    // reads a status Codex hasn't stated as Installed.
     const showCatalog =
       catalogFirst &&
-      mcpTarget === undefined &&
-      initialIntent === 'view' &&
-      !pluginAddOpen &&
-      notAddedYet;
+      notAddedYet &&
+      (codexListing !== undefined ||
+        (mcpTarget === undefined &&
+          initialIntent === 'view' &&
+          !pluginAddOpen));
     const providerAdd =
       customizeLogoPlate &&
       !currentPlugin.externalSource &&
-      (currentPlugin.curated === true || currentPlugin.builtIn === true);
+      (currentPlugin.curated === true ||
+        currentPlugin.builtIn === true ||
+        codexListing !== undefined);
     // The preview and an opened member belong to this source; a refresh that
     // changes it under the same entry drops both.
     const catalogSource = catalogSourceKey(currentPlugin, resolved.marketplace);
@@ -1947,6 +1988,27 @@ function PluginEntryDetailContent({
                         entry={shown}
                         checking={checking}
                         notAddedYet={notAddedYet}
+                        source={{
+                          marketplace: {
+                            name: marketplaceDisplayName(
+                              resolved.marketplace.name,
+                            ),
+                            onOpen: openSource(resolved.marketplace.id),
+                          },
+                          compatibility: loadedHarnessCompatibility(
+                            currentPlugin,
+                            shown.harnessCompatibility,
+                          ),
+                          appConnectors:
+                            preview?.rootApp === true
+                              ? true
+                              : (preview?.apps?.length ?? 0) ||
+                                scannedAppConnectors(
+                                  currentPlugin.facets.codex?.details ??
+                                    currentPlugin.details,
+                                ),
+                        }}
+                        onOpenEntryId={onOpenEntry}
                       />
                       {installError}
                     </>
@@ -2011,6 +2073,23 @@ function PluginEntryDetailContent({
               ? { standIn: pluginStandInCandidate(entry.chatGptAppStandIn) }
               : {})}
             autoInstall={initialIntent === 'add' || pluginAddOpen}
+            {...(officialCodexAdd && codexListing
+              ? {
+                  officialCodexAdd: {
+                    listing: codexListing,
+                    refresh: officialCodexAdd.refresh,
+                    takeStart: (): boolean => {
+                      if (
+                        !officialCodexAdd.startNow ||
+                        officialAddStarted.current
+                      )
+                        return false;
+                      officialAddStarted.current = true;
+                      return true;
+                    },
+                  },
+                }
+              : {})}
             plugin={currentPlugin}
             renderProviderCatalog={
               showCatalog && providerAdd
@@ -2746,8 +2825,7 @@ function PluginEntryDetailContent({
           onDeleted={(): void => {
             // The Delete may outlive its management section, but must not
             // navigate away from a different detail the user has opened.
-            if (activeEntryId.current === entry.id)
-              (onNavigateBack ?? onClose)();
+            if (detailOpen.current) (onNavigateBack ?? onClose)();
           }}
         />
       </>

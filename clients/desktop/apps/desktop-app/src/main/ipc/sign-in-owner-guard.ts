@@ -50,9 +50,13 @@ export function holdOpenCodeSignInStarts(sender: WebContents): () => void {
   };
 }
 
-/** Whether another window's OpenCode setup holds `sender`'s OpenCode start. */
+/**
+ * Whether another window's OpenCode setup holds `sender`'s OpenCode start.
+ * A pending hold stays effective until its `finally` releases it, even if a
+ * remote bridge closes while its daemon disconnect/connect settles.
+ */
 export function openCodeSetupHeldByAnother(sender: WebContents): boolean {
   return Array.from(openCodeSetupHolds.values()).some(
-    (holder) => holder !== sender && !holder.isDestroyed(),
+    (holder) => holder !== sender,
   );
 }

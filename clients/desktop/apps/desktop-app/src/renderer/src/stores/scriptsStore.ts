@@ -1,4 +1,6 @@
 import { create } from 'zustand';
+import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
+import { toAppError } from '@canopy/protocol/app-errors';
 import type {
   ScriptCompleteEvent,
   ScriptDescriptor,
@@ -16,6 +18,7 @@ import {
   extractDevServerHits,
   type DevServerHit,
 } from '@/lib/scriptDevServerDetection';
+import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
 import {
   applyBatchToRunsMap,
   createIdleOutputBuffer,
@@ -153,6 +156,10 @@ export function hasActiveWorkspaceLaunchRun(
 interface ScriptsState {
   /** Keyed by `${projectId}/${worktreeId}` → scriptKey → ScriptRunState */
   runs: Record<string, Record<string, ScriptRunState>>;
+  /** Per-worktree script history load failure (e.g. daemon outage). */
+  historyErrors: Record<string, InlineFailure>;
+  /** Worktrees currently loading persisted script history. */
+  loadingHistory: Record<string, boolean>;
   startRun: (
     projectId: string,
     worktreeId: string,
@@ -385,6 +392,12 @@ export const useScriptsStore = create<ScriptsState>((set, get) => {
   // events still notify. Local tokens associate invoke responses with the
   // start that issued them; lifecycle messages use the service's existing ID.
   const identities = new Map<string, Map<string, ScriptRunIdentity>>();
+  const loadGenerations = new Map<string, number>();
+  const bumpLoadGeneration = (wk: string): number => {
+    const next = (loadGenerations.get(wk) ?? 0) + 1;
+    loadGenerations.set(wk, next);
+    return next;
+  };
   const identityFor = (
     wk: string,
     scriptKey: string,
@@ -441,6 +454,8 @@ export const useScriptsStore = create<ScriptsState>((set, get) => {
 
   return {
     runs: {},
+    historyErrors: {},
+    loadingHistory: {},
 
     startRun: (
       projectId: string,
@@ -663,14 +678,45 @@ export const useScriptsStore = create<ScriptsState>((set, get) => {
       if (typeof window.api.loadWorktreeScriptRuns !== 'function') {
         return;
       }
-      const snapshots = await window.api.loadWorktreeScriptRuns({
-        projectId,
-        worktreeId,
-        maxLines: MAX_OUTPUT_LINES,
-      });
+      const generation = bumpLoadGeneration(wk);
+      set((state) => ({
+        loadingHistory: { ...state.loadingHistory, [wk]: true },
+      }));
+      let snapshots: ScriptRunSnapshot[];
+      try {
+        snapshots = await window.api.loadWorktreeScriptRuns({
+          projectId,
+          worktreeId,
+          maxLines: MAX_OUTPUT_LINES,
+        });
+      } catch (error: unknown) {
+        if (loadGenerations.get(wk) === generation) {
+          const appError = toAppError(resolveClientAppError(error));
+          const failure = appError
+            ? inlineFailure(appError, "Couldn't load script history.")
+            : null;
+          set((state) => {
+            const nextLoading = { ...state.loadingHistory };
+            delete nextLoading[wk];
+            if (!loadedWorktreeKeys.has(wk) || failure === null) {
+              return { loadingHistory: nextLoading };
+            }
+            return {
+              loadingHistory: nextLoading,
+              historyErrors: { ...state.historyErrors, [wk]: failure },
+            };
+          });
+        }
+        throw error;
+      }
       set((state) => {
-        if (!loadedWorktreeKeys.has(wk)) {
+        if (loadGenerations.get(wk) !== generation) {
           return state;
+        }
+        const nextLoading = { ...state.loadingHistory };
+        delete nextLoading[wk];
+        if (!loadedWorktreeKeys.has(wk)) {
+          return { loadingHistory: nextLoading };
         }
         const loadedRuns: Record<string, ScriptRunState> = {};
         for (const snapshot of snapshots) {
@@ -685,11 +731,15 @@ export const useScriptsStore = create<ScriptsState>((set, get) => {
             loadedRun,
           );
         }
+        const nextErrors = { ...state.historyErrors };
+        delete nextErrors[wk];
         return {
           runs: {
             ...state.runs,
             [wk]: mergedRuns,
           },
+          historyErrors: nextErrors,
+          loadingHistory: nextLoading,
         };
       });
     },
@@ -724,11 +774,21 @@ export const useScriptsStore = create<ScriptsState>((set, get) => {
 
     unloadWorktreeRuns: (projectId: string, worktreeId: string): void => {
       const wk = worktreeKey(projectId, worktreeId);
+      bumpLoadGeneration(wk);
       loadedWorktreeKeys.delete(wk);
       buffer.removeWorktree(wk);
       set((state) => {
+        const nextErrors = { ...state.historyErrors };
+        delete nextErrors[wk];
+        const nextLoading = { ...state.loadingHistory };
+        delete nextLoading[wk];
         const worktreeRuns = state.runs[wk];
-        if (!worktreeRuns) return state;
+        if (!worktreeRuns) {
+          return {
+            historyErrors: nextErrors,
+            loadingHistory: nextLoading,
+          };
+        }
         const retainedRuns = retainActiveRunsWithTail(worktreeRuns);
         if (retainedRuns) {
           return {
@@ -736,24 +796,44 @@ export const useScriptsStore = create<ScriptsState>((set, get) => {
               ...state.runs,
               [wk]: retainedRuns,
             },
+            historyErrors: nextErrors,
+            loadingHistory: nextLoading,
           };
         }
         const next = { ...state.runs };
         delete next[wk];
-        return { runs: next };
+        return {
+          runs: next,
+          historyErrors: nextErrors,
+          loadingHistory: nextLoading,
+        };
       });
     },
 
     cleanupWorktree: (projectId: string, worktreeId: string): void => {
       const wk = worktreeKey(projectId, worktreeId);
+      bumpLoadGeneration(wk);
       identities.delete(wk);
       loadedWorktreeKeys.delete(wk);
       buffer.removeWorktree(wk);
       set((state) => {
-        if (!state.runs[wk]) return state;
+        const nextErrors = { ...state.historyErrors };
+        delete nextErrors[wk];
+        const nextLoading = { ...state.loadingHistory };
+        delete nextLoading[wk];
+        if (!state.runs[wk]) {
+          return {
+            historyErrors: nextErrors,
+            loadingHistory: nextLoading,
+          };
+        }
         const next = { ...state.runs };
         delete next[wk];
-        return { runs: next };
+        return {
+          runs: next,
+          historyErrors: nextErrors,
+          loadingHistory: nextLoading,
+        };
       });
     },
   };

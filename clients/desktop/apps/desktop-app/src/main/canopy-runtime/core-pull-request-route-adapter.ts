@@ -2,14 +2,25 @@ import { onGitHubPullRequestInvalidated } from '@canopy/desktop-shared/node/gith
 import {
   parsePullRequestId,
   type CorePullRequestHandlers,
+  type CorePullRequestInstructionHandlers,
 } from '@canopy/core-runtime/node/github';
-import type { CorePullRequestListResult } from '@canopy/protocol/canopy-core';
+import type {
+  CanopyInstructionParams,
+  CorePullRequest,
+  CorePullRequestListResult,
+} from '@canopy/protocol/canopy-core';
 import {
   readPullRequestsInDaemon,
   readPullRequestsOnDaemon,
 } from '../lib/daemon-pull-request-route';
-import { isDaemonRoutableCaller } from './daemon-routable-caller';
+import { writePullRequestLifecycleOnDaemon } from '../lib/daemon-pull-request-write-route';
+import {
+  isDaemonRoutableCaller,
+  isDaemonRoutableWindowCaller,
+} from './daemon-routable-caller';
+import type { CanopyHandlerContext } from '@canopy/core-runtime';
 import type { ElectronDaemonClient } from './electron-daemon-host';
+import type { DaemonPullRequestWriteOperation } from '../lib/daemon-pull-request-write-route';
 
 /** Cursors the daemon minted that a caller may still follow, oldest first. */
 const DAEMON_CURSOR_LIMIT = 256;
@@ -135,6 +146,78 @@ export function routePullRequestReadsToDaemon<
                   local['core.pullRequest.mergeQueue.get'](params, context),
                 ),
             ),
+    },
+  };
+}
+
+/**
+ * Routes `core.pullRequest.close` and `.reopen` to the daemon for window IPC
+ * callers (CAN-9912). Falls back to the in-process handler on an unselected
+ * host, a latched daemon, or a daemon that cannot be reached. Any other
+ * refusal is the answer.
+ *
+ * Merge is not routed here: `dispatchedPullRequestMerge` sends a window's
+ * merge through the pull request write route before its in-process
+ * projection, which this adapter then serves in process (CAN-9912).
+ *
+ * Metadata writes use the same session and preserve the incoming key. A sent
+ * metadata write is never retried in process, including pre-mutation refusals.
+ */
+export function routePullRequestLifecycleWritesToDaemon<
+  A extends { readonly instructions: CorePullRequestInstructionHandlers },
+>(
+  adapter: A,
+): Omit<A, 'instructions'> & {
+  readonly instructions: CorePullRequestInstructionHandlers;
+} {
+  const local = adapter.instructions;
+  const write =
+    <P extends CanopyInstructionParams<DaemonPullRequestWriteOperation>>(
+      operation: DaemonPullRequestWriteOperation,
+      inProcess: (
+        params: P,
+        context: CanopyHandlerContext,
+      ) => CorePullRequest | Promise<CorePullRequest>,
+    ): ((
+      params: P,
+      context: CanopyHandlerContext,
+    ) => Promise<CorePullRequest>) =>
+    (params, context) => {
+      const fallback = (): Promise<CorePullRequest> =>
+        Promise.resolve(inProcess(params, context));
+      if (!isDaemonRoutableWindowCaller(context.caller)) return fallback();
+      return writePullRequestLifecycleOnDaemon(
+        operation,
+        params.pullRequestId,
+        (session) =>
+          session.instruction(operation, params, {
+            signal: session.signal,
+            metadata: context.metadata,
+          }),
+        fallback,
+        context.metadata?.idempotencyKey,
+      );
+    };
+  return {
+    ...adapter,
+    instructions: {
+      ...local,
+      'core.pullRequest.close': write(
+        'core.pullRequest.close',
+        local['core.pullRequest.close'],
+      ),
+      'core.pullRequest.reopen': write(
+        'core.pullRequest.reopen',
+        local['core.pullRequest.reopen'],
+      ),
+      'core.pullRequest.labels.replace': write(
+        'core.pullRequest.labels.replace',
+        local['core.pullRequest.labels.replace'],
+      ),
+      'core.pullRequest.reviewers.request': write(
+        'core.pullRequest.reviewers.request',
+        local['core.pullRequest.reviewers.request'],
+      ),
     },
   };
 }

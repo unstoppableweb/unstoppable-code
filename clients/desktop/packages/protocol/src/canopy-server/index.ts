@@ -16,6 +16,14 @@ import type {
 export const LEDGER_GLOBAL_CAPABILITY = 'ledger-global-v1';
 
 /**
+ * The server stores a list of AI gateways per owner and serves the
+ * `*.settings.ai-gateways.*` operations (CAN-10011). Self-hosted and older
+ * servers lack it: a client shows the gateway list only when the account
+ * carries it, and otherwise keeps the single-gateway editor.
+ */
+export const AI_GATEWAY_LIST_CAPABILITY = 'ai-gateway-list-v1';
+
+/**
  * A shared skill create honours `expectedAudience` (CAN-7037): it refuses,
  * before any change, to return or relink an identical skill that reaches
  * anyone else. A client that must not reach an older server, which would
@@ -97,6 +105,9 @@ export const CANOPY_SERVER_CAPABILITIES = [
   // so a desktop holds global events locally against an older mirror instead
   // of marking them for repair.
   LEDGER_GLOBAL_CAPABILITY,
+  // A list of AI gateways per owner (CAN-10011). Optional, so a client keeps
+  // the single-gateway editor against an older or self-hosted server.
+  AI_GATEWAY_LIST_CAPABILITY,
 ] as const;
 
 export const REQUIRED_CANOPY_SERVER_CAPABILITIES = [
@@ -176,6 +187,8 @@ export interface ModelPolicyEnforcedPolicy {
 
 /** Hard wire bounds for org gateway configuration carried on account probes. */
 export const MODEL_GATEWAY_MAX_MODELS = 100;
+/** The most AI gateways one Personal account or organization holds. */
+export const MODEL_GATEWAY_MAX_GATEWAYS = 10;
 /**
  * Sanity bound on one discovery result. Discovery lists every model a gateway
  * offers; only the saved list is capped at {@link MODEL_GATEWAY_MAX_MODELS}.
@@ -210,6 +223,12 @@ export interface ModelGatewayEnforcedPolicy {
   enforced: boolean;
   /** Absent on older server payloads is normalized to true by desktop clients. */
   promptCachePassthrough: boolean;
+  /**
+   * The gateway this policy routes to (CAN-10011). An organization's
+   * gateways arrive as one policy each, the default first; older desktops
+   * take the first and ignore this field. Absent from older servers.
+   */
+  gatewayId?: string;
 }
 
 /**
@@ -334,6 +353,19 @@ export interface OrganizationModelGatewayConfig {
   enabled: boolean;
   configured: boolean;
   baseUrlFingerprint?: string;
+  /**
+   * Every gateway of the organization, the default first (CAN-10011). The
+   * fields above describe the default. Absent from older servers.
+   */
+  gateways?: OrganizationModelGatewayFingerprint[];
+}
+
+/** One organization gateway as every member may see it: no URL, a fingerprint. */
+export interface OrganizationModelGatewayFingerprint {
+  gatewayId: string;
+  /** Offered to members and switched on. */
+  enabled: boolean;
+  baseUrlFingerprint: string;
 }
 
 export interface CanopyAccountResponse {
@@ -343,6 +375,14 @@ export interface CanopyAccountResponse {
   personalModelGateway?: {
     organizationId: string;
   } & ModelGatewayEnforcedPolicy;
+  /**
+   * Every switched-on Personal gateway, the default first, each with its
+   * `gatewayId` (CAN-10011). `personalModelGateway` stays the default for
+   * older desktops. Absent from older servers.
+   */
+  personalModelGateways?: ({
+    organizationId: string;
+  } & ModelGatewayEnforcedPolicy)[];
   /** Present whenever the Personal organization exists. */
   personalModelGatewayConfig?: PersonalModelGatewayConfig;
   /**

@@ -11,8 +11,9 @@ import type { DisplayMessage } from './types';
  * final messages, and from the rest only what the person reads or acts on:
  * visuals, safety notices, questions waiting for an answer, voice mode turns
  * (CAN-8468), tool calls `keepsOwnRow` keeps (a Bot proposal that waits
- * for an answer, CAN-8163), and the message `keepsMessageId` names (an
- * agent-sent steer being read aloud, which keeps its Stop on screen).
+ * for an answer, CAN-8163; a Bot's Decided row, CAN-10156), and the message
+ * `keepsMessageId` names (an agent-sent steer being read aloud, which keeps
+ * its Stop on screen).
  */
 export function collapsedTurnMessages(
   assistantMessages: readonly DisplayMessage[],
@@ -24,10 +25,7 @@ export function collapsedTurnMessages(
   const keeps = (message: DisplayMessage): boolean =>
     isVoiceTurn(message) ||
     message.id === keepsMessageId ||
-    (keepsOwnRow !== undefined &&
-      message.blocks.some(
-        (block) => block.type === 'tool_use' && keepsOwnRow(block),
-      ));
+    keepsToolRow(message, keepsOwnRow);
   // Keep the narrow final-message path when there are neither questions,
   // visuals, safety notices nor kept tool calls. The WeakMap predicate avoids
   // rescanning hidden blocks on updates.
@@ -49,13 +47,20 @@ export function collapsedTurnMessages(
       return [message];
     if (displayMessageHasVisual(message)) {
       const visual = visualOnlyDisplayMessage(message);
-      if (!displayMessageHasSafetyDenial(message)) return [visual];
+      if (
+        !displayMessageHasSafetyDenial(message) &&
+        !keepsToolRow(message, keepsOwnRow)
+      )
+        return [visual];
+      // A kept tool call beside the visual (a Decided row next to a
+      // ShowVisual call) stays too.
       return [
         {
           ...message,
           blocks: message.blocks.filter(
             (block) =>
               block.type === 'approval_safety_denied_info' ||
+              (block.type === 'tool_use' && keepsOwnRow?.(block) === true) ||
               visual.blocks.includes(block),
           ),
         },
@@ -78,6 +83,23 @@ export function collapsedTurnMessages(
         : { ...message, blocks },
     ];
   });
+}
+
+/**
+ * Whether a message holds a tool call `keepsOwnRow` keeps. A folded turn
+ * draws such a message in full, never as its visuals only, so the kept row
+ * shows beside a visual.
+ */
+export function keepsToolRow(
+  message: DisplayMessage,
+  keepsOwnRow: KeepsOwnRow | undefined,
+): boolean {
+  return (
+    keepsOwnRow !== undefined &&
+    message.blocks.some(
+      (block) => block.type === 'tool_use' && keepsOwnRow(block),
+    )
+  );
 }
 
 /**

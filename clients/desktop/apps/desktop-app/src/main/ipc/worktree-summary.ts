@@ -10,15 +10,40 @@ import {
 } from '@canopy/desktop-shared/types';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import { getActiveDesktopRuntimeIfAccepting } from '../canopy-runtime/desktop-runtime';
+import {
+  readWorktreeSummaryBatchInDaemon,
+  readWorktreeSummaryBatchInDaemonFailClosed,
+  readWorktreeSummaryInDaemon,
+  readWorktreeSummaryInDaemonFailClosed,
+} from '../canopy-runtime/daemon-worktree-read-route';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import { readWorktreeSummary } from '../lib/worktree-summary-persistence';
 import { validateId } from '../lib/validation';
 import { registerIpcHandler } from './register';
 import { refreshWorktreeSummary } from '../services/worktree-summary-service';
 import { assertSummaryRefreshAuthorized } from '../services/chat-dispatch-authorization';
-import { remoteBridgeCommitGuard } from '../remote-control/host/bridge-window';
+import {
+  isRemoteBridgeSender,
+  remoteBridgeCommitGuard,
+} from '../remote-control/host/bridge-window';
 
 const SUMMARY_BATCH_CONCURRENCY = 8;
+const DAEMON_FALLBACK_WARN_INTERVAL_MS = 5 * 60 * 1000;
+const lastDaemonSummaryWarnByKey = new Map<string, number>();
+
+function warnDaemonSummaryFallback(channel: string, error: unknown): void {
+  const errorKey = error instanceof Error ? error.name : typeof error;
+  const key = `${channel}:${errorKey}`;
+  const now = Date.now();
+  const last = lastDaemonSummaryWarnByKey.get(key) ?? 0;
+  if (now - last < DAEMON_FALLBACK_WARN_INTERVAL_MS) return;
+  lastDaemonSummaryWarnByKey.set(key, now);
+  logMainProcessWarn(
+    `[${channel}] daemon summary read failed unexpectedly, falling back in-process`,
+    error,
+  );
+}
 
 const SUMMARY_LOAD_CALLER: CanopyCallerDescriptor = {
   principalId: 'local-desktop-user',
@@ -91,20 +116,35 @@ export function registerWorktreeSummaryHandlers(
 ): void {
   registerIpcHandler<[WorktreeSummaryLoadRequest], WorktreeSummaryData | null>(
     IPC_CHANNELS.worktreeSummaryLoad,
-    async (_event, request) => {
+    async (event, request) => {
       validateId(request.projectId, 'projectId');
       validateId(request.worktreeId, 'worktreeId');
       // Cowork workspaces have summaries too (workspaces/{id}/summaries/
       // home.json); the scheduler summarizes folder activity instead of git
-      // diffs for them.
-      return loadWorktreeSummary(request.projectId, request.worktreeId);
+      // diffs for them. CAN-9912 routes eligible workspace reads to the daemon.
+      // This computer's own windows fail closed on a daemon outage
+      // (unavailable); Remote Control keeps its path (CAN-9913 PR 7.11g).
+      if (!isRemoteBridgeSender(event.sender)) {
+        return readWorktreeSummaryInDaemonFailClosed(
+          request.projectId,
+          request.worktreeId,
+          () => loadWorktreeSummary(request.projectId, request.worktreeId),
+        );
+      }
+      return readWorktreeSummaryInDaemon(
+        request.projectId,
+        request.worktreeId,
+        () => loadWorktreeSummary(request.projectId, request.worktreeId),
+        (error) =>
+          warnDaemonSummaryFallback(IPC_CHANNELS.worktreeSummaryLoad, error),
+      );
     },
   );
 
   registerIpcHandler<
     [WorktreeSummaryLoadBatchRequest],
     WorktreeSummaryLoadBatchResponse
-  >(IPC_CHANNELS.worktreeSummaryLoadBatch, async (_event, request) => {
+  >(IPC_CHANNELS.worktreeSummaryLoadBatch, async (event, request) => {
     if (
       !request ||
       !Array.isArray(request.worktrees) ||
@@ -116,7 +156,17 @@ export function registerWorktreeSummaryHandlers(
       validateId(worktree.projectId, 'projectId');
       validateId(worktree.worktreeId, 'worktreeId');
     }
-    return readWorktreeSummaryBatch(request.worktrees);
+    if (!isRemoteBridgeSender(event.sender)) {
+      return readWorktreeSummaryBatchInDaemonFailClosed(request.worktrees, () =>
+        readWorktreeSummaryBatch(request.worktrees),
+      );
+    }
+    return readWorktreeSummaryBatchInDaemon(
+      request.worktrees,
+      () => readWorktreeSummaryBatch(request.worktrees),
+      (error) =>
+        warnDaemonSummaryFallback(IPC_CHANNELS.worktreeSummaryLoadBatch, error),
+    );
   });
 
   registerIpcHandler<[WorktreeSummaryRefreshRequest], void>(

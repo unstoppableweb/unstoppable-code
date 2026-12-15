@@ -19,7 +19,12 @@
 import type { IpcMainInvokeEvent } from 'electron';
 import { z } from 'zod';
 import { isValidId } from '@canopy/core-runtime/node/identifiers';
-import { BotIdSchema } from '@canopy/protocol/canopy-core';
+import {
+  BotIdSchema,
+  type BotLegacyMigrationRunParams,
+  type BotLegacyMigrationRunResult,
+  type BotLegacyMigrationStep,
+} from '@canopy/protocol/canopy-core';
 import type {
   LegacyTaskMigrationListing,
   LegacyTaskMigrationResponse,
@@ -27,12 +32,7 @@ import type {
   LegacyTaskMigrationStepName,
 } from '@canopy/desktop-shared/lib/bot-proposals';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
-import type {
-  LegacyTaskMigrationRequest,
-  LegacyTaskMigrationResult,
-  LegacyTaskMigrationStep,
-} from '../bots/legacy-task-migration';
-import { BotCreateRequestSchema } from './bot-create';
+import { BotCreateEntryRequestSchema } from './bot-create';
 import { registerIpcHandler } from './register';
 
 const TaskIdSchema = z.string().max(256).refine(isValidId);
@@ -47,7 +47,7 @@ const LegacyTaskMigrationRequestSchema = z.discriminatedUnion('mode', [
     taskId: TaskIdSchema,
     mode: z.literal('start'),
     handoffText: HandoffTextSchema,
-    bot: BotCreateRequestSchema.omit({ idempotencyKey: true }),
+    bot: BotCreateEntryRequestSchema.omit({ idempotencyKey: true }),
   }),
   z.strictObject({
     taskId: TaskIdSchema,
@@ -67,7 +67,7 @@ const LegacyTaskMigrationStateRequestSchema = z.strictObject({
 });
 
 /** The service's `commit` is where the archive is admitted and bound. */
-const STEP_NAMES: Record<LegacyTaskMigrationStep, LegacyTaskMigrationStepName> =
+const STEP_NAMES: Record<BotLegacyMigrationStep, LegacyTaskMigrationStepName> =
   {
     admission: 'admission',
     create: 'create',
@@ -81,8 +81,8 @@ export interface LegacyTaskMigrationHandlerDependencies {
   isTrustedSender: (event: IpcMainInvokeEvent) => boolean;
   isEnabled: () => boolean;
   migrate: (
-    request: LegacyTaskMigrationRequest,
-  ) => Promise<LegacyTaskMigrationResult>;
+    request: BotLegacyMigrationRunParams,
+  ) => Promise<BotLegacyMigrationRunResult>;
   /** Reads only: none, unreadable, or the journal's key, request and Bot. */
   readJournal: (taskId: string) => Promise<LegacyTaskMigrationState>;
   /** Reads only: each task with a readable journal, and its Bot's name. */
@@ -90,7 +90,7 @@ export interface LegacyTaskMigrationHandlerDependencies {
 }
 
 function toResponse(
-  result: LegacyTaskMigrationResult,
+  result: BotLegacyMigrationRunResult,
 ): LegacyTaskMigrationResponse {
   switch (result.status) {
     case 'done':

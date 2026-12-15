@@ -2,7 +2,7 @@ import { referencedTopicFileKeys } from '@canopy/memory-consolidation/topic-refe
 import {
   captureDesktopPostHogEvent,
   isDesktopPostHogOperationCaptureEnabled,
-} from '@canopy/desktop-instrumentation/electron/main';
+} from '@canopy/desktop-instrumentation/node';
 import { recordUsageSignals } from './usage';
 import { resolveLocalMemoryPolicy } from './policy';
 import type { PreparedLocalMemory } from './prepare';

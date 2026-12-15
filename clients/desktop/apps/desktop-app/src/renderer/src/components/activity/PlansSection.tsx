@@ -452,8 +452,8 @@ export function PlansSection({
   readonly projectId?: string;
   readonly worktreeId?: string;
 } = {}): JSX.Element {
-  // A read-only scope (the shared-container recipient) is not the chat
-  // store's selected worktree, so it reads the panel's owning scope instead.
+  // A read-only scope is not the chat store's selected worktree, so it reads
+  // the panel's owning scope instead.
   const workspaceReadOnly = useWorkspaceIsReadOnly();
   const panelWorktree = usePanelWorktreeSelection();
   const storedWorktree = useChatStore((state) => state.selectedWorktree);

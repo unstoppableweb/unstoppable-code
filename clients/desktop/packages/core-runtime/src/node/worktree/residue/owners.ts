@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { basename, dirname, join } from 'node:path';
+import { posix, win32 } from 'node:path';
 import { TextDecoder } from 'node:util';
 import {
   CoreWorktreeResidueArchiveManifestSchema,
@@ -28,10 +28,16 @@ import type {
 import {
   type ContainedResidueFs,
   ResidueReadError,
+  samePersistedResiduePath,
   type ReadBudget,
+  type ResiduePlatform,
   type Listing,
 } from './contained-fs';
 import { parseWorktreeStoreEntry, residueCheckoutsRoot } from './layout';
+import {
+  LEGACY_WORKTREE_CHECKOUTS_DIR,
+  worktreeCheckoutRootOfManifest,
+} from '../../workspace/worktree-checkout-location';
 import {
   sourceComplete,
   type ArchiveOwner,
@@ -150,13 +156,15 @@ interface RowsRead {
   owner: OwnerSet<RowOwner>;
   indexHasWorkspace: boolean;
   cowork: boolean;
+  checkoutRoot: string;
 }
 export async function captureRows(
   workspaceId: string,
   rows: ResidueRowsSource,
   budget: ReadBudget,
   captureDeadline: number,
-  checkoutsRoot: string,
+  dataRoot: string,
+  platform: ResiduePlatform = 'linux',
 ): Promise<RowsRead> {
   let images: {
     kind: string;
@@ -217,7 +225,12 @@ export async function captureRows(
       const failed = emptyOwners<RowOwner>(captureFailure(error));
       if (error instanceof ResidueReadError && error.reason === 'time-budget')
         failed.warnings = [{ code: 'time-budget' }];
-      return { owner: failed, indexHasWorkspace: false, cowork: false };
+      return {
+        owner: failed,
+        indexHasWorkspace: false,
+        cowork: false,
+        checkoutRoot: LEGACY_WORKTREE_CHECKOUTS_DIR,
+      };
     }
   }
   const indexImage = images.find((image) => image.kind === 'index');
@@ -234,6 +247,16 @@ export async function captureRows(
     format(rowsImage?.bytes, rowsImage?.state ?? 'unreadable'),
     workspaceId,
   );
+  const checkoutRoot = worktreeCheckoutRootOfManifest(
+    manifest.authority === 'ok' ? manifest.document : undefined,
+  );
+  const checkoutsRoot = residueCheckoutsRoot(
+    dataRoot,
+    workspaceId,
+    checkoutRoot,
+    platform,
+  );
+  const pathMod = platform === 'win32' ? win32 : posix;
   for (const image of images)
     if (image.state !== 'ok' && image.state !== 'absent')
       problem(owner, image.state);
@@ -245,15 +268,24 @@ export async function captureRows(
       // A record names its symlink by absolute path; only one directly in
       // this workspace's checkouts folder can own a scanned checkout entry.
       links: Array.isArray(row.compatibilitySymlinks)
-        ? row.compatibilitySymlinks.flatMap((link: unknown) =>
-            typeof link === 'object' &&
-            link !== null &&
-            'path' in link &&
-            typeof link.path === 'string' &&
-            dirname(link.path) === checkoutsRoot
-              ? [basename(link.path)]
-              : [],
-          )
+        ? row.compatibilitySymlinks.flatMap((link: unknown) => {
+            if (
+              typeof link !== 'object' ||
+              link === null ||
+              !('path' in link) ||
+              typeof link.path !== 'string'
+            )
+              return [];
+            const normalized =
+              platform === 'win32' ? link.path.replace(/\//g, '\\') : link.path;
+            return samePersistedResiduePath(
+              pathMod.dirname(normalized),
+              checkoutsRoot,
+              platform,
+            )
+              ? [pathMod.basename(normalized)]
+              : [];
+          })
         : [],
     }));
     if (!list.complete || list.unreadableRowIds.length) problem(owner);
@@ -272,6 +304,7 @@ export async function captureRows(
   );
   return {
     owner,
+    checkoutRoot,
     indexHasWorkspace: index.entries.some((entry) => entry.id === workspaceId),
     cowork:
       index.entries.some(
@@ -316,9 +349,7 @@ async function markers<T>(
   }
   for (const entry of listing.entries) {
     const name = entry.name.toString('utf8');
-    fingerprints.push(
-      `${entry.name.toString('hex')}:${entry.stat.dev}:${entry.stat.ino}:${entry.stat.size}:${entry.stat.mtimeMs}:${entry.stat.ctimeMs}`,
-    );
+    fingerprints.push(`${entry.name.toString('hex')}:${entry.identity}`);
     try {
       if (
         !(containers
@@ -335,14 +366,14 @@ async function markers<T>(
             : 'partial',
         );
       const markerPath = containers
-        ? join(entry.path, ARCHIVE_MANIFEST)
+        ? fs.join(entry.path, ARCHIVE_MANIFEST)
         : entry.path;
       const bytes = await fs.read(
         markerPath,
         1024 * 1024,
         budget,
         containers
-          ? Buffer.concat([entry.rawPath, Buffer.from(`/${ARCHIVE_MANIFEST}`)])
+          ? fs.joinRaw(entry.rawPath, ARCHIVE_MANIFEST)
           : entry.rawPath,
       );
       fingerprints.push(hash(bytes), fs.observations.get(markerPath) ?? '');
@@ -400,11 +431,12 @@ export async function captureOwners(
     rows,
     budget,
     captureDeadline,
-    residueCheckoutsRoot(fs.root, workspaceId),
+    fs.root,
+    fs.platform,
   );
   const archives = await markers<ArchiveOwner>(
     fs,
-    join(fs.root, 'workspaces', workspaceId, 'archived-containers'),
+    fs.join(fs.root, 'workspaces', workspaceId, 'archived-containers'),
     budget,
     (id, bytes) => {
       const manifest = CoreWorktreeResidueArchiveManifestSchema.parse(
@@ -451,7 +483,7 @@ export async function captureOwners(
   );
   const journals = await markers<DestructiveRecoveryRecord>(
     fs,
-    join(fs.root, 'w5', 'destructive-lifecycles'),
+    fs.join(fs.root, 'w5', 'destructive-lifecycles'),
     budget,
     (name, bytes) => {
       if (!LIFECYCLE_JOURNAL_ENTRY_NAME_PATTERN.test(name))
@@ -463,7 +495,7 @@ export async function captureOwners(
   const ignoredSlots: string[] = [];
   const taskSlots = await markers<SlotOwner>(
     fs,
-    join(fs.root, 'browser-profiles', 'task-slots'),
+    fs.join(fs.root, 'browser-profiles', 'task-slots'),
     budget,
     (name, bytes) => {
       if (!/^[a-f0-9]{64}\.json$/.test(name))
@@ -506,5 +538,6 @@ export async function captureOwners(
     ignoredSlots,
     indexHasWorkspace: rowsRead.indexHasWorkspace,
     cowork: rowsRead.cowork,
+    checkoutRoot: rowsRead.checkoutRoot,
   };
 }

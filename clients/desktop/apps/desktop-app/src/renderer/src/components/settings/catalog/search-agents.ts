@@ -266,6 +266,14 @@ export const AGENTS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     scrollTo: 'app-advisor-project-agent-access-mode',
   },
   {
+    id: 'permissions-bots-always-allow',
+    label: 'Always allow Bot changes',
+    tabId: 'permissions',
+    keywords: 'bots routines approvals ask card consent without asking',
+    scrollTo: 'settings-bots-always-allow-row',
+    shown: (facts) => facts.bots,
+  },
+  {
     id: 'agents-approval-rules',
     label: 'Rules',
     tabId: 'permissions',

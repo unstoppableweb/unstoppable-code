@@ -1,9 +1,9 @@
-import {
-  CanopyOperationError,
-  type CanopyHandlerContext,
-} from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { type CanopyHandlerContext } from '@canopy/core-runtime';
+import { isAbsolute, relative, sep } from 'node:path';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { flushDirectory } from '@canopy/core-platform/directory-flush';
+import { confinedBelow } from '@canopy/core-runtime/node/annotations/daemon-annotation-reads';
 import { DAEMON_ANNOTATION_WRITE_PLATFORMS } from '@canopy/core-runtime/node/annotations/daemon-writer-row';
 import {
   createAnnotationOperations,
@@ -22,7 +22,10 @@ import type {
   CanopyInstructionHandler,
   CanopyQueryHandler,
 } from '@canopy/protocol/canopy-core';
-import { withDaemonAnnotationReads } from '../lib/daemon-annotation-reads-route';
+import {
+  isDaemonScope,
+  withDaemonAnnotationReads,
+} from '../lib/daemon-annotation-reads-route';
 import { getFileBrowserRoots } from '../lib/file-browser-roots';
 import { getDataDir, getFileAnnotationsStateFilePath } from '../lib/paths';
 import { isWritableScope } from '../lib/read-only-scope';
@@ -86,6 +89,41 @@ function hostScope(scope: AnnotationScope): AnnotationScope {
   return scope;
 }
 
+/** The state file's path below the data root, part by part; none when it isn't below it. */
+function stateParts(requested: AnnotationScope): string[] | undefined {
+  const scope = hostScope(requested);
+  const below = relative(
+    getDataDir(),
+    getFileAnnotationsStateFilePath(scope.projectId, scope.worktreeId),
+  );
+  return below === '' || below.startsWith('..') || isAbsolute(below)
+    ? undefined
+    : below.split(sep);
+}
+
+/** Whether the daemon owns the store on this host: outside Windows since the turn-on. */
+function daemonOwnsHere(): boolean {
+  return (
+    evaluateStorageWrite('file_annotations', 'daemon', STORAGE_OWNERSHIP)
+      .allowed &&
+    DAEMON_ANNOTATION_WRITE_PLATFORMS[hostPlatformOperatingSystem()]
+  );
+}
+
+/**
+ * As the daemon's host: no folder on the state file's path, and not the file,
+ * is a link. Refused naming no path.
+ */
+async function assertConfined(scope: AnnotationScope): Promise<void> {
+  const parts = stateParts(scope);
+  if (parts === undefined || !(await confinedBelow(getDataDir(), parts)))
+    throw new CanopyOperationError({
+      kind: 'failed_precondition',
+      message: "These file comments can't be used through a linked folder.",
+      retry: { kind: 'never' },
+    });
+}
+
 // One catalog read serves a call's projection in and out of the dispatcher.
 const ROOTS_TTL_MS = 2_000;
 const rootsCache = new Map<
@@ -132,7 +170,8 @@ let desktopAnnotationOperations: AnnotationOperations | undefined;
 
 /** The app's annotation operations; the engine touches storage per call. */
 export function getDesktopAnnotationOperations(): AnnotationOperations {
-  desktopAnnotationOperations ??= createAnnotationOperations({
+  if (desktopAnnotationOperations) return desktopAnnotationOperations;
+  const operations = createAnnotationOperations({
     engine: createFileAnnotationEngine({
       statePath: (requested) => {
         const scope = hostScope(requested);
@@ -145,14 +184,17 @@ export function getDesktopAnnotationOperations(): AnnotationOperations {
       flushDirectory,
       // Refused once the daemon owns the store; reads stay open (CAN-4735).
       // Windows keeps it with main even where the rows name the daemon, and
-      // skips the check for that refusal only.
-      admitWrite: () => {
+      // skips the check for that refusal only. So does a scope the daemon
+      // never serves (a Bot's or the app's own), whose file the flip leaves.
+      admitWrite: async (scope) => {
         if (
-          !DAEMON_ANNOTATION_WRITE_PLATFORMS[hostPlatformOperatingSystem()] &&
           evaluateStorageWrite('file_annotations', 'daemon', STORAGE_OWNERSHIP)
             .allowed
-        )
-          return;
+        ) {
+          if (!DAEMON_ANNOTATION_WRITE_PLATFORMS[hostPlatformOperatingSystem()])
+            return;
+          if (!(await isDaemonScope(scope))) return assertConfined(scope);
+        }
         assertStorageWriteAllowed(
           'file_annotations',
           'electron_main',
@@ -165,6 +207,31 @@ export function getDesktopAnnotationOperations(): AnnotationOperations {
     // including the renderer relay, which bypasses the IPC projection.
     isWritable: (scope) => isWritableScope(hostScope(scope).projectId),
   });
+  // Main's own reads refuse a linked state file too, as the daemon's do.
+  const confined = async (scope: AnnotationScope): Promise<void> => {
+    if (daemonOwnsHere()) await assertConfined(scope);
+  };
+  desktopAnnotationOperations = {
+    ...operations,
+    getDocument: async (
+      params,
+    ): ReturnType<AnnotationOperations['getDocument']> => {
+      await confined(params.scope);
+      return operations.getDocument(params);
+    },
+    getThread: async (
+      params,
+    ): ReturnType<AnnotationOperations['getThread']> => {
+      await confined(params.scope);
+      return operations.getThread(params);
+    },
+    listThreads: async (
+      params,
+    ): ReturnType<AnnotationOperations['listThreads']> => {
+      await confined(params.scope);
+      return operations.listThreads(params);
+    },
+  };
   return desktopAnnotationOperations;
 }
 

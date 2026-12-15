@@ -87,6 +87,58 @@ export interface PlatformByteStream {
    * the kernel's peer credentials (CAN-6986). Undefined when there is none.
    */
   readonly descriptor?: () => number | undefined;
+  /**
+   * Host only, Windows named pipes: the client identity the pipe addon read
+   * from the client's impersonation token after first input (CAN-6986). Absent on
+   * POSIX sockets, which use `descriptor` and the kernel's peer credentials.
+   */
+  readonly pipePeer?: () => PlatformPipePeer;
+}
+
+/**
+ * How a Windows pipe client's token compares with the daemon's (CAN-6986).
+ * `same-user`: the token user SID equals the daemon's, at medium integrity or
+ * above, outside an AppContainer and without restricting SIDs. Only this value
+ * may ever authorize anything. `unidentified`: no token was readable (for
+ * example an anonymous impersonation level); the owner-only DACL still let it
+ * open, so it stays an ordinary connection. The other values are refused at
+ * the first read after client input, before those bytes reach the handshake.
+ */
+export type PlatformPipePeerTrust =
+  | 'same-user'
+  | 'foreign-user'
+  | 'low-integrity'
+  | 'sandboxed'
+  | 'unidentified';
+
+/** Read once after first input; the SID itself never leaves the native addon. */
+export interface PlatformPipePeer {
+  readonly trust: PlatformPipePeerTrust;
+  /**
+   * The client-reported process id (GetNamedPipeClientProcessId). A client
+   * can set it on its own end, so it is a liveness hint, never authority.
+   */
+  readonly pid: number | null;
+  /** Terminal Services session of the client, or null when unreadable. */
+  readonly sessionId: number | null;
+  /** Mandatory label RID (0x2000 medium, 0x3000 high), or null when unread. */
+  readonly integrity: number | null;
+  /** TokenElevation, recorded for the takeover decision (PR5), not enforced here. */
+  readonly elevated: boolean | null;
+  /**
+   * The client token's TokenSessionId equals the daemon's. Token-derived, so
+   * unlike `sessionId` the client cannot set it. Recorded, not enforced:
+   * the takeover (PR5) decides whether another session of the same user may
+   * claim. Null when no token was read.
+   */
+  readonly sameSession: boolean | null;
+  /**
+   * The client runs below the daemon: lower integrity, or a different
+   * elevation state (an elevated daemon and a non-elevated client, or the
+   * reverse). `same-user` does not imply equal privilege; a takeover must
+   * also require this to be false. Null when no token was read.
+   */
+  readonly belowServer: boolean | null;
 }
 
 export interface PlatformEndpointListener<TAddress> {
@@ -357,6 +409,29 @@ export type PlatformProcessIdentity =
   | { readonly state: 'absent' }
   | { readonly state: 'unverifiable'; readonly reason: string };
 
+/** A recorded process to end only if it is still that process (CAN-9905). */
+export interface PlatformProcessTerminationRequest {
+  readonly pid: number;
+  /** The start identity `inspectProcess` reported for it. */
+  readonly startIdentity: string;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * `terminated`: it was the recorded process and has exited; `absent`: no
+ * process holds the PID; `not_same`: another process holds it, and nothing
+ * was signalled; `still_running`: it was terminated and has not exited yet;
+ * `unverifiable`: no answer proves either way. Usually it could not be opened
+ * or read and nothing was signalled, but a helper that failed after
+ * terminating also reads this, so a caller reads the process again and never
+ * treats it as gone.
+ */
+export type PlatformProcessTermination =
+  | {
+      readonly state: 'terminated' | 'absent' | 'not_same' | 'still_running';
+    }
+  | { readonly state: 'unverifiable'; readonly reason: string };
+
 /**
  * One live member of a process group (CAN-6601), proven by the same reads as
  * `identifyProcess`: still in the group, with its start identity and when it
@@ -446,6 +521,15 @@ export interface PlatformSupervisionServices {
     request: PlatformProcessInspectionRequest,
   ): Promise<PlatformProcessIdentity>;
   /**
+   * Windows only (CAN-9905): a process cannot exec there, so its start
+   * identity (PID and creation time) is its whole identity. The process is
+   * opened once, its creation time is compared on that handle, and only that
+   * handle is terminated, so a reused PID is never ended. Absent elsewhere.
+   */
+  terminateIdentifiedProcess?(
+    request: PlatformProcessTerminationRequest,
+  ): Promise<PlatformProcessTermination>;
+  /**
    * The live members of one process group, each proven as `identifyProcess`
    * proves a process, for a user's confirmed group Force stop (CAN-6601).
    * Absent where there are no process groups (Windows).
@@ -500,7 +584,8 @@ export interface PlatformOwnedChildServices {
     readonly environment: Readonly<Record<string, string>>;
     /**
      * Private bounded handoff, written then closed; never argv or environment.
-     * Refused on Windows, where the launcher passes no startup claim.
+     * On Windows it travels through an anonymous pipe whose read end is the
+     * only handle the child inherits (CAN-5771).
      */
     readonly stdin?: string;
     /** Linux-only, capability-gated; other hosts retain their existing stdio. */

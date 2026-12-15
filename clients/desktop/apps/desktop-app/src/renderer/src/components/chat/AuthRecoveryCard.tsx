@@ -29,7 +29,10 @@ import {
   useMcpAuthRecovery,
   type McpAuthRecoveryTarget,
 } from '@/hooks/useMcpAuthRecovery';
-import { openIntegrationSettings } from '@/lib/navigation/settings-destinations';
+import {
+  openGitHubSettings,
+  openLinearSettings,
+} from '@/lib/navigation/settings-destinations';
 import { ChatMarkdownFileTargetContext } from './chat-markdown-file-target';
 
 /**
@@ -97,8 +100,8 @@ const CONFIGURATION_FAILURE_CLASSES: readonly AuthFailureClass[] = [
 /** Where the secondary/settings action navigates. */
 export type AuthSettingsDestination =
   | { kind: 'mcp-servers' }
-  /** GitHub and Linear on this computer, wherever the rail shows them. */
-  | { kind: 'integrations' }
+  /** The GitHub sign-in (Git) or the Linear key (Linear). */
+  | { kind: 'integration'; integration: 'github' | 'linear' }
   | { kind: 'settings'; section: SettingsSection };
 
 /**
@@ -175,7 +178,7 @@ function destinationForTarget(
     case 'mcp-servers':
       return { kind: 'mcp-servers' };
     case 'integrations':
-      return { kind: 'integrations' };
+      return { kind: 'integration', integration: target.integration };
     case 'provider-accounts':
       return { kind: 'settings', section: target.provider };
     default: {
@@ -186,8 +189,16 @@ function destinationForTarget(
   }
 }
 
+/**
+ * The dependency id a Linear failure would carry, in the shape of
+ * `GITHUB_INTEGRATION_DEPENDENCY_ID` (`integration:github`). Nothing emits a
+ * Linear failure today (see the Linear note in `main/lib/auth-preflight.ts`).
+ */
+const LINEAR_INTEGRATION_DEPENDENCY_ID = 'integration:linear';
+
 function destinationForDependencyClass(
   dependencyClass: AuthDependencyClass,
+  dependencyId: string,
 ): AuthSettingsDestination {
   switch (dependencyClass) {
     case 'mcp':
@@ -195,7 +206,14 @@ function destinationForDependencyClass(
     case 'provider':
       return { kind: 'settings', section: 'harnesses' };
     case 'integration':
-      return { kind: 'integrations' };
+      // GitHub and Linear are the only integrations.
+      return {
+        kind: 'integration',
+        integration:
+          dependencyId === LINEAR_INTEGRATION_DEPENDENCY_ID
+            ? 'linear'
+            : 'github',
+      };
     default: {
       const unhandled: never = dependencyClass;
       void unhandled;
@@ -254,7 +272,7 @@ export function resolveAuthRecoveryAction(
         kind: 'open-settings',
         intent: 'connect',
         label: `Connect ${name}`,
-        destination: { kind: 'integrations' },
+        destination: { kind: 'integration', integration: 'linear' },
       };
     case 'settings_deeplink':
       return isRecoverableAuthFailureClass(failure.failureClass)
@@ -276,7 +294,10 @@ export function resolveAuthRecoveryAction(
             kind: 'open-settings',
             intent: 'settings',
             label: `Open ${name} settings`,
-            destination: destinationForDependencyClass(failure.dependencyClass),
+            destination: destinationForDependencyClass(
+              failure.dependencyClass,
+              failure.dependencyId,
+            ),
           }
         : null;
     default: {
@@ -293,8 +314,9 @@ function openAuthSettings(destination: AuthSettingsDestination): void {
     navigation.openPluginsTab('mcp');
     return;
   }
-  if (destination.kind === 'integrations') {
-    openIntegrationSettings();
+  if (destination.kind === 'integration') {
+    if (destination.integration === 'linear') openLinearSettings();
+    else openGitHubSettings();
     return;
   }
   navigation.openSettings(destination.section);

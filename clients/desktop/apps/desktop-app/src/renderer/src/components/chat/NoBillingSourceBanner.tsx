@@ -30,6 +30,8 @@ import {
   connectProviderLabel,
   CREDITS_ONLY_DEAD_END_COPY,
   FAILED_TURN_COPY,
+  INTERRUPTED_TURN_CONTINUE_COPY,
+  INTERRUPTED_TURN_COPY,
   continueWithLabel,
   readyProviderMessage,
   type CreditsRecoveryCopy,
@@ -134,6 +136,13 @@ export interface NoBillingSourceBannerProps {
   providerChoice?: DesktopProviderChoiceContext;
   /** The main-owned queue is preserving a prompt after a credit refusal. */
   queuedCreditHeld?: boolean;
+  /**
+   * The pending refusal stopped its turn after tool use (CAN-8894), as its
+   * transcript stop line says. Only the failed-turn copy reads it: a held
+   * message, a dispatch dead end and the signed-out lock keep their own.
+   */
+  interruptedTurn?: boolean;
+  hasSendableDraft: boolean;
   /** Live native-auth / credits availability for that provider. */
   availability: ProviderModelAvailability;
   /**
@@ -276,6 +285,8 @@ export interface NoBillingSourceBannerProps {
 export function NoBillingSourceBanner({
   provider,
   queuedCreditHeld = false,
+  interruptedTurn = false,
+  hasSendableDraft,
   availability,
   target = null,
   persistedRefusal,
@@ -774,6 +785,15 @@ export function NoBillingSourceBanner({
   // a stale failed-turn signal but not over a held message or a dispatch dead
   // end (CAN-7062).
   const failedTurnActive = runtimeSignalActive && !signedOutNoSource;
+  const creditsUnavailableForDispatch =
+    !policyRestricted &&
+    noDispatchableModel?.missing === 'billing-lane' &&
+    noDispatchableModel.lanesNeeded?.includes('ai-credits') === true;
+  const interruptedFailedTurn =
+    interruptedTurn &&
+    failedTurnActive &&
+    (!dispatchDeadEnd || creditsUnavailableForDispatch) &&
+    !queuedCreditHeld;
   const choiceCondition: CreditsPromptCondition =
     queuedCreditHeld && !policyOnlyDeadEnd
       ? 'queued_held'
@@ -1045,12 +1065,11 @@ export function NoBillingSourceBanner({
           noDispatchableModel?.missing === 'both' &&
           noDispatchableModel.hasPolicyAllowedLane !== false
         ? POLICY_BILLING_DEAD_END_COPY
-        : // A dispatch dead end and a sign-out with credits nobody chose
-          // (CAN-7062) say the same as before sending: the chat needs a
-          // provider. Only a failed turn with neither says it wasn't sent.
-          runtimeSignalActive && !dispatchDeadEnd && !signedOutNoSource
-          ? FAILED_TURN_COPY
-          : NO_PROVIDER_COPY;
+        : interruptedFailedTurn
+          ? INTERRUPTED_TURN_COPY
+          : failedTurnActive && !dispatchDeadEnd && hasSendableDraft
+            ? FAILED_TURN_COPY
+            : NO_PROVIDER_COPY;
   const providerChoiceNotice =
     providerChoice?.notice('chat-input-no-billing-source-provider-choice') ??
     null;
@@ -1058,13 +1077,18 @@ export function NoBillingSourceBanner({
   const choicePrimary = providerChoiceNotice?.primary;
   const message =
     choicePrimary?.kind === 'continue-with' &&
-    (copy === NO_PROVIDER_COPY || copy === FAILED_TURN_COPY)
+    (copy === NO_PROVIDER_COPY ||
+      copy === FAILED_TURN_COPY ||
+      copy === INTERRUPTED_TURN_COPY)
       ? readyProviderMessage(
           continueWithLabel(
             choicePrimary.source,
             providerChoiceNotice?.providerName ?? '',
           ),
-          { failedTurn: copy === FAILED_TURN_COPY },
+          {
+            failedTurn: copy === FAILED_TURN_COPY,
+            interrupted: copy === INTERRUPTED_TURN_COPY,
+          },
         )
       : copy.message;
 
@@ -1121,7 +1145,11 @@ export function NoBillingSourceBanner({
           }}
           dismissTestId="chat-input-no-billing-source-arrival-dismiss"
         >
-          Send your message now.
+          {interruptedFailedTurn
+            ? INTERRUPTED_TURN_CONTINUE_COPY
+            : hasSendableDraft
+              ? 'Send your message now.'
+              : undefined}
         </CreditsNotice>
       ) : showDeadEnd ? (
         <CreditsNotice
@@ -1136,6 +1164,7 @@ export function NoBillingSourceBanner({
           }
           placement="composer"
           outOfCredits={approvedRefusal}
+          interruptedTurn={interruptedFailedTurn}
           canConnectClaude={showSignIn}
           orgPoolUnavailable={coverage.showContactAdmin}
           purchase={{

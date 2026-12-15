@@ -38,7 +38,10 @@ import type {
   PluginInfo,
   SelectedOfficialCodexListing,
 } from '@canopy/execution-engine/types/plugins';
-import type { PluginStandInCandidate } from '@canopy/protocol/plugins';
+import type {
+  HarnessCompatibilityHarness,
+  PluginStandInCandidate,
+} from '@canopy/protocol/plugins';
 import { pluginInfoHarnessRows } from '@canopy/plugin-interop/harness-support';
 import { claudeModPluginId } from '@canopy/protocol/claude-mods';
 import { brandText } from '@/lib/brand';
@@ -54,15 +57,17 @@ import {
   useItemHarnessInstall,
 } from '@/hooks/useItemHarnessInstall';
 import { useOfferedPluginHarnesses } from '@/hooks/useOfferedPluginHarnesses';
+import { useHarnessesNotSetUp } from '@/hooks/useSetUpHarnesses';
 import { useCustomizeDiscoveryEnabled } from '@canopy/ui-app/customize-discovery';
 import { computePluginShareableRef } from '@/hooks/useUnifiedTableData';
+import { ownShareRefKeys } from '@canopy/execution-engine/plugin-refs';
 import { SharePluginModal } from '@/components/plugins/SharePluginModal';
 import {
+  loadedHarnessCompatibility,
   pluginNeedsInstall,
   withoutStaleListingStatus,
 } from '../../lib/pluginInstallStatus';
 import type { MarketplaceShareAction } from '@canopy/ui-shared/lib';
-import { officialMarketplaceProvider } from '@canopy/ui-shared/lib/unified-plugin-entry';
 import { installDesktopCustomizeTelemetry } from '../../lib/customizeTelemetry';
 
 // Customize analytics (CAN-6806); no visible effect.
@@ -74,6 +79,15 @@ function resultError(error: unknown): Error {
 
 /** Harness rows for an installed plugin, through the shared row rule. */
 const installedPluginHarnessRows = pluginInfoHarnessRows;
+
+/** Codex's own install of an official listing, where Customize offers it. */
+export interface OfficialCodexAdd {
+  readonly listing: SelectedOfficialCodexListing;
+  /** The page's ordinary marketplace refresh. */
+  readonly refresh: () => Promise<void>;
+  /** True once, when the person's click on a tile's Add opened this page. */
+  readonly takeStart: () => boolean;
+}
 
 /** Desktop IPC adapter for the browser-safe shared full-plugin composition. */
 export function PluginDetailView({
@@ -98,7 +112,9 @@ export function PluginDetailView({
   standIn,
   publisher,
   versionUpdate,
+  officialCodexAdd,
 }: {
+  officialCodexAdd?: OfficialCodexAdd;
   /** New Customize: the tile's publisher line. */
   publisher?: ReactNode;
   /** New Customize: an available update, for the Version row. */
@@ -156,7 +172,15 @@ export function PluginDetailView({
     () => computePluginShareableRef(plugin, marketplace),
     [marketplace, plugin],
   );
+  const shareRefKeys = useMemo(
+    () => ownShareRefKeys(plugin, marketplace),
+    [marketplace, plugin],
+  );
   const needsInstall = pluginNeedsInstall(plugin);
+  const harnessCompatibility = useMemo(
+    () => loadedHarnessCompatibility(plugin),
+    [plugin],
+  );
   const showingProviderCatalog = renderProviderCatalog !== undefined;
   const mcpConnectTarget = useMemo(
     () =>
@@ -180,6 +204,11 @@ export function PluginDetailView({
   const [recordedAutoInstallError, setRecordedAutoInstallError] = useState('');
   // One Add for every harness (CAN-6816): New Customize only.
   const installForHarnesses = useItemHarnessInstall();
+  // The harnesses Add can't install for (CAN-9849): Claude Code or Codex
+  // whose sign-in, credits and proxy reads answered not set up, re-checked
+  // when the window regains focus. The others read not set up while loading,
+  // and main confirms them itself, so their rows keep Add.
+  const harnessesNotSetUp = useHarnessesNotSetUp(discoveryEnabled);
   const [harnessInstallNotice, setHarnessInstallNotice] = useState('');
   // What the last Add did with each native copy it selected (CAN-9832).
   const [companionNotice, setCompanionNotice] =
@@ -197,7 +226,11 @@ export function PluginDetailView({
     };
   }, []);
   const runHarnessInstalls = useCallback(
-    (installed: PluginInfo): Promise<void> => {
+    (
+      installed: PluginInfo,
+      /** The harnesses the page's rows promised a copy for. */
+      promised: readonly HarnessCompatibilityHarness[] = [],
+    ): Promise<void> => {
       // Each Add reports its own copies; an earlier Add's notice goes.
       setCompanionNotice(undefined);
       return installForHarnesses(
@@ -212,8 +245,20 @@ export function PluginDetailView({
         // plugin's current row, so a record landing after this page closed
         // never replaces a newer row. While this page still shows the plugin,
         // its own copy gets the record too.
-        if (outcome.kind === 'recorded' && mountedRef.current)
-          setCompanionNotice(companionOutcomeNotice(outcome.companionOutcomes));
+        const shown = latestPluginRef.current;
+        if (
+          outcome.kind === 'recorded' &&
+          mountedRef.current &&
+          shown.marketplaceId === installed.marketplaceId &&
+          shown.name.toLowerCase() === installed.name.toLowerCase()
+        )
+          setCompanionNotice(
+            companionOutcomeNotice(
+              outcome.companionOutcomes,
+              promised,
+              outcome.notSetUp,
+            ),
+          );
         if (outcome.kind === 'recorded' && outcome.record !== null) {
           applyHarnessInstallsToMarketplaceCaches(
             installed.marketplaceId,
@@ -246,15 +291,18 @@ export function PluginDetailView({
   // second click never starts an overlapping Add.
   const [addingCopies, setAddingCopies] = useState(false);
   const addingCopiesRef = useRef(false);
-  const addHarnessCopies = useCallback((): void => {
-    if (addingCopiesRef.current) return;
-    addingCopiesRef.current = true;
-    setAddingCopies(true);
-    void runHarnessInstalls(latestPluginRef.current).finally(() => {
-      addingCopiesRef.current = false;
-      if (mountedRef.current) setAddingCopies(false);
-    });
-  }, [runHarnessInstalls]);
+  const addHarnessCopies = useCallback(
+    (promised: readonly HarnessCompatibilityHarness[]): void => {
+      if (addingCopiesRef.current) return;
+      addingCopiesRef.current = true;
+      setAddingCopies(true);
+      void runHarnessInstalls(latestPluginRef.current, promised).finally(() => {
+        addingCopiesRef.current = false;
+        if (mountedRef.current) setAddingCopies(false);
+      });
+    },
+    [runHarnessInstalls],
+  );
   const sourceUrl =
     typeof plugin.externalSource === 'string'
       ? plugin.externalSource
@@ -376,42 +424,32 @@ export function PluginDetailView({
       );
     try {
       setAutoInstallError('');
-      if (request.kind === 'providers') {
-        let selectedOfficialCodexListing:
-          | SelectedOfficialCodexListing
-          | undefined;
-        if (
-          discoveryEnabled &&
-          plugin.marketplaceId === marketplace.id &&
-          officialMarketplaceProvider(marketplace.id) === 'Codex' &&
-          request.providers.length === 1 &&
-          request.providers[0] === 'codex'
-        ) {
-          const facet = plugin.facets?.codex;
-          const { marketplacePath, marketplaceName } =
-            marketplace.providerStatus?.codex ?? {};
-          if (
-            facet?.mode === 'native' &&
-            facet.name &&
-            marketplacePath &&
-            marketplaceName &&
-            (facet.marketplacePath === undefined ||
-              facet.marketplacePath === marketplacePath)
-          ) {
-            selectedOfficialCodexListing = {
-              marketplacePath,
-              marketplaceName,
-              pluginName: facet.name,
-            };
-          }
+      if (officialCodexAdd) {
+        try {
+          const result = await window.plugins.installBuiltInPlugin({
+            marketplaceId: plugin.marketplaceId,
+            pluginName: plugin.name,
+            providers: ['codex'],
+            selectedOfficialCodexListing: officialCodexAdd.listing,
+          });
+          if (!result.success || !result.data)
+            throw Object.assign(new Error(result.error ?? 'Unknown error.'), {
+              appError: result.appError,
+            });
+          return result.data;
+        } finally {
+          // Codex owns this plugin's status, so the returned row is dropped
+          // and no harness record is written (it would void the status). Any
+          // answer can leave Codex changed. A refresh needs the marketplace.
+          release();
+          await officialCodexAdd.refresh();
         }
+      }
+      if (request.kind === 'providers') {
         const result = await window.plugins.installBuiltInPlugin({
           marketplaceId: plugin.marketplaceId,
           pluginName: plugin.name,
           providers: request.providers,
-          ...(selectedOfficialCodexListing
-            ? { selectedOfficialCodexListing }
-            : {}),
         });
         if (!result.success || !result.data)
           throw Object.assign(new Error(result.error ?? 'Unknown error.'), {
@@ -507,6 +545,9 @@ export function PluginDetailView({
         loadDetail={(): Promise<PluginInfo> => Promise.resolve(plugin)}
         readComponent={readComponent}
         onInstall={install}
+        {...(officialCodexAdd
+          ? { codexNativeAdd: { takeStart: officialCodexAdd.takeStart } }
+          : {})}
         shareAction={resolvedShareAction}
         onToggleCodexCompat={toggleCodexCompat}
         relatedContent={relatedContent}
@@ -519,6 +560,7 @@ export function PluginDetailView({
         {...(discoveryEnabled && !needsInstall && !addingCopies
           ? { onAddHarnessCopies: addHarnessCopies }
           : {})}
+        {...(discoveryEnabled ? { harnessesNotSetUp } : {})}
         onOpenSource={onOpenSource}
         sourceName={marketplaceDisplayName(marketplace.name)}
         onOpenEntryId={onOpenEntryId}
@@ -572,6 +614,7 @@ export function PluginDetailView({
             ? installedPluginHarnessRows(plugin, harnesses, discoveryEnabled)
             : undefined
         }
+        harnessCompatibility={harnessCompatibility}
         needsInstall={needsInstall}
         loading={autoInstalling}
         brandName={brandText.appName}
@@ -594,6 +637,7 @@ export function PluginDetailView({
       {shareOpen && shareableRef && (
         <SharePluginModal
           pluginRef={shareableRef}
+          refKeys={shareRefKeys}
           name={pluginDisplayName(plugin)}
           description={plugin.description}
           onClose={() => setShareOpen(false)}

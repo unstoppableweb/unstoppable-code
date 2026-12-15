@@ -1,9 +1,13 @@
-// CAN-4181 migration golden: core.featureFlag.* on the desktop dispatcher.
-// The real FeatureFlagService stays the one evaluator; core serves only the
-// flags the registry assigns to core or to both, from that evaluator, and no
-// client-supplied value reaches it. Only the LaunchDarkly SDK, the targeting
-// context and IPC registration are replaced. The suite runs on its own data
-// and secure directories, never inherited ones.
+// CAN-4181 migration golden, re-pointed by CAN-9905: core.featureFlag.* as
+// core-daemon serves it. Core-daemon's evaluator is the one evaluator; core
+// serves only the flags the registry assigns to core or to both, from that
+// evaluator, and no client-supplied value reaches it. Electron main's gates
+// read main's real read-only mirror of the same daemon state, and main's
+// dispatcher relays its clients' reads and streams to the daemon. Only the
+// LaunchDarkly SDK, the targeting context, IPC registration and the daemon
+// connection (an in-process dispatcher with the daemon's handlers) are
+// replaced. The suite runs on its own data and secure directories, never
+// inherited ones.
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,6 +21,7 @@ import {
   type CoreFeatureFlagHost,
 } from '@canopy/core-runtime/feature-flag';
 import {
+  CORE_FEATURE_FLAG_INSTRUCTION_DEFINITIONS,
   CORE_FEATURE_FLAG_QUERY_DEFINITIONS,
   CORE_FEATURE_FLAG_STREAM_DEFINITIONS,
   FEATURE_FLAG_GRANTS,
@@ -40,7 +45,12 @@ import {
   getFeatureFlagService,
   type FeatureFlagService,
 } from '../feature-flags';
-import { LAUNCHDARKLY_RETRY_TRIGGER_MIN_INTERVAL_MS } from '../feature-flags/service';
+import { LAUNCHDARKLY_RETRY_TRIGGER_MIN_INTERVAL_MS } from '@canopy/core-runtime/node/feature-flag';
+import {
+  createFakeLaunchDarkly,
+  createFlagDaemon,
+  type FlagDaemon,
+} from './feature-flag-daemon-harness';
 import {
   disposeLabsExperimentsService,
   getLabsExperimentsService,
@@ -58,11 +68,19 @@ jest.mock('../ipc/register', () => ({
 const mockTargeting = { key: 'anonymous-install' };
 jest.mock('../feature-flags/context', () => ({
   ...jest.requireActual<object>('../feature-flags/context'),
-  buildDesktopFeatureFlagContext: (): Promise<object> =>
+  buildDesktopFeatureFlagTargeting: (): Promise<object> =>
     Promise.resolve({
-      kind: 'user',
-      key: mockTargeting.key,
-      anonymous: true,
+      context: {
+        kind: 'user',
+        key: mockTargeting.key,
+        anonymous: true,
+        operatingSystem: 'linux',
+        architecture: 'x64',
+        appVersion: '0.0.0',
+        canopyOrganizationIds: [],
+        canopyTeamIds: [],
+      },
+      custodyAccountId: null,
     }),
 }));
 
@@ -99,32 +117,21 @@ jest.mock('../canopy-cloud/client', () => ({
     Promise.reject(new Error('No Canopy Cloud in the golden.')),
 }));
 
-const ld = {
-  values: {} as Record<string, unknown>,
-  changeListeners: new Set<() => void>(),
-  initError: null as Error | null,
-};
-const fakeLaunchDarkly = {
-  initialize: (): object => ({
-    variation: (key: string, fallback: unknown): unknown =>
-      key in ld.values ? ld.values[key] : fallback,
-    on: (_event: string, listener: () => void): void => {
-      ld.changeListeners.add(listener);
+const ld = createFakeLaunchDarkly();
+// Electron main's daemon connection: an in-process daemon, set per test.
+const daemonRef: { current: FlagDaemon | null } = { current: null };
+jest.mock('../canopy-runtime/electron-daemon-access', () => ({
+  ...jest.requireActual<object>('../canopy-runtime/electron-daemon-access'),
+  getElectronDaemonFilesContext: (): Promise<object> =>
+    Promise.resolve({ authorityId: 'local' }),
+  getElectronDaemonConnections: (): object => ({
+    get: (): Promise<object> => {
+      const current = daemonRef.current;
+      return current
+        ? Promise.resolve({ client: current.client() })
+        : Promise.reject(new Error('The background service is not running.'));
     },
-    off: (_event: string, listener: () => void): void => {
-      ld.changeListeners.delete(listener);
-    },
-    waitForInitialization: (): Promise<void> =>
-      ld.initError ? Promise.reject(ld.initError) : Promise.resolve(),
-    identify: (): Promise<void> => Promise.resolve(),
-    close: (): Promise<void> => Promise.resolve(),
   }),
-};
-jest.mock('@canopy/desktop-shared/node/lib/packaged-module-loader', () => ({
-  ...jest.requireActual<object>(
-    '@canopy/desktop-shared/node/lib/packaged-module-loader',
-  ),
-  loadRequiredNodeModule: (): object => fakeLaunchDarkly,
 }));
 jest.mock('../lib/web-contents-send', () => ({
   ...jest.requireActual<object>('../lib/web-contents-send'),
@@ -159,15 +166,22 @@ type FlagDispatcher = CanopyDispatcher<
   typeof CORE_FEATURE_FLAG_STREAM_DEFINITIONS
 >;
 
-/** The production adapter over the desktop host, or handlers over a test host. */
+/** The daemon the current test runs; set by liveService. */
+let daemon: FlagDaemon;
+
+/**
+ * Core-daemon's dispatcher with its production handlers, or the shared
+ * handlers over a test host.
+ */
 function dispatcherOver(
   host?: CoreFeatureFlagHost,
   retain = 256,
 ): FlagDispatcher {
-  const flagHandlers =
-    host === undefined
-      ? createCoreFeatureFlagAdapter()
-      : createCoreFeatureFlagHandlers(host, { epoch: 'golden', retain });
+  if (host === undefined) return daemon.dispatcher;
+  const flagHandlers = createCoreFeatureFlagHandlers(host, {
+    epoch: 'golden',
+    retain,
+  });
   return createCanopyDispatcher({
     profile: 'core',
     definitions: {
@@ -183,12 +197,39 @@ function dispatcherOver(
   });
 }
 
-/** The process-wide service the IPC handlers and main gates read. */
+/** Electron main's dispatcher: its production relay to core-daemon. */
+function desktopRelay(): FlagDispatcher {
+  const relay = createCoreFeatureFlagAdapter(() =>
+    daemonRef.current
+      ? Promise.resolve(daemonRef.current.client())
+      : Promise.reject(new Error('The background service is not running.')),
+  );
+  return createCanopyDispatcher({
+    profile: 'core',
+    definitions: {
+      queries: CORE_FEATURE_FLAG_QUERY_DEFINITIONS,
+      instructions: {},
+      streams: CORE_FEATURE_FLAG_STREAM_DEFINITIONS,
+    },
+    handlers: {
+      queries: relay.queries,
+      instructions: {},
+      streams: relay.streams,
+    },
+  });
+}
+
+/**
+ * Starts core-daemon's evaluator and Electron main's mirror of it, which the
+ * IPC handlers and main gates read.
+ */
 async function liveService(
   values: Record<string, unknown>,
 ): Promise<FeatureFlagService> {
   ld.values = values;
   process.env.LAUNCHDARKLY_DESKTOP_CLIENT_SIDE_ID = 'test-id';
+  daemon = createFlagDaemon(ld);
+  daemonRef.current = daemon;
   const service = getFeatureFlagService();
   await service.initialize();
   return service;
@@ -250,7 +291,11 @@ async function openRefusal(
   return opened.ended();
 }
 
-const settle = (): Promise<void> => new Promise((done) => setImmediate(done));
+// A few turns: main's mirror and relay reach the daemon through promises.
+const settle = async (): Promise<void> => {
+  for (let turn = 0; turn < 5; turn += 1)
+    await new Promise((done) => setImmediate(done));
+};
 
 beforeAll(() => {
   for (const [name, dir] of Object.entries(ISOLATED_DIRS)) {
@@ -271,8 +316,9 @@ afterAll(() => {
 afterEach(async () => {
   await disposeLabsExperimentsService();
   await disposeFeatureFlagService();
-  ld.changeListeners.clear();
-  ld.initError = null;
+  await daemonRef.current?.dispose();
+  daemonRef.current = null;
+  ld.reset();
   mockTargeting.key = 'anonymous-install';
   mockAccounts.current = null;
   mockAccounts.listeners.clear();
@@ -414,7 +460,9 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
     await settle();
     expect(
       live.items.map(({ event }) => [event.revision, event.changed]),
-    ).toEqual([[0, { [SAMPLE_FLAG]: false }]]);
+    ).toEqual([[expect.any(Number), { [SAMPLE_FLAG]: false }]]);
+    // Revisions count from wherever the daemon's evaluator is.
+    const base = live.items[0]?.event.revision ?? 0;
 
     // A change outside core's flags never makes a revision.
     ld.values = { [SAMPLE_FLAG]: false, [SIGN_IN_REQUIRED]: true };
@@ -426,8 +474,8 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
     expect(
       live.items.map(({ event }) => [event.revision, event.changed]),
     ).toEqual([
-      [0, { [SAMPLE_FLAG]: false }],
-      [1, { [SAMPLE_FLAG]: true }],
+      [base, { [SAMPLE_FLAG]: false }],
+      [base + 1, { [SAMPLE_FLAG]: true }],
     ]);
     live.close();
 
@@ -437,7 +485,7 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
     await settle();
     expect(
       resumed.items.map(({ event }) => [event.revision, event.changed]),
-    ).toEqual([[1, { [SAMPLE_FLAG]: true }]]);
+    ).toEqual([[base + 1, { [SAMPLE_FLAG]: true }]]);
     resumed.close();
 
     const foreign = await openRefusal(dispatcher, {
@@ -520,7 +568,8 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
     ld.initError = new Error(
       `EACCES: permission denied, open '${hostPath}/identity.json'`,
     );
-    await service.initialize();
+    // A LaunchDarkly restart in core-daemon that fails.
+    await daemon.evaluator.initialize();
     await settle();
     // The desktop host keeps the raw error for its own logs.
     expect(service.getSnapshot().error).toContain(hostPath);
@@ -564,7 +613,7 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
     ]);
 
     // Signing in to another account resets the targeting context.
-    service.invalidateContext();
+    daemon.evaluator.invalidateContext();
     await settle();
     expect(before.ended()).toMatchObject({
       code: 'core.featureFlag.snapshotRequired',
@@ -597,7 +646,7 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
     );
     ld.values = { [SAMPLE_FLAG]: true };
     for (const listener of ld.changeListeners) listener();
-    service.invalidateContext();
+    daemon.evaluator.invalidateContext();
 
     const read: unknown[] = [];
     for await (const frame of handle.frames)
@@ -620,7 +669,7 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
   });
 
   it('forgets every earlier account across back-to-back switches', async () => {
-    const service = await liveService({ [SAMPLE_FLAG]: true });
+    await liveService({ [SAMPLE_FLAG]: true });
     const dispatcher = dispatcherOver();
     const streams: Array<Awaited<ReturnType<typeof collect>>> = [];
     // Each stream reopens straight from its end frame, as the error asks.
@@ -634,8 +683,8 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
     await open();
     await settle();
 
-    service.invalidateContext();
-    service.invalidateContext();
+    daemon.evaluator.invalidateContext();
+    daemon.evaluator.invalidateContext();
     await settle();
     expect(streams.map(({ items }) => items[0]?.cursor.daemonEpoch)).toEqual([
       expect.any(String),
@@ -696,9 +745,10 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
 
     // A failed start leaves a backoff retry pending, as an outage does.
     ld.initError = new Error('LaunchDarkly is unreachable.');
-    await service.initialize();
+    await daemon.evaluator.initialize();
     ld.initError = null;
-    // Window focus retries early, under another identity.
+    // Window focus retries early, under another identity: main probes it
+    // as the retry starts, as the in-process evaluator did.
     mockTargeting.key = 'another-install';
     ld.values = { [SAMPLE_FLAG]: false };
     const now = Date.now();
@@ -748,25 +798,44 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
     const dispatcher = dispatcherOver();
     let reopened: ReturnType<typeof collect> | undefined;
     let switched = false;
+    // The opening event carries the daemon's current revision, which counts
+    // from wherever its evaluator is: only that event is skipped.
+    const { revision: opening } = await dispatcher.query(
+      'core.featureFlag.snapshot.get',
+      { keys: [SAMPLE_FLAG] },
+      { caller: renderer },
+    );
+    const generation = daemon.evaluator.getContextGeneration();
     // Two account switches made while a revision is being delivered queue
     // two resets; the stream reopened from the first one is already current.
     const first = await collect(
       dispatcher,
       { keys: [SAMPLE_FLAG] },
       (event) => {
-        if (event.revision === 0 || switched) return;
+        if (event.revision === opening || switched) return;
         switched = true;
-        service.invalidateContext();
-        service.invalidateContext();
+        daemon.evaluator.invalidateContext();
+        daemon.evaluator.invalidateContext();
       },
       () => {
         reopened = collect(dispatcher, { keys: [SAMPLE_FLAG] });
       },
     );
     await settle();
+    // The opening event queued nothing: the stream is still open on it.
+    expect(switched).toBe(false);
+    expect(first.items.map(({ event }) => event.revision)).toEqual([opening]);
+    expect(first.ended()).toBeUndefined();
     ld.values = { [SAMPLE_FLAG]: true };
     for (const listener of ld.changeListeners) listener();
     await settle();
+    // Both resets were queued during the next live revision's delivery.
+    expect(switched).toBe(true);
+    expect(first.items.map(({ event }) => event.revision)).toEqual([
+      opening,
+      opening + 1,
+    ]);
+    expect(daemon.evaluator.getContextGeneration()).toBe(generation + 2);
     expect(first.ended()).toMatchObject({
       code: 'core.featureFlag.snapshotRequired',
     });
@@ -846,5 +915,89 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
     await settle();
     expect(held.items.map(({ event }) => event.revision)).toEqual([3, 4, 5, 6]);
     held.close();
+  });
+});
+
+describe('Electron main relays core.featureFlag to core-daemon (CAN-9905)', () => {
+  it("relays the core view and refuses the desktop scope for main's clients", async () => {
+    const service = await liveService({ [SAMPLE_FLAG]: true });
+    const relay = desktopRelay();
+
+    const relayed = await relay.query(
+      'core.featureFlag.snapshot.get',
+      {},
+      { caller: renderer },
+    );
+    const direct = await daemon.dispatcher.query(
+      'core.featureFlag.snapshot.get',
+      {},
+      { caller: renderer },
+    );
+    expect(relayed).toEqual(direct);
+    expect(relayed.desktop).toBeUndefined();
+    expect(relayed.flags[SAMPLE_FLAG]).toBe(service.isEnabled(SAMPLE_FLAG));
+
+    // Main's session holds the desktop grant; its clients never borrow it.
+    expect(
+      await refusal(
+        relay.query(
+          'core.featureFlag.snapshot.get',
+          { scope: 'desktop' },
+          { caller: renderer },
+        ),
+      ),
+    ).toMatchObject({
+      kind: 'permission_denied',
+      code: 'core.featureFlag.desktopScopeRefused',
+    });
+    const refused = await collect(relay, { scope: 'desktop' } as never);
+    await settle();
+    expect(refused.items).toEqual([]);
+    expect(refused.ended()).toMatchObject({
+      code: 'core.featureFlag.desktopScopeRefused',
+    });
+
+    // A relayed stream carries the daemon's cursors and live changes.
+    const stream = await collect(relay, { keys: [SAMPLE_FLAG] });
+    await settle();
+    ld.values = { [SAMPLE_FLAG]: false };
+    ld.emitChange();
+    await settle();
+    expect(stream.items.map(({ event }) => event.changed)).toEqual([
+      { [SAMPLE_FLAG]: true },
+      { [SAMPLE_FLAG]: false },
+    ]);
+    expect(service.isEnabled(SAMPLE_FLAG)).toBe(false);
+    stream.close();
+  });
+
+  it('fails closed with no in-process answer when core-daemon is unreachable', async () => {
+    await liveService({ [SAMPLE_FLAG]: true });
+    const relay = desktopRelay();
+    const starts = ld.starts;
+    daemonRef.current = null;
+
+    expect(
+      await refusal(
+        relay.query('core.featureFlag.snapshot.get', {}, { caller: renderer }),
+      ),
+    ).toMatchObject({ kind: 'unavailable' });
+    const stream = await collect(relay, {});
+    await settle();
+    expect(stream.items).toEqual([]);
+    expect(stream.ended()).toBeDefined();
+    expect(ld.starts).toBe(starts);
+  });
+
+  it("declares the evaluator controls for main's peer only, never for windows", () => {
+    expect(
+      Object.keys(RELAY_DEFINITIONS.instructions).filter((name) =>
+        name.startsWith('core.featureFlag.'),
+      ),
+    ).toEqual([]);
+    for (const definition of Object.values(
+      CORE_FEATURE_FLAG_INSTRUCTION_DEFINITIONS,
+    ))
+      expect(definition.requiredGrants).toEqual([FEATURE_FLAG_GRANTS.desktop]);
   });
 });

@@ -62,6 +62,7 @@ import { useAutomationsStore } from '@/stores/automationsStore';
 import { useGitHubStore } from '@/stores/githubStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useWorkflowsViewStore } from '@/stores/workflowsViewStore';
+import { automationRunHoldsActivity } from '@canopy/desktop-shared/lib/automation-run-phase';
 import type { ScheduledActivity } from '@canopy/desktop-shared/types';
 import type { AutomationMutationResponse } from '@canopy/desktop-shared/types';
 import type { AutomationsPageBodyApi } from '../../pages/AutomationsPage';
@@ -610,7 +611,7 @@ export function WorkflowsLibraryTab({
     () =>
       new Set([
         ...automations.recentRuns
-          .filter((run) => run.status === 'running')
+          .filter(automationRunHoldsActivity)
           .map((run) => run.activityId),
         ...(automations.runningActivityId !== null
           ? [automations.runningActivityId]
@@ -675,8 +676,9 @@ export function WorkflowsLibraryTab({
   }, [pipelines, pendingDelete, removeAutomationRow]);
 
   const deletingRunning =
-    pendingDelete?.row.lastRun?.state === 'running' &&
-    pendingDelete.target.kind === 'automation';
+    pendingDelete?.target.kind === 'automation' &&
+    // A workflow the run already started goes on after the delete.
+    runningActivityIds.has(pendingDelete.target.activity.id);
   // Project pipelines are the selected worktree's copies (CAN-965): name it,
   // and count the ones only the project's other worktrees hold.
   const projectPlace = data.projectPlace;

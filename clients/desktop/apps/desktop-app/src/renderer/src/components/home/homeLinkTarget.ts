@@ -1159,7 +1159,7 @@ export async function materializeHomeLinkPlan(
       deps,
     );
     if (latest.matches.length === 1)
-      return finishWithProject(latest.matches[0], pending, deps, false);
+      return await finishWithProject(latest.matches[0], pending, deps, false);
     if (latest.unknown || latest.matches.length > 1)
       return {
         ok: false,

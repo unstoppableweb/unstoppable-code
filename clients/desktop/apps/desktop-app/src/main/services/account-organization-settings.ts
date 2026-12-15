@@ -227,8 +227,6 @@ export interface AccountOrganizationSettingsService {
     this: void,
     accountId: string,
   ): Promise<SettingsPaymentHandoffAvailability>;
-  /** Number of open window subscriptions (diagnostics and tests). */
-  subscriptionCount(this: void): number;
   dispose(this: void): void;
 }
 
@@ -709,7 +707,6 @@ export function createAccountOrganizationSettingsService<
     paymentHandoffAvailability: async (accountId) => ({
       available: await deps.paymentHandoffAvailable(accountId),
     }),
-    subscriptionCount: () => streams.size,
     dispose: (): void => {
       stopAccountWatch();
       for (const entry of Array.from(streams.values())) closeStream(entry);

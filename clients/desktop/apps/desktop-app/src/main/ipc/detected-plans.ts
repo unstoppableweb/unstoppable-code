@@ -1,7 +1,7 @@
 import type { BrowserWindow } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { types } from 'node:util';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   PLAN_ERROR_CODES,
   type CanopyCallerDescriptor,
@@ -19,7 +19,10 @@ import {
   detectedPlanUpdateParams,
 } from '@canopy/desktop-shared/lib/tracked-plan-params';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
-import { withTrackedPlansIpcProjection } from '../canopy-runtime/plan-update-publisher';
+import {
+  withTrackedPlansIpcProjection,
+  type DetectedPlansChannelPush,
+} from '../canopy-runtime/plan-update-publisher';
 import { legacyError } from '../canopy-runtime/tracked-plan-projection';
 import { validateId } from '../lib/validation';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
@@ -32,7 +35,11 @@ import { registerIpcHandler } from './register';
  * The detected-plans channels project `core.plan.detected.*` (CAN-4165 PR
  * 5b), which remote windows and Remote Control still use. A channel write's
  * window hears of it from the channel, as before; the publisher announces a
- * write from another binding, the main window's relay included (PR 7c).
+ * write from another binding, the main window's relay included (PR 7c). The
+ * channel's push runs where the adapter announces the write, in that
+ * worktree's order, so it never lands after a newer reconciled list; a write
+ * whose outcome was uncertain is announced by that reconciliation instead
+ * (CAN-9910).
  */
 
 type PlanDispatcher = Pick<DesktopCanopyDispatcher, 'query' | 'instruction'>;
@@ -41,9 +48,12 @@ type PlanDispatcher = Pick<DesktopCanopyDispatcher, 'query' | 'instruction'>;
  * The channel always answered the writer's own refusal of a damaged file,
  * and the other refusals as the tracked-plans channels do.
  */
-async function projected<Result>(call: () => Promise<Result>): Promise<Result> {
+async function projected<Result>(
+  call: () => Promise<Result>,
+  pushDetected?: DetectedPlansChannelPush,
+): Promise<Result> {
   try {
-    return await withTrackedPlansIpcProjection(call);
+    return await withTrackedPlansIpcProjection(call, pushDetected);
   } catch (error) {
     if (
       error instanceof CanopyOperationError &&
@@ -79,6 +89,7 @@ export async function scanDetectedPlansForIpc(
   dispatcher: PlanDispatcher,
   caller: CanopyCallerDescriptor,
   request: DetectedPlansScanRequest,
+  pushDetected?: DetectedPlansChannelPush,
 ): Promise<DetectedPlansScanResponse> {
   const scope = validateScope(request);
   validateId(request.chatId, 'chatId');
@@ -95,13 +106,14 @@ export async function scanDetectedPlansForIpc(
       },
     );
     return { entries: detected, newlyDetected };
-  });
+  }, pushDetected);
 }
 
 export async function updateDetectedPlanForIpc(
   dispatcher: PlanDispatcher,
   caller: CanopyCallerDescriptor,
   request: DetectedPlanUpdateRequest,
+  pushDetected?: DetectedPlansChannelPush,
 ): Promise<DetectedPlanEntry[]> {
   const scope = validateScope(request);
   validateId(request.entryId, 'entryId');
@@ -120,6 +132,7 @@ export async function updateDetectedPlanForIpc(
           },
         )
       ).detected,
+    pushDetected,
   );
 }
 
@@ -130,21 +143,15 @@ export function registerDetectedPlansHandlers(
 ): void {
   registerIpcHandler<[DetectedPlansScanRequest], DetectedPlansScanResponse>(
     IPC_CHANNELS.detectedPlansScan,
-    async (event, request) => {
-      const response = await scanDetectedPlansForIpc(
+    (event, request) =>
+      scanDetectedPlansForIpc(
         dispatcher,
         resolveCaller(event),
         request,
-      );
-      if (response.newlyDetected.length > 0) {
-        sendToWindow(getWindow(), IPC_CHANNELS.detectedPlansUpdated, {
-          projectId: request.projectId,
-          worktreeId: request.worktreeId,
-          entries: response.entries,
-        });
-      }
-      return response;
-    },
+        (pushed) => {
+          sendToWindow(getWindow(), IPC_CHANNELS.detectedPlansUpdated, pushed);
+        },
+      ),
   );
 
   registerIpcHandler<[DetectedPlansListRequest], DetectedPlanEntry[]>(
@@ -155,18 +162,14 @@ export function registerDetectedPlansHandlers(
 
   registerIpcHandler<[DetectedPlanUpdateRequest], DetectedPlanEntry[]>(
     IPC_CHANNELS.detectedPlansUpdate,
-    async (event, request) => {
-      const entries = await updateDetectedPlanForIpc(
+    (event, request) =>
+      updateDetectedPlanForIpc(
         dispatcher,
         resolveCaller(event),
         request,
-      );
-      sendToWindow(getWindow(), IPC_CHANNELS.detectedPlansUpdated, {
-        projectId: request.projectId,
-        worktreeId: request.worktreeId,
-        entries,
-      });
-      return entries;
-    },
+        (pushed) => {
+          sendToWindow(getWindow(), IPC_CHANNELS.detectedPlansUpdated, pushed);
+        },
+      ),
   );
 }

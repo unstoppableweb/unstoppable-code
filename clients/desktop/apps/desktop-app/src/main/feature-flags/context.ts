@@ -1,5 +1,4 @@
 import { app as electronApp } from 'electron';
-import type { LDContext } from 'launchdarkly-node-client-sdk';
 import { getStableAnonymousKey } from '../lib/anonymous-id';
 import { getEffectiveUsageDataPolicy } from '../lib/usage-data-policy';
 import {
@@ -102,7 +101,7 @@ export function buildDesktopFeatureFlagContextFromTargeting(input: {
   codex: ProviderTargetingInfo;
   canopy: CanopyServerTargetingInfo;
   reduced?: boolean;
-}): DesktopFeatureFlagContext & LDContext {
+}): DesktopFeatureFlagContext {
   return {
     kind: 'user',
     ...(input.reduced === true
@@ -127,9 +126,15 @@ export function getLastBuiltFeatureFlagIdentity(): boolean | null {
   return lastBuiltFeatureFlagIdentity;
 }
 
-export async function buildDesktopFeatureFlagContext(): Promise<
-  DesktopFeatureFlagContext & LDContext
-> {
+/**
+ * The targeting facts main publishes to core-daemon's evaluator (CAN-9905):
+ * account and provider identifiers only, never a token or credential, and
+ * the custody account they were read for (kept out of the context itself).
+ */
+export async function buildDesktopFeatureFlagTargeting(): Promise<{
+  context: DesktopFeatureFlagContext;
+  custodyAccountId: string | null;
+}> {
   const [anonymousKey, github, claude, codex, canopy] = await Promise.all([
     getStableAnonymousKey(),
     readGitHubTargetingInfo(),
@@ -140,15 +145,18 @@ export async function buildDesktopFeatureFlagContext(): Promise<
   const identity = getEffectiveUsageDataPolicy().featureFlagIdentity;
   lastBuiltFeatureFlagIdentity = identity;
 
-  return buildDesktopFeatureFlagContextFromTargeting({
-    anonymousKey,
-    appVersion: electronApp.getVersion(),
-    github,
-    claude,
-    codex,
-    canopy,
-    // The flag key comes from `feature-flags-context.json`, never the PostHog
-    // identity file, so anonymous mode works with PostHog fully off.
-    reduced: !identity,
-  });
+  return {
+    context: buildDesktopFeatureFlagContextFromTargeting({
+      anonymousKey,
+      appVersion: electronApp.getVersion(),
+      github,
+      claude,
+      codex,
+      canopy,
+      // The flag key comes from `feature-flags-context.json`, never the
+      // PostHog identity file, so anonymous mode works with PostHog fully off.
+      reduced: !identity,
+    }),
+    custodyAccountId: canopy.custodyAccountId ?? null,
+  };
 }

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import {
@@ -30,6 +31,8 @@ import { CanopyCloudConfigError, getCanopyCloudBaseUrl } from './config';
 const CANOPY_CLOUD_REQUEST_TIMEOUT_MS = 15_000;
 const CANOPY_CLOUD_GET_RETRY_DELAYS_MS = [400, 1_500] as const;
 const CANOPY_CLOUD_MAX_RETRY_AFTER_MS = 5_000;
+const DIALOG_READ_ATTEMPT_TIMEOUT_MS = 4_000;
+const DIALOG_READ_DEADLINE_MS = 8_000;
 const CLOUD_DISPLAY_NAME = `${BRAND.displayName} Cloud`;
 
 export interface CanopyCloudRequestInit extends RequestInit {
@@ -144,13 +147,54 @@ function buildCloudPath(baseUrl: string, pathname: string): string {
   return `${baseUrl}${pathname}`;
 }
 
+interface CanopyCloudAccountBinding {
+  /** The account every credential resolved in scope must be; null: none. */
+  readonly accountId: string | null;
+  readonly refuse: () => Error;
+  readonly parent: CanopyCloudAccountBinding | undefined;
+}
+
+const accountBindings = new AsyncLocalStorage<CanopyCloudAccountBinding>();
+
+/**
+ * Runs `operation` with every credential it resolves bound to `accountId`
+ * (null: signed out). The binding is fixed when the scope opens, never pinned
+ * by a credential resolved inside it. A credential of another account, or of
+ * none, throws `refuse()` before any request is sent with it, so an
+ * in-process fallback never reaches the cloud under an account its call did
+ * not start on (CAN-9911). Scopes nest: every enclosing binding must hold
+ * too.
+ */
+export function runWithCanopyCloudAccountBinding<T>(
+  accountId: string | null,
+  refuse: () => Error,
+  operation: () => Promise<T>,
+): Promise<T> {
+  return accountBindings.run(
+    { accountId, refuse, parent: accountBindings.getStore() },
+    operation,
+  );
+}
+
+function assertCanopyCloudAccountBinding(resolved: string | null): void {
+  for (
+    let binding = accountBindings.getStore();
+    binding;
+    binding = binding.parent
+  ) {
+    if (binding.accountId !== resolved) throw binding.refuse();
+  }
+}
+
 async function resolveCloudCredentials(
   options?: Parameters<typeof getCanopyCloudCredentials>[0],
 ): Promise<Awaited<ReturnType<typeof getCanopyCloudCredentials>>> {
   try {
-    return await (options
+    const credentials = await (options
       ? getCanopyCloudCredentials(options)
       : getCanopyCloudCredentials());
+    assertCanopyCloudAccountBinding(credentials.account?.id ?? null);
+    return credentials;
   } catch (error) {
     if (error instanceof CanopyCloudConfigError) {
       throw new CanopyCloudClientError(
@@ -585,6 +629,35 @@ async function withBoundedCloudReadRetry<T>(options: {
   }
 
   throw new Error('Cloud read retry loop ended unexpectedly.');
+}
+
+/**
+ * CAN-9628, rule R-B: a cloud read a dialog waits on, such as the Share
+ * dialog's teams, organizations and share state. Each attempt times out at
+ * 4 seconds, and the signal this passes ends the whole read at 8 seconds,
+ * its retry and any Retry-After wait included (an aborted signal stops the
+ * read retries above), so a hanging cloud leaves the dialog in time to show
+ * its error with Try again. Reads only: writes, and the reads that decide a
+ * write, keep this client's own bounds.
+ */
+export async function withDialogReadBound<T>(
+  read: (bound: {
+    readonly timeoutMs: number;
+    readonly signal: AbortSignal;
+  }) => Promise<T>,
+): Promise<T> {
+  const deadline = new AbortController();
+  const timer = setTimeout(() => {
+    deadline.abort();
+  }, DIALOG_READ_DEADLINE_MS);
+  try {
+    return await read({
+      timeoutMs: DIALOG_READ_ATTEMPT_TIMEOUT_MS,
+      signal: deadline.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Sign-out relay revocations still in flight (CAN-7468). */

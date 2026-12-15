@@ -44,12 +44,42 @@ export const CanopyRequestMetadataSchema = z.strictObject({
    * only from the launching desktop's proven peer.
    */
   hookExecutionContext: z.string().min(1).max(512).nullable().optional(),
+  /**
+   * The local repository directory path Electron main supplies when routing
+   * `core.workspace.repository.add` to the daemon (CAN-9912). Host-reserved:
+   * only `core.workspace.repository.add` reads it, only the daemon accepts it,
+   * and only from the launching desktop's proven peer. Hashed via
+   * `projectW5HostPathFingerprint` into the path-free receipt parameter
+   * fingerprint and never returned on the wire.
+   */
+  repositorySelectionPath: z.string().min(1).max(4096).optional(),
+  /**
+   * CAN-9912: the manifest whose inherited defaults main normalized before
+   * a daemon plugins save. Host-reserved, accepted only from the desktop
+   * peer; a new decision must still match this SHA-256 preimage.
+   */
+  pluginDefaultsPreimage: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
+  /**
+   * CAN-9911: the cloud account id Electron main is signed in as, sent with
+   * a daemon call that uses the daemon's own provisioned cloud credential.
+   * Host-reserved: a daemon handler that reads it refuses with a typed
+   * `accountMismatch` decline before any cloud call when its credential
+   * belongs to another account, so a result is never labelled or written
+   * under an account main did not expect. Queries carry it too.
+   */
+  expectedCloudAccountId: z.string().min(1).max(256).optional(),
 });
 
 /** `_meta` members every instruction admits that catalog pages leave out (CAN-4733). */
 export const CANOPY_HOST_RESERVED_METADATA = [
   'dispatchId',
   'hookExecutionContext',
+  'repositorySelectionPath',
+  'pluginDefaultsPreimage',
+  'expectedCloudAccountId',
 ] as const;
 
 // Read queries do not negotiate keyed replay or carry a dispatch tag; the
@@ -59,6 +89,8 @@ export const CanopyQueryRequestMetadataSchema =
     idempotencyKey: true,
     dispatchId: true,
     hookExecutionContext: true,
+    repositorySelectionPath: true,
+    pluginDefaultsPreimage: true,
   });
 
 /** An unkeyed instruction's metadata: no idempotency key, but a dispatch tag. */

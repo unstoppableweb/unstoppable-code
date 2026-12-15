@@ -472,11 +472,10 @@ export function ImportPlanPicker({
       // selection. While importing they are aria-disabled, not disabled, so a
       // focused row keeps focus inside the dialog. The
       // selected row is the combobox's active descendant, its keyboard focus,
-      // so it keeps DESIGN.md's focus highlight rather than a checkmark.
+      // so it takes the picker's neutral highlight rather than a checkmark.
       <PickerOption
         role="option"
         active={selected}
-        activeTone="accent"
         id={optionIds.get(key)}
         tabIndex={-1}
         aria-selected={selected}

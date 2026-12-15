@@ -19,7 +19,10 @@ import {
   EXECUTION_HOST_STDIO_CHANNEL,
   encodeExecutionHostFrame,
 } from '../execution-host/channel';
-import { createOwnedProcessHostPort } from '../execution-host/owned-process-host';
+import {
+  createOwnedProcessHostPort,
+  ExecutionHostEnvironmentAmbiguousError,
+} from '../execution-host/owned-process-host';
 import type {
   ExecutionHostPort,
   ExecutionHostProcess,
@@ -166,6 +169,63 @@ afterAll(() => {
 });
 
 describeHosts('owned-process execution hosts', () => {
+  // Enter the owned port directly: the agent allowlist and its brand must
+  // not be the reason an ambiguous environment fails this check.
+  it('R7f-port refuses duplicate Windows spellings before process start', () => {
+    const start = jest.fn(services.start.bind(services));
+    const guarded = createOwnedProcessHostPort({
+      services: { start, shutdown: () => services.shutdown() },
+      nodeExecutable: process.execPath,
+      entryDirectory: dir,
+      cwd: dir,
+      environment: () => ({}),
+      refuseCaseAmbiguousKeys: true,
+    });
+    expect(() =>
+      guarded.launch({
+        entry: ENTRY,
+        serviceName: 'test-host',
+        env: { Path: 'a', PATH: 'b' },
+      }),
+    ).toThrow(ExecutionHostEnvironmentAmbiguousError);
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it('R7f-override removes every variant including budgeted Node options', async () => {
+    const starts: Readonly<Record<string, string>>[] = [];
+    const guarded = createOwnedProcessHostPort({
+      services: {
+        ...services,
+        start: (request) => {
+          starts.push(request.environment);
+          return Promise.reject(new Error('record only'));
+        },
+      },
+      shell: { executable: process.execPath, args: [] },
+      cwd: dir,
+      environment: () => ({ Path: 'old', PATH: 'old' }),
+      refuseCaseAmbiguousKeys: true,
+    });
+    const host = guarded.launch({
+      entry: ENTRY,
+      serviceName: 'test-host',
+      env: { path: 'new', Node_Options: 'override' },
+      budget: { heapMb: 128, rssMb: 256 },
+    });
+    await record(host).exit;
+    expect(
+      Object.keys(starts[0]).filter(
+        (key) => key.toUpperCase() === 'NODE_OPTIONS',
+      ),
+    ).toEqual([]);
+    expect(starts).toEqual([
+      {
+        path: 'new',
+        [EXECUTION_HOST_CHANNEL_ENV]: EXECUTION_HOST_STDIO_CHANNEL,
+      },
+    ]);
+  });
+
   it('reports spawn once, delivers messages posted before it, and exits after the last message', async () => {
     const host = launch();
     const seen = record(host);

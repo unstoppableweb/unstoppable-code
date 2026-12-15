@@ -293,8 +293,6 @@ function RetainedReviewChatDialog({
           value={{
             mode: 'read-only',
             reason: 'retained-chat',
-            containerType: 'CODE_WORKTREE',
-            runAllowed: false,
           }}
         >
           <ChatMessageList
@@ -390,7 +388,11 @@ function UsageLimitedSessionsSection({
     { kind: 'chat' }
   > | null>(null);
   const [first, ...rest] = sessions;
-  const resetAtMs = selectBlockingResetAtMs(provider.rateLimits, nowMs);
+  const resetAtMs = selectBlockingResetAtMs(
+    provider.provider,
+    provider.rateLimits,
+    nowMs,
+  );
   const entriesById = new Map(
     sessions.map((entry) => [waitingSessionId(entry.session), entry]),
   );
@@ -400,7 +402,7 @@ function UsageLimitedSessionsSection({
       : [toWaitingSession(first), ...rest.map(toWaitingSession)];
   const row =
     (waiting !== null || status === 'idle') &&
-    hasBlockingRateLimit(provider.rateLimits, nowMs) ? (
+    hasBlockingRateLimit(provider.provider, provider.rateLimits, nowMs) ? (
       <UsageLimitedSessionsControl
         testIdPrefix={`usage-provider-${provider.provider}`}
         state={

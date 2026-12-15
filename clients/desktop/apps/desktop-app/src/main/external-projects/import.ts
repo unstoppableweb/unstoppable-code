@@ -21,12 +21,12 @@ import {
   type PersistedChatTab,
   type SidebarItem,
 } from '@canopy/desktop-shared/types';
-import { publishCodexReconstructionSeed } from '../codex/reconstruction-seed-store';
+import { publishCodexReconstructionSeed } from '@canopy/core-runtime/node/agent/providers/codex';
 import { upsertPersistedChatTabs } from '../lib/chat-tab-dispatch-utils';
 import {
   claudeProjectDirCandidates,
   getClaudeCodeProjectsDir,
-} from '../lib/claude-project-paths';
+} from '@canopy/execution-engine/node/claude/claude-project-paths';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { sendToAllWindows } from '../lib/window-send';
 import { getWorktreeAttachmentsDir } from '../lib/paths';

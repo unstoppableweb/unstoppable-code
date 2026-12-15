@@ -6,6 +6,7 @@ import {
   type WorkerAgentProviderPlatformGetParams,
   type WorkerAgentProviderPlatformGetResult,
 } from '@canopy/protocol/canopy-core';
+import { getProviderPlatformInDaemon } from './daemon-agent-providers-route';
 
 /** The dispatcher surface the provider platform projection uses. */
 export interface WorkerAgentProviderPlatformDispatcher {
@@ -27,10 +28,14 @@ export async function isProviderPlatformSupportedThroughWorker(
   caller: CanopyCallerDescriptor,
   providerId: WorkerAgentProviderId,
 ): Promise<boolean> {
-  const result = await dispatcher.query(
-    'worker.agent.provider.platform.get',
-    { scope: {} },
-    { caller: { ...caller, grants: [WORKER_AGENT_GRANTS.read] } },
+  const params: WorkerAgentProviderPlatformGetParams = { scope: {} };
+  const result = await getProviderPlatformInDaemon(
+    params,
+    () =>
+      dispatcher.query('worker.agent.provider.platform.get', params, {
+        caller: { ...caller, grants: [WORKER_AGENT_GRANTS.read] },
+      }),
+    { caller },
   );
   return result.providerIds.includes(providerId);
 }

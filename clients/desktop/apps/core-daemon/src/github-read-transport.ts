@@ -1,11 +1,94 @@
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import type { GitHubCredentialLeasePort } from '@canopy/core-runtime/node/git';
 import { GitHubBrokerError } from '@canopy/core-runtime/node/github/broker/errors';
 import {
   isGitHubWriteOperation,
   type GitHubReadTransport,
+  type GitHubReadOperation,
 } from '@canopy/core-runtime/node/github/daemon-github-broker';
 
 const LEASE_TTL_MS = 30_000;
+
+const refused = (reason: string): GitHubBrokerError =>
+  new GitHubBrokerError(
+    'not_authenticated',
+    `The daemon has no GitHub credential to read with (${reason}).`,
+    // CAN-9827: the refusal's reason, structured, so an absent credential
+    // answers as nothing sent; the message stays as it was.
+    { cause: { credentialRefusal: reason } },
+  );
+
+// Only the daemon can compare these identities, even across token cache expiry.
+const scopeKey = randomBytes(32);
+function cliScope(material: Uint8Array): string {
+  return createHmac('sha256', scopeKey).update(material).digest('hex');
+}
+
+/**
+ * Why vault protection refuses an `absent` credential claim now, or `null`
+ * when protection is positively established as `available`. Missing, throwing,
+ * locked, unprobed, denied, key-missing or unavailable protection all fail
+ * closed so Electron never treats the refusal as permission to write in
+ * process.
+ */
+async function vaultProtectionRefusal(
+  vaultProtection: (() => Promise<string>) | undefined,
+): Promise<'locked' | 'unavailable' | null> {
+  if (!vaultProtection) return 'unavailable';
+  let state: string;
+  try {
+    state = await vaultProtection();
+  } catch {
+    return 'unavailable';
+  }
+  if (state === 'available') return null;
+  return state === 'locked' ? 'locked' : 'unavailable';
+}
+
+async function refusalReason(
+  reason: string,
+  vaultProtection: (() => Promise<string>) | undefined,
+): Promise<string> {
+  if (reason !== 'absent') return reason;
+  return (await vaultProtectionRefusal(vaultProtection)) ?? 'absent';
+}
+
+/**
+ * A null desktop epoch says nothing about vault availability. Ask the same
+ * lease port as the transport before entering a read model or a paused queue.
+ * Only an explicit absent refusal while vault protection is positively
+ * `available` permits a legacy write (`core.pullRequest.noCredential`). A PAT
+ * that appeared since the epoch read must wait for a new dispatch.
+ */
+export async function resolveGitHubCliScope(
+  leases: GitHubCredentialLeasePort,
+  operation: GitHubReadOperation,
+  eligible: boolean,
+  vaultProtection?: () => Promise<string>,
+): Promise<string> {
+  const minted = await leases.mint({
+    audience: {
+      operation,
+      key: randomUUID(),
+      ...(eligible && { githubCliFallback: true }),
+    },
+    purpose: isGitHubWriteOperation(operation)
+      ? 'github-api-write'
+      : 'github-api',
+    expiresAt: performance.now() + LEASE_TTL_MS,
+  });
+  if (minted.kind === 'refused')
+    throw refused(await refusalReason(minted.reason, vaultProtection));
+  try {
+    if (!eligible) throw refused('stale');
+    const identity = await minted.lease.deliver(minted.lease, cliScope);
+    if (identity.kind === 'refused')
+      throw refused(await refusalReason(identity.reason, vaultProtection));
+    return identity.value;
+  } finally {
+    minted.lease.revoke();
+  }
+}
 
 /** The header GitHub expects: a JWT as bearer, any other token as `token`. */
 function authorizationFor(material: Uint8Array): string {
@@ -31,12 +114,7 @@ export function createDaemonGitHubReadTransport(options: {
 }): GitHubReadTransport {
   const send = options.fetch ?? fetch;
   const apiUrl = options.apiUrl ?? 'https://api.github.com';
-  const refused = (reason: string): GitHubBrokerError =>
-    new GitHubBrokerError(
-      'not_authenticated',
-      `The daemon has no GitHub credential to read with (${reason}).`,
-    );
-  return async ({ audience, method, path, body, signal }) => {
+  return async ({ audience, method, path, body, signal, githubCliScope }) => {
     const lease = {
       purpose: isGitHubWriteOperation(audience.operation)
         ? 'github-api-write'
@@ -50,8 +128,14 @@ export function createDaemonGitHubReadTransport(options: {
     if (minted.kind !== 'minted') throw refused(minted.reason);
     try {
       signal.throwIfAborted();
-      const delivered = await minted.lease.deliver(lease, (material) =>
-        send(`${apiUrl}${path ?? '/graphql'}`, {
+      const delivered = await minted.lease.deliver(lease, (material) => {
+        // A queued request must never spend a different account's quota.
+        if (
+          githubCliScope !== undefined &&
+          cliScope(material) !== githubCliScope
+        )
+          return null;
+        return send(`${apiUrl}${path ?? '/graphql'}`, {
           method: method ?? 'POST',
           headers: {
             accept: 'application/vnd.github+json',
@@ -67,9 +151,10 @@ export function createDaemonGitHubReadTransport(options: {
           // branch) and nothing retries it. A read still fails on one.
           redirect: path === undefined ? 'error' : 'manual',
           signal,
-        }),
-      );
+        });
+      });
       if (delivered.kind !== 'delivered') throw refused(delivered.reason);
+      if (delivered.value === null) throw refused('stale');
       return await delivered.value;
     } finally {
       minted.lease.revoke();

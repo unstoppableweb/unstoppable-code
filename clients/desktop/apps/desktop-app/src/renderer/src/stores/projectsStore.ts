@@ -6,6 +6,11 @@ import {
 } from '@canopy/desktop-instrumentation/client';
 import { createWorktreeCreationActions } from './projectsStore.worktreeCreation';
 import {
+  takeHeldWorkspaceRevision,
+  withRevisionRefresh,
+} from './workspace-revision-edits';
+import type { WorkspaceReadRevisions } from '@canopy/desktop-shared/workspace-read-revisions';
+import {
   AppErrorSchema,
   createAppError,
   toAppError,
@@ -16,6 +21,10 @@ import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
 import { formatWorktreePrepareFailure } from '@canopy/ui-shared';
 import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
 import { isRetiredTemporaryWorkspace } from '@canopy/desktop-shared/lib/workspace-visibility';
+import {
+  mergeWorkspaceDriftReads,
+  type WorkspaceDriftRead,
+} from '@canopy/desktop-shared/lib/workspace-drift-reads';
 import { offerLifecycleJournalQuarantine } from '@canopy/app-state';
 import { purgeTerminalWorktree } from '@canopy/app-state/terminal';
 import { worktreeNameFromId } from '@canopy/protocol/worktree-branch-names';
@@ -85,6 +94,7 @@ import type {
   WorktreeHealthCheckResponse,
   WorktreeHealthIssue,
   WorktreePrStatus,
+  RelayedActionReference,
 } from '@canopy/desktop-shared/types';
 import { useChatStore } from './chatStore';
 import { useOllamaConnectionBannerStore } from './ollamaConnectionBannerStore';
@@ -290,11 +300,6 @@ export interface PendingRecommendedPluginPrompt {
   organization?: { readonly setupProjectId: string };
 }
 
-interface WorkspaceDriftEntry {
-  key: string;
-  summary: WorkspaceDriftSummary;
-}
-
 function normalizePausedHookKeys(keys: string[]): string[] {
   return Array.from(new Set(keys.filter((key) => key.length > 0))).sort();
 }
@@ -462,6 +467,12 @@ export interface ProjectsState {
   projects: SidebarItem[];
   /** Counts successful project loads, so on-demand reads can follow them. */
   projectsLoadCount: number;
+  /**
+   * The committed revisions the latest non-stale project load published,
+   * replaced whole by each load; null after a stale load or one without
+   * them. A workspace edit sends only a revision held here (CAN-3798).
+   */
+  workspaceRevisions: WorkspaceReadRevisions | null;
   isLoading: boolean;
   hasHydratedProjects: boolean;
   /** Whether the latest inventory read succeeded; includes silent refreshes. */
@@ -2184,6 +2195,11 @@ type CreatedWorktreeRegistration = {
 
 export interface CreateWorktreeOptions {
   sidebarItemGroupId?: string;
+  /**
+   * CAN-10087: the agent action relay this create runs for, so main can
+   * record a calling Bot from its own relay record.
+   */
+  relayedAction?: RelayedActionReference;
   /**
    * A client-claimed worktree id (a UUID). Main keeps it when no worktree
    * holds it; the created id is authoritative.
@@ -4738,6 +4754,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
   return {
     projects: [],
     projectsLoadCount: 0,
+    workspaceRevisions: null,
     isLoading: false,
     hasHydratedProjects: false,
     projectInventoryStatus: 'unhydrated',
@@ -5392,6 +5409,8 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
           set({
             projects: shareUnchangedProjects(get().projects, normalized),
             projectsLoadCount: get().projectsLoadCount + 1,
+            workspaceRevisions:
+              file.stale === true ? null : (file.revisions ?? null),
             isLoading: false,
             hasHydratedProjects: true,
             projectInventoryStatus: 'ready',
@@ -5554,19 +5573,14 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
           item.type === 'cowork'
             ? []
             : item.worktrees.map(async (worktree) => {
+                // A failed read is unknown, never "no drift" (CAN-9910).
                 const summary = await window.api
                   .readWorkspaceDriftSummary({
                     workspaceId: item.id,
                     worktreeId: worktree.uuid,
                   })
-                  .catch(
-                    (): WorkspaceDriftSummary => ({
-                      hasDrift: false,
-                      blockingIssueCount: 0,
-                      warningIssueCount: 0,
-                    }),
-                  );
-                const entry: WorkspaceDriftEntry = {
+                  .catch((): null => null);
+                const entry: WorkspaceDriftRead = {
                   key: createWorkspaceDriftKey(item.id, worktree.uuid),
                   summary,
                 };
@@ -5575,12 +5589,9 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         ),
       );
 
-      const workspaceDrift: Record<string, WorkspaceDriftSummary> = {};
-      for (const entry of entries) {
-        workspaceDrift[entry.key] = entry.summary;
-      }
-
-      set({ workspaceDrift });
+      set({
+        workspaceDrift: mergeWorkspaceDriftReads(get().workspaceDrift, entries),
+      });
     },
 
     browseForRepo: async () => {
@@ -6836,7 +6847,15 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       }
       set({ projects: nextProjects });
       try {
-        await window.api.updateWorkspaceMetadata({ workspaceId, pinned });
+        await withRevisionRefresh(
+          () =>
+            window.api.updateWorkspaceMetadata({
+              workspaceId,
+              pinned,
+              ...takeHeldWorkspaceRevision(get, set, workspaceId),
+            }),
+          () => get().loadProjects({ silent: true }),
+        );
       } catch (error) {
         set((state) => ({
           projects: state.projects.map((project) => {
@@ -6885,10 +6904,15 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       }
       set({ projects: nextProjects });
       try {
-        await window.api.updateWorkspaceMetadata({
-          workspaceId,
-          itemSortMode: mode,
-        });
+        await withRevisionRefresh(
+          () =>
+            window.api.updateWorkspaceMetadata({
+              workspaceId,
+              itemSortMode: mode,
+              ...takeHeldWorkspaceRevision(get, set, workspaceId),
+            }),
+          () => get().loadProjects({ silent: true }),
+        );
       } catch (error) {
         set((state) => ({
           projects: state.projects.map((project) => {

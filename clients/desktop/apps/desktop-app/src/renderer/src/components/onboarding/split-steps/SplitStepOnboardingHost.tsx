@@ -54,6 +54,7 @@ function gateView(
   checked: AlreadyHaveGit,
 ): OnboardingGateView | null {
   switch (state.kind) {
+    case 'service-unavailable': // Startup owns service recovery, including on macOS.
     case 'not-required':
     case 'detected':
       return null;

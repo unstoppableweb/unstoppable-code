@@ -35,7 +35,7 @@ export type DaemonPipelineEventsFrame = CanopyClientStreamFrame<
   object
 >;
 
-interface DaemonPipelineExecutionHandleOptions {
+export interface DaemonPipelineExecutionHandleOptions {
   executionId: string;
   initialState: ExecutionState;
   executionsDir: string;
@@ -280,7 +280,9 @@ export class DaemonPipelineExecutionHandle implements ExecutionHandle {
    * Starts following the run once the start is recorded and its observers
    * attached; a run that already settled ends with its lifecycle event.
    */
-  follow(options: { readonly resumed?: boolean } = {}): void {
+  follow(
+    options: { readonly resumed?: boolean; readonly drain?: boolean } = {},
+  ): void {
     if (this.settled || this.following) return;
     this.following = true;
     this.runCommitHooks();
@@ -297,7 +299,7 @@ export class DaemonPipelineExecutionHandle implements ExecutionHandle {
     }
     this.deliver(settledEvent(this.state));
     // A run that settled before main followed it may have notified first.
-    if (options.resumed) this.settle();
+    if (options.resumed && !options.drain) this.settle();
     else this.settleAndCollect();
   }
 

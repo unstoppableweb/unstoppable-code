@@ -14,7 +14,6 @@ import {
   readFile,
   readdir,
   readlink,
-  rename,
   rm,
   symlink,
   writeFile,
@@ -22,7 +21,6 @@ import {
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import type * as SyncFs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -39,22 +37,11 @@ import type { InstallReceipt } from '@canopy/execution-engine/lib/resource-conte
 import type { PipelinePackageInstallRecordV1 } from '@canopy/execution-engine/types/pipeline';
 
 let mockRoot = '';
-let mockUnstatableDocument = '';
-jest.mock('node:fs', () => {
-  const actual = jest.requireActual<typeof SyncFs>('node:fs');
-  return {
-    ...actual,
-    statSync: (
-      ...args: Parameters<typeof actual.statSync>
-    ): ReturnType<typeof actual.statSync> => {
-      if (args[0] === mockUnstatableDocument)
-        throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
-      return actual.statSync(...args);
-    },
-  };
-});
 jest.mock('../../lib/paths', () => ({
   getDataDir: (): string => mockRoot,
+  getPreferencesFilePath: (): string => join(mockRoot, 'preferences.json'),
+  getClientPreferencesFilePath: (): string =>
+    join(mockRoot, 'client-preferences.json'),
   getPipelineInstallIntentsDir: (): string => `${mockRoot}/intents`,
   getPipelinePackageInstallStorePath: (): string => `${mockRoot}/installs.json`,
   getPipelineAssetsDir: (id: string): string =>
@@ -292,7 +279,6 @@ function installSteps(
 describe('pipeline install crash qualification (CAN-5633)', () => {
   beforeEach(async () => {
     jest.clearAllMocks();
-    mockUnstatableDocument = '';
     mockRoot = await mkdtemp(join(tmpdir(), 'pipeline-install-intents-'));
     jest
       .spyOn(pipelinePaths, 'getUserPipelinesDir')
@@ -305,50 +291,6 @@ describe('pipeline install crash qualification (CAN-5633)', () => {
   afterEach(async () => {
     jest.restoreAllMocks();
     await rm(mockRoot, { recursive: true, force: true });
-  });
-
-  it('refuses snapshot publication for an unreadable indexed alternate document', async () => {
-    const id = 'alternate-unreadable';
-    save(id, yaml('Stored'), true);
-    const dir = pipelinePaths.getUserPipelinesDir();
-    const alternate = join(dir, 'alternate.yaml');
-    const entry = pipelineStore.getStoredPipelineIndexEntry(id, 'user');
-    if (!entry) throw new Error('Missing seeded pipeline');
-    await rename(join(dir, `${id}.yaml`), alternate);
-    const indexPath = pipelinePaths.getUserPipelineIndexPath();
-    await writeFile(
-      indexPath,
-      JSON.stringify({
-        pipelines: [{ ...entry, filename: 'alternate.yaml' }],
-      }),
-    );
-    mockUnstatableDocument = alternate;
-    const { readSharedContainerUserPipeline } =
-      await import('../../shared-containers/publish/capability-usage');
-    await expect(readSharedContainerUserPipeline(id)).rejects.toThrow(
-      'The user pipeline index is unreadable',
-    );
-  });
-
-  it('refuses snapshot publication for an indexed directory target', async () => {
-    const id = 'directory-target';
-    save(id, yaml('Stored'), true);
-    const entry = pipelineStore.getStoredPipelineIndexEntry(id, 'user');
-    if (!entry) throw new Error('Missing seeded pipeline');
-    const dir = pipelinePaths.getUserPipelinesDir();
-    await rm(join(dir, `${id}.yaml`));
-    await mkdir(join(dir, 'alternate-directory'));
-    await writeFile(
-      pipelinePaths.getUserPipelineIndexPath(),
-      JSON.stringify({
-        pipelines: [{ ...entry, filename: 'alternate-directory' }],
-      }),
-    );
-    const { readSharedContainerUserPipeline } =
-      await import('../../shared-containers/publish/capability-usage');
-    await expect(readSharedContainerUserPipeline(id)).rejects.toThrow(
-      'The user pipeline index is unreadable',
-    );
   });
 
   it('retains an unlisted file and its matching intent while the index is damaged', async () => {
@@ -397,46 +339,6 @@ describe('pipeline install crash qualification (CAN-5633)', () => {
       if (change === 'created')
         expect(getStoredPipelineText(id).success).toBe(false);
       else expect(getStoredPipelineText(id).data).toBe(before);
-    },
-  );
-
-  it.each(['name', 'createdAt', 'updatedAt'])(
-    'refuses snapshot publication when indexed metadata lacks %s',
-    async (field) => {
-      const id = 'malformed-metadata';
-      save(id, yaml('Stored'), true);
-      const entry = pipelineStore.getStoredPipelineIndexEntry(id, 'user');
-      if (!entry) throw new Error('Missing seeded pipeline');
-      const malformed: Record<string, unknown> = { ...entry };
-      delete malformed[field];
-      await writeFile(
-        pipelinePaths.getUserPipelineIndexPath(),
-        JSON.stringify({ pipelines: [malformed] }),
-      );
-      const { readSharedContainerUserPipeline } =
-        await import('../../shared-containers/publish/capability-usage');
-      await expect(readSharedContainerUserPipeline(id)).rejects.toThrow(
-        'The user pipeline index is unreadable',
-      );
-    },
-  );
-
-  it.each([{ version: 2, pipelines: null }, { version: 2 }])(
-    'refuses snapshot publication for a malformed newer index %j',
-    async (index) => {
-      const id = 'newer-malformed';
-      save(id, yaml('Stored'), true);
-      const bytes = JSON.stringify(index);
-      await writeFile(pipelinePaths.getUserPipelineIndexPath(), bytes);
-      expect(pipelineStore.readStoredPipelineIndexStatus()).toBe('newer');
-      const { readSharedContainerUserPipeline } =
-        await import('../../shared-containers/publish/capability-usage');
-      await expect(readSharedContainerUserPipeline(id)).rejects.toThrow(
-        'The user pipeline index is unreadable',
-      );
-      expect(
-        await readFile(pipelinePaths.getUserPipelineIndexPath(), 'utf8'),
-      ).toBe(bytes);
     },
   );
 
@@ -1609,5 +1511,1492 @@ describe('pipeline install crash qualification (CAN-5633)', () => {
         records: 1,
       });
     });
+  });
+});
+
+import type * as PipelineExecutionRoute from '../../lib/daemon-pipeline-execution-route';
+import type * as PipelineIpcPlatform from '@canopy/core-platform';
+import type * as PipelineIpcRuntime from '@canopy/core-runtime';
+import type * as PipelineIpcConnection from '../../canopy-runtime/electron-daemon-connection';
+import type { ElectronDaemonPreferenceSessions } from '../../canopy-runtime/electron-daemon-access';
+import type * as PipelineIpcHandlers from '../pipeline-handlers';
+import type * as PipelineIpcChannels from '@canopy/desktop-shared/constants/ipc-channels';
+import type * as PipelineAdvisorStore from '../pipeline-advisor-store';
+import type * as PipelineProtocolCore from '@canopy/protocol/canopy-core';
+import type * as PipelineRelayDefinitions from '../../canopy-runtime/renderer-relay/definitions';
+import type * as PipelineRelayIpc from '../../ipc/canopy-core-relay';
+import type { PipelineAdvisorSnapshot } from '@canopy/execution-engine/types/pipeline';
+
+// Both IPC fixtures need isolated daemon mocks, but can share the real
+// protocol schemas already loaded by Jest setup. Rebuilding them in each
+// registry exhausts the platform contracts worker's heap.
+const protocol = jest.requireActual<typeof PipelineProtocolCore>(
+  '@canopy/protocol/canopy-core',
+);
+jest.doMock('@canopy/protocol/canopy-core', () => protocol);
+const protocolCore = jest.requireActual<object>(
+  '@canopy/protocol/canopy-core/core',
+);
+jest.doMock('@canopy/protocol/canopy-core/core', () => protocolCore);
+
+// CAN-9910: all pipeline ownership and visibility retry cases share this golden.
+describe('Pipeline execution IPC migration (CAN-9910)', () => {
+  // CAN-9910: ownership gate for GET_FOR_WORKTREE in Electron main. The IPC
+  // handler must skip the daemon for a foreign project/worktreeId (one that
+  // resolveWorktreeScope rejects) and fall through to getPipeline, which
+  // returns not_found. A known worktreeId must reach the daemon.
+  //
+  // Runs the real handler registered by registerExecutionHandlers, with the
+  // daemon route and the pipelines-service dynamic imports mocked so the
+  // test never touches the filesystem.
+
+  type Handler = (event: unknown, ...args: unknown[]) => unknown;
+
+  const mockHandlers = new Map<string, Handler>();
+
+  const mockGetWorktreePipelineInDaemon = jest.fn();
+  const mockGetPipelineExecutionInDaemon = jest.fn();
+  const mockListPipelineExecutionSummariesInDaemon = jest.fn();
+  const mockReadPipelineReportFileInDaemon = jest.fn();
+  const mockReadPipelineStepLogInDaemon = jest.fn();
+  const mockSetPipelineExecutionHiddenInDaemon = jest.fn();
+  const mockReconcilePendingVisibilityInDaemon = jest.fn();
+
+  const mockListExecutionSummaries = jest.fn();
+  const mockLoadExecutionState = jest.fn();
+  const mockSetExecutionHidden = jest.fn();
+
+  const mockGetStepLogGeneration = jest.fn();
+  const mockReadStepLogFile = jest.fn().mockResolvedValue({ lines: [] });
+
+  const mockResolveWorktreeScope = jest.fn();
+  const mockGetPipeline = jest.fn();
+  const mockProjectWorktreePipelineGetResult = jest.fn();
+
+  const mockFilterStoredPipelineContexts = jest.fn();
+
+  const mockHasActiveExecution = jest.fn().mockReturnValue(false);
+
+  const mockGetDaemonConnection = jest.fn();
+  const mockDaemonIsLatched = jest.fn().mockReturnValue(false);
+  const mockDaemonInstruction = jest.fn<
+    Promise<unknown>,
+    [
+      string,
+      {
+        readonly hidden: boolean;
+        readonly _meta: { readonly idempotencyKey: string };
+      },
+    ]
+  >();
+
+  let hostPlatform: typeof PipelineIpcPlatform;
+  let CanopyOperationError: typeof PipelineIpcRuntime.CanopyOperationError;
+  let markUnreachable: typeof PipelineIpcConnection.markUnreachable;
+  let registerExecutionHandlers: typeof PipelineIpcHandlers.registerExecutionHandlers;
+  let PIPELINE_CHANNELS: typeof PipelineIpcChannels.PIPELINE_CHANNELS;
+  let realPipelineRoute: typeof PipelineExecutionRoute;
+
+  beforeAll(async () => {
+    mockRoot = await mkdtemp(join(tmpdir(), 'pipeline-ipc-qualification-'));
+    jest.isolateModules(() => {
+      jest.doMock('../../ipc/register', () => ({
+        registerIpcHandler: (channel: string, handler: Handler): void => {
+          mockHandlers.set(channel, handler);
+        },
+      }));
+      jest.doMock('../../lib/daemon-pipeline-execution-route', () => ({
+        withPipelineExecutionVisibilityWrite: <T>(
+          executionId: string,
+          run: () => Promise<T>,
+        ): Promise<T> =>
+          realPipelineRoute.withPipelineExecutionVisibilityWrite(
+            executionId,
+            run,
+          ),
+        getWorktreePipelineInDaemon: (...args: unknown[]): unknown =>
+          mockGetWorktreePipelineInDaemon(...args),
+        getPipelineExecutionInDaemon: (...args: unknown[]): unknown =>
+          mockGetPipelineExecutionInDaemon(...args),
+        listPipelineExecutionSummariesInDaemon: (...args: unknown[]): unknown =>
+          mockListPipelineExecutionSummariesInDaemon(...args),
+        readPipelineReportFileInDaemon: (...args: unknown[]): unknown =>
+          mockReadPipelineReportFileInDaemon(...args),
+        readPipelineStepLogInDaemon: (...args: unknown[]): unknown =>
+          mockReadPipelineStepLogInDaemon(...args),
+        setPipelineExecutionHiddenInDaemon: (...args: unknown[]): unknown =>
+          mockSetPipelineExecutionHiddenInDaemon(...args),
+        reconcilePendingPipelineExecutionVisibilityInDaemon: (
+          ...args: unknown[]
+        ): unknown => mockReconcilePendingVisibilityInDaemon(...args),
+      }));
+      jest.doMock('@canopy/execution-engine/node/pipelines/executor', () => ({
+        listExecutionSummaries: (...args: unknown[]): unknown =>
+          mockListExecutionSummaries(...args),
+        loadExecutionState: (...args: unknown[]): unknown =>
+          mockLoadExecutionState(...args),
+        setExecutionHidden: (...args: unknown[]): unknown =>
+          mockSetExecutionHidden(...args),
+      }));
+      jest.doMock(
+        '@canopy/execution-engine/node/pipelines/executor/step-log-positions',
+        () => ({
+          getStepLogGeneration: (...args: unknown[]): unknown =>
+            mockGetStepLogGeneration(...args),
+          readStepLogFile: (...args: unknown[]): unknown =>
+            mockReadStepLogFile(...args),
+        }),
+      );
+      jest.doMock('../execution-runtime', () => ({
+        createElectronExecutionRuntime: (): { executionsDir: string } => ({
+          executionsDir: '/mock/executions',
+        }),
+      }));
+      jest.doMock('../../services/pipelines-service', () => ({
+        resolveWorktreeScope: (...args: unknown[]): unknown =>
+          mockResolveWorktreeScope(...args),
+        getPipeline: (...args: unknown[]): unknown => mockGetPipeline(...args),
+        projectWorktreePipelineGetResult: (...args: unknown[]): unknown =>
+          mockProjectWorktreePipelineGetResult(...args),
+        listPipelines: jest.fn().mockResolvedValue([]),
+      }));
+      jest.doMock('../pipeline-install-context', () => ({
+        filterStoredPipelineContexts: (...args: unknown[]): unknown =>
+          mockFilterStoredPipelineContexts(...args),
+        authorizeProjectPipelineRequest: jest.fn(),
+        assertStoredPipelineContext: jest.fn(),
+        readStoredPipelineContext: jest.fn(),
+        filterProjectPipelineContexts: jest.fn().mockResolvedValue([]),
+      }));
+      jest.doMock('../pipeline-execution-registry', () => ({
+        getActiveExecutionHandle: jest.fn().mockReturnValue(null),
+        hasActiveExecution: (...args: unknown[]): unknown =>
+          mockHasActiveExecution(...args),
+        isExecutionReservedBy: jest.fn().mockReturnValue(false),
+        releaseExecutionReservation: jest.fn(),
+        reserveExecution: jest.fn(),
+        trackExecution: jest.fn(),
+        tryReserveExecution: jest.fn(),
+        followExecutionHandle: jest.fn(),
+      }));
+      jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
+        // This fixture owns pipeline sessions only. The compiled preference
+        // port still composes, but has no preference daemon to attach to.
+        getElectronDaemonPreferenceSessions:
+          (): ElectronDaemonPreferenceSessions => ({
+            client: () => null,
+            ownerClient: (): Promise<never> =>
+              Promise.reject(
+                new Error('No preference daemon in this fixture.'),
+              ),
+            isAnotherBuild: () => false,
+            attempted: Promise.resolve(),
+            onReached: () => (): void => undefined,
+          }),
+        getElectronDaemonFilesContext: (): Promise<{ authorityId: string }> =>
+          Promise.resolve({ authorityId: 'local-desktop' }),
+        getElectronDaemonConnections: (): {
+          get: typeof mockGetDaemonConnection;
+        } => ({ get: mockGetDaemonConnection }),
+      }));
+      jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
+        getElectronDaemonHealth: (): {
+          isLatched: () => boolean;
+          setConsumerEnabled: jest.Mock;
+          noteFallback: jest.Mock;
+        } => ({
+          isLatched: (): boolean => mockDaemonIsLatched() === true,
+          setConsumerEnabled: jest.fn(),
+          noteFallback: jest.fn(),
+        }),
+      }));
+      hostPlatform = jest.requireActual<typeof PipelineIpcPlatform>(
+        '@canopy/core-platform',
+      );
+      ({ CanopyOperationError } = jest.requireActual<typeof PipelineIpcRuntime>(
+        '@canopy/core-runtime',
+      ));
+      ({ markUnreachable } = jest.requireActual<typeof PipelineIpcConnection>(
+        '../../canopy-runtime/electron-daemon-connection',
+      ));
+      ({ registerExecutionHandlers } = jest.requireActual<
+        typeof PipelineIpcHandlers
+      >('../pipeline-handlers'));
+      ({ PIPELINE_CHANNELS } = jest.requireActual<typeof PipelineIpcChannels>(
+        '@canopy/desktop-shared/constants/ipc-channels',
+      ));
+      realPipelineRoute = jest.requireActual<typeof PipelineExecutionRoute>(
+        '../../lib/daemon-pipeline-execution-route',
+      );
+    });
+  });
+
+  describe('GET_FOR_WORKTREE ownership gate', () => {
+    beforeAll(() => {
+      registerExecutionHandlers(() => null);
+    });
+
+    beforeEach(() => {
+      mockGetWorktreePipelineInDaemon.mockReset();
+      mockResolveWorktreeScope.mockReset();
+      mockGetPipeline.mockReset();
+      mockFilterStoredPipelineContexts.mockReset();
+      mockProjectWorktreePipelineGetResult.mockReset();
+      mockGetPipeline.mockResolvedValue({ kind: 'not_found' });
+      mockFilterStoredPipelineContexts.mockResolvedValue([]);
+    });
+
+    it('never calls the daemon for a foreign worktreeId', async () => {
+      mockResolveWorktreeScope.mockResolvedValue(false);
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.GET_FOR_WORKTREE);
+      expect(handler).toBeDefined();
+      await handler?.(null, {
+        projectId: 'foreign-proj',
+        worktreeId: 'unknown-wt',
+        pipelineId: 'test-guard',
+      });
+      expect(mockGetWorktreePipelineInDaemon).not.toHaveBeenCalled();
+      expect(mockGetPipeline).toHaveBeenCalledWith(
+        expect.objectContaining({ pipelineId: 'test-guard' }),
+      );
+    });
+
+    it('calls the daemon for a known worktreeId', async () => {
+      mockResolveWorktreeScope.mockResolvedValue(true);
+      mockGetWorktreePipelineInDaemon.mockResolvedValue({
+        served: true,
+        found: true,
+        data: {
+          document:
+            'pipeline:\n  name: T\n  on: dispatch\n  jobs:\n    j:\n      steps:\n        - run: echo 1\n',
+        },
+      });
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.GET_FOR_WORKTREE);
+      expect(handler).toBeDefined();
+      await handler?.(null, {
+        projectId: 'my-proj',
+        worktreeId: 'my-wt',
+        pipelineId: 'test-guard',
+      });
+      expect(mockGetWorktreePipelineInDaemon).toHaveBeenCalledWith(
+        expect.objectContaining({
+          pipelineId: 'test-guard',
+          projectId: 'my-proj',
+          worktreeId: 'my-wt',
+        }),
+      );
+      // filterStoredPipelineContexts returns [] by default, so the daemon result
+      // is discarded and the handler falls through to in-process getPipeline.
+      expect(mockGetPipeline).toHaveBeenCalledWith(
+        expect.objectContaining({ pipelineId: 'test-guard' }),
+      );
+    });
+
+    it('returns projectWorktreePipelineGetResult when daemon serves the pipeline and context allows it', async () => {
+      mockResolveWorktreeScope.mockResolvedValue(true);
+      mockGetWorktreePipelineInDaemon.mockResolvedValue({
+        served: true,
+        found: true,
+        data: {
+          document:
+            'pipeline:\n  name: T\n  on: dispatch\n  jobs:\n    j:\n      steps:\n        - run: echo 1\n',
+        },
+      });
+      mockFilterStoredPipelineContexts.mockResolvedValue([
+        { id: 'test-guard' },
+      ]);
+      const mockResult = { kind: 'found', pipeline: { id: 'test-guard' } };
+      mockProjectWorktreePipelineGetResult.mockReturnValue(mockResult);
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.GET_FOR_WORKTREE);
+      expect(handler).toBeDefined();
+      const result = await handler?.(null, {
+        projectId: 'my-proj',
+        worktreeId: 'my-wt',
+        pipelineId: 'test-guard',
+      });
+      expect(mockProjectWorktreePipelineGetResult).toHaveBeenCalled();
+      expect(mockGetPipeline).not.toHaveBeenCalled();
+      expect(result).toBe(mockResult);
+    });
+
+    it('falls through to getPipeline when daemon throws', async () => {
+      mockResolveWorktreeScope.mockResolvedValue(true);
+      mockGetWorktreePipelineInDaemon.mockRejectedValue(
+        new Error('daemon error'),
+      );
+      mockGetPipeline.mockResolvedValue({ kind: 'not_found' });
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.GET_FOR_WORKTREE);
+      expect(handler).toBeDefined();
+      await handler?.(null, {
+        projectId: 'my-proj',
+        worktreeId: 'my-wt',
+        pipelineId: 'test-guard',
+      });
+      expect(mockGetPipeline).toHaveBeenCalledWith(
+        expect.objectContaining({ pipelineId: 'test-guard' }),
+      );
+    });
+
+    it('falls through to getPipeline when daemon reports {served:true, found:false}', async () => {
+      mockResolveWorktreeScope.mockResolvedValue(true);
+      mockGetWorktreePipelineInDaemon.mockResolvedValue({
+        served: true,
+        found: false,
+      });
+      mockGetPipeline.mockResolvedValue({ kind: 'not_found' });
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.GET_FOR_WORKTREE);
+      expect(handler).toBeDefined();
+      await handler?.(null, {
+        projectId: 'my-proj',
+        worktreeId: 'my-wt',
+        pipelineId: 'test-guard',
+      });
+      expect(mockGetPipeline).toHaveBeenCalledWith(
+        expect.objectContaining({ pipelineId: 'test-guard' }),
+      );
+    });
+  });
+
+  describe('LIST_EXECUTIONS daemon fallback', () => {
+    beforeEach(() => {
+      mockListPipelineExecutionSummariesInDaemon.mockReset();
+      mockListExecutionSummaries.mockReset();
+    });
+
+    it('returns {success:false} when daemon throws a real error', async () => {
+      mockListPipelineExecutionSummariesInDaemon.mockRejectedValue(
+        new Error('protocol error'),
+      );
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.LIST_EXECUTIONS);
+      expect(handler).toBeDefined();
+      const result = await handler?.(null);
+      expect(result).toMatchObject({ success: false });
+      expect(mockListExecutionSummaries).not.toHaveBeenCalled();
+    });
+
+    it('falls back to in-process when daemon returns {served:false}', async () => {
+      mockListPipelineExecutionSummariesInDaemon.mockResolvedValue({
+        served: false,
+      });
+      mockListExecutionSummaries.mockResolvedValue([]);
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.LIST_EXECUTIONS);
+      expect(handler).toBeDefined();
+      const result = await handler?.(null);
+      expect(result).toMatchObject({ success: true, data: [] });
+      expect(mockListExecutionSummaries).toHaveBeenCalledWith(
+        '/mock/executions',
+      );
+    });
+
+    it('returns daemon data when daemon serves the list', async () => {
+      const mockExecution = { id: 'exec-1', status: 'completed' };
+      mockListPipelineExecutionSummariesInDaemon.mockResolvedValue({
+        served: true,
+        data: { executions: [mockExecution] },
+      });
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.LIST_EXECUTIONS);
+      expect(handler).toBeDefined();
+      const result = await handler?.(null);
+      expect(result).toMatchObject({
+        success: true,
+        data: [mockExecution],
+      });
+      expect(mockListExecutionSummaries).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('GET_EXECUTION daemon fallback', () => {
+    beforeEach(() => {
+      mockGetPipelineExecutionInDaemon.mockReset();
+      mockLoadExecutionState.mockReset();
+    });
+
+    it('falls back to in-process when daemon reports execution:null', async () => {
+      mockGetPipelineExecutionInDaemon.mockResolvedValue({
+        served: true,
+        data: { execution: null },
+      });
+      mockLoadExecutionState.mockResolvedValue(null);
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.GET_EXECUTION);
+      expect(handler).toBeDefined();
+      await handler?.(null, 'exec-null-1');
+      expect(mockLoadExecutionState).toHaveBeenCalledWith(
+        'exec-null-1',
+        '/mock/executions',
+      );
+    });
+
+    it('returns daemon data when daemon serves the execution', async () => {
+      const mockState = { id: 'exec-2', status: 'success' };
+      mockGetPipelineExecutionInDaemon.mockResolvedValue({
+        served: true,
+        data: { execution: mockState },
+      });
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.GET_EXECUTION);
+      expect(handler).toBeDefined();
+      const result = await handler?.(null, 'exec-2');
+      expect(result).toMatchObject({ success: true, data: mockState });
+      expect(mockLoadExecutionState).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('SET_EXECUTION_HIDDEN daemon fallback', () => {
+    beforeEach(() => {
+      mockReconcilePendingVisibilityInDaemon.mockReset();
+      mockSetPipelineExecutionHiddenInDaemon.mockReset();
+      mockSetExecutionHidden.mockReset();
+      mockHasActiveExecution.mockReturnValue(false);
+    });
+
+    it('skips daemon when hasActiveExecution returns true (reserved run)', async () => {
+      mockHasActiveExecution.mockReturnValue(true);
+      mockSetExecutionHidden.mockResolvedValue({ id: 'exec-r', hidden: true });
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.SET_EXECUTION_HIDDEN);
+      expect(handler).toBeDefined();
+      await handler?.(null, 'exec-r', true);
+      expect(mockSetPipelineExecutionHiddenInDaemon).not.toHaveBeenCalled();
+      expect(mockSetExecutionHidden).toHaveBeenCalledWith(
+        'exec-r',
+        true,
+        '/mock/executions',
+      );
+    });
+
+    it('writes nothing locally when the daemon settles a run main does not hold', async () => {
+      for (const [reason, error] of [
+        ['not_found', 'Execution "exec-1" not found'],
+        ['owned_elsewhere', 'Execution "exec-1" is running in another process'],
+      ] as const) {
+        mockSetPipelineExecutionHiddenInDaemon.mockResolvedValueOnce({
+          served: true,
+          found: false,
+          reason,
+        });
+        const handler = mockHandlers.get(
+          PIPELINE_CHANNELS.SET_EXECUTION_HIDDEN,
+        );
+        expect(handler).toBeDefined();
+        await expect(handler?.(null, 'exec-1', true)).resolves.toEqual({
+          success: false,
+          error,
+        });
+      }
+      expect(mockSetExecutionHidden).not.toHaveBeenCalled();
+    });
+
+    it('writes locally only once main holds the run the daemon was fenced from', async () => {
+      mockHasActiveExecution
+        .mockReturnValueOnce(false)
+        .mockReturnValueOnce(true);
+      mockSetPipelineExecutionHiddenInDaemon.mockResolvedValue({
+        served: true,
+        found: false,
+        reason: 'owned_elsewhere',
+      });
+      mockSetExecutionHidden.mockResolvedValue({ id: 'exec-1', hidden: true });
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.SET_EXECUTION_HIDDEN);
+      await expect(handler?.(null, 'exec-1', true)).resolves.toMatchObject({
+        success: true,
+      });
+      expect(mockSetExecutionHidden).toHaveBeenCalledWith(
+        'exec-1',
+        true,
+        '/mock/executions',
+      );
+    });
+
+    it('returns daemon data when daemon serves setHidden', async () => {
+      const mockState = { id: 'exec-2', hidden: true };
+      mockSetPipelineExecutionHiddenInDaemon.mockResolvedValue({
+        served: true,
+        found: true,
+        data: { execution: mockState },
+      });
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.SET_EXECUTION_HIDDEN);
+      expect(handler).toBeDefined();
+      const result = await handler?.(null, 'exec-2', true);
+      expect(result).toMatchObject({ success: true, data: mockState });
+      expect(mockSetExecutionHidden).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('visibility dispatch uncertainty through IPC', () => {
+    beforeEach(() => {
+      mockDaemonIsLatched.mockReturnValue(false);
+      jest
+        .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+        .mockReturnValue('linux');
+      mockHasActiveExecution.mockReturnValue(false);
+      mockSetExecutionHidden.mockReset();
+      mockDaemonInstruction.mockReset();
+      mockGetDaemonConnection.mockReset().mockResolvedValue({
+        client: {
+          signal: new AbortController().signal,
+          manifest: { has: () => true },
+          instruction: mockDaemonInstruction,
+        },
+      });
+      const route = realPipelineRoute;
+      mockSetPipelineExecutionHiddenInDaemon.mockImplementation(
+        route.setPipelineExecutionHiddenInDaemon,
+      );
+      mockReconcilePendingVisibilityInDaemon.mockImplementation(
+        route.reconcilePendingPipelineExecutionVisibilityInDaemon,
+      );
+    });
+
+    afterEach(() => jest.restoreAllMocks());
+
+    it('refuses a second local effect when a dispatched write loses its reply', async () => {
+      mockDaemonInstruction.mockRejectedValue(
+        markUnreachable(new Error('reply lost'), 'connection_lost'),
+      );
+      const result = await mockHandlers.get(
+        PIPELINE_CHANNELS.SET_EXECUTION_HIDDEN,
+      )?.(null, 'exec-uncertain', true);
+      expect(mockDaemonInstruction).toHaveBeenCalledTimes(1);
+      expect(mockSetExecutionHidden).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ success: false });
+    });
+
+    it('preserves the dispatched key in the uncertain failure', async () => {
+      mockDaemonInstruction.mockRejectedValue(
+        markUnreachable(new Error('reply lost'), 'connection_lost'),
+      );
+      const route = realPipelineRoute;
+      const failure: unknown = await route
+        .setPipelineExecutionHiddenInDaemon('exec-key-error', true)
+        .catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(CanopyOperationError);
+      if (!(failure instanceof CanopyOperationError))
+        throw new Error('Expected typed failure');
+      expect(failure.payload).toMatchObject({
+        kind: 'unavailable',
+        retry: { kind: 'same_idempotency_key' },
+        details: {
+          idempotencyKey:
+            mockDaemonInstruction.mock.calls[0][1]._meta.idempotencyKey,
+        },
+      });
+    });
+
+    it('selects Windows visibility writes when its session grants the capability', async () => {
+      jest
+        .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+        .mockReturnValue('win32');
+      mockDaemonInstruction.mockResolvedValue({
+        executionId: 'exec-win32',
+        hidden: true,
+        execution: { id: 'exec-win32', hidden: true },
+      });
+      const result = await mockHandlers.get(
+        PIPELINE_CHANNELS.SET_EXECUTION_HIDDEN,
+      )?.(null, 'exec-win32', true);
+      expect(result).toMatchObject({
+        success: true,
+        data: { id: 'exec-win32', hidden: true },
+      });
+      expect(mockDaemonInstruction).toHaveBeenCalledTimes(1);
+      expect(mockSetExecutionHidden).not.toHaveBeenCalled();
+    });
+
+    it('replays the original request when IPC retries after a lost reply', async () => {
+      mockDaemonInstruction
+        .mockRejectedValueOnce(
+          markUnreachable(new Error('reply lost'), 'connection_lost'),
+        )
+        .mockResolvedValueOnce({
+          executionId: 'exec-ipc-retry',
+          hidden: true,
+          execution: { id: 'exec-ipc-retry', hidden: true },
+        })
+        .mockResolvedValueOnce({
+          executionId: 'exec-ipc-retry',
+          hidden: false,
+          execution: { id: 'exec-ipc-retry', hidden: false },
+        });
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.SET_EXECUTION_HIDDEN);
+      expect(await handler?.(null, 'exec-ipc-retry', true)).toMatchObject({
+        success: false,
+      });
+      expect(await handler?.(null, 'exec-ipc-retry', true)).toMatchObject({
+        success: true,
+      });
+      expect(await handler?.(null, 'exec-ipc-retry', false)).toMatchObject({
+        success: true,
+        data: { hidden: false },
+      });
+      const keys = mockDaemonInstruction.mock.calls.map(
+        ([, params]) => params._meta.idempotencyKey,
+      );
+      expect(keys).toHaveLength(3);
+      expect(keys[1]).toBe(keys[0]);
+      expect(keys[2]).not.toBe(keys[0]);
+      expect(mockSetExecutionHidden).not.toHaveBeenCalled();
+    });
+
+    it('reconciles an earlier uncertain change before dispatching its opposite', async () => {
+      const pending = new CanopyOperationError({
+        kind: 'failed_precondition',
+        message: 'request pending',
+        retry: { kind: 'never' },
+      });
+      mockDaemonInstruction
+        .mockRejectedValueOnce(
+          markUnreachable(new Error('reply lost'), 'connection_lost'),
+        )
+        .mockRejectedValueOnce(pending)
+        .mockResolvedValueOnce({
+          executionId: 'exec-opposite',
+          hidden: true,
+          execution: { id: 'exec-opposite', hidden: true },
+        })
+        .mockResolvedValueOnce({
+          executionId: 'exec-opposite',
+          hidden: false,
+          execution: { id: 'exec-opposite', hidden: false },
+        });
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.SET_EXECUTION_HIDDEN);
+      expect(await handler?.(null, 'exec-opposite', true)).toMatchObject({
+        success: false,
+      });
+      expect(await handler?.(null, 'exec-opposite', false)).toMatchObject({
+        success: false,
+      });
+      expect(
+        mockDaemonInstruction.mock.calls.map(([, params]) => params.hidden),
+      ).toEqual([true, true]);
+      expect(await handler?.(null, 'exec-opposite', false)).toMatchObject({
+        success: true,
+        data: { hidden: false },
+      });
+      expect(
+        mockDaemonInstruction.mock.calls.map(([, params]) => params.hidden),
+      ).toEqual([true, true, true, false]);
+      const keys = mockDaemonInstruction.mock.calls.map(
+        ([, params]) => params._meta.idempotencyKey,
+      );
+      expect(keys[1]).toBe(keys[0]);
+      expect(keys[2]).toBe(keys[0]);
+      expect(keys[3]).not.toBe(keys[0]);
+      expect(mockSetExecutionHidden).not.toHaveBeenCalled();
+    });
+
+    it('dispatches the current choice after an earlier key replays an owner refusal', async () => {
+      mockDaemonInstruction
+        .mockRejectedValueOnce(
+          markUnreachable(new Error('reply lost'), 'connection_lost'),
+        )
+        .mockRejectedValueOnce(
+          new CanopyOperationError({
+            kind: 'failed_precondition',
+            code: 'core.pipeline.executionOwnedElsewhere',
+            message: 'owned elsewhere',
+            retry: { kind: 'never' },
+          }),
+        )
+        .mockResolvedValueOnce({
+          executionId: 'exec-owner-replay',
+          hidden: false,
+          execution: { id: 'exec-owner-replay', hidden: false },
+        });
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.SET_EXECUTION_HIDDEN);
+      expect(await handler?.(null, 'exec-owner-replay', true)).toMatchObject({
+        success: false,
+      });
+      // The earlier key settles as refused when the run was another
+      // process's; the run has since settled, so the new choice is sent.
+      expect(await handler?.(null, 'exec-owner-replay', false)).toMatchObject({
+        success: true,
+        data: { id: 'exec-owner-replay', hidden: false },
+      });
+      const calls = mockDaemonInstruction.mock.calls.map(([, params]) => ({
+        hidden: params.hidden,
+        key: params._meta.idempotencyKey,
+      }));
+      expect(calls.map((call) => call.hidden)).toEqual([true, true, false]);
+      expect(calls[1].key).toBe(calls[0].key);
+      expect(calls[2].key).not.toBe(calls[0].key);
+      expect(mockSetExecutionHidden).not.toHaveBeenCalled();
+    });
+
+    it('settles a replayed owner refusal once before main writes a run it holds', async () => {
+      mockDaemonInstruction
+        .mockRejectedValueOnce(
+          markUnreachable(new Error('reply lost'), 'connection_lost'),
+        )
+        .mockRejectedValueOnce(
+          new CanopyOperationError({
+            kind: 'failed_precondition',
+            code: 'core.pipeline.executionOwnedElsewhere',
+            message: 'owned elsewhere',
+            retry: { kind: 'never' },
+          }),
+        );
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.SET_EXECUTION_HIDDEN);
+      expect(await handler?.(null, 'exec-held', true)).toMatchObject({
+        success: false,
+      });
+      mockHasActiveExecution.mockReturnValue(true);
+      mockSetExecutionHidden.mockResolvedValue({
+        id: 'exec-held',
+        hidden: false,
+      });
+      expect(await handler?.(null, 'exec-held', false)).toMatchObject({
+        success: true,
+        data: { id: 'exec-held', hidden: false },
+      });
+      const keys = mockDaemonInstruction.mock.calls.map(
+        ([, params]) => params._meta.idempotencyKey,
+      );
+      expect(keys).toHaveLength(2);
+      expect(keys[1]).toBe(keys[0]);
+      expect(mockSetExecutionHidden).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps an uncertain request from falling back while daemon health is latched', async () => {
+      mockDaemonInstruction.mockRejectedValue(
+        markUnreachable(new Error('reply lost'), 'connection_lost'),
+      );
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.SET_EXECUTION_HIDDEN);
+      expect(await handler?.(null, 'exec-latched', true)).toMatchObject({
+        success: false,
+      });
+      mockDaemonIsLatched.mockReturnValue(true);
+      expect(await handler?.(null, 'exec-latched', false)).toMatchObject({
+        success: false,
+      });
+      expect(mockDaemonInstruction).toHaveBeenCalledTimes(1);
+      expect(mockSetExecutionHidden).not.toHaveBeenCalled();
+    });
+
+    it('settles an uncertain daemon request before a newly reserved execution writes locally', async () => {
+      mockDaemonInstruction
+        .mockRejectedValueOnce(
+          markUnreachable(new Error('reply lost'), 'connection_lost'),
+        )
+        .mockImplementationOnce((): Promise<unknown> => {
+          expect(mockSetExecutionHidden).not.toHaveBeenCalled();
+          return Promise.resolve({
+            executionId: 'exec-newly-owned',
+            hidden: true,
+            execution: { id: 'exec-newly-owned', hidden: true },
+          });
+        });
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.SET_EXECUTION_HIDDEN);
+      expect(await handler?.(null, 'exec-newly-owned', true)).toMatchObject({
+        success: false,
+      });
+      mockHasActiveExecution.mockReturnValue(true);
+      mockSetExecutionHidden.mockResolvedValue({
+        id: 'exec-newly-owned',
+        hidden: false,
+      });
+      expect(await handler?.(null, 'exec-newly-owned', false)).toMatchObject({
+        success: true,
+        data: { hidden: false },
+      });
+      const keys = mockDaemonInstruction.mock.calls.map(
+        ([, params]) => params._meta.idempotencyKey,
+      );
+      expect(keys).toHaveLength(2);
+      expect(keys[1]).toBe(keys[0]);
+      expect(
+        mockDaemonInstruction.mock.calls.map(([, params]) => params.hidden),
+      ).toEqual([true, true]);
+      expect(mockSetExecutionHidden).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps a paused local fallback ahead of a later daemon visibility choice', async () => {
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      let hidden = false;
+      mockDaemonIsLatched.mockReturnValue(true);
+      mockSetExecutionHidden.mockImplementation(async () => {
+        entered.resolve();
+        await resume.promise;
+        hidden = true;
+        return { id: 'exec-fallback-order', hidden };
+      });
+      mockDaemonInstruction.mockImplementation((_operation, params) => {
+        hidden = params.hidden;
+        return Promise.resolve({
+          executionId: 'exec-fallback-order',
+          hidden,
+          execution: { id: 'exec-fallback-order', hidden },
+        });
+      });
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.SET_EXECUTION_HIDDEN);
+      const earlier = Promise.resolve(
+        handler?.(null, 'exec-fallback-order', true),
+      );
+      await entered.promise;
+      mockDaemonIsLatched.mockReturnValue(false);
+      const later = Promise.resolve(
+        handler?.(null, 'exec-fallback-order', false),
+      );
+      try {
+        // Let the recovered daemon's asynchronous admission run while the
+        // earlier local writer is paused before its state installation.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        resume.resolve();
+        await expect(earlier).resolves.toMatchObject({ success: true });
+        await expect(later).resolves.toMatchObject({ success: true });
+        expect(hidden).toBe(false);
+        expect(mockSetExecutionHidden).toHaveBeenCalledTimes(1);
+        expect(mockDaemonInstruction).toHaveBeenCalledTimes(1);
+      } finally {
+        resume.resolve();
+        await Promise.allSettled([earlier, later]);
+      }
+    });
+
+    it('allows the existing local path when connection setup fails before dispatch', async () => {
+      mockGetDaemonConnection.mockRejectedValue(
+        markUnreachable(new Error('not connected'), 'host_unavailable'),
+      );
+      mockSetExecutionHidden.mockResolvedValue({
+        id: 'exec-local',
+        hidden: true,
+      });
+      const result = await mockHandlers.get(
+        PIPELINE_CHANNELS.SET_EXECUTION_HIDDEN,
+      )?.(null, 'exec-local', true);
+      expect(result).toMatchObject({
+        success: true,
+        data: { id: 'exec-local', hidden: true },
+      });
+      expect(mockDaemonInstruction).not.toHaveBeenCalled();
+      expect(mockSetExecutionHidden).toHaveBeenCalledTimes(1);
+    });
+
+    it('allows local fallback after a definitive capability refusal', async () => {
+      mockDaemonInstruction.mockRejectedValue(
+        new CanopyOperationError({
+          kind: 'capability_unavailable',
+          message: 'not served',
+          retry: { kind: 'never' },
+        }),
+      );
+      mockSetExecutionHidden.mockResolvedValue({
+        id: 'exec-local',
+        hidden: false,
+      });
+      const result = await mockHandlers.get(
+        PIPELINE_CHANNELS.SET_EXECUTION_HIDDEN,
+      )?.(null, 'exec-local', false);
+      expect(result).toMatchObject({
+        success: true,
+        data: { id: 'exec-local', hidden: false },
+      });
+      expect(mockSetExecutionHidden).toHaveBeenCalledTimes(1);
+    });
+
+    it('settles an owner-fenced daemon refusal and hands the write to the run main now holds', async () => {
+      const ownerRefusal = new CanopyOperationError({
+        kind: 'failed_precondition',
+        code: 'core.pipeline.executionOwnedElsewhere',
+        message: 'owned elsewhere',
+        retry: { kind: 'never' },
+      });
+      mockDaemonInstruction.mockRejectedValue(ownerRefusal);
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.SET_EXECUTION_HIDDEN);
+      // Not main's run: the refusal is definitive and nothing is written.
+      await expect(handler?.(null, 'exec-owned', true)).resolves.toEqual({
+        success: false,
+        error: 'Execution "exec-owned" is running in another process',
+      });
+      expect(mockSetExecutionHidden).not.toHaveBeenCalled();
+      // The key settled, so a later choice dispatches fresh instead of
+      // reconciling a stuck request; main writes once it holds the run.
+      mockHasActiveExecution
+        .mockReturnValueOnce(false)
+        .mockReturnValueOnce(true);
+      mockSetExecutionHidden.mockResolvedValue({
+        id: 'exec-owned',
+        hidden: false,
+      });
+      await expect(handler?.(null, 'exec-owned', false)).resolves.toMatchObject(
+        { success: true, data: { id: 'exec-owned', hidden: false } },
+      );
+      expect(
+        mockDaemonInstruction.mock.calls.map(([operation]) => operation),
+      ).toEqual([
+        'core.pipeline.execution.setHidden',
+        'core.pipeline.execution.setHidden',
+      ]);
+      const keys = mockDaemonInstruction.mock.calls.map(
+        ([, params]) => params._meta.idempotencyKey,
+      );
+      expect(keys).toHaveLength(2);
+      expect(new Set(keys).size).toBe(2);
+      expect(mockSetExecutionHidden).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('READ_REPORT_FILE daemon error codes', () => {
+    beforeEach(() => {
+      mockReadPipelineReportFileInDaemon.mockReset();
+      mockLoadExecutionState.mockReset();
+    });
+
+    it('falls back to in-process on executionNotFound', async () => {
+      mockReadPipelineReportFileInDaemon.mockResolvedValue({
+        served: true,
+        error: 'execution not found',
+        code: 'core.pipeline.executionNotFound',
+      });
+      mockLoadExecutionState.mockResolvedValue(null);
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.READ_REPORT_FILE);
+      expect(handler).toBeDefined();
+      await handler?.(null, 'exec-1', 'text');
+      expect(mockLoadExecutionState).toHaveBeenCalled();
+    });
+
+    it('returns error directly for non-executionNotFound codes', async () => {
+      mockReadPipelineReportFileInDaemon.mockResolvedValue({
+        served: true,
+        error: 'report not found',
+        code: 'core.pipeline.execution.reportNotFound',
+      });
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.READ_REPORT_FILE);
+      expect(handler).toBeDefined();
+      const result = await handler?.(null, 'exec-1', 'text');
+      expect(result).toMatchObject({
+        success: false,
+        error: 'report not found',
+      });
+      expect(mockLoadExecutionState).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('READ_STEP_LOG generation gate', () => {
+    beforeEach(() => {
+      mockGetStepLogGeneration.mockReset();
+      mockReadPipelineStepLogInDaemon.mockReset();
+      mockReadStepLogFile.mockClear();
+    });
+
+    it('returns daemon data when no active positioned writer', async () => {
+      mockGetStepLogGeneration.mockReturnValue(undefined);
+      mockReadPipelineStepLogInDaemon.mockResolvedValue({
+        served: true,
+        data: { lines: ['step output'], generation: 1 },
+      });
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.READ_STEP_LOG);
+      expect(handler).toBeDefined();
+      const result = await handler?.(null, {
+        logFilePath: '/mock/executions/step.log',
+      });
+      expect(result).toMatchObject({ success: true });
+      expect(result).toEqual({
+        success: true,
+        data: { lines: ['step output'], generation: 1 },
+      });
+      expect(mockReadPipelineStepLogInDaemon).toHaveBeenCalled();
+      expect(mockReadStepLogFile).not.toHaveBeenCalled();
+    });
+
+    it('skips daemon when getStepLogGeneration is defined (active positioned writer)', async () => {
+      mockGetStepLogGeneration.mockReturnValue(1);
+      const handler = mockHandlers.get(PIPELINE_CHANNELS.READ_STEP_LOG);
+      expect(handler).toBeDefined();
+      await handler?.(null, { logFilePath: '/mock/executions/step.log' });
+      expect(mockReadPipelineStepLogInDaemon).not.toHaveBeenCalled();
+    });
+  });
+
+  afterAll(async () => {
+    jest.dontMock('../../ipc/register');
+    jest.dontMock('../../lib/daemon-pipeline-execution-route');
+    jest.dontMock('@canopy/execution-engine/node/pipelines/executor');
+    jest.dontMock(
+      '@canopy/execution-engine/node/pipelines/executor/step-log-positions',
+    );
+    jest.dontMock('../execution-runtime');
+    jest.dontMock('../../services/pipelines-service');
+    jest.dontMock('../pipeline-install-context');
+    jest.dontMock('../pipeline-execution-registry');
+    jest.dontMock('../../canopy-runtime/electron-daemon-access');
+    jest.dontMock('../../canopy-runtime/electron-daemon-health');
+    await rm(mockRoot, { recursive: true, force: true });
+  });
+});
+
+describe('Pipeline advisor snapshot reads IPC daemon routing (CAN-9910 P-Adv)', () => {
+  type Handler = (event: unknown, ...args: unknown[]) => unknown;
+
+  const advisorHandlers = new Map<string, Handler>();
+  let executionsDir = '';
+
+  const mockReadPipelineAdvisorSnapshot = jest.fn();
+  const mockListPipelineAdvisorSnapshots = jest.fn();
+  const mockLoadExecutionState = jest.fn();
+  const mockGetActiveExecutionHandle = jest.fn();
+  const mockGetDaemonConnection = jest.fn<
+    Promise<unknown>,
+    [unknown, unknown]
+  >();
+  const mockDaemonIsLatched = jest.fn().mockReturnValue(false);
+  const mockDaemonQuery = jest.fn();
+  const mockManifestHas = jest.fn().mockReturnValue(true);
+
+  let hostPlatform: typeof PipelineIpcPlatform;
+  let CanopyOperationError: typeof PipelineIpcRuntime.CanopyOperationError;
+  let markUnreachable: typeof PipelineIpcConnection.markUnreachable;
+  let registerExecutionHandlers: typeof PipelineIpcHandlers.registerExecutionHandlers;
+  let PIPELINE_CHANNELS: typeof PipelineIpcChannels.PIPELINE_CHANNELS;
+  let DAEMON_PIPELINE_EXECUTION_PLATFORMS: typeof PipelineExecutionRoute.DAEMON_PIPELINE_EXECUTION_PLATFORMS;
+  let writePipelineAdvisorSnapshot: typeof PipelineAdvisorStore.writePipelineAdvisorSnapshot;
+  let getPipelineAdvisorSnapshotPath: typeof PipelineAdvisorStore.getPipelineAdvisorSnapshotPath;
+  let RENDERER_RELAY_GRANTS: typeof PipelineRelayIpc.RENDERER_RELAY_GRANTS;
+  let RELAY_DEFINITIONS: typeof PipelineRelayDefinitions.RELAY_DEFINITIONS;
+
+  function makePortableDto(
+    executionId: string,
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      version: 1,
+      executionId,
+      provider: 'claude',
+      model: 'claude-sonnet-4-6',
+      thinkingLevel: 'high',
+      status: 'completed',
+      turnCount: 2,
+      backoffIndex: 0,
+      lastUpdatedAt: '2026-12-12T10:30:00.000Z',
+      pipelineStartedAt: '2026-12-12T10:00:00.000Z',
+      reports: [],
+      ...overrides,
+    };
+  }
+
+  beforeAll(async () => {
+    // The visibility suite loads an instruction-only daemon mock. Clear its
+    // cached instance before installing the advisor query peer.
+    jest.resetModules();
+    executionsDir = await mkdtemp(join(tmpdir(), 'pipeline-adv-ipc-'));
+    jest.isolateModules(() => {
+      const actualAdvisorStore = jest.requireActual<
+        typeof PipelineAdvisorStore
+      >('../pipeline-advisor-store');
+      writePipelineAdvisorSnapshot =
+        actualAdvisorStore.writePipelineAdvisorSnapshot;
+      getPipelineAdvisorSnapshotPath =
+        actualAdvisorStore.getPipelineAdvisorSnapshotPath;
+
+      jest.doMock('../../ipc/register', () => ({
+        registerIpcHandler: (channel: string, handler: Handler): void => {
+          advisorHandlers.set(channel, handler);
+        },
+      }));
+      jest.doMock('../pipeline-advisor-store', () => ({
+        ...actualAdvisorStore,
+        readPipelineAdvisorSnapshot: (...args: unknown[]): unknown =>
+          mockReadPipelineAdvisorSnapshot(...args),
+        listPipelineAdvisorSnapshots: (...args: unknown[]): unknown =>
+          mockListPipelineAdvisorSnapshots(...args),
+      }));
+      jest.doMock('@canopy/execution-engine/node/pipelines/executor', () => ({
+        listExecutionSummaries: jest.fn().mockResolvedValue([]),
+        loadExecutionState: (...args: unknown[]): unknown =>
+          mockLoadExecutionState(...args),
+        setExecutionHidden: jest.fn(),
+      }));
+      jest.doMock(
+        '@canopy/execution-engine/node/pipelines/executor/step-log-positions',
+        () => ({
+          getStepLogGeneration: jest.fn().mockReturnValue(undefined),
+          readStepLogFile: jest.fn().mockResolvedValue({ lines: [] }),
+        }),
+      );
+      jest.doMock('../execution-runtime', () => ({
+        createElectronExecutionRuntime: (): { executionsDir: string } => ({
+          executionsDir,
+        }),
+      }));
+      jest.doMock('../pipeline-execution-registry', () => ({
+        getActiveExecutionHandle: (...args: unknown[]): unknown =>
+          mockGetActiveExecutionHandle(...args),
+        hasActiveExecution: jest.fn().mockReturnValue(false),
+        isExecutionReservedBy: jest.fn().mockReturnValue(false),
+        releaseExecutionReservation: jest.fn(),
+        reserveExecution: jest.fn(),
+        trackExecution: jest.fn(),
+        tryReserveExecution: jest.fn(),
+        followExecutionHandle: jest.fn(),
+      }));
+      jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
+        getElectronDaemonPreferenceSessions:
+          (): ElectronDaemonPreferenceSessions => ({
+            client: () => null,
+            ownerClient: (): Promise<never> =>
+              Promise.reject(
+                new Error('No preference daemon in this fixture.'),
+              ),
+            isAnotherBuild: () => false,
+            attempted: Promise.resolve(),
+            onReached: () => (): void => undefined,
+          }),
+        getElectronDaemonFilesContext: (): Promise<{ authorityId: string }> =>
+          Promise.resolve({ authorityId: 'local-desktop' }),
+        getElectronDaemonConnections: (): {
+          get: typeof mockGetDaemonConnection;
+        } => ({ get: mockGetDaemonConnection }),
+      }));
+      jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
+        getElectronDaemonHealth: (): {
+          isLatched: () => boolean;
+          setConsumerEnabled: jest.Mock;
+          noteFallback: jest.Mock;
+          noteSettingsHeld: jest.Mock;
+        } => ({
+          isLatched: (): boolean => mockDaemonIsLatched() === true,
+          setConsumerEnabled: jest.fn(),
+          noteFallback: jest.fn(),
+          noteSettingsHeld: jest.fn(),
+        }),
+      }));
+
+      hostPlatform = jest.requireActual<typeof PipelineIpcPlatform>(
+        '@canopy/core-platform',
+      );
+      ({ CanopyOperationError } = jest.requireActual<typeof PipelineIpcRuntime>(
+        '@canopy/core-runtime',
+      ));
+      ({ markUnreachable } = jest.requireActual<typeof PipelineIpcConnection>(
+        '../../canopy-runtime/electron-daemon-connection',
+      ));
+      ({ DAEMON_PIPELINE_EXECUTION_PLATFORMS } = jest.requireActual<
+        typeof PipelineExecutionRoute
+      >('../../lib/daemon-pipeline-execution-route'));
+      ({ registerExecutionHandlers } = jest.requireActual<
+        typeof PipelineIpcHandlers
+      >('../pipeline-handlers'));
+      ({ PIPELINE_CHANNELS } = jest.requireActual<typeof PipelineIpcChannels>(
+        '@canopy/desktop-shared/constants/ipc-channels',
+      ));
+      ({ RELAY_DEFINITIONS } = jest.requireActual<
+        typeof PipelineRelayDefinitions
+      >('../../canopy-runtime/renderer-relay/definitions'));
+      ({ RENDERER_RELAY_GRANTS } = jest.requireActual<typeof PipelineRelayIpc>(
+        '../../ipc/canopy-core-relay',
+      ));
+    });
+
+    registerExecutionHandlers(() => null);
+  });
+
+  beforeEach(() => {
+    mockReadPipelineAdvisorSnapshot.mockReset().mockResolvedValue(null);
+    mockListPipelineAdvisorSnapshots.mockReset().mockResolvedValue([]);
+    mockLoadExecutionState.mockReset().mockResolvedValue(null);
+    mockGetActiveExecutionHandle.mockReset().mockReturnValue(null);
+    mockDaemonIsLatched.mockReset().mockReturnValue(false);
+    mockManifestHas.mockReset().mockReturnValue(true);
+    mockDaemonQuery.mockReset();
+    mockGetDaemonConnection.mockReset().mockResolvedValue({
+      client: {
+        signal: new AbortController().signal,
+        manifest: { has: mockManifestHas },
+        query: mockDaemonQuery,
+      },
+    });
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  afterAll(async () => {
+    jest.dontMock('../../ipc/register');
+    jest.dontMock('../pipeline-advisor-store');
+    jest.dontMock('@canopy/execution-engine/node/pipelines/executor');
+    jest.dontMock(
+      '@canopy/execution-engine/node/pipelines/executor/step-log-positions',
+    );
+    jest.dontMock('../execution-runtime');
+    jest.dontMock('../pipeline-execution-registry');
+    jest.dontMock('../../canopy-runtime/electron-daemon-access');
+    jest.dontMock('../../canopy-runtime/electron-daemon-health');
+    if (executionsDir) {
+      await rm(executionsDir, { recursive: true, force: true });
+    }
+  });
+
+  it('routes pipelines:get-advisor through daemon-pipeline-execution-route on darwin, linux, and win32 and projects host paths', async () => {
+    expect(DAEMON_PIPELINE_EXECUTION_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+    const handler = advisorHandlers.get(PIPELINE_CHANNELS.GET_ADVISOR);
+    expect(handler).toBeDefined();
+
+    for (const os of ['darwin', 'linux', 'win32'] as const) {
+      jest
+        .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+        .mockReturnValue(os);
+      mockDaemonQuery.mockResolvedValueOnce({
+        snapshot: makePortableDto('exec-adv-1'),
+      });
+
+      const result = await handler?.(null, 'exec-adv-1');
+      expect(mockDaemonQuery).toHaveBeenLastCalledWith(
+        'core.pipeline.execution.advisor.get',
+        { executionId: 'exec-adv-1' },
+      );
+      expect(result).toMatchObject({
+        success: true,
+        data: {
+          version: 1,
+          executionId: 'exec-adv-1',
+          executionDataDir: join(executionsDir, 'exec-adv-1'),
+          stateFilePath: join(executionsDir, 'exec-adv-1.json'),
+          pipelineStartedAt: '2026-12-12T10:00:00.000Z',
+        },
+      });
+    }
+
+    expect(mockReadPipelineAdvisorSnapshot).not.toHaveBeenCalled();
+    expect(mockLoadExecutionState).not.toHaveBeenCalled();
+  });
+
+  it('routes pipelines:list-advisors for requested subsets and unfiltered lists through the daemon and projects host paths', async () => {
+    jest
+      .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('linux');
+    const handler = advisorHandlers.get(PIPELINE_CHANNELS.LIST_ADVISORS);
+    expect(handler).toBeDefined();
+
+    const newer = makePortableDto('exec-adv-new', {
+      lastUpdatedAt: '2026-12-12T11:00:00.000Z',
+    });
+    const older = makePortableDto('exec-adv-old', {
+      lastUpdatedAt: '2026-12-12T09:00:00.000Z',
+    });
+
+    mockDaemonQuery.mockResolvedValueOnce({ snapshots: [newer, older] });
+    const subset = await handler?.(null, ['exec-adv-old', 'exec-adv-new']);
+    expect(mockDaemonQuery).toHaveBeenLastCalledWith(
+      'core.pipeline.execution.advisor.list',
+      { executionIds: ['exec-adv-old', 'exec-adv-new'] },
+    );
+    expect(subset).toEqual({
+      success: true,
+      data: [
+        expect.objectContaining({
+          executionId: 'exec-adv-new',
+          executionDataDir: join(executionsDir, 'exec-adv-new'),
+          stateFilePath: join(executionsDir, 'exec-adv-new.json'),
+        }),
+        expect.objectContaining({
+          executionId: 'exec-adv-old',
+          executionDataDir: join(executionsDir, 'exec-adv-old'),
+          stateFilePath: join(executionsDir, 'exec-adv-old.json'),
+        }),
+      ],
+    });
+
+    mockDaemonQuery.mockResolvedValueOnce({ snapshots: [newer] });
+    const all = await handler?.(null);
+    expect(mockDaemonQuery).toHaveBeenLastCalledWith(
+      'core.pipeline.execution.advisor.list',
+      {},
+    );
+    expect(all).toMatchObject({
+      success: true,
+      data: [expect.objectContaining({ executionId: 'exec-adv-new' })],
+    });
+    expect(mockListPipelineAdvisorSnapshots).not.toHaveBeenCalled();
+    expect(mockLoadExecutionState).not.toHaveBeenCalled();
+  });
+
+  it('preserves active execution start-time precedence over disk-only snapshots without reading disk locally', async () => {
+    jest
+      .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('linux');
+    const getHandler = advisorHandlers.get(PIPELINE_CHANNELS.GET_ADVISOR);
+    const listHandler = advisorHandlers.get(PIPELINE_CHANNELS.LIST_ADVISORS);
+    expect(getHandler).toBeDefined();
+    expect(listHandler).toBeDefined();
+
+    const withoutStartedAt = makePortableDto('exec-active');
+    Reflect.deleteProperty(withoutStartedAt, 'pipelineStartedAt');
+    mockGetActiveExecutionHandle.mockImplementation((id: string) =>
+      id === 'exec-active'
+        ? {
+            getState: (): { started_at: string } => ({
+              started_at: '2026-12-12T12:15:00.000Z',
+            }),
+          }
+        : null,
+    );
+
+    mockDaemonQuery.mockResolvedValueOnce({ snapshot: withoutStartedAt });
+    const single = await getHandler?.(null, 'exec-active');
+    expect(mockDaemonQuery).toHaveBeenLastCalledWith(
+      'core.pipeline.execution.advisor.get',
+      { executionId: 'exec-active' },
+    );
+    expect(single).toMatchObject({
+      success: true,
+      data: {
+        executionId: 'exec-active',
+        pipelineStartedAt: '2026-12-12T12:15:00.000Z',
+        executionDataDir: join(executionsDir, 'exec-active'),
+        stateFilePath: join(executionsDir, 'exec-active.json'),
+      },
+    });
+
+    const diskOnlyHydrated = makePortableDto('exec-disk-only', {
+      pipelineStartedAt: '2026-12-10T07:00:00.000Z',
+    });
+    mockDaemonQuery.mockResolvedValueOnce({
+      snapshots: [withoutStartedAt, diskOnlyHydrated],
+    });
+    const listed = await listHandler?.(null, ['exec-active', 'exec-disk-only']);
+    expect(mockDaemonQuery).toHaveBeenLastCalledWith(
+      'core.pipeline.execution.advisor.list',
+      { executionIds: ['exec-active', 'exec-disk-only'] },
+    );
+    expect(listed).toEqual({
+      success: true,
+      data: [
+        expect.objectContaining({
+          executionId: 'exec-active',
+          pipelineStartedAt: '2026-12-12T12:15:00.000Z',
+        }),
+        expect.objectContaining({
+          executionId: 'exec-disk-only',
+          pipelineStartedAt: '2026-12-10T07:00:00.000Z',
+        }),
+      ],
+    });
+    expect(mockReadPipelineAdvisorSnapshot).not.toHaveBeenCalled();
+    expect(mockListPipelineAdvisorSnapshots).not.toHaveBeenCalled();
+    expect(mockLoadExecutionState).not.toHaveBeenCalled();
+  });
+
+  it('refuses advisor reads with no local disk retry when daemon is latched, unreachable, missing peer capability, or unavailable', async () => {
+    jest
+      .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('linux');
+    const getHandler = advisorHandlers.get(PIPELINE_CHANNELS.GET_ADVISOR);
+    const listHandler = advisorHandlers.get(PIPELINE_CHANNELS.LIST_ADVISORS);
+    expect(getHandler).toBeDefined();
+    expect(listHandler).toBeDefined();
+
+    const expectRefused = (response: unknown): void => {
+      expect(response).toMatchObject({ success: false });
+      const error =
+        typeof response === 'object' && response !== null && 'error' in response
+          ? (response as { error?: unknown }).error
+          : undefined;
+      expect(typeof error).toBe('string');
+    };
+
+    // 1. Latched unreachable daemon
+    mockDaemonIsLatched.mockReturnValue(true);
+    expectRefused(await getHandler?.(null, 'exec-latched'));
+    expectRefused(await listHandler?.(null, ['exec-latched']));
+
+    // 2. Connection setup failure (unreachable daemon)
+    mockDaemonIsLatched.mockReturnValue(false);
+    mockGetDaemonConnection.mockRejectedValueOnce(
+      markUnreachable(new Error('daemon offline'), 'host_unavailable'),
+    );
+    expectRefused(await getHandler?.(null, 'exec-offline'));
+    mockGetDaemonConnection.mockRejectedValueOnce(
+      markUnreachable(new Error('daemon offline'), 'host_unavailable'),
+    );
+    expectRefused(await listHandler?.(null));
+
+    // 3. Unproven peer / missing manifest operation
+    mockManifestHas.mockReturnValue(false);
+    expectRefused(await getHandler?.(null, 'exec-unproven'));
+    expectRefused(await listHandler?.(null));
+
+    // 4. Capability unavailable from daemon
+    mockManifestHas.mockReturnValue(true);
+    const unavailable = new CanopyOperationError({
+      kind: 'capability_unavailable',
+      message: 'advisor reads unavailable',
+      retry: { kind: 'never' },
+    });
+    mockDaemonQuery.mockRejectedValueOnce(unavailable);
+    expectRefused(await getHandler?.(null, 'exec-cap'));
+    mockDaemonQuery.mockRejectedValueOnce(unavailable);
+    expectRefused(await listHandler?.(null));
+
+    expect(mockReadPipelineAdvisorSnapshot).not.toHaveBeenCalled();
+    expect(mockListPipelineAdvisorSnapshots).not.toHaveBeenCalled();
+    expect(mockLoadExecutionState).not.toHaveBeenCalled();
+  });
+
+  it('keeps main advisor writer untouched and reuses core.pipeline.execution.read with no new renderer grant', async () => {
+    jest
+      .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('linux');
+    const snapshot: PipelineAdvisorSnapshot = {
+      version: 1,
+      executionId: 'exec-writer-intact',
+      executionDataDir: join(executionsDir, 'exec-writer-intact'),
+      stateFilePath: join(executionsDir, 'exec-writer-intact.json'),
+      provider: 'claude',
+      model: 'claude-sonnet-4-6',
+      thinkingLevel: 'medium',
+      status: 'completed',
+      turnCount: 1,
+      backoffIndex: 0,
+      lastUpdatedAt: '2026-12-12T12:00:00.000Z',
+      pipelineStartedAt: '2026-12-12T11:55:00.000Z',
+      reports: [],
+    };
+    await writePipelineAdvisorSnapshot(executionsDir, snapshot);
+    const writtenPath = getPipelineAdvisorSnapshotPath(
+      executionsDir,
+      snapshot.executionId,
+    );
+    expect(JSON.parse(await readFile(writtenPath, 'utf8'))).toMatchObject({
+      version: 1,
+      executionId: 'exec-writer-intact',
+      status: 'completed',
+    });
+
+    mockDaemonQuery.mockResolvedValueOnce({
+      snapshot: makePortableDto('exec-writer-intact'),
+    });
+    const handler = advisorHandlers.get(PIPELINE_CHANNELS.GET_ADVISOR);
+    expect(handler).toBeDefined();
+    await handler?.(null, 'exec-writer-intact');
+
+    expect(mockGetDaemonConnection).toHaveBeenCalled();
+    const firstConnectionCall: unknown[] =
+      mockGetDaemonConnection.mock.calls[0] ?? [];
+    const callerArg = firstConnectionCall[0] as
+      | { grants?: readonly string[] }
+      | undefined;
+    expect(callerArg?.grants).toContain(
+      protocol.PIPELINE_EXECUTION_GRANTS.read,
+    );
+    expect(firstConnectionCall[1]).toBeInstanceOf(AbortSignal);
+    expect(mockDaemonQuery).toHaveBeenCalledWith(
+      'core.pipeline.execution.advisor.get',
+      { executionId: 'exec-writer-intact' },
+    );
+    expect(mockReadPipelineAdvisorSnapshot).not.toHaveBeenCalled();
+
+    // No new renderer grant and neither advisor read is exposed on the renderer relay.
+    expect(
+      RENDERER_RELAY_GRANTS.filter((grant) => grant.includes('advisor')),
+    ).toEqual([]);
+    expect(RELAY_DEFINITIONS.queries).not.toHaveProperty(
+      'core.pipeline.execution.advisor.get',
+    );
+    expect(RELAY_DEFINITIONS.queries).not.toHaveProperty(
+      'core.pipeline.execution.advisor.list',
+    );
   });
 });

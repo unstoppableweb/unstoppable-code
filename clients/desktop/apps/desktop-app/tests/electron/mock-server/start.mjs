@@ -18,7 +18,6 @@ import { attachResponsesWebSocket } from './routes/responsesWs.mjs';
 import { handleGithubRequest } from './routes/github.mjs';
 import { handleLinearRequest } from './routes/linear.mjs';
 import { handleAuthUsageRequest } from './routes/authUsage.mjs';
-import { handleSharedContainersRequest } from './routes/shared-containers.mjs';
 import { handleSharedPlansRequest } from './routes/shared-plans.mjs';
 import { handleSharedArtifactsRequest } from './routes/shared-artifacts.mjs';
 import { handleCloudProjectsRequest } from './routes/cloud-projects.mjs';
@@ -149,9 +148,6 @@ async function handleRequest(request, response) {
     return;
   }
   if (await handleAuthUsageRequest(request, response, url)) {
-    return;
-  }
-  if (await handleSharedContainersRequest(request, response, url)) {
     return;
   }
   // Hosted settings own the session-cookie routes (`/api/v1/settings/*`,

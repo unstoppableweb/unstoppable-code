@@ -20,8 +20,13 @@ import {
   isTerminalBackedInterfaceMode,
   type AgentProviderType,
   type ChatActiveSessionInfo,
+  type ChatCommandEnvelope,
+  type ChatCommandOutcome,
+  type ChatCommandResult,
+  type ChatSendMessageCommand,
   type ChatSendMessageRequest,
   type PersistedChatTab,
+  type PersistedCommandReceipt,
   type TransientRetryStateEventData,
   type TransientRetryStateSnapshotEntry,
   type UsageLimitedChatTarget,
@@ -31,47 +36,29 @@ import {
   getAllActiveSessionInfos,
   getSessionAiCreditsRoutedState,
   isSessionAiCreditsRouted,
-} from '../agents/session-manager';
+} from '@canopy/core-runtime/node/agent/session';
 import { getEffectiveClaudeChatInterfaceMode } from './claude-tui-chats';
 import {
   getChatTurnAuditStatus,
   isRecord,
   isTerminalChatEventData,
-} from './chat-turn-audit';
+} from '@canopy/desktop-shared/node/lib/chat-turn-audit';
 import { readChatTabsFile } from './chat-tabs-reader';
-import { isTransientRetryEligibleTarget } from './chat-targets';
+import { isTransientRetryEligibleTarget } from '@canopy/desktop-shared/node/lib/chat-targets';
+import { logMainProcessWarn } from './main-process-logging';
 import { readPreferencesFile } from './preferences-store';
 import { sendToWindow } from './window-send';
-
-type RetryPhase =
-  | 'scheduled'
-  | 'dispatching'
-  | 'awaiting_outcome'
-  | 'exhausted';
-
-interface RetryEntry {
-  target: UsageLimitedChatTarget;
-  provider: AgentProviderType;
-  phase: RetryPhase;
-  attempt: number;
-  nextRetryAt: number | null;
-  timer: ReturnType<typeof setTimeout> | null;
-  pinnedPrompt: UsageLimitResumePrompt | null;
-  pendingRetryUserMessageId: string | null;
-  recentFailureEvents: unknown[];
-  sawAgentActivity: boolean;
-}
-
-interface RecentAttemptEvents {
-  events: unknown[];
-  sawAgentActivity: boolean;
-}
-
-interface PendingRetryStart {
-  target: UsageLimitedChatTarget;
-  provider: AgentProviderType;
-  generation: number;
-}
+import { isWorkflowChatScope } from '../pipeline-editor/workflow-scope-access';
+import {
+  electronChatRetryHostFacts,
+  isChatRetryBusy,
+} from './chat-retry-host-facts';
+import { createChatTransientRetryScheduler } from '@canopy/core-runtime/node/chat/transient-retry/scheduler';
+import type {
+  ChatRetryState,
+  ChatTransientRetryScheduler,
+} from '@canopy/core-runtime/node/chat/transient-retry/ports';
+import type { ChatStateService } from '../services/chat-state-service';
 
 export interface NonRetryableChatFailure {
   kind: 'non_retryable_failure';
@@ -106,13 +93,8 @@ interface InitializedRetryService {
   dependencies: TransientErrorRetryServiceDependencies;
 }
 
-const MAX_RECENT_FAILURE_EVENTS = 30;
-const retryEntries = new Map<string, RetryEntry>();
-const pendingRetryStarts = new Map<string, PendingRetryStart>();
-const recentEventsByKey = new Map<string, RecentAttemptEvents>();
-const generationByKey = new Map<string, number>();
-const ignoredRetryUserMessageIds = new Set<string>();
 let initializedService: InitializedRetryService | null = null;
+let scheduler: ChatTransientRetryScheduler | null = null;
 
 type RetryActivityListener = (
   target: UsageLimitedChatTarget,
@@ -126,15 +108,8 @@ export function subscribeTransientRetryActivity(
   listener: RetryActivityListener,
 ): () => void {
   retryActivityListeners.add(listener);
-  for (const entry of Array.from(retryEntries.values())) {
-    listener(
-      entry.target,
-      entry.phase !== 'exhausted',
-      entry.pendingRetryUserMessageId ?? undefined,
-    );
-  }
-  for (const pending of Array.from(pendingRetryStarts.values()))
-    listener(pending.target, true);
+  // The scheduler replays its live and pending retries to a new subscriber.
+  if (scheduler) scheduler.subscribeActivity(listener)();
   return (): void => {
     retryActivityListeners.delete(listener);
   };
@@ -147,27 +122,6 @@ function notifyRetryActivity(
 ): void {
   for (const listener of Array.from(retryActivityListeners))
     listener(target, active, retryUserMessageId);
-}
-
-function chatKey(target: UsageLimitedChatTarget): string {
-  return `${target.projectId}/${target.worktreeId}/${target.chatId}`;
-}
-
-function bumpGeneration(key: string): number {
-  const generation = (generationByKey.get(key) ?? 0) + 1;
-  generationByKey.set(key, generation);
-  return generation;
-}
-
-function appendRecentEvent(events: unknown[], eventData: unknown): void {
-  events.push(eventData);
-  if (events.length > MAX_RECENT_FAILURE_EVENTS) {
-    events.splice(0, events.length - MAX_RECENT_FAILURE_EVENTS);
-  }
-}
-
-function ignoreRetryUserMessageId(userMessageId: string): void {
-  ignoredRetryUserMessageIds.add(userMessageId);
 }
 
 function retryAuditStatus(
@@ -393,6 +347,104 @@ async function readPersistedChatTab(
   return tabsFile.tabs.find((tab) => tab.id === target.chatId);
 }
 
+/** The fixed source of every retry's system initiation (CAN-7735). */
+const TRANSIENT_RETRY_SOURCE_ID = 'chat-transient-retry';
+
+/** One attempt's command id; its receipt is read back under the same key. */
+export function transientRetryCommandId(userMessageId: string): string {
+  return `transient-retry-${userMessageId}`;
+}
+
+type RetryCommandPort = Pick<ChatStateService, 'command' | 'getCommandReceipt'>;
+
+function unknownRetryOutcome(): Error {
+  return new Error(
+    'The automatic retry’s outcome is unknown, so it is not sent again.',
+  );
+}
+
+function isAppliedOutcome(outcome: ChatCommandOutcome): boolean {
+  return outcome === 'applied' || outcome === 'already_applied';
+}
+
+/**
+ * Sends one attempt through the chat state command port. A reply lost after
+ * the command left is settled by one receipt read. A receipt that says the
+ * command applied still leaves the outcome unknown, because only the lost
+ * reply says whether its turn was dispatched, so the attempt is never sent
+ * again (W3). A failed read is unknown too.
+ */
+export async function sendRetryThroughCommandPort(
+  port: RetryCommandPort,
+  target: UsageLimitedChatTarget,
+  prompt: UsageLimitResumePrompt,
+  userMessageId: string,
+): Promise<void> {
+  if (isWorkflowChatScope(target.projectId, target.worktreeId)) {
+    throw new Error('An automatic retry is never sent to a workflow chat');
+  }
+  const commandId = transientRetryCommandId(userMessageId);
+  const envelope: ChatCommandEnvelope<ChatSendMessageCommand> = {
+    schemaVersion: 1,
+    commandId,
+    projectId: target.projectId,
+    worktreeId: target.worktreeId,
+    command: {
+      type: 'chat.send_message',
+      chatId: target.chatId,
+      userMessageId,
+      text: prompt.text,
+      ...(prompt.fileReferences?.length
+        ? { fileReferences: prompt.fileReferences }
+        : {}),
+      ...(prompt.attachmentPaths?.length
+        ? { attachmentPaths: prompt.attachmentPaths }
+        : {}),
+      ...(prompt.attachmentPromptContexts?.length
+        ? { attachmentPromptContexts: prompt.attachmentPromptContexts }
+        : {}),
+      inputMode: prompt.inputMode ?? 'typed',
+      systemInitiation: {
+        origin: {
+          kind: 'system',
+          sourceId: TRANSIENT_RETRY_SOURCE_ID,
+          occurrenceKey: userMessageId,
+        },
+        initiationSource: 'automation',
+      },
+    },
+  };
+  let result: ChatCommandResult;
+  try {
+    result = await port.command(envelope);
+  } catch (error) {
+    let receipt: PersistedCommandReceipt | null;
+    try {
+      receipt = await port.getCommandReceipt({
+        projectId: target.projectId,
+        worktreeId: target.worktreeId,
+        commandId,
+      });
+    } catch {
+      throw unknownRetryOutcome();
+    }
+    if (receipt && isAppliedOutcome(receipt.outcome))
+      throw unknownRetryOutcome();
+    throw error;
+  }
+  if (!isAppliedOutcome(result.outcome)) {
+    throw new Error(
+      `The automatic retry was not accepted: ${result.reason ?? result.outcome}`,
+    );
+  }
+  // Admitted, but no provider turn runs, so no outcome event will settle it.
+  if (result.turnDispatch === 'failed') {
+    throw new Error(
+      `The automatic retry was not dispatched: ${result.reason ?? 'unknown'}`,
+    );
+  }
+}
+
 async function dispatchPersistedRetry(
   target: UsageLimitedChatTarget,
   prompt: UsageLimitResumePrompt,
@@ -401,9 +453,32 @@ async function dispatchPersistedRetry(
   shouldContinue: () => boolean,
   readChatTab: TransientErrorRetryServiceDependencies['readChatTab'],
 ): Promise<void> {
+  if (!isPipelineEditorTurnTarget(target.projectId, target.worktreeId)) {
+    if (!shouldContinue()) return;
+    const currentTab = await readChatTab(target);
+    if (!shouldContinue()) return;
+    if (!currentTab || isLatestUserMessageHidden(currentTab.messages)) {
+      throw new Error('Automatic retry requires a visible canonical input');
+    }
+    // Lazy loading keeps the chat state service out of this module's eager
+    // import graph, as the session imports the retry service.
+    const { getChatStateService } =
+      await import('../services/chat-state-service');
+    if (!shouldContinue()) return;
+    await sendRetryThroughCommandPort(
+      getChatStateService(),
+      target,
+      prompt,
+      userMessageId,
+    );
+    return;
+  }
+  // Named debt (CAN-7735): a Pipeline Assistant retry keeps its own dispatch
+  // until the daemon serves core.chat.message.send in full, because the
+  // canonical send does not start that scope's runtime.
   // Lazy loading breaks the retry-service -> chat-service -> session ->
   // retry-service import cycle while preserving the canonical chat dispatch.
-  const { buildExistingTabDispatchOptions, sendWorktreeChatMessage } =
+  const { buildExistingTabDispatchOptions } =
     await import('../services/chat-service');
   if (!shouldContinue()) return;
   const tabOptions = await buildExistingTabDispatchOptions(
@@ -436,24 +511,16 @@ async function dispatchPersistedRetry(
     inputMode: prompt.inputMode ?? 'typed',
     ...tabOptions,
   };
-  if (isPipelineEditorTurnTarget(target.projectId, target.worktreeId)) {
-    // Keep the specialized runtime out of the retry service's eager import
-    // graph while routing Pipeline Assistant retries through its canonical
-    // system prompt, tools, model selection, and working directory.
-    const { dispatchPipelineEditorChatMessage } =
-      await import('../pipeline-editor/chat-service');
-    if (!shouldContinue()) return;
-    await dispatchPipelineEditorChatMessage(request, {
-      getMainWindow: getWindow,
-      toolSurfaces: { getMainWindow: getWindow },
-      retryOfFailedTurn: true,
-    });
-    return;
-  }
+  // Keep the specialized runtime out of the retry service's eager import
+  // graph while routing Pipeline Assistant retries through its canonical
+  // system prompt, tools, model selection, and working directory.
+  const { dispatchPipelineEditorChatMessage } =
+    await import('../pipeline-editor/chat-service');
   if (!shouldContinue()) return;
-  await sendWorktreeChatMessage(request, {
-    getWindow,
-    preserveTransientRetry: true,
+  await dispatchPipelineEditorChatMessage(request, {
+    getMainWindow: getWindow,
+    toolSurfaces: { getMainWindow: getWindow },
+    retryOfFailedTurn: true,
   });
 }
 
@@ -468,19 +535,46 @@ function emitRetryState(
   });
 }
 
-function retryStateData(
-  entry: RetryEntry,
-  active: boolean,
-): TransientRetryStateEventData {
-  return {
-    type: TRANSIENT_RETRY_STATE_EVENT_TYPE,
-    provider: entry.provider,
-    active,
-    attempt: entry.attempt,
-    maxAttempts: CHAT_TRANSIENT_RETRY_MAX_ATTEMPTS,
-    nextRetryAt: active ? entry.nextRetryAt : null,
-    exhausted: active && entry.phase === 'exhausted',
-  };
+const retryRuntimeCommits = new Map<string, Promise<void>>();
+
+/**
+ * Records the retry state in the chat's runtime, so `core.chat.events` and
+ * `core.chat.snapshot.get` carry it (CAN-7735). Commits for one chat run in
+ * order; a failed commit is logged and never holds up or fails the retry.
+ */
+export function commitRetryRuntimeState(
+  target: UsageLimitedChatTarget,
+  data: TransientRetryStateEventData,
+): Promise<void> {
+  const { type: _type, ...state } = data;
+  void _type;
+  const key = JSON.stringify([
+    target.projectId,
+    target.worktreeId,
+    target.chatId,
+  ]);
+  const commit = (retryRuntimeCommits.get(key) ?? Promise.resolve())
+    .then(async () => {
+      const { getChatStateService } =
+        await import('../services/chat-state-service');
+      await getChatStateService().commitTransientRetryState(
+        target,
+        state.active ? state : null,
+      );
+    })
+    .catch((error: unknown) => {
+      logMainProcessWarn('Could not record the chat retry state', error);
+    });
+  retryRuntimeCommits.set(key, commit);
+  void commit.then(() => {
+    if (retryRuntimeCommits.get(key) === commit)
+      retryRuntimeCommits.delete(key);
+  });
+  return commit;
+}
+
+function retryStateData(state: ChatRetryState): TransientRetryStateEventData {
+  return { type: TRANSIENT_RETRY_STATE_EVENT_TYPE, ...state };
 }
 
 function persistedTabProvider(
@@ -493,292 +587,106 @@ function persistedTabProvider(
   );
 }
 
-function emitEntryState(entry: RetryEntry, active: boolean): void {
-  notifyRetryActivity(
-    entry.target,
-    active && entry.phase !== 'exhausted',
-    entry.pendingRetryUserMessageId ?? undefined,
+/**
+ * Electron main's ports for the core chat retry scheduler (CAN-7735). Each
+ * reads the dependencies current at call time, so a later init replaces them
+ * without dropping the retries in flight.
+ */
+function createElectronRetryScheduler(): ChatTransientRetryScheduler {
+  const created = createChatTransientRetryScheduler<UsageLimitResumePrompt>(
+    {
+      preferences: {
+        autoRetryTransientErrors: async () => {
+          const service = initializedService;
+          if (!service) return false;
+          const preferences = await service.dependencies.readPreferences();
+          return preferences.autoRetryTransientErrorsChats;
+        },
+      },
+      hostFacts: {
+        ...electronChatRetryHostFacts,
+        isBusy: (target) =>
+          isChatRetryBusy(
+            initializedService?.dependencies.getActiveSessions() ?? [],
+            target,
+          ),
+      },
+      chatReads: {
+        latestInput: async (target) => {
+          const service = initializedService;
+          if (!service) return null;
+          const tab = await service.dependencies.readChatTab(target);
+          if (!tab) return null;
+          return {
+            // An ambient Slack message (CAN-9801) is never replayed: a retry
+            // would run someone else's text as an unrestricted turn.
+            visible:
+              !isLatestUserMessageHidden(tab.messages) &&
+              !isLatestUserMessageAmbient(tab.messages),
+            provider: (fallback): AgentProviderType =>
+              persistedTabProvider(tab, fallback),
+            terminalBacked: isTerminalBackedInterfaceMode(
+              getEffectiveClaudeChatInterfaceMode(tab.interfaceMode),
+            ),
+            resumePrompt: (): UsageLimitResumePrompt =>
+              computeUsageLimitResumePrompt(tab.messages),
+          };
+        },
+      },
+      send: {
+        send: async (target, prompt, userMessageId, shouldContinue) => {
+          const service = initializedService;
+          if (!service) return;
+          await service.dependencies.dispatchRetry(
+            target,
+            prompt,
+            userMessageId,
+            service.getWindow,
+            shouldContinue,
+          );
+        },
+      },
+      state: {
+        emit: (target, state) =>
+          initializedService?.dependencies.emitState(
+            target,
+            retryStateData(state),
+          ),
+      },
+      failurePolicy: {
+        outcome: (eventData) =>
+          isRecord(eventData) && isTerminalChatEventData(eventData)
+            ? retryAuditStatus(eventData)
+            : null,
+        turnUserMessageId: (eventData) =>
+          isRecord(eventData) &&
+          typeof eventData.canopy_turn_user_message_id === 'string'
+            ? eventData.canopy_turn_user_message_id
+            : null,
+        isAgentActivity: isRetryAgentActivityEvent,
+        isTransient: isTransientFailure,
+        attention: nonRetryableFailureAttention,
+      },
+      clock: {
+        now: () => Date.now(),
+        setTimer: (run, delayMs) => {
+          const timer = setTimeout(run, delayMs);
+          return (): void => clearTimeout(timer);
+        },
+      },
+      newUserMessageId: () => randomUUID(),
+    },
+    {
+      delaysMs: CHAT_TRANSIENT_RETRY_DELAYS_MS,
+      maxAttempts: CHAT_TRANSIENT_RETRY_MAX_ATTEMPTS,
+      continuePrompt: {
+        text: USAGE_LIMIT_RESUME_CONTINUE_PROMPT,
+        resendsUserMessage: false,
+      },
+    },
   );
-  initializedService?.dependencies.emitState(
-    entry.target,
-    retryStateData(entry, active),
-  );
-}
-
-function deleteEntryWithoutGenerationBump(
-  key: string,
-  entry: RetryEntry,
-  emitInactive: boolean,
-): void {
-  if (entry.timer) clearTimeout(entry.timer);
-  retryEntries.delete(key);
-  pendingRetryStarts.delete(key);
-  recentEventsByKey.delete(key);
-  if (emitInactive) emitEntryState(entry, false);
-}
-
-function clearLiveEntry(key: string, entry: RetryEntry): void {
-  bumpGeneration(key);
-  if (entry.pendingRetryUserMessageId) {
-    ignoreRetryUserMessageId(entry.pendingRetryUserMessageId);
-  }
-  deleteEntryWithoutGenerationBump(key, entry, true);
-}
-
-function isLiveEntry(
-  key: string,
-  generation: number,
-  entry: RetryEntry,
-): boolean {
-  return (
-    generationByKey.get(key) === generation && retryEntries.get(key) === entry
-  );
-}
-
-function armRetryTimer(
-  key: string,
-  entry: RetryEntry,
-  generation: number,
-): void {
-  const delay = CHAT_TRANSIENT_RETRY_DELAYS_MS[entry.attempt - 1];
-  if (delay === undefined) return;
-  if (entry.timer) clearTimeout(entry.timer);
-  entry.phase = 'scheduled';
-  entry.nextRetryAt = Date.now() + delay;
-  entry.timer = setTimeout(() => {
-    void dispatchScheduledRetry(key, generation);
-  }, delay);
-  emitEntryState(entry, true);
-}
-
-async function dispatchScheduledRetry(
-  key: string,
-  generation: number,
-): Promise<void> {
-  const service = initializedService;
-  const entry = retryEntries.get(key);
-  if (
-    !service ||
-    !entry ||
-    entry.phase !== 'scheduled' ||
-    !isLiveEntry(key, generation, entry)
-  ) {
-    return;
-  }
-
-  entry.timer = null;
-  entry.phase = 'dispatching';
-  try {
-    const preferences = await service.dependencies.readPreferences();
-    if (!isLiveEntry(key, generation, entry)) return;
-    if (!preferences.autoRetryTransientErrorsChats) {
-      clearLiveEntry(key, entry);
-      return;
-    }
-
-    const activeSession = service.dependencies
-      .getActiveSessions()
-      .find(
-        (session) =>
-          session.projectId === entry.target.projectId &&
-          session.worktreeId === entry.target.worktreeId &&
-          session.chatId === entry.target.chatId,
-      );
-    if (
-      activeSession &&
-      (activeSession.turnActive || activeSession.pendingMessageCount > 0)
-    ) {
-      clearLiveEntry(key, entry);
-      return;
-    }
-
-    const tab = await service.dependencies.readChatTab(entry.target);
-    if (!isLiveEntry(key, generation, entry)) return;
-    // An ambient Slack message (CAN-9801) is never replayed: a retry would
-    // run someone else's text as an unrestricted turn.
-    if (
-      !tab ||
-      isLatestUserMessageHidden(tab.messages) ||
-      isLatestUserMessageAmbient(tab.messages)
-    ) {
-      clearLiveEntry(key, entry);
-      return;
-    }
-    // Dispatch options are rebuilt from the persisted tab immediately before
-    // every retry. Keep terminal guards, banner state, and outcome
-    // classification aligned with the provider that request will dispatch.
-    entry.provider = persistedTabProvider(tab, entry.provider);
-    if (
-      entry.provider === 'claude' &&
-      isTerminalBackedInterfaceMode(
-        getEffectiveClaudeChatInterfaceMode(tab.interfaceMode),
-      )
-    ) {
-      clearLiveEntry(key, entry);
-      return;
-    }
-
-    entry.pinnedPrompt ??= computeUsageLimitResumePrompt(tab.messages);
-    if (!isLiveEntry(key, generation, entry)) return;
-
-    const userMessageId = randomUUID();
-    entry.pendingRetryUserMessageId = userMessageId;
-    entry.recentFailureEvents = [];
-    entry.sawAgentActivity = false;
-    entry.nextRetryAt = null;
-    entry.phase = 'awaiting_outcome';
-    notifyRetryActivity(entry.target, true, userMessageId);
-
-    try {
-      await service.dependencies.dispatchRetry(
-        entry.target,
-        entry.pinnedPrompt,
-        userMessageId,
-        service.getWindow,
-        () => isLiveEntry(key, generation, entry),
-      );
-    } catch {
-      const liveEntry = retryEntries.get(key);
-      if (
-        liveEntry &&
-        generationByKey.get(key) === generation &&
-        liveEntry.phase === 'awaiting_outcome' &&
-        liveEntry.pendingRetryUserMessageId === userMessageId
-      ) {
-        clearLiveEntry(key, liveEntry);
-      }
-    }
-  } catch {
-    const liveEntry = retryEntries.get(key);
-    if (liveEntry && isLiveEntry(key, generation, liveEntry)) {
-      clearLiveEntry(key, liveEntry);
-    }
-  }
-}
-
-function beginRetryCycle(
-  target: UsageLimitedChatTarget,
-  provider: AgentProviderType,
-  events: readonly unknown[],
-  sawAgentActivity: boolean,
-): void {
-  const service = initializedService;
-  if (!service || !isTransientFailure(target, provider, events)) return;
-
-  const key = chatKey(target);
-  const generation = bumpGeneration(key);
-  pendingRetryStarts.set(key, { target, provider, generation });
-  notifyRetryActivity(target, true);
-  void (async (): Promise<void> => {
-    try {
-      const preferences = await service.dependencies.readPreferences();
-      const pending = pendingRetryStarts.get(key);
-      if (
-        generationByKey.get(key) !== generation ||
-        pending?.generation !== generation
-      ) {
-        return;
-      }
-      pendingRetryStarts.delete(key);
-      if (!preferences.autoRetryTransientErrorsChats) {
-        notifyRetryActivity(target, false);
-        return;
-      }
-
-      const entry: RetryEntry = {
-        target,
-        provider,
-        phase: 'scheduled',
-        attempt: 1,
-        nextRetryAt: null,
-        timer: null,
-        pinnedPrompt: sawAgentActivity
-          ? {
-              text: USAGE_LIMIT_RESUME_CONTINUE_PROMPT,
-              resendsUserMessage: false,
-            }
-          : null,
-        pendingRetryUserMessageId: null,
-        recentFailureEvents: [],
-        sawAgentActivity: false,
-      };
-      retryEntries.set(key, entry);
-      armRetryTimer(key, entry, generation);
-    } catch {
-      if (generationByKey.get(key) === generation) {
-        pendingRetryStarts.delete(key);
-        notifyRetryActivity(target, false);
-      }
-    }
-  })();
-}
-
-function handleAwaitingOutcome(
-  key: string,
-  entry: RetryEntry,
-  eventData: unknown,
-): NonRetryableChatFailure | null {
-  if (!isRecord(eventData)) return null;
-  const eventUserMessageId =
-    typeof eventData.canopy_turn_user_message_id === 'string'
-      ? eventData.canopy_turn_user_message_id
-      : null;
-  if (
-    eventUserMessageId &&
-    eventUserMessageId !== entry.pendingRetryUserMessageId
-  ) {
-    return null;
-  }
-
-  if (!isTerminalChatEventData(eventData)) {
-    appendRecentEvent(entry.recentFailureEvents, eventData);
-    entry.sawAgentActivity ||= isRetryAgentActivityEvent(eventData);
-    return null;
-  }
-
-  appendRecentEvent(entry.recentFailureEvents, eventData);
-  const outcomeEvents = entry.recentFailureEvents;
-  const sawAgentActivity =
-    entry.sawAgentActivity || isRetryAgentActivityEvent(eventData);
-  entry.recentFailureEvents = [];
-  entry.sawAgentActivity = false;
-  const status = retryAuditStatus(eventData);
-  if (status === 'cancelled' || status === 'interrupted') return null;
-
-  const generation = bumpGeneration(key);
-  entry.pendingRetryUserMessageId = null;
-  if (status === 'success') {
-    deleteEntryWithoutGenerationBump(key, entry, true);
-    return null;
-  }
-
-  if (!isTransientFailure(entry.target, entry.provider, outcomeEvents)) {
-    const attention = nonRetryableFailureAttention(
-      entry.target,
-      entry.provider,
-      outcomeEvents,
-    );
-    deleteEntryWithoutGenerationBump(key, entry, true);
-    return attention;
-  }
-  if (sawAgentActivity) {
-    // Progress changes what to send, never the bounded retry budget. Replaying
-    // the pinned original prompt after work could repeat completed actions.
-    entry.pinnedPrompt = {
-      text: USAGE_LIMIT_RESUME_CONTINUE_PROMPT,
-      resendsUserMessage: false,
-    };
-  }
-  if (entry.attempt >= CHAT_TRANSIENT_RETRY_MAX_ATTEMPTS) {
-    entry.phase = 'exhausted';
-    entry.nextRetryAt = null;
-    emitEntryState(entry, true);
-    return null;
-  }
-
-  entry.attempt += 1;
-  armRetryTimer(key, entry, generation);
-  return null;
+  created.subscribeActivity(notifyRetryActivity);
+  return created;
 }
 
 export function initTransientErrorRetryService(
@@ -812,9 +720,24 @@ export function initTransientErrorRetryService(
           )),
       emitState:
         overrides.emitState ??
-        ((target, data): void => emitRetryState(getWindow, target, data)),
+        ((target, data): void => {
+          emitRetryState(getWindow, target, data);
+          void commitRetryRuntimeState(target, data);
+        }),
     },
   };
+  scheduler ??= createElectronRetryScheduler();
+  void registerTransientRetryLiveness();
+}
+
+/**
+ * Tells the chat state service which chats a live retry backs, so runtime
+ * recovery keeps their stored state and clears the rest (CAN-7735).
+ */
+export async function registerTransientRetryLiveness(): Promise<void> {
+  const { setTransientRetryLiveness } =
+    await import('../services/chat-state-service');
+  setTransientRetryLiveness(hasLiveTransientRetryState);
 }
 
 export function noteChatSessionEvent(
@@ -825,58 +748,26 @@ export function noteChatSessionEvent(
   if (!initializedService || !isTransientRetryEligibleTarget(target)) {
     return null;
   }
-  const key = chatKey(target);
-  const entry = retryEntries.get(key);
-  if (entry) {
-    if (entry.phase === 'awaiting_outcome') {
-      return handleAwaitingOutcome(key, entry, eventData);
-    }
-    return null;
-  }
-
-  // A transient terminal event starts an async preference read. Ignore the
-  // provider's immediate synthetic follow-up terminal while that read is in
-  // flight so it cannot invalidate the reserved generation.
-  if (pendingRetryStarts.has(key)) return null;
-
-  if (
-    isRecord(eventData) &&
-    typeof eventData.canopy_turn_user_message_id === 'string' &&
-    ignoredRetryUserMessageIds.has(eventData.canopy_turn_user_message_id)
-  ) {
-    return null;
-  }
-
-  const recentAttempt = recentEventsByKey.get(key) ?? {
-    events: [],
-    sawAgentActivity: false,
-  };
-  appendRecentEvent(recentAttempt.events, eventData);
-  recentAttempt.sawAgentActivity ||= isRetryAgentActivityEvent(eventData);
-  recentEventsByKey.set(key, recentAttempt);
-  if (!isRecord(eventData) || !isTerminalChatEventData(eventData)) return null;
-
-  recentEventsByKey.delete(key);
-  if (retryAuditStatus(eventData) !== 'failure') return null;
-  const attention = nonRetryableFailureAttention(
-    target,
-    provider,
-    recentAttempt.events,
-  );
-  beginRetryCycle(
-    target,
-    provider,
-    recentAttempt.events,
-    recentAttempt.sawAgentActivity,
-  );
-  return attention;
+  return scheduler?.noteTurnEvent(target, provider, eventData) ?? null;
 }
 
 /** Return the live retry state needed to hydrate a newly loaded renderer. */
+/** Whether a live retry entry backs this chat's stored retry state (CAN-7735). */
+export function hasLiveTransientRetryState(
+  target: UsageLimitedChatTarget,
+): boolean {
+  return (scheduler?.snapshot() ?? []).some(
+    (entry) =>
+      entry.projectId === target.projectId &&
+      entry.worktreeId === target.worktreeId &&
+      entry.chatId === target.chatId,
+  );
+}
+
 export function getTransientRetryStateSnapshot(): TransientRetryStateSnapshotEntry[] {
-  return Array.from(retryEntries.values(), (entry) => ({
-    ...entry.target,
-    data: retryStateData(entry, true),
+  return (scheduler?.snapshot() ?? []).map(({ state, ...target }) => ({
+    ...target,
+    data: retryStateData(state),
   }));
 }
 
@@ -884,56 +775,24 @@ export function getTransientRetryStateSnapshot(): TransientRetryStateSnapshotEnt
 export function hasActiveTransientRetryForChat(
   target: UsageLimitedChatTarget,
 ): boolean {
-  const key = chatKey(target);
-  const entry = retryEntries.get(key);
-  return (
-    pendingRetryStarts.has(key) ||
-    (entry !== undefined && entry.phase !== 'exhausted')
-  );
+  return scheduler?.hasActive(target) ?? false;
 }
 
 export function cancelTransientRetryForChat(
   target: UsageLimitedChatTarget & { userMessageId?: string },
-  _reason: string,
+  reason: string,
 ): boolean {
-  void _reason;
-  const key = chatKey(target);
-  const entry = retryEntries.get(key);
-  const pending = pendingRetryStarts.get(key);
-  const userMessageId = target.userMessageId;
-  const cancelledRetryDispatch =
-    typeof userMessageId === 'string' &&
-    (entry?.pendingRetryUserMessageId === userMessageId ||
-      ignoredRetryUserMessageIds.has(userMessageId));
-  if (cancelledRetryDispatch && userMessageId) {
-    ignoredRetryUserMessageIds.delete(userMessageId);
+  // The retry's own send can wait in the chat queue behind a hold. Draining
+  // that row is the retry's dispatch, so it keeps the retry; a stop naming
+  // the same input still ends it.
+  if (
+    reason === 'queued-manual-send' &&
+    target.userMessageId !== undefined &&
+    scheduler?.awaitsOutcomeOf(target, target.userMessageId)
+  ) {
+    return false;
   }
-  bumpGeneration(key);
-  recentEventsByKey.delete(key);
-  pendingRetryStarts.delete(key);
-  if (entry) {
-    if (entry.pendingRetryUserMessageId) {
-      ignoreRetryUserMessageId(entry.pendingRetryUserMessageId);
-    }
-    deleteEntryWithoutGenerationBump(key, entry, true);
-    return cancelledRetryDispatch;
-  }
-  if (pending && initializedService) {
-    const pendingEntry: RetryEntry = {
-      target: pending.target,
-      provider: pending.provider,
-      phase: 'scheduled',
-      attempt: 1,
-      nextRetryAt: null,
-      timer: null,
-      pinnedPrompt: null,
-      pendingRetryUserMessageId: null,
-      recentFailureEvents: [],
-      sawAgentActivity: false,
-    };
-    emitEntryState(pendingEntry, false);
-  }
-  return cancelledRetryDispatch;
+  return scheduler?.cancel(target, reason) ?? false;
 }
 
 /** Collect matching live and pending entries before cancellation mutates maps. */
@@ -941,20 +800,7 @@ function cancelTransientRetriesMatching(
   matches: (target: UsageLimitedChatTarget) => boolean,
   reason: string,
 ): void {
-  const targets = new Map<string, UsageLimitedChatTarget>();
-  for (const entry of Array.from(retryEntries.values())) {
-    if (matches(entry.target)) {
-      targets.set(chatKey(entry.target), entry.target);
-    }
-  }
-  for (const pending of Array.from(pendingRetryStarts.values())) {
-    if (matches(pending.target)) {
-      targets.set(chatKey(pending.target), pending.target);
-    }
-  }
-  for (const target of Array.from(targets.values())) {
-    cancelTransientRetryForChat(target, reason);
-  }
+  scheduler?.cancelMatching(matches, reason);
 }
 
 export function cancelTransientRetriesForWorkspaceChat(
@@ -985,13 +831,8 @@ export function cancelTransientRetriesForChatId(
 }
 
 export function resetTransientRetryServiceForTests(): void {
-  for (const entry of Array.from(retryEntries.values())) {
-    if (entry.timer) clearTimeout(entry.timer);
-  }
-  retryEntries.clear();
-  pendingRetryStarts.clear();
-  recentEventsByKey.clear();
-  generationByKey.clear();
-  ignoredRetryUserMessageIds.clear();
+  scheduler?.dispose();
+  scheduler = null;
   initializedService = null;
+  retryRuntimeCommits.clear();
 }

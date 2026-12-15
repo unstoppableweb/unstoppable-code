@@ -41,22 +41,10 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { assertWorktreeRemovalAdmitted } from './worktree-discard-admission';
 import {
-  beginArchivedContainerCapture,
-  commitArchivedContainer,
   listArchivedContainerManifests,
   readArchivedContainerManifest,
-  type ArchivedContainerCaptureBase,
 } from './archived-containers';
-import {
-  captureArchivedContainerGitState,
-  completeArchivedContainerGitCapture,
-  discardIncompleteArchivedGitCapture,
-  prepareArchivedContainerTeardown,
-  type ArchivedContainerTeardownPlan,
-} from './archived-container-git';
 import type {
-  W5ArchiveCapturePort,
-  W5ArchiveCaptureTypes,
   W5ArchiveEvidencePort,
   W5ArchiveEvidenceTypes,
 } from '@canopy/core-runtime/node/w5/lifecycle-effect-ports';
@@ -80,11 +68,7 @@ import {
 import {
   archiveMultiRepoWorktree,
   archiveSingleRepoWorktree,
-  copyArchivedPipelinePayloadWithWorker,
-  deleteArchivedBranchesWithWorker,
   findWorktreeArchiveSourceRefusal,
-  removeArchivedDirectoryWithWorker,
-  removeArchivedWorktreeWithWorker,
   WORKTREE_ARCHIVE_SOURCE_UNAVAILABLE_MESSAGE,
 } from './worktree-service';
 
@@ -206,7 +190,7 @@ async function archiveWithTeardown(
   multiRepo: boolean,
   operation: string,
   archive: (
-    runAutoArchiveTeardown: () => Promise<void>,
+    runAutoArchiveTeardown: (executionId: string) => Promise<void>,
   ) => Promise<ArchiveWorktreeResponse>,
 ): Promise<ArchiveWorktreeResponse> {
   try {
@@ -214,7 +198,7 @@ async function archiveWithTeardown(
       workspaceId,
       worktreeId,
       () =>
-        archive(async () => {
+        archive(async (executionId) => {
           // Loaded on use, as Auto Delete does: the script runner is heavy.
           const { electronTeardownPort } =
             await import('./auto-archive-teardown');
@@ -224,6 +208,7 @@ async function archiveWithTeardown(
             multiRepo,
             operation,
             tolerateFailure: false,
+            executionId,
           });
         }),
     );
@@ -266,6 +251,22 @@ export function archiveWorktree(
       }),
     telemetry,
   );
+}
+
+/** Names a manual archive in a teardown failure message. */
+export const MANUAL_ARCHIVE_TEARDOWN_OPERATION = 'Archive';
+
+/**
+ * Maps an archive channel's `runTeardown` opt-in to the archive's own
+ * teardown (CAN-4098): the scripts then run after admission, so a refused
+ * archive runs none. A sender that omits it gets no teardown, as before.
+ */
+export function archiveTeardownOption(
+  runTeardown: unknown,
+): Pick<WorktreeArchiveRequest, 'teardownOperation'> {
+  if (runTeardown === undefined || runTeardown === false) return {};
+  if (runTeardown !== true) throw new Error('Invalid runTeardown');
+  return { teardownOperation: MANUAL_ARCHIVE_TEARDOWN_OPERATION };
 }
 
 /** Explicit keyed deletion; existing internal callers keep no container. */
@@ -610,7 +611,7 @@ async function archiveWorktreeTransition(
     },
   };
   const archive = (
-    runAutoArchiveTeardown?: () => Promise<void>,
+    runAutoArchiveTeardown?: (executionId: string) => Promise<void>,
   ): Promise<ArchiveWorktreeResponse> => {
     // After the teardown lease is admitted: a busy refusal touches nothing.
     const teardown = runAutoArchiveTeardown ? { runAutoArchiveTeardown } : {};
@@ -770,121 +771,10 @@ export async function archiveWorkspaceWorktrees(
 }
 
 // ---------------------------------------------------------------------------
-// CAN-4098 L6a: core-runtime's archive capture and evidence ports over
-// today's archive functions, unchanged. No caller uses them yet; L6b-1 adopts
-// them with its first orchestrator slice and confirms their granularity.
+// CAN-4098 L6a: core-runtime's archive evidence port over today's archive
+// functions, unchanged. The capture port sits beside the archive body it
+// serves, in worktree-service.ts (CAN-4737 D1a).
 // ---------------------------------------------------------------------------
-
-/** Everything a member's host function takes beyond the container target. */
-type BeyondTarget<Args> = Omit<
-  Args,
-  'workspaceId' | 'projectId' | 'containerId' | 'expectedCreatedAt'
->;
-
-interface ElectronArchiveCaptureTypes extends W5ArchiveCaptureTypes {
-  readonly beginOptions: Omit<
-    BeyondTarget<
-      NonNullable<Parameters<typeof beginArchivedContainerCapture>[2]>
-    >,
-    'sourceWorktreeId'
-  >;
-  readonly capture: ArchivedContainerCaptureBase;
-  readonly gitCaptureInput: BeyondTarget<
-    Parameters<typeof captureArchivedContainerGitState>[0]
-  >;
-  readonly gitCapture: Awaited<
-    ReturnType<typeof captureArchivedContainerGitState>
-  >;
-  readonly manifest: ArchivedContainerManifest;
-  readonly teardownInput: BeyondTarget<
-    Parameters<typeof prepareArchivedContainerTeardown>[0]
-  >;
-  readonly teardownPlan: ArchivedContainerTeardownPlan;
-  readonly checkoutRemoval: BeyondTarget<
-    Parameters<typeof removeArchivedWorktreeWithWorker>[0]
-  >;
-  readonly quarantineRemoval: BeyondTarget<
-    Parameters<typeof removeArchivedDirectoryWithWorker>[0]
-  >;
-  readonly branchDeletion: BeyondTarget<
-    Parameters<typeof deleteArchivedBranchesWithWorker>[0]
-  >;
-  readonly payloadCopy: BeyondTarget<
-    Parameters<typeof copyArchivedPipelinePayloadWithWorker>[0]
-  >;
-}
-
-/**
- * The capture port. `begin` fences the worktree scope as a joiner of the
- * caller's fence holder, and the Git members read the running destructive
- * lifecycle, so they stay in this process with the step runner.
- */
-export const electronArchiveCapturePort: W5ArchiveCapturePort<ElectronArchiveCaptureTypes> =
-  {
-    begin: (target, options) =>
-      beginArchivedContainerCapture(target.workspaceId, target.containerId, {
-        ...options,
-        expectedCreatedAt: target.expectedCreatedAt,
-        sourceWorktreeId: target.worktreeId,
-      }),
-    captureGit: (target, input) =>
-      captureArchivedContainerGitState({
-        ...input,
-        workspaceId: target.workspaceId,
-        containerId: target.containerId,
-      }),
-    discardIncompleteCapture: (target, options) =>
-      discardIncompleteArchivedGitCapture(
-        target.workspaceId,
-        target.containerId,
-        options,
-      ),
-    commit: commitArchivedContainer,
-    completeGitCapture: (target) =>
-      completeArchivedContainerGitCapture(
-        target.workspaceId,
-        target.containerId,
-      ),
-    prepareTeardown: (target, input) =>
-      prepareArchivedContainerTeardown({
-        ...input,
-        workspaceId: target.workspaceId,
-        containerId: target.containerId,
-        expectedCreatedAt: target.expectedCreatedAt,
-      }),
-    removeCheckout: (target, removal) =>
-      removeArchivedWorktreeWithWorker({
-        ...removal,
-        ...archiveIoTarget(target),
-      }),
-    removeQuarantine: (target, removal) =>
-      removeArchivedDirectoryWithWorker({
-        ...removal,
-        ...archiveIoTarget(target),
-      }),
-    deleteBranches: (target, deletion) =>
-      deleteArchivedBranchesWithWorker({
-        ...deletion,
-        ...archiveIoTarget(target),
-      }),
-    copyPipelinePayload: (target, copy) =>
-      copyArchivedPipelinePayloadWithWorker({
-        ...copy,
-        ...archiveIoTarget(target),
-      }),
-  };
-
-function archiveIoTarget(target: {
-  workspaceId: string;
-  containerId: string;
-  expectedCreatedAt: string;
-}): { projectId: string; containerId: string; expectedCreatedAt: string } {
-  return {
-    projectId: target.workspaceId,
-    containerId: target.containerId,
-    expectedCreatedAt: target.expectedCreatedAt,
-  };
-}
 
 interface ElectronArchiveEvidenceTypes extends W5ArchiveEvidenceTypes {
   readonly manifest: ArchivedContainerManifest;

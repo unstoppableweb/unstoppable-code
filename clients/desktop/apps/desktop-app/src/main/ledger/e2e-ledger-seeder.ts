@@ -13,7 +13,7 @@ import type {
   LedgerTaskViewScope,
   LedgerViewScope,
 } from '@canopy/protocol/ledger-view';
-import type { LedgerHandBackEntryInput } from '@canopy/desktop-shared/node/ledger';
+import type { LedgerHandBackEntryInput } from '@canopy/core-runtime/node/ledger/store';
 import { DESKTOP_LEDGER_TOOLS_HOST } from '../canopy-tools/ledger-tools-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import {

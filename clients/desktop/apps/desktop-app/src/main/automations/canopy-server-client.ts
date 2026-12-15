@@ -1,7 +1,13 @@
 import { classifyResourceOwner } from '@canopy/execution-engine/lib/resource-context';
 import { assertResourceShareDestination } from '../lib/resource-share-context';
 import { assertShareScopeTarget } from '../lib/share-scope-target';
-import type { SharedAutomationSummary } from '@canopy/protocol/automations';
+import {
+  SHARED_AUTOMATION_READER_VERSION,
+  SHARED_AUTOMATION_READER_VERSION_HEADER,
+  isSharedAutomationContentHash,
+  validateSharedAutomationDocument,
+  type SharedAutomationSummary,
+} from '@canopy/protocol/automations';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import { findInstalledAutomationAgent } from '@canopy/desktop-shared/lib/automation-agent';
 import {
@@ -20,7 +26,9 @@ import {
   assertResourceAccountSnapshot,
 } from '../lib/resource-context';
 import { createResourceLaneInventory } from '../lib/resource-inventory';
+import { ShareOperationError } from '../sharing/share-operation-result';
 import { BRAND } from '@canopy/brand/current';
+import type { PinnedShareablePluginRef } from '@canopy/protocol/plugins';
 import type {
   CreateSharedAutomationIpcRequest,
   DeleteSharedAutomationIpcRequest,
@@ -143,6 +151,82 @@ export async function getSharedAutomation(
   return detail;
 }
 
+/**
+ * CAN-10044 rule A5: a shared automation as a pin-reading reader (2) reads
+ * it, for an install only. No resource-context check: the caller compares
+ * it with the share it already reviewed and takes only plugin pins from it.
+ */
+export async function getPinnedSharedAutomation(
+  automationId: string,
+): Promise<SharedAutomationDetail> {
+  return requestCanopyCloudJson<SharedAutomationDetail>(
+    `${API_PREFIX}/automations/${encodeURIComponent(automationId)}`,
+    {
+      headers: {
+        [SHARED_AUTOMATION_READER_VERSION_HEADER]: String(
+          SHARED_AUTOMATION_READER_VERSION,
+        ),
+      },
+    },
+  );
+}
+
+/**
+ * CAN-10044 rule A3: the published document with each GitHub plugin pinned
+ * to the commit this computer reviewed. Any pin the caller's document
+ * carries is dropped first, so a pin never comes from a renderer. A catalog
+ * that can't be read publishes unpinned; a document the validator refuses
+ * goes as it is, for the server to refuse.
+ */
+async function withReviewedAutomationPins(
+  document: SharedAutomationDocument,
+): Promise<SharedAutomationDocument> {
+  const result = validateSharedAutomationDocument(document);
+  if (!result.ok) return document;
+  const { action } = result.document;
+  if (action.type === 'worktree_pipeline') return result.document;
+  const { withReviewedPluginPins } =
+    await import('../plugins/workspace-template-authoring');
+  const plugins = await withReviewedPluginPins(action.plugins).catch(
+    () => action.plugins,
+  );
+  return { ...result.document, action: { ...action, plugins } };
+}
+
+/**
+ * CAN-10044 rules B3 and C1: the body field with a workflow's plugin pins,
+ * from this computer's catalog. An inline workflow's YAML is its own; a
+ * packaged one's is `packagedYaml`, used only when it hashes to the
+ * document's. None for any other document or when nothing is pinned (an
+ * older web ignores the field).
+ */
+async function pipelinePluginPinsField(
+  document: SharedAutomationDocument,
+  packagedYaml: string | undefined,
+): Promise<{ pipelinePluginPins?: PinnedShareablePluginRef[] }> {
+  const result = validateSharedAutomationDocument(document);
+  if (!result.ok || result.document.action.type !== 'worktree_pipeline')
+    return {};
+  const reviewed = result.document;
+  try {
+    const [{ workflowPluginPins }, { withReviewedPluginPins }] =
+      await Promise.all([
+        import('./shared-automation-install'),
+        import('../plugins/workspace-template-authoring'),
+      ]);
+    const pins = await workflowPluginPins(
+      reviewed,
+      (refs) => withReviewedPluginPins(refs),
+      // IPC input: anything but text is no YAML.
+      typeof packagedYaml === 'string' ? packagedYaml : undefined,
+    );
+    return pins === undefined ? {} : { pipelinePluginPins: pins };
+  } catch {
+    // Pins never stop a publish: it goes unpinned.
+    return {};
+  }
+}
+
 export async function createSharedAutomation(
   request: Omit<CreateSharedAutomationIpcRequest, 'activityId'>,
 ): Promise<SharedAutomationDetail> {
@@ -168,7 +252,11 @@ export async function createSharedAutomation(
     {
       method: 'POST',
       body: JSON.stringify({
-        automation: request.automation,
+        automation: await withReviewedAutomationPins(request.automation),
+        ...(await pipelinePluginPinsField(
+          request.automation,
+          request.packagedWorkflowYaml,
+        )),
         ...(request.shareScope ? { shareScope: request.shareScope } : {}),
         ...(request.shareScope === 'team' && request.teamId
           ? { teamId: request.teamId }
@@ -189,20 +277,60 @@ export async function updateSharedAutomation(
   request: Omit<UpdateSharedAutomationIpcRequest, 'activityId'>,
 ): Promise<SharedAutomationDetail> {
   assertShareScopeTarget(request, 'an automation');
-  await validateAutomationAgent(request.automation);
-  if (resourceContextEnabled()) {
-    const source = await getSharedAutomation(request.automationId);
-    if ('shareScope' in request && request.shareScope) {
-      const destination = await assertResourceShareDestination(request);
-      if (
-        typeof classifyResourceOwner(source.owner, { strict: true }) ===
-        'object'
-      ) {
-        await assertResourceContext(
-          { owner: source.owner },
-          { workspaceOwner: destination },
-        );
-      }
+  const keepsPublishedContent = request.keepsPublishedContent === true;
+  const { expectedContentHash } = request;
+  if (
+    keepsPublishedContent &&
+    !isSharedAutomationContentHash(expectedContentHash)
+  ) {
+    throw new ShareOperationError(
+      'unavailable',
+      'Reload the shared automation before changing its audience.',
+      'access',
+    );
+  }
+  if (!keepsPublishedContent) await validateAutomationAgent(request.automation);
+
+  const contextEnabled = resourceContextEnabled();
+  const source =
+    keepsPublishedContent || contextEnabled
+      ? await getSharedAutomation(request.automationId)
+      : undefined;
+  let automation = request.automation;
+  // A kept document keeps its stored pins: the web writes nothing for it.
+  let pinsField: { pipelinePluginPins?: PinnedShareablePluginRef[] } = {};
+  if (keepsPublishedContent) {
+    if (source?.id !== request.automationId || !source.automation) {
+      throw new ShareOperationError(
+        'unavailable',
+        'The shared automation could not be loaded.',
+        'access',
+      );
+    }
+    if (source.contentHash !== expectedContentHash) {
+      throw new ShareOperationError(
+        'conflict',
+        'The shared automation changed. Review it and try again.',
+        'access',
+      );
+    }
+    automation = source.automation;
+  } else {
+    automation = await withReviewedAutomationPins(automation);
+    pinsField = await pipelinePluginPinsField(
+      automation,
+      request.packagedWorkflowYaml,
+    );
+  }
+  if (contextEnabled && source !== undefined && request.shareScope) {
+    const destination = await assertResourceShareDestination(request);
+    if (
+      typeof classifyResourceOwner(source.owner, { strict: true }) === 'object'
+    ) {
+      await assertResourceContext(
+        { owner: source.owner },
+        { workspaceOwner: destination },
+      );
     }
   }
   return requestCanopyCloudJson<SharedAutomationDetail>(
@@ -210,10 +338,9 @@ export async function updateSharedAutomation(
     {
       method: 'PUT',
       body: JSON.stringify({
-        automation: request.automation,
-        ...(request.expectedContentHash
-          ? { expectedContentHash: request.expectedContentHash }
-          : {}),
+        automation,
+        ...pinsField,
+        ...(expectedContentHash ? { expectedContentHash } : {}),
         ...(request.shareScope ? { shareScope: request.shareScope } : {}),
         ...(request.shareScope === 'team' && request.teamId
           ? { teamId: request.teamId }
@@ -221,7 +348,7 @@ export async function updateSharedAutomation(
         ...(request.shareScope === 'organization' && request.organizationId
           ? { organizationId: request.organizationId }
           : {}),
-        ...(request.committedPackageUploadId
+        ...(!keepsPublishedContent && request.committedPackageUploadId
           ? { committedPackageUploadId: request.committedPackageUploadId }
           : {}),
         ...(request.revokePublicShare
@@ -244,13 +371,25 @@ export async function deleteSharedAutomation(
 
 export async function publishAutomationPublicShare(
   automationId: string,
+  expectedContentHash?: string,
 ): Promise<SharedAutomationPublicShareInfo> {
+  if (
+    expectedContentHash !== undefined &&
+    !isSharedAutomationContentHash(expectedContentHash)
+  ) {
+    throw new Error('Invalid reviewed content hash');
+  }
   if (resourceContextEnabled()) await getSharedAutomation(automationId);
   const response = await requestCanopyCloudJson<{
     publicShare: SharedAutomationPublicShareInfo;
   }>(
     `${API_PREFIX}/automations/${encodeURIComponent(automationId)}/public-share`,
-    { method: 'POST' },
+    {
+      method: 'POST',
+      ...(expectedContentHash === undefined
+        ? {}
+        : { headers: { 'If-Match': `"${expectedContentHash}"` } }),
+    },
   );
   return response.publicShare;
 }

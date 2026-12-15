@@ -2,7 +2,7 @@ import { load } from 'js-yaml';
 import { join } from 'node:path';
 import { app } from 'electron';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import { linuxUpdateCopy } from '@canopy/desktop-shared/lib/linux-update-copy';
 import { restoreStartupEnvironmentForRelaunch } from '@canopy/execution-engine/pipelines/config-paths';
 import {
@@ -80,7 +80,7 @@ import {
 import {
   hasActiveChatWork,
   subscribeChatSessionActivity,
-} from './agents/session-manager';
+} from '@canopy/core-runtime/node/agent/session';
 
 // Accessing electron-updater.autoUpdater constructs a native installer. Linux
 // must never access that getter, including at module load or shutdown.

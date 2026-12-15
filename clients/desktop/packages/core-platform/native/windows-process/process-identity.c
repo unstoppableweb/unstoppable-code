@@ -45,6 +45,59 @@ static int observe_process(DWORD pid, ULONGLONG *ticks) {
   return result;
 }
 
+/* --terminate (CAN-9905): the creation time is compared on the same handle
+ * TerminateProcess uses. An open handle keeps the process object, and so its
+ * PID, from being reused, so a PID another process now holds is never ended.
+ * Times compare to the microsecond the recorded identity keeps.
+ * 0 terminated and exited, 2 absent, 3 not the same process, 4 terminated
+ * but still running, 1 unverifiable (nothing was terminated). */
+static int terminate_process(DWORD pid, ULONGLONG expected) {
+  FILETIME created, exited, kernel, user;
+  ULONGLONG ticks;
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
+                                   PROCESS_TERMINATE | SYNCHRONIZE,
+                               FALSE, pid);
+  int result = 1;
+  if (process == NULL)
+    return GetLastError() == ERROR_INVALID_PARAMETER ? 2 : 1;
+  /* Any wait result but signalled (WAIT_FAILED included) goes on to the
+   * creation-time compare on this same handle, which alone decides. */
+  if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
+    result = 2;
+  } else if (GetProcessTimes(process, &created, &exited, &kernel, &user)) {
+    ticks = ((ULONGLONG)created.dwHighDateTime << 32) | created.dwLowDateTime;
+    if (ticks / 10 != expected / 10) result = 3;
+    else if (TerminateProcess(process, 1))
+      result = WaitForSingleObject(process, 2000) == WAIT_OBJECT_0 ? 0 : 4;
+  }
+  /* The outcome is already decided; a failed close cannot undo it. */
+  (void)CloseHandle(process);
+  return result;
+}
+
+static int parse_ticks(const char *text, ULONGLONG *ticks) {
+  ULONGLONG value = 0;
+  const char *digit;
+  if (text[0] < '1' || text[0] > '9') return 1;
+  for (digit = text; *digit; ++digit) {
+    if (*digit < '0' || *digit > '9' || digit - text >= 19) return 1;
+    value = value * 10 + (unsigned)(*digit - '0');
+  }
+  if (value <= 9 || value > 2650467743999999999ULL) return 1;
+  *ticks = value;
+  return 0;
+}
+
+static int write_termination(int result, DWORD pid) {
+  static const char *const outcomes[] = {"terminated", NULL, "absent",
+                                         "not-same", "still-running"};
+  int written;
+  if (result < 0 || result > 4 || outcomes[result] == NULL) return 1;
+  written = printf("canopy-terminate-v1 %lu %s\n", (unsigned long)pid,
+                   outcomes[result]);
+  return written < 0 || fflush(stdout) == EOF ? 1 : 0;
+}
+
 static int parse_pid(const char *text, DWORD *pid) {
   uint64_t value = 0;
   const char *digit;
@@ -225,6 +278,11 @@ static int dispatch(int argc, char **argv) {
     return puts("complete 1") < 0 || fflush(stdout) == EOF ? 1 : 0;
   }
 #endif
+  if (argc == 4 && strcmp(argv[1], "--terminate") == 0) {
+    if (parse_pid(argv[2], &pid) || parse_ticks(argv[3], &ticks)) return 1;
+    result = terminate_process(pid, ticks);
+    return write_termination(result, pid);
+  }
   if (argc != 2) return 1;
   if (strcmp(argv[1], PRINCIPAL_MODE) == 0)
     return observe_principal(sid) ? 1 : write_principal(sid);

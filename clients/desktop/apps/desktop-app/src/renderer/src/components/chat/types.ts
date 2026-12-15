@@ -41,6 +41,7 @@ import {
   type TurnSummaryCounts,
 } from '@canopy/desktop-shared/lib/turn-utils';
 import { hasUnresolvedToolUseInCurrentTurn } from '@/stores/chat/messages';
+import { latestCreditRefusalInterrupted } from '@canopy/ui-shared/lib';
 import { computeEmptyCompletionRecoveryView } from '@/stores/chat/empty-completion';
 import { presentableStoppedTurnResume } from '@/stores/chat/stopped-turn-resume';
 import {
@@ -190,6 +191,12 @@ export interface ActiveComposerView {
    * so the recovery banner survives a reload (CAN-2413).
    */
   aiCreditsNoBillingSource?: AiCreditsNoBillingSourceState;
+  /**
+   * While `aiCreditsNoBillingSource` is pending: the latest refusal in the
+   * trailing turn came after tool use, so the turn stopped partway
+   * (CAN-8894). Same rule as that refusal's transcript stop line.
+   */
+  aiCreditsRefusalInterrupted?: boolean;
   /** Per-tab AI Credits fallback routing decision (CAN-838), when active. */
   aiCreditsRouting?: AiCreditsRoutingState;
   /** Mirror of `ChatTab.accountProxyRouted`. */
@@ -440,7 +447,13 @@ export function toActiveComposerView(
         }
       : {}),
     ...(tab.aiCreditsNoBillingSource
-      ? { aiCreditsNoBillingSource: tab.aiCreditsNoBillingSource }
+      ? {
+          aiCreditsNoBillingSource: tab.aiCreditsNoBillingSource,
+          // Read only while the refusal is pending: the trailing turn only.
+          ...(latestCreditRefusalInterrupted(tab.messages)
+            ? { aiCreditsRefusalInterrupted: true }
+            : {}),
+        }
       : {}),
     ...(tab.aiCreditsRouting ? { aiCreditsRouting: tab.aiCreditsRouting } : {}),
     ...(typeof tab.accountProxyRouted === 'boolean'

@@ -14,7 +14,7 @@ import {
   buildExistingTabDispatchOptions,
   sendWorktreeChatMessage,
 } from '../services/chat-service';
-import { getAllActiveSessionInfos } from '../agents/session-manager';
+import { getAllActiveSessionInfos } from '@canopy/core-runtime/node/agent/session';
 import {
   takePendingAuthResumesForMcpServer,
   takePendingAuthResumesForGitHub,

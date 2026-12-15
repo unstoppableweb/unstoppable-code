@@ -1,20 +1,31 @@
 import { createHash } from 'node:crypto';
 import type { SharedArtifactSource } from '@canopy/protocol/shared-artifacts';
-import type {
-  AgentSharedArtifactRepublishRequest,
-  AgentSharedArtifactsPort,
-  SharedArtifactRepublishOutcome,
-  SharedArtifactRepublishRefusal,
+import {
+  AgentPortError,
+  type AgentSharedArtifactSource,
+  type AgentSharedArtifactsPort,
+  type SharedArtifactAudienceOption,
+  type SharedArtifactRepublishOutcome,
+  type SharedArtifactRepublishRefusal,
 } from '@canopy/agent-actions';
-import { SHARED_ARTIFACT_ERROR_CODES } from '@canopy/protocol/canopy-core';
+import {
+  SHARED_ARTIFACT_ERROR_CODES,
+  type SharedArtifact,
+} from '@canopy/protocol/canopy-core';
 import type { ScheduledActivity } from '@canopy/desktop-shared/types';
 import type { CanopyInjectedToolRuntime } from '../canopy-tools/core';
+import type { ArtifactSourceScope } from '../canopy-tools/sharing-runtime';
 import type { WorktreeActionRuntime } from '../canopy-tools/worktree-actions';
+import { isArtifactRepublishEligible } from '../automations/artifact-republish-grants';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
-  isArtifactRepublishEligible,
-  isWorkflowRefusedForRun,
-} from '../automations/artifact-republish-grants';
-import { SharedArtifactHostedError } from '../shared-artifacts/hosted-client';
+  publishArtifactForAgent,
+  type AgentPublishDeps,
+} from '../shared-artifacts/agent-publish';
+import {
+  SharedArtifactHostedError,
+  type SharedArtifactHostedClient,
+} from '../shared-artifacts/hosted-client';
 import type { SharedArtifactPublisher } from '../shared-artifacts/publish';
 
 /**
@@ -28,8 +39,7 @@ import type { SharedArtifactPublisher } from '../shared-artifacts/publish';
  * `grantRequired`, so a caller can't tell them apart:
  *
  * 1. the call has a trusted automation run;
- * 2. that local automation exists, can hold a binding, and has one, and the
- *    workflow it runs wasn't last written by an agent;
+ * 2. that local automation exists, can hold a binding, and has one;
  * 3. the binding's account is the signed-in one (signed out or the flag off
  *    answers `surface_unavailable` instead);
  * 4. a payload `artifactId`, when present, is the binding's.
@@ -50,13 +60,6 @@ export interface PipelineRunIdentity {
 
 export interface DesktopSharedArtifactsPortDeps {
   readonly findActivity: (id: string) => Promise<ScheduledActivity | undefined>;
-  /**
-   * Whether the workflow a bound `worktree_pipeline` automation runs isn't
-   * the person's setup: an agent wrote it (CAN-7228's markers), or its
-   * content is neither what the person bound nor what they last saved
-   * (CAN-8220). The person's grant never covers steps they didn't set up.
-   */
-  readonly workflowRefused: (activity: ScheduledActivity) => boolean;
   /** A pipeline agent step's execution, read from the store by its id. */
   readonly pipelineRun: (
     executionId: string,
@@ -66,11 +69,15 @@ export interface DesktopSharedArtifactsPortDeps {
   /** Whether the calling chat is driven from another computer. */
   readonly drivenRemotely: (chatId: string) => boolean;
   readonly resolveSource: (
-    source: AgentSharedArtifactRepublishRequest['source'],
-    runtime: WorktreeActionRuntime,
+    source: AgentSharedArtifactSource,
+    scope: ArtifactSourceScope,
   ) => Promise<
-    | { readonly ok: true; readonly source: SharedArtifactSource }
-    | { readonly ok: false }
+    | {
+        readonly ok: true;
+        readonly source: SharedArtifactSource;
+        readonly title: string;
+      }
+    | { readonly ok: false; readonly message: string }
   >;
   readonly publisher: () => Pick<SharedArtifactPublisher, 'republish'>;
   readonly markRefused: (
@@ -82,6 +89,16 @@ export interface DesktopSharedArtifactsPortDeps {
     grantId: string,
     artifactTitle: string,
   ) => Promise<void>;
+  /** `shared_artifact.publish`'s publisher and hosted calls, as the signed-in account. */
+  readonly publishDeps: () => AgentPublishDeps;
+  /**
+   * The teams and organizations the signed-in account can share with, and
+   * whether either list was cut off at the endpoint's page limit.
+   */
+  readonly audiences: () => Promise<{
+    readonly options: readonly SharedArtifactAudienceOption[];
+    readonly truncated: boolean;
+  }>;
 }
 
 const refused = (
@@ -93,8 +110,11 @@ const refused = (
     : { status: 'refused', reason, page };
 
 /** The publisher's key: bounded, printable, derived from the action's key. */
-function publisherKey(idempotencyKey: string): string {
-  return `sa-republish:${createHash('sha256').update(idempotencyKey).digest('hex')}`;
+function publisherKey(
+  idempotencyKey: string,
+  prefix: 'sa-republish' | 'sa-publish' = 'sa-republish',
+): string {
+  return `${prefix}:${createHash('sha256').update(idempotencyKey).digest('hex')}`;
 }
 
 const REFUSAL_BY_CODE: Readonly<
@@ -193,15 +213,6 @@ export function createDesktopSharedArtifactsPort(
       const accountId = await deps.signedInAccount();
       if (accountId === null) return refused('surface_unavailable');
       if (accountId !== binding.accountId) return refused('grantRequired');
-      // The person's grant never covers a workflow they didn't set up. Only
-      // after the account match (CAN-8220), so another account's run never
-      // marks the binding: then the editor shows updates stopped.
-      if (deps.workflowRefused(activity)) {
-        await deps
-          .markRefused(automationId, binding.grantId)
-          .catch(() => undefined);
-        return refused('grantRequired');
-      }
       // 4. Only the bound artifact.
       if (
         request.artifactId !== undefined &&
@@ -245,86 +256,216 @@ export function createDesktopSharedArtifactsPort(
         return refused(refusal.reason, refusal.page);
       }
     },
+    publish: async (request, idempotencyKey, call) => {
+      const runtime =
+        call.host.worktreeActionRuntime ?? call.host.sharedArtifactSourceScope;
+      if (!runtime)
+        throw new AgentPortError(
+          'surface_unavailable',
+          'Publishing an artifact needs a chat with a workspace or visuals to publish.',
+        );
+      if ((await deps.signedInAccount()) === null)
+        return { status: 'refused', reason: 'surface_unavailable' };
+      // Headless (2026-12-11): no dialog and no person at this computer's
+      // window, so a chat driven from Slack or another computer publishes
+      // too. The source still resolves only in the calling chat's own scope.
+      const resolved = await deps.resolveSource(request.source, runtime);
+      if (!resolved.ok)
+        throw new AgentPortError('invalid_target', resolved.message);
+      return publishArtifactForAgent(
+        {
+          source: resolved.source,
+          defaultTitle: resolved.title,
+          ...(request.title === undefined ? {} : { title: request.title }),
+          ...(request.audience === undefined
+            ? {}
+            : { audience: request.audience }),
+          ...(request.public === undefined ? {} : { public: request.public }),
+          idempotencyKey: publisherKey(idempotencyKey, 'sa-publish'),
+        },
+        deps.publishDeps(),
+      );
+    },
+    listAudiences: async () => {
+      if ((await deps.signedInAccount()) === null)
+        return { status: 'refused', reason: 'surface_unavailable' };
+      let listed: Awaited<ReturnType<typeof deps.audiences>>;
+      try {
+        listed = await deps.audiences();
+      } catch (error) {
+        logMainProcessWarn(
+          `[shared-artifacts] Listing share audiences failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return { status: 'refused', reason: 'surface_unavailable' };
+      }
+      return {
+        status: 'listed',
+        audiences: listed.options,
+        ...(listed.truncated ? { truncated: true as const } : {}),
+      };
+    },
   };
 }
+
+/** Organizations first, then teams, each by name. */
+export function sharedArtifactAudienceOptions(
+  organizations: readonly { readonly id: string; readonly name: string }[],
+  teams: readonly {
+    readonly id: string;
+    readonly name: string;
+    readonly organization: { readonly id: string; readonly name: string };
+  }[],
+): SharedArtifactAudienceOption[] {
+  const byName = (a: { name: string }, b: { name: string }): number =>
+    a.name.localeCompare(b.name);
+  return [
+    ...[...organizations].sort(byName).map(
+      (organization): SharedArtifactAudienceOption => ({
+        scope: 'organization',
+        id: organization.id,
+        name: organization.name,
+      }),
+    ),
+    ...[...teams].sort(byName).map(
+      (team): SharedArtifactAudienceOption => ({
+        scope: 'team',
+        id: team.id,
+        name: team.name,
+        organizationId: team.organization.id,
+        organizationName: team.organization.name,
+      }),
+    ),
+  ];
+}
+
+/** The organizations and teams endpoints' page limit. */
+const AUDIENCE_PAGE_LIMIT = 100;
 
 let defaultPort: AgentSharedArtifactsPort<CanopyInjectedToolRuntime> | null =
   null;
 
+async function productionPort(): Promise<
+  AgentSharedArtifactsPort<CanopyInjectedToolRuntime>
+> {
+  if (defaultPort) return defaultPort;
+  const [
+    { getAutomationsService },
+    { signedInAccountId },
+    { interfaceToolAudience },
+    { resolveArtifactAgentSource },
+    { getSharedArtifactPublisher },
+    { readStoredPipelineExecution },
+    { requireSharedArtifactAccount },
+    { createSharedArtifactHostedClient },
+    { marketplaceShareOrigin },
+    { listSharedOrganizations, listSharedTeams },
+  ] = await Promise.all([
+    import('../automations/service'),
+    import('../ipc/cloud-chats'),
+    import('@canopy/desktop-shared/node/agent/interface-tool-binding'),
+    import('../canopy-tools/sharing-runtime'),
+    import('../shared-artifacts/publish'),
+    import('../pipelines/pipeline-worker-host'),
+    import('../shared-artifacts/gate'),
+    import('../shared-artifacts/hosted-client'),
+    import('@canopy/protocol/marketplace'),
+    import('../pipelines/canopy-server-client'),
+  ]);
+  const publisher = getSharedArtifactPublisher();
+  const hosted = async (): Promise<SharedArtifactHostedClient> =>
+    createSharedArtifactHostedClient(
+      (await requireSharedArtifactAccount()).credentials,
+    );
+  defaultPort = createDesktopSharedArtifactsPort({
+    findActivity: (id) =>
+      getAutomationsService().findActivityForBackgroundAuthorization(id),
+    pipelineRun: async (executionId) => {
+      const state = await readStoredPipelineExecution(executionId);
+      if (state === null || state.id !== executionId) return undefined;
+      return {
+        pipelineId: state.pipeline_id,
+        ...(state.parent_execution_id === undefined
+          ? {}
+          : { parentExecutionId: state.parent_execution_id }),
+        ...(state.initiator?.kind === 'automation'
+          ? { automationId: state.initiator.automationId }
+          : {}),
+      };
+    },
+    signedInAccount: async () => {
+      try {
+        return await signedInAccountId();
+      } catch {
+        return null;
+      }
+    },
+    drivenRemotely: (chatId) => interfaceToolAudience(chatId) !== undefined,
+    resolveSource: (source, runtime) =>
+      resolveArtifactAgentSource(source, runtime),
+    publisher: () => publisher,
+    markRefused: (id, grantId) =>
+      getAutomationsService().markArtifactRepublishRefused(id, grantId),
+    recordPublished: (id, grantId, title) =>
+      getAutomationsService().recordArtifactRepublishPublished(
+        id,
+        grantId,
+        title,
+      ),
+    publishDeps: () => ({
+      publisher,
+      updateAudience: async (
+        artifactId,
+        audience,
+        idempotencyKey,
+      ): Promise<SharedArtifact> =>
+        (await hosted()).updateAudience({
+          artifactId,
+          audience,
+          _meta: { idempotencyKey },
+        }),
+      setPublic: async (
+        artifactId,
+        isPublic,
+        idempotencyKey,
+      ): Promise<SharedArtifact> =>
+        (await hosted()).setPublic({
+          artifactId,
+          public: isPublic,
+          _meta: { idempotencyKey },
+        }),
+      origin: async (): Promise<string | null> => {
+        try {
+          return marketplaceShareOrigin(
+            (await requireSharedArtifactAccount()).credentials.baseUrl,
+          );
+        } catch {
+          return null;
+        }
+      },
+    }),
+    audiences: async () => {
+      // The endpoints take no cursor and return at most 100 each.
+      const [organizations, teams] = await Promise.all([
+        listSharedOrganizations({ limit: AUDIENCE_PAGE_LIMIT }),
+        listSharedTeams({ limit: AUDIENCE_PAGE_LIMIT }),
+      ]);
+      return {
+        options: sharedArtifactAudienceOptions(organizations.data, teams.data),
+        truncated:
+          organizations.data.length >= AUDIENCE_PAGE_LIMIT ||
+          teams.data.length >= AUDIENCE_PAGE_LIMIT,
+      };
+    },
+  });
+  return defaultPort;
+}
+
 /** The production port, with its dependencies loaded on first use. */
 export const desktopSharedArtifactsPort: AgentSharedArtifactsPort<CanopyInjectedToolRuntime> =
   {
-    republish: async (request, idempotencyKey, call) => {
-      if (!defaultPort) {
-        const [
-          { getAutomationsService },
-          { signedInAccountId },
-          { interfaceToolAudience },
-          { resolveArtifactAgentSource },
-          { createSharedArtifactPublisher },
-          { readStoredPipelineExecution },
-          { isPipelineLocalMetadataReadable, readPipelineLocalMetadata },
-          { userPipelineContentHash },
-        ] = await Promise.all([
-          import('../automations/service'),
-          import('../ipc/cloud-chats'),
-          import('../agents/interface-tool-binding'),
-          import('../canopy-tools/sharing-runtime'),
-          import('../shared-artifacts/publish'),
-          import('../pipelines/pipeline-worker-host'),
-          import('../pipelines/pipeline-local-metadata-store'),
-          import('../pipelines/pipeline-person-approval'),
-        ]);
-        const publisher = createSharedArtifactPublisher();
-        defaultPort = createDesktopSharedArtifactsPort({
-          findActivity: (id) =>
-            getAutomationsService().findActivityForBackgroundAuthorization(id),
-          workflowRefused: (activity) =>
-            isWorkflowRefusedForRun(
-              activity,
-              isPipelineLocalMetadataReadable(),
-              readPipelineLocalMetadata,
-              userPipelineContentHash,
-            ),
-          pipelineRun: async (executionId) => {
-            const state = await readStoredPipelineExecution(executionId);
-            if (state === null || state.id !== executionId) return undefined;
-            return {
-              pipelineId: state.pipeline_id,
-              ...(state.parent_execution_id === undefined
-                ? {}
-                : { parentExecutionId: state.parent_execution_id }),
-              ...(state.initiator?.kind === 'automation'
-                ? { automationId: state.initiator.automationId }
-                : {}),
-            };
-          },
-          signedInAccount: async () => {
-            try {
-              return await signedInAccountId();
-            } catch {
-              return null;
-            }
-          },
-          drivenRemotely: (chatId) =>
-            interfaceToolAudience(chatId) !== undefined,
-          resolveSource: async (source, runtime) => {
-            const resolved = await resolveArtifactAgentSource(source, runtime);
-            return resolved.ok
-              ? { ok: true, source: resolved.source }
-              : { ok: false };
-          },
-          publisher: () => publisher,
-          markRefused: (id, grantId) =>
-            getAutomationsService().markArtifactRepublishRefused(id, grantId),
-          recordPublished: (id, grantId, title) =>
-            getAutomationsService().recordArtifactRepublishPublished(
-              id,
-              grantId,
-              title,
-            ),
-        });
-      }
-      return defaultPort.republish(request, idempotencyKey, call);
-    },
+    republish: async (request, idempotencyKey, call) =>
+      (await productionPort()).republish(request, idempotencyKey, call),
+    publish: async (request, idempotencyKey, call) =>
+      (await productionPort()).publish(request, idempotencyKey, call),
+    listAudiences: async (call) => (await productionPort()).listAudiences(call),
   };

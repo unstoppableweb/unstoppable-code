@@ -17,7 +17,6 @@ import {
 } from '@/stores/oneWindowStore';
 import { closeDockedAppAdvisorForBack } from '@/stores/appAdvisorStore';
 import { useArchivedContainersStore } from '@/stores/archivedContainersStore';
-import { useSharedContainerReplicasStore } from '@/stores/sharedContainerReplicasStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { isPageAvailable } from '@/lib/navigation/page-availability';
@@ -56,11 +55,6 @@ export interface NavigationHistoryLocation {
   page: NavigationPage;
   worktree: WorktreeSelection | null;
   archivedContainer: NavigationHistoryArchivedContainer | null;
-  sharedContainer?: {
-    containerId: string;
-    /** Absent for a personal container shared directly. */
-    organizationId?: string;
-  };
   /**
    * For a paired computer's task (CAN-8042): the paired account generation
    * it was opened under. Another account's sign-in retires the entry.
@@ -159,10 +153,6 @@ function locationsEqual(
       (a.archivedContainer.workspaceId === b.archivedContainer?.workspaceId &&
         a.archivedContainer.containerId ===
           b.archivedContainer?.containerId)) &&
-    (a.sharedContainer?.containerId ?? null) ===
-      (b.sharedContainer?.containerId ?? null) &&
-    (a.sharedContainer?.organizationId ?? null) ===
-      (b.sharedContainer?.organizationId ?? null) &&
     (a.workflowEdit?.key ?? null) === (b.workflowEdit?.key ?? null)
   );
 }
@@ -185,20 +175,6 @@ function sameCustomizeDestination(
     from?.entry?.id === to?.entry?.id &&
     from?.entry?.skillFilePath === to?.entry?.skillFilePath
   );
-}
-
-function captureSharedContainer():
-  | NonNullable<NavigationHistoryLocation['sharedContainer']>
-  | undefined {
-  const viewer = useSharedContainerReplicasStore.getState().viewer;
-  return viewer === null
-    ? undefined
-    : {
-        containerId: viewer.containerId,
-        ...(viewer.organizationId
-          ? { organizationId: viewer.organizationId }
-          : {}),
-      };
 }
 
 /**
@@ -277,13 +253,10 @@ function captureCurrentLocation(): NavigationHistoryLocation {
   const selected = activeChatSelection(useChatStore.getState());
   const worktree =
     selected && !isCoworkChatTarget(selected.projectId) ? selected : null;
-  const sharedContainer =
-    page === 'main' ? captureSharedContainer() : undefined;
   return {
     page,
     worktree,
     archivedContainer: page === 'main' ? captureArchivedContainer() : null,
-    ...(sharedContainer ? { sharedContainer } : {}),
     ...(worktree !== null &&
     isPairedChatScope(worktree.projectId, worktree.worktreeId)
       ? { pairedAccountGeneration: pairedAccountGeneration() }
@@ -314,19 +287,6 @@ function isLocationNavigable(location: NavigationHistoryLocation): boolean {
     return false;
   }
   const projectsState = useProjectsStore.getState();
-  if (location.sharedContainer !== undefined) {
-    const sharedState = useSharedContainerReplicasStore.getState();
-    if (
-      sharedState.listStatus === 'success' &&
-      !sharedState.entries.some(
-        (entry) =>
-          entry.container.id === location.sharedContainer?.containerId &&
-          entry.organizationId === location.sharedContainer.organizationId,
-      )
-    ) {
-      return false;
-    }
-  }
   if (location.archivedContainer !== null) {
     const { workspaceId, containerId } = location.archivedContainer;
     if (!projectsState.projects.some((project) => project.id === workspaceId)) {
@@ -452,12 +412,7 @@ function restoreLocation(location: NavigationHistoryLocation): void {
   // its sidebar row into view, matching worktree selections), dismiss it
   // otherwise.
   const archivedStore = useArchivedContainersStore.getState();
-  const sharedStore = useSharedContainerReplicasStore.getState();
-  if (location.sharedContainer !== undefined) {
-    archivedStore.closeViewer();
-    void sharedStore.openContainer(location.sharedContainer);
-  } else if (location.archivedContainer !== null) {
-    sharedStore.closeViewer();
+  if (location.archivedContainer !== null) {
     archivedStore.openViewer(
       location.archivedContainer.workspaceId,
       location.archivedContainer.containerId,
@@ -470,7 +425,6 @@ function restoreLocation(location: NavigationHistoryLocation): void {
       );
   } else {
     archivedStore.closeViewer();
-    sharedStore.closeViewer();
   }
 }
 
@@ -810,28 +764,9 @@ export function initNavigationHistoryTracking(): () => void {
       scheduleCommit();
     }
   });
-  const sharedViewerKey = (
-    viewer: { containerId: string; organizationId?: string } | null,
-  ): string | null =>
-    viewer === null
-      ? null
-      : `${viewer.organizationId ?? ''}\0${viewer.containerId}`;
-  let lastSharedViewerKey = sharedViewerKey(
-    useSharedContainerReplicasStore.getState().viewer,
-  );
-  const unsubscribeShared = useSharedContainerReplicasStore.subscribe(
-    (state) => {
-      const key = sharedViewerKey(state.viewer);
-      if (key !== lastSharedViewerKey) {
-        lastSharedViewerKey = key;
-        scheduleCommit();
-      }
-    },
-  );
   return (): void => {
     unsubscribeNavigation();
     unsubscribeChat();
     unsubscribeArchived();
-    unsubscribeShared();
   };
 }

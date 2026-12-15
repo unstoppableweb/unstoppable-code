@@ -1,13 +1,13 @@
 import { isWorktreeReadAvailable } from '../lib/worktree-read-availability';
+import { rethrowGitReadOutage } from '../lib/git-error-classification';
 import { remoteControlSnapshotWorkBudget } from '../remote-projection/worktree-work-budget';
 import {
   getWorktreeDiffStatsOnly,
+  statsReaderId,
   type WorktreeRepoDiffStatsReader,
 } from '../lib/worktree-service';
 import { readAllSidebarItems } from '../lib/sidebar-items';
 import { mapWithConcurrency } from '../lib/concurrency';
-import { getRemoteTrackingCommitSha } from '../lib/git';
-import { listSharedContainerLocalRepositories } from '../shared-containers/local-repositories';
 
 export interface CachedWorktreeDiffStats {
   insertions: number;
@@ -35,11 +35,14 @@ interface SweepState {
   deferred: DeferredSweep | null;
 }
 
-const entries = new Map<string, CachedWorktreeDiffStats>();
+let refreshRevision = 0;
+const entries = new Map<
+  string,
+  CachedWorktreeDiffStats & { revision: number }
+>();
 const generations = new Map<string, number>();
 const flights = new Map<string, RefreshFlight>();
 const lastRefreshAttemptAt = new Map<string, number>();
-const pushedBaseFingerprints = new Map<string, string>();
 const REFRESH_CONCURRENCY = 4;
 const MIN_REFRESH_INTERVAL_MS = 5_000;
 const SWEEP_MIN_INTERVAL_MS = 30_000;
@@ -142,53 +145,6 @@ function requestSweep(
   return startSweep(state, refresh);
 }
 
-function scheduleSharedContainerPublish(
-  workspaceId: string,
-  worktreeId: string,
-): void {
-  // Keep the publisher off this cache module's eager startup path. The
-  // scheduler checks durable publication records and its idle debounce
-  // collapses edit-grade refreshes into one revision.
-  void import('../shared-containers/publish/scheduler')
-    .then(({ getSharedContainerPublishScheduler }) =>
-      getSharedContainerPublishScheduler().scheduleKnown(
-        workspaceId,
-        worktreeId,
-      ),
-    )
-    // Diff-stat tracking must never surface as an unhandled main-process
-    // rejection when the publication-state read fails.
-    .catch(() => undefined);
-}
-
-async function didPushedBaseChange(
-  workspaceId: string,
-  worktreeId: string,
-): Promise<boolean> {
-  try {
-    const repositories = await listSharedContainerLocalRepositories(
-      workspaceId,
-      worktreeId,
-    );
-    const bases = await Promise.all(
-      repositories.map(async (repository) => ({
-        repoId: repository.repoId,
-        sha: await getRemoteTrackingCommitSha(repository.repoPath),
-      })),
-    );
-    const fingerprint = bases
-      .map(({ repoId, sha }) => `${repoId}:${sha ?? 'snapshot'}`)
-      .sort()
-      .join('\n');
-    const cacheKey = key(workspaceId, worktreeId);
-    const previous = pushedBaseFingerprints.get(cacheKey);
-    pushedBaseFingerprints.set(cacheKey, fingerprint);
-    return previous !== undefined && previous !== fingerprint;
-  } catch {
-    return false;
-  }
-}
-
 export function getCachedWorktreeDiffStats(
   workspaceId: string,
   worktreeId: string,
@@ -200,23 +156,45 @@ export function invalidateWorktreeDiffStats(
   workspaceId: string,
   worktreeId: string,
 ): number {
-  const generation = nextGeneration(key(workspaceId, worktreeId));
-  scheduleSharedContainerPublish(workspaceId, worktreeId);
-  return generation;
+  return nextGeneration(key(workspaceId, worktreeId));
 }
 
-export function primeWorktreeDiffStats(
+type CommitSample = (stats: {
+  insertions: number;
+  deletions: number;
+}) => CachedWorktreeDiffStats | undefined;
+
+// Full batches and diff-only refreshes share one start order. Only a
+// successful write supersedes an older read in the same generation.
+function beginSample(
+  cacheKey: string,
+  generation = generations.get(cacheKey) ?? 0,
+): CommitSample {
+  generations.set(cacheKey, generation);
+  const revision = ++refreshRevision;
+  return ({ insertions, deletions }) => {
+    if (
+      generations.get(cacheKey) !== generation ||
+      (entries.get(cacheKey)?.revision ?? 0) > revision
+    )
+      return undefined;
+    const sample = {
+      insertions,
+      deletions,
+      refreshedAt: Date.now(),
+      generation,
+      revision,
+    };
+    entries.set(cacheKey, sample);
+    return sample;
+  };
+}
+
+export function beginWorktreeDiffStatsPrime(
   workspaceId: string,
   worktreeId: string,
-  stats: { insertions: number; deletions: number },
-): void {
-  const cacheKey = key(workspaceId, worktreeId);
-  const generation = nextGeneration(cacheKey);
-  entries.set(cacheKey, {
-    ...stats,
-    refreshedAt: Date.now(),
-    generation,
-  });
+): CommitSample {
+  return beginSample(key(workspaceId, worktreeId));
 }
 
 export function removeCachedWorktreeDiffStats(
@@ -227,40 +205,23 @@ export function removeCachedWorktreeDiffStats(
   nextGeneration(cacheKey);
   entries.delete(cacheKey);
   lastRefreshAttemptAt.delete(cacheKey);
-  pushedBaseFingerprints.delete(cacheKey);
 }
 
 export function removeCachedWorkspaceDiffStats(workspaceId: string): void {
   const prefix = `${workspaceId}\0`;
-  // Include flight-only keys: a cold refresh (generation 0) tracked solely in
-  // `flights` must still be invalidated, or its late commit would repopulate
-  // the cache and emit a delta after the workspace was deleted.
-  const cacheKeys = new Set<string>();
-  entries.forEach((_entry, cacheKey): void => {
-    cacheKeys.add(cacheKey);
-  });
-  generations.forEach((_generation, cacheKey): void => {
-    cacheKeys.add(cacheKey);
-  });
-  flights.forEach((_flight, cacheKey): void => {
-    cacheKeys.add(cacheKey);
-  });
-  lastRefreshAttemptAt.forEach((_attemptedAt, cacheKey): void => {
-    cacheKeys.add(cacheKey);
-  });
-  cacheKeys.forEach((cacheKey): void => {
+  // Both writers register their generation before reading, even on a cold miss.
+  generations.forEach((_, cacheKey): void => {
     if (cacheKey.startsWith(prefix)) {
       nextGeneration(cacheKey);
       entries.delete(cacheKey);
       lastRefreshAttemptAt.delete(cacheKey);
-      pushedBaseFingerprints.delete(cacheKey);
     }
   });
 }
 
 /**
- * `readDiffStats` reads a refresh this call starts; a refresh in flight or a
- * recent entry serves the call with the stats it read.
+ * Only join pending work from the same reader. A completed sample is
+ * reusable even if a different reader supplied it.
  */
 export function refreshWorktreeDiffStats(
   workspaceId: string,
@@ -269,7 +230,8 @@ export function refreshWorktreeDiffStats(
 ): Promise<CachedWorktreeDiffStats | undefined> {
   const cacheKey = key(workspaceId, worktreeId);
   const generation = generations.get(cacheKey) ?? 0;
-  const flight = flights.get(cacheKey);
+  const flightKey = `${cacheKey}\0${statsReaderId(readDiffStats)}`;
+  const flight = flights.get(flightKey);
   if (flight?.generation === generation) {
     return flight.promise;
   }
@@ -281,44 +243,29 @@ export function refreshWorktreeDiffStats(
     return Promise.resolve(cached);
   }
 
-  lastRefreshAttemptAt.set(cacheKey, Date.now());
+  const commit = beginSample(cacheKey, generation);
+  // A routed failure must not throttle a direct background refresh.
+  if (!readDiffStats) lastRefreshAttemptAt.set(cacheKey, Date.now());
   const promise = getWorktreeDiffStatsOnly(
     workspaceId,
     worktreeId,
     readDiffStats,
   )
     .then(async (stats) => {
-      if (!(await isWorktreeReadAvailable(workspaceId, worktreeId)))
-        return entries.get(cacheKey);
-      if ((generations.get(cacheKey) ?? 0) !== generation) {
-        return entries.get(cacheKey);
-      }
-      const refreshed: CachedWorktreeDiffStats = {
-        ...stats,
-        refreshedAt: Date.now(),
-        generation,
-      };
-      entries.set(cacheKey, refreshed);
-      return didPushedBaseChange(workspaceId, worktreeId).then(() => {
-        // Periodic refreshes are the file-activity signal for edits made
-        // outside the app. The scheduler fingerprints content and suppresses
-        // unchanged revisions after its idle debounce.
-        scheduleSharedContainerPublish(workspaceId, worktreeId);
-        return refreshed;
-      });
+      const available = await isWorktreeReadAvailable(workspaceId, worktreeId);
+      const refreshed = available && commit(stats);
+      return refreshed || entries.get(cacheKey);
     })
-    .catch((): CachedWorktreeDiffStats | undefined => {
-      if ((generations.get(cacheKey) ?? 0) === generation) {
-        scheduleSharedContainerPublish(workspaceId, worktreeId);
-      }
+    .catch((error: unknown): CachedWorktreeDiffStats | undefined => {
+      rethrowGitReadOutage(error);
       return entries.get(cacheKey);
     })
     .finally((): void => {
-      if (flights.get(cacheKey)?.promise === promise) {
-        flights.delete(cacheKey);
+      if (flights.get(flightKey)?.promise === promise) {
+        flights.delete(flightKey);
       }
     });
-  flights.set(cacheKey, { generation, promise });
+  flights.set(flightKey, { generation, promise });
   return promise;
 }
 
@@ -491,5 +438,4 @@ export function resetWorktreeDiffStatsCacheForTests(): void {
   generations.clear();
   flights.clear();
   lastRefreshAttemptAt.clear();
-  pushedBaseFingerprints.clear();
 }

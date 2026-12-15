@@ -72,6 +72,11 @@ import {
   type CanopyWorktreeSessionRoute,
 } from './canopy-tool-router';
 import { createWindowInterfaceToolRequests } from './interface-tool-requests';
+import {
+  approvedRunTransport,
+  type ApprovedRunTransport,
+} from '../app-advisor/run-approved-action';
+import { appAdvisorCallTransport } from '../app-advisor/streamed-calls';
 
 /**
  * The desktop integration server (CAN-4125): loopback transport and lifecycle.
@@ -1051,7 +1056,8 @@ export class McpHttpProxyService {
 
     // Authentication precedes the awaited body read. A replacement or
     // teardown during that wait revokes the captured route before dispatch.
-    if (this.tools.route(route.sessionKey) !== route) {
+    const routeRevoked = (): boolean => {
+      if (this.tools.route(route.sessionKey) === route) return false;
       writeJson(
         res,
         404,
@@ -1061,8 +1067,9 @@ export class McpHttpProxyService {
           `${BRAND.displayName} worktree session not found`,
         ),
       );
-      return;
-    }
+      return true;
+    };
+    if (routeRevoked()) return;
 
     const payloadRecord = isRecord(payload) ? payload : undefined;
     const isToolCall = payloadRecord?.method === 'tools/call';
@@ -1073,14 +1080,18 @@ export class McpHttpProxyService {
     const appAdvisorArgs = isRecord(params?.arguments)
       ? params.arguments
       : undefined;
-    const appAdvisorAction = isRecord(appAdvisorArgs?.action)
-      ? appAdvisorArgs.action
-      : undefined;
+    // App Advisor calls take their transport from one rule, which a
+    // RunApprovedAction replay also reads (CAN-10157 S6c).
+    const admittedTurn = admittedTurnSignal !== undefined;
+    const appAdvisorKey =
+      route.assistantMode === 'app-advisor'
+        ? getClaudeTerminalAppAdvisorToolKey(params?.name)
+        : undefined;
     const isAppAdvisorBaseBranchCall =
       !uiServer &&
-      route.assistantMode === 'app-advisor' &&
-      getClaudeTerminalAppAdvisorToolKey(params?.name) === 'dispatch_action' &&
-      appAdvisorAction?.type === 'worktree.set_base_branch';
+      appAdvisorKey !== undefined &&
+      appAdvisorCallTransport(appAdvisorKey, appAdvisorArgs, admittedTurn) ===
+        'streamed';
     const isDirectBaseBranchCall =
       !uiServer &&
       route.assistantMode !== 'app-advisor' &&
@@ -1109,31 +1120,52 @@ export class McpHttpProxyService {
     // its write.
     const isSharedRunCommentWrite =
       !uiServer &&
-      admittedTurnSignal !== undefined &&
       secretUseKey === 'dispatch_action' &&
-      (appAdvisorAction?.type === 'shared_run.comment.create' ||
-        appAdvisorAction?.type === 'shared_run.comment.reply' ||
-        appAdvisorAction?.type === 'shared_run.comment.update');
+      appAdvisorCallTransport(secretUseKey, appAdvisorArgs, admittedTurn) ===
+        'buffered-abort-on-close';
     // An auto-delete arm or disarm commits nothing once its client gives up
     // (CAN-9654), even while its turn runs: the close aborts the call, and
-    // the arm checks that signal before it removes or writes.
-    const appAdvisorKey =
-      route.assistantMode === 'app-advisor'
-        ? getClaudeTerminalAppAdvisorToolKey(params?.name)
-        : undefined;
+    // the arm checks that signal before it removes or writes. (DispatchAction
+    // is the shared run comment check above.)
     const isAutoDeleteArmCall =
       !uiServer &&
-      (appAdvisorKey === 'set_project_work_entry_auto_delete' ||
-        appAdvisorKey === 'set_work_entry_auto_delete' ||
+      ((appAdvisorKey !== undefined &&
+        appAdvisorKey !== 'dispatch_action' &&
+        appAdvisorCallTransport(appAdvisorKey, appAdvisorArgs, admittedTurn) ===
+          'buffered-abort-on-close') ||
         (route.assistantMode !== 'app-advisor' &&
           route.assistantMode !== 'pipeline-editor' &&
           secretUseKey === 'set_work_entry_auto_delete'));
+    // RunApprovedAction replays a stored call over the transport a direct
+    // call of it takes (CAN-10157 S6c), read from its approval before the
+    // call runs. The run checks it was picked for the call it claims.
+    let approvedRun: ApprovedRunTransport | undefined;
+    if (isToolCall && !uiServer && appAdvisorKey === 'run_approved_action') {
+      const chat = route.appAdvisorRuntime?.watcherDestination;
+      let clientLeft = false;
+      const onLeft = (): void => {
+        if (!res.writableFinished) clientLeft = true;
+      };
+      res.once('close', onLeft);
+      try {
+        approvedRun = chat
+          ? await approvedRunTransport(chat, appAdvisorArgs, admittedTurn)
+          : { transport: 'buffered', fingerprint: null };
+      } finally {
+        res.removeListener('close', onLeft);
+      }
+      // Nothing is claimed yet: a client that left or a route revoked
+      // during that read ends the call here.
+      if (clientLeft || routeRevoked()) return;
+    }
+    const isStreamedApprovedRun = approvedRun?.transport === 'streamed';
     if (
       isToolCall &&
       (uiServer ||
         isAppAdvisorBaseBranchCall ||
         isDirectBaseBranchCall ||
-        isDirectSecretUseCall)
+        isDirectSecretUseCall ||
+        isStreamedApprovedRun)
     ) {
       await this.streamCanopyMcpJsonRpc(
         req,
@@ -1142,12 +1174,19 @@ export class McpHttpProxyService {
         payload,
         uiServer,
         admittedTurnSignal,
+        // The replay claims its approval by this call's toolUseId, keyed by
+        // the nonce it arrived with, as on the buffered route.
+        approvedRun
+          ? { fallbackNonce, approvedRunTransportFor: approvedRun.fingerprint }
+          : {},
       );
       return;
     }
 
     const clientGone =
-      isSharedRunCommentWrite || isAutoDeleteArmCall
+      isSharedRunCommentWrite ||
+      isAutoDeleteArmCall ||
+      approvedRun?.transport === 'buffered-abort-on-close'
         ? new AbortController()
         : undefined;
     // 'close' also follows a normal finish; only a client that left aborts.
@@ -1161,6 +1200,9 @@ export class McpHttpProxyService {
         fallbackNonce,
         admittedTurnSignal,
         ...(clientGone ? { signal: clientGone.signal } : {}),
+        ...(approvedRun
+          ? { approvedRunTransportFor: approvedRun.fingerprint }
+          : {}),
       });
     } catch (error) {
       response = jsonRpcInternalError(getJsonRpcId(payload), error);
@@ -1248,6 +1290,10 @@ export class McpHttpProxyService {
     payload: unknown,
     uiServer: boolean,
     admittedTurnSignal?: AbortSignal,
+    replay: Pick<
+      CanopyMcpRequestContext,
+      'fallbackNonce' | 'approvedRunTransportFor'
+    > = {},
   ): Promise<void> {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
@@ -1301,6 +1347,7 @@ export class McpHttpProxyService {
     const requestContext: CanopyMcpRequestContext = {
       signal: abortController.signal,
       admittedTurnSignal,
+      ...replay,
       onAskUserRequestCreated: (requestId): void => {
         if (closed) {
           expirePendingAskUserRequest(requestId);

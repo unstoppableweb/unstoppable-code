@@ -13,7 +13,7 @@ import {
   CoreWorktreeDeleteParamsSchema,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { redactRemoteUrlCredentials } from '../lib/git-clone-progress';
 import type { DesktopCanopyDispatcher } from './desktop-runtime';
 
@@ -50,7 +50,6 @@ type LifecycleOperation =
   | 'core.workspace.sourceChanges.apply'
   | 'core.workspace.composition.promote'
   | 'core.worktree.branch.rename'
-  | 'core.sharedContainer.fork'
   // CAN-4097: the setup cancel projects the same way.
   | 'core.worktree.setup.cancel';
 

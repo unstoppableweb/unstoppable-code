@@ -16,6 +16,7 @@ import {
   Notice,
   SettingsSelect,
   Stack,
+  type BotAvatarGenerator,
   type SettingsSelectOption,
 } from '@canopy/ui-shared/components';
 import {
@@ -35,6 +36,8 @@ export interface NewBotDialogProps {
   readonly dialog: NewBotDialogControls;
   /** Projects the person can pin the Bot to; none hides the field. */
   readonly projects: readonly NewBotProject[];
+  /** The host's avatar generation (CAN-9946); absent, no Generate tab. */
+  readonly generateAvatar?: BotAvatarGenerator;
 }
 
 type TemplateChoice = BotStarterTemplateId | 'blank';
@@ -74,6 +77,7 @@ export function newBotFailureCopy(reason: BotsWriteFailureReason): string {
 export function NewBotDialog({
   dialog,
   projects,
+  generateAvatar,
 }: NewBotDialogProps): JSX.Element | null {
   const id = useId();
   const nameRef = useRef<HTMLInputElement>(null);
@@ -153,6 +157,7 @@ export function NewBotDialog({
             onGlyphChange={dialog.setGlyph}
             onPinsChange={dialog.setPins}
             projects={projects}
+            generateAvatar={generateAvatar}
             testIdPrefix="new-bot"
             nameRef={nameRef}
             afterName={

@@ -1,7 +1,7 @@
 import type { ManagedDelegationMode } from '@canopy/protocol/delegation/discovery';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
-import type { AgentSessionOptions } from '../types';
-import { isManagedDelegationSurfaceEnabled } from './surface-profiles';
+import type { AgentSessionOptions } from '@canopy/core-runtime/node/agent/session';
+import { isManagedDelegationSurfaceEnabled } from '@canopy/desktop-shared/node/agent/delegation/surface-profiles';
 
 /** The saved user preference is the sole source of delegation policy. */
 export function resolveManagedDelegationMode(

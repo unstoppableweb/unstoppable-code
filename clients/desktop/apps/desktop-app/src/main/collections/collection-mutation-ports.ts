@@ -4,10 +4,21 @@ import type {
   PluginsCache,
 } from '@canopy/execution-engine/types/plugins';
 import { createHash } from 'node:crypto';
-import type { CollectionSkillRef } from '@canopy/protocol/collections';
+import type {
+  CollectionSkillRef,
+  SharedCollectionDocument,
+} from '@canopy/protocol/collections';
 import { validateSharedCollectionDocument } from '@canopy/protocol/collections';
-import { getShareablePluginRefKey } from '@canopy/protocol/plugins';
-import { computePluginShareableRef } from '@canopy/execution-engine/plugin-refs';
+import {
+  getShareablePluginRefKey,
+  normalizePinnedShareablePluginRef,
+  type PinnedShareablePluginRef,
+} from '@canopy/protocol/plugins';
+import {
+  equivalentShareablePluginRefKeys,
+  pluginShareableRefKeys,
+  sharedPluginMatches,
+} from '@canopy/execution-engine/plugin-refs';
 import {
   readLocalCollectionSnapshot,
   saveCollectionConfig,
@@ -41,14 +52,73 @@ import {
   installRemoteControlExternalPlugin,
 } from '../services/plugin-catalog-service';
 import { skillContextSnapshot } from '../skills/resource-lanes';
+import type { PipelinePackageResource } from '@canopy/protocol/pipelines';
 import {
   CollectionUpdateError,
   type CollectionMutationPorts,
+  type CollectionPluginResource,
   type CollectionUpdateSnapshot,
 } from './collection-mutations';
 
 function sha256(raw: string): string {
   return createHash('sha256').update(raw).digest('hex');
+}
+
+const INVALID_PLUGIN_PIN =
+  'The shared Collection names a plugin version that is not valid.';
+
+/**
+ * CAN-10141 rule P1: a public Collection snapshot read as plugin reader 2.
+ * The validator drops `revision`, so each validated `claude_plugin` member
+ * takes the commit its own raw item (same index) names. A pin that doesn't
+ * read as a pinned GitHub plugin ref, names another plugin than its member,
+ * or disagrees with another pin for the same plugin refuses the update.
+ */
+export function pinnedSnapshotDocument(raw: unknown): SharedCollectionDocument {
+  const document = validateSharedCollectionDocument(raw);
+  const rawItems: unknown[] =
+    typeof raw === 'object' &&
+    raw !== null &&
+    'items' in raw &&
+    Array.isArray(raw.items)
+      ? raw.items
+      : [];
+  const pins = new Map<string, string>();
+  const items = document.items.map((item, index) => {
+    const rawItem = rawItems[index];
+    if (
+      typeof rawItem !== 'object' ||
+      rawItem === null ||
+      !('revision' in rawItem) ||
+      rawItem.revision === undefined
+    )
+      return item;
+    // A pin is never dropped: only a GitHub `claude_plugin` member may carry
+    // one, and any other member that does refuses the update.
+    let pinned: PinnedShareablePluginRef;
+    try {
+      pinned = normalizePinnedShareablePluginRef(rawItem);
+    } catch {
+      throw new CollectionUpdateError('conflict', INVALID_PLUGIN_PIN);
+    }
+    if (
+      item.type !== 'claude_plugin' ||
+      pinned.type !== 'claude_plugin' ||
+      pinned.revision === undefined
+    )
+      throw new CollectionUpdateError('conflict', INVALID_PLUGIN_PIN);
+    const { revision, ...ref } = pinned;
+    const key = getShareablePluginRefKey(ref);
+    const earlier = pins.get(key);
+    if (
+      key !== getShareablePluginRefKey(item) ||
+      (earlier !== undefined && earlier !== revision)
+    )
+      throw new CollectionUpdateError('conflict', INVALID_PLUGIN_PIN);
+    pins.set(key, revision);
+    return { ...item, revision };
+  });
+  return { ...document, items };
 }
 
 export const collectionMutationPorts: CollectionMutationPorts = {
@@ -58,15 +128,20 @@ export const collectionMutationPorts: CollectionMutationPorts = {
     (await readLocalCollectionSnapshot(id))?.collection ?? null,
   save: (input, guard) => saveCollectionConfig(input, undefined, guard),
   live: async (source): Promise<CollectionUpdateSnapshot> => {
+    // CAN-10141: a public link is read as plugin reader 2, because `resolve`
+    // installs each pinned member at its commit (rule P2). The scoped detail
+    // serves no pins.
     const detail = source.fromPublicShare
-      ? await getPublicCollectionShareSnapshot(source.remoteId)
+      ? await getPublicCollectionShareSnapshot(source.remoteId, undefined, {
+          readPluginPins: true,
+        })
       : await getSharedCollection(source.remoteId);
     // The scoped endpoint includes the exact hash-covered bytes. Prefer those
     // over any independently claimed parsed projection.
     const collection =
       'rawCollection' in detail
         ? validateSharedCollectionDocument(JSON.parse(detail.rawCollection))
-        : validateSharedCollectionDocument(detail.collection);
+        : pinnedSnapshotDocument(detail.collection);
     if (
       'rawCollection' in detail &&
       sha256(detail.rawCollection) !== detail.contentHash
@@ -175,22 +250,19 @@ export const collectionMutationPorts: CollectionMutationPorts = {
       return result.data;
     };
     let catalog = await readCatalog();
-    const key = getShareablePluginRefKey(item);
+    // As listed, or by its own name, as an older Collection named it
+    // (CAN-10001).
     const find = (): Array<{
       marketplace: MarketplaceInfo;
       plugin: PluginInfo;
     }> =>
-      catalog.marketplaces.flatMap((marketplace) =>
-        marketplace.plugins.flatMap((plugin) => {
-          const ref = computePluginShareableRef(plugin, marketplace);
-          const equivalent =
-            ref?.type === 'plugin'
-              ? { ...ref, type: 'claude_plugin' as const }
-              : ref;
-          return equivalent && getShareablePluginRefKey(equivalent) === key
-            ? [{ marketplace, plugin }]
-            : [];
-        }),
+      sharedPluginMatches(
+        equivalentShareablePluginRefKeys(item),
+        catalog.marketplaces.flatMap((marketplace) =>
+          marketplace.plugins.map((plugin) => ({ marketplace, plugin })),
+        ),
+        ({ marketplace, plugin }) =>
+          pluginShareableRefKeys(plugin, marketplace),
       );
     let matches = find();
     if (matches.length === 0 && item.marketplace.type === 'github') {
@@ -202,6 +274,47 @@ export const collectionMutationPorts: CollectionMutationPorts = {
     if (matches.length !== 1)
       throw new Error('The exact plugin reference could not be resolved.');
     const { marketplace, plugin } = matches[0];
+    // CAN-10141 rule P2: a pinned member never takes the listing's head. It
+    // goes through the share's own install, as the deep link's does: a usable
+    // copy the person has is kept, a download takes exactly the pinned commit,
+    // and a copy only the marketplace hosts is refused.
+    if (
+      item.type === 'claude_plugin' &&
+      item.revision !== undefined &&
+      !marketplace.builtIn &&
+      marketplace.sourceType !== 'codex'
+    ) {
+      const { installSharedPluginForCaller } =
+        await import('../plugins/plugin-handlers');
+      await assertCurrent();
+      const result = await installSharedPluginForCaller(
+        {
+          type: item.type,
+          marketplace: item.marketplace,
+          plugin_name: item.plugin_name,
+          revision: item.revision,
+        },
+        {
+          marketplaceId: marketplace.id,
+          pluginName: plugin.name,
+          sourceUrl: plugin.externalSource?.url ?? '',
+        },
+      );
+      if (!result.success)
+        throw new CollectionUpdateError(
+          'execution_failed',
+          result.error ?? "This plugin isn't installed.",
+        );
+      // A fresh install renames the listing row (CAN-10032).
+      catalog = await readCatalog();
+      const installed = find();
+      return installed.length === 1
+        ? {
+            marketplaceId: installed[0].marketplace.id,
+            pluginName: installed[0].plugin.name,
+          }
+        : { marketplaceId: marketplace.id, pluginName: plugin.name };
+    }
     if (marketplace.builtIn || marketplace.sourceType === 'codex') {
       const providers =
         item.type === 'codex_plugin' ? ['codex' as const] : ['claude' as const];
@@ -214,6 +327,15 @@ export const collectionMutationPorts: CollectionMutationPorts = {
     } else if (plugin.externalSource || plugin.facets.claude?.externalSource) {
       await assertCurrent();
       await installRemoteControlExternalPlugin(marketplace.id, plugin.name);
+      // A fresh install renames the listing row to the plugin's own name;
+      // Collection members name the installed row (CAN-10032).
+      catalog = await readCatalog();
+      const installed = find();
+      if (installed.length === 1)
+        return {
+          marketplaceId: installed[0].marketplace.id,
+          pluginName: installed[0].plugin.name,
+        };
     }
     return { marketplaceId: marketplace.id, pluginName: plugin.name };
   },
@@ -226,10 +348,11 @@ export const collectionMutationPorts: CollectionMutationPorts = {
     const download = source.fromPublicShare
       ? await getPublicCollectionPackage(source.remoteId, ref.digest)
       : await getCollectionPackage(source.remoteId, ref.digest);
-    if (
-      download.digest !== ref.digest ||
-      download.manifest.pipelineContentHash !== snapshot.contentHash
-    )
+    // The digest from the authorized snapshot pins the package. As on the
+    // first install (`collection-handlers.ts`), its pipelineContentHash covers
+    // the bytes submitted at share time, not the share's canonical document,
+    // so it is not compared with the share's content hash (CAN-10141).
+    if (download.digest !== ref.digest)
       throw new CollectionUpdateError(
         'conflict',
         'The Collection package does not match the authorized snapshot.',
@@ -310,7 +433,109 @@ export const collectionMutationPorts: CollectionMutationPorts = {
       })),
       mcpServers: mcp.mcpServerRefs,
       uninstalledResourceLabels: installed.uninstalledResourceLabels,
+      pluginResources: pluginResourcesOf(
+        download.manifest.resources,
+        installed.uninstalledResourceLabels,
+      ),
       keptLocalFiles: installed.keptLocalFiles,
     };
   },
+  pluginsProvide: async (plugins, resources) => {
+    const result = await loadMarketplaces();
+    if (!result.success || !result.data)
+      throw new Error('Could not read the plugin catalog.');
+    const rows = result.data.marketplaces.flatMap((marketplace) =>
+      marketplace.plugins.flatMap((plugin) =>
+        plugins.some(
+          (ref) =>
+            ref.marketplaceId === marketplace.id &&
+            ref.pluginName === plugin.name,
+        )
+          ? [plugin]
+          : [],
+      ),
+    );
+    const byLabel = new Map<string, boolean>();
+    for (const resource of resources)
+      byLabel.set(
+        resource.label,
+        (byLabel.get(resource.label) ?? true) &&
+          rows.some(
+            (plugin) =>
+              plugin.name === resource.pluginName &&
+              pluginListedLabels(plugin).has(resource.label),
+          ),
+      );
+    return new Set(
+      Array.from(byLabel).flatMap(([label, listed]) => (listed ? [label] : [])),
+    );
+  },
 };
+
+const PLUGIN_RESOURCE_KINDS: Partial<
+  Record<PipelinePackageResource['kind'], CollectionPluginResource['kind']>
+> = { plugin_skill: 'skills', plugin_command: 'commands' };
+
+/**
+ * CAN-10146 R4: of the labels a package skipped, those only a plugin's own
+ * skills or commands carry. A label any other resource also carries (a
+ * repo-local command, an agent, a pipeline) isn't returned, so it stays.
+ */
+function pluginResourcesOf(
+  resources: readonly PipelinePackageResource[],
+  labels: readonly string[],
+): CollectionPluginResource[] {
+  return labels.flatMap((label) => {
+    const items: CollectionPluginResource[] = [];
+    for (const resource of resources) {
+      if (
+        resource.kind === 'standalone_skill' ||
+        resource.displayName !== label
+      )
+        continue;
+      const kind = PLUGIN_RESOURCE_KINDS[resource.kind];
+      const ref = resource.installedItemRef;
+      if (kind === undefined || ref?.kind !== 'plugin') return [];
+      items.push({
+        label,
+        kind,
+        pluginName: ref.pluginName,
+      });
+    }
+    return items;
+  });
+}
+
+/**
+ * The names the invocable inventory gives what an installed plugin lists
+ * (`invocable-inventory-data-root.ts`, `addClaudeLikePluginEntries` and
+ * `addCodexPluginEntries`): `/<plugin>:<skill>` and `/<command>` for Claude,
+ * `$<name>:<skill>` for Codex, native or converted from the Claude copy.
+ * Converted Codex commands take generated names and aren't matched, so their
+ * label stays. Plugins are matched by name: the resource's marketplace id is
+ * the publisher's own.
+ */
+function pluginListedLabels(plugin: PluginInfo): Set<string> {
+  const labels = new Set<string>();
+  const claude = plugin.facets.claude;
+  if (plugin.providerSupport.claude === 'native' && claude?.details) {
+    for (const skill of claude.details.skills)
+      if (skill.userInvocable !== false)
+        labels.add(`/${plugin.name}:${skill.name}`);
+    for (const command of claude.details.commands)
+      labels.add(`/${command.name}`);
+  }
+  if (plugin.providerSupport.codex === 'none') return labels;
+  const codex = plugin.facets.codex;
+  const listing = codex?.details
+    ? { facet: codex, skills: codex.details.skills }
+    : plugin.codexCompatDisabled !== true && claude?.details
+      ? {
+          facet: plugin.facets.codexCompatibility ?? claude,
+          skills: claude.details.skills,
+        }
+      : undefined;
+  for (const skill of listing?.skills ?? [])
+    labels.add(`$${listing?.facet.name || plugin.name}:${skill.name}`);
+  return labels;
+}

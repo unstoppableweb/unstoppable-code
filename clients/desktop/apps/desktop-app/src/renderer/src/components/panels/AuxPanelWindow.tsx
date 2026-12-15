@@ -68,7 +68,6 @@ import { renderPanelContent } from '@/lib/panels/registry';
 import { splitGroupMovingActiveTab } from '@/lib/panels/split-active-tab';
 import {
   renderPanelTabAccessibleStatus,
-  renderPanelTabAttention,
   renderPanelCollapsedTabIcon,
   renderPanelTabIcon,
   renderPanelTabLabel,
@@ -675,7 +674,6 @@ export function AuxPanelWindow({
             renderTabLabel={renderPanelTabLabel}
             {...tabTitles}
             renderTabAccessibleStatus={renderPanelTabAccessibleStatus}
-            renderTabAttention={renderPanelTabAttention}
             renderTabTrailing={renderPanelTabTrailing}
             canCloseTab={canCloseTab}
             tabStyle={tabStyle}

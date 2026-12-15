@@ -24,6 +24,9 @@ export const MOBILE_CONTROLLER_CHANNELS = [
   'app-advisor:watchers-list',
   'app-advisor:window-command',
   'app-advisor:window-renderer-ready',
+  // The Orchestrator's Primary chat ID, which Home opens (BOTS-20). The
+  // phone reads no other Bot field and sends no custom Bot.
+  'bots:list',
   'chat-project:list',
   'chat-search:catalog',
   'chat-search:updated',
@@ -427,6 +430,11 @@ export const MOBILE_CONTROLLER_CHANNELS = [
  *   archive's steps (`bots:archive`, `bots:unarchive`,
  *   `bots:archive-progress`, CAN-8299), sent only to a host that announces
  *   `features.botsArchive`; the archive stops all of the Bot's activity first.
+ * - Suggested Bots (CAN-9877): `organization-suggested-bots:list`, read only
+ *   from a host that announces `features.suggestedBots`: the ids and names of
+ *   the Bots the browser's organization suggests that this person hasn't
+ *   hidden or added there. `organization-suggested-bots:changed` is a cue
+ *   to read again, without a payload.
  * - A chat's workflow run (CAN-9286): `activity:read-chat-workflow-run`,
  *   read only and by the chat's own ids plus a `wf_*` run id, sent only to a
  *   host that announces `features.chatWorkflowRuns`. The host finds the run in
@@ -552,6 +560,8 @@ export const BROWSER_CONTROLLER_CHANNELS: readonly string[] = [
   'opencode-connection:progress',
   'opencode-connection:status',
   'org-projects:find-repository-owner',
+  'organization-suggested-bots:changed',
+  'organization-suggested-bots:list',
   'personal-organization-upgrade:convert',
   'personal-organization-upgrade:list',
   'personal-organization-upgrade:status',

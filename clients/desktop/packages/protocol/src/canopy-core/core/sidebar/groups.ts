@@ -147,8 +147,7 @@ const STORE_CODES = [
   'core.sidebar.unsupportedVersion',
 ] as const;
 // Every write refuses a remote session that lost its pairing before the write
-// (CAN-8093); the serving leg adds that check to move-group, which lacks it
-// today.
+// (CAN-8093); move-group gained that check with its serving leg.
 const SCOPE_CODES = [...STORE_CODES, 'core.sidebar.callerRefused'] as const;
 
 export const CORE_SIDEBAR_GROUP_ERROR_CODES = {

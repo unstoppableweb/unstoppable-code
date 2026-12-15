@@ -10,7 +10,6 @@ import {
   isRefreshOrgProjectRepositoriesResponse,
 } from '@canopy/protocol/org-projects';
 import {
-  isSameWorkspaceContext,
   serializeWorkspaceContext,
   IPC_CHANNELS,
   type DesktopOrgProjectCatalogSnapshot,
@@ -49,17 +48,17 @@ type RepositoriesRefreshResult = NonNullable<
 > | null;
 
 /** Server capability that unlocks the catalog routes. */
-export const ORG_PROJECTS_CAPABILITY = 'org-projects-v1';
+const ORG_PROJECTS_CAPABILITY = 'org-projects-v1';
 /** A cached catalog older than this is refreshed on the next read. */
-export const ORG_PROJECT_CATALOG_MAX_AGE_MS = 10 * 60 * 1000;
+const ORG_PROJECT_CATALOG_MAX_AGE_MS = 10 * 60 * 1000;
 /** Background refresh cadence while the app runs. */
-export const ORG_PROJECT_CATALOG_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
+const ORG_PROJECT_CATALOG_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
 /**
  * How long a refresh waits for the server to re-read the organization's
  * repositories from GitHub (CAN-3489). The server answers `timed-out` after
  * its own 8-second time box, so this only covers a server that never answers.
  */
-export const ORG_PROJECT_REPOSITORY_REFRESH_TIMEOUT_MS = 12_000;
+const ORG_PROJECT_REPOSITORY_REFRESH_TIMEOUT_MS = 12_000;
 
 export interface OrgProjectCatalogRefreshOptions {
   /** Fetch without `If-None-Match`. */
@@ -125,7 +124,7 @@ export interface OrgProjectCatalogService {
 }
 
 /** Windows-safe file name for a serialized context. */
-export function contextFileName(context: WorkspaceContext): string {
+function contextFileName(context: WorkspaceContext): string {
   return context.kind === 'personal'
     ? 'personal'
     : `organization-${context.organizationId}`;
@@ -573,7 +572,7 @@ export function createOrgProjectCatalogService(): OrgProjectCatalogService {
         return settledSnapshot(key, context);
       if (result.kind === 'not-modified' && !current?.snapshot) {
         // Nothing cached to keep: fetch unconditionally.
-        return refreshNow(context, { force: true });
+        return await refreshNow(context, { force: true });
       }
       const snapshot = markRepositoriesRefresh(
         result.kind === 'fresh'
@@ -839,17 +838,4 @@ let singleton: OrgProjectCatalogService | null = null;
 export function getOrgProjectCatalogService(): OrgProjectCatalogService {
   singleton ??= createOrgProjectCatalogService();
   return singleton;
-}
-
-/** Test seam. */
-export function resetOrgProjectCatalogServiceForTests(): void {
-  singleton?.dispose();
-  singleton = null;
-}
-
-export function isSameContext(
-  a: WorkspaceContext,
-  b: WorkspaceContext,
-): boolean {
-  return isSameWorkspaceContext(a, b);
 }

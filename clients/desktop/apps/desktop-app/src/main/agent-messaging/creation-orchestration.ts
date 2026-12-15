@@ -62,7 +62,7 @@ import type { ProjectDiscoveryCaller } from '../project-discovery';
 import { requireAuthorizedProject } from '../project-discovery/owner-policy';
 import { listDiscoverableTaskIds } from '../project-discovery/chats-list';
 import { DiscoveryError } from '../project-discovery/errors';
-import { readTaskRuntimeSnapshot } from '../project-discovery/runtime-state';
+import { readTaskChatTargets } from '../project-discovery/runtime-state';
 import { readBotEntries } from '../project-discovery/bots/target';
 import { requireBot } from '../project-discovery/bots/registry';
 import {
@@ -199,8 +199,9 @@ export async function dispatchAgentChatCreation(
       !('projectId' in receipt.address)
     )
       return receipt;
-    const { startCreationMonitor } = await import('../bots/monitors-host');
-    const monitoring = await startCreationMonitor(createdBy, {
+    const { startCreationMonitorInDaemon } =
+      await import('../lib/daemon-bots-route');
+    const monitoring = await startCreationMonitorInDaemon(createdBy, {
       projectId: receipt.address.projectId,
       taskId: receipt.address.taskId,
       title: 'title' in action ? (action.title?.trim() ?? null) : null,
@@ -649,14 +650,13 @@ async function create(
   // A host-step replay finds the chat it already created.
   const fixedTabId = context.fixedIds?.tabId;
   if (!taskCreated && fixedTabId) {
-    const snapshot = await readTaskRuntimeSnapshot(projectId, taskId);
-    const replayed = snapshot.tabsFile.tabs.find(
-      (tab) => tab.id === fixedTabId && tab.kind !== 'file',
-    );
+    // CAN-10128: every chat read here follows the dispatcher's route.
+    const { targets } = await readTaskChatTargets(projectId, taskId);
+    const replayed = targets.find(({ chatId: id }) => id === fixedTabId);
     if (replayed) {
       // A replay sends only where a fresh choice could: never into an
       // archived or stale chat.
-      if (replayed.readOnly || replayed.staleSessionDetected !== undefined)
+      if (!replayed.acceptsInput)
         throw new AgentChatSendError(
           'target_not_ready',
           'The chat this step created is no longer available.',
@@ -686,7 +686,7 @@ async function create(
     !replacesStarter &&
     !primaryScopeTab
   ) {
-    const { isReusableEmptyChatTab, isInheritedAntigravityDraft } =
+    const { isReusableEmptyChat, isInheritedAntigravityChat } =
       await import('../services/chat-service');
     // A first message into a reused tab runs on the tab's model before
     // anybody sees it. While the saved default is a local (Ollama) model, a
@@ -699,22 +699,22 @@ async function create(
       projectAction &&
       action.initialMessage !== undefined &&
       (await isSavedDefaultModelLocal(codeProject ? 'worktree' : 'chat'));
-    const snapshot = await readTaskRuntimeSnapshot(projectId, taskId);
-    chatId = snapshot.tabsFile.tabs.find(
-      (tab) =>
-        !tab.readOnly &&
-        tab.staleSessionDetected === undefined &&
-        tab.kind !== 'file' &&
-        !(unattended && isInheritedAntigravityDraft(tab)) &&
-        !(skipsInheritedHostedTabs && holdsInheritedHostedModel(tab)) &&
+    const { targets } = await readTaskChatTargets(projectId, taskId);
+    chatId = targets.find(
+      (target) =>
+        target.acceptsInput &&
+        !(unattended && isInheritedAntigravityChat(target.reuse)) &&
+        !(
+          skipsInheritedHostedTabs && holdsInheritedHostedModel(target.reuse)
+        ) &&
         !(
           source &&
           source.projectId === projectId &&
           source.worktreeId === taskId &&
-          source.chatId === tab.id
+          source.chatId === target.chatId
         ) &&
-        isReusableEmptyChatTab(tab),
-    )?.id;
+        isReusableEmptyChat(target.reuse),
+    )?.chatId;
   }
   const chatCreated = replayedTab
     ? context.fixedIds?.reusedTab !== true
@@ -730,18 +730,17 @@ async function create(
     replacesStarter &&
     !primaryScopeTab
   ) {
-    const { isReusableEmptyChatTab } = await import('../services/chat-service');
-    const { tabs } = (await readTaskRuntimeSnapshot(projectId, taskId))
-      .tabsFile;
-    const [only] = tabs;
+    const { isReusableEmptyChat } = await import('../services/chat-service');
+    // The task's only tab, file tabs counted, is a blank starter chat.
+    const { tabCount, targets } = await readTaskChatTargets(projectId, taskId);
+    const [only] = targets;
     if (
-      tabs.length === 1 &&
-      only.kind !== 'file' &&
-      !only.readOnly &&
-      only.staleSessionDetected === undefined &&
-      isReusableEmptyChatTab(only)
+      tabCount === 1 &&
+      only !== undefined &&
+      only.acceptsInput &&
+      isReusableEmptyChat(only.reuse)
     )
-      starterTabId = only.id;
+      starterTabId = only.chatId;
   }
   let allocatedEntry = false;
   let allocatedEntryCreatedAt: string | undefined;
@@ -1035,6 +1034,13 @@ async function create(
               ...(botAdmission
                 ? { assertCanCommit: assertCurrent, botAdmission }
                 : {}),
+            }).catch(async (error: unknown) => {
+              // CAN-10092: the Bot's work limit refuses with its own sentence.
+              const { BotWorkLimitError } =
+                await import('../bots/bot-work-limit');
+              if (error instanceof BotWorkLimitError)
+                throw new AgentChatSendError('quota_exceeded', error.message);
+              throw error;
             }),
         );
         allocatedEntry = !created.reusedExistingEmpty;
@@ -1063,8 +1069,8 @@ async function create(
         if (
           (replaced.outcome === 'applied' ||
             replaced.outcome === 'already_applied') &&
-          (await readTaskRuntimeSnapshot(projectId, taskId)).tabsFile.tabs.some(
-            (tab) => tab.id === tabId,
+          (await readTaskChatTargets(projectId, taskId)).targets.some(
+            (target) => target.chatId === tabId,
           )
         )
           chatId = tabId;
@@ -1095,12 +1101,8 @@ async function create(
           'target_not_ready',
           'The created chat is not available.',
         );
-      const snapshot = await readTaskRuntimeSnapshot(projectId, taskId);
-      if (
-        !snapshot.tabsFile.tabs.some(
-          (tab) => tab.id === chatId && tab.kind !== 'file',
-        )
-      )
+      const { targets } = await readTaskChatTargets(projectId, taskId);
+      if (!targets.some((target) => target.chatId === chatId))
         throw new AgentChatSendError(
           'target_not_ready',
           'The created chat is not available.',

@@ -3,6 +3,8 @@ import { BRAND } from '@canopy/brand/current';
 import {
   ChatTurnAdmissionError,
   ExecutionAdmissionError,
+} from '@canopy/core-runtime/execution/types';
+import {
   type ExecutionAccountingSnapshot,
   type ExecutionRegistrationHandle,
 } from '@canopy/core-runtime';
@@ -28,6 +30,10 @@ import {
 import { getPerformanceLimits } from '../lib/performance-limits';
 import { isRecord } from '../lib/type-guards';
 import { sendToWebContents } from '../lib/web-contents-send';
+import {
+  agentSessionRuntime,
+  getChatTurnConcurrencySnapshot,
+} from '@canopy/core-runtime/node/agent/session';
 
 /*
  * The desktop projection of core execution accounting (CAN-4135). Core
@@ -393,8 +399,12 @@ export class ResourceMonitorService {
   }
 
   /** Chat-turn admission is core's (CAN-4115); the host supplies active turns and queued messages and keeps the refusal copy. */
-  async reserveChatTurnStart(): Promise<ResourceGuardReservation> {
-    const chatTurns = await this.readChatTurnConcurrencySnapshot();
+  reserveChatTurnStart(): Promise<ResourceGuardReservation> {
+    return Promise.resolve().then(() => this.admitChatTurnStart());
+  }
+
+  private admitChatTurnStart(): ResourceGuardReservation {
+    const chatTurns = this.readChatTurnConcurrencySnapshot();
     try {
       return this.accounting.admitChatTurn(
         chatTurns.activeTurns + chatTurns.pendingMessages,
@@ -453,7 +463,7 @@ export class ResourceMonitorService {
       .catch(() => {})
       .then(async (): Promise<ResourceMonitorSnapshot> => {
         const overlay: DesktopOverlay = {
-          chatTurns: await this.readChatTurnConcurrencySnapshot(),
+          chatTurns: this.readChatTurnConcurrencySnapshot(),
           codexPools: await this.readCodexPoolSummary(),
         };
         const snapshot = this.project(accounted, overlay);
@@ -611,11 +621,10 @@ export class ResourceMonitorService {
     };
   }
 
-  private async readChatTurnConcurrencySnapshot(): Promise<ChatTurnConcurrencySnapshot> {
+  private readChatTurnConcurrencySnapshot(): ChatTurnConcurrencySnapshot {
     try {
-      const sessionManager = await import('../agents/session-manager');
-      if (typeof sessionManager.getChatTurnConcurrencySnapshot === 'function') {
-        return sessionManager.getChatTurnConcurrencySnapshot();
+      if (typeof getChatTurnConcurrencySnapshot === 'function') {
+        return getChatTurnConcurrencySnapshot();
       }
     } catch {
       // Test mocks and early shutdown paths may omit session-manager helpers.
@@ -696,10 +705,8 @@ export class ResourceMonitorService {
     ) {
       this.lastClaudeIdleReleaseAttemptAtMs = Date.now();
       try {
-        const { releaseIdleClaudeSessionsForMemoryPressure } =
-          await import('../agents/session-manager');
         idleClaudeSessionReleaseCount =
-          releaseIdleClaudeSessionsForMemoryPressure();
+          agentSessionRuntime().releaseIdleClaudeSessionsForMemoryPressure();
       } catch {
         idleClaudeSessionReleaseCount = 0;
       }

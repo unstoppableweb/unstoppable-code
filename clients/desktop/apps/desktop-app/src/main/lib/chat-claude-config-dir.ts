@@ -13,7 +13,7 @@ export async function chatClaudeConfigDir(args: {
   tab: PersistedChatTab;
 }): Promise<string> {
   const { resolveClaudeModConfigDirectory } =
-    await import('../agents/claude-mod-admission-launch');
+    await import('@canopy/desktop-shared/node/claude/claude-mod-admission-launch');
   if (
     args.tab.interfaceMode === 'claude-code' ||
     args.tab.interfaceMode === 'auto'

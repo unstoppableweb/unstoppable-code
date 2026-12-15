@@ -70,7 +70,7 @@ import {
   codexThreadSandboxKind,
   codexNeedsSandboxReopen,
   codexTurnSandbox,
-} from '../../codex/approval-policy';
+} from '@canopy/core-runtime/node/agent/providers/codex';
 import {
   CODEX_CONFINED_WORKSPACE_PROFILE,
   agentSecretAmbientEnvDirUnder,
@@ -159,10 +159,16 @@ beforeEach(() => {
   resetAmbientSecretEnvForTests();
 });
 
-afterEach(() => {
+afterEach(async () => {
   setChatSecretStoreForTests(null);
   resetAmbientSecretEnvForTests();
-  rmSync(dir, { recursive: true, force: true });
+  // A read for a command queues a best-effort last-use write of the store
+  // file into `dir`; let it land before the directory goes.
+  try {
+    await store.ensureLoaded();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 const describePosix = process.platform === 'win32' ? describe.skip : describe;

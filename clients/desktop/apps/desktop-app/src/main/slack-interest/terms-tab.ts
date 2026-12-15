@@ -6,7 +6,8 @@
 // controllers.
 //
 // - Only while Slack is enabled (its flag and the person's listening
-//   setting); otherwise `off`, and no tab shows.
+//   setting); otherwise `off`. While the flag is on and only listening is
+//   off, `off` says Slack is `offered`, so the tab shows how to connect.
 // - The terms are the latest profile built, without any text on the block
 //   list, so a removal hides its term at once, before the next sync.
 // - A removal names a term the agent lists now, by its text; anything else
@@ -33,6 +34,8 @@ import {
 export interface SlackInterestTabDeps {
   /** Slack is enabled: its flag and the person's listening setting. */
   listening(): Promise<boolean>;
+  /** Slack's flag is on here, whatever the listening setting. */
+  offered(): boolean;
   /** The block list's keys, or null when it can't be read. */
   readBlockList(): Promise<ReadonlySet<string> | null>;
   /** The latest profile built, building one when there is none yet. */
@@ -81,7 +84,8 @@ export async function listSlackInterestTabTerms(
   deps: SlackInterestTabDeps,
   agent: SlackInterestAgent,
 ): Promise<SlackInterestTermsListReply> {
-  if (!(await deps.listening())) return { state: 'off' };
+  if (!(await deps.listening()))
+    return deps.offered() ? { state: 'off', offered: true } : { state: 'off' };
   const blocked = await deps.readBlockList();
   if (blocked === null) return { state: 'unreadable' };
   const terms = await agentTerms(deps, sourceOf(agent), blocked);

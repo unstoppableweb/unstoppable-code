@@ -471,21 +471,22 @@ export function CapabilityPackageDependencies({
               {RETRY_LABEL}
             </Button>
           }
+        />
+        {/* Below the heading row, so the alert spans the section rather than
+            the heading's column. One alert region, so the reason is announced
+            with the failure. */}
+        <Notice
+          errorSource="capability-package-dependencies-analysis-label"
+          intent="destructive"
+          detail={
+            <AnalysisFailureReason
+              reason={errorReason}
+              testIdPrefix={testIdPrefix}
+            />
+          }
         >
-          {/* One alert region, so the reason is announced with the failure. */}
-          <Notice
-            errorSource="capability-package-dependencies-analysis-label"
-            intent="destructive"
-            detail={
-              <AnalysisFailureReason
-                reason={errorReason}
-                testIdPrefix={testIdPrefix}
-              />
-            }
-          >
-            {ANALYSIS_FAILURE_LABEL}
-          </Notice>
-        </SummaryRow>
+          {ANALYSIS_FAILURE_LABEL}
+        </Notice>
       </Stack>
     );
   }

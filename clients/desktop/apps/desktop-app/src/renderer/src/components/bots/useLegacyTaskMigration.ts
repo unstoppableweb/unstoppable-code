@@ -21,6 +21,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { z } from 'zod';
 import type { BotsSnapshot } from '@canopy/app-core';
 import {
+  freeNewBotName,
   isNewBotDraftValid,
   newBotDraft,
   newBotInstructions,
@@ -104,6 +105,8 @@ type Journal =
 interface DialogState {
   readonly task: LegacyTask;
   readonly draft: NewBotDraft;
+  /** The person edited the form, or a journal filled it: `draft` is as shown. */
+  readonly nameEdited: boolean;
   readonly showValidation: boolean;
   readonly status: MigrateToBotStatus;
   readonly journal: Journal;
@@ -111,6 +114,23 @@ interface DialogState {
   readonly busy: boolean;
   /** This opening's token; a read or reply for another one is dropped. */
   readonly opening: number;
+}
+
+/**
+ * The form as shown (CAN-9782). Until the person edits it, a new Bot's name
+ * is the task's title made free against the list the form validates against,
+ * derived at each read, so a reload never leaves a taken prefill. A journal's
+ * form, and a read that has failed, stay as they are.
+ */
+function formDraft(
+  state: DialogState,
+  listed: readonly BotRecord[] | null,
+): NewBotDraft {
+  const { journal } = state;
+  return state.nameEdited ||
+    (journal.kind !== 'none' && journal.kind !== 'reading')
+    ? state.draft
+    : { ...state.draft, name: freeNewBotName(state.task.title, listed ?? []) };
 }
 
 /** Applies `change` only while the dialog still shows `opening`. */
@@ -241,6 +261,7 @@ function viewOf(
       taskTitle: legacyTaskTitleOf(read.handoffText),
     },
     draft: draftOf(read.bot),
+    nameEdited: true,
   };
 }
 
@@ -356,6 +377,7 @@ export function useLegacyTaskMigration(
         ...newBotDraft(),
         name: task.title.trim().slice(0, BOT_NAME_MAX_LENGTH),
       },
+      nameEdited: false,
       showValidation: false,
       status: { kind: 'idle' },
       journal: { kind: 'reading' },
@@ -388,7 +410,7 @@ export function useLegacyTaskMigration(
       now.journal.kind === 'held' ||
       now.journal.kind === 'unknown'
         ? now
-        : { ...now, draft: change(now.draft) },
+        : { ...now, draft: change(formDraft(now, listed)), nameEdited: true },
     );
 
   /**
@@ -422,7 +444,7 @@ export function useLegacyTaskMigration(
         taskId: task.id,
         mode: 'start',
         handoffText: fresh.text,
-        bot: botFields(now.draft, task.id),
+        bot: botFields(formDraft(now, listed), task.id),
       };
     }
     const reply = await window.api.bots
@@ -467,11 +489,13 @@ export function useLegacyTaskMigration(
       now.journal.kind === 'none' || now.journal.kind === 'reading';
     if (editable) {
       const valid = isNewBotDraftValid(
-        validateNewBotDraft(now.draft, listed ?? []),
+        validateNewBotDraft(formDraft(now, listed), listed ?? []),
       );
       if (
         !valid ||
-        !BotRequestSchema.safeParse(botFields(now.draft, now.task.id)).success
+        !BotRequestSchema.safeParse(
+          botFields(formDraft(now, listed), now.task.id),
+        ).success
       ) {
         setState(
           onOpening(now.opening, {
@@ -490,7 +514,14 @@ export function useLegacyTaskMigration(
       onOpening(opening, {
         busy: true,
         status: RUNNING,
-        ...(editable ? { showValidation: true } : {}),
+        // The name this click sends stays shown while main makes the Bot.
+        ...(editable
+          ? {
+              showValidation: true,
+              draft: formDraft(now, listed),
+              nameEdited: true,
+            }
+          : {}),
       }),
     );
     void (async (): Promise<void> => {
@@ -530,10 +561,9 @@ export function useLegacyTaskMigration(
         ? currentMigrationBotName(journal.botName, journal.botId, listed)
         : null;
     // The locked form names the Bot as the title does.
+    const shownDraft = formDraft(state, listed);
     const draft =
-      destination === null
-        ? state.draft
-        : { ...state.draft, name: destination };
+      destination === null ? shownDraft : { ...shownDraft, name: destination };
     return {
       taskId: state.task.id,
       // A held journal's handoff names the task, whose row may be gone.
@@ -547,7 +577,7 @@ export function useLegacyTaskMigration(
       validation:
         state.busy || held
           ? { name: null, description: null, instructions: null }
-          : validateNewBotDraft(state.draft, listed ?? []),
+          : validateNewBotDraft(shownDraft, listed ?? []),
       showValidation: state.showValidation,
       status: state.status,
       locked: state.busy || held,

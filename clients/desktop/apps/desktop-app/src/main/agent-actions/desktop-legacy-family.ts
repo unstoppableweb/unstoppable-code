@@ -54,11 +54,11 @@ async function dispatchDesktopLegacyAction(
       isError: true,
     };
   }
-  // automation.run_now completes the dispatched run before it returns, so its
+  // automation.run_now reports the run to watchers before it returns, so its
   // inline watchers must be armed BEFORE the dispatch — arming afterwards
-  // would race (and lose against) the run's completion event. Watchers match
+  // would race (and lose against) the run's event. Watchers match
   // the automation's next run, not this specific run: a scheduled run
-  // completing inside the arm→dispatch window can consume the watcher first
+  // dispatched inside the arm→dispatch window can consume the watcher first
   // (see handleAutomationRunEvent — the subscriber is still woken with that
   // run's outcome and id).
   let preArmedRunNowWatchers: InlineAutomationWatcherSetup | undefined;
@@ -123,25 +123,16 @@ async function dispatchDesktopLegacyAction(
         },
       }
     : { action };
-  const baseAsk = runtime.worktreeActionRuntime.scheduleChangeAsk;
   // A Stop's abort signal reaches the action, so a long dispatch can end early.
   const actionRuntime = {
     ...runtime.worktreeActionRuntime,
+    // An agent's own change: only the follow-up below is the host's.
+    scheduleChange: undefined,
     coreWrites: worktreeChatCoreWrites({
       chatId: runtime.worktreeActionRuntime.chatId,
       ...(context?.call ? { call: context.call } : {}),
     }),
     ...(context?.signal ? { signal: context.signal } : {}),
-    // CAN-7370: a schedule change asks in this chat first. The host's card
-    // window and provider carry over; an approval never does.
-    scheduleChangeAsk: {
-      ...(baseAsk?.getWindow ? { getWindow: baseAsk.getWindow } : {}),
-      ...(baseAsk?.provider ? { provider: baseAsk.provider } : {}),
-      ...(context?.toolUseId ? { toolUseId: context.toolUseId } : {}),
-      ...(createWithInlineWatchers
-        ? { requestedEnabled: requestedCreateEnabled }
-        : {}),
-    },
   };
   let response = await dispatchWorktreeAction(dispatchInput, actionRuntime);
   if (preArmedRunNowWatchers !== undefined) {
@@ -175,7 +166,8 @@ async function dispatchDesktopLegacyAction(
           'Automation was created, but its id could not be read for inline watcher setup.',
         );
     if (automationId && watcherSetup.ok && requestedCreateEnabled) {
-      // The person allowed this create, turned on, before it was saved.
+      // The agent asked for this create turned on; it was saved off until
+      // its watchers were armed.
       const enableResponse = await dispatchWorktreeAction(
         {
           action: {
@@ -184,13 +176,7 @@ async function dispatchDesktopLegacyAction(
             patch: { enabled: true },
           },
         },
-        {
-          ...actionRuntime,
-          scheduleChangeAsk: {
-            ...actionRuntime.scheduleChangeAsk,
-            approved: true,
-          },
-        },
+        { ...actionRuntime, scheduleChange: { hostFollowUp: true } },
       );
       if (enableResponse.ok) {
         response = enableResponse;

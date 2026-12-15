@@ -1,5 +1,8 @@
 // URL normalizes IPv4 spellings and IPv6 compression before this pure policy
-// runs. Mirrors desktop/network-address without importing Node's BlockList.
+// runs. A browser-safe subset of the Node rule in
+// packages/core-runtime/src/node/non-public-address.ts, without Node's
+// BlockList; unlike it, this does not yet refuse NAT64- or 6to4-embedded
+// non-public IPv4 or documentation ranges (CAN-9911 follow-up).
 export function isIpLiteral(host: string): boolean {
   return host.includes(':') || /^\d+\.\d+\.\d+\.\d+$/.test(host);
 }

@@ -1,0 +1,717 @@
+/**
+ * CAN-9911 golden suite: core-daemon relays the organization capability
+ * setup and admin recommended-connector operations to the hosted web core
+ * with its own cloud credential. Only the launching desktop's proven peer is
+ * served; the daemon adds no authority of its own (the web core keeps every
+ * membership and admin check) and refuses before any cloud call unless its
+ * credential is the account main bound the call to.
+ *
+ * Run by apps/desktop-app/src/main/canopy-runtime/__tests__/daemon-route-telemetry.test.ts.
+ */
+import { createCanopyDispatcher } from '@canopy/core-runtime';
+import {
+  CoreRuntimeInitializeParamsSchema,
+  CoreRuntimeInitializeResultSchema,
+  type CanopyCallerDescriptor,
+} from '@canopy/protocol/canopy-core';
+import {
+  createDaemonCatalogMcpCurated,
+  DAEMON_RECOMMENDED_CONNECTORS_PEER_GRANT,
+  type DaemonCatalogCloudCredentials,
+} from '../catalog-mcp-curated';
+
+const ORG = 'org-capability-setup';
+const PROJECT = 'project-capability-setup';
+const ACCOUNT = 'account-a';
+
+const ORGANIZATION_DEFAULTS = {
+  organizationId: ORG,
+  revision: 3,
+  items: [],
+  candidates: [],
+  canEdit: true,
+};
+const PROJECT_SETUP = {
+  projectId: PROJECT,
+  organizationId: ORG,
+  revision: 5,
+  organizationDefaultsRevision: 3,
+  organizationDefaults: [],
+  added: [],
+  removed: [],
+  dismissedRecommendations: [],
+  effective: [],
+  canEdit: true,
+};
+const CANDIDATES = { items: [], nextCursor: null };
+const ORGANIZATION_RECOMMENDED = {
+  organizationId: ORG,
+  items: [],
+  nextCursor: null,
+};
+
+/** Each read, its request, the web core's answer and its codes. */
+export const CAPABILITY_SETUP_READS = [
+  {
+    method: 'core.catalog.organizationDefaults.get',
+    params: { organizationId: ORG },
+    result: ORGANIZATION_DEFAULTS,
+    codes: 'core.catalog.capabilitySetup',
+  },
+  {
+    method: 'core.catalog.projectSetup.get',
+    params: { projectId: PROJECT },
+    result: PROJECT_SETUP,
+    codes: 'core.catalog.capabilitySetup',
+  },
+  {
+    method: 'core.catalog.recommendedConnectors.candidates',
+    params: {
+      scope: { kind: 'organization', organizationId: ORG },
+      query: 'git',
+      limit: 20,
+    },
+    result: CANDIDATES,
+    codes: 'core.catalog.recommendedConnectors',
+  },
+  {
+    method: 'core.catalog.recommendedConnectors.organization.list',
+    params: { organizationId: ORG, query: 'git' },
+    result: ORGANIZATION_RECOMMENDED,
+    codes: 'core.catalog.recommendedConnectors',
+  },
+] as const;
+
+/**
+ * Each keyed write, its request without `_meta`, the web core's answer and
+ * its codes. The org-admin check stays the web core's (Ruling 18:30 Q2).
+ */
+export const CAPABILITY_SETUP_WRITES = [
+  {
+    method: 'core.catalog.organizationDefaults.update',
+    params: { organizationId: ORG, expectedRevision: 3, items: [] },
+    result: { ...ORGANIZATION_DEFAULTS, revision: 4 },
+    codes: 'core.catalog.capabilitySetup',
+  },
+  {
+    method: 'core.catalog.projectSetup.update',
+    params: {
+      projectId: PROJECT,
+      expectedRevision: 5,
+      added: [],
+      removed: [],
+      dismissedRecommendations: [],
+    },
+    result: { ...PROJECT_SETUP, revision: 6 },
+    codes: 'core.catalog.capabilitySetup',
+  },
+  {
+    method: 'core.catalog.recommendedConnectors.projects.update',
+    params: {
+      organizationId: ORG,
+      serverKey: 'github',
+      everyProject: true,
+      expectedEveryProject: false,
+      changes: [],
+    },
+    result: { item: null },
+    codes: 'core.catalog.recommendedConnectors',
+  },
+] as const;
+
+type Caller = CanopyCallerDescriptor;
+type Forwarded = { readonly method: unknown; readonly params: unknown };
+type ReplyMode =
+  | { readonly kind: 'ok' }
+  | { readonly kind: 'error'; readonly data: Record<string, unknown> }
+  | { readonly kind: 'reset' };
+
+/** The dispatcher calls the suite makes, by wire name. */
+export interface RelayDispatcher {
+  query(name: string, params: unknown, options: unknown): Promise<unknown>;
+  instruction(
+    name: string,
+    params: unknown,
+    options: unknown,
+  ): Promise<unknown>;
+}
+
+export interface CapabilitySetupHarness {
+  readonly dispatcher: RelayDispatcher;
+  readonly forwarded: Forwarded[];
+  fetches(): number;
+  setCredentials(credentials: DaemonCatalogCloudCredentials | null): void;
+  /** The operations the web core lists under capabilities.operations. */
+  setOffered(operations: readonly string[]): void;
+  setReply(mode: ReplyMode): void;
+  /** The answer the web core gives per method on `ok`. */
+  setResult(method: string, result: unknown): void;
+  /** `hang`: the connection teardown (DELETE) answers only when aborted. */
+  setTeardown(mode: 'answer' | 'hang'): void;
+  /** The signal of each teardown the harness left hanging. */
+  readonly hungTeardowns: AbortSignal[];
+}
+
+/** The JSON-RPC error code each kind travels with (protocol error envelope). */
+const JSON_RPC_CODES: Readonly<Record<string, number>> = {
+  permission_denied: -32002,
+  not_found: -32003,
+  conflict: -32005,
+};
+
+function requestUrl(input: Parameters<typeof fetch>[0]): string {
+  if (input instanceof Request) return input.url;
+  if (input instanceof URL) return input.href;
+  return input;
+}
+
+/** The daemon module over a fake hosted web core (CAN-9911 #13586 shape). */
+export function createCapabilitySetupHarness(): CapabilitySetupHarness {
+  const forwarded: Forwarded[] = [];
+  const relayed = [...CAPABILITY_SETUP_READS, ...CAPABILITY_SETUP_WRITES];
+  const results = new Map<string, unknown>(
+    relayed.map((op) => [op.method, op.result]),
+  );
+  let fetches = 0;
+  let offered: readonly string[] = relayed.map((op) => op.method);
+  let reply: ReplyMode = { kind: 'ok' };
+  let credentials: DaemonCatalogCloudCredentials | null = null;
+  let teardown: 'answer' | 'hang' = 'answer';
+  const hungTeardowns: AbortSignal[] = [];
+  const hang = (signal: AbortSignal | null | undefined): Promise<Response> => {
+    if (!signal) throw new Error('a teardown without a signal');
+    hungTeardowns.push(signal);
+    return new Promise<Response>((_resolve, reject) => {
+      signal.addEventListener(
+        'abort',
+        () => reject(new Error('teardown aborted', { cause: signal.reason })),
+        { once: true },
+      );
+    });
+  };
+
+  const answer = (
+    input: Parameters<typeof fetch>[0],
+    init: Parameters<typeof fetch>[1],
+  ): Response => {
+    fetches += 1;
+    const { pathname } = new URL(requestUrl(input));
+    if (pathname === '/api/cloud/core/connections')
+      return Response.json({
+        connectionId: 'conn-1',
+        connectionToken: 'cwc_test',
+      });
+    if (pathname.endsWith('/events'))
+      return new Response(null, { status: 404 });
+    if (init?.method === 'DELETE') return new Response(null, { status: 204 });
+    const message: unknown = JSON.parse(
+      typeof init?.body === 'string' ? init.body : 'null',
+    );
+    if (
+      typeof message !== 'object' ||
+      message === null ||
+      !('id' in message) ||
+      !('method' in message)
+    )
+      return new Response(null, { status: 202 });
+    const { id, method } = message;
+    const params = 'params' in message ? message.params : undefined;
+    if (method === 'core.runtime.initialize') {
+      expect(CoreRuntimeInitializeParamsSchema.safeParse(params).success).toBe(
+        true,
+      );
+      const result = {
+        runtime: {
+          runtimeId: 'web-core-runtime',
+          hostId: 'web-core-host',
+          authorityId: null,
+          profile: 'core',
+          daemonEpoch: 'web-core-epoch',
+          protocolVersions: [1],
+          state: 'ready',
+          buildVersion: 'web-core-test',
+        },
+        selectedProtocolVersion: 1,
+        capabilities: {
+          operations: [...offered],
+          events: [],
+          streams: [],
+          schemaRevisions: {},
+        },
+        limits: {},
+        authentication: {
+          required: true,
+          methods: [{ kind: 'desktop-key' }],
+          principal: { userId: ACCOUNT, brandId: 'canopy' },
+        },
+      };
+      expect(CoreRuntimeInitializeResultSchema.safeParse(result).success).toBe(
+        true,
+      );
+      return Response.json({ jsonrpc: '2.0', id, result });
+    }
+    forwarded.push({ method, params });
+    if (reply.kind === 'reset')
+      return new Response(
+        new ReadableStream({
+          start(controller): void {
+            controller.error(new Error('connection reset'));
+          },
+        }),
+        { status: 200 },
+      );
+    if (reply.kind === 'error')
+      return Response.json({
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: JSON_RPC_CODES[String(reply.data.kind)] ?? -32603,
+          message: 'Refused.',
+          data: reply.data,
+        },
+      });
+    return Response.json({
+      jsonrpc: '2.0',
+      id,
+      result: results.get(String(method)),
+    });
+  };
+
+  const curated = createDaemonCatalogMcpCurated({
+    dataRoot: '/data',
+    // Only removal reads use secure files; the relays never do.
+    secureFiles: {} as never,
+    cloud: {
+      baseUrl: 'https://cloud.example.test',
+      wellKnownNamespace: 'canopy',
+      apiNamespace: 'desktop-app',
+    },
+    readCloudCredentials: () => Promise.resolve(credentials),
+    fetch: (input, init) =>
+      init?.method === 'DELETE' && teardown === 'hang'
+        ? hang(init.signal)
+        : Promise.resolve(answer(input, init)),
+  });
+  const dispatcher = createCanopyDispatcher({
+    profile: 'core',
+    definitions: curated.definitions,
+    handlers: curated.handlers,
+  }) as unknown as RelayDispatcher;
+  return {
+    dispatcher,
+    forwarded,
+    fetches: () => fetches,
+    setCredentials: (next) => {
+      credentials = next;
+    },
+    setOffered: (next) => {
+      offered = next;
+    },
+    setReply: (next) => {
+      reply = next;
+    },
+    setResult: (method, result) => {
+      results.set(method, result);
+    },
+    setTeardown: (mode) => {
+      teardown = mode;
+    },
+    hungTeardowns,
+  };
+}
+
+export function callerWith(
+  grants: Caller['grants'],
+  interfaceKind: Caller['interfaceKind'] = 'desktop',
+): Caller {
+  return {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-main:catalog-mcp-curated',
+    authorityId: 'authority-1',
+    interfaceKind,
+    grants,
+  };
+}
+
+/** The launching desktop's proven peer, as the daemon grants it. */
+export const PEER = callerWith([
+  'core.catalog.read',
+  'core.catalog.write',
+  DAEMON_RECOMMENDED_CONNECTORS_PEER_GRANT,
+]);
+
+/** Callers that are not the proven peer: windows, Remote Control, the CLI. */
+export const NOT_PEER: readonly (readonly [string, Caller])[] = [
+  ['a window', callerWith(['core.catalog.read', 'core.catalog.write'])],
+  [
+    'the Remote Control bridge',
+    callerWith(['core.catalog.read', 'core.catalog.write'], 'portal'),
+  ],
+  ['the CLI', callerWith(['core.catalog.read'], 'cli')],
+];
+
+export function registerCatalogCapabilitySetupSuite(): void {
+  describe('organization capability setup relayed by core-daemon (CAN-9911)', () => {
+    let harness: CapabilitySetupHarness;
+    const query = (
+      method: string,
+      params: unknown,
+      caller: Caller = PEER,
+      expectedCloudAccountId: string | null = ACCOUNT,
+    ): Promise<unknown> =>
+      harness.dispatcher.query(method, params, {
+        caller,
+        metadata:
+          expectedCloudAccountId === null ? {} : { expectedCloudAccountId },
+      });
+
+    beforeEach(() => {
+      harness = createCapabilitySetupHarness();
+      harness.setCredentials({ apiKey: 'csk-org', accountId: ACCOUNT });
+    });
+
+    it.each(CAPABILITY_SETUP_READS)(
+      '$method: the proven peer bound to the credential account gets the web core answer, sent as main sends it',
+      async ({ method, params, result }) => {
+        await expect(query(method, params)).resolves.toEqual(result);
+        expect(harness.forwarded).toEqual([{ method, params }]);
+      },
+    );
+
+    it.each(CAPABILITY_SETUP_READS)(
+      '$method: windows, Remote Control and the CLI are refused before any cloud call',
+      async ({ method, params, codes }) => {
+        for (const [, caller] of NOT_PEER)
+          await expect(query(method, params, caller)).rejects.toMatchObject({
+            payload: {
+              kind: 'permission_denied',
+              code: `${codes}.hostUnattached`,
+            },
+          });
+        expect(harness.fetches()).toBe(0);
+      },
+    );
+
+    it.each(CAPABILITY_SETUP_READS)(
+      '$method: without a provisioned credential the daemon declines with hostUnattached, sending nothing',
+      async ({ method, params, codes }) => {
+        harness.setCredentials(null);
+        await expect(query(method, params)).rejects.toMatchObject({
+          payload: {
+            kind: 'capability_unavailable',
+            code: `${codes}.hostUnattached`,
+            retry: { kind: 'never' },
+          },
+        });
+        expect(harness.fetches()).toBe(0);
+      },
+    );
+
+    it.each(CAPABILITY_SETUP_READS)(
+      '$method: another account, or no bound account, is an accountMismatch before any cloud call',
+      async ({ method, params, codes }) => {
+        for (const bound of ['account-b', null])
+          await expect(
+            query(method, params, PEER, bound),
+          ).rejects.toMatchObject({
+            payload: {
+              kind: 'failed_precondition',
+              code: `${codes}.accountMismatch`,
+              retry: { kind: 'never' },
+            },
+          });
+        expect(harness.fetches()).toBe(0);
+      },
+    );
+
+    it.each(CAPABILITY_SETUP_READS)(
+      '$method: a web core that does not serve it is a pre-effect hostUnattached',
+      async ({ method, params, codes }) => {
+        harness.setOffered([]);
+        await expect(query(method, params)).rejects.toMatchObject({
+          payload: {
+            kind: 'capability_unavailable',
+            code: `${codes}.hostUnattached`,
+          },
+        });
+        expect(harness.forwarded).toEqual([]);
+      },
+    );
+
+    it.each(CAPABILITY_SETUP_READS)(
+      "$method: the web core's own refusal passes through with no pre-effect code",
+      async ({ method, params }) => {
+        for (const kind of ['not_found', 'permission_denied'] as const) {
+          harness.setReply({
+            kind: 'error',
+            data: { kind, message: 'Refused.', retry: { kind: 'never' } },
+          });
+          const error: unknown = await query(method, params).catch(
+            (caught: unknown) => caught,
+          );
+          expect(error).toMatchObject({ payload: { kind } });
+          expect(
+            (error as { payload: { code?: string } }).payload.code,
+          ).toBeUndefined();
+        }
+      },
+    );
+  });
+
+  describe('organization capability setup writes relayed by core-daemon (CAN-9911)', () => {
+    let harness: CapabilitySetupHarness;
+    const write = (
+      method: string,
+      params: Record<string, unknown>,
+      idempotencyKey: string,
+      caller: Caller = PEER,
+      expectedCloudAccountId: string | null = ACCOUNT,
+    ): Promise<unknown> => {
+      const _meta = {
+        idempotencyKey,
+        ...(expectedCloudAccountId !== null && { expectedCloudAccountId }),
+      };
+      return harness.dispatcher.instruction(
+        method,
+        { ...params, _meta },
+        { caller, metadata: _meta },
+      );
+    };
+
+    beforeEach(() => {
+      harness = createCapabilitySetupHarness();
+      harness.setCredentials({ apiKey: 'csk-org', accountId: ACCOUNT });
+    });
+
+    it.each(CAPABILITY_SETUP_WRITES)(
+      '$method: the proven peer gets the web core answer; only the request idempotency key is forwarded',
+      async ({ method, params, result }) => {
+        await expect(write(method, params, 'key-1')).resolves.toEqual(result);
+        expect(harness.forwarded).toEqual([
+          { method, params: { ...params, _meta: { idempotencyKey: 'key-1' } } },
+        ]);
+      },
+    );
+
+    it.each(CAPABILITY_SETUP_WRITES)(
+      '$method: windows, Remote Control and the CLI are refused before any cloud call; the daemon adds no authority',
+      async ({ method, params, codes }) => {
+        for (const [, caller] of NOT_PEER)
+          await expect(
+            write(method, params, 'key-1', caller),
+          ).rejects.toMatchObject({
+            payload: {
+              kind: 'permission_denied',
+              // The CLI lacks core.catalog.write: the dispatcher refuses it
+              // before the relay, without an operation code.
+              ...(caller.grants.includes('core.catalog.write') && {
+                code: `${codes}.hostUnattached`,
+              }),
+            },
+          });
+        expect(harness.fetches()).toBe(0);
+      },
+    );
+
+    it.each(CAPABILITY_SETUP_WRITES)(
+      '$method: no credential, another account or no bound account declines before any cloud call',
+      async ({ method, params, codes }) => {
+        for (const bound of ['account-b', null])
+          await expect(
+            write(method, params, 'key-1', PEER, bound),
+          ).rejects.toMatchObject({
+            payload: {
+              kind: 'failed_precondition',
+              code: `${codes}.accountMismatch`,
+            },
+          });
+        harness.setCredentials(null);
+        await expect(write(method, params, 'key-1')).rejects.toMatchObject({
+          payload: {
+            kind: 'capability_unavailable',
+            code: `${codes}.hostUnattached` as const,
+          },
+        });
+        expect(harness.fetches()).toBe(0);
+      },
+    );
+
+    it.each(CAPABILITY_SETUP_WRITES)(
+      "$method: the web core's revision and editor refusals pass through unchanged",
+      async ({ method, params, codes }) => {
+        const refusals =
+          codes === 'core.catalog.capabilitySetup'
+            ? [
+                {
+                  kind: 'conflict',
+                  code: 'core.catalog.capabilitySetup.revisionConflict',
+                },
+                {
+                  kind: 'not_found',
+                  code: 'core.catalog.capabilitySetup.notFound',
+                },
+              ]
+            : [
+                {
+                  kind: 'permission_denied',
+                  code: 'core.catalog.recommendedConnectors.notEditor',
+                },
+                {
+                  kind: 'conflict',
+                  code: 'core.catalog.recommendedConnectors.changed',
+                },
+              ];
+        for (const refusal of refusals) {
+          harness.setReply({
+            kind: 'error',
+            data: { ...refusal, message: 'Refused.', retry: { kind: 'never' } },
+          });
+          await expect(write(method, params, 'key-1')).rejects.toMatchObject({
+            payload: refusal,
+          });
+        }
+      },
+    );
+
+    it.each(CAPABILITY_SETUP_WRITES)(
+      '$method: a reply lost after dispatch is an unknown outcome retried with the same key, never a pre-effect decline',
+      async ({ method, params, result }) => {
+        harness.setReply({ kind: 'reset' });
+        const lost: unknown = await write(method, params, 'key-lost').catch(
+          (error: unknown) => error,
+        );
+        expect(lost).toMatchObject({
+          payload: {
+            kind: 'unavailable',
+            details: { outcome: 'unknown' },
+            retry: { kind: 'same_idempotency_key' },
+          },
+        });
+        expect(
+          (lost as { payload: { code?: string } }).payload.code,
+        ).toBeUndefined();
+        harness.setReply({ kind: 'ok' });
+        await expect(write(method, params, 'key-lost')).resolves.toEqual(
+          result,
+        );
+        expect(harness.forwarded).toEqual([
+          {
+            method,
+            params: { ...params, _meta: { idempotencyKey: 'key-lost' } },
+          },
+          {
+            method,
+            params: { ...params, _meta: { idempotencyKey: 'key-lost' } },
+          },
+        ]);
+      },
+    );
+
+    it('a cloud account switch while a write is in flight answers unknown, not refused', async () => {
+      const release = jest.fn();
+      const revalidate = jest
+        .fn<Promise<boolean>, []>()
+        .mockResolvedValueOnce(true)
+        .mockResolvedValueOnce(false);
+      harness.setCredentials({
+        apiKey: 'csk-org',
+        accountId: ACCOUNT,
+        fence: {
+          credentialGeneration: 1,
+          signal: new AbortController().signal,
+          revalidate,
+          release,
+        },
+      });
+      const [{ method, params }] = CAPABILITY_SETUP_WRITES;
+      await expect(write(method, params, 'key-switch')).rejects.toMatchObject({
+        payload: {
+          kind: 'unauthenticated',
+          details: { outcome: 'unknown' },
+          retry: { kind: 'never' },
+        },
+      });
+      expect(harness.forwarded).toHaveLength(1);
+      expect(release).toHaveBeenCalled();
+    });
+  });
+
+  describe('organization capability setup custody fence through the connection teardown (CAN-9911 Run 6)', () => {
+    const settle = async (release: jest.Mock): Promise<void> => {
+      for (let i = 0; i < 20 && release.mock.calls.length === 0; i++)
+        await new Promise<void>((resolve) => setImmediate(resolve));
+    };
+
+    it.each([...CAPABILITY_SETUP_READS, ...CAPABILITY_SETUP_WRITES])(
+      '$method: answered, refused or not offered, the fence is held until the teardown settles, so a custody change still stops it',
+      async ({ method, params }) => {
+        const isWrite = CAPABILITY_SETUP_WRITES.some(
+          (op) => op.method === method,
+        );
+        for (const outcome of ['answered', 'refused', 'not offered']) {
+          const harness = createCapabilitySetupHarness();
+          const custody = new AbortController();
+          const release = jest.fn();
+          harness.setCredentials({
+            apiKey: 'csk-org',
+            accountId: ACCOUNT,
+            fence: {
+              credentialGeneration: 1,
+              signal: custody.signal,
+              revalidate: () => Promise.resolve(true),
+              release,
+            },
+          });
+          harness.setTeardown('hang');
+          if (outcome === 'refused')
+            harness.setReply({
+              kind: 'error',
+              data: {
+                kind: 'permission_denied',
+                message: 'Refused.',
+                retry: { kind: 'never' },
+              },
+            });
+          if (outcome === 'not offered') harness.setOffered([]);
+          const _meta = {
+            ...(isWrite && { idempotencyKey: `key-${outcome}` }),
+            expectedCloudAccountId: ACCOUNT,
+          };
+          const call = isWrite
+            ? harness.dispatcher.instruction(
+                method,
+                { ...params, _meta },
+                { caller: PEER, metadata: _meta },
+              )
+            : harness.dispatcher.query(method, params, {
+                caller: PEER,
+                metadata: _meta,
+              });
+          const settled = await call.then(
+            () => 'answered',
+            () => 'failed',
+          );
+          expect([outcome, settled]).toEqual([
+            outcome,
+            outcome === 'answered' ? 'answered' : 'failed',
+          ]);
+          expect(harness.hungTeardowns).toHaveLength(1);
+          const [signal] = harness.hungTeardowns;
+          // The call is over but its teardown is not: the fence stays
+          // subscribed to custody changes until the teardown settles.
+          await settle(release);
+          expect([outcome, signal?.aborted, release.mock.calls.length]).toEqual(
+            [outcome, false, 0],
+          );
+          custody.abort();
+          expect(signal?.aborted).toBe(true);
+          expect((signal?.reason as Error | undefined)?.name).not.toBe(
+            'TimeoutError',
+          );
+          await settle(release);
+          expect([outcome, release.mock.calls.length]).toEqual([outcome, 1]);
+        }
+      },
+    );
+  });
+}

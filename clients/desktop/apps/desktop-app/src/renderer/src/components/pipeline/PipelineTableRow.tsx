@@ -48,7 +48,8 @@ function ExecutionScopeDetails({
   const meta = PIPELINE_EXECUTION_SCOPE_META[scope];
 
   return (
-    <Tooltip label={meta.label} description={meta.description}>
+    // The badge already reads the scope; the tip says only what it means.
+    <Tooltip label={meta.description}>
       <ControlButton
         type="button"
         aria-label={`${meta.label}: ${meta.description}`}

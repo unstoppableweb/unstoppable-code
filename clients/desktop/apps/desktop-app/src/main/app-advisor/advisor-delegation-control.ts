@@ -11,7 +11,7 @@ import type { ManagedDelegationChatTarget } from '../agents/delegation/service';
 import type {
   StopAllOutcome,
   StopAllRootStop,
-} from '../agents/delegation/user-stop-all';
+} from '@canopy/desktop-shared/node/agent/delegation/user-stop-all';
 
 export const ADVISOR_DELEGATION_CONTROL_ACTION_TYPES = [
   'delegation.stop',

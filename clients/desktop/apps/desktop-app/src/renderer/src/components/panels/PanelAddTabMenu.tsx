@@ -66,8 +66,6 @@ import {
   listAddablePanels,
   type AddablePanelEntry,
 } from '@/lib/panels/registry';
-import { useWorkspaceAccess } from '@/lib/workspace-access';
-import { isActivitySectionAllowedForAccess } from '@/lib/shared-containers/panel-allowlist';
 import { LoadingSpinner } from '@/components/shared/loading';
 import {
   createBrowserPanel,
@@ -332,22 +330,13 @@ export function PanelAddTabMenu({
   const ledgerEnabled = useFeatureFlagsStore((state) =>
     state.isEnabled(CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key),
   );
-  const access = useWorkspaceAccess();
 
   // Snapshot the addable catalog when the menu opens (it derives from live
   // chat + layout store state; the menu is ephemeral, so open-time is enough).
   const entries = useMemo(() => {
     const catalog = listAddablePanels(worktreeKey, ledgerEnabled);
-    return catalog.filter(
-      (entry) =>
-        !excludeKinds?.includes(entry.kind) &&
-        (entry.kind !== 'activity-card' ||
-          isActivitySectionAllowedForAccess(
-            entry.instance?.sectionId ?? '',
-            access,
-          )),
-    );
-  }, [worktreeKey, excludeKinds, ledgerEnabled, access]);
+    return catalog.filter((entry) => !excludeKinds?.includes(entry.kind));
+  }, [worktreeKey, excludeKinds, ledgerEnabled]);
   // Primary (singletons + chat/file) lead; the labeled "Usage",
   // "Workflows", and "Activity" groups each follow their own divider.
   const primaryEntries = entries.filter(

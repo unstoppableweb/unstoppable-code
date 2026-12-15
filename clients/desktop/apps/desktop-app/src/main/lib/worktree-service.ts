@@ -1,3 +1,4 @@
+import type { getAppAdvisorWatcherService } from '../app-advisor/watchers';
 import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { archivedContainerIdOfWorktree } from './archived-container-of-worktree';
 import {
@@ -16,6 +17,7 @@ import {
   isWorktreeObservationTarget,
   withWorktreeGitRead,
 } from './worktree-read-availability';
+import { rethrowGitReadOutage } from './git-error-classification';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { matchesRecordedDirectoryIdentity } from '@canopy/core-runtime/node/w5/recorded-directory-identity';
 import { worktreeSourceFailure } from '@canopy/core-runtime/node/git';
@@ -52,7 +54,6 @@ import {
   refuseInterruptedArchiveJournal,
   destructiveStep,
   destructiveCall,
-  destructiveCleanup,
   assertNoDestructiveRecovery,
   assertNoLegacyArchiveRecovery,
   hasDestructiveLifecycle,
@@ -91,7 +92,10 @@ import {
 import { isFilesOnlyRestoreGitless } from './files-only-restore-git';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { listUnmanagedWorktreeRepositories } from './unmanaged-worktree-repository';
+import {
+  listUnmanagedWorktreeRepositories,
+  type UnmanagedWorktreeRepositoryEntry,
+} from './unmanaged-worktree-repository';
 import { lstat, rm } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -228,6 +232,22 @@ import {
 import { WORKTREE_LIST_STORAGE, withStorageAdmission } from './w5-storage';
 import { electronLiveResourcePort } from './worktree-live-cleanup';
 import {
+  archiveMultiRepoWorktreeInCore,
+  archiveSingleRepoWorktreeInCore,
+} from '@canopy/core-runtime/node/w5/worktree-archive';
+import type {
+  W5ArchiveContainerView,
+  W5ArchiveSharedHostPort,
+  W5ArchiveTeardownRemovals,
+  W5MultiRepoArchiveHostPort,
+  W5PendingDeletionView,
+  W5WorktreeArchiveHostPort,
+} from '@canopy/core-runtime/node/w5/worktree-archive-host-port';
+import type {
+  W5ArchiveCapturePort,
+  W5ArchiveCaptureTypes,
+} from '@canopy/core-runtime/node/w5/lifecycle-effect-ports';
+import {
   finalizeWorktreeRemoval,
   withRemovalEnvelope,
   type W5FinalizeHost,
@@ -342,6 +362,7 @@ import {
   countArchivedContainerExecutions,
   readArchivedContainerManifestIncludingExpired,
   withArchivedWorkspaceOperationLock,
+  type ArchivedContainerCaptureBase,
 } from './archived-containers';
 import {
   createArchivedContainerTiming,
@@ -349,7 +370,7 @@ import {
 } from './archived-container-retention';
 import { scheduleArchivedContainerDiskUsage } from './archived-container-disk-usage';
 import { captureArchivedContainerProviderState } from './archived-container-provider-state';
-import { countCapturedChats } from './archived-container-capture';
+import { capturedChatsManifestFields } from './archived-container-capture';
 import { runArchiveIoRequest } from '../archive/archive-io-runner';
 import type { ArchiveIoOperationRequest } from '../archive/archive-io-protocol';
 import { getResolvedGitExecutableForSpawn } from './git-executable';
@@ -370,6 +391,7 @@ import {
   prepareArchivedContainerTeardown,
   readArchivedGitStagedDescriptor,
   type ArchivedContainerBranchDeletionMode,
+  type ArchivedContainerTeardownPlan,
 } from './archived-container-git';
 import {
   detachedWorkCallback,
@@ -836,8 +858,8 @@ interface WorktreeStatsOptions {
   source?: WorktreeStatsRequestSource;
   requestId?: string;
   /**
-   * Reads the diff stats of a computation this call starts. A computation
-   * already in flight or cached serves the call with the stats it read.
+   * Pending computations share only this reader's route and caller lifetime.
+   * Completed samples are reusable by all readers.
    */
   readDiffStats?: WorktreeRepoDiffStatsReader;
 }
@@ -880,13 +902,28 @@ function getWorktreeStatsGeneration(identityKey: string): number {
   return worktreeStatsGenerations.get(identityKey) ?? 0;
 }
 
+// A window reader closes over the caller and its route. Only successful
+// samples can cross that boundary. Direct readers share the default key.
+const readerIds = new WeakMap<WorktreeRepoDiffStatsReader, number>();
+let nextReaderId = 0;
+export function statsReaderId(reader?: WorktreeRepoDiffStatsReader): number {
+  if (!reader) return 0;
+  let id = readerIds.get(reader);
+  if (id === undefined) {
+    id = ++nextReaderId;
+    readerIds.set(reader, id);
+  }
+  return id;
+}
+
 function worktreeStatsInFlightKey(
   identityKey: string,
   generation: number,
   mode: 'fresh-local' | 'fresh-remote',
   inputIdentity: string,
+  reader?: WorktreeRepoDiffStatsReader,
 ): string {
-  return `${identityKey}\0${generation}\0${mode}\0${inputIdentity}`;
+  return `${identityKey}\0${generation}\0${mode}\0${statsReaderId(reader)}\0${inputIdentity}`;
 }
 
 function sortedBranchEntries(
@@ -2097,17 +2134,6 @@ function resolveArchiveBranchDeleter(
   return deleteBranch;
 }
 
-function resolveArchiveBranchDeletionMode(
-  deleteBranchChoice: boolean | undefined,
-  deleteFullyMergedByDefault: boolean,
-): ArchivedContainerBranchDeletionMode | undefined {
-  if (deleteBranchChoice === true) return 'force';
-  if (deleteBranchChoice === false || !deleteFullyMergedByDefault) {
-    return undefined;
-  }
-  return 'merged-only';
-}
-
 // Only warnings that identify unfinished destructive work keep a completed
 // archive in cleanup-required state. Branch preservation, tolerated residue,
 // archive indexing and other informational diagnostics are retry-safe.
@@ -2147,26 +2173,6 @@ export function warningRequiresDestructiveCleanup(warning: string): boolean {
     warning ===
     'Failed to remove persisted turn diff tree refs for this worktree.'
   );
-}
-
-async function deleteArchivedBranch(
-  branchDeleter: typeof deleteBranch,
-  repoPath: string,
-  branchName: string,
-  propagateFailure: boolean,
-): Promise<void> {
-  if (!(await doesLocalBranchExist(repoPath, branchName))) {
-    return;
-  }
-  try {
-    await destructiveStep(
-      'branch-delete-ref',
-      () => branchDeleter(repoPath, branchName),
-      { bestEffort: !propagateFailure },
-    );
-  } catch (error) {
-    if (propagateFailure) throw error;
-  }
 }
 
 async function deletePendingArchivedBranches(
@@ -4763,7 +4769,7 @@ async function prepareWorktreeArchiveContainer(options: {
         ? { lockedAt: timing.archivedAt }
         : {}),
       retentionDays,
-      ...countCapturedChats(capture),
+      ...capturedChatsManifestFields(capture),
       executionCount: 0,
       ...(branchName ? { branchName } : {}),
       workspaceType: options.workspaceType,
@@ -4837,54 +4843,6 @@ async function resolveArchiveRetentionDecision(options: {
   }
 }
 
-function createSetupCancellationRef(
-  workspaceId: string,
-  worktreeId: string,
-  persistedWorktree: WorktreeData | null,
-  expectedCreatedAt?: string,
-): WorktreeSetupCancellationRef | null {
-  if (
-    expectedCreatedAt &&
-    persistedWorktree &&
-    persistedWorktree.createdAt !== expectedCreatedAt
-  ) {
-    const worktreeName = worktreeNameOf(persistedWorktree);
-    throw new Error(
-      `Worktree ${worktreeName} changed after archive was requested`,
-    );
-  }
-
-  const createdAt = persistedWorktree?.createdAt ?? expectedCreatedAt;
-  if (!createdAt) {
-    return null;
-  }
-
-  return {
-    workspaceId,
-    worktreeId,
-    createdAt,
-  };
-}
-
-function assertAutoArchiveEligibilityUnchanged(
-  persistedWorktree: WorktreeData | null,
-  options: {
-    expectedLastTouchedAt?: string;
-    revalidateAutoArchivePolicy?: () => Promise<{ deleteBranch?: boolean }>;
-  },
-): void {
-  if (
-    options.expectedLastTouchedAt === undefined &&
-    !options.revalidateAutoArchivePolicy
-  )
-    return;
-  if (persistedWorktree?.lastTouchedAt !== options.expectedLastTouchedAt) {
-    throw new WorkspaceTargetAutoArchiveExcludedError(
-      'Auto Delete eligibility changed before deletion',
-    );
-  }
-}
-
 function consumeSetupCancellationOnError(
   setupRef: WorktreeSetupCancellationRef | null,
   error: unknown,
@@ -4893,22 +4851,6 @@ function consumeSetupCancellationOnError(
     abandonWorktreeSetupCancellation(setupRef);
   }
   throw normalizeError(error);
-}
-
-function throwRejectedTeardown(
-  setupRef: WorktreeSetupCancellationRef | null,
-  teardownResult: PromiseSettledResult<unknown>,
-): void {
-  if (teardownResult.status !== 'rejected') {
-    return;
-  }
-
-  if (setupRef) {
-    abandonWorktreeSetupCancellation(setupRef);
-  }
-  throw teardownResult.reason instanceof Error
-    ? teardownResult.reason
-    : new Error(String(teardownResult.reason));
 }
 
 /**
@@ -5276,7 +5218,7 @@ export async function retryDeferredTemporaryWorkspaceDeletion(
   };
 }
 
-async function archiveSingleRepoWorktreeWithoutOperationLock(options: {
+interface SingleRepoArchiveOptions {
   /** Canonical row-removal decision only; never holds locks across teardown. */
   w5Commit?: W5CommitOptions;
   persistedWorktree?: WorktreeData | null;
@@ -5288,7 +5230,7 @@ async function archiveSingleRepoWorktreeWithoutOperationLock(options: {
   expectedCreatedAt?: string;
   allowMissingRow?: boolean;
   expectedLastTouchedAt?: string;
-  runAutoArchiveTeardown?: () => Promise<void>;
+  runAutoArchiveTeardown?: (executionId: string) => Promise<void>;
   revalidateAutoArchivePolicy?: () => Promise<{
     deleteBranch?: boolean;
   }>;
@@ -5309,554 +5251,833 @@ async function archiveSingleRepoWorktreeWithoutOperationLock(options: {
   lockAfterArchive?: boolean;
   onLiveSessionsDestroyed?: () => void;
   onArchiveDeletionCommitted?: () => void;
-}): Promise<ArchiveWorktreeResponse> {
+}
+
+interface MultiRepoArchiveOptions extends Omit<
+  SingleRepoArchiveOptions,
+  'repoPath'
+> {
+  /** Preserve physical root files outside the managed child checkouts. */
+  captureWorkspaceRootFiles?: boolean;
+  /** Limit a retained container to restoring the workspace root only. */
+  restoreScope?: 'workspace-root-only';
+}
+
+// ---------------------------------------------------------------------------
+// CAN-4098 L6a: core-runtime's archive capture port over today's archive
+// functions, unchanged. The single-repo archive's teardown runs through it in
+// core (CAN-4737 D1a); its capture members wait for the capture's own move.
+// ---------------------------------------------------------------------------
+
+/** Everything a member's host function takes beyond the container target. */
+type BeyondTarget<Args> = Omit<
+  Args,
+  'workspaceId' | 'projectId' | 'containerId' | 'expectedCreatedAt'
+>;
+
+interface ElectronArchiveCaptureTypes extends W5ArchiveCaptureTypes {
+  readonly beginOptions: Omit<
+    BeyondTarget<
+      NonNullable<Parameters<typeof beginArchivedContainerCapture>[2]>
+    >,
+    'sourceWorktreeId'
+  >;
+  readonly capture: ArchivedContainerCaptureBase;
+  readonly gitCaptureInput: BeyondTarget<
+    Parameters<typeof captureArchivedContainerGitState>[0]
+  >;
+  readonly gitCapture: Awaited<
+    ReturnType<typeof captureArchivedContainerGitState>
+  >;
+  readonly manifest: ArchivedContainerManifest;
+  readonly teardownInput: BeyondTarget<
+    Parameters<typeof prepareArchivedContainerTeardown>[0]
+  >;
+  readonly teardownPlan: ArchivedContainerTeardownPlan;
+  readonly checkoutRemoval: BeyondTarget<
+    Parameters<typeof removeArchivedWorktreeWithWorker>[0]
+  >;
+  readonly quarantineRemoval: BeyondTarget<
+    Parameters<typeof removeArchivedDirectoryWithWorker>[0]
+  >;
+  readonly branchDeletion: BeyondTarget<
+    Parameters<typeof deleteArchivedBranchesWithWorker>[0]
+  >;
+  readonly payloadCopy: BeyondTarget<
+    Parameters<typeof copyArchivedPipelinePayloadWithWorker>[0]
+  >;
+}
+
+/**
+ * The capture port. `begin` fences the worktree scope as a joiner of the
+ * caller's fence holder, and the Git members read the running destructive
+ * lifecycle, so they stay in this process with the step runner.
+ */
+export const electronArchiveCapturePort: W5ArchiveCapturePort<ElectronArchiveCaptureTypes> =
+  {
+    begin: (target, options) =>
+      beginArchivedContainerCapture(target.workspaceId, target.containerId, {
+        ...options,
+        expectedCreatedAt: target.expectedCreatedAt,
+        sourceWorktreeId: target.worktreeId,
+      }),
+    captureGit: (target, input) =>
+      captureArchivedContainerGitState({
+        ...input,
+        workspaceId: target.workspaceId,
+        containerId: target.containerId,
+      }),
+    discardIncompleteCapture: (target, options) =>
+      discardIncompleteArchivedGitCapture(
+        target.workspaceId,
+        target.containerId,
+        options,
+      ),
+    commit: commitArchivedContainer,
+    completeGitCapture: (target) =>
+      completeArchivedContainerGitCapture(
+        target.workspaceId,
+        target.containerId,
+      ),
+    prepareTeardown: (target, input) =>
+      prepareArchivedContainerTeardown({
+        ...input,
+        workspaceId: target.workspaceId,
+        containerId: target.containerId,
+        expectedCreatedAt: target.expectedCreatedAt,
+      }),
+    removeCheckout: (target, removal) =>
+      removeArchivedWorktreeWithWorker({
+        ...removal,
+        ...archiveIoTarget(target),
+      }),
+    removeQuarantine: (target, removal) =>
+      removeArchivedDirectoryWithWorker({
+        ...removal,
+        ...archiveIoTarget(target),
+      }),
+    deleteBranches: (target, deletion) =>
+      deleteArchivedBranchesWithWorker({
+        ...deletion,
+        ...archiveIoTarget(target),
+      }),
+    copyPipelinePayload: (target, copy) =>
+      copyArchivedPipelinePayloadWithWorker({
+        ...copy,
+        ...archiveIoTarget(target),
+      }),
+  };
+
+function archiveIoTarget(target: {
+  workspaceId: string;
+  containerId: string;
+  expectedCreatedAt: string;
+}): { projectId: string; containerId: string; expectedCreatedAt: string } {
+  return {
+    projectId: target.workspaceId,
+    containerId: target.containerId,
+    expectedCreatedAt: target.expectedCreatedAt,
+  };
+}
+
+/** The project's repository, the worktree's checkout and its runtime. */
+interface ElectronArchiveContext {
+  config: WorkspaceConfigFile;
+  repoPath: string;
+  runtime: ExecutionRuntime;
+  worktreePath: string;
+}
+
+type ElectronPendingBranchDeletion = NonNullable<
+  WorktreeData['pendingArchiveBranchDeletion']
+>;
+
+interface ElectronWorktreeArchiveHostTypes extends ElectronArchiveCaptureTypes {
+  readonly request: SingleRepoArchiveOptions;
+  readonly row: WorktreeData;
+  readonly context: ElectronArchiveContext;
+  readonly container: PreparedWorktreeArchiveContainer;
+  readonly usage: WorktreeDeletedUsageEvent['repos'];
+  readonly pendingDeletion: ElectronPendingBranchDeletion;
+  readonly branchRef: { repoPath: string; branchName: string };
+  readonly pipelineCleanup: Awaited<
+    ReturnType<typeof cleanupWorktreePipelines>
+  >;
+}
+
+/** The request and context the members both archive layouts share read. */
+interface ElectronSharedArchiveHostTypes extends Omit<
+  ElectronWorktreeArchiveHostTypes,
+  'request' | 'context'
+> {
+  readonly request: Omit<SingleRepoArchiveOptions, 'repoPath'>;
+  readonly context: Omit<ElectronArchiveContext, 'repoPath'>;
+}
+
+/** A member's checkout, or the workspace root's, in a multi-repo worktree. */
+interface ElectronMemberCheckout {
+  repoId: string;
+  /** The repository the checkout belongs to. */
+  repoPath: string;
+  worktreePath: string;
+  recoveryTarget: { workspaceId: string; worktreeId: string; repoId?: string };
+}
+
+interface ElectronMultiRepoArchiveHostTypes extends Omit<
+  ElectronWorktreeArchiveHostTypes,
+  'request' | 'context' | 'pendingDeletion'
+> {
+  readonly request: MultiRepoArchiveOptions;
+  readonly context: Omit<ElectronArchiveContext, 'repoPath'> & {
+    /** The workspace root's repository, for a project with a source. */
+    referenceRepoPath: string | undefined;
+  };
+  readonly pendingDeletion: NonNullable<
+    WorktreeData['pendingArchiveBranchDeletions']
+  >[number];
+  readonly checkout: ElectronMemberCheckout;
+  readonly staleTarget: UnmanagedWorktreeRepositoryEntry;
+  readonly turnDiffRepo: string;
+}
+
+function archiveContainerView(
+  container: PreparedWorktreeArchiveContainer,
+): W5ArchiveContainerView {
+  const repositories =
+    container.manifest.version === 2
+      ? container.manifest.gitState.repositories
+      : [];
+  return {
+    manifestVersion: container.manifest.version,
+    createdAt: container.manifest.createdAt,
+    teardownCompleted: container.teardownCompleted === true,
+    capturedBranchNames: repositories.map(({ branchName }) => branchName),
+    capturedRepositories: repositories.map(({ repoId, branchName }) => ({
+      repoId,
+      branchName,
+    })),
+  };
+}
+
+/** A version 2 teardown plan's removals, less its checkouts. */
+function teardownPlanRemovals(
+  plan: ArchivedContainerTeardownPlan,
+): Omit<
+  W5ArchiveTeardownRemovals<ElectronWorktreeArchiveHostTypes>,
+  'checkout'
+> {
+  const pending = plan.pendingBranchDeletions ?? [];
+  return {
+    alreadyRemoved: plan.alreadyRemoved,
+    quarantine: { path: plan.quarantinePath },
+    pendingBranches: {
+      branches: pending,
+      mode: plan.branchDeletionMode ?? 'force',
+    },
+    hasPendingBranches: pending.length > 0,
+  };
+}
+
+/** A plan target's checkout removal, with its branch when it has one. */
+function teardownCheckout(
+  target: ArchivedContainerTeardownPlan['targets'][number],
+): NonNullable<
+  W5ArchiveTeardownRemovals<ElectronWorktreeArchiveHostTypes>['checkout']
+> {
+  return {
+    removal: {
+      repoId: target.repoId,
+      referenceRepoPath: target.referenceRepoPath,
+      worktreePath: target.quarantineRepoPath,
+      preMoveWorktreePath: target.preMoveRepoPath,
+    },
+    ...(target.branchName
+      ? {
+          branch: {
+            repoPath: target.referenceRepoPath,
+            branchName: target.branchName,
+          },
+        }
+      : {}),
+  };
+}
+
+/** `HEAD` when detached; null when the checkout is gone or unreadable. */
+async function currentBranchOrNull(
+  checkoutPath: string,
+): Promise<string | null> {
+  try {
+    return (await getCurrentBranch(checkoutPath)) || null;
+  } catch {
+    // Worktree may already be gone.
+    return null;
+  }
+}
+
+function pendingDeletionView(
+  pending: ElectronPendingBranchDeletion,
+  context: ElectronArchiveContext,
+): { handle: ElectronPendingBranchDeletion; view: W5PendingDeletionView } {
+  return {
+    handle: pending,
+    view: {
+      branchName: pending.branchName,
+      expectedTip: pending.expectedTip,
+      inProjectRepository: pending.referenceRepoPath === context.repoPath,
+    },
+  };
+}
+
+/**
+ * Core-runtime's archive hosts (CAN-4737 D1a, D1b) over the helpers the
+ * single-repo and multi-repo archive bodies called before their orchestration
+ * moved into core.
+ */
+/** The members that fence the worktree scope sit in the archive bodies below. */
+type FencedArchiveHostMembers =
+  | 'prepare'
+  | 'cancelWatcherScope'
+  | 'releaseWatcherFence';
+
+const electronSharedArchiveHost: Omit<
+  W5ArchiveSharedHostPort<ElectronSharedArchiveHostTypes>,
+  FencedArchiveHostMembers
+> = {
+  viewRow: (row) => ({
+    name: worktreeNameOf(row),
+    createdAt: row.createdAt,
+    ...(row.lastTouchedAt !== undefined
+      ? { lastTouchedAt: row.lastTouchedAt }
+      : {}),
+    ...(row.setupPhase !== undefined ? { setupPhase: row.setupPhase } : {}),
+    ...(row.branchName ? { branchName: row.branchName } : {}),
+    hasPendingBranchDeletion: row.pendingArchiveBranchDeletion !== undefined,
+  }),
+  eligibilityChanged: () =>
+    new WorkspaceTargetAutoArchiveExcludedError(
+      'Auto Delete eligibility changed before deletion',
+    ),
+  branchChanged: (expected, actual, repoId) =>
+    new WorktreeBranchChangedError(expected, actual, repoId),
+  normalizeError,
+  markSetupCancellation: (ref, keepBranch) =>
+    markWorktreeSetupCancellation(
+      ref,
+      keepBranch ? { deleteBranch: false } : undefined,
+    ),
+  abandonSetupCancellation: abandonWorktreeSetupCancellation,
+  setPhase: setArchivePhase,
+  drainLiveState: (options) =>
+    cleanupLiveStateIfNeeded(
+      options.workspaceId,
+      options.worktreeId,
+      options.observabilityMode ?? 'persisted-only',
+      options.liveServices,
+      options.onLiveSessionsDestroyed,
+    ),
+  captureDeletionUsage: ({ workspaceId, worktreeId }, context) =>
+    captureWorktreeDeletionUsageSnapshot(
+      workspaceId,
+      worktreeId,
+      context.config,
+    ).catch((error: unknown) => {
+      // eslint-disable-next-line no-console
+      console.warn('Failed to capture worktree deletion usage snapshot.', {
+        workspaceId,
+        worktreeId,
+        error: getErrorLogDetails(error),
+      });
+      return null;
+    }),
+  recordDeletionUsage: ({ workspaceId, worktreeId }, repos, createdAt) =>
+    recordCompletedWorktreeDeletionUsage({
+      workspaceId,
+      worktreeId,
+      createdAt,
+      repos,
+    }),
+  verifyWriters: (context, container, work) =>
+    retainedArchiveWriterVerification(context.worktreePath, container)(work),
+  deleteBranchOnArchive: async () =>
+    (await readArchivePreferences()).deleteBranchOnArchive,
+  finishRetainedRecovery(container) {
+    if (container.manifest.version !== 3)
+      throw new Error('Only a version 3 archive has a retained recovery.');
+    return finishArchivedContainerRecovery(container.manifest);
+  },
+  async assertAutoArchiveBranches(context, container) {
+    if (container.manifest.version !== 2) return;
+    await assertAutoArchiveBranchesBeforeQuarantine(
+      context.worktreePath,
+      container.manifest.gitState.repositories,
+    );
+  },
+  branchExists: ({ repoPath, branchName }) =>
+    doesLocalBranchExist(repoPath, branchName),
+  deleteBranchRef: ({ repoPath, branchName }, mode) =>
+    mode === 'force'
+      ? forceDeleteBranch(repoPath, branchName)
+      : deleteBranch(repoPath, branchName),
+  withCapturedKeys: (options, work) =>
+    runWithCapturedWorktreeKeys(options.captured, work),
+  cleanupPipelines: (options, context, archiveContainer) => {
+    const containerId = options.containerId ?? options.worktreeId;
+    return cleanupWorktreePipelines(
+      options.workspaceId,
+      options.worktreeId,
+      context.runtime,
+      {
+        ...(archiveContainer
+          ? {
+              relocateArtifactsTo: getArchivedContainerExecutionsDir(
+                options.workspaceId,
+                containerId,
+              ),
+              archiveCaptureExecutor: (executionId, input): Promise<void> =>
+                copyArchivedPipelinePayloadWithWorker({
+                  projectId: options.workspaceId,
+                  containerId,
+                  expectedCreatedAt: archiveContainer.manifest.createdAt,
+                  executionId,
+                  input,
+                }),
+            }
+          : {}),
+      },
+    );
+  },
+  finalize: (input) =>
+    finalizeArchiveCleanup({
+      w5Commit: input.request.w5Commit,
+      workspaceId: input.request.workspaceId,
+      worktreeId: input.request.worktreeId,
+      containerId: input.request.containerId ?? input.request.worktreeId,
+      mode: input.request.observabilityMode ?? 'persisted-only',
+      liveServices: input.request.liveServices,
+      setupRef: input.setupRef ?? null,
+      persistedWorktree: input.row,
+      captured: input.request.captured,
+      remainingWorktreeOrder: input.request.remainingWorktreeOrder,
+      expectedRemainingWorktreeOrder:
+        input.request.expectedRemainingWorktreeOrder,
+      cleanupResult: input.pipelineCleanup,
+      turnDiffCleanupResult: input.turnDiffCleanup,
+      teardownResult: { status: 'fulfilled', value: input.teardownWarnings },
+      archiveContainer: input.container,
+      onArchiveDeletionCommitted: input.request.onArchiveDeletionCommitted,
+    }),
+};
+
+const electronWorktreeArchiveHost: Omit<
+  W5WorktreeArchiveHostPort<ElectronWorktreeArchiveHostTypes>,
+  FencedArchiveHostMembers
+> = {
+  ...electronSharedArchiveHost,
+  teardownInput(options, container, decision) {
+    if (container.manifest.version !== 2)
+      throw new Error('Only a version 2 archive has a Git teardown.');
+    return {
+      workspaceType: 'single-repo',
+      gitState: container.manifest.gitState,
+      deleteBranches: decision.deleteBranches,
+      branchDeletionMode: decision.branchDeletionMode,
+      forceConfirmedBranches: options.forceConfirmedBranches,
+      verifyCapturedBranches: decision.verifyCapturedBranches,
+      resumeRecordedBranchDeletion: options.resumeRecordedBranchDeletion,
+    };
+  },
+  teardownRemovals(plan) {
+    const target = plan.targets.find(
+      (candidate) => candidate.repoId === SINGLE_REPO_USAGE_REPO_ID,
+    );
+    return {
+      ...teardownPlanRemovals(plan),
+      ...(target ? { checkout: teardownCheckout(target) } : {}),
+    };
+  },
+  async readPendingDeletion(row, context) {
+    const pending = await normalizePendingArchiveBranchDeletion(
+      row?.pendingArchiveBranchDeletion,
+    );
+    return pending ? pendingDeletionView(pending, context) : null;
+  },
+  clearPendingDeletion: (options) =>
+    updateArchiveJournalRow(
+      options.w5Commit,
+      options.workspaceId,
+      options.worktreeId,
+      {
+        kind: 'worktree.archive.journal.clear',
+        workspaceKind: 'single-repo',
+      },
+    ),
+  currentBranch: (context) => currentBranchOrNull(context.worktreePath),
+  branchTip: (context, pending, branchName) =>
+    resolveRefSha(
+      pending?.referenceRepoPath ?? context.repoPath,
+      `refs/heads/${branchName}`,
+    ),
+  async recordPendingDeletion(options, context, branchName, expectedTip) {
+    const capturedDeletion = {
+      referenceRepoPath: context.repoPath,
+      repositoryIdentity: await getGitCommonDir(context.repoPath),
+      branchName,
+      expectedTip,
+    };
+    const persisted = await updateArchiveJournalRow(
+      options.w5Commit,
+      options.workspaceId,
+      options.worktreeId,
+      {
+        kind: 'worktree.archive.journal.record',
+        workspaceKind: 'single-repo',
+        pendingBranchDeletion: capturedDeletion,
+      },
+    );
+    return persisted ? pendingDeletionView(capturedDeletion, context) : null;
+  },
+  removeCheckout: (context, target) =>
+    safeRemoveWorktree(context.repoPath, context.worktreePath, target),
+  projectBranch: (context, branchName) => ({
+    repoPath: context.repoPath,
+    branchName,
+  }),
+  pendingBranchExists: (pending) =>
+    doesLocalBranchExist(pending.referenceRepoPath, pending.branchName),
+  deleteBranchIfMatches: (pending) =>
+    deleteBranchIfMatches(
+      pending.referenceRepoPath,
+      pending.branchName,
+      pending.expectedTip,
+    ),
+  cleanupTurnDiffs: ({ workspaceId, worktreeId }, context) =>
+    cleanupPersistedTurnDiffTreeRefs(context.repoPath, workspaceId, worktreeId),
+};
+
+const electronMultiRepoArchiveHost: Omit<
+  W5MultiRepoArchiveHostPort<ElectronMultiRepoArchiveHostTypes>,
+  FencedArchiveHostMembers
+> = {
+  ...electronSharedArchiveHost,
+  turnDiffRepos: ({ workspaceId, worktreeId }, context) =>
+    listWorkspaceTurnDiffRepoPaths(workspaceId, worktreeId, context.config),
+  cleanupTurnDiffRepo: ({ workspaceId, worktreeId }, repoPath) =>
+    cleanupPersistedTurnDiffTreeRefs(repoPath, workspaceId, worktreeId),
+  teardownInput(options, context, container, decision) {
+    if (container.manifest.version !== 2)
+      throw new Error('Only a version 2 archive has a Git teardown.');
+    return {
+      workspaceType: 'multi-repo',
+      gitState: container.manifest.gitState,
+      deleteBranches: decision.deleteBranches,
+      branchDeletionMode: decision.branchDeletionMode,
+      forceConfirmedBranches: options.forceConfirmedBranches,
+      verifyCapturedBranches: decision.verifyCapturedBranches,
+      resumeRecordedBranchDeletion: options.resumeRecordedBranchDeletion,
+      ...((options.captureWorkspaceRootFiles ||
+        container.manifest.restoreScope === 'workspace-root-only') && {
+        workspaceRootCapture: {
+          managedRepoIds: context.config.repos.map((repo) => repo.id),
+        },
+      }),
+    };
+  },
+  teardownRemovals: (plan) => ({
+    ...teardownPlanRemovals(plan),
+    targets: plan.targets.map((target) => ({
+      repoId: target.repoId,
+      removal: teardownCheckout(target).removal,
+    })),
+  }),
+  legacyLayout({ workspaceId, worktreeId }, context, row) {
+    const { repos } = context.config;
+    const includedRepoIds = row?.includedRepoIds;
+    const scopedRepoIds = new Set(
+      memberCheckoutSweep(
+        repos,
+        includedRepoIds ?? repos.map((repo) => repo.id),
+      ).map((repo) => repo.id),
+    );
+    const checkoutOf = (repo: {
+      id: string;
+      repoPath: string;
+    }): ElectronMemberCheckout => ({
+      repoId: repo.id,
+      repoPath: repo.repoPath,
+      worktreePath: getWorkspaceWorktreeRepoDir(
+        workspaceId,
+        worktreeId,
+        repo.id,
+      ),
+      recoveryTarget: { workspaceId, worktreeId, repoId: repo.id },
+    });
+    const { referenceRepoPath } = context;
+    return {
+      // Members sharing a repository share one checkout and branch: at the
+      // owner's folder, or a member's own folder on a row from before grouping.
+      groups: memberCheckouts(repos).map((group) => ({
+        owner: checkoutOf({ id: group.dirName, repoPath: group.repoPath }),
+        members: repos
+          .filter((repo) => group.memberIds.includes(repo.id))
+          .map((repo) => ({
+            repoId: repo.id,
+            checkout: checkoutOf(repo),
+            outOfScope: Boolean(includedRepoIds) && !scopedRepoIds.has(repo.id),
+          })),
+      })),
+      ...(referenceRepoPath
+        ? {
+            root: {
+              repoId: WORKSPACE_ROOT_REPO_ID,
+              repoPath: referenceRepoPath,
+              worktreePath: getWorkspaceWorktreeRootRepoDir(
+                workspaceId,
+                worktreeId,
+              ),
+              recoveryTarget: { workspaceId, worktreeId },
+            },
+          }
+        : {}),
+      hasPendingDeletions: row?.pendingArchiveBranchDeletions !== undefined,
+    };
+  },
+  readPendingDeletions: async (row) =>
+    (
+      await normalizePendingArchiveBranchDeletions(
+        row?.pendingArchiveBranchDeletions,
+      )
+    ).map((deletion) => ({
+      handle: deletion,
+      view: { repoId: deletion.repoId, branchName: deletion.branchName },
+    })),
+  async pendingDeletionRepository(context, pending) {
+    const configuredRepoPaths = new Map(
+      context.config.repos.map((repo) => [repo.id, repo.repoPath]),
+    );
+    if (context.referenceRepoPath)
+      configuredRepoPaths.set(
+        WORKSPACE_ROOT_REPO_ID,
+        context.referenceRepoPath,
+      );
+    const configuredRepoPath = configuredRepoPaths.get(pending.repoId);
+    if (configuredRepoPath === undefined) return 'unconfigured';
+    return configuredRepoPath === pending.referenceRepoPath &&
+      (await getGitCommonDir(configuredRepoPath)) === pending.repositoryIdentity
+      ? 'matches'
+      : 'replaced';
+  },
+  recordedRepositoryMatches: async (pending, checkout) =>
+    pending.referenceRepoPath === checkout.repoPath &&
+    (await getGitCommonDir(checkout.repoPath)) === pending.repositoryIdentity,
+  async capturePendingDeletion(checkout, branchName) {
+    const deletion = {
+      repoId: checkout.repoId,
+      referenceRepoPath: checkout.repoPath,
+      repositoryIdentity: await getGitCommonDir(checkout.repoPath),
+      branchName,
+      expectedTip: await resolveRefSha(
+        checkout.repoPath,
+        `refs/heads/${branchName}`,
+      ),
+    };
+    return {
+      handle: deletion,
+      view: { repoId: deletion.repoId, branchName },
+    };
+  },
+  recordPendingDeletions: (options, pendingBranchDeletions) =>
+    updateArchiveJournalRow(
+      options.w5Commit,
+      options.workspaceId,
+      options.worktreeId,
+      {
+        kind: 'worktree.archive.journal.record',
+        workspaceKind: 'multi-repo',
+        pendingBranchDeletions,
+      },
+    ),
+  clearPendingDeletions: (options) =>
+    updateArchiveJournalRow(
+      options.w5Commit,
+      options.workspaceId,
+      options.worktreeId,
+      {
+        kind: 'worktree.archive.journal.clear',
+        workspaceKind: 'multi-repo',
+      },
+    ),
+  deletePendingDeletions: (pending) => deletePendingArchivedBranches(pending),
+  checkoutBranch: (checkout) => currentBranchOrNull(checkout.worktreePath),
+  checkoutAbsent: (checkout) =>
+    lstat(checkout.worktreePath).then(
+      () => false,
+      (error: unknown) => {
+        if (isNodeErrorCode(error, 'ENOENT')) return true;
+        throw error;
+      },
+    ),
+  removeCheckoutAt: (checkout) =>
+    safeRemoveWorktree(
+      checkout.repoPath,
+      checkout.worktreePath,
+      checkout.recoveryTarget,
+    ),
+  branchAt: (checkout, branchName) => ({
+    repoPath: checkout.repoPath,
+    branchName,
+  }),
+  listStaleTargets: async (context) =>
+    (
+      await listUnmanagedWorktreeRepositories(
+        context.worktreePath,
+        context.config.repos.map((repo) => repo.id),
+      )
+    ).map((entry) => ({
+      handle: entry,
+      view: { linkedWorktree: entry.repository.kind === 'linked-worktree' },
+    })),
+  async removeStaleTarget(stale) {
+    if (stale.repository.kind === 'linked-worktree')
+      return safeRemoveWorktree(stale.repository.referenceRepoPath, stale.path);
+    await removePhysicalWorktreeDirectory(stale.path);
+    return [];
+  },
+  async removeTopLevelDirectory({ workspaceId, worktreeId }, context, quiet) {
+    if (hostOperatingSystem() === 'win32' && quiet) {
+      await removeTopLevelWorktreeDirectory(
+        workspaceId,
+        worktreeId,
+        context.worktreePath,
+      );
+      return [];
+    }
+    return removeTopLevelWorktreeDirectoryWithWarning(
+      workspaceId,
+      worktreeId,
+      context.worktreePath,
+    );
+  },
+};
+
+/**
+ * A watcher fence call that loads the scheduler only when the archive reaches
+ * it: after deletion admission fences the scope, or when a failed teardown
+ * needs its rollback.
+ */
+function withAppAdvisorWatchers(
+  call: (
+    watchers: ReturnType<typeof getAppAdvisorWatcherService>,
+    target: { workspaceId: string; worktreeId: string },
+  ) => Promise<void>,
+): (target: { workspaceId: string; worktreeId: string }) => Promise<void> {
+  return async (target) => {
+    const { getAppAdvisorWatcherService } =
+      await import('../app-advisor/watchers');
+    await call(getAppAdvisorWatcherService(), target);
+  };
+}
+
+async function archiveSingleRepoWorktreeWithoutOperationLock(
+  options: SingleRepoArchiveOptions,
+): Promise<ArchiveWorktreeResponse> {
   validateId(options.workspaceId, 'workspaceId');
   validateId(options.worktreeId, 'worktreeId');
-  const containerId = options.containerId ?? options.worktreeId;
-  const mode = options.observabilityMode ?? 'persisted-only';
-  const persistedWorktree =
+  const row =
     options.persistedWorktree !== undefined
       ? options.persistedWorktree
       : await findPersistedWorktree(options.workspaceId, options.worktreeId);
-  const captured = options.captured;
-  assertAutoArchiveEligibilityUnchanged(persistedWorktree, options);
-  const currentAutoArchivePolicy =
-    await options.revalidateAutoArchivePolicy?.();
-  if (currentAutoArchivePolicy) {
-    options = {
-      ...options,
-      deleteBranch: currentAutoArchivePolicy.deleteBranch === true,
-    };
-  }
-  const setupRef = createSetupCancellationRef(
-    options.workspaceId,
-    options.worktreeId,
-    persistedWorktree,
-    options.expectedCreatedAt,
-  );
-  if (setupRef) {
-    // A pending setup takes a keep when it cleans up. shortcut: only a keep
-    // is carried (the archive may still narrow a delete), so an explicit
-    // delete with the preference off leaves a cancelled setup's branch;
-    // carry the archive's final choice if that matters.
-    markWorktreeSetupCancellation(
-      setupRef,
-      options.deleteBranch === false &&
-        persistedWorktree?.setupPhase === 'git-pending'
-        ? { deleteBranch: false }
-        : undefined,
-    );
-  }
-
-  try {
-    if (options.runAutoArchiveTeardown) {
-      setArchivePhase('teardown-script');
-      await destructiveStep('teardown-script', options.runAutoArchiveTeardown, {
-        stepFreeAsFirstChildStep: true,
-      });
-    }
-    setArchivePhase('resource-drain');
-    await destructiveCall(
-      'live-state-teardown',
-      cleanupLiveStateIfNeeded,
-      options.workspaceId,
-      options.worktreeId,
-      mode,
-      options.liveServices,
-      options.onLiveSessionsDestroyed,
-    );
-  } catch (error) {
-    consumeSetupCancellationOnError(setupRef, error);
-  }
-
-  let config: WorkspaceConfigFile;
-  let repoPath: string;
-  let runtime: ExecutionRuntime;
-  let worktreePath: string;
-  let archiveContainer: PreparedWorktreeArchiveContainer | undefined;
-  let effectiveDeleteBranch = options.expectedAutoArchiveBranches?.some(
-    ({ branchName }) => branchName === undefined,
-  )
-    ? false
-    : options.deleteBranch;
-  let branchPreservationWarning: string | undefined;
-  try {
-    config = await readWorkspaceConfig(options.workspaceId);
-    repoPath = config.repoPath ?? '';
-    if (!repoPath) {
-      throw new Error(`Project ${options.workspaceId} is missing a repo path`);
-    }
-    if (options.repoPath && options.repoPath !== repoPath) {
-      throw new Error(
-        'Cannot archive the worktree because the requested repository does not match the project repository.',
+  const { runAutoArchiveTeardown } = options;
+  // The container prepare and the watcher fences run here, inside the
+  // archive's holder that archiveSingleRepoWorktreeAdmitted opens.
+  const host: W5WorktreeArchiveHostPort<ElectronWorktreeArchiveHostTypes> = {
+    ...electronWorktreeArchiveHost,
+    async prepare(options, persistedWorktree) {
+      const config = await readWorkspaceConfig(options.workspaceId);
+      const repoPath = config.repoPath ?? '';
+      if (!repoPath) {
+        throw new Error(
+          `Project ${options.workspaceId} is missing a repo path`,
+        );
+      }
+      if (options.repoPath && options.repoPath !== repoPath) {
+        throw new Error(
+          'Cannot archive the worktree because the requested repository does not match the project repository.',
+        );
+      }
+      const runtime = runtimeForMode(
+        options.observabilityMode ?? 'persisted-only',
       );
-    }
-    runtime = runtimeForMode(mode);
-    worktreePath = getWorktreeDir(options.workspaceId, options.worktreeId);
-    const retentionDecision = await resolveArchiveRetentionDecision({
-      workspaceId: options.workspaceId,
-      containerId,
-      worktreePath,
-      retainAsArchivedContainer: options.retainAsArchivedContainer,
-      deleteWithoutRetentionIfMissing: options.deleteWithoutRetentionIfMissing,
-    });
-    if (retentionDecision.worktreeMissing && options.deleteBranch === true) {
-      effectiveDeleteBranch = false;
-      branchPreservationWarning =
-        'The local branch was preserved because its deletion could not be safely verified.';
-    }
-    archiveContainer = await prepareWorktreeArchiveContainer({
+      const worktreePath = getWorktreeDir(
+        options.workspaceId,
+        options.worktreeId,
+      );
+      const containerId = options.containerId ?? options.worktreeId;
+      const retention = await resolveArchiveRetentionDecision({
+        workspaceId: options.workspaceId,
+        containerId,
+        worktreePath,
+        retainAsArchivedContainer: options.retainAsArchivedContainer,
+        deleteWithoutRetentionIfMissing:
+          options.deleteWithoutRetentionIfMissing,
+      });
+      const container = await prepareWorktreeArchiveContainer({
+        workspaceId: options.workspaceId,
+        worktreeId: options.worktreeId,
+        containerId,
+        workspaceType: 'single-repo',
+        worktreePath,
+        persistedWorktree,
+        retainAsArchivedContainer: retention.retainAsArchivedContainer,
+        requireArchivedContainer: options.requireArchivedContainer,
+        expectedAutoArchiveBranches: options.expectedAutoArchiveBranches,
+        resumeRecordedBranchDeletion: options.resumeRecordedBranchDeletion,
+        lockAfterArchive: options.lockAfterArchive,
+      });
+      return {
+        context: { config, repoPath, runtime, worktreePath },
+        worktreeMissing: retention.worktreeMissing,
+        ...(container
+          ? {
+              container: {
+                handle: container,
+                view: archiveContainerView(container),
+              },
+            }
+          : {}),
+      };
+    },
+    cancelWatcherScope: withAppAdvisorWatchers((watchers, target) =>
+      watchers.cancelLocalScope(target.workspaceId, target.worktreeId),
+    ),
+    releaseWatcherFence: withAppAdvisorWatchers((watchers, target) =>
+      watchers.releaseLocalScopeFence(target.workspaceId, target.worktreeId),
+    ),
+  };
+  return archiveSingleRepoWorktreeInCore(
+    {
+      host,
+      capture: electronArchiveCapturePort,
+      steps: ambientDestructiveSteps,
+    },
+    {
       workspaceId: options.workspaceId,
       worktreeId: options.worktreeId,
-      containerId,
-      workspaceType: 'single-repo',
-      worktreePath,
-      persistedWorktree,
-      retainAsArchivedContainer: retentionDecision.retainAsArchivedContainer,
-      requireArchivedContainer: options.requireArchivedContainer,
+      containerId: options.containerId ?? options.worktreeId,
+      host: options,
+      row,
+      ...(runAutoArchiveTeardown
+        ? { runTeardown: runAutoArchiveTeardown }
+        : {}),
+      expectedCreatedAt: options.expectedCreatedAt,
+      expectedLastTouchedAt: options.expectedLastTouchedAt,
+      revalidateAutoArchivePolicy: options.revalidateAutoArchivePolicy,
+      expectedBranchName: options.expectedBranchName,
       expectedAutoArchiveBranches: options.expectedAutoArchiveBranches,
       resumeRecordedBranchDeletion: options.resumeRecordedBranchDeletion,
-      lockAfterArchive: options.lockAfterArchive,
-    });
-    if (options.requireArchivedContainer && !archiveContainer) {
-      throw new Error(
-        'Cannot archive this worktree because it is not registered in the project.',
-      );
-    }
-  } catch (error) {
-    consumeSetupCancellationOnError(setupRef, error);
-  }
-
-  if (!archiveContainer || archiveContainer.teardownCompleted) {
-    // Defer scheduler initialization until deletion admission is fenced.
-    const { getAppAdvisorWatcherService } =
-      await import('../app-advisor/watchers');
-    await getAppAdvisorWatcherService().cancelLocalScope(
-      options.workspaceId,
-      options.worktreeId,
-    );
-  }
-
-  const deletionUsageRepos = await captureWorktreeDeletionUsageSnapshot(
-    options.workspaceId,
-    options.worktreeId,
-    config,
-  ).catch((error) => {
-    // eslint-disable-next-line no-console
-    console.warn('Failed to capture worktree deletion usage snapshot.', {
-      workspaceId: options.workspaceId,
-      worktreeId: options.worktreeId,
-      error: getErrorLogDetails(error),
-    });
-    return null;
-  });
-
-  const verifyWriters = retainedArchiveWriterVerification(
-    worktreePath,
-    archiveContainer,
+      deleteBranch: options.deleteBranch,
+      requireArchivedContainer: options.requireArchivedContainer,
+    },
   );
-  const [teardownResult] = await settleEach([
-    verifyWriters(async (): Promise<string[]> => {
-      setArchivePhase('teardown');
-      if (archiveContainer?.teardownCompleted) return [];
-      if (archiveContainer?.manifest.version === 3) {
-        return destructiveCall(
-          'retained-git-cleanup',
-          finishArchivedContainerRecovery,
-          archiveContainer.manifest,
-        );
-      }
-      if (archiveContainer?.manifest.version === 2) {
-        const archivePrefs = await readArchivePreferences();
-        const requestedBranchDeletionMode = resolveArchiveBranchDeletionMode(
-          effectiveDeleteBranch,
-          archivePrefs.deleteBranchOnArchive,
-        );
-        const expectedBranchName = normalizeRequestedBranch(
-          options.expectedBranchName,
-        );
-        if (
-          expectedBranchName &&
-          archiveContainer.manifest.gitState.repositories.some(
-            (repository) => repository.branchName !== expectedBranchName,
-          )
-        ) {
-          // A saved capture, not a live read: it never refreshes the record.
-          throw new WorktreeBranchChangedError(expectedBranchName, null);
-        }
-        if (options.expectedAutoArchiveBranches)
-          await assertAutoArchiveBranchesBeforeQuarantine(
-            worktreePath,
-            archiveContainer.manifest.gitState.repositories,
-          );
-        const teardown = await destructiveCall(
-          'checkout-quarantine',
-          prepareArchivedContainerTeardown,
-          {
-            workspaceId: options.workspaceId,
-            containerId,
-            workspaceType: 'single-repo',
-            gitState: archiveContainer.manifest.gitState,
-            expectedCreatedAt: archiveContainer.manifest.createdAt,
-            deleteBranches:
-              effectiveDeleteBranch === false
-                ? false
-                : requestedBranchDeletionMode
-                  ? true
-                  : undefined,
-            branchDeletionMode: requestedBranchDeletionMode,
-            forceConfirmedBranches: options.forceConfirmedBranches,
-            verifyCapturedBranches:
-              options.expectedAutoArchiveBranches !== undefined,
-            resumeRecordedBranchDeletion: options.resumeRecordedBranchDeletion,
-          },
-        );
-        const pendingBranchDeletions = teardown.pendingBranchDeletions ?? [];
-        let warnings: string[] = [];
-        if (!teardown.alreadyRemoved) {
-          const target = teardown.targets.find(
-            (candidate) => candidate.repoId === SINGLE_REPO_USAGE_REPO_ID,
-          );
-          if (!target) {
-            throw new Error(
-              'Archived single-repository teardown target is missing.',
-            );
-          }
-          warnings = await destructiveCall(
-            'git-worktree-removal',
-            removeArchivedWorktreeWithWorker,
-            {
-              projectId: options.workspaceId,
-              containerId,
-              expectedCreatedAt: archiveContainer.manifest.createdAt,
-              repoId: target.repoId,
-              referenceRepoPath: target.referenceRepoPath,
-              worktreePath: target.quarantineRepoPath,
-              preMoveWorktreePath: target.preMoveRepoPath,
-            },
-          );
-          // A tolerated Git-removal residue is not a completed archive teardown.
-          // Keep the verified journal and refs until the quarantine is truly gone.
-          await destructiveCall(
-            'quarantine-directory-removal',
-            removeArchivedDirectoryWithWorker,
-            {
-              projectId: options.workspaceId,
-              containerId,
-              expectedCreatedAt: archiveContainer.manifest.createdAt,
-              path: teardown.quarantinePath,
-            },
-          );
-          if (
-            !options.resumeRecordedBranchDeletion &&
-            target.branchName &&
-            pendingBranchDeletions.length === 0
-          ) {
-            const branchDeleter = resolveArchiveBranchDeleter(
-              effectiveDeleteBranch,
-              archivePrefs.deleteBranchOnArchive,
-            );
-            if (branchDeleter) {
-              await destructiveCall(
-                'branch-deletion',
-                deleteArchivedBranch,
-                branchDeleter,
-                target.referenceRepoPath,
-                target.branchName,
-                effectiveDeleteBranch === true,
-              );
-            }
-          }
-        }
-        await destructiveCall(
-          'branch-deletion',
-          deleteArchivedBranchesWithWorker,
-          {
-            projectId: options.workspaceId,
-            containerId,
-            expectedCreatedAt: archiveContainer.manifest.createdAt,
-            branches: pendingBranchDeletions,
-            mode: teardown.branchDeletionMode ?? 'force',
-          },
-        );
-        return warnings;
-      }
-      const warnings = branchPreservationWarning
-        ? [branchPreservationWarning]
-        : [];
-      const hasPersistedPendingBranchDeletion =
-        persistedWorktree?.pendingArchiveBranchDeletion !== undefined;
-      const shouldDeleteBranch =
-        effectiveDeleteBranch === true ||
-        (effectiveDeleteBranch === undefined &&
-          hasPersistedPendingBranchDeletion);
-      let pendingBranchDeletion = shouldDeleteBranch
-        ? await normalizePendingArchiveBranchDeletion(
-            persistedWorktree?.pendingArchiveBranchDeletion,
-          )
-        : undefined;
-      if (
-        shouldDeleteBranch &&
-        hasPersistedPendingBranchDeletion &&
-        !pendingBranchDeletion
-      ) {
-        throw new Error(
-          `Cannot safely delete local branch "${persistedWorktree.branchName}" because its pending deletion journal is invalid or its repository is unavailable.`,
-        );
-      }
-      if (
-        pendingBranchDeletion &&
-        pendingBranchDeletion.referenceRepoPath !== repoPath
-      ) {
-        throw new Error(
-          `Cannot safely delete local branch "${pendingBranchDeletion.branchName}" because its pending deletion repository no longer matches the project repository.`,
-        );
-      }
-      if (
-        effectiveDeleteBranch === false &&
-        persistedWorktree?.pendingArchiveBranchDeletion !== undefined
-      ) {
-        const cleared = await updateArchiveJournalRow(
-          options.w5Commit,
-          options.workspaceId,
-          options.worktreeId,
-          {
-            kind: 'worktree.archive.journal.clear',
-            workspaceKind: 'single-repo',
-          },
-        );
-        if (!cleared) {
-          throw new Error(
-            'Cannot safely preserve the local branch because its pending deletion journal could not be cleared.',
-          );
-        }
-      }
-      let branchToDelete = pendingBranchDeletion?.branchName ?? null;
-      let currentBranch: string | null = null;
-      let currentBranchIsDetached = false;
-      const expectedBranchName = normalizeRequestedBranch(
-        options.expectedBranchName,
-      );
-      try {
-        const branch = await getCurrentBranch(worktreePath);
-        if (branch === 'HEAD') {
-          currentBranchIsDetached = true;
-        } else if (branch) {
-          currentBranch = branch;
-        }
-      } catch {
-        // Worktree may already be gone.
-      }
-
-      if (expectedBranchName && currentBranchIsDetached) {
-        throw new WorktreeBranchChangedError(expectedBranchName, null);
-      }
-
-      if (currentBranch) {
-        if (expectedBranchName && currentBranch !== expectedBranchName) {
-          throw new WorktreeBranchChangedError(
-            expectedBranchName,
-            currentBranch,
-          );
-        }
-        branchToDelete = currentBranch;
-        if (shouldDeleteBranch) {
-          if (
-            pendingBranchDeletion &&
-            pendingBranchDeletion.branchName !== currentBranch
-          ) {
-            throw new Error(
-              `Cannot safely delete local branch "${pendingBranchDeletion.branchName}" because the worktree branch changed after deletion was confirmed.`,
-            );
-          }
-          const currentBranchTip = await resolveRefSha(
-            pendingBranchDeletion?.referenceRepoPath ?? repoPath,
-            `refs/heads/${currentBranch}`,
-          );
-          if (
-            pendingBranchDeletion &&
-            pendingBranchDeletion.expectedTip !== currentBranchTip
-          ) {
-            throw new Error(
-              `Cannot safely delete local branch "${currentBranch}" because it changed after deletion was confirmed.`,
-            );
-          }
-          if (!pendingBranchDeletion) {
-            const capturedDeletion = {
-              referenceRepoPath: repoPath,
-              repositoryIdentity: await getGitCommonDir(repoPath),
-              branchName: currentBranch,
-              expectedTip: currentBranchTip,
-            };
-            const persisted = await updateArchiveJournalRow(
-              options.w5Commit,
-              options.workspaceId,
-              options.worktreeId,
-              {
-                kind: 'worktree.archive.journal.record',
-                workspaceKind: 'single-repo',
-                pendingBranchDeletion: capturedDeletion,
-              },
-            );
-            if (!persisted) {
-              throw new Error(
-                `Cannot safely delete local branch "${currentBranch}" because its archived tip could not be persisted.`,
-              );
-            }
-            pendingBranchDeletion = capturedDeletion;
-          }
-        }
-      }
-
-      if (
-        expectedBranchName &&
-        pendingBranchDeletion &&
-        pendingBranchDeletion.branchName !== expectedBranchName
-      ) {
-        throw new Error(
-          `Cannot safely archive the worktree because its pending deletion branch does not match the confirmed branch "${expectedBranchName}".`,
-        );
-      }
-
-      if (
-        shouldDeleteBranch &&
-        persistedWorktree?.branchName &&
-        !pendingBranchDeletion
-      ) {
-        throw new Error(
-          `Cannot safely delete local branch "${persistedWorktree.branchName}" because its archived tip was not recorded.`,
-        );
-      }
-
-      warnings.push(
-        ...(await destructiveCall(
-          'checkout-removal',
-          safeRemoveWorktree,
-          repoPath,
-          worktreePath,
-          {
-            workspaceId: options.workspaceId,
-            worktreeId: options.worktreeId,
-          },
-        )),
-      );
-
-      if (branchToDelete) {
-        if (shouldDeleteBranch && pendingBranchDeletion) {
-          if (
-            await doesLocalBranchExist(
-              pendingBranchDeletion.referenceRepoPath,
-              pendingBranchDeletion.branchName,
-            )
-          ) {
-            await destructiveCall(
-              'branch-deletion',
-              deleteBranchIfMatches,
-              pendingBranchDeletion.referenceRepoPath,
-              pendingBranchDeletion.branchName,
-              pendingBranchDeletion.expectedTip,
-            );
-          }
-        } else {
-          const prefs = await readArchivePreferences();
-          const branchDeleter = resolveArchiveBranchDeleter(
-            effectiveDeleteBranch,
-            prefs.deleteBranchOnArchive,
-          );
-          if (branchDeleter) {
-            await destructiveCall(
-              'branch-deletion',
-              deleteArchivedBranch,
-              branchDeleter,
-              repoPath,
-              branchToDelete,
-              false,
-            );
-          }
-        }
-      }
-      return warnings;
-    }),
-  ]);
-
-  if (teardownResult.status === 'rejected') {
-    // Defer scheduler initialization until a failed teardown needs rollback.
-    const { getAppAdvisorWatcherService } =
-      await import('../app-advisor/watchers');
-    await getAppAdvisorWatcherService().releaseLocalScopeFence(
-      options.workspaceId,
-      options.worktreeId,
-    );
-  }
-  throwRejectedTeardown(setupRef, teardownResult);
-  // Do not delete pipeline artifacts or persisted diff refs until the checkout
-  // teardown has succeeded (or completed with a tolerated residue warning).
-  const [cleanupResult, turnDiffCleanupResult] =
-    await runWithCapturedWorktreeKeys(captured, () =>
-      settleEach([
-        destructiveCall(
-          'pipeline-cleanup',
-          cleanupWorktreePipelines,
-          options.workspaceId,
-          options.worktreeId,
-          runtime,
-          {
-            ...(archiveContainer
-              ? {
-                  relocateArtifactsTo: getArchivedContainerExecutionsDir(
-                    options.workspaceId,
-                    containerId,
-                  ),
-                  archiveCaptureExecutor: (executionId, input): Promise<void> =>
-                    copyArchivedPipelinePayloadWithWorker({
-                      projectId: options.workspaceId,
-                      containerId,
-                      expectedCreatedAt: archiveContainer.manifest.createdAt,
-                      executionId,
-                      input,
-                    }),
-                }
-              : {}),
-          },
-        ),
-        destructiveCleanup('turn-diff-cleanup', () =>
-          cleanupPersistedTurnDiffTreeRefs(
-            repoPath,
-            options.workspaceId,
-            options.worktreeId,
-          ),
-        ),
-      ]),
-    );
-  const cleanup = await finalizeArchiveCleanup({
-    w5Commit: options.w5Commit,
-    workspaceId: options.workspaceId,
-    worktreeId: options.worktreeId,
-    containerId,
-    mode,
-    liveServices: options.liveServices,
-    setupRef,
-    persistedWorktree,
-    captured,
-    remainingWorktreeOrder: options.remainingWorktreeOrder,
-    expectedRemainingWorktreeOrder: options.expectedRemainingWorktreeOrder,
-    cleanupResult,
-    turnDiffCleanupResult,
-    teardownResult,
-    archiveContainer,
-    onArchiveDeletionCommitted: options.onArchiveDeletionCommitted,
-  });
-
-  if (deletionUsageRepos) {
-    recordCompletedWorktreeDeletionUsage({
-      workspaceId: options.workspaceId,
-      worktreeId: options.worktreeId,
-      createdAt: persistedWorktree?.createdAt ?? options.expectedCreatedAt,
-      repos: deletionUsageRepos,
-    });
-  }
-
-  return { success: true, ...cleanup };
 }
 
 function archiveTurnDiffRefusal(
@@ -6381,7 +6602,7 @@ export async function archiveSingleRepoWorktree(
     /** Internal needs-repair rollback only; never set from a request. */
     allowMissingRow?: boolean;
     expectedLastTouchedAt?: string;
-    runAutoArchiveTeardown?: () => Promise<void>;
+    runAutoArchiveTeardown?: (executionId: string) => Promise<void>;
     revalidateAutoArchivePolicy?: () => Promise<{
       deleteBranch?: boolean;
     }>;
@@ -6762,127 +6983,35 @@ async function listWorkspaceTurnDiffRepoPaths(
   return Array.from(repoPaths);
 }
 
-async function archiveMultiRepoWorktreeWithoutOperationLock(options: {
-  /** Canonical row-removal decision only; never holds locks across teardown. */
-  w5Commit?: W5CommitOptions;
-  persistedWorktree?: WorktreeData | null;
-  captured?: CapturedWorktreeKeys;
-  workspaceId: string;
-  worktreeId: string;
-  /** See {@link archivedContainerIdOfWorktree}; defaults to the worktree ID. */
-  containerId?: string;
-  expectedCreatedAt?: string;
-  allowMissingRow?: boolean;
-  expectedLastTouchedAt?: string;
-  runAutoArchiveTeardown?: () => Promise<void>;
-  revalidateAutoArchivePolicy?: () => Promise<{
-    deleteBranch?: boolean;
-  }>;
-  expectedBranchName?: string;
-  forceConfirmedBranches?: readonly AutoArchiveBranchPin[];
-  expectedAutoArchiveBranches?: readonly AutoArchiveBranchPin[];
-  resumeRecordedBranchDeletion?: boolean;
-  deleteBranch?: boolean;
-  remainingWorktreeOrder?: readonly string[];
-  expectedRemainingWorktreeOrder?: readonly string[];
-  observabilityMode?: 'persisted-only' | 'live-service';
-  liveServices?: WorktreeArchiveLiveServices;
-  retainAsArchivedContainer?: boolean;
-  deleteWithoutRetentionIfMissing?: boolean;
-  /** Fail before teardown when retention was requested but cannot be prepared. */
-  requireArchivedContainer?: boolean;
-  lockAfterArchive?: boolean;
-  /** Preserve physical root files outside the managed child checkouts. */
-  captureWorkspaceRootFiles?: boolean;
-  /** Limit a retained container to restoring the workspace root only. */
-  restoreScope?: 'workspace-root-only';
-  onLiveSessionsDestroyed?: () => void;
-  onArchiveDeletionCommitted?: () => void;
-}): Promise<ArchiveWorktreeResponse> {
+async function archiveMultiRepoWorktreeWithoutOperationLock(
+  options: MultiRepoArchiveOptions,
+): Promise<ArchiveWorktreeResponse> {
   validateId(options.workspaceId, 'workspaceId');
   validateId(options.worktreeId, 'worktreeId');
-  const containerId = options.containerId ?? options.worktreeId;
-  const mode = options.observabilityMode ?? 'persisted-only';
-  const persistedWorktree =
+  const row =
     options.persistedWorktree !== undefined
       ? options.persistedWorktree
       : await findPersistedWorktree(options.workspaceId, options.worktreeId);
-  const captured = options.captured;
-  assertAutoArchiveEligibilityUnchanged(persistedWorktree, options);
-  const currentAutoArchivePolicy =
-    await options.revalidateAutoArchivePolicy?.();
-  if (currentAutoArchivePolicy) {
-    options = {
-      ...options,
-      deleteBranch: currentAutoArchivePolicy.deleteBranch === true,
-    };
-  }
-  const setupRef = createSetupCancellationRef(
-    options.workspaceId,
-    options.worktreeId,
-    persistedWorktree,
-    options.expectedCreatedAt,
-  );
-  if (setupRef) {
-    // A pending setup takes a keep when it cleans up. shortcut: only a keep
-    // is carried (the archive may still narrow a delete), so an explicit
-    // delete with the preference off leaves a cancelled setup's branch;
-    // carry the archive's final choice if that matters.
-    markWorktreeSetupCancellation(
-      setupRef,
-      options.deleteBranch === false &&
-        persistedWorktree?.setupPhase === 'git-pending'
-        ? { deleteBranch: false }
-        : undefined,
-    );
-  }
-  let localWatcherFenceHeld = false;
-
-  try {
-    if (options.runAutoArchiveTeardown) {
-      setArchivePhase('teardown-script');
-      await destructiveStep('teardown-script', options.runAutoArchiveTeardown, {
-        stepFreeAsFirstChildStep: true,
-      });
-    }
-    setArchivePhase('resource-drain');
-    await destructiveCall(
-      'live-state-teardown',
-      cleanupLiveStateIfNeeded,
-      options.workspaceId,
-      options.worktreeId,
-      mode,
-      options.liveServices,
-      options.onLiveSessionsDestroyed,
-    );
-  } catch (error) {
-    consumeSetupCancellationOnError(setupRef, error);
-  }
-
-  const {
-    runtime,
-    turnDiffRepoPaths,
-    deletionUsageRepos,
-    teardownResult,
-    archiveContainer,
-  } = await (async (): Promise<{
-    runtime: ExecutionRuntime;
-    turnDiffRepoPaths: string[];
-    deletionUsageRepos: WorktreeDeletedUsageEvent['repos'] | null;
-    teardownResult: PromiseSettledResult<string[]>;
-    archiveContainer?: PreparedWorktreeArchiveContainer;
-  }> => {
-    try {
+  const { runAutoArchiveTeardown } = options;
+  let deleteBranchOnArchive = false;
+  // The container prepare and the watcher fences run here, inside the
+  // archive's holder that archiveMultiRepoWorktreeAdmitted opens.
+  const host: W5MultiRepoArchiveHostPort<ElectronMultiRepoArchiveHostTypes> = {
+    ...electronMultiRepoArchiveHost,
+    async prepare(options, persistedWorktree) {
       const config = await readWorkspaceConfig(options.workspaceId);
       const referenceRepoPath = config.sourceRepoPath
         ? await resolveWorkspaceReferenceRepoPath(config.sourceRepoPath)
         : undefined;
-      const runtime = runtimeForMode(mode);
+      const runtime = runtimeForMode(
+        options.observabilityMode ?? 'persisted-only',
+      );
       const worktreePath = getWorkspaceWorktreeDir(
         options.workspaceId,
         options.worktreeId,
       );
-      const retentionDecision = await resolveArchiveRetentionDecision({
+      const containerId = options.containerId ?? options.worktreeId;
+      const retention = await resolveArchiveRetentionDecision({
         workspaceId: options.workspaceId,
         containerId,
         worktreePath,
@@ -6890,34 +7019,16 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(options: {
         deleteWithoutRetentionIfMissing:
           options.deleteWithoutRetentionIfMissing,
       });
-      const effectiveDeleteBranch =
-        options.expectedAutoArchiveBranches?.some(
-          ({ branchName }) => branchName === undefined,
-        ) ||
-        (retentionDecision.worktreeMissing && options.deleteBranch === true)
-          ? false
-          : options.deleteBranch;
-      const branchPreservationWarning =
-        retentionDecision.worktreeMissing && options.deleteBranch === true
-          ? 'Local branches were preserved because their deletion could not be safely verified.'
-          : undefined;
-      const archivePrefs = await readArchivePreferences();
-      const branchDeleter = resolveArchiveBranchDeleter(
-        effectiveDeleteBranch,
-        archivePrefs.deleteBranchOnArchive,
-      );
-      const requestedBranchDeletionMode = resolveArchiveBranchDeletionMode(
-        effectiveDeleteBranch,
-        archivePrefs.deleteBranchOnArchive,
-      );
-      const archiveContainer = await prepareWorktreeArchiveContainer({
+      deleteBranchOnArchive = (await readArchivePreferences())
+        .deleteBranchOnArchive;
+      const container = await prepareWorktreeArchiveContainer({
         workspaceId: options.workspaceId,
         worktreeId: options.worktreeId,
         containerId,
         workspaceType: 'multi-repo',
         worktreePath,
         persistedWorktree,
-        retainAsArchivedContainer: retentionDecision.retainAsArchivedContainer,
+        retainAsArchivedContainer: retention.retainAsArchivedContainer,
         requireArchivedContainer: options.requireArchivedContainer,
         expectedAutoArchiveBranches: options.expectedAutoArchiveBranches,
         resumeRecordedBranchDeletion: options.resumeRecordedBranchDeletion,
@@ -6926,695 +7037,53 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(options: {
         managedRepoIds: config.repos.map((repo) => repo.id),
         restoreScope: options.restoreScope,
       });
-      if (options.requireArchivedContainer && !archiveContainer) {
-        throw new Error(
-          'Cannot archive this worktree because it is not registered in the project.',
-        );
-      }
-      if (!archiveContainer || archiveContainer.teardownCompleted) {
-        // Defer scheduler initialization until deletion admission is fenced.
-        const { getAppAdvisorWatcherService } =
-          await import('../app-advisor/watchers');
-        await getAppAdvisorWatcherService().cancelLocalScope(
-          options.workspaceId,
-          options.worktreeId,
-        );
-      }
-      localWatcherFenceHeld = true;
-      const turnDiffRepoPaths = await listWorkspaceTurnDiffRepoPaths(
-        options.workspaceId,
-        options.worktreeId,
-        config,
-      );
-      const deletionUsageRepos = await captureWorktreeDeletionUsageSnapshot(
-        options.workspaceId,
-        options.worktreeId,
-        config,
-      ).catch((error) => {
-        // eslint-disable-next-line no-console
-        console.warn('Failed to capture worktree deletion usage snapshot.', {
-          workspaceId: options.workspaceId,
-          worktreeId: options.worktreeId,
-          error: getErrorLogDetails(error),
-        });
-        return null;
-      });
-
-      const verifyWriters = retainedArchiveWriterVerification(
-        worktreePath,
-        archiveContainer,
-      );
-      const [teardownResult] = await settleEach([
-        verifyWriters(async (): Promise<string[]> => {
-          setArchivePhase('teardown');
-          const warnings: string[] = branchPreservationWarning
-            ? [branchPreservationWarning]
-            : [];
-          if (archiveContainer?.teardownCompleted) return warnings;
-          if (archiveContainer?.manifest.version === 3) {
-            return [
-              ...warnings,
-              ...(await destructiveCall(
-                'retained-git-cleanup',
-                finishArchivedContainerRecovery,
-                archiveContainer.manifest,
-              )),
-            ];
-          }
-          if (archiveContainer?.manifest.version === 2) {
-            const expectedBranchName = normalizeRequestedBranch(
-              options.expectedBranchName,
-            );
-            const confirmedRepository =
-              archiveContainer.manifest.gitState.repositories.find(
-                (repository) => repository.repoId === WORKSPACE_ROOT_REPO_ID,
-              );
-            if (
-              expectedBranchName &&
-              confirmedRepository &&
-              confirmedRepository.branchName !== expectedBranchName
-            ) {
-              throw new WorktreeBranchChangedError(
-                expectedBranchName,
-                null,
-                WORKSPACE_ROOT_REPO_ID,
-              );
-            }
-            if (options.expectedAutoArchiveBranches)
-              await assertAutoArchiveBranchesBeforeQuarantine(
-                worktreePath,
-                archiveContainer.manifest.gitState.repositories,
-              );
-            const teardown = await destructiveCall(
-              'checkout-quarantine',
-              prepareArchivedContainerTeardown,
-              {
-                workspaceId: options.workspaceId,
-                containerId,
-                workspaceType: 'multi-repo',
-                gitState: archiveContainer.manifest.gitState,
-                expectedCreatedAt: archiveContainer.manifest.createdAt,
-                deleteBranches:
-                  effectiveDeleteBranch === false
-                    ? false
-                    : requestedBranchDeletionMode
-                      ? true
-                      : undefined,
-                branchDeletionMode: requestedBranchDeletionMode,
-                forceConfirmedBranches: options.forceConfirmedBranches,
-                verifyCapturedBranches:
-                  options.expectedAutoArchiveBranches !== undefined,
-                resumeRecordedBranchDeletion:
-                  options.resumeRecordedBranchDeletion,
-                ...((options.captureWorkspaceRootFiles ||
-                  archiveContainer.manifest.restoreScope ===
-                    'workspace-root-only') && {
-                  workspaceRootCapture: {
-                    managedRepoIds: config.repos.map((repo) => repo.id),
-                  },
-                }),
-              },
-            );
-            const pendingBranchDeletions =
-              teardown.pendingBranchDeletions ?? [];
-            const capturedRepoIds = new Set(
-              archiveContainer.manifest.gitState.repositories.map(
-                (repository) => repository.repoId,
-              ),
-            );
-            if (teardown.alreadyRemoved) {
-              await destructiveCall(
-                'branch-deletion',
-                deleteArchivedBranchesWithWorker,
-                {
-                  projectId: options.workspaceId,
-                  containerId,
-                  expectedCreatedAt: archiveContainer.manifest.createdAt,
-                  branches: pendingBranchDeletions,
-                  mode: teardown.branchDeletionMode ?? 'force',
-                },
-              );
-              return warnings;
-            }
-            const childTargets = teardown.targets.filter(
-              (target) => target.repoId !== WORKSPACE_ROOT_REPO_ID,
-            );
-            const rootTarget = teardown.targets.find(
-              (target) => target.repoId === WORKSPACE_ROOT_REPO_ID,
-            );
-            for (const target of childTargets) {
-              warnings.push(
-                ...(await destructiveCall(
-                  'git-worktree-removal',
-                  removeArchivedWorktreeWithWorker,
-                  {
-                    projectId: options.workspaceId,
-                    containerId,
-                    expectedCreatedAt: archiveContainer.manifest.createdAt,
-                    repoId: target.repoId,
-                    referenceRepoPath: target.referenceRepoPath,
-                    worktreePath: target.quarantineRepoPath,
-                    preMoveWorktreePath: target.preMoveRepoPath,
-                  },
-                )),
-              );
-              if (
-                !options.resumeRecordedBranchDeletion &&
-                target.branchName &&
-                branchDeleter &&
-                pendingBranchDeletions.length === 0 &&
-                capturedRepoIds.has(target.repoId)
-              ) {
-                await destructiveCall(
-                  'branch-deletion',
-                  deleteArchivedBranch,
-                  branchDeleter,
-                  target.referenceRepoPath,
-                  target.branchName,
-                  effectiveDeleteBranch === true,
-                );
-              }
-            }
-            if (rootTarget) {
-              warnings.push(
-                ...(await destructiveCall(
-                  'git-worktree-removal',
-                  removeArchivedWorktreeWithWorker,
-                  {
-                    projectId: options.workspaceId,
-                    containerId,
-                    expectedCreatedAt: archiveContainer.manifest.createdAt,
-                    repoId: rootTarget.repoId,
-                    referenceRepoPath: rootTarget.referenceRepoPath,
-                    worktreePath: rootTarget.quarantineRepoPath,
-                    preMoveWorktreePath: rootTarget.preMoveRepoPath,
-                  },
-                )),
-              );
-              if (
-                !options.resumeRecordedBranchDeletion &&
-                rootTarget.branchName &&
-                branchDeleter &&
-                pendingBranchDeletions.length === 0 &&
-                capturedRepoIds.has(rootTarget.repoId)
-              ) {
-                await destructiveCall(
-                  'branch-deletion',
-                  deleteArchivedBranch,
-                  branchDeleter,
-                  rootTarget.referenceRepoPath,
-                  rootTarget.branchName,
-                  effectiveDeleteBranch === true,
-                );
-              }
-            }
-            await destructiveCall(
-              'quarantine-directory-removal',
-              removeArchivedDirectoryWithWorker,
-              {
-                projectId: options.workspaceId,
-                containerId,
-                expectedCreatedAt: archiveContainer.manifest.createdAt,
-                path: teardown.quarantinePath,
-              },
-            );
-            await destructiveCall(
-              'branch-deletion',
-              deleteArchivedBranchesWithWorker,
-              {
-                projectId: options.workspaceId,
-                containerId,
-                expectedCreatedAt: archiveContainer.manifest.createdAt,
-                branches: pendingBranchDeletions,
-                mode: teardown.branchDeletionMode ?? 'force',
-              },
-            );
-            return warnings;
-          }
-          const workspaceRootPath = getWorkspaceWorktreeRootRepoDir(
-            options.workspaceId,
-            options.worktreeId,
-          );
-          const hasPersistedPendingBranchDeletions =
-            persistedWorktree?.pendingArchiveBranchDeletions !== undefined;
-          const shouldDeleteBranches =
-            effectiveDeleteBranch === true ||
-            (effectiveDeleteBranch === undefined &&
-              hasPersistedPendingBranchDeletions);
-          const pendingBranchDeletions = shouldDeleteBranches
-            ? await normalizePendingArchiveBranchDeletions(
-                persistedWorktree?.pendingArchiveBranchDeletions,
-              )
-            : [];
-          const expectedBranchName = normalizeRequestedBranch(
-            options.expectedBranchName,
-          );
-          const configuredRepoPaths = new Map(
-            config.repos.map((repo) => [repo.id, repo.repoPath]),
-          );
-          if (referenceRepoPath) {
-            configuredRepoPaths.set(WORKSPACE_ROOT_REPO_ID, referenceRepoPath);
-          }
-          for (const deletion of pendingBranchDeletions) {
-            const configuredRepoPath = configuredRepoPaths.get(deletion.repoId);
-            if (configuredRepoPath === undefined) {
-              throw new Error(
-                `Cannot safely delete local branch "${deletion.branchName}" because repository "${deletion.repoId}" is not part of the project configuration.`,
-              );
-            }
-            if (configuredRepoPath !== deletion.referenceRepoPath) {
-              throw new Error(
-                `Cannot safely delete local branch "${deletion.branchName}" because repository "${deletion.repoId}" no longer matches its pending deletion repository.`,
-              );
-            }
-            if (
-              (await getGitCommonDir(configuredRepoPath)) !==
-              deletion.repositoryIdentity
-            ) {
-              throw new Error(
-                `Cannot safely delete local branch "${deletion.branchName}" because repository "${deletion.repoId}" no longer matches its pending deletion repository.`,
-              );
-            }
-            if (
-              expectedBranchName &&
-              deletion.repoId === WORKSPACE_ROOT_REPO_ID &&
-              deletion.branchName !== expectedBranchName
-            ) {
-              throw new WorktreeBranchChangedError(
-                expectedBranchName,
-                null,
-                WORKSPACE_ROOT_REPO_ID,
-              );
-            }
-          }
-          if (
-            effectiveDeleteBranch === false &&
-            persistedWorktree?.pendingArchiveBranchDeletions !== undefined
-          ) {
-            const cleared = await updateArchiveJournalRow(
-              options.w5Commit,
-              options.workspaceId,
-              options.worktreeId,
-              {
-                kind: 'worktree.archive.journal.clear',
-                workspaceKind: 'multi-repo',
-              },
-            );
-            if (!cleared) {
-              throw new Error(
-                'Cannot safely preserve local branches because their pending deletion journal could not be cleared.',
-              );
-            }
-          }
-
-          const recordPendingBranchDeletion = async (
-            repoId: string,
-            referenceRepoPath: string,
-            branchName: string,
-          ): Promise<void> => {
-            if (!shouldDeleteBranches) return;
-            const alreadyRecorded = pendingBranchDeletions.find(
-              (deletion) => deletion.repoId === repoId,
-            );
-            if (alreadyRecorded) {
-              if (alreadyRecorded.referenceRepoPath !== referenceRepoPath) {
-                throw new Error(
-                  `Cannot safely delete local branch "${alreadyRecorded.branchName}" because repository "${repoId}" no longer matches its pending deletion repository.`,
-                );
-              }
-              if (
-                (await getGitCommonDir(referenceRepoPath)) !==
-                alreadyRecorded.repositoryIdentity
-              ) {
-                throw new Error(
-                  `Cannot safely delete local branch "${alreadyRecorded.branchName}" because repository "${repoId}" no longer matches its pending deletion repository.`,
-                );
-              }
-              if (alreadyRecorded.branchName !== branchName) {
-                throw new Error(
-                  `Cannot safely delete local branch "${alreadyRecorded.branchName}" because repository "${repoId}" changed branches after deletion was confirmed.`,
-                );
-              }
-              return;
-            }
-            if (
-              expectedBranchName &&
-              repoId === WORKSPACE_ROOT_REPO_ID &&
-              branchName !== expectedBranchName
-            ) {
-              throw new Error(
-                `Cannot safely archive the worktree because repository "${repoId}" changed branches after deletion was confirmed for "${expectedBranchName}".`,
-              );
-            }
-            pendingBranchDeletions.push({
-              repoId,
-              referenceRepoPath,
-              repositoryIdentity: await getGitCommonDir(referenceRepoPath),
-              branchName,
-              expectedTip: await resolveRefSha(
-                referenceRepoPath,
-                `refs/heads/${branchName}`,
-              ),
-            });
-          };
-
-          // Members sharing a repository share one checkout and branch: at the
-          // owner's folder, or a member's own folder on a row from before grouping.
-          const checkoutGroups = memberCheckouts(config.repos);
-          const groupBranches = new Map<string, string>();
-          for (const group of checkoutGroups) {
-            let branchName: string | null = null;
-            for (const repoId of group.memberIds) {
-              try {
-                const branch = await getCurrentBranch(
-                  getWorkspaceWorktreeRepoDir(
-                    options.workspaceId,
-                    options.worktreeId,
-                    repoId,
-                  ),
-                );
-                if (branch && branch !== 'HEAD') {
-                  branchName = branch;
-                  break;
-                }
-              } catch {
-                // Worktree may already be gone.
-              }
-            }
-            if (!branchName) continue;
-            groupBranches.set(group.dirName, branchName);
-            for (const repo of config.repos) {
-              if (group.memberIds.includes(repo.id))
-                await recordPendingBranchDeletion(
-                  repo.id,
-                  repo.repoPath,
-                  branchName,
-                );
-            }
-          }
-
-          let rootBranch: string | null = null;
-          let rootBranchIsDetached = false;
-          if (config.sourceRepoPath && referenceRepoPath) {
-            try {
-              const branch = await getCurrentBranch(workspaceRootPath);
-              if (branch === 'HEAD') {
-                rootBranchIsDetached = true;
-              } else if (branch) {
-                rootBranch = branch;
-              }
-            } catch {
-              // Root worktree may already be gone.
-            }
-            if (expectedBranchName && rootBranchIsDetached) {
-              throw new WorktreeBranchChangedError(
-                expectedBranchName,
-                null,
-                WORKSPACE_ROOT_REPO_ID,
-              );
-            }
-            if (rootBranch) {
-              if (expectedBranchName && rootBranch !== expectedBranchName) {
-                throw new WorktreeBranchChangedError(
-                  expectedBranchName,
-                  rootBranch,
-                  WORKSPACE_ROOT_REPO_ID,
-                );
-              }
-              await recordPendingBranchDeletion(
-                WORKSPACE_ROOT_REPO_ID,
-                referenceRepoPath,
-                rootBranch,
-              );
-            }
-          }
-
-          const wtDir = getWorkspaceWorktreeDir(
-            options.workspaceId,
-            options.worktreeId,
-          );
-          const staleTargets = await listUnmanagedWorktreeRepositories(
-            wtDir,
-            config.repos.map((repo) => repo.id),
-          );
-
-          if (shouldDeleteBranches) {
-            if (
-              pendingBranchDeletions.length === 0 &&
-              persistedWorktree?.branchName
-            ) {
-              throw new Error(
-                `Cannot safely delete local branches for "${persistedWorktree.branchName}" because their archived tips were not recorded.`,
-              );
-            }
-            const persisted = await updateArchiveJournalRow(
-              options.w5Commit,
-              options.workspaceId,
-              options.worktreeId,
-              {
-                kind: 'worktree.archive.journal.record',
-                workspaceKind: 'multi-repo',
-                pendingBranchDeletions,
-              },
-            );
-            if (!persisted) {
-              throw new Error(
-                'Cannot safely delete local branches because their archived tips could not be persisted.',
-              );
-            }
-          }
-
-          const includedRepoIds = persistedWorktree?.includedRepoIds;
-          const scopedRepoIds = new Set(
-            memberCheckoutSweep(
-              config.repos,
-              includedRepoIds ?? config.repos.map((repo) => repo.id),
-            ).map((repo) => repo.id),
-          );
-          for (const group of checkoutGroups) {
-            for (const repo of config.repos) {
-              if (!group.memberIds.includes(repo.id)) continue;
-              const repoWorktreePath = getWorkspaceWorktreeRepoDir(
-                options.workspaceId,
-                options.worktreeId,
-                repo.id,
-              );
-              // Explicitly excluded, absent children grant no source cleanup.
-              // Retention's worktreeMissing flag does not cover explicit deletes.
-              if (includedRepoIds && !scopedRepoIds.has(repo.id)) {
-                const childAbsent = await lstat(repoWorktreePath).then(
-                  () => false,
-                  (error: unknown) => {
-                    if (isNodeErrorCode(error, 'ENOENT')) return true;
-                    throw error;
-                  },
-                );
-                if (childAbsent) continue;
-              }
-              warnings.push(
-                ...(await destructiveCall(
-                  'checkout-removal',
-                  safeRemoveWorktree,
-                  repo.repoPath,
-                  repoWorktreePath,
-                  {
-                    workspaceId: options.workspaceId,
-                    worktreeId: options.worktreeId,
-                    repoId: repo.id,
-                  },
-                )),
-              );
-            }
-            const branchToDelete = groupBranches.get(group.dirName);
-            if (branchToDelete && branchDeleter && !shouldDeleteBranches) {
-              await destructiveCall(
-                'branch-deletion',
-                deleteArchivedBranch,
-                branchDeleter,
-                group.repoPath,
-                branchToDelete,
-                false,
-              );
-            }
-          }
-
-          for (const staleTarget of staleTargets) {
-            if (staleTarget.repository.kind === 'linked-worktree') {
-              warnings.push(
-                ...(await destructiveCall(
-                  'checkout-removal',
-                  safeRemoveWorktree,
-                  staleTarget.repository.referenceRepoPath,
-                  staleTarget.path,
-                )),
-              );
-            } else {
-              await destructiveCall(
-                'directory-removal',
-                removePhysicalWorktreeDirectory,
-                staleTarget.path,
-              );
-            }
-          }
-
-          if (referenceRepoPath) {
-            warnings.push(
-              ...(await destructiveCall(
-                'checkout-removal',
-                safeRemoveWorktree,
-                referenceRepoPath,
-                workspaceRootPath,
-                {
-                  workspaceId: options.workspaceId,
-                  worktreeId: options.worktreeId,
-                },
-              )),
-            );
-            if (rootBranch && branchDeleter && !shouldDeleteBranches) {
-              await destructiveCall(
-                'branch-deletion',
-                deleteArchivedBranch,
-                branchDeleter,
-                referenceRepoPath,
-                rootBranch,
-                false,
-              );
-            }
-          } else {
-            if (process.platform === 'win32' && warnings.length === 0) {
-              await destructiveCall(
-                'directory-removal',
-                removeTopLevelWorktreeDirectory,
-                options.workspaceId,
-                options.worktreeId,
-                wtDir,
-              );
-            } else {
-              warnings.push(
-                ...(await destructiveCall(
-                  'directory-removal',
-                  removeTopLevelWorktreeDirectoryWithWarning,
-                  options.workspaceId,
-                  options.worktreeId,
-                  wtDir,
-                )),
-              );
-            }
-          }
-          if (shouldDeleteBranches) {
-            await destructiveCall(
-              'branch-deletion',
-              deletePendingArchivedBranches,
-              pendingBranchDeletions,
-            );
-          }
-          return warnings;
-        }),
-      ]);
-
       return {
-        runtime,
-        turnDiffRepoPaths,
-        deletionUsageRepos,
-        teardownResult,
-        archiveContainer,
+        context: { config, referenceRepoPath, runtime, worktreePath },
+        worktreeMissing: retention.worktreeMissing,
+        ...(container
+          ? {
+              container: {
+                handle: container,
+                view: archiveContainerView(container),
+              },
+            }
+          : {}),
       };
-    } catch (error) {
-      if (localWatcherFenceHeld) {
-        // Defer scheduler initialization until preparation rollback is needed.
-        const { getAppAdvisorWatcherService } =
-          await import('../app-advisor/watchers');
-        await getAppAdvisorWatcherService().releaseLocalScopeFence(
-          options.workspaceId,
-          options.worktreeId,
-        );
-      }
-      consumeSetupCancellationOnError(setupRef, error);
-    }
-  })();
-
-  if (teardownResult.status === 'rejected') {
-    // Defer scheduler initialization until a failed teardown needs rollback.
-    const { getAppAdvisorWatcherService } =
-      await import('../app-advisor/watchers');
-    await getAppAdvisorWatcherService().releaseLocalScopeFence(
-      options.workspaceId,
-      options.worktreeId,
-    );
-  }
-  throwRejectedTeardown(setupRef, teardownResult);
-  // Keep auxiliary cleanup behind the same teardown commit point as the
-  // single-repo flow so a failed delete remains safely retryable.
-  const [cleanupResult, turnDiffCleanupResult] =
-    await runWithCapturedWorktreeKeys(captured, () =>
-      settleEach([
-        destructiveCall(
-          'pipeline-cleanup',
-          cleanupWorktreePipelines,
-          options.workspaceId,
-          options.worktreeId,
-          runtime,
-          {
-            ...(archiveContainer
-              ? {
-                  relocateArtifactsTo: getArchivedContainerExecutionsDir(
-                    options.workspaceId,
-                    containerId,
-                  ),
-                  archiveCaptureExecutor: (executionId, input): Promise<void> =>
-                    copyArchivedPipelinePayloadWithWorker({
-                      projectId: options.workspaceId,
-                      containerId,
-                      expectedCreatedAt: archiveContainer.manifest.createdAt,
-                      executionId,
-                      input,
-                    }),
-                }
-              : {}),
-          },
-        ),
-        settleAll(
-          turnDiffRepoPaths.map((repoPath) =>
-            destructiveCleanup('turn-diff-cleanup', () =>
-              cleanupPersistedTurnDiffTreeRefs(
-                repoPath,
-                options.workspaceId,
-                options.worktreeId,
-              ),
-            ),
-          ),
-        ).then(() => undefined),
-      ]),
-    );
-  const cleanup = await finalizeArchiveCleanup({
-    w5Commit: options.w5Commit,
-    workspaceId: options.workspaceId,
-    worktreeId: options.worktreeId,
-    containerId,
-    mode,
-    liveServices: options.liveServices,
-    setupRef,
-    persistedWorktree,
-    captured,
-    remainingWorktreeOrder: options.remainingWorktreeOrder,
-    expectedRemainingWorktreeOrder: options.expectedRemainingWorktreeOrder,
-    cleanupResult,
-    turnDiffCleanupResult,
-    teardownResult,
-    archiveContainer,
-    onArchiveDeletionCommitted: options.onArchiveDeletionCommitted,
-  });
-
-  if (deletionUsageRepos) {
-    recordCompletedWorktreeDeletionUsage({
+    },
+    // Read in prepare, before the container, where the multi-repo body read it.
+    deleteBranchOnArchive: () => Promise.resolve(deleteBranchOnArchive),
+    cancelWatcherScope: withAppAdvisorWatchers((watchers, target) =>
+      watchers.cancelLocalScope(target.workspaceId, target.worktreeId),
+    ),
+    releaseWatcherFence: withAppAdvisorWatchers((watchers, target) =>
+      watchers.releaseLocalScopeFence(target.workspaceId, target.worktreeId),
+    ),
+  };
+  return archiveMultiRepoWorktreeInCore(
+    {
+      host,
+      capture: electronArchiveCapturePort,
+      steps: ambientDestructiveSteps,
+    },
+    {
       workspaceId: options.workspaceId,
       worktreeId: options.worktreeId,
-      createdAt: persistedWorktree?.createdAt ?? options.expectedCreatedAt,
-      repos: deletionUsageRepos,
-    });
-  }
-
-  return { success: true, ...cleanup };
+      containerId: options.containerId ?? options.worktreeId,
+      host: options,
+      row,
+      ...(runAutoArchiveTeardown
+        ? { runTeardown: runAutoArchiveTeardown }
+        : {}),
+      expectedCreatedAt: options.expectedCreatedAt,
+      expectedLastTouchedAt: options.expectedLastTouchedAt,
+      revalidateAutoArchivePolicy: options.revalidateAutoArchivePolicy,
+      expectedBranchName: options.expectedBranchName,
+      expectedAutoArchiveBranches: options.expectedAutoArchiveBranches,
+      resumeRecordedBranchDeletion: options.resumeRecordedBranchDeletion,
+      deleteBranch: options.deleteBranch,
+      requireArchivedContainer: options.requireArchivedContainer,
+    },
+  );
 }
 
 export async function archiveMultiRepoWorktree(
@@ -7630,7 +7099,7 @@ export async function archiveMultiRepoWorktree(
     /** Internal needs-repair rollback only; never set from a request. */
     allowMissingRow?: boolean;
     expectedLastTouchedAt?: string;
-    runAutoArchiveTeardown?: () => Promise<void>;
+    runAutoArchiveTeardown?: (executionId: string) => Promise<void>;
     revalidateAutoArchivePolicy?: () => Promise<{
       deleteBranch?: boolean;
     }>;
@@ -7855,7 +7324,10 @@ export async function aggregateMultiRepoDiffStats(
         pushed,
       ] = await settleAll([
         readDiffStats(entry, effectiveBaseBranch.branch ?? undefined).catch(
-          () => ({ insertions: 0, deletions: 0 }),
+          (error: unknown) => {
+            rethrowGitReadOutage(error);
+            return { insertions: 0, deletions: 0 };
+          },
         ),
         getCurrentBranchDisplayName(entry.repoPath).catch(() => 'unknown'),
         hasCommitsAhead(
@@ -8047,6 +7519,7 @@ async function computeWorktreeStats(
           worktreePath,
           options,
         ).catch((error: unknown) => {
+          rethrowGitReadOutage(error);
           // An unreadable `repos/` fails the repository listing; the health
           // check already reported it, so the row keeps that issue (CAN-7114).
           if (healthIssue?.code === 'unreadable') return null;
@@ -8226,6 +7699,7 @@ async function computeAndCacheWorktreeStats(
     generation,
     mode,
     inputIdentity,
+    readDiffStats,
   );
   const existing = worktreeStatsInFlight.get(inFlightKey);
   if (existing) {
@@ -8351,24 +7825,21 @@ export async function getWorktreeStats(
     return validCached.result;
   }
 
+  const pending = (
+    freshness: 'fresh-remote' | 'fresh-local',
+  ): Promise<DiffStatsBatchResponseItem> | undefined =>
+    worktreeStatsInFlight.get(
+      worktreeStatsInFlightKey(
+        identityKey,
+        generation,
+        freshness,
+        inputIdentity,
+        options?.readDiffStats,
+      ),
+    );
   const compatibleInFlight =
     mode === 'stale-ok'
-      ? (worktreeStatsInFlight.get(
-          worktreeStatsInFlightKey(
-            identityKey,
-            generation,
-            'fresh-remote',
-            inputIdentity,
-          ),
-        ) ??
-        worktreeStatsInFlight.get(
-          worktreeStatsInFlightKey(
-            identityKey,
-            generation,
-            'fresh-local',
-            inputIdentity,
-          ),
-        ))
+      ? (pending('fresh-remote') ?? pending('fresh-local'))
       : undefined;
 
   if (mode === 'stale-ok' && validCached) {
@@ -8495,7 +7966,12 @@ async function getAvailableWorktreeDiffStatsOnly(
           const baseBranch =
             worktree.trackedRepoBaseBranches?.[repository.repoId] ??
             (await resolveLocalBase(repository.repoPath, repository.repoId));
-          return readDiffStats(repository, baseBranch).catch(() => null);
+          return readDiffStats(repository, baseBranch).catch(
+            (error: unknown) => {
+              rethrowGitReadOutage(error);
+              return null;
+            },
+          );
         },
       );
       const successful = results.filter(

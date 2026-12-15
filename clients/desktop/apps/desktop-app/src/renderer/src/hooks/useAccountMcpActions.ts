@@ -12,6 +12,11 @@ import {
 } from '@canopy/ui-shared/lib';
 import { useRef, useState } from 'react';
 import { noteAccountMcpConnectedHere } from '@/lib/accountMcpConnectedHere';
+import { resolveIpcOperationFailure } from '@/lib/ipc-operation-failure';
+import {
+  removeCancelledConnection,
+  type CancelledRemovalState,
+} from '../../../shared/account-mcp-cancel-cleanup';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
   AccountMcpConnectionError,
@@ -23,6 +28,7 @@ import type {
   AccountMcpSecretSource,
   McpServerIndexEntry,
   StartAccountMcpConnectionRequest,
+  StartAccountMcpConnectionResponse,
 } from '@canopy/execution-engine/types/mcp-servers';
 import type { SecretValueInput } from '@canopy/execution-engine/types/stored-secrets';
 
@@ -58,6 +64,19 @@ interface PendingConnection {
   readonly written: Promise<void>;
   /** Failures its discard reported, so a canceller can tell it did. */
   discardReports: number;
+  /** A cancelled removal left unresolved, which later cleanups only refresh. */
+  readonly cancelledRemoval: CancelledRemovalState;
+}
+/**
+ * A custom start the cloud answered whose new row was never found: the list
+ * that finds it failed (a daemon outage, say). A retry of the same URL under
+ * the same account finds and binds that row instead of starting again.
+ */
+interface UnboundCustomStart {
+  readonly customUrl: string;
+  readonly accountId: string | undefined;
+  readonly knownIds: ReadonlySet<string>;
+  readonly result: StartAccountMcpConnectionResponse;
 }
 export type AccountMcpErrorOperation = 'connect' | 'disconnect' | 'promote';
 export interface AccountMcpConnectOptions {
@@ -247,6 +266,7 @@ export function useAccountMcpActions(
   refresh: () => Promise<void>,
 ): AccountMcpActions {
   const flows = useRef(new Map<string, PendingConnection>());
+  const unbound = useRef(new Map<string, UnboundCustomStart>());
   const observationRevision = useRef(0);
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
   const [failure, setFailure] = useState<{
@@ -269,15 +289,18 @@ export function useAccountMcpActions(
         : { message, code, key, connectionKey, operation },
     );
   const updatePending = (): void => setPending(new Set(flows.current.keys()));
-  const disconnect = async (
+  // Whether the row was signed out, whatever the panel still observes.
+  const signOut = async (
     id: string,
     onFailure?: (message: string) => void,
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     const revision = observationRevision.current;
     setError(null);
+    let signedOut = false;
     try {
       await window.mcpServers.disconnectAccountConnection(id);
-      if (revision !== observationRevision.current) return;
+      signedOut = true;
+      if (revision !== observationRevision.current) return true;
       await refresh();
     } catch {
       if (revision === observationRevision.current) {
@@ -286,15 +309,18 @@ export function useAccountMcpActions(
         onFailure?.(message);
       }
     }
+    return signedOut;
+  };
+  const disconnect = async (
+    id: string,
+    onFailure?: (message: string) => void,
+  ): Promise<void> => {
+    await signOut(id, onFailure);
   };
   const revoke = (flow: PendingConnection, id: string): Promise<void> =>
     flow.cancelled
       ? (async (): Promise<void> => {
-          let failed = false;
-          await disconnect(id, (): void => {
-            failed = true;
-          });
-          if (failed) flow.releasePromise = undefined;
+          if (!(await signOut(id))) flow.releasePromise = undefined;
         })()
       : window.mcpServers.disconnectAccountConnection(id).catch((): void => {
           // A caller's own failure is what the abandoned start reports.
@@ -338,16 +364,45 @@ export function useAccountMcpActions(
       }
       if (id === undefined) return;
     }
-    try {
-      await window.mcpServers.removeAccountConnection(
-        id,
-        flow.cancelled ? undefined : { unlessConnected: true },
-      );
-    } catch (error) {
-      reportClientAppError(error);
-      flow.discardReports += 1;
-      if (flow.cancelled) await revoke(flow, id);
+    if (!flow.cancelled) {
+      try {
+        await window.mcpServers.removeAccountConnection(id, {
+          unlessConnected: true,
+        });
+        return;
+      } catch (error) {
+        reportClientAppError(error);
+        flow.discardReports += 1;
+      }
+      // A Cancel made while the abandon was in flight shares this cleanup.
+      // The abandon may still have taken effect, so it is the flow's removal
+      // left unresolved: refresh, and sign the row out only if still listed.
+      if (!flow.cancelled) return;
+      flow.cancelledRemoval.uncertainRemovalId = id;
     }
+    const removedId = id;
+    const cleanup = await removeCancelledConnection(
+      removedId,
+      flow.cancelledRemoval,
+      {
+        remove: async (): Promise<void> => {
+          await window.mcpServers.removeAccountConnection(removedId, undefined);
+        },
+        failure: (error) => {
+          reportClientAppError(error);
+          flow.discardReports += 1;
+          return resolveIpcOperationFailure(error);
+        },
+        list: () => window.mcpServers.listAccountConnections(),
+        // A failed sign-out keeps the removal unresolved: no later cleanup
+        // sends it again, each one refreshes and signs out if still listed.
+        disconnect: async (): Promise<void> => {
+          if (!(await signOut(removedId)))
+            throw new Error('Could not disconnect.');
+        },
+      },
+    );
+    if (cleanup === 'unresolved') flow.releasePromise = undefined;
   };
   // Share an in-flight/successful revocation; a failure must allow Retry.
   const release = async (flow: PendingConnection): Promise<void> => {
@@ -406,6 +461,7 @@ export function useAccountMcpActions(
       cancelled: false,
       observing: true,
       discardReports: 0,
+      cancelledRemoval: {},
       done,
       serverKey,
       configId: configId ?? 'default',
@@ -461,16 +517,25 @@ export function useAccountMcpActions(
         ...(options.browser ? { browser: options.browser } : {}),
       };
       const customUrl = serverKey ? undefined : options.customUrl;
+      const kept = customUrl ? unbound.current.get(key) : undefined;
+      const resumed =
+        kept &&
+        kept.customUrl === customUrl &&
+        kept.accountId === expectedAccountId
+          ? kept
+          : undefined;
       // A browser sign-in answers with only its URL, and a new custom
       // connection's key is minted by the cloud, so the new row is found by
       // diffing the account's connections around the start.
-      const knownIds = customUrl
-        ? new Set(
-            (await window.mcpServers.listAccountConnections()).map(
-              (connection): string => connection.id,
-            ),
-          )
-        : undefined;
+      const knownIds =
+        resumed?.knownIds ??
+        (customUrl
+          ? new Set(
+              (await window.mcpServers.listAccountConnections()).map(
+                (connection): string => connection.id,
+              ),
+            )
+          : undefined);
       const request: StartAccountMcpConnectionRequest = serverKey
         ? {
             serverKey,
@@ -491,7 +556,10 @@ export function useAccountMcpActions(
           };
       if (!flow.observing) return undefined;
       if (flow.cancelled) return await rollBack();
-      const result = await window.mcpServers.startAccountConnection(request);
+      // Never started twice: a kept start is found again, not resent.
+      const result =
+        resumed?.result ??
+        (await window.mcpServers.startAccountConnection(request));
       if (!flow.observing) return undefined;
       if ('error' in result)
         throw new AccountMcpConnectionError(
@@ -511,7 +579,13 @@ export function useAccountMcpActions(
         );
       let connection: AccountMcpConnectionSummary | undefined;
       if ('connection' in result) connection = result.connection;
-      else if (knownIds) {
+      else if (customUrl && knownIds) {
+        unbound.current.set(key, {
+          customUrl,
+          accountId: expectedAccountId,
+          knownIds,
+          result,
+        });
         const created = (
           await window.mcpServers.listAccountConnections()
         ).filter(
@@ -523,6 +597,7 @@ export function useAccountMcpActions(
             (candidate): boolean =>
               candidate.displayName === options.displayName,
           ) ?? (created.length === 1 ? created[0] : undefined);
+        unbound.current.delete(key);
       } else {
         const index = await window.mcpServers.loadIndex();
         connection = index.servers.find(

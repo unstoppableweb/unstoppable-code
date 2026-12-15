@@ -2,7 +2,7 @@ import {
   selectHomeCapabilityOverlay,
   mergeHomeCapabilityOverlay,
   isHomeOnlyCapabilityOverlay,
-} from './home-overlay';
+} from '@canopy/desktop-shared/node/agent/delegation/home-overlay';
 
 import { pluginDefaultsWorkspaceId } from '../../plugins/plugin-defaults-revision';
 import type { AccountProxyQuotaWait } from '../../account-proxy/quota-wait';
@@ -13,31 +13,29 @@ import {
   assertOpenCodeSelectionAvailable,
   type OpenCodeSelection,
 } from '../../opencode/selection';
-import type { OpenCodeDelegationPreparation } from './opencode-runner';
+import type { OpenCodeDelegationPreparation } from '@canopy/core-runtime/node/agent/providers/opencode';
 import type { CopilotAccount } from '@canopy/desktop-shared/types';
 import { getRawCopilotModelId } from '@canopy/execution-engine/lib/copilot-models';
 import { COPILOT_RUNTIME_VERSION } from '@canopy/desktop-shared/node/copilot/runtime-metadata';
 import { readCopilotAccount } from '../../copilot/connection';
-import type { CopilotDelegationPreparation } from './copilot-runner';
+import type { CopilotDelegationPreparation } from '@canopy/core-runtime/node/agent/providers/copilot';
 import { getRawCursorModelId } from '@canopy/execution-engine/lib/cursor-models';
 import { CURSOR_RUNTIME_VERSION } from '@canopy/desktop-shared/node/cursor/runtime-metadata';
 import { prepareCursorProfileDirectory } from '@canopy/desktop-shared/node/cursor/profile-directory';
 import type { CursorTurnGates } from '@canopy/desktop-shared/node/cursor/turn-driver';
 import { readCursorAccount } from '../../cursor/connection';
 import { readPreferencesFile } from '../../lib/preferences-store';
-import type { CursorDelegationPreparation } from './cursor-runner';
+import type { CursorDelegationPreparation } from '@canopy/core-runtime/node/agent/providers/cursor';
 import { getRawAntigravityModelId } from '@canopy/execution-engine/lib/antigravity-models';
 import { ANTIGRAVITY_RUNTIME_VERSION } from '@canopy/desktop-shared/node/antigravity/runtime-metadata';
 import { isAntigravityConnectionEnabled } from '../../antigravity/connection';
 import {
   ANTIGRAVITY_DELEGATE_MODEL_REQUIRED,
   antigravityChildAdmission,
-  antigravityDelegateRawModel,
-} from '../../antigravity/delegation-admission';
-import {
   antigravityChildCapabilityRefusal,
+  antigravityDelegateRawModel,
   type AntigravityDelegationPreparation,
-} from './antigravity-runner';
+} from '@canopy/core-runtime/node/agent/providers/antigravity';
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
@@ -98,9 +96,9 @@ import {
 } from '@canopy/desktop-shared/types';
 import type { ThreadStartParams } from '@canopy/execution-engine/node/codex-runtime/generated/v2/ThreadStartParams';
 import { resolveAnthropicMockEnvOverride } from '@canopy/execution-engine/node/e2e-mock-env';
-import type { AgentSessionOptions } from '../types';
+import type { AgentSessionOptions } from '@canopy/core-runtime/node/agent/session';
 import { resolveSessionWorkOwner } from '../work-owner';
-import { buildChatSessionKey } from '../session-key';
+import { buildChatSessionKey } from '@canopy/core-runtime/node/agent/session';
 import {
   resolveDelegationModel,
   resumeDelegationModel,
@@ -139,7 +137,7 @@ import {
   DelegationCapabilityReloadController,
   DelegationCapabilityReloadFailure,
   type DelegationCapabilityReloadHost,
-} from './capability-reload';
+} from '@canopy/desktop-shared/node/agent/delegation/capability-reload';
 import {
   createDelegateDeferredToolsSource,
   type DelegateDeferredToolsSource,
@@ -149,8 +147,8 @@ import {
   DelegationAgentCapabilityError,
   delegationAgentCapabilityError,
   delegationCapabilitySkipReason,
-} from './agent-capability-error';
-import { DelegationCapabilityCache } from './capability-cache';
+} from '@canopy/desktop-shared/node/agent/delegation/agent-capability-error';
+import { DelegationCapabilityCache } from '@canopy/desktop-shared/node/agent/delegation/capability-cache';
 import { loadDelegationCapabilityCatalog } from './capability-catalog';
 import {
   discoverDelegationCapabilityChoices,
@@ -173,16 +171,16 @@ import {
   delegatedClaudeConfigDirectory,
   resolveAmbientClaudePluginIds,
   resolveAutoLoadedClaudeModPluginIds,
-} from './claude-settings';
+} from '@canopy/execution-engine/node/claude/claude-settings';
 import { isCodeGraphAvailableForWorkspace } from '../../lib/code-graph-availability';
 import {
   DELEGATED_CLAUDE_SETTING_SOURCES,
   type ClaudeDelegationPreparation,
 } from './claude-runner';
-import type { CodexDelegationPreparation } from './codex-runner';
+import type { CodexDelegationPreparation } from '@canopy/desktop-shared/node/agent/providers/codex/codex-runner';
 import { getMcpHttpProxyService } from '../../mcp/http-proxy-service';
 import { getCodexRuntimeService } from '../../codex/runtime-service';
-import { getDesktopCodexCapabilityStore } from '../../codex/capability-store';
+import { getDesktopCodexCapabilityStore } from '@canopy/core-runtime/node/agent/providers/codex';
 
 /** Process-level Codex arguments for the restricted delegation worker. No
  * Windows sandbox level is selected: on Windows the worker runs without an OS

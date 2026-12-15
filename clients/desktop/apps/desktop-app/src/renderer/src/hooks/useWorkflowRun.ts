@@ -40,7 +40,8 @@ export function useWorkflowRun(
         ? {
             read: () =>
               window.api.activity.readWorkflowRun({ transcriptDir, runId }),
-            retryOnError: false,
+            // Local reads route through core-daemon, which can restart transiently.
+            retryOnError: true,
           }
         : null;
     }, [transcriptDir, runId, pairedChat]);

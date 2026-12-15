@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 
 /** Approved pseudonymous joins, not anonymization. Never pass an email here. */
 export function invitationReference(
-  domain: 'organization' | 'teammate_share' | 'teammate_share_grant',
+  domain: 'organization',
   serverId: string,
 ): string {
   if (typeof serverId !== 'string' || serverId.length === 0)

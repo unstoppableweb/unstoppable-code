@@ -12,7 +12,7 @@ import {
   getCanopyDataDir,
   getCanopySecureDataDir,
 } from '@canopy/execution-engine/canopy-paths';
-import type { CodexDelegationPreparation } from './codex-runner';
+import type { CodexDelegationPreparation } from '@canopy/core-runtime/node/agent/providers/codex';
 import { logMainProcessWarn } from '../../lib/main-process-logging';
 
 /**

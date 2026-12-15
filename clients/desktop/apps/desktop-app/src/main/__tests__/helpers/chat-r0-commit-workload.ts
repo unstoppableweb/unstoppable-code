@@ -168,6 +168,8 @@ export const ELSEWHERE: Record<
   'tail-quarantined': 'recovery only: reached by reopening a dropped image',
   'echo-quarantined': 'recovery only (CAN-6902 final-form echo golden)',
   'tail-truncated': 'recovery only: reached by reopening a dropped image',
+  'checkpoint-live-segments-written':
+    'large live index only (CAN-9870 chat-delta-journal-replay-equivalence golden)',
   'catalog-temp-written': 'promotion (format 4 promotion qualification)',
   'catalog-temp-synced': 'promotion (format 4 promotion qualification)',
   'segment-temp-written': 'promotion (format 4 promotion qualification)',
@@ -213,6 +215,58 @@ export function crashCases(format: Format): CrashCase[] {
   for (const boundary of CHECKPOINT[format])
     result.push({ format, step: 'end', boundary, image: 'kept' });
   return result;
+}
+
+/**
+ * How each format 4 boundary of a kept crash case is proven against a writer
+ * in its own process: SIGKILLed there by the always-run golden, or proven by
+ * the image copy alone. A SIGKILL keeps the page cache, so a dropped image
+ * (lost unsynced bytes) has no killed counterpart. Each record boundary is
+ * killed; the turn's end is killed at its last checkpoint boundary only, to
+ * bound the golden's runtime. A boundary added to RECORD or to format 4's
+ * CHECKPOINT fails to compile until it is placed here. In-app SIGKILL, POSIX.
+ */
+export const KILLED_PROOF: Record<
+  (typeof RECORD)[number] | (typeof CHECKPOINT)['format 4'][number],
+  'killed' | 'image copy only'
+> = {
+  'record-written': 'killed',
+  'record-synced': 'killed',
+  'checkpoint-transcripts-applied': 'image copy only',
+  'checkpoint-metadata-staged': 'image copy only',
+  'checkpoint-publishing-marked': 'image copy only',
+  'checkpoint-descriptors-published': 'image copy only',
+  'checkpoint-registries-published': 'image copy only',
+  'checkpoint-catalog-published': 'image copy only',
+  'checkpoint-indexes-published': 'image copy only',
+  'checkpoint-journal-rotated': 'image copy only',
+  'checkpoint-removed-parents': 'image copy only',
+  'marker-removed': 'killed',
+};
+
+/** Every kept format 4 crash case, each a candidate for a killed writer. */
+export function keptCrashCases(): CrashCase[] {
+  return crashCases('format 4').filter((crash) => crash.image === 'kept');
+}
+
+function isKilledProofBoundary(
+  boundary: string,
+): boundary is keyof typeof KILLED_PROOF {
+  return Object.hasOwn(KILLED_PROOF, boundary);
+}
+
+/** How a kept format 4 crash case is proven, or undefined if unplaced. */
+export function killedProof(
+  crash: CrashCase,
+): (typeof KILLED_PROOF)[keyof typeof KILLED_PROOF] | undefined {
+  return isKilledProofBoundary(crash.boundary)
+    ? KILLED_PROOF[crash.boundary]
+    : undefined;
+}
+
+/** The kept format 4 crash cases the always-run golden kills a writer at. */
+export function killedCrashCases(): CrashCase[] {
+  return keptCrashCases().filter((crash) => killedProof(crash) === 'killed');
 }
 
 export interface Observed {
@@ -448,6 +502,95 @@ export async function expectCrashImage(
   expect(commit.applied).toBe(recovered === acknowledged);
   expect(commit.revision).toBe(acknowledged + 1);
   expect(await retried.observe()).toEqual(expected[acknowledged + 1]);
+}
+
+/** A writer in its own process, driven step by step and killed with SIGKILL. */
+export interface R0KillableWriter {
+  /** Sends step `index`; resolves with its reply, rejects if the writer dies first. */
+  send(
+    index: number,
+  ): Promise<{ step: number; revision: number; applied: boolean }>;
+  /** Resolves with the boundary once the writer pauses there. */
+  readonly paused: Promise<string>;
+  /** SIGKILLs the writer and waits for it to exit. */
+  kill(): Promise<void>;
+}
+
+/** Starts a format 4 writer over `at` that pauses at one step's boundary. */
+export interface R0KillableWriterHost {
+  start(options: {
+    at: string;
+    pauseStep: string;
+    pauseAt: DeltaJournalBoundary;
+  }): Promise<R0KillableWriter>;
+}
+
+/**
+ * Runs the workload through a writer in its own process, pauses it at the
+ * case's boundary, SIGKILLs it there and reopens what it left on disk. A kept
+ * image is the state a SIGKILL leaves: the in-flight step was never
+ * acknowledged, yet its bytes reached the file, so it reopens whole. The
+ * reopened scope holds every acknowledged step and the in-flight one, a
+ * second reopen changes no byte, and a same-key retry is already applied.
+ */
+export async function expectKilledImage(
+  root: string,
+  crash: CrashCase,
+  expected: readonly Observed[],
+  killed: R0KillableWriterHost,
+  reopen: R0WriterHost = inAppWriterHost,
+): Promise<void> {
+  expect(crash).toMatchObject({ format: 'format 4', image: 'kept' });
+  const live = join(root, 'killed');
+  const stepIndex = STEPS.findIndex((step) => step.id === crash.step);
+  expect(stepIndex).toBeGreaterThan(0);
+  const writer = await killed.start({
+    at: live,
+    pauseStep: crash.step,
+    pauseAt: crash.boundary,
+  });
+  let acknowledged = 0;
+  for (let index = 0; index < stepIndex; index += 1) {
+    const reply = await writer.send(index);
+    expect(reply).toEqual({ step: index, revision: index + 1, applied: true });
+    acknowledged = reply.revision;
+  }
+  expect(acknowledged).toBe(stepIndex);
+  const pending = writer.send(stepIndex);
+  pending.catch(() => undefined);
+  const repliedFirst = pending.then(
+    (reply): never => {
+      throw new Error(
+        `${crash.step} replied at revision ${reply.revision} before pausing at ${crash.boundary}`,
+      );
+    },
+    (): Promise<never> => new Promise<never>(() => undefined),
+  );
+  expect(await Promise.race([writer.paused, repliedFirst])).toBe(
+    crash.boundary,
+  );
+  await writer.kill();
+  await expect(pending).rejects.toThrow(/without replying/);
+
+  const recovered = acknowledged + 1;
+  const first = reopen.open(live, 'format 4');
+  expect(await first.observe()).toEqual(expected[recovered]);
+  expect(first.lifecycle()).toBe('ready');
+  expect(await first.holds(crash.step)).toBe(true);
+  await first.drain();
+  const settled = await treeDigests(live, readPopulatedCache);
+
+  const second = reopen.open(live, 'format 4');
+  expect(await second.observe()).toEqual(expected[recovered]);
+  await second.drain();
+  expect(await treeDigests(live, readPopulatedCache)).toEqual(settled);
+
+  const retried = reopen.open(live, 'format 4');
+  const commit = await retried.command(STEPS[stepIndex]);
+  expect(commit.applied).toBe(false);
+  expect(commit.revision).toBe(recovered);
+  expect(await retried.observe()).toEqual(expected[recovered]);
+  await retried.drain();
 }
 
 /** Whether `promise` settles once pending I/O callbacks have run. */

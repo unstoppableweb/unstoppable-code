@@ -69,65 +69,34 @@ import { resolveSecureDataDir } from '@canopy/core-runtime/node/secure-data-dir'
 import { daemonName, type CanopyRuntimeMode } from '@canopy/protocol/brand';
 import {
   CanopyRuntimeDescriptorSchema,
-  CORE_CLIENT_WINDOW_INSTRUCTION_DEFINITIONS,
-  CORE_CLOUD_ACCOUNT_CUSTODY_INSTRUCTION_DEFINITIONS,
-  CORE_CLOUD_ACCOUNT_CUSTODY_QUERY_DEFINITIONS,
-  CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS,
-  CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS,
   CORE_CONFIG_DOCUMENT_QUERY_DEFINITIONS,
-  CORE_EXECUTION_STREAMS,
-  CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS,
-  CORE_MEMORY_MAINTENANCE_QUERY_DEFINITIONS,
-  CORE_PLAN_QUERY_DEFINITIONS,
-  CORE_QUERY_DEFINITIONS,
+  CORE_CONFIG_QUERY_DEFINITIONS,
+  CORE_HOOK_CONFIG_INSTRUCTION_DEFINITIONS,
+  CORE_HOOK_CONFIG_QUERY_DEFINITIONS,
   CORE_RUNTIME_CLAIM_OWNER_CODES,
+  CORE_SEARCH_QUERY_DEFINITIONS,
   CORE_RUNTIME_OWNER_INSTRUCTIONS,
-  CORE_SCRIPT_DEFINITION_INSTRUCTIONS,
   CORE_TRANSPORT_QUERY_DEFINITIONS,
-  CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
-  CORE_TRANSPORT_STREAM_DEFINITIONS,
-  CORE_WORKSPACE_RECORDS_INSTRUCTION_DEFINITIONS,
-  CORE_WORKSPACE_RECORDS_QUERY_DEFINITIONS,
-  OPERATION_INSTRUCTION_DEFINITIONS,
-  OPERATION_QUERY_DEFINITIONS,
-  OPERATION_STREAM_DEFINITIONS,
-  PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
-  PIPELINE_DEFINITION_QUERY_DEFINITIONS,
-  WORKER_CODE_GRAPH_INSTRUCTION_DEFINITIONS,
-  WORKER_CODE_GRAPH_READ_QUERY_DEFINITIONS,
-  WORKER_PIPELINE_INSTRUCTION_DEFINITIONS,
-  WORKER_PIPELINE_QUERY_DEFINITIONS,
-  WORKER_PIPELINE_STREAM_DEFINITIONS,
-  WORKER_CODE_GRAPH_STREAM_DEFINITIONS,
-  WORKER_QUERY_DEFINITIONS,
-  WORKER_GIT_FACT_QUERY_DEFINITIONS,
-  WORKER_FILESYSTEM_ENTRY_INSTRUCTION_DEFINITIONS,
-  WORKER_GIT_BRANCH_REF_INSTRUCTION_DEFINITIONS,
-  WORKER_GIT_BRANCH_WRITE_INSTRUCTION_DEFINITIONS,
-  WORKER_GIT_COMMIT_PUSH_INSTRUCTION_DEFINITIONS,
-  WORKER_GIT_MERGE_INSTRUCTION_DEFINITIONS,
-  WORKER_GIT_SYNC_WRITE_INSTRUCTION_DEFINITIONS,
-  WORKER_STREAM_DEFINITIONS,
-  WORKER_SCRIPT_INSTRUCTION_DEFINITIONS,
-  WORKER_SCRIPT_QUERY_DEFINITIONS,
-  CORE_SCRIPT_DEFINITION_QUERIES,
-  CORE_PULL_REQUEST_QUERY_DEFINITIONS,
-  CORE_PULL_REQUEST_MERGE_QUEUE_QUERY_DEFINITIONS,
-  CORE_WORKSPACE_INSTRUCTIONS_QUERIES,
-  CORE_INITIATED_WORK_SOURCE_QUERIES,
-  ANNOTATION_INSTRUCTION_DEFINITIONS,
-  ANNOTATION_QUERY_DEFINITIONS,
-  CORE_ARCHIVE_QUERY_DEFINITIONS,
-  CORE_CATALOG_SOURCE_QUERY_DEFINITIONS,
-  WORKER_SCRIPT_STREAM_DEFINITIONS,
-  WORKER_TERMINAL_INSTRUCTION_DEFINITIONS,
-  WORKER_TERMINAL_QUERY_DEFINITIONS,
-  WORKER_TERMINAL_RECORD_INSTRUCTION_DEFINITIONS,
-  WORKER_TERMINAL_RECORD_LIFECYCLE_INSTRUCTION_DEFINITIONS,
-  WORKER_TERMINAL_RECORD_QUERY_DEFINITIONS,
-  WORKER_TERMINAL_SESSION_INSTRUCTION_DEFINITIONS,
-  WORKER_TERMINAL_EVENTS_STREAM_DEFINITIONS,
-  WORKER_TERMINAL_STREAM_DEFINITIONS,
+  CORE_WORKSPACE_LOCAL_REPOSITORY_QUERY_DEFINITIONS,
+  CORE_WORKTREE_ACTIVITY_QUERY_DEFINITIONS,
+  CORE_PANEL_LAYOUT_INSTRUCTION_DEFINITIONS,
+  CORE_PANEL_LAYOUT_QUERY_DEFINITIONS,
+  CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS,
+  CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS,
+  CORE_APPROVAL_RULES_INSTRUCTION_DEFINITIONS,
+  CORE_APPROVAL_RULES_QUERY_DEFINITIONS,
+  CORE_AGENT_SHARING_INSTRUCTION_DEFINITIONS,
+  CORE_AGENT_SHARING_QUERY_DEFINITIONS,
+  CORE_AGENT_SHARING_STREAM_DEFINITIONS,
+  CORE_AGENT_DEFERRED_TOOLS_QUERY_DEFINITIONS,
+  CORE_AGENT_DEFERRED_TOOLS_INSTRUCTION_DEFINITIONS,
+  CORE_AGENT_DEFERRED_TOOLS_HOST_INSTRUCTION_DEFINITIONS,
+  CORE_AGENT_DEFERRED_TOOLS_HOST_STREAM_DEFINITIONS,
+  CORE_AGENT_PROCESS_PIDS_QUERY_DEFINITIONS,
+  CORE_AGENT_PROCESS_PIDS_INSTRUCTION_DEFINITIONS,
+  WORKER_AGENT_PROVIDER_QUERY_DEFINITIONS,
+  CORE_WORKSPACE_REPO_RULES_INSTRUCTIONS,
+  CORE_WORKSPACE_REPO_RULES_QUERIES,
 } from '@canopy/protocol/canopy-core';
 import {
   getResolvedCanopyDataDir,
@@ -142,273 +111,157 @@ import type {
   ElectronDaemonOwnerClient,
   ELECTRON_DAEMON_OWNER_DEFINITIONS,
 } from './electron-daemon-owner';
+import {
+  ELECTRON_DAEMON_BASE_DEFINITIONS,
+  ELECTRON_DAEMON_BASE_STREAMS,
+  ELECTRON_DAEMON_RUNTIME_READS_QUERIES,
+  ELECTRON_DAEMON_CHAT_READ_QUERIES,
+  ELECTRON_DAEMON_CHAT_INSTRUCTIONS,
+  ELECTRON_DAEMON_CHAT_EVENTS_STREAMS,
+  ELECTRON_DAEMON_CHAT_LIFECYCLE_INSTRUCTIONS,
+  ELECTRON_DAEMON_CHAT_SCOPE_INSTRUCTIONS,
+  ELECTRON_DAEMON_DELEGATION_CONTROL_INSTRUCTIONS,
+  ELECTRON_DAEMON_MEMORY_TOOLS_DEFINITIONS,
+  ELECTRON_DAEMON_MEMORY_CONSOLIDATION_RUN_INSTRUCTIONS,
+  ELECTRON_DAEMON_CATALOG_AND_AGENT_QUERIES,
+  ELECTRON_DAEMON_CATALOG_AND_PR_INSTRUCTIONS,
+  type ElectronDaemonWorkspaceRepositoryAddInstructions,
+  ELECTRON_DAEMON_WORKSPACE_REPOSITORY_ADD_INSTRUCTIONS,
+  ELECTRON_DAEMON_WORKSPACE_PLUGINS_AND_SCRIPTS_INSTRUCTIONS,
+  ELECTRON_DAEMON_WORKSPACE_SETTINGS_INSTRUCTIONS,
+} from './electron-daemon-definitions/electron-daemon-lanes';
 
 declare const __CANOPY_WINDOWS_PROCESS_SOURCE_PATH__: string | undefined;
 
-export const ELECTRON_DAEMON_DEFINITIONS = {
+type ElectronDaemonBaseStreams = typeof ELECTRON_DAEMON_BASE_STREAMS;
+/**
+ * Worker-plane agent provider platform support on core-daemon (CAN-9909).
+ * Composed through a named type so the client's definition type stays serializable (TS7056).
+ */
+const ELECTRON_DAEMON_AGENT_PROVIDER_QUERIES = {
+  'worker.agent.provider.platform.get':
+    WORKER_AGENT_PROVIDER_QUERY_DEFINITIONS[
+      'worker.agent.provider.platform.get'
+    ],
+};
+type ElectronDaemonBaseDefinitions = typeof ELECTRON_DAEMON_BASE_DEFINITIONS;
+type ElectronDaemonMemoryToolsDefinitions =
+  typeof ELECTRON_DAEMON_MEMORY_TOOLS_DEFINITIONS;
+export const ELECTRON_DAEMON_DEFINITIONS: {
+  readonly queries: ElectronDaemonBaseDefinitions['queries'] &
+    typeof CORE_APPROVAL_RULES_QUERY_DEFINITIONS &
+    typeof CORE_HOOK_CONFIG_QUERY_DEFINITIONS &
+    typeof CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS &
+    typeof CORE_CONFIG_QUERY_DEFINITIONS &
+    typeof CORE_CONFIG_DOCUMENT_QUERY_DEFINITIONS &
+    typeof CORE_SEARCH_QUERY_DEFINITIONS &
+    typeof ELECTRON_DAEMON_CHAT_READ_QUERIES &
+    typeof CORE_WORKTREE_ACTIVITY_QUERY_DEFINITIONS &
+    typeof CORE_PANEL_LAYOUT_QUERY_DEFINITIONS &
+    typeof CORE_AGENT_SHARING_QUERY_DEFINITIONS &
+    typeof CORE_AGENT_DEFERRED_TOOLS_QUERY_DEFINITIONS &
+    typeof CORE_AGENT_PROCESS_PIDS_QUERY_DEFINITIONS &
+    typeof CORE_WORKSPACE_LOCAL_REPOSITORY_QUERY_DEFINITIONS &
+    typeof ELECTRON_DAEMON_CATALOG_AND_AGENT_QUERIES &
+    typeof ELECTRON_DAEMON_RUNTIME_READS_QUERIES &
+    typeof CORE_WORKSPACE_REPO_RULES_QUERIES &
+    ElectronDaemonMemoryToolsDefinitions['queries'] &
+    typeof ELECTRON_DAEMON_AGENT_PROVIDER_QUERIES;
+  readonly instructions: ElectronDaemonBaseDefinitions['instructions'] &
+    typeof CORE_AGENT_SHARING_INSTRUCTION_DEFINITIONS &
+    typeof CORE_AGENT_DEFERRED_TOOLS_INSTRUCTION_DEFINITIONS &
+    typeof CORE_AGENT_DEFERRED_TOOLS_HOST_INSTRUCTION_DEFINITIONS &
+    typeof CORE_AGENT_PROCESS_PIDS_INSTRUCTION_DEFINITIONS &
+    typeof ELECTRON_DAEMON_CHAT_INSTRUCTIONS &
+    typeof ELECTRON_DAEMON_DELEGATION_CONTROL_INSTRUCTIONS &
+    typeof CORE_APPROVAL_RULES_INSTRUCTION_DEFINITIONS &
+    typeof CORE_HOOK_CONFIG_INSTRUCTION_DEFINITIONS &
+    typeof CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS &
+    typeof ELECTRON_DAEMON_WORKSPACE_SETTINGS_INSTRUCTIONS &
+    ElectronDaemonWorkspaceRepositoryAddInstructions &
+    typeof ELECTRON_DAEMON_WORKSPACE_PLUGINS_AND_SCRIPTS_INSTRUCTIONS &
+    typeof ELECTRON_DAEMON_CATALOG_AND_PR_INSTRUCTIONS &
+    ElectronDaemonMemoryToolsDefinitions['instructions'] &
+    typeof ELECTRON_DAEMON_MEMORY_CONSOLIDATION_RUN_INSTRUCTIONS &
+    typeof ELECTRON_DAEMON_CHAT_LIFECYCLE_INSTRUCTIONS &
+    typeof ELECTRON_DAEMON_CHAT_SCOPE_INSTRUCTIONS &
+    typeof CORE_WORKSPACE_REPO_RULES_INSTRUCTIONS &
+    typeof CORE_PANEL_LAYOUT_INSTRUCTION_DEFINITIONS;
+  readonly streams: ElectronDaemonBaseStreams &
+    typeof CORE_AGENT_SHARING_STREAM_DEFINITIONS &
+    typeof CORE_AGENT_DEFERRED_TOOLS_HOST_STREAM_DEFINITIONS &
+    ElectronDaemonMemoryToolsDefinitions['streams'] &
+    typeof ELECTRON_DAEMON_CHAT_EVENTS_STREAMS;
+} = {
   queries: {
-    ...CORE_TRANSPORT_QUERY_DEFINITIONS,
-    // Only the Files reads the opt-in route has a daemon path for (CAN-4305,
-    // CAN-5509); its selection set decides which ones leave.
-    'worker.filesystem.roots.list':
-      WORKER_QUERY_DEFINITIONS['worker.filesystem.roots.list'],
-    'worker.filesystem.directory.list':
-      WORKER_QUERY_DEFINITIONS['worker.filesystem.directory.list'],
-    'worker.filesystem.file.read':
-      WORKER_QUERY_DEFINITIONS['worker.filesystem.file.read'],
-    'worker.filesystem.search':
-      WORKER_QUERY_DEFINITIONS['worker.filesystem.search'],
-    'worker.filesystem.link.resolve':
-      WORKER_QUERY_DEFINITIONS['worker.filesystem.link.resolve'],
-    // CAN-5501: typed client; macOS and Linux select it (DAEMON_GIT_PRODUCTION_SELECTION); needs worker.git.read.
-    'worker.git.branch.list':
-      WORKER_QUERY_DEFINITIONS['worker.git.branch.list'],
-    // CAN-4729: worktree health on macOS and Linux, codes only.
-    'worker.git.worktree.health.get':
-      WORKER_QUERY_DEFINITIONS['worker.git.worktree.health.get'],
-    // CAN-4729: changed files on macOS and Linux, revision 3 only.
-    'worker.git.diff.get': WORKER_QUERY_DEFINITIONS['worker.git.diff.get'],
-    // CAN-4729: the GitHub slug's recorded remote read on macOS and Linux.
-    'worker.git.remote.get': WORKER_QUERY_DEFINITIONS['worker.git.remote.get'],
-    // CAN-6803: the merge base and branch publication facts on macOS and Linux.
-    ...WORKER_GIT_FACT_QUERY_DEFINITIONS,
-    // W6g's record port (CAN-5528): served only by a W5 qualification daemon,
-    // so production's manifest refuses each call capability_unavailable.
-    ...CORE_WORKSPACE_RECORDS_QUERY_DEFINITIONS,
-    // Default eligible local renderer summary reads (CAN-5719).
-    'worker.codeGraph.query':
-      WORKER_CODE_GRAPH_READ_QUERY_DEFINITIONS['worker.codeGraph.query'],
-    // Eligible agent status reads and steering language checks (CAN-5093).
-    'worker.codeGraph.status.get':
-      WORKER_CODE_GRAPH_READ_QUERY_DEFINITIONS['worker.codeGraph.status.get'],
-    'worker.codeGraph.languages.validate':
-      WORKER_CODE_GRAPH_READ_QUERY_DEFINITIONS[
-        'worker.codeGraph.languages.validate'
-      ],
-    // Orphaned Claude terminals after a main crash (CAN-5097).
-    'worker.terminal.list':
-      WORKER_TERMINAL_QUERY_DEFINITIONS['worker.terminal.list'],
-    // The worktree terminal record's history (CAN-7051); a daemon without it
-    // is not used for records.
-    ...WORKER_TERMINAL_RECORD_QUERY_DEFINITIONS,
-    // Eligible local window workflows without model steps (CAN-5086).
-    'worker.pipeline.execution.get':
-      WORKER_PIPELINE_QUERY_DEFINITIONS['worker.pipeline.execution.get'],
-    // Merged with Electron main's own runs on macOS and Linux.
-    'worker.pipeline.execution.list':
-      WORKER_PIPELINE_QUERY_DEFINITIONS['worker.pipeline.execution.list'],
-    // Script run reads: each key's latest run, one run, and an orphaned
-    // run's group members for a Force stop's confirmation (CAN-7663).
-    'worker.script.execution.get':
-      WORKER_SCRIPT_QUERY_DEFINITIONS['worker.script.execution.get'],
-    'worker.script.execution.list':
-      WORKER_SCRIPT_QUERY_DEFINITIONS['worker.script.execution.list'],
-    'worker.script.execution.groupMembers':
-      WORKER_SCRIPT_QUERY_DEFINITIONS['worker.script.execution.groupMembers'],
-    // Script definition reads of workspace targets (CAN-7973).
-    'core.script.definition.list':
-      CORE_SCRIPT_DEFINITION_QUERIES['core.script.definition.list'],
-    'core.script.definition.get':
-      CORE_SCRIPT_DEFINITION_QUERIES['core.script.definition.get'],
-    // Pull request reads outside a projection (CAN-4109).
-    'core.pullRequest.get':
-      CORE_PULL_REQUEST_QUERY_DEFINITIONS['core.pullRequest.get'],
-    'core.pullRequest.list':
-      CORE_PULL_REQUEST_QUERY_DEFINITIONS['core.pullRequest.list'],
-    'core.pullRequest.mergeQueue.get':
-      CORE_PULL_REQUEST_MERGE_QUEUE_QUERY_DEFINITIONS[
-        'core.pullRequest.mergeQueue.get'
-      ],
-    // CAN-5092 S1a: typing only; production daemons do not serve operation
-    // records, so the manifest refuses each call capability_unavailable.
-    ...OPERATION_QUERY_DEFINITIONS,
-    // CAN-5092 S1b: typing only; production daemons do not serve workflow
-    // definitions, so the manifest refuses each call capability_unavailable.
-    ...PIPELINE_DEFINITION_QUERY_DEFINITIONS,
-    // CAN-6997: typing only until account authority activation is selected;
-    // a daemon not holding the account refuses each call.
-    ...CORE_CLOUD_ACCOUNT_CUSTODY_QUERY_DEFINITIONS,
-    // CAN-7991: typing only; no daemon serves the preferences document until
-    // the CAN-5722 flip, so the manifest refuses each call.
+    ...ELECTRON_DAEMON_BASE_DEFINITIONS.queries,
+    // Approval rules list and default-mode resolution (CAN-3166).
+    ...CORE_APPROVAL_RULES_QUERY_DEFINITIONS,
+    ...CORE_HOOK_CONFIG_QUERY_DEFINITIONS,
+    ...CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS,
+    // CAN-3166: read-only `core.config.get` routed on macOS, Linux, and
+    // Windows via daemon-config-read-route.ts; `CORE_CONFIG_DOCUMENT_QUERY_DEFINITIONS`
+    // supports `daemon-preferences-route.ts` once CAN-8422 activates.
+    ...CORE_CONFIG_QUERY_DEFINITIONS,
     ...CORE_CONFIG_DOCUMENT_QUERY_DEFINITIONS,
-    // Canonical workspace list and get where W5 is the daemon's (CAN-8809).
-    'core.workspace.list': CORE_QUERY_DEFINITIONS['core.workspace.list'],
-    'core.workspace.get': CORE_QUERY_DEFINITIONS['core.workspace.get'],
-    // Eligible local detected-plan list reads.
-    'core.plan.detected.list':
-      CORE_PLAN_QUERY_DEFINITIONS['core.plan.detected.list'],
-    // Eligible local tracked plan reads.
-    'core.plan.list': CORE_PLAN_QUERY_DEFINITIONS['core.plan.list'],
-    'core.plan.get': CORE_PLAN_QUERY_DEFINITIONS['core.plan.get'],
-    // Eligible local memory snapshot list reads (CAN-9056).
-    'core.memory.snapshot.list':
-      CORE_MEMORY_MAINTENANCE_QUERY_DEFINITIONS['core.memory.snapshot.list'],
-    // Eligible local workspace instruction reads (CAN-8801).
-    'core.workspace.instructions.get':
-      CORE_WORKSPACE_INSTRUCTIONS_QUERIES['core.workspace.instructions.get'],
-    // Eligible local hook source reads (CAN-9076).
-    'core.initiatedWork.source.get':
-      CORE_INITIATED_WORK_SOURCE_QUERIES['core.initiatedWork.source.get'],
-    // Eligible local annotation document and thread reads (CAN-4735).
-    ...ANNOTATION_QUERY_DEFINITIONS,
-    // Eligible local archived container lists (CAN-4098).
-    'core.archive.container.list':
-      CORE_ARCHIVE_QUERY_DEFINITIONS['core.archive.container.list'],
-    // The plugin cache's source list for main's own callers (CAN-9057).
-    ...CORE_CATALOG_SOURCE_QUERY_DEFINITIONS,
+    // Chat search query served by the daemon chat host once CAN-7085 flips agent-host ownership (CAN-9913 7.9h).
+    ...CORE_SEARCH_QUERY_DEFINITIONS,
+    ...ELECTRON_DAEMON_CHAT_READ_QUERIES,
+    // Read-only worktree activity entities (plans, scripts, hooks, workflows, summary) (CAN-9912).
+    ...CORE_WORKTREE_ACTIVITY_QUERY_DEFINITIONS,
+    // Default panel layout templates and per-worktree layout mode reads (CAN-9905).
+    ...CORE_PANEL_LAYOUT_QUERY_DEFINITIONS,
+    // Shared custom Agent queries on core-daemon (CAN-9909).
+    ...CORE_AGENT_SHARING_QUERY_DEFINITIONS,
+    // Deferred tools search query on core-daemon (CAN-9909).
+    ...CORE_AGENT_DEFERRED_TOOLS_QUERY_DEFINITIONS,
+    // Electron main's Claude CLI and Codex app-server PID records (CAN-9909).
+    ...CORE_AGENT_PROCESS_PIDS_QUERY_DEFINITIONS,
+    // Add-repository local reads (CAN-9912).
+    ...CORE_WORKSPACE_LOCAL_REPOSITORY_QUERY_DEFINITIONS,
+    ...ELECTRON_DAEMON_CATALOG_AND_AGENT_QUERIES,
+    ...ELECTRON_DAEMON_RUNTIME_READS_QUERIES,
+    // Repository rules reads, and the apply instruction that writes
+    // workspace_repo_rules (CAN-9912).
+    ...CORE_WORKSPACE_REPO_RULES_QUERIES,
+    ...ELECTRON_DAEMON_MEMORY_TOOLS_DEFINITIONS.queries,
+    ...ELECTRON_DAEMON_AGENT_PROVIDER_QUERIES,
   },
   instructions: {
-    // CAN-5908: typing only; no production entry route is selected.
-    ...WORKER_FILESYSTEM_ENTRY_INSTRUCTION_DEFINITIONS,
-    // CAN-4731: the Git writes the daemon grants this desktop's proven peer;
-    // DAEMON_GIT_WRITE_PRODUCTION_SELECTION decides which ones leave.
-    ...WORKER_GIT_BRANCH_WRITE_INSTRUCTION_DEFINITIONS,
-    ...WORKER_GIT_BRANCH_REF_INSTRUCTION_DEFINITIONS,
-    ...WORKER_GIT_SYNC_WRITE_INSTRUCTION_DEFINITIONS,
-    ...WORKER_GIT_COMMIT_PUSH_INSTRUCTION_DEFINITIONS,
-    ...WORKER_GIT_MERGE_INSTRUCTION_DEFINITIONS,
-    ...CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS,
-    // CAN-6997: provisioning the daemon's own account from this app's
-    // sign-in; typing only until account authority is selected.
-    'core.integration.cloudAccount.provision':
-      CORE_CLOUD_ACCOUNT_CUSTODY_INSTRUCTION_DEFINITIONS[
-        'core.integration.cloudAccount.provision'
-      ],
-    ...CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
-    ...CORE_WORKSPACE_RECORDS_INSTRUCTION_DEFINITIONS,
-    // Eligible local window terminals (CAN-5088).
-    ...WORKER_TERMINAL_INSTRUCTION_DEFINITIONS,
-    ...WORKER_TERMINAL_SESSION_INSTRUCTION_DEFINITIONS,
-    // The worktree terminal record (CAN-7051).
-    ...WORKER_TERMINAL_RECORD_INSTRUCTION_DEFINITIONS,
-    ...WORKER_TERMINAL_RECORD_LIFECYCLE_INSTRUCTION_DEFINITIONS,
-    // Window tickets and terminal grants for this app's own windows
-    // (CAN-8068); a daemon without them keeps every window on main's relay.
-    ...CORE_CLIENT_WINDOW_INSTRUCTION_DEFINITIONS,
-    // Annotation writes, which only a daemon the rows make file_annotations'
-    // writer serves; no build's rows do yet (CAN-4735).
-    ...ANNOTATION_INSTRUCTION_DEFINITIONS,
-    // Main's own hook pauses, which the daemon grants this app's proven peer
-    // only (CAN-8885); DAEMON_HOOK_PAUSE_PLATFORMS decides where they leave.
-    'core.worktree.hooks.setPaused':
-      CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[
-        'core.worktree.hooks.setPaused'
-      ],
-    // Main's own hook settings saves, which the daemon grants this app's
-    // proven peer only (CAN-4413); DAEMON_HOOK_SETTINGS_PLATFORMS decides
-    // where they leave.
-    'core.workspace.hooks.update':
-      CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[
-        'core.workspace.hooks.update'
-      ],
-    // And its renderer worktree builds (CAN-5089).
-    'worker.codeGraph.build':
-      WORKER_CODE_GRAPH_INSTRUCTION_DEFINITIONS['worker.codeGraph.build'],
-    // Worktree cleanup ends the worktree's daemon builds (CAN-5089).
-    'worker.codeGraph.builds.cancel':
-      WORKER_CODE_GRAPH_INSTRUCTION_DEFINITIONS[
-        'worker.codeGraph.builds.cancel'
-      ],
-    // Eligible local window workflows without model steps (CAN-5086).
-    'worker.pipeline.execution.start':
-      WORKER_PIPELINE_INSTRUCTION_DEFINITIONS[
-        'worker.pipeline.execution.start'
-      ],
-    'worker.pipeline.execution.cancel':
-      WORKER_PIPELINE_INSTRUCTION_DEFINITIONS[
-        'worker.pipeline.execution.cancel'
-      ],
-    // The merged generation queue (CAN-5628).
-    'worker.codeGraph.buildQueue.update':
-      WORKER_CODE_GRAPH_INSTRUCTION_DEFINITIONS[
-        'worker.codeGraph.buildQueue.update'
-      ],
-    // The merged generation queue (CAN-5628).
-    'worker.codeGraph.build.cancel':
-      WORKER_CODE_GRAPH_INSTRUCTION_DEFINITIONS[
-        'worker.codeGraph.build.cancel'
-      ],
-    // Eligible local renderer script runs (CAN-5087).
-    'worker.script.execute':
-      WORKER_SCRIPT_INSTRUCTION_DEFINITIONS['worker.script.execute'],
-    'worker.script.execution.cancel':
-      WORKER_SCRIPT_INSTRUCTION_DEFINITIONS['worker.script.execution.cancel'],
-    // A finished run's clear, keyed (CAN-7663).
-    'worker.script.execution.clear':
-      WORKER_SCRIPT_INSTRUCTION_DEFINITIONS['worker.script.execution.clear'],
-    'worker.script.execution.stop':
-      WORKER_SCRIPT_INSTRUCTION_DEFINITIONS['worker.script.execution.stop'],
-    // Eligible local script definition writes (CAN-7973).
-    'core.script.definition.upsert':
-      CORE_SCRIPT_DEFINITION_INSTRUCTIONS['core.script.definition.upsert'],
-    'core.script.definition.delete':
-      CORE_SCRIPT_DEFINITION_INSTRUCTIONS['core.script.definition.delete'],
-    // CAN-5092 S1a: typing only, as the operation record queries.
-    ...OPERATION_INSTRUCTION_DEFINITIONS,
-    // CAN-5092 S1b: typing only, as the definition queries. No import: it is
-    // not on the interface authority list.
-    'core.pipeline.definition.upsert':
-      PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS[
-        'core.pipeline.definition.upsert'
-      ],
-    'core.pipeline.definition.delete':
-      PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS[
-        'core.pipeline.definition.delete'
-      ],
-    'core.pipeline.definition.duplicate':
-      PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS[
-        'core.pipeline.definition.duplicate'
-      ],
-    'core.pipeline.definition.setEnabled':
-      PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS[
-        'core.pipeline.definition.setEnabled'
-      ],
-    'core.pipeline.definition.remote.set':
-      PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS[
-        'core.pipeline.definition.remote.set'
-      ],
-    'core.pipeline.definition.remote.clear':
-      PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS[
-        'core.pipeline.definition.remote.clear'
-      ],
-    // CAN-7991: typing only, as the document queries. The owner writes go
-    // over the owner connection alone.
-    'core.config.document.update':
-      CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS[
-        'core.config.document.update'
-      ],
+    ...ELECTRON_DAEMON_BASE_DEFINITIONS.instructions,
+    // Shared custom Agent mutations and host-request responses on core-daemon (CAN-9909).
+    ...CORE_AGENT_SHARING_INSTRUCTION_DEFINITIONS,
+    // Deferred tools load and host-request responses on core-daemon (CAN-9909).
+    ...CORE_AGENT_DEFERRED_TOOLS_INSTRUCTION_DEFINITIONS,
+    ...CORE_AGENT_DEFERRED_TOOLS_HOST_INSTRUCTION_DEFINITIONS,
+    // Electron main's PID record replaces (CAN-9909).
+    ...CORE_AGENT_PROCESS_PIDS_INSTRUCTION_DEFINITIONS,
+    ...ELECTRON_DAEMON_CHAT_INSTRUCTIONS,
+    ...ELECTRON_DAEMON_DELEGATION_CONTROL_INSTRUCTIONS,
+    // Approval rule mutations and per-chat mode transitions (CAN-3166).
+    ...CORE_APPROVAL_RULES_INSTRUCTION_DEFINITIONS,
+    ...CORE_HOOK_CONFIG_INSTRUCTION_DEFINITIONS,
+    ...CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS,
+    ...ELECTRON_DAEMON_WORKSPACE_SETTINGS_INSTRUCTIONS,
+    ...ELECTRON_DAEMON_WORKSPACE_REPOSITORY_ADD_INSTRUCTIONS,
+    ...ELECTRON_DAEMON_WORKSPACE_PLUGINS_AND_SCRIPTS_INSTRUCTIONS,
+    ...ELECTRON_DAEMON_CATALOG_AND_PR_INSTRUCTIONS,
+    ...ELECTRON_DAEMON_MEMORY_TOOLS_DEFINITIONS.instructions,
+    ...ELECTRON_DAEMON_MEMORY_CONSOLIDATION_RUN_INSTRUCTIONS,
+    ...ELECTRON_DAEMON_CHAT_LIFECYCLE_INSTRUCTIONS,
+    ...ELECTRON_DAEMON_CHAT_SCOPE_INSTRUCTIONS,
+    ...CORE_WORKSPACE_REPO_RULES_INSTRUCTIONS,
+    // Default panel layout templates and per-worktree layout mode writes (CAN-9905).
+    ...CORE_PANEL_LAYOUT_INSTRUCTION_DEFINITIONS,
   },
   streams: {
-    // CAN-5908: typing only; CAN-4730 owns watch route selection.
-    'worker.filesystem.watch':
-      WORKER_STREAM_DEFINITIONS['worker.filesystem.watch'],
-    'core.runtime.events':
-      CORE_TRANSPORT_STREAM_DEFINITIONS['core.runtime.events'],
-    // W5e: served only by a W5 qualification daemon; production's manifest
-    // lacks it, so the subscriber never attaches there.
-    'core.events.subscribe':
-      CORE_TRANSPORT_STREAM_DEFINITIONS['core.events.subscribe'],
-    ...WORKER_TERMINAL_STREAM_DEFINITIONS,
-    // Main's terminal status (CAN-8071); never on a renderer relay.
-    ...WORKER_TERMINAL_EVENTS_STREAM_DEFINITIONS,
-    ...WORKER_SCRIPT_STREAM_DEFINITIONS,
-    // The daemon's execution status for the resource monitor (CAN-5690);
-    // a daemon without it refuses the stream and the monitor goes on alone.
-    'core.execution.status.events':
-      CORE_EXECUTION_STREAMS['core.execution.status.events'],
-    // Eligible local window workflows without model steps (CAN-5086).
-    'worker.pipeline.execution.events':
-      WORKER_PIPELINE_STREAM_DEFINITIONS['worker.pipeline.execution.events'],
-    // The merged generation queue (CAN-5628).
-    'worker.codeGraph.buildQueue.events':
-      WORKER_CODE_GRAPH_STREAM_DEFINITIONS[
-        'worker.codeGraph.buildQueue.events'
-      ],
-    // Worktree build status in main's windows (CAN-9073).
-    'worker.codeGraph.events':
-      WORKER_CODE_GRAPH_STREAM_DEFINITIONS['worker.codeGraph.events'],
-    // CAN-5092 S1a: typing only, as the operation record queries.
-    ...OPERATION_STREAM_DEFINITIONS,
+    ...ELECTRON_DAEMON_BASE_STREAMS,
+    // Shared custom Agent reverse host-request stream on core-daemon (CAN-9909).
+    ...CORE_AGENT_SHARING_STREAM_DEFINITIONS,
+    // Deferred tools reverse host-request stream on core-daemon (CAN-9909).
+    ...CORE_AGENT_DEFERRED_TOOLS_HOST_STREAM_DEFINITIONS,
+    ...ELECTRON_DAEMON_MEMORY_TOOLS_DEFINITIONS.streams,
+    ...ELECTRON_DAEMON_CHAT_EVENTS_STREAMS,
   },
 };
 type D = typeof ELECTRON_DAEMON_DEFINITIONS;
@@ -462,13 +315,19 @@ export interface ElectronDaemonHostInputs {
   readonly w5?: { readonly beforeSpawn?: CanopyDaemonBeforeSpawn };
   /**
    * Trusted composition only (CAN-9055): what a migration launch
-   * authenticates the daemon by. Production has no source yet and passes none.
+   * authenticates the daemon by, from packagedDaemonMigration(); none means
+   * no migration launch.
    */
   readonly migration?: {
     readonly peerIdentity: PeerIdentityServices;
     readonly expected: MigrationDaemonExpectation;
   };
 }
+
+/** Host composition: `migration` is required so a caller that drops it fails to compile. */
+export type ElectronDaemonHostComposition = ElectronDaemonHostInputs & {
+  readonly migration: ElectronDaemonHostInputs['migration'];
+};
 const unavailable = (
   message: string,
   details?: Readonly<Record<string, string | number>>,
@@ -530,6 +389,30 @@ function e2eCloudAccountEnvironment(
     ...(fixture ? { CANOPY_E2E_DAEMON_CLOUD_ACCOUNT: '1' } : {}),
     ...(process.env.CANOPY_E2E_CLOUD_BASE_URL
       ? { CANOPY_E2E_CLOUD_BASE_URL: process.env.CANOPY_E2E_CLOUD_BASE_URL }
+      : {}),
+    // CAN-9905: the daemon runs the feature flag evaluator, so E2E flag
+    // overrides, the local LaunchDarkly fixture and the local-only and
+    // self-host profile selectors reach it. Non-secret.
+    ...(process.env.CANOPY_E2E_LOCAL_ONLY === '1'
+      ? { CANOPY_E2E_LOCAL_ONLY: '1' }
+      : {}),
+    ...(process.env.CANOPY_E2E_SELF_HOST === '1'
+      ? { CANOPY_E2E_SELF_HOST: '1' }
+      : {}),
+    ...(process.env.CANOPY_E2E_CLIENT_FEATURE_FLAGS
+      ? {
+          CANOPY_E2E_CLIENT_FEATURE_FLAGS:
+            process.env.CANOPY_E2E_CLIENT_FEATURE_FLAGS,
+        }
+      : {}),
+    ...(process.env.CANOPY_E2E_LABS_EXPERIMENTS
+      ? { CANOPY_E2E_LABS_EXPERIMENTS: process.env.CANOPY_E2E_LABS_EXPERIMENTS }
+      : {}),
+    ...(process.env.CANOPY_E2E_LAUNCHDARKLY_BASE_URL
+      ? {
+          CANOPY_E2E_LAUNCHDARKLY_BASE_URL:
+            process.env.CANOPY_E2E_LAUNCHDARKLY_BASE_URL,
+        }
       : {}),
     ...(fixture &&
     os === 'linux' &&
@@ -598,7 +481,7 @@ function deviceKeySource(): ReturnType<typeof createMigrationDeviceKeySource> {
 
 /** Uses the H1 shared launch policy and the staged opaque native ownership adapter. */
 export async function createElectronDaemonHost(
-  inputs: ElectronDaemonHostInputs = {},
+  inputs: ElectronDaemonHostComposition,
 ): Promise<{
   authorityId: string;
   /** The realpath of the data root the daemon serves; revisions hash it. */
@@ -617,7 +500,7 @@ export async function createElectronDaemonHost(
      * CAN-6986: takes over the published daemon from its dead owner. `send`
      * hands the daemon a fresh secret over an ordinary connection; once it
      * accepts, this launch owns that daemon. Throws `send`'s refusal. Absent
-     * where this launch cannot take over: Windows, or no identity of its own.
+     * where this launch cannot take over: no identity of its own.
      */
     readonly claim?: (
       signal: AbortSignal,
@@ -788,18 +671,45 @@ export async function createElectronDaemonHost(
         throw unavailable('Core endpoint alias is not private.');
       });
   };
+  const address = platform.endpoints.address({
+    dataRoot,
+    endpointName: 'core',
+  });
+  // CAN-5771 D19: every spawn, Windows included, gets a fresh owner secret on
+  // its private stdin pipe.
+  const ownerCredential = createDaemonOwnerCredential();
+  // CAN-6986: this process's identity goes with the owner secret, so a
+  // reopened desktop can take over the daemon once this process is gone.
+  // Windows sends it too; its daemon authorizes the takeover by pipe token.
+  // Reused below by the startup claim port so macOS startup does not fork
+  // redundant `/bin/ps` calls for this process's own immutable PID (CAN-9913).
+  const ownerSelf = await platform.supervision.inspectProcess({
+    pid: process.pid,
+  });
+  const ownerHandover =
+    ownerSelf.state === 'running'
+      ? {
+          process: { pid: process.pid, startIdentity: ownerSelf.startIdentity },
+        }
+      : undefined;
   let claims: Promise<CanopyStartupClaimPort> | undefined;
   const claimPort = (): Promise<CanopyStartupClaimPort> => {
     claims ??= (async (): Promise<CanopyStartupClaimPort> => {
-      const self = await platform.supervision.inspectProcess({
-        pid: process.pid,
-      });
+      const self =
+        ownerSelf.state === 'running'
+          ? ownerSelf
+          : await platform.supervision.inspectProcess({
+              pid: process.pid,
+            });
       if (self.state !== 'running')
         throw unavailable('Core launcher process identity is unverifiable.');
       return createCanopyStartupClaimPort({
         dataRoot,
         owner: { pid: process.pid, startIdentity: self.startIdentity },
         inspectProcess: async (pid, signal) => {
+          signal?.throwIfAborted();
+          if (pid === process.pid)
+            return { kind: 'alive', startIdentity: self.startIdentity };
           const state = await platform.supervision.inspectProcess({
             pid,
             signal,
@@ -816,25 +726,6 @@ export async function createElectronDaemonHost(
     });
     return claims;
   };
-  const address = platform.endpoints.address({
-    dataRoot,
-    endpointName: 'core',
-  });
-  // CAN-5771 D19: every macOS and Linux spawn gets a fresh owner secret;
-  // Windows spawns keep today's handoff.
-  const ownerCredential =
-    os !== 'win32' ? createDaemonOwnerCredential() : undefined;
-  // CAN-6986: this process's identity goes with the owner secret, so a
-  // reopened desktop can take over the daemon once this process is gone.
-  const ownerSelf = ownerCredential
-    ? await platform.supervision.inspectProcess({ pid: process.pid })
-    : undefined;
-  const ownerHandover =
-    ownerSelf?.state === 'running'
-      ? {
-          process: { pid: process.pid, startIdentity: ownerSelf.startIdentity },
-        }
-      : undefined;
   const beforeSpawn = inputs.w5?.beforeSpawn;
   const ownedChildren = createOwnedChildServices({
     os,
@@ -940,7 +831,7 @@ export async function createElectronDaemonHost(
     ...(os !== 'win32' && {
       claim: createRecoverableCanopyStartupClaim(claimPort),
     }),
-    ...(ownerCredential && { ownerCredential }),
+    ownerCredential,
     ...(ownerHandover && { ownerHandover }),
   });
   /** Verifies the runtime around one connection; closes it when the second check fails. */
@@ -948,6 +839,8 @@ export async function createElectronDaemonHost(
     C extends { readonly signal: AbortSignal; close(): Promise<void> },
   >(signal: AbortSignal, open: () => Promise<C>): Promise<C> {
     await launch.verifyRuntime(signal);
+    // A W5 recovery that began meanwhile aborted the signal: open nothing.
+    signal.throwIfAborted();
     const client = await open();
     try {
       await launch.verifyRuntime(signal);
@@ -968,13 +861,13 @@ export async function createElectronDaemonHost(
           connectCanopyClient({
             onListenerError: reportDaemonListenerError,
             ...options,
-            desktopPeerProof: ownerCredential?.peerProof(launch.dataRootHash),
+            desktopPeerProof: ownerCredential.peerProof(launch.dataRootHash),
           }),
       );
     },
     owner: {
       async isSpawnedDaemon(signal): Promise<boolean> {
-        const spawned = ownerCredential?.spawnedPid() ?? null;
+        const spawned = ownerCredential.spawnedPid();
         if (spawned === null) return false;
         const parsed = CanopyRuntimeDescriptorSchema.safeParse(
           await launch.ports.descriptor.read(signal),
@@ -990,44 +883,40 @@ export async function createElectronDaemonHost(
         );
       },
       hasSpawned(): boolean {
-        return (ownerCredential?.spawnedPid() ?? null) !== null;
+        return ownerCredential.spawnedPid() !== null;
       },
-      ...(ownerCredential &&
-        ownerHandover && {
-          async claim(signal, send): Promise<void> {
-            const parsed = CanopyRuntimeDescriptorSchema.safeParse(
-              await launch.ports.descriptor.read(signal),
-            );
-            if (!parsed.success)
-              throw unavailable('The background service is not running.');
-            try {
-              await send(ownerCredential.candidate());
-            } catch (error) {
-              // A typed refusal means the daemon kept its owner; anything else
-              // may have been accepted, so the candidate is kept for the retry.
-              if (claimRefused(error)) ownerCredential.discardCandidate();
-              throw error;
-            }
-            ownerCredential.adoptCandidate({ pid: parsed.data.pid });
-          },
-          connectClaim(options): Promise<ElectronDaemonClaimClient> {
-            return verifiedConnect(
-              options.signal ?? new AbortController().signal,
-              () =>
-                connectCanopyClient({
-                  onListenerError: reportDaemonListenerError,
-                  ...options,
-                  definitions: ELECTRON_DAEMON_CLAIM_DEFINITIONS,
-                }),
-            );
-          },
-        }),
-      connect(options): Promise<ElectronDaemonOwnerClient> {
-        const credential = ownerCredential;
-        if (!credential)
-          return Promise.reject(
-            unavailable("This app is not the background service's owner."),
+      // CAN-6986: Windows too; its daemon reads the claimant from the pipe
+      // client's token, as POSIX reads the socket's kernel credentials.
+      ...(ownerHandover && {
+        async claim(signal, send): Promise<void> {
+          const parsed = CanopyRuntimeDescriptorSchema.safeParse(
+            await launch.ports.descriptor.read(signal),
           );
+          if (!parsed.success)
+            throw unavailable('The background service is not running.');
+          try {
+            await send(ownerCredential.candidate());
+          } catch (error) {
+            // A typed refusal means the daemon kept its owner; anything else
+            // may have been accepted, so the candidate is kept for the retry.
+            if (claimRefused(error)) ownerCredential.discardCandidate();
+            throw error;
+          }
+          ownerCredential.adoptCandidate({ pid: parsed.data.pid });
+        },
+        connectClaim(options): Promise<ElectronDaemonClaimClient> {
+          return verifiedConnect(
+            options.signal ?? new AbortController().signal,
+            () =>
+              connectCanopyClient({
+                onListenerError: reportDaemonListenerError,
+                ...options,
+                definitions: ELECTRON_DAEMON_CLAIM_DEFINITIONS,
+              }),
+          );
+        },
+      }),
+      connect(options): Promise<ElectronDaemonOwnerClient> {
         return verifiedConnect(
           options.signal ?? new AbortController().signal,
           () =>
@@ -1035,7 +924,7 @@ export async function createElectronDaemonHost(
               onListenerError: reportDaemonListenerError,
               ...options,
               ownerProof: (connectionId) =>
-                credential.prove(connectionId, launch.dataRootHash),
+                ownerCredential.prove(connectionId, launch.dataRootHash),
             }),
         );
       },

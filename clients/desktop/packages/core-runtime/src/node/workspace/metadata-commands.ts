@@ -69,6 +69,18 @@ export interface CoreWorkspaceMetadataCall {
   readonly idempotencyKey: string;
 }
 
+/** `core.workspace.reorder`'s two forms, as a host receives them. */
+export type CoreWorkspaceMetadataReorderInput = {
+  expectedRevision?: number;
+} & (
+  | {
+      visibleWorkspaceIds: readonly string[];
+      activeWorkspaceId: string;
+      overWorkspaceId: string;
+    }
+  | { workspaceOrder: readonly string[] }
+);
+
 interface Revisioned {
   workspaceId: string;
   /** The workspace revision (`workspace:{id}`), checked when supplied. */
@@ -81,14 +93,12 @@ export interface CoreWorkspaceMetadataHost {
     input: Revisioned & { patch: WorkspaceMetadataPatch<string> },
     call: CoreWorkspaceMetadataCall,
   ): Promise<CoreWorkspaceUpdateResult>;
-  /** `expectedRevision` is the `workspaces` collection revision. */
+  /**
+   * A move, or the sidebar save's whole order (schema revision 2, CAN-9912).
+   * `expectedRevision` is the `workspaces` collection revision.
+   */
   reorder(
-    input: {
-      visibleWorkspaceIds: readonly string[];
-      activeWorkspaceId: string;
-      overWorkspaceId: string;
-      expectedRevision?: number;
-    },
+    input: CoreWorkspaceMetadataReorderInput,
     call: CoreWorkspaceMetadataCall,
   ): Promise<void>;
   updateScripts(
@@ -103,9 +113,16 @@ export interface CoreWorkspaceMetadataHost {
     input: Revisioned & { privateMemory: boolean },
     call: CoreWorkspaceMetadataCall,
   ): Promise<CoreWorkspacePrivateMemoryUpdateResult>;
-  /** Path-free: the host redeems the selection, or refuses it. */
+  /**
+   * Path-free on the public wire: the host redeems the selection, or refuses
+   * it. `repositorySelectionPath` is host-reserved metadata supplied only by
+   * the launching desktop's proven peer on the daemon (CAN-9912); Electron
+   * main's in-process host refuses it from every caller.
+   */
   addRepository(
-    input: Omit<CoreWorkspaceRepositoryAddParams, '_meta'>,
+    input: Omit<CoreWorkspaceRepositoryAddParams, '_meta'> & {
+      repositorySelectionPath?: string;
+    },
     call: CoreWorkspaceMetadataCall,
   ): Promise<CoreWorkspaceRepositoryAddResult>;
   removeRepository(
@@ -272,15 +289,18 @@ export function createCoreWorkspaceMetadataHandlers(
       ),
     'core.workspace.reorder': (params, context) =>
       run('core.workspace.reorder', async () => {
+        const revision = params.expectedRevision !== undefined && {
+          expectedRevision: params.expectedRevision,
+        };
         await host.reorder(
-          {
-            visibleWorkspaceIds: params.visibleWorkspaceIds,
-            activeWorkspaceId: params.activeWorkspaceId,
-            overWorkspaceId: params.overWorkspaceId,
-            ...(params.expectedRevision !== undefined && {
-              expectedRevision: params.expectedRevision,
-            }),
-          },
+          'workspaceOrder' in params
+            ? { workspaceOrder: params.workspaceOrder, ...revision }
+            : {
+                visibleWorkspaceIds: params.visibleWorkspaceIds,
+                activeWorkspaceId: params.activeWorkspaceId,
+                overWorkspaceId: params.overWorkspaceId,
+                ...revision,
+              },
           call(context),
         );
         return { acknowledged: true };
@@ -325,6 +345,9 @@ export function createCoreWorkspaceMetadataHandlers(
           {
             ...revisioned(params.workspaceId, params.expectedRevision),
             repository: params.repository,
+            ...(context.metadata.repositorySelectionPath !== undefined && {
+              repositorySelectionPath: context.metadata.repositorySelectionPath,
+            }),
           },
           call(context),
         ),

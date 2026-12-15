@@ -9,10 +9,7 @@
  * plan's document panel through `openPlanPanel`. Failures surface as one
  * error toast unless the caller reports them itself.
  */
-import {
-  SHARED_CONTAINER_VIEWER_PROJECT_ID,
-  type TrackedPlanSource,
-} from '@canopy/desktop-shared/types';
+import type { TrackedPlanSource } from '@canopy/desktop-shared/types';
 import { dismissPageLikeViewers } from '@/lib/dismissPageLikeViewers';
 import type {
   ContentPanelOpenResult,
@@ -46,8 +43,7 @@ export interface OpenTrackedPlanOptions {
   /**
    * Bring the owning worktree on screen first (the main page with that
    * worktree selected). Defaults to `true`; callers already inside the
-   * owning worktree's surface pass `false`. A shared-container recipient's
-   * plans never navigate: they open only from the recipient's own surface.
+   * owning worktree's surface pass `false`.
    */
   readonly navigate?: boolean;
   /**
@@ -116,12 +112,11 @@ function canNavigateToOwner(ref: TrackedPlanRef): boolean {
  * Put the owning worktree on screen: leave page-like viewers, switch to the
  * main page, load and hydrate the worktree's chats, then select it (the
  * unread-chat toast's navigation). `false` when the worktree cannot be
- * reached; a recipient's view is never navigated to.
+ * reached.
  */
 async function bringUpOwningWorktree(ref: TrackedPlanRef): Promise<boolean> {
-  if (ref.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) return false;
   if (isOwnerOnScreen(ref)) {
-    // A page-like viewer (archive, shared container) can cover the main page
+    // A page-like viewer (an archive) can cover the main page
     // while the owner stays selected; close it so the panel is visible.
     dismissPageLikeViewers();
     return true;

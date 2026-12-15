@@ -1,4 +1,4 @@
-import { type JSX, useCallback } from 'react';
+import { type JSX, useCallback, useRef } from 'react';
 import { CloudSyncModal } from '@/components/shared/CloudSyncModal';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import {
@@ -18,6 +18,12 @@ import {
 export function CloudConnectGate(): JSX.Element | null {
   const pending = useCloudConnectGateStore((s) => s.pending);
   const resolve = useCloudConnectGateStore((s) => s.resolve);
+  // A sign-in completed in this gate since it opened (CAN-10018). Logging in
+  // as another account, or again as the same one, resumes only on this.
+  const signedInRef = useRef(false);
+  const handleSignedIn = useCallback((): void => {
+    signedInRef.current = true;
+  }, []);
 
   // Surface the gate to the App Advisor so it knows a sign-in prompt is open.
   useCurrentUiStateReporter(
@@ -32,17 +38,21 @@ export function CloudConnectGate(): JSX.Element | null {
     // decided after they signed in. That lives in the store rather than here
     // because the store is the chokepoint every close passes through — see
     // `cloudConnectGateStore.resolve`.
+    const signedIn = signedInRef.current;
+    signedInRef.current = false;
     resolve();
     if (!current) return;
+    if (current.context.reauthenticate === true) {
+      if (signedIn) current.proceed();
+      return;
+    }
     // Auto-resume: if the user connected a real account while the modal was
     // open, run the pending action now. A guest who did not upgrade is treated
     // as still-not-connected, so the action is silently dropped.
     void (async (): Promise<void> => {
       try {
         const account = await window.api.loadCanopyCloudAccount();
-        if (isConnectedNonGuest(account)) {
-          current.proceed();
-        }
+        if (isConnectedNonGuest(account)) current.proceed();
       } catch {
         // Still not connected — drop the pending action.
       }
@@ -59,6 +69,8 @@ export function CloudConnectGate(): JSX.Element | null {
       description={pending.context.description}
       toastMessage={pending.context.toastMessage}
       guestBenefits={pending.context.guestBenefits}
+      reauthenticate={pending.context.reauthenticate}
+      onSignedIn={handleSignedIn}
     />
   );
 }

@@ -1,4 +1,5 @@
 import { PIPELINE_REVISION_CHANGED_MESSAGE } from '@canopy/desktop-shared/constants/pipeline-revision';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { create } from 'zustand';
 import type {
   Pipeline,
@@ -44,9 +45,17 @@ import { useNavigationStore } from './navigationStore';
 import { useProjectsStore } from './projectsStore';
 
 const MAX_FAILED_QUEUED_EXECUTIONS_PER_WORKTREE = 5;
-let executionListInFlight: ReturnType<
-  typeof window.pipelines.listExecutions
-> | null = null;
+let executionListInFlight: {
+  request: ReturnType<typeof window.pipelines.listExecutions>;
+  requestSeq: number;
+} | null = null;
+// One counter numbers every execution read (detail and list) when it is
+// sent, so a "no record" answer and a run list can be ordered (CAN-9866).
+let executionReadRequestSeq = 0;
+function nextExecutionReadRequestSeq(): number {
+  executionReadRequestSeq += 1;
+  return executionReadRequestSeq;
+}
 let globalPipelineStatusHydrationInFlight: Promise<void> | null = null;
 let globalPipelineStatusHydrationQueued = false;
 // A pass prunes saved seen IDs only when a caller in its batch asked to; the
@@ -54,22 +63,29 @@ let globalPipelineStatusHydrationQueued = false;
 let globalPipelineStatusPruneRequested = false;
 let globalPipelineStatusKeepSeenCall = false;
 
-function listExecutionsSingleFlight(): ReturnType<
-  typeof window.pipelines.listExecutions
-> {
+/** Joins the run list read in flight, or sends one; with its request number. */
+function joinExecutionListRead(): NonNullable<typeof executionListInFlight> {
   if (executionListInFlight) {
     return executionListInFlight;
   }
 
+  const requestSeq = nextExecutionReadRequestSeq();
   const request = window.pipelines.listExecutions();
-  executionListInFlight = request;
+  const entry = { request, requestSeq };
+  executionListInFlight = entry;
   const clear = (): void => {
-    if (executionListInFlight === request) {
+    if (executionListInFlight === entry) {
       executionListInFlight = null;
     }
   };
   void request.then(clear, clear);
-  return request;
+  return entry;
+}
+
+function listExecutionsSingleFlight(): ReturnType<
+  typeof window.pipelines.listExecutions
+> {
+  return joinExecutionListRead().request;
 }
 
 /** Result of a targeted matrix retry or cancellation request. */
@@ -243,6 +259,13 @@ interface PipelineRunsState {
   statesById: Record<string, ExecutionState>;
   /** Slim rows retained for listed or explicitly interested executions. */
   rowStatesById: Record<string, PipelineRunRowState>;
+  /**
+   * Runs main answered it has no record of (its execution file is gone, for
+   * example deleted with its worktree), each with the request number of the
+   * read that answered. Read only through {@link isExecutionRecordMissing}:
+   * any state or row wins; only a newer run list clears it.
+   */
+  missingExecutionIds: Readonly<Record<string, number>>;
   isHydratingGlobalPipelineStatuses: boolean;
   hasHydratedGlobalPipelineStatuses: boolean;
   pendingGlobalExecutionStatesById: Record<
@@ -506,6 +529,27 @@ function isExecutionRowRetained(
   );
 }
 
+/**
+ * Whether main has no record of a run: it answered a read with no execution,
+ * and nothing this store holds since shows the run exists (CAN-9866). A
+ * failed read never marks a run missing. Summaries do not count here: a list
+ * requested before that read may still hold the run, and a newer list clears
+ * the marker itself ({@link applyListingToMissingMarkers}).
+ */
+export function isExecutionRecordMissing(
+  state: Pick<
+    PipelineRunsState,
+    'missingExecutionIds' | 'statesById' | 'rowStatesById'
+  >,
+  executionId: string,
+): boolean {
+  return (
+    state.missingExecutionIds[executionId] !== undefined &&
+    state.statesById[executionId] === undefined &&
+    state.rowStatesById[executionId] === undefined
+  );
+}
+
 function withoutExecution<T>(
   entries: Record<string, T>,
   executionId: string,
@@ -547,7 +591,10 @@ function prunePipelineExecutionCaches(
 function mergeExecutionStateIntoStore(
   prev: PipelineRunsState,
   state: ExecutionState,
-): Pick<PipelineRunsState, 'summaries' | 'statesById' | 'rowStatesById'> {
+): Pick<
+  PipelineRunsState,
+  'summaries' | 'statesById' | 'rowStatesById' | 'missingExecutionIds'
+> {
   noteExecutionStateObserved(state.id, state);
   const currentScope = currentExecutionScope(prev);
   const matchesCurrentView =
@@ -572,6 +619,8 @@ function mergeExecutionStateIntoStore(
   const nextState = { summaries, statesById, rowStatesById };
   return {
     summaries,
+    // A mutation result shows the run exists.
+    missingExecutionIds: withoutExecution(prev.missingExecutionIds, state.id),
     ...prunePipelineExecutionCaches(nextState),
   };
 }
@@ -607,6 +656,13 @@ function mergeExecutionEventState(
  */
 interface ExecutionDetailRead {
   superseded: boolean;
+  /** Number of this read's request ({@link nextExecutionReadRequestSeq}). */
+  requestSeq: number;
+  /**
+   * A run list requested after this read listed the execution, so a "no
+   * execution" answer is older than it and must not mark it missing.
+   */
+  listedAfterRequest: boolean;
   /** Newest state observed while the read was in flight. */
   latestState: ExecutionState | null;
 }
@@ -615,6 +671,31 @@ const executionDetailReads = new Map<
   string,
   { read: ExecutionDetailRead; promise: Promise<ExecutionState | null> }
 >();
+
+/**
+ * The one place a run list meets the "no record" markers (CAN-9866): the
+ * newest request wins. A listed run's marker is cleared only when the list
+ * was requested after the read that set it, and a read still in flight that
+ * the list is newer than must not mark the run.
+ */
+function applyListingToMissingMarkers(
+  missingExecutionIds: Readonly<Record<string, number>>,
+  listedExecutionIds: Iterable<string>,
+  listRequestSeq: number,
+): Readonly<Record<string, number>> {
+  let next = missingExecutionIds;
+  for (const executionId of listedExecutionIds) {
+    const inFlight = executionDetailReads.get(executionId);
+    if (inFlight && inFlight.read.requestSeq < listRequestSeq) {
+      inFlight.read.listedAfterRequest = true;
+    }
+    const markedBy = next[executionId];
+    if (markedBy !== undefined && markedBy < listRequestSeq) {
+      next = withoutExecution(next, executionId);
+    }
+  }
+  return next;
+}
 
 /** Records a lifecycle state that supersedes any in-flight snapshot read. */
 function noteExecutionStateObserved(
@@ -635,11 +716,34 @@ function loadExecutionSnapshot(executionId: string): {
   const inFlight = executionDetailReads.get(executionId);
   if (inFlight) return inFlight;
 
-  const read: ExecutionDetailRead = { superseded: false, latestState: null };
+  const read: ExecutionDetailRead = {
+    superseded: false,
+    requestSeq: nextExecutionReadRequestSeq(),
+    listedAfterRequest: false,
+    latestState: null,
+  };
   const promise = (async (): Promise<ExecutionState | null> => {
     try {
       const result = await window.pipelines.getExecution(executionId);
-      if (!result.success || !result.data) return null;
+      if (!result.success) return null;
+      if (!result.data) {
+        // Main has no record of the run. An event during the read, or a
+        // list requested after it, shows it exists, so only an answer
+        // neither supersedes marks it missing.
+        if (!read.superseded && !read.listedAfterRequest) {
+          usePipelineRunsStore.setState((prev) =>
+            (prev.missingExecutionIds[executionId] ?? 0) >= read.requestSeq
+              ? prev
+              : {
+                  missingExecutionIds: {
+                    ...prev.missingExecutionIds,
+                    [executionId]: read.requestSeq,
+                  },
+                },
+          );
+        }
+        return null;
+      }
 
       const snapshot = result.data;
       let installed: ExecutionState =
@@ -676,11 +780,19 @@ function loadExecutionSnapshot(executionId: string): {
         }
 
         const nextState = { ...prev, statesById, rowStatesById };
-        return prunePipelineExecutionCaches(nextState);
+        return {
+          missingExecutionIds: withoutExecution(
+            prev.missingExecutionIds,
+            executionId,
+          ),
+          ...prunePipelineExecutionCaches(nextState),
+        };
       });
 
       return installed;
-    } catch {
+    } catch (error: unknown) {
+      // A failed read is not proof the run is gone: it stays as it was.
+      reportClientAppError(error);
       return null;
     } finally {
       if (executionDetailReads.get(executionId)?.read === read) {
@@ -1123,6 +1235,7 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
   summaries: [],
   statesById: {},
   rowStatesById: {},
+  missingExecutionIds: {},
   isHydratingGlobalPipelineStatuses: false,
   hasHydratedGlobalPipelineStatuses: false,
   pendingGlobalExecutionStatesById: {},
@@ -1584,12 +1697,16 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
         return window.pipelines.listQueuedExecutions();
       })
       .catch(() => emptyQueuedResult);
-    const [result, queuedResult] = await Promise.all([
+    const [listed, queuedResult] = await Promise.all([
       Promise.resolve()
-        .then(listExecutionsSingleFlight)
+        .then(async () => {
+          const { request, requestSeq } = joinExecutionListRead();
+          return { result: await request, requestSeq };
+        })
         .catch(() => null),
       queuedResultPromise,
     ]);
+    const result = listed?.result ?? null;
     const queuedExecutionsByWorktree =
       queuedResult.success && queuedResult.data
         ? groupQueuedExecutionsByWorktree(queuedResult.data)
@@ -1633,10 +1750,19 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
       if (!executionScopesEqual(currentExecutionScope(prev), scope)) {
         return prev;
       }
+      // A listed run exists, unless main said otherwise to a newer read.
+      const missingExecutionIds = listed
+        ? applyListingToMissingMarkers(
+            prev.missingExecutionIds,
+            filtered.map((summary) => summary.id),
+            listed.requestSeq,
+          )
+        : prev.missingExecutionIds;
       const nextState = {
         ...prev,
         summaries: filtered,
         queuedExecutionsByWorktree,
+        missingExecutionIds,
       };
       return { ...nextState, ...prunePipelineExecutionCaches(nextState) };
     });
@@ -1816,7 +1942,15 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
         if (row) rowStatesById = { ...rowStatesById, [executionId]: row };
       }
       const nextState = { ...prev, summaries, statesById, rowStatesById };
-      return { summaries, ...prunePipelineExecutionCaches(nextState) };
+      return {
+        summaries,
+        // The result shows the run exists.
+        missingExecutionIds: withoutExecution(
+          prev.missingExecutionIds,
+          executionId,
+        ),
+        ...prunePipelineExecutionCaches(nextState),
+      };
     });
 
     return { success: true };
@@ -1869,14 +2003,20 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
         rowStatesById = withoutExecution(rowStatesById, executionId);
       }
 
+      // Any lifecycle event shows the run exists.
+      const missingExecutionIds = withoutExecution(
+        prev.missingExecutionIds,
+        executionId,
+      );
       if (
         summaries === prev.summaries &&
         statesById === prev.statesById &&
-        rowStatesById === prev.rowStatesById
+        rowStatesById === prev.rowStatesById &&
+        missingExecutionIds === prev.missingExecutionIds
       ) {
         return prev;
       }
-      return { summaries, statesById, rowStatesById };
+      return { summaries, statesById, rowStatesById, missingExecutionIds };
     });
   },
 

@@ -4,8 +4,8 @@ import type {
   ExecutionSecretSource,
   RedeemedExecutionSecrets,
 } from '@canopy/core-runtime/node/execution-secrets';
+import { PipelineEventJournal } from '@canopy/core-runtime/node/pipeline/execution/event-journal';
 import {
-  PipelineEventJournal,
   pipelineLaunchRefusedError,
   pipelinePortableLaunchRefusedError,
   pipelineStartFailedError,

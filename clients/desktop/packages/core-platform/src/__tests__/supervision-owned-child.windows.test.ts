@@ -221,6 +221,15 @@ process.stderr.write(block);
 console.log('done');
 `;
 
+// Reads stdin to EOF, which returns only once no writer remains open anywhere,
+// and records the bytes it read.
+const STDIN_ECHO = `'use strict';
+const fs = require('node:fs');
+const out = process.argv[2];
+const stdin = fs.readFileSync(0);
+fs.writeFileSync(out, JSON.stringify({ hex: stdin.toString('hex') }));
+`;
+
 // Loads the addon in a foreign host (renamed node.exe or electron.exe) and
 // exercises spawn, observe, release and rollback there.
 const LOADER = `'use strict';
@@ -507,6 +516,7 @@ beforeAll(async () => {
   gitPath = locateGit();
   writeFileSync(path.join(dir, 'fixture.js'), FIXTURE);
   writeFileSync(path.join(dir, 'echo.js'), ECHO);
+  writeFileSync(path.join(dir, 'stdin-echo.js'), STDIN_ECHO);
   writeFileSync(path.join(dir, 'loader.js'), LOADER);
   writeFileSync(path.join(dir, 'host.mjs'), HOST);
   evidence('suite', {
@@ -908,6 +918,35 @@ windowsDescribe('windows owned child', () => {
     expect(field(echoed, 'stdin')).toBe(0);
   }, 60_000);
 
+  // CAN-5771 D19: a plain spawn carries the owner handoff on a private pipe.
+  // The child reading to EOF proves the launcher closed its writer and kept no
+  // handle to the pipe; the payload arrives exactly once.
+  it.each([
+    [
+      'an owner handoff',
+      '{"claim":null,"owner":{"secret":"' + 'ab'.repeat(32) + '"}}',
+    ],
+    ['a payload at the 4096-byte bound', 'ü'.repeat(2048)],
+    ['an empty payload', ''],
+  ])(
+    'hands %s to a plain spawn on stdin, then EOF',
+    async (name, stdin) => {
+      const out = fixturePath(`stdin-${name.replace(/\W+/g, '-')}`);
+      const child = await services().spawn({
+        executable: process.execPath,
+        args: [path.join(dir, 'stdin-echo.js'), out],
+        environment: minimalEnvironment(),
+        stdin,
+      });
+      children.add(child);
+      await expect(child.exited).resolves.toEqual({ code: 0, signal: null });
+      const hex = field(readJson(out), 'hex');
+      evidence('stdin payload', { name, bytes: Buffer.byteLength(stdin) });
+      expect(hex).toBe(Buffer.from(stdin, 'utf8').toString('hex'));
+    },
+    60_000,
+  );
+
   it('binds native handles to their load, reports conhost membership, and refuses invalid requests', async () => {
     const load = (file: string): Record<string, unknown> => {
       const module = { exports: {} };
@@ -1013,7 +1052,9 @@ windowsDescribe('windows owned child', () => {
       ['relative', ['node.exe', ['node.exe'], pairs, null]],
       ['device', ['\\\\.\\pipe\\owned', ['x'], pairs, null]],
       ['drive-relative', ['C:node.exe', ['x'], pairs, null]],
-      ['stdin', [node, [node], pairs, '{"claim":null}']],
+      ['oversized stdin', [node, [node], pairs, 'x'.repeat(4097)]],
+      ['stdin with NUL', [node, [node], pairs, '{"claim":null}\0']],
+      ['non-string stdin', [node, [node], pairs, 42]],
       ['entry without =', [node, [node], [...pairs, 'NOEQUALS'], null]],
       ['empty name', [node, [node], [...pairs, '=C:=C:\\'], null]],
       ['case duplicate', [node, [node], [...pairs, 'Path=a', 'PATH=b'], null]],

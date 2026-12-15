@@ -15,7 +15,7 @@ import {
   type ChatHistoryProfileGenerator,
 } from './chat-history-profile';
 import { runLocalMemoryStructuredHelper } from './structured-helper';
-import { isHelperNoBillingSourceError } from '../../agents/helper-no-billing-source';
+import { isHelperNoBillingSourceError } from '@canopy/desktop-shared/node/agent/helper-no-billing-source';
 
 /**
  * Asks the user's local memory model what their chat titles support, as a

@@ -10,11 +10,7 @@ import {
   botsExperimentOn,
   isCustomBotWriteAdmitted,
 } from '@/stores/chat/bot-write-admission';
-import {
-  ensureLabsExperimentsSubscription,
-  isLabsExperimentEnabled,
-  useLabsExperimentsStore,
-} from '@/stores/labsExperimentsStore';
+import { useLabsExperimentKnownOff } from '@/stores/labsExperimentsStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 
 /**
@@ -28,14 +24,8 @@ import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 export function BotWriteAdmissionSync(): null {
   const snapshot = useSharedBotsSnapshot();
   // Only a ready Labs snapshot says Bots is off; one still loading does not.
-  const botsOff = useLabsExperimentsStore(
-    (state) =>
-      state.snapshot?.ready === true &&
-      !isLabsExperimentEnabled(state.snapshot, BOTS_EXPERIMENT_ID),
-  );
-  useEffect(() => {
-    ensureLabsExperimentsSubscription();
-  }, []);
+  // Bot composers and the main window's Orchestrator row read the same one.
+  const botsOff = useLabsExperimentKnownOff(BOTS_EXPERIMENT_ID);
   useEffect(() => {
     applyBotWriteAdmission(snapshot);
     const projectId = activeBotProjectId();

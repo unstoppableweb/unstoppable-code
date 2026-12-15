@@ -2,7 +2,7 @@ import {
   assertAdmittedWriter,
   STORAGE_OWNERSHIP,
 } from '@canopy/core-runtime/storage';
-import { failDesktopOperation } from '@canopy/desktop-instrumentation/electron/main';
+import { failDesktopOperation } from '@canopy/desktop-instrumentation/node';
 import type { PredecessorAdoption } from './code-review-namespace-reconciliation';
 import {
   logMainProcessError,

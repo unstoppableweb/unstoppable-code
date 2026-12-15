@@ -43,6 +43,8 @@ import {
   unconfirmedRowLoad,
   type UnconfirmedRowLoad,
 } from './stored-preference-reads';
+import { GitHubDeviceSection } from './GitHubDeviceSection';
+import { useHostedSettingsAvailable } from './hosted/hosted-settings-availability';
 
 const LOAD_FAILED = "Couldn't load Git settings. Defaults are shown.";
 
@@ -180,9 +182,12 @@ export function BranchNamePrefixSelect({
 }
 
 /**
- * Settings › Git (redesign 2026-11-23): how organization projects clone, how
- * branches are named and shown, what agents write in commits and pull
- * requests, and how they resolve conflicts. Every change saves at once.
+ * This computer's Git settings (redesign 2026-11-23): how organization
+ * projects clone, how branches are named and shown, what agents write in
+ * commits and pull requests, and how they resolve conflicts. Every change
+ * saves at once. Its sections show under the hosted Git page (with the
+ * GitHub account above them) and on the local Git tab, so the whole page
+ * reads as one; nothing shows until the stored values are read.
  *
  * Elsewhere now: the model rows (Models › Git writing), the Git executable
  * location (Advanced › Diagnostics), the per-generator Append/Replace modes
@@ -190,7 +195,7 @@ export function BranchNamePrefixSelect({
  * rebase resolution model (the project default), and the script timeout
  * (each project script's own timeout, defaulting to five minutes).
  */
-export function GitTab(): JSX.Element {
+export function GitSettingsSections(): JSX.Element | null {
   const [prefs, setPrefs] = useState<PreferencesData | null>(null);
   const [loadError, setLoadError] = useState<InlineFailure | null>(null);
   const [saveError, setSaveError] = useState<InlineFailure | null>(null);
@@ -288,16 +293,17 @@ export function GitTab(): JSX.Element {
       });
   }
 
-  if (!prefs) {
-    // Preferences load in a moment; keep the title in place without flashing
-    // a loading line.
-    return <SettingsPage title="Git" />;
-  }
+  // Preferences load in a moment; the page keeps its title in place without
+  // flashing a loading line.
+  if (!prefs) return null;
 
   const ghUsername = ghStatus?.username ?? null;
 
   return (
-    <SettingsPage title="Git" dataTestId="settings-tab-git">
+    <div
+      className="flex flex-col gap-10"
+      data-testid="settings-git-preferences"
+    >
       <DesktopErrorBanner
         errorSource="settings-git-load-error"
         className=""
@@ -406,6 +412,20 @@ export function GitTab(): JSX.Element {
                 onChange={() =>
                   save({ deleteBranchOnArchive: !prefs.deleteBranchOnArchive })
                 }
+              />
+            }
+          />
+          <SettingsRow
+            label="Archive on merge"
+            htmlFor="settings-git-archive-on-merge"
+            description="When a worktree's pull request merges and its checkout has no further changes, archive it once it is idle."
+            control={
+              <ToggleSwitch
+                id="settings-git-archive-on-merge"
+                checked={prefs.archiveOnMerge}
+                label="Archive on merge"
+                dataTestId="settings-git-archive-on-merge-toggle"
+                onChange={() => save({ archiveOnMerge: !prefs.archiveOnMerge })}
               />
             }
           />
@@ -555,6 +575,22 @@ export function GitTab(): JSX.Element {
         handling={prefs.mergeQueueAgentHandling}
         onChange={(handling) => save({ mergeQueueAgentHandling: handling })}
       />
+    </div>
+  );
+}
+
+/**
+ * Settings › Git where the hosted Git page isn't offered (a local-only
+ * build, the remote window): this computer's GitHub sign-in, then its Git
+ * settings. With hosted account settings the rail opens the hosted page,
+ * which shows the same sections under the GitHub account.
+ */
+export function GitTab(): JSX.Element {
+  const hostedSettingsAvailable = useHostedSettingsAvailable();
+  return (
+    <SettingsPage title="Git" dataTestId="settings-tab-git">
+      {hostedSettingsAvailable ? null : <GitHubDeviceSection />}
+      <GitSettingsSections />
     </SettingsPage>
   );
 }

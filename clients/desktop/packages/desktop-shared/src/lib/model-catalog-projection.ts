@@ -132,7 +132,10 @@ function harnessChoiceFields(
  */
 function gatewayFundingField(
   id: string,
-): Pick<ModelCatalogOption, 'funding' | 'gatewayPresetId'> {
+): Pick<
+  ModelCatalogOption,
+  'funding' | 'gatewayPresetId' | 'aiGatewayId' | 'defaultAiGateway'
+> {
   const entry = resolveGatewayModelEntry(id);
   if (entry?.origin !== 'org-gateway') return {};
   // CAN-6444: which preset gateway serves it, for the picker's gateway tab.
@@ -140,6 +143,9 @@ function gatewayFundingField(
   return {
     funding: 'org-gateway',
     ...(presetId ? { gatewayPresetId: presetId } : {}),
+    // CAN-10012: which of the owner's gateways, for one tab per gateway.
+    ...(entry.aiGatewayId ? { aiGatewayId: entry.aiGatewayId } : {}),
+    ...(entry.defaultAiGateway === false ? { defaultAiGateway: false } : {}),
   };
 }
 

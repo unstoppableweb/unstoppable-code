@@ -4,11 +4,14 @@ import { getW5ReceiptStore, withW5Commit } from './w5-commit-log-file-store';
 import { w5RecordReadPaths } from './paths';
 import { runKeyedW5Operation } from './w5-keyed-operation';
 import { isRecord } from './type-guards';
+import { W5CommitRefusedError } from '@canopy/desktop-shared/node/w5-commit-log/errors';
+import { projectW5WorktreeCreationOutcome } from '@canopy/core-runtime/node/w5/stored-outcome-projection';
 import { readWorktreeRowIdentity } from '@canopy/core-runtime/node/w5/worktree-identity';
 import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   isWorktreeCreationPreEffectRefusal,
   worktreeCreationKeyedRequest,
+  WorktreeCreationRefusedError,
 } from '@canopy/core-runtime/node/worktree/create-orchestration';
 import type {
   CreateWorkspaceWorktreeResponse,
@@ -252,6 +255,27 @@ function projectSavedCreationReceipt(
   };
 }
 
+/**
+ * A saved receipt as its key replays it, before any reserve or Git. A create
+ * maintenance settled as abandoned (CAN-7263) replays a refusal, never an
+ * outcome; one the stored-outcome projection refuses fails to decode.
+ */
+export function replaySavedCreation(
+  workspaceId: string,
+  saved: unknown,
+): z.output<typeof worktreeReceiptSchema> {
+  if (isRecord(saved) && saved.status === 'create-abandoned') {
+    projectW5WorktreeCreationOutcome(saved, { workspaceId });
+    throw new W5CommitRefusedError(
+      'create-abandoned',
+      'This create was abandoned and settled; its files were kept. Start a new create.',
+    );
+  }
+  return worktreeReceiptSchema.parse(
+    projectSavedCreationReceipt(workspaceId, saved),
+  );
+}
+
 function admitCreation(
   request: WorktreeCreationRequest,
 ): CreateWorktreeServiceOptions {
@@ -338,10 +362,7 @@ export async function createWorktreeFromSelection(
         isPreEffectRefusal: isWorktreeCreationPreEffectRefusal,
         onReplay: request.onKeyedReplay,
       },
-      (outcome) =>
-        worktreeReceiptSchema.parse(
-          projectSavedCreationReceipt(options.workspaceId, outcome),
-        ),
+      (outcome) => replaySavedCreation(options.workspaceId, outcome),
       async (binding, attempt) => {
         const keyedOptions: CreateWorktreeServiceOptions = {
           ...options,
@@ -422,7 +443,41 @@ export async function createWorktreeFromSelection(
   return createAdmittedWorktree(options, request.workspaceKind);
 }
 
+/**
+ * CAN-10092: a Bot's create is admitted against its work limit here, inside a
+ * keyed attempt, so a replay of a created key is never refused and a refusal
+ * is pre-effect (the key is released).
+ */
 async function createAdmittedWorktree(
+  options: CreateWorktreeServiceOptions,
+  workspaceKind: WorktreeCreationWorkspaceKind,
+): Promise<WorktreeCreationOutcome> {
+  if (options.createdBy === undefined)
+    return createWorktreeNow(options, workspaceKind);
+  const { admitBotStart, BotWorkLimitError } =
+    await import('../bots/bot-work-limit');
+  let started = false;
+  try {
+    return await admitBotStart(options.createdBy, () => {
+      started = true;
+      return createWorktreeNow(options, workspaceKind);
+    });
+  } catch (error) {
+    if (error instanceof BotWorkLimitError)
+      refuseWorktreeCreation('bot-work-limit', error.message);
+    // An admission read that failed created nothing: refuse pre-effect, so
+    // a keyed create's key is released rather than left needing recovery.
+    if (!started)
+      throw new WorktreeCreationRefusedError(
+        'bot-work-limit-unreadable',
+        "This Bot's running tasks could not be read. Try again.",
+        { cause: error },
+      );
+    throw error;
+  }
+}
+
+async function createWorktreeNow(
   options: CreateWorktreeServiceOptions,
   workspaceKind: WorktreeCreationWorkspaceKind,
 ): Promise<WorktreeCreationOutcome> {

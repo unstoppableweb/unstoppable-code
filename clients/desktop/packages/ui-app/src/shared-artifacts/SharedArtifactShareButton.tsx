@@ -25,6 +25,7 @@ export function SharedArtifactShareButton({
   expanded,
   popup,
   dataTestId,
+  placement = 'detail',
 }: {
   /** What the button shares, for its state; null while it isn't known. */
   readonly source: SharedArtifactSource | null;
@@ -43,6 +44,11 @@ export function SharedArtifactShareButton({
   /** What it opens, when `expanded` is given: the panel or a menu. */
   readonly popup?: 'dialog' | 'menu';
   readonly dataTestId?: string;
+  /**
+   * `detail`, the labeled button at the top right of a preview, or
+   * `toolbar`, the icon tile among a toolbar's controls (the browser bar).
+   */
+  readonly placement?: 'detail' | 'toolbar';
 }): JSX.Element {
   const enabled = control.state === 'enabled';
   const shareState = useSharedArtifactSourceShareState(enabled ? source : null);
@@ -62,7 +68,7 @@ export function SharedArtifactShareButton({
   return (
     <>
       <ShareActionButton
-        placement="detail"
+        placement={placement}
         ariaLabel={ariaLabel}
         buttonRef={setRefs}
         {...(expanded === undefined ? {} : { expanded })}

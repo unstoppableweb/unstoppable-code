@@ -5,7 +5,6 @@ import { getHookTriggerDisplayName } from '@canopy/desktop-shared/hooks';
 import type { ActivitySectionId } from '@canopy/desktop-shared/types';
 import { openActivityCardBesideChat } from '@/lib/panels/open-activity-card';
 import { panelSurfaceForWorktreeKey } from '@/lib/panels/panel-surface';
-import { isActivitySectionAllowedForAccess } from '@/lib/shared-containers/panel-allowlist';
 import { useWorkspaceAccess } from '@/lib/workspace-access';
 import { ChatMarkdownFileTargetContext } from './chat-markdown-file-target';
 import { Button, ChatHookStartedBanner } from '@canopy/ui-shared/components';
@@ -46,7 +45,7 @@ export const HookInfoBanner = memo(function HookInfoBanner({
         ? 'cowork'
         : 'single-repo',
     ) &&
-    isActivitySectionAllowedForAccess(HOOKS_SECTION.id, access)
+    access.mode === 'read-write'
       ? (): void => {
           void openActivityCardBesideChat(
             worktreeKey,

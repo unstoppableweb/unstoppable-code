@@ -1,4 +1,5 @@
 import { LedgerAgentRecordingSection } from './LedgerAgentRecordingSection';
+import { DesktopBotModeSettings } from './DesktopBotModeSettings';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import {
   useCallback,
@@ -23,6 +24,8 @@ import {
 } from '@canopy/desktop-shared/types';
 import { emitPreferencesUpdated } from '@/lib/preferences-events';
 import { useChatStore } from '@/stores/chatStore';
+import { DesktopBotAlwaysAllowSetting } from '@/components/bots/DesktopBotAlwaysAllowSetting';
+import { useBotAlwaysAllowSettingShown } from '@/components/bots/useBotAlwaysAllowSettingShown';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import { invalidateApprovalDefaults } from '@/stores/chat/approval-defaults';
@@ -982,6 +985,7 @@ export function ApprovalsTab(): JSX.Element {
   const orchestratorAccess = useOrchestratorAccess();
   // With Bots on, the setting covers every Bot (BOTS-26) and says so.
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
+  const botAlwaysAllowShown = useBotAlwaysAllowSettingShown();
   // What the host last said its defaults are (a load, a broadcast, the reply
   // to a change made here), with a change being sent applied on top. Null
   // until the host has said: the control then draws no mode and takes no
@@ -1386,6 +1390,8 @@ export function ApprovalsTab(): JSX.Element {
 
   return (
     <SettingsPage title="Permissions" dataTestId="settings-approvals-section">
+      {/* Bot modes (CAN-10158): how much your Bots do on their own. */}
+      <DesktopBotModeSettings />
       <SettingsSection>
         <DesktopErrorBanner
           errorSource="approval-defaults-error"
@@ -1470,6 +1476,14 @@ export function ApprovalsTab(): JSX.Element {
           )}
         </SettingsGroup>
       </SettingsSection>
+
+      {botAlwaysAllowShown ? (
+        <SettingsSection title="Bots">
+          <SettingsGroup>
+            <DesktopBotAlwaysAllowSetting />
+          </SettingsGroup>
+        </SettingsSection>
+      ) : null}
 
       <SettingsSection
         title="Rules"

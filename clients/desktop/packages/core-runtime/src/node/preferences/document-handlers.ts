@@ -1,8 +1,10 @@
 import {
+  CONFIG_DOCUMENT_DAEMON_OWNED_KEYS,
   ConfigDocumentGetResultSchema,
   ConfigDocumentLoadErrorSchema,
   applyPreferenceSaveRules,
   mergeUsageDataPatch,
+  type ConfigDocumentExpectedEnablement,
   type ConfigDocumentGetResult,
   type ConfigDocumentLoadError,
   type ConfigDocumentOwnerUpdateParams,
@@ -31,6 +33,10 @@ import type {
 } from './daemon-document';
 import { PreferencesRecoveryRequiredError } from './errors';
 import {
+  enablementSnapshotOfCommit,
+  isPreferencesEnablementChainUnbroken,
+} from './generation';
+import {
   legacyClientLocalOf,
   readLegacyClientLocal,
 } from './legacy-client-local';
@@ -38,11 +44,11 @@ import {
 /*
  * The preferences document operations on the daemon's module (CAN-7956).
  * The daemon composes them only where the rows make it the preferences
- * writer (CAN-8106), which the compiled rows never do. The open write runs
- * the shared save rules (K) on the caller's raw patch, then the codec; the
+ * writer (CAN-8106), including the compiled rows (CAN-8422). The open write
+ * runs the shared save rules (K) on the caller's raw patch, then the codec; the
  * owner write runs only the codec.
- * Both check `expectedRevision` and merge `usageData` per key inside the
- * serialized commit. A write whose merge leaves the revision unchanged
+ * Both check `expectedRevision` and `expectedEnablement` and merge
+ * `usageData` per key inside the serialized commit. A write whose merge leaves the revision unchanged
  * writes nothing, so a keyed retry after a restart, which `KeyedOutcomes`
  * (in memory) cannot replay, either changes nothing or, when it names the
  * revision it read, answers `revisionConflict`.
@@ -117,6 +123,22 @@ function projectLoadError(
     : ConfigDocumentLoadErrorSchema.parse(required);
 }
 
+/**
+ * The first daemon-owned key `patch` would change (CAN-9909): each is a
+ * boolean only its core-daemon module writes, so a missing value reads false
+ * and a patch carrying the stored value unchanged is not a change.
+ */
+function changedDaemonOwnedKey(
+  patch: Record<string, unknown>,
+  latest: object,
+): string | undefined {
+  return CONFIG_DOCUMENT_DAEMON_OWNED_KEYS.find(
+    (key) =>
+      Object.prototype.hasOwnProperty.call(patch, key) &&
+      (patch[key] === true) !== (Reflect.get(latest, key) === true),
+  );
+}
+
 function refusal(
   kind: 'conflict' | 'invalid_argument' | 'failed_precondition' | 'unavailable',
   message: string,
@@ -124,6 +146,7 @@ function refusal(
     code?:
       | 'core.config.invalidState'
       | 'core.config.revisionConflict'
+      | 'core.config.enablementChainBroken'
       | 'core.config.protectedKey';
     retry?: 'never' | 'same_idempotency_key' | 'after_refresh';
   } = {},
@@ -237,25 +260,54 @@ export function createCoreConfigDocumentHandlers(
     });
   };
 
-  /** One serialized commit: the revision check, the usage-data merge, the codec. */
+  /**
+   * One serialized commit: the revision and enablement-chain checks, the
+   * usage-data merge, the codec. The chain is judged on the generation the
+   * repository read inside this commit (CAN-8422), so a Disable another
+   * client committed after the caller's read always wins.
+   */
   const commit = async (
     patch: Record<string, unknown>,
-    expectedRevision: ConfigDocumentRevision | undefined,
+    expected: {
+      readonly revision: ConfigDocumentRevision | undefined;
+      readonly enablement: ConfigDocumentExpectedEnablement | undefined;
+    },
     context: Context,
   ): Promise<ConfigDocumentGetResult> => {
     assertUsageDataPatch(patch);
     let previous: DaemonStoredPreferences | undefined;
     try {
       const change = await repository.update(
-        (latest) => {
+        (latest, stored) => {
           if (
-            expectedRevision !== undefined &&
-            configDocumentRevision(latest) !== expectedRevision
+            expected.revision !== undefined &&
+            configDocumentRevision(latest) !== expected.revision
           )
             throw refusal(
               'conflict',
               'Preferences changed since they were read.',
               { code: 'core.config.revisionConflict', retry: 'after_refresh' },
+            );
+          if (
+            expected.enablement !== undefined &&
+            (stored === undefined ||
+              !isPreferencesEnablementChainUnbroken(
+                expected.enablement,
+                enablementSnapshotOfCommit(stored, []),
+              ))
+          )
+            throw refusal(
+              'conflict',
+              'Workflow enablement changed since it was read.',
+              { code: 'core.config.enablementChainBroken' },
+            );
+          // Neither the open nor the owner path writes a daemon-owned key.
+          const owned = changedDaemonOwnedKey(patch, latest);
+          if (owned !== undefined)
+            throw refusal(
+              'invalid_argument',
+              `${owned} has its own owner and can't be saved here.`,
+              { code: 'core.config.protectedKey' },
             );
           const usageData = patch.usageData;
           const merged =
@@ -325,8 +377,13 @@ export function createCoreConfigDocumentHandlers(
     },
     instructions: {
       'core.config.document.update': (params, context) => {
-        const { patch, expectedRevision } = params;
-        return updates.run(context, { patch, expectedRevision }, async () => {
+        const { patch, expectedRevision, expectedEnablement } = params;
+        const keyedParams = {
+          patch,
+          expectedRevision,
+          ...(expectedEnablement !== undefined && { expectedEnablement }),
+        };
+        return updates.run(context, keyedParams, async () => {
           const rules = applyPreferenceSaveRules(patch);
           if ('refused' in rules)
             throw refusal(
@@ -334,14 +391,27 @@ export function createCoreConfigDocumentHandlers(
               `${rules.refused} has its own owner and can't be saved here.`,
               { code: 'core.config.protectedKey' },
             );
-          const document = await commit(rules.patch, expectedRevision, context);
+          const document = await commit(
+            rules.patch,
+            { revision: expectedRevision, enablement: expectedEnablement },
+            context,
+          );
           return { ...document, dropped: [...rules.dropped] };
         });
       },
       'core.config.document.ownerUpdate': (params, context) => {
-        const { patch, expectedRevision } = params;
-        return ownerUpdates.run(context, { patch, expectedRevision }, () =>
-          commit(patch, expectedRevision, context),
+        const { patch, expectedRevision, expectedEnablement } = params;
+        const keyedParams = {
+          patch,
+          expectedRevision,
+          ...(expectedEnablement !== undefined && { expectedEnablement }),
+        };
+        return ownerUpdates.run(context, keyedParams, () =>
+          commit(
+            patch,
+            { revision: expectedRevision, enablement: expectedEnablement },
+            context,
+          ),
         );
       },
       'core.config.loadError.acknowledge': async ({ timestamp }) => {

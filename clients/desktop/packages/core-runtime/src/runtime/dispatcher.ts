@@ -1,6 +1,8 @@
 import {
   CANOPY_HOST_EXECUTION_MEMBER_OPERATIONS,
+  CANOPY_NOT_ADMITTED_CODE,
   CanopyCallerDescriptorSchema,
+  canopyErrorSchemaDeclaresCode,
   CanopyHostExecutionSchema,
   CanopyStreamCursorSchema,
   canopyOperationAcceptsHostExecution,
@@ -29,6 +31,7 @@ import {
   canopyUnexpectedError,
   canopyInvalidArgumentError,
   canopyInvalidHandlerResultError,
+  canopyNotAdmittedError,
   canopyPermissionDeniedError,
   canopyStreamBufferExhaustedError,
   canopyUnauthenticatedError,
@@ -70,6 +73,8 @@ interface PreparedCall {
   context: CanopyHandlerContext;
   deadlineAt: number | undefined;
   readonly abortSource: AbortSource | undefined;
+  /** A keyed handler called markDispatched before any abort (CAN-9199 S28). */
+  readonly dispatched: boolean;
   finish(): void;
   abort(source: AbortSource): void;
 }
@@ -132,7 +137,8 @@ function hostExecutionFor(
       throw canopyInvalidArgumentError(
         'This operation does not accept that host execution member.',
       );
-    if (rule.operation !== name) throw canopyInvalidArgumentError(rule.refusal);
+    if (!rule.operations.includes(name))
+      throw canopyInvalidArgumentError(rule.refusal);
     accepted[member] = Object.freeze({ ...value });
   }
   return Object.freeze({
@@ -143,13 +149,15 @@ function hostExecutionFor(
 
 const HOST_EXECUTION_MEMBER_RULES: ReadonlyMap<
   string,
-  { readonly operation: string; readonly refusal: string }
+  { readonly operations: readonly string[]; readonly refusal: string }
 > = new Map(Object.entries(CANOPY_HOST_EXECUTION_MEMBER_OPERATIONS));
 
 /** The table row for an `_execution` member; undefined for any member it lacks (CAN-5771). */
 function hostExecutionMemberRule(
   member: string,
-): { readonly operation: string; readonly refusal: string } | undefined {
+):
+  | { readonly operations: readonly string[]; readonly refusal: string }
+  | undefined {
   return HOST_EXECUTION_MEMBER_RULES.get(member);
 }
 function retryForDefinition(
@@ -159,6 +167,14 @@ function retryForDefinition(
     return { kind: 'same_idempotency_key' };
   if (definition?.idempotency === 'none') return { kind: 'never' };
   return { kind: 'same_request' };
+}
+/**
+ * The answer to a keyed instruction abandoned after its handler sent it on
+ * (CAN-9199 S28): it may still commit, so it is neither cancelled nor timed
+ * out. Same wire shape as the client's outcome-unknown error.
+ */
+function outcomeUnknownError(): CanopyOperationError {
+  return canopyUnavailableError('The outcome is unknown.', { kind: 'never' });
 }
 function abortError(
   source: AbortSource,
@@ -273,6 +289,7 @@ export function createCanopyDispatcher(
   validateRuntimeMaps(options.profile, definitions.streams, handlers.streams);
   const shutdownTimeoutMs =
     options.shutdownTimeoutMs ?? CANOPY_DEFAULT_SHUTDOWN_TIMEOUT_MS;
+  const drainOnAbort = options.drainOnAbort ?? new Set<string>();
   if (!Number.isFinite(shutdownTimeoutMs) || shutdownTimeoutMs < 0)
     throw new Error('shutdownTimeoutMs must be a non-negative finite number');
 
@@ -307,7 +324,15 @@ export function createCanopyDispatcher(
       state === 'closed' ||
       (state === 'draining' && definition?.kind === 'instruction')
     )
-      throw canopyUnavailableError(undefined, retryForDefinition(definition));
+      throw canopyNotAdmittedError(
+        canopyUnavailableError(undefined, retryForDefinition(definition))
+          .payload,
+        definition !== undefined &&
+          canopyErrorSchemaDeclaresCode(
+            definition.error,
+            CANOPY_NOT_ADMITTED_CODE,
+          ),
+      );
     if (!definition) throw canopyCapabilityUnavailableError();
     const metadataSchema =
       definition.kind === 'instruction'
@@ -355,6 +380,7 @@ export function createCanopyDispatcher(
       );
     const controller = new AbortController();
     let abortSource: AbortSource | undefined;
+    let dispatched = false;
     let resolveSettled: () => void = () => undefined;
     const settled = new Promise<void>((resolve) => {
       resolveSettled = resolve;
@@ -365,7 +391,9 @@ export function createCanopyDispatcher(
         if (abortSource) return;
         abortSource = source;
         controller.abort(source);
-        onAbort(abortError(source, definition));
+        onAbort(
+          dispatched ? outcomeUnknownError() : abortError(source, definition),
+        );
       },
       settled,
     };
@@ -394,6 +422,14 @@ export function createCanopyDispatcher(
       metadata: metadata.data,
       signal: controller.signal,
       ...(execution === undefined ? {} : { execution }),
+      ...(definition.kind === 'instruction' &&
+      definition.idempotency === 'keyed'
+        ? {
+            markDispatched: (): void => {
+              if (!abortSource) dispatched = true;
+            },
+          }
+        : {}),
       ...(callOptions.lease === undefined
         ? {}
         : { lease: Object.freeze({ leaseId: callOptions.lease.leaseId }) }),
@@ -404,6 +440,9 @@ export function createCanopyDispatcher(
       deadlineAt,
       get abortSource(): AbortSource | undefined {
         return abortSource;
+      },
+      get dispatched(): boolean {
+        return dispatched;
       },
       finish(): void {
         if (deadlineTimer) clearTimeout(deadlineTimer);
@@ -431,32 +470,49 @@ export function createCanopyDispatcher(
       rejectAbort = reject;
     });
     let call: PreparedCall | undefined;
+    let running: Promise<unknown> | undefined;
     try {
       call = prepareCall(name, definition, params, callOptions, rejectAbort);
       const preparedCall = call;
       if (!handler) throw canopyCapabilityUnavailableError();
-      const raw = await Promise.race([
-        Promise.resolve().then(() =>
-          handler(preparedCall.params, preparedCall.context),
-        ),
-        abortPromise,
-      ]);
+      running = Promise.resolve().then(() =>
+        handler(preparedCall.params, preparedCall.context),
+      );
+      const raw = await Promise.race([running, abortPromise]);
+      // The reply can land after the deadline but before its timer runs; a
+      // dispatched instruction may have committed, so that is unknown too.
       if (call.deadlineAt !== undefined && call.deadlineAt <= Date.now())
-        throw canopyDeadlineExceededError(
-          undefined,
-          retryForDefinition(definition),
-        );
+        throw call.dispatched
+          ? outcomeUnknownError()
+          : canopyDeadlineExceededError(
+              undefined,
+              retryForDefinition(definition),
+            );
       if (!definition || !('result' in definition))
         throw canopyCapabilityUnavailableError();
       const result = safeParseCanopySchema(definition.result, raw);
       if (!result.success) throw canopyInvalidHandlerResultError();
       return result.data;
     } catch (error) {
-      throw definition
+      // CAN-9912: an opted-in query answers its abort only once the handler
+      // has settled, so nothing it started outlives the caller's answer.
+      if (running && definition?.kind === 'query' && drainOnAbort.has(name))
+        await running.then(
+          () => undefined,
+          () => undefined,
+        );
+      const translated = definition
         ? translateCanopyHandlerError(definition, error)
         : error instanceof CanopyOperationError
           ? error
           : canopyCapabilityUnavailableError();
+      // Once dispatched, a cancel or deadline the handler reports itself is
+      // no more definite than one the dispatcher observes.
+      throw call?.dispatched &&
+        (translated.payload.kind === 'cancelled' ||
+          translated.payload.kind === 'deadline_exceeded')
+        ? outcomeUnknownError()
+        : translated;
     } finally {
       call?.finish();
     }

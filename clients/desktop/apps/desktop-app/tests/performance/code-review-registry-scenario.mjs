@@ -1145,9 +1145,7 @@ async function dismissToasts(page) {
 async function returnToKeptWorktree(app, page, fixture) {
   await app.openMainPage();
   await expandWorkspace(page, fixture.workspace);
-  await app.selectWorktree(fixture.keepWorktreeId, {
-    expandDefaultActivityRail: false,
-  });
+  await app.selectWorktree(fixture.keepWorktreeId);
 }
 
 /**

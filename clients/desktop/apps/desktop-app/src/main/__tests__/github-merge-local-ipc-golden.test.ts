@@ -19,6 +19,12 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import {
+  mkdir as fsMkdir,
+  rename as fsRename,
+  rm as fsRm,
+  writeFile as fsWriteFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve, sep } from 'node:path';
 import type { BrowserWindow } from 'electron';
@@ -33,6 +39,10 @@ import type { MergeLocalBranchesResponse } from '@canopy/desktop-shared/types/gi
 import type * as CoreModule from '@canopy/core-runtime/node/github/pr-state/hook-state';
 import type * as HostModule from '@canopy/core-runtime/node/github/pr-state/host';
 import type * as MainModule from '../lib/github-pr-hook-state';
+import type * as PullRequestRouteAdapterModule from '../canopy-runtime/core-pull-request-route-adapter';
+import type * as DaemonAccessModule from '../canopy-runtime/electron-daemon-access';
+import type * as DaemonHealthModule from '../canopy-runtime/electron-daemon-health';
+import type * as DaemonConnectionModule from '../canopy-runtime/electron-daemon-connection';
 
 const mockHandlers = new Map<
   string,
@@ -558,5 +568,667 @@ describe('the core PR state module runs only behind its host binding (CAN-4176 P
       )
       .sort();
     expect(importers).toEqual([ADAPTER, THIS_FILE].sort());
+  });
+
+  it('retries staged PR advance promotion on win32 transient rename errors, surfaces final failure, avoids double-retry behind pr-state-store, and leaves POSIX unchanged (CAN-9912)', async () => {
+    const EXPECTED_WIN32_DELAYS = [50, 100, 150, 200, 250, 300, 350, 400, 450];
+    const errnoError = (code: string): NodeJS.ErrnoException =>
+      Object.assign(new Error(`${code}: simulated rename failure`), { code });
+
+    const seedStagedAdvance = (
+      stateDir: string,
+      head: string,
+    ): {
+      projectId: string;
+      worktreeId: string;
+      repoStorageKey: string;
+    } => {
+      mkdirSync(stateDir, { recursive: true });
+      writeFileSync(
+        join(stateDir, 'state.next.json'),
+        JSON.stringify({
+          version: 1,
+          branchName: 'feat/win32',
+          syncedAt: '2026-12-12T00:00:00.000Z',
+          currentPrId: null,
+          snapshotCompleteness: {
+            includesComments: false,
+            includesReviews: false,
+            includesReviewComments: false,
+          },
+        }),
+      );
+      writeFileSync(
+        join(stateDir, 'advance.next.json'),
+        JSON.stringify({
+          version: 1,
+          head,
+          current: false,
+          previous: false,
+        }),
+      );
+      return {
+        projectId: PROJECT,
+        worktreeId: 'wt-win32',
+        repoStorageKey: 'project-root',
+      };
+    };
+
+    // 1. win32: fails N times with EPERM/EBUSY then succeeds.
+    await jest.isolateModulesAsync(async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), 'hook-state-w1-')));
+      const stateDir = join(
+        root,
+        'workspaces',
+        PROJECT,
+        'worktree-data',
+        'wt-win32',
+        'github-pr',
+        'project-root',
+      );
+      try {
+        const location = seedStagedAdvance(stateDir, 'head-retry-ok');
+        const failures = ['EPERM', 'EBUSY'];
+        const delays: number[] = [];
+        let stateRenameCalls = 0;
+        const host: typeof HostModule =
+          await import('@canopy/core-runtime/node/github/pr-state/host');
+        host.bindPrStateHost({
+          mkdir: async (path, options) => {
+            await fsMkdir(path, options);
+          },
+          writeFile: async (path, data, encoding) => {
+            await fsWriteFile(path, data, encoding);
+          },
+          rename: async (from, to) => {
+            if (to.endsWith('state.json')) {
+              stateRenameCalls += 1;
+              const code = failures[stateRenameCalls - 1];
+              if (code) throw errnoError(code);
+            }
+            await fsRename(from, to);
+          },
+          rm: (path, options) => fsRm(path, options),
+          getGitHubPrStateDir: () => stateDir,
+          getWorktreeDataDir: () => join(root, 'worktree-data'),
+          getExecutionObservabilityIngest: () => ({
+            recordUsageMetricEvent: (): void => undefined,
+          }),
+          logMainProcessWarn: () => undefined,
+          interpretPrMergeQueueHookSample: () => ({
+            triggers: [],
+            mergeQueue: undefined,
+          }),
+          readPrMergeQueueSnapshot: () => undefined,
+          platform: 'win32',
+          sleep: (ms) => {
+            delays.push(ms);
+            return Promise.resolve();
+          },
+        });
+        const core: typeof CoreModule =
+          await import('@canopy/core-runtime/node/github/pr-state/hook-state');
+        await core.settlePrTrackingState(location, () =>
+          Promise.resolve('head-retry-ok'),
+        );
+        expect(stateRenameCalls).toBe(3);
+        expect(delays).toEqual([50, 100]);
+        expect(
+          JSON.parse(readFileSync(join(stateDir, 'state.json'), 'utf8')),
+        ).toMatchObject({ branchName: 'feat/win32' });
+        expect(readdirSync(stateDir)).toEqual(['state.json']);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    // 2. win32: always fails with EPERM -> 10 attempts, surfaces exact error, staged files stay intact.
+    await jest.isolateModulesAsync(async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), 'hook-state-w2-')));
+      const stateDir = join(
+        root,
+        'workspaces',
+        PROJECT,
+        'worktree-data',
+        'wt-win32',
+        'github-pr',
+        'project-root',
+      );
+      try {
+        const location = seedStagedAdvance(stateDir, 'head-always-fail');
+        const delays: number[] = [];
+        let calls = 0;
+        const host: typeof HostModule =
+          await import('@canopy/core-runtime/node/github/pr-state/host');
+        host.bindPrStateHost({
+          mkdir: async (path, options) => {
+            await fsMkdir(path, options);
+          },
+          writeFile: async (path, data, encoding) => {
+            await fsWriteFile(path, data, encoding);
+          },
+          rename: () => {
+            calls += 1;
+            return Promise.reject(errnoError('EPERM'));
+          },
+          rm: (path, options) => fsRm(path, options),
+          getGitHubPrStateDir: () => stateDir,
+          getWorktreeDataDir: () => join(root, 'worktree-data'),
+          getExecutionObservabilityIngest: () => ({
+            recordUsageMetricEvent: (): void => undefined,
+          }),
+          logMainProcessWarn: () => undefined,
+          interpretPrMergeQueueHookSample: () => ({
+            triggers: [],
+            mergeQueue: undefined,
+          }),
+          readPrMergeQueueSnapshot: () => undefined,
+          platform: 'win32',
+          sleep: (ms) => {
+            delays.push(ms);
+            return Promise.resolve();
+          },
+        });
+        const core: typeof CoreModule =
+          await import('@canopy/core-runtime/node/github/pr-state/hook-state');
+        await expect(
+          core.settlePrTrackingState(location, () =>
+            Promise.resolve('head-always-fail'),
+          ),
+        ).rejects.toMatchObject({ code: 'EPERM' });
+        expect(calls).toBe(10);
+        expect(delays).toEqual(EXPECTED_WIN32_DELAYS);
+        expect(readdirSync(stateDir).sort()).toEqual([
+          'advance.next.json',
+          'state.next.json',
+        ]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    // 3. win32 stacked with pr-state-store gateway: 10 attempts total (no 10x10 multiplication).
+    await jest.isolateModulesAsync(async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), 'hook-state-w3-')));
+      const stateDir = join(
+        root,
+        'workspaces',
+        PROJECT,
+        'worktree-data',
+        'wt-win32',
+        'github-pr',
+        'project-root',
+      );
+      try {
+        const location = seedStagedAdvance(stateDir, 'head-stacked-fail');
+        const delays: number[] = [];
+        let calls = 0;
+        const { createGitHubPrStateWriter } =
+          await import('@canopy/core-runtime/node/github/pr-state-store');
+        const writer = createGitHubPrStateWriter({
+          isStateDir: (dir) => dir === stateDir,
+          platform: 'win32',
+          sleep: (ms) => {
+            delays.push(ms);
+            return Promise.resolve();
+          },
+          rename: () => {
+            calls += 1;
+            return Promise.reject(errnoError('EBUSY'));
+          },
+        });
+        const host: typeof HostModule =
+          await import('@canopy/core-runtime/node/github/pr-state/host');
+        host.bindPrStateHost({
+          mkdir: (path, options) => writer.mkdir(path, options),
+          writeFile: (path, data, encoding) =>
+            writer.writeFile(path, data, encoding),
+          rename: (from, to) => writer.rename(from, to),
+          rm: (path, options) => writer.rm(path, options),
+          getGitHubPrStateDir: () => stateDir,
+          getWorktreeDataDir: () => join(root, 'worktree-data'),
+          getExecutionObservabilityIngest: () => ({
+            recordUsageMetricEvent: (): void => undefined,
+          }),
+          logMainProcessWarn: () => undefined,
+          interpretPrMergeQueueHookSample: () => ({
+            triggers: [],
+            mergeQueue: undefined,
+          }),
+          readPrMergeQueueSnapshot: () => undefined,
+          platform: 'win32',
+          sleep: (ms) => {
+            delays.push(ms);
+            return Promise.resolve();
+          },
+        });
+        const core: typeof CoreModule =
+          await import('@canopy/core-runtime/node/github/pr-state/hook-state');
+        await expect(
+          core.settlePrTrackingState(location, () =>
+            Promise.resolve('head-stacked-fail'),
+          ),
+        ).rejects.toMatchObject({ code: 'EBUSY' });
+        expect(calls).toBe(10);
+        expect(delays).toEqual(EXPECTED_WIN32_DELAYS);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    // 4. POSIX (linux): transient EBUSY surfaces immediately on attempt 1 with no retries.
+    await jest.isolateModulesAsync(async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), 'hook-state-p1-')));
+      const stateDir = join(
+        root,
+        'workspaces',
+        PROJECT,
+        'worktree-data',
+        'wt-win32',
+        'github-pr',
+        'project-root',
+      );
+      try {
+        const location = seedStagedAdvance(stateDir, 'head-posix-fail');
+        const delays: number[] = [];
+        let calls = 0;
+        const host: typeof HostModule =
+          await import('@canopy/core-runtime/node/github/pr-state/host');
+        host.bindPrStateHost({
+          mkdir: async (path, options) => {
+            await fsMkdir(path, options);
+          },
+          writeFile: async (path, data, encoding) => {
+            await fsWriteFile(path, data, encoding);
+          },
+          rename: () => {
+            calls += 1;
+            return Promise.reject(errnoError('EBUSY'));
+          },
+          rm: (path, options) => fsRm(path, options),
+          getGitHubPrStateDir: () => stateDir,
+          getWorktreeDataDir: () => join(root, 'worktree-data'),
+          getExecutionObservabilityIngest: () => ({
+            recordUsageMetricEvent: (): void => undefined,
+          }),
+          logMainProcessWarn: () => undefined,
+          interpretPrMergeQueueHookSample: () => ({
+            triggers: [],
+            mergeQueue: undefined,
+          }),
+          readPrMergeQueueSnapshot: () => undefined,
+          platform: 'linux',
+          sleep: (ms) => {
+            delays.push(ms);
+            return Promise.resolve();
+          },
+        });
+        const core: typeof CoreModule =
+          await import('@canopy/core-runtime/node/github/pr-state/hook-state');
+        await expect(
+          core.settlePrTrackingState(location, () =>
+            Promise.resolve('head-posix-fail'),
+          ),
+        ).rejects.toMatchObject({ code: 'EBUSY' });
+        expect(calls).toBe(1);
+        expect(delays).toEqual([]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+  });
+});
+
+// CAN-9913 PR 7.11o: core.pullRequest.get, .list and .mergeQueue.get from
+// this computer's own windows (window IPC and the main renderer relay) fail
+// closed. A latched or unreachable daemon, a host setup failure, a session
+// that closes under the read and a lapsed lease refuse as unavailable with
+// nothing read in process. A read inside a GitHub projection, a daemon with no
+// GitHub credential (core.pullRequest.notAuthenticated), and every other
+// caller, a Remote Control bridge included, keep today's path.
+describe('pull request reads fail closed for local windows (CAN-9913 PR 7.11o)', () => {
+  type Adapter = typeof PullRequestRouteAdapterModule;
+  type Access = typeof DaemonAccessModule;
+  type Health = typeof DaemonHealthModule;
+  type Connection = typeof DaemonConnectionModule;
+  const unavailable = {
+    payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+  };
+  const OPERATIONS = [
+    'core.pullRequest.get',
+    'core.pullRequest.list',
+    'core.pullRequest.mergeQueue.get',
+  ] as const;
+  const spies: jest.SpyInstance[] = [];
+  let adapter: Adapter;
+  let access: Access;
+  let health: ReturnType<Health['getElectronDaemonHealth']>;
+  let connection: Connection;
+  let noteFallback: jest.SpyInstance;
+  const local = {
+    'core.pullRequest.get': jest.fn(() => ({ pullRequestId: 'in-process' })),
+    'core.pullRequest.list': jest.fn(() => ({ items: [], nextCursor: null })),
+    'core.pullRequest.mergeQueue.get': jest.fn(() => ({ entries: [] })),
+  };
+  const windowCaller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:7111',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop',
+    grants: ['core.pullRequest.read'],
+  };
+  const relayCaller: CanopyCallerDescriptor = {
+    ...windowCaller,
+    principalId: 'local-desktop-renderer:main',
+    clientInstanceId: 'renderer-relay:7111',
+  };
+  const bridgeCaller: CanopyCallerDescriptor = {
+    ...windowCaller,
+    principalId: 'remote-device:controller-7111',
+    clientInstanceId: 'remote-bridge:7111',
+  };
+
+  function reads(): Record<
+    (typeof OPERATIONS)[number],
+    (caller: CanopyCallerDescriptor) => Promise<unknown>
+  > {
+    const routed = adapter.routePullRequestReadsToDaemon({
+      queries: local,
+    } as never) as unknown as {
+      queries: Record<
+        (typeof OPERATIONS)[number],
+        (params: unknown, context: unknown) => Promise<unknown>
+      >;
+    };
+    const context = (caller: CanopyCallerDescriptor): unknown => ({
+      caller,
+      signal: new AbortController().signal,
+    });
+    return {
+      'core.pullRequest.get': (caller) =>
+        routed.queries['core.pullRequest.get'](
+          { pullRequestId: 'pr-711o', refresh: false },
+          context(caller),
+        ),
+      'core.pullRequest.list': (caller) =>
+        routed.queries['core.pullRequest.list'](
+          {
+            integrationId: 'github',
+            repositoryId: 'repo-711o',
+            states: ['open'],
+            cursor: null,
+            limit: 10,
+          },
+          context(caller),
+        ),
+      'core.pullRequest.mergeQueue.get': (caller) =>
+        routed.queries['core.pullRequest.mergeQueue.get'](
+          { repository: 'owner/repo', baseBranch: 'main' },
+          context(caller),
+        ),
+    };
+  }
+  const inProcessCalls = (): number =>
+    Object.values(local).reduce((sum, read) => sum + read.mock.calls.length, 0);
+
+  function hostResolves(): void {
+    spies.push(
+      jest.spyOn(access, 'getElectronDaemonFilesContext').mockResolvedValue({
+        authorityId: 'daemon-authority',
+        canonicalDataRoot: dataDir,
+      }),
+    );
+  }
+  function connections(get: jest.Mock): void {
+    spies.push(
+      jest
+        .spyOn(access, 'getElectronDaemonConnections')
+        .mockReturnValue({ get } as unknown as ReturnType<
+          Access['getElectronDaemonConnections']
+        >),
+    );
+  }
+  function session(
+    query: jest.Mock,
+    signal: AbortSignal = new AbortController().signal,
+  ): void {
+    hostResolves();
+    connections(jest.fn(() => Promise.resolve({ client: { query, signal } })));
+  }
+  async function refusal(payload: {
+    kind: string;
+    code?: string;
+    message: string;
+  }): Promise<Error> {
+    const { CanopyClientError } = await import('@canopy/core-client');
+    return new CanopyClientError({
+      ...payload,
+      retry: { kind: 'never' },
+    } as never);
+  }
+
+  beforeAll(async () => {
+    adapter = await import('../canopy-runtime/core-pull-request-route-adapter');
+    access = await import('../canopy-runtime/electron-daemon-access');
+    health = (
+      await import('../canopy-runtime/electron-daemon-health')
+    ).getElectronDaemonHealth();
+    connection = await import('../canopy-runtime/electron-daemon-connection');
+  });
+  beforeEach(() => {
+    Object.values(local).forEach((read) => read.mockClear());
+    noteFallback = jest.spyOn(health, 'noteFallback');
+    spies.push(
+      noteFallback,
+      jest.spyOn(health, 'isLatched').mockReturnValue(false),
+    );
+  });
+  afterEach(() => {
+    spies.splice(0).forEach((spy) => spy.mockRestore());
+  });
+
+  it('refuses a window and a main relay caller as unavailable on a latched daemon, before any dial or in-process read', async () => {
+    spies.push(jest.spyOn(health, 'isLatched').mockReturnValue(true));
+    const get = jest.fn();
+    connections(get);
+    for (const caller of [windowCaller, relayCaller]) {
+      for (const operation of OPERATIONS) {
+        await expect(reads()[operation](caller)).rejects.toMatchObject(
+          unavailable,
+        );
+      }
+    }
+    expect(get).not.toHaveBeenCalled();
+    expect(inProcessCalls()).toBe(0);
+  });
+
+  it('refuses a window as unavailable on an unreachable daemon (dial failure), with no in-process read', async () => {
+    hostResolves();
+    const get = jest.fn(() =>
+      Promise.reject(
+        connection.markUnreachable(new Error('dial failed'), 'connect_timeout'),
+      ),
+    );
+    connections(get);
+    for (const operation of OPERATIONS) {
+      await expect(reads()[operation](windowCaller)).rejects.toMatchObject(
+        unavailable,
+      );
+    }
+    expect(get).toHaveBeenCalledTimes(OPERATIONS.length);
+    expect(noteFallback).toHaveBeenCalledWith(
+      'pull_request_reads',
+      'connect_timeout',
+    );
+    expect(inProcessCalls()).toBe(0);
+  });
+
+  it('refuses a window as unavailable when the daemon host is unavailable, with no in-process read', async () => {
+    spies.push(
+      jest
+        .spyOn(access, 'getElectronDaemonFilesContext')
+        .mockRejectedValue(new Error('no daemon host')),
+    );
+    for (const operation of OPERATIONS) {
+      await expect(reads()[operation](windowCaller)).rejects.toMatchObject(
+        unavailable,
+      );
+    }
+    expect(noteFallback).toHaveBeenCalledWith(
+      'pull_request_reads',
+      'host_unavailable',
+    );
+    expect(inProcessCalls()).toBe(0);
+  });
+
+  it('refuses a window as unavailable when the session closes under the read, with no in-process read', async () => {
+    const dropped = new AbortController();
+    const query = jest.fn(() => {
+      dropped.abort();
+      return Promise.reject(new Error('socket closed'));
+    });
+    session(query, dropped.signal);
+    for (const operation of OPERATIONS) {
+      await expect(reads()[operation](windowCaller)).rejects.toMatchObject(
+        unavailable,
+      );
+    }
+    expect(query).toHaveBeenCalledTimes(OPERATIONS.length);
+    expect(noteFallback).toHaveBeenCalledWith(
+      'pull_request_reads',
+      'connection_lost',
+    );
+    expect(inProcessCalls()).toBe(0);
+  });
+
+  it('refuses a window as unavailable on a lapsed lease, with no in-process read', async () => {
+    const lapsed = await refusal({
+      kind: 'not_found',
+      code: 'core.client.lease.notFound',
+      message: 'The client lease has lapsed.',
+    });
+    const query = jest.fn(() => Promise.reject(lapsed));
+    session(query);
+    for (const operation of OPERATIONS) {
+      await expect(reads()[operation](windowCaller)).rejects.toMatchObject(
+        unavailable,
+      );
+    }
+    expect(query).toHaveBeenCalledTimes(OPERATIONS.length);
+    expect(inProcessCalls()).toBe(0);
+  });
+
+  it('refuses a window as unavailable on the code-free lease-required refusal, with no in-process read', async () => {
+    const lapsed = await refusal({
+      kind: 'not_found',
+      message:
+        'This operation requires a live client lease on this connection.',
+    });
+    const query = jest.fn(() => Promise.reject(lapsed));
+    session(query);
+    for (const operation of OPERATIONS) {
+      await expect(reads()[operation](windowCaller)).rejects.toMatchObject(
+        unavailable,
+      );
+    }
+    expect(query).toHaveBeenCalledTimes(OPERATIONS.length);
+    expect(inProcessCalls()).toBe(0);
+  });
+
+  // A page read with a cursor the daemon minted takes the daemon-only path; it
+  // fails closed the same way as the first page.
+  async function cursorPage(outage: () => void): Promise<unknown> {
+    const routed = adapter.routePullRequestReadsToDaemon({
+      queries: local,
+    } as never) as unknown as {
+      queries: Record<
+        'core.pullRequest.list',
+        (params: unknown, context: unknown) => Promise<unknown>
+      >;
+    };
+    const list = (cursor: string | null): Promise<unknown> =>
+      routed.queries['core.pullRequest.list'](
+        {
+          integrationId: 'github',
+          repositoryId: 'repo-711o',
+          states: ['open'],
+          cursor,
+          limit: 10,
+        },
+        { caller: windowCaller, signal: new AbortController().signal },
+      );
+    session(
+      jest.fn(() =>
+        Promise.resolve({ items: [], nextCursor: 'daemon-cursor-711o' }),
+      ),
+    );
+    await list(null);
+    outage();
+    return list('daemon-cursor-711o');
+  }
+
+  it('refuses a daemon-cursor page as unavailable on a latched daemon, before any dial or in-process read', async () => {
+    const get = jest.fn();
+    await expect(
+      cursorPage(() => {
+        spies.push(jest.spyOn(health, 'isLatched').mockReturnValue(true));
+        connections(get);
+      }),
+    ).rejects.toMatchObject(unavailable);
+    expect(get).not.toHaveBeenCalled();
+    expect(inProcessCalls()).toBe(0);
+  });
+
+  it('refuses a daemon-cursor page as unavailable on an unreachable daemon, with no in-process read', async () => {
+    const get = jest.fn(() =>
+      Promise.reject(
+        connection.markUnreachable(new Error('dial failed'), 'connect_timeout'),
+      ),
+    );
+    await expect(cursorPage(() => connections(get))).rejects.toMatchObject(
+      unavailable,
+    );
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(noteFallback).toHaveBeenCalledWith(
+      'pull_request_reads',
+      'connect_timeout',
+    );
+    expect(inProcessCalls()).toBe(0);
+  });
+
+  it('still reads in process where the daemon has no GitHub credential (core.pullRequest.notAuthenticated)', async () => {
+    const unauthenticated = await refusal({
+      kind: 'failed_precondition',
+      code: 'core.pullRequest.notAuthenticated',
+      message: 'GitHub is not connected on the daemon.',
+    });
+    const query = jest.fn(() => Promise.reject(unauthenticated));
+    session(query);
+    for (const operation of OPERATIONS) {
+      await expect(reads()[operation](windowCaller)).resolves.toBeDefined();
+    }
+    expect(query).toHaveBeenCalledTimes(OPERATIONS.length);
+    expect(inProcessCalls()).toBe(3);
+  });
+
+  it("keeps a Remote Control bridge caller on today's path: a latched daemon still reads in process", async () => {
+    spies.push(jest.spyOn(health, 'isLatched').mockReturnValue(true));
+    const get = jest.fn();
+    connections(get);
+    for (const operation of OPERATIONS) {
+      await expect(reads()[operation](bridgeCaller)).resolves.toBeDefined();
+    }
+    expect(get).not.toHaveBeenCalled();
+    expect(inProcessCalls()).toBe(3);
+  });
+
+  it('selects Windows hosts too, so the refusal holds on win32', async () => {
+    const { DAEMON_PULL_REQUEST_READ_PLATFORMS } =
+      await import('../lib/daemon-pull-request-route');
+    expect(DAEMON_PULL_REQUEST_READ_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
   });
 });

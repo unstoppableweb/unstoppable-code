@@ -1,3 +1,4 @@
+import { openAccountScreen } from '@/lib/account-screen';
 import { SecureStorageNotice } from '@/components/auth/SecureStorageNotice';
 import {
   type JSX,
@@ -285,7 +286,7 @@ export function CanopyCloudAccountSection({
         size="compact"
         ref={oauthLoginRef}
         variant="secondary"
-        onClick={(): void => void auth.handleStartOAuthLogin()}
+        onClick={(): void => openAccountScreen({ title: 'Switch account' })}
         disabled={busy || !storageAvailable}
         data-testid="settings-account-canopy-cloud-oauth-login"
       >
@@ -342,7 +343,7 @@ export function CanopyCloudAccountSection({
                       size="compact"
                       ref={oauthLoginRef}
                       variant="primary"
-                      onClick={(): void => void auth.handleStartOAuthLogin()}
+                      onClick={(): void => openAccountScreen()}
                       disabled={busy}
                       data-testid="settings-account-canopy-cloud-oauth-login"
                     >
@@ -419,7 +420,11 @@ export function CanopyCloudAccountSection({
                 size="compact"
                 ref={oauthLoginRef}
                 variant="secondary"
-                onClick={(): void => void auth.handleStartOAuthLogin()}
+                onClick={(): void =>
+                  oauthConnected && (!switchAccount || signedIn)
+                    ? openAccountScreen({ title: 'Change account' })
+                    : openAccountScreen()
+                }
                 disabled={busy || !storageAvailable}
                 data-testid="settings-account-canopy-cloud-oauth-login"
               >

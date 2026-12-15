@@ -4,6 +4,7 @@ import type {
   InstalledItemStatus,
 } from '@canopy/protocol/installed-items';
 import {
+  InstalledItemRemovalScope,
   InstalledItemStatusControl,
   InstalledItemStatusIcon,
   InstalledItemStatusPicker,
@@ -11,6 +12,7 @@ import {
   InstalledItemStatusUnavailable,
   InstalledStatusFilterDropdown,
 } from '@canopy/ui-shared/components';
+import type { InstalledItemRemovalScopeRow } from '@canopy/ui-shared/lib';
 import type {
   InstalledEntryStatusState,
   InstalledItemMutationOutcome,
@@ -26,6 +28,34 @@ const noop = (): void => undefined;
 const OK: InstalledItemMutationOutcome = { ok: true, notices: [] };
 const succeed = (): Promise<InstalledItemMutationOutcome> =>
   Promise.resolve(OK);
+
+const REMOVAL_ROWS: readonly InstalledItemRemovalScopeRow[] = [
+  {
+    id: 'plugin:market:linter',
+    name: 'Linter',
+    harness: 'Claude',
+    source: 'Market',
+  },
+  {
+    id: 'plugin:openai-curated:linter',
+    name: 'Linter',
+    publisher: 'Acme Tools',
+    harness: 'Codex',
+    source: 'OpenAI curated',
+  },
+];
+
+const LONG_REMOVAL_ROWS: readonly InstalledItemRemovalScopeRow[] = [
+  ...REMOVAL_ROWS,
+  {
+    id: 'plugin:long:linter',
+    name: 'Linter with a very long plugin name that has to wrap inside its column',
+    publisher: 'A publisher whose name is also unusually long',
+    harness: 'Cursor, Copilot, OpenCode',
+    source: 'A team marketplace with a long display name',
+  },
+  { id: 'plugin:bare:linter', name: 'Linter' },
+];
 
 const PLUGIN: InstalledItemSnapshotEntry = {
   target: { kind: 'plugin', marketplaceId: 'market', pluginName: 'linter' },
@@ -336,6 +366,26 @@ export function InstalledStatusSpecimen(): JSX.Element {
             </div>
           </SpecimenCell>
         ))}
+      </SpecimenPanel>
+
+      <SpecimenPanel
+        title="InstalledItemRemovalScope"
+        hint="What one Uninstall removes, in its confirmation"
+      >
+        <SpecimenCell label="Item and one linked copy" wide>
+          <InstalledItemRemovalScope
+            itemName="Linter"
+            rows={REMOVAL_ROWS}
+            testId="lab-removal-scope"
+          />
+        </SpecimenCell>
+        <SpecimenCell label="Long text and missing columns" wide>
+          <InstalledItemRemovalScope
+            itemName="Linter"
+            rows={LONG_REMOVAL_ROWS}
+            testId="lab-removal-scope-long"
+          />
+        </SpecimenCell>
       </SpecimenPanel>
 
       <SpecimenPanel title="InstalledStatusFilterDropdown" hint="Click to open">

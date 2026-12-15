@@ -634,14 +634,27 @@ export {
 } from './families/pull-request-review';
 
 export {
+  appAdvisorSharedArtifactActionCatalog,
+  appAdvisorSharedArtifactActionSchema,
   createSharedArtifactActionFamily,
   sharedArtifactActionCatalog,
   sharedArtifactDispatchJsonSchema,
-  sharedArtifactRepublishActionSchema,
+  sharedArtifactActionSchema,
   SHARED_ARTIFACT_ACTION_TYPES,
+  SHARED_ARTIFACT_PUBLISH_REFUSALS,
   SHARED_ARTIFACT_REPUBLISH_REFUSALS,
+  type AppAdvisorSharedArtifactAction,
+  type AgentSharedArtifactAudience,
+  type AgentSharedArtifactPublishRequest,
   type AgentSharedArtifactRepublishRequest,
+  type AgentSharedArtifactSource,
   type AgentSharedArtifactsPort,
+  type SharedArtifactAction,
+  type SharedArtifactAudienceOption,
+  type SharedArtifactListAudiencesOutcome,
+  type SharedArtifactPublishedAccess,
+  type SharedArtifactPublishOutcome,
+  type SharedArtifactPublishRefusal,
   type SharedArtifactRepublishOutcome,
   type SharedArtifactRepublishRefusal,
 } from './families/shared-artifacts';

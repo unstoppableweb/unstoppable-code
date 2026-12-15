@@ -2,6 +2,7 @@ import type { BrowserWindow } from 'electron';
 import type * as SettingsModule from '../ipc/settings';
 import { getRemoteControlRuntime } from '../remote-control/electron-remote-control';
 import type { AdvisorCredentialActionHost } from './advisor-credential-actions';
+import { loadCanopyCloudAccountPublicState } from '../lib/canopy-cloud-account-store';
 
 /**
  * The owners the window's Settings IPC handlers call (CAN-6008), as App
@@ -15,11 +16,7 @@ export function mainAdvisorCredentialActionHost(options: {
   const settings = (): Promise<typeof SettingsModule> =>
     import('../ipc/settings');
   return {
-    loadCloudAccount: async () => {
-      const { loadCanopyCloudAccountPublicState } =
-        await import('../lib/canopy-cloud-account-store');
-      return loadCanopyCloudAccountPublicState();
-    },
+    loadCloudAccount: async () => loadCanopyCloudAccountPublicState(),
     validateCloudApiKey: async (request) =>
       (await settings()).validateCanopyCloudApiKeyForWindow(request),
     saveCloudApiKey: async (request) =>

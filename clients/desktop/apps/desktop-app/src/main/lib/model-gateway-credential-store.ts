@@ -41,6 +41,14 @@ interface StoredGatewayCredentialRecord {
   /** A successful validation, independent of routing rejection state. */
   validated?: boolean;
   lastError?: string;
+  /**
+   * The gateway in the owner's list this key was saved for (CAN-10012).
+   * Gateway slots name it in their key; the legacy slot, which belongs to
+   * the default, records it here, so a key saved while a gateway was the
+   * default stays that gateway's after another becomes the default. Absent
+   * on keys saved by earlier builds, which belong to the default.
+   */
+  gatewayId?: string;
 }
 
 interface StoredGatewayCredentialFile {
@@ -59,6 +67,8 @@ export interface ModelGatewayCredentialRecord {
   /** A successful validation, independent of routing rejection state. */
   validated?: boolean;
   lastError?: string;
+  /** The gateway the key was saved for, when known. */
+  gatewayId?: string;
 }
 
 export class GatewayCredentialStorageUnavailableError extends Error {
@@ -140,7 +150,8 @@ function isStoredRecord(
     (value.lastValidatedAt === undefined ||
       typeof value.lastValidatedAt === 'string') &&
     (value.validated === undefined || typeof value.validated === 'boolean') &&
-    (value.lastError === undefined || typeof value.lastError === 'string')
+    (value.lastError === undefined || typeof value.lastError === 'string') &&
+    (value.gatewayId === undefined || typeof value.gatewayId === 'string')
   );
 }
 
@@ -178,6 +189,7 @@ function decrypt(
     lastValidatedAt: record.lastValidatedAt,
     validated: record.validated,
     lastError: record.lastError,
+    ...(record.gatewayId ? { gatewayId: record.gatewayId } : {}),
   };
 }
 
@@ -280,14 +292,210 @@ async function writeStore(
 
 let mutationQueue: Promise<void> = Promise.resolve();
 
-function credentialKey(accountId: string, organizationId: string): string {
-  return JSON.stringify([accountId, organizationId]);
+/**
+ * A key's slot. The default gateway keeps the legacy `[account,
+ * organization]` slot, which older builds read; every other gateway of the
+ * owner has `[account, organization, 'gateway', gatewayId]` (CAN-10012). The
+ * file stays `version: 2`: older builds ignore slots they don't know.
+ */
+function credentialKey(
+  accountId: string,
+  organizationId: string,
+  gatewayId?: string | null,
+): string {
+  return gatewayId
+    ? JSON.stringify([accountId, organizationId, 'gateway', gatewayId])
+    : JSON.stringify([accountId, organizationId]);
 }
 
-async function resolveCredentialOwner(
+/** A key staged for a new endpoint until the hosted config saves it. */
+function stagedCredentialKey(
+  accountId: string,
   organizationId: string,
-  baseUrl?: string,
-): Promise<{ accountId: string; key: string } | null> {
+  gatewayId: string | null,
+  endpoint: string | null,
+): string {
+  return gatewayId
+    ? JSON.stringify([
+        accountId,
+        organizationId,
+        'gateway',
+        gatewayId,
+        endpoint,
+      ])
+    : JSON.stringify([accountId, organizationId, endpoint]);
+}
+
+/** Whether a slot key is a gateway slot (active or staged) of `gatewayId`. */
+function isGatewaySlot(
+  key: string,
+  accountId: string,
+  organizationId: string,
+  gatewayId: string,
+): boolean {
+  const prefix = JSON.stringify([
+    accountId,
+    organizationId,
+    'gateway',
+    gatewayId,
+  ]).slice(0, -1);
+  return key === `${prefix}]` || key.startsWith(`${prefix},`);
+}
+
+/** Whether a slot key is the legacy slot or a legacy staged slot. */
+function isLegacySlot(
+  key: string,
+  accountId: string,
+  organizationId: string,
+): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(key);
+  } catch {
+    return false;
+  }
+  return (
+    Array.isArray(parsed) &&
+    parsed[0] === accountId &&
+    parsed[1] === organizationId &&
+    (parsed.length === 2 || (parsed.length === 3 && parsed[2] !== 'gateway'))
+  );
+}
+
+type GatewayAccountEntry = NonNullable<
+  Extract<
+    Awaited<ReturnType<typeof readCanopyCloudAccountWithStatus>>,
+    { status: 'ok' }
+  >['entry']
+>;
+
+/** The account fields that say which gateways an owner has. */
+export type GatewayOwnerFields = Pick<
+  GatewayAccountEntry,
+  | 'account'
+  | 'personalOrganizationId'
+  | 'personalModelGateway'
+  | 'personalModelGateways'
+  | 'enforcedSettings'
+  | 'organizationModelGatewayConfigs'
+>;
+
+interface OwnerGatewayPolicy {
+  gatewayId?: string;
+  baseUrl: string;
+}
+
+/** The owner's switched-on gateways the account routes, the default first. */
+function ownerGatewayPolicies(
+  entry: GatewayOwnerFields | null,
+  organizationId: string,
+): OwnerGatewayPolicy[] {
+  if (!entry) return [];
+  if (entry.personalOrganizationId === organizationId) {
+    if (entry.personalModelGateways?.length) return entry.personalModelGateways;
+    return entry.personalModelGateway ? [entry.personalModelGateway] : [];
+  }
+  return (
+    entry.enforcedSettings
+      ?.filter((org) => org.organizationId === organizationId)
+      .flatMap((org) =>
+        org.policies.flatMap((policy) =>
+          policy.kind === 'model-gateway' ? [policy] : [],
+        ),
+      ) ?? []
+  );
+}
+
+/**
+ * The owner's default gateway id, when the account names it: an
+ * organization's list (switched off or not), else the first routed policy.
+ */
+export function defaultModelGatewayId(
+  entry: GatewayOwnerFields | null,
+  organizationId: string,
+): string | undefined {
+  const config = entry?.organizationModelGatewayConfigs?.find(
+    (candidate) => candidate.organizationId === organizationId,
+  );
+  return (
+    config?.gateways?.[0]?.gatewayId ??
+    ownerGatewayPolicies(entry, organizationId)[0]?.gatewayId
+  );
+}
+
+/** The URL fingerprint of the owner's default gateway, when the account says. */
+function defaultModelGatewayFingerprint(
+  entry: GatewayOwnerFields | null,
+  organizationId: string,
+): string | undefined {
+  const config = entry?.organizationModelGatewayConfigs?.find(
+    (candidate) => candidate.organizationId === organizationId,
+  );
+  const listed = config?.gateways?.[0]?.baseUrlFingerprint;
+  if (listed) return listed;
+  const policy = ownerGatewayPolicies(entry, organizationId)[0];
+  return policy
+    ? (gatewayUrlFingerprint(policy.baseUrl) ?? undefined)
+    : undefined;
+}
+
+/**
+ * Where a gateway's key lives. `legacy` is true for the default (or an
+ * unnamed gateway), whose key is the legacy slot's; `gatewayId` is the
+ * gateway's id when known, so the default's id tags the legacy record.
+ */
+interface CredentialSlot {
+  accountId: string;
+  key: string;
+  legacy: boolean;
+  gatewayId: string | undefined;
+}
+
+function credentialSlot(
+  entry: GatewayOwnerFields | null,
+  accountId: string,
+  organizationId: string,
+  gatewayId: string | undefined,
+): CredentialSlot {
+  const defaultId = defaultModelGatewayId(entry, organizationId);
+  const legacy = gatewayId === undefined || gatewayId === defaultId;
+  const id = gatewayId ?? defaultId;
+  return {
+    accountId,
+    key: credentialKey(accountId, organizationId, legacy ? null : id),
+    legacy,
+    gatewayId: id,
+  };
+}
+
+/**
+ * Whether a stored record holds the key of `slot`'s gateway: its own gateway
+ * slots, or the legacy slots when the record names that gateway, or names
+ * none and the gateway is the default.
+ */
+function recordBelongsToSlot(
+  key: string,
+  record: StoredGatewayCredentialRecord,
+  organizationId: string,
+  slot: CredentialSlot,
+): boolean {
+  if (
+    record.accountId !== slot.accountId ||
+    record.organizationId !== organizationId
+  )
+    return false;
+  if (
+    slot.gatewayId &&
+    isGatewaySlot(key, slot.accountId, organizationId, slot.gatewayId)
+  )
+    return true;
+  if (!isLegacySlot(key, slot.accountId, organizationId)) return false;
+  return record.gatewayId === undefined
+    ? slot.legacy
+    : record.gatewayId === slot.gatewayId;
+}
+
+async function readGatewayAccount(): Promise<GatewayAccountEntry | null> {
   const read = await readCanopyCloudAccountWithStatus();
   if (read.status !== 'ok') {
     const failure =
@@ -297,7 +505,20 @@ async function resolveCredentialOwner(
     if (failure) throw new GatewayCredentialStorageUnavailableError(failure);
     throw read.error;
   }
-  const account = read.entry;
+  return read.entry;
+}
+
+/**
+ * The account that may hold a key for this organization's gateway, and the
+ * slot it lives in. `gatewayId` names the gateway, since two can share a
+ * URL; a URL is checked against that gateway's own policy, never another's.
+ */
+async function resolveCredentialOwner(
+  organizationId: string,
+  baseUrl?: string,
+  gatewayId?: string,
+): Promise<CredentialSlot | null> {
+  const account = await readGatewayAccount();
   const accountId = account?.account?.id.trim();
   const setupOrganization = account?.organizations?.find(
     (org) => org.id === organizationId,
@@ -306,21 +527,21 @@ async function resolveCredentialOwner(
     account?.personalOrganizationId === organizationId ||
     setupOrganization?.role === 'OWNER' ||
     setupOrganization?.role === 'ADMIN';
+  // Personal is always its owner's; a member needs the organization's policy
+  // for this gateway at this URL.
   const organizationIsCurrent =
     setupAuthorized ||
-    account?.enforcedSettings?.some(
-      (org) =>
-        org.organizationId === organizationId &&
-        org.policies.some(
-          (policy) =>
-            policy.kind === 'model-gateway' &&
-            (baseUrl === undefined ||
-              normalizeModelGatewayBaseUrl(policy.baseUrl) ===
-                normalizeModelGatewayBaseUrl(baseUrl)),
-        ),
+    ownerGatewayPolicies(account, organizationId).some(
+      (policy, position) =>
+        (gatewayId === undefined
+          ? position === 0
+          : policy.gatewayId === gatewayId) &&
+        (baseUrl === undefined ||
+          normalizeModelGatewayBaseUrl(policy.baseUrl) ===
+            normalizeModelGatewayBaseUrl(baseUrl)),
     );
   return accountId && organizationIsCurrent
-    ? { accountId, key: credentialKey(accountId, organizationId) }
+    ? credentialSlot(account, accountId, organizationId, gatewayId)
     : null;
 }
 
@@ -408,9 +629,48 @@ function queueMutation(
   return next;
 }
 
+/**
+ * The newest of a gateway's stored keys for `endpoint`, or with no endpoint
+ * known, the key in its active slot.
+ */
+function pickGatewayRecord(
+  records: Record<string, StoredGatewayCredentialRecord>,
+  organizationId: string,
+  slot: CredentialSlot,
+  endpoint: string | null,
+): StoredGatewayCredentialRecord | undefined {
+  const owned = Object.entries(records).filter(([key, record]) =>
+    recordBelongsToSlot(key, record, organizationId, slot),
+  );
+  if (endpoint === null) {
+    // The gateway's own active slot first, then the legacy one it owns.
+    const own = slot.gatewayId
+      ? records[credentialKey(slot.accountId, organizationId, slot.gatewayId)]
+      : undefined;
+    const legacy = records[credentialKey(slot.accountId, organizationId)];
+    return [own, legacy].find(
+      (record) =>
+        record !== undefined &&
+        owned.some(([, candidate]) => candidate === record),
+    );
+  }
+  // A legacy client can repair the active slot after this client staged a
+  // key, so the newest matching record wins rather than a fixed slot.
+  return owned
+    .map(([, record]) => record)
+    .filter(
+      (record) =>
+        normalizeModelGatewayBaseUrl(record.baseUrlAtSave) === endpoint,
+    )
+    .sort(
+      (left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt),
+    )[0];
+}
+
 export async function loadModelGatewayCredential(
   organizationId: string,
   expectedBaseUrl?: string,
+  gatewayId?: string,
 ): Promise<ModelGatewayCredentialRecord | null> {
   const target = await deviceGatewayTarget(organizationId);
   if (target === 'refused') return null;
@@ -419,70 +679,70 @@ export async function loadModelGatewayCredential(
       loadLocalModelGatewayCredential(expectedBaseUrl),
     );
   const storage = availableStorage();
-  const owner = await resolveCredentialOwner(organizationId, expectedBaseUrl);
+  const owner = await resolveCredentialOwner(
+    organizationId,
+    expectedBaseUrl,
+    gatewayId,
+  );
   if (!owner) return null;
   const account = await readCanopyCloudAccountWithStatus();
   const entry = account.status === 'ok' ? account.entry : null;
-  const configuredBaseUrl =
-    entry?.personalOrganizationId === organizationId
-      ? entry.personalModelGateway?.baseUrl
-      : entry?.enforcedSettings
-          ?.find((org) => org.organizationId === organizationId)
-          ?.policies.find((policy) => policy.kind === 'model-gateway')?.baseUrl;
+  const policies = ownerGatewayPolicies(entry, organizationId);
+  const configuredBaseUrl = (
+    gatewayId === undefined
+      ? policies[0]
+      : policies.find((policy) => policy.gatewayId === gatewayId)
+  )?.baseUrl;
   const endpoint = normalizeModelGatewayBaseUrl(
     expectedBaseUrl ?? configuredBaseUrl,
   );
-  const records = (await readStore()).records;
-  const staged = endpoint
-    ? records[JSON.stringify([owner.accountId, organizationId, endpoint])]
-    : undefined;
-  const active = records[owner.key];
-  const activeMatches =
-    endpoint !== null &&
-    normalizeModelGatewayBaseUrl(active?.baseUrlAtSave) === endpoint;
-  // A legacy client can repair the active slot after this client staged a key.
-  // Prefer the newest matching record rather than permanently shadowing it.
-  const stored =
-    staged &&
-    (!activeMatches ||
-      Date.parse(staged.updatedAt) > Date.parse(active.updatedAt))
-      ? staged
-      : active;
-  if (
-    endpoint &&
-    normalizeModelGatewayBaseUrl(stored?.baseUrlAtSave) !== endpoint
-  )
-    return null;
+  const stored = pickGatewayRecord(
+    (await readStore()).records,
+    organizationId,
+    owner,
+    endpoint,
+  );
   if (!stored) return null;
   const currentOwner = await resolveCredentialOwner(
     organizationId,
     expectedBaseUrl,
+    gatewayId,
   );
-  if (currentOwner?.accountId !== owner.accountId) return null;
+  if (
+    currentOwner?.accountId !== owner.accountId ||
+    currentOwner.key !== owner.key
+  )
+    return null;
   return decrypt(storage, stored);
 }
 
 /**
  * Whether this computer can send through the organization's gateway: a
  * non-empty key saved for `baseUrl`, or for the URL the account reports when
- * it is omitted.
+ * it is omitted. `gatewayId` names the gateway; omitted means the default.
  */
 export async function hasUsableModelGatewayCredential(
   organizationId: string,
   baseUrl?: string,
+  gatewayId?: string,
 ): Promise<boolean> {
-  const credential = await loadModelGatewayCredential(organizationId, baseUrl);
+  const credential = await loadModelGatewayCredential(
+    organizationId,
+    baseUrl,
+    gatewayId,
+  );
   return credential !== null && credential.apiKey.trim() !== '';
 }
 
 /**
- * Whether this account has a non-empty key for the organization, saved for any
- * endpoint. Only status reads it: a key for an older endpoint means the
- * gateway was set up here and needs its key saved again, never that it can
- * send.
+ * Whether this account has a non-empty key for the organization's gateway,
+ * saved for any endpoint. Only status reads it: a key for an older endpoint
+ * means the gateway was set up here and needs its key saved again, never
+ * that it can send.
  */
 export async function hasModelGatewayCredential(
   organizationId: string,
+  gatewayId?: string,
 ): Promise<boolean> {
   const target = await deviceGatewayTarget(organizationId);
   if (target === 'refused') return false;
@@ -493,15 +753,62 @@ export async function hasModelGatewayCredential(
     return credential !== null && credential.apiKey.trim() !== '';
   }
   const storage = availableStorage();
-  const owner = await resolveCredentialOwner(organizationId);
-  const stored = owner ? (await readStore()).records[owner.key] : undefined;
+  const owner = await resolveCredentialOwner(
+    organizationId,
+    undefined,
+    gatewayId,
+  );
+  const stored = owner
+    ? pickGatewayRecord(
+        (await readStore()).records,
+        organizationId,
+        owner,
+        null,
+      )
+    : undefined;
   return stored !== undefined && decrypt(storage, stored).apiKey.trim() !== '';
+}
+
+/**
+ * Before a key is written into the legacy slot for the default, a record
+ * there that belongs to another gateway (the default before it) moves to that
+ * gateway's own slot, so making another gateway the default never loses or
+ * hands over a key.
+ */
+function moveForeignLegacyRecords(
+  file: StoredGatewayCredentialFile,
+  organizationId: string,
+  slot: Pick<CredentialSlot, 'accountId' | 'gatewayId'>,
+): boolean {
+  let moved = false;
+  for (const [key, record] of Object.entries(file.records)) {
+    if (
+      record.accountId !== slot.accountId ||
+      record.organizationId !== organizationId ||
+      record.gatewayId === undefined ||
+      record.gatewayId === slot.gatewayId ||
+      !isLegacySlot(key, slot.accountId, organizationId)
+    )
+      continue;
+    const own = credentialKey(slot.accountId, organizationId, record.gatewayId);
+    const current = file.records[own];
+    if (
+      !current ||
+      Date.parse(current.updatedAt) < Date.parse(record.updatedAt)
+    )
+      file.records[own] = record;
+    delete file.records[key];
+    moved = true;
+  }
+  return moved;
 }
 
 export async function saveModelGatewayCredential(input: {
   organizationId: string;
   apiKey: string;
   baseUrlAtSave: string;
+  /** The gateway the key is for; omitted means the default. */
+  gatewayId?: string;
   lastValidatedAt?: string;
   /** A successful validation, independent of routing rejection state. */
   validated?: boolean;
@@ -527,6 +834,7 @@ export async function saveModelGatewayCredential(input: {
   const owner = await resolveCredentialOwner(
     input.organizationId,
     input.baseUrlAtSave,
+    input.gatewayId,
   );
   if (
     !owner ||
@@ -540,49 +848,70 @@ export async function saveModelGatewayCredential(input: {
       const current = await resolveCredentialOwner(
         input.organizationId,
         input.baseUrlAtSave,
+        input.gatewayId,
       );
-      if (!current || current.accountId !== owner.accountId)
+      if (
+        !current ||
+        current.accountId !== owner.accountId ||
+        current.key !== owner.key
+      )
         throw new GatewayCredentialAccountChangedError(
           'Gateway account or authorization changed',
         );
       input.signal?.throwIfAborted();
       const baseUrl = normalizeModelGatewayBaseUrl(input.baseUrlAtSave);
       if (apiKey && !baseUrl) throw new Error('Invalid gateway endpoint');
-      const endpointKey = JSON.stringify([
+      const owned = Object.entries(file.records).filter(([key, record]) =>
+        recordBelongsToSlot(key, record, input.organizationId, owner),
+      );
+      if (!apiKey) {
+        // Clearing one gateway's key leaves the owner's other gateways'.
+        owned.forEach(([key]) => delete file.records[key]);
+        return;
+      }
+      if (owner.legacy)
+        moveForeignLegacyRecords(file, input.organizationId, owner);
+      const stagedKey = stagedCredentialKey(
         owner.accountId,
         input.organizationId,
+        owner.legacy ? null : (owner.gatewayId ?? null),
         baseUrl,
-      ]);
+      );
       const existing = file.records[owner.key];
       // Keep the active endpoint intact until the matching hosted config saves.
       const key =
         existing &&
         normalizeModelGatewayBaseUrl(existing.baseUrlAtSave) !== baseUrl
-          ? endpointKey
+          ? stagedKey
           : owner.key;
-      if (!apiKey) {
-        Object.entries(file.records).forEach(([key, record]) => {
-          if (
-            record.accountId === owner.accountId &&
-            record.organizationId === input.organizationId
-          )
-            delete file.records[key];
-        });
-        return;
-      }
       input.signal?.throwIfAborted();
-      const previousTimes = Object.values(file.records)
-        .filter(
-          (record) =>
-            record.accountId === owner.accountId &&
-            record.organizationId === input.organizationId,
-        )
-        .map((record) => Date.parse(record.updatedAt))
+      const previousTimes = owned
+        .map(([, record]) => Date.parse(record.updatedAt))
         .filter(Number.isFinite);
       const updatedAt = new Date(
         Math.max(Date.now(), ...previousTimes.map((time) => time + 1)),
       ).toISOString();
-      if (key === owner.key) delete file.records[endpointKey];
+      if (key === owner.key) delete file.records[stagedKey];
+      // The default's key took over the legacy slot: its copy in a gateway
+      // slot from before it was the default is superseded.
+      if (owner.legacy && owner.gatewayId)
+        owned.forEach(([ownedKey]) => {
+          if (
+            isGatewaySlot(
+              ownedKey,
+              owner.accountId,
+              input.organizationId,
+              owner.gatewayId ?? '',
+            )
+          )
+            delete file.records[ownedKey];
+        });
+      // A gateway that is no longer the default drops its old legacy copy.
+      if (!owner.legacy)
+        owned.forEach(([ownedKey]) => {
+          if (isLegacySlot(ownedKey, owner.accountId, input.organizationId))
+            delete file.records[ownedKey];
+        });
       file.records[key] = {
         accountId: owner.accountId,
         organizationId: input.organizationId,
@@ -592,6 +921,7 @@ export async function saveModelGatewayCredential(input: {
         lastValidatedAt: input.lastValidatedAt,
         validated: input.validated,
         lastError: input.lastError,
+        ...(owner.gatewayId ? { gatewayId: owner.gatewayId } : {}),
       };
     },
     { requiresWrite: Boolean(apiKey), replaceOwnerlessLegacy: true },
@@ -599,15 +929,17 @@ export async function saveModelGatewayCredential(input: {
 }
 
 /**
- * Delete every stored key (active and staged) for an organization after its
- * gateway was removed. The owner resolves without an endpoint, because the
- * removed gateway no longer has one. Returns `unauthorized`, deleting nothing,
- * when the current account is not `expectedAccountId` or is not authorized for
- * the org, and `nothing-to-clear` when this device stored no key for it.
+ * Delete stored keys (active and staged) after a gateway was removed: every
+ * key of the organization, or with `gatewayId` only that gateway's. The
+ * owner resolves without an endpoint, because the removed gateway no longer
+ * has one. Returns `unauthorized`, deleting nothing, when the current
+ * account is not `expectedAccountId` or is not authorized for the org, and
+ * `nothing-to-clear` when this device stored no key for it.
  */
 export async function clearModelGatewayCredential(
   organizationId: string,
   expectedAccountId?: string,
+  gatewayId?: string,
 ): Promise<'cleared' | 'nothing-to-clear' | 'unauthorized'> {
   const target = await deviceGatewayTarget(organizationId);
   if (target !== 'account') {
@@ -627,14 +959,26 @@ export async function clearModelGatewayCredential(
     (expectedAccountId !== undefined && owner.accountId !== expectedAccountId)
   )
     return 'unauthorized';
+  // The removed gateway may already be gone from the account, so its slot
+  // is named by its id: the default's legacy key goes only if it names it.
+  const slot: CredentialSlot | null = gatewayId
+    ? {
+        accountId: owner.accountId,
+        key: credentialKey(owner.accountId, organizationId, gatewayId),
+        legacy: owner.gatewayId === gatewayId,
+        gatewayId,
+      }
+    : null;
   // An ownerless legacy store holds no record this account could own, so the
   // skipped mutation still leaves nothing of this owner's behind.
   let deleted = false;
   await queueMutation((file) => {
     Object.entries(file.records).forEach(([key, record]) => {
       if (
-        record.accountId === owner.accountId &&
-        record.organizationId === organizationId
+        slot
+          ? recordBelongsToSlot(key, record, organizationId, slot)
+          : record.accountId === owner.accountId &&
+            record.organizationId === organizationId
       ) {
         delete file.records[key];
         deleted = true;
@@ -648,17 +992,33 @@ export async function clearModelGatewayCredential(
 /**
  * Delete the account's keys (active and staged) for an organization that were
  * saved for the URL with `baseUrlFingerprint`, once its gateway has moved off
- * that URL or been removed. Ownership is the account alone: a removed gateway
- * no longer authorizes the organization, and deleting this account's own record
- * is always safe. Keys for any other URL, such as one staged for a gateway
- * being set up, stay; the newest of them takes over an emptied active slot.
+ * that URL or been removed. With `gatewayId` only that gateway's keys go, so
+ * another gateway at the same URL keeps its own. Ownership is the account
+ * alone: a removed gateway no longer authorizes the organization, and
+ * deleting this account's own record is always safe. Keys for any other URL,
+ * such as one staged for a gateway being set up, stay; the newest of them
+ * takes over an emptied active slot.
  */
 export async function clearModelGatewayCredentialsForEndpoint(input: {
   accountId: string;
   organizationId: string;
   baseUrlFingerprint: string;
+  gatewayId?: string;
+  /** The gateway was the default when its key was saved without an id. */
+  wasDefault?: boolean;
 }): Promise<boolean> {
-  const activeKey = credentialKey(input.accountId, input.organizationId);
+  const slot: CredentialSlot | null = input.gatewayId
+    ? {
+        accountId: input.accountId,
+        key: credentialKey(
+          input.accountId,
+          input.organizationId,
+          input.gatewayId,
+        ),
+        legacy: input.wasDefault === true,
+        gatewayId: input.gatewayId,
+      }
+    : null;
   let deleted = false;
   await queueMutation(async (file) => {
     const read = await readCanopyCloudAccountWithStatus();
@@ -676,13 +1036,25 @@ export async function clearModelGatewayCredentialsForEndpoint(input: {
     const reported = reportedGatewayFingerprint(
       read.entry,
       input.organizationId,
+      input.gatewayId,
     );
     if (reported === undefined || reported === input.baseUrlFingerprint)
       return 'unchanged';
-    const owned = Object.entries(file.records).filter(
-      ([, record]) =>
-        record.accountId === input.accountId &&
-        record.organizationId === input.organizationId,
+    // The current default keeps its key in the legacy slot, so that is the
+    // slot a staged key takes over.
+    const isCurrentDefault =
+      slot !== null &&
+      slot.gatewayId ===
+        defaultModelGatewayId(read.entry, input.organizationId);
+    const activeKey =
+      slot && !isCurrentDefault
+        ? slot.key
+        : credentialKey(input.accountId, input.organizationId);
+    const owned = Object.entries(file.records).filter(([key, record]) =>
+      slot
+        ? recordBelongsToSlot(key, record, input.organizationId, slot)
+        : record.accountId === input.accountId &&
+          record.organizationId === input.organizationId,
     );
     owned.forEach(([key, record]) => {
       if (
@@ -696,7 +1068,18 @@ export async function clearModelGatewayCredentialsForEndpoint(input: {
     if (file.records[activeKey]) return;
     const [newestKey, newest] =
       owned
-        .filter(([key]) => file.records[key] !== undefined)
+        .filter(
+          ([key]) =>
+            file.records[key] !== undefined &&
+            (slot === null ||
+              isCurrentDefault ||
+              isGatewaySlot(
+                key,
+                input.accountId,
+                input.organizationId,
+                slot.gatewayId ?? '',
+              )),
+        )
         .sort(
           ([, left], [, right]) =>
             Date.parse(right.updatedAt) - Date.parse(left.updatedAt),
@@ -708,12 +1091,97 @@ export async function clearModelGatewayCredentialsForEndpoint(input: {
   return deleted;
 }
 
+/**
+ * Every gateway this account holds a key for under `organizationId`, by id:
+ * its own slots, and legacy records that name it. Keys saved by earlier
+ * builds name none and are left out.
+ */
+export async function listModelGatewayCredentialGatewayIds(
+  accountId: string,
+  organizationId: string,
+): Promise<string[]> {
+  const file = await readStore();
+  const ids = new Set<string>();
+  for (const [key, record] of Object.entries(file.records)) {
+    if (
+      record.accountId !== accountId ||
+      record.organizationId !== organizationId
+    )
+      continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(key);
+    } catch {
+      continue;
+    }
+    if (
+      Array.isArray(parsed) &&
+      parsed[2] === 'gateway' &&
+      typeof parsed[3] === 'string'
+    )
+      ids.add(parsed[3]);
+    else if (
+      record.gatewayId !== undefined &&
+      isLegacySlot(key, accountId, organizationId)
+    )
+      ids.add(record.gatewayId);
+  }
+  return [...ids];
+}
+
+/**
+ * Delete every key this account holds for a gateway its owner removed,
+ * whatever URL each was saved for: the gateway's own slots and legacy records
+ * that name it. Under the store queue the account is read again, and a
+ * gateway it still routes or names as the default keeps its keys.
+ */
+export async function clearModelGatewayCredentialsForRemovedGateway(input: {
+  accountId: string;
+  organizationId: string;
+  gatewayId: string;
+}): Promise<boolean> {
+  const slot: CredentialSlot = {
+    accountId: input.accountId,
+    key: credentialKey(input.accountId, input.organizationId, input.gatewayId),
+    legacy: false,
+    gatewayId: input.gatewayId,
+  };
+  let deleted = false;
+  await queueMutation(async (file) => {
+    const read = await readCanopyCloudAccountWithStatus();
+    if (read.status === 'error') throw read.error;
+    if (read.status !== 'ok')
+      throw new GatewayCredentialStorageUnavailableError(
+        read.secureStorageFailure,
+      );
+    if (!read.entry || read.entry.account?.id.trim() !== input.accountId)
+      return 'unchanged';
+    if (
+      defaultModelGatewayId(read.entry, input.organizationId) ===
+        input.gatewayId ||
+      ownerGatewayPolicies(read.entry, input.organizationId).some(
+        (policy) => policy.gatewayId === input.gatewayId,
+      )
+    )
+      return 'unchanged';
+    for (const [key, record] of Object.entries(file.records)) {
+      if (!recordBelongsToSlot(key, record, input.organizationId, slot))
+        continue;
+      delete file.records[key];
+      deleted = true;
+    }
+    return deleted ? undefined : 'unchanged';
+  });
+  return deleted;
+}
+
 /** Persist a gateway-issued runtime rejection without exposing or replacing the key. */
 export async function markModelGatewayCredentialRejected(
   organizationId: string,
   lastError: string,
   expectedUpdatedAt?: string,
   expectedAccountId?: string,
+  gatewayId?: string,
 ): Promise<boolean> {
   const target = await deviceGatewayTarget(organizationId);
   if (target !== 'account') {
@@ -727,7 +1195,11 @@ export async function markModelGatewayCredentialRejected(
       markLocalModelGatewayCredentialRejected(lastError, expectedUpdatedAt),
     );
   }
-  const owner = await resolveCredentialOwner(organizationId);
+  const owner = await resolveCredentialOwner(
+    organizationId,
+    undefined,
+    gatewayId,
+  );
   if (
     !owner ||
     (expectedAccountId !== undefined && owner.accountId !== expectedAccountId)
@@ -735,14 +1207,14 @@ export async function markModelGatewayCredentialRejected(
     return false;
   let updated = false;
   await queueMutation((file) => {
+    // Only this gateway's keys: a rejection never marks another gateway's.
     const record = expectedUpdatedAt
-      ? Object.values(file.records).find(
-          (record) =>
-            record.accountId === owner.accountId &&
-            record.organizationId === organizationId &&
-            record.updatedAt === expectedUpdatedAt,
-        )
-      : file.records[owner.key];
+      ? Object.entries(file.records).find(
+          ([key, candidate]) =>
+            recordBelongsToSlot(key, candidate, organizationId, owner) &&
+            candidate.updatedAt === expectedUpdatedAt,
+        )?.[1]
+      : pickGatewayRecord(file.records, organizationId, owner, null);
     if (!record) return;
     if (expectedUpdatedAt && record.updatedAt !== expectedUpdatedAt) return;
     record.lastError = lastError;
@@ -765,22 +1237,96 @@ export function resetModelGatewayCredentialStoreForTests(): void {
 export async function authorizeModelGatewayCredential(
   organizationId: string,
   baseUrl: string,
+  gatewayId?: string,
 ): Promise<{ accountId: string }> {
   const target = await deviceGatewayTarget(organizationId);
   if (target === 'device') return { accountId: LOCAL_MODEL_GATEWAY_ACCOUNT_ID };
   const owner =
     target === 'account'
-      ? await resolveCredentialOwner(organizationId, baseUrl)
+      ? await resolveCredentialOwner(organizationId, baseUrl, gatewayId)
       : null;
   if (!owner) throw new GatewayCredentialAuthorizationUnavailableError();
   return { accountId: owner.accountId };
 }
 
 /**
+ * Name the default gateway on keys earlier builds saved into the legacy
+ * slot, while the account still says which gateway that is. Without it, a
+ * later change of default would hand the old default's key to the new one
+ * when both sit at the same URL. Runs on account updates; a no-op once every
+ * legacy key names its gateway.
+ */
+export async function claimLegacyModelGatewayCredentials(
+  entry: GatewayOwnerFields | null,
+): Promise<void> {
+  const accountId = entry?.account?.id.trim();
+  if (!entry || !accountId) return;
+  const defaults = new Map<
+    string,
+    { gatewayId: string; fingerprint: string }
+  >();
+  const organizationIds = new Set<string>([
+    ...(entry.personalOrganizationId ? [entry.personalOrganizationId] : []),
+    ...(entry.organizationModelGatewayConfigs ?? []).map(
+      (config) => config.organizationId,
+    ),
+    ...(entry.enforcedSettings ?? []).map((org) => org.organizationId),
+  ]);
+  for (const organizationId of organizationIds) {
+    const gatewayId = defaultModelGatewayId(entry, organizationId);
+    const fingerprint = defaultModelGatewayFingerprint(entry, organizationId);
+    if (gatewayId && fingerprint)
+      defaults.set(organizationId, { gatewayId, fingerprint });
+  }
+  if (defaults.size === 0) return;
+  await queueMutation((file) => {
+    let changed = false;
+    for (const [key, record] of Object.entries(file.records)) {
+      const owner = defaults.get(record.organizationId);
+      // A key saved for another URL was not the default's; it stays unnamed
+      // (and unusable until a gateway returns to its URL).
+      if (
+        owner === undefined ||
+        record.accountId !== accountId ||
+        record.gatewayId !== undefined ||
+        !isLegacySlot(key, accountId, record.organizationId) ||
+        gatewayUrlFingerprint(record.baseUrlAtSave) !== owner.fingerprint
+      )
+        continue;
+      record.gatewayId = owner.gatewayId;
+      changed = true;
+    }
+    // A default whose key sits in its own gateway slot (saved by id before
+    // the account named it the default) moves to the legacy slot older
+    // builds read. A key there of another gateway (the default before it)
+    // first moves to that gateway's own slot; an unnamed key there stays.
+    for (const [organizationId, owner] of defaults) {
+      const legacyKey = credentialKey(accountId, organizationId);
+      const ownKey = credentialKey(accountId, organizationId, owner.gatewayId);
+      const own = file.records[ownKey];
+      if (!own) continue;
+      if (
+        moveForeignLegacyRecords(file, organizationId, {
+          accountId,
+          gatewayId: owner.gatewayId,
+        })
+      )
+        changed = true;
+      if (file.records[legacyKey]) continue;
+      delete file.records[ownKey];
+      file.records[legacyKey] = { ...own, gatewayId: owner.gatewayId };
+      changed = true;
+    }
+    return changed ? undefined : 'unchanged';
+  });
+}
+
+/**
  * Move the device gateway's key for `baseUrl` into the signed-in account's
- * slot for its Personal organization, re-keying the ciphertext without
- * decrypting it. When the account already holds a key for that endpoint, the
- * more recently saved of the two wins.
+ * slot for its Personal organization's default gateway, re-keying the
+ * ciphertext without decrypting it. The sign-in migration stays single: it
+ * compares against the default only. When the account already holds a key
+ * for that endpoint, the more recently saved of the two wins.
  */
 export async function adoptLocalModelGatewayCredential(input: {
   accountId: string;
@@ -802,12 +1348,11 @@ export async function adoptLocalModelGatewayCredential(input: {
       );
       if (current?.accountId !== owner.accountId)
         throw new Error('Gateway account or authorization changed');
-      // The newest key the account holds for this endpoint, active or staged.
+      // The newest key the default holds for this endpoint, active or staged.
       const held = Object.entries(file.records)
         .filter(
-          ([, record]) =>
-            record.accountId === owner.accountId &&
-            record.organizationId === input.organizationId &&
+          ([key, record]) =>
+            recordBelongsToSlot(key, record, input.organizationId, current) &&
             normalizeModelGatewayBaseUrl(record.baseUrlAtSave) === baseUrl,
         )
         .sort(
@@ -815,11 +1360,17 @@ export async function adoptLocalModelGatewayCredential(input: {
         )[0];
       if (held && Date.parse(held[1].updatedAt) >= Date.parse(local.updatedAt))
         return 'unchanged';
+      moveForeignLegacyRecords(file, input.organizationId, current);
       const key =
         held?.[0] ??
-        (file.records[owner.key]
-          ? JSON.stringify([owner.accountId, input.organizationId, baseUrl])
-          : owner.key);
+        (file.records[current.key]
+          ? stagedCredentialKey(
+              current.accountId,
+              input.organizationId,
+              null,
+              baseUrl,
+            )
+          : current.key);
       file.records[key] = {
         accountId: owner.accountId,
         organizationId: input.organizationId,
@@ -833,6 +1384,7 @@ export async function adoptLocalModelGatewayCredential(input: {
           ? {}
           : { validated: local.validated }),
         ...(local.lastError ? { lastError: local.lastError } : {}),
+        ...(current.gatewayId ? { gatewayId: current.gatewayId } : {}),
       };
       outcome = 'adopted';
     },

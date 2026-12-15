@@ -1,5 +1,4 @@
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
-import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   findPanelByInstanceKey,
@@ -190,7 +189,6 @@ export async function maybeOpenStartPage(
   if (
     !createdLayout ||
     isBotProjectId(projectId) ||
-    projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID ||
     isWebCoreScope(projectId) ||
     // A paired computer's task (CAN-8042): its Start Page is that computer's,
     // and this computer's workspace IPC refuses its ids.

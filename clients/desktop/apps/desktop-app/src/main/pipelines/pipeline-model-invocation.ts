@@ -140,8 +140,9 @@ export async function resolveDesktopPipelineHarnessInvocation(
   if (!source || !harness) {
     throw new Error(`Unknown model "${model ?? ''}"`);
   }
-  const { getClaudeWorkerRuntime } =
-    await import('../agent-runs/claude-worker-runtime');
+  const { getClaudeWorkerRuntime } = (
+    await import('@canopy/core-runtime/node/agent/providers/claude')
+  ).claudeRuntime();
   const { envOverride: mockEnv } =
     await getClaudeWorkerRuntime().prepareInvocation({
       providerType: 'claude',

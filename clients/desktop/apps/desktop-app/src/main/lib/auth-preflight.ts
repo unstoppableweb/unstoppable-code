@@ -69,6 +69,8 @@ export interface TurnAuthPreflightTarget {
   projectId: string;
   worktreeId: string;
   chatId: string;
+  /** An automation's turn, judged on what it loads (CAN-10104). */
+  accountResolution?: 'unattended';
 }
 
 export interface TurnAuthPreflightInput {

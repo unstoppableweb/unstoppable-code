@@ -6,6 +6,7 @@ import {
   type BotId,
 } from '@canopy/protocol/chat-targets';
 import type { BotRecord } from '@canopy/protocol/canopy-core';
+import type { BotShareStopResponse } from '@canopy/desktop-shared/lib/bot-share';
 import {
   BotArchiveIncompleteError,
   isBotTurnsRunningRefusal,
@@ -15,7 +16,7 @@ import {
   BotRegistryError,
   botArchiveLifecycle,
   type BotRegistryStore,
-} from './registry-store';
+} from '@canopy/core-runtime/node/bots/registry-store';
 
 /**
  * BOTS-27 (decision D6): the one owner of deleting a custom Bot, bringing a
@@ -28,16 +29,20 @@ import {
  * 1. Refuse while the Bot has a running turn, or while its work-entry
  *    registry cannot be read: delete and purge decide only from a strict
  *    read, never from a registry that merely looks empty.
- * 2. Archive the Bot (BOTS-56): it stops admitting work, a turn that started
+ * 2. Stop sharing it (CAN-9594), whoever asked for the delete. A stop that
+ *    fails refuses the delete with everything still in place.
+ * 3. Archive the Bot (BOTS-56): it stops admitting work, a turn that started
  *    meanwhile refuses the delete before anything else stops, then its
  *    schedules, workflow runs, queued messages and watchers stop. A failure
  *    leaves it active, as a failed Archive does.
- * 3. Move each of its Tasks into the normal archive, restorable within the
+ * 4. Move each of its Tasks into the normal archive, restorable within the
  *    retention window. A failure leaves the Bot archived, not deleted.
- * 4. Write the tombstone (`deletedAt`). From here every read treats the Bot
+ * 5. Stop sharing it again, in case another window shared it meanwhile: an
+ *    archived Bot can't be published, so nothing can share it after this.
+ *    Then write the tombstone (`deletedAt`). From here every read treats the Bot
  *    as unknown, its memory is refused at the memory policy, and its folder
  *    (home, Primary chat, attachments) and memory stay on disk.
- * 5. Mark every schedule it made or that targets it off with a visible
+ * 6. Mark every schedule it made or that targets it off with a visible
  *    reason ("... was deleted").
  *
  * The deleted reason on a schedule is true only while the Bot is
@@ -74,7 +79,20 @@ export type BotDeleteFailure =
   /** The Bot is archived, but not every Task reached the archive yet. */
   | 'tasks_incomplete'
   /** The Bot was unarchived or edited while the delete ran. */
-  | 'changed_meanwhile';
+  | 'changed_meanwhile'
+  /** Its share couldn't be stopped. */
+  | 'sharing_not_stopped'
+  /**
+   * Its share couldn't be read or confirmed gone, or another account made
+   * it: the person may forget it and delete anyway.
+   */
+  | 'share_unconfirmed';
+
+const SHARE_UNAVAILABLE_MESSAGE =
+  'Sharing couldn’t be checked or stopped, so this Bot wasn’t deleted. Try again.';
+
+const SHARED_MEANWHILE_MESSAGE =
+  'This Bot is archived, but not deleted: it was shared while it was being deleted, and sharing couldn’t be stopped. Try deleting it again.';
 
 export class BotDeleteError extends Error {
   constructor(
@@ -95,6 +113,21 @@ export interface BotDeleteOutcome {
   readonly schedulesTurnedOff: readonly string[];
 }
 
+/**
+ * The Bot's share, through the queue its Share, Update and Stop use
+ * (CAN-9594): Electron main's `BotShareHandlers`, which core-daemon's delete
+ * reaches through `owner.bots.delete.host`. Keep the two copies of this
+ * owner (desktop main and core-runtime) the same.
+ */
+export interface BotDeletionShare {
+  takeDeleteAcceptance(botId: BotId): Promise<boolean>;
+  stopForDelete(
+    botId: BotId,
+    acceptUnreadable: boolean,
+  ): Promise<BotShareStopResponse>;
+  runIfUnshared(botId: BotId, run: () => Promise<void>): Promise<boolean>;
+}
+
 export interface BotDeletionDependencies {
   readonly store: Pick<
     BotRegistryStore,
@@ -105,6 +138,7 @@ export interface BotDeletionDependencies {
     | 'purgeDeleted'
   >;
   readonly archive: Pick<BotArchiveService, 'archive'>;
+  readonly share: BotDeletionShare;
   /** Whether any chat of the Bot's project has a turn running now. */
   readonly hasRunningTurns: (projectId: string) => Promise<boolean>;
   /**
@@ -226,6 +260,28 @@ export function createBotDeletionService(
     if (!dependencies.isEnabled()) throw new BotRegistryError('experiment_off');
   }
 
+  /**
+   * The share's stop for a delete (CAN-9594). A share owner that fails or
+   * doesn't know the call, such as an older Electron main serving the
+   * daemon's delete, reads as a stop that failed: the delete is refused,
+   * never run with the share still live.
+   */
+  async function stopShare(
+    botId: BotId,
+    acceptUnreadable: boolean,
+  ): Promise<BotShareStopResponse> {
+    try {
+      return await dependencies.share.stopForDelete(botId, acceptUnreadable);
+    } catch (error) {
+      log('Could not stop sharing a Bot before its delete', error);
+      return {
+        ok: false,
+        reason: 'failed',
+        message: SHARE_UNAVAILABLE_MESSAGE,
+      };
+    }
+  }
+
   async function read(botId: BotId): Promise<BotRecord | undefined> {
     await dependencies.store.load();
     return dependencies.store
@@ -234,7 +290,7 @@ export function createBotDeletionService(
   }
 
   /**
-   * 5. Once the Bot is tombstoned: its schedules stay off, saying why. The
+   * 6. Once the Bot is tombstoned: its schedules stay off, saying why. The
    * delete has happened, so a failure here is logged, not returned; the
    * schedules are already off from the archive, and the next delete call
    * writes the reason again.
@@ -279,7 +335,8 @@ export function createBotDeletionService(
   /**
    * After a restore of one of a deleted Bot's entries failed: when the
    * entry made no durable change (`revert`), the tombstone as it was (when
-   * the record is still the restored one); in every case, the deleted reason
+   * the record is still the restored one, and nobody shared the Bot while it
+   * was back: a deleted Bot never has a live share); in every case, the deleted reason
    * on its schedules while the Bot is still deleted. Never throws; the
    * restore's own error is what the caller sees.
    */
@@ -289,7 +346,14 @@ export function createBotDeletionService(
   ): Promise<void> {
     if (revert) {
       try {
-        await dependencies.store.revertRestoreDeleted(tombstone);
+        const reverted = await dependencies.share.runIfUnshared(
+          tombstone.botId,
+          async () => {
+            await dependencies.store.revertRestoreDeleted(tombstone);
+          },
+        );
+        if (!reverted)
+          log('A Bot may be shared since its restore; it stays restored');
       } catch (error) {
         log('Could not put back a deleted Bot after a failed restore', error);
       }
@@ -330,6 +394,14 @@ export function createBotDeletionService(
     botId: BotId,
     expectedRevision: number | undefined,
   ): Promise<BotDeleteOutcome> {
+    // Used up by this delete, whatever its outcome. None when it can't be
+    // read: the stop below then refuses an unreadable share record.
+    const acceptUnreadable = await dependencies.share
+      .takeDeleteAcceptance(botId)
+      .catch((error: unknown) => {
+        log('Could not read whether a Bot delete may skip its share', error);
+        return false;
+      });
     const record = await read(botId);
     if (record === undefined || record.kind !== 'custom')
       throw new BotRegistryError('unknown_bot');
@@ -356,7 +428,23 @@ export function createBotDeletionService(
     // Tasks the delete would then leave live behind the tombstone.
     await dependencies.listTasks(projectId);
 
-    // 2. Stop everything else; an archived Bot returns as is.
+    // 2. Its share, before anything else stops.
+    const stopped = await stopShare(botId, acceptUnreadable);
+    if (!stopped.ok)
+      throw new BotDeleteError(
+        stopped.reason === 'share_state_unreadable' ||
+          stopped.reason === 'unconfirmed' ||
+          stopped.reason === 'other_account'
+          ? 'share_unconfirmed'
+          : 'sharing_not_stopped',
+        stopped.message,
+      );
+    // The cloud can take a while: an edit or Unarchive made meanwhile
+    // refuses the delete, as one made before it does.
+    if ((await read(botId))?.revision !== record.revision)
+      throw new BotDeleteError('changed_meanwhile');
+
+    // 3. Stop everything else; an archived Bot returns as is.
     let archived: BotRecord;
     try {
       ({ bot: archived } = await dependencies.archive.archive(botId, {
@@ -372,7 +460,7 @@ export function createBotDeletionService(
     if (botArchiveLifecycle(archived) !== 'archived')
       throw new BotDeleteError('archive_incomplete');
 
-    // 3. Tasks into the normal archive, listed again now the Bot admits no
+    // 4. Tasks into the normal archive, listed again now the Bot admits no
     //    new work. A Task that fails, or a registry that became unreadable,
     //    leaves the Bot archived; the next delete picks up where this one
     //    stopped.
@@ -390,16 +478,21 @@ export function createBotDeletionService(
       }
     }
 
-    // 4. The tombstone, at the revision as it is now: an Unarchive or an
-    //    edit from another window meanwhile refuses the delete.
+    // 5. The tombstone, at the revision as it is now: an Unarchive or an
+    //    edit from another window meanwhile refuses the delete. The share is
+    //    stopped after that read (CAN-9594): an archived Bot can't be
+    //    published, so a later share needs an Unarchive, which moves the
+    //    revision.
     const current = await read(botId);
     if (current === undefined) throw new BotRegistryError('unknown_bot');
     if (current.deletedAt !== null) return finish(current, archivedTasks);
     if (botArchiveLifecycle(current) !== 'archived')
       throw new BotDeleteError('changed_meanwhile');
+    if (!(await stopShare(botId, acceptUnreadable)).ok)
+      throw new BotDeleteError('sharing_not_stopped', SHARED_MEANWHILE_MESSAGE);
     try {
       const bot = await dependencies.tombstone(botId, current.revision);
-      return finish(bot, archivedTasks);
+      return await finish(bot, archivedTasks);
     } catch (error) {
       if (error instanceof BotRegistryError && error.outcomeUnknown) {
         // The write may have landed: the record says.

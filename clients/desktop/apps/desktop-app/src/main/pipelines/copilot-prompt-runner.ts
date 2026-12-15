@@ -18,7 +18,7 @@ import { materializeSelectedCapabilityRoot } from '@canopy/desktop-shared/node/c
 import { createApprovalSession } from '../approvals/approval-service';
 import { resolvePlugins } from '../plugins/plugin-resolver';
 import { getMcpHttpProxyService } from '../mcp/http-proxy-service';
-import { buildCopilotMcpServers } from '../copilot/mcp-servers';
+import { buildCopilotMcpServers } from '@canopy/core-runtime/node/agent/providers/copilot';
 import {
   openManagedCopilotRuntime,
   assertCopilotConnectionGeneration,

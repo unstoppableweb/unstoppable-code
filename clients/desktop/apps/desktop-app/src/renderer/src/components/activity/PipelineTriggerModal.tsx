@@ -487,9 +487,11 @@ function SharedPipelineSelector({
           const isHydrating = info.id === hydrating;
           return (
             <Tooltip
+              // The tip restores the description, so only a clipped
+              // description opens it.
+              whenClipped="[data-list-row-description]"
               key={info.id}
               label={info.description}
-              clamp
               replayBlock
               disabled={!info.description}
               className="w-full"
@@ -2357,9 +2359,11 @@ export function PipelineTriggerModal({
                                 };
                                 return (
                                   <Tooltip
+                                    // The tip restores the description, so
+                                    // only a clipped description opens it.
+                                    whenClipped="[data-list-row-description]"
                                     key={row.info.id}
                                     label={row.info.description}
-                                    clamp
                                     replayBlock
                                     disabled={!row.info.description}
                                     className="w-full"
@@ -2479,8 +2483,8 @@ export function PipelineTriggerModal({
                   </div>
                   {selectedPipeline.info.description && (
                     <Tooltip
+                      whenClipped
                       label={selectedPipeline.info.description}
-                      clamp
                       replayBlock
                       disabled={!selectedPipeline.info.description}
                       className="min-w-0 max-w-full"

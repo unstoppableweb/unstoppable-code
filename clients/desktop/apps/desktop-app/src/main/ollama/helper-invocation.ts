@@ -3,23 +3,23 @@ import {
   type AccountProxyQuotaWait,
 } from '../account-proxy/quota-wait';
 import {
-  getChatHarnessOptions,
-  getExecutionHarnessForModel,
-  getModelSource,
   type ChatModel,
   type AiCreditsRoutingState,
-  type ModelHarness,
   type ModelHarnessSource,
 } from '@canopy/desktop-shared/types';
+import {
+  decideHelperRoute,
+  type HelperHarness,
+} from '@canopy/desktop-shared/lib/helper-route-decision';
 import type { CodexConfig } from '@canopy/execution-engine/lib/codex-model-config';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
-import { resolveClaudeCompatibleInvocation } from './claude-compatible';
+import { resolveClaudeCompatibleInvocation } from '@canopy/desktop-shared/node/claude/ollama-claude-compatible';
 import {
   resolveAiCreditsRoutingOverride,
   type ResolveAiCreditsRoutingOverrideOptions,
 } from '../agents/ai-credits-routing';
 import { resolveCodexCompatibleOllamaInvocation } from './codex-compatible';
-import { getCodexGatewayProxyService } from '../agents/codex-gateway-proxy-service';
+import { getCodexGatewayProxyService } from '@canopy/core-runtime/node/agent/providers/codex';
 import {
   checkModelGatewayRoute,
   resolveHelperModelForEnforcedGateway,
@@ -54,10 +54,7 @@ export interface HelperInvocation {
   waitForQuotaRecovery?: AccountProxyQuotaWait;
   providerType: 'claude' | 'ollama' | 'codex';
   source: ModelHarnessSource;
-  harness: Exclude<
-    ModelHarness,
-    'cursor' | 'copilot' | 'opencode' | 'antigravity'
-  >;
+  harness: HelperHarness;
   /** Selected catalog model after policy routing, before SDK slug translation. */
   resolvedModel?: string;
   /** SDK model id to run (gateway slug when routed, else the native model). */
@@ -180,26 +177,6 @@ export async function resolveHelperWorkOwner(
 }
 
 /**
- * The harness a substituted gateway model runs on: the requested model's,
- * when the substitute can run there. Callers choose their Claude or Codex
- * generator from the requested model, so a gateway model whose recommended
- * harness is the other one must run where that generator expects it. This
- * covers both swaps above: the Personal gateway and an enforced
- * organization gateway.
- */
-function substituteHarness(
-  requestedModel: ChatModel | undefined,
-  model: ChatModel,
-): ModelHarness | undefined {
-  if (!requestedModel || requestedModel === model) return undefined;
-  const requested = getExecutionHarnessForModel(requestedModel);
-  return (requested === 'claude' || requested === 'codex') &&
-    getChatHarnessOptions(model).includes(requested)
-    ? requested
-    : undefined;
-}
-
-/**
  * Resolve the effective invocation (provider + model + env/config overrides)
  * for a background helper task, layering AI Credits routing on top of the
  * existing Ollama / E2E-mock resolution. Helpers usually pass no routing state,
@@ -259,26 +236,7 @@ export async function resolveHelperInvocation(
         signal: options.signal,
       };
     };
-  const source = model ? getModelSource(model) : 'claude-managed';
-  const harness = model
-    ? getExecutionHarnessForModel(
-        model,
-        substituteHarness(requestedModel, model),
-      )
-    : 'claude';
-  if (harness === 'cursor')
-    throw new Error('Cursor is not available for background helpers.');
-  if (harness === 'antigravity')
-    throw new Error(
-      'Google subscription models are available in chats, not background helpers.',
-    );
-  if (harness === 'opencode')
-    throw new Error('OpenCode is not available for background helpers.');
-  if (harness === 'copilot')
-    throw new Error('Copilot is not available for background helpers.');
-  if (!source || !harness) {
-    throw new Error(`Unknown model "${model ?? ''}".`);
-  }
+  const { source, harness } = decideHelperRoute(requestedModel, model);
   const routeSessionId = `ephemeral:helper:${randomUUID()}`;
   let disposed = false;
   let releaseQuotaRoutes: (() => void) | undefined;

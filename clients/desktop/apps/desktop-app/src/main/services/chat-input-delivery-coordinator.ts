@@ -26,7 +26,7 @@ import {
   presentationChatKey,
   recordPresentationTurn,
   resolvePresentationSource,
-} from '../canopy-tools/presentation-state';
+} from '@canopy/desktop-shared/node/lib/presentation-state';
 import {
   isHostOnlyInputRequest,
   inputSettingsKeyMatchesNonApproval,
@@ -43,8 +43,10 @@ import type {
   ChatInputDeliveryFailure,
   ChatInputAdmission,
   ChatInputRefusal,
+  ChatInputRefusalCode,
   ChatSteeringCapabilities,
 } from '@canopy/protocol/remote-control/shell';
+import { isQueuedMessageSteerRefusal } from '@canopy/protocol/remote-control/shell';
 import {
   chatInputDeliveryFailure,
   chatInputRefusal,
@@ -59,14 +61,17 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type { ChatMutationOptions, ChatScopeKey } from './chat-state-contracts';
 import type { CanonicalChatState } from './chat-state-reducer';
-import { typedSteerMatchesTurn } from '../agents/typed-steer-turn-model-config';
-import type { AgentSession, SteeringTarget } from '../agents/types';
+import { agentSessionRuntime } from '@canopy/core-runtime/node/agent/session';
+import type {
+  AgentSession,
+  SteeringTarget,
+} from '@canopy/core-runtime/node/agent/session';
 import {
   claimDelegationDelivery,
   isDelegationDeliveryActive,
   releaseDelegationDelivery,
   retireDelegationDelivery,
-} from '../agents/delegation/lifecycle';
+} from '@canopy/core-runtime/node/agent/session';
 import { buildSubmittedMessageText } from '../lib/chat-submitted-message';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
@@ -669,6 +674,8 @@ export class ChatInputDeliveryCoordinator {
     epoch: number,
     /** The acting remote controller's pairing check (CAN-8457). */
     canCommit?: ChatPairingCheck,
+    /** The refusal that sent a typed steer back, only from its funnel (CAN-9857). */
+    steerRefusal?: ChatInputRefusalCode,
   ): Promise<QueueRestore> {
     const queueIntent = row.queueIntent;
     if (!queueIntent) return 'restored';
@@ -734,6 +741,9 @@ export class ChatInputDeliveryCoordinator {
                   intent: queueIntent.commandId,
                   ...(unchecked ? { held: true as const } : {}),
                   ...(continuation ? { continuation } : {}),
+                  ...(isQueuedMessageSteerRefusal(steerRefusal)
+                    ? { steerRefusal }
+                    : {}),
                   ...(continuation ||
                   queueIntent.commandId.startsWith(STEER_REQUEUE_INTENT)
                     ? { ordinaryOnly: true }
@@ -1762,7 +1772,11 @@ export class ChatInputDeliveryCoordinator {
     // check read; that native turn is pinned as the steer target (CAN-8967).
     const typedAdmission =
       typed && caps.provider === 'codex'
-        ? await typedSteerMatchesTurn(session, typed.steerTurnId, request)
+        ? await agentSessionRuntime().typedSteerMatchesTurn(
+            session,
+            typed.steerTurnId,
+            request,
+          )
         : undefined;
     const typedTarget = typedAdmission?.target;
     // The one typed admission: the follow-up still matches the pinned turn and
@@ -3170,6 +3184,8 @@ export class ChatInputDeliveryCoordinator {
           cancelled,
           epoch,
           rowCanCommit,
+          // Late settlements return ordinary-only, without a steer reason.
+          typed && !lateSettlement ? refusal?.code : undefined,
         );
     } catch (error) {
       if (cancelled.queueIntent)

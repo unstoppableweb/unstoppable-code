@@ -58,13 +58,13 @@ export function GitHubAccountActionsLoading(): JSX.Element {
 }
 
 /**
- * The Accounts section before the page loads: the GitHub card's account
+ * The Git page's GitHub in the cloud section before the page loads: the card's account
  * row. The app install and review approval rows depend on the connection's
  * state, so they are left out.
  */
 export function GitHubAccountsSectionSkeleton(): JSX.Element {
   return (
-    <SettingsRowsSection title="Accounts">
+    <SettingsRowsSection title="GitHub in the cloud">
       <Skeleton loading label="Loading GitHub connection">
         <section aria-label="GitHub">
           <SettingsRowsGroup>

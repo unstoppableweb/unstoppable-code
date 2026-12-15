@@ -11,7 +11,9 @@ import {
   SidebarProjectsReturn,
 } from '@canopy/ui-shared/components';
 import {
-  recommendedConnectorsNeedConnecting,
+  RECOMMENDED_CONNECTORS_DOT_LABEL,
+  recommendedConnectorsCueLabel,
+  recommendedConnectorsToConnect,
   useRecommendedConnectorCues,
 } from '../../capability/recommended-connector-cues';
 import {
@@ -23,7 +25,6 @@ import {
 import {
   Surface,
   Stack,
-  Heading,
   ListRow,
   workspaceChildUnitLabel,
 } from '@canopy/ui-shared/components';
@@ -152,9 +153,11 @@ import type {
   StandaloneChatsSidebarSnapshot,
 } from './StandaloneChatsSidebarSection';
 import {
+  applySidebarNavigationMask,
   PROJECTS_HEADER_SELECTOR,
   RAIL_SECTION_HEADER_PADDING_RIGHT,
   shouldShowProjectsPin,
+  sidebarNavigationMaskStops,
   SIDEBAR_FOOTER_CALLOUT_HOST_SELECTOR,
   SIDEBAR_ROOT_SELECTOR,
   SIDEBAR_VIEWPORT_ATTR,
@@ -351,6 +354,8 @@ export interface SidebarSurfaceTestIds {
   readonly worktreeActionToggleHidden?: WorktreeTestId;
   readonly worktreeActionTogglePin?: WorktreeTestId;
   readonly worktreeActionMoveToOrganization?: WorktreeTestId;
+  /** "Share…", live share (CAN-10120). */
+  readonly worktreeActionShare?: WorktreeTestId;
   /** The branch-grouping item (group/ungroup with base or children). */
   readonly worktreeActionGrouping?: WorktreeTestId;
   readonly worktreeRemoval?: WorktreeTestId;
@@ -404,9 +409,10 @@ export interface SidebarNavItemAction {
    * Invoked instead of `onSelect` when the current item is activated: it
    * returns the section to its root, the same as entering it fresh (see
    * `activateSidebarNavItem`). An `href` item routes to its href either way,
-   * which for a URL host is already the section's root.
+   * which for a URL host is already the section's root. `attention` is whether
+   * the item's dot showed: the root must then show what it points at.
    */
-  readonly onReturnToRoot?: () => void;
+  readonly onReturnToRoot?: (attention: boolean) => void;
 }
 
 export interface SidebarSurfaceProps {
@@ -830,8 +836,8 @@ export interface SidebarSurfaceProps {
    */
   readonly isWorkspacePinned?: (workspaceLocalId: string) => boolean;
   /**
-   * Host-owned rows for a worktree's actions menu, placed after Branch info
-   * (desktop's Share). Omitted hosts get the shared items only.
+   * Host-owned rows for a worktree's actions menu, placed after Branch info.
+   * Omitted hosts get the shared items only.
    */
   readonly getWorktreeExtraMenuItems?: (
     workspaceLocalId: string,
@@ -850,11 +856,6 @@ export interface SidebarSurfaceProps {
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => boolean;
-  /** Host-owned: the worktree is shared with teammates (badge on the row). */
-  readonly isWorktreeShared?: (
-    workspaceLocalId: string,
-    worktreeLocalId: string,
-  ) => boolean;
   /** Host veto on listing a snapshot row (desktop: an archive in flight). */
   readonly isWorktreeListed?: (
     workspaceLocalId: string,
@@ -867,6 +868,14 @@ export interface SidebarSurfaceProps {
    */
   readonly onMoveWorkspaceToOrganizationRequested?: (
     workspaceLocalId: string,
+  ) => void;
+  /**
+   * Opens the live-share dialog for one worktree or Cowork entry (CAN-10120).
+   * Offered only while `capabilities.liveShareOwner` is true.
+   */
+  readonly onShareWorktreeRequested?: (
+    workspaceLocalId: string,
+    worktreeLocalId: string,
   ) => void;
   /** Host verdict that this project can move; absent means it cannot. */
   readonly isWorkspaceMoveToOrganizationAvailable?: (
@@ -1546,6 +1555,14 @@ function sidebarNavRegions(
 }
 
 /**
+ * Where the rail's scrolling nav rows end in the list's content: the height
+ * that leaves the list when they move into the fixed block (CAN-10105).
+ */
+function scrollingNavEnd(nav: HTMLElement | null): number {
+  return nav === null ? 0 : nav.offsetTop + nav.offsetHeight;
+}
+
+/**
  * How many 44px icon buttons the narrow-width strip holds: Search, the
  * destinations, a host current destination, and More. Five fit the narrowest
  * drawer, 85% of a 320px phone less the nav block's 8px sides (256px), with
@@ -1678,14 +1695,17 @@ function sidebarNavItemPresentation(
   active: boolean,
   touch: boolean,
   compact: boolean,
-  /** Something there waits on the member (CAN-8460: recommended tools). */
+  /**
+   * Something there waits on the member (CAN-8460: recommended tools): the
+   * tooltip's text. The dot itself reads the generic label.
+   */
   attention?: string,
 ): { className: string; content: ReactNode; ariaLabel: string | undefined } {
   const dot =
     attention === undefined ? null : (
       <Dot
         tone="attention"
-        label={attention}
+        label={RECOMMENDED_CONNECTORS_DOT_LABEL}
         className={compact ? 'absolute right-0.5 top-0.5' : 'ml-auto'}
         data-testid="sidebar-nav-attention"
       />
@@ -1713,21 +1733,44 @@ function sidebarNavItemPresentation(
     ),
     // The icon-only row's name carries the dot's meaning too: the dot's own
     // label sits inside a control whose aria-label replaces it.
-    ariaLabel: attention === undefined ? label : `${label}, ${attention}`,
+    ariaLabel:
+      attention === undefined
+        ? label
+        : `${label}, ${RECOMMENDED_CONNECTORS_DOT_LABEL}`,
   };
 }
 
-/** Icon-only strip items name themselves in a tooltip; rows show the label. */
+/**
+ * Icon-only strip items name themselves in a tooltip; rows show the label.
+ * An attention dot says why in the tooltip on both (CAN-9875); it can name
+ * an organization, so it stays out of session replay.
+ */
 function NavItemTooltip({
   label,
   compact,
+  attention,
   children,
 }: {
   readonly label: string;
   readonly compact: boolean;
+  readonly attention?: string;
   readonly children: JSX.Element;
 }): JSX.Element {
-  return compact ? <Tooltip label={label}>{children}</Tooltip> : children;
+  if (compact)
+    return attention === undefined ? (
+      <Tooltip label={label}>{children}</Tooltip>
+    ) : (
+      <Tooltip label={label} description={attention} replayBlock>
+        {children}
+      </Tooltip>
+    );
+  return attention === undefined ? (
+    children
+  ) : (
+    <Tooltip label={attention} placement="right" className="w-full" replayBlock>
+      {children}
+    </Tooltip>
+  );
 }
 
 /**
@@ -1833,7 +1876,7 @@ function SidebarNavItemRow({
   const href = action.href;
   if (href !== undefined) {
     return (
-      <NavItemTooltip label={def.label} compact={compact}>
+      <NavItemTooltip label={def.label} compact={compact} attention={attention}>
         <TextLink
           href={href}
           onClick={(event): void => {
@@ -1843,6 +1886,7 @@ function SidebarNavItemRow({
               opensAnchorInPlace(event)
                 ? action
                 : { ...action, onReturnToRoot: undefined },
+              attention !== undefined,
             );
             routeAnchorClick(event, href, onNavigateHref);
           }}
@@ -1866,31 +1910,37 @@ function SidebarNavItemRow({
   }
   if (!compact) {
     return (
-      <SidebarNavRow
-        icon={def.icon}
-        touchTarget={touch ? 'always' : 'none'}
-        selected={action.active}
-        data-testid={testId}
-        aria-current={action.active ? 'page' : undefined}
-        data-selected={action.active || undefined}
-        onClick={(): void => activateSidebarNavItem(action)}
-      >
-        {def.label}
-        {attention === undefined ? null : (
-          <Dot
-            tone="attention"
-            label={attention}
-            className="ml-auto"
-            data-testid="sidebar-nav-attention"
-          />
-        )}
-      </SidebarNavRow>
+      <NavItemTooltip label={def.label} compact={false} attention={attention}>
+        <SidebarNavRow
+          icon={def.icon}
+          touchTarget={touch ? 'always' : 'none'}
+          selected={action.active}
+          data-testid={testId}
+          aria-current={action.active ? 'page' : undefined}
+          data-selected={action.active || undefined}
+          onClick={(): void =>
+            activateSidebarNavItem(action, attention !== undefined)
+          }
+        >
+          {def.label}
+          {attention === undefined ? null : (
+            <Dot
+              tone="attention"
+              label={RECOMMENDED_CONNECTORS_DOT_LABEL}
+              className="ml-auto"
+              data-testid="sidebar-nav-attention"
+            />
+          )}
+        </SidebarNavRow>
+      </NavItemTooltip>
     );
   }
   return (
-    <NavItemTooltip label={def.label} compact={compact}>
+    <NavItemTooltip label={def.label} compact={compact} attention={attention}>
       <ControlButton
-        onClick={(): void => activateSidebarNavItem(action)}
+        onClick={(): void =>
+          activateSidebarNavItem(action, attention !== undefined)
+        }
         data-testid={testId}
         aria-current={action.active ? 'page' : undefined}
         aria-label={ariaLabel}
@@ -2146,8 +2196,9 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
     props.contextRowSlot != null;
   const activityToggleInHeader =
     activityToggleAvailable && !activityToggleInContextRow;
-  // Entering or leaving Activity starts the list from the top; the tree's
-  // own position is deliberately not preserved across the swap.
+  // Entering or leaving Activity scrolls the viewport back to its top (in a
+  // scrolling drawer, that is the nav chrome above the list); the tree's own
+  // position is deliberately not preserved across the swap.
   const resetActivityScroll = (): void => {
     const scroller = scrollViewportRef.current?.closest<HTMLElement>(
       SIDEBAR_VIEWPORT_SELECTOR,
@@ -2225,8 +2276,10 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
     const observer =
       typeof ResizeObserver === 'function' ? new ResizeObserver(sync) : null;
     observer?.observe(viewport);
-    const content = viewport.firstElementChild;
-    if (content) observer?.observe(content);
+    // Every child present now, not just the first: a scrolling drawer puts
+    // its nav chrome first, ahead of the list whose growth this watches. A
+    // child that mounts later is not observed; the next scroll re-measures.
+    for (const content of viewport.children) observer?.observe(content);
     return (): void => {
       viewport.removeEventListener('scroll', sync);
       observer?.disconnect();
@@ -2269,6 +2322,11 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
   // chrome — a `navigation-only` surface has no trigger, so folding there
   // would make the folded keys unreachable.
   const navStrip = narrow && commandChrome;
+  // On a rail whose scroll viewport this surface owns, the nav rows scroll
+  // away with the list as desktop's do (CAN-10098). A scrolling drawer already
+  // scrolls all of its chrome, the narrow strip stays put, and a host-owned
+  // viewport (desktop) lays its own nav out.
+  const navScrolls = ownsScroll && !fillsParent && !navStrip;
   // The member's recommendations: Customize gets an attention dot while one
   // still needs a connection (CAN-8460 phase 05a).
   // Only where this surface renders a Customize row (desktop's own rail
@@ -2276,9 +2334,14 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
   const recommendationsRead = useRecommendedConnectorCues(
     props.navItemActions?.plugins === undefined ? null : {},
   );
-  const recommendedNeedConnecting =
-    recommendationsRead !== null &&
-    recommendedConnectorsNeedConnecting(recommendationsRead);
+  const recommendedToConnect =
+    recommendationsRead === null
+      ? []
+      : recommendedConnectorsToConnect(recommendationsRead);
+  const recommendedCue =
+    recommendedToConnect.length > 0
+      ? recommendedConnectorsCueLabel(recommendedToConnect)
+      : null;
   const navRegions = sidebarNavRegions(
     props.navLayout,
     navItemActions,
@@ -2290,49 +2353,9 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
   );
   const navBlockRef = useRef<HTMLDivElement | null>(null);
   const focusedNavRef = useRef<HTMLElement | null>(null);
-  useLayoutEffect((): void => {
-    const previous = focusedNavRef.current;
-    const block = navBlockRef.current;
-    if (!previous || previous.isConnected || !block) return;
-    focusedNavRef.current = null;
-    const doc = block.ownerDocument;
-    if (doc.activeElement !== doc.body) return;
-    // A resize (or availability update) can remove the focused menu item or
-    // row. Follow its destination into the new partition instead of leaving
-    // keyboard focus on body; portal focus events bubble through this block.
-    const id = previous.dataset.testid ?? '';
-    const inBlock = (testId: string): HTMLElement | undefined =>
-      Array.from(block.querySelectorAll<HTMLElement>('[data-testid]')).find(
-        (node) => node.dataset.testid === testId,
-      );
-    // Crossing the breakpoint remounts controls that stay visible (a row
-    // becomes a strip icon), so the same control, found by its own id, wins.
-    const sameControl = id === '' ? undefined : inBlock(id);
-    const key =
-      id === 'remote-control-sidebar-advisor'
-        ? 'app-advisor'
-        : id.replace(/^portal-(?:more-item-|sidebar-nav-)/, '');
-    const destination = inBlock(
-      key === 'app-advisor'
-        ? 'remote-control-sidebar-advisor'
-        : `remote-control-sidebar-nav-${key}`,
-    );
-    const menuItem = Array.from(
-      doc.querySelectorAll<HTMLElement>(
-        '[data-testid^="remote-control-more-item-"]',
-      ),
-    ).find((node) => node.dataset.testid === `remote-control-more-item-${key}`);
-    const fallback = block.querySelector<HTMLElement>(
-      'button:not(:disabled), a[href]',
-    );
-    (
-      sameControl ??
-      destination ??
-      menuItem ??
-      block.querySelector<HTMLElement>('[data-testid="remote-control-more"]') ??
-      fallback
-    )?.focus();
-  }, [navRegions.mainNav, navRegions.more]);
+  // The nav rows that scroll with the list on a rail (CAN-10098), apart from
+  // the fixed New task block above.
+  const scrollingNavRef = useRef<HTMLDivElement | null>(null);
   const removalPresentation =
     capabilities.worktreeRemoval === 'archive' ? 'archive' : 'delete';
   const capabilitiesOf = (localId: string): CanopyCapabilities =>
@@ -2394,8 +2417,25 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
   const chatSearchToggleRef = useRef<HTMLButtonElement | null>(null);
   const chatSearchInputId = useId();
   const chatSearchVisible = !chatSearchDisclosed || chatSearchRevealed;
+  // Revealing the nav-row search moves the rail's scrolling nav rows into the
+  // fixed block above the field (CAN-10105), and collapsing moves them back.
+  // The list keeps its place: the scroll offset and the nav's height are read
+  // here, before the move, and applied once the move commits.
+  const pendingNavMoveRef = useRef<{
+    readonly scrollTop: number;
+    readonly navEnd: number;
+  } | null>(null);
+  const captureNavMove = (): void => {
+    const viewport = scrollViewportRef.current;
+    if (!navScrolls || !chatSearchDisclosed || !viewport) return;
+    pendingNavMoveRef.current = {
+      scrollTop: viewport.scrollTop,
+      navEnd: scrollingNavEnd(scrollingNavRef.current),
+    };
+  };
   // Collapsing must not strand a query the user can no longer see or clear.
   const collapseChatSearch = (): void => {
+    if (chatSearchRevealed) captureNavMove();
     setChatSearchRevealed(false);
     setChatSearchQuery('');
   };
@@ -2404,6 +2444,7 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
       collapseChatSearch();
       return;
     }
+    captureNavMove();
     setChatSearchRevealed(true);
   };
   const onRenderedWorktreeKeysChangeRef = useRef(
@@ -2451,6 +2492,126 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
   }
   const chatSearchActive =
     props.chatSearch !== undefined && chatSearchQuery.trim().length > 0;
+  // Desktop's nav rows are never covered by search results (its search opens
+  // the command palette). While the rail's disclosed search field is revealed
+  // (its context-row, header or nav-row trigger), the rows wait in the fixed
+  // block above the field, so the results overlay covers only the list
+  // (CAN-10105).
+  const searchPinsNav = chatSearchDisclosed && chatSearchRevealed;
+  const navRowsScroll = navScrolls && !searchPinsNav;
+  const navSearchPin = useRef({ navScrolls, searchPinsNav });
+  const navPinOffsetsRef = useRef<{
+    readonly from: number;
+    readonly to: number;
+  } | null>(null);
+  useLayoutEffect((): void => {
+    const previous = navSearchPin.current;
+    navSearchPin.current = { navScrolls, searchPinsNav };
+    const pending = pendingNavMoveRef.current;
+    pendingNavMoveRef.current = null;
+    const viewport = scrollViewportRef.current;
+    if (previous.searchPinsNav === searchPinsNav) return;
+    if (
+      pending === null ||
+      viewport === null ||
+      !previous.navScrolls ||
+      !navScrolls
+    ) {
+      // A move no click captured (the host dropped search, or the rail
+      // crossed the breakpoint) leaves the browser's offset and forgets the
+      // pin's, so a later collapse cannot restore an unrelated offset.
+      navPinOffsetsRef.current = null;
+      return;
+    }
+    // Absolute values from the click, so any scroll anchoring the browser
+    // applied to the same move is overridden rather than doubled. A list left
+    // where the pin put it returns to its exact offset, including one that
+    // still showed some nav rows; a list scrolled meanwhile keeps its rows.
+    if (searchPinsNav) {
+      viewport.scrollTop = Math.max(0, pending.scrollTop - pending.navEnd);
+      // What the browser applied (zoom rounding, clamping), not the request.
+      navPinOffsetsRef.current = {
+        from: pending.scrollTop,
+        to: viewport.scrollTop,
+      };
+      return;
+    }
+    const pinned = navPinOffsetsRef.current;
+    navPinOffsetsRef.current = null;
+    viewport.scrollTop =
+      pinned !== null && pinned.to === pending.scrollTop
+        ? pinned.from
+        : pending.scrollTop + scrollingNavEnd(scrollingNavRef.current);
+  }, [navScrolls, searchPinsNav]);
+  useLayoutEffect((): void => {
+    const previous = focusedNavRef.current;
+    const block = navBlockRef.current ?? scrollingNavRef.current;
+    if (!previous || previous.isConnected || !block) return;
+    focusedNavRef.current = null;
+    const doc = block.ownerDocument;
+    if (doc.activeElement !== doc.body) return;
+    // A resize (or availability update) can remove the focused menu item or
+    // row. Follow its destination into the new partition instead of leaving
+    // keyboard focus on body; portal focus events bubble through this block.
+    const id = previous.dataset.testid ?? '';
+    const inBlock = (testId: string): HTMLElement | undefined =>
+      [navBlockRef.current, scrollingNavRef.current]
+        .flatMap((container) =>
+          container === null
+            ? []
+            : Array.from(
+                container.querySelectorAll<HTMLElement>('[data-testid]'),
+              ),
+        )
+        .find((node) => node.dataset.testid === testId);
+    // Crossing the breakpoint remounts controls that stay visible (a row
+    // becomes a strip icon), so the same control, found by its own id, wins.
+    const sameControl = id === '' ? undefined : inBlock(id);
+    const key =
+      id === 'remote-control-sidebar-advisor'
+        ? 'app-advisor'
+        : id.replace(/^portal-(?:more-item-|sidebar-nav-)/, '');
+    const destination = inBlock(
+      key === 'app-advisor'
+        ? 'remote-control-sidebar-advisor'
+        : `remote-control-sidebar-nav-${key}`,
+    );
+    const menuItem = Array.from(
+      doc.querySelectorAll<HTMLElement>(
+        '[data-testid^="remote-control-more-item-"]',
+      ),
+    ).find((node) => node.dataset.testid === `remote-control-more-item-${key}`);
+    const fallback = block.querySelector<HTMLElement>(
+      'button:not(:disabled), a[href]',
+    );
+    (
+      sameControl ??
+      destination ??
+      menuItem ??
+      inBlock('remote-control-more') ??
+      fallback
+    )?.focus();
+    // `navRowsScroll` moves the nav rows and More between containers
+    // without changing the regions.
+  }, [navRegions.mainNav, navRegions.more, navRowsScroll]);
+  // The scroll fade under New task, from the same stops desktop's rail uses.
+  useEffect((): (() => void) | undefined => {
+    const viewport = scrollViewportRef.current;
+    const nav = scrollingNavRef.current;
+    if (!navRowsScroll || !viewport || !nav) return;
+    const sync = (): void =>
+      applySidebarNavigationMask(
+        nav,
+        sidebarNavigationMaskStops(
+          viewport.scrollTop,
+          nav.offsetTop,
+          nav.offsetHeight,
+        ),
+      );
+    sync();
+    viewport.addEventListener('scroll', sync, { passive: true });
+    return (): void => viewport.removeEventListener('scroll', sync);
+  }, [navRowsScroll]);
   const chatSearchResults = chatSearchActive
     ? filterSidebarChatSearchResults(
         props.chatSearch?.candidates ?? [],
@@ -3572,6 +3733,17 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
                   worktree.localId,
                 )
             : undefined,
+        // Live share (CAN-10120): the host owns the dialog and reports the
+        // capability only on the entry's own computer with sharing on.
+        onShareRequested:
+          props.capabilities.liveShareOwner === true &&
+          gate(props.onShareWorktreeRequested)
+            ? (): void =>
+                props.onShareWorktreeRequested?.(
+                  workspace.localId,
+                  worktree.localId,
+                )
+            : undefined,
         // The surface only emits the request: the dialog and the move belong
         // to the host, which reports the capability where it has a backend.
         onMoveToOrganizationRequested:
@@ -3685,6 +3857,10 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
           moveToOrganization: worktreeTestId(
             testIds?.worktreeActionMoveToOrganization,
             'remote-control-worktree-actions-move-to-organization',
+          ),
+          share: worktreeTestId(
+            testIds?.worktreeActionShare,
+            'remote-control-worktree-actions-share',
           ),
           grouping: worktreeTestId(
             testIds?.worktreeActionGrouping,
@@ -4319,7 +4495,6 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
         getWorktreeSetupPhase={props.getWorktreeSetupPhase}
         isWorktreeRemovalInProgress={isRowRemovalInProgress}
         getWorktreeQueuedRemoval={queuedWorktreeRemoval}
-        isWorktreeShared={props.isWorktreeShared}
         isWorktreeSpaceMuted={isWorktreeSpaceMuted}
         isWorktreeListed={props.isWorktreeListed}
         onPipelineBadgeClick={props.onPipelineBadgeClick}
@@ -4962,6 +5137,9 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
   const canAddWorkspace =
     props.onCreateWorkspace !== undefined ||
     props.onOpenCreateWorkspaceOverride !== undefined;
+  // A header below a sticky Chats header seats under it, as Projects does.
+  const belowChatsHeader =
+    props.scrollOwner !== 'host' && chatsSection !== null;
   const workspacesHeader = (
     <RailSectionHeader
       kind="projects"
@@ -4998,7 +5176,7 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
       onKeyDownCapture={workspacesHeaderRest.onKeyDownCapture}
       resting={workspacesHeaderRest.resting}
       sticky={!props.renderProjectsBand}
-      belowChats={props.scrollOwner !== 'host' && chatsSection !== null}
+      belowChats={belowChatsHeader}
       style={
         props.scrollOwner === 'host'
           ? { paddingRight: RAIL_SECTION_HEADER_PADDING_RIGHT }
@@ -5066,35 +5244,38 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
     touch,
     navStrip,
   );
+  // Search opens the field right below the fixed block, so on a rail whose
+  // nav rows scroll it stays up there with New task (CAN-10098).
+  const navSearchRow = chatSearchInNav && (
+    <NavItemTooltip label="Search" compact={navStrip}>
+      <ControlButton
+        ref={chatSearchToggleRef}
+        onClick={toggleChatSearch}
+        aria-expanded={chatSearchRevealed}
+        aria-controls={chatSearchRevealed ? chatSearchInputId : undefined}
+        aria-label={searchPresentation.ariaLabel}
+        data-testid="remote-control-sidebar-chat-search-toggle"
+        presentation={
+          navStrip
+            ? chatSearchRevealed
+              ? 'sidebar-icon-selected'
+              : 'sidebar-icon-idle'
+            : chatSearchRevealed
+              ? touch
+                ? 'sidebar-nav-touch-selected'
+                : 'sidebar-nav-selected'
+              : touch
+                ? 'sidebar-nav-touch-idle'
+                : 'sidebar-nav-idle'
+        }
+      >
+        {searchPresentation.content}
+      </ControlButton>
+    </NavItemTooltip>
+  );
   const navItems = (
     <>
-      {chatSearchInNav && (
-        <NavItemTooltip label="Search" compact={navStrip}>
-          <ControlButton
-            ref={chatSearchToggleRef}
-            onClick={toggleChatSearch}
-            aria-expanded={chatSearchRevealed}
-            aria-controls={chatSearchRevealed ? chatSearchInputId : undefined}
-            aria-label={searchPresentation.ariaLabel}
-            data-testid="remote-control-sidebar-chat-search-toggle"
-            presentation={
-              navStrip
-                ? chatSearchRevealed
-                  ? 'sidebar-icon-selected'
-                  : 'sidebar-icon-idle'
-                : chatSearchRevealed
-                  ? touch
-                    ? 'sidebar-nav-touch-selected'
-                    : 'sidebar-nav-selected'
-                  : touch
-                    ? 'sidebar-nav-touch-idle'
-                    : 'sidebar-nav-idle'
-            }
-          >
-            {searchPresentation.content}
-          </ControlButton>
-        </NavItemTooltip>
-      )}
+      {!navScrolls && navSearchRow}
       {navRegions.mainNav.map((key) => (
         <SidebarNavItemRow
           key={key}
@@ -5103,8 +5284,8 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
           touch={touch}
           compact={navStrip}
           onNavigateHref={props.onNavigateHref}
-          {...(key === 'plugins' && recommendedNeedConnecting
-            ? { attention: 'Recommended tools to connect' }
+          {...(key === 'plugins' && recommendedCue !== null
+            ? { attention: recommendedCue }
             : {})}
         />
       ))}
@@ -5164,22 +5345,26 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
         )}
       {((contentState === 'ready' && sharedSections.length > 0) ||
         props.sharedWithMeNotices) && (
+        // Boxless, as the Chats and Bots sections are (CAN-10105): its header
+        // sticks like theirs, and a sticky header only sticks inside its
+        // parent box. Boxed, it left with the last shared row and showed the
+        // stuck header beneath for the gap before Projects covered it.
         <section
           data-testid="remote-control-shared-with-me-section"
           aria-labelledby="portal-shared-with-me-heading"
-          className="pb-3"
+          className="contents"
         >
-          <div
-            className={`flex items-center px-2 ${touch ? 'min-h-11' : 'h-8'}`}
-          >
-            <Heading
-              level={2}
-              variant="sidebar"
-              id="portal-shared-with-me-heading"
-            >
-              {SHARED_WITH_YOU_SECTION_LABEL}
-            </Heading>
-          </div>
+          {/* The shared rail header, as Bots and Projects use: it sticks,
+              under a sticky Chats header when one is up, and names the
+              section. */}
+          <RailSectionHeader
+            kind="projects"
+            label={SHARED_WITH_YOU_SECTION_LABEL}
+            touchTargets={touch}
+            belowChats={belowChatsHeader && contentState === 'ready'}
+            id="portal-shared-with-me-heading"
+            data-testid="remote-control-shared-with-me-header"
+          />
           {props.sharedWithMeNotices}
           {contentState === 'ready' && sharedSections.length > 0 && (
             <Stack gap="tight">
@@ -5194,6 +5379,7 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
               )}
             </Stack>
           )}
+          <div aria-hidden="true" className="h-3" />
         </section>
       )}
       {/* A host rail seats the header inside its own sticky band, HERE
@@ -5322,6 +5508,256 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
       />
     </div>
   );
+  // A drawer that scrolls itself is a phone's navigation sheet: there, the
+  // header, context row and nav block pinned above the list left only a
+  // sliver of the screen for projects. They scroll away with the list
+  // instead, and only the footer stays put. A rail keeps them fixed, and a
+  // host-owned viewport (desktop) lays this surface out itself.
+  const chromeScrolls = fillsParent && ownsScroll;
+  const topChrome = (
+    <>
+      {(props.headerSlot || activityToggleInHeader) && (
+        <div
+          data-testid="remote-control-sidebar-header"
+          className="relative flex h-11 shrink-0 items-center gap-2 px-3"
+        >
+          <div className="flex min-w-0 flex-1 items-center">
+            {props.headerSlot}
+          </div>
+          {chatSearchInHeader && headerSearchButton}
+          {activityToggleInHeader && (
+            <SidebarActivityModeToggle
+              host={activityHost}
+              capabilities={capabilities}
+            />
+          )}
+        </div>
+      )}
+      {props.contextRowSlot &&
+        (activityToggleInContextRow || chatSearchInContextRow ? (
+          <SidebarContextHeader
+            testId="remote-control-sidebar-context-row"
+            action={
+              <>
+                {activityToggleInContextRow && (
+                  <SidebarActivityModeToggle
+                    host={activityHost}
+                    capabilities={capabilities}
+                  />
+                )}
+                {chatSearchInContextRow && headerSearchButton}
+              </>
+            }
+          >
+            {props.contextRowSlot}
+          </SidebarContextHeader>
+        ) : (
+          <div
+            data-testid="remote-control-sidebar-context-row"
+            className="relative flex shrink-0 px-2 pt-2"
+          >
+            {props.contextRowSlot}
+          </div>
+        ))}
+      {/*
+          With unserved nav keys dropped from both regions, this wrapper can
+          come out completely empty (no rows, no More) under navigation-only
+          chrome — `commandChrome` always renders New Task, if only disabled.
+          Skip it rather than render bare padding.
+        */}
+      {(commandChrome ||
+        chatSearchInNav ||
+        (!navRowsScroll &&
+          (navRegions.mainNav.length > 0 || props.currentDestination))) && (
+        <div
+          ref={navBlockRef}
+          data-testid="remote-control-sidebar-menu-block"
+          onFocusCapture={(event): void => {
+            if (event.target instanceof HTMLElement) {
+              focusedNavRef.current = event.target;
+            }
+          }}
+          // Desktop's fixed nav block: 1px between rows, 8px sides and top.
+          // When the nav rows scroll, only New task stays here, 1px above
+          // them, as desktop's does. While the rail's search is revealed the
+          // rows wait here instead, above the field (CAN-10105).
+          className={`relative flex shrink-0 flex-col gap-px px-2 pt-2 ${navRowsScroll ? 'pb-px' : 'pb-1'}`}
+        >
+          {commandChrome && (
+            <Tooltip
+              label={props.createTaskTooltip}
+              disabled={props.createTaskTooltip === undefined}
+              className="w-full"
+            >
+              <SidebarNavRow
+                onClick={props.onCreateTask}
+                disabled={!props.onCreateTask}
+                data-testid="remote-control-create-task"
+                aria-current={props.createTaskActive ? 'page' : undefined}
+                data-selected={props.createTaskActive || undefined}
+                // Desktop's `SidebarNavRow`: the same row vocabulary as every
+                // nav row beneath it, selected while the Home page shows.
+                selected={props.createTaskActive === true}
+                touchTarget={touch ? 'always' : 'none'}
+                icon={<EditBigIcon size={16} />}
+              >
+                New task
+              </SidebarNavRow>
+            </Tooltip>
+          )}
+          {navScrolls && navSearchRow}
+          {!navRowsScroll && (
+            <div
+              data-testid={
+                navStrip && navStripHasItems
+                  ? 'remote-control-sidebar-nav-strip'
+                  : undefined
+              }
+              // Below the breakpoint: one row of 44px icon buttons under New
+              // task, so the nav block stays two rows tall in a phone drawer.
+              // Above it the wrapper draws no box and the rows stack as
+              // before. Within the fixed block it stays mounted across the
+              // breakpoint; a rail whose nav scrolls (CAN-10098) moves the
+              // rows, so crossing there remounts More and focus follows it.
+              className={
+                navStrip && navStripHasItems
+                  ? 'flex min-w-0 items-center gap-1'
+                  : 'contents'
+              }
+            >
+              {navItems}
+            </div>
+          )}
+        </div>
+      )}
+    </>
+  );
+  const chatSearchField = props.chatSearch && chatSearchVisible && (
+    <Surface variant="section" boundary="bottom" className="shrink-0">
+      <div className="relative flex shrink-0 items-center gap-1.5 px-2.5 py-1.5">
+        <SearchField
+          id={chatSearchInputId}
+          className="min-w-0 flex-1"
+          clearLabel="Clear chat search"
+          clearTestId="remote-control-sidebar-chat-search-clear"
+          // Escape is handled below: clear first, then collapse.
+          clearOnEscape={false}
+          ref={chatSearchInputRef}
+          // Revealing a disclosure that the user cannot then type into is
+          // a dead click; focus follows the reveal, never the row default.
+          autoFocus={chatSearchDisclosed}
+          value={chatSearchQuery}
+          onValueChange={setChatSearchQuery}
+          onKeyDown={(event) => {
+            if (event.key !== 'Escape') return;
+            // Clear first, collapse second: Escape on a typed query means
+            // "undo the query", and only an already-empty one means
+            // "put the affordance away".
+            if (chatSearchQuery.length > 0) {
+              event.stopPropagation();
+              setChatSearchQuery('');
+              return;
+            }
+            if (chatSearchDisclosed) {
+              event.stopPropagation();
+              collapseChatSearch();
+              chatSearchToggleRef.current?.focus();
+            }
+          }}
+          placeholder="Search chats"
+          aria-label="Search chats"
+          data-testid="remote-control-sidebar-chat-search-input"
+        />
+      </div>
+    </Surface>
+  );
+  const chatSearchResultsPanel = chatSearchActive && props.chatSearch && (
+    <Surface
+      variant="rail"
+      padding="tight"
+      data-testid="remote-control-sidebar-chat-search-results"
+      // In a scrolling drawer the results take the list's place in
+      // the flow, under the field, instead of covering a viewport
+      // that now also holds the field and the nav above it.
+      className={
+        chromeScrolls
+          ? undefined
+          : 'absolute inset-0 z-10 overflow-y-auto overflow-x-hidden overscroll-contain'
+      }
+    >
+      {props.chatSearch.hydrating === true && (
+        <p
+          data-testid="remote-control-sidebar-chat-search-syncing"
+          role="status"
+          className="px-3 py-1 text-xs fg-secondary"
+        >
+          Syncing chats…
+        </p>
+      )}
+      {chatSearchResults.length === 0 ? (
+        <p
+          data-testid="remote-control-sidebar-chat-search-empty"
+          className="px-3 py-2 text-s fg-secondary"
+        >
+          No chats match &ldquo;{chatSearchQuery.trim()}&rdquo;.
+        </p>
+      ) : (
+        <ul className="flex flex-col gap-0.5">
+          {chatSearchResults.map((result) => (
+            <li key={`${result.kind}-${result.chatId}`}>
+              <ListRow
+                onClick={() => props.chatSearch?.onSelectResult(result)}
+                data-testid={`remote-control-sidebar-chat-search-result-${result.chatId}`}
+                touchTarget={touch}
+                description={
+                  <span className={REPLAY_MASK_CLASS}>
+                    {result.kind === 'worktree-chat'
+                      ? `${result.workspaceName} · ${result.worktreeName}`
+                      : result.workspaceName}
+                  </span>
+                }
+              >
+                <span className={REPLAY_MASK_CLASS}>{result.title}</span>
+              </ListRow>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Surface>
+  );
+  const listBody = (
+    <>
+      {navRowsScroll && (
+        // Desktop's top menu (CAN-10098): the nav rows lead the scrolling
+        // list under the fixed New task, and fade out under it as they go.
+        <div
+          ref={scrollingNavRef}
+          data-testid="remote-control-sidebar-scrolling-nav"
+          onFocusCapture={(event): void => {
+            if (event.target instanceof HTMLElement) {
+              focusedNavRef.current = event.target;
+            }
+          }}
+          className="sidebar-new-task-scroll-mask flex flex-col gap-px"
+        >
+          {navItems}
+        </div>
+      )}
+      {props.beforeProjectsSlot}
+      {activityAttached ? (
+        <SidebarActivityModeSwitch
+          host={activityHost}
+          capabilities={capabilities}
+          touch={touch}
+          tree={workspaceTree}
+          liveSnapshot={scopedSnapshot ?? undefined}
+          onModeChange={resetActivityScroll}
+        />
+      ) : (
+        workspaceTree
+      )}
+    </>
+  );
   return (
     <>
       <SidebarChrome
@@ -5338,202 +5774,10 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
         style={style}
         data-testid={testIds?.root}
       >
-        {(props.headerSlot || activityToggleInHeader) && (
-          <div
-            data-testid="remote-control-sidebar-header"
-            className="relative flex h-11 shrink-0 items-center gap-2 px-3"
-          >
-            <div className="flex min-w-0 flex-1 items-center">
-              {props.headerSlot}
-            </div>
-            {chatSearchInHeader && headerSearchButton}
-            {activityToggleInHeader && (
-              <SidebarActivityModeToggle
-                host={activityHost}
-                capabilities={capabilities}
-              />
-            )}
-          </div>
-        )}
-        {props.contextRowSlot &&
-          (activityToggleInContextRow || chatSearchInContextRow ? (
-            <SidebarContextHeader
-              testId="remote-control-sidebar-context-row"
-              action={
-                <>
-                  {activityToggleInContextRow && (
-                    <SidebarActivityModeToggle
-                      host={activityHost}
-                      capabilities={capabilities}
-                    />
-                  )}
-                  {chatSearchInContextRow && headerSearchButton}
-                </>
-              }
-            >
-              {props.contextRowSlot}
-            </SidebarContextHeader>
-          ) : (
-            <div
-              data-testid="remote-control-sidebar-context-row"
-              className="relative flex shrink-0 px-2 pt-2"
-            >
-              {props.contextRowSlot}
-            </div>
-          ))}
-        {/*
-          With unserved nav keys dropped from both regions, this wrapper can
-          come out completely empty (no rows, no More) under navigation-only
-          chrome — `commandChrome` always renders New Task, if only disabled.
-          Skip it rather than render bare padding.
-        */}
-        {(commandChrome ||
-          chatSearchInNav ||
-          navRegions.mainNav.length > 0 ||
-          props.currentDestination) && (
-          <div
-            ref={navBlockRef}
-            data-testid="remote-control-sidebar-menu-block"
-            onFocusCapture={(event): void => {
-              if (event.target instanceof HTMLElement) {
-                focusedNavRef.current = event.target;
-              }
-            }}
-            // Desktop's fixed nav block: 1px between rows, 8px sides and top.
-            className="relative flex shrink-0 flex-col gap-px px-2 pb-1 pt-2"
-          >
-            {commandChrome && (
-              <Tooltip
-                label={props.createTaskTooltip}
-                disabled={props.createTaskTooltip === undefined}
-                className="w-full"
-              >
-                <SidebarNavRow
-                  onClick={props.onCreateTask}
-                  disabled={!props.onCreateTask}
-                  data-testid="remote-control-create-task"
-                  aria-current={props.createTaskActive ? 'page' : undefined}
-                  data-selected={props.createTaskActive || undefined}
-                  // Desktop's `SidebarNavRow`: the same row vocabulary as every
-                  // nav row beneath it, selected while the Home page shows.
-                  selected={props.createTaskActive === true}
-                  touchTarget={touch ? 'always' : 'none'}
-                  icon={<EditBigIcon size={16} />}
-                >
-                  New task
-                </SidebarNavRow>
-              </Tooltip>
-            )}
-            <div
-              data-testid={
-                navStrip && navStripHasItems
-                  ? 'remote-control-sidebar-nav-strip'
-                  : undefined
-              }
-              // Below the breakpoint: one row of 44px icon buttons under New
-              // task, so the nav block stays two rows tall in a phone drawer.
-              // Above it the wrapper draws no box and the rows stack as
-              // before. It is always mounted, so crossing the breakpoint keeps
-              // More (and its open menu) instead of remounting it.
-              className={
-                navStrip && navStripHasItems
-                  ? 'flex min-w-0 items-center gap-1'
-                  : 'contents'
-              }
-            >
-              {navItems}
-            </div>
-          </div>
-        )}
-        {props.chatSearch && chatSearchVisible && (
-          <Surface variant="section" boundary="bottom" className="shrink-0">
-            <div className="relative flex shrink-0 items-center gap-1.5 px-2.5 py-1.5">
-              <SearchField
-                id={chatSearchInputId}
-                className="min-w-0 flex-1"
-                clearLabel="Clear chat search"
-                clearTestId="remote-control-sidebar-chat-search-clear"
-                // Escape is handled below: clear first, then collapse.
-                clearOnEscape={false}
-                ref={chatSearchInputRef}
-                // Revealing a disclosure that the user cannot then type into is
-                // a dead click; focus follows the reveal, never the row default.
-                autoFocus={chatSearchDisclosed}
-                value={chatSearchQuery}
-                onValueChange={setChatSearchQuery}
-                onKeyDown={(event) => {
-                  if (event.key !== 'Escape') return;
-                  // Clear first, collapse second: Escape on a typed query means
-                  // "undo the query", and only an already-empty one means
-                  // "put the affordance away".
-                  if (chatSearchQuery.length > 0) {
-                    event.stopPropagation();
-                    setChatSearchQuery('');
-                    return;
-                  }
-                  if (chatSearchDisclosed) {
-                    event.stopPropagation();
-                    collapseChatSearch();
-                    chatSearchToggleRef.current?.focus();
-                  }
-                }}
-                placeholder="Search chats"
-                aria-label="Search chats"
-                data-testid="remote-control-sidebar-chat-search-input"
-              />
-            </div>
-          </Surface>
-        )}
+        {!chromeScrolls && topChrome}
+        {!chromeScrolls && chatSearchField}
         <div className="relative min-h-0 flex-1">
-          {chatSearchActive && props.chatSearch && (
-            <Surface
-              variant="rail"
-              padding="tight"
-              data-testid="remote-control-sidebar-chat-search-results"
-              className="absolute inset-0 z-10 overflow-y-auto overflow-x-hidden overscroll-contain"
-            >
-              {props.chatSearch.hydrating === true && (
-                <p
-                  data-testid="remote-control-sidebar-chat-search-syncing"
-                  role="status"
-                  className="px-3 py-1 text-xs fg-secondary"
-                >
-                  Syncing chats…
-                </p>
-              )}
-              {chatSearchResults.length === 0 ? (
-                <p
-                  data-testid="remote-control-sidebar-chat-search-empty"
-                  className="px-3 py-2 text-s fg-secondary"
-                >
-                  No chats match &ldquo;{chatSearchQuery.trim()}&rdquo;.
-                </p>
-              ) : (
-                <ul className="flex flex-col gap-0.5">
-                  {chatSearchResults.map((result) => (
-                    <li key={`${result.kind}-${result.chatId}`}>
-                      <ListRow
-                        onClick={() => props.chatSearch?.onSelectResult(result)}
-                        data-testid={`remote-control-sidebar-chat-search-result-${result.chatId}`}
-                        touchTarget={touch}
-                        description={
-                          <span className={REPLAY_MASK_CLASS}>
-                            {result.kind === 'worktree-chat'
-                              ? `${result.workspaceName} · ${result.worktreeName}`
-                              : result.workspaceName}
-                          </span>
-                        }
-                      >
-                        <span className={REPLAY_MASK_CLASS}>
-                          {result.title}
-                        </span>
-                      </ListRow>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </Surface>
-          )}
+          {!chromeScrolls && chatSearchResultsPanel}
           <div
             ref={scrollViewportRef}
             data-testid={testIds?.scroll}
@@ -5544,12 +5788,14 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
             {...(props.scrollOwner === 'host'
               ? {}
               : { [SIDEBAR_VIEWPORT_ATTR]: '' })}
-            // The grouped tree stays mounted under the results overlay so
-            // scroll position survives a search, but its visually covered
-            // controls must not stay reachable by keyboard or assistive
-            // tech while the overlay is up.
-            inert={chatSearchActive}
-            aria-hidden={chatSearchActive || undefined}
+            // On a rail the grouped tree stays mounted under the results
+            // overlay so scroll position survives a search, but its visually
+            // covered controls must not stay reachable by keyboard or
+            // assistive tech while the overlay is up. A scrolling drawer has
+            // no overlay: it hides the list below instead, which keeps its
+            // sections and paging but not its scroll offset.
+            inert={!chromeScrolls && chatSearchActive}
+            aria-hidden={(!chromeScrolls && chatSearchActive) || undefined}
             // `isolate`: the sticky Projects header inside carries `z-10`,
             // and so does the sibling search-results overlay above. Without
             // its own stacking context the header (later in DOM order) would
@@ -5567,18 +5813,23 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
                 : 'relative isolate h-full overflow-y-auto overflow-x-hidden overscroll-contain px-2 pb-2'
             }
           >
-            {props.beforeProjectsSlot}
-            {activityAttached ? (
-              <SidebarActivityModeSwitch
-                host={activityHost}
-                capabilities={capabilities}
-                touch={touch}
-                tree={workspaceTree}
-                liveSnapshot={scopedSnapshot ?? undefined}
-                onModeChange={resetActivityScroll}
-              />
+            {chromeScrolls ? (
+              <>
+                {/* Cancels the viewport's side padding: the chrome carries its own. */}
+                <div
+                  data-testid="remote-control-sidebar-scrolling-chrome"
+                  className="-mx-2 flex flex-col"
+                >
+                  {topChrome}
+                  {chatSearchField}
+                  {chatSearchResultsPanel}
+                </div>
+                {/* Hidden, not unmounted, while results show: the tree keeps
+                    its expanded sections and paged lists across a search. */}
+                <div hidden={chatSearchActive}>{listBody}</div>
+              </>
             ) : (
-              workspaceTree
+              listBody
             )}
           </div>
           {footerCalloutHost === null

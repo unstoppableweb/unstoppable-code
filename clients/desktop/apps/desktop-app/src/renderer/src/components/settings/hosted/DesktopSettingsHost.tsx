@@ -87,6 +87,8 @@ import { DesktopAiGatewayConnectionKey } from './DesktopAiGatewayConnectionKey';
 import { desktopDeviceAiGatewayChoice } from '@/client/device-ai-gateway-choice';
 import { useDesktopAiGatewayDeviceKey } from './useDesktopAiGatewayDeviceKey';
 import { useDesktopAiGatewayDeviceUse } from './useDesktopAiGatewayDeviceUse';
+import { useMultipleAiGateways } from '@/hooks/useMultipleAiGateways';
+import { useDesktopBotModesEnabled } from '@/lib/bots/desktop-bot-mode';
 import { createDesktopOrgProjectSetupSlot } from './desktopOrgProjectSetupSlot';
 import { createDesktopProjectLocalSetupSlot } from '@/lib/projectLocalSetup';
 import {
@@ -116,6 +118,7 @@ import {
 import { useHostedSettingsFailureSession } from './hosted-settings-host-failure';
 import { withInvitationResponseAnnouncements } from './invitation-response-announcements';
 import { withProviderKeyModelReload } from './provider-key-model-reload';
+import { withAiCreditsRereadOnSettingsClose } from './credits-handoff-reread';
 
 /**
  * The desktop host for shared account and organization settings UI
@@ -757,6 +760,10 @@ function createDesktopSettingsHost(
     deviceAiGatewayChoice: desktopDeviceAiGatewayChoice,
     useAiGatewayDeviceKey: useDesktopAiGatewayDeviceKey,
     useAiGatewayDeviceUse: useDesktopAiGatewayDeviceUse,
+    // The gateway list, behind its flag and the server's support signal.
+    useMultipleAiGateways,
+    // Bot modes card in Organization settings › Policies (CAN-10158).
+    useBotModesEnabled: useDesktopBotModesEnabled,
     useDownloadFile: useDesktopDownloadFile,
     // Your own API keys for cloud chats live on the account, and desktop
     // cloud chats list the models they pay for; the server gates both.
@@ -776,10 +783,48 @@ function useStandaloneSettingsSearchParams(): SettingsSearchParams {
 }
 
 /**
+ * Navigation for a control outside Settings, which has no hosted settings
+ * context (the Orchestrator's own window has none). A web page opens in the
+ * browser, signed in as the account. A settings route goes to this window's
+ * navigation store, which shows it only in a window with Settings.
+ */
+function useStandaloneSettingsNavigation(): SettingsNavigationPort {
+  const { account: cloudAccount } = useCanopyCloudAccountState();
+  const account = useMemo(
+    () => hostedSettingsAccountFrom(cloudAccount),
+    [cloudAccount],
+  );
+  const webOrigin = useConfiguredWebOrigin();
+  return useMemo<SettingsNavigationPort>(
+    () => ({
+      navigate: (route): void =>
+        useNavigationStore.getState().openAccountOrganizationSettings(route),
+      replaceQuery: (route): void =>
+        useNavigationStore
+          .getState()
+          .openAccountOrganizationSettings(route, { replace: true }),
+      back: (): void => undefined,
+      href: settingsRouteToPath,
+      openExternal: (href): void => {
+        void openHostedSettingsExternalUrl(href, {
+          account,
+          webOrigin,
+          location: null,
+        });
+      },
+      openOAuth: (): void => openAuthenticatedCloudPage('/account/security'),
+    }),
+    [account, webOrigin],
+  );
+}
+
+/**
  * Settings host ports for one shared settings control shown outside the
- * Settings overlay, such as first run's AI gateway setup or a workflow's
- * Trigger tab webhooks. It has no settings store, so only controls that read
- * the client and host ports belong here.
+ * Settings overlay, such as first run's AI gateway setup, a workflow's
+ * Trigger tab webhooks or an agent's Slack connection. It has no settings
+ * store or hosted settings context, so only controls that read the client
+ * and host ports belong here. Its navigation opens web pages; `back` does
+ * nothing, so a control that needs it belongs in Settings' own host.
  */
 export function useDesktopStandaloneSettingsHost(
   client: AccountOrganizationSettingsClient,
@@ -790,6 +835,7 @@ export function useDesktopStandaloneSettingsHost(
     () => ({
       ...createDesktopSettingsHost(client, storage, webOrigin),
       useSearchParams: useStandaloneSettingsSearchParams,
+      useNavigation: useStandaloneSettingsNavigation,
     }),
     [client, storage, webOrigin],
   );
@@ -1018,6 +1064,12 @@ export function DesktopHostedSettingsProvider({
   );
   const organizationSlots = useDesktopOrganizationSettingsSlots();
   const canopyClient = useOptionalCanopyClient();
+  // Memoized by client: a new purchase client would restart the hand-off
+  // availability check on every render.
+  const creditsPurchaseClient = useMemo(
+    () => withAiCreditsRereadOnSettingsClose(canopyClient),
+    [canopyClient],
+  );
   // The overlay owns main's open requests and its session's failures; the
   // main window's page only shows a page.
   const overlay = surface === 'settings';
@@ -1042,9 +1094,10 @@ export function DesktopHostedSettingsProvider({
         <SettingsPageMemory cache={pageCache} />
         <SettingsHostProvider host={host}>
           {/* Payment CTAs hand off through the client's `creditsHandoff`,
-              for the account Settings shows. */}
+              for the account Settings shows. A balance-changing hand-off
+              re-reads AI Credits when Settings closes. */}
           <CreditsPurchaseProvider
-            client={canopyClient}
+            client={creditsPurchaseClient}
             accountId={settingsApi === null ? null : accountId}
           >
             <OrganizationSettingsSlotsProvider slots={organizationSlots}>

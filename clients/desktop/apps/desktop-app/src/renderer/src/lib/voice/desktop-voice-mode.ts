@@ -1,7 +1,9 @@
-import type {
-  VoiceFeaturesClient,
-  VoiceModeComposer,
-  VoiceModeSnapshot,
+import {
+  IDLE_VOICE_MODE_SNAPSHOT,
+  type VoiceFeaturesClient,
+  type VoiceModeComposer,
+  type VoiceModeProposal,
+  type VoiceModeSnapshot,
 } from '@canopy/app-core/client';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { toAppError } from '@canopy/protocol/app-errors';
@@ -14,7 +16,10 @@ import type { VoiceCallApi } from '@canopy/desktop-shared/types';
 import { VOICE_MODE_HOME_HANDOVER_MS } from '@canopy/desktop-shared/voice-call/local-call';
 import { LocalVoiceMedia } from '@/lib/voice-call/local-voice-media';
 import { voiceModeFailureReason } from '@/lib/voice-call/voice-mode-state';
-import type { VoiceModeCues } from './voice-mode-cues';
+import {
+  createVoiceModeThinking,
+  type VoiceModeCues,
+} from '@canopy/ui-app/voice/voice-mode-cues';
 
 type VoiceMode = VoiceFeaturesClient['voiceMode'];
 
@@ -43,6 +48,8 @@ interface SpeechModelApi {
 
 /** The window's microphone and speakers for a session. */
 interface VoiceMedia {
+  /** The call's speech playing now, from 0 to 1. */
+  outputLevel(): number;
   dispose(): void;
 }
 
@@ -57,27 +64,20 @@ export interface DesktopVoiceModeDeps {
   microphoneId(): Promise<string | null>;
   /** Opens this window's media side; injected in tests. */
   createMedia?(onLevel: (level: number) => void): VoiceMedia;
-  /** Sounds as a session connects and as it ends; none when omitted. */
+  /** Sounds as a session connects, thinks and ends; none when omitted. */
   readonly cues?: VoiceModeCues;
   readonly timers?: {
     setTimeout(callback: () => void, ms: number): ReturnType<typeof setTimeout>;
     clearTimeout(handle: ReturnType<typeof setTimeout>): void;
   };
   readonly pollMs?: number;
+  /** The time now, in epoch ms; `Date.now` when omitted. */
+  now?(): number;
   /** How long a session outlives its last composer (a remount). */
   readonly detachGraceMs?: number;
   /** How long Home's session waits for the chat its turn started. */
   readonly homeHandoverMs?: number;
 }
-
-const IDLE: VoiceModeSnapshot = {
-  key: null,
-  phase: 'idle',
-  percent: null,
-  liveText: '',
-  failure: null,
-  failureKey: null,
-};
 
 const MICROPHONE_OFF =
   'Microphone access is off for this app. Turn it on in System Settings, then try again.';
@@ -108,6 +108,9 @@ export function voiceModeFailureMessage(reason: string): string {
     case 'voice_call_media_failed':
     case 'media_failed':
       return SPEAKERS_FAILED;
+    case 'voice_call_not_found':
+    case 'connection_lost':
+      return 'The call ended unexpectedly.';
     default:
       return "Voice mode can't start right now.";
   }
@@ -186,6 +189,10 @@ interface Session {
   audible: boolean;
   /** The call reported its first state: it is listening (or muted). */
   connected: boolean;
+  /** Handoffs the person agreed to that are being worked on. */
+  readonly working: Set<string>;
+  /** Handoffs answered by tap, or with an answer on its way. */
+  readonly answered: Set<string>;
 }
 
 /**
@@ -208,7 +215,7 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
   const listeners = new Set<() => void>();
   const homeListeners = new Set<(text: string) => void>();
   const attached = new Map<string, number>();
-  let snapshot: VoiceModeSnapshot = IDLE;
+  let snapshot: VoiceModeSnapshot = { ...IDLE_VOICE_MODE_SNAPSHOT };
   let session: Session | null = null;
   let level = 0;
   let media: VoiceMedia | null = null;
@@ -246,6 +253,8 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
     adoptTimer = null;
   };
 
+  const thinking = deps.cues ? createVoiceModeThinking(deps.cues) : null;
+
   /** Ends the session; `failure` explains an early end to its composer. */
   const end = (failure: string | null): void => {
     const ending = session;
@@ -255,12 +264,15 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
     if (ending?.callId)
       void deps.api.stop(ending.callId).catch(reportStopFailure);
     releaseMedia();
+    ending?.working.clear();
+    ending?.answered.clear();
     snapshot = {
-      ...IDLE,
+      ...IDLE_VOICE_MODE_SNAPSHOT,
       failure,
       failureKey: failure === null ? null : (ending?.composer.key ?? null),
     };
     for (const listener of listeners) listener();
+    thinking?.reset();
     // A session that made a sound ends with one; a start abandoned while
     // downloading ends as quietly as it began. Cues follow the state they
     // mark, so a sound never stands between voice mode and its composer.
@@ -289,19 +301,34 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
           );
           return;
         }
-        publish({
-          phase: event.state === 'connecting' ? 'starting' : event.state,
-          ...(event.state === 'muted' ? { liveText: '' } : {}),
-        });
-        if (!current.connected && event.state !== 'connecting') {
-          current.connected = true;
-          deps.cues?.connected();
+        {
+          // The first state past connecting marks the call live; a
+          // reconnect keeps the time it first did.
+          const goesLive = !current.connected && event.state !== 'connecting';
+          publish({
+            phase: event.state === 'connecting' ? 'starting' : event.state,
+            ...(event.state === 'muted' ? { liveText: '' } : {}),
+            ...(goesLive && snapshot.startedAt === null
+              ? { startedAt: deps.now?.() ?? Date.now() }
+              : {}),
+          });
+          // A soft pulse while the voice agent or work it handed off runs.
+          thinking?.state(event.state);
+          if (goesLive) {
+            current.connected = true;
+            deps.cues?.connected();
+          }
         }
         return;
       case 'caption':
-        if (event.role !== 'user') return;
+        thinking?.caption(event.role, event.final);
+        if (event.role === 'assistant') {
+          publish({ agentText: event.text });
+          return;
+        }
         if (!event.final) {
-          publish({ liveText: event.text });
+          // The person talking again (barge-in) clears the agent's words.
+          publish({ liveText: event.text, agentText: '' });
           return;
         }
         publish({ liveText: '' });
@@ -310,9 +337,39 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
           for (const listener of homeListeners) listener(event.text);
         return;
       case 'handoff':
+        thinking?.handoff(event.handoffId, event.status);
+        onHandoff(current, event);
+        return;
       case 'ice':
         return;
     }
+  };
+
+  /** A handoff's status: the proposal waiting for an answer, and work running. */
+  const onHandoff = (
+    current: Session,
+    event: Extract<VoiceCallEvent, { kind: 'handoff' }>,
+  ): void => {
+    const { handoffId, status } = event;
+    // A newer proposal replaces the one waiting; a status for another
+    // handoff leaves it.
+    const proposal: VoiceModeProposal | null =
+      status === 'proposed'
+        ? event.request === undefined
+          ? { handoffId, title: event.title }
+          : { handoffId, title: event.title, request: event.request }
+        : snapshot.proposal?.handoffId === handoffId
+          ? null
+          : snapshot.proposal;
+    if (status === 'sent' || status === 'working')
+      current.working.add(handoffId);
+    else current.working.delete(handoffId);
+    const handoffWorking = current.working.size > 0;
+    if (
+      proposal !== snapshot.proposal ||
+      handoffWorking !== snapshot.handoffWorking
+    )
+      publish({ proposal, handoffWorking });
   };
 
   /** Moves `current`'s call to the chat Home opened. */
@@ -439,9 +496,15 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
       callId: null,
       audible: false,
       connected: false,
+      working: new Set(),
+      answered: new Set(),
     };
     session = current;
-    snapshot = { ...IDLE, key: composer.key, phase: 'preparing' };
+    snapshot = {
+      ...IDLE_VOICE_MODE_SNAPSHOT,
+      key: composer.key,
+      phase: 'preparing',
+    };
     for (const listener of listeners) listener();
     void run(current);
   };
@@ -469,6 +532,41 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
       };
     },
     level: () => level,
+    outputLevel: () => media?.outputLevel() ?? 0,
+    async answerProposal(send) {
+      const current = session;
+      const callId = current?.callId;
+      const proposal = snapshot.proposal;
+      if (!current || !callId || proposal === null) return false;
+      const { handoffId } = proposal;
+      // A double tap, or a tap racing a spoken answer already sent from here.
+      if (current.answered.has(handoffId)) return true;
+      current.answered.add(handoffId);
+      // The card clears with the handoff's next status, not before.
+      try {
+        await deps.api.answerHandoff(callId, handoffId, send);
+        return true;
+      } catch (error) {
+        current.answered.delete(handoffId);
+        const reason = voiceModeFailureReason(toAppError(error));
+        // Main no longer knows the call: it ended, and that end never
+        // reached this window.
+        if (reason === 'voice_call_not_found') {
+          if (session === current)
+            end(voiceModeFailureMessage('connection_lost'));
+          return false;
+        }
+        // Answered by voice already, or refused: the call goes on, and the
+        // card can be answered again. Only an unexplained failure is
+        // reported.
+        if (!reason.startsWith('voice_call_')) reportClientAppError(error);
+        return false;
+      }
+    },
+    dismissFailure() {
+      if (session !== null || snapshot.failure === null) return;
+      publish({ failure: null, failureKey: null });
+    },
     attach(composer) {
       attached.set(composer.key, (attached.get(composer.key) ?? 0) + 1);
       const current = session;

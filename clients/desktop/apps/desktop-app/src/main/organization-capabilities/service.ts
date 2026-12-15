@@ -20,6 +20,8 @@ import {
   type OrganizationSharedConnection,
 } from '@canopy/desktop-shared/lib/organization-capabilities';
 import { importSharedMarketplacePlugin } from '@canopy/desktop-shared/lib/shared-import/shared-plugin-marketplace-import';
+import type { PinnedShareablePluginRef } from '@canopy/protocol/plugins';
+import type { SharedImportPort } from '@canopy/desktop-shared/lib/shared-import/port';
 import { writeFileAtomically } from '../lib/atomic-file';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getOrganizationCapabilitiesCachePath } from '../lib/paths';
@@ -935,6 +937,28 @@ export function createOrganizationCapabilityService(deps: {
   };
 }
 
+/**
+ * An organization item's marketplace plugin through `port`, Electron main's
+ * organization import port. A pin it names is installed exactly or refused
+ * (CAN-10044); an existing copy here is kept.
+ */
+export async function importOrganizationMarketplacePlugin(
+  ref: PinnedShareablePluginRef,
+  port: SharedImportPort,
+): Promise<{ marketplaceId: string; pluginName: string } | null> {
+  if (ref.type !== 'plugin' && ref.type !== 'claude_plugin') return null;
+  const imported = await importSharedMarketplacePlugin(
+    port,
+    ref.marketplace,
+    ref.plugin_name,
+    ref.revision === undefined ? {} : { revision: ref.revision },
+  );
+  return {
+    marketplaceId: imported.marketplaceId,
+    pluginName: imported.pluginName,
+  };
+}
+
 function productionInstallDeps(): OrganizationInstallDeps {
   return {
     getSharedSkill: (id) => readOrganizationSkill(id),
@@ -943,20 +967,17 @@ function productionInstallDeps(): OrganizationInstallDeps {
       return { ref: detail.ref, owner: detail.owner };
     },
     importMarketplacePlugin: async (ref) => {
+      // Checked here too, so a skill or Codex ref doesn't load the port.
       if (ref.type !== 'plugin' && ref.type !== 'claude_plugin') return null;
       // Loaded on use: the shared import port reaches the plugin handlers,
       // which import the plugin resolver, which imports this module.
       const { mainSharedImportPort } =
         await import('../app-advisor/shared-import-port');
-      const imported = await importSharedMarketplacePlugin(
-        mainSharedImportPort({ remote: false }),
-        ref.marketplace,
-        ref.plugin_name,
+      return importOrganizationMarketplacePlugin(
+        ref,
+        // Installed as the organization's, not under the share rule (CAN-9986).
+        mainSharedImportPort({ remote: false, organizationRequired: true }),
       );
-      return {
-        marketplaceId: imported.marketplaceId,
-        pluginName: imported.pluginName,
-      };
     },
     writeSkill: async (sourceId, skillName, rawSkill) => {
       const dir = getSkillDir(sourceId, skillName);

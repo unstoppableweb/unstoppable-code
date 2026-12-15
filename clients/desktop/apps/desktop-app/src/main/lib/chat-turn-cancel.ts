@@ -1,12 +1,13 @@
 import type { ChatCancelRequest } from '@canopy/desktop-shared/types';
-import { stopRunningSecretCommands } from '../agent-secrets/running-commands';
-import type { AgentSession } from '../agents/types';
+import { stopRunningSecretCommands } from '@canopy/desktop-shared/node/lib/running-secret-commands';
+import type { AgentSession } from '@canopy/core-runtime/node/agent/session';
 import {
+  cancelTurnOnWorker,
   captureClaudeStopFence,
   interruptClaudeSessionForStop,
   isClaudeStopFenceCurrent,
   type ClaudeStopFence,
-} from '../agents/claude-session';
+} from '../agent-runs/turn-stop-fence';
 import {
   drainChatSessionEvents,
   suppressCodexAuthenticationRecovery,
@@ -16,7 +17,7 @@ import {
   buildSessionKey,
   markSessionForNextTurnRecreation,
   markSessionTeardownCause,
-} from '../agents/session-manager';
+} from '@canopy/core-runtime/node/agent/session';
 import {
   cancelChatTurnPreparations,
   chatTurnPreparationTargets,
@@ -38,6 +39,8 @@ export interface ChatTurnStopContext {
   readonly unstartedDispatch?: UnstartedDispatch;
   /** Sends being prepared at capture; Stop owns these when no turn runs. */
   readonly preparations?: ReadonlySet<PendingChatTurnPreparation>;
+  /** A recaptured Stop with no native turn cancels only `preparations`. */
+  readonly ownsOnlyPreparations?: true;
 }
 
 export interface ChatTurnStopIdentity {
@@ -190,28 +193,34 @@ export function captureChatTurnStopsForChat(
 }
 
 /**
- * A Stop captured a chat's first send before it had a session. If that send
- * registers its session before Stop acts, recapture the chat for the same
- * send: this Stop owns it, but never a newer send's turn.
+ * A Stop captured a send that was still preparing. If that send registers the
+ * chat's first session, replaces the session, or reaches it before Stop acts,
+ * recapture the chat for the same send (CAN-9982): this Stop owns it, but
+ * never a newer send's turn.
  */
 export function adoptPreparingSendSession(
   context: ChatTurnStopContext,
 ): ChatTurnStopContext {
   const captured = context.preparations;
-  if (context.session !== undefined || !captured || captured.size === 0)
-    return context;
+  if (!captured || captured.size === 0) return context;
+  const replaced = context.session !== undefined;
+  if (replaced && isChatTurnStopCurrent(context)) return context;
   const fresh = captureChatTurnStop(context.target);
-  if (fresh.session === undefined) return context;
+  if (!replaced && fresh.session === undefined) return context;
+  // A Stop pressed on a running turn owns that turn's send alone.
+  const stoppedId = replaced ? context.turn?.userMessageId : undefined;
   const ownedIds = new Set<string>();
-  for (const preparation of Array.from(captured))
-    if (preparation.userMessageId !== undefined)
-      ownedIds.add(preparation.userMessageId);
+  for (const { userMessageId } of Array.from(captured))
+    if (
+      userMessageId !== undefined &&
+      (stoppedId === undefined || userMessageId === stoppedId)
+    )
+      ownedIds.add(userMessageId);
   const preparations = new Set(
-    Array.from(fresh.preparations ?? []).filter(
-      (preparation) =>
-        captured.has(preparation) ||
-        (preparation.userMessageId !== undefined &&
-          ownedIds.has(preparation.userMessageId)),
+    Array.from(fresh.preparations ?? []).filter((preparation) =>
+      preparation.userMessageId === undefined
+        ? stoppedId === undefined && captured.has(preparation)
+        : ownedIds.has(preparation.userMessageId),
     ),
   );
   if (fresh.fence === undefined) {
@@ -221,7 +230,11 @@ export function adoptPreparingSendSession(
         : preparations.size === 0
     )
       return context;
-    return { ...fresh, preparations };
+    return {
+      ...fresh,
+      preparations,
+      ...(replaced ? { ownsOnlyPreparations: true } : {}),
+    };
   }
   const { turnId, userMessageId } = fresh.fence;
   const boundUserMessageId = fresh.turn?.userMessageId ?? userMessageId;
@@ -327,7 +340,12 @@ function cancelOwnedPreparations(
       return (
         preparation.userMessageId === context.unstartedDispatch.userMessageId
       );
-    if (context.fence === undefined) return true;
+    if (context.fence === undefined)
+      return context.ownsOnlyPreparations
+        ? context.preparations?.has(preparation) === true ||
+            (preparation.userMessageId !== undefined &&
+              preparedUserMessageIds.has(preparation.userMessageId))
+        : true;
     if (userMessageId !== undefined)
       return preparation.userMessageId === userMessageId;
     const owned =
@@ -506,7 +524,7 @@ export async function cancelChatTurn(
         // established destructive cancel/recreate behavior.
         markStopRecreationIfStillOwned(context);
       }
-      await session.cancel();
+      await cancelTurnOnWorker(session);
     });
   } catch {
     // Swallow cancel errors (e.g. interruptTurn() JSON-RPC failure). Callers

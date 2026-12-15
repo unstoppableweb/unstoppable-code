@@ -738,6 +738,18 @@ export interface DelegationStorage {
     readonly missing: boolean;
   }>;
   /**
+   * loadReadOnly restricted to version 3 records, for stream repair. Storage
+   * that can skip other records without parsing them provides it. A record
+   * it cannot read or validate is skipped and counted in `damaged`.
+   */
+  loadStreamRecordsReadOnly?(): Promise<{
+    readonly records: readonly StoredDelegation[];
+    readonly missing: boolean;
+    readonly damaged: number;
+    /** Record files present at their open, damaged ones included. */
+    readonly present?: number;
+  }>;
+  /**
    * Required private-file/schema/identity-checked point read of durable bytes.
    * Hydration normalizes this raw form before generation/revision validation;
    * observation-only storage callers retain their existing decoded shape.
@@ -869,6 +881,13 @@ export interface AgentDelegationBrokerOptions {
     signal: AbortSignal,
   ) => Promise<AgentDelegationResult<void>>;
   readonly isParentActive?: (parent: DelegationParentContext) => boolean;
+  /**
+   * Host admission fence for launches already inside the broker (preflight,
+   * capacity admission, route resolution, continuations). False stops them at
+   * their next admission checkpoint, without touching reads or stops: the
+   * host closes it synchronously when policy turns Off or authority changes.
+   */
+  readonly admissionOpen?: () => boolean;
   /** Resolve a persisted host-delivery parent against the current live session. */
   readonly resolveHostParent?: (
     saved: DelegationParentContext,
@@ -947,6 +966,18 @@ export interface AgentDelegationStreamRepairOptions {
 export interface AgentDelegationStreamRepairResult {
   readonly repaired: number;
   readonly failed: number;
+  /**
+   * Record files that the repair read observed (damaged ones included), so
+   * the caller can see a scope that emptied after its discovery count.
+   * Absent when the read did not complete.
+   */
+  readonly observedRecords?: number;
+  /**
+   * The version 3 records that the repair read observed, so the caller can
+   * see a version 3 record that disappeared after its discovery count.
+   * Absent when the read did not complete.
+   */
+  readonly observedStreamRecords?: number;
 }
 
 /**
@@ -1934,18 +1965,33 @@ export class AgentDelegationBroker {
       );
       return { ...empty, failed: 1 };
     }
-    let snapshot: Awaited<
-      ReturnType<NonNullable<DelegationStorage['loadReadOnly']>>
-    >;
+    let snapshot: {
+      readonly records: readonly StoredDelegation[];
+      readonly missing: boolean;
+      readonly damaged?: number;
+      readonly present?: number;
+    };
     try {
-      snapshot = await storage.loadReadOnly();
+      // Repair reads only version 3 records; skip parsing the others.
+      snapshot = storage.loadStreamRecordsReadOnly
+        ? await storage.loadStreamRecordsReadOnly()
+        : await storage.loadReadOnly();
     } catch (error) {
       this.options.onError?.(error);
       return { ...empty, failed: 1 };
     }
-    if (snapshot.missing) return empty;
+    if (snapshot.missing)
+      return { ...empty, observedRecords: 0, observedStreamRecords: 0 };
 
-    const result = { ...empty };
+    // A damaged record fails the scope; its healthy records still repair.
+    const result = {
+      ...empty,
+      failed: snapshot.damaged ?? 0,
+      observedRecords: snapshot.present ?? snapshot.records.length,
+      observedStreamRecords: snapshot.records.filter(
+        (record) => record.version === 3,
+      ).length,
+    };
     await this.streamRepairContext.run(
       { revalidateScope: options.revalidateScope },
       async () => {
@@ -9778,6 +9824,7 @@ export class AgentDelegationBroker {
    * rechecked separately by callers via grantsAllowed().
    */
   private validAdmittedParent(parent: DelegationParentContext): boolean {
+    if (this.options.admissionOpen?.() === false) return false;
     if (!this.validOwnership(parent) || !hasValidDelegationLineage(parent))
       return false;
     if (!parent.parentDelegationId) return true;

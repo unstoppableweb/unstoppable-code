@@ -129,6 +129,10 @@ import {
 } from '@canopy/ui-shared/lib/unified-plugin-entry';
 export { marketplaceTitleCase } from '@canopy/ui-shared';
 import { MCP_BRAND_LOGOS } from '@canopy/ui-shared/lib/mcp-brand-logos';
+import {
+  publicCollectionFreshnessKey,
+  type PublicCollectionShareFreshness,
+} from './publicCollectionShareFreshness';
 import { isCuratedCatalogMarketplaceId } from '@canopy/ui-shared/lib/curated-plugin-logos';
 import {
   describeRunUnavailable,
@@ -388,6 +392,11 @@ export interface UnifiedEntryInputs {
   localCollections?: UnifiedCollectionInput[];
   sharedSkills?: SharedSkillSummary[];
   sharedCollections?: SharedCollectionSummary[];
+  /**
+   * What the public links of Collections installed from them publish now,
+   * keyed by `publicCollectionFreshnessKey` (CAN-10145).
+   */
+  publicCollectionShares?: ReadonlyMap<string, PublicCollectionShareFreshness>;
   localAutomations?: UnifiedLocalAutomationInput[];
   sharedAutomations?: SharedAutomationSummary[];
   curatedAutomations?: CuratedAutomationSummary[];
@@ -2766,6 +2775,7 @@ function buildCollectionEntries(
   localCollections: UnifiedCollectionInput[],
   sharedCollections: SharedCollectionSummary[],
   viewerId: string | null | undefined,
+  publicCollectionShares?: ReadonlyMap<string, PublicCollectionShareFreshness>,
 ): UnifiedPluginEntry[] {
   const sharesById = new Map(
     sharedCollections.map((share) => [share.id, share]),
@@ -2844,22 +2854,61 @@ function buildCollectionEntries(
       if (!source) return base;
       base.ownedByViewer = undefined;
       const installedContentHash = source.contentHash;
+      const fromPublicShare = source.fromPublicShare === true;
+      // Apply reads a public link's own snapshot, so that snapshot, not the
+      // list's team or organization copy, decides Update (CAN-10145). Until
+      // it is read, the row keeps its list state.
+      const publicLatest =
+        fromPublicShare && installedContentHash
+          ? publicCollectionShares?.get(
+              publicCollectionFreshnessKey(
+                source.remoteId,
+                installedContentHash,
+              ),
+            )
+          : undefined;
       const share = sharesById.get(source.remoteId);
+      if (!share && publicLatest) {
+        const updateAvailable =
+          installedContentHash !== publicLatest.contentHash;
+        const sharedBy = publicLatest.authorUsername;
+        return {
+          ...base,
+          ...(sharedBy ? { authorName: sharedBy } : {}),
+          availabilityLabel: updateAvailable ? 'Update available' : 'Installed',
+          ...(updateAvailable ? { updateAvailable: true } : {}),
+          sharedSource: {
+            remoteId: source.remoteId,
+            fromPublicShare: true,
+            ...(installedContentHash ? { installedContentHash } : {}),
+            latestContentHash: publicLatest.contentHash,
+            ...(sharedBy ? { sharedBy } : {}),
+            ...(publicLatest.updatedAt
+              ? { updatedAt: publicLatest.updatedAt }
+              : {}),
+            ...(publicLatest.itemCounts
+              ? { latestItemCounts: publicLatest.itemCounts }
+              : {}),
+          },
+        };
+      }
       if (!share) {
         return {
           ...base,
           sharedSource: {
             remoteId: source.remoteId,
+            ...(fromPublicShare ? { fromPublicShare: true } : {}),
             ...(installedContentHash ? { installedContentHash } : {}),
           },
         };
       }
       const sharedBy =
         share.createdBy?.name?.trim() || ownerDisplayName(share.owner);
+      const latestContentHash = publicLatest?.contentHash ?? share.contentHash;
       const updateAvailable =
         !!installedContentHash &&
-        !!share.contentHash &&
-        installedContentHash !== share.contentHash;
+        !!latestContentHash &&
+        installedContentHash !== latestContentHash;
       return {
         ...base,
         authorName: sharedBy,
@@ -2872,11 +2921,24 @@ function buildCollectionEntries(
           : {}),
         sharedSource: {
           remoteId: source.remoteId,
+          ...(fromPublicShare ? { fromPublicShare: true } : {}),
           ...(installedContentHash ? { installedContentHash } : {}),
-          latestContentHash: share.contentHash,
+          latestContentHash,
           ...(sharedBy ? { sharedBy } : {}),
-          updatedAt: share.updatedAt,
-          latestItemCounts: sharedCollectionItemCounts(share),
+          // Never a mix: once read, the public link supplies all of these.
+          ...(publicLatest
+            ? {
+                ...(publicLatest.updatedAt
+                  ? { updatedAt: publicLatest.updatedAt }
+                  : {}),
+                ...(publicLatest.itemCounts
+                  ? { latestItemCounts: publicLatest.itemCounts }
+                  : {}),
+              }
+            : {
+                updatedAt: share.updatedAt,
+                latestItemCounts: sharedCollectionItemCounts(share),
+              }),
         },
       };
     },
@@ -4807,6 +4869,7 @@ export function buildUnifiedPluginEntries(
       inputs.localCollections ?? [],
       inputs.sharedCollections ?? [],
       inputs.viewerId,
+      inputs.publicCollectionShares,
     ),
     ...buildLocalAgentEntries(
       inputs.localAgents ?? [],

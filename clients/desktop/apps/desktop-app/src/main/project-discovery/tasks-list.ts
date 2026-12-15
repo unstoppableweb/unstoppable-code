@@ -15,7 +15,7 @@ import type { ProjectDiscoveryCaller } from './index';
 import { DiscoveryError } from './errors';
 import { requireAuthorizedProject } from './owner-policy';
 import { readProjectEntries, readProjectWorktrees } from './sources';
-import { hasRunningChats, readTaskRuntimeSnapshot } from './runtime-state';
+import { readTasksRunningChats, type TaskRunningChats } from './runtime-state';
 
 export async function listTaskRows(
   action: ProjectsListTasksAction,
@@ -34,26 +34,14 @@ export async function listTaskRows(
       .filter(({ entry, row }) =>
         matchesTaskFilters(action, row, projectType, entry.id),
       );
-    const items: ProjectTaskRow[] = [];
-    for (const { entry, row } of candidates) {
-      const snapshot = await readTaskRuntimeSnapshot(
+    return {
+      projectType,
+      items: await withRunningChats(
+        action,
         project.projectId,
-        entry.id,
-      );
-      const chatIds = chatIdsIn(snapshot.tabsFile.tabs);
-      const hasRunning = hasRunningChats(snapshot, chatIds);
-      if (
-        action.hasRunningChats !== undefined &&
-        action.hasRunningChats !== hasRunning
-      )
-        continue;
-      items.push({
-        ...row,
-        chatCount: chatIds.length,
-        hasRunningChats: hasRunning,
-      });
-    }
-    return { projectType, items };
+        candidates.map(({ entry, row }) => ({ taskId: entry.id, row })),
+      ),
+    };
   }
 
   const worktrees = await readProjectWorktrees(project.projectId);
@@ -66,26 +54,46 @@ export async function listTaskRows(
     .filter(({ worktree, row }) =>
       matchesTaskFilters(action, row, projectType, worktree.branchName),
     );
-  const items: ProjectTaskRow[] = [];
-  for (const { worktree, row } of candidates) {
-    const snapshot = await readTaskRuntimeSnapshot(
+  return {
+    projectType,
+    items: await withRunningChats(
+      action,
       project.projectId,
-      worktree.uuid,
-    );
-    const chatIds = chatIdsIn(snapshot.tabsFile.tabs);
-    const hasRunning = hasRunningChats(snapshot, chatIds);
+      candidates.map(({ worktree, row }) => ({ taskId: worktree.uuid, row })),
+    ),
+  };
+}
+
+/**
+ * CAN-10115: add each row's chat count and running state, read through the
+ * route that serves chat state, and apply the `hasRunningChats` filter.
+ */
+export async function withRunningChats<Row extends object>(
+  action: { readonly hasRunningChats?: boolean },
+  projectId: string,
+  rows: ReadonlyArray<{ readonly taskId: string; readonly row: Row }>,
+): Promise<Array<Row & TaskRunningChats>> {
+  const chats = await readTasksRunningChats(
+    projectId,
+    rows.map(({ taskId }) => taskId),
+  );
+  const items: Array<Row & TaskRunningChats> = [];
+  for (const [index, { row }] of rows.entries()) {
+    const facts = chats[index];
+    // One answer per row, in order; a missing one is never shown as unknown.
+    if (!facts)
+      throw new DiscoveryError(
+        'execution_failed',
+        'Chat state could not be read.',
+      );
     if (
       action.hasRunningChats !== undefined &&
-      action.hasRunningChats !== hasRunning
+      action.hasRunningChats !== facts.hasRunningChats
     )
       continue;
-    items.push({
-      ...row,
-      chatCount: chatIds.length,
-      hasRunningChats: hasRunning,
-    });
+    items.push({ ...row, ...facts });
   }
-  return { projectType, items };
+  return items;
 }
 
 function assertSupportedFilters(
@@ -227,12 +235,6 @@ export function matchesTaskFilters(
   )
     return false;
   return true;
-}
-
-function chatIdsIn(
-  tabs: Array<{ id: string; kind?: 'chat' | 'file' }>,
-): string[] {
-  return tabs.filter((tab) => tab.kind !== 'file').map((tab) => tab.id);
 }
 
 function isDiscoverableWorktree(worktree: WorktreeData): boolean {

@@ -44,9 +44,11 @@ import { PREFERENCES_FLIP_ENVELOPE_VERSION } from './silent-restore';
 
 /*
  * The preferences owner-flip activation (CAN-8052, CAN-5722 slice R, r4
- * section 5.1, T8 steps 1 to 6). Inert: nothing calls it, and under the
- * compiled rows, where the row is legacy, it returns `inert` without reading
- * or writing anything. A failed backup never stops the flip (Q1b): the
+ * section 5.1, T8 steps 1 to 6). The daemon's preference document runs it
+ * at load (CAN-8139); under rows where the preferences row is legacy it
+ * returns `inert` without reading or writing anything. The compiled rows make
+ * the daemon the owner (CAN-8422), one-way: nothing restores the backup or
+ * flips the row back (Mike, q-14 and q-15). A failed backup never stops the flip (Q1b): the
  * daemon writes version 2 and serves, and every later launch retries the
  * backup and the owner record, which `writeOwnerFlipRecord` refuses without
  * a fresh verified backup.

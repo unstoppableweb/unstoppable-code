@@ -10,10 +10,14 @@ import { useStore } from 'zustand';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import {
+  CatalogDefaultsChangedError,
   CoreCoworkOutcomeUnknownError,
   type CloudChatCatalog,
 } from '@canopy/app-state/core-cowork';
-import { RemoteControlPluginsPicker } from '@canopy/ui-app';
+import {
+  PluginsPickerDefaultsChangedError,
+  RemoteControlPluginsPicker,
+} from '@canopy/ui-app';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { brandText } from '@/lib/brand';
 import type { CloudChatThreadTarget } from '@canopy/app-state/core-cowork';
@@ -214,20 +218,26 @@ function CatalogPicker({
         // The read's failure is recorded where it was caught.
         loadFailureRecorded
         selections={state.selections}
+        {...(state.selectionDefaultsRevision === null
+          ? {}
+          : { defaultsRevision: state.selectionDefaultsRevision })}
         brandDisplayName={brandText.appName}
         {...(localItems === undefined ? {} : { localItems })}
         // onChange records a failed save before it rethrows to the picker.
         saveFailureRecorded
-        onChange={(next): Promise<void> => {
+        onChange={(next, base): Promise<void> => {
           // The picker stays open until the save lands and shows its failure;
           // a send meanwhile waits.
-          const save = catalog.setSelections(next);
+          const save = catalog.setSelections(next, base.defaultsRevision);
           trackSelectionSave(chatId, save);
           return save.catch((error: unknown) => {
             // A save that may have landed isn't a failure: the selection
             // was read again, so the picker closes and reopens on it
             // as it stands (CAN-7196).
             if (error instanceof CoreCoworkOutcomeUnknownError) return;
+            // Not a fault: the picker shows the selection read again.
+            if (error instanceof CatalogDefaultsChangedError)
+              throw new PluginsPickerDefaultsChangedError();
             reportClientAppError(error);
             throw error;
           });

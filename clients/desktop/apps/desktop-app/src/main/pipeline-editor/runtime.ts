@@ -19,7 +19,7 @@ import {
   PIPELINE_EDITOR_PROJECT_ID,
   isPipelineEditorTurnTarget,
 } from '@canopy/desktop-shared/types';
-import { ASK_USER_TIMEOUT_MS } from '@canopy/execution-engine/lib/canopy-injected-tools';
+import { ASK_USER_TIMEOUT_MS } from '@canopy/execution-engine/lib/canopy-injected-tool-surfaces';
 import { type CanopyInjectedToolRuntime } from '../canopy-tools/core';
 import type { ScriptOutputSnapshot } from '../mcp/script-output';
 import { requestAnswersFromRenderer } from '../canopy-tools/session-runtime';
@@ -547,10 +547,6 @@ export function createPipelineEditorToolRuntime(
             executionScope: 'directory',
             getWindow: surfaces.getMainWindow,
             ...(options?.signal ? { signal: options.signal } : {}),
-            // CAN-7370: a schedule change asks in this chat first.
-            ...(options?.requestId
-              ? { scheduleChangeAsk: { toolUseId: options.requestId } }
-              : {}),
             ...(turn ? { pinnedCallerOwner: turn.originOwner } : {}),
             // The person's turn: a schedule it writes is theirs.
             ...(personTurn ? { personTurn: true as const } : {}),

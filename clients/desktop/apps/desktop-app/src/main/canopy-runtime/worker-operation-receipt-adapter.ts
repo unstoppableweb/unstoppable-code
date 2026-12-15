@@ -1,4 +1,4 @@
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 
 /**
  * CAN-4733: the desktop dispatcher declares the receipt lookup and seal but

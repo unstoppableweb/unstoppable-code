@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   REVIEW_ERROR_CODES,
   REVIEW_GRANTS,

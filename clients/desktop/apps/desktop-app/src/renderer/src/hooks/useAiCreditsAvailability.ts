@@ -6,6 +6,10 @@ import type {
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
 import {
+  notifyAiCreditsAvailabilityInvalidation,
+  subscribeAiCreditsAvailabilityInvalidation,
+} from '@/lib/ai-credits-availability-events';
+import {
   aiCreditsScopeKey,
   readNavigationScopeKey,
   useStableAiCreditsScope,
@@ -89,14 +93,6 @@ function entryFor(key: string): ScopeEntry {
 }
 
 /**
- * Mounted hook consumers that want to re-read when the cache is invalidated.
- * Without this, invalidation would only take effect on the next mount, so a
- * continuously-mounted consumer (e.g. a persistent status indicator) would show
- * stale eligibility until the TTL lapses.
- */
-const subscribers = new Set<() => void>();
-
-/**
  * Time-to-live for the cached eligibility. Explicit invalidation
  * (`invalidateAiCreditsAvailabilityCache`) covers the known credit-changing
  * flows; this TTL is defense-in-depth so a stale value can never outlive the
@@ -167,7 +163,7 @@ export function invalidateAiCreditsAvailabilityCache(): void {
   // inherited backoff. Every scope is dropped because a top-up or an account
   // change can move any owner's answer.
   entries.clear();
-  subscribers.forEach((notify) => notify());
+  notifyAiCreditsAvailabilityInvalidation();
 }
 
 // Drop the cache whenever the cloud account connection changes (connect,
@@ -292,10 +288,7 @@ export function useAiCreditsAvailability(
 
   useEffect(() => {
     const notify = (): void => setRefreshSignal((n) => n + 1);
-    subscribers.add(notify);
-    return (): void => {
-      subscribers.delete(notify);
-    };
+    return subscribeAiCreditsAvailabilityInvalidation(notify);
   }, []);
 
   useEffect(() => {

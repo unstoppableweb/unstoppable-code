@@ -1,4 +1,4 @@
-import type { SharedImportPort } from './port';
+import { SHARED_PLUGIN_PIN_UNAVAILABLE, type SharedImportPort } from './port';
 import type {
   MarketplaceInfo,
   PluginsCache,
@@ -6,6 +6,10 @@ import type {
 import { isBuiltInPluginMarketplaceId } from '@canopy/execution-engine/types/plugins';
 import {
   normalizeGitHubRepoRef,
+  sharedPluginRow,
+  type ShareableDynamicPluginRef,
+  type ShareableGitHubSource,
+  type ShareablePluginRef,
   type ShareablePluginSource,
 } from '@canopy/execution-engine/plugin-refs';
 import { parseGitHubRepo } from '../github-repo';
@@ -71,12 +75,35 @@ function findPlugin(
   marketplace: MarketplaceInfo,
   pluginName: string,
 ): MarketplaceInfo['plugins'][number] | null {
-  const normalizedName = pluginName.trim().toLowerCase();
-  return (
-    marketplace.plugins.find(
-      (plugin) => plugin.name.trim().toLowerCase() === normalizedName,
-    ) ?? null
+  // As listed, or by its own name, as an older share named it (CAN-10001).
+  return sharedPluginRow(marketplace.plugins, pluginName) ?? null;
+}
+
+/**
+ * CAN-10027: a plugin a share names that its marketplace hosts downloads
+ * nothing, so main records it as shared here, through the one install a share
+ * starts. A later automatic install of it is then strict. Rejects with main's
+ * fixed words when it isn't recorded.
+ */
+export async function recordSharedHostedPlugin(
+  port: SharedImportPort,
+  ref: Extract<ShareablePluginRef, { type: 'plugin' | 'claude_plugin' }>,
+  marketplaceId: string,
+  plugin: Pick<MarketplaceInfo['plugins'][number], 'name' | 'externalSource'>,
+): Promise<void> {
+  if (ref.marketplace.type !== 'github' || plugin.externalSource !== undefined)
+    return;
+  const result = await port.plugins.installSharedPlugin(
+    ref,
+    marketplaceId,
+    plugin.name,
+    '',
   );
+  if (!result.success)
+    throw Object.assign(
+      new Error(result.error ?? "This plugin isn't installed."),
+      { appError: result.appError },
+    );
 }
 
 /**
@@ -91,16 +118,29 @@ export async function importSharedMarketplacePlugin(
   port: SharedImportPort,
   marketplace: ShareablePluginSource,
   pluginName: string,
-  options: { onProgress?: (label: string) => void } = {},
+  options: {
+    onProgress?: (label: string) => void;
+    /**
+     * The commit a share pins (CAN-10044): installed exactly or refused. A
+     * built-in marketplace's plugin can't carry one.
+     */
+    revision?: string;
+  } = {},
 ): Promise<ImportedSharedPluginRef> {
+  const { revision, ...rest } = options;
   if (marketplace.type === 'builtin') {
-    return importBuiltInMarketplacePlugin(port, pluginName, options);
+    if (revision !== undefined) throw new Error(SHARED_PLUGIN_PIN_UNAVAILABLE);
+    return importBuiltInMarketplacePlugin(port, pluginName, rest);
   }
   return importGitHubMarketplacePlugin(
     port,
-    marketplace.repo,
-    pluginName,
-    options,
+    {
+      type: 'plugin',
+      marketplace,
+      plugin_name: pluginName,
+      ...(revision === undefined ? {} : { revision }),
+    },
+    rest,
   );
 }
 
@@ -155,21 +195,28 @@ async function importBuiltInMarketplacePlugin(
 
 async function importGitHubMarketplacePlugin(
   port: SharedImportPort,
-  repo: string,
-  pluginName: string,
+  ref: ShareableDynamicPluginRef & {
+    marketplace: ShareableGitHubSource;
+    revision?: string;
+  },
   options: { onProgress?: (label: string) => void },
 ): Promise<ImportedSharedPluginRef> {
+  const repo = ref.marketplace.repo;
+  const pluginName = ref.plugin_name;
   const initial = await port.plugins.loadMarketplaces();
   if (!initial.success || !initial.data) {
     throw new Error(initial.error ?? 'Failed to load marketplaces.');
   }
 
   let marketplace = findMarketplaceByRepo(initial.data, repo);
+  // Adding it with the ref records the ref (CAN-9985).
+  const recordedByAdd = !marketplace;
   let cache = initial.data;
   let installed = false;
   if (!marketplace) {
     options.onProgress?.('Adding marketplace…');
-    const addResult = await port.plugins.addMarketplace(repo);
+    // Naming the ref records it first: fetched with Git LFS off (CAN-9985).
+    const addResult = await port.plugins.addMarketplace(repo, ref);
     // A plugin hosted in the marketplace itself is available once it is added.
     // Adding counts even if the plugin was installed under another marketplace.
     installed = addResult.success;
@@ -213,9 +260,16 @@ async function importGitHubMarketplacePlugin(
     throw new Error(`Plugin "${pluginName}" was not found in "${repo}".`);
   }
 
+  // A pinned ref always asks main, which refuses a plugin its marketplace
+  // hosts: that copy is at whatever commit the marketplace was added at
+  // (CAN-10044, CAN-9546 R5).
+  if (!recordedByAdd || ref.revision !== undefined)
+    await recordSharedHostedPlugin(port, ref, marketplace.id, plugin);
+
   if (plugin.externalSource?.url) {
     options.onProgress?.('Installing plugins…');
-    const installResult = await port.plugins.installPlugin(
+    const installResult = await port.plugins.installSharedPlugin(
+      ref,
       marketplace.id,
       plugin.name,
       plugin.externalSource.url,
@@ -229,6 +283,19 @@ async function importGitHubMarketplacePlugin(
       );
     }
     installed = true;
+    // A fresh install renames the listing row to the plugin's own name, and
+    // every Collection and selection reader names the installed row
+    // (CAN-10032).
+    const after = await port.plugins.loadMarketplacesCacheOnly();
+    const current =
+      after.success && after.data
+        ? findMarketplaceByRepo(after.data, repo)
+        : null;
+    const row = current ? findPlugin(current, pluginName) : null;
+    if (current && row) {
+      marketplace = current;
+      plugin = row;
+    }
   }
 
   return {

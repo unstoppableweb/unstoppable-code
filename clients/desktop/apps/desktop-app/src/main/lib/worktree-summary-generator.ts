@@ -1,4 +1,4 @@
-import { assertHelperWorkerContext } from '../helper-runs/helper-worker-context';
+import { assertHelperWorkerContext } from '@canopy/desktop-shared/node/lib/helper-worker-context';
 import { runHelperThroughWorker } from '../helper-runs/helper-runs';
 import { query as claudeQuery } from '@anthropic-ai/claude-agent-sdk';
 import {
@@ -38,7 +38,7 @@ import {
   getBundledRgBinaryPath,
   getEnhancedEnv,
 } from '../pipelines/config-paths';
-import type { HelperUsage } from '../agents/utils';
+import type { HelperUsage } from '@canopy/core-runtime/node/agent/session';
 import { spawnClaudeCodeProcessOffMain } from '../agents/claude-process-host-runner';
 import {
   mergeHelperUsage,
@@ -48,9 +48,9 @@ import { getExecutionObservabilityIngest } from '../observability/ingest';
 import { isRecord } from './type-guards';
 import { isWorktreeSummaryData } from './worktree-summary-persistence';
 import { resolveHelperInvocation } from '../ollama/helper-invocation';
-import { isHelperNoBillingSourceError } from '../agents/helper-no-billing-source';
+import { isHelperNoBillingSourceError } from '@canopy/desktop-shared/node/agent/helper-no-billing-source';
 import { resolveInvocationWorkOwner } from '../agents/work-owner';
-import { resolveClaudeModAdmissionLaunch } from '../agents/claude-mod-admission-launch';
+import { resolveClaudeModAdmissionLaunch } from '@canopy/desktop-shared/node/claude/claude-mod-admission-launch';
 import { mergeClaudeModAdmissionSettings } from '@canopy/execution-engine/node/plugins/claude-mod-admission';
 import { markObservedHelperTaskAiCreditsRouted } from './helper-observed-task';
 import {
@@ -542,7 +542,9 @@ async function runClaudeSummaryQuery(
     updateWorktreeSummaryRetryMetadata(options.observabilityTaskKey, {
       attempt: 1,
     });
-    return runWithTransientAgentRetry({
+    // Awaited so the finally below releases the invocation's broker route
+    // only after the query ends; returning the promise would release it first.
+    return await runWithTransientAgentRetry({
       waitForQuotaRecovery: invocation.waitForQuotaRecovery,
       provider: invocation.providerType,
       model: effectiveModel,

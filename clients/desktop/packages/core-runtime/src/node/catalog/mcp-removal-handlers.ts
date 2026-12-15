@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import {
+  CORE_CATALOG_MCP_REMOVAL_INSPECT_PIN_REVISION,
   MCP_REMOVAL_GRANT,
   type CORE_CATALOG_MCP_REMOVAL_QUERY_DEFINITIONS,
   type CORE_CATALOG_MCP_REMOVAL_INSTRUCTION_DEFINITIONS,
@@ -6,6 +8,7 @@ import {
 } from '@canopy/protocol/canopy-core';
 import type {
   McpRemovalCandidatesResult,
+  McpRemovalSourceIdentity,
   ForceMcpRemovalRequest,
   ForceMcpRemovalResult,
   InspectMcpRemovalRequest,
@@ -17,9 +20,41 @@ import type {
   CanopyDispatcherInstructionHandlerMap,
 } from '../../runtime/types';
 
+// The daemon commits to the source identity and both exact documents. The
+// nonce keeps the pin distinct across inspections. It is never a force input.
+export function mcpRemovalStatePin(
+  nonce: string,
+  serverId: string,
+  source: McpRemovalSourceIdentity | null,
+  serverText: string | null,
+  indexText: string | null,
+  index: InspectMcpRemovalResult['index'],
+): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        nonce,
+        serverId,
+        source && [
+          source.device,
+          source.inode,
+          source.birth,
+          source.modified,
+          source.size,
+        ],
+        serverText,
+        indexText,
+        index,
+      ]),
+    )
+    .digest('hex');
+}
+
 export interface CoreMcpRemovalHost {
   candidates(): Promise<McpRemovalCandidatesResult>;
-  inspect(request: InspectMcpRemovalRequest): Promise<InspectMcpRemovalResult>;
+  inspect(
+    request: InspectMcpRemovalRequest,
+  ): Promise<InspectMcpRemovalResult & { statePin?: string }>;
   force(
     request: ForceMcpRemovalRequest,
     caller: CanopyCallerDescriptor,
@@ -39,8 +74,9 @@ export function createCoreMcpRemovalHandlers(host: CoreMcpRemovalHost): {
     queries: {
       'core.catalog.mcpServer.removal.candidates': () => host.candidates(),
       'core.catalog.mcpServer.removal.inspect': async (request) => {
+        let answer: Awaited<ReturnType<CoreMcpRemovalHost['inspect']>>;
         try {
-          return await host.inspect({ serverId: request.serverId });
+          answer = await host.inspect({ serverId: request.serverId });
         } catch {
           throw new CanopyOperationError({
             kind: 'unavailable',
@@ -50,6 +86,14 @@ export function createCoreMcpRemovalHandlers(host: CoreMcpRemovalHost): {
             retry: { kind: 'same_request' },
           });
         }
+        // Protocol rule 5: only a revision-2 caller gets the pin. Any other
+        // caller gets the exact version-1 result.
+        const { statePin, ...result } = answer;
+        return request.revision ===
+          CORE_CATALOG_MCP_REMOVAL_INSPECT_PIN_REVISION &&
+          statePin !== undefined
+          ? { ...result, statePin }
+          : result;
       },
     },
     instructions: {

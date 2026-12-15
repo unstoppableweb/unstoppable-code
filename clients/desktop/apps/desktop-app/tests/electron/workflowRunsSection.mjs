@@ -1,24 +1,100 @@
-// Locators for the Activity panel's Workflow runs section, shared by the
-// Electron specs, the app driver and the performance scenarios. It imports
-// nothing: canopyApp.mjs imports it, and pipelineUi.mjs imports canopyApp.mjs.
+// Activity section tabs, and locators for the Workflow runs section tab,
+// shared by the Electron specs, the app driver and the performance scenarios.
+// It imports no harness module: canopyApp.mjs imports it, pipelineUi.mjs
+// imports canopyApp.mjs, and the frozen performance studies install this
+// file's current bytes in both stages (see REVIEWED_WORKFLOW_RUNS_HELPERS).
 //
 // The chat's Activity card pre-renders hidden and keeps the Workflow runs
 // body mounted (#11388), so the Dispatch button and every run card can appear
-// twice in the DOM, with the hidden copy first. Scope to the panel's section;
+// twice in the DOM, with the hidden copy first. Scope to the section tab;
 // `.first()` would land on the hidden copy.
 
-export const WORKFLOW_RUNS_SECTION_TEST_ID = 'activity-section-pipeline-runs';
+import { expect } from '@playwright/test';
+
+export const WORKFLOW_RUNS_SECTION_ID = 'pipeline-runs';
+export const WORKFLOW_RUNS_SECTION_TEST_ID = `activity-card-section-${WORKFLOW_RUNS_SECTION_ID}`;
 
 const ACTIVITY_CARD_PANEL_TEST_ID = 'activity-card-panel';
 const RUN_CARD_TEST_ID_PREFIX = 'pipeline-run-card-';
 
-/** The Activity panel's Workflow runs section. */
+/**
+ * Opens one Activity section as its own panel tab, the way a user adds it
+ * from a group's Add menu, and returns the tab's content. Activity is the
+ * card in the chat, and a worktree layout holds no stacked Activity panel,
+ * so a spec or scenario that drives a section opens it here. The tab goes
+ * into a new group split to the right of the chat's group, so the chat stays
+ * on screen. A section tab that is already open (restored after a relaunch,
+ * or behind another tab) is brought to the front instead of opened twice.
+ *
+ * Only the app's own controls are used, never the E2E panel test API, so
+ * release-like performance runs can call it too.
+ */
+export async function openActivitySectionTab(page, sectionId) {
+  const content = page.getByTestId(`activity-card-section-${sectionId}`);
+  const chatTab = page.locator('[role="tab"][data-panel-kind="chat"]').first();
+  await expect(chatTab).toBeVisible({ timeout: 30_000 });
+  if (await content.isVisible()) return content;
+  for (const tab of await page
+    .locator('[role="tab"][data-panel-kind="activity-card"]')
+    .all()) {
+    await tab.click();
+    if (await content.isVisible()) return content;
+  }
+
+  const chatGroupId = await chatTab.evaluate((node) =>
+    node
+      .closest('[data-testid^="panel-group-title-"]')
+      .getAttribute('data-testid')
+      .slice('panel-group-title-'.length),
+  );
+  const addTabIds = () =>
+    page
+      .locator('[data-testid^="panel-add-tab-"]')
+      .evaluateAll((nodes) =>
+        nodes.map((node) => node.getAttribute('data-testid')),
+      );
+  const existing = new Set(await addTabIds());
+  await page.getByTestId(`panel-group-menu-${chatGroupId}`).click();
+  await page.getByTestId(`panel-group-split-${chatGroupId}-right`).click();
+  let addTabId = null;
+  await expect
+    .poll(async () => {
+      addTabId = (await addTabIds()).find((id) => !existing.has(id)) ?? null;
+      return addTabId;
+    })
+    .not.toBeNull();
+  const addTab = page.getByTestId(addTabId);
+  const item = page.getByTestId(
+    `panel-add-menu-item-activity-card-${sectionId}`,
+  );
+  // While any plan is listed, Plans is a submenu led by its All plans row.
+  // The row turns into that submenu when the plans load, which can happen
+  // while the menu is open, so each attempt reads the menu afresh.
+  const plansSubmenu = page.getByTestId('panel-add-menu-plans-submenu');
+  await expect(async () => {
+    if (!(await item.isVisible()) && !(await plansSubmenu.isVisible())) {
+      await addTab.click({ timeout: 2_000 });
+    }
+    if (
+      sectionId === 'plans' &&
+      !(await item.isVisible()) &&
+      (await plansSubmenu.isVisible())
+    ) {
+      await plansSubmenu.click({ timeout: 2_000 });
+    }
+    await item.click({ timeout: 2_000 });
+  }).toPass({ timeout: 30_000 });
+  await expect(content).toBeVisible();
+  return content;
+}
+
+/** The Workflow runs section tab. */
 function workflowRunsSection(page) {
   return page.getByTestId(WORKFLOW_RUNS_SECTION_TEST_ID);
 }
 
 /**
- * The panel section when it is mounted now. Otherwise a scope that excludes
+ * The section tab when it is mounted now. Otherwise a scope that excludes
  * copies inside the Activity card, never `.first()`.
  */
 export async function pipelineRunsSection(page) {

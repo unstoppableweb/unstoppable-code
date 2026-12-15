@@ -10,6 +10,7 @@ import type {
   ChatTranscriptSearchResult,
   PersistedChatTab,
 } from '@canopy/desktop-shared/types';
+import { transcriptSearchContentKey } from '@canopy/agent-transcript/transcript-storage';
 import { createDomSearchExecutor } from '@/lib/dom-search-highlight';
 import { useChatStore, useChatTabRenderState } from '@/stores/chatStore';
 import { chatBackendFor } from '@/stores/chat/backend';
@@ -138,8 +139,8 @@ export function useTranscriptSearch(
   const worktreeId = target?.worktreeId;
   const chatId = target?.chatId;
   // Streaming deltas advance `transcriptRevision` every debounce window; only
-  // committed rows change what a canonical scan can find. Fall back to the
-  // revision when the tab exposes no descriptor.
+  // committed rows change what a canonical scan can find. Use the revision
+  // when the tab has no descriptor or only portable row counts.
   const committedKey = useChatTabRenderState(
     projectId && worktreeId && chatId
       ? { projectId, worktreeId, chatId }
@@ -147,9 +148,7 @@ export function useTranscriptSearch(
     ({ tab }) => {
       if (!projectId || !worktreeId || !chatId) return undefined;
       const descriptor = tab?.transcript;
-      return descriptor
-        ? `committed:${descriptor.committedMessageCount}:${descriptor.committedByteLength}:${descriptor.committedDigest ?? ''}`
-        : undefined;
+      return descriptor ? transcriptSearchContentKey(descriptor) : undefined;
     },
   );
   const contentKey =

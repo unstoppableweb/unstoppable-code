@@ -1,16 +1,17 @@
 import {
-  LABS_EXPERIMENTS_VERSION_HEADER,
   STEER_BY_DEFAULT_EXPERIMENT,
+  type LabsExperimentChoiceRequest,
 } from '@canopy/protocol/experiments';
-import type { LabsAvailabilityState } from '../feature-flags/labs-availability';
-import { isGuestAccount } from '@canopy/desktop-shared/lib/guest-account';
 import {
-  CanopyCloudClientError,
-  isTransientCanopyCloudFailure,
-  requestCanopyCloudJson,
-  type CanopyCloudCredentialContext,
-} from '../canopy-cloud/client';
+  LABS_EXPERIMENTS,
+  labsExperimentsSnapshotSchema,
+  type LabsExperimentsSnapshot,
+} from '@canopy/desktop-shared/lib/labs-experiments';
+import { trackDesktopLocalSandboxAvailabilityWrite } from '@canopy/core-platform/local-sandbox/labs-choice';
+import { CanopyOperationError } from '@canopy/core-runtime';
+import { isGuestAccount } from '@canopy/desktop-shared/lib/guest-account';
 import { getCanopyCloudBaseUrl } from '../canopy-cloud/config';
+import { createDaemonFeatureFlagTransport } from '../canopy-runtime/daemon-feature-flags-route';
 import { getFeatureFlagService } from '../feature-flags/service';
 import {
   peekCanopyCloudAccount,
@@ -18,40 +19,176 @@ import {
   subscribeCanopyCloudAccountConfirmations,
   type CanopyCloudAccountEntry,
 } from '../lib/canopy-cloud-account-store';
+import { setExperimentalFeaturesEnabled } from '../lib/experimental-features';
 import { logMainProcessWarn } from '../lib/main-process-logging';
-import {
-  LabsExperimentsService,
-  labsExperimentRegistry,
-  labsExperimentStorageDependencies,
-  type LabsAccountSession,
-} from './labs-experiments-service';
+import { getDataDir } from '../lib/paths';
 
-interface CloudLabsSession extends LabsAccountSession {
-  credentialContext?: CanopyCloudCredentialContext;
+type Refusal = 'invalid_payload' | 'missing_capability' | 'surface_unavailable';
+export class LabsExperimentError extends Error {
+  constructor(
+    readonly code: Refusal,
+    message: string,
+  ) {
+    super(message);
+  }
 }
-function accountSession(
-  account: CanopyCloudAccountEntry | null,
-): CloudLabsSession {
-  if (!account || isGuestAccount(account))
-    return { scope: 'local', signedIn: false, ready: true };
-  const baseUrl = getCanopyCloudBaseUrl();
+
+/** Until core-daemon answers (or while it is unreachable): nothing is on. */
+function closedSnapshot(): LabsExperimentsSnapshot {
   return {
-    scope: JSON.stringify([baseUrl, account.account?.id ?? 'unresolved']),
-    signedIn: true,
-    ready: !!account.account?.id,
-    credentialContext: {
-      baseUrl,
-      apiKey: account.apiKey,
-      account: account.account,
-    },
+    generation: 0,
+    revision: 0,
+    scope: 'local',
+    ready: false,
+    choicesReady: false,
+    earlyAccessEnabled: false,
+    updatedAt: new Date().toISOString(),
+    experiments: LABS_EXPERIMENTS.map((entry) => ({
+      ...entry,
+      pages: [...entry.pages],
+      sidebarKeys: [...entry.sidebarKeys],
+      availability: 'hidden' as const,
+      choice: null,
+      listed: false,
+      enabled: false,
+      ...(entry.requiresExperiment !== undefined && {
+        blockedBy: entry.requiresExperiment,
+      }),
+    })),
   };
 }
-function accountFlagIdentity(
-  account: CanopyCloudAccountEntry | null,
-  session: CloudLabsSession,
-): string {
+
+/** Main's read-only mirror of core-daemon's Labs (CAN-9905): no store or Cloud call. */
+type Order = Pick<LabsExperimentsSnapshot, 'generation' | 'revision'>;
+const newer = (next: Order, last: Order): boolean =>
+  next.generation > last.generation ||
+  (next.generation === last.generation && next.revision > last.revision);
+export class LabsExperimentsMirror {
+  private snapshot = closedSnapshot();
+  /** The daemon order applied last; null while the closed snapshot is served. */
+  private applied: Order | null = null;
+  private listeners = new Set<(snapshot: LabsExperimentsSnapshot) => void>();
+  private stopStream: (() => void) | null = null;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private disposed = false;
+  /** Bumped on each lost stream: an older save reply is not applied. */
+  private lifetime = 0;
+  /** Ends main's sandbox gate hold over core-daemon's write in flight. */
+  private releaseGate: ((settled: Error) => void) | null = null;
+  private readonly transport = createDaemonFeatureFlagTransport(
+    undefined,
+    (raw) => {
+      const parsed = labsExperimentsSnapshotSchema.safeParse(raw);
+      if (parsed.success) this.apply(parsed.data, true);
+      else logMainProcessWarn('[labs-experiments] Invalid snapshot.');
+    },
+  );
+  getSnapshot(): LabsExperimentsSnapshot {
+    return structuredClone(this.snapshot);
+  }
+  isExperimentEnabled(id: string): boolean {
+    const { ready, experiments } = this.snapshot;
+    return ready && experiments.some((e) => e.id === id && e.enabled);
+  }
+  onSnapshotChanged(
+    listener: (snapshot: LabsExperimentsSnapshot) => void,
+  ): () => void {
+    this.listeners.add(listener);
+    return (): void => void this.listeners.delete(listener);
+  }
+  async setChoice(
+    request: LabsExperimentChoiceRequest,
+  ): Promise<LabsExperimentsSnapshot> {
+    const lifetime = this.lifetime;
+    const snapshot = labsExperimentsSnapshotSchema.parse(
+      await this.transport.setChoice(request).catch((error: unknown) => {
+        const reason: unknown =
+          error instanceof CanopyOperationError &&
+          Reflect.get(Object(error.payload.details), 'reason');
+        throw new LabsExperimentError(
+          reason === 'invalid_payload' || reason === 'missing_capability'
+            ? reason
+            : 'surface_unavailable',
+          error instanceof Error ? error.message : 'Labs are unavailable.',
+        );
+      }),
+    );
+    if (lifetime === this.lifetime && this.applied) this.apply(snapshot, true);
+    return this.getSnapshot();
+  }
+  /** Follows the daemon's snapshots; reopens after a lost stream. */
+  start(): void {
+    if (this.disposed || this.stopStream || this.timer) return;
+    const retry = (): void => {
+      this.stopStream = null;
+      this.lifetime++;
+      if (this.applied) this.apply(closedSnapshot(), false);
+      if (this.disposed) return;
+      this.timer = setTimeout(() => {
+        this.timer = null;
+        this.start();
+      }, 5_000);
+      this.timer.unref?.();
+    };
+    this.stopStream = (): void => undefined;
+    this.transport
+      .subscribe(() => undefined, retry)
+      .then(
+        (stop) => {
+          if (this.disposed) stop();
+          else if (this.stopStream) this.stopStream = stop;
+        },
+        (error: unknown) => {
+          logMainProcessWarn('[labs-experiments] Daemon unavailable.', error);
+          retry();
+        },
+      );
+  }
+  dispose(): void {
+    this.disposed = true;
+    this.holdGate(false);
+    if (this.timer) clearTimeout(this.timer);
+    this.stopStream?.();
+  }
+  /** Windows get main's own order, monotonic across outages and restarts. */
+  private apply(snapshot: LabsExperimentsSnapshot, live: boolean): void {
+    const last = this.applied;
+    // Disposed: a late stream frame or save reply could take a gate hold.
+    if (this.disposed || (live && last && !newer(snapshot, last))) return;
+    this.applied = live ? snapshot : null;
+    this.snapshot = {
+      ...snapshot,
+      generation:
+        this.snapshot.generation +
+        (live && last?.generation === snapshot.generation ? 0 : 1),
+      revision: this.snapshot.revision + 1,
+    };
+    // Core-daemon writes choices.json: main's sandbox gate, which reads it
+    // from disk, also waits out a write in flight.
+    this.holdGate(live && snapshot.sandboxWritePending === true);
+    setExperimentalFeaturesEnabled(snapshot.earlyAccessEnabled);
+    for (const listener of Array.from(this.listeners)) {
+      try {
+        listener(this.getSnapshot());
+      } catch (error) {
+        logMainProcessWarn('[labs-experiments] Listener failed.', error);
+      }
+    }
+  }
+  private holdGate(hold: boolean): void {
+    if (hold && !this.releaseGate)
+      trackDesktopLocalSandboxAvailabilityWrite(
+        getDataDir(),
+        new Promise<void>((_, settled) => (this.releaseGate = settled)),
+      );
+    if (!hold) this.releaseGate?.(new Error('Core-daemon settled the write.'));
+    if (!hold) this.releaseGate = null;
+  }
+}
+
+function accountFlagIdentity(account: CanopyCloudAccountEntry | null): string {
   return JSON.stringify([
-    session.scope,
+    !!account && !isGuestAccount(account) && getCanopyCloudBaseUrl(),
     account?.apiKey,
     account?.account?.id,
     account?.account?.email,
@@ -59,95 +196,32 @@ function accountFlagIdentity(
     (account?.teams ?? []).map(({ id }) => id).sort(),
   ]);
 }
-function credential(session: LabsAccountSession): CanopyCloudCredentialContext {
-  if (
-    'credentialContext' in session &&
-    session.credentialContext &&
-    typeof session.credentialContext === 'object' &&
-    'baseUrl' in session.credentialContext &&
-    typeof session.credentialContext.baseUrl === 'string' &&
-    'apiKey' in session.credentialContext &&
-    typeof session.credentialContext.apiKey === 'string'
-  )
-    return {
-      baseUrl: session.credentialContext.baseUrl,
-      apiKey: session.credentialContext.apiKey,
-    };
-  throw new Error('Missing experiment account credentials.');
-}
-let service: LabsExperimentsService | null = null;
+let service: LabsExperimentsMirror | null = null;
 let disposers: (() => void)[] = [];
-export function getLabsExperimentsService(): LabsExperimentsService {
+export function getLabsExperimentsService(): LabsExperimentsMirror {
   if (service) return service;
   const flags = getFeatureFlagService();
   const account = peekCanopyCloudAccount();
-  let session = accountSession(account);
-  let flagIdentity = accountFlagIdentity(account, session);
-  const instance = new LabsExperimentsService(
-    {
-      ...labsExperimentStorageDependencies(),
-      availability: (): LabsAvailabilityState =>
-        flags.getLabsAvailabilityState(),
-      fetchChoices: (session): Promise<unknown> =>
-        requestCanopyCloudJson('/api/v1/experiments/choices', {
-          headers: { [LABS_EXPERIMENTS_VERSION_HEADER]: '2' },
-          credentialContext: credential(session),
-        }),
-      putChoice: (session, request): Promise<unknown> =>
-        requestCanopyCloudJson(
-          `/api/v1/experiments/choices/${encodeURIComponent(request.experimentId)}`,
-          {
-            method: 'PUT',
-            headers: { [LABS_EXPERIMENTS_VERSION_HEADER]: '2' },
-            body: JSON.stringify({ enabled: request.enabled }),
-            credentialContext: credential(session),
-          },
-        ),
-      // Validated refusals of the request itself; auth failures stay pending.
-      isPermanentRejection: (error): boolean =>
-        error instanceof CanopyCloudClientError &&
-        !isTransientCanopyCloudFailure(error) &&
-        (error.status === 400 || error.status === 409 || error.status === 413),
-      diagnostic: (error): void =>
-        logMainProcessWarn(
-          '[labs-experiments] Experiment cache or synchronization failed.',
-          error,
-        ),
-    },
-    session,
-    labsExperimentRegistry(),
-  );
+  let flagIdentity = accountFlagIdentity(account);
+  const instance = new LabsExperimentsMirror();
   service = instance;
   disposers = [
-    flags.onSnapshotChanged(() => instance.availabilityChanged()),
     subscribeCanopyCloudAccountChanges((account) => {
-      const next = accountSession(account);
-      const nextFlagIdentity = accountFlagIdentity(account, next);
+      const nextFlagIdentity = accountFlagIdentity(account);
       if (nextFlagIdentity !== flagIdentity) {
         // Clear old targeting before publishing another account's cached choices.
         flags.invalidateContext();
         flagIdentity = nextFlagIdentity;
       }
-      if (
-        next.scope !== session.scope ||
-        next.signedIn !== session.signedIn ||
-        next.ready !== session.ready ||
-        next.credentialContext?.apiKey !== session.credentialContext?.apiKey
-      ) {
-        session = next;
-        void instance.activate(next);
-      }
       void flags.refreshContext();
     }),
     // GitHub, Claude, and Codex targeting is probed live; a confirmed but
     // unchanged account is its periodic refresh. A confirmation also means
-    // the server answered, so push any Labs choices saved while offline.
+    // the server answered (core-daemon syncs Labs choices on its own).
     subscribeCanopyCloudAccountConfirmations(() => {
       void flags.refreshContext();
-      void instance.retryPendingSync();
     }),
   ];
-  instance.availabilityChanged();
   return instance;
 }
 export function readSteerByDefaultEnabledInMain(): boolean | 'unavailable' {
@@ -161,14 +235,14 @@ export function readSteerByDefaultEnabledInMain(): boolean | 'unavailable' {
   }
 }
 
-export async function initializeLabsExperimentsService(): Promise<void> {
-  await getLabsExperimentsService().refreshChoices();
+export function initializeLabsExperimentsService(): Promise<void> {
+  getLabsExperimentsService().start();
+  return Promise.resolve();
 }
-export async function disposeLabsExperimentsService(): Promise<void> {
+export function disposeLabsExperimentsService(): Promise<void> {
   for (const dispose of disposers) dispose();
   disposers = [];
-  // A background sync pass may still settle after this; its writes are atomic
-  // and at worst leave a spare pending id, which re-sends the same value.
-  await service?.flush();
+  service?.dispose();
   service = null;
+  return Promise.resolve();
 }

@@ -30,7 +30,15 @@ import {
 import { AuthRecoveryCard } from './AuthRecoveryCard';
 import { readToolAuthRecoveryFailures } from './tool-auth-recovery';
 import { BotProposalToolCard } from './BotProposalToolCard';
-import { readBotProposalToolCall } from '@canopy/ui-shared/components/bots';
+import { BotDecisionToolLine } from './BotDecisionToolLine';
+import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
+import { readBotDecisionToolCall } from '@canopy/desktop-shared/lib/bot-decisions';
+import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import { RoutineChangeToolLine } from './RoutineChangeToolLine';
+import {
+  readBotProposalToolCall,
+  readRoutineChangeToolCall,
+} from '@canopy/ui-shared/components/bots';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { WorkStartToolCard } from './WorkStartToolCard';
@@ -86,6 +94,17 @@ export const ToolCallBlock = memo(function ToolCallBlock({
   const forceExpanded = useContext(TranscriptSearchRevealContext);
   const fullOutputRef = useServedFullOutputRef(result?.fullOutputRef);
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
+  const botModesEnabled = useFeatureFlagsStore((flags) =>
+    flags.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopBotModes.key),
+  );
+  // A Bot's recorded decision (CAN-10156) shows as a Decided row; a failed
+  // or garbled call stays an ordinary tool row. `useBotDecisionRows` keeps
+  // the same calls on their own row when the turn folds.
+  const decision = useMemo(
+    () =>
+      botModesEnabled ? readBotDecisionToolCall(toolName, input, result) : null,
+    [botModesEnabled, input, result, toolName],
+  );
   // Work a Bot started (a Task, chat, worktree or workflow run) shows as an
   // inline work card in place of the tool row.
   const workStart = useMemo(
@@ -167,14 +186,31 @@ export const ToolCallBlock = memo(function ToolCallBlock({
     result,
     brand.tools.namespace,
   );
+  const routineChange = readRoutineChangeToolCall(
+    toolName,
+    input,
+    result,
+    brand.tools.namespace,
+  );
   const botProposalCard = botProposalId ? (
     <BotProposalToolCard proposalId={botProposalId} chatId={originChatTabId} />
+  ) : routineChange ? (
+    <RoutineChangeToolLine call={routineChange} chatId={originChatTabId} />
   ) : null;
 
   const displayInput = getToolRowInput(toolName, input);
 
   if (workStart !== null) {
     return <WorkStartToolCard work={workStart} toolUseId={toolUseId} />;
+  }
+  if (decision !== null && toolUseId !== undefined) {
+    return (
+      <BotDecisionToolLine
+        decision={decision}
+        toolUseId={toolUseId}
+        chatId={originChatTabId}
+      />
+    );
   }
 
   const outputIdentity: ToolOutputIdentity | undefined =

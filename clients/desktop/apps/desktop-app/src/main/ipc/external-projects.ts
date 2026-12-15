@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { importExternalProjects } from '../external-projects/import';
 import {
   EXTERNAL_PROJECT_MAX_CUSTOM_ROOTS,
   EXTERNAL_PROJECT_PROVIDERS,
@@ -12,7 +13,6 @@ import {
   type ExternalProjectProviderPresence,
 } from '@canopy/desktop-shared/types';
 import { discoverExternalProjects } from '../external-projects/discovery';
-import { importExternalProjects } from '../external-projects/import';
 import {
   readExternalProjectImportInvite,
   readProviderPresenceByProvider,

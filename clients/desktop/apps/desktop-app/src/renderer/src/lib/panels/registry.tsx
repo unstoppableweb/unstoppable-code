@@ -31,6 +31,7 @@ import { EmbeddedDiffFileTree } from '@/components/activity/EmbeddedDiffFileTree
  */
 /* eslint-disable react-refresh/only-export-components */
 import { RenderFaultProbe } from '@/lib/e2e-render-fault';
+import { earlyAccessTitle } from '@/lib/earlyAccessTitles';
 import {
   memo,
   useCallback,
@@ -146,8 +147,6 @@ import {
   useDocumentVisible,
   usePanelOwnerDocument,
 } from './panel-owner-document';
-import { useWorkspaceAccess } from '@/lib/workspace-access';
-import { isActivitySectionAllowedForAccess } from '@/lib/shared-containers/panel-allowlist';
 import {
   isUsagePanelVariant,
   USAGE_PANEL_VARIANTS,
@@ -1290,18 +1289,14 @@ const PanelActivityCardContent = memo(function PanelActivityCardContent(
   props: PanelContentProps,
 ): JSX.Element {
   const selectedWorktree = useSelectedWorktree();
-  const access = useWorkspaceAccess();
   const sectionId = props.instance?.sectionId;
   const scopeCapabilities = useScopeCapabilities({
     projectId: selectedWorktree?.projectId ?? '',
   });
-  // A read-only scope refuses sections outside its access filter, so a
-  // published layout cannot mount a write-only card (fails closed); a scope
-  // refuses sections it doesn't serve, so a restored or default layout
-  // cannot mount one with a cloud task's ids (CAN-6431).
+  // A scope refuses sections it doesn't serve, so a restored or default
+  // layout cannot mount one with a cloud task's ids (CAN-6431).
   const section =
     sectionId !== undefined &&
-    isActivitySectionAllowedForAccess(sectionId, access) &&
     scopeServesActivitySection(scopeCapabilities, sectionId) &&
     projectServesActivitySection(selectedWorktree?.projectId ?? '', sectionId)
       ? getActivitySectionDefinition(sectionId)
@@ -1987,7 +1982,7 @@ export function listAddablePanels(
       }
       entries.push({
         kind,
-        label: definition.title,
+        label: earlyAccessTitle(definition.title),
         icon: definition.icon,
       });
       continue;
@@ -1995,7 +1990,7 @@ export function listAddablePanels(
     if (kind === 'subagents') {
       entries.push({
         kind,
-        label: definition.title,
+        label: earlyAccessTitle(definition.title),
         icon: definition.icon,
       });
       continue;
@@ -2007,7 +2002,7 @@ export function listAddablePanels(
     if (findPanelByInstanceKey(worktreeKey, instanceKey) === null) {
       entries.push({
         kind,
-        label: definition.title,
+        label: earlyAccessTitle(definition.title),
         icon: definition.icon,
       });
     }

@@ -2,6 +2,7 @@ import type { SharedImportPort } from './port';
 import type {
   CollectionPluginRef,
   CollectionSkillRef,
+  InstallCollectionCapabilityPackageResult,
   SharedCollectionDocument,
 } from '../../types/collections';
 import {
@@ -44,10 +45,7 @@ export async function resolveSharedCollectionImport(
   const failures: SharedCollectionMemberFailure[] = [];
 
   for (const item of detail.collection.items) {
-    const label =
-      item.type === 'claude_plugin' || item.type === 'codex_plugin'
-        ? item.plugin_name
-        : item.skill_name;
+    const label = memberLabel(item);
     try {
       if (item.type === 'skill') {
         if (item.source.type === 'builtin') {
@@ -81,7 +79,13 @@ export async function resolveSharedCollectionImport(
             port,
             item.marketplace,
             item.plugin_name,
-            { onProgress },
+            // CAN-10044 rule C7: a pinned member installs its commit or fails.
+            {
+              onProgress,
+              ...(item.revision === undefined
+                ? {}
+                : { revision: item.revision }),
+            },
           ),
         );
       } else if (item.type === 'codex_plugin') {
@@ -130,4 +134,82 @@ export async function resolveSharedCollectionImport(
   }
 
   return { skills, plugins, failures };
+}
+
+/** A Collection member, or an environment requirement, that didn't land. */
+export interface SharedCollectionUnavailableItem {
+  name: string;
+  reason: string;
+}
+
+export interface SharedCollectionInstallSummary {
+  status: string;
+  unavailable: SharedCollectionUnavailableItem[];
+}
+
+const MEMBER_INCOMPLETE =
+  "Couldn't confirm this installed. Uninstall the Collection, then install it again.";
+const REQUIREMENT_UNMET =
+  "This isn't set up on this computer yet. Set it up in Customize.";
+
+/**
+ * Main words every shared-plugin failure without the plugin's address
+ * (`installSharedPluginForCaller`, CAN-9986), so only that copy is shown.
+ * Other messages can name a repository and get the fixed reason instead.
+ */
+function memberReason(message: string): string {
+  return message.startsWith("This plugin isn't installed") ||
+    message === "This plugin's marketplace changed. Refresh it, then try again."
+    ? message
+    : MEMBER_INCOMPLETE;
+}
+
+function memberLabel(item: SharedCollectionDocument['items'][number]): string {
+  return item.type === 'claude_plugin' || item.type === 'codex_plugin'
+    ? item.plugin_name
+    : item.skill_name;
+}
+
+/**
+ * CAN-10026: what a shared Collection install reports. One entry per member
+ * that wasn't installed and per unmet requirement (by id); the count is the
+ * list's length. Package resource labels are parts of plugin members, which
+ * install from their marketplace, so they are never counted. Without
+ * failures (the members couldn't be linked) every member is listed.
+ */
+export function summarizeSharedCollectionInstall(input: {
+  items: SharedCollectionDocument['items'];
+  failures?: readonly SharedCollectionMemberFailure[];
+  packageInstall?: Pick<
+    InstallCollectionCapabilityPackageResult,
+    'unmetRequirements'
+  >;
+}): SharedCollectionInstallSummary {
+  const unavailable: SharedCollectionUnavailableItem[] =
+    input.failures === undefined
+      ? input.items.map((item) => ({
+          name: memberLabel(item),
+          reason: MEMBER_INCOMPLETE,
+        }))
+      : input.failures.map((failure) => ({
+          name: failure.label,
+          reason: memberReason(failure.message),
+        }));
+  const requirements = new Set<string>();
+  for (const requirement of input.packageInstall?.unmetRequirements ?? []) {
+    if (requirements.has(requirement.id)) continue;
+    requirements.add(requirement.id);
+    unavailable.push({
+      name: requirement.displayName,
+      reason: REQUIREMENT_UNMET,
+    });
+  }
+  const count = unavailable.length;
+  return {
+    status:
+      count === 0
+        ? 'Collection installed.'
+        : `Collection installed with ${count} item${count === 1 ? '' : 's'} unavailable.`,
+    unavailable,
+  };
 }

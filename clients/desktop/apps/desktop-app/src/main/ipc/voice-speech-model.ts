@@ -1,5 +1,5 @@
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   DICTATION_GRANTS,
   type CanopyCallerDescriptor,

@@ -1,6 +1,10 @@
 import type * as AgentWorkerContextModule from '../../agent-runs/agent-worker-context';
 import type * as StagedAgentRunModule from '../../agent-runs/staged-agent-run';
 import type * as TurnRunsModule from '../../agent-runs/turn-runs';
+import {
+  agentSessionRuntime,
+  buildSessionKey,
+} from '@canopy/core-runtime/node/agent/session';
 import type {
   BeginChatTurnRunRequest,
   ChatTurnRunHandle,
@@ -84,6 +88,19 @@ export function inlineTurnRunsModule(): {
           if (run.settledWith !== null) throw new AgentRunClosedError();
           run.executed += 1;
           return context.runInAgentWorkerSync(worker, fn);
+        },
+        // The staged run's own question, asked of the test's session runtime.
+        awaitsNewSession: () =>
+          agentSessionRuntime().chatSessionAwaitsNewRoute(
+            buildSessionKey(
+              request.scope.workspaceId,
+              request.scope.worktreeId,
+              request.scope.chatId,
+            ),
+          ),
+        prepareAgain: (prepare) => {
+          observed = false;
+          return prepare();
         },
         observe: (handler) => {
           if (observed)

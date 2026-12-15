@@ -5,6 +5,8 @@ import { createWorktreeAvoidingCheckedOutBranch, pruneWorktrees } from './git';
 import { getWorkspaceWorktreeRepoDir } from './paths';
 import { pathExists } from './fs-utils';
 import { resolveWorkspaceWorktreeBranchName } from './workspace-worktree-runtime';
+import { safeRemoveWorktree } from './safe-remove-worktree';
+import { recordCheckoutRepository } from './worktree-repair';
 
 export async function addRepoCheckoutToWorktree(
   workspaceId: string,
@@ -46,4 +48,20 @@ export async function addRepoCheckoutToWorktree(
     repoWorktreePath,
     branchName,
   );
+  try {
+    await recordCheckoutRepository({
+      workspaceId,
+      worktreeId,
+      checkoutPath: repoWorktreePath,
+      repositoryPath: repo.repoPath,
+    });
+  } catch (error) {
+    // The checkout above is this call's own: the folder was absent or empty.
+    await safeRemoveWorktree(
+      repo.repoPath,
+      repoWorktreePath,
+      'add-repository record refused',
+    );
+    throw error;
+  }
 }

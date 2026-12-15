@@ -1,0 +1,2136 @@
+/**
+ * Desktop deletion of a worktree's data holds that data on the daemon first:
+ * the dataCleanup hold is confirmed before any plan, review or detected-plan
+ * file is removed, and released only once they are gone. A daemon session
+ * that exists is asked whatever the read routes' latch says. A failed
+ * publish does not block the deletion; the worktree is queued, and the next
+ * owner session holds, removes and releases it again.
+ */
+// Loaded first: it mocks node:worker_threads for the W5 authority's worker.
+import { installRoutedW5GoldenStore } from './fixtures/w5-routed-golden-store';
+import { execFileSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import {
+  loadFolderEntryCommit,
+  type FolderEntryCommit,
+} from '@canopy/core-platform';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import type * as BackgroundServiceStatusModule from '@canopy/desktop-shared/lib/background-service-status';
+import type { ElectronDaemonHealth } from '../../canopy-runtime/electron-daemon-health';
+
+jest.mock('../worktree-live-cleanup', () => ({
+  cleanupLiveWorktreeState: (): Promise<void> => Promise.resolve(),
+  purgeLiveWorktreeObservabilityData: (): Promise<void> => Promise.resolve(),
+}));
+jest.mock('../../chat-search/service', () => ({
+  getChatSearchService: (): object => ({
+    deleteWorktreeDocs: (): Promise<void> => Promise.resolve(),
+    worktreeContainerPurged: (): Promise<void> => Promise.resolve(),
+  }),
+}));
+jest.mock('../../plugins/plugin-cleanup', () => ({
+  cleanupWorktreeChatPluginDirs: (): void => undefined,
+}));
+let mockCancelFails = false;
+jest.mock('../../app-advisor/watchers', () => ({
+  getAppAdvisorWatcherService: (): object => ({
+    cancelLocalScope: (): Promise<void> =>
+      mockCancelFails
+        ? Promise.reject(new Error('Watcher cancellation failed.'))
+        : Promise.resolve(),
+    commitLocalScopeCancellation: (): Promise<void> => Promise.resolve(),
+    releaseLocalScopeFence: (): Promise<void> => Promise.resolve(),
+    handleChatTerminalEvent: (): Promise<void> => Promise.resolve(),
+  }),
+}));
+jest.mock('../../browser/browser-profile-lifecycle', () => ({
+  retireRemovedBrowserTask: (): Promise<void> => Promise.resolve(),
+  prepareTaskBrowserRetirement: (): Promise<string> => Promise.resolve('op-1'),
+  abortTaskBrowserRetirement: (): Promise<void> => Promise.resolve(),
+  commitTaskBrowserRetirement: (): Promise<void> => Promise.resolve(),
+}));
+jest.mock('../../code-graph/daemon-code-graph-route', () => ({
+  drainDaemonCodeGraphWorktree: jest.fn(() => Promise.resolve()),
+  cancelUnavailableDaemonCodeGraphBuilds: jest.fn(() => Promise.resolve()),
+}));
+let mockLatched = false;
+// Every member, so a background caller (a failed daemon host setup observes
+// `host_unavailable`; a held preferences save notes it) never throws into a
+// later test. Typed, so a new member fails to compile here, not at random.
+jest.mock('../../canopy-runtime/electron-daemon-health', () => {
+  const { INITIAL_BACKGROUND_SERVICE_STATUS } = jest.requireActual<
+    typeof BackgroundServiceStatusModule
+  >('@canopy/desktop-shared/lib/background-service-status');
+  const health: ElectronDaemonHealth = {
+    getStatus: () => INITIAL_BACKGROUND_SERVICE_STATUS,
+    getRecoverySequence: () => 0,
+    onStatusChanged: () => () => undefined,
+    observe: () => undefined,
+    setConsumerEnabled: () => undefined,
+    isConsumerEnabled: () => false,
+    retry: () => Promise.resolve(INITIAL_BACKGROUND_SERVICE_STATUS),
+    noteFallback: () => undefined,
+    isLatched: () => mockLatched,
+    requireRestart: () => undefined,
+    noteBackupWarning: () => undefined,
+    noteSettingsHeld: () => undefined,
+    noteOperationTrackingLost: () => undefined,
+    beginRecovery: () => undefined,
+    recovery: new AbortController().signal,
+    getHold: () => 'none',
+    getRetrySequence: () => 0,
+    setAutomaticRetry: () => () => undefined,
+    endAutomaticRetry: () => undefined,
+    stop: () => undefined,
+  };
+  return { getElectronDaemonHealth: (): ElectronDaemonHealth => health };
+});
+
+jest.mock('../../canopy-runtime/electron-daemon-owner', () => ({
+  daemonOwnerLifetime: (): AbortSignal => new AbortController().signal,
+  getDaemonOwnerSession: (): unknown => undefined,
+  isDaemonOwnerUnavailable: (): boolean => false,
+  isDaemonPipelineOwnerPossible: (): boolean => true,
+  onDaemonOwnerQuit: (): void => undefined,
+}));
+
+import type {
+  CoreMutationFencePublishParams,
+  CoreMutationFencePublishResult,
+} from '@canopy/protocol/canopy-core';
+import { runWithCapturedWorktreeKeys } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import { runAsLocalFenceHolder } from '../../app-advisor/local-fence-holder';
+import {
+  connectSplitLockFences,
+  createSplitLockFencePublisher,
+  ownerFenceSession,
+  type FenceActivityFrame,
+  type FenceOwnerClient,
+  type FenceOwnerSession,
+} from '../../canopy-runtime/daemon-split-lock-fences';
+import {
+  getWorkspaceConfigPath,
+  getWorkspaceIndexFilePath,
+  getWorkspaceWorkEntriesFilePath,
+} from '../paths';
+import {
+  resolveDetectedPlansFilePath,
+  resolveTrackedPlansFilePath,
+} from '../resolve-worktree';
+import { restoreWorkspaceWorktrees } from '../workspace-persistence';
+import { registerWorkspaceTypes } from '../workspace-registry';
+import {
+  resetWorkspaceTargetExclusionsForTests,
+  setWorkspaceTargetHoldConfirmer,
+  type WorkspaceTargetHold,
+} from '../workspace-target-exclusion';
+import {
+  cleanupPersistedWorktreeData,
+  rollbackWorkEntryWithCleanupHolds,
+} from '../worktree-data-cleanup';
+import {
+  holdWorktreeDataForCleanup,
+  pendingWorktreeDataPurges,
+  queueWorktreeDataPurge,
+  listWorktreePageThroughCore,
+  setPanelLayoutModeFolderCommitForTests,
+  sweepPendingWorktreeDataPurges,
+  type ListWorktreePage,
+} from '../worktree-data-purge-queue';
+
+const PROJECT = 'fence-project';
+const WORKTREE = 'fence-worktree';
+
+let root: string;
+let priorRoot: string | undefined;
+let undoConfirmer: () => void = () => undefined;
+/** The worktrees core lists, complete in one page; none listed fails. */
+let listed: readonly string[] | undefined;
+const listedPage: ListWorktreePage = () =>
+  listed === undefined
+    ? Promise.reject(new Error('No worktree listing.'))
+    : Promise.resolve({
+        worktreeIds: listed,
+        nextCursor: null,
+        collectionRevision: 1,
+      });
+
+const plansFile = (key = WORKTREE): string =>
+  join(root, 'workspaces', PROJECT, 'plans', `${key}.json`);
+const detectedFile = (key = WORKTREE): string =>
+  join(root, 'workspaces', PROJECT, 'detected-plans', `${key}.json`);
+
+function seed(key = WORKTREE): void {
+  for (const [path, body] of [
+    [plansFile(key), { version: 1, plans: [] }],
+    [detectedFile(key), { version: 1, entries: [] }],
+  ] as const) {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(body));
+  }
+}
+
+let nativeBuildDir: string | undefined;
+let nativeFolderCommit: FolderEntryCommit | undefined;
+
+beforeAll(() => {
+  const os = hostOperatingSystem();
+  if (os === null) return;
+  nativeBuildDir = mkdtempSync(join(tmpdir(), 'canopy-purge-owned-child-'));
+  const addonPath = join(nativeBuildDir, 'core-owned-child.node');
+  execFileSync(
+    process.execPath,
+    [resolve('scripts/build-owned-child.mjs'), '--out', addonPath],
+    { stdio: 'pipe' },
+  );
+  nativeFolderCommit = loadFolderEntryCommit(os, addonPath);
+}, 60_000);
+
+afterAll(() => {
+  if (nativeBuildDir !== undefined) {
+    try {
+      rmSync(nativeBuildDir, { recursive: true, force: true });
+    } catch {
+      // Loaded native addon stays pinned on Windows until process exit.
+    }
+  }
+});
+
+beforeEach(() => {
+  priorRoot = process.env.CANOPY_DATA_DIR;
+  root = mkdtempSync(join(tmpdir(), 'data-cleanup-hold-'));
+  process.env.CANOPY_DATA_DIR = root;
+  registerWorkspaceTypes(new Map());
+  resetWorkspaceTargetExclusionsForTests();
+  mockLatched = false;
+  mockCancelFails = false;
+  listed = undefined;
+  setPanelLayoutModeFolderCommitForTests(nativeFolderCommit ?? null);
+  seed();
+});
+
+afterEach(() => {
+  setPanelLayoutModeFolderCommitForTests(null);
+  undoConfirmer();
+  undoConfirmer = (): void => undefined;
+  registerWorkspaceTypes(new Map());
+  if (priorRoot === undefined) delete process.env.CANOPY_DATA_DIR;
+  else process.env.CANOPY_DATA_DIR = priorRoot;
+  rmSync(root, { recursive: true, force: true });
+});
+
+/** A confirmer that records each hold and what was on disk at each step. */
+function recordingConfirmer(events: string[]): void {
+  undoConfirmer = setWorkspaceTargetHoldConfirmer(
+    (projectId, worktreeId, hold: WorkspaceTargetHold) => {
+      events.push(
+        `hold ${hold} ${projectId}/${worktreeId} plans=${existsSync(plansFile())} detected=${existsSync(detectedFile())}`,
+      );
+      return Promise.resolve(() => {
+        events.push(
+          `release ${hold} plans=${existsSync(plansFile())} detected=${existsSync(detectedFile())}`,
+        );
+      });
+    },
+  );
+}
+
+it('holds the worktree data on the daemon before removing it, and releases after', async () => {
+  const events: string[] = [];
+  recordingConfirmer(events);
+  await cleanupPersistedWorktreeData(PROJECT, WORKTREE);
+  expect(events).toEqual([
+    `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
+    'release dataCleanup plans=false detected=false',
+  ]);
+  await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+});
+
+it('still holds the data when the read routes are latched but a daemon session exists', async () => {
+  mockLatched = true;
+  const events: string[] = [];
+  recordingConfirmer(events);
+  await cleanupPersistedWorktreeData(PROJECT, WORKTREE);
+  expect(events[0]).toBe(
+    `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
+  );
+});
+
+it('deletes anyway when the hold cannot be published, and queues the worktree for the next owner session', async () => {
+  undoConfirmer = setWorkspaceTargetHoldConfirmer(() =>
+    Promise.reject(new Error('The daemon owner session is gone.')),
+  );
+  await cleanupPersistedWorktreeData(PROJECT, WORKTREE);
+  expect(existsSync(plansFile())).toBe(false);
+  await expect(pendingWorktreeDataPurges()).resolves.toEqual([
+    {
+      projectId: PROJECT,
+      worktreeId: WORKTREE,
+      storageKey: WORKTREE,
+      checkoutName: WORKTREE,
+    },
+  ]);
+
+  // A write that landed while the owner was away is removed by the sweep,
+  // under the hold, and the queue is cleared. The list shows it is gone.
+  undoConfirmer();
+  listWorktrees([LIVE]);
+  seed();
+  const events: string[] = [];
+  recordingConfirmer(events);
+  await sweepPendingWorktreeDataPurges(listedPage);
+  expect(events).toEqual([
+    `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
+    'release dataCleanup plans=false detected=false',
+  ]);
+  await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+});
+
+it('publishes nothing and queues nothing without a daemon to hold the data', async () => {
+  await cleanupPersistedWorktreeData(PROJECT, WORKTREE);
+  expect(existsSync(plansFile())).toBe(false);
+  await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+});
+
+it('deletes anyway when the worktree cannot be queued either', async () => {
+  undoConfirmer = setWorkspaceTargetHoldConfirmer(() =>
+    Promise.reject(new Error('The daemon owner session is gone.')),
+  );
+  // The queue file can't be read or written.
+  mkdirSync(join(root, 'worktree-data-purges.json'));
+  await expect(
+    cleanupPersistedWorktreeData(PROJECT, WORKTREE),
+  ).resolves.toBeDefined();
+  expect(existsSync(plansFile())).toBe(false);
+  expect(existsSync(detectedFile())).toBe(false);
+});
+
+it("sweeps a legacy-keyed worktree's data under the key captured when it was queued", async () => {
+  const legacy = {
+    workspaceId: PROJECT,
+    worktreeId: WORKTREE,
+    storageKey: 'legacy-key',
+    checkoutName: 'legacy-checkout',
+  };
+  await runWithCapturedWorktreeKeys(legacy, () =>
+    queueWorktreeDataPurge({ projectId: PROJECT, worktreeId: WORKTREE }),
+  );
+  // The worktree's row is gone; a write landed under its legacy key.
+  listWorktrees([LIVE]);
+  seed('legacy-key');
+  const events: string[] = [];
+  recordingConfirmer(events);
+  await sweepPendingWorktreeDataPurges(listedPage);
+  expect(events[0]).toMatch(`hold dataCleanup ${PROJECT}/${WORKTREE}`);
+  expect(existsSync(plansFile('legacy-key'))).toBe(false);
+  expect(existsSync(detectedFile('legacy-key'))).toBe(false);
+  // Files under the bare ID are not this worktree's, so they stay.
+  expect(existsSync(plansFile())).toBe(true);
+  await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+});
+
+it('drops a queued cowork worktree, which keeps no plans, and still sweeps the entries after it', async () => {
+  registerWorkspaceTypes(new Map([['cowork-project', 'cowork']]));
+  await queueWorktreeDataPurge({
+    projectId: 'cowork-project',
+    worktreeId: 'home',
+  });
+  await queueWorktreeDataPurge({ projectId: PROJECT, worktreeId: WORKTREE });
+  listWorktrees([LIVE]);
+  const events: string[] = [];
+  recordingConfirmer(events);
+  await sweepPendingWorktreeDataPurges(listedPage);
+  expect(existsSync(plansFile())).toBe(false);
+  expect(existsSync(detectedFile())).toBe(false);
+  await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+});
+
+const LIVE = '22222222-2222-4222-8222-222222222222';
+
+/** Lists the project's worktrees, as core.worktree.list does for live ones. */
+function listWorktrees(ids: readonly string[]): void {
+  listed = ids;
+}
+
+it("keeps a worktree's plans when its cleanup aborts after the purge was queued", async () => {
+  listWorktrees([LIVE]);
+  seed(LIVE);
+  undoConfirmer = setWorkspaceTargetHoldConfirmer(() =>
+    Promise.reject(new Error('The daemon owner session is gone.')),
+  );
+  mockCancelFails = true;
+  await expect(cleanupPersistedWorktreeData(PROJECT, LIVE)).rejects.toThrow(
+    'Watcher cancellation failed.',
+  );
+  expect(existsSync(plansFile(LIVE))).toBe(true);
+
+  undoConfirmer();
+  const events: string[] = [];
+  recordingConfirmer(events);
+  await sweepPendingWorktreeDataPurges(listedPage);
+  expect(existsSync(plansFile(LIVE))).toBe(true);
+  expect(existsSync(detectedFile(LIVE))).toBe(true);
+});
+
+it('keeps the plans of a worktree restored under the same ID before the sweep', async () => {
+  seed(LIVE);
+  undoConfirmer = setWorkspaceTargetHoldConfirmer(() =>
+    Promise.reject(new Error('The daemon owner session is gone.')),
+  );
+  await cleanupPersistedWorktreeData(PROJECT, LIVE);
+  expect(existsSync(plansFile(LIVE))).toBe(false);
+
+  // An archive restore brings the worktree back under its old ID.
+  listWorktrees([LIVE]);
+  seed(LIVE);
+  undoConfirmer();
+  const events: string[] = [];
+  recordingConfirmer(events);
+  await sweepPendingWorktreeDataPurges(listedPage);
+  expect(existsSync(plansFile(LIVE))).toBe(true);
+  expect(existsSync(detectedFile(LIVE))).toBe(true);
+});
+
+it("keeps a Bot task's plans and its queued purge while the Bot's registry still lists it", async () => {
+  const BOT = 'app-advisor';
+  const TASK = '44444444-4444-4444-8444-444444444444';
+  for (const [path, body] of [
+    [resolveTrackedPlansFilePath(BOT, TASK), { version: 1, plans: [] }],
+    [resolveDetectedPlansFilePath(BOT, TASK), { version: 1, entries: [] }],
+    [
+      getWorkspaceWorkEntriesFilePath(BOT),
+      {
+        version: 1,
+        entries: [{ id: TASK, createdAt: '2026-12-03T00:00:00.000Z' }],
+      },
+    ],
+  ] as const) {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(body));
+  }
+  // A cleanup that queued the purge and then aborted, with no worktrees.json.
+  await queueWorktreeDataPurge({ projectId: BOT, worktreeId: TASK });
+  const events: string[] = [];
+  recordingConfirmer(events);
+  await sweepPendingWorktreeDataPurges(listedPage);
+  expect(existsSync(resolveTrackedPlansFilePath(BOT, TASK))).toBe(true);
+  expect(existsSync(resolveDetectedPlansFilePath(BOT, TASK))).toBe(true);
+  await expect(pendingWorktreeDataPurges()).resolves.toEqual([
+    expect.objectContaining({ projectId: BOT, worktreeId: TASK }),
+  ]);
+});
+
+/** A worktree whose purge was queued, and a write that landed since. */
+async function queuedWithData(): Promise<void> {
+  await queueWorktreeDataPurge({ projectId: PROJECT, worktreeId: WORKTREE });
+  seed();
+}
+
+async function expectKept(): Promise<void> {
+  expect(existsSync(plansFile())).toBe(true);
+  expect(existsSync(detectedFile())).toBe(true);
+  await expect(pendingWorktreeDataPurges()).resolves.toEqual([
+    {
+      projectId: PROJECT,
+      worktreeId: WORKTREE,
+      storageKey: WORKTREE,
+      checkoutName: WORKTREE,
+    },
+  ]);
+}
+
+it('keeps a queued worktree whose listing is incomplete', async () => {
+  // A row with no recoverable ID: worktrees.json readers drop it, and core
+  // gives the listing no collectionRevision.
+  const path = join(root, 'workspaces', PROJECT, 'worktrees.json');
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(
+    path,
+    JSON.stringify({
+      version: 2,
+      worktrees: [
+        {
+          displayName: 'no id',
+          branchName: 'branch-no-id',
+          createdAt: '2026-12-03T00:00:00.000Z',
+        },
+      ],
+    }),
+  );
+  await queuedWithData();
+  const events: string[] = [];
+  recordingConfirmer(events);
+  await sweepPendingWorktreeDataPurges(() =>
+    Promise.resolve({ worktreeIds: [], nextCursor: null }),
+  );
+  expect(events).toEqual([]);
+  await expectKept();
+});
+
+it('keeps a queued worktree when its listing fails on any page', async () => {
+  listWorktrees([]);
+  await queuedWithData();
+  const events: string[] = [];
+  recordingConfirmer(events);
+  await sweepPendingWorktreeDataPurges(() =>
+    Promise.reject(new Error('The workspace list is unavailable.')),
+  );
+  await sweepPendingWorktreeDataPurges((_projectId, cursor) =>
+    cursor === undefined
+      ? Promise.resolve({
+          worktreeIds: [],
+          nextCursor: 'page-2',
+          collectionRevision: 1,
+        })
+      : Promise.reject(new Error('The workspace list is unavailable.')),
+  );
+  expect(events).toEqual([]);
+  await expectKept();
+});
+
+it('keeps a queued worktree when the listing changes between its pages', async () => {
+  listWorktrees([]);
+  await queuedWithData();
+  const events: string[] = [];
+  recordingConfirmer(events);
+  await sweepPendingWorktreeDataPurges((_projectId, cursor) =>
+    Promise.resolve(
+      cursor === undefined
+        ? {
+            worktreeIds: [LIVE],
+            nextCursor: 'page-2',
+            collectionRevision: 1,
+          }
+        : { worktreeIds: [], nextCursor: null, collectionRevision: 2 },
+    ),
+  );
+  expect(events).toEqual([]);
+  await expectKept();
+});
+
+it('lists again under the hold, and keeps a worktree listed there', async () => {
+  listWorktrees([]);
+  await queuedWithData();
+  const events: string[] = [];
+  recordingConfirmer(events);
+  let lists = 0;
+  await sweepPendingWorktreeDataPurges(() => {
+    lists += 1;
+    // Restored under the same ID between the first check and the hold.
+    return Promise.resolve({
+      worktreeIds: lists === 1 ? [LIVE] : [WORKTREE],
+      nextCursor: null,
+      collectionRevision: lists,
+    });
+  });
+  expect(lists).toBe(2);
+  expect(events).toEqual([
+    `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
+    'release dataCleanup plans=true detected=true',
+  ]);
+  await expectKept();
+});
+
+it('keeps a queued worktree when the complete listing is empty', async () => {
+  // An empty registry reads the same as one that lost its rows, so it
+  // proves nothing.
+  await queuedWithData();
+  const events: string[] = [];
+  recordingConfirmer(events);
+  await sweepPendingWorktreeDataPurges(() =>
+    Promise.resolve({
+      worktreeIds: [],
+      nextCursor: null,
+      collectionRevision: 1,
+    }),
+  );
+  expect(events).toEqual([]);
+  await expectKept();
+});
+
+it('keeps a queued worktree when the listing cursor repeats', async () => {
+  await queuedWithData();
+  const events: string[] = [];
+  recordingConfirmer(events);
+  // a, b, a: a cycle, which a cursor-following loop never leaves.
+  const next = new Map<string | undefined, string | null>([
+    [undefined, 'a'],
+    ['a', 'b'],
+    ['b', 'a'],
+  ]);
+  let pages = 0;
+  await sweepPendingWorktreeDataPurges((_projectId, cursor) => {
+    pages += 1;
+    return Promise.resolve({
+      worktreeIds: [LIVE],
+      nextCursor: pages >= 4 ? null : (next.get(cursor) ?? null),
+      collectionRevision: 1,
+    });
+  });
+  expect(events).toEqual([]);
+  await expectKept();
+});
+
+it('keeps a queued worktree when the listing runs past 1000 pages', async () => {
+  await queuedWithData();
+  const events: string[] = [];
+  recordingConfirmer(events);
+  // Every cursor is new, and the 1001st page is the last.
+  await sweepPendingWorktreeDataPurges((_projectId, cursor) => {
+    const page = cursor === undefined ? 1 : Number(cursor) + 1;
+    return Promise.resolve({
+      worktreeIds: [LIVE],
+      nextCursor: page >= 1001 ? null : String(page),
+      collectionRevision: 1,
+    });
+  });
+  expect(events).toEqual([]);
+  await expectKept();
+});
+
+it("keeps a queued worktree whose row core can't read, through the real core listing", async () => {
+  const QUEUED = '55555555-5555-4555-8555-555555555555';
+  const repo = join(root, 'repo');
+  for (const [path, body] of [
+    [
+      getWorkspaceIndexFilePath(),
+      {
+        version: 1,
+        workspaces: [
+          {
+            id: PROJECT,
+            name: 'Fence',
+            type: 'single-repo',
+            color: 'blue',
+            collapsed: false,
+            order: 0,
+          },
+        ],
+      },
+    ],
+    [
+      getWorkspaceConfigPath(PROJECT),
+      { version: 1, type: 'single-repo', repoPath: repo },
+    ],
+  ] as const) {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(body));
+  }
+  mkdirSync(repo, { recursive: true });
+  const closeStore = await installRoutedW5GoldenStore();
+  const { createDesktopRuntime } =
+    await import('../../canopy-runtime/desktop-runtime');
+  const { setDesktopCanopyRuntime } =
+    await import('../../canopy-runtime/desktop-runtime-access');
+  const runtime = createDesktopRuntime({ shutdownTimeoutMs: 25 });
+  setDesktopCanopyRuntime(runtime);
+  try {
+    const row = (uuid: string): Record<string, unknown> => ({
+      uuid,
+      displayName: uuid,
+      branchName: `branch-${uuid}`,
+      createdAt: '2026-12-03T00:00:00.000Z',
+    });
+    // The routed writer accepts the queued worktree's row; the list reader
+    // can't read a numeric branch name, so the listing is incomplete.
+    await restoreWorkspaceWorktrees(PROJECT, [
+      row(LIVE),
+      { ...row(QUEUED), branchName: 42 },
+    ] as unknown as Parameters<typeof restoreWorkspaceWorktrees>[1]);
+    await queueWorktreeDataPurge({ projectId: PROJECT, worktreeId: QUEUED });
+    seed(QUEUED);
+    const events: string[] = [];
+    recordingConfirmer(events);
+    await sweepPendingWorktreeDataPurges(listWorktreePageThroughCore);
+    expect(events).toEqual([]);
+    expect(existsSync(plansFile(QUEUED))).toBe(true);
+    expect(existsSync(detectedFile(QUEUED))).toBe(true);
+    await expect(pendingWorktreeDataPurges()).resolves.toEqual([
+      {
+        projectId: PROJECT,
+        worktreeId: QUEUED,
+        storageKey: QUEUED,
+        checkoutName: QUEUED,
+      },
+    ]);
+  } finally {
+    setDesktopCanopyRuntime(null);
+    await runtime.shutdown();
+    await closeStore();
+  }
+}, 60_000);
+
+describe('the dataCleanup hold by publish revision', () => {
+  /**
+   * Electron main publishes the dataCleanup hold only to a daemon that
+   * advertises publish revision 3, and keeps publishing revision 2 to one that
+   * advertises only revision 2, as the previous release does: the bump never
+   * drops an older daemon back to revision 1 publishes.
+   */
+  interface Sent {
+    params: Omit<CoreMutationFencePublishParams, 'revision'>;
+    revision: number | undefined;
+  }
+
+  function ownerSession(advertised: number): {
+    session: FenceOwnerSession;
+    sent: Sent[];
+  } {
+    const sent: Sent[] = [];
+    const client: FenceOwnerClient = {
+      manifest: {
+        schemaRevisions: new Map([['core.mutationFence.publish', advertised]]),
+      },
+      instruction: (_name, params) => {
+        const { revision, ...body } = params;
+        sent.push({ params: body, revision });
+        const result: CoreMutationFencePublishResult = {
+          acknowledged: true,
+          epoch: params.epoch,
+        };
+        return Promise.resolve(result);
+      },
+      openStream: () => Promise.resolve({ close: () => undefined }),
+    };
+    return {
+      sent,
+      session: {
+        signal: new AbortController().signal,
+        client,
+        lease: {
+          register: (_key, issue) => {
+            void Promise.resolve(issue({}, client)).catch(() => undefined);
+            return () => undefined;
+          },
+        },
+      },
+    };
+  }
+
+  let root: string;
+  let priorRoot: string | undefined;
+  let disconnect: () => void = () => undefined;
+
+  beforeEach(() => {
+    priorRoot = process.env.CANOPY_DATA_DIR;
+    root = mkdtempSync(join(tmpdir(), 'data-cleanup-fence-'));
+    process.env.CANOPY_DATA_DIR = root;
+    resetWorkspaceTargetExclusionsForTests();
+  });
+
+  afterEach(() => {
+    disconnect();
+    disconnect = (): void => undefined;
+    if (priorRoot === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = priorRoot;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  function connect(session: FenceOwnerSession): void {
+    disconnect = connectSplitLockFences(
+      createSplitLockFencePublisher({
+        ownerPossible: () => true,
+        ownerSession: () => Promise.resolve(session),
+        isOwnerUnavailable: () => false,
+        locks: () => [],
+        ackTimeoutMs: 50,
+        onReleaseFailed: () => undefined,
+      }),
+    );
+  }
+
+  async function settle(): Promise<void> {
+    for (let i = 0; i < 30; i += 1) await Promise.resolve();
+  }
+
+  const cleanup = {
+    workspaceId: 'project-1',
+    worktreeId: 'wt-1',
+    hold: 'dataCleanup',
+  };
+
+  it('publishes the dataCleanup hold at revision 3 to a daemon that advertises it', async () => {
+    const owner = ownerSession(3);
+    connect(owner.session);
+    await settle();
+    const release = await holdWorktreeDataForCleanup('project-1', 'wt-1');
+    release();
+    await settle();
+    expect(owner.sent.map(({ revision }) => revision)).toEqual(
+      owner.sent.map(() => 3),
+    );
+    // The owner session opens on the hold's first publish, so its snapshot
+    // already carries the hold; the release is the last publish.
+    const params = owner.sent.map((sent) => sent.params);
+    expect(
+      params.some(({ fenced }) =>
+        fenced.some(({ hold }) => hold === 'dataCleanup'),
+      ),
+    ).toBe(true);
+    expect(params.at(-1)).toEqual({
+      kind: 'change',
+      epoch: params.length,
+      fenced: [],
+      released: [cleanup],
+    });
+  });
+
+  it('keeps revision 2 for a daemon that advertises only revision 2, and skips the hold without queuing a purge', async () => {
+    const owner = ownerSession(2);
+    connect(owner.session);
+    await settle();
+    const release = await holdWorktreeDataForCleanup('project-1', 'wt-1');
+    release();
+    await settle();
+    expect(owner.sent.map(({ revision }) => revision)).toEqual(
+      owner.sent.map(() => 2),
+    );
+    expect(
+      owner.sent.some(({ params }) =>
+        params.fenced.some(({ hold }) => hold === 'dataCleanup'),
+      ),
+    ).toBe(false);
+    await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+  });
+
+  it('sends neither a revision nor the hold to a daemon that advertises no publish revision', async () => {
+    const owner = ownerSession(1);
+    connect(owner.session);
+    await settle();
+    const release = await holdWorktreeDataForCleanup('project-1', 'wt-1');
+    release();
+    await settle();
+    expect(owner.sent.map(({ revision }) => revision)).toEqual(
+      owner.sent.map(() => undefined),
+    );
+    expect(
+      owner.sent.some(({ params }) =>
+        params.fenced.some(({ hold }) => hold === 'dataCleanup'),
+      ),
+    ).toBe(false);
+    await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+  });
+
+  it("schedules the purge sweep after a lease's snapshot without delaying or failing the lease, and logs a sweep failure", async () => {
+    const owner = ownerSession(3);
+    const events: string[] = [];
+    let lease: Promise<void> | undefined;
+    const session: FenceOwnerSession = {
+      ...owner.session,
+      lease: {
+        register: (_key, issue) => {
+          lease = Promise.resolve(issue({}, owner.session.client)).then(
+            () => {
+              events.push('lease issued');
+            },
+            () => {
+              events.push('lease failed');
+            },
+          );
+          return () => undefined;
+        },
+      },
+    };
+    const warn = jest
+      .spyOn(console, 'warn')
+      .mockImplementation(() => undefined);
+    try {
+      disconnect = connectSplitLockFences(
+        createSplitLockFencePublisher({
+          ownerPossible: () => true,
+          ownerSession: () => Promise.resolve(session),
+          isOwnerUnavailable: () => false,
+          locks: () => [],
+          ackTimeoutMs: 50,
+          onReleaseFailed: () => undefined,
+          afterSnapshot: () => {
+            events.push('sweep');
+            throw new Error('The sweep failed.');
+          },
+        }),
+      );
+      const release = await holdWorktreeDataForCleanup('project-1', 'wt-1');
+      release();
+      await lease;
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(owner.sent[0]?.params.kind).toBe('snapshot');
+      expect(events).toEqual(['lease issued', 'sweep']);
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
+describe('code-graph engine cleanup-path fallback (CAN-9913 L7-S71b)', () => {
+  it('calls drainDaemonCodeGraphWorktree from the in-process module when no daemon route is registered', async () => {
+    // getDaemonDomainRoute returns null in this test environment (no domain is
+    // registered), so the ?? fallback must call the in-process module instead
+    // of silently skipping the drain.
+    const mockDaemonRoute = jest.requireMock(
+      '../../code-graph/daemon-code-graph-route',
+    ) as { drainDaemonCodeGraphWorktree: jest.Mock };
+    mockDaemonRoute.drainDaemonCodeGraphWorktree.mockClear();
+    await cleanupPersistedWorktreeData(PROJECT, WORKTREE);
+    expect(mockDaemonRoute.drainDaemonCodeGraphWorktree).toHaveBeenCalledTimes(
+      1,
+    );
+    expect(mockDaemonRoute.drainDaemonCodeGraphWorktree).toHaveBeenCalledWith(
+      PROJECT,
+      WORKTREE,
+    );
+  });
+
+  it('cancels unavailable daemon builds from the in-process module when no daemon route is registered', async () => {
+    // reconcileCodeGraphAvailability's other steps (build runner, scheduler,
+    // base manager) start real maintenance work, so they are stubbed in a
+    // fresh module registry that leaves the rest of this suite untouched.
+    const lifecycleModules = [
+      '../../code-graph/build-runner',
+      '../code-graph-scheduler',
+      '../../code-graph/base-maintenance-runs',
+    ];
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock('../../code-graph/build-runner', () => ({
+          reconcileCodeGraphBuildAvailability: (): Promise<void> =>
+            Promise.resolve(),
+        }));
+        jest.doMock('../code-graph-scheduler', () => ({
+          reconcileCodeGraphSchedulerAvailability: (): Promise<void> =>
+            Promise.resolve(),
+        }));
+        jest.doMock('../../code-graph/base-maintenance-runs', () => ({
+          reconcileCodeGraphBaseMaintenance: (): Promise<void> =>
+            Promise.resolve(),
+        }));
+        const { getDaemonDomainRoute, DAEMON_DOMAIN_IDS } =
+          await import('../../canopy-runtime/electron-daemon-runtime-client');
+        expect(getDaemonDomainRoute(DAEMON_DOMAIN_IDS.codeGraph)).toBeNull();
+        const mockDaemonRoute = jest.requireMock(
+          '../../code-graph/daemon-code-graph-route',
+        ) as { cancelUnavailableDaemonCodeGraphBuilds: jest.Mock };
+        const {
+          reconcileCodeGraphAvailability,
+          isCodeGraphAvailableForWorkspace,
+        } = await import('../code-graph-availability');
+
+        await reconcileCodeGraphAvailability();
+
+        // The CAN-5840 cancel must run with the availability predicate, not
+        // be skipped because no daemon route is registered.
+        expect(
+          mockDaemonRoute.cancelUnavailableDaemonCodeGraphBuilds,
+        ).toHaveBeenCalledTimes(1);
+        expect(
+          mockDaemonRoute.cancelUnavailableDaemonCodeGraphBuilds,
+        ).toHaveBeenCalledWith(isCodeGraphAvailableForWorkspace);
+      });
+    } finally {
+      for (const modulePath of lifecycleModules) jest.dontMock(modulePath);
+    }
+  });
+});
+
+describe('panel layout mode exclusion across work-entry cleanup and row removal (CAN-9905)', () => {
+  it('blocks layout-mode saves through row removal even when remote dataCleanup confirmation times out', async () => {
+    const { panelLayoutModePersistenceStore } =
+      await import('../../panels/layout-mode-persistence');
+    undoConfirmer = setWorkspaceTargetHoldConfirmer(() =>
+      Promise.reject(new Error('The fence was not confirmed in time.')),
+    );
+    const releaseModeHold =
+      await panelLayoutModePersistenceStore.holdForCleanup(PROJECT, WORKTREE);
+    let releaseDataHold: () => void = () => undefined;
+    try {
+      releaseDataHold = await holdWorktreeDataForCleanup(PROJECT, WORKTREE);
+      await cleanupPersistedWorktreeData(PROJECT, WORKTREE, {
+        worktreeDataHoldHeld: true,
+      });
+      // Between directory purge and row removal, even after remote hold
+      // confirmation timed out, local mode-write exclusion blocks saves.
+      await expect(
+        panelLayoutModePersistenceStore.save(PROJECT, WORKTREE, 'minimal'),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'failed_precondition',
+          retry: { kind: 'never' },
+        },
+      });
+    } finally {
+      releaseDataHold();
+      releaseModeHold();
+    }
+  });
+
+  it('waits until both snapshot ack and open activity stream resolve before firing onFenceReady (snapshot-first ordering)', async () => {
+    let resolveStream: ((handle: { close: () => void }) => void) | undefined;
+    const onFenceReady = jest.fn();
+    let issueLease:
+      | ((lease: unknown, client: FenceOwnerClient) => void | Promise<void>)
+      | undefined;
+    const client: FenceOwnerClient = {
+      manifest: {
+        schemaRevisions: new Map([['core.mutationFence.publish', 3]]),
+      },
+      instruction: jest.fn(() =>
+        Promise.resolve<CoreMutationFencePublishResult>({
+          acknowledged: true,
+          epoch: 1,
+        }),
+      ),
+      openStream: jest.fn(
+        () =>
+          new Promise<{ close: () => void }>((resolve) => {
+            resolveStream = resolve;
+          }),
+      ),
+    };
+    const abort = new AbortController();
+    const session: FenceOwnerSession = {
+      signal: abort.signal,
+      client,
+      lease: {
+        register: (_key, issue) => {
+          issueLease = issue;
+          return (): void => undefined;
+        },
+      },
+    };
+    const publisher = createSplitLockFencePublisher({
+      ownerPossible: () => true,
+      ownerSession: () => Promise.resolve(session),
+      isOwnerUnavailable: () => false,
+      locks: () => [],
+      onFenceReady,
+    });
+    publisher.observe(session);
+    expect(issueLease).toBeDefined();
+    // Snapshot acknowledges while openStream() is still pending.
+    await issueLease?.({}, client);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(onFenceReady).not.toHaveBeenCalled();
+
+    // Once openStream() resolves, onFenceReady fires exactly once.
+    resolveStream?.({ close: (): void => undefined });
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(onFenceReady).toHaveBeenCalledTimes(1);
+    abort.abort();
+  });
+
+  it('notifies onFenceReady again after a recovery snapshot replaces a refused change on the same lease', async () => {
+    const onFenceReady = jest.fn();
+    let issueLease:
+      | ((lease: unknown, client: FenceOwnerClient) => void | Promise<void>)
+      | undefined;
+    let publishCount = 0;
+    const client: FenceOwnerClient = {
+      manifest: {
+        schemaRevisions: new Map([['core.mutationFence.publish', 3]]),
+      },
+      instruction: jest.fn((_name, params: { readonly kind: string }) => {
+        publishCount += 1;
+        if (params.kind === 'change') {
+          return Promise.reject(new Error('stale epoch'));
+        }
+        return Promise.resolve<CoreMutationFencePublishResult>({
+          acknowledged: true,
+          epoch: publishCount,
+        });
+      }),
+      openStream: jest.fn(() =>
+        Promise.resolve({ close: (): void => undefined }),
+      ),
+    };
+    const abort = new AbortController();
+    const session: FenceOwnerSession = {
+      signal: abort.signal,
+      client,
+      lease: {
+        register: (_key, issue) => {
+          issueLease = issue;
+          return (): void => undefined;
+        },
+      },
+    };
+    const publisher = createSplitLockFencePublisher({
+      ownerPossible: () => true,
+      ownerSession: () => Promise.resolve(session),
+      isOwnerUnavailable: () => false,
+      locks: () => [],
+      onFenceReady,
+    });
+    publisher.observe(session);
+    await issueLease?.({}, client);
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(onFenceReady).toHaveBeenCalledTimes(1);
+
+    // Non-busy change refusal triggers a recovery snapshot on the same client,
+    // which must notify onFenceReady once acknowledged.
+    await expect(
+      publisher.confirmHold(
+        { workspaceId: PROJECT, worktreeId: WORKTREE },
+        'dataCleanup',
+      ),
+    ).rejects.toThrow('stale epoch');
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(onFenceReady).toHaveBeenCalledTimes(2);
+    abort.abort();
+  });
+
+  it('suppresses a stale deferred onFenceReady callback when the activity stream is replaced before setImmediate', async () => {
+    const onFenceReady = jest.fn();
+    let issueLease:
+      | ((lease: unknown, client: FenceOwnerClient) => void | Promise<void>)
+      | undefined;
+    const frameHandlers: Array<(frame: FenceActivityFrame) => void> = [];
+    const client: FenceOwnerClient = {
+      manifest: {
+        schemaRevisions: new Map([['core.mutationFence.publish', 3]]),
+      },
+      instruction: jest.fn(() =>
+        Promise.resolve<CoreMutationFencePublishResult>({
+          acknowledged: true,
+          epoch: 1,
+        }),
+      ),
+      openStream: jest.fn((_name, _params, opts) => {
+        frameHandlers.push(opts.onFrame);
+        return Promise.resolve({ close: (): void => undefined });
+      }),
+    };
+    const abort = new AbortController();
+    const session: FenceOwnerSession = {
+      signal: abort.signal,
+      client,
+      lease: {
+        register: (_key, issue) => {
+          issueLease = issue;
+          return (): void => undefined;
+        },
+      },
+    };
+    const publisher = createSplitLockFencePublisher({
+      ownerPossible: () => true,
+      ownerSession: () => Promise.resolve(session),
+      isOwnerUnavailable: () => false,
+      locks: () => [],
+      onFenceReady,
+    });
+    publisher.observe(session);
+    // Initial snapshot + stream #1 schedules deferred onFenceReady.
+    await issueLease?.({}, client);
+    expect(frameHandlers.length).toBe(1);
+    // End stream #1 before setImmediate runs and reopen stream #2 on the same client.
+    frameHandlers[0]?.({ kind: 'end' });
+    const stop = new AbortController();
+    const keep = publisher.keepObserved(stop.signal);
+    await Promise.resolve();
+    await Promise.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    stop.abort();
+    await keep;
+    expect(frameHandlers.length).toBe(2);
+    expect(onFenceReady).toHaveBeenCalledTimes(1);
+    abort.abort();
+  });
+
+  it('unifies guarded session.client Proxy and raw lease client in ownerFenceSession so onFenceReady fires in production', async () => {
+    const onFenceReady = jest.fn();
+    let issueLease:
+      | ((lease: unknown, client: FenceOwnerClient) => void | Promise<void>)
+      | undefined;
+    const rawClient: FenceOwnerClient = {
+      manifest: {
+        schemaRevisions: new Map([['core.mutationFence.publish', 3]]),
+      },
+      instruction: jest.fn(() =>
+        Promise.resolve<CoreMutationFencePublishResult>({
+          acknowledged: true,
+          epoch: 1,
+        }),
+      ),
+      openStream: jest.fn(() =>
+        Promise.resolve({ close: (): void => undefined }),
+      ),
+    };
+    const guardedClient = new Proxy(rawClient, {});
+    expect(guardedClient).not.toBe(rawClient);
+    const abort = new AbortController();
+    const adapted = ownerFenceSession({
+      signal: abort.signal,
+      get client(): never {
+        return guardedClient as never;
+      },
+      lease: {
+        register: (_key, issue) => {
+          issueLease = (lease, client): void | Promise<void> =>
+            issue(lease as never, client as never);
+          return (): void => undefined;
+        },
+        state: 'active',
+        lease: null,
+      },
+      close: (): Promise<void> => Promise.resolve(),
+    });
+    const publisher = createSplitLockFencePublisher({
+      ownerPossible: () => true,
+      ownerSession: () => Promise.resolve(adapted),
+      isOwnerUnavailable: () => false,
+      locks: () => [],
+      onFenceReady,
+    });
+    publisher.observe(adapted);
+    // Lease callback passes the raw underlying client while session.client
+    // returns the guarded Proxy wrapper, matching electron-daemon-connection.ts.
+    await issueLease?.({}, rawClient);
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(onFenceReady).toHaveBeenCalledTimes(1);
+    abort.abort();
+  });
+
+  it('republishes snapshot and triggers both onFenceReady and afterSnapshot purge sweep on same-lease transport replacement', async () => {
+    const onFenceReady = jest.fn();
+    const afterSnapshot = jest.fn();
+    let issueLease:
+      | ((lease: unknown, client: FenceOwnerClient) => void | Promise<void>)
+      | undefined;
+    const client1Frames: Array<(frame: FenceActivityFrame) => void> = [];
+    const client2Instruction = jest.fn(() =>
+      Promise.resolve<CoreMutationFencePublishResult>({
+        acknowledged: true,
+        epoch: 1,
+      }),
+    );
+    const makeClient = (
+      instructionFn: FenceOwnerClient['instruction'],
+      frames?: Array<(frame: FenceActivityFrame) => void>,
+    ): FenceOwnerClient => ({
+      manifest: {
+        schemaRevisions: new Map([['core.mutationFence.publish', 3]]),
+      },
+      instruction: instructionFn,
+      openStream: jest.fn((_name, _params, opts) => {
+        frames?.push(opts.onFrame);
+        return Promise.resolve({ close: (): void => undefined });
+      }),
+    });
+    const client1 = makeClient(
+      jest.fn(() =>
+        Promise.resolve<CoreMutationFencePublishResult>({
+          acknowledged: true,
+          epoch: 1,
+        }),
+      ),
+      client1Frames,
+    );
+    const client2 = makeClient(client2Instruction);
+    let currentClient: FenceOwnerClient = client1;
+    const abort = new AbortController();
+    const session: FenceOwnerSession = {
+      signal: abort.signal,
+      get client(): FenceOwnerClient {
+        return currentClient;
+      },
+      lease: {
+        register: (_key, issue) => {
+          issueLease = issue;
+          return (): void => undefined;
+        },
+      },
+    };
+    const publisher = createSplitLockFencePublisher({
+      ownerPossible: () => true,
+      ownerSession: () => Promise.resolve(session),
+      isOwnerUnavailable: () => false,
+      locks: () => [],
+      onFenceReady,
+      afterSnapshot,
+    });
+    publisher.observe(session);
+    await issueLease?.({}, client1);
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(onFenceReady).toHaveBeenCalledTimes(1);
+    expect(afterSnapshot).toHaveBeenCalledTimes(1);
+
+    // Simulate a same-lease transport reconnect: stream ends, session swaps to
+    // replacement client2 without re-running lease registration.
+    client1Frames[0]?.({ kind: 'end' });
+    currentClient = client2;
+    const stop = new AbortController();
+    const keep = publisher.keepObserved(stop.signal);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    stop.abort();
+    await keep;
+
+    expect(client2Instruction).toHaveBeenCalledTimes(1);
+    expect(onFenceReady).toHaveBeenCalledTimes(2);
+    expect(afterSnapshot).toHaveBeenCalledTimes(2);
+    abort.abort();
+  });
+
+  it('republishes snapshot and emits readiness on the same live client after both a change and its immediate recovery snapshot fail', async () => {
+    const onFenceReady = jest.fn();
+    const afterSnapshot = jest.fn();
+    let issueLease:
+      | ((lease: unknown, client: FenceOwnerClient) => void | Promise<void>)
+      | undefined;
+    let callCount = 0;
+    const clientInstruction = jest.fn(
+      (_name: string, params: { readonly kind: string }) => {
+        callCount += 1;
+        // Call 1: initial lease snapshot succeeds.
+        // Call 2: change fails (stale epoch).
+        // Call 3: immediate recovery snapshot also fails transiently.
+        // Call 4: periodic keepObserved check republishes snapshot and succeeds.
+        if (callCount === 2 && params.kind === 'change') {
+          return Promise.reject(new Error('stale epoch'));
+        }
+        if (callCount === 3 && params.kind === 'snapshot') {
+          return Promise.reject(new Error('transient recovery snapshot error'));
+        }
+        return Promise.resolve<CoreMutationFencePublishResult>({
+          acknowledged: true,
+          epoch: callCount,
+        });
+      },
+    );
+    const client: FenceOwnerClient = {
+      manifest: {
+        schemaRevisions: new Map([['core.mutationFence.publish', 3]]),
+      },
+      instruction: clientInstruction,
+      openStream: jest.fn(() =>
+        Promise.resolve({ close: (): void => undefined }),
+      ),
+    };
+    const abort = new AbortController();
+    const session: FenceOwnerSession = {
+      signal: abort.signal,
+      client,
+      lease: {
+        register: (_key, issue) => {
+          issueLease = issue;
+          return (): void => undefined;
+        },
+      },
+    };
+    const publisher = createSplitLockFencePublisher({
+      ownerPossible: () => true,
+      ownerSession: () => Promise.resolve(session),
+      isOwnerUnavailable: () => false,
+      locks: () => [],
+      onFenceReady,
+      afterSnapshot,
+      retryInitialMs: 5,
+    });
+    publisher.observe(session);
+    await issueLease?.({}, client);
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(onFenceReady).toHaveBeenCalledTimes(1);
+    expect(afterSnapshot).toHaveBeenCalledTimes(1);
+
+    await expect(
+      publisher.confirmHold(
+        { workspaceId: PROJECT, worktreeId: WORKTREE },
+        'dataCleanup',
+      ),
+    ).rejects.toThrow('stale epoch');
+    // Allow immediate recovery snapshot (call 3) to reject and clear in-flight state.
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(callCount).toBe(3);
+    expect(onFenceReady).toHaveBeenCalledTimes(1);
+    expect(afterSnapshot).toHaveBeenCalledTimes(1);
+
+    // Periodic observation rechecks the live client and republishes snapshot (call 4).
+    const stop = new AbortController();
+    const keep = publisher.keepObserved(stop.signal);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    stop.abort();
+    await keep;
+
+    expect(callCount).toBe(4);
+    expect(onFenceReady).toHaveBeenCalledTimes(2);
+    expect(afterSnapshot).toHaveBeenCalledTimes(2);
+    abort.abort();
+  });
+
+  it('keeps daemon dataCleanup and local layout-mode write holds active after deferred cleanup until the enclosing LocalFenceHolder ends', async () => {
+    const { panelLayoutModePersistenceStore } =
+      await import('../../panels/layout-mode-persistence');
+    let remoteHeld = false;
+    let releasedCount = 0;
+    undoConfirmer = setWorkspaceTargetHoldConfirmer((_project, _wt, hold) => {
+      if (hold === 'dataCleanup') {
+        remoteHeld = true;
+      }
+      return Promise.resolve(() => {
+        if (hold === 'dataCleanup') {
+          remoteHeld = false;
+          releasedCount += 1;
+        }
+      });
+    });
+    await runAsLocalFenceHolder(async () => {
+      await cleanupPersistedWorktreeData(PROJECT, WORKTREE, {
+        deferLocalWatcherCancellationCommit: true,
+      });
+      // After metadata purge completes (before canonical row removal), BOTH
+      // the daemon dataCleanup fence and local mode-write exclusion stay held.
+      expect(remoteHeld).toBe(true);
+      expect(releasedCount).toBe(0);
+      await expect(
+        panelLayoutModePersistenceStore.save(PROJECT, WORKTREE, 'minimal'),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'failed_precondition',
+          retry: { kind: 'never' },
+        },
+      });
+    });
+    // Once the enclosing LocalFenceHolder exits (after row removal), both
+    // holds release cleanly.
+    expect(remoteHeld).toBe(false);
+    expect(releasedCount).toBe(1);
+  });
+
+  it('removes a late panel-layout-mode.json file during sweepPendingWorktreeDataPurges', async () => {
+    const modeFile = join(
+      root,
+      'workspaces',
+      PROJECT,
+      'worktree-data',
+      WORKTREE,
+      'panel-layout-mode.json',
+    );
+    mkdirSync(join(root, 'workspaces', PROJECT, 'worktree-data', WORKTREE), {
+      recursive: true,
+    });
+    writeFileSync(
+      modeFile,
+      JSON.stringify({ version: 1, mode: 'minimal' }),
+      'utf8',
+    );
+    await queueWorktreeDataPurge({ projectId: PROJECT, worktreeId: WORKTREE });
+    listWorktrees([LIVE]);
+    const events: string[] = [];
+    recordingConfirmer(events);
+    await sweepPendingWorktreeDataPurges(listedPage);
+    expect(existsSync(modeFile)).toBe(false);
+    await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+  });
+
+  it('holds both local mode-write exclusion and daemon dataCleanup fence through row removal during rollbackWorkEntryWithCleanupHolds', async () => {
+    const { panelLayoutModePersistenceStore } =
+      await import('../../panels/layout-mode-persistence');
+    undoConfirmer = setWorkspaceTargetHoldConfirmer(() =>
+      Promise.reject(new Error('The fence was not confirmed in time.')),
+    );
+    let sawSaveRejectedDuringRowRemoval = false;
+    await rollbackWorkEntryWithCleanupHolds(PROJECT, WORKTREE, async () => {
+      await expect(
+        panelLayoutModePersistenceStore.save(PROJECT, WORKTREE, 'minimal'),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'failed_precondition',
+          retry: { kind: 'never' },
+        },
+      });
+      sawSaveRejectedDuringRowRemoval = true;
+    });
+    expect(sawSaveRejectedDuringRowRemoval).toBe(true);
+  });
+
+  it('defers and sweeps late panel-layout-mode.json for a Cowork Work Entry (including the final entry) when remote fence confirmation times out', async () => {
+    const coworkProject = 'cowork-deferred-mode';
+    const deletedEntry = 'entry-deleted';
+    registerWorkspaceTypes(new Map([[coworkProject, 'cowork']]));
+    const coworkDir = join(root, 'workspaces', coworkProject);
+    mkdirSync(coworkDir, { recursive: true });
+    undoConfirmer = setWorkspaceTargetHoldConfirmer(() =>
+      Promise.reject(new Error('The fence was not confirmed in time.')),
+    );
+    const release = await holdWorktreeDataForCleanup(
+      coworkProject,
+      deletedEntry,
+    );
+    release();
+    // Simulate a delayed daemon mkdir + rename landing after the timed-out hold.
+    const lateDir = join(coworkDir, 'worktree-data', deletedEntry);
+    const lateModeFile = join(lateDir, 'panel-layout-mode.json');
+    mkdirSync(lateDir, { recursive: true });
+    writeFileSync(
+      lateModeFile,
+      JSON.stringify({ version: 1, mode: 'minimal' }),
+      'utf8',
+    );
+    undoConfirmer();
+
+    // Missing work-entries.json proves nothing: sweep keeps both file and queue entry.
+    const missingEvents: string[] = [];
+    recordingConfirmer(missingEvents);
+    await sweepPendingWorktreeDataPurges(listedPage);
+    expect(missingEvents).toEqual([]);
+    expect(existsSync(lateModeFile)).toBe(true);
+    await expect(pendingWorktreeDataPurges()).resolves.toEqual([
+      expect.objectContaining({
+        projectId: coworkProject,
+        worktreeId: deletedEntry,
+        includePanelLayoutMode: true,
+      }),
+    ]);
+
+    // Deleting the final Work Entry writes a validated empty registry
+    // (`entries: []`); sweep confirms dataCleanup and removes the late file.
+    writeFileSync(
+      join(coworkDir, 'work-entries.json'),
+      JSON.stringify({ version: 1, entries: [] }),
+      'utf8',
+    );
+    const events: string[] = [];
+    recordingConfirmer(events);
+    await sweepPendingWorktreeDataPurges(listedPage);
+    expect(events[0]).toMatch(
+      `hold dataCleanup ${coworkProject}/${deletedEntry}`,
+    );
+    expect(existsSync(lateModeFile)).toBe(false);
+    await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+  });
+
+  it('sweeps a deferred Cowork final-entry purge on the first owner snapshot when the workspace type cache is empty', async () => {
+    const coworkProject = 'cowork-cold-start-purge';
+    const deletedEntry = 'entry-final';
+    const coworkDir = join(root, 'workspaces', coworkProject);
+    const lateDir = join(coworkDir, 'worktree-data', deletedEntry);
+    const lateModeFile = join(lateDir, 'panel-layout-mode.json');
+    mkdirSync(lateDir, { recursive: true });
+    writeFileSync(
+      lateModeFile,
+      JSON.stringify({ version: 1, mode: 'minimal' }),
+      'utf8',
+    );
+    writeFileSync(
+      join(coworkDir, 'work-entries.json'),
+      JSON.stringify({ version: 1, entries: [] }),
+      'utf8',
+    );
+    await queueWorktreeDataPurge({
+      projectId: coworkProject,
+      worktreeId: deletedEntry,
+      includePanelLayoutMode: true,
+    });
+
+    // Simulate restart before sidebar load: workspace type cache is empty.
+    // First check fail-closed behavior when workspaces.json is unreadable.
+    const indexPath = getWorkspaceIndexFilePath();
+    mkdirSync(dirname(indexPath), { recursive: true });
+    writeFileSync(indexPath, '{not valid json', 'utf8');
+    registerWorkspaceTypes(new Map());
+    const unreadableEvents: string[] = [];
+    recordingConfirmer(unreadableEvents);
+    await sweepPendingWorktreeDataPurges(listedPage);
+    expect(unreadableEvents).toEqual([]);
+    expect(existsSync(lateModeFile)).toBe(true);
+    await expect(pendingWorktreeDataPurges()).resolves.toHaveLength(1);
+
+    // Durable Cowork workspace index row present with empty in-memory cache:
+    // the very first owner snapshot sweep resolves the Cowork type from disk,
+    // reads the validated empty work-entries.json, and removes the mode file.
+    writeFileSync(
+      indexPath,
+      JSON.stringify({
+        version: 1,
+        workspaces: [
+          {
+            id: coworkProject,
+            name: 'Cowork',
+            type: 'cowork',
+            color: 'blue',
+            collapsed: false,
+            order: 0,
+          },
+        ],
+      }),
+      'utf8',
+    );
+    registerWorkspaceTypes(new Map());
+    const events: string[] = [];
+    recordingConfirmer(events);
+    let issueLease:
+      | ((lease: unknown, client: FenceOwnerClient) => void | Promise<void>)
+      | undefined;
+    let sweepPromise: Promise<void> | undefined;
+    const ownerClient: FenceOwnerClient = {
+      manifest: {
+        schemaRevisions: new Map([['core.mutationFence.publish', 3]]),
+      },
+      instruction: jest.fn(() =>
+        Promise.resolve<CoreMutationFencePublishResult>({
+          acknowledged: true,
+          epoch: 1,
+        }),
+      ),
+      openStream: jest.fn(() =>
+        Promise.resolve({ close: (): void => undefined }),
+      ),
+    };
+    const abort = new AbortController();
+    const session: FenceOwnerSession = {
+      signal: abort.signal,
+      client: ownerClient,
+      lease: {
+        register: (_key, issue) => {
+          issueLease = issue;
+          return (): void => undefined;
+        },
+      },
+    };
+    const publisher = createSplitLockFencePublisher({
+      ownerPossible: () => true,
+      ownerSession: () => Promise.resolve(session),
+      isOwnerUnavailable: () => false,
+      locks: () => [],
+      afterSnapshot: () => {
+        sweepPromise = sweepPendingWorktreeDataPurges(listedPage);
+      },
+    });
+    publisher.observe(session);
+    try {
+      await issueLease?.({}, ownerClient);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(sweepPromise).toBeDefined();
+      await sweepPromise;
+    } finally {
+      abort.abort();
+    }
+    expect(events[0]).toMatch(
+      `hold dataCleanup ${coworkProject}/${deletedEntry}`,
+    );
+    expect(existsSync(lateModeFile)).toBe(false);
+    await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+  });
+
+  it('keeps the purge queued when handle-relative mode-file unlink is unavailable or detects a changed directory', async () => {
+    const modeFile = join(
+      root,
+      'workspaces',
+      PROJECT,
+      'worktree-data',
+      WORKTREE,
+      'panel-layout-mode.json',
+    );
+    mkdirSync(dirname(modeFile), { recursive: true });
+    writeFileSync(
+      modeFile,
+      JSON.stringify({ version: 1, mode: 'minimal' }),
+      'utf8',
+    );
+    await queueWorktreeDataPurge({ projectId: PROJECT, worktreeId: WORKTREE });
+    listWorktrees([LIVE]);
+    const events: string[] = [];
+    recordingConfirmer(events);
+
+    // Unavailable handle-relative helper refuses path-based unlink and retains the queue entry.
+    setPanelLayoutModeFolderCommitForTests('unavailable');
+    await expect(sweepPendingWorktreeDataPurges(listedPage)).rejects.toThrow(
+      'Some deleted worktree data could not be removed again.',
+    );
+    expect(existsSync(modeFile)).toBe(true);
+    await expect(pendingWorktreeDataPurges()).resolves.toHaveLength(1);
+
+    // Directory/entry identity mismatch also refuses unlink and retains the queue entry.
+    setPanelLayoutModeFolderCommitForTests(() => {
+      throw Object.assign(new Error('Memory folder commit refused.'), {
+        code: 'ERR_MEMORY_FOLDER_CHANGED',
+      });
+    });
+    await expect(sweepPendingWorktreeDataPurges(listedPage)).rejects.toThrow(
+      'Some deleted worktree data could not be removed again.',
+    );
+    expect(existsSync(modeFile)).toBe(true);
+    await expect(pendingWorktreeDataPurges()).resolves.toHaveLength(1);
+  });
+
+  it('retains a concurrently upgraded Cowork purge entry when a sweep drops an older unflagged copy', async () => {
+    const coworkProject = 'cowork-upgraded-purge';
+    const deletedEntry = 'entry-upgraded';
+    registerWorkspaceTypes(new Map([[coworkProject, 'cowork']]));
+    const coworkDir = join(root, 'workspaces', coworkProject);
+    const lateDir = join(coworkDir, 'worktree-data', deletedEntry);
+    const lateModeFile = join(lateDir, 'panel-layout-mode.json');
+    mkdirSync(lateDir, { recursive: true });
+    writeFileSync(
+      join(coworkDir, 'work-entries.json'),
+      JSON.stringify({ version: 1, entries: [] }),
+      'utf8',
+    );
+    writeFileSync(
+      lateModeFile,
+      JSON.stringify({ version: 1, mode: 'minimal' }),
+      'utf8',
+    );
+
+    // Seed an older unflagged entry for the Cowork Work Entry.
+    await queueWorktreeDataPurge({
+      projectId: coworkProject,
+      worktreeId: deletedEntry,
+    });
+    // Start sweeping while concurrently upgrading the entry with
+    // includePanelLayoutMode: true before the sweep finishes dropping it.
+    const sweepPromise = sweepPendingWorktreeDataPurges(listedPage);
+    await queueWorktreeDataPurge({
+      projectId: coworkProject,
+      worktreeId: deletedEntry,
+      includePanelLayoutMode: true,
+    });
+    await sweepPromise;
+
+    // The upgraded entry must remain queued so the next sweep confirms the
+    // hold and removes the late panel-layout-mode.json.
+    await expect(pendingWorktreeDataPurges()).resolves.toEqual([
+      expect.objectContaining({
+        projectId: coworkProject,
+        worktreeId: deletedEntry,
+        includePanelLayoutMode: true,
+      }),
+    ]);
+    const events: string[] = [];
+    recordingConfirmer(events);
+    await sweepPendingWorktreeDataPurges(listedPage);
+    expect(events[0]).toMatch(
+      `hold dataCleanup ${coworkProject}/${deletedEntry}`,
+    );
+    expect(existsSync(lateModeFile)).toBe(false);
+    await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+  });
+
+  it('reads strict work-entries.json through a symlinked data root while still rejecting symlinked registry files beneath it', async () => {
+    const { readExistingWorkEntriesFileStrict } =
+      await import('../cowork-work-entries-file');
+    const scratch = mkdtempSync(join(tmpdir(), 'canopy-strict-registry-link-'));
+    const realRoot = join(scratch, 'real-data');
+    const linkRoot = join(scratch, 'link-data');
+    const coworkProject = 'cowork-symlink-root';
+    const coworkDir = join(realRoot, 'workspaces', coworkProject);
+    mkdirSync(coworkDir, { recursive: true });
+    symlinkSync(realRoot, linkRoot, 'dir');
+    const previousDataDir = process.env.CANOPY_DATA_DIR;
+    process.env.CANOPY_DATA_DIR = linkRoot;
+    try {
+      const registryPath = join(coworkDir, 'work-entries.json');
+      writeFileSync(
+        registryPath,
+        JSON.stringify({ version: 1, entries: [] }),
+        'utf8',
+      );
+      await expect(
+        readExistingWorkEntriesFileStrict(coworkProject),
+      ).resolves.toEqual({ version: 1, entries: [], byId: new Map() });
+
+      // Replace work-entries.json with a symlink below the canonical root.
+      rmSync(registryPath);
+      const outsideRegistry = join(scratch, 'outside-work-entries.json');
+      writeFileSync(
+        outsideRegistry,
+        JSON.stringify({ version: 1, entries: [] }),
+        'utf8',
+      );
+      symlinkSync(outsideRegistry, registryPath);
+      await expect(
+        readExistingWorkEntriesFileStrict(coworkProject),
+      ).rejects.toThrow(/Path refused: symbolic-link/);
+    } finally {
+      if (previousDataDir === undefined) {
+        delete process.env.CANOPY_DATA_DIR;
+      } else {
+        process.env.CANOPY_DATA_DIR = previousDataDir;
+      }
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  it('completes committed cleanup under local write exclusion on mode outbox EIO and releases code-graph fence if holdForCleanup throws', async () => {
+    const readRunner = await import('../../code-graph/read-runner');
+    const modePersistence =
+      await import('../../panels/layout-mode-persistence');
+    const originalFence = readRunner.fenceCodeGraphReads;
+    let releasedCount = 0;
+    const fenceSpy = jest
+      .spyOn(readRunner, 'fenceCodeGraphReads')
+      .mockImplementation((key: string) => {
+        const release = originalFence(key);
+        return (): void => {
+          releasedCount += 1;
+          release();
+        };
+      });
+    try {
+      // Committed sidecar cleanup (e.g. Code-worktree archive after Git
+      // quarantine or external removal) must not abort on a transient mode
+      // outbox EIO; it holds local exclusion, drains writes, and retires the
+      // key in memory so cleanup and canonical row removal still finish.
+      modePersistence.panelLayoutModePersistenceStore.resetForTests({
+        preserveDiskOutbox: true,
+      });
+      modePersistence.setModeOutboxRawReaderForTests(() =>
+        Promise.reject(Object.assign(new Error('EIO'), { code: 'EIO' })),
+      );
+      await expect(
+        cleanupPersistedWorktreeData(PROJECT, WORKTREE),
+      ).resolves.toEqual([]);
+      expect(fenceSpy).toHaveBeenCalledWith(`${PROJECT}/${WORKTREE}`);
+      expect(releasedCount).toBe(1);
+
+      // If holdForCleanup ever rejects unexpectedly, the code-graph reader
+      // fence must still be released.
+      const holdSpy = jest
+        .spyOn(
+          modePersistence.panelLayoutModePersistenceStore,
+          'holdForCleanup',
+        )
+        .mockRejectedValueOnce(new Error('Unexpected hold failure'));
+      try {
+        await expect(
+          cleanupPersistedWorktreeData(PROJECT, WORKTREE),
+        ).rejects.toThrow(/Unexpected hold failure/);
+        expect(releasedCount).toBe(2);
+      } finally {
+        holdSpy.mockRestore();
+      }
+    } finally {
+      modePersistence.setModeOutboxRawReaderForTests(null);
+      fenceSpy.mockRestore();
+    }
+  });
+
+  it('rollbackWorkEntryWithCleanupHolds still removes the published row and purges metadata under local write exclusion when the mode outbox hits EIO', async () => {
+    const modePersistence =
+      await import('../../panels/layout-mode-persistence');
+    const { rollbackWorkEntryWithCleanupHolds } =
+      await import('../worktree-data-cleanup');
+    const { getWorktreeDataDir } = await import('../paths');
+    const metadataDir = getWorktreeDataDir(PROJECT, WORKTREE);
+    mkdirSync(metadataDir, { recursive: true });
+    writeFileSync(
+      join(metadataDir, 'panel-layout-mode.json'),
+      JSON.stringify({ version: 1, mode: 'minimal' }),
+      'utf8',
+    );
+    modePersistence.panelLayoutModePersistenceStore.resetForTests({
+      preserveDiskOutbox: true,
+    });
+    modePersistence.setModeOutboxRawReaderForTests(() =>
+      Promise.reject(Object.assign(new Error('EIO'), { code: 'EIO' })),
+    );
+    let saveBlockedDuringRowRemoval = false;
+    const removeRow = jest.fn(async () => {
+      await expect(
+        modePersistence.panelLayoutModePersistenceStore.save(
+          PROJECT,
+          WORKTREE,
+          'minimal',
+        ),
+      ).rejects.toMatchObject({
+        payload: { kind: 'failed_precondition', retry: { kind: 'never' } },
+      });
+      saveBlockedDuringRowRemoval = true;
+    });
+    try {
+      await rollbackWorkEntryWithCleanupHolds(PROJECT, WORKTREE, removeRow);
+      expect(removeRow).toHaveBeenCalledTimes(1);
+      expect(saveBlockedDuringRowRemoval).toBe(true);
+      expect(existsSync(metadataDir)).toBe(false);
+
+      // When cleanupPersistedWorktreeData rejects after both holds are acquired
+      // (e.g. watcher cancellation fails before metadata purge runs), rollback
+      // must queue a deferred purge with includePanelLayoutMode before removing
+      // the row so any remaining panel-layout-mode.json is swept later.
+      modePersistence.setModeOutboxRawReaderForTests(null);
+      mockCancelFails = true;
+      const lateEntryId = 'wt-rollback-cleanup-reject';
+      let purgesBeforeRowRemoval: Awaited<
+        ReturnType<typeof pendingWorktreeDataPurges>
+      > = [];
+      await rollbackWorkEntryWithCleanupHolds(
+        PROJECT,
+        lateEntryId,
+        async () => {
+          purgesBeforeRowRemoval = await pendingWorktreeDataPurges();
+        },
+      );
+      expect(purgesBeforeRowRemoval).toContainEqual(
+        expect.objectContaining({
+          projectId: PROJECT,
+          worktreeId: lateEntryId,
+          includePanelLayoutMode: true,
+        }),
+      );
+
+      // When cleanupPersistedWorktreeData resolves with warnings (e.g. the
+      // worktree metadata purge task fails inside runCleanupTasks), rollback
+      // must also queue a flagged deferred purge before removing the row.
+      mockCancelFails = false;
+      const { getWorktreeItemStore } = await import('../worktree-item-store');
+      const purgeSpy = jest
+        .spyOn(getWorktreeItemStore(), 'purge')
+        .mockRejectedValueOnce(new Error('EBUSY metadata purge'));
+      const warnedEntryId = 'wt-rollback-metadata-warning';
+      let purgesOnWarning: Awaited<
+        ReturnType<typeof pendingWorktreeDataPurges>
+      > = [];
+      try {
+        await rollbackWorkEntryWithCleanupHolds(
+          PROJECT,
+          warnedEntryId,
+          async () => {
+            purgesOnWarning = await pendingWorktreeDataPurges();
+          },
+        );
+      } finally {
+        purgeSpy.mockRestore();
+      }
+      expect(purgesOnWarning).toContainEqual(
+        expect.objectContaining({
+          projectId: PROJECT,
+          worktreeId: warnedEntryId,
+          includePanelLayoutMode: true,
+        }),
+      );
+    } finally {
+      mockCancelFails = false;
+      modePersistence.setModeOutboxRawReaderForTests(null);
+    }
+  });
+
+  it('archiveWorkEntry and deleteWorkEntry abort cleanly on mode outbox EIO before capturing an archive or draining telemetry', async () => {
+    const modePersistence =
+      await import('../../panels/layout-mode-persistence');
+    const archiveCapture = await import('../archived-container-capture');
+    const telemetrySync = await import('../../services/telemetry-sync-service');
+    const { archiveWorkEntry } = await import('../work-entry-archive');
+    const { deleteWorkEntry } = await import('../work-entry-delete');
+    const { readExistingWorkEntriesFileStrict } =
+      await import('../cowork-work-entries-file');
+    const { getDataDir } = await import('../paths');
+    const coworkWs = 'cowork-default';
+    const entryId = '33333333-3333-4333-8333-333333333333';
+    registerWorkspaceTypes(new Map([[coworkWs, 'cowork']]));
+    const wsDir = join(getDataDir(), 'workspaces', coworkWs);
+    mkdirSync(wsDir, { recursive: true });
+    writeFileSync(
+      join(wsDir, 'work-entries.json'),
+      JSON.stringify({
+        version: 1,
+        entries: [
+          {
+            id: entryId,
+            title: 'Outbox EIO ordering test',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            updatedAt: '2026-01-01T00:00:00.000Z',
+            lastTouchedAt: '2026-01-01T00:00:00.000Z',
+          },
+        ],
+      }),
+      'utf8',
+    );
+    const captureSpy = jest.spyOn(
+      archiveCapture,
+      'captureWorkEntryArchivedContainer',
+    );
+    const drainSpy = jest.spyOn(
+      telemetrySync.getTelemetrySyncService(),
+      'drainWorktreeForDeletion',
+    );
+    try {
+      modePersistence.panelLayoutModePersistenceStore.resetForTests({
+        preserveDiskOutbox: true,
+      });
+      modePersistence.setModeOutboxRawReaderForTests(() =>
+        Promise.reject(Object.assign(new Error('EIO'), { code: 'EIO' })),
+      );
+      await expect(
+        archiveWorkEntry({ workspaceId: coworkWs, entryId }),
+      ).rejects.toThrow(/outbox/i);
+      expect(captureSpy).not.toHaveBeenCalled();
+      expect(drainSpy).not.toHaveBeenCalled();
+      expect(
+        (await readExistingWorkEntriesFileStrict(coworkWs))?.entries.map(
+          (entry) => entry.id,
+        ),
+      ).toEqual([entryId]);
+
+      await expect(
+        deleteWorkEntry({ workspaceId: coworkWs, entryId }),
+      ).rejects.toThrow(/outbox/i);
+      expect(captureSpy).not.toHaveBeenCalled();
+      expect(drainSpy).not.toHaveBeenCalled();
+      expect(
+        (await readExistingWorkEntriesFileStrict(coworkWs))?.entries.map(
+          (entry) => entry.id,
+        ),
+      ).toEqual([entryId]);
+
+      // When archive capture fails after suspendForCleanup succeeds, the queued
+      // creation-time layout mode seed MUST remain intact in memory and on disk
+      // so the still-live Work Entry does not lose its Minimal layout mode.
+      modePersistence.setModeOutboxRawReaderForTests(null);
+      modePersistence.panelLayoutModePersistenceStore.resetForTests();
+      mockLatched = true;
+      await expect(
+        modePersistence.panelLayoutModePersistenceStore.initialize(
+          coworkWs,
+          entryId,
+          'minimal',
+        ),
+      ).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      const outboxFile = join(getDataDir(), 'panel-layout-mode-outbox.json');
+      expect(existsSync(outboxFile)).toBe(true);
+      let loadErrorDuringSuspend: unknown;
+      captureSpy.mockImplementationOnce(async () => {
+        // A mode read while archive capture holds the reversible suspension
+        // must fail with a retryable unavailable error (not a permanent
+        // failed_precondition) so the mounted renderer still recovers if
+        // capture aborts and the queued Minimal seed later replays.
+        try {
+          await modePersistence.panelLayoutModePersistenceStore.load(
+            coworkWs,
+            entryId,
+          );
+        } catch (error) {
+          loadErrorDuringSuspend = error;
+        }
+        throw new Error('Archive disk full');
+      });
+      await expect(
+        archiveWorkEntry({ workspaceId: coworkWs, entryId }),
+      ).rejects.toThrow(/Archive disk full/);
+      expect(loadErrorDuringSuspend).toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          retry: { kind: 'same_request' },
+        },
+      });
+      expect(existsSync(outboxFile)).toBe(true);
+      captureSpy.mockRejectedValue(new Error('Archive disk full'));
+      await expect(
+        deleteWorkEntry({ workspaceId: coworkWs, entryId }),
+      ).rejects.toThrow(/Archive disk full/);
+      expect(existsSync(outboxFile)).toBe(true);
+
+      // Startup replay with an empty in-memory workspace type cache must still
+      // verify a persisted Cowork Work Entry against work-entries.json instead
+      // of pruning the durable Minimal seed as absent.
+      registerWorkspaceTypes(new Map());
+      modePersistence.panelLayoutModePersistenceStore.resetForTests({
+        preserveDiskOutbox: true,
+      });
+      await expect(
+        modePersistence.panelLayoutModePersistenceStore.load(coworkWs, entryId),
+      ).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      expect(existsSync(outboxFile)).toBe(true);
+
+      // A creation-time initialize() arriving while archive capture holds a
+      // reversible suspension must still record the pending seed so releasing
+      // the suspension after an aborted capture preserves Minimal mode.
+      modePersistence.panelLayoutModePersistenceStore.resetForTests();
+      let initErrorDuringSuspend: unknown;
+      captureSpy.mockImplementationOnce(async () => {
+        try {
+          await modePersistence.panelLayoutModePersistenceStore.initialize(
+            coworkWs,
+            entryId,
+            'minimal',
+          );
+        } catch (error) {
+          initErrorDuringSuspend = error;
+        }
+        throw new Error('Archive disk full');
+      });
+      await expect(
+        archiveWorkEntry({ workspaceId: coworkWs, entryId }),
+      ).rejects.toThrow(/Archive disk full/);
+      expect(initErrorDuringSuspend).toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          retry: { kind: 'same_request' },
+        },
+      });
+      expect(existsSync(outboxFile)).toBe(true);
+    } finally {
+      mockLatched = false;
+      modePersistence.setModeOutboxRawReaderForTests(null);
+      modePersistence.panelLayoutModePersistenceStore.resetForTests();
+      captureSpy.mockRestore();
+      drainSpy.mockRestore();
+    }
+  });
+
+  it('readExistingWorkEntryIdentityStrict resolves present and absent entries in registries exceeding the cache budget', async () => {
+    const { getDataDir } = await import('../paths');
+    const coworkWs = 'ws-large-cowork-registry';
+    const wsDir = join(getDataDir(), 'workspaces', coworkWs);
+    mkdirSync(wsDir, { recursive: true });
+    const registryPath = join(wsDir, 'work-entries.json');
+    const createdAt = '2026-01-01T00:00:00.000Z';
+    const rowCount = 17_000;
+    const rows: string[] = [];
+    for (let i = 0; i < rowCount; i += 1) {
+      rows.push(
+        `{"id":"entry-${String(i)}","createdAt":"${createdAt}","title":"t"}`,
+      );
+    }
+    writeFileSync(
+      registryPath,
+      `{"version":1,"entries":[${rows.join(',')}]}`,
+      'utf8',
+    );
+    const {
+      readExistingWorkEntryIdentityStrict,
+      __resetWorkEntryFileCachesForTests,
+    } = await import('../cowork-work-entries-file');
+    __resetWorkEntryFileCachesForTests();
+
+    const [presentResult, absentResult] = await Promise.all([
+      readExistingWorkEntryIdentityStrict(
+        coworkWs,
+        `entry-${String(rowCount - 1)}`,
+      ),
+      readExistingWorkEntryIdentityStrict(coworkWs, 'entry-not-present'),
+    ]);
+    expect(presentResult).toEqual({ status: 'present', createdAt });
+    expect(absentResult).toEqual({ status: 'absent' });
+
+    // A corrupt row near the tail must still fail closed even past the cache cap.
+    rows[rowCount - 1] =
+      `{"id":"entry-${String(rowCount - 1)}","createdAt":123,"title":"t"}`;
+    writeFileSync(
+      registryPath,
+      `{"version":1,"entries":[${rows.join(',')}]}`,
+      'utf8',
+    );
+    await expect(
+      readExistingWorkEntryIdentityStrict(coworkWs, 'entry-0'),
+    ).rejects.toThrow(/Invalid work entries registry/);
+  });
+});

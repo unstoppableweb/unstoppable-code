@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isArchivedContainerManifest } from '@canopy/desktop-shared/lib/archived-container-contracts';
 import { deleteRoutedCliWorktree } from '@canopy/desktop-shared/node/w5-routed-writes/worktree-delete';
+import { refuseAbandonedWorktreeCreation } from '@canopy/desktop-shared/node/w5-routed-writes/worktree-create';
 import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
 import { W5_UNREACHABLE_READ_MESSAGE } from '@canopy/core-runtime/node/w5/file-store';
 import { toAppError } from '@canopy/protocol/app-errors';
@@ -15,9 +16,32 @@ import { installW5StoreSide } from './fixtures/w5-store-sides';
 import { installRoutedW5GoldenStore } from './fixtures/w5-routed-golden-store';
 import type * as WorkerTerminalModule from '../../terminal/worker-terminal';
 import type * as RoutedWorkerTerminalModule from '../../terminal/routed-worker-terminal';
+import type * as CompiledOwnership from '@canopy/core-runtime/storage/storage-ownership.generated';
+import type * as CreationRecoveryInspect from '@canopy/core-runtime/node/worktree/creation-recovery-inspect';
+import type * as WorktreeCreateRecovery from '../worktree-create-recovery';
 
 // Keep the real worker, PTY and cwd resolver; isolate host accounting and shell
 // configuration from the developer's environment.
+// The in-process preferences store under legacy rows, as a build before the
+// flip has them; the compiled rows make the daemon the writer (CAN-8422).
+jest.mock('@canopy/core-runtime/storage/storage-ownership.generated', () => {
+  const actual = jest.requireActual<typeof CompiledOwnership>(
+    '@canopy/core-runtime/storage/storage-ownership.generated',
+  );
+  return {
+    ...actual,
+    STORAGE_OWNERSHIP: actual.STORAGE_OWNERSHIP.map((row) =>
+      row.id === 'preferences'
+        ? {
+            ...row,
+            transitionOwner: 'legacy' as const,
+            currentWriters: ['electron_main' as const],
+          }
+        : row,
+    ),
+  };
+});
+
 jest.mock('../../terminal/worker-terminal', () => {
   const actual = jest.requireActual<typeof WorkerTerminalModule>(
     '../../terminal/worker-terminal',
@@ -47,7 +71,14 @@ jest.mock('../../terminal/worker-terminal', () => {
 });
 import type * as IdentityTestHost from '@canopy/desktop-shared/node/w5-routed-writes/__tests__/fixtures/w5-test-commit-log-host';
 import type { W5CommitLogHost } from '@canopy/core-runtime/node/w5/commit-log-host';
-import type { W5CommitLogFileStore } from '../w5-commit-log-file-store';
+import {
+  withW5Commit,
+  type W5CommitLogFileStore,
+} from '../w5-commit-log-file-store';
+import { runKeyedW5Operation } from '../w5-keyed-operation';
+import { worktreeCreationKeyedRequest } from '@canopy/core-runtime/node/worktree/create-orchestration';
+import type { W5KeyedOperationInput } from '@canopy/core-runtime/node/w5/keyed-operation';
+import { z } from 'zod';
 jest.mock('node:worker_threads', () =>
   jest
     .requireActual<
@@ -114,7 +145,35 @@ import {
   type WorkspaceConfigFile,
   type WorkspaceReadinessIssue,
 } from '@canopy/desktop-shared/types';
-import { worktreeRowFor } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import {
+  worktreeIdForSavedReference,
+  worktreeRowFor,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import { readWorktreeRowIdentity } from '@canopy/core-runtime/node/w5/worktree-identity';
+import {
+  CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS,
+  CoreW5MaintenanceDecisionResultSchema,
+  CoreW5MaintenanceDecisionSchema,
+  CoreWorktreeCreateResultSchema,
+} from '@canopy/protocol/canopy-core/core';
+import { W5RecoveryReasonSchema } from '@canopy/protocol/remote-control/shell';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { toCoreLifecycleWireError } from '@canopy/core-runtime/node/workspace/lifecycle-wire-errors';
+import { toW5RecordWireError } from '@canopy/core-runtime/node/w5/record-port/authority';
+import { W5CommitRefusedError } from '@canopy/core-runtime/node/w5/commit-log/errors';
+import { W5_COMMIT_LOG_SCHEMA_VERSION } from '@canopy/core-runtime/node/w5/commit-log/schema-version';
+import type { W5Diagnosis } from '@canopy/core-runtime/node/w5/maintenance-diagnosis';
+import {
+  readW5MaintenanceDecisions,
+  refuseW5MaintenanceDecisions,
+  runW5MaintenanceDecisions,
+  type W5MaintenanceDecisionHost,
+} from '@canopy/core-runtime/node/w5/maintenance-decisions';
+import {
+  projectW5WorktreeCreationOutcome,
+  W5_STORED_OUTCOME_VERSION,
+  W5OutcomeDecodeError,
+} from '@canopy/core-runtime/node/w5/stored-outcome-projection';
 import {
   getSidebarItemGroupsFilePath,
   getArchivedContainerManifestPath,
@@ -151,6 +210,7 @@ import { createDesktopRuntime } from '../../canopy-runtime/desktop-runtime';
 import {
   createWorktreeFromSelection,
   projectWorktreeCreationRecord,
+  replaySavedCreation,
   type WorktreeCreationRecord,
 } from '../worktree-creation';
 import {
@@ -1571,6 +1631,289 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
             idempotencyKey: 'missing-base',
           }),
         ).rejects.toThrow('was not found');
+        expect(await routedStore.readReservations()).toEqual([]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    // CAN-7263: a key's replay decodes every receipt shape the decoder before
+    // create-abandoned accepted, with the same result. A receipt saved before
+    // UUID ids is projected as that decoder projected it.
+    const legacyCreatedAt = '2026-10-01T00:00:00.000Z';
+    const legacyId = (): string => {
+      const listed = worktreeIdForSavedReference(SINGLE, 'legacy-saved');
+      return listed !== 'legacy-saved'
+        ? listed
+        : (readWorktreeRowIdentity(SINGLE, 1, {
+            id: 'legacy-saved',
+            createdAt: legacyCreatedAt,
+          })?.uuid ?? 'legacy-saved');
+    };
+    const record = (
+      worktreeId: string,
+      branchName: string,
+    ): WorktreeCreationRecord => ({
+      worktreeId,
+      branchName,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      setupPhase: 'git-ready',
+      trackedBaseBranch: null,
+      trackedRepoBaseBranches: {},
+      includedRepoIds: null,
+    });
+    const repairIssues = [
+      {
+        code: 'missing-gitignore',
+        message: 'Missing .gitignore',
+        blocking: false,
+      },
+    ];
+    it.each([
+      {
+        shape: 'created single-repo',
+        workspaceId: SINGLE,
+        kind: 'single-repo',
+        saved: {
+          status: 'created',
+          workspaceKind: 'single-repo',
+          record: record('saved-single', 'saved-single-branch'),
+          response: {
+            id: 'saved-single',
+            displayName: 'maple',
+            branchName: 'saved-single-branch',
+            createdAt: '2026-12-01T00:00:00.000Z',
+            setupPhase: 'git-ready',
+            trackedBaseBranch: null,
+          },
+        },
+        expected: null,
+      },
+      {
+        shape: 'created multi-repo',
+        workspaceId: MULTI,
+        kind: 'multi-repo',
+        saved: {
+          status: 'created',
+          workspaceKind: 'multi-repo',
+          record: record('saved-multi', 'saved-multi-branch'),
+          response: {
+            id: 'saved-multi',
+            displayName: 'birch',
+            branchName: 'saved-multi-branch',
+            createdAt: '2026-12-01T00:00:00.000Z',
+            setupPhase: 'git-ready',
+            trackedRepoBaseBranches: { api: 'main' },
+          },
+        },
+        expected: null,
+      },
+      {
+        shape: 'needs-repair',
+        workspaceId: MULTI,
+        kind: 'multi-repo',
+        saved: {
+          status: 'needs-repair',
+          workspaceKind: 'multi-repo',
+          worktreeId: 'saved-repair',
+          branchName: 'saved-repair-branch',
+          repairIssues,
+          response: {
+            id: 'saved-repair',
+            displayName: 'cedar',
+            branchName: 'saved-repair-branch',
+            needsRepair: true,
+            repairIssues,
+          },
+        },
+        expected: null,
+      },
+      {
+        shape: 'created before UUID ids',
+        workspaceId: SINGLE,
+        kind: 'single-repo',
+        saved: {
+          status: 'created',
+          workspaceKind: 'single-repo',
+          record: {
+            ...record('legacy-saved', 'legacy-branch'),
+            createdAt: legacyCreatedAt,
+          },
+          response: {
+            id: 'legacy-saved',
+            branchName: 'legacy-branch',
+            createdAt: legacyCreatedAt,
+          },
+        },
+        expected: (): Record<string, unknown> => ({
+          status: 'created',
+          workspaceKind: 'single-repo',
+          record: {
+            ...record(legacyId(), 'legacy-branch'),
+            createdAt: legacyCreatedAt,
+          },
+          response: {
+            id: legacyId(),
+            displayName: 'legacy-saved',
+            branchName: 'legacy-branch',
+            createdAt: legacyCreatedAt,
+          },
+        }),
+      },
+    ] as const)(
+      'replays a saved $shape receipt as the decoder before create-abandoned did',
+      async ({ workspaceId, kind, saved, expected }) => {
+        const key = `saved-${kind}-${saved.status}-${saved.response.id}`;
+        await runKeyedW5Operation(
+          {
+            caller: 'desktop-host:worktree-selection',
+            operation: 'core.worktree.create',
+            idempotencyKey: key,
+            parameters: worktreeCreationKeyedRequest({ workspaceId }, kind),
+            isPreEffectRefusal: () => false,
+          },
+          () => undefined,
+          (binding) =>
+            withW5Commit({ ...binding, outcome: saved }, () =>
+              Promise.resolve(undefined),
+            ),
+        );
+        const rows = await readWorkspaceWorktrees(workspaceId);
+        await expect(
+          createWorktreeFromSelection({
+            workspaceId,
+            workspaceKind: kind,
+            branch: { kind: 'default' },
+            base: { kind: 'repository-default' },
+            idempotencyKey: key,
+          }),
+        ).resolves.toEqual(expected ? expected() : saved);
+        expect(await readWorkspaceWorktrees(workspaceId)).toEqual(rows);
+        expect(await routedStore.readReservations()).toEqual([]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    // CAN-7263: maintenance settled this key's held create as
+    // `create-abandoned`, a receipt-only commit under the reservation's own
+    // caller, operation and key. The key replays a refusal before any reserve
+    // or Git; an older build, whose decoder knows only created and
+    // needs-repair, fails closed the same way; a new key still creates.
+    it(
+      'replays a create abandoned by maintenance as a refusal, never a worktree',
+      async () => {
+        const request = {
+          workspaceId: SINGLE,
+          workspaceKind: 'single-repo',
+          branch: { kind: 'default' },
+          base: { kind: 'repository-default' },
+          idempotencyKey: 'abandoned-create',
+        } satisfies Parameters<typeof createWorktreeFromSelection>[0];
+        const input: W5KeyedOperationInput = {
+          caller: 'desktop-host:worktree-selection',
+          operation: 'core.worktree.create',
+          idempotencyKey: request.idempotencyKey,
+          parameters: worktreeCreationKeyedRequest(
+            { workspaceId: SINGLE },
+            'single-repo',
+          ),
+          isPreEffectRefusal: () => false,
+        };
+        await runKeyedW5Operation(
+          input,
+          () => undefined,
+          (binding) =>
+            withW5Commit(
+              {
+                ...binding,
+                outcome: {
+                  status: 'create-abandoned',
+                  workspaceKind: 'single-repo',
+                  branchName: 'kept-files',
+                },
+              },
+              () => Promise.resolve(undefined),
+            ),
+        );
+        expect(await routedStore.readReservations()).toEqual([]);
+        const rows = await readWorkspaceWorktrees(SINGLE);
+        const checkouts = await registeredWorktrees(singleRepo);
+
+        await expect(
+          createWorktreeFromSelection(request),
+        ).rejects.toMatchObject({
+          name: 'W5CommitRefusedError',
+          reason: 'create-abandoned',
+        });
+        expect(await readWorkspaceWorktrees(SINGLE)).toEqual(rows);
+        expect(await registeredWorktrees(singleRepo)).toEqual(checkouts);
+        expect(await routedStore.readReservations()).toEqual([]);
+
+        const olderDecoder = z.object({
+          status: z.enum(['created', 'needs-repair']),
+        });
+        const work = jest.fn(
+          (): Promise<never> =>
+            Promise.reject(new Error('An older build ran the create')),
+        );
+        await expect(
+          runKeyedW5Operation(
+            input,
+            (outcome) => olderDecoder.parse(outcome),
+            work,
+          ),
+        ).rejects.toThrow();
+        expect(work).not.toHaveBeenCalled();
+        expect(await routedStore.readReservations()).toEqual([]);
+
+        const created = await createWorktreeFromSelection({
+          ...request,
+          idempotencyKey: 'after-abandoned-create',
+        });
+        expect(created.status).toBe('created');
+        expect(await readWorkspaceWorktrees(SINGLE)).toHaveLength(
+          rows.length + 1,
+        );
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'replays a create abandoned with neither field as the same refusal',
+      async () => {
+        const request = {
+          workspaceId: SINGLE,
+          workspaceKind: 'single-repo',
+          branch: { kind: 'default' },
+          base: { kind: 'repository-default' },
+          idempotencyKey: 'abandoned-create-bare',
+        } satisfies Parameters<typeof createWorktreeFromSelection>[0];
+        await runKeyedW5Operation(
+          {
+            caller: 'desktop-host:worktree-selection',
+            operation: 'core.worktree.create',
+            idempotencyKey: request.idempotencyKey,
+            parameters: worktreeCreationKeyedRequest(
+              { workspaceId: SINGLE },
+              'single-repo',
+            ),
+            isPreEffectRefusal: () => false,
+          },
+          () => undefined,
+          (binding) =>
+            withW5Commit(
+              { ...binding, outcome: { status: 'create-abandoned' } },
+              () => Promise.resolve(undefined),
+            ),
+        );
+        const rows = await readWorkspaceWorktrees(SINGLE);
+
+        await expect(
+          createWorktreeFromSelection(request),
+        ).rejects.toMatchObject({
+          name: 'W5CommitRefusedError',
+          reason: 'create-abandoned',
+        });
+        expect(await readWorkspaceWorktrees(SINGLE)).toEqual(rows);
         expect(await routedStore.readReservations()).toEqual([]);
       },
       TEST_TIMEOUT_MS,
@@ -4595,4 +4938,547 @@ describe('launch repair of core.workspace.delete journals flagged only by the sk
     },
     TEST_TIMEOUT_MS,
   );
+});
+
+// CAN-7263 part A: a keyed worktree create that maintenance settled is stored
+// as `create-abandoned`. Its key replays a refusal, never a worktree, and an
+// older build fails closed on it. The stored form and the wire codes are
+// persistence and cross-version contracts; part B's host settles.
+describe('the create-abandoned receipt contract (CAN-7263)', () => {
+  const context = { workspaceId: 'workspace-a' };
+  const abandoned = {
+    status: 'create-abandoned',
+    workspaceKind: 'single-repo',
+    branchName: 'feature/kept-files',
+  };
+
+  describe('the stored create-abandoned outcome', () => {
+    // The production replays, desktop and CLI, decode through the same
+    // projection: a malformed settle is unreadable, never a clean refusal.
+    const replays = [
+      (stored: unknown): unknown =>
+        replaySavedCreation(context.workspaceId, stored),
+      (stored: unknown): unknown =>
+        refuseAbandonedWorktreeCreation(context.workspaceId, stored),
+    ];
+    const thrownBy = (run: () => unknown): unknown => {
+      try {
+        run();
+      } catch (error) {
+        return error;
+      }
+      throw new Error('Expected the replay to throw');
+    };
+
+    it('lets the CLI replay decode every other saved outcome', () => {
+      expect(
+        refuseAbandonedWorktreeCreation(context.workspaceId, {
+          status: 'created',
+        }),
+      ).toBeUndefined();
+    });
+
+    it('decodes with no worktree, with or without the version field', () => {
+      expect(projectW5WorktreeCreationOutcome(abandoned, context)).toEqual({
+        status: 'create-abandoned',
+        branchName: 'feature/kept-files',
+      });
+      expect(
+        projectW5WorktreeCreationOutcome(
+          { ...abandoned, workspaceKind: 'multi-repo', version: 1 },
+          context,
+        ),
+      ).toEqual({
+        status: 'create-abandoned',
+        branchName: 'feature/kept-files',
+      });
+    });
+
+    it.each([
+      ['neither field', { status: 'create-abandoned' }],
+      [
+        'no branch',
+        { status: 'create-abandoned', workspaceKind: 'multi-repo' },
+      ],
+      [
+        'no kind',
+        { status: 'create-abandoned', branchName: 'feature/kept-files' },
+      ],
+    ])(
+      'decodes a settle that recorded %s, with no branchName key it lacks',
+      (_case, stored) => {
+        const projected = projectW5WorktreeCreationOutcome(stored, context);
+        expect(projected).toStrictEqual(
+          'branchName' in stored
+            ? { status: 'create-abandoned', branchName: stored.branchName }
+            : { status: 'create-abandoned' },
+        );
+        for (const replay of replays)
+          expect(thrownBy(() => replay(stored))).toMatchObject({
+            name: 'W5CommitRefusedError',
+            reason: 'create-abandoned',
+          });
+      },
+    );
+
+    it.each([
+      ['names a worktree', { ...abandoned, worktreeId: 'w-1' }],
+      ['carries a record', { ...abandoned, record: { worktreeId: 'w-1' } }],
+      ['carries a response', { ...abandoned, response: { id: 'w-1' } }],
+      ['has a cowork kind', { ...abandoned, workspaceKind: 'cowork' }],
+      ['has a newer version', { ...abandoned, version: 2 }],
+    ])('is refused when it %s', (_case, stored) => {
+      expect(() => projectW5WorktreeCreationOutcome(stored, context)).toThrow(
+        W5OutcomeDecodeError,
+      );
+      for (const replay of replays)
+        expect(thrownBy(() => replay(stored))).toBeInstanceOf(
+          W5OutcomeDecodeError,
+        );
+    });
+
+    it('keeps the stored-outcome and commit-log versions (no downgrade bump)', () => {
+      expect(W5_STORED_OUTCOME_VERSION).toBe(1);
+      expect(W5_COMMIT_LOG_SCHEMA_VERSION).toBe(4);
+    });
+  });
+
+  describe("a create-abandoned key's replay refusal on the wire", () => {
+    const create =
+      CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS['core.worktree.create'];
+
+    it('is failed_precondition, never retried, coded createAbandoned', () => {
+      const wire = toCoreLifecycleWireError(
+        create,
+        'core.worktree',
+        new W5CommitRefusedError(
+          'create-abandoned',
+          'This create was abandoned and settled; its files were kept. Start a new create.',
+        ),
+      );
+      expect(wire).toBeInstanceOf(CanopyOperationError);
+      const payload =
+        wire instanceof CanopyOperationError ? wire.payload : undefined;
+      expect(payload).toEqual({
+        kind: 'failed_precondition',
+        code: 'core.worktree.createAbandoned',
+        message:
+          'This create was abandoned and settled; its files were kept. Start a new create.',
+        details: { reason: 'create-abandoned' },
+        retry: { kind: 'never' },
+      });
+      expect(create.error.safeParse(payload).success).toBe(true);
+    });
+
+    it('never reaches a create result', () => {
+      expect(
+        CoreWorktreeCreateResultSchema.safeParse({
+          ...abandoned,
+          operationId: 'op-1',
+        }).success,
+      ).toBe(false);
+    });
+
+    it('is a never-retried invalid-state refusal on the record port', () => {
+      const wire = toW5RecordWireError(
+        new W5CommitRefusedError(
+          'create-abandoned',
+          'This create was abandoned and settled; its files were kept. Start a new create.',
+        ),
+        '/records',
+      );
+      expect(wire.payload).toEqual({
+        kind: 'failed_precondition',
+        code: 'core.workspaceRecords.invalidState',
+        message: 'This change is not in the state the request needs.',
+        details: { reason: 'create-abandoned' },
+        retry: { kind: 'never' },
+      });
+    });
+  });
+
+  describe('the settle-reservation decision', () => {
+    // A core.workspaceRecovery.execute decision, read by runRequestedW5Recovery's cold maintenance.
+    const settle = { kind: 'settle-reservation', reservationId: 'held-create' };
+
+    it('round-trips the strict wire schemas', () => {
+      expect(CoreW5MaintenanceDecisionSchema.parse(settle)).toEqual(settle);
+      expect(
+        CoreW5MaintenanceDecisionSchema.safeParse({ ...settle, extra: true })
+          .success,
+      ).toBe(false);
+      expect(
+        CoreW5MaintenanceDecisionSchema.safeParse({
+          ...settle,
+          reservationId: '',
+        }).success,
+      ).toBe(false);
+      expect(
+        CoreW5MaintenanceDecisionResultSchema.parse({
+          decision: settle,
+          status: 'create-abandoned',
+        }),
+      ).toEqual({ decision: settle, status: 'create-abandoned' });
+    });
+
+    it('is read once per reservation and refuses malformed input', () => {
+      expect(readW5MaintenanceDecisions([settle])).toEqual([settle]);
+      expect(readW5MaintenanceDecisions([settle, settle])).toBeNull();
+      expect(
+        readW5MaintenanceDecisions([{ ...settle, commitId: 1 }]),
+      ).toBeNull();
+      expect(
+        readW5MaintenanceDecisions([{ kind: 'settle-reservation' }]),
+      ).toBeNull();
+    });
+
+    const diagnosis = (operation: string): W5Diagnosis => ({
+      files: [],
+      destructiveJournalArtifactCount: 0,
+      logIssue: null,
+      commits: [],
+      reservations: [
+        {
+          reservationId: 'held-create',
+          operation,
+          state: 'recovery-required',
+          diagnostics: '{}',
+        },
+      ],
+    });
+
+    it('refuses, writing nothing, on a host without the settle', async () => {
+      const decisions = readW5MaintenanceDecisions([settle]);
+      if (!decisions) throw new Error('Expected a decision');
+      const refusal = refuseW5MaintenanceDecisions(
+        diagnosis('core.worktree.create'),
+        decisions,
+      );
+      expect(refusal).toEqual({ reason: 'exposure-gated', decision: 0 });
+      // The recovery reply carries this reason; clients parse it strictly.
+      expect(W5RecoveryReasonSchema.safeParse(refusal?.reason).success).toBe(
+        true,
+      );
+      const resolveRecovery = jest.fn(() => Promise.resolve());
+      const abandonRecoveryRequiredCommit = jest.fn(() => Promise.resolve());
+      const host: W5MaintenanceDecisionHost = {
+        resolveRecovery,
+        retryRecoveryRequiredCommit: () =>
+          Promise.reject(new Error('Not called')),
+        abandonRecoveryRequiredCommit,
+      };
+      const run = await runW5MaintenanceDecisions(host, decisions, () =>
+        Promise.resolve(),
+      );
+      expect(run.results).toEqual([]);
+      expect(run.failure?.error).toMatchObject({
+        reason: 'exposure-gated',
+      });
+      expect(resolveRecovery).not.toHaveBeenCalled();
+      expect(abandonRecoveryRequiredCommit).not.toHaveBeenCalled();
+    });
+
+    it('settles only a create reservation that exists', () => {
+      const decisions = readW5MaintenanceDecisions([settle]);
+      if (!decisions) throw new Error('Expected a decision');
+      const settleHost: Pick<
+        W5MaintenanceDecisionHost,
+        'settleCreateReservation'
+      > = { settleCreateReservation: () => Promise.resolve() };
+      expect(
+        refuseW5MaintenanceDecisions(
+          diagnosis('core.worktree.update'),
+          decisions,
+          settleHost,
+        ),
+      ).toEqual({ reason: 'operation-excluded', decision: 0 });
+      expect(
+        refuseW5MaintenanceDecisions(
+          { ...diagnosis('core.worktree.create'), reservations: [] },
+          decisions,
+          settleHost,
+        ),
+      ).toEqual({ reason: 'invalid-state', decision: 0 });
+      expect(
+        refuseW5MaintenanceDecisions(
+          diagnosis('core.worktree.create'),
+          decisions,
+          settleHost,
+        ),
+      ).toBeNull();
+    });
+  });
+});
+
+// CAN-9912 PR-R0: the worktree creation recovery inspection lives in
+// core-runtime behind read-only ports, so main and core-daemon run the same
+// check. Main keeps its signature and only binds its own ports.
+describe('creation recovery inspection in core-runtime (CAN-9912)', () => {
+  const INSPECT_MODULE =
+    '@canopy/core-runtime/node/worktree/creation-recovery-inspect';
+  type Ports =
+    CreationRecoveryInspect.CreationRecoveryInspectPorts<WorktreeData>;
+  const load = (): Promise<typeof CreationRecoveryInspect> =>
+    import(INSPECT_MODULE);
+
+  function fakePorts(
+    pathApi: typeof path.posix,
+    dataRoot: string,
+    options: {
+      authority?: string;
+      worktrees?: WorktreeData[];
+      registered?: Record<string, string[]>;
+      branches?: Record<string, [string, string][]>;
+      unreadable?: string[];
+    } = {},
+  ): { calls: string[]; ports: Ports } {
+    const calls: string[] = [];
+    const ws = (id: string): string => pathApi.join(dataRoot, 'workspaces', id);
+    return {
+      calls,
+      ports: {
+        path: pathApi,
+        readWorktrees: (id) => {
+          calls.push(`read:${id}`);
+          return Promise.resolve({
+            authority: options.authority ?? 'ok',
+            worktrees: options.worktrees ?? [],
+          });
+        },
+        worktreeDir: (id, wt) => pathApi.join(ws(id), 'worktrees', wt),
+        rootRepoDir: (id, wt) => pathApi.join(ws(id), 'worktrees', wt, 'root'),
+        repoDir: (id, wt, repo) =>
+          pathApi.join(ws(id), 'worktrees', wt, 'repos', repo),
+        worktreesRootDir: (id) => pathApi.join(ws(id), 'worktrees'),
+        projectReferenceRepoPath: (repo) => Promise.resolve(`${repo}-ref`),
+        workspaceReferenceRepoPath: (repo) => Promise.resolve(`${repo}-src`),
+        canonicalizePossiblyMissingPath: (p) => Promise.resolve(p),
+        listRegisteredWorktreePaths: (repo) => {
+          calls.push(`list:${repo}`);
+          if (options.unreadable?.includes(repo))
+            return Promise.reject(new Error('no git'));
+          return Promise.resolve(new Set(options.registered?.[repo] ?? []));
+        },
+        listCheckedOutBranches: (repo) =>
+          Promise.resolve(new Map(options.branches?.[repo] ?? [])),
+      },
+    };
+  }
+
+  it.each([
+    ['posix', path.posix, '/data'],
+    ['win32', path.win32, 'C:\\data'],
+  ] as const)(
+    'reports recorded and orphan checkouts on %s without reading outside the worktrees root',
+    async (_platform, pathApi, dataRoot) => {
+      const { inspectWorktreeCreationRecoveryWith } = await load();
+      const wtRoot = pathApi.join(dataRoot, 'workspaces', 'w1', 'worktrees');
+      const orphan = pathApi.join(wtRoot, 'stray');
+      const owned = pathApi.join(wtRoot, 'a', 'root');
+      const outside = pathApi.join(dataRoot, 'workspaces', 'w1', 'elsewhere');
+      const rows: WorktreeData[] = [
+        {
+          uuid: 'a',
+          displayName: 'a',
+          branchName: 'feat-a',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          creation: {
+            operationId: 'op-a',
+            state: 'recovery-required',
+            phase: 'reserved',
+            checkouts: [],
+          },
+        },
+        {
+          uuid: 'b',
+          displayName: 'b',
+          branchName: 'feat-b',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          creation: {
+            operationId: 'op-b',
+            state: 'recovery-required',
+            phase: 'git-setup',
+            checkouts: [{ repositoryPath: '/repo', checkoutPath: owned }],
+          },
+        },
+      ];
+      const { ports } = fakePorts(pathApi, dataRoot, {
+        worktrees: rows,
+        registered: {
+          'repo-ref': [owned, orphan, outside, 'Z:\\other', '/other'],
+        },
+        branches: { 'repo-ref': [['stray-branch', orphan]] },
+      });
+      const config: WorkspaceConfigFile = {
+        version: 1,
+        type: 'single-repo',
+        repoPath: 'repo',
+        repos: [],
+      };
+      const issues = await inspectWorktreeCreationRecoveryWith(
+        ports,
+        'w1',
+        config,
+      );
+      expect(issues.map((entry) => entry.recovery)).toEqual([
+        {
+          workspaceId: 'w1',
+          worktreeId: 'a',
+          operationId: 'op-a',
+          phase: 'reserved',
+          branchName: 'feat-a',
+          repositoryPath: owned,
+          checkoutPath: owned,
+        },
+        {
+          workspaceId: 'w1',
+          worktreeId: 'b',
+          operationId: 'op-b',
+          phase: 'git-setup',
+          branchName: 'feat-b',
+          repositoryPath: '/repo',
+          checkoutPath: owned,
+        },
+        {
+          workspaceId: 'w1',
+          phase: 'orphan-checkout',
+          repositoryPath: 'repo-ref',
+          checkoutPath: orphan,
+          branchName: 'stray-branch',
+        },
+      ]);
+      expect(issues[0]).toMatchObject({
+        code: 'recovery-required',
+        title: 'Recover interrupted worktree creation',
+        fixPrompt: null,
+        repoName: owned,
+      });
+      expect(issues[0]?.message).toContain('Creation stopped before Git ran');
+      expect(issues[1]?.message).toContain('Its files and Git registration');
+    },
+  );
+
+  it('skips the orphan scan for a partial registry and scans past an unreadable repository', async () => {
+    const { inspectWorktreeCreationRecoveryWith } = await load();
+    const config: WorkspaceConfigFile = {
+      version: 1,
+      type: 'multi-repo',
+      sourceRepoPath: '/src',
+      repos: [
+        { id: 'api', name: 'api', repoPath: '/api' },
+        { id: 'web', name: 'web', repoPath: '/web' },
+      ],
+    };
+    const partial = fakePorts(path.posix, '/data', { authority: 'partial' });
+    expect(
+      await inspectWorktreeCreationRecoveryWith(partial.ports, 'w2', config),
+    ).toEqual([]);
+    expect(partial.calls).toEqual(['read:w2']);
+
+    const stray = '/data/workspaces/w2/worktrees/x/repos/web';
+    const scan = fakePorts(path.posix, '/data', {
+      unreadable: ['/src-src', '/api'],
+      registered: { '/web': [stray] },
+    });
+    const issues = await inspectWorktreeCreationRecoveryWith(
+      scan.ports,
+      'w2',
+      config,
+    );
+    expect(scan.calls).toEqual([
+      'read:w2',
+      'list:/src-src',
+      'list:/api',
+      'list:/web',
+    ]);
+    expect(issues.map((entry) => entry.recovery)).toEqual([
+      {
+        workspaceId: 'w2',
+        phase: 'orphan-checkout',
+        repositoryPath: '/web',
+        checkoutPath: stray,
+        branchName: 'HEAD',
+      },
+    ]);
+  });
+
+  it('answers cowork with no read and no Git listing', async () => {
+    const { inspectWorktreeCreationRecoveryWith } = await load();
+    const { ports, calls } = fakePorts(path.posix, '/data');
+    expect(
+      await inspectWorktreeCreationRecoveryWith(ports, 'w3', {
+        type: 'cowork',
+        repos: [],
+      }),
+    ).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  it("main's inspection delegates to core-runtime with main's own ports", async () => {
+    const inspected = jest.fn<Promise<never[]>, unknown[]>(() =>
+      Promise.resolve([]),
+    );
+    let main: typeof WorktreeCreateRecovery | undefined;
+    let helpers: Record<string, unknown> = {};
+    const config: WorkspaceConfigFile = {
+      version: 1,
+      type: 'single-repo',
+      repoPath: '/repo',
+      repos: [],
+    };
+    const rows: WorktreeData[] = [];
+    try {
+      jest.isolateModules(() => {
+        jest.doMock(INSPECT_MODULE, () => ({
+          ...jest.requireActual<typeof CreationRecoveryInspect>(INSPECT_MODULE),
+          inspectWorktreeCreationRecoveryWith: inspected,
+        }));
+        main = jest.requireActual<typeof WorktreeCreateRecovery>(
+          '../worktree-create-recovery',
+        );
+        // The same registry's helpers, so a bound port compares by identity.
+        helpers = {
+          ...jest.requireActual<Record<string, unknown>>('../paths'),
+          ...jest.requireActual<Record<string, unknown>>('../git'),
+          ...jest.requireActual<Record<string, unknown>>(
+            '../project-reference-repo',
+          ),
+          ...jest.requireActual<Record<string, unknown>>(
+            '../workspace-reference-repo',
+          ),
+          ...jest.requireActual<Record<string, unknown>>(
+            '../worktree-registration-removal',
+          ),
+        };
+      });
+      await main?.inspectWorktreeCreationRecovery('w4', config, rows);
+    } finally {
+      jest.dontMock(INSPECT_MODULE);
+    }
+    expect(inspected).toHaveBeenCalledTimes(1);
+    const [ports, ...rest] = inspected.mock.calls[0] ?? [];
+    expect(rest).toEqual(['w4', config, rows]);
+    const bound = ports as Record<keyof Ports, unknown>;
+    // Directly bound: main's own helper, never a neighbour (a wrong binding
+    // such as rootRepoDir = getWorkspaceWorktreeRepoDir fails here).
+    expect(bound).toMatchObject({
+      rootRepoDir: helpers.getWorkspaceWorktreeRootRepoDir,
+      repoDir: helpers.getWorkspaceWorktreeRepoDir,
+      worktreesRootDir: helpers.getWorkspaceWorktreesRootDir,
+      projectReferenceRepoPath: helpers.resolveProjectReferenceRepoPath,
+      workspaceReferenceRepoPath: helpers.resolveWorkspaceReferenceRepoPath,
+      canonicalizePossiblyMissingPath: helpers.canonicalizePossiblyMissingPath,
+      listRegisteredWorktreePaths: helpers.listRegisteredWorktreePaths,
+      listCheckedOutBranches: helpers.listCheckedOutBranches,
+    });
+    // The two wrappers call through to main's helpers.
+    const worktreeDir = helpers.getWorktreeDir as (
+      a: string,
+      b: string,
+    ) => string;
+    expect((bound.worktreeDir as typeof worktreeDir)('w4', 'wt')).toBe(
+      worktreeDir('w4', 'wt'),
+    );
+    expect(typeof bound.readWorktrees).toBe('function');
+  });
 });

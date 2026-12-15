@@ -25,24 +25,29 @@ import { tmpdir } from 'node:os';
 import { dirname as dirnameOf, join as joinPath } from 'node:path';
 import type * as CorePreferences from '@canopy/core-runtime/node/preferences';
 import {
-  PRE_FORMAT_V2_COPY,
-  backUpBeforeFormatV2,
-  createDowngradeResetRestore,
-  isPreFormatV2CopyPath,
-  type PreFormatV2BackupOptions,
+  createPreferencesRepository,
   type PreferencesCodec,
   type PreferencesDocument,
   type PreferencesDocumentSlot,
 } from '@canopy/core-runtime/node/preferences';
+import {
+  PRE_FORMAT_V2_COPY,
+  backUpBeforeFormatV2,
+  isPreFormatV2CopyPath,
+  type PreFormatV2BackupOptions,
+} from '@canopy/core-runtime/node/preferences/pre-format-backup';
+import { createDowngradeResetRestore } from '@canopy/core-runtime/node/preferences/reset-restore';
 import { assertRowWritable } from '@canopy/core-runtime/node/pipeline/store';
 import { createDaemonPreferences } from '@canopy/core-runtime/node/preferences/daemon-document';
 import { PREFERENCES_BACKUPS_FOLDER } from '@canopy/core-runtime/node/preferences/family';
+import { FLIP_BACKUP_READ_LIMIT_BYTES } from '@canopy/core-runtime/node/preferences/silent-restore';
 import {
   activatePreferencesOwnerFlip,
   type PreferencesOwnerFlipCheckpoint,
   type PreferencesOwnerFlipOptions,
 } from '@canopy/core-runtime/node/preferences/owner-flip-activation';
 import { STORAGE_OWNERSHIP } from '@canopy/core-runtime/storage';
+import type * as CompiledOwnership from '@canopy/core-runtime/storage/storage-ownership.generated';
 import { DEFAULT_PREFERENCES } from '@canopy/desktop-shared/node/preferences/defaults';
 import { pruneDamagedCopies } from '@canopy/execution-engine/node/lib/damaged-copies';
 import { PREFERENCES_ENVELOPE_WRITE_VERSION } from '@canopy/protocol/preferences';
@@ -242,6 +247,16 @@ describe('CAN-8422 preferences format v2', () => {
     const FLIPPED = STORAGE_OWNERSHIP.map((row) =>
       row.id === 'preferences'
         ? { ...row, transitionOwner: 'daemon' as const }
+        : row,
+    );
+    /** Explicit legacy rows, as a build before CAN-8422 has them. */
+    const LEGACY = STORAGE_OWNERSHIP.map((row) =>
+      row.id === 'preferences'
+        ? {
+            ...row,
+            transitionOwner: 'legacy' as const,
+            currentWriters: ['electron_main' as const],
+          }
         : row,
     );
 
@@ -721,10 +736,10 @@ describe('CAN-8422 preferences format v2', () => {
       };
     }
 
-    it('serves the backup a pre-v1.17 reset left as version 2 under the compiled rows, logging it once', async () => {
+    it('serves the backup a pre-v1.17 reset left as version 2 under legacy rows, logging it once', async () => {
       const root = resetRoot();
       const log = { error: jest.fn(), warn: jest.fn() };
-      const restore = createDowngradeResetRestore({ log });
+      const restore = createDowngradeResetRestore({ ownership: LEGACY, log });
       const document = fileDocument(root);
       for (let read = 0; read < 2; read += 1)
         expect(JSON.parse(await restore(document, RESET_PRIMARY))).toEqual({
@@ -738,6 +753,10 @@ describe('CAN-8422 preferences format v2', () => {
     it('serves the stored primary unchanged where the rows make the daemon the writer', async () => {
       const root = resetRoot();
       const log = { error: jest.fn(), warn: jest.fn() };
+      const compiledRestore = createDowngradeResetRestore({ log });
+      await expect(
+        compiledRestore(fileDocument(root), RESET_PRIMARY),
+      ).resolves.toBe(RESET_PRIMARY);
       const restore = createDowngradeResetRestore({ ownership: FLIPPED, log });
       await expect(restore(fileDocument(root), RESET_PRIMARY)).resolves.toBe(
         RESET_PRIMARY,
@@ -753,6 +772,7 @@ describe('CAN-8422 preferences format v2', () => {
       const listingsOfRoot = (): number =>
         listings.mock.calls.filter(([path]) => String(path) === root).length;
       const restore = createDowngradeResetRestore({
+        ownership: LEGACY,
         log: { error: jest.fn(), warn: jest.fn() },
       });
       const document = fileDocument(root);
@@ -769,6 +789,7 @@ describe('CAN-8422 preferences format v2', () => {
     it("keeps a document's served restore for a late read of the reset primary, and serves a later reset from its own backup", async () => {
       const root = resetRoot();
       const restore = createDowngradeResetRestore({
+        ownership: LEGACY,
         log: { error: jest.fn(), warn: jest.fn() },
       });
       const document = fileDocument(root);
@@ -804,6 +825,7 @@ describe('CAN-8422 preferences format v2', () => {
     it('looks again when a save lands between two resets that leave the same primary', async () => {
       const root = resetRoot();
       const restore = createDowngradeResetRestore({
+        ownership: LEGACY,
         log: { error: jest.fn(), warn: jest.fn() },
       });
       const document = fileDocument(root);
@@ -840,6 +862,7 @@ describe('CAN-8422 preferences format v2', () => {
     it('serves a later reset after a late read of the reset primary under a raised record', async () => {
       const root = resetRoot();
       const restore = createDowngradeResetRestore({
+        ownership: LEGACY,
         log: { error: jest.fn(), warn: jest.fn() },
       });
       const document = fileDocument(root);
@@ -880,6 +903,7 @@ describe('CAN-8422 preferences format v2', () => {
         JSON.stringify({ version: 1, generation: 5 }),
       );
       const restore = createDowngradeResetRestore({
+        ownership: LEGACY,
         log: { error: jest.fn(), warn: jest.fn() },
       });
       const document = fileDocument(root);
@@ -915,6 +939,7 @@ describe('CAN-8422 preferences format v2', () => {
       const first = resetRoot();
       const second = resetRoot();
       const restore = createDowngradeResetRestore({
+        ownership: LEGACY,
         log: { error: jest.fn(), warn: jest.fn() },
       });
       const restored = await restore(fileDocument(first), RESET_PRIMARY);
@@ -928,6 +953,332 @@ describe('CAN-8422 preferences format v2', () => {
       await expect(restore(fileDocument(first), RESET_PRIMARY)).resolves.toBe(
         restored,
       );
+    });
+
+    describe("the daemon document's restore rules and last-good version (CAN-8422)", () => {
+      const RESET_BACKUP =
+        'preferences.backup-2026-12-20T10-00-00-000Z-0f1e2d3c.json';
+      const VERSION_RESET_MARK = { reason: 'version', actualVersion: 2 };
+
+      /** What the daemon document serves under the compiled rows, as the daemon composes it. */
+      async function daemonServes(at: string): Promise<unknown> {
+        const preferences = await createDaemonPreferences<Usage>({
+          dataRoot: at,
+          codec,
+          usageDataKeys: USAGE,
+          syncDirectory: () => Promise.resolve('flushed'),
+          writeVersion: 2,
+          log: { error: jest.fn(), warn: jest.fn() },
+        }).repository.read('persisted');
+        return preferences.editorFont;
+      }
+
+      function writeResetBackup(
+        at: string,
+        backup: Record<string, unknown>,
+      ): void {
+        writeFileSync(joinPath(at, RESET_BACKUP), JSON.stringify(backup));
+      }
+
+      function readJson(path: string): Record<string, unknown> {
+        const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'));
+        if (!isObject(parsed)) throw new Error(`${path} is not a record`);
+        return parsed;
+      }
+
+      function repository(
+        at: string,
+        versions: { writeVersion?: number; lastGoodWriteVersion?: number },
+      ): CorePreferences.PreferencesOwnerRepository<Record<string, unknown>> {
+        return createPreferencesRepository<Record<string, unknown>>({
+          document: () => fileDocument(at),
+          codec,
+          log: { error: jest.fn(), warn: jest.fn() },
+          ...versions,
+        });
+      }
+
+      it('serves the backup a version reset of a version 2 file marked, without its marker or raw content', async () => {
+        const root = resetRoot();
+        writeResetBackup(root, {
+          version: 2,
+          generation: 4,
+          preferences: { editorFont: 'dark' },
+          __error: VERSION_RESET_MARK,
+          rawContent: '{"version":2}',
+        });
+        await expect(daemonServes(root)).resolves.toBe('dark');
+        const log = { error: jest.fn(), warn: jest.fn() };
+        const restore = createDowngradeResetRestore({ ownership: LEGACY, log });
+        expect(
+          JSON.parse(await restore(fileDocument(root), RESET_PRIMARY)),
+        ).toStrictEqual({
+          version: 2,
+          generation: 4,
+          preferences: { editorFont: 'dark' },
+        });
+      });
+
+      it('serves no backup without the version reset mark', async () => {
+        const unmarked = resetRoot();
+        writeResetBackup(unmarked, {
+          version: 2,
+          generation: 4,
+          preferences: { editorFont: 'planted' },
+        });
+        await expect(daemonServes(unmarked)).resolves.toBe('default');
+
+        for (const mark of [
+          { reason: 'syntax' },
+          { reason: 'version', actualVersion: 3 },
+          'version',
+        ]) {
+          const otherMark = resetRoot();
+          writeResetBackup(otherMark, {
+            version: 2,
+            generation: 4,
+            preferences: { editorFont: 'planted' },
+            __error: mark,
+          });
+          await expect(daemonServes(otherMark)).resolves.toBe('default');
+        }
+      });
+
+      it("serves a backup only at the generation record's own generation, and nothing without a readable record", async () => {
+        const inflated = resetRoot();
+        writeResetBackup(inflated, {
+          version: 2,
+          generation: 5,
+          preferences: { editorFont: 'planted' },
+          __error: VERSION_RESET_MARK,
+        });
+        await expect(daemonServes(inflated)).resolves.toBe('default');
+
+        const stale = resetRoot();
+        writeResetBackup(stale, {
+          version: 2,
+          generation: 3,
+          preferences: { editorFont: 'planted' },
+          __error: VERSION_RESET_MARK,
+        });
+        await expect(daemonServes(stale)).resolves.toBe('default');
+
+        const unrecorded = resetRoot();
+        rmSync(joinPath(unrecorded, GENERATION));
+        await expect(daemonServes(unrecorded)).resolves.toBe('default');
+
+        const unreadable = resetRoot();
+        writeFileSync(joinPath(unreadable, GENERATION), '{');
+        await expect(daemonServes(unreadable)).resolves.toBe('default');
+      });
+
+      it('serves no backup larger than the read limit', async () => {
+        const oversized = resetRoot();
+        writeResetBackup(oversized, {
+          version: 2,
+          generation: 4,
+          preferences: {
+            editorFont: 'planted',
+            padding: 'x'.repeat(FLIP_BACKUP_READ_LIMIT_BYTES),
+          },
+          __error: VERSION_RESET_MARK,
+        });
+        await expect(daemonServes(oversized)).resolves.toBe('default');
+      });
+
+      itWithLinks(
+        'serves no backup that is a symbolic link, inside the data folder or out of it',
+        async () => {
+          const outside = newRoot();
+          for (const target of ['inside', 'outside'] as const) {
+            const linked = resetRoot();
+            const held = joinPath(
+              target === 'inside' ? linked : outside,
+              `held-${target}.json`,
+            );
+            writeFileSync(held, readFileSync(joinPath(linked, RESET_BACKUP)));
+            rmSync(joinPath(linked, RESET_BACKUP));
+            symlinkSync(held, joinPath(linked, RESET_BACKUP));
+            await expect(daemonServes(linked)).resolves.toBe('default');
+          }
+        },
+      );
+
+      it('serves no backup that is not a regular file', async () => {
+        const root = resetRoot();
+        rmSync(joinPath(root, RESET_BACKUP));
+        mkdirSync(joinPath(root, RESET_BACKUP));
+        await expect(daemonServes(root)).resolves.toBe('default');
+      });
+
+      it("refreshes last-good with the primary's own bytes when the versions match", async () => {
+        const root = newRoot();
+        const repo = repository(root, { writeVersion: 2 });
+        await repo.update(() => ({ editorFont: 'light' }));
+        await repo.flush();
+        expect(readFileSync(joinPath(root, LAST_GOOD), 'utf8')).toBe(
+          readFileSync(joinPath(root, PRIMARY), 'utf8'),
+        );
+      });
+
+      it('refuses a last-good version it cannot read or that is newer than the saves', () => {
+        expect(() =>
+          repository(newRoot(), { writeVersion: 2, lastGoodWriteVersion: 3 }),
+        ).toThrow(RangeError);
+        expect(() =>
+          repository(newRoot(), { writeVersion: 1, lastGoodWriteVersion: 2 }),
+        ).toThrow(RangeError);
+      });
+
+      it('refreshes last-good at version 1 from the confirmed envelope, racing saves included', async () => {
+        const root = newRoot();
+        const repo = repository(root, {
+          writeVersion: 2,
+          lastGoodWriteVersion: 1,
+        });
+        await Promise.all([
+          repo.update(() => ({ editorFont: 'one' })),
+          repo.update(() => ({ editorFont: 'two' })),
+        ]);
+        await repo.flush();
+        const primary = readJson(joinPath(root, PRIMARY));
+        expect(primary).toMatchObject({
+          version: 2,
+          preferences: { editorFont: 'two' },
+        });
+        expect(readJson(joinPath(root, LAST_GOOD))).toEqual({
+          ...primary,
+          version: 1,
+        });
+      });
+
+      it('recovers a damaged version 2 primary from a version 1 last-good at version 2', async () => {
+        const root = newRoot();
+        const repo = repository(root, {
+          writeVersion: 2,
+          lastGoodWriteVersion: 1,
+        });
+        await repo.update(() => ({ editorFont: 'light' }));
+        await repo.flush();
+        const lastGood = readJson(joinPath(root, LAST_GOOD));
+        writeFileSync(joinPath(root, PRIMARY), '{"version": 2, "gener');
+        const recovered = repository(root, {
+          writeVersion: 2,
+          lastGoodWriteVersion: 1,
+        });
+        await expect(recovered.read('persisted')).resolves.toMatchObject({
+          editorFont: 'light',
+        });
+        await recovered.flush();
+        expect(readJson(joinPath(root, PRIMARY))).toMatchObject({
+          version: 2,
+          generation: lastGood.generation,
+          preferences: { editorFont: 'light' },
+        });
+      });
+
+      it('rewrites a current last-good left at another version at its own version, once, and nothing else', async () => {
+        const seed = (at: string, lastGoodGeneration: number): string => {
+          const primary = envelope(2, 4, { editorFont: 'dark' });
+          writeFileSync(joinPath(at, PRIMARY), primary);
+          writeFileSync(
+            joinPath(at, LAST_GOOD),
+            JSON.stringify(
+              {
+                version: 2,
+                generation: lastGoodGeneration,
+                lastEnablementAwareGeneration: lastGoodGeneration,
+                preferences: { editorFont: 'dark' },
+              },
+              null,
+              2,
+            ),
+          );
+          writeFileSync(
+            joinPath(at, GENERATION),
+            JSON.stringify({ version: 1, generation: 4 }),
+          );
+          return readFileSync(joinPath(at, LAST_GOOD), 'utf8');
+        };
+        const versions = { writeVersion: 2, lastGoodWriteVersion: 1 };
+
+        const current = newRoot();
+        const before = JSON.parse(seed(current, 4)) as Record<string, unknown>;
+        const repo = repository(current, versions);
+        await expect(repo.refreshLastGoodVersion()).resolves.toBe(true);
+        await repo.flush();
+        expect(readJson(joinPath(current, LAST_GOOD))).toStrictEqual({
+          ...before,
+          version: 1,
+        });
+        await expect(repo.refreshLastGoodVersion()).resolves.toBe(false);
+
+        // A last-good behind the record is no confirmed state to rewrite.
+        const stale = newRoot();
+        const staleBytes = seed(stale, 3);
+        await expect(
+          repository(stale, versions).refreshLastGoodVersion(),
+        ).resolves.toBe(false);
+        expect(readFileSync(joinPath(stale, LAST_GOOD), 'utf8')).toBe(
+          staleBytes,
+        );
+
+        // Nothing to do where last-good already follows the saves' version.
+        const same = newRoot();
+        const sameBytes = seed(same, 4);
+        await expect(
+          repository(same, { writeVersion: 2 }).refreshLastGoodVersion(),
+        ).resolves.toBe(false);
+        expect(readFileSync(joinPath(same, LAST_GOOD), 'utf8')).toBe(sameBytes);
+      });
+
+      it("rewrites the daemon's last-good from its stored bytes, never the consent journal's overlay", async () => {
+        const daemon = (
+          at: string,
+        ): ReturnType<typeof createDaemonPreferences> =>
+          createDaemonPreferences<Usage>({
+            dataRoot: at,
+            codec,
+            usageDataKeys: USAGE,
+            syncDirectory: () => Promise.resolve('flushed'),
+            ownership: FLIPPED,
+            writeVersion: 2,
+            lastGoodWriteVersion: 1,
+            log: { error: jest.fn(), warn: jest.fn() },
+          });
+        for (const journal of ['["productAnalytics"]', '{']) {
+          const root = newRoot();
+          seedVersion1(root);
+          const flipped = daemon(root);
+          const outcome = await activatePreferencesOwnerFlip(
+            flipLaunch(root, { repository: flipped.repository }),
+          );
+          expect(outcome.kind).toBe('activated');
+          await flipped.repository.flush();
+          // As an earlier daemon left it: last-good at version 2, opted in.
+          const primary = readJson(joinPath(root, PRIMARY));
+          expect(primary.preferences).toMatchObject({
+            usageData: { productAnalytics: true },
+          });
+          writeFileSync(
+            joinPath(root, LAST_GOOD),
+            JSON.stringify({ ...primary, version: 2 }, null, 2),
+          );
+          writeFileSync(
+            joinPath(root, 'preferences.json.usage-data-denied.json'),
+            journal,
+          );
+          const restarted = daemon(root);
+          await expect(
+            restarted.repository.refreshLastGoodVersion(),
+          ).resolves.toBe(true);
+          await restarted.repository.flush();
+          expect(readJson(joinPath(root, LAST_GOOD))).toStrictEqual({
+            ...primary,
+            version: 1,
+          });
+        }
+      });
     });
   });
 
@@ -967,10 +1318,36 @@ describe('CAN-8422 preferences format v2', () => {
       }));
     }
 
+    function mockLegacyOwnership(): void {
+      // Run Electron main's in-process store under legacy rows, as a build
+      // before CAN-8422 has them; compiled rows make the daemon the writer.
+      jest.doMock(
+        '@canopy/core-runtime/storage/storage-ownership.generated',
+        () => {
+          const actual = jest.requireActual<typeof CompiledOwnership>(
+            '@canopy/core-runtime/storage/storage-ownership.generated',
+          );
+          return {
+            ...actual,
+            STORAGE_OWNERSHIP: actual.STORAGE_OWNERSHIP.map((row) =>
+              row.id === 'preferences'
+                ? {
+                    ...row,
+                    transitionOwner: 'legacy' as const,
+                    currentWriters: ['electron_main' as const],
+                  }
+                : row,
+            ),
+          };
+        },
+      );
+    }
+
     async function load(writer: 'this-build' | 'version-2'): Promise<Store> {
       let store: Store | undefined;
       await jest.isolateModulesAsync(async () => {
         mockDataRoot();
+        mockLegacyOwnership();
         // A mock registration outlives the isolated registry.
         if (writer === 'this-build')
           jest.dontMock('@canopy/core-runtime/node/preferences');
@@ -1075,6 +1452,7 @@ describe('CAN-8422 preferences format v2', () => {
       }
       jest.restoreAllMocks();
       jest.dontMock('@canopy/core-runtime/node/preferences');
+      jest.dontMock('@canopy/core-runtime/storage/storage-ownership.generated');
       jest.dontMock('../paths');
       jest.dontMock('../native-crash-policy');
       jest.dontMock('../../power/wake-lock-service');
@@ -1155,6 +1533,7 @@ describe('CAN-8422 preferences format v2', () => {
         try {
           await jest.isolateModulesAsync(async () => {
             mockDataRoot();
+            mockLegacyOwnership();
             jest.dontMock('@canopy/core-runtime/node/preferences');
             jest.doMock('../native-crash-policy', () => ({
               nativeCrashAnnotation: {
@@ -1189,6 +1568,9 @@ describe('CAN-8422 preferences format v2', () => {
       });
 
       afterAll(async () => {
+        jest.dontMock(
+          '@canopy/core-runtime/storage/storage-ownership.generated',
+        );
         jest.dontMock('../paths');
         jest.dontMock('../native-crash-policy');
         jest.dontMock('../../power/wake-lock-service');

@@ -134,14 +134,8 @@ export class DelegationChildRowBuilder {
   // Insertion order is observation order. Entries leave this queue once published.
   private readonly unpublished = new Map<string, ObservedRow>();
   private nextObservedSequence = 0;
-  private materializations = 0;
 
   constructor(private readonly agentBlockId: string) {}
-
-  /** Number of changed rows cloned for publication by take (not legacy update). */
-  get materializedRows(): number {
-    return this.materializations;
-  }
 
   /** Keep the latest immutable item by reference, without inspecting or cloning its blocks.
    * Returns false once a final state was observed, published, or evicted. */
@@ -234,7 +228,6 @@ export class DelegationChildRowBuilder {
       return undefined;
     // Retain a private snapshot: neither input nor returned-row mutation can rewrite history.
     row.published = structuredClone(candidate);
-    this.materializations += 1;
     return structuredClone(row.published);
   }
 

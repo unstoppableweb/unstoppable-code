@@ -407,7 +407,11 @@ function finishPendingMigration(): void {
 
 /** The readable lock; a damaged, newer or unmigrated one reads as empty. */
 export function readLockFile(): SkillLockFile {
-  const read = readLockFileStatus();
+  return lockEntriesOf(readLockFileStatus());
+}
+
+/** The readable entries of one read. */
+export function lockEntriesOf(read: SkillLockRead): SkillLockFile {
   const stored =
     read.status === 'ok' || read.status === 'missing' ? read.stored : {};
   // Entries this build cannot read are hidden here and carried by writers.

@@ -1,4 +1,4 @@
-import type { ThinkingLevel } from '../thinking';
+import type { StandardThinkingLevel } from '../thinking';
 
 /** Advisory discovery only; launch always revalidates the exact route and authority. */
 export interface DelegationModelChoice {
@@ -6,7 +6,7 @@ export interface DelegationModelChoice {
   readonly label: string;
   readonly harnessId: string;
   readonly runtimeKind: string;
-  readonly supportedThinkingLevels: readonly ThinkingLevel[];
+  readonly supportedThinkingLevels: readonly StandardThinkingLevel[];
   readonly capabilities: readonly string[];
   readonly availability: 'available' | 'unavailable' | 'unknown';
   readonly authState: 'ready' | 'required' | 'unknown';

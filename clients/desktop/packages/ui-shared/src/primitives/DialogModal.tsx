@@ -30,6 +30,7 @@ import {
 } from '../lib/dialog-initial-focus';
 import { Button } from './Button';
 import { floatingSurfaceAnchor } from './Menu';
+import { OverlayScrollArea } from './OverlayScrollArea';
 import { useOverlayEscape } from './useOverlayEscape';
 import { ComposerNoticeOverlayBoundary } from './composer-notice-slot';
 import { CloseIcon as AppCatalogCloseIcon } from '../icons/AppIcons';
@@ -307,8 +308,9 @@ interface DialogModalBaseProps {
   headerActions?: ReactNode;
   /**
    * Optional actions rendered inline with (to the left of) the close button
-   * in the top-right corner of the dialog. Use for primary affordances that
-   * belong in the header chrome, not the body.
+   * in the top-right corner of the dialog. Only for page-level actions such
+   * as Share; the dialog's own actions go in `footer`
+   * (docs/design/buttons.md#dialog-actions).
    */
   topRightActions?: ReactNode;
   /**
@@ -1009,9 +1011,7 @@ export function DialogModal({
   // 14px body under it. A page keeps the page heading.
   const titleClass = pageShape
     ? 'text-lg font-semibold fg-primary'
-    : confirmShape
-      ? 'text-m font-medium text-balance fg-primary'
-      : 'text-m font-medium fg-primary';
+    : 'text-m font-medium fg-primary';
   // The subtitle supports the title, so it steps under the body's 14px.
   const subtitleClass = pageShape
     ? 'text-s fg-secondary'
@@ -1191,18 +1191,29 @@ export function DialogModal({
           </div>
         )}
         {scrollableBody ? (
-          <div
-            // Above a footer the body keeps 4px under its last control, so
-            // the scroll edge never clips that control's edge or focus ring.
-            className={`flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain ${footer && !owned ? 'pb-1' : ''}`}
-            data-dialog-body=""
+          // The body scrolls in an overlay scroller, so its scrollbar takes
+          // no width and the 24px insets stay even on both sides
+          // (docs/design/layout.md#overflow-and-scroll). The viewport keeps
+          // the old scroller's flex column, and the content wrapper is
+          // `contents`, so the body's children are still its flex items and
+          // a child's `flex-1` or own scroller sizes exactly as before. The
+          // thumb ends 16px from each end, clear of the card's rounded
+          // corners. Above a footer the body keeps 4px under its last
+          // control, so the scroll edge never clips that control's edge or
+          // focus ring.
+          <OverlayScrollArea
+            className="flex-1"
+            viewportClassName={`flex flex-col overscroll-contain ${footer && !owned ? 'pb-1' : ''}`}
+            viewportProps={{ 'data-dialog-body': '' }}
+            contentClassName="contents"
+            thumbEndInset={16}
           >
             {owned ? (
               <div className={ownedBodyClass}>{children}</div>
             ) : (
               children
             )}
-          </div>
+          </OverlayScrollArea>
         ) : owned ? (
           <div className={ownedBodyClass} data-dialog-body="">
             {children}

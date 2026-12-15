@@ -22,7 +22,8 @@ import { isFileDiffContext } from '@canopy/desktop-shared/types/code-review';
 import type { ChatTranscriptSearchResult } from '@canopy/desktop-shared/types';
 import { assertUntrustedChatInput } from '../agent-messaging/untrusted-input';
 import type { BrowserWindow } from 'electron';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { isSafeFilesystemRelativePath } from '@canopy/core-runtime/node';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import type { ChatScopeKey } from '../services/chat-state-contracts';
@@ -90,6 +91,7 @@ import type { RemoteControlAttachmentPreviewReply } from '@canopy/protocol/remot
 import {
   createChatCommandDispatchOptions,
   dispatchChatCommandForLegacyIpc,
+  type ChatCommandPrepared,
   dispatchTrustedChatCommand,
 } from '../canopy-runtime/core-chat-command-adapter';
 import {
@@ -110,6 +112,16 @@ import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime'
 import { isPersistedChatTab } from '../lib/chat-tabs-reader';
 import { chatClosedForPairedWindow } from '../remote-control/host/paired-window-chat';
 import { validateId, validateMessageAnchorId } from '../lib/validation';
+import {
+  readReferenceRoots,
+  resolveRootRelativeReference,
+  type ReferenceRoots,
+} from './root-relative-references';
+import {
+  assertChatPairingAuthorized,
+  type ChatPairingCheck,
+} from '../services/chat-dispatch-authorization';
+import { retiredChatScopeReason } from '../lib/retired-chat-scope-guard';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import {
   addRendererDeliveryBarrier,
@@ -123,6 +135,11 @@ import {
 import { shouldDropObservabilityEvent } from './observability-event-interest';
 import { filterChatStateBodies } from './chat-state-body-filter';
 import { MAX_DECLARED_CHAT_STATE_SCOPES } from '@canopy/desktop-shared/lib/chat-state-cadence';
+import {
+  partitionPluginMentions,
+  type PluginMentionReference,
+} from '@canopy/desktop-shared/lib/plugin-mention';
+import { inlineFileReferenceOffsets } from '../lib/chat-submitted-message';
 import {
   ChatStateDelivery,
   ChatStateSubscriptions,
@@ -146,16 +163,32 @@ const MAX_ARRAY_ENTRIES = 1_000;
 type JsonRecord = Record<string, unknown>;
 
 let installedChatStatePort: ChatStateCommandPort | null = null;
+type PendingQuestionScope = ChatScopeKey & { chatId: string };
+type PendingQuestionScopeLookup = (
+  requestId: string,
+) => PendingQuestionScope | undefined;
+type DesktopChatStatePort = ChatStateCommandPort & {
+  getPendingQuestionScope?: PendingQuestionScopeLookup;
+};
+let installedPendingQuestionScopeLookup: PendingQuestionScopeLookup | undefined;
 
 export function getChatStateCommandPort(): ChatStateCommandPort | null {
   return installedChatStatePort;
 }
 
+export function getStoredChatQuestionScope(
+  requestId: string,
+): PendingQuestionScope | undefined {
+  return installedPendingQuestionScopeLookup?.(requestId);
+}
+
 /** Installs the port guarded per workflow assistant scope (phase 01f1). */
 export function setChatStateCommandPort(
-  port: ChatStateCommandPort | null,
+  port: DesktopChatStatePort | null,
 ): void {
   installedChatStatePort = port && guardWorkflowChatStatePort(port);
+  installedPendingQuestionScopeLookup =
+    port?.getPendingQuestionScope?.bind(port);
 }
 
 export { recordedChatInterest } from './chat-interest-registry';
@@ -461,6 +494,336 @@ function validatePluginSelectionTombstones(
   }
 }
 
+/** What a browser's root-relative mentions resolve with (CAN-8398 R-a). */
+interface RootRelativeMentionContext {
+  dispatcher: DesktopCanopyDispatcher;
+  caller: CanopyCallerDescriptor;
+  port: ChatStateCommandPort;
+  canCommit: ChatPairingCheck | undefined;
+}
+
+/** A `chat.send_message` that mentions a file by its root and a path in it. */
+interface RootRelativeMentionSend {
+  projectId: string;
+  worktreeId: string;
+  commandId: string;
+  chatId: string;
+  userMessageId: string;
+}
+
+/** A reference's `file` {`fileRootId`, `relativePath`}, never with a path. */
+function readRootRelativeMention(
+  reference: JsonRecord,
+  label: string,
+): { rest: JsonRecord; fileRootId: string; relativePath: string } {
+  const { file, ...rest } = reference;
+  if (rest.absolutePath !== undefined)
+    failInvalidRequest(`${label} must name its file or its path, not both.`);
+  if (!isRecord(file)) failInvalidRequest(`${label}.file must be an object.`);
+  assertExactKeys(
+    file,
+    new Set(['fileRootId', 'relativePath']),
+    `${label}.file`,
+  );
+  return {
+    rest,
+    fileRootId: readBoundedString(file.fileRootId, `${label}.file.fileRootId`),
+    relativePath: readBoundedString(
+      file.relativePath,
+      `${label}.file.relativePath`,
+    ),
+  };
+}
+
+/**
+ * The send behind a request that mentions a file by its root and a path
+ * inside it, or null when it names none. The whole request is validated
+ * first, each such mention standing in for a path, so a malformed one is
+ * refused before its receipt or any root is read.
+ */
+function rootRelativeMentionSend(
+  value: unknown,
+): RootRelativeMentionSend | null {
+  if (
+    !isRecord(value) ||
+    !isRecord(value.command) ||
+    value.command.type !== 'chat.send_message' ||
+    !Array.isArray(value.command.fileReferences) ||
+    !value.command.fileReferences.some(
+      (reference) => isRecord(reference) && reference.file !== undefined,
+    )
+  )
+    return null;
+  // The request is measured as sent, not as the shorter one below.
+  let bytes: number;
+  try {
+    bytes = Buffer.byteLength(JSON.stringify(value), 'utf8');
+  } catch {
+    failInvalidRequest('Chat command request must be JSON serializable.');
+  }
+  if (bytes > MAX_COMMAND_BYTES)
+    failInvalidRequest('Chat command request exceeds the payload-size limit.');
+  const fileReferences: unknown[] = value.command.fileReferences.map(
+    (reference: unknown, index) => {
+      if (!isRecord(reference) || reference.file === undefined)
+        return reference;
+      const { rest, relativePath } = readRootRelativeMention(
+        reference,
+        `command.fileReferences[${String(index)}]`,
+      );
+      return { ...rest, absolutePath: relativePath };
+    },
+  );
+  const request = validateChatCommandRequest({
+    ...value,
+    command: { ...value.command, fileReferences },
+  });
+  if (request.command.type !== 'chat.send_message')
+    failInvalidRequest('command.type must be chat.send_message.');
+  return {
+    projectId: request.projectId,
+    worktreeId: request.worktreeId,
+    commandId: request.commandId,
+    chatId: request.command.chatId,
+    userMessageId: request.command.userMessageId,
+  };
+}
+
+/**
+ * An exact retry of an applied mention send, answered from its receipt
+ * before any root is read: a root can leave the catalog after the send, as
+ * the attachments root does once empty. The receipt keeps no payload, so
+ * the same ids with other text are answered the same way, as the service
+ * answers any retry once the command-key binding is gone.
+ */
+async function replayedMentionSend(
+  send: RootRelativeMentionSend,
+  port: ChatStateCommandPort,
+): Promise<ChatCommandResult | null> {
+  const receipt = await port.getCommandReceipt?.({
+    projectId: send.projectId,
+    worktreeId: send.worktreeId,
+    commandId: send.commandId,
+  });
+  if (
+    receipt?.outcome !== 'applied' ||
+    receipt.retryAttempt !== undefined ||
+    receipt.entityId !== send.chatId ||
+    receipt.messageId !== send.userMessageId
+  )
+    return null;
+  return {
+    commandId: receipt.commandId,
+    revision: receipt.revision,
+    outcome: 'already_applied',
+    entityId: receipt.entityId,
+    messageId: receipt.messageId,
+  };
+}
+
+/**
+ * chat:command's caps and file reference check on a mention send, for
+ * another device's chat:send-message, before its roots or receipt are read
+ * (CAN-8398): everything a send names that doesn't depend on what its roots
+ * hold, a path unsafe on its own included.
+ */
+export function validateMentionSend(
+  request: unknown,
+  fileReferences: readonly unknown[],
+): void {
+  if (fileReferences.length > MAX_ARRAY_ENTRIES)
+    failInvalidRequest('fileReferences contains too many entries.');
+  let bytes: number;
+  try {
+    bytes = Buffer.byteLength(JSON.stringify(request), 'utf8');
+  } catch {
+    failInvalidRequest('Chat send request must be JSON serializable.');
+  }
+  if (bytes > MAX_COMMAND_BYTES)
+    failInvalidRequest('Chat send request exceeds the payload-size limit.');
+  // Each mention by file, its path standing in, as chat:command checks it.
+  for (const [index, reference] of fileReferences.entries()) {
+    if (!isRecord(reference) || reference.file === undefined) continue;
+    const label = `fileReferences[${String(index)}]`;
+    const { rest, relativePath } = readRootRelativeMention(reference, label);
+    // Resolution refuses the same paths; refused here, a retry can't replay.
+    if (!isSafeFilesystemRelativePath(relativePath))
+      failInvalidRequest(`${label}.file is not in this worktree.`);
+    validateFileReferenceMetadata(
+      { ...rest, absolutePath: relativePath },
+      label,
+    );
+  }
+}
+
+/**
+ * A browser's root-relative mentions in `fileReferences`, resolved against
+ * `roots` into the references {@link validateAttachmentMetadata} checks
+ * (CAN-8398). A malformed one, or one naming an unsafe path, refuses the
+ * whole send. One that can't be resolved (an unknown root, a missing file, a
+ * real path outside its root) is dropped alone, so the rest are sent; its
+ * `@` text stays in `text`, so a send whose drop would move where the prompt
+ * places another mention is refused. A reference naming a path is passed on
+ * unchecked, as before. Each caller checks the metadata first, as chat:command
+ * does ({@link validateMentionSend} for chat:send-message).
+ */
+export async function resolveRootRelativeFileReferences(
+  fileReferences: readonly unknown[],
+  roots: ReferenceRoots,
+  labelPrefix: string,
+  text: unknown,
+): Promise<unknown[]> {
+  const resolved: unknown[] = [];
+  // Each reference as the prompt formatter sees it, and whether it is sent.
+  const placed: Array<PluginMentionReference & { sent: boolean }> = [];
+  const place = (reference: Record<string, unknown>, sent: boolean): void => {
+    if (typeof reference.displayPath !== 'string') return;
+    placed.push({
+      displayPath: reference.displayPath,
+      absolutePath: '',
+      ...(typeof reference.kind === 'string' ? { kind: reference.kind } : {}),
+      sent,
+    });
+  };
+  for (const [index, reference] of fileReferences.entries()) {
+    if (!isRecord(reference) || reference.file === undefined) {
+      if (isRecord(reference)) place(reference, true);
+      resolved.push(reference);
+      continue;
+    }
+    const label = `${labelPrefix}[${String(index)}]`;
+    const { rest, fileRootId, relativePath } = readRootRelativeMention(
+      reference,
+      label,
+    );
+    const resolvedPath = await resolveRootRelativeReference(
+      roots,
+      fileRootId,
+      relativePath,
+    );
+    // The reason stays on this computer, so the reply names no path.
+    if (resolvedPath === 'unsafe')
+      failInvalidRequest(`${label}.file is not in this worktree.`);
+    if (resolvedPath === null) {
+      place(rest, false);
+      continue;
+    }
+    const sent = { ...rest, ...resolvedPath };
+    place(sent, true);
+    resolved.push(sent);
+  }
+  // shortcut: the prompt places each mention at the first match of its display
+  // path after the previous one (a FileReference has no textStart), so a send
+  // is refused when dropping a mention would move a sent one; place mentions
+  // at textStart if FileReference gains it.
+  if (placed.some((reference) => !reference.sent)) {
+    const prompt = typeof text === 'string' ? text : '';
+    const { fileReferences: rewritten } = partitionPluginMentions(placed);
+    const kept = rewritten.filter((reference) => reference.sent);
+    const before = inlineFileReferenceOffsets(
+      prompt,
+      rewritten.map((reference) => reference.displayPath),
+    ).filter((_offset, index) => rewritten[index]?.sent === true);
+    const after = inlineFileReferenceOffsets(
+      prompt,
+      kept.map((reference) => reference.displayPath),
+    );
+    if (before.some((offset, index) => offset !== after[index]))
+      failInvalidRequest(
+        `${labelPrefix} names a file it can't find, and dropping it would move another mention in the message.`,
+      );
+  }
+  return resolved;
+}
+
+/**
+ * A browser mentions a file by its root and a path inside it, never this
+ * computer's path (CAN-8398 R-a, R-a2): each such reference in a
+ * `chat.send_message` is resolved against the command's own worktree roots.
+ * It runs inside the worktree's command admission, so a later command waits
+ * its turn.
+ */
+async function resolveRootRelativeMentions(
+  value: unknown,
+  send: RootRelativeMentionSend,
+  context: RootRelativeMentionContext,
+): Promise<unknown> {
+  if (
+    !isRecord(value) ||
+    !isRecord(value.command) ||
+    !Array.isArray(value.command.fileReferences)
+  )
+    return value;
+  const fileReferences = await resolveRootRelativeFileReferences(
+    value.command.fileReferences,
+    await readReferenceRoots(
+      context.dispatcher,
+      context.caller,
+      send.projectId,
+      send.worktreeId,
+    ),
+    'command.fileReferences',
+    value.command.text,
+  );
+  return { ...value, command: { ...value.command, fileReferences } };
+}
+
+/**
+ * A mention send's preparation inside the worktree's command admission: a
+ * retired scope refuses it as it refuses a plain send, before anything is
+ * opened; it is refused once its pairing is gone; then an exact retry is
+ * answered from its receipt, and only then are its mentions resolved.
+ */
+async function prepareRootRelativeMentionSend(
+  value: unknown,
+  send: RootRelativeMentionSend,
+  context: RootRelativeMentionContext,
+): Promise<ChatCommandPrepared> {
+  const retired = retiredChatScopeReason(send.projectId, send.worktreeId);
+  if (retired !== null)
+    return {
+      result: {
+        commandId: send.commandId,
+        revision: 0,
+        outcome: 'rejected',
+        reason: retired,
+      },
+    };
+  assertChatPairingAuthorized(context.canCommit);
+  const replayed = await replayedMentionSend(send, context.port);
+  if (replayed) return { result: replayed };
+  return { request: await resolveRootRelativeMentions(value, send, context) };
+}
+
+function validateFileReferenceMetadata(
+  reference: unknown,
+  label: string,
+): void {
+  if (!isRecord(reference)) {
+    failInvalidRequest(`${label} must be an object.`);
+  }
+  assertExactKeys(
+    reference,
+    new Set(['displayPath', 'absolutePath', 'repoName', 'kind', 'textStart']),
+    label,
+  );
+  readBoundedString(reference.displayPath, `${label}.displayPath`);
+  readBoundedString(reference.absolutePath, `${label}.absolutePath`);
+  for (const field of ['repoName', 'kind']) {
+    if (reference[field] !== undefined) {
+      readBoundedString(reference[field], `${label}.${field}`);
+    }
+  }
+  if (
+    reference.textStart !== undefined &&
+    (typeof reference.textStart !== 'number' ||
+      !Number.isSafeInteger(reference.textStart) ||
+      reference.textStart < 0)
+  ) {
+    failInvalidRequest(`${label}.textStart is invalid.`);
+  }
+}
+
 function validateAttachmentMetadata(command: JsonRecord): void {
   if (command.fileReferences !== undefined) {
     if (!Array.isArray(command.fileReferences)) {
@@ -470,36 +833,10 @@ function validateAttachmentMetadata(command: JsonRecord): void {
       failInvalidRequest('command.fileReferences contains too many entries.');
     }
     command.fileReferences.forEach((reference, index) => {
-      const label = `command.fileReferences[${String(index)}]`;
-      if (!isRecord(reference)) {
-        failInvalidRequest(`${label} must be an object.`);
-      }
-      assertExactKeys(
+      validateFileReferenceMetadata(
         reference,
-        new Set([
-          'displayPath',
-          'absolutePath',
-          'repoName',
-          'kind',
-          'textStart',
-        ]),
-        label,
+        `command.fileReferences[${String(index)}]`,
       );
-      readBoundedString(reference.displayPath, `${label}.displayPath`);
-      readBoundedString(reference.absolutePath, `${label}.absolutePath`);
-      for (const field of ['repoName', 'kind']) {
-        if (reference[field] !== undefined) {
-          readBoundedString(reference[field], `${label}.${field}`);
-        }
-      }
-      if (
-        reference.textStart !== undefined &&
-        (typeof reference.textStart !== 'number' ||
-          !Number.isSafeInteger(reference.textStart) ||
-          reference.textStart < 0)
-      ) {
-        failInvalidRequest(`${label}.textStart is invalid.`);
-      }
     });
   }
   if (command.attachmentPaths !== undefined) {
@@ -1301,6 +1638,7 @@ function validateCommand(
           'agentSendSetup',
           'turnOverride',
           'automationDispatch',
+          'quickTurn',
         ])
       : commandType === 'chat.set_model' && allowMainOnlyFields
         ? new Set([
@@ -1658,6 +1996,8 @@ function validateCommand(
           'command.hiddenContext',
         );
       }
+      if (command.quickTurn !== undefined && command.quickTurn !== true)
+        failInvalidRequest('command.quickTurn must be true when present.');
       if (command.turnOverride !== undefined) {
         // Only a pipeline send may carry per-turn settings (D2).
         if (
@@ -3326,7 +3666,7 @@ async function botTabCreateAdmission(
  * Returns cleanup for tests/application shutdown; delivery never affects commit.
  */
 export function registerChatStateHandlers(
-  unguardedPort: ChatStateCommandPort,
+  unguardedPort: DesktopChatStatePort,
   getWindows: () => Array<BrowserWindow | null>,
   runtime: {
     dispatcher: DesktopCanopyDispatcher;
@@ -3414,7 +3754,7 @@ export function registerChatStateHandlers(
   const activeToolOutputReads = new Map<string, AbortController>();
   const requestKey = (senderId: number, requestId: string): string =>
     `${senderId}:${requestId}`;
-  setChatStateCommandPort(port);
+  setChatStateCommandPort(unguardedPort);
   registerIpcHandler<[unknown], TranscriptPage>(
     IPC_CHANNELS.chatGetTranscriptPage,
     (event, value) => {
@@ -3787,7 +4127,7 @@ export function registerChatStateHandlers(
         ) {
           // Legacy IPC preserves the service's structured rejection unchanged.
           // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
-          return Promise.reject(error.runtimeCause);
+          return await Promise.reject(error.runtimeCause);
         }
         throw error;
       } finally {
@@ -3822,10 +4162,11 @@ export function registerChatStateHandlers(
       try {
         const botCreate = oneWindow ? null : await botTabCreateAdmission(value);
         if (botCreate?.kind === 'refused') return botCreate.result;
+        const caller = runtime.resolveCaller(event);
         const dispatchOptions = createChatCommandDispatchOptions(
           port,
           runtime.dispatcher,
-          runtime.resolveCaller(event),
+          caller,
         );
         if (oneWindow) {
           const validated = validateChatCommandRequest(value);
@@ -3913,27 +4254,46 @@ export function registerChatStateHandlers(
                   botCreate.isCurrent(),
                 verifyCanCommitCreate: botCreate.verify,
               };
-        return await dispatchChatCommandForLegacyIpc(value, {
-          ...dispatchOptions,
-          ...(canCommit === undefined && botCreate === null
-            ? {}
+        // A browser's mentions by root and path resolve inside the
+        // worktree's command admission (CAN-8398 R-a).
+        const mention = rootRelativeMentionSend(value);
+        return await dispatchChatCommandForLegacyIpc(
+          value,
+          {
+            ...dispatchOptions,
+            ...(canCommit === undefined && botCreate === null
+              ? {}
+              : {
+                  executionOptions: {
+                    ...(canCommit === undefined
+                      ? {}
+                      : {
+                          remoteController: true,
+                          remoteInput: true,
+                          ...(remoteSenderLabel ? { remoteSenderLabel } : {}),
+                          ...(remoteHoldOwner ? { remoteHoldOwner } : {}),
+                          canCommitSend: canCommit,
+                          canCommitCreate: canCommit,
+                          canCommitSettings: canCommit,
+                        }),
+                    ...botCommit,
+                  },
+                }),
+          },
+          mention === null
+            ? undefined
             : {
-                executionOptions: {
-                  ...(canCommit === undefined
-                    ? {}
-                    : {
-                        remoteController: true,
-                        remoteInput: true,
-                        ...(remoteSenderLabel ? { remoteSenderLabel } : {}),
-                        ...(remoteHoldOwner ? { remoteHoldOwner } : {}),
-                        canCommitSend: canCommit,
-                        canCommitCreate: canCommit,
-                        canCommitSettings: canCommit,
-                      }),
-                  ...botCommit,
-                },
-              }),
-        });
+                projectId: mention.projectId,
+                worktreeId: mention.worktreeId,
+                run: (): Promise<ChatCommandPrepared> =>
+                  prepareRootRelativeMentionSend(value, mention, {
+                    dispatcher: runtime.dispatcher,
+                    caller,
+                    port,
+                    canCommit,
+                  }),
+              },
+        );
       } catch (error) {
         if (error instanceof InvalidChatStateRequestError)
           throw classifyError(error, 'input.not_accepted');

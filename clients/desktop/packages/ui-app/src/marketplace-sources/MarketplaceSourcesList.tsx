@@ -368,6 +368,15 @@ function MarketplaceSourceRow({
           )}
         </div>
       </div>
+      {!source.actions.remove &&
+        source.actions.removeBlockedReason !== undefined && (
+          <p
+            className="text-xs fg-tertiary"
+            data-testid="marketplace-source-remove-blocked"
+          >
+            {source.actions.removeBlockedReason}
+          </p>
+        )}
       {invalid && (
         <MarketplaceSourceInvalidBanner source={source} state={state} />
       )}

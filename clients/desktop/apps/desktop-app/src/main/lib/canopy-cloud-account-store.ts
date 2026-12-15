@@ -82,6 +82,7 @@ export interface CanopyCloudAccountEntry {
   /** External ID for resource authorization; excluded from the switcher. */
   personalOrganizationId?: string;
   personalModelGateway?: CanopyAccountResponse['personalModelGateway'];
+  personalModelGateways?: CanopyAccountResponse['personalModelGateways'];
   personalModelGatewayEnforcementUnavailable?: boolean;
   personalModelGatewayConfig?: CanopyAccountResponse['personalModelGatewayConfig'];
   organizationModelGatewayConfigs?: CanopyAccountResponse['organizationModelGatewayConfigs'];
@@ -662,52 +663,36 @@ function matchesExpectedAccountTransition(
 
 export async function saveCanopyCloudAccount(
   entry: CanopyCloudAccountEntry,
-  withIdentityTransition?: CanopyCloudAccountTransition<CanopyCloudAccountEntry>,
-  withSameIdentityTransition?: CanopyCloudAccountTransition<CanopyCloudAccountEntry>,
 ): Promise<CanopyCloudAccountEntry> {
   return withAccountSaveLock(async () => {
     // Guest minting performs network I/O before it reaches this queue. A real
     // sign-in can therefore finish while the mint request is still pending.
     // Re-check inside the serialized persistence boundary so that delayed
     // guest responses can never downgrade a newer real credential.
-    const currentAccount =
-      isGuestAccount(entry) ||
-      withIdentityTransition ||
-      withSameIdentityTransition
-        ? await loadCanopyCloudAccountForGuard()
-        : null;
+    const currentAccount = await loadCanopyCloudAccountForGuard();
     if (isGuestAccount(entry)) {
       if (currentAccount && !isGuestAccount(currentAccount)) {
         return currentAccount;
       }
     }
-    const persist = (): Promise<CanopyCloudAccountEntry> =>
-      persistCanopyCloudAccount(
-        {
-          ...entry,
-          // OAuth renews credentials without ending this account's recovery.
-          // Only the authoritative refresh hook initiates loss processing.
-          ...(currentAccount
-            ? {
-                organizationAccessLossState: prepareOrganizationAccessLossState(
-                  currentAccount,
-                  entry,
-                  entry.authMode === 'oauth',
-                  { recordLosses: false },
-                ),
-              }
-            : {}),
-        },
-        { replaceCredential: true },
-      );
-    if (hasCanopyCloudIdentityChanged(currentAccount, entry)) {
-      return withIdentityTransition
-        ? withIdentityTransition(persist)
-        : persist();
-    }
-    return withSameIdentityTransition
-      ? withSameIdentityTransition(persist)
-      : persist();
+    return persistCanopyCloudAccount(
+      {
+        ...entry,
+        // OAuth renews credentials without ending this account's recovery.
+        // Only the authoritative refresh hook initiates loss processing.
+        ...(currentAccount
+          ? {
+              organizationAccessLossState: prepareOrganizationAccessLossState(
+                currentAccount,
+                entry,
+                entry.authMode === 'oauth',
+                { recordLosses: false },
+              ),
+            }
+          : {}),
+      },
+      { replaceCredential: true },
+    );
   });
 }
 
@@ -748,7 +733,6 @@ function differsBeyondUpdatedAt(
 export async function saveCanopyCloudAccountIfUnchanged(
   entry: CanopyCloudAccountEntry,
   expectedAccount: CanopyCloudAccountEntry,
-  withMatchedTransition?: CanopyCloudAccountTransition<CanopyCloudAccountEntry>,
   sessionProbe?: CanopyCloudSessionProbe,
   organizationsRefreshed = false,
 ): Promise<
@@ -772,13 +756,9 @@ export async function saveCanopyCloudAccountIfUnchanged(
       ),
     };
     const notify = differsBeyondUpdatedAt(entry, currentAccount);
-    const persist = (): Promise<CanopyCloudAccountEntry> =>
-      persistCanopyCloudAccount(entry, { notify });
     return {
       status: 'saved',
-      entry: withMatchedTransition
-        ? await withMatchedTransition(persist)
-        : await persist(),
+      entry: await persistCanopyCloudAccount(entry, { notify }),
     };
   });
 }
@@ -792,8 +772,6 @@ export async function saveCanopyCloudAccountIfUnchanged(
 export async function saveManualCanopyCloudAccount(
   entry: CanopyCloudAccountEntry,
   expectedPreviousAccount: CanopyCloudAccountEntry | null,
-  withIdentityTransition?: CanopyCloudAccountTransition<CanopyCloudAccountEntry>,
-  withSameIdentityTransition?: CanopyCloudAccountTransition<CanopyCloudAccountEntry>,
 ): Promise<
   | {
       status: 'saved';
@@ -816,24 +794,12 @@ export async function saveManualCanopyCloudAccount(
     ) {
       return { status: 'superseded', account: previousAccount };
     }
-    const persist = (): Promise<CanopyCloudAccountEntry> =>
-      persistCanopyCloudAccount(
-        { ...entry, organizationAccessLossState: undefined },
-        { replaceCredential: true },
-      );
-    const identityChanged = hasCanopyCloudIdentityChanged(
-      previousAccount,
-      entry,
-    );
     return {
       status: 'saved',
-      entry: identityChanged
-        ? withIdentityTransition
-          ? await withIdentityTransition(persist)
-          : await persist()
-        : withSameIdentityTransition
-          ? await withSameIdentityTransition(persist)
-          : await persist(),
+      entry: await persistCanopyCloudAccount(
+        { ...entry, organizationAccessLossState: undefined },
+        { replaceCredential: true },
+      ),
       previousAccount,
     };
   });
@@ -1017,9 +983,7 @@ export async function clearCanopyCloudAccountUnlessGuest(
   });
 }
 
-export async function resetUnreadableCanopyCloudAccount(
-  withReplicaPurgeFence: CanopyCloudAccountTransition<void>,
-): Promise<ResetUnreadableCanopyCloudAccountResult> {
+export async function resetUnreadableCanopyCloudAccount(): Promise<ResetUnreadableCanopyCloudAccountResult> {
   return withAccountSaveLock(async () => {
     const recovery = await credentialPort.inspectForRecovery();
     if (recovery.status === 'absent') {
@@ -1039,7 +1003,7 @@ export async function resetUnreadableCanopyCloudAccount(
     }
 
     const quarantine = await recovery.prepareQuarantine();
-    await withReplicaPurgeFence(() => quarantine.move());
+    await quarantine.move();
     writeCache(null);
     resetCanopyCloudSessionCredential();
     notifyAccountChangeOrThrow(null);

@@ -49,6 +49,7 @@ import { useBranchDisplayStore } from '@/stores/branchDisplayStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { useGitHubStore } from '@/stores/githubStore';
+import { useCustomBotForProject } from '@/components/bots/useBotWorkspace';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { LoadingSpinner } from '@/components/shared/loading/spinners/LoadingSpinner';
 import { PageTitlebar } from '@/components/shared/PageTitlebar';
@@ -154,9 +155,13 @@ export function ArchivedContainersOverviewPage({
       ? s.chatProjects.find((project) => project.id === workspaceId)?.name
       : undefined,
   );
+  // The Bot page names the Bot it shows: a custom Bot by its own name
+  // (CAN-9797), the default Bot as the Orchestrator.
+  const customBotName = useCustomBotForProject(workspaceId)?.name;
   const workspaceName =
     surface === 'app-advisor'
-      ? ORCHESTRATOR_LABEL
+      ? (customBotName ??
+        (workspaceId === APP_ADVISOR_PROJECT_ID ? ORCHESTRATOR_LABEL : ''))
       : (codeWorkspaceName ?? coworkWorkspaceName ?? workspaceId);
 
   // Legacy (pre-entry) archived chats: cowork and App Advisor only. They are
@@ -450,6 +455,7 @@ export function ArchivedContainersOverviewPage({
               <div className="flex flex-col gap-0.5">
                 {visibleLegacyChats.map((chat) => (
                   <Tooltip
+                    whenClipped
                     key={chat.id}
                     label={getStandaloneRowLabel(chat)}
                     clamp
@@ -625,6 +631,7 @@ function PendingArchivedRow({
         <LoadingSpinner tone="secondary" />
       </span>
       <Tooltip
+        whenClipped
         label={displayName}
         clamp
         replayBlock

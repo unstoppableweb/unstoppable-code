@@ -28,6 +28,10 @@ import {
 } from '../../lib/disposable';
 import { Emitter, Event, Relay } from '../../lib/emitter';
 import { rot } from '../numbers';
+import {
+  keepFocusWithin,
+  moveNodeKeepingFocus,
+} from '../panel-content-adoption';
 import { type IBoundarySashes, Orientation, type Sash } from '../sash';
 import {
   type AutoSizing,
@@ -1541,7 +1545,7 @@ export class GridView implements IDisposable {
   }
 
   private attachRoot(root: BranchNode): BranchNode {
-    this.element.appendChild(root.element);
+    moveNodeKeepingFocus(this.element, root.element);
     this.onDidSashResetRelay.input = root.onDidSashReset;
     this.onDidSashChangeRelay.input = root.onDidSashChange;
     this._onDidChange.input = Event.map(
@@ -1770,6 +1774,18 @@ export class GridView implements IDisposable {
    * @param location The {@link GridLocation location} to insert the view on.
    */
   addView(view: IView, size: number | Sizing, location: GridLocation): void {
+    // A split removes the view it splits before its new branch joins the
+    // document; the person may be typing in it.
+    keepFocusWithin(this.element, (): void => {
+      this.addViewInner(view, size, location);
+    });
+  }
+
+  private addViewInner(
+    view: IView,
+    size: number | Sizing,
+    location: GridLocation,
+  ): void {
     if (this.hasMaximizedView()) {
       this.exitMaximizedView();
     }
@@ -1851,6 +1867,18 @@ export class GridView implements IDisposable {
    * @param sizing Whether to distribute other {@link IView view}'s sizes.
    */
   removeView(
+    location: GridLocation,
+    sizing?: DistributeSizing | AutoSizing,
+  ): IView {
+    // Removing a view can promote its sibling to the root, moving the panel
+    // the person is typing in.
+    return keepFocusWithin(
+      this.element,
+      (): IView => this.removeViewInner(location, sizing),
+    );
+  }
+
+  private removeViewInner(
     location: GridLocation,
     sizing?: DistributeSizing | AutoSizing,
   ): IView {
@@ -1958,6 +1986,16 @@ export class GridView implements IDisposable {
    * @param to The index where the {@link IView view} should move to.
    */
   moveView(parentLocation: GridLocation, from: number, to: number): void {
+    keepFocusWithin(this.element, (): void => {
+      this.moveViewInner(parentLocation, from, to);
+    });
+  }
+
+  private moveViewInner(
+    parentLocation: GridLocation,
+    from: number,
+    to: number,
+  ): void {
     if (this.hasMaximizedView()) {
       this.exitMaximizedView();
     }
@@ -1980,6 +2018,12 @@ export class GridView implements IDisposable {
    * @param to The {@link GridLocation location} of another view.
    */
   swapViews(from: GridLocation, to: GridLocation): void {
+    keepFocusWithin(this.element, (): void => {
+      this.swapViewsInner(from, to);
+    });
+  }
+
+  private swapViewsInner(from: GridLocation, to: GridLocation): void {
     if (this.hasMaximizedView()) {
       this.exitMaximizedView();
     }

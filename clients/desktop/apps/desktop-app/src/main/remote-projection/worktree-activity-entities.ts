@@ -14,6 +14,7 @@ import { worktreeScopedParentLocalId } from '@canopy/protocol/remote-control/she
 import { validateId } from '../lib/validation';
 import { meterRemoteRead } from '../lib/remote-read-meter';
 import { readWorktreeSummary } from '../lib/worktree-summary-persistence';
+import { readWorktreeSummaryInDaemon } from '../canopy-runtime/daemon-worktree-read-route';
 import { isWorktreeSummaryGenerating } from '../lib/worktree-summary-scheduler';
 import {
   listPlans,
@@ -153,10 +154,13 @@ export async function listSummaryEntitiesForWorktree(input: {
   worktreeLocalId: string;
 }): Promise<RemoteControlEntityEnvelope[]> {
   const { workspaceLocalId, worktreeLocalId } = input;
-  const summary = await readWorktreeSummary(
+  const summary = await readWorktreeSummaryInDaemon(
     workspaceLocalId,
     worktreeLocalId,
-  ).catch(() => null);
+    () => readWorktreeSummary(workspaceLocalId, worktreeLocalId),
+  ).catch(() =>
+    readWorktreeSummary(workspaceLocalId, worktreeLocalId).catch(() => null),
+  );
   if (!summary) return [];
   return [
     {

@@ -603,14 +603,23 @@ export async function showFilesInRenderer(
     firstPage &&
     (firstFileIndex === -1 || firstPage.resultIndex < firstFileIndex)
   ) {
+    // A page kept in its own chat while another chat is selected is placed,
+    // but not shown: it isn't reported as activated.
+    let keptOutOfView = false;
     const activated = await requestBrowserPanel(
       projectId,
       worktreeId,
       firstPage.browserId,
       originChatTabId,
-      { focus: true, ...(payload.intent === 'user' ? {} : { queue: false }) },
+      {
+        focus: true,
+        ...(payload.intent === 'user' ? {} : { queue: false }),
+        onKeptOutOfView: () => {
+          keptOutOfView = true;
+        },
+      },
     ).catch(() => false);
-    if (activated) activatedIndex = firstPage.resultIndex;
+    if (activated && !keptOutOfView) activatedIndex = firstPage.resultIndex;
   } else if (foreground && firstFile) {
     useChatStore.getState().switchTab(firstFile.tabId, target);
     activatedIndex = firstFileIndex;

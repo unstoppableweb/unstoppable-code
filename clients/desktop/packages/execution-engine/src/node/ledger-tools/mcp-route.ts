@@ -6,10 +6,8 @@ import {
   type ServerResponse,
 } from 'node:http';
 import { BRAND } from '@canopy/brand/current';
-import {
-  CANOPY_INJECTED_TOOL_REGISTRY,
-  CANOPY_MCP_TOOL_TIMEOUT_MS,
-} from '../../lib/canopy-injected-tools';
+import { CANOPY_INJECTED_TOOL_REGISTRY } from '../../lib/canopy-injected-tools';
+import { CANOPY_MCP_TOOL_TIMEOUT_MS } from '../../lib/canopy-injected-tool-surfaces';
 import {
   ADD_LEDGER_ENTRY_DESCRIPTION,
   SEARCH_LEDGER_ENTRIES_DESCRIPTION,

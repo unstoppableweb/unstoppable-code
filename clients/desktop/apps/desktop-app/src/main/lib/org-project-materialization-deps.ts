@@ -60,6 +60,7 @@ import { parseOrgProjectSetupPause } from './org-project-setup-journal';
 import { reportActivityMove } from './org-project-activity-move-report';
 import { settleAll } from '@canopy/desktop-shared/node/lib/detached-work';
 import { organizationProjectsAvailable } from '../local-only/hosted-features';
+import { deleteWorkspaceById } from './workspace-deletion';
 
 /** Bounded well inside the server's 15-minute claim lease (see below). */
 export const ORG_PROJECT_CLONE_TIMEOUT_MS = 12 * 60 * 1000;
@@ -247,7 +248,6 @@ export function createProductionDeps(): OrgProjectMaterializationDeps {
           current.owner?.instanceId !== instanceId
         )
           return false;
-        const { deleteWorkspaceById } = await import('./workspace-deletion');
         await deleteWorkspaceById(localWorkspaceId, 'shared_container_fork');
         return true;
       },

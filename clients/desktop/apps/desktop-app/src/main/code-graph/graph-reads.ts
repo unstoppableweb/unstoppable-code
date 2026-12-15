@@ -1,5 +1,5 @@
 import { CanopyClientError } from '@canopy/core-client';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { CodeGraphReadFailureError } from '@canopy/code-graph/host/read-failure';
 import type { CodeGraphQueryKind } from '@canopy/code-graph/host/read-scheduler';
 import type {
@@ -144,17 +144,17 @@ function codeGraphReadAnswerFromWire(
   };
 }
 
-/** Reads one worktree's graph through `worker.codeGraph.query`. */
-export async function readWorktreeCodeGraph(
+/** One worktree's `worker.codeGraph.query` on the read dispatcher. */
+function queryWorktreeCodeGraph(
   scope: CodeGraphReadScope,
   queryKind: CodeGraphQueryKind,
   read: CodeGraphServiceRead,
-  options: { signal?: AbortSignal; via?: CodeGraphDispatchVia } = {},
-): Promise<CodeGraphReadAnswer> {
+  options: { signal?: AbortSignal; via?: CodeGraphDispatchVia },
+): () => Promise<WorkerCodeGraphQueryResult> {
   if (!isQueryKind(queryKind))
     throw new Error(`Code-graph query kind ${queryKind} is internal.`);
-  try {
-    const answer = await dispatcher(options.via).query(
+  return () =>
+    dispatcher(options.via).query(
       'worker.codeGraph.query',
       {
         scope: { workspaceId: scope.projectId, worktreeId: scope.worktreeId },
@@ -169,7 +169,21 @@ export async function readWorktreeCodeGraph(
         ...(options.signal === undefined ? {} : { signal: options.signal }),
       },
     );
-    return codeGraphReadAnswerFromWire(answer);
+}
+
+/**
+ * Reads one worktree's graph through `worker.codeGraph.query`, on whatever
+ * route its caller opened: the renderer summary opens its own (CAN-5089).
+ */
+export async function readWorktreeCodeGraph(
+  scope: CodeGraphReadScope,
+  queryKind: CodeGraphQueryKind,
+  read: CodeGraphServiceRead,
+  options: { signal?: AbortSignal; via?: CodeGraphDispatchVia } = {},
+): Promise<CodeGraphReadAnswer> {
+  const query = queryWorktreeCodeGraph(scope, queryKind, read, options);
+  try {
+    return codeGraphReadAnswerFromWire(await query());
   } catch (error) {
     throw codeGraphReadError(error);
   }
@@ -252,6 +266,26 @@ async function onMainDaemonRoute<T>(
     },
   );
   return value;
+}
+
+/**
+ * An agent graph read or the Claude orientation's build-stamp read (CAN-9905):
+ * the same query with the main daemon route open, as the status read takes.
+ */
+export async function readAgentWorktreeCodeGraph(
+  scope: CodeGraphReadScope,
+  queryKind: CodeGraphQueryKind,
+  read: CodeGraphServiceRead,
+  options: { signal?: AbortSignal; via?: CodeGraphDispatchVia } = {},
+): Promise<CodeGraphReadAnswer> {
+  const query = queryWorktreeCodeGraph(scope, queryKind, read, options);
+  try {
+    return codeGraphReadAnswerFromWire(
+      await onMainDaemonRoute(scope, 'query', query),
+    );
+  } catch (error) {
+    throw codeGraphReadError(error);
+  }
 }
 
 /** Whether the worktree has a graph, and whether a source build is pending. */

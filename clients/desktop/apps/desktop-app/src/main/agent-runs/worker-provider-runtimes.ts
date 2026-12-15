@@ -1,43 +1,37 @@
-import type { AgentProviderType } from '@canopy/desktop-shared/types';
-import type { AgentInterfacePort } from '../agents/agent-interface-port';
-import type { AgentProvider, AgentSessionOptions } from '../agents/types';
+import type {
+  WorkerProviderHarness,
+  WorkerProviderRuntime,
+} from '@canopy/core-runtime/node/agent/providers/shared';
 
-/*
- * Worker-owned provider runtimes (CAN-4116, CAN-4117): the only code that
- * constructs a provider for its harness. Each is loaded lazily, so provider
- * modules stay out of Electron main's startup graph, and is reached only from
- * inside an agent worker run.
- */
-export type WorkerProviderHarness = NonNullable<
-  AgentSessionOptions['executionHarness']
->;
-
-export interface WorkerProviderRuntime {
-  readonly harness: WorkerProviderHarness;
-  /** Asserts an agent worker context; resolves the provider for `providerType`. */
-  providerFor(
-    providerType: AgentProviderType,
-    interfacePort: AgentInterfacePort,
-  ): Promise<AgentProvider>;
-}
+export type { WorkerProviderHarness, WorkerProviderRuntime };
 
 const LOADERS: Partial<
   Record<WorkerProviderHarness, () => Promise<WorkerProviderRuntime>>
 > = {
   antigravity: async () =>
     (
-      await import('./antigravity-worker-runtime')
+      await import('@canopy/core-runtime/node/agent/providers/antigravity')
     ).getAntigravityWorkerRuntime(),
   claude: async () =>
-    (await import('./claude-worker-runtime')).getClaudeWorkerRuntime(),
+    (await import('@canopy/core-runtime/node/agent/providers/claude'))
+      .claudeRuntime()
+      .getClaudeWorkerRuntime(),
   codex: async () =>
-    (await import('./codex-worker-runtime')).getCodexWorkerRuntime(),
+    (
+      await import('@canopy/core-runtime/node/agent/providers/codex')
+    ).getCodexWorkerRuntime(),
   copilot: async () =>
-    (await import('./copilot-worker-runtime')).getCopilotWorkerRuntime(),
+    (
+      await import('@canopy/core-runtime/node/agent/providers/copilot')
+    ).getCopilotWorkerRuntime(),
   cursor: async () =>
-    (await import('./cursor-worker-runtime')).getCursorWorkerRuntime(),
+    (
+      await import('@canopy/core-runtime/node/agent/providers/cursor')
+    ).getCursorWorkerRuntime(),
   opencode: async () =>
-    (await import('./opencode-worker-runtime')).getOpenCodeWorkerRuntime(),
+    (
+      await import('@canopy/core-runtime/node/agent/providers/opencode')
+    ).getOpenCodeWorkerRuntime(),
 };
 
 const loaded = new Map<WorkerProviderHarness, Promise<WorkerProviderRuntime>>();

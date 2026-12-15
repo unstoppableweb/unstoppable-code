@@ -14,6 +14,8 @@ export function useGatewayKeyStatus(
   organizationId: string | null,
   baseUrl: string | null,
   revision = 0,
+  /** The gateway in the owner's list (CAN-10012); omitted means the default. */
+  gatewayId?: string,
 ): AiGatewayDeviceKeyStatus {
   const [status, setStatus] = useState<AiGatewayDeviceKeyStatus>('loading');
   const [changes, setChanges] = useState(0);
@@ -28,9 +30,19 @@ export function useGatewayKeyStatus(
       bump,
     );
     const unsubscribeMain =
-      window.api.onModelGatewayCredentialChanged?.((changed) => {
-        if (changed === organizationId) bump();
-      }) ?? ((): void => undefined);
+      window.api.onModelGatewayCredentialChanged?.(
+        (changed, changedGateway) => {
+          if (
+            changed === organizationId &&
+            // Without an id this reads the default, whichever
+            // id a change names, so any change re-reads it.
+            (gatewayId === undefined ||
+              changedGateway === undefined ||
+              changedGateway === gatewayId)
+          )
+            bump();
+        },
+      ) ?? ((): void => undefined);
     const unsubscribeDeviceUse =
       window.api.modelGatewayDeviceUse.onChanged(bump);
     return (): void => {
@@ -38,37 +50,39 @@ export function useGatewayKeyStatus(
       unsubscribeMain();
       unsubscribeDeviceUse();
     };
-  }, [organizationId]);
+  }, [organizationId, gatewayId]);
   useEffect(() => {
     if (organizationId === null || baseUrl === null) {
       setStatus('loading');
       return undefined;
     }
     let cancelled = false;
-    void window.api.loadModelGatewayCredential(organizationId, baseUrl).then(
-      (stored) => {
-        if (cancelled) return;
-        setStatus(
-          stored.secureStorageFailure || !stored.storageAvailable
-            ? 'unavailable'
-            : stored.notUsedOnThisComputer
-              ? 'not-used'
-              : stored.apiKey.trim()
-                ? stored.lastError
-                  ? 'rejected'
-                  : 'saved'
-                : stored.keyForOtherUrl
-                  ? 'old-url'
-                  : 'missing',
-        );
-      },
-      () => {
-        if (!cancelled) setStatus('unavailable');
-      },
-    );
+    void window.api
+      .loadModelGatewayCredential(organizationId, baseUrl, gatewayId)
+      .then(
+        (stored) => {
+          if (cancelled) return;
+          setStatus(
+            stored.secureStorageFailure || !stored.storageAvailable
+              ? 'unavailable'
+              : stored.notUsedOnThisComputer
+                ? 'not-used'
+                : stored.apiKey.trim()
+                  ? stored.lastError
+                    ? 'rejected'
+                    : 'saved'
+                  : stored.keyForOtherUrl
+                    ? 'old-url'
+                    : 'missing',
+          );
+        },
+        () => {
+          if (!cancelled) setStatus('unavailable');
+        },
+      );
     return (): void => {
       cancelled = true;
     };
-  }, [organizationId, baseUrl, revision, changes, account]);
+  }, [organizationId, baseUrl, gatewayId, revision, changes, account]);
   return status;
 }

@@ -74,6 +74,7 @@ export function KeyValueTable({
           >
             <div className="grid min-w-0 grid-cols-1 gap-x-3 gap-y-0.5 text-s @xs:grid-cols-[minmax(120px,180px)_minmax(0,1fr)]">
               <Tooltip
+                whenClipped
                 replayBlock
                 label={key}
                 clamp={false}

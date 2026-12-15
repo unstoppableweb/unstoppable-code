@@ -64,9 +64,11 @@ export function createCoreChatSettingsHost(
         let modelConfig: AgentModelConfig | undefined;
         let markExplicitEffort = false;
         if (thinkingLevel !== undefined || speed !== undefined) {
-          const current = await dependencies.readTab(target);
-          modelConfig = { ...current?.modelConfig };
+          // The canonical reducer merges the caller's changed fields with
+          // the settings it sees at publication.
+          modelConfig = {};
           if (thinkingLevel !== undefined) {
+            const current = await dependencies.readTab(target);
             modelConfig.thinkingLevel = thinkingLevel;
             markExplicitEffort =
               current?.defaultStampModel !== undefined &&

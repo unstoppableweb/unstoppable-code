@@ -69,7 +69,7 @@ function boundedEntryId(value: unknown): string | null {
     : null;
 }
 
-function isoTimestampOrNull(value: unknown): string | null {
+export function isoTimestampOrNull(value: unknown): string | null {
   if (typeof value !== 'string' || value.length > MAX_TIMESTAMP_LENGTH) {
     return null;
   }

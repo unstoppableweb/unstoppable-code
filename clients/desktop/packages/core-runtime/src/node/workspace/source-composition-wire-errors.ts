@@ -136,7 +136,6 @@ export class CoreLifecycleRefusedError extends Error {
 /** Where a client rereads before retrying an `after_refresh` failure. */
 const REFRESH_RESOURCES: Readonly<Record<string, string>> = {
   'core.worktree.branch.rename': 'core.worktree.get',
-  'core.sharedContainer.fork': 'core.workspace.list',
   'core.workspace.composition.combine': 'core.workspace.composition.options',
   'core.workspace.composition.split':
     'core.workspace.composition.split.preview',

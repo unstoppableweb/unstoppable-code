@@ -12,7 +12,7 @@ import type {
   CanopyGrantName,
   CanopyQueryResult,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import path from 'node:path';
 import {
   inheritedDenyRules,
@@ -40,7 +40,14 @@ import {
 import type { CanopyInjectedToolRuntime } from '../canopy-tools/core';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
-import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import {
+  daemonChatScopeDecided,
+  daemonServesChatScope,
+} from '../canopy-runtime/daemon-chat-scope-route';
+import {
+  desktopChatReader,
+  LOCAL_DESKTOP_AUTHORITY_ID,
+} from '../canopy-runtime/desktop-runtime-identity';
 import {
   getApprovalSettingsRevision,
   getChatApprovalStateRevision,
@@ -174,16 +181,6 @@ function hasPathTarget(target: ApprovalRule['target']): boolean {
     (target.kind === 'browser-upload' && target.path !== undefined)
   );
 }
-
-/** A new worktree for a started chat, or why none was created (CAN-5830). */
-export type DesktopChatWorktreeResult =
-  | { ok: true; worktreeId: string }
-  | {
-      ok: false;
-      code: 'surface_unavailable' | 'execution_failed';
-      message: string;
-      retryable: boolean;
-    };
 
 /** The refusal of an agent message to a terminal-driven chat. */
 export function terminalChatRefusal(chatId: string): string {
@@ -1180,6 +1177,54 @@ export function createDesktopEnvironmentPort(
   };
 }
 
+const AGENT_ACTIONS_TURN_READER = desktopChatReader('agent-actions');
+
+type ChatTarget = {
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly chatId: string;
+};
+
+/**
+ * The turn core-daemon's queue is running in a chat, read as main's exact
+ * turn reader: the turn only, no queued row or host path. A failed read
+ * rejects typed.
+ */
+async function readDaemonRunningTurn(
+  target: ChatTarget,
+  runtime: () => DesktopEnvironmentRuntime,
+): Promise<{ userMessageId: string; automation?: true } | undefined> {
+  const { runningTurns } = await runtime().query(
+    'core.chat.queue.snapshot.get',
+    {
+      scope: { workspaceId: target.projectId, worktreeId: target.worktreeId },
+      runningTurnsOnly: true,
+    },
+    { caller: AGENT_ACTIONS_TURN_READER },
+  );
+  return runningTurns?.find(({ chatId }) => chatId === target.chatId);
+}
+
+/**
+ * CAN-9910 row 35: whether the chat queue is running an automation run's
+ * turn in this chat. Under the daemon route main has no queue, so a scope
+ * core-daemon serves, or one main cannot decide yet, is read from it and a
+ * failed read rejects typed. A decided scope it does not serve runs no queue
+ * turn: the daemon refuses it.
+ */
+export async function runningAutomationQueueTurn(
+  target: ChatTarget,
+  runtime: () => DesktopEnvironmentRuntime = getDesktopCanopyRuntime,
+): Promise<boolean> {
+  const { getChatQueueService, isMainChatQueueAdmitted } =
+    await import('../services/chat-queue-service');
+  if (isMainChatQueueAdmitted())
+    return getChatQueueService().runningAutomationTurn(target);
+  if (!daemonServesChatScope(target) && daemonChatScopeDecided(target))
+    return false;
+  return (await readDaemonRunningTurn(target, runtime))?.automation === true;
+}
+
 /**
  * The parent turn a tool call belongs to: the user message of the turn the
  * calling chat is running, as its trusted runtime recorded it when the turn
@@ -1190,6 +1235,7 @@ export function createDesktopEnvironmentPort(
  */
 export async function resolveDesktopTurnKey(
   call: DesktopAgentActionCall,
+  runtime: () => DesktopEnvironmentRuntime = getDesktopCanopyRuntime,
 ): Promise<string | undefined> {
   const scope = call.scope;
   if (!scope) return undefined;
@@ -1198,9 +1244,16 @@ export async function resolveDesktopTurnKey(
     worktreeId: scope.worktreeId,
     chatId: scope.chatId,
   };
-  const { getChatQueueService } =
+  const { getChatQueueService, isMainChatQueueAdmitted } =
     await import('../services/chat-queue-service');
-  const queued = getChatQueueService().runningTurnUserMessageId(target);
+  // CAN-9199 CQ-2c-0: under the daemon route the daemon queue runs the turn,
+  // read as main's exact turn reader; a failed read names no queued turn.
+  const queued = isMainChatQueueAdmitted()
+    ? getChatQueueService().runningTurnUserMessageId(target)
+    : await readDaemonRunningTurn(target, runtime).then(
+        (turn) => turn?.userMessageId,
+        () => undefined,
+      );
   if (queued) return `${scope.chatId}:${queued}`;
   const { getClaudeTerminalSessionService } =
     await import('../integration/claude-terminal-session-service');
@@ -1332,84 +1385,6 @@ const defaultDeps: DesktopEnvironmentPortDeps = {
       });
   },
 };
-
-/**
- * CAN-5830: the new worktree a started chat runs in, created in main through
- * the keyed W5 writer. Refused, before anything is written, while no
- * interface shows the calling chat (D9).
- */
-export async function createDesktopChatWorktree(
-  request: {
-    workspaceId: string;
-    baseWorktreeId: string;
-    idempotencyKey: string;
-  },
-  call: DesktopAgentActionCall,
-): Promise<DesktopChatWorktreeResult> {
-  const runtime = call.host.worktreeActionRuntime;
-  if (!runtime)
-    return {
-      ok: false,
-      code: 'execution_failed',
-      message: 'Starting chats needs a worktree chat.',
-      retryable: false,
-    };
-  const [
-    { agentChatInterfacePresent, AGENT_CHAT_INTERFACE_TEXTS },
-    { createAgentChatWorktree },
-  ] = await Promise.all([
-    import('../canopy-tools/agent-chat-interface'),
-    import('../lib/agent-chat-worktree'),
-  ]);
-  if (
-    !agentChatInterfacePresent({
-      projectId: runtime.projectId,
-      worktreeId: runtime.worktreeId,
-      chatId: runtime.chatId,
-      action: {
-        type: 'worktree.create',
-        workspaceId: request.workspaceId,
-        baseWorktreeId: request.baseWorktreeId,
-        select: false,
-      },
-    })
-  )
-    return {
-      ok: false,
-      code: 'surface_unavailable',
-      message: AGENT_CHAT_INTERFACE_TEXTS.needsWindow,
-      retryable: true,
-    };
-  call.signal?.throwIfAborted();
-  try {
-    const created = await createAgentChatWorktree({
-      ...request,
-      interfacePort: runtime.interfacePort,
-      getWindow: runtime.getWindow,
-    });
-    if (created.status === 'created')
-      return { ok: true, worktreeId: created.worktreeId };
-    return {
-      ok: false,
-      code:
-        created.status === 'needs-repair'
-          ? 'surface_unavailable'
-          : 'execution_failed',
-      message: created.message,
-      retryable: false,
-    };
-  } catch (cause) {
-    return {
-      ok: false,
-      code: 'execution_failed',
-      message:
-        cause instanceof Error
-          ? cause.message
-          : 'The new worktree could not be created.',
-      retryable: false,
-    };
-  }
-}
 
 export function desktopEnvironmentPortDeps(
   overrides: Partial<DesktopEnvironmentPortDeps> = {},

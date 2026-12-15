@@ -49,20 +49,51 @@ export async function launchPendingModelFixture({ reject = false } = {}) {
       .toBe('gpt-5.6-sol');
     await electronApp.evaluate(({ ipcMain }, reject) => {
       const channel = 'chat:model-change';
-      const original = ipcMain._invokeHandlers.get(channel);
-      if (typeof original !== 'function') {
-        throw new Error('Expected chat:model-change handler to be registered');
-      }
-      ipcMain.removeHandler(channel);
-      ipcMain.handle(channel, async (event, request) => {
-        if (request.model === 'gpt-5.6-luna') {
+      const state = { disposed: false };
+      const handler = async (forward, event, request) => {
+        if (request?.model === 'gpt-5.6-luna') {
           await new Promise((resolve) => {
             globalThis.__releasePendingModel = resolve;
           });
+          if (state.disposed) return false;
           if (reject) return false;
         }
-        return original(event, request);
-      });
+        return forward(event, request);
+      };
+
+      const b2Override = globalThis.__CANOPY_E2E_B2_OVERRIDE__;
+      let restore;
+      if (b2Override && typeof b2Override.overrideInvoke === 'function') {
+        restore = b2Override.overrideInvoke(channel, handler);
+      } else {
+        const original = ipcMain._invokeHandlers.get(channel);
+        if (typeof original !== 'function') {
+          throw new Error(
+            'Expected chat:model-change handler to be registered',
+          );
+        }
+        const forward = async (event, ...args) => original(event, ...args);
+        const wrapped = (event, ...args) => handler(forward, event, ...args);
+        ipcMain.removeHandler(channel);
+        ipcMain.handle(channel, wrapped);
+        const installed = ipcMain._invokeHandlers.get(channel);
+        let restored = false;
+        restore = () => {
+          if (restored) return;
+          restored = true;
+          if (ipcMain._invokeHandlers.get(channel) === installed) {
+            ipcMain.removeHandler(channel);
+            ipcMain.handle(channel, original);
+          }
+        };
+      }
+
+      globalThis.__restorePendingModelOverride = () => {
+        restore();
+        state.disposed = true;
+        globalThis.__releasePendingModel?.();
+        delete globalThis.__releasePendingModel;
+      };
     }, reject);
     await picker.click();
     await selectModelOption(window, 'gpt-5.6-luna');
@@ -71,8 +102,15 @@ export async function launchPendingModelFixture({ reject = false } = {}) {
         electronApp.evaluate(() => typeof globalThis.__releasePendingModel),
       )
       .toBe('function');
-    return { electronApp, userDataDir, window, picker };
+    return {
+      electronApp,
+      userDataDir,
+      window,
+      picker,
+      restore: () => restorePendingModelOverride(electronApp),
+    };
   } catch (error) {
+    await restorePendingModelOverride(electronApp).catch(() => undefined);
     await closeCanopy(electronApp, userDataDir);
     throw error;
   }
@@ -80,6 +118,26 @@ export async function launchPendingModelFixture({ reject = false } = {}) {
 
 export async function releasePendingModel(electronApp) {
   await electronApp.evaluate(() => globalThis.__releasePendingModel?.());
+}
+
+/**
+ * Restores the `chat:model-change` override installed by
+ * `launchPendingModelFixture` and releases any pending model-change barrier.
+ */
+export async function restorePendingModelOverride(electronApp) {
+  try {
+    await electronApp.evaluate(() => {
+      const restore = globalThis.__restorePendingModelOverride;
+      delete globalThis.__restorePendingModelOverride;
+      restore?.();
+    });
+  } catch (error) {
+    const proc = electronApp.process?.();
+    if (proc && (proc.exitCode !== null || proc.signalCode !== null)) {
+      return;
+    }
+    throw error;
+  }
 }
 
 /**

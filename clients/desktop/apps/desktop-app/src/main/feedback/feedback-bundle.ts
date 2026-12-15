@@ -62,7 +62,7 @@ import {
   hasWin32ShortNameComponent,
   readMinidumpExecutablePath,
   type CrashDumpClassification,
-} from '@canopy/desktop-instrumentation/electron/main';
+} from '@canopy/desktop-instrumentation/node';
 import {
   COWORK_HOME_WORKTREE_ID,
   FEEDBACK_AREAS,

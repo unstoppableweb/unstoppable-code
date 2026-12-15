@@ -341,10 +341,11 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
       {
         id: 'usage-limit-arrival-routed',
         title: 'Credits bought: using AI Credits',
-        note: "Buy credits routed this chat once the purchase landed. The purchase is the card's state until the first credits turn starts, so no balance repeats it; the reset time sits beside the secondary switch it explains.",
+        note: "Buy credits chose AI Credits for this chat once the purchase landed. The purchase is the card's state until the first credits turn starts, so no balance repeats it. The sentence says the chat stays on credits until the user switches back (CAN-8724), so the reset time beside the secondary switch only says when switching back would work.",
         intent: 'positive',
         heading: '16 AI Credits added.',
-        message: 'Ready to use in this chat.',
+        message:
+          'Ready to use. This chat stays on AI Credits until you switch back.',
         aside: (
           <span className="pr-1 shrink-0 whitespace-nowrap tabular-nums fg-tertiary">
             Claude resets 5:30 PM
@@ -361,6 +362,32 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
         actions: [
           { label: 'Claude settings' },
           { label: 'Resume', variant: 'primary' },
+        ],
+        dismissible: true,
+      },
+      {
+        id: 'gateway-turn-failed-before-dispatch',
+        title: 'Gateway turn failed: refused before sending',
+        note: 'Gallery only. Shown only when main confirms a local refusal with no request sent across the whole turn (CAN-9268). The gateway name is masked in replay; Details starts collapsed.',
+        intent: 'destructive',
+        heading: "Couldn't send this to Halvorsen Bob",
+        message: 'Nothing was sent. Try again or choose another provider.',
+        actions: [
+          { label: 'Choose another provider' },
+          { label: 'Try again', variant: 'primary' },
+        ],
+        dismissible: true,
+      },
+      {
+        id: 'gateway-turn-failed-response',
+        title: 'Gateway turn failed: the gateway returned an error',
+        note: 'Gallery only. The gateway answered with an error status, so the notice makes no claim that nothing was sent. Details shows the HTTP status; main sends no provider text, which stays in the transcript.',
+        intent: 'destructive',
+        heading: 'Halvorsen Bob returned an error',
+        message: 'Try again or choose another provider.',
+        actions: [
+          { label: 'Choose another provider' },
+          { label: 'Try again', variant: 'primary' },
         ],
         dismissible: true,
       },
@@ -764,11 +791,12 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
       {
         id: 'routing-status-personal',
         title: 'AI Credits routing: personal balance',
-        note: 'One line at the composer width: the balance rides in the sentence, and the trailing slot keeps the reset time beside the secondary switch.',
+        note: 'A persistent AI Credits choice for this chat, or account routing that always uses AI Credits (CAN-8724). The stay sentence leads, the balance follows, and the trailing slot keeps the reset time beside the secondary switch; it may wrap at the narrowest composer width. Account routing only at usage limits states no duration: the balance alone, with no reset time.',
         intent: 'neutral',
         icon: <CoinsIcon size={16} aria-hidden="true" />,
         heading: 'Using AI Credits',
-        message: '1,240 credits left.',
+        message:
+          'This chat stays on AI Credits until you switch back. 1,240 credits left.',
         aside: (
           <span className="pr-1 shrink-0 whitespace-nowrap tabular-nums fg-tertiary">
             Claude resets 5:30 PM

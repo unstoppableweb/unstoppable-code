@@ -30,32 +30,23 @@ import {
   projectIdForBotId,
   type BotId,
 } from '@canopy/protocol/chat-targets';
+import {
+  carryBotModeOrigins,
+  parseBotModeOrigins,
+  type BotModeOrigins,
+} from '@canopy/protocol/bots/bot-mode-origins';
 import { validateId } from '../lib/validation';
 import { isRecord } from '../lib/type-guards';
 import { isBotPrimaryScopeTask } from '../bots/primary-chat';
+import { isBotLive } from '@canopy/protocol/bot-liveness';
+import type { BotRecord } from '@canopy/protocol/canopy-core';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
+import {
+  AgentSenderContextError,
+  type AgentSenderContextErrorCode,
+} from '@canopy/core-runtime/node/chat/host/messaging/agent-sender-context-error';
 
-export type AgentSenderContextErrorCode =
-  | 'not_found'
-  | 'agent_origin_unavailable'
-  | 'owner_boundary'
-  | 'target_not_ready'
-  | 'owner_context_unavailable'
-  | 'advisor_access_disabled'
-  | 'authorization_conflict'
-  | 'validation_failed'
-  | 'unsupported_action';
-
-/** A fail-closed refusal while capturing or revalidating trusted sender context. */
-export class AgentSenderContextError extends Error {
-  constructor(
-    readonly code: AgentSenderContextErrorCode,
-    message: string,
-  ) {
-    super(message);
-    this.name = 'AgentSenderContextError';
-  }
-}
+export { AgentSenderContextError, type AgentSenderContextErrorCode };
 
 export function isAgentSenderContextError(
   error: unknown,
@@ -103,6 +94,8 @@ export interface PipelineStepSenderSource {
   owner: ProjectOwnerContext;
   /** The agent whose admission applies (`ExecutionState.agent_origin`, D11). */
   agentOrigin?: AgentSenderRuntimeSource;
+  /** The run's Bot mode origins (CAN-10162); required so no source forgets them. */
+  botModeOrigins: BotModeOrigins;
 }
 
 /** An automation chat action's own send (CAN-4549): no run, no step. */
@@ -115,6 +108,8 @@ export interface AutomationSenderSource {
   owner: ProjectOwnerContext;
   /** Unset until agent-authored automations apply D11 (CAN-4549 Open question 2). */
   agentOrigin?: AgentSenderRuntimeSource;
+  /** The automation's Bot mode origins (CAN-10162); required so no source forgets them. */
+  botModeOrigins: BotModeOrigins;
 }
 
 export type PipelineSenderSource =
@@ -154,11 +149,34 @@ function refused(
 }
 
 /**
+ * The Bot mode origins an input carries (CAN-10162): the starting turn's set
+ * plus the acting Bot. A chain longer than the maximum starts nothing; the
+ * fixed text echoes no input.
+ */
+function carriedBotModeOrigins(
+  turnBotModeOrigins: BotModeOrigins,
+  actingBot: BotId | undefined,
+): BotModeOrigins {
+  const carried = carryBotModeOrigins(turnBotModeOrigins, actingBot);
+  if (!carried.ok)
+    throw refused(
+      'authorization_conflict',
+      'This work was started by too many Bots in a row, so it can’t start more work.',
+    );
+  return carried.origins;
+}
+
+/**
  * The project of a bot sender. A bot ID that is not well formed keeps the
  * Orchestrator's project, as every bot sender had before Bot identities.
  */
 function botSenderProjectId(botId: string): string {
   return isBotId(botId) ? projectIdForBotId(botId) : APP_ADVISOR_PROJECT_ID;
+}
+
+/** The Bot of a bot sender, by the same fallback as {@link botSenderProjectId}. */
+function senderBotId(botId: string): BotId {
+  return isBotId(botId) ? botId : APP_ADVISOR_BOT_ID;
 }
 
 function validateSafeId(
@@ -371,6 +389,10 @@ function getChatTitle(tabs: ChatTabsFile, chatId: string): string | null {
 
 type SenderLookupOptions = { pipelineOrigin: true };
 
+/** A workflow author's Bot is deleted or archived (CAN-9950). Fixed text. */
+const WORKFLOW_BOT_GONE_MESSAGE =
+  "The Bot that set up this workflow was deleted or archived, so its runs can't act for it any more. Duplicate the workflow to run it as yours.";
+
 async function resolveSenderWorkEntry(
   source: AgentSenderRuntimeSource,
   missingEntryMessage: string,
@@ -396,6 +418,21 @@ async function resolveSenderWorkEntry(
   return resolveWorkEntryForChat(source.projectId, source.chatId);
 }
 
+/** The Bot's saved record, read from disk so a fresh process isn't empty. */
+async function readSenderBotRecord(
+  botId: BotId,
+  unreadableMessage: string,
+): Promise<BotRecord | null> {
+  const { getBotRegistryStore, readBotRegistryLoadState } =
+    await import('../bots/store-runtime');
+  const saved = await readBotRegistryLoadState(getBotRegistryStore(), botId, {
+    readOnly: true,
+  }).catch(() => null);
+  if (!saved || saved.status === 'unreadable' || saved.status === 'unsupported')
+    throw refused('owner_context_unavailable', unreadableMessage);
+  return saved.record;
+}
+
 async function resolveBotSender(
   source: AgentSenderRuntimeSource,
   botId: BotId,
@@ -412,33 +449,21 @@ async function resolveBotSender(
     );
   }
   const { readChatTabsFile } = await import('../lib/chat-tabs-reader');
-  // A workflow sender in home is still only the Bot's current Primary
-  // (BOTS-20 slice 3); chat tabs beside it send as person-driven chats only.
+  // CAN-9950, the one rule for a workflow author in a Bot's home scope: any
+  // live chat there (the Primary or a chat tab beside it) acts for its live
+  // Bot. The Bot comes from the author's project only and the chat must be a
+  // live tab of that project (below), so a routine never acts for another
+  // Bot. A chat tab beside the Primary already sends as this Bot outside
+  // workflows.
   const workflowHome =
     options?.pipelineOrigin && source.worktreeId === BOT_PRIMARY_SCOPE_ID;
   if (workflowHome) {
-    const { getBotRegistryStore, readBotRegistryLoadState } =
-      await import('../bots/registry-store');
-    const saved = await readBotRegistryLoadState(getBotRegistryStore(), botId, {
-      readOnly: true,
-    }).catch(() => null);
-    if (
-      !saved ||
-      saved.status === 'unreadable' ||
-      saved.status === 'unsupported'
-    )
-      throw refused(
-        'owner_context_unavailable',
-        'The workflow author’s chat could not be checked.',
-      );
-    if (
-      saved.record?.primaryChatId !== source.chatId ||
-      saved.record.deletedAt !== null
-    )
-      throw refused(
-        'not_found',
-        'The Orchestrator sender chat is not current.',
-      );
+    const record = await readSenderBotRecord(
+      botId,
+      'The workflow author’s chat could not be checked.',
+    );
+    if (!record || !isBotLive(record))
+      throw refused('agent_origin_unavailable', WORKFLOW_BOT_GONE_MESSAGE);
   }
   // Home holds the Primary and the chat tabs added beside it (owner decision
   // 2026-12-03); the tab must be live below.
@@ -489,10 +514,10 @@ async function resolveBotSender(
   };
 }
 
-async function resolveProjectSender(
+/** The sender project's current type, from its saved config. */
+async function readSenderProjectType(
   source: AgentSenderRuntimeSource,
-  options?: SenderLookupOptions,
-): Promise<ResolvedSender> {
+): Promise<'cowork' | 'code'> {
   const { resolveBackgroundWorkspaceTarget } =
     await import('../services/background-execution-context');
   const target = await resolveBackgroundWorkspaceTarget(
@@ -505,7 +530,50 @@ async function resolveProjectSender(
       'This project type cannot provide trusted sender context.',
     );
   }
-  const projectType = target.workspaceType === 'cowork' ? 'cowork' : 'code';
+  return target.workspaceType === 'cowork' ? 'cowork' : 'code';
+}
+
+/** The sender project's current saved owner, never the recorded one. */
+async function readSenderProjectOwner(
+  projectId: string,
+  worktreeId: string,
+): Promise<ProjectOwnerContext> {
+  const { resolveProjectSavedOwner } = await import('../lib/project-owner');
+  const owner = await resolveProjectSavedOwner({ projectId, worktreeId });
+  if (owner.kind === 'unknown') {
+    throw refused(
+      'owner_context_unavailable',
+      'The sender project owner could not be verified.',
+    );
+  }
+  if (owner.kind === 'none') {
+    throw refused(
+      'unsupported_action',
+      'This project sender has no supported saved owner.',
+    );
+  }
+  return owner;
+}
+
+/** The sender project's name in the main-owned index; a removed one has none. */
+async function readSenderProjectLabel(projectId: string): Promise<string> {
+  const { readWorkspaceIndexEntry } = await import('../lib/sidebar-items');
+  const workspace = await readWorkspaceIndexEntry(projectId);
+  const projectLabel = workspace?.name.trim().slice(0, 256);
+  if (!projectLabel) {
+    throw refused(
+      'owner_context_unavailable',
+      'The sender project display name could not be resolved.',
+    );
+  }
+  return projectLabel;
+}
+
+async function resolveProjectSender(
+  source: AgentSenderRuntimeSource,
+  options?: SenderLookupOptions,
+): Promise<ResolvedSender> {
+  const projectType = await readSenderProjectType(source);
   let currentWorktreeId = source.worktreeId;
 
   if (projectType === 'cowork') {
@@ -546,38 +614,17 @@ async function resolveProjectSender(
     currentWorktreeId = worktree.uuid;
   }
 
-  const { resolveProjectSavedOwner } = await import('../lib/project-owner');
-  const owner = await resolveProjectSavedOwner({
-    projectId: source.projectId,
-    worktreeId: currentWorktreeId,
-  });
-  if (owner.kind === 'unknown') {
-    throw refused(
-      'owner_context_unavailable',
-      'The sender project owner could not be verified.',
-    );
-  }
-  if (owner.kind === 'none') {
-    throw refused(
-      'unsupported_action',
-      'This project sender has no supported saved owner.',
-    );
-  }
+  const owner = await readSenderProjectOwner(
+    source.projectId,
+    currentWorktreeId,
+  );
   const { readChatTabsFile } = await import('../lib/chat-tabs-reader');
   const tabs = await readChatTabsFile(source.projectId, currentWorktreeId);
   const chatTitle = getChatTitle(tabs, source.chatId);
   if (!chatTitle) {
     throw refused('not_found', 'The sender chat is not available.');
   }
-  const { readWorkspaceIndexEntry } = await import('../lib/sidebar-items');
-  const workspace = await readWorkspaceIndexEntry(source.projectId);
-  const projectLabel = workspace?.name.trim().slice(0, 256);
-  if (!projectLabel) {
-    throw refused(
-      'owner_context_unavailable',
-      'The sender project display name could not be resolved.',
-    );
-  }
+  const projectLabel = await readSenderProjectLabel(source.projectId);
   return {
     sender: {
       kind: 'project',
@@ -603,7 +650,164 @@ async function resolveSender(
   return resolveProjectSender(source, options);
 }
 
-async function ensureAppAdvisorAccess(resolved: ResolvedSender): Promise<void> {
+/** The sender of an accepted message as it is now: live, or archived. */
+interface AcceptedSender extends Pick<ResolvedSender, 'sender' | 'owner'> {
+  /** Its whole task was archived, so its own approvals can't be read. */
+  taskArchived?: true;
+}
+
+/** Whether the sender's own task, Work Entry or Bot home still exists. */
+async function senderTaskIsLive(
+  { projectId, worktreeId }: AgentSenderRuntimeSource,
+  projectType: 'cowork' | 'code' | 'bot',
+): Promise<boolean> {
+  if (projectType === 'code') {
+    const { readWorkspaceWorktreesDetailed } =
+      await import('../lib/workspace-persistence');
+    const saved = await readWorkspaceWorktreesDetailed(projectId);
+    return (
+      saved.authority === 'ok' &&
+      saved.worktrees.some((worktree) => worktree.uuid === worktreeId)
+    );
+  }
+  const botId = botIdForProjectId(projectId);
+  if (botId && isBotPrimaryScopeTask(botId, worktreeId)) return true;
+  const { listWorkEntryIds } = await import('../lib/cowork-work-entries');
+  return (await listWorkEntryIds(projectId)).includes(worktreeId);
+}
+
+/**
+ * How the sender's chat was archived, or null when nothing on disk shows it
+ * was. A deleted chat leaves no archive entry. A deleted task's container has
+ * no lock, or one set after it was archived; a restored one has moved on.
+ */
+async function readSenderArchive(
+  source: AgentSenderRuntimeSource,
+  projectType: 'cowork' | 'code' | 'bot',
+): Promise<Pick<AcceptedSender, 'taskArchived'> | null> {
+  const { projectId, worktreeId, chatId } = source;
+  if (await senderTaskIsLive(source, projectType)) {
+    const { readChatArchivesFile } = await import('../lib/chat-archives');
+    const { archived } = await readChatArchivesFile(projectId, worktreeId, {
+      chatIds: [],
+    });
+    if (archived.some(({ tab }) => tab.id === chatId)) return {};
+  }
+  // An archive publishes its container, then clears the live task's chats, and
+  // only then drops its row. So a task that still has a row can be here too.
+  const { archivedContainerHoldsChatReadOnly, readArchivedContainerManifest } =
+    await import('../lib/archived-containers');
+  const manifest = await readArchivedContainerManifest(
+    projectId,
+    worktreeId,
+  ).catch(() => null);
+  return manifest &&
+    manifest.lockedAt === manifest.archivedAt &&
+    !manifest.restoredTo &&
+    (await archivedContainerHoldsChatReadOnly(projectId, worktreeId, chatId))
+    ? { taskArchived: true }
+    : null;
+}
+
+/** Type, owner and project are read as they are now, as for a live chat. */
+async function resolveArchivedSender(
+  source: AgentSenderRuntimeSource,
+): Promise<AcceptedSender | null> {
+  const { projectId, worktreeId: taskId, chatId } = source;
+  const botId = botIdForProjectId(projectId);
+  if (botId) {
+    const archive = await readSenderArchive(source, 'bot');
+    return (
+      archive && {
+        sender: { kind: 'bot', botId, taskId, chatId },
+        owner: { kind: 'none' },
+        ...archive,
+      }
+    );
+  }
+  const projectType = await readSenderProjectType(source);
+  const archive = await readSenderArchive(source, projectType);
+  if (!archive) return null;
+  const owner = await readSenderProjectOwner(projectId, taskId);
+  await readSenderProjectLabel(projectId);
+  return {
+    sender: { kind: 'project', projectType, projectId, taskId, chatId },
+    owner,
+    ...archive,
+  };
+}
+
+/**
+ * The sender of a message that was already accepted (CAN-9967). Capturing a
+ * sender needs its live chat (`resolveSender`); archiving that chat later
+ * takes no authority away, so its accepted messages still go. This is the one
+ * place that tells "archived" from "gone": archived needs a record that says
+ * so, and everything else keeps the live lookup's refusal.
+ */
+async function resolveAcceptedSender(
+  source: AgentSenderRuntimeSource,
+): Promise<AcceptedSender> {
+  const botId = botIdForProjectId(source.projectId);
+  if (botId) {
+    // A drain right after a restart can run before the registry is read, and
+    // an empty one would read as a Bot without a home.
+    const { ensureBotRegistryLoaded } =
+      await import('../project-discovery/bots/registry');
+    await ensureBotRegistryLoaded();
+  }
+  // Default Bot only: Orchestrator can't be archived or deleted.
+  if (botId && botId !== APP_ADVISOR_BOT_ID) {
+    const record = await readSenderBotRecord(
+      botId,
+      'The Bot that sent this message could not be checked.',
+    );
+    // Archiving or deleting a Bot stops what it started, its undelivered
+    // messages included.
+    if (!record || !isBotLive(record))
+      throw refused(
+        'not_found',
+        'The Bot that sent this message was deleted or archived.',
+      );
+  }
+  try {
+    return await resolveSender(source);
+  } catch (error) {
+    if (!isAgentSenderContextError(error) || error.code !== 'not_found')
+      throw error;
+    // A restore between the two reads leaves the chat live again.
+    return (
+      (await resolveArchivedSender(source)) ?? (await resolveSender(source))
+    );
+  }
+}
+
+/**
+ * Re-admission holds a project chat's message to the sender's own approvals.
+ * An archived chat keeps them; an archived task's can't be read, and the
+ * workspace defaults that would stand in may be wider.
+ */
+function requireReadableApprovals(sender: AcceptedSender): void {
+  if (sender.taskArchived)
+    throw refused(
+      'owner_context_unavailable',
+      'The sender’s task was archived, so its tool approvals could not be checked.',
+    );
+}
+
+function requireAcceptedOwner(
+  sender: AcceptedSender,
+  accepted: ProjectOwnerContext | { kind: 'none' },
+): void {
+  if (!sameOwner(sender.owner, accepted))
+    throw refused(
+      'authorization_conflict',
+      'The sender project owner changed after the message was accepted.',
+    );
+}
+
+async function ensureAppAdvisorAccess(
+  resolved: Pick<ResolvedSender, 'sender' | 'owner'>,
+): Promise<void> {
   if (resolved.sender.kind !== 'project') return;
   const { decideAppAdvisorAccessForCaller } =
     await import('../lib/app-advisor-project-agent-access');
@@ -635,6 +839,8 @@ export async function buildAgentSenderRequest(
   source: AgentSenderRuntimeSource,
   acceptedInputId: string,
   targetProjectId: string,
+  /** The sending turn's Bot mode origins (CAN-10162); the sending Bot is added. */
+  turnBotModeOrigins: BotModeOrigins,
 ): Promise<AgentSenderRequestFields> {
   validateSafeId(acceptedInputId, 'acceptedInputId');
   validateSafeId(targetProjectId, 'targetProjectId');
@@ -645,12 +851,19 @@ export async function buildAgentSenderRequest(
     }
 
     const capturedAt = new Date().toISOString();
+    const botModeOrigins = carriedBotModeOrigins(
+      turnBotModeOrigins,
+      resolved.sender.kind === 'bot'
+        ? senderBotId(resolved.sender.botId)
+        : undefined,
+    );
     let provenance: AgentSenderProvenance;
     if (resolved.sender.kind === 'bot' && resolved.owner.kind === 'none') {
       provenance = {
         version: 1,
         capturedAt,
         acceptedInputId,
+        botModeOrigins,
         sender: resolved.sender,
         owner: { kind: 'none' },
       };
@@ -662,6 +875,7 @@ export async function buildAgentSenderRequest(
         version: 1,
         capturedAt,
         acceptedInputId,
+        botModeOrigins,
         sender: resolved.sender,
         owner: resolved.owner,
       };
@@ -823,14 +1037,14 @@ async function resolvePipelineAgentOrigin(
   } catch (error) {
     if (
       isAgentSenderContextError(error) &&
-      error.code === 'owner_context_unavailable'
+      (error.code === 'owner_context_unavailable' ||
+        error.code === 'agent_origin_unavailable')
     )
       throw error;
     if (isAgentSenderContextError(error) && error.code === 'not_found') {
       await assertPipelineAuthorOwner(origin, owner);
-      const author = isBotProjectId(origin.projectId)
-        ? `${ORCHESTRATOR_LABEL} chat`
-        : 'chat';
+      // Fixed text: no Bot name, chat title or other user-authored string.
+      const author = isBotProjectId(origin.projectId) ? 'Bot chat' : 'chat';
       // Match the recovery guidance on the workflow's schedule editor.
       throw refused(
         'agent_origin_unavailable',
@@ -955,6 +1169,12 @@ export async function buildPipelineSenderRequest(
       'The run owner could not be verified.',
     );
   if (source.agentOrigin) validateSource(source.agentOrigin);
+  // The run's set plus the Bot whose chat started it, when one did (CAN-10162).
+  const botModeOrigins = carriedBotModeOrigins(
+    source.botModeOrigins,
+    (source.agentOrigin && botIdForProjectId(source.agentOrigin.projectId)) ??
+      undefined,
+  );
   try {
     if (source.agentOrigin)
       await revalidatePipelineAgentOrigin(
@@ -973,6 +1193,7 @@ export async function buildPipelineSenderRequest(
       version: 1,
       capturedAt: new Date().toISOString(),
       acceptedInputId,
+      botModeOrigins,
       sender,
       owner: source.owner,
       ...('automationContinuation' in source && source.automationContinuation
@@ -1015,6 +1236,9 @@ function pipelineProvenance(value: unknown): PipelineProvenance | null {
     version: evidence.version,
     capturedAt: evidence.capturedAt,
     acceptedInputId: evidence.acceptedInputId,
+    ...(evidence.botModeOrigins
+      ? { botModeOrigins: evidence.botModeOrigins }
+      : {}),
     sender: evidence.sender,
     owner: evidence.owner,
     ...('agentOrigin' in evidence && evidence.agentOrigin
@@ -1189,6 +1413,11 @@ export function parseAgentSenderProvenance(
   } catch {
     return null;
   }
+  // A garbled set is no evidence: the input is refused, never sent uncapped.
+  const origins = parseBotModeOrigins(value.botModeOrigins);
+  if (origins.kind === 'garbled') return null;
+  const botModeOrigins =
+    origins.kind === 'set' ? { botModeOrigins: origins.origins } : {};
   if (!isRecord(value.sender)) return null;
   const sender = parseChatAgentSentInfo({
     sender: value.sender,
@@ -1215,6 +1444,7 @@ export function parseAgentSenderProvenance(
       version: 1,
       capturedAt: value.capturedAt,
       acceptedInputId: value.acceptedInputId,
+      ...botModeOrigins,
     };
   }
   if (sender.kind === 'bot') {
@@ -1232,6 +1462,7 @@ export function parseAgentSenderProvenance(
       version: 1,
       capturedAt: value.capturedAt,
       acceptedInputId: value.acceptedInputId,
+      ...botModeOrigins,
     };
   }
   // A cloud chat's send never reaches a desktop chat.
@@ -1244,6 +1475,7 @@ export function parseAgentSenderProvenance(
     version: 1,
     capturedAt: value.capturedAt,
     acceptedInputId: value.acceptedInputId,
+    ...botModeOrigins,
   };
 }
 
@@ -1400,10 +1632,11 @@ async function revalidateTarget(
 
 /**
  * Recheck sender provenance and the current App Advisor target before a
- * queued or terminal-backed agent send is dispatched. Ordinary requests with
- * no sender metadata return immediately; any partial or inconsistent set is
- * a typed refusal. This intentionally returns no replacement metadata, so the
- * accepted owner/title remain the captured facts.
+ * queued or terminal-backed agent send is dispatched. The sender's chat may
+ * have been archived since the message was accepted (`resolveAcceptedSender`).
+ * Ordinary requests with no sender metadata return immediately; any partial
+ * or inconsistent set is a typed refusal. This intentionally returns no
+ * replacement metadata, so the accepted owner/title remain the captured facts.
  */
 export async function revalidateAgentSenderRequest(
   request: ChatSendMessageRequest,
@@ -1534,19 +1767,14 @@ export async function revalidateAgentSenderRequest(
             worktreeId: evidence.sender.taskId,
             chatId: evidence.sender.chatId,
           };
-    const currentSender = await resolveSender(senderSource);
+    const currentSender = await resolveAcceptedSender(senderSource);
     if (!sameSender(currentSender.sender, evidence.sender)) {
       throw refused(
         'authorization_conflict',
         'The sender identity has changed.',
       );
     }
-    if (!sameOwner(currentSender.owner, evidence.owner)) {
-      throw refused(
-        'authorization_conflict',
-        'The sender project owner changed after the message was accepted.',
-      );
-    }
+    requireAcceptedOwner(currentSender, evidence.owner);
     if (
       evidence.sender.kind === 'project' &&
       isBotProjectId(request.projectId)
@@ -1564,6 +1792,7 @@ export async function revalidateAgentSenderRequest(
       // A queued message can wait while the target's approvals change: admit
       // it again against the target as it is now, the settings its dispatch
       // runs with. App Advisor targets keep their own access check above.
+      requireReadableApprovals(currentSender);
       const { readmitQueuedProjectMessage } =
         await import('../agent-actions/desktop-project-bot-port');
       await readmitQueuedProjectMessage(
@@ -1579,6 +1808,11 @@ export async function revalidateAgentSenderRequest(
         },
         request.agentSendSetup?.startedChat === true,
       );
+      // A chat deleted, or a task archived, during that read was measured
+      // against the workspace defaults.
+      const readmittedSender = await resolveAcceptedSender(senderSource);
+      requireReadableApprovals(readmittedSender);
+      requireAcceptedOwner(readmittedSender, evidence.owner);
     }
   } catch (error) {
     if (isAgentSenderContextError(error)) throw error;

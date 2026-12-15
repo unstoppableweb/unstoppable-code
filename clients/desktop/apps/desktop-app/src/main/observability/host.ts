@@ -9,7 +9,7 @@ import {
   failDesktopOperation,
   startDesktopOperation,
   succeedDesktopOperation,
-} from '@canopy/desktop-instrumentation/electron/main';
+} from '@canopy/desktop-instrumentation/node';
 import type * as AccountProxyUsagePorts from '../account-proxy/service';
 import {
   getAccountProxySessionUsage,

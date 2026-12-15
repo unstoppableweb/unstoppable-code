@@ -1,9 +1,7 @@
 import { CanopyClientError } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import {
-  CanopyOperationError,
-  type PlatformOperatingSystem,
-} from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { type PlatformOperatingSystem } from '@canopy/core-runtime';
 import { isValidId } from '@canopy/core-runtime/node/identifiers';
 import { isReservedProjectId } from '@canopy/protocol/chat-targets';
 import {
@@ -37,18 +35,23 @@ import { isAppManagedChatWorkspace } from './paths';
  * measurement. Only a window's or the renderer relay's local desktop caller is
  * routed, and only for a project folder under `workspaces/`: an app-managed
  * chat project, a revision 2 list and an invalid id are answered in process,
- * as is every other caller. A host that isn't selected, a daemon latched or
- * found unreachable, a session that closes under the read, or a read refused
- * for a lapsed lease, lists in process. Any other refusal is the answer.
+ * as is every other caller. A host that isn't selected lists in process, as
+ * does a daemon that advertises no list to this peer (one this app attached to
+ * but did not launch). A daemon latched or found unreachable, a session that
+ * closes under the read, or a read refused for a lapsed lease is refused as
+ * unavailable, and nothing is listed in process (CAN-9913 PR 7.11c). Any
+ * other refusal is the answer.
  */
 
-/** Which hosts list archived containers from the daemon. Windows stays in process. */
+/** Which hosts list archived containers from the daemon. */
 export const DAEMON_ARCHIVE_LIST_READ_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
   darwin: true,
   linux: true,
-  win32: false,
+  // CAN-9905: Windows main is the proven peer of the daemon it spawned
+  // (CAN-5771 D19, #13001); an attached desktop is no peer and falls back pre-send.
+  win32: true,
 };
 
 function hostPlatform(): PlatformOperatingSystem | null {
@@ -59,14 +62,23 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-/** Reads only local state: a selected host and the daemon not latched unreachable. */
+/** Reads only local state: a host the table selects. */
 export function selectDaemonArchiveListRead(): boolean {
   const platform = hostPlatform();
   return (
-    platform !== null &&
-    DAEMON_ARCHIVE_LIST_READ_PLATFORMS[platform] === true &&
-    !getElectronDaemonHealth().isLatched()
+    platform !== null && DAEMON_ARCHIVE_LIST_READ_PLATFORMS[platform] === true
   );
+}
+
+// No code: core.archive.container.list declares none for an outage, and the
+// dispatcher answers an undeclared one as internal.
+function unavailableListError(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    message:
+      "The app's background service is unavailable. Try again in a moment.",
+    retry: { kind: 'same_request' },
+  });
 }
 
 /**
@@ -85,11 +97,17 @@ function isProjectFolderId(workspaceId: unknown): workspaceId is string {
   );
 }
 
+type ArchiveConnection = Awaited<
+  ReturnType<ReturnType<typeof getElectronDaemonConnections>['get']>
+>;
+type ArchiveReadClient = ArchiveConnection['client'];
 const owner = new AbortController();
 
-async function listOnSession(
-  workspaceId: string,
-): Promise<ArchiveContainerListResult | null> {
+/** Stable, distinct connection keys isolate each execution slot from the
+ * container list and from the other slot. All have only core.archive.read. */
+export async function acquireDaemonArchiveReadSession(
+  slot?: number,
+): Promise<ArchiveConnection> {
   getElectronDaemonHealth().setConsumerEnabled('archive_list_reads', true);
   let authorityId: string;
   try {
@@ -100,14 +118,31 @@ async function listOnSession(
   }
   const caller: CanopyCallerDescriptor = {
     principalId: 'local-desktop-user',
-    clientInstanceId: 'electron-main:archive-list-reads',
+    clientInstanceId:
+      slot === undefined
+        ? 'electron-main:archive-list-reads'
+        : `electron-main:archive-execution-reads-${slot}`,
     authorityId,
     interfaceKind: 'desktop',
     grants: [ARCHIVE_GRANTS.read],
   };
-  const session = (
-    await getElectronDaemonConnections().get(caller, owner.signal)
-  ).client;
+  return getElectronDaemonConnections().get(caller, owner.signal);
+}
+
+/** A read's failure; one whose session closed under it is unreachable. */
+export function archiveReadSessionFailure(
+  session: Pick<ArchiveReadClient, 'signal'>,
+  error: unknown,
+): unknown {
+  return session.signal.aborted && !owner.signal.aborted
+    ? markUnreachable(error, 'connection_lost')
+    : error;
+}
+
+async function listOnSession(
+  workspaceId: string,
+): Promise<ArchiveContainerListResult | null> {
+  const session = (await acquireDaemonArchiveReadSession()).client;
   // A daemon that holds no archive read grant for this peer, such as one
   // this app attached to but did not launch, advertises none.
   if (!session.manifest.has('operations', 'core.archive.container.list'))
@@ -117,9 +152,7 @@ async function listOnSession(
       workspaceId,
     });
   } catch (error) {
-    throw session.signal.aborted && !owner.signal.aborted
-      ? markUnreachable(error, 'connection_lost')
-      : error;
+    throw archiveReadSessionFailure(session, error);
   }
 }
 
@@ -137,6 +170,7 @@ export async function listArchivedContainersInDaemon(
   inProcess: () => Promise<ArchiveContainerListResult>,
 ): Promise<ArchiveContainerListResult> {
   if (!selectDaemonArchiveListRead()) return inProcess();
+  if (getElectronDaemonHealth().isLatched()) throw unavailableListError();
   try {
     // An archive or restore main is committing lands before the daemon reads.
     await (
@@ -147,11 +181,11 @@ export async function listArchivedContainersInDaemon(
     const reason = daemonUnreachableReason(error);
     if (reason !== null) {
       getElectronDaemonHealth().noteFallback('archive_list_reads', reason);
-      return inProcess();
+      throw unavailableListError();
     }
     // The list never answers not_found, so one means the session's lease
     // was gone when the daemon took the read.
-    if (isNotFound(error)) return inProcess();
+    if (isNotFound(error)) throw unavailableListError();
     throw error instanceof CanopyClientError
       ? new CanopyOperationError(error.payload, error)
       : error;

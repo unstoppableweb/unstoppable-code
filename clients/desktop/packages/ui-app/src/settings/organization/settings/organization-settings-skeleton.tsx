@@ -22,7 +22,6 @@ import {
   canEditOrg,
   canEditOrgEnforcedSettings,
   canEditUsageStatsConfig,
-  canManageExternalShares,
 } from '@canopy/protocol/settings/organization-permissions';
 import { useSettingsBrand } from '../../host/settings-host';
 import { useSharedArtifactsHost } from '../../../shared-artifacts/shared-artifacts-host';
@@ -213,7 +212,6 @@ function pageCards(
                 orgId={facts.organizationId}
                 brandName={facts.brandName}
                 enforcing={detail?.enforceMemberDataSharing === true}
-                showExternalShares={canManageExternalShares(role)}
                 showPublicArtifacts={
                   facts.publicArtifactsHost && !facts.isPersonal
                 }

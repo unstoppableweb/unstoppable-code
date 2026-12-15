@@ -345,10 +345,10 @@ export const GatewayModelBrowser = forwardRef<
             </StatusLabel>
           ) : null}
           <span data-testid="ai-gateway-model-count">
-            {reservedCount > 0
-              ? // Refresh: saved models aren't rows here, so name both counts.
-                `${selectedCount} new · ${enabledCount} of ${limit}`
-              : `${enabledCount} on · up to ${limit}`}
+            {/* Refresh: saved models aren't rows here, so name both counts.
+                The limit shows only once it's reached, beside the cap hint. */}
+            {reservedCount > 0 ? `${selectedCount} new · ` : ''}
+            {atCapacity ? `${enabledCount} of ${limit}` : `${enabledCount} on`}
           </span>
         </span>
       </div>

@@ -108,13 +108,15 @@ import {
 } from '../canopy-cloud/workspace-template-client';
 import {
   buildDesktopWorkspaceTemplateDocument,
+  withReviewedTemplatePins,
+  workspaceTemplateShareUpToDate,
   workspaceTemplateModelRequirements,
 } from '../plugins/workspace-template-authoring';
 import { serializeChatProjectOperation } from '../lib/chat-project-operation-queue';
 import {
-  listBlueprints,
-  refreshBlueprints,
-} from '../blueprints/blueprint-catalog';
+  listBlueprintsInDaemon,
+  refreshBlueprintsInDaemon,
+} from '../lib/daemon-blueprint-catalog-route';
 import { resolveCuratedBlueprintSeed } from '../lib/curated-blueprint-seed';
 import { getOrgCoworkCreator } from '../lib/org-cowork-create-deps';
 import { reportShareHandoffEvent } from '../canopy-cloud/share-handoff-events';
@@ -178,7 +180,9 @@ function recordChatProjectListFailed(
 export async function listChatProjects(): Promise<ChatProjectListResponse> {
   let step: ChatProjectListStep = 'sidebar_read';
   try {
-    const snapshot = await readAllSidebarItemsSnapshot();
+    const snapshot = await readAllSidebarItemsSnapshot({
+      persistRemovalCleanup: false,
+    });
     step = 'default_provision';
     return { projects: await listCoworkWorkspacesAsChatProjects(snapshot) };
   } catch (error) {
@@ -220,8 +224,8 @@ async function createChatProject(
  * stale-file refusal (W5d2 P2), then its name, color and Always show project
  * `core.workspace.update` over the unkeyed save of the rest, explicit default
  * plugins included. The whole save is admitted first, so a refusal writes no
- * part. The settings land first, and the rest's write derives the defaults
- * again from the stored preset, so a selected preset still wins.
+ * part. The settings land first, so explicit default plugins win over a
+ * preset chosen in the same save (CAN-7661).
  */
 async function updateChatProject(
   req: UpdateChatProjectRequest,
@@ -342,15 +346,29 @@ async function getChatProjectTemplateShare(
     ) {
       return null;
     }
+    const externalId = project.sharedTemplateExternalId;
     let snapshot;
     let summary;
+    // Set when the share is found at reader 1 only.
+    let pinsUnreadable = false;
     try {
       [snapshot, summary] = await Promise.all([
-        getWorkspaceTemplateShareSnapshot(project.sharedTemplateExternalId),
+        // CAN-10044 rule U2: read as a reader of pins, so a plugin the
+        // sharer updated reads as a change. A web that can't read the stored
+        // pins answers not found at reader 2 only (U4): ask again at reader 1
+        // before treating the share as gone, and offer the Update that
+        // stores a document it can read.
+        getWorkspaceTemplateShareSnapshot(externalId, undefined, {
+          readPluginPins: true,
+        }).catch(async (error: unknown) => {
+          if (!isRemoteNotFound(error)) throw error;
+          const reader1 = await getWorkspaceTemplateShareSnapshot(externalId);
+          pinsUnreadable = true;
+          return reader1;
+        }),
         listWorkspaceTemplateShares().then((result) =>
           result.shares.find(
-            (candidate) =>
-              candidate.externalId === project.sharedTemplateExternalId,
+            (candidate) => candidate.externalId === externalId,
           ),
         ),
       ]);
@@ -360,12 +378,16 @@ async function getChatProjectTemplateShare(
       return null;
     }
     return {
-      externalId: project.sharedTemplateExternalId,
-      sharePath: workspaceTemplateSharePath(project.sharedTemplateExternalId),
+      externalId,
+      sharePath: workspaceTemplateSharePath(externalId),
       pinnedContentHash: project.sharedTemplateContentHash,
       upToDate:
-        snapshot.contentHash === project.sharedTemplateContentHash &&
-        JSON.stringify(snapshot.template) === JSON.stringify(document),
+        !pinsUnreadable &&
+        (await workspaceTemplateShareUpToDate(
+          snapshot,
+          project.sharedTemplateContentHash,
+          document,
+        )),
       ...(summary ? { audience: summary.audience, owner: summary.owner } : {}),
     };
   });
@@ -376,8 +398,15 @@ async function publishChatProjectTemplateShare(
 ): Promise<ChatProjectTemplateShareInfo> {
   // Nothing is published until the template share request, so a failed
   // check before it is definite.
+  // CAN-10044 rule W3: the renderer's document is read unpinned; the pins
+  // come from this computer's own catalog. A pin is extra: a catalog that
+  // can't be read publishes the document without pins, as before.
   const document = await withShareStage('access', () =>
-    Promise.resolve().then(() => validatedTemplateShareRequest(req)),
+    Promise.resolve()
+      .then(() => validatedTemplateShareRequest(req))
+      .then((reviewed) =>
+        withReviewedTemplatePins(reviewed).catch(() => reviewed),
+      ),
   );
   return serializeChatProjectOperation(async () => {
     const project = await withShareStage('access', () =>
@@ -527,7 +556,7 @@ export function registerChatProjectHandlers(runtime: {
 
   registerIpcHandler<[], ChatProjectListResponse>(
     IPC_CHANNELS.chatProjectList,
-    async () => serializeChatProjectOperation(listChatProjects),
+    async () => listChatProjects(),
   );
   registerIpcHandler<[string], void>(
     IPC_CHANNELS.chatProjectEnsureOrgDefaultCowork,
@@ -543,7 +572,10 @@ export function registerChatProjectHandlers(runtime: {
 
   registerIpcHandler<[], DesktopBlueprintCatalogResponse>(
     IPC_CHANNELS.chatProjectBlueprintsList,
-    async () => listBlueprints(),
+    async () => {
+      const { blueprints, available } = await listBlueprintsInDaemon();
+      return { blueprints, available };
+    },
   );
 
   registerIpcHandler<
@@ -555,13 +587,7 @@ export function registerChatProjectHandlers(runtime: {
 
   registerIpcHandler<[], DesktopBlueprintCatalogResponse>(
     IPC_CHANNELS.chatProjectBlueprintsRefresh,
-    async () => {
-      const blueprints = await refreshBlueprints();
-      return {
-        blueprints: blueprints ?? [],
-        available: blueprints !== null,
-      };
-    },
+    async () => refreshBlueprintsInDaemon(),
   );
 
   registerIpcHandler<
@@ -617,11 +643,16 @@ export function registerChatProjectHandlers(runtime: {
         ? await getWorkspaceTemplateShareSnapshot(
             req.sourceTemplate.externalId,
             req.sourceTemplate.contentHash,
+            { readPluginPins: true },
           )
         : null;
-    const parsed = validateSharedWorkspaceTemplateDocument(
-      sharedSnapshot?.template ?? req.template,
-    );
+    // CAN-10044 rule W5: plugin pins are read only from main's own fetch of
+    // the reviewed share, never from a renderer's template.
+    const parsed = sharedSnapshot
+      ? validateSharedWorkspaceTemplateDocument(sharedSnapshot.template, {
+          keepPluginPins: true,
+        })
+      : validateSharedWorkspaceTemplateDocument(req.template);
     if (!parsed.ok) throw new Error(parsed.error);
     const sourceTemplate = sharedSnapshot
       ? {

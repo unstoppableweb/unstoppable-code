@@ -66,8 +66,10 @@ export function createDesktopDaemonGitRoute(
 }
 
 /**
- * Selects branch list, worktree health and changed files on macOS and Linux (CAN-4729) under the shared
- * background-service rule (CAN-5541); constructing the route makes no contact.
+ * Selects branch list, worktree health, changed files, recorded remote and
+ * window Git facts on macOS, Linux and Windows (CAN-4729, CAN-6803, CAN-9905)
+ * under the shared background-service rule (CAN-5541); constructing the route
+ * makes no contact.
  */
 export function getDesktopDaemonGitRoute(): DaemonGitRoute {
   if (route) return route;
@@ -77,7 +79,7 @@ export function getDesktopDaemonGitRoute(): DaemonGitRoute {
     hostContext: getElectronDaemonFilesContext,
     connections: getElectronDaemonConnections,
     reachability: {
-      // The W5 flip handoff is a restart window: read in-process, show nothing.
+      // During W5 handoff, refuse selected reads without dialing the old host.
       isLatched: () => health.isLatched() || isElectronW5HandoffPending(),
       noteFallback: (reason) => health.noteFallback('git_reads', reason),
     },

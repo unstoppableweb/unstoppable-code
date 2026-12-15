@@ -159,7 +159,11 @@ jest.mock('../services/chat-state-service', () => ({
 jest.mock('../services/active-chat-input', () => ({
   notifyCanonicalChatStarted: (): Promise<void> => Promise.resolve(),
 }));
-jest.mock('../agents/session-manager', () => ({
+import type * as AgentSessionModule from '@canopy/core-runtime/node/agent/session';
+jest.mock('@canopy/core-runtime/node/agent/session', () => ({
+  ...jest.requireActual<typeof AgentSessionModule>(
+    '@canopy/core-runtime/node/agent/session',
+  ),
   hasActiveChatTurnsForWorktree: (
     projectId: string,
     worktreeId: string,

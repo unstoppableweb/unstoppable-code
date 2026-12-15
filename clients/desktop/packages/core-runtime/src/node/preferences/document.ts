@@ -6,6 +6,12 @@ export type PreferencesDocumentSlot = 'primary' | 'lastGood' | 'generation';
 export interface PreferencesDocument {
   readonly key: string;
   readText(slot: PreferencesDocumentSlot): Promise<string>;
+  /**
+   * A slot's bytes as stored, before any read overlay such as the consent
+   * journal's; for rewrites that must keep them (CAN-8422). Absent where
+   * `readText` already returns the stored bytes.
+   */
+  readStoredText?(slot: PreferencesDocumentSlot): Promise<string>;
   /** Resolves false only for ENOENT; any other failure rejects. */
   exists(slot: 'primary' | 'lastGood'): Promise<boolean>;
   install(slot: PreferencesDocumentSlot, content: string): Promise<void>;

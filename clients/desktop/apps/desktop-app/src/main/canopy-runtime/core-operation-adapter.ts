@@ -1,115 +1,33 @@
 import { randomUUID } from 'node:crypto';
-import { dirname } from 'node:path';
 
+import { RemoteOperationService } from '@canopy/core-runtime/node/operations/remote';
+import { createRemoteCoreOperationHandlers } from '@canopy/core-runtime/node/operations/handlers';
 import {
-  OperationLedgerError,
-  OperationService,
-  RemoteOperationService,
-  createCoreOperationHandlers,
-  createRemoteCoreOperationHandlers,
   type CoreOperationHandlers,
-  type OperationLedger,
   type OperationLedgerTransport,
   type OperationServicePort,
   type OwnerLivenessSignal,
   type RemoteOperationServiceOptions,
 } from '@canopy/core-runtime/node/operations';
 import {
-  assertRowWritable,
-  StorageRowOwnerError,
-} from '@canopy/core-runtime/node/pipeline/store';
-import {
   logMainProcessInfo,
   logMainProcessWarn,
 } from '../lib/main-process-logging';
+import { onDaemonOwnerQuit } from './electron-daemon-owner';
 import { createOwnerLiveness } from './owner-liveness';
 import type { ElectronDaemonHealth } from './electron-daemon-health';
 
 /*
- * Registers `core.operation.*` on the desktop dispatcher (CAN-4130). The
- * operation service in `@canopy/core-runtime/node/operations` owns the
- * durable operation ledger; this adapter is its only owner in Electron main
- * and resolves the ledger with main's canonical path helper. The ledger and
- * `node:sqlite` load on the first operation call or domain admission, never
- * at startup. Domains (pipelines, scripts, hooks) register with `service`
+ * Registers `core.operation.*` on the desktop dispatcher (CAN-4130). The core
+ * daemon owns the durable operation ledger on every platform (CAN-9905);
+ * Electron main opens no local ledger and reaches it through the remote
+ * service below. Domains (pipelines, scripts, hooks) register with `service`
  * as they adopt operation records.
  */
 
 export interface CoreOperationAdapter extends CoreOperationHandlers {
   readonly service: OperationServicePort;
   close(): void;
-}
-
-async function assertLedgerWritable(ledgerFile: string): Promise<void> {
-  try {
-    // The owner record sits under the data root, beside operations/.
-    await assertRowWritable(
-      dirname(dirname(ledgerFile)),
-      'operation_ledger',
-      'electron_main',
-    );
-  } catch (error) {
-    if (error instanceof StorageRowOwnerError)
-      throw new OperationLedgerError(
-        'WRITER_UNAVAILABLE',
-        error.message,
-        error,
-      );
-    throw error;
-  }
-}
-
-export function createCoreOperationAdapter(options: {
-  ledgerPath: () => string;
-}): Omit<CoreOperationAdapter, 'service'> & {
-  readonly service: OperationService;
-} {
-  const { ledgerPath } = options;
-  const service = new OperationService({
-    openLedger: async (): Promise<OperationLedger> => {
-      const ledgerFile = ledgerPath();
-      await assertLedgerWritable(ledgerFile);
-      const { OperationLedger } =
-        await import('@canopy/core-runtime/node/operations/ledger');
-      return OperationLedger.open(ledgerFile, {
-        onIdentityRetention: (result): void => {
-          if (result.status === 'pruned')
-            logMainProcessInfo(
-              `[operations] deleted ${result.operations} settled helper-run operation rows past retention`,
-            );
-          else if (result.status === 'indexed')
-            logMainProcessInfo(
-              `[operations] built the identity retention index in ${result.durationMs} ms`,
-            );
-          else
-            logMainProcessWarn(
-              '[operations] identity retention batch failed; rows kept',
-              result.error,
-            );
-        },
-      });
-    },
-    onError: (error, context): void => {
-      logMainProcessWarn(`[operations] ${context} failed`, error);
-    },
-  });
-  const handlers = createCoreOperationHandlers(service);
-  return {
-    queries: {
-      'core.operation.get': handlers.queries['core.operation.get'],
-      'core.operation.list': handlers.queries['core.operation.list'],
-    },
-    instructions: {
-      'core.operation.cancel': handlers.instructions['core.operation.cancel'],
-    },
-    streams: {
-      'core.operation.events': handlers.streams['core.operation.events'],
-    },
-    service,
-    close: (): void => {
-      service.close();
-    },
-  };
 }
 
 /**
@@ -184,6 +102,8 @@ export function createDaemonCoreOperationAdapter(options: {
       logMainProcessInfo(`[operations] ${message}`);
     },
   });
+  // A quit's ledger calls end within its budget; the next launch reconciles.
+  onDaemonOwnerQuit(() => service.beginShutdown());
   const handlers = createRemoteCoreOperationHandlers(service);
   daemonOperationService = service;
   return {

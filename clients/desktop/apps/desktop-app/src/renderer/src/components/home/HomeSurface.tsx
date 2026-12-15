@@ -47,6 +47,7 @@ import {
   type ClipboardEvent,
   type JSX,
   type KeyboardEvent,
+  type ReactNode,
 } from 'react';
 import type { Descendant } from 'slate';
 import { Transforms } from 'slate';
@@ -106,6 +107,12 @@ import {
   type HomeContextRebind,
 } from './homeScope';
 import { HomeRestoreNotices } from './HomeRestoreNotices';
+import {
+  ComposerVoiceModeFailure,
+  VoiceModeViewHost,
+  useComposerVoiceMode,
+} from '@canopy/ui-app/voice';
+import { BrandLogo } from '@/components/BrandLogo';
 import { HomeUnavailableProjectNotice } from './HomeUnavailableProjectNotice';
 import {
   isHomeSeedFallbackDismissed,
@@ -211,7 +218,10 @@ import { HomeBelowComposerGallery } from './HomeBelowComposerGallery';
 import { HomeContinueSection } from './HomeContinueSection';
 import { isHomeBelowComposerGalleryEnabled } from './home-below-composer-gallery-flag';
 import { ModelGatewayKeyBanner } from '@/components/chat/ModelGatewayKeyBanner';
-import { resolveOrgGatewayOrganizationId } from '@canopy/execution-engine/lib/gateway-model-availability';
+import {
+  resolveOrgGatewayAiGatewayId,
+  resolveOrgGatewayOrganizationId,
+} from '@canopy/execution-engine/lib/gateway-model-availability';
 import { useHomeEffectiveModelSettings } from './useHomeEffectiveModelSettings';
 import { HomeWorkspacePicker } from './HomeWorkspacePicker';
 import { HomeBranchPicker } from './HomeBranchPicker';
@@ -252,6 +262,13 @@ export interface HomeSurfaceProps {
    * per-host analytics can tell the two mount sites apart.
    */
   variant: 'page' | 'embedded';
+  /**
+   * The main pane voice mode's view covers (CAN-8468). Without one the view
+   * covers the window.
+   */
+  voiceModeHost?: HTMLElement | null;
+  /** Startup mounts the editor before the shell can receive focus. */
+  allowAutofocus?: boolean;
 }
 
 // The Home composer store is renderer-global and survives this surface
@@ -334,15 +351,32 @@ function openNewWorkflowDraft(): void {
  * `useTaskReadyPipelineLauncher` (pipeline mode, mirroring the Create Task
  * modal's `task_ready` pipeline picker flow).
  */
+/** The product mark in voice mode's view and bar on Home. */
+function renderVoiceModeProductMark(size: number): ReactNode {
+  return <BrandLogo size={size} aria-hidden />;
+}
+
 export function HomeSurface(props: HomeSurfaceProps): JSX.Element {
-  return (
+  const content = (
     <ComposerTipArbiterProvider>
       <HomeSurfaceContent {...props} />
     </ComposerTipArbiterProvider>
   );
+  if (props.voiceModeHost === undefined) return content;
+  return (
+    <VoiceModeViewHost
+      element={props.voiceModeHost}
+      renderProductMark={renderVoiceModeProductMark}
+    >
+      {content}
+    </VoiceModeViewHost>
+  );
 }
 
-function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
+function HomeSurfaceContent({
+  variant,
+  allowAutofocus = true,
+}: HomeSurfaceProps): JSX.Element {
   const composerId = useId();
   const composerActionScope = useMemo(
     () => ({ scope: 'home' as const, composerId }),
@@ -577,6 +611,9 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
     thinkingLevel,
   );
   const selectedGatewayOrganizationId = resolveOrgGatewayOrganizationId(
+    effectiveSettings.model,
+  );
+  const selectedAiGatewayId = resolveOrgGatewayAiGatewayId(
     effectiveSettings.model,
   );
   // CAN-6444 — the chip's model can't run for this account; offer the user's
@@ -846,6 +883,10 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
   // A cloud project runs no local workflow: picking one returns Home to a
   // chat, which is all its send can start (CAN-6757).
   const cloudTarget = isHomeCloudTarget(workspaceId);
+  // Why voice mode last ended early on Home, shown above the composer with
+  // Try again. The composer's controls run voice mode itself; this reads the
+  // same session for Home's key.
+  const homeVoiceMode = useComposerVoiceMode(null, !cloudTarget);
   // The frame counts every notice it's given as showing, so the restore
   // notices are given only while they have something to say.
   const showsRestoreNotices = useHomeComposerStore(
@@ -1010,7 +1051,10 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
       setEditorValue(value);
     },
   });
-  useHomeComposerAutofocus(editor, surfaceVisible && variant === 'page');
+  useHomeComposerAutofocus(
+    editor,
+    allowAutofocus && surfaceVisible && variant === 'page',
+  );
   // Only the visible Home instance fetches inventory and records
   // impressions: MainPage keeps an embedded instance mounted (hidden) under
   // other pages, and a hidden surface must not consume an impression slot.
@@ -1886,6 +1930,11 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
           showsRestoreNotices ? (
             <HomeRestoreNotices key="home-restore" />
           ) : null,
+          homeVoiceMode?.failure ? (
+            <div key="voice-mode-failure" className="pointer-events-auto">
+              <ComposerVoiceModeFailure voiceMode={homeVoiceMode} />
+            </div>
+          ) : null,
           unbillableModelSwitch ? (
             <ModelUnavailableNotice
               key="model-unavailable"
@@ -2020,6 +2069,7 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
                 )}
                 {selectionPickersVisible && canRevealBranchPicker && (
                   <Tooltip
+                    whenClipped
                     label={collapsedBranchSummary}
                     clamp
                     replayBlock
@@ -2089,6 +2139,7 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
  line anchored on the composer box. */}
                 <ModelGatewayKeyBanner
                   selectedGatewayOrganizationId={selectedGatewayOrganizationId}
+                  selectedAiGatewayId={selectedAiGatewayId}
                 />
                 <span
                   ref={composerMenu.anchorRef}

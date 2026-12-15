@@ -432,6 +432,18 @@ function SourcePluginsSkeleton({
 const SOURCE_PLUGINS_HELPER_TEXT =
   'These recommendations are saved to canopy.json. They are offered when worktrees or scoped child-repo chats are created, but they do not change local chat defaults until a user applies them.';
 
+// The default folder belongs to the desktop, independent of the project.
+// Keep a single IPC request across picker closes and modal remounts. Only
+// the open pickers consume its result, and a later retry always scans anew.
+let defaultRepoScan: Promise<RepoSelection[]> | undefined;
+
+function scanDefaultRepos(): Promise<RepoSelection[]> {
+  defaultRepoScan ??= window.api.listDefaultRepos().finally(() => {
+    defaultRepoScan = undefined;
+  });
+  return defaultRepoScan;
+}
+
 export function WorkspaceSettingsModal({
   isOpen,
   onClose,
@@ -538,6 +550,10 @@ export function WorkspaceSettingsModal({
   const [defaultLocationRepos, setDefaultLocationRepos] = useState<
     RepoSelection[]
   >([]);
+  const [defaultRepoAttempt, setDefaultRepoAttempt] = useState(0);
+  const [defaultRepoFailure, setDefaultRepoFailure] = useState<
+    'failed' | 'retrying' | null
+  >(null);
   const [reuseClonePrompt, setReuseClonePrompt] = useState<{
     remoteUrl: string;
     destinationDir: string;
@@ -1160,23 +1176,23 @@ export function WorkspaceSettingsModal({
     }
 
     let canceled = false;
-    void window.api
-      .listDefaultRepos()
+    void scanDefaultRepos()
       .then((repos) => {
         if (!canceled) {
           setDefaultLocationRepos(repos);
+          setDefaultRepoFailure(null);
         }
       })
       .catch(() => {
         if (!canceled) {
-          setDefaultLocationRepos([]);
+          setDefaultRepoFailure('failed');
         }
       });
 
     return (): void => {
       canceled = true;
     };
-  }, [isOpen, addStep]);
+  }, [isOpen, addStep, defaultRepoAttempt]);
 
   const loadGitHubReposForAddRepo = useCallback((): void => {
     const requestId = githubRepoFetchRequestRef.current + 1;
@@ -2505,6 +2521,7 @@ export function WorkspaceSettingsModal({
                       setAddMode(
                         existingRepos.length > 0 ? 'existing' : 'browse',
                       );
+                      setDefaultRepoFailure(null);
                       setAddStep('add-repo');
                     }}
                   >
@@ -2530,6 +2547,19 @@ export function WorkspaceSettingsModal({
                       onChange={setAddMode}
                     />
                   </div>
+
+                  {/* The Existing tab can be absent until the scan succeeds. */}
+                  {defaultRepoFailure && (
+                    <ErrorBanner
+                      errorSource="workspace-settings-default-repositories"
+                      error="Couldn't load repositories from the default folder."
+                      retrying={defaultRepoFailure === 'retrying'}
+                      onRetry={() => {
+                        setDefaultRepoFailure('retrying');
+                        setDefaultRepoAttempt((attempt) => attempt + 1);
+                      }}
+                    />
+                  )}
 
                   {addMode === 'existing' && (
                     <div className="flex flex-col max-h-40 overflow-y-auto gap-1 [&>*]:shrink-0">

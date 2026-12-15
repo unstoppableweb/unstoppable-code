@@ -9,7 +9,6 @@ import {
   environmentSecretSlot,
   ENVIRONMENT_SECRET_RECORD,
 } from '../lib/environment-secret-view';
-import { readSharedContainerRunEnvironment } from '../shared-containers/run-env-store';
 import { readGitHubPatForExecution } from '../lib/github-pat-env';
 import { resolveLinearToken } from '../lib/linear-auth';
 import { storedSecretRef } from '../lib/stored-secrets';
@@ -48,13 +47,6 @@ async function storedValues(
           );
       }
     }
-  } else if (source.family === 'shared_container.run_env') {
-    const entries = await readSharedContainerRunEnvironment(source.record);
-    for (const entry of entries)
-      values.set(
-        storedSecretRef('shared_container.run_env', source.record, entry.key),
-        entry.value,
-      );
   } else if (source.family === 'mcp.server') {
     // Strict read (CAN-4125 D9): damaged state throws, which the grants
     // report as unavailable. The OAuth client secret is never mapped.
@@ -75,6 +67,10 @@ async function storedValues(
           slot.value,
         );
     }
+  } else if (source.family === 'shared_container.run_env') {
+    // Retired with whole-workspace sharing (CAN-10121): no value, so the
+    // binding reports unavailable.
+    return values;
   } else if (source.family === 'agent.chat') {
     // Decrypts only the ref this binding names.
     return getChatSecretStore().readForExecution(source.record, [source.ref]);

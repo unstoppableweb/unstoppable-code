@@ -9,6 +9,8 @@ import {
   type JSX,
 } from 'react';
 import { AppAdvisorIcon } from '@canopy/ui-shared/icons';
+import { OrchestratorGlyph } from '@canopy/ui-app/orchestrator/OrchestratorGlyph';
+import { OrchestratorName } from '@canopy/ui-app/orchestrator/OrchestratorName';
 import { Button, DialogModal } from '@canopy/ui-shared/components';
 import { ArrowUp as AppCatalogArrowUp } from '@canopy/ui-shared/icons/AppIcons';
 import {
@@ -83,8 +85,11 @@ export function AppAdvisorQuickPromptModal({
           className="flex items-center gap-2"
           data-testid="app-advisor-quick-prompt-header"
         >
-          <AppAdvisorIcon size="sm" className="fg-primary" />
-          {ORCHESTRATOR_LABEL}
+          <OrchestratorGlyph
+            size="xs"
+            fallback={<AppAdvisorIcon size="sm" className="fg-primary" />}
+          />
+          <OrchestratorName />
         </span>
       }
       dataTestId="app-advisor-quick-prompt"

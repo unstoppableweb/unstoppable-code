@@ -16,6 +16,10 @@ import {
   SINGLE_REPO_USAGE_REPO_ID,
 } from '@canopy/protocol/github-pr-state';
 import {
+  currentRenameRetryExhaustedSeq,
+  waitForWindowsRenameRetry,
+} from '../../rename-replacing';
+import {
   getExecutionObservabilityIngest,
   getGitHubPrStateDir,
   getWorktreeDataDir,
@@ -24,6 +28,8 @@ import {
   mkdir,
   readPrMergeQueueSnapshot,
   rename,
+  renamePlatform,
+  renameSleep,
   rm,
   writeFile,
 } from './host';
@@ -1649,12 +1655,28 @@ async function promoteStagedFile(
   target: string,
   present: boolean,
 ): Promise<void> {
-  try {
-    await rename(staged, target);
-  } catch (error) {
-    if (!isMissingPreviewFile(error)) throw error;
-    // Already promoted, or staged as absent.
-    if (!present) await rm(target, { force: true });
+  for (let attempt = 1; ; attempt += 1) {
+    const beforeSeq = currentRenameRetryExhaustedSeq();
+    try {
+      await rename(staged, target);
+      return;
+    } catch (error) {
+      if (isMissingPreviewFile(error)) {
+        // Already promoted, or staged as absent.
+        if (!present) await rm(target, { force: true });
+        return;
+      }
+      if (
+        !(await waitForWindowsRenameRetry(
+          error,
+          attempt,
+          { platform: renamePlatform, sleep: renameSleep },
+          beforeSeq,
+        ))
+      ) {
+        throw error;
+      }
+    }
   }
 }
 

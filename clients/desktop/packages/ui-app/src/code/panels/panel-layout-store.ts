@@ -357,6 +357,19 @@ export interface PanelLayoutState {
     options?: { focus?: boolean },
   ): void;
   /**
+   * Makes `panelId` the tab its group shows for `chatTabId` once that chat is
+   * selected again, without selecting it now or moving it to the selected
+   * chat (which {@link selectTab} does). For a tab that chat owns while
+   * another chat is selected: an agent's page stays in the agent's chat.
+   * Returns whether it was remembered.
+   */
+  rememberTabForChat(
+    worktreeKey: string,
+    groupId: string,
+    panelId: string,
+    chatTabId: string,
+  ): boolean;
+  /**
    * Reorders a tab within its group. `toIndex` is the tab's final index in
    * the group's FULL tab array (i.e. after removal from its current
    * position), clamped to the valid range. It counts tabs hidden for another
@@ -2919,6 +2932,44 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         workFocusGroup(work, groupId);
       }
       commitWork(worktreeKey, work);
+    },
+
+    rememberTabForChat: (worktreeKey, groupId, panelId, chatTabId): boolean => {
+      const layout = get().layouts[worktreeKey];
+      const tab = layout?.groups[groupId]?.tabs.find(
+        (candidate) => candidate.panelId === panelId,
+      );
+      if (
+        layout === undefined ||
+        tab === undefined ||
+        tab.chatScope !== chatTabId ||
+        layout.chatScope === null ||
+        layout.chatScope.activeChatTabId === chatTabId
+      ) {
+        return false;
+      }
+      const groupMemory = layout.chatScopeMemory[groupId] ?? {};
+      if (groupMemory[chatTabId] === panelId) return true;
+      set((state) => {
+        const current = state.layouts[worktreeKey];
+        if (current === undefined) return {};
+        return {
+          layouts: {
+            ...state.layouts,
+            [worktreeKey]: {
+              ...current,
+              chatScopeMemory: {
+                ...current.chatScopeMemory,
+                [groupId]: {
+                  ...(current.chatScopeMemory[groupId] ?? {}),
+                  [chatTabId]: panelId,
+                },
+              },
+            },
+          },
+        };
+      });
+      return true;
     },
 
     reorderTab: (worktreeKey, groupId, panelId, toIndex): void => {

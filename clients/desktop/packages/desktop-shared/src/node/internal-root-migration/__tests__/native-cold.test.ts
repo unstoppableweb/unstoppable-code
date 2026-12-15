@@ -20,14 +20,17 @@ import { freezeInternalRootJournals } from '../lifecycle-journals';
 import { selectInternalRootArchiveAbandonments } from '../operator-options';
 import { desktopW5Durability } from '../../w5-commit-log/durability';
 import type * as CorePlatform from '@canopy/core-platform';
+import type * as InternalRootCold from '@canopy/core-platform/internal-root-cold';
 import type * as HostPlatform from '@canopy/core-platform/host-platform';
 import type * as StoragePaths from '@canopy/core-platform/storage-path-observation';
 import {
   createPlatformEndpointServices,
-  observeLinuxColdProcess,
-  parseWindowsColdObservation,
   type NativeColdProcess,
 } from '@canopy/core-platform';
+import {
+  observeLinuxColdProcess,
+  parseWindowsColdObservation,
+} from '@canopy/core-platform/internal-root-cold';
 import canopy from '../../../../../../brands/canopy/brand.json';
 import unstoppable from '../../../../../../brands/unstoppable-code/brand.json';
 import { InternalRootMigrationRefused } from '@canopy/core-runtime/node/internal-root-migration';
@@ -110,9 +113,9 @@ jest.mock('@canopy/core-platform/storage-path-observation', () => {
     },
   };
 });
-jest.mock('@canopy/core-platform', () => {
-  const platform = jest.requireActual<typeof CorePlatform>(
-    '@canopy/core-platform',
+jest.mock('@canopy/core-platform/internal-root-cold', () => {
+  const platform = jest.requireActual<typeof InternalRootCold>(
+    '@canopy/core-platform/internal-root-cold',
   );
   return {
     ...platform,
@@ -1811,6 +1814,55 @@ it('strictly reads managed-child hints without calling ordinary reapers or readi
       '{',
       '{"version":2,"processes":[]}',
       '{"version":1,"processes":[{"pid":"42"}]}',
+    ]) {
+      await writeFile(registry, malformed);
+      await expect(readInternalRootManagedPids([root])).rejects.toThrow();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+// CAN-9909: core-daemon writes both registries as version 2, one slice per
+// owner (Electron main, the daemon agent host); every slice's PIDs are hints.
+it('reads managed-child hints from every owner slice of a version 2 registry', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cold-record-v2-'));
+  try {
+    const registry = join(root, 'claude-process-pids.json');
+    await writeFile(
+      registry,
+      JSON.stringify({
+        version: 2,
+        owners: {
+          electron_main: {
+            recordedAtMs: 1,
+            processes: [{ pid: 42, executable: 'fixture', startedAtMs: 1 }],
+          },
+          daemon_agent_host: {
+            recordedAtMs: 2,
+            processes: [{ pid: 44, executable: 'fixture', startedAtMs: 2 }],
+          },
+        },
+      }),
+    );
+    await writeFile(
+      join(root, 'codex-app-server-pids.json'),
+      JSON.stringify({
+        version: 2,
+        owners: {
+          electron_main: { recordedAtMs: 1, pids: [43] },
+          daemon_agent_host: { recordedAtMs: null, pids: [] },
+        },
+      }),
+    );
+    expect(await readInternalRootManagedPids([root])).toEqual(
+      new Set([42, 43, 44]),
+    );
+    for (const malformed of [
+      '{"version":2}',
+      '{"version":2,"owners":[]}',
+      '{"version":2,"owners":{"electron_main":{"processes":{}}}}',
+      '{"version":2,"owners":{"electron_main":{"processes":[{"pid":"42"}]}}}',
+      '{"version":2,"owners":{"electron_main":{"processes":[{"pid":42,"executable":"","startedAtMs":1}]}}}',
     ]) {
       await writeFile(registry, malformed);
       await expect(readInternalRootManagedPids([root])).rejects.toThrow();

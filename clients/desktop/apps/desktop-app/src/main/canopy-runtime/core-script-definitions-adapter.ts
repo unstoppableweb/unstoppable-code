@@ -1,8 +1,6 @@
-import {
-  CanopyOperationError,
-  type CanopyHandlerContext,
-} from '@canopy/core-runtime';
-import { KeyedOutcomes } from '@canopy/core-runtime/node/operations';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { type CanopyHandlerContext } from '@canopy/core-runtime';
+import { KeyedOutcomes } from '@canopy/core-runtime/node/operations/keyed-outcomes';
 import type { CoreScriptDefinitionChangeResult } from '@canopy/protocol/canopy-core';
 import {
   createCoreScriptDefinitionHandlers,

@@ -2,7 +2,7 @@ import { createDesktopInstrumentationOperationKey } from '@canopy/desktop-instru
 import {
   startDesktopOperation,
   succeedDesktopOperation,
-} from '@canopy/desktop-instrumentation/electron/main';
+} from '@canopy/desktop-instrumentation/node';
 
 /**
  * Field evidence for the Phase 4 daemon routes (CAN-5093): one
@@ -80,7 +80,6 @@ export const DAEMON_ROUTE_REASONS = {
     'served',
     ...SELECTION_REASONS,
     ...FALLBACK_REASONS,
-    'shared_container',
     'managed',
     'relative_cwd',
     'capacity',
@@ -90,6 +89,22 @@ export const DAEMON_ROUTE_REASONS = {
     'remote_bridge',
     'not_restorable',
     'legacy_id',
+  ],
+  // Electron main's manual memory import list (CAN-9123): `codex_home_differs`
+  // and `claude_config_dir`, the daemon would resolve another folder than
+  // main; `sources_unavailable`, the daemon couldn't prove main's list;
+  // `sources_changed`, an import refused a list the daemon answered, so the
+  // list stays in process for the session; `home_differs`, a Windows home
+  // main reads (HOME) is not proven to be the daemon's (USERPROFILE), CAN-9905.
+  memory_import_sources: [
+    'served',
+    ...SELECTION_REASONS,
+    ...FALLBACK_REASONS,
+    'codex_home_differs',
+    'claude_config_dir',
+    'home_differs',
+    'sources_unavailable',
+    'sources_changed',
   ],
   code_graph: [
     'served',

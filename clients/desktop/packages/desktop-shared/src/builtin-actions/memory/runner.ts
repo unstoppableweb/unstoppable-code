@@ -59,7 +59,7 @@ export async function runMemoryAction(
 ): Promise<void> {
   let db: ReturnType<typeof openSqliteDatabase> | undefined;
 
-  await runWithActionEnvironment(env, async () => {
+  await runWithActionEnvironment(env, () => {
     try {
       const operation = parseOperation(env.INPUT_OPERATION);
       const namespace = env.INPUT_NAMESPACE?.trim() || 'default';
@@ -87,7 +87,7 @@ export async function runMemoryAction(
         ).run(namespace, key, value, new Date().toISOString());
         setOutput('count', '1');
         setOutput('value', value);
-        return Promise.resolve();
+        return;
       }
 
       if (operation === 'get') {
@@ -103,7 +103,7 @@ export async function runMemoryAction(
           | undefined;
         setOutput('count', row ? '1' : '0');
         setOutput('value', row?.value ?? '');
-        return Promise.resolve();
+        return;
       }
 
       if (operation === 'delete') {
@@ -114,7 +114,7 @@ export async function runMemoryAction(
           .prepare('DELETE FROM memory_entries WHERE namespace = ? AND key = ?')
           .run(namespace, key);
         setOutput('count', String(result.changes));
-        return Promise.resolve();
+        return;
       }
 
       if (operation === 'list') {
@@ -129,7 +129,7 @@ export async function runMemoryAction(
           .all(namespace, limit) as Array<Record<string, unknown>>;
         setOutput('count', String(rows.length));
         setOutput('entries', JSON.stringify(rows));
-        return Promise.resolve();
+        return;
       }
 
       const rows = db
@@ -146,11 +146,8 @@ export async function runMemoryAction(
       >;
       setOutput('count', String(rows.length));
       setOutput('entries', JSON.stringify(rows));
-      return Promise.resolve();
     } catch (error) {
-      return Promise.reject(
-        error instanceof Error ? error : new Error(String(error)),
-      );
+      throw error instanceof Error ? error : new Error(String(error));
     } finally {
       db?.close();
     }

@@ -216,6 +216,11 @@ export function createMarketplaceMutationCommands(channels: ChannelClient): {
     'installedItems.uninstall': (args) =>
       changeInstalledItem(channels, C.installedItemsUninstall, {
         target: args.target,
+        // The linked copies the confirmation listed (CAN-9864); the host
+        // removes only those its item still links.
+        ...(args.companions === undefined
+          ? {}
+          : { companions: args.companions }),
         ...(args.context === undefined ? {} : { context: args.context }),
         ...(args.expectedWorkspaceRevision === undefined
           ? {}

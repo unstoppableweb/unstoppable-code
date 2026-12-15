@@ -464,7 +464,11 @@ const ChatImageBlock = memo(function ChatImageBlock({
 
   if (src === undefined) {
     return (
-      <Surface variant="subtle" data-testid="chat-generated-image-loading">
+      <Surface
+        variant="subtle"
+        corner="16"
+        data-testid="chat-generated-image-loading"
+      >
         <div className="flex items-center justify-center min-h-32 fg-secondary">
           <ThinkingSpinner tone="accent" />
         </div>
@@ -473,7 +477,11 @@ const ChatImageBlock = memo(function ChatImageBlock({
   }
   if (src === null) {
     return (
-      <Surface variant="subtle" data-testid="chat-generated-image-unavailable">
+      <Surface
+        variant="subtle"
+        corner="16"
+        data-testid="chat-generated-image-unavailable"
+      >
         <div className="px-4 py-3 text-s fg-secondary">Image unavailable</div>
       </Surface>
     );
@@ -1598,7 +1606,7 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
         return (
           <CodeBlock
             data-testid="chat-verbatim-text"
-            variant="tint"
+            variant="chat-tint"
             size="s"
             tone="soft"
             font="sans"
@@ -1644,8 +1652,13 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
         isSystemMessage || (isAssistantMessage && isCanopyProxyErrorBody(text))
           ? parseCanopyProxyError(text)
           : null;
+      // The stop line reads its turn's outcome by this row's id (CAN-8894).
+      const refusal =
+        originMessageId !== undefined
+          ? { refusalMessageId: originMessageId }
+          : {};
       if (proxyError && isPairedScope) {
-        return <CanopyProxyErrorSummary error={proxyError} />;
+        return <CanopyProxyErrorSummary error={proxyError} {...refusal} />;
       }
       if (proxyError?.code === 'no_billing_source') {
         return (
@@ -1654,11 +1667,12 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
             owner={STOP_LINE_OWNER}
             placement="transcript"
             purchase={STOP_LINE_PURCHASE}
+            {...refusal}
           />
         );
       }
       if (proxyError && !isSystemMessage) {
-        return <CanopyProxyErrorSummary error={proxyError} />;
+        return <CanopyProxyErrorSummary error={proxyError} {...refusal} />;
       }
       if (proxyError) {
         return (

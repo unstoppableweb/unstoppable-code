@@ -11,9 +11,10 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { statSync } from 'node:fs';
 import { once } from 'node:events';
 import { createConnection, type Socket } from 'node:net';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline';
+import type { R0KillableWriterHost } from './chat-r0-commit-workload';
 
 const REPO_ROOT = resolve(__dirname, '../../../../../..');
 export const CHILD_PRELOAD = pathToFileURL(
@@ -122,6 +123,20 @@ async function stop({ child, pgid, timeout }: Started): Promise<void> {
   }
   started.delete(pgid);
 }
+
+/**
+ * The child writer as the crash workload's killable host. Its socket sits
+ * beside the writer's root, which keeps the path under the macOS limit.
+ */
+export const childWriterHost: R0KillableWriterHost = {
+  start: ({ at, pauseStep, pauseAt }) =>
+    startChildWriter({
+      root: at,
+      socketDirectory: dirname(at),
+      pauseStep,
+      pauseAt,
+    }),
+};
 
 /** Kills and reaps every writer this module started. */
 export async function reapChildWriters(): Promise<void> {

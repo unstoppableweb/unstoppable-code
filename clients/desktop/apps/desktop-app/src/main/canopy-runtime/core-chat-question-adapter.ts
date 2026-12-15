@@ -4,8 +4,8 @@ import {
   CanopyOperationError,
   canopyInvalidArgumentError,
   canopyUnavailableError,
-  type CanopyDispatcherInstructionHandlerMap,
-} from '@canopy/core-runtime';
+} from '@canopy/core-runtime/runtime/errors';
+import { type CanopyDispatcherInstructionHandlerMap } from '@canopy/core-runtime';
 import type { CORE_CHAT_QUESTION_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core';
 import type {
   ChatCancelRequest,

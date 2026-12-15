@@ -1,13 +1,18 @@
 import { randomUUID } from 'node:crypto';
+import { rethrowGitReadOutage } from '../lib/git-error-classification';
 import { runWithGitRequestContext } from '@canopy/desktop-shared/node/git-request-context';
 import { withGitObservation } from '../lib/git-observation';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { withWorktreeGitRead } from '../lib/worktree-read-availability';
 import {
-  revertFileThroughWorker,
-  type WorkerGitLocalMutationDispatcher,
-} from '../canopy-runtime/worker-git-local-mutations-dispatch';
+  isSafeWorkerGitRelativePath,
+  WorkerGitCheckoutScopeSchema,
+} from '@canopy/protocol/canopy-core';
+import {
+  pairedRevertRefused,
+  routeWindowFileRevert,
+} from '../canopy-runtime/daemon-checkout-write-route';
 import { logMainProcessError } from '../lib/main-process-logging';
 import { realpathSync } from 'node:fs';
 import { open, realpath, stat } from 'node:fs/promises';
@@ -16,7 +21,6 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { BrowserWindow } from 'electron';
 import {
   IPC_CHANNELS,
-  SHARED_CONTAINER_VIEWER_PROJECT_ID,
   WORKSPACE_ROOT_REPO_ID,
   type ActivityChangedFilesRequest,
   type ActivityChangedFilesResponse,
@@ -92,14 +96,12 @@ import {
   type WorkflowLiveAgentDetails,
 } from '../lib/workflow-run-reader';
 import {
+  agentSessionRuntime,
   getLiveBackgroundTasksForChat,
-  getLiveBackgroundTaskSnapshot,
-  getRecordedTaskOutput,
   isSessionUnavailableForTaskStopError,
   subscribeLiveBackgroundTasks,
-  stopTaskForSession,
-} from '../agents/session-manager';
-import { parseDelegationSessionKey } from '../agents/delegation/activity';
+} from '@canopy/core-runtime/node/agent/session';
+import { parseDelegationSessionKey } from '@canopy/core-runtime/node/agent/session';
 import { sendToAllWindows } from '../lib/window-send';
 import { emitSessionEndedBackgroundTaskNotification } from '../lib/session-ended-background-tasks';
 import { validateId } from '../lib/validation';
@@ -112,9 +114,10 @@ import { resolveEffectiveBaseBranchForRepo } from '../lib/worktree-base-branches
 import { registerIpcHandler } from './register';
 import { secretSafeView } from '../agent-secrets/view-redaction';
 import { chatClosedForPairedWindow } from '../remote-control/host/paired-window-chat';
-import { remoteBridgeIsOneWindow } from '../remote-control/host/bridge-window';
-import { getSharedContainerReader } from '../shared-containers/read/reader';
-import { resolveSharedContainerViewerReadRoots } from '../shared-containers/read/viewer-root';
+import {
+  remoteBridgeCommitGuard,
+  remoteBridgeIsOneWindow,
+} from '../remote-control/host/bridge-window';
 import { assertWritableScope } from '../lib/read-only-scope';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import { TRANSCRIPT_BLOCK_PAGE_LIMIT } from '@canopy/protocol/canopy-core/core';
@@ -139,6 +142,12 @@ type DesktopCanopyTranscriptPages = Pick<
   'queryChatTranscriptPageForLegacyIpc' | 'query'
 >;
 import { REMOTE_DEVICE_PRINCIPAL_PREFIX } from '../canopy-runtime/desktop-ipc-caller';
+import {
+  readActivityFileDiffInDaemon,
+  readActivityTurnFileDiffInDaemon,
+  readActivityWorkflowAgentTranscriptInDaemon,
+  readActivityWorkflowRunInDaemon,
+} from '../lib/daemon-worktree-activity-route';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 
 const SAFE_TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -634,8 +643,9 @@ async function waitForFetchHeadStart(fetch: Promise<void>): Promise<void> {
   ]).finally(() => clearTimeout(timer));
 }
 
-/** A cancelled request stays cancelled; any other read failure lists nothing. */
-function listNothingUnlessCancelled(error: unknown): ChangedFileInfo[] {
+/** Only ordinary Git failures can be represented as an empty list. */
+function listOnGitFailure(error: unknown): ChangedFileInfo[] {
+  rethrowGitReadOutage(error);
   if (
     error instanceof CanopyOperationError &&
     error.payload.kind === 'cancelled'
@@ -707,14 +717,14 @@ async function getWorkspaceChangedFiles(
             caller,
             target,
             routing,
-          ).catch(listNothingUnlessCancelled),
+          ).catch(listOnGitFailure),
           listCommittedChangedFiles(
             dispatcher,
             caller,
             target,
             effectiveBaseBranch.branch ?? undefined,
             routing,
-          ).catch(listNothingUnlessCancelled),
+          ).catch(listOnGitFailure),
         ]);
         const enrich = (file: ChangedFileInfo): ChangedFileInfo => ({
           ...file,
@@ -735,56 +745,10 @@ async function getWorkspaceChangedFiles(
   };
 }
 
-async function getViewerChangedFiles(
-  containerId: string,
-): Promise<ActivityChangedFilesResponse> {
-  const roots = await resolveSharedContainerViewerReadRoots(containerId);
-  const revisionId = roots[0]?.revisionId;
-  if (!revisionId) return { uncommitted: [], committed: [] };
-  const reader = getSharedContainerReader();
-  const repositories = await reader.listRepositories({
-    containerId,
-    revisionId,
-  });
-  const uncommitted: ChangedFileInfo[] = [];
-  const committed: ChangedFileInfo[] = [];
-  for (const repository of repositories) {
-    let cursor: string | undefined;
-    do {
-      const page = await reader.listRepositoryTree({
-        containerId,
-        revisionId,
-        repoId: repository.repoId,
-        ...(cursor ? { cursor } : {}),
-        limit: 100,
-      });
-      for (const item of page.items) {
-        if (item.kind !== 'file' || !item.status || !item.source) continue;
-        const target = item.source === 'committed' ? committed : uncommitted;
-        target.push({
-          path: item.path,
-          status: item.status,
-          insertions: item.insertions ?? 0,
-          deletions: item.deletions ?? 0,
-          repoId: repository.repoId,
-          repoName: repository.repoName,
-        });
-      }
-      cursor = page.nextCursor ?? undefined;
-    } while (cursor);
-  }
-  return {
-    uncommitted: sortByPath(uncommitted),
-    committed: sortByPath(committed),
-  };
-}
-
 export function registerActivityPanelHandlers(
   getWindow: () => BrowserWindow | null,
   runtime: {
-    dispatcher: WorkerGitDispatcher &
-      WorkerGitLocalMutationDispatcher &
-      DesktopCanopyTranscriptPages;
+    dispatcher: WorkerGitDispatcher & DesktopCanopyTranscriptPages;
     resolveCaller: DesktopIpcCallerResolver;
     /** Changed files through the daemon where it is selected (CAN-4729). */
     daemonGitRoute?: () => DaemonGitRoute;
@@ -824,8 +788,6 @@ export function registerActivityPanelHandlers(
   >(IPC_CHANNELS.activityChangedFiles, async (event, request) => {
     validateId(request.projectId, 'projectId');
     validateId(request.worktreeId, 'worktreeId');
-    if (request.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID)
-      return getViewerChangedFiles(request.worktreeId);
     const route = runtime.daemonGitRoute?.();
     // The owner is taken before discovery's awaits, so a navigation during
     // them cancels this request instead of passing it to the next document.
@@ -892,7 +854,7 @@ export function registerActivityPanelHandlers(
                   target,
                   effectiveBaseBranch.branch ?? undefined,
                   routing,
-                ).catch(listNothingUnlessCancelled),
+                ).catch(listOnGitFailure),
               ]);
 
               return { uncommitted, committed };
@@ -915,75 +877,6 @@ export function registerActivityPanelHandlers(
       ];
       if (!validSources.includes(request.source)) {
         throw new Error('Invalid source');
-      }
-
-      if (request.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
-        if (!request.repoId) throw new Error('repoId is required');
-        const roots = await resolveSharedContainerViewerReadRoots(
-          request.worktreeId,
-        );
-        const revisionId = roots[0]?.revisionId;
-        if (!revisionId)
-          throw new Error('Shared-container revision is unavailable');
-        const reader = getSharedContainerReader();
-        const read = (
-          source: 'uncommitted' | 'committed',
-        ): Promise<FileDiffContent> =>
-          reader.readOverlayDiff({
-            containerId: request.worktreeId,
-            revisionId,
-            repoId: request.repoId as string,
-            path: request.filePath,
-            source,
-          });
-        const raw =
-          request.source === 'combined'
-            ? await Promise.allSettled([
-                read('committed'),
-                read('uncommitted'),
-              ]).then(([committed, uncommitted]) => {
-                if (
-                  committed.status === 'rejected' &&
-                  uncommitted.status === 'rejected'
-                ) {
-                  throw uncommitted.reason;
-                }
-                const first =
-                  committed.status === 'fulfilled'
-                    ? committed.value
-                    : undefined;
-                const second =
-                  uncommitted.status === 'fulfilled'
-                    ? uncommitted.value
-                    : undefined;
-                return {
-                  oldValue: first?.oldValue ?? second?.oldValue ?? '',
-                  newValue: second?.newValue ?? first?.newValue ?? '',
-                  truncated:
-                    first?.truncated === true || second?.truncated === true,
-                  binary: first?.binary === true || second?.binary === true,
-                  imagePreview: second?.imagePreview ?? first?.imagePreview,
-                };
-              })
-            : await read(request.source);
-        // A diff of a file holding agent secret values is withheld whole.
-        await secretSafeView({
-          kind: 'diff',
-          oldValue: raw.oldValue,
-          newValue: raw.newValue,
-          truncated: raw.truncated === true,
-          ...(raw.imagePreview ? { imagePreview: raw.imagePreview } : {}),
-        });
-        const result = raw;
-        return {
-          oldValue: result.oldValue,
-          newValue: result.newValue,
-          filePath: request.filePath,
-          source: request.source,
-          truncated: result.truncated,
-          binary: result.binary,
-          imagePreview: result.imagePreview,
-        };
       }
 
       const worktreePath = resolveWorktreeCwd(
@@ -1068,36 +961,49 @@ export function registerActivityPanelHandlers(
       const pinned = <T>(read: () => Promise<T>): Promise<T> =>
         pin ? withWorkingTreePin(pin, read) : read();
 
-      let raw: {
-        oldValue: string;
-        newValue: string;
-        truncated: boolean;
-        binary: boolean;
-        imagePreview?: ActivityFileDiffResponse['imagePreview'];
-      };
-      switch (request.source) {
-        case 'uncommitted':
-          raw = await pinned(() =>
-            getFileDiffUncommitted(repoPath, request.filePath),
-          );
-          break;
-        case 'committed':
-          raw = await getFileDiffCommitted(
-            repoPath,
-            request.filePath,
-            effectiveBaseBranch.branch ?? undefined,
-          );
-          break;
-        case 'combined':
-          raw = await pinned(() =>
-            getFileDiffCombined(
+      const readInProcess = async (): Promise<FileDiffContent> => {
+        switch (request.source) {
+          case 'uncommitted':
+            return pinned(() =>
+              getFileDiffUncommitted(repoPath, request.filePath),
+            );
+          case 'committed':
+            return getFileDiffCommitted(
               repoPath,
               request.filePath,
               effectiveBaseBranch.branch ?? undefined,
-            ),
+            );
+          case 'combined':
+            return pinned(() =>
+              getFileDiffCombined(
+                repoPath,
+                request.filePath,
+                effectiveBaseBranch.branch ?? undefined,
+              ),
+            );
+        }
+      };
+
+      const effectiveRepoId = isMultiRepoWorkspace(request.projectId)
+        ? request.repoId
+        : undefined;
+      const raw = remoteCaller
+        ? await readInProcess()
+        : await readActivityFileDiffInDaemon(
+            {
+              workspaceId: request.projectId,
+              worktreeId: request.worktreeId,
+              ...(effectiveRepoId !== undefined
+                ? { repoId: effectiveRepoId }
+                : {}),
+              filePath: request.filePath,
+              source: request.source,
+              ...(effectiveBaseBranch.branch
+                ? { baseBranch: effectiveBaseBranch.branch }
+                : {}),
+            },
+            readInProcess,
           );
-          break;
-      }
       // A diff of a file holding agent secret values is withheld whole:
       // either full side, or the secrets file itself.
       await secretSafeView({
@@ -1163,14 +1069,33 @@ export function registerActivityPanelHandlers(
           new Error('This file is not shown remotely'),
           'input.not_accepted',
         );
+      const readTurnInProcess = (): Promise<FileDiffContent> =>
+        getFileDiffBetweenTrees(
+          repoPath,
+          request.filePath,
+          request.startTree,
+          request.endTree,
+          remoteCaller ? { disableReplaceObjects: true } : undefined,
+        );
+      const effectiveRepoId = isMultiRepoWorkspace(request.projectId)
+        ? request.repoId
+        : undefined;
       // ...read as the recorded objects, never a replacement (review 4).
-      const result = await getFileDiffBetweenTrees(
-        repoPath,
-        request.filePath,
-        request.startTree,
-        request.endTree,
-        remoteCaller ? { disableReplaceObjects: true } : undefined,
-      );
+      const result = remoteCaller
+        ? await readTurnInProcess()
+        : await readActivityTurnFileDiffInDaemon(
+            {
+              workspaceId: request.projectId,
+              worktreeId: request.worktreeId,
+              ...(effectiveRepoId !== undefined
+                ? { repoId: effectiveRepoId }
+                : {}),
+              filePath: request.filePath,
+              startTree: request.startTree,
+              endTree: request.endTree,
+            },
+            readTurnInProcess,
+          );
       // A diff of a file holding agent secret values is withheld whole.
       await secretSafeView({
         kind: 'diff',
@@ -1244,11 +1169,48 @@ export function registerActivityPanelHandlers(
         ]);
       }
 
-      await revertFileThroughWorker(
-        runtime.dispatcher,
+      // CAN-9912 Ruling 14:10: a paired controller's revert is the daemon's
+      // to admit (worker.git.checkout.file.revert revision 2 naming the
+      // device); whatever cannot reach it is refused, never run in process.
+      const pairedDevice = runtime
+        .resolveCaller(event)
+        .principalId.startsWith(REMOTE_DEVICE_PRINCIPAL_PREFIX);
+      if (
+        !isSafeWorkerGitRelativePath(request.filePath) ||
+        (revertPreviousPath !== undefined &&
+          !isSafeWorkerGitRelativePath(revertPreviousPath))
+      ) {
+        throw new Error('Invalid filePath');
+      }
+      const parsedScope = WorkerGitCheckoutScopeSchema.safeParse({
+        workspaceId: request.projectId,
+        worktreeId: request.worktreeId,
+        ...(request.repoId !== undefined &&
+        request.repoId !== WORKSPACE_ROOT_REPO_ID
+          ? { repoId: request.repoId }
+          : {}),
+      });
+      // L6 revert-file (Ruling 08:20 Q1/Q3): neither runs in process.
+      if (revertStatus === 'unknown' || !parsedScope.success)
+        throw pairedDevice
+          ? pairedRevertRefused()
+          : new CanopyOperationError({
+              kind: 'invalid_argument',
+              message: parsedScope.success
+                ? `Cannot revert file "${request.filePath}": unknown status is not supported`
+                : 'Invalid revert scope',
+              retry: { kind: 'never' },
+            });
+      await routeWindowFileRevert(
         runtime.resolveCaller(event),
-        repoPath,
+        event.sender
+          ? {
+              sender: event.sender,
+              mayCommit: remoteBridgeCommitGuard(event.sender),
+            }
+          : undefined,
         {
+          scope: parsedScope.data,
           filePath: request.filePath,
           status: revertStatus,
           ...(revertPreviousPath === undefined
@@ -1275,7 +1237,7 @@ export function registerActivityPanelHandlers(
     let deadTaskOutcome: 'none' | 'session-ended' | 'already-finished';
     try {
       deadTaskOutcome =
-        (await stopTaskForSession(
+        (await agentSessionRuntime().stopTaskForSession(
           request.projectId,
           request.worktreeId,
           request.chatId,
@@ -1320,7 +1282,7 @@ export function registerActivityPanelHandlers(
       validateId(request.worktreeId, 'worktreeId');
 
       return {
-        chats: getLiveBackgroundTaskSnapshot(
+        chats: agentSessionRuntime().getLiveBackgroundTaskSnapshot(
           request.projectId,
           request.worktreeId,
         ),
@@ -1433,7 +1395,7 @@ export function registerActivityPanelHandlers(
     // (CAN-9286): checked here and again once the read is done.
     if (await chatClosedForPairedWindow(event.sender, request))
       return { status: 'not_found' };
-    const recorded = getRecordedTaskOutput(
+    const recorded = agentSessionRuntime().getRecordedTaskOutput(
       request.projectId,
       request.worktreeId,
       request.chatId,
@@ -1470,7 +1432,7 @@ export function registerActivityPanelHandlers(
 
   registerIpcHandler<[ActivityReadWorkflowRunRequest], WorkflowRunState | null>(
     IPC_CHANNELS.activityReadWorkflowRun,
-    async (_event, request) => {
+    async (event, request) => {
       if (
         !request.transcriptDir ||
         typeof request.transcriptDir !== 'string' ||
@@ -1480,27 +1442,40 @@ export function registerActivityPanelHandlers(
         return null;
       }
       validateTaskId(request.runId, 'runId');
-      const transcriptDir = assertAllowedWorkflowPath(request.transcriptDir);
-      const runStatePath = deriveWorkflowRunStatePath(
-        transcriptDir,
-        request.runId,
-      );
-      const validated = assertAllowedWorkflowPath(runStatePath);
-      try {
-        const raw = await readWorkflowArtifactFile(validated);
-        const parsed = parseWorkflowRunState(raw, request.runId);
-        if (parsed) {
-          return parsed;
+      const readInProcess = async (): Promise<WorkflowRunState | null> => {
+        const transcriptDir = assertAllowedWorkflowPath(request.transcriptDir);
+        const runStatePath = deriveWorkflowRunStatePath(
+          transcriptDir,
+          request.runId,
+        );
+        const validated = assertAllowedWorkflowPath(runStatePath);
+        try {
+          const raw = await readWorkflowArtifactFile(validated);
+          const parsed = parseWorkflowRunState(raw, request.runId);
+          if (parsed) {
+            return parsed;
+          }
+        } catch {
+          // The completed run-state snapshot is not written until the workflow
+          // finishes; fall back to live journal-derived progress below.
         }
-      } catch {
-        // The completed run-state snapshot is not written until the workflow
-        // finishes; fall back to live journal-derived progress below.
+        try {
+          return await buildLiveWorkflowRun(transcriptDir, request.runId);
+        } catch {
+          return null;
+        }
+      };
+
+      if (!isLocalCaller(event)) {
+        return readInProcess();
       }
-      try {
-        return await buildLiveWorkflowRun(transcriptDir, request.runId);
-      } catch {
-        return null;
-      }
+      return readActivityWorkflowRunInDaemon(
+        {
+          transcriptDir: request.transcriptDir,
+          runId: request.runId,
+        },
+        readInProcess,
+      );
     },
   );
 
@@ -1619,22 +1594,35 @@ export function registerActivityPanelHandlers(
           return { lines: [] };
         }
       }
-      const transcriptDir = assertAllowedWorkflowPath(request.transcriptDir);
-      let agentPath: string;
-      try {
-        agentPath = deriveWorkflowAgentTranscriptPath(
-          transcriptDir,
-          request.agentId,
-        );
-      } catch {
+      // This computer's own windows read through core-daemon (CAN-9912),
+      // confined beneath the run's root as its run read is.
+      if (!SAFE_WORKFLOW_AGENT_ID_RE.test(request.agentId)) {
+        assertAllowedWorkflowPath(request.transcriptDir);
         return { lines: [] };
       }
-      const validated = assertAllowedWorkflowPath(agentPath);
-      try {
-        return await readWorkflowAgentTranscript(validated);
-      } catch {
-        return { lines: [] };
-      }
+      return readActivityWorkflowAgentTranscriptInDaemon(
+        { transcriptDir: request.transcriptDir, agentId: request.agentId },
+        async () => {
+          const transcriptDir = assertAllowedWorkflowPath(
+            request.transcriptDir,
+          );
+          let agentPath: string;
+          try {
+            agentPath = deriveWorkflowAgentTranscriptPath(
+              transcriptDir,
+              request.agentId,
+            );
+          } catch {
+            return { lines: [] };
+          }
+          const validated = assertAllowedWorkflowPath(agentPath);
+          try {
+            return await readWorkflowAgentTranscript(validated);
+          } catch {
+            return { lines: [] };
+          }
+        },
+      );
     },
   );
 

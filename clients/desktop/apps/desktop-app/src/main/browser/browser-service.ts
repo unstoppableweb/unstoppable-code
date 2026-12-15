@@ -30,7 +30,6 @@ import {
 import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   IPC_CHANNELS,
-  SHARED_CONTAINER_VIEWER_PROJECT_ID,
   type AppLinkBrowserEvent,
   type BrowserAutomationRequest,
   type BrowserAutomationResponse,
@@ -134,8 +133,8 @@ import {
 } from 'electron';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { handFocusWithoutActivating } from '../lib/focus-handoff';
 import { KeyedAsyncLock } from '../lib/keyed-async-lock';
 import { logMainProcessWarn } from '../lib/main-process-logging';
@@ -143,10 +142,6 @@ import {
   openExternalGuarded,
   openFileInDefaultWebBrowser,
 } from '../lib/open-external';
-import {
-  READ_ONLY_SCOPE_ERROR,
-  assertPathOutsideSharedContainerReplicas,
-} from '../lib/read-only-scope';
 import { rendererContentsOf } from '../lib/renderer-surface';
 import { cssRectToWindowDips } from '../lib/ui-zoom';
 import {
@@ -158,11 +153,6 @@ import {
   getResourceMonitorService,
   type ResourceRegistrationHandle,
 } from '../resource-monitor';
-import {
-  assertSharedContainerViewerFileForRead,
-  resolveSharedContainerViewerReadRoots,
-  type SharedContainerViewerReadRoot,
-} from '../shared-containers/read/viewer-root';
 import { BrowserDownloads } from './browser-downloads';
 import {
   loadAndMigrateWorktreeBrowserState,
@@ -440,7 +430,6 @@ function isProfilelessBrowserScope(
 ): boolean {
   return (
     isMcpOAuthBrowserScope(projectId, worktreeId) ||
-    projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID ||
     isRemotePreviewBrowserScope(projectId)
   );
 }
@@ -806,9 +795,6 @@ interface LiveBrowserSession {
    */
   documentCommands?: DocumentCommands['documentCommands'];
   attachmentPaths: Set<string>;
-  viewerReadRoots?: SharedContainerViewerReadRoot[];
-  viewerFileLocation?: { repoId: string; relativePath: string };
-  approvedViewerFileUrl?: string;
 }
 
 function browserIsNavigating(state: LiveBrowserSession): boolean {
@@ -1977,7 +1963,7 @@ export class BrowserService {
       state?.snapshot ??
       this.findBrowserOwner(browserId)?.snapshots.get(browserId);
     // Restoring a profiled session starts its next runtime generation. A
-    // profile-less session (sign-in pages, shared-container viewers) has no
+    // profile-less session (sign-in pages, preview tabs) has no
     // generation to advance, so it keeps none rather than expecting one.
     const expected =
       command.rehydrate && !command.state && state?.snapshot.profile
@@ -3323,27 +3309,6 @@ export class BrowserService {
       useBrowserUserAgent(nativeSession);
       nativeSession.setPermissionRequestHandler(denyPermission);
       nativeSession.setPermissionCheckHandler(() => false);
-      if (request.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
-        nativeSession.webRequest.onBeforeRequest(
-          { urls: ['file://*/*'] },
-          (details, callback) => {
-            let absolutePath: string;
-            try {
-              absolutePath = fileURLToPath(details.url);
-            } catch {
-              callback({ cancel: true });
-              return;
-            }
-            void assertSharedContainerViewerFileForRead(
-              request.worktreeId,
-              absolutePath,
-            ).then(
-              () => callback({ cancel: false }),
-              () => callback({ cancel: true }),
-            );
-          },
-        );
-      }
     }
     const view =
       prepared?.view ?? this.allocateProfileView(partition, privateSignIn);
@@ -3419,13 +3384,6 @@ export class BrowserService {
         },
       }),
       attachmentPaths: artifacts.attachmentPaths,
-      ...(request.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID
-        ? {
-            viewerReadRoots: await resolveSharedContainerViewerReadRoots(
-              request.worktreeId,
-            ),
-          }
-        : {}),
     };
     try {
       if (!prepared && resolution) {
@@ -4084,9 +4042,6 @@ export class BrowserService {
     // Any other navigation replaces the held first load.
     state.deferredInitialLoad?.settle(false);
     state.heldLoadUrl = undefined;
-    if (state.snapshot.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
-      await this.assertViewerNavigationAllowed(state, url);
-    }
     if (!this.isUrlAllowedInApp(url)) {
       updateSnapshot(state, {
         status: 'failed',
@@ -4112,43 +4067,6 @@ export class BrowserService {
     }
     state.pendingBeforeUnloadAction = { kind: 'navigate', url };
     return this.loadUrlWithBoundedWait(state, url);
-  }
-
-  /** Repoint file-backed recipient tabs before the previous revision is pruned. */
-  async refreshSharedContainerViewer(containerId: string): Promise<void> {
-    const roots = await resolveSharedContainerViewerReadRoots(containerId);
-    const sessions = Array.from(this.sessions.values()).filter(
-      (state) =>
-        state.snapshot.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID &&
-        state.snapshot.worktreeId === containerId,
-    );
-    await Promise.all(
-      sessions.map(async (state) => {
-        const location =
-          state.viewerFileLocation ??
-          this.viewerLocationForUrl(state, state.snapshot.url);
-        state.viewerReadRoots = roots;
-        if (!location) return;
-        const root = roots.find(
-          (candidate) => candidate.repoId === location.repoId,
-        );
-        try {
-          if (!root) throw new Error('Published browser root was removed');
-          const target = resolve(root.absolutePath, location.relativePath);
-          await assertSharedContainerViewerFileForRead(containerId, target);
-          await this.navigate({
-            browserId: state.snapshot.id,
-            url: pathToFileURL(target).href,
-          });
-        } catch {
-          state.viewerFileLocation = undefined;
-          state.approvedViewerFileUrl = undefined;
-          await this.loadUrlWithBoundedWait(state, 'about:blank').catch(
-            () => undefined,
-          );
-        }
-      }),
-    );
   }
 
   back(browserId: string): Promise<BrowserSessionSnapshot> {
@@ -9622,11 +9540,7 @@ export class BrowserService {
     if (details.disposition !== 'new-window' || !details.features) return false;
     const url = details.url || 'about:blank';
     if (isFileBrowserUrl(url) || !this.isUrlAllowedInApp(url)) return false;
-    if (
-      state.snapshot.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID ||
-      isRemotePreviewBrowserScope(state.snapshot.projectId)
-    )
-      return false;
+    if (isRemotePreviewBrowserScope(state.snapshot.projectId)) return false;
     if (this.actionAttribution(state) !== undefined) return false;
     // A hidden tab's popup cannot come from the person.
     if (!state.visible || !state.hostWindow || state.hostWindow.isDestroyed())
@@ -10407,21 +10321,12 @@ export class BrowserService {
         "Couldn't open this file externally. Reload the page and try again.",
       );
     }
-    if (state.snapshot.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
-      throw new Error(READ_ONLY_SCOPE_ERROR);
-    }
-    let absolutePath: string;
     try {
-      absolutePath = fileURLToPath(url);
+      fileURLToPath(url);
     } catch {
       throw new Error(invalidUrlMessage);
     }
-    await assertPathOutsideSharedContainerReplicas(absolutePath);
-    // Linux binds the page to its canonical source after the E2E capture
-    // check, so the replica guard runs again on that bound path.
-    await openFileInDefaultWebBrowser(url, {
-      authorizeSourcePath: assertPathOutsideSharedContainerReplicas,
-    });
+    await openFileInDefaultWebBrowser(url);
   }
 
   async cleanupRetiredTaskScratch(
@@ -13020,63 +12925,6 @@ export class BrowserService {
     }
   }
 
-  private viewerLocationForUrl(
-    state: LiveBrowserSession,
-    url: string,
-  ): { repoId: string; relativePath: string } | undefined {
-    if (
-      state.snapshot.projectId !== SHARED_CONTAINER_VIEWER_PROJECT_ID ||
-      !isFileBrowserUrl(url)
-    ) {
-      return undefined;
-    }
-    let target: string;
-    try {
-      target = resolve(fileURLToPath(url));
-    } catch {
-      return undefined;
-    }
-    for (const root of state.viewerReadRoots ?? []) {
-      const relativePath = relative(resolve(root.absolutePath), target);
-      if (
-        relativePath !== '..' &&
-        !relativePath.startsWith(`..${sep}`) &&
-        !isAbsolute(relativePath)
-      ) {
-        return {
-          repoId: root.repoId,
-          relativePath: relativePath.split(sep).join('/'),
-        };
-      }
-    }
-    return undefined;
-  }
-
-  private async assertViewerNavigationAllowed(
-    state: LiveBrowserSession,
-    url: string,
-  ): Promise<void> {
-    if (state.snapshot.projectId !== SHARED_CONTAINER_VIEWER_PROJECT_ID) {
-      return;
-    }
-    if (!isFileBrowserUrl(url)) {
-      state.viewerFileLocation = undefined;
-      return;
-    }
-    const resolved = await assertSharedContainerViewerFileForRead(
-      state.snapshot.worktreeId,
-      fileURLToPath(url),
-    );
-    state.viewerReadRoots = await resolveSharedContainerViewerReadRoots(
-      state.snapshot.worktreeId,
-    );
-    state.viewerFileLocation = {
-      repoId: resolved.root.repoId,
-      relativePath: resolved.relativePath,
-    };
-    state.approvedViewerFileUrl = url;
-  }
-
   private guardInAppNavigation(
     state: LiveBrowserSession,
     event: { preventDefault: () => void },
@@ -13084,34 +12932,8 @@ export class BrowserService {
   ): void {
     const targetIsFile = isFileBrowserUrl(url);
     if (
-      targetIsFile &&
-      state.snapshot.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID
-    ) {
-      if (state.approvedViewerFileUrl === url) {
-        state.approvedViewerFileUrl = undefined;
-        return;
-      }
-      event.preventDefault();
-      if (state.navigationChainAllowsFileTargets) {
-        void this.navigate({ browserId: state.snapshot.id, url }).catch(
-          (error) => {
-            this.captureConsole(state, {
-              level: 'warning',
-              text: error instanceof Error ? error.message : String(error),
-            });
-          },
-        );
-      }
-      return;
-    }
-    const viewerFileAllowed =
-      state.snapshot.projectId !== SHARED_CONTAINER_VIEWER_PROJECT_ID ||
-      !targetIsFile ||
-      this.viewerLocationForUrl(state, url) !== undefined;
-    if (
       this.isUrlAllowedInApp(url) &&
-      (!targetIsFile || state.navigationChainAllowsFileTargets) &&
-      viewerFileAllowed
+      (!targetIsFile || state.navigationChainAllowsFileTargets)
     ) {
       if (!targetIsFile) {
         state.navigationChainAllowsFileTargets = false;

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { AppleSpeechBridgeProvider } from '../lib/voice/apple-speech-bridge';
 import {
   VoiceMicrophoneError,
@@ -18,7 +19,7 @@ import type { VoiceTarget } from '../lib/voice/voice-target';
 import {
   createVoiceModeCues,
   type VoiceModeCues,
-} from '../lib/voice/voice-mode-cues';
+} from '@canopy/ui-app/voice/voice-mode-cues';
 import {
   beginDictationSession,
   dictationFailureReasonForStartError,
@@ -195,7 +196,7 @@ interface VoiceTake {
 }
 
 /** Voice mode's cues: dictation turns on and off with the same sounds. */
-const DICTATION_CUES = createVoiceModeCues();
+const DICTATION_CUES = createVoiceModeCues(reportClientAppError);
 
 export function useVoiceTranscription(
   options: UseVoiceTranscriptionOptions,

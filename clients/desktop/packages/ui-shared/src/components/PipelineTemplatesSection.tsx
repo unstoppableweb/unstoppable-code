@@ -207,7 +207,12 @@ function TemplateCards<Card extends TemplateCardFields>({
               <Heading level={3} variant="title" truncate title={row.name}>
                 {row.name}
               </Heading>
-              <Tooltip label={row.shortDescription} clamp allowShrink>
+              <Tooltip
+                whenClipped
+                label={row.shortDescription}
+                clamp
+                allowShrink
+              >
                 <span className="min-w-0 truncate text-xs fg-secondary">
                   {row.shortDescription}
                 </span>

@@ -8,3 +8,14 @@ export {
   type OnboardingTipContext,
   type OnboardingTipCopy,
 } from './tip-copy';
+export {
+  SteerByDefaultTip,
+  SteerByDefaultTipView,
+  steerByDefaultTipQualifies,
+  steerByDefaultTipVisible,
+  useSteerByDefaultTipLatch,
+  type SteerByDefaultTipInputs,
+  type SteerByDefaultTipLatch,
+  type SteerByDefaultTipProps,
+  type SteerByDefaultTipViewProps,
+} from './SteerByDefaultTip';

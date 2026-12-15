@@ -3,6 +3,7 @@ import {
   type CoreSidebarGroupCreateParams,
   type CoreSidebarGroupCreateResult,
   type CoreSidebarGroupItemMoveParams,
+  type CoreSidebarGroupMoveParams,
   type CoreSidebarGroupUngroupParams,
   type CoreSidebarGroupUpdateParams,
 } from '@canopy/protocol/canopy-core';
@@ -12,9 +13,9 @@ import { CoreKeyedReplay } from '../operations/keyed-replay';
 
 /*
  * The `core.sidebar.group` writes the desktop dispatcher serves (CAN-4727
- * L7c): create, update, ungroup and item.move. Handlers own keyed replay and
- * typed errors; the host binds the existing sidebar group service, which
- * stays the writer.
+ * L7c): create, update, ungroup, item.move and, in its own leg, group.move.
+ * Handlers own keyed replay and typed errors; the host binds the existing
+ * sidebar group service, which stays the writer.
  */
 
 /** A typed refusal the host raised. */
@@ -50,6 +51,7 @@ export interface SidebarGroupLifecycleHost {
   update(params: CoreSidebarGroupUpdateParams): Promise<void>;
   ungroup(params: CoreSidebarGroupUngroupParams): Promise<void>;
   moveItem(params: CoreSidebarGroupItemMoveParams): Promise<void>;
+  moveGroup(params: CoreSidebarGroupMoveParams): Promise<void>;
 }
 
 const NEVER = { kind: 'never' } as const;
@@ -160,6 +162,10 @@ export function createSidebarGroupLifecycleHandlers(
     params: CoreSidebarGroupItemMoveParams,
     context: CanopyHandlerContext,
   ) => Promise<Record<string, never>>;
+  'core.sidebar.group.move': (
+    params: CoreSidebarGroupMoveParams,
+    context: CanopyHandlerContext,
+  ) => Promise<Record<string, never>>;
 } {
   const createReplay = new CoreKeyedReplay<CoreSidebarGroupCreateResult>(
     'core.sidebar',
@@ -171,6 +177,9 @@ export function createSidebarGroupLifecycleHandlers(
     'core.sidebar',
   );
   const moveReplay = new CoreKeyedReplay<Record<string, never>>('core.sidebar');
+  const groupMoveReplay = new CoreKeyedReplay<Record<string, never>>(
+    'core.sidebar',
+  );
   return {
     'core.sidebar.group.create': (params, context) =>
       createReplay.run(
@@ -206,6 +215,15 @@ export function createSidebarGroupLifecycleHandlers(
         params,
         attempt(async () => {
           await host.moveItem(params);
+          return {};
+        }),
+      ),
+    'core.sidebar.group.move': (params, context) =>
+      groupMoveReplay.run(
+        context,
+        params,
+        attempt(async () => {
+          await host.moveGroup(params);
           return {};
         }),
       ),

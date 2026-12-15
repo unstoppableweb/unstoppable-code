@@ -45,7 +45,7 @@ export interface PlanViewHeaderProps {
   /** Revision on screen; `null` is Latest. */
   viewedRevision: number | null;
   onViewedRevisionChange: (revision: number | null) => void;
-  /** Read-only views (shared-container recipients) hide every follow-up. */
+  /** Read-only views hide every follow-up. */
   readOnly: boolean;
   /**
    * Prefix for the header's test ids: `<prefix>-status-badge`,

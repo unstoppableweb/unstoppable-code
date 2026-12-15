@@ -39,3 +39,22 @@ export function onBotMonitorsWritten(listener: () => void): () => void {
     monitorListeners.delete(listener);
   };
 }
+
+const updateListeners = new Set<() => void>();
+
+/**
+ * CAN-9529: a shared Bot copy's "Update available" state changed in main
+ * (a newer version found, a Not now saved). Every window checks its copies
+ * again over the same `bots:changed` notice, so the sidebar dot in one
+ * window follows a Not now in the Bot page's.
+ */
+export function notifyBotUpdatesChanged(): void {
+  for (const listener of [...updateListeners]) listener();
+}
+
+export function onBotUpdatesChanged(listener: () => void): () => void {
+  updateListeners.add(listener);
+  return (): void => {
+    updateListeners.delete(listener);
+  };
+}

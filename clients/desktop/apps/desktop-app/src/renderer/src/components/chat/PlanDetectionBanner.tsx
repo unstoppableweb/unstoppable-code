@@ -1,4 +1,6 @@
-import { useMemo, useRef, useState, type JSX } from 'react';
+import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { Notice, NoticeButton } from '@canopy/ui-shared/components';
 import { DocumentIcon } from '@canopy/ui-shared/icons/AppIcons';
 import type {
@@ -54,6 +56,9 @@ export function PlanDetectionBanner({
   const updateDetectedPlan = useActivityStore(
     (state) => state.updateDetectedPlan,
   );
+  const ensureDetectedPlans = useActivityStore(
+    (state) => state.ensureDetectedPlans,
+  );
   const addToast = useGitHubStore((state) => state.addToast);
   const [importing, setImporting] = useState(false);
   // Set before the first await, so a second click that lands before the
@@ -69,6 +74,14 @@ export function PlanDetectionBanner({
     () => trackedPlanLookup(projectId, trackedPlans, entries),
     [entries, projectId, trackedPlans],
   );
+
+  // A plan detected before a relaunch is read back here: no layout keeps
+  // the Plans section, which reads it too, mounted. A task on another
+  // computer has no detected plans here, as its turns are never scanned.
+  useEffect(() => {
+    if (readOnly || isPairedComputerId(projectId)) return;
+    void ensureDetectedPlans(projectId, worktreeId).catch(reportClientAppError);
+  }, [ensureDetectedPlans, projectId, readOnly, worktreeId]);
 
   const pending = entries.filter(
     (e) =>

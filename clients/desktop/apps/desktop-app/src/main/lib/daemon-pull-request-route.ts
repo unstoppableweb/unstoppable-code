@@ -1,9 +1,5 @@
-import { CanopyClientError } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import {
-  CanopyOperationError,
-  type PlatformOperatingSystem,
-} from '@canopy/core-runtime';
+import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import {
   CORE_PULL_REQUEST_GRANTS,
   type CanopyCallerDescriptor,
@@ -18,6 +14,12 @@ import {
 } from '../canopy-runtime/electron-daemon-access';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
+import {
+  asOperationError,
+  daemonWorktreeReadUnavailable as pullRequestReadUnavailable,
+  errorPayload,
+  isLeaseRefusal,
+} from '../canopy-runtime/electron-daemon-worktree-access';
 import { currentGitHubProjection } from '../github/projection-capture';
 
 /**
@@ -26,19 +28,23 @@ import { currentGitHubProjection } from '../github/projection-capture';
  * the daemon on main's own pull request read session: the daemon resolves the
  * same workspace record and origin and reads GitHub under its own lease. A
  * read inside a GitHub projection stays in process, because the projection
- * records what the desktop host resolved. An unselected host, a daemon latched
- * or found unreachable, a session that closes under the read, or a read
- * refused for a lapsed lease, reads in process. Any other refusal is the
- * answer. Writes never come here.
+ * records what the desktop host resolved, and so does a read on an unselected
+ * host. Only this computer's own windows come here, and they fail closed
+ * (CAN-9913 PR 7.11o): a daemon latched or found unreachable (host setup
+ * included), a session that closes under the read, or a read refused for a
+ * lapsed lease, refuses as `unavailable` with nothing read in process, and so
+ * does a page read with a daemon-minted cursor. A daemon with no GitHub
+ * credential still reads in process. Any other refusal is the answer. Writes
+ * never come here.
  */
 
-/** Which hosts read pull requests from the daemon. Windows stays in process. */
+/** Which hosts read pull requests from the daemon. macOS, Linux and Windows. */
 export const DAEMON_PULL_REQUEST_READ_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
   darwin: true,
   linux: true,
-  win32: false,
+  win32: true,
 };
 
 function hostPlatform(): PlatformOperatingSystem | null {
@@ -49,14 +55,13 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-/** Reads only local state: a selected host, no projection, the daemon not latched. */
+/** Reads only local state: a selected host and no projection. */
 export function selectDaemonPullRequestRead(): boolean {
   const platform = hostPlatform();
   return (
     platform !== null &&
     DAEMON_PULL_REQUEST_READ_PLATFORMS[platform] === true &&
-    currentGitHubProjection() === undefined &&
-    !getElectronDaemonHealth().isLatched()
+    currentGitHubProjection() === undefined
   );
 }
 
@@ -92,59 +97,49 @@ async function onSession<T>(
   }
 }
 
-function payloadCode(error: unknown): string | undefined {
-  const payload =
-    error instanceof CanopyClientError || error instanceof CanopyOperationError
-      ? error.payload
-      : undefined;
-  return payload?.code;
-}
-
 /**
- * Refusals the desktop can still answer itself: a lapsed session lease, and a
- * daemon with no GitHub credential in its vault while main may read one from
- * the GitHub CLI.
+ * One pull request read from this computer's own windows: the daemon's answer
+ * when selected, else `inProcess`. A daemon outage refuses as `unavailable`
+ * (CAN-9913 PR 7.11o).
  */
-const IN_PROCESS_REFUSALS: ReadonlySet<string> = new Set([
-  'core.client.lease.notFound',
-  'core.pullRequest.notAuthenticated',
-]);
-
-function asOperationError(error: unknown): unknown {
-  return error instanceof CanopyClientError
-    ? new CanopyOperationError(error.payload, error)
-    : error;
-}
-
-/** One pull request read: the daemon's answer when selected, else `inProcess`. */
-export async function readPullRequestsInDaemon<T>(
+export function readPullRequestsInDaemon<T>(
   read: (session: ElectronDaemonClient) => Promise<T>,
   inProcess: () => Promise<T>,
 ): Promise<T> {
-  if (!selectDaemonPullRequestRead()) return inProcess();
+  return selectDaemonPullRequestRead()
+    ? readPullRequestsOnDaemon(read, inProcess)
+    : inProcess();
+}
+
+/**
+ * A read on the daemon with no host selection, such as a page whose cursor
+ * the daemon minted. It fails closed like {@link readPullRequestsInDaemon}: a
+ * latched or unreachable daemon (host setup included), a session that closes
+ * under the read, or a lapsed lease refuses as `unavailable`. Only a daemon
+ * with no GitHub credential reads `inProcess`, when given.
+ */
+export async function readPullRequestsOnDaemon<T>(
+  read: (session: ElectronDaemonClient) => Promise<T>,
+  inProcess?: () => Promise<T>,
+): Promise<T> {
+  if (getElectronDaemonHealth().isLatched()) throw pullRequestReadUnavailable();
   try {
     return await onSession(read);
   } catch (error) {
     const reason = daemonUnreachableReason(error);
     if (reason !== null) {
       getElectronDaemonHealth().noteFallback('pull_request_reads', reason);
+      throw pullRequestReadUnavailable();
+    }
+    const code = errorPayload(error)?.code;
+    if (isLeaseRefusal(error) || code === 'core.client.lease.notFound') {
+      throw pullRequestReadUnavailable();
+    }
+    // A daemon with no GitHub credential in its vault, while main may read one
+    // from the GitHub CLI: the one refusal the desktop still answers itself.
+    if (inProcess && code === 'core.pullRequest.notAuthenticated') {
       return inProcess();
     }
-    if (IN_PROCESS_REFUSALS.has(payloadCode(error) ?? '')) return inProcess();
-    throw asOperationError(error);
-  }
-}
-
-/**
- * A read only the daemon can answer, such as a page whose cursor the daemon
- * minted: no host selection and no in-process fallback.
- */
-export async function readPullRequestsOnDaemon<T>(
-  read: (session: ElectronDaemonClient) => Promise<T>,
-): Promise<T> {
-  try {
-    return await onSession(read);
-  } catch (error) {
     throw asOperationError(error);
   }
 }

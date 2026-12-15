@@ -15,7 +15,7 @@ import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 
 /** The custom Bot a project names, while Bots is on and the Bot is active. */
-function useCustomBotForProject(projectId: string): BotRecord | null {
+export function useCustomBotForProject(projectId: string): BotRecord | null {
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
   const snapshot = useSharedBotsSnapshot();
   return botsEnabled

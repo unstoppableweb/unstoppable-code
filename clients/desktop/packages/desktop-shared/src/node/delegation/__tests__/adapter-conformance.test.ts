@@ -353,6 +353,92 @@ it('routes both third-harness modes through the durable broker and replays third
 // CAN-9184: the delegation broker and its records live in core-runtime and
 // read the host OS and the brand's tool namespace only through the ports their
 // host installed.
+it('stops a launch already inside the broker when the host closes admission (CAN-9909)', async () => {
+  const fs = await import('node:fs/promises');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { AgentDelegationBroker } = await import('../broker');
+  const { FileDelegationStorage } = await import('../storage');
+  const directory = await fs.mkdtemp(
+    path.join(os.tmpdir(), 'admission-fence-'),
+  );
+  const parent = new FakeParent();
+  const registry = new AgentRunnerRegistry();
+  const local = new FakeRunner('local-sdk');
+  registry.register({
+    apiVersion: 1,
+    registrationId: 'third-local',
+    adapter: local,
+  });
+  const context = {
+    harnessId: parent.harnessId,
+    projectId: 'p',
+    worktreeId: 'w',
+    chatId: 'c',
+    sessionKey: 'p/w/c',
+    turnId: 't',
+    toolCallId: 'call',
+    depth: 0,
+    runtimeGeneration: 1,
+  };
+  parent.callers.set('native', context);
+  let admissionOpen = true;
+  let routeRequested: () => void = () => undefined;
+  const routeRequestedOnce = new Promise<void>((resolve) => {
+    routeRequested = resolve;
+  });
+  let releaseRoute: () => void = () => undefined;
+  const routeReleased = new Promise<void>((resolve) => {
+    releaseRoute = resolve;
+  });
+  const broker = new AgentDelegationBroker({
+    registry,
+    storage: new FileDelegationStorage(directory),
+    cwd: directory,
+    capacity: 2,
+    admissionOpen: (): boolean => admissionOpen,
+    resolveRoute: async (): Promise<
+      AgentDelegationResult<ReturnType<typeof routeFixture>>
+    > => {
+      routeRequested();
+      await routeReleased;
+      return {
+        ok: true,
+        value: routeFixture({
+          selectedModelId: 'local-model',
+          supportedThinkingLevels: ['low'],
+          capabilities: ['read'],
+        }),
+      };
+    },
+    authorize: (): Promise<{ ok: true; value: undefined }> =>
+      Promise.resolve({ ok: true, value: undefined }),
+  });
+  try {
+    await broker.initialize();
+    const spawned = broker.spawn(parent.getParentContext('native'), {
+      modelId: 'local-model',
+      description: 'Held launch',
+      prompt: 'Read the error handling.',
+      thinkingLevel: 'low',
+    });
+    await routeRequestedOnce;
+    // Off (or an authority change) commits while route resolution is held.
+    admissionOpen = false;
+    releaseRoute();
+    const result = await spawned;
+    // Give an unfenced launch ample time to reach its runner.
+    for (let tick = 0; tick < 100 && local.starts.length === 0; tick += 1)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    // The held launch never reaches its runner once admission closed.
+    expect(local.starts).toHaveLength(0);
+    expect(result).toBeDefined();
+  } finally {
+    await broker.close();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 describe('delegation host ports (CAN-9184)', () => {
   const EARLIER_MODULES = new Set([
     'card-state-rules',
@@ -363,6 +449,19 @@ describe('delegation host ports (CAN-9184)', () => {
   ]);
   const PORT_MODULE = 'delegation-host-ports';
   const CORE_SPEC = '@canopy/core-runtime/node/chat/delegation/';
+  const DESKTOP_ORIGINS: Readonly<
+    Record<string, { oldPath: string; consumers: readonly string[] }>
+  > = {
+    'card-persistence': {
+      oldPath:
+        'apps/desktop-app/src/main/agents/delegation/card-persistence.ts',
+      consumers: ['apps/desktop-app/src/main/agents/delegation/service.ts'],
+    },
+    recovery: {
+      oldPath: 'apps/desktop-app/src/main/agents/delegation/recovery.ts',
+      consumers: ['apps/desktop-app/src/main/agents/delegation/service.ts'],
+    },
+  };
   const SKIPPED_DIRECTORIES = new Set([
     'node_modules',
     '__tests__',
@@ -466,21 +565,19 @@ describe('delegation host ports (CAN-9184)', () => {
     });
   });
 
-  it('installs once: the same ports again are a no-op, different ones throw', async () => {
+  it('installs once: the same ports again join, different ones throw, and handles release by identity', async () => {
     await jest.isolateModulesAsync(async (): Promise<void> => {
       const ports =
         await import('@canopy/core-runtime/node/chat/delegation/delegation-host-ports');
       const operatingSystem = (): 'linux' => 'linux';
-      ports.installDelegationHostPorts({
+      const release = ports.installDelegationHostPorts({
         operatingSystem,
         toolsNamespace: 'brand-a',
       });
-      expect(() =>
-        ports.installDelegationHostPorts({
-          operatingSystem,
-          toolsNamespace: 'brand-a',
-        }),
-      ).not.toThrow();
+      const joined = ports.installDelegationHostPorts({
+        operatingSystem,
+        toolsNamespace: 'brand-a',
+      });
       expect(() =>
         ports.installDelegationHostPorts({
           operatingSystem: (): 'linux' => 'linux',
@@ -495,6 +592,21 @@ describe('delegation host ports (CAN-9184)', () => {
       ).toThrow(ports.DelegationHostPortsConflictError);
       expect(ports.delegationHostOperatingSystem()).toBe('linux');
       expect(ports.delegationBrand.tools.namespace).toBe('brand-a');
+      release();
+      release();
+      expect(ports.delegationBrand.tools.namespace).toBe('brand-a');
+      joined();
+      expect(() => ports.delegationHostOperatingSystem()).toThrow(
+        ports.DelegationHostPortsUnavailableError,
+      );
+      const releaseB = ports.installDelegationHostPorts({
+        operatingSystem,
+        toolsNamespace: 'brand-b',
+      });
+      release();
+      joined();
+      expect(ports.delegationBrand.tools.namespace).toBe('brand-b');
+      releaseB();
     });
   });
 
@@ -523,12 +635,57 @@ describe('delegation host ports (CAN-9184)', () => {
   it('every old-path module of the moved broker installs the host ports before re-exporting', async () => {
     const { readFile } = await import('node:fs/promises');
     const nodePath = await import('node:path');
-    const { oldDir, coreDir } = await paths();
+    const { repo, oldDir, coreDir } = await paths();
     const moved = (await moduleNames(coreDir)).filter(
       (name) => !EARLIER_MODULES.has(name) && name !== PORT_MODULE,
     );
     expect(moved.length).toBeGreaterThanOrEqual(29);
     for (const name of moved) {
+      const desktopOrigin = DESKTOP_ORIGINS[name];
+      if (desktopOrigin) {
+        const { existsSync } = await import('node:fs');
+        expect(existsSync(nodePath.join(repo, desktopOrigin.oldPath))).toBe(
+          false,
+        );
+        for (const consumer of desktopOrigin.consumers) {
+          const text = await readFile(nodePath.join(repo, consumer), 'utf8');
+          expect(text).toContain(`'${CORE_SPEC}${name}'`);
+        }
+        if (name === 'recovery') {
+          const repository = await readFile(
+            nodePath.join(
+              repo,
+              'packages/core-runtime/src/node/chat/state/services/chat-state-v2-repository.ts',
+            ),
+            'utf8',
+          );
+          expect(repository).toContain("from '../../delegation/recovery'");
+          const desktop = await readFile(
+            nodePath.join(
+              repo,
+              'apps/desktop-app/src/main/services/chat-state-v2-repository.ts',
+            ),
+            'utf8',
+          );
+          const exported = desktop.indexOf('export *');
+          for (const installer of ['workspace', 'repository', 'diagnostics']) {
+            const installed = desktop.indexOf(
+              `import '../lib/chat-host-ports/${installer}';`,
+            );
+            expect(installed).toBeGreaterThanOrEqual(0);
+            expect(installed).toBeLessThan(exported);
+          }
+          expect(
+            desktop.indexOf(
+              "import '@canopy/desktop-shared/node/delegation/core-host-ports';",
+            ),
+          ).toBeLessThan(exported);
+          expect(desktop).toContain(
+            "import '@canopy/desktop-shared/node/delegation/core-host-ports';",
+          );
+        }
+        continue;
+      }
       const text = await readFile(nodePath.join(oldDir, `${name}.ts`), 'utf8');
       expect(text.trim().split('\n')).toEqual([
         "import './core-host-ports';",
@@ -552,9 +709,14 @@ describe('delegation host ports (CAN-9184)', () => {
       'packages/execution-engine/src',
     ].map((directory) => nodePath.join(repo, directory));
     const allowed = new Set(
-      [...moved].map((name) => nodePath.join(oldDir, `${name}.ts`)),
+      [...moved]
+        .filter((name) => !DESKTOP_ORIGINS[name])
+        .map((name) => nodePath.join(oldDir, `${name}.ts`)),
     );
     allowed.add(nodePath.join(oldDir, 'core-host-ports.ts'));
+    // The daemon's installer, which installs the ports at startup and
+    // releases them on stop (CAN-9199 S0a).
+    allowed.add(nodePath.join(repo, 'apps/core-daemon/src/chat-host-ports.ts'));
     const offenders: string[] = [];
     for (const directory of roots)
       for (const file of await sourceFiles(directory)) {
@@ -563,7 +725,12 @@ describe('delegation host ports (CAN-9184)', () => {
         for (const match of text.matchAll(
           /['"]@canopy\/core-runtime\/node\/chat\/delegation\/([\w-]+)['"]/g,
         ))
-          if (moved.has(match[1]))
+          if (
+            moved.has(match[1]) &&
+            !DESKTOP_ORIGINS[match[1]]?.consumers.includes(
+              nodePath.relative(repo, file).split(nodePath.sep).join('/'),
+            )
+          )
             offenders.push(
               `${nodePath.relative(repo, file).split(nodePath.sep).join('/')}: ${match[1]}`,
             );

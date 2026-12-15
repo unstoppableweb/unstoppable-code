@@ -432,30 +432,6 @@ export class SecretValueRedactor {
     if (unclaimed) await unclaimed.dispose();
   }
 
-  /**
-   * Every character this instance is holding, for the bounded-memory
-   * assertions to read.
-   *
-   * It used to count only the raw matcher's holdback, the pending line and the
-   * deferred line, while claiming to cover "everything this instance can be
-   * holding" — so the one term that could actually grow, the record store's
-   * resident text, was invisible to every assertion written against it.
-   */
-  get bufferedCharacterLength(): number {
-    return (
-      this.buffer.length +
-      this.pendingLength +
-      this.deferredLine.length +
-      this.spillHead.length +
-      this.spillTail.length +
-      // The store's own resident text. Leaving it out reported zero while the
-      // store held the whole record waiting for its file — a bound that was
-      // not measuring the term it existed to bound.
-      (this.store?.residentLength ?? 0) +
-      (this.deferredStore?.store.residentLength ?? 0)
-    );
-  }
-
   constructor(
     values: readonly string[],
     private readonly spillAfterChars: number = RETAINED_LINE_SPILL_CHARS,

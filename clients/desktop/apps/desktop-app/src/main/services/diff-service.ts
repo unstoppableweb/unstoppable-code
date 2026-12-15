@@ -28,9 +28,6 @@ import {
   secretSafeView,
   SecretViewUnavailableError,
 } from '../agent-secrets/view-redaction';
-import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
-import { getSharedContainerReader } from '../shared-containers/read/reader';
-import { resolveSharedContainerViewerReadRoots } from '../shared-containers/read/viewer-root';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 
 const execFileAsync = promisify(execFile);
@@ -550,54 +547,6 @@ export async function listChangedFileSets(
 ): Promise<RemoteControlChangedFilesPayload> {
   validateId(workspaceId, 'workspaceId');
   validateId(worktreeId, 'worktreeId');
-  if (workspaceId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
-    const roots = await resolveSharedContainerViewerReadRoots(worktreeId);
-    const revisionId = roots[0]?.revisionId;
-    if (!revisionId) {
-      return {
-        workspaceLocalId: workspaceId,
-        worktreeLocalId: worktreeId,
-        uncommitted: [],
-        committed: [],
-      };
-    }
-    const reader = getSharedContainerReader();
-    const sets = await Promise.all(
-      roots.map(async (root) => {
-        const uncommitted: RemoteControlChangedFile[] = [];
-        const committed: RemoteControlChangedFile[] = [];
-        let cursor: string | undefined;
-        do {
-          const page = await reader.listRepositoryTree({
-            containerId: worktreeId,
-            revisionId,
-            repoId: root.repoId,
-            ...(cursor ? { cursor } : {}),
-            limit: 100,
-          });
-          for (const item of page.items) {
-            if (item.kind !== 'file' || !item.status || !item.source) continue;
-            (item.source === 'committed' ? committed : uncommitted).push({
-              filePath: item.path,
-              status: item.status,
-              insertions: item.insertions,
-              deletions: item.deletions,
-              repoId: root.repoId,
-              repoName: root.repoName,
-            });
-          }
-          cursor = page.nextCursor ?? undefined;
-        } while (cursor);
-        return { uncommitted, committed };
-      }),
-    );
-    return {
-      workspaceLocalId: workspaceId,
-      worktreeLocalId: worktreeId,
-      uncommitted: sets.flatMap((set) => set.uncommitted),
-      committed: sets.flatMap((set) => set.committed),
-    };
-  }
   const cwd = await resolveDiffWorktreeCwd(workspaceId, worktreeId);
   if (isMultiRepoWorkspace(workspaceId)) {
     const repos = await listWorkspaceWorktreeRepoEntries(workspaceId, cwd);
@@ -650,143 +599,6 @@ export async function readDiff(
 ): Promise<RemoteControlDiffPayload> {
   validateId(request.workspaceId, 'workspaceId');
   validateId(request.worktreeId, 'worktreeId');
-  if (request.workspaceId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
-    const roots = await resolveSharedContainerViewerReadRoots(
-      request.worktreeId,
-    );
-    const revisionId = roots[0]?.revisionId;
-    const root = request.repoId
-      ? roots.find((candidate) => candidate.repoId === request.repoId)
-      : roots.length === 1
-        ? roots[0]
-        : undefined;
-    if (!revisionId || !root) {
-      throw new RemoteControlServiceError(
-        'invalid_target',
-        'Diff root is unavailable.',
-      );
-    }
-    const source = normalizeDiffReadSource(request.source);
-    const reader = getSharedContainerReader();
-    const selectedSources =
-      source === 'combined'
-        ? (['committed', 'uncommitted'] as const)
-        : ([source] as const);
-    const entries: Array<{
-      repoId: string;
-      repoName: string;
-      path: string;
-      status: string;
-      source: 'committed' | 'uncommitted';
-      insertions?: number;
-      deletions?: number;
-    }> = [];
-    if (request.path) {
-      const path = normalizeDiffPath(request.path);
-      entries.push(
-        ...selectedSources.map((selectedSource) => ({
-          repoId: root.repoId,
-          repoName: root.repoName,
-          path,
-          status: 'modified',
-          source: selectedSource,
-        })),
-      );
-    } else {
-      for (const selectedRoot of request.repoId ? [root] : roots) {
-        let cursor: string | undefined;
-        do {
-          const page = await reader.listRepositoryTree({
-            containerId: request.worktreeId,
-            revisionId,
-            repoId: selectedRoot.repoId,
-            limit: 100,
-            ...(cursor ? { cursor } : {}),
-          });
-          for (const entry of page.items) {
-            if (
-              entry.kind !== 'file' ||
-              (entry.source !== 'committed' &&
-                entry.source !== 'uncommitted') ||
-              !selectedSources.includes(entry.source)
-            ) {
-              continue;
-            }
-            entries.push({
-              repoId: selectedRoot.repoId,
-              repoName: selectedRoot.repoName,
-              path: entry.path,
-              status: entry.status ?? 'modified',
-              source: entry.source,
-              ...(entry.insertions === undefined
-                ? {}
-                : { insertions: entry.insertions }),
-              ...(entry.deletions === undefined
-                ? {}
-                : { deletions: entry.deletions }),
-            });
-          }
-          cursor = page.nextCursor ?? undefined;
-        } while (cursor);
-      }
-    }
-    const patchParts: string[] = [];
-    for (const entry of entries) {
-      try {
-        const diff = await reader.readOverlayDiff({
-          containerId: request.worktreeId,
-          revisionId,
-          repoId: entry.repoId,
-          path: entry.path,
-          source: entry.source,
-        });
-        if (diff.binary) continue;
-        // Each side is shown whole in the patch: one holding an agent
-        // secret value, or one cut short, withholds it.
-        await secretSafeView({
-          kind: 'diff',
-          oldValue: diff.oldValue,
-          newValue: diff.newValue,
-          truncated: diff.truncated === true,
-        });
-        const oldLines = diff.oldValue.split('\n');
-        const newLines = diff.newValue.split('\n');
-        patchParts.push(
-          [
-            `--- a/${entry.path}`,
-            `+++ b/${entry.path}`,
-            `@@ -1,${oldLines.length} +1,${newLines.length} @@`,
-            ...oldLines.map((line) => `-${line}`),
-            ...newLines.map((line) => `+${line}`),
-          ].join('\n'),
-        );
-      } catch (error) {
-        if (error instanceof SecretViewUnavailableError)
-          throw new RemoteControlServiceError('invalid_target', error.message);
-        if (request.path) throw error;
-      }
-    }
-    const sharedPatch = patchParts.join('\n');
-    if (sharedPatch) await withholdSecretPatch(sharedPatch, []);
-    return {
-      workspaceLocalId: request.workspaceId,
-      worktreeLocalId: request.worktreeId,
-      ...(request.path ? { filePath: normalizeDiffPath(request.path) } : {}),
-      files: entries.map((entry) => ({
-        filePath: entry.path,
-        status: entry.status,
-        repoId: entry.repoId,
-        repoName: entry.repoName,
-        ...(entry.insertions === undefined
-          ? {}
-          : { insertions: entry.insertions }),
-        ...(entry.deletions === undefined
-          ? {}
-          : { deletions: entry.deletions }),
-      })),
-      patch: sharedPatch,
-    };
-  }
   const cwd = await resolveDiffWorktreeCwd(
     request.workspaceId,
     request.worktreeId,

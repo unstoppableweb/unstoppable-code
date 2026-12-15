@@ -23,6 +23,13 @@ export function dispatchTagPrincipal(principalId: string): string {
  */
 export const DESKTOP_DISPATCH_TAG_PRINCIPAL = 'local-desktop';
 
+/** Whether the daemon's control plane stamped `caller` as the desktop that launched it. */
+export function isDesktopPeerCaller(
+  caller: Pick<CanopyCallerDescriptor, 'dispatchTagPrincipal'>,
+): boolean {
+  return caller.dispatchTagPrincipal === DESKTOP_DISPATCH_TAG_PRINCIPAL;
+}
+
 /**
  * Dispatch tags any other daemon tag principal may record in one worker run:
  * half the run-wide bound, so clients that open new peers at will

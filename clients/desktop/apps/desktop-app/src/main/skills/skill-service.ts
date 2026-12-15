@@ -10,7 +10,10 @@ import {
   undoSkillInstallOriginCopy,
   getSharedSkillInstallIds,
   hasSkillInstallReceipt,
+  recordSkillRemoval,
+  type SkillRemovalBinding,
 } from './skill-install-context';
+import { isInstallReceipt } from '@canopy/execution-engine/lib/resource-context-policy';
 import {
   skillResourceContextEnabled,
   skillContextSnapshot,
@@ -18,7 +21,7 @@ import {
 } from './resource-lanes';
 import {
   recordSharedItemInstall,
-  recordSharedItemLocalUninstall,
+  recordSharedItemLocalUninstallDurably,
 } from '../canopy-cloud/shared-item-subscriptions';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -54,6 +57,7 @@ import type {
   WriteRawSkillResult,
   SkillWriteFailureCode,
   SharedSkillDetail,
+  SkillLockEntry,
 } from '@canopy/desktop-shared/types/skills';
 import { runSkillMutation, skillMutationPending } from './skill-mutations';
 import { CloudCopyConsentStore } from './cloud-copy-consents';
@@ -82,10 +86,16 @@ import {
   getGitHubToken,
   fetchGitHubTree,
 } from './skill-discovery';
-import { sanitizeName, installSkill } from './installer';
+import {
+  installSkill,
+  resolveDiscoveredSkill,
+  sanitizeName,
+} from './installer';
 import { fetchRiskAssessment } from './risk';
 import {
   readLockFile,
+  readLockFileStatus,
+  lockEntriesOf,
   assertLockWritable,
   addLockEntry,
   removeLockEntry,
@@ -374,6 +384,7 @@ export function clearSkillRemoteMetadataByRemoteId(
     // restores the link.
     if (!(await forgetRemoteInIntents(remoteId)))
       await recordDeletedRemote(remoteId);
+    await listRemoteForUninstalls(remoteId);
     // Then settle the rename, so the delete sees where its link is now.
     await recoverInterruptedCustomSaves();
     const links = readSkillShareLinks();
@@ -384,6 +395,9 @@ export function clearSkillRemoteMetadataByRemoteId(
       count += 1;
     }
     if (count > 0) writeSkillShareLinks(links);
+    // Only now: until the stored links are gone, an uninstall record still
+    // holds the link, so finishing it drops a stored one by value.
+    await forgetRemoteInUninstalls(remoteId);
     return count;
   });
 }
@@ -474,6 +488,8 @@ function isSafeSegment(value: string): boolean {
  */
 function validateSkillPath(sourceId: string, skillName: string): string | null {
   if (!isSafeSegment(sourceId) || !isSafeSegment(skillName)) return null;
+  // A save's or uninstall's staging folder is never a skill's name.
+  if (skillName.toLowerCase().startsWith('.canopy-skill-')) return null;
   const root = path.resolve(getSkillsRootDir());
   const skillDir = path.resolve(getSkillDir(sourceId, skillName));
   if (!isPathInside(root, skillDir) || skillDir === root) return null;
@@ -1021,6 +1037,16 @@ function loadCustomSkills(): InstalledSkillInfo[] {
 
 export function loadSkills(): IPCResult<InstalledSkillInfo[]> {
   try {
+    let rootNames: string[] | null;
+    try {
+      rootNames = fs.readdirSync(getSkillsRootDir());
+    } catch (error) {
+      rootNames = hasFileSystemErrorCode(error, 'ENOENT') ? [] : null;
+    }
+    // A root that can't be listed still lists every skill; recovery retries
+    // it, and the write gates stay closed meanwhile.
+    if (rootNames === null || rootNames.some(isUninstallIntentName))
+      queueUninstallRecovery();
     const lock = readLockFile();
     const updateStatus = readSkillUpdateStatus();
     const skills: InstalledSkillInfo[] = [];
@@ -1139,6 +1165,35 @@ export async function installSkills(
   source: string,
   skillNames: string[],
 ): Promise<IPCResultWithAppError<void>> {
+  const result = await installSkillsReporting(source, skillNames);
+  return { ...result, data: undefined };
+}
+
+/** What happened to one requested skill name (CAN-9774). */
+export interface SkillInstallOutcome {
+  readonly name: string;
+  readonly outcome:
+    | 'installed'
+    | 'kept'
+    | 'occupied'
+    | 'not_found'
+    | 'ambiguous';
+}
+
+/**
+ * Installs skills from one GitHub source and reports each requested name.
+ * Rule N1: a name resolves to exactly one discovery entry or is reported.
+ * Rule K1/K2: with `keepExisting`, a skill whose folder is already taken is
+ * `kept` and gets no lock entry (`occupied` when the folder there has none).
+ * The first error stops the batch, as before;
+ * a failure still carries the outcomes of the names finished before it.
+ */
+export async function installSkillsReporting(
+  source: string,
+  skillNames: readonly string[],
+  options: { readonly keepExisting?: boolean } = {},
+): Promise<IPCResultWithAppError<SkillInstallOutcome[]>> {
+  const outcomes: SkillInstallOutcome[] = [];
   try {
     const parsed = parseGitHubSource(source);
     if (!parsed) {
@@ -1172,21 +1227,41 @@ export async function installSkills(
     const sourceDir = getSourceDir(sourceId);
     fs.mkdirSync(sourceDir, { recursive: true });
 
-    writeSourceMetadata(sourceId, {
-      type: 'github',
-      sourceId,
-      url: `https://github.com/${normalizedSource}`,
-      owner,
-      repo,
-    });
+    // Rule K1: keep-existing leaves a source's own metadata as it is.
+    const keepMetadata =
+      options.keepExisting === true &&
+      (await fsp.access(getSourceMetadataPath(sourceId)).then(
+        () => true,
+        () => false,
+      ));
+    if (!keepMetadata)
+      writeSourceMetadata(sourceId, {
+        type: 'github',
+        sourceId,
+        url: `https://github.com/${normalizedSource}`,
+        owner,
+        repo,
+      });
 
     const now = new Date().toISOString();
 
     for (const skillName of skillNames) {
-      const skill = skills.find((s) => s.name === skillName);
-      if (!skill) continue;
+      const skill = resolveDiscoveredSkill(skills, skillName);
+      if (typeof skill === 'string') {
+        outcomes.push({ name: skillName, outcome: skill });
+        continue;
+      }
 
-      await installSkill(
+      // Fetch tree SHA for version tracking. Rule K2: before the publish,
+      // so no I/O await sits between the publish and its lock entry.
+      const hash = await fetchSkillFolderHash(
+        owner,
+        repo,
+        skill.sourcePath,
+        resolvedBranch,
+      );
+      const sanitized = sanitizeName(skill.name);
+      const published = await installSkill(
         owner,
         repo,
         resolvedBranch,
@@ -1194,18 +1269,21 @@ export async function installSkills(
         tree,
         sourceDir,
         token,
+        options,
       );
-
-      // Fetch tree SHA for version tracking
-      const hash = await fetchSkillFolderHash(
-        owner,
-        repo,
-        skill.sourcePath,
-        resolvedBranch,
-      );
+      if (published === 'kept') {
+        // A folder the catalog doesn't list (no lock entry) isn't a skill
+        // the person has: it is in the way, not kept.
+        const listed =
+          readLockFile().skills[getLockKey(sourceId, sanitized)] !== undefined;
+        outcomes.push({
+          name: skillName,
+          outcome: listed ? 'kept' : 'occupied',
+        });
+        continue;
+      }
 
       // Recorded right after its own publish, before the next download.
-      const sanitized = sanitizeName(skill.name);
       addLockEntry(sourceId, sanitized, {
         sourceId,
         source: normalizedSource,
@@ -1217,14 +1295,16 @@ export async function installSkills(
         updatedAt: now,
       });
       setSkillUpdateStatus(sourceId, sanitized, false);
+      outcomes.push({ name: skillName, outcome: 'installed' });
     }
 
-    return { success: true, data: undefined };
+    return { success: true, data: outcomes };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return {
       success: false,
       error: message,
+      data: outcomes,
       ...reportInstallFailure(error, 'skill.install'),
     };
   }
@@ -1239,15 +1319,19 @@ export async function removeSkillForContext(
 ): Promise<IPCResult<void>> {
   return runSkillMutation(async () => {
     try {
+      const localId = `${sourceId}/${skillName}`;
+      // A record that can't be read could name this skill.
+      const pending = await recoverInterruptedUninstalls();
+      if (pending.has(UNREAD_UNINSTALL) || pending.has(localId.toLowerCase()))
+        return { success: false, error: PENDING_UNINSTALL_ERROR };
       const { prepareSkillUninstall } = await import('./skill-install-context');
-      const commitRemoval = await prepareSkillUninstall(
-        `${sourceId}/${skillName}`,
-        context,
+      const binding = await prepareSkillUninstall(localId, context);
+      return await removeSkillUnlocked(
+        sourceId,
+        skillName,
+        binding,
+        validateCurrent,
       );
-      await validateCurrent?.();
-      const result = removeSkillUnlocked(sourceId, skillName);
-      if (result.success) await commitRemoval();
-      return result;
     } catch (error) {
       return {
         success: false,
@@ -1257,23 +1341,12 @@ export async function removeSkillForContext(
   });
 }
 
-export function removeSkill(
+async function removeSkillUnlocked(
   sourceId: string,
   skillName: string,
-): IPCResult<void> {
-  if (skillMutationPending())
-    return {
-      success: false,
-      error:
-        'Skill unavailable (local-conflict). Another skill change is in progress. Try again.',
-    };
-  return removeSkillUnlocked(sourceId, skillName);
-}
-
-function removeSkillUnlocked(
-  sourceId: string,
-  skillName: string,
-): IPCResult<void> {
+  binding: SkillRemovalBinding | null,
+  validateCurrent?: () => Promise<void>,
+): Promise<IPCResult<void>> {
   if (isBuiltinSourceId(sourceId)) {
     return { success: false, error: 'Built-in skills cannot be removed.' };
   }
@@ -1285,6 +1358,23 @@ function removeSkillUnlocked(
     // A refused lock fails the removal before the folder is deleted.
     if (!isCustomSourceId(sourceId)) assertLockWritable();
     const localId = `${sourceId}/${skillName}`;
+    const lockEntry = (): SkillLockEntry | null =>
+      isCustomSourceId(sourceId)
+        ? null
+        : (readLockFile().skills[getLockKey(sourceId, skillName)] ?? null);
+    // Read before any await: an install that takes no skill lock and writes
+    // its own entry meanwhile is never recorded as this uninstall's.
+    const lock = lockEntry();
+    const identity = await entryIdentity(skillDir);
+    // The caller's check runs last: nothing from here to the rename awaits.
+    await validateCurrent?.();
+    // An install that takes no skill lock may have replaced the folder or
+    // written its entry meanwhile; it keeps both.
+    if (
+      entryIdentitySync(skillDir) !== identity ||
+      !sameJson(lockEntry(), lock)
+    )
+      return { success: false, error: SKILL_CHANGED_ERROR };
     // The link goes first: a store that can't be read or written refuses the
     // removal before the folder is deleted.
     const shareLinks = readSkillShareLinksFile().links;
@@ -1292,48 +1382,383 @@ function removeSkillUnlocked(
     const clearsLink =
       link !== undefined &&
       !keepsInstalledCloudCopyLink(sourceId, localId, link);
+    // Written before anything changes, so a restart finishes or undoes it.
+    const id = randomUUID();
+    const intent: UninstallIntent = {
+      version: 1,
+      sourceId,
+      skillName,
+      identity,
+      link: clearsLink ? link : null,
+      binding,
+      lock,
+    };
+    writeFileAtomicallySync(uninstallIntentPath(id), JSON.stringify(intent), {
+      encoding: 'utf8',
+      mode: 0o600, // Receipt data: owner-only.
+      durable: true,
+    });
     if (clearsLink) {
       delete shareLinks[localId];
       writeSkillShareLinks(shareLinks);
     }
-    if (fs.existsSync(skillDir)) {
+    if (intent.identity !== null) {
+      // One rename is the commit point: the name never shows a part delete.
       try {
-        fs.rmSync(skillDir, { recursive: true, force: true });
+        fs.renameSync(skillDir, uninstallTrashPath(sourceId, id));
       } catch (error) {
         if (clearsLink) writeSkillRemoteMetadataUnlocked(localId, link);
+        await fsp.rm(uninstallIntentPath(id), { force: true });
         throw error;
       }
+      // A share that read this skill before gets no link, even if the flush
+      // fails and a copy lands at the name before the record is finished.
+      logSkillLinkMove(localId, null);
+      await syncDirectory(getSourceDir(sourceId));
     }
-    // A share that read this skill before now gets no link.
-    logSkillLinkMove(localId, null);
-    if (!isCustomSourceId(sourceId)) {
-      removeLockEntry(sourceId, skillName);
-    }
-    removeSkillUpdateStatus(sourceId, skillName);
-    // The subscription ledger names every share this copy came from.
-    if (isCustomSourceId(sourceId))
-      recordSharedItemLocalUninstall({ kind: 'skill', localId });
-
-    // Clean up empty source directory (only source.json remaining)
-    const root = path.resolve(getSkillsRootDir());
-    const sourceDir = path.resolve(getSourceDir(sourceId));
-    if (!isPathInside(root, sourceDir) || sourceDir === root) {
-      return { success: false, error: 'Invalid skill path.' };
-    }
-    if (fs.existsSync(sourceDir)) {
-      const remaining = fs
-        .readdirSync(sourceDir)
-        .filter((f) => f !== 'source.json');
-      if (remaining.length === 0) {
-        fs.rmSync(sourceDir, { recursive: true, force: true });
-      }
-    }
-
+    await finishUninstall(id, intent);
     return { success: true, data: undefined };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return { success: false, error: message };
   }
+}
+
+/** In the pending set for a record that couldn't be read; never a local id. */
+const UNREAD_UNINSTALL = '';
+const PENDING_UNINSTALL_ERROR =
+  'Skill unavailable (local-conflict). An interrupted uninstall of this skill is still being finished. Try again.';
+const SKILL_CHANGED_ERROR =
+  'Skill unavailable (local-conflict). The skill changed while it was being uninstalled. Try again.';
+/** An uninstall in progress, in the skills root, which nothing lists. */
+const UNINSTALL_INTENT_PREFIX = '.canopy-uninstall-';
+/** Only a record an uninstall writes; another file with the prefix gates nothing. */
+const isUninstallIntentName = (name: string): boolean =>
+  name.endsWith('.json') &&
+  isGenerated(name.slice(0, -'.json'.length), UNINSTALL_INTENT_PREFIX);
+/** A removed skill folder, beside its old name, until it is deleted. */
+const UNINSTALL_TRASH_PREFIX = '.canopy-skill-uninstall-';
+
+interface UninstallIntent {
+  version: 1;
+  sourceId: string;
+  skillName: string;
+  /** What held the name when the uninstall began; null when nothing did. */
+  identity: string | null;
+  /** The link the uninstall cleared, put back if it is undone. */
+  link: ShareRemoteMetadata | null;
+  binding: SkillRemovalBinding | null;
+  /** The lock entry it removes; another install's entry is left alone. */
+  lock: SkillLockEntry | null;
+}
+
+const uninstallIntentPath = (id: string): string =>
+  path.join(getSkillsRootDir(), `${UNINSTALL_INTENT_PREFIX}${id}.json`);
+
+const uninstallTrashPath = (sourceId: string, id: string): string =>
+  path.join(getSourceDir(sourceId), `${UNINSTALL_TRASH_PREFIX}${id}`);
+
+/**
+ * What sits at a path, without following a link, so a symlinked skill is told
+ * apart from its target; null when nothing does. Birth time as in
+ * folderIdentity.
+ */
+const identityOf = (stats: fs.BigIntStats | null | undefined): string | null =>
+  stats ? `${stats.dev}:${stats.ino}:${stats.birthtimeNs}` : null;
+
+async function entryIdentity(target: string): Promise<string | null> {
+  return identityOf(
+    await fsp.lstat(target, { bigint: true }).catch(ifMissing(null)),
+  );
+}
+
+/** The same, read with no await between it and the caller's next step. */
+const entryIdentitySync = (target: string): string | null =>
+  identityOf(fs.lstatSync(target, { bigint: true, throwIfNoEntry: false }));
+
+function isUninstallIntent(value: unknown): value is UninstallIntent {
+  if (!isRecord(value)) return false;
+  const { binding } = value;
+  return (
+    value.version === 1 &&
+    typeof value.sourceId === 'string' &&
+    typeof value.skillName === 'string' &&
+    validateSkillPath(value.sourceId, value.skillName) !== null &&
+    !isBuiltinSourceId(value.sourceId) &&
+    (value.identity === null || typeof value.identity === 'string') &&
+    (value.link === null ||
+      parseShareRemoteMetadata(value.link) !== undefined) &&
+    (value.lock === null || isRecord(value.lock)) &&
+    (binding === null ||
+      (isRecord(binding) &&
+        typeof binding.accountId === 'string' &&
+        isInstallReceipt(binding.receipt)))
+  );
+}
+
+/** Compared as the record stores them: a JSON round trip. */
+const sameJson = (a: unknown, b: unknown): boolean =>
+  JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * An exit before the uninstall cleared its link: clear it while it is still
+ * the recorded one, whatever is at the name now. A share delete clears a
+ * stored link before it takes it out of the record.
+ */
+function dropRecordedLink(intent: UninstallIntent): void {
+  const localId = `${intent.sourceId}/${intent.skillName}`;
+  const links = readSkillShareLinksFile().links;
+  if (links[localId] && sameJson(links[localId], intent.link)) {
+    delete links[localId];
+    writeSkillShareLinks(links);
+  }
+}
+
+/** The steps after the folder left its name; each is a no-op when repeated. */
+async function finishUninstall(
+  id: string,
+  intent: UninstallIntent,
+): Promise<void> {
+  const { sourceId, skillName } = intent;
+  // A share that read this skill before gets no link; a repeat is harmless.
+  logSkillLinkMove(`${sourceId}/${skillName}`, null);
+  dropRecordedLink(intent);
+  // A lock that can't be read keeps the record, and the next run retries.
+  const lockRead = readLockFileStatus();
+  if (intent.lock && lockRead.status !== 'ok' && lockRead.status !== 'missing')
+    throw new Error('The skills lock could not be read.');
+  // Checked with no await before the writes: an install that takes no skill
+  // lock and holds the name now keeps its entry and update status, even one
+  // whose entry matches the recorded one. The compare uses that same read;
+  // removeLockEntry's own write-path read is CAN-9931.
+  if (entryIdentitySync(getSkillDir(sourceId, skillName)) === null) {
+    if (
+      !isCustomSourceId(sourceId) &&
+      sameJson(
+        lockEntriesOf(lockRead).skills[getLockKey(sourceId, skillName)] ?? null,
+        intent.lock,
+      )
+    )
+      removeLockEntry(sourceId, skillName);
+    removeSkillUpdateStatus(sourceId, skillName);
+  }
+  await forgetUninstalledCopy(intent);
+  await fsp.rm(uninstallTrashPath(sourceId, id), {
+    recursive: true,
+    force: true,
+  });
+  // Clean up empty source directory (only source.json remaining). Sync, as
+  // before: nothing can write into it between the check and the delete.
+  const sourceDir = getSourceDir(sourceId);
+  let remaining: string[] | null;
+  try {
+    remaining = fs.readdirSync(sourceDir);
+  } catch (error) {
+    remaining = ifMissing(null)(error);
+  }
+  if (remaining?.every((name) => name === 'source.json'))
+    fs.rmSync(sourceDir, { recursive: true, force: true });
+  await fsp.rm(uninstallIntentPath(id), { force: true });
+}
+
+/**
+ * The subscription ledger names every share this copy came from, and its
+ * receipt is marked removed under the account that installed it. A ledger or
+ * receipt that can't be written throws, so the record stays for the next run.
+ */
+async function forgetUninstalledCopy(intent: UninstallIntent): Promise<void> {
+  const localId = `${intent.sourceId}/${intent.skillName}`;
+  if (isCustomSourceId(intent.sourceId))
+    await recordSharedItemLocalUninstallDurably({ kind: 'skill', localId });
+  if (intent.binding) await recordSkillRemoval(intent.binding, localId);
+}
+
+/**
+ * Finishes or undoes every uninstall an exit interrupted, under the mutation
+ * lock. The same thing still at the name: undone, and its link put back
+ * unless the link store has one or its share was deleted. Nothing there: the
+ * removal is finished. Something else there: that install owns the name, its
+ * lock entry and update status; this copy's ledger entry and receipt still go,
+ * then its trash and record. A record that
+ * can't be parsed is kept aside for support and gates nothing. Returns the
+ * lowercased local ids whose uninstall couldn't be finished.
+ */
+async function recoverInterruptedUninstalls(): Promise<Set<string>> {
+  const root = getSkillsRootDir();
+  const pending = new Set<string>();
+  const names = await fsp.readdir(root).catch(ifMissing<string[]>([]));
+  for (const name of names) {
+    if (!isUninstallIntentName(name)) continue;
+    const id = name.slice(UNINSTALL_INTENT_PREFIX.length, -'.json'.length);
+    const file = path.join(root, name);
+    let intent: UninstallIntent | null = null;
+    try {
+      intent = await readUninstallIntent(file);
+      if (intent === null) {
+        await fsp.rename(file, `${file}.unreadable`);
+        logMainProcessWarn(
+          `[skills] Kept an unreadable interrupted uninstall record aside (${id})`,
+        );
+        continue;
+      }
+      const current = await entryIdentity(
+        getSkillDir(intent.sourceId, intent.skillName),
+      );
+      if (current === null) await finishUninstall(id, intent);
+      else if (
+        current !== intent.identity ||
+        !(await undoUninstall(id, intent))
+      ) {
+        // Another install took the name: this copy's link, ledger entry and
+        // receipt still go, and its lock entry and update status stay with
+        // that install.
+        dropRecordedLink(intent);
+        await forgetUninstalledCopy(intent);
+        await fsp.rm(uninstallTrashPath(intent.sourceId, id), {
+          recursive: true,
+          force: true,
+        });
+        await fsp.rm(file, { force: true });
+      }
+    } catch (error) {
+      // A record not yet read could name any skill; the next run retries.
+      pending.add(
+        intent
+          ? `${intent.sourceId}/${intent.skillName}`.toLowerCase()
+          : UNREAD_UNINSTALL,
+      );
+      logMainProcessWarn(
+        `[skills] An interrupted skill uninstall could not be finished (${id}, ${isErrnoException(error) ? (error.code ?? 'unknown') : 'unknown'})`,
+      );
+    }
+  }
+  return pending;
+}
+
+/** Null when the record can't be parsed; a read error throws, to retry later. */
+async function readUninstallIntent(
+  file: string,
+): Promise<UninstallIntent | null> {
+  const stats = await fsp.lstat(file);
+  if (!stats.isFile()) return null;
+  const text = await fsp.readFile(file, 'utf8');
+  try {
+    const intent: unknown = JSON.parse(text);
+    return isUninstallIntent(intent) ? intent : null;
+  } catch {
+    return null;
+  }
+}
+
+/** False, with nothing changed, when another folder took the name meanwhile. */
+async function undoUninstall(
+  id: string,
+  intent: UninstallIntent,
+): Promise<boolean> {
+  const localId = `${intent.sourceId}/${intent.skillName}`;
+  const current = readSkillShareLinks()[localId];
+  const deleted = await readDeletedRemotes();
+  // An install that takes no skill lock may have replaced the folder during
+  // that read; nothing below awaits before its writes.
+  if (
+    entryIdentitySync(getSkillDir(intent.sourceId, intent.skillName)) !==
+    intent.identity
+  )
+    return false;
+  if (intent.link && current === undefined) {
+    // A deleted share, or a list that can't be read, gets no link back.
+    if (deleted !== null && !deleted.has(intent.link.remoteId))
+      writeSkillRemoteMetadataUnlocked(localId, intent.link);
+  } else if (current && deleted?.has(current.remoteId)) {
+    // A share delete that couldn't clear this link left it behind.
+    const links = readSkillShareLinksFile().links;
+    delete links[localId];
+    writeSkillShareLinks(links);
+  }
+  await fsp.rm(uninstallIntentPath(id), { force: true });
+  return true;
+}
+
+/**
+ * Lists a deleted share's remote when an interrupted uninstall names its
+ * link, or can't be read, before any link is cleared: undoing it then puts no
+ * link back, whichever step an exit stops at. One that can't be parsed is
+ * never undone.
+ */
+async function listRemoteForUninstalls(remoteId: string): Promise<void> {
+  const root = getSkillsRootDir();
+  for (const name of await fsp.readdir(root).catch(ifMissing([]))) {
+    if (!isUninstallIntentName(name)) continue;
+    const intent = await readUninstallIntent(path.join(root, name)).catch(
+      () => undefined,
+    );
+    if (intent === undefined || intent?.link?.remoteId === remoteId) {
+      await recordDeletedRemote(remoteId);
+      return;
+    }
+  }
+}
+
+/**
+ * Takes a deleted share's link out of every interrupted uninstall, after its
+ * remote is listed and the stored links are cleared, so undoing one never
+ * puts it back.
+ */
+async function forgetRemoteInUninstalls(remoteId: string): Promise<void> {
+  const root = getSkillsRootDir();
+  for (const name of await fsp.readdir(root).catch(ifMissing([]))) {
+    if (!isUninstallIntentName(name)) continue;
+    const file = path.join(root, name);
+    const intent = await readUninstallIntent(file).catch(() => null);
+    if (intent?.link?.remoteId === remoteId) {
+      // A rewrite that fails still restores no link: the remote is listed.
+      await writeFileAtomically(
+        file,
+        JSON.stringify({ ...intent, link: null }),
+        { durable: true, mode: 0o600 },
+      ).catch((error: unknown) =>
+        logMainProcessWarn(
+          `[skills] An interrupted uninstall record kept a deleted share's link; its remote is listed (${isErrnoException(error) ? (error.code ?? 'unknown') : 'unknown'})`,
+        ),
+      );
+    }
+  }
+}
+
+let uninstallRecoveryQueued = false;
+
+/** Listing never waits for recovery; the next refresh shows its result. */
+function queueUninstallRecovery(): void {
+  if (uninstallRecoveryQueued) return;
+  uninstallRecoveryQueued = true;
+  void runSkillMutation(async () => {
+    uninstallRecoveryQueued = false;
+    await recoverInterruptedUninstalls();
+  }).catch((error: unknown) =>
+    logMainProcessWarn('[skills] Skill uninstall recovery failed', error),
+  );
+}
+
+/**
+ * For installers that don't hold the skill lock, so recovery can't run: any
+ * uninstall record refuses, and the next locked step finishes it.
+ */
+export async function assertNoUninstallRecord(): Promise<void> {
+  const names = await fsp
+    .readdir(getSkillsRootDir())
+    .catch(ifMissing<string[]>([]));
+  if (names.some(isUninstallIntentName))
+    throw new Error(PENDING_UNINSTALL_ERROR);
+}
+
+/**
+ * For an installer that writes custom skills under names it picks: refuses
+ * while an uninstall it might collide with can't be finished. Under the
+ * mutation lock.
+ */
+export async function assertNoPendingUninstall(): Promise<void> {
+  if ((await recoverInterruptedUninstalls()).size > 0)
+    throw new Error(PENDING_UNINSTALL_ERROR);
 }
 
 /**
@@ -1984,8 +2409,18 @@ async function recoverInterruptedCustomSaves(): Promise<{
       );
     }
   }
-  // Every swap settled: no recovery is left to restore a listed link.
-  if (unresolved.size === 0 && !unidentified)
+  // Every swap and uninstall settled: no recovery is left to restore a
+  // listed link. A root that can't be read keeps the list.
+  const rootNames = await fsp
+    .readdir(getSkillsRootDir())
+    .catch(ifMissing<string[]>([]))
+    .catch(() => null);
+  if (
+    unresolved.size === 0 &&
+    !unidentified &&
+    rootNames !== null &&
+    !rootNames.some(isUninstallIntentName)
+  )
     await fsp.rm(getDeletedShareRemotesPath(), { force: true }).catch(() => {});
   return { unresolved, unidentified };
 }
@@ -2187,6 +2622,16 @@ export async function saveCustomSkill(
         error:
           "Couldn't save this skill while an interrupted save is being recovered. Try again.",
       };
+    const uninstalling = await recoverInterruptedUninstalls();
+    if (
+      uninstalling.has(UNREAD_UNINSTALL) ||
+      [payload.name, payload.originalName].some(
+        (name) =>
+          name !== undefined &&
+          uninstalling.has(`${CUSTOM_SOURCE_ID}/${name}`.toLowerCase()),
+      )
+    )
+      return { success: false, error: PENDING_UNINSTALL_ERROR };
     return saveCustomSkillUnlocked(payload, options);
   });
 }
@@ -2640,11 +3085,17 @@ export async function writeRawSkillForContext(
       );
     validateReplacement(input.replaceInstalled);
   }
-  if (!skillResourceContextEnabled()) return writeRawSkill(input);
+  // A share write picks its own name, so any interrupted uninstall that can't
+  // be finished holds it back: it could otherwise take that uninstall's name.
+  if (!skillResourceContextEnabled()) {
+    await assertNoUninstallRecord();
+    return writeRawSkill(input);
+  }
   // Capture before waiting for another mutation or doing any network reads.
   const snapshot = await skillContextSnapshot();
   return runSkillMutation(async () => {
     await assertSkillContextSnapshot(snapshot);
+    await assertNoPendingUninstall();
     if (input.sourceRemoteId) {
       // A collection member rides on the collection's subscription.
       return writeSharedSkillForContext(input.sourceRemoteId, {

@@ -144,6 +144,9 @@ export const MEMORY_UNDO_WINDOW_MS = 15_000;
 // failure does not report it again. Bounded; the oldest falls out first.
 const REPORTED_FAILURES = new Set<string>();
 const MAX_REPORTED_FAILURES = 32;
+// Monotonic across panel mounts so each action refusal has a distinct
+// telemetry key in REPORTED_FAILURES while staying stable across refreshes.
+let nextRebuildRefusalId = 0;
 
 /**
  * The red banner for a failed or skipped run. It reports once per failure (the
@@ -155,12 +158,14 @@ function ConsolidationProblemNotice({
   reasonCode,
   message,
   actions,
+  onDismiss,
   children,
 }: {
   failureKey: string;
   reasonCode: string;
   message: string;
   actions: ReactNode;
+  onDismiss?: () => void;
   children: ReactNode;
 }): JSX.Element {
   useEffect(() => {
@@ -190,6 +195,7 @@ function ConsolidationProblemNotice({
       data-testid="memory-consolidation-status"
       data-state="problem"
       actions={actions}
+      {...(onDismiss ? { onDismiss } : {})}
     >
       {children}
     </Notice>
@@ -228,6 +234,20 @@ type View =
       readonly editing: boolean;
       /** The memory being edited, kept if its file disappears meanwhile. */
       readonly entry?: MemoryEntry;
+    };
+
+type RebuildNotice =
+  | {
+      readonly kind: 'outcome';
+      readonly text: string;
+      readonly code: string;
+      readonly lastRunAt: string | null;
+    }
+  | {
+      readonly kind: 'refusal';
+      readonly text: string;
+      readonly code: string;
+      readonly id: number;
     };
 
 interface DocumentState {
@@ -370,11 +390,10 @@ export function MemoryPanel({
   const [consolidating, setConsolidating] = useState(false);
   const [confirmingRebuild, setConfirmingRebuild] = useState(false);
   const [rebuilding, setRebuilding] = useState(false);
-  const [rebuildMessage, setRebuildMessage] = useState<{
-    text: string;
-    code: string;
-    lastRunAt: string | null;
-  } | null>(null);
+  const [rebuildMessage, setRebuildMessage] = useState<RebuildNotice | null>(
+    null,
+  );
+  const [statusStale, setStatusStale] = useState(false);
   const [savingProjectMemory, setSavingProjectMemory] = useState(false);
   const [reviewingProject, setReviewingProject] = useState(false);
   const closeProjectReview = useCallback(() => setReviewingProject(false), []);
@@ -549,13 +568,21 @@ export function MemoryPanel({
     };
   }, [client, stableScopes, refresh]);
 
+  // Counts refusals. A status read requested before the latest refusal may
+  // hold a sample of the released reservation, so it can't clear statusStale.
+  const refusals = useRef(0);
+
   useEffect(() => {
     if (!maintenance) return;
     let current = true;
+    const requestedAfter = refusals.current;
     void client
       .status(maintenance)
       .then((next) => {
-        if (current) setStatus(next);
+        if (current) {
+          setStatus(next);
+          if (refusals.current === requestedAfter) setStatusStale(false);
+        }
       })
       .catch((error: unknown) => {
         // The panel keeps its last status, so nothing shows.
@@ -623,11 +650,19 @@ export function MemoryPanel({
   }, [client, chatKey, chatVersion, refreshVersion]);
 
   const shown = entries.filter((entry) => !hidden.has(entry.id));
-  // An open editor keeps the panel up even if its file was the last one.
+  // An open editor, an unacknowledged rebuild refusal, or an active manual
+  // maintenance action keeps the panel up even when no memories are listed.
+  const hasRebuildFeedback =
+    !inCard &&
+    (rebuildMessage?.kind === 'refusal' ||
+      confirmingRebuild ||
+      rebuilding ||
+      consolidating);
   const empty =
     !loading &&
     listError === null &&
     shown.length === 0 &&
+    !hasRebuildFeedback &&
     !(view.kind === 'detail' && view.editing);
   useEffect(() => {
     if (!loading) onEmptyChange?.(empty);
@@ -1011,6 +1046,23 @@ export function MemoryPanel({
     }
   }
 
+  /**
+   * Shows a refused Consolidate now or Rebuild until Dismiss or the next
+   * request. The status on screen may be a sample from before the refusal,
+   * so its progress is not shown again until a fresh status arrives.
+   */
+  function refuse(text: string | null, failure: unknown): void {
+    nextRebuildRefusalId += 1;
+    refusals.current += 1;
+    setStatusStale(true);
+    setRebuildMessage({
+      kind: 'refusal',
+      text: text ?? '',
+      code: problemReasonCode(errorText(failure) || undefined),
+      id: nextRebuildRefusalId,
+    });
+  }
+
   async function consolidateNow(): Promise<void> {
     if (!maintenance || consolidating || client.consolidate === undefined)
       return;
@@ -1018,18 +1070,21 @@ export function MemoryPanel({
     setRebuildMessage(null);
     try {
       const next = await client.consolidate(maintenance);
-      if (active.current) setStatus(next);
+      if (active.current) {
+        setStatus(next);
+        setStatusStale(false);
+      }
     } catch (failure) {
-      if (active.current)
-        setStatus((current) =>
-          current
-            ? {
-                ...current,
-                running: false,
-                lastResult: 'failed',
-                lastReason: errorText(failure) || 'failed',
-              }
-            : current,
+      // Kept apart from status, as for Rebuild: the next status read reports
+      // the last run, not this refused request.
+      if (active.current && status)
+        refuse(
+          consolidationProblem({
+            ...status,
+            lastResult: 'failed',
+            lastReason: errorText(failure) || 'failed',
+          }),
+          failure,
         );
     } finally {
       // Whether or not the panel is in view: a hidden panel keeps this state.
@@ -1047,11 +1102,13 @@ export function MemoryPanel({
       const response = await client.rebuild(maintenance);
       if (active.current) {
         setStatus(response.status);
+        setStatusStale(false);
         const text = rebuildProblem(response.rebuild);
         setRebuildMessage(
           text === null
             ? null
             : {
+                kind: 'outcome',
                 text,
                 code: problemReasonCode(response.rebuild.reason),
                 lastRunAt: response.status.lastRunAt,
@@ -1060,15 +1117,13 @@ export function MemoryPanel({
       }
     } catch (failure) {
       if (active.current)
-        setRebuildMessage({
-          text:
-            rebuildProblem({
-              status: 'failed',
-              reason: errorText(failure) || undefined,
-            }) ?? '',
-          code: problemReasonCode(errorText(failure) || undefined),
-          lastRunAt: status?.lastRunAt ?? null,
-        });
+        refuse(
+          rebuildProblem({
+            status: 'failed',
+            reason: errorText(failure) || undefined,
+          }),
+          failure,
+        );
     } finally {
       setRebuilding(false);
       refresh();
@@ -1119,13 +1174,43 @@ export function MemoryPanel({
   ];
 
   function renderStatus(): JSX.Element | null {
-    if (!status) return null;
-    const rebuildRunning = rebuilding || status.rebuilding;
+    const dismissRebuild = (): void => setRebuildMessage(null);
+    if (!status) {
+      // Rebuild can be refused before the first status read succeeds.
+      if (!rebuildMessage || running) return null;
+      const failureKey =
+        rebuildMessage.kind === 'refusal'
+          ? `refusal:${rebuildMessage.id}|${rebuildMessage.code}`
+          : `|${rebuildMessage.code}`;
+      return (
+        <ConsolidationProblemNotice
+          failureKey={failureKey}
+          reasonCode={rebuildMessage.code}
+          message={rebuildMessage.text}
+          actions={null}
+          {...(rebuildMessage.kind === 'refusal'
+            ? { onDismiss: dismissRebuild }
+            : {})}
+        >
+          <span className={REPLAY_BLOCK_CLASS}>{rebuildMessage.text}</span>
+        </ConsolidationProblemNotice>
+      );
+    }
+    const rebuildRunning = rebuilding || (status.rebuilding && !statusStale);
     const currentRebuild =
-      rebuildMessage !== null && rebuildMessage.lastRunAt === status.lastRunAt
-        ? rebuildMessage
-        : null;
-    const problem = running
+      rebuildMessage === null
+        ? null
+        : rebuildMessage.kind === 'refusal' ||
+            rebuildMessage.lastRunAt === status.lastRunAt
+          ? rebuildMessage
+          : null;
+    // Refresh can cache the reservation before a refusal. If the next read
+    // fails, keep the refusal visible without enabling new work, and after
+    // Dismiss don't show that stale sample's progress either.
+    const showProgress =
+      currentRebuild?.kind !== 'refusal' &&
+      (consolidating || rebuilding || (status.running && !statusStale));
+    const problem = showProgress
       ? null
       : (currentRebuild?.text ?? consolidationProblem(status));
     const reasonCode =
@@ -1135,9 +1220,9 @@ export function MemoryPanel({
     const health = metrics
       ? `${metrics.brokenLinkCount} broken ${metrics.brokenLinkCount === 1 ? 'link' : 'links'} · ${metrics.orphanTopicCount} ${metrics.orphanTopicCount === 1 ? 'unlinked topic' : 'unlinked topics'}`
       : null;
-    if (!running && problem === null && waiting === 0 && health === null)
+    if (!showProgress && problem === null && waiting === 0 && health === null)
       return null;
-    const message = running
+    const message = showProgress
       ? rebuildRunning
         ? 'Rebuilding memories…'
         : 'Consolidating…'
@@ -1160,24 +1245,32 @@ export function MemoryPanel({
       health === null ? null : (
         <span data-testid="memory-link-health">{health}</span>
       );
-    if (problem !== null)
+    if (problem !== null) {
+      const failureKey =
+        currentRebuild?.kind === 'refusal'
+          ? `refusal:${currentRebuild.id}|${reasonCode}`
+          : `${status.lastRunAt ?? ''}|${reasonCode}`;
       return (
         <ConsolidationProblemNotice
-          failureKey={`${status.lastRunAt ?? ''}|${reasonCode}`}
+          failureKey={failureKey}
           reasonCode={reasonCode}
           message={message}
           actions={action}
+          {...(currentRebuild?.kind === 'refusal'
+            ? { onDismiss: dismissRebuild }
+            : {})}
         >
           <span className={REPLAY_BLOCK_CLASS}>{message}</span>
           {healthMessage !== null && <> · {healthMessage}</>}
         </ConsolidationProblemNotice>
       );
+    }
     return (
       <p
         className="flex shrink-0 flex-wrap items-baseline gap-x-2 px-1 text-2xs fg-tertiary"
         data-testid="memory-consolidation-status"
         data-state={
-          running ? 'running' : problem !== null ? 'problem' : 'pending'
+          showProgress ? 'running' : problem !== null ? 'problem' : 'pending'
         }
       >
         <span className="min-w-0">{message}</span>

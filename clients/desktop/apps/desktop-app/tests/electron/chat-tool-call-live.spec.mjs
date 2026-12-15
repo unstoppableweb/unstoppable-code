@@ -15,6 +15,7 @@ import { CanopyAppDriver } from './canopyApp.mjs';
 import { seedDemoWorkspaces } from './demoWorkspaces.mjs';
 import {
   registerScenario,
+  createApprovalTestDataDir,
   seedWorkspaceApprovals,
   seedWorktreeChat,
   DEFAULT_MOCK_BASE_URL,
@@ -76,8 +77,8 @@ test.describe('chat tool-call live turn', () => {
     // SDK process spawn + two-turn loop (tool call + follow-up) takes longer
     // than the 60s default; bound it generously.
     test.setTimeout(180_000);
-    const userDataDir = mkdtempSync(
-      path.join(os.tmpdir(), 'canopy-chat-tool-call-live-'),
+    const userDataDir = createApprovalTestDataDir(
+      'canopy-chat-tool-call-live-',
     );
 
     // Phase 1: real git worktree (plain `ts-pnpm-vite` fixture).

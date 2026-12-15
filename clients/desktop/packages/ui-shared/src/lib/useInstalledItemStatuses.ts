@@ -1,12 +1,14 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type {
-  InstalledItemMutationResult,
-  InstalledItemSnapshot,
-  InstalledItemStatus,
-  InstalledItemTarget,
-  InstalledItemUninstallTarget,
+import {
+  INSTALLED_ITEM_COMPANION_NOT_REMOVED,
+  type InstalledItemMutationResult,
+  type InstalledItemSnapshot,
+  type InstalledItemStatus,
+  type InstalledItemTarget,
+  type InstalledItemUninstallTarget,
+  type UninstallInstalledItemRequest,
 } from '@canopy/protocol/installed-items';
 import {
   deviceServerDeletedWithIncompleteCleanup,
@@ -36,10 +38,22 @@ function mutationOutcome(
   const notices = item?.notices ?? [];
   if (result.success && result.errors.length === 0)
     return { ok: true, notices };
-  const message = result.errors
-    .map((error) => error.message)
-    .filter((text) => text.length > 0)
-    .join(' ');
+  // The item went; only copies its Add linked stay (CAN-9832).
+  const key = installedItemTargetKey(target);
+  if (
+    result.removed.some((each) => installedItemTargetKey(each) === key) &&
+    result.errors.every(
+      (error) => error.code === INSTALLED_ITEM_COMPANION_NOT_REMOVED,
+    )
+  )
+    return { ok: true, notices, copiesNotRemoved: result.errors.length };
+  const message = [
+    ...new Set(
+      result.errors
+        .map((error) => error.message)
+        .filter((text) => text.length > 0),
+    ),
+  ].join(' ');
   return {
     ok: false,
     message: message.length > 0 ? message : MUTATION_UNCONFIRMED,
@@ -216,8 +230,17 @@ export function useInstalledItemStatuses(
     [run],
   );
   const uninstall = useCallback(
-    (target: InstalledItemUninstallTarget) =>
-      run(target, (current) => current.uninstall({ target })),
+    (
+      target: InstalledItemUninstallTarget,
+      companions?: UninstallInstalledItemRequest['companions'],
+    ) =>
+      run(target, (current) =>
+        current.uninstall(
+          companions !== undefined && companions.length > 0
+            ? { target, companions }
+            : { target },
+        ),
+      ),
     [run],
   );
 

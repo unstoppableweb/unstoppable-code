@@ -1,6 +1,6 @@
 import type { AgentChatSearchFilter } from './query';
 import * as path from 'node:path';
-import { utilityProcess, type UtilityProcess } from 'electron';
+import { forkHelperProcess, type HelperProcess } from '../lib/helper-process';
 import type {
   ChatSearchQueryRequest,
   ChatSearchResult,
@@ -14,7 +14,7 @@ interface PendingQuery {
   payload: ChatSearchQueryWorkerRequest;
   resolve: (results: ChatSearchResult[]) => void;
   reject: (error: Error) => void;
-  child: UtilityProcess | null;
+  child: HelperProcess | null;
   watchdog: NodeJS.Timeout | null;
   settled: boolean;
 }
@@ -45,7 +45,7 @@ function isWorkerResponse(
 
 export class ChatSearchQueryRunner {
   private readonly queue: PendingQuery[] = [];
-  private readonly liveChildren = new Set<UtilityProcess>();
+  private readonly liveChildren = new Set<HelperProcess>();
   private active: PendingQuery | null = null;
   private closed = false;
 
@@ -104,9 +104,9 @@ export class ChatSearchQueryRunner {
       }
     }
 
-    let child: UtilityProcess;
+    let child: HelperProcess;
     try {
-      child = utilityProcess.fork(
+      child = forkHelperProcess(
         path.join(__dirname, WORKER_ENTRY_FILENAME),
         [],
         { serviceName: WORKER_SERVICE_NAME },

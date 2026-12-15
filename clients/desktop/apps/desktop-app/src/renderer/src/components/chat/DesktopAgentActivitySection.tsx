@@ -25,7 +25,6 @@ interface AgentActivityChatTarget {
 
 interface DesktopAgentActivitySectionProps {
   artifacts: readonly AgentArtifactReceiptV1[];
-  variant: 'active' | 'completed';
   defaultExpanded?: boolean;
   chatTarget?: AgentActivityChatTarget;
   /** The user turn these artifacts belong to; lets cards refresh their carry. */
@@ -40,7 +39,6 @@ interface DesktopAgentActivitySectionProps {
 export const DesktopAgentActivitySection = memo(
   function DesktopAgentActivitySection({
     artifacts,
-    variant,
     defaultExpanded,
     chatTarget,
     ownerUserMessageId,
@@ -54,7 +52,6 @@ export const DesktopAgentActivitySection = memo(
         <TurnAgentArtifacts
           messages={NO_MESSAGES}
           receipts={artifacts}
-          variant={variant}
           defaultExpanded={defaultExpanded}
         />
       );
@@ -97,7 +94,6 @@ export const DesktopAgentActivitySection = memo(
         artifactItems={artifactItems}
         pipelineRunItems={pipelineRunItems}
         githubRunItems={githubRunItems}
-        variant={variant}
         defaultExpanded={defaultExpanded}
       />
     );

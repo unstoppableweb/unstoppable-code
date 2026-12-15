@@ -9,7 +9,6 @@ import {
   BoundedCounters,
   chatStorageWorkCounters,
   WORK_COUNTER_OVERFLOW_KEY,
-  recordChatStorageScopeMutations,
 } from '@canopy/core-runtime/node/chat/chat-storage-activity';
 export {
   WORK_COUNTER_KEY_LIMIT,
@@ -22,6 +21,8 @@ export {
   recordChatStorageAtomicReplacement,
   recordChatStorageDeltaJournalCheckpoint,
   recordChatStorageCommit,
+  recordChatStorageMutations,
+  recordChatStorageIndexClone,
   recordChatStorageIndexSerializations,
   recordChatStorageIndexParses,
   recordChatStoragePayloadPass,
@@ -202,20 +203,6 @@ export function recordIpcSend(
   }
 }
 
-/** Canonical mutations carried by one commit, in `scopeDirectory` if known. */
-export function recordChatStorageMutations(
-  count: number,
-  scopeDirectory?: string,
-): void {
-  counters.chatStorage.add('mutations', count);
-  recordChatStorageScopeMutations(count, scopeDirectory);
-}
-
-/** One `structuredClone` of a whole index or index set. */
-export function recordChatStorageIndexClone(): void {
-  counters.chatStorage.add('indexClones', 1);
-}
-
 export function recordProviderEventIngested(): void {
   counters.provider.add('eventsIngested', 1);
 }
@@ -351,12 +338,13 @@ export type ScriptReadRouteOperation = 'get' | 'list' | 'groupMembers';
 /**
  * Where one routed script run read ran, counted once per read (CAN-7663):
  * `daemon.served` when the daemon answered, `daemon.refused` when a reached
- * daemon refused it, `daemon.fallback` when an unreachable daemon left it to
- * Electron main, and `direct` when the host or scope never selects the daemon.
+ * daemon refused it, `daemon.unavailable` when a latched or unreachable
+ * daemon failed it closed (CAN-9913), and `direct` when the host or scope
+ * never selects the daemon.
  */
 export function recordScriptReadRoute(
   operation: ScriptReadRouteOperation,
-  outcome: 'daemon.served' | 'daemon.refused' | 'daemon.fallback' | 'direct',
+  outcome: 'daemon.served' | 'daemon.refused' | 'daemon.unavailable' | 'direct',
 ): void {
   counters.route.add(`scripts.${operation}.${outcome}`, 1);
 }
@@ -370,7 +358,7 @@ export type ScriptDefinitionReadRouteOperation = 'list' | 'get';
  */
 export function recordScriptDefinitionReadRoute(
   operation: ScriptDefinitionReadRouteOperation,
-  outcome: 'daemon.served' | 'daemon.refused' | 'daemon.fallback' | 'direct',
+  outcome: 'daemon.served' | 'daemon.refused' | 'daemon.unavailable' | 'direct',
 ): void {
   counters.route.add(`scriptDefinitions.${operation}.${outcome}`, 1);
 }
@@ -427,7 +415,7 @@ export function recordPipelineReadRoute(
 }
 
 /** Electron main's agent code-graph reads the daemon route observes (CAN-5093). */
-export type CodeGraphReadRouteOperation = 'status' | 'languages';
+export type CodeGraphReadRouteOperation = 'status' | 'languages' | 'query';
 
 /**
  * Where one agent code-graph read ran, counted once per read: `daemon.served`
@@ -453,13 +441,14 @@ export type ScriptWriteRouteOperation = 'clear';
 /**
  * Where one routed script run write ran, counted once per write (CAN-7663):
  * `daemon.served` when the daemon answered, `daemon.failed` when it was sent
- * and the daemon refused it or its answer was lost, `daemon.fallback` when the
- * daemon was unreachable before the send and Electron main wrote it, and
- * `direct` when the host or scope never selects the daemon.
+ * and the daemon refused it or its answer was lost, `daemon.unavailable` when
+ * the daemon was latched or unreachable before the send and the write failed
+ * closed (CAN-9913), and `direct` when the host or scope never selects the
+ * daemon.
  */
 export function recordScriptWriteRoute(
   operation: ScriptWriteRouteOperation,
-  outcome: 'daemon.served' | 'daemon.failed' | 'daemon.fallback' | 'direct',
+  outcome: 'daemon.served' | 'daemon.failed' | 'daemon.unavailable' | 'direct',
 ): void {
   counters.route.add(`scripts.${operation}.${outcome}`, 1);
 }

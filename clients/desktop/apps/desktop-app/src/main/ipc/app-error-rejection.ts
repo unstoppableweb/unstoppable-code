@@ -1,10 +1,11 @@
 import { isNativeError } from 'node:util/types';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { W5RecordOverloadedError } from '@canopy/core-runtime/node/w5/file-store';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { readCoworkFolderMissing } from '@canopy/protocol/canopy-core';
 import { OrchestratorInstructionsConflictError } from '@canopy/protocol/remote-control/shell';
 import { PAIRED_SESSION_REFRESH_RESOURCE } from '@canopy/protocol/remote-control';
+import { SHARED_PLUGIN_PIN_UNAVAILABLE } from '@canopy/desktop-shared/lib/shared-import/port';
 import {
   AppErrorDetailSchema,
   AppErrorSchema,
@@ -16,12 +17,14 @@ import {
   isAppErrorCode,
   rememberAppErrorNativeFrames,
   normalizeAppErrorOperationFailure,
+  readErrorClassification,
   remoteDisplayAppErrorCode,
   toAppError,
   type AppError,
+  type AppErrorCode,
 } from '@canopy/protocol/app-errors';
 import { IPC_PRIVATE_CHANNELS } from './channel-policy';
-import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import { classifySystemError } from '@canopy/desktop-shared/node/lib/app-error-classification';
 import {
   IpcAppErrorRejection,
@@ -104,6 +107,18 @@ function logIpcDefect(error: AppError): void {
   }
 }
 
+/**
+ * An MCP account write main sent without a definite answer (CAN-9913
+ * 7.11ap): its code, and the fixed refresh-first copy stable shows for it.
+ */
+export const MCP_ACCOUNT_UNCERTAIN_WRITE = {
+  code: 'core.catalog.mcpAccount.daemonUnavailable',
+  copy: {
+    title: 'The change may have completed.',
+    description: 'Refresh to check before you try again.',
+  },
+} as const;
+
 function legacyCopyText(copy: AppError['copy']): string {
   return `Error: ${copy.title}${copy.description ? ` ${copy.description}` : ''}`;
 }
@@ -156,6 +171,26 @@ function backgroundServiceRefusal(
       (value instanceof W5DaemonHandoffError && value.reason !== 'cancelled') ||
       value instanceof ProjectsReloadRequiredError,
   );
+}
+
+/**
+ * Expected share-install refusals (CAN-10090): a closed list of fixed
+ * sentences, each with its catalog code. Only the exact sentence qualifies, so
+ * nothing a person typed is ever matched or echoed. On the daemon path only
+ * the message crosses (`unwrapAgentSharingError`), so the sentence is the
+ * refusal's identity here; a classification already on the value wins.
+ */
+const SHARE_INSTALL_REFUSALS: ReadonlyMap<string, AppErrorCode> = new Map([
+  [SHARED_PLUGIN_PIN_UNAVAILABLE, 'external.shared_plugin_version_unavailable'],
+]);
+
+function shareInstallRefusal(thrown: unknown): AppErrorCode | undefined {
+  if (!isNativeError(thrown) || readErrorClassification(thrown) !== undefined)
+    return undefined;
+  const message = safeErrorProperty(thrown, 'message');
+  return typeof message === 'string'
+    ? SHARE_INSTALL_REFUSALS.get(message)
+    : undefined;
 }
 
 /**
@@ -293,10 +328,18 @@ export function toIpcRejection(
     // A daemon failure presents by its operation code, status, retry and
     // effects (CAN-8603), never its message or kind alone. A miss stays
     // `app.unexpected`, so no nested transport evidence can present it as a
-    // generic Try again.
+    // generic Try again. A code-free failure main classified itself keeps
+    // that marker, which a daemon's reply can't carry: such as a window's
+    // call refused before anything reached a daemon it could not use, as the
+    // service's retryable Try again (CAN-9913 7.11be).
     const overload = workspaceReadOverload(channel, thrown);
     const refusal = overload ? undefined : backgroundServiceRefusal(thrown);
-    if (operationFailure && !overload && !refusal)
+    if (
+      operationFailure &&
+      !overload &&
+      !refusal &&
+      (operationFailure.code || !readErrorClassification(thrown))
+    )
       classifyError(
         thrown,
         operationFailurePresentation(operationFailure)?.appErrorCode ??
@@ -305,17 +348,23 @@ export function toIpcRejection(
     // W5's error carries a `kind` and isn't an AppError payload. Project it
     // into the shared shape while retaining the original operation metadata.
     // A background-service refusal wins over any marker on the thrown value.
+    const shareRefusal =
+      operationFailure || overload || refusal
+        ? undefined
+        : shareInstallRefusal(thrown);
     const classified = overload
       ? classifyError(
           new Error(overload.message),
           'external.service_unavailable',
         )
-      : refusal
-        ? classifyError(
-            new Error('Background service unavailable'),
-            'external.background_service_unavailable',
-          )
-        : thrown;
+      : shareRefusal
+        ? classifyError(thrown, shareRefusal)
+        : refusal
+          ? classifyError(
+              new Error('Background service unavailable'),
+              'external.background_service_unavailable',
+            )
+          : thrown;
     const nativeError = isNativeError(thrown) ? thrown : undefined;
     if (nativeError) rememberAppErrorNativeFrames(nativeError);
     let error = toAppError(classified);
@@ -414,13 +463,17 @@ export function toIpcRejection(
     } catch {
       /* Recording is best effort. */
     }
-    // This expected refusal carries fixed recovery copy. Stable keeps the
-    // cause and all caller-supplied copy subject to the usual redaction.
+    // These expected refusals carry fixed recovery copy. Stable keeps the
+    // cause and all caller-supplied copy subject to the usual redaction. An
+    // MCP account write lost after its send may have completed: refresh
+    // first (CAN-9913 7.11ap).
     const stableCopy =
       channel === IPC_CHANNELS.appAdvisorSaveClaudeMd &&
       thrown instanceof OrchestratorInstructionsConflictError
         ? OrchestratorInstructionsConflictError.copy
-        : getAppErrorDefinition(error.code).copy;
+        : operationFailure?.code === MCP_ACCOUNT_UNCERTAIN_WRITE.code
+          ? MCP_ACCOUNT_UNCERTAIN_WRITE.copy
+          : getAppErrorDefinition(error.code).copy;
     return new IpcAppErrorRejection(
       raw || preservesLegacyErrorText(channel, legacy)
         ? legacy

@@ -1,5 +1,6 @@
 import {
   PIPELINE_SANDBOX_WORKER_ERROR_CODES,
+  type WORKER_PIPELINE_MATRIX_RETRY_MODES,
   WorkerPipelineExecutionSchema,
   type PipelineSandboxErrorCode,
   type WorkerPipelineCancelMode,
@@ -185,6 +186,34 @@ export type PipelineHostRequest =
   | { op: 'ownerDeadline'; ownerRequestDeadlineMs: number }
   /** Local Ledger forwarding stops immediately; this does not keep a run alive. */
   | { op: 'ledgerOwnerAvailability'; available: boolean }
+  /**
+   * Cancel one matrix variant (CAN-9910 S3): in place when the run is live, or
+   * against stored state when the run has settled as paused (`start` lets the
+   * host auto-resume if cancelling the last blocker leaves pending work).
+   * The host answers a `WorkerPipelineControlResult`.
+   */
+  | {
+      op: 'cancelVariant';
+      executionId: string;
+      jobId: string;
+      variantJobId: string;
+      start: PipelineHostLaunch;
+      /** No new start was admitted: a run the cancel would continue stays paused. */
+      holdPaused?: true;
+    }
+  /**
+   * Retry one matrix job from a stored execution (CAN-9910 S3). `start` is
+   * the run's original launch; the host answers a `WorkerPipelineControlResult`.
+   */
+  | {
+      op: 'retryJob';
+      start: PipelineHostLaunch;
+      executionId: string;
+      jobId: string;
+      mode: (typeof WORKER_PIPELINE_MATRIX_RETRY_MODES)[number];
+      variantJobIds?: readonly string[];
+      secretEnv: Readonly<Record<string, string>>;
+    }
   | { op: 'exit' };
 
 export interface PipelineHostRequestMessage {

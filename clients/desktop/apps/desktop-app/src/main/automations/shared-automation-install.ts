@@ -14,12 +14,27 @@ import {
 import { serializePipelineDocument } from '@canopy/desktop-shared/lib/automation-share/pipeline-document';
 import { validateAutomationInstalledFrom } from '@canopy/desktop-shared/lib/automations';
 import { hashPipelinePackageYaml } from '@canopy/desktop-shared/node';
+import { backgroundExecutionDeniedMessage } from '@canopy/execution-engine/lib/automation-context-copy';
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
 import {
   getStoredPipelineIndexEntry,
   readStoredPipelinePresence,
 } from '@canopy/execution-engine/pipelines/store-read';
 import type { PipelineData } from '@canopy/execution-engine/types/pipeline';
+import {
+  automationForReader,
+  SHARED_AUTOMATION_ACTION_PIPELINE_KEY,
+  validatePipelinePluginPins,
+  validateSharedAutomationDocument,
+  type SharedAutomationDocument,
+} from '@canopy/protocol/automations';
+import {
+  equivalentShareablePluginRefKeys,
+  getShareablePluginRefKey,
+  normalizeShareablePluginRef,
+  type PinnedShareablePluginRef,
+  type ShareablePluginRef,
+} from '@canopy/protocol/plugins';
 import type {
   WorkflowProvenanceAuthor,
   WorkflowProvenanceLog,
@@ -33,6 +48,7 @@ import {
   removeAutomationCapabilityPackageInstall,
 } from '../pipelines/pipeline-package-service';
 import { getStoredPipelineBySource } from '../pipelines/pipeline-service';
+import type { RequiredPluginMissingHere } from '../plugins/shareable-plugin-resolution';
 import {
   createAutomationFromForm,
   updateAutomationFromForm,
@@ -282,6 +298,467 @@ function shareOriginError(
   });
 }
 
+/** CAN-10044 rule A5: where an install reads plugin pins and installs them. */
+export interface AutomationPluginPinDeps {
+  fetchShared(id: string): Promise<PinnedShareRead>;
+  fetchPublic(id: string, contentHash: string): Promise<PinnedShareRead>;
+  prepareRefs(refs: readonly PinnedShareablePluginRef[]): Promise<void>;
+  /** CAN-10044 rule B4a: which required workflow defaults may be installed. */
+  refsNeedingPinnedInstall(
+    refs: readonly ShareablePluginRef[],
+  ): Promise<ShareablePluginRef[]>;
+}
+
+/** A share as main's pin-reading refetch reads it. */
+interface PinnedShareRead {
+  readonly contentHash: string;
+  readonly automation: unknown;
+  /** CAN-10044 rule B4b: a workflow's pins, beside its document (4e web). */
+  readonly pipelinePluginPins?: unknown;
+}
+
+const productionPinDeps: AutomationPluginPinDeps = {
+  async fetchShared(id) {
+    const { getPinnedSharedAutomation } =
+      await import('./canopy-server-client');
+    return getPinnedSharedAutomation(id);
+  },
+  async fetchPublic(id, contentHash) {
+    const { getPublicAutomationShareSnapshot } =
+      await import('../canopy-cloud/public-share-client');
+    return getPublicAutomationShareSnapshot(id, contentHash, {
+      readPluginPins: true,
+    });
+  },
+  async prepareRefs(refs) {
+    const { prepareSharedImportRefs } =
+      await import('../plugins/workspace-template-import');
+    await prepareSharedImportRefs(refs);
+  },
+  async refsNeedingPinnedInstall(refs) {
+    const { loadShareablePluginCatalog, refsNeedingPinnedInstall } =
+      await import('../plugins/shareable-plugin-resolution');
+    // A catalog that can't be read adds nothing: the install goes on as
+    // before (rule B4a's failure model).
+    return loadShareablePluginCatalog().then(
+      (catalog) => refsNeedingPinnedInstall(refs, catalog),
+      () => [],
+    );
+  },
+};
+
+const SHARE_CHANGED =
+  'The shared automation changed. Refresh and review it before installing.';
+const WORKFLOW_UNREADABLE = 'The shared workflow could not be read.';
+
+/** A workflow plugin default as a portable ref, and whether it's required. */
+export interface WorkflowPluginDefault {
+  readonly ref: ShareablePluginRef;
+  readonly required: boolean;
+}
+
+/**
+ * CAN-10044 rules B3, B4b and C0, in one place: the GitHub `plugin` and
+ * `claude_plugin` defaults of a workflow's YAML, from every collection.
+ * `null` when the text doesn't hash to `expectedHash` or doesn't parse.
+ */
+export function workflowPluginDefaultsFromYaml(
+  rawPipeline: string,
+  expectedHash: string,
+): WorkflowPluginDefault[] | null {
+  if (hashPipelinePackageYaml(rawPipeline) !== expectedHash) return null;
+  let pipeline: ReturnType<typeof parsePipelineText>;
+  try {
+    pipeline = parsePipelineText(rawPipeline);
+  } catch {
+    return null;
+  }
+  const defaults: WorkflowPluginDefault[] = [];
+  // The parser doesn't check `plugin_collections`: an entry of another shape
+  // is skipped, as a run would find nothing to match for it.
+  const collections: unknown = pipeline.plugin_collections;
+  const collectionList: unknown[] = Array.isArray(collections)
+    ? collections
+    : [];
+  for (const collection of collectionList) {
+    const entries: unknown =
+      typeof collection === 'object' &&
+      collection !== null &&
+      'defaults' in collection
+        ? collection.defaults
+        : undefined;
+    const entryList: unknown[] = Array.isArray(entries) ? entries : [];
+    for (const entry of entryList) {
+      if (
+        typeof entry !== 'object' ||
+        entry === null ||
+        !('type' in entry) ||
+        !('marketplace' in entry) ||
+        !('plugin_name' in entry)
+      )
+        continue;
+      let ref: ShareablePluginRef;
+      try {
+        ref = normalizeShareablePluginRef({
+          type: entry.type,
+          marketplace: entry.marketplace,
+          plugin_name: entry.plugin_name,
+        });
+      } catch {
+        continue;
+      }
+      if (
+        (ref.type !== 'plugin' && ref.type !== 'claude_plugin') ||
+        ref.marketplace.type !== 'github'
+      )
+        continue;
+      defaults.push({
+        ref,
+        required: 'required' in entry && entry.required === true,
+      });
+    }
+  }
+  return defaults;
+}
+
+/**
+ * CAN-10044 rules B3 and C1: the defaults of a workflow share's own YAML. An
+ * inline workflow carries its YAML; a packaged one's is `packagedYaml`, the
+ * text the caller read for the package's `action` pipeline. Either must hash
+ * to the document's `pipelineContentHash` (`null` otherwise); none for any
+ * other share.
+ */
+function workflowShareDefaults(
+  document: SharedAutomationDocument,
+  packagedYaml?: string,
+): WorkflowPluginDefault[] | null {
+  const { action } = document;
+  if (action.type !== 'worktree_pipeline') return [];
+  const { pipeline } = action;
+  if (pipeline.source === 'inline')
+    return workflowPluginDefaultsFromYaml(
+      pipeline.rawPipeline,
+      pipeline.pipelineContentHash,
+    );
+  if (pipeline.source === 'packaged' && packagedYaml !== undefined)
+    return workflowPluginDefaultsFromYaml(
+      packagedYaml,
+      pipeline.pipelineContentHash,
+    );
+  return [];
+}
+
+/**
+ * CAN-10044 rules B3 and C1: the pins a workflow share publishes beside its
+ * document: each GitHub default of its own YAML (inline, or the packaged
+ * `action` pipeline's `packagedYaml`) at the commit `pinRefs` (this
+ * computer's catalog) agrees on. None when the YAML can't be read or doesn't
+ * match the document, nothing agrees, or the list isn't valid; a renderer
+ * never supplies a pin.
+ */
+export async function workflowPluginPins(
+  document: SharedAutomationDocument,
+  pinRefs: (
+    refs: readonly ShareablePluginRef[],
+  ) => Promise<PinnedShareablePluginRef[]>,
+  packagedYaml?: string,
+): Promise<PinnedShareablePluginRef[] | undefined> {
+  const defaults = workflowShareDefaults(document, packagedYaml);
+  if (defaults === null || defaults.length === 0) return undefined;
+  const byKey = new Map<string, ShareablePluginRef>();
+  for (const { ref } of defaults) byKey.set(getShareablePluginRefKey(ref), ref);
+  const pinned = await pinRefs(Array.from(byKey.values())).catch(() => []);
+  const pins = validatePipelinePluginPins(
+    pinned.filter((ref) => 'revision' in ref && ref.revision !== undefined),
+  );
+  return pins.ok && pins.value.length > 0 ? pins.value : undefined;
+}
+
+/** The required defaults rule B4a lets an install download (none: []). */
+async function requiredDefaultsToInstall(
+  defaults: readonly WorkflowPluginDefault[],
+  deps: AutomationPluginPinDeps,
+): Promise<ShareablePluginRef[]> {
+  const required = defaults.flatMap(({ ref, required: isRequired }) =>
+    isRequired ? [ref] : [],
+  );
+  return required.length === 0 ? [] : deps.refsNeedingPinnedInstall(required);
+}
+
+/**
+ * CAN-10044 rules B4b and C3, in one place: refetches the reviewed share as
+ * a reader of pins, refuses it unless it is still the reviewed one (its
+ * content hash, and `isReviewed` for its document), and installs only the
+ * pins of the `needed` defaults' keys. An older web's answer (no pins) or an
+ * invalid list installs nothing.
+ */
+async function installBoundWorkflowPins(
+  share: {
+    readonly source: 'shared' | 'public';
+    readonly id: string;
+    readonly contentHash: string;
+  },
+  needed: readonly ShareablePluginRef[],
+  isReviewed: (current: SharedAutomationDocument) => boolean,
+  deps: AutomationPluginPinDeps,
+): Promise<void> {
+  const fetched =
+    share.source === 'public'
+      ? await deps.fetchPublic(share.id, share.contentHash)
+      : await deps.fetchShared(share.id);
+  const current = validateSharedAutomationDocument(fetched.automation);
+  if (
+    fetched.contentHash !== share.contentHash ||
+    !current.ok ||
+    !isReviewed(current.document)
+  )
+    throw new SharedAutomationInstallError(SHARE_CHANGED);
+  const pins = validatePipelinePluginPins(fetched.pipelinePluginPins ?? []);
+  if (!pins.ok) return;
+  const allowed = new Set(needed.flatMap(equivalentShareablePluginRefKeys));
+  const refs = pins.value.filter((pin) =>
+    allowed.has(getShareablePluginRefKey(pin)),
+  );
+  if (refs.length > 0) await deps.prepareRefs(refs);
+}
+
+/**
+ * CAN-10044 rule B4b: installs the pinned commit of each required GitHub
+ * default of the reviewed inline workflow that rule B4a lets this install
+ * download, or refuses the install, before anything is written. Pins come
+ * only from main's refetch of the reviewed share, and only for those
+ * defaults' keys; a default the share doesn't pin is left as today.
+ */
+async function installWorkflowPluginPins(
+  request: InstallSharedAutomationRequest,
+  reviewed: SharedAutomationDocument,
+  deps: AutomationPluginPinDeps,
+): Promise<void> {
+  const reviewedAction = reviewed.action;
+  if (
+    request.source === 'curated' ||
+    reviewedAction.type !== 'worktree_pipeline' ||
+    reviewedAction.pipeline.source !== 'inline'
+  )
+    return;
+  const defaults = workflowShareDefaults(reviewed);
+  if (defaults === null)
+    throw new SharedAutomationInstallError(WORKFLOW_UNREADABLE);
+  const needed = await requiredDefaultsToInstall(defaults, deps);
+  if (needed.length === 0) return;
+  const reviewedHash = reviewedAction.pipeline.pipelineContentHash;
+  await installBoundWorkflowPins(
+    {
+      source: request.source,
+      id: request.share.id,
+      contentHash: request.share.contentHash,
+    },
+    needed,
+    ({ action }) =>
+      action.type === 'worktree_pipeline' &&
+      action.pipeline.source === 'inline' &&
+      action.pipeline.pipelineContentHash === reviewedHash,
+    deps,
+  );
+}
+
+/** What Stage A knows when it installs a packaged workflow's pins. */
+export interface PackagedWorkflowPinInput {
+  readonly remoteId: string;
+  readonly source: 'shared' | 'public' | 'curated';
+  /** The reviewed share's content hash; absent from an older caller. */
+  readonly shareContentHash?: string;
+  /** The verified package's digest. */
+  readonly packageDigest: string;
+  /** The package's `action` pipeline, read and hash-checked from it. */
+  readonly action?: {
+    readonly rawPipeline: string;
+    readonly pipelineContentHash: string;
+  };
+}
+
+/**
+ * CAN-10044 rule C3: Stage A's pin step for a packaged workflow share. The
+ * defaults come from the package's own `action` YAML; the refetched share
+ * must still be the reviewed one (content hash), name that pipeline as its
+ * packaged action and carry this package. Curated shares, an older caller
+ * without the share's content hash, and a package without an `action`
+ * pipeline do nothing, as before.
+ */
+export async function installPackagedWorkflowPluginPins(
+  input: PackagedWorkflowPinInput,
+  deps: AutomationPluginPinDeps = productionPinDeps,
+): Promise<void> {
+  const { source, shareContentHash, action, packageDigest } = input;
+  if (
+    source === 'curated' ||
+    shareContentHash === undefined ||
+    action === undefined
+  )
+    return;
+  const defaults = workflowPluginDefaultsFromYaml(
+    action.rawPipeline,
+    action.pipelineContentHash,
+  );
+  if (defaults === null)
+    throw new SharedAutomationInstallError(WORKFLOW_UNREADABLE);
+  const needed = await requiredDefaultsToInstall(defaults, deps);
+  if (needed.length === 0) return;
+  await installBoundWorkflowPins(
+    { source, id: input.remoteId, contentHash: shareContentHash },
+    needed,
+    (current) =>
+      current.action.type === 'worktree_pipeline' &&
+      current.action.pipeline.source === 'packaged' &&
+      // The validator already requires this key; kept as the rule's text.
+      current.action.pipeline.key === SHARED_AUTOMATION_ACTION_PIPELINE_KEY &&
+      current.action.pipeline.pipelineContentHash ===
+        action.pipelineContentHash &&
+      current.capabilityPackage?.digest === packageDigest,
+    deps,
+  );
+}
+
+function pluginKeys(refs: readonly PinnedShareablePluginRef[]): string {
+  return JSON.stringify(refs.map(getShareablePluginRefKey).sort());
+}
+
+/**
+ * CAN-10044 rule A5: installs each plugin the share pins at its commit, or
+ * refuses the install, before anything else is written. Pins come only from
+ * main's own pin-reading refetch, bound to the reviewed share by its content
+ * hash and its plugin list; never from the renderer's document. Unpinned
+ * plugins are left to the run, as before; curated shares carry no pins.
+ */
+export async function installAutomationPluginPins(
+  request: InstallSharedAutomationRequest,
+  deps: AutomationPluginPinDeps = productionPinDeps,
+): Promise<void> {
+  if (request.source === 'curated') return;
+  const reviewed = validateSharedAutomationDocument(request.share.automation);
+  if (!reviewed.ok) return;
+  const reviewedAction = reviewed.document.action;
+  if (reviewedAction.type === 'worktree_pipeline')
+    return installWorkflowPluginPins(request, reviewed.document, deps);
+  if (
+    !reviewedAction.plugins.some(
+      (ref) =>
+        (ref.type === 'plugin' || ref.type === 'claude_plugin') &&
+        ref.marketplace.type === 'github',
+    )
+  )
+    return;
+  const fetched =
+    request.source === 'public'
+      ? await deps.fetchPublic(request.share.id, request.share.contentHash)
+      : await deps.fetchShared(request.share.id);
+  const pinned = validateSharedAutomationDocument(fetched.automation, {
+    keepPluginPins: true,
+  });
+  if (!pinned.ok || fetched.contentHash !== request.share.contentHash)
+    throw new SharedAutomationInstallError(SHARE_CHANGED);
+  const pinnedAction = pinned.document.action;
+  const unpinnedAction = automationForReader(pinned.document, 1).action;
+  if (
+    pinnedAction.type === 'worktree_pipeline' ||
+    unpinnedAction.type === 'worktree_pipeline' ||
+    pluginKeys(unpinnedAction.plugins) !== pluginKeys(reviewedAction.plugins)
+  )
+    throw new SharedAutomationInstallError(SHARE_CHANGED);
+  const refs = pinnedAction.plugins.filter(
+    (ref) => 'revision' in ref && ref.revision !== undefined,
+  );
+  if (refs.length > 0) await deps.prepareRefs(refs);
+}
+
+/** CAN-10131: why a fresh copy was saved but left off. */
+export type InstallLeftOff = NonNullable<
+  Extract<InstallSharedAutomationResponse, { ok: true }>['leftOff']
+>;
+
+/** CAN-10131 rule R2: a closed allow-list for the names the dialog shows. */
+const DISPLAY_PLUGIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._@+-]{0,99}$/;
+const DISPLAY_MARKETPLACE = /^[a-z0-9._-]{1,100}\/[a-z0-9._-]{1,100}$/;
+const NAMED_MISSING_PLUGINS = 3;
+
+async function productionMissingHere(
+  refs: readonly ShareablePluginRef[],
+): Promise<RequiredPluginMissingHere[]> {
+  const { loadStrictPluginCatalog, requiredPluginsMissingHere } =
+    await import('../plugins/shareable-plugin-resolution');
+  return requiredPluginsMissingHere(refs, await loadStrictPluginCatalog());
+}
+
+/**
+ * CAN-10131 rule R1, in one place: when turning a fresh copy on was refused,
+ * whether the install keeps it saved and off instead of rolling back. Only
+ * the generic missing-dependency refusal qualifies, and only for a workflow
+ * share (its YAML read by `workflowShareDefaults`, the one reader: inline,
+ * or a packaged one's `packagedYaml`, which must hash to the document's pin)
+ * with a required GitHub plugin default this computer's catalog has no copy
+ * of. Every other refusal, a catalog that can't be read, and every other
+ * share answer null: the install rolls back as before. Nothing here turns
+ * anything on or installs anything.
+ */
+export async function enableRefusalLeftOff(
+  share: InstallSharedAutomationRequest['share'],
+  refusal: string,
+  missingHere: (
+    refs: readonly ShareablePluginRef[],
+  ) => Promise<readonly RequiredPluginMissingHere[]> = productionMissingHere,
+  packagedYaml?: string,
+): Promise<InstallLeftOff | null> {
+  if (refusal !== backgroundExecutionDeniedMessage('missing-dependency'))
+    return null;
+  const reviewed = validateSharedAutomationDocument(share.automation);
+  if (!reviewed.ok) return null;
+  const defaults = workflowShareDefaults(reviewed.document, packagedYaml);
+  if (defaults === null) return null;
+  const required = defaults.flatMap(({ ref, required: isRequired }) =>
+    isRequired ? [ref] : [],
+  );
+  if (required.length === 0) return null;
+  let missing: readonly RequiredPluginMissingHere[];
+  try {
+    missing = await missingHere(required);
+  } catch {
+    return null;
+  }
+  if (missing.length === 0) return null;
+  const named = missing.flatMap(
+    ({ pluginName, marketplace, marketplaceAdded }) =>
+      marketplace !== undefined &&
+      DISPLAY_PLUGIN_NAME.test(pluginName) &&
+      DISPLAY_MARKETPLACE.test(marketplace)
+        ? [{ pluginName, marketplace, marketplaceAdded }]
+        : [],
+  );
+  return {
+    missingPlugins: named.slice(0, NAMED_MISSING_PLUGINS),
+    missingCount: missing.length,
+  };
+}
+
+/**
+ * CAN-10131 rule R1: the text of the local pipeline Stage A saved for a
+ * packaged workflow's `action` key, for `enableRefusalLeftOff` to read its
+ * defaults. Unchecked here: the reader keeps it only when it hashes to the
+ * reviewed document's pin. Undefined when there is none or it can't be read.
+ */
+function packagedActionYaml(
+  bindings: InstallSharedAutomationBindings,
+): string | undefined {
+  const local = bindings.pipelineDependencies?.find(
+    ({ key }) => key === SHARED_AUTOMATION_ACTION_PIPELINE_KEY,
+  );
+  if (local === undefined) return undefined;
+  const loaded = getStoredPipelineBySource('user', local.localPipelineId);
+  if (!loaded.success || !loaded.data) return undefined;
+  return (
+    loaded.data.rawContent ?? serializePipelineDocument(loaded.data.content)
+  );
+}
+
 async function runInstall(
   request: InstallSharedAutomationRequest,
   existing: ScheduledActivity | undefined,
@@ -293,6 +770,7 @@ async function runInstall(
   // ignored.
   const bindings: InstallSharedAutomationBindings = { ...request.bindings };
   delete bindings.bundledPipelineLocalId;
+  await installAutomationPluginPins(request);
   const bundledId = await saveBundledPipeline(
     request,
     existing,
@@ -344,6 +822,7 @@ async function runInstall(
   if (!response.ok) throw new SharedAutomationInstallError(response.error);
   await installCapabilities(request, existing, response.activity);
   const localAutomationId = response.activity?.id;
+  let leftOff: InstallLeftOff | null = null;
   // A fresh copy goes on only once everything it needs is in place, so a
   // schedule never fires against a half-installed automation.
   if (!existing && localAutomationId && request.leaveDisabled !== true) {
@@ -352,8 +831,19 @@ async function runInstall(
       service,
       installer,
     );
-    if (!enabled.ok)
-      throw new SharedAutomationInstallError(enabled.error.trim(), true);
+    if (!enabled.ok) {
+      const refusal = enabled.error.trim();
+      // CAN-10131 rule R1: a required plugin missing here keeps the copy,
+      // saved and off, instead of undoing the install.
+      leftOff = await enableRefusalLeftOff(
+        request.share,
+        refusal,
+        productionMissingHere,
+        packagedActionYaml(request.bindings),
+      );
+      if (leftOff === null)
+        throw new SharedAutomationInstallError(refusal, true);
+    }
   }
   const automationId = localAutomationId ?? existing?.id;
   if (automationId === undefined)
@@ -362,6 +852,7 @@ async function runInstall(
     ok: true,
     automationId,
     outcome: existing ? 'updated' : 'installed',
+    ...(leftOff !== null ? { leftOff } : {}),
   };
 }
 

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 // CAN-4168 golden: the cloud account lifecycle as desktop serves it today,
 // captured before core.integration.cloudAccount takes ownership. It drives the
 // real Settings IPC handlers, sign-in flows and the encrypted account store on
@@ -21,11 +22,15 @@ import { request as httpRequest } from 'node:http';
 import { BRAND } from '@canopy/brand/current';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type * as CloudConfig from '../canopy-cloud/config';
-import type * as Instrumentation from '@canopy/desktop-instrumentation/electron/main';
+import type * as Instrumentation from '@canopy/desktop-instrumentation/node';
 import {
   CanopyOperationError,
   createRuntimeProfileGraph,
+  DAEMON_LEASE_REQUIRED_MESSAGE,
+  type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
+import type { CanopyClientError as CanopyClientErrorType } from '@canopy/core-client';
+import { PLUGINS_CHANNELS } from '@canopy/desktop-shared/constants/plugin-channels';
 import { createMemoryVaultRepository } from '@canopy/core-runtime/vault/testing';
 import {
   CLOUD_ACCOUNT_VAULT_FAMILY,
@@ -43,13 +48,20 @@ import {
   type CoreCloudAccountProvisionParams,
   type CoreCloudAccountProvisionResult,
 } from '@canopy/protocol/canopy-core';
+import { createElectronDaemonConnectionService } from '../canopy-runtime/electron-daemon-connection';
 import {
+  createCloudAccountOwnerClaim,
   createDaemonCloudAccountRoute,
+  ensureCloudAccountPeerSession,
+  resetCloudAccountPeerReattachForTests,
   type DaemonCloudAccountClient,
   type DaemonCloudAccountSession,
 } from '../canopy-cloud/daemon-account-route';
 import { getFeatureFlagService } from '../feature-flags';
-import { getCanopyCloudAccountFilePath } from '../lib/paths';
+import {
+  getCanopyCloudAccountFilePath,
+  getModelGatewayCredentialStorePath,
+} from '../lib/paths';
 import {
   clearCanopyCloudAccount,
   invalidateCanopyCloudAccountCache,
@@ -64,6 +76,8 @@ import {
   saveModelGatewayCredential,
 } from '../lib/model-gateway-credential-store';
 import { startModelGatewayStaleKeyCleanup } from '../lib/model-gateway-stale-key-cleanup';
+import { AI_GATEWAY_LIST_CAPABILITY } from '@canopy/protocol/canopy-server';
+import { z } from 'zod';
 import { mintGuest } from '../canopy-cloud/guest-auth';
 import { RemoteAccessStore } from '../remote-control/remote-access-store';
 import {
@@ -106,23 +120,6 @@ jest.mock('../services/org-enforced-settings', () => ({
     });
   },
 }));
-jest.mock('../shared-containers/organization-snapshot-transition', () => ({
-  organizationSnapshotTransition:
-    (): ((persist: () => Promise<unknown>) => Promise<unknown>) =>
-    (persist: () => Promise<unknown>): Promise<unknown> =>
-      persist(),
-}));
-const purgeFences: number[] = [];
-jest.mock('../shared-containers/reconciliation-service', () => ({
-  getSharedContainerReconciliationService: (): object => ({
-    withReplicaPurgeFence: (
-      persist: () => Promise<unknown>,
-    ): Promise<unknown> => {
-      purgeFences.push(purgeFences.length + 1);
-      return persist();
-    },
-  }),
-}));
 const accessLossProcessed: unknown[] = [];
 jest.mock('../services/organization-access-loss-service', () => ({
   getOrganizationAccessLossService: (): object => ({
@@ -137,9 +134,9 @@ jest.mock('../services/organization-access-loss-service', () => ({
 }));
 // Reported failures, for the CAN-8608 redaction checks.
 const mockReports: unknown[] = [];
-jest.mock('@canopy/desktop-instrumentation/electron/main', () => ({
+jest.mock('@canopy/desktop-instrumentation/node', () => ({
   ...jest.requireActual<typeof Instrumentation>(
-    '@canopy/desktop-instrumentation/electron/main',
+    '@canopy/desktop-instrumentation/node',
   ),
   reportMainAppError: (...args: unknown[]): void => {
     mockReports.push(args);
@@ -244,6 +241,18 @@ let holdKeyRevocation: Promise<void> | null = null;
 /** The order key revokes answered and relay tokens were minted in. */
 const relayOrder: string[] = [];
 let tokenResponse: (() => Response) | null = null;
+/** In-app sign-in (CAN-10018): what the desktop registered and sent. */
+let signInOptions: (() => Response) | null = null;
+let flowStartUrl: string | null = null;
+const flowBodies: Record<string, unknown>[] = [];
+const directBodies: Array<{ path: string; body: Record<string, unknown> }> = [];
+const tokenBodies: Record<string, unknown>[] = [];
+let directStep: ((path: string) => Response) | null = null;
+function jsonBody(init: RequestInit | undefined): Record<string, unknown> {
+  if (typeof init?.body !== 'string') return {};
+  const parsed: unknown = JSON.parse(init.body);
+  return typeof parsed === 'object' && parsed !== null ? { ...parsed } : {};
+}
 function bearer(init: RequestInit | undefined): string | undefined {
   const headers = new Headers(init?.headers);
   const value = headers.get('authorization');
@@ -288,7 +297,35 @@ function fakeCloud(
           }),
     );
   }
+  if (url.pathname === '/api/v1/desktop-auth/options') {
+    return Promise.resolve(
+      signInOptions
+        ? signInOptions()
+        : new Response('Not found', { status: 404 }),
+    );
+  }
+  if (url.pathname === '/api/v1/desktop-auth/flows' && method === 'POST') {
+    flowBodies.push(jsonBody(init));
+    return Promise.resolve(
+      Response.json({
+        startUrl:
+          flowStartUrl ?? `${BASE}/api/v1/desktop-auth/flows/start?flow=f1`,
+        flowId: 'f1',
+        expiresAt: '2026-12-11T00:10:00.000Z',
+      }),
+    );
+  }
+  if (url.pathname.startsWith('/api/v1/desktop-auth/') && method === 'POST') {
+    const path = url.pathname.slice('/api/v1/desktop-auth/'.length);
+    directBodies.push({ path, body: jsonBody(init) });
+    return Promise.resolve(
+      directStep
+        ? directStep(path)
+        : Response.json({ error: 'failed' }, { status: 400 }),
+    );
+  }
   if (url.pathname === `${API}/desktop-auth/token` && method === 'POST') {
+    tokenBodies.push(jsonBody(init));
     return Promise.resolve(
       tokenResponse
         ? tokenResponse()
@@ -427,6 +464,12 @@ beforeEach(async () => {
   browserOpens.length = 0;
   onBrowserOpen = null;
   tokenResponse = null;
+  signInOptions = null;
+  flowStartUrl = null;
+  flowBodies.length = 0;
+  directBodies.length = 0;
+  tokenBodies.length = 0;
+  directStep = null;
   accountOverrides.clear();
   accountRefusals.clear();
   wellKnownResponse = null;
@@ -507,7 +550,6 @@ function trace(): unknown {
     requests: [...requests],
     changes: [...changes],
     enforcedApplications: [...enforcedApplications],
-    replicaPurgeFences: purgeFences.length,
     accessLossProcessed: [...accessLossProcessed],
   });
 }
@@ -516,7 +558,6 @@ function resetTrace(): void {
   requests.length = 0;
   changes.length = 0;
   enforcedApplications.length = 0;
-  purgeFences.length = 0;
   accessLossProcessed.length = 0;
 }
 
@@ -840,6 +881,250 @@ describe('browser sign-in', () => {
   });
 });
 
+describe('in-app sign-in (CAN-10018)', () => {
+  const OPTIONS = {
+    version: 1,
+    providers: ['google', 'github'],
+    emailPassword: true,
+    signUpClosed: false,
+  };
+
+  /** The loopback the desktop registered for the latest flow. */
+  function registeredCallback(query: Record<string, string>): Promise<number> {
+    const body = flowBodies.at(-1) ?? {};
+    const redirect = new URL(String(body.redirectUri));
+    redirect.searchParams.set('state', String(body.state));
+    for (const [name, value] of Object.entries(query)) {
+      redirect.searchParams.set(name, value);
+    }
+    return new Promise((resolve, reject) => {
+      const request = httpRequest(
+        redirect,
+        { method: 'GET', headers: { host: redirect.host } },
+        (response) => {
+          response.resume();
+          response.on('end', () => resolve(response.statusCode ?? 0));
+        },
+      );
+      request.on('error', reject);
+      request.end();
+    });
+  }
+
+  function verifierMatches(body: Record<string, unknown>): boolean {
+    const challenge = flowBodies.at(-1)?.codeChallenge;
+    return (
+      typeof body.codeVerifier === 'string' &&
+      createHash('sha256').update(body.codeVerifier).digest('base64url') ===
+        challenge
+    );
+  }
+
+  it('offers the server methods, and the browser login when the server has none', async () => {
+    expect(await invoke(IPC_CHANNELS.settingsCanopyCloudSignInMethods)).toEqual(
+      { kind: 'legacy' },
+    );
+    signInOptions = (): Response => Response.json(OPTIONS);
+    expect(await invoke(IPC_CHANNELS.settingsCanopyCloudSignInMethods)).toEqual(
+      { kind: 'direct', options: OPTIONS },
+    );
+  });
+
+  it('registers the flow before the browser opens, goes straight to the provider and stores the account', async () => {
+    await mintGuest();
+    resetTrace();
+    const callbacks: Promise<number>[] = [];
+    onBrowserOpen = (): void => {
+      callbacks.push(registeredCallback({ code: 'auth-code' }));
+    };
+    const result = await invoke(IPC_CHANNELS.settingsCanopyCloudSignInStep, {
+      method: 'provider',
+      provider: 'google',
+    });
+    await Promise.all(callbacks);
+    // The browser opened only this server's single-use start page, never the
+    // website consent page or a link carrying the verifier or guest ticket.
+    expect(browserOpens).toEqual([
+      `${BASE}/api/v1/desktop-auth/flows/start?flow=f1`,
+    ]);
+    const registered = flowBodies[0] ?? {};
+    expect(registered).toMatchObject({
+      provider: 'google',
+      codeChallengeMethod: 'S256',
+      guestLinkTicket: 'glt_ticket',
+    });
+    expect(String(registered.redirectUri)).toMatch(
+      /^http:\/\/127\.0\.0\.1:\d+\/desktop-connect$/,
+    );
+    expect(tokenBodies[0]).toMatchObject({
+      code: 'auth-code',
+      redirectUri: registered.redirectUri,
+    });
+    expect(verifierMatches(tokenBodies[0] ?? {})).toBe(true);
+    expect(JSON.stringify(result)).not.toContain('csk_oauth_one');
+    expect(normalize(result)).toMatchObject({
+      outcome: 'signed_in',
+      status: { authenticated: true },
+      account: { hasApiKey: true, authMode: 'oauth' },
+    });
+  });
+
+  it('refuses a start page on another origin and opens nothing', async () => {
+    flowStartUrl =
+      'https://elsewhere.example.test/api/v1/desktop-auth/flows/start?flow=f1';
+    const outcome = await invoke(IPC_CHANNELS.settingsCanopyCloudSignInStep, {
+      method: 'provider',
+      provider: 'google',
+    }).then(
+      () => 'resolved',
+      () => 'rejected',
+    );
+    expect(outcome).toBe('rejected');
+    expect(browserOpens).toEqual([]);
+    expect(normalize(await publicState())).toMatchObject({ hasApiKey: false });
+  });
+
+  it('reports a server refusal without storing anything', async () => {
+    onBrowserOpen = (): void => {
+      void registeredCallback({ error: 'account_pending' });
+    };
+    const result = await invoke(IPC_CHANNELS.settingsCanopyCloudSignInStep, {
+      method: 'provider',
+      provider: 'github',
+    });
+    expect(result).toEqual({ outcome: 'refused', error: 'account_pending' });
+    expect(tokenBodies).toEqual([]);
+    expect(normalize(await publicState())).toMatchObject({ hasApiKey: false });
+  });
+
+  it('finishes a second factor in the app with the verifier kept in main', async () => {
+    onBrowserOpen = (): void => {
+      void registeredCallback({ two_factor_challenge: 'challenge-1' });
+    };
+    const first = await invoke(IPC_CHANNELS.settingsCanopyCloudSignInStep, {
+      method: 'provider',
+      provider: 'google',
+    });
+    expect(first).toEqual({ outcome: 'two_factor_required' });
+    expect(tokenBodies).toEqual([]);
+
+    directStep = (path): Response => {
+      const body = directBodies.at(-1)?.body ?? {};
+      if (path !== 'two-factor') return Response.json({ error: 'failed' });
+      if (body.challenge !== 'challenge-1' || !verifierMatches(body)) {
+        return Response.json({ error: 'flow_expired' }, { status: 400 });
+      }
+      return body.code === '123456'
+        ? Response.json({ result: 'code', code: 'auth-code' })
+        : Response.json({ error: 'invalid_code' }, { status: 400 });
+    };
+    const wrong = await invoke(IPC_CHANNELS.settingsCanopyCloudSignInStep, {
+      method: 'two-factor',
+      code: '000000',
+    });
+    expect(wrong).toEqual({ outcome: 'refused', error: 'invalid_code' });
+    const verified = await invoke(IPC_CHANNELS.settingsCanopyCloudSignInStep, {
+      method: 'two-factor',
+      code: '123456',
+    });
+    expect(normalize(verified)).toMatchObject({
+      outcome: 'signed_in',
+      account: { hasApiKey: true },
+    });
+    expect(tokenBodies[0]).toMatchObject({
+      redirectUri: flowBodies[0]?.redirectUri,
+    });
+    // The challenge is spent once a code is issued.
+    expect(
+      await invoke(IPC_CHANNELS.settingsCanopyCloudSignInStep, {
+        method: 'two-factor',
+        code: '123456',
+      }),
+    ).toEqual({ outcome: 'refused', error: 'flow_expired' });
+  });
+
+  it('ends a waiting second factor on cancel', async () => {
+    onBrowserOpen = (): void => {
+      void registeredCallback({ two_factor_challenge: 'challenge-2' });
+    };
+    await invoke(IPC_CHANNELS.settingsCanopyCloudSignInStep, {
+      method: 'provider',
+      provider: 'google',
+    });
+    directStep = (): Response => Response.json({ result: 'ok' });
+    await invoke(IPC_CHANNELS.settingsCancelCanopyCloudOAuthLogin);
+    expect(
+      await invoke(IPC_CHANNELS.settingsCanopyCloudSignInStep, {
+        method: 'two-factor',
+        code: '123456',
+      }),
+    ).toEqual({ outcome: 'refused', error: 'flow_expired' });
+    // The server is told to drop the waiting factor, proven by the verifier,
+    // and no factor is ever sent for it.
+    await new Promise((resolve) => setImmediate(resolve));
+    const cancel = directBodies.find((entry) => entry.path === 'flows/cancel');
+    expect(cancel?.body.challenge).toBe('challenge-2');
+    expect(verifierMatches(cancel?.body ?? {})).toBe(true);
+    expect(directBodies.some((entry) => entry.path === 'two-factor')).toBe(
+      false,
+    );
+  });
+
+  it('signs in with email and password over a direct code bound to this desktop', async () => {
+    directStep = (path): Response => {
+      const body = directBodies.at(-1)?.body ?? {};
+      if (path === 'email/sign-in' && body.password === 'right-password') {
+        return Response.json({ result: 'code', code: 'email-code' });
+      }
+      if (path === 'email/sign-in') {
+        return Response.json({ error: 'invalid_credentials' }, { status: 401 });
+      }
+      return Response.json({ error: 'failed' }, { status: 400 });
+    };
+    const wrong = await invoke(IPC_CHANNELS.settingsCanopyCloudSignInStep, {
+      method: 'email-sign-in',
+      email: 'person@example.test',
+      password: 'wrong-password',
+    });
+    expect(wrong).toEqual({ outcome: 'refused', error: 'invalid_credentials' });
+    const result = await invoke(IPC_CHANNELS.settingsCanopyCloudSignInStep, {
+      method: 'email-sign-in',
+      email: 'person@example.test',
+      password: 'right-password',
+    });
+    expect(normalize(result)).toMatchObject({
+      outcome: 'signed_in',
+      account: { hasApiKey: true },
+    });
+    const signIn = directBodies.at(-1)?.body ?? {};
+    expect(signIn.codeChallengeMethod).toBe('S256');
+    expect(signIn).not.toHaveProperty('codeVerifier');
+    const exchange = tokenBodies[0] ?? {};
+    expect(exchange).toMatchObject({
+      code: 'email-code',
+      redirectUri: 'urn:x-desktop-auth:direct',
+    });
+    expect(
+      createHash('sha256')
+        .update(String(exchange.codeVerifier))
+        .digest('base64url'),
+    ).toBe(signIn.codeChallenge);
+    expect(browserOpens).toEqual([]);
+  });
+
+  it('refuses a malformed step before any request', async () => {
+    const outcome = await invoke(IPC_CHANNELS.settingsCanopyCloudSignInStep, {
+      method: 'provider',
+      provider: 'apple',
+    }).then(
+      () => 'resolved',
+      () => 'rejected',
+    );
+    expect(outcome).toBe('rejected');
+    expect(flowBodies).toEqual([]);
+  });
+});
+
 describe('enforced settings', () => {
   it('re-probes the stored account and applies each organization once', async () => {
     const entry: CanopyCloudAccountEntry = {
@@ -938,17 +1223,280 @@ describe('AI gateway keys after an account refresh', () => {
       apiKey: 'gateway-key',
       baseUrlAtSave: GATEWAY_URL,
     });
-    const stop = startModelGatewayStaleKeyCleanup();
+    const pass = passes();
+    const stop = startModelGatewayStaleKeyCleanup({
+      onPassSettled: pass.onPassSettled,
+    });
     try {
-      await refreshAs('off');
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await pass.settled(1);
+      await pass.refreshAs(gatewayFields('off'));
       expect(await storedKey()).toBe('gateway-key');
 
-      await refreshAs('removed');
-      const deadline = Date.now() + 5_000;
-      while ((await storedKey()) !== null && Date.now() < deadline)
-        await new Promise((resolve) => setTimeout(resolve, 50));
+      await pass.refreshAs(gatewayFields('removed'));
       expect(await storedKey()).toBeNull();
+    } finally {
+      stop();
+    }
+  });
+
+  // CAN-10012: an owner with a default and a second Personal gateway.
+  const DEFAULT_ID = '44444444-4444-4444-8444-444444444444';
+  const SECOND_ID = '55555555-5555-4555-8555-555555555555';
+  const SECOND_URL = 'https://second.example.test';
+  const route = (gatewayId: string, baseUrl: string): object => ({
+    organizationId: PERSONAL,
+    kind: 'model-gateway',
+    gatewayId,
+    baseUrl,
+    models: [],
+    enforced: false,
+    promptCachePassthrough: true,
+  });
+  /** The switched-on Personal gateways, the default first. */
+  const listing = (
+    gateways: readonly (readonly [string, string])[],
+    organizations: readonly string[] = [ORG_A, ORG_B],
+  ): FakeAccount => ({
+    id: 'account-one',
+    organizations,
+    extra: {
+      capabilities: [...CAPABILITIES, AI_GATEWAY_LIST_CAPABILITY],
+      personalOrganizationId: PERSONAL,
+      personalModelGateway: route(...gateways[0]),
+      personalModelGateways: gateways.map((gateway) => route(...gateway)),
+      personalModelGatewayConfig: {
+        organizationId: PERSONAL,
+        enabled: true,
+        baseUrl: gateways[0][1],
+      },
+      organizationModelGatewayConfigs: [],
+    },
+  });
+  const listed = (
+    secondOn: boolean,
+    organizations?: readonly string[],
+  ): FakeAccount =>
+    listing(
+      [
+        [DEFAULT_ID, GATEWAY_URL],
+        ...(secondOn ? [[SECOND_ID, SECOND_URL] as const] : []),
+      ],
+      organizations,
+    );
+  const secondKey = async (): Promise<string | null> =>
+    (await loadModelGatewayCredential(PERSONAL, SECOND_URL, SECOND_ID))
+      ?.apiKey ?? null;
+  /** Signs in with both gateways on, each holding its own key. */
+  async function saveBothKeys(): Promise<void> {
+    await saveCanopyCloudAccount(OAUTH_ENTRY);
+    accountOverrides.set('csk_oauth_one', listed(true));
+    await invoke(IPC_CHANNELS.settingsRefreshCanopyCloudEnforcedSettings);
+    await saveModelGatewayCredential({
+      organizationId: PERSONAL,
+      apiKey: 'default-key',
+      baseUrlAtSave: GATEWAY_URL,
+      gatewayId: DEFAULT_ID,
+    });
+    await saveModelGatewayCredential({
+      organizationId: PERSONAL,
+      apiKey: 'second-key',
+      baseUrlAtSave: SECOND_URL,
+      gatewayId: SECOND_ID,
+    });
+  }
+  /**
+   * Counts the cleanup's settled passes. Passes run one at a time, so once
+   * the pass an account change starts has settled, so has its work.
+   */
+  function passes(): {
+    readonly onPassSettled: () => void;
+    settled(count: number): Promise<void>;
+    refreshAs(account: FakeAccount): Promise<void>;
+  } {
+    let count = 0;
+    const settled = async (target: number): Promise<void> => {
+      const deadline = Date.now() + 5_000;
+      while (count < target && Date.now() < deadline)
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(count).toBeGreaterThanOrEqual(target);
+    };
+    return {
+      onPassSettled: () => {
+        count += 1;
+      },
+      settled,
+      refreshAs: async (account) => {
+        const target = count + 1;
+        accountOverrides.set('csk_oauth_one', account);
+        await invoke(IPC_CHANNELS.settingsRefreshCanopyCloudEnforcedSettings);
+        await settled(target);
+      },
+    };
+  }
+
+  // The account lists only switched-on Personal gateways, so a gateway that
+  // leaves it is checked against the owner's list before its key goes;
+  // another gateway's key at the same owner stays.
+  it("deletes a removed Personal gateway's own key once the owner's list confirms it, and keeps it while the gateway is only off", async () => {
+    let stillListed = true;
+    const listReads: string[] = [];
+    await saveBothKeys();
+    const pass = passes();
+    const stop = startModelGatewayStaleKeyCleanup({
+      readPersonalGatewayList: (accountId) => {
+        listReads.push(accountId);
+        return Promise.resolve({
+          organizationId: PERSONAL,
+          gateways: [
+            { gatewayId: DEFAULT_ID, baseUrl: GATEWAY_URL },
+            ...(stillListed
+              ? [{ gatewayId: SECOND_ID, baseUrl: SECOND_URL }]
+              : []),
+          ],
+        });
+      },
+      onPassSettled: pass.onPassSettled,
+    });
+    try {
+      await pass.settled(1);
+      // Switched off: gone from the account, still in the owner's list.
+      await pass.refreshAs(listed(false));
+      // One read of the owner's list for the pass.
+      expect(listReads).toEqual(['account-one']);
+      expect(await secondKey()).toBe('second-key');
+
+      // Another account change while it stays off reads the list no more.
+      await pass.refreshAs(listed(false, [ORG_A]));
+      expect(listReads).toEqual(['account-one']);
+
+      // Removed: back on, then gone from the account and the owner's list.
+      await pass.refreshAs(listed(true));
+      stillListed = false;
+      await pass.refreshAs(listed(false));
+      expect(await secondKey()).toBeNull();
+      expect(
+        (await loadModelGatewayCredential(PERSONAL, GATEWAY_URL, DEFAULT_ID))
+          ?.apiKey,
+      ).toBe('default-key');
+    } finally {
+      stop();
+    }
+  });
+
+  // CAN-10041: a list from another Personal organization says nothing of
+  // the gateway, so the key stays without the gateway being remembered as
+  // off: once the owner's own list shows it removed, its key goes.
+  it("keeps a key when the owner's list is another organization's, without remembering the gateway as off", async () => {
+    let listOrganizationId = '66666666-6666-4666-8666-666666666666';
+    const listReads: string[] = [];
+    await saveBothKeys();
+    const pass = passes();
+    const stop = startModelGatewayStaleKeyCleanup({
+      readPersonalGatewayList: (accountId) => {
+        listReads.push(accountId);
+        return Promise.resolve({
+          organizationId: listOrganizationId,
+          gateways: [{ gatewayId: DEFAULT_ID, baseUrl: GATEWAY_URL }],
+        });
+      },
+      onPassSettled: pass.onPassSettled,
+    });
+    try {
+      await pass.settled(1);
+      await pass.refreshAs(listed(false));
+      expect(listReads).toEqual(['account-one']);
+      expect(await secondKey()).toBe('second-key');
+
+      // The owner's own list, without the gateway: the next pass asks again.
+      listOrganizationId = PERSONAL;
+      await pass.refreshAs(listed(false, [ORG_A]));
+      expect(listReads).toEqual(['account-one', 'account-one']);
+      expect(await secondKey()).toBeNull();
+      expect(
+        (await loadModelGatewayCredential(PERSONAL, GATEWAY_URL, DEFAULT_ID))
+          ?.apiKey,
+      ).toBe('default-key');
+    } finally {
+      stop();
+    }
+  });
+
+  // CAN-10041: the claim also runs against the account a change brings, so
+  // a gateway made the default elsewhere has its key in the legacy slot
+  // older builds read, and the old default's key moves to its own slot.
+  it('files the keys by the new default after another device changes it', async () => {
+    await saveBothKeys();
+    const sorted = (entries: unknown[][]): unknown[][] =>
+      entries.sort((left, right) =>
+        JSON.stringify(left).localeCompare(JSON.stringify(right)),
+      );
+    /** The slots of the records that name their gateway, and that gateway. */
+    const slots = (): unknown[][] =>
+      sorted(
+        Object.entries(
+          z
+            .object({
+              records: z.record(
+                z.string(),
+                z.object({ gatewayId: z.string().optional() }),
+              ),
+            })
+            .parse(
+              JSON.parse(
+                readFileSync(getModelGatewayCredentialStorePath(), 'utf8'),
+              ),
+            ).records,
+        )
+          .filter(([, record]) => record.gatewayId !== undefined)
+          .map(([slot, record]) => [
+            z.array(z.string()).parse(JSON.parse(slot)),
+            record.gatewayId,
+          ]),
+      );
+    const legacySlot = ['account-one', PERSONAL];
+    const ownSlot = (gatewayId: string): string[] => [
+      'account-one',
+      PERSONAL,
+      'gateway',
+      gatewayId,
+    ];
+    expect(slots()).toEqual(
+      sorted([
+        [legacySlot, DEFAULT_ID],
+        [ownSlot(SECOND_ID), SECOND_ID],
+      ]),
+    );
+    const pass = passes();
+    const stop = startModelGatewayStaleKeyCleanup({
+      readPersonalGatewayList: () =>
+        Promise.resolve({
+          organizationId: PERSONAL,
+          gateways: [
+            { gatewayId: SECOND_ID, baseUrl: SECOND_URL },
+            { gatewayId: DEFAULT_ID, baseUrl: GATEWAY_URL },
+          ],
+        }),
+      onPassSettled: pass.onPassSettled,
+    });
+    try {
+      await pass.settled(1);
+      await pass.refreshAs(
+        listing([
+          [SECOND_ID, SECOND_URL],
+          [DEFAULT_ID, GATEWAY_URL],
+        ]),
+      );
+      expect(slots()).toEqual(
+        sorted([
+          [legacySlot, SECOND_ID],
+          [ownSlot(DEFAULT_ID), DEFAULT_ID],
+        ]),
+      );
+      expect(await secondKey()).toBe('second-key');
+      expect(
+        (await loadModelGatewayCredential(PERSONAL, GATEWAY_URL, DEFAULT_ID))
+          ?.apiKey,
+      ).toBe('default-key');
     } finally {
       stop();
     }
@@ -2210,5 +2758,1737 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
     } finally {
       await daemon.stop();
     }
+  });
+});
+
+describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)', () => {
+  type Deps = Parameters<typeof ensureCloudAccountPeerSession>[1];
+  const PROVISION = 'core.integration.cloudAccount.provision';
+
+  function featureSession(
+    peer: boolean,
+  ): Parameters<typeof ensureCloudAccountPeerSession>[0] {
+    return {
+      client: {
+        manifest: {
+          has: (kind: 'operations', name: string): boolean =>
+            peer && kind === 'operations' && name === PROVISION,
+        },
+      },
+    };
+  }
+
+  interface Harness {
+    readonly deps: Deps;
+    readonly claims: () => number;
+    readonly opens: () => number;
+    readonly warnings: string[];
+    readonly owner: AbortController;
+    /** Each opened custody session's lifetime, in order. */
+    readonly sessions: AbortController[];
+    /** Makes the next `n` opens fail. */
+    readonly failOpens: (n: number) => void;
+  }
+
+  function harness(options: {
+    /** Claim answers in order; later claims answer `claimed`. */
+    readonly claims?: ReadonlyArray<'claimed' | 'refused' | 'transient'>;
+    /** Whether this process is (or becomes, once claimed) the launching peer. */
+    readonly launching: boolean | 'after-claim';
+    /** Open failures first; later opens succeed. */
+    readonly openFailures?: number;
+    /** Opened sessions that do not offer the custody operations first. */
+    readonly unreadyOpens?: number;
+  }): Harness {
+    const answers = [...(options.claims ?? [])];
+    let claims = 0;
+    let opens = 0;
+    let claimed = false;
+    let failures = options.openFailures ?? 0;
+    let unready = options.unreadyOpens ?? 0;
+    const warnings: string[] = [];
+    const owner = new AbortController();
+    const sessions: AbortController[] = [];
+    return {
+      deps: {
+        claimOwnership: (): Promise<'claimed' | 'refused'> => {
+          claims++;
+          const answer = answers.shift() ?? 'claimed';
+          if (answer === 'transient')
+            return Promise.reject(new Error('owner session unreachable'));
+          if (answer === 'claimed') claimed = true;
+          return Promise.resolve(answer);
+        },
+        isLaunchingPeer: (): boolean =>
+          options.launching === 'after-claim' ? claimed : options.launching,
+        openCustodySession: () => {
+          opens++;
+          if (failures > 0) {
+            failures--;
+            return Promise.reject(new Error('attach failed'));
+          }
+          const life = new AbortController();
+          sessions.push(life);
+          const ready = unready === 0;
+          if (!ready) unready--;
+          return Promise.resolve({
+            client: {
+              manifest: {
+                has: (kind: 'operations', name: string): boolean =>
+                  ready && kind === 'operations' && name === PROVISION,
+              },
+            },
+            signal: life.signal,
+          });
+        },
+        signal: owner.signal,
+        // No real waiting; the abort test checks the signal is honored.
+        delay: (): Promise<void> => Promise.resolve(),
+        warn: (message: string): void => {
+          warnings.push(message);
+        },
+      },
+      claims: () => claims,
+      opens: () => opens,
+      warnings,
+      owner,
+      sessions,
+      failOpens: (n: number): void => {
+        failures = n;
+      },
+    };
+  }
+
+  beforeEach(() => resetCloudAccountPeerReattachForTests());
+
+  it('leaves a proven peer session alone and claims nothing', async () => {
+    const h = harness({ launching: true });
+    await expect(
+      ensureCloudAccountPeerSession(featureSession(true), h.deps),
+    ).resolves.toBe('peer');
+    expect(h.claims()).toBe(0);
+    expect(h.opens()).toBe(0);
+  });
+
+  it('opens its own custody session once and never touches the feature session that triggered it', async () => {
+    const h = harness({ launching: 'after-claim' });
+    // The session type carries no close(): the feature session stays open.
+    const feature = featureSession(false);
+    await expect(ensureCloudAccountPeerSession(feature, h.deps)).resolves.toBe(
+      'custody_open',
+    );
+    // The connection service re-announces cached sessions on every get().
+    await expect(ensureCloudAccountPeerSession(feature, h.deps)).resolves.toBe(
+      'custody_open',
+    );
+    await expect(
+      ensureCloudAccountPeerSession(featureSession(false), h.deps),
+    ).resolves.toBe('custody_open');
+    expect(h.claims()).toBe(1);
+    expect(h.opens()).toBe(1);
+    expect(h.warnings).toEqual([]);
+  });
+
+  it('retries a transient claim failure instead of caching it as a refusal', async () => {
+    const h = harness({
+      claims: ['transient', 'transient'],
+      launching: 'after-claim',
+    });
+    await expect(
+      ensureCloudAccountPeerSession(featureSession(false), h.deps),
+    ).resolves.toBe('custody_open');
+    expect(h.claims()).toBe(3);
+    expect(h.opens()).toBe(1);
+  });
+
+  it('lets the same feature session recover after a transient failure', async () => {
+    const h = harness({
+      claims: ['transient', 'transient', 'transient', 'transient'],
+      launching: 'after-claim',
+    });
+    const feature = featureSession(false);
+    await expect(ensureCloudAccountPeerSession(feature, h.deps)).resolves.toBe(
+      'unavailable',
+    );
+    // The connection service announces the same session again.
+    await expect(ensureCloudAccountPeerSession(feature, h.deps)).resolves.toBe(
+      'custody_open',
+    );
+    expect(h.claims()).toBe(5);
+    expect(h.opens()).toBe(1);
+  });
+
+  it('caches only a definitive refusal, never re-claims it, and warns once', async () => {
+    // A refusal is confirmed by a second fresh claim before it is cached.
+    const h = harness({ claims: ['refused', 'refused'], launching: false });
+    for (let i = 0; i < 3; i++)
+      await expect(
+        ensureCloudAccountPeerSession(featureSession(false), h.deps),
+      ).resolves.toBe('not_peer');
+    expect(h.claims()).toBe(2);
+    expect(h.opens()).toBe(0);
+    expect(h.warnings).toHaveLength(1);
+  });
+
+  it('is ready only once the custody session offers the custody operations', async () => {
+    const h = harness({ launching: true, unreadyOpens: 2 });
+    await expect(
+      ensureCloudAccountPeerSession(featureSession(false), h.deps),
+    ).resolves.toBe('custody_open');
+    expect(h.opens()).toBe(3);
+  });
+
+  it('recovers on its own with bounded retries when no later session arrives', async () => {
+    const h = harness({ launching: true, openFailures: 2 });
+    await expect(
+      ensureCloudAccountPeerSession(featureSession(false), h.deps),
+    ).resolves.toBe('custody_open');
+    expect(h.opens()).toBe(3);
+    expect(h.warnings).toEqual([]);
+  });
+
+  it('gives up after the bounded attempts, warns once, and lets a later session start a fresh round', async () => {
+    const h = harness({ launching: true, openFailures: 4 });
+    await expect(
+      ensureCloudAccountPeerSession(featureSession(false), h.deps),
+    ).resolves.toBe('unavailable');
+    expect(h.opens()).toBe(4);
+    expect(h.warnings).toHaveLength(1);
+    await expect(
+      ensureCloudAccountPeerSession(featureSession(false), h.deps),
+    ).resolves.toBe('custody_open');
+    expect(h.opens()).toBe(5);
+    expect(h.warnings).toHaveLength(1);
+  });
+
+  it('clears readiness and re-arms recovery when the custody session is lost, with no later session', async () => {
+    const h = harness({ launching: true });
+    await expect(
+      ensureCloudAccountPeerSession(featureSession(false), h.deps),
+    ).resolves.toBe('custody_open');
+    expect(h.opens()).toBe(1);
+    h.sessions[0]?.abort();
+    // Recovery runs on its own; give its microtasks a turn.
+    for (let i = 0; i < 10 && h.opens() < 2; i++)
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(h.opens()).toBe(2);
+    await expect(
+      ensureCloudAccountPeerSession(featureSession(false), h.deps),
+    ).resolves.toBe('custody_open');
+    expect(h.opens()).toBe(2);
+  });
+
+  it('never answers a stale custody_open after the custody session is lost and recovery is exhausted', async () => {
+    const h = harness({ launching: true });
+    const feature = featureSession(false);
+    await expect(ensureCloudAccountPeerSession(feature, h.deps)).resolves.toBe(
+      'custody_open',
+    );
+    // Every reopen fails: the re-armed recovery exhausts its bounded round.
+    h.failOpens(100);
+    h.sessions[0]?.abort();
+    for (let i = 0; i < 20 && h.opens() < 5; i++)
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(h.opens()).toBe(5);
+    for (let i = 0; i < 5; i++)
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    // The same feature session, announced again, is judged on live custody.
+    await expect(ensureCloudAccountPeerSession(feature, h.deps)).resolves.toBe(
+      'unavailable',
+    );
+    expect(h.opens()).toBe(9);
+    // Once an open succeeds, the same session reaches custody again.
+    h.failOpens(0);
+    await expect(ensureCloudAccountPeerSession(feature, h.deps)).resolves.toBe(
+      'custody_open',
+    );
+  });
+
+  it('stops retrying when the custody owner ends', async () => {
+    const h = harness({ launching: true, openFailures: 10 });
+    const deps: Deps = {
+      ...h.deps,
+      delay: (): Promise<void> => {
+        h.owner.abort();
+        return Promise.resolve();
+      },
+    };
+    await expect(
+      ensureCloudAccountPeerSession(featureSession(false), deps),
+    ).resolves.toBe('unavailable');
+    expect(h.opens()).toBe(1);
+  });
+
+  it('shares one takeover between concurrent sessions and does not cache a session whose client throws', async () => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const h = harness({ launching: true });
+    const deps: Deps = {
+      ...h.deps,
+      claimOwnership: async (): Promise<'claimed'> => {
+        await gate;
+        return 'claimed';
+      },
+    };
+    const first = ensureCloudAccountPeerSession(featureSession(false), deps);
+    const second = ensureCloudAccountPeerSession(featureSession(false), deps);
+    release();
+    await expect(first).resolves.toBe('custody_open');
+    await expect(second).resolves.toBe('custody_open');
+    expect(h.opens()).toBe(1);
+    let throws = true;
+    const recovering = {
+      get client(): { readonly manifest?: undefined } {
+        if (throws) throw new Error('lease recovering');
+        return {};
+      },
+    };
+    await expect(ensureCloudAccountPeerSession(recovering, deps)).resolves.toBe(
+      'closed',
+    );
+    throws = false;
+    await expect(ensureCloudAccountPeerSession(recovering, deps)).resolves.toBe(
+      'custody_open',
+    );
+  });
+
+  it('revalidates the adopted custody session after a different launcher replaces the daemon (CAN-6997 follow-up)', async () => {
+    // A replaced daemon reattaches the same session in place: its signal
+    // never aborts, but this app is no longer the launching peer and the
+    // session is no longer offered the custody operations.
+    let launching = true;
+    let offered = true;
+    let claimAnswer: 'claimed' | 'refused' = 'claimed';
+    let claims = 0;
+    let opens = 0;
+    const life = new AbortController();
+    const owner = new AbortController();
+    const adopted = {
+      client: {
+        manifest: {
+          has: (kind: 'operations', name: string): boolean =>
+            offered && kind === 'operations' && name === PROVISION,
+        },
+      },
+      signal: life.signal,
+    };
+    const deps: Deps = {
+      claimOwnership: (): Promise<'claimed' | 'refused'> => {
+        claims++;
+        if (claimAnswer === 'claimed') {
+          launching = true;
+          offered = true;
+        }
+        return Promise.resolve(claimAnswer);
+      },
+      isLaunchingPeer: (): boolean => launching,
+      // The connection service hands back the cached session for the key.
+      openCustodySession: () => {
+        opens++;
+        return Promise.resolve(adopted);
+      },
+      signal: owner.signal,
+      delay: (): Promise<void> => Promise.resolve(),
+      warn: (): void => undefined,
+    };
+    const feature = featureSession(false);
+    await expect(ensureCloudAccountPeerSession(feature, deps)).resolves.toBe(
+      'custody_open',
+    );
+    expect([claims, opens]).toEqual([1, 1]);
+    // Another launcher replaces the daemon.
+    launching = false;
+    offered = false;
+    await expect(ensureCloudAccountPeerSession(feature, deps)).resolves.toBe(
+      'custody_open',
+    );
+    // Not answered from the cache: this app took the new daemon over again.
+    expect([claims, opens]).toEqual([2, 2]);
+    // A replacement this app cannot take over is never reported as custody.
+    launching = false;
+    offered = false;
+    claimAnswer = 'refused';
+    await expect(ensureCloudAccountPeerSession(feature, deps)).resolves.toBe(
+      'not_peer',
+    );
+    expect([claims, opens]).toEqual([4, 2]);
+    owner.abort();
+  });
+
+  it('opens a fresh custody session after a takeover instead of reusing one the replacement daemon handed an ordinary peer (Run 1)', async () => {
+    // The connection service caches a session per key and owner signal; its
+    // manifest is fixed at the handshake. A session that reconnected to the
+    // replacement daemon before this app took it over stays an ordinary peer.
+    let launching = true;
+    let claims = 0;
+    const owners: AbortSignal[] = [];
+    const cached = new Map<
+      AbortSignal | undefined,
+      Awaited<ReturnType<Deps['openCustodySession']>>
+    >();
+    const handshake = (
+      offered: boolean,
+    ): Awaited<ReturnType<Deps['openCustodySession']>> => ({
+      client: {
+        manifest: {
+          has: (kind: 'operations', name: string): boolean =>
+            offered && kind === 'operations' && name === PROVISION,
+        },
+      },
+      signal: new AbortController().signal,
+    });
+    const owner = new AbortController();
+    const deps: Deps = {
+      claimOwnership: (): Promise<'claimed'> => {
+        claims++;
+        launching = true;
+        return Promise.resolve('claimed');
+      },
+      isLaunchingPeer: (): boolean => launching,
+      openCustodySession: (sessionOwner?: AbortSignal) => {
+        if (sessionOwner) owners.push(sessionOwner);
+        const hit = cached.get(sessionOwner);
+        if (hit) return Promise.resolve(hit);
+        const session = handshake(launching);
+        cached.set(sessionOwner, session);
+        return Promise.resolve(session);
+      },
+      signal: owner.signal,
+      delay: (): Promise<void> => Promise.resolve(),
+      warn: (): void => undefined,
+    };
+    const feature = featureSession(false);
+    await expect(ensureCloudAccountPeerSession(feature, deps)).resolves.toBe(
+      'custody_open',
+    );
+    // Another launcher replaces the daemon; the cached custody session
+    // reconnects to it as an ordinary peer.
+    launching = false;
+    for (const [key] of cached) cached.set(key, handshake(false));
+    await expect(ensureCloudAccountPeerSession(feature, deps)).resolves.toBe(
+      'custody_open',
+    );
+    expect(claims).toBe(2);
+    // Each open used its own owner, so the earlier session was let go.
+    expect(owners).toHaveLength(2);
+    expect(owners[0]?.aborted).toBe(true);
+    expect(owners[1]?.aborted).toBe(false);
+    owner.abort();
+    expect(owners[1]?.aborted).toBe(true);
+  });
+
+  it('answers closed, not a cached custody_open, while the adopted session recovers its lease (Run 1, Run 2)', async () => {
+    let recovering = false;
+    let claims = 0;
+    const warnings: string[] = [];
+    const owner = new AbortController();
+    const session = {
+      get client(): {
+        readonly manifest: { has(kind: 'operations', name: string): boolean };
+      } {
+        // The connection service throws here while the lease is replaced.
+        if (recovering) throw new Error('lease recovering');
+        return {
+          manifest: {
+            has: (kind: 'operations', name: string): boolean =>
+              kind === 'operations' && name === PROVISION,
+          },
+        };
+      },
+      signal: new AbortController().signal,
+    };
+    const deps: Deps = {
+      claimOwnership: (): Promise<'claimed'> => {
+        claims++;
+        return Promise.resolve('claimed');
+      },
+      isLaunchingPeer: (): boolean => true,
+      openCustodySession: () => Promise.resolve(session),
+      signal: owner.signal,
+      delay: (): Promise<void> => Promise.resolve(),
+      warn: (message: string): void => {
+        warnings.push(message);
+      },
+    };
+    await expect(
+      ensureCloudAccountPeerSession(featureSession(false), deps),
+    ).resolves.toBe('custody_open');
+    // An unreadable manifest is a lease swap or a replacement daemon, and
+    // the launcher check cannot tell them apart: neither custody_open nor a
+    // retake until the session is readable again.
+    recovering = true;
+    await expect(
+      ensureCloudAccountPeerSession(featureSession(false), deps),
+    ).resolves.toBe('closed');
+    expect(claims).toBe(1);
+    expect(warnings).toEqual([]);
+    recovering = false;
+    await expect(
+      ensureCloudAccountPeerSession(featureSession(false), deps),
+    ).resolves.toBe('custody_open');
+    expect(claims).toBe(1);
+    owner.abort();
+  });
+
+  it('judges a session again once its client reconnects to another daemon (Run 2)', async () => {
+    const h = harness({ launching: true });
+    interface PeerClient {
+      readonly manifest: {
+        has(kind: 'operations', name: string): boolean;
+      };
+    }
+    const client = (offered: boolean): PeerClient => ({
+      manifest: {
+        has: (kind: 'operations', name: string): boolean =>
+          offered && kind === 'operations' && name === PROVISION,
+      },
+    });
+    let current = client(true);
+    const reconnecting = {
+      get client(): PeerClient {
+        return current;
+      },
+    };
+    await expect(
+      ensureCloudAccountPeerSession(reconnecting, h.deps),
+    ).resolves.toBe('peer');
+    expect(h.claims()).toBe(0);
+    // The lease reconnects in place to a replacement daemon as an ordinary
+    // peer: the cached `peer` answer belonged to the old client.
+    current = client(false);
+    await expect(
+      ensureCloudAccountPeerSession(reconnecting, h.deps),
+    ).resolves.toBe('custody_open');
+    expect(h.claims()).toBe(1);
+  });
+
+  it('answers not_peer on a definitive claim refusal even when the launcher record is stale (Run 2)', async () => {
+    // A different launcher replaced the daemon; this app still remembers
+    // spawning the old one.
+    const h = harness({ claims: ['refused', 'refused'], launching: true });
+    await expect(
+      ensureCloudAccountPeerSession(featureSession(false), h.deps),
+    ).resolves.toBe('not_peer');
+    expect(h.claims()).toBe(2);
+    expect(h.opens()).toBe(0);
+    expect(h.warnings).toHaveLength(1);
+  });
+
+  it('scopes a definitive refusal to the daemon that refused, so a claimable replacement is taken over (Run 3)', async () => {
+    // Each announced client names the daemon instance it reached.
+    const onDaemon = (
+      daemonEpoch: string,
+    ): Parameters<typeof ensureCloudAccountPeerSession>[0] => ({
+      client: {
+        identity: { daemonEpoch },
+        manifest: {
+          has: (): boolean => false,
+        },
+      },
+    });
+    const h = harness({
+      claims: ['refused', 'refused'],
+      launching: 'after-claim',
+    });
+    await expect(
+      ensureCloudAccountPeerSession(onDaemon('epoch-a'), h.deps),
+    ).resolves.toBe('not_peer');
+    // Another client on the same daemon, e.g. after an in-place reconnect:
+    // still refused, never re-claimed.
+    await expect(
+      ensureCloudAccountPeerSession(onDaemon('epoch-a'), h.deps),
+    ).resolves.toBe('not_peer');
+    expect(h.claims()).toBe(2);
+    // A replacement daemon this app can take over is claimed, not answered
+    // from the earlier daemon's refusal.
+    await expect(
+      ensureCloudAccountPeerSession(onDaemon('epoch-b'), h.deps),
+    ).resolves.toBe('custody_open');
+    expect(h.claims()).toBe(3);
+    expect(h.opens()).toBe(1);
+  });
+
+  it('never lets a pending refusal from an older daemon answer, or be cached for, a client of the replacement daemon (Run 4)', async () => {
+    const onDaemon = (
+      daemonEpoch: string,
+    ): Parameters<typeof ensureCloudAccountPeerSession>[0] => ({
+      client: {
+        identity: { daemonEpoch },
+        manifest: {
+          has: (): boolean => false,
+        },
+      },
+    });
+    let releaseRefusal: () => void = () => undefined;
+    const refusalGate = new Promise<void>((resolve) => {
+      releaseRefusal = resolve;
+    });
+    let claims = 0;
+    let launching = false;
+    let opens = 0;
+    const owner = new AbortController();
+    const deps: Deps = {
+      claimOwnership: async (): Promise<'claimed' | 'refused'> => {
+        claims++;
+        if (claims <= 2) {
+          // The older daemon's claim answers only after the replacement's
+          // client has been announced; its confirming claim refuses too.
+          if (claims === 1) await refusalGate;
+          return 'refused';
+        }
+        launching = true;
+        return 'claimed';
+      },
+      isLaunchingPeer: (): boolean => launching,
+      openCustodySession: () => {
+        opens++;
+        return Promise.resolve({
+          client: {
+            manifest: {
+              has: (kind: 'operations', name: string): boolean =>
+                kind === 'operations' && name === PROVISION,
+            },
+          },
+          signal: new AbortController().signal,
+        });
+      },
+      signal: owner.signal,
+      delay: (): Promise<void> => Promise.resolve(),
+      warn: (): void => undefined,
+    };
+    const older = ensureCloudAccountPeerSession(onDaemon('epoch-a'), deps);
+    const replacementClient = onDaemon('epoch-b');
+    const replacement = ensureCloudAccountPeerSession(replacementClient, deps);
+    releaseRefusal();
+    await expect(older).resolves.toBe('not_peer');
+    // The replacement re-evaluates for its own daemon once the older round
+    // settles, and is claimed.
+    await expect(replacement).resolves.toBe('custody_open');
+    expect(claims).toBe(3);
+    // The same replacement client, announced again, is never answered from
+    // the older daemon's refusal.
+    await expect(
+      ensureCloudAccountPeerSession(replacementClient, deps),
+    ).resolves.toBe('custody_open');
+    expect(claims).toBe(3);
+    expect(opens).toBe(1);
+    owner.abort();
+  });
+
+  it("claims a replacement daemon with a fresh owner attach, not the old daemon's cached refusal (Run 5)", async () => {
+    const onDaemon = (
+      daemonEpoch: string,
+    ): Parameters<typeof ensureCloudAccountPeerSession>[0] => ({
+      client: {
+        identity: { daemonEpoch },
+        manifest: {
+          has: (): boolean => false,
+        },
+      },
+    });
+    // The owner connection reuses a failed setup for one second unless the
+    // caller asks to probe again: the running daemon is the replacement by
+    // now, but a reused failure still answers the old daemon's refusal.
+    let running = 'epoch-a';
+    let cachedRefusal = false;
+    const attaches: string[] = [];
+    let launching = false;
+    const owner = new AbortController();
+    const deps: Deps = {
+      claimOwnership: (options?: {
+        readonly fresh?: boolean;
+      }): Promise<'claimed' | 'refused'> => {
+        if (cachedRefusal && options?.fresh !== true)
+          return Promise.resolve('refused');
+        attaches.push(running);
+        if (running === 'epoch-a') {
+          cachedRefusal = true;
+          return Promise.resolve('refused');
+        }
+        cachedRefusal = false;
+        launching = true;
+        return Promise.resolve('claimed');
+      },
+      isLaunchingPeer: (): boolean => launching,
+      openCustodySession: () =>
+        Promise.resolve({
+          client: {
+            manifest: {
+              has: (kind: 'operations', name: string): boolean =>
+                kind === 'operations' && name === PROVISION,
+            },
+          },
+          signal: new AbortController().signal,
+        }),
+      signal: owner.signal,
+      delay: (): Promise<void> => Promise.resolve(),
+      warn: (): void => undefined,
+    };
+    await expect(
+      ensureCloudAccountPeerSession(onDaemon('epoch-a'), deps),
+    ).resolves.toBe('not_peer');
+    // Another launcher replaces the daemon inside the reuse window.
+    running = 'epoch-b';
+    const replacementClient = onDaemon('epoch-b');
+    await expect(
+      ensureCloudAccountPeerSession(replacementClient, deps),
+    ).resolves.toBe('custody_open');
+    // The refusal was confirmed by a second fresh attach to the old daemon.
+    expect(attaches).toEqual(['epoch-a', 'epoch-a', 'epoch-b']);
+    // The same replacement client is never answered not_peer afterwards.
+    await expect(
+      ensureCloudAccountPeerSession(replacementClient, deps),
+    ).resolves.toBe('custody_open');
+    owner.abort();
+  });
+
+  describe('through the real owner connection service (Run 6)', () => {
+    class RefusedForGood extends Error {}
+    class Unreachable extends Error {}
+    const ownerCaller = {
+      principalId: 'electron-main',
+      clientInstanceId: 'daemon-pipeline-owner',
+      authorityId: 'authority-1',
+      interfaceKind: 'desktop' as const,
+      grants: [],
+    };
+    const onDaemon = (
+      daemonEpoch: string,
+    ): Parameters<typeof ensureCloudAccountPeerSession>[0] => ({
+      client: {
+        identity: { daemonEpoch },
+        manifest: {
+          has: (): boolean => false,
+        },
+      },
+    });
+
+    function owners(gate?: Promise<void>): {
+      readonly attaches: string[];
+      readonly setRunning: (daemon: string) => void;
+      readonly independent: () => Promise<unknown>;
+      readonly deps: Deps;
+      readonly owner: AbortController;
+    } {
+      let running = 'daemon-a';
+      const attaches: string[] = [];
+      let gated = gate;
+      // The owner connection the app shares: a failed setup is reused for
+      // one second unless a caller asks to probe again.
+      const service = createElectronDaemonConnectionService<never>({
+        enabled: true,
+        authorityId: 'authority-1',
+        attach: async (): Promise<never> => {
+          const daemon = running;
+          attaches.push(daemon);
+          if (gated) {
+            const wait = gated;
+            gated = undefined;
+            await wait;
+          }
+          // The old daemon refuses this app's owner proof; the replacement
+          // is claimable but not answering yet.
+          throw daemon === 'daemon-a'
+            ? new RefusedForGood('owner proof refused')
+            : new Unreachable('replacement still starting');
+        },
+      });
+      const lifetime = new AbortController();
+      const owner = new AbortController();
+      return {
+        attaches,
+        setRunning: (daemon: string): void => {
+          running = daemon;
+        },
+        // Another owner caller (a pipeline step) sharing the same session.
+        independent: () =>
+          service.get(ownerCaller, lifetime.signal).catch(() => undefined),
+        deps: {
+          // The production adapter over the same shared owner service.
+          claimOwnership: createCloudAccountOwnerClaim({
+            getOwnerSession: (options) =>
+              service.get(ownerCaller, lifetime.signal, options),
+            isRefusedForGood: (error) => error instanceof RefusedForGood,
+          }),
+          isLaunchingPeer: (): boolean => false,
+          openCustodySession: () => Promise.reject(new Error('not reached')),
+          signal: owner.signal,
+          delay: (): Promise<void> => Promise.resolve(),
+          warn: (): void => undefined,
+        },
+        owner,
+      };
+    }
+
+    it('does not take a refusal another owner caller cached for the old daemon as the replacement daemon answer', async () => {
+      const h = owners();
+      await h.independent();
+      expect(h.attaches).toEqual(['daemon-a']);
+      // Another launcher replaced the daemon inside the reuse window.
+      h.setRunning('daemon-b');
+      const replacement = onDaemon('epoch-b');
+      await expect(
+        ensureCloudAccountPeerSession(replacement, h.deps),
+      ).resolves.not.toBe('not_peer');
+      // The custody claim attached to the replacement itself.
+      expect(h.attaches[1]).toBe('daemon-b');
+      await expect(
+        ensureCloudAccountPeerSession(replacement, h.deps),
+      ).resolves.not.toBe('not_peer');
+      h.owner.abort();
+    });
+
+    it('does not take the refusal of an attach still pending to the old daemon as the replacement daemon answer', async () => {
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const h = owners(gate);
+      const pending = h.independent();
+      // That attach reaches the old daemon and is held there.
+      for (let i = 0; i < 50 && h.attaches.length === 0; i++)
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(h.attaches).toEqual(['daemon-a']);
+      // The replacement's client is announced while that attach is pending.
+      h.setRunning('daemon-b');
+      const replacement = onDaemon('epoch-b');
+      const judged = ensureCloudAccountPeerSession(replacement, h.deps);
+      release();
+      await pending;
+      await expect(judged).resolves.not.toBe('not_peer');
+      expect(h.attaches[0]).toBe('daemon-a');
+      expect(h.attaches).toContain('daemon-b');
+      await expect(
+        ensureCloudAccountPeerSession(replacement, h.deps),
+      ).resolves.not.toBe('not_peer');
+      h.owner.abort();
+    });
+  });
+});
+
+describe('daemon account admission tells a refusal from an unsettled reconciliation (CAN-9913 R-D6)', () => {
+  /*
+   * admissionIdentity answers undefined both when the daemon definitely does
+   * not serve this app's sign-in and when reconciliation never settled. The
+   * MCP account route runs main's own call only on the first: admissionRefused
+   * reads the session owner's recorded outcome, sending and writing nothing.
+   */
+  const endpointAuthority = cloudAccountEndpointAuthority({
+    baseUrl: 'https://cloud.example.test',
+    wellKnownNamespace: 'canopy',
+    apiNamespace: 'desktop-app',
+  });
+  const SAVED = '2026-11-01T00:00:00.000Z';
+  const mine = {
+    apiKey: 'csk-mine',
+    serverApiKeyId: 'key-mine',
+    createdAt: SAVED,
+    updatedAt: SAVED,
+  };
+  const other = { ...mine, apiKey: 'csk-other', serverApiKeyId: 'key-other' };
+  const digest = (apiKey: string): string =>
+    createHash('sha256').update(apiKey, 'utf8').digest('hex');
+  const view = (
+    over: Partial<CloudAccountCustodyView> = {},
+  ): CloudAccountCustodyView => ({
+    endpointAuthority,
+    state: 'inactive',
+    credentialGeneration: 0,
+    credentialDigest: null,
+    sessionExpired: false,
+    entry: null,
+    ...over,
+  });
+  const holding = (
+    entry: typeof mine,
+    credentialGeneration: number,
+  ): CloudAccountCustodyView => {
+    const { apiKey, ...redacted } = entry;
+    return view({
+      state: 'active',
+      credentialGeneration,
+      credentialDigest: digest(apiKey),
+      entry: redacted,
+    });
+  };
+
+  /** A daemon session whose custody answers the test scripts. */
+  function daemon(
+    script: {
+      readonly custody: () => Promise<CloudAccountCustodyView>;
+      readonly provision?: (
+        params: CoreCloudAccountProvisionParams,
+      ) => Promise<CoreCloudAccountProvisionResult>;
+    },
+    leaseState = 'active',
+  ): {
+    readonly session: DaemonCloudAccountSession;
+    readonly client: DaemonCloudAccountClient;
+    readonly provisions: jest.Mock;
+    readonly end: () => void;
+  } {
+    const lifetime = new AbortController();
+    const provisions = jest.fn(
+      (params: CoreCloudAccountProvisionParams) =>
+        script.provision?.(params) ??
+        Promise.reject(new Error('unexpected provision')),
+    );
+    const client: DaemonCloudAccountClient = {
+      signal: lifetime.signal,
+      query: () => script.custody(),
+      instruction: (_name, params) => provisions(params),
+    };
+    return {
+      session: {
+        signal: lifetime.signal,
+        client,
+        lease: { state: leaseState, lease: { leaseId: 'lease-1' } },
+      },
+      client,
+      provisions,
+      end: () => lifetime.abort(),
+    };
+  }
+
+  async function admission(
+    current: typeof mine | null,
+    script: Parameters<typeof daemon>[0],
+    leaseState?: string,
+  ): Promise<{
+    identity: string | undefined;
+    refused: boolean;
+    provisions: jest.Mock;
+  }> {
+    const route = createDaemonCloudAccountRoute({
+      endpointAuthority: () => endpointAuthority,
+      selected: true,
+      current: () => Promise.resolve(current),
+    });
+    const fake = daemon(script, leaseState);
+    try {
+      route.observe(fake.session);
+      const identity = await route.admissionIdentity(fake.client);
+      return {
+        identity,
+        refused: route.admissionRefused(fake.client),
+        provisions: fake.provisions,
+      };
+    } finally {
+      fake.end();
+    }
+  }
+
+  it('a custody read that fails leaves admission unsettled, not refused', async () => {
+    await expect(
+      admission(mine, {
+        custody: () => Promise.reject(new Error('custody read failed')),
+      }),
+    ).resolves.toMatchObject({ identity: undefined, refused: false });
+  });
+
+  it('unavailable custody (locked or unreadable storage) leaves admission unsettled, not refused', async () => {
+    await expect(
+      admission(mine, {
+        custody: () => Promise.resolve(view({ state: 'unavailable' })),
+      }),
+    ).resolves.toMatchObject({ identity: undefined, refused: false });
+  });
+
+  it('a lease that is not active leaves admission unsettled, not refused', async () => {
+    await expect(
+      admission(
+        mine,
+        { custody: () => Promise.resolve(holding(mine, 1)) },
+        'recovering',
+      ),
+    ).resolves.toMatchObject({ identity: undefined, refused: false });
+  });
+
+  it('admission still pending when its 10 s budget ends is unsettled, not refused (R-E2)', async () => {
+    // The daemon's verification outlives the launch budget: custody never
+    // answers, and the budget's timer is the one that fires.
+    const budget = new AbortController();
+    const timeout = jest
+      .spyOn(AbortSignal, 'timeout')
+      .mockImplementationOnce(() => budget.signal);
+    try {
+      const route = createDaemonCloudAccountRoute({
+        endpointAuthority: () => endpointAuthority,
+        selected: true,
+        current: () => Promise.resolve(mine),
+      });
+      const fake = daemon({ custody: () => new Promise(() => undefined) });
+      try {
+        route.observe(fake.session);
+        const identity = route.admissionIdentity(fake.client);
+        expect(timeout).toHaveBeenCalledWith(10_000);
+        budget.abort();
+        await expect(identity).resolves.toBeUndefined();
+        expect(route.admissionRefused(fake.client)).toBe(false);
+      } finally {
+        fake.end();
+      }
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
+  it("a daemon reconciled to another client's newer sign-in is a definite refusal", async () => {
+    await expect(
+      admission(mine, {
+        custody: () => Promise.resolve(view()),
+        provision: () =>
+          Promise.resolve({ status: 'superseded', custody: holding(other, 1) }),
+      }),
+    ).resolves.toMatchObject({ identity: undefined, refused: true });
+  });
+
+  it('a signed-out app is a definite refusal', async () => {
+    await expect(
+      admission(null, { custody: () => Promise.resolve(view()) }),
+    ).resolves.toMatchObject({ identity: undefined, refused: true });
+  });
+
+  it('a daemon that holds the sign-in admits it, and that is no refusal', async () => {
+    await expect(
+      admission(mine, {
+        custody: () => Promise.resolve(holding(mine, 1)),
+        provision: () =>
+          Promise.resolve({ status: 'unchanged', custody: holding(mine, 1) }),
+      }),
+    ).resolves.toMatchObject({ identity: 'key-mine', refused: false });
+  });
+
+  it('reading the outcome sends nothing to the daemon', async () => {
+    const route = createDaemonCloudAccountRoute({
+      endpointAuthority: () => endpointAuthority,
+      selected: true,
+      current: () => Promise.resolve(mine),
+    });
+    const custody = jest.fn(() => Promise.resolve(holding(mine, 1)));
+    const fake = daemon({
+      custody,
+      provision: () =>
+        Promise.resolve({ status: 'unchanged', custody: holding(mine, 1) }),
+    });
+    try {
+      route.observe(fake.session);
+      await route.idle();
+      const [reads, writes] = [
+        custody.mock.calls.length,
+        fake.provisions.mock.calls.length,
+      ];
+      expect(route.admissionRefused(fake.client)).toBe(false);
+      expect(route.admissionRefused(fake.client)).toBe(false);
+      expect([
+        custody.mock.calls.length,
+        fake.provisions.mock.calls.length,
+      ]).toEqual([reads, writes]);
+    } finally {
+      fake.end();
+    }
+  });
+});
+
+/**
+ * CAN-9913 PR 7.11aq: shared plugins fail closed on a pre-send daemon outage.
+ *
+ * With the daemon selected (macOS, Linux and Windows), a call from this
+ * computer's own window that the daemon could not take before anything was
+ * sent (latched, host or connection unreachable, a lapsed lease, or a read
+ * whose session dropped) refuses as a code-free, retryable `unavailable`.
+ * Nothing runs in process and main's cloud credential is never used. Remote
+ * Control bridge senders and callers without a sender keep the in-process
+ * path, as do signed out, the daemon's typed refusals, another data root and
+ * an op the daemon doesn't offer. A write the daemon may have sent is never
+ * run again.
+ */
+describe('shared plugins fail closed on a pre-send daemon outage (CAN-9913 7.11aq)', () => {
+  type AqHandler = (event: unknown, ...args: unknown[]) => Promise<unknown>;
+  const aqState: {
+    platform: PlatformOperatingSystem;
+    latched: boolean;
+    hostDown: boolean;
+    connectionDown: boolean;
+    dataRoot: string | null;
+    advertised: boolean;
+    account: string | null;
+    lanes: boolean;
+    realPreflight: boolean;
+    send: (op: string, params: unknown) => Promise<unknown>;
+    clientAbort: AbortController;
+  } = {
+    platform: 'darwin',
+    latched: false,
+    hostDown: false,
+    connectionDown: false,
+    dataRoot: null,
+    advertised: true,
+    account: 'acct-1',
+    lanes: false,
+    realPreflight: false,
+    send: () => Promise.resolve(undefined),
+    clientAbort: new AbortController(),
+  };
+  /** Main's in-process cloud client and credential binding: must stay at 0. */
+  const aqCloud = {
+    json: jest.fn<Promise<unknown>, unknown[]>(),
+    conditional: jest.fn<Promise<unknown>, unknown[]>(),
+    noContent: jest.fn<Promise<unknown>, unknown[]>(),
+    binding: jest.fn<void, []>(),
+    /** Main's authenticated capability check (`plugins-crud-v1`). */
+    preflight: jest.fn<void, []>(),
+  };
+  const aqNoteFallback = jest.fn<void, unknown[]>();
+  /** A window call's gate (main's capability check), as the handlers pass it. */
+  const aqGate = jest.fn<Promise<void>, []>(() => Promise.resolve());
+  const aqWriteSent = jest.fn<void, []>();
+  const AQ_RC_SENDER_ID = 99;
+
+  /** The modules the route and handlers see, mocked for this describe only. */
+  const AQ_MOCKS: ReadonlyArray<[string, () => unknown]> = [
+    [
+      '@canopy/core-platform',
+      () => ({
+        ...jest.requireActual<object>('@canopy/core-platform'),
+        hostPlatformOperatingSystem: (): PlatformOperatingSystem =>
+          aqState.platform,
+      }),
+    ],
+    [
+      '../remote-control/host/bridge-window',
+      () => ({
+        ...jest.requireActual<object>('../remote-control/host/bridge-window'),
+        isRemoteBridgeSender: (sender: { id: number }): boolean =>
+          sender.id === AQ_RC_SENDER_ID,
+      }),
+    ],
+    [
+      '../canopy-runtime/electron-daemon-health',
+      () => ({
+        ...jest.requireActual<object>(
+          '../canopy-runtime/electron-daemon-health',
+        ),
+        getElectronDaemonHealth: (): object => ({
+          isLatched: (): boolean => aqState.latched,
+          setConsumerEnabled: (): void => undefined,
+          noteFallback: aqNoteFallback,
+        }),
+      }),
+    ],
+    [
+      '../canopy-runtime/electron-daemon-access',
+      () => {
+        const { markUnreachable } = jest.requireActual<{
+          markUnreachable: (error: unknown, reason: string) => Error;
+        }>('../canopy-runtime/electron-daemon-connection');
+        const { getDataDir } = jest.requireActual<{ getDataDir: () => string }>(
+          '../lib/paths',
+        );
+        return {
+          ...jest.requireActual<object>(
+            '../canopy-runtime/electron-daemon-access',
+          ),
+          getElectronDaemonFilesContext: (): Promise<object> =>
+            aqState.hostDown
+              ? Promise.reject(new Error('host down'))
+              : Promise.resolve({
+                  canonicalDataRoot: aqState.dataRoot ?? getDataDir(),
+                  authorityId: 'authority-1',
+                }),
+          getElectronDaemonConnections: (): object => ({
+            get: (): Promise<object> =>
+              aqState.connectionDown
+                ? Promise.reject(
+                    markUnreachable(
+                      new Error('socket closed'),
+                      'connection_lost',
+                    ),
+                  )
+                : Promise.resolve({
+                    signal: aqState.clientAbort.signal,
+                    client: {
+                      signal: aqState.clientAbort.signal,
+                      manifest: { has: (): boolean => aqState.advertised },
+                      query: (op: string, params: unknown): Promise<unknown> =>
+                        aqState.send(op, params),
+                      instruction: (
+                        op: string,
+                        params: unknown,
+                      ): Promise<unknown> => aqState.send(op, params),
+                    },
+                  }),
+          }),
+        };
+      },
+    ],
+    [
+      '../canopy-runtime/electron-daemon-runtime-client',
+      () => ({
+        ...jest.requireActual<object>(
+          '../canopy-runtime/electron-daemon-runtime-client',
+        ),
+        getDaemonDomainRoute: (): undefined => undefined,
+      }),
+    ],
+    [
+      '../lib/canopy-cloud-account-store',
+      () => ({
+        ...jest.requireActual<object>('../lib/canopy-cloud-account-store'),
+        peekCanopyCloudAccountId: (): string | null => aqState.account,
+        loadCanopyCloudAccount: (): Promise<object | null> =>
+          Promise.resolve(
+            aqState.account ? { account: { id: aqState.account } } : null,
+          ),
+      }),
+    ],
+    [
+      '../canopy-cloud/cloud-write-tracking',
+      () => ({
+        ...jest.requireActual<object>('../canopy-cloud/cloud-write-tracking'),
+        noteCloudWriteSent: (): void => aqWriteSent(),
+      }),
+    ],
+    [
+      '../canopy-cloud/client',
+      (): object => {
+        const actual = jest.requireActual<{
+          assertCanopyCloudCapability: (...args: unknown[]) => Promise<void>;
+        }>('../canopy-cloud/client');
+        return {
+          ...actual,
+          // Counted; with `realPreflight` it is main's real, uncached check.
+          assertCanopyCloudCapability: (...args: unknown[]): Promise<void> => {
+            aqCloud.preflight();
+            return aqState.realPreflight
+              ? actual.assertCanopyCloudCapability(...args)
+              : Promise.resolve();
+          },
+          requestCanopyCloudJson: (...args: unknown[]): Promise<unknown> =>
+            aqCloud.json(...args),
+          requestCanopyCloudJsonConditional: (
+            ...args: unknown[]
+          ): Promise<unknown> => aqCloud.conditional(...args),
+          requestCanopyCloudNoContent: (...args: unknown[]): Promise<unknown> =>
+            aqCloud.noContent(...args),
+          runWithCanopyCloudAccountBinding: (
+            _account: string | null,
+            _changed: unknown,
+            run: () => Promise<unknown>,
+          ): Promise<unknown> => {
+            aqCloud.binding();
+            return run();
+          },
+        };
+      },
+    ],
+    [
+      '../plugins/workspace-template-authoring',
+      () => ({
+        reviewedSharedPluginRef: (ref: unknown): Promise<unknown> =>
+          Promise.resolve(ref),
+        pluginShareLinkUpToDate: (): Promise<boolean> => Promise.resolve(true),
+      }),
+    ],
+    [
+      '../lib/resource-context',
+      () => ({
+        ...jest.requireActual<object>('../lib/resource-context'),
+        resourceContextEnabled: (): boolean => aqState.lanes,
+        resourceContextSnapshot: (): Promise<string> =>
+          Promise.resolve('snapshot-1'),
+        assertResourceContextSnapshot: (): Promise<void> => Promise.resolve(),
+        assertResourceContext: (): Promise<void> => Promise.resolve(),
+      }),
+    ],
+    [
+      '../lib/workspace-context-service',
+      () => ({
+        ...jest.requireActual<object>('../lib/workspace-context-service'),
+        getWorkspaceContextService: (): object => ({
+          accountEpoch: (): number => 1,
+          personalOrganizationId: (): null => null,
+          getState: (): object => ({
+            context: { kind: 'personal' },
+            revision: 1,
+            organizations: [],
+            ready: true,
+          }),
+        }),
+      }),
+    ],
+  ];
+  const PLATFORMS: PlatformOperatingSystem[] = ['darwin', 'linux', 'win32'];
+  const OUTAGE =
+    "The app's background service is unavailable. Try again in a moment.";
+  const WINDOW = { sender: { id: 7 } };
+  const REMOTE = { sender: { id: AQ_RC_SENDER_ID } };
+
+  const REF = {
+    type: 'plugin',
+    marketplace: { type: 'github', repo: 'acme/plugins' },
+    plugin_name: 'alpha',
+  };
+  const DETAIL = {
+    externalId: 'p1',
+    refKey: 'github:acme/plugins::alpha',
+    ref: REF,
+    name: 'alpha',
+    description: null,
+    marketplaceOrigin: 'github:acme/plugins',
+    shareScope: 'private',
+    owner: { type: 'user', id: 'user-1', name: 'Alice' },
+    createdBy: { id: 'user-1', name: 'Alice' },
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+  };
+
+  type RouteCall = (
+    inProcess: () => Promise<string>,
+    windowGate: (() => Promise<void>) | undefined,
+  ) => Promise<unknown>;
+  type Routed = (
+    params: unknown,
+    inProcess: () => Promise<string>,
+    ...rest: unknown[]
+  ) => Promise<unknown>;
+  type AqRoutes = Record<
+    | 'daemonPluginSharedList'
+    | 'daemonPluginSharedGet'
+    | 'daemonPluginSharedCreate'
+    | 'daemonPluginSharedUpdate'
+    | 'daemonPluginSharedDelete'
+    | 'daemonPluginSharedPublishToPublic'
+    | 'daemonPluginSharedRevokePublic',
+    Routed
+  >;
+  let r: AqRoutes;
+  let AqClientError: typeof CanopyClientErrorType;
+  /** Each op's export, called as a window would call it (flag last). */
+  const ROUTES: ReadonlyArray<[string, boolean, RouteCall]> = [
+    [
+      'core.catalog.plugin.shared.list',
+      false,
+      (run, f) => r.daemonPluginSharedList({}, run, f),
+    ],
+    [
+      'core.catalog.plugin.shared.get',
+      false,
+      (run, f) => r.daemonPluginSharedGet({ remoteId: 'p1' }, run, f),
+    ],
+    [
+      'core.catalog.plugin.shared.create',
+      true,
+      (run, f) =>
+        r.daemonPluginSharedCreate({ ref: REF, name: 'alpha' }, run, f),
+    ],
+    [
+      'core.catalog.plugin.shared.update',
+      true,
+      (run, f) =>
+        r.daemonPluginSharedUpdate(
+          { remoteId: 'p1', ref: REF, name: 'alpha' },
+          run,
+          undefined,
+          f,
+        ),
+    ],
+    [
+      'core.catalog.plugin.shared.delete',
+      true,
+      (run, f) =>
+        r.daemonPluginSharedDelete({ remoteId: 'p1' }, run, undefined, f),
+    ],
+    [
+      'core.catalog.plugin.shared.publishToPublic',
+      true,
+      (run, f) =>
+        r.daemonPluginSharedPublishToPublic(
+          { remoteId: 'p1' },
+          run,
+          undefined,
+          f,
+        ),
+    ],
+    [
+      'core.catalog.plugin.shared.revokePublic',
+      true,
+      (run, f) =>
+        r.daemonPluginSharedRevokePublic({ remoteId: 'p1' }, run, undefined, f),
+    ],
+  ];
+
+  const leaseLapsed = (): Promise<never> =>
+    Promise.reject(
+      new AqClientError({
+        kind: 'not_found',
+        message: DAEMON_LEASE_REQUIRED_MESSAGE,
+        retry: { kind: 'never' },
+      }),
+    );
+  const declined =
+    (kind: string, code: `core.${string}.${string}`) => (): Promise<never> =>
+      Promise.reject(
+        new AqClientError({
+          kind: kind as 'failed_precondition',
+          code,
+          message: 'declined',
+          retry: { kind: 'never' },
+        }),
+      );
+
+  /** Each pre-send outage a window's call must refuse. */
+  const OUTAGES: ReadonlyArray<[string, () => void]> = [
+    ['latched', () => (aqState.latched = true)],
+    ['host unreachable', () => (aqState.hostDown = true)],
+    ['connection unreachable', () => (aqState.connectionDown = true)],
+    ['lease lapsed', () => (aqState.send = leaseLapsed)],
+  ];
+
+  function reset(platform: PlatformOperatingSystem = 'darwin'): void {
+    Object.assign(aqState, {
+      platform,
+      latched: false,
+      hostDown: false,
+      connectionDown: false,
+      dataRoot: null,
+      advertised: true,
+      account: 'acct-1',
+      lanes: false,
+      realPreflight: false,
+      send: () => Promise.resolve(undefined),
+      clientAbort: new AbortController(),
+    });
+    for (const fn of Object.values(aqCloud)) fn.mockReset();
+    aqCloud.json.mockRejectedValue(new Error('in-process cloud call'));
+    aqCloud.conditional.mockRejectedValue(new Error('in-process cloud call'));
+    aqCloud.noContent.mockRejectedValue(new Error('in-process cloud call'));
+    aqNoteFallback.mockReset();
+    aqGate.mockClear();
+    aqWriteSent.mockReset();
+  }
+
+  function expectNoMainCredential(): void {
+    expect(aqCloud.binding).not.toHaveBeenCalled();
+    expect(aqCloud.json).not.toHaveBeenCalled();
+    expect(aqCloud.conditional).not.toHaveBeenCalled();
+    expect(aqCloud.noContent).not.toHaveBeenCalled();
+  }
+
+  async function expectOutage(call: Promise<unknown>): Promise<void> {
+    const error: unknown = await call.then(
+      () => new Error('expected the call to refuse'),
+      (cause: unknown) => cause,
+    );
+    expect(error).toMatchObject({
+      message: OUTAGE,
+      payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+    });
+    expect(
+      (error as { payload: { code?: string } }).payload.code,
+    ).toBeUndefined();
+  }
+
+  beforeAll(async () => {
+    await jest.isolateModulesAsync(async () => {
+      for (const [path, factory] of AQ_MOCKS) jest.doMock(path, factory);
+      r =
+        (await import('../lib/daemon-plugin-shared-route')) as unknown as AqRoutes;
+      // The route's own error class, from this registry, so its instanceof
+      // checks see the daemon's typed refusals.
+      ({ CanopyClientError: AqClientError } =
+        await import('@canopy/core-client'));
+      (await import('../plugins/plugin-handlers')).registerPluginHandlers();
+    });
+  });
+  afterAll(() => {
+    for (const [path] of AQ_MOCKS) jest.dontMock(path);
+  });
+  beforeEach(() => reset());
+
+  describe.each(PLATFORMS)('route on %s', (platform) => {
+    beforeEach(() => reset(platform));
+
+    it.each(
+      ROUTES.flatMap(([op, write, call]) =>
+        OUTAGES.map(([outage, arm]) => [op, outage, write, call, arm] as const),
+      ),
+    )(
+      '%s, %s: a window call refuses as retryable unavailable',
+      async (_op, outage, _write, call, arm) => {
+        arm();
+        const inProcess = jest.fn(() => Promise.resolve('in-process'));
+        await expectOutage(call(inProcess, aqGate));
+        expect(inProcess).not.toHaveBeenCalled();
+        // The gate runs only once the daemon has admitted the call: a lease
+        // refused at send is the only outage that gets that far.
+        expect(aqGate).toHaveBeenCalledTimes(outage === 'lease lapsed' ? 1 : 0);
+        expectNoMainCredential();
+      },
+    );
+
+    it.each(ROUTES.filter(([, write]) => !write))(
+      '%s: a read whose session dropped after send refuses',
+      async (_op, _write, call) => {
+        aqState.send = (): Promise<never> => {
+          aqState.clientAbort.abort();
+          return Promise.reject(new Error('session closed'));
+        };
+        const inProcess = jest.fn(() => Promise.resolve('in-process'));
+        await expectOutage(call(inProcess, aqGate));
+        expect(inProcess).not.toHaveBeenCalled();
+        expectNoMainCredential();
+      },
+    );
+
+    it.each(ROUTES.filter(([, write]) => write))(
+      '%s: a write the daemon may have sent is never run again (control)',
+      async (_op, _write, call) => {
+        aqState.send = (): Promise<never> =>
+          Promise.reject(new Error('socket reset'));
+        const inProcess = jest.fn(() => Promise.resolve('in-process'));
+        await expect(call(inProcess, aqGate)).rejects.toThrow('socket reset');
+        expect(inProcess).not.toHaveBeenCalled();
+        expect(aqWriteSent).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each(ROUTES)(
+      '%s: a reachable daemon still routes (control)',
+      async (_op, _write, call) => {
+        aqState.send = (): Promise<unknown> => Promise.resolve({ ok: true });
+        const inProcess = jest.fn(() => Promise.resolve('in-process'));
+        await expect(call(inProcess, aqGate)).resolves.toEqual({
+          routed: true,
+          result: { ok: true },
+        });
+        expect(inProcess).not.toHaveBeenCalled();
+        expect(aqGate).toHaveBeenCalledTimes(1);
+        expectNoMainCredential();
+      },
+    );
+
+    it.each(ROUTES)(
+      '%s: without the flag an outage keeps the in-process path (control)',
+      async (_op, _write, call) => {
+        aqState.connectionDown = true;
+        const inProcess = jest.fn(() => Promise.resolve('in-process'));
+        await expect(call(inProcess, undefined)).resolves.toEqual({
+          routed: false,
+          result: 'in-process',
+        });
+      },
+    );
+  });
+
+  const CONTROLS: ReadonlyArray<[string, () => void]> = [
+    ['signed out', () => (aqState.account = null)],
+    [
+      'accountMismatch',
+      () =>
+        (aqState.send = declined(
+          'failed_precondition',
+          'core.catalog.plugin.shared.accountMismatch',
+        )),
+    ],
+    [
+      'hostUnattached',
+      () =>
+        (aqState.send = declined(
+          'capability_unavailable',
+          'core.catalog.plugin.shared.hostUnattached',
+        )),
+    ],
+    ['another data root', () => (aqState.dataRoot = '/elsewhere')],
+    ['op not advertised', () => (aqState.advertised = false)],
+  ];
+  it.each(
+    ROUTES.flatMap(([op, , call]) =>
+      CONTROLS.map(([name, arm]) => [op, name, call, arm] as const),
+    ),
+  )(
+    '%s, %s: still runs in process for a window (control)',
+    async (_op, _name, call, arm) => {
+      arm();
+      const inProcess = jest.fn(() => Promise.resolve('in-process'));
+      await expect(call(inProcess, aqGate)).resolves.toEqual({
+        routed: false,
+        result: 'in-process',
+      });
+      expect(inProcess).toHaveBeenCalledTimes(1);
+      // A window's in-process run still checks capability first.
+      expect(aqGate).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  describe('IPC handlers', () => {
+    const handler = (channel: string): AqHandler => {
+      const found = handlers.get(channel) as AqHandler | undefined;
+      if (!found) throw new Error(`no handler for ${channel}`);
+      return found;
+    };
+    const CHANNELS: ReadonlyArray<[string, string, unknown]> = [
+      ['core.catalog.plugin.shared.list', PLUGINS_CHANNELS.SHARED_LIST, {}],
+      [
+        'core.catalog.plugin.shared.get',
+        PLUGINS_CHANNELS.SHARED_GET,
+        { remoteId: 'p1' },
+      ],
+      [
+        'core.catalog.plugin.shared.create',
+        PLUGINS_CHANNELS.SHARED_CREATE,
+        { ref: REF, name: 'alpha' },
+      ],
+      [
+        'core.catalog.plugin.shared.update',
+        PLUGINS_CHANNELS.SHARED_UPDATE,
+        { remoteId: 'p1', ref: REF, name: 'alpha' },
+      ],
+      [
+        'core.catalog.plugin.shared.delete',
+        PLUGINS_CHANNELS.SHARED_DELETE,
+        { remoteId: 'p1' },
+      ],
+      [
+        'core.catalog.plugin.shared.publishToPublic',
+        PLUGINS_CHANNELS.SHARED_PUBLIC_PUBLISH,
+        'p1',
+      ],
+      [
+        'core.catalog.plugin.shared.revokePublic',
+        PLUGINS_CHANNELS.SHARED_PUBLIC_REVOKE,
+        'p1',
+      ],
+    ];
+    const MUTATIONS = new Set([
+      'core.catalog.plugin.shared.create',
+      'core.catalog.plugin.shared.update',
+    ]);
+
+    describe.each(PLATFORMS)('on %s', (platform) => {
+      beforeEach(() => reset(platform));
+
+      it.each(CHANNELS)(
+        '%s: a window call fails closed with the retryable outage message',
+        async (op, channel, body) => {
+          aqState.connectionDown = true;
+          const result = (await handler(channel)(WINDOW, body)) as {
+            success: boolean;
+            error?: string;
+            failure?: unknown;
+          };
+          expect(result).toMatchObject({ success: false, error: OUTAGE });
+          if (MUTATIONS.has(op)) {
+            // Nothing was sent: a retryable failure that published nothing.
+            expect(result.failure).toMatchObject({
+              kind: 'connection',
+              commitState: 'not-committed',
+              retryable: true,
+            });
+          }
+          expectNoMainCredential();
+        },
+      );
+
+      it.each(
+        CHANNELS.flatMap(([op, channel, body]) =>
+          OUTAGES.slice(0, 3).map(
+            ([outage, arm]) => [op, outage, channel, body, arm] as const,
+          ),
+        ),
+      )(
+        "%s, %s: a window call refuses before main's capability check runs (unstubbed)",
+        async (_op, _outage, channel, body, arm) => {
+          aqState.realPreflight = true;
+          arm();
+          const result = await handler(channel)(WINDOW, body);
+          expect(result).toMatchObject({ success: false, error: OUTAGE });
+          // No authenticated capability discovery: the check never ran and
+          // nothing reached the network.
+          expect(aqCloud.preflight).not.toHaveBeenCalled();
+          expect(fetchSpy).not.toHaveBeenCalled();
+          expectNoMainCredential();
+        },
+      );
+
+      it.each(CHANNELS)(
+        '%s: a Remote Control call keeps the in-process path (control)',
+        async (_op, channel, body) => {
+          aqState.connectionDown = true;
+          await handler(channel)(REMOTE, body);
+          expect(aqCloud.binding).toHaveBeenCalled();
+        },
+      );
+
+      it.each(CHANNELS)(
+        '%s: a call with no sender keeps the in-process path (control)',
+        async (_op, channel, body) => {
+          aqState.connectionDown = true;
+          await handler(channel)({}, body);
+          expect(aqCloud.binding).toHaveBeenCalled();
+        },
+      );
+    });
+
+    it('a window list never shares an in-flight lane with a Remote Control list', async () => {
+      reset('win32');
+      aqState.lanes = true;
+      aqState.connectionDown = true;
+      aqCloud.conditional.mockImplementation(
+        () =>
+          new Promise((resolve) =>
+            setTimeout(
+              () =>
+                resolve({
+                  status: 'fresh',
+                  etag: null,
+                  body: { data: [DETAIL] },
+                }),
+              10,
+            ),
+          ),
+      );
+      const remote = handler(PLUGINS_CHANNELS.SHARED_LIST)(REMOTE, {});
+      const window = handler(PLUGINS_CHANNELS.SHARED_LIST)(WINDOW, {});
+      await expect(window).resolves.toMatchObject({
+        success: false,
+        error: OUTAGE,
+      });
+      await expect(remote).resolves.toMatchObject({ success: true });
+    });
+
+    it.each(PLATFORMS)(
+      "on %s with resource context, a window update's access read fails closed and nothing is written",
+      async (platform) => {
+        reset(platform);
+        aqState.lanes = true;
+        const sent: string[] = [];
+        aqState.send = (op: string): Promise<unknown> => {
+          sent.push(op);
+          return op.endsWith('.get') ? leaseLapsed() : Promise.resolve({});
+        };
+        const result = await handler(PLUGINS_CHANNELS.SHARED_UPDATE)(WINDOW, {
+          remoteId: 'p1',
+          ref: REF,
+          name: 'alpha',
+        });
+        expect(result).toMatchObject({
+          success: false,
+          error: OUTAGE,
+          failure: {
+            kind: 'connection',
+            stage: 'access',
+            commitState: 'not-committed',
+            retryable: true,
+          },
+        });
+        // Only the guard's read reached the daemon; the update was never sent.
+        expect(sent).toEqual(['core.catalog.plugin.shared.get']);
+        expect(aqWriteSent).not.toHaveBeenCalled();
+        expectNoMainCredential();
+      },
+    );
   });
 });

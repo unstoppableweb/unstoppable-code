@@ -6,7 +6,7 @@ import {
   withTransferStaging,
 } from '../lib/cowork-chat-transfer';
 import { readChatArchiveMetadata } from '../lib/chat-archives';
-import { migrateLegacyChatScope } from '../lib/legacy-chat-migration';
+import { migrateLegacyChatScope } from '../services/chat-state-v2-repository';
 import { ChatStateV2Backend } from '../services/chat-state-v2-backend';
 import { ChatStorageV2 } from '../lib/chat-storage-v2';
 import {
@@ -73,7 +73,10 @@ function legacyArchiveWorktreeId(projectId: string): string {
     ? APP_ADVISOR_WORKTREE_ID
     : COWORK_HOME_WORKTREE_ID;
 }
-import { generateChatSummary, type SummaryResult } from '../agents/utils';
+import {
+  generateChatSummary,
+  type SummaryResult,
+} from '@canopy/core-runtime/node/agent/session';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import { ensureCoworkHomeScaffold } from '../lib/chat-project-utils';
 import { isPathInside } from '../lib/path-safety';
@@ -102,6 +105,10 @@ import {
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import { getChatStateService } from '../services/chat-state-service';
 import {
+  readMcpServersBefore,
+  saveReturningChats,
+} from '../lib/inherited-plugin-defaults-normalization';
+import {
   createCoworkWorkspace,
   listCoworkWorkspacesAsChatProjects,
 } from '../lib/cowork-workspace-crud';
@@ -116,6 +123,7 @@ import {
   readArchiveSnapshot,
   readArchiveSummary,
 } from '../lib/standalone-history';
+import { readStandaloneHistoryArchive } from '@canopy/core-runtime/node/chat/history-archive';
 import {
   listHistoryChatIds,
   loadHistoryIndex,
@@ -125,6 +133,15 @@ import {
   buildDefaultStandaloneProjectFile,
   readStandaloneProjectFile,
 } from '../lib/standalone-project-state';
+import {
+  listBotHistoryOnDaemon,
+  routesBotChatRead,
+} from '../canopy-runtime/daemon-chat-archive-route';
+import {
+  evaluateStorageWrite,
+  STORAGE_OWNERSHIP,
+  type StorageOwnershipRow,
+} from '@canopy/core-runtime/storage';
 import { readStandaloneProjectMetadataFields } from '../lib/standalone-project-metadata';
 import { validateId } from '../lib/validation';
 import { chooseDirectoryForEvent } from '../lib/dialog-window';
@@ -615,56 +632,33 @@ async function getWorkspaceProjectFile(
 export async function readArchive(
   req: StandaloneArchiveReadRequest,
 ): Promise<StandaloneArchiveReadResponse> {
-  const snapshot = await readArchiveSnapshot(req.projectId, req.chatId, {
-    chatIds: [req.chatId],
-    pageOnly: true,
+  // Shared read (CAN-9199 S37); main's in-process storage is its port.
+  return readStandaloneHistoryArchive<PersistedChatTab>(req, {
+    workspaceId: resolveCoworkWorkspaceId,
+    archiveWorktreeId: legacyArchiveWorktreeId,
+    openSnapshot: (projectId, chatId) =>
+      readArchiveSnapshot(projectId, chatId, {
+        chatIds: [chatId],
+        pageOnly: true,
+      }),
+    readUnifiedArchive: async (workspaceId, worktreeId, chatId) =>
+      (
+        await readChatArchivesFile(workspaceId, worktreeId, {
+          chatIds: [chatId],
+          pageOnly: true,
+        })
+      ).archived.find((candidate) => candidate.tab.id === chatId) ?? null,
+    readSummary: readArchiveSummary,
   });
-  if (snapshot) {
-    return {
-      snapshot,
-      transcriptScope: {
-        projectId: req.projectId,
-        worktreeId: legacyArchiveWorktreeId(req.projectId),
-        chatId: req.chatId,
-        standaloneHistory: true,
-      },
-      summary: await readArchiveSummary(req.projectId, req.chatId),
-      legacySummaryOnly: false,
-    };
-  }
-  const unifiedArchives = await readChatArchivesFile(
-    resolveCoworkWorkspaceId(req.projectId),
-    legacyArchiveWorktreeId(req.projectId),
-    { chatIds: [req.chatId], pageOnly: true },
-  );
-  const entry = unifiedArchives.archived.find(
-    (candidate) => candidate.tab.id === req.chatId,
-  );
-  return {
-    transcriptScope: {
-      projectId: resolveCoworkWorkspaceId(req.projectId),
-      worktreeId: legacyArchiveWorktreeId(req.projectId),
-      chatId: req.chatId,
-    },
-    snapshot: entry
-      ? {
-          version: 1,
-          projectId: req.projectId,
-          chatId: req.chatId,
-          archivedAt: entry.archivedAt,
-          tab: entry.tab,
-        }
-      : null,
-    summary:
-      entry?.tab.description ??
-      (await readArchiveSummary(req.projectId, req.chatId)),
-    legacySummaryOnly: entry === undefined,
-  };
 }
 
 async function resumeArchive(
   req: StandaloneArchiveResumeRequest,
 ): Promise<StandaloneArchiveResumeResponse> {
+  // Before the archive: the defaults its chat ran under (CAN-7661).
+  const before = await readMcpServersBefore(
+    resolveCoworkWorkspaceId(req.projectId),
+  );
   const historySnapshot = await readArchiveSnapshot(req.projectId, req.chatId);
   const unifiedArchives = historySnapshot
     ? null
@@ -709,7 +703,7 @@ async function resumeArchive(
         { inlineDelegationChildren: true },
       );
   }
-  const tab = sanitizeResumedTab(
+  const resumed = sanitizeResumedTab(
     {
       ...snapshotTab,
       messages,
@@ -719,42 +713,57 @@ async function resumeArchive(
     },
     req.mode,
   );
-  if (req.destinationEntryId) {
-    // Install the resumed tab into the destination work entry's canonical
-    // scope. Durable chat state is main-owned: the renderer only displays the
-    // response and must never persist the snapshot itself.
-    validateId(req.destinationEntryId, 'destinationEntryId');
-    const scope = {
-      projectId: resolveCoworkWorkspaceId(req.projectId),
-      worktreeId: req.destinationEntryId,
-    };
-    const service = getChatStateService();
-    const current = await service.getCompatibilityTabs(scope);
-    if (!current.tabs.some((candidate) => candidate.id === tab.id)) {
-      const activeTab = current.tabs.find(
-        (candidate) => candidate.id === current.activeTabId,
-      );
-      const replaceEmptyStarter =
-        activeTab !== undefined &&
-        (activeTab.kind ?? 'chat') === 'chat' &&
-        (activeTab.transcript?.messageCount ?? activeTab.messages.length) === 0;
-      const tabs = replaceEmptyStarter
-        ? current.tabs.map((candidate) =>
-            candidate.id === activeTab.id ? tab : candidate,
-          )
-        : [...current.tabs, tab];
-      await service.replaceCompatibilityTabs(
-        scope,
-        { ...current, version: 1, tabs, activeTabId: tab.id },
-        {
-          changedTabIds: [tab.id],
-          removedTabIds: replaceEmptyStarter ? [activeTab.id] : [],
-          activeTabId: tab.id,
-        },
-      );
+  const install = async (
+    keep: (tab: PersistedChatTab) => PersistedChatTab,
+  ): Promise<StandaloneArchiveResumeResponse> => {
+    const tab = keep(resumed);
+    if (req.destinationEntryId) {
+      // Install the resumed tab into the destination work entry's canonical
+      // scope. Durable chat state is main-owned: the renderer only displays the
+      // response and must never persist the snapshot itself.
+      validateId(req.destinationEntryId, 'destinationEntryId');
+      const scope = {
+        projectId: resolveCoworkWorkspaceId(req.projectId),
+        worktreeId: req.destinationEntryId,
+      };
+      const service = getChatStateService();
+      const current = await service.getCompatibilityTabs(scope);
+      if (!current.tabs.some((candidate) => candidate.id === tab.id)) {
+        const activeTab = current.tabs.find(
+          (candidate) => candidate.id === current.activeTabId,
+        );
+        const replaceEmptyStarter =
+          activeTab !== undefined &&
+          (activeTab.kind ?? 'chat') === 'chat' &&
+          (activeTab.transcript?.messageCount ?? activeTab.messages.length) ===
+            0;
+        const tabs = replaceEmptyStarter
+          ? current.tabs.map((candidate) =>
+              candidate.id === activeTab.id ? tab : candidate,
+            )
+          : [...current.tabs, tab];
+        await service.replaceCompatibilityTabs(
+          scope,
+          { ...current, version: 1, tabs, activeTabId: tab.id },
+          {
+            changedTabIds: [tab.id],
+            removedTabIds: replaceEmptyStarter ? [activeTab.id] : [],
+            activeTabId: tab.id,
+          },
+        );
+      }
     }
-  }
-  return { tab };
+    return { tab };
+  };
+  // `chat-history/` holds chats archived before current storage, which no
+  // fill reached and which hold no record of the project's defaults. A
+  // fill's chat step pins the newer archive's chats, but it may land after
+  // the read above.
+  return saveReturningChats(
+    resolveCoworkWorkspaceId(req.projectId),
+    historySnapshot ? undefined : before,
+    install,
+  );
 }
 
 export async function loadWorkspace(
@@ -1132,17 +1141,23 @@ async function restoreCoworkWorkspaceContents(
         approvalMode: undefined,
         sessionApprovalRules: undefined,
       });
-      await getChatStateService().importStorageScope(
-        { projectId: workspaceId, worktreeId: scopeId },
-        portable,
-        { ...state.tabsFile, tabs: state.tabsFile.tabs.map(sanitize) },
-        {
-          ...state.archivesFile,
-          archived: state.archivesFile.archived.map((entry) => ({
-            ...entry,
-            tab: sanitize(entry.tab),
-          })),
-        },
+      // The project's settings are saved already, so a fill may land first.
+      await saveReturningChats(workspaceId, undefined, (keep) =>
+        getChatStateService().importStorageScope(
+          { projectId: workspaceId, worktreeId: scopeId },
+          portable,
+          {
+            ...state.tabsFile,
+            tabs: state.tabsFile.tabs.map((tab) => keep(sanitize(tab))),
+          },
+          {
+            ...state.archivesFile,
+            archived: state.archivesFile.archived.map((entry) => ({
+              ...entry,
+              tab: keep(sanitize(entry.tab)),
+            })),
+          },
+        ),
       );
     }
   });
@@ -1374,6 +1389,17 @@ export function registerStandaloneChatHandlers(): void {
     async (_event, projectId) => {
       const resolvedProjectId = resolveChatProjectId(projectId);
       validateId(resolvedProjectId, 'projectId');
+      const rows: readonly StorageOwnershipRow[] = STORAGE_OWNERSHIP;
+      if (
+        resolveCoworkWorkspaceId(resolvedProjectId) === resolvedProjectId &&
+        routesBotChatRead(resolvedProjectId) &&
+        evaluateStorageWrite('chat_history_legacy', 'daemon', rows).allowed
+      ) {
+        return listBotHistoryOnDaemon({
+          projectId: resolvedProjectId,
+          worktreeId: legacyArchiveWorktreeId(resolvedProjectId),
+        });
+      }
       return listChats(resolvedProjectId);
     },
   );

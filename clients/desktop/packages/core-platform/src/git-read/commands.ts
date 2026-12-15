@@ -3,10 +3,13 @@ import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import {
   isWorkerGitFactRef,
   isWorkerGitFactRefShape,
+  GIT_BLOB_READ_MAX_BYTES,
   GIT_CONVENTIONAL_DEFAULT_BRANCHES,
   GIT_OBJECT_ID_PATTERN,
+  gitChangeSetRangeArgs,
   gitChangeSetReadArgs,
   isGitChangeSetRevision,
+  isSafeGitBlobPath,
   type GitChangeSetRange,
   type GitChangeSetRead,
   type GitConventionalDefaultBranch,
@@ -15,6 +18,7 @@ import {
   gitReviewFingerprintReadArgs,
   isGitReviewFingerprintReadKind,
   parseGitReviewFingerprintRead,
+  REVIEW_PATCH_GIT_ALLOW_PROTOCOL,
   REVIEW_PATCH_MAX_BYTES,
 } from '@canopy/core-runtime/node/git';
 import { LIBUV_REQUIRED_KEYS, windowsExecutable } from '../supervision/shared';
@@ -33,6 +37,7 @@ export type GitReadCommand =
       readonly kind: 'git-ref-object';
       readonly executable: string;
       readonly ref: string;
+      readonly isolated?: true;
     }
   | {
       readonly kind: 'git-origin-ref-object';
@@ -43,6 +48,7 @@ export type GitReadCommand =
       readonly kind: 'git-merge-base';
       readonly executable: string;
       readonly ref: string;
+      readonly isolated?: true;
     }
   | { readonly kind: 'git-head-commit'; readonly executable: string }
   | { readonly kind: 'git-version'; readonly executable: string }
@@ -87,14 +93,39 @@ export type GitReadCommand =
   | { readonly kind: 'git-worktree-list'; readonly executable: string }
   | { readonly kind: 'git-origin-url'; readonly executable: string }
   | { readonly kind: 'git-remote-names'; readonly executable: string }
-  | { readonly kind: 'git-dir'; readonly executable: string }
+  /**
+   * `directory`, when set, is the host-absolute folder Git enters with `-C`:
+   * the command then starts in the host's trusted cwd, so a stalled network
+   * folder stalls only the supervised child, never the process launch
+   * (CAN-9912 repository selection).
+   */
+  | {
+      readonly kind: 'git-dir';
+      readonly executable: string;
+      readonly directory?: string;
+    }
+  | {
+      readonly kind: 'git-toplevel';
+      readonly executable: string;
+      readonly directory?: string;
+    }
   /** Contacts `origin`: non-interactive, under the request deadline. */
-  | { readonly kind: 'git-remote-head'; readonly executable: string }
-  | { readonly kind: 'git-origin-head'; readonly executable: string }
+  | {
+      readonly kind: 'git-remote-head';
+      readonly executable: string;
+      readonly silent?: true;
+      readonly isolated?: true;
+    }
+  | {
+      readonly kind: 'git-origin-head';
+      readonly executable: string;
+      readonly isolated?: true;
+    }
   | {
       readonly kind: 'git-origin-branch';
       readonly executable: string;
       readonly branch: GitConventionalDefaultBranch;
+      readonly isolated?: true;
     }
   | { readonly kind: 'git-inside-work-tree'; readonly executable: string }
   /** Change-set reads for `worker.git.diff.get` (CAN-4103). */
@@ -107,6 +138,9 @@ export type GitReadCommand =
       readonly kind: 'git-diff-numstat';
       readonly executable: string;
       readonly range: GitChangeSetRange;
+      /** CAN-9912 `path-numstat`: one literal path, always isolated. */
+      readonly filePath?: string;
+      readonly isolated?: true;
     }
   | { readonly kind: 'git-untracked-files'; readonly executable: string }
   | { readonly kind: 'git-unmerged-files'; readonly executable: string }
@@ -120,27 +154,41 @@ export type GitReadCommand =
       readonly kind: 'git-object-exists';
       readonly executable: string;
       readonly object: string;
+    }
+  | {
+      readonly kind: 'git-blob-size';
+      readonly executable: string;
+      readonly revision: string;
+      readonly filePath: string;
+    }
+  | {
+      readonly kind: 'git-blob-content';
+      readonly executable: string;
+      readonly revision: string;
+      readonly filePath: string;
+      readonly maxBytes: number;
+      readonly truncateAtMaxBytes: boolean;
     };
 
 export type GitReadCommandKind = GitReadCommand['kind'];
 
-/** Every repository read, including POSIX-only kinds outside the manifest. */
-type RepositoryCommandKind =
-  | RepositoryManifestKind
-  | 'git-head-commit'
+/** Every repository read, all admitted in the Windows manifest. */
+type RepositoryCommandKind = RepositoryManifestKind;
+
+/** The exact repository command manifest Windows runs in native jobs (CAN-5943, CAN-9905). */
+type RepositoryManifestKind =
   | 'git-symbolic-head'
   | 'git-ref-object'
   | 'git-origin-ref-object'
-  | 'git-merge-base';
-
-/** The exact E1 repository command manifest Windows runs (CAN-5943). */
-type RepositoryManifestKind =
+  | 'git-merge-base'
+  | 'git-head-commit'
   | 'git-branch-refs'
   | 'git-common-dir'
   | 'git-worktree-list'
   | 'git-origin-url'
   | 'git-remote-names'
   | 'git-dir'
+  | 'git-toplevel'
   | 'git-remote-head'
   | 'git-origin-head'
   | 'git-origin-branch'
@@ -149,7 +197,9 @@ type RepositoryManifestKind =
   | 'git-diff-numstat'
   | 'git-untracked-files'
   | 'git-unmerged-files'
-  | 'git-object-exists';
+  | 'git-object-exists'
+  | 'git-blob-size'
+  | 'git-blob-content';
 
 /** A selected Git and the `git version` text its validation parsed. */
 export interface SelectedGit {
@@ -189,6 +239,10 @@ export interface GitReadPlan {
   readonly timeoutMs: number | undefined;
   readonly killMode: 'graceful' | 'force';
   readonly input: Uint8Array | undefined;
+  /** Capture stdout as raw bytes instead of UTF-8 text. */
+  readonly binary?: boolean;
+  /** When `binary` is true, stop cleanly at `maxBuffer` and mark stdout truncated. */
+  readonly truncateOnMaxBuffer?: boolean;
 }
 
 export type GitReadErrorCode =
@@ -221,8 +275,19 @@ export class GitReadError extends Error {
   readonly signal: string | null | undefined;
   /** Behind `cleanup_unconfirmed`: the kill failure, else the first failure or abort reason. */
   readonly failure: unknown;
+  /**
+   * `cleanup_unconfirmed` only: the command had already run out of time
+   * (CAN-9912). Kept apart from {@link failure}, which a kill failure takes.
+   */
+  readonly expired: 'timeout' | 'deadline_exceeded' | undefined;
   /** `exit_status`: Git's stderr carried {@link GIT_LAZY_FETCH_DISABLED_WARNING}. */
   readonly lazyFetchBlocked: boolean;
+  /**
+   * `exit_status` only: Git exited 128 because it could not enter the read's
+   * `-C` folder ({@link GIT_DIRECTORY_ENTRY_FAILURE}), not with its own
+   * answer about that folder (CAN-9912).
+   */
+  readonly directoryUnentered: boolean;
 
   constructor(
     code: GitReadErrorCode,
@@ -231,17 +296,32 @@ export class GitReadError extends Error {
       readonly exitCode?: number | null;
       readonly signal?: string | null;
       readonly failure?: unknown;
+      readonly expired?: 'timeout' | 'deadline_exceeded';
       readonly lazyFetchBlocked?: boolean;
+      readonly directoryUnentered?: boolean;
     } = {},
   ) {
     super(MESSAGES[code]);
     this.code = code;
     this.failure = detail.failure;
+    this.expired = code === 'cleanup_unconfirmed' ? detail.expired : undefined;
     this.stream = detail.stream;
     this.exitCode = detail.exitCode;
     this.signal = detail.signal;
     this.lazyFetchBlocked = detail.lazyFetchBlocked === true;
+    this.directoryUnentered =
+      code === 'exit_status' && detail.directoryUnentered === true;
   }
+}
+
+/** The code of a `timeout` or `deadline_exceeded` error, for {@link GitReadError.expired}. */
+export function gitReadExpiryOf(
+  error: unknown,
+): 'timeout' | 'deadline_exceeded' | undefined {
+  return error instanceof GitReadError &&
+    (error.code === 'timeout' || error.code === 'deadline_exceeded')
+    ? error.code
+    : undefined;
 }
 
 // Desktop's values (git-executable.ts, config-paths.ts, git.ts).
@@ -310,7 +390,7 @@ export function bareInitEnvironment(
   });
 }
 
-/** Repository reads added after the manifest await their own Windows qualification. */
+/** Reads outside the Windows manifest (currently `git-review-read`) stay POSIX-only. */
 const POSIX: readonly PlatformOperatingSystem[] = ['darwin', 'linux'];
 
 const REPOSITORY_HOSTS: readonly PlatformOperatingSystem[] = [
@@ -333,12 +413,18 @@ export const REPOSITORY_CLOSURE: Readonly<
     }
   >
 > = Object.freeze({
+  'git-symbolic-head': { workingTree: false, helpers: 'none' },
+  'git-ref-object': { workingTree: false, helpers: 'lazy-fetch' },
+  'git-origin-ref-object': { workingTree: false, helpers: 'lazy-fetch' },
+  'git-merge-base': { workingTree: false, helpers: 'lazy-fetch' },
+  'git-head-commit': { workingTree: false, helpers: 'lazy-fetch' },
   'git-branch-refs': { workingTree: false, helpers: 'none' },
   'git-common-dir': { workingTree: false, helpers: 'none' },
   'git-worktree-list': { workingTree: false, helpers: 'none' },
   'git-origin-url': { workingTree: false, helpers: 'none' },
   'git-remote-names': { workingTree: false, helpers: 'none' },
   'git-dir': { workingTree: false, helpers: 'none' },
+  'git-toplevel': { workingTree: false, helpers: 'none' },
   'git-remote-head': { workingTree: false, helpers: 'transport' },
   'git-origin-head': { workingTree: false, helpers: 'none' },
   'git-origin-branch': { workingTree: false, helpers: 'none' },
@@ -351,7 +437,23 @@ export const REPOSITORY_CLOSURE: Readonly<
   'git-untracked-files': { workingTree: true, helpers: 'none' },
   'git-unmerged-files': { workingTree: true, helpers: 'none' },
   'git-object-exists': { workingTree: false, helpers: 'lazy-fetch' },
+  'git-blob-size': { workingTree: false, helpers: 'lazy-fetch' },
+  'git-blob-content': { workingTree: false, helpers: 'lazy-fetch' },
 });
+
+/**
+ * CAN-9912: a read Windows refuses rather than runs outside its native job
+ * when the job's launch starts nothing: the activity diff's blob reads and
+ * isolated ref reads. Every other manifest read keeps CAN-5943's uncontained
+ * run.
+ */
+export function requiresWindowsContainment(command: GitReadCommand): boolean {
+  return (
+    command.kind === 'git-blob-size' ||
+    command.kind === 'git-blob-content' ||
+    Reflect.get(command, 'isolated') === true
+  );
+}
 
 /** One of the manifest's kinds, which Windows runs in a native job. */
 export function isRepositoryCommand(
@@ -363,11 +465,11 @@ export function isRepositoryCommand(
 const AVAILABLE: Readonly<
   Record<GitReadCommandKind, readonly PlatformOperatingSystem[]>
 > = {
-  'git-symbolic-head': POSIX,
-  'git-ref-object': POSIX,
-  'git-origin-ref-object': POSIX,
-  'git-merge-base': POSIX,
-  'git-head-commit': POSIX,
+  'git-symbolic-head': REPOSITORY_HOSTS,
+  'git-ref-object': REPOSITORY_HOSTS,
+  'git-origin-ref-object': REPOSITORY_HOSTS,
+  'git-merge-base': REPOSITORY_HOSTS,
+  'git-head-commit': REPOSITORY_HOSTS,
   'git-version': ['darwin', 'linux', 'win32'],
   'git-bare-init-smoke': ['darwin'],
   'git-check-ignore': ['darwin', 'linux', 'win32'],
@@ -384,6 +486,7 @@ const AVAILABLE: Readonly<
   'git-origin-url': REPOSITORY_HOSTS,
   'git-remote-names': REPOSITORY_HOSTS,
   'git-dir': REPOSITORY_HOSTS,
+  'git-toplevel': REPOSITORY_HOSTS,
   'git-remote-head': REPOSITORY_HOSTS,
   'git-origin-head': REPOSITORY_HOSTS,
   'git-origin-branch': REPOSITORY_HOSTS,
@@ -393,19 +496,29 @@ const AVAILABLE: Readonly<
   'git-untracked-files': REPOSITORY_HOSTS,
   'git-unmerged-files': REPOSITORY_HOSTS,
   'git-object-exists': REPOSITORY_HOSTS,
+  'git-blob-size': REPOSITORY_HOSTS,
+  'git-blob-content': REPOSITORY_HOSTS,
   'git-review-read': POSIX,
 };
 
 /**
  * Repository reads add Git's own non-interactive switches to the supplied
  * environment, so `origin` contact never waits on a terminal or credential
- * prompt (D8).
+ * prompt (D8). Every other spelling of either switch is dropped (CAN-9912),
+ * so a Windows child, which keeps one spelling per key, sees only these.
  */
 export function nonInteractiveEnvironment(
   environment: GitReadEnvironment,
 ): GitReadEnvironment {
   return Object.freeze({
-    ...environment,
+    ...Object.fromEntries(
+      Object.entries(environment).filter(
+        ([key]) =>
+          !['GIT_TERMINAL_PROMPT', 'GCM_INTERACTIVE'].includes(
+            key.toUpperCase(),
+          ),
+      ),
+    ),
     GIT_TERMINAL_PROMPT: '0',
     GCM_INTERACTIVE: 'never',
   });
@@ -431,6 +544,77 @@ export const GIT_CHANGE_SET_COMMAND_PREFIX: readonly string[] = Object.freeze([
 export const GIT_LAZY_FETCH_DISABLED_WARNING =
   'lazy fetching disabled; some objects may not be available';
 
+/** Git's die() when a protocol is refused (transport.c). */
+const TRANSPORT_REFUSED = /^fatal: transport '[^'\n]*' not allowed$/m;
+
+/**
+ * Not a `fetch.recurseSubmodules` value: `git fetch` (and `pull`) die on it
+ * while reading config, before parsing options, writing config or starting a
+ * transport. No read in the activity prefix consults it.
+ */
+const FETCH_REFUSED_VALUE = 'canopy-activity-read-no-fetch';
+
+/**
+ * Git's stderr after a read stopped a lazy fetch: the `GIT_NO_LAZY_FETCH`
+ * warning, or (a Git that ignores that variable) the refused `git fetch` child
+ * or transport of {@link GIT_ACTIVITY_OBJECT_READ_PREFIX}. The refused value
+ * is echoed verbatim, so a localized Git still matches it.
+ */
+export function lazyFetchRefused(stderr: string): boolean {
+  return (
+    stderr.includes(GIT_LAZY_FETCH_DISABLED_WARNING) ||
+    stderr.includes(FETCH_REFUSED_VALUE) ||
+    TRANSPORT_REFUSED.test(stderr)
+  );
+}
+
+/**
+ * Before each activity object read's subcommand (CAN-9912): the change-set
+ * prefix, no configured askpass helper, no transport at all, and a
+ * `fetch.recurseSubmodules` value `git fetch` refuses. A Git before 2.44
+ * ignores `GIT_NO_LAZY_FETCH` and starts `git fetch` for a partial clone's
+ * missing object (2.29+; earlier ones fetch in process); that child inherits
+ * this config and dies while reading it, before it can write the repository's
+ * config or start a transport, and an in-process fetch meets the refused
+ * protocols. So no fetch, config write, credential helper or prompt runs.
+ */
+export const GIT_ACTIVITY_OBJECT_READ_PREFIX: readonly string[] = Object.freeze(
+  [
+    ...GIT_CHANGE_SET_COMMAND_PREFIX,
+    '-c',
+    'core.askPass=',
+    '-c',
+    'protocol.allow=never',
+    '-c',
+    `fetch.recurseSubmodules=${FETCH_REFUSED_VALUE}`,
+  ],
+);
+
+/**
+ * Git's own text when `-C` cannot enter a folder (git.c `cannot change to`),
+ * before the folder and the system error. A `-C` read runs with untranslated
+ * messages ({@link enteredEnvironment}), so the text is stable (CAN-9912).
+ */
+export const GIT_DIRECTORY_ENTRY_FAILURE = "cannot change to '";
+
+/**
+ * A `-C` read's environment: non-interactive, with Git's messages
+ * untranslated (`LC_ALL=C`, no other spelling of `LC_ALL` or `LANGUAGE`), so
+ * the host can tell {@link GIT_DIRECTORY_ENTRY_FAILURE} from Git's answer.
+ */
+function enteredEnvironment(
+  environment: GitReadEnvironment,
+): GitReadEnvironment {
+  return Object.freeze({
+    ...Object.fromEntries(
+      Object.entries(nonInteractiveEnvironment(environment)).filter(
+        ([key]) => !['LC_ALL', 'LANGUAGE'].includes(key.toUpperCase()),
+      ),
+    ),
+    LC_ALL: 'C',
+  });
+}
+
 /**
  * A change-set read's environment: a partial clone's missing objects fail the
  * read instead of being fetched from its promisor remote, where the host's Git
@@ -443,6 +627,49 @@ function changeSetEnvironment(
     ...nonInteractiveEnvironment(environment),
     GIT_NO_LAZY_FETCH: '1',
   });
+}
+
+/**
+ * A blob read's environment: non-interactive, lazy fetch disabled, all
+ * askpass variables stripped, and an empty `GIT_ALLOW_PROTOCOL` (every other
+ * spelling dropped), which refuses every transport on any Git that reads it
+ * and overrides `protocol.allow` config.
+ */
+function blobReadEnvironment(
+  environment: GitReadEnvironment,
+): GitReadEnvironment {
+  return Object.freeze({
+    ...Object.fromEntries(
+      Object.entries(changeSetEnvironment(environment)).filter(
+        ([key]) =>
+          !key.toUpperCase().includes('ASKPASS') &&
+          key.toUpperCase() !== 'GIT_ALLOW_PROTOCOL',
+      ),
+    ),
+    GIT_ALLOW_PROTOCOL: '',
+  });
+}
+
+/**
+ * An isolated ref read's argv prefix and environment (CAN-9912): the activity
+ * object read prefix (no optional locks, fsmonitor off, no askpass helper, no
+ * transport), lazy fetch off, and no askpass variable, so a partial clone's
+ * missing object fails the read instead of starting a transport or credential
+ * prompt.
+ */
+function isolatedRefOptions(
+  isolated: true | undefined,
+  environment: GitReadEnvironment,
+): {
+  readonly prefix: readonly string[];
+  readonly env?: GitReadEnvironment;
+} {
+  return isolated === true
+    ? {
+        prefix: GIT_ACTIVITY_OBJECT_READ_PREFIX,
+        env: blobReadEnvironment(environment),
+      }
+    : { prefix: [] };
 }
 
 /**
@@ -462,13 +689,39 @@ function reviewCommandFor(
 }
 
 /**
+ * The review patch's environment (CAN-8939): non-interactive, without any
+ * variable whose name contains `ASKPASS` (`GIT_ASKPASS`, `SSH_ASKPASS`,
+ * `SSH_ASKPASS_REQUIRE`), as a routed repository write drops them, so no
+ * inherited askpass helper runs for its lazy fetch. `GIT_ALLOW_PROTOCOL` is
+ * set last, over any inherited value, so only the patch's transports run.
+ */
+function reviewPatchEnvironment(
+  environment: GitReadEnvironment,
+): GitReadEnvironment {
+  return Object.freeze({
+    ...withoutAskpass(environment),
+    GIT_ALLOW_PROTOCOL: REVIEW_PATCH_GIT_ALLOW_PROTOCOL,
+  });
+}
+
+/** Non-interactive, without any variable whose name contains `ASKPASS`. */
+function withoutAskpass(environment: GitReadEnvironment): GitReadEnvironment {
+  return Object.freeze(
+    Object.fromEntries(
+      Object.entries(nonInteractiveEnvironment(environment)).filter(
+        ([key]) => !key.toUpperCase().includes('ASKPASS'),
+      ),
+    ),
+  );
+}
+
+/**
  * A review read's limits and environment. Every review read runs with
  * fsmonitor off and no external diff or textconv program (its argv says so),
  * under Electron main's 8 MiB limit. Only the patch may fetch a partial
- * clone's missing objects, as main's does: it runs with the remote-head
- * read's non-interactive environment, and its group is killed, so no
- * transport or credential helper outlives it. Every other review read keeps
- * lazy fetch off.
+ * clone's missing objects, as main's does: it runs non-interactive, without
+ * askpass variables, and its group is killed, so no transport or credential
+ * helper outlives it. Every other review read keeps lazy fetch off.
  */
 function reviewReadOptions(
   read: GitReviewFingerprintRead,
@@ -477,7 +730,7 @@ function reviewReadOptions(
   return read.kind === 'review-patch'
     ? {
         maxBuffer: REVIEW_PATCH_MAX_BYTES,
-        env: nonInteractiveEnvironment(environment),
+        env: reviewPatchEnvironment(environment),
         killMode: 'force',
       }
     : {
@@ -508,11 +761,37 @@ export function gitRepositoryCommandFor(
   };
   // Arguments are validated, and copied, before the host check.
   switch (command) {
+    case 'git-remote-head': {
+      available();
+      const silent = os === 'win32' && field('silent') === true;
+      const isolated = field('isolated') === true;
+      return (file) => ({
+        kind: command,
+        executable: file,
+        ...(silent && { silent: true }),
+        ...(isolated && { isolated: true }),
+      });
+    }
     case 'git-ref-object':
     case 'git-merge-base': {
       const ref = factRef(field('ref'));
+      const isolated = field('isolated') === true;
       available();
-      return (file) => ({ kind: command, executable: file, ref });
+      return (file) => ({
+        kind: command,
+        executable: file,
+        ref,
+        ...(isolated && { isolated: true }),
+      });
+    }
+    case 'git-origin-head': {
+      const isolated = field('isolated') === true;
+      available();
+      return (file) => ({
+        kind: command,
+        executable: file,
+        ...(isolated && { isolated: true }),
+      });
     }
     case 'git-origin-ref-object': {
       const ref = originRef(field('branchRef'));
@@ -521,19 +800,71 @@ export function gitRepositoryCommandFor(
     }
     case 'git-origin-branch': {
       const branch = conventionalBranch(field('branch'));
+      const isolated = field('isolated') === true;
       available();
-      return (file) => ({ kind: command, executable: file, branch });
+      return (file) => ({
+        kind: command,
+        executable: file,
+        branch,
+        ...(isolated && { isolated: true }),
+      });
     }
     case 'git-diff-name-status':
     case 'git-diff-numstat': {
       const range = changeSetRange(field('range'));
+      const filePath =
+        kind === 'path-numstat' ? blobPath(field('filePath'), os) : undefined;
       available();
-      return (file) => ({ kind: command, executable: file, range });
+      return (file) => ({
+        kind: command,
+        executable: file,
+        range,
+        ...(filePath !== undefined && { filePath, isolated: true }),
+      });
     }
     case 'git-object-exists': {
       const object = revision(field('object'));
       available();
       return (file) => ({ kind: command, executable: file, object });
+    }
+    case 'git-blob-size': {
+      const rev = revision(field('revision'));
+      const filePath = blobPath(field('filePath'), os);
+      available();
+      return (file) => ({
+        kind: command,
+        executable: file,
+        revision: rev,
+        filePath,
+      });
+    }
+    case 'git-blob-content': {
+      const rev = revision(field('revision'));
+      const filePath = blobPath(field('filePath'), os);
+      const maxBytes = blobMaxBytes(field('maxBytes'));
+      const truncateAtMaxBytes = field('truncateAtMaxBytes');
+      if (typeof truncateAtMaxBytes !== 'boolean') throw invalid();
+      available();
+      return (file) => ({
+        kind: command,
+        executable: file,
+        revision: rev,
+        filePath,
+        maxBytes,
+        truncateAtMaxBytes,
+      });
+    }
+    case 'git-dir':
+    case 'git-toplevel': {
+      const raw = field('directory');
+      const directory =
+        raw === undefined ? undefined : enteredDirectory(os, raw);
+      available();
+      return (file) => ({
+        kind: command,
+        executable: file,
+        ...(directory !== undefined && { directory }),
+      });
     }
     default:
       available();
@@ -681,6 +1012,27 @@ function revision(value: unknown): string {
   return value;
 }
 
+/**
+ * A blob or `path-numstat` path as Git names it. Only Windows treats `\\` as
+ * a separator; on POSIX it is a filename character, the file Electron's
+ * secret check names (CAN-9912).
+ */
+function blobPath(value: unknown, os: PlatformOperatingSystem): string {
+  if (!isSafeGitBlobPath(value)) throw invalid();
+  return os === 'win32' ? value.replace(/\\/g, '/') : value;
+}
+
+function blobMaxBytes(value: unknown): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < 1 ||
+    value > GIT_BLOB_READ_MAX_BYTES
+  )
+    throw invalid();
+  return value;
+}
+
 /** A fresh, frozen copy, so a caller's getters cannot change it later. */
 function changeSetRange(value: unknown): GitChangeSetRange {
   const field = (key: string): unknown => Reflect.get(Object(value), key);
@@ -711,16 +1063,36 @@ const REPOSITORY_COMMANDS: ReadonlyMap<string, RepositoryCommandKind> = new Map<
   ['origin-url', 'git-origin-url'],
   ['remote-names', 'git-remote-names'],
   ['git-dir', 'git-dir'],
+  ['toplevel', 'git-toplevel'],
   ['remote-head', 'git-remote-head'],
   ['origin-head', 'git-origin-head'],
   ['origin-branch', 'git-origin-branch'],
   ['inside-work-tree', 'git-inside-work-tree'],
   ['diff-name-status', 'git-diff-name-status'],
   ['diff-numstat', 'git-diff-numstat'],
+  ['path-numstat', 'git-diff-numstat'],
   ['untracked-files', 'git-untracked-files'],
   ['unmerged-files', 'git-unmerged-files'],
   ['object-exists', 'git-object-exists'],
+  ['blob-size', 'git-blob-size'],
+  ['blob-content', 'git-blob-content'],
 ]);
+
+/** A folder Git enters with `-C`: absolute by the host's own rule. */
+function enteredDirectory(os: PlatformOperatingSystem, value: unknown): string {
+  if (typeof value !== 'string' || !isHostAbsolute(os, value)) throw invalid();
+  return value;
+}
+
+/** `-C <directory>` for a read that names one, validated again at planning. */
+function enterArgs(
+  os: PlatformOperatingSystem,
+  command: { readonly directory?: unknown },
+): readonly string[] {
+  return command.directory === undefined
+    ? []
+    : ['-C', enteredDirectory(os, command.directory)];
+}
 
 function accountUid(uid: unknown): string {
   if (typeof uid !== 'number' || !Number.isSafeInteger(uid) || uid < 0)
@@ -1045,18 +1417,21 @@ export function planGitReadCommand(
       return repository(command, ['symbolic-ref', '--quiet', 'HEAD'], {
         timeoutMs: 5000,
       });
-    case 'git-ref-object':
+    case 'git-ref-object': {
+      const { prefix, env } = isolatedRefOptions(command.isolated, environment);
       return repository(
         command,
         [
+          ...prefix,
           'rev-parse',
           '--verify',
           '--quiet',
           '--end-of-options',
           `${factRef(command.ref)}^{object}`,
         ],
-        { timeoutMs: 5000 },
+        { timeoutMs: 5000, ...(env && { env }) },
       );
+    }
     case 'git-origin-ref-object':
       return repository(
         command,
@@ -1069,12 +1444,14 @@ export function planGitReadCommand(
         ],
         { timeoutMs: 5000 },
       );
-    case 'git-merge-base':
+    case 'git-merge-base': {
+      const { prefix, env } = isolatedRefOptions(command.isolated, environment);
       return repository(
         command,
-        ['merge-base', '--', factRef(command.ref), 'HEAD'],
-        { timeoutMs: 5000 },
+        [...prefix, 'merge-base', '--', factRef(command.ref), 'HEAD'],
+        { timeoutMs: 5000, ...(env && { env }) },
       );
+    }
     case 'git-branch-refs':
       return repository(command, [
         'for-each-ref',
@@ -1100,30 +1477,70 @@ export function planGitReadCommand(
     case 'git-remote-names':
       return repository(command, ['remote']);
     case 'git-dir':
-      return repository(command, ['rev-parse', '--git-dir']);
-    // SIGKILL for the group: a graceful stop ends Git, and the forced
-    // escalation then skips the group, so an ssh or credential helper that
-    // ignores SIGTERM would outlive the request.
-    case 'git-remote-head':
-      return repository(command, ['ls-remote', '--symref', 'origin', 'HEAD'], {
-        timeoutMs: DEFAULT_BRANCH_TIMEOUT_MS,
-        killMode: 'force',
-      });
-    case 'git-origin-head':
-      return repository(command, ['symbolic-ref', 'refs/remotes/origin/HEAD'], {
-        timeoutMs: DEFAULT_BRANCH_TIMEOUT_MS,
-        killMode: 'force',
-      });
-    case 'git-origin-branch':
+    case 'git-toplevel':
       return repository(
         command,
         [
+          ...enterArgs(os, command),
+          'rev-parse',
+          command.kind === 'git-dir' ? '--git-dir' : '--show-toplevel',
+        ],
+        command.directory === undefined
+          ? {}
+          : { env: enteredEnvironment(environment) },
+      );
+    // SIGKILL for the group: a graceful stop ends Git, and the forced
+    // escalation then skips the group, so an ssh or credential helper that
+    // ignores SIGTERM would outlive the request.
+    case 'git-remote-head': {
+      // Environment removal alone still lets Git consult core.askPass.
+      // Keep credential helpers available for cached credentials.
+      // An isolated read (CAN-9912) is silent on every host.
+      const silent =
+        (os === 'win32' && command.silent === true) ||
+        command.isolated === true;
+      return repository(
+        command,
+        [
+          ...(command.isolated === true ? GIT_CHANGE_SET_COMMAND_PREFIX : []),
+          ...(silent ? ['-c', 'core.askPass='] : []),
+          'ls-remote',
+          '--symref',
+          'origin',
+          'HEAD',
+        ],
+        {
+          timeoutMs: DEFAULT_BRANCH_TIMEOUT_MS,
+          killMode: 'force',
+          ...(silent && { env: withoutAskpass(environment) }),
+        },
+      );
+    }
+    case 'git-origin-head': {
+      const { prefix, env } = isolatedRefOptions(command.isolated, environment);
+      return repository(
+        command,
+        [...prefix, 'symbolic-ref', 'refs/remotes/origin/HEAD'],
+        {
+          timeoutMs: DEFAULT_BRANCH_TIMEOUT_MS,
+          killMode: 'force',
+          ...(env && { env }),
+        },
+      );
+    }
+    case 'git-origin-branch': {
+      const { prefix, env } = isolatedRefOptions(command.isolated, environment);
+      return repository(
+        command,
+        [
+          ...prefix,
           'rev-parse',
           '--verify',
           `refs/remotes/origin/${conventionalBranch(command.branch)}`,
         ],
-        { timeoutMs: DEFAULT_BRANCH_TIMEOUT_MS },
+        { timeoutMs: DEFAULT_BRANCH_TIMEOUT_MS, ...(env && { env }) },
       );
+    }
     case 'git-inside-work-tree':
       return repository(command, ['rev-parse', '--is-inside-work-tree'], {
         timeoutMs: HEALTH_TIMEOUT_MS,
@@ -1138,6 +1555,66 @@ export function planGitReadCommand(
         reviewReadOptions(read, environment),
       );
     }
+    case 'git-blob-size':
+      return repository(
+        command,
+        [
+          ...GIT_ACTIVITY_OBJECT_READ_PREFIX,
+          'cat-file',
+          '-s',
+          '--end-of-options',
+          `${revision(command.revision)}:${blobPath(command.filePath, os)}`,
+        ],
+        {
+          maxBuffer: 256,
+          env: blobReadEnvironment(environment),
+          killMode: 'force',
+        },
+      );
+    case 'git-blob-content':
+      return plan(
+        executable(command.executable),
+        [
+          ...GIT_ACTIVITY_OBJECT_READ_PREFIX,
+          'cat-file',
+          'blob',
+          '--end-of-options',
+          `${revision(command.revision)}:${blobPath(command.filePath, os)}`,
+        ],
+        {
+          env: blobReadEnvironment(environment),
+          maxBuffer: blobMaxBytes(command.maxBytes),
+          timeoutMs: undefined,
+          killMode: 'force',
+          binary: true,
+          truncateOnMaxBuffer: command.truncateAtMaxBytes === true,
+        },
+      );
+    case 'git-diff-numstat':
+      // CAN-9912: one literal path, no rename pairing, no external program.
+      if (command.filePath !== undefined)
+        return repository(
+          command,
+          [
+            ...GIT_ACTIVITY_OBJECT_READ_PREFIX,
+            '--literal-pathspecs',
+            'diff',
+            ...gitChangeSetRangeArgs(changeSetRange(command.range)),
+            '--numstat',
+            '-z',
+            '--no-renames',
+            '--no-ext-diff',
+            '--no-textconv',
+            '--',
+            blobPath(command.filePath, os),
+          ],
+          {
+            maxBuffer: 16 * 1024,
+            env: blobReadEnvironment(environment),
+            killMode: 'force',
+          },
+        );
+      return changeSet(command, changeSetReadOf(command));
     default:
       return changeSet(command, changeSetReadOf(command));
   }

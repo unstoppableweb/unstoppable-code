@@ -2,19 +2,53 @@ import { reconcileStoredPipelineIndex } from '@canopy/execution-engine/pipelines
 import { isDaemonPipelineDefinitionOwner } from '@canopy/core-runtime/node/pipeline/daemon';
 import { logMainProcessWarn } from './main-process-logging';
 import { join } from 'node:path';
-import { utilityProcess } from 'electron';
+import { forkHelperProcess } from './helper-process';
 import { interruptedWorkScanStartMessage } from './interrupted-work-scan-message';
 import { getChatStateService } from '../services/chat-state-service';
 import { createElectronExecutionRuntime } from '../pipelines/execution-runtime';
 import { whenPipelineInstallsRecovered } from '../pipelines/pipeline-install-intents';
 import { configureDesktopPipelineOwnerFence } from '../pipelines/pipeline-owner-fence';
-import type { PipelineRecoveryFailure } from '@canopy/execution-engine/node/pipelines/executor/crash-recovery';
 import { sweepOrphanedPipelinesThroughLocalWorker } from '../pipelines/pipeline-worker-dispatch';
+import { resolvePipelineDaemonRoute } from '../pipelines/daemon-pipeline-route-context';
 import type { InterruptedWorkScan } from './interrupted-work-scan-worker';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) && value.every((entry) => typeof entry === 'string')
+  );
+}
+
+function isChatScopeArray(
+  value: unknown,
+): value is InterruptedWorkScan['chatScopes'] {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (entry) =>
+        isRecord(entry) &&
+        typeof entry.projectId === 'string' &&
+        typeof entry.worktreeId === 'string',
+    )
+  );
+}
+
+function isInterruptedWorkScan(value: unknown): value is InterruptedWorkScan {
+  return (
+    isRecord(value) &&
+    isChatScopeArray(value.chatScopes) &&
+    isStringArray(value.pipelineIds) &&
+    isStringArray(value.daemonCommitHookIds) &&
+    isStringArray(value.errors)
+  );
+}
 
 function scan(executionsDir: string): Promise<InterruptedWorkScan> {
   return new Promise((resolve, reject) => {
-    const child = utilityProcess.fork(
+    const child = forkHelperProcess(
       join(__dirname, 'interrupted-work-scan-worker.js'),
       [],
       { serviceName: 'interrupted-work-scan' },
@@ -35,16 +69,18 @@ function scan(executionsDir: string): Promise<InterruptedWorkScan> {
     child.once('exit', (code) =>
       finish(new Error(`Interrupted work scan exited (${code})`)),
     );
-    child.once(
-      'message',
-      (message: { error?: string; result?: InterruptedWorkScan }) => {
-        if (message.result) finish(undefined, message.result);
-        else
-          finish(
-            new Error(message.error ?? 'Invalid interrupted work scan result'),
-          );
-      },
-    );
+    child.once('message', (message: unknown) => {
+      const payload = isRecord(message) ? message : undefined;
+      if (payload && isInterruptedWorkScan(payload.result)) {
+        finish(undefined, payload.result);
+      } else {
+        const errorMessage =
+          payload && typeof payload.error === 'string'
+            ? payload.error
+            : 'Invalid interrupted work scan result';
+        finish(new Error(errorMessage));
+      }
+    });
     child.postMessage(interruptedWorkScanStartMessage(executionsDir));
   });
 }
@@ -65,9 +101,11 @@ let daemonCommitHookIds: string[] = [];
 export async function recoverInterruptedWorkAtStartup(): Promise<void> {
   // Recovered queued chats wait for the core to accept turns (CAN-4112);
   // index.ts releases the hold once the desktop runtime is installed.
-  const { getChatQueueService } =
+  // Once core-daemon owns chats, main builds no queue to hold (CAN-9199 CQ-1).
+  const { getChatQueueService, isMainChatQueueAdmitted } =
     await import('../services/chat-queue-service');
-  getChatQueueService().holdDrainsForStartup();
+  const mainChatQueueAdmitted = isMainChatQueueAdmitted();
+  if (mainChatQueueAdmitted) getChatQueueService().holdDrainsForStartup();
   // Once the daemon keeps the definitions, its store reconciles the index.
   if (!isDaemonPipelineDefinitionOwner()) {
     const reconciled = reconcileStoredPipelineIndex();
@@ -87,7 +125,9 @@ export async function recoverInterruptedWorkAtStartup(): Promise<void> {
   interruptedPipelineIds = found.pipelineIds;
   daemonCommitHookIds = found.daemonCommitHookIds;
   const errors = [...found.errors];
-  for (const scope of found.chatScopes) {
+  // Once core-daemon owns chats it recovers each chat scope on first read;
+  // main opens none of them (CAN-9199 CQ-1).
+  for (const scope of mainChatQueueAdmitted ? found.chatScopes : []) {
     try {
       await getChatStateService().getState(scope);
     } catch (error) {
@@ -110,13 +150,13 @@ export function sweepInterruptedPipelinesAtStartup(): Promise<void> | null {
   interruptedPipelineIds = [];
   daemonCommitHookIds = [];
   if (pipelineIds.length === 0 && commitHookIds.length === 0) return null;
-  const swept: Promise<PipelineRecoveryFailure[]> =
+  const swept =
     pipelineIds.length === 0
-      ? Promise.resolve([])
+      ? Promise.resolve(0)
       : sweepOrphanedPipelinesThroughLocalWorker(pipelineIds);
-  return swept.then(async (errors) => {
+  return swept.then(async (failures) => {
     const { catchUpDaemonCommitHooksFor, followSurvivingDaemonRuns } =
-      await import('../pipelines/daemon-pipeline-route');
+      await resolvePipelineDaemonRoute();
     const executionsDir = createElectronExecutionRuntime().executionsDir;
     // What the sweep left running belongs to a live owner such as the
     // daemon: it stays active work (CAN-5086).
@@ -124,14 +164,9 @@ export function sweepInterruptedPipelinesAtStartup(): Promise<void> | null {
       await followSurvivingDaemonRuns(pipelineIds, executionsDir);
     // Commit results that settled while nothing followed their run (CAN-6012 D3).
     await catchUpDaemonCommitHooksFor(commitHookIds, executionsDir);
-    if (errors.length)
+    if (failures)
       throw new Error(
-        errors
-          .map(
-            ({ executionId, name, code }) =>
-              `Pipeline ${executionId}: ${name}${code ? ` ${code}` : ''}`,
-          )
-          .join('\n'),
+        `Interrupted workflow recovery failed for ${failures} run(s).`,
       );
   });
 }

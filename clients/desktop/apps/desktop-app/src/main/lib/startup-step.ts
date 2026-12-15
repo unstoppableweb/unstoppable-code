@@ -1,4 +1,4 @@
-import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 
 /**
  * The local console line of each startup migration run through
@@ -28,6 +28,8 @@ const STARTUP_MIGRATION_CONSOLE_MESSAGES = {
   'migration.sidebar_sort_default': 'Failed to migrate sidebar sort default:',
   'migration.built_in_browser_links':
     'Failed to migrate built-in browser link default:',
+  'migration.shared_container_leftovers':
+    'Failed to remove retired shared-container data:',
 } as const satisfies Record<`migration.${string}`, string>;
 
 export type StartupMigrationStepName =

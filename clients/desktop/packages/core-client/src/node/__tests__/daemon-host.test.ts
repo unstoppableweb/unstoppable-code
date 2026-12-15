@@ -1,21 +1,24 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, promises as fsModule } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, relative, resolve } from 'node:path';
+import { join, relative, resolve, win32 } from 'node:path';
 import {
   createPlatformEndpointServices,
   createOwnedChildServices,
   createPlatformServices,
   WINDOWS_PROCESS_FILE,
 } from '@canopy/core-platform';
+import { createCanopyDesktopPeerProof } from '@canopy/core-transport';
 import { CanopyClientError } from '../../errors';
 import {
   createCanopyDaemonHostLaunch,
+  createDaemonOwnerCredential,
   type CanopyDaemonHostLaunch,
   type CanopyDaemonHostLaunchOptions,
   type CanopyDaemonMigrationLaunch,
+  type CanopyOwnedDaemonChildren,
 } from '../index';
 
 // Real files; native child ownership exists on Darwin, Linux and Windows.
@@ -466,7 +469,7 @@ describe('daemon host', () => {
     30_000,
   );
 
-  it('forwards only the two explicit storage overrides through the daemon environment filter', async () => {
+  it('forwards explicit storage overrides and validated CODEX_HOME through the daemon environment filter', async () => {
     const out = join(root, 'storage-environment.json');
     const overrides = {
       CANOPY_DATA_DIR: root,
@@ -493,6 +496,209 @@ describe('daemon host', () => {
       expect(environment).not.toHaveProperty('SENTINEL_SECRET');
     } finally {
       await supervisor.terminateDaemon(child, signal);
+    }
+
+    const customCodex = join(root, 'custom codex');
+    const codexOut = join(root, 'codex-env.json');
+    const cases: Array<{
+      name: string;
+      overrides: Readonly<Record<string, string | undefined>>;
+      expected: string | undefined;
+    }> = [
+      {
+        name: 'trimmed absolute CODEX_HOME',
+        overrides: { CODEX_HOME: ` ${customCodex} ` },
+        expected: resolve(customCodex),
+      },
+      {
+        name: 'relative CODEX_HOME resolved against launcher cwd',
+        overrides: { CODEX_HOME: relative(process.cwd(), customCodex) },
+        expected: resolve(customCodex),
+      },
+      {
+        name: 'blank CODEX_HOME omitted',
+        overrides: { CODEX_HOME: '  \t ' },
+        expected: undefined,
+      },
+      {
+        name: 'control character CODEX_HOME omitted without failing spawn',
+        overrides: { CODEX_HOME: `${customCodex}\nbad` },
+        expected: undefined,
+      },
+      {
+        name: 'lowercase codex_home respected only on win32',
+        overrides: { codex_home: customCodex },
+        expected: windows ? resolve(customCodex) : undefined,
+      },
+      {
+        name: 'conflicting win32 case variants omitted without failing spawn',
+        overrides: {
+          CODEX_HOME: customCodex,
+          codex_home: join(root, 'other-codex'),
+        },
+        expected: windows ? undefined : resolve(customCodex),
+      },
+    ];
+    for (const testCase of cases) {
+      const { supervisor: codexSupervisor } = host({
+        environmentSource: {
+          ...(windows
+            ? {
+                SystemRoot: process.env.SystemRoot,
+                USERPROFILE: root,
+                APPDATA: root,
+              }
+            : { HOME: root }),
+          ...testCase.overrides,
+          SENTINEL_SECRET: 'must-not-leak',
+        },
+      }).ports;
+      const codexChild = await codexSupervisor.spawnDaemon({
+        executable: node,
+        args: ['-e', script, codexOut],
+        signal,
+      });
+      try {
+        await expect(codexChild.exited).resolves.toEqual({
+          code: 0,
+          signal: null,
+        });
+        const environment: unknown = JSON.parse(
+          await fs.readFile(codexOut, 'utf8'),
+        );
+        if (testCase.expected === undefined) {
+          expect(environment).not.toHaveProperty('CODEX_HOME');
+        } else {
+          expect(environment).toHaveProperty('CODEX_HOME', testCase.expected);
+        }
+        expect(environment).not.toHaveProperty('codex_home');
+        expect(environment).not.toHaveProperty('SENTINEL_SECRET');
+      } finally {
+        await codexSupervisor.terminateDaemon(codexChild, signal);
+      }
+    }
+
+    // CAN-9912: CLAUDE_CONFIG_DIR follows the same validated forwarding contract.
+    const customClaude = join(root, 'custom claude');
+    const claudeOut = join(root, 'claude-env.json');
+    const claudeCases: Array<{
+      name: string;
+      overrides: Readonly<Record<string, string | undefined>>;
+      expected: string | undefined;
+    }> = [
+      {
+        name: 'trimmed absolute CLAUDE_CONFIG_DIR',
+        overrides: { CLAUDE_CONFIG_DIR: ` ${customClaude} ` },
+        expected: resolve(customClaude),
+      },
+      {
+        name: 'relative CLAUDE_CONFIG_DIR resolved against launcher cwd',
+        overrides: { CLAUDE_CONFIG_DIR: relative(process.cwd(), customClaude) },
+        expected: resolve(customClaude),
+      },
+      {
+        name: 'control character CLAUDE_CONFIG_DIR omitted without failing spawn',
+        overrides: { CLAUDE_CONFIG_DIR: `${customClaude}\nbad` },
+        expected: undefined,
+      },
+    ];
+    for (const testCase of claudeCases) {
+      const { supervisor: claudeSupervisor } = host({
+        environmentSource: {
+          ...(windows
+            ? {
+                SystemRoot: process.env.SystemRoot,
+                USERPROFILE: root,
+                APPDATA: root,
+              }
+            : { HOME: root }),
+          ...testCase.overrides,
+          SENTINEL_SECRET: 'must-not-leak',
+        },
+      }).ports;
+      const claudeChild = await claudeSupervisor.spawnDaemon({
+        executable: node,
+        args: ['-e', script, claudeOut],
+        signal,
+      });
+      try {
+        await expect(claudeChild.exited).resolves.toEqual({
+          code: 0,
+          signal: null,
+        });
+        const environment: unknown = JSON.parse(
+          await fs.readFile(claudeOut, 'utf8'),
+        );
+        if (testCase.expected === undefined) {
+          expect(environment).not.toHaveProperty('CLAUDE_CONFIG_DIR');
+        } else {
+          expect(environment).toHaveProperty(
+            'CLAUDE_CONFIG_DIR',
+            testCase.expected,
+          );
+        }
+        expect(environment).not.toHaveProperty('SENTINEL_SECRET');
+      } finally {
+        await claudeSupervisor.terminateDaemon(claudeChild, signal);
+      }
+    }
+
+    // CAN-9909: forward proxy env vars and branded speech-model dev override URLs;
+    // preserve control-bearing proxy URLs as a fail-closed invalid sentinel.
+    const speechOut = join(root, 'env-speech.json');
+    const { supervisor: speechSupervisor } = host({
+      environmentSource: {
+        ...(windows
+          ? {
+              SystemRoot: process.env.SystemRoot,
+              USERPROFILE: root,
+              APPDATA: root,
+              Https_Proxy: 'http://proxy.internal:3128',
+            }
+          : {
+              HOME: root,
+              HTTPS_PROXY: 'http://proxy.internal:3128',
+            }),
+        NO_PROXY: 'localhost\t127.0.0.1',
+        ALL_PROXY: 'http://all-proxy.internal:8080',
+        HTTP_PROXY: '\n',
+        CANOPY_DEV_SPEECH_MODEL_BASE_URL: 'file:///tmp/dev-models',
+        SENTINEL_SECRET: 'must-not-leak',
+      },
+    }).ports;
+    const speechChild = await speechSupervisor.spawnDaemon({
+      executable: node,
+      args: ['-e', script, speechOut],
+      signal,
+    });
+    try {
+      await expect(speechChild.exited).resolves.toEqual({
+        code: 0,
+        signal: null,
+      });
+      const environment: unknown = JSON.parse(
+        await fs.readFile(speechOut, 'utf8'),
+      );
+      expect(environment).toHaveProperty(
+        'HTTPS_PROXY',
+        'http://proxy.internal:3128',
+      );
+      expect(environment).toHaveProperty('NO_PROXY', 'localhost\t127.0.0.1');
+      expect(environment).toHaveProperty(
+        'ALL_PROXY',
+        'http://all-proxy.internal:8080',
+      );
+      expect(environment).toHaveProperty(
+        'CANOPY_DEV_SPEECH_MODEL_BASE_URL',
+        'file:///tmp/dev-models',
+      );
+      expect(environment).toHaveProperty(
+        'HTTP_PROXY',
+        'invalid://control-char-in-proxy-env',
+      );
+      expect(environment).not.toHaveProperty('SENTINEL_SECRET');
+    } finally {
+      await speechSupervisor.terminateDaemon(speechChild, signal);
     }
   });
 
@@ -678,7 +884,8 @@ describe('daemon host', () => {
       }
     },
   );
-  it('hands only the private per-launch bearer to the Electron migration adapter on stdin', async () => {
+  // One case, not two: the native contract legs pin this file's test count.
+  it('hands only private per-launch secrets on stdin: the migration bearer, and the owner secret on Windows too', async () => {
     const child = {
       pid: 123,
       exited: new Promise<{ code: number | null; signal: string | null }>(
@@ -720,6 +927,95 @@ describe('daemon host', () => {
     expect(JSON.stringify(request.args)).not.toContain(auth.secret);
     expect(JSON.stringify(request.environment)).not.toContain(auth.secret);
     await launch.ports.supervisor.terminateDaemon(daemon, signal);
+
+    // CAN-5771 D19: a Windows launch hands its owner secret and its own
+    // identity over stdin (stdin-owner-v2), with no startup claim, and
+    // presents the desktop peer proof only once that spawn is recorded.
+    const ownerCredential = createDaemonOwnerCredential();
+    const ownedSpawn = jest.fn<
+      ReturnType<CanopyOwnedDaemonChildren['spawn']>,
+      Parameters<CanopyOwnedDaemonChildren['spawn']>
+    >(() => Promise.resolve(child));
+    // Off Windows, the win32 runtime path is read as this host's runtime.
+    const windowsRuntime = win32.join(root, 'runtime');
+    const onHost = (target: unknown): unknown =>
+      target === windowsRuntime ? runtime : target;
+    const { lstat, realpath } = fsModule;
+    const lstatSpy = jest
+      .spyOn(fsModule, 'lstat')
+      .mockImplementation((target, ...rest) =>
+        lstat(String(onHost(target)), ...rest),
+      );
+    const realpathSpy = jest
+      .spyOn(fsModule, 'realpath')
+      .mockImplementation(async (target, ...rest) =>
+        target === windowsRuntime
+          ? windowsRuntime
+          : realpath(String(target), ...rest),
+      );
+    const windowsLaunch = host({
+      platform: 'win32',
+      ownedChildren: { spawn: ownedSpawn },
+      ownerCredential,
+      ownerHandover: {
+        process: { pid: 4242, startIdentity: 'win32-launcher-start' },
+      },
+    });
+    const { dataRootHash } = windowsLaunch;
+    expect(ownerCredential.peerProof(dataRootHash)).toBeUndefined();
+    // A pipe daemon refuses startup claims, so a Windows claim handoff
+    // fails closed before any spawn or owner secret rotation.
+    await expect(
+      windowsLaunch.ports.supervisor.spawnDaemon({
+        executable: node,
+        args: [],
+        claimHandle: { claimId: 'bearer-claim-secret' },
+        signal,
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        message: 'Core executable could not be started.',
+      },
+    });
+    expect(ownedSpawn).not.toHaveBeenCalled();
+    expect(ownerCredential.spawnedPid()).toBeNull();
+    const owned = await windowsLaunch.ports.supervisor.spawnDaemon({
+      executable: node,
+      args: [],
+      signal,
+    });
+    expect(ownedSpawn).toHaveBeenCalledTimes(1);
+    const [ownedRequest] = ownedSpawn.mock.calls[0];
+    expect(ownedRequest.environment.CANOPY_DAEMON_CLAIM_HANDOFF).toBe(
+      'stdin-owner-v2',
+    );
+    const handoff: unknown = JSON.parse(ownedRequest.stdin ?? '');
+    const ownerSecret = String(
+      Reflect.get(Object(Reflect.get(Object(handoff), 'owner')), 'secret'),
+    );
+    expect(ownerSecret).toMatch(/^[0-9a-f]{64}$/);
+    expect(handoff).toEqual({
+      claim: null,
+      owner: {
+        secret: ownerSecret,
+        pid: 4242,
+        startIdentity: 'win32-launcher-start',
+      },
+    });
+    expect(JSON.stringify(ownedRequest.args)).not.toContain(ownerSecret);
+    expect(JSON.stringify(ownedRequest.environment)).not.toContain(ownerSecret);
+    expect(ownerCredential.spawnedPid()).toBe(child.pid);
+    expect(ownerCredential.peerProof(dataRootHash)?.('connection-1')).toBe(
+      createCanopyDesktopPeerProof(
+        Buffer.from(ownerSecret, 'hex'),
+        'connection-1',
+        dataRootHash,
+      ),
+    );
+    await windowsLaunch.ports.supervisor.terminateDaemon(owned, signal);
+    lstatSpy.mockRestore();
+    realpathSpy.mockRestore();
   });
 
   // Windows variants of the Darwin native cases. Each descendant is detached,

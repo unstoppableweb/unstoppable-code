@@ -53,8 +53,7 @@ function fileBadgeKey(file: ChangedFileInfo): string {
  * Row test id, disambiguated by group only where it has to be.
  *
  * A path can appear in both groups — a file committed on the branch and then
- * modified again in the working tree — and the shared-container Changes view is
- * the first consumer that routinely renders both. Keying on `repoId:path` alone
+ * modified again in the working tree. Keying on `repoId:path` alone
  * produced two DOM nodes with the same id, which is a Playwright strict-mode
  * failure (CAN-2551). The React key and the selection check already include the
  * source.
@@ -74,47 +73,11 @@ function fileRowTestId(file: ChangedFileInfo, source: FileDiffSource): string {
  * folder indentation still exposes its whole meaning on hover and to assistive
  * technology.
  */
-/**
- * Whether this row's `+/−` chip carries information.
- *
- * Two independent rules, both opt-in per group so no existing caller changes
- * (CAN-2551):
- *
- * - `sourcesWithoutDiffCounts` — the caller has no counts at all for that
- *   group, so no row in it shows a chip.
- * - `sourcesWithUnknownZeroCounts` — the caller's counts for that group can be
- *   *absent* rather than zero, which arrives here as `0`/`0`. A shared
- *   container's publisher omits counts it cannot vouch for (binary numstat,
- *   rename/copy rows published as plain adds), and "+0 −0" would assert the
- *   file is unchanged when it plainly is not. Callers whose `0`/`0` is a real
- *   measurement — a mode-only change, an added empty file — leave this unset
- *   and keep the counts in the row title.
- *
- * Even when counts show, a zero count renders no chip.
- */
-function showsDiffCounts(
-  file: ChangedFileInfo,
-  sourcesWithoutDiffCounts: readonly FileDiffSource[] | undefined,
-  sourcesWithUnknownZeroCounts: readonly FileDiffSource[] | undefined,
-  source: FileDiffSource,
-): boolean {
-  if (sourcesWithoutDiffCounts?.includes(source) === true) return false;
-  if (
-    sourcesWithUnknownZeroCounts?.includes(source) === true &&
-    file.insertions === 0 &&
-    file.deletions === 0
-  ) {
-    return false;
-  }
-  return true;
-}
-
-function fileRowTitle(file: ChangedFileInfo, showDiffCounts: boolean): string {
+function fileRowTitle(file: ChangedFileInfo): string {
   const pathText =
     file.previousPath !== undefined
       ? `${file.previousPath} → ${file.path}`
       : file.path;
-  if (!showDiffCounts) return `${file.status}: ${pathText}`;
   return `${file.status}: ${pathText} (+${file.insertions} −${file.deletions})`;
 }
 
@@ -241,8 +204,6 @@ interface FileNodeRowProps {
   onSelect: (file: ChangedFileInfo, source: FileDiffSource) => void;
   onFileContextMenu?: FileContextMenu;
   badge?: FileBadgeCounts;
-  /** False when this row's group has no real counts to show. */
-  showDiffCounts: boolean;
   showFullPath?: boolean;
 }
 
@@ -252,7 +213,6 @@ function FileNodeRow({
   isSelected,
   onSelect,
   onFileContextMenu,
-  showDiffCounts,
   showFullPath = false,
   badge,
 }: FileNodeRowProps): JSX.Element {
@@ -263,7 +223,7 @@ function FileNodeRow({
   return (
     <DiffFileTreeRow
       testId={`diff-file-tree-row-${fileRowTestId(entry.file, entry.source)}`}
-      details={fileRowTitle(entry.file, showDiffCounts)}
+      details={fileRowTitle(entry.file)}
       layout={showFullPath ? 'tree-full-path' : 'tree'}
       indentation={depth * 16 + 8}
       file={{
@@ -271,8 +231,8 @@ function FileNodeRow({
         label: fileName,
         status: entry.file.status,
         selected: isSelected,
-        insertions: showDiffCounts ? entry.file.insertions : undefined,
-        deletions: showDiffCounts ? entry.file.deletions : undefined,
+        insertions: entry.file.insertions,
+        deletions: entry.file.deletions,
       }}
       onSelect={() => onSelect(entry.file, entry.source)}
       onContextMenu={
@@ -321,8 +281,6 @@ interface TreeRendererProps {
   expandedPaths: Set<string>;
   onTogglePath: (path: string) => void;
   fileBadges?: Map<string, FileBadgeCounts>;
-  sourcesWithoutDiffCounts?: readonly FileDiffSource[];
-  sourcesWithUnknownZeroCounts?: readonly FileDiffSource[];
 }
 
 function TreeRenderer({
@@ -335,8 +293,6 @@ function TreeRenderer({
   expandedPaths,
   onTogglePath,
   fileBadges,
-  sourcesWithoutDiffCounts,
-  sourcesWithUnknownZeroCounts,
 }: TreeRendererProps): JSX.Element {
   return (
     <>
@@ -361,8 +317,6 @@ function TreeRenderer({
                 expandedPaths={expandedPaths}
                 onTogglePath={onTogglePath}
                 fileBadges={fileBadges}
-                sourcesWithoutDiffCounts={sourcesWithoutDiffCounts}
-                sourcesWithUnknownZeroCounts={sourcesWithUnknownZeroCounts}
               />
             )}
           </div>
@@ -385,12 +339,6 @@ function TreeRenderer({
             onSelect={onSelectFile}
             onFileContextMenu={onFileContextMenu}
             badge={fileBadges?.get(fileBadgeKey(entry.file))}
-            showDiffCounts={showsDiffCounts(
-              entry.file,
-              sourcesWithoutDiffCounts,
-              sourcesWithUnknownZeroCounts,
-              entry.source,
-            )}
           />
         );
       })}
@@ -450,28 +398,6 @@ interface DiffFileTreeProps {
   collapseAllRequest?: number;
   expandAllRequest?: number;
   revealFileRequest?: number;
-  /**
-   * Groups whose `+/−` chips are hidden because the caller has no real counts
-   * for them (CAN-2551).
-   *
-   * A shared container publishes its uncommitted overlay without numstat
-   * counts, so those rows arrive as `0`/`0`. Rendering "+0 −0" claims the file
-   * is unchanged, which is worse than saying nothing; committed rows in the
-   * same tree do carry publisher-computed counts and keep their chips. Absent
-   * means every group shows counts, so no existing caller changes.
-   */
-  sourcesWithoutDiffCounts?: readonly FileDiffSource[];
-  /**
-   * Groups whose `0`/`0` means "the publisher did not tell us" rather than
-   * "nothing changed" (CAN-2551).
-   *
-   * A shared container's publisher omits counts it cannot vouch for — a binary
-   * numstat, or a rename/copy published as a plain add — and those arrive here
-   * as zeroes. Only rows in a listed group have their chip suppressed on that
-   * basis, so callers whose `0`/`0` is a real measurement (a mode-only change,
-   * an added empty file) keep theirs. Absent means no group opts in.
-   */
-  sourcesWithUnknownZeroCounts?: readonly FileDiffSource[];
 }
 
 export function DiffFileTree({
@@ -496,8 +422,6 @@ export function DiffFileTree({
   collapseAllRequest = 0,
   expandAllRequest = 0,
   revealFileRequest = 0,
-  sourcesWithoutDiffCounts,
-  sourcesWithUnknownZeroCounts,
 }: DiffFileTreeProps): JSX.Element {
   const tree = useMemo(
     () => buildTree(uncommitted, committed),
@@ -725,12 +649,6 @@ export function DiffFileTree({
                   onSelect={onSelectFile}
                   onFileContextMenu={onFileContextMenu}
                   badge={fileBadges?.get(fileBadgeKey(entry.file))}
-                  showDiffCounts={showsDiffCounts(
-                    entry.file,
-                    sourcesWithoutDiffCounts,
-                    sourcesWithUnknownZeroCounts,
-                    entry.source,
-                  )}
                 />
               ))
           ) : (
@@ -744,8 +662,6 @@ export function DiffFileTree({
               expandedPaths={expandedPaths}
               onTogglePath={handleTogglePath}
               fileBadges={fileBadges}
-              sourcesWithoutDiffCounts={sourcesWithoutDiffCounts}
-              sourcesWithUnknownZeroCounts={sourcesWithUnknownZeroCounts}
             />
           )}
         </div>

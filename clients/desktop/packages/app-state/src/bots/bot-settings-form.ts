@@ -32,6 +32,44 @@ export function botIdentityDraft(bot: BotRecord): BotIdentityDraft {
 }
 
 /**
+ * The pinned projects turned on (true) or off (false) in Bot settings. Held
+ * as changes, not a list: a pin can be to a project the picker doesn't offer,
+ * such as one of another organization or one that can't be checked now, and
+ * saving must keep it (CAN-9970).
+ */
+export type BotPinEdit = ReadonlyMap<string, boolean>;
+
+/** The Bot's pins as they are now, with `edit` applied: new ones go last. */
+export function botPinsAfter(bot: BotRecord, edit: BotPinEdit): string[] {
+  const stored = bot.pins.map((pin) => pin.projectId);
+  const added = [...edit].flatMap(([id, on]) =>
+    on && !stored.includes(id) ? [id] : [],
+  );
+  return [...stored.filter((id) => edit.get(id) !== false), ...added];
+}
+
+/**
+ * `edit` after a pick. `picked` speaks only for the projects `offered`. A
+ * project back to what the Bot has is no longer an edit.
+ */
+export function editBotPins(
+  bot: BotRecord,
+  edit: BotPinEdit,
+  picked: readonly string[],
+  offered: readonly string[],
+): BotPinEdit {
+  const shown = botPinsAfter(bot, edit);
+  const next = new Map(edit);
+  for (const id of offered) {
+    const on = picked.includes(id);
+    if (on === shown.includes(id)) continue;
+    if (on === bot.pins.some((pin) => pin.projectId === id)) next.delete(id);
+    else next.set(id, on);
+  }
+  return next;
+}
+
+/**
  * The New Bot rules (BOTS-26): a name of 1–40 characters that no other Bot
  * uses (case-insensitive), and a one-line description. The Bot's own name
  * is never taken.
@@ -50,9 +88,9 @@ export function validateBotIdentity(
       pins: draft.pins,
       instructions: '',
     },
-    bots.filter(
-      (other) => other.botId !== bot.botId && other.deletedAt === null,
-    ),
+    // The Bot itself stays in, so its own names are never taken.
+    bots.some((other) => other.botId === bot.botId) ? bots : [...bots, bot],
+    bot.botId,
   );
   return { name: validation.name, description: validation.description };
 }

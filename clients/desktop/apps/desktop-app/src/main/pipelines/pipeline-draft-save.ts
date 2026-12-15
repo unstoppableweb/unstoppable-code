@@ -29,7 +29,7 @@ import {
   CANOPY_OUTCOME_UNKNOWN_MESSAGE,
   CanopyOutcomeUnknownError,
 } from '@canopy/core-client/outcome';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   pipelineDefinitionChecksum,
   pipelineDefinitionReplayKey,

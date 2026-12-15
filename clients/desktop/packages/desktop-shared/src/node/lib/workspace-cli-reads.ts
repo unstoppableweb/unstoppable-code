@@ -1,4 +1,9 @@
 import { isActivitySectionId } from '../../constants/activity';
+import { recordedWorktreeCheckoutRoot } from '@canopy/core-runtime/node/workspace/worktree-checkout-location';
+import {
+  isWorkspaceWorktreeCheckoutRootKnown,
+  rememberWorkspaceWorktreeCheckoutRoot,
+} from './worktree-checkout-roots';
 import type { W5FileStore } from '@canopy/core-runtime/node/w5/file-store';
 import type { W5CaptureResult } from '@canopy/core-runtime/node/w5/commit-log/capture-contract';
 import * as path from 'node:path';
@@ -227,6 +232,47 @@ function normalizeStringArray(value: unknown): string[] | undefined {
   return normalized.length > 0 ? normalized : undefined;
 }
 
+/**
+ * Reads a workspace's manifest so this process's checkout path helpers know
+ * its checkout root. `known` says whether they do; when they don't, `error`
+ * is the read failure, or `undefined` for a missing manifest. Either way the
+ * helpers resolve `worktrees`.
+ */
+export async function loadWorkspaceWorktreeCheckoutRoot(
+  workspaceId: string,
+): Promise<{ known: boolean; error?: Error }> {
+  if (isWorkspaceWorktreeCheckoutRootKnown(workspaceId)) return { known: true };
+  // The read reports the root, but turns every failure into a default config.
+  await readWorkspaceConfig(workspaceId);
+  if (isWorkspaceWorktreeCheckoutRootKnown(workspaceId)) return { known: true };
+  try {
+    await readCliRecordFile(getWorkspaceConfigPath(workspaceId));
+  } catch (error) {
+    if (isMissingFile(error)) return { known: false };
+    return {
+      known: false,
+      error:
+        error instanceof Error
+          ? error
+          : new Error('The project manifest is unreadable.'),
+    };
+  }
+  return {
+    known: false,
+    error: new Error(
+      "The project manifest couldn't be read as a project manifest.",
+    ),
+  };
+}
+
+function isMissingFile(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    Reflect.get(error, 'code') === 'ENOENT'
+  );
+}
+
 async function readWorkspaceConfig(
   workspaceId: string,
   store?: W5FileStore,
@@ -249,12 +295,16 @@ async function readWorkspaceConfig(
           .map((repo) => normalizeRepo(repo))
           .filter((repo): repo is WorkspaceRepoData => repo !== null)
       : [];
+    const worktreeCheckoutRoot =
+      type === 'cowork' ? undefined : recordedWorktreeCheckoutRoot(parsed);
+    rememberWorkspaceWorktreeCheckoutRoot(workspaceId, worktreeCheckoutRoot);
     return {
       version: 1,
       type,
       repoPath:
         typeof parsed.repoPath === 'string' ? parsed.repoPath : undefined,
       repos,
+      worktreeCheckoutRoot,
       externalPath:
         typeof parsed.externalPath === 'string'
           ? parsed.externalPath

@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, realpath, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCliAntigravityHost } from '@canopy/desktop-shared/node/antigravity/cli-host';
@@ -20,8 +20,9 @@ import {
   createDesktopEnvironmentPort,
   type DesktopEnvironmentPort,
 } from '../../agent-actions/desktop-environment-port';
-import { windowAgentInterfacePort } from '../../agents/agent-interface-port';
+import { windowAgentInterfacePort } from '../../agent-host-adapters/window-agent-interface-port';
 import type { CanopyInjectedToolRuntime } from '../../canopy-tools/core';
+import { getDataDir } from '../../lib/paths';
 import {
   inheritedDenyRules,
   isApprovalPolicyWithin,
@@ -583,6 +584,66 @@ describe('an agent message to a chat that writes the workspace CLAUDE.md without
     await expect(
       port(true).agentMessageAdmission(target, { scope: caller, host }),
     ).rejects.toMatchObject({ code: 'authorization_conflict' });
+  });
+});
+
+describe('CAN-7167 an agent asks before writing the chat store backups', () => {
+  /** Under Auto at the data root, only a protected path asks before a write. */
+  async function writeOutcome(path: string): Promise<string> {
+    const root = await realpath(getDataDir());
+    const policy = await effectiveApprovalPolicy({
+      projectId: 'ws-dominance',
+      worktreeId: 'wt-1',
+      mode: 'auto',
+      sessionRules: [],
+      workspaceRoot: root,
+    });
+    return evaluateApproval(write(path), {
+      mode: 'auto',
+      rules: { session: [], project: [], global: [] },
+      workspaceRoot: policy?.root ?? root,
+      pathCaseInsensitive: policy?.pathCaseInsensitive ?? false,
+      protectedFileWritePaths: policy?.protectedFileWritePaths ?? [],
+    }).outcome;
+  }
+
+  it('asks before writing a backup, its records or a restore set-aside, and not for other data root files', async () => {
+    const root = await realpath(getDataDir());
+    const backups = join(root, 'backups', 'chat-storage');
+    expect(await writeOutcome(join(root, 'notes.txt'))).toBe('allow');
+    expect(await writeOutcome(backups)).toBe('prompt');
+    expect(
+      await writeOutcome(join(backups, 'before-flip', 'records.json')),
+    ).toBe('prompt');
+    // The two paths above were already inside the five-level backups rule;
+    // these two go deeper and depend on the chat store backup entry.
+    expect(
+      await writeOutcome(
+        join(
+          backups,
+          'before-flip',
+          'chat_storage_v2',
+          'workspaces',
+          'ws',
+          'chat-storage-v2',
+          'scope',
+          'transcripts',
+          'chat.jsonl',
+        ),
+      ),
+    ).toBe('prompt');
+    expect(
+      await writeOutcome(
+        join(
+          backups,
+          'before-flip.pre-restore-1',
+          'chat_storage_v2',
+          'chat-storage-v2',
+          'scope',
+          'live-index.json',
+        ),
+      ),
+    ).toBe('prompt');
   });
 });
 

@@ -9,6 +9,9 @@ import {
 } from 'react';
 import {
   ErrorBanner,
+  ProviderRowLabel,
+  ProviderStatusDot,
+  type ProviderStatusDotTone,
   SettingsRowsGroup,
   SettingsRowsRow,
 } from '@canopy/ui-shared/components';
@@ -27,7 +30,6 @@ import type {
   GitHubCloudControllerError,
 } from './use-github-cloud-connection';
 import { CodeReviewApprovalsSection } from './code-review-approvals-section';
-import { useIntegrationsSettingsSlots } from './integrations-settings-slots';
 import {
   GitHubAccountActionsLoading,
   GitHubAccountStatusLoading,
@@ -48,16 +50,16 @@ import {
 } from './github-cloud-view-parts';
 
 // ---------------------------------------------------------------------------
-// The GitHub card of the Connections page (REG-3020; reframed by CAN-7162;
-// rows since the Settings redesign, 2026-11-23).
+// The GitHub card of the Git page (REG-3020; reframed by CAN-7162; rows
+// since the Settings redesign, 2026-11-23; on Connections until it moved).
 //
 // Rows of one settings group: "GitHub account" (the linked account, which
 // review approvals need, with its link actions), "GitHub app" (the install
 // cloud projects need, shown only while it still needs installing or
 // finishing, or an account is blocked on GitHub), then AI review approvals
-// while the connection is active. A host may place the rows among its own
-// (`IntegrationsSettingsSlots`): desktop leads with this computer's GitHub
-// sign-in and follows with its sign-in method.
+// while the connection is active. This computer's own GitHub sign-in is not
+// here: desktop shows it as a section of its own above this one
+// (`GitSettingsSlots`), since it is a different connection.
 //
 // It serves two things: the linked GitHub account, which review approvals
 // need, and the App install, which cloud projects need. It reads as the
@@ -313,26 +315,41 @@ export interface GitHubCloudConnectionCardProps {
   readonly controller: GitHubCloudConnectionController;
 }
 
-/** The linked account's subtitle: its state, or the running process. */
-function accountStatus(
+/**
+ * The linked account's subtitle (its state, or the running process) and its
+ * dot (forms.md: a connection row shows its state as a dot after its name),
+ * from one switch so the words and the dot never disagree. Neither shows
+ * before the first read, so the dot never flashes a wrong state.
+ */
+function accountView(
   controller: GitHubCloudConnectionController,
   brandName: string,
   login: ReactNode,
-): ReactNode {
+): { readonly status: ReactNode; readonly tone: ProviderStatusDotTone | null } {
   const { connection } = controller;
-  if (connection === null) return null;
+  if (connection === null) return { status: null, tone: null };
   const status = describeStatus(controller, brandName, 'account');
-  if (status?.progress === true) return statusSentence(status);
+  if (status?.progress === true)
+    return { status: statusSentence(status), tone: 'pending' };
   switch (connection.state) {
     case 'DISCONNECTED':
-      // Says what the link is for: beside this computer's own GitHub
-      // sign-in, a bare "Not linked." reads as a contradiction.
-      return 'Not linked. Review approvals and cloud projects need it.';
+      // The section's description says what the link is for, and this
+      // computer's own sign-in is a section of its own above it.
+      return { status: 'Not linked.', tone: 'signed-out' };
     case 'NEEDS_REAUTH':
-      return status === null ? null : statusSentence(status);
+      return {
+        // The red dot always has words beside it.
+        status: status === null ? 'Link GitHub again.' : statusSentence(status),
+        tone: 'failed',
+      };
     case 'NEEDS_INSTALL':
+    // The account is linked; the app install it still needs is the GitHub
+    // app row's own state, with its own words under it.
     case 'ACTIVE':
-      return connection.githubLogin ? <>Linked as {login}.</> : 'Linked.';
+      return {
+        status: connection.githubLogin ? <>Linked as {login}.</> : 'Linked.',
+        tone: 'connected',
+      };
   }
 }
 
@@ -356,16 +373,10 @@ function appStatus(
 export function GitHubCloudConnectionCard({
   controller,
 }: GitHubCloudConnectionCardProps): JSX.Element {
-  const { GitHubConnectionFrame } = useIntegrationsSettingsSlots();
-  const rows = <GitHubCloudRows controller={controller} />;
   return (
     <section aria-label="GitHub" data-testid="github-cloud-card">
       <SettingsRowsGroup>
-        {GitHubConnectionFrame ? (
-          <GitHubConnectionFrame>{rows}</GitHubConnectionFrame>
-        ) : (
-          rows
-        )}
+        <GitHubCloudRows controller={controller} />
       </SettingsRowsGroup>
     </section>
   );
@@ -397,6 +408,8 @@ function GitHubCloudRows({
       {connection.githubLogin}
     </span>
   ) : null;
+  const account = accountView(controller, brand.displayName, login);
+  const tone = account.tone;
   const appRow =
     connection !== null && showsAppRow(connection, controller.stale);
   // The first read: nothing to describe yet, so the row shows samples.
@@ -407,16 +420,28 @@ function GitHubCloudRows({
       <SettingsRowsRow
         dataTestId="github-cloud-account"
         label={
-          <span ref={focusRef} tabIndex={-1}>
-            GitHub account
-          </span>
+          <ProviderRowLabel
+            name={
+              <span ref={focusRef} tabIndex={-1}>
+                GitHub account
+              </span>
+            }
+            status={
+              tone ? (
+                <ProviderStatusDot
+                  tone={tone}
+                  data-testid="github-cloud-status-dot"
+                />
+              ) : undefined
+            }
+          />
         }
         description={
           <>
             {/* A polite live region, mounted from the first render so the
                 first state it describes is announced as a change. */}
             <span role="status" data-testid="github-cloud-status">
-              {accountStatus(controller, brand.displayName, login)}
+              {account.status}
             </span>
             {firstRead ? <GitHubAccountStatusLoading /> : null}
           </>

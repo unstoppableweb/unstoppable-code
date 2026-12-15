@@ -98,6 +98,10 @@ import {
   CHAT_REPOSITORY_FAILED_TITLE,
   CHAT_VIEW_FAILED_TITLE,
 } from '../revisioned-copy';
+import {
+  unacceptedTurnTimerId,
+  unsentPromptErrorId,
+} from '@canopy/agent-transcript/lib/turn-boundary';
 import { resolveClaudeForkResumePoint } from '@canopy/desktop-shared/lib/claude-fork-resume-point';
 import { getLockedHarness } from '@/lib/chatProviderLock';
 import {
@@ -2014,6 +2018,14 @@ export const createMessagingSlice: StateCreator<
             },
           };
         });
+      if (
+        options?.onTerminalQueueAccepted &&
+        get()
+          .worktreeChats[key]?.tabs.find((entry) => entry.id === chatId)
+          ?.queuedMessages.includes(launchMessage)
+      ) {
+        options.onTerminalQueueAccepted();
+      }
       markAutoSurfacePending();
       applyTerminalSendUiState();
       scheduleAutoBranchNaming();
@@ -3541,6 +3553,11 @@ export const createMessagingSlice: StateCreator<
       refusedSend = sendResult?.refusedSend;
       if (refusedSend) {
         const message = refusedSend.message;
+        const ollamaUnavailable = refusedSend.code === 'ollama_unavailable';
+        if (ollamaUnavailable)
+          useOllamaConnectionBannerStore
+            .getState()
+            .showUnavailable(ollamaBannerTarget);
         const restored = options?.onPreDispatchRejected?.() === true;
         if (!restored) throw new Error(message);
         sendRefused = true;
@@ -3555,7 +3572,7 @@ export const createMessagingSlice: StateCreator<
               (message) =>
                 message.id !== userMsg.id && message.id !== timerMsg.id,
             ),
-            sendRefusal: message,
+            sendRefusal: ollamaUnavailable ? undefined : message,
           })),
         );
         if (options?.throwOnDispatchFailure === true) throw new Error(message);
@@ -3817,9 +3834,20 @@ export const createMessagingSlice: StateCreator<
         if (!wc2) return state;
         const tabs = wc2.tabs.map((t) => {
           if (t.id !== chatId) return t;
+          // Main saves this row and the closed timer too, when the prompt was
+          // committed and never sent (CAN-9973). The same ids, so the chat
+          // shows each once, whichever comes first.
+          const errorId = unsentPromptErrorId(userMsg.id);
+          const timerId = unacceptedTurnTimerId(userMsg.id);
+          const timerSaved = t.messages.some(({ id }) => id === timerId);
+          const turnMessages = t.messages.flatMap((message) => {
+            if (message.id === errorId) return [];
+            if (message.id !== timerMsg.id) return [message];
+            return timerSaved ? [] : [{ ...message, id: timerId }];
+          });
           // A failed send ends no background work from an earlier turn.
           const completedMessages = closeOpenToolUseBlocks(
-            completeTurnTimer(t.messages, failedAt),
+            completeTurnTimer(turnMessages, failedAt),
             {
               liveness: selectChildToolLiveness(
                 useLiveBackgroundTaskStore.getState(),
@@ -3831,7 +3859,7 @@ export const createMessagingSlice: StateCreator<
             },
           );
           const visibleErrorMessage: ChatMessage = {
-            id: nextMsgId(),
+            id: errorId,
             role: 'system',
             blocks: [{ type: 'text', text: errorMessage }],
             timestamp: failedAt,

@@ -60,7 +60,6 @@ import {
   PinFilledIcon,
   PinIcon,
   SettingsIcon,
-  ShareIcon,
   TrashIcon,
   type AppIcon,
 } from '../icons/AppIcons';
@@ -454,7 +453,9 @@ function WorkEntryRowImpl({
     hasPendingQuestion,
     hasUnread,
   });
-  const showWorking = !isDone && working;
+  // A chat waiting on the person is blocked, not working: the orange dot
+  // replaces the spinner so a parked agent never reads as progress.
+  const showWorking = !isDone && working && !hasPendingQuestion;
   const shownBackgroundTasks = isDone || working ? 0 : backgroundTasks;
   const statusLeads =
     leadingGlyph === undefined && statusPlacement === 'leading';
@@ -493,6 +494,10 @@ function WorkEntryRowImpl({
       : 2
     : (onDelete ? 1 : 0) + (hasMenu ? 1 : 0);
   const coarseActionCount = compactActions ? (hasMenu ? 1 : 0) : actionCount;
+  // A status that opens no preview is not actionable, so on a fine pointer
+  // it yields the row's end to the revealed actions (CAN-10096).
+  const trailingStatusYields =
+    hasTrailingStatus && actionCount > 0 && renderUnreadPreview === undefined;
 
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -667,8 +672,14 @@ function WorkEntryRowImpl({
         coarseActionCount,
         hasTrailingStatus,
         hasMetadataBadge,
+        trailingStatusYields,
       )
-    : titleReserveClassName(actionCount, hasTrailingStatus, hasMetadataBadge);
+    : titleReserveClassName(
+        actionCount,
+        hasTrailingStatus,
+        hasMetadataBadge,
+        trailingStatusYields,
+      );
   const coarseReserveClassName = hasTrailingStatus
     ? ''
     : coarseActionCount === 2
@@ -850,12 +861,14 @@ function WorkEntryRowImpl({
       )}
       {/* Beside the age or status, 7px off its 24px cell, so its center lands
           on the hover Pin button's icon while Archive's takes that spot. A row
-          with neither (a Bot row) pads in the cell's 24px and the 6px gap, so
-          the pin stays off the empty Archive slot. */}
+          with neither (a Bot row) centers the pin in a 24px cell at the row's
+          end, under the section headers' "+" buttons. */}
       {compactActions && pinnedToTop && (
         <span
           className={`ml-auto mr-0.25 ${
-            !hasTrailingStatus && lastActivityAt === undefined ? 'pr-7.5 ' : ''
+            !hasTrailingStatus && lastActivityAt === undefined
+              ? 'w-6 justify-center '
+              : ''
           }inline-flex shrink-0 fg-secondary group-hover/sidebar-item:hidden group-focus-within/sidebar-item:hidden pointer-coarse:hidden`}
           role="img"
           aria-label="Pinned"
@@ -877,9 +890,14 @@ function WorkEntryRowImpl({
           backgroundTasks={shownBackgroundTasks}
           attentionDot={attentionDot}
           actionCount={actionCount}
+          yieldsToActions={trailingStatusYields}
           testIdFor={testIdFor}
-          onDotActivate={showUnreadPreview}
-          onDotBlur={hideUnreadPreview}
+          {...(renderUnreadPreview === undefined
+            ? {}
+            : {
+                onDotActivate: showUnreadPreview,
+                onDotBlur: hideUnreadPreview,
+              })}
         />
       )}
       {/* The auto-delete badge sits at the row's end, where the last action
@@ -971,13 +989,21 @@ function WorkEntryRowImpl({
  * slot's padding does, so the status slides left beside the revealed buttons.
  * On a coarse pointer a metadata badge (pin or shared) keeps its footprint
  * and carries the coarse reserve instead, so the title drops its own (two
- * would stack).
+ * would stack). A status that yields to the actions leaves the flow on a
+ * fine pointer's hover, so the title carries the hover reserve there; the
+ * slot keeps the coarse one.
  */
 function titleReserveClassName(
   actionCount: number,
   hasTrailingStatus: boolean,
   hasMetadataBadge: boolean,
+  statusYields: boolean,
 ): string {
+  if (statusYields) {
+    return actionCount === 1
+      ? 'pointer-fine:group-hover/sidebar-item:pr-7 pointer-fine:group-focus-within/sidebar-item:pr-7'
+      : 'pointer-fine:group-hover/sidebar-item:pr-14 pointer-fine:group-focus-within/sidebar-item:pr-14';
+  }
   if (hasTrailingStatus || actionCount === 0) return '';
   if (actionCount === 1) {
     return hasMetadataBadge
@@ -995,13 +1021,21 @@ function titleReserveClassName(
  * and the touch-only ••• on a coarse pointer. As on regular rows, the title
  * carries it only while no status renders; otherwise the status slot's
  * padding does, and a second reserve here would clip the title (CAN-8922).
+ * A status that yields to the actions leaves the flow on a fine pointer's
+ * hover, so the title carries the hover reserve there.
  */
 function compactTitleReserveClassName(
   actionCount: number,
   coarseActionCount: number,
   hasTrailingStatus: boolean,
   hasMetadataBadge: boolean,
+  statusYields: boolean,
 ): string {
+  if (statusYields) {
+    return actionCount === 3
+      ? 'pointer-fine:group-hover/sidebar-item:pr-21.5 pointer-fine:group-focus-within/sidebar-item:pr-21.5'
+      : 'pointer-fine:group-hover/sidebar-item:pr-14.5 pointer-fine:group-focus-within/sidebar-item:pr-14.5';
+  }
   if (hasTrailingStatus) return '';
   const hover =
     actionCount === 3
@@ -1033,7 +1067,7 @@ interface WorkEntryRowLeadingSlotProps {
 
 const LEADING_STATUS_LABELS: Record<WorkEntryRowLeadingStatus, string | null> =
   {
-    'needs-input': 'Question waiting',
+    'needs-input': 'Waiting for you',
     working: 'Working',
     unread: 'Unread messages',
     background: null,
@@ -1165,8 +1199,10 @@ export interface WorkEntryRowTrailingStatusProps {
   /** Live background tasks: the neutral spinner when nothing is working. */
   backgroundTasks?: number;
   attentionDot: 'question' | 'unread' | null;
-  /** Hover-revealed action buttons the cluster parks beside (0–3). */
+  /** Hover-revealed action buttons the cluster yields to or parks beside (0–3). */
   actionCount: number;
+  /** On a fine pointer, step aside (sr-only) while the row shows its actions. */
+  yieldsToActions?: boolean;
   testIdFor: (suffix: string) => string;
   /** Opens the unread preview from a hovered or focused dot. */
   onDotActivate?: (element: HTMLElement) => void;
@@ -1176,14 +1212,18 @@ export interface WorkEntryRowTrailingStatusProps {
 /**
  * The status slot: the Working spinner beside at most one attention dot, in
  * action-button-sized w-6 slots whose last center sits under the right-most
- * 24px button (-mr-0.5). On hover, padding parks the cluster flush beside the
- * revealed buttons, so it stays visible next to them.
+ * 24px button (-mr-0.5). While a fine-pointer row is hovered or holds focus,
+ * the cluster yields to the revealed buttons so only actions show (CAN-10096);
+ * sr-only keeps its labels in the accessibility tree. A dot that opens a
+ * preview is itself actionable, so that cluster parks beside the buttons
+ * instead. Touch always shows the buttons, so the cluster parks there too.
  */
 export function WorkEntryRowTrailingStatus({
   working,
   backgroundTasks = 0,
   attentionDot,
   actionCount,
+  yieldsToActions = false,
   testIdFor,
   onDotActivate,
   onDotBlur,
@@ -1206,15 +1246,21 @@ export function WorkEntryRowTrailingStatus({
   };
   return (
     <span
-      className={
-        actionCount === 3
-          ? 'inline-flex h-5 shrink-0 items-center justify-end -mr-0.5 pointer-fine:group-hover:pr-21 pointer-fine:group-focus-within:pr-21 pointer-coarse:pr-12'
-          : actionCount === 2
-            ? 'inline-flex h-5 shrink-0 items-center justify-end -mr-0.5 pointer-fine:group-hover:pr-14 pointer-fine:group-focus-within:pr-14 pointer-coarse:pr-12'
-            : actionCount === 1
-              ? 'inline-flex h-5 shrink-0 items-center justify-end -mr-0.5 pointer-fine:group-hover:pr-7 pointer-fine:group-focus-within:pr-7 pointer-coarse:pr-6'
-              : 'inline-flex h-5 shrink-0 items-center justify-end -mr-0.5'
-      }
+      className={`inline-flex h-5 shrink-0 items-center justify-end -mr-0.5 ${
+        actionCount === 0
+          ? ''
+          : yieldsToActions
+            ? `pointer-fine:group-hover/sidebar-item:sr-only pointer-fine:group-focus-within/sidebar-item:sr-only ${
+                actionCount === 1
+                  ? 'pointer-coarse:pr-6'
+                  : 'pointer-coarse:pr-12'
+              }`
+            : actionCount === 3
+              ? 'pointer-fine:group-hover:pr-21 pointer-fine:group-focus-within:pr-21 pointer-coarse:pr-12'
+              : actionCount === 2
+                ? 'pointer-fine:group-hover:pr-14 pointer-fine:group-focus-within:pr-14 pointer-coarse:pr-12'
+                : 'pointer-fine:group-hover:pr-7 pointer-fine:group-focus-within:pr-7 pointer-coarse:pr-6'
+      }`}
       data-testid={testIdFor('-status-slot')}
     >
       {/* The dots need no tooltip; they open the unread preview. */}
@@ -1237,7 +1283,7 @@ export function WorkEntryRowTrailingStatus({
       {attentionDot === 'question' && (
         <span
           {...dotProps}
-          aria-label="Question waiting"
+          aria-label="Waiting for you"
           data-testid={testIdFor('-question')}
         >
           <Dot tone="attention" />
@@ -1388,6 +1434,22 @@ function WorkEntryRowCompactActions({
   const slot = (
     <span aria-hidden="true" className="w-7 shrink-0 pointer-coarse:hidden" />
   );
+  // A pinned row whose host offers no Pin here keeps its pin mark on hover,
+  // read-only, in the Pin slot, so the pin never disappears while the
+  // other actions show (CAN-10099). The resting pin hides on hover, as it
+  // does under a Pin button.
+  const pinSlot = pinned ? (
+    <span
+      className="invisible inline-flex w-7 shrink-0 items-center justify-center fg-secondary group-hover/sidebar-item:visible group-focus-within/sidebar-item:visible pointer-coarse:hidden"
+      role="img"
+      aria-label="Pinned"
+      data-testid={testIdFor('-pinned-slot')}
+    >
+      <PinFilledIcon size={16} />
+    </span>
+  ) : (
+    slot
+  );
   const menuInArchiveSlot =
     menuButtonOnHover && onArchive === undefined && menuButtonRef !== undefined;
   return (
@@ -1446,7 +1508,7 @@ function WorkEntryRowCompactActions({
           data-testid={testIdFor(leadingAction.testIdSuffix)}
         />
       ) : (
-        slot
+        pinSlot
       )}
       {onArchive ? (
         <RailIconButton
@@ -1591,8 +1653,6 @@ export interface WorkEntryRowMenuItemsProps {
   done?: boolean;
   /** Shows Mark done / Mark active, called with the next status. */
   onToggleDone?: (status: WorkEntryRowStatus) => void;
-  /** Shows Share. */
-  onShare?: () => void;
   /**
    * This entry's saved notification choice. Shows the Notifications choices
    * when supplied together with `onNotificationChoice`.
@@ -1640,7 +1700,6 @@ export function WorkEntryRowMenuItems({
   onRename,
   done = false,
   onToggleDone,
-  onShare,
   notifications,
   onNotificationChoice,
   autoDelete,
@@ -1655,7 +1714,7 @@ export function WorkEntryRowMenuItems({
 }: WorkEntryRowMenuItemsProps): JSX.Element {
   const removalDisabled = removalDisabledReason !== undefined;
   const hasActionRows = Boolean(
-    onTogglePin || afterPin || onRename || onToggleDone || onShare,
+    onTogglePin || afterPin || onRename || onToggleDone,
   );
   const notificationsShown =
     notifications !== undefined &&
@@ -1702,17 +1761,6 @@ export function WorkEntryRowMenuItems({
             <CheckIcon />
           </MenuItemIcon>
           {done ? 'Mark active' : 'Mark done'}
-        </MenuItem>
-      )}
-      {onShare && (
-        <MenuItem
-          onClick={run(onShare)}
-          data-testid={menu.testIdFor('-invite')}
-        >
-          <MenuItemIcon>
-            <ShareIcon />
-          </MenuItemIcon>
-          Share
         </MenuItem>
       )}
       {notifications && onNotificationChoice && (

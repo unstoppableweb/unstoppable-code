@@ -1,17 +1,11 @@
-import {
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-} from 'node:fs';
-import os from 'node:os';
+import { readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import { CanopyAppDriver } from './canopyApp.mjs';
 import { seedDemoWorkspaces } from './demoWorkspaces.mjs';
 import {
   registerScenario,
+  createApprovalTestDataDir,
   seedWorkspaceApprovals,
   seedWorktreeChat,
   DEFAULT_MOCK_BASE_URL,
@@ -60,8 +54,8 @@ function* filesUnder(dir) {
 test.describe('agent secret requests', () => {
   test('a person provides secrets to a live Claude turn without any value reaching the model, the transcript or disk', async () => {
     test.setTimeout(240_000);
-    const userDataDir = mkdtempSync(
-      path.join(os.tmpdir(), 'canopy-agent-secret-requests-'),
+    const userDataDir = createApprovalTestDataDir(
+      'canopy-agent-secret-requests-',
     );
     seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
     seedWorkspaceApprovals({
@@ -216,9 +210,7 @@ test.describe('agent secret requests', () => {
   test('Stop cancels a waiting request so no late answer can store a value', async () => {
     test.setTimeout(240_000);
     const marker = 'Canopy-CSECRETSTOP';
-    const userDataDir = mkdtempSync(
-      path.join(os.tmpdir(), 'canopy-agent-secret-stop-'),
-    );
+    const userDataDir = createApprovalTestDataDir('canopy-agent-secret-stop-');
     seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
     seedWorkspaceApprovals({
       userDataDir,
@@ -312,8 +304,8 @@ test.describe('agent secret requests', () => {
   test("in Full access a Claude chat's own commands read a provided secret until it is revoked", async () => {
     test.setTimeout(300_000);
     const marker = 'Canopy-CSECRETAMBIENT';
-    const userDataDir = mkdtempSync(
-      path.join(os.tmpdir(), 'canopy-agent-secret-ambient-'),
+    const userDataDir = createApprovalTestDataDir(
+      'canopy-agent-secret-ambient-',
     );
     seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
     seedWorkspaceApprovals({
@@ -462,8 +454,8 @@ test.describe('agent secret requests', () => {
   test('a Codex chat in Full access offers Restart to apply for a secret provided mid-thread', async () => {
     test.setTimeout(300_000);
     const marker = 'Canopy-CSECRETRESTART';
-    const userDataDir = mkdtempSync(
-      path.join(os.tmpdir(), 'canopy-agent-secret-restart-'),
+    const userDataDir = createApprovalTestDataDir(
+      'canopy-agent-secret-restart-',
     );
     seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
     seedWorkspaceApprovals({
@@ -631,9 +623,7 @@ function runStep() {
 }
 
 async function startSecretChat({ marker, mode, steps, observers }) {
-  const userDataDir = mkdtempSync(
-    path.join(os.tmpdir(), 'canopy-agent-secret-use-'),
-  );
+  const userDataDir = createApprovalTestDataDir('canopy-agent-secret-use-');
   seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
   seedWorkspaceApprovals({
     userDataDir,

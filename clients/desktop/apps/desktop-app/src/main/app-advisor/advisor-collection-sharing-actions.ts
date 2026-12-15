@@ -188,6 +188,19 @@ async function importShared(
   host: AdvisorCollectionSharingHost,
 ): Promise<Response> {
   const detail = await host.getShared(collectionId);
+  // A share read without its custom skill texts (too large to hold whole)
+  // can't be imported from here: never a partial import. Only team and
+  // organization shares expose Collections' Add flow.
+  if (detail.customSkillsOmitted === true) {
+    const canImportFromCollections =
+      detail.shareScope === 'team' || detail.shareScope === 'organization';
+    return failure(
+      'invalid_target',
+      canImportFromCollections
+        ? `The shared collection "${detail.collection.name}" is too large to import here. Import it from Collections instead.`
+        : `The shared collection "${detail.collection.name}" is too large to import.`,
+    );
+  }
   const answer = await host.confirm(importQuestion(detail), {
     confirm: IMPORT_COLLECTION,
     decline: KEEP_COLLECTIONS,

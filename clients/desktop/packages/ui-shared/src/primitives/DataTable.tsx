@@ -2,8 +2,8 @@
  * The one shared data table for desktop and web (docs/design/layout.md#tables).
  *
  * The look is the framed card: a hairline card on `bg-base`, a 32px header
- * band on `bg-secondary` with 12px medium labels, 36px body rows split by a
- * hairline, 13px text with the first column in the primary ink and the rest
+ * band on `bg-secondary` with 13px medium labels, 36px body rows split by a
+ * hairline, 14px text with the first column in the primary ink and the rest
  * secondary, numbers right-aligned in tabular figures. A row takes the hover
  * fill only when it does something.
  *
@@ -29,7 +29,6 @@
  * with the row radius, like a menu row. Its rows scroll in an
  * `OverlayScrollArea`, so the scrollbar takes no width.
  */
-import { IconCircleQuestionmark } from '../icons/AppGlyphs.generated';
 import { OverlayScrollArea } from './OverlayScrollArea';
 import { Tooltip } from './Tooltip';
 import {
@@ -46,7 +45,7 @@ import {
   type Ref,
   type RefObject,
 } from 'react';
-import { ArrowUpIcon } from '../icons/AppIcons';
+import { ArrowUpIcon, QuestionMarkIcon } from '../icons/AppIcons';
 import { REPLAY_BLOCK_CLASS, REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import { Skeleton, SKELETON_KEEP } from './Skeleton';
 import { EmptyStateRow } from './StatusBlocks';
@@ -305,7 +304,10 @@ export function DataTableFrame({
         ? undefined
         : new ResizeObserver(update);
     observer?.observe(frame);
-    if (frame.firstElementChild) observer?.observe(frame.firstElementChild);
+    // The table itself: the scroller's content wrapper keeps the card's
+    // width while a wider table overflows it.
+    const tableElement = frame.querySelector('table');
+    if (tableElement) observer?.observe(tableElement);
     frame.addEventListener('scroll', update, { passive: true });
     return (): void => {
       observer?.disconnect();
@@ -383,23 +385,28 @@ export function DataTableFrame({
         className,
       )}
     >
-      <div
-        ref={frameRef}
-        data-overflow={scrollable ? overflow : undefined}
-        {...(scrollable
-          ? { role: 'region', 'aria-label': caption ?? 'Table', tabIndex: 0 }
-          : {})}
-        style={maxHeight === undefined ? undefined : { maxHeight }}
-        className={joinClasses(
-          'data-table-scroll focus-ring focus-ring-inset overflow-x-auto rounded-xl',
-          // A focused row scrolls clear of a sticky header band.
-          '[&:has(>table>thead.sticky)]:scroll-pt-8',
-          (maxHeight !== undefined || fill) && 'overflow-y-auto',
-          fill && 'min-h-0 flex-1',
-        )}
+      <OverlayScrollArea
+        viewportRef={frameRef}
+        className={fill ? 'min-h-0 flex-1' : undefined}
+        viewportProps={{
+          ...(scrollable
+            ? {
+                role: 'region',
+                'aria-label': caption ?? 'Table',
+                tabIndex: 0,
+                'data-overflow': overflow,
+              }
+            : {}),
+          ...(maxHeight === undefined ? {} : { style: { maxHeight } }),
+        }}
+        viewport="table"
+        // A focused row scrolls clear of a sticky header band.
+        viewportClassName="[&:has(thead.sticky)]:scroll-pt-8"
+        // Clear of the card's 16px corners.
+        thumbEndInset={16}
       >
         {table}
-      </div>
+      </OverlayScrollArea>
     </div>
   );
 }
@@ -1210,7 +1217,7 @@ export function DataTable<T>({
                     data-testid={derivedTestId(testId, `hint-${column.key}`)}
                     className="focus-ring relative inline-flex rounded-sm fg-tertiary before:absolute before:-inset-0.5 before:content-[''] pointer-coarse:before:-inset-y-4"
                   >
-                    <IconCircleQuestionmark size={12} />
+                    <QuestionMarkIcon size="sm" />
                   </span>
                 </Tooltip>
               ) : undefined
@@ -1274,7 +1281,7 @@ export function CsvPreviewTable({
       )}
       <tbody>
         {rows.map((row, rowIndex) => (
-          <tr key={rowIndex} className="hover:bg-fg-primary/[0.04]">
+          <tr key={rowIndex} className="hover:bg-secondary">
             {row.map((cell, index) => (
               <td
                 key={index}

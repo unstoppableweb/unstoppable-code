@@ -1,7 +1,7 @@
 import {
   ChatWaitLifecycle,
   type ChatWaitNoClientMode,
-} from '@canopy/core-runtime/node/agent/waits';
+} from '@canopy/core-runtime/node/agent/waits/chat-wait-lifecycle';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 
 /** What makes a desktop chat client eligible to answer (CAN-4128 D18). */
@@ -43,6 +43,17 @@ export function getDesktopChatWaits(): ChatWaitLifecycle {
       logMainProcessWarn(`[chat-waits] ${context} failed`, error),
   });
   return lifecycle;
+}
+
+/** True when a window or remote controller is currently attached. */
+export function isChatClientPresenceAttached(): boolean {
+  const source = presenceSource;
+  if (!source) return false;
+  const win = source.getMainWindow();
+  return (
+    (win !== null && !win.isDestroyed()) ||
+    source.remoteControllerAttached?.() === true
+  );
 }
 
 /** Tests only: drop the singleton; the next get builds a fresh one with these options. */

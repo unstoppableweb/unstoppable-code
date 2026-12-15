@@ -10,6 +10,8 @@ import {
   validateWorkspaceTemplateStarterPrompts,
 } from '@canopy/protocol';
 import { isProjectStartPage } from '@canopy/protocol/start-page';
+import { changedDefaultPreset } from '@canopy/core-runtime/node/w5/workspace-metadata/cowork-settings';
+import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import type {
   CoworkSidebarItem,
   CoworkWorkspaceSettings,
@@ -375,8 +377,10 @@ export async function recordCoworkWorkspaceMetadata(
           next.starterPrompts = req.starterPrompts;
         if (req.startPage === null) delete next.startPage;
         else if (req.startPage !== undefined) next.startPage = req.startPage;
-        const preset = next.presets?.find(
-          (candidate) => candidate.id === next.defaultPresetId,
+        const preset = changedDefaultPreset(
+          settings,
+          next,
+          normalizePluginSelections,
         );
         config.defaultPluginSelections =
           preset?.pluginSelections ??

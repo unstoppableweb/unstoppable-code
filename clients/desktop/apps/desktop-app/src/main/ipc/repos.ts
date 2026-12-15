@@ -2,9 +2,8 @@ import {
   normalizeRepositoryCloneUrl,
   repositoryNameFromCloneUrl,
 } from '@canopy/protocol/remote-control/shell';
-import { type Dirent } from 'node:fs';
-import { mkdir, readdir, rmdir, stat } from 'node:fs/promises';
-import { basename, isAbsolute, join, posix, win32 } from 'node:path';
+import { mkdir, rmdir } from 'node:fs/promises';
+import { basename, isAbsolute, posix, win32 } from 'node:path';
 import {
   IPC_CHANNELS,
   type AddRemoteRepoRequest,
@@ -27,10 +26,17 @@ import {
   isGitRepo,
 } from '../lib/git';
 import { getDefaultReposDir } from '../lib/paths';
-import { readCanopyJson } from '../lib/canopy-json';
-import { remoteUrlsMatch } from '../lib/repo-url-matcher';
+import { validateCanopyJson } from '../lib/canopy-json';
+import {
+  listDefaultRepositoriesInDaemon,
+  probeCloneDestinationInDaemon,
+  readDefaultCloneDirectoryInDaemon,
+  readRepositoryConfigInDaemon,
+  resolveRepositorySelectionInDaemon,
+} from '../lib/daemon-local-repository-route';
 import { showOpenDialogForEvent } from '../lib/dialog-window';
 import { registerIpcHandler } from './register';
+import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import { reserveUniqueDestination } from '../lib/unique-destination';
 import { readRepositoryRemoteUrl } from '../canopy-runtime/worker-git-dispatch';
 import { remoteUrlForCaller } from '../canopy-runtime/remote-url-redaction';
@@ -46,15 +52,6 @@ function inferRepoNameFromRemote(remoteUrl: string): string {
   return repositoryNameFromCloneUrl(remoteUrl);
 }
 
-async function pathExists(path: string): Promise<boolean> {
-  try {
-    await stat(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function isValidRepoName(name: string): boolean {
   return (
     name !== '.' &&
@@ -65,6 +62,11 @@ function isValidRepoName(name: string): boolean {
   );
 }
 
+/**
+ * The checkout repo:add-remote and repo:init-local just created (CAN-4096
+ * keeps both in main). repo:browse and repo:add-local check their folder on
+ * the daemon instead (core.workspace.localRepository.selection.resolve).
+ */
 async function validateAndReturnRepo(repoPath: string): Promise<RepoSelection> {
   const valid = await isGitRepo(repoPath);
   if (!valid) {
@@ -75,22 +77,14 @@ async function validateAndReturnRepo(repoPath: string): Promise<RepoSelection> {
   return { name, path: repoPath };
 }
 
-/**
- * Resolves a browsed folder without requiring it to be a git repository.
- * Non-git folders become Cowork workspaces further down the add-workspace
- * flow (see `importWorkspaceFromRepoPath`), so this must not throw the way
- * `validateAndReturnRepo` does for the git-required callers below.
- */
-async function resolveBrowsedRepoSelection(
-  repoPath: string,
-): Promise<RepoSelection> {
-  const isRepo = await isGitRepo(repoPath);
-  if (!isRepo) {
-    return { name: basename(repoPath), path: repoPath };
-  }
-
-  const name = await getRepoName(repoPath);
-  return { name, path: repoPath };
+/** The Remote Control device behind an IPC call, or null for this computer's windows. */
+function remoteControllerOf(sender: unknown): string | null {
+  return typeof sender === 'object' &&
+    sender !== null &&
+    'id' in sender &&
+    typeof sender.id === 'number'
+    ? resolveRemoteBridgeSender({ id: sender.id })
+    : null;
 }
 
 async function getAndEnsureDefaultReposDir(): Promise<string> {
@@ -103,45 +97,21 @@ export function registerRepoHandlers(runtime: {
   dispatcher: WorkerGitDispatcher & WorkerGitRepositoryCreationDispatcher;
   resolveCaller: DesktopIpcCallerResolver;
 }): void {
+  // CAN-9912: the add-repository local reads, including the folder checks of
+  // repo:browse and repo:add-local, are the daemon's
+  // (core.workspace.localRepository.*); nothing here reads them in process.
   registerIpcHandler(
     IPC_CHANNELS.repoDefaultCloneDir,
-    async (): Promise<string> => {
-      return getAndEnsureDefaultReposDir();
-    },
+    (): Promise<string> => readDefaultCloneDirectoryInDaemon(),
   );
 
   registerIpcHandler(
     IPC_CHANNELS.repoListDefaultRepos,
-    async (): Promise<RepoSelection[]> => {
-      const defaultReposDir = await getAndEnsureDefaultReposDir();
-
-      let entries: Dirent[] = [];
-      try {
-        entries = await readdir(defaultReposDir, { withFileTypes: true });
-      } catch {
-        return [];
-      }
-
-      const candidates = entries
-        .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
-        .map((entry) => join(defaultReposDir, entry.name));
-
-      const results = await Promise.all(
-        candidates.map(async (repoPath): Promise<RepoSelection | null> => {
-          try {
-            if (!(await isGitRepo(repoPath))) {
-              return null;
-            }
-            const name = await getRepoName(repoPath);
-            return { name, path: repoPath };
-          } catch {
-            return null;
-          }
-        }),
-      );
-
-      return results.filter((entry): entry is RepoSelection => entry !== null);
-    },
+    async (): Promise<RepoSelection[]> =>
+      (await listDefaultRepositoriesInDaemon()).map(({ name, path }) => ({
+        name,
+        path,
+      })),
   );
 
   registerIpcHandler(
@@ -150,31 +120,44 @@ export function registerRepoHandlers(runtime: {
       event,
       request?: RepoBrowseRequest,
     ): Promise<RepoSelection | null> => {
+      // Attributed before the picker: a controller whose bridge closes
+      // while its picker is open never falls through to this computer's
+      // own session.
+      const controller = remoteControllerOf(event.sender);
       const result = await showOpenDialogForEvent(event, {
         title: 'Select local repository',
         properties: ['openDirectory'],
       });
 
-      if (result.canceled || result.filePaths.length === 0) {
+      if (
+        result.canceled ||
+        result.filePaths.length === 0 ||
+        (controller !== null && remoteControllerOf(event.sender) !== controller)
+      ) {
         return null;
       }
 
-      const selectedPath = result.filePaths[0];
-      return request?.allowNonGit
-        ? resolveBrowsedRepoSelection(selectedPath)
-        : validateAndReturnRepo(selectedPath);
+      // The dialog is Electron's; the folder check is the daemon's. A
+      // non-Git folder becomes a Cowork project further down the add flow
+      // (see `importWorkspaceFromRepoPath`) when the caller allows it.
+      return resolveRepositorySelectionInDaemon(
+        result.filePaths[0],
+        request?.allowNonGit === true,
+        controller,
+      );
     },
   );
 
   registerIpcHandler(
     IPC_CHANNELS.repoAddLocal,
-    async (_event, repoPath: string) => {
-      if (!repoPath || !isAbsolute(repoPath)) {
-        throw new Error('Repository path must be an absolute path');
-      }
-
-      return validateAndReturnRepo(repoPath);
-    },
+    (event, repoPath: unknown): Promise<RepoSelection> =>
+      // A non-string path reaches the daemon empty: the same invalidPath
+      // refusal as any other path that is not absolute.
+      resolveRepositorySelectionInDaemon(
+        typeof repoPath === 'string' ? repoPath : '',
+        false,
+        remoteControllerOf(event.sender),
+      ),
   );
 
   registerIpcHandler(
@@ -201,41 +184,8 @@ export function registerRepoHandlers(runtime: {
     async (
       _event,
       request: ProbeCloneDestinationRequest,
-    ): Promise<ProbeCloneDestinationResponse> => {
-      const remoteUrl = normalizeRepositoryCloneUrl(request.remoteUrl);
-      if (!remoteUrl) {
-        throw new Error('Remote URL is required');
-      }
-
-      const destinationDir = request.destinationDir.trim();
-      if (!destinationDir || !isAbsolute(destinationDir)) {
-        throw new Error('Destination directory must be an absolute path');
-      }
-
-      const repoName = inferRepoNameFromRemote(remoteUrl);
-      if (!repoName) {
-        throw new Error('Unable to determine repository name from URL');
-      }
-
-      const candidatePath = join(destinationDir, repoName);
-      if (!(await pathExists(candidatePath))) {
-        return { repoName, candidateExists: false, reusablePath: null };
-      }
-
-      let reusablePath: string | null = null;
-      try {
-        if (await isGitRepo(candidatePath)) {
-          const existingRemote = await getRemoteUrl(candidatePath);
-          if (existingRemote && remoteUrlsMatch(existingRemote, remoteUrl)) {
-            reusablePath = candidatePath;
-          }
-        }
-      } catch {
-        // Treat probe errors as "not reusable" — caller will dedupe.
-      }
-
-      return { repoName, candidateExists: true, reusablePath };
-    },
+    ): Promise<ProbeCloneDestinationResponse> =>
+      probeCloneDestinationInDaemon(request),
   );
 
   registerIpcHandler(
@@ -359,13 +309,14 @@ export function registerRepoHandlers(runtime: {
       _event,
       request: CanopyJsonReadRequest,
     ): Promise<CanopyJsonReadResponse> => {
-      const repoPath = request.repoPath.trim();
-      if (!repoPath || !isAbsolute(repoPath)) {
-        throw new Error('Repository path must be an absolute path');
-      }
-
+      const manifest = await readRepositoryConfigInDaemon(request.repoPath);
+      // The daemon validated it already; narrowing it again types the answer
+      // without trusting the wire.
       return {
-        manifest: await readCanopyJson(repoPath),
+        manifest:
+          manifest === null
+            ? null
+            : validateCanopyJson(manifest, request.repoPath),
       };
     },
   );

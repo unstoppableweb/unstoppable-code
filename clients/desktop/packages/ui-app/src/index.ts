@@ -72,10 +72,10 @@ export {
 } from './code/chat-visual-reader';
 export * from './code/shell/sidebar/sidebar-item-groups-model';
 export {
-  McpWorkspaceDefaultsSection,
-  type McpWorkspaceDefaultsChoice,
-  type McpWorkspaceDefaultsSectionProps,
-} from './capability/McpWorkspaceDefaultsSection';
+  McpAccountProjectsSection,
+  type McpAccountProjectsSectionProps,
+  type McpAccountProjectsWriter,
+} from './capability/McpAccountProjectsSection';
 export {
   PipelineReadDetail,
   type PipelineReadDetailLayout,
@@ -151,6 +151,13 @@ export {
   ChatMessageView,
   type ChatMessageViewProps,
 } from './code/ChatMessageView';
+export {
+  AgentSentRunFrame,
+  chatAgentSentRunMessage,
+  chatAgentSentRunText,
+  type AgentSentRunFrameProps,
+  type ChatAgentSentRunMessage,
+} from './code/AgentSentRunFrame';
 export {
   ChatMessageAuthorProvider,
   type ChatMessageAuthor,
@@ -1065,6 +1072,7 @@ export {
   type AddMarketplaceSeam,
   type RemoteControlPluginsLocalItem,
   type RemoteControlPluginsLocalItemsSeam,
+  type PluginsPickerSaveBase,
   type RemoteControlPluginsPickerProps,
 } from './code/composer/RemoteControlPluginsPicker';
 export {

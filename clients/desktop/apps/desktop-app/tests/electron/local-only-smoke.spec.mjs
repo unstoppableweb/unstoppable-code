@@ -2,8 +2,9 @@
 //
 // Drives a local-only desktop build through the core local flow (a project
 // from a folder, a worktree, one chat turn, Settings and the model picker)
-// and proves that Electron made no outbound request except two deliberate
-// canaries, and that child processes honoring the proxy variables made none.
+// and proves that Electron and B2 made no outbound request except the expected
+// canaries, and that child processes honoring the proxy variables
+// made none.
 //
 // Build shapes:
 // - this repository: an E2E build (`pnpm run build:e2e`, `out-e2e/`, the
@@ -37,6 +38,7 @@ import {
   NO_PROXY_VALUE,
   startRefusingProxy,
 } from './browser-agent-phase0/provider/claude/refusing-proxy.mjs';
+import { worktreeCheckoutRootName } from './seeders/fsHelpers.mjs';
 import { CanopyAppDriver } from './canopyApp.mjs';
 import {
   createTempRoots,
@@ -67,6 +69,7 @@ const STARTUP_TASK_IDLE_MS = 6_500;
 const STARTUP_TASK_SETTLE_MS = 2_000;
 const FIRST_SEND_MARKER = 'Canopy-C7628FIRSTSEND';
 const FIRST_SEND_REPLY = 'Claude first send reached the loopback mock';
+const CANARY_TIMEOUT_MS = 5_000;
 
 test.describe.configure({ retries: 0 });
 
@@ -161,26 +164,37 @@ test('a local-only build reaches no host but loopback through workspace, worktre
     await expect(window.getByTestId('guest-upgrade-nudge')).toHaveCount(0);
 
     // 5. Guard canary. An empty log also passes when the guard is missing,
-    // so prove it is installed: one request from main's Node fetch and one
-    // from the renderer, to two reserved `.invalid` hosts. The main canary
-    // fails through the guarded socket connect (its process.nextTick destroy,
-    // code CANOPY_LOCAL_ONLY_EGRESS_BLOCKED); neither host is reported by an
-    // allowed-host source from registerLocalOnlyEgressHostSources.
-    const mainCanary = await electronApp.evaluate(async (_electron, url) => {
-      try {
-        const response = await fetch(url);
-        return { ok: true, status: response.status };
-      } catch (error) {
-        const cause = error instanceof Error ? error.cause : undefined;
-        return {
-          ok: false,
-          code:
-            cause && typeof cause === 'object' && 'code' in cause
-              ? String(cause.code)
-              : null,
-        };
-      }
-    }, `https://${MAIN_CANARY_HOST}/`);
+    // so prove it is installed in every process that can open sockets:
+    // - Shell (`electronApp.evaluate`): shell's Node fetch
+    //   Node fetch (CAN-9874)
+    // - Renderer (`window.evaluate`): Chromium webRequest guard
+    // Each Node canary fails through the guarded socket connect (its
+    // process.nextTick destroy, code CANOPY_LOCAL_ONLY_EGRESS_BLOCKED); none
+    // of the reserved `.invalid` hosts is reported by an allowed-host source
+    // from registerLocalOnlyEgressHostSources.
+    const mainCanary = await electronApp.evaluate(
+      async (_electron, { url, timeoutMs }) => {
+        try {
+          const response = await fetch(url, {
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+          return { ok: true, status: response.status };
+        } catch (error) {
+          const cause = error instanceof Error ? error.cause : undefined;
+          return {
+            ok: false,
+            code:
+              cause && typeof cause === 'object' && 'code' in cause
+                ? String(cause.code)
+                : null,
+          };
+        }
+      },
+      {
+        url: `https://${MAIN_CANARY_HOST}/`,
+        timeoutMs: CANARY_TIMEOUT_MS,
+      },
+    );
     expect(mainCanary).toEqual({
       ok: false,
       code: 'CANOPY_LOCAL_ONLY_EGRESS_BLOCKED',
@@ -194,18 +208,17 @@ test('a local-only build reaches no host but loopback through workspace, worktre
       }
     }, `https://${RENDERER_CANARY_HOST}/`);
     expect(rendererCanary).toEqual({ ok: false });
+    const expectedCanaries = [
+      `node ${MAIN_CANARY_HOST}`,
+      `renderer ${RENDERER_CANARY_HOST}`,
+    ].sort();
     await expect
       .poll(() =>
         readEgressLog(roots.data)
           .map(({ host, source }) => `${source} ${host}`)
           .sort(),
       )
-      .toEqual(
-        expect.arrayContaining([
-          `node ${MAIN_CANARY_HOST}`,
-          `renderer ${RENDERER_CANARY_HOST}`,
-        ]),
-      );
+      .toEqual(expect.arrayContaining(expectedCanaries));
 
     // Channel `observability:get-posthog-anonymous-id`: a local-only build
     // hands the renderer no PostHog identity (behavior inventory declaration
@@ -256,11 +269,16 @@ test('a local-only build reaches no host but loopback through workspace, worktre
         { timeout: 30_000 },
       )
       .toBe('git-ready');
+    // A code project created on macOS keeps its checkouts where Spotlight
+    // does not index them; elsewhere they stay under `worktrees/`.
+    expect(worktreeCheckoutRootName(roots.data, WORKSPACE_ID)).toBe(
+      process.platform === 'darwin' ? 'worktrees.noindex' : 'worktrees',
+    );
     const checkout = path.join(
       roots.data,
       'workspaces',
       WORKSPACE_ID,
-      'worktrees',
+      worktreeCheckoutRootName(roots.data, WORKSPACE_ID),
       // The checkout folder is named after the worktree's display name.
       worktree.displayName,
     );
@@ -301,7 +319,7 @@ test('a local-only build reaches no host but loopback through workspace, worktre
     // on-demand paths run with a provider in use and no account connected.
     // The picker starts the hosted model-library:watch subscription and asks
     // for AI credits availability; with the cloud off both answer "off"
-    // without a request, so the egress log stays at the two canaries.
+    // without a request, so the egress log stays at the expected canaries.
     await picker.click();
     await expect(
       window.getByTestId('chat-model-option-sonnet'),
@@ -321,8 +339,8 @@ test('a local-only build reaches no host but loopback through workspace, worktre
       readEgressLog(roots.data)
         .map(({ host, source }) => `${source} ${host}`)
         .sort(),
-      'Electron tried to reach a host other than the two canaries; see the attached egress log.',
-    ).toEqual([`node ${MAIN_CANARY_HOST}`, `renderer ${RENDERER_CANARY_HOST}`]);
+      'Electron or B2 tried to reach a host other than the expected canaries; see the attached egress log.',
+    ).toEqual(expectedCanaries);
     // Spike 3: with the opt-out environment, child processes that honor the
     // proxy variables (agent CLIs, git, gh) attempt no connection at all.
     expect(
@@ -407,24 +425,81 @@ test('a fresh local-only profile without Codex imports a Claude project and comp
     });
     const { electronApp, window } = app;
 
-    // Every child process main starts goes through ChildProcess#spawn. Record
-    // each attempt to start the configured Codex executable from here on;
-    // the import, memory refresh, inventory reads and send all follow.
-    // Earlier startup launches and other processes (the core daemon) are not
-    // observed here.
-    await electronApp.evaluate(() => {
-      const { ChildProcess } = process.getBuiltinModule('node:child_process');
-      const original = ChildProcess.prototype.spawn;
-      const attempts = [];
-      globalThis.__localOnlyCodexSpawnAttempts = attempts;
-      ChildProcess.prototype.spawn = function spawn(options) {
-        if (options?.file === process.env.CODEX_EXECUTABLE) {
-          attempts.push(new Error('Codex spawn attempt').stack);
+    // Every child process main or B2 starts goes through ChildProcess#spawn.
+    // Record each attempt to start the configured Codex executable in BOTH the
+    // in split-process mode — CAN-9874), then prove the patch is live in each
+    // process with a canary spawn of the configured missing executable before
+    // clearing the canary entry. Earlier startup launches and other processes
+    // (the core daemon) are not observed here.
+    const expectedCodexExecutable = path.join(
+      roots.providerHome,
+      'uninstalled-codex',
+    );
+    const installAndVerifyCodexSpawnProbe = async () => {
+      const { ChildProcess, spawn } =
+        process.getBuiltinModule('node:child_process');
+      const { existsSync } = process.getBuiltinModule('node:fs');
+      const codexExecutable = process.env.CODEX_EXECUTABLE;
+      if (!globalThis.__localOnlyCodexSpawnProbeInstalled) {
+        const original = ChildProcess.prototype.spawn;
+        const attempts = [];
+        globalThis.__localOnlyCodexSpawnAttempts = attempts;
+        globalThis.__localOnlyCodexSpawnProbeInstalled = true;
+        ChildProcess.prototype.spawn = function spawnPatched(options) {
+          if (options?.file === process.env.CODEX_EXECUTABLE) {
+            attempts.push(new Error('Codex spawn attempt').stack);
+          }
+          return original.call(this, options);
+        };
+      }
+      const attempts = globalThis.__localOnlyCodexSpawnAttempts;
+      const before = attempts.length;
+      let observed = 0;
+      if (typeof codexExecutable === 'string' && codexExecutable.length > 0) {
+        if (existsSync(codexExecutable)) {
+          throw new Error(
+            `Codex spawn canary expects a missing binary, but found: ${codexExecutable}`,
+          );
         }
-        return original.call(this, options);
-      };
+        let child;
+        try {
+          child = spawn(codexExecutable, [], { stdio: 'ignore' });
+        } catch {
+          // Synchronous spawn failure still passed through ChildProcess#spawn.
+        }
+        observed = attempts.length - before;
+        attempts.splice(before, observed);
+        if (child) {
+          await new Promise((resolve, reject) => {
+            const onSettle = () => {
+              clearTimeout(timer);
+              child.off('error', onSettle);
+              child.off('exit', onSettle);
+              resolve();
+            };
+            const timer = setTimeout(() => {
+              child.off('error', onSettle);
+              child.off('exit', onSettle);
+              reject(
+                new Error(
+                  `Codex spawn canary did not settle within 5000ms for ${codexExecutable}`,
+                ),
+              );
+            }, 5_000);
+            child.once('error', onSettle);
+            child.once('exit', onSettle);
+          });
+        }
+      }
+      return { codexExecutable, observed };
+    };
+    expect(
+      await electronApp.evaluate(installAndVerifyCodexSpawnProbe),
+      'Shell Codex spawn probe must be live.',
+    ).toEqual({
+      codexExecutable: expectedCodexExecutable,
+      observed: 1,
     });
-
     // 1. Consent, then the first-run import page lists the fixture project.
     const driver = new CanopyAppDriver(window);
     // Nothing leaves this build, so the gate shows no "What you share" card.
@@ -503,17 +578,17 @@ test('a fresh local-only profile without Codex imports a Claude project and comp
       }),
     );
 
+    // Verify neither the shell nor B2 tried to start the missing Codex binary.
     expect(
       await electronApp.evaluate(
         () => globalThis.__localOnlyCodexSpawnAttempts,
       ),
-      'Main tried to start the missing Codex executable.',
+      'Shell tried to start the missing Codex executable.',
     ).toEqual([]);
-
     await app.close();
     expect(
       readEgressLog(roots.data),
-      'Electron tried to reach a non-loopback host; see the attached egress log.',
+      'Electron or B2 tried to reach a non-loopback host; see the attached egress log.',
     ).toEqual([]);
     expect(
       Object.keys(proxy.summary().byHost),

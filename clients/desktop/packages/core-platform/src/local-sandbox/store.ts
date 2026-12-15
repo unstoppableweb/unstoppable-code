@@ -4,6 +4,7 @@ import { isWithin } from '@canopy/core-runtime/node/relocation/transition';
 import { resolveSecureDataDir } from '@canopy/core-runtime/node/secure-data-dir';
 import { readNodeW5File } from '@canopy/core-runtime/node/w5/file-store';
 import { createW5RecordImageReaders } from '@canopy/core-runtime/node/w5/record-image-repositories';
+import { worktreeCheckoutRootOfManifest } from '@canopy/core-runtime/node/workspace/worktree-checkout-location';
 import { readLocalSandboxEnabled } from './labs-choice';
 import { resolveLocalSandboxDisposition } from './settings';
 import { opendir, readdir, realpath } from 'node:fs/promises';
@@ -100,10 +101,11 @@ export function readSandboxWorktree(
   worktreeId: string,
 ): Promise<{ createdAt: string; rootDir: string }> {
   return sandboxStateOperation(async () => {
-    const read = await createW5RecordImageReaders({
+    const readers = createW5RecordImageReaders({
       root: () => join(dataRoot, 'workspaces'),
       store: { read: readNodeW5File },
-    })
+    });
+    const read = await readers
       .worktrees((row) => row)
       .read(check(sandboxProjectId, projectId));
     const matches =
@@ -116,13 +118,17 @@ export function readSandboxWorktree(
         'sandbox_worktree_required',
         'Choose a registered worktree to run this workflow with Local sandbox.',
       );
+    // The project's manifest names the directory holding its checkouts.
+    const manifest = await readers.manifest().read(projectId);
     return {
       createdAt: worktree.createdAt,
       rootDir: join(
         dataRoot,
         'workspaces',
         projectId,
-        'worktrees',
+        worktreeCheckoutRootOfManifest(
+          manifest.authority === 'ok' ? manifest.document : undefined,
+        ),
         worktree.displayName,
       ),
     };

@@ -49,7 +49,7 @@ export interface CostViewState<Value> {
   readonly load: () => Promise<void>;
   /** Asks the client to refresh the scope, then re-reads on success. A retained scope never calls client.refresh (resolves immediately, no state change). */
   readonly requestRefresh: (trigger: CostRefreshTrigger) => Promise<void>;
-  /** Called by a mounted view. First attach: subscribes to client.subscribeUpdates, calls client.watchScope(scope) (entry scopes only), loads, and requests an `open` refresh (entry scopes only). Ref-counted: nested attaches share one subscription; the returned release undoes it when the last attacher releases. */
+  /** Called by a mounted view. First attach: subscribes to client.subscribeUpdates, calls client.watchScope(scope) (every scope, so a reattached update stream invalidates it), loads, and requests an `open` refresh (entry scopes only). Ref-counted: nested attaches share one subscription; the returned release undoes it when the last attacher releases. */
   readonly attach: () => () => void;
   /** Releases everything (subscription, watch) and drops in-flight results. Safe to call twice. */
   readonly dispose: () => void;
@@ -275,9 +275,9 @@ export function createCostViewStore<Value>(options: {
           },
         );
 
-        if (options.scope.kind === 'entry') {
-          unwatchScope = options.client.watchScope(options.scope);
-        }
+        // Every mounted scope is watched, so a reattached update stream
+        // invalidates it; the host refreshes entry scopes only.
+        unwatchScope = options.client.watchScope(options.scope);
 
         void load();
         if (options.scope.kind === 'entry') {

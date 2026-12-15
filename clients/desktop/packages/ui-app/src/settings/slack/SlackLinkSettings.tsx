@@ -126,7 +126,7 @@ const SLACK_INSTALL_PATH = '/slack';
  * Opens the public Add to Slack page (`/slack`) in the browser; on desktop
  * the host opens it signed in.
  */
-function useOpenSlackInstall(): () => void {
+export function useOpenSlackInstall(): () => void {
   const host = useSettingsHost();
   const navigation = host.useNavigation();
   return (): void =>
@@ -229,7 +229,7 @@ function isQuietOutcome(
   return outcome === 'cancelled' || outcome === 'unavailable';
 }
 
-function ConnectStateNotice({
+export function ConnectStateNotice({
   controller,
   moveInDialog,
 }: {
@@ -284,7 +284,7 @@ function ConnectStateNotice({
 }
 
 /** Whether a link's computer is the one this desktop runs on. */
-function isThisComputer(
+export function isThisComputer(
   computer: SlackLinkComputer,
   thisDeviceId: string | null,
 ): boolean {
@@ -741,23 +741,30 @@ function usePickedComputer(
  * Connect Slack, as a dialog: the consent line, the Add to Slack line for a
  * workspace without the app, and the computer picker where there's a
  * choice. Connecting closes it; Slack's Connect row then says it waits on
- * the browser, and a refusal shows under Slack's first row.
+ * the browser, and a refusal shows under Slack's first row. An agent's Slack
+ * tab names its computer (`computer`), so it offers no picker.
  */
-function ConnectDialog({
+export function ConnectDialog({
   controller,
   links,
   computers,
+  computer,
   onClose,
 }: {
   readonly controller: SlackLinksController;
   readonly links: readonly SlackAccountLink[];
   readonly computers: readonly SlackLinkComputer[];
+  /** The computer to link, `remoteId: null` for this one; absent, a pick. */
+  readonly computer?: {
+    readonly remoteId: string | null;
+    readonly name: string | null;
+  };
   readonly onClose: () => void;
 }): JSX.Element {
   const brand = useSettingsBrand();
   const openSlackInstall = useOpenSlackInstall();
   const picker = usePickedComputer(controller, links, computers);
-  const { target } = picker;
+  const target = computer ?? picker.target;
   return (
     <MessagingConnectDialog
       title={SLACK_CONNECT_DIALOG_TITLE}
@@ -772,7 +779,7 @@ function ConnectDialog({
         </span>
       }
       computers={
-        picker.options.length > 0
+        computer === undefined && picker.options.length > 0
           ? {
               options: picker.options,
               value: picker.value,
@@ -1123,6 +1130,9 @@ function OfferedSlackMessagingApp({
                   channel="slack"
                   title={SLACK_CARD_TITLE}
                   state={slackConnectRowText(hostConnectsItself)}
+                  // The links weren't read, so the row can't say whether
+                  // any is connected.
+                  dot={null}
                   testIdPrefix="slack-link-ready"
                 >
                   {notices}

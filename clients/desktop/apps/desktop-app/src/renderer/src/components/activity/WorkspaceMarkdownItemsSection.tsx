@@ -36,10 +36,7 @@ import {
   type CollapsedIconColor,
 } from '@/components/shared/panel-section';
 import { DialogModal } from '@/components/shared/DialogModal';
-import {
-  useWorkspaceItemsStore,
-  workspaceItemsKey,
-} from '@/stores/workspaceItemsStore';
+import { useWorkspaceItemsStore } from '@/stores/workspaceItemsStore';
 import { useWorkspaceIsReadOnly } from '@/lib/workspace-access';
 import { buildFileReferenceDisplayPath } from '@/lib/fileMentionSearch';
 import {
@@ -362,20 +359,16 @@ const EMPTY_ITEMS: readonly WorkspaceNoteItem[] = [];
 // eslint-disable-next-line react-refresh/only-export-components
 export function useWorkspaceMarkdownItemsHeaderChrome({
   projectId,
-  worktreeId,
   kind,
   noun,
-}: Pick<WorkspaceMarkdownItemsSectionProps, 'projectId' | 'kind' | 'noun'> & {
-  worktreeId?: string;
-}): {
+}: Pick<WorkspaceMarkdownItemsSectionProps, 'projectId' | 'kind' | 'noun'>): {
   subtitle: string | undefined;
   collapsedIconColor: CollapsedIconColor;
 } {
-  const itemsKey = workspaceItemsKey(projectId, worktreeId);
   const count = useWorkspaceItemsStore((state) =>
     kind === 'note'
-      ? (state.notes[itemsKey]?.length ?? 0)
-      : (state.prompts[itemsKey]?.length ?? 0),
+      ? (state.notes[projectId]?.length ?? 0)
+      : (state.prompts[projectId]?.length ?? 0),
   );
   return {
     subtitle:
@@ -394,30 +387,28 @@ export function WorkspaceMarkdownItemsSection({
   mentionRepoName,
   testIdPrefix,
 }: WorkspaceMarkdownItemsSectionProps): JSX.Element {
-  // Read-only scopes (the shared-container recipient) list and open items
-  // from the replica but never add, edit, delete or mention them.
+  // Read-only scopes list and open items but never add, edit, delete or
+  // mention them.
   const readOnly = useWorkspaceIsReadOnly();
   const inCard = useInActivityCard();
   const headerChrome = useWorkspaceMarkdownItemsHeaderChrome({
     projectId,
-    worktreeId,
     kind,
     noun,
   });
-  const itemsKey = workspaceItemsKey(projectId, worktreeId);
   const items = useWorkspaceItemsStore((s) =>
     kind === 'note'
-      ? (s.notes[itemsKey] ?? EMPTY_ITEMS)
-      : (s.prompts[itemsKey] ?? EMPTY_ITEMS),
+      ? (s.notes[projectId] ?? EMPTY_ITEMS)
+      : (s.prompts[projectId] ?? EMPTY_ITEMS),
   );
   const store = useWorkspaceItemsStore;
 
   useEffect(() => {
     const state = store.getState();
     void (kind === 'note'
-      ? state.loadNotes(projectId, worktreeId)
-      : state.loadPrompts(projectId, worktreeId));
-  }, [projectId, worktreeId, kind, store]);
+      ? state.loadNotes(projectId)
+      : state.loadPrompts(projectId));
+  }, [projectId, kind, store]);
 
   const [creating, setCreating] = useState(false);
   const [openFailed, setOpenFailed] = useState(false);
@@ -460,8 +451,8 @@ export function WorkspaceMarkdownItemsSection({
         const state = store.getState();
         const result =
           kind === 'note'
-            ? await state.readNote(projectId, item.id, worktreeId)
-            : await state.readPrompt(projectId, item.id, worktreeId);
+            ? await state.readNote(projectId, item.id)
+            : await state.readPrompt(projectId, item.id);
         setOpenFailed(result === null);
         if (result === null) return;
         setViewing({ item: result.meta, content: result.content });

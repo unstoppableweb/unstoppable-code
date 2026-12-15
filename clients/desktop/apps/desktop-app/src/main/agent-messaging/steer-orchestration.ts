@@ -25,7 +25,7 @@ import {
 } from './sender-context';
 import {
   AuthorizedChatNotFoundError,
-  resolveAuthorizedChat,
+  resolveAuthorizedChatTarget,
 } from '../project-discovery/chat-target';
 import type { ProjectDiscoveryCaller } from '../project-discovery';
 import { DiscoveryError } from '../project-discovery/errors';
@@ -117,7 +117,7 @@ async function steer(
         ? { kind: 'app_advisor', chatId: source.chatId }
         : { kind: 'project_agent', ...source };
   }
-  const target = await resolveAuthorizedChat(
+  const target = await resolveAuthorizedChatTarget(
     {
       projectId: action.projectId,
       taskId: action.taskId,
@@ -132,11 +132,7 @@ async function steer(
       await revalidatePipelineAuthorTarget(trustedCaller.source, action);
     throw error;
   });
-  if (
-    target.tab.readOnly ||
-    target.tab.staleSessionDetected !== undefined ||
-    target.tab.kind === 'file'
-  )
+  if (!target.acceptsInput)
     throw new AgentChatSendError(
       'not_found',
       'The target chat is not available.',

@@ -87,7 +87,8 @@ function QueuedStateRow({ state }: QueuedStateRowProps): JSX.Element {
           scheduledAt: new Date(GALLERY_FIXED_NOW + 3_600_000).toISOString(),
           onEdit: noop,
           onClear: noop,
-          onInterrupt: noop,
+          onSendNow: noop,
+          running: state.scheduledSending === true,
           ...(state.scheduledWorkflow ? { onOpenWorkflow: noop } : {}),
         }
       : undefined;

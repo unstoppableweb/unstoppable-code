@@ -21,7 +21,7 @@ import type { CanopyHandlerContext } from '../../runtime/types';
 /*
  * The worker's code-graph reads (CAN-4150): status, queries (including a
  * repository's workspace base summary, CAN-5621), snapshot export and import,
- * and custom-language validation over one worker. The trusted host
+ * and custom-language validation. The trusted host
  * resolves graphs to its own databases and read hosts and answers with closed
  * outcomes; this module turns each refusal into its typed operation error.
  */
@@ -83,6 +83,13 @@ export interface CodeGraphReadWorker {
     params: WorkerCodeGraphQueryParams,
     signal: AbortSignal,
   ): Promise<CodeGraphReadOutcome<CodeGraphReadQueryAnswer>>;
+  validateLanguages(
+    params: WorkerCodeGraphLanguagesValidateParams,
+    signal: AbortSignal,
+  ): Promise<CodeGraphReadOutcome<WorkerCodeGraphLanguagesValidateResult>>;
+}
+
+export interface CodeGraphSnapshotWorker {
   exportSnapshot(
     params: { scope: WorkerCodeGraphScope; repoId?: string },
     signal: AbortSignal,
@@ -91,10 +98,6 @@ export interface CodeGraphReadWorker {
     params: WorkerCodeGraphSnapshotImportParams,
     signal: AbortSignal,
   ): Promise<CodeGraphReadOutcome<CodeGraphSnapshotImportCounts>>;
-  validateLanguages(
-    params: WorkerCodeGraphLanguagesValidateParams,
-    signal: AbortSignal,
-  ): Promise<CodeGraphReadOutcome<WorkerCodeGraphLanguagesValidateResult>>;
 }
 
 type CodeGraphReadFailureCode =
@@ -234,12 +237,17 @@ export interface WorkerCodeGraphReadHandlers {
       'worker.codeGraph.query',
       CanopyHandlerContext
     >;
-    'worker.codeGraph.snapshot.export': CanopyQueryHandler<
-      'worker.codeGraph.snapshot.export',
-      CanopyHandlerContext
-    >;
     'worker.codeGraph.languages.validate': CanopyQueryHandler<
       'worker.codeGraph.languages.validate',
+      CanopyHandlerContext
+    >;
+  };
+}
+
+export interface WorkerCodeGraphSnapshotHandlers {
+  queries: {
+    'worker.codeGraph.snapshot.export': CanopyQueryHandler<
+      'worker.codeGraph.snapshot.export',
       CanopyHandlerContext
     >;
   };
@@ -255,7 +263,6 @@ export interface WorkerCodeGraphReadHandlers {
 export function createWorkerCodeGraphReadHandlers(
   worker: CodeGraphReadWorker,
 ): WorkerCodeGraphReadHandlers {
-  const imports = new KeyedOutcomes<CodeGraphSnapshotImportCounts>();
   return {
     queries: {
       'worker.codeGraph.status.get': async ({ scope }) =>
@@ -271,14 +278,25 @@ export function createWorkerCodeGraphReadHandlers(
           },
         };
       },
+      'worker.codeGraph.languages.validate': async (params, context) =>
+        settle(await worker.validateLanguages(params, context.signal)),
+    },
+  };
+}
+
+/** Only the daemon registers snapshot transfers and owns keyed import replay. */
+export function createWorkerCodeGraphSnapshotHandlers(
+  worker: CodeGraphSnapshotWorker,
+): WorkerCodeGraphSnapshotHandlers {
+  const imports = new KeyedOutcomes<CodeGraphSnapshotImportCounts>();
+  return {
+    queries: {
       'worker.codeGraph.snapshot.export': async (params, context) => {
         const { snapshot } = settle(
           await worker.exportSnapshot(params, context.signal),
         );
         return { snapshot: toJsonValue(snapshot) };
       },
-      'worker.codeGraph.languages.validate': async (params, context) =>
-        settle(await worker.validateLanguages(params, context.signal)),
     },
     instructions: {
       'worker.codeGraph.snapshot.import': (params, context) =>

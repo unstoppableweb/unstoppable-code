@@ -22,9 +22,9 @@ import { inherentOperationErrorSchema } from '../shared';
  *
  * Provision (including null to clear) and digest-bearing reads/results are
  * trusted-connection operations (Mike q-43 B). Trust belongs to the transport
- * connection, not an owner or a claimed interface kind. Today every same-user
- * local token-authenticated connection is trusted. E1 (CAN-4729) will tighten
- * designation, including designated remote connections; there is no UX here.
+ * connection, not an owner or a claimed interface kind. Only the launching
+ * desktop's proven peer connection is trusted (CAN-6997); E1 (CAN-4729) may
+ * designate further connections, including remote ones; there is no UX here.
  */
 
 export const CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT =

@@ -180,11 +180,12 @@ function inspectorFor(
   inspect?: W5ProcessInspector,
 ): Promise<W5ProcessInspector> {
   if (inspect) return Promise.resolve(inspect);
-  hostInspector ??= import('@canopy/core-platform').then((platform) => {
+  hostInspector ??= Promise.all([
+    import('@canopy/core-platform/platform-services'),
+    import('@canopy/core-platform/endpoints'),
+  ]).then(([platform, { createPlatformEndpointServices }]) => {
     const services = platform.hostPlatformServices(
-      platform.createPlatformEndpointServices(
-        platform.hostPlatformOperatingSystem(),
-      ),
+      createPlatformEndpointServices(platform.hostPlatformOperatingSystem()),
     );
     return (
       pid: number,

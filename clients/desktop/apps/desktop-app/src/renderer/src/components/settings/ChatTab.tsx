@@ -108,7 +108,6 @@ import {
   selectionIn,
   type DefaultProvider,
 } from './default-model-selection';
-import { DesktopModelRoutingSection } from './hosted/DesktopModelRoutingSection';
 import {
   SettingsGroup,
   SettingsLoading,
@@ -117,7 +116,12 @@ import {
   SettingsSection,
 } from './SettingsLayout';
 import { SendWhileRunningSettingsRow } from './SendWhileRunningSettingsRow';
-import { holdsStoredPreferences } from './stored-preference-reads';
+import {
+  holdsStoredPreferences,
+  pageLoadFailure,
+  standInRowLoad,
+  type UnconfirmedRowLoad,
+} from './stored-preference-reads';
 import {
   defaultBotModelPatch,
   readDefaultBotModel,
@@ -566,7 +570,9 @@ function RowModelNotice({
 
 export function ChatTab(): JSX.Element {
   const [prefs, setPrefs] = useState<PreferencesData | null>(null);
-  const [loadFailed, setLoadFailed] = useState(false);
+  const [loadFailure, setLoadFailure] = useState<UnconfirmedRowLoad | null>(
+    null,
+  );
   const [saveError, setSaveError] = useState<InlineFailure | null>(null);
   const unsavedChanges = useRef(0);
   const latestRefresh = useRef(0);
@@ -611,7 +617,7 @@ export function ChatTab(): JSX.Element {
   const workflowMonitorPickerRef = useRef<HTMLButtonElement>(null);
 
   const load = useCallback((): void => {
-    setLoadFailed(false);
+    setLoadFailure(null);
     void window.api
       .loadPreferences({ view: 'persisted' })
       .then((stored) => {
@@ -619,11 +625,11 @@ export function ChatTab(): JSX.Element {
         // person's choices. The page says the load failed, unless it already
         // holds stored values (it is being shown again), which it keeps.
         if (holdsStoredPreferences(stored)) setPrefs(stored);
-        else setLoadFailed(true);
+        else setLoadFailure(standInRowLoad(stored));
       })
       .catch((error: unknown) => {
         reportClientAppError(error);
-        setLoadFailed(true);
+        setLoadFailure({});
       });
   }, []);
 
@@ -732,14 +738,28 @@ export function ChatTab(): JSX.Element {
     );
   }
 
-  if (loadFailed && !prefs) {
+  // "When a turn is running" reads its own value, so it stays shown, with its
+  // own failure and Try again, when the model settings can't load (CAN-9825).
+  const composerSection = steerByDefaultEnabled ? (
+    <SettingsSection title="Composer">
+      <SettingsGroup>
+        <SendWhileRunningSettingsRow />
+      </SettingsGroup>
+    </SettingsSection>
+  ) : null;
+
+  if (loadFailure && !prefs) {
     return (
       <SettingsPage title="Models" dataTestId="settings-tab-chat">
         <ErrorState
-          message="Couldn't load model settings."
-          onRetry={load}
+          {...pageLoadFailure(
+            loadFailure,
+            "Couldn't load model settings.",
+            load,
+          )}
           testId="settings-models-load-error"
         />
+        {composerSection}
       </SettingsPage>
     );
   }
@@ -1021,13 +1041,7 @@ export function ChatTab(): JSX.Element {
         </SettingsGroup>
       </SettingsSection>
 
-      {steerByDefaultEnabled ? (
-        <SettingsSection title="Composer">
-          <SettingsGroup>
-            <SendWhileRunningSettingsRow />
-          </SettingsGroup>
-        </SettingsSection>
-      ) : null}
+      {composerSection}
 
       {botsEnabled ? (
         <SettingsSection title="Bots">
@@ -1241,7 +1255,6 @@ export function ChatTab(): JSX.Element {
           />
         </SettingsGroup>
       </SettingsSection>
-      <DesktopModelRoutingSection />
     </SettingsPage>
   );
 }

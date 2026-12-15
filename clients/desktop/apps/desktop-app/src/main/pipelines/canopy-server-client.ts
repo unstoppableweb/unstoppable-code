@@ -1,3 +1,4 @@
+import { CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED as daemonSharing } from '@canopy/core-runtime/node/cloud-account/activation';
 import {
   assertPipelineContext,
   assertPipelineContextSnapshot,
@@ -30,8 +31,8 @@ import {
   CanopyCloudClientError,
   requestCanopyCloudBinary as requestBinary,
   requestCanopyCloudJson as requestJson,
-  requestCanopyCloudJsonConditional,
   requestCanopyCloudNoContent as requestNoContent,
+  requestCanopyCloudJsonConditional,
   requestCanopyCloudPublicBinary as requestPublicBinary,
   requestCanopyCloudPublicJson as requestPublicJson,
   type CanopyCloudCredentialContext,
@@ -178,6 +179,26 @@ export async function listSharedPipelines(
   params: ListSharedPipelinesRequest,
   options: { personalOnly?: boolean } = {},
 ): Promise<SharedPipelineListPayload> {
+  if (daemonSharing) {
+    const { sharedPipelineDaemon } = await import('./daemon-shared-route');
+    if (!pipelineResourceContextEnabled())
+      return sharedPipelineDaemon.list(params);
+    if (options.personalOnly)
+      return sharedPipelineDaemon.list({ ...params, shareScope: 'private' });
+    // Each lane keeps its page and ETag here; the daemon only revalidates.
+    return listPipelineLanes(params, (lane, cursor, etag) =>
+      sharedPipelineDaemon.listConditional(
+        {
+          ...params,
+          cursor,
+          shareScope: lane.kind === 'personal' ? 'private' : 'organization',
+          organizationId:
+            lane.kind === 'organization' ? lane.organizationId : undefined,
+        },
+        etag,
+      ),
+    );
+  }
   if (options.personalOnly && pipelineResourceContextEnabled()) {
     const query = sharedPipelineQuery(params);
     query.set('shareScope', 'private');
@@ -230,18 +251,30 @@ function sharedPipelineQuery(
   return query;
 }
 
+async function readSharedDetail(
+  remoteId: string,
+  snapshot?: string,
+): Promise<SharedPipelineDetail> {
+  if (daemonSharing)
+    return (await import('./daemon-shared-route')).sharedPipelineDaemon.get(
+      remoteId,
+      snapshot,
+    );
+  return withLegacyPackageVersionFallback((headers) =>
+    requestJson<SharedPipelineDetail>(
+      `${API_PREFIX}/pipelines/${encodeURIComponent(remoteId)}`,
+      { headers },
+    ),
+  );
+}
+
 export async function getSharedPipeline(
   remoteId: string,
 ): Promise<SharedPipelineDetail> {
   const snapshot = pipelineResourceContextEnabled()
     ? await pipelineContextSnapshot()
     : undefined;
-  const detail = await withLegacyPackageVersionFallback((headers) =>
-    requestJson<SharedPipelineDetail>(
-      `${API_PREFIX}/pipelines/${encodeURIComponent(remoteId)}`,
-      { headers },
-    ),
-  );
+  const detail = await readSharedDetail(remoteId, snapshot);
   if (snapshot !== undefined) {
     await assertPipelineContext({ owner: detail.owner });
     await assertPipelineContextSnapshot(snapshot);
@@ -261,21 +294,18 @@ export async function getSharedPipelineForExecutionContext(
     );
   if (!before.entry?.account?.id)
     throw new Error('Workflow unavailable (access-removed)');
-  const detail = await withLegacyPackageVersionFallback((headers) =>
-    requestJson<SharedPipelineDetail>(
-      `${API_PREFIX}/pipelines/${encodeURIComponent(remoteId)}`,
-      { headers },
-    ),
-  );
+  const detail = await readSharedDetail(remoteId);
   const after = await readCanopyCloudAccountWithStatus();
   if (after.status !== 'ok')
     throw new CanopyCloudClientError(
       'invalid-response',
       'Cloud account unavailable',
     );
+  // The daemon route fences the credential itself, so a same-account renewal
+  // it retried through is a lag; only an account change removes access.
   if (
     after.entry?.account?.id !== before.entry.account.id ||
-    after.entry.apiKey !== before.entry.apiKey
+    (!daemonSharing && after.entry.apiKey !== before.entry.apiKey)
   )
     throw new Error('Workflow unavailable (access-removed)');
   return detail;
@@ -389,6 +419,11 @@ export async function createSharedPipeline(
   }
 
   if (snapshot !== undefined) await assertPipelineContextSnapshot(snapshot);
+  if (daemonSharing)
+    return (await import('./daemon-shared-route')).sharedPipelineDaemon.create(
+      body,
+      snapshot,
+    );
   return requestJson<SharedPipelineDetail>(`${API_PREFIX}/pipelines`, {
     method: 'POST',
     body: JSON.stringify(body),
@@ -706,8 +741,10 @@ export async function updateSharedPipeline(
     preservePackage?: boolean;
   } = {},
 ): Promise<SharedPipelineDetail> {
-  if (pipelineResourceContextEnabled()) {
-    const snapshot = await pipelineContextSnapshot();
+  const snapshot = pipelineResourceContextEnabled()
+    ? await pipelineContextSnapshot()
+    : undefined;
+  if (snapshot !== undefined) {
     const current = await getSharedPipeline(remoteId);
     if (options.shareScope) {
       const { assertResourceShareDestination, assertResourceShareTransition } =
@@ -717,6 +754,11 @@ export async function updateSharedPipeline(
     }
     await assertPipelineContextSnapshot(snapshot);
   }
+  if (daemonSharing)
+    return (await import('./daemon-shared-route')).sharedPipelineDaemon.update(
+      { ...options, rawPipeline, remoteId },
+      snapshot,
+    );
   return requestJson<SharedPipelineDetail>(
     `${API_PREFIX}/pipelines/${encodeURIComponent(remoteId)}`,
     {
@@ -730,15 +772,22 @@ export async function updateSharedPipeline(
 }
 
 export async function deleteSharedPipeline(remoteId: string): Promise<void> {
-  if (pipelineResourceContextEnabled()) {
-    const snapshot = await pipelineContextSnapshot();
+  const snapshot = pipelineResourceContextEnabled()
+    ? await pipelineContextSnapshot()
+    : undefined;
+  if (snapshot !== undefined) {
     await getSharedPipeline(remoteId);
     await assertPipelineContextSnapshot(snapshot);
   }
-  await requestNoContent(
-    `${API_PREFIX}/pipelines/${encodeURIComponent(remoteId)}`,
-    { method: 'DELETE' },
-  );
+  if (daemonSharing)
+    await (
+      await import('./daemon-shared-route')
+    ).sharedPipelineDaemon.delete(remoteId, snapshot);
+  else
+    await requestNoContent(
+      `${API_PREFIX}/pipelines/${encodeURIComponent(remoteId)}`,
+      { method: 'DELETE' },
+    );
   const { retireDeletedWorkflowChatScopesInBackground } =
     await import('../pipeline-editor/workflow-chat-registry');
   retireDeletedWorkflowChatScopesInBackground({ kind: 'shared', remoteId });
@@ -747,11 +796,19 @@ export async function deleteSharedPipeline(remoteId: string): Promise<void> {
 export async function publishPipelinePublicShare(
   remoteId: string,
 ): Promise<SharedPipelinePublicShareInfo> {
-  if (pipelineResourceContextEnabled()) {
-    const snapshot = await pipelineContextSnapshot();
+  const snapshot = pipelineResourceContextEnabled()
+    ? await pipelineContextSnapshot()
+    : undefined;
+  if (snapshot !== undefined) {
     await getSharedPipeline(remoteId);
     await assertPipelineContextSnapshot(snapshot);
   }
+  if (daemonSharing)
+    return (
+      await (
+        await import('./daemon-shared-route')
+      ).sharedPipelineDaemon.publish(remoteId, snapshot)
+    ).publicShare;
   const response = await requestJson<{
     publicShare: SharedPipelinePublicShareInfo;
   }>(`${API_PREFIX}/pipelines/${encodeURIComponent(remoteId)}/public-share`, {
@@ -763,19 +820,28 @@ export async function publishPipelinePublicShare(
 export async function revokePipelinePublicShare(
   remoteId: string,
 ): Promise<void> {
-  if (pipelineResourceContextEnabled()) {
-    const snapshot = await pipelineContextSnapshot();
+  const snapshot = pipelineResourceContextEnabled()
+    ? await pipelineContextSnapshot()
+    : undefined;
+  if (snapshot !== undefined) {
     await getSharedPipeline(remoteId);
     await assertPipelineContextSnapshot(snapshot);
   }
-  await requestNoContent(
-    `${API_PREFIX}/pipelines/${encodeURIComponent(remoteId)}/public-share`,
-    { method: 'DELETE' },
-  );
+  if (daemonSharing)
+    await (
+      await import('./daemon-shared-route')
+    ).sharedPipelineDaemon.revoke(remoteId, snapshot);
+  else
+    await requestNoContent(
+      `${API_PREFIX}/pipelines/${encodeURIComponent(remoteId)}/public-share`,
+      { method: 'DELETE' },
+    );
 }
 
 export async function listSharedOrganizations(
   params: ListSharedOrganizationsRequest,
+  /** A dialog's bound (`withDialogReadBound`, CAN-9628); none otherwise. */
+  bound?: { readonly timeoutMs: number; readonly signal: AbortSignal },
 ): Promise<ListSharedOrganizationsPayload> {
   const query = new URLSearchParams();
   if (params.limit !== undefined) {
@@ -788,11 +854,14 @@ export async function listSharedOrganizations(
   const suffix = query.size > 0 ? `?${query.toString()}` : '';
   return requestJson<ListSharedOrganizationsPayload>(
     `${API_PREFIX}/organizations${suffix}`,
+    bound,
   );
 }
 
 export async function listSharedTeams(
   params: ListSharedTeamsRequest,
+  /** A dialog's bound (`withDialogReadBound`, CAN-9628); none otherwise. */
+  bound?: { readonly timeoutMs: number; readonly signal: AbortSignal },
 ): Promise<ListSharedTeamsPayload> {
   const query = new URLSearchParams();
   if (params.id) query.set('id', params.id);
@@ -804,5 +873,8 @@ export async function listSharedTeams(
   }
 
   const suffix = query.size > 0 ? `?${query.toString()}` : '';
-  return requestJson<ListSharedTeamsPayload>(`${API_PREFIX}/teams${suffix}`);
+  return requestJson<ListSharedTeamsPayload>(
+    `${API_PREFIX}/teams${suffix}`,
+    bound,
+  );
 }

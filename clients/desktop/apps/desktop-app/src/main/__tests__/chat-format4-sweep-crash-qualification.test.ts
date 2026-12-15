@@ -93,6 +93,8 @@ const NOT_ON_SWEEP_PATH = {
   'record-synced': 'a turn appending a journal record',
   'checkpoint-child-append-prepared':
     'a format 4 checkpoint with child streams',
+  'checkpoint-live-segments-written':
+    'a checkpoint rolling a large live index into archived segments',
   'checkpoint-descriptors-published':
     'a format 4 checkpoint with child streams',
   'checkpoint-registries-published':

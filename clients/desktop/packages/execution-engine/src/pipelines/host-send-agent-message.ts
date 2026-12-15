@@ -27,7 +27,7 @@ import {
 } from '@canopy/protocol/plugins';
 import { WorkerPipelineChatSendRecordSchema } from '@canopy/protocol/canopy-core';
 import { isThinkingLevel, THINKING_LEVELS } from '@canopy/protocol/thinking';
-import type { ThinkingLevel } from '@canopy/protocol/thinking';
+import type { StandardThinkingLevel } from '@canopy/protocol/thinking';
 import { normalizePluginSelections } from '../lib/plugin-selections-normalization';
 import type { ChatTabPluginSelections } from '../execution-types';
 import { APPROVAL_MODES, type ApprovalMode } from '../types/approvals';
@@ -48,7 +48,7 @@ export type SendAgentMessageTarget =
 export interface SendAgentMessageSettings {
   /** As authored; the runner resolves aliases before raising the request. */
   model?: string;
-  thinkingEffort?: ThinkingLevel;
+  thinkingEffort?: StandardThinkingLevel;
   fastMode?: boolean;
   /** `speed`: the Codex speed, Ultra fast included; never with `fastMode`. */
   speed?: CodexSpeed;

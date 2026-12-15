@@ -19,13 +19,14 @@ import {
   getSessionInterfaceToolRegistry,
   interfaceToolAudience,
   interfaceToolAudienceOf,
-} from '../agents/interface-tool-binding';
+} from '@canopy/desktop-shared/node/agent/interface-tool-binding';
 import { noteAgentRequestedEditorSave } from '../pipelines/agent-editor-save';
 import {
   interfaceToolOutcomeToRendererResponse,
   setLatestAppAdvisorUiState,
   surfaceUnavailableResponse,
 } from '../ipc/app-advisor';
+import { getActiveSessionCapabilityProfile } from '@canopy/desktop-shared/node/agent/session/session-manager';
 
 const PRESENTATION_ONLY_MESSAGE =
   'Only navigation, panel and window actions run through this tool.';
@@ -60,17 +61,16 @@ const actionInputSchema = canopyJsonValueSchemaWithin(
 );
 
 /** The interface tools the live session of this App Advisor chat was created with. */
-export async function boundAppAdvisorInterfaceTools(
+export function boundAppAdvisorInterfaceTools(
   destination: AppAdvisorWatcherDestination,
 ): Promise<readonly InterfaceToolName[]> {
-  const { getActiveSessionCapabilityProfile } =
-    await import('../agents/session-manager');
-  return (
-    getActiveSessionCapabilityProfile(
-      destination.projectId,
-      destination.worktreeId,
-      destination.chatId,
-    )?.interfaceTools ?? []
+  return Promise.resolve().then(
+    () =>
+      getActiveSessionCapabilityProfile(
+        destination.projectId,
+        destination.worktreeId,
+        destination.chatId,
+      )?.interfaceTools ?? [],
   );
 }
 

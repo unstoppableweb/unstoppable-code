@@ -1,4 +1,7 @@
-import type { ParentPort } from 'electron';
+import {
+  connectExecutionHostChannel,
+  type ExecutionHostChannel,
+} from '@canopy/core-platform/execution-host/channel';
 import { projectCodexPluginWithoutMcpServers } from '@canopy/execution-engine/node/plugins/codex-plugin-projection';
 import {
   buildCodexQualifiedReferenceMap,
@@ -7,7 +10,8 @@ import {
   ensureCodexCompatibleClaudePlugin,
   readClaudePluginCompatibilitySource,
   type AggregateSkillSource,
-} from './codex-plugin-compat';
+} from '@canopy/execution-engine/node/plugins/codex-plugin-compat';
+import { getCodexCompatibilityCacheRootDir } from '../lib/paths';
 import type {
   CodexPluginMaterializationRequest,
   CodexPluginMaterializationResponse,
@@ -77,7 +81,10 @@ export function materializeCodexPluginCapabilities(
       const compatiblePlugin = ensureCodexCompatibleClaudePlugin(
         source,
         qualifiedReferenceMap,
-        { includeMcpServers: plugin.includeMcpServers === true },
+        {
+          cacheRoot: getCodexCompatibilityCacheRootDir(),
+          includeMcpServers: plugin.includeMcpServers === true,
+        },
       );
       selectedPlugins.push({
         pluginName: compatiblePlugin.pluginName,
@@ -97,6 +104,7 @@ export function materializeCodexPluginCapabilities(
 
   if (request.skills.length > 0) {
     const aggregatePlugin = ensureAggregateCodexCompatiblePlugin({
+      cacheRoot: getCodexCompatibilityCacheRootDir(),
       pluginName: BUILTIN_APP_PLUGIN_NAME,
       category: 'Development',
       skills: request.skills.map<AggregateSkillSource>((skill) => ({
@@ -119,7 +127,7 @@ export function materializeCodexPluginCapabilities(
 }
 
 export function startCodexPluginMaterializationWorker(
-  parentPort: ParentPort,
+  parentPort: ExecutionHostChannel,
   exitProcess: (code: number) => void = (code) => process.exit(code),
 ): void {
   parentPort.on('message', (event: unknown): void => {
@@ -151,7 +159,9 @@ export function startCodexPluginMaterializationWorker(
   });
 }
 
-const workerParentPort: ParentPort | undefined = process.parentPort;
-if (workerParentPort) {
-  startCodexPluginMaterializationWorker(workerParentPort);
+const workerChannel = connectExecutionHostChannel();
+if (workerChannel) {
+  startCodexPluginMaterializationWorker(workerChannel, (code) =>
+    workerChannel.exit(code),
+  );
 }

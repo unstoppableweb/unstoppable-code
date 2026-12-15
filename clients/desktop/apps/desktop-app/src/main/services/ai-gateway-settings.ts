@@ -1,3 +1,4 @@
+import { normalizeUuid } from '@canopy/protocol/workspace-owner';
 import type { AiGatewayConnectionResult } from '@canopy/protocol/model-gateway/discovery';
 import {
   aiGatewayConnectSchema,
@@ -103,14 +104,25 @@ export async function connectDesktopGateway(
     ? AbortSignal.any([signal, lifetime.signal])
     : lifetime.signal;
   const { enqueueModelGatewayCredentialSave } = await import('../ipc/settings');
+  // The key store's spelling of the id, as the load and save channels use.
+  const gatewayId =
+    parsed.gatewayId === undefined
+      ? undefined
+      : (normalizeUuid(parsed.gatewayId) ?? undefined);
   try {
     return await enqueueModelGatewayCredentialSave(
       organizationId,
       async (): Promise<AiGatewayConnectionResult> => {
         connectionSignal.throwIfAborted();
+        // A gateway in the owner's list keeps its own key (CAN-10012);
+        // without an id the key is the default's.
         const saved = parsed.apiKey
           ? null
-          : await loadModelGatewayCredential(organizationId, parsed.baseUrl);
+          : await loadModelGatewayCredential(
+              organizationId,
+              parsed.baseUrl,
+              gatewayId,
+            );
         const apiKey = parsed.apiKey ?? saved?.apiKey;
         if (!apiKey) return { status: 'key_required' };
         const result = await probeModelGateway({
@@ -121,7 +133,9 @@ export async function connectDesktopGateway(
         });
         if (result.status !== 'connected') return result;
         await authorizeDesktopGatewayScope(session, scope);
-        if (parsed.apiKey) {
+        // A gateway being added has no slot yet: its key is kept once the
+        // list holds it.
+        if (parsed.apiKey && parsed.saveKey !== false) {
           // Reuses serialized validation/storage, including endpoint staging and identity fencing.
           const { saveModelGatewayCredentialInOrder } =
             await import('../ipc/settings');
@@ -131,6 +145,7 @@ export async function connectDesktopGateway(
               baseUrl: result.baseUrl,
               apiKey,
               ...(parsed.kind ? { kind: parsed.kind } : {}),
+              ...(gatewayId ? { gatewayId } : {}),
             },
             {
               signal: connectionSignal,

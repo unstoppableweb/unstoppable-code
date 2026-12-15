@@ -8,7 +8,10 @@ import {
 } from '@canopy/memory-consolidation/chat-history-profile';
 import { redactMemoryContent } from '@canopy/memory-consolidation/redaction';
 import {
+  readMemoryFile,
   readMemoryText,
+  replaceMemoryFileIfUnchanged,
+  sameMemoryFileContent,
   writeMemoryFileAtomically,
 } from '@canopy/memory-store/memory-files';
 
@@ -644,14 +647,31 @@ export async function saveChatHistoryProfile(
       // without a snapshot. Consolidation compacts an over-limit index after
       // snapshotting it.
       const indexPath = join(scopeDir, 'MEMORY.md');
-      await writeMemoryFileAtomically(
-        scopeDir,
-        indexPath,
-        upsertChatHistoryProfileIndexLine(
-          (await readMemoryText(indexPath, scopeDir)) ?? '',
-          refresh.profile.indexLine,
-        ),
-      );
+      let indexUpdated = false;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const before = await readMemoryFile(indexPath, scopeDir);
+        if (before !== null && before.text === null) {
+          throw new Error('Memory file is not UTF-8 text');
+        }
+        const written = await replaceMemoryFileIfUnchanged(
+          scopeDir,
+          indexPath,
+          upsertChatHistoryProfileIndexLine(
+            before?.text ?? '',
+            refresh.profile.indexLine,
+          ),
+          async () =>
+            sameMemoryFileContent(
+              await readMemoryFile(indexPath, scopeDir),
+              before,
+            ),
+        );
+        if (written) {
+          indexUpdated = true;
+          break;
+        }
+      }
+      if (!indexUpdated) return;
     }
     await writeMemoryFileAtomically(
       scopeDir,

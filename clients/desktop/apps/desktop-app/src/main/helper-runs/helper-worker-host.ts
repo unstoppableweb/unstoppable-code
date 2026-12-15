@@ -1,12 +1,9 @@
-import { createHash } from 'node:crypto';
 import {
   WORKER_AGENT_HELPER_FAILED_CODE,
   WORKER_AGENT_HELPER_FAILED_MESSAGE,
   type WorkerAgentHelperRunParams,
   type WorkerAgentHelperRunResult,
-  type WorkerAgentHelperUsage,
 } from '@canopy/protocol/canopy-core';
-import { stableStringify } from '@canopy/protocol/plans';
 import {
   helperLaunchUnavailableError,
   type HelperExecutionWorker,
@@ -16,7 +13,11 @@ import {
   type HelperUsage,
 } from '@canopy/execution-engine/lib/helper-usage';
 import { getStructuredHelperQueryErrorUsage } from '@canopy/desktop-shared/lib/structured-helper-query';
-import { runInHelperWorker } from './helper-worker-context';
+import {
+  digestHelperResult,
+  toWireHelperUsage,
+} from '@canopy/desktop-shared/lib/helper-run-digest';
+import { runInHelperWorker } from '@canopy/desktop-shared/node/lib/helper-worker-context';
 
 export type HelperLaunch<T> = (workerSignal: AbortSignal) => Promise<T>;
 export type HelperLaunchSettlement<T> =
@@ -29,52 +30,6 @@ type StagedRun = (
   signal: AbortSignal,
 ) => Promise<WorkerAgentHelperRunResult>;
 const stagedRuns = new Map<string, StagedRun>();
-
-function toWireUsage(usage: HelperUsage | undefined): WorkerAgentHelperUsage {
-  const wire: WorkerAgentHelperUsage = {};
-  const counts = [
-    'inputTokens',
-    'outputTokens',
-    'cacheReadInputTokens',
-    'cacheCreationInputTokens',
-    'reasoningOutputTokens',
-    'messageCount',
-    'assistantMessageCount',
-  ] as const;
-  for (const field of counts) {
-    const value = usage?.[field];
-    if (
-      value !== undefined &&
-      Number.isFinite(value) &&
-      value >= 0 &&
-      value <= Number.MAX_SAFE_INTEGER
-    )
-      wire[field] = Math.trunc(value);
-  }
-  const cost = usage?.totalCostUsd;
-  if (
-    cost !== undefined &&
-    Number.isFinite(cost) &&
-    cost >= 0 &&
-    cost <= 1_000_000
-  )
-    wire.totalCostUsd = cost;
-  return wire;
-}
-
-function digestHelperResult(
-  value: unknown,
-): Extract<WorkerAgentHelperRunResult, { status: 'succeeded' }>['result'] {
-  const text = stableStringify(value);
-  return {
-    present: value !== null && value !== undefined,
-    sha256:
-      text === undefined
-        ? null
-        : `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}`,
-    bytes: text === undefined ? null : Buffer.byteLength(text, 'utf8'),
-  };
-}
 
 export function stageHelperLaunch<T>(
   helperRunId: string,
@@ -98,7 +53,7 @@ export function stageHelperLaunch<T>(
       outcome = { ran: true, status: 'rejected', error };
     }
     settled.value = outcome;
-    const usage = toWireUsage(
+    const usage = toWireHelperUsage(
       outcome.status === 'fulfilled'
         ? staged.usageOf(outcome.value)
         : (getStructuredHelperQueryErrorUsage(outcome.error) ??

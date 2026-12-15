@@ -32,6 +32,7 @@ interface RestoreExecution {
   commit: W5CommitOptions;
   attempt?: W5KeyedAttempt;
 }
+import { saveReturningChats } from './inherited-plugin-defaults-normalization';
 import {
   finishArchivedContainerRecovery,
   restoreArchivedRecoveryFiles,
@@ -66,7 +67,7 @@ import {
   findClaudeCodeSessionTranscriptCandidates,
   getClaudeCodeProjectsDir,
   resolveClaudeCodeSessionTranscriptPath,
-} from './claude-project-paths';
+} from '@canopy/execution-engine/node/claude/claude-project-paths';
 import {
   getArchivedContainerAttachmentsDir,
   getArchivedContainerDir,
@@ -146,7 +147,7 @@ import {
   findCodexRolloutFiles,
   resolveCodexHomeForTab,
 } from './codex-session-artifacts';
-import { forkCodexThreadByIdViaOneShot } from '../codex/fork-thread';
+import { forkCodexThreadByIdViaOneShot } from '@canopy/core-runtime/node/agent/providers/codex';
 import { isPathInside } from './path-safety';
 import { isErrnoException, isRecord } from './type-guards';
 import {
@@ -154,7 +155,10 @@ import {
   listWorkEntries,
   removeWorkEntryRow,
 } from './cowork-work-entries';
-import { cleanupPersistedWorktreeData } from './worktree-data-cleanup';
+import {
+  cleanupPersistedWorktreeData,
+  rollbackWorkEntryWithCleanupHolds,
+} from './worktree-data-cleanup';
 import {
   getWorktreeItemStore,
   type ElectronItemStoreRelocateRequest,
@@ -726,17 +730,32 @@ async function installChatPayloads(args: ArchiveRestorePayload): Promise<void> {
     archives: relocatedArchives,
     now,
   });
-  await getChatStateService().importStorageScope(
-    {
-      projectId: args.manifest.projectId,
-      worktreeId: args.destinationId,
-    },
-    await getArchivedContainerChatStorage(
-      args.manifest.projectId,
-      args.manifest.id,
-    ),
-    chats,
-    relocatedArchives,
+  // Resolved first: it waits for archive writes, never inside the queue.
+  const storage = await getArchivedContainerChatStorage(
+    args.manifest.projectId,
+    args.manifest.id,
+  );
+  // With the rule applied before the import: once `restoredTo` is saved, a
+  // resumed restore no longer imports.
+  await saveReturningChats(
+    args.manifest.projectId,
+    args.manifest.projectMcpServers,
+    (keep) =>
+      getChatStateService().importStorageScope(
+        {
+          projectId: args.manifest.projectId,
+          worktreeId: args.destinationId,
+        },
+        storage,
+        { ...chats, tabs: chats.tabs.map(keep) },
+        {
+          ...relocatedArchives,
+          archived: relocatedArchives.archived.map((entry) => ({
+            ...entry,
+            tab: keep(entry.tab),
+          })),
+        },
+      ),
   );
   await mkdir(dirname(summaryDestination), { recursive: true });
   await copyFile(summarySource, summaryDestination).catch((error: unknown) => {
@@ -2161,11 +2180,11 @@ async function restoreWorkEntry(
       manifest.projectId,
       destinationId,
       async () => {
-        await cleanupPersistedWorktreeData(
+        await rollbackWorkEntryWithCleanupHolds(
           manifest.projectId,
           destinationId,
-        ).catch(() => []);
-        await removeWorkEntryRow(manifest.projectId, destinationId);
+          () => removeWorkEntryRow(manifest.projectId, destinationId),
+        );
       },
     ).catch(() => undefined);
     throw error;

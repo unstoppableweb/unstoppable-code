@@ -21,7 +21,7 @@ import {
 import { isLocalMemoryConsolidationRunning } from './consolidation-run-tracker';
 import { recordConsolidationRun } from './consolidation-state';
 import { resolveLocalMemoryRunModel } from './helper-model';
-import { isHelperNoBillingSourceError } from '../../agents/helper-no-billing-source';
+import { isHelperNoBillingSourceError } from '@canopy/desktop-shared/node/agent/helper-no-billing-source';
 
 export type ChatHistoryProfileRefreshResult =
   | { status: 'updated' | 'unchanged' | 'no-titles' | 'disabled' | 'no-facts' }

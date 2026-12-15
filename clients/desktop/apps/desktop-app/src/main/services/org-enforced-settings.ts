@@ -24,37 +24,43 @@ import {
   resolveUsageDataProhibitionByOrganization,
 } from '@canopy/desktop-shared/lib/telemetry-enforcement';
 import { sendToWindow } from '../lib/window-send';
-import { getTelemetrySyncService } from './telemetry-sync-service';
-import { migrateOrgPinnedTelemetrySharing } from '../lib/telemetry-pin-migration';
-import { setCurrentModelPolicyAccount } from '../lib/model-policy-state';
 import { accountUsesDeviceModelGateway } from '@canopy/desktop-shared/lib/org-model-gateway';
-import {
-  readLocalModelGatewayProjectionStatus,
-  refreshPersonalGatewayKey,
-  setCurrentModelGatewayAccount,
-} from '../lib/model-gateway-state';
 import { reconcileModelGatewayDeviceOptOuts } from '../lib/model-gateway-device-use';
 import {
   readCanopyCloudAccountWithStatus,
   toPublicCanopyCloudAccountState,
 } from '../lib/canopy-cloud-account-store';
-import { broadcastModelRegistryUpdated } from '../models/model-registry';
 import { getUsageDataPolicy } from '../lib/usage-data-policy';
+import { agentSessionRuntime } from '@canopy/core-runtime/node/agent/session';
 
 interface OrgEnforcedPolicyApplier {
   kind: OrgEnforcedPolicyKind;
-  /** Reconcile local state to the enforcement. Returns true if it changed anything. */
-  apply(account: CanopyCloudAccountPublicState | null): Promise<boolean>;
+  /**
+   * Reconcile local state to the enforcement. Returns true if it changed
+   * anything. `sessionsJudged` ends the session policy change `account` began,
+   * for an applier that judges the sessions before it has finished.
+   */
+  apply(
+    account: CanopyCloudAccountPublicState | null,
+    sessionsJudged?: () => void,
+  ): Promise<boolean>;
 }
 
 const telemetrySyncApplier: OrgEnforcedPolicyApplier = {
   kind: 'telemetry-sync',
   async apply(account): Promise<boolean> {
+    // Loaded on demand: static imports of the telemetry-sync, model-policy,
+    // model-gateway-state and model-registry modules pull observability (and
+    // agents/session-manager) into every bundle that reaches this module.
+    const { getTelemetrySyncService } =
+      await import('./telemetry-sync-service');
     const changed =
       getTelemetrySyncService().setTelemetryEnforcementByOrganization(
         resolveTelemetryEnforcementByOrganization(account),
       );
     try {
+      const { migrateOrgPinnedTelemetrySharing } =
+        await import('../lib/telemetry-pin-migration');
       const migrated = await migrateOrgPinnedTelemetrySharing(account);
       return migrated || changed;
     } catch (error) {
@@ -71,14 +77,21 @@ const telemetrySyncApplier: OrgEnforcedPolicyApplier = {
 
 const modelPolicyApplier: OrgEnforcedPolicyApplier = {
   kind: 'model-policy',
-  apply(account): Promise<boolean> {
-    return Promise.resolve(setCurrentModelPolicyAccount(account));
+  async apply(account): Promise<boolean> {
+    const { setCurrentModelPolicyAccount } =
+      await import('../lib/model-policy-state');
+    return setCurrentModelPolicyAccount(account);
   },
 };
 
 const modelGatewayApplier: OrgEnforcedPolicyApplier = {
   kind: 'model-gateway',
-  async apply(account): Promise<boolean> {
+  async apply(account, sessionsJudged): Promise<boolean> {
+    const {
+      readLocalModelGatewayProjectionStatus,
+      refreshPersonalGatewayKey,
+      setCurrentModelGatewayAccount,
+    } = await import('../lib/model-gateway-state');
     const local = await readLocalModelGatewayProjectionStatus();
     // Keep the current index and marker, including only-mode, rather than
     // apply an unreadable device gateway as none.
@@ -89,10 +102,19 @@ const modelGatewayApplier: OrgEnforcedPolicyApplier = {
       local.ok ? local.projection : null,
       await reconcileModelGatewayDeviceOptOuts(account),
     );
-    const keyChanged = await refreshPersonalGatewayKey();
-    if (result.changed || result.catalogChanged || keyChanged)
-      broadcastModelRegistryUpdated();
-    if (result.changed) {
+    // The device's own gateway can change with no account change, so this
+    // begins its own session policy change in the tick the gateway moves.
+    const endGatewayChange = result.changed
+      ? agentSessionRuntime().beginSessionPolicyChange()
+      : undefined;
+    try {
+      const keyChanged = await refreshPersonalGatewayKey();
+      if (result.changed || result.catalogChanged || keyChanged) {
+        const { broadcastModelRegistryUpdated } =
+          await import('../models/model-registry');
+        broadcastModelRegistryUpdated();
+      }
+      if (!result.changed) return false;
       // The org's models are merged into MAIN's model registry only. The
       // `preferencesChanged` broadcast below makes the renderer re-read the
       // model POLICY and re-apply its LAST snapshot — it never re-fetches the
@@ -102,20 +124,26 @@ const modelGatewayApplier: OrgEnforcedPolicyApplier = {
       // A provider process captures its endpoint and Claude bearer token when
       // the session is created. Retire sessions created under the old policy;
       // preserve in-flight work, but force recreation at the next turn.
-      const { invalidateSessionsForOrganizations } =
-        await import('../agents/session-manager');
-      await invalidateSessionsForOrganizations(
-        result.changedOrganizationIds === 'all'
-          ? 'all-org-owned'
-          : result.changedOrganizationIds,
-        'model-gateway-policy-changed',
-        {
-          activeTurnPolicy: 'preserve',
-          personalOrganizationIds: result.personalOrganizationIds,
-        },
-      );
+      const invalidation =
+        agentSessionRuntime().invalidateSessionsForOrganizations(
+          result.changedOrganizationIds === 'all'
+            ? 'all-org-owned'
+            : result.changedOrganizationIds,
+          'model-gateway-policy-changed',
+          {
+            activeTurnPolicy: 'preserve',
+            personalOrganizationIds: result.personalOrganizationIds,
+          },
+        );
+      // The invalidation holds its own change until it has judged every
+      // session, so closing the idle ones never holds up another chat.
+      endGatewayChange?.();
+      sessionsJudged?.();
+      await invalidation;
+      return true;
+    } finally {
+      endGatewayChange?.();
     }
-    return result.changed;
   },
 };
 
@@ -145,6 +173,26 @@ const APPLIERS: readonly OrgEnforcedPolicyApplier[] = [
   usageDataApplier,
 ];
 
+/** The policy content of the account last applied; undefined before the first. */
+let appliedPolicyContent: string | undefined;
+
+/**
+ * The part of the account that decides where a turn may go. Compared by
+ * content: a re-probe that brings no change leaves running work alone.
+ */
+function accountPolicyContent(
+  account: CanopyCloudAccountPublicState | null,
+): string {
+  return JSON.stringify([
+    account?.enforcedSettings ?? null,
+    account?.modelGatewayEnforcementUnavailable ?? null,
+    account?.organizations?.map((organization) => organization.id) ?? null,
+    account?.personalOrganizationId ?? null,
+    account?.personalModelGateway ?? null,
+    account?.personalModelGatewayEnforcementUnavailable ?? null,
+  ]);
+}
+
 /**
  * Run every registered applier against the current account. If any reported a
  * change, broadcast `preferencesChanged` so open Settings re-render the locked
@@ -154,17 +202,29 @@ export async function applyEnforcedSettings(
   account: CanopyCloudAccountPublicState | null,
 ): Promise<boolean> {
   let anyChanged = false;
-  for (const applier of APPLIERS) {
-    try {
-      const changed = await applier.apply(account);
-      anyChanged = anyChanged || changed;
-    } catch (error) {
-      // eslint-disable-next-line no-console
-      console.warn(
-        `[org-enforced-settings] applier "${applier.kind}" failed:`,
-        error,
-      );
+  // Begun before anything is applied: a turn already prepared under the old
+  // policy is prepared again instead of sent (CAN-9961).
+  const policyContent = accountPolicyContent(account);
+  const endPolicyChange =
+    policyContent === appliedPolicyContent
+      ? undefined
+      : agentSessionRuntime().beginSessionPolicyChange();
+  appliedPolicyContent = policyContent;
+  try {
+    for (const applier of APPLIERS) {
+      try {
+        const changed = await applier.apply(account, endPolicyChange);
+        anyChanged = anyChanged || changed;
+      } catch (error) {
+        // eslint-disable-next-line no-console
+        console.warn(
+          `[org-enforced-settings] applier "${applier.kind}" failed:`,
+          error,
+        );
+      }
     }
+  } finally {
+    endPolicyChange?.();
   }
 
   if (anyChanged) {

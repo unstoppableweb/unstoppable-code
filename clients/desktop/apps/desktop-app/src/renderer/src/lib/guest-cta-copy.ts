@@ -39,9 +39,11 @@ import { brandText } from './brand';
  * Short label shared by the sidebar guest pill, the account-menu sign-in row,
  * and the title of the cloud-connect gate those two open. Same on every brand.
  *
- * Deliberately general. Per the tone rules above it must not promise a perk a
- * guest already has, and a brand-specific promise (the mobile app) would be
- * wrong for builds that ship none.
+ * Plain `Log in`, as a signed-out account sees in the same row: an action
+ * label names the action (docs/ux-writing/labels.md), and the account screen
+ * it opens offers sign-up too. The line under the gate's title says what an
+ * account gives. An earlier "Log in for more" named no outcome. Per the tone
+ * rules above, never put a perk here that a guest already has.
  *
  * Both surfaces render it in a fixed-height single-line row that truncates, so
  * keep any replacement short: the sidebar pill has ~164px for the label at the
@@ -52,10 +54,10 @@ import { brandText } from './brand';
  *
  * This label is also the accessible name of both controls, so an elided one is
  * not merely ugly: a voice-control user cannot speak a label they cannot read
- * in full (WCAG 2.5.3, Label in Name). `guest-sign-in-cta-fit.spec.mjs` asserts
- * it fits; run it after changing this string.
+ * in full (WCAG 2.5.3, Label in Name). Check both rows at their minimum
+ * widths after changing it.
  */
-export const GUEST_SIGN_IN_CTA_LABEL: string = 'Log in for more';
+export const GUEST_SIGN_IN_CTA_LABEL: string = 'Log in';
 
 /**
  * The reassurance clause every guest-facing sign-in prompt closes on: nothing

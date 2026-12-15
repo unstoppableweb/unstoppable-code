@@ -2,6 +2,7 @@ import * as path from 'node:path';
 
 import {
   WORKER_CODE_GRAPH_BUILD_WARNING_LIMITS,
+  WORKER_CODE_GRAPH_QUEUE_MAX_ITEMS,
   type WorkerCodeGraphBuildFailure,
   type WorkerCodeGraphBuildParams,
   type WorkerCodeGraphBuildQueue,
@@ -97,13 +98,19 @@ function queueItem(
   };
 }
 
+/**
+ * The scheduler's queue as queue items, cut to the protocol's 1,000 items
+ * from the end of its queued tail (running entries come first).
+ */
 export function projectCodeGraphBuildQueue(
   status: ReturnType<CodeGraphSchedulerQueue['queueStatus']>,
   now: number,
 ): WorkerCodeGraphBuildQueue {
   return {
     revision: status.revision,
-    items: status.entries.map((entry) => queueItem(entry, now)),
+    items: status.entries
+      .slice(0, WORKER_CODE_GRAPH_QUEUE_MAX_ITEMS)
+      .map((entry) => queueItem(entry, now)),
   };
 }
 
@@ -116,9 +123,15 @@ export function createCodeGraphBuildQueueWorker(
   return {
     queue,
     reorder: (expectedRevision, orderedQueueItemIds) => {
+      // Queued entries the cut left out keep their place after the rest.
+      const cut = scheduler
+        .queueStatus()
+        .entries.slice(WORKER_CODE_GRAPH_QUEUE_MAX_ITEMS)
+        .filter((entry) => entry.status === 'queued')
+        .map((entry) => entry.id);
       const outcome = scheduler.reorderQueue({
         revision: expectedRevision,
-        orderedQueuedEntryIds: [...orderedQueueItemIds],
+        orderedQueuedEntryIds: [...orderedQueueItemIds, ...cut],
       });
       if (!('ok' in outcome)) return { ok: true, queue: queue() };
       return {
@@ -277,7 +290,10 @@ type WorktreeBuildScope = Extract<
 /** How a worktree generation starts for a `worker.codeGraph.build` scope. */
 export interface CodeGraphWorktreeGenerationStart {
   readonly reason:
-    | NonNullable<WorktreeBuildScope['background']>['trigger']
+    | Exclude<
+        NonNullable<WorktreeBuildScope['background']>['trigger'],
+        'summary-repair'
+      >
     | 'tool-request'
     | 'manual';
   readonly options:
@@ -301,8 +317,11 @@ const BUILD_MODE_OPTIONS = {
 export function codeGraphWorktreeGenerationStart(
   scope: WorktreeBuildScope,
 ): CodeGraphWorktreeGenerationStart {
-  const options = BUILD_MODE_OPTIONS[scope.mode];
   const { background } = scope;
+  // A seed or a summary repair is no generation; its host answers it apart.
+  if (scope.mode === 'seed' || background?.trigger === 'summary-repair')
+    throw codeGraphBuildFailedError('internal');
+  const options = BUILD_MODE_OPTIONS[scope.mode];
   if (background === undefined)
     return {
       reason: scope.requestedBy === 'agent' ? 'tool-request' : 'manual',

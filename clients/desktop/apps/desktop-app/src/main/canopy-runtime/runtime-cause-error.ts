@@ -1,4 +1,4 @@
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 
 /**
  * Legacy IPC channels and Portal commands surfaced the host error itself. The

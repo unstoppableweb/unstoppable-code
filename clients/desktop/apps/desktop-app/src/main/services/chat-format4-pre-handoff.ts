@@ -17,7 +17,7 @@ import {
 } from '../lib/chat-delta-journal/format';
 import type { ChatStorageV2 } from '../lib/chat-storage-v2';
 import { ChatTranscriptIntegrityError } from '../lib/chat-transcript-log';
-import { unrecoverableLegacyScope } from '../lib/legacy-chat-quarantine';
+import { unrecoverableLegacyScope } from '@canopy/core-runtime/node/chat/state/lib/legacy-chat-quarantine';
 import type { ChatScopeKey } from './chat-state-contracts';
 import type { ChatStateV2Repository } from './chat-state-v2-repository';
 import {

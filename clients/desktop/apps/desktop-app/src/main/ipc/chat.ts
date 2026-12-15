@@ -2,7 +2,7 @@ import { isDirectChatTurn } from '@canopy/desktop-shared/lib/input-request-kind'
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { assertNotLegacyPipelineEditorScope } from '../lib/legacy-pipeline-editor-scope';
 import { hasLiveClaudeTerminalTurn } from '../lib/terminal-driven-chat';
-import { turnAccountResolution } from '../agents/turn-account-resolution';
+import { turnAccountResolution } from '@canopy/core-runtime/node/agent/session';
 import { prepareRootMigrationChatNotice } from '../lib/root-migration-chat-notice';
 import { agentProcessIdleTimeoutMinutes } from '@canopy/desktop-shared/lib/agent-idle-timeout';
 import { AgentModelSelectionError } from '@canopy/execution-engine/lib/agent-model-selection';
@@ -23,14 +23,17 @@ import { assertOpenCodeSelectionAvailable } from '../opencode/selection';
 import { assertCopilotModelAvailable } from '../copilot/connection';
 import { isCopilotRuntimeAvailable } from '../copilot/runtime-availability';
 import { TurnAuthPreflightBlockedError } from '../lib/auth-preflight-error';
-import { buildTrustedUserPromptEvent } from '../lib/chat-trusted-user-prompt';
+import {
+  buildTrustedUserPromptEvent,
+  retryableAcceptance,
+} from '../lib/chat-trusted-user-prompt';
 import { claudeContinuationSession } from '../lib/claude-fork-continuation';
 import {
   getOrCreateRoutedSession,
   getTurnRootAcceptance,
   isOwnedDelegationEvent,
-} from '../agents/session-event-router';
-import { windowAgentInterfacePort } from '../agents/agent-interface-port';
+} from '@canopy/core-runtime/node/agent/session';
+import { windowAgentInterfacePort } from '../agent-host-adapters/window-agent-interface-port';
 import {
   beginChatTurnRun,
   deferredReloadEventNamespace,
@@ -48,7 +51,7 @@ import { isModelBlockedByStoredPolicy } from '../lib/model-policy-state';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron';
 import { markLocalPersonBotMessage } from '../bots/memory-session';
-import { resolvePresentationSource } from '../canopy-tools/presentation-state';
+import { resolvePresentationSource } from '@canopy/desktop-shared/node/lib/presentation-state';
 import { BRAND } from '@canopy/brand/current';
 import { registerIpcHandler } from './register';
 import { noteChatDriver } from '../remote-control/host/chat-drivers';
@@ -110,7 +113,11 @@ import {
   isPipelineEditorChatScope,
 } from '@canopy/desktop-shared/types';
 import { codexServiceTierForModelConfig } from '@canopy/execution-engine/lib/codex-model-config';
-import { buildModelConfigInput } from '../lib/model-config-input';
+import { buildModelConfigInput } from '@canopy/desktop-shared/node/lib/model-config-input';
+import {
+  applyQuickTurnThinking,
+  quickTurnModelConfig,
+} from '../lib/quick-turn-model-config';
 import {
   applyAgentSessionCodexSpeed,
   codexSpeedFastMode,
@@ -182,6 +189,8 @@ import {
   chatSurfaceUsesGlobalPluginDefaults,
   normalizePluginSelectionTombstones,
 } from '@canopy/desktop-shared/lib/effective-plugin-selections';
+import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
+import { projectDefaultsChangedSince } from '../plugins/picker-defaults-base';
 import {
   resolveWorktreeCwd,
   resolveWorktreeTargetIds,
@@ -205,32 +214,35 @@ import {
   chatHasNativeBackgroundWork,
   getActiveChatIds,
   getActiveSessionInfos,
-  getActiveSessionCapabilityProfile,
-  isProviderChangeAllowed,
   buildSessionKey,
   destroySession,
   markSessionForNextTurnRecreation,
-  sessionHasActiveTurnOrNativeWork,
   getSessionSelectedModel,
   getSessionProviderType,
   getSessionGlobalInstructionsSnapshot,
   shouldRecreateSessionOnNextTurn,
   updateSessionModel,
-  updateSessionTurnSettingsModel,
   isSessionAccountProxyRouted,
   isSessionAiCreditsRouted,
   getSessionAiCreditsRoutedState,
-  getContextUsageForSession,
   restrictSessionApprovalRules,
-} from '../agents/session-manager';
+  type AgentSession,
+} from '@canopy/core-runtime/node/agent/session';
+import {
+  getActiveSessionCapabilityProfile,
+  isProviderChangeAllowed,
+  sessionHasActiveTurnOrNativeWork,
+  updateSessionTurnSettingsModel,
+  getContextUsageForSession,
+} from '@canopy/desktop-shared/node/agent/session/session-manager';
 import { isNoBillingSourceRefusalCached } from '../agents/no-billing-source-refusal';
-import { captureTypedSteerTurnModelConfig } from '../agents/typed-steer-turn-model-config';
-import { generateHandoffSummary } from '../agents/utils';
+import { captureTypedSteerTurnModelConfig } from '@canopy/core-runtime/node/agent/session';
+import { generateHandoffSummary } from '@canopy/desktop-shared/node/agent/session/utils';
 import {
   handoffModelUnavailableResponse,
   HandoffModelUnavailableError,
   resolveHandoffSummaryModel,
-} from '../agents/handoff-summary-model';
+} from '@canopy/desktop-shared/node/agent/handoff-summary-model';
 import {
   captureSessionWorkOwner,
   resolveAiCreditsScopeOwner,
@@ -239,7 +251,7 @@ import {
 import { buildHandoffSummaryInputFromTranscript } from '@canopy/agent-transcript';
 import { resolveAgentModelRuntime } from '../agents/agent-model-runtime';
 import { resolveSendModelPin } from '../agents/agent-default-model';
-import { forkCodexThreadByIdViaOneShot } from '../codex/fork-thread';
+import { forkCodexThreadByIdViaOneShot } from '@canopy/core-runtime/node/agent/providers/codex';
 import {
   answerChatQuestionFromRenderer,
   dismissChatQuestionFromRenderer,
@@ -273,13 +285,14 @@ import {
   isModelChangeSuperseded,
 } from '../services/chat-settings-host';
 import { chatTurnApprovalRevision } from '../agent-runs/turn-approval-revision';
+import { approvalModeHandle } from '../agent-runs/turn-control-worker';
 import type { ChatSettingsLiveEffects } from '../services/chat-settings-host';
 import {
   CoreChatLifecycleResultSchema,
   CoreChatUpdateParamsSchema,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import type { DesktopCanopyRuntimeAccessors } from './index';
 import type {
@@ -312,7 +325,7 @@ import {
   isRecord,
   isTerminalChatEventData,
   readCodexRootThreadId,
-} from '../lib/chat-turn-audit';
+} from '@canopy/desktop-shared/node/lib/chat-turn-audit';
 import { sendToWindow, sendToWindowDetailed } from '../lib/window-send';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
 import {
@@ -320,6 +333,7 @@ import {
   cancelWorktreeChatTurn,
   dispatchLocalWorktreeChatMessage,
   assertWatcherDeliveryIngress,
+  OllamaRefusedBeforeSaveError,
   resumeStoppedWorktreeChatTurn,
   setAutoModelRoutingDispatcher,
   setSendModelPreparer,
@@ -330,7 +344,20 @@ import {
   getChatQueueService,
   type ChatQueueRevivalLease,
 } from '../services/chat-queue-service';
-import { getStoppedTurnResumeService } from '../services/stopped-turn-resume-service';
+import {
+  readDaemonChatQueueSnapshot,
+  respondDaemonChatQuestion,
+  resumeDaemonStoppedChatTurn,
+} from '../canopy-runtime/daemon-chat-live-turns-route';
+import {
+  destroyDaemonChatSession,
+  readDaemonChatActiveSessions,
+  readDaemonChatSessionContextUsage,
+  updateDaemonChatPlugins,
+} from '../canopy-runtime/daemon-chat-sessions-route';
+import { resetDaemonChatToPoint } from '../canopy-runtime/daemon-chat-lifecycle-instructions-route';
+import { getStoppedTurnResumeService } from '@canopy/core-runtime/node/chat/state/services/stopped-turn-resume-service';
+import { recordedChatInterest } from './chat-interest-registry';
 import {
   assertNotSplitLocked,
   isSplitLocked,
@@ -340,7 +367,7 @@ import {
   onCommittedArchiveUnblocks,
 } from '../services/chat-auto-archive';
 import { installSlackThreadUpdatesNotifier } from '../app-advisor/slack-thread-updates';
-import { chatCloseBlockReason } from '../agents/background-work';
+import { chatCloseBlockReason } from '@canopy/core-runtime/node/agent/session';
 import { dispatchAppAdvisorChatMessage } from '../app-advisor/chat-service';
 
 import { dispatchPipelineEditorChatMessage } from '../pipeline-editor/chat-service';
@@ -398,7 +425,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import { prepareLocalMemoryContext } from '../memory/local/prepare';
 import { resolveLocalMemoryPolicy } from '../memory/local/policy';
-import { describeChatEventData } from '../lib/chat-event-description';
+import { describeChatEventData } from '@canopy/desktop-shared/node/lib/chat-event-description';
 import { buildStandaloneChatLinkTarget } from '../lib/standalone-link-target';
 import { CHAT_UNIT_LABEL } from '@canopy/protocol/ui-labels';
 import { startObservedHelperTask } from '../lib/helper-observed-task';
@@ -430,12 +457,12 @@ import { routeDesktopAutoTurn } from '../model-routing/route-turn';
 import {
   assertAutoRoutingCodexSpeed,
   resolveAutoRoutingCodexSpeed,
-} from '../codex/speed-policy';
+} from '@canopy/core-runtime/node/agent/providers/codex';
 import {
   AutoModelRoutingApplyError,
   isAutoModelRoutingApplyError,
 } from '../model-routing/apply-error';
-import { materializeCodexCapabilityTransition } from '../codex/capability-transition';
+import { materializeCodexCapabilityTransition } from '@canopy/core-runtime/node/agent/providers/codex';
 import { resolvePersistedApprovalMode } from '../lib/approval-mode-resolution';
 import {
   getEffectiveClaudeChatModePreferences,
@@ -451,8 +478,78 @@ import {
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import { isOwnAppWindowMainFrame } from '../bots/local-person-sender';
 import { guardBotEntry } from '../bots/bot-entry-guard';
+import {
+  resolveRootRelativeFileReferences,
+  validateMentionSend,
+} from './chat-state';
+import { readReferenceRoots } from './root-relative-references';
 
 let chatCommandRuntime: DesktopCanopyRuntimeAccessors | undefined;
+
+type SendFileReference = NonNullable<
+  ChatSendMessageRequest['fileReferences']
+>[number];
+
+function isSendFileReference(value: unknown): value is SendFileReference {
+  return (
+    isRecord(value) &&
+    typeof value.displayPath === 'string' &&
+    typeof value.absolutePath === 'string'
+  );
+}
+
+/**
+ * The runtime that resolves a browser send's file mentions, or null when it
+ * names none. What the send names is checked first, before any root or
+ * receipt is read, so a malformed retry is refused, never replayed (CAN-8398).
+ */
+function admitFileMentions(
+  req: ChatSendMessageRequest,
+): DesktopCanopyRuntimeAccessors | null {
+  const references = req.fileReferences;
+  if (!references?.some((reference) => 'file' in reference)) return null;
+  try {
+    validateMentionSend(req, references);
+  } catch (error) {
+    throw classifyError(error, 'input.not_accepted');
+  }
+  if (chatCommandRuntime === undefined)
+    throw new Error('This computer cannot resolve a file mention.');
+  return chatCommandRuntime;
+}
+
+/**
+ * A browser's send (an App Advisor or Bot chat's included) may mention a file
+ * by its root and a path inside it (CAN-8398 R-a2), resolved against the
+ * send's own roots as a `chat:command` mention is. A mention by path is
+ * passed on unchecked, as before.
+ */
+async function withRootRelativeFileReferences(
+  req: ChatSendMessageRequest,
+  event: IpcMainInvokeEvent,
+  runtime: DesktopCanopyRuntimeAccessors,
+): Promise<ChatSendMessageRequest> {
+  const references = req.fileReferences ?? [];
+  const resolved = await resolveRootRelativeFileReferences(
+    references,
+    await readReferenceRoots(
+      runtime.dispatcher,
+      runtime.resolveCaller(event),
+      req.projectId,
+      req.worktreeId,
+    ),
+    'fileReferences',
+    req.text,
+  );
+  const sent = new Set<unknown>(references);
+  return {
+    ...req,
+    fileReferences: resolved.filter(
+      (reference): reference is SendFileReference =>
+        sent.has(reference) || isSendFileReference(reference),
+    ),
+  };
+}
 
 /**
  * The owner a standalone chat's session binds, read only when its saved model
@@ -1000,6 +1097,26 @@ function createInstalledChatSettingsHost(): ReturnType<
 }
 
 /**
+ * A plugin change never replaces a session in the middle of a reply, on any
+ * harness (CAN-9876, CAN-9858). While a turn runs or native background work
+ * lives, the session keeps the plugins it started with and is recreated at
+ * its next turn; the `plugins` reason makes it report `settings_change`, so
+ * the composer explains why a new message waits. A deferred tools reload is
+ * the exception: it replaces the session to continue the same turn.
+ */
+function pluginChangeWaitsForNextTurn(
+  target: { projectId: string; worktreeId: string; chatId: string },
+  deferredReloadActive: boolean,
+): boolean {
+  const { projectId, worktreeId, chatId } = target;
+  return (
+    (sessionHasActiveTurnOrNativeWork(projectId, worktreeId, chatId) &&
+      !deferredReloadActive) ||
+    chatHasNativeBackgroundWork(projectId, worktreeId, chatId)
+  );
+}
+
+/**
  * Persist a chat's plugin selections and restart or recreate its provider
  * session so the next turn runs with them. Shared by the plugin picker IPC
  * and the deferred-tools reload host (CAN-4127).
@@ -1020,6 +1137,7 @@ export async function applyChatPluginSelectionsUpdate(
       ? normalizePluginSelectionTombstones(req.disabledGlobalPluginSelections)
       : undefined;
   let committedSessionId: string | undefined;
+  let refused: ChatUpdatePluginsResponse | undefined;
   const deferredReloadActive = deferredToolsReloadCoordinator.hasActiveReload({
     projectId,
     worktreeId,
@@ -1029,13 +1147,10 @@ export async function applyChatPluginSelectionsUpdate(
     projectId,
     worktreeId,
   ).find((info) => info.chatId === chatId);
-  let recreateAfterActiveCodexTurn =
-    activeInfoAtUpdateStart?.executionHarness === 'codex' &&
-    activeInfoAtUpdateStart.turnActive &&
-    !deferredReloadActive;
-  recreateAfterActiveCodexTurn =
-    recreateAfterActiveCodexTurn ||
-    chatHasNativeBackgroundWork(projectId, worktreeId, chatId);
+  let recreateAtNextTurn = pluginChangeWaitsForNextTurn(
+    { projectId, worktreeId, chatId },
+    deferredReloadActive,
+  );
   if (
     activeInfoAtUpdateStart?.executionHarness === 'codex' &&
     (activeInfoAtUpdateStart.pendingMessageCount ?? 0) > 0
@@ -1104,11 +1219,11 @@ export async function applyChatPluginSelectionsUpdate(
           worktreeId,
           chatId,
         );
-        recreateAfterActiveCodexTurn =
-          recreateAfterActiveCodexTurn ||
+        recreateAtNextTurn =
+          recreateAtNextTurn ||
           (Boolean(activeInfo?.turnActive) && !deferredReloadActive) ||
           hasNativeBackgroundWork;
-        if (recreateAfterActiveCodexTurn) {
+        if (recreateAtNextTurn) {
           // Keep the in-flight turn on its original immutable capability
           // snapshot. The renderer persists the new selections immediately;
           // the next send recreates the session and materializes the finished
@@ -1202,6 +1317,17 @@ export async function applyChatPluginSelectionsUpdate(
                 'Wait for queued Codex messages to finish before updating tools',
               );
             }
+            const changedDefaults = await projectDefaultsChangedSince(req);
+            if (changedDefaults !== null) {
+              refused = {
+                pluginSelections: normalizePluginSelections(
+                  persistedTab.pluginSelections,
+                ),
+                defaultsChanged: { projectDefaults: changedDefaults },
+              };
+              await transition.handle.delete().catch(() => {});
+              return;
+            }
             // Materialization awaits provider work while chat events can
             // advance the repository revision. Commit only the intended
             // fields against the latest tab; a stale full snapshot would
@@ -1259,6 +1385,7 @@ export async function applyChatPluginSelectionsUpdate(
       },
     );
   }
+  if (refused) return refused;
   if (!committedSessionId) {
     const latestActiveInfoBeforeRuntimeUpdate = getActiveSessionInfos(
       projectId,
@@ -1322,6 +1449,16 @@ export async function applyChatPluginSelectionsUpdate(
             );
           return;
         }
+        const changedDefaults = await projectDefaultsChangedSince(req);
+        if (changedDefaults !== null) {
+          refused = {
+            pluginSelections: normalizePluginSelections(
+              canonicalTab.pluginSelections,
+            ),
+            defaultsChanged: { projectDefaults: changedDefaults },
+          };
+          return;
+        }
         await commitCanonicalTabSettings(
           projectId,
           worktreeId,
@@ -1344,6 +1481,7 @@ export async function applyChatPluginSelectionsUpdate(
       },
     );
   }
+  if (refused) return refused;
   getChatQueueService().updateQueuedPluginSelections(
     { projectId, worktreeId, chatId },
     req.pluginSelections,
@@ -1386,21 +1524,13 @@ export async function applyChatPluginSelectionsUpdate(
   }
   const session = getSession(projectId, worktreeId, chatId);
   if (session) {
-    const latestActiveInfo = getActiveSessionInfos(projectId, worktreeId).find(
-      (info) => info.chatId === chatId,
-    );
-    const hasNativeBackgroundWork = chatHasNativeBackgroundWork(
-      projectId,
-      worktreeId,
-      chatId,
-    );
-    recreateAfterActiveCodexTurn =
-      recreateAfterActiveCodexTurn ||
-      (latestActiveInfo?.executionHarness === 'codex' &&
-        latestActiveInfo.turnActive &&
-        !deferredReloadActive) ||
-      hasNativeBackgroundWork;
-    if (recreateAfterActiveCodexTurn) {
+    recreateAtNextTurn =
+      recreateAtNextTurn ||
+      pluginChangeWaitsForNextTurn(
+        { projectId, worktreeId, chatId },
+        deferredReloadActive,
+      );
+    if (recreateAtNextTurn) {
       markSessionForNextTurnRecreation(
         projectId,
         worktreeId,
@@ -2326,6 +2456,8 @@ type ChatSendMessageHandler = (
   canCommit?: ChatPairingCheck,
   /** Another device's send its decision passed: it pins as a remote model change (CAN-8210). */
   remoteSend?: boolean,
+  /** Host-only: called as a Bot, Cowork or editor prompt is handed off (CAN-9964). */
+  onTurnAccepted?: () => void,
 ) => Promise<ChatSendMessageResult>;
 
 const autoRoutingNotices = new Map<string, string>();
@@ -2515,6 +2647,7 @@ function withChatScopeActivity(
     authorization,
     canCommit,
     remoteSend,
+    onTurnAccepted,
   ): Promise<ChatSendMessageResult> => {
     const resolvedCanCommit = captureRemotePairingGuard(
       event,
@@ -2544,7 +2677,14 @@ function withChatScopeActivity(
         worktreeId: request.worktreeId,
       },
       () =>
-        handler(event, request, authorization, resolvedCanCommit, remoteSend),
+        handler(
+          event,
+          request,
+          authorization,
+          resolvedCanCommit,
+          remoteSend,
+          onTurnAccepted,
+        ),
     );
   };
 }
@@ -2881,6 +3021,7 @@ export function registerChatHandlers(
     allowMainOwnedAgentInput: boolean,
     explicitCanCommit?: ChatPairingCheck,
     remoteSend?: boolean,
+    onTurnAccepted?: () => void,
   ): Promise<ChatSendMessageResult> => {
     const canCommit = captureRemotePairingGuard(
       event,
@@ -2994,6 +3135,7 @@ export function registerChatHandlers(
           },
           ...(authorization ? { authorization } : {}),
           ...(canCommit ? { canCommit } : {}),
+          ...(onTurnAccepted ? { onTurnAccepted } : {}),
         },
       );
       return { disposition };
@@ -3035,6 +3177,7 @@ export function registerChatHandlers(
           toolSurfaces: {
             getMainWindow: accessors.getMainWindow,
           },
+          ...(onTurnAccepted ? { onTurnAccepted } : {}),
         },
       );
       return {};
@@ -3316,8 +3459,6 @@ export function registerChatHandlers(
         await chatStateService.ensureChatForTrustedSend(req, canCommit);
         // A guarded send's prompt commits only with `:accepted`, in one
         // transaction; `commitCoworkAcceptanceOnce` is that write.
-        let commitDeferredCoworkPromptOnce: (() => Promise<void>) | undefined;
-        let coworkAcceptanceCommit: Promise<void> | undefined;
         let coworkTurnHandoffAccepted = false;
         let coworkSessionDisposedAtAcceptance = false;
         if (canCommit) {
@@ -3408,56 +3549,42 @@ export function registerChatHandlers(
               }
             : {}),
         };
-        const commitCoworkAcceptanceOnce = (): Promise<void> => {
-          if (!coworkAcceptanceCommit) {
-            const attempt = (async (): Promise<void> => {
-              if (canCommit)
-                await chatStateService.commitAutomationStartBanner(req);
-              const result =
-                await chatStateService.ingestProviderEventWithResult({
-                  projectId,
-                  worktreeId,
-                  chatId,
-                  data: {
-                    ...coworkAcceptedData,
-                    ...(canCommit
-                      ? {
-                          [CANOPY_ACCEPTED_STAGED_PROMPT_FIELD]:
-                            buildTrustedUserPromptEvent(req),
-                        }
-                      : {}),
-                    // A prompt sent into a disposed session never runs, so
-                    // the chat's start stays pending for the next send.
-                    ...(req.startsNewTrackedChat
-                      ? {
-                          [CANOPY_ACCEPTED_CLAIMS_CHAT_START_FIELD]:
-                            coworkSessionDisposedAtAcceptance ? 'defer' : true,
-                        }
-                      : {}),
-                  },
-                  mutationId: `${chatId}:${userMessageId}:accepted`,
-                  providerType: runtimeProviderType,
-                  turnUserMessageId: userMessageId,
-                });
-              if (result.outcome === 'applied' && result.newChatStartedAt)
-                await notifyCanonicalChatStarted(
-                  { projectId, worktreeId, chatId },
-                  userMessageId,
-                  result.newChatStartedAt,
-                ).catch(() => undefined);
-              settleCoworkAcceptance(true);
-            })();
-            coworkAcceptanceCommit = attempt;
-            if (canCommit)
-              void attempt.catch(() => {
-                if (coworkAcceptanceCommit === attempt)
-                  coworkAcceptanceCommit = undefined;
-              });
-          }
-          return coworkAcceptanceCommit;
-        };
-        if (canCommit)
-          commitDeferredCoworkPromptOnce = commitCoworkAcceptanceOnce;
+        const commitCoworkAcceptanceOnce = retryableAcceptance(async () => {
+          if (canCommit)
+            await chatStateService.commitAutomationStartBanner(req);
+          const result = await chatStateService.ingestProviderEventWithResult({
+            projectId,
+            worktreeId,
+            chatId,
+            data: {
+              ...coworkAcceptedData,
+              ...(canCommit
+                ? {
+                    [CANOPY_ACCEPTED_STAGED_PROMPT_FIELD]:
+                      buildTrustedUserPromptEvent(req),
+                  }
+                : {}),
+              // A prompt sent into a disposed session never runs, so
+              // the chat's start stays pending for the next send.
+              ...(req.startsNewTrackedChat
+                ? {
+                    [CANOPY_ACCEPTED_CLAIMS_CHAT_START_FIELD]:
+                      coworkSessionDisposedAtAcceptance ? 'defer' : true,
+                  }
+                : {}),
+            },
+            mutationId: `${chatId}:${userMessageId}:accepted`,
+            providerType: runtimeProviderType,
+            turnUserMessageId: userMessageId,
+          });
+          if (result.outcome === 'applied' && result.newChatStartedAt)
+            await notifyCanonicalChatStarted(
+              { projectId, worktreeId, chatId },
+              userMessageId,
+              result.newChatStartedAt,
+            ).catch(() => undefined);
+          settleCoworkAcceptance(true);
+        });
         // The live account session's model (a model-less Cowork send) is the
         // model the turn runs on, so it is what the audit trail, chat events,
         // and session options record.
@@ -3489,7 +3616,7 @@ export function registerChatHandlers(
             globalInstructionsBlock,
           ) ?? systemPromptAppend;
         const observedSystemPromptAppend = composedSystemPromptAppend;
-        const effectiveModelConfig = resolveProviderModelConfig(
+        const chatModelConfig = resolveProviderModelConfig(
           effectiveExecutionHarness,
           {
             thinkingLevel,
@@ -3500,6 +3627,19 @@ export function registerChatHandlers(
           },
           preferences?.providerModelConfigDefaults,
         );
+        // A quick turn (voice mode's lookups) caps this turn only: the
+        // session is created with the chat's own settings.
+        const effectiveModelConfig =
+          req.quickTurn === true
+            ? quickTurnModelConfig(chatModelConfig, effectiveExecutionHarness)
+            : chatModelConfig;
+        const applyTurnThinking = (
+          session: Pick<AgentSession, 'setThinkingLevel'>,
+        ): Promise<void> =>
+          applyQuickTurnThinking(session, req.quickTurn === true, {
+            turn: effectiveModelConfig.thinkingLevel,
+            chat: chatModelConfig.thinkingLevel,
+          });
         const codexPreferences =
           effectiveExecutionHarness === 'codex' ? preferences : null;
         // Claude and Cursor both rewrite shell commands through the
@@ -3585,8 +3725,8 @@ export function registerChatHandlers(
           approvalMode,
           sessionApprovalRules: turnSessionApprovalRules,
           codexProposalMode,
-          thinkingLevel: effectiveModelConfig.thinkingLevel,
-          modelConfig: effectiveModelConfig,
+          thinkingLevel: chatModelConfig.thinkingLevel,
+          modelConfig: chatModelConfig,
           model: runtimeModel,
           selectedModel: model ?? liveAccountModel,
           sdkSessionId,
@@ -3790,15 +3930,13 @@ export function registerChatHandlers(
                 return;
               }
 
-              if (coworkTurnHandoffAccepted && commitDeferredCoworkPromptOnce) {
-                await commitDeferredCoworkPromptOnce().catch(
-                  (error: unknown) => {
-                    logMainProcessWarn(
-                      '[chat-ipc] Failed to commit guarded cowork acceptance before provider event',
-                      error,
-                    );
-                  },
-                );
+              if (coworkTurnHandoffAccepted) {
+                await commitCoworkAcceptanceOnce().catch((error: unknown) => {
+                  logMainProcessWarn(
+                    '[chat-ipc] Failed to commit cowork acceptance before provider event',
+                    error,
+                  );
+                });
                 // No later event retries the acceptance once the turn ends.
                 if (
                   dataRecord &&
@@ -3935,24 +4073,26 @@ export function registerChatHandlers(
           },
         });
         coworkTurnRun = turnRun;
-        const session = await turnRun.execute(() =>
-          getOrCreateRoutedSession(
-            sessionOptions,
-            turnRun.observe(handleSessionEvent),
-            windowAgentInterfacePort(getWindow),
-            {
-              turnUserMessageId: userMessageId,
-              acceptTurnRoot: async (turnUserMessageId) => {
-                await sessionEventCommitTail;
-                return getChatQueueService().acceptTurnRevival(
-                  { projectId, worktreeId, chatId },
-                  turnUserMessageId,
-                );
+        const acquireSession = (): Promise<AgentSession> =>
+          turnRun.execute(() =>
+            getOrCreateRoutedSession(
+              sessionOptions,
+              turnRun.observe(handleSessionEvent),
+              windowAgentInterfacePort(getWindow),
+              {
+                turnUserMessageId: userMessageId,
+                acceptTurnRoot: async (turnUserMessageId) => {
+                  await sessionEventCommitTail;
+                  return getChatQueueService().acceptTurnRevival(
+                    { projectId, worktreeId, chatId },
+                    turnUserMessageId,
+                  );
+                },
+                drainEventsBeforeRemoval: () => sessionEventCommitTail,
               },
-              drainEventsBeforeRemoval: () => sessionEventCommitTail,
-            },
-          ),
-        );
+            ),
+          );
+        let session = await acquireSession();
         const authoritativeGlobalInstructionsSnapshot =
           getSessionGlobalInstructionsSnapshot(projectId, worktreeId, chatId) ??
           globalInstructionsBlock;
@@ -4069,48 +4209,51 @@ export function registerChatHandlers(
                 codexRootThreadId: continuationSession.sdkSessionId,
               });
               resumedTurnRun = turnRun;
-              const resumedSession = await turnRun.execute(() =>
-                getOrCreateRoutedSession(
-                  {
-                    ...sessionOptions,
-                    approvalMode: resumedAuthority.approvalMode,
-                    sessionApprovalRules: resumedAuthority.sessionApprovalRules,
-                    model: resumedRuntime?.runtimeModel ?? runtimeModel,
-                    ...continuationSession,
-                    pluginSelections: resumedPluginSelections,
-                    systemPromptAppend:
-                      resumedRuntime?.systemPromptAppend ??
-                      runtime?.systemPromptAppend ??
-                      systemPromptAppend,
-                    providerType: resumedProviderType,
-                    codexAppServerIdleTimeoutMinutes:
-                      resumedProviderType === 'codex' && preferences
-                        ? agentProcessIdleTimeoutMinutes(preferences)
-                        : undefined,
-                    codexMaxConcurrentSubagents:
-                      resumedProviderType === 'codex'
-                        ? preferences?.codexMaxConcurrentSubagents
-                        : undefined,
-                    codexMultiAgentEnabled:
-                      resumedProviderType === 'codex'
-                        ? preferences?.codexMultiAgentStandaloneChatsEnabled
-                        : undefined,
-                  },
-                  turnRun.observe(handleSessionEvent),
-                  windowAgentInterfacePort(getWindow),
-                  {
-                    turnUserMessageId: userMessageId,
-                    acceptTurnRoot: async (turnUserMessageId) => {
-                      await sessionEventCommitTail;
-                      return getChatQueueService().acceptTurnRevival(
-                        { projectId, worktreeId, chatId },
-                        turnUserMessageId,
-                      );
+              const acquireResumedSession = (): Promise<AgentSession> =>
+                turnRun.execute(() =>
+                  getOrCreateRoutedSession(
+                    {
+                      ...sessionOptions,
+                      approvalMode: resumedAuthority.approvalMode,
+                      sessionApprovalRules:
+                        resumedAuthority.sessionApprovalRules,
+                      model: resumedRuntime?.runtimeModel ?? runtimeModel,
+                      ...continuationSession,
+                      pluginSelections: resumedPluginSelections,
+                      systemPromptAppend:
+                        resumedRuntime?.systemPromptAppend ??
+                        runtime?.systemPromptAppend ??
+                        systemPromptAppend,
+                      providerType: resumedProviderType,
+                      codexAppServerIdleTimeoutMinutes:
+                        resumedProviderType === 'codex' && preferences
+                          ? agentProcessIdleTimeoutMinutes(preferences)
+                          : undefined,
+                      codexMaxConcurrentSubagents:
+                        resumedProviderType === 'codex'
+                          ? preferences?.codexMaxConcurrentSubagents
+                          : undefined,
+                      codexMultiAgentEnabled:
+                        resumedProviderType === 'codex'
+                          ? preferences?.codexMultiAgentStandaloneChatsEnabled
+                          : undefined,
                     },
-                    drainEventsBeforeRemoval: () => sessionEventCommitTail,
-                  },
-                ),
-              );
+                    turnRun.observe(handleSessionEvent),
+                    windowAgentInterfacePort(getWindow),
+                    {
+                      turnUserMessageId: userMessageId,
+                      acceptTurnRoot: async (turnUserMessageId) => {
+                        await sessionEventCommitTail;
+                        return getChatQueueService().acceptTurnRevival(
+                          { projectId, worktreeId, chatId },
+                          turnUserMessageId,
+                        );
+                      },
+                      drainEventsBeforeRemoval: () => sessionEventCommitTail,
+                    },
+                  ),
+                );
+              let resumedSession = await acquireResumedSession();
               getExecutionObservabilityIngest().recordInjectedPromptForOpenChatTurn(
                 projectId,
                 worktreeId,
@@ -4125,56 +4268,66 @@ export function registerChatHandlers(
                   },
                 },
               );
-              if (typeof planMode === 'boolean') {
-                await resumedSession.setPlanMode(planMode);
-              }
-              if (
-                (resumedProviderType === 'claude' ||
-                  resumedProviderType === 'cursor' ||
-                  resumedProviderType === 'copilot' ||
-                  resumedProviderType === 'opencode') &&
-                resumedSession.setRtkEnabled
-              ) {
-                await resumedSession.setRtkEnabled(rtkEnabled);
-              }
-              if (codexProposalMode && resumedSession.setCodexProposalMode) {
-                await resumedSession.setCodexProposalMode(codexProposalMode);
-              }
-              const resumedCodexIdleTimeoutMinutes = preferences
-                ? agentProcessIdleTimeoutMinutes(preferences)
-                : undefined;
-              if (
-                resumedProviderType === 'codex' &&
-                typeof resumedCodexIdleTimeoutMinutes === 'number' &&
-                resumedSession.setCodexAppServerIdleTimeoutMinutes
-              ) {
-                await resumedSession.setCodexAppServerIdleTimeoutMinutes(
-                  resumedCodexIdleTimeoutMinutes,
+              const applyResumedSettings = async (): Promise<void> => {
+                if (typeof planMode === 'boolean') {
+                  await resumedSession.setPlanMode(planMode);
+                }
+                if (
+                  (resumedProviderType === 'claude' ||
+                    resumedProviderType === 'cursor' ||
+                    resumedProviderType === 'copilot' ||
+                    resumedProviderType === 'opencode') &&
+                  resumedSession.setRtkEnabled
+                ) {
+                  await resumedSession.setRtkEnabled(rtkEnabled);
+                }
+                if (codexProposalMode && resumedSession.setCodexProposalMode) {
+                  await resumedSession.setCodexProposalMode(codexProposalMode);
+                }
+                const resumedCodexIdleTimeoutMinutes = preferences
+                  ? agentProcessIdleTimeoutMinutes(preferences)
+                  : undefined;
+                if (
+                  resumedProviderType === 'codex' &&
+                  typeof resumedCodexIdleTimeoutMinutes === 'number' &&
+                  resumedSession.setCodexAppServerIdleTimeoutMinutes
+                ) {
+                  await resumedSession.setCodexAppServerIdleTimeoutMinutes(
+                    resumedCodexIdleTimeoutMinutes,
+                  );
+                }
+                await applyAgentSessionCodexSpeed(
+                  resumedSession,
+                  effectiveModelConfig.speed,
                 );
-              }
-              await applyAgentSessionCodexSpeed(
-                resumedSession,
-                effectiveModelConfig.speed,
-              );
-              const liveResumedAuthority =
-                await resolveChatTurnApprovalAuthority(turnApprovalTarget, {
-                  checkAdmission: false,
+                await applyTurnThinking(resumedSession);
+                const liveResumedAuthority =
+                  await resolveChatTurnApprovalAuthority(turnApprovalTarget, {
+                    checkAdmission: false,
+                  });
+                restrictSessionApprovalRules(
+                  projectId,
+                  worktreeId,
+                  chatId,
+                  liveResumedAuthority.sessionApprovalRules,
+                );
+                setLiveApprovalMode(
+                  projectId,
+                  worktreeId,
+                  chatId,
+                  liveResumedAuthority.chatApprovalMode,
+                );
+                await resumedSession.setApprovalMode(
+                  liveResumedAuthority.approvalMode,
+                );
+              };
+              await applyResumedSettings();
+              // As the first send's (CAN-9961).
+              while (turnRun.awaitsNewSession())
+                await turnRun.prepareAgain(async () => {
+                  resumedSession = await acquireResumedSession();
+                  await applyResumedSettings();
                 });
-              restrictSessionApprovalRules(
-                projectId,
-                worktreeId,
-                chatId,
-                liveResumedAuthority.sessionApprovalRules,
-              );
-              setLiveApprovalMode(
-                projectId,
-                worktreeId,
-                chatId,
-                liveResumedAuthority.chatApprovalMode,
-              );
-              await resumedSession.setApprovalMode(
-                liveResumedAuthority.approvalMode,
-              );
               turnRun.signal.throwIfAborted();
               consumeDispatchAuthorization(admission.authorization, {
                 projectId,
@@ -4204,6 +4357,7 @@ export function registerChatHandlers(
               admission.release();
               throw error;
             }
+            admission.handedOff();
             if (request.signal.aborted) {
               await destroySession(projectId, worktreeId, chatId, {
                 retainDelegations: true,
@@ -4260,43 +4414,57 @@ export function registerChatHandlers(
           ),
           joinHiddenBlocks(memory?.renderedBlock, localMemory?.renderedBlock),
         );
-        if (typeof planMode === 'boolean') {
-          await session.setPlanMode(planMode);
-        }
-        // Authority narrowed while the session was created, or held by a
-        // reused session, still applies.
-        const liveApprovalAuthority = await resolveChatTurnApprovalAuthority(
-          turnApprovalTarget,
-          { checkAdmission: false },
-        );
-        restrictSessionApprovalRules(
-          projectId,
-          worktreeId,
-          chatId,
-          liveApprovalAuthority.sessionApprovalRules,
-        );
-        await session.setApprovalMode(liveApprovalAuthority.approvalMode);
-        if (
-          (effectiveExecutionHarness === 'claude' ||
-            effectiveExecutionHarness === 'cursor' ||
-            effectiveExecutionHarness === 'copilot' ||
-            effectiveExecutionHarness === 'opencode') &&
-          session.setRtkEnabled
-        ) {
-          await session.setRtkEnabled(rtkEnabled);
-        }
-        if (codexProposalMode && session.setCodexProposalMode) {
-          await session.setCodexProposalMode(codexProposalMode);
-        }
-        if (codexPreferences && session.setCodexAppServerIdleTimeoutMinutes) {
-          await session.setCodexAppServerIdleTimeoutMinutes(
-            agentProcessIdleTimeoutMinutes(codexPreferences),
+        const applySessionSettings = async (): Promise<void> => {
+          if (typeof planMode === 'boolean') {
+            await session.setPlanMode(planMode);
+          }
+          // Authority narrowed while the session was created, or held by a
+          // reused session, still applies.
+          const liveApprovalAuthority = await resolveChatTurnApprovalAuthority(
+            turnApprovalTarget,
+            { checkAdmission: false },
           );
-        }
-        await applyAgentSessionCodexSpeed(session, effectiveModelConfig.speed);
-        await session.setContextWindow?.(effectiveModelConfig.contextWindow);
+          restrictSessionApprovalRules(
+            projectId,
+            worktreeId,
+            chatId,
+            liveApprovalAuthority.sessionApprovalRules,
+          );
+          await session.setApprovalMode(liveApprovalAuthority.approvalMode);
+          if (
+            (effectiveExecutionHarness === 'claude' ||
+              effectiveExecutionHarness === 'cursor' ||
+              effectiveExecutionHarness === 'copilot' ||
+              effectiveExecutionHarness === 'opencode') &&
+            session.setRtkEnabled
+          ) {
+            await session.setRtkEnabled(rtkEnabled);
+          }
+          if (codexProposalMode && session.setCodexProposalMode) {
+            await session.setCodexProposalMode(codexProposalMode);
+          }
+          if (codexPreferences && session.setCodexAppServerIdleTimeoutMinutes) {
+            await session.setCodexAppServerIdleTimeoutMinutes(
+              agentProcessIdleTimeoutMinutes(codexPreferences),
+            );
+          }
+          await applyAgentSessionCodexSpeed(
+            session,
+            effectiveModelConfig.speed,
+          );
+          await applyTurnThinking(session);
+          await session.setContextWindow?.(effectiveModelConfig.contextWindow);
+        };
+        await applySessionSettings();
 
         await assertCoworkChatRootPresent(projectId, worktreeId);
+        // The last awaits before the send: a policy or AI gateway change since
+        // the session was acquired prepares it again (CAN-9961).
+        while (turnRun.awaitsNewSession())
+          await turnRun.prepareAgain(async () => {
+            session = await acquireSession();
+            await applySessionSettings();
+          });
         const dispatchStartedAt = Date.now();
         try {
           assertChatPairingAuthorized(canCommit);
@@ -4391,6 +4559,7 @@ export function registerChatHandlers(
           });
           turnRun.accepted();
           coworkTurnHandoffAccepted = true;
+          onTurnAccepted?.();
           coworkSessionDisposedAtAcceptance = session.isDisposed?.() === true;
           if (session.isDisposed?.() !== true) {
             await migrationNotice?.delivered();
@@ -4407,18 +4576,17 @@ export function registerChatHandlers(
           }
           throw error;
         }
-        if (commitDeferredCoworkPromptOnce) {
-          // Nothing was written if this fails; the next provider event
-          // retries the whole acceptance before its own output.
-          await commitDeferredCoworkPromptOnce().catch((error: unknown) => {
-            logMainProcessWarn(
-              '[chat-ipc] Failed to commit guarded cowork acceptance after handoff',
-              error,
-            );
-          });
-          // A disposed session sends no event that would retry it.
-          if (session.isDisposed?.() === true) settleCoworkAcceptance(false);
-        }
+        // Nothing was written if this fails; the next provider event retries
+        // the whole acceptance before its own output. The provider has the
+        // prompt, so the send stands either way (CAN-9964).
+        await commitCoworkAcceptanceOnce().catch((error: unknown) => {
+          logMainProcessWarn(
+            '[chat-ipc] Failed to commit cowork acceptance after handoff',
+            error,
+          );
+        });
+        // A disposed session sends no event that would retry it.
+        if (session.isDisposed?.() === true) settleCoworkAcceptance(false);
         if (memory?.facts.length) {
           const disposed = session.isDisposed?.() === true;
           if (memory.searchId) {
@@ -4473,7 +4641,6 @@ export function registerChatHandlers(
             );
           }
         }
-        if (!canCommit) await commitCoworkAcceptanceOnce();
         // The renderer applies acceptance side effects at once, so it hears of
         // it only after the acceptance is durable, from whichever attempt.
         void coworkAcceptanceSettled.then((durable) => {
@@ -4552,6 +4719,10 @@ export function registerChatHandlers(
         ? dispatchLocalWorktreeChatMessage(req, canCommit, remoteSend)
         : dispatchLocalWorktreeChatMessage(req));
     } catch (error) {
+      if (error instanceof OllamaRefusedBeforeSaveError)
+        return {
+          refusedSend: { code: 'ollama_unavailable', message: error.message },
+        };
       if (isModelGatewayRefusal(error))
         return {
           refusedSend: { code: error.code, message: error.message },
@@ -4597,17 +4768,32 @@ export function registerChatHandlers(
   // caller revalidates captured sender provenance before dispatch; renderer
   // and Portal paths use the guarded public wrapper above.
   const dispatchMainOwnedAgentChatMessageNow = withChatScopeActivity(
-    (event, req, authorization, canCommit) =>
-      dispatchChatMessageNowBody(event, req, authorization, true, canCommit),
+    (event, req, authorization, canCommit, remoteSend, onTurnAccepted) =>
+      dispatchChatMessageNowBody(
+        event,
+        req,
+        authorization,
+        true,
+        canCommit,
+        remoteSend,
+        onTurnAccepted,
+      ),
     { allowMainOwnedAgentInput: true },
   );
   setSpecialNativeChatDispatcher(
-    async (request, authorization, canCommit): Promise<void> => {
+    async (
+      request,
+      authorization,
+      canCommit,
+      onTurnAccepted,
+    ): Promise<void> => {
       const result = await dispatchMainOwnedAgentChatMessageNow(
         undefined,
         request,
         authorization,
         canCommit ?? authorization?.canDispatch,
+        undefined,
+        onTurnAccepted,
       );
       if (result.modelRoutingNotice) {
         autoRoutingNotices.set(
@@ -4627,9 +4813,15 @@ export function registerChatHandlers(
       ensureAppAdvisorWindow: accessors.ensureAppAdvisorWindow,
     },
   );
+  // INTERIM (CAN-9199 B2-A, Ruling 17:58 Q2): this body stays in process
+  // until the S31b wire revision (CAN-9909 8-C `core.chat.turn.launch`
+  // attachment) carries the composer's model and settings fields; remove it
+  // then. Until that lands the L3 chat-row flip stays gated (Q3).
   registerIpcHandler<[ChatSendMessageRequest], ChatSendMessageResult>(
     IPC_CHANNELS.chatSendMessage,
     withChatScopeActivity(async (event, req, _authorization, canCommit) => {
+      // The request as received: a mention send's caps measure this one.
+      const received = req;
       assertUntrustedChatInput(req);
       if (
         req.watcherFired?.kind === DELEGATION_NOTICE_KIND &&
@@ -4743,6 +4935,39 @@ export function registerChatHandlers(
           req = await withStoredProviderSession(req);
           assertChatPairingAuthorized(canCommit);
         }
+        const chatState = getChatStateService();
+        // A browser may mention a file by its root and a path inside it
+        // (CAN-8398 R-a2), resolved against this send's own roots.
+        const mentionRuntime =
+          remoteSender !== null && event !== undefined
+            ? admitFileMentions(received)
+            : null;
+        if (mentionRuntime !== null && event !== undefined) {
+          // A retry of an accepted send is answered from its receipt below,
+          // so a mention that no longer resolves can't fail it: the receipt
+          // is read once resolution fails, so an original accepted
+          // meanwhile counts too.
+          const sent = req;
+          req = await withRootRelativeFileReferences(
+            sent,
+            event,
+            mentionRuntime,
+          ).catch(async (error: unknown) => {
+            // shortcut: an original accepted after this read still gets the retry refused; serialize send admission like chat:command's to close it.
+            const accepted = await chatState.hasMutation(
+              sent,
+              `${sent.chatId}:${sent.userMessageId}:accepted`,
+            );
+            if (!accepted) throw error;
+            return {
+              ...sent,
+              fileReferences: sent.fileReferences?.filter(
+                (reference) => !('file' in reference),
+              ),
+            };
+          });
+          assertChatPairingAuthorized(canCommit);
+        }
         getStoppedTurnResumeService().invalidateForNewTurn(
           req,
           req.userMessageId,
@@ -4783,7 +5008,6 @@ export function registerChatHandlers(
           validateId(req.worktreeId, 'worktreeId');
           validateId(req.chatId, 'chatId');
           validateId(req.userMessageId, 'userMessageId');
-          const chatState = getChatStateService();
           const alreadyAccepted = await chatState.hasMutation(
             req,
             `${req.chatId}:${req.userMessageId}:accepted`,
@@ -4875,9 +5099,16 @@ export function registerChatHandlers(
     validateId(req.projectId, 'projectId');
     validateId(req.worktreeId, 'worktreeId');
     validateId(req.chatId, 'chatId');
+    // CAN-9199 B2-B: under the daemon agent host route the daemon holds the
+    // live sessions; no in-process fallback.
+    const routed = await readDaemonChatSessionContextUsage(req);
+    if (routed) return routed.usage;
     return getContextUsageForSession(req.projectId, req.worktreeId, req.chatId);
   });
 
+  // INTERIM (CAN-9199 B2-A, Ruling 17:58 Q2): Stop stays in process, as
+  // chat:send-message, until the S31b wire revision carries the composer's
+  // fields and the daemon runs the turn it stops; remove it then.
   registerIpcHandler<[ChatCancelIpcRequest], ChatCancelResult>(
     IPC_CHANNELS.chatCancel,
     async (event, req) => {
@@ -4932,6 +5163,11 @@ export function registerChatHandlers(
     validateId(req.chatId, 'chatId');
     validateId(req.userMessageId, 'userMessageId');
     validateOptionalRepoId(req.selectedRepoId, 'selectedRepoId');
+    assertChatScopeAcceptsTurns(req.projectId, req.worktreeId);
+    // CAN-9199 B2-A: under the daemon agent host route the daemon made the
+    // offer at its own Stop and resumes it; no in-process fallback.
+    const routed = await resumeDaemonStoppedChatTurn(req);
+    if (routed) return routed;
     const resumeService = getStoppedTurnResumeService();
     return getChatStateService().runWithScopeActivity(
       { projectId: req.projectId, worktreeId: req.worktreeId },
@@ -4989,6 +5225,7 @@ export function registerChatHandlers(
             admission.release();
             throw error;
           }
+          admission.handedOff();
           return true;
         }),
     );
@@ -4998,12 +5235,19 @@ export function registerChatHandlers(
     IPC_CHANNELS.chatDestroySession,
     async (_event, req) => {
       assertWritableScope(req.projectId);
-      cancelTransientRetryForChat(req, 'destroy-session');
+      validateId(req.projectId, 'projectId');
+      validateId(req.worktreeId, 'worktreeId');
+      validateId(req.chatId, 'chatId');
+      // Main's deferred-tools reloads stay here until L3 #13225 moves them.
       deferredToolsReloadCoordinator.cancelActiveReload(
         req,
         'Deferred-tools reload was cancelled because the chat was closed.',
       );
       deferredToolsReloadCoordinator.unregisterResumeHandler(req);
+      // Main owns every transient retry (Ruling 17:38 OQ2), so it is
+      // cancelled before the daemon route closes the session (CAN-9199).
+      cancelTransientRetryForChat(req, 'destroy-session');
+      if (await destroyDaemonChatSession(req)) return;
       clearLiveApprovalMode(req.projectId, req.worktreeId, req.chatId);
       await destroySession(req.projectId, req.worktreeId, req.chatId);
       // A destroyed session emits no terminal event; release the host
@@ -5131,12 +5375,17 @@ export function registerChatHandlers(
 
   registerIpcHandler<[ChatQueueSnapshotRequest], ChatQueueUpdatedEvent[]>(
     IPC_CHANNELS.chatQueueGetSnapshot,
-    (_event, request) => {
+    async (_event, request) => {
       validateId(request.projectId, 'projectId');
       validateId(request.worktreeId, 'worktreeId');
-      return getChatQueueService().getWorktreeSnapshots(
-        request.projectId,
-        request.worktreeId,
+      // CAN-9199 B2-A: under the daemon agent host route the daemon owns the
+      // queue; no in-process fallback.
+      return (
+        (await readDaemonChatQueueSnapshot(request)) ??
+        getChatQueueService().getWorktreeSnapshots(
+          request.projectId,
+          request.worktreeId,
+        )
       );
     },
   );
@@ -5144,6 +5393,7 @@ export function registerChatHandlers(
   registerIpcHandler<[ChatCancelRequest], void>(
     IPC_CHANNELS.chatTransientRetryCancel,
     (_event, req) => {
+      assertWritableScope(req.projectId);
       validateId(req.projectId, 'projectId');
       validateId(req.worktreeId, 'worktreeId');
       validateId(req.chatId, 'chatId');
@@ -5153,6 +5403,8 @@ export function registerChatHandlers(
 
   registerIpcHandler<[], ReturnType<typeof getTransientRetryStateSnapshot>>(
     IPC_CHANNELS.chatTransientRetryGetSnapshot,
+    // CAN-9199: transientRetry stays in Electron main on every route until
+    // Val's transient-error-retry-service work lands (Ruling 17:38 OQ2).
     () => getTransientRetryStateSnapshot(),
   );
 
@@ -5188,6 +5440,10 @@ export function registerChatHandlers(
       validateId(req.worktreeId, 'worktreeId');
       validateId(req.chatId, 'chatId');
       validateId(req.userMessageId, 'userMessageId');
+      // CAN-9199 B3-E: the daemon resets under the daemon route, its own
+      // retry cancel included; no in-process fallback.
+      const routed = await resetDaemonChatToPoint<PersistedChatTab>(req);
+      if (routed) return routed;
       cancelTransientRetryForChat(
         {
           projectId: req.projectId,
@@ -5242,7 +5498,12 @@ export function registerChatHandlers(
 
   registerIpcHandler<[ChatLoadTabsRequest], ChatActiveSessions>(
     IPC_CHANNELS.chatActiveSessions,
-    (_event, req) => {
+    async (_event, req) => {
+      validateId(req.projectId, 'projectId');
+      validateId(req.worktreeId, 'worktreeId');
+      // CAN-9199 B2-B: the daemon's live sessions under the daemon route.
+      const routed = await readDaemonChatActiveSessions(req);
+      if (routed) return routed;
       return {
         activeChatIds: getActiveChatIds(req.projectId, req.worktreeId),
         sessions: getActiveSessionInfos(req.projectId, req.worktreeId),
@@ -5441,23 +5702,43 @@ export function registerChatHandlers(
   // person-only question (CAN-7865), and is told why. Its answer, dismissal
   // or plan-exit decision settles a waiting turn only while its pairing
   // holds (CAN-7877).
+  // CAN-9199 B2-A (Ruling 17:58 Q1): under the daemon agent host route the
+  // daemon holds the question; main finds its chat in the daemon snapshot of
+  // the asking window's declared scopes. An unknown or stale request id, or
+  // a remote controller's answer, is refused typed; no in-process fallback.
+  const respondOnDaemon = (
+    event: IpcMainInvokeEvent,
+    options: ReturnType<typeof remoteQuestionOptions>,
+    requestId: string,
+    answers?: McpAnswerUserRequest['answers'],
+  ): Promise<true | null> => {
+    const interest = recordedChatInterest(event.sender);
+    return respondDaemonChatQuestion({
+      requestId,
+      ...(answers && { answers }),
+      chats: interest ? [...interest.focused, ...interest.warm] : [],
+      remote:
+        options.remoteController === true ||
+        options.canCommitSend !== undefined,
+    });
+  };
   registerIpcHandler<[McpAnswerUserRequest], McpAnswerUserResponse>(
     IPC_CHANNELS.mcpAnswerUser,
-    (event, req) =>
-      answerChatQuestionFromRenderer(
-        req.requestId,
-        req.answers,
-        remoteQuestionOptions(event),
-      ),
+    async (event, req) => {
+      const options = remoteQuestionOptions(event);
+      return (await respondOnDaemon(event, options, req.requestId, req.answers))
+        ? { accepted: true }
+        : answerChatQuestionFromRenderer(req.requestId, req.answers, options);
+    },
   );
 
   registerIpcHandler<[McpDismissUserRequest], void>(
     IPC_CHANNELS.mcpDismissUser,
-    (event, req) =>
-      dismissChatQuestionFromRenderer(
-        req.requestId,
-        remoteQuestionOptions(event),
-      ),
+    async (event, req) => {
+      const options = remoteQuestionOptions(event);
+      if (await respondOnDaemon(event, options, req.requestId)) return;
+      return dismissChatQuestionFromRenderer(req.requestId, options);
+    },
   );
 
   // A plan-exit decision settles in memory in the same tick as its check:
@@ -5528,7 +5809,11 @@ export function registerChatHandlers(
       // and the canonical write commits. Failed persistence remains fail-closed
       // in memory and in every runtime we could reach.
       setLiveApprovalMode(req.projectId, req.worktreeId, req.chatId, req.mode);
-      const session = getSession(req.projectId, req.worktreeId, req.chatId);
+      const session = approvalModeHandle(
+        req.projectId,
+        req.worktreeId,
+        req.chatId,
+      );
       const revokesFullAccess =
         req.mode !== 'full-access' &&
         (liveMode === 'full-access' ||
@@ -5642,7 +5927,11 @@ export function registerChatHandlers(
           req.chatId,
           req.mode,
         );
-        const session = getSession(req.projectId, req.worktreeId, req.chatId);
+        const session = approvalModeHandle(
+          req.projectId,
+          req.worktreeId,
+          req.chatId,
+        );
         let sessionModeUpdated = false;
         const reapplyCurrentRestriction = async (): Promise<void> => {
           if (!session) return;
@@ -5884,9 +6173,19 @@ export function registerChatHandlers(
   registerIpcHandler<
     [ChatUpdatePluginsRequest],
     Promise<ChatUpdatePluginsResponse>
-  >(IPC_CHANNELS.chatUpdatePlugins, (_event, req) =>
-    applyChatPluginSelectionsUpdate(req),
-  );
+  >(IPC_CHANNELS.chatUpdatePlugins, async (_event, req) => {
+    assertWritableScope(req.projectId);
+    validateId(req.projectId, 'projectId');
+    validateId(req.worktreeId, 'worktreeId');
+    validateId(req.chatId, 'chatId');
+    // CAN-9199 B2-B: under the daemon route the daemon commits and applies
+    // the change; main's body (Codex thread, deferred tools) is interim,
+    // before the chat-row flip only.
+    return (
+      (await updateDaemonChatPlugins(req)) ??
+      applyChatPluginSelectionsUpdate(req)
+    );
+  });
 
   registerIpcHandler<
     [DeferredToolsReloadBeginRequest],

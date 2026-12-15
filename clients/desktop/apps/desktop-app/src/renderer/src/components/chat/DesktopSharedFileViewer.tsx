@@ -277,7 +277,7 @@ function DesktopSharedFileViewerImpl({
   // A failed roots read can be read again; a file outside the roots cannot.
   const [rootsRetryable, setRootsRetryable] = useState(false);
   const [rootsAttempt, setRootsAttempt] = useState(0);
-  // Read-only scopes (a shared-container recipient) get the read-only viewer:
+  // Read-only scopes get the read-only viewer:
   // no editor, no comment authoring, no Show in Finder / Open in.
   const readOnly = useWorkspaceIsReadOnly();
   // Share as artifact needs this window's share dialog host (CAN-8018).
@@ -1661,6 +1661,16 @@ function DesktopSharedFileViewerImpl({
           error={legacyComments.error}
           hasUnsavedChanges={legacyComments.hasUnsavedChanges}
         />
+      )}
+      {fileComments.refusal !== null && (
+        <div className="flex shrink-0 flex-col gap-2 px-2 py-2">
+          <ErrorBanner
+            error={fileComments.refusal}
+            errorSource="file-comments-refused"
+            testId="file-comments-refused"
+            onDismiss={fileComments.clearRefusal}
+          />
+        </div>
       )}
       <div
         className="relative min-h-0 w-full min-w-0 flex-1 overflow-hidden"

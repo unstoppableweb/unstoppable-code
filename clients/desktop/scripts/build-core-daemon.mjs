@@ -100,7 +100,6 @@ import {
   CODE_GRAPH_RUNTIME_MODULES,
   DAEMON_EXECUTION_HOST_ENTRIES,
   DAEMON_PIPELINE_HOST_ENTRY,
-  DAEMON_AGENT_HOST_ENTRY,
   DAEMON_SECRET_PROTECTION_FILE,
   DAEMON_SECRET_PROTECTION_MEMBERS,
 } from '../packages/core-platform/src/execution-host/daemon-payload.ts';
@@ -132,6 +131,10 @@ import {
 import { signNativeVaultBeforePin } from './lib/native-vault-signing.mjs';
 import { canopyBuildVersion } from './lib/canopy-build-version.mjs';
 import { buildOwnedChild } from './build-owned-child.mjs';
+import {
+  buildPeerIdentity,
+  PEER_IDENTITY_FILE,
+} from './build-peer-identity.mjs';
 import { buildWindowsPipeSecurity } from './build-windows-pipe-security.mjs';
 import {
   parseTargetArgs,
@@ -387,6 +390,20 @@ try {
   });
 
   console.log('Bundling core daemon with esbuild…');
+  // Ship the fixed worker in the SEA. Only workerData contains document text.
+  const memoryMerge = await build({
+    entryPoints: [
+      join(root, 'apps/core-daemon/src/memory-sync-merge-worker.ts'),
+    ],
+    bundle: true,
+    platform: 'node',
+    target: 'node24',
+    format: 'cjs',
+    minify: true,
+    write: false,
+    metafile: true,
+  });
+  recordInputs(memoryMerge);
   const mainBuild = await build({
     entryPoints: [join(root, 'apps', 'core-daemon', 'src', 'main.ts')],
     bundle: true,
@@ -397,15 +414,31 @@ try {
     outfile: bundlePath,
     external: ['node:*'],
     metafile: true,
+    // CAN-9909 8a-H: the daemon serves its agent host in process, and that
+    // host's helper runner loads the Claude SDK, an ES module that reads
+    // import.meta.url when it loads; this CommonJS bundle gives it the
+    // bundle's own URL.
+    banner: {
+      js: 'var __canopyDaemonImportMetaUrl = require("node:url").pathToFileURL(__filename).href;',
+    },
     // CAN-7973: the canopy.json filler reads the brand being built.
     alias: coreDaemonBrandAlias(root, brand.id, (id) =>
       prepareBrand(id, { log: false }),
     ),
     define: {
+      __MEMORY_SYNC_MERGE_WORKER__: JSON.stringify(
+        memoryMerge.outputFiles[0].text,
+      ),
+      'import.meta.url': '__canopyDaemonImportMetaUrl',
       __CANOPY_COMPILED_RUNTIME__: 'true',
       // CAN-6997: the Cloud account E2E composition also needs its runtime
       // opt-in; production selection stays off.
       __CANOPY_E2E__: JSON.stringify(process.env.CANOPY_E2E_BUILD === '1'),
+      // CAN-9907: the egress-guarded build profile, as pipelineHostDefines()
+      // and the app pass it; only apps/core-daemon/src/egress-policy.ts reads
+      // it (check:local-only-egress).
+      __CANOPY_LOCAL_ONLY__: JSON.stringify(readLocalOnlyBuildEnv(process.env)),
+      __CANOPY_SELF_HOST__: JSON.stringify(readSelfHostBuildEnv(process.env)),
       __CANOPY_NATIVE_ARTIFACT_CATALOG__: JSON.stringify(
         encodeNativeVaultCatalog(nativeCatalog),
       ),
@@ -415,9 +448,22 @@ try {
         canopyBuildVersion(process.env, rootPackage.version),
       ),
       __CANOPY_DAEMON_BUILD_BRAND_ID__: JSON.stringify(brand.id),
+      __CANOPY_DAEMON_BUILD_BRAND_DISPLAY_NAME__: JSON.stringify(
+        brand.displayName,
+      ),
+      __CANOPY_DAEMON_BUILD_BRAND_TOOL_NAMESPACE__: JSON.stringify(
+        brand.tools.namespace,
+      ),
+      // CAN-9907: the repository core.integration.sourceRepository.star stars.
+      __CANOPY_DAEMON_BUILD_SOURCE_REPOSITORY_URL__: JSON.stringify(
+        brand.web.marketing?.sourceRepository?.url ?? null,
+      ),
       ...daemonSecureDirectoryDefines({ brand }),
       __CANOPY_DAEMON_BUILD_COWORK_DIR_NAME__: JSON.stringify(
         brand.storage.projectConfigDirNames[0],
+      ),
+      __CANOPY_DAEMON_BUILD_TOOLS_NAMESPACE__: JSON.stringify(
+        brand.tools.namespace,
       ),
       // CAN-6997: the Cloud the account services verify keys against; null in
       // a local-only build or when no base URL is configured.
@@ -440,6 +486,27 @@ try {
               apiNamespace: brand.web.apiNamespace,
             }
           : null,
+      ),
+      // CAN-9909: pinned provider runtime artifacts and Ollama build gate for
+      // native `worker.agent.provider.platform.get` in the SEA daemon bundle.
+      __CANOPY_CURSOR_CLI__: JSON.stringify(
+        rootPackage['cursor-cli'] ?? { version: 'unknown', artifacts: {} },
+      ),
+      __CANOPY_COPILOT_CLI__: JSON.stringify(
+        rootPackage['copilot-cli'] ?? { version: 'unknown', artifacts: {} },
+      ),
+      __CANOPY_OPENCODE_CLI__: JSON.stringify(
+        rootPackage['opencode-cli'] ?? { version: 'unknown', artifacts: {} },
+      ),
+      __CANOPY_ANTIGRAVITY_CLI__: JSON.stringify(
+        rootPackage['antigravity-cli'] ?? { version: 'unknown', artifacts: {} },
+      ),
+      __CANOPY_OLLAMA_ENABLED__: JSON.stringify(
+        process.env.CANOPY_OLLAMA_ENABLED === undefined
+          ? true
+          : ['1', 'true', 'yes', 'on'].includes(
+              process.env.CANOPY_OLLAMA_ENABLED.trim().toLowerCase(),
+            ),
       ),
       ...daemonIdentityDefines(identity),
     },
@@ -581,9 +648,6 @@ try {
     console.log('Bundling execution host entries…');
     for (const name of names) {
       const pipelineHost = name === DAEMON_PIPELINE_HOST_ENTRY;
-      // CAN-6995 S5b: the agent host builds from the execution engine, as the
-      // pipeline host does.
-      const agentHost = name === DAEMON_AGENT_HOST_ENTRY;
       const brandModule = join(
         root,
         '.cache',
@@ -606,25 +670,14 @@ try {
                 'daemon-host',
                 'entry.ts',
               )
-            : agentHost
-              ? join(
-                  root,
-                  'packages',
-                  'execution-engine',
-                  'src',
-                  'node',
-                  'agent-host',
-                  'daemon-host',
-                  'entry.ts',
-                )
-              : join(
-                  root,
-                  'apps',
-                  'core-daemon',
-                  'src',
-                  'host-entries',
-                  name.replace(/\.js$/, '.ts'),
-                ),
+            : join(
+                root,
+                'apps',
+                'core-daemon',
+                'src',
+                'host-entries',
+                name.replace(/\.js$/, '.ts'),
+              ),
         ],
         bundle: true,
         platform: 'node',
@@ -642,7 +695,7 @@ try {
             'src',
           ),
           '@canopy/code-graph': join(root, 'packages', 'code-graph', 'src'),
-          ...((pipelineHost || agentHost) && {
+          ...(pipelineHost && {
             '@canopy/execution-engine': join(
               root,
               'packages',
@@ -652,7 +705,7 @@ try {
           }),
           ...(pipelineHost && { '@canopy/brand/current': brandModule }),
         },
-        ...((pipelineHost || agentHost) && {
+        ...(pipelineHost && {
           tsconfig: join(root, 'tsconfig.base.json'),
         }),
         ...(pipelineHost && { define: pipelineHostDefines() }),
@@ -708,6 +761,16 @@ try {
             ),
           })
         : null;
+    // CAN-9055 B1: the daemon loads the peer-identity addon beside itself
+    // (main.ts) and desktop main reads its cdhash through it. One universal
+    // Darwin build, copied beside each staged macOS daemon.
+    const darwinPeerIdentity =
+      process.platform === 'darwin' &&
+      stagingTargets.some((staged) => staged.startsWith('darwin-'))
+        ? buildPeerIdentity({
+            out: join(outDir, 'darwin-peer-identity', PEER_IDENTITY_FILE),
+          })
+        : null;
     for (const [index, stagingTarget] of stagingTargets.entries()) {
       const stagedPath = stagedPaths[index];
       console.log(`Building staged core daemon for ${stagingTarget}…`);
@@ -758,6 +821,11 @@ try {
       });
       if (posixOwnedChild && ownedChildFits(stagingTarget))
         stageOwnedChild(posixOwnedChild, dirname(stagedPath));
+      if (darwinPeerIdentity && stagingTarget.startsWith('darwin-'))
+        cpSync(
+          darwinPeerIdentity,
+          join(dirname(stagedPath), PEER_IDENTITY_FILE),
+        );
       renameSync(workingPath, stagedPath);
       writeIdentity(stagedPath);
       assertFinalNativeVaultBytes({
@@ -847,6 +915,8 @@ try {
         ...bundledInputs,
         ...(await scriptInputs(root, fileURLToPath(import.meta.url))),
         ...coreDaemonStaticInputs({ root, brandId: brand.id }),
+        // CAN-9909: the provider runtime pins baked into the bundle.
+        join(root, 'package.json'),
       ],
       inputDirectories: [secretProtectionDirectory],
       secretProtectionUnavailable,

@@ -11,7 +11,6 @@ import type {
   CodeGraphRepositoryInput,
 } from '@canopy/desktop-shared/types/code-graph';
 import type { CodeGraphSymbolDegreeSummary } from '@canopy/code-graph/store/graph-store';
-import { getWorktreeCodeGraphDbPath } from '@canopy/desktop-shared/node/code-graph/worktree-paths';
 import { getMergeBase, isSafeGitRef } from '@canopy/code-graph/git/diff';
 import { type ChangedSymbol } from '@canopy/code-graph/impact/changed-symbols';
 import type { ChangeImpactHit } from '@canopy/code-graph/impact/change-impact';
@@ -56,7 +55,7 @@ import {
   type GetReviewContextRequest,
   type GetReviewContextResult,
 } from '@canopy/desktop-shared/types/code-graph-tools';
-import { CODE_GRAPH_AGENT_BUILD_WAIT_TIMEOUT_MS } from '@canopy/execution-engine/lib/canopy-injected-tools';
+import { CODE_GRAPH_AGENT_BUILD_WAIT_TIMEOUT_MS } from '@canopy/execution-engine/lib/canopy-injected-tool-surfaces';
 import {
   CODE_GRAPH_UNAVAILABLE_MESSAGE,
   isCodeGraphAvailableForWorkspace,
@@ -65,9 +64,9 @@ import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { listWorkspaceWorktreeRepoEntries } from '../lib/worktree-repo-entries';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
 import {
-  getCodeGraphSourceBuildState,
-  requestCodeGraphSummaryRepair,
-} from '../code-graph/build-runner';
+  repairWorktreeCodeGraphSummary,
+  worktreeCodeGraphBuildState,
+} from '../code-graph/daemon-code-graph-build-status-host';
 import {
   CodeGraphReadFailureError,
   CodeGraphWorkerReadError,
@@ -77,7 +76,7 @@ import {
 } from '../code-graph/read-runner';
 import type { CodeGraphServiceRead } from '@canopy/code-graph/host/read-service';
 import {
-  readWorktreeCodeGraph,
+  readAgentWorktreeCodeGraph,
   readWorktreeCodeGraphStatus,
   type CodeGraphDispatchVia,
 } from '../code-graph/graph-reads';
@@ -326,7 +325,9 @@ async function runReadTask(
   read: CodeGraphServiceRead,
 ): Promise<CodeGraphWorkerReadResult> {
   return (
-    await readWorktreeCodeGraph(runtime, kind, read, { via: viaAgentTable })
+    await readAgentWorktreeCodeGraph(runtime, kind, read, {
+      via: viaAgentTable,
+    })
   ).result;
 }
 
@@ -973,8 +974,9 @@ function pendingContext(
   hasGraph: boolean,
   lastBuildAt: number | null = null,
 ): CodeGraphContextResult {
-  const buildState = getCodeGraphSourceBuildState(
-    `${runtime.projectId}/${runtime.worktreeId}`,
+  const buildState = worktreeCodeGraphBuildState(
+    runtime.projectId,
+    runtime.worktreeId,
   );
   return {
     ...unavailableContext(
@@ -1095,12 +1097,12 @@ export async function getCodeGraphContext(
     runtime.worktreeId,
   );
   if (rejection !== null) return unavailableContext(rejection);
-  const key = `${runtime.projectId}/${runtime.worktreeId}`;
+  const buildState = (): ReturnType<typeof worktreeCodeGraphBuildState> =>
+    worktreeCodeGraphBuildState(runtime.projectId, runtime.worktreeId);
   if (!(await hasCodeGraph(runtime))) {
-    const buildState = getCodeGraphSourceBuildState(key);
     return {
       ...unavailableContext(NO_GRAPH_MESSAGE, NO_GRAPH_SUGGESTIONS),
-      buildState,
+      buildState: buildState(),
     };
   }
   try {
@@ -1117,7 +1119,7 @@ export async function getCodeGraphContext(
     if (read.state === 'missing')
       return {
         ...unavailableContext(NO_GRAPH_MESSAGE, NO_GRAPH_SUGGESTIONS),
-        buildState: getCodeGraphSourceBuildState(key),
+        buildState: buildState(),
       };
     if (read.state === 'pending' && read.reason === 'build-incomplete') {
       // No build or seed has committed, so a repair has nothing to publish.
@@ -1139,15 +1141,10 @@ export async function getCodeGraphContext(
     }
     if (read.state === 'pending') {
       // Maintenance is independent of this bounded interactive read; a waiter cannot cancel it.
-      void requestCodeGraphSummaryRepair({
-        key,
-        projectId: runtime.projectId,
-        worktreeId: runtime.worktreeId,
-        dbPath: getWorktreeCodeGraphDbPath(
-          runtime.projectId,
-          runtime.worktreeId,
-        ),
-      }).catch(() => undefined);
+      void repairWorktreeCodeGraphSummary(
+        runtime.projectId,
+        runtime.worktreeId,
+      );
       return {
         ...pendingContext(
           runtime,
@@ -1170,7 +1167,7 @@ export async function getCodeGraphContext(
     return {
       status: 'ok',
       snapshotState: 'readable',
-      buildState: getCodeGraphSourceBuildState(key),
+      buildState: buildState(),
       summary: `Code graph: ${counts.fileCount} file(s), ${counts.symbolCount} symbol(s), ${counts.edgeCount} edge(s)${counts.contextUnresolvedEdgeCount > 0 ? `, ${counts.contextUnresolvedEdgeCount} unresolved` : ''}${derivedStale ? ` (${CODE_GRAPH_DERIVED_STALE_NOTE})` : ''}.`,
       truncated: false,
       suggestedNextTools: ['QueryCodeGraph', 'SearchCodeGraph'],
@@ -1203,7 +1200,7 @@ export async function getCodeGraphContext(
       ),
       status: 'error',
       snapshotState: 'read-error',
-      buildState: getCodeGraphSourceBuildState(key),
+      buildState: buildState(),
       readFailure: codeGraphReadFailure(error),
       hasGraph: await hasCodeGraph(runtime),
     };

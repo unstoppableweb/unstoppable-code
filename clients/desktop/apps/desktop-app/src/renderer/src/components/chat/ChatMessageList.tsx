@@ -11,6 +11,7 @@ import { setTurnHover } from '@canopy/ui-shared/components/chat/TurnHoverScope';
 import {
   BotSilentRunFold,
   ChatDetailProvider,
+  InterruptedCreditRefusalsProvider,
 } from '@canopy/ui-shared/components';
 import { findBotSilentRuns, type BotSilentRun } from '@/lib/bots/bot-workspace';
 import { usePrimaryPresentationBot } from '@/components/bots/useBotWorkspace';
@@ -30,7 +31,7 @@ import {
   useCloudDelegationLiveState,
 } from '@/cloud-chats/cloud-delegation-stop';
 import type { TranscriptSearchSelection } from '@/hooks/useTranscriptSearch';
-import { omitRecoveredCreditHoldArtifacts } from '@canopy/ui-shared/lib';
+import { partitionRecoveredCreditHoldArtifacts } from '@canopy/ui-shared/lib';
 import {
   collectDesktopChatVisualOwners,
   createDesktopChatVisualHost,
@@ -198,7 +199,6 @@ import {
   OverlayScrollArea,
   QUEUED_MESSAGE_EDITING_TOOLTIP,
   QUEUED_MESSAGE_SENDING_TOOLTIP,
-  isCapabilityTileReceipt,
   resolveTurnStartingStatus,
   useCompactQueue,
   type TurnStartingSetup,
@@ -207,13 +207,15 @@ import {
   PANEL_CONTENT_ADOPTED_EVENT,
   PANEL_CONTENT_HOST_ATTRIBUTE,
 } from '@canopy/ui-shared/panels';
-import { DesktopAgentActivitySection } from './DesktopAgentActivitySection';
 import { AgentArtifactTileHostProvider } from '@canopy/ui-app/agent-activity';
 import { PAIRED_AGENT_ARTIFACT_TILE_HOST } from './paired-agent-artifact-tile-host';
 import { WatchedRunCarryRecorder } from './useRecordWatchedRunCarry';
 import { BackgroundTrayDelegateSteps } from './BackgroundTrayDelegateSteps';
 import { backgroundTrayAgents } from './background-tray-agents';
-import { useLiveAgentRunKeys } from './useLiveAgentRunKeys';
+import {
+  useLiveAgentRunKeys,
+  useMissingPipelineRunKeys,
+} from './useLiveAgentRunKeys';
 import {
   placeAgentActivity,
   type AgentActivityPlacement,
@@ -846,6 +848,7 @@ export function ChatMessageList({
   archivedContainerId,
   standaloneHistory,
   hideBranchActions = false,
+  detachedFromWorkspace = false,
   containerRef,
   searchActive = false,
   canonicalSearch = false,
@@ -855,9 +858,9 @@ export function ChatMessageList({
   scheduledMessages = [],
   onEditScheduledMessage,
   onClearScheduledMessage,
-  onInterruptScheduledMessage,
+  onSendScheduledMessageNow,
   editingScheduledMessageId = null,
-  runningScheduledMessageId = null,
+  runningScheduledMessageIds,
   enableForkedFromLink = false,
   composerBelow = false,
 }: {
@@ -907,6 +910,12 @@ export function ChatMessageList({
     chatId: string;
   };
   hideBranchActions?: boolean;
+  /**
+   * The messages come from another computer (a live share): no worktree of
+   * this computer is their target, so nothing in them resolves, reads or
+   * opens a local file.
+   */
+  detachedFromWorkspace?: boolean;
   /** Optional external ref to the scroll container for DOM-based search. */
   containerRef?: RefObject<HTMLDivElement | null>;
   /** While the find bar searches this chat; mounts every row for the DOM fallback search. */
@@ -925,10 +934,10 @@ export function ChatMessageList({
   scheduledMessages?: ScheduledQueuedMessage[];
   onEditScheduledMessage?: (automationId: string) => void;
   onClearScheduledMessage?: (automationId: string) => void;
-  onInterruptScheduledMessage?: (automationId: string) => void;
+  onSendScheduledMessageNow?: (automationId: string) => void;
   editingScheduledMessageId?: string | null;
-  /** Automation id whose Interrupt (runNow + disable) is mid-flight. */
-  runningScheduledMessageId?: string | null;
+  /** Automation IDs whose Send now (runNow + disable) is mid-flight. */
+  runningScheduledMessageIds?: ReadonlySet<string>;
   /**
    * When true, render the "Forked from conversation" divider at the fork point
    * in the timeline for chats that carry fork-source metadata. Only the live
@@ -996,8 +1005,7 @@ export function ChatMessageList({
   const targetOverrideProjectId = targetOverrideProp?.projectId;
   const targetOverrideWorktreeId = targetOverrideProp?.worktreeId;
   const targetOverrideChatId = targetOverrideProp?.chatId;
-  // Read-only scopes (a shared-container recipient) cannot stop delegations or
-  // open the background drawer.
+  // Read-only scopes cannot stop delegations or open the background drawer.
   const readOnlyScope = useWorkspaceIsReadOnly();
   const targetOverride = useMemo(
     () =>
@@ -1203,10 +1211,17 @@ export function ChatMessageList({
     if (startingTurnUserMessageId) partialTurns.add(startingTurnUserMessageId);
     return outputlessPersistedAutoResumes(messages, partialTurns);
   }, [messages, startingTurnUserMessageId, transcriptTurns]);
+  // One pass drops recovered credit-hold artifacts and classifies each
+  // credits refusal for its stop line (CAN-8894).
+  const creditHold = useMemo(
+    () =>
+      partitionRecoveredCreditHoldArtifacts(
+        omitLegacySetupAnnotations(messages),
+      ),
+    [messages],
+  );
   const framedMessages = useMemo(() => {
-    const placedMessages = placeSafetyDenialReceipts(
-      omitRecoveredCreditHoldArtifacts(omitLegacySetupAnnotations(messages)),
-    );
+    const placedMessages = placeSafetyDenialReceipts(creditHold.messages);
     const frames = new Map(
       transcriptTurns?.flatMap((turn) =>
         // Inferred frames stabilize partially loaded legacy turns. Once all
@@ -1228,9 +1243,11 @@ export function ChatMessageList({
       const frame = frames.get(message.id);
       return frame ? [message, frame] : [message];
     });
-  }, [messages, transcriptTurns]);
+  }, [creditHold.messages, transcriptTurns]);
   const selectedWorktree = useChatStore((s) => s.selectedWorktree);
-  const worktreeTarget = targetOverride ?? selectedWorktree;
+  const worktreeTarget = detachedFromWorkspace
+    ? null
+    : (targetOverride ?? selectedWorktree);
   // This chat's tab fields; the selector runs only when this chat's tab or
   // runtime changes, never for another chat's commit.
   const chatTarget = useMemo(
@@ -1444,11 +1461,11 @@ export function ChatMessageList({
         .find((item) => item.kind === 'turn-group' && !item.isComplete),
     [turnGroups],
   );
-  // The pinned section records watched-run carry into the streaming turn, or
-  // into the latest turn once every turn completed.
+  // Watched-run carry is recorded into the streaming turn, or into the
+  // latest turn once every turn completed.
   const lastTurnGroup =
     lastTurnGroupIndex >= 0 ? turnGroups[lastTurnGroupIndex] : undefined;
-  const pinnedOwnerUserMessageId =
+  const carryOwnerUserMessageId =
     activeTurn?.kind === 'turn-group'
       ? activeTurn.userMessage.id
       : lastTurnGroup?.kind === 'turn-group'
@@ -1524,13 +1541,23 @@ export function ChatMessageList({
   // Only live runs are owned by the drawer's primary list.
   const groupedWorkDrawer = useCompactQueue();
   const heldRunKeys = useChatHeldRunKeys(backgroundWorkChatKey);
+  // A held run main has no record of goes back to its turn as "not found".
+  const missingRunKeys = useMissingPipelineRunKeys(backgroundWorkChatKey);
   const drawerRunKeys = useMemo((): ReadonlySet<string> => {
     if (backgroundWorkChatKey === null) return NO_RUN_KEYS;
     if (groupedWorkDrawer || heldRunKeys.size === 0) return liveRunKeys;
     const keys = new Set(liveRunKeys);
-    heldRunKeys.forEach((key) => keys.add(key));
+    heldRunKeys.forEach((key) => {
+      if (!missingRunKeys.has(key)) keys.add(key);
+    });
     return keys;
-  }, [backgroundWorkChatKey, groupedWorkDrawer, heldRunKeys, liveRunKeys]);
+  }, [
+    backgroundWorkChatKey,
+    groupedWorkDrawer,
+    heldRunKeys,
+    liveRunKeys,
+    missingRunKeys,
+  ]);
   const placementRef = useRef<AgentActivityPlacement | undefined>(undefined);
   const placement = useMemo(() => {
     const turnIds = turnGroups.flatMap((item) =>
@@ -1545,17 +1572,6 @@ export function ChatMessageList({
     placementRef.current = next;
     return next;
   }, [artifactProjection.byTurn, drawerRunKeys, turnGroups]);
-  // While a turn streams, the pinned section lists the capability tiles it
-  // produced; its runs, agents and tasks are the drawer's (D2).
-  const pinnedTiles = useMemo(
-    () =>
-      activeTurn?.kind === 'turn-group'
-        ? (placement.byTurn[activeTurn.userMessage.id] ?? []).filter(
-            isCapabilityTileReceipt,
-          )
-        : EMPTY_AGENT_ARTIFACTS,
-    [activeTurn, placement.byTurn],
-  );
   // Every managed delegation queued or running in this chat, at any depth.
   // The delegated cards and the drawer's delegate rows get their Stop from
   // this; the drawer and, under the Subagents view, the Subagents panel get
@@ -3867,7 +3883,7 @@ export function ChatMessageList({
           suppressActiveForkAction={sourceIsClaudeTerminal}
           invocableMentionIndex={invocableMentionIndex}
           filePathMentionIndex={filePathMentionIndex}
-          completedAgentArtifacts={
+          agentArtifacts={
             placement.byTurn[item.userMessage.id] ?? EMPTY_AGENT_ARTIFACTS
           }
           hideUserMessage={sectionOptions?.hideUserMessage === true}
@@ -4636,14 +4652,22 @@ export function ChatMessageList({
                         automationId: scheduled.automationId,
                         activityName: scheduled.activityName,
                         scheduledAt: scheduled.scheduledAt,
-                        running:
-                          runningScheduledMessageId === scheduled.automationId,
-                        onEdit: (): void =>
-                          onEditScheduledMessage?.(scheduled.automationId),
+                        running: runningScheduledMessageIds?.has(
+                          scheduled.automationId,
+                        ),
+                        // Send now queues behind a foreground turn without a
+                        // confirmation; idle or unknown state confirms first.
+                        turnRunning:
+                          localTurn === 'streaming' ||
+                          localTurn === 'dispatching',
+                        onEdit: onEditScheduledMessage
+                          ? (): void =>
+                              onEditScheduledMessage(scheduled.automationId)
+                          : undefined,
                         onClear: (): void =>
                           onClearScheduledMessage?.(scheduled.automationId),
-                        onInterrupt: (): void =>
-                          onInterruptScheduledMessage?.(scheduled.automationId),
+                        onSendNow: (): void =>
+                          onSendScheduledMessageNow?.(scheduled.automationId),
                         ...(scheduled.workflowPipelineId !== undefined
                           ? {
                               onOpenWorkflow: (): void =>
@@ -4663,20 +4687,6 @@ export function ChatMessageList({
           onClick={handleScrollToBottom}
         />
       </div>
-      {/* While a turn streams, the capability tiles it produced. Background
-          work is the composer drawer's; completed turns list their tiles and
-          the runs placed in them (background drawer D2 and D3). */}
-      {artifactChatTarget && pinnedTiles.length > 0
-        ? withPairedTileHost(
-            <DesktopAgentActivitySection
-              key={chatId}
-              artifacts={pinnedTiles}
-              variant="active"
-              ownerUserMessageId={pinnedOwnerUserMessageId}
-              chatTarget={artifactChatTarget}
-            />,
-          )
-        : null}
       {backgroundWorkChatKey !== null &&
         trayAgents.map((block) =>
           block.type === 'delegated_agent_call' ? (
@@ -4687,10 +4697,10 @@ export function ChatMessageList({
             />
           ) : null,
         )}
-      {artifactChatTarget && pinnedOwnerUserMessageId ? (
+      {artifactChatTarget && carryOwnerUserMessageId ? (
         <WatchedRunCarryRecorder
           chatTarget={artifactChatTarget}
-          ownerUserMessageId={pinnedOwnerUserMessageId}
+          ownerUserMessageId={carryOwnerUserMessageId}
           knownPipelineRuns={artifactProjection.chatInitiatedPipelineRuns}
           carryByTurn={agentArtifactCarryByTurn}
         />
@@ -4744,13 +4754,18 @@ export function ChatMessageList({
                                     <AgentSentRunsContextProvider
                                       runs={agentSentRunsOfRows}
                                     >
-                                      {primaryBot !== null && chatIsPrimary ? (
-                                        <ChatDetailProvider value="compact">
-                                          {messageList}
-                                        </ChatDetailProvider>
-                                      ) : (
-                                        messageList
-                                      )}
+                                      <InterruptedCreditRefusalsProvider
+                                        ids={creditHold.interruptedRefusalIds}
+                                      >
+                                        {primaryBot !== null &&
+                                        chatIsPrimary ? (
+                                          <ChatDetailProvider value="compact">
+                                            {messageList}
+                                          </ChatDetailProvider>
+                                        ) : (
+                                          messageList
+                                        )}
+                                      </InterruptedCreditRefusalsProvider>
                                     </AgentSentRunsContextProvider>
                                   </StreamingTranscript>
                                 </DisplayedTranscriptContext.Provider>

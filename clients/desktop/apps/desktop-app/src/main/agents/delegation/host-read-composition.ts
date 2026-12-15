@@ -3,7 +3,7 @@ import { createDelegationRecordReader } from './record-reader';
 import type {
   DelegationRecordReader,
   DelegationRecordReadInput,
-} from './record-reader-contract';
+} from '@canopy/desktop-shared/node/agent/delegation/record-reader-contract';
 import type { DelegationRecordReadPort } from './repository-transcript-port';
 
 export { readMetadataOfRecord };

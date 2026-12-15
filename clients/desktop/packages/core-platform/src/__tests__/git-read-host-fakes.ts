@@ -1,4 +1,4 @@
-import { GitIgnoreHostError } from '@canopy/core-runtime/node';
+import { GitIgnoreHostError } from '@canopy/core-runtime/node/filesystem/read-only-directory-inputs';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import {
   GitReadError,
@@ -222,6 +222,7 @@ function answer(world: World, command: GitReadCommand): GitReadOutput {
     case 'git-origin-url':
     case 'git-remote-names':
     case 'git-dir':
+    case 'git-toplevel':
     case 'git-remote-head':
     case 'git-origin-head':
     case 'git-origin-branch':
@@ -231,6 +232,8 @@ function answer(world: World, command: GitReadCommand): GitReadOutput {
     case 'git-untracked-files':
     case 'git-unmerged-files':
     case 'git-object-exists':
+    case 'git-blob-size':
+    case 'git-blob-content':
     case 'git-review-read':
       return world.repository[command.kind] ?? output('', 128);
   }
@@ -436,7 +439,7 @@ export const DIVERGENCES = {
   'detection-deadline':
     'One 30 s deadline bounds a request, so a cold first listing may show nothing ignored; desktop waits.',
   'overlay-keying-and-ttl':
-    'Outside Windows, a rejected explicit value stays rejected while its stat identity is unchanged for 5 minutes. Spawn fast paths on all hosts keep a fallback until detection re-runs; Windows status observations always revalidate.',
+    'Outside Windows, a rejected explicit value stays rejected while its stat identity is unchanged for 5 minutes, unless a status recheck is forced. Spawn fast paths on all hosts keep a fallback until detection re-runs; Windows status observations always revalidate.',
   'windows-absolute-path':
     'Windows accepts only host-absolute saved values and candidates; desktop resolves relative ones against its cwd.',
   'other-linux-snapshot-path':

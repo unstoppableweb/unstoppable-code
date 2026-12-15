@@ -407,8 +407,13 @@ export interface PluginsAPI {
   refreshMarketplaces(
     providerUpdates?: 'always' | 'if-stale',
   ): Promise<IPCResult<PluginsCache>>;
+  /**
+   * `fromShare`: the plugin ref of the share that adds it. Main records it
+   * first, so this and later fetches run with Git LFS off (CAN-9985).
+   */
   addMarketplace(
     repo: string,
+    fromShare?: ShareablePluginRef,
   ): Promise<IPCResultWithAppError<MarketplaceRegistrationResult>>;
   updateMarketplace(
     id: string,
@@ -426,16 +431,22 @@ export interface PluginsAPI {
   /**
    * Customize's light preview of a catalog plugin not added yet. `retry`
    * reads a failed preview again instead of its brief cached failure.
+   * `revision` (CAN-10045) reads it at that full commit, never at HEAD.
    */
   previewManifest(
     marketplaceId: string,
     pluginName: string,
-    options?: { readonly retry?: boolean },
+    options?: { readonly retry?: boolean; readonly revision?: string },
   ): Promise<IPCResult<PluginManifestPreviewResult>>;
+  /**
+   * `fromShare`: the share's ref, for an install a share started. Main then
+   * holds it to the strict source rule and records it (CAN-9986).
+   */
   installPlugin(
     marketplaceId: string,
     pluginName: string,
     sourceUrl: string,
+    fromShare?: ShareablePluginRef,
   ): Promise<IPCResultWithAppError<PluginInfo>>;
   prepareCodexCompatibilityPlugin(
     marketplaceId: string,

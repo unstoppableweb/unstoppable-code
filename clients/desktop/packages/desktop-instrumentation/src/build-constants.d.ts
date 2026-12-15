@@ -8,3 +8,4 @@ declare const __CANOPY_POSTHOG_STUB_URL__: string | undefined;
 
 declare const __CANOPY_MAIN_BYTECODE_CHUNK_ID__: string | undefined;
 declare const __CANOPY_MAIN_FALLBACK_CHUNK_ID__: string | undefined;
+declare const __CANOPY_COMPAT_HOST_CHUNK_ID__: string | undefined;

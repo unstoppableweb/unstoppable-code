@@ -365,6 +365,18 @@ export function getCodeReviewTargetSync(
   return target ? withCurrentWorktreeId(target) : null;
 }
 
+/**
+ * Whether the registry holds a row for this exact key, in any state: the
+ * daemon serves its chats (CAN-9909 8a-H SC-5a, chat-code-review-registry.ts),
+ * retiring and detached rows included, so one owner keeps them throughout.
+ */
+export function hasCodeReviewTargetRowSync(scopeKey: string): boolean {
+  getCodeReviewTargetSync(scopeKey);
+  return (
+    cachedRegistry !== null && ownTarget(cachedRegistry.file, scopeKey) !== null
+  );
+}
+
 /** Keep service admission closed after a failed cleanup, including restart. */
 export function isCodeReviewTargetRetiringSync(scopeKey: string): boolean {
   getCodeReviewTargetSync(scopeKey);

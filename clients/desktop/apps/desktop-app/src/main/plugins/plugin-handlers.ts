@@ -1,7 +1,10 @@
 import {
+  ShareOperationError,
   runClassifiedShare,
   withShareStage,
 } from '../sharing/share-operation-result';
+import { CanopyCloudClientError } from '../canopy-cloud/client';
+import { CanopyOperationError } from '@canopy/core-runtime';
 import { PLUGINS_CHANNELS } from '@canopy/desktop-shared/constants/plugin-channels';
 import { PluginInstallRefreshTokenSchema } from '@canopy/protocol/remote-control';
 import { isCompanionSource } from '@canopy/ui-shared/lib/plugin-companions';
@@ -18,6 +21,7 @@ import {
   type SharedPluginDetail,
   type SharedPluginGetRequest,
   type SharedPluginPublicShareInfo,
+  type SharedPluginSummary,
   type SharedPluginUpdateRequest,
   type ResolvePortablePluginRefsRequest,
   type ResolvePortablePluginRefsResponse,
@@ -28,8 +32,11 @@ import {
   computePluginShareableRef,
   getShareablePluginRefKey,
   isShareablePluginRef,
+  normalizeShareablePluginRef,
 } from '@canopy/execution-engine/plugin-refs';
 import type { ShareablePluginRef } from '@canopy/execution-engine/plugin-refs';
+import { normalizePinnedShareablePluginRef } from '@canopy/protocol';
+import { SHARED_PLUGIN_PIN_UNAVAILABLE } from '@canopy/desktop-shared/lib/shared-import/port';
 import {
   loadShareablePluginCatalog,
   resolveShareablePluginRefs,
@@ -39,12 +46,17 @@ import type { IpcMainInvokeEvent } from 'electron';
 import { registerIpcHandler } from '../ipc/register';
 import { reportCuratedPluginInstalled } from './curated-plugin-events';
 import { refreshInvocableInventoryAfterMutation } from './invocable-inventory-service';
+import { syncPreferencesFromAuthority } from '../lib/preferences-store';
 import { validateId } from '../lib/validation';
 import {
+  ITEM_HARNESS_COMPANIONS_MAX,
   ITEM_INSTALL_HARNESSES,
   harnessInstallItemKey,
   isItemInstallHarness,
+  isPluginRevision,
   parseHarnessInstallItemRef,
+  parseItemHarnessCompanions,
+  parseItemHarnessInstalls,
   parsePluginStandInCandidate,
   pluginNeedsInstall,
   type HarnessCompatibilityHarness,
@@ -75,32 +87,93 @@ import {
   directPluginAddGeneration,
   endCompanionInstall,
   noteCompanionClaim,
+  noteDirectPluginAdd,
   releasePluginCompanionLinks,
   snapshotCompanionOwnership,
   servedPluginHarnessInstalls,
   uninstallItemCompanions,
 } from './harness-install-runtime';
 import * as service from './plugin-service';
+import type { CodexPinnableRow } from './plugin-service';
 import {
   isPluginCatalogObservationCurrent,
   observePluginCatalog,
 } from './plugin-catalog-store';
 import {
+  hasOwnPluginCopy,
+  hostedPluginFilesMissing,
   installPluginForPrincipal,
+  marketplacePluginKeys,
+  REMOTE_PLUGIN_SOURCE_MISMATCH,
+  sharedKeysNameMarketplace,
+  sharedPluginKey,
   storedPluginSourceUrl,
+  strictSourceRefused,
 } from './remote-install-source-gate';
-import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
+import { UNRESOLVED_PLUGIN_HOST_MESSAGE } from './external-plugin-url';
+import { REVIEWED_REVISION_UNAVAILABLE_MESSAGE } from './git-subdir-source';
+import { listedPluginName, sharedPluginNames } from './shared-plugin-identity';
+import { remoteInstallFailureReason } from '@canopy/core-runtime/node/catalog/plugin-write-security';
 import {
+  isRemoteBridgeSender,
+  listGoneRemoteBridgeIds,
+  resolveRemoteBridgeSender,
+} from '../remote-control/host/bridge-window';
+import {
+  assertResourceContext,
+  assertResourceContextSnapshot,
+  resourceContextEnabled,
+  resourceContextSnapshot,
+} from '../lib/resource-context';
+import {
+  assertSharedPluginsSupported,
   createSharedPlugin,
   deleteSharedPlugin,
   getSharedPlugin,
   listSharedPlugins,
-  assertSharedPluginsSupported,
   publishPluginPublicShare,
   revokePluginPublicShare,
   updateSharedPlugin,
+  type SharedPluginLaneConditionalResult,
 } from './canopy-server-client';
+import {
+  daemonPluginSharedCreate,
+  daemonPluginSharedDelete,
+  daemonPluginSharedGet,
+  daemonPluginSharedList,
+  daemonPluginSharedPublishToPublic,
+  daemonPluginSharedRevokePublic,
+  daemonPluginSharedUpdate,
+  PluginSharedOutageError,
+} from '../lib/daemon-plugin-shared-route';
 import { sendToWebContents } from '../lib/web-contents-send';
+import {
+  loadPluginMarketplacesCacheOnlyInDaemon,
+  loadPluginMarketplacesInDaemon,
+  previewPluginManifestInDaemon,
+  readPluginComponentInDaemon,
+  resolvePortableEnableRefInDaemon,
+  resolvePortablePluginRefsInDaemon,
+} from '../lib/daemon-plugin-read-route';
+import { failClosedReadFallback } from '../lib/daemon-mcp-curated-route';
+import {
+  CATALOG_PLUGIN_PORTABLE_REFS_MAX,
+  type PluginWriteOrigin,
+} from '@canopy/protocol/canopy-core';
+import {
+  runMarketplaceWrite,
+  type MarketplaceSession,
+} from '../lib/daemon-marketplace-progress';
+import { daemonPluginWriteRoute } from '../lib/daemon-plugin-write-route';
+import {
+  parseRoutedBuiltInInstallResult,
+  parseRoutedPluginInstallResult,
+  parseRoutedPluginIpcResult,
+  parseRoutedSharedPluginDetail,
+  parseRoutedSharedPluginList,
+  parseRoutedSharedPluginPublicShare,
+  routeSharedPluginLane,
+} from './routed-plugin-result';
 import { analyzeSubjectCapabilityPackage } from '../pipelines/pipeline-package-service';
 import type { PipelinePackageAnalysisSummary } from '@canopy/execution-engine/types/pipeline';
 
@@ -210,13 +283,46 @@ export function addMarketplaceForCaller(
   );
 }
 
+const SHARED_MARKETPLACE_NOT_NAMED =
+  "This marketplace isn't added. The share doesn't name a plugin from it.";
+
+/**
+ * CAN-9985: a share adding the marketplace its plugin `ref` names records the
+ * ref first, so the add and every later update read it and fetch with Git LFS
+ * off. Only adds restriction. A ref that doesn't name this marketplace is
+ * refused, in words without the address.
+ */
+export async function recordMarketplaceShare(
+  fromShare: unknown,
+  repo: string,
+): Promise<{ success: false; error: string } | undefined> {
+  let key: string | undefined;
+  let ref: ShareablePluginRef;
+  try {
+    ref = normalizeShareablePluginRef(fromShare);
+    key = sharedPluginKey(ref);
+  } catch {
+    return { success: false, error: SHARED_MARKETPLACE_NOT_NAMED };
+  }
+  if (key === undefined || !sharedKeysNameMarketplace([key], repo, []))
+    return { success: false, error: SHARED_MARKETPLACE_NOT_NAMED };
+  // Rejects when it can't be saved: nothing is fetched then.
+  await service.recordSharedPluginRefs([ref]);
+  return undefined;
+}
+
 export async function installBuiltInPluginForCaller(
   request: InstallBuiltInPluginRequest,
   progress?: MarketplaceProgress,
+  /** Set only by the install handler, for this computer's own window. */
+  official?: ReturnType<typeof service.selectedOfficialCodexListing>,
 ): Promise<Awaited<ReturnType<typeof service.installBuiltInPlugin>>> {
   const result = await refreshAfterSuccess(
     'plugins:install-built-in-plugin',
-    () => service.installBuiltInPlugin(request, progress),
+    () =>
+      official
+        ? service.installOfficialCodexPlugin(request.pluginName, official)
+        : service.installBuiltInPlugin(request, progress),
   );
   if (result.success)
     await releasePluginCompanionLinks({
@@ -254,6 +360,10 @@ export async function installPluginForCaller(
     pluginName: string;
     sourceUrl: string;
     remote: boolean;
+    /** The commit a shared Bot pinned (CAN-9546). */
+    revision?: string;
+    /** The person's own Install or Update (CAN-10046). */
+    movesToListing?: boolean;
   },
   /** A native copy another item's Add brings along, not the user's own. */
   options: { readonly asCompanion?: boolean } = {},
@@ -282,6 +392,179 @@ export async function installPluginForCaller(
       },
     });
   return result;
+}
+
+/**
+ * `plugins:install-plugin`'s install: core-daemon's when it serves plugin
+ * writes, else in process. `origin` (CAN-9911) goes to the daemon only; the
+ * in-process install reads the caller from `remote`.
+ */
+async function installExternalForCaller(
+  request: {
+    marketplaceId: string;
+    pluginName: string;
+    sourceUrl: string;
+    remote: boolean;
+  },
+  origin: PluginWriteOrigin,
+): Promise<Awaited<ReturnType<typeof installPluginForCaller>>> {
+  const { marketplaceId, pluginName } = request;
+  // CAN-9911 I1: fenced before the daemon's effect, so no Add in flight
+  // links it; main keeps the links and harness installs (Q2).
+  const item = { kind: 'plugin' as const, marketplaceId, pluginName };
+  noteDirectPluginAdd(harnessInstallItemKey(item));
+  const outcome = await daemonPluginWriteRoute.installExternal(
+    { ...request, origin },
+    // CAN-10046: the person's own Install or Update moves a copy a share
+    // pinned to the listing's version.
+    async () =>
+      withServedPluginHarnessInstalls(
+        await installPluginForCaller({ ...request, movesToListing: true }),
+      ),
+  );
+  if (!outcome.routed) return outcome.result;
+  const routed = parseRoutedPluginInstallResult(outcome.result);
+  if (routed.success) {
+    refreshInvocableInventoryAfterMutation('plugins:install-plugin');
+    await releasePluginCompanionLinks(item);
+    await resyncHarnessInstallsAfterUpdate({
+      plugins: { marketplaceId, name: pluginName },
+    });
+  }
+  return withServedPluginHarnessInstalls(routed);
+}
+
+/** Why a plugin a share named wasn't installed. Never names its address. */
+export const SHARED_PLUGIN_SOURCE_REFUSAL =
+  "This plugin isn't installed. Plugins from a share must come from a public https address, with no sign-in details and no redirects. To use it anyway, install it from Customize.";
+export const SHARED_PLUGIN_NOT_LISTED =
+  "This plugin isn't installed. Its marketplace doesn't list the plugin the share names.";
+const SHARED_PLUGIN_FILES_MISSING =
+  "This plugin isn't installed. Its marketplace doesn't have the plugin's files.";
+const SHARED_PLUGIN_SOURCE_MISMATCH =
+  "This plugin's marketplace changed. Refresh it, then try again.";
+
+/**
+ * CAN-10044: a share's plugin ref, and apart from it the commit it pins
+ * (CAN-9546), which only a GitHub marketplace's plugin can name. The pin is
+ * never part of the ref's identity, so `ref` is what is keyed and recorded.
+ * Throws on an invalid ref or pin: a pin is never dropped.
+ */
+export function readSharedPluginPin(fromShare: unknown): {
+  ref: ShareablePluginRef;
+  revision?: string;
+} {
+  const pinned = normalizePinnedShareablePluginRef(fromShare);
+  if (pinned.type === 'plugin') {
+    const { revision, ...ref } = pinned;
+    return revision === undefined ? { ref } : { ref, revision };
+  }
+  if (pinned.type === 'claude_plugin') {
+    const { revision, ...ref } = pinned;
+    return revision === undefined ? { ref } : { ref, revision };
+  }
+  return { ref: pinned };
+}
+
+/**
+ * CAN-9986: the one install a share starts (a shared Collection, a public
+ * plugin link, or App Advisor importing one), and the one record of a plugin
+ * its marketplace hosts (CAN-10027). The ref must name the plugin it
+ * installs. It is recorded through `recordSharedPluginRefs` first, so a later
+ * automatic install is strict too (CAN-9968). The person's own copy stays
+ * theirs, as a shared Bot leaves it; otherwise the download takes the strict
+ * path a shared Bot's does: the stored address, public https, no credentials,
+ * no redirects. Every failure is worded without the address.
+ *
+ * CAN-10044: a ref that pins a commit downloads exactly that commit, reachable
+ * from the listing's branch, or refuses; never the default branch.
+ */
+export async function installSharedPluginForCaller(
+  fromShare: unknown,
+  target: { marketplaceId: string; pluginName: string; sourceUrl: string },
+): Promise<Awaited<ReturnType<typeof installPluginForCaller>>> {
+  const refused = (error: string) => ({ success: false, error }) as const;
+  let ref: ShareablePluginRef;
+  let revision: string | undefined;
+  try {
+    ({ ref, revision } = readSharedPluginPin(fromShare));
+  } catch {
+    return refused(SHARED_PLUGIN_NOT_LISTED);
+  }
+  const key = sharedPluginKey(ref);
+  const { data } = await service.loadMarketplacesForPresentation(
+    undefined,
+    true,
+  );
+  if (data === undefined)
+    return refused(
+      "This plugin isn't installed. Its marketplace couldn't be read. Try again.",
+    );
+  const marketplace = data.marketplaces.find(
+    (entry) => entry.id === target.marketplaceId,
+  );
+  // The flows pass the row's own name, as `cachedPluginSource` reads it.
+  const plugin = marketplace?.plugins.find(
+    (entry) => entry.name === target.pluginName,
+  );
+  if (
+    ref.type === 'skill' ||
+    key === undefined ||
+    marketplace === undefined ||
+    plugin === undefined ||
+    !marketplacePluginKeys(marketplace, sharedPluginNames(plugin)).includes(key)
+  )
+    return refused(SHARED_PLUGIN_NOT_LISTED);
+  // Rejects when it can't be saved: nothing is downloaded then.
+  await service.recordSharedPluginRefs([ref]);
+  // CAN-10027: the marketplace hosts it, so nothing downloads and the record
+  // is the install. A later change to a download is then strict too.
+  if (plugin.externalSource === undefined)
+    // CAN-9546 R5: a pinned plugin is never taken from the marketplace's own
+    // copy, which is at whatever commit the marketplace was added at.
+    return revision !== undefined
+      ? refused(SHARED_PLUGIN_PIN_UNAVAILABLE)
+      : (await hostedPluginFilesMissing(plugin))
+        ? refused(SHARED_PLUGIN_FILES_MISSING)
+        : withServedPluginHarnessInstalls({ success: true, data: plugin });
+  // A usable copy of their own: as a shared Bot leaves it (CAN-9968).
+  if (!pluginNeedsInstall(plugin) && (await hasOwnPluginCopy(plugin)))
+    return withServedPluginHarnessInstalls({ success: true, data: plugin });
+  // In process, as a shared Bot's: core-daemon's install has no plugin host
+  // yet, and its pre-check reads the address sent, not the stored one.
+  const result = await withServedPluginHarnessInstalls(
+    await installPluginForCaller({
+      ...target,
+      remote: true,
+      ...(revision === undefined ? {} : { revision }),
+    }),
+  );
+  if (result.success) return result;
+  const error = result.error ?? '';
+  if (strictSourceRefused(error)) {
+    // As listed, as the Bot path records it (CAN-9966). A failed write
+    // still refuses.
+    await service
+      .recordSharedPluginRefs(
+        [{ ...ref, plugin_name: listedPluginName(plugin) }],
+        {
+          refused: true,
+        },
+      )
+      .catch(() => undefined);
+    return refused(SHARED_PLUGIN_SOURCE_REFUSAL);
+  }
+  if (error === REMOTE_PLUGIN_SOURCE_MISMATCH)
+    return refused(SHARED_PLUGIN_SOURCE_MISMATCH);
+  if (error.endsWith(UNRESOLVED_PLUGIN_HOST_MESSAGE))
+    return refused(
+      `This plugin isn't installed. ${UNRESOLVED_PLUGIN_HOST_MESSAGE}`,
+    );
+  if (error.endsWith(REVIEWED_REVISION_UNAVAILABLE_MESSAGE))
+    return refused(SHARED_PLUGIN_PIN_UNAVAILABLE);
+  return refused(
+    `This plugin isn't installed because ${remoteInstallFailureReason(error)}.`,
+  );
 }
 
 export async function refreshMarketplacesForCaller(
@@ -328,6 +611,8 @@ export async function refreshMarketplacesForCaller(
 }
 
 const SERVED_CATALOG_READ_ATTEMPTS = 3;
+/** CAN-10134: the Share dialog's extra public-link read never holds it long. */
+const PUBLIC_LINK_PIN_READ_TIMEOUT_MS = 4_000;
 
 /**
  * The catalog served now, with its harness records. Held to the same rule as
@@ -364,7 +649,10 @@ export async function updateMarketplaceForCaller(
   return result;
 }
 
-/** Adds the CAN-6816 records to rows served to a window; never persisted. */
+/**
+ * Adds the CAN-6816 records and the CAN-10137 Codex pin to rows served to a
+ * window; never persisted.
+ */
 async function withServedHarnessInstalls<
   T extends { success: boolean; data?: { marketplaces: MarketplaceInfo[] } },
 >(result: T): Promise<T> {
@@ -372,13 +660,85 @@ async function withServedHarnessInstalls<
   const records = await itemHarnessInstallStore
     .read()
     .catch((): Record<string, never> => ({}));
-  return {
+  return withCodexPinnedRows({
     ...result,
     data: withPluginHarnessInstalls(
       result.data,
       await servedPluginHarnessInstalls(records, result.data.marketplaces),
     ),
+  });
+}
+
+/**
+ * The served row with its CAN-10137 Codex pin: an add, update or refresh
+ * answer replaces the window's row, which would otherwise offer Remove again.
+ */
+async function withCodexPinnedRow<
+  T extends { success: boolean; data?: CodexPinnableRow },
+>(result: T): Promise<T> {
+  if (!result.success || result.data === undefined) return result;
+  const pinned = await service.codexPinnedMarketplaceNames();
+  return pinned.has(service.codexMarketplaceName(result.data))
+    ? { ...result, data: { ...result.data, codexPinned: true } }
+    : result;
+}
+
+/** An add answer's row with its CAN-10137 Codex pin. */
+async function withCodexPinnedAddedRow<
+  T extends { success: boolean; data?: { marketplace: CodexPinnableRow } },
+>(result: T): Promise<T> {
+  if (!result.success || result.data === undefined) return result;
+  const pinned = await service.codexPinnedMarketplaceNames();
+  return pinned.has(service.codexMarketplaceName(result.data.marketplace))
+    ? {
+        ...result,
+        data: {
+          ...result.data,
+          marketplace: { ...result.data.marketplace, codexPinned: true },
+        },
+      }
+    : result;
+}
+
+/** The served rows with their CAN-10137 Codex pins. */
+async function withCodexPinnedRows<
+  T extends { success: boolean; data?: { marketplaces: CodexPinnableRow[] } },
+>(result: T): Promise<T> {
+  if (!result.success || result.data === undefined) return result;
+  const pinned = await service.codexPinnedMarketplaceNames();
+  if (pinned.size === 0) return result;
+  return {
+    ...result,
+    data: {
+      ...result.data,
+      marketplaces: result.data.marketplaces.map((marketplace) =>
+        pinned.has(service.codexMarketplaceName(marketplace))
+          ? { ...marketplace, codexPinned: true }
+          : marketplace,
+      ),
+    },
   };
+}
+
+async function servedPluginHarnessInstallForRow(plugin: {
+  readonly name: string;
+  readonly marketplaceId: string;
+}): Promise<ItemHarnessInstalls | undefined> {
+  const records = await itemHarnessInstallStore
+    .read()
+    .catch((): Record<string, never> => ({}));
+  const key = harnessInstallItemKey({
+    kind: 'plugin',
+    marketplaceId: plugin.marketplaceId,
+    pluginName: plugin.name,
+  });
+  const record = Object.prototype.hasOwnProperty.call(records, key)
+    ? records[key]
+    : undefined;
+  if (record === undefined) return undefined;
+  return (
+    (await servedPluginRecord(key, record, plugin.marketplaceId)) ?? record
+  );
 }
 
 /**
@@ -391,21 +751,48 @@ async function withServedPluginHarnessInstalls<
 >(result: T): Promise<T> {
   const plugin = result.data;
   if (!result.success || plugin === undefined) return result;
-  const records = await itemHarnessInstallStore
-    .read()
-    .catch((): Record<string, never> => ({}));
-  const key = harnessInstallItemKey({
-    kind: 'plugin',
-    marketplaceId: plugin.marketplaceId,
-    pluginName: plugin.name,
-  });
-  const record = Object.prototype.hasOwnProperty.call(records, key)
-    ? records[key]
-    : undefined;
-  if (record === undefined) return result;
-  const served =
-    (await servedPluginRecord(key, record, plugin.marketplaceId)) ?? record;
-  return { ...result, data: { ...plugin, harnessInstalls: served } };
+  const served = await servedPluginHarnessInstallForRow(plugin);
+  return served === undefined
+    ? result
+    : { ...result, data: { ...plugin, harnessInstalls: served } };
+}
+
+function parseRoutedCompanionOutcomes(
+  value: unknown,
+): readonly ItemHarnessCompanionOutcome[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const outcomes: ItemHarnessCompanionOutcome[] = [];
+  const items: readonly unknown[] = value;
+  for (const entry of items.slice(0, ITEM_HARNESS_COMPANIONS_MAX)) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+      continue;
+    }
+    const outcome: unknown = Reflect.get(entry, 'outcome');
+    if (outcome !== 'added' && outcome !== 'kept' && outcome !== 'failed') {
+      continue;
+    }
+    const [companion] = parseItemHarnessCompanions([
+      Reflect.get(entry, 'companion'),
+    ]);
+    if (companion === undefined) continue;
+    outcomes.push({ companion, outcome });
+  }
+  return outcomes.length > 0 ? outcomes : undefined;
+}
+
+/** Validates a daemon-routed harness-install record at the main-process boundary. */
+function parseRoutedHarnessInstalls(value: unknown): ItemHarnessInstalls {
+  const parsed = parseItemHarnessInstalls(value);
+  if (parsed === undefined) {
+    throw new Error('Invalid harness install record from daemon.');
+  }
+  const companionOutcomes =
+    typeof value === 'object' && value !== null && !Array.isArray(value)
+      ? parseRoutedCompanionOutcomes(Reflect.get(value, 'companionOutcomes'))
+      : undefined;
+  return companionOutcomes === undefined
+    ? parsed
+    : { ...parsed, companionOutcomes };
 }
 
 /** One plugin's record with outside changes flagged (CAN-6817). */
@@ -510,9 +897,13 @@ async function companionInstallState(
         ),
       ),
     );
+    // A record with no harness belongs to an uninstalled item that still
+    // links a copy it could not remove (CAN-9832): not an installed item.
     const installed = [
       ...plugins.map(harnessInstallItemKey),
-      ...Object.keys(records),
+      ...Object.entries(records).flatMap(([key, record]) =>
+        Object.keys(record.harnesses).length > 0 ? [key] : [],
+      ),
     ];
     // A copy whose removal is still queued is claimed again, not taken for
     // the user's own.
@@ -871,7 +1262,27 @@ function parseRetryHarnessInstallRequest(
   return { item: parseItemRef(request.item), harness: request.harness };
 }
 
-export function registerPluginHandlers(): void {
+/**
+ * Who asked for a caller-dependent plugin write (CAN-9911): the IPC sender's
+ * own window, or the paired device whose Remote Control bridge sent it. Built
+ * from Electron's sender ID and the bridge registry, never renderer input.
+ */
+function pluginWriteOrigin(
+  senderId: number,
+  controllerDeviceId: string | null,
+): PluginWriteOrigin {
+  return controllerDeviceId === null
+    ? { kind: 'window', clientInstanceId: `electron-web-contents:${senderId}` }
+    : {
+        kind: 'remoteDevice',
+        deviceId: controllerDeviceId,
+        clientInstanceId: `remote-bridge:${senderId}`,
+      };
+}
+
+export function registerPluginHandlers(
+  marketplaceSession?: MarketplaceSession,
+): void {
   registerIpcHandler(
     PLUGINS_CHANNELS.SHARED_REFERENCE_ANALYZE,
     async (
@@ -922,7 +1333,7 @@ export function registerPluginHandlers(): void {
   registerIpcHandler(
     PLUGINS_CHANNELS.RESOLVE_PORTABLE_ENABLE_REF,
     async (
-      _event,
+      event,
       request: ResolvePortableEnableRefRequest,
     ): Promise<IPCResult<ShareablePluginRef | null>> => {
       try {
@@ -932,35 +1343,47 @@ export function registerPluginHandlers(): void {
           (enableRef.kind !== 'skill' && enableRef.kind !== 'plugin')
         )
           throw new Error('Plugin selection is invalid.');
-        const catalog = await loadShareablePluginCatalog();
-        if (enableRef.kind === 'skill') {
-          const skill = catalog.skills.find(
-            (candidate) =>
-              candidate.sourceId === enableRef.sourceId &&
-              candidate.name === enableRef.skillName,
+        const inProcess = async (): Promise<
+          IPCResult<ShareablePluginRef | null>
+        > => {
+          const catalog = await loadShareablePluginCatalog();
+          if (enableRef.kind === 'skill') {
+            const skill = catalog.skills.find(
+              (candidate) =>
+                candidate.sourceId === enableRef.sourceId &&
+                candidate.name === enableRef.skillName,
+            );
+            return {
+              success: true,
+              data: skill?.shareableSource
+                ? {
+                    type: 'skill',
+                    source: skill.shareableSource,
+                    skill_name: skill.name,
+                  }
+                : null,
+            };
+          }
+          const marketplace = catalog.marketplaces.find(
+            (candidate) => candidate.id === enableRef.marketplaceId,
           );
-          return {
-            success: true,
-            data: skill?.shareableSource
-              ? {
-                  type: 'skill',
-                  source: skill.shareableSource,
-                  skill_name: skill.name,
-                }
-              : null,
-          };
-        }
-        const marketplace = catalog.marketplaces.find(
-          (candidate) => candidate.id === enableRef.marketplaceId,
+          const plugin = marketplace?.plugins.find(
+            (candidate) => candidate.name === enableRef.pluginName,
+          );
+          const portable =
+            marketplace && plugin
+              ? computePluginShareableRef(plugin, marketplace)
+              : undefined;
+          return { success: true, data: portable ?? null };
+        };
+        return await resolvePortableEnableRefInDaemon(
+          {
+            enableRef,
+            // Undefined is dropped on the wire, as the spread did.
+            providerType: request.providerType,
+          },
+          failClosedReadFallback(event.sender, inProcess),
         );
-        const plugin = marketplace?.plugins.find(
-          (candidate) => candidate.name === enableRef.pluginName,
-        );
-        const portable =
-          marketplace && plugin
-            ? computePluginShareableRef(plugin, marketplace)
-            : undefined;
-        return { success: true, data: portable ?? null };
       } catch (error) {
         return { success: false, error: toErrorMessage(error) };
       }
@@ -969,7 +1392,7 @@ export function registerPluginHandlers(): void {
   registerIpcHandler(
     PLUGINS_CHANNELS.RESOLVE_PORTABLE_REFS,
     async (
-      _event,
+      event,
       request: ResolvePortablePluginRefsRequest,
     ): Promise<IPCResult<ResolvePortablePluginRefsResponse>> => {
       try {
@@ -980,38 +1403,54 @@ export function registerPluginHandlers(): void {
         ) {
           throw new Error('Portable plugin references are invalid.');
         }
-        const matches = resolveShareablePluginRefs(
-          request.refs,
-          await loadShareablePluginCatalog(),
-          { providerType: request.providerType },
-        );
-        const selections: ResolvePortablePluginRefsResponse['selections'] = {
-          collectionIds: [],
-          skillRefs: [],
-          pluginRefs: [],
-          mcpServerRefs: [],
-        };
-        const unresolved: ResolvePortablePluginRefsResponse['unresolved'] = [];
-        for (const match of matches) {
-          if (match.matchState === 'unmatched') {
-            unresolved.push({
-              ref: match.ref,
-              displayName: match.displayName,
-              displaySource: match.displaySource,
-            });
-          } else if (match.selection.kind === 'skill') {
-            selections.skillRefs.push({
-              sourceId: match.selection.sourceId,
-              skillName: match.selection.skillName,
-            });
-          } else {
-            selections.pluginRefs.push({
-              marketplaceId: match.selection.marketplaceId,
-              pluginName: match.selection.pluginName,
-            });
+        const inProcess = async (): Promise<
+          IPCResult<ResolvePortablePluginRefsResponse>
+        > => {
+          const matches = resolveShareablePluginRefs(
+            request.refs,
+            await loadShareablePluginCatalog(),
+            { providerType: request.providerType },
+          );
+          const selections: ResolvePortablePluginRefsResponse['selections'] = {
+            collectionIds: [],
+            skillRefs: [],
+            pluginRefs: [],
+            mcpServerRefs: [],
+          };
+          const unresolved: ResolvePortablePluginRefsResponse['unresolved'] =
+            [];
+          for (const match of matches) {
+            if (match.matchState === 'unmatched') {
+              unresolved.push({
+                ref: match.ref,
+                displayName: match.displayName,
+                displaySource: match.displaySource,
+              });
+            } else if (match.selection.kind === 'skill') {
+              selections.skillRefs.push({
+                sourceId: match.selection.sourceId,
+                skillName: match.selection.skillName,
+              });
+            } else {
+              selections.pluginRefs.push({
+                marketplaceId: match.selection.marketplaceId,
+                pluginName: match.selection.pluginName,
+              });
+            }
           }
+          return { success: true, data: { selections, unresolved } };
+        };
+        if (request.refs.length > CATALOG_PLUGIN_PORTABLE_REFS_MAX) {
+          return await inProcess();
         }
-        return { success: true, data: { selections, unresolved } };
+        return await resolvePortablePluginRefsInDaemon(
+          {
+            refs: request.refs,
+            // Undefined is dropped on the wire, as the spread did.
+            providerType: request.providerType,
+          },
+          failClosedReadFallback(event.sender, inProcess),
+        );
       } catch (error) {
         return { success: false, error: toErrorMessage(error) };
       }
@@ -1029,14 +1468,26 @@ export function registerPluginHandlers(): void {
     };
   };
 
-  registerIpcHandler(PLUGINS_CHANNELS.LOAD, async (event) =>
+  // Plugin reads from this computer's own windows fail closed on a daemon
+  // outage (unavailable); Remote Control keeps its path (CAN-9913 PR 7.11v).
+  registerIpcHandler(PLUGINS_CHANNELS.LOAD, async (event) => {
+    const progress = progressFor(event);
+    return withServedHarnessInstalls(
+      await loadPluginMarketplacesInDaemon(
+        progress,
+        failClosedReadFallback(event.sender, () =>
+          service.loadMarketplacesForPresentation(progress),
+        ),
+      ),
+    );
+  });
+  registerIpcHandler(PLUGINS_CHANNELS.LOAD_CACHE_ONLY, async (event) =>
     withServedHarnessInstalls(
-      await service.loadMarketplacesForPresentation(progressFor(event)),
-    ),
-  );
-  registerIpcHandler(PLUGINS_CHANNELS.LOAD_CACHE_ONLY, async () =>
-    withServedHarnessInstalls(
-      await service.loadMarketplacesForPresentation(undefined, true),
+      await loadPluginMarketplacesCacheOnlyInDaemon(
+        failClosedReadFallback(event.sender, () =>
+          service.loadMarketplacesForPresentation(undefined, true),
+        ),
+      ),
     ),
   );
   // An install changes what the installed-items snapshot lists, so every
@@ -1054,24 +1505,70 @@ export function registerPluginHandlers(): void {
   // installed-item status.
   registerIpcHandler(
     PLUGINS_CHANNELS.INSTALL_FOR_HARNESSES,
-    async (event, request: unknown) =>
-      addItemForHarnesses(
-        parseInstallForHarnessesRequest(request),
-        resolveRemoteBridgeSender(event.sender) !== null,
-      ),
+    async (event, request: unknown) => {
+      const parsed = parseInstallForHarnessesRequest(request);
+      const device = resolveRemoteBridgeSender(event.sender);
+      const remote = device !== null;
+      const outcome = await daemonPluginWriteRoute.installForHarnesses(
+        {
+          item: parsed.item,
+          harnesses: [...parsed.harnesses],
+          ...(parsed.pendingHarnesses !== undefined
+            ? { pendingHarnesses: [...parsed.pendingHarnesses] }
+            : {}),
+          ...(parsed.mode !== undefined ? { mode: parsed.mode } : {}),
+          ...(parsed.standIn !== undefined ? { standIn: parsed.standIn } : {}),
+          remote,
+          origin: pluginWriteOrigin(event.sender.id, device),
+        },
+        () => addItemForHarnesses(parsed, remote),
+      );
+      if (outcome.routed) {
+        installedItemsChanged();
+        // Served like the in-process answer (CAN-6817 outside changes), with
+        // runtime validation of the daemon wire record.
+        return outcome.result.record === null
+          ? null
+          : servedItemRecord(
+              parsed.item,
+              parseRoutedHarnessInstalls(outcome.result.record),
+            );
+      }
+      return outcome.result;
+    },
   );
   registerIpcHandler(
     PLUGINS_CHANNELS.RETRY_HARNESS_INSTALL,
     async (event, request: unknown) => {
       const parsed = parseRetryHarnessInstallRequest(request);
-      const record = await retryItemHarnessInstall(
-        itemHarnessInstallDeps,
-        parsed,
-        // A remote caller can check again but never fetch a plugin's source.
-        { restore: resolveRemoteBridgeSender(event.sender) === null },
+      const device = resolveRemoteBridgeSender(event.sender);
+      const remote = device !== null;
+      const outcome = await daemonPluginWriteRoute.retryHarnessInstall(
+        {
+          item: parsed.item,
+          harness: parsed.harness,
+          remote,
+          origin: pluginWriteOrigin(event.sender.id, device),
+        },
+        async () => {
+          const record = await retryItemHarnessInstall(
+            itemHarnessInstallDeps,
+            parsed,
+            // A remote caller can check again but never fetch a plugin's source.
+            { restore: !remote },
+          );
+          installedItemsChanged();
+          return servedItemRecord(parsed.item, record);
+        },
       );
-      installedItemsChanged();
-      return servedItemRecord(parsed.item, record);
+      if (outcome.routed) {
+        installedItemsChanged();
+        return servedItemRecord(
+          parsed.item,
+          parseRoutedHarnessInstalls(outcome.result.record),
+        );
+      }
+      return outcome.result;
     },
   );
   // `providerUpdates` is caller-supplied rather than pinned to 'always'.
@@ -1083,50 +1580,149 @@ export function registerPluginHandlers(): void {
   // TTL-respecting default.
   registerIpcHandler(
     PLUGINS_CHANNELS.REFRESH,
-    (event, providerUpdates?: 'always' | 'if-stale') =>
-      refreshMarketplacesForCaller(providerUpdates, progressFor(event), {
-        includeCodexOfficialStatus: true,
-      }),
-  );
-  registerIpcHandler(PLUGINS_CHANNELS.ADD, (event, repo: string) =>
-    addMarketplaceForCaller(repo, progressFor(event)),
-  );
-  registerIpcHandler(PLUGINS_CHANNELS.UPDATE, (event, id: string) =>
-    updateMarketplaceForCaller(id, progressFor(event)),
+    async (event, providerUpdates?: 'always' | 'if-stale') => {
+      const progress = progressFor(event);
+      const outcome = await runMarketplaceWrite(
+        marketplaceSession,
+        'refresh',
+        progress,
+        (route, idempotencyKey) =>
+          route.refreshMarketplaces(
+            {
+              idempotencyKey,
+              ...(providerUpdates !== undefined ? { providerUpdates } : {}),
+              includeCodexOfficialStatus: true,
+            },
+            () =>
+              refreshMarketplacesForCaller(providerUpdates, progress, {
+                includeCodexOfficialStatus: true,
+              }),
+          ),
+      );
+      if (outcome.routed && outcome.result.success) {
+        refreshInvocableInventoryAfterMutation('plugins:refreshMarketplaces');
+        if (providerUpdates === 'always')
+          await resyncHarnessInstallsAfterUpdate({ plugins: {} });
+      }
+      return withCodexPinnedRows(outcome.result);
+    },
   );
   registerIpcHandler(
-    PLUGINS_CHANNELS.REMOVE,
-    (event, payload: { id: string; providers?: PluginProvider[] }) => {
-      const id = payload?.id ?? '';
-      return refreshAfterSuccess('plugins:removeMarketplace', () =>
-        service.removeMarketplace(
-          id,
-          { providers: payload?.providers },
-          progressFor(event),
-        ),
+    PLUGINS_CHANNELS.ADD,
+    async (event, repo: string, fromShare?: unknown) => {
+      // A share's add names its ref (CAN-9985): recorded before any fetch.
+      const refused =
+        fromShare === undefined
+          ? undefined
+          : await recordMarketplaceShare(fromShare, repo);
+      if (refused) return refused;
+      const progress = progressFor(event);
+      const outcome = await runMarketplaceWrite(
+        marketplaceSession,
+        'add',
+        progress,
+        (route, idempotencyKey) =>
+          route.addMarketplace({ repo, idempotencyKey }, () =>
+            addMarketplaceForCaller(repo, progress),
+          ),
       );
+      if (outcome.routed && outcome.result.success) {
+        refreshInvocableInventoryAfterMutation('plugins:addMarketplace');
+      }
+      return withCodexPinnedAddedRow(outcome.result);
+    },
+  );
+  registerIpcHandler(PLUGINS_CHANNELS.UPDATE, async (event, id: string) => {
+    const outcome = await daemonPluginWriteRoute.updateMarketplace({ id }, () =>
+      updateMarketplaceForCaller(id, progressFor(event)),
+    );
+    if (outcome.routed && outcome.result.success) {
+      refreshInvocableInventoryAfterMutation('plugins:updateMarketplace');
+      // As updateMarketplaceForCaller: harness copies follow the update.
+      await resyncHarnessInstallsAfterUpdate({
+        plugins: { marketplaceId: id },
+      });
+    }
+    return withCodexPinnedRow(outcome.result);
+  });
+  registerIpcHandler(
+    PLUGINS_CHANNELS.REMOVE,
+    async (event, payload: { id: string; providers?: PluginProvider[] }) => {
+      const id = payload?.id ?? '';
+      // Before the daemon route too: its remove has no pin check.
+      const pinnedRefusal = await service.codexPinnedRemoveRefusal(
+        id,
+        payload?.providers,
+      );
+      if (pinnedRefusal !== undefined)
+        return { success: false, error: pinnedRefusal };
+      const outcome = await daemonPluginWriteRoute.removeMarketplace(
+        {
+          id,
+          // In process, an empty list means the default providers; the wire
+          // schema needs at least one, so send none instead.
+          ...(payload?.providers !== undefined && payload.providers.length > 0
+            ? { providers: payload.providers }
+            : {}),
+        },
+        () =>
+          refreshAfterSuccess('plugins:removeMarketplace', () =>
+            service.removeMarketplace(
+              id,
+              { providers: payload?.providers },
+              progressFor(event),
+            ),
+          ),
+      );
+      if (outcome.routed && outcome.result.success) {
+        refreshInvocableInventoryAfterMutation('plugins:removeMarketplace');
+        // CAN-9911 S4: the prune stays main's, after a row the daemon deleted.
+        if (outcome.result.data?.marketplace === null)
+          service.scheduleSelectionRefsPruneForMarketplace(id, undefined);
+      }
+      return outcome.result;
     },
   );
   registerIpcHandler(
     PLUGINS_CHANNELS.READ_COMPONENT,
     (
-      _event,
+      event,
       installLocation: string,
       pluginSourcePath: string,
       componentFile: string,
       mode?: 'catalog-checkout',
-    ) =>
-      service.readComponentContent(
-        installLocation,
-        pluginSourcePath,
-        componentFile,
-        mode,
-      ),
+    ) => {
+      const inProcess = (): ReturnType<typeof service.readComponentContent> =>
+        service.readComponentContent(
+          installLocation,
+          pluginSourcePath,
+          componentFile,
+          mode,
+        );
+      if (
+        typeof installLocation !== 'string' ||
+        !installLocation ||
+        typeof pluginSourcePath !== 'string' ||
+        typeof componentFile !== 'string' ||
+        !componentFile
+      ) {
+        return inProcess();
+      }
+      return readPluginComponentInDaemon(
+        {
+          installLocation,
+          pluginSourcePath,
+          componentFile,
+          ...(mode === 'catalog-checkout' ? { mode } : {}),
+        },
+        failClosedReadFallback(event.sender, inProcess),
+      );
+    },
   );
   registerIpcHandler(
     PLUGINS_CHANNELS.PREVIEW_MANIFEST,
     async (
-      _event,
+      event,
       marketplaceId: unknown,
       pluginName: unknown,
       options?: unknown,
@@ -1136,18 +1732,43 @@ export function registerPluginHandlers(): void {
           success: false,
           error: 'A preview needs a marketplace and a plugin name.',
         };
-      const { previewPluginManifest } =
-        await import('./plugin-manifest-preview');
-      return {
-        success: true,
-        data: await previewPluginManifest(marketplaceId, pluginName, {
-          // Only an explicit `{ retry: true }` reads a failed preview again.
-          retry:
-            typeof options === 'object' &&
-            options !== null &&
-            Reflect.get(options, 'retry') === true,
+      // Only an explicit `{ retry: true }` reads a failed preview again.
+      const retry =
+        typeof options === 'object' &&
+        options !== null &&
+        Reflect.get(options, 'retry') === true;
+      // CAN-10045: a preview at a commit names a full one; the value is
+      // never echoed back.
+      const requested: unknown =
+        typeof options === 'object' && options !== null
+          ? Reflect.get(options, 'revision')
+          : undefined;
+      if (requested !== undefined && !isPluginRevision(requested))
+        return { success: false, error: 'A preview needs a full commit.' };
+      const revision = isPluginRevision(requested) ? requested : undefined;
+      // Remote Control never reaches this channel (blocked), so every caller
+      // is this computer's own window and fails closed (CAN-9913 PR 7.11v).
+      return previewPluginManifestInDaemon(
+        {
+          marketplaceId,
+          pluginName,
+          // The daemon's preview ignores retry, so false equals omitted.
+          retry,
+          ...(revision !== undefined ? { revision } : {}),
+        },
+        // Every fallback keeps the commit.
+        failClosedReadFallback(event.sender, async () => {
+          const { previewPluginManifest } =
+            await import('./plugin-manifest-preview');
+          return {
+            success: true,
+            data: await previewPluginManifest(marketplaceId, pluginName, {
+              retry,
+              ...(revision !== undefined ? { revision } : {}),
+            }),
+          };
         }),
-      };
+      );
     },
   );
   registerIpcHandler(
@@ -1158,20 +1779,28 @@ export function registerPluginHandlers(): void {
       pluginName: string,
       sourceUrl: string,
       bridgeInstallRefreshToken?: unknown,
+      fromShare?: unknown,
     ) => {
       const senderId = event.sender.id;
-      const remote = resolveRemoteBridgeSender(event.sender) !== null;
+      const device = resolveRemoteBridgeSender(event.sender);
+      const remote = device !== null;
       const token = remote
         ? PluginInstallRefreshTokenSchema.safeParse(bridgeInstallRefreshToken)
         : undefined;
-      const result = await withServedPluginHarnessInstalls(
-        await installPluginForCaller({
-          remote,
-          marketplaceId,
-          pluginName,
-          sourceUrl,
-        }),
-      );
+      // CAN-9986: an install a share starts names the share's ref, and main
+      // holds it to the strict source rule. Nothing the window sends turns
+      // that off.
+      const result =
+        fromShare === undefined
+          ? await installExternalForCaller(
+              { marketplaceId, pluginName, sourceUrl, remote },
+              pluginWriteOrigin(senderId, device),
+            )
+          : await installSharedPluginForCaller(fromShare, {
+              marketplaceId,
+              pluginName,
+              sourceUrl,
+            });
       // Remote Add needs a snapshot refresh, not a chat defaults invalidation.
       if (remote && result.success) {
         void import('../installed-items/installed-item-events')
@@ -1189,12 +1818,26 @@ export function registerPluginHandlers(): void {
   );
   registerIpcHandler(
     PLUGINS_CHANNELS.PREPARE_CODEX_COMPATIBILITY,
-    async (_event, marketplaceId: string, pluginName: string) =>
-      withServedPluginHarnessInstalls(
-        await refreshAfterSuccess('plugins:prepare-codex-compatibility', () =>
-          service.prepareCodexCompatibilityPlugin(marketplaceId, pluginName),
-        ),
-      ),
+    async (_event, marketplaceId: string, pluginName: string) => {
+      const inProcess = async (): Promise<IPCResult<PluginInfo>> =>
+        withServedPluginHarnessInstalls(
+          await refreshAfterSuccess('plugins:prepare-codex-compatibility', () =>
+            service.prepareCodexCompatibilityPlugin(marketplaceId, pluginName),
+          ),
+        );
+      const outcome = await daemonPluginWriteRoute.prepareCodexCompatibility(
+        { marketplaceId, pluginName },
+        inProcess,
+      );
+      if (!outcome.routed) return outcome.result;
+      const routed = parseRoutedPluginIpcResult(outcome.result);
+      if (routed.success) {
+        refreshInvocableInventoryAfterMutation(
+          'plugins:prepare-codex-compatibility',
+        );
+      }
+      return withServedPluginHarnessInstalls(routed);
+    },
   );
   registerIpcHandler(
     PLUGINS_CHANNELS.SET_CODEX_COMPAT_DISABLED,
@@ -1203,44 +1846,369 @@ export function registerPluginHandlers(): void {
       marketplaceId: string,
       pluginName: string,
       disabled: boolean,
-    ) =>
-      withServedPluginHarnessInstalls(
-        await refreshAfterSuccess('plugins:set-codex-compat-disabled', () =>
-          service.setCodexCompatDisabled(marketplaceId, pluginName, disabled),
-        ),
-      ),
+    ) => {
+      const inProcess = async (): Promise<IPCResult<PluginInfo>> =>
+        withServedPluginHarnessInstalls(
+          await refreshAfterSuccess('plugins:set-codex-compat-disabled', () =>
+            service.setCodexCompatDisabled(marketplaceId, pluginName, disabled),
+          ),
+        );
+      // CAN-9911 B1: the daemon saves the preference; main's cached view,
+      // which the Codex projection reads, syncs before the refresh, and after
+      // a reply lost once the save may have run.
+      const sync = (): Promise<void> =>
+        syncPreferencesFromAuthority().catch(() => undefined);
+      const outcome = await daemonPluginWriteRoute
+        .setCodexCompatDisabled(
+          { marketplaceId, pluginName, disabled },
+          inProcess,
+        )
+        .catch(async (error: unknown) => {
+          await sync();
+          throw error;
+        });
+      if (!outcome.routed) return outcome.result;
+      const routed = parseRoutedPluginIpcResult(outcome.result);
+      if (routed.success) {
+        await sync();
+        refreshInvocableInventoryAfterMutation(
+          'plugins:set-codex-compat-disabled',
+        );
+      }
+      return withServedPluginHarnessInstalls(routed);
+    },
   );
   registerIpcHandler(
     PLUGINS_CHANNELS.INSTALL_BUILT_IN_PLUGIN,
     async (event, request: InstallBuiltInPluginRequest) => {
-      const result = await installBuiltInPluginForCaller(
-        request,
-        progressFor(event),
+      const providers = Array.isArray(request?.providers)
+        ? [...request.providers]
+        : [];
+      const marketplaceId = request?.marketplaceId ?? '';
+      const pluginName = request?.pluginName ?? '';
+      // Only this computer's own window, not a bridge or one that just closed.
+      // The daemon has no Codex connection and can't tell who asked (CAN-7546).
+      const official =
+        resolveRemoteBridgeSender(event.sender) === null &&
+        !listGoneRemoteBridgeIds().includes(event.sender.id)
+          ? service.selectedOfficialCodexListing(request)
+          : null;
+      const inProcess = async (): ReturnType<
+        typeof installBuiltInPluginForCaller
+      > => {
+        const result = await installBuiltInPluginForCaller(
+          request,
+          progressFor(event),
+          official,
+        );
+        if (result.data === undefined) return result;
+        const served = await withServedPluginHarnessInstalls({
+          success: true,
+          data: result.data.plugin,
+        });
+        return served.data === undefined
+          ? result
+          : { ...result, data: { ...result.data, plugin: served.data } };
+      };
+      if (official) return inProcess();
+      const outcome = await daemonPluginWriteRoute.installBuiltIn(
+        { marketplaceId, pluginName, providers },
+        inProcess,
       );
-      if (result.data === undefined) return result;
+      if (!outcome.routed) return outcome.result;
+      const routed = parseRoutedBuiltInInstallResult(outcome.result);
+      if (routed.success) {
+        refreshInvocableInventoryAfterMutation(
+          'plugins:install-built-in-plugin',
+        );
+        // CAN-9911 I2: main keeps the companion links (Q2), as in process.
+        await releasePluginCompanionLinks({
+          kind: 'plugin',
+          marketplaceId,
+          pluginName,
+        });
+        reportCuratedPluginInstallBestEffort(marketplaceId, pluginName);
+      }
+      if (routed.data === undefined) return routed;
       const served = await withServedPluginHarnessInstalls({
         success: true,
-        data: result.data.plugin,
+        data: routed.data.plugin,
       });
       return served.data === undefined
-        ? result
-        : { ...result, data: { ...result.data, plugin: served.data } };
+        ? routed
+        : { ...routed, data: { ...routed.data, plugin: served.data } };
     },
   );
+  /** Carries a lane's in-process read out of the daemon lane route. */
+  class SharedPluginLaneInProcessResult extends Error {
+    constructor(readonly result: SharedPluginLaneConditionalResult) {
+      super('Shared plugin lane read in process.');
+    }
+  }
+
+  function toClassifiedShareError(error: unknown): unknown {
+    // A window's write the daemon couldn't take before anything was sent: a
+    // retryable failure that published nothing (CAN-9913 7.11aq).
+    if (error instanceof PluginSharedOutageError) {
+      return new ShareOperationError('connection', error.message, 'access');
+    }
+    if (!(error instanceof CanopyOperationError)) return error;
+    const { kind, message, details } = error.payload;
+    const detailObj =
+      typeof details === 'object' && details !== null && !Array.isArray(details)
+        ? details
+        : undefined;
+    const strField = (key: string): string | undefined => {
+      const value = detailObj?.[key];
+      return typeof value === 'string' ? value : undefined;
+    };
+    const httpStatus = detailObj?.['httpStatus'];
+    const retryAfterMs = detailObj?.['retryAfterMs'];
+    if (typeof httpStatus === 'number') {
+      return new CanopyCloudClientError(
+        'http-error',
+        message,
+        httpStatus,
+        strField('serverCode'),
+        undefined,
+        detailObj?.['validatedServerError'] === true,
+        typeof retryAfterMs === 'number' ? retryAfterMs : undefined,
+        false,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        strField('serverReason'),
+        strField('requestId'),
+        strField('serverOrganizationId'),
+      );
+    }
+    if (kind === 'unauthenticated') {
+      return new CanopyCloudClientError('missing-api-key', message);
+    }
+    if (kind === 'capability_unavailable') {
+      return new CanopyCloudClientError('unsupported-capability', message);
+    }
+    if (kind === 'permission_denied') {
+      return new ShareOperationError('permission', message);
+    }
+    if (kind === 'invalid_argument') {
+      return new ShareOperationError('unknown', message);
+    }
+    return new CanopyCloudClientError('network-error', message);
+  }
+
+  type WindowGate = (() => Promise<void>) | undefined;
+  /**
+   * A call from this computer's own window (CAN-9913 7.11aq) gets main's
+   * capability check as its gate: the route fails the call closed on a
+   * pre-send daemon outage and runs the check only once the daemon has
+   * admitted the call or it runs in process. Remote Control bridge senders,
+   * and callers with no sender, get none and check before routing.
+   */
+  const windowGate = (
+    event?: { sender?: { id: number } },
+    staged = false,
+  ): WindowGate =>
+    event?.sender != null && !isRemoteBridgeSender(event.sender)
+      ? staged
+        ? () => withShareStage('access', assertSharedPluginsSupported)
+        : assertSharedPluginsSupported
+      : undefined;
+  /** The capability check a call makes before routing: a window's waits. */
+  const checkUnlessGated = (gate: WindowGate): Promise<void> =>
+    gate ? Promise.resolve() : assertSharedPluginsSupported();
+  /** A write guard's read: its write's gate has already run. */
+  const gated = (): Promise<void> => Promise.resolve();
+
+  function daemonWriteAccessGuard(
+    remoteId: string,
+    gate: WindowGate,
+    staged = false,
+  ): (() => Promise<void>) | undefined {
+    if (!resourceContextEnabled()) return undefined;
+    const check = async (): Promise<void> => {
+      try {
+        await getSharedPluginViaDaemon(remoteId, gate && gated);
+      } catch (error) {
+        throw toClassifiedShareError(error);
+      }
+    };
+    return staged ? () => withShareStage('access', check) : check;
+  }
+
+  /**
+   * CAN-10044 rule L1: a request's ref pinned from main's own catalog, before
+   * it goes to the daemon or the in-process client; the pin rides in the
+   * ref's `revision`, which an older server drops.
+   */
+  async function reviewedRequestRef(
+    request: SharedPluginCreateRequest,
+  ): Promise<SharedPluginCreateRequest['ref']> {
+    const { reviewedSharedPluginRef } =
+      await import('./workspace-template-authoring');
+    return reviewedSharedPluginRef(request.ref);
+  }
+
+  /**
+   * CAN-10134 rule P3: the Share dialog's detail also reads as out of date
+   * when this computer would now pin its public link to another commit
+   * (`pluginShareLinkUpToDate`, rule P1). Only SHARED_GET's own result, never
+   * `getSharedPluginViaDaemon` (the write guards' read). The public read is
+   * bounded by its timeout; a failed public or catalog read keeps the web's
+   * answer.
+   */
+  async function withLocalPinFreshness(
+    detail: SharedPluginDetail,
+  ): Promise<SharedPluginDetail> {
+    const link = detail.publicShare;
+    if (!link?.upToDate) return detail;
+    const [{ pluginShareLinkUpToDate }, { getPublicPluginShareSnapshot }] =
+      await Promise.all([
+        import('./workspace-template-authoring'),
+        import('../canopy-cloud/public-share-client'),
+      ]);
+    const upToDate = await pluginShareLinkUpToDate(link, () =>
+      getPublicPluginShareSnapshot(
+        detail.externalId,
+        AbortSignal.timeout(PUBLIC_LINK_PIN_READ_TIMEOUT_MS),
+      ),
+    );
+    return upToDate
+      ? detail
+      : { ...detail, publicShare: { ...link, upToDate } };
+  }
+
+  function sharedMutationParams(
+    request: SharedPluginCreateRequest,
+  ): Parameters<typeof daemonPluginSharedCreate>[0] {
+    return {
+      ref: request.ref,
+      name: request.name,
+      description: request.description,
+      shareScope: request.shareScope,
+      teamId: request.teamId,
+      organizationId: request.organizationId,
+    };
+  }
+
+  async function getSharedPluginViaDaemon(
+    remoteId: string,
+    gate: WindowGate,
+  ): Promise<SharedPluginDetail> {
+    const snapshot = resourceContextEnabled()
+      ? await resourceContextSnapshot()
+      : undefined;
+    const routed = await daemonPluginSharedGet(
+      { remoteId },
+      () => getSharedPlugin(remoteId),
+      gate,
+    );
+    if (!routed.routed) return routed.result;
+    const detail = parseRoutedSharedPluginDetail(routed.result);
+    if (snapshot !== undefined) {
+      await assertResourceContext({ owner: detail.owner });
+      await assertResourceContextSnapshot(snapshot);
+    }
+    return detail;
+  }
+
+  async function runClassifiedPluginMutation(
+    access: () => Promise<void>,
+    execute: () => Promise<
+      | { readonly routed: true; readonly result: unknown }
+      | { readonly routed: false; readonly result: SharedPluginDetail }
+    >,
+  ): Promise<IPCResult<SharedPluginDetail>> {
+    const outcome = await runClassifiedShare(async () => {
+      await withShareStage('access', async () => {
+        try {
+          await access();
+        } catch (error) {
+          throw toClassifiedShareError(error);
+        }
+      });
+      try {
+        const routed = await execute();
+        return routed.routed
+          ? parseRoutedSharedPluginDetail(routed.result)
+          : routed.result;
+      } catch (error) {
+        throw toClassifiedShareError(error);
+      }
+    });
+    return outcome.ok
+      ? { success: true, data: outcome.value }
+      : {
+          success: false,
+          error: toErrorMessage(outcome.error),
+          failure: outcome.failure,
+        };
+  }
+
   registerIpcHandler(
     PLUGINS_CHANNELS.SHARED_LIST,
     async (
-      _event,
+      event,
       request?: ListSharedPluginsRequest,
     ): Promise<IPCResult<ListSharedPluginsResponse>> => {
+      const gate = windowGate(event);
       try {
-        await assertSharedPluginsSupported();
+        await checkUnlessGated(gate);
+        let data: SharedPluginSummary[];
+        if (resourceContextEnabled()) {
+          data = await listSharedPlugins(
+            request ?? {},
+            async (lane, etag, inProcess) => {
+              try {
+                // Sends the lane's cached ETag; an older daemon that refuses
+                // `ifNoneMatch` is read once more without it.
+                return await routeSharedPluginLane(
+                  etag,
+                  async (conditional) => {
+                    const routed = await daemonPluginSharedList(
+                      {
+                        createdBy: request?.createdBy,
+                        query: request?.query,
+                        shareScope:
+                          lane.kind === 'personal' ? 'private' : 'organization',
+                        ...(lane.kind === 'organization'
+                          ? { organizationId: lane.organizationId }
+                          : {}),
+                        ...conditional,
+                      },
+                      inProcess,
+                      gate,
+                    );
+                    if (!routed.routed) {
+                      throw new SharedPluginLaneInProcessResult(routed.result);
+                    }
+                    return routed.result;
+                  },
+                );
+              } catch (error) {
+                // This lane was not daemon-routed: keep its in-process read.
+                if (error instanceof SharedPluginLaneInProcessResult) {
+                  return error.result;
+                }
+                throw error;
+              }
+            },
+            gate !== undefined,
+          );
+        } else {
+          const routed = await daemonPluginSharedList(
+            { createdBy: request?.createdBy, query: request?.query },
+            () => listSharedPlugins(request),
+            gate,
+          );
+          data = routed.routed
+            ? parseRoutedSharedPluginList(routed.result)
+            : routed.result;
+        }
         return {
           success: true,
-          data: {
-            serverId: CANOPY_CLOUD_SERVER_ID,
-            data: await listSharedPlugins(request),
-          },
+          data: { serverId: CANOPY_CLOUD_SERVER_ID, data },
         };
       } catch (error) {
         return { success: false, error: toErrorMessage(error) };
@@ -1250,15 +2218,18 @@ export function registerPluginHandlers(): void {
   registerIpcHandler(
     PLUGINS_CHANNELS.SHARED_GET,
     async (
-      _event,
+      event,
       request: SharedPluginGetRequest,
     ): Promise<IPCResult<SharedPluginDetail>> => {
+      const gate = windowGate(event);
       try {
         validateId(request.remoteId, 'remoteId');
-        await assertSharedPluginsSupported();
+        await checkUnlessGated(gate);
         return {
           success: true,
-          data: await getSharedPlugin(request.remoteId),
+          data: await withLocalPinFreshness(
+            await getSharedPluginViaDaemon(request.remoteId, gate),
+          ),
         };
       } catch (error) {
         return { success: false, error: toErrorMessage(error) };
@@ -1267,52 +2238,61 @@ export function registerPluginHandlers(): void {
   );
   registerIpcHandler(
     PLUGINS_CHANNELS.SHARED_CREATE,
-    async (
-      _event,
-      request: SharedPluginCreateRequest,
-    ): Promise<IPCResult<SharedPluginDetail>> => {
-      const outcome = await runClassifiedShare(async () => {
-        await withShareStage('access', assertSharedPluginsSupported);
-        return createSharedPlugin(request);
-      });
-      return outcome.ok
-        ? { success: true, data: outcome.value }
-        : {
-            success: false,
-            error: toErrorMessage(outcome.error),
-            failure: outcome.failure,
+    (event, request: SharedPluginCreateRequest) => {
+      const gate = windowGate(event, true);
+      return runClassifiedPluginMutation(
+        () => checkUnlessGated(gate),
+        async () => {
+          const reviewed: SharedPluginCreateRequest = {
+            ...request,
+            ref: await reviewedRequestRef(request),
           };
+          return daemonPluginSharedCreate(
+            sharedMutationParams(reviewed),
+            () => createSharedPlugin(reviewed),
+            gate,
+          );
+        },
+      );
     },
   );
   registerIpcHandler(
     PLUGINS_CHANNELS.SHARED_UPDATE,
-    async (
-      _event,
-      request: SharedPluginUpdateRequest,
-    ): Promise<IPCResult<SharedPluginDetail>> => {
-      const outcome = await runClassifiedShare(async () => {
-        await withShareStage('access', async () => {
+    (event, request: SharedPluginUpdateRequest) => {
+      const gate = windowGate(event, true);
+      return runClassifiedPluginMutation(
+        async () => {
           validateId(request.remoteId, 'remoteId');
-          await assertSharedPluginsSupported();
-        });
-        return updateSharedPlugin(request);
-      });
-      return outcome.ok
-        ? { success: true, data: outcome.value }
-        : {
-            success: false,
-            error: toErrorMessage(outcome.error),
-            failure: outcome.failure,
+          await checkUnlessGated(gate);
+        },
+        async () => {
+          const reviewed: SharedPluginUpdateRequest = {
+            ...request,
+            ref: await reviewedRequestRef(request),
           };
+          return daemonPluginSharedUpdate(
+            { remoteId: reviewed.remoteId, ...sharedMutationParams(reviewed) },
+            () => updateSharedPlugin(reviewed),
+            daemonWriteAccessGuard(reviewed.remoteId, gate, true),
+            gate,
+          );
+        },
+      );
     },
   );
   registerIpcHandler(
     PLUGINS_CHANNELS.SHARED_DELETE,
-    async (_event, request: SharedPluginDeleteRequest): Promise<IPCResult> => {
+    async (event, request: SharedPluginDeleteRequest): Promise<IPCResult> => {
+      const gate = windowGate(event);
       try {
         validateId(request.remoteId, 'remoteId');
-        await assertSharedPluginsSupported();
-        await deleteSharedPlugin(request.remoteId);
+        await checkUnlessGated(gate);
+        await daemonPluginSharedDelete(
+          { remoteId: request.remoteId },
+          () => deleteSharedPlugin(request.remoteId),
+          daemonWriteAccessGuard(request.remoteId, gate),
+          gate,
+        );
         return { success: true };
       } catch (error) {
         return { success: false, error: toErrorMessage(error) };
@@ -1322,15 +2302,24 @@ export function registerPluginHandlers(): void {
   registerIpcHandler(
     PLUGINS_CHANNELS.SHARED_PUBLIC_PUBLISH,
     async (
-      _event,
+      event,
       remoteId: string,
     ): Promise<IPCResult<SharedPluginPublicShareInfo>> => {
+      const gate = windowGate(event);
       try {
         validateId(remoteId, 'remoteId');
-        await assertSharedPluginsSupported();
+        await checkUnlessGated(gate);
+        const routed = await daemonPluginSharedPublishToPublic(
+          { remoteId },
+          () => publishPluginPublicShare(remoteId),
+          daemonWriteAccessGuard(remoteId, gate),
+          gate,
+        );
         return {
           success: true,
-          data: await publishPluginPublicShare(remoteId),
+          data: routed.routed
+            ? parseRoutedSharedPluginPublicShare(routed.result)
+            : routed.result,
         };
       } catch (error) {
         return { success: false, error: toErrorMessage(error) };
@@ -1339,11 +2328,17 @@ export function registerPluginHandlers(): void {
   );
   registerIpcHandler(
     PLUGINS_CHANNELS.SHARED_PUBLIC_REVOKE,
-    async (_event, remoteId: string): Promise<IPCResult> => {
+    async (event, remoteId: string): Promise<IPCResult> => {
+      const gate = windowGate(event);
       try {
         validateId(remoteId, 'remoteId');
-        await assertSharedPluginsSupported();
-        await revokePluginPublicShare(remoteId);
+        await checkUnlessGated(gate);
+        await daemonPluginSharedRevokePublic(
+          { remoteId },
+          () => revokePluginPublicShare(remoteId),
+          daemonWriteAccessGuard(remoteId, gate),
+          gate,
+        );
         return { success: true };
       } catch (error) {
         return { success: false, error: toErrorMessage(error) };

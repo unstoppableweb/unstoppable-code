@@ -301,6 +301,28 @@ export function attachProjectPipelineRemoteMetadata(
   return hydrated;
 }
 
+/**
+ * Read the recorded author-side link for one project definition, without
+ * reconciling the catalog. Only the exact path in the same project root
+ * matches; rename migration and identity refresh stay with discovery, so a
+ * single read can never move another file's link (CAN-10127). A damaged
+ * catalog or an unreadable root reads as no link, as in discovery.
+ */
+export function readProjectPipelineRemoteMetadata(
+  filePath: string,
+  projectRootPath: string,
+): ShareRemoteMetadata | undefined {
+  try {
+    const link =
+      readProjectPipelineShareLinks()[projectPipelineShareLinkKey(filePath)];
+    if (!link || link.rootIdentity !== filesystemIdentity(projectRootPath))
+      return undefined;
+    return { ...link.remote };
+  } catch {
+    return undefined;
+  }
+}
+
 /** Clear every project definition linked to a deleted cloud share. */
 export function clearProjectPipelineRemoteMetadataByRemoteId(
   remoteId: string,

@@ -11,7 +11,11 @@ import type {
 } from '@/hooks/useUnifiedTableData';
 import { parseGitHubRepo } from '@/lib/format';
 import { brandText } from '@/lib/brand';
-import { normalizeGitHubRepoRef } from '@canopy/execution-engine/plugin-refs';
+import {
+  listedPluginName,
+  normalizeGitHubRepoRef,
+  sharedPluginRow,
+} from '@canopy/execution-engine/plugin-refs';
 import type { EditableCollectionItem } from '@/lib/sharedCollections';
 
 const SHARED_ROW_KEY_PREFIX = '__shared-collection-item__:';
@@ -103,8 +107,10 @@ function findCatalogKeyForItem(
             )
           : findGitHubMarketplace(marketplaces, item.marketplace.repo);
       if (!matchedMarketplace) return null;
-      const matchedPlugin = matchedMarketplace.plugins.find(
-        (plugin) => plugin.name === item.pluginName,
+      // By its listed name, or an older share's own name (CAN-10032).
+      const matchedPlugin = sharedPluginRow(
+        matchedMarketplace.plugins,
+        item.pluginName,
       );
       if (!matchedPlugin) return null;
       return `${matchedPlugin.marketplaceId}/${matchedPlugin.name}`;
@@ -304,6 +310,8 @@ export function buildItemForCatalogRow(
       (entry) => entry.id === plugin.marketplaceId,
     );
     if (!marketplace) return null;
+    // Named as its marketplace lists it (CAN-10032).
+    const listedName = listedPluginName(plugin).trim() || plugin.name;
     if (
       marketplace.builtIn === true ||
       isBuiltInPluginMarketplaceId(marketplace.id)
@@ -311,7 +319,7 @@ export function buildItemForCatalogRow(
       return {
         kind: 'external_plugin',
         marketplace: { type: 'builtin', id: 'app' },
-        pluginName: plugin.name,
+        pluginName: listedName,
       };
     }
     const parsedRepo = parseGitHubRepo(marketplace.sourceUrl);
@@ -319,7 +327,7 @@ export function buildItemForCatalogRow(
     return {
       kind: 'external_plugin',
       marketplace: { type: 'github', repo: normalizeGitHubRepoRef(parsedRepo) },
-      pluginName: plugin.name,
+      pluginName: listedName,
     };
   }
   return null;

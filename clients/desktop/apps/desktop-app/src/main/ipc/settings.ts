@@ -12,7 +12,7 @@ import {
   unwrapGitHubCredentialStateResetOutcome,
 } from '../lib/github-credential-state-reset-outcome';
 import { createAppError } from '@canopy/protocol/app-errors';
-import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import {
   classifyFetchFailure,
   classifySystemError,
@@ -33,11 +33,15 @@ import { dirname } from 'node:path';
 import { parseLinearIdentifier } from '@canopy/desktop-shared/lib/create-from-reference';
 import { parseLinearIssueSearchQuery } from '@canopy/protocol/reference-previews';
 import { BRAND } from '@canopy/brand/current';
+import { parseCanopyCloudSignInRequest } from '../canopy-cloud/sign-in-request';
 import {
   IPC_CHANNELS,
   type AgentProviderAuthStatus,
   type CanopyCloudAccountPublicState,
   type CanopyCloudAiCreditsState,
+  type CanopyCloudSignInMethods,
+  type CanopyCloudSignInRequest,
+  type CanopyCloudSignInResult,
   type SecureStorageRecheckResult,
   type CanopyCloudEntitlementsState,
   type CloudDigestPreferences,
@@ -66,6 +70,7 @@ import {
   normalizeModelGatewayBaseUrl,
   type CanopyAccountResponse,
 } from '@canopy/protocol/canopy-server';
+import { accountSignInStepSignsIn } from '@canopy/protocol/canopy-server/desktop-sign-in';
 import { MEMORY_SEARCH_CAPABILITY } from '@canopy/protocol/memory';
 import type {
   AiCreditsBalance,
@@ -106,8 +111,6 @@ import { invalidateGitHubRepoListCache } from '../lib/github-repo-listing';
 import { invalidatePullRequestListingCache } from '../lib/github-pr-listing';
 import { resetGitHubPullRequestReadModel } from '../lib/github-pr-read-model';
 import { resetGitHubMergeQueueReadModel } from '../lib/github-merge-queue-read-model';
-import { getSharedContainerReconciliationService } from '../shared-containers/reconciliation-service';
-import { organizationSnapshotTransition } from '../shared-containers/organization-snapshot-transition';
 import {
   getCanopyCloudBaseUrl,
   isCloudOffInLocalOnlyBuild,
@@ -241,6 +244,8 @@ import {
   authorizeModelGatewayCredential,
   clearModelGatewayCredential,
   clearModelGatewayCredentialsForEndpoint,
+  clearModelGatewayCredentialsForRemovedGateway,
+  defaultModelGatewayId,
   GatewayCredentialAccountChangedError,
   GatewayCredentialAuthorizationUnavailableError,
   GatewayCredentialStorageUnavailableError,
@@ -264,6 +269,7 @@ import {
 import { isModelGatewayUsedOnThisComputer } from '../lib/model-gateway-device-use';
 import { normalizeUuid } from '@canopy/protocol/workspace-owner';
 import { broadcastModelRegistryUpdated } from '../models/model-registry';
+import { invalidateModelGatewaySessions } from '@canopy/core-runtime/node/agent/session';
 
 const CANOPY_CLOUD_REQUEST_TIMEOUT_MS = 15_000;
 const CLOUD_DISPLAY_NAME = `${BRAND.displayName} Cloud`;
@@ -282,6 +288,7 @@ type DesktopCanopyServerStatus = CanopyServerStatus & {
   organizationsRefreshed?: boolean;
   personalOrganizationId?: string | null;
   personalModelGateway?: CanopyAccountResponse['personalModelGateway'];
+  personalModelGateways?: CanopyAccountResponse['personalModelGateways'];
   personalModelGatewayEnforcementUnavailable?: boolean;
   personalModelGatewayConfig?: CanopyAccountResponse['personalModelGatewayConfig'];
   organizationModelGatewayConfigs?: CanopyAccountResponse['organizationModelGatewayConfigs'];
@@ -924,22 +931,9 @@ async function reprobeAndApplyAccountSnapshot(
     account: status.account,
     updatedAt: new Date().toISOString(),
   };
-  const organizationIds = status.organizations.map(
-    (organization) => organization.id,
-  );
   const saveResult = await saveCanopyCloudAccountIfUnchanged(
     nextAccount,
     entry,
-    // Only a well-formed authenticated organization array is conclusive
-    // evidence for authorization loss. Run removed-organization cleanup and
-    // persistence inside the matched account-store operation so a stale probe
-    // can neither purge a replacement identity nor resurrect its credential.
-    status.organizationsRefreshed
-      ? organizationSnapshotTransition(
-          organizationIds,
-          status.personalOrganizationId,
-        )
-      : undefined,
     sessionProbe,
     status.organizationsRefreshed === true,
   );
@@ -1634,9 +1628,7 @@ export async function disconnectCanopyCloudAccount(): Promise<CanopyCloudAccount
   let relayDeviceId: string | null = null;
   const clearResult = await clearCanopyCloudAccountUnlessGuest(
     async (persist) => {
-      await getSharedContainerReconciliationService().withReplicaPurgeFence(
-        persist,
-      );
+      await persist();
       relayDeviceId = await readSavedRelayDeviceId('disconnect');
       await applyLocalCloudIdentityTeardown(`${CLOUD_DISPLAY_NAME} disconnect`);
     },
@@ -1691,9 +1683,7 @@ async function applyLocalCloudIdentityTeardown(reason: string): Promise<void> {
 }
 
 async function resetUnreadableCloudAccount(): Promise<ResetUnreadableCanopyCloudAccountResult> {
-  const result = await resetUnreadableCanopyCloudAccount((persist) =>
-    getSharedContainerReconciliationService().withReplicaPurgeFence(persist),
-  );
+  const result = await resetUnreadableCanopyCloudAccount();
   // A prior recovery attempt may have renamed the credential successfully and
   // then failed during local teardown. Its retry observes an absent file and
   // returns `not-needed`; repeat the idempotent teardown for that conclusive
@@ -1841,11 +1831,20 @@ async function probeModelGatewayCredential(
   input: ModelGatewayCredentialInput,
   signal?: AbortSignal,
 ): Promise<ModelGatewayCredentialProbe> {
-  await authorizeModelGatewayCredential(input.organizationId, input.baseUrl);
+  await authorizeModelGatewayCredential(
+    input.organizationId,
+    input.baseUrl,
+    input.gatewayId,
+  );
   // The key leaves only for a caller still waiting.
   signal?.throwIfAborted();
   const kind =
-    input.kind ?? currentModelGatewayKind(input.organizationId, input.baseUrl);
+    input.kind ??
+    currentModelGatewayKind(
+      input.organizationId,
+      input.baseUrl,
+      input.gatewayId,
+    );
   const result = await probeModelGateway({
     baseUrl: input.baseUrl,
     apiKey: input.apiKey,
@@ -1970,14 +1969,27 @@ export function enqueueModelGatewayCredentialSave<T>(
   return result;
 }
 
+/**
+ * The scope a key's reads, saves and generations belong to: the account,
+ * the organization and, for a gateway other than the default, the gateway
+ * (CAN-10012), so one gateway's save never supersedes another's read. The
+ * default's id counts as no id, so naming it or not reaches one scope.
+ */
 async function readGatewayConnectionScope(
   organizationId: string,
+  gatewayId?: string,
 ): Promise<string | null> {
   try {
     const account = await loadCanopyCloudAccount();
+    const named =
+      gatewayId === undefined ||
+      gatewayId === defaultModelGatewayId(account, organizationId)
+        ? undefined
+        : gatewayId;
     return JSON.stringify([
       account?.account?.id.trim() ?? null,
       organizationId,
+      ...(named ? [named] : []),
     ]);
   } catch {
     // Analytics must not affect credential reads or durable saves.
@@ -1993,10 +2005,11 @@ async function observeGatewayConnection(
   via: 'read' | 'in_app',
   baselineOnly = false,
   readGeneration?: number,
+  gatewayId?: string,
 ): Promise<void> {
   if (
     scope === null ||
-    scope !== (await readGatewayConnectionScope(organizationId)) ||
+    scope !== (await readGatewayConnectionScope(organizationId, gatewayId)) ||
     (readGeneration !== undefined &&
       readGeneration !== gatewayCredentialSaveGeneration(scope))
   )
@@ -2042,20 +2055,29 @@ async function saveModelGatewayCredentialSteps(
   progress: ModelGatewayCredentialSaveProgress,
 ): Promise<ModelGatewayCredentialSaveSettlement> {
   options.signal?.throwIfAborted();
+  const { gatewayId } = input;
   const authorized = await authorizeModelGatewayCredential(
     input.organizationId,
     input.baseUrl,
+    gatewayId,
   );
   if (
     options.expectedAccountId !== undefined &&
     authorized.accountId !== options.expectedAccountId
   )
     throw new GatewayCredentialAccountChangedError('Gateway account changed');
-  const scope = await readGatewayConnectionScope(input.organizationId);
+  const scope = await readGatewayConnectionScope(
+    input.organizationId,
+    gatewayId,
+  );
   const readGeneration = gatewayCredentialSaveGeneration(scope);
   let previous: Awaited<ReturnType<typeof loadModelGatewayCredential>> = null;
   try {
-    previous = await loadModelGatewayCredential(input.organizationId);
+    previous = await loadModelGatewayCredential(
+      input.organizationId,
+      undefined,
+      gatewayId,
+    );
     await observeGatewayConnection(
       input.organizationId,
       scope,
@@ -2066,6 +2088,7 @@ async function saveModelGatewayCredentialSteps(
       'read',
       previous?.validated === undefined,
       readGeneration,
+      gatewayId,
     );
   } catch {
     // Analytics baseline collection must not block replacing an unreadable key.
@@ -2082,6 +2105,7 @@ async function saveModelGatewayCredentialSteps(
       apiKey: '',
       expectedAccountId: authorized.accountId,
       baseUrlAtSave: normalizedInput.baseUrl,
+      ...(gatewayId ? { gatewayId } : {}),
     });
     progress.writing = false;
     advanceGatewayCredentialSaveGeneration(scope);
@@ -2091,8 +2115,11 @@ async function saveModelGatewayCredentialSteps(
       '',
       normalizedInput.baseUrl,
       'in_app',
+      false,
+      undefined,
+      gatewayId,
     );
-    await afterModelGatewayCredentialChanged(input.organizationId);
+    await afterModelGatewayCredentialChanged(input.organizationId, gatewayId);
     return {
       result: { organizationId: input.organizationId, action: 'cleared' },
       legacy: { valid: false, error: null },
@@ -2115,6 +2142,7 @@ async function saveModelGatewayCredentialSteps(
   progress.writing = true;
   await saveModelGatewayCredential({
     organizationId: input.organizationId,
+    ...(gatewayId ? { gatewayId } : {}),
     apiKey: input.apiKey,
     expectedAccountId: authorized.accountId,
     signal: options.signal,
@@ -2143,6 +2171,9 @@ async function saveModelGatewayCredentialSteps(
       input.apiKey.trim(),
       normalizedInput.baseUrl,
       'in_app',
+      false,
+      undefined,
+      gatewayId,
     );
   else
     recordProviderConnectionFailure(
@@ -2150,7 +2181,7 @@ async function saveModelGatewayCredentialSteps(
       'api_key',
       probe.rejected ? 'authentication' : 'network',
     );
-  await afterModelGatewayCredentialChanged(input.organizationId);
+  await afterModelGatewayCredentialChanged(input.organizationId, gatewayId);
   return {
     result: {
       organizationId: input.organizationId,
@@ -2168,6 +2199,7 @@ async function saveModelGatewayCredentialSteps(
  */
 export async function afterModelGatewayCredentialChanged(
   organizationId: string,
+  gatewayId?: string,
 ): Promise<void> {
   try {
     // A personal gateway's models show only once this computer has its key.
@@ -2176,12 +2208,14 @@ export async function afterModelGatewayCredentialChanged(
     // The registry catches up on the next account refresh.
   }
   try {
-    const { invalidateModelGatewaySessions } =
-      await import('../agents/session-manager');
+    // Only that gateway's sessions: another gateway's key didn't change.
     await invalidateModelGatewaySessions(
       organizationId,
       'model-gateway-credential-changed',
-      { activeTurnPolicy: 'preserve' },
+      {
+        activeTurnPolicy: 'preserve',
+        ...(gatewayId ? { gatewayId } : {}),
+      },
     );
   } catch (error) {
     process.stderr.write(
@@ -2212,20 +2246,45 @@ export async function clearModelGatewayCredentialForRemovedGateway(
   organizationId: string,
   expectedAccountId: string,
   staleBaseUrlFingerprint?: string,
+  /**
+   * The one gateway of the owner that was removed or moved (CAN-10012);
+   * omitted clears every key of the organization.
+   */
+  gateway?: {
+    gatewayId: string;
+    wasDefault?: boolean;
+    /** Gone from its owner's list: every key of it goes, at any URL. */
+    removed?: boolean;
+  },
 ): Promise<boolean> {
+  const gatewayId = gateway?.gatewayId;
   return enqueueModelGatewayCredentialSave(organizationId, async () => {
-    if (staleBaseUrlFingerprint !== undefined) {
+    if (gateway?.removed) {
+      const scope = await readGatewayConnectionScope(organizationId, gatewayId);
+      const cleared = await clearModelGatewayCredentialsForRemovedGateway({
+        accountId: expectedAccountId,
+        organizationId,
+        gatewayId: gateway.gatewayId,
+      });
+      // Fence a connect for the gone gateway that started before the clear.
+      if (cleared) advanceGatewayCredentialSaveGeneration(scope);
+      if (!cleared) return true;
+    } else if (staleBaseUrlFingerprint !== undefined) {
       const cleared = await clearModelGatewayCredentialsForEndpoint({
         accountId: expectedAccountId,
         organizationId,
         baseUrlFingerprint: staleBaseUrlFingerprint,
+        ...(gateway
+          ? { gatewayId: gateway.gatewayId, wasDefault: gateway.wasDefault }
+          : {}),
       });
       if (!cleared) return true;
     } else {
-      const scope = await readGatewayConnectionScope(organizationId);
+      const scope = await readGatewayConnectionScope(organizationId, gatewayId);
       const result = await clearModelGatewayCredential(
         organizationId,
         expectedAccountId,
+        gatewayId,
       );
       if (result === 'unauthorized') {
         logMainProcessWarn(
@@ -2239,13 +2298,28 @@ export async function clearModelGatewayCredentialForRemovedGateway(
       advanceGatewayCredentialSaveGeneration(scope);
       if (result === 'nothing-to-clear') return true;
     }
-    await afterModelGatewayCredentialChanged(organizationId);
+    await afterModelGatewayCredentialChanged(organizationId, gatewayId);
+    broadcastModelGatewayCredentialChanged(organizationId, gatewayId);
+    return true;
+  });
+}
+
+/** Tell every window a gateway key changed; `gatewayId` names which one. */
+export function broadcastModelGatewayCredentialChanged(
+  organizationId: string,
+  gatewayId?: string,
+): void {
+  if (gatewayId)
+    sendToAllWindows(
+      IPC_CHANNELS.modelGatewayCredentialChanged,
+      organizationId,
+      gatewayId,
+    );
+  else
     sendToAllWindows(
       IPC_CHANNELS.modelGatewayCredentialChanged,
       organizationId,
     );
-    return true;
-  });
 }
 
 async function searchLinearIssues(
@@ -2489,16 +2563,6 @@ export async function saveCanopyCloudApiKeyForWindow(request: {
     saveResult = await saveManualCanopyCloudAccount(
       nextAccount,
       previousAccount,
-      (persist) =>
-        getSharedContainerReconciliationService().withReplicaPurgeFence(
-          persist,
-        ),
-      status.organizationsRefreshed
-        ? organizationSnapshotTransition(
-            status.organizations.map((organization) => organization.id),
-            status.personalOrganizationId,
-          )
-        : undefined,
     );
   } catch (error) {
     const secureStorageFailure = getSecureStorageFailure(error);
@@ -2550,6 +2614,43 @@ export async function startCanopyCloudOAuthLoginForWindow(): Promise<{
   account: CanopyCloudAccountPublicState;
   guestDataMerged?: boolean;
 }> {
+  const result = await runCanopyCloudSignInForWindow({ method: 'browser' });
+  // The legacy browser login only ever signs in or throws.
+  if (result.outcome !== 'signed_in') {
+    throw new Error('OAuth login did not complete.');
+  }
+  return {
+    status: result.status,
+    account: result.account,
+    ...(result.guestDataMerged === undefined
+      ? {}
+      : { guestDataMerged: result.guestDataMerged }),
+  };
+}
+
+/**
+ * The account a sign-in started from, kept while its second factor waits.
+ * Guest mints resume during that wait, so the two-factor step's own snapshot
+ * could name a different guest than the one whose ticket the flow carries.
+ */
+let twoFactorSignInPreviousAccount: CanopyCloudAccountEntry | null = null;
+
+/**
+ * One in-app account screen step (CAN-10018), wrapped in the same sign-in
+ * preparation as the browser login: guest mints pause, a guest is linked with
+ * a single-use ticket, and a completed sign-in rebinds the guest's local
+ * Ledger scopes, revokes the replaced desktop key, and refreshes flag context.
+ * Steps that cannot sign anyone in (sign-up, verification, reset requests)
+ * skip the preparation entirely.
+ */
+export async function runCanopyCloudSignInForWindow(
+  request: CanopyCloudSignInRequest,
+): Promise<CanopyCloudSignInResult> {
+  if (!accountSignInStepSignsIn(request)) {
+    const { runCanopyCloudDirectStep } =
+      await import('../canopy-cloud/oauth-login');
+    return runCanopyCloudDirectStep(request);
+  }
   const preparation = new AbortController();
   pendingOAuthPreparation?.abort();
   pendingOAuthPreparation = preparation;
@@ -2587,6 +2688,7 @@ export async function startCanopyCloudOAuthLoginForWindow(): Promise<{
     if (previousRead.status !== 'ok') {
       if (!previousRead.secureStorageFailure) throw previousRead.error;
       return {
+        outcome: 'signed_in',
         status: failedCanopyCloudStatus(
           CANOPY_CLOUD_STORAGE_UNAVAILABLE_ERROR,
           previousRead.secureStorageFailure,
@@ -2598,15 +2700,21 @@ export async function startCanopyCloudOAuthLoginForWindow(): Promise<{
         ),
       };
     }
-    const previousAccount = previousRead.entry;
+    // A second factor finishes the sign-in that the first step started from.
+    const previousAccount =
+      request.method === 'two-factor' && twoFactorSignInPreviousAccount
+        ? twoFactorSignInPreviousAccount
+        : previousRead.entry;
+    if (request.method !== 'two-factor') twoFactorSignInPreviousAccount = null;
     signal.throwIfAborted();
     assertCanopyCloudStorageAvailable();
     // CAN-934: when signing in while holding a guest credential, mint a
     // single-use link ticket so the token exchange re-owns the guest's data
     // onto the real user. Best-effort — a failure here fails open (sign-in
-    // proceeds with no merge).
+    // proceeds with no merge). A second factor finishes a sign-in whose ticket
+    // was already presented, so it mints none.
     let guestLinkTicket: string | null = null;
-    if (isGuestAccount(previousAccount)) {
+    if (isGuestAccount(previousAccount) && request.method !== 'two-factor') {
       try {
         guestLinkTicket = await awaitOAuthPreparation(
           guestAuth.requestGuestLinkTicket(),
@@ -2619,16 +2727,35 @@ export async function startCanopyCloudOAuthLoginForWindow(): Promise<{
         );
       }
     }
-    const { startCanopyCloudOAuthLogin } = await awaitOAuthPreparation(
+    const oauth = await awaitOAuthPreparation(
       import('../canopy-cloud/oauth-login'),
       signal,
     );
     signal.throwIfAborted();
-    // Transfer cancellation ownership to the loopback flow synchronously.
+    // Transfer cancellation ownership to the login flow synchronously.
     if (pendingOAuthPreparation === preparation) {
       pendingOAuthPreparation = null;
     }
-    const response = await startCanopyCloudOAuthLogin({ guestLinkTicket });
+    const response =
+      request.method === 'browser'
+        ? await oauth.startCanopyCloudSignIn({ guestLinkTicket })
+        : request.method === 'provider'
+          ? await oauth.startCanopyCloudSignIn({
+              guestLinkTicket,
+              provider: request.provider,
+            })
+          : request.method === 'two-factor'
+            ? await oauth.completeCanopyCloudTwoFactor(request.code)
+            : await oauth.runCanopyCloudDirectStep(request, {
+                guestLinkTicket,
+              });
+    if (response.outcome === 'two_factor_required') {
+      twoFactorSignInPreviousAccount = previousAccount;
+    }
+    if (response.outcome !== 'signed_in') {
+      return response;
+    }
+    twoFactorSignInPreviousAccount = null;
     invalidateMobileActivationCache();
     if (response.guestDataMerged === false) {
       // The sign-in succeeded but the guest's work stayed on the guest account.
@@ -2661,6 +2788,7 @@ export async function startCanopyCloudOAuthLoginForWindow(): Promise<{
     if (!secureStorageFailure) throw error;
     const account = await loadCanopyCloudAccountPublicState();
     return {
+      outcome: 'signed_in',
       status: failedCanopyCloudStatus(
         CANOPY_CLOUD_STORAGE_UNAVAILABLE_ERROR,
         secureStorageFailure,
@@ -2673,6 +2801,13 @@ export async function startCanopyCloudOAuthLoginForWindow(): Promise<{
     }
     releaseGuestMints?.();
   }
+}
+
+/** Methods the connected server offers the account screen (CAN-10018). */
+export async function getCanopyCloudSignInMethodsForWindow(): Promise<CanopyCloudSignInMethods> {
+  const { fetchCanopyCloudSignInMethods } =
+    await import('../canopy-cloud/oauth-login');
+  return fetchCanopyCloudSignInMethods();
 }
 
 /** Cancels the pending browser sign-in, shared with App Advisor (CAN-6008). */
@@ -2847,6 +2982,7 @@ export function registerSettingsHandlers(runtime: {
       _event,
       organizationId: string,
       expectedBaseUrl?: string,
+      gatewayIdInput?: unknown,
     ): Promise<ModelGatewayCredentialState> => {
       if (
         expectedBaseUrl !== undefined &&
@@ -2854,7 +2990,13 @@ export function registerSettingsHandlers(runtime: {
       ) {
         throw new Error('Invalid AI gateway endpoint.');
       }
-      const scope = await readGatewayConnectionScope(organizationId);
+      const gatewayId =
+        gatewayIdInput === undefined || gatewayIdInput === null
+          ? undefined
+          : (normalizeUuid(gatewayIdInput) ?? undefined);
+      if (gatewayIdInput != null && gatewayId === undefined)
+        throw new Error('Invalid AI gateway.');
+      const scope = await readGatewayConnectionScope(organizationId, gatewayId);
       const readGeneration = gatewayCredentialSaveGeneration(scope);
       let record: Awaited<ReturnType<typeof loadModelGatewayCredential>> = null;
       let keyForOtherUrl = false;
@@ -2864,10 +3006,11 @@ export function registerSettingsHandlers(runtime: {
         record = await loadModelGatewayCredential(
           organizationId,
           expectedBaseUrl,
+          gatewayId,
         );
         keyForOtherUrl =
           !record?.apiKey.trim() &&
-          (await hasModelGatewayCredential(organizationId));
+          (await hasModelGatewayCredential(organizationId, gatewayId));
         // An opt-out yields to "Use only my AI gateway", which keeps the
         // gateway routing here.
         notUsedOnThisComputer =
@@ -2885,6 +3028,7 @@ export function registerSettingsHandlers(runtime: {
           'read',
           record?.validated === undefined,
           readGeneration,
+          gatewayId,
         );
       } catch (error) {
         // Secure storage being unavailable is a renderable state, not an IPC
@@ -2901,6 +3045,7 @@ export function registerSettingsHandlers(runtime: {
       }
       return {
         organizationId,
+        ...(gatewayId ? { gatewayId } : {}),
         apiKey: record?.apiKey ?? '',
         baseUrlAtSave: record?.baseUrlAtSave ?? '',
         updatedAt: record?.updatedAt,
@@ -2934,29 +3079,49 @@ export function registerSettingsHandlers(runtime: {
     IPC_CHANNELS.modelGatewaySaveCredential,
     async (
       _event,
-      input: ModelGatewayCredentialInput,
-    ): Promise<ModelGatewayCredentialValidation> =>
-      enqueueModelGatewayCredentialSave(input.organizationId, async () => {
-        try {
-          return await withProviderConnectionAttempt(
-            'model_gateway',
-            'api_key',
-            undefined,
-            async () =>
-              legacyModelGatewayCredentialSave(
-                await saveModelGatewayCredentialInOrder(input),
-              ),
-          );
-        } catch (error) {
-          const secureStorageFailure = getSecureStorageFailure(error);
-          if (!secureStorageFailure) throw error;
-          return {
-            valid: false,
-            error: formatErrorMessage(error),
-            secureStorageFailure,
-          };
-        }
-      }),
+      rawInput: ModelGatewayCredentialInput,
+    ): Promise<ModelGatewayCredentialValidation> => {
+      // The same id rule as a load, so a save never lands in a slot no load
+      // reads.
+      const gatewayId =
+        rawInput.gatewayId === undefined
+          ? undefined
+          : (normalizeUuid(rawInput.gatewayId) ?? undefined);
+      if (rawInput.gatewayId !== undefined && gatewayId === undefined)
+        throw new Error('Invalid AI gateway.');
+      // An allowlist: this channel also reaches a Remote Control tunnel.
+      const input: ModelGatewayCredentialInput = {
+        organizationId: rawInput.organizationId,
+        baseUrl: rawInput.baseUrl,
+        apiKey: rawInput.apiKey,
+        ...(rawInput.kind === undefined ? {} : { kind: rawInput.kind }),
+        ...(gatewayId ? { gatewayId } : {}),
+      };
+      return enqueueModelGatewayCredentialSave(
+        input.organizationId,
+        async () => {
+          try {
+            return await withProviderConnectionAttempt(
+              'model_gateway',
+              'api_key',
+              undefined,
+              async () =>
+                legacyModelGatewayCredentialSave(
+                  await saveModelGatewayCredentialInOrder(input),
+                ),
+            );
+          } catch (error) {
+            const secureStorageFailure = getSecureStorageFailure(error);
+            if (!secureStorageFailure) throw error;
+            return {
+              valid: false,
+              error: formatErrorMessage(error),
+              secureStorageFailure,
+            };
+          }
+        },
+      );
+    },
   );
 
   registerIpcHandler(
@@ -3220,6 +3385,16 @@ export function registerSettingsHandlers(runtime: {
 
   registerIpcHandler(IPC_CHANNELS.settingsStartCanopyCloudOAuthLogin, () =>
     startCanopyCloudOAuthLoginForWindow(),
+  );
+
+  registerIpcHandler(IPC_CHANNELS.settingsCanopyCloudSignInMethods, () =>
+    getCanopyCloudSignInMethodsForWindow(),
+  );
+
+  registerIpcHandler(
+    IPC_CHANNELS.settingsCanopyCloudSignInStep,
+    async (_event, request: unknown): Promise<CanopyCloudSignInResult> =>
+      runCanopyCloudSignInForWindow(parseCanopyCloudSignInRequest(request)),
   );
 
   registerIpcHandler(

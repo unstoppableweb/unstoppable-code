@@ -27,13 +27,24 @@
  *   the share is reviewed again. The pending import is that account's.
  *   A review is checked again once everything it awaited is in, so a
  *   switch meanwhile returns no document.
- * - Rule N (no install): Add never installs, downloads or registers
- *   anything: no skill, no plugin, no marketplace.
- * - Rule M (no plugin catalog): neither the review nor Add reads this
- *   computer's plugin catalog, so no marketplace is refreshed, added or
- *   updated. The review lists the shared plugins from the document alone,
- *   and Add saves no plugin selections: the copy works without them, and
- *   the person picks them in Bot settings. Matching and install: CAN-9774.
+ * - Rule N (install only what was reviewed and ticked, CAN-9774): Add
+ *   installs nothing unless the request carries `installMissing.install`,
+ *   and then only the reviewed refs still missing right before the install,
+ *   after the copy is checked and the account is checked again. A failed
+ *   install never fails the Add or removes the Bot; it is reported.
+ *   "Open it" (`openBotId`, CAN-10048) installs the same way for a copy
+ *   you have, and writes nothing to it.
+ * - Rule M (cached catalog only, CAN-9774): the review and Add read this
+ *   computer's plugins and skills only through `resolvePlugins`, which reads
+ *   the cached catalog and refreshes, adds or updates nothing. Without
+ *   `installMissing` (an older modal) nothing is read and no plugin
+ *   selections are saved, as before.
+ * - Rule C (consent is the reviewed set, CAN-9774): with `install`, the set
+ *   missing at Add must equal the reviewed set, or Add is refused with
+ *   `plugins_changed` before any write. Selections are added (never
+ *   replacing the person's own) for the shared refs present after the
+ *   installs, except any whose install this Add saw fail, in the same
+ *   fenced write as the provenance.
  * - Rule A (archived copies): a copy added from the share counts whether
  *   it is active or archived. The check reads every copy's provenance, and
  *   a read failure refuses rather than reading as no copy.
@@ -57,11 +68,39 @@
  * - Rule S (a pending import blocks every new create): while a pending
  *   import can be resumed for a cloud Bot, every Add for it, plain or
  *   "Add another copy", finishes exactly that Bot and returns it, marked
- *   `finishedEarlierAdd`. No new create runs and no new key is made, so a
+ *   `finishedEarlierAdd`. ("Open it", `openBotId`, is not an Add and
+ *   leaves it as it is.) No new create runs and no new key is made, so a
  *   retry of an unfinished "Add another copy" makes no second Bot. A Bot
  *   is returned only once its pending import is gone; until then the Add
  *   is "not finished" and the record stays. The review reports it
  *   (`pendingImport`), and the modal offers only Finish adding.
+ * - Routines (CAN-9833): each shared chat routine is added off and held for
+ *   review, after the instructions and before the provenance, each create
+ *   fenced as the reader. Every attempt of an Add repeats the step: a
+ *   routine is found by this Add's key, so none is added twice, and nothing
+ *   is deleted. A replay onto a finished copy and an existing copy add none.
+ * - Workflow routines (CAN-9550 slice 3): each is added in the same step,
+ *   held, as a user pipeline its routine owns
+ *   (`bot-workflow-routine-install.ts`), every write fenced as the reader.
+ * - Rule R (receipt, CAN-9652): a finished Add leaves a receipt (its request
+ *   key, the Bot, the account digest and the share) in the same durable
+ *   write that removes its pending import (`PendingImportStore.finish`). A
+ *   replay of that key by that account for that share is answered from the
+ *   receipt, before Rule S and before the version check, and only through
+ *   the copy scan: a listed copy is `existing`, an archived one
+ *   `archived_copy`, a missing one (deleted) a refusal. Nothing is created
+ *   or written for that key again. A receipt that can't be read refuses.
+ *   Receipts are kept seven days, at most 256 (the store prunes them).
+ * - Rule I (review, CAN-9652): an Add carries the digest of the account its
+ *   review was read as; any other account now is refused before any write.
+ * - Rule L (Labs inside the queue, CAN-9652): Bots off at the queued Add's
+ *   start, or by the time a read of this computer's Bots returns
+ *   (`labsOn` after `existingCopies` and `botResumable`), refuses
+ *   `experiment_off`, so a Bot hidden by Labs never reads as gone and its
+ *   pending import is never replaced. A resumed create answered
+ *   `experiment_off` keeps the pending import: that answer says nothing
+ *   about the earlier attempt. Labs going off and on within one read is not
+ *   detected.
  * - Memory, chats and logins are never written: a share carries none.
  */
 import { createHash, randomUUID } from 'node:crypto';
@@ -83,13 +122,55 @@ import type {
   BotShareImportResponse,
   BotShareInspectImportResponse,
   SharedBotSource,
-} from '@canopy/desktop-shared/lib/bot-share';
+} from '@canopy/protocol/bots/share-desktop';
 import type {
   AppAdvisorClaudeMdLoadResponse,
   AppAdvisorClaudeMdSaveRequest,
 } from '@canopy/desktop-shared/types';
+import {
+  installSharedBotRoutines,
+  SharedBotRoutinesUnfinishedError,
+  type SharedBotRoutineInstallDependencies,
+} from './bot-routines-install';
+import { copyBaseline } from './bot-update-diff';
+import {
+  installSharedBotWorkflowRoutine,
+  type SharedBotWorkflowRoutineDependencies,
+} from './bot-workflow-routine-install';
 import { CanopyCloudClientError } from '../../canopy-cloud/client';
 import type { BotInstalledFrom, BotSettingsPatch } from '../bot-settings';
+import {
+  getShareablePluginRefKey,
+  type ShareablePluginRef,
+} from '@canopy/protocol/plugins';
+import { selectedPluginRefs } from '../../plugins/shared-plugin-identity';
+import type { SharedBotPluginOutcome } from '@canopy/protocol/bots/share-desktop';
+
+/** What a selection of one present shared ref is. */
+export type SharedBotPluginSelection =
+  | {
+      readonly kind: 'skill';
+      readonly sourceId: string;
+      readonly skillName: string;
+    }
+  | {
+      readonly kind: 'plugin';
+      readonly marketplaceId: string;
+      readonly pluginName: string;
+    };
+
+/** A shared Bot's refs against this computer's cached catalog (CAN-9774). */
+export interface SharedBotPluginsOnComputer {
+  /** `getShareablePluginRefKey` keys not on this computer. */
+  readonly missingRefs: readonly string[];
+  /** Those of `missingRefs` known not to install (CAN-9966). */
+  readonly uninstallableRefs: readonly string[];
+  /** The present refs, by key, with what selecting each means. */
+  readonly present: ReadonlyArray<{
+    readonly key: string;
+    readonly selection: SharedBotPluginSelection;
+  }>;
+}
 
 /** A share as the cloud returned it, before the install gate. */
 export interface FetchedSharedBot {
@@ -169,6 +250,16 @@ export interface SharedBotImportDependencies {
    */
   updateSettings: (botId: BotId, patch: BotSettingsPatch) => Promise<unknown>;
   /**
+   * CAN-9833: saves one routine off and held under its key, or finds the
+   * one already there (`AutomationsService.create` with `sharedBotImport`).
+   */
+  createRoutine: SharedBotRoutineInstallDependencies['createRoutine'];
+  /**
+   * CAN-9550 slice 3: the stores a workflow routine is written to; routine
+   * creates go through `createRoutine`.
+   */
+  workflowRoutines: Omit<SharedBotWorkflowRoutineDependencies, 'createRoutine'>;
+  /**
    * Rule O: counts the install of a copy this Add created from a share
    * link, as `account` (the account the Add started as), or not at all.
    * Best effort: never throws, and the Add never waits for it.
@@ -179,6 +270,25 @@ export interface SharedBotImportDependencies {
     readonly account: string;
   }) => Promise<void>;
   now: () => Date;
+  /**
+   * CAN-9774 Rule M: the refs against the cached catalog, never refreshing,
+   * adding or installing anything. Null when that can't be told.
+   */
+  resolvePlugins: (
+    refs: readonly ShareablePluginRef[],
+  ) => Promise<SharedBotPluginsOnComputer | null>;
+  /**
+   * CAN-9968: saves which plugins a share named, before any is installed or
+   * selected. Rejects when that isn't saved.
+   */
+  recordSharedRefs: (refs: readonly ShareablePluginRef[]) => Promise<void>;
+  /**
+   * CAN-9774 Rule N: installs the refs, keeping a skill already in its
+   * folder; one outcome per ref. Never rejects.
+   */
+  installPlugins: (
+    refs: readonly ShareablePluginRef[],
+  ) => Promise<readonly SharedBotPluginOutcome[]>;
 }
 
 /**
@@ -216,14 +326,40 @@ export interface PendingImport {
   readonly instructionsSaved: boolean;
 }
 
+/** Rule R: what a finished Add made, for a replay of its request key. */
+export interface ImportReceipt {
+  readonly botId: BotId;
+  /** sha256 of the account the Add ran as; another account reads none. */
+  readonly accountDigest: string;
+  /** Rule K: the cloud Bot it was a copy of; another share reads none. */
+  readonly shareKey: string;
+}
+
 export interface PendingImportStore {
   get: (shareKey: string) => Promise<PendingImport | null>;
   put: (shareKey: string, pending: PendingImport) => Promise<void>;
   remove: (shareKey: string) => Promise<void>;
+  /** Rule R: the receipt a finished Add left for this key; rejects unread. */
+  receipt: (requestKey: string) => Promise<ImportReceipt | null>;
+  /**
+   * Rule R: removes the share's pending import and leaves the receipt, in
+   * one durable write, so a crash leaves one or the other.
+   */
+  finish: (
+    shareKey: string,
+    requestKey: string,
+    receipt: ImportReceipt,
+  ) => Promise<void>;
 }
 
 type Refusal = Extract<BotShareImportResponse, { status: 'refused' }>;
 type BotCreateFailure = Extract<BotCreateResponse, { ok: false }>;
+
+/** Rule R: the request key and account a finishing Add leaves a receipt for. */
+interface Receipting {
+  readonly requestKey: string;
+  readonly accountDigest: string;
+}
 
 /** A copy the create made, and the pending import that names it. */
 interface Copy {
@@ -271,9 +407,20 @@ const COPIES_UNREADABLE = refusal(
 );
 const ARCHIVED_COPY_MESSAGE =
   'You already have this Bot, but it’s archived. Review it again.';
+/** CAN-10048: the copy "Open it" named is no longer one you have. */
+const OPEN_GONE_MESSAGE = 'That copy of this Bot is gone. Review it again.';
 
 /** Thrown by the copy check so each entry point refuses before any write. */
 class CopiesUnreadableError extends Error {}
+/** Rule L: Bots is off; each entry point refuses before any write. */
+class LabsOffError extends Error {}
+const EXPERIMENT_OFF = refusal('experiment_off', 'Bots is a Labs feature.');
+/** CAN-9833: a routine create the account fence refused; nothing was written. */
+class RoutineFencedError extends Error {
+  constructor(readonly refusal: Refusal) {
+    super('The account changed before a routine was added.');
+  }
+}
 const UNFINISHED = refusal(
   'failed',
   'The Bot was added but not finished. Try again to finish it.',
@@ -308,8 +455,10 @@ function copyName(name: string, attempt: number): string {
   return `${name.slice(0, BOT_NAME_MAX_LENGTH - suffix.length).trimEnd()}${suffix}`;
 }
 
-function provenance(
-  loaded: LoadedSharedBot,
+/** The provenance of `loaded` on `botId`; S7b's Update writes it too (U10). */
+export function provenance(
+  botId: BotId,
+  loaded: Pick<LoadedSharedBot, 'source' | 'document' | 'contentHash'>,
   installedName: string,
   installedAt: Date,
 ): BotInstalledFrom {
@@ -329,6 +478,8 @@ function provenance(
     },
     installedAt: installedAt.toISOString(),
     dismissedContentHash: null,
+    // CAN-9529: the copy as written, from the document alone (rule R5).
+    copyBaseline: copyBaseline(botId, loaded.document),
   };
 }
 
@@ -456,6 +607,11 @@ export function createSharedBotImporter(
     };
   };
 
+  /** Rule L: the one Labs check inside the queue. */
+  const labsOn = (): void => {
+    if (!dependencies.isEnabled()) throw new LabsOffError();
+  };
+
   /** Rule A: active and archived copies; rejects when one can't be read. */
   const existingCopies = async (
     source: SharedBotSource,
@@ -468,6 +624,8 @@ export function createSharedBotImporter(
     } catch {
       throw new CopiesUnreadableError();
     }
+    // Rule L: Bots off hides every Bot; that is not "no copy".
+    labsOn();
     const cloudId = sharedBotCloudId(source);
     const copies = installed.filter(
       (entry) => sharedBotCloudId(entry.source) === cloudId,
@@ -489,16 +647,31 @@ export function createSharedBotImporter(
     stored: PendingImport,
     contentHash: string,
     accountDigest: string,
-  ): Promise<boolean> =>
-    stored.contentHash === contentHash &&
-    stored.accountDigest === accountDigest &&
-    (stored.botId === null || (await dependencies.botResumable(stored.botId)));
+  ): Promise<boolean> => {
+    if (
+      stored.contentHash !== contentHash ||
+      stored.accountDigest !== accountDigest
+    )
+      return false;
+    if (stored.botId === null) return true;
+    const exists = await dependencies.botResumable(stored.botId);
+    // Rule L: a Bot hidden because Bots is off is not a Bot gone.
+    labsOn();
+    return exists;
+  };
+
+  /** Rule M: the cached catalog read; any failure reads as unknown. */
+  const readPlugins = (
+    refs: readonly ShareablePluginRef[],
+  ): Promise<SharedBotPluginsOnComputer | null> =>
+    dependencies.resolvePlugins(refs).catch(() => null);
 
   /**
    * Rule I: the account is read again after the copy scan, the last thing
    * the review awaits. A Team or Organization share read by another account
    * since, or an Add whose person signed out (`signedInOnly`), gets a
-   * refusal and no document. Rule M: no plugin catalog is read.
+   * refusal and no document. Rule M′: the plugin catalog is read from the
+   * cache only, never refreshed.
    */
   const inspectionOf = async (
     loaded: LoadedSharedBot,
@@ -521,6 +694,10 @@ export function createSharedBotImporter(
       stored !== null &&
       reader !== null &&
       (await resumable(stored, loaded.contentHash, sha256(reader)));
+    // CAN-9774: what Add could install, from the cached catalog only.
+    const plugins = botsEnabled
+      ? await readPlugins(loaded.document.plugins)
+      : null;
     const current = await dependencies.currentAccount();
     if (signedInOnly || loaded.account !== null) {
       const refused = refusalFor(loaded, current);
@@ -530,10 +707,13 @@ export function createSharedBotImporter(
       document: loaded.document,
       authorUsername: loaded.authorUsername,
       contentHash: loaded.contentHash,
+      missingRefs: plugins === null ? null : plugins.missingRefs,
+      uninstallableRefs: plugins === null ? [] : plugins.uninstallableRefs,
       existingBotIds: copies.active,
       archivedBotIds: copies.archived,
       pendingImport: pending && current === reader,
       botsEnabled,
+      reviewerDigest: current === null ? null : sha256(current),
       // A public share shows its preview to a guest, with the log-in gate.
       signedIn: current !== null,
     };
@@ -542,15 +722,23 @@ export function createSharedBotImporter(
   const inspect: SharedBotImporter['inspect'] = async (source) => {
     const loaded = await load(source);
     if ('status' in loaded) return loaded;
-    try {
+    const review = async (): Promise<BotShareInspectImportResponse> => {
       const inspection = await inspectionOf(loaded, false);
       return 'status' in inspection
         ? inspection
         : { status: 'ready', ...inspection };
-    } catch (error) {
-      if (error instanceof CopiesUnreadableError) return COPIES_UNREADABLE;
-      throw error;
-    }
+    };
+    // Rule L: Bots turned off during the review reviews again as Bots off,
+    // which reads none of this computer's Bots.
+    for (const last of [false, true])
+      try {
+        return await review();
+      } catch (error) {
+        if (error instanceof CopiesUnreadableError) return COPIES_UNREADABLE;
+        if (!(error instanceof LabsOffError)) throw error;
+        if (last) return EXPERIMENT_OFF;
+      }
+    return EXPERIMENT_OFF;
   };
 
   /**
@@ -667,12 +855,18 @@ export function createSharedBotImporter(
     shareKey: string,
     copy: Copy,
     loaded: LoadedSharedBot,
+    receipt: Receipting,
   ): Promise<Copy | FinishedCopy | Refusal> => {
     const copies = await existingCopies(loaded.source);
     const archived = copies.archived.includes(copy.botId);
     if (archived || copies.active.includes(copy.botId)) {
       try {
-        await dependencies.pendingImports.remove(shareKey);
+        // Rule R: this Add's answer is that Bot; a replay gets it too.
+        await dependencies.pendingImports.finish(shareKey, receipt.requestKey, {
+          botId: copy.botId,
+          accountDigest: receipt.accountDigest,
+          shareKey,
+        });
       } catch {
         return UNFINISHED;
       }
@@ -739,6 +933,60 @@ export function createSharedBotImporter(
   };
 
   /**
+   * CAN-9833: the routine step, repeated by every attempt of the Add. A
+   * sign-out or account switch before a create stops it; anything else that
+   * leaves a routine without its record is "not finished", or Bots off.
+   */
+  const addRoutines = async (
+    copy: Copy,
+    writer: LoadedSharedBot,
+    request: BotShareImportRequest,
+  ): Promise<Refusal | { readonly routinesCreated: number }> => {
+    // Rule I at each write; a refused fence wrote nothing.
+    const fenced =
+      <A extends unknown[], T>(write: (...args: A) => Promise<T>) =>
+      async (...args: A): Promise<T> => {
+        const done = await asReader(writer, () => write(...args));
+        if (done.refused !== null) throw new RoutineFencedError(done.refused);
+        return done.value;
+      };
+    const createRoutine = fenced(dependencies.createRoutine);
+    const workflow = dependencies.workflowRoutines;
+    try {
+      const routinesCreated = await installSharedBotRoutines(
+        copy.botId,
+        copy.pending.importKey,
+        writer.document.routines,
+        {
+          createRoutine,
+          installWorkflowRoutine: (routine): Promise<boolean> =>
+            installSharedBotWorkflowRoutine(
+              copy.botId,
+              copy.pending.importKey,
+              routine,
+              {
+                hasRoutine: workflow.hasRoutine,
+                readPipeline: workflow.readPipeline,
+                savePipeline: fenced(workflow.savePipeline),
+                createRoutine,
+                claimPipeline: fenced(workflow.claimPipeline),
+              },
+            ),
+        },
+        // CAN-9819: the consent is checked against the hash main computed
+        // over the document written here, not the renderer's alone.
+        { contentHash: writer.contentHash, routines: request.routinesConsent },
+      );
+      return { routinesCreated };
+    } catch (error) {
+      if (error instanceof RoutineFencedError) return error.refusal;
+      return error instanceof SharedBotRoutinesUnfinishedError && error.labsOff
+        ? refusal('experiment_off', 'Bots is a Labs feature.')
+        : UNFINISHED;
+    }
+  };
+
+  /**
    * Rule P: finishes a copy. Saves the shared instructions once (a retry
    * keeps edits made to them since), then writes the provenance durably,
    * last, so a copy without it is resumed from the pending import, not
@@ -746,8 +994,8 @@ export function createSharedBotImporter(
    * install is counted only once it is gone: a pending import that remains
    * always means its install was not counted, and the next Add finishes and
    * counts it. Rule S: until it is gone the Add is "not finished" and no
-   * Bot is returned. Null once finished. Rule M: no plugin selections are
-   * written.
+   * Bot is returned. Returns how many routines this Add gave the copy once
+   * finished. Rule C: `addedPluginSelections` go in the provenance write.
    */
   const finishCopy = async (
     shareKey: string,
@@ -755,7 +1003,8 @@ export function createSharedBotImporter(
     writer: LoadedSharedBot,
     request: BotShareImportRequest,
     account: string,
-  ): Promise<Refusal | null> => {
+    addedPluginSelections: BotSettingsPatch['addedPluginSelections'],
+  ): Promise<Refusal | { readonly routinesCreated: number }> => {
     if (!copy.pending.instructionsSaved) {
       let pending = copy.pending;
       let baseline = pending.instructionsBaseline;
@@ -784,10 +1033,20 @@ export function createSharedBotImporter(
       );
       if (notRecorded !== null) return notRecorded;
     }
+    const routines = await addRoutines(copy, writer, request);
+    if ('status' in routines) return routines;
     try {
       const saved = await asReader(writer, () =>
         dependencies.updateSettings(copy.botId, {
-          installedFrom: provenance(writer, copy.name, dependencies.now()),
+          installedFrom: provenance(
+            copy.botId,
+            writer,
+            copy.name,
+            dependencies.now(),
+          ),
+          ...(addedPluginSelections === undefined
+            ? {}
+            : { addedPluginSelections }),
         }),
       );
       if (saved.refused !== null) return saved.refused;
@@ -796,7 +1055,12 @@ export function createSharedBotImporter(
       return UNFINISHED;
     }
     try {
-      await dependencies.pendingImports.remove(shareKey);
+      // Rule R: the receipt replaces the pending import in one write.
+      await dependencies.pendingImports.finish(
+        shareKey,
+        request.idempotencyKey,
+        { botId: copy.botId, accountDigest: sha256(account), shareKey },
+      );
     } catch {
       return UNFINISHED;
     }
@@ -809,15 +1073,176 @@ export function createSharedBotImporter(
           account,
         })
         .catch(() => undefined);
-    return null;
+    return routines;
+  };
+
+  /**
+   * Rule N: installs the reviewed refs still missing, when ticked, after
+   * checking the account again; then (Rule C) the selections of the shared
+   * refs present now, leaving out any whose install failed here. Installs
+   * are this computer's, not the Bot's: a failure only leaves a ref out.
+   */
+  const installReviewed = async (
+    writer: LoadedSharedBot,
+    consent: NonNullable<BotShareImportRequest['installMissing']>,
+  ): Promise<
+    | Refusal
+    | {
+        readonly outcomes: readonly SharedBotPluginOutcome[];
+        readonly selections: BotSettingsPatch['addedPluginSelections'];
+      }
+  > => {
+    const refs = writer.document.plugins;
+    const failedOutcome = (key: string): SharedBotPluginOutcome => ({
+      key,
+      outcome: 'failed',
+      reason: 'install_failed',
+    });
+    // CAN-9968: without the record nothing later could tell where a plugin
+    // came from, so nothing is installed or selected.
+    const record = (named: readonly ShareablePluginRef[]): Promise<boolean> =>
+      dependencies.recordSharedRefs(named).then(
+        () => true,
+        () => false,
+      );
+    if (!(await record(refs)))
+      return {
+        outcomes: consent.install
+          ? consent.reviewedMissingRefs.map(failedOutcome)
+          : [],
+        selections: { skillRefs: [], pluginRefs: [] },
+      };
+    let outcomes: readonly SharedBotPluginOutcome[] = [];
+    if (consent.install) {
+      const reviewed = new Set(consent.reviewedMissingRefs);
+      const before = await readPlugins(refs);
+      // Unknown now: nothing installs, and every reviewed ref is reported.
+      const missing = new Set(before?.missingRefs ?? reviewed);
+      const toInstall = refs.filter((ref) => {
+        const key = getShareablePluginRefKey(ref);
+        return reviewed.has(key) && missing.has(key);
+      });
+      if (before === null)
+        outcomes = toInstall.map((ref) =>
+          failedOutcome(getShareablePluginRefKey(ref)),
+        );
+      else if (toInstall.length > 0) {
+        const refused = await accountRefusal(writer);
+        if (refused !== null) return refused;
+        outcomes = await dependencies
+          .installPlugins(toInstall)
+          .catch(() =>
+            toInstall.map((ref) =>
+              failedOutcome(getShareablePluginRefKey(ref)),
+            ),
+          );
+      }
+    }
+    const failedKeys = new Set(
+      outcomes.flatMap((entry) =>
+        entry.outcome === 'failed' ? [entry.key] : [],
+      ),
+    );
+    const after = await readPlugins(refs);
+    let present = (after?.present ?? []).filter(
+      (entry) => !failedKeys.has(entry.key),
+    );
+    // CAN-9966: a plugin is selected by its own name, so that is recorded too.
+    const renamed = selectedPluginRefs(
+      present.flatMap(({ key, selection }) =>
+        refs
+          .filter((ref) => getShareablePluginRefKey(ref) === key)
+          .map((ref) => ({ ref, selection })),
+      ),
+    );
+    if (renamed.length > 0 && !(await record(renamed))) present = [];
+    // An install that reported success but isn't matched now is reported
+    // as not installed, as it is not selected. An unreadable catalog keeps
+    // the installer's outcomes and selects nothing.
+    if (after !== null) {
+      const presentKeys = new Set(present.map((entry) => entry.key));
+      outcomes = outcomes.map((entry) =>
+        entry.outcome !== 'failed' && !presentKeys.has(entry.key)
+          ? failedOutcome(entry.key)
+          : entry,
+      );
+    }
+    return {
+      outcomes,
+      selections: {
+        skillRefs: present.flatMap(({ selection }) =>
+          selection.kind === 'skill'
+            ? [{ sourceId: selection.sourceId, skillName: selection.skillName }]
+            : [],
+        ),
+        pluginRefs: present.flatMap(({ selection }) =>
+          selection.kind === 'plugin'
+            ? [
+                {
+                  marketplaceId: selection.marketplaceId,
+                  pluginName: selection.pluginName,
+                },
+              ]
+            : [],
+        ),
+      },
+    };
+  };
+
+  /**
+   * Rule R: a finished Add's answer for a replay of its key by the same
+   * account for the same share, or null when there is no such receipt. Not
+   * an access grant: only a copy the scan lists is returned.
+   */
+  const replayed = async (
+    requestKey: string,
+    accountDigest: string,
+    source: SharedBotSource,
+  ): Promise<BotShareImportResponse | null> => {
+    let receipt: ImportReceipt | null;
+    try {
+      receipt = await dependencies.pendingImports.receipt(requestKey);
+    } catch {
+      // Unread, it could be a finished Add's: a new create could duplicate it.
+      return refusal('failed', ADD_FAILED_MESSAGE);
+    }
+    if (
+      receipt === null ||
+      receipt.accountDigest !== accountDigest ||
+      receipt.shareKey !== pendingImportKey(source)
+    )
+      return null;
+    const copies = await existingCopies(source);
+    if (copies.active.includes(receipt.botId))
+      return {
+        status: 'imported',
+        outcome: 'existing',
+        botId: receipt.botId,
+        source,
+        finishedEarlierAdd: false,
+        routinesCreated: 0,
+        pluginOutcomes: [],
+      };
+    if (copies.archived.includes(receipt.botId))
+      return refusal('archived_copy', ARCHIVED_COPY_MESSAGE);
+    // The Bot it made is gone: nothing is made again for this key.
+    return refusal('failed', ADD_FAILED_MESSAGE);
   };
 
   const importNow = async (
     request: BotShareImportRequest,
   ): Promise<BotShareImportResponse> => {
+    // Rule L: Bots may have been turned off while this Add was queued.
+    labsOn();
     const account = await dependencies.currentAccount();
     if (account === null)
       return refusal('login_required', LOGIN_REQUIRED_MESSAGE);
+    // Rule I: the Add runs as the account that read the review, or not at all.
+    if (
+      request.reviewerDigest !== undefined &&
+      request.reviewerDigest !== sha256(account)
+    )
+      return refusal('account_changed', ACCOUNT_CHANGED_MESSAGE);
     const loaded = await load(request.source);
     if ('status' in loaded) return loaded;
     // Rule I: a Team or Organization share is read and written as its
@@ -825,6 +1250,14 @@ export function createSharedBotImporter(
     // the pending import below is always the reader's.
     if (loaded.account !== null && loaded.account !== account)
       return refusal('account_changed', ACCOUNT_CHANGED_MESSAGE);
+    // Rule R: a replay of a finished Add answers from its receipt, before
+    // Rule S could finish another import and before a newer version.
+    const replay = await replayed(
+      request.idempotencyKey,
+      sha256(account),
+      loaded.source,
+    );
+    if (replay !== null) return replay;
     if (loaded.contentHash !== request.expectedContentHash) {
       const inspection = await inspectionOf(loaded, true);
       return 'status' in inspection
@@ -840,6 +1273,32 @@ export function createSharedBotImporter(
     // load adds nothing either.
     const writer: LoadedSharedBot = { ...loaded, account };
     const copies = await existingCopies(source);
+    // CAN-10048: "Open it" creates, finishes and changes no Bot. With the
+    // box ticked it installs the reviewed refs still missing (Rule N, the
+    // same path as Add); the selections are Add's alone, so Rule C's
+    // equal-set check doesn't apply and fewer missing now installs fewer.
+    if (request.openBotId !== undefined) {
+      const botId = request.openBotId;
+      if (!copies.active.includes(botId))
+        return copies.archived.includes(botId)
+          ? refusal('archived_copy', ARCHIVED_COPY_MESSAGE)
+          : refusal('failed', OPEN_GONE_MESSAGE);
+      const consent = request.installMissing;
+      const plugins =
+        consent?.install === true
+          ? await installReviewed(writer, consent)
+          : { outcomes: [] };
+      if ('status' in plugins) return plugins;
+      return {
+        status: 'imported',
+        outcome: 'existing',
+        botId,
+        source,
+        finishedEarlierAdd: false,
+        routinesCreated: 0,
+        pluginOutcomes: plugins.outcomes,
+      };
+    }
     const started = await startImport(
       shareKey,
       writer,
@@ -853,13 +1312,16 @@ export function createSharedBotImporter(
     const imported = (
       outcome: 'created' | 'existing',
       botId: BotId,
+      routinesCreated = 0,
+      pluginOutcomes: readonly SharedBotPluginOutcome[] = [],
     ): BotShareImportResponse => ({
       status: 'imported',
       outcome,
       botId,
       source,
       finishedEarlierAdd: started.resumed,
-      routinesCreated: 0,
+      routinesCreated,
+      pluginOutcomes,
     });
     if (!started.resumed) {
       if (!request.addAnotherCopy && copies.active[0] !== undefined)
@@ -869,6 +1331,24 @@ export function createSharedBotImporter(
       // copy" adds beside it. The share is reviewed again to say so.
       if (!request.addAnotherCopy && copies.archived[0] !== undefined)
         return refusal('archived_copy', ARCHIVED_COPY_MESSAGE);
+    }
+    // Rule C: an install covers exactly the missing set the person
+    // reviewed. Any other set now, or one that can't be read, sends them
+    // back to the review before any write.
+    const consent = request.installMissing;
+    if (consent?.install === true) {
+      const now = await readPlugins(document.plugins);
+      const reviewed = new Set(consent.reviewedMissingRefs);
+      if (
+        now === null ||
+        now.missingRefs.length !== reviewed.size ||
+        now.missingRefs.some((key) => !reviewed.has(key))
+      ) {
+        const inspection = await inspectionOf(loaded, true);
+        return 'status' in inspection
+          ? inspection
+          : { status: 'plugins_changed', ...inspection };
+      }
     }
     // Rule P: a create that already returned is not sent again.
     const made =
@@ -884,12 +1364,17 @@ export function createSharedBotImporter(
     if ('ok' in made) {
       // A definite refusal created nothing under the last key; an unknown
       // outcome keeps the pending import for the next Add to replay.
-      if (made.reason !== 'offline' && made.reason !== 'storage_failed')
+      // Rule L: Bots off says nothing about a resumed attempt's earlier
+      // outcome, so its pending import stays to be replayed.
+      const unknown =
+        made.reason === 'offline' ||
+        made.reason === 'storage_failed' ||
+        (made.reason === 'experiment_off' && started.resumed);
+      if (!unknown)
         await dependencies.pendingImports
           .remove(shareKey)
           .catch(() => undefined);
-      if (made.reason === 'experiment_off')
-        return refusal('experiment_off', 'Bots is a Labs feature.');
+      if (made.reason === 'experiment_off') return EXPERIMENT_OFF;
       if (made.reason === 'name_conflict')
         return refusal(
           'name_conflict',
@@ -901,25 +1386,45 @@ export function createSharedBotImporter(
     // create's path and on resume alike.
     const copy = made.pending.provenanceChecked
       ? made
-      : await checkCopy(shareKey, made, writer);
+      : await checkCopy(shareKey, made, writer, {
+          requestKey: request.idempotencyKey,
+          accountDigest: sha256(account),
+        });
     if ('status' in copy) return copy;
     // Rule T: a replay onto a finished copy writes and counts nothing.
     if ('finishedBotId' in copy)
       return copy.archived
         ? refusal('archived_copy', ARCHIVED_COPY_MESSAGE)
         : imported('existing', copy.finishedBotId);
-    const done = await finishCopy(shareKey, copy, writer, request, account);
-    return done ?? imported('created', copy.botId);
+    const plugins =
+      consent === undefined ? null : await installReviewed(writer, consent);
+    if (plugins !== null && 'status' in plugins) return plugins;
+    const done = await finishCopy(
+      shareKey,
+      copy,
+      writer,
+      request,
+      account,
+      plugins?.selections,
+    );
+    return 'status' in done
+      ? done
+      : imported(
+          'created',
+          copy.botId,
+          done.routinesCreated,
+          plugins?.outcomes ?? [],
+        );
   };
 
   return {
     inspect,
     importBot: async (request) => {
-      if (!dependencies.isEnabled())
-        return refusal('experiment_off', 'Bots is a Labs feature.');
+      if (!dependencies.isEnabled()) return EXPERIMENT_OFF;
       const run = (): Promise<BotShareImportResponse> =>
         importNow(request).catch((error: unknown) => {
           if (error instanceof CopiesUnreadableError) return COPIES_UNREADABLE;
+          if (error instanceof LabsOffError) return EXPERIMENT_OFF;
           throw error;
         });
       const next = imports.then(run, run);

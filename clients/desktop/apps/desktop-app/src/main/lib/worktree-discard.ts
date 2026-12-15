@@ -97,7 +97,6 @@ import {
   getArchivedContainerManifestPath,
   getArchivedContainersRootDir,
   getWorkspaceDir,
-  getWorkspaceWorktreeDir,
   getWorkspaceWorktreesRootDir,
 } from './paths';
 import { isPathInside } from './path-safety';
@@ -105,6 +104,8 @@ import { isWritableScope } from './read-only-scope';
 import { isErrnoException } from './type-guards';
 import { validateId } from './validation';
 import {
+  loadWorkspaceWorktreeCheckoutRoot,
+  resolveWorkspaceWorktreeDir,
   readWorkspaceConfigDetailed,
   readWorkspaceWorktreesDetailed,
 } from './workspace-persistence';
@@ -616,6 +617,9 @@ export async function inspectWorktreeDiscard(
 ): Promise<Inspection> {
   validateId(workspaceId, 'workspaceId');
   validateId(worktreeId, 'worktreeId');
+  // Discard targets broken removals, which can be inspected before anything
+  // read this project's manifest; the manifest names the checkout root.
+  await loadWorkspaceWorktreeCheckoutRoot(workspaceId);
   const base: Omit<WorktreeDiscardDescription, 'confirmation'> = {
     version: 1,
     workspaceId,
@@ -698,11 +702,13 @@ export async function inspectWorktreeDiscard(
           storageKey: worktreeId,
           checkoutName: worktreeId,
         };
-  const { canonicalPath, quarantinePath } = runWithCapturedWorktreeKeys(
+  // Inspection decides whether the checkout is gone, so a project whose
+  // manifest can't name the checkout root is checked under both roots.
+  const { canonicalPath, quarantinePath } = await runWithCapturedWorktreeKeys(
     captured,
-    () => {
+    async () => {
       const canonicalPath = resolve(
-        getWorkspaceWorktreeDir(workspaceId, worktreeId),
+        await resolveWorkspaceWorktreeDir(workspaceId, worktreeId),
       );
       return {
         canonicalPath,

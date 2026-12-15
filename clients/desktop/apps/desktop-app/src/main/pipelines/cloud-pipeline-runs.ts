@@ -49,6 +49,7 @@ import {
 } from '../canopy-cloud/web-core-connection';
 import { desktopWebCoreBindingOptions } from '../ipc/cloud-chats';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import { pushConfirmedWorktreeHead } from '../canopy-runtime/worker-git-commit-push-dispatch';
 import { getWorktreePathForCaller } from '../ipc/open-in';
 import {
   githubRepositoryOfRemote,
@@ -772,11 +773,8 @@ const PRODUCTION_LOCAL_CHECKOUT: CloudRunLocalCheckoutDeps = {
     ),
   git: LOCAL_CHECKOUT_GIT,
   async push(task, cwd, confirmed) {
-    const [{ getActiveDesktopRuntime }, { pushConfirmedWorktreeHead }] =
-      await Promise.all([
-        import('../canopy-runtime/desktop-runtime'),
-        import('../canopy-runtime/worker-git-commit-push-dispatch'),
-      ]);
+    const { getActiveDesktopRuntime } =
+      await import('../canopy-runtime/desktop-runtime');
     await pushConfirmedWorktreeHead(
       getActiveDesktopRuntime(),
       CLOUD_RUN_PUSH_CALLER,

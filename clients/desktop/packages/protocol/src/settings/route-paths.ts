@@ -41,6 +41,7 @@ function accountRoutePath(route: AccountSettingsRoute): string {
     case 'profile':
     case 'notifications':
     case 'integrations':
+    case 'git':
     case 'plugins':
     case 'mcp':
     case 'delegation':

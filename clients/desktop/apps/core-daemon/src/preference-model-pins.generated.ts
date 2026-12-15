@@ -78,6 +78,12 @@ export const DAEMON_PREFERENCE_MODEL_PINS: DaemonPreferenceModelPins = {
       gatewayRoutable: true,
     },
     {
+      id: 'gpt-6.3-astra',
+      harness: 'codex',
+      thinkingLevels: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+      gatewayRoutable: false,
+    },
+    {
       id: 'gpt-6.2-astra',
       harness: 'codex',
       thinkingLevels: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],

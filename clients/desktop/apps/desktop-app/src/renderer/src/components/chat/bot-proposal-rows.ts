@@ -1,9 +1,11 @@
 import { useMemo } from 'react';
 import { create } from 'zustand';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import {
   deriveBotProposalCardModel,
   readBotProposalToolCall,
+  readRoutineChangeToolCall,
   type BotProposalCardRefusal,
 } from '@canopy/ui-shared/components/bots';
 import type {
@@ -32,7 +34,7 @@ export type BotProposalRefusalsMatchCard = Assert<
  * main's record (`BotProposalToolCard`); nothing else fetches proposals.
  *
  * By chat, then by proposal ID: true when the chat's card last read a
- * proposal that offered Create Bot, Apply changes or Try again; false when
+ * proposal that offered Create Bot, Apply changes, Try again or Undo; false when
  * it offered none (answered, expired, refused for good, or not this chat's
  * or this computer's proposal). A read counts only for the chat whose card
  * made it: a fork's copy of the call reads nothing and folds in the fork
@@ -42,25 +44,43 @@ const useBotProposalReads = create<{
   byChat: Readonly<Record<string, Readonly<Record<string, boolean>>>>;
 }>(() => ({ byChat: {} }));
 
+/**
+ * The chat, when its person is at this computer: only they answer. A paired
+ * computer's chat or a Remote Control session shows the tool call alone.
+ */
+export function localProposalChat(
+  chatId: string | undefined,
+): string | undefined {
+  return chatId !== undefined &&
+    !isPairedComputerId(chatId) &&
+    window.api.remoteControl.getContext().mode === 'local'
+    ? chatId
+    : undefined;
+}
+
 const NO_READS: Readonly<Record<string, boolean>> = {};
 
 /**
  * Whether the card for a proposal read from main's record offers Create Bot,
  * Apply changes or Try again: open, open after a refusal another click can
  * get past, or an interrupted accept. Answered, expired, archived and
- * refused-for-good proposals (only Not now left) wait for nothing.
+ * refused-for-good proposals (only Not now left) wait for nothing. A change
+ * applied without asking keeps its line while it offers Undo (CAN-9953).
  */
 export function botProposalWaitsForAnswer(
   view: BotProposalView | null,
   nowMs: number,
 ): boolean {
+  if (view === null) return false;
+  const model = deriveBotProposalCardModel(
+    view,
+    { pending: null, error: null },
+    nowMs,
+  );
   return (
-    view !== null &&
-    deriveBotProposalCardModel(
-      view,
-      { pending: null, error: null },
-      nowMs,
-    ).actions.some((action) => action.answer === 'accept')
+    // Open settings on a Bot created without a card waits for nothing.
+    (model.undo !== null && view.createdBotId === undefined) ||
+    model.actions.some((action) => action.answer === 'accept')
   );
 }
 
@@ -124,20 +144,25 @@ export async function readBotProposalCard(
 /**
  * A bots.propose call keeps its own row unless its card read a proposal that
  * waits for nothing. One no card has read yet keeps it too, so its card can
- * mount and read the record (a reopened chat or an app restart).
+ * mount and read the record (a reopened chat or an app restart). The same
+ * for a routine change that applied without a card, by its undo ID
+ * (CAN-9953).
  */
 export function botProposalKeepsOwnRow(
   waits: Readonly<Record<string, boolean>>,
   trustedMcpNamespace: string,
 ): KeepsOwnRow {
   return (block) => {
-    const proposalId = readBotProposalToolCall(
+    const call = [
       block.toolName,
       block.input,
       block.result,
       trustedMcpNamespace,
-    );
-    return proposalId !== null && waits[proposalId] !== false;
+    ] as const;
+    const id =
+      readBotProposalToolCall(...call) ??
+      readRoutineChangeToolCall(...call)?.undoId;
+    return id !== undefined && waits[id] !== false;
   };
 }
 

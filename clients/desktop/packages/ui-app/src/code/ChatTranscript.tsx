@@ -8,6 +8,7 @@ import {
   BotSilentRunFold,
   ChatEmptyState,
   ForkContextNotice,
+  InterruptedCreditRefusalsProvider,
   TranscriptViewport,
 } from '@canopy/ui-shared/components';
 import {
@@ -17,7 +18,7 @@ import {
 import type { CanopyClient } from '@canopy/app-core';
 import {
   foldToolResultsIntoToolUses,
-  omitRecoveredCreditHoldArtifacts,
+  partitionRecoveredCreditHoldArtifacts,
 } from '@canopy/ui-shared/lib';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
@@ -339,12 +340,15 @@ export function ChatTranscript({
   );
   // Live turns deliver a call and its result as separate messages; fold them
   // as the shell and the persisted projection do, so the call card completes.
-  const messages = useMemo(
-    () =>
-      foldToolResultsIntoToolUses(
-        omitRecoveredCreditHoldArtifacts(inputMessages),
-      ),
+  // The same pass classifies each credits refusal for its stop line
+  // (CAN-8894), keyed by `messageId` as `ChatMessageView` renders it.
+  const creditHold = useMemo(
+    () => partitionRecoveredCreditHoldArtifacts(inputMessages),
     [inputMessages],
+  );
+  const messages = useMemo(
+    () => foldToolResultsIntoToolUses(creditHold.messages),
+    [creditHold.messages],
   );
   // The Chat visuals panel lists what this transcript holds, so it needs no
   // transcript of its own. Nothing is collected where the host has no panel.
@@ -1089,7 +1093,9 @@ export function ChatTranscript({
   );
   return (
     <StreamingTranscript id={chatId ?? ''} hasContent>
-      {transcript}
+      <InterruptedCreditRefusalsProvider ids={creditHold.interruptedRefusalIds}>
+        {transcript}
+      </InterruptedCreditRefusalsProvider>
     </StreamingTranscript>
   );
 }

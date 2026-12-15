@@ -39,7 +39,10 @@ import {
   SettingsSection,
   SettingsTextField,
 } from './SettingsLayout';
-import { holdsStoredPreferences } from './stored-preference-reads';
+import {
+  holdsStoredPreferences,
+  pageLoadFailure,
+} from './stored-preference-reads';
 
 /**
  * Generate a stable id for a new custom glob without depending on the
@@ -297,8 +300,11 @@ export function FilesTab(): JSX.Element {
     return (
       <SettingsPage title="Files">
         <ErrorState
-          message="Couldn't load file preferences."
-          onRetry={() => setLoadVersion((current) => current + 1)}
+          {...pageLoadFailure(
+            state.load,
+            "Couldn't load file preferences.",
+            () => setLoadVersion((current) => current + 1),
+          )}
           testId="settings-files-load-error"
         />
       </SettingsPage>

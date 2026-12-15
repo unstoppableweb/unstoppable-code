@@ -1,7 +1,7 @@
 import {
   CANOPY_INJECTED_TOOL_SURFACE_ALLOWLISTS,
   type CanopyInjectedToolSurface,
-} from '@canopy/execution-engine/lib/canopy-injected-tools';
+} from '@canopy/execution-engine/lib/canopy-injected-tool-surfaces';
 import type { LedgerToolsRuntime } from '../../../canopy-tools/ledger-tools-runtime';
 import type { CanopyWorktreeSessionRoute } from '../../http-proxy-service';
 

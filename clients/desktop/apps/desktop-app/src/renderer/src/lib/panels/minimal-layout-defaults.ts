@@ -2,7 +2,6 @@ import {
   APP_ADVISOR_PROJECT_ID,
   APP_ADVISOR_WORKTREE_ID,
 } from '@canopy/desktop-shared/types';
-import { isSharedContainerViewerLayout } from './shared-container-viewer-layout';
 
 /**
  * The App Advisor home surface never had a per-worktree layout mode (main
@@ -25,16 +24,12 @@ export function usesSimplifiedMinimalDefaults(worktreeKey: string): boolean {
 
 /**
  * The Side Panel options for `worktreeKey`'s Minimal layouts: its seeding
- * (see `usesSimplifiedMinimalDefaults`), and whether it keeps the stacked
- * Activity panel, which only a shared-container viewer does, having no
- * Activity card.
+ * (see `usesSimplifiedMinimalDefaults`).
  */
 export function minimalSidePanelOptions(worktreeKey: string): {
   readonly seedSidePanels: boolean;
-  readonly keepActivityPanel: boolean;
 } {
   return {
     seedSidePanels: !usesSimplifiedMinimalDefaults(worktreeKey),
-    keepActivityPanel: isSharedContainerViewerLayout(worktreeKey),
   };
 }

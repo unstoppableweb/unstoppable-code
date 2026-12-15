@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import { useCanopyCloudAccountState } from './useCanopyCloudAccountState';
 import { useLocalModelGateway } from './useLocalModelGateway';
 import { useModelGatewayDeviceOptOuts } from './useModelGatewayDeviceOptOuts';
@@ -27,6 +28,84 @@ export interface OrgModelGateway {
   enforced: boolean;
   /** Selection ids of the models this org declared. */
   modelIds: string[];
+  /**
+   * The gateway in the owner's list (CAN-10012), when the account names it.
+   * Absent for a single gateway from an older server or this device's.
+   */
+  gatewayId?: string;
+  /** False for an owner's gateway other than its default. */
+  isDefault?: boolean;
+}
+
+/**
+ * Every organization gateway, one entry per gateway (CAN-10012): each
+ * organization's in its own order, the default first. A gateway other than
+ * the default goes by its own name, else its host.
+ */
+export function resolveOrgModelGatewayList(
+  enforcedSettings: CanopyOrgEnforcedSettings[] | null | undefined,
+): OrgModelGateway[] {
+  const gateways: OrgModelGateway[] = [];
+  const seenOrganizations = new Set<string>();
+  for (const org of enforcedSettings ?? []) {
+    const key = normalizeUuid(org.organizationId) ?? org.organizationId;
+    if (seenOrganizations.has(key)) continue;
+    const policies = org.policies.filter(
+      (candidate): candidate is ModelGatewayEnforcedPolicy =>
+        candidate.kind === 'model-gateway',
+    );
+    if (policies.length === 0) continue;
+    seenOrganizations.add(key);
+    const seenGateways = new Set<string>();
+    policies.forEach((policy, position) => {
+      if (policy.gatewayId !== undefined) {
+        if (seenGateways.has(policy.gatewayId)) return;
+        seenGateways.add(policy.gatewayId);
+      } else if (position > 0) return;
+      const entry = flatten(org, policy);
+      gateways.push({
+        ...entry,
+        ...(position === 0
+          ? {}
+          : {
+              organizationName:
+                policy.displayName || gatewayHostname(policy.baseUrl),
+            }),
+        ...(policy.gatewayId ? { gatewayId: policy.gatewayId } : {}),
+        isDefault: position === 0,
+      });
+    });
+  }
+  return gateways;
+}
+
+/**
+ * Every switched-on Personal gateway, the default first (CAN-10012). The
+ * account's list counts only while it starts with the routed default; the
+ * device gateway and an older server give the one.
+ */
+export function resolvePersonalModelGatewayList(
+  personal: CanopyAccountResponse['personalModelGateway'] | null | undefined,
+  list: CanopyAccountResponse['personalModelGateways'] | null | undefined,
+): OrgModelGateway[] {
+  const single = resolvePersonalModelGateway(personal);
+  if (!single || !personal) return [];
+  const first = list?.[0];
+  if (
+    !list ||
+    first?.gatewayId === undefined ||
+    first.gatewayId !== personal.gatewayId
+  )
+    return [{ ...single, isDefault: true }];
+  return list.map((gateway, position) => ({
+    organizationId: gateway.organizationId,
+    organizationName: gateway.displayName || gatewayHostname(gateway.baseUrl),
+    baseUrl: gateway.baseUrl,
+    enforced: gateway.enforced === true,
+    modelIds: gateway.models.map((model) => model.id),
+    ...(gateway.gatewayId ? { gatewayId: gateway.gatewayId } : {}),
+    isDefault: position === 0,
+  }));
 }
 
 /**
@@ -179,6 +258,37 @@ export function useRoutedPersonalModelGateway(): OrgModelGateway | null {
   if (!personal || personal.enforced) return personal;
   const id = normalizeUuid(personal.organizationId);
   return id !== null && optOuts?.has(id) ? null : personal;
+}
+
+/** Every organization gateway for the current account, one per gateway. */
+export function useOrgModelGatewayList(): OrgModelGateway[] | undefined {
+  const { account } = useCanopyCloudAccountState();
+  const enforcedSettings = account?.enforcedSettings;
+  const signedIn = account !== null && account !== undefined;
+  // Stable across renders, so composer memos keyed on it hold.
+  return useMemo(
+    () => (signedIn ? resolveOrgModelGatewayList(enforcedSettings) : undefined),
+    [signedIn, enforcedSettings],
+  );
+}
+
+/** Every switched-on Personal gateway for the current account. */
+export function usePersonalModelGatewayList(): OrgModelGateway[] {
+  const { account } = useCanopyCloudAccountState();
+  const device = useLocalModelGateway();
+  const routed = effectivePersonalModelGateway(
+    account ?? null,
+    localModelGatewayProjection(device?.gateway, device?.gatewayKind),
+  ).personalModelGateway;
+  const list =
+    // Only the account's own list: the device gateway is single.
+    routed && account?.personalModelGateway === routed
+      ? account.personalModelGateways
+      : undefined;
+  return useMemo(
+    () => resolvePersonalModelGatewayList(routed, list),
+    [routed, list],
+  );
 }
 
 export function usePersonalModelGateway(): OrgModelGateway | null {

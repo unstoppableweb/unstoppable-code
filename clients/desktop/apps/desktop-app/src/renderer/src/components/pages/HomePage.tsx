@@ -1,4 +1,4 @@
-import { lazy, Suspense, type JSX } from 'react';
+import { lazy, Suspense, useState, type JSX, type ReactNode } from 'react';
 import {
   localPlatform,
   needsPageTitlebarDragRegion,
@@ -20,7 +20,15 @@ const FirstRunImportPage = lazy(async () => {
   return { default: mod.FirstRunImportPage };
 });
 
-export function HomePage(): JSX.Element {
+export function HomePage({
+  readySignal,
+  fallback,
+  interactive,
+}: {
+  readySignal: ReactNode;
+  fallback: ReactNode;
+  interactive: boolean;
+}): JSX.Element {
   // The split-step onboarding is a dialog over the app (mounted in App), so
   // Home stays Home under it. The flag applies live (except mid-flow), so a
   // change reads the saved marker again: the old first-run page comes back
@@ -29,8 +37,14 @@ export function HomePage(): JSX.Element {
   const [firstRun, dismissFirstRun] =
     useFirstRunEligibility(splitStepOnboarding);
   const showFirstRun = firstRun && !splitStepOnboarding;
+  // Voice mode's view covers Home's main pane, never the sidebar (CAN-8468).
+  const [voiceModeHost, setVoiceModeHost] = useState<HTMLElement | null>(null);
   return (
-    <div data-testid="page-home" className="relative h-full w-full">
+    <div
+      ref={setVoiceModeHost}
+      data-testid="page-home"
+      className="relative h-full w-full"
+    >
       {needsPageTitlebarDragRegion(localPlatform()) && (
         <div
           aria-hidden="true"
@@ -38,11 +52,20 @@ export function HomePage(): JSX.Element {
           data-testid="home-titlebar-drag-region"
         />
       )}
-      <Suspense fallback={null}>
+      {/* Commit the eligibility check even when the editor import is pending.
+          Only the selected view or its visible fallback can reveal the shell. */}
+      <Suspense
+        fallback={<div className="absolute inset-0 flex">{fallback}</div>}
+      >
+        {readySignal}
         {showFirstRun ? (
           <FirstRunImportPage onDone={dismissFirstRun} />
         ) : (
-          <HomeSurface variant="page" />
+          <HomeSurface
+            variant="page"
+            voiceModeHost={voiceModeHost}
+            allowAutofocus={interactive}
+          />
         )}
       </Suspense>
     </div>

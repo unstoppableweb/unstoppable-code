@@ -9,23 +9,35 @@
  * for the chat. Pipeline runs are not chat interruptions: the quit leaves a
  * queued pipeline resume byte-identical.
  */
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import {
+  link,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import {
   CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE,
   type ResumeQueueSnapshot,
   type UsageLimitedChatEntry,
 } from '@canopy/desktop-shared/types';
 import { resetResolvedCanopyDataDirForTests } from '@canopy/desktop-shared/canopy-paths';
-import type { AgentSession } from '../agents/types';
-import type * as SessionManagerModule from '../agents/session-manager';
+import type { AgentSession } from '@canopy/core-runtime/node/agent/session';
+import type * as SessionManagerModule from '@canopy/desktop-shared/node/agent/session/session-manager';
 import {
   buildSessionKey,
   destroyAllSessions,
+} from '@canopy/core-runtime/node/agent/session';
+import {
   markTurnActive,
   registerSession,
-} from '../agents/session-manager';
+} from '@canopy/desktop-shared/node/agent/session/session-manager';
 import type * as RegistryModule from '../lib/usage-limited-chats-registry';
 import {
   readUsageLimitedChats,
@@ -35,7 +47,9 @@ import type * as PathsModule from '../lib/paths';
 import { getResumeQueueFilePath } from '../lib/paths';
 import { getChatQueueService } from '../services/chat-queue-service';
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { ChatStateService } from '../services/chat-state-service';
 import type { DeltaJournalBoundary } from '../lib/chat-delta-journal/writer';
 import {
@@ -49,6 +63,10 @@ import {
   expectCrashImage,
   expectDelegationCoverage,
   expectDelegationCrashImage,
+  expectKilledImage,
+  keptCrashCases,
+  killedCrashCases,
+  killedProof,
   gate,
   observe,
   observeJournalSyncs,
@@ -64,6 +82,7 @@ import {
 } from './helpers/chat-r0-commit-workload';
 import {
   CHILD_PRELOAD,
+  childWriterHost,
   electronBinarySnapshot,
   liveChildGroups,
   reapChildWriters,
@@ -74,6 +93,30 @@ import type * as ChatStateModule from '../services/chat-state-service';
 import type { ChatStateServiceOptions } from '../services/chat-state-service';
 import type * as RepositoryModule from '../services/chat-state-v2-repository';
 import { ResumeQueueStorage } from '../services/resume-queue-storage';
+import {
+  ChatDeltaJournalWriter,
+  promoteToDeltaJournal,
+} from '../lib/chat-delta-journal/writer';
+import {
+  CHAT_SCOPE_WRITER_LOCKS_DIRECTORY,
+  ChatScopeWriterLockError,
+  acquireChatScopeWriterLock,
+  chatScopeWriterLockPath,
+  holdsChatScopeWriterLock,
+  releaseChatScopeWriterLock,
+  removeChatScopeWriterLock,
+} from '../lib/chat-delta-journal/writer-lock';
+import { CHAT_STORAGE_WRITER_NAMESPACES } from '../lib/chat-writer-authority';
+import { ChatStorageV2 } from '../lib/chat-storage-v2';
+import {
+  STORAGE_OWNERSHIP,
+  StorageWriteRefusedError,
+  type StorageOwnershipRow,
+} from '@canopy/core-runtime/storage';
+import {
+  readPopulatedCache,
+  treeDigests,
+} from './helpers/chat-delta-journal-harness';
 
 jest.mock('../services/attention-tracker', () => ({
   getAttentionTracker: (): { mark: () => void; clear: () => void } => ({
@@ -478,6 +521,86 @@ describe('CAN-4475 R0 qualification evidence (CAN-7176)', () => {
       },
       timeoutMs,
     );
+
+    // CAN-6995: one chat writer per scope across processes. The child holds
+    // the scope's writer lock from its first commit; another process's writer
+    // fails WRITER_UNAVAILABLE having written nothing, and a SIGKILL releases
+    // the lock with the process, so the next writer recovers the scope.
+    it(
+      'CAN-6995 single writer: while the child writer is paused mid-write, a second process refuses typed and changes no byte; after the kill it recovers the command once',
+      async () => {
+        expected ??= await referenceStates(
+          join(root(), 'reference'),
+          'format 4',
+        );
+        const at = join(root(), 'w');
+        const writer = await startChildWriter({
+          root: at,
+          socketDirectory: root(),
+          pauseStep: 'send',
+          pauseAt: 'record-written',
+        });
+        await writer.send(0);
+        const send = writer.send(1);
+        send.catch(() => undefined);
+        expect(await writer.paused).toBe('record-written');
+        const held = await treeDigests(at, outsideWriterLocks);
+
+        // This test process is the second writer.
+        const contender = openAt(at, 'format 4');
+        const refused = await contender
+          .transact(scope, STEPS[2].mutations, STEPS[2].options)
+          .then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+        expect(writerLockCode(refused)).toBe('WRITER_UNAVAILABLE');
+        expect(await treeDigests(at, outsideWriterLocks)).toEqual(held);
+        await contender.drainAll().catch(() => undefined);
+
+        await writer.kill();
+        await expect(send).rejects.toThrow(/without replying|exited/);
+        const reopened = openAt(at, 'format 4');
+        expect(await observe(reopened)).toEqual(expected[2]);
+        const retry = await reopened.transact(
+          scope,
+          STEPS[1].mutations,
+          STEPS[1].options,
+        );
+        expect(retry).toMatchObject({ applied: false, revision: 2 });
+      },
+      timeoutMs,
+    );
+
+    it(
+      'CAN-6995 single writer: while this process holds the scope, a child writer dies without writing a byte',
+      async () => {
+        const at = join(root(), 'w');
+        const holder = openAt(at, 'format 4');
+        await holder.transact(scope, STEPS[0].mutations, STEPS[0].options);
+        // The first commit took the scope's lock for this process.
+        const scopes = await scopeDirectoriesUnder(at);
+        expect(scopes).toHaveLength(1);
+        expect(await holdsChatScopeWriterLock(String(scopes[0]))).toBe(true);
+        const before = await treeDigests(at, outsideWriterLocks);
+        const writer = await startChildWriter({
+          root: at,
+          socketDirectory: root(),
+        });
+        await expect(writer.send(1)).rejects.toThrow(
+          /WRITER_UNAVAILABLE|Another process is writing|without replying|exited/,
+        );
+        await writer.kill();
+        expect(await treeDigests(at, outsideWriterLocks)).toEqual(before);
+        const commit = await holder.transact(
+          scope,
+          STEPS[1].mutations,
+          STEPS[1].options,
+        );
+        expect(commit).toMatchObject({ applied: true, revision: 2 });
+      },
+      timeoutMs,
+    );
   });
 
   describe('R0-F2 crash boundaries (format 3)', () => {
@@ -536,6 +659,68 @@ describe('CAN-4475 R0 qualification evidence (CAN-7176)', () => {
     );
   });
 
+  posixDescribe('R0-F2 child writer SIGKILLed at a boundary (format 4)', () => {
+    // As the R0-F1 child writer: the budget only bounds a hang, and the
+    // helper's hard timeout stays above it.
+    const timeoutMs = 120_000;
+
+    const root = useR0Root();
+    let expected: Observed[] | undefined;
+
+    afterEach(async () => {
+      await reapChildWriters();
+    });
+
+    afterAll(() => {
+      expect(liveChildGroups()).toEqual([]);
+    });
+
+    it('R0-F2 child writer coverage: every kept format 4 boundary is either SIGKILLed or proven by its image copy alone', () => {
+      expect(
+        keptCrashCases().map(
+          (crash) =>
+            `${crash.step} at ${crash.boundary}: ${killedProof(crash) ?? 'unplaced'}`,
+        ),
+      ).toEqual([
+        'send at record-written: killed',
+        'send at record-synced: killed',
+        'stream-2 at record-written: killed',
+        'stream-2 at record-synced: killed',
+        'end at checkpoint-transcripts-applied: image copy only',
+        'end at checkpoint-metadata-staged: image copy only',
+        'end at checkpoint-publishing-marked: image copy only',
+        'end at checkpoint-descriptors-published: image copy only',
+        'end at checkpoint-registries-published: image copy only',
+        'end at checkpoint-catalog-published: image copy only',
+        'end at checkpoint-indexes-published: image copy only',
+        'end at checkpoint-journal-rotated: image copy only',
+        'end at checkpoint-removed-parents: image copy only',
+        'end at marker-removed: killed',
+      ]);
+      expect(
+        killedCrashCases().map((crash) => `${crash.step} at ${crash.boundary}`),
+      ).toEqual([
+        'send at record-written',
+        'send at record-synced',
+        'stream-2 at record-written',
+        'stream-2 at record-synced',
+        'end at marker-removed',
+      ]);
+    });
+
+    it.each(killedCrashCases())(
+      'R0-F2 child writer SIGKILLed at $step $boundary: acknowledged steps survive; the unacknowledged in-flight step reopens whole; reopen is stable; retry is already applied',
+      async (crash) => {
+        expected ??= await referenceStates(
+          join(root(), 'reference'),
+          'format 4',
+        );
+        await expectKilledImage(root(), crash, expected, childWriterHost);
+      },
+      timeoutMs,
+    );
+  });
+
   describe('R0-F2 delegation crash boundaries', () => {
     // Real syncs dominate case time (CAN-6971).
     const timeoutMs = 60_000;
@@ -585,7 +770,8 @@ async function inProcess<T>(run: (app: AppProcess) => Promise<T>): Promise<T> {
         value: await run({
           chatState: await import('../services/chat-state-service'),
           repositories: await import('../services/chat-state-v2-repository'),
-          sessions: await import('../agents/session-manager'),
+          sessions:
+            await import('@canopy/desktop-shared/node/agent/session/session-manager'),
           registry: await import('../lib/usage-limited-chats-registry'),
           paths,
         }),
@@ -862,3 +1048,269 @@ it('CAN-7153 R0-F4 relaunch: a quit while the worktree was keyed by its old name
   expect(second.status).toBe('interrupted');
   expect(second.entries).toEqual(first.entries);
 });
+
+// CAN-6995 (chat host design §2.2 item 2): a writer asserts the chat storage
+// rows before it reads, locks or writes anything.
+describe('CAN-6995 chat writer authority', () => {
+  const daemonRows = (): StorageOwnershipRow[] => [
+    ...STORAGE_OWNERSHIP.filter(
+      (row) =>
+        !(CHAT_STORAGE_WRITER_NAMESPACES as readonly string[]).includes(row.id),
+    ),
+    ...CHAT_STORAGE_WRITER_NAMESPACES.map(
+      (id): StorageOwnershipRow => ({
+        id,
+        transitionOwner: 'daemon',
+        currentWriters: ['daemon'],
+        schemaVersion: 'none',
+        backupPolicy: 'none',
+      }),
+    ),
+  ];
+
+  it('refuses Electron main under a daemon row and the daemon without one, before touching the scope; admits only the row owner', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'chat-authority-'));
+    try {
+      const store = new ChatStorageV2(workspace, 'scope');
+      const locks = join(workspace, CHAT_SCOPE_WRITER_LOCKS_DIRECTORY);
+      const refusal = (error: unknown): unknown =>
+        error instanceof StorageWriteRefusedError
+          ? [error.namespaceId, error.writer, error.reason]
+          : error;
+      const open = (
+        options: Parameters<typeof ChatDeltaJournalWriter.open>[1],
+      ): Promise<unknown> =>
+        ChatDeltaJournalWriter.open(store, options).then(
+          () => 'opened',
+          refusal,
+        );
+
+      // A flipped row: Electron main is refused, typed.
+      expect(
+        await open({
+          writerPrincipal: 'electron_main',
+          ownershipRows: daemonRows(),
+        }),
+      ).toEqual(['chat_storage_v2', 'electron_main', 'daemon_owned']);
+      // No chat row (today's compiled table): the daemon is refused.
+      expect(await open({ writerPrincipal: 'daemon' })).toEqual([
+        'chat_storage_v2',
+        'daemon',
+        'unknown_namespace',
+      ]);
+      // The same for the entry points that write without a writer.
+      await expect(
+        promoteToDeltaJournal(store, { writerPrincipal: 'daemon' }),
+      ).rejects.toBeInstanceOf(StorageWriteRefusedError);
+      // Refused before the lock or any file.
+      expect(existsSync(locks)).toBe(false);
+      expect(existsSync(store.directory)).toBe(false);
+
+      // Admitted principals get past authority and the lock; this scope
+      // has no manifest, so the open then fails reading it.
+      for (const admitted of [
+        { writerPrincipal: 'daemon' as const, ownershipRows: daemonRows() },
+        { writerPrincipal: 'electron_main' as const },
+      ]) {
+        const outcome = await open(admitted);
+        expect(outcome).toMatchObject({ code: 'ENOENT' });
+      }
+      expect(existsSync(join(locks, 'scope.lock'))).toBe(true);
+      expect(await holdsChatScopeWriterLock(store.directory)).toBe(true);
+    } finally {
+      await releaseChatScopeWriterLock(
+        join(workspace, 'chat-storage-v2', 'scope'),
+      );
+      await rm(workspace, { recursive: true, force: true });
+    }
+  });
+  it('retries a busy writer lock after an async delay, takes it once the holder lets go, refuses WRITER_UNAVAILABLE while it never does, and never trusts a replaced lock file, and never writes the lock file in place', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'chat-lock-'));
+    const scopeDirectory = join(workspace, 'chat-storage-v2', 'scope');
+    // A foreign connection stands in for another process's holder: SQLite
+    // contends between connections, so this process's held set is no help.
+    const path = await chatScopeWriterLockPath(scopeDirectory, true);
+    const foreign = (): DatabaseSync => {
+      const db = new DatabaseSync(path);
+      try {
+        db.exec('PRAGMA locking_mode = EXCLUSIVE');
+        db.exec('BEGIN EXCLUSIVE');
+        db.exec('COMMIT');
+        return db;
+      } catch (error) {
+        db.close();
+        throw error;
+      }
+    };
+    try {
+      // Locking never writes the lock file: it is published complete, and
+      // later locks leave its size, mtime and directory unchanged. Only
+      // lstat and readdir here: opening a held lock file would release it.
+      await acquireChatScopeWriterLock(scopeDirectory);
+      const published = await lstat(path);
+      expect(published.size).toBeGreaterThanOrEqual(100);
+      await releaseChatScopeWriterLock(scopeDirectory);
+      await acquireChatScopeWriterLock(scopeDirectory);
+      const relocked = await lstat(path);
+      expect([relocked.size, relocked.mtimeMs, relocked.ino]).toEqual([
+        published.size,
+        published.mtimeMs,
+        published.ino,
+      ]);
+      expect(await readdir(dirname(path))).toEqual([basename(path)]);
+      await releaseChatScopeWriterLock(scopeDirectory);
+
+      // A creator that crashed after linking the published database leaves
+      // a second name for it: that name is removed and the lock taken. Any
+      // other hard link to the lock file is still refused.
+      await link(path, `${path}.999999.${randomUUID()}.tmp`);
+      await acquireChatScopeWriterLock(scopeDirectory);
+      expect(await readdir(dirname(path))).toEqual([basename(path)]);
+      await releaseChatScopeWriterLock(scopeDirectory);
+      const stray = join(dirname(path), 'elsewhere');
+      await link(path, stray);
+      const linked = await acquireChatScopeWriterLock(scopeDirectory).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(writerLockCode(linked)).toBe('STORAGE_UNAVAILABLE');
+      await rm(stray);
+      const stale = foreign();
+      // Never released: the retry delay runs out and the open refuses typed.
+      const refused = await acquireChatScopeWriterLock(scopeDirectory, {
+        timeoutMs: 100,
+      }).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(writerLockCode(refused)).toBe('WRITER_UNAVAILABLE');
+      expect(await holdsChatScopeWriterLock(scopeDirectory)).toBe(false);
+      // Released while the open waits out its delay: the next retry wins.
+      setTimeout(() => stale.close(), 150);
+      await acquireChatScopeWriterLock(scopeDirectory, { timeoutMs: 5_000 });
+      expect(await holdsChatScopeWriterLock(scopeDirectory)).toBe(true);
+      // And now the holder keeps every other connection out.
+      expect(() => foreign()).toThrow();
+
+      // The file is unlinked and recreated while held, and another holder
+      // takes the new inode: this process must not trust its old connection.
+      await rm(path);
+      const replacement = foreign();
+      expect(await holdsChatScopeWriterLock(scopeDirectory)).toBe(false);
+      const replaced = await acquireChatScopeWriterLock(scopeDirectory, {
+        timeoutMs: 100,
+      }).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(writerLockCode(replaced)).toBe('WRITER_UNAVAILABLE');
+      replacement.close();
+      await acquireChatScopeWriterLock(scopeDirectory);
+      expect(await holdsChatScopeWriterLock(scopeDirectory)).toBe(true);
+
+      // Deleting the scope removes its lock file and releases the lock.
+      await removeChatScopeWriterLock(scopeDirectory);
+      expect(await readdir(dirname(path))).not.toContain(basename(path));
+      expect(await holdsChatScopeWriterLock(scopeDirectory)).toBe(false);
+
+      // A lock file removed while an open waits is published again complete,
+      // never re-created empty where it is locked.
+      await acquireChatScopeWriterLock(scopeDirectory);
+      await releaseChatScopeWriterLock(scopeDirectory);
+      const waitedOn = foreign();
+      const waiting = acquireChatScopeWriterLock(scopeDirectory, {
+        timeoutMs: 5_000,
+      });
+      setTimeout(() => {
+        void rm(path).then(() => waitedOn.close());
+      }, 100);
+      await waiting;
+      expect((await lstat(path)).size).toBeGreaterThanOrEqual(100);
+      expect(await holdsChatScopeWriterLock(scopeDirectory)).toBe(true);
+
+      // A lock file that is not a complete database is never initialized in
+      // place: it is refused, typed, until someone removes it.
+      await releaseChatScopeWriterLock(scopeDirectory);
+      await rm(path);
+      await writeFile(path, '', { mode: 0o600 });
+      const empty = await acquireChatScopeWriterLock(scopeDirectory).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(writerLockCode(empty)).toBe('STORAGE_UNAVAILABLE');
+    } finally {
+      await releaseChatScopeWriterLock(scopeDirectory);
+      await rm(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps this process's lock when the root it wrote is renamed, as a migration publishes its staging", async () => {
+    const base = await mkdtemp(join(tmpdir(), 'chat-lock-rename-'));
+    const staging = join(base, 'staging');
+    const published = join(base, 'published');
+    const scopeAt = (root: string): string =>
+      join(root, 'chat-storage-v2', 'scope');
+    try {
+      await mkdir(scopeAt(staging), { recursive: true });
+      await acquireChatScopeWriterLock(scopeAt(staging));
+      await rename(staging, published);
+      // The same inode under a new path is the same lock: joined, not refused.
+      await acquireChatScopeWriterLock(scopeAt(published), { timeoutMs: 100 });
+      expect(await holdsChatScopeWriterLock(scopeAt(published))).toBe(true);
+      // And it still keeps every other connection out.
+      const other = new DatabaseSync(
+        await chatScopeWriterLockPath(scopeAt(published)),
+      );
+      try {
+        other.exec('PRAGMA busy_timeout = 0');
+        expect(() => other.exec('BEGIN EXCLUSIVE')).toThrow();
+      } finally {
+        other.close();
+      }
+    } finally {
+      await releaseChatScopeWriterLock(scopeAt(published));
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+});
+
+/**
+ * The digest leaves the lock files alone: SQLite holds a POSIX record lock,
+ * which this process loses when it closes any descriptor of the file, so
+ * reading a lock this process holds would release it.
+ */
+function outsideWriterLocks(relativePath: string): boolean {
+  return (
+    readPopulatedCache(relativePath) ||
+    relativePath.split('/').includes(CHAT_SCOPE_WRITER_LOCKS_DIRECTORY)
+  );
+}
+
+/** Every chat scope directory under a data root. */
+async function scopeDirectoriesUnder(root: string): Promise<string[]> {
+  const found: string[] = [];
+  const walk = async (directory: string): Promise<void> => {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const path = join(directory, entry.name);
+      if (entry.name !== 'chat-storage-v2') {
+        await walk(path);
+        continue;
+      }
+      for (const scopeEntry of await readdir(path, { withFileTypes: true }))
+        if (scopeEntry.isDirectory()) found.push(join(path, scopeEntry.name));
+    }
+  };
+  await walk(root);
+  return found;
+}
+
+/** The writer lock error's code, wherever the repository wrapped it. */
+function writerLockCode(error: unknown): string | undefined {
+  for (let current = error, depth = 0; current && depth < 8; depth += 1) {
+    if (current instanceof ChatScopeWriterLockError) return current.code;
+    current =
+      typeof current === 'object' ? Reflect.get(current, 'cause') : undefined;
+  }
+  return undefined;
+}

@@ -123,12 +123,18 @@ export function useCloudChatsKeyState(
 export function CloudChatsKeySection({
   organizationId,
   baseUrl,
+  gatewayId,
   revision,
   onStatusChange,
 }: {
   readonly organizationId: string;
   /** Re-reads the status when the gateway address changes. */
   readonly baseUrl?: string;
+  /**
+   * The default gateway's id in the owner's list (CAN-10012), so a key saves
+   * only for it, even beside another gateway at the same URL.
+   */
+  readonly gatewayId?: string;
   /** Re-reads the status after a key is saved elsewhere on the page. */
   readonly revision?: number;
   /** Told every status the section settles on, read or written. */
@@ -230,6 +236,7 @@ export function CloudChatsKeySection({
         organizationId,
         apiKey,
         ...(baseUrl === undefined ? {} : { expectedBaseUrl: baseUrl }),
+        ...(gatewayId === undefined ? {} : { expectedGatewayId: gatewayId }),
       }),
     );
   };

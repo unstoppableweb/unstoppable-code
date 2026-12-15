@@ -150,43 +150,54 @@ export async function seedManyChatResidencyFixture(userDataDir) {
     '../../src/main/lib/chat-storage-v2.ts',
     import.meta.url,
   );
+  const { releaseChatScopeWriterLock } = tsRequire(
+    '../../../../packages/core-runtime/src/node/chat/storage/chat-delta-journal/writer-lock.ts',
+    import.meta.url,
+  );
   const storage = new ChatStorageV2(
     workspaceRoot,
     MANY_CHAT_RESIDENCY.worktreeId,
   );
   const createdAt = '2026-10-01T12:00:00.000Z';
-  await storage.migrate(async () => ({
-    revision: 1,
-    index: {
-      activeTabId: fixture.chats[0].id,
-      runtimeByChatId: {},
-    },
-    recovery: {
-      receipts: [],
-      mutationIds: [],
-      removedTabIds: [],
-      removedArchiveEntryIds: [],
-      removedMessageIds: [],
-    },
-    chats: (async function* () {
-      for (const chat of fixture.chats) {
-        yield {
-          metadata: {
-            id: chat.id,
-            title: chat.title,
-            createdAt,
-            kind: 'chat',
-            providerType: 'claude',
-            model: 'claude-sonnet-4-6',
-            approvalMode: 'full-access',
-          },
-          messages: (async function* () {
-            yield* chat.messages;
-          })(),
-        };
-      }
-    })(),
-  }));
+  try {
+    await storage.migrate(async () => ({
+      revision: 1,
+      index: {
+        activeTabId: fixture.chats[0].id,
+        runtimeByChatId: {},
+      },
+      recovery: {
+        receipts: [],
+        mutationIds: [],
+        removedTabIds: [],
+        removedArchiveEntryIds: [],
+        removedMessageIds: [],
+      },
+      chats: (async function* () {
+        for (const chat of fixture.chats) {
+          yield {
+            metadata: {
+              id: chat.id,
+              title: chat.title,
+              createdAt,
+              kind: 'chat',
+              providerType: 'claude',
+              model: 'claude-sonnet-4-6',
+              approvalMode: 'full-access',
+            },
+            messages: (async function* () {
+              yield* chat.messages;
+            })(),
+          };
+        }
+      })(),
+    }));
+  } finally {
+    // The seed takes the scope's cross-process writer lock, which this harness
+    // process would hold until it exits; hand it back so main can write the
+    // scope after launch.
+    await releaseChatScopeWriterLock(storage.directory);
+  }
 
   return {
     workspaceId: MANY_CHAT_RESIDENCY.workspaceId,

@@ -1,7 +1,11 @@
+import type { ChatTabPluginSelections } from '@canopy/protocol/plugins/selections';
 import type { WorkspacePlanDetectionConfig } from '@canopy/protocol/plan-detection';
 import type { ScriptOverrides } from '@canopy/protocol/scripts';
 import type { ProjectStartPage } from '@canopy/protocol/start-page';
-import type { HookOverrides } from '../../workspace/workspace-config-types';
+import type {
+  CoworkWorkspaceSettings,
+  HookOverrides,
+} from '../../workspace/workspace-config-types';
 import type { W5ExpectedRevisionCheck } from '../boundary-operation';
 import type {
   W5CommitRunner,
@@ -39,6 +43,12 @@ export interface W5WorkspaceManifestView {
   sourceRepoPath?: string;
   /** A multi-repo's only. */
   temporary?: boolean;
+  /** The stored Auto Delete window: a number or `null` as stored, else absent. */
+  autoArchiveDays?: number | null;
+  /** Cowork only: normalized Cowork settings block. */
+  cowork?: CoworkWorkspaceSettings;
+  /** Cowork only: raw `cowork` object as stored, so unknown nested keys survive writes. */
+  rawCowork?: Readonly<Record<string, unknown>>;
 }
 
 /**
@@ -55,6 +65,14 @@ export interface W5WorkspaceManifestChange {
   planDetection?: WorkspacePlanDetectionConfig;
   privateMemory?: boolean;
   repos?: W5ManifestRepositoryView[];
+  /** Retention (#11); `null` is stored as the explicit clear. */
+  archiveRetentionDays?: number | null;
+  autoArchiveDays?: number | null;
+  autoArchiveDeleteBranch?: boolean;
+  /** Cowork settings (#12): replaces `cowork`, preserving unknown nested keys. */
+  cowork?: CoworkWorkspaceSettings;
+  /** Preset-derived project plugin defaults (#12). */
+  defaultPluginSelections?: ChatTabPluginSelections;
 }
 
 /** What an edit read inside the manifest write queue. */

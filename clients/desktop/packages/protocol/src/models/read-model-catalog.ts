@@ -272,6 +272,10 @@ export function readModelCatalogPayload(
     if (vendor !== undefined) option.vendor = vendor;
     const gatewayPresetId = readString(optionPayload, 'gatewayPresetId');
     if (gatewayPresetId !== undefined) option.gatewayPresetId = gatewayPresetId;
+    const aiGatewayId = readString(optionPayload, 'aiGatewayId');
+    if (aiGatewayId !== undefined) option.aiGatewayId = aiGatewayId;
+    if (optionPayload.defaultAiGateway === false)
+      option.defaultAiGateway = false;
     const sortOrder = readNumber(optionPayload, 'sortOrder');
     if (sortOrder !== undefined) option.sortOrder = sortOrder;
     const description = readString(optionPayload, 'description');

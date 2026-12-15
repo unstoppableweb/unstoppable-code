@@ -1,0 +1,474 @@
+import { CanopyClientError } from '@canopy/core-client';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import {
+  CanopyOperationError,
+  DAEMON_LEASE_REQUIRED_MESSAGE,
+  type PlatformOperatingSystem,
+} from '@canopy/core-runtime';
+import {
+  CORE_CATALOG_PLUGIN_SHARED_READ_GRANT,
+  CORE_CATALOG_PLUGIN_SHARED_WRITE_GRANT,
+  type CanopyCallerDescriptor,
+  type PluginSharedCreateParams,
+  type PluginSharedDeleteParams,
+  type PluginSharedGetParams,
+  type PluginSharedListParams,
+  type PluginSharedPublishToPublicParams,
+  type PluginSharedRevokePublicParams,
+  type PluginSharedUpdateParams,
+} from '@canopy/protocol/canopy-core';
+import {
+  getElectronDaemonConnections,
+  getElectronDaemonFilesContext,
+} from '../canopy-runtime/electron-daemon-access';
+import {
+  daemonUnreachableReason,
+  markUnreachable,
+} from '../canopy-runtime/electron-daemon-connection';
+import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
+import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
+import type { CloudAccountDaemonRoute } from '../canopy-runtime/daemon-cloud-account-cutover';
+import {
+  DAEMON_DOMAIN_IDS,
+  getDaemonDomainRoute,
+} from '../canopy-runtime/electron-daemon-runtime-client';
+import { runWithCanopyCloudAccountBinding } from '../canopy-cloud/client';
+import { noteCloudWriteSent } from '../canopy-cloud/cloud-write-tracking';
+import {
+  loadCanopyCloudAccount,
+  peekCanopyCloudAccountId,
+} from './canopy-cloud-account-store';
+import { daemonUnavailableError } from './daemon-mcp-curated-route';
+import { getDataDir } from './paths';
+
+/** All platforms serve shared-plugin ops: HTTP cloud calls, not local reads. */
+export const DAEMON_PLUGIN_SHARED_PLATFORMS: Readonly<
+  Record<PlatformOperatingSystem, boolean>
+> = { darwin: true, linux: true, win32: true };
+
+export type PluginSharedRoutedOutcome<TDaemon, TInProcess> =
+  | { readonly routed: true; readonly result: TDaemon }
+  | { readonly routed: false; readonly result: TInProcess };
+
+const CONSUMER = 'catalog_plugin_shared' as const;
+const OP_PREFIX = 'core.catalog.plugin.shared.';
+const owner = new AbortController();
+
+/**
+ * A window's call the daemon could not take before anything was sent
+ * (CAN-9913 7.11aq): code-free, retryable `unavailable`. The IPC handlers
+ * answer it as a failed result (create and update as a retryable,
+ * not-committed share failure), never as a rejection.
+ */
+export class PluginSharedOutageError extends CanopyOperationError {}
+
+function wrapError(error: unknown): unknown {
+  return error instanceof CanopyClientError
+    ? new CanopyOperationError(error.payload, error)
+    : error;
+}
+
+/**
+ * The only daemon failures main may re-run in process: exact typed codes the
+ * daemon returns before any cloud request (`true`), or a lease that lapsed
+ * before the op ran (`'outage'`). Anything else may follow a sent write, and
+ * re-running it would write to the cloud twice (CAN-9911).
+ */
+function isPreEffectDecline(error: unknown): boolean | 'outage' {
+  if (!(error instanceof CanopyClientError)) return false;
+  const { kind, code, message } = error.payload;
+  if (
+    kind === 'not_found' &&
+    code === undefined &&
+    message === DAEMON_LEASE_REQUIRED_MESSAGE
+  ) {
+    return 'outage';
+  }
+  return (
+    // The daemon's cloud account is not main's; nothing was sent.
+    code === `${OP_PREFIX}accountMismatch` ||
+    (kind === 'capability_unavailable' && code === `${OP_PREFIX}hostUnattached`)
+  );
+}
+
+function mayHaveSentHttpRequest(error: unknown): boolean {
+  if (!(error instanceof CanopyClientError)) return true;
+  const { kind, details } = error.payload;
+  const hasHttpStatus =
+    typeof details === 'object' &&
+    details !== null &&
+    !Array.isArray(details) &&
+    typeof details['httpStatus'] === 'number';
+  if (hasHttpStatus) {
+    return kind !== 'unauthenticated' && kind !== 'permission_denied';
+  }
+  return (
+    kind !== 'invalid_argument' &&
+    kind !== 'capability_unavailable' &&
+    kind !== 'permission_denied' &&
+    kind !== 'unauthenticated'
+  );
+}
+
+/**
+ * CAN-9911: main's signed-in account changed (switch or sign-out) between the
+ * call starting and its send. Thrown before any daemon send or in-process run,
+ * so nothing reaches the cloud under an account the caller did not start on.
+ */
+function accountChangedError(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'failed_precondition',
+    code: `${OP_PREFIX}accountMismatch`,
+    message: 'The signed-in Canopy account changed. Try again.',
+    retry: { kind: 'never' },
+  });
+}
+
+/**
+ * The account a call starts on (CAN-9911): main's snapshot when it holds one,
+ * else one read of the stored account (the read in-process credential
+ * resolution makes), so the call never adopts an account that settles later.
+ * An unreadable account store reads as signed out.
+ */
+async function initiatingCloudAccount(): Promise<string | null> {
+  const held = peekCanopyCloudAccountId();
+  if (held !== undefined) return held;
+  try {
+    return (await loadCanopyCloudAccount())?.account?.id ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether main is still on the call's initiating account. A snapshot that is
+ * not loaded (undefined) is no other account: the daemon call carries the
+ * initiating account and every in-process credential is bound to it.
+ */
+function onInitiatingAccount(initiating: string | null): boolean {
+  const current = peekCanopyCloudAccountId();
+  return current === undefined || current === initiating;
+}
+
+/** Adds main's expected cloud account to a call's `_meta` (CAN-9911). */
+function bound<P extends { readonly _meta?: object }>(
+  params: P,
+  expectedCloudAccountId: string,
+): P & { _meta: { expectedCloudAccountId: string } } {
+  return { ...params, _meta: { ...params._meta, expectedCloudAccountId } };
+}
+
+/**
+ * Routes one shared-plugin op. Every write (`write: true`) is cloud-write
+ * tracked: a daemon success, or a failure that may follow a sent request,
+ * marks the enclosing `trackCloudWrites` scope, as the in-process client does
+ * for every non-GET request (CAN-9911).
+ *
+ * CAN-9913 PR 7.11aq: `windowGate` marks a call from this computer's own
+ * windows. A daemon outage before anything is sent (latched, unreachable, a
+ * dropped read session, a lapsed lease) then refuses as retryable
+ * `unavailable` with no operation code, nothing runs in process, and the
+ * gate (main's authenticated capability check) never runs: it runs only once
+ * the daemon has admitted the call, just before the send, or inside the
+ * in-process run's account binding. Remote Control keeps the in-process
+ * fallback and checks capability before routing.
+ */
+async function routeShared<TInProcess>(
+  opSuffix: string,
+  write: boolean,
+  send: (
+    client: ElectronDaemonClient,
+    signal: AbortSignal,
+    expectedCloudAccountId: string,
+  ) => Promise<unknown>,
+  inProcess: () => Promise<TInProcess>,
+  beforeDaemonSend?: () => Promise<void>,
+  windowGate?: () => Promise<void>,
+): Promise<PluginSharedRoutedOutcome<unknown, TInProcess>> {
+  // CAN-9911: the account the call started on is authoritative end to end.
+  // Never re-derived: after every await before the send it must still be
+  // main's account, the daemon call carries it, and every in-process run is
+  // bound to it, so a switch, sign-out or sign-in never moves the call onto
+  // another account.
+  const initiatingCloudAccountId = await initiatingCloudAccount();
+  // A window's gate runs at most once: a pre-effect decline after it ran
+  // falls back without checking again.
+  let gate = windowGate;
+  const runGate = (): Promise<void> | undefined => {
+    const pending = gate;
+    gate = undefined;
+    return pending?.();
+  };
+  // Every in-process run stays on the initiating account: refused when main
+  // is already on another, and every credential it resolves must be that
+  // account's (or none, when the call started signed out).
+  const fallback = async (): Promise<
+    PluginSharedRoutedOutcome<unknown, TInProcess>
+  > => {
+    if (!onInitiatingAccount(initiatingCloudAccountId)) {
+      throw accountChangedError();
+    }
+    return {
+      routed: false,
+      result: await runWithCanopyCloudAccountBinding(
+        initiatingCloudAccountId,
+        accountChangedError,
+        async () => {
+          await runGate();
+          return inProcess();
+        },
+      ),
+    };
+  };
+  let platform: PlatformOperatingSystem;
+  try {
+    platform = hostPlatformOperatingSystem();
+  } catch {
+    return fallback();
+  }
+  const health = getElectronDaemonHealth();
+  // A daemon outage before anything was sent: refused for a window,
+  // otherwise run in process.
+  const outage = (
+    reason?: ReturnType<typeof daemonUnreachableReason>,
+  ): Promise<PluginSharedRoutedOutcome<unknown, TInProcess>> => {
+    if (reason) health.noteFallback(CONSUMER, reason);
+    return windowGate
+      ? Promise.reject(
+          new PluginSharedOutageError(daemonUnavailableError().payload),
+        )
+      : fallback();
+  };
+  if (!DAEMON_PLUGIN_SHARED_PLATFORMS[platform]) return fallback();
+  if (health.isLatched()) return outage();
+  health.setConsumerEnabled(CONSUMER, true);
+  // Null when the call stays in process (another data root, or no daemon
+  // operation): that fallback runs after the try, so its failure is never
+  // classified as a daemon error.
+  let daemon: { client: ElectronDaemonClient; signal: AbortSignal } | null;
+  try {
+    let context: Awaited<ReturnType<typeof getElectronDaemonFilesContext>>;
+    try {
+      context = await getElectronDaemonFilesContext();
+    } catch (error) {
+      throw markUnreachable(error, 'host_unavailable');
+    }
+    if (context.canonicalDataRoot !== getDataDir()) {
+      daemon = null;
+    } else {
+      const caller: CanopyCallerDescriptor = {
+        principalId: 'local-desktop-user',
+        clientInstanceId: write
+          ? 'electron-main:plugin-shared-write'
+          : 'electron-main:plugin-shared-read',
+        authorityId: context.authorityId,
+        interfaceKind: 'desktop',
+        // Both grants are peer-only: the daemon gives them to this proven
+        // desktop peer alone, so another peer sees the op unadvertised.
+        grants: write
+          ? [CORE_CATALOG_PLUGIN_SHARED_WRITE_GRANT.write]
+          : [CORE_CATALOG_PLUGIN_SHARED_READ_GRANT.read],
+      };
+      const conn = await getElectronDaemonConnections().get(
+        caller,
+        owner.signal,
+      );
+      daemon = conn.client.manifest.has('operations', `${OP_PREFIX}${opSuffix}`)
+        ? { client: conn.client, signal: conn.signal }
+        : null;
+    }
+  } catch (error) {
+    const reason = daemonUnreachableReason(error);
+    if (reason !== null) return outage(reason);
+    throw wrapError(error);
+  }
+  if (daemon === null) return fallback();
+  const { client, signal } = daemon;
+  // CAN-6997 / CAN-9911: wait for any in-flight cloud-account custody
+  // provisioning or account-switch reconciliation on this session before
+  // binding the signed-in account and sending to the daemon.
+  const cloudAccountRoute = getDaemonDomainRoute<CloudAccountDaemonRoute>(
+    DAEMON_DOMAIN_IDS.cloudAccount,
+  );
+  if (cloudAccountRoute) {
+    await cloudAccountRoute.admissionIdentity(client).catch(() => undefined);
+  }
+  // CAN-9911: the admission wait never moves the call onto another account.
+  if (!onInitiatingAccount(initiatingCloudAccountId)) {
+    throw accountChangedError();
+  }
+  // Signed out at the start: no account to bind, so the call runs in process
+  // (bound to signed out).
+  if (initiatingCloudAccountId === null) return fallback();
+  // The daemon refuses before any cloud call when its credential is not the
+  // initiating account's.
+  const expectedCloudAccountId = initiatingCloudAccountId;
+  await runGate();
+  await beforeDaemonSend?.();
+  if (!onInitiatingAccount(expectedCloudAccountId)) {
+    throw accountChangedError();
+  }
+  try {
+    const result = await send(client, signal, expectedCloudAccountId);
+    if (write) noteCloudWriteSent();
+    return { routed: true, result };
+  } catch (error) {
+    const declined = isPreEffectDecline(error);
+    if (declined) return declined === 'outage' ? outage() : fallback();
+    if (!write) {
+      const reason = daemonUnreachableReason(
+        client.signal.aborted && !owner.signal.aborted
+          ? markUnreachable(error, 'connection_lost')
+          : error,
+      );
+      if (reason !== null) return outage(reason);
+    } else if (mayHaveSentHttpRequest(error)) {
+      noteCloudWriteSent();
+    }
+    throw wrapError(error);
+  }
+}
+
+export function daemonPluginSharedList<TInProcess>(
+  params: PluginSharedListParams,
+  inProcess: () => Promise<TInProcess>,
+  windowGate?: () => Promise<void>,
+): Promise<PluginSharedRoutedOutcome<unknown, TInProcess>> {
+  return routeShared(
+    'list',
+    false,
+    (c, signal, account) =>
+      c.query('core.catalog.plugin.shared.list', bound(params, account), {
+        signal,
+      }),
+    inProcess,
+    undefined,
+    windowGate,
+  );
+}
+
+export function daemonPluginSharedGet<TInProcess>(
+  params: PluginSharedGetParams,
+  inProcess: () => Promise<TInProcess>,
+  windowGate?: () => Promise<void>,
+): Promise<PluginSharedRoutedOutcome<unknown, TInProcess>> {
+  return routeShared(
+    'get',
+    false,
+    (c, signal, account) =>
+      c.query('core.catalog.plugin.shared.get', bound(params, account), {
+        signal,
+      }),
+    inProcess,
+    undefined,
+    windowGate,
+  );
+}
+
+export function daemonPluginSharedCreate<TInProcess>(
+  params: PluginSharedCreateParams,
+  inProcess: () => Promise<TInProcess>,
+  windowGate?: () => Promise<void>,
+): Promise<PluginSharedRoutedOutcome<unknown, TInProcess>> {
+  return routeShared(
+    'create',
+    true,
+    (c, signal, account) =>
+      c.instruction(
+        'core.catalog.plugin.shared.create',
+        bound(params, account),
+        { signal },
+      ),
+    inProcess,
+    undefined,
+    windowGate,
+  );
+}
+
+export function daemonPluginSharedUpdate<TInProcess>(
+  params: PluginSharedUpdateParams,
+  inProcess: () => Promise<TInProcess>,
+  beforeDaemonSend?: () => Promise<void>,
+  windowGate?: () => Promise<void>,
+): Promise<PluginSharedRoutedOutcome<unknown, TInProcess>> {
+  return routeShared(
+    'update',
+    true,
+    (c, signal, account) =>
+      c.instruction(
+        'core.catalog.plugin.shared.update',
+        bound(params, account),
+        { signal },
+      ),
+    inProcess,
+    beforeDaemonSend,
+    windowGate,
+  );
+}
+
+export function daemonPluginSharedDelete<TInProcess>(
+  params: PluginSharedDeleteParams,
+  inProcess: () => Promise<TInProcess>,
+  beforeDaemonSend?: () => Promise<void>,
+  windowGate?: () => Promise<void>,
+): Promise<PluginSharedRoutedOutcome<unknown, TInProcess>> {
+  return routeShared(
+    'delete',
+    true,
+    (c, signal, account) =>
+      c.instruction(
+        'core.catalog.plugin.shared.delete',
+        bound(params, account),
+        { signal },
+      ),
+    inProcess,
+    beforeDaemonSend,
+    windowGate,
+  );
+}
+
+export function daemonPluginSharedPublishToPublic<TInProcess>(
+  params: PluginSharedPublishToPublicParams,
+  inProcess: () => Promise<TInProcess>,
+  beforeDaemonSend?: () => Promise<void>,
+  windowGate?: () => Promise<void>,
+): Promise<PluginSharedRoutedOutcome<unknown, TInProcess>> {
+  return routeShared(
+    'publishToPublic',
+    true,
+    (c, signal, account) =>
+      c.instruction(
+        'core.catalog.plugin.shared.publishToPublic',
+        bound(params, account),
+        {
+          signal,
+        },
+      ),
+    inProcess,
+    beforeDaemonSend,
+    windowGate,
+  );
+}
+
+export function daemonPluginSharedRevokePublic<TInProcess>(
+  params: PluginSharedRevokePublicParams,
+  inProcess: () => Promise<TInProcess>,
+  beforeDaemonSend?: () => Promise<void>,
+  windowGate?: () => Promise<void>,
+): Promise<PluginSharedRoutedOutcome<unknown, TInProcess>> {
+  return routeShared(
+    'revokePublic',
+    true,
+    (c, signal, account) =>
+      c.instruction(
+        'core.catalog.plugin.shared.revokePublic',
+        bound(params, account),
+        {
+          signal,
+        },
+      ),
+    inProcess,
+    beforeDaemonSend,
+    windowGate,
+  );
+}

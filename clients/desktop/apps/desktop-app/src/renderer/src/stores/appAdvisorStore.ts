@@ -18,8 +18,8 @@ import { create } from 'zustand';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
   APP_ADVISOR_BOT_ID,
+  BOT_PRIMARY_SCOPE_ID,
   botIdForProjectId,
-  isBotProjectId,
 } from '@canopy/protocol/chat-targets';
 import {
   APP_ADVISOR_FLOATING_DEFAULT_SIZE,
@@ -30,6 +30,7 @@ import {
   type AppAdvisorAskUserQuestion,
   type AppAdvisorUiStateEnvelope,
   type AppAdvisorWindowCloseOptions,
+  type AppAdvisorDockOnlyCloseOutcome,
   type AppAdvisorWindowCloseResult,
   type AppAdvisorWindowLayout,
   type AppAdvisorWindowOpenRequest,
@@ -43,6 +44,8 @@ import {
 import { useCurrentUiStateStore } from '@/stores/currentUiStateStore';
 import { activeBotProjectId } from '@/lib/bots/active-bot';
 import { useChatStore } from '@/stores/chatStore';
+import { questionWindowOpen } from '@/lib/bots/question-window-open';
+import { seenBotChat } from '@/lib/bots/bot-chat-seen';
 import { configuredBotStartSelection } from '@/stores/chat/defaults';
 import { useNavigationStore } from '@/stores/navigationStore';
 import {
@@ -77,6 +80,87 @@ export interface AppAdvisorPendingQuestion {
    * asks the question. Without one, any App Advisor composer may ask it.
    */
   chatId?: string;
+  /**
+   * The Bot that asked, when main reports it: only that Bot's composers ask
+   * the question (CAN-9867). An Orchestrator card also names the Work Entry
+   * that asked, and only that one's composers ask it (CAN-9517). While the
+   * page can't show the Primary or a custom Bot (Bots off), the composers it
+   * does show ask their questions. A card from a chat outside every Bot has
+   * no scope.
+   */
+  scope?: AppAdvisorQuestionScope;
+}
+
+/**
+ * The Bot a question came from, and for the Orchestrator also the Work
+ * Entry: a custom Bot's card names its project alone (CAN-9867).
+ */
+export type AppAdvisorQuestionScope =
+  | { readonly kind: 'bot'; readonly projectId: string }
+  | {
+      readonly kind: 'entry';
+      readonly projectId: typeof APP_ADVISOR_PROJECT_ID;
+      readonly worktreeId: string;
+    };
+
+/** The composer a pending question may be asked in. */
+export interface AppAdvisorQuestionComposer {
+  readonly projectId: string;
+  readonly worktreeId: string | undefined;
+  /** The chat tab this composer writes to. */
+  readonly chatId: string | undefined;
+  /** The chat tabs of this composer's Work Entry. */
+  readonly entryTabIds: readonly string[];
+  /**
+   * Whether this Bot's page can show its Primary chat and the custom Bots.
+   * The Orchestrator page leaves both once Bots is off (BOTS-20), though a
+   * turn one of them started keeps running.
+   */
+  readonly primaryShown: boolean;
+}
+
+/** Whether the Bot or Work Entry a question names lets `composer` ask it. */
+function questionScopeAllows(
+  scope: AppAdvisorPendingQuestion['scope'],
+  composer: AppAdvisorQuestionComposer,
+): boolean {
+  if (scope === undefined) return true;
+  if (scope.kind === 'bot') {
+    return scope.projectId === composer.projectId || !composer.primaryShown;
+  }
+  return (
+    scope.projectId === composer.projectId &&
+    (scope.worktreeId === composer.worktreeId ||
+      (scope.worktreeId === BOT_PRIMARY_SCOPE_ID && !composer.primaryShown))
+  );
+}
+
+/**
+ * The question a Bot composer asks: the one its chat asked, or, when there is
+ * none, one whose chat is not among its Work Entry's tabs (or names none), so
+ * a question is never out of sight. A question is never asked in another
+ * Bot's composer (CAN-9867), nor an Orchestrator question in another Work
+ * Entry's (CAN-9517), unless it came from a custom Bot or the Primary and the
+ * page can't show those: then the composers it shows ask it, so it never
+ * waits where no one can answer it.
+ */
+export function pendingQuestionForComposer(
+  pendingQuestions: readonly AppAdvisorPendingQuestion[],
+  composer: AppAdvisorQuestionComposer,
+): AppAdvisorPendingQuestion | undefined {
+  const allowed = pendingQuestions.filter((entry) =>
+    questionScopeAllows(entry.scope, composer),
+  );
+  return (
+    allowed.find(
+      (entry) => entry.chatId !== undefined && entry.chatId === composer.chatId,
+    ) ??
+    allowed.find(
+      (entry) =>
+        entry.chatId === undefined ||
+        !composer.entryTabIds.includes(entry.chatId),
+    )
+  );
 }
 
 export interface AppAdvisorStore {
@@ -112,7 +196,7 @@ export interface AppAdvisorStore {
    * Cross-renderer App Advisor aggregation. Loads preferences, lists Work
    * Entries, and hydrates each entry's tab metadata. The main renderer uses
    * the read-only mirrors for Sidebar status; the authoritative App Advisor
-   * renderer uses the same complete set to persist focus-driven unread clears.
+   * renderer uses the same complete set to persist seen-entry unread clears.
    * Idempotent and safe to call repeatedly (`loadTabsForTarget` short-circuits
    * hydrated slices).
    */
@@ -121,9 +205,8 @@ export interface AppAdvisorStore {
    * Apply a window-state broadcast from the main process. Updates the
    * local `open` mirror, `useNavigationStore.appAdvisorOpen`,
    * `useNavigationStore.appAdvisorFocused`, the App Advisor UI-state
-   * slice, and clears App Advisor unread across every hydrated entry when
-   * the window becomes focused (the chat-store helper's surface guard
-   * decides whether the clear is persisted).
+   * slice, and clears unread on the seen Bot chat ({@link markSeenBotChatRead};
+   * the chat-store helper's surface guard decides whether it is persisted).
    */
   syncWindowState: (state: AppAdvisorWindowState) => void;
   openDialog: () => void;
@@ -177,11 +260,12 @@ export interface AppAdvisorStore {
   /**
    * Closes the page only if main still has it docked (CAN-9059: Back).
    * Otherwise main changes nothing, so a floating panel or separate window
-   * opened meanwhile stays open. Resolves true only when main reports that
-   * this request closed the docked page; a refusal (already hidden, or not
-   * docked), a reply without an outcome, or a failed request resolves false.
+   * opened meanwhile stays open. Resolves main's outcome (CAN-9261): `closed`
+   * when this request closed the docked page, `already_hidden` when main
+   * says the page was already hidden, and `refused` for any other refusal,
+   * a reply without an outcome, or a failed request.
    */
-  closeDockedDialog: () => Promise<boolean>;
+  closeDockedDialog: () => Promise<AppAdvisorDockOnlyCloseOutcome>;
   /** Minimizes the floating chat to its bubble in the main window. */
   minimizeDialog: () => void;
   toggleDialog: () => void;
@@ -192,6 +276,8 @@ export interface AppAdvisorStore {
     chatId?: string,
     /** Project of the asking Bot; the default Bot's when absent (BOTS-09). */
     originProjectId?: string,
+    /** Work Entry of the asking chat (CAN-9517). */
+    originWorktreeId?: string,
   ) => Promise<AppAdvisorAskUserAnswer | null>;
   answerQuestion: (requestId: string, answer: AppAdvisorAskUserAnswer) => void;
   dismissQuestion: (requestId: string) => void;
@@ -246,67 +332,21 @@ function rememberCachedQuestionAnswer(
 }
 
 /**
- * The Bots whose chats a focused App Advisor window has in view: the
- * Orchestrator always, and the custom Bot this renderer shows (CAN-8640).
- * The main renderer shows no custom Bot, so there it is the Orchestrator.
- */
-function botProjectIdsReadOnFocus(): readonly string[] {
-  const shown = activeBotProjectId();
-  return shown === APP_ADVISOR_PROJECT_ID
-    ? [APP_ADVISOR_PROJECT_ID]
-    : [APP_ADVISOR_PROJECT_ID, shown];
-}
-
-/**
- * Clears unread across every hydrated `<bot project>/<worktreeId>` chat slice
- * of {@link botProjectIdsReadOnFocus} when the App Advisor window is focused.
- * A Bot chat's canonical unread clears only by this read command, never by a
- * new turn, so without it a chat stays unread and its next replies raise no
- * alert. The chat-store helper's `__chatStoreSurface` guard decides whether
- * each clear is durable: the App Advisor renderer issues the canonical read
+ * Clears unread on every tab of the seen Bot chat (CAN-9868,
+ * `bot-chat-seen.ts`): the selected entry of the Bot the open, on-screen page
+ * shows, whatever has keyboard focus. Entries not on screen stay unread. A
+ * Bot chat's canonical unread clears only by this read command, never by a
+ * new turn. The chat-store helper's `__chatStoreSurface` guard decides
+ * whether the clear is durable: the Bot renderer issues the canonical read
  * command; the main renderer only updates its in-memory mirror so the
  * Sidebar amber treatment drops immediately.
  */
-function markAppAdvisorReadIfFocused(focused: boolean): void {
-  if (!focused && !useNavigationStore.getState().appAdvisorFocused) {
-    return;
-  }
-
-  for (const projectId of botProjectIdsReadOnFocus()) {
-    markBotProjectRead(projectId);
-  }
-}
-
-/** Clears unread across every hydrated chat slice of one Bot project. */
-function markBotProjectRead(projectId: string): void {
-  const chatStore = useChatStore.getState();
-  const prefix = `${projectId}/`;
-  for (const key of Object.keys(chatStore.worktreeChats)) {
-    if (!key.startsWith(prefix)) continue;
-    chatStore.markTargetRead(projectId, key.slice(prefix.length), {
-      allTabs: true,
-    });
-  }
-}
-
-/**
- * Main renderer: the custom Bot the Bot renderer shows is in view while that
- * window is focused, so its chats in this renderer's mirror are read too, as
- * the Orchestrator's are (CAN-8950). The Bot renderer, the single writer,
- * issues the canonical read itself; here the guard keeps it in memory.
- */
-export function markMirroredCustomBotReadIfFocused(projectId: string): void {
-  if (!useNavigationStore.getState().appAdvisorFocused) return;
-  markBotProjectRead(projectId);
-}
-
-/**
- * Re-applies the focus read for chats that arrive while the window already
- * has focus: a Bot the window switches to, or a Bot chat that loads after
- * the focus (`useShownBotReadWhileFocused`).
- */
-export function markShownBotReadIfFocused(): void {
-  markAppAdvisorReadIfFocused(false);
+export function markSeenBotChatRead(): void {
+  const seen = seenBotChat();
+  if (seen === null) return;
+  useChatStore.getState().markTargetRead(seen.projectId, seen.worktreeId, {
+    allTabs: true,
+  });
 }
 
 /**
@@ -412,9 +452,7 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
             .catch(() => undefined),
         ),
       );
-      markAppAdvisorReadIfFocused(
-        useNavigationStore.getState().appAdvisorFocused,
-      );
+      markSeenBotChatRead();
     } catch {
       // Preference/entry loading is best-effort; nav-status derivation falls
       // back to "no App Advisor activity" until the next attempt.
@@ -433,6 +471,8 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
     useNavigationStore.setState((nav) => ({
       appAdvisorOpen: state.open,
       appAdvisorFocused: state.open && state.focused,
+      // A state without `onScreen` (a remote window) falls back to focus.
+      appAdvisorOnScreen: state.open && (state.onScreen ?? state.focused),
       appAdvisorMainWindowOpen: mainWindowOpen,
       appAdvisorLayout: layout,
       appAdvisorMainWindowDownCount: mainWindowOpen
@@ -445,12 +485,8 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
     useCurrentUiStateStore
       .getState()
       .updateSlice('appAdvisor.dialogLayout', layout);
-    if (state.open && state.focused) {
-      // Becoming focused (re-)clears App Advisor unread across entries. The
-      // chat-store helper's `__chatStoreSurface` guard decides whether this
-      // clear is persisted (popout renderer) or in-memory only (main).
-      markAppAdvisorReadIfFocused(state.focused);
-    }
+    // An open, shown page reads its seen entry, focused or not (CAN-9868).
+    markSeenBotChatRead();
   },
   openDialog: (): void => {
     void window.api.appAdvisor
@@ -470,10 +506,10 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
       get().syncWindowState(state),
     );
   },
-  closeDockedDialog: (): Promise<boolean> =>
+  closeDockedDialog: (): Promise<AppAdvisorDockOnlyCloseOutcome> =>
     hideAppAdvisorWindow({ onlyIfDocked: true }, (state) =>
       get().syncWindowState(state),
-    ).then((state) => state?.dockOnlyClose === 'closed'),
+    ).then((state) => state?.dockOnlyClose ?? 'refused'),
   minimizeDialog: (): void => {
     // Hide-only, like closeDialog; the main window then shows the bubble.
     void window.api.appAdvisor
@@ -506,6 +542,7 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
     question,
     chatId,
     originProjectId,
+    originWorktreeId,
   ): Promise<AppAdvisorAskUserAnswer | null> => {
     // Re-asks for an already-answered requestId resolve immediately with
     // the cached answer so tool handlers stay idempotent across retries
@@ -513,26 +550,10 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
     if (cachedQuestionAnswers.has(requestId)) {
       return Promise.resolve(cachedQuestionAnswers.get(requestId) ?? null);
     }
-    // Ensure the App Advisor window is visible so the question is
-    // actually reachable for the user. Hidden-create is insufficient
-    // here: ask-user is an explicit prompt for human input. The card shows
-    // in the asking chat, so the window opens on the asking Bot (BOTS-09).
-    const askingBotId =
-      (originProjectId !== undefined && isBotProjectId(originProjectId)
-        ? botIdForProjectId(originProjectId)
-        : null) ?? APP_ADVISOR_BOT_ID;
-    // Naming a custom Bot opens it on its Primary chat. When that Bot is
-    // already shown, the window keeps it as it is, so a question asked from
-    // the Task on screen stays on that Task.
-    const keepsShownBot =
-      askingBotId !== APP_ADVISOR_BOT_ID &&
-      originProjectId === activeBotProjectId();
-    void window.api.appAdvisor
-      .openWindow({
-        ...(keepsShownBot ? {} : { botId: askingBotId }),
-        focus: true,
-      })
-      .catch(() => undefined);
+    // The card shows in the asking chat. Bring it into view where that
+    // doesn't take the person away from what they are doing (BOTS-09,
+    // CAN-9517).
+    openQuestionCard(askingBotIdFor(originProjectId), chatId, get);
     return new Promise((resolve) => {
       const existingResolvers = pendingQuestionResolvers.get(requestId);
       if (existingResolvers) {
@@ -550,7 +571,12 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
         return {
           pendingQuestions: [
             ...s.pendingQuestions,
-            { requestId, question, ...(chatId ? { chatId } : {}) },
+            {
+              requestId,
+              question,
+              ...(chatId ? { chatId } : {}),
+              ...questionScope(originProjectId, originWorktreeId),
+            },
           ],
         };
       });
@@ -678,6 +704,71 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
 }));
 
 /**
+ * The Bot whose chat asked: the Bot of the project main reports, or the
+ * Orchestrator when it reports none (BOTS-09).
+ */
+function askingBotIdFor(originProjectId: string | undefined): string {
+  return (
+    (originProjectId === undefined
+      ? null
+      : botIdForProjectId(originProjectId)) ?? APP_ADVISOR_BOT_ID
+  );
+}
+
+/**
+ * The composers a question's card is kept to: an Orchestrator card to its
+ * Work Entry, where it waits unopened (CAN-9517), and a custom Bot's to that
+ * Bot (CAN-9867). Main names no project for a chat outside every Bot, so
+ * that card has no scope.
+ */
+function questionScope(
+  originProjectId: string | undefined,
+  originWorktreeId: string | undefined,
+): Pick<AppAdvisorPendingQuestion, 'scope'> {
+  if (originProjectId === undefined) return {};
+  if (originProjectId !== APP_ADVISOR_PROJECT_ID) {
+    return { scope: { kind: 'bot', projectId: originProjectId } };
+  }
+  return originWorktreeId === undefined
+    ? {}
+    : {
+        scope: {
+          kind: 'entry',
+          projectId: APP_ADVISOR_PROJECT_ID,
+          worktreeId: originWorktreeId,
+        },
+      };
+}
+
+/**
+ * Brings a question's card into view when `questionWindowOpen` says to
+ * (CAN-9517), from the Bot and chat that asked and what this renderer shows
+ * now.
+ */
+function openQuestionCard(
+  askingBotId: string,
+  askingChatId: string | undefined,
+  get: () => AppAdvisorStore,
+): void {
+  const { open, layout } = get();
+  const presentation = questionWindowOpen({
+    askingBotId,
+    askingChatId,
+    onScreen: open && layout !== 'floating',
+    shownBotId: botIdForProjectId(activeBotProjectId()) ?? APP_ADVISOR_BOT_ID,
+  });
+  // `waits`: the card waits in its chat, whose row shows the question
+  // waiting from the turn's open question pause (`chatAwaitsQuestion`).
+  if (presentation === 'waits') return;
+  void window.api.appAdvisor
+    .openWindow(presentation)
+    .then((opened) => get().syncWindowState(opened))
+    .catch((error: unknown) => {
+      reportClientAppError(error);
+    });
+}
+
+/**
  * True while the Orchestrator page is docked in the main window, as main last
  * reported it. The floating panel and the separate window don't count.
  */
@@ -692,15 +783,15 @@ export function isAppAdvisorDocked(
  * this one rule: `navigationHistoryStore.goBack` (the titlebar button, the
  * main window's chord and `navigation.go_back`), and the Back chord pressed
  * inside the docked page's own renderer. Decided now from main's last
- * report: null when Back doesn't go to the dock; otherwise the close's
- * outcome, true only when main says this request closed it. History is never
- * touched. The close is dock-only: if main no longer has the page docked
- * when the request lands (a second Back on stale state, a window opened
- * meanwhile), main does nothing and the outcome is false. Key and click
- * callers claim the gesture from the decision; `navigation.go_back` awaits
- * the outcome.
+ * report: null when Back doesn't go to the dock; otherwise main's outcome
+ * for the close (see `closeDockedDialog`). History is never touched here.
+ * The close is dock-only: if main no longer has the page docked when the
+ * request lands, main does nothing and says why: `already_hidden` (a second
+ * Back on stale state) or `refused` (a floating panel or window opened
+ * meanwhile, CAN-9261). Key and click callers claim the gesture from the
+ * decision; `navigation.go_back` awaits the outcome.
  */
-export function closeDockedAppAdvisorForBack(): Promise<boolean> | null {
+export function closeDockedAppAdvisorForBack(): Promise<AppAdvisorDockOnlyCloseOutcome> | null {
   const advisor = useAppAdvisorStore.getState();
   if (!isAppAdvisorDocked(advisor)) return null;
   return advisor.closeDockedDialog();

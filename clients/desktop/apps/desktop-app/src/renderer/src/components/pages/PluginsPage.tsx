@@ -17,10 +17,13 @@ import {
   CustomizeSearchRow,
   CustomizeTypeTabs,
   CustomizeTabSections,
+  type CustomizeTabSectionsProps,
   useCustomizeDiscoveryEnabled,
   useCustomizeDiscoveryFilters,
   useCustomizeSharedWithMe,
+  useResetCustomizeDiscovery,
   useCollectionUpdateSummaries,
+  usePublicCollectionShareFreshness,
   EMPTY_INSTALLED_STATUS_SNAPSHOT,
   MarketplaceUnshareAction,
   buildCustomizeTabModel,
@@ -74,6 +77,10 @@ import {
 import { PageTitlebar } from '../shared/PageTitlebar';
 import { PageContent } from '../shared/PageContent';
 import { useMarketplaceList } from '../../hooks/useMarketplaceList';
+import {
+  followOpenEntry,
+  recordedListingIds,
+} from '../../lib/plugins/followOpenEntry';
 import { useCuratedMcpServers } from '../../hooks/useCuratedMcpServers';
 import { useMcpServerList } from '../../hooks/useMcpServerList';
 import { useMcpNeedsYouHost } from './use-mcp-needs-you-host';
@@ -188,6 +195,7 @@ import {
   isCustomizeDiscoveryTab,
   DEFAULT_PIPELINE_FILTERS,
   type MarketplaceCatalogTabId,
+  type MarketplaceFocusSection,
   marketplaceEntityTypeLabel,
   marketplaceShareAction,
   marketplaceTypeTabs,
@@ -226,10 +234,8 @@ import { marketplaceEntryInstallLink } from '@/lib/sharedResourceInstallLink';
 import { useDesktopInstalledItemStatuses } from '@/hooks/useDesktopInstalledItemStatuses';
 import { useOfferedPluginHarnesses } from '@/hooks/useOfferedPluginHarnesses';
 import { useInstalledShareSourceHashes } from '@/hooks/useInstalledShareSourceHashes';
-import {
-  installedEntryStatusStates,
-  type PluginsEntryStatusBinding,
-} from '@canopy/ui-shared';
+import { installedEntryStatusStates } from '@canopy/ui-shared';
+import { addToast } from '@/stores/toastStore';
 import { AgentModelModal } from '../agents/AgentModelModal';
 import { DeleteConfirmModal } from '../shared/DeleteConfirmModal';
 import { DeleteAgentMessage } from './DeleteAgentMessage';
@@ -461,6 +467,7 @@ export function PluginsPage({
     loading,
     error,
     reload: reloadMarketplaces,
+    refresh: refreshMarketplaces,
   } = useMarketplaceList();
   const {
     skills,
@@ -576,6 +583,7 @@ export function PluginsPage({
   const { filters: discoveryFilters, setFilters: setDiscoveryFilters } =
     useCustomizeDiscoveryFilters();
   const { active: sharedWithMeActive } = useCustomizeSharedWithMe();
+  const resetDiscovery = useResetCustomizeDiscovery();
   // A saved tab, deep link or in-page jump to a tab New Customize removed
   // (Collections, Project templates, and Agents where agents are not listed)
   // lands on All, with Only collections or agents shown, before paint, so
@@ -609,9 +617,8 @@ export function PluginsPage({
       capabilities,
       'marketplace-owned-automation-shares',
     );
-  const [focusSection, setFocusSection] = useState<
-    'installed' | 'shared-by-me' | null
-  >(null);
+  const [focusSection, setFocusSection] =
+    useState<MarketplaceFocusSection | null>(null);
   const [selectedEntryId, setSelectedEntryId] = useState<string | null>(
     savedPresentation?.entry?.id ?? null,
   );
@@ -750,8 +757,12 @@ export function PluginsPage({
       selectedEntryId?.startsWith('plugin:shared:') === true,
     sharedBlueprintsEnabled: kindFilter === null || kindFilter === 'blueprint',
   });
-  const [retainedDetailEntry, setRetainedDetailEntry] =
-    useState<UnifiedPluginEntry | null>(null);
+  const [retainedDetail, setRetainedDetail] = useState<{
+    /** The id the page was opened on; its row's id can change (CAN-9920). */
+    openedId: string;
+    entry: UnifiedPluginEntry;
+    listingId: string;
+  } | null>(null);
   // A rename saved from an open detail's edit overlay, applied on top of the
   // resolved entry so the breadcrumb tracks the fresh name even while the
   // inventory row is stale or (server-filtered) missing entirely.
@@ -759,9 +770,10 @@ export function PluginsPage({
     id: string;
     name: string;
   } | null>(null);
-  const [entryDetailIntent, setEntryDetailIntent] = useState<'view' | 'add'>(
-    'view',
-  );
+  // `connect` is an Add a link or App Advisor opened, not the person's click.
+  const [entryDetailIntent, setEntryDetailIntent] = useState<
+    'view' | 'add' | 'connect'
+  >('view');
   // Bumped by each entry-detail navigation so a repeat visit to the entry
   // already open remounts its detail on the default tab.
   const [entryDetailNonce, setEntryDetailNonce] = useState(0);
@@ -1084,6 +1096,7 @@ export function PluginsPage({
   );
   const installedStatuses = useDesktopInstalledItemStatuses();
   const offeredHarnesses = useOfferedPluginHarnesses();
+  const canAddOfficialCodex = capabilities.officialCodexPluginAdd === true;
   const splitSearchMcp =
     discoveryEnabled && kindFilter === null && deferredQuery.trim() !== '';
   const foldSingleKeyPlugins = customizeFoldsSingleKeyPlugins({
@@ -1091,6 +1104,22 @@ export function PluginsPage({
     tab: kindFilter ?? 'all',
     query: deferredQuery,
   });
+  // A Collection installed from someone else's public link is never in the
+  // shared list: read its link once per open to offer Update (CAN-10145).
+  const loadPublicCollectionShare = useCallback(
+    async (remoteId: string): Promise<unknown> => {
+      const response = await window.api.deepLinkResolveShare({
+        entity: 'collection',
+        externalId: remoteId,
+      });
+      return response.ok ? response.snapshot : null;
+    },
+    [],
+  );
+  const publicCollectionShares = usePublicCollectionShareFreshness(
+    capabilityInventory.localCollections,
+    loadPublicCollectionShare,
+  );
   const entries = useMemo(
     () =>
       buildUnifiedPluginEntries({
@@ -1105,6 +1134,7 @@ export function PluginsPage({
           installedStatuses.state,
           // New Customize: harness rows for the tile chips.
           discoveryEnabled ? offeredHarnesses : undefined,
+          canAddOfficialCodex,
         ),
         installedSkills,
         mcpServers: pickerServers,
@@ -1127,6 +1157,7 @@ export function PluginsPage({
         localCollections: capabilityInventory.localCollections,
         sharedSkills: capabilityInventory.sharedSkills,
         sharedCollections: capabilityInventory.sharedCollections,
+        publicCollectionShares,
         localAutomations: capabilityInventory.localAutomations,
         sharedAutomations: capabilityInventory.sharedAutomations,
         curatedAutomations: capabilityInventory.curatedAutomations.rows,
@@ -1145,6 +1176,7 @@ export function PluginsPage({
       splitSearchMcp,
       foldSingleKeyPlugins,
       offeredHarnesses,
+      canAddOfficialCodex,
       publisherSkills.skills,
       installedSkills,
       pickerServers,
@@ -1158,6 +1190,7 @@ export function PluginsPage({
       capabilityInventory.localCollections,
       capabilityInventory.sharedSkills,
       capabilityInventory.sharedCollections,
+      publicCollectionShares,
       capabilityInventory.localAutomations,
       capabilityInventory.sharedAutomations,
       capabilityInventory.curatedAutomations.rows,
@@ -1168,6 +1201,10 @@ export function PluginsPage({
       capabilityInventory.viewerId,
       skillUpdates.project,
     ],
+  );
+  const listingIds = useMemo(
+    () => recordedListingIds(marketplaces),
+    [marketplaces],
   );
   // New Customize (CAN-6817): offer to add existing installs to harnesses
   // set up after they were added.
@@ -1654,23 +1691,38 @@ export function PluginsPage({
       reloadMarketplaces,
     ],
   );
-  const entryStatus: PluginsEntryStatusBinding = useMemo(
-    () => ({
-      states: entryStatusStates,
-      pendingKeys: installedStatuses.pendingKeys,
-      onSetStatus: installedStatuses.setStatus,
-      onError: setInstalledStatusError,
-      onUninstall: installedStatuses.uninstall,
-      onUninstalled: refreshAfterRemoval,
-    }),
-    [
-      entryStatusStates,
-      installedStatuses.pendingKeys,
-      installedStatuses.setStatus,
-      installedStatuses.uninstall,
-      refreshAfterRemoval,
-    ],
-  );
+  const entryStatus: NonNullable<CustomizeTabSectionsProps['entryStatus']> =
+    useMemo(
+      () => ({
+        states: entryStatusStates,
+        pendingKeys: installedStatuses.pendingKeys,
+        onSetStatus: installedStatuses.setStatus,
+        onError: setInstalledStatusError,
+        // A row confirmation, with the copies it captured, belongs to the
+        // source it opened under: a project or account switch closes it, and
+        // no removal is offered while the source is changing (CAN-9864).
+        ...(installedStatuses.sourceKey !== null
+          ? {
+              onUninstall: installedStatuses.uninstall,
+              removalScope: installedStatuses.sourceKey,
+            }
+          : {}),
+        onUninstalled: refreshAfterRemoval,
+        // The row's confirmation lists the linked copies it removes from
+        // this snapshot, as the detail page does (CAN-9864).
+        snapshot: installedStatuses.state,
+        onWarning: (message: string): void => addToast(message, 'warning'),
+      }),
+      [
+        entryStatusStates,
+        installedStatuses.pendingKeys,
+        installedStatuses.setStatus,
+        installedStatuses.uninstall,
+        installedStatuses.sourceKey,
+        installedStatuses.state,
+        refreshAfterRemoval,
+      ],
+    );
   const {
     removeSharedResource,
     refreshSharedSkills,
@@ -1948,8 +2000,17 @@ export function PluginsPage({
       setSelectedSourceId(destination.source?.sourceId ?? null);
       if (destination.source)
         setSourcePluginFilters(destination.source.filters);
+      if (destination.focusSection === 'recommended') {
+        // The sidebar dot's click always ends at the Recommended section:
+        // filters left on can't hide it, and no scroll position saved for
+        // this page is restored over it.
+        resetDiscovery();
+        pendingScrollTop.current = null;
+        detailReturnScrollTopRef.current = 0;
+        if (pageScrollRef.current) pageScrollRef.current.scrollTop = 0;
+      }
     },
-    [marketplaceSourcesAvailable],
+    [marketplaceSourcesAvailable, resetDiscovery],
   );
   // Scrolling records the page offset for history, but one store write per
   // scroll event re-runs every navigation selector and rewrites the current
@@ -2152,7 +2213,7 @@ export function PluginsPage({
           break;
         }
         setEntryDetailIntent(
-          pendingPluginsNavigation.intent === 'connect' ? 'add' : 'view',
+          pendingPluginsNavigation.intent === 'connect' ? 'connect' : 'view',
         );
         // Related-item navigation from pipeline surfaces (CAN-2382). The
         // resolved entry decides whether management closes for an inline page
@@ -2573,10 +2634,17 @@ export function PluginsPage({
             .join(' ');
           setCollectionActionError(limits);
         } catch (error) {
-          if (currentCollectionContext.current === context)
+          if (currentCollectionContext.current === context) {
+            // CAN-10146 R3: without the IPC wrapper, and with one piece of
+            // refresh advice: a message that already gives one (main adds
+            // its own when it made changes) gets no second.
+            const message = extractIpcErrorMessage(error);
             setCollectionActionError(
-              `${error instanceof Error ? error.message : 'Could not update the collection.'} Some resource imports may have completed. Refresh before retrying.`,
+              /\brefresh\b/i.test(message)
+                ? message
+                : `${message} Some resource imports may have completed. Refresh before retrying.`,
             );
+          }
         } finally {
           if (currentCollectionContext.current === context) {
             try {
@@ -2644,9 +2712,9 @@ export function PluginsPage({
         source?.kind === 'curated'
           ? `curated:${pluginKey}`
           : `mkt:${sourceId}/${pluginKey}`;
-      return entries.find((entry) => entry.id === entryId);
+      return followOpenEntry(entries, listingIds, entryId)?.row;
     },
-    [entries, marketplaceSources.sources],
+    [entries, listingIds, marketplaceSources.sources],
   );
 
   useEffect(() => {
@@ -2671,7 +2739,11 @@ export function PluginsPage({
       (entry) =>
         entry.key.toLowerCase() === pendingSourcePlugin.pluginKey.toLowerCase(),
     );
-    const entry = plugin ? sourcePluginEntry(source.id, plugin.key) : undefined;
+    // A link can name a plugin by its listing, which its installed row does not.
+    const entry = sourcePluginEntry(
+      source.id,
+      plugin?.key ?? pendingSourcePlugin.pluginKey,
+    );
     if (entry) handleSelectEntry(entry);
     else
       setSourceNavigationError(
@@ -2770,11 +2842,28 @@ export function PluginsPage({
     ],
   );
 
+  const openDetail =
+    retainedDetail?.openedId === selectedEntryId ? retainedDetail : null;
+  const openRowId = openDetail?.entry.id;
+  const openListingId = openDetail?.listingId;
   // Resolved against the full projection, not `visibleEntries`: a detail
   // surface must survive the user switching away from the MCP servers tab.
+  const followedEntry = useMemo(
+    () =>
+      selectedEntryId === null
+        ? null
+        : followOpenEntry(
+            entries,
+            listingIds,
+            selectedEntryId,
+            openRowId !== undefined && openListingId !== undefined
+              ? { rowId: openRowId, listingId: openListingId }
+              : null,
+          ),
+    [entries, listingIds, openListingId, openRowId, selectedEntryId],
+  );
   const foundSelectedEntry = useMemo(() => {
-    const entry = entries.find((item) => item.id === selectedEntryId);
-    if (entry) return entry;
+    if (followedEntry) return followedEntry.row;
     // Dedupe affects browsing only. Direct shared-agent links still resolve
     // from the unfiltered shared inventory and retain their install review.
     if (!selectedEntryId?.startsWith('agent:shared:')) return null;
@@ -2790,17 +2879,21 @@ export function PluginsPage({
         sharedAgents: capabilityInventory.sharedAgents,
       }).find((item) => item.id === selectedEntryId) ?? null
     );
-  }, [entries, selectedEntryId, capabilityInventory.sharedAgents]);
+  }, [followedEntry, selectedEntryId, capabilityInventory.sharedAgents]);
   // Shared skills and collections are filtered server-side. Retain the last
   // resolved entry so a rename that stops matching the query does not close
   // its open detail page when the refreshed inventory omits that row.
   useEffect(() => {
     if (selectedEntryId === null) {
-      setRetainedDetailEntry(null);
+      setRetainedDetail(null);
     } else if (foundSelectedEntry) {
-      setRetainedDetailEntry(foundSelectedEntry);
+      setRetainedDetail({
+        openedId: selectedEntryId,
+        entry: foundSelectedEntry,
+        listingId: followedEntry?.listingId ?? foundSelectedEntry.id,
+      });
     }
-  }, [foundSelectedEntry, selectedEntryId]);
+  }, [followedEntry?.listingId, foundSelectedEntry, selectedEntryId]);
   useEffect(() => {
     if (
       showingSources &&
@@ -2809,7 +2902,7 @@ export function PluginsPage({
       !selectedSource
     ) {
       setSelectedEntryId(null);
-      setRetainedDetailEntry(null);
+      setRetainedDetail(null);
     }
   }, [
     marketplaceSources.sources,
@@ -2820,9 +2913,7 @@ export function PluginsPage({
   const selectedEntry = useMemo(() => {
     const base =
       foundSelectedEntry ??
-      (retainedDetailEntry?.id === selectedEntryId
-        ? retainedDetailEntry
-        : null) ??
+      openDetail?.entry ??
       (installedSkillDetailEntry?.id === selectedEntryId
         ? installedSkillDetailEntry
         : null) ??
@@ -2845,7 +2936,7 @@ export function PluginsPage({
   }, [
     detailNameOverride,
     foundSelectedEntry,
-    retainedDetailEntry,
+    openDetail,
     installedSkillDetailEntry,
     linkedSharedSkillEntry,
     selectedEntryId,
@@ -2953,7 +3044,11 @@ export function PluginsPage({
         providerConnectors: [],
       }).find((candidate): boolean => candidate.ref.type === 'local-mcp');
       if (!entry) return;
-      setRetainedDetailEntry(entry);
+      setRetainedDetail({
+        openedId: entry.id,
+        entry,
+        listingId: entry.id,
+      });
       handleSelectEntry(entry);
       setEntryDetailNonce((nonce): number => nonce + 1);
     },
@@ -3235,7 +3330,7 @@ export function PluginsPage({
     return entryUsesDetailPage(selectedEntry, servers);
   }, [selectedEntry, servers]);
   const selectedDetailPageEntryId =
-    selectedEntryUsesDetailPage && selectedEntry ? selectedEntry.id : null;
+    selectedEntryUsesDetailPage && selectedEntry ? selectedEntryId : null;
   const skillEditorOpen =
     selectedDetailPageEntryId !== null &&
     skillEditorEntryId === selectedDetailPageEntryId;
@@ -3491,7 +3586,7 @@ export function PluginsPage({
       ) {
         closeEntryDetail();
       }
-      setRetainedDetailEntry(null);
+      setRetainedDetail(null);
       setLinkedSharedSkill(null);
       setDetailNameOverride(null);
     };
@@ -3573,6 +3668,9 @@ export function PluginsPage({
   // New Customize's Manage marketplaces… opens the Marketplaces page
   // (CAN-6814).
   const openMarketplacesView = (): void => selectTypeTab('sources');
+  // The open detail's identity; its row's id can change under it (CAN-9920).
+  const openedIdOf = (entry: UnifiedPluginEntry): string =>
+    selectedEntryId ?? entry.id;
   // One prop wiring for both presentations: the inline sub-page (shell-owned
   // branches) and the dialog fallback (skill/MCP-owned branches) must stay
   // behaviorally identical, so they render from the same closure.
@@ -3584,7 +3682,7 @@ export function PluginsPage({
       workflowActions={workflowActions}
       relatedEntries={entries}
       publisherSkills={publisherSkills.skills}
-      key={`${detailEntry.id}:${entryDetailIntent}:${entryDetailNonce}`}
+      key={`${openedIdOf(detailEntry)}:${entryDetailIntent}:${entryDetailNonce}`}
       entry={detailEntry}
       onOpenMarketplaceSource={
         marketplaceSourcesAvailable
@@ -3596,7 +3694,15 @@ export function PluginsPage({
           : undefined
       }
       presentation={presentation}
-      initialIntent={entryDetailIntent}
+      initialIntent={entryDetailIntent === 'view' ? 'view' : 'add'}
+      {...(canAddOfficialCodex
+        ? {
+            officialCodexAdd: {
+              refresh: refreshMarketplaces,
+              startNow: entryDetailIntent === 'add',
+            },
+          }
+        : {})}
       mcpTarget={
         mcpNavigation?.entryId === selectedEntryId
           ? mcpNavigation.target
@@ -3668,14 +3774,16 @@ export function PluginsPage({
         // dialog-owned detail hops to a page-owned related entry.
         captureDetailReturnScrollTop();
         setEntryDetailStack((prev) =>
-          detailEntry.id === entryId ? prev : [...prev, detailEntry.id],
+          detailEntry.id === entryId
+            ? prev
+            : [...prev, openedIdOf(detailEntry)],
         );
         setSelectedEntryId(entryId);
         setEntryDetailIntent(intent);
       }}
       onOpenPipeline={(target) => {
         const returnToEntryContext = {
-          entryId: detailEntry.id,
+          entryId: openedIdOf(detailEntry),
           stack: entryDetailStack,
           ...(entryDetailPipelineReturn
             ? { pipelineReturn: entryDetailPipelineReturn }
@@ -4874,6 +4982,7 @@ export function PluginsPage({
       {pluginShareTarget && (
         <SharePluginModal
           pluginRef={pluginShareTarget.pluginRef}
+          refKeys={pluginShareTarget.refKeys}
           name={pluginShareTarget.name}
           description={pluginShareTarget.description}
           onClose={() => setPluginShareTarget(null)}

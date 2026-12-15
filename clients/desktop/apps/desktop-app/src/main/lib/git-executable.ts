@@ -30,7 +30,13 @@ import type {
   GitExecutableStatus,
 } from '@canopy/desktop-shared/types';
 import type { WorkerGitExecutableIssue } from '@canopy/protocol/canopy-core';
-import { readPreferencesFile, writePreferencesFile } from './preferences-store';
+import { CanopyOperationError } from '@canopy/core-runtime';
+import {
+  readPreferencesFile,
+  runAfterPendingPreferenceSaves,
+  runSerializedWithPreferencesWrites,
+  updatePreferencesFile,
+} from './preferences-store';
 import { readSavedGitExecutablePath } from './saved-git-executable-path';
 import { isErrnoException } from './type-guards';
 
@@ -265,46 +271,62 @@ function logGitCacheWriteFailure(error: unknown): void {
   console.warn('Could not save the detected Git executable path:', error);
 }
 
-const LIVE_DETECTION_STATE: DetectionState = {
-  readSavedPath: () => getCachedGitExecutablePath(),
-  readPublishedPath: () => process.env.CANOPY_GIT_EXECUTABLE,
-  readLinuxDiscoveredPath: () => linuxDiscoveredPath,
-  beginLinuxDetection: () => {
-    const generation = ++linuxDetectionGeneration;
-    return () => generation === linuxDetectionGeneration;
-  },
-  publish: (path) => publishGitExecutablePath(path),
-  unpublish: (path) => clearPublishedGitExecutablePath(path),
-  // Detection's cache writes are best-effort: preferences refuse writes after
-  // a failed recovery (CAN-5154), and usable Git must stay usable then.
-  save: async (path) => {
-    try {
-      await setCachedGitExecutablePath(path);
-    } catch (error) {
-      logGitCacheWriteFailure(error);
-      publishGitExecutablePath(path.trim());
-    }
-  },
-  clearSaved: async (savedPath) => {
-    try {
-      await clearCachedGitExecutablePath();
-    } catch (error) {
-      logGitCacheWriteFailure(error);
-      // Not a reread: a write that installed '' before rejecting reads back
-      // null, and unpublishing null removes any override.
-      clearPublishedGitExecutablePath(savedPath);
-    }
-  },
-  acceptLinux: (path, discovered) => {
-    validatedLinuxPath = path;
-    if (discovered) linuxDiscoveredPath = path;
-    publishGitExecutablePath(path);
-  },
-  forgetLinuxDiscovery: () => forgetLinuxDiscoveredPath(),
-  rememberMacValidation: (path) => {
-    validatedMacPath = path;
-  },
-};
+/**
+ * The live state for one detection. Once a Browse adopts a Git after it
+ * began (CAN-9912 review Run 2), its saves, publications, clears and macOS
+ * memo are dropped: what it read is older than the browsed Git.
+ */
+function liveDetectionState(): DetectionState {
+  const epoch = gitSelectionEpoch;
+  const current = (): boolean => epoch === gitSelectionEpoch;
+  return {
+    readSavedPath: () => getCachedGitExecutablePath(),
+    readPublishedPath: () => process.env.CANOPY_GIT_EXECUTABLE,
+    readLinuxDiscoveredPath: () => linuxDiscoveredPath,
+    beginLinuxDetection: () => {
+      const generation = ++linuxDetectionGeneration;
+      return () => current() && generation === linuxDetectionGeneration;
+    },
+    publish: (path) => {
+      if (current()) publishGitExecutablePath(path);
+    },
+    unpublish: (path) => {
+      if (current()) clearPublishedGitExecutablePath(path);
+    },
+    // Detection's cache writes are best-effort: preferences refuse writes
+    // after a failed recovery (CAN-5154), and usable Git must stay usable then.
+    save: async (path) => {
+      if (!current()) return;
+      try {
+        await setCachedGitExecutablePath(path);
+      } catch (error) {
+        logGitCacheWriteFailure(error);
+        if (current()) publishGitExecutablePath(path.trim());
+      }
+    },
+    // Clears only the choice that failed, and only while it is still main's.
+    clearSaved: async (savedPath) => {
+      if (!current()) return;
+      try {
+        await clearCachedGitExecutablePath(savedPath);
+      } catch (error) {
+        logGitCacheWriteFailure(error);
+        // Not a reread: a write that installed '' before rejecting reads back
+        // null, and unpublishing null removes any override.
+        if (current()) clearPublishedGitExecutablePath(savedPath);
+      }
+    },
+    acceptLinux: (path, discovered) => {
+      validatedLinuxPath = path;
+      if (discovered) linuxDiscoveredPath = path;
+      publishGitExecutablePath(path);
+    },
+    forgetLinuxDiscovery: () => forgetLinuxDiscoveredPath(),
+    rememberMacValidation: (path) => {
+      if (current()) validatedMacPath = path;
+    },
+  };
+}
 
 /**
  * A detection that answers as the live one would without changing anything:
@@ -680,10 +702,90 @@ function isMissingCandidateError(error: unknown): boolean {
   );
 }
 
-export async function getCachedGitExecutablePath(): Promise<string | null> {
+/**
+ * A Git the daemon saved for Settings' Browse (CAN-9912) that main's
+ * preference view may not show yet: main re-reads the daemon's commit after
+ * the reply. Until then `path` stands in for every value in `older`, the
+ * values main's preferences held before the save (the one main read right
+ * after it, and every choice an unconfirmed earlier Browse superseded).
+ * `older` is unknown until that first read, when every value reads as
+ * `path`. Only a read that started after the adoption ends it, by showing
+ * `path` itself or a value newer than all of `older`: an older read, or one
+ * showing an earlier Browse, never does (review Run 2).
+ */
+interface AdoptedSelection {
+  readonly path: string;
+  /** Reads numbered above this started after the adoption. */
+  readonly afterRead: number;
+  readonly superseded: ReadonlySet<string | null>;
+  older?: ReadonlySet<string | null>;
+}
+
+let adoptedSelection: AdoptedSelection | null = null;
+/**
+ * Bumped by every Browse adoption. A detection that began before one may not
+ * publish, save, clear or memo anything (review Run 2): its Git is older
+ * than the browsed one on every platform.
+ */
+let gitSelectionEpoch = 0;
+let preferenceReads = 0;
+/** The latest-started preference read that has settled. */
+let newestPreferenceRead: {
+  readonly read: number;
+  readonly saved: string | null;
+} | null = null;
+
+function overAdoptedSelection(saved: string | null): string | null {
+  const adopted = adoptedSelection;
+  if (adopted === null || saved === adopted.path) return saved;
+  return adopted.older === undefined || adopted.older.has(saved)
+    ? adopted.path
+    : saved;
+}
+
+/**
+ * The saved preference with its read's number. A read that settles after a
+ * later-started one answers with that one's value, so an older read never
+ * moves main's view backwards.
+ */
+async function readSavedGitExecutablePreference(): Promise<{
+  readonly read: number;
+  readonly saved: string | null;
+}> {
+  const read = ++preferenceReads;
   const preferences = await readPreferencesFile();
   const cached = preferences.gitExecutablePath.trim();
-  return cached.length > 0 ? cached : null;
+  const newest = newestPreferenceRead;
+  if (newest !== null && newest.read > read)
+    return { read, saved: newest.saved };
+  newestPreferenceRead = { read, saved: cached.length > 0 ? cached : null };
+  return newestPreferenceRead;
+}
+
+/** Ends the adoption once a read that started after it shows the save or newer. */
+function settleAdoptedSelection(read: number, saved: string | null): void {
+  const adopted = adoptedSelection;
+  if (adopted === null || read <= adopted.afterRead) return;
+  if (
+    saved === adopted.path ||
+    (adopted.older !== undefined && !adopted.older.has(saved))
+  )
+    adoptedSelection = null;
+}
+
+export async function getCachedGitExecutablePath(): Promise<string | null> {
+  const { read, saved } = await readSavedGitExecutablePreference();
+  settleAdoptedSelection(read, saved);
+  return overAdoptedSelection(saved);
+}
+
+function useGitExecutablePath(path: string): void {
+  if (isLinuxGitSupported()) {
+    linuxDetectionGeneration += 1;
+    detectionPromise = null;
+    forgetLinuxDiscoveredPath();
+  }
+  publishGitExecutablePath(path);
 }
 
 export async function setCachedGitExecutablePath(path: string): Promise<void> {
@@ -691,18 +793,125 @@ export async function setCachedGitExecutablePath(path: string): Promise<void> {
   if (!trimmed) {
     throw new Error('Git executable path is required');
   }
-  await writePreferencesFile({ gitExecutablePath: trimmed });
-  if (isLinuxGitSupported()) {
-    linuxDetectionGeneration += 1;
-    detectionPromise = null;
-    forgetLinuxDiscoveredPath();
-  }
-  publishGitExecutablePath(trimmed);
+  const epoch = gitSelectionEpoch;
+  // A Browse adopted while this waited or wrote is newer (review Run 3).
+  await updatePreferencesFile(() =>
+    epoch === gitSelectionEpoch ? { gitExecutablePath: trimmed } : null,
+  );
+  if (epoch !== gitSelectionEpoch) return;
+  adoptedSelection = null;
+  useGitExecutablePath(trimmed);
 }
 
-export async function clearCachedGitExecutablePath(): Promise<void> {
+/**
+ * Main's own Git after the daemon saved `path` for Settings' Browse
+ * (CAN-9912): the effects of {@link setCachedGitExecutablePath} without its
+ * preference write, which the daemon made. Every later spawn and detection
+ * uses `path`, even before main's preference view shows the daemon's save,
+ * and no detection that began earlier, on any platform, can publish, save,
+ * clear or memo over it. On macOS `path` is the daemon-validated real path,
+ * so the spawn fast path keeps it.
+ */
+async function adoptSelectedGitExecutablePath(path: string): Promise<void> {
+  const trimmed = path.trim();
+  if (!trimmed) throw new Error('Git executable path is required');
+  const previous = adoptedSelection;
+  const superseded = new Set<string | null>(previous?.older ?? []);
+  if (previous) {
+    for (const value of previous.superseded) superseded.add(value);
+    superseded.add(previous.path);
+  }
+  superseded.delete(trimmed);
+  const adopted: AdoptedSelection = {
+    path: trimmed,
+    afterRead: preferenceReads,
+    superseded,
+  };
+  adoptedSelection = adopted;
+  gitSelectionEpoch += 1;
+  detectionPromise = null;
+  useGitExecutablePath(trimmed);
+  if (!isLinuxGitSupported() && getEffectivePlatform() === 'darwin')
+    validatedMacPath = trimmed;
+  let read: { readonly read: number; readonly saved: string | null };
+  try {
+    read = await readSavedGitExecutablePreference();
+  } catch {
+    // Unreadable now: every other value stays older until main reads the save.
+    return;
+  }
+  settleAdoptedSelection(read.read, read.saved);
+  if (adoptedSelection !== adopted || adopted.older !== undefined) return;
+  const older = new Set(superseded);
+  older.add(read.saved);
+  adopted.older = older;
+}
+
+/** Browse refused before the send: nothing was validated or saved. */
+export function gitExecutableDaemonUnavailable(
+  reason: string,
+  cause?: unknown,
+): CanopyOperationError {
+  return new CanopyOperationError(
+    {
+      kind: 'unavailable',
+      code: 'core.config.gitExecutable.daemonUnavailable',
+      message:
+        "The background service isn't available, so the Git executable wasn't changed. Try again in a moment.",
+      details: { reason, effects: 'none' },
+      retry: { kind: 'same_request' },
+    },
+    cause,
+  );
+}
+
+/**
+ * Browse's daemon save and main's adoption of it, in one slot of main's
+ * preference writes (review Run 3) queued right behind a drain of its outbox:
+ * earlier writes commit first, and saves still held refuse it (review Run 4).
+ */
+export async function selectGitExecutableInOrder<
+  T extends { readonly path: string },
+>(select: () => Promise<T>): Promise<T> {
+  let adopted: Promise<void> | undefined;
+  const drained = runAfterPendingPreferenceSaves(() => Promise.resolve());
+  const selected = await runSerializedWithPreferencesWrites(async () => {
+    if ((await drained).status !== 'ran')
+      throw gitExecutableDaemonUnavailable('outbox');
+    const result = await select();
+    adopted = adoptSelectedGitExecutablePath(result.path); // Reads after the slot.
+    return result;
+  });
+  await adopted;
+  return selected;
+}
+
+/** Test seam: forgets a Browse adoption main's preferences never caught up to. */
+export function resetGitExecutableAdoptionForTests(): void {
+  adoptedSelection = null;
+}
+
+/**
+ * Clears main's saved Git. With `failed`, a detection's clear: only while
+ * main's choice is still the one that failed validation. A Browse adopted
+ * meanwhile keeps its Git either way.
+ */
+export async function clearCachedGitExecutablePath(
+  failed?: string,
+): Promise<void> {
+  const epoch = gitSelectionEpoch;
   const cached = await getCachedGitExecutablePath();
-  await writePreferencesFile({ gitExecutablePath: '' });
+  let cleared = false; // Rechecked in the queue (review Run 3), as a save is.
+  await updatePreferencesFile((latest) => {
+    cleared =
+      epoch === gitSelectionEpoch &&
+      (failed === undefined ||
+        overAdoptedSelection(latest.gitExecutablePath.trim() || null) ===
+          failed);
+    return cleared ? { gitExecutablePath: '' } : null;
+  });
+  if (!cleared || epoch !== gitSelectionEpoch) return;
+  adoptedSelection = null;
   clearPublishedGitExecutablePath(cached);
   if (isLinuxGitSupported()) {
     linuxDetectionGeneration += 1;
@@ -714,7 +923,7 @@ export async function clearCachedGitExecutablePath(): Promise<void> {
 export async function validateGitExecutable(
   candidate: string,
 ): Promise<{ path: string; version: string }> {
-  return validateCandidate(candidate, LIVE_DETECTION_STATE);
+  return validateCandidate(candidate, liveDetectionState());
 }
 
 async function validateCandidate(
@@ -852,7 +1061,7 @@ export function detectGitExecutableShared(options?: {
   }
 
   const detection: Promise<GitExecutableDetection> =
-    detectGitExecutableInternal(force, LIVE_DETECTION_STATE).finally(() => {
+    detectGitExecutableInternal(force, liveDetectionState()).finally(() => {
       // A superseded detection must not clear the newer one other callers share.
       if (detectionPromise === detection) detectionPromise = null;
     });
@@ -882,6 +1091,41 @@ export function previewGitExecutable(options: {
     return detectionPromise;
   }
   return detectGitExecutableInternal(options.force, previewDetectionState());
+}
+
+/**
+ * Whether main's detection reports the real host platform. An E2E platform
+ * override describes a platform the daemon does not run on, so its status
+ * stays in process.
+ */
+export function isGitExecutablePlatformNative(): boolean {
+  return getEffectivePlatform() === hostPlatformOperatingSystem();
+}
+
+/**
+ * After the daemon answered `git-executable:status` or `:redetect`
+ * (CAN-9905): main's own Git consumers still read the Git main published, so
+ * main's shared detection runs once in the background and applies the effects
+ * the in-process projection would have. A status runs it only while main has
+ * published no Git; a recheck always does, so the user's Recheck also
+ * refreshes main's published Git and saved choice. A running detection the
+ * call would join applies them instead. Returns the started detection.
+ */
+export function ensureGitExecutablePublished(options: {
+  force: boolean;
+}): Promise<GitExecutableDetection> | undefined {
+  // A running detection this call would join applies the effects; a forced
+  // recheck on Linux and Windows replaces it, as Redetect did in process.
+  if (
+    detectionPromise &&
+    shouldJoinGitExecutableDetection(getEffectivePlatform(), options.force)
+  )
+    return undefined;
+  if (!options.force && process.env.CANOPY_GIT_EXECUTABLE?.trim())
+    return undefined;
+  const detection = detectGitExecutableShared(options);
+  void detection.catch(() => undefined);
+  return detection;
 }
 
 export async function detectWinget(): Promise<{
@@ -1018,7 +1262,9 @@ export async function getResolvedGitExecutableForSpawn(
   if (published && isLinuxGitSupported()) {
     // The saved choice outranks whatever an environment publishes, including
     // this module's own earlier publication inherited through a copy.
-    const saved = await readSavedGitExecutablePath(getCachedGitExecutablePath);
+    const saved = overAdoptedSelection(
+      await readSavedGitExecutablePath(getCachedGitExecutablePath),
+    );
     if (saved && saved !== published) published = undefined;
   }
   if (env !== process.env && published) {
@@ -1043,7 +1289,7 @@ export async function getResolvedGitExecutableForSpawn(
         ) {
           await access(published, constants.X_OK);
           if (publishedGeneration !== linuxDetectionGeneration) {
-            return getResolvedGitExecutableForSpawn(env);
+            return await getResolvedGitExecutableForSpawn(env);
           }
           return published;
         }
@@ -1066,10 +1312,15 @@ export async function getResolvedGitExecutableForSpawn(
   }
   // Detection is shared by concurrent callers, validates the replacement and
   // updates both preferences and the environment. Never install automatically.
+  const epoch = gitSelectionEpoch;
   const detection = detectGitExecutable();
   const generation = linuxDetectionGeneration;
   const detected = await detection;
-  if (isLinuxGitSupported() && generation !== linuxDetectionGeneration) {
+  // A Browse adopted meanwhile outranks what this detection found.
+  if (
+    epoch !== gitSelectionEpoch ||
+    (isLinuxGitSupported() && generation !== linuxDetectionGeneration)
+  ) {
     return getResolvedGitExecutableForSpawn(env);
   }
   if (!detected.ready || !detected.path) {

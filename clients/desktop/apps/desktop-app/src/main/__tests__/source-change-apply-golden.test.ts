@@ -20,6 +20,12 @@ import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import { BrowserWindow } from 'electron';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { isWorktreeUuid } from '@canopy/protocol/uuid';
+import type { useProjectsStore as ProjectsStoreHook } from '../../renderer/src/stores/projectsStore';
+import type { useGitHubStore as GitHubStoreHook } from '../../renderer/src/stores/githubStore';
+// The renderer projects store loads a skeleton component it never renders here.
+jest.mock('@canopy/ui-shared/primitives/Skeleton', () => ({
+  Skeleton: (): null => null,
+}));
 const mockSent: { channel: string; payload: unknown }[] = [];
 jest.mock('../lib/window-send', () => ({
   sendToWindow: (_window: unknown, channel: string, payload: unknown): number =>
@@ -54,7 +60,7 @@ jest.mock('node:child_process', () => {
 });
 const mockHandlers = new Map<
   string,
-  (event: unknown, request: unknown) => Promise<unknown>
+  (event: unknown, request: unknown, ...rest: unknown[]) => Promise<unknown>
 >();
 jest.mock('../ipc/register', () => ({
   registerIpcHandler: (
@@ -70,10 +76,14 @@ jest.mock('../lib/workspace-worktree-runtime', () => ({
   startWorkspaceRepoSetupAndDiscovery: jest.fn(),
   resolveWorkspaceWorktreeBranchName: jest.fn(() => Promise.resolve('task')),
 }));
-jest.mock('../lib/workspace-reference-repo-poller', () => ({
+// CAN-9912: the reference repository owner is the daemon's; main's client
+// sends nothing here.
+jest.mock('../lib/workspace-reference-repo', () => ({
+  ...jest.requireActual<Record<string, unknown>>(
+    '../lib/workspace-reference-repo',
+  ),
   requestRefresh: jest.fn(),
-  startPolling: jest.fn(),
-  stopPolling: jest.fn(),
+  startReferenceRepoStatusEvents: jest.fn(),
 }));
 jest.mock('../lib/org-member-multi-repo-sync-deps', () => ({
   getOrgMemberMultiRepoSync: (): {
@@ -109,14 +119,30 @@ import type {
   ProjectsLoadResult,
   WorkspaceReadRevisions,
 } from '@canopy/desktop-shared/workspace-read-revisions';
-import * as codeGraphBaseManager from '../lib/code-graph-base-manager';
+import * as codeGraphBaseMaintenance from '../code-graph/base-maintenance-runs';
 import * as githubPoller from '../lib/github-poller';
 import { getWorkspaceDir } from '../lib/paths';
 import { projectsLoadRevisions } from '../lib/projects-load-revisions';
+import { toIpcRejection } from '../ipc/app-error-rejection';
+import {
+  decodeIpcAppError,
+  formatIpcLegacyError,
+} from '@canopy/protocol/app-errors/ipc-rejection';
 import { __resetSidebarItemsStateForTests } from '../lib/sidebar-items';
 import * as worktreesFileWatcher from '../lib/worktrees-file-watcher';
 import * as bridgeWindow from '../remote-control/host/bridge-window';
+import { remoteBridgeCaller } from '../canopy-runtime/desktop-ipc-caller';
 import * as workspaceVisibility from '@canopy/desktop-shared/lib/workspace-visibility';
+import * as coreWorkspaceDrift from '@canopy/core-runtime/node/workspace/workspace-drift';
+import { createCoreWorkspaceDriftReadModule } from '@canopy/core-runtime/node/workspace/core-workspace-read-module';
+import {
+  findExistingProjectConfigFile,
+  getProjectConfigFileCandidates,
+  readCanopyJson,
+} from '../lib/canopy-json';
+import * as daemonHealth from '../canopy-runtime/electron-daemon-health';
+import * as daemonWorkspaceReadRoute from '../lib/daemon-workspace-read-route';
+import { desktopWorkspaceConfigNormalizer } from '../lib/workspace-persistence';
 const caller: CanopyCallerDescriptor = {
   principalId: 'local-desktop-user',
   clientInstanceId: 'source-golden',
@@ -399,6 +425,62 @@ it('preserves create/remove/prune effects, branch reuse and hook suppression', a
     expect(env?.CANOPY_GOLDEN_SECRET).toBeUndefined();
     expect(env?.GIT_TERMINAL_PROMPT).toBe(process.env.GIT_TERMINAL_PROMPT);
     expect(env?.GCM_INTERACTIVE).toBe(process.env.GCM_INTERACTIVE);
+  }
+}, 30_000);
+
+// CAN-8939: only the review patch may lazily fetch, so only it runs with the
+// transport allowlist, an empty core.askPass, the non-interactive switches
+// and no inherited askpass variable; the other review reads are unchanged.
+it('runs the review patch without prompts, askpass helpers or remote helpers', async () => {
+  const source = repo('review');
+  writeFileSync(join(source, '.gitignore'), 'repos/\nchanged\n');
+  const inherited = {
+    GIT_ASKPASS: '/x/askpass',
+    SSH_ASKPASS: '/x/ssh-askpass',
+    SSH_ASKPASS_REQUIRE: 'force',
+    GIT_TERMINAL_PROMPT: '1',
+    GCM_INTERACTIVE: 'always',
+    GIT_ALLOW_PROTOCOL: 'ext',
+  };
+  const before: [string, string | undefined][] = Object.keys(inherited).map(
+    (key) => [key, process.env[key]],
+  );
+  Object.assign(process.env, inherited);
+  try {
+    const reads = gitEffects.gitReviewFingerprintReads();
+    mockCommands.length = 0;
+    expect(await reads.run({ kind: 'review-patch', base: 'HEAD' }, source)).toContain('+changed'); // prettier-ignore
+    expect(await reads.run({ kind: 'review-head' }, source)).toMatch(/^[0-9a-f]{40}\n$/); // prettier-ignore
+    const [patch, head] = mockCommands;
+    expect(patch?.args).toEqual([
+      '--no-optional-locks', '-c', 'core.fsmonitor=',
+      '-c', 'protocol.allow=never',
+      '-c', 'protocol.file.allow=always',
+      '-c', 'protocol.git.allow=always',
+      '-c', 'protocol.http.allow=always',
+      '-c', 'protocol.https.allow=always',
+      '-c', 'protocol.ssh.allow=always',
+      '-c', 'core.askPass=',
+      'diff', '--no-ext-diff', '--no-textconv', '--end-of-options', 'HEAD',
+    ]); // prettier-ignore
+    expect(patch?.env?.GIT_TERMINAL_PROMPT).toBe('0');
+    expect(patch?.env?.GCM_INTERACTIVE).toBe('never');
+    // An inherited GIT_ALLOW_PROTOCOL is replaced, so no config admits ext.
+    expect(patch?.env?.GIT_ALLOW_PROTOCOL).toBe('file:git:http:https:ssh');
+    expect(Object.keys(patch?.env ?? {}).filter((key) => /askpass/i.test(key))).toEqual([]); // prettier-ignore
+    expect(head?.args).toEqual(['--no-optional-locks', '-c', 'core.fsmonitor=', 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}']); // prettier-ignore
+    expect(head?.env).toMatchObject({
+      GIT_ASKPASS: '/x/askpass',
+      SSH_ASKPASS: '/x/ssh-askpass',
+      SSH_ASKPASS_REQUIRE: 'force',
+      GIT_TERMINAL_PROMPT: '1',
+      GCM_INTERACTIVE: 'always',
+      GIT_ALLOW_PROTOCOL: 'ext',
+    });
+  } finally {
+    for (const [key, value] of before)
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
   }
 }, 30_000);
 
@@ -704,19 +786,29 @@ describe('projects:load revisions (CAN-3798)', () => {
     ],
   };
   let revisionsRoot = '';
+  /** What main's metadata route sent to the daemon's hosted commands. */
+  const metadataSent: [string, unknown][] = [];
   let revisionsRuntime: ReturnType<typeof createDesktopRuntime> | undefined;
   let closeRevisionsStore: (() => Promise<void>) | undefined;
   let alpha = '';
   let beta = '';
+  // The poller module mock gains syncTrackedWorkspaces for these cases only;
+  // afterEach puts back what it held, so later cases see the mock unchanged.
+  const pollerMock = jest.requireMock<Record<string, unknown>>(
+    '../lib/workspace-reference-repo',
+  );
+  let pollerHadSync = false;
+  let pollerSync: unknown;
 
   async function call(
     channel: string,
     sender: { id: number },
     request?: unknown,
+    ...rest: unknown[]
   ): Promise<unknown> {
     const handler = mockHandlers.get(channel);
     if (!handler) throw new Error(`missing handler ${channel}`);
-    return handler({ sender }, request);
+    return handler({ sender }, request, ...rest);
   }
 
   async function load(sender = localSender): Promise<ProjectsLoadResult> {
@@ -786,14 +878,16 @@ describe('projects:load revisions (CAN-3798)', () => {
       .spyOn(githubPoller, 'syncTrackedWorktrees')
       .mockImplementation(() => undefined);
     jest
-      .spyOn(codeGraphBaseManager, 'syncCodeGraphBaseRepositories')
+      .spyOn(codeGraphBaseMaintenance, 'syncCodeGraphBaseRepositories')
       .mockImplementation(() => undefined);
     jest
       .spyOn(worktreesFileWatcher, 'syncWorktreesFileWatchers')
       .mockImplementation(() => undefined);
+    pollerHadSync = Object.hasOwn(pollerMock, 'syncTrackedWorkspaces');
+    pollerSync = pollerMock.syncTrackedWorkspaces;
     Object.assign(
       jest.requireMock<Record<string, unknown>>(
-        '../lib/workspace-reference-repo-poller',
+        '../lib/workspace-reference-repo',
       ),
       { syncTrackedWorkspaces: jest.fn() },
     );
@@ -804,13 +898,36 @@ describe('projects:load revisions (CAN-3798)', () => {
         sender.id === remoteSender.id ? 'paired-mobile' : null,
       );
     __resetSidebarItemsStateForTests();
-    closeRevisionsStore = await installRoutedW5GoldenStore();
+    // Only the daemon decides metadata saves (CAN-9912 C1): the routed
+    // store hosts its metadata commands, and each sender is the caller main
+    // derives for it, a local window or the paired controller's bridge.
+    metadataSent.length = 0;
+    const routedStore = await installRoutedW5GoldenStore({
+      routeMetadata: true,
+      observeMetadata: (operation, params) =>
+        metadataSent.push([operation, params]),
+    });
+    closeRevisionsStore = routedStore;
     revisionsRuntime = createDesktopRuntime();
+    // The runtime registered its own route; the hosted commands' is newest.
+    routedStore.routeMetadata();
     const window = new BrowserWindow();
     registerProjectHandlers(
       () => window,
       revisionsRuntime,
-      () => writer,
+      (event: { sender: { id: number } }) =>
+        event.sender.id === remoteSender.id
+          ? remoteBridgeCaller(
+              {
+                controllerDeviceId: 'paired-mobile',
+                bridgeId: remoteSender.id,
+              },
+              writer.grants,
+            )
+          : {
+              ...writer,
+              clientInstanceId: `electron-web-contents:${event.sender.id}`,
+            },
     );
     alpha = await createProject('Alpha');
     beta = await createProject('Beta');
@@ -824,9 +941,58 @@ describe('projects:load revisions (CAN-3798)', () => {
     await closeRevisionsStore?.();
     closeRevisionsStore = undefined;
     jest.restoreAllMocks();
+    if (pollerHadSync) pollerMock.syncTrackedWorkspaces = pollerSync;
+    else delete pollerMock.syncTrackedWorkspaces;
     __resetSidebarItemsStateForTests();
     rmSync(revisionsRoot, { recursive: true, force: true });
   });
+
+  // CAN-9912 C1: these channels are decided only by the daemon. Each save
+  // reaches the hosted core.workspace.update or core.workspace.reorder, and
+  // the change it makes is what projects:load then reads.
+  it('sends workspace:update-metadata, workspace:reorder and projects:save to the daemon (CAN-9912 C1)', async () => {
+    await call(IPC_CHANNELS.workspaceUpdateMetadata, localSender, {
+      workspaceId: alpha,
+      pinned: true,
+    });
+    await call(IPC_CHANNELS.workspaceReorder, remoteSender, {
+      activeWorkspaceId: beta,
+      overWorkspaceId: alpha,
+    });
+    const delivered = (await load()).items;
+    await call(
+      IPC_CHANNELS.projectsSave,
+      localSender,
+      [...delivered]
+        .reverse()
+        .map((item) =>
+          item.id === beta ? { ...item, name: `${item.name} (2)` } : item,
+        ),
+      { replaceWorkspaceOrder: true },
+    );
+    expect(metadataSent.map(([operation]) => operation)).toEqual([
+      'core.workspace.update',
+      'core.workspace.reorder',
+      'core.workspace.update',
+      'core.workspace.reorder',
+    ]);
+    expect(metadataSent[0]?.[1]).toMatchObject({
+      workspaceId: alpha,
+      patch: { pinned: true },
+    });
+    expect(metadataSent[1]?.[1]).toMatchObject({
+      activeWorkspaceId: beta,
+      overWorkspaceId: alpha,
+    });
+    expect(metadataSent[3]?.[1]).toEqual({
+      workspaceOrder: [...delivered].reverse().map(({ id }) => id),
+    });
+    const after = await load();
+    expect(after.items.find(({ id }) => id === alpha)?.pinned).toBe(true);
+    expect(after.items.map(({ id }) => id)).toEqual(
+      [...delivered].reverse().map(({ id }) => id),
+    );
+  }, 60_000);
 
   it('publishes the revisions core.workspace.list publishes after a logged change', async () => {
     await renameAll('(2)');
@@ -996,5 +1162,506 @@ describe('projects:load revisions (CAN-3798)', () => {
       workspaces: { [protoId]: 7, alpha: 5 },
     });
     expect(JSON.parse(JSON.stringify(revisions))).toEqual(revisions);
+  });
+
+  // CAN-3798 PR B: the two workspace edits check a revision they send, and a
+  // stale one reaches the renderer as a typed conflict it can refresh on.
+  /** The revisions a load held, then a rename and an unchecked move past them. */
+  async function staleAfterChange(): Promise<{
+    workspace: number;
+    collection: number;
+  }> {
+    const held = (await load()).revisions;
+    const workspace = held?.workspaces[alpha];
+    const collection = held?.collection;
+    if (workspace === undefined || collection === undefined)
+      throw new Error('no revisions published');
+    await renameAll('(2)');
+    await call(IPC_CHANNELS.workspaceReorder, localSender, {
+      activeWorkspaceId: beta,
+      overWorkspaceId: alpha,
+    });
+    return { workspace, collection };
+  }
+
+  async function refusal(
+    channel: string,
+    sender: { id: number },
+    request: unknown,
+  ): Promise<unknown> {
+    try {
+      await call(channel, sender, request);
+    } catch (error) {
+      return error;
+    }
+    throw new Error(`${channel} was not refused`);
+  }
+
+  /** What the renderer decodes from main's rejection of `thrown`. */
+  function rendererFailure(channel: string, thrown: unknown): unknown {
+    const rejection = toIpcRejection(channel, thrown);
+    return decodeIpcAppError(
+      formatIpcLegacyError(channel, `${rejection.name}: ${rejection.message}`),
+    )?.operationFailure;
+  }
+
+  async function pinned(id: string): Promise<boolean> {
+    return (await load()).items.find((item) => item.id === id)?.pinned === true;
+  }
+
+  async function order(): Promise<string[]> {
+    return (await load()).items.map((item) => item.id);
+  }
+
+  it.each([
+    ['the local window', localSender],
+    ['a paired controller', remoteSender],
+  ])(
+    'refuses a stale workspace:update-metadata from %s as a typed revision conflict, and checks only a sent revision',
+    async (_label, sender) => {
+      const stale = await staleAfterChange();
+
+      const refused = await refusal(
+        IPC_CHANNELS.workspaceUpdateMetadata,
+        sender,
+        { workspaceId: alpha, pinned: true, expectedRevision: stale.workspace },
+      );
+
+      expect(
+        rendererFailure(IPC_CHANNELS.workspaceUpdateMetadata, refused),
+      ).toEqual({
+        status: 'conflict',
+        code: 'core.workspace.revisionConflict',
+        retry: { kind: 'after_refresh', resource: 'core.workspace.get' },
+      });
+      expect(await pinned(alpha)).toBe(false);
+
+      await call(IPC_CHANNELS.workspaceUpdateMetadata, sender, {
+        workspaceId: alpha,
+        pinned: true,
+        expectedRevision: (await load()).revisions?.workspaces[alpha],
+      });
+      expect(await pinned(alpha)).toBe(true);
+      // Without a revision the edit is unchecked, as before.
+      await call(IPC_CHANNELS.workspaceUpdateMetadata, sender, {
+        workspaceId: alpha,
+        pinned: false,
+      });
+      expect(await pinned(alpha)).toBe(false);
+    },
+    60_000,
+  );
+
+  it('refuses a stale workspace:reorder as a typed revision conflict and moves with the current one', async () => {
+    const stale = await staleAfterChange();
+    const before = await order();
+    const [first, second] = before;
+    if (!first || !second) throw new Error('two workspaces expected');
+
+    const refused = await refusal(IPC_CHANNELS.workspaceReorder, localSender, {
+      activeWorkspaceId: second,
+      overWorkspaceId: first,
+      expectedRevision: stale.collection,
+    });
+
+    expect(rendererFailure(IPC_CHANNELS.workspaceReorder, refused)).toEqual({
+      status: 'conflict',
+      code: 'core.workspace.revisionConflict',
+      retry: { kind: 'after_refresh', resource: 'core.workspace.list' },
+    });
+    expect(await order()).toEqual(before);
+
+    await call(IPC_CHANNELS.workspaceReorder, localSender, {
+      activeWorkspaceId: second,
+      overWorkspaceId: first,
+      expectedRevision: (await load()).revisions?.collection,
+    });
+    expect(await order()).toEqual([second, first]);
+  }, 60_000);
+
+  it('refuses a malformed revision before writing, and leaves other failures untyped', async () => {
+    const before = await order();
+    for (const expectedRevision of [-1, 1.5, '3', null, Number.NaN]) {
+      await expect(
+        call(IPC_CHANNELS.workspaceUpdateMetadata, localSender, {
+          workspaceId: alpha,
+          pinned: true,
+          expectedRevision,
+        }),
+      ).rejects.toThrow('Invalid expectedRevision');
+      await expect(
+        call(IPC_CHANNELS.workspaceReorder, localSender, {
+          activeWorkspaceId: beta,
+          overWorkspaceId: alpha,
+          expectedRevision,
+        }),
+      ).rejects.toThrow('Invalid expectedRevision');
+    }
+    expect(await pinned(alpha)).toBe(false);
+    expect(await order()).toEqual(before);
+
+    // A refusal that is not a revision conflict keeps no typed failure.
+    const missing = await refusal(
+      IPC_CHANNELS.workspaceUpdateMetadata,
+      localSender,
+      { workspaceId: 'missing-workspace', pinned: true },
+    );
+    expect(
+      rendererFailure(IPC_CHANNELS.workspaceUpdateMetadata, missing),
+    ).toBeUndefined();
+  }, 60_000);
+
+  // The renderer store over these real handlers: an edit takes the revision
+  // it sends, so the window's next edit of that workspace is not refused by
+  // its own earlier write, and only that workspace's revision goes.
+  interface RendererStores {
+    projects: typeof ProjectsStoreHook;
+    sent: Record<string, unknown>[];
+    toasts: unknown[];
+  }
+
+  async function rendererStores(): Promise<RendererStores> {
+    const sent: Record<string, unknown>[] = [];
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        api: {
+          loadProjects: () => call(IPC_CHANNELS.projectsLoad, localSender),
+          updateWorkspaceMetadata: (request: Record<string, unknown>) => {
+            sent.push({ ...request });
+            return call(
+              IPC_CHANNELS.workspaceUpdateMetadata,
+              localSender,
+              request,
+            );
+          },
+          getDiffStatsBatch: () => Promise.resolve([]),
+        },
+        appErrors: { resolveOperationFailure: (): undefined => undefined },
+        setTimeout,
+        clearTimeout,
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: { visibilityState: 'visible', hasFocus: () => true },
+    });
+    const { useProjectsStore } =
+      await import('../../renderer/src/stores/projectsStore');
+    const { useGitHubStore }: { useGitHubStore: typeof GitHubStoreHook } =
+      await import('../../renderer/src/stores/githubStore');
+    const toasts: unknown[] = [];
+    jest
+      .spyOn(useGitHubStore.getState(), 'addToast')
+      .mockImplementation((...args: unknown[]) => {
+        toasts.push(args);
+      });
+    useProjectsStore.setState({ projects: [], workspaceRevisions: null });
+    await useProjectsStore.getState().loadProjects({ silent: true });
+    return { projects: useProjectsStore, sent, toasts };
+  }
+
+  afterEach(() => {
+    Reflect.deleteProperty(globalThis, 'window');
+    Reflect.deleteProperty(globalThis, 'document');
+  });
+
+  it('lands two edits of one workspace from the renderer store: the second sends no revision', async () => {
+    const { projects, sent, toasts } = await rendererStores();
+    const held = projects.getState().workspaceRevisions?.workspaces[alpha];
+    expect(held).toBeDefined();
+
+    await projects.getState().setWorkspacePinned(alpha, true);
+    await projects.getState().setWorkspaceItemSortMode(alpha, 'last-updated');
+
+    expect(sent).toEqual([
+      { workspaceId: alpha, pinned: true, expectedRevision: held },
+      { workspaceId: alpha, itemSortMode: 'last-updated' },
+    ]);
+    expect(toasts).toEqual([]);
+    expect(
+      (await load()).items.find((item) => item.id === alpha),
+    ).toMatchObject({ pinned: true, itemSortMode: 'last-updated' });
+  }, 60_000);
+
+  it("takes only the edited workspace's revision: another workspace's stays held and its edit sends it", async () => {
+    const { projects, sent, toasts } = await rendererStores();
+    const held = projects.getState().workspaceRevisions;
+    const betaRevision = held?.workspaces[beta];
+    expect(held?.workspaces[alpha]).toBeDefined();
+    expect(betaRevision).toBeDefined();
+
+    await projects.getState().setWorkspacePinned(alpha, true);
+
+    expect(projects.getState().workspaceRevisions).toEqual({
+      ...held,
+      workspaces: { [beta]: betaRevision },
+    });
+
+    await projects.getState().setWorkspacePinned(beta, true);
+
+    expect(sent.at(-1)).toEqual({
+      workspaceId: beta,
+      pinned: true,
+      expectedRevision: betaRevision,
+    });
+    expect(toasts).toEqual([]);
+    expect((await load()).items.find((item) => item.id === beta)?.pinned).toBe(
+      true,
+    );
+  }, 60_000);
+});
+
+describe('workspace:read-drift-summary on core-daemon (CAN-9910)', () => {
+  const WORKTREE = 'wt';
+  // The daemon's real module over the same data root, as core-daemon wires it.
+  const daemonModule = (): ReturnType<
+    typeof createCoreWorkspaceDriftReadModule
+  > =>
+    createCoreWorkspaceDriftReadModule({
+      dataRoot: data,
+      normalizer: desktopWorkspaceConfigNormalizer,
+      canopyJson: {
+        candidates: (dirPath) => getProjectConfigFileCandidates(dirPath),
+        async read(dirPath) {
+          const path = (await findExistingProjectConfigFile(dirPath)) ?? '';
+          try {
+            const file = await readCanopyJson(dirPath);
+            return file === null
+              ? { kind: 'missing' }
+              : { kind: 'valid', path, file };
+          } catch (error) {
+            return {
+              kind: 'invalid',
+              path,
+              message: error instanceof Error ? error.message : String(error),
+            };
+          }
+        },
+      },
+      repoRoot: () => Promise.reject(new Error('no reference read')),
+      productName: 'Golden',
+    });
+  const repoRow = (
+    id: string,
+    extra: Record<string, unknown>,
+  ): Record<string, unknown> => ({
+    id,
+    name: id,
+    repoPath: join(root, 'drift-repos', id),
+    ...extra,
+  });
+  function seed(
+    workspaceId: string,
+    manifest: Record<string, unknown>,
+    config: string | Record<string, unknown> | null,
+  ): void {
+    json(join(data, 'workspaces', workspaceId, 'workspace.json'), {
+      version: 1,
+      name: workspaceId,
+      repos: [],
+      ...manifest,
+    });
+    const checkout = join(
+      data,
+      'workspaces',
+      workspaceId,
+      'worktrees',
+      WORKTREE,
+    );
+    mkdirSync(checkout, { recursive: true });
+    if (config === null) return;
+    const [primary] = getProjectConfigFileCandidates(checkout);
+    if (!primary) throw new Error('no config file name');
+    writeFileSync(
+      primary,
+      typeof config === 'string' ? config : JSON.stringify(config),
+    );
+  }
+
+  let sent: jest.SpyInstance;
+  beforeEach(() => {
+    const module = daemonModule();
+    const handler = module.handlers.queries['core.workspace.drift.summary.get'];
+    if (!handler) throw new Error('drift summary is not served');
+    sent = jest
+      .spyOn(daemonWorkspaceReadRoute, 'readWorkspaceDriftSummaryInDaemon')
+      // The handler context carries nothing this read uses.
+      .mockImplementation(
+        async (params) => (await handler(params, {} as never)) as never,
+      );
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  const cases: ReadonlyArray<{
+    readonly id: string;
+    // Built per test: the temporary root exists only once beforeAll ran.
+    readonly manifest: () => Record<string, unknown>;
+    readonly config: string | Record<string, unknown> | null;
+    readonly expected: readonly [boolean, number, number];
+  }> = [
+    // A local combination has no source manifest to drift from.
+    {
+      id: 'drift-local',
+      manifest: () => ({ type: 'multi-repo' }),
+      config: null,
+      expected: [false, 0, 0],
+    },
+    {
+      id: 'drift-missing',
+      manifest: () => ({ type: 'multi-repo', sourceRepoPath: root }),
+      config: null,
+      expected: [true, 1, 0],
+    },
+    {
+      id: 'drift-invalid',
+      manifest: () => ({ type: 'multi-repo', sourceRepoPath: root }),
+      config: '{ not json',
+      expected: [true, 1, 0],
+    },
+    {
+      id: 'drift-single-ok',
+      manifest: () => ({ type: 'single-repo', repoPath: root }),
+      config: null,
+      expected: [false, 0, 0],
+    },
+    {
+      id: 'drift-single-repos',
+      manifest: () => ({ type: 'single-repo', repoPath: root }),
+      config: { version: 1, repos: [] },
+      expected: [true, 1, 0],
+    },
+    {
+      id: 'drift-multi-no-repos',
+      manifest: () => ({ type: 'multi-repo', sourceRepoPath: root }),
+      config: { version: 1 },
+      expected: [true, 1, 0],
+    },
+    {
+      id: 'drift-multi-bindings',
+      manifest: () => ({
+        type: 'multi-repo',
+        sourceRepoPath: root,
+        suppressedRepoIds: ['quiet'],
+        repos: [
+          repoRow('same', {
+            source: 'manifest',
+            manifestUrl: 'https://x/same',
+          }),
+          repoRow('moved', {
+            source: 'manifest',
+            manifestUrl: 'https://x/old',
+          }),
+          repoRow('gone', {
+            source: 'manifest',
+            manifestUrl: 'https://x/gone',
+          }),
+          repoRow('local', { source: 'local' }),
+          repoRow('quiet', { source: 'manifest', manifestUrl: 'https://x/q' }),
+        ],
+      }),
+      config: {
+        version: 1,
+        repos: [
+          { id: 'same', name: 'same', url: 'https://x/same' },
+          { id: 'moved', name: 'moved', url: 'https://x/new' },
+          { id: 'extra', name: 'extra', url: 'https://x/extra' },
+          { id: 'quiet', name: 'quiet', url: 'https://x/other' },
+        ],
+      },
+      // moved: URL mismatch; extra: no local binding; gone: left out.
+      expected: [true, 3, 0],
+    },
+  ];
+
+  it.each(cases)(
+    '$id answers the daemon counts, equal to main in-process check',
+    async ({ id, manifest, config, expected }) => {
+      seed(id, manifest(), config);
+      const answer = await ipc(IPC_CHANNELS.workspaceReadDriftSummary, {
+        workspaceId: id,
+        worktreeId: WORKTREE,
+      });
+      const [hasDrift, blockingIssueCount, warningIssueCount] = expected;
+      expect(answer).toEqual({
+        hasDrift,
+        blockingIssueCount,
+        warningIssueCount,
+      });
+      expect(sent).toHaveBeenCalledWith(
+        { workspaceId: id, worktreeId: WORKTREE },
+        caller,
+      );
+    },
+    60_000,
+  );
+
+  it('refuses an invalid id with the desktop message before sending', async () => {
+    await expect(
+      ipc(IPC_CHANNELS.workspaceReadDriftSummary, {
+        workspaceId: 'Bad/..',
+        worktreeId: WORKTREE,
+      }),
+    ).rejects.toThrow('Invalid workspaceId');
+    expect(sent).not.toHaveBeenCalled();
+    const handler =
+      daemonModule().handlers.queries['core.workspace.drift.summary.get'];
+    await expect(
+      Promise.resolve(
+        handler?.(
+          { workspaceId: 'drift-local', worktreeId: '../x' },
+          {} as never,
+        ),
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+  });
+
+  it('a latched daemon refuses as unavailable and nothing reads in process', async () => {
+    sent.mockRestore();
+    // Main has no drift check of its own (CAN-9912): none runs anywhere.
+    const compute = jest.spyOn(
+      coreWorkspaceDrift,
+      'computeWorkspaceDriftIssues',
+    );
+    const health = daemonHealth.getElectronDaemonHealth();
+    jest
+      .spyOn(daemonHealth, 'getElectronDaemonHealth')
+      .mockReturnValue({ ...health, isLatched: () => true });
+    seed('drift-latched', { type: 'multi-repo', sourceRepoPath: root }, null);
+    await expect(
+      ipc(IPC_CHANNELS.workspaceReadDriftSummary, {
+        workspaceId: 'drift-latched',
+        worktreeId: WORKTREE,
+      }),
+    ).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+    });
+    expect(compute).not.toHaveBeenCalled();
+  });
+});
+
+describe('workspace:request-reference-repo-refresh (CAN-9912)', () => {
+  it('stays a best-effort hint that resolves without waiting on the daemon', async () => {
+    const { requestRefresh } = jest.requireMock<{ requestRefresh: jest.Mock }>(
+      '../lib/workspace-reference-repo',
+    );
+    requestRefresh.mockClear();
+    await expect(
+      ipc(IPC_CHANNELS.workspaceRequestReferenceRepoRefresh, {
+        workspaceId: 'multi',
+        force: true,
+      }),
+    ).resolves.toBeUndefined();
+    await expect(
+      ipc(IPC_CHANNELS.workspaceRequestReferenceRepoRefresh, {
+        workspaceId: 'multi',
+      }),
+    ).resolves.toBeUndefined();
+    expect(requestRefresh.mock.calls).toEqual([
+      ['multi', true],
+      ['multi', false],
+    ]);
   });
 });

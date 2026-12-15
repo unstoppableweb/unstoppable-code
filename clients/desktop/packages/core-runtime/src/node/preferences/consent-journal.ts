@@ -4,9 +4,10 @@ import type { PreferencesDocument } from './document';
 /*
  * The usage-data consent journal around a preferences document (CAN-7956):
  * the write-ahead record of revoked usage-data flows, so a revocation holds
- * through a failed save and a last-good recovery. Electron main keeps its own
- * copy (`usage-data-consent-document.ts`) until the owner flip; the usage-data
- * keys are injected because their list lives in execution-engine.
+ * through a failed save and a last-good recovery. Electron main's in-process
+ * writer keeps its own copy (`usage-data-consent-document.ts`) until F3
+ * deletes that writer; the usage-data keys are injected because their list
+ * lives in execution-engine.
  */
 
 export interface ConsentJournal<K extends string> {

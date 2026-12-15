@@ -12,6 +12,11 @@ import type { McpServerConnectionStatus } from './McpServerConnectionStatus';
 export type McpServerStatus = {
   name: string;
   /**
+   * Environment that contributed this registration; null for a thread-wide server.
+   * Older servers omit this field.
+   */
+  environmentId?: string | null;
+  /**
    * Current thread-runtime connection state; null when unavailable or the configuration changed.
    */
   runtimeStatus: McpServerConnectionStatus | null;
@@ -21,6 +26,11 @@ export type McpServerStatus = {
    * Excludes credentials, path, query, and fragment; null for non-HTTP transports.
    */
   httpOrigin: string | null;
+  /**
+   * Full configured HTTP endpoint URL, including any path and query. Null for stdio.
+   * Older servers omit this field.
+   */
+  httpUrl?: string | null;
   serverInfo: McpServerInfo | null;
   /**
    * Capabilities advertised by the initialized MCP server; null when unavailable.

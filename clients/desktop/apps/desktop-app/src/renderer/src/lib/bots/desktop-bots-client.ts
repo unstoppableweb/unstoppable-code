@@ -2,6 +2,7 @@ import type {
   BotMonitoredTask,
   BotMonitorStopOutcome,
   BotMonitorsSnapshot,
+  BotsArchiveFailureReason,
   BotsArchiveProgress,
   BotsArchiveResult,
   BotsClient,
@@ -16,6 +17,7 @@ import type {
 } from '@canopy/app-core';
 import { BotsWriteRefusedError } from '@canopy/app-core';
 import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
+import type { BotMode } from '@canopy/protocol/bots/bot-mode';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
   BotArchiveProgressResultSchema,
@@ -27,6 +29,7 @@ import {
   type BotOperationErrorReason,
   type CanopyErrorPayload,
 } from '@canopy/protocol/canopy-core';
+import type { BotAvatarGenerateResponse } from '@canopy/protocol/bot-avatar-generation';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import {
   ensureLabsExperimentsSubscription,
@@ -34,6 +37,29 @@ import {
   useLabsExperimentsStore,
 } from '@/stores/labsExperimentsStore';
 import { detectChatStoreSurface } from '@/stores/chat/surface';
+
+/**
+ * CAN-9946: the Generate tab's model call through main's window route.
+ * Aborting `signal` cancels it in main. The SVG it returns is untrusted.
+ */
+export async function generateDesktopBotAvatar(
+  description: string,
+  signal: AbortSignal,
+): Promise<BotAvatarGenerateResponse> {
+  const bots = window.api?.bots;
+  if (!bots) return { ok: false, reason: 'failed' };
+  if (signal.aborted) return { ok: false, reason: 'cancelled' };
+  const requestId = crypto.randomUUID();
+  const cancel = (): void => {
+    void bots.cancelGenerateAvatar({ requestId }).catch(reportClientAppError);
+  };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    return await bots.generateAvatar({ requestId, description });
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
+}
 
 /**
  * Saves a custom Bot's plugin selections through main's window route and
@@ -56,6 +82,84 @@ export async function saveDesktopBotPluginSelections(
   if (saved.kind !== 'plugins')
     throw new Error('Unexpected Bot settings reply.');
   return saved.pluginSelections;
+}
+
+/**
+ * CAN-10100: saves a custom Bot's Work at once through main's window route
+ * and returns what main saved. A refusal rejects with `BotsWriteRefusedError`.
+ */
+export async function saveDesktopBotWorkAtOnce(
+  botId: string,
+  workAtOnce: 1 | 2 | 3,
+): Promise<1 | 2 | 3> {
+  const bots = window.api?.bots;
+  if (!bots) throw new Error('Bot settings are not available here.');
+  const saved = await bots.saveSettings({
+    botId,
+    kind: 'workAtOnce',
+    workAtOnce,
+  });
+  if (saved.kind === 'refused') throw new BotsWriteRefusedError(saved.reason);
+  if (saved.kind !== 'workAtOnce')
+    throw new Error('Unexpected Bot settings reply.');
+  return saved.workAtOnce;
+}
+
+/**
+ * CAN-10174: saves a custom Bot's Resume after usage limits through main's
+ * window route and returns what main saved. Main then applies it to the
+ * Bot's usage checks. A refusal rejects with `BotsWriteRefusedError`.
+ */
+export async function saveDesktopBotResumeAfterUsageLimits(
+  botId: string,
+  resumeAfterUsageLimits: boolean,
+): Promise<boolean> {
+  const bots = window.api?.bots;
+  if (!bots) throw new Error('Bot settings are not available here.');
+  const saved = await bots.saveSettings({
+    botId,
+    kind: 'resumeAfterUsageLimits',
+    resumeAfterUsageLimits,
+  });
+  if (saved.kind === 'refused') throw new BotsWriteRefusedError(saved.reason);
+  if (saved.kind !== 'resumeAfterUsageLimits')
+    throw new Error('Unexpected Bot settings reply.');
+  return saved.resumeAfterUsageLimits;
+}
+
+/**
+ * CAN-10151: saves a custom Bot's own mode (`null` is "use default") through
+ * main's window route and returns what main saved. Main refuses any value
+ * that is not a mode. A refusal rejects with `BotsWriteRefusedError`.
+ */
+export async function saveDesktopBotMode(
+  botId: string,
+  botMode: BotMode | null,
+): Promise<BotMode | null> {
+  const bots = window.api?.bots;
+  if (!bots) throw new Error('Bot settings are not available here.');
+  const saved = await bots.saveSettings({ botId, kind: 'botMode', botMode });
+  if (saved.kind === 'refused') throw new BotsWriteRefusedError(saved.reason);
+  if (saved.kind !== 'botMode')
+    throw new Error('Unexpected Bot settings reply.');
+  return saved.botMode;
+}
+
+/**
+ * CAN-10161: records that the one-time Autopilot card showed in a custom
+ * Bot's chat. `true` only when this call recorded it first; the card shows
+ * only then. A refusal rejects with `BotsWriteRefusedError`.
+ */
+export async function recordDesktopBotModeIntroSeen(
+  botId: string,
+): Promise<boolean> {
+  const bots = window.api?.bots;
+  if (!bots) throw new Error('Bot settings are not available here.');
+  const saved = await bots.saveSettings({ botId, kind: 'botModeIntroSeen' });
+  if (saved.kind === 'refused') throw new BotsWriteRefusedError(saved.reason);
+  if (saved.kind !== 'botModeIntroSeen')
+    throw new Error('Unexpected Bot settings reply.');
+  return saved.recorded;
 }
 
 /**
@@ -147,6 +251,14 @@ const REASON_BY_CODE: Readonly<Record<string, BotOperationErrorReason>> = {
   'core.bots.archiveInProgress': 'archive_in_progress',
 };
 
+/** CAN-9988: an archive whose share main couldn't stop. */
+const ARCHIVE_SHARE_REASON_BY_CODE: Readonly<
+  Partial<Record<string, 'sharing_not_stopped' | 'share_unconfirmed'>>
+> = {
+  'core.bots.sharingNotStopped': 'sharing_not_stopped',
+  'core.bots.shareUnconfirmed': 'share_unconfirmed',
+};
+
 /** Why a placement write failed, from its relay error. */
 export function botsWriteFailureReason(
   error: CanopyErrorPayload,
@@ -233,6 +345,7 @@ export function createDesktopBotsClient(): BotsClient {
   const archiveWrite = async (
     method: 'core.bots.archive' | 'core.bots.unarchive',
     botId: string,
+    stopSharing?: boolean,
   ): Promise<BotsArchiveResult> => {
     const relay = window.canopyCore;
     if (!relay || !botsExperimentEnabled())
@@ -241,21 +354,26 @@ export function createDesktopBotsClient(): BotsClient {
       const reply = await relay.invoke({
         kind: 'request',
         method,
-        params: { botId },
+        params: stopSharing === undefined ? { botId } : { botId, stopSharing },
       });
       // The Bot's archive state changed or may have: re-read the snapshot.
       notify();
       if (!reply.ok) {
-        const reason =
+        const reason: BotsArchiveFailureReason =
           reply.error.kind === 'deadline_exceeded'
             ? 'offline'
-            : botsWriteFailureReason(reply.error);
+            : (ARCHIVE_SHARE_REASON_BY_CODE[reply.error.code ?? ''] ??
+              botsWriteFailureReason(reply.error));
         if (method === 'core.bots.archive') {
           if (reason === 'offline') unsettledArchives.add(botId);
           else unsettledArchives.delete(botId);
         }
+        // Main's own sentences: fixed words, never a cloud error.
         const known =
-          reason === 'archive_incomplete' || reason === 'archive_in_progress';
+          reason === 'archive_incomplete' ||
+          reason === 'archive_in_progress' ||
+          reason === 'sharing_not_stopped' ||
+          reason === 'share_unconfirmed';
         return {
           ok: false,
           reason,
@@ -384,12 +502,14 @@ export function createDesktopBotsClient(): BotsClient {
       createDesktopBotSettingsDraftClient(botId),
     update: () => Promise.resolve(WRITE_UNAVAILABLE),
     setPins: () => Promise.resolve(WRITE_UNAVAILABLE),
+    servesPlacement: true,
     updatePlacement: (params) =>
       placementWrite('core.bots.placement.update', { ...params }),
     setPlacementPins: (params) =>
       placementWrite('core.bots.placement.pins.set', { ...params }),
     delete: () => Promise.resolve(WRITE_UNAVAILABLE),
-    archive: (params) => archiveWrite('core.bots.archive', params.botId),
+    archive: (params) =>
+      archiveWrite('core.bots.archive', params.botId, params.stopSharing),
     unarchive: (params) => archiveWrite('core.bots.unarchive', params.botId),
     archiveProgress: async (params): Promise<BotsArchiveProgress> => {
       const relay = window.canopyCore;

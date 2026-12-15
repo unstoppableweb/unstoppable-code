@@ -1050,7 +1050,7 @@ export function createCanopyStartupClaimPort(
     if (snapshot.kind !== 'inspect') return snapshot;
     try {
       const state = await ownerState(snapshot.record, signal);
-      return guarded<CanopyStartupClaimResult>(
+      return await guarded<CanopyStartupClaimResult>(
         ambiguous,
         async () => {
           if (signal?.aborted) return { kind: 'ambiguous' };
@@ -1176,7 +1176,7 @@ export function createCanopyStartupClaimPort(
     try {
       // Host inspection can spawn a process; never hold the filesystem guard here.
       if (!(await live(snapshot))) return null;
-      return guarded<ClaimRecord | null>(
+      return await guarded<ClaimRecord | null>(
         () => null,
         async () => {
           const current = await read();

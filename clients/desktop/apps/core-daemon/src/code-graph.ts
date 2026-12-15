@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { totalmem } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import {
@@ -20,6 +20,8 @@ import {
   type FilesystemScopeResolver,
 } from '@canopy/core-runtime/node';
 import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import { readCodeGraphWorkspaceBases } from '@canopy/core-runtime/node/code-graph/workspace-bases';
+import { desktopSharedCanopyJsonSource } from './canopy-json-source';
 import {
   codeGraphBuildFailedError,
   codeGraphBuildRefusal,
@@ -31,20 +33,31 @@ import {
   CodeGraphReadReportCollector,
   createCodeGraphBuildQueueWorker,
   createCodeGraphGenerationReporter,
-  createCodeGraphBuildStatusEvents,
-  createCodeGraphQueueListeners,
   createWorkerCodeGraphHandlers,
-  createWorkerCodeGraphQueueStreamHandlers,
-  createWorkerCodeGraphStatusStreamHandlers,
   createWorkerCodeGraphReadHandlers,
-  DEFAULT_CODE_GRAPH_PREFERENCES,
-  isCodeGraphPreferenceEnabledForWorkspace,
-  readCodeGraphWorkspaceSources,
-  sameCodeGraphPreferences,
+  createWorkerCodeGraphSnapshotHandlers,
   withCodeGraphGenerationReport,
   withCodeGraphReadReport,
-  type CodeGraphPreferenceSource,
 } from '@canopy/core-runtime/node/code-graph';
+import {
+  createCodeGraphQueueListeners,
+  createWorkerCodeGraphQueueStreamHandlers,
+} from '@canopy/core-runtime/node/code-graph/build-queue-events';
+import {
+  createCodeGraphBuildStatusEvents,
+  createWorkerCodeGraphStatusStreamHandlers,
+} from '@canopy/core-runtime/node/code-graph/build-status-events';
+import {
+  DEFAULT_CODE_GRAPH_PREFERENCES,
+  isCodeGraphPreferenceEnabledForWorkspace,
+  sameCodeGraphPreferences,
+  type CodeGraphPreferenceSource,
+} from '@canopy/core-runtime/node/code-graph/preferences';
+import {
+  readCodeGraphWorkspaceRepositories,
+  readCodeGraphWorkspaceSources,
+} from '@canopy/core-runtime/node/code-graph/workspace-sources';
+import type { WorkerGitRepoShadowHost } from '@canopy/core-runtime/node/git';
 import type {
   ExecutionHostBudget,
   ExecutionHostProcess,
@@ -54,6 +67,8 @@ import {
   leaveBackgroundProcessPolicy,
   lowerSpawnedProcessPriority,
 } from '@canopy/core-platform/execution-host/process-priority';
+import type * as BaseGraph from '@canopy/code-graph/base-graph';
+import type * as CustomLanguages from '@canopy/code-graph/languages/custom-config';
 import type * as BaseSeed from '@canopy/code-graph/host/base-seed';
 import type * as Budgets from '@canopy/code-graph/host/budgets';
 import type * as BuildScheduler from '@canopy/code-graph/host/build-scheduler';
@@ -62,6 +77,7 @@ import type * as ReadFailure from '@canopy/code-graph/host/read-failure';
 import type * as ReadScheduler from '@canopy/code-graph/host/read-scheduler';
 import type * as ReadService from '@canopy/code-graph/host/read-service';
 import type * as ReadWorker from '@canopy/code-graph/host/read-worker';
+import type * as SnapshotService from '@canopy/code-graph/host/snapshot-service';
 import type * as WorktreeBuildService from '@canopy/code-graph/host/worktree-build-service';
 import type * as WorktreeFingerprintReads from '@canopy/code-graph/host/worktree-fingerprint-reads';
 import type * as WorktreeRepositories from '@canopy/code-graph/host/worktree-repositories';
@@ -81,6 +97,12 @@ import {
   type WorkerCodeGraphGenerationReport,
 } from '@canopy/protocol/canopy-core';
 import { accountExecutionHost } from './execution';
+import {
+  buildCodeGraphWorkspaceBases,
+  configureCodeGraphWorkspaceBases,
+  reconcileCodeGraphBaseAvailability,
+  shutdownCodeGraphWorkspaceBases,
+} from './code-graph-workspace-base-builds';
 
 /** Every `worker.codeGraph.*` operation the daemon serves (CAN-5089). */
 export const DAEMON_CODE_GRAPH_DEFINITIONS = {
@@ -99,7 +121,9 @@ const PREFERENCE_READ_TIMEOUT_MS = 2_000;
 const PREFERENCE_POLL_MS = 5_000;
 const UNAVAILABLE_MESSAGE = 'Code graph generation is unavailable.';
 
-type CodeGraphHost = typeof BaseSeed &
+type CodeGraphHost = Pick<typeof BaseGraph, 'getCodeGraphBaseVariantDir'> &
+  Pick<typeof CustomLanguages, 'fingerprintCustomLanguageInputs'> &
+  typeof BaseSeed &
   typeof Budgets &
   typeof BuildScheduler &
   typeof FingerprintScheduler &
@@ -107,6 +131,7 @@ type CodeGraphHost = typeof BaseSeed &
   typeof ReadScheduler &
   typeof ReadService &
   typeof ReadWorker &
+  typeof SnapshotService &
   typeof WorktreeBuildService &
   typeof WorktreeFingerprintReads &
   typeof WorktreeRepositories;
@@ -118,6 +143,8 @@ type CodeGraphHost = typeof BaseSeed &
  */
 async function loadCodeGraphHost(): Promise<CodeGraphHost> {
   const [
+    { getCodeGraphBaseVariantDir },
+    { fingerprintCustomLanguageInputs },
     baseSeed,
     budgets,
     buildScheduler,
@@ -126,10 +153,13 @@ async function loadCodeGraphHost(): Promise<CodeGraphHost> {
     readScheduler,
     readService,
     readWorker,
+    snapshotService,
     worktreeBuildService,
     worktreeFingerprintReads,
     worktreeRepositories,
   ] = await Promise.all([
+    import('@canopy/code-graph/base-graph'),
+    import('@canopy/code-graph/languages/custom-config'),
     import('@canopy/code-graph/host/base-seed'),
     import('@canopy/code-graph/host/budgets'),
     import('@canopy/code-graph/host/build-scheduler'),
@@ -138,11 +168,14 @@ async function loadCodeGraphHost(): Promise<CodeGraphHost> {
     import('@canopy/code-graph/host/read-scheduler'),
     import('@canopy/code-graph/host/read-service'),
     import('@canopy/code-graph/host/read-worker'),
+    import('@canopy/code-graph/host/snapshot-service'),
     import('@canopy/code-graph/host/worktree-build-service'),
     import('@canopy/code-graph/host/worktree-fingerprint-reads'),
     import('@canopy/code-graph/host/worktree-repositories'),
   ]);
   return {
+    getCodeGraphBaseVariantDir,
+    fingerprintCustomLanguageInputs,
     ...baseSeed,
     ...budgets,
     ...buildScheduler,
@@ -151,6 +184,7 @@ async function loadCodeGraphHost(): Promise<CodeGraphHost> {
     ...readScheduler,
     ...readService,
     ...readWorker,
+    ...snapshotService,
     ...worktreeBuildService,
     ...worktreeFingerprintReads,
     ...worktreeRepositories,
@@ -190,6 +224,11 @@ export interface DaemonCodeGraphOptions {
     signal: AbortSignal,
   ) => Promise<string>;
   /**
+   * A checkout's HEAD commit, or null when Git cannot say: whether a
+   * workspace base trails its repo shadow checkout (CAN-5621).
+   */
+  readonly checkoutHead: (directory: string) => Promise<string | null>;
+  /**
    * The daemon's execution accounting: each graph host holds a `codeGraph`
    * lease and a process registration while it runs (CAN-5627).
    */
@@ -202,6 +241,8 @@ export interface DaemonCodeGraphOptions {
    * default 30-minute timeout.
    */
   readonly preferences?: CodeGraphPreferenceSource;
+  /** The shadow writer base builds pin in process; absent, none builds. */
+  readonly repoShadow?: () => WorkerGitRepoShadowHost | undefined;
 }
 
 interface ResolvedWorktree {
@@ -216,8 +257,9 @@ interface ResolvedWorktree {
  * resolve through the same tracking records as the Files reads, and graphs
  * live where Electron main keeps them, so either host reads what the other
  * wrote; the CAN-5084 writer lease keeps one writer per graph. Workspace
- * base graphs stay with Electron main, which keeps their shadow checkouts; a
- * worktree's first graph seeds from the bases it published (CAN-5626).
+ * base graphs build here too, from the daemon's own repository shadows
+ * (CAN-9905); the daemon reads them for their summaries (CAN-5621) and to
+ * seed a worktree's first graph (CAN-5626).
  * Availability and generation timeout follow the desktop's saved
  * preferences, which the daemon reads itself (CAN-5629); the Code Graph
  * feature flag stays with the requesting client.
@@ -232,6 +274,8 @@ export async function createDaemonCodeGraphModule(
     cancelCodeGraphWorktreeHosts,
     codeGraphBuildRepositories,
     codeGraphHostBudget,
+    CodeGraphReadServiceError,
+    codeGraphBaseBuildKey,
     codeGraphRepoShadowDir,
     copyPublishedCodeGraphBaseForSeed,
     codeGraphReadRepositories,
@@ -240,9 +284,16 @@ export async function createDaemonCodeGraphModule(
     createCodeGraphReadScheduler,
     createCodeGraphReadService,
     createCodeGraphReadServiceWorker,
+    createCodeGraphSnapshotWorker,
     createCodeGraphWorktreeBuildService,
     createCodeGraphWorktreeFingerprintReads,
+    drainCodeGraphBaseSeedCopies,
+    fingerprintCustomLanguageInputs,
+    getCodeGraphBaseVariantDir,
     listCodeGraphWorktreeRepositories,
+    readAcceptedCodeGraphBase,
+    readPublishedCodeGraphBaseHead,
+    registerCodeGraphBasePinHooks,
   } = await loadCodeGraphHost();
   const budget = (
     kind: 'build' | 'read' | 'fingerprint',
@@ -421,6 +472,30 @@ export async function createDaemonCodeGraphModule(
       return { ok: true, value: response.result.value };
     },
   });
+  const canonicalRoot = (configured: string): Promise<string> =>
+    options.canonicalRepoRoot(
+      configured,
+      AbortSignal.timeout(SEED_ROOT_TIMEOUT_MS),
+    );
+  configureCodeGraphWorkspaceBases({
+    dataRoot: options.dataRoot,
+    resourcesDir: options.resourcesDir,
+    builds,
+    reads,
+    shadow: options.repoShadow ?? ((): undefined => undefined),
+    available,
+    canonicalRepoRoot: canonicalRoot,
+    repositories: (workspaceId) =>
+      readCodeGraphWorkspaceRepositories({
+        dataRoot: options.dataRoot,
+        workspaceId,
+        paths: { join, isAbsolute },
+        overlay: {
+          canopyJson: desktopSharedCanopyJsonSource,
+          repoRoot: canonicalRoot,
+        },
+      }),
+  });
   const queueListeners = createCodeGraphQueueListeners();
   builds.setQueueListener(() => queueListeners.notify());
   const buildStatuses = createCodeGraphBuildStatusEvents();
@@ -444,7 +519,10 @@ export async function createDaemonCodeGraphModule(
     }
     if (sameCodeGraphPreferences(next, preferences)) return;
     preferences = next;
-    await builds.reconcileAvailability(available);
+    await Promise.all([
+      builds.reconcileAvailability(available),
+      reconcileCodeGraphBaseAvailability(),
+    ]);
   }
 
   // While any build prepares, queues or runs, a turned-off preference stops
@@ -553,7 +631,7 @@ export async function createDaemonCodeGraphModule(
         return null;
       }
     },
-    // First graphs seed from the bases Electron main publishes (CAN-5626),
+    // First graphs seed from the published workspace bases (CAN-5626),
     // through the copy Electron main uses, without its in-memory lock.
     seeds: {
       canonicalSources: (workspaceId) =>
@@ -641,6 +719,19 @@ export async function createDaemonCodeGraphModule(
     return unqueued + queued;
   }
 
+  // A workspace's bases, under the same preference poll as worktrees.
+  const buildBases: typeof buildCodeGraphWorkspaceBases = async (scope) => {
+    activeBuilds += 1;
+    poll ??= setInterval(tick, PREFERENCE_POLL_MS);
+    poll.unref();
+    try {
+      await refreshPreferences();
+      return await buildCodeGraphWorkspaceBases(scope);
+    } finally {
+      activeBuilds -= 1;
+    }
+  };
+
   async function buildWorktree(
     scope: Extract<
       WorkerCodeGraphBuildParams['graphScope'],
@@ -712,7 +803,7 @@ export async function createDaemonCodeGraphModule(
   // Each read reports to the request that ran it, which returns the report
   // with its answer; the requester records it (CAN-5691).
   const readReports = new AsyncLocalStorage<CodeGraphReadReportCollector>();
-  const readService = createCodeGraphReadService({
+  const readHost: ReadService.CodeGraphReadServiceHost = {
     scheduler: {
       run: (input): ReturnType<typeof reads.run> => {
         const collector = readReports.getStore();
@@ -739,16 +830,196 @@ export async function createDaemonCodeGraphModule(
     },
     resourcesDir: () => options.resourcesDir,
     now: () => new Date(),
+    // What was last published, read from disk: no build, no language
+    // preparation and no variant lock, as a seed reads (CAN-5621).
+    workspaceBases: async ({ workspaceId }) => {
+      const bases = await readCodeGraphWorkspaceBases(
+        {
+          dataRoot: options.dataRoot,
+          paths: { join, isAbsolute },
+          canonicalRepoRoot: (configured) =>
+            options.canonicalRepoRoot(
+              configured,
+              AbortSignal.timeout(SEED_ROOT_TIMEOUT_MS),
+            ),
+          canopyJson: desktopSharedCanopyJsonSource,
+          base: async (identity) => {
+            const shadowDir = codeGraphRepoShadowDir(
+              options.dataRoot,
+              identity.canonicalRepoRoot,
+            );
+            return {
+              key: codeGraphBaseBuildKey(identity.canonicalRepoRoot, identity),
+              shadowDir,
+              published: await readPublishedCodeGraphBaseHead({
+                shadowDir,
+                identity,
+              }),
+            };
+          },
+          checkoutHead: options.checkoutHead,
+          buildState: (key) => builds.sourceBuildState(key),
+        },
+        workspaceId,
+      );
+      if (bases === null)
+        throw new CodeGraphReadServiceError('not-found', 'Project not found.');
+      return bases;
+    },
+  };
+  const readWorker = createCodeGraphReadServiceWorker(
+    createCodeGraphReadService(readHost),
+  );
+  const snapshotWorker = createCodeGraphSnapshotWorker(readHost);
+  // A repo-shadow pin drains this daemon's seed copies and reads the
+  // accepted bases through these (CAN-4738).
+  const unregisterPinHooks = registerCodeGraphBasePinHooks({
+    drainSeedCopies: drainCodeGraphBaseSeedCopies,
+    readAccepted: readAcceptedCodeGraphBase,
   });
-  const readWorker = createCodeGraphReadServiceWorker(readService);
+
+  type WorktreeScope = Extract<
+    WorkerCodeGraphBuildParams['graphScope'],
+    { kind: 'worktree' }
+  >;
+
+  /**
+   * A summary repair (CAN-9905): rewrites a pending retained summary in the
+   * `maintenance` class and answers at once whether a repair now works on
+   * it; a refused or cooling-down request leaves none.
+   */
+  async function repairWorktree(
+    scope: WorktreeScope,
+  ): Promise<WorkerCodeGraphBuildResult> {
+    await refreshPreferences();
+    await remember(scope.workspaceId, scope.worktreeId);
+    const key = `${scope.workspaceId}/${scope.worktreeId}`;
+    void builds
+      .requestSummaryRepair({
+        key,
+        projectId: scope.workspaceId,
+        worktreeId: scope.worktreeId,
+        dbPath: dbPath(scope.workspaceId, scope.worktreeId),
+      })
+      .catch(() => undefined);
+    return {
+      kind: 'worktree_repair',
+      active: builds.isSummaryRepairActive(key),
+    };
+  }
+
+  /**
+   * A seed-only build (CAN-9905), as Electron main's eager seed was: the
+   * compatible published bases of every repository, else the `seedFrom`
+   * worktree's graph, installed as the first graph; nothing is built. Bases
+   * are immutable generations, read without a lock as the build's seeds are.
+   */
+  async function seedWorktree(
+    scope: WorktreeScope,
+  ): Promise<WorkerCodeGraphBuildResult> {
+    await refreshPreferences();
+    if (!available(scope.workspaceId)) throw codeGraphUnavailableError();
+    const { workspaceId, worktreeId, seedFrom } = scope;
+    const worktree = await remember(workspaceId, worktreeId);
+    const repositories = codeGraphBuildRepositories(
+      worktree.root,
+      worktree.layout.multiRepo,
+      await listed(worktree),
+    );
+    const seed = async (
+      source: Parameters<typeof builds.runEagerSeed>[1]['source'],
+    ): Promise<WorkerCodeGraphBuildResult> => {
+      await mkdir(graphDir(workspaceId, worktreeId), { recursive: true });
+      const response = await builds.runEagerSeed(
+        `${workspaceId}/${worktreeId}`,
+        {
+          operation: 'eager-seed',
+          targetDbPath: dbPath(workspaceId, worktreeId),
+          repositories,
+          source,
+        },
+        {
+          priority: 'worktree',
+          metadata: {
+            scope: 'worktree',
+            workspaceIds: [workspaceId],
+            worktreeId,
+            label: worktreeId,
+            trigger: 'worktree-eager-seed',
+          },
+        },
+      );
+      if (!response.ok) throw codeGraphBuildFailedError('build_error');
+      return {
+        kind: 'worktree_seed',
+        status: response.status,
+        ...(response.source && { source: response.source }),
+      };
+    };
+    let answer: WorkerCodeGraphBuildResult = {
+      kind: 'worktree_seed',
+      status: 'no-compatible-source',
+    };
+    try {
+      const customLanguagesFingerprint = (
+        await fingerprintCustomLanguageInputs(worktree.root)
+      ).value;
+      const sources = await readCodeGraphWorkspaceSources({
+        dataRoot: options.dataRoot,
+        workspaceId,
+        paths: { join, isAbsolute },
+      });
+      const bases = [];
+      for (const repository of repositories) {
+        const configured = sources.get(repository.repoId);
+        if (configured === undefined) break;
+        const identity = {
+          repoId: repository.repoId,
+          canonicalRepoRoot: await options.canonicalRepoRoot(
+            configured,
+            AbortSignal.timeout(SEED_ROOT_TIMEOUT_MS),
+          ),
+          customLanguagesFingerprint,
+        };
+        bases.push({
+          variantDir: getCodeGraphBaseVariantDir(
+            codeGraphRepoShadowDir(
+              options.dataRoot,
+              identity.canonicalRepoRoot,
+            ),
+            identity,
+          ),
+          identity,
+          destinationRootPath: repository.rootPath,
+        });
+      }
+      if (bases.length > 0 && bases.length === repositories.length)
+        answer = await seed({ kind: 'workspace-shadow', bases });
+      if (
+        answer.kind === 'worktree_seed' &&
+        answer.status !== 'no-compatible-source'
+      )
+        return answer;
+    } catch (error) {
+      if (seedFrom === undefined) throw codeGraphBuildRefusal(error);
+    }
+    if (seedFrom === undefined) return answer;
+    await remember(workspaceId, seedFrom);
+    return seed({
+      kind: 'base-worktree',
+      dbPath: dbPath(workspaceId, seedFrom),
+    });
+  }
 
   const queueWorker = createCodeGraphBuildQueueWorker({
     build: (graphScope) =>
-      graphScope.kind === 'worktree'
-        ? buildWorktree(graphScope)
-        : // Workspace base graphs need their shadow checkouts, which
-          // Electron main keeps (CAN-4738).
-          Promise.reject(codeGraphUnavailableError()),
+      graphScope.kind !== 'worktree'
+        ? buildBases(graphScope)
+        : graphScope.background?.trigger === 'summary-repair'
+          ? repairWorktree(graphScope)
+          : graphScope.mode === 'seed'
+            ? seedWorktree(graphScope)
+            : buildWorktree(graphScope),
     queueStatus: () => builds.queueStatus(),
     reorderQueue: (request) => builds.reorderQueue(request),
     cancelQueueItem: (queueItemId) => builds.cancelQueueItem(queueItemId),
@@ -789,18 +1060,20 @@ export async function createDaemonCodeGraphModule(
   }
   const readHandlers = createWorkerCodeGraphReadHandlers({
     status: (scope) => scoped(scope, () => readWorker.status(scope)),
-    // A workspace base has no worktree to resolve; the read service, which
-    // holds no base graphs here, refuses it (CAN-5621).
+    // A workspace base has no worktree to resolve; the read service reads
+    // the workspace's published bases (CAN-5621).
     query: (params, signal) =>
       'kind' in params.scope
         ? readWorker.query(params, signal)
         : scoped(params.scope, () => readWorker.query(params, signal)),
-    exportSnapshot: (params, signal) =>
-      scoped(params.scope, () => readWorker.exportSnapshot(params, signal)),
-    importSnapshot: (params, signal) =>
-      scoped(params.scope, () => readWorker.importSnapshot(params, signal)),
     validateLanguages: (params, signal) =>
       scoped(params.scope, () => readWorker.validateLanguages(params, signal)),
+  });
+  const snapshotHandlers = createWorkerCodeGraphSnapshotHandlers({
+    exportSnapshot: (params, signal) =>
+      scoped(params.scope, () => snapshotWorker.exportSnapshot(params, signal)),
+    importSnapshot: (params, signal) =>
+      scoped(params.scope, () => snapshotWorker.importSnapshot(params, signal)),
   });
 
   return defineRuntimeModule({
@@ -812,9 +1085,11 @@ export async function createDaemonCodeGraphModule(
         plane: 'worker',
         stop: {
           5: async (): Promise<void> => {
+            unregisterPinHooks();
             clearInterval(poll);
             poll = undefined;
             launchSignal.abort();
+            await shutdownCodeGraphWorkspaceBases();
             await Promise.all([
               builds.cancelAll().then(() => {
                 builds.setQueueListener(null);
@@ -834,6 +1109,7 @@ export async function createDaemonCodeGraphModule(
       queries: {
         ...buildHandlers.queries,
         ...readHandlers.queries,
+        ...snapshotHandlers.queries,
         'worker.codeGraph.query': async (params, context) => {
           const collector = new CodeGraphReadReportCollector();
           let result;
@@ -850,7 +1126,7 @@ export async function createDaemonCodeGraphModule(
       },
       instructions: {
         ...buildHandlers.instructions,
-        ...readHandlers.instructions,
+        ...snapshotHandlers.instructions,
       },
       streams: { ...queueStreams.streams, ...statusStreams.streams },
     },

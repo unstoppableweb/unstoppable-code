@@ -1,3 +1,4 @@
+import { openAccountScreen } from '@/lib/account-screen';
 import {
   createContext,
   useContext,
@@ -1464,7 +1465,7 @@ function AccountAgentRow(): JSX.Element {
   const [panelPending, setPanelPending] = useState(false);
   const connect = (): void => {
     if (auth.storageAvailable) {
-      void auth.handleStartOAuthLogin();
+      openAccountScreen();
       return;
     }
     setPanel(true);
@@ -1474,7 +1475,7 @@ function AccountAgentRow(): JSX.Element {
     label: 'Change account',
     icon: <RefreshIcon size="md" />,
     testId: 'onboarding-account-change',
-    onSelect: (): void => void auth.handleStartOAuthLogin(),
+    onSelect: (): void => openAccountScreen({ title: 'Change account' }),
   };
   const state: OnboardingAgentRowState =
     panel && signedIn !== true
@@ -1530,7 +1531,8 @@ function AccountAgentRow(): JSX.Element {
             ? {
                 kind: 'failed',
                 message: auth.errorMessage,
-                retry: (): void => void auth.handleStartOAuthLogin(),
+                retry: (): void =>
+                  openAccountScreen({ title: 'Change account' }),
                 cancel: (): void => setDismissedError(auth.errorMessage),
               }
             : !signedIn

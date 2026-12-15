@@ -6,6 +6,7 @@
  */
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import type { PersistedChatMessage } from '@canopy/agent-transcript/types';
 import type { ChatStorageIndexes } from '../chat-storage-transactions';
 import { storedArtifactRefsOf } from '../chat-artifact-references';
@@ -41,6 +42,21 @@ import {
   decodeChatScopeRecordText,
   openChatJournalFrame,
 } from '../chat-scope-file-codec';
+import {
+  readLiveIndexFromDisk,
+  type LiveIndexSegmentTracking,
+} from './live-index-segments';
+
+export {
+  LIVE_INDEX_SEGMENTS_DIRECTORY,
+  LIVE_INDEX_SEGMENT_FORMAT,
+  openLiveIndexSegmentLoader,
+  type LiveIndexSegmentDescriptor,
+  type LiveIndexSegmentLoader,
+  type LiveIndexSegmentsMetadata,
+  type LiveIndexSegmentationOptions,
+  type LiveIndexSegmentTracking,
+} from './live-index-segments';
 
 /** The version 2 index contract, injected to keep this module acyclic. */
 export type AssertChatStorageIndexes = (
@@ -115,6 +131,8 @@ export interface DeltaCheckpointState {
   /** Records through this revision are already in the transcript files. */
   transcriptProgress: number;
   marker?: DeltaCheckpointMarker;
+  /** Present when `live-index.json` on disk uses segmented archived storage. */
+  liveIndexTracking?: LiveIndexSegmentTracking;
 }
 
 export interface MetadataReplay {
@@ -267,7 +285,9 @@ export async function readCheckpointState(
   assertIndexes: AssertChatStorageIndexes,
 ): Promise<DeltaCheckpointState> {
   const marker = await readCheckpointMarker(directory, scopeId);
+  const sealing = chatScopeSealingForDirectory(directory, scopeId);
   const values: unknown[] = [];
+  let liveIndexTracking: LiveIndexSegmentTracking | undefined;
   for (const name of DELTA_INDEX_FILE_NAMES) {
     const staged =
       marker?.phase === 'publishing'
@@ -276,18 +296,26 @@ export async function readCheckpointState(
           )
         : undefined;
     const bytes = staged ?? (await readFile(join(directory, name)));
-    values.push(
-      parseJson(
-        await decodeChatScopeRecordText(
-          chatIndexRecord(
-            chatScopeSealingForDirectory(directory, scopeId),
-            name,
-          ),
-          bytes,
-        ),
+    if (name === 'live-index.json') {
+      const loaded = await readLiveIndexFromDisk(
+        directory,
+        sealing,
+        bytes,
         name,
-      ),
-    );
+      );
+      values.push(loaded.live);
+      liveIndexTracking = loaded.tracking;
+    } else {
+      values.push(
+        parseJson(
+          await decodeChatScopeRecordText(
+            chatIndexRecord(sealing, name),
+            bytes,
+          ),
+          name,
+        ),
+      );
+    }
   }
   const [live, archive, recovery] = values;
   const indexes = { live, archive, recovery };
@@ -296,7 +324,13 @@ export async function readCheckpointState(
   if (marker?.phase === 'publishing') {
     if (revision !== marker.targetRevision)
       return integrity('Staged checkpoint indexes have the wrong revision');
-    return { indexes, revision, transcriptProgress: revision, marker };
+    return {
+      indexes,
+      revision,
+      transcriptProgress: revision,
+      marker,
+      ...(liveIndexTracking ? { liveIndexTracking } : {}),
+    };
   }
   if (marker && marker.fromRevision !== revision)
     return integrity('Delta checkpoint marker does not match its indexes');
@@ -305,6 +339,7 @@ export async function readCheckpointState(
     revision,
     transcriptProgress: marker?.appliedThrough ?? revision,
     ...(marker ? { marker } : {}),
+    ...(liveIndexTracking ? { liveIndexTracking } : {}),
   };
 }
 
@@ -460,6 +495,63 @@ export function replayIndexMetadata(
       else turnCountFromDescriptor.delete(effect.chatId);
     }
     indexes = next;
+  }
+  return { indexes, touched, turnCountFromDescriptor };
+}
+
+/**
+ * Cooperative async variant of {@link replayIndexMetadata} that yields to the
+ * event loop every few milliseconds when replaying multiple records over a
+ * large live index during checkpointing.
+ */
+export async function replayIndexMetadataCooperative(
+  checkpoint: ChatStorageIndexes,
+  records: readonly JournalCommit[],
+  assertIndexes: AssertChatStorageIndexes,
+): Promise<MetadataReplay> {
+  if (records.length <= 1)
+    return replayIndexMetadata(checkpoint, records, assertIndexes);
+  let indexes = checkpoint;
+  const touched = new Set<string>();
+  const turnCountFromDescriptor = new Set<string>();
+  const registered = new Set<string>();
+  let sliceStart = performance.now();
+  for (let i = 0; i < records.length; i += 1) {
+    const record = records[i];
+    if (record.v === 2)
+      for (const entry of record.streamRegistrations) {
+        const key = transcriptTargetKey(entry.target);
+        if (registered.has(key))
+          integrity('Duplicate stream registration across records');
+        registered.add(key);
+      }
+    const next = applyRecordMetadata(indexes, record, assertIndexes);
+    if (record.delta.archive && turnCountFromDescriptor.size) {
+      const before = archivedTurnCounts(indexes);
+      const after = archivedTurnCounts(next);
+      for (const id of Array.from(turnCountFromDescriptor))
+        if (!before.has(id) || before.get(id) !== after.get(id))
+          turnCountFromDescriptor.delete(id);
+    }
+    const archived = new Set(
+      next.archive.archived.map((entry) => entry.tab.id),
+    );
+    for (const effect of primaryEffects(record)) {
+      if (effect.kind === 'delete') {
+        touched.delete(effect.chatId);
+        turnCountFromDescriptor.delete(effect.chatId);
+        continue;
+      }
+      touched.add(effect.chatId);
+      if (archived.has(effect.chatId))
+        turnCountFromDescriptor.add(effect.chatId);
+      else turnCountFromDescriptor.delete(effect.chatId);
+    }
+    indexes = next;
+    if (i + 1 < records.length && performance.now() - sliceStart >= 4) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      sliceStart = performance.now();
+    }
   }
   return { indexes, touched, turnCountFromDescriptor };
 }

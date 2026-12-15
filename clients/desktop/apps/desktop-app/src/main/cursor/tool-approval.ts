@@ -28,7 +28,7 @@ import type {
   ApprovalOutcome,
   ApprovalSessionHandle,
 } from '../approvals/approval-service';
-import { approvalCheckForClaudeTool } from '../agents/claude-approval-adapter';
+import { approvalCheckForClaudeTool } from '@canopy/desktop-shared/node/claude/claude-approval-adapter';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);

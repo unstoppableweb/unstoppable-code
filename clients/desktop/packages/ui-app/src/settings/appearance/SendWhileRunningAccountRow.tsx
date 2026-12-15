@@ -6,7 +6,7 @@ import {
   type SendWhileRunning,
 } from '@canopy/protocol/remote-control/shell';
 import {
-  accountSendWhileRunningSchema,
+  accountSendWhileRunningForAccountSchema,
   accountSendWhileRunningUpdateSchema,
 } from '@canopy/protocol/settings/account-send-while-running';
 import {
@@ -19,6 +19,12 @@ import {
 import { useSettingsClient } from '../host';
 import { useSettingsErrorCopy } from '../errors';
 import type { SettingsFailure } from '../errors';
+import {
+  ACCOUNT_CHANGED_COPY,
+  loadAccountRow,
+  queueAccountRowSave,
+  useAccountRowsReload,
+} from './account-row-saves';
 
 const ERROR_SCOPE = 'settings.account.appearance';
 
@@ -39,20 +45,19 @@ export interface SendWhileRunningAccountSetting {
  * (it is logged), or while the experiment is off. Saves go out one after
  * another, the newest pick shows while they run, and a failed save goes back
  * to the last saved choice, like chat detail. Labs state is read only here,
- * so a save never hides the row.
+ * so a save never hides the row. Saves stay with the account the row loaded
+ * and keep their order across remounts (`account-row-saves`).
  */
 export function useSendWhileRunningAccountSetting(): SendWhileRunningAccountSetting | null {
   const client = useSettingsClient();
   const errorCopy = useSettingsErrorCopy(ERROR_SCOPE);
+  const reload = useAccountRowsReload();
+  const [account, setAccount] = useState<string | null>(null);
   const [steerByDefault, setSteerByDefault] = useState<boolean | null>(null);
   const [saved, setSaved] = useState<SendWhileRunning | null>(null);
   const [requested, setRequested] = useState<SendWhileRunning | null>(null);
   const [error, setError] = useState<SettingsFailure | null>(null);
   const mounted = useRef(true);
-  // Only the newest save may settle the picker.
-  const saveGeneration = useRef(0);
-  // Saves go out one after another, so the server stores the latest pick last.
-  const saveQueue = useRef<Promise<void>>(Promise.resolve());
 
   useEffect(() => {
     mounted.current = true;
@@ -65,14 +70,18 @@ export function useSendWhileRunningAccountSetting(): SendWhileRunningAccountSett
     let active = true;
     const load = async (): Promise<void> => {
       try {
-        const parsed = accountSendWhileRunningSchema.safeParse(
-          await client.read('account.appearance.sendWhileRunning.read', {}),
-        );
-        if (!parsed.success)
-          throw new Error('Invalid send-while-running response');
-        if (!active) return;
-        setSaved(parsed.data.sendWhileRunning);
-        setSteerByDefault(parsed.data.steerByDefault);
+        const loaded = await loadAccountRow('sendWhileRunning', async () => {
+          const parsed = accountSendWhileRunningForAccountSchema.safeParse(
+            await client.read('account.appearance.sendWhileRunning.read', {}),
+          );
+          if (!parsed.success)
+            throw new Error('Invalid send-while-running response');
+          return parsed.data;
+        });
+        if (!active || loaded === null) return;
+        setAccount(loaded.account);
+        setSaved(loaded.sendWhileRunning);
+        setSteerByDefault(loaded.steerByDefault);
       } catch (caught: unknown) {
         // The row is Labs-only, so a failed load hides it rather than
         // showing a banner to accounts without the experiment.
@@ -83,36 +92,44 @@ export function useSendWhileRunningAccountSetting(): SendWhileRunningAccountSett
     return (): void => {
       active = false;
     };
-  }, [client, errorCopy]);
+  }, [client, errorCopy, reload]);
 
   const onChange = useCallback(
     (next: SendWhileRunning): void => {
-      const generation = ++saveGeneration.current;
+      if (account === null) return;
       setRequested(next);
       setError(null);
-      const save = async (): Promise<void> => {
-        try {
+      queueAccountRowSave({
+        key: 'sendWhileRunning',
+        account,
+        write: async () => {
           const parsed = accountSendWhileRunningUpdateSchema.safeParse(
             await client.write('account.appearance.sendWhileRunning.update', {
               sendWhileRunning: next,
+              account,
             }),
           );
           if (!parsed.success)
             throw new Error('Invalid send-while-running response');
-          // Saves finish in order, so each success is what the account holds.
-          if (mounted.current) setSaved(parsed.data.sendWhileRunning);
-        } catch (caught: unknown) {
-          if (mounted.current && generation === saveGeneration.current)
+          return parsed.data.sendWhileRunning;
+        },
+        // Saves finish in order, so each success is what the account holds.
+        onSaved: (choice) => {
+          if (mounted.current) setSaved(choice);
+        },
+        onFailed: (caught) => {
+          if (mounted.current)
             setError(
               errorCopy.actionFailure(caught, { action: 'save your choice' }),
             );
-        } finally {
-          if (generation === saveGeneration.current) setRequested(null);
-        }
-      };
-      saveQueue.current = saveQueue.current.then(save);
+        },
+        onRefused: () => {
+          if (mounted.current) setError({ copy: ACCOUNT_CHANGED_COPY });
+        },
+        onSettled: () => setRequested(null),
+      });
     },
-    [client, errorCopy],
+    [account, client, errorCopy],
   );
 
   if (steerByDefault !== true) return null;

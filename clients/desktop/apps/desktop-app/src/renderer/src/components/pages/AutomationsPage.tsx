@@ -13,6 +13,7 @@ import { ControlButton } from '@canopy/ui-shared/components';
 // Workflows edit shell (CAN-4072).
 /* eslint-disable react-refresh/only-export-components */
 
+import { automationRunHoldsActivity } from '@canopy/desktop-shared/lib/automation-run-phase';
 import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { Count } from '@canopy/ui-shared/primitives/Badge';
 import {
@@ -1217,7 +1218,8 @@ function TriggeredActivitiesTable({
         {sortedRows.map(({ activity, nextRun }) => {
           const isConfirmingDelete = activityDeleting === activity.id;
           const persistedRunning = recentRuns.some(
-            (run) => run.activityId === activity.id && run.status === 'running',
+            (run) =>
+              run.activityId === activity.id && automationRunHoldsActivity(run),
           );
           const isRunning = activityRunning === activity.id || persistedRunning;
           const isRevealed = revealTarget?.activityId === activity.id;

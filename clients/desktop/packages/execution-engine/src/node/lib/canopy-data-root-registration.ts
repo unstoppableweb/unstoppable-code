@@ -6,8 +6,14 @@
  */
 let registered: (() => string) | undefined;
 
-export function registerCanopyDataRootResolver(resolver: () => string): void {
+export function registerCanopyDataRootResolver(
+  resolver: (() => string) | undefined,
+): void {
   registered = resolver;
+}
+
+export function clearCanopyDataRootResolver(): void {
+  registered = undefined;
 }
 
 export function registeredCanopyDataRootResolver(): (() => string) | undefined {

@@ -3,8 +3,8 @@ import { openInAppFound } from './search-facts';
 import type { DesktopSettingsSearchEntry } from './types';
 
 /**
- * Search entries for the connections, git, terminal, files, browser, Code
- * Graph tabs.
+ * Search entries for the Git, Linear, terminal, files, browser, Code Graph
+ * tabs.
  * `scrollTo` names the row's control (or the row, for a list) on the tab.
  * Rows that show only in some states (the GitHub app row, the token field,
  * Code Graph behind its flag, apps not on this computer) open the tab at its
@@ -12,24 +12,24 @@ import type { DesktopSettingsSearchEntry } from './types';
  */
 export const TOOLS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
   {
-    id: 'connections-github-device',
+    id: 'git-github-device',
     label: 'GitHub',
-    tabId: 'connections',
+    tabId: 'git',
     keywords: 'gh cli git log in sign in login change account',
     scrollTo: 'auth-panel-github',
   },
   {
-    id: 'connections-github-cloud',
+    id: 'git-github-cloud',
     label: 'GitHub account',
-    tabId: 'connections',
+    tabId: 'git',
     keywords: 'cloud projects code review approvals repositories link',
     scrollTo: 'github-cloud-account',
     shown: (facts) => facts.hostedAccount,
   },
   {
-    id: 'connections-github-app',
+    id: 'git-github-app',
     label: 'GitHub app',
-    tabId: 'connections',
+    tabId: 'git',
     keywords: 'install cloud projects',
     // The app row shows only while an install is pending: land on the
     // account card that holds it.
@@ -37,9 +37,9 @@ export const TOOLS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     shown: (facts) => facts.hostedAccount,
   },
   {
-    id: 'connections-github-review-approvals',
+    id: 'git-github-review-approvals',
     label: 'AI review approvals',
-    tabId: 'connections',
+    tabId: 'git',
     keywords: 'code reviews approve pull requests minimum score',
     // The switch shows only once GitHub is connected and reviews are
     // offered: land on the account card that holds it.
@@ -47,27 +47,34 @@ export const TOOLS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     shown: (facts) => facts.hostedAccount,
   },
   {
-    id: 'connections-github-method',
+    id: 'git-github-method',
     label: 'Login method',
-    tabId: 'connections',
+    tabId: 'git',
     keywords: 'github cli managed personal access token',
     scrollTo: 'auth-panel-github-method-select',
   },
   {
-    id: 'connections-github-pat',
+    id: 'git-github-pat',
     label: 'Personal access token',
-    tabId: 'connections',
+    tabId: 'git',
     keywords: 'github pat api key token',
     // The token field shows only for the token method: land on the
     // method.
     scrollTo: 'auth-panel-github-method-select',
   },
   {
-    id: 'connections-linear',
-    label: 'Linear',
-    tabId: 'connections',
+    id: 'linear-api-key',
+    label: 'Linear API key',
+    tabId: 'linear',
     keywords: 'api key token issues tickets',
     scrollTo: 'settings-linear-token-input',
+  },
+  {
+    id: 'linear-agent-access',
+    label: 'Linear MCP server',
+    tabId: 'linear',
+    keywords: 'agents mcp issues tickets connect',
+    scrollTo: 'settings-linear-agent-access',
   },
   {
     id: 'git-clone-protocol',
@@ -104,6 +111,13 @@ export const TOOLS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     tabId: 'git',
     keywords: 'Repositories and branches cleanup',
     scrollTo: 'settings-git-delete-branch-on-archive-toggle',
+  },
+  {
+    id: 'git-archive-on-merge',
+    label: 'Archive on merge',
+    tabId: 'git',
+    keywords: 'Repositories and branches pull request merged cleanup worktree',
+    scrollTo: 'settings-git-archive-on-merge-toggle',
   },
   {
     id: 'git-display-names',

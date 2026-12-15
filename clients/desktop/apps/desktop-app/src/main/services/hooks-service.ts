@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type {
   HookDescriptor,
   HookRunRequest,
@@ -12,7 +13,6 @@ import type {
   RemoteControlEntityEnvelope,
   RemoteControlHookRun,
   RemoteControlHookSummary,
-  WorktreeData,
 } from '@canopy/desktop-shared/types';
 import { worktreeScopedParentLocalId } from '@canopy/protocol/remote-control/shell';
 import { validateId } from '../lib/validation';
@@ -27,7 +27,6 @@ import {
 import { RemoteControlServiceError } from './remote-control-service-error';
 import {
   getResolvedHookActions,
-  type ResolvedHookMap,
   resolveProjectHooks,
   resolveWorkspaceRepoHooks,
   resolveWorkspaceRootHooks,
@@ -37,18 +36,8 @@ import {
   createWorkspaceRepoHookDescriptor,
   createWorkspaceRootHookDescriptor,
 } from '../lib/hook-events';
-import {
-  readWorkspaceConfig,
-  readWorkspaceWorktrees,
-} from '../lib/workspace-persistence';
-import {
-  normalizePausedHookKeys,
-  ScriptHookSettingsRefusedError,
-  setWorktreeHooksPaused,
-  updateWorkspaceHooks,
-  type ScriptHookSettingsSource,
-  type WorktreeHookPauseChange,
-} from '../lib/workspace-script-hook-settings';
+import { readWorkspaceConfig } from '../lib/workspace-persistence';
+import type { ScriptHookSettingsSource } from '../lib/workspace-script-hook-settings';
 import {
   getProjectRepoStorageKey,
   getWorkspaceRepoStorageKey,
@@ -61,27 +50,28 @@ import {
   getWorkspaceWorktreeRootRepoDir,
 } from '../lib/paths';
 import { readPreferencesFile } from '../lib/preferences-store';
-import type {
-  CanopyCallerDescriptor,
-  CoreHookSourceTarget,
-} from '@canopy/protocol/canopy-core';
+import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
 import {
   getHookSourceInfoThroughCore,
   HOOK_SOURCE_HOST_CALLER,
-  listHookSourcesThroughCore,
 } from '../canopy-runtime/hook-source-dispatch';
-import { readAllSidebarItems } from '../lib/sidebar-items';
+import {
+  buildHookConfigSaveParams,
+  definedHookEntries,
+  getDaemonHooksConfigRoute,
+  isDaemonHooksConfigPlatformSelected,
+  unwrapHookConfigError,
+} from '../canopy-runtime/daemon-hooks-config-route';
+import { captureBackgroundExecutionContext } from './background-execution-context';
+import { runWorktreeListAfterWriteEffects } from '../lib/worktree-list-after-write-effects';
 import type { HookRunLogRef } from '../lib/hook-log-store';
 import {
   listHookRunLogTails,
   listLatestHookRunLogTails,
   readHookRunLogTail,
 } from '../lib/hook-log-store';
-import {
-  settleAll,
-  trackDetachedWork,
-} from '@canopy/desktop-shared/node/lib/detached-work';
+import { trackDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
 
 export async function getWorktreePausedHookKeys(input: {
   projectId: string;
@@ -89,124 +79,79 @@ export async function getWorktreePausedHookKeys(input: {
 }): Promise<string[]> {
   validateId(input.projectId, 'projectId');
   validateId(input.worktreeId, 'worktreeId');
-  const worktree = (await readWorkspaceWorktrees(input.projectId)).find(
-    (candidate) => candidate.uuid === input.worktreeId,
-  );
-  if (!worktree) {
-    throw new RemoteControlServiceError(
-      'not_found',
-      `Worktree ${input.worktreeId} not found in project ${input.projectId}`,
-    );
-  }
-  return normalizePausedHookKeys(worktree.pausedHookKeys ?? []);
-}
-
-/**
- * `core.worktree.hooks.setPaused` for the hooks service's callers: the
- * renderer's `worktree:set-paused-hooks` replaces the whole set, and the
- * portal and App Advisor pause or resume named keys. An unknown worktree is
- * refused as `not_found`, as it always was.
- */
-export async function changeWorktreeHookPause(
-  input: {
-    projectId: string;
-    worktreeId: string;
-    change: WorktreeHookPauseChange;
-    source: ScriptHookSettingsSource;
-  },
-  setPaused: typeof setWorktreeHooksPaused = setWorktreeHooksPaused,
-): Promise<{ worktree: WorktreeData; pausedHookKeys: string[] }> {
   try {
-    const outcome = await setPaused({
+    const { pausedHookKeys } = await getDaemonHooksConfigRoute().getPaused({
       workspaceId: input.projectId,
       worktreeId: input.worktreeId,
-      change: input.change,
-      source: input.source,
     });
-    return {
-      worktree: outcome.worktree,
-      pausedHookKeys: outcome.pausedHookKeys,
-    };
+    return pausedHookKeys;
   } catch (error) {
-    if (
-      error instanceof ScriptHookSettingsRefusedError &&
-      error.reason === 'not-found'
-    ) {
-      throw new RemoteControlServiceError('not_found', error.message);
-    }
-    throw error;
+    unwrapHookConfigError(error, { mapNotFoundToRemoteControl: true });
   }
 }
 
 /**
- * The renderer's `worktree:set-paused-hooks`; its IPC handler passes the
- * registered operation's projection (W7b-1b).
+ * The renderer's `worktree:set-paused-hooks` routed directly to `core-daemon`
+ * (`core.hookConfig.pause.set`, CAN-9909).
  */
-export async function setWorktreePausedHookKeys(
-  input: {
-    projectId: string;
-    worktreeId: string;
-    pausedHookKeys: readonly unknown[];
-  },
-  setPaused: typeof setWorktreeHooksPaused = setWorktreeHooksPaused,
-): Promise<WorktreeData> {
-  const { worktree } = await changeWorktreeHookPause(
-    {
-      projectId: input.projectId,
-      worktreeId: input.worktreeId,
-      change: { kind: 'replace', pausedHookKeys: input.pausedHookKeys },
-      source: 'desktop',
-    },
-    setPaused,
+export async function setWorktreePausedHookKeys(input: {
+  projectId: string;
+  worktreeId: string;
+  pausedHookKeys: readonly unknown[];
+}): Promise<void> {
+  validateId(input.projectId, 'projectId');
+  validateId(input.worktreeId, 'worktreeId');
+  const pausedHookKeys = input.pausedHookKeys.filter(
+    (entry): entry is string => typeof entry === 'string' && entry.length > 0,
   );
-  return worktree;
+  try {
+    const { changed } = await getDaemonHooksConfigRoute().setPaused({
+      workspaceId: input.projectId,
+      worktreeId: input.worktreeId,
+      pausedHookKeys,
+      _meta: { idempotencyKey: randomUUID() },
+    });
+    if (changed && isDaemonHooksConfigPlatformSelected()) {
+      await runWorktreeListAfterWriteEffects(input.projectId, [], []);
+    }
+  } catch (error) {
+    unwrapHookConfigError(error, { mapNotFoundToRemoteControl: true });
+  }
 }
 
 /**
- * Pause or resume one listed hook, or every listed hook, of a worktree. The
- * change applies to the latest worktree row, so a competing pause or resume
- * is kept. Portal's `portal.hook.pause`/`resume` and the tunneled
- * `hook:change-pause` (browser Remote Control, CAN-5985) both run it. A hook
- * the worktree does not list is refused as `not_found`.
+ * Pause or resume one listed hook, or every listed hook, of a worktree via
+ * `core-daemon` (`core.hookConfig.pause.change`, CAN-9909). A hook the
+ * worktree does not list is refused as `not_found`.
  */
-export async function changeListedHookPause(
-  input: {
-    projectId: string;
-    worktreeId: string;
-    kind: 'pause' | 'resume';
-    selection: { readonly hookKey: string } | { readonly all: true };
-    source: ScriptHookSettingsSource;
-  },
-  setPaused: typeof setWorktreeHooksPaused = setWorktreeHooksPaused,
-  listed: typeof listHooks = listHooks,
-): Promise<{ pausedHookKeys: string[] }> {
-  const hooks = await listed({
-    projectId: input.projectId,
-    worktreeId: input.worktreeId,
-  });
-  let hookKeys: string[];
-  if ('hookKey' in input.selection) {
-    const { hookKey } = input.selection;
-    if (!hooks.some((hook) => hook.hookKey === hookKey)) {
-      throw new RemoteControlServiceError(
-        'not_found',
-        `Hook ${hookKey} was not found.`,
-      );
+export async function changeListedHookPause(input: {
+  projectId: string;
+  worktreeId: string;
+  kind: 'pause' | 'resume';
+  selection: { readonly hookKey: string } | { readonly all: true };
+  source: ScriptHookSettingsSource;
+}): Promise<{ pausedHookKeys: string[] }> {
+  validateId(input.projectId, 'projectId');
+  validateId(input.worktreeId, 'worktreeId');
+  try {
+    const { pausedHookKeys, changed } =
+      await getDaemonHooksConfigRoute().changePause({
+        workspaceId: input.projectId,
+        worktreeId: input.worktreeId,
+        kind: input.kind,
+        selection:
+          'hookKey' in input.selection
+            ? { kind: 'hook', hookKey: input.selection.hookKey }
+            : { kind: 'all' },
+        _meta: { idempotencyKey: randomUUID() },
+      });
+    if (changed && isDaemonHooksConfigPlatformSelected()) {
+      await runWorktreeListAfterWriteEffects(input.projectId, [], []);
     }
-    hookKeys = [hookKey];
-  } else {
-    hookKeys = hooks.map((hook) => hook.hookKey);
+    return { pausedHookKeys };
+  } catch (error) {
+    unwrapHookConfigError(error, { mapNotFoundToRemoteControl: true });
   }
-  const { pausedHookKeys } = await changeWorktreeHookPause(
-    {
-      projectId: input.projectId,
-      worktreeId: input.worktreeId,
-      change: { kind: input.kind, hookKeys },
-      source: input.source,
-    },
-    setPaused,
-  );
-  return { pausedHookKeys };
 }
 
 const NOOP_SUCCESS: HookRunResponse = {
@@ -218,46 +163,6 @@ const NOOP_SUCCESS: HookRunResponse = {
   durationMs: 0,
 };
 const RUN_TAIL_MAX_BYTES = 8 * 1024;
-const MANUAL_RUN_REQUIRES_ACTIVE_PR = 'Manual run requires an active PR';
-
-export async function remoteControlHookRunAvailability(
-  input: {
-    projectId: string;
-    worktreeId: string;
-    target: HookDescriptor['target'];
-    repoId?: string;
-  },
-  readSnapshot: typeof readCurrentPrTrackingSnapshot = readCurrentPrTrackingSnapshot,
-): Promise<
-  Pick<RemoteControlHookSummary, 'runDisabled' | 'runDisabledReason'>
-> {
-  const repoStorageKey =
-    input.target === 'project'
-      ? getProjectRepoStorageKey()
-      : input.target === 'workspace-root'
-        ? getWorkspaceRootRepoStorageKey()
-        : input.repoId
-          ? getWorkspaceRepoStorageKey(input.repoId)
-          : null;
-  const hasActivePr =
-    repoStorageKey !== null &&
-    (
-      await readSnapshot({
-        projectId: input.projectId,
-        worktreeId: input.worktreeId,
-        repoStorageKey,
-      }).catch(() => ({ snapshot: null }))
-    ).snapshot !== null;
-
-  // Keep this predicate aligned with hasActivePrForHookEntry and the
-  // runDisabledTitle mapping in renderer activity/HooksSection.tsx.
-  return hasActivePr
-    ? {}
-    : {
-        runDisabled: true,
-        runDisabledReason: MANUAL_RUN_REQUIRES_ACTIVE_PR,
-      };
-}
 
 function manualHookIdentity(request: HookRunRequest): HookIdentity {
   const repoId =
@@ -698,21 +603,7 @@ function trimUtf8Tail(value: string, maxBytes: number): string {
   return bytes.subarray(start).toString('utf8');
 }
 
-// The Portal hook list reads each target through core.initiatedWork.source.list;
-// an unreadable target lists no hooks, as before.
-async function listTargetHookSources(
-  target: CoreHookSourceTarget,
-): Promise<ResolvedHookMap> {
-  try {
-    return await listHookSourcesThroughCore(
-      getDesktopCanopyRuntime(),
-      HOOK_SOURCE_HOST_CALLER,
-      target,
-    );
-  } catch {
-    return {};
-  }
-}
+const HOOK_CONFIG_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 
 export async function listHooks(input?: {
   workspaceLocalId?: string;
@@ -724,128 +615,19 @@ export async function listHooks(input?: {
   const workspaceLocalId =
     input?.workspaceLocalId ?? input?.workspaceId ?? input?.projectId;
   const worktreeLocalId = input?.worktreeLocalId ?? input?.worktreeId;
-  if (!workspaceLocalId || !worktreeLocalId) return [];
-  const { items } = await readAllSidebarItems();
-  const item = items.find((candidate) => candidate.id === workspaceLocalId);
-  if (!item) return [];
-  if (item.type === 'cowork') return [];
-  const worktree = item.worktrees.find(
-    (candidate) => candidate.uuid === worktreeLocalId,
-  );
-  const pausedHookKeys = new Set(worktree?.pausedHookKeys ?? []);
-  if (item.type === 'single-repo') {
-    const hooks = await listTargetHookSources({
-      kind: 'project',
-      workspaceId: workspaceLocalId,
-      worktreeId: worktreeLocalId,
-    });
-    const rows = Object.entries(hooks).flatMap(([triggerName, field]) => {
-      const actions = field.actions;
-      if (!actions || actions.length === 0) return [];
-      const descriptor = createProjectHookDescriptor(triggerName, actions);
-      return [
-        {
-          workspaceLocalId,
-          worktreeLocalId,
-          hookId: descriptor.hookKey,
-          // Transport plan §1.3 canonical fields.
-          hookKey: descriptor.hookKey,
-          name: descriptor.label,
-          triggerName,
-          target: descriptor.target,
-          repoId: descriptor.repoId,
-          repoName: descriptor.repoName,
-          source: 'project',
-          paused: pausedHookKeys.has(descriptor.hookKey),
-        },
-      ];
-    });
-    return settleAll(
-      rows.map(async (row) => ({
-        ...row,
-        ...(await remoteControlHookRunAvailability({
-          projectId: workspaceLocalId,
-          worktreeId: worktreeLocalId,
-          target: row.target,
-          repoId: row.repoId,
-        })),
-      })),
-    );
+  if (
+    !workspaceLocalId ||
+    !worktreeLocalId ||
+    !HOOK_CONFIG_SLUG_PATTERN.test(workspaceLocalId) ||
+    !HOOK_CONFIG_SLUG_PATTERN.test(worktreeLocalId)
+  ) {
+    return [];
   }
-  const rootHooks = await listTargetHookSources({
-    kind: 'workspace-root',
+  const { hooks } = await getDaemonHooksConfigRoute().list({
     workspaceId: workspaceLocalId,
     worktreeId: worktreeLocalId,
   });
-  const rootRows = Object.entries(rootHooks).flatMap(([triggerName, field]) => {
-    const actions = field.actions;
-    if (!actions || actions.length === 0) return [];
-    const descriptor = createWorkspaceRootHookDescriptor(triggerName, actions);
-    return [
-      {
-        workspaceLocalId,
-        worktreeLocalId,
-        hookId: descriptor.hookKey,
-        // Transport plan §1.3 canonical fields.
-        hookKey: descriptor.hookKey,
-        name: descriptor.label,
-        triggerName,
-        target: descriptor.target,
-        repoId: descriptor.repoId,
-        repoName: descriptor.repoName,
-        source: 'workspace-root',
-        paused: pausedHookKeys.has(descriptor.hookKey),
-      },
-    ];
-  });
-  const repoRows = await settleAll(
-    item.repos.map(async (repo) => {
-      const hooks = await listTargetHookSources({
-        kind: 'workspace-repo',
-        workspaceId: workspaceLocalId,
-        repoId: repo.id,
-        worktreeId: worktreeLocalId,
-      });
-      return Object.entries(hooks).flatMap(([triggerName, field]) => {
-        const actions = field.actions;
-        if (!actions || actions.length === 0) return [];
-        const descriptor = createWorkspaceRepoHookDescriptor(
-          repo.id,
-          repo.name,
-          triggerName,
-          actions,
-        );
-        return [
-          {
-            workspaceLocalId,
-            worktreeLocalId,
-            hookId: descriptor.hookKey,
-            // Transport plan §1.3 canonical fields.
-            hookKey: descriptor.hookKey,
-            name: descriptor.label,
-            triggerName,
-            target: descriptor.target,
-            repoId: descriptor.repoId,
-            repoName: descriptor.repoName,
-            source: repo.name,
-            paused: pausedHookKeys.has(descriptor.hookKey),
-          },
-        ];
-      });
-    }),
-  );
-  const rows = [...rootRows, ...repoRows.flat()];
-  return settleAll(
-    rows.map(async (row) => ({
-      ...row,
-      ...(await remoteControlHookRunAvailability({
-        projectId: workspaceLocalId,
-        worktreeId: worktreeLocalId,
-        target: row.target,
-        repoId: row.repoId,
-      })),
-    })),
-  );
+  return hooks;
 }
 
 export async function listHookRuns(input?: {
@@ -898,55 +680,96 @@ export async function getHookSourceInfo(
   );
 }
 
-/**
- * `project:save-hooks`, `workspace:save-hooks` and
- * `workspace:save-repo-hooks`: compatibility adapters over the W5
- * `core.workspace.hooks.update` boundary (CAN-3816). The IPC handlers pass
- * its registered operation's projection (W7b-1b).
- */
-export async function saveProjectHooksFromService(
-  request: SaveProjectHooksRequest,
-  update: typeof updateWorkspaceHooks = updateWorkspaceHooks,
+async function saveSingleTargetHooks(
+  workspaceId: string,
+  idField: 'projectId' | 'workspaceId',
+  kind: 'project' | 'workspace-root',
+  hooks: SaveProjectHooksRequest['hooks'],
 ): Promise<void> {
-  validateId(request.projectId, 'projectId');
-  await update({
-    workspaceId: request.projectId,
-    change: { kind: 'replace', hooks: request.hooks },
-    source: 'desktop',
-  });
+  validateId(workspaceId, idField);
+  const route = getDaemonHooksConfigRoute();
+  try {
+    if (Object.keys(definedHookEntries(hooks)).length === 0) {
+      await route.delete({
+        workspaceId,
+        target: { kind },
+        _meta: { idempotencyKey: randomUUID() },
+      });
+      return;
+    }
+    const executionContext =
+      (await captureBackgroundExecutionContext()) ?? null;
+    await route.save(
+      buildHookConfigSaveParams({
+        workspaceId,
+        target: { kind, hooks },
+        executionContext,
+      }),
+    );
+  } catch (error) {
+    unwrapHookConfigError(error);
+  }
 }
 
-export async function saveWorkspaceHooksFromService(
-  request: SaveWorkspaceHooksRequest,
-  update: typeof updateWorkspaceHooks = updateWorkspaceHooks,
+/**
+ * `project:save-hooks`, `workspace:save-hooks` and
+ * `workspace:save-repo-hooks` routed to `core-daemon` via
+ * `core.hookConfig.save` / `.delete` on selected platforms (CAN-9909).
+ */
+export function saveProjectHooksFromService(
+  request: SaveProjectHooksRequest,
 ): Promise<void> {
-  validateId(request.workspaceId, 'workspaceId');
-  await update({
-    workspaceId: request.workspaceId,
-    change: { kind: 'replace', hooks: request.hooks },
-    source: 'desktop',
-  });
+  return saveSingleTargetHooks(
+    request.projectId,
+    'projectId',
+    'project',
+    request.hooks,
+  );
+}
+
+export function saveWorkspaceHooksFromService(
+  request: SaveWorkspaceHooksRequest,
+): Promise<void> {
+  return saveSingleTargetHooks(
+    request.workspaceId,
+    'workspaceId',
+    'workspace-root',
+    request.hooks,
+  );
 }
 
 export async function saveWorkspaceRepoHooksFromService(
   request: SaveWorkspaceRepoHooksRequest,
-  update: typeof updateWorkspaceHooks = updateWorkspaceHooks,
 ): Promise<void> {
   validateId(request.workspaceId, 'workspaceId');
+  const route = getDaemonHooksConfigRoute();
   try {
-    await update({
-      workspaceId: request.workspaceId,
-      change: { kind: 'repositories', repos: request.repos },
-      source: 'desktop',
-    });
-  } catch (error) {
-    if (
-      error instanceof ScriptHookSettingsRefusedError &&
-      error.reason === 'not-found'
-    ) {
-      throw new RemoteControlServiceError('not_found', error.message);
+    const setsAny = request.repos.some(
+      (repo) => Object.keys(definedHookEntries(repo.hooks)).length > 0,
+    );
+    if (request.repos.length > 0 && !setsAny) {
+      await route.delete({
+        workspaceId: request.workspaceId,
+        target: {
+          kind: 'workspace-repo',
+          repoIds: request.repos.map((repo) => repo.repoId),
+        },
+        _meta: { idempotencyKey: randomUUID() },
+      });
+      return;
     }
-    throw error;
+    const executionContext = setsAny
+      ? ((await captureBackgroundExecutionContext()) ?? null)
+      : undefined;
+    await route.save(
+      buildHookConfigSaveParams({
+        workspaceId: request.workspaceId,
+        target: { kind: 'workspace-repo', repos: request.repos },
+        executionContext,
+      }),
+    );
+  } catch (error) {
+    unwrapHookConfigError(error, { mapNotFoundToRemoteControl: true });
   }
 }
 

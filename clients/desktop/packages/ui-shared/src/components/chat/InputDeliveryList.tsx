@@ -10,9 +10,10 @@ import {
   useState,
   type JSX,
 } from 'react';
-import type {
-  ChatInputDeliveryAction,
-  ChatInputDeliveryView,
+import {
+  chatInputReasonText,
+  type ChatInputDeliveryAction,
+  type ChatInputDeliveryView,
 } from '@canopy/protocol/remote-control/shell';
 import { TrashIcon } from '../../icons';
 import { Button } from '../../primitives/Button';
@@ -524,9 +525,10 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
     row.state === 'cancelled' && row.notDelivered
       ? 'Not delivered'
       : LABELS[row.state];
+  const reason = chatInputReasonText(row.reason);
   const detail =
     error ||
-    row.reason ||
+    reason ||
     (row.state === 'uncertain'
       ? 'Delivery could not be confirmed. This message will not be resent automatically.'
       : row.state === 'cancelled' && row.notDelivered
@@ -708,15 +710,13 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
                 {row.attachmentCount === 1 ? '' : 's'}
               </div>
             )}
-            {(error || row.reason) && (
+            {(error || reason) && (
               <p
                 className="text-s fg-secondary"
                 role={error ? 'alert' : undefined}
               >
                 {/* Either can name the other computer's files. */}
-                <span className={REPLAY_BLOCK_CLASS}>
-                  {error || row.reason}
-                </span>
+                <span className={REPLAY_BLOCK_CLASS}>{error || reason}</span>
               </p>
             )}
           </MessageEditCard>

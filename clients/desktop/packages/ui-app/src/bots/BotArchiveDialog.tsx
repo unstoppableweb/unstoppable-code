@@ -24,8 +24,8 @@ import {
 /**
  * CAN-9525: whether the Bot being archived is shared. A shared Bot, or one
  * whose share state couldn't be read, offers "stop sharing too", ticked by
- * default, and the host stops the share before it archives. Archive waits
- * while the state is read and while a stop runs.
+ * default, and the host stops the share before it archives (CAN-9988: main,
+ * in the same request). Archive waits while the state is read.
  */
 export interface BotArchiveStopSharing {
   readonly botId: string;
@@ -35,13 +35,9 @@ export interface BotArchiveStopSharing {
   readonly offer: 'shared' | 'unknown' | null;
   readonly checked: boolean;
   readonly onCheckedChange: (next: boolean) => void;
-  /** The share is being stopped: Archive and Cancel wait. */
-  readonly stopping: boolean;
-  /** Why stopping the share failed; the Bot was not archived. */
-  readonly error: string | null;
   /**
    * The share couldn't be read or confirmed gone, so nothing was stopped:
-   * Archive anyway forgets the share on this computer and archives.
+   * Archive anyway archives and leaves the share as it is (CAN-9988).
    */
   readonly forgetOffered?: boolean;
 }
@@ -109,7 +105,12 @@ export function BotArchiveDialog({
       ? stopSharing
       : undefined;
   const running = view.phase === 'running';
-  const showSteps = view.phase !== 'confirm';
+  // The steps show while the archive runs, and after a failure that read
+  // them: a refusal before any step ran (a share that couldn't be stopped,
+  // CAN-9988) has none to show.
+  const showSteps =
+    view.phase === 'running' ||
+    (view.phase === 'failed' && view.steps !== null);
   const failure =
     view.phase === 'failed'
       ? (view.message ?? BOTS_COPY.archiveFailedFallback)
@@ -128,24 +129,22 @@ export function BotArchiveDialog({
           : BOTS_COPY.archiveConfirm
       }
       busyLabel={BOTS_COPY.archiveBusy}
-      busy={running || sharing?.stopping === true}
+      busy={running}
       confirmDisabled={sharing?.reading === true}
       focusCancel
-      onConfirm={archive.confirm}
+      onConfirm={(): void => archive.confirm()}
       onCancel={archive.close}
       dataTestId="bot-archive-dialog"
       confirmTestId="bot-archive-confirm"
       cancelTestId="bot-archive-cancel"
       // Main logs the failed archive; the sentence is the person's answer.
-      // A retry whose stop failed shows that, not the earlier archive's.
-      errorMessage={sharing?.error ?? failure ?? null}
+      errorMessage={failure}
       errorRecordingDisabled
     >
       {sharing?.offer != null && (
         <div className="text-s" data-testid="bot-archive-stop-sharing">
           <ChoiceField
             checked={sharing.checked}
-            disabled={sharing.stopping}
             onChange={(event): void =>
               sharing.onCheckedChange(event.currentTarget.checked)
             }
@@ -160,7 +159,7 @@ export function BotArchiveDialog({
       )}
       {sharing?.forgetOffered === true && (
         <p className="text-s" data-testid="bot-archive-forget-share">
-          {BOT_SHARE_COPY.archiveAnywayForgets}
+          {BOT_SHARE_COPY.archiveAnywayKeepsShare}
         </p>
       )}
       {showSteps ? (

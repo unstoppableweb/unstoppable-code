@@ -136,6 +136,8 @@ export interface ProviderPluginBackfillDependencies {
   installPlugin: (
     request: InstallBuiltInPluginRequest,
   ) => Promise<IPCResult<InstallBuiltInPluginResult>>;
+  /** Codex is still adding a plugin it doesn't list yet (CAN-7546). */
+  codexInstallOpen?: () => boolean;
   readState: () => ProviderPluginBackfillStateRead;
   /** Throws when the state cannot be installed. */
   writeState: (state: ProviderPluginBackfillState) => void;
@@ -272,6 +274,8 @@ async function backfillProvider(
   ) {
     return { provider, status: 'skipped', installed: [], failed: [] };
   }
+  if (deps.codexInstallOpen?.())
+    return deferred(provider, 'install-status-unreadable');
   // Recording the account after a read that failed would hide every plugin a
   // later read finds: without marketplace data there is nothing to plan from,
   // and an install state that could not be read (the provider app not
@@ -510,6 +514,7 @@ export function writeProviderPluginBackfillState(
 async function liveDependencies(): Promise<ProviderPluginBackfillDependencies> {
   const service = await import('./plugin-service');
   const inventory = await import('./invocable-inventory-service');
+  const { codexInstallOpen } = await import('./codex-marketplace-service');
   return {
     // Read fresh from the provider apps rather than from the saved cache: a
     // plugin the user disabled or removed in the other provider since the
@@ -524,6 +529,7 @@ async function liveDependencies(): Promise<ProviderPluginBackfillDependencies> {
       };
     },
     installPlugin: (request) => service.installBuiltInPlugin(request),
+    codexInstallOpen,
     readState: () => readProviderPluginBackfillState(),
     writeState: (state) => writeProviderPluginBackfillState(state),
     recordInstallError: (candidate, provider, error) =>

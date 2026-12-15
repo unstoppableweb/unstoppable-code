@@ -13,7 +13,7 @@ import {
   SecretFileFullError,
   type ChatSecretScope,
 } from './chat-secret-store';
-import { registerRunningSecretCommand } from './running-commands';
+import { registerRunningSecretCommand } from '@canopy/desktop-shared/node/lib/running-secret-commands';
 import { writePrivateFileAtomically } from './private-file';
 import { SecretsFileFormatError, secretsFileText } from './secrets-file-format';
 import {

@@ -29,7 +29,6 @@ import {
   isPipelineEditorTurnTarget,
   isTerminalBackedInterfaceMode,
   resolveProviderModelConfig,
-  SHARED_CONTAINER_VIEWER_PROJECT_ID,
   type WorktreeSelection,
 } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
@@ -181,6 +180,7 @@ import {
 } from '../attention-landing-intent';
 import { restoreStreamingTabs } from '../session-restore';
 import {
+  chatTabHasArchivableHistory,
   getChatTabCloseBlocker,
   notifyCloseBlocked,
   type ChatCloseBlocker,
@@ -232,6 +232,7 @@ import {
   settleForkSnapshotMessages,
 } from '../event-transforms';
 import { nextMsgId, nextTabId } from '../ids';
+import { placeContinuedTab } from '../continued-tab-placement';
 import {
   buildBranchChatNamingText,
   buildHandoffSummaryInput,
@@ -2687,15 +2688,9 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     // A cloud task deleted on another device keeps the chat it had and is
     // never given a starter, which the web core would refuse (CAN-6614).
     if (isCloudTaskDeleted(target)) return;
-    // The shared-container recipient scope is read-only: its chats are
-    // projected from the published revision by main, and a share with no
-    // chats must stay empty rather than gain a local starter chat.
-    // Paired-computer scopes also never materialize a local starter tab:
-    // tab creation is deferred to CAN-7907 and rejected by the paired backend.
-    if (
-      target.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID ||
-      isPairedComputerId(target.projectId)
-    ) {
+    // Paired-computer scopes never materialize a local starter tab: tab
+    // creation is deferred to CAN-7907 and rejected by the paired backend.
+    if (isPairedComputerId(target.projectId)) {
       return;
     }
     // Branch-from registers its destination before the eager hydration effect
@@ -4026,9 +4021,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     set((latest) => {
       const latestWc = latest.worktreeChats[key];
       if (!latestWc) return latest;
-      const insertAt = latestWc.tabs.findIndex((t) => t.id === sourceTabId) + 1;
-      const nextTabs = [...latestWc.tabs];
-      nextTabs.splice(insertAt > 0 ? insertAt : nextTabs.length, 0, continued);
+      const nextTabs = placeContinuedTab(latestWc.tabs, sourceTabId, continued);
       // Only pull focus if the user is still ON the chat they continued.
       //
       // The summary can legitimately take a couple of minutes, and the composer
@@ -5238,15 +5231,10 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       return;
     }
 
-    // Background transcripts may not be hydrated. Use the durable message
-    // count when deciding whether closing a chat must preserve its history.
     const shouldArchive =
       shouldArchiveChatTargetOnClose(projectId, worktreeId) &&
       queuedHookQueueId === null &&
-      tab.kind !== 'file' &&
-      (tab.transcript?.messageCount ??
-        tab.transcript?.committedMessageCount ??
-        tab.messages.length) > 0;
+      chatTabHasArchivableHistory(tab);
 
     const closeRequest = Symbol();
     const markClosePending = (): void => {
@@ -5435,11 +5423,8 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       isScopeRevisionedLive(get(), projectId, worktreeId) &&
       queuedHookQueueId === null
     ) {
-      // The read-only shared-container scope never gains a starter chat.
       const replacementTabId =
-        targetWc.tabs.length === 1 &&
-        hydratedKeys.has(key) &&
-        projectId !== SHARED_CONTAINER_VIEWER_PROJECT_ID
+        targetWc.tabs.length === 1 && hydratedKeys.has(key)
           ? nextTabId()
           : undefined;
       const mode = shouldArchive
@@ -5903,11 +5888,8 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       void closeQueuedHookPlaceholders(idsToClose)
         .then(async (closeIds) => {
           if (closeIds.length === 0) return;
-          // The read-only shared-container scope never gains a starter chat.
           const replacementTabId =
-            closeIds.length === wc.tabs.length &&
-            hydratedKeys.has(key) &&
-            sel.projectId !== SHARED_CONTAINER_VIEWER_PROJECT_ID
+            closeIds.length === wc.tabs.length && hydratedKeys.has(key)
               ? nextTabId()
               : undefined;
           const resolvedReplacementTab = replacementTabId

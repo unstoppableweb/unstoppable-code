@@ -21,7 +21,7 @@ import {
   pipelineResourceContextEnabled,
 } from './resource-lanes';
 import type { BrowserWindow } from 'electron';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   PipelineDefinitionSourceError,
   type PipelineDefinitionInstall,
@@ -42,6 +42,7 @@ import {
   loadPipelinePluginCollectionPreferences,
   pipelinePackageAnalysisIsStale,
   pluginCollectionSelectionRequests,
+  subjectCapabilityRequests,
   type PipelinePackageAnalysisInternal,
   type PipelinePackageProvider,
   type PipelinePackageStepProviders,
@@ -179,14 +180,13 @@ import {
   type EffectivePluginSelectionRefs,
 } from '../plugins/plugin-resolver';
 import {
-  getPipelinePackageDismissalStorePath,
   getPipelinePackageInstallStorePath,
   getPipelinePackagesDir,
 } from '../lib/paths';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 import { validateId, validateOptionalRepoId } from '../lib/validation';
-import { discoverProjectInvocableSources } from '../agents/project-slash-command-discovery';
+import { discoverProjectInvocableSources } from '@canopy/desktop-shared/node/agent/project-slash-command-discovery';
 import * as localPipelineService from './pipeline-service';
 import {
   buildAutomationPipelineInventory,
@@ -196,9 +196,7 @@ import {
   type PackagedAutomationPipeline,
 } from './automation-pipeline-sources';
 import {
-  deleteUserPipelineLocalMetadata,
   recordUserPipelineOwner,
-  setUserPipelineAgentAuthorIfCurrent,
   setUserPipelinePersonApproval,
   readPipelineLocalMetadata,
   withCurrentUserPipelineRevision,
@@ -281,10 +279,12 @@ import {
   upsertPipelinePackageInstall,
   upsertCapabilityPackageInstall,
 } from './pipeline-package-install-store';
+import type { PipelinePackageDismissalScope } from '@canopy/protocol/canopy-core';
 import {
-  listPipelinePackageDismissals,
-  replacePipelinePackageDismissals,
-} from './pipeline-package-dismissal-store';
+  getPipelinePackageReadinessInDaemon,
+  listPipelinePackageDismissalsInDaemon,
+  setPipelinePackageDismissalsInDaemon,
+} from '../lib/daemon-pipeline-package-route';
 import { sendToWebContents } from '../lib/web-contents-send';
 import type { GitIgnoredAnswer } from './cloud-copy-git-ignored';
 
@@ -362,6 +362,7 @@ const analyses = new Map<
 >();
 const activeAnalysisRequests = new Map<string, symbol>();
 const dismissalWriteQueues = new Map<string, Promise<void>>();
+const degradedDismissalReads = new Set<symbol>();
 const publicPackageInstalls = new Map<
   string,
   Promise<PipelinePackageInstallResult>
@@ -765,17 +766,65 @@ function portableRepoRuntimeName(cwd: string): string {
   return `${sanitized.slice(0, 246) || 'repo'}-${suffix}`;
 }
 
+const DISMISSAL_SUBJECT_KINDS = [
+  'collection',
+  'agent',
+  'blueprint',
+  'plugin-reference',
+] as const;
+
+function projectDismissalWorktree(worktree: PackageWorktreeContext): {
+  projectId: string;
+  worktreeId: string;
+  repoId?: string;
+} {
+  return {
+    projectId: worktree.projectId,
+    worktreeId: worktree.worktreeId,
+    ...(worktree.repoId !== undefined ? { repoId: worktree.repoId } : {}),
+  };
+}
+
+function parseSubjectDismissalScope(
+  scopeKey: string,
+): PipelinePackageDismissalScope {
+  for (const kind of DISMISSAL_SUBJECT_KINDS) {
+    const prefix = `${kind}:`;
+    if (scopeKey.startsWith(prefix) && scopeKey.length > prefix.length) {
+      return { subject: { kind, id: scopeKey.slice(prefix.length) } };
+    }
+  }
+  throw new Error(`Invalid package dismissal subject scope: ${scopeKey}`);
+}
+
 async function replaceDismissalsIfCurrent(
-  storePath: string,
+  scope: PipelinePackageDismissalScope,
   scopeKey: string,
   requestToken: symbol,
-  records: Parameters<typeof replacePipelinePackageDismissals>[2],
+  records: PipelinePackageInvocationDismissal[],
 ): Promise<'replaced' | 'refused' | 'superseded'> {
   const previous = dismissalWriteQueues.get(scopeKey) ?? Promise.resolve();
   const write = previous.then(async () => {
     if (activeAnalysisRequests.get(scopeKey) !== requestToken)
       return 'superseded' as const;
-    return replacePipelinePackageDismissals(storePath, scopeKey, records);
+    if (degradedDismissalReads.has(requestToken)) return 'refused' as const;
+    try {
+      return (await setPipelinePackageDismissalsInDaemon(scope, records))
+        .outcome;
+    } catch (error) {
+      if (
+        error instanceof CanopyOperationError &&
+        (error.payload.kind === 'unavailable' ||
+          error.payload.kind === 'capability_unavailable')
+      ) {
+        logMainProcessWarn(
+          '[pipelines] Package dismissals could not be saved; applying this request only',
+          { kind: error.payload.kind },
+        );
+        return 'refused' as const;
+      }
+      throw error;
+    }
   });
   const tail = write.then(
     () => undefined,
@@ -797,24 +846,45 @@ async function replaceDismissalsIfCurrent(
  * dismissals still apply to this analysis.
  */
 async function resolveDismissedInvocations(
-  storePath: string,
+  scope: PipelinePackageDismissalScope,
   scopeKey: string,
   requestToken: symbol,
-  requested: Parameters<typeof replacePipelinePackageDismissals>[2] | undefined,
-): Promise<Parameters<typeof replacePipelinePackageDismissals>[2]> {
+  requested: PipelinePackageInvocationDismissal[] | undefined,
+): Promise<PipelinePackageInvocationDismissal[]> {
   if (
     requested !== undefined &&
     (await replaceDismissalsIfCurrent(
-      storePath,
+      scope,
       scopeKey,
       requestToken,
       requested,
     )) === 'refused'
-  )
+  ) {
+    degradedDismissalReads.add(requestToken);
     return requested;
-  return (await listPipelinePackageDismissals(storePath, scopeKey)).map(
-    ({ provider, token }) => ({ provider, token }),
-  );
+  }
+  try {
+    const saved = await listPipelinePackageDismissalsInDaemon(scope);
+    if (saved.status === 'newer' || saved.status === 'unreadable') {
+      degradedDismissalReads.add(requestToken);
+      return requested ?? [];
+    }
+    return saved.dismissals.map(({ provider, token }) => ({ provider, token }));
+  } catch (error) {
+    if (
+      error instanceof CanopyOperationError &&
+      (error.payload.kind === 'unavailable' ||
+        error.payload.kind === 'capability_unavailable')
+    ) {
+      degradedDismissalReads.add(requestToken);
+      logMainProcessWarn(
+        '[pipelines] Saved package dismissals are unavailable; applying this request only',
+        { kind: error.payload.kind },
+      );
+      return requested ?? [];
+    }
+    throw error;
+  }
 }
 
 async function buildRepoLocalInvocables(
@@ -1237,11 +1307,17 @@ export async function analyzePackageRequest(
   }
   // Saved pipelines retain dismissals by id. Unsaved drafts use their content
   // hash, so editing the draft intentionally starts a fresh dismissal scope.
-  const pipelineScopeKey =
-    input.pipelineId ?? hashPipelinePackageYaml(input.rawPipeline);
-  const scopeKey = input.worktree
-    ? `worktree:${input.worktree.projectId}:${input.worktree.worktreeId}:${input.worktree.repoId ?? ''}:${pipelineScopeKey}`
-    : pipelineScopeKey;
+  const pipelineScope = input.pipelineId
+    ? { pipelineId: input.pipelineId }
+    : { draftHash: hashPipelinePackageYaml(input.rawPipeline) };
+  const dismissalScope: PipelinePackageDismissalScope = input.worktree
+    ? {
+        worktree: projectDismissalWorktree(input.worktree),
+        pipeline: pipelineScope,
+      }
+    : pipelineScope;
+  // Request correlation is process-local; only the daemon builds persisted keys.
+  const scopeKey = JSON.stringify(dismissalScope);
   const requestToken = Symbol(scopeKey);
   if (options.persistDismissals !== false)
     activeAnalysisRequests.set(scopeKey, requestToken);
@@ -1269,7 +1345,7 @@ export async function analyzePackageRequest(
       input.dismissedInvocations !== undefined
         ? input.dismissedInvocations
         : await resolveDismissedInvocations(
-            getPipelinePackageDismissalStorePath(),
+            dismissalScope,
             scopeKey,
             requestToken,
             input.dismissedInvocations,
@@ -1325,7 +1401,7 @@ export async function analyzePackageRequest(
     });
     if (options.persistDismissals !== false)
       await replaceDismissalsIfCurrent(
-        getPipelinePackageDismissalStorePath(),
+        dismissalScope,
         scopeKey,
         requestToken,
         analysis.summary.dismissedInvocations ?? [],
@@ -1337,6 +1413,7 @@ export async function analyzePackageRequest(
     pruneAnalyses();
     return analysis.summary;
   } finally {
+    degradedDismissalReads.delete(requestToken);
     if (activeAnalysisRequests.get(scopeKey) === requestToken) {
       activeAnalysisRequests.delete(scopeKey);
     }
@@ -1411,12 +1488,17 @@ export async function analyzeAutomationCapabilityPackage(
     validateId(input.worktree.worktreeId, 'worktreeId');
     validateOptionalRepoId(input.worktree.repoId, 'repoId');
   }
-  const automationScopeKey = input.activityId
-    ? `automation:${input.activityId}`
-    : hashPipelinePackageYaml(input.rawContent);
-  const scopeKey = input.worktree
-    ? `worktree:${input.worktree.projectId}:${input.worktree.worktreeId}:${input.worktree.repoId ?? ''}:${automationScopeKey}`
-    : automationScopeKey;
+  const automationScope = input.activityId
+    ? { automationId: input.activityId }
+    : { draftHash: hashPipelinePackageYaml(input.rawContent) };
+  const dismissalScope: PipelinePackageDismissalScope = input.worktree
+    ? {
+        worktree: projectDismissalWorktree(input.worktree),
+        automation: automationScope,
+      }
+    : automationScope;
+  // Request correlation is process-local; only the daemon builds persisted keys.
+  const scopeKey = JSON.stringify(dismissalScope);
   const requestToken = Symbol(scopeKey);
   activeAnalysisRequests.set(scopeKey, requestToken);
   try {
@@ -1659,7 +1741,7 @@ export async function analyzeAutomationCapabilityPackage(
       ...publicAudienceAssetsBlockers(input.audience, packagedPipelines),
     );
     const dismissedInvocations = await resolveDismissedInvocations(
-      getPipelinePackageDismissalStorePath(),
+      dismissalScope,
       scopeKey,
       requestToken,
       input.dismissedInvocations,
@@ -1701,7 +1783,7 @@ export async function analyzeAutomationCapabilityPackage(
       ]),
     });
     await replaceDismissalsIfCurrent(
-      getPipelinePackageDismissalStorePath(),
+      dismissalScope,
       scopeKey,
       requestToken,
       analysis.summary.dismissedInvocations ?? [],
@@ -1722,6 +1804,7 @@ export async function analyzeAutomationCapabilityPackage(
         : {}),
     };
   } finally {
+    degradedDismissalReads.delete(requestToken);
     if (activeAnalysisRequests.get(scopeKey) === requestToken) {
       activeAnalysisRequests.delete(scopeKey);
     }
@@ -1893,8 +1976,9 @@ export async function analyzeSubjectCapabilityPackage(
         )
         .map((entry) => entry.id);
     }
+    const subjectDismissalScope = parseSubjectDismissalScope(input.scopeKey);
     const dismissedInvocations = await resolveDismissedInvocations(
-      getPipelinePackageDismissalStorePath(),
+      subjectDismissalScope,
       input.scopeKey,
       requestToken,
       input.dismissedInvocations,
@@ -1904,13 +1988,10 @@ export async function analyzeSubjectCapabilityPackage(
       invocableInventory: inventory,
       capabilityInventoryEntryIdsByKey,
       sourceByInventoryEntryId: sources,
-      requests: Array.from(new Set(requestedKeys)).flatMap((key) =>
-        (['claude', 'codex'] as const).map((provider) => ({
-          key,
-          provider,
-          required: true,
-          bindingKey: CAPABILITY_PACKAGE_SUBJECT_BINDING_KEY,
-        })),
+      requests: subjectCapabilityRequests(
+        Array.from(new Set(requestedKeys)),
+        inventory,
+        capabilityInventoryEntryIdsByKey,
       ),
       promptSources: (input.promptTexts ?? [])
         .filter((text) => text.trim().length > 0)
@@ -1930,7 +2011,7 @@ export async function analyzeSubjectCapabilityPackage(
       dismissedInvocations,
     });
     await replaceDismissalsIfCurrent(
-      getPipelinePackageDismissalStorePath(),
+      subjectDismissalScope,
       input.scopeKey,
       requestToken,
       analysis.summary.dismissedInvocations ?? [],
@@ -1970,6 +2051,7 @@ export async function analyzeSubjectCapabilityPackage(
         : {}),
     };
   } finally {
+    degradedDismissalReads.delete(requestToken);
     if (activeAnalysisRequests.get(input.scopeKey) === requestToken) {
       activeAnalysisRequests.delete(input.scopeKey);
     }
@@ -2017,9 +2099,15 @@ export async function analyzeSkillCapabilityPackage(
     validateOptionalRepoId(input.worktree.repoId, 'repoId');
   }
   const skillScopeKey = `skill:${input.sourceId}:${input.skillName}`;
-  const scopeKey = input.worktree
-    ? `worktree:${input.worktree.projectId}:${input.worktree.worktreeId}:${input.worktree.repoId ?? ''}:${skillScopeKey}`
-    : skillScopeKey;
+  const skillScope = { sourceId: input.sourceId, skillName: input.skillName };
+  const dismissalScope: PipelinePackageDismissalScope = input.worktree
+    ? {
+        worktree: projectDismissalWorktree(input.worktree),
+        skill: skillScope,
+      }
+    : { skill: skillScope };
+  // Request correlation is process-local; only the daemon builds persisted keys.
+  const scopeKey = JSON.stringify(dismissalScope);
   const requestToken = Symbol(scopeKey);
   if (options.persistDismissals !== false)
     activeAnalysisRequests.set(scopeKey, requestToken);
@@ -2049,7 +2137,7 @@ export async function analyzeSkillCapabilityPackage(
       input.dismissedInvocations !== undefined
         ? input.dismissedInvocations
         : await resolveDismissedInvocations(
-            getPipelinePackageDismissalStorePath(),
+            dismissalScope,
             scopeKey,
             requestToken,
             input.dismissedInvocations,
@@ -2083,7 +2171,7 @@ export async function analyzeSkillCapabilityPackage(
     });
     if (options.persistDismissals !== false)
       await replaceDismissalsIfCurrent(
-        getPipelinePackageDismissalStorePath(),
+        dismissalScope,
         scopeKey,
         requestToken,
         analysis.summary.dismissedInvocations ?? [],
@@ -2100,6 +2188,7 @@ export async function analyzeSkillCapabilityPackage(
     pruneAnalyses();
     return analysis.summary;
   } finally {
+    degradedDismissalReads.delete(requestToken);
     if (activeAnalysisRequests.get(scopeKey) === requestToken) {
       activeAnalysisRequests.delete(scopeKey);
     }
@@ -2990,10 +3079,14 @@ export async function createPackagedSharedPipeline(
         : undefined))
     : undefined;
   const analysis = analyses.get(request.analysisId);
-  if (scoped && (source || analysis?.shareSource)) {
+  // A used, evicted or pre-restart analysis is gone: the share is
+  // refused either way, as a review to redo rather than an unknown owner
+  // (CAN-10122). The provenance check below is unchanged.
+  if (!analysis) throw new PackageAnalysisMissingError();
+  if (scoped && (source || analysis.shareSource)) {
     if (
       !source ||
-      !analysis?.shareSource ||
+      !analysis.shareSource ||
       !isDeepStrictEqual(source, analysis.shareSource) ||
       analysis.shareBytes === undefined
     )
@@ -3002,7 +3095,7 @@ export async function createPackagedSharedPipeline(
       assertPipelineShareSourceContext(source),
     );
   }
-  const rawPipeline = source ? analysis?.shareBytes : request.rawPipeline;
+  const rawPipeline = source ? analysis.shareBytes : request.rawPipeline;
   if (rawPipeline === undefined)
     throw new Error('Workflow unavailable (unknown-provenance)');
   const authorize = async (): Promise<void> => {
@@ -4459,20 +4552,6 @@ function finishPublicShareIntent(
     : intent.finish();
 }
 
-function clearInstalledPipelineMarker(written: StoredPipelineInfo): void {
-  const result = setUserPipelineAgentAuthorIfCurrent(written.id, null, {
-    revision: written.revision,
-    requireDurable: true,
-    committedInstallEvent: workflowInstallEvent(true, written.updatedAt),
-  });
-  if (
-    result !== 'written' &&
-    result !== 'unchanged' &&
-    result !== 'newer_revision'
-  )
-    throw new Error('Could not record the installed workflow’s author.');
-}
-
 /** Reinstalling a workflow keeps its previous owner. */
 export async function recordInstalledPipelineOwner(
   localPipelineId: string,
@@ -4531,122 +4610,6 @@ export async function recordInstalledPipelineOwner(
       error,
     );
   }
-}
-
-/**
- * A user pipeline installed from a shared container's capability package
- * (CAN-4655). The caller chooses the id so an attempt journal can name the
- * pipeline before it exists. The packaged YAML bytes are stored verbatim.
- *
- * When the definition carries child pipelines or project actions, `overlay`
- * is a manifest derived from the already verified container package: the
- * same files, bound to this pipeline's YAML hash, so the existing run-time
- * package resolution overlays them without a container-specific path.
- *
- * The install record carries no `originExternalId`: that field names a
- * Public pipeline share, and the shared item backfill subscribes to every
- * such origin. The container install's provenance is its ledger row and
- * attempt journal.
- */
-export async function createContainerInstalledPipeline(input: {
-  localPipelineId: string;
-  name: string;
-  description?: string;
-  rawPipeline: string;
-  overlay?: {
-    digest: string;
-    manifest: PipelinePackageManifestV1;
-    /** The container package whose cached blobs back the overlay. */
-    sourcePackageDigest: string;
-  };
-}): Promise<{ localPipelineId: string; contentHash: string }> {
-  const pipeline = parsePipelineText(input.rawPipeline);
-  const contentHash = hashPipelinePackageYaml(input.rawPipeline);
-  const saved = localPipelineService.savePipeline(
-    {
-      name: input.name,
-      description: input.description ?? pipeline.description ?? '',
-      icon: pipeline.icon ?? '',
-      content: pipeline,
-      rawContent: input.rawPipeline,
-    },
-    { id: input.localPipelineId },
-  );
-  if (!saved.success || !saved.data) {
-    throw new Error(saved.error ?? 'Failed to save the pipeline');
-  }
-  const written = saved.data;
-  try {
-    const overlay = input.overlay;
-    if (overlay) {
-      if (overlay.manifest.pipelineContentHash !== contentHash) {
-        throw new Error(
-          'Pipeline package content hash does not match the pipeline YAML',
-        );
-      }
-      const sourcePath = packagePathForDigest(overlay.sourcePackageDigest);
-      const lease = leasePipelinePackage(
-        getPipelinePackagesDir(),
-        overlay.digest,
-      );
-      try {
-        await installPipelinePackageAtomically({
-          packagesRoot: getPipelinePackagesDir(),
-          digest: overlay.digest,
-          manifest: overlay.manifest,
-          fetchBlob: (sha256) =>
-            readFile(path.join(sourcePath, 'blobs', sha256)).then(
-              (bytes) => new Uint8Array(bytes),
-            ),
-        });
-        await upsertPipelinePackageInstall(
-          getPipelinePackageInstallStorePath(),
-          {
-            localPipelineId: input.localPipelineId,
-            pipelineContentHash: contentHash,
-            distributionMode: 'package',
-            packageDigest: overlay.digest,
-            installedAt: new Date().toISOString(),
-          },
-        );
-      } finally {
-        lease.release();
-      }
-    }
-    await recordInstalledPipelineOwner(input.localPipelineId, true);
-    clearInstalledPipelineMarker(written);
-  } catch (error) {
-    await removeContainerInstalledPipeline(
-      input.localPipelineId,
-      contentHash,
-    ).catch(() => undefined);
-    throw error;
-  }
-  return { localPipelineId: input.localPipelineId, contentHash };
-}
-
-/**
- * Compensation for {@link createContainerInstalledPipeline}. A pipeline whose
- * YAML no longer matches what the install wrote was edited by the user and
- * is kept; only an untouched copy is removed.
- */
-export async function removeContainerInstalledPipeline(
-  localPipelineId: string,
-  expectedContentHash: string,
-): Promise<'removed' | 'kept' | 'missing'> {
-  const raw = localPipelineService.getPipelineText(localPipelineId);
-  if (!raw.success || raw.data === undefined) {
-    await removePackageInstall(localPipelineId);
-    return 'missing';
-  }
-  if (hashPipelinePackageYaml(raw.data) !== expectedContentHash) return 'kept';
-  const removed = localPipelineService.deletePipeline(localPipelineId);
-  if (!removed.success) {
-    throw new Error(removed.error ?? 'Failed to remove the pipeline');
-  }
-  await removePackageInstall(localPipelineId);
-  deleteUserPipelineLocalMetadata(localPipelineId);
-  return 'removed';
 }
 
 export async function installPublicPackageShare(
@@ -4951,59 +4914,54 @@ export async function getPackageReadiness(
       throw new Error('Workflow unavailable (unknown-provenance)');
     await assertStoredPipelineContext(localPipelineId);
   }
-  const install = (await listPackageInstalls()).find(
-    (record) => record.localPipelineId === localPipelineId,
-  );
-  if (!install) return { status: 'ready', requirements: [] };
-  if (install.distributionMode === 'definition_only') {
-    const rawPipeline = localPipelineService.getPipelineText(localPipelineId);
-    if (
-      !rawPipeline.success ||
-      !rawPipeline.data ||
-      hashPipelinePackageYaml(rawPipeline.data) !== install.pipelineContentHash
-    ) {
-      await removePackageInstall(localPipelineId);
-      return { status: 'ready', requirements: [] };
-    }
-    return {
-      status: 'invalid',
-      distributionMode: 'definition_only',
-      requirements: [],
-    };
-  }
-  const rawPipeline = localPipelineService.getPipelineText(localPipelineId);
-  if (
-    !rawPipeline.success ||
-    !rawPipeline.data ||
-    hashPipelinePackageYaml(rawPipeline.data) !== install.pipelineContentHash
-  ) {
-    await removePackageInstall(localPipelineId);
-    return { status: 'ready', requirements: [] };
-  }
-  const manifest = await verifyCachedPipelinePackage(
-    packagePathForDigest(install.packageDigest),
-    install.packageDigest,
-  );
-  if (!manifest) {
-    return {
-      status: 'invalid',
-      distributionMode: 'package',
-      requirements: [],
-    };
-  }
-  if (!pipelinePackageCarriesPipeline(manifest, install.pipelineContentHash)) {
-    await removePackageInstall(localPipelineId);
-    return { status: 'ready', requirements: [] };
-  }
-  return {
-    ...(await evaluatePipelinePackageRequirements(
-      manifest.environmentRequirements,
-      probePipelinePackageRequirement,
-    )),
-    distributionMode: 'package',
-    ...(manifest.publisherNotes
-      ? { publisherNotes: manifest.publisherNotes }
+  const daemonReadiness =
+    await getPipelinePackageReadinessInDaemon(localPipelineId);
+  // Readiness is read-only. A daemon lookup can be stale during replacement
+  // or differ from main's resolver; only edit/delete and execution cleanup
+  // may remove the main-owned install binding.
+  const readiness: PipelinePackageReadiness = {
+    status: daemonReadiness.status,
+    requirements: daemonReadiness.requirements,
+    ...(daemonReadiness.distributionMode !== undefined
+      ? { distributionMode: daemonReadiness.distributionMode }
       : {}),
+    ...(daemonReadiness.publisherNotes !== undefined
+      ? { publisherNotes: daemonReadiness.publisherNotes }
+      : {}),
+  };
+  if (readiness.status === 'invalid' || readiness.requirements.length === 0) {
+    return readiness;
+  }
+  // Main's execution PATH is authoritative for desktop runs. Re-probe here
+  // even when the daemon's result differs; its probe serves protocol callers.
+  const refined = await Promise.all(
+    readiness.requirements.map(async (requirement) => {
+      if (
+        (requirement.status === 'unknown' &&
+          (requirement.kind === 'model' ||
+            requirement.kind === 'mcp' ||
+            requirement.kind === 'connector' ||
+            (requirement.kind === 'runtime' &&
+              requirement.displayName === 'ollama'))) ||
+        requirement.kind === 'command' ||
+        (requirement.kind === 'runtime' && requirement.displayName !== 'ollama')
+      ) {
+        return {
+          ...requirement,
+          ...(await probePipelinePackageRequirement(requirement)),
+        };
+      }
+      return requirement;
+    }),
+  );
+  return {
+    ...readiness,
+    status: refined.some(
+      (requirement) => requirement.required && requirement.status === 'missing',
+    )
+      ? 'setup_required'
+      : 'ready',
+    requirements: refined,
   };
 }
 
@@ -5141,7 +5099,7 @@ export async function probePipelinePackageRequirement(
     }
 
     if (requirement.kind === 'model') {
-      return probePipelinePackageModel(requirement.displayName);
+      return await probePipelinePackageModel(requirement.displayName);
     }
 
     if (requirement.kind === 'mcp') {

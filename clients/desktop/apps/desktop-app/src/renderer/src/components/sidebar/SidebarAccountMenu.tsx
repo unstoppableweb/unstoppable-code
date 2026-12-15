@@ -5,6 +5,7 @@ import {
   SidebarMachinePicker,
 } from '@/components/remote-access/SidebarMachinePicker';
 import { useAiCreditsUsage } from '@/hooks/useAiCreditsUsage';
+import { useAiCreditsSettingsCloseChecking } from '@/lib/aiCreditsSettingsCloseReread';
 import { useProviderAvailability } from '@/hooks/useProviderAvailability';
 import { useCanopyCloudAccountState } from '@/hooks/useCanopyCloudAccountState';
 import { isGuestAccount } from '@/hooks/useIsGuestCredential';
@@ -14,7 +15,6 @@ import { brandText } from '@/lib/brand';
 import { useCloudAccountAvailable } from '@/lib/cloud-account';
 import { GUEST_SIGN_IN_CTA_LABEL } from '@/lib/guest-cta-copy';
 import { openAuthenticatedCloudPageReported } from '@/lib/openAuthenticatedCloudPage';
-import { describeSignInFailure } from '@/lib/sign-in-failure';
 import { useAccountProxyStatus } from '@/stores/accountProxyStore';
 import { useAiCreditsBannerStore } from '@/stores/aiCreditsBannerStore';
 import {
@@ -26,7 +26,7 @@ import {
   getRendererModelFactsVersion,
   subscribeRendererModelFacts,
 } from '@/stores/modelPolicyRuntime';
-import { useGitHubStore } from '@/stores/githubStore';
+import { openAccountScreen } from '@/lib/account-screen';
 import type { NavigationPage } from '@/stores/navigationStore';
 import { useObservabilityStore } from '@/stores/observabilityStore';
 import { useRemoteControlStore } from '@/stores/remoteControlStore';
@@ -101,7 +101,6 @@ import { UpdatePrompt } from './UpdatePrompt';
  * error explains it. Any stage can throw, including the token exchange, so it
  * doesn't claim the start failed (CAN-6895).
  */
-const SIGN_IN_FAILED_COPY = "Couldn't log in.";
 
 /**
  * The `Sync paused` row's explanation (CAN-3512). Activity
@@ -178,9 +177,12 @@ function useDesktopOtherBillingSourceReady(): boolean {
  */
 function AccountMenuAiCreditsRow({
   balanceCredits,
+  checking = false,
   onSelect,
 }: {
   readonly balanceCredits: number | null;
+  /** Re-reading the balance after a payment hand-off (CAN-9362). */
+  readonly checking?: boolean;
   readonly onSelect: () => void;
 }): JSX.Element | null {
   const otherBillingSourceReady = useDesktopOtherBillingSourceReady();
@@ -192,6 +194,7 @@ function AccountMenuAiCreditsRow({
       otherBillingSourceReady={otherBillingSourceReady}
       // A signed-in person can always buy for their own wallet.
       canPurchase
+      checking={checking}
     />
   );
 }
@@ -231,17 +234,11 @@ export function SidebarAccountMenu({
 }: SidebarAccountMenuProps): JSX.Element {
   const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
   const [signOutConfirmOpen, setSignOutConfirmOpen] = useState(false);
-  const [signingIn, setSigningIn] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [signOutError, setSignOutError] = useState<string | null>(null);
   // Main already recorded that failure's IPC call, so the dialog does not
   // record it again. Reset with `signOutError`.
   const [signOutErrorRecorded, setSignOutErrorRecorded] = useState(false);
-  // Synchronous re-entrancy guard for sign-in. A `useState` flag is not enough:
-  // two rapid clicks in the same render frame share the same closure (the state
-  // update hasn't re-rendered yet), so both would fire OAuth. A ref updates
-  // synchronously and blocks the second click.
-  const signingInRef = useRef(false);
   // Anchor the account menu to the complete row so its placement includes the
   // adjacent Settings action instead of only the account toggle.
   // The shared row owns the menu's open state; it hands back a closer that
@@ -250,15 +247,23 @@ export function SidebarAccountMenu({
   const closeMenu = (): void => closeMenuRef.current();
   const subscription = useSubscriptionStatus();
   const syncPausedReason = useTelemetrySyncPausedReason();
-  const addToast = useGitHubStore((state) => state.addToast);
   // Early or free access only changes ink: the name and the Usage row keep
   // their own color and the dots carry the usage status.
 
   const syncPausedDescriptionId = useId();
   const usage = useObservabilityStore((state) => state.usage);
   const accountProxy = useAccountProxyStatus();
-  const { state: aiCreditsState, routingMode: aiCreditsRoutingMode } =
-    useAiCreditsUsage();
+  const {
+    state: aiCreditsState,
+    routingMode: aiCreditsRoutingMode,
+    readVersion: aiCreditsReadVersion,
+    pendingPositiveCredits,
+  } = useAiCreditsUsage();
+  // After a payment hand-off from Settings, until the re-read that follows
+  // its close shows here (CAN-9362). Read in this always-mounted menu, so it
+  // survives the menu's rows unmounting.
+  const aiCreditsChecking =
+    useAiCreditsSettingsCloseChecking(aiCreditsReadVersion);
   const providerUsageAlertLevel = useMemo(
     () =>
       computeUsageAlertLevel(usage, {
@@ -346,7 +351,9 @@ export function SidebarAccountMenu({
   // stays unknown: a failed or still-loading read has no balance to show, and
   // a zero here would claim an empty wallet the server never reported. A
   // still-known balance from a failed same-account refresh is kept.
-  const aiCreditsBalance = aiCreditsState?.balance?.credits ?? null;
+  const aiCreditsBalance =
+    aiCreditsState?.balance?.credits ??
+    (aiCreditsChecking ? pendingPositiveCredits : null);
 
   const handleItemClick = (action: () => void): void => {
     action();
@@ -358,46 +365,13 @@ export function SidebarAccountMenu({
     setFeedbackModalOpen(true);
   };
 
-  // Sign in mirrors CanopyCloudAccountSection's OAuth flow as a thin call:
-  // kick off login, then broadcast the account-changed event so this menu (and
-  // every other subscriber) reloads. `startCanopyCloudOAuthLogin()` resolves
-  // with `{ status, account }` and can return `status.authenticated !== true`
-  // WITHOUT throwing, so we must only announce success and close the menu when
-  // the sign-in actually authenticated. A rejection goes through
-  // `describeSignInFailure` (CAN-6895): a cancelled or replaced sign-in shows
-  // nothing, an external failure (timeout, no browser, service down) shows its
-  // catalog copy, and anything else shows "Couldn't sign in.". The
-  // `signingInRef` guard prevents a second in-flight OAuth attempt from a
-  // rapid double-click; `finally` clears it on every outcome.
+  // Log in opens the shared account screen (CAN-10018), the same one every
+  // other entry point uses, instead of starting a browser login of its own.
+  // The gate resumes this menu's follow-up (an account reload) once the
+  // person is signed in, and does nothing if they close it.
   const handleSignIn = (): void => {
-    if (signingInRef.current) return;
-    signingInRef.current = true;
-    setSigningIn(true);
-    void window.api
-      .startCanopyCloudOAuthLogin()
-      .then((result) => {
-        const authenticated =
-          result.status.authenticated &&
-          result.status.account != null &&
-          result.status.missingCapabilities.length === 0;
-        if (authenticated) {
-          window.dispatchEvent(new Event(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT));
-          closeMenu();
-        } else {
-          addToast(SIGN_IN_FAILED_COPY, 'error');
-        }
-      })
-      .catch((error: unknown) => {
-        // Keep the row available for retry, but do not make a failure look
-        // like an inert button.
-        const failure = describeSignInFailure(error, SIGN_IN_FAILED_COPY);
-        if (failure.cancelled) return;
-        addToast(failure.message, 'error', undefined, { caught: error });
-      })
-      .finally(() => {
-        signingInRef.current = false;
-        setSigningIn(false);
-      });
+    closeMenu();
+    openAccountScreen();
   };
 
   const handleSignOutClick = (): void => {
@@ -471,7 +445,7 @@ export function SidebarAccountMenu({
           email: accountInfo?.email,
           image: accountInfo?.image ?? null,
           signedIn: accountInfo != null,
-          signingIn,
+          signingIn: false,
         }}
         identityTone={accountIdentityTone}
         // Not an action label here: nothing in this menu signs in.
@@ -515,6 +489,7 @@ export function SidebarAccountMenu({
           const aiCreditsRow = subscription.aiCreditsVisible && canSignOut && (
             <AccountMenuAiCreditsRow
               balanceCredits={aiCreditsBalance}
+              checking={aiCreditsChecking}
               onSelect={() =>
                 handleItemClick(() =>
                   subscription.openBillingPath(accountBillingPath()),

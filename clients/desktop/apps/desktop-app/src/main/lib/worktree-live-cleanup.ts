@@ -1,7 +1,7 @@
 import type { W5LiveResourcePort } from '@canopy/core-runtime/node/w5/lifecycle-effect-ports';
 import { runAsLocalFenceHolder } from '../app-advisor/local-fence-holder';
 import { getAppAdvisorWatcherService } from '../app-advisor/watchers';
-import { destroyWorktreeSessions } from '../agents/session-manager';
+import { destroyWorktreeSessions } from '@canopy/core-runtime/node/agent/session';
 import { getObservabilityService } from '../observability';
 import { getTelemetrySyncService } from '../services/telemetry-sync-service';
 import { stopTracking } from './github-poller';
@@ -9,6 +9,7 @@ import { cancelScheduledGeneration } from './worktree-summary-scheduler';
 import { workerTerminal } from '../terminal/worker-terminal';
 import { getClaudeTerminalSessionService } from '../integration/claude-terminal-session-service';
 import { drainWorktreeShellScripts } from './script-runner';
+import { drainRunChecks } from '../app-advisor/run-check-runner';
 import { drainWorktreePipelines } from '../pipelines/worktree-cleanup';
 import { createElectronExecutionRuntime } from '../pipelines/execution-runtime';
 import { getWorktreeDir } from './paths';
@@ -20,6 +21,7 @@ type LiveStateOwner =
   | 'writer-check'
   | 'pipelines'
   | 'shell-scripts'
+  | 'run-checks'
   | 'sessions'
   | 'claude-terminal'
   | 'worker-terminal';
@@ -98,6 +100,8 @@ export async function cleanupLiveWorktreeState(
         onSessionsDestroyed?.();
       },
     ],
+    // After the sessions: no turn is left to start another check.
+    ['run-checks', () => drainRunChecks(projectId, worktreeId)],
     // Terminal release fires an exit event that drops Claude runtime records.
     // Drain their transcript/watcher settlement while those records still exist.
     [
@@ -171,9 +175,10 @@ export async function purgeLiveWorktreeObservabilityData(
 
 /**
  * Core-runtime's live-resource port (CAN-4098 L6a) over today's fences and
- * drains, as `WorktreeArchiveLiveServices` passes them to an archive. No
- * caller uses it yet. The fence holder and `onSessionsDestroyed` follow the
- * caller's async context, so they stay in this process.
+ * drains, as `WorktreeArchiveLiveServices` passes them to an archive; core's
+ * worktree discard and finalize use it. The fence holder and
+ * `onSessionsDestroyed` follow the caller's async context, so they stay in
+ * this process.
  */
 export const electronLiveResourcePort: W5LiveResourcePort = {
   holdFences: runAsLocalFenceHolder,

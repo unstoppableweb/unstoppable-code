@@ -22,6 +22,7 @@ import type { PipelineProjectBotOptions } from '../agent-actions/desktop-project
 import { backgroundExecutionContextEnabled } from '../services/background-execution-context';
 import { pipelineHostCallerOwner } from '../pipelines/pipeline-owner-policy';
 import { resolveProjectSavedOwner } from '../lib/project-owner';
+import { NO_BOT_MODE_ORIGINS } from '@canopy/protocol/bots/bot-mode-origins';
 
 type AutomationSendCaller = Extract<TrustedSendCaller, { kind: 'pipeline' }>;
 
@@ -66,6 +67,8 @@ export async function automationSendCaller(
       automationId: activity.id,
       automationName: activity.name,
       owner: await automationSendOwner(activity.executionContext, target),
+      // CAN-10162 C2a carries the schedule's stored set here.
+      botModeOrigins: NO_BOT_MODE_ORIGINS,
     },
   };
 }

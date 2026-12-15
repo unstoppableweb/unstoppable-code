@@ -12,7 +12,7 @@ import { readLedgerContainerLiveChats } from './actor-directory';
 import { notifyLedgerEntryChanged, onLedgerSyncChanged } from './change-events';
 import { readLedgerContainerLiveDelegates } from './delegate-owners';
 import { getLedgerPipelineAgentOwners } from './pipeline-agent-owners';
-import type { LedgerStoreClient } from './ledger-store-client';
+import type { LedgerStoreClient } from '@canopy/core-runtime/node/ledger/ledger-store-client';
 import type { LedgerBoundScope } from './scope-bindings';
 import { registerLedgerLifecycleCaches } from './lifecycle';
 import {
@@ -23,7 +23,7 @@ import {
 import type {
   LedgerCommandOperation,
   LedgerQueryOperation,
-} from './service-errors';
+} from '@canopy/core-runtime/node/ledger/service-errors';
 import { resolveDesktopLedgerSourceAvailability } from './source-resolver';
 import { getLedgerStoreClient } from './storage-client';
 import { desktopLedgerSyncStatus } from './sync-host';

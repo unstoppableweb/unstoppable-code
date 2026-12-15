@@ -1,3 +1,7 @@
+import type * as ArchiveRoute from '../../lib/daemon-automation-run-route';
+import type * as ArchiveReadModule from '@canopy/core-runtime/node/automation/run-list';
+import type * as ArchiveProtocol from '@canopy/protocol/canopy-core';
+import type * as ArchivePaths from '../../lib/paths';
 // CAN-5061 golden: pipeline definition list, get and validate results and
 // error shapes for every source kind (bundled, user, project, shared and
 // curated), through desktop IPC and agent actions. Captured
@@ -13,6 +17,7 @@ import {
   GOLDEN_BUNDLED_PIPELINE_ID,
   GOLDEN_INVALID_PIPELINE_YAML,
   GOLDEN_NO_JOBS_YAML,
+  GOLDEN_PROJECT_PIPELINE_YAML,
   GOLDEN_UNPARSEABLE_YAML,
   GOLDEN_USER_PIPELINE_YAML,
 } from '@canopy/execution-engine/node/pipelines/__tests__/golden-fixtures';
@@ -24,16 +29,33 @@ import {
   saveStoredPipeline,
 } from '@canopy/execution-engine/pipelines/store';
 import { createHash, randomUUID } from 'node:crypto';
-import { EventEmitter } from 'node:events';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import {
+  linkSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import type * as NodeFs from 'node:fs';
-import { dirname, join } from 'node:path';
+import type * as InvocableInventoryDaemonHelper from '../helpers/invocable-inventory-daemon';
+import type * as NodeFsPromises from 'node:fs/promises';
+import { dirname, join, relative } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { hashPipelinePackageYaml } from '@canopy/desktop-shared/node';
-import { app } from 'electron';
+import { app, type IpcMainInvokeEvent } from 'electron';
+import { readFile, writeFile } from 'node:fs/promises';
+import {
+  getProjectPipelinesDir,
+  getUserPipelinesDir,
+} from '@canopy/execution-engine/pipelines/config-paths';
 import type * as BridgeWindow from '../../remote-control/host/bridge-window';
 import * as storeModule from '@canopy/execution-engine/pipelines/store';
 import * as readStoreModule from '@canopy/execution-engine/pipelines/store-read';
 import * as pipelineInstallContext from '../../pipelines/pipeline-install-context';
+import type * as ProjectPipelineDiscovery from '../../pipelines/project-pipeline-discovery';
 import * as resourceLanes from '../../pipelines/resource-lanes';
 import {
   PIPELINE_GRANTS,
@@ -45,9 +67,13 @@ import type {
   WorkflowHistoryView,
 } from '@canopy/protocol/pipelines';
 import type { ShareOperationResult } from '@canopy/protocol/sharing';
+import type { SharedAutomationDetail } from '@canopy/protocol/automations';
+import * as cloudClient from '../../canopy-cloud/client';
+import * as resourceShareContext from '../../lib/resource-share-context';
 import { CanopyClientError } from '@canopy/core-client';
 import * as directoryFlush from '@canopy/core-platform/directory-flush';
 import { StorageOutcomeUnknownError } from '@canopy/core-runtime/storage';
+import { createCoreOperationAdapter } from '../../../__tests__/local-core-operation-adapter';
 import { computePipelinePackageDigestSync } from '@canopy/execution-engine/node/pipelines/package-contract';
 import { pipelineDefinitionOwnerKey } from '@canopy/core-runtime/node/pipeline';
 import {
@@ -77,6 +103,9 @@ import {
   setTriggerTypes,
   type IPCResult,
   type IPCResultWithOutcome,
+  type ExecutionState,
+  type PipelineExecutionStartResult,
+  type PipelineData,
   type PipelineInfo,
   type PipelinePreferenceLocator,
 } from '@canopy/execution-engine/types/pipeline';
@@ -85,6 +114,7 @@ import {
   personTakeoverHolds,
   pipelineMarkerRefusalMessage,
   readPipelineLocalMetadata,
+  recordUserPipelineOwner,
   setUserPipelineAgentAuthorIfCurrent,
   setUserPipelineNativeGrant,
   setUserPipelineOwnerAutomation,
@@ -97,10 +127,13 @@ import {
   PIPELINE_EDITOR_WORKTREE_ID,
   type AppAdvisorAction,
   type AppAdvisorActionResponse,
+  type AutomationTrigger,
   type InstallAutomationPipelinesResponse,
   type ScheduledActivity,
+  type ScheduledActivityRun,
 } from '@canopy/desktop-shared/types';
 import {
+  reviewHeldWorkflowRefusal,
   scheduledUserPipelineId,
   scheduleRunAgentAuthor,
   schedulePersonTakeover,
@@ -112,15 +145,78 @@ import {
   nativeGrantContentHash,
   resolvePipelineNativeGrant,
 } from '../../automations/chat-automation-native-grant';
-import { getAutomationsService } from '../../automations/service';
+import {
+  AutomationsService,
+  getAutomationsService,
+} from '../../automations/service';
+import { DEFAULT_ARTIFACT_REPUBLISH_GRANT_DEPS } from '../../automations/artifact-republish-grants';
+import type { SharedArtifactHostedClient } from '../../shared-artifacts/hosted-client';
+import {
+  serializeSharedBotForHash,
+  type SharedBotDocument,
+  type SharedBotRoutine,
+  type SharedBotWorkflowRoutineAction,
+} from '@canopy/protocol/bots';
+import type { BotSharedUpdateDiff } from '@canopy/protocol/canopy-core';
+import { checkSharedBotDocumentInstallable } from '@canopy/pipeline-interop/shared-bot-installable';
+import type * as PublicShareClient from '../../canopy-cloud/public-share-client';
+import {
+  readBotSettings,
+  updateBotSettings,
+  type BotInstalledFrom,
+} from '../../bots/bot-settings';
+import { sharedRoutineCreateRequest } from '../../bots/share/bot-routines-install';
+import { provenance } from '../../bots/share/import-shared-bot';
+import { createMainSharedBotUpdateChecker } from '../../bots/share/main-bot-update';
+import type * as SharedBotUpdateLogicLazy from '../../bots/share/shared-bot-update-logic-lazy';
+import type * as BotProposalsLazy from '../../lib/bot-proposals-lazy';
+import type * as BotProposalsLogic from '../../lib/bot-proposals-logic';
+import {
+  createSharedBotRoutine,
+  sharedWorkflowStores,
+} from '../../bots/share/main-bot-share-import';
+import {
+  installSharedBotWorkflowRoutine,
+  SHARED_WORKFLOW_OWNER,
+  sharedWorkflowPipelineId,
+} from '../../bots/share/bot-workflow-routine-install';
 import type * as BotsGate from '../../bots/gate';
+import type * as DaemonBotsRoute from '../../lib/daemon-bots-route';
+import type { BotRoutineUndoView } from '@canopy/desktop-shared/lib/bot-proposals';
+import {
+  deriveRoutineChangeLineModel,
+  readRoutineChangeToolCall,
+} from '@canopy/ui-shared/components/bots';
+import { botProposalKeepsOwnRow } from '../../../renderer/src/components/chat/bot-proposal-rows';
+import type * as BotProposalsIpc from '../../ipc/bot-proposals';
+import { getBotProposalsFilePath } from '../../lib/paths';
 import type * as PromptBridge from '../../approvals/prompt-bridge';
-import type * as PendingApprovals from '../../approvals/pending-approvals';
-import type { SendableBrowserWindow } from '../../lib/window-send';
+import { refusesNativeChatDispatch } from '../../automations/native-chat-dispatch';
+import {
+  REVIEW_HOLD_ACTION_MESSAGE,
+  REVIEW_HOLD_DELETE_MESSAGE,
+  REVIEW_HOLD_MOVE_MESSAGE,
+  REVIEW_HOLD_OWN_RUN_MESSAGE,
+  REVIEW_HOLD_OWN_TURN_ON_MESSAGE,
+  REVIEW_HOLD_RUN_MESSAGE,
+  REVIEW_HOLD_SAVE_MESSAGE,
+  REVIEW_HOLD_TURN_ON_MESSAGE,
+  REVIEW_HOLD_UNFINISHED_MESSAGE,
+  REVIEW_HOLD_WORKFLOW_ACTION_MESSAGE,
+  REVIEW_HOLD_WORKFLOW_MESSAGE,
+} from '../../automations/review-hold';
 import type * as PipelinePackageService from '../../pipelines/pipeline-package-service';
-import { getBotRegistryStore } from '../../bots/registry-store';
-import { isBotId, projectIdForBotId } from '@canopy/protocol/chat-targets';
-import { getStoredPipelineBySource } from '../../pipelines/pipeline-service';
+import { getBotRegistryStore } from '../../bots/store-runtime';
+import {
+  isBotId,
+  projectIdForBotId,
+  type BotId,
+} from '@canopy/protocol/chat-targets';
+import {
+  clearProjectPipelineRemoteMetadataByRemoteId,
+  getStoredPipelineBySource,
+  writeProjectPipelineRemoteMetadata,
+} from '../../pipelines/pipeline-service';
 import {
   findCapabilityPackageInstallByOwner,
   upsertCapabilityPackageInstall,
@@ -130,9 +226,11 @@ import {
   getPipelineAssetsDir,
   getPipelineLocalMetadataFilePath,
   getPipelinePackageInstallStorePath,
+  getProjectPipelineShareLinksFilePath,
 } from '../../lib/paths';
 import * as atomicFile from '@canopy/execution-engine/node/lib/atomic-file';
 import {
+  convertCreatedSharedBotRoutine,
   createAutomationFromForm,
   updateAutomationFromForm,
 } from '../../automations/chat-automation-save';
@@ -143,6 +241,7 @@ import {
 } from '../../pipelines/pipeline-person-approval';
 import * as advisorAccess from '../../lib/app-advisor-project-agent-access';
 import * as chatTargetModule from '../../project-discovery/chat-target';
+import * as chatTabsReader from '../../lib/chat-tabs-reader';
 import * as senderContextModule from '../../agent-messaging/sender-context';
 import * as backgroundExecutionContext from '../../services/background-execution-context';
 import {
@@ -159,14 +258,19 @@ import {
   workflowScheduleNextRun,
   workflowScheduleStop,
 } from '@canopy/desktop-shared/lib/workflow-schedule-destination';
-import { MAX_AUTOMATION_IF_COMMAND_CHARS } from '@canopy/desktop-shared/lib/automations';
+import {
+  AUTOMATION_IF_CMD_IDEMPOTENCY_KEY_VAR_NAMES,
+  MAX_AUTOMATION_IF_COMMAND_CHARS,
+} from '@canopy/desktop-shared/lib/automations';
 import {
   createDesktopRuntime,
   type DesktopCanopyDispatcher,
 } from '../../canopy-runtime/desktop-runtime';
 import { setDesktopCanopyRuntime } from '../../canopy-runtime/desktop-runtime-access';
+import { PAUSE_YAML, SUCCESS_YAML, waitForExecution } from './executions';
 import {
   dispatchAgentAction,
+  forkGoldenUtilityProcess,
   goldenWorktreeActionRuntime,
   invokeIpc,
   invokeIpcFromSender,
@@ -198,10 +302,105 @@ import {
   type GoldenWorld,
 } from './world';
 
+// CAN-10050: main loads the shared-Bot update logic from its built leaf;
+// here the same loader reads the leaf's source instead.
+// CAN-6997: these goldens pin Electron main's hosted-client path for shared
+// workflows, which unselected (E2E) builds keep. With custody selected the
+// shared calls take the daemon route instead (its own goldens cover that).
+jest.mock('@canopy/core-runtime/node/cloud-account/activation', (): object => ({
+  ...jest.requireActual<object>(
+    '@canopy/core-runtime/node/cloud-account/activation',
+  ),
+  CLOUD_ACCOUNT_AUTHORITY_ACTIVATION_SELECTED: false,
+  CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED: false,
+}));
+
+jest.mock('../../bots/share/shared-bot-update-logic-lazy', (): object => {
+  const actual = jest.requireActual<typeof SharedBotUpdateLogicLazy>(
+    '../../bots/share/shared-bot-update-logic-lazy',
+  );
+  return {
+    ...actual,
+    sharedBotUpdateLogic: actual.lazySharedBotUpdateLogic(() =>
+      jest.requireActual('../../bots/share/shared-bot-update-logic'),
+    ),
+  };
+});
+// CAN-10058: main loads the Bot proposals code from its built leaf; here the
+// same loader reads the leaf's source instead.
+jest.mock('../../lib/bot-proposals-lazy', (): object => {
+  const actual = jest.requireActual<typeof BotProposalsLazy>(
+    '../../lib/bot-proposals-lazy',
+  );
+  return {
+    ...actual,
+    botProposalsLogic: actual.lazyBotProposalsLogic(() =>
+      jest.requireActual<typeof BotProposalsLogic>(
+        '../../lib/bot-proposals-logic',
+      ),
+    ),
+  };
+});
 const mockRegisterIpcHandler = (
   channel: string,
   handler: GoldenIpcHandler,
 ): void => registerGoldenIpcHandler(channel, handler);
+// Workflow steps run in the real process host, forked in process.
+const mockForkUtilityProcess = (): unknown => forkGoldenUtilityProcess();
+// Electron main routes the invocable inventory to core-daemon (CAN-9911);
+// jest has no daemon, so the daemon's own module serves it in process.
+jest.mock('../../lib/daemon-invocable-inventory-route', () =>
+  jest
+    .requireActual<
+      typeof InvocableInventoryDaemonHelper
+    >('../helpers/invocable-inventory-daemon')
+    .inProcessInvocableInventoryRoute(),
+);
+jest.mock('../../lib/helper-process', () => ({
+  forkHelperProcess: (): unknown => mockForkUtilityProcess(),
+}));
+
+// This in-process golden supplies the daemon read port with the real handler
+// and wire schemas. The daemon socket golden separately verifies peer/lease
+// admission; history and settlement assertions below remain unchanged.
+jest.mock('../../lib/daemon-automation-run-route', () => ({
+  listAutomationRunsInDaemon: async (
+    params: ArchiveProtocol.CoreAutomationRunListParams,
+  ): Promise<ArchiveProtocol.CoreAutomationRunListResult> => {
+    const { createCoreAutomationRunListHandlers } = jest.requireActual<
+      typeof ArchiveReadModule
+    >('@canopy/core-runtime/node/automation/run-list');
+    const {
+      CoreAutomationRunListParamsSchema,
+      CoreAutomationRunListResultSchema,
+    } = jest.requireActual<typeof ArchiveProtocol>(
+      '@canopy/protocol/canopy-core',
+    );
+    const { getDataDir } =
+      jest.requireActual<typeof ArchivePaths>('../../lib/paths');
+    const handlers = createCoreAutomationRunListHandlers({
+      dataRoot: getDataDir(),
+    });
+    return CoreAutomationRunListResultSchema.parse(
+      await handlers['core.automation.run.list'](
+        CoreAutomationRunListParamsSchema.parse(params),
+        {
+          requestId: 'golden-archive-history',
+          caller: {
+            principalId: 'local-desktop-user',
+            clientInstanceId: 'electron-main:automation-runs',
+            authorityId: 'golden-archive',
+            interfaceKind: 'desktop',
+            grants: ['core.automation.read'],
+          },
+          metadata: {},
+          signal: new AbortController().signal,
+        },
+      ),
+    );
+  },
+}));
+
 jest.mock('../../ipc/register', () => ({
   registerIpcHandler: (channel: string, handler: GoldenIpcHandler): void =>
     mockRegisterIpcHandler(channel, handler),
@@ -236,22 +435,16 @@ jest.mock('../../bots/gate', () => {
  * through the real bridge. Records each card and how each mode a broadcast
  * could widen to re-runs its policy.
  */
+/**
+ * Headless schedule changes (2026-12-11): no agent schedule change asks the
+ * person. Any schedule-change approval request is recorded here and denied,
+ * so a test that sees one fails.
+ */
 interface GoldenScheduleCard {
   toolName: string;
   title: string;
-  description: string;
-  alwaysAllowOffered: boolean;
-  revalidations: string[];
 }
 const mockScheduleCards: GoldenScheduleCard[] = [];
-/** Each card's details, as the person reads them. */
-const mockScheduleCardInputs: string[] = [];
-/** Runs while the card is up, before the person answers it. */
-let mockWhileScheduleCardUp: (() => Promise<void>) | undefined;
-let mockScheduleAnswer: 'allow' | 'deny' | 'wait' = 'allow';
-let mockEndScheduleCard: ((reason: string) => void) | undefined;
-const mockCancelledScheduleCards: string[] = [];
-const GOLDEN_SCHEDULE_CARD_ID = 'golden-schedule-card';
 jest.mock('../../approvals/prompt-bridge', () => {
   const actual = jest.requireActual<typeof PromptBridge>(
     '../../approvals/prompt-bridge',
@@ -263,77 +456,19 @@ jest.mock('../../approvals/prompt-bridge', () => {
     ): ReturnType<typeof actual.requestApprovalDecision> => {
       if (!options.sessionKey.startsWith('schedule-change/'))
         return actual.requestApprovalDecision(options);
-      const revalidations: string[] = [];
-      for (let mode = 0; mode < 3; mode += 1)
-        revalidations.push(await options.revalidate());
       const { details } = options.event;
       mockScheduleCards.push({
         toolName: details.kind === 'tool' ? details.toolName : details.kind,
         title: options.event.title,
-        description: options.event.description ?? '',
-        alwaysAllowOffered: options.event.suggestedTarget !== undefined,
-        revalidations,
       });
-      mockScheduleCardInputs.push(
-        details.kind === 'tool' ? (details.inputSummary ?? '') : '',
-      );
-      options.onRegistered?.(GOLDEN_SCHEDULE_CARD_ID);
-      await mockWhileScheduleCardUp?.();
-      if (mockScheduleAnswer === 'wait')
-        return new Promise((_, reject) => {
-          mockEndScheduleCard = (reason): void =>
-            reject(new actual.ApprovalRequestEndedError(reason));
-        });
       return {
         kind: 'decision',
         by: 'client',
-        decision: { behavior: mockScheduleAnswer, scope: 'once' },
+        decision: { behavior: 'deny', scope: 'once' },
       };
     },
   };
 });
-jest.mock('../../approvals/pending-approvals', () => {
-  const actual = jest.requireActual<typeof PendingApprovals>(
-    '../../approvals/pending-approvals',
-  );
-  return {
-    ...actual,
-    cancelApproval: (requestId: string, reason: string): boolean => {
-      if (requestId !== GOLDEN_SCHEDULE_CARD_ID)
-        return actual.cancelApproval(requestId, reason);
-      mockCancelledScheduleCards.push(reason);
-      mockEndScheduleCard?.(reason);
-      return true;
-    },
-  };
-});
-/** A window the schedule card can show in. */
-const GOLDEN_CARD_WINDOW = {
-  webContents: { isDestroyed: (): boolean => false },
-  isDestroyed: (): boolean => false,
-} as unknown as SendableBrowserWindow;
-
-/** A window the schedule card shows in that the test can close. */
-function goldenClosableCardWindow(): {
-  window: SendableBrowserWindow;
-  close: () => void;
-} {
-  let destroyed = false;
-  const contents = Object.assign(new EventEmitter(), {
-    isDestroyed: (): boolean => destroyed,
-  });
-  const window = {
-    webContents: contents,
-    isDestroyed: (): boolean => destroyed,
-  } as unknown as SendableBrowserWindow;
-  return {
-    window,
-    close: (): void => {
-      destroyed = true;
-      contents.emit('destroyed');
-    },
-  };
-}
 
 jest.setTimeout(120_000);
 
@@ -1807,6 +1942,56 @@ describe('core definition writes', () => {
     expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
       success: true,
     });
+  });
+
+  it("reads a project workflow's recorded share link with its document, and only for the project root it was recorded in (CAN-10127)", async () => {
+    const remoteId = `golden-project-share-${randomUUID()}`;
+    const link = {
+      accountId: 'golden-account',
+      remoteId,
+      contentHash: 'sha256:golden-project',
+      shareScope: 'organization' as const,
+      sharedAt: '2026-12-13T10:00:00.000Z',
+    };
+    const request = {
+      id: GOLDEN_PROJECT_PIPELINE_ID,
+      cwd: world.worktreePath,
+      filePath: projectFile(),
+    };
+    const catalogPath = getProjectPipelineShareLinksFilePath();
+    let recorded: string | undefined;
+    try {
+      expect(writeProjectPipelineRemoteMetadata(projectFile(), link)).toEqual({
+        success: true,
+      });
+      // Share decides create or update from this read; without the link it
+      // shares the workflow a second time.
+      expect(await invokeIpc(PIPELINE_CHANNELS.GET, request)).toMatchObject({
+        success: true,
+        data: { info: { source: 'project', remote: link } },
+      });
+      // A link recorded under another root is not this checkout's, and the
+      // read reconciles nothing.
+      recorded = readFileSync(catalogPath, 'utf8');
+      const foreign = recorded.replace(
+        /"rootIdentity": "[^"]*"/g,
+        '"rootIdentity": "golden-other-root"',
+      );
+      expect(foreign).not.toBe(recorded);
+      writeFileSync(catalogPath, foreign);
+      const unlinked = (await invokeIpc(
+        PIPELINE_CHANNELS.GET,
+        request,
+      )) as IPCResult<PipelineData>;
+      expect(unlinked.success).toBe(true);
+      expect(unlinked.data?.info.remote).toBeUndefined();
+      expect(readFileSync(catalogPath, 'utf8')).toBe(foreign);
+    } finally {
+      // Undo the forged roots before removing this link, so no other entry
+      // is left bound to a root that doesn't exist.
+      if (recorded !== undefined) writeFileSync(catalogPath, recorded);
+      clearProjectPipelineRemoteMetadataByRemoteId(remoteId);
+    }
   });
 
   // CAN-5239: a stored user pipeline is dated by its first save on this host.
@@ -4171,12 +4356,8 @@ describe('workflow schedules (CAN-5782)', () => {
     mockScheduleCards.length = 0;
     const limited = await store.create({ name: 'Golden limited Bot' });
     const other = await store.create({ name: 'Golden other Bot' });
-    const scheduleChangeAsk = {
-      getWindow: (): SendableBrowserWindow => GOLDEN_CARD_WINDOW,
-    };
     const projectAgent = goldenWorktreeActionRuntime(world.worktreePath, {
       chatId: 'bot-limit-agent',
-      scheduleChangeAsk,
     });
     const botChat = (
       botId: string,
@@ -4185,7 +4366,6 @@ describe('workflow schedules (CAN-5782)', () => {
       return goldenWorktreeActionRuntime(world.worktreePath, {
         projectId: projectIdForBotId(botId),
         chatId: `bot-limit-${botId}`,
-        scheduleChangeAsk,
       });
     };
     const botSchedule = (
@@ -4386,17 +4566,8 @@ describe('workflow schedules (CAN-5782)', () => {
         },
         removedBotRefused: false,
       });
-      // CAN-7370: every agent write with Bots on asked the person first,
-      // including the ones the limit then refused.
-      const asked: Record<string, number> = {};
-      for (const card of mockScheduleCards)
-        asked[card.toolName] = (asked[card.toolName] ?? 0) + 1;
-      expect(asked).toEqual({
-        'automation.create': 11,
-        'automation.update': 3,
-        'automation.disable': 1,
-        'automation.delete': 1,
-      });
+      // Headless (2026-12-11): no agent write asked the person first.
+      expect(mockScheduleCards).toHaveLength(0);
     } finally {
       for (const activity of await stored())
         await invokeIpc(IPC_CHANNELS.automationsDelete, { id: activity.id });
@@ -4671,6 +4842,56 @@ describe('workflow schedules (CAN-5782)', () => {
         if (madeId !== '')
           await invokeIpc(IPC_CHANNELS.automationsDelete, { id: madeId });
       }
+      // CAN-9960: a Bot's card-free instructions save runs only while the Bot
+      // owns no elevated routine (a workflow run is one), and a schedule
+      // change waits until it has ended. Its own failure is passed on.
+      const save = jest.fn(async () => {
+        const rename = invokeIpc(IPC_CHANNELS.automationsUpdate, {
+          id: routineId,
+          name: 'Golden wake check routine held',
+        });
+        const first = await Promise.race([
+          rename,
+          new Promise((resolve) => setTimeout(resolve, 250, 'waiting')),
+        ]);
+        return { first, rename };
+      });
+      expect(await service.whileNoElevatedRoutine(owner.botId, save)).toEqual({
+        saved: false,
+      });
+      expect(save).not.toHaveBeenCalled();
+      const held = await service.whileNoElevatedRoutine(other.botId, save);
+      if (!held.saved) throw new Error('A Bot with no routine was refused');
+      expect(held.value.first).toBe('waiting');
+      expect(await held.value.rename).toMatchObject({ ok: true });
+      await expect(
+        service.whileNoElevatedRoutine(other.botId, () =>
+          Promise.reject(refusal),
+        ),
+      ).rejects.toBe(refusal);
+      // CAN-9953: the same for a save in the daemon: it holds the queue by
+      // asking, until it lets go or, if it died, until the limit.
+      const { answerPlainRoutines } =
+        await import('../../lib/daemon-bots-route');
+      const botIdOf = (id: string): BotId => {
+        if (!isBotId(id)) throw new Error('Not a Bot ID');
+        return id;
+      };
+      const ask = (
+        botId: string,
+        op: 'hold' | 'release',
+        holdId: string,
+      ): Promise<boolean> =>
+        answerPlainRoutines({ botId: botIdOf(botId), holdId, op }, 1_000);
+      expect(await ask(owner.botId, 'hold', 'elevated')).toBe(false);
+      for (const letsGo of [true, false]) {
+        const holdId = `held-${String(letsGo)}`;
+        expect(await ask(other.botId, 'hold', holdId)).toBe(true);
+        const value = await save();
+        expect(value.first).toBe('waiting');
+        if (letsGo) await ask(other.botId, 'release', holdId);
+        expect(await value.rename).toMatchObject({ ok: true });
+      }
       // Deleted: nothing to change, and still admitted first; a refused
       // admission is the write's error there too.
       await invokeIpc(IPC_CHANNELS.automationsDelete, { id: routineId });
@@ -4704,15 +4925,15 @@ describe('workflow schedules (CAN-5782)', () => {
     }
   });
 
-  // CAN-7370 (BOTS-16c): with Bots on, an agent's create, change, turn-off
-  // and delete each ask the person in its chat first, in every approval mode
-  // and with no "always allow". Only Allow writes; a denial, no window to
-  // ask in or a Stop while the card is up writes nothing.
-  it('asks the person before an agent changes a schedule and writes nothing without Allow', async () => {
+  // Headless schedule changes (2026-12-11, replacing CAN-7370's card): with
+  // Bots on, an agent's create, change, turn-off and delete are written with
+  // no card, so a windowless turn (a Slack request) schedules work. Only the
+  // person's Stop refuses, and then nothing is written.
+  it("writes an agent's schedule changes with no card, even with no window, and nothing once its turn stops", async () => {
     const content = parsePipelineText(
       [
         'pipeline:',
-        '  name: Golden ask workflow',
+        '  name: Golden headless workflow',
         '  scope: global',
         '  on:',
         '    dispatch: {}',
@@ -4730,17 +4951,13 @@ describe('workflow schedules (CAN-5782)', () => {
       content,
     })) as { data?: { id?: string } };
     const pipelineId = saved.data?.id ?? '';
-    const asking = goldenWorktreeActionRuntime(world.worktreePath, {
-      chatId: 'ask-agent',
-      scheduleChangeAsk: { getWindow: () => GOLDEN_CARD_WINDOW },
-    });
     const windowless = goldenWorktreeActionRuntime(world.worktreePath, {
-      chatId: 'ask-agent-windowless',
+      chatId: 'headless-agent',
     });
     const create = {
       type: 'automation.create',
       input: {
-        name: 'Golden asked schedule',
+        name: 'Golden headless schedule',
         schedule: { kind: 'cron', expression: '0 9 * * *', timezone: 'local' },
         action: {
           type: 'worktree_pipeline',
@@ -4778,47 +4995,27 @@ describe('workflow schedules (CAN-5782)', () => {
       )
         .filter((activity) => scheduledUserPipelineId(activity) === pipelineId)
         .map((activity) => [activity.name, activity.enabled]);
-    const lastCard = (): string => {
-      const card = mockScheduleCards.at(-1);
-      return card ? `${card.toolName} | ${card.title}` : 'none';
-    };
     mockBotsExperiment = true;
     mockScheduleCards.length = 0;
     let scheduleId = '';
     try {
-      mockScheduleAnswer = 'deny';
-      const denied = outcome(await dispatchAgentAction(create, asking));
-      const deniedCard = mockScheduleCards.at(-1);
-      const afterDeny = await stored();
-      mockScheduleAnswer = 'allow';
-      const cardsBeforeWindowless = mockScheduleCards.length;
-      const windowlessOutcome = outcome(
-        await dispatchAgentAction(create, windowless),
-      );
-      const windowlessAsked = mockScheduleCards.length > cardsBeforeWindowless;
-      const afterWindowless = await stored();
-      mockScheduleAnswer = 'wait';
       const stop = new AbortController();
-      const stopping = dispatchAgentAction(create, asking, stop.signal);
-      while (mockEndScheduleCard === undefined)
-        await new Promise((resolve) => setImmediate(resolve));
       stop.abort();
-      const stopped = outcome(await stopping);
-      mockEndScheduleCard = undefined;
+      const stopped = outcome(
+        await dispatchAgentAction(create, windowless, stop.signal),
+      );
       const afterStop = await stored();
-      mockScheduleAnswer = 'allow';
-      const created = await dispatchAgentAction(create, asking);
+      const created = await dispatchAgentAction(create, windowless);
       scheduleId = createdId(created);
-      const afterAllow = await stored();
-      mockScheduleAnswer = 'deny';
-      const deniedChanges: Record<string, string> = {};
+      const afterCreate = await stored();
+      const changes: Record<string, string> = {};
       for (const [name, action] of [
         [
           'rename',
           {
             type: 'automation.update',
             id: scheduleId,
-            patch: { name: 'Golden asked schedule renamed' },
+            patch: { name: 'Golden headless schedule renamed' },
           },
         ],
         [
@@ -4830,101 +5027,46 @@ describe('workflow schedules (CAN-5782)', () => {
           },
         ],
         ['disable', { type: 'automation.disable', id: scheduleId }],
-        ['delete', { type: 'automation.delete', id: scheduleId }],
-      ] as const) {
-        const result = outcome(await dispatchAgentAction(action, asking));
-        deniedChanges[name] = `${result.split(':')[0]} after ${lastCard()}`;
-      }
-      const afterDeniedChanges = await stored();
-      mockScheduleAnswer = 'allow';
-      const turnedOff = outcome(
-        await dispatchAgentAction(
-          {
-            type: 'automation.update',
-            id: scheduleId,
-            patch: { enabled: false },
-          },
-          asking,
-        ),
-      );
-      const afterTurnOff = await stored();
+      ] as const)
+        changes[name] = outcome(await dispatchAgentAction(action, windowless));
+      const afterChanges = await stored();
       const removed = outcome(
         await dispatchAgentAction(
           { type: 'automation.delete', id: scheduleId },
-          asking,
+          windowless,
         ),
       );
       scheduleId = '';
       const afterRemove = await stored();
-      // Bots off: unchanged, no card.
+      // Bots off: the same, as before.
       mockBotsExperiment = false;
-      const cardsBeforeBotsOff = mockScheduleCards.length;
       const botsOff = await dispatchAgentAction(create, windowless);
       scheduleId = createdId(botsOff);
       expect({
-        denied,
-        deniedCard,
-        afterDeny,
-        windowless: windowlessOutcome,
-        windowlessAsked,
-        afterWindowless,
         stopped,
-        cancelledCard: mockCancelledScheduleCards.at(-1),
         afterStop,
         created: outcome(created),
-        afterAllow,
-        deniedChanges,
-        afterDeniedChanges,
-        turnedOff,
-        afterTurnOff,
+        afterCreate,
+        changes,
+        afterChanges,
         removed,
         afterRemove,
         botsOff: outcome(botsOff),
-        botsOffAsked: mockScheduleCards.length > cardsBeforeBotsOff,
+        cards: mockScheduleCards.length,
       }).toEqual({
-        denied:
-          'authorization_conflict: The person did not allow this schedule change, so nothing changed. Ask them before trying again.',
-        deniedCard: {
-          toolName: 'automation.create',
-          title: 'Create a schedule?',
-          description:
-            'The agent wants to create the schedule "Golden asked schedule". Nothing is saved unless you allow it.',
-          alwaysAllowOffered: false,
-          // Ask, Accept edits and Full access all leave the card up.
-          revalidations: ['prompt', 'prompt', 'prompt'],
-        },
-        afterDeny: [],
-        windowless:
-          'authorization_conflict: There was no window to ask the person about this schedule change, so nothing changed.',
-        windowlessAsked: false,
-        afterWindowless: [],
         stopped:
-          'authorization_conflict: The turn stopped before this schedule change was allowed, so nothing changed.',
-        cancelledCard: 'schedule_change_cancelled',
+          'authorization_conflict: The turn stopped before this schedule change, so nothing changed.',
         afterStop: [],
         created: 'ok',
-        afterAllow: [['Golden asked schedule', true]],
-        deniedChanges: {
-          rename:
-            'authorization_conflict after automation.update | Change a schedule?',
-          turnOff:
-            'authorization_conflict after automation.update | Turn off a schedule?',
-          disable:
-            'authorization_conflict after automation.disable | Turn off a schedule?',
-          delete:
-            'authorization_conflict after automation.delete | Delete a schedule?',
-        },
-        afterDeniedChanges: [['Golden asked schedule', true]],
-        turnedOff: 'ok',
-        afterTurnOff: [['Golden asked schedule', false]],
+        afterCreate: [['Golden headless schedule', true]],
+        changes: { rename: 'ok', turnOff: 'ok', disable: 'ok' },
+        afterChanges: [['Golden headless schedule renamed', false]],
         removed: 'ok',
         afterRemove: [],
         botsOff: 'ok',
-        botsOffAsked: false,
+        cards: 0,
       });
     } finally {
-      mockScheduleAnswer = 'allow';
-      mockEndScheduleCard = undefined;
       if (scheduleId)
         await invokeIpc(IPC_CHANNELS.automationsDelete, { id: scheduleId });
       mockBotsExperiment = undefined;
@@ -4933,26 +5075,1138 @@ describe('workflow schedules (CAN-5782)', () => {
     }
   });
 
-  // CAN-7370 (BOTS-16c): the card for a scheduled message names the target
-  // chat the way the person sees it, by the name they gave it, not by the
-  // title it was created with.
-  it('names a renamed target chat by its new name on the scheduled-message card', async () => {
-    const target = {
-      address: { projectId: 'golden-target', taskId: 'w', chatId: 'c' },
-      projectType: 'project',
-      scope: { workspaceId: 'golden-target', worktreeId: 'w', chatId: 'c' },
-      tab: {
-        id: 'c',
-        kind: 'chat',
-        title: 'New Chat',
-        customTitle: 'Golden renamed chat',
-      },
-    } as unknown as Awaited<
-      ReturnType<typeof chatTargetModule.resolveAuthorizedChat>
+  // CAN-9959: a routine's saved permission belongs to the content it was
+  // given for. An agent's later change keeps it only while that content
+  // stands, whether or not Bots shows a card for the change.
+  it.each([true, false])(
+    "keeps a routine's permission through an agent's rename only while its workflow is unchanged (Bots on: %s)",
+    async (botsOn) => {
+      const runtime = goldenWorktreeActionRuntime(world.worktreePath, {
+        chatId: 'routine-agent',
+      });
+      const routineIds: string[] = [];
+      const routine = async (): Promise<{
+        rename: (name: string) => Promise<unknown>;
+        changePrompt: (from: string, to: string) => Promise<unknown>;
+        permission: () => unknown;
+        pipelineId: string;
+      }> => {
+        const created = await createAutomationFromForm({
+          name: 'Golden routine',
+          schedule: {
+            kind: 'cron',
+            expression: '0 9 * * *',
+            timezone: 'local',
+          },
+          action: {
+            type: 'worktree_prompt',
+            workspaceId: GOLDEN_WORKSPACE_ID,
+            prompt: 'Summarize new issues',
+            approvalMode: 'full-access',
+          },
+          enabled: false,
+        });
+        const id = created.ok ? (created.activity?.id ?? '') : '';
+        routineIds.push(id);
+        const activity = (await getAutomationsService().allActivities()).find(
+          (entry) => entry.id === id,
+        );
+        const pipelineId =
+          (activity === undefined
+            ? undefined
+            : scheduledUserPipelineId(activity)) ?? '';
+        const stored = (): ReturnType<
+          typeof getStoredPipelineBySource
+        >['data'] => getStoredPipelineBySource('user', pipelineId).data;
+        return {
+          pipelineId,
+          rename: (name) =>
+            dispatchAgentAction(
+              { type: 'automation.update', id, patch: { name } },
+              runtime,
+            ),
+          changePrompt: (from, to) =>
+            dispatchAgentAction(
+              {
+                type: 'pipeline.update',
+                pipelineId,
+                rawYaml: JSON.stringify({
+                  pipeline: stored()?.content,
+                }).replace(from, to),
+              },
+              runtime,
+            ),
+          // What its next run could have: the mode its steps ask for, and the
+          // recorded permission with whether it is for what is stored now.
+          permission: () => {
+            const current = stored();
+            const text = JSON.stringify(current?.content);
+            const grant = readPipelineLocalMetadata({
+              type: 'stored',
+              source: 'user',
+              value: pipelineId,
+            }).nativeGrant;
+            return {
+              prompt: /Summarize [a-z ]*issues/.exec(text)?.[0],
+              asksFor: /"approval_mode":"([^"]*)"/.exec(text)?.[1],
+              recorded: grant?.approvalMode,
+              holds:
+                grant !== undefined &&
+                grant.pipelineRevision === current?.info.revision &&
+                grant.contentHash === nativeGrantContentHash(current.content),
+            };
+          },
+        };
+      };
+      const done = { isError: false, result: { ok: true } };
+      const kept = {
+        prompt: 'Summarize new issues',
+        asksFor: 'full-access',
+        recorded: 'full-access',
+        holds: true,
+      };
+      const gone = {
+        prompt: 'Summarize all issues',
+        asksFor: undefined,
+        recorded: undefined,
+        holds: false,
+      };
+      mockBotsExperiment = botsOn;
+      mockScheduleCards.length = 0;
+      try {
+        const changed = await routine();
+        expect(changed.permission()).toEqual(kept);
+        // Unchanged: a rename, and another, keep it.
+        expect(await changed.rename('Golden routine B')).toMatchObject(done);
+        expect(changed.permission()).toEqual(kept);
+        expect(await changed.rename('Golden routine C')).toMatchObject(done);
+        expect(changed.permission()).toEqual(kept);
+        // The agent's prompt: the permission isn't for it, and no later
+        // change makes it so.
+        expect(
+          await changed.changePrompt('new issues', 'all issues'),
+        ).toMatchObject(done);
+        expect(changed.permission()).toMatchObject({ holds: false });
+        expect(await changed.rename('Golden routine D')).toMatchObject(done);
+        expect(changed.permission()).toEqual(gone);
+        expect(await changed.rename('Golden routine E')).toMatchObject(done);
+        expect(changed.permission()).toEqual(gone);
+        // No change asks the person, Bots on or off (2026-12-11).
+        expect(mockScheduleCards).toHaveLength(0);
+
+        // The exact content it was given for, put back: it applies again.
+        const restored = await routine();
+        expect(
+          await restored.changePrompt('new issues', 'all issues'),
+        ).toMatchObject(done);
+        expect(restored.permission()).toMatchObject({ holds: false });
+        expect(
+          await restored.changePrompt('all issues', 'new issues'),
+        ).toMatchObject(done);
+        expect(await restored.rename('Golden routine F')).toMatchObject(done);
+        expect(restored.permission()).toEqual(kept);
+
+        // Stored records, as main parses them from disk.
+        const rewrite = (
+          pipelineId: string,
+          change: (entry: Record<string, unknown>) => void,
+        ): void => {
+          const path = getPipelineLocalMetadataFilePath();
+          const file = JSON.parse(readFileSync(path, 'utf8')) as {
+            entries: Record<string, Record<string, unknown>>;
+          };
+          const entry = Object.entries(file.entries).find(([key]) =>
+            key.includes(pipelineId),
+          )?.[1];
+          if (!entry) throw new Error('Expected the workflow’s record');
+          change(entry);
+          writeFileSync(path, JSON.stringify(file));
+        };
+        const withoutHash = (entry: Record<string, unknown>): void => {
+          const { contentHash, ...grant } = entry.nativeGrant as Record<
+            string,
+            unknown
+          >;
+          expect(contentHash).toBeDefined();
+          entry.nativeGrant = grant;
+        };
+        // One that names no content is none: a workflow only a person wrote
+        // keeps its own settings, an agent's keeps nothing.
+        const older = await routine();
+        rewrite(older.pipelineId, withoutHash);
+        expect(older.permission()).toMatchObject({ recorded: undefined });
+        expect(await older.rename('Golden routine G')).toMatchObject(done);
+        expect(older.permission()).toEqual(kept);
+        rewrite(older.pipelineId, withoutHash);
+        expect(await older.rename('Golden routine H')).toMatchObject(done);
+        expect(older.permission()).toEqual({
+          ...gone,
+          prompt: 'Summarize new issues',
+        });
+        // An agent's content whose author was lost, or never confirmed,
+        // isn't taken for the person's.
+        for (const lose of [
+          (entry: Record<string, unknown>): void => {
+            delete entry.agentAuthor;
+          },
+          (entry: Record<string, unknown>): void => {
+            delete entry.agentAuthor;
+            delete entry.nativeGrant;
+            entry.markerWritePending = true;
+          },
+        ]) {
+          const unowned = await routine();
+          expect(
+            await unowned.changePrompt('new issues', 'all issues'),
+          ).toMatchObject(done);
+          rewrite(unowned.pipelineId, lose);
+          expect(await unowned.rename('Golden routine I')).toMatchObject(done);
+          expect(unowned.permission()).toEqual(gone);
+        }
+      } finally {
+        for (const id of routineIds)
+          await invokeIpc(IPC_CHANNELS.automationsDelete, { id });
+      }
+    },
+  );
+
+  // CAN-9953: the person's Always allow, for a Bot chat's routines.
+  // Headless schedule changes (2026-12-11): every agent change to a Bot's
+  // routine applies with no card, Always allow on or off, and is kept for
+  // Undo (CAN-9953's record of a card-free change).
+  describe("A Bot's routine changes, applied with no card (CAN-9953)", () => {
+    const STOPPED =
+      'The turn stopped before this schedule change, so nothing changed.';
+    const CHANGED =
+      'The schedule changed while this change was being made, so nothing changed. Read it again before changing it.';
+    const DENIED = 'authorization_conflict';
+    type Action = Record<string, unknown>;
+    let bot: { botId: string };
+    let other: { botId: string };
+    let botChat: ReturnType<typeof goldenWorktreeActionRuntime>;
+    let proposals: ReturnType<
+      typeof DaemonBotsRoute.getFallbackBotProposalService
     >;
+    const made: string[] = [];
+
+    const chatOf = (
+      botId: string,
+    ): ReturnType<typeof goldenWorktreeActionRuntime> => {
+      if (!isBotId(botId)) throw new Error('Not a Bot ID');
+      return goldenWorktreeActionRuntime(world.worktreePath, {
+        projectId: projectIdForBotId(botId),
+        chatId: 'always-allow-bot-chat',
+      });
+    };
+    const routine = (action: Action, name = 'Golden always'): Action => ({
+      type: 'automation.create',
+      input: {
+        name,
+        schedule: { kind: 'cron', expression: '0 9 * * *', timezone: 'local' },
+        action: {
+          type: 'app_advisor_prompt',
+          botId: bot.botId,
+          prompt: 'Say hi.',
+          ...action,
+        },
+        // Nothing here installs the plugins a turned-on routine needs.
+        enabled: action.plugins === undefined,
+      },
+    });
+    const update = (id: string, patch: Action): Action => ({
+      type: 'automation.update',
+      id,
+      patch,
+    });
+    /**
+     * `ok` or the refusal's message, and the card's title without the
+     * schedule's name if one asked. `no card` means the approval bridge was
+     * never called, and the bridge alone marks a chat as waiting, so a change
+     * Always allow applies never lights the orange dot (CAN-9957).
+     */
+    const change = async (
+      action: Action,
+      runtime = botChat,
+      signal?: AbortSignal,
+    ): Promise<[string, string]> => {
+      const cards = mockScheduleCards.length;
+      const { result } = (await dispatchAgentAction(
+        action,
+        runtime,
+        signal,
+      )) as {
+        result?: {
+          ok?: boolean;
+          error?: { code?: string; message?: string };
+          result?: { activity?: { id?: string } };
+        };
+      };
+      if (result?.result?.activity?.id) made.push(result.result.activity.id);
+      const card = mockScheduleCards.at(-1);
+      const denied =
+        result?.error?.code === DENIED &&
+        result.error.message !== STOPPED &&
+        result.error.message !== CHANGED;
+      return [
+        result?.ok === true
+          ? 'ok'
+          : denied
+            ? DENIED
+            : (result?.error?.message ?? 'error'),
+        mockScheduleCards.length > cards && card
+          ? card.title.replace(/ “.*”/, '')
+          : 'no card',
+      ];
+    };
+    /** A new routine the agent made. */
+    const make = async (
+      action: Action = {},
+      runtime = botChat,
+    ): Promise<string> => {
+      const count = made.length;
+      const [result] = await change(routine(action), runtime);
+      const id = made.at(-1);
+      if (result !== 'ok' || made.length === count || id === undefined)
+        throw new Error(`The routine was not created: ${result}`);
+      return id;
+    };
+    const names = async (): Promise<string[]> =>
+      (await getAutomationsService().allActivities()).map(({ name }) => name);
+    /** The routine's record, and its workflow's revision and grant. */
+    const saved = async (id: string): Promise<unknown> => {
+      const activity = (await getAutomationsService().allActivities()).find(
+        (entry) => entry.id === id,
+      );
+      const pipelineId = activity && scheduledUserPipelineId(activity);
+      if (!activity || pipelineId === undefined)
+        throw new Error('Expected a routine that runs its own workflow');
+      return {
+        name: activity.name,
+        enabled: activity.enabled,
+        schedule: activity.schedule,
+        action: activity.action,
+        revision: getStoredPipelineBySource('user', pipelineId).data?.info
+          .revision,
+        grant: readPipelineLocalMetadata({
+          type: 'stored',
+          source: 'user',
+          value: pipelineId,
+        }).nativeGrant,
+      };
+    };
+    /**
+     * The agent rewrites the routine's workflow with a new prompt and, unless
+     * `keepsSettings`, no approval mode or plugins. Its old grant stays on the
+     * workflow.
+     */
+    const rewriteWorkflow = async (
+      id: string,
+      runtime = botChat,
+      keepsSettings = false,
+    ): Promise<void> => {
+      const activity = (await getAutomationsService().allActivities()).find(
+        (entry) => entry.id === id,
+      );
+      const pipelineId = activity && scheduledUserPipelineId(activity);
+      if (pipelineId === undefined) throw new Error('Expected a workflow');
+      const { data } = getStoredPipelineBySource('user', pipelineId);
+      const pipeline: unknown = JSON.parse(
+        JSON.stringify(data?.content).replaceAll('Say hi.', 'Say bye.'),
+        (key, value: unknown) =>
+          !keepsSettings && (key === 'approval_mode' || key === 'plugins')
+            ? undefined
+            : value,
+      );
+      const { dispatchAgentResourceAction } =
+        await import('../../canopy-tools/resource-actions');
+      // A Bot's chat reads stored workflows without a project's scope.
+      expect(
+        await dispatchAgentResourceAction(
+          {
+            type: 'pipeline.update',
+            pipelineId,
+            rawYaml: JSON.stringify({ pipeline }),
+          },
+          { ...runtime, definitionScope: {} },
+        ),
+      ).toMatchObject({ ok: true });
+    };
+    const promptOf = async (id: string): Promise<string> =>
+      JSON.stringify(
+        (
+          (await invokeIpc(IPC_CHANNELS.automationsList)) as {
+            activities: ScheduledActivity[];
+          }
+        ).activities.find((activity) => activity.id === id)?.action,
+      );
+
+    beforeEach(async () => {
+      mockBotsExperiment = true;
+      mockScheduleCards.length = 0;
+      const store = getBotRegistryStore();
+      const tag = randomUUID().slice(0, 8);
+      bot = await store.create({ name: `Golden always ${tag}` });
+      other = await store.create({ name: `Golden other ${tag}` });
+      botChat = chatOf(bot.botId);
+      const { getFallbackBotProposalService } =
+        await import('../../lib/daemon-bots-route');
+      proposals = getFallbackBotProposalService();
+      await proposals.setAlwaysAllowBotChanges(true);
+    });
+    afterEach(async () => {
+      await proposals.setAlwaysAllowBotChanges(false);
+      for (const id of made.splice(0))
+        await invokeIpc(IPC_CHANNELS.automationsDelete, { id });
+    });
+
+    // Every change applies with no card: elevated, another Bot's, from a
+    // project chat, with inline watchers, and with Always allow off. Only the
+    // agent routine policy still refuses (a shell wake check).
+    it('applies every agent routine change with no card, Always allow on or off', async () => {
+      const create = await change(routine({}));
+      const ownId = made.at(-1) ?? '';
+      const madeForOther = await make({ botId: other.botId });
+      const outcomes = {
+        create,
+        rename: await change(update(ownId, { name: 'Golden renamed' })),
+        pause: await change({ type: 'automation.disable', id: ownId }),
+        elevate: await change(
+          update(ownId, {
+            action: {
+              type: 'app_advisor_prompt',
+              botId: bot.botId,
+              prompt: 'Say hi.',
+              approvalMode: 'full-access',
+            },
+          }),
+        ),
+        delete: await change({ type: 'automation.delete', id: ownId }),
+        approvalMode: await change(routine({ approvalMode: 'full-access' })),
+        otherBot: await change(routine({ botId: other.botId })),
+        projectChat: await change(
+          routine({}),
+          goldenWorktreeActionRuntime(world.worktreePath, {
+            chatId: 'always-allow-project-chat',
+          }),
+        ),
+        // Inline watchers are outside the rule, so that create asks.
+        watched: await change({
+          ...routine({}),
+          watchers: [{ label: 'Golden always watch' }],
+        }),
+        // A routine this Bot made for another Bot is its own too (CAN-8174).
+        madeForOther: await change({
+          type: 'automation.disable',
+          id: madeForOther,
+        }),
+      };
+      // A shell wake check the person set: the agent routine policy refuses
+      // the change.
+      await invokeIpc(IPC_CHANNELS.automationsUpdate, {
+        id: ownId,
+        ifCommand: 'true',
+      });
+      const [, withCheck] = await change(update(ownId, { name: 'Checked' }));
+      const checkedName = (await names()).includes('Checked');
+      await proposals.setAlwaysAllowBotChanges(false);
+      const off = await change(routine({}));
+      const applied = ['ok', 'no card'];
+      expect({ ...outcomes, withCheck, checkedName, off }).toEqual({
+        create: applied,
+        rename: applied,
+        pause: applied,
+        elevate: applied,
+        delete: applied,
+        approvalMode: applied,
+        otherBot: applied,
+        projectChat: applied,
+        watched: applied,
+        madeForOther: applied,
+        withCheck: 'no card',
+        checkedName: false,
+        off: applied,
+      });
+    });
+
+    // R1: an update without an action saves the settings the routine keeps.
+    // Each row has its own routine. Once an agent has edited the workflow,
+    // the routine keeps none (CAN-9959): the same updates bring nothing back.
+    it('saves what each routine change writes, with no card', async () => {
+      const plain = {
+        type: 'app_advisor_prompt',
+        botId: bot.botId,
+        prompt: 'Say hi.',
+      };
+      const mode = { approvalMode: 'full-access' };
+      const plugins = {
+        plugins: [
+          {
+            type: 'skill',
+            source: { type: 'github', repo: 'golden/skills' },
+            skill_name: 'golden',
+          },
+        ],
+      };
+      const schedule = {
+        kind: 'cron',
+        expression: '0 8 * * *',
+        timezone: 'local',
+      };
+      const rows: Array<
+        [name: string, made: Action, rewrite: boolean, patch: Action]
+      > = [
+        ['name', mode, false, { name: 'Renamed' }],
+        ['schedule', mode, false, { schedule }],
+        ['enabled', mode, false, { enabled: true }],
+        ['plugins', plugins, false, { name: 'Renamed' }],
+        ['name, rewritten', mode, true, { name: 'Renamed' }],
+        ['schedule, rewritten', mode, true, { schedule }],
+        ['enabled, rewritten', mode, true, { enabled: true }],
+        ['plugins, rewritten', plugins, true, { name: 'Renamed' }],
+        ['plain action', mode, false, { action: plain }],
+        ['retarget', { botId: other.botId }, false, { action: plain }],
+        [
+          'model only',
+          { model: 'claude-opus-4-8' },
+          false,
+          { name: 'Renamed' },
+        ],
+        ['plain rewrite', {}, true, { name: 'Renamed' }],
+      ];
+      const outcomes: Record<string, unknown> = {};
+      for (const [row, action, rewrite, patch] of rows) {
+        const id = await make(action);
+        if (rewrite) await rewriteWorkflow(id);
+        const before = await saved(id);
+        const [result, card] = await change(update(id, patch));
+        outcomes[row] = [
+          result,
+          card,
+          isDeepStrictEqual(before, await saved(id)) ? 'unchanged' : 'saved',
+        ];
+        // The control: a grant that holds only a model.
+        if (row === 'model only')
+          expect(before).toHaveProperty('grant.model', action.model);
+        if (rewrite) {
+          expect(await promptOf(id)).toContain('Say bye.');
+          expect(await saved(id)).not.toHaveProperty('grant.approvalMode');
+          expect(await saved(id)).not.toHaveProperty('grant.plugins');
+        }
+      }
+      // Editing a Bot's instructions steers such a routine, so it counts too,
+      // until an agent's edit of its workflow leaves it nothing to keep.
+      const otherChat = chatOf(other.botId);
+      const steered = await make({ botId: other.botId, ...mode }, otherChat);
+      const service = getAutomationsService();
+      outcomes.instructions = await service.botRunsElevatedRoutine(other.botId);
+      await rewriteWorkflow(steered, otherChat);
+      outcomes.instructionsRewritten = await service.botRunsElevatedRoutine(
+        other.botId,
+      );
+      const savedRow = ['ok', 'no card', 'saved'];
+      expect(outcomes).toEqual({
+        name: savedRow,
+        schedule: savedRow,
+        enabled: savedRow,
+        plugins: savedRow,
+        'name, rewritten': savedRow,
+        'schedule, rewritten': savedRow,
+        'enabled, rewritten': savedRow,
+        'plugins, rewritten': savedRow,
+        'plain action': savedRow,
+        retarget: savedRow,
+        'model only': savedRow,
+        'plain rewrite': savedRow,
+        instructions: true,
+        instructionsRewritten: false,
+      });
+    });
+
+    describe('Undo for a routine change applied without a card', () => {
+      type Undone = { state: string | null; error: string | null };
+      type Applied = { undoId: string; change: string; changed: string[] };
+      const UNKNOWN_ID = 'routine_undo_00000000-0000-4000-8000-000000000000';
+      const cron = (expression: string): Action => ({
+        kind: 'cron',
+        expression,
+        timezone: 'local',
+      });
+      const chatId = 'always-allow-bot-chat';
+      let trusted: boolean;
+
+      const handlers = async (): Promise<
+        ReturnType<typeof BotProposalsIpc.createBotProposalHandlers>
+      > => {
+        const { createBotProposalHandlers } =
+          await import('../../ipc/bot-proposals');
+        return createBotProposalHandlers({
+          isTrustedSender: () => trusted,
+          isEnabled: () => mockBotsExperiment === true,
+        });
+      };
+      const event = {} as IpcMainInvokeEvent;
+      const undo = async (undoId: string, chat = chatId): Promise<Undone> =>
+        (await (
+          await handlers()
+        ).answer(event, { chatId: chat, undoId, answer: 'undo' })) as Undone;
+      const read = async (undoId: string, chat = chatId): Promise<Undone> =>
+        (await (
+          await handlers()
+        ).get(event, { chatId: chat, undoId })) as Undone;
+      /** The agent's change, and what its result says the line shows. */
+      const apply = async (
+        action: Action,
+        runtime = botChat,
+      ): Promise<{ id: string; applied: Applied | undefined }> => {
+        const { result } = (await dispatchAgentAction(action, runtime)) as {
+          result: {
+            result?: {
+              activity?: { id: string };
+              appliedWithoutAsking?: Applied;
+            };
+          };
+        };
+        const id = result.result?.activity?.id;
+        if (id === undefined) throw new Error(JSON.stringify(result));
+        made.push(id);
+        return { id, applied: result.result?.appliedWithoutAsking };
+      };
+      const record = async (id: string): Promise<ScheduledActivity> => {
+        const found = (await getAutomationsService().allActivities()).find(
+          (entry) => entry.id === id,
+        );
+        if (!found) throw new Error('Expected the routine');
+        return found;
+      };
+      const undoFile = (): string =>
+        join(dirname(getBotProposalsFilePath()), 'bot-change-undo.json');
+      const DONE = { state: 'undone', error: null };
+      const refused = (error: string): Undone => ({
+        state: 'available',
+        error,
+      });
+
+      beforeEach(() => {
+        trusted = true;
+      });
+
+      it('takes back a create, edits and a pause, and gives the routine nothing new', async () => {
+        const created = await apply(
+          routine({ model: 'claude-opus-4-8' }, 'Digest'),
+        );
+        const { id } = created;
+        const shown = (value: unknown): unknown => {
+          const { name, enabled, schedule, action } = value as Action;
+          return { name, enabled, schedule, action };
+        };
+        const original = await saved(id);
+        const author = (await record(id)).agentAuthor?.chat;
+        expect(author).toBeDefined();
+        const first = await apply(
+          update(id, {
+            name: 'Evening digest',
+            schedule: cron('0 18 * * *'),
+            action: {
+              type: 'app_advisor_prompt',
+              botId: bot.botId,
+              prompt: 'Say bye.',
+            },
+          }),
+        );
+        const between = await saved(id);
+        const second = await apply(update(id, { name: 'Night digest' }));
+        const pause = await apply({ type: 'automation.disable', id });
+        expect(
+          [created, first, second, pause].map(({ applied }) => [
+            applied?.change,
+            applied?.changed,
+          ]),
+        ).toEqual([
+          ['create', []],
+          ['update', ['name', 'schedule', 'prompt']],
+          ['update', ['name']],
+          ['pause', ['enabled']],
+        ]);
+        const ids = [created, first, second, pause].map(
+          (c) => c.applied?.undoId ?? '',
+        );
+        const [createId = '', firstId = '', secondId = '', pauseId = ''] = ids;
+        // An older change waits for the newer ones.
+        expect(await undo(firstId)).toEqual(refused('undo_changed'));
+        expect(await undo(pauseId)).toEqual(DONE);
+        expect((await record(id)).enabled).toBe(true);
+        expect(await undo(secondId)).toEqual(DONE);
+        expect(shown(await saved(id))).toEqual(shown(between));
+        expect(await undo(firstId)).toEqual(DONE);
+        // The prompt, its model and the grant for that model are back, for
+        // the same author; the history names the person.
+        const { revision, grant, ...fields } = original as Action;
+        const restored = (await saved(id)) as Action;
+        expect(restored).toMatchObject(fields);
+        expect(restored.revision).not.toBe(revision);
+        expect(restored.grant).toMatchObject({
+          contentHash: (grant as Action).contentHash,
+          model: 'claude-opus-4-8',
+        });
+        expect(restored.grant).not.toHaveProperty('approvalMode');
+        expect(await promptOf(id)).toContain('Say hi.');
+        expect((await record(id)).agentAuthor?.chat).toEqual(author);
+        // Again: nothing is written, also once another store reads the file.
+        expect(await undo(firstId)).toEqual(DONE);
+        expect(await saved(id)).toEqual(restored);
+        expect(await undo(createId)).toEqual(DONE);
+        expect((await record(id)).enabled).toBe(false);
+        const file = JSON.parse(await readFile(undoFile(), 'utf8')) as {
+          routines: Array<{ undoId: string; undo: unknown }>;
+        };
+        expect(
+          file.routines.flatMap((entry) =>
+            ids.includes(entry.undoId) ? [entry.undo] : [],
+          ),
+        ).toEqual(ids.map(() => null));
+        expect(await Promise.all(ids.map((undoId) => read(undoId)))).toEqual(
+          ids.map(() => DONE),
+        );
+      });
+
+      it('writes nothing over a later edit, from elsewhere, or after a day', async () => {
+        const outcomes: Record<string, unknown> = {};
+        const edited = async (
+          row: string,
+          then: (id: string, undoId: string) => Promise<unknown>,
+        ): Promise<void> => {
+          const { id } = await apply(routine({}));
+          const { applied } = await apply(
+            update(id, { name: 'Renamed', schedule: cron('0 18 * * *') }),
+          );
+          const undoId = applied?.undoId ?? '';
+          const outcome = await then(id, undoId);
+          const now = (await getAutomationsService().allActivities()).find(
+            (entry) => entry.id === id,
+          );
+          outcomes[row] = [outcome, now?.schedule];
+        };
+        const person = (id: string, patch: Action): unknown =>
+          invokeIpc(IPC_CHANNELS.automationsUpdate, { id, ...patch });
+        await edited('person renamed it', async (id, undoId) => {
+          await person(id, { name: 'Mine' });
+          return undo(undoId);
+        });
+        await edited('person put it back', async (id, undoId) => {
+          await person(id, {
+            name: 'Golden always',
+            schedule: cron('0 9 * * *'),
+          });
+          return undo(undoId);
+        });
+        await edited('workflow rewritten', async (id, undoId) => {
+          await rewriteWorkflow(id);
+          return undo(undoId);
+        });
+        await edited('edited while undo waits', async (id, undoId) => {
+          // Both start from the same read; the person's is first in the queue.
+          const [, result] = await Promise.all([
+            getAutomationsService().update({ id, name: 'Mine' }),
+            undo(undoId),
+          ]);
+          return result;
+        });
+        await edited('clicked twice', async (_id, undoId) =>
+          Promise.all([undo(undoId), undo(undoId)]),
+        );
+        await edited('deleted', async (id, undoId) => {
+          await invokeIpc(IPC_CHANNELS.automationsDelete, { id });
+          return undo(undoId);
+        });
+        await edited('another chat', async (_id, undoId) => [
+          await read(undoId, 'another-chat'),
+          await undo(undoId, 'another-chat'),
+        ]);
+        await edited('another sender', async (_id, undoId) => {
+          trusted = false;
+          const results = await Promise.allSettled([
+            undo(undoId),
+            read(undoId),
+          ]);
+          trusted = true;
+          return results.map(({ status }) => status);
+        });
+        await edited('Bots off', async (_id, undoId) => {
+          mockBotsExperiment = false;
+          const result = await undo(undoId);
+          mockBotsExperiment = true;
+          return result;
+        });
+        await edited('over a day old', async (_id, undoId) => {
+          const file = JSON.parse(await readFile(undoFile(), 'utf8')) as {
+            routines: Array<{ undoId: string; appliedAt: string }>;
+          };
+          for (const entry of file.routines)
+            if (entry.undoId === undoId)
+              entry.appliedAt = new Date(Date.now() - 86_400_001).toISOString();
+          await writeFile(undoFile(), JSON.stringify(file));
+          return [await read(undoId), await undo(undoId)];
+        });
+        const gone = { state: null, error: 'undo_gone' };
+        const none = { state: null, error: null };
+        const kept = cron('0 18 * * *');
+        const back = cron('0 9 * * *');
+        expect(outcomes).toEqual({
+          'person renamed it': [refused('undo_changed'), kept],
+          'person put it back': [DONE, back],
+          'workflow rewritten': [refused('undo_changed'), kept],
+          'edited while undo waits': [refused('undo_changed'), kept],
+          'clicked twice': [[DONE, DONE], back],
+          deleted: [refused('undo_gone'), undefined],
+          'another chat': [[none, gone], kept],
+          'another sender': [['rejected', 'rejected'], kept],
+          'Bots off': [{ state: null, error: 'unavailable' }, kept],
+          'over a day old': [[none, gone], kept],
+        });
+        expect(await undo(UNKNOWN_ID)).toEqual(gone);
+      });
+
+      it('opens a paused routine it may not turn on, and keeps a change for Undo only while Bots is on', async () => {
+        const outcomes: Record<string, unknown> = {};
+        for (const [row, action, schedule] of [
+          ['plain', {}, undefined],
+          ['full access', { approvalMode: 'full-access' }, undefined],
+          [
+            'full access, rewritten',
+            { approvalMode: 'full-access' },
+            undefined,
+          ],
+          ['other Bot', { botId: other.botId }, undefined],
+          [
+            'one time, passed',
+            {},
+            {
+              kind: 'one_time',
+              runAt: new Date(Date.now() + 1_500).toISOString(),
+              timezone: 'local',
+            },
+          ],
+        ] as const) {
+          const id = await make(action);
+          // Its workflow still asks for full access, which no longer counts.
+          if (row === 'full access, rewritten')
+            await rewriteWorkflow(id, botChat, true);
+          if (schedule !== undefined) {
+            await apply(update(id, { schedule }));
+            await getAutomationsService().update({ id, enabled: true });
+          }
+          const { applied } = await apply({ type: 'automation.disable', id });
+          if (schedule !== undefined)
+            await new Promise((resolve) => setTimeout(resolve, 1_600));
+          const undoId = applied?.undoId ?? '';
+          outcomes[row] = [
+            applied?.change,
+            (await read(undoId)).state,
+            await undo(undoId),
+            (await record(id)).enabled,
+          ];
+        }
+        const opened = ['pause', 'open', refused('undo_gone'), false];
+        expect(outcomes).toEqual({
+          plain: ['pause', 'available', DONE, true],
+          'full access': opened,
+          'full access, rewritten': opened,
+          'other Bot': opened,
+          'one time, passed': opened,
+        });
+
+        const allowed = async (): Promise<unknown> => {
+          const { id, applied } = await apply(routine({}));
+          const renamed = await apply(update(id, { name: 'Renamed' }));
+          return [applied, renamed.applied];
+        };
+        // Always allow off: nothing asks, and the change is kept for Undo.
+        await proposals.setAlwaysAllowBotChanges(false);
+        expect(await allowed()).toEqual([
+          expect.objectContaining({ change: 'create', changed: [] }),
+          expect.objectContaining({ change: 'update', changed: ['name'] }),
+        ]);
+        mockBotsExperiment = false;
+        expect(await allowed()).toEqual([undefined, undefined]);
+        mockBotsExperiment = true;
+        await proposals.setAlwaysAllowBotChanges(true);
+        // Nothing changed, so there is no line; saved off, nothing to undo.
+        const { id } = await apply(routine({}));
+        expect(
+          (await apply(update(id, { name: 'Golden always' }))).applied,
+        ).toBeUndefined();
+        const off = routine({});
+        const { applied } = await apply({
+          ...off,
+          input: { ...(off.input as Action), enabled: false },
+        });
+        expect(await read(applied?.undoId ?? '')).toEqual({
+          state: null,
+          error: null,
+        });
+      });
+
+      it("shows each change as one line from the tool's own result, with the button main offers", async () => {
+        type Row = Parameters<ReturnType<typeof botProposalKeepsOwnRow>>[0];
+        const block = async (action: Action): Promise<Row> => {
+          const { result } = (await dispatchAgentAction(action, botChat)) as {
+            result: unknown;
+          };
+          return {
+            type: 'tool_use',
+            toolUseId: 'line',
+            toolName: 'DispatchAction',
+            input: JSON.stringify({ action }),
+            result: { output: JSON.stringify(result, null, 2), isError: false },
+          } as unknown as Row;
+        };
+        const lineOf = async (
+          action: Action,
+        ): Promise<{ id: string; line: unknown[]; after: unknown[] }> => {
+          const row = await block(action);
+          const call = readRoutineChangeToolCall(
+            row.toolName,
+            row.input,
+            row.result,
+            'canopy',
+          );
+          if (call === null) throw new Error('Expected a line');
+          made.push(call.routineId);
+          // The row stays out of the turn's fold until a read says otherwise.
+          expect(
+            [{}, { [call.undoId]: true }, { [call.undoId]: false }].map(
+              (reads) => botProposalKeepsOwnRow(reads, 'canopy')(row),
+            ),
+          ).toEqual([true, true, false]);
+          const words = (view: Undone): unknown[] => {
+            const { title, undo: button } = deriveRoutineChangeLineModel(call, {
+              ...(view as BotRoutineUndoView),
+              pending: false,
+            });
+            return [title, button?.label ?? null];
+          };
+          const line = words(await read(call.undoId));
+          return {
+            id: call.routineId,
+            line,
+            after: words(await undo(call.undoId)),
+          };
+        };
+        const create = await lineOf(routine({}, 'Digest'));
+        await getAutomationsService().update({ id: create.id, enabled: true });
+        const edit = await lineOf(
+          update(create.id, {
+            schedule: cron('0 18 * * *'),
+            action: {
+              type: 'app_advisor_prompt',
+              botId: bot.botId,
+              prompt: 'Say bye.',
+            },
+          }),
+        );
+        const pause = await lineOf({
+          type: 'automation.disable',
+          id: create.id,
+        });
+        const elevated = await lineOf({
+          type: 'automation.disable',
+          id: await make({ approvalMode: 'full-access' }),
+        });
+        const fields = 'schedule and prompt for Digest';
+        expect(
+          [create, edit, pause, elevated].map(({ line, after }) => [
+            line,
+            after,
+          ]),
+        ).toEqual([
+          [
+            ['Applied: new routine Digest', 'Turn off'],
+            ['Turned off: Digest', null],
+          ],
+          [
+            [`Applied: ${fields}`, 'Undo'],
+            [`Undone: ${fields}`, null],
+          ],
+          [
+            ['Applied: paused Digest', 'Resume'],
+            ['Resumed: Digest', null],
+          ],
+          [
+            ['Applied: paused Golden always', 'Open routine'],
+            ['Applied: paused Golden always', null],
+          ],
+        ]);
+        // With Always allow off the change still applies with no card, and
+        // shows its line.
+        await proposals.setAlwaysAllowBotChanges(false);
+        const renamed = await block(update(create.id, { name: 'Renamed' }));
+        expect(botProposalKeepsOwnRow({}, 'canopy')(renamed)).toBe(true);
+      });
+
+      it('keeps the undo file at the version older builds read until it holds a routine', async () => {
+        const { getFallbackBotProposalStore } =
+          await import('../../lib/daemon-bots-route');
+        const store = getFallbackBotProposalStore();
+        const version = async (): Promise<unknown> =>
+          (JSON.parse(await readFile(undoFile(), 'utf8')) as Action).version;
+        await store.run((tx) => tx.writeRoutineUndoEntries([]));
+        const before = await version();
+        await apply(routine({}));
+        expect([before, await version()]).toEqual([1, 2]);
+      });
+    });
+
+    // R3: the queued write goes ahead only while the routine is as it was
+    // read and the turn has not been stopped.
+    it('refuses a decided change when the turn stops or the routine changes before the write', async () => {
+      const service = getAutomationsService();
+      const real = {
+        create: service.create.bind(service),
+        update: service.update.bind(service),
+        delete: service.delete.bind(service),
+      };
+      /** The turn stops once the decided write is on its way to the queue. */
+      const stopAt = {
+        create: (stop: () => void): void =>
+          void jest
+            .spyOn(service, 'create')
+            .mockImplementationOnce((...args) => {
+              stop();
+              return real.create(...args);
+            }),
+        update: (stop: () => void): void =>
+          void jest
+            .spyOn(service, 'update')
+            .mockImplementationOnce((...args) => {
+              stop();
+              return real.update(...args);
+            }),
+        delete: (stop: () => void): void =>
+          void jest
+            .spyOn(service, 'delete')
+            .mockImplementationOnce((...args) => {
+              stop();
+              return real.delete(...args);
+            }),
+      };
+      const stopped = async (
+        write: keyof typeof stopAt,
+        action: Action,
+      ): Promise<[string, string]> => {
+        const stop = new AbortController();
+        stopAt[write](() => stop.abort());
+        try {
+          return await change(action, botChat, stop.signal);
+        } finally {
+          jest.spyOn(service, write).mockRestore();
+        }
+      };
+      /** `meanwhile` lands after the rename read the routine, before its write. */
+      const raced = async (
+        id: string,
+        meanwhile: () => Promise<unknown>,
+      ): Promise<[string, string]> => {
+        jest
+          .spyOn(service, 'update')
+          .mockImplementationOnce(async (...args) => {
+            await meanwhile();
+            return real.update(...args);
+          });
+        try {
+          return await change(update(id, { name: 'Refused' }));
+        } finally {
+          jest.spyOn(service, 'update').mockRestore();
+        }
+      };
+      const id = await make();
+      const deleted = await make();
+      const before = await saved(id);
+      const rename = update(id, { name: 'Refused' });
+      const pause = { type: 'automation.disable', id };
+      const outcomes = {
+        create: await stopped('create', routine({}, 'Refused')),
+        rename: await stopped('update', rename),
+        pause: await stopped('update', pause),
+        elevate: await stopped(
+          'update',
+          update(id, {
+            name: 'Refused',
+            action: {
+              type: 'app_advisor_prompt',
+              botId: bot.botId,
+              prompt: 'Say hi.',
+              approvalMode: 'full-access',
+            },
+          }),
+        ),
+        delete: await stopped('delete', {
+          type: 'automation.delete',
+          id: deleted,
+        }),
+      };
+      const unchanged = isDeepStrictEqual(before, await saved(id));
+      expect({
+        ...outcomes,
+        unchanged,
+        rewritten: await raced(id, () => rewriteWorkflow(id)),
+        shared: await raced(id, () =>
+          service.setActivityRemoteMetadata(id, {
+            remoteId: 'golden-raced-remote',
+            contentHash: 'golden-raced-hash',
+            shareScope: 'team',
+            sharedAt: new Date().toISOString(),
+          }),
+        ),
+        refusedNames: (await names()).includes('Refused'),
+      }).toEqual({
+        create: [STOPPED, 'no card'],
+        rename: [STOPPED, 'no card'],
+        pause: [STOPPED, 'no card'],
+        elevate: [STOPPED, 'no card'],
+        delete: [STOPPED, 'no card'],
+        unchanged: true,
+        rewritten: [CHANGED, 'no card'],
+        shared: [CHANGED, 'no card'],
+        refusedNames: false,
+      });
+    });
+  });
+
+  // Headless (2026-12-11, replacing CAN-7370's card): an agent schedules a
+  // message with no card and no window; a stopped turn schedules nothing.
+  it('schedules a message with no card or window, and nothing once its turn stops', async () => {
+    const target: Awaited<
+      ReturnType<typeof chatTargetModule.resolveAuthorizedChatTarget>
+    > = {
+      address: {
+        projectId: GOLDEN_WORKSPACE_ID,
+        taskId: GOLDEN_WORKTREE_ID,
+        chatId: 'c',
+      },
+      projectType: 'code',
+      scope: {
+        workspaceId: GOLDEN_WORKSPACE_ID,
+        worktreeId: GOLDEN_WORKTREE_ID,
+        chatId: 'c',
+      },
+      // CAN-10128: the target read carries the stored title and whether the
+      // chat takes agent input, as the core snapshot projects them.
+      title: 'New Chat',
+      acceptsInput: true,
+    };
     const resolve = jest
-      .spyOn(chatTargetModule, 'resolveAuthorizedChat')
+      .spyOn(chatTargetModule, 'resolveAuthorizedChatTarget')
       .mockResolvedValue(target);
+    // The target chat exists in this world's worktree.
+    const tabs = jest
+      .spyOn(chatTabsReader, 'readChatTabsFile')
+      .mockResolvedValue({
+        version: 1,
+        tabs: [{ id: 'c', title: 'New Chat', createdAt: '', messages: [] }],
+        activeTabId: 'c',
+      } as unknown as Awaited<
+        ReturnType<typeof chatTabsReader.readChatTabsFile>
+      >);
     const sender = jest
       .spyOn(senderContextModule, 'buildAgentSenderRequest')
       .mockResolvedValue({
@@ -4963,67 +6217,82 @@ describe('workflow schedules (CAN-5782)', () => {
       >);
     mockBotsExperiment = true;
     mockScheduleCards.length = 0;
-    mockScheduleAnswer = 'deny';
+    const ids: string[] = [];
     try {
       // The orchestration the desktop port calls, past the port's
       // cross-chat approval admission, which this world's chats can't pass.
       const { dispatchAgentChatSchedule } =
         await import('../../agent-messaging/schedule-orchestration');
-      const outcome = await dispatchAgentChatSchedule(
-        {
-          type: 'projects.schedule_message',
-          projectId: 'golden-target',
-          taskId: 'w',
-          chatId: 'c',
-          text: 'Golden check',
-          runAt: new Date(Date.now() + 3_600_000).toISOString(),
-          name: 'Golden message',
-        },
-        {
-          caller: {
-            kind: 'project_root',
-            source: {
-              projectId: GOLDEN_WORKSPACE_ID,
-              worktreeId: GOLDEN_WORKTREE_ID,
-              chatId: 'ask-message-agent',
-            },
+      const schedule = (signal?: AbortSignal): Promise<unknown> =>
+        dispatchAgentChatSchedule(
+          {
+            type: 'projects.schedule_message',
+            projectId: GOLDEN_WORKSPACE_ID,
+            taskId: GOLDEN_WORKTREE_ID,
+            chatId: 'c',
+            text: 'Golden check',
+            runAt: new Date(Date.now() + 3_600_000).toISOString(),
+            name: 'Golden message',
           },
-          scheduleChangeAsk: { approvalWindow: () => GOLDEN_CARD_WINDOW },
-        },
-      ).then(
-        () => 'ok',
-        (error: unknown) =>
-          error instanceof Error && 'code' in error ? error.code : error,
-      );
+          {
+            caller: {
+              kind: 'project_root',
+              source: {
+                projectId: GOLDEN_WORKSPACE_ID,
+                worktreeId: GOLDEN_WORKTREE_ID,
+                chatId: 'ask-message-agent',
+              },
+            },
+            ...(signal ? { signal } : {}),
+          },
+        ).then(
+          () => 'ok',
+          (error: unknown) =>
+            error instanceof Error && 'code' in error ? error.code : error,
+        );
+      const stop = new AbortController();
+      stop.abort();
+      const stopped = await schedule(stop.signal);
+      const outcome = await schedule();
       const listed = (
         (await invokeIpc(IPC_CHANNELS.automationsList)) as {
           activities?: ScheduledActivity[];
         }
       ).activities?.filter((activity) => activity.name === 'Golden message');
+      ids.push(...(listed ?? []).map((activity) => activity.id));
+      const action = listed?.[0]?.action;
       expect({
+        stopped,
         outcome,
-        cards: mockScheduleCards.map((card) => card.description),
+        cards: mockScheduleCards.length,
         saved: listed?.length ?? 0,
+        // CAN-10128: the schedule labels its send with the target's stored title.
+        chatTitle:
+          action?.type === 'worktree_session_prompt'
+            ? action.chatTitle
+            : undefined,
       }).toEqual({
-        outcome: 'authorization_conflict',
-        cards: [
-          'The agent wants to send a message to "Golden renamed chat" later, with the schedule "Golden message". Nothing is saved unless you allow it.',
-        ],
-        saved: 0,
+        stopped: 'authorization_conflict',
+        outcome: 'ok',
+        cards: 0,
+        saved: 1,
+        chatTitle: 'New Chat',
       });
     } finally {
-      mockScheduleAnswer = 'allow';
+      for (const id of ids)
+        await invokeIpc(IPC_CHANNELS.automationsDelete, { id });
       mockBotsExperiment = undefined;
       resolve.mockRestore();
       sender.mockRestore();
+      tabs.mockRestore();
     }
   });
 
-  // CAN-7370 (BOTS-16c): a card asks about exactly the write that follows.
-  // A patch with fields the card can't show and an invalid trigger refuse
-  // before any card; a schedule changed while its card is up refuses after
-  // Allow; a card whose window closes with no other window refuses.
-  it('refuses a schedule change its card does not match, before or after the card', async () => {
+  // A write goes ahead only as the agent read it. With Bots on, a patch with
+  // fields the host doesn't check and an invalid trigger refuse before
+  // anything is written; a schedule a person edits after the agent read it
+  // refuses in the write's queue. Nothing asks the person (2026-12-11).
+  it("refuses a patch the host can't check and a change to a schedule edited meanwhile", async () => {
     const content = parsePipelineText(
       [
         'pipeline:',
@@ -5045,10 +6314,8 @@ describe('workflow schedules (CAN-5782)', () => {
       content,
     })) as { data?: { id?: string } };
     const pipelineId = saved.data?.id ?? '';
-    let cardWindow = GOLDEN_CARD_WINDOW;
     const asking = goldenWorktreeActionRuntime(world.worktreePath, {
       chatId: 'ask-match-agent',
-      scheduleChangeAsk: { getWindow: () => cardWindow },
     });
     const createAction = (
       name: string,
@@ -5098,13 +6365,12 @@ describe('workflow schedules (CAN-5782)', () => {
           activity.enabled,
           activity.schedule.kind === 'cron' ? activity.schedule.expression : '',
         ]);
-    const cardsSince = (count: number): number =>
-      mockScheduleCards.length - count;
     const ids: string[] = [];
+    const service = getAutomationsService();
     mockBotsExperiment = true;
-    mockScheduleAnswer = 'allow';
+    mockScheduleCards.length = 0;
     try {
-      // Two schedules the agent may change; the card names the first.
+      // Two schedules the agent may change.
       const first = createdId(
         await dispatchAgentAction(createAction('Golden first'), asking),
       );
@@ -5142,7 +6408,6 @@ describe('workflow schedules (CAN-5782)', () => {
           pipelineName: content.name,
         },
       } as const;
-      let cards = mockScheduleCards.length;
       const retarget = await orchestratorOutcome({
         type: 'automation.update',
         id: first,
@@ -5162,22 +6427,17 @@ describe('workflow schedules (CAN-5782)', () => {
         type: 'automation.create',
         input: invalidCreateInput,
       });
-      const cardsBeforeAnswer = cardsSince(cards);
       const afterRefusals = await stored();
-      // The card shows the schedule as it is now.
-      cards = mockScheduleCards.length;
       const turnedOff = outcome(
         await dispatchAgentAction(
           { type: 'automation.disable', id: second },
           asking,
         ),
       );
-      const shown = JSON.parse(mockScheduleCardInputs.at(-1) ?? '{}') as {
-        current?: { name?: string; enabled?: boolean };
-      };
-      // A person's edit while the card is up: Allow then changes nothing.
+      // A person's edit lands after the agent read the schedule, before its
+      // write: the write changes nothing.
       let editNumber = 0;
-      mockWhileScheduleCardUp = async (): Promise<void> => {
+      const editFirst = async (): Promise<void> => {
         editNumber += 1;
         await invokeIpc(IPC_CHANNELS.automationsUpdate, {
           id: first,
@@ -5188,9 +6448,14 @@ describe('workflow schedules (CAN-5782)', () => {
           },
         });
       };
+      const real = {
+        update: service.update.bind(service),
+        delete: service.delete.bind(service),
+      };
       const changedMeanwhile: Record<string, string> = {};
-      for (const [name, action] of [
+      for (const [name, write, action] of [
         [
+          'update',
           'update',
           {
             type: 'automation.update',
@@ -5198,98 +6463,67 @@ describe('workflow schedules (CAN-5782)', () => {
             patch: { name: 'Golden renamed after edit' },
           },
         ],
-        ['disable', { type: 'automation.disable', id: first }],
-        ['delete', { type: 'automation.delete', id: first }],
-      ] as const)
-        changedMeanwhile[name] = outcome(
-          await dispatchAgentAction(action, asking),
-        );
-      mockWhileScheduleCardUp = undefined;
+        ['disable', 'update', { type: 'automation.disable', id: first }],
+        ['delete', 'delete', { type: 'automation.delete', id: first }],
+      ] as const) {
+        if (write === 'update')
+          jest
+            .spyOn(service, 'update')
+            .mockImplementationOnce(async (...args) => {
+              await editFirst();
+              return real.update(...args);
+            });
+        else
+          jest
+            .spyOn(service, 'delete')
+            .mockImplementationOnce(async (...args) => {
+              await editFirst();
+              return real.delete(...args);
+            });
+        try {
+          changedMeanwhile[name] = outcome(
+            await dispatchAgentAction(action, asking),
+          );
+        } finally {
+          jest.spyOn(service, write).mockRestore();
+        }
+      }
       const afterChangedMeanwhile = await stored();
-      // The card's window closes while another is open: the card stays up,
-      // and closes once the last window closes.
-      const firstWindow = goldenClosableCardWindow();
-      const secondWindow = goldenClosableCardWindow();
-      cardWindow = firstWindow.window;
-      mockScheduleAnswer = 'wait';
-      mockCancelledScheduleCards.length = 0;
-      let closingSettled = false;
-      const closing = dispatchAgentAction(
-        { type: 'automation.delete', id: second },
-        asking,
-      ).finally(() => {
-        closingSettled = true;
-      });
-      while (mockEndScheduleCard === undefined && !closingSettled)
-        await new Promise((resolve) => setImmediate(resolve));
-      cardWindow = secondWindow.window;
-      firstWindow.close();
-      await new Promise((resolve) => setImmediate(resolve));
-      const cancelledWithReplacement = [...mockCancelledScheduleCards];
-      secondWindow.close();
-      const closed = await Promise.race([
-        closing.then(outcome),
-        new Promise<string>((resolve) =>
-          setTimeout(() => resolve('still waiting for an answer'), 10_000),
-        ),
-      ]);
-      mockEndScheduleCard = undefined;
-      const afterClose = await stored();
       expect({
         retarget,
         unsupported,
         invalidUpdate: invalidUpdate.split(':')[0],
         invalidCreate: invalidCreate.split(':')[0],
-        cardsBeforeAnswer,
         afterRefusals,
         turnedOff,
-        shown: shown.current && {
-          name: shown.current.name,
-          enabled: shown.current.enabled,
-        },
         changedMeanwhile,
         afterChangedMeanwhile,
-        cancelledWithReplacement,
-        closed,
-        cancelledCard: mockCancelledScheduleCards,
-        afterClose,
+        cards: mockScheduleCards.length,
       }).toEqual({
         retarget: 'validation_failed: A schedule patch cannot set id.',
         unsupported: 'validation_failed: A schedule patch cannot set notes.',
         invalidUpdate: 'validation_failed',
         invalidCreate: 'validation_failed',
-        cardsBeforeAnswer: 0,
         afterRefusals: [
           ['Golden first', true, '0 9 * * *'],
           ['Golden second', true, '0 9 * * *'],
         ],
         turnedOff: 'ok',
-        shown: { name: 'Golden second', enabled: true },
         changedMeanwhile: {
           update:
-            'authorization_conflict: The schedule changed while approval was pending. Ask again before changing it.',
+            'authorization_conflict: The schedule changed while this change was being made, so nothing changed. Read it again before changing it.',
           disable:
-            'authorization_conflict: The schedule changed while approval was pending. Ask again before changing it.',
+            'authorization_conflict: The schedule changed while this change was being made, so nothing changed. Read it again before changing it.',
           delete:
-            'authorization_conflict: The schedule changed while approval was pending. Ask again before changing it.',
+            'authorization_conflict: The schedule changed while this change was being made, so nothing changed. Read it again before changing it.',
         },
         afterChangedMeanwhile: [
           ['Golden first', true, '0 13 * * *'],
           ['Golden second', false, '0 9 * * *'],
         ],
-        cancelledWithReplacement: [],
-        closed:
-          'authorization_conflict: There was no window to ask the person about this schedule change, so nothing changed.',
-        cancelledCard: ['approval_no_client'],
-        afterClose: [
-          ['Golden first', true, '0 13 * * *'],
-          ['Golden second', false, '0 9 * * *'],
-        ],
+        cards: 0,
       });
     } finally {
-      mockScheduleAnswer = 'allow';
-      mockEndScheduleCard = undefined;
-      mockWhileScheduleCardUp = undefined;
       for (const id of ids.filter(Boolean))
         await invokeIpc(IPC_CHANNELS.automationsDelete, { id });
       mockBotsExperiment = undefined;
@@ -5804,6 +7038,153 @@ describe('workflow schedules (CAN-5782)', () => {
   // person's editor save of the workflow after the agent's write makes its
   // runs the person's (they may then choose plugins for a new chat), and an
   // agent's later write makes them the agent's again.
+  // CAN-8019, amended 2026-12-11: an agent binds a schedule of a workflow
+  // it wrote to a shared artifact itself, and clears it, with no editor
+  // step and no person's save of the workflow.
+  it('lets an agent keep an artifact updated from a workflow it wrote', async () => {
+    mockBotsExperiment = false;
+    const artifactId = '11111111-1111-4111-8111-111111111111';
+    const calls: string[] = [];
+    let grants = 0;
+    const client = {
+      get: ({ artifactId: id }: { artifactId: string }) => {
+        calls.push(`get:${id}`);
+        return Promise.resolve({ artifact: { id, title: 'CI cost' } });
+      },
+      grantCreate: ({
+        artifactId: id,
+        automation,
+      }: {
+        artifactId: string;
+        automation: { id: string; label: string };
+      }) => {
+        calls.push(`grant.create:${id}:${automation.label}`);
+        grants += 1;
+        return Promise.resolve({
+          id: `99999999-9999-4999-8999-${String(grants).padStart(12, '0')}`,
+          artifactId: id,
+          grantedBy: { userId: artifactId, name: 'Owner' },
+          automation,
+          createdAt: '2026-12-11T00:00:00.000Z',
+          lastUsedAt: null,
+          revokedAt: null,
+        });
+      },
+      grantRevoke: ({ grantId }: { grantId: string }) => {
+        calls.push(`grant.revoke:${grantId}`);
+        return Promise.resolve({ id: grantId });
+      },
+    } as unknown as SharedArtifactHostedClient;
+    const service = getAutomationsService();
+    service.setArtifactRepublishGrantDeps({
+      ...DEFAULT_ARTIFACT_REPUBLISH_GRANT_DEPS,
+      requireAccount: () =>
+        Promise.resolve({
+          accountId: 'golden-account',
+          credentials: { baseUrl: 'https://cloud.test', apiKey: 'key' },
+        }),
+      client: () => client,
+    });
+    const runtime = goldenWorktreeActionRuntime(world.worktreePath, {
+      chatId: 'artifact-agent-chat',
+    });
+    const resultOf = (response: unknown): Record<string, unknown> =>
+      ((response as { result?: { result?: unknown } }).result?.result ??
+        {}) as Record<string, unknown>;
+    try {
+      // The agent writes the workflow, so its markers name the agent.
+      const written = resultOf(
+        await dispatchAgentAction(
+          {
+            type: 'pipeline.create',
+            rawYaml: [
+              'pipeline:',
+              '  name: Golden artifact report',
+              '  scope: global',
+              '  on:',
+              '    dispatch: {}',
+              '  jobs:',
+              '    send:',
+              '      steps:',
+              '        - uses: builtin/send-agent-message',
+              '          with:',
+              '            text: Build the report',
+              '',
+            ].join('\n'),
+          },
+          runtime,
+        ),
+      );
+      const pipelineId =
+        (written.pipeline as { id?: string } | undefined)?.id ??
+        (written.id as string | undefined) ??
+        '';
+      expect(
+        readPipelineLocalMetadata({
+          type: 'stored',
+          source: 'user',
+          value: pipelineId,
+        }).agentAuthor,
+      ).toBeDefined();
+      const name = 'Golden artifact schedule';
+      const { schedule: when, action } = schedule(pipelineId, {});
+      const created = await dispatchAgentAction(
+        {
+          type: 'automation.create',
+          input: {
+            name,
+            schedule: when,
+            action,
+            enabled: false,
+            artifactRepublish: { artifactId },
+          },
+        },
+        runtime,
+      );
+      expect(created).toMatchObject({ isError: false });
+      const scheduleId = createdId(resultOf(created));
+      const bound = (await service.allActivities()).find(
+        (activity) => activity.id === scheduleId,
+      )?.artifactRepublish;
+      expect({
+        calls,
+        bound: bound && {
+          accountId: bound.accountId,
+          artifactId: bound.artifactId,
+          artifactTitle: bound.artifactTitle,
+        },
+      }).toEqual({
+        calls: [`get:${artifactId}`, `grant.create:${artifactId}:${name}`],
+        bound: {
+          accountId: 'golden-account',
+          artifactId,
+          artifactTitle: 'CI cost',
+        },
+      });
+      // The agent turns it off; the dropped grant is owed a revocation.
+      const cleared = await dispatchAgentAction(
+        {
+          type: 'automation.update',
+          id: scheduleId,
+          patch: { artifactRepublish: null },
+        },
+        runtime,
+      );
+      expect(cleared).toMatchObject({ isError: false });
+      expect(
+        (await service.allActivities()).find(
+          (activity) => activity.id === scheduleId,
+        )?.artifactRepublish,
+      ).toBeUndefined();
+      await service.retryGrantRevocations();
+      expect(calls.at(-1)).toBe(`grant.revoke:${bound?.grantId ?? ''}`);
+    } finally {
+      service.setArtifactRepublishGrantDeps(
+        DEFAULT_ARTIFACT_REPUBLISH_GRANT_DEPS,
+      );
+    }
+  });
+
   it("runs an agent's schedule as the person's after they save its workflow, until an agent writes again", async () => {
     const pipelineId = await savedId();
     const author = {
@@ -7477,6 +8858,1509 @@ describe('workflow schedules (CAN-5782)', () => {
         if (id && getStoredPipeline(id).success) deleteStoredPipeline(id);
     }
   });
+
+  // CAN-9833: a routine a shared Bot's Add wrote is one record, off and
+  // held: it stays a chat routine, nothing runs it, and only the person's
+  // own editor turns it on, which clears the hold and converts it.
+  it("holds a shared Bot's routine for review: one keyed record, never run or turned on by anyone but the person, converted when the person turns it on", async () => {
+    mockBotsExperiment = true;
+    const bot = await getBotRegistryStore().create({
+      name: 'Golden shared copy',
+    });
+    const service = getAutomationsService();
+    const key = { importKey: 'golden-import-01', sharedRoutineId: 'r-01' };
+    const request = {
+      name: 'Golden shared routine',
+      schedule: { kind: 'cron', expression: '0 9 * * 1', timezone: 'local' },
+      action: {
+        type: 'app_advisor_prompt',
+        botId: bot.botId,
+        prompt: 'Say hello.',
+      },
+      enabled: true,
+    } as const;
+    const add = (): ReturnType<typeof service.create> =>
+      service.create(request, {
+        agentAuthor: null,
+        sharedBotImport: key,
+        authorize: () => Promise.resolve(true),
+      });
+    const first = await add();
+    const id = first.ok ? (first.activity?.id ?? '') : '';
+    const read = async (): Promise<ScheduledActivity | undefined> =>
+      (await service.allActivities()).find((entry) => entry.id === id);
+    const errorOf = (response: unknown): unknown =>
+      (response as { error?: unknown }).error;
+    try {
+      expect(first).toMatchObject({ ok: true, created: true });
+      // A retry, a restart or a lost reply finds it by its key alone.
+      expect(await add()).toMatchObject({
+        ok: true,
+        created: false,
+        activity: { id },
+      });
+      const held = await read();
+      expect(held).toMatchObject({
+        enabled: false,
+        reviewHold: 'shared-bot',
+        sharedBotImport: key,
+        action: { type: 'app_advisor_prompt', botId: bot.botId },
+      });
+      expect(
+        (await service.allActivities()).filter(
+          (entry) => entry.sharedBotImport?.importKey === key.importKey,
+        ),
+      ).toHaveLength(1);
+      if (!held) throw new Error('No held routine.');
+      // Rule W and R: no workflow while held, and every chat run refuses.
+      expect(scheduledUserPipelineId(held)).toBeUndefined();
+      expect(refusesNativeChatDispatch(held)).toBe(true);
+      expect(
+        errorOf(await invokeIpc(IPC_CHANNELS.automationsRunNow, { id })),
+      ).toBe(REVIEW_HOLD_RUN_MESSAGE);
+      // Rule C: no agent and no Remote Control controller turns it on.
+      const agentEnable = await dispatchAgentAction(
+        { type: 'automation.update', id, patch: { enabled: true } },
+        goldenWorktreeActionRuntime(world.worktreePath, {
+          chatId: 'golden-held-agent',
+        }),
+      );
+      expect(JSON.stringify(agentEnable)).toContain(
+        REVIEW_HOLD_TURN_ON_MESSAGE,
+      );
+      expect(
+        errorOf(
+          await invokeIpcFromSender(
+            REMOTE_CONTROL_SENDER,
+            IPC_CHANNELS.automationsUpdate,
+            { id, enabled: true },
+          ),
+        ),
+      ).toBe(REVIEW_HOLD_TURN_ON_MESSAGE);
+      // It stays a chat routine until it is on.
+      expect(
+        errorOf(
+          await invokeIpc(IPC_CHANNELS.automationsUpdate, {
+            id,
+            action: {
+              type: 'worktree_prompt',
+              workspaceId: GOLDEN_WORKSPACE_ID,
+              prompt: 'Say hello.',
+            },
+          }),
+        ),
+      ).toBe(REVIEW_HOLD_ACTION_MESSAGE);
+      // The person's edit that leaves it off keeps it held, unconverted.
+      expect(
+        await invokeIpc(IPC_CHANNELS.automationsUpdate, {
+          id,
+          name: 'Golden shared routine, read',
+        }),
+      ).toMatchObject({ ok: true });
+      expect(await read()).toMatchObject({
+        enabled: false,
+        reviewHold: 'shared-bot',
+        action: { type: 'app_advisor_prompt' },
+      });
+      // The person turns it on: the hold goes in that write, and the save
+      // converts it as any chat routine.
+      expect(
+        await invokeIpc(IPC_CHANNELS.automationsUpdate, { id, enabled: true }),
+      ).toMatchObject({ ok: true });
+      const on = await read();
+      expect(on?.enabled).toBe(true);
+      expect(on?.reviewHold).toBeUndefined();
+      expect(on?.sharedBotImport).toEqual(key);
+      if (!on) throw new Error('No routine.');
+      expect(scheduledUserPipelineId(on)).toBeDefined();
+    } finally {
+      if (id) await invokeIpc(IPC_CHANNELS.automationsDelete, { id });
+    }
+  });
+
+  // CAN-9819: with the person's consent from the Add dialog, the same one
+  // keyed write saves the routine on and not held, and it converts as the
+  // form's create does. A key already there still returns it unchanged.
+  it("turns on a shared Bot's routine the person consented to in its one keyed write; a held one and a returned one are left as they are", async () => {
+    mockBotsExperiment = true;
+    const bot = await getBotRegistryStore().create({
+      name: 'Golden consented copy',
+    });
+    const service = getAutomationsService();
+    const request = (name: string) =>
+      ({
+        name,
+        schedule: { kind: 'cron', expression: '0 9 * * 1', timezone: 'local' },
+        action: {
+          type: 'app_advisor_prompt',
+          botId: bot.botId,
+          prompt: 'Say hello.',
+        },
+        enabled: false,
+      }) as const;
+    const consented = {
+      importKey: 'golden-import-02',
+      sharedRoutineId: 'r-01',
+    };
+    const notConsented = { ...consented, sharedRoutineId: 'r-02' };
+    const create = (
+      name: string,
+      key: { importKey: string; sharedRoutineId: string; turnOn?: true },
+    ): ReturnType<typeof service.create> =>
+      service.create(request(name), {
+        agentAuthor: null,
+        sharedBotImport: key,
+        authorize: () => Promise.resolve(true),
+      });
+    const ids: string[] = [];
+    const read = async (id: string): Promise<ScheduledActivity | undefined> =>
+      (await service.allActivities()).find((entry) => entry.id === id);
+    try {
+      const on = await create('Golden on', { ...consented, turnOn: true });
+      const onId = on.ok ? (on.activity?.id ?? '') : '';
+      ids.push(onId);
+      expect(on).toMatchObject({ ok: true, created: true });
+      expect(await read(onId)).toMatchObject({ enabled: true });
+      expect((await read(onId))?.reviewHold).toBeUndefined();
+      expect(await convertCreatedSharedBotRoutine(on, service)).toMatchObject({
+        ok: true,
+      });
+      const converted = await read(onId);
+      if (!converted) throw new Error('No routine.');
+      expect(scheduledUserPipelineId(converted)).toBeDefined();
+      expect(converted.sharedBotImport).toEqual(consented);
+      // A retry with the key, unticked, returns it as it is.
+      expect(await create('Golden on', consented)).toMatchObject({
+        ok: true,
+        created: false,
+        activity: { id: onId, enabled: true },
+      });
+      // Without consent: off and held, and the conversion leaves it.
+      const held = await create('Golden held', notConsented);
+      const heldId = held.ok ? (held.activity?.id ?? '') : '';
+      ids.push(heldId);
+      await convertCreatedSharedBotRoutine(held, service);
+      const stored = await read(heldId);
+      expect(stored).toMatchObject({
+        enabled: false,
+        reviewHold: 'shared-bot',
+        action: { type: 'app_advisor_prompt' },
+      });
+      // A retried consent never lifts the hold of a record already there.
+      expect(
+        await create('Golden held', { ...notConsented, turnOn: true }),
+      ).toMatchObject({ ok: true, created: false });
+      expect(await read(heldId)).toMatchObject({
+        enabled: false,
+        reviewHold: 'shared-bot',
+      });
+    } finally {
+      for (const id of ids)
+        if (id) await invokeIpc(IPC_CHANNELS.automationsDelete, { id });
+    }
+  });
+  // CAN-9529 S7b: Update rewrites a shared Bot's routine the creator changed
+  // in one write: the creator's name, schedule and prompt over the stored
+  // routine, turned off and held for review again, its id and key kept.
+  it("rewrites a shared Bot's changed routine off and held in one write, keeping the rest of it, and never turns one on", async () => {
+    mockBotsExperiment = true;
+    const bot = await getBotRegistryStore().create({
+      name: 'Golden updated copy',
+    });
+    const service = getAutomationsService();
+    const key = {
+      importKey: 'golden-import-03',
+      sharedRoutineId: 'r-01',
+      turnOn: true,
+    } as const;
+    const created = await service.create(
+      {
+        name: 'Golden routine',
+        schedule: { kind: 'cron', expression: '0 9 * * 1', timezone: 'local' },
+        action: {
+          type: 'app_advisor_prompt',
+          botId: bot.botId,
+          prompt: 'Say hello.',
+        },
+        enabled: false,
+      },
+      {
+        agentAuthor: null,
+        sharedBotImport: key,
+        authorize: () => Promise.resolve(true),
+      },
+    );
+    const id = created.ok ? (created.activity?.id ?? '') : '';
+    const read = async (): Promise<ScheduledActivity | undefined> =>
+      (await service.allActivities()).find((entry) => entry.id === id);
+    const rewrite = (
+      enabled: boolean,
+      authorize: () => Promise<boolean> = () => Promise.resolve(true),
+    ): ReturnType<typeof service.update> =>
+      service.update(
+        {
+          id,
+          name: 'Golden routine, updated',
+          schedule: {
+            kind: 'cron',
+            expression: '0 10 * * 2',
+            timezone: 'local',
+          },
+          action: {
+            type: 'app_advisor_prompt',
+            botId: bot.botId,
+            prompt: 'Say hello again.',
+          },
+          enabled,
+        },
+        authorize,
+        undefined,
+        { sharedBotUpdate: true },
+      );
+    try {
+      expect(await read()).toMatchObject({ enabled: true });
+      // Never on, and nothing written when the gate refuses.
+      expect(await rewrite(true)).toMatchObject({ ok: false });
+      expect(await rewrite(false, () => Promise.resolve(false))).toMatchObject({
+        ok: false,
+      });
+      expect(await read()).toMatchObject({
+        enabled: true,
+        name: 'Golden routine',
+      });
+      expect(await rewrite(false)).toMatchObject({ ok: true });
+      const updated = await read();
+      expect(updated).toMatchObject({
+        id,
+        name: 'Golden routine, updated',
+        enabled: false,
+        reviewHold: 'shared-bot',
+        sharedBotImport: {
+          importKey: key.importKey,
+          sharedRoutineId: key.sharedRoutineId,
+        },
+        schedule: { expression: '0 10 * * 2' },
+        action: {
+          type: 'app_advisor_prompt',
+          botId: bot.botId,
+          prompt: 'Say hello again.',
+        },
+      });
+      if (!updated) throw new Error('No routine.');
+      expect(scheduledUserPipelineId(updated)).toBeUndefined();
+      expect(refusesNativeChatDispatch(updated)).toBe(true);
+    } finally {
+      if (id) await invokeIpc(IPC_CHANNELS.automationsDelete, { id });
+    }
+  });
+
+  // CAN-9550 slice 3: a shared Bot's workflow routine, added through main's
+  // own stores and keyed create: its text saved once under a stable id as
+  // Personal and owned by its routine, which is off, held and runs it for
+  // the copy. A retry writes nothing more.
+  it("adds a shared Bot's workflow routine held for review: its pipeline saved once and owned by its routine, which runs it for the copy", async () => {
+    mockBotsExperiment = true;
+    const bot = await getBotRegistryStore().create({
+      name: 'Golden workflow copy',
+    });
+    const service = getAutomationsService();
+    const rawPipeline = [
+      'name: Golden shared digest',
+      'scope: global',
+      'on:',
+      '  dispatch:',
+      '    inputs:',
+      '      bot_id:',
+      '        type: string',
+      '        required: true',
+      'jobs:',
+      '  digest:',
+      '    steps:',
+      '      - id: start',
+      '        uses: builtin/create-bot-entry',
+      '        with:',
+      "          bot_id: '${{ inputs.bot_id }}'",
+      '          title: Digest',
+      '',
+    ].join('\n');
+    const importKey = 'golden-import-03';
+    const routine: SharedBotRoutine & {
+      action: SharedBotWorkflowRoutineAction;
+    } = {
+      id: 'r-wf-01',
+      name: 'Golden shared workflow',
+      schedule: { kind: 'cron', expression: '0 9 * * 1', timezone: 'local' },
+      action: {
+        kind: 'workflow',
+        pipeline: {
+          source: 'inline',
+          rawPipeline,
+          pipelineContentHash: createHash('sha256')
+            .update(rawPipeline, 'utf8')
+            .digest('hex'),
+        },
+        inputNames: [],
+      },
+    };
+    const install = (): Promise<boolean> =>
+      installSharedBotWorkflowRoutine(bot.botId, importKey, routine, {
+        ...sharedWorkflowStores,
+        createRoutine: createSharedBotRoutine,
+      });
+    const pipelineId = sharedWorkflowPipelineId(bot.botId, routine.id);
+    const added = async (): Promise<ScheduledActivity[]> =>
+      (await service.allActivities()).filter(
+        (entry) => entry.sharedBotImport?.importKey === importKey,
+      );
+    const errorOf = (response: unknown): unknown =>
+      (response as { error?: unknown }).error;
+    const ownerOf = (): string | undefined =>
+      readPipelineLocalMetadata({
+        type: 'stored',
+        source: 'user',
+        value: pipelineId,
+      }).ownerAutomationId;
+    let id = '';
+    try {
+      // A claim whose marker write fails is no outcome: that attempt stops
+      // unfinished, and the next one claims again.
+      const real = atomicFile.writeFileAtomicallySync;
+      const failing = jest.spyOn(atomicFile, 'writeFileAtomicallySync');
+      const failedClaim = installSharedBotWorkflowRoutine(
+        bot.botId,
+        importKey,
+        routine,
+        {
+          ...sharedWorkflowStores,
+          createRoutine: createSharedBotRoutine,
+          claimPipeline: async (key, claimed) => {
+            failing.mockImplementation((file, data, options) => {
+              if (String(file) !== getPipelineLocalMetadataFilePath())
+                return real(file, data, options);
+              throw Object.assign(new Error('ENOSPC: no space left'), {
+                code: 'ENOSPC',
+              });
+            });
+            try {
+              await sharedWorkflowStores.claimPipeline(key, claimed);
+            } finally {
+              failing.mockRestore();
+            }
+          },
+        },
+      );
+      await expect(failedClaim).rejects.toThrow(
+        "The routine's claim on its workflow wasn't recorded.",
+      );
+      id = (await added())[0]?.id ?? '';
+      expect(id).not.toBe('');
+      expect(ownerOf()).toBeUndefined();
+      expect(await install()).toBe(true);
+      const stored = getStoredPipelineBySource('user', pipelineId);
+      expect(stored.data?.rawContent).toBe(rawPipeline);
+      const [held, ...more] = await added();
+      expect(more).toEqual([]);
+      id = held?.id ?? '';
+      expect(held).toMatchObject({
+        enabled: false,
+        reviewHold: 'shared-bot',
+        sharedBotImport: { importKey, sharedRoutineId: routine.id },
+        action: {
+          type: 'worktree_pipeline',
+          pipelineId,
+          pipelineSource: 'user',
+          inputs: { bot_id: bot.botId },
+        },
+      });
+      // Owned by Personal from its save, and by its routine once claimed.
+      expect(
+        readPipelineLocalMetadata({
+          type: 'stored',
+          source: 'user',
+          value: pipelineId,
+        }),
+      ).toMatchObject({ owner: SHARED_WORKFLOW_OWNER, ownerAutomationId: id });
+      expect(
+        errorOf(await invokeIpc(IPC_CHANNELS.automationsRunNow, { id })),
+      ).toBe(REVIEW_HOLD_RUN_MESSAGE);
+      // A retry, a restart or a lost reply finds both: nothing is written.
+      expect(await install()).toBe(true);
+      expect(
+        getStoredPipelineBySource('user', pipelineId).data?.info.revision,
+      ).toBe(stored.data?.info.revision);
+      expect(await added()).toHaveLength(1);
+      // The person's toggle turns it on and lifts the hold.
+      expect(
+        await invokeIpc(IPC_CHANNELS.automationsUpdate, { id, enabled: true }),
+      ).toMatchObject({ ok: true });
+      const [on] = await added();
+      expect(on?.enabled).toBe(true);
+      expect(on?.reviewHold).toBeUndefined();
+    } finally {
+      if (id) await invokeIpc(IPC_CHANNELS.automationsDelete, { id });
+      if (getStoredPipelineBySource('user', pipelineId).data)
+        deleteStoredPipeline(pipelineId);
+    }
+  });
+});
+
+// CAN-9550 slice 3b: Update through main's real checker, over the real
+// settings, automations and pipeline stores; only the cloud read is replaced.
+describe("updating a shared Bot's workflow routines (CAN-9550)", () => {
+  const service = getAutomationsService();
+  const shareClient = jest.requireActual<typeof PublicShareClient>(
+    '../../canopy-cloud/public-share-client',
+  );
+  let botId: BotId;
+  let checker: ReturnType<typeof createMainSharedBotUpdateChecker>;
+  let share: Version;
+  /** Writes pass these points; the one numbered `stopAt` throws. */
+  let points = 0;
+  let stopAt: number | null = null;
+  let atPoint: ((label: string) => Promise<void>) | null = null;
+
+  interface Version {
+    readonly document: SharedBotDocument;
+    readonly contentHash: string;
+  }
+
+  const textOf = (title: string): string =>
+    [
+      `name: ${title}`,
+      'scope: global',
+      'on:',
+      '  dispatch:',
+      '    inputs:',
+      '      bot_id:',
+      '        type: string',
+      '        required: true',
+      'jobs:',
+      '  digest:',
+      '    steps:',
+      '      - id: start',
+      '        uses: builtin/create-bot-entry',
+      '        with:',
+      "          bot_id: '${{ inputs.bot_id }}'",
+      `          title: ${title}`,
+      '',
+    ].join('\n');
+
+  const shared = (
+    id: string,
+    name: string,
+    action: SharedBotRoutine['action'],
+  ): SharedBotRoutine => ({
+    id,
+    name,
+    schedule: { kind: 'cron', expression: '0 9 * * 1', timezone: 'local' },
+    action,
+  });
+  const workflow = (id: string, title: string): SharedBotRoutine => {
+    const rawPipeline = textOf(title);
+    return shared(id, title, {
+      kind: 'workflow',
+      pipeline: {
+        source: 'inline',
+        rawPipeline,
+        pipelineContentHash: createHash('sha256')
+          .update(rawPipeline, 'utf8')
+          .digest('hex'),
+      },
+      inputNames: [],
+    });
+  };
+  const chat = (id: string, prompt: string): SharedBotRoutine =>
+    shared(id, prompt, { kind: 'chat', prompt, plugins: [] });
+
+  async function version(
+    routines: readonly SharedBotRoutine[],
+  ): Promise<Version> {
+    const checked = await checkSharedBotDocumentInstallable({
+      version: 1,
+      id: 'bot_01m989c9m0zc6vwdz24r4730bx',
+      name: 'Shared helper',
+      description: null,
+      glyph: { kind: 'default' },
+      instructions: 'Help.',
+      plugins: [],
+      routines,
+    });
+    if (!checked.ok) throw new Error(checked.error);
+    return {
+      document: checked.document,
+      contentHash: createHash('sha256')
+        .update(serializeSharedBotForHash(checked.document))
+        .digest('hex'),
+    };
+  }
+
+  const pipelineOf = (id: string): string =>
+    sharedWorkflowPipelineId(botId, id);
+  const storedText = (id: string): string | undefined =>
+    getStoredPipelineBySource('user', pipelineOf(id)).data?.rawContent;
+  const metadataOf = (
+    id: string,
+  ): ReturnType<typeof readPipelineLocalMetadata> =>
+    readPipelineLocalMetadata({
+      type: 'stored',
+      source: 'user',
+      value: pipelineOf(id),
+    });
+  const routinesOf = async (id: string): Promise<ScheduledActivity[]> =>
+    (await service.allActivities()).filter(
+      ({ sharedBotImport, action }) =>
+        sharedBotImport?.sharedRoutineId === id &&
+        (action.type === 'worktree_pipeline'
+          ? action.pipelineId === pipelineOf(id)
+          : action.type === 'app_advisor_prompt' && action.botId === botId),
+    );
+  const only = async (id: string): Promise<ScheduledActivity> => {
+    const [routine, ...more] = await routinesOf(id);
+    if (routine === undefined || more.length > 0)
+      throw new Error(`Not one ${id}: ${more.length}`);
+    return routine;
+  };
+  const turnOn = async (id: string): Promise<void> => {
+    expect(
+      await invokeIpc(IPC_CHANNELS.automationsUpdate, { id, enabled: true }),
+    ).toMatchObject({ ok: true });
+  };
+  /** Another schedule the person made of `id`'s workflow, on. */
+  const schedule = async (id: string, sourceless = false): Promise<string> => {
+    const made = await service.create(
+      {
+        name: 'My own schedule',
+        schedule: { kind: 'cron', expression: '0 7 * * 5', timezone: 'local' },
+        action: {
+          type: 'worktree_pipeline',
+          target: { kind: 'global' },
+          pipelineId: pipelineOf(id),
+          ...(sourceless ? {} : { pipelineSource: 'user' as const }),
+          inputs: { bot_id: botId },
+        },
+        enabled: true,
+        executionContext: 'personal',
+      },
+      { agentAuthor: null },
+    );
+    if (!made.ok || !made.activity)
+      throw new Error(made.ok ? 'Not scheduled.' : made.error);
+    return made.activity.id;
+  };
+  const byId = async (id: string): Promise<ScheduledActivity | undefined> =>
+    (await service.allActivities()).find((entry) => entry.id === id);
+
+  /** A copy of `added` on this computer, its workflow routines turned on. */
+  async function copyOf(added: Version, on = true): Promise<void> {
+    mockBotsExperiment = true;
+    const bot = await getBotRegistryStore().create({
+      name: `Helper ${randomUUID().slice(0, 8)}`,
+    });
+    botId = bot.botId;
+    for (const routine of added.document.routines) {
+      const { action } = routine;
+      if (action.kind === 'workflow')
+        await installSharedBotWorkflowRoutine(
+          botId,
+          `add-${botId}`,
+          { ...routine, action },
+          { ...sharedWorkflowStores, createRoutine: createSharedBotRoutine },
+        );
+      else
+        await createSharedBotRoutine(
+          sharedRoutineCreateRequest(botId, { ...routine, action }),
+          { importKey: `add-${botId}`, sharedRoutineId: routine.id },
+        );
+      if (on && action.kind === 'workflow')
+        await turnOn((await only(routine.id)).id);
+    }
+    await updateBotSettings(botId, {
+      installedFrom: provenance(
+        botId,
+        { ...added, source: { kind: 'public', externalId: 'share-3b' } },
+        bot.name,
+        new Date('2026-12-11T00:00:00.000Z'),
+      ),
+    });
+    share = added;
+    checker = createMainSharedBotUpdateChecker();
+  }
+
+  const update = async (next: Version): Promise<string> => {
+    share = next;
+    const result = await checker.apply(botId, next.contentHash);
+    return result.status === 'refused' ? result.reason : result.status;
+  };
+  const review = async (
+    next: Version,
+  ): Promise<BotSharedUpdateDiff['routines']> => {
+    share = next;
+    const result = await checker.review(botId);
+    if (result.status !== 'ready') throw new Error(JSON.stringify(result));
+    return result.diff.routines;
+  };
+  const installedFrom = async (): Promise<BotInstalledFrom | null> =>
+    (await readBotSettings(botId)).installedFrom;
+
+  beforeAll(async () => {
+    const { registerAutomationsHandlers } =
+      await import('../../ipc/automations');
+    registerAutomationsHandlers({
+      getMainWindow: () => null,
+      getAppAdvisorWindow: () => null,
+      openAppAdvisorWindow: () =>
+        Promise.reject(new Error('No window in this golden.')),
+      ensureAppAdvisorWindow: () =>
+        Promise.reject(new Error('No window in this golden.')),
+      sendAppAdvisorWindowCommand: () => undefined,
+    });
+  });
+  beforeEach(() => {
+    points = 0;
+    stopAt = null;
+    atPoint = null;
+    jest
+      .spyOn(shareClient, 'getPublicBotShareSnapshot')
+      .mockImplementation((externalId) =>
+        Promise.resolve({
+          entity: 'bot',
+          updatedAt: '2026-12-11T00:00:00.000Z',
+          externalId,
+          bot: share.document,
+          contentHash: share.contentHash,
+          authorUsername: null,
+        }),
+      );
+    const point = async (label: string): Promise<void> => {
+      const index = points;
+      points += 1;
+      await atPoint?.(label);
+      if (index === stopAt) throw new Error(`stopped at ${label}`);
+    };
+    const real = {
+      update: service.update.bind(service),
+      create: service.create.bind(service),
+      delete: service.delete.bind(service),
+    };
+    // Only the Update's own writes pass points, not the test's.
+    jest
+      .spyOn(service, 'update')
+      .mockImplementation(async (request, authorize, context, trusted) => {
+        if (trusted?.sharedBotUpdate !== true)
+          return real.update(request, authorize, context, trusted);
+        const write = trusted.writesHeldWorkflow;
+        await point(write ? 'before rewrite' : 'before hold');
+        const answer = await real.update(request, authorize, context, {
+          ...trusted,
+          ...(write && {
+            writesHeldWorkflow: async (...args): Promise<boolean> => {
+              const wrote = await write(...args);
+              await point('text written, routine not');
+              return wrote;
+            },
+          }),
+        });
+        await point('after update');
+        return answer;
+      });
+    jest
+      .spyOn(service, 'create')
+      .mockImplementation(async (request, trusted) => {
+        const key = trusted?.sharedBotImport?.importKey;
+        if (key === undefined || key.startsWith('add-'))
+          return real.create(request, trusted);
+        await point('before create');
+        const answer = await real.create(request, trusted);
+        await point('after create');
+        return answer;
+      });
+    jest
+      .spyOn(service, 'delete')
+      .mockImplementation(async (request, authorize, ...rest) => {
+        if (authorize === undefined)
+          return real.delete(request, authorize, ...rest);
+        await point('before delete');
+        const answer = await real.delete(request, authorize, ...rest);
+        await point('after delete');
+        return answer;
+      });
+  });
+  const cleanUp = async (): Promise<void> => {
+    stopAt = null;
+    atPoint = null;
+    for (const { id, action } of await service.allActivities())
+      if (
+        (action.type === 'worktree_pipeline' &&
+          action.inputs?.bot_id === botId) ||
+        (action.type === 'app_advisor_prompt' && action.botId === botId)
+      )
+        await service.delete({
+          id,
+          workflow: action.type === 'worktree_pipeline',
+        });
+    for (const id of ['r1', 'r2', 'r3', 'r4'])
+      if (storedText(id) !== undefined) deleteStoredPipeline(pipelineOf(id));
+  };
+  afterEach(async () => {
+    await cleanUp();
+    jest.restoreAllMocks();
+    mockBotsExperiment = undefined;
+  });
+
+  const V1 = [
+    workflow('r1', 'One'),
+    workflow('r2', 'Two'),
+    workflow('r3', 'Three'),
+  ];
+  const V2 = [
+    workflow('r1', 'One again'),
+    workflow('r2', 'Two'),
+    workflow('r4', 'Four'),
+  ];
+
+  it('replaces, adds and removes workflow routines, each changed or new one off and held with every schedule of it; an unchanged one stays on', async () => {
+    const [v1, v2] = [await version(V1), await version(V2)];
+    await copyOf(v1);
+    const before = await only('r1');
+    const mine = await schedule('r1');
+    expect(await review(v2)).toEqual({
+      added: [],
+      changed: [],
+      removed: [],
+      locallyEdited: [],
+      workflows: {
+        added: ['Four'],
+        changed: ['One again'],
+        removed: ['Three'],
+        textChanged: true,
+      },
+    });
+    expect(await update(v2)).toBe('applied');
+    expect(await only('r1')).toMatchObject({
+      id: before.id,
+      name: 'One again',
+      enabled: false,
+      reviewHold: 'shared-bot',
+      action: before.action,
+    });
+    expect(storedText('r1')).toBe(textOf('One again'));
+    expect(await byId(mine)).toMatchObject({
+      name: 'My own schedule',
+      enabled: false,
+      reviewHold: 'shared-bot',
+    });
+    // It didn't come with the share, so its refusals say what did.
+    expect(
+      await invokeIpc(IPC_CHANNELS.automationsRunNow, { id: mine }),
+    ).toMatchObject({ ok: false, error: REVIEW_HOLD_OWN_RUN_MESSAGE });
+    expect(
+      await invokeIpcFromSender(
+        REMOTE_CONTROL_SENDER,
+        IPC_CHANNELS.automationsUpdate,
+        { id: mine, enabled: true },
+      ),
+    ).toMatchObject({ ok: false, error: REVIEW_HOLD_OWN_TURN_ON_MESSAGE });
+    const two = await only('r2');
+    expect(two.enabled).toBe(true);
+    expect(two.reviewHold).toBeUndefined();
+    expect(await routinesOf('r3')).toEqual([]);
+    expect(storedText('r3')).toBeUndefined();
+    const four = await only('r4');
+    expect(four).toMatchObject({ enabled: false, reviewHold: 'shared-bot' });
+    expect(storedText('r4')).toBe(textOf('Four'));
+    expect(metadataOf('r4')).toMatchObject({
+      owner: SHARED_WORKFLOW_OWNER,
+      ownerAutomationId: four.id,
+    });
+    // The version recorded has a baseline for each, so Review can tell the
+    // person's edits from the creator's.
+    const recorded = await installedFrom();
+    expect(recorded?.pendingUpdate).toBeUndefined();
+    expect(Object.keys(recorded?.copyBaseline?.routines ?? {})).toEqual([
+      'r1',
+      'r2',
+      'r4',
+    ]);
+    expect(await checker.check(botId)).toEqual({ status: 'none' });
+  });
+
+  it("Review lists a workflow routine only when Update turns it off, and the person's own schedules only when its workflow's text changes", async () => {
+    const oneText = textOf('One').replace(
+      'jobs:',
+      '      topic:\n        type: string\n        default: news\njobs:',
+    );
+    const one = (inputNames: string[]): SharedBotRoutine =>
+      shared('r1', 'One', {
+        kind: 'workflow',
+        pipeline: {
+          source: 'inline',
+          rawPipeline: oneText,
+          pipelineContentHash: createHash('sha256')
+            .update(oneText, 'utf8')
+            .digest('hex'),
+        },
+        inputNames,
+      });
+    const two = workflow('r2', 'Two');
+    await copyOf(
+      await version([one([]), two, chat('r3', 'Ask.'), chat('r4', 'Go.')]),
+    );
+    const mine = await schedule('r2');
+    // r1 only sets an input now, r2 runs the same text at another time, and
+    // r3 became a workflow the person has no schedule of.
+    const next = await version([
+      one(['topic']),
+      { ...two, schedule: { ...two.schedule, expression: '0 8 * * 1' } },
+      workflow('r3', 'Three'),
+      chat('r4', 'Go on.'),
+    ]);
+    expect(await review(next)).toEqual({
+      added: [],
+      changed: ['Go on.'],
+      removed: [],
+      locallyEdited: [],
+      workflows: {
+        added: [],
+        changed: ['Two', 'Three'],
+        removed: [],
+        textChanged: false,
+      },
+    });
+    expect(await update(next)).toBe('applied');
+    expect((await only('r1')).enabled).toBe(true);
+    expect((await byId(mine))?.enabled).toBe(true);
+    expect(await only('r2')).toMatchObject({
+      enabled: false,
+      reviewHold: 'shared-bot',
+    });
+  });
+
+  it('stopped at any automations write, no schedule that is on runs new text, and Update again finishes that version or the next one', async () => {
+    const [v1, v2] = [await version(V1), await version(V2)];
+    // r4 had another text in the stopped version, and r3 comes back.
+    const v3 = await version([
+      workflow('r1', 'One, third'),
+      workflow('r2', 'Two'),
+      workflow('r3', 'Three'),
+      workflow('r4', 'Four, third'),
+    ]);
+    const titles = async (): Promise<unknown> => {
+      const seen: Record<string, unknown> = {};
+      for (const id of ['r1', 'r2', 'r3', 'r4'])
+        seen[id] = [
+          storedText(id),
+          ...(await routinesOf(id)).map(({ name }) => name),
+        ];
+      return seen;
+    };
+    const wanted = (next: Version): unknown =>
+      Object.fromEntries(
+        ['r1', 'r2', 'r3', 'r4'].map((id) => {
+          const routine = next.document.routines.find((r) => r.id === id);
+          return [
+            id,
+            routine ? [textOf(routine.name), routine.name] : [undefined],
+          ];
+        }),
+      );
+    await copyOf(v1);
+    await schedule('r1');
+    expect(await update(v2)).toBe('applied');
+    const total = points;
+    expect(total).toBeGreaterThan(8);
+    for (const next of [v2, v3, v1])
+      for (let stop = 0; stop < total; stop += 1) {
+        await cleanUp();
+        await copyOf(v1);
+        const mine = await schedule('r1');
+        points = 0;
+        stopAt = stop;
+        expect({ stop, result: await update(v2) }).toEqual({
+          stop,
+          result: 'failed',
+        });
+        stopAt = null;
+        for (const { enabled, action } of await service.allActivities())
+          if (
+            enabled &&
+            action.type === 'worktree_pipeline' &&
+            action.pipelineId === pipelineOf('r1')
+          )
+            expect({ stop, text: storedText('r1') }).toEqual({
+              stop,
+              text: textOf('One'),
+            });
+        expect(await checker.check(botId)).toMatchObject({
+          status: 'available',
+        });
+        expect({ stop, result: await update(next) }).toEqual({
+          stop,
+          result: 'applied',
+        });
+        expect({ stop, seen: await titles() }).toEqual({
+          stop,
+          seen: wanted(next),
+        });
+        const one = await only('r1');
+        if (next !== v1) {
+          expect(one).toMatchObject({
+            enabled: false,
+            reviewHold: 'shared-bot',
+          });
+          expect((await byId(mine))?.enabled).toBe(false);
+        }
+        for (const id of ['r1', 'r4'])
+          for (const routine of await routinesOf(id))
+            expect(metadataOf(id).ownerAutomationId).toBe(routine.id);
+        expect((await only('r2')).enabled).toBe(true);
+        expect((await installedFrom())?.pendingUpdate).toBeUndefined();
+      }
+  }, 120_000);
+
+  it("a schedule turned on while Update runs keeps the old text: the Update doesn't finish, and Try again does", async () => {
+    const [v1, v2] = [await version(V1), await version(V2)];
+    await copyOf(v1);
+    const mine = await schedule('r1');
+    atPoint = async (label): Promise<void> => {
+      if (label !== 'before rewrite') return;
+      atPoint = null;
+      await turnOn(mine);
+    };
+    expect(await update(v2)).toBe('failed');
+    expect(storedText('r1')).toBe(textOf('One'));
+    expect((await byId(mine))?.enabled).toBe(true);
+    expect(await update(v2)).toBe('applied');
+    expect(storedText('r1')).toBe(textOf('One again'));
+    expect((await byId(mine))?.enabled).toBe(false);
+  });
+
+  it('marks a workflow the person edited or moved to another owner, replaces it and keeps its owner; one the creator left alone keeps the edit', async () => {
+    const [v1, v2] = [await version(V1), await version(V2)];
+    await copyOf(v1);
+    const edit = (id: string, title: string): void => {
+      const saved = saveStoredPipeline({
+        id: pipelineOf(id),
+        name: title,
+        description: 'Mine.',
+        icon: '',
+        content: parsePipelineText(textOf(title)),
+        rawContent: textOf(title),
+      });
+      expect(saved.success).toBe(true);
+    };
+    const organization = 'org:6f1c2a5e-0b7d-4c1e-9a43-2f8d6b0c7e11';
+    edit('r1', 'One, mine');
+    recordUserPipelineOwner(pipelineOf('r1'), organization);
+    edit('r2', 'Two, mine');
+    edit('r3', 'Three, mine');
+    expect((await review(v2)).locallyEdited).toEqual(['One', 'Three']);
+    expect(await update(v2)).toBe('applied');
+    expect(storedText('r1')).toBe(textOf('One again'));
+    expect(metadataOf('r1').owner).toBe(organization);
+    expect(
+      getStoredPipelineBySource('user', pipelineOf('r1')).data?.info
+        .description,
+    ).toBe('Mine.');
+    expect(storedText('r2')).toBe(textOf('Two, mine'));
+    expect((await only('r2')).enabled).toBe(true);
+    expect(storedText('r3')).toBeUndefined();
+    // After an Update that stopped: its own text is no edit, the person's is.
+    const v3 = await version(V1);
+    atPoint = (label): Promise<void> =>
+      label === 'before create' || label === 'before delete'
+        ? Promise.reject(new Error('stopped'))
+        : Promise.resolve();
+    expect(await update(v3)).toBe('failed');
+    atPoint = null;
+    recordUserPipelineOwner(pipelineOf('r1'), SHARED_WORKFLOW_OWNER);
+    expect((await review(v2)).locallyEdited).toEqual([]);
+    await service.update({ id: (await only('r1')).id, name: 'One, renamed' });
+    expect((await review(v2)).locallyEdited).toEqual(['One, renamed']);
+    edit('r1', 'One, mine again');
+    expect(await review(v2)).toMatchObject({
+      workflows: { changed: ['One again'], textChanged: true },
+      locallyEdited: ['One, renamed'],
+    });
+  });
+
+  it('a routine that changes kind is made anew before the old one goes; one the person deleted stays deleted', async () => {
+    const v1 = await version([
+      chat('r1', 'Ask.'),
+      workflow('r2', 'Two'),
+      workflow('r3', 'Three'),
+    ]);
+    const v2 = await version([
+      workflow('r1', 'One'),
+      chat('r2', 'Ask two.'),
+      workflow('r3', 'Three again'),
+    ]);
+    await copyOf(v1);
+    await service.delete({ id: (await only('r3')).id });
+    const passed: string[] = [];
+    atPoint = (label): Promise<void> => {
+      passed.push(label);
+      return Promise.resolve();
+    };
+    expect(await update(v2)).toBe('applied');
+    expect(passed).toEqual([
+      'before create',
+      'after create',
+      'before create',
+      'after create',
+      'before delete',
+      'after delete',
+      'before delete',
+      'after delete',
+    ]);
+    expect((await only('r1')).action.type).toBe('worktree_pipeline');
+    expect(storedText('r1')).toBe(textOf('One'));
+    expect(await only('r2')).toMatchObject({
+      enabled: false,
+      reviewHold: 'shared-bot',
+      action: { type: 'app_advisor_prompt', prompt: 'Ask two.' },
+    });
+    expect(storedText('r2')).toBeUndefined();
+    expect(await routinesOf('r3')).toEqual([]);
+  });
+
+  it('Review after an Update that stopped lists what the next one still turns off or deletes', async () => {
+    const v1 = await version([chat('r1', 'Ask.'), workflow('r3', 'Three')]);
+    const v2 = await version([workflow('r1', 'One'), workflow('r4', 'Four')]);
+    await copyOf(v1);
+    const beforeDelete = (label: string): Promise<void> =>
+      label === 'before delete'
+        ? Promise.reject(new Error('stopped'))
+        : Promise.resolve();
+    atPoint = beforeDelete;
+    expect(await update(v2)).toBe('failed');
+    atPoint = null;
+    // r1's workflow is here and its old chat routine isn't gone yet.
+    expect(await routinesOf('r1')).toHaveLength(2);
+    expect((await review(v2)).workflows).toEqual({
+      added: ['Four'],
+      changed: ['One'],
+      removed: ['Three'],
+      textChanged: false,
+    });
+    // r4 was never recorded as added, but the person has a schedule of it.
+    await turnOn((await only('r4')).id);
+    const mine = await schedule('r4');
+    const v3 = await version([
+      workflow('r1', 'One'),
+      workflow('r4', 'Four, third'),
+    ]);
+    expect((await review(v3)).workflows).toEqual({
+      added: [],
+      changed: ['One', 'Four, third'],
+      removed: ['Three'],
+      textChanged: true,
+    });
+    expect(await update(v3)).toBe('applied');
+    expect((await byId(mine))?.enabled).toBe(false);
+    expect(await routinesOf('r1')).toHaveLength(1);
+  });
+
+  it("a removed routine leaves its workflow to the person's own schedule; the creator's next one with that id is skipped and offered again", async () => {
+    const v1 = await version([workflow('r1', 'One')]);
+    const v2 = await version([]);
+    const v3 = await version([workflow('r1', 'One, third')]);
+    const v4 = await version([workflow('r1', 'One, fourth')]);
+    await copyOf(v1);
+    const mine = await schedule('r1');
+    const sourceless = await schedule('r1', true);
+    expect(await update(v2)).toBe('applied');
+    expect(await routinesOf('r1')).toEqual([]);
+    expect(storedText('r1')).toBe(textOf('One'));
+    expect((await byId(mine))?.enabled).toBe(true);
+    expect((await byId(sourceless))?.enabled).toBe(true);
+    expect(await update(v3)).toBe('applied');
+    expect(await routinesOf('r1')).toEqual([]);
+    expect(storedText('r1')).toBe(textOf('One'));
+    // Once the person's schedule and its workflow are gone, it installs.
+    await service.delete({ id: mine, workflow: true });
+    expect((await review(v4)).workflows.added).toEqual(['One, fourth']);
+    expect(await update(v4)).toBe('applied');
+    expect(storedText('r1')).toBe(textOf('One, fourth'));
+  });
+
+  it('a chat routine whose workflow version is skipped stays, recorded as it was', async () => {
+    await copyOf(await version([workflow('r1', 'One')]));
+    const mine = await schedule('r1');
+    expect(await update(await version([chat('r1', 'Ask.')]))).toBe('applied');
+    const before = await only('r1');
+    const recorded = (await installedFrom())?.partHashes.routines;
+    expect(await update(await version([workflow('r1', 'One, third')]))).toBe(
+      'applied',
+    );
+    expect(await only('r1')).toEqual(before);
+    expect((await installedFrom())?.partHashes.routines).toEqual(recorded);
+    expect((await byId(mine))?.enabled).toBe(true);
+    // So its removal is listed, not silent.
+    expect((await review(await version([]))).removed).toEqual(['Ask.']);
+  });
+
+  it('a routine left without its workflow gets it again, and a half-deleted document never blocks one', async () => {
+    const [v1, v2] = [await version(V1), await version(V2)];
+    await copyOf(v1);
+    deleteStoredPipeline(pipelineOf('r1'));
+    // A removal that stopped between the workflow and its routine.
+    deleteStoredPipeline(pipelineOf('r3'));
+    // What a process that died inside the store's own write leaves.
+    writeFileSync(
+      join(getUserPipelinesDir(), `${pipelineOf('r4')}.yaml`),
+      textOf('Four, from a dead write'),
+    );
+    expect(await update(v2)).toBe('applied');
+    expect(storedText('r1')).toBe(textOf('One again'));
+    expect(metadataOf('r1')).toMatchObject({
+      owner: SHARED_WORKFLOW_OWNER,
+      ownerAutomationId: (await only('r1')).id,
+    });
+    expect(storedText('r4')).toBe(textOf('Four'));
+    await only('r4');
+    expect(await routinesOf('r3')).toEqual([]);
+  });
+
+  // CAN-9550 slice 4: nothing runs a shared workflow before the person has
+  // reviewed it and turned a routine of it on.
+  describe('held for review', () => {
+    const one = (title: string): SharedBotRoutine => workflow('r1', title);
+    const made: string[] = [];
+    let executionsDir: string;
+    let runRuntime: DesktopCanopyDispatcher;
+    let parentId: string;
+    let bundled: string | undefined;
+
+    beforeAll(async () => {
+      // The steps run for real: the fixture catalog has no built-in actions.
+      bundled = process.env.CANOPY_BUNDLED_RESOURCES_DIR;
+      process.env.CANOPY_BUNDLED_RESOURCES_DIR = join(
+        process.cwd(),
+        'packages/desktop-shared/resources',
+      );
+      // Own the ledger so held-workflow execution needs no external daemon.
+      runRuntime = createDesktopRuntime({
+        operationAdapter: createCoreOperationAdapter({
+          ledgerPath: (): string =>
+            join(world.root, 'held-workflow-ledger', 'operations.sqlite'),
+        }),
+      });
+      setDesktopCanopyRuntime(runRuntime);
+      const { createElectronExecutionRuntime } =
+        await import('../../pipelines/execution-runtime');
+      executionsDir = createElectronExecutionRuntime().executionsDir;
+      service.configure({
+        getMainWindow: () => null,
+        ensureAppAdvisorWindow: () => Promise.reject(new Error('No window.')),
+        sendAppAdvisorWindowCommand: () => undefined,
+      });
+    });
+    afterAll(async () => {
+      setDesktopCanopyRuntime(runtime);
+      await runRuntime.shutdown();
+      process.env.CANOPY_BUNDLED_RESOURCES_DIR = bundled;
+    });
+    afterEach(() => {
+      for (const id of made.splice(0)) deleteStoredPipeline(id);
+    });
+
+    /** What the Run button, an agent, a hook and a schedule all call. */
+    const run = async (
+      pipelineId: string,
+      inputs: Record<string, string> = { bot_id: botId },
+    ): Promise<PipelineExecutionStartResult> => {
+      const { startPipelineExecutionFromMain } =
+        await import('../../pipelines/pipeline-handlers');
+      const pipeline = getStoredPipelineBySource('user', pipelineId).data
+        ?.content;
+      if (!pipeline) throw new Error('No workflow.');
+      return startPipelineExecutionFromMain({
+        pipeline,
+        options: {
+          pipelineId,
+          inputs,
+          scope: 'global',
+          initiationSource: 'automation',
+          executionContext: 'personal',
+        },
+        getWindow: () => null,
+      });
+    };
+    /** The person's own workflow, run by hand, with r1's as its child. */
+    const runParent = async (): Promise<ExecutionState> => {
+      const started = await run(parentId, {});
+      if (!started.success) throw new Error(started.error);
+      return waitForExecution(executionsDir, started.data.id);
+    };
+    const parentOf = async (): Promise<void> => {
+      parentId = await world.saveUserPipeline(
+        [
+          'pipeline:',
+          '  name: My own workflow',
+          '  scope: global',
+          '  on: dispatch',
+          '  jobs:',
+          '    call:',
+          '      steps:',
+          '        - id: child',
+          '          uses: builtin/run-pipeline',
+          '          with:',
+          `            pipeline: ${pipelineOf('r1')}`,
+          `            inputs: '{"bot_id":"${botId}"}'`,
+          '',
+        ].join('\n'),
+        `own-${randomUUID().slice(0, 8)}`,
+      );
+      made.push(parentId);
+    };
+    const expectHeld = async (
+      error = REVIEW_HOLD_WORKFLOW_MESSAGE,
+    ): Promise<void> => {
+      expect(await run(pipelineOf('r1'))).toEqual({ success: false, error });
+      const parent = await runParent();
+      expect(parent.status).toBe('failure');
+      expect(JSON.stringify(parent)).toContain(error);
+    };
+    const expectRuns = async (): Promise<void> => {
+      expect(await run(pipelineOf('r1'))).toMatchObject({ success: true });
+      // The child started; its step needs an app window, which isn't here.
+      expect(JSON.stringify(await runParent())).toContain(
+        '"error":"Child workflow failed"',
+      );
+    };
+    const formSave = async (
+      id: string,
+      change: Record<string, unknown>,
+    ): Promise<unknown> => {
+      const { name, schedule: at, action } = (await byId(id)) ?? {};
+      return invokeIpc(IPC_CHANNELS.automationsUpdate, {
+        id,
+        name,
+        schedule: at,
+        action,
+        ifCommand: '',
+        enabled: false,
+        ...change,
+      });
+    };
+
+    it('after Add and after an Update, its workflow runs neither directly nor as a child until the person turns a routine of it on', async () => {
+      const [v1, v2] = [
+        await version([one('One')]),
+        await version([one('Two')]),
+      ];
+      await copyOf(v1, false);
+      await parentOf();
+      await expectHeld();
+      const { id } = await only('r1');
+      expect(
+        await invokeIpc(IPC_CHANNELS.automationsRunNow, { id }),
+      ).toMatchObject({ ok: false, error: REVIEW_HOLD_RUN_MESSAGE });
+      await turnOn(id);
+      await expectRuns();
+      // Off is the person's own choice by now, not the hold.
+      await service.update({ id, enabled: false });
+      await expectRuns();
+
+      const mine = await schedule('r1');
+      expect(await update(v2)).toBe('applied');
+      await expectHeld();
+      // What a restarted app reads says the same.
+      expect(
+        reviewHeldWorkflowRefusal(
+          await new AutomationsService().allActivities(),
+          pipelineOf('r1'),
+        ),
+      ).toBe(REVIEW_HOLD_WORKFLOW_MESSAGE);
+      // Any one routine of it is enough: they run the same text.
+      await turnOn(mine);
+      await expectRuns();
+      expect((await byId(id))?.reviewHold).toBe('shared-bot');
+    }, 60_000);
+
+    it('a workflow an Add saved before it stopped is held by its id alone, and the retry finishes it', async () => {
+      const v1 = await version([one('One')]);
+      await copyOf(v1, false);
+      await parentOf();
+      const { id } = await only('r1');
+      await service.delete({ id, workflow: true });
+      const [routine] = v1.document.routines;
+      if (routine?.action.kind !== 'workflow') throw new Error('No workflow.');
+      await sharedWorkflowStores.savePipeline({
+        pipelineId: pipelineOf('r1'),
+        name: 'One',
+        rawContent: routine.action.pipeline.rawPipeline,
+      });
+      await expectHeld(REVIEW_HOLD_UNFINISHED_MESSAGE);
+      await installSharedBotWorkflowRoutine(
+        botId,
+        `add-${botId}`,
+        { ...routine, action: routine.action },
+        { ...sharedWorkflowStores, createRoutine: createSharedBotRoutine },
+      );
+      await expectHeld();
+      await turnOn((await only('r1')).id);
+      await expectRuns();
+    }, 60_000);
+
+    it('nothing but the turn-on ends the hold: no new schedule, retarget, duplicate, cloud move or delete that keeps the workflow', async () => {
+      const [v1, v2] = [
+        await version([one('One')]),
+        await version([one('Two')]),
+      ];
+      await copyOf(v1);
+      const mine = await schedule('r1');
+      await parentOf();
+      const other = await service.create({
+        name: 'My other schedule',
+        schedule: { kind: 'cron', expression: '0 8 * * 1', timezone: 'local' },
+        action: {
+          type: 'worktree_pipeline',
+          target: { kind: 'global' },
+          pipelineId: parentId,
+          pipelineSource: 'user',
+        },
+        enabled: false,
+        executionContext: 'personal',
+      });
+      const otherId = other.ok ? (other.activity?.id ?? '') : '';
+      expect(await update(v2)).toBe('applied');
+      const { id, action } = await only('r1');
+      const refused = { ok: false, error: REVIEW_HOLD_WORKFLOW_MESSAGE };
+      try {
+        await expect(schedule('r1')).rejects.toThrow(
+          REVIEW_HOLD_WORKFLOW_MESSAGE,
+        );
+        await expect(schedule('r1', true)).rejects.toThrow(
+          REVIEW_HOLD_WORKFLOW_MESSAGE,
+        );
+        expect(await formSave(otherId, { action })).toEqual(refused);
+        expect(
+          await invokeIpc(PIPELINE_CHANNELS.DUPLICATE, pipelineOf('r1')),
+        ).toEqual({ success: false, error: REVIEW_HOLD_WORKFLOW_MESSAGE });
+        expect(await service.moveScheduleToCloud(mine)).toMatchObject({
+          ok: false,
+          error: REVIEW_HOLD_MOVE_MESSAGE,
+        });
+        // The routine may go while the person's own held schedule stays.
+        expect(await service.delete({ id })).toMatchObject({ ok: true });
+        expect(await service.delete({ id: mine })).toEqual({
+          ok: false,
+          error: REVIEW_HOLD_DELETE_MESSAGE,
+        });
+        expect(await service.delete({ id: mine, keepPipeline: true })).toEqual({
+          ok: false,
+          error: REVIEW_HOLD_DELETE_MESSAGE,
+        });
+        await expectHeld();
+        // Its workflow's own Delete removes both.
+        expect(
+          await service.delete({ id: mine, workflow: true }),
+        ).toMatchObject({ ok: true });
+        expect(storedText('r1')).toBeUndefined();
+      } finally {
+        await service.delete({ id: otherId });
+      }
+    }, 60_000);
+
+    it('deletes a held workflow before its last routine, so a delete that stops leaves both', async () => {
+      await copyOf(await version([one('One')]));
+      const mine = await schedule('r1');
+      expect(await update(await version([one('Two')]))).toBe('applied');
+      const { id } = await only('r1');
+      await service.delete({ id: mine });
+      const dispatch =
+        await import('../../canopy-runtime/pipeline-definition-dispatch');
+      const stopped = jest
+        .spyOn(dispatch, 'deleteUserPipeline')
+        .mockResolvedValueOnce({ success: false, error: 'stopped' });
+      expect(await service.delete({ id })).toMatchObject({ ok: false });
+      expect(stopped).toHaveBeenCalledTimes(1);
+      expect(await byId(id)).toMatchObject({ reviewHold: 'shared-bot' });
+      expect(storedText('r1')).toBe(textOf('Two'));
+      expect(await service.delete({ id })).toMatchObject({ ok: true });
+      expect(storedText('r1')).toBeUndefined();
+      expect(await byId(id)).toBeUndefined();
+      // One that stopped once the workflow was gone is finished by a retry.
+      expect(
+        await update(await version([one('One'), workflow('r2', 'Two')])),
+      ).toBe('applied');
+      const left = await only('r2');
+      deleteStoredPipeline(pipelineOf('r2'));
+      expect(await service.delete({ id: left.id })).toMatchObject({ ok: true });
+      expect(await byId(left.id)).toBeUndefined();
+    });
+
+    it("the edit form saves a held workflow's schedules, off and held; only the switch turns one on", async () => {
+      await copyOf(await version([one('One')]));
+      const mine = await schedule('r1');
+      const sourceless = await schedule('r1', true);
+      expect(await update(await version([one('Two')]))).toBe('applied');
+      await parentOf();
+      const { id } = await only('r1');
+      const later = {
+        kind: 'cron',
+        expression: '30 6 * * 2',
+        timezone: 'local',
+      };
+      for (const held of [id, mine]) {
+        const before = await byId(held);
+        if (before?.action.type !== 'worktree_pipeline')
+          throw new Error('No workflow schedule.');
+        const inputs = { bot_id: botId, extra: 'mine' };
+        expect(
+          await formSave(held, {
+            name: 'Renamed',
+            schedule: later,
+            action: { ...before.action, inputs },
+          }),
+        ).toMatchObject({ ok: true });
+        const saved = {
+          name: 'Renamed',
+          schedule: later,
+          enabled: false,
+          reviewHold: 'shared-bot',
+          action: { ...before.action, inputs },
+        };
+        expect(await byId(held)).toMatchObject(saved);
+        // A form opened before the Update still says on.
+        for (const change of [{}, { action: undefined }])
+          expect(await formSave(held, { enabled: true, ...change })).toEqual({
+            ok: false,
+            error: REVIEW_HOLD_SAVE_MESSAGE,
+          });
+        for (const action of [
+          { ...before.action, pipelineId: parentId },
+          { ...before.action, pipelineSource: undefined },
+        ])
+          expect(await formSave(held, { action })).toEqual({
+            ok: false,
+            error: REVIEW_HOLD_WORKFLOW_ACTION_MESSAGE,
+          });
+        expect(
+          await service.update({
+            id: held,
+            action: { type: 'app_advisor_prompt', botId, prompt: 'Hello.' },
+          }),
+        ).toEqual({ ok: false, error: REVIEW_HOLD_WORKFLOW_ACTION_MESSAGE });
+        expect(await byId(held)).toMatchObject(saved);
+      }
+      // One saved with no source may name this workflow, and only this one.
+      const { action } = (await byId(sourceless)) ?? {};
+      for (const [pipelineSource, ok] of [
+        ['project', false],
+        ['user', true],
+      ])
+        expect(
+          await formSave(sourceless, { action: { ...action, pipelineSource } }),
+        ).toMatchObject({ ok });
+      await turnOn(id);
+      expect(
+        await formSave(id, { enabled: true, name: 'Again' }),
+      ).toMatchObject({ ok: true });
+      expect(await byId(id)).toMatchObject({ name: 'Again', enabled: true });
+    });
+  });
 });
 
 describe('packaged installs shared as their workflow (CAN-6455)', () => {
@@ -8167,6 +11051,131 @@ describe("Electron main's owners (CAN-6003 part B)", () => {
     for (const [channel, args, owner] of cases) {
       const fromWindow = await capture(() => invokeIpc(channel, ...args));
       expect([channel, await capture(owner)]).toEqual([channel, fromWindow]);
+    }
+  });
+
+  it('changes a shared automation audience without publishing its edited schedule or prompt', async () => {
+    const service = getAutomationsService();
+    const schedule: AutomationTrigger = {
+      kind: 'cron',
+      expression: '0 16 * * *',
+      timezone: 'local',
+    };
+    const action = {
+      type: 'app_advisor_prompt' as const,
+      prompt: 'Local v2',
+      plugins: [],
+    };
+    const name = 'Golden automation with unpublished edits';
+    const created = await service.create({
+      name,
+      action,
+      schedule,
+      enabled: false,
+    });
+    if (!created.ok) throw new Error(created.error);
+    const activity = created.activity;
+    if (!activity) throw new Error('Schedule was not created.');
+    const remoteId = randomUUID();
+    const owner = {
+      type: 'organization' as const,
+      id: randomUUID(),
+      name: 'Golden organization',
+    };
+    const updatedAt = '2026-12-10T00:00:00.000Z';
+    const share: SharedAutomationDetail = {
+      id: remoteId,
+      contentHash: 'a'.repeat(64),
+      shareScope: 'private',
+      owner: { type: 'user', id: 'golden-author', name: null },
+      createdBy: { id: 'golden-author', name: null, email: null },
+      name: 'Published v1',
+      description: '',
+      actionType: 'app_advisor_prompt',
+      triggerKind: 'cron',
+      createdAt: updatedAt,
+      updatedAt,
+      canUpdate: true,
+      canDelete: true,
+      automation: {
+        version: 1,
+        name: 'Published v1',
+        description: '',
+        hasRunCondition: false,
+        trigger: { ...schedule, expression: '0 9 * * *' },
+        action: { ...action, prompt: 'Published v1' },
+      },
+    };
+    const moved: SharedAutomationDetail = {
+      ...share,
+      shareScope: 'organization',
+      owner,
+    };
+    const link = {
+      remoteId,
+      contentHash: share.contentHash,
+      localContentHash: 'b'.repeat(64),
+      shareScope: share.shareScope,
+      sharedAt: updatedAt,
+    };
+    const capability = jest
+      .spyOn(cloudClient, 'assertCanopyCloudCapability')
+      .mockResolvedValue(undefined);
+    const cloud = jest
+      .spyOn(cloudClient, 'requestCanopyCloudJson')
+      .mockResolvedValueOnce(share)
+      .mockResolvedValueOnce(moved);
+    const destination = jest
+      .spyOn(resourceShareContext, 'assertResourceShareDestination')
+      .mockResolvedValue({ kind: 'organization', organizationId: owner.id });
+    try {
+      expect(await service.setActivityRemoteMetadata(activity.id, link)).toBe(
+        true,
+      );
+      expect(
+        await invokeIpc(IPC_CHANNELS.automationsSharedUpdate, {
+          activityId: activity.id,
+          automationId: remoteId,
+          keepsPublishedContent: true,
+          expectedContentHash: share.contentHash,
+          shareScope: 'organization',
+          organizationId: owner.id,
+          automation: { ...share.automation, name, trigger: schedule, action },
+        }),
+      ).toEqual({ ok: true, value: moved });
+      expect(
+        cloud.mock.calls.map(([path, options]) => [
+          path.split('/').at(-1),
+          options?.method ?? 'GET',
+        ]),
+      ).toEqual([
+        [remoteId, 'GET'],
+        [remoteId, 'PUT'],
+      ]);
+      const body = cloud.mock.calls[1]?.[1]?.body;
+      if (typeof body !== 'string')
+        throw new Error('Expected a JSON PUT body.');
+      expect(JSON.parse(body)).toEqual({
+        automation: share.automation,
+        expectedContentHash: share.contentHash,
+        shareScope: 'organization',
+        organizationId: owner.id,
+      });
+      expect(
+        (await service.allActivities()).find(
+          (entry) => entry.id === activity.id,
+        ),
+      ).toMatchObject({
+        name,
+        schedule: activity.schedule,
+        action: activity.action,
+        remote: { ...link, shareScope: 'organization' },
+      });
+    } finally {
+      destination.mockRestore();
+      cloud.mockRestore();
+      capability.mockRestore();
+      await service.delete({ id: activity.id });
     }
   });
 });
@@ -11367,5 +14376,1085 @@ describe('draft save promotion, interruptedUpsertConflict reconciliation, and sh
     expect(order.lastIndexOf('ack-before-commit')).toBeLessThan(
       order.indexOf('core-write-done'),
     );
+  });
+});
+
+// CAN-9466: a repository pipeline file is read contained to its project
+// pipelines directory and bounded like discovery, on every caller that holds
+// a repository path; the app's own store files keep the plain loader.
+describe('bounded project pipeline file reads (CAN-9466)', () => {
+  type DiscoveryModule = typeof ProjectPipelineDiscovery;
+  type FsPromises = typeof NodeFsPromises;
+  const actualFs = (): FsPromises =>
+    jest.requireActual<FsPromises>('node:fs/promises');
+  const BOUNDED_YAML = GOLDEN_PROJECT_PIPELINE_YAML.replace(
+    'Golden project pipeline',
+    'Golden bounded pipeline',
+  );
+  const SMALL: { maxBytes: number; maxSerializedBytes: number } = {
+    maxBytes: 4_096,
+    maxSerializedBytes: 4_096,
+  };
+  let discovery: DiscoveryModule;
+  let base: string;
+  let checkout: string;
+  let pipelinesDir: string;
+  let outsideDir: string;
+
+  const write = (name: string, text: string): string => {
+    const filePath = join(pipelinesDir, name);
+    mkdirSync(dirname(filePath), { recursive: true });
+    writeFileSync(filePath, text);
+    return filePath;
+  };
+  const refusalOf = async (read: Promise<unknown>): Promise<Error> => {
+    try {
+      await read;
+    } catch (error) {
+      if (error instanceof Error) return error;
+      throw error;
+    }
+    throw new Error('The read was expected to be refused.');
+  };
+  const reasonOf = (error: Error): string =>
+    error instanceof discovery.ProjectPipelineFileRefusal
+      ? error.reason
+      : `not a refusal: ${error.message}`;
+  /**
+   * Make the second real-path read of `target` (the loader's recheck with
+   * the file held open) report `replacement`, as a swap between the
+   * containment check and the open would.
+   */
+  const swapOnRecheck = (
+    target: string,
+    replacement: string,
+  ): jest.SpiedFunction<FsPromises['realpath']> => {
+    const original = actualFs().realpath;
+    let reads = 0;
+    return jest
+      .spyOn(actualFs(), 'realpath')
+      .mockImplementation(async (candidate, options) => {
+        if (String(candidate) === target) {
+          reads += 1;
+          if (reads === 2) return replacement;
+        }
+        return original(candidate, options);
+      });
+  };
+
+  beforeAll(async () => {
+    discovery = await import('../../pipelines/project-pipeline-discovery');
+    const { registerAutomationsHandlers } =
+      await import('../../ipc/automations');
+    registerAutomationsHandlers({
+      getMainWindow: () => null,
+      getAppAdvisorWindow: () => null,
+      // No schedule starts here, so nothing opens a window.
+      openAppAdvisorWindow: () =>
+        Promise.reject(new Error('No window in this golden.')),
+      ensureAppAdvisorWindow: () =>
+        Promise.reject(new Error('No window in this golden.')),
+      sendAppAdvisorWindowCommand: () => undefined,
+    });
+    base = join(world.root, 'can-9466');
+    checkout = join(base, 'checkout');
+    pipelinesDir = getProjectPipelinesDir(checkout);
+    outsideDir = join(base, 'outside');
+    mkdirSync(pipelinesDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+  });
+
+  afterAll(() => {
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('reads an ordinary file and a symlink inside the directory as before', async () => {
+    const filePath = write('ordinary.yaml', BOUNDED_YAML);
+    const linked = join(pipelinesDir, 'linked.yaml');
+    symlinkSync(filePath, linked);
+    const expected = parsePipelineText(BOUNDED_YAML);
+    expect(
+      await discovery.loadProjectPipelineWithinBounds(checkout, filePath),
+    ).toEqual(expected);
+    expect(
+      await discovery.loadProjectPipelineWithinBounds(checkout, linked),
+    ).toEqual(expected);
+  });
+
+  it('refuses a symlink out of the pipelines directory without naming its target', async () => {
+    const target = join(outsideDir, 'secret-target.yaml');
+    writeFileSync(target, BOUNDED_YAML);
+    const linked = join(pipelinesDir, 'escape.yaml');
+    symlinkSync(target, linked);
+    const error = await refusalOf(
+      discovery.loadProjectPipelineWithinBounds(checkout, linked),
+    );
+    expect(reasonOf(error)).toBe('outside-pipelines-directory');
+    expect(error.message).toBe(
+      'Workflow file is outside the project pipelines directory',
+    );
+    expect(error.message).not.toContain('secret-target');
+    expect(error.message).not.toContain(base);
+    if (process.platform === 'win32') return;
+    // Refused before the open: an outside FIFO is never opened, so the
+    // reason is still containment, not the file's type.
+    const outsideFifo = join(outsideDir, 'secret-fifo');
+    execFileSync('mkfifo', [outsideFifo]);
+    const fifoLink = join(pipelinesDir, 'escape-fifo.yaml');
+    symlinkSync(outsideFifo, fifoLink);
+    expect(
+      reasonOf(
+        await refusalOf(
+          discovery.loadProjectPipelineWithinBounds(checkout, fifoLink),
+        ),
+      ),
+    ).toBe('outside-pipelines-directory');
+  });
+
+  it('refuses a path outside every pipelines directory', async () => {
+    const stray = join(checkout, 'stray.yaml');
+    writeFileSync(stray, BOUNDED_YAML);
+    expect(
+      reasonOf(
+        await refusalOf(
+          discovery.loadProjectPipelineWithinBounds(checkout, stray),
+        ),
+      ),
+    ).toBe('outside-pipelines-directory');
+  });
+
+  it('refuses a pipelines directory that resolves outside the checkout', async () => {
+    const linkedCheckout = join(base, 'linked-checkout');
+    const linkedPipelines = getProjectPipelinesDir(linkedCheckout);
+    const outsideConfig = join(outsideDir, 'config');
+    mkdirSync(join(outsideConfig, 'pipelines'), { recursive: true });
+    writeFileSync(join(outsideConfig, 'pipelines', 'a.yaml'), BOUNDED_YAML);
+    mkdirSync(linkedCheckout, { recursive: true });
+    symlinkSync(outsideConfig, dirname(linkedPipelines));
+    expect(
+      reasonOf(
+        await refusalOf(
+          discovery.loadProjectPipelineWithinBounds(
+            linkedCheckout,
+            join(linkedPipelines, 'a.yaml'),
+          ),
+        ),
+      ),
+    ).toBe('outside-pipelines-directory');
+  });
+
+  (process.platform === 'win32' ? it.skip : it)(
+    'refuses a FIFO as not a file without blocking on it',
+    async () => {
+      const fifo = join(pipelinesDir, 'fifo.yaml');
+      execFileSync('mkfifo', [fifo]);
+      expect(
+        reasonOf(
+          await refusalOf(
+            discovery.loadProjectPipelineWithinBounds(checkout, fifo),
+          ),
+        ),
+      ).toBe('not-a-file');
+    },
+    10_000,
+  );
+
+  it('refuses a file over the byte bound without reading it in full', async () => {
+    const filePath = write(
+      'large.yaml',
+      `${BOUNDED_YAML}#${'x'.repeat(SMALL.maxBytes)}\n`,
+    );
+    const original = actualFs().open;
+    let bytesRead = 0;
+    jest
+      .spyOn(actualFs(), 'open')
+      .mockImplementation(async (...args: Parameters<FsPromises['open']>) => {
+        const handle = await original(...args);
+        const read = handle.read.bind(handle);
+        jest
+          .spyOn(handle, 'read')
+          .mockImplementation(async (...readArgs: Parameters<typeof read>) => {
+            const result = await read(...readArgs);
+            bytesRead += result.bytesRead;
+            return result;
+          });
+        return handle;
+      });
+    expect(
+      reasonOf(
+        await refusalOf(
+          discovery.loadProjectPipelineWithinBounds(checkout, filePath, SMALL),
+        ),
+      ),
+    ).toBe('too-large');
+    expect(bytesRead).toBeLessThanOrEqual(SMALL.maxBytes + 1);
+  });
+
+  it('refuses an alias-amplified document once parsed', async () => {
+    const levels = ['a0: &a0 ["xxxxxxxxxxxxxxxx"]'];
+    for (let level = 1; level <= 9; level += 1)
+      levels.push(
+        `a${level}: &a${level} [${Array(10)
+          .fill(`*a${level - 1}`)
+          .join(', ')}]`,
+      );
+    const filePath = write(
+      'amplified.yaml',
+      [
+        'name: Golden amplified',
+        'on: dispatch',
+        'jobs: {}',
+        'x-amplified:',
+        ...levels.map((line) => `  ${line}`),
+        '',
+      ].join('\n'),
+    );
+    expect(
+      reasonOf(
+        await refusalOf(
+          discovery.loadProjectPipelineWithinBounds(checkout, filePath),
+        ),
+      ),
+    ).toBe('too-large-when-parsed');
+  });
+
+  it('refuses a final symlink swapped in before the open', async () => {
+    const filePath = write('final.yaml', BOUNDED_YAML);
+    const swapped = join(pipelinesDir, 'final-link.yaml');
+    symlinkSync(filePath, swapped);
+    const original = actualFs().realpath;
+    let reads = 0;
+    jest
+      .spyOn(actualFs(), 'realpath')
+      .mockImplementation(async (candidate, options) => {
+        if (String(candidate) === filePath) {
+          reads += 1;
+          // The containment check sees a path that is a link by the open.
+          if (reads === 1) return swapped;
+        }
+        return original(candidate, options);
+      });
+    expect(
+      reasonOf(
+        await refusalOf(
+          discovery.loadProjectPipelineWithinBounds(checkout, filePath),
+        ),
+      ),
+    ).toBe('changed-during-read');
+  });
+
+  it('refuses a file swapped between the containment check and the open', async () => {
+    const filePath = write('held.yaml', BOUNDED_YAML);
+    const other = write('other.yaml', BOUNDED_YAML);
+    swapOnRecheck(filePath, other);
+    expect(
+      reasonOf(
+        await refusalOf(
+          discovery.loadProjectPipelineWithinBounds(checkout, filePath),
+        ),
+      ),
+    ).toBe('changed-during-read');
+  });
+
+  it('refuses a held file that its fresh real path places outside the directory', async () => {
+    const filePath = write('hardlinked.yaml', BOUNDED_YAML);
+    // The same file, so only the containment recheck can tell.
+    const outsideLink = join(outsideDir, 'hardlinked.yaml');
+    linkSync(filePath, outsideLink);
+    swapOnRecheck(filePath, outsideLink);
+    expect(
+      reasonOf(
+        await refusalOf(
+          discovery.loadProjectPipelineWithinBounds(checkout, filePath),
+        ),
+      ),
+    ).toBe('outside-pipelines-directory');
+  });
+
+  it('reports a YAML syntax error by position only', async () => {
+    const filePath = write(
+      'broken.yaml',
+      'name: [unclosed\njobs: secret-line-content\n',
+    );
+    const error = await refusalOf(
+      discovery.loadProjectPipelineWithinBounds(checkout, filePath),
+    );
+    expect(reasonOf(error)).toBe('invalid-yaml');
+    expect(error.message).toMatch(
+      /^Workflow file is not valid YAML \(line \d+, column \d+\)$/,
+    );
+    expect(error.message).not.toContain('secret-line-content');
+  });
+
+  it('closes the file on every path', async () => {
+    const original = actualFs().open;
+    const closes: jest.SpiedFunction<() => Promise<void>>[] = [];
+    jest
+      .spyOn(actualFs(), 'open')
+      .mockImplementation(async (...args: Parameters<FsPromises['open']>) => {
+        const handle = await original(...args);
+        closes.push(jest.spyOn(handle, 'close'));
+        return handle;
+      });
+    const swapped = write('closed-swapped.yaml', BOUNDED_YAML);
+    const reads: Array<[string, typeof SMALL | undefined]> = [
+      [write('closed-ordinary.yaml', BOUNDED_YAML), undefined],
+      [
+        write(
+          'closed-large.yaml',
+          `${BOUNDED_YAML}#${'x'.repeat(SMALL.maxBytes)}\n`,
+        ),
+        SMALL,
+      ],
+      [write('closed-broken.yaml', 'name: [unclosed\n'), undefined],
+      [write('closed-incomplete.yaml', 'name: Incomplete\n'), undefined],
+      [swapped, undefined],
+    ];
+    swapOnRecheck(swapped, write('closed-other.yaml', BOUNDED_YAML));
+    // Each outcome is pinned by its own case above; this one only counts
+    // that every file the loader opened was closed exactly once.
+    for (const [filePath, limits] of reads)
+      await discovery
+        .loadProjectPipelineWithinBounds(checkout, filePath, limits)
+        .catch((): void => undefined);
+    expect(closes).toHaveLength(reads.length);
+    for (const close of closes) expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  describe('each repository caller', () => {
+    const OVERSIZE_NAME = 'can-9466-oversize.yaml';
+    const OVERSIZE_ID = `project--${OVERSIZE_NAME}`;
+    const INCOMPLETE_NAME = 'can-9466-incomplete.yaml';
+    const REFUSED = 'Workflow file is too large';
+    let worktreeOversize: string;
+    let repoOversize: string;
+    let worktreeIncomplete: string;
+    const oversizeYaml = (): string =>
+      `${GOLDEN_PROJECT_PIPELINE_YAML.replace(
+        'Golden project pipeline',
+        'Golden oversize pipeline',
+      )}#${'x'.repeat(discovery.PROJECT_PIPELINE_FILE_LIMITS.maxBytes)}\n`;
+    /** No refusal or passed-through error names a path under the golden root. */
+    const expectNoPath = (value: unknown): void => {
+      const text =
+        value instanceof Error ? value.message : JSON.stringify(value);
+      expect(text).not.toContain(world.root);
+      expect(text).not.toContain(OVERSIZE_NAME);
+      expect(text).not.toContain(INCOMPLETE_NAME);
+    };
+    const runtime = (): ReturnType<typeof goldenWorktreeActionRuntime> =>
+      goldenWorktreeActionRuntime(world.worktreePath);
+
+    beforeAll(() => {
+      worktreeOversize = join(
+        getProjectPipelinesDir(world.worktreePath),
+        OVERSIZE_NAME,
+      );
+      repoOversize = join(
+        getProjectPipelinesDir(world.sourceRepo),
+        OVERSIZE_NAME,
+      );
+      worktreeIncomplete = join(
+        getProjectPipelinesDir(world.worktreePath),
+        INCOMPLETE_NAME,
+      );
+      writeFileSync(worktreeOversize, oversizeYaml());
+      writeFileSync(repoOversize, oversizeYaml());
+      writeFileSync(worktreeIncomplete, 'name: Golden incomplete\n');
+    });
+
+    afterAll(() => {
+      for (const filePath of [
+        worktreeOversize,
+        repoOversize,
+        worktreeIncomplete,
+      ])
+        rmSync(filePath, { force: true });
+    });
+
+    it('fails the IPC read of a project pipeline (row 5)', async () => {
+      const refused = await invokeIpc(PIPELINE_CHANNELS.GET, {
+        id: OVERSIZE_ID,
+        cwd: world.worktreePath,
+        filePath: worktreeOversize,
+      });
+      expect(refused).toEqual({ success: false, error: REFUSED });
+      expectNoPath(refused);
+      // A parse error the loader passes through names no path either.
+      const incomplete = await invokeIpc(PIPELINE_CHANNELS.GET, {
+        id: `project--${INCOMPLETE_NAME}`,
+        cwd: world.worktreePath,
+        filePath: worktreeIncomplete,
+      });
+      expect(incomplete).toMatchObject({ success: false });
+      expectNoPath(incomplete);
+    });
+
+    it("fails an agent's read of a project workflow (row 2)", async () => {
+      const refused = await dispatchAgentAction(
+        { type: 'pipeline.get', pipelineId: OVERSIZE_ID, includeYaml: true },
+        runtime(),
+      );
+      expect(refused).toMatchObject({
+        isError: true,
+        result: {
+          ok: false,
+          error: { code: 'validation_failed', message: REFUSED },
+        },
+      });
+      expectNoPath(refused);
+    });
+
+    it("skips the refused row in an agent's workflow list and lists the others (row 3)", async () => {
+      const listed = await dispatchAgentAction(
+        { type: 'pipeline.list' },
+        runtime(),
+      );
+      expect(listed).not.toMatchObject({ isError: true });
+      const text = JSON.stringify(listed);
+      // The good project file and a stored user row are listed; the
+      // refused project file is left out.
+      expect(text).toContain(GOLDEN_PROJECT_PIPELINE_ID);
+      expect(text).toContain(world.userPipelineId);
+      expect(text).not.toContain(OVERSIZE_ID);
+    });
+
+    it("still fails an agent's workflow list on a read failure that is not a refusal (row 3)", async () => {
+      // Fail the loader's own open of the good file: the list's earlier
+      // authorization check resolves the path too, and a failure there only
+      // filters the row out before any read.
+      const goodFile = jest
+        .requireActual<typeof NodeFs>('node:fs')
+        .realpathSync(
+          join(
+            getProjectPipelinesDir(world.worktreePath),
+            GOLDEN_PROJECT_PIPELINE_FILE,
+          ),
+        );
+      const original = actualFs().open;
+      jest
+        .spyOn(actualFs(), 'open')
+        .mockImplementation(async (...args: Parameters<FsPromises['open']>) => {
+          if (String(args[0]) === goodFile)
+            throw new Error('Plain read failure');
+          return original(...args);
+        });
+      const error = await refusalOf(
+        dispatchAgentAction({ type: 'pipeline.list' }, runtime()),
+      );
+      expect(error.message).toBe('Plain read failure');
+    });
+
+    it('fails a hook-started project workflow (row 4)', async () => {
+      const hooks = await import('../../lib/hook-pipeline');
+      const launch = (
+        id: string,
+      ): ReturnType<typeof hooks.launchHookPipeline> =>
+        hooks.launchHookPipeline({
+          identity: {
+            operationId: `can-9466-${id.replace(/[^a-z0-9]+/g, '-')}`,
+            actionIndex: 0,
+          },
+          action: { type: 'pipeline', source: 'project', id },
+          cwd: world.worktreePath,
+          projectId: GOLDEN_WORKSPACE_ID,
+          worktreeId: GOLDEN_WORKTREE_ID,
+          env: {},
+          triggerSource: {
+            kind: 'hook',
+            hook_key: 'project:pr:create',
+            hook_label: 'Review',
+            trigger_name: 'pr:create',
+            target: 'project',
+            action_index: 0,
+            triggered_at: '2026-12-08T00:00:00Z',
+          },
+          getWindow: () => null,
+        });
+      // The hook queue needs an accepting runtime and a real ledger. The
+      // production default reaches the daemon; this fixture owns its ledger
+      // so the call reaches the project-file refusal without a daemon process.
+      const hookRuntime = createDesktopRuntime({
+        operationAdapter: createCoreOperationAdapter({
+          ledgerPath: (): string =>
+            join(world.root, 'hook-ledger', 'operations.sqlite'),
+        }),
+      });
+      try {
+        const refused = await refusalOf(launch(OVERSIZE_NAME));
+        expect(refused.message).toBe(REFUSED);
+        expectNoPath(refused);
+        const incomplete = await refusalOf(launch(INCOMPLETE_NAME));
+        expectNoPath(incomplete);
+      } finally {
+        await hookRuntime.shutdown();
+      }
+    });
+
+    it('fails a Remote Control run of a project workflow (row 6)', async () => {
+      const service = await import('../../services/pipelines-service');
+      const refused = await refusalOf(
+        service.runPipeline({
+          pipelineId: OVERSIZE_ID,
+          projectId: GOLDEN_WORKSPACE_ID,
+          worktreeId: GOLDEN_WORKTREE_ID,
+        }),
+      );
+      expect(refused.message).toBe(REFUSED);
+      expectNoPath(refused);
+    });
+
+    it("makes a refusal the scheduled project workflow's error (row 1)", async () => {
+      const created = await invokeIpc(IPC_CHANNELS.automationsCreate, {
+        name: 'Golden bounded schedule',
+        schedule: {
+          kind: 'cron',
+          expression: '0 9 * * 1-5',
+          timezone: 'local',
+        },
+        action: {
+          type: 'worktree_pipeline',
+          workspaceId: GOLDEN_WORKSPACE_ID,
+          pipelineId: OVERSIZE_ID,
+          pipelineSource: 'project',
+          projectPipelineFilename: OVERSIZE_NAME,
+          pipelineName: 'Golden oversize pipeline',
+        },
+        enabled: false,
+        executionContext: 'personal',
+      });
+      expect(created).toEqual({ ok: false, error: REFUSED });
+      expectNoPath(created);
+    });
+
+    it('skips a refused file among webhook sources (row 7)', async () => {
+      const webhooks =
+        await import('../../workflow-webhooks/desktop-workflow-webhooks');
+      const listed = async (): Promise<Record<string, boolean>> =>
+        Object.fromEntries(
+          (
+            await webhooks
+              .createDesktopWorkflowWebhookPorts(() => true)
+              .listWorkflows()
+          )
+            .filter((source) => source.ref.source === 'project')
+            .map((source) => [source.ref.pipelineId, source.pipeline !== null]),
+        );
+      // Bounded discovery already leaves the oversize file out, so the
+      // refusal here is a file swapped once discovery listed it.
+      expect(await listed()).toEqual({
+        [GOLDEN_PROJECT_PIPELINE_ID]: true,
+      });
+      swapOnRecheck(
+        join(
+          getProjectPipelinesDir(world.sourceRepo),
+          GOLDEN_PROJECT_PIPELINE_FILE,
+        ),
+        write('webhook-swapped.yaml', BOUNDED_YAML),
+      );
+      expect(await listed()).toEqual({
+        [GOLDEN_PROJECT_PIPELINE_ID]: false,
+      });
+    });
+  });
+
+  // Option (a): the plain loader stays only for files the app wrote or
+  // ships. A new production caller of it is a repository read that skipped
+  // the bounds, so it fails here until it moves to the bounded loader.
+  it('keeps the plain loader to store reads', () => {
+    const mainDir = join(__dirname, '..', '..');
+    const callers: string[] = [];
+    const visit = (dir: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const entryPath = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name !== '__tests__' && entry.name !== '__scratch__')
+            visit(entryPath);
+          continue;
+        }
+        if (!/\.tsx?$/.test(entry.name) || /\.test\.tsx?$/.test(entry.name))
+          continue;
+        const lines = readFileSync(entryPath, 'utf8').split('\n');
+        lines.forEach((line, index) => {
+          if (!/\bloadProjectPipelineFromDisk\(/.test(line)) return;
+          if (/export async function loadProjectPipelineFromDisk/.test(line))
+            return;
+          // The enclosing store read, named within a few lines above.
+          const context = lines.slice(Math.max(0, index - 8), index).join('\n');
+          const reader = /loadStoredDefinition\(/.test(context)
+            ? 'loadStoredDefinition'
+            : /function loadDefinitionFromDisk\(/.test(context)
+              ? 'loadDefinitionFromDisk'
+              : 'unlisted';
+          callers.push(
+            `${relative(mainDir, entryPath).split('\\').join('/')}:${reader}`,
+          );
+        });
+      }
+    };
+    visit(mainDir);
+    expect(callers.sort()).toEqual([
+      'services/pipelines-service.ts:loadDefinitionFromDisk',
+      'services/pipelines-service.ts:loadStoredDefinition',
+    ]);
+  });
+});
+
+// CAN-9951: the run of a schedule that starts a workflow follows that
+// workflow to its end. The real executor runs each one; nothing here fakes
+// the order its end and the run's own record arrive in.
+describe('a routine run follows the workflow it started (CAN-9951)', () => {
+  const FAIL_YAML = [
+    'pipeline:',
+    '  name: Golden run fails first',
+    '  on: dispatch',
+    '  jobs:',
+    '    first:',
+    '      steps:',
+    '        - id: boom',
+    '          run: exit 3',
+    '',
+  ].join('\n');
+  const routineIds: string[] = [];
+  const pipelineIds: string[] = [];
+  let executionsDir: string;
+  let runRuntime: DesktopCanopyDispatcher;
+
+  beforeAll(async () => {
+    // Own the operation ledger so routine execution exercises the real worker
+    // without depending on an external daemon or an earlier case's runtime.
+    runRuntime = createDesktopRuntime({
+      operationAdapter: createCoreOperationAdapter({
+        ledgerPath: (): string =>
+          join(world.root, 'routine-ledger', 'operations.sqlite'),
+      }),
+    });
+    setDesktopCanopyRuntime(runRuntime);
+    const { createElectronExecutionRuntime } =
+      await import('../../pipelines/execution-runtime');
+    executionsDir = createElectronExecutionRuntime().executionsDir;
+    getAutomationsService().configure({
+      getMainWindow: () => null,
+      ensureAppAdvisorWindow: () => Promise.reject(new Error('No window.')),
+      sendAppAdvisorWindowCommand: () => undefined,
+    });
+  });
+
+  afterAll(async () => {
+    for (const id of routineIds)
+      await getAutomationsService().delete({ id, keepPipeline: true });
+    for (const id of pipelineIds) deleteStoredPipeline(id);
+    const { shutdownPipelineProcessHost } =
+      await import('../../pipelines/process-host-runner');
+    await shutdownPipelineProcessHost();
+    setDesktopCanopyRuntime(runtime);
+    await runRuntime.shutdown();
+  });
+
+  async function routine(
+    yaml: string,
+    { ifCommand, taskId }: { ifCommand?: string; taskId?: string } = {},
+  ): Promise<string> {
+    const pipelineId = await world.saveUserPipeline(
+      yaml,
+      `run-outcome-${pipelineIds.length}`,
+    );
+    pipelineIds.push(pipelineId);
+    const created = await getAutomationsService().create({
+      name: 'Run outcome',
+      enabled: false,
+      schedule: { kind: 'cron', expression: '0 9 * * *', timezone: 'local' },
+      action: {
+        type: 'worktree_pipeline',
+        workspaceId: GOLDEN_WORKSPACE_ID,
+        target: taskId ? { kind: 'task', taskId } : { kind: 'project' },
+        pipelineId,
+        pipelineSource: 'user',
+      },
+      ...(ifCommand === undefined ? {} : { ifCommand }),
+    });
+    if (!created.ok || !created.activity)
+      throw new Error(created.ok ? 'Missing routine' : created.error);
+    routineIds.push(created.activity.id);
+    return created.activity.id;
+  }
+
+  /** Run the routine now; its run and the workflow execution it started. */
+  async function start(id: string): Promise<{ runId: string; exec: string }> {
+    const response = await getAutomationsService().runNow({ id });
+    if (!response.ok || !response.run)
+      throw new Error(response.ok ? 'Missing run' : response.error);
+    const exec = response.run.result?.pipelineExecutionId;
+    if (exec === undefined)
+      throw new Error(response.run.error ?? 'No workflow was started.');
+    return { runId: response.run.id, exec };
+  }
+
+  async function runOf(
+    runId: string,
+    service = getAutomationsService(),
+  ): Promise<ScheduledActivityRun> {
+    const run = (await service.list()).recentRuns.find(
+      (entry) => entry.id === runId,
+    );
+    if (!run) throw new Error('The run is gone.');
+    return run;
+  }
+
+  async function ended(runId: string): Promise<ScheduledActivityRun> {
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      const run = await runOf(runId);
+      if (run.status !== 'running' || Date.now() > deadline) return run;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+
+  async function activity(id: string): Promise<ScheduledActivity> {
+    const found = (await getAutomationsService().list()).activities.find(
+      (entry) => entry.id === id,
+    );
+    if (!found) throw new Error('The routine is gone.');
+    return found;
+  }
+
+  async function cancel(executionId: string): Promise<void> {
+    const { cancelPipelineExecutionFromMain } =
+      await import('../../pipelines/pipeline-handlers');
+    await cancelPipelineExecutionFromMain({
+      executionId,
+      getWindow: () => null,
+    });
+  }
+
+  it('settles a workflow while daemon history reads are unavailable (CAN-9910)', async () => {
+    const archiveRoute = jest.requireMock<typeof ArchiveRoute>(
+      '../../lib/daemon-automation-run-route',
+    );
+    const offline = jest
+      .spyOn(archiveRoute, 'listAutomationRunsInDaemon')
+      .mockRejectedValue(new Error('archive daemon offline'));
+    try {
+      const id = await routine(FAIL_YAML);
+      const run = await start(id);
+      expect(await ended(run.runId)).toMatchObject({ status: 'failure' });
+      await expect(
+        getAutomationsService().listRuns({ activityId: id }),
+      ).rejects.toThrow('archive daemon offline');
+      expect(await runOf(run.runId)).toMatchObject({ status: 'failure' });
+    } finally {
+      offline.mockRestore();
+    }
+  });
+
+  it('shows failure when the first step fails, success when it succeeds', async () => {
+    const failing = await routine(FAIL_YAML);
+    const failed = await start(failing);
+    expect(await ended(failed.runId)).toMatchObject({
+      status: 'failure',
+      result: { pipelineExecutionId: failed.exec },
+    });
+    expect(await activity(failing)).toMatchObject({
+      failureCount: 1,
+      lastResult: { status: 'failure' },
+    });
+
+    const passing = await routine(SUCCESS_YAML);
+    const passed = await ended((await start(passing)).runId);
+    expect(passed).toMatchObject({ status: 'success', cancellable: false });
+    expect(passed.error).toBeUndefined();
+    expect(await activity(passing)).toMatchObject({
+      failureCount: 0,
+      lastResult: { status: 'success' },
+    });
+  });
+
+  it('takes the outcome of a workflow that ended before its run recorded it', async () => {
+    const id = await routine(FAIL_YAML);
+    interface Dispatch {
+      executeAction: (
+        this: AutomationsService,
+        ...args: unknown[]
+      ) => Promise<NonNullable<ScheduledActivityRun['result']>>;
+    }
+    const prototype = AutomationsService.prototype as unknown as Dispatch;
+    const executeAction = prototype.executeAction;
+    const settled = jest.spyOn(
+      AutomationsService.prototype,
+      'settleWorkflowRun',
+    );
+    const dispatch = jest
+      .spyOn(prototype, 'executeAction')
+      .mockImplementationOnce(async function (
+        this: AutomationsService,
+        ...args
+      ) {
+        const result = await executeAction.apply(this, args);
+        while (settled.mock.results.length === 0)
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        await settled.mock.results[0]?.value;
+        return result;
+      });
+    try {
+      expect(await getAutomationsService().runNow({ id })).toMatchObject({
+        ok: true,
+        run: { status: 'failure' },
+      });
+      expect(await activity(id)).toMatchObject({ failureCount: 1 });
+    } finally {
+      dispatch.mockRestore();
+      settled.mockRestore();
+    }
+  });
+
+  it('keeps the key of a run whose workflow failed', async () => {
+    const id = await routine(FAIL_YAML, {
+      ifCommand: `echo ${AUTOMATION_IF_CMD_IDEMPOTENCY_KEY_VAR_NAMES[0]}=can-9951`,
+    });
+    expect(await ended((await start(id)).runId)).toMatchObject({
+      status: 'failure',
+    });
+    expect(await getAutomationsService().runNow({ id })).toMatchObject({
+      ok: true,
+      run: { status: 'skipped', skipReason: 'idempotency' },
+    });
+  });
+
+  it('stays running while its workflow waits, then shows canceled', async () => {
+    const id = await routine(PAUSE_YAML);
+    const older = await start(id);
+    await waitForExecution(executionsDir, older.exec, ['paused']);
+    expect(await runOf(older.runId)).toMatchObject({
+      status: 'running',
+      cancellable: false,
+    });
+    // The waiting workflow doesn't hold the routine: it still runs and edits.
+    const newer = await start(id);
+    await waitForExecution(executionsDir, newer.exec, ['paused']);
+    expect(
+      await getAutomationsService().update({ id, name: 'Renamed' }),
+    ).toMatchObject({ ok: true });
+
+    await cancel(newer.exec);
+    expect(await ended(newer.runId)).toMatchObject({
+      status: 'canceled',
+    });
+    const latest = (await activity(id)).lastResult;
+    expect(latest).toMatchObject({
+      status: 'canceled',
+      result: { pipelineExecutionId: newer.exec },
+    });
+    // The older run ends last and shows its own outcome, but the routine's
+    // last result stays the newer run's.
+    await cancel(older.exec);
+    expect(await ended(older.runId)).toMatchObject({ status: 'canceled' });
+    expect(await activity(id)).toMatchObject({
+      failureCount: 0,
+      lastResult: latest,
+    });
+  });
+
+  it('keeps a run waiting when its end cannot be saved, and counts in start order', async () => {
+    const id = await routine(PAUSE_YAML);
+    const older = await start(id);
+    const newer = await start(id);
+    await waitForExecution(executionsDir, older.exec, ['paused']);
+    const state = await waitForExecution(executionsDir, newer.exec, ['paused']);
+    const service = getAutomationsService();
+    const write = jest
+      .spyOn(
+        AutomationsService.prototype as unknown as {
+          writeFile: () => Promise<void>;
+        },
+        'writeFile',
+      )
+      .mockRejectedValueOnce(new Error('disk full'));
+    await expect(
+      service.settleWorkflowRun(newer.exec, { ...state, status: 'failure' }),
+    ).rejects.toThrow('disk full');
+    write.mockRestore();
+    expect(await runOf(newer.runId)).toMatchObject({ status: 'running' });
+    expect(await activity(id)).toMatchObject({ failureCount: 0 });
+
+    await service.settleWorkflowRun(newer.exec, {
+      ...state,
+      status: 'failure',
+    });
+    // Only the first end counts, and an older run's success doesn't clear the
+    // failure of the run that started after it.
+    await service.settleWorkflowRun(newer.exec, {
+      ...state,
+      status: 'success',
+    });
+    await service.settleWorkflowRun(older.exec, {
+      ...state,
+      status: 'success',
+    });
+    expect(await runOf(newer.runId)).toMatchObject({ status: 'failure' });
+    expect(await runOf(older.runId)).toMatchObject({ status: 'success' });
+    expect(await activity(id)).toMatchObject({
+      failureCount: 1,
+      lastResult: { status: 'failure' },
+    });
+    await cancel(older.exec);
+    await cancel(newer.exec);
+  });
+
+  it("ends the run of a paused workflow deleted with its task's checkout", async () => {
+    const run = await start(
+      await routine(PAUSE_YAML, { taskId: GOLDEN_WORKTREE_ID }),
+    );
+    await waitForExecution(executionsDir, run.exec, ['paused']);
+    const { createElectronExecutionRuntime } =
+      await import('../../pipelines/execution-runtime');
+    const { cleanupWorktreePipelines } =
+      await import('../../pipelines/worktree-cleanup');
+    await cleanupWorktreePipelines(
+      GOLDEN_WORKSPACE_ID,
+      GOLDEN_WORKTREE_ID,
+      createElectronExecutionRuntime(),
+    );
+    expect(await ended(run.runId)).toMatchObject({ status: 'canceled' });
+  });
+
+  it('settles a run left running once the app is back', async () => {
+    const id = await routine(PAUSE_YAML);
+    const runs = [
+      await start(id),
+      await start(id),
+      await start(id),
+      await start(id),
+    ];
+    const [missed, lost, waiting, archived] = runs;
+    if (!missed || !lost || !waiting || !archived)
+      throw new Error('Missing runs');
+    for (const { exec } of runs)
+      await waitForExecution(executionsDir, exec, ['paused']);
+    await cancel(archived.exec);
+    await ended(archived.runId);
+    // Its end reaches no one: the app had quit.
+    const record = jest
+      .spyOn(AutomationsService.prototype, 'settleWorkflowRun')
+      .mockResolvedValue(undefined);
+    await cancel(missed.exec);
+    await waitForExecution(executionsDir, missed.exec, ['cancelled']);
+    rmSync(join(executionsDir, `${lost.exec}.json`));
+    record.mockRestore();
+    expect(await runOf(missed.runId)).toMatchObject({ status: 'running' });
+    // The app quit between the history's write and this file's.
+    const automationsPath = getAutomationsFilePath();
+    const stored = JSON.parse(readFileSync(automationsPath, 'utf8')) as {
+      recentRuns: Array<Record<string, unknown>>;
+    };
+    for (const row of stored.recentRuns)
+      if (row.id === archived.runId) {
+        row.status = 'running';
+        delete row.completedAt;
+      }
+    writeFileSync(automationsPath, JSON.stringify(stored));
+
+    const after: ScheduledActivityRun[] = [];
+    let failureCount: number | undefined;
+    await jest.isolateModulesAsync(async () => {
+      const { app: relaunchedApp } = await import('electron');
+      const dataRoot = jest
+        .spyOn(relaunchedApp, 'getPath')
+        .mockReturnValue(world.root);
+      const service = (
+        await import('../../automations/service')
+      ).getAutomationsService();
+      try {
+        await service.start();
+        for (const { runId } of runs) after.push(await runOf(runId, service));
+        failureCount = (await service.list()).activities.find(
+          (entry) => entry.id === id,
+        )?.failureCount;
+      } finally {
+        service.stop();
+        dataRoot.mockRestore();
+      }
+    });
+    expect(
+      after.map(({ status, error, recovered }) => [status, error, recovered]),
+    ).toEqual([
+      ['canceled', undefined, undefined],
+      ['failure', "The workflow's run record is missing.", undefined],
+      ['running', undefined, undefined],
+      ['canceled', undefined, undefined],
+    ]);
+    expect(failureCount).toBe(1);
+    await cancel(waiting.exec);
+  });
+
+  it("wakes a routine's watcher with the workflow's outcome", async () => {
+    const { getAppAdvisorWatcherService } =
+      await import('../../app-advisor/watchers');
+    const watchers = getAppAdvisorWatcherService();
+    const delivered: string[] = [];
+    watchers.configure(
+      {
+        getMainWindow: () => null,
+        getAppAdvisorWindow: () => null,
+        ensureAppAdvisorWindow: () => Promise.reject(new Error('No window.')),
+        sendAppAdvisorWindowCommand: () => undefined,
+        sendChatWindowCommand: () => false,
+        deliverWatcherMessage: (delivery) => {
+          delivered.push(delivery.hiddenContextText ?? '');
+          return Promise.resolve('submitted');
+        },
+      },
+      { deferStartupRecovery: true },
+    );
+    const eventOf = (context: string): unknown => {
+      const [, body = ''] =
+        /<canopy_watcher_event>([\s\S]*)<\/canopy_watcher_event>/.exec(
+          context,
+        ) ?? [];
+      return (JSON.parse(body) as { event?: unknown }).event;
+    };
+    try {
+      const woken = async (yaml: string): Promise<string> => {
+        const id = await routine(yaml);
+        const before = delivered.length;
+        expect(
+          await watchers.setup(
+            {
+              watchers: [
+                {
+                  trigger: 'automation_run',
+                  target: { kind: 'automation', automationId: id },
+                  label: 'Routine',
+                },
+              ],
+            },
+            {
+              projectId: GOLDEN_WORKSPACE_ID,
+              worktreeId: GOLDEN_WORKTREE_ID,
+              chatId: 'routine-watcher-chat',
+            },
+          ),
+        ).toMatchObject({ ok: true });
+        await ended((await start(id)).runId);
+        const deadline = Date.now() + 30_000;
+        while (delivered.length === before && Date.now() < deadline)
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(delivered).toHaveLength(before + 1);
+        return delivered.at(-1) ?? '';
+      };
+      expect(eventOf(await woken(FAIL_YAML))).toMatchObject({
+        status: 'failure',
+        note: 'The workflow the automation started did not succeed.',
+      });
+      expect(eventOf(await woken(SUCCESS_YAML))).toMatchObject({
+        status: 'success',
+      });
+    } finally {
+      watchers.shutdown();
+      await watchers.drain();
+    }
   });
 });

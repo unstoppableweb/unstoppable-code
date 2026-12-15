@@ -328,11 +328,6 @@ interface SaveItemParams {
   title: string;
   content: string;
   originWorktreeId?: string;
-  /**
-   * Runs before a renamed item's new file is installed, with its new ID; a
-   * failure fails the save with nothing changed (CAN-4735).
-   */
-  beforeRename?: (nextId: string) => Promise<void>;
 }
 
 async function saveItem(params: SaveItemParams): Promise<WorkspaceNoteItem> {
@@ -372,16 +367,6 @@ async function saveItem(params: SaveItemParams): Promise<WorkspaceNoteItem> {
     kind === 'prompt'
       ? `---\ntitle: ${JSON.stringify(trimmedTitle)}\ntags: []\n---\n${content}`
       : content;
-  // A requested ID with no file is a create, so it skips the rename's pre-add
-  // and its cap check; any other stat error counts as present (fails closed).
-  if (
-    renamedFromPath !== undefined &&
-    (await stat(renamedFromPath).then(
-      () => true,
-      (error: unknown) => !(isErrnoException(error) && error.code === 'ENOENT'),
-    ))
-  )
-    await params.beforeRename?.(target.id);
   // An edit the user may not make is refused before anything is written, as
   // the in-place write was (CAN-4735); no file is a create.
   if (target.absolutePath === existingAbsolutePath)
@@ -526,7 +511,6 @@ export function saveWorkspaceNote(params: {
   title: string;
   content: string;
   originWorktreeId?: string;
-  beforeRename?: (nextId: string) => Promise<void>;
 }): Promise<WorkspaceNoteItem> {
   return saveItem({
     workspaceId: params.workspaceId,
@@ -536,9 +520,6 @@ export function saveWorkspaceNote(params: {
     content: params.content,
     ...(params.originWorktreeId !== undefined
       ? { originWorktreeId: params.originWorktreeId }
-      : {}),
-    ...(params.beforeRename !== undefined
-      ? { beforeRename: params.beforeRename }
       : {}),
   });
 }
@@ -569,7 +550,6 @@ export function saveWorkspacePrompt(params: {
   title: string;
   content: string;
   originWorktreeId?: string;
-  beforeRename?: (nextId: string) => Promise<void>;
 }): Promise<WorkspacePromptItem> {
   return saveItem({
     workspaceId: params.workspaceId,
@@ -579,9 +559,6 @@ export function saveWorkspacePrompt(params: {
     content: params.content,
     ...(params.originWorktreeId !== undefined
       ? { originWorktreeId: params.originWorktreeId }
-      : {}),
-    ...(params.beforeRename !== undefined
-      ? { beforeRename: params.beforeRename }
       : {}),
   });
 }

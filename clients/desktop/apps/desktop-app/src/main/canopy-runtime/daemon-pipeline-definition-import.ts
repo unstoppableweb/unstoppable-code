@@ -1,5 +1,5 @@
 import type { CanopyClientInstructionOptions } from '@canopy/core-client';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type {
   PipelineDefinitionImportParams,
   PipelineDefinitionImportResult,

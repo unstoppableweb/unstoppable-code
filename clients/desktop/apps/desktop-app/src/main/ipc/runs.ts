@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { types } from 'node:util';
 import type { ShareOperationResult } from '@canopy/protocol/sharing';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   PUBLICATION_GRANTS,
   type CanopyCallerDescriptor,

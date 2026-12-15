@@ -4,6 +4,7 @@
 // external app error that touches nothing and records the branch git shows,
 // so confirming again names it and archives.
 import type * as IdentityTestHost from '@canopy/desktop-shared/node/w5-routed-writes/__tests__/fixtures/w5-test-commit-log-host';
+import type * as IndexWorkerRunner from '../../chat-search/index-worker-runner';
 jest.mock('node:worker_threads', () =>
   jest
     .requireActual<
@@ -11,12 +12,30 @@ jest.mock('node:worker_threads', () =>
     >('@canopy/desktop-shared/node/w5-routed-writes/__tests__/fixtures/w5-test-commit-log-host')
     .createTsxWorkerThreads(),
 );
+// No service is running: a persisted-only cleanup purges the stored records
+// itself, and a live one's purge succeeds without touching them.
 jest.mock('../../observability', () => ({
   getObservabilityService: jest.fn(() => ({
     recordAppDiagnostic: jest.fn(),
     recordUsageMetricEvent: jest.fn(),
+    purgeWorktreeData: jest.fn(() => Promise.resolve()),
   })),
+  peekObservabilityService: jest.fn(() => null),
 }));
+// The search index worker's entry is a build output (electron.vite.config.ts
+// bundles index-worker.ts as chat-search-index-worker.js), so jest runs the
+// worker from its source, through the tsx worker threads above.
+jest.mock('../../chat-search/index-worker-runner', () => {
+  const actual = jest.requireActual<typeof IndexWorkerRunner>(
+    '../../chat-search/index-worker-runner',
+  );
+  class SourceIndexWorkerRunner extends actual.ChatSearchIndexWorkerRunner {
+    constructor(dbPath: string) {
+      super(dbPath, require.resolve('../../chat-search/index-worker'));
+    }
+  }
+  return { ...actual, ChatSearchIndexWorkerRunner: SourceIndexWorkerRunner };
+});
 jest.mock('../../services/desktop-structure-signal', () => ({
   scheduleDesktopStructureChanged: jest.fn(),
 }));
@@ -51,6 +70,7 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  realpath,
   rm,
   writeFile,
 } from 'node:fs/promises';
@@ -69,6 +89,7 @@ import * as scriptExecution from '../script-execution';
 import * as scriptsService from '../../services/scripts-service';
 import {
   CoreWorktreeArchiveParamsSchema,
+  CoreWorktreeCreateParamsSchema,
   CoreWorktreeDeleteParamsSchema,
 } from '@canopy/protocol/canopy-core';
 import { registerProjectHandlers } from '../../ipc/projects';
@@ -77,10 +98,16 @@ import { removeWorkspaceTarget } from '../auto-archive';
 import * as autoArchive from '../auto-archive';
 import * as autoArchiveBranches from '../auto-archive-branches';
 import * as windowSend from '../window-send';
+import * as gitModule from '../git';
+import * as removeTreeModule from '../remove-tree-without-asar';
 import { withWorkspaceTargetAutoArchiveLease } from '../workspace-target-exclusion';
 import * as browserLifecycle from '../../browser/browser-profile-lifecycle';
 import { BrowserRetirementTimeoutError } from '../browser-retirement-deadline';
-import { warningRequiresDestructiveCleanup } from '../worktree-service';
+import {
+  archiveMultiRepoWorktree,
+  warningRequiresDestructiveCleanup,
+} from '../worktree-service';
+import { getCanopyJsonPath } from '@canopy/desktop-shared/node/lib/canopy-json';
 import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { registerWorktreeDiscardHandlers } from '../../ipc/worktree-discard';
 import { READ_ONLY_SCOPE_ERROR } from '../read-only-scope';
@@ -97,13 +124,18 @@ import {
   getWorkspaceChatTabsFilePath,
   getWorkspaceConfigPath,
   getWorkspaceIndexFilePath,
+  getW5DestructiveLifecycleDir,
+  getAgentObservabilityAuditDayFilePath,
   getWorktreeDataDir,
   getWorktreeDir,
   getWorkspaceWorktreesFilePath,
   installDesktopWorktreeRowSource,
 } from '../paths';
 import { writeChatTabsSnapshotForTests } from '../chat-tabs';
+import { closeChatSearchService } from '../../chat-search/service';
+import * as atomicFile from '@canopy/execution-engine/node/lib/atomic-file';
 import { readWorkspaceDestructiveRecoveries } from '../w5-destructive-recovery';
+import { recordWorktreeActivity } from '../worktree-observer-records';
 import { readWorkspaceWorktrees } from '../workspace-persistence';
 import {
   createDesktopRuntime,
@@ -271,8 +303,10 @@ describe('CAN-4098 worktree discard and archive revision', () => {
     uninstallRowSource = installDesktopWorktreeRowSource();
   });
 
-  afterAll(() => {
+  afterAll(async () => {
     uninstallRowSource();
+    // Also here, so a failed afterEach can't leave the index worker running.
+    await closeChatSearchService();
   });
 
   beforeEach(async () => {
@@ -296,7 +330,8 @@ describe('CAN-4098 worktree discard and archive revision', () => {
         },
       ],
     });
-    // The project's own teardown, which an archive or discard from main never runs.
+    // The project's own teardown, which an archive or discard from main runs
+    // only when the archive opts in with runTeardown (CAN-4098).
     await writeJson(getWorkspaceConfigPath(PROJECT_ID), {
       version: 1,
       type: 'single-repo',
@@ -386,6 +421,8 @@ describe('CAN-4098 worktree discard and archive revision', () => {
 
   afterEach(async () => {
     await settleDetachedWork();
+    // The search index follows this test's data dir; the next one opens its own.
+    await closeChatSearchService();
     await runtime.shutdown();
     await closeW5Store?.();
     setArchivedContainerGitIoExecutorForTests();
@@ -579,10 +616,11 @@ describe('CAN-4098 worktree discard and archive revision', () => {
 
   async function readForWire(
     row: WorktreeData,
+    workspaceId = PROJECT_ID,
   ): Promise<{ expectedRevision: number; expectedCreatedAt: string }> {
     const read = await runtime.query(
       'core.worktree.get',
-      { scope: { workspaceId: PROJECT_ID }, worktreeId: row.uuid },
+      { scope: { workspaceId }, worktreeId: row.uuid },
       { caller: WIRE },
     );
     return {
@@ -594,11 +632,12 @@ describe('CAN-4098 worktree discard and archive revision', () => {
   function archiveOnTheWire(
     row: WorktreeData,
     read: { expectedRevision: number; expectedCreatedAt: string },
+    workspaceId = PROJECT_ID,
   ): Promise<unknown> {
     return runtime.instruction(
       'core.worktree.archive',
       CoreWorktreeArchiveParamsSchema.parse({
-        scope: { workspaceId: PROJECT_ID },
+        scope: { workspaceId },
         worktreeId: row.uuid,
         ...read,
         archived: true,
@@ -607,14 +646,17 @@ describe('CAN-4098 worktree discard and archive revision', () => {
     );
   }
 
-  async function deleteOnTheWire(row: WorktreeData): Promise<unknown> {
+  async function deleteOnTheWire(
+    row: WorktreeData,
+    workspaceId = PROJECT_ID,
+  ): Promise<unknown> {
     const meta = { idempotencyKey: `removal-delete-${row.uuid}` };
     return runtime.instruction(
       'core.worktree.delete',
       CoreWorktreeDeleteParamsSchema.parse({
-        scope: { workspaceId: PROJECT_ID },
+        scope: { workspaceId },
         worktreeId: row.uuid,
-        ...(await readForWire(row)),
+        ...(await readForWire(row, workspaceId)),
         _meta: meta,
       }),
       { caller: WIRE, metadata: meta },
@@ -622,9 +664,14 @@ describe('CAN-4098 worktree discard and archive revision', () => {
   }
 
   /** Auto Delete inside the target's lease, as the sweep and an armed deletion call it. */
+  /**
+   * Auto Delete of a single-repo worktree; `revalidate` makes it the
+   * inactivity removal, which pins the row's activity it judged.
+   */
   function autoDelete(
     row: WorktreeData,
     teardown: 'error' | 'force',
+    revalidate?: () => Promise<{ deleteBranch?: boolean }>,
   ): ReturnType<typeof removeWorkspaceTarget> {
     return withWorkspaceTargetAutoArchiveLease(PROJECT_ID, row.uuid, () =>
       removeWorkspaceTarget(
@@ -635,11 +682,15 @@ describe('CAN-4098 worktree discard and archive revision', () => {
           targetId: row.uuid,
           targetName: row.displayName,
           createdAt: row.createdAt,
+          ...(row.lastTouchedAt !== undefined
+            ? { lastTouchedAt: row.lastTouchedAt }
+            : {}),
           inactivityDays: 7,
           worktree: row,
         },
         { mode: 'delete', teardown, branch: { kind: 'keep' } },
         'auto-delete',
+        revalidate,
       ),
     );
   }
@@ -1327,6 +1378,3988 @@ describe('CAN-4098 worktree discard and archive revision', () => {
         expect(effects).toEqual([]);
         expect(await exists(checkoutOf(row))).toBe(true);
         expect(await rowIds()).toContain(row.uuid);
+      },
+      TEST_TIMEOUT_MS,
+    );
+  });
+
+  describe('an app archive that opts into teardown runs it inside the archive, after admission', () => {
+    function archiveWithTeardown(
+      row: WorktreeData,
+      request: Record<string, unknown> = {},
+    ): Promise<unknown> {
+      return invoke(IPC_CHANNELS.worktreeArchive, {
+        projectId: PROJECT_ID,
+        worktreeId: row.uuid,
+        expectedCreatedAt: row.createdAt,
+        lockAfterArchive: true,
+        typedRefusal: true,
+        runTeardown: true,
+        ...request,
+      });
+    }
+
+    it(
+      'runs the teardown once, then drains live state and keeps an archive',
+      async () => {
+        const row = await createWorktree('removal/teardown-archive');
+
+        expect(await archiveWithTeardown(row)).toMatchObject({
+          success: true,
+        });
+        expect(effects).toEqual([
+          'cancel setup',
+          'run teardown',
+          'drain live state',
+        ]);
+        expect(await exists(checkoutOf(row))).toBe(false);
+        expect(await archivedIds()).toEqual([row.uuid]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      "the app's Delete (an unlocked archive) runs the teardown once before it drains",
+      async () => {
+        const row = await createWorktree('removal/teardown-delete');
+
+        expect(
+          await archiveWithTeardown(row, { lockAfterArchive: false }),
+        ).toMatchObject({ success: true });
+        expect(effects).toEqual([
+          'cancel setup',
+          'run teardown',
+          'drain live state',
+        ]);
+        expect(await exists(checkoutOf(row))).toBe(false);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'a failed teardown rejects with nothing removed and no recovery owed, and a retry archives',
+      async () => {
+        const row = await createWorktree('removal/teardown-failed');
+        failing.add('teardown');
+
+        expect(await rejectionOf(archiveWithTeardown(row))).toContain(
+          'Archive teardown failed: teardown exploded',
+        );
+        expect(effects).toEqual(['cancel setup', 'run teardown']);
+        await expectUntouched(row);
+        expect(await archivedIds()).toEqual([]);
+
+        failing.clear();
+        effects.length = 0;
+        expect(await archiveWithTeardown(row)).toMatchObject({
+          success: true,
+        });
+        expect(effects).toEqual([
+          'cancel setup',
+          'run teardown',
+          'drain live state',
+        ]);
+        expect(await exists(checkoutOf(row))).toBe(false);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'an archive refused by a split claim runs no teardown',
+      async () => {
+        const row = await createWorktree('removal/teardown-split');
+
+        expect(
+          await rejectionOf(
+            withSplitClaim(row, () => archiveWithTeardown(row)),
+          ),
+        ).toContain('reserved by an active project split');
+        expect(effects).toEqual([]);
+        await expectUntouched(row);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'an archive refused because the branch changed since confirmation runs no teardown',
+      async () => {
+        const row = await createWorktree('removal/teardown-confirmed');
+        git(checkoutOf(row), ['branch', '-m', 'removal/teardown-moved']);
+
+        expect(
+          await refusalOf(
+            archiveWithTeardown(row, {
+              expectedBranchName: 'removal/teardown-confirmed',
+            }),
+          ),
+        ).toMatchObject({ code: 'external.worktree_branch_changed' });
+        expect(effects).toEqual([]);
+        await expectUntouched(row);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'an archive of another incarnation runs no teardown and removes nothing',
+      async () => {
+        const row = await createWorktree('removal/teardown-incarnation');
+
+        expect(
+          await rejectionOf(
+            archiveWithTeardown(row, {
+              expectedCreatedAt: '2000-01-01T00:00:00.000Z',
+            }),
+          ),
+        ).toContain('changed after archive was requested');
+        expect(effects).toEqual([]);
+        await expectUntouched(row);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'a malformed opt-in is refused before any effect',
+      async () => {
+        const row = await createWorktree('removal/teardown-malformed');
+
+        expect(
+          await rejectionOf(archiveWithTeardown(row, { runTeardown: 'yes' })),
+        ).toContain('Invalid runTeardown');
+        expect(effects).toEqual([]);
+        await expectUntouched(row);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      "the multi-repo channel runs each member's teardown between the root scripts, then archives",
+      async () => {
+        const MEMBERS = 'members-archive';
+        await mkdir(path.join(root, 'api'));
+        await mkdir(path.join(root, 'web'));
+        const api = createRepository(path.join(root, 'api'));
+        const web = createRepository(path.join(root, 'web'));
+        const teardown = { teardown: 'echo down' };
+        await writeJson(getWorkspaceIndexFilePath(), {
+          version: 1,
+          workspaces: [
+            {
+              id: MEMBERS,
+              name: 'Members',
+              type: 'multi-repo',
+              color: 'blue',
+              collapsed: false,
+              order: 0,
+            },
+          ],
+        });
+        await writeJson(getWorkspaceConfigPath(MEMBERS), {
+          version: 1,
+          type: 'multi-repo',
+          repos: [
+            { id: 'api', name: 'api', repoPath: api, scripts: teardown },
+            { id: 'web', name: 'web', repoPath: web, scripts: teardown },
+          ],
+          scripts: {
+            'before-teardown': 'echo before',
+            'after-teardown': 'echo after',
+          },
+        });
+        const created = recordOf(
+          await invoke(IPC_CHANNELS.workspaceCreateWorktree, {
+            workspaceId: MEMBERS,
+            branchName: 'topic',
+          }),
+        );
+        await settleDetachedWork();
+        const worktreeId = String(created.id);
+        const row = (await readWorkspaceWorktrees(MEMBERS)).find(
+          (entry) => entry.uuid === worktreeId,
+        );
+        if (!row) throw new Error(`No persisted row for ${worktreeId}`);
+        effects.length = 0;
+
+        expect(
+          await invoke(IPC_CHANNELS.workspaceArchiveWorktree, {
+            workspaceId: MEMBERS,
+            worktreeId,
+            expectedCreatedAt: row.createdAt,
+            lockAfterArchive: true,
+            typedRefusal: true,
+            runTeardown: true,
+          }),
+        ).toMatchObject({ success: true });
+        expect(effects.slice(0, 2)).toEqual([
+          'cancel setup',
+          'run before-teardown',
+        ]);
+        expect(effects.slice(2, 4).sort()).toEqual([
+          'run teardown api',
+          'run teardown web',
+        ]);
+        expect(effects.slice(4)).toEqual([
+          'run after-teardown',
+          'drain live state',
+        ]);
+        expect(await exists(getWorktreeDir(MEMBERS, worktreeId))).toBe(false);
+        expect(
+          (await listArchivedContainerManifests(MEMBERS)).map(
+            (manifest) => manifest.originalWorktree?.uuid ?? manifest.id,
+          ),
+        ).toEqual([worktreeId]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+  });
+
+  /** The audit day file a persisted-only observability purge reads. */
+  const auditDayFile = (): string =>
+    getAgentObservabilityAuditDayFilePath('2026-01-01');
+
+  /** One agent audit entry per worktree, as a chat turn there records it. */
+  async function seedObservability(
+    workspaceId: string,
+    rows: readonly WorktreeData[],
+  ): Promise<void> {
+    await mkdir(path.dirname(auditDayFile()), { recursive: true });
+    await writeFile(
+      auditDayFile(),
+      rows
+        .map(
+          (row) =>
+            `${JSON.stringify({
+              id: `audit-${row.uuid}`,
+              eventType: 'worktree_chat',
+              startedAt: '2026-01-01T00:00:00.000Z',
+              projectId: workspaceId,
+              worktreeId: row.uuid,
+            })}\n`,
+        )
+        .join(''),
+    );
+  }
+
+  /** Whether the worktree's seeded audit entry is still stored. */
+  async function observabilityKept(row: WorktreeData): Promise<boolean> {
+    return ((await contentsOf(auditDayFile())) ?? '').includes(row.uuid);
+  }
+
+  // The D1a and D1b traces' answers: ids, times, hashes and generated names
+  // differ per run, also inside an error's serialized copy.
+  const VOLATILE =
+    /(\\?")(operationId|createdAt|displayName|confirmation|revision|referenceId|occurredAt)\1:(?:\1[^"\\]*\1|\d+)/g;
+
+  // CAN-4737 D1a: the single-repo archive and delete, pinned as a trace before
+  // their orchestration moves into core-runtime. Each row records the journal
+  // phases in order, the setup cancel, teardown runs and drain, the window
+  // broadcasts, the answer and what is left; the move must leave every trace
+  // unchanged. The expected traces were captured from the path before the move.
+  describe('CAN-4737 D1a: a single-repo removal keeps its trace when its orchestration moves into core', () => {
+    interface RemovalTrace {
+      journal: string[];
+      effects: string[];
+      broadcasts: string[];
+      answer: unknown;
+      left: {
+        checkout: boolean;
+        row: boolean;
+        archived: boolean;
+        branch: boolean;
+        journal: boolean;
+        /** Its seeded observability audit entry is still stored. */
+        observability: boolean;
+      };
+    }
+    const journal: string[] = [];
+    const broadcasts: string[] = [];
+
+    beforeEach(() => {
+      journal.length = 0;
+      broadcasts.length = 0;
+      // Every journal write records each step's intent and completion. Each
+      // phase is listed once, in intent order (the lifecycle queues intents),
+      // with its latest state: concurrent steps such as the sidecar cleanups
+      // complete in any order.
+      const positions = new Map<string, number>();
+      const write = atomicFile.writeFileAtomically;
+      spies.push(
+        jest
+          .spyOn(atomicFile, 'writeFileAtomically')
+          .mockImplementation((filePath, data, options) => {
+            if (
+              String(filePath).startsWith(getW5DestructiveLifecycleDir()) &&
+              typeof data === 'string'
+            ) {
+              const record = JSON.parse(data) as {
+                operationId: string;
+                operation: string;
+                steps: { phase: string; state: string }[];
+              };
+              for (const step of record.steps) {
+                const phase = step.phase.startsWith('child:')
+                  ? 'child'
+                  : step.phase;
+                const key = `${record.operationId} ${step.phase}`;
+                const entry = `${record.operation} ${phase} ${step.state}`;
+                const at = positions.get(key);
+                if (at === undefined) {
+                  positions.set(key, journal.length);
+                  journal.push(entry);
+                } else journal[at] = entry;
+              }
+            }
+            return write(filePath, data, options);
+          }),
+        jest
+          .spyOn(windowSend, 'sendToAllWindows')
+          .mockImplementation((channel: string) => {
+            broadcasts.push(channel);
+          }),
+      );
+    });
+
+    function branchExists(name: string): boolean {
+      try {
+        git(repo, ['show-ref', '--verify', '--quiet', `refs/heads/${name}`]);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    /** The answer, with the row's id and the test root made stable. */
+    function stable(value: unknown, row: WorktreeData): unknown {
+      return JSON.parse(
+        JSON.stringify(value)
+          .split(row.uuid)
+          .join('<worktree>')
+          .split(root)
+          .join('<root>')
+          .replace(
+            VOLATILE,
+            (_match, quote: string, key: string) =>
+              `${quote}${key}${quote}:${quote}<${key}>${quote}`,
+          ),
+      ) as unknown;
+    }
+
+    async function traceOf(
+      row: WorktreeData,
+      branch: string,
+      removal: () => Promise<unknown>,
+    ): Promise<RemovalTrace> {
+      const answer = await removal().then(
+        (value: unknown) => ({ resolved: value }),
+        (error: unknown) => ({
+          rejected: error instanceof Error ? error.message : String(error),
+        }),
+      );
+      await settleDetachedWork();
+      return {
+        journal: [...journal],
+        effects: [...effects],
+        broadcasts: [...broadcasts],
+        answer: stable(answer, row),
+        left: {
+          checkout: await exists(checkoutOf(row)),
+          row: (await rowIds()).includes(row.uuid),
+          archived: (await archivedIds()).includes(row.uuid),
+          branch: branchExists(branch),
+          journal: (await journalOf(row)) !== null,
+          observability: await observabilityKept(row),
+        },
+      };
+    }
+
+    function archiveFromApp(
+      row: WorktreeData,
+      request: Record<string, unknown> = {},
+    ): Promise<unknown> {
+      return invoke(IPC_CHANNELS.worktreeArchive, {
+        projectId: PROJECT_ID,
+        worktreeId: row.uuid,
+        expectedCreatedAt: row.createdAt,
+        lockAfterArchive: true,
+        typedRefusal: true,
+        ...request,
+      });
+    }
+
+    const TRACES: Record<string, RemovalTrace> = {
+      'an app archive with its teardown': {
+        journal: [
+          'worktree-archive teardown-script done',
+          'worktree-archive live-state-teardown done',
+          'worktree-archive retained-payload-capture done',
+          'worktree-archive git-capture done',
+          'worktree-archive provider-capture done',
+          'worktree-archive checkout-quarantine done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive quarantine-directory-removal done',
+          'worktree-archive branch-deletion done',
+          'worktree-archive pipeline-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive retained-manifest-commit done',
+          'worktree-archive browser-retirement done',
+          'worktree-archive git-capture-completion done',
+          'worktree-archive sidecar-cleanup done',
+          'worktree-archive sidecar:chat state done',
+          'worktree-archive sidecar:chat search index done',
+          'worktree-archive sidecar:worktree summary done',
+          'worktree-archive sidecar:entry cost done',
+          'worktree-archive sidecar:attachments done',
+          'worktree-archive sidecar:workflow assistant scopes done',
+          'worktree-archive sidecar:browser tab state done',
+          'worktree-archive sidecar:code graph engine done',
+          'worktree-archive sidecar:legacy review chats done',
+          'worktree-archive sidecar:tracked plans done',
+          'worktree-archive sidecar:detected plans done',
+          'worktree-archive sidecar:script run logs done',
+          'worktree-archive sidecar:split map done',
+          'worktree-archive sidecar:hook run logs done',
+          'worktree-archive sidecar:chat plugin state done',
+          'worktree-archive sidecar:agent observability records done',
+          'worktree-archive sidecar:worktree metadata done',
+          'worktree-archive compatibility-symlinks done',
+          'worktree-archive canonical-row-removal done',
+          'worktree-archive deferred-browser-retirement done',
+          'worktree-archive watcher-commit done',
+          'worktree-archive temporary-workspace-cleanup done',
+        ],
+        effects: ['cancel setup', 'run teardown', 'drain live state'],
+        broadcasts: [
+          'archived-containers:changed',
+          'archived-containers:changed',
+        ],
+        answer: {
+          resolved: {
+            status: 'archived',
+            success: true,
+            warnings: [],
+          },
+        },
+        left: {
+          checkout: false,
+          row: false,
+          archived: true,
+          branch: false,
+          journal: true,
+          observability: true,
+        },
+      },
+      "the app's Delete": {
+        journal: [
+          'worktree-archive live-state-teardown done',
+          'worktree-archive retained-payload-capture done',
+          'worktree-archive git-capture done',
+          'worktree-archive provider-capture done',
+          'worktree-archive checkout-quarantine done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive quarantine-directory-removal done',
+          'worktree-archive branch-deletion done',
+          'worktree-archive pipeline-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive retained-manifest-commit done',
+          'worktree-archive browser-retirement done',
+          'worktree-archive git-capture-completion done',
+          'worktree-archive sidecar-cleanup done',
+          'worktree-archive sidecar:chat state done',
+          'worktree-archive sidecar:chat search index done',
+          'worktree-archive sidecar:worktree summary done',
+          'worktree-archive sidecar:entry cost done',
+          'worktree-archive sidecar:attachments done',
+          'worktree-archive sidecar:workflow assistant scopes done',
+          'worktree-archive sidecar:browser tab state done',
+          'worktree-archive sidecar:code graph engine done',
+          'worktree-archive sidecar:legacy review chats done',
+          'worktree-archive sidecar:tracked plans done',
+          'worktree-archive sidecar:detected plans done',
+          'worktree-archive sidecar:script run logs done',
+          'worktree-archive sidecar:split map done',
+          'worktree-archive sidecar:hook run logs done',
+          'worktree-archive sidecar:chat plugin state done',
+          'worktree-archive sidecar:agent observability records done',
+          'worktree-archive sidecar:worktree metadata done',
+          'worktree-archive compatibility-symlinks done',
+          'worktree-archive canonical-row-removal done',
+          'worktree-archive deferred-browser-retirement done',
+          'worktree-archive watcher-commit done',
+          'worktree-archive temporary-workspace-cleanup done',
+        ],
+        effects: ['drain live state'],
+        broadcasts: [
+          'archived-containers:changed',
+          'archived-containers:changed',
+        ],
+        answer: {
+          resolved: {
+            status: 'archived',
+            success: true,
+            warnings: [],
+          },
+        },
+        left: {
+          checkout: false,
+          row: false,
+          archived: true,
+          branch: true,
+          journal: true,
+          observability: true,
+        },
+      },
+      "the app's Delete with its branch": {
+        journal: [
+          'worktree-archive live-state-teardown done',
+          'worktree-archive retained-payload-capture done',
+          'worktree-archive git-capture done',
+          'worktree-archive provider-capture done',
+          'worktree-archive checkout-quarantine done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive quarantine-directory-removal done',
+          'worktree-archive branch-deletion done',
+          'worktree-archive pipeline-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive retained-manifest-commit done',
+          'worktree-archive browser-retirement done',
+          'worktree-archive git-capture-completion done',
+          'worktree-archive sidecar-cleanup done',
+          'worktree-archive sidecar:chat state done',
+          'worktree-archive sidecar:chat search index done',
+          'worktree-archive sidecar:worktree summary done',
+          'worktree-archive sidecar:entry cost done',
+          'worktree-archive sidecar:attachments done',
+          'worktree-archive sidecar:workflow assistant scopes done',
+          'worktree-archive sidecar:browser tab state done',
+          'worktree-archive sidecar:code graph engine done',
+          'worktree-archive sidecar:legacy review chats done',
+          'worktree-archive sidecar:tracked plans done',
+          'worktree-archive sidecar:detected plans done',
+          'worktree-archive sidecar:script run logs done',
+          'worktree-archive sidecar:split map done',
+          'worktree-archive sidecar:hook run logs done',
+          'worktree-archive sidecar:chat plugin state done',
+          'worktree-archive sidecar:agent observability records done',
+          'worktree-archive sidecar:worktree metadata done',
+          'worktree-archive compatibility-symlinks done',
+          'worktree-archive canonical-row-removal done',
+          'worktree-archive deferred-browser-retirement done',
+          'worktree-archive watcher-commit done',
+          'worktree-archive temporary-workspace-cleanup done',
+        ],
+        effects: ['drain live state'],
+        broadcasts: [
+          'archived-containers:changed',
+          'archived-containers:changed',
+        ],
+        answer: {
+          resolved: {
+            status: 'archived',
+            success: true,
+            warnings: [],
+          },
+        },
+        left: {
+          checkout: false,
+          row: false,
+          archived: true,
+          branch: false,
+          journal: true,
+          observability: true,
+        },
+      },
+      "the wire's archive": {
+        journal: [
+          'worktree-archive live-state-teardown done',
+          'worktree-archive retained-payload-capture done',
+          'worktree-archive git-capture done',
+          'worktree-archive provider-capture done',
+          'worktree-archive checkout-quarantine done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive quarantine-directory-removal done',
+          'worktree-archive branch-deletion done',
+          'worktree-archive pipeline-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive retained-manifest-commit done',
+          'worktree-archive browser-retirement done',
+          'worktree-archive git-capture-completion done',
+          'worktree-archive sidecar-cleanup done',
+          'worktree-archive sidecar:chat state done',
+          'worktree-archive sidecar:chat search index done',
+          'worktree-archive sidecar:worktree summary done',
+          'worktree-archive sidecar:entry cost done',
+          'worktree-archive sidecar:attachments done',
+          'worktree-archive sidecar:workflow assistant scopes done',
+          'worktree-archive sidecar:browser tab state done',
+          'worktree-archive sidecar:code graph engine done',
+          'worktree-archive sidecar:legacy review chats done',
+          'worktree-archive sidecar:tracked plans done',
+          'worktree-archive sidecar:detected plans done',
+          'worktree-archive sidecar:script run logs done',
+          'worktree-archive sidecar:split map done',
+          'worktree-archive sidecar:hook run logs done',
+          'worktree-archive sidecar:chat plugin state done',
+          'worktree-archive sidecar:agent observability records done',
+          'worktree-archive sidecar:worktree metadata done',
+          'worktree-archive compatibility-symlinks done',
+          'worktree-archive canonical-row-removal done',
+          'worktree-archive deferred-browser-retirement done',
+          'worktree-archive watcher-commit done',
+          'worktree-archive temporary-workspace-cleanup done',
+        ],
+        effects: ['drain live state'],
+        broadcasts: [
+          'archived-containers:changed',
+          'archived-containers:changed',
+          'workspace:worktrees-updated',
+        ],
+        answer: {
+          resolved: {
+            worktreeId: '<worktree>',
+            workspaceId: 'removal',
+            name: 'trace/wire-archive',
+            state: 'archived',
+            baseBranch: null,
+            branch: 'trace/wire-archive',
+            createdAt: '<createdAt>',
+            uuid: '<worktree>',
+            displayName: '<displayName>',
+          },
+        },
+        left: {
+          checkout: false,
+          row: false,
+          archived: true,
+          branch: false,
+          journal: true,
+          observability: true,
+        },
+      },
+      "the wire's keyed delete": {
+        journal: [
+          'worktree-archive live-state-teardown done',
+          'worktree-archive retained-payload-capture done',
+          'worktree-archive git-capture done',
+          'worktree-archive provider-capture done',
+          'worktree-archive checkout-quarantine done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive quarantine-directory-removal done',
+          'worktree-archive branch-deletion done',
+          'worktree-archive pipeline-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive retained-manifest-commit done',
+          'worktree-archive browser-retirement done',
+          'worktree-archive git-capture-completion done',
+          'worktree-archive sidecar-cleanup done',
+          'worktree-archive sidecar:chat state done',
+          'worktree-archive sidecar:chat search index done',
+          'worktree-archive sidecar:worktree summary done',
+          'worktree-archive sidecar:entry cost done',
+          'worktree-archive sidecar:attachments done',
+          'worktree-archive sidecar:workflow assistant scopes done',
+          'worktree-archive sidecar:browser tab state done',
+          'worktree-archive sidecar:code graph engine done',
+          'worktree-archive sidecar:legacy review chats done',
+          'worktree-archive sidecar:tracked plans done',
+          'worktree-archive sidecar:detected plans done',
+          'worktree-archive sidecar:script run logs done',
+          'worktree-archive sidecar:split map done',
+          'worktree-archive sidecar:hook run logs done',
+          'worktree-archive sidecar:chat plugin state done',
+          'worktree-archive sidecar:agent observability records done',
+          'worktree-archive sidecar:worktree metadata done',
+          'worktree-archive compatibility-symlinks done',
+          'worktree-archive canonical-row-removal done',
+          'worktree-archive deferred-browser-retirement done',
+          'worktree-archive watcher-commit done',
+          'worktree-archive temporary-workspace-cleanup done',
+        ],
+        effects: ['drain live state'],
+        broadcasts: [
+          'archived-containers:changed',
+          'archived-containers:changed',
+          'workspace:worktrees-updated',
+        ],
+        answer: {
+          resolved: {
+            operationId: '<operationId>',
+            kind: 'core.worktree.delete',
+            status: 'completed',
+          },
+        },
+        left: {
+          checkout: false,
+          row: false,
+          archived: true,
+          branch: false,
+          journal: true,
+          observability: true,
+        },
+      },
+      'Auto Delete with a tolerated failing teardown': {
+        journal: [
+          'worktree-archive teardown-script done',
+          'worktree-archive live-state-teardown done',
+          'worktree-archive retained-payload-capture done',
+          'worktree-archive git-capture done',
+          'worktree-archive provider-capture done',
+          'worktree-archive checkout-quarantine done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive quarantine-directory-removal done',
+          'worktree-archive branch-deletion done',
+          'worktree-archive pipeline-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive retained-manifest-commit done',
+          'worktree-archive browser-retirement done',
+          'worktree-archive git-capture-completion done',
+          'worktree-archive sidecar-cleanup done',
+          'worktree-archive sidecar:chat state done',
+          'worktree-archive sidecar:chat search index done',
+          'worktree-archive sidecar:worktree summary done',
+          'worktree-archive sidecar:entry cost done',
+          'worktree-archive sidecar:attachments done',
+          'worktree-archive sidecar:workflow assistant scopes done',
+          'worktree-archive sidecar:browser tab state done',
+          'worktree-archive sidecar:code graph engine done',
+          'worktree-archive sidecar:legacy review chats done',
+          'worktree-archive sidecar:tracked plans done',
+          'worktree-archive sidecar:detected plans done',
+          'worktree-archive sidecar:script run logs done',
+          'worktree-archive sidecar:split map done',
+          'worktree-archive sidecar:hook run logs done',
+          'worktree-archive sidecar:chat plugin state done',
+          'worktree-archive sidecar:agent observability records done',
+          'worktree-archive sidecar:worktree metadata done',
+          'worktree-archive compatibility-symlinks done',
+          'worktree-archive canonical-row-removal done',
+          'worktree-archive deferred-browser-retirement done',
+          'worktree-archive watcher-commit done',
+          'worktree-archive temporary-workspace-cleanup done',
+        ],
+        effects: ['cancel setup', 'run teardown', 'drain live state'],
+        broadcasts: [
+          'archived-containers:changed',
+          'archived-containers:changed',
+        ],
+        answer: {
+          resolved: {
+            status: 'success',
+            warnings: ['Auto Delete teardown failed: teardown exploded'],
+          },
+        },
+        left: {
+          checkout: false,
+          row: false,
+          archived: true,
+          branch: true,
+          journal: true,
+          observability: true,
+        },
+      },
+      'Auto Delete with a failing teardown it does not tolerate': {
+        journal: ['worktree-archive teardown-script pending'],
+        effects: ['cancel setup', 'run teardown'],
+        broadcasts: [],
+        answer: {
+          resolved: {
+            status: 'attention',
+            recovery: {
+              version: 1,
+              code: 'external.worktree_recovery_required',
+              intent: 'delete',
+              subject: {
+                workspaceId: 'removal',
+                worktreeId: '<worktree>',
+                createdAt: '<createdAt>',
+              },
+              evidence: {
+                kind: 'journal',
+                operation: 'worktree-archive',
+                operationId: '<operationId>',
+                attribution: 'subject',
+              },
+              stoppingPoint: {
+                phase: 'teardown-script',
+                state: 'pending',
+              },
+              check: 'unknown',
+              retained: {
+                checkout: {
+                  presence: 'unknown',
+                  verification: 'unknown',
+                },
+                stagedCopy: {
+                  presence: 'unknown',
+                  verification: 'unknown',
+                },
+                gitSnapshot: {
+                  presence: 'unknown',
+                  verification: 'unknown',
+                },
+                committedArchive: {
+                  presence: 'unknown',
+                  verification: 'unknown',
+                },
+                chats: {
+                  presence: 'unknown',
+                  verification: 'unknown',
+                },
+              },
+              actions: {
+                retry: {
+                  eligible: false,
+                  reason: 'unavailable',
+                },
+                finishArchive: {
+                  eligible: false,
+                  reason: 'unavailable',
+                },
+                discard: {
+                  eligible: false,
+                  reason: 'unavailable',
+                },
+                keepWorktree: {
+                  eligible: false,
+                  reason: 'future-capability',
+                },
+              },
+              destination: {
+                kind: 'recovery',
+              },
+            },
+            fresh: true,
+          },
+        },
+        left: {
+          checkout: true,
+          row: true,
+          archived: false,
+          branch: true,
+          journal: false,
+          observability: true,
+        },
+      },
+      'an app archive whose teardown fails': {
+        journal: ['worktree-archive teardown-script pending'],
+        effects: ['cancel setup', 'run teardown'],
+        broadcasts: [],
+        answer: {
+          rejected:
+            '{"v":1,"appError":{"code":"app.unexpected","referenceId":"<referenceId>","copy":{"title":"Something went wrong.","description":"Reload to get back to a working state."},"occurredAt":"<occurredAt>","detail":{"name":"AutoArchiveTeardownFailedError","message":"Archive teardown failed: teardown exploded"},"source":"ipc:worktree:archive","recordedBy":"main","kind":"defect"},"legacy":"AutoArchiveTeardownFailedError: Archive teardown failed: teardown exploded"}',
+        },
+        left: {
+          checkout: true,
+          row: true,
+          archived: false,
+          branch: true,
+          journal: false,
+          observability: true,
+        },
+      },
+      'an app archive whose live drain fails': {
+        journal: ['worktree-archive live-state-teardown pending'],
+        effects: [],
+        broadcasts: [],
+        answer: {
+          resolved: {
+            success: false,
+            warnings: [],
+            refusal: {
+              reason: 'recovery-required',
+              message:
+                'An interrupted archive needs manual recovery. Preserve its remaining checkout, retained payload and journals.',
+              discard: {
+                version: 1,
+                workspaceId: 'removal',
+                worktreeId: '<worktree>',
+                createdAt: '<createdAt>',
+                status: 'refused',
+                causes: [],
+                sources: [
+                  {
+                    repoId: '__single_repo__',
+                    path: '<root>/repos/app',
+                    state: 'available',
+                  },
+                ],
+                targets: [],
+                alsoDeleted: [],
+                preserved: ['source-working-files', 'branches'],
+                mayRemain: [],
+                refusal: {
+                  reason: 'retry-available',
+                  retry: 'remove-worktree',
+                },
+                confirmation: '<confirmation>',
+              },
+              recovery: {
+                version: 1,
+                code: 'external.worktree_recovery_retryable',
+                intent: 'archive',
+                subject: {
+                  workspaceId: 'removal',
+                  worktreeId: '<worktree>',
+                  createdAt: '<createdAt>',
+                },
+                evidence: {
+                  kind: 'journal',
+                  operation: 'worktree-archive',
+                  operationId: '<operationId>',
+                  attribution: 'subject',
+                },
+                stoppingPoint: {
+                  phase: 'live-state-teardown',
+                  state: 'pending',
+                },
+                check: 'unknown',
+                retained: {
+                  checkout: {
+                    presence: 'present',
+                    verification: 'verified',
+                  },
+                  stagedCopy: {
+                    presence: 'unknown',
+                    verification: 'unknown',
+                  },
+                  gitSnapshot: {
+                    presence: 'unknown',
+                    verification: 'unknown',
+                  },
+                  committedArchive: {
+                    presence: 'unknown',
+                    verification: 'unknown',
+                  },
+                  chats: {
+                    presence: 'unknown',
+                    verification: 'unknown',
+                  },
+                },
+                actions: {
+                  retry: {
+                    eligible: true,
+                  },
+                  finishArchive: {
+                    eligible: false,
+                    reason: 'not-admitted',
+                  },
+                  discard: {
+                    eligible: false,
+                    reason: 'not-admitted',
+                  },
+                  keepWorktree: {
+                    eligible: true,
+                  },
+                  setAside: {
+                    eligible: true,
+                  },
+                },
+                destination: {
+                  kind: 'recovery',
+                },
+                diagnosis: {
+                  operationId: '<operationId>',
+                  revision: '<revision>',
+                  copies: 1,
+                  slot: 'same-operation',
+                  rawState: 'recovery-required',
+                  verdict: 'keep-worktree',
+                  check: 'pre-quarantine-listed-live',
+                },
+              },
+            },
+          },
+        },
+        left: {
+          checkout: true,
+          row: true,
+          archived: false,
+          branch: true,
+          journal: true,
+          observability: true,
+        },
+      },
+      'an app archive confirmed for a branch that changed': {
+        journal: [],
+        effects: [],
+        broadcasts: [],
+        answer: {
+          rejected:
+            '{"v":1,"appError":{"code":"external.worktree_branch_changed","referenceId":"<referenceId>","copy":{"title":"Couldn\'t remove this worktree.","description":"Its branch changed after you confirmed. Check the branch, then confirm again."},"occurredAt":"<occurredAt>","detail":{"name":"WorktreeBranchChangedError","message":"Cannot safely archive the worktree because its branch changed after deletion was confirmed for \\"trace/elsewhere\\".","status":409},"source":"ipc:worktree:archive","recordedBy":"main","kind":"external","recovery":"start_over"},"legacy":"WorktreeBranchChangedError: Cannot safely archive the worktree because its branch changed after deletion was confirmed for \\"trace/elsewhere\\"."}',
+        },
+        left: {
+          checkout: true,
+          row: true,
+          archived: false,
+          branch: true,
+          journal: false,
+          observability: true,
+        },
+      },
+      'an app archive whose checkout removal fails once': {
+        journal: [
+          'worktree-archive live-state-teardown done',
+          'worktree-archive retained-payload-capture done',
+          'worktree-archive git-capture done',
+          'worktree-archive provider-capture done',
+          'worktree-archive checkout-quarantine done',
+          'worktree-archive git-worktree-removal pending',
+        ],
+        effects: ['drain live state'],
+        broadcasts: [],
+        answer: {
+          resolved: {
+            success: false,
+            warnings: [],
+            refusal: {
+              reason: 'recovery-required',
+              message:
+                'An interrupted archive needs manual recovery. Preserve its remaining checkout, retained payload and journals.',
+              discard: {
+                version: 1,
+                workspaceId: 'removal',
+                worktreeId: '<worktree>',
+                createdAt: '<createdAt>',
+                status: 'refused',
+                causes: [],
+                sources: [
+                  {
+                    repoId: '__single_repo__',
+                    path: '<root>/repos/app',
+                    state: 'available',
+                  },
+                ],
+                targets: [],
+                alsoDeleted: [],
+                preserved: ['source-working-files', 'branches'],
+                mayRemain: [],
+                refusal: {
+                  reason: 'retry-available',
+                  retry: 'remove-worktree',
+                },
+                confirmation: '<confirmation>',
+              },
+              recovery: {
+                version: 1,
+                code: 'external.worktree_recovery_retryable',
+                intent: 'archive',
+                subject: {
+                  workspaceId: 'removal',
+                  worktreeId: '<worktree>',
+                  createdAt: '<createdAt>',
+                },
+                evidence: {
+                  kind: 'journal',
+                  operation: 'worktree-archive',
+                  operationId: '<operationId>',
+                  attribution: 'subject',
+                },
+                stoppingPoint: {
+                  phase: 'git-worktree-removal',
+                  state: 'pending',
+                },
+                check: 'unknown',
+                retained: {
+                  checkout: {
+                    presence: 'absent',
+                    verification: 'unknown',
+                  },
+                  stagedCopy: {
+                    presence: 'unknown',
+                    verification: 'unknown',
+                  },
+                  gitSnapshot: {
+                    presence: 'unknown',
+                    verification: 'unknown',
+                  },
+                  committedArchive: {
+                    presence: 'unknown',
+                    verification: 'unknown',
+                  },
+                  chats: {
+                    presence: 'unknown',
+                    verification: 'unknown',
+                  },
+                },
+                actions: {
+                  retry: {
+                    eligible: true,
+                  },
+                  finishArchive: {
+                    eligible: false,
+                    reason: 'not-admitted',
+                  },
+                  discard: {
+                    eligible: false,
+                    reason: 'not-admitted',
+                  },
+                  keepWorktree: {
+                    eligible: false,
+                    reason: 'future-capability',
+                  },
+                  setAside: {
+                    eligible: true,
+                  },
+                },
+                destination: {
+                  kind: 'recovery',
+                },
+                diagnosis: {
+                  operationId: '<operationId>',
+                  revision: '<revision>',
+                  copies: 1,
+                  slot: 'same-operation',
+                  rawState: 'recovery-required',
+                  verdict: 'retry',
+                  check: 'existing-retry-admission',
+                },
+              },
+            },
+          },
+        },
+        left: {
+          checkout: false,
+          row: true,
+          archived: false,
+          branch: true,
+          journal: true,
+          observability: true,
+        },
+      },
+      'an internal rollback that keeps no archive': {
+        journal: [
+          'worktree-delete live-state-teardown done',
+          'worktree-delete checkout-removal done',
+          'worktree-delete git-worktree-unregister done',
+          'worktree-delete branch-deletion done',
+          'worktree-delete branch-delete-ref done',
+          'worktree-delete pipeline-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete sidecar-cleanup done',
+          'worktree-delete sidecar:chat state failed',
+          'worktree-delete sidecar:chat search index done',
+          'worktree-delete sidecar:worktree summary done',
+          'worktree-delete sidecar:entry cost done',
+          'worktree-delete sidecar:attachments done',
+          'worktree-delete sidecar:workflow assistant scopes done',
+          'worktree-delete sidecar:browser tab state done',
+          'worktree-delete sidecar:code graph engine done',
+          'worktree-delete sidecar:legacy review chats done',
+          'worktree-delete sidecar:tracked plans done',
+          'worktree-delete sidecar:detected plans done',
+          'worktree-delete sidecar:script run logs done',
+          'worktree-delete sidecar:split map done',
+          'worktree-delete sidecar:hook run logs done',
+          'worktree-delete sidecar:chat plugin state done',
+          'worktree-delete sidecar:agent observability records done',
+          'worktree-delete sidecar:worktree metadata done',
+          'worktree-delete compatibility-symlinks done',
+          'worktree-delete canonical-row-removal done',
+          'worktree-delete browser-retirement done',
+          'worktree-delete deferred-browser-retirement done',
+          'worktree-delete watcher-commit done',
+          'worktree-delete temporary-workspace-cleanup done',
+        ],
+        effects: [],
+        broadcasts: [],
+        answer: {
+          resolved: {
+            success: true,
+            warnings: [
+              'Failed to remove chat state for this worktree: path not found',
+            ],
+          },
+        },
+        left: {
+          checkout: false,
+          row: false,
+          archived: false,
+          branch: false,
+          journal: true,
+          observability: false,
+        },
+      },
+      'an import rollback that deletes its branch': {
+        journal: [
+          'worktree-delete live-state-teardown done',
+          'worktree-delete checkout-removal done',
+          'worktree-delete git-worktree-unregister done',
+          'worktree-delete branch-deletion done',
+          'worktree-delete pipeline-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete sidecar-cleanup done',
+          'worktree-delete sidecar:chat state failed',
+          'worktree-delete sidecar:chat search index done',
+          'worktree-delete sidecar:worktree summary done',
+          'worktree-delete sidecar:entry cost done',
+          'worktree-delete sidecar:attachments done',
+          'worktree-delete sidecar:workflow assistant scopes done',
+          'worktree-delete sidecar:browser tab state done',
+          'worktree-delete sidecar:code graph engine done',
+          'worktree-delete sidecar:legacy review chats done',
+          'worktree-delete sidecar:tracked plans done',
+          'worktree-delete sidecar:detected plans done',
+          'worktree-delete sidecar:script run logs done',
+          'worktree-delete sidecar:split map done',
+          'worktree-delete sidecar:hook run logs done',
+          'worktree-delete sidecar:chat plugin state done',
+          'worktree-delete sidecar:agent observability records done',
+          'worktree-delete sidecar:worktree metadata done',
+          'worktree-delete compatibility-symlinks done',
+          'worktree-delete canonical-row-removal done',
+          'worktree-delete browser-retirement done',
+          'worktree-delete deferred-browser-retirement done',
+          'worktree-delete watcher-commit done',
+          'worktree-delete temporary-workspace-cleanup done',
+        ],
+        effects: [],
+        broadcasts: [],
+        answer: {
+          resolved: {
+            success: true,
+            warnings: [
+              'Failed to remove chat state for this worktree: path not found',
+            ],
+          },
+        },
+        left: {
+          checkout: false,
+          row: false,
+          archived: false,
+          branch: false,
+          journal: true,
+          observability: false,
+        },
+      },
+      "the wire's keyed delete of a checkout already gone": {
+        journal: [
+          'worktree-archive live-state-teardown done',
+          'worktree-archive checkout-removal done',
+          'worktree-archive checkout-directory-removal done',
+          'worktree-archive pipeline-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive sidecar-cleanup done',
+          'worktree-archive sidecar:chat state failed',
+          'worktree-archive sidecar:chat search index done',
+          'worktree-archive sidecar:worktree summary done',
+          'worktree-archive sidecar:entry cost done',
+          'worktree-archive sidecar:attachments done',
+          'worktree-archive sidecar:workflow assistant scopes done',
+          'worktree-archive sidecar:browser tab state done',
+          'worktree-archive sidecar:code graph engine done',
+          'worktree-archive sidecar:legacy review chats done',
+          'worktree-archive sidecar:tracked plans done',
+          'worktree-archive sidecar:detected plans done',
+          'worktree-archive sidecar:script run logs done',
+          'worktree-archive sidecar:split map done',
+          'worktree-archive sidecar:hook run logs done',
+          'worktree-archive sidecar:chat plugin state done',
+          'worktree-archive sidecar:agent observability records done',
+          'worktree-archive sidecar:worktree metadata done',
+          'worktree-archive compatibility-symlinks done',
+          'worktree-archive canonical-row-removal done',
+          'worktree-archive browser-retirement done',
+          'worktree-archive deferred-browser-retirement done',
+          'worktree-archive watcher-commit done',
+          'worktree-archive temporary-workspace-cleanup done',
+        ],
+        effects: ['drain live state'],
+        broadcasts: ['workspace:worktrees-updated'],
+        answer: {
+          resolved: {
+            operationId: '<operationId>',
+            kind: 'core.worktree.delete',
+            status: 'completed',
+          },
+        },
+        left: {
+          checkout: false,
+          row: false,
+          archived: false,
+          branch: true,
+          journal: true,
+          observability: true,
+        },
+      },
+      'an app archive of a checkout the Git snapshot refuses': {
+        journal: [
+          'worktree-archive live-state-teardown done',
+          'worktree-archive retained-payload-capture done',
+          'worktree-archive git-capture failed',
+          'worktree-archive file-quarantine done',
+          'worktree-archive provider-capture done',
+          'worktree-archive retained-git-cleanup done',
+          'worktree-archive pipeline-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive retained-manifest-commit done',
+          'worktree-archive browser-retirement done',
+          'worktree-archive sidecar-cleanup done',
+          'worktree-archive sidecar:chat state done',
+          'worktree-archive sidecar:chat search index done',
+          'worktree-archive sidecar:worktree summary done',
+          'worktree-archive sidecar:entry cost done',
+          'worktree-archive sidecar:attachments done',
+          'worktree-archive sidecar:workflow assistant scopes done',
+          'worktree-archive sidecar:browser tab state done',
+          'worktree-archive sidecar:code graph engine done',
+          'worktree-archive sidecar:legacy review chats done',
+          'worktree-archive sidecar:tracked plans done',
+          'worktree-archive sidecar:detected plans done',
+          'worktree-archive sidecar:script run logs done',
+          'worktree-archive sidecar:split map done',
+          'worktree-archive sidecar:hook run logs done',
+          'worktree-archive sidecar:chat plugin state done',
+          'worktree-archive sidecar:agent observability records done',
+          'worktree-archive sidecar:worktree metadata done',
+          'worktree-archive compatibility-symlinks done',
+          'worktree-archive canonical-row-removal done',
+          'worktree-archive deferred-browser-retirement done',
+          'worktree-archive watcher-commit done',
+          'worktree-archive temporary-workspace-cleanup done',
+        ],
+        effects: ['drain live state'],
+        broadcasts: [
+          'archived-containers:changed',
+          'archived-containers:changed',
+        ],
+        answer: {
+          resolved: {
+            status: 'archived',
+            success: true,
+            warnings: [
+              'Recovered remaining files without Git history or staging. Branches were preserved.',
+            ],
+          },
+        },
+        left: {
+          checkout: false,
+          row: false,
+          archived: true,
+          branch: true,
+          journal: true,
+          observability: true,
+        },
+      },
+      'Auto Delete of a worktree touched since its eligibility': {
+        journal: [],
+        effects: [],
+        broadcasts: [],
+        answer: {
+          rejected: 'Auto Delete eligibility changed before deletion',
+        },
+        left: {
+          checkout: true,
+          row: true,
+          archived: false,
+          branch: true,
+          journal: false,
+          observability: true,
+        },
+      },
+      'a retained archive whose branch changes during it': {
+        journal: [
+          'worktree-archive live-state-teardown done',
+          'worktree-archive retained-payload-capture done',
+          'worktree-archive git-capture done',
+          'worktree-archive provider-capture done',
+        ],
+        effects: [],
+        broadcasts: [],
+        answer: {
+          rejected:
+            'Cannot safely archive the worktree because its branch changed after deletion was confirmed for "trace/renamed-retained".',
+        },
+        left: {
+          checkout: true,
+          row: true,
+          archived: false,
+          branch: true,
+          journal: true,
+          observability: true,
+        },
+      },
+      'an archive without a container whose branch changes during it': {
+        journal: ['worktree-delete live-state-teardown done'],
+        effects: [],
+        broadcasts: [],
+        answer: {
+          rejected:
+            'Cannot safely archive the worktree because its branch changed after deletion was confirmed for "trace/renamed-unretained".',
+        },
+        left: {
+          checkout: true,
+          row: true,
+          archived: false,
+          branch: true,
+          journal: true,
+          observability: true,
+        },
+      },
+    };
+
+    interface TraceCase {
+      name: string;
+      branch: string;
+      removal: (row: WorktreeData) => Promise<unknown>;
+      arrange?: (row: WorktreeData) => Promise<void> | void;
+    }
+    /** Switches the checkout's branch during the archive's live drain. */
+    function renameDuringDrain(row: WorktreeData): {
+      observabilityMode: 'live-service';
+      liveServices: { cleanupLiveState: () => Promise<void> };
+    } {
+      return {
+        observabilityMode: 'live-service',
+        liveServices: {
+          cleanupLiveState: (): Promise<void> => {
+            git(checkoutOf(row), ['checkout', '-q', '-b', 'trace/renamed']);
+            return Promise.resolve();
+          },
+        },
+      };
+    }
+    async function archiveDirectly(
+      row: WorktreeData,
+      options: {
+        expectedBranchName?: string;
+        retainAsArchivedContainer?: boolean;
+        observabilityMode?: 'live-service';
+        liveServices?: { cleanupLiveState: () => Promise<void> };
+      },
+    ): Promise<unknown> {
+      const { archiveSingleRepoWorktree } = await import('../worktree-service');
+      return archiveSingleRepoWorktree({
+        ...options,
+        workspaceId: PROJECT_ID,
+        worktreeId: row.uuid,
+        expectedCreatedAt: row.createdAt,
+      });
+    }
+    async function archiveInternally(
+      row: WorktreeData,
+      options: {
+        archiveTrigger: 'internal-rollback' | 'import';
+        deleteBranch?: boolean;
+      },
+    ): Promise<unknown> {
+      const { archiveSingleRepoWorktree } = await import('../worktree-service');
+      return archiveSingleRepoWorktree({
+        ...options,
+        workspaceId: PROJECT_ID,
+        worktreeId: row.uuid,
+        expectedCreatedAt: row.createdAt,
+        retainAsArchivedContainer: false,
+      });
+    }
+    const failTeardown = (): void => {
+      failing.add('teardown');
+    };
+    const cases: TraceCase[] = [
+      {
+        name: 'an app archive with its teardown',
+        branch: 'trace/archive-teardown',
+        removal: (row) => archiveFromApp(row, { runTeardown: true }),
+      },
+      {
+        // The confirmation's keep-branch choice, as the app sends it.
+        name: "the app's Delete",
+        branch: 'trace/delete',
+        removal: (row) =>
+          archiveFromApp(row, { lockAfterArchive: false, deleteBranch: false }),
+      },
+      {
+        name: "the app's Delete with its branch",
+        branch: 'trace/delete-branch',
+        removal: (row) =>
+          archiveFromApp(row, { lockAfterArchive: false, deleteBranch: true }),
+      },
+      {
+        name: "the wire's archive",
+        branch: 'trace/wire-archive',
+        removal: async (row) => archiveOnTheWire(row, await readForWire(row)),
+      },
+      {
+        name: "the wire's keyed delete",
+        branch: 'trace/wire-delete',
+        removal: deleteOnTheWire,
+      },
+      {
+        name: 'Auto Delete with a tolerated failing teardown',
+        branch: 'trace/auto-force',
+        removal: (row) => autoDelete(row, 'force'),
+        arrange: failTeardown,
+      },
+      {
+        name: 'Auto Delete with a failing teardown it does not tolerate',
+        branch: 'trace/auto-error',
+        removal: (row) => autoDelete(row, 'error'),
+        arrange: failTeardown,
+      },
+      {
+        name: 'an app archive whose teardown fails',
+        branch: 'trace/teardown-failed',
+        removal: (row) => archiveFromApp(row, { runTeardown: true }),
+        arrange: failTeardown,
+      },
+      {
+        name: 'an app archive whose live drain fails',
+        branch: 'trace/drain-failed',
+        removal: (row) => archiveFromApp(row),
+        arrange: () => {
+          // Armed on both drains: the archive's own, and the live-resource
+          // port's, which calls its drain inside its own module.
+          const drained = new Error('drain exploded');
+          // spyOn returns the harness's existing spies.
+          jest
+            .spyOn(liveCleanup, 'cleanupLiveWorktreeState')
+            .mockRejectedValueOnce(drained);
+          jest
+            .spyOn(liveCleanup.electronLiveResourcePort, 'drainWorktree')
+            .mockRejectedValueOnce(drained);
+        },
+      },
+      {
+        name: 'an app archive confirmed for a branch that changed',
+        branch: 'trace/branch-changed',
+        removal: (row) =>
+          archiveFromApp(row, { expectedBranchName: 'trace/elsewhere' }),
+      },
+      {
+        name: 'an app archive whose checkout removal fails once',
+        branch: 'trace/checkout-failed',
+        removal: (row) => archiveFromApp(row),
+        arrange: failCheckoutRemovalOnce,
+      },
+      {
+        // Automations' rollback of a failed setup: no archive is kept.
+        name: 'an internal rollback that keeps no archive',
+        branch: 'trace/rollback',
+        removal: (row) =>
+          archiveInternally(row, { archiveTrigger: 'internal-rollback' }),
+      },
+      {
+        // An external project's import removes the branch it created.
+        name: 'an import rollback that deletes its branch',
+        branch: 'trace/import-rollback',
+        removal: (row) =>
+          archiveInternally(row, {
+            archiveTrigger: 'import',
+            deleteBranch: true,
+          }),
+      },
+      {
+        name: "the wire's keyed delete of a checkout already gone",
+        branch: 'trace/checkout-gone',
+        removal: deleteOnTheWire,
+        // Pruned too: whether Git still registers a deleted checkout depends
+        // on the platform (macOS's /var symlink defeats the path match).
+        arrange: async (row) => {
+          await rm(checkoutOf(row), { recursive: true, force: true });
+          git(repo, ['worktree', 'prune']);
+        },
+      },
+      {
+        // An intent-to-add file refuses the Git snapshot: files only (v3).
+        name: 'an app archive of a checkout the Git snapshot refuses',
+        branch: 'trace/files-only',
+        removal: (row) => archiveFromApp(row),
+        arrange: async (row) => {
+          await writeFile(path.join(checkoutOf(row), 'pending.txt'), 'new\n');
+          git(checkoutOf(row), ['add', '-N', 'pending.txt']);
+        },
+      },
+      {
+        // Auto Delete pins the activity it judged; a touch since refuses.
+        name: 'Auto Delete of a worktree touched since its eligibility',
+        branch: 'trace/touched',
+        removal: async (row) => {
+          await recordWorktreeActivity({
+            source: 'activity_watermark',
+            workspaceId: PROJECT_ID,
+            worktreeId: row.uuid,
+            touchedAt: new Date(
+              Date.parse(row.lastTouchedAt ?? row.createdAt) + 60_000,
+            ).toISOString(),
+          });
+          return autoDelete(row, 'error', () => Promise.resolve({}));
+        },
+      },
+      {
+        // The branch check before the archive passes; the capture's fails.
+        name: 'a retained archive whose branch changes during it',
+        branch: 'trace/renamed-retained',
+        removal: (row) =>
+          archiveDirectly(row, {
+            expectedBranchName: 'trace/renamed-retained',
+            retainAsArchivedContainer: true,
+            ...renameDuringDrain(row),
+          }),
+      },
+      {
+        name: 'an archive without a container whose branch changes during it',
+        branch: 'trace/renamed-unretained',
+        removal: (row) =>
+          archiveDirectly(row, {
+            expectedBranchName: 'trace/renamed-unretained',
+            retainAsArchivedContainer: false,
+            ...renameDuringDrain(row),
+          }),
+      },
+    ];
+
+    it.each(cases)(
+      '$name',
+      async ({ name, branch, removal, arrange }) => {
+        const row = await createWorktree(branch);
+        await seedObservability(PROJECT_ID, [row]);
+        await arrange?.(row);
+        effects.length = 0;
+        journal.length = 0;
+        broadcasts.length = 0;
+
+        expect(await traceOf(row, branch, () => removal(row))).toEqual(
+          TRACES[name],
+        );
+      },
+      TEST_TIMEOUT_MS,
+    );
+    it(
+      "runs the teardown under its journal's execution id and records it on the step",
+      async () => {
+        const { electronTeardownPort } =
+          await import('../auto-archive-teardown');
+        const runTeardown =
+          electronTeardownPort.runTeardown.bind(electronTeardownPort);
+        const requested: unknown[] = [];
+        spies.push(
+          jest
+            .spyOn(electronTeardownPort, 'runTeardown')
+            .mockImplementation((request) => {
+              requested.push(request.executionId);
+              return runTeardown(request);
+            }),
+        );
+        const row = await createWorktree('trace/execution-id');
+
+        await archiveFromApp(row, { runTeardown: true });
+        await settleDetachedWork();
+
+        const record = (await journalOf(row)) as {
+          operationId: string;
+          steps: { phase: string; executionId?: string }[];
+        } | null;
+        const executionId = `${record?.operationId}:teardown-script`;
+        expect(
+          record?.steps.find(({ phase }) => phase === 'teardown-script'),
+        ).toMatchObject({ executionId });
+        expect(requested).toEqual([executionId]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+  });
+
+  // CAN-4737 D1b: the multi-repo archive and delete, pinned as D1a pins the
+  // single-repo ones, before their orchestration moves into core-runtime. A
+  // project has members `api` and `web` and, unless a row says otherwise, a
+  // source repository for its root; `left` records each member's and the
+  // root's checkout and branch. The expected traces were captured from the
+  // path before the move.
+  describe('CAN-4737 D1b: a multi-repo removal keeps its trace when its orchestration moves into core', () => {
+    const MULTI = 'members-trace';
+    interface CheckoutLeft {
+      checkout: boolean;
+      branch: boolean;
+    }
+    interface MultiRepoTrace {
+      journal: string[];
+      effects: string[];
+      broadcasts: string[];
+      /** Each checkout or directory removal under a worktree, in call order. */
+      removals: string[];
+      answer: unknown;
+      /** One per worktree, in creation order. */
+      left: {
+        repos: Record<string, CheckoutLeft>;
+        row: boolean;
+        archived: boolean;
+        journal: boolean;
+        /** Its seeded observability audit record is still stored. */
+        observability: boolean;
+      }[];
+    }
+    interface MultiRepoProject {
+      /** Member repository paths, by member id. */
+      repos: Record<string, string>;
+      source?: string;
+    }
+    interface MultiRepoWorktree {
+      row: WorktreeData;
+      /** The root checkout, resolved while the row still names it. */
+      dir: string;
+    }
+    const journal: string[] = [];
+    const broadcasts: string[] = [];
+    const removals: string[] = [];
+    /** The worktrees whose removals are labelled, set once each is created. */
+    let labelled: readonly MultiRepoWorktree[] = [];
+    let realRoot = '';
+
+    /**
+     * `root`, a member id, `old` for a stale child, or `quarantine` for the
+     * archive's quarantine sibling; `-2` marks the second worktree. Paths
+     * outside every worktree are not removals of one.
+     */
+    function removalLabel(target: string): string | undefined {
+      // Git reports macOS's /var temporary root as /private/var.
+      const at = target.startsWith(realRoot)
+        ? root + target.slice(realRoot.length)
+        : target;
+      for (const [index, { dir }] of labelled.entries()) {
+        const suffix = index === 0 ? '' : `-${index + 1}`;
+        const quarantine = path.join(
+          path.dirname(dir),
+          `.${path.basename(dir)}.archive-quarantine`,
+        );
+        for (const [base, name] of [
+          [dir, 'root'],
+          [quarantine, 'quarantine'],
+        ] as const) {
+          const relative = path.relative(base, at).split(path.sep).join('/');
+          if (relative.startsWith('..') || path.isAbsolute(relative)) continue;
+          if (!relative) return `${name}${suffix}`;
+          const member = /^repos\/([^/]+)$/.exec(relative)?.[1];
+          return name === 'root' && member
+            ? `${member}${suffix}`
+            : `${name}${suffix}/${relative}`;
+        }
+      }
+      return undefined;
+    }
+
+    function recordRemoval(target: string): void {
+      const label = removalLabel(target);
+      if (label) removals.push(label);
+    }
+
+    beforeEach(async () => {
+      journal.length = 0;
+      broadcasts.length = 0;
+      removals.length = 0;
+      labelled = [];
+      realRoot = await realpath(root);
+      // Every checkout or directory removal reaches one of these, from
+      // develop's archive body and from core's through the same host helpers
+      // (the helpers themselves are module-internal and can't be spied):
+      // the archive worker's Git worktree and quarantine removals, Git's
+      // removal of a registered checkout under its repository's lock, and
+      // the physical removal of a directory.
+      const engine = jest.requireActual<typeof ArchiveIoEngine>(
+        '../../archive/archive-io-engine',
+      );
+      const execute = engine.executeArchiveIoRequest;
+      const lock = gitModule.withWorktreeRemovalLock;
+      const removeTree = removeTreeModule.removeTreeWithoutAsar;
+      spies.push(
+        jest
+          .spyOn(engine, 'executeArchiveIoRequest')
+          .mockImplementation((request, signal, hooks) => {
+            if (request.type === 'remove-worktree')
+              recordRemoval(
+                request.input.preMoveWorktreePath ?? request.input.worktreePath,
+              );
+            else if (request.type === 'remove-directory')
+              recordRemoval(request.input.path);
+            return execute(request, signal, hooks);
+          }),
+        jest
+          .spyOn(gitModule, 'withWorktreeRemovalLock')
+          .mockImplementation((repoPath, operation) =>
+            lock(repoPath, (removeLockedWorktree) =>
+              operation((worktreePath) => {
+                recordRemoval(worktreePath);
+                return removeLockedWorktree(worktreePath);
+              }),
+            ),
+          ),
+        jest
+          .spyOn(removeTreeModule, 'removeTreeWithoutAsar')
+          .mockImplementation((target, options) => {
+            recordRemoval(target);
+            return removeTree(target, options);
+          }),
+      );
+      // As D1a's, except each step keeps its own entry: a multi-repo archive
+      // repeats a phase per repository, and that count and order is its trace.
+      const positions = new Map<string, number>();
+      const write = atomicFile.writeFileAtomically;
+      spies.push(
+        jest
+          .spyOn(atomicFile, 'writeFileAtomically')
+          .mockImplementation((filePath, data, options) => {
+            if (
+              String(filePath).startsWith(getW5DestructiveLifecycleDir()) &&
+              typeof data === 'string'
+            ) {
+              const record = JSON.parse(data) as {
+                operationId: string;
+                operation: string;
+                steps: { phase: string; state: string }[];
+              };
+              record.steps.forEach((step, index) => {
+                const phase = step.phase.startsWith('child:')
+                  ? 'child'
+                  : step.phase;
+                const key = `${record.operationId} ${index}`;
+                const entry = `${record.operation} ${phase} ${step.state}`;
+                const at = positions.get(key);
+                if (at === undefined) {
+                  positions.set(key, journal.length);
+                  journal.push(entry);
+                } else journal[at] = entry;
+              });
+            }
+            return write(filePath, data, options);
+          }),
+        jest
+          .spyOn(windowSend, 'sendToAllWindows')
+          .mockImplementation((channel: string) => {
+            broadcasts.push(channel);
+          }),
+      );
+    });
+
+    /** A source repository with the root files a project root needs. */
+    async function sourceRepository(dir: string): Promise<string> {
+      await mkdir(dir);
+      const source = createRepository(dir);
+      await writeFile(path.join(source, '.gitignore'), 'repos/\n');
+      await writeFile(getCanopyJsonPath(source), '{ "version": 1 }\n');
+      await writeFile(path.join(source, 'AGENTS.md'), '# Members\n');
+      git(source, ['add', '-A']);
+      git(source, ['commit', '-q', '-m', 'project root']);
+      git(source, ['push', '-q', 'origin', 'main']);
+      return source;
+    }
+
+    async function createProject(
+      fixture?: 'no-source' | 'member-group',
+    ): Promise<MultiRepoProject> {
+      const repos: Record<string, string> = {};
+      for (const id of ['api', 'web']) {
+        await mkdir(path.join(root, id));
+        repos[id] = createRepository(path.join(root, id));
+      }
+      // A second member on api's repository shares its checkout and branch.
+      if (fixture === 'member-group') repos['api-alias'] = `${repos.api}/`;
+      const source =
+        fixture === 'no-source'
+          ? undefined
+          : await sourceRepository(path.join(root, 'stack'));
+      await writeJson(getWorkspaceIndexFilePath(), {
+        version: 1,
+        workspaces: [
+          {
+            id: MULTI,
+            name: 'Members',
+            type: 'multi-repo',
+            color: 'blue',
+            collapsed: false,
+            order: 0,
+          },
+        ],
+      });
+      await writeJson(getWorkspaceConfigPath(MULTI), {
+        version: 1,
+        type: 'multi-repo',
+        ...(source ? { sourceRepoPath: source } : {}),
+        repos: Object.entries(repos).map(([id, repoPath]) => ({
+          id,
+          name: id,
+          repoPath,
+          scripts: { teardown: 'echo down' },
+        })),
+        scripts: {
+          'before-teardown': 'echo before',
+          'after-teardown': 'echo after',
+        },
+      });
+      return { repos, ...(source ? { source } : {}) };
+    }
+
+    /** The app's create, or the wire's when only some members are included. */
+    async function createMultiWorktree(
+      project: MultiRepoProject,
+      branch: string,
+      includedRepositoryIds?: string[],
+    ): Promise<MultiRepoWorktree> {
+      if (includedRepositoryIds) {
+        const meta = { idempotencyKey: 'members-trace-create' };
+        await runtime.instruction(
+          'core.worktree.create',
+          CoreWorktreeCreateParamsSchema.parse({
+            workspaceId: MULTI,
+            branch,
+            includedRepositoryIds,
+            _meta: meta,
+          }),
+          { caller: WIRE, metadata: meta },
+        );
+      } else {
+        await invoke(IPC_CHANNELS.workspaceCreateWorktree, {
+          workspaceId: MULTI,
+          branchName: branch,
+        });
+      }
+      await settleDetachedWork();
+      const row = (await readWorkspaceWorktrees(MULTI)).find(
+        (entry) => entry.branchName === branch,
+      );
+      if (!row) throw new Error(`No persisted row for ${branch}`);
+      const dir = getWorktreeDir(MULTI, row.uuid);
+      // A create that needed repair would make every trace below meaningless.
+      if (project.source && !(await exists(path.join(dir, '.git'))))
+        throw new Error('The project root was not checked out');
+      if (!(await exists(path.join(dir, 'repos', 'api'))))
+        throw new Error('The api member was not checked out');
+      return { row, dir };
+    }
+
+    function branchIn(repoPath: string, name: string): boolean {
+      try {
+        git(repoPath, [
+          'show-ref',
+          '--verify',
+          '--quiet',
+          `refs/heads/${name}`,
+        ]);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    /** The answer, with the rows' ids, checkout names and the test root made stable. */
+    function stable(value: unknown, rows: readonly WorktreeData[]): unknown {
+      // Git reports macOS's /var temporary root as /private/var.
+      let text = JSON.stringify(value)
+        .split(realRoot)
+        .join('<root>')
+        .split(root)
+        .join('<root>');
+      rows.forEach((row, index) => {
+        const suffix = index === 0 ? '' : `-${index + 1}`;
+        text = text.split(row.uuid).join(`<worktree${suffix}>`);
+        // The checkout directory is named after the generated display name.
+        if (row.displayName)
+          text = text.split(row.displayName).join(`<checkout${suffix}>`);
+      });
+      return JSON.parse(
+        text.replace(
+          VOLATILE,
+          (_match, quote: string, key: string) =>
+            `${quote}${key}${quote}:${quote}<${key}>${quote}`,
+        ),
+      ) as unknown;
+    }
+
+    /** Member teardowns run concurrently; each run of them is listed sorted. */
+    function withMemberTeardownsSorted(list: readonly string[]): string[] {
+      const sorted: string[] = [];
+      let members: string[] = [];
+      for (const entry of [...list, '']) {
+        if (entry.startsWith('run teardown ')) {
+          members.push(entry);
+          continue;
+        }
+        sorted.push(...members.sort());
+        members = [];
+        if (entry) sorted.push(entry);
+      }
+      return sorted;
+    }
+
+    async function traceOf(
+      worktrees: readonly MultiRepoWorktree[],
+      project: MultiRepoProject,
+      removal: () => Promise<unknown>,
+    ): Promise<MultiRepoTrace> {
+      const answer = await removal().then(
+        (value: unknown) => ({ resolved: value }),
+        (error: unknown) => ({
+          rejected: error instanceof Error ? error.message : String(error),
+        }),
+      );
+      await settleDetachedWork();
+      // A deleted project leaves no list, archives or journals to read.
+      const rowIds = (await readWorkspaceWorktrees(MULTI).catch(() => [])).map(
+        (entry) => entry.uuid,
+      );
+      const archivedIds = (
+        await listArchivedContainerManifests(MULTI).catch(() => [])
+      ).map((manifest) => manifest.originalWorktree?.uuid ?? manifest.id);
+      const journals = await readWorkspaceDestructiveRecoveries(MULTI).catch(
+        () => [],
+      );
+      const left: MultiRepoTrace['left'] = [];
+      for (const { row, dir } of worktrees) {
+        const repos: Record<string, CheckoutLeft> = {};
+        for (const [id, repoPath] of Object.entries(project.repos))
+          repos[id] = {
+            checkout: await exists(path.join(dir, 'repos', id)),
+            branch: branchIn(repoPath, row.branchName),
+          };
+        // Without a source repository the root has no branch.
+        repos.root = {
+          checkout: await exists(dir),
+          branch:
+            project.source !== undefined &&
+            branchIn(project.source, row.branchName),
+        };
+        left.push({
+          repos,
+          row: rowIds.includes(row.uuid),
+          archived: archivedIds.includes(row.uuid),
+          journal: journals.some((record) => record.worktreeId === row.uuid),
+          observability: await observabilityKept(row),
+        });
+      }
+      return {
+        journal: [...journal],
+        effects: withMemberTeardownsSorted(effects),
+        broadcasts: [...broadcasts],
+        removals: [...removals],
+        answer: stable(
+          answer,
+          worktrees.map(({ row }) => row),
+        ),
+        left,
+      };
+    }
+
+    function archiveFromApp(
+      row: WorktreeData,
+      request: Record<string, unknown> = {},
+    ): Promise<unknown> {
+      return invoke(IPC_CHANNELS.workspaceArchiveWorktree, {
+        workspaceId: MULTI,
+        worktreeId: row.uuid,
+        expectedCreatedAt: row.createdAt,
+        lockAfterArchive: true,
+        typedRefusal: true,
+        ...request,
+      });
+    }
+
+    function archiveDirectly(
+      options: Omit<
+        Parameters<typeof archiveMultiRepoWorktree>[0],
+        'workspaceId'
+      >,
+    ): Promise<unknown> {
+      return archiveMultiRepoWorktree({ ...options, workspaceId: MULTI });
+    }
+
+    /** Automations' rollback of a failed setup: no archive is kept. */
+    function rollback(
+      row: WorktreeData,
+      options: { deleteBranch?: boolean } = {},
+    ): Promise<unknown> {
+      return archiveDirectly({
+        archiveTrigger: 'internal-rollback',
+        sourceAdmission: 'required',
+        worktreeId: row.uuid,
+        expectedCreatedAt: row.createdAt,
+        retainAsArchivedContainer: false,
+        ...options,
+      });
+    }
+
+    function autoDeleteMulti(
+      row: WorktreeData,
+      teardown: 'error' | 'force',
+    ): ReturnType<typeof removeWorkspaceTarget> {
+      return withWorkspaceTargetAutoArchiveLease(MULTI, row.uuid, () =>
+        removeWorkspaceTarget(
+          {
+            surface: 'multi-repo',
+            workspaceId: MULTI,
+            workspaceName: 'Members',
+            targetId: row.uuid,
+            targetName: row.displayName,
+            createdAt: row.createdAt,
+            ...(row.lastTouchedAt !== undefined
+              ? { lastTouchedAt: row.lastTouchedAt }
+              : {}),
+            inactivityDays: 7,
+            worktree: row,
+          },
+          { mode: 'delete', teardown, branch: { kind: 'keep' } },
+          'auto-delete',
+        ),
+      );
+    }
+
+    const failApiTeardown = (): void => {
+      failing.add('teardown api');
+    };
+
+    // Filled from a capture run on the code before the move.
+    const TRACES: Record<string, MultiRepoTrace | undefined> = {
+      'an app archive with its teardown': {
+        journal: [
+          'worktree-archive teardown-script done',
+          'worktree-archive live-state-teardown done',
+          'worktree-archive retained-payload-capture done',
+          'worktree-archive git-capture done',
+          'worktree-archive provider-capture done',
+          'worktree-archive checkout-quarantine done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive quarantine-directory-removal done',
+          'worktree-archive branch-deletion done',
+          'worktree-archive pipeline-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive retained-manifest-commit done',
+          'worktree-archive browser-retirement done',
+          'worktree-archive git-capture-completion done',
+          'worktree-archive sidecar-cleanup done',
+          'worktree-archive sidecar:chat state done',
+          'worktree-archive sidecar:chat search index done',
+          'worktree-archive sidecar:worktree summary done',
+          'worktree-archive sidecar:entry cost done',
+          'worktree-archive sidecar:attachments done',
+          'worktree-archive sidecar:workflow assistant scopes done',
+          'worktree-archive sidecar:browser tab state done',
+          'worktree-archive sidecar:code graph engine done',
+          'worktree-archive sidecar:legacy review chats done',
+          'worktree-archive sidecar:tracked plans done',
+          'worktree-archive sidecar:detected plans done',
+          'worktree-archive sidecar:script run logs done',
+          'worktree-archive sidecar:split map done',
+          'worktree-archive sidecar:hook run logs done',
+          'worktree-archive sidecar:chat plugin state done',
+          'worktree-archive sidecar:agent observability records done',
+          'worktree-archive sidecar:worktree metadata done',
+          'worktree-archive compatibility-symlinks done',
+          'worktree-archive canonical-row-removal done',
+          'worktree-archive deferred-browser-retirement done',
+          'worktree-archive watcher-commit done',
+          'worktree-archive temporary-workspace-cleanup done',
+        ],
+        effects: [
+          'cancel setup',
+          'run before-teardown',
+          'run teardown api',
+          'run teardown web',
+          'run after-teardown',
+          'drain live state',
+        ],
+        broadcasts: [
+          'archived-containers:changed',
+          'archived-containers:changed',
+        ],
+        removals: ['api', 'web', 'root', 'quarantine'],
+        answer: {
+          resolved: {
+            status: 'archived',
+            success: true,
+            warnings: [],
+          },
+        },
+        left: [
+          {
+            repos: {
+              api: {
+                checkout: false,
+                branch: false,
+              },
+              web: {
+                checkout: false,
+                branch: false,
+              },
+              root: {
+                checkout: false,
+                branch: false,
+              },
+            },
+            row: false,
+            archived: true,
+            journal: true,
+            observability: true,
+          },
+        ],
+      },
+      "the app's Delete keeping its branches": {
+        journal: [
+          'worktree-archive live-state-teardown done',
+          'worktree-archive retained-payload-capture done',
+          'worktree-archive git-capture done',
+          'worktree-archive provider-capture done',
+          'worktree-archive checkout-quarantine done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive quarantine-directory-removal done',
+          'worktree-archive branch-deletion done',
+          'worktree-archive pipeline-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive retained-manifest-commit done',
+          'worktree-archive browser-retirement done',
+          'worktree-archive git-capture-completion done',
+          'worktree-archive sidecar-cleanup done',
+          'worktree-archive sidecar:chat state done',
+          'worktree-archive sidecar:chat search index done',
+          'worktree-archive sidecar:worktree summary done',
+          'worktree-archive sidecar:entry cost done',
+          'worktree-archive sidecar:attachments done',
+          'worktree-archive sidecar:workflow assistant scopes done',
+          'worktree-archive sidecar:browser tab state done',
+          'worktree-archive sidecar:code graph engine done',
+          'worktree-archive sidecar:legacy review chats done',
+          'worktree-archive sidecar:tracked plans done',
+          'worktree-archive sidecar:detected plans done',
+          'worktree-archive sidecar:script run logs done',
+          'worktree-archive sidecar:split map done',
+          'worktree-archive sidecar:hook run logs done',
+          'worktree-archive sidecar:chat plugin state done',
+          'worktree-archive sidecar:agent observability records done',
+          'worktree-archive sidecar:worktree metadata done',
+          'worktree-archive compatibility-symlinks done',
+          'worktree-archive canonical-row-removal done',
+          'worktree-archive deferred-browser-retirement done',
+          'worktree-archive watcher-commit done',
+          'worktree-archive temporary-workspace-cleanup done',
+        ],
+        effects: ['drain live state'],
+        broadcasts: [
+          'archived-containers:changed',
+          'archived-containers:changed',
+        ],
+        removals: ['api', 'web', 'root', 'quarantine'],
+        answer: {
+          resolved: {
+            status: 'archived',
+            success: true,
+            warnings: [],
+          },
+        },
+        left: [
+          {
+            repos: {
+              api: {
+                checkout: false,
+                branch: true,
+              },
+              web: {
+                checkout: false,
+                branch: true,
+              },
+              root: {
+                checkout: false,
+                branch: true,
+              },
+            },
+            row: false,
+            archived: true,
+            journal: true,
+            observability: true,
+          },
+        ],
+      },
+      "the app's Delete with its branches": {
+        journal: [
+          'worktree-archive live-state-teardown done',
+          'worktree-archive retained-payload-capture done',
+          'worktree-archive git-capture done',
+          'worktree-archive provider-capture done',
+          'worktree-archive checkout-quarantine done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive quarantine-directory-removal done',
+          'worktree-archive branch-deletion done',
+          'worktree-archive pipeline-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive retained-manifest-commit done',
+          'worktree-archive browser-retirement done',
+          'worktree-archive git-capture-completion done',
+          'worktree-archive sidecar-cleanup done',
+          'worktree-archive sidecar:chat state done',
+          'worktree-archive sidecar:chat search index done',
+          'worktree-archive sidecar:worktree summary done',
+          'worktree-archive sidecar:entry cost done',
+          'worktree-archive sidecar:attachments done',
+          'worktree-archive sidecar:workflow assistant scopes done',
+          'worktree-archive sidecar:browser tab state done',
+          'worktree-archive sidecar:code graph engine done',
+          'worktree-archive sidecar:legacy review chats done',
+          'worktree-archive sidecar:tracked plans done',
+          'worktree-archive sidecar:detected plans done',
+          'worktree-archive sidecar:script run logs done',
+          'worktree-archive sidecar:split map done',
+          'worktree-archive sidecar:hook run logs done',
+          'worktree-archive sidecar:chat plugin state done',
+          'worktree-archive sidecar:agent observability records done',
+          'worktree-archive sidecar:worktree metadata done',
+          'worktree-archive compatibility-symlinks done',
+          'worktree-archive canonical-row-removal done',
+          'worktree-archive deferred-browser-retirement done',
+          'worktree-archive watcher-commit done',
+          'worktree-archive temporary-workspace-cleanup done',
+        ],
+        effects: ['drain live state'],
+        broadcasts: [
+          'archived-containers:changed',
+          'archived-containers:changed',
+        ],
+        removals: ['api', 'web', 'root', 'quarantine'],
+        answer: {
+          resolved: {
+            status: 'archived',
+            success: true,
+            warnings: [],
+          },
+        },
+        left: [
+          {
+            repos: {
+              api: {
+                checkout: false,
+                branch: false,
+              },
+              web: {
+                checkout: false,
+                branch: false,
+              },
+              root: {
+                checkout: false,
+                branch: false,
+              },
+            },
+            row: false,
+            archived: true,
+            journal: true,
+            observability: true,
+          },
+        ],
+      },
+      "the wire's archive": {
+        journal: [
+          'worktree-archive live-state-teardown done',
+          'worktree-archive retained-payload-capture done',
+          'worktree-archive git-capture done',
+          'worktree-archive provider-capture done',
+          'worktree-archive checkout-quarantine done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive quarantine-directory-removal done',
+          'worktree-archive branch-deletion done',
+          'worktree-archive pipeline-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive retained-manifest-commit done',
+          'worktree-archive browser-retirement done',
+          'worktree-archive git-capture-completion done',
+          'worktree-archive sidecar-cleanup done',
+          'worktree-archive sidecar:chat state done',
+          'worktree-archive sidecar:chat search index done',
+          'worktree-archive sidecar:worktree summary done',
+          'worktree-archive sidecar:entry cost done',
+          'worktree-archive sidecar:attachments done',
+          'worktree-archive sidecar:workflow assistant scopes done',
+          'worktree-archive sidecar:browser tab state done',
+          'worktree-archive sidecar:code graph engine done',
+          'worktree-archive sidecar:legacy review chats done',
+          'worktree-archive sidecar:tracked plans done',
+          'worktree-archive sidecar:detected plans done',
+          'worktree-archive sidecar:script run logs done',
+          'worktree-archive sidecar:split map done',
+          'worktree-archive sidecar:hook run logs done',
+          'worktree-archive sidecar:chat plugin state done',
+          'worktree-archive sidecar:agent observability records done',
+          'worktree-archive sidecar:worktree metadata done',
+          'worktree-archive compatibility-symlinks done',
+          'worktree-archive canonical-row-removal done',
+          'worktree-archive deferred-browser-retirement done',
+          'worktree-archive watcher-commit done',
+          'worktree-archive temporary-workspace-cleanup done',
+        ],
+        effects: ['drain live state'],
+        broadcasts: [
+          'archived-containers:changed',
+          'archived-containers:changed',
+          'workspace:worktrees-updated',
+        ],
+        removals: ['api', 'web', 'root', 'quarantine'],
+        answer: {
+          resolved: {
+            worktreeId: '<worktree>',
+            workspaceId: 'members-trace',
+            name: 'trace/wire-archive',
+            state: 'archived',
+            baseBranch: null,
+            branch: 'trace/wire-archive',
+            createdAt: '<createdAt>',
+            uuid: '<worktree>',
+            displayName: '<displayName>',
+          },
+        },
+        left: [
+          {
+            repos: {
+              api: {
+                checkout: false,
+                branch: false,
+              },
+              web: {
+                checkout: false,
+                branch: false,
+              },
+              root: {
+                checkout: false,
+                branch: false,
+              },
+            },
+            row: false,
+            archived: true,
+            journal: true,
+            observability: true,
+          },
+        ],
+      },
+      "the wire's keyed delete": {
+        journal: [
+          'worktree-archive live-state-teardown done',
+          'worktree-archive retained-payload-capture done',
+          'worktree-archive git-capture done',
+          'worktree-archive provider-capture done',
+          'worktree-archive checkout-quarantine done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive quarantine-directory-removal done',
+          'worktree-archive branch-deletion done',
+          'worktree-archive pipeline-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive retained-manifest-commit done',
+          'worktree-archive browser-retirement done',
+          'worktree-archive git-capture-completion done',
+          'worktree-archive sidecar-cleanup done',
+          'worktree-archive sidecar:chat state done',
+          'worktree-archive sidecar:chat search index done',
+          'worktree-archive sidecar:worktree summary done',
+          'worktree-archive sidecar:entry cost done',
+          'worktree-archive sidecar:attachments done',
+          'worktree-archive sidecar:workflow assistant scopes done',
+          'worktree-archive sidecar:browser tab state done',
+          'worktree-archive sidecar:code graph engine done',
+          'worktree-archive sidecar:legacy review chats done',
+          'worktree-archive sidecar:tracked plans done',
+          'worktree-archive sidecar:detected plans done',
+          'worktree-archive sidecar:script run logs done',
+          'worktree-archive sidecar:split map done',
+          'worktree-archive sidecar:hook run logs done',
+          'worktree-archive sidecar:chat plugin state done',
+          'worktree-archive sidecar:agent observability records done',
+          'worktree-archive sidecar:worktree metadata done',
+          'worktree-archive compatibility-symlinks done',
+          'worktree-archive canonical-row-removal done',
+          'worktree-archive deferred-browser-retirement done',
+          'worktree-archive watcher-commit done',
+          'worktree-archive temporary-workspace-cleanup done',
+        ],
+        effects: ['drain live state'],
+        broadcasts: [
+          'archived-containers:changed',
+          'archived-containers:changed',
+          'workspace:worktrees-updated',
+        ],
+        removals: ['api', 'web', 'root', 'quarantine'],
+        answer: {
+          resolved: {
+            operationId: '<operationId>',
+            kind: 'core.worktree.delete',
+            status: 'completed',
+          },
+        },
+        left: [
+          {
+            repos: {
+              api: {
+                checkout: false,
+                branch: false,
+              },
+              web: {
+                checkout: false,
+                branch: false,
+              },
+              root: {
+                checkout: false,
+                branch: false,
+              },
+            },
+            row: false,
+            archived: true,
+            journal: true,
+            observability: true,
+          },
+        ],
+      },
+      'Auto Delete with a tolerated failing member teardown': {
+        journal: [
+          'worktree-archive teardown-script done',
+          'worktree-archive live-state-teardown done',
+          'worktree-archive retained-payload-capture done',
+          'worktree-archive git-capture done',
+          'worktree-archive provider-capture done',
+          'worktree-archive checkout-quarantine done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive quarantine-directory-removal done',
+          'worktree-archive branch-deletion done',
+          'worktree-archive pipeline-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive retained-manifest-commit done',
+          'worktree-archive browser-retirement done',
+          'worktree-archive git-capture-completion done',
+          'worktree-archive sidecar-cleanup done',
+          'worktree-archive sidecar:chat state done',
+          'worktree-archive sidecar:chat search index done',
+          'worktree-archive sidecar:worktree summary done',
+          'worktree-archive sidecar:entry cost done',
+          'worktree-archive sidecar:attachments done',
+          'worktree-archive sidecar:workflow assistant scopes done',
+          'worktree-archive sidecar:browser tab state done',
+          'worktree-archive sidecar:code graph engine done',
+          'worktree-archive sidecar:legacy review chats done',
+          'worktree-archive sidecar:tracked plans done',
+          'worktree-archive sidecar:detected plans done',
+          'worktree-archive sidecar:script run logs done',
+          'worktree-archive sidecar:split map done',
+          'worktree-archive sidecar:hook run logs done',
+          'worktree-archive sidecar:chat plugin state done',
+          'worktree-archive sidecar:agent observability records done',
+          'worktree-archive sidecar:worktree metadata done',
+          'worktree-archive compatibility-symlinks done',
+          'worktree-archive canonical-row-removal done',
+          'worktree-archive deferred-browser-retirement done',
+          'worktree-archive watcher-commit done',
+          'worktree-archive temporary-workspace-cleanup done',
+        ],
+        effects: [
+          'cancel setup',
+          'run before-teardown',
+          'run teardown api',
+          'run teardown web',
+          'drain live state',
+        ],
+        broadcasts: [
+          'archived-containers:changed',
+          'archived-containers:changed',
+        ],
+        removals: ['api', 'web', 'root', 'quarantine'],
+        answer: {
+          resolved: {
+            status: 'success',
+            warnings: [
+              'AutoArchiveTeardownFailedError: Auto Delete teardown failed: teardown api exploded',
+            ],
+          },
+        },
+        left: [
+          {
+            repos: {
+              api: {
+                checkout: false,
+                branch: true,
+              },
+              web: {
+                checkout: false,
+                branch: true,
+              },
+              root: {
+                checkout: false,
+                branch: true,
+              },
+            },
+            row: false,
+            archived: true,
+            journal: true,
+            observability: true,
+          },
+        ],
+      },
+      'Auto Delete with a failing member teardown it does not tolerate': {
+        journal: ['worktree-archive teardown-script pending'],
+        effects: [
+          'cancel setup',
+          'run before-teardown',
+          'run teardown api',
+          'run teardown web',
+        ],
+        broadcasts: [],
+        removals: [],
+        answer: {
+          resolved: {
+            status: 'attention',
+            recovery: {
+              version: 1,
+              code: 'external.worktree_recovery_required',
+              intent: 'delete',
+              subject: {
+                workspaceId: 'members-trace',
+                worktreeId: '<worktree>',
+                createdAt: '<createdAt>',
+              },
+              evidence: {
+                kind: 'journal',
+                operation: 'worktree-archive',
+                operationId: '<operationId>',
+                attribution: 'subject',
+              },
+              stoppingPoint: {
+                phase: 'teardown-script',
+                state: 'pending',
+              },
+              check: 'unknown',
+              retained: {
+                checkout: {
+                  presence: 'unknown',
+                  verification: 'unknown',
+                },
+                stagedCopy: {
+                  presence: 'unknown',
+                  verification: 'unknown',
+                },
+                gitSnapshot: {
+                  presence: 'unknown',
+                  verification: 'unknown',
+                },
+                committedArchive: {
+                  presence: 'unknown',
+                  verification: 'unknown',
+                },
+                chats: {
+                  presence: 'unknown',
+                  verification: 'unknown',
+                },
+              },
+              actions: {
+                retry: {
+                  eligible: false,
+                  reason: 'unavailable',
+                },
+                finishArchive: {
+                  eligible: false,
+                  reason: 'unavailable',
+                },
+                discard: {
+                  eligible: false,
+                  reason: 'unavailable',
+                },
+                keepWorktree: {
+                  eligible: false,
+                  reason: 'future-capability',
+                },
+              },
+              destination: {
+                kind: 'recovery',
+              },
+            },
+            fresh: true,
+          },
+        },
+        left: [
+          {
+            repos: {
+              api: {
+                checkout: true,
+                branch: true,
+              },
+              web: {
+                checkout: true,
+                branch: true,
+              },
+              root: {
+                checkout: true,
+                branch: true,
+              },
+            },
+            row: true,
+            archived: false,
+            journal: false,
+            observability: true,
+          },
+        ],
+      },
+      'an app archive whose member teardown fails': {
+        journal: ['worktree-archive teardown-script pending'],
+        effects: [
+          'cancel setup',
+          'run before-teardown',
+          'run teardown api',
+          'run teardown web',
+        ],
+        broadcasts: [],
+        removals: [],
+        answer: {
+          rejected:
+            '{"v":1,"appError":{"code":"app.unexpected","referenceId":"<referenceId>","copy":{"title":"Something went wrong.","description":"Reload to get back to a working state."},"occurredAt":"<occurredAt>","detail":{"name":"AutoArchiveTeardownFailedError","message":"AutoArchiveTeardownFailedError: Archive teardown failed: teardown api exploded"},"source":"ipc:workspace:archive-worktree","recordedBy":"main","kind":"defect"},"legacy":"AutoArchiveTeardownFailedError: AutoArchiveTeardownFailedError: Archive teardown failed: teardown api exploded"}',
+        },
+        left: [
+          {
+            repos: {
+              api: {
+                checkout: true,
+                branch: true,
+              },
+              web: {
+                checkout: true,
+                branch: true,
+              },
+              root: {
+                checkout: true,
+                branch: true,
+              },
+            },
+            row: true,
+            archived: false,
+            journal: false,
+            observability: true,
+          },
+        ],
+      },
+      'a retained archive whose root branch changes during it': {
+        journal: [
+          'worktree-archive live-state-teardown done',
+          'worktree-archive retained-payload-capture done',
+          'worktree-archive git-capture done',
+          'worktree-archive provider-capture done',
+        ],
+        effects: [],
+        broadcasts: [],
+        removals: [],
+        answer: {
+          rejected:
+            'Cannot safely archive the worktree because repository __workspace_root__ no longer matches confirmed branch "trace/root-renamed".',
+        },
+        left: [
+          {
+            repos: {
+              api: {
+                checkout: true,
+                branch: true,
+              },
+              web: {
+                checkout: true,
+                branch: true,
+              },
+              root: {
+                checkout: true,
+                branch: true,
+              },
+            },
+            row: true,
+            archived: false,
+            journal: true,
+            observability: true,
+          },
+        ],
+      },
+      'a restore rollback that keeps no archive': {
+        journal: [
+          'worktree-delete live-state-teardown done',
+          'worktree-delete checkout-removal done',
+          'worktree-delete git-worktree-unregister done',
+          'worktree-delete checkout-removal done',
+          'worktree-delete git-worktree-unregister done',
+          'worktree-delete checkout-removal done',
+          'worktree-delete git-worktree-unregister done',
+          'worktree-delete pipeline-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete sidecar-cleanup done',
+          'worktree-delete sidecar:chat state failed',
+          'worktree-delete sidecar:chat search index done',
+          'worktree-delete sidecar:worktree summary done',
+          'worktree-delete sidecar:entry cost done',
+          'worktree-delete sidecar:attachments done',
+          'worktree-delete sidecar:workflow assistant scopes done',
+          'worktree-delete sidecar:browser tab state done',
+          'worktree-delete sidecar:code graph engine done',
+          'worktree-delete sidecar:legacy review chats done',
+          'worktree-delete sidecar:tracked plans done',
+          'worktree-delete sidecar:detected plans done',
+          'worktree-delete sidecar:script run logs done',
+          'worktree-delete sidecar:split map done',
+          'worktree-delete sidecar:hook run logs done',
+          'worktree-delete sidecar:chat plugin state done',
+          'worktree-delete sidecar:agent observability records done',
+          'worktree-delete sidecar:worktree metadata done',
+          'worktree-delete compatibility-symlinks done',
+          'worktree-delete canonical-row-removal done',
+          'worktree-delete browser-retirement done',
+          'worktree-delete deferred-browser-retirement done',
+          'worktree-delete watcher-commit done',
+          'worktree-delete temporary-workspace-cleanup done',
+        ],
+        effects: [],
+        broadcasts: [],
+        removals: ['api', 'web', 'root'],
+        answer: {
+          resolved: {
+            success: true,
+            warnings: [
+              'Failed to remove chat state for this worktree: path not found',
+            ],
+          },
+        },
+        left: [
+          {
+            repos: {
+              api: {
+                checkout: false,
+                branch: true,
+              },
+              web: {
+                checkout: false,
+                branch: true,
+              },
+              root: {
+                checkout: false,
+                branch: true,
+              },
+            },
+            row: false,
+            archived: false,
+            journal: true,
+            observability: false,
+          },
+        ],
+      },
+      'an import rollback that deletes its branches': {
+        journal: [
+          'worktree-delete live-state-teardown done',
+          'worktree-delete checkout-removal done',
+          'worktree-delete git-worktree-unregister done',
+          'worktree-delete checkout-removal done',
+          'worktree-delete git-worktree-unregister done',
+          'worktree-delete checkout-removal done',
+          'worktree-delete git-worktree-unregister done',
+          'worktree-delete branch-deletion done',
+          'worktree-delete branch-delete-ref done',
+          'worktree-delete branch-delete-ref done',
+          'worktree-delete branch-delete-ref done',
+          'worktree-delete pipeline-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete sidecar-cleanup done',
+          'worktree-delete sidecar:chat state failed',
+          'worktree-delete sidecar:chat search index done',
+          'worktree-delete sidecar:worktree summary done',
+          'worktree-delete sidecar:entry cost done',
+          'worktree-delete sidecar:attachments done',
+          'worktree-delete sidecar:workflow assistant scopes done',
+          'worktree-delete sidecar:browser tab state done',
+          'worktree-delete sidecar:code graph engine done',
+          'worktree-delete sidecar:legacy review chats done',
+          'worktree-delete sidecar:tracked plans done',
+          'worktree-delete sidecar:detected plans done',
+          'worktree-delete sidecar:script run logs done',
+          'worktree-delete sidecar:split map done',
+          'worktree-delete sidecar:hook run logs done',
+          'worktree-delete sidecar:chat plugin state done',
+          'worktree-delete sidecar:agent observability records done',
+          'worktree-delete sidecar:worktree metadata done',
+          'worktree-delete compatibility-symlinks done',
+          'worktree-delete canonical-row-removal done',
+          'worktree-delete browser-retirement done',
+          'worktree-delete deferred-browser-retirement done',
+          'worktree-delete watcher-commit done',
+          'worktree-delete temporary-workspace-cleanup done',
+        ],
+        effects: [],
+        broadcasts: [],
+        removals: ['api', 'web', 'root'],
+        answer: {
+          resolved: {
+            success: true,
+            warnings: [
+              'Failed to remove chat state for this worktree: path not found',
+            ],
+          },
+        },
+        left: [
+          {
+            repos: {
+              api: {
+                checkout: false,
+                branch: false,
+              },
+              web: {
+                checkout: false,
+                branch: false,
+              },
+              root: {
+                checkout: false,
+                branch: false,
+              },
+            },
+            row: false,
+            archived: false,
+            journal: true,
+            observability: false,
+          },
+        ],
+      },
+      'a rollback with its branches of a member checkout already gone': {
+        journal: [
+          'worktree-delete live-state-teardown done',
+          'worktree-delete checkout-removal done',
+          'worktree-delete checkout-directory-removal done',
+          'worktree-delete checkout-removal done',
+          'worktree-delete git-worktree-unregister done',
+          'worktree-delete checkout-removal done',
+          'worktree-delete git-worktree-unregister done',
+          'worktree-delete branch-deletion done',
+          'worktree-delete branch-delete-ref done',
+          'worktree-delete branch-delete-ref done',
+          'worktree-delete pipeline-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete sidecar-cleanup done',
+          'worktree-delete sidecar:chat state failed',
+          'worktree-delete sidecar:chat search index done',
+          'worktree-delete sidecar:worktree summary done',
+          'worktree-delete sidecar:entry cost done',
+          'worktree-delete sidecar:attachments done',
+          'worktree-delete sidecar:workflow assistant scopes done',
+          'worktree-delete sidecar:browser tab state done',
+          'worktree-delete sidecar:code graph engine done',
+          'worktree-delete sidecar:legacy review chats done',
+          'worktree-delete sidecar:tracked plans done',
+          'worktree-delete sidecar:detected plans done',
+          'worktree-delete sidecar:script run logs done',
+          'worktree-delete sidecar:split map done',
+          'worktree-delete sidecar:hook run logs done',
+          'worktree-delete sidecar:chat plugin state done',
+          'worktree-delete sidecar:agent observability records done',
+          'worktree-delete sidecar:worktree metadata done',
+          'worktree-delete compatibility-symlinks done',
+          'worktree-delete canonical-row-removal done',
+          'worktree-delete browser-retirement done',
+          'worktree-delete deferred-browser-retirement done',
+          'worktree-delete watcher-commit done',
+          'worktree-delete temporary-workspace-cleanup done',
+        ],
+        effects: [],
+        broadcasts: [],
+        removals: ['api', 'web', 'root'],
+        answer: {
+          resolved: {
+            success: true,
+            warnings: [
+              'Failed to remove chat state for this worktree: path not found',
+            ],
+          },
+        },
+        left: [
+          {
+            repos: {
+              api: {
+                checkout: false,
+                branch: true,
+              },
+              web: {
+                checkout: false,
+                branch: false,
+              },
+              root: {
+                checkout: false,
+                branch: false,
+              },
+            },
+            row: false,
+            archived: false,
+            journal: true,
+            observability: false,
+          },
+        ],
+      },
+      'a rollback of two members sharing one repository': {
+        journal: [
+          'worktree-delete live-state-teardown done',
+          'worktree-delete checkout-removal done',
+          'worktree-delete git-worktree-unregister done',
+          'worktree-delete checkout-removal done',
+          'worktree-delete checkout-directory-removal done',
+          'worktree-delete branch-deletion done',
+          'worktree-delete branch-delete-ref done',
+          'worktree-delete checkout-removal done',
+          'worktree-delete git-worktree-unregister done',
+          'worktree-delete branch-deletion done',
+          'worktree-delete branch-delete-ref done',
+          'worktree-delete checkout-removal done',
+          'worktree-delete git-worktree-unregister done',
+          'worktree-delete branch-deletion done',
+          'worktree-delete branch-delete-ref done',
+          'worktree-delete pipeline-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete sidecar-cleanup done',
+          'worktree-delete sidecar:chat state failed',
+          'worktree-delete sidecar:chat search index done',
+          'worktree-delete sidecar:worktree summary done',
+          'worktree-delete sidecar:entry cost done',
+          'worktree-delete sidecar:attachments done',
+          'worktree-delete sidecar:workflow assistant scopes done',
+          'worktree-delete sidecar:browser tab state done',
+          'worktree-delete sidecar:code graph engine done',
+          'worktree-delete sidecar:legacy review chats done',
+          'worktree-delete sidecar:tracked plans done',
+          'worktree-delete sidecar:detected plans done',
+          'worktree-delete sidecar:script run logs done',
+          'worktree-delete sidecar:split map done',
+          'worktree-delete sidecar:hook run logs done',
+          'worktree-delete sidecar:chat plugin state done',
+          'worktree-delete sidecar:agent observability records done',
+          'worktree-delete sidecar:worktree metadata done',
+          'worktree-delete compatibility-symlinks done',
+          'worktree-delete canonical-row-removal done',
+          'worktree-delete browser-retirement done',
+          'worktree-delete deferred-browser-retirement done',
+          'worktree-delete watcher-commit done',
+          'worktree-delete temporary-workspace-cleanup done',
+        ],
+        effects: [],
+        broadcasts: [],
+        removals: ['api', 'api-alias', 'web', 'root'],
+        answer: {
+          resolved: {
+            success: true,
+            warnings: [
+              'Failed to remove chat state for this worktree: path not found',
+            ],
+          },
+        },
+        left: [
+          {
+            repos: {
+              api: {
+                checkout: false,
+                branch: false,
+              },
+              web: {
+                checkout: false,
+                branch: false,
+              },
+              'api-alias': {
+                checkout: false,
+                branch: false,
+              },
+              root: {
+                checkout: false,
+                branch: false,
+              },
+            },
+            row: false,
+            archived: false,
+            journal: true,
+            observability: false,
+          },
+        ],
+      },
+      'a rollback that removes a stale unmanaged child': {
+        journal: [
+          'worktree-delete live-state-teardown done',
+          'worktree-delete checkout-removal done',
+          'worktree-delete git-worktree-unregister done',
+          'worktree-delete branch-deletion done',
+          'worktree-delete branch-delete-ref done',
+          'worktree-delete checkout-removal done',
+          'worktree-delete git-worktree-unregister done',
+          'worktree-delete branch-deletion done',
+          'worktree-delete branch-delete-ref done',
+          'worktree-delete directory-removal done',
+          'worktree-delete checkout-removal done',
+          'worktree-delete git-worktree-unregister done',
+          'worktree-delete branch-deletion done',
+          'worktree-delete branch-delete-ref done',
+          'worktree-delete pipeline-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete sidecar-cleanup done',
+          'worktree-delete sidecar:chat state failed',
+          'worktree-delete sidecar:chat search index done',
+          'worktree-delete sidecar:worktree summary done',
+          'worktree-delete sidecar:entry cost done',
+          'worktree-delete sidecar:attachments done',
+          'worktree-delete sidecar:workflow assistant scopes done',
+          'worktree-delete sidecar:browser tab state done',
+          'worktree-delete sidecar:code graph engine done',
+          'worktree-delete sidecar:legacy review chats done',
+          'worktree-delete sidecar:tracked plans done',
+          'worktree-delete sidecar:detected plans done',
+          'worktree-delete sidecar:script run logs done',
+          'worktree-delete sidecar:split map done',
+          'worktree-delete sidecar:hook run logs done',
+          'worktree-delete sidecar:chat plugin state done',
+          'worktree-delete sidecar:agent observability records done',
+          'worktree-delete sidecar:worktree metadata done',
+          'worktree-delete compatibility-symlinks done',
+          'worktree-delete canonical-row-removal done',
+          'worktree-delete browser-retirement done',
+          'worktree-delete deferred-browser-retirement done',
+          'worktree-delete watcher-commit done',
+          'worktree-delete temporary-workspace-cleanup done',
+        ],
+        effects: [],
+        broadcasts: [],
+        removals: ['api', 'web', 'old', 'root'],
+        answer: {
+          resolved: {
+            success: true,
+            warnings: [
+              'Failed to remove chat state for this worktree: path not found',
+            ],
+          },
+        },
+        left: [
+          {
+            repos: {
+              api: {
+                checkout: false,
+                branch: false,
+              },
+              web: {
+                checkout: false,
+                branch: false,
+              },
+              root: {
+                checkout: false,
+                branch: false,
+              },
+            },
+            row: false,
+            archived: false,
+            journal: true,
+            observability: false,
+          },
+        ],
+      },
+      'a rollback that skips an excluded absent member': {
+        journal: [
+          'worktree-delete live-state-teardown done',
+          'worktree-delete checkout-removal done',
+          'worktree-delete git-worktree-unregister done',
+          'worktree-delete branch-deletion done',
+          'worktree-delete branch-delete-ref done',
+          'worktree-delete checkout-removal done',
+          'worktree-delete git-worktree-unregister done',
+          'worktree-delete branch-deletion done',
+          'worktree-delete branch-delete-ref done',
+          'worktree-delete pipeline-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete sidecar-cleanup done',
+          'worktree-delete sidecar:chat state failed',
+          'worktree-delete sidecar:chat search index done',
+          'worktree-delete sidecar:worktree summary done',
+          'worktree-delete sidecar:entry cost done',
+          'worktree-delete sidecar:attachments done',
+          'worktree-delete sidecar:workflow assistant scopes done',
+          'worktree-delete sidecar:browser tab state done',
+          'worktree-delete sidecar:code graph engine done',
+          'worktree-delete sidecar:legacy review chats done',
+          'worktree-delete sidecar:tracked plans done',
+          'worktree-delete sidecar:detected plans done',
+          'worktree-delete sidecar:script run logs done',
+          'worktree-delete sidecar:split map done',
+          'worktree-delete sidecar:hook run logs done',
+          'worktree-delete sidecar:chat plugin state done',
+          'worktree-delete sidecar:agent observability records done',
+          'worktree-delete sidecar:worktree metadata done',
+          'worktree-delete compatibility-symlinks done',
+          'worktree-delete canonical-row-removal done',
+          'worktree-delete browser-retirement done',
+          'worktree-delete deferred-browser-retirement done',
+          'worktree-delete watcher-commit done',
+          'worktree-delete temporary-workspace-cleanup done',
+        ],
+        effects: [],
+        broadcasts: [],
+        removals: ['api', 'root'],
+        answer: {
+          resolved: {
+            success: true,
+            warnings: [
+              'Failed to remove chat state for this worktree: path not found',
+            ],
+          },
+        },
+        left: [
+          {
+            repos: {
+              api: {
+                checkout: false,
+                branch: false,
+              },
+              web: {
+                checkout: false,
+                branch: false,
+              },
+              root: {
+                checkout: false,
+                branch: false,
+              },
+            },
+            row: false,
+            archived: false,
+            journal: true,
+            observability: false,
+          },
+        ],
+      },
+      'a rollback in a project without a source repository': {
+        journal: [
+          'worktree-delete live-state-teardown done',
+          'worktree-delete checkout-removal done',
+          'worktree-delete git-worktree-unregister done',
+          'worktree-delete branch-deletion done',
+          'worktree-delete branch-delete-ref done',
+          'worktree-delete checkout-removal done',
+          'worktree-delete git-worktree-unregister done',
+          'worktree-delete branch-deletion done',
+          'worktree-delete branch-delete-ref done',
+          'worktree-delete directory-removal done',
+          'worktree-delete pipeline-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete turn-diff-cleanup done',
+          'worktree-delete sidecar-cleanup done',
+          'worktree-delete sidecar:chat state failed',
+          'worktree-delete sidecar:chat search index done',
+          'worktree-delete sidecar:worktree summary done',
+          'worktree-delete sidecar:entry cost done',
+          'worktree-delete sidecar:attachments done',
+          'worktree-delete sidecar:workflow assistant scopes done',
+          'worktree-delete sidecar:browser tab state done',
+          'worktree-delete sidecar:code graph engine done',
+          'worktree-delete sidecar:legacy review chats done',
+          'worktree-delete sidecar:tracked plans done',
+          'worktree-delete sidecar:detected plans done',
+          'worktree-delete sidecar:script run logs done',
+          'worktree-delete sidecar:split map done',
+          'worktree-delete sidecar:hook run logs done',
+          'worktree-delete sidecar:chat plugin state done',
+          'worktree-delete sidecar:agent observability records done',
+          'worktree-delete sidecar:worktree metadata done',
+          'worktree-delete compatibility-symlinks done',
+          'worktree-delete canonical-row-removal done',
+          'worktree-delete browser-retirement done',
+          'worktree-delete deferred-browser-retirement done',
+          'worktree-delete watcher-commit done',
+          'worktree-delete temporary-workspace-cleanup done',
+        ],
+        effects: [],
+        broadcasts: [],
+        removals: ['api', 'web', 'root'],
+        answer: {
+          resolved: {
+            success: true,
+            warnings: [
+              'Failed to remove chat state for this worktree: path not found',
+            ],
+          },
+        },
+        left: [
+          {
+            repos: {
+              api: {
+                checkout: false,
+                branch: false,
+              },
+              web: {
+                checkout: false,
+                branch: false,
+              },
+              root: {
+                checkout: false,
+                branch: false,
+              },
+            },
+            row: false,
+            archived: false,
+            journal: true,
+            observability: false,
+          },
+        ],
+      },
+      'an app archive of a member the Git snapshot refuses': {
+        journal: [
+          'worktree-archive live-state-teardown done',
+          'worktree-archive retained-payload-capture done',
+          'worktree-archive git-capture failed',
+          'worktree-archive file-quarantine done',
+          'worktree-archive provider-capture done',
+          'worktree-archive retained-git-cleanup done',
+          'worktree-archive pipeline-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive retained-manifest-commit done',
+          'worktree-archive browser-retirement done',
+          'worktree-archive sidecar-cleanup done',
+          'worktree-archive sidecar:chat state done',
+          'worktree-archive sidecar:chat search index done',
+          'worktree-archive sidecar:worktree summary done',
+          'worktree-archive sidecar:entry cost done',
+          'worktree-archive sidecar:attachments done',
+          'worktree-archive sidecar:workflow assistant scopes done',
+          'worktree-archive sidecar:browser tab state done',
+          'worktree-archive sidecar:code graph engine done',
+          'worktree-archive sidecar:legacy review chats done',
+          'worktree-archive sidecar:tracked plans done',
+          'worktree-archive sidecar:detected plans done',
+          'worktree-archive sidecar:script run logs done',
+          'worktree-archive sidecar:split map done',
+          'worktree-archive sidecar:hook run logs done',
+          'worktree-archive sidecar:chat plugin state done',
+          'worktree-archive sidecar:agent observability records done',
+          'worktree-archive sidecar:worktree metadata done',
+          'worktree-archive compatibility-symlinks done',
+          'worktree-archive canonical-row-removal done',
+          'worktree-archive deferred-browser-retirement done',
+          'worktree-archive watcher-commit done',
+          'worktree-archive temporary-workspace-cleanup done',
+        ],
+        effects: ['drain live state'],
+        broadcasts: [
+          'archived-containers:changed',
+          'archived-containers:changed',
+        ],
+        removals: ['quarantine'],
+        answer: {
+          resolved: {
+            status: 'archived',
+            success: true,
+            warnings: [
+              'Recovered remaining files without Git history or staging. Branches were preserved.',
+            ],
+          },
+        },
+        left: [
+          {
+            repos: {
+              api: {
+                checkout: false,
+                branch: true,
+              },
+              web: {
+                checkout: false,
+                branch: true,
+              },
+              root: {
+                checkout: false,
+                branch: true,
+              },
+            },
+            row: false,
+            archived: true,
+            journal: true,
+            observability: true,
+          },
+        ],
+      },
+      "a split's archive that restores the root only": {
+        journal: [
+          'worktree-archive live-state-teardown done',
+          'worktree-archive retained-payload-capture done',
+          'worktree-archive git-capture done',
+          'worktree-archive provider-capture done',
+          'worktree-archive checkout-quarantine done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive quarantine-directory-removal done',
+          'worktree-archive branch-deletion done',
+          'worktree-archive pipeline-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive retained-manifest-commit done',
+          'worktree-archive browser-retirement done',
+          'worktree-archive git-capture-completion done',
+          'worktree-archive sidecar-cleanup done',
+          'worktree-archive sidecar:chat state done',
+          'worktree-archive sidecar:chat search index done',
+          'worktree-archive sidecar:worktree summary done',
+          'worktree-archive sidecar:entry cost done',
+          'worktree-archive sidecar:attachments done',
+          'worktree-archive sidecar:workflow assistant scopes done',
+          'worktree-archive sidecar:browser tab state done',
+          'worktree-archive sidecar:code graph engine done',
+          'worktree-archive sidecar:legacy review chats done',
+          'worktree-archive sidecar:tracked plans done',
+          'worktree-archive sidecar:detected plans done',
+          'worktree-archive sidecar:script run logs done',
+          'worktree-archive sidecar:split map done',
+          'worktree-archive sidecar:hook run logs done',
+          'worktree-archive sidecar:chat plugin state done',
+          'worktree-archive sidecar:agent observability records done',
+          'worktree-archive sidecar:worktree metadata done',
+          'worktree-archive compatibility-symlinks done',
+          'worktree-archive canonical-row-removal done',
+          'worktree-archive deferred-browser-retirement done',
+          'worktree-archive watcher-commit done',
+          'worktree-archive temporary-workspace-cleanup done',
+        ],
+        effects: [],
+        broadcasts: [
+          'archived-containers:changed',
+          'archived-containers:changed',
+        ],
+        removals: ['api', 'web', 'root', 'quarantine'],
+        answer: {
+          resolved: {
+            success: true,
+            warnings: [],
+          },
+        },
+        left: [
+          {
+            repos: {
+              api: {
+                checkout: false,
+                branch: false,
+              },
+              web: {
+                checkout: false,
+                branch: false,
+              },
+              root: {
+                checkout: false,
+                branch: false,
+              },
+            },
+            row: false,
+            archived: true,
+            journal: true,
+            observability: false,
+          },
+        ],
+      },
+      'a project deletion of two worktrees': {
+        journal: [
+          'workspace-delete child done',
+          'worktree-archive teardown-script done',
+          'worktree-archive live-state-teardown done',
+          'worktree-archive retained-payload-capture done',
+          'worktree-archive git-capture done',
+          'worktree-archive provider-capture done',
+          'worktree-archive checkout-quarantine done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive quarantine-directory-removal done',
+          'worktree-archive branch-deletion done',
+          'worktree-archive pipeline-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive retained-manifest-commit done',
+          'worktree-archive browser-retirement done',
+          'worktree-archive git-capture-completion done',
+          'worktree-archive sidecar-cleanup done',
+          'worktree-archive sidecar:chat state done',
+          'worktree-archive sidecar:chat search index done',
+          'worktree-archive sidecar:worktree summary done',
+          'worktree-archive sidecar:entry cost done',
+          'worktree-archive sidecar:attachments done',
+          'worktree-archive sidecar:workflow assistant scopes done',
+          'worktree-archive sidecar:browser tab state done',
+          'worktree-archive sidecar:code graph engine done',
+          'worktree-archive sidecar:legacy review chats done',
+          'worktree-archive sidecar:tracked plans done',
+          'worktree-archive sidecar:detected plans done',
+          'worktree-archive sidecar:script run logs done',
+          'worktree-archive sidecar:split map done',
+          'worktree-archive sidecar:hook run logs done',
+          'worktree-archive sidecar:chat plugin state done',
+          'worktree-archive sidecar:agent observability records done',
+          'worktree-archive sidecar:worktree metadata done',
+          'worktree-archive compatibility-symlinks done',
+          'worktree-archive canonical-row-removal done',
+          'worktree-archive deferred-browser-retirement done',
+          'worktree-archive watcher-commit done',
+          'worktree-archive temporary-workspace-cleanup done',
+          'workspace-delete child done',
+          'worktree-archive teardown-script done',
+          'worktree-archive live-state-teardown done',
+          'worktree-archive retained-payload-capture done',
+          'worktree-archive git-capture done',
+          'worktree-archive provider-capture done',
+          'worktree-archive checkout-quarantine done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive git-worktree-removal done',
+          'worktree-archive quarantine-directory-removal done',
+          'worktree-archive branch-deletion done',
+          'worktree-archive pipeline-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive retained-manifest-commit done',
+          'worktree-archive browser-retirement done',
+          'worktree-archive git-capture-completion done',
+          'worktree-archive sidecar-cleanup done',
+          'worktree-archive sidecar:chat state done',
+          'worktree-archive sidecar:chat search index done',
+          'worktree-archive sidecar:worktree summary done',
+          'worktree-archive sidecar:entry cost done',
+          'worktree-archive sidecar:attachments done',
+          'worktree-archive sidecar:workflow assistant scopes done',
+          'worktree-archive sidecar:browser tab state done',
+          'worktree-archive sidecar:code graph engine done',
+          'worktree-archive sidecar:legacy review chats done',
+          'worktree-archive sidecar:tracked plans done',
+          'worktree-archive sidecar:detected plans done',
+          'worktree-archive sidecar:script run logs done',
+          'worktree-archive sidecar:split map done',
+          'worktree-archive sidecar:hook run logs done',
+          'worktree-archive sidecar:chat plugin state done',
+          'worktree-archive sidecar:agent observability records done',
+          'worktree-archive sidecar:worktree metadata done',
+          'worktree-archive compatibility-symlinks done',
+          'worktree-archive canonical-row-removal done',
+          'worktree-archive deferred-browser-retirement done',
+          'worktree-archive watcher-commit done',
+          'worktree-archive temporary-workspace-cleanup done',
+          'workspace-delete canonical-index-removal done',
+          'workspace-delete workspace-directory-removal done',
+          'workspace-delete archive-recovery-holds done',
+          'workspace-delete archived-git-refs done',
+          'workspace-delete archived-git-refs done',
+          'workspace-delete chat-search-rows done',
+        ],
+        effects: [
+          'cancel setup',
+          'run before-teardown',
+          'run teardown api',
+          'run teardown web',
+          'run after-teardown',
+          'drain live state',
+          'cancel setup',
+          'run before-teardown',
+          'run teardown api',
+          'run teardown web',
+          'run after-teardown',
+          'drain live state',
+        ],
+        broadcasts: [
+          'archived-containers:changed',
+          'archived-containers:changed',
+          'archived-containers:changed',
+          'archived-containers:changed',
+        ],
+        removals: [
+          'api-2',
+          'web-2',
+          'root-2',
+          'quarantine-2',
+          'api',
+          'web',
+          'root',
+          'quarantine',
+        ],
+        answer: {},
+        left: [
+          {
+            repos: {
+              api: {
+                checkout: false,
+                branch: false,
+              },
+              web: {
+                checkout: false,
+                branch: false,
+              },
+              root: {
+                checkout: false,
+                branch: false,
+              },
+            },
+            row: false,
+            archived: false,
+            journal: true,
+            observability: true,
+          },
+          {
+            repos: {
+              api: {
+                checkout: false,
+                branch: false,
+              },
+              web: {
+                checkout: false,
+                branch: false,
+              },
+              root: {
+                checkout: false,
+                branch: false,
+              },
+            },
+            row: false,
+            archived: false,
+            journal: true,
+            observability: true,
+          },
+        ],
+      },
+      "the app's Delete with its branches of a worktree already gone": {
+        journal: [
+          'worktree-archive live-state-teardown done',
+          'worktree-archive checkout-removal done',
+          'worktree-archive checkout-directory-removal done',
+          'worktree-archive checkout-removal done',
+          'worktree-archive checkout-directory-removal done',
+          'worktree-archive checkout-removal done',
+          'worktree-archive checkout-directory-removal done',
+          'worktree-archive pipeline-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive turn-diff-cleanup done',
+          'worktree-archive sidecar-cleanup done',
+          'worktree-archive sidecar:chat state done',
+          'worktree-archive sidecar:chat search index done',
+          'worktree-archive sidecar:worktree summary done',
+          'worktree-archive sidecar:entry cost done',
+          'worktree-archive sidecar:attachments done',
+          'worktree-archive sidecar:workflow assistant scopes done',
+          'worktree-archive sidecar:browser tab state done',
+          'worktree-archive sidecar:code graph engine done',
+          'worktree-archive sidecar:legacy review chats done',
+          'worktree-archive sidecar:tracked plans done',
+          'worktree-archive sidecar:detected plans done',
+          'worktree-archive sidecar:script run logs done',
+          'worktree-archive sidecar:split map done',
+          'worktree-archive sidecar:hook run logs done',
+          'worktree-archive sidecar:chat plugin state done',
+          'worktree-archive sidecar:agent observability records done',
+          'worktree-archive sidecar:worktree metadata done',
+          'worktree-archive compatibility-symlinks done',
+          'worktree-archive canonical-row-removal done',
+          'worktree-archive browser-retirement done',
+          'worktree-archive deferred-browser-retirement done',
+          'worktree-archive watcher-commit done',
+          'worktree-archive temporary-workspace-cleanup done',
+        ],
+        effects: ['drain live state'],
+        broadcasts: [],
+        removals: ['api', 'web', 'root'],
+        answer: {
+          resolved: {
+            status: 'archived',
+            success: true,
+            warnings: [
+              'Local branches were preserved because their deletion could not be safely verified.',
+            ],
+          },
+        },
+        left: [
+          {
+            repos: {
+              api: {
+                checkout: false,
+                branch: true,
+              },
+              web: {
+                checkout: false,
+                branch: true,
+              },
+              root: {
+                checkout: false,
+                branch: true,
+              },
+            },
+            row: false,
+            archived: false,
+            journal: true,
+            observability: true,
+          },
+        ],
+      },
+    };
+
+    interface MultiRepoCase {
+      name: string;
+      branch: string;
+      fixture?: 'no-source' | 'member-group';
+      /** Creates the worktree on the wire with only these members. */
+      includedRepositoryIds?: string[];
+      /** A second worktree, created after the first. */
+      alsoBranch?: string;
+      arrange?: (
+        worktree: MultiRepoWorktree,
+        project: MultiRepoProject,
+      ) => Promise<void> | void;
+      removal: (worktree: MultiRepoWorktree) => Promise<unknown>;
+    }
+    const cases: MultiRepoCase[] = [
+      {
+        // A retained v2 container: children, then the root, each with its
+        // branch deletion.
+        name: 'an app archive with its teardown',
+        branch: 'trace/archive-teardown',
+        removal: ({ row }) => archiveFromApp(row, { runTeardown: true }),
+      },
+      {
+        name: "the app's Delete keeping its branches",
+        branch: 'trace/delete',
+        removal: ({ row }) =>
+          archiveFromApp(row, { lockAfterArchive: false, deleteBranch: false }),
+      },
+      {
+        name: "the app's Delete with its branches",
+        branch: 'trace/delete-branches',
+        removal: ({ row }) =>
+          archiveFromApp(row, { lockAfterArchive: false, deleteBranch: true }),
+      },
+      {
+        name: "the wire's archive",
+        branch: 'trace/wire-archive',
+        removal: async ({ row }) =>
+          archiveOnTheWire(row, await readForWire(row, MULTI), MULTI),
+      },
+      {
+        name: "the wire's keyed delete",
+        branch: 'trace/wire-delete',
+        removal: ({ row }) => deleteOnTheWire(row, MULTI),
+      },
+      {
+        name: 'Auto Delete with a tolerated failing member teardown',
+        branch: 'trace/auto-force',
+        removal: ({ row }) => autoDeleteMulti(row, 'force'),
+        arrange: failApiTeardown,
+      },
+      {
+        name: 'Auto Delete with a failing member teardown it does not tolerate',
+        branch: 'trace/auto-error',
+        removal: ({ row }) => autoDeleteMulti(row, 'error'),
+        arrange: failApiTeardown,
+      },
+      {
+        // The other members' teardowns still run; the root's after-teardown
+        // does not, and nothing is removed.
+        name: 'an app archive whose member teardown fails',
+        branch: 'trace/teardown-failed',
+        removal: ({ row }) => archiveFromApp(row, { runTeardown: true }),
+        arrange: failApiTeardown,
+      },
+      {
+        // The branch check before the archive passes; the retained
+        // container's root, captured after the drain, refuses.
+        name: 'a retained archive whose root branch changes during it',
+        branch: 'trace/root-renamed',
+        removal: ({ row, dir }) =>
+          archiveDirectly({
+            worktreeId: row.uuid,
+            expectedCreatedAt: row.createdAt,
+            expectedBranchName: 'trace/root-renamed',
+            retainAsArchivedContainer: true,
+            observabilityMode: 'live-service',
+            liveServices: {
+              cleanupLiveState: (): Promise<void> => {
+                git(dir, ['checkout', '-q', '-b', 'trace/renamed']);
+                return Promise.resolve();
+              },
+            },
+          }),
+      },
+      {
+        // A failed restore's rollback of its destination, as it calls it.
+        name: 'a restore rollback that keeps no archive',
+        branch: 'trace/restore-rollback',
+        removal: ({ row }) =>
+          archiveDirectly({
+            archiveTrigger: 'restore',
+            worktreeId: row.uuid,
+            retainAsArchivedContainer: false,
+            deleteBranch: false,
+          }),
+      },
+      {
+        // As D1a's import row: the branches are recorded in the row's journal
+        // before any checkout is removed.
+        name: 'an import rollback that deletes its branches',
+        branch: 'trace/import-rollback',
+        removal: ({ row }) =>
+          archiveDirectly({
+            archiveTrigger: 'import',
+            worktreeId: row.uuid,
+            retainAsArchivedContainer: false,
+            deleteBranch: true,
+          }),
+      },
+      {
+        // The gone member records no branch to delete; the others do.
+        name: 'a rollback with its branches of a member checkout already gone',
+        branch: 'trace/member-gone',
+        removal: ({ row }) => rollback(row, { deleteBranch: true }),
+        // Pruned too: whether Git still registers a deleted checkout depends
+        // on the platform (macOS's /var symlink defeats the path match).
+        arrange: async ({ dir }, { repos }) => {
+          await rm(path.join(dir, 'repos', 'api'), {
+            recursive: true,
+            force: true,
+          });
+          git(repos.api, ['worktree', 'prune']);
+        },
+      },
+      {
+        // One checkout, at the owner's folder, and one branch deletion.
+        name: 'a rollback of two members sharing one repository',
+        branch: 'trace/member-group',
+        fixture: 'member-group',
+        removal: ({ row }) => rollback(row),
+      },
+      {
+        // A folder under repos/ no member owns, as a removed member leaves.
+        name: 'a rollback that removes a stale unmanaged child',
+        branch: 'trace/stale-child',
+        removal: ({ row }) => rollback(row),
+        arrange: async ({ dir }) => {
+          await mkdir(path.join(dir, 'repos', 'old'));
+          await writeFile(path.join(dir, 'repos', 'old', 'left.txt'), 'x\n');
+        },
+      },
+      {
+        name: 'a rollback that skips an excluded absent member',
+        branch: 'trace/excluded',
+        includedRepositoryIds: ['api'],
+        removal: ({ row }) => rollback(row),
+      },
+      {
+        name: 'a rollback in a project without a source repository',
+        branch: 'trace/no-source',
+        fixture: 'no-source',
+        removal: ({ row }) => rollback(row),
+      },
+      {
+        // An intent-to-add file refuses the Git snapshot: files only (v3).
+        name: 'an app archive of a member the Git snapshot refuses',
+        branch: 'trace/files-only',
+        removal: ({ row }) => archiveFromApp(row),
+        arrange: async ({ dir }) => {
+          const api = path.join(dir, 'repos', 'api');
+          await writeFile(path.join(api, 'pending.txt'), 'new\n');
+          git(api, ['add', '-N', 'pending.txt']);
+        },
+      },
+      {
+        // A split's teardown of its source worktree, as it calls it when the
+        // root is archived.
+        name: "a split's archive that restores the root only",
+        branch: 'trace/root-only',
+        removal: ({ row }) =>
+          archiveDirectly({
+            archiveTrigger: 'split',
+            worktreeId: row.uuid,
+            observabilityMode: 'persisted-only',
+            retainAsArchivedContainer: true,
+            requireArchivedContainer: true,
+            lockAfterArchive: true,
+            captureWorkspaceRootFiles: true,
+            restoreScope: 'workspace-root-only',
+          }),
+      },
+      {
+        name: 'a project deletion of two worktrees',
+        branch: 'trace/project-first',
+        alsoBranch: 'trace/project-second',
+        removal: () =>
+          invoke(IPC_CHANNELS.workspaceDelete, { workspaceId: MULTI }),
+        arrange: () => {
+          // This host has no browser task registry, as in T3b.
+          spies.push(
+            jest
+              .spyOn(browserLifecycle, 'prepareWorkspaceBrowserRetirement')
+              .mockResolvedValue([]),
+          );
+        },
+      },
+      {
+        // The Delete the app sends for a worktree whose directory is gone: no
+        // archive is kept, and the branches it can't verify are preserved
+        // with a warning.
+        name: "the app's Delete with its branches of a worktree already gone",
+        branch: 'trace/worktree-gone',
+        removal: ({ row }) =>
+          archiveFromApp(row, {
+            lockAfterArchive: false,
+            deleteBranch: true,
+            deleteWithoutRetentionIfMissing: true,
+          }),
+        // Pruned too, in every repository, so macOS and Linux take the same
+        // path (macOS's /var symlink defeats Git's path match).
+        arrange: async ({ dir }, { repos, source }) => {
+          await rm(dir, { recursive: true, force: true });
+          for (const repoPath of [...Object.values(repos), source])
+            if (repoPath) git(repoPath, ['worktree', 'prune']);
+        },
+      },
+    ];
+
+    it.each(cases)(
+      '$name',
+      async ({
+        name,
+        branch,
+        fixture,
+        includedRepositoryIds,
+        alsoBranch,
+        arrange,
+        removal,
+      }) => {
+        const project = await createProject(fixture);
+        const worktrees = [
+          await createMultiWorktree(project, branch, includedRepositoryIds),
+        ];
+        if (alsoBranch)
+          worktrees.push(await createMultiWorktree(project, alsoBranch));
+        labelled = worktrees;
+        await seedObservability(
+          MULTI,
+          worktrees.map(({ row }) => row),
+        );
+        await arrange?.(worktrees[0], project);
+        effects.length = 0;
+        journal.length = 0;
+        broadcasts.length = 0;
+        removals.length = 0;
+
+        const trace = await traceOf(worktrees, project, () =>
+          removal(worktrees[0]),
+        );
+        expect(trace).toEqual(TRACES[name]);
       },
       TEST_TIMEOUT_MS,
     );
@@ -2030,6 +6063,7 @@ describe('archive confirmed for a branch (CAN-9079)', () => {
 
   afterAll(async () => {
     uninstallRowSource();
+    await closeChatSearchService();
     await rm(root, { recursive: true, force: true });
   });
 
@@ -2068,6 +6102,7 @@ describe('archive confirmed for a branch (CAN-9079)', () => {
 
   afterEach(async () => {
     await settleDetachedWork();
+    await closeChatSearchService();
     await runtime.shutdown();
     await closeW5Store?.();
     jest.restoreAllMocks();

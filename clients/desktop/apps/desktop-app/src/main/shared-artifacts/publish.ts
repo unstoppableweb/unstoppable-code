@@ -847,3 +847,15 @@ export function createSharedArtifactPublisher(
     },
   };
 }
+
+let sharedPublisher: SharedArtifactPublisher | null = null;
+
+/**
+ * The process's one publisher. The share dialog's IPC and the agent actions
+ * share it, so its in-flight dedupe and lost-commit replay cover both: a
+ * dialog create and an agent publish of one source never make two artifacts.
+ */
+export function getSharedArtifactPublisher(): SharedArtifactPublisher {
+  sharedPublisher ??= createSharedArtifactPublisher();
+  return sharedPublisher;
+}

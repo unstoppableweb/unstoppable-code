@@ -31,7 +31,6 @@ import type {
   IncomingTeamInvitationAction,
   OrganizationConfigDetail,
   OrganizationDetail,
-  OrganizationExternalShareListResponse,
   OrganizationLogoContentType,
   OrganizationRole,
   OrganizationSummary,
@@ -56,6 +55,7 @@ import type {
   SetOrganizationRepositoryHiddenResult,
 } from '@canopy/protocol/settings/organization-repositories';
 import { SettingsOperationError } from '@canopy/protocol/settings/errors';
+import type { BotMode } from '@canopy/protocol/bots/bot-mode';
 
 /**
  * Organization settings data helpers. Each helper names a fixed
@@ -542,6 +542,28 @@ export async function updateEnforceMemberDataSharing(
   );
 }
 
+/**
+ * Set an organization's Bot modes (CAN-10152, UI CAN-10158): its default
+ * and the highest mode members can use. Sends only the fields given (`null`
+ * clears one), so the rest of the policies row is left untouched. The server
+ * refuses a default above the maximum, checked on the row it reads.
+ */
+export async function updateOrganizationBotModes(
+  client: AccountOrganizationSettingsClient,
+  orgId: string,
+  modes: {
+    readonly botDefaultMode?: BotMode | null;
+    readonly botMaxMode?: BotMode | null;
+  },
+): Promise<OrganizationConfigDetail> {
+  return settle(() =>
+    client.write('organization.settings.policies.update', {
+      organizationId: orgId,
+      ...modes,
+    }),
+  );
+}
+
 /** One member usage-data prohibition the org admin can set. */
 export type MemberUsageDataPolicyField =
   | 'prohibitMemberProductAnalytics'
@@ -571,24 +593,6 @@ export async function updateMemberUsageDataPolicy(
 }
 
 /**
- * Allow or stop members sharing worktrees and Cowork work with people outside
- * the organization. Sends ONLY `allowExternalContainerSharing`, so the
- * data-sharing policy on the same config row is left untouched.
- */
-export async function updateAllowExternalContainerSharing(
-  client: AccountOrganizationSettingsClient,
-  orgId: string,
-  allowExternalContainerSharing: boolean,
-): Promise<OrganizationConfigDetail> {
-  return settle(() =>
-    client.write('organization.settings.policies.update', {
-      organizationId: orgId,
-      allowExternalContainerSharing,
-    }),
-  );
-}
-
-/**
  * Whether members may turn on public links for this organization's shared
  * artifacts (CAN-8018). Turning it off pauses existing public links.
  */
@@ -601,37 +605,6 @@ export async function updateAllowPublicArtifactSharing(
     client.write('organization.settings.policies.update', {
       organizationId: orgId,
       allowPublicArtifactSharing,
-    }),
-  );
-}
-
-/**
- * One page of the organization's external shares (CAN-3420). Owners and
- * Admins only; the server refuses Members.
- */
-export async function listOrganizationExternalShares(
-  client: AccountOrganizationSettingsClient,
-  orgId: string,
-  cursor?: string,
-): Promise<OrganizationExternalShareListResponse> {
-  return settle(() =>
-    client.read('organization.externalShares.list', {
-      organizationId: orgId,
-      ...(cursor === undefined ? {} : { cursor }),
-    }),
-  );
-}
-
-/** Remove one external share right away (CAN-3420). */
-export async function removeOrganizationExternalShare(
-  client: AccountOrganizationSettingsClient,
-  orgId: string,
-  shareId: string,
-): Promise<void> {
-  await settle(() =>
-    client.write('organization.externalShares.remove', {
-      organizationId: orgId,
-      shareId,
     }),
   );
 }
@@ -787,7 +760,13 @@ export async function updateAiGatewayConfig(
 export async function connectOrganizationAiGateway(
   client: AccountOrganizationSettingsClient,
   orgId: string,
-  input: { baseUrl: string; kind?: AiGatewayKind; apiKey?: string },
+  input: {
+    baseUrl: string;
+    kind?: AiGatewayKind;
+    apiKey?: string;
+    gatewayId?: string;
+    saveKey?: boolean;
+  },
 ): Promise<AiGatewayConnectionResult> {
   return settle(() =>
     client.write('organization.settings.ai-gateway.connect', {

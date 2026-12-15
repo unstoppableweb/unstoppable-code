@@ -61,6 +61,7 @@ import {
   CommandIcon,
   HookIcon,
 } from '../icons/AppIcons';
+import { ROOT_APP_CONTENTS_ROW } from '../lib/customize-harness-rows';
 import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
 import { mcpEndpointKey } from '../lib/mcp-endpoint-key';
 import type { UnifiedEntryBundledServerRow } from '../lib/unified-plugin-entry';
@@ -1103,6 +1104,15 @@ export function PluginDetailContent({
     undefined,
     fileOfMember,
   );
+  // A root app config is found, not read, so its apps get one generic row.
+  // Only Codex runs them.
+  const listedRootApp = listComponents(
+    (d) => (d.rootApp ? [ROOT_APP_CONTENTS_ROW] : []),
+    (row) => row.description,
+  ).map((listed) => ({
+    ...listed,
+    harnesses: listed.harnesses.filter((harness) => harness === 'codex'),
+  }));
   const listedHooks = listComponents(
     (d) => d.hooks,
     // New Customize's Contents lists hooks that differ only in `async` apart.
@@ -1133,6 +1143,7 @@ export function PluginDetailContent({
     listedAgents.length +
     listedCommands.length +
     listedApps.length +
+    listedRootApp.length +
     listedHooks.length +
     listedMods.length +
     listedLspServers.length;
@@ -1223,6 +1234,11 @@ export function PluginDetailContent({
         };
       }),
     ),
+    ...listedRootApp.map(({ item, harnesses }) => ({
+      key: 'app:config',
+      ...item,
+      harnesses,
+    })),
     ...listedHooks.map(({ item: h, harnesses }, index) => ({
       key: `hook:${h.event}:${String(index)}`,
       type: 'Hook',
@@ -1682,12 +1698,18 @@ export function PluginDetailContent({
                 </ComponentSection>
               )}
 
-              {listedApps.length > 0 && (
+              {listedApps.length + listedRootApp.length > 0 && (
                 <ComponentSection title="Apps">
                   <NameDescriptionTable
                     caption="Apps"
-                    items={listedApps.map(
-                      ({ item: a, harnesses, slot }, i) => ({
+                    items={[
+                      ...listedRootApp.map(({ item, harnesses }) => ({
+                        key: 'app:config',
+                        name: item.name,
+                        description: item.description,
+                        harnesses,
+                      })),
+                      ...listedApps.map(({ item: a, harnesses, slot }, i) => ({
                         key: a.filePath || String(i),
                         name: a.name,
                         description: a.description,
@@ -1701,8 +1723,8 @@ export function PluginDetailContent({
                                 slot,
                               })
                           : undefined,
-                      }),
-                    )}
+                      })),
+                    ]}
                   />
                 </ComponentSection>
               )}

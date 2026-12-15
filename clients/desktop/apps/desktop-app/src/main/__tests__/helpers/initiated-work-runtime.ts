@@ -52,6 +52,8 @@ export function createTestInitiatedWork(dir: string): TestInitiatedWork {
     hookChatClaims: new HookChatClaims({ operations }),
     hookQueue: new HookQueue({
       operations,
+      cancelPipeline: (operationId, queueId): Promise<boolean> =>
+        operations.cancelQueuedPipeline(operationId, queueId),
       payloads: new HookQueuePayloadStore({
         directory: (): string => join(dir, 'hook-queue'),
         writeFileAtomically: (path, text): Promise<void> =>

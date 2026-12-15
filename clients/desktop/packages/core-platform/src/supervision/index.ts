@@ -10,6 +10,7 @@ import { killProcessTree } from './kill-tree';
 import { createProcessGroupLister } from './process-group-members';
 import { createProcessTableReader } from './process-table';
 import { NODE_SUPERVISION, type SupervisionOperations } from './shared';
+import { createWindowsTerminator } from './windows-process';
 
 export type { SupervisionOperations } from './shared';
 
@@ -34,6 +35,12 @@ export function createSupervisionServices(
     identifyProcess,
     readProcessTable,
     ...(listProcessGroup && { listProcessGroup }),
+    ...(os === 'win32' &&
+      ops.windowsTerminate && {
+        terminateIdentifiedProcess: createWindowsTerminator(
+          ops.windowsTerminate,
+        ),
+      }),
     bootRelation: createBootRelation(os, ops),
   };
   return Object.freeze(services);

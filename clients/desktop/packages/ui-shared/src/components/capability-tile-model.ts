@@ -257,9 +257,14 @@ function automationRunModel(
         : undefined,
       duration,
     ),
-    state: duration
-      ? { ...RUN_STATUS[status], detail: duration }
-      : RUN_STATUS[status],
+    // A run is listed for as long as it runs, so one no list names has ended
+    // in a way this receipt never saw.
+    state:
+      status === 'running' && live.runStatus === undefined
+        ? { label: 'Started', tone: 'muted' }
+        : duration
+          ? { ...RUN_STATUS[status], detail: duration }
+          : RUN_STATUS[status],
   };
 }
 

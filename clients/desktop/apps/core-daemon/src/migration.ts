@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { basename } from 'node:path';
 import {
   createRuntimeProfileGraph,
   defineRuntimeModule,
@@ -452,6 +453,11 @@ export function daemonMigrationFacts(build: {
   readonly buildVersion: string;
   readonly buildNumber: string;
   readonly executablePath: string;
+  /**
+   * Reads this daemon's static cdhash, the form Electron main expects
+   * (CAN-9055 B1). Required, so a composition can't silently drop it.
+   */
+  readonly peerIdentity: PeerIdentityServices;
 }): DaemonMigrationFacts | undefined {
   const buildOrder = migrationBuildOrder(build.buildNumber);
   if (
@@ -463,10 +469,13 @@ export function daemonMigrationFacts(build: {
   )
     return undefined;
   let digest: string | undefined;
+  // shortcut: without the addon (an older layout, a non-darwin host) coreDigest stays a sha256 of the executable; upgrade when every host reads a cdhash.
   const coreDigest = (): string =>
-    (digest ??= createHash('sha256')
-      .update(readFileSync(build.executablePath))
-      .digest('hex'));
+    (digest ??=
+      staticCdhash(build) ??
+      createHash('sha256')
+        .update(readFileSync(build.executablePath))
+        .digest('hex'));
   return {
     expected: {
       teamId: build.teamId,
@@ -474,7 +483,7 @@ export function daemonMigrationFacts(build: {
       buildId: build.buildId,
       secureMode: build.secureMode,
     },
-    // shortcut: coreDigest hashes the executable, not its cdhash, and the package digest and update epoch reuse it and the version; Q1's answer replaces them.
+    // shortcut: the package digest and update epoch reuse coreDigest and the version until they have their own sources.
     host: ({ authorityId, runtimeId }) => {
       // Admission reads a throw as host-unavailable and refuses.
       if (!authorityId) throw new Error('Migration host unavailable.');
@@ -495,6 +504,23 @@ export function daemonMigrationFacts(build: {
   };
 }
 
+/** As Electron main reads it: under the compiled team and the daemon's own file name (W10 per-file signing). */
+function staticCdhash(build: {
+  readonly teamId: string;
+  readonly executablePath: string;
+  readonly peerIdentity: PeerIdentityServices;
+}): string | undefined {
+  try {
+    const read = build.peerIdentity.readStaticCdhash(build.executablePath, {
+      team: build.teamId,
+      identifier: basename(build.executablePath),
+    });
+    return read.ok ? read.cdhash : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** What the daemon hands its migration hook once the vault and control plane exist. */
 export interface DaemonMigrationContext {
   readonly obligations: CanopyObligationRegistry;
@@ -509,7 +535,7 @@ export type DaemonMigrationHook = (
 /**
  * The device key's copy over the launcher channel (CAN-8407 5w-3). Nothing
  * for a channel that isn't ready; a ready one without its per-spawn auth or
- * facts is closed and refuses startup.
+ * facts is closed and refuses startup. A slot that cannot open declines.
  */
 export function daemonDeviceKeyMigration(options: {
   readonly prepared: ReturnType<typeof prepareDaemonMigration>;
@@ -534,9 +560,12 @@ export function daemonDeviceKeyMigration(options: {
     let slot: Awaited<ReturnType<DaemonVault['migrationSlot']>>;
     try {
       slot = await migrationSlot('remote-control-device-key');
-    } catch (error) {
+    } catch {
+      // CAN-9055 B3-pre: a slot that cannot open (a locked keychain) declines
+      // the copy. The launcher reads the channel's end before any prelude and
+      // keeps its owned launch, so startup goes on.
       channel.close();
-      throw error;
+      return { done: Promise.resolve(), close: () => Promise.resolve() };
     }
     return serveMigrationChannel({
       channel,

@@ -17,23 +17,26 @@
  *   visible reason, moves its Tasks to Archived and deleted and writes the
  *   tombstone. A step that fails leaves the Bot active or archived, never
  *   half-deleted, and a retry finishes the job.
- * - The default Bot is never edited, deleted or read here: its name is fixed
- *   (D3) and its settings keep their Orchestrator routes.
+ * - CAN-9953: the same two settings channels read and set Always allow Bot
+ *   changes, the one switch for every Bot, under the same checks.
+ * - The default Bot is never deleted or read here, and its only edit is its
+ *   avatar (CAN-10020): its name is fixed (D3), and its other settings keep
+ *   their Orchestrator routes.
  * - Bots off: nothing is read or written.
  */
 import type { IpcMainInvokeEvent } from 'electron';
 import { z } from 'zod';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { BotModeSchema } from '@canopy/protocol/bots/bot-mode';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
-import {
-  BOT_PROPOSAL_STANDING_SCOPES,
-  type BotDeleteFailureReason,
-  type BotDeleteResponse,
-  type BotEditFailureReason,
-  type BotEditResponse,
-  type BotProposalStandingScope,
-  type BotSettingsSaveResponse,
-  type BotSettingsView,
+import type {
+  BotAlwaysAllowView,
+  BotDeleteFailureReason,
+  BotDeleteResponse,
+  BotEditFailureReason,
+  BotEditResponse,
+  BotSettingsSaveResponse,
+  BotSettingsView,
 } from '@canopy/desktop-shared/lib/bot-proposals';
 import { MAX_ARCHIVE_RETENTION_DAYS } from '@canopy/desktop-shared/lib/archive-retention';
 import { normalizeArchiveRetentionDays } from '@canopy/protocol/archive-retention';
@@ -54,10 +57,12 @@ import {
   type BotRecord,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
+import { isWritableBotGlyph } from '@canopy/protocol/bot-glyph';
 import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import {
+  BotDefinitionVersionError,
   BotSettingsUnreadableError,
   type BotSettingsFile,
   type BotSettingsPatch,
@@ -107,6 +112,11 @@ const deleteRequestSchema = z.strictObject({ botId: BotIdSchema });
 
 const loadRequestSchema = z.strictObject({ botId: customBotId });
 
+/** CAN-9953: the person's one switch for every Bot, so no Bot is named. */
+const alwaysAllowLoadSchema = z.strictObject({
+  kind: z.literal('always_allow'),
+});
+
 const retentionDays = z
   .number()
   .int()
@@ -133,15 +143,30 @@ const saveRequestSchema = z.discriminatedUnion('kind', [
     kind: z.literal('plugins'),
     pluginSelections: z.unknown(),
   }),
-  // CAN-8702: only off. The standing choice is turned on only by the
-  // person's Apply with "Don't ask again" on a proposal card.
+  // CAN-10100: only 1, 2 or 3; anything else is an invalid request.
   z.strictObject({
     botId: customBotId,
-    kind: z.literal('proposal_auto_apply'),
-    // CAN-8925: one kind of change at a time.
-    scope: z.enum(BOT_PROPOSAL_STANDING_SCOPES),
-    enabled: z.literal(false),
+    kind: z.literal('workAtOnce'),
+    workAtOnce: z.union([z.literal(1), z.literal(2), z.literal(3)]),
   }),
+  // CAN-10151: one Bot mode, or `null` for "use default"; nothing else.
+  z.strictObject({
+    botId: customBotId,
+    kind: z.literal('botMode'),
+    botMode: BotModeSchema.nullable(),
+  }),
+  // CAN-10174: Resume after usage limits; a boolean only.
+  z.strictObject({
+    botId: customBotId,
+    kind: z.literal('resumeAfterUsageLimits'),
+    resumeAfterUsageLimits: z.boolean(),
+  }),
+  // CAN-10161: the one-time Autopilot card showed; main stamps the time.
+  z.strictObject({
+    botId: customBotId,
+    kind: z.literal('botModeIntroSeen'),
+  }),
+  alwaysAllowLoadSchema.extend({ enabled: z.boolean() }),
 ]);
 
 const EDIT_REASONS: readonly BotEditFailureReason[] = [
@@ -163,6 +188,8 @@ const DELETE_REASONS: readonly BotDeleteFailureReason[] = [
   'experiment_off',
   'turns_running',
   'tasks_incomplete',
+  'sharing_not_stopped',
+  'share_unconfirmed',
 ];
 
 export interface BotSettingsHandlerDependencies {
@@ -170,28 +197,19 @@ export interface BotSettingsHandlerDependencies {
   isTrustedSender: (event: IpcMainInvokeEvent) => boolean;
   isEnabled: () => boolean;
   runtime: () => Pick<DesktopCanopyDispatcher, 'instruction' | 'query'>;
-  readInstructions: (botId: BotId) => Promise<AppAdvisorClaudeMdLoadResponse>;
-  saveInstructions: (
+  readInstructions?: (botId: BotId) => Promise<AppAdvisorClaudeMdLoadResponse>;
+  saveInstructions?: (
     botId: BotId,
     request: AppAdvisorClaudeMdSaveRequest,
   ) => Promise<AppAdvisorClaudeMdSaveResponse>;
-  readSettings: (botId: BotId) => Promise<BotSettingsFile>;
-  updateSettings: (
+  readSettings?: (botId: BotId) => Promise<BotSettingsFile>;
+  updateSettings?: (
     botId: BotId,
     patch: BotSettingsPatch,
   ) => Promise<BotSettingsFile>;
-  /**
-   * CAN-8702, CAN-8925: the proposal service's standing choice for this
-   * kind of change to this Bot.
-   */
-  readProposalAutoApply: (
-    botId: BotId,
-    scope: BotProposalStandingScope,
-  ) => Promise<boolean>;
-  revokeProposalAutoApply: (
-    botId: BotId,
-    scope: BotProposalStandingScope,
-  ) => Promise<void>;
+  /** CAN-9953: the proposal service's Always allow switch. */
+  readAlwaysAllow: () => Promise<boolean>;
+  setAlwaysAllow: (enabled: boolean) => Promise<void>;
 }
 
 /** A core refusal is definite; anything else may have written. */
@@ -233,7 +251,7 @@ export interface BotSettingsHandlers {
   load: (
     event: IpcMainInvokeEvent,
     request: unknown,
-  ) => Promise<BotSettingsView>;
+  ) => Promise<BotSettingsView | BotAlwaysAllowView>;
   save: (
     event: IpcMainInvokeEvent,
     request: unknown,
@@ -261,7 +279,14 @@ export function createBotSettingsHandlers(
     if (!dependencies.isEnabled())
       return { ok: false, reason: 'experiment_off' };
     const { botId, expectedRevision, pins, ...fields } = parsed.data;
-    if (botId === APP_ADVISOR_BOT_ID)
+    // The default Bot's avatar (CAN-10020) and name (CAN-10062) are the only
+    // parts of it edited here.
+    if (
+      botId === APP_ADVISOR_BOT_ID &&
+      ((fields.glyph === undefined && fields.name === undefined) ||
+        fields.description !== undefined ||
+        pins !== undefined)
+    )
       return { ok: false, reason: 'default_bot_protected' };
     const runtime = dependencies.runtime();
     const patch = {
@@ -274,6 +299,23 @@ export function createBotSettingsHandlers(
     let bot: BotRecord | null = null;
     let revision = expectedRevision;
     try {
+      const glyph = fields.glyph;
+      if (glyph !== undefined && !isWritableBotGlyph(glyph)) {
+        // A new emoji must be one emoji. A color change keeps the Bot's
+        // stored emoji from before that rule, which is not a new one.
+        const { bot: current } = await runtime.query(
+          'core.bots.get',
+          { botId },
+          { caller: PERSON_CALLER },
+        );
+        if (current.revision !== expectedRevision)
+          return { ok: false, reason: 'revision_conflict' };
+        const keepsStoredEmoji =
+          current.glyph.kind === 'emoji' &&
+          glyph.kind === 'emoji' &&
+          current.glyph.emoji === glyph.emoji;
+        if (!keepsStoredEmoji) return { ok: false, reason: 'invalid_input' };
+      }
       if (Object.keys(patch).length > 0) {
         const metadata = {
           idempotencyKey: `bots.settings:${fields.idempotencyKey}:update`,
@@ -351,35 +393,47 @@ export function createBotSettingsHandlers(
 
   const load: BotSettingsHandlers['load'] = async (event, request) => {
     admit(event);
+    if (alwaysAllowLoadSchema.safeParse(request).success) {
+      requireEnabled();
+      return { enabled: await dependencies.readAlwaysAllow() };
+    }
     const parsed = loadRequestSchema.safeParse(request);
     if (!parsed.success) throw new Error('Invalid Bot settings request.');
     requireEnabled();
     const botId: BotId = parsed.data.botId;
-    const [instructions, settings, placement, instructionsChoice, details] =
-      await Promise.all([
+    if (dependencies.readInstructions && dependencies.readSettings) {
+      const [instructions, settings] = await Promise.all([
         dependencies.readInstructions(botId),
         dependencies.readSettings(botId),
-        dependencies.readProposalAutoApply(botId, 'placement'),
-        dependencies.readProposalAutoApply(botId, 'instructions'),
-        dependencies.readProposalAutoApply(botId, 'details'),
       ]);
+      return {
+        instructions: {
+          content: instructions.content,
+          revision: instructions.revision,
+        },
+        archiveRetentionDays: normalizeArchiveRetentionDays(
+          settings.archiveRetentionDays,
+        ),
+        autoArchiveDays: settings.autoArchiveDays,
+        pluginSelections: settings.definition.pluginSelections,
+        workAtOnce: settings.workAtOnce,
+        botMode: settings.botMode,
+        botModeIntroSeenAt: settings.botModeIntroSeenAt,
+        resumeAfterUsageLimits: settings.resumeAfterUsageLimits,
+      };
+    }
+    const settings = await dependencies
+      .runtime()
+      .query('core.bots.settings.get', { botId }, { caller: PERSON_CALLER });
     return {
-      instructions: {
-        content: instructions.content,
-        revision: instructions.revision,
-      },
-      // A Bot without its own retention keeps archived chats for the
-      // default number of days; say so, so the settings don't open edited.
-      archiveRetentionDays: normalizeArchiveRetentionDays(
-        settings.archiveRetentionDays,
-      ),
+      instructions: settings.instructions,
+      archiveRetentionDays: settings.archiveRetentionDays,
       autoArchiveDays: settings.autoArchiveDays,
-      pluginSelections: settings.definition.pluginSelections,
-      proposalAutoApply: {
-        placement,
-        instructions: instructionsChoice,
-        details,
-      },
+      pluginSelections: settings.pluginSelections,
+      workAtOnce: settings.workAtOnce,
+      botMode: settings.botMode,
+      botModeIntroSeenAt: settings.botModeIntroSeenAt,
+      resumeAfterUsageLimits: settings.resumeAfterUsageLimits,
     };
   };
 
@@ -389,6 +443,7 @@ export function createBotSettingsHandlers(
     botId: BotId,
     patch: BotSettingsPatch,
   ): Promise<BotSettingsFile | null> => {
+    if (!dependencies.updateSettings) return null;
     try {
       return await dependencies.updateSettings(botId, patch);
     } catch (error: unknown) {
@@ -403,53 +458,250 @@ export function createBotSettingsHandlers(
     if (!parsed.success) throw new Error('Invalid Bot settings request.');
     requireEnabled();
     const next = parsed.data;
+    if (next.kind === 'always_allow') {
+      await dependencies.setAlwaysAllow(next.enabled);
+      return {
+        kind: 'always_allow',
+        enabled: await dependencies.readAlwaysAllow(),
+      };
+    }
     const botId: BotId = next.botId;
     switch (next.kind) {
       case 'instructions':
-        return {
-          kind: 'instructions',
-          revision: await dependencies.saveInstructions(botId, {
-            content: next.content,
-            revision: next.revision,
-          }),
-        };
+        if (dependencies.saveInstructions) {
+          return {
+            kind: 'instructions',
+            revision: await dependencies.saveInstructions(botId, {
+              content: next.content,
+              revision: next.revision,
+            }),
+          };
+        }
+        {
+          const saved = await dependencies.runtime().instruction(
+            'core.bots.settings.save',
+            {
+              botId,
+              kind: 'instructions',
+              content: next.content,
+              revision: next.revision,
+            },
+            { caller: PERSON_CALLER },
+          );
+          if (saved.kind === 'instructions') {
+            return { kind: 'instructions', revision: saved.revision };
+          }
+          return SETTINGS_UNREADABLE;
+        }
       case 'retention': {
-        const saved = await updateReadableSettings(botId, {
-          ...(next.archiveRetentionDays === undefined
-            ? {}
-            : { archiveRetentionDays: next.archiveRetentionDays }),
-          ...(next.autoArchiveDays === undefined
-            ? {}
-            : { autoArchiveDays: next.autoArchiveDays }),
-        });
-        if (saved === null) return SETTINGS_UNREADABLE;
-        return {
-          kind: 'retention',
-          archiveRetentionDays: normalizeArchiveRetentionDays(
-            saved.archiveRetentionDays,
-          ),
-          autoArchiveDays: saved.autoArchiveDays,
-        };
+        if (dependencies.updateSettings) {
+          const saved = await updateReadableSettings(botId, {
+            ...(next.archiveRetentionDays === undefined
+              ? {}
+              : { archiveRetentionDays: next.archiveRetentionDays }),
+            ...(next.autoArchiveDays === undefined
+              ? {}
+              : { autoArchiveDays: next.autoArchiveDays }),
+          });
+          if (saved === null) return SETTINGS_UNREADABLE;
+          return {
+            kind: 'retention',
+            archiveRetentionDays: normalizeArchiveRetentionDays(
+              saved.archiveRetentionDays,
+            ),
+            autoArchiveDays: saved.autoArchiveDays,
+          };
+        }
+        const saved = await dependencies.runtime().instruction(
+          'core.bots.settings.save',
+          {
+            botId,
+            kind: 'retention',
+            ...(next.archiveRetentionDays === undefined
+              ? {}
+              : { archiveRetentionDays: next.archiveRetentionDays }),
+            ...(next.autoArchiveDays === undefined
+              ? {}
+              : { autoArchiveDays: next.autoArchiveDays }),
+          },
+          { caller: PERSON_CALLER },
+        );
+        if (saved.kind === 'refused') {
+          if (saved.reason === 'unsupported_definition_version') {
+            throw new BotDefinitionVersionError(undefined);
+          }
+          return SETTINGS_UNREADABLE;
+        }
+        if (saved.kind === 'retention') {
+          return {
+            kind: 'retention',
+            archiveRetentionDays: saved.archiveRetentionDays,
+            autoArchiveDays: saved.autoArchiveDays,
+          };
+        }
+        return SETTINGS_UNREADABLE;
       }
       case 'plugins': {
         const pluginSelections: ChatTabPluginSelections =
           normalizePluginSelections(next.pluginSelections);
-        const saved = await updateReadableSettings(botId, {
-          pluginSelections,
-        });
-        if (saved === null) return SETTINGS_UNREADABLE;
-        return {
-          kind: 'plugins',
-          pluginSelections: saved.definition.pluginSelections,
-        };
+        if (dependencies.updateSettings) {
+          const saved = await updateReadableSettings(botId, {
+            pluginSelections,
+          });
+          if (saved === null) return SETTINGS_UNREADABLE;
+          return {
+            kind: 'plugins',
+            pluginSelections: saved.definition.pluginSelections,
+          };
+        }
+        const saved = await dependencies.runtime().instruction(
+          'core.bots.settings.save',
+          {
+            botId,
+            kind: 'plugins',
+            pluginSelections,
+          },
+          { caller: PERSON_CALLER },
+        );
+        if (saved.kind === 'refused') {
+          if (saved.reason === 'unsupported_definition_version') {
+            throw new BotDefinitionVersionError(undefined);
+          }
+          return SETTINGS_UNREADABLE;
+        }
+        if (saved.kind === 'plugins') {
+          return {
+            kind: 'plugins',
+            pluginSelections: saved.pluginSelections,
+          };
+        }
+        return SETTINGS_UNREADABLE;
       }
-      case 'proposal_auto_apply':
-        await dependencies.revokeProposalAutoApply(botId, next.scope);
-        return {
-          kind: 'proposal_auto_apply',
-          scope: next.scope,
-          enabled: await dependencies.readProposalAutoApply(botId, next.scope),
-        };
+      case 'workAtOnce': {
+        if (dependencies.updateSettings) {
+          const saved = await updateReadableSettings(botId, {
+            workAtOnce: next.workAtOnce,
+          });
+          if (saved === null) return SETTINGS_UNREADABLE;
+          return { kind: 'workAtOnce', workAtOnce: saved.workAtOnce };
+        }
+        const saved = await dependencies
+          .runtime()
+          .instruction(
+            'core.bots.settings.save',
+            { botId, kind: 'workAtOnce', workAtOnce: next.workAtOnce },
+            { caller: PERSON_CALLER },
+          );
+        if (saved.kind === 'refused') {
+          if (saved.reason === 'unsupported_definition_version') {
+            throw new BotDefinitionVersionError(undefined);
+          }
+          return SETTINGS_UNREADABLE;
+        }
+        if (saved.kind === 'workAtOnce') {
+          return { kind: 'workAtOnce', workAtOnce: saved.workAtOnce };
+        }
+        return SETTINGS_UNREADABLE;
+      }
+      case 'resumeAfterUsageLimits': {
+        if (dependencies.updateSettings) {
+          const saved = await updateReadableSettings(botId, {
+            resumeAfterUsageLimits: next.resumeAfterUsageLimits,
+          });
+          if (saved === null) return SETTINGS_UNREADABLE;
+          return {
+            kind: 'resumeAfterUsageLimits',
+            resumeAfterUsageLimits: saved.resumeAfterUsageLimits,
+          };
+        }
+        const saved = await dependencies.runtime().instruction(
+          'core.bots.settings.save',
+          {
+            botId,
+            kind: 'resumeAfterUsageLimits',
+            resumeAfterUsageLimits: next.resumeAfterUsageLimits,
+          },
+          { caller: PERSON_CALLER },
+        );
+        if (saved.kind === 'refused') {
+          if (saved.reason === 'unsupported_definition_version') {
+            throw new BotDefinitionVersionError(undefined);
+          }
+          return SETTINGS_UNREADABLE;
+        }
+        if (saved.kind === 'resumeAfterUsageLimits') {
+          return {
+            kind: 'resumeAfterUsageLimits',
+            resumeAfterUsageLimits: saved.resumeAfterUsageLimits,
+          };
+        }
+        return SETTINGS_UNREADABLE;
+      }
+      case 'botMode': {
+        if (dependencies.updateSettings) {
+          const saved = await updateReadableSettings(botId, {
+            botMode: next.botMode,
+          });
+          if (saved === null) return SETTINGS_UNREADABLE;
+          return { kind: 'botMode', botMode: saved.botMode };
+        }
+        const saved = await dependencies
+          .runtime()
+          .instruction(
+            'core.bots.settings.save',
+            { botId, kind: 'botMode', botMode: next.botMode },
+            { caller: PERSON_CALLER },
+          );
+        if (saved.kind === 'refused') {
+          if (saved.reason === 'unsupported_definition_version') {
+            throw new BotDefinitionVersionError(undefined);
+          }
+          return SETTINGS_UNREADABLE;
+        }
+        if (saved.kind === 'botMode') {
+          return { kind: 'botMode', botMode: saved.botMode };
+        }
+        return SETTINGS_UNREADABLE;
+      }
+      case 'botModeIntroSeen': {
+        // The injected readers (tests) read, then write; production goes
+        // through the runtime, which decides under the settings lock.
+        const { readSettings, updateSettings } = dependencies;
+        if (readSettings && updateSettings) {
+          const stamp = new Date().toISOString();
+          const before = (await readSettings(botId)).botModeIntroSeenAt;
+          const saved = await updateReadableSettings(botId, {
+            botModeIntroSeenAt: stamp,
+          });
+          if (saved === null) return SETTINGS_UNREADABLE;
+          return {
+            kind: 'botModeIntroSeen',
+            botModeIntroSeenAt: saved.botModeIntroSeenAt ?? stamp,
+            recorded: before === null,
+          };
+        }
+        const saved = await dependencies
+          .runtime()
+          .instruction(
+            'core.bots.settings.save',
+            { botId, kind: 'botModeIntroSeen' },
+            { caller: PERSON_CALLER },
+          );
+        if (saved.kind === 'refused') {
+          if (saved.reason === 'unsupported_definition_version') {
+            throw new BotDefinitionVersionError(undefined);
+          }
+          return SETTINGS_UNREADABLE;
+        }
+        if (saved.kind === 'botModeIntroSeen') {
+          return {
+            kind: 'botModeIntroSeen',
+            botModeIntroSeenAt: saved.botModeIntroSeenAt,
+            recorded: saved.recorded,
+          };
+        }
+        return SETTINGS_UNREADABLE;
+      }
     }
   };
 
@@ -468,7 +720,7 @@ export function registerBotSettingsHandlers(
     IPC_CHANNELS.botsDelete,
     (event, request) => handlers.remove(event, request),
   );
-  registerIpcHandler<[unknown], BotSettingsView>(
+  registerIpcHandler<[unknown], BotSettingsView | BotAlwaysAllowView>(
     IPC_CHANNELS.botsSettingsLoad,
     (event, request) => handlers.load(event, request),
   );

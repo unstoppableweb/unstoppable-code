@@ -1,18 +1,11 @@
 import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
-import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import { types } from 'node:util';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
-  SHARED_CONTAINER_VIEWER_PROJECT_ID,
-  WORKSPACE_ROOT_REPO_ID,
   type CreateTrackedPlanRequest,
   type DeleteTrackedPlanRequest,
   type DetectedPlanEntry,
-  type DetectedPlanUpdateRequest,
   type DetectedPlansListRequest,
-  type DetectedPlansScanRequest,
-  type DetectedPlansScanResponse,
   type TrackedPlanData,
   type TrackedPlanGetRequest,
   type TrackedPlanListRequest,
@@ -20,10 +13,7 @@ import {
   type UpdateTrackedPlanRequest,
   type UsageInitiationSource,
 } from '@canopy/desktop-shared/types';
-import {
-  DetectedPlanSchema,
-  PLAN_ERROR_CODES,
-} from '@canopy/protocol/canopy-core';
+import { PLAN_ERROR_CODES } from '@canopy/protocol/canopy-core';
 import {
   createTrackedPlan,
   deleteTrackedPlan,
@@ -31,23 +21,9 @@ import {
   listTrackedPlansWithSkipped,
   updateTrackedPlan,
 } from '../lib/plan-persistence';
-import {
-  appendDetectedPlans,
-  readDetectedPlans,
-  updateDetectedPlan,
-} from '../lib/detected-plan-persistence';
 import { readDetectedPlansInDaemon } from '../lib/daemon-plan-detected-route';
-import { matchCandidatePaths } from '../lib/detected-plan-matcher';
-import { getWorkspaceWorktreeDir } from '../lib/paths';
-import { resolveWorktreePlanDetectionRules } from '../lib/plan-detection-config';
 import { READ_ONLY_SCOPE_ERROR, isWritableScope } from '../lib/read-only-scope';
-import { isErrnoException } from '../lib/type-guards';
-import {
-  resolveDetectedPlansFilePath,
-  resolveTrackedPlansFilePath,
-} from '../lib/resolve-worktree';
-import { listWorkspaceWorktreeRepoEntries } from '../lib/worktree-repo-entries';
-import { listViewerPlans } from '../lib/shared-container-viewer-plans';
+import { resolveTrackedPlansFilePath } from '../lib/resolve-worktree';
 import { validateId } from '../lib/validation';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
 
@@ -55,8 +31,8 @@ import { isCoworkWorkspace } from '../lib/workspace-registry';
  * The tracked-plan lifecycle as desktop serves it (CAN-4165): scope policy,
  * and the plan engine behind plan-persistence. `core.plan.*` on the desktop dispatcher runs these, and so
  * do the in-process callers that have not moved onto the dispatcher yet.
- * Detected plans (PR 5b) run over the detected-plans writer, which still
- * writes in place (CAN-4494).
+ * The detected-plan list reads the daemon; the daemon is the only writer
+ * of the detected plans (CAN-9910).
  */
 
 export type UpdateTrackedPlanInput = UpdateTrackedPlanRequest & {
@@ -88,14 +64,13 @@ export interface DesktopPlanOperations {
   delete(request: DeleteTrackedPlanRequest): Promise<boolean>;
   /** A new plan from a plan document in the worktree, every time. */
   import(request: ImportTrackedPlanInput): Promise<TrackedPlanData>;
-  /** A scope with no detected plans, or a file that can't be read, has none. */
-  detectedList(request: DetectedPlansListRequest): Promise<DetectedPlanEntry[]>;
-  detectedScan(
-    request: DetectedPlansScanRequest,
-  ): Promise<DetectedPlansScanResponse>;
-  /** An entry the scope does not have changes nothing. */
-  detectedUpdate(
-    request: DetectedPlanUpdateRequest,
+  /**
+   * A scope with no detected plans, or a file that can't be read, has none.
+   * Aborting `signal` drops the daemon request still pending (CAN-9910).
+   */
+  detectedList(
+    request: DetectedPlansListRequest,
+    options?: { signal?: AbortSignal },
   ): Promise<DetectedPlanEntry[]>;
   /** The plan diagrams are generated for, under the write scope rules. */
   diagramPlan(request: TrackedPlanGetRequest): Promise<TrackedPlanData | null>;
@@ -122,12 +97,9 @@ function assertWritable(projectId: string): void {
 }
 
 /** Cowork, plan-explore, code-review and standalone chat scopes have no plans. */
-function assertPlanScope(
-  request: TrackedPlanListRequest,
-  resolvePlansFile: typeof resolveTrackedPlansFilePath = resolveTrackedPlansFilePath,
-): void {
+function assertPlanScope(request: TrackedPlanListRequest): void {
   try {
-    resolvePlansFile(request.projectId, request.worktreeId);
+    resolveTrackedPlansFilePath(request.projectId, request.worktreeId);
   } catch (cause) {
     throw new CanopyOperationError(
       {
@@ -166,135 +138,6 @@ function importPathError(cause: unknown): unknown {
     },
     cause,
   );
-}
-
-/**
- * Whether an errno failure was the writer's read: read the file once more. A
- * file that reads, even one that won't decode, failed on its save.
- */
-async function unreadableFile(file: string): Promise<boolean> {
-  try {
-    await readFile(file);
-    return false;
-  } catch (error) {
-    return isErrnoException(error) && error.code !== 'ENOENT';
-  }
-}
-
-/**
- * The detected-plans writer refuses a file it can't decode with a plain Error
- * (CAN-5833), and fails with an errno one on a file it can't read; it leaves
- * either as it is. Any other errno or typed failure, a save's among them,
- * passes as it is. The refusal names none of the file; its cause keeps the
- * writer's error for the IPC projection.
- */
-async function detectedDamagedError(
-  cause: unknown,
-  file: string,
-): Promise<unknown> {
-  if (cause instanceof CanopyOperationError || !types.isNativeError(cause))
-    return cause;
-  if (
-    'code' in cause &&
-    (cause.code === 'ENOENT' || !(await unreadableFile(file)))
-  )
-    return cause;
-  return new CanopyOperationError(
-    {
-      kind: 'failed_precondition',
-      code: PLAN_ERROR_CODES.DAMAGED_STATE,
-      message:
-        "This worktree's detected plans could not be read, so they were left unchanged.",
-      details: { reason: 'DAMAGED_STATE' },
-      retry: { kind: 'never' },
-    },
-    cause,
-  );
-}
-
-/** Wraps only the writer's calls: a rule or match failure isn't the file's. */
-async function detectedWrite<T>(
-  scope: { projectId: string; worktreeId: string },
-  write: () => Promise<T>,
-): Promise<T> {
-  try {
-    return await write();
-  } catch (cause) {
-    throw await detectedDamagedError(
-      cause,
-      resolveDetectedPlansFilePath(scope.projectId, scope.worktreeId),
-    );
-  }
-}
-
-/** The detection rules matched against the paths a turn touched. */
-async function scanDetectedPlans(
-  request: DetectedPlansScanRequest,
-): Promise<DetectedPlansScanResponse> {
-  const rules = await resolveWorktreePlanDetectionRules(
-    request.projectId,
-    request.worktreeId,
-  );
-  const existing = await readDetectedPlans(
-    request.projectId,
-    request.worktreeId,
-  );
-  if (rules.includes.length === 0) {
-    return { entries: existing, newlyDetected: [] };
-  }
-  const worktreePath = getWorkspaceWorktreeDir(
-    request.projectId,
-    request.worktreeId,
-  );
-  const repoEntries = await listWorkspaceWorktreeRepoEntries(
-    request.projectId,
-    worktreePath,
-  ).catch(() => []);
-  const repos =
-    repoEntries.length > 0
-      ? repoEntries.map((repo) => ({
-          repoId: repo.repoId,
-          repoPath: repo.repoPath,
-        }))
-      : [{ repoId: WORKSPACE_ROOT_REPO_ID, repoPath: worktreePath }];
-  const matches = matchCandidatePaths({
-    candidatePaths: request.candidatePaths,
-    repos,
-    rules,
-  });
-  const existingKeys = new Set(
-    existing.map((entry) => `${entry.sourceRepoId}::${entry.sourceFilePath}`),
-  );
-  const now = new Date().toISOString();
-  const fresh = matches
-    .filter(
-      (match) =>
-        !existingKeys.has(`${match.sourceRepoId}::${match.sourceFilePath}`),
-    )
-    .map(
-      (match): DetectedPlanEntry => ({
-        id: randomUUID(),
-        sourceRepoId: match.sourceRepoId,
-        sourceFilePath: match.sourceFilePath,
-        status: 'detected',
-        bannerSeen: false,
-        detectedInChatId: request.chatId,
-        detectedAt: now,
-      }),
-    )
-    // A core record can't name every file a POSIX name can, such as
-    // `C:notes/plan.md` or `Q1\Review.md`, so those aren't detected.
-    .filter((entry) => DetectedPlanSchema.safeParse(entry).success);
-  if (fresh.length === 0) return { entries: existing, newlyDetected: [] };
-  const entries = await detectedWrite(request, () =>
-    appendDetectedPlans(request.projectId, request.worktreeId, fresh),
-  );
-  // A concurrent scan may have stored the same file first.
-  const stored = new Set(entries.map((entry) => entry.id));
-  return {
-    entries,
-    newlyDetected: fresh.filter((entry) => stored.has(entry.id)),
-  };
 }
 
 /**
@@ -343,12 +186,6 @@ function withCurrentOwnerOrNull(
 export const desktopPlanOperations: DesktopPlanOperations = {
   async list(request) {
     validateScope(request);
-    if (request.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID)
-      return {
-        plans: (await listViewerPlans(request)).map(
-          withCurrentTrackedPlanOwner,
-        ),
-      };
     if (isCoworkWorkspace(request.projectId)) return { plans: [] };
     assertPlanScope(request);
     const listed = await listTrackedPlansWithSkipped(
@@ -361,12 +198,6 @@ export const desktopPlanOperations: DesktopPlanOperations = {
   async get(request) {
     validateScope(request);
     validateId(request.planId, 'planId');
-    if (request.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID)
-      return withCurrentOwnerOrNull(
-        (await listViewerPlans(request)).find(
-          (plan) => plan.id === request.planId,
-        ) ?? null,
-      );
     assertPlanScope(request);
     const plan = await getTrackedPlan(
       request.projectId,
@@ -418,42 +249,12 @@ export const desktopPlanOperations: DesktopPlanOperations = {
     }
   },
 
-  async detectedList(request) {
+  async detectedList(request, options) {
     validateScope(request);
-    return readDetectedPlansInDaemon(request.projectId, request.worktreeId);
-  },
-
-  async detectedScan(request) {
-    validateScope(request);
-    validateId(request.chatId, 'chatId');
-    // Before the rules or the detected plans are read.
-    assertWritable(request.projectId);
-    assertPlanScope(request, resolveDetectedPlansFilePath);
-    return scanDetectedPlans(request);
-  },
-
-  async detectedUpdate(request) {
-    validateScope(request);
-    validateId(request.entryId, 'entryId');
-    if (request.importedPlanId !== undefined)
-      validateId(request.importedPlanId, 'importedPlanId');
-    assertWritable(request.projectId);
-    assertPlanScope(request, resolveDetectedPlansFilePath);
-    return detectedWrite(request, () =>
-      updateDetectedPlan(
-        request.projectId,
-        request.worktreeId,
-        request.entryId,
-        {
-          ...(request.status ? { status: request.status } : {}),
-          ...(request.bannerSeen !== undefined
-            ? { bannerSeen: request.bannerSeen }
-            : {}),
-          ...(request.importedPlanId
-            ? { importedPlanId: request.importedPlanId }
-            : {}),
-        },
-      ),
+    return readDetectedPlansInDaemon(
+      request.projectId,
+      request.worktreeId,
+      options?.signal,
     );
   },
 

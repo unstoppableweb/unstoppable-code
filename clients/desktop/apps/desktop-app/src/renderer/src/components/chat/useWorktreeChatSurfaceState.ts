@@ -23,7 +23,7 @@
  * writes the slice (unmount cleanups run before mount effects within a React
  * commit, so ownership handoff cannot clobber the new owner's write).
  */
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import {
@@ -146,7 +146,7 @@ export interface WorktreeChatTabSurfaceState {
   scheduledMessages: ScheduledQueuedMessage[];
   editingScheduledId: string | null;
   setEditingScheduledId: (automationId: string | null) => void;
-  runningScheduledId: string | null;
+  runningScheduledIds: ReadonlySet<string>;
   scheduledMessageError: string | null;
   handleResetToPoint: ((userMessageId: string) => Promise<void>) | undefined;
   handleClearQueuedMessage: (index: number) => void;
@@ -171,7 +171,7 @@ export interface WorktreeChatTabSurfaceState {
     scheduledSendDraft: { runAt: string } | undefined,
   ) => void;
   handleClearScheduledMessage: (automationId: string) => void;
-  handleInterruptScheduledMessage: (automationId: string) => void;
+  handleSendScheduledMessageNow: (automationId: string) => void;
 }
 
 function liveChatKey(
@@ -371,9 +371,10 @@ export function useWorktreeChatTabSurfaceState(
   const [editingScheduledId, setEditingScheduledId] = useState<string | null>(
     null,
   );
-  const [runningScheduledId, setRunningScheduledId] = useState<string | null>(
-    null,
-  );
+  const pendingScheduledSends = useRef(new Set<string>());
+  const [runningScheduledIds, setRunningScheduledIds] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
   const [scheduledMessageError, setScheduledMessageError] = useState<
     string | null
   >(null);
@@ -617,12 +618,15 @@ export function useWorktreeChatTabSurfaceState(
     [updateAutomationActivity],
   );
 
-  const handleInterruptScheduledMessage = useCallback(
+  const handleSendScheduledMessageNow = useCallback(
     (automationId: string): void => {
+      const pending = pendingScheduledSends.current;
+      if (pending.has(automationId)) return;
       const activity = automationsActivities.find(
         (entry) => entry.id === automationId,
       );
-      setRunningScheduledId(automationId);
+      pending.add(automationId);
+      setRunningScheduledIds(new Set(pending));
       setScheduledMessageError(null);
       void (async (): Promise<void> => {
         try {
@@ -647,9 +651,8 @@ export function useWorktreeChatTabSurfaceState(
             }
           }
         } finally {
-          setRunningScheduledId((current) =>
-            current === automationId ? null : current,
-          );
+          pending.delete(automationId);
+          setRunningScheduledIds(new Set(pending));
         }
       })();
     },
@@ -817,7 +820,7 @@ export function useWorktreeChatTabSurfaceState(
     scheduledMessages,
     editingScheduledId,
     setEditingScheduledId,
-    runningScheduledId,
+    runningScheduledIds,
     scheduledMessageError,
     handleResetToPoint,
     handleClearQueuedMessage,
@@ -826,6 +829,6 @@ export function useWorktreeChatTabSurfaceState(
     handleSaveQueuedMessage,
     handleSaveScheduledMessage,
     handleClearScheduledMessage,
-    handleInterruptScheduledMessage,
+    handleSendScheduledMessageNow,
   };
 }

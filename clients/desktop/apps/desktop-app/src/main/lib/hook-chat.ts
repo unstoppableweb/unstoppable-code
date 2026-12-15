@@ -7,7 +7,7 @@ import {
   InitiatedWorkQueuedHookOutcomeSchema,
   type CanopyJsonValue,
 } from '@canopy/protocol/canopy-core';
-import { OperationCancelRefusedError } from '@canopy/core-runtime/node/operations';
+import { OperationCancelRefusedError } from '@canopy/core-runtime/node/operations/service';
 import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import type {
   HookQueueHost,
@@ -78,7 +78,7 @@ import { getChatStateService } from '../services/chat-state-service';
 import {
   hasActiveChatTurnsForWorktree,
   subscribeChatSessionActivity,
-} from '../agents/session-manager';
+} from '@canopy/core-runtime/node/agent/session';
 import {
   loadShareablePluginCatalog,
   resolveShareablePluginRefs,

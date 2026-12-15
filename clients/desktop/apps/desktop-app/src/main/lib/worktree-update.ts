@@ -48,8 +48,8 @@ export {
  * The closed request of the in-process `core.worktree.update` boundary: any
  * other key, top-level or in `patch`, is refused `invalid-patch` before its
  * idempotency key is looked up (CAN-5526). `expectedCreatedAt` and
- * `worktreeOrder` are host-only compatibility fields that the wire operation
- * does not carry; revisit them at W9 or when the renderer moves to `core.*`.
+ * `worktreeOrder` are `core.worktree.update`'s schema revision 2 fields
+ * (CAN-9912): the daemon decides them with the patch when it advertises it.
  */
 export interface WorktreeUpdateRequest extends W5BoundaryOptions {
   workspaceId: string;

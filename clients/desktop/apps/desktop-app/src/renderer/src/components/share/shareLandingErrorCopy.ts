@@ -3,6 +3,7 @@ import {
   shareLandingErrorCopy as sharedShareLandingErrorCopy,
   shareLandingRecoveryAction,
   shareLandingRecoveryActionLabel,
+  shareUpdateRequiredCopy as sharedShareUpdateRequiredCopy,
   type ShareInstallEntity,
   type ShareLandingRecoveryAction,
 } from '@canopy/ui-app/sharing/share-install-copy';
@@ -22,10 +23,30 @@ export type ShareLandingFailure = Extract<
 export function shareLandingErrorCopy(
   reason: ShareLandingFailure,
   entity: ShareInstallEntity,
+  organizationName?: string,
 ): string {
-  return sharedShareLandingErrorCopy(reason, entity, {
+  return sharedShareLandingErrorCopy(
+    reason,
+    entity,
+    {
+      appName: brandText.appName,
+      serverName: brandText.serverName,
+    },
+    organizationName,
+  );
+}
+
+/** The notice for a share link of a kind this build doesn't know (CAN-10074). */
+export function shareUpdateRequiredCopy(): string {
+  return sharedShareUpdateRequiredCopy({
     appName: brandText.appName,
     serverName: brandText.serverName,
+  });
+}
+
+function checkForAppUpdates(): void {
+  void window.api.update.checkForUpdates().catch(() => {
+    // Best effort: the update surface reports its own errors.
   });
 }
 
@@ -43,6 +64,7 @@ const RECOVERY_TEST_IDS: Readonly<Record<ShareLandingRecoveryAction, string>> =
     'switch-account': 'deep-link-share-switch-account',
     retry: 'deep-link-share-retry',
     'check-for-updates': 'deep-link-share-update-app',
+    'switch-organization': 'deep-link-share-switch-organization',
   };
 
 /**
@@ -54,7 +76,7 @@ export function shareLandingRecovery(
   reason: ShareLandingFailure,
   landing: Pick<
     PublicShareLanding,
-    'retryResolve' | 'signIn' | 'switchAccount'
+    'retryResolve' | 'signIn' | 'switchAccount' | 'switchOrganization'
   >,
   options?: { onOpenAccountSurface?: () => void },
 ): ShareLandingRecovery | undefined {
@@ -75,11 +97,9 @@ export function shareLandingRecovery(
       case 'retry':
         return landing.retryResolve;
       case 'check-for-updates':
-        return (): void => {
-          void window.api.update.checkForUpdates().catch(() => {
-            // Best effort: the update surface reports its own errors.
-          });
-        };
+        return checkForAppUpdates;
+      case 'switch-organization':
+        return landing.switchOrganization;
     }
   })();
   return {
@@ -87,5 +107,15 @@ export function shareLandingRecovery(
     label: shareLandingRecoveryActionLabel(action),
     testId: RECOVERY_TEST_IDS[action],
     onClick,
+  };
+}
+
+/** The update notice's one action: Check for updates (CAN-10074). */
+export function shareUpdateRequiredRecovery(): ShareLandingRecovery {
+  return {
+    action: 'check-for-updates',
+    label: shareLandingRecoveryActionLabel('check-for-updates'),
+    testId: RECOVERY_TEST_IDS['check-for-updates'],
+    onClick: checkForAppUpdates,
   };
 }

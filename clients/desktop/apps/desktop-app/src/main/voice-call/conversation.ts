@@ -406,8 +406,8 @@ export class VoiceConversation {
    * proposal is the person's, even when it repeats the question, unless it
    * began while the call spoke or within its echo tail (recognition lags
    * playback) and every word is the call's own: the question ends "Should I
-   * send it?", and its echo must never answer it. "Yes, send it" is still
-   * the person's; a bare "send it" right after the question needs saying
+   * go ahead?", and its echo must never answer it. "Yes, go ahead" is still
+   * the person's; a bare "go ahead" right after the question needs saying
    * again, or the Send button.
    */
   private isOwnEcho(text: string, overSpeech: boolean): boolean {

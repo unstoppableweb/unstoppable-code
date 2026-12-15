@@ -1,18 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import {
-  mkdir,
-  readFile,
-  rename,
-  rm,
-  unlink,
-  writeFile,
-} from 'node:fs/promises';
+import { mkdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
   assertAdmittedWriter,
   STORAGE_OWNERSHIP,
   type StorageWriterPrincipal,
 } from '../../storage';
+export { readReviewStateText } from './state-text-read';
 
 function assertStateWriter(writer: StorageWriterPrincipal): void {
   assertAdmittedWriter(
@@ -57,28 +51,6 @@ export async function withReviewStateLock<T>(
     if (writeLocks.get(statePath) === next) {
       writeLocks.delete(statePath);
     }
-  }
-}
-
-function isMissingFile(error: unknown): boolean {
-  // Not `instanceof Error`: fs errors can come from another realm.
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    error.code === 'ENOENT'
-  );
-}
-
-/** The raw state text, or null before the first write. */
-export async function readReviewStateText(
-  statePath: string,
-): Promise<string | null> {
-  try {
-    return await readFile(statePath, 'utf8');
-  } catch (error) {
-    if (isMissingFile(error)) return null;
-    throw error;
   }
 }
 

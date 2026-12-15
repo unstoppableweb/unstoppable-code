@@ -1,19 +1,34 @@
 export { BotGlyph, type BotGlyphProps, type BotGlyphSize } from './BotGlyph';
-export { BotGlyphPicker, type BotGlyphPickerProps } from './BotGlyphPicker';
+export {
+  BotGlyphPicker,
+  type BotGlyphPickerProps,
+  type BotGlyphPickerTab,
+} from './BotGlyphPicker';
+export { BotImageUpload, type BotImageUploadProps } from './BotImageUpload';
 export { BotGlyphControl, type BotGlyphControlProps } from './BotGlyphControl';
+export {
+  BotAvatarGenerate,
+  type BotAvatarGenerateProps,
+  type BotAvatarGenerator,
+} from './BotAvatarGenerate';
 export { BotProposalCard, type BotProposalCardProps } from './BotProposalCard';
+export { BotDecisionLine, type BotDecisionLineProps } from './BotDecisionLine';
 export {
   BOT_PROPOSAL_CARD_LABELS,
-  botProposalCardStandingScope,
   deriveBotProposalCardModel,
   type BotProposalCardLocal,
   type BotProposalCardModel,
   type BotProposalCardPreview,
   type BotProposalCardRefusal,
   type BotProposalCardSource,
-  type BotProposalCardStandingScope,
 } from './bot-proposal-card-model';
 export { readBotProposalToolCall } from './bot-proposal-tool-call';
+export {
+  deriveRoutineChangeLineModel,
+  readRoutineChangeToolCall,
+  type RoutineChangeCall,
+  type RoutineChangeLineState,
+} from './routine-change-line';
 export {
   WorkCard,
   type WorkCardProps,

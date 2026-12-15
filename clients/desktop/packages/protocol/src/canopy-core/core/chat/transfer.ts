@@ -168,6 +168,17 @@ export const CoreChatTransferErrorSchema = CanopyErrorPayloadSchema.extend({
     .optional(),
   retry: CanopyKeyedRetryDirectiveSchema,
 });
+/** Import writes into a scope, so a read-only scope refuses it (S6c-1). */
+export const CoreChatTransferImportErrorSchema =
+  CoreChatTransferErrorSchema.extend({
+    code: z
+      .enum([
+        'core.chat.scopeReadOnly',
+        'core.chat.transfer.failed',
+        'core.chat.transfer.idempotencyKeyReused',
+      ])
+      .optional(),
+  });
 export const CoreChatTransferReadErrorSchema = CanopyErrorPayloadSchema.extend({
   code: z.enum(['core.chat.transfer.failed']).optional(),
   retry: CanopyQueryRetryDirectiveSchema,
@@ -217,7 +228,7 @@ export const CORE_CHAT_TRANSFER_INSTRUCTION_DEFINITIONS =
       requiredGrants: ['core.chat.write'],
       params: CoreChatTransferImportParamsSchema,
       result: CoreChatTransferImportResultSchema,
-      error: CoreChatTransferErrorSchema,
+      error: CoreChatTransferImportErrorSchema,
     }),
     'core.chat.transfer.import.discard': defineCanopyInstruction({
       plane: 'core',

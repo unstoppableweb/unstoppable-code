@@ -89,7 +89,7 @@ export function describeLockedProviderReason(
  * Why a continue was refused.
  *
  * `'not-continuable'` means the pairing itself can never be continued (Ollama,
- * App Advisor, terminal mode, no conversation yet), so its `reason` is only the
+ * most Bot chats, terminal mode, no conversation yet), so its `reason` is only the
  * generic locked-provider copy. Every other code is a transient state block
  * whose `reason` is specific enough to show verbatim in the picker.
  */
@@ -144,7 +144,7 @@ export interface BotPrimaryHandoffScope {
  * only Bot chat whose cross-harness continue is a handoff (BOTS-24): main makes
  * the new chat the Primary. Mirrors main's `readPrimaryHandoffClaim`, which
  * stays the authority and refuses a moved Primary, a running turn or new
- * messages. The Orchestrator and every other Bot chat stay refused.
+ * messages.
  */
 function isBotPrimaryHandoffSource(
   tab: ContinuableTabLike,
@@ -159,6 +159,20 @@ function isBotPrimaryHandoffSource(
     projectId !== APP_ADVISOR_PROJECT_ID &&
     isBotProjectId(projectId)
   );
+}
+
+/**
+ * Whether `tab` is an Orchestrator chat that may continue in a new chat on
+ * another harness. Its Primary stays refused, as main's fork protection
+ * refuses it: the Orchestrator's Primary has no handoff yet (BOTS-20 slice 3).
+ * It never switches in place: the Orchestrator's turns don't carry the
+ * provider-switch seed, so a switched chat would start with no history.
+ */
+function isOrchestratorContinueSource(
+  tab: ContinuableTabLike,
+  projectId: string | undefined,
+): boolean {
+  return projectId === APP_ADVISOR_PROJECT_ID && tab.role !== 'primary';
 }
 
 /**
@@ -180,7 +194,9 @@ export function canContinueOnOtherHarness(
     targetProvider,
     projectId,
     isContinuableHarnessPair,
-    botPrimaryScope,
+    (botTab) =>
+      isBotPrimaryHandoffSource(botTab, projectId, botPrimaryScope) ||
+      isOrchestratorContinueSource(botTab, projectId),
   );
 }
 
@@ -200,6 +216,7 @@ export function canSwitchChatProvider(
     targetProvider,
     projectId,
     canSwitchProviderInPlace,
+    () => false,
   );
 }
 
@@ -211,7 +228,7 @@ function checkProviderChange(
     lockedProvider: AgentProviderType,
     rowProvider: AgentProviderType,
   ) => boolean,
-  botPrimaryScope?: BotPrimaryHandoffScope,
+  botChatMayChange: (tab: ContinuableTabLike) => boolean,
 ): ContinueOnOtherHarnessCheck {
   if (!tab || tab.kind === 'file') {
     return {
@@ -235,7 +252,7 @@ function checkProviderChange(
     !pairAllowed(sourceProvider, targetProvider) ||
     (projectId !== undefined &&
       isBotProjectId(projectId) &&
-      !isBotPrimaryHandoffSource(tab, projectId, botPrimaryScope)) ||
+      !botChatMayChange(tab)) ||
     isTerminalBackedInterfaceMode(tab.interfaceMode)
   ) {
     return {

@@ -1,7 +1,7 @@
 import {
   LedgerRepository,
   isLedgerStoreError,
-} from '@canopy/desktop-shared/node/ledger';
+} from '@canopy/core-runtime/node/ledger/store';
 
 /*
  * Opens a Ledger database from a separate process, as a second app instance on

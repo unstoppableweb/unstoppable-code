@@ -27,16 +27,32 @@ static void native_handle_fixture(void) {
 static DWORD open_error, waits[2];
 static int opened, closed, waited, queried, time_ok, close_ok;
 static ULONGLONG creation;
+static int terminating, terminated, terminate_ok;
+static DWORD exit_wait;
 static HANDLE fake_open(DWORD rights, BOOL inherit, DWORD pid) {
-  assert(rights == (PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE));
+  assert(rights == (PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE |
+                    (terminating ? PROCESS_TERMINATE : 0)));
   assert(!inherit && pid == 4242);
   ++opened;
   return open_error ? NULL : (HANDLE)(ULONG_PTR)42;
 }
 static DWORD fake_error(void) { return open_error; }
 static DWORD fake_wait(HANDLE handle, DWORD timeout) {
-  assert(handle == (HANDLE)(ULONG_PTR)42 && timeout == 0 && waited < 2);
+  assert(handle == (HANDLE)(ULONG_PTR)42);
+  if (timeout == 2000) {
+    /* Only the exit wait after a TerminateProcess waits at all. */
+    assert(terminating && terminated == 1);
+    return exit_wait;
+  }
+  assert(timeout == 0 && waited < 2);
   return waits[waited++];
+}
+static BOOL fake_terminate(HANDLE handle, UINT code) {
+  assert(terminating && handle == (HANDLE)(ULONG_PTR)42 && code == 1);
+  /* Compared before termination, on the handle being terminated. */
+  assert(queried == 1);
+  ++terminated;
+  return terminate_ok;
 }
 static BOOL fake_times(HANDLE handle, LPFILETIME start, LPFILETIME end,
                        LPFILETIME kernel, LPFILETIME user) {
@@ -117,6 +133,7 @@ static BOOL fake_enumerate(DWORD *pids, DWORD capacity, DWORD *bytes) {
 #define WaitForSingleObject fake_wait
 #define GetProcessTimes fake_times
 #define CloseHandle fake_close
+#define TerminateProcess fake_terminate
 #define GetCurrentProcess fake_current
 #define OpenProcessToken fake_open_token
 #define GetTokenInformation fake_token_info
@@ -127,6 +144,7 @@ static void reset(void) {
   opened = closed = waited = queried = token_opened = 0;
   closed_handle = NULL;
   open_error = 0; time_ok = close_ok = token_ok = info_ok = 1;
+  terminating = terminated = 0; terminate_ok = 1; exit_wait = WAIT_OBJECT_0;
   waits[0] = waits[1] = WAIT_TIMEOUT;
   creation = 134359142061234569ULL;
   sid_shift = returned_delta = 0; attributes = 0;
@@ -151,6 +169,20 @@ static int principal(char *text) {
   /* Only the opened token closes; the current-process pseudo-handle never does. */
   assert(closed_handle == (token_ok ? (HANDLE)(ULONG_PTR)43 : NULL));
   return result;
+}
+static int run_terminate(const char *pid_text, const char *ticks_text) {
+  char program[] = "canopy-process-identity.exe";
+  char mode[] = "--terminate";
+  char pid_copy[32], ticks_copy[32];
+  char *argv[5];
+  assert(strlen(pid_text) < sizeof pid_copy && strlen(ticks_text) < sizeof ticks_copy);
+  memcpy(pid_copy, pid_text, strlen(pid_text) + 1);
+  memcpy(ticks_copy, ticks_text, strlen(ticks_text) + 1);
+  argv[0] = program; argv[1] = mode; argv[2] = pid_copy; argv[3] = ticks_copy;
+  argv[4] = NULL;
+  receipt[0] = '\0';
+  terminating = 1;
+  return dispatch(4, argv);
 }
 static int run(const char *argument) {
   char program[] = "canopy-process-identity.exe";
@@ -336,6 +368,59 @@ int main(void) {
     reset(); close_ok = 0; writes = 0;
     assert(run("4242") == 1 && writes == 0 && queried == 1);
     reset(); assert(dispatch(1, NULL) == 1 && opened == 0 && token_opened == 0);
+  }
+  {
+    /* --terminate (CAN-9905): proven on the handle it terminates. */
+    const char *bad_ticks[] = {"", "0", "9", "012", "1a", "-1",
+                               "2650467744000000000", "26504677439999999990"};
+    write_ok = flush_ok = 1;
+    reset();
+    assert(run_terminate("4242", "134359142061234560") == 0);
+    assert(opened == 1 && queried == 1 && terminated == 1 && closed == 1);
+    assert(strcmp(receipt, "canopy-terminate-v1 4242 terminated\n") == 0);
+    /* The recorded identity keeps microseconds: the last digit is not compared. */
+    reset(); creation = 134359142061234569ULL;
+    assert(run_terminate("4242", "134359142061234560") == 0 && terminated == 1);
+    /* Another creation time holds the PID: nothing is terminated. */
+    reset();
+    assert(run_terminate("4242", "134359142061234570") == 0 && terminated == 0);
+    assert(strcmp(receipt, "canopy-terminate-v1 4242 not-same\n") == 0);
+    assert(closed == 1);
+    reset();
+    assert(run_terminate("4242", "1") == 1 && opened == 0);
+    reset(); open_error = ERROR_INVALID_PARAMETER;
+    assert(run_terminate("4242", "134359142061234560") == 0 && closed == 0);
+    assert(strcmp(receipt, "canopy-terminate-v1 4242 absent\n") == 0);
+    /* An exited process whose handle is still open is absent, unsignalled. */
+    reset(); waits[0] = WAIT_OBJECT_0;
+    assert(run_terminate("4242", "134359142061234560") == 0);
+    assert(terminated == 0 && queried == 0 && closed == 1);
+    assert(strcmp(receipt, "canopy-terminate-v1 4242 absent\n") == 0);
+    /* Unopenable or unreadable: no receipt, nothing terminated. */
+    reset(); open_error = ERROR_ACCESS_DENIED; writes = 0;
+    assert(run_terminate("4242", "134359142061234560") == 1 && writes == 0);
+    reset(); time_ok = 0; writes = 0;
+    assert(run_terminate("4242", "134359142061234560") == 1);
+    assert(writes == 0 && terminated == 0 && closed == 1);
+    reset(); terminate_ok = 0; writes = 0;
+    assert(run_terminate("4242", "134359142061234560") == 1);
+    assert(writes == 0 && terminated == 1 && closed == 1);
+    reset(); exit_wait = WAIT_TIMEOUT;
+    assert(run_terminate("4242", "134359142061234560") == 0);
+    assert(strcmp(receipt, "canopy-terminate-v1 4242 still-running\n") == 0);
+    for (bad = 0; bad < sizeof(bad_ticks) / sizeof(bad_ticks[0]); ++bad) {
+      reset(); writes = 0;
+      assert(run_terminate("4242", bad_ticks[bad]) == 1);
+      assert(writes == 0 && opened == 0);
+    }
+    for (bad = 0; bad < sizeof(invalid) / sizeof(invalid[0]); ++bad) {
+      reset(); writes = 0;
+      assert(run_terminate(invalid[bad], "134359142061234560") == 1);
+      assert(writes == 0 && opened == 0);
+    }
+    /* The bare PID mode never opens for termination. */
+    reset(); writes = 0;
+    assert(run("--terminate") == 1 && writes == 0 && opened == 0);
   }
   return 0;
 }

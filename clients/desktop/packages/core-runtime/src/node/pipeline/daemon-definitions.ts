@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   CORE_PIPELINE_DEFINITION_SCHEMA_REVISIONS,
   PIPELINE_DEFINITION_IMPORT_GRANTS,
+  PIPELINE_DEFINITION_RECEIPT_GRANTS,
   PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
   PIPELINE_DEFINITION_QUERY_DEFINITIONS,
   PIPELINE_GRANTS,
@@ -505,9 +506,15 @@ export const CORE_PIPELINE_DEFINITION_CALLER_GRANTS = [
  * designates trusted connections and this grant moves to that designation. Sent
  * only over Electron main's owner connection; Portal and remote installs go
  * through main.
+ * The owner receipt operations (CAN-7524 with CAN-8244) hold the import's
+ * grant: same CAN-7523 exception, moves with E1 CAN-4729.
  */
-export const CORE_PIPELINE_DEFINITION_OWNER_GRANTS =
-  PIPELINE_DEFINITION_IMPORT_GRANTS;
+export const CORE_PIPELINE_DEFINITION_OWNER_GRANTS = [
+  ...new Set([
+    ...PIPELINE_DEFINITION_IMPORT_GRANTS,
+    ...PIPELINE_DEFINITION_RECEIPT_GRANTS,
+  ]),
+];
 
 const I = PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS;
 
@@ -519,6 +526,11 @@ export const DAEMON_PIPELINE_DEFINITION_DEFINITIONS = {
   queries: PIPELINE_DEFINITION_QUERY_DEFINITIONS,
   instructions: {
     'core.pipeline.definition.import': I['core.pipeline.definition.import'],
+    // Owner only too (CAN-7524 with CAN-8244), as is the receipt query.
+    'core.pipeline.definition.receipt.unpin':
+      I['core.pipeline.definition.receipt.unpin'],
+    'core.pipeline.definition.receipt.recordRecovered':
+      I['core.pipeline.definition.receipt.recordRecovered'],
     'core.pipeline.definition.upsert': I['core.pipeline.definition.upsert'],
     'core.pipeline.definition.delete': I['core.pipeline.definition.delete'],
     'core.pipeline.definition.duplicate':
@@ -552,6 +564,10 @@ export function createCorePipelineDefinitionModule(
       instructions: {
         'core.pipeline.definition.import':
           served['core.pipeline.definition.import'],
+        'core.pipeline.definition.receipt.unpin':
+          served['core.pipeline.definition.receipt.unpin'],
+        'core.pipeline.definition.receipt.recordRecovered':
+          served['core.pipeline.definition.receipt.recordRecovered'],
         'core.pipeline.definition.upsert':
           served['core.pipeline.definition.upsert'],
         'core.pipeline.definition.delete':

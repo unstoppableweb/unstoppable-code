@@ -14,6 +14,7 @@ import {
   type SupervisedLocalWorker,
   type WorkerBindingDefinitions,
 } from '@canopy/core-runtime';
+import { withNodeMaxOldSpaceSize } from '@canopy/core-runtime/node/heap-guard';
 import type { CanopyRuntimeMode } from '@canopy/protocol';
 import { daemonWorkerCaller } from './bundled-graph';
 import {
@@ -40,7 +41,10 @@ export function daemonWorkerCommand(): DaemonWorkerCommand {
     ? { executable: process.execPath, args: [] }
     : {
         executable: process.execPath,
-        args: [...process.execArgv, process.argv[1] ?? ''],
+        args: [
+          ...withNodeMaxOldSpaceSize(process.execArgv),
+          process.argv[1] ?? '',
+        ],
       };
 }
 

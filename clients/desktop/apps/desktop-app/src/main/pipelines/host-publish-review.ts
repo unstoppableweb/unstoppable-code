@@ -43,7 +43,10 @@ import type {
   PipelineHostActionCaller,
   PipelineHostActionResult,
 } from '@canopy/execution-engine/node/pipelines/executor/types';
-import type { WebCoreBindingOptions } from '../canopy-cloud/web-core-connection';
+import {
+  connectWebCore,
+  type WebCoreBindingOptions,
+} from '../canopy-cloud/web-core-connection';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 
 const DEFINITIONS = {
@@ -117,8 +120,6 @@ async function defaultOpenClient(
   clientVersion: string,
   signal: AbortSignal,
 ): Promise<PublishClient> {
-  const { connectWebCore } =
-    await import('../canopy-cloud/web-core-connection');
   return createCanopyClient({
     connection: await connectWebCore(binding, signal),
     clientName: REVIEW_PUBLISH_CLIENT_NAME,

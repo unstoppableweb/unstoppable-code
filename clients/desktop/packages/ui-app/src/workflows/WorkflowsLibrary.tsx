@@ -392,7 +392,13 @@ function WorkflowRunsInText({
     return name === undefined ? (
       dash
     ) : (
-      <span className="fg-secondary">{name}</span>
+      <span
+        className={`fg-secondary ${
+          runsIn.botId === APP_ADVISOR_BOT_ID ? '' : REPLAY_MASK_CLASS
+        }`}
+      >
+        {name}
+      </span>
     );
   }
   // A project's title is user-authored, so session replay masks it.
@@ -426,20 +432,20 @@ function WorkflowMadeByLine({
   readonly maker: WorkflowLibraryMaker;
   readonly line?: 'made' | 'changed' | 'added';
 }): JSX.Element {
-  const botName = useBotName(maker.kind === 'bot' ? maker.botId : undefined);
+  const listedName = useBotName(maker.kind === 'bot' ? maker.botId : undefined);
+  const botName = maker.kind === 'bot' ? (maker.name ?? listedName) : undefined;
   let who: ReactNode;
   if (maker.kind === 'you') who = 'you';
   else if (maker.kind === 'bot')
     who =
-      maker.name ??
-      (botName === undefined ? (
+      botName === undefined ? (
         'a Bot'
       ) : maker.botId === APP_ADVISOR_BOT_ID ? (
         botName
       ) : (
         // A custom Bot's name is user-authored, so session replay masks it.
         <span className={REPLAY_MASK_CLASS}>{botName}</span>
-      ));
+      );
   else if (maker.projectName === undefined) who = 'an agent';
   else
     // A project's title is user-authored, so session replay masks it.
@@ -663,6 +669,8 @@ export function WorkflowsLibraryTableRow({
     row.nextRunAt !== undefined && !off
       ? formatNextRun(row.nextRunAt, now, locale)
       : undefined;
+  // CAN-9815: a routine held by a usage limit shows the wait instead.
+  const waiting = off ? undefined : row.waitingLabel;
   const canRun = row.actions.includes('run');
   const showRun = canRun || row.runUnavailableLabel !== undefined;
   return (
@@ -750,7 +758,14 @@ export function WorkflowsLibraryTableRow({
           >
             {row.triggerText}
           </span>
-          {compact && nextRun ? (
+          {compact && waiting ? (
+            <span
+              className="truncate text-xs fg-tertiary"
+              data-testid="workflows-library-waiting"
+            >
+              {waiting}
+            </span>
+          ) : compact && nextRun ? (
             <span className="truncate text-xs tabular-nums fg-tertiary">
               Next: {nextRun}
             </span>
@@ -773,9 +788,13 @@ export function WorkflowsLibraryTableRow({
           overflow="truncate"
           data-testid="workflows-library-next-run"
         >
-          <span className="tabular-nums">
-            {nextRun ?? <span className="fg-quaternary">—</span>}
-          </span>
+          {waiting ? (
+            <span data-testid="workflows-library-waiting">{waiting}</span>
+          ) : (
+            <span className="tabular-nums">
+              {nextRun ?? <span className="fg-quaternary">—</span>}
+            </span>
+          )}
         </DataTableCell>
       )}
       <DataTableCell align="right">

@@ -1,22 +1,16 @@
-import type { BrowserWindow } from 'electron';
 import type { AgentDelegationTranscript } from '@canopy/protocol/delegation';
-import {
-  IPC_CHANNELS,
-  type ChatIngestionLagEventData,
-  type PlanExitRequestEvent,
-  type PromptSuggestionEventData,
-  type WorktreeData,
-  type WorktreeGitFailedEvent,
-  type WorktreeGitReadyEvent,
-  type WorktreeNeedsRepairEvent,
+import type {
+  ChatIngestionLagEventData,
+  PlanExitRequestEvent,
+  PromptSuggestionEventData,
+  WorktreeData,
+  WorktreeGitFailedEvent,
+  WorktreeGitReadyEvent,
+  WorktreeNeedsRepairEvent,
 } from '@canopy/desktop-shared/types';
 import type { WorktreeActionRuntime } from '../canopy-tools/worktree-actions';
-import { sendToAllWindows, sendToWindow } from '../lib/window-send';
-import {
-  windowAgentBrokerPort,
-  type AgentBrokerPort,
-} from './agent-broker-port';
-import type { DelegationLiveClass } from './delegation/live-frame-class';
+import type { AgentBrokerPort } from './agent-broker-port';
+import type { DelegationLiveClass } from '@canopy/desktop-shared/node/agent/delegation/live-frame-class';
 
 /**
  * A delegate's live transcript frame. The delegation service spreads its
@@ -119,88 +113,4 @@ export interface AgentInterfacePort {
   worktreeActionRuntime(
     fields: Omit<WorktreeActionRuntime, 'getWindow' | 'interfacePort'>,
   ): WorktreeActionRuntime;
-  /**
-   * The window, for the callers still to move onto this port: the tool
-   * router's interface requests.
-   */
-  legacyWindow(): BrowserWindow | null;
-}
-
-/** The port over Electron main's window accessor. */
-export function windowAgentInterfacePort(
-  getWindow: () => BrowserWindow | null,
-): AgentInterfacePort {
-  return {
-    publishPromptSuggestion: (target, data): void => {
-      sendToWindow(getWindow(), IPC_CHANNELS.chatEvent, { ...target, data });
-    },
-    publishIngestionLag: (target, data): void => {
-      sendToWindow(getWindow(), IPC_CHANNELS.chatEvent, { ...target, data });
-    },
-    publishDelegationLive: (target, data): void => {
-      sendToWindow(getWindow(), IPC_CHANNELS.chatEvent, {
-        projectId: target.projectId,
-        worktreeId: target.worktreeId,
-        chatId: target.chatId,
-        data,
-      });
-    },
-    publishDelegationDetached: (target, data): void => {
-      sendToWindow(getWindow(), IPC_CHANNELS.chatEvent, {
-        projectId: target.projectId,
-        worktreeId: target.worktreeId,
-        chatId: target.chatId,
-        data,
-      });
-    },
-    presentPlanExit: (event): void => {
-      sendToWindow(getWindow(), IPC_CHANNELS.planExitRequest, event);
-    },
-    publishWorktreeGitReady: (event): void => {
-      sendToWindow(getWindow(), IPC_CHANNELS.worktreeGitReady, event);
-    },
-    publishWorktreeGitFailed: (event): void => {
-      sendToWindow(getWindow(), IPC_CHANNELS.worktreeGitFailed, event);
-    },
-    publishWorktreeNeedsRepair: (event): void => {
-      sendToWindow(getWindow(), IPC_CHANNELS.worktreeNeedsRepair, event);
-    },
-    publishWorkspaceWorktrees: (workspaceId, worktrees): void => {
-      sendToWindow(getWindow(), IPC_CHANNELS.workspaceWorktreesUpdated, {
-        workspaceId,
-        worktrees,
-      });
-    },
-    publishHookPauseChanged: (workspaceId, worktree): void => {
-      sendToWindow(getWindow(), IPC_CHANNELS.workspaceWorktreesUpdated, {
-        workspaceId,
-        ...(worktree ? { worktree } : {}),
-      });
-    },
-    publishCreatedWorktreeGitReady: (event): void => {
-      sendToWindow(getWindow(), IPC_CHANNELS.worktreeGitReady, event);
-    },
-    publishCreatedWorktreeGitFailed: (event): void => {
-      sendToWindow(getWindow(), IPC_CHANNELS.worktreeGitFailed, event);
-    },
-    publishCreatedWorktreeNeedsRepair: (event): void => {
-      sendToWindow(getWindow(), IPC_CHANNELS.worktreeNeedsRepair, event);
-    },
-    publishCreatedWorktree: (workspaceId): void => {
-      const update = { workspaceId };
-      if (
-        !sendToWindow(
-          getWindow(),
-          IPC_CHANNELS.workspaceWorktreesUpdated,
-          update,
-        )
-      )
-        sendToAllWindows(IPC_CHANNELS.workspaceWorktreesUpdated, update);
-    },
-    broker: windowAgentBrokerPort(getWindow),
-    worktreeActionRuntime(fields) {
-      return { ...fields, getWindow, interfacePort: this };
-    },
-    legacyWindow: getWindow,
-  };
 }

@@ -3,7 +3,7 @@ import type {
   ChatTabPluginSelections,
   DesktopBlueprintCatalogEntry,
 } from '@canopy/desktop-shared/types';
-import { resolveBlueprintsForSeeding } from '../blueprints/blueprint-catalog';
+import { resolveBlueprintsForSeedingInDaemon } from './daemon-blueprint-catalog-route';
 import { getShareablePluginRefKey } from '@canopy/execution-engine/plugin-refs';
 import { getObservabilityService } from '../observability';
 import { resolveDesktopWorkspaceTemplate } from '../plugins/workspace-template-import';
@@ -19,7 +19,7 @@ export async function resolveCuratedBlueprintSeed(source: {
   externalId: string;
   contentHash: string;
 }): Promise<CuratedBlueprintSeed> {
-  const resolution = await resolveBlueprintsForSeeding();
+  const resolution = await resolveBlueprintsForSeedingInDaemon();
   if (resolution.status === 'unavailable') {
     throw new Error(
       `${WORKSPACE_TEMPLATE_SHARE_LABEL} catalog is unavailable. Try again.`,

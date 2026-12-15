@@ -184,6 +184,41 @@ async function consumeOwnerHandoffV2(
   }
 }
 
+/**
+ * A migration launch's owner (CAN-9055 B3-pre): the `stdin-owner-v1` secret,
+ * or the `stdin-owner-v2` secret and launcher process.
+ */
+function migrationOwner(
+  owner: unknown,
+): Pick<DaemonHandoff, 'ownerSecret' | 'ownerProcess'> {
+  if (typeof owner !== 'object' || owner === null || Array.isArray(owner))
+    throw new ClaimHandoffRejected();
+  const keys = Object.keys(owner).sort().join(',');
+  const secret: unknown = Reflect.get(owner, 'secret');
+  if (
+    (keys !== 'secret' && keys !== 'pid,secret,startIdentity') ||
+    typeof secret !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(secret)
+  )
+    throw new ClaimHandoffRejected();
+  if (keys === 'secret') return { ownerSecret: Buffer.from(secret, 'hex') };
+  const pid: unknown = Reflect.get(owner, 'pid');
+  const startIdentity: unknown = Reflect.get(owner, 'startIdentity');
+  if (
+    typeof pid !== 'number' ||
+    !Number.isSafeInteger(pid) ||
+    pid <= 0 ||
+    typeof startIdentity !== 'string' ||
+    startIdentity.length === 0 ||
+    startIdentity.length > 256
+  )
+    throw new ClaimHandoffRejected();
+  return {
+    ownerSecret: Buffer.from(secret, 'hex'),
+    ownerProcess: { pid, startIdentity },
+  };
+}
+
 /** Per-launch HMAC bearer, not identity; never a published token or environment value. */
 export async function consumeDaemonHandoff(
   source: ClaimHandoffSource,
@@ -244,12 +279,15 @@ export async function consumeDaemonHandoff(
       typeof value !== 'object' ||
       value === null ||
       Array.isArray(value) ||
-      Object.keys(value).sort().join(',') !== 'auth,claim' ||
+      !['auth,claim', 'auth,claim,owner'].includes(
+        Object.keys(value).sort().join(','),
+      ) ||
       !('claim' in value) ||
       !('auth' in value)
     )
       throw new ClaimHandoffRejected();
     const { claim, auth } = value;
+    const owner = 'owner' in value ? migrationOwner(value.owner) : {};
     if (
       (claim !== null && (typeof claim !== 'object' || Array.isArray(claim))) ||
       typeof auth !== 'object' ||
@@ -267,6 +305,7 @@ export async function consumeDaemonHandoff(
     return {
       ...(claim && { claimHandle: claim }),
       migrationAuth: { secret: auth.secret, dataRootHash: auth.dataRootHash },
+      ...owner,
     };
   } catch {
     throw new Error('Startup claim handoff rejected.');

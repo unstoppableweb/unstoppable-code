@@ -5,7 +5,7 @@ import {
   type WebContents,
 } from 'electron';
 import { z } from 'zod';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { resolveVoiceId } from '@canopy/core-runtime/voice';
 import {
   VOICE_GRANTS,
@@ -26,6 +26,12 @@ import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-id
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { isRemoteBridgeSender } from '../remote-control/host/bridge-window';
+import {
+  createCloudSpeechSession,
+  effectiveCloudTts,
+  newCloudSpeechSessionId,
+} from '../voice-call/cloud-speech-host';
+import type { CloudTtsConfig } from '../voice-call/config';
 import { startSynthesisWorker } from '../voice-call/speech-host';
 import {
   ReadAloudService,
@@ -109,8 +115,15 @@ export function createVoiceModelActions(
   };
 }
 
-/** The chosen voice and speed, falling back to the defaults. */
-async function voiceSettings(): Promise<{ voice: string; speed: number }> {
+/**
+ * The chosen voice and speed, falling back to the defaults, and the paid
+ * cloud voice when it is chosen and available now.
+ */
+async function voiceSettings(): Promise<{
+  voice: string;
+  speed: number;
+  cloud: CloudTtsConfig | null;
+}> {
   const preferences = await readPreferencesFile();
   const speed = preferences.voiceSpeakingSpeed;
   return {
@@ -121,6 +134,7 @@ async function voiceSettings(): Promise<{ voice: string; speed: number }> {
       speed <= VOICE_SPEAKING_SPEED_MAX
         ? speed
         : DEFAULT_VOICE_SPEAKING_SPEED,
+    cloud: await effectiveCloudTts(preferences, null),
   };
 }
 
@@ -157,9 +171,10 @@ function ownerFor(sender: WebContents): ReadAloudOwner {
 }
 
 /**
- * `voice:voice-model` (the voices' download in Settings) and
+ * `voice:voice-model` (the voices' download in Settings),
  * `voice:read-aloud` (a window's read aloud sessions). Both serve this
- * computer's own windows only; a Remote Control bridge is refused.
+ * computer's own windows only; a Remote Control
+ * bridge is refused.
  */
 export function registerReadAloudHandlers(
   dispatcher: VoiceDispatcher,
@@ -175,6 +190,17 @@ export function registerReadAloudHandlers(
       modelDirectory: resolveInstalledVoiceModel,
       voiceSettings,
       startWorker: startSynthesisWorker,
+      // A billing session id per read aloud, minted here: the window's own
+      // session id never names what is billed.
+      cloudSession: ({ config, chat, reply, onFallback }) =>
+        createCloudSpeechSession({
+          config,
+          surface: () => 'read_aloud',
+          sessionId: newCloudSpeechSessionId(),
+          chat: () => chat,
+          reply,
+          onFallback,
+        }),
       newChannel: () => new MessageChannelMain(),
       timers: {
         setTimeout: (callback, ms) => setTimeout(callback, ms),
@@ -205,7 +231,12 @@ export function registerReadAloudHandlers(
         case 'start':
           // Answers at once; the session reports its progress as events.
           readAloud()
-            .start(owner, request.sessionId, request.sentences)
+            .start(
+              owner,
+              request.sessionId,
+              request.sentences,
+              request.chat ?? null,
+            )
             .catch((error: unknown) =>
               logMainProcessInfo('read aloud session failed', {
                 error: error instanceof Error ? error.message : String(error),

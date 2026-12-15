@@ -8,6 +8,7 @@ import {
 } from 'react';
 import { ConfirmDialog } from '@canopy/ui-shared/components';
 import type { TreeListView } from '@canopy/ui-shared/primitives';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
   chooseDesignerView,
   copyDesignerViewChoice,
@@ -94,6 +95,7 @@ export const SHARED_PIPELINE_SAVE_IMPACT_MESSAGE =
 
 const SAVE_FAILED_MESSAGE = 'The workflow could not be saved.';
 const DISCARD_FAILED_MESSAGE = "Couldn't reload the saved workflow. Try again.";
+const SHARE_READ_FAILED = "Couldn't check this workflow's sharing. Try again.";
 const DISCARD_DRAFT_CHANGED_MESSAGE =
   'The workflow changed while it was reloading. Review your edits before discarding.';
 // CAN-8148: what an agent's save command is told when the editor can't
@@ -304,6 +306,8 @@ export interface PipelineEditorSession {
   duplicate: () => void;
   duplicating: boolean;
   duplicateError: string | null;
+  /** Share could not read the workflow's current link from main. */
+  shareError: string | null;
 
   /** The shared-pipeline save-impact confirmation, while open. */
   saveImpactDialog: ReactNode;
@@ -376,6 +380,14 @@ export function usePipelineEditorSession(
   const { requestShare, shareGateModal } = useShareAccess();
   const [duplicating, setDuplicating] = useState(false);
   const [duplicateError, setDuplicateError] = useState<string | null>(null);
+  // The workflow's share link as main recorded it when Share opened
+  // (CAN-10123); `undefined` inside means main has none.
+  const [shareRemote, setShareRemote] = useState<{
+    readonly pipelineId: string;
+    readonly remote: PipelineInfo['remote'];
+  } | null>(null);
+  const [shareError, setShareError] = useState<string | null>(null);
+  const shareReadRef = useRef(0);
   // A read-only workflow opens in the Designer, like an editable one
   // (CAN-4224 phase 05).
   const [readDetailView, setReadDetailView] = useState<ReadView>('designer');
@@ -1395,9 +1407,60 @@ export function usePipelineEditorSession(
   );
 
   const pipelineInfo = editor.pipelineInfo;
+  // Share decides create or update from main's current link, never from
+  // the link the editor loaded with: a share made since (here or in the
+  // Library) would otherwise be shared again (CAN-10123). Main links only
+  // stored and project workflows, and its document read carries that link
+  // for both (CAN-10127); other sources have no link to read.
+  const openShareDialog = useCallback(async (): Promise<void> => {
+    const read = ++shareReadRef.current;
+    const info = pipelineInfo;
+    const target = editorTarget;
+    setShareError(null);
+    setShareRemote(null);
+    if (!info) return;
+    if (info.source !== 'user' && info.source !== 'project') {
+      setShareRemote({ pipelineId: info.id, remote: info.remote });
+      setShareOpen(true);
+      return;
+    }
+    let remote: PipelineInfo['remote'];
+    try {
+      const loaded = await fetchPipelineDocument(info, target.cwd);
+      if (!loaded.data) throw new Error(loaded.error ?? SHARE_READ_FAILED);
+      remote = loaded.data.info.remote;
+    } catch (error: unknown) {
+      reportClientAppError(error);
+      if (read === shareReadRef.current && editorTargetRef.current === target)
+        setShareError(SHARE_READ_FAILED);
+      return;
+    }
+    if (read !== shareReadRef.current || editorTargetRef.current !== target)
+      return;
+    setShareRemote({ pipelineId: info.id, remote });
+    setShareOpen(true);
+  }, [editorTarget, pipelineInfo]);
+  // Another workflow or editor target: an earlier read and its notice
+  // belong to the one before.
+  const sharePipelineId = pipelineInfo?.id;
+  useEffect(() => {
+    shareReadRef.current += 1;
+    setShareError(null);
+  }, [editorTarget, sharePipelineId]);
   const requestShareDialog = useCallback((): void => {
-    requestShare(SHARE_PIPELINE_GATE_CONTEXT, () => setShareOpen(true));
-  }, [requestShare]);
+    requestShare(SHARE_PIPELINE_GATE_CONTEXT, () => {
+      void openShareDialog();
+    });
+  }, [openShareDialog, requestShare]);
+  const sharePipelineInfo = useMemo((): PipelineInfo | null => {
+    if (!pipelineInfo || shareRemote?.pipelineId !== pipelineInfo.id)
+      return null;
+    if (shareRemote.remote)
+      return { ...pipelineInfo, remote: shareRemote.remote };
+    const withoutLink: PipelineInfo = { ...pipelineInfo };
+    delete withoutLink.remote;
+    return withoutLink;
+  }, [pipelineInfo, shareRemote]);
 
   const duplicate = useCallback((): void => {
     if (!onDuplicate || !pipelineInfo) return;
@@ -1428,11 +1491,11 @@ export function usePipelineEditorSession(
     openCloudAccountSettings();
   };
   const shareModal: ReactNode =
-    shareOpen && editor.pipeline && pipelineInfo ? (
+    shareOpen && editor.pipeline && sharePipelineInfo ? (
       editor.readonly ? (
         <SharePipelineModal
           pipeline={editor.pipeline}
-          localPipelineInfo={pipelineInfo}
+          localPipelineInfo={sharePipelineInfo}
           {...(editorTarget.cwd && worktree ? { worktree } : {})}
           onClose={(): void => setShareOpen(false)}
           onOpenAccountSettings={openAccountSettings}
@@ -1443,7 +1506,7 @@ export function usePipelineEditorSession(
       ) : (
         <SharePipelineModal
           pipeline={editor.pipeline}
-          localPipelineInfo={pipelineInfo}
+          localPipelineInfo={sharePipelineInfo}
           {...(editorTarget.cwd && worktree ? { worktree } : {})}
           onClose={() => setShareOpen(false)}
           onOpenAccountSettings={openAccountSettings}
@@ -1556,6 +1619,7 @@ export function usePipelineEditorSession(
     duplicate,
     duplicating,
     duplicateError,
+    shareError,
 
     // The schedule-stop confirmation (CAN-5782) shows where the shared
     // save's does.

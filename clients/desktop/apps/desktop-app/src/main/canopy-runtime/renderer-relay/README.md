@@ -29,7 +29,13 @@ Archive and Unarchive of a custom Bot (BOTS-56), `core.bots.archive` and
 person's Stop monitoring (BOTS-21), `core.bots.monitors.list` and
 `core.bots.monitors.stop`, under `core.bots.monitors.write`. App Advisor
 (the Bot window) reaches those two as well, for the monitor listings in a
-Bot's chats and Workflows panel (CAN-8332). The generic
+Bot's chats and Workflows panel (CAN-8332). Both also reach a shared
+Bot's copy's Update available, Review update and Not now (CAN-9529):
+`core.bots.sharedUpdates.check` and `.review` under
+`core.bots.sharedUpdates.read`, and under `core.bots.sharedUpdates.write`
+`.dismiss`, which hides that version only, and `.apply`, the person's
+Update, which writes only the parts the creator changed and holds each
+changed or new routine off for review. The generic
 `core.bots.create`, `.update`, `.pins.set` and `.delete` stay with trusted
 callers. Initialization and client leases stay host-owned.
 

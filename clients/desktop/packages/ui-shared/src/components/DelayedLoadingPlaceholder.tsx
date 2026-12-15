@@ -9,6 +9,7 @@ import {
 } from 'react';
 import {
   LOADING_PLACEHOLDER_DELAY_MS,
+  PlaceholderVisibilityContext,
   SLOW_LOAD_NOTE_DELAY_MS,
   useDelayedFlag,
 } from '../lib/useDelayedFlag';
@@ -75,6 +76,7 @@ export function DelayedLoadingPlaceholder({
   className = '',
 }: DelayedLoadingPlaceholderProps): JSX.Element {
   const handoffOpen = useContext(LoadingHandoffContext);
+  const parentVisible = useContext(PlaceholderVisibilityContext);
   // Latched at mount: the window closing must not hide it again.
   const [handoff] = useState(handoffOpen);
   const delayMs = delayProp ?? (handoff ? 0 : LOADING_PLACEHOLDER_DELAY_MS);
@@ -88,7 +90,9 @@ export function DelayedLoadingPlaceholder({
       data-visible={visible ? 'true' : 'false'}
       className={`flex min-h-full flex-1 flex-col ${visible ? '' : 'invisible'} ${className}`}
     >
-      {children}
+      <PlaceholderVisibilityContext.Provider value={parentVisible && visible}>
+        {children}
+      </PlaceholderVisibilityContext.Provider>
       {slowNote === undefined ? null : (
         <div className="pt-3 empty:hidden">
           <SlowLoadNote show={slow}>{slowNote}</SlowLoadNote>

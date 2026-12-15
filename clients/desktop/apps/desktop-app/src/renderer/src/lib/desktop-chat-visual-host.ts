@@ -7,7 +7,6 @@ import type { ChatVisualHost, ChatVisualOwner } from '@canopy/ui-app';
 import { readVisualRanges } from '@canopy/ui-app';
 import { desktopChatVisualsKey } from './desktop-chat-visuals-key';
 import { expandDesktopChatVisual } from './panels/chat-visuals-panel-open';
-import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { requestShare } from '@/stores/shareRequestStore';
 import type { SharedArtifactSource } from '@canopy/protocol/shared-artifacts';
 
@@ -95,15 +94,13 @@ export function createDesktopChatVisualHost(
     /**
      * Offer Share as artifact (CAN-8018): only for a live chat in a window
      * with a share dialog host. Archived and history views have no stored
-     * chat to resolve the visual in, and another person's shared folder is
-     * not this person's to publish.
+     * chat to resolve the visual in.
      */
     readonly share?: boolean;
   },
 ): ChatVisualHost {
   const shareable =
     options?.share === true &&
-    scope.projectId !== SHARED_CONTAINER_VIEWER_PROJECT_ID &&
     !scope.archivedContainerId &&
     scope.standaloneHistory !== true;
   const shareSource = (owner: ChatVisualOwner): SharedArtifactSource => ({

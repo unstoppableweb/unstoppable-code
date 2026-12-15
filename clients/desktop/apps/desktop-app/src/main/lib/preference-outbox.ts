@@ -16,10 +16,12 @@ import {
 import { damagedCopyPath } from '@canopy/execution-engine/node/lib/damaged-copies';
 import {
   applyPreferenceSaveRules,
+  CONFIG_DOCUMENT_DAEMON_OWNED_KEYS,
   CONFIG_DOCUMENT_PROTECTED_KEYS,
   ConfigDocumentPatchSchema,
   isLegacyTerminalSettingsSave,
 } from '@canopy/protocol/canopy-core/core';
+import type { CanopyErrorPayload } from '@canopy/protocol/canopy-core';
 import { stableStringify } from '@canopy/protocol/plans';
 import {
   hasAcceptedLegalConsent,
@@ -103,6 +105,13 @@ export interface PreferenceOutboxFile {
   /** Usage-data flows turned off while queued: sent first, never evicted. */
   readonly revocations: readonly string[];
   readonly entries: readonly PreferenceOutboxEntry[];
+  /**
+   * A pre-upgrade queued turn-off of a key only a core-daemon module writes
+   * (CAN-9909: `cursorEnabled: false`, a Disconnect the daemon never had).
+   * It is stripped from `entries`, since the document refuses the key, and
+   * kept here until that module's own operation confirms or refuses it.
+   */
+  readonly daemonOwnedRestrictions?: Readonly<Record<string, false>>;
 }
 
 export const PREFERENCE_OUTBOX_FILE_NAME = 'preference-outbox.json';
@@ -129,6 +138,9 @@ const CLIENT_LOCAL_KEYS: ReadonlySet<string> = new Set(
 const PROTECTED_KEYS: ReadonlySet<string> = new Set(
   CONFIG_DOCUMENT_PROTECTED_KEYS,
 );
+const DAEMON_OWNED_KEY_SET: ReadonlySet<string> = new Set(
+  CONFIG_DOCUMENT_DAEMON_OWNED_KEYS,
+);
 
 const EMPTY: PreferenceOutboxFile = {
   version: 1,
@@ -141,7 +153,9 @@ const sameValue = (a: unknown, b: unknown): boolean =>
   stableStringify(a) === stableStringify(b);
 
 const isEmpty = (file: PreferenceOutboxFile): boolean =>
-  file.revocations.length === 0 && file.entries.length === 0;
+  file.revocations.length === 0 &&
+  file.entries.length === 0 &&
+  Object.keys(file.daemonOwnedRestrictions ?? {}).length === 0;
 
 const hasKey = (value: object, key: string): boolean =>
   Object.prototype.hasOwnProperty.call(value, key);
@@ -181,7 +195,33 @@ function parseOutbox(parsed: unknown): PreferenceOutboxFile | null {
     if (read === null) return null;
     entries.push(read);
   }
-  return { ...EMPTY, revocations: parsed.revocations, entries };
+  const restrictions = parseDaemonOwnedRestrictions(
+    parsed.daemonOwnedRestrictions,
+  );
+  if (restrictions === null) return null;
+  return {
+    ...EMPTY,
+    revocations: parsed.revocations,
+    entries,
+    ...(restrictions && { daemonOwnedRestrictions: restrictions }),
+  };
+}
+
+/**
+ * `undefined` when absent or empty; null when not a record. A key this build
+ * does not own, or a value other than false, is skipped, so it never costs
+ * the valid turn-offs beside it.
+ */
+function parseDaemonOwnedRestrictions(
+  value: unknown,
+): Record<string, false> | undefined | null {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) return null;
+  const restrictions: Record<string, false> = {};
+  for (const [key, flag] of Object.entries(value))
+    if (flag === false && DAEMON_OWNED_KEY_SET.has(key))
+      restrictions[key] = false;
+  return Object.keys(restrictions).length > 0 ? restrictions : undefined;
 }
 
 function parseEntry(entry: unknown): PreferenceOutboxEntry | null {
@@ -200,6 +240,20 @@ export type PreferenceOutboxRead =
   | { readonly kind: 'read'; readonly file: PreferenceOutboxFile }
   /** Set aside as a damaged copy: what it held is unknown. */
   | { readonly kind: 'damaged' };
+
+/** Each live port's way to drop a queued daemon-owned turn-off (CAN-9909). */
+const daemonOwnedSupersessions = new Set<(key: string) => Promise<void>>();
+
+/**
+ * A newer transition of `key` in this run (Cursor's own Connect or
+ * Disconnect) makes an earlier version's queued turn-off of it obsolete:
+ * every live outbox drops it, on disk too, so it is never sent afterwards.
+ */
+export async function supersedeQueuedDaemonOwnedTurnOff(
+  key: string,
+): Promise<void> {
+  await Promise.all(Array.from(daemonOwnedSupersessions, (drop) => drop(key)));
+}
 
 /** Outbox files a port in this process holds (T37): one writer per file. */
 const claimedOutboxPaths = new Set<string>();
@@ -642,6 +696,269 @@ function mergeSharing(stored: Patch, was: Patch, value: Patch): Patch {
   return merged;
 }
 
+/** A rule's string id, or undefined: entries stay `unknown` until checked. */
+function ruleId(rule: unknown): string | undefined {
+  if (typeof rule !== 'object' || rule === null) return undefined;
+  const id: unknown = Reflect.get(rule, 'id');
+  return typeof id === 'string' ? id : undefined;
+}
+
+function isDenyRule(rule: unknown): boolean {
+  return (
+    typeof rule === 'object' &&
+    rule !== null &&
+    Reflect.get(rule, 'behavior') === 'deny'
+  );
+}
+
+/**
+ * A queued approval rule list replays only its narrowing of the daemon's
+ * (CAN-9909): its denies the daemon lacks are added and the daemon's allows
+ * it lacks are removed. An allow it held that the daemon has since removed is
+ * not restored, nor is a deny the daemon holds removed. Rules match by id; a
+ * rule with no string id matches none.
+ */
+export function narrowedRules<R>(
+  stored: readonly R[],
+  queued: readonly R[],
+): R[] {
+  const has = (rules: readonly R[], rule: R): boolean => {
+    const id = ruleId(rule);
+    return id !== undefined && rules.some((other) => ruleId(other) === id);
+  };
+  return [
+    ...stored.filter((rule) => isDenyRule(rule) || has(queued, rule)),
+    ...queued.filter((rule) => isDenyRule(rule) && !has(stored, rule)),
+  ];
+}
+
+const CLAUDE_MOD_ADMISSIONS = 'claudeModAdmissions';
+const CLAUDE_MODS_DISABLED = 'claudeModsDisabled';
+const OPENCODE_ENABLED = 'opencodeEnabled';
+
+function isObsoleteClaudeModsEnableKey(key: string, value: unknown): boolean {
+  return key === CLAUDE_MODS_DISABLED && value !== true;
+}
+
+function isObsoleteOutboxKey(key: string, value: unknown): boolean {
+  return isObsoleteClaudeModsEnableKey(key, value) || key === OPENCODE_ENABLED;
+}
+
+function admissionIdentity(item: unknown): string | null {
+  if (!isRecord(item)) return null;
+  const pluginId = item.pluginId;
+  const contentDigest = item.contentDigest;
+  if (typeof pluginId !== 'string' || typeof contentDigest !== 'string') {
+    return null;
+  }
+  return `${pluginId}\0${contentDigest}`;
+}
+
+/**
+ * Projects a queued `claudeModAdmissions` patch down to pure narrowing against
+ * `latest`: keeps only `(pluginId, contentDigest)` pairs already present in
+ * `latest` that also remain in the queued patch. Pre-upgrade queued
+ * revocations still remove admissions, while queued re-admissions or re-digests
+ * can never widen consent over a daemon revocation.
+ */
+function narrowClaudeModAdmissionsReplay(
+  latestValue: unknown,
+  queuedValue: unknown,
+): unknown[] | null {
+  if (!Array.isArray(latestValue) || latestValue.length === 0) return null;
+  if (!Array.isArray(queuedValue)) return null;
+  const allowed = new Set<string>();
+  for (const item of queuedValue) {
+    const id = admissionIdentity(item);
+    if (id !== null) allowed.add(id);
+  }
+  const narrowed = latestValue.filter((item) => {
+    const id = admissionIdentity(item);
+    return id !== null && allowed.has(id);
+  });
+  return narrowed.length < latestValue.length ? narrowed : null;
+}
+
+/**
+ * Drops persisted pre-upgrade `claudeModsDisabled: false` widening keys (so a
+ * queued outbox entry can never re-enable Mods over a daemon kill switch),
+ * `opencodeEnabled` keys (CAN-9909: only core-daemon's OpenCode setup writes
+ * `opencodeEnabled`, so a pre-upgrade queued save must never bypass setup or
+ * runtime verification) and daemon-owned keys (`cursorEnabled`, CAN-9909; a
+ * queued turn-off of one is kept apart, in `daemonOwnedRestrictions`, by the
+ * caller). `claudeModsDisabled: true` is a restriction and stays;
+ * `claudeModAdmissions` stays until overlay/replay narrows it against the
+ * daemon's current list so queued pre-upgrade revocations are preserved while
+ * re-admissions are ignored.
+ */
+function stripObsoleteOutboxKeys(
+  entry: PreferenceOutboxEntry,
+): PreferenceOutboxEntry | null {
+  const patch: Patch = {};
+  let removed = false;
+  for (const [key, value] of Object.entries(entry.patch)) {
+    if (isObsoleteOutboxKey(key, value) || DAEMON_OWNED_KEY_SET.has(key)) {
+      removed = true;
+      continue;
+    }
+    patch[key] = value;
+  }
+  if (!removed) return entry;
+  if (Object.keys(patch).length === 0) return null;
+  if (entry.base === undefined) return { route: entry.route, patch };
+  const base: Patch = {};
+  for (const [key, value] of Object.entries(entry.base)) {
+    if (hasKey(patch, key)) base[key] = value;
+  }
+  return {
+    route: entry.route,
+    patch,
+    ...(Object.keys(base).length > 0 && { base }),
+  };
+}
+
+/** `file` holding exactly `restrictions`, with no field when there are none. */
+function withDaemonOwnedRestrictions(
+  file: PreferenceOutboxFile,
+  restrictions: Readonly<Record<string, false>>,
+): PreferenceOutboxFile {
+  const next: PreferenceOutboxFile = { ...file };
+  Reflect.deleteProperty(next, 'daemonOwnedRestrictions');
+  return Object.keys(restrictions).length > 0
+    ? { ...next, daemonOwnedRestrictions: restrictions }
+    : next;
+}
+
+/** What became of a queued turn-off sent to its daemon module. */
+export type DaemonOwnedRestrictionOutcome = 'sent' | 'kept';
+
+/**
+ * Sends a queued turn-off of a daemon-owned key through the operation of the
+ * module that owns it: `cursorEnabled: false` is Cursor's Disconnect. Only a
+ * confirmed send finishes it. Anything else, a refusal included, is `kept`
+ * and goes again on the next drain: a refused or failed call establishes no
+ * newer transition, and only a newer committed Connect or Disconnect in this
+ * process supersedes it (`supersedeQueuedDaemonOwnedTurnOff`).
+ */
+async function sendDaemonOwnedRestriction(
+  key: string,
+): Promise<DaemonOwnedRestrictionOutcome> {
+  // No owner in this build can ever take it.
+  if (key !== 'cursorEnabled') return 'sent';
+  const route = await import('../cursor/daemon-cursor-route');
+  // Checked and sent in one synchronous step: a live transition that begins
+  // after this either waits for the call below or blocks the next one.
+  if (liveTransitions.has(key)) return 'kept';
+  const call = route.instructCursorConnectionOnDaemon(
+    'core.cursor.connection.disconnect',
+    {},
+  );
+  const settled = call.then(
+    () => undefined,
+    () => undefined,
+  );
+  sentRestrictions.add(settled);
+  void settled.finally(() => sentRestrictions.delete(settled));
+  try {
+    await call;
+    return 'sent';
+  } catch {
+    return 'kept';
+  }
+}
+
+/** Keys with a live owner transition (a Cursor Connect) in this process. */
+const liveTransitions = new Map<string, number>();
+/** Queued turn-offs already sent and not yet settled. */
+const sentRestrictions = new Set<Promise<void>>();
+/**
+ * Each live port's delivery, started when the last transition of a key
+ * releases: a turn-off the fence held back is sent then, not left until some
+ * later save or reconnect drains.
+ */
+const daemonOwnedRedeliveries = new Set<() => void>();
+/** Each live port's queued daemon-owned turn-offs. */
+const daemonOwnedQueues = new Set<() => Readonly<Record<string, false>>>();
+
+/**
+ * Whether a live outbox still holds a turn-off of `key` its owner hasn't
+ * confirmed (CAN-9909: a pre-upgrade Cursor Disconnect). Execution readiness
+ * reads the key as off until it lands or a newer committed transition
+ * supersedes it, even while the owner still answers on.
+ */
+export function hasQueuedDaemonOwnedTurnOff(key: string): boolean {
+  for (const queuedTurnOffs of daemonOwnedQueues)
+    if (hasKey(queuedTurnOffs(), key)) return true;
+  return false;
+}
+
+/**
+ * Orders queued turn-offs against a live transition of `key` (CAN-9909):
+ * Cursor's Connect calls this before `setup.reserve`. It waits for any queued
+ * turn-off already sent to settle, so none can land after the transition's
+ * enable, and no queued turn-off is sent until the returned release runs.
+ * A transition that commits then supersedes the queued turn-off
+ * ({@link supersedeQueuedDaemonOwnedTurnOff}); one that fails leaves it
+ * queued, sent on the next drain.
+ */
+export async function beginDaemonOwnedTransition(
+  key: string,
+): Promise<() => void> {
+  liveTransitions.set(key, (liveTransitions.get(key) ?? 0) + 1);
+  let released = false;
+  const release = (): void => {
+    if (released) return;
+    released = true;
+    const left = (liveTransitions.get(key) ?? 1) - 1;
+    if (left > 0) {
+      liveTransitions.set(key, left);
+      return;
+    }
+    liveTransitions.delete(key);
+    // A transition that committed has superseded the turn-off already; one
+    // that failed leaves it queued, so it goes out now, outside every
+    // document-save queue.
+    for (const redeliver of daemonOwnedRedeliveries) redeliver();
+  };
+  try {
+    await Promise.all(sentRestrictions);
+  } catch {
+    // Settled promises only; never rejects.
+  }
+  return release;
+}
+
+function sanitizeLoadedOutboxFile(file: PreferenceOutboxFile): {
+  readonly file: PreferenceOutboxFile;
+  readonly changed: boolean;
+} {
+  let changed = false;
+  const entries: PreferenceOutboxEntry[] = [];
+  // The last value queued for each daemon-owned key decides: a turn-off the
+  // daemon never had is kept for its module, a turn-on is a widening only
+  // that module may make, so it is dropped.
+  const last: Record<string, unknown> = {};
+  for (const entry of file.entries) {
+    for (const key of DAEMON_OWNED_KEY_SET)
+      if (hasKey(entry.patch, key)) last[key] = entry.patch[key];
+    const cleaned = stripObsoleteOutboxKeys(entry);
+    if (cleaned !== entry) changed = true;
+    if (cleaned !== null) entries.push(cleaned);
+  }
+  const restrictions: Record<string, false> = {
+    ...file.daemonOwnedRestrictions,
+  };
+  for (const [key, value] of Object.entries(last)) {
+    if (value === false) restrictions[key] = false;
+    else Reflect.deleteProperty(restrictions, key);
+  }
+  if (!changed) return { file, changed: false };
+  return {
+    file: withDaemonOwnedRestrictions({ ...file, entries }, restrictions),
+    changed: true,
+  };
+}
+
 /** The patch an entry replays onto the daemon's `latest`. */
 function replayPreferenceOutboxEntry(
   latest: Patch,
@@ -649,6 +966,18 @@ function replayPreferenceOutboxEntry(
 ): Patch {
   const replay: Patch = {};
   for (const [key, value] of Object.entries(entry.patch)) {
+    if (key === 'globalApprovalRules') {
+      const stored = latest[key] ?? [];
+      if (Array.isArray(stored) && Array.isArray(value))
+        replay[key] = narrowedRules(stored, value);
+      continue;
+    }
+    if (isObsoleteOutboxKey(key, value)) continue;
+    if (key === CLAUDE_MOD_ADMISSIONS) {
+      const narrowed = narrowClaudeModAdmissionsReplay(latest[key], value);
+      if (narrowed !== null) replay[key] = narrowed;
+      continue;
+    }
     if (entry.base === undefined || !hasKey(entry.base, key)) {
       replay[key] = value;
       continue;
@@ -971,6 +1300,10 @@ export interface PreferenceOutboxPortOptions<T extends object> {
   readonly beforeBaseChanges?: (previous: T, next: T) => void;
   readonly maxEntries?: number;
   readonly log: { error(message: string, error?: unknown): void };
+  /** Delivers a queued daemon-owned turn-off; the module's own operation by default. */
+  readonly sendDaemonOwnedRestriction?: (
+    key: string,
+  ) => Promise<DaemonOwnedRestrictionOutcome>;
 }
 
 export interface PreferenceOutboxPort<
@@ -1019,6 +1352,33 @@ const outboxFull = (): CanopyClientError =>
     retry: { kind: 'after_refresh', resource: 'core.config.document' },
   });
 
+/**
+ * A conditional save the daemon could not take now. Its patch is never queued:
+ * a blind replay would discard its namespace revision or workflow
+ * enablement precondition (CAN-8422). Privacy denials are kept independently;
+ * the caller reads again before retrying the guarded save.
+ */
+export class PreferenceOutboxConditionalSaveUnsentError extends Error {
+  readonly code = 'PREFERENCES_CONDITIONAL_SAVE_UNSENT';
+  // Preserve the local error identity and carry definite non-delivery
+  // through the existing IPC operation-failure codec.
+  get payload(): CanopyErrorPayload {
+    return {
+      kind: 'unavailable',
+      code: 'core.config.conditionalSaveUnsent',
+      message: this.message,
+      retry: { kind: 'never' },
+      details: { effects: 'none' },
+    };
+  }
+  /** The daemon failure that kept the save from being sent, if any. */
+  readonly unavailableCause: unknown;
+  constructor(options: { cause?: unknown } = {}) {
+    super("Couldn't save preferences. Refresh them before trying again.");
+    this.unavailableCause = options.cause;
+  }
+}
+
 /** As the repository's and the client's refusal: callers match its `code`. */
 class PreferenceOutboxRecoveryRequiredError extends Error {
   readonly code = 'PREFERENCES_RECOVERY_REQUIRED';
@@ -1044,6 +1404,12 @@ export function createPreferenceOutboxPort<T extends object>(
    * daemon acknowledged them or `state` holds them (CAN-8593).
    */
   let sending: HostPendingRestrictions | null = null;
+  /**
+   * The restrictions of the task's own save attempt alone, never a drained
+   * entry's: the daemon acknowledged those, so a failed conditional save
+   * re-persists only what it carried itself.
+   */
+  let attempting: HostPendingRestrictions | null = null;
   let loading: Promise<void> | null = null;
   let draining = false;
   /** The latest failure that held a save or served a read from disk. */
@@ -1062,7 +1428,12 @@ export function createPreferenceOutboxPort<T extends object>(
     }
   };
 
-  const queued = (): boolean => !isEmpty(state);
+  // A queued daemon-owned turn-off goes to its module's own operation, not
+  // the document, so it never holds a document save back.
+  const queued = (): boolean =>
+    state.revocations.length > 0 || state.entries.length > 0;
+  const restricting = (): boolean =>
+    Object.keys(state.daemonOwnedRestrictions ?? {}).length > 0;
   /** Every change of `state`, so `onHeldChanged` sees each transition. */
   function setState(next: PreferenceOutboxFile): void {
     const held = queued();
@@ -1087,6 +1458,9 @@ export function createPreferenceOutboxPort<T extends object>(
     let record = applyPatch(recordOf(value), revocationPatch(file.revocations));
     for (const entry of file.entries)
       record = applyPatch(record, replayPreferenceOutboxEntry(record, entry));
+    // A queued daemon-owned turn-off reads as applied until its owner has it.
+    if (file.daemonOwnedRestrictions)
+      record = applyPatch(record, { ...file.daemonOwnedRestrictions });
     return normalize(record);
   }
   const overlay = (value: T): T => overlayWith(state, value);
@@ -1102,7 +1476,7 @@ export function createPreferenceOutboxPort<T extends object>(
         (key) => !sameValue(Reflect.get(previous, key), Reflect.get(next, key)),
       ),
     );
-    return changedKeys.size === 0
+    return changedKeys.size === 0 && commit.claudeModEffect === undefined
       ? null
       : { ...commit, previous, next, changedKeys };
   }
@@ -1127,16 +1501,28 @@ export function createPreferenceOutboxPort<T extends object>(
       ...hooks,
       // Held from the client's own denial until the task ends: a save it
       // could not send is only queued after reads that may reconcile.
-      beforeSave: async (change) => {
-        const restricts = restrictionsOfChange(
-          recordOf(change.previous),
-          recordOf(change.next),
-        );
+      beforeSave: async (change, sent) => {
+        // Retain only this attempt's privacy choices, not unchanged denials
+        // from an older snapshot that another client may have opted into.
+        const restricts =
+          sent === undefined
+            ? restrictionsOfChange(
+                recordOf(change.previous),
+                recordOf(change.next),
+              )
+            : {
+                revokedFlows: revokedFlows(sent),
+                consentWithdrawn: withdrawsConsent(sent),
+                declinedAtOnboarding: declinesAtOnboarding(sent),
+              };
         sending = sending === null ? restricts : unionOf(sending, restricts);
+        if (!draining)
+          attempting =
+            attempting === null ? restricts : unionOf(attempting, restricts);
         // From the intent, before the send: the store's own hook withdraws
         // only from an accepted `previous`, which a held restore may lack.
         if (restricts.consentWithdrawn) options.withdrawUsageDataConsent?.();
-        await hooks.beforeSave?.(change);
+        await hooks.beforeSave?.(change, sent);
       },
       onSaveDurable: (change) => {
         if (!draining) hooks.onSaveDurable?.(change);
@@ -1157,7 +1543,8 @@ export function createPreferenceOutboxPort<T extends object>(
           ? Promise.resolve()
           : applyForeignCommit({
               ...seen,
-              confirmsAuthority: () => !queued(),
+              confirmsAuthority: () =>
+                !queued() && seen.confirmsAuthority?.() !== false,
               latest: () => overlay(commit.latest?.() ?? commit.next),
             });
       },
@@ -1180,6 +1567,7 @@ export function createPreferenceOutboxPort<T extends object>(
   function serial<R>(task: () => Promise<R>): Promise<R> {
     const run = tail.then(task).finally(() => {
       sending = null;
+      attempting = null;
       notify();
     });
     tail = run.then(noop, noop);
@@ -1236,9 +1624,15 @@ export function createPreferenceOutboxPort<T extends object>(
     return true;
   }
 
-  /** Every daemon read; the client answers from its cache only while its session lives. */
-  async function readDaemon(): Promise<T> {
-    const value = await client.read('persisted');
+  /**
+   * Every daemon read; the client answers from its cache only while its
+   * session lives. Inside the client's serialized slot, `readPersisted` is
+   * its unqueued read: `client.read` waits for that same slot (CAN-9909).
+   */
+  async function readDaemon(
+    readPersisted: () => Promise<T> = () => client.read('persisted'),
+  ): Promise<T> {
+    const value = await readPersisted();
     if (daemonAnswered(value)) notify();
     return value;
   }
@@ -1249,10 +1643,10 @@ export function createPreferenceOutboxPort<T extends object>(
    * for anything and the read starts over. Overtaken twice, only the daemon
    * may answer: its failure is the read's (CAN-8593).
    */
-  async function readBase(): Promise<Base> {
+  async function readBase(readPersisted?: () => Promise<T>): Promise<Base> {
     for (let overtaken = 0; ; overtaken += 1) {
       try {
-        return { source: 'daemon', value: await readDaemon() };
+        return { source: 'daemon', value: await readDaemon(readPersisted) };
       } catch (error) {
         if (!isUnavailable(error) || overtaken >= 2) throw error;
       }
@@ -1291,7 +1685,16 @@ export function createPreferenceOutboxPort<T extends object>(
     // that may hold saves is never overwritten.
     const read = await store.read();
     if (read.kind === 'read') {
-      setState(read.file);
+      const sanitized = sanitizeLoadedOutboxFile(read.file);
+      setState(sanitized.file);
+      if (sanitized.changed) {
+        await store.write(sanitized.file).catch((error: unknown) => {
+          log.error(
+            'The sanitized preference outbox could not be saved.',
+            error,
+          );
+        });
+      }
     } else {
       // It may have held a revocation, which is never dropped.
       setState({ ...EMPTY, revocations: options.usageDataKeys });
@@ -1363,9 +1766,79 @@ export function createPreferenceOutboxPort<T extends object>(
     }
   }
 
+  /**
+   * Each queued daemon-owned turn-off goes to its module's operation outside
+   * the serialized drain, so a slow or stalled owner call never holds a
+   * document save back; only the durable removal after a confirmed send is
+   * serialized with the other state changes. One delivery runs at a time.
+   * It stays queued, on disk, until that operation confirms it.
+   */
+  let delivering: Promise<void> | undefined;
+  let portDisposed = false;
+  // A request that arrived while a pass was running (a fence released just
+  // after that pass found it held): one more pass runs when it ends.
+  let deliverAgain = false;
+  function deliverDaemonOwnedRestrictions(): void {
+    // A disposed port has released its file: it sends and writes nothing.
+    if (portDisposed) return;
+    if (delivering !== undefined) {
+      deliverAgain = true;
+      return;
+    }
+    if (!restricting()) return;
+    const send =
+      options.sendDaemonOwnedRestriction ?? sendDaemonOwnedRestriction;
+    const run = (async (): Promise<void> => {
+      for (const key of Object.keys(state.daemonOwnedRestrictions ?? {})) {
+        let outcome: DaemonOwnedRestrictionOutcome;
+        try {
+          outcome = await send(key);
+        } catch (error) {
+          log.error('A queued turn-off could not be sent to its owner.', error);
+          continue;
+        }
+        if (outcome !== 'sent' || portDisposed) continue;
+        await serial(async () => {
+          if (portDisposed) return;
+          if (!hasKey(state.daemonOwnedRestrictions ?? {}, key)) return;
+          const left: Record<string, false> = {
+            ...state.daemonOwnedRestrictions,
+          };
+          Reflect.deleteProperty(left, key);
+          await persist(withDaemonOwnedRestrictions(state, left));
+        });
+      }
+    })()
+      .catch((error: unknown) =>
+        log.error('A queued turn-off could not be delivered.', error),
+      )
+      .finally(() => {
+        if (delivering === run) delivering = undefined;
+        if (deliverAgain) {
+          deliverAgain = false;
+          if (!portDisposed) deliverDaemonOwnedRestrictions();
+        }
+      });
+    delivering = run;
+  }
+
+  // Losing the final opt-in can empty the queue before we can read what
+  // actually committed. Keep only the need for a fresh read across reconnects.
+  let needsConfirmation = false;
+  async function confirmAfterLostReply(): Promise<T> {
+    const next = await readDaemon(() =>
+      client.runSerialized(async (_read, current, adopt) => {
+        await adopt({ readOnly: true });
+        return current();
+      }),
+    );
+    needsConfirmation = false;
+    return next;
+  }
+
   /** Inside a serial task only. Stops, keeping the rest, at the first failure. */
   async function drainNow(): Promise<void> {
-    if (!queued()) return;
+    if (!queued() && !restricting()) return;
     let before: T;
     try {
       before = await readDaemon();
@@ -1375,6 +1848,7 @@ export function createPreferenceOutboxPort<T extends object>(
       return;
     }
     const shown = overlay(before);
+    deliverDaemonOwnedRestrictions();
     // Only the replayed keys, so the client diffs and judges the patch's
     // own shape, as when it was saved.
     const replay = (patch: (latest: Patch) => Patch): PreferencesUpdater<T> => {
@@ -1420,6 +1894,14 @@ export function createPreferenceOutboxPort<T extends object>(
         } catch (error) {
           if (error instanceof CanopyOutcomeUnknownError) {
             await requeueLost(entry, rest);
+            if (!queued()) {
+              // The last entry consisted entirely of opt-ins. Nothing is
+              // replayable. Confirm only a fresh read, never the lost send.
+              sent = false;
+              needsConfirmation = true;
+              await confirmAfterLostReply();
+              sent = true;
+            }
             throw error;
           }
           // Kept, it would hold every later save behind it.
@@ -1444,7 +1926,10 @@ export function createPreferenceOutboxPort<T extends object>(
     const after = await readDaemon().catch(
       () => client.acknowledged() ?? before,
     );
-    if (!queued()) hooks.onSaveDurable?.({ previous: before, next: after });
+    if (!queued()) {
+      needsConfirmation = false;
+      hooks.onSaveDurable?.({ previous: before, next: after });
+    }
     const change = { previous: shown, next: overlay(after) };
     await hooks.afterSave?.(change);
     hooks.onCommitted?.(change.next);
@@ -1516,6 +2001,16 @@ export function createPreferenceOutboxPort<T extends object>(
       onCommitted?.(previous);
       return change;
     }
+    // Evaluate the attempted list under the outbox lock, including queued
+    // edits. Only acknowledge a change the narrowing replay can deliver.
+    const rules = sent.globalApprovalRules;
+    const existing = document.globalApprovalRules ?? [];
+    if (
+      Array.isArray(rules) &&
+      (!Array.isArray(existing) ||
+        !sameValue(narrowedRules(existing, rules), rules))
+    )
+      throw new PreferenceOutboxConditionalSaveUnsentError();
     const base = replayBaseOf(route, sent, document);
     if (revoked.length > 0) options.denyUsageData?.(revoked);
     const entry = {
@@ -1590,6 +2085,16 @@ export function createPreferenceOutboxPort<T extends object>(
       unavailableCause = undefined;
       await loaded();
       if (queued()) return drainNow();
+      // A queued daemon-owned turn-off goes out on its own, never in place of
+      // the reconnect confirmation below.
+      if (restricting()) deliverDaemonOwnedRestrictions();
+      if (needsConfirmation) {
+        // An unchanged document emits no foreign commit. Its fresh read
+        // still proves authority, even after several failed reconnects.
+        const next = await confirmAfterLostReply();
+        hooks.onSaveDurable?.({ previous: next, next });
+        return;
+      }
       // A reach is the first chance to read what the daemon holds: host
       // consumers seeded from disk follow it now, not at the next read.
       // Best effort: every later read reports its own failure.
@@ -1599,6 +2104,22 @@ export function createPreferenceOutboxPort<T extends object>(
     );
 
   const unsubscribe = options.onReconnect?.(() => void drain()) ?? noop;
+  const supersede = (key: string): Promise<void> =>
+    serial(async () => {
+      await loaded();
+      if (!hasKey(state.daemonOwnedRestrictions ?? {}, key)) return;
+      const left: Record<string, false> = { ...state.daemonOwnedRestrictions };
+      Reflect.deleteProperty(left, key);
+      await persist(withDaemonOwnedRestrictions(state, left));
+    }).catch((error: unknown) =>
+      log.error('A queued turn-off could not be dropped.', error),
+    );
+  daemonOwnedSupersessions.add(supersede);
+  const redeliver = (): void => deliverDaemonOwnedRestrictions();
+  daemonOwnedRedeliveries.add(redeliver);
+  const queuedTurnOffs = (): Readonly<Record<string, false>> =>
+    state.daemonOwnedRestrictions ?? {};
+  daemonOwnedQueues.add(queuedTurnOffs);
 
   /**
    * A direct save whose reply was lost, when it restricts a flow or consent:
@@ -1631,6 +2152,40 @@ export function createPreferenceOutboxPort<T extends object>(
     await requeueLost(entry, state.entries);
   }
 
+  async function readAuthorityFromBase(
+    base: Base,
+    readOptions: { includeServed?: boolean },
+    readClientAuthority: (options?: {
+      includeServed?: boolean;
+    }) => Promise<PreferencesAuthorityRead<T>>,
+  ): Promise<PreferencesAuthorityRead<T>> {
+    if (base.source === 'daemon') {
+      const read = await readClientAuthority(readOptions);
+      if (!queued()) return read;
+      const served = codec.project(overlay(base.value));
+      if (read.authority === 'unreadable')
+        return read.served === undefined ? read : { ...read, served };
+      return { ...read, preferences: served, authority: 'ok' };
+    }
+    const { projection } = base;
+    if (projection.kind === 'missing' && !queued())
+      return { preferences: codec.defaults, authority: 'absent' };
+    const served = codec.project(overlay(baseValue(base)));
+    if (
+      projection.kind === 'missing' ||
+      (projection.kind === 'read' && projection.source === 'primary')
+    )
+      return { preferences: served, authority: 'ok' };
+    // A corrupt or recovered document proves nothing, as in the repository.
+    const unreadable: PreferencesAuthorityRead<T> = {
+      preferences: codec.defaults,
+      authority: 'unreadable',
+    };
+    return readOptions.includeServed === true
+      ? { ...unreadable, served }
+      : unreadable;
+  }
+
   return {
     update: (updater, onCommitted, updateOptions) =>
       serial(async () => {
@@ -1638,6 +2193,10 @@ export function createPreferenceOutboxPort<T extends object>(
         unavailableCause = undefined;
         await loaded();
         await drainNow();
+        // A conditional save goes to the daemon's commit or nowhere.
+        const conditional =
+          updateOptions.conditional === true ||
+          updateOptions.expectedEnablement !== undefined;
         if (!queued()) {
           // The value the client's last attempt read: what its send went over.
           let sentFrom: Patch = {};
@@ -1652,47 +2211,84 @@ export function createPreferenceOutboxPort<T extends object>(
               updateOptions,
             );
           } catch (error) {
+            if (conditional) {
+              // Main already applied these denials before delivery. Keep
+              // them across later acknowledgements and restart, independently
+              // of the guarded patch, which must never replay blind.
+              // Only this attempt's: a drained entry's the daemon already
+              // acknowledged, and replaying it could override a later opt-in.
+              const own = attempting;
+              if (own !== null) {
+                const restrictions: Patch = {
+                  ...revocationPatch(own.revokedFlows),
+                  ...(own.consentWithdrawn && { [LEGAL_CONSENT]: null }),
+                  ...(own.declinedAtOnboarding && {
+                    [DECLINED_AT_ONBOARDING]: true,
+                  }),
+                };
+                if (Object.keys(restrictions).length > 0)
+                  await persist(
+                    withRestrictionsOf(state, {
+                      ...EMPTY,
+                      entries: [{ route: 'internal', patch: restrictions }],
+                    }),
+                  );
+              }
+              // Never replay without the predicate: the caller refreshes
+              // state before trying again, including an uncertain send.
+              if (isUnavailable(error))
+                throw new PreferenceOutboxConditionalSaveUnsentError({
+                  cause: error,
+                });
+              throw error;
+            }
             if (error instanceof DaemonPreferencesSendInDoubtError)
               await requeueDirect(error.sent, sentFrom, updateOptions.route);
             if (!isUnavailable(error)) throw error;
           }
         }
+        if (conditional) throw new PreferenceOutboxConditionalSaveUnsentError();
         return enqueue(updater, onCommitted, updateOptions);
       }),
+    runSerialized: (operation) =>
+      serial(() =>
+        client.runSerialized(
+          (
+            readClientAuthorityDirect,
+            readPersistedDirect,
+            adoptCommittedDirect,
+          ) =>
+            operation(
+              async (readOptions = {}) => {
+                await loaded();
+                return readAuthorityFromBase(
+                  await readBase(readPersistedDirect),
+                  readOptions,
+                  readClientAuthorityDirect,
+                );
+              },
+              // As `read` does, without waiting for this slot.
+              async () => {
+                await loaded();
+                return overlay(baseValue(await readBase(readPersistedDirect)));
+              },
+              // Saves queued over the adopted document are what is served:
+              // approval authority waits for them to drain (CAN-9909).
+              async (adoptOptions) =>
+                (await adoptCommittedDirect(adoptOptions)) && !queued(),
+            ),
+        ),
+      ),
     // The queue overlays the stored record, as the client caches it
     // (CAN-8045); a runtime read projects the result.
     read: async (view) => {
       const value = overlay(baseValue(await readAfterWrites()));
       return view === 'runtime' ? codec.project(value) : value;
     },
-    readAuthority: async (readOptions = {}) => {
-      const base = await readAfterWrites();
-      if (base.source === 'daemon') {
-        const read = await client.readAuthority(readOptions);
-        if (!queued()) return read;
-        const served = codec.project(overlay(base.value));
-        if (read.authority === 'unreadable')
-          return read.served === undefined ? read : { ...read, served };
-        return { ...read, preferences: served, authority: 'ok' };
-      }
-      const { projection } = base;
-      if (projection.kind === 'missing' && !queued())
-        return { preferences: codec.defaults, authority: 'absent' };
-      const served = codec.project(overlay(baseValue(base)));
-      if (
-        projection.kind === 'missing' ||
-        (projection.kind === 'read' && projection.source === 'primary')
-      )
-        return { preferences: served, authority: 'ok' };
-      // A corrupt or recovered document proves nothing, as in the repository.
-      const unreadable: PreferencesAuthorityRead<T> = {
-        preferences: codec.defaults,
-        authority: 'unreadable',
-      };
-      return readOptions.includeServed === true
-        ? { ...unreadable, served }
-        : unreadable;
-    },
+    readAuthority: async (readOptions = {}) =>
+      readAuthorityFromBase(await readAfterWrites(), readOptions, (opts) =>
+        client.readAuthority(opts),
+      ),
     hasPersistedState: async () => {
       const base = await readAfterWrites();
       if (queued()) return true;
@@ -1710,6 +2306,18 @@ export function createPreferenceOutboxPort<T extends object>(
       await settled();
       await client.idle();
     },
+    refresh: async () => {
+      await settled();
+      await client.refresh?.();
+      const ack = client.acknowledged();
+      if (ack !== null) {
+        if (daemonAnswered(ack)) notify();
+      } else {
+        // Clear any stale disk cache so the next read re-reads authority.
+        lastDisk = null;
+        lastDiskRead = null;
+      }
+    },
     isRecoveryLatched: latched,
     holdsSaves: () => client.holdsSaves(),
     isLive: () => client.isLive(),
@@ -1721,6 +2329,7 @@ export function createPreferenceOutboxPort<T extends object>(
       client.resetForTests();
       setState(EMPTY);
       sending = null;
+      attempting = null;
       loading = null;
       daemonRead = false;
       diskProof = null;
@@ -1761,11 +2370,27 @@ export function createPreferenceOutboxPort<T extends object>(
         ? 'unconfirmed'
         : client.readStoredProductAnalyticsChoice();
     },
+    hasPendingOverlay: async () => {
+      await settled();
+      try {
+        await loaded();
+      } catch {
+        // Keep callers on the outbox read path when loading the outbox fails.
+        return true;
+      }
+      return queued();
+    },
+    isDaemonOwned: () => true,
     drain,
     pending: () =>
       state.entries.length + (state.revocations.length > 0 ? 1 : 0),
     hostAuthority,
     dispose: () => {
+      daemonOwnedSupersessions.delete(supersede);
+      daemonOwnedRedeliveries.delete(redeliver);
+      daemonOwnedQueues.delete(queuedTurnOffs);
+      portDisposed = true;
+      deliverAgain = false;
       unsubscribe();
       release();
       client.dispose();

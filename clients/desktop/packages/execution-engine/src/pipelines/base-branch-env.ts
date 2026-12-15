@@ -1,33 +1,11 @@
 /**
- * Shared pipeline environment variable constants and helpers for the
- * base-branch feature.
+ * Shared pipeline environment variable keys and helpers for the base-branch
+ * feature.
  *
  * Both the main-process env builder and the builtin action runner must use
- * these identical constants so the contracts stay in sync.
+ * these identical keys and helpers so the contracts stay in sync.
  */
-import { brandEnvCandidates, brandEnvName } from '../brand/env';
-
-// ---------------------------------------------------------------------------
-// Env var names
-// ---------------------------------------------------------------------------
-
-/** Single base branch for the active worktree. */
-export const CANOPY_BASE_BRANCH_ENV = brandEnvName('BASE_BRANCH');
-
-/** Whether the single base branch exists on the remote ("true" / "false"). */
-export const CANOPY_BASE_BRANCH_EXISTS_IN_REMOTE_ENV = brandEnvName(
-  'BASE_BRANCH_EXISTS_IN_REMOTE',
-);
-
-/** JSON-encoded map of repo-id → base branch name for multi-repo workspaces. */
-export const CANOPY_BASE_BRANCH_BY_REPO_ENV = brandEnvName(
-  'BASE_BRANCH_BY_REPO',
-);
-
-/** JSON-encoded map of repo-id → "true"/"false" for remote existence, multi-repo. */
-export const CANOPY_BASE_BRANCH_EXISTS_IN_REMOTE_BY_REPO_ENV = brandEnvName(
-  'BASE_BRANCH_EXISTS_IN_REMOTE_BY_REPO',
-);
+import { brandEnvCandidates } from '../brand/env';
 
 // ---------------------------------------------------------------------------
 // All managed env keys (useful for stripping during replay)

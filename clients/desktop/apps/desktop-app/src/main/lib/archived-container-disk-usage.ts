@@ -154,7 +154,7 @@ export async function persistArchivedContainerDiskUsage(
     return null;
   }
   const computedAt = new Date().toISOString();
-  const diskUsage = await runArchiveIoRequest({
+  const measured = await runArchiveIoRequest({
     version: 1,
     type: 'measure-disk-usage',
     requestId: randomUUID(),
@@ -177,6 +177,12 @@ export async function persistArchivedContainerDiskUsage(
       computedAt,
     },
   });
+  const diskUsage = await withRetainedCostBytes(
+    measured,
+    projectId,
+    containerId,
+    manifest.createdAt,
+  );
   return withArchivedContainerOperationLock(
     projectId,
     containerId,
@@ -297,5 +303,39 @@ export function scheduleArchivedContainerDiskUsage(
 export async function waitForScheduledArchivedContainerDiskUsage(): Promise<void> {
   while (inFlightMeasurements.size > 0 || queuedMeasurements.length > 0) {
     await Promise.all(Array.from(inFlightMeasurements.values()));
+  }
+}
+
+/**
+ * The container's total with its retained cost (CAN-9905). Core-daemon keeps
+ * a container's cost in the cost index's root, outside the container, and
+ * reports its bytes. A container archived before that move still holds its
+ * own `cost/` folder, which the walk already counted, so nothing is added.
+ * When the daemon can't answer, the total is the container's bytes only.
+ */
+export async function withRetainedCostBytes(
+  usage: ArchivedContainerDiskUsage,
+  projectId: string,
+  containerId: string,
+  createdAt: string,
+): Promise<ArchivedContainerDiskUsage> {
+  try {
+    const { getArchivedContainerCostDir } = await import('./paths');
+    try {
+      await lstat(getArchivedContainerCostDir(projectId, containerId));
+      return usage;
+    } catch (error) {
+      if (!isErrnoException(error) || error.code !== 'ENOENT') return usage;
+    }
+    const { readRetainedEntryCost } = await import('../cost-index/lifecycle');
+    const read = await readRetainedEntryCost(projectId, containerId, createdAt);
+    if (read === null || read.bytes <= 0) return usage;
+    return {
+      ...usage,
+      filesBytes: usage.filesBytes + read.bytes,
+      totalBytes: usage.totalBytes + read.bytes,
+    };
+  } catch {
+    return usage;
   }
 }

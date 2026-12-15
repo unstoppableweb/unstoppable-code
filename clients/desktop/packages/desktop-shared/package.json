@@ -1,9 +1,19 @@
 {
   "name": "@canopy/desktop-shared",
   "private": true,
+  "sideEffects": [
+    "./src/node/delegation/*.ts",
+    "./src/node/opencode/schema-validation-worker.ts",
+    "./src/node/agent/session/session-manager.ts",
+    "./src/node/agent/providers/claude/claude-turn-lifecycle.ts",
+    "./src/node/github/github-pr-read-model.ts",
+    "./src/lib/labs-experiments.ts",
+    "./src/builtin-actions/*/index.ts"
+  ],
   "dependencies": {
     "@agentclientprotocol/sdk": "1.4.0",
     "@canopy/agent-actions": "workspace:*",
+    "@canopy/agent-transcript": "workspace:*",
     "@canopy/artifact-crypto": "workspace:*",
     "@canopy/code-graph": "workspace:*",
     "@canopy/core-platform": "workspace:*",
@@ -18,6 +28,7 @@
     "ajv-formats": "^3.0.1",
     "jsonc-parser": "3.3.1",
     "js-yaml": "^4.1.1",
+    "tar": "^8.0.2",
     "yauzl": "^2.10.0",
     "zod": "4.3.6",
     "@canopy/copilot-recipient": "workspace:*"
@@ -28,6 +39,19 @@
     "./browser": "./src/browser/index.ts",
     "./node": "./src/node/index.ts",
     "./node/acp": "./src/node/acp/index.ts",
+    "./node/agent/providers/antigravity": "./src/node/agent/providers/antigravity/runtime.ts",
+    "./node/agent/providers/antigravity/*": "./src/node/agent/providers/antigravity/*",
+    "./node/agent/providers/copilot": "./src/node/agent/providers/copilot/runtime.ts",
+    "./node/agent/providers/copilot/*": "./src/node/agent/providers/copilot/*",
+    "./node/agent/providers/cursor": "./src/node/agent/providers/cursor/runtime.ts",
+    "./node/agent/providers/cursor/*": "./src/node/agent/providers/cursor/*",
+    "./node/agent/providers/opencode": "./src/node/agent/providers/opencode/runtime.ts",
+    "./node/agent/providers/opencode/*": "./src/node/agent/providers/opencode/*",
+    "./node/agent/providers/codex": "./src/node/agent/providers/codex/index.ts",
+    "./node/agent/providers/codex/*": "./src/node/agent/providers/codex/*",
+    "./node/agent/*": "./src/node/agent/*",
+    "./node/agent/providers/claude/*": "./src/node/agent/providers/claude/*",
+    "./node/claude/*": "./src/node/claude/*",
     "./pipelines": "./src/pipelines/index.ts",
     "./actions": "./src/actions/index.ts",
     "./*": "./src/*"

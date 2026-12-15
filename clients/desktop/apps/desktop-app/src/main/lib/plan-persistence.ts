@@ -38,7 +38,7 @@ import {
   type StoredPlan,
 } from '@canopy/core-runtime/node/plans';
 import { readablePlans, toTrackedPlan } from '@canopy/core-runtime/plans';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { PLAN_ERROR_CODES } from '@canopy/protocol/canopy-core';
 import { isUsageInitiationSource } from '@canopy/desktop-shared/lib/turn-utils';
 import { resolveTrackedPlansFilePath } from './resolve-worktree';
@@ -74,15 +74,6 @@ const planContentChangeListeners = new Set<PlanContentChangeListener>();
 const planShareChangeListeners = new Set<PlanShareChangeListener>();
 const planDiagramArtifactChangeListeners =
   new Set<PlanDiagramArtifactChangeListener>();
-
-export function setPlanContentChangeListener(
-  fn: PlanContentChangeListener | null,
-): void {
-  planContentChangeListeners.clear();
-  if (fn) {
-    planContentChangeListeners.add(fn);
-  }
-}
 
 export function addPlanContentChangeListener(
   fn: PlanContentChangeListener,
@@ -1217,48 +1208,6 @@ export async function appendPlanCommentReply(
     await writeTrackedPlansFile(request.projectId, request.worktreeId, file);
     return { ok: true, plan: updated };
   });
-}
-
-export interface ReadPlanCommentThreadRequest {
-  projectId: string;
-  worktreeId: string;
-  planId: string;
-  threadId?: string;
-}
-
-export type ReadPlanCommentThreadResult =
-  | { ok: false; error: string }
-  | { ok: true; mode: 'single'; thread: PlanCommentThread }
-  | { ok: true; mode: 'all'; threads: PlanCommentThread[] };
-
-/**
- * Read-only access to a plan's comment threads for the plan-explore tool. With
- * a `threadId` it returns that single thread; without one it returns every
- * thread on the plan (the session-runtime formats the open-thread summary). No
- * file lock is needed because nothing is mutated.
- */
-export async function readPlanCommentThread(
-  request: ReadPlanCommentThreadRequest,
-): Promise<ReadPlanCommentThreadResult> {
-  const file = await readTrackedPlansFile(
-    request.projectId,
-    request.worktreeId,
-  );
-  const plan = file.plans.find((entry) => entry.id === request.planId);
-  if (!plan) {
-    return { ok: false, error: 'Plan not found.' };
-  }
-
-  const threads = plan.commentThreads ?? [];
-  if (request.threadId !== undefined) {
-    const thread = threads.find((entry) => entry.id === request.threadId);
-    if (!thread) {
-      return { ok: false, error: 'Comment thread not found.' };
-    }
-    return { ok: true, mode: 'single', thread };
-  }
-
-  return { ok: true, mode: 'all', threads };
 }
 
 /**

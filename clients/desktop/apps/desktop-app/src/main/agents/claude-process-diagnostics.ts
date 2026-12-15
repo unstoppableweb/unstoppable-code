@@ -1,7 +1,7 @@
 import { getObservabilityService } from '../observability';
 import type { HostedClaudeProcessDiagnostic } from './claude-process-host-runner';
 import type { HostedClaudeProcessRecord } from './claude-process-registry';
-import { parseChatSessionKey } from './session-key';
+import { parseChatSessionKey } from '@canopy/core-runtime/node/agent/session';
 
 interface HostedClaudeProcessContext {
   sessionKey: string;

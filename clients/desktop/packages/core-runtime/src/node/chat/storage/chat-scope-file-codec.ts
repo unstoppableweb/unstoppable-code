@@ -19,12 +19,43 @@ import {
   writeJsonValuesCooperatively,
   type CooperativeJsonWriteOptions,
 } from './cooperative-json';
+import {
+  emptyChatInstallSlot,
+  installIntoChatSlot,
+  type ChatInstallSlot,
+} from '../install-slot';
 
-let getWorkflowAssistantChatsDir: (() => string) | undefined;
+/** Resolves the workflow assistant root under the host's current data directory. */
+export type ChatScopeRootResolver = () => string;
 
-/** The desktop host supplies the canonical root for its current data directory. */
-export function setChatScopeRootResolver(resolveRoot: () => string): void {
-  getWorkflowAssistantChatsDir = resolveRoot;
+/**
+ * A different resolver is already live. The live one is never replaced: the
+ * resolver decides which scopes are sealed, so a replacement would send one
+ * host's sealed-scope writes to another host's data root.
+ */
+export class ChatScopeRootResolverConflictError extends Error {
+  readonly code = 'chat_scope_root_resolver_conflict';
+
+  constructor() {
+    super('A different chat scope root resolver is already installed');
+    this.name = 'ChatScopeRootResolverConflictError';
+  }
+}
+
+const scopeRootSlot: ChatInstallSlot<ChatScopeRootResolver> =
+  emptyChatInstallSlot<ChatScopeRootResolver>();
+
+/**
+ * The host supplies the canonical root for its current data directory, once,
+ * as `installIntoChatSlot` does: a different resolver while one is live
+ * throws `ChatScopeRootResolverConflictError`. Returns the uninstall handle.
+ */
+export function installChatScopeRootResolver(
+  resolveRoot: ChatScopeRootResolver,
+): () => void {
+  return installIntoChatSlot(scopeRootSlot, resolveRoot, {
+    conflict: () => new ChatScopeRootResolverConflictError(),
+  });
 }
 
 /**
@@ -46,7 +77,7 @@ export interface ChatScopeSealing {
 
 /**
  * A scope is sealed only when both its id is a workflow assistant scope id and
- * it lives in the workflow assistant root itself, `getWorkflowAssistantChatsDir()`.
+ * it lives in the workflow assistant root itself, as the installed resolver names it.
  * An ordinary worktree whose id happens to match keeps its plaintext storage
  * where it is, even in a workspace folder of the same name.
  */
@@ -74,8 +105,8 @@ export function isSealedChatScope(
   if (!isSealedChatScopeId(scopeId)) return false;
   const root = resolve(workspaceRoot);
   const canonicalRoot =
-    workflowAssistantChatsDir ?? getWorkflowAssistantChatsDir?.();
-  // Hosts without the desktop resolver still recognize the reserved root.
+    workflowAssistantChatsDir ?? scopeRootSlot.installed?.();
+  // Hosts without a resolver still recognize the reserved root.
   return canonicalRoot === undefined
     ? basename(root) === WORKFLOW_ASSISTANT_CHAT_ROOT_NAME
     : root === resolve(canonicalRoot);

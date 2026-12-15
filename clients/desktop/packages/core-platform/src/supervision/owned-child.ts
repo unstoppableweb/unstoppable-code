@@ -865,6 +865,67 @@ export function loadConfinedRead(
   };
 }
 
+/** The addon's asynchronous handle-confined calls (win32 only, CAN-9905). */
+export interface ConfinedFsCalls {
+  readonly window?: (
+    root: string,
+    components: readonly string[],
+    maxBytes: number,
+    mode: number,
+  ) => Promise<unknown>;
+  readonly list: (
+    root: string,
+    components: readonly string[],
+    limit: number,
+  ) => Promise<unknown>;
+  readonly read: (
+    root: string,
+    components: readonly string[],
+    maxBytes: number,
+  ) => Promise<unknown>;
+}
+
+/**
+ * The addon's `listConfinedDirectory` and `readConfinedFileAsync`, which run
+ * on a libuv pool thread. Both are required. Their results, errors and
+ * synchronous argument errors (as rejections) are unvalidated;
+ * `windows-confined-fs.ts` checks them.
+ */
+export function loadConfinedFs(
+  os: PlatformOperatingSystem,
+  nativePath: string,
+): ConfinedFsCalls {
+  if (os !== 'win32') throw fail('capability_unavailable', UNSUPPORTED);
+  const native = loadNative(os, nativePath);
+  const list = field(native, 'listConfinedDirectory');
+  const read = field(native, 'readConfinedFileAsync');
+  const readWindow = field(native, 'readConfinedWindowAsync');
+  if (typeof list !== 'function' || typeof read !== 'function')
+    throw fail('capability_unavailable', UNSUPPORTED);
+  return {
+    window:
+      typeof readWindow === 'function'
+        ? (root, components, maxBytes, mode): Promise<unknown> =>
+            Promise.resolve().then((): unknown =>
+              Reflect.apply(readWindow, native, [
+                root,
+                components,
+                maxBytes,
+                mode,
+              ]),
+            )
+        : undefined,
+    list: (root, components, limit): Promise<unknown> =>
+      Promise.resolve().then((): unknown =>
+        Reflect.apply(list, native, [root, components, limit]),
+      ),
+    read: (root, components, maxBytes): Promise<unknown> =>
+      Promise.resolve().then((): unknown =>
+        Reflect.apply(read, native, [root, components, maxBytes]),
+      ),
+  };
+}
+
 /**
  * The addon's Recycle Bin move (win32 only, CAN-4726). Its result is
  * unvalidated; `trash/windows.ts` checks it.
@@ -954,10 +1015,11 @@ function parseObservation(value: unknown): Observation {
 
 const unsafe = (value: string): boolean => value.includes('\0');
 
+// stdin is the private launcher handoff (CAN-5771) on every host: POSIX and
+// Windows hand it over through a pipe whose write end never reaches the child.
 function nativeRequest(
   os: PlatformOperatingSystem,
   request: SpawnRequest,
-  withChannel = false,
 ): [string, readonly string[], readonly string[], string | null] {
   const { executable, args, environment, stdin } = request;
   const win32 = os === 'win32';
@@ -983,8 +1045,7 @@ function nativeRequest(
     strings(pairs) &&
     new Set(names).size === names.length &&
     (stdin === undefined ||
-      ((!win32 || withChannel) &&
-        typeof stdin === 'string' &&
+      (typeof stdin === 'string' &&
         !unsafe(stdin) &&
         Buffer.byteLength(stdin) <= MAX_STDIN_BYTES));
   if (!valid) throw fail('invalid_argument', INVALID);
@@ -1571,7 +1632,7 @@ function createOwnedChildHost(options: {
   ): { child: PlatformOwnedChild; channel?: OwnedChildChannel } => {
     const supported = SPAWN_HOSTS.has(os);
     if (!supported) throw fail('capability_unavailable', UNSUPPORTED);
-    const args = nativeRequest(os, request, withChannel);
+    const args = nativeRequest(os, request);
     const loaded = (native ??= loadNative(os, nativePath));
     const channelNative = hasChannel(loaded) ? loaded : undefined;
     if (withChannel && !channelNative)
@@ -1761,9 +1822,12 @@ export type FolderEntryCommit = (
 ) => void;
 
 /**
- * The addon's handle-relative folder commit (Darwin and Linux, CAN-7392):
+ * The addon's handle-relative folder commit (Darwin, Linux, and Windows):
  * each parent folder is opened from `anchor` without following a link and
- * must be the one checked, and the operation runs through that handle.
+ * must be the one checked, and the operation runs through that handle. On
+ * macOS and Linux it supports `rename`, `link`, and `unlink` (`*at` calls);
+ * on Windows it supports `unlink` and `rename` via `NtCreateFile` relative to
+ * opened ancestor handles plus `FileDispositionInfo` / `FileRenameInfoEx`.
  * Errors keep the addon's code: an errno name, `ERR_MEMORY_FOLDER_CHANGED`
  * for a folder or entry that is not the one checked.
  */
@@ -1771,16 +1835,79 @@ export function loadFolderEntryCommit(
   os: PlatformOperatingSystem,
   nativePath: string,
 ): FolderEntryCommit {
-  if (os !== 'darwin' && os !== 'linux')
-    throw fail('capability_unavailable', UNSUPPORTED);
   const native = loadNative(os, nativePath);
   const commit = field(native, 'folderEntryCommit');
   if (typeof commit !== 'function')
     throw fail('capability_unavailable', UNSUPPORTED);
   return (operation, anchor, from, to): void => {
+    if (os === 'win32' && operation !== 'unlink' && operation !== 'rename') {
+      throw fail('capability_unavailable', UNSUPPORTED);
+    }
     const source = [from.components, from.folder, from.entry];
     const target = to === undefined ? [] : [to.components, to.folder, to.entry];
     Reflect.apply(commit, native, [operation, anchor, ...source, ...target]);
+  };
+}
+
+/**
+ * Full-lifecycle handle-relative atomic file write (Darwin, Linux, Windows):
+ * creates missing directories, writes and syncs a temporary file, publishes
+ * via atomic rename, and cleans up identity-verified temporary files and
+ * created empty directories
+ * on failure strictly relative to opened directory handles under `anchor`.
+ */
+export type ConfinedAtomicWrite = (
+  anchor: string,
+  expectedRootIdentity: string,
+  directorySegments: readonly string[],
+  filename: string,
+  tempName: string,
+  content: Buffer,
+  deadlineEpochMs: number,
+  cancelFlag?: Uint8Array<SharedArrayBuffer>,
+) => Promise<void>;
+
+/**
+ * Loads the addon's async libuv-backed full-lifecycle handle-relative atomic
+ * file writer (`confinedWriteAtomic`, Darwin, Linux, and Windows).
+ */
+export function loadConfinedAtomicWrite(
+  os: PlatformOperatingSystem,
+  nativePath: string,
+): ConfinedAtomicWrite {
+  const native = loadNative(os, nativePath);
+  const writeAtomic = field(native, 'confinedWriteAtomic');
+  if (typeof writeAtomic !== 'function')
+    throw fail('capability_unavailable', UNSUPPORTED);
+  return async (
+    anchor,
+    expectedRootIdentity,
+    directorySegments,
+    filename,
+    tempName,
+    content,
+    deadlineEpochMs,
+    cancelFlag,
+  ): Promise<void> => {
+    if (
+      cancelFlag !== undefined &&
+      !(cancelFlag.buffer instanceof SharedArrayBuffer)
+    ) {
+      throw Object.assign(new Error('Confined atomic write refused.'), {
+        code: 'ERR_MEMORY_FOLDER_COMMIT',
+      });
+    }
+    const args: unknown[] = [
+      anchor,
+      expectedRootIdentity,
+      directorySegments,
+      filename,
+      tempName,
+      content,
+      deadlineEpochMs,
+      ...(cancelFlag !== undefined ? [cancelFlag] : []),
+    ];
+    await Promise.resolve(Reflect.apply(writeAtomic, native, args));
   };
 }
 

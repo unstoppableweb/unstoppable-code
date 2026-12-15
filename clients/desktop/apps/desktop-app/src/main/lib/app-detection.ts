@@ -25,6 +25,13 @@ const ICON_DATA_URL_PREFIX = 'data:image/png;base64,';
 const ICON_SIZE_PX = 64;
 const WINDOWS_TERMINAL_PROFILE_ID_PREFIX = 'windows-terminal-profile:';
 
+// Main loads this module only through ipc/open-in.ts, as its own bundle
+// (out/main/app-detection.js, built by utilityWorkerPlugin) required at call
+// time. This cache must stay one instance: a static import of this file from
+// main would bundle a second copy with its own cache, so refreshDetectedApps()
+// would no longer clear what detectInstalledApps() returns.
+// check:main-bundle-eviction fails if this file enters the main bundle
+// (MAIN_BUNDLE_FORBIDDEN_INPUTS in scripts/lib/main-bundle-eviction.mjs).
 let detectedAppsPromise: Promise<DetectedApp[]> | null = null;
 
 const MACOS_APP_CANDIDATES: AppCandidate[] = [

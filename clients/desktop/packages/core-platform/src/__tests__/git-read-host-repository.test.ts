@@ -2,17 +2,23 @@ import {
   GitRepositoryReadError,
   type GitRepositoryRead,
 } from '@canopy/core-runtime/node/git';
-import type { GitReadCommand } from '../git-read/commands';
+import { GitReadError, type GitReadCommand } from '../git-read/commands';
 import type { GitReadOutput } from '../git-read/runner';
 import { createChildServices } from '../supervision/child';
+import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import {
   createWorld,
   fakeHost,
   type FakeHost,
+  type FileEntry,
+  flush,
   output,
+  settle,
   type World,
+  worldIo,
   worldRunner,
 } from './git-read-host-fakes';
+import type { SelectionIo, SelectionStats } from '../git-read/selection';
 
 // CAN-5138: the host's worker.git repository reads and executable selection
 // share check-ignore's selection, runner, deadline and stop.
@@ -144,6 +150,36 @@ describe('repository reads', () => {
     expect(error).toMatchObject({ code: 'exit_status', exitCode: 128 });
   });
 
+  // CAN-9912: Git exits 128 both when it cannot enter a -C folder (EACCES, a
+  // dropped share) and when the folder is no checkout. The host tells the
+  // entry failure apart, so a caller never takes it for Git's own answer.
+  it.each([
+    ['cannot enter the -C folder', "fatal: cannot change to '/work/widget': Permission denied\n", '/work/widget', true], // prettier-ignore
+    ['is no checkout', 'fatal: not a git repository (or any of the parent directories): .git\n', '/work/widget', false], // prettier-ignore
+    ['names no -C folder', "fatal: cannot change to '/repo': Permission denied\n", undefined, false], // prettier-ignore
+  ] as const)(
+    'reports exit 128 when Git %s as a directory entry failure only then',
+    async (_, stderr, directory, unentered) => {
+      const world = macWorld({
+        repository: { 'git-dir': { ...output('', 128), stderr } },
+      });
+      const error = await failure(
+        read(fakeHost(world), {
+          kind: 'git-dir',
+          ...(directory === undefined ? {} : { directory }),
+        }),
+      );
+      expect(error).toBeInstanceOf(GitRepositoryReadError);
+      expect(error).toMatchObject({
+        code: 'exit_status',
+        exitCode: 128,
+        directoryUnentered: unentered,
+      });
+      // Fixed text: no folder or Git output leaves the host.
+      expect(String(error)).not.toContain('widget');
+    },
+  );
+
   it("keeps an absent object's exit code 1 and nothing else of Git's output", async () => {
     const world = macWorld({
       repository: { 'git-object-exists': { ...output('', 1), stderr: 'fatal: x' } }, // prettier-ignore
@@ -184,6 +220,11 @@ describe('repository reads', () => {
     });
     const target = fakeHost(world);
     for (const repositoryRead of [
+      { kind: 'symbolic-head' },
+      { kind: 'ref-object', ref: 'refs/heads/main' },
+      { kind: 'origin-ref-object', branchRef: 'refs/heads/main' },
+      { kind: 'merge-base', ref: 'origin/main' },
+      { kind: 'head-commit' },
       { kind: 'branch-refs' },
       { kind: 'remote-head' },
       { kind: 'origin-branch', branch: 'main' },
@@ -196,11 +237,17 @@ describe('repository reads', () => {
       await expect(
         failure(read(target, repositoryRead, { cwd: 'C:\\repo' })),
       ).resolves.toMatchObject({ code: 'exit_status', exitCode: 128 });
-    expect(
-      world.probes.some(
-        ({ command }) => command.kind === 'git-diff-name-status',
-      ),
-    ).toBe(true);
+    for (const kind of [
+      'git-symbolic-head',
+      'git-ref-object',
+      'git-origin-ref-object',
+      'git-merge-base',
+      'git-head-commit',
+      'git-diff-name-status',
+    ] as const)
+      expect(world.probes.some(({ command }) => command.kind === kind)).toBe(
+        true,
+      );
     expect(world.attempts.length).toBeGreaterThan(0);
   });
 
@@ -302,11 +349,12 @@ describe('executable selection facts', () => {
       signal: neverAborted(),
     });
 
-  it('reports a discovered macOS Git with its version and no path', async () => {
+  it('reports a discovered macOS Git with its version and path (CAN-9905)', async () => {
     const facts = await select(fakeHost(macWorld()));
     expect(facts).toEqual({
       ready: true,
       version: 'git version 2.47.1',
+      path: MAC_GIT,
       origin: 'discovered',
       override: false,
     });
@@ -321,6 +369,7 @@ describe('executable selection facts', () => {
       ready: true,
       origin: 'saved',
       version: 'git version 2.48.0',
+      path: saved,
     });
     const overridden = fakeHost(world, {
       environment: { PATH: '/usr/bin:/bin', CANOPY_GIT_EXECUTABLE: saved },
@@ -397,11 +446,64 @@ describe('executable selection facts', () => {
         explicit: true,
       });
       const empty = createWorld('linux', { loginPath: '/opt/none' });
-      await expect(select(fakeHost(empty, {}, { arch }))).resolves.toEqual({
+      const emptyHost = fakeHost(empty, {}, { arch });
+      await expect(select(emptyHost)).resolves.toEqual({
         ready: false,
         code: 'git_unavailable',
         explicit: false,
       });
+      // Git is installed into a directory the login PATH only now adds. With
+      // no clock advance, an unforced read keeps the cached login PATH, but
+      // a forced recheck awaits a fresh one before discovery (desktop's
+      // prewarmLoginShellPath({ force: true })).
+      empty.loginPath = '/home/me/.local/bin:/opt/none';
+      empty.filesystem['/home/me/.local/bin/git'] = version('2.48.0');
+      const refreshes = (): number =>
+        kinds(empty).filter((kind) => kind === 'linux-login-shell-path').length;
+      const before = refreshes();
+      await expect(select(emptyHost)).resolves.toMatchObject({
+        ready: false,
+        code: 'git_unavailable',
+      });
+      expect(refreshes()).toBe(before);
+      await expect(select(emptyHost, '', true)).resolves.toMatchObject({
+        ready: true,
+        path: '/home/me/.local/bin/git',
+        version: 'git version 2.48.0',
+      });
+      expect(refreshes()).toBe(before + 1);
+    },
+  );
+
+  it.each(['darwin', 'linux'] as const)(
+    '%s: a forced recheck revalidates a repaired explicit Git at once (CAN-9905)',
+    async (os) => {
+      const saved = '/opt/git/bin/git';
+      // The saved file keeps its stat identity while it times out, then works.
+      const world = createWorld(os, {
+        loginPath: '/opt/none',
+        filesystem: { [saved]: { ...version('2.48.0'), transient: 'timeout' } },
+      });
+      const target = fakeHost(world);
+      const runs = (): number =>
+        world.ran.filter((ran) => ran === saved).length;
+      // macOS falls back to discovery, which finds nothing here.
+      const blocked = { ready: false, explicit: os === 'linux' };
+      await expect(select(target, saved)).resolves.toMatchObject(blocked);
+      const failed = runs();
+      world.filesystem[saved] = version('2.48.0');
+      // No clock advance: an unforced check keeps the remembered rejection.
+      await expect(select(target, saved)).resolves.toMatchObject(blocked);
+      expect(runs()).toBe(failed);
+      // A forced recheck validates the repaired Git anew.
+      expect(target.clock.now).toBe(0);
+      await expect(select(target, saved, true)).resolves.toMatchObject({
+        ready: true,
+        origin: 'saved',
+        path: saved,
+        version: 'git version 2.48.0',
+      });
+      expect(runs()).toBeGreaterThan(failed);
     },
   );
 
@@ -412,6 +514,7 @@ describe('executable selection facts', () => {
     ).resolves.toEqual({
       ready: true,
       version: null,
+      path: null,
       origin: 'unvalidated',
       override: false,
     });
@@ -718,5 +821,258 @@ describe('executable selection facts', () => {
       code: 'stopped',
       explicit: false,
     });
+  });
+});
+
+// CAN-9912: a read that ran out of time keeps that provenance when its
+// cleanup could not be confirmed, so callers can refuse it as out of time.
+describe('expiry behind unconfirmed cleanup (CAN-9912)', () => {
+  it.each([
+    ['a command cap', 'timeout'],
+    ['the request deadline', 'deadline_exceeded'],
+    ['no expiry', undefined],
+  ] as const)(
+    'reports cleanup_unconfirmed with %s',
+    async (_label, expired) => {
+      const world = macWorld();
+      const thrown = new GitReadError('cleanup_unconfirmed', {
+        failure: new Error('lost proof'),
+        ...(expired ? { expired } : {}),
+      });
+      const target = fakeHost(
+        world,
+        {},
+        {
+          createRunner: (options) => {
+            const runner = worldRunner(world)(options);
+            return {
+              ...runner,
+              run: (command, request): Promise<GitReadOutput> =>
+                command.kind === 'git-dir'
+                  ? Promise.reject(thrown)
+                  : runner.run(command, request),
+            };
+          },
+        },
+      );
+      const error = await failure(read(target, { kind: 'git-dir' }));
+      expect(error).toBeInstanceOf(GitRepositoryReadError);
+      expect(error).toMatchObject({ code: 'cleanup_unconfirmed', expired });
+    },
+  );
+});
+
+/*
+ * CAN-9912: Settings' Browse validates the chosen file on the daemon with the
+ * read host's own selection rules (`GitReadHost.validateExecutable`), and
+ * reports why it refused one. It keeps nothing: the saved preference and
+ * every later selection are unchanged.
+ */
+
+const BROWSED_VERSION = 'git version 2.47.1\n';
+const git = (stdout = BROWSED_VERSION): FileEntry => ({
+  kind: 'executable',
+  stdout,
+});
+
+function browseHostFor(
+  os: PlatformOperatingSystem,
+  filesystem: Record<string, FileEntry>,
+): ReturnType<typeof fakeHost> {
+  return fakeHost(createWorld(os, { filesystem }));
+}
+
+const liveSignal = (): AbortSignal => new AbortController().signal;
+
+describe('GitReadHost.validateExecutable (CAN-9912)', () => {
+  it.each<[PlatformOperatingSystem, string]>([
+    ['linux', '/opt/git/bin/git'],
+    ['darwin', '/opt/git/bin/git'],
+    ['win32', 'C:\\Program Files\\Git\\cmd\\git.exe'],
+  ])('accepts a working Git on %s with its version', async (os, path) => {
+    const { host, world } = browseHostFor(os, { [path]: git() });
+    await expect(host.validateExecutable(path, liveSignal())).resolves.toEqual({
+      accepted: true,
+      path,
+      version: 'git version 2.47.1',
+    });
+    expect(world.ran).toContain(path);
+  });
+
+  it('saves the real path on macOS, as desktop validation did', async () => {
+    const { host } = browseHostFor('darwin', {
+      '/usr/local/bin/git': { kind: 'symlink', target: '/opt/git/bin/git' },
+      '/opt/git/bin/git': git(),
+    });
+    await expect(
+      host.validateExecutable('/usr/local/bin/git', liveSignal()),
+    ).resolves.toMatchObject({ accepted: true, path: '/opt/git/bin/git' });
+  });
+
+  it.each<[PlatformOperatingSystem, string, Record<string, FileEntry>, string]>(
+    [
+      ['linux', 'bin/git', {}, 'not-absolute'],
+      [
+        'win32',
+        'C:\\tools\\gitx.exe',
+        { 'C:\\tools\\gitx.exe': git() },
+        'not-git-exe',
+      ],
+      ['darwin', '/usr/bin/git', { '/usr/bin/git': git() }, 'shim'],
+      ['linux', '/opt/none/git', {}, 'missing'],
+      ['win32', 'C:\\none\\git.exe', {}, 'missing'],
+      [
+        'linux',
+        '/opt/dir/git',
+        { '/opt/dir/git': { kind: 'directory' } },
+        'not-a-file',
+      ],
+      [
+        'linux',
+        '/opt/noexec/git',
+        { '/opt/noexec/git': { kind: 'noexec' } },
+        'not-executable',
+      ],
+      [
+        'linux',
+        '/opt/denied/git',
+        { '/opt/denied/git': { kind: 'eacces' } },
+        'inaccessible',
+      ],
+      [
+        'darwin',
+        '/opt/fake/git',
+        { '/opt/fake/git': git('hello\n') },
+        'no-version',
+      ],
+    ],
+  )(
+    'refuses on %s %s (files %j) as %s',
+    async (os, candidate, filesystem, reason) => {
+      const { host } = browseHostFor(os, filesystem);
+      await expect(
+        host.validateExecutable(candidate, liveSignal()),
+      ).resolves.toEqual({ accepted: false, reason });
+    },
+  );
+
+  it('keeps nothing: a refusal does not change what selection picks next', async () => {
+    const { host, resolve } = browseHostFor('linux', {
+      '/opt/good/git': git(),
+      '/opt/fake/git': git('hello\n'),
+    });
+    await expect(
+      host.validateExecutable('/opt/fake/git', liveSignal()),
+    ).resolves.toMatchObject({ accepted: false });
+    await expect(resolve('/opt/good/git')).resolves.toEqual({
+      resolved: '/opt/good/git',
+    });
+  });
+
+  it('rejects, typed, once the host has stopped or the caller aborted', async () => {
+    const { host } = browseHostFor('linux', { '/opt/good/git': git() });
+    const aborted = new AbortController();
+    aborted.abort(new Error('caller left'));
+    await expect(
+      host.validateExecutable('/opt/good/git', aborted.signal),
+    ).rejects.toThrow('caller left');
+    await host.stop(liveSignal());
+    await expect(
+      host.validateExecutable('/opt/good/git', liveSignal()),
+    ).rejects.toMatchObject({ code: 'stopped' });
+    await expect(
+      host.validateExecutable('/opt/good/git', liveSignal()),
+    ).rejects.toBeInstanceOf(GitRepositoryReadError);
+  });
+});
+
+/*
+ * CAN-9912 review Run 1: a caller that leaves mid-validation stops the work,
+ * not just the wait. No probe starts after the abort, an in-flight probe's
+ * own signal aborts, so the runner kills it and removes its scratch.
+ */
+describe('GitReadHost.validateExecutable cancellation (CAN-9912)', () => {
+  const errorMessage = (outcome: unknown): unknown =>
+    Reflect.get(Object(Reflect.get(Object(outcome), 'error')), 'message');
+  /** A host whose probes record their request signal. */
+  function recordingHost(
+    os: PlatformOperatingSystem,
+    filesystem: Record<string, FileEntry>,
+    io?: (world: World) => Partial<SelectionIo>,
+  ): FakeHost & { readonly signals: Map<string, AbortSignal> } {
+    const world = createWorld(os, { filesystem });
+    const signals = new Map<string, AbortSignal>();
+    const base = worldIo(world);
+    const target = fakeHost(
+      world,
+      {},
+      {
+        io: { ...base, ...io?.(world) },
+        createRunner: (options) => {
+          const runner = worldRunner(world)(options);
+          return {
+            ...runner,
+            run(command, request): Promise<GitReadOutput> {
+              if (request.signal) signals.set(command.kind, request.signal);
+              return runner.run(command, request);
+            },
+          };
+        },
+      },
+    );
+    return { ...target, signals };
+  }
+
+  it('starts no version probe once the caller aborts during the file lookup', async () => {
+    let releaseStat = (): void => undefined;
+    const statHeld = new Promise<void>((resolve) => {
+      releaseStat = resolve;
+    });
+    const { host, world } = recordingHost(
+      'linux',
+      { '/opt/git/bin/git': git() },
+      (w) => ({
+        stat: async (target): Promise<SelectionStats> => {
+          await statHeld;
+          return worldIo(w).stat(target);
+        },
+      }),
+    );
+    const caller = new AbortController();
+    const validating = settle(
+      host.validateExecutable('/opt/git/bin/git', caller.signal),
+    );
+    await flush();
+    caller.abort(new Error('caller left'));
+    releaseStat();
+    expect(errorMessage(await validating)).toBe('caller left');
+    await flush();
+    expect(kinds(world)).not.toContain('git-version');
+    expect(world.ran).toEqual([]);
+  });
+
+  it('aborts the running version probe and starts no macOS smoke probe after the caller leaves', async () => {
+    let releaseVersion = (): void => undefined;
+    const { host, world, signals } = recordingHost('darwin', {
+      '/opt/git/bin/git': git(),
+    });
+    world.gates.set(
+      'git-version',
+      new Promise<void>((resolve) => {
+        releaseVersion = resolve;
+      }),
+    );
+    const caller = new AbortController();
+    const validating = settle(
+      host.validateExecutable('/opt/git/bin/git', caller.signal),
+    );
+    await flush();
+    expect(kinds(world)).toContain('git-version');
+    caller.abort(new Error('caller left'));
+    expect(errorMessage(await validating)).toBe('caller left');
+    expect(signals.get('git-version')?.aborted).toBe(true);
+    releaseVersion();
+    await flush();
+    expect(kinds(world)).not.toContain('git-bare-init-smoke');
   });
 });

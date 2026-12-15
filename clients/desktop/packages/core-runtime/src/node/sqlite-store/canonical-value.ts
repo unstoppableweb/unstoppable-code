@@ -109,11 +109,18 @@ function isObjectPrototype(prototype: unknown): boolean {
  * Plain JSON with object keys in sorted order, so equal requests give equal
  * text. Anything that is not plain JSON data is refused.
  */
-export function canonicalJson(value: unknown): string {
-  return encode(value, 0);
+export function canonicalJson(
+  value: unknown,
+  onNonRecord?: (value: object) => void,
+): string {
+  return encode(value, 0, onNonRecord);
 }
 
-function encode(value: unknown, depth: number): string {
+function encode(
+  value: unknown,
+  depth: number,
+  onNonRecord?: (value: object) => void,
+): string {
   if (depth > MAX_JSON_DEPTH) {
     throw new SqliteStoreError('INVALID_REQUEST', undefined, {
       step: 'json_depth',
@@ -137,7 +144,12 @@ function encode(value: unknown, depth: number): string {
   // its traps runs (they are callback code outside the scope), and a
   // revoked Proxy gets the same refusal (Array.isArray throws for it).
   // isProxy itself runs no trap.
-  if (typeof value !== 'object' || hasNonRecordInternalState(value)) {
+  if (typeof value !== 'object') notJson();
+  if (hasNonRecordInternalState(value)) {
+    onNonRecord?.(value);
+    notJson();
+  }
+  if (types.isNativeError(value) || types.isModuleNamespaceObject(value)) {
     notJson();
   }
   if (Array.isArray(value)) {
@@ -152,7 +164,9 @@ function encode(value: unknown, depth: number): string {
     if (keys.length !== value.length + 1) notJson();
     const items: string[] = [];
     for (let index = 0; index < value.length; index += 1) {
-      items.push(encode(ownJsonValue(value, String(index)), depth + 1));
+      items.push(
+        encode(ownJsonValue(value, String(index)), depth + 1, onNonRecord),
+      );
     }
     return `[${items.join(',')}]`;
   }
@@ -164,7 +178,8 @@ function encode(value: unknown, depth: number): string {
       .map((key): [string, unknown] => [String(key), ownJsonValue(value, key)])
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
       .map(
-        ([key, item]) => `${JSON.stringify(key)}:${encode(item, depth + 1)}`,
+        ([key, item]) =>
+          `${JSON.stringify(key)}:${encode(item, depth + 1, onNonRecord)}`,
       );
     return `{${entries.join(',')}}`;
   }

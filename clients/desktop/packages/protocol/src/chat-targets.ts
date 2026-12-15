@@ -82,6 +82,11 @@ export function isBotProjectId(projectId: string): boolean {
   );
 }
 
+/** Whether `projectId` is a user-defined Bot (not the default Bot). */
+export function isCustomBotProject(projectId: string): boolean {
+  return projectId !== APP_ADVISOR_PROJECT_ID && isBotProjectId(projectId);
+}
+
 /**
  * Project IDs of the app's own scopes, which no saved project may take: a
  * paired computer's preview tabs, app sign-in views, and the shared-container
@@ -217,6 +222,18 @@ export function isLegacyWorkflowArchiveScopeId(worktreeId: string): boolean {
 }
 
 /**
+ * Sentinel project id used by the Plan Exploration chat scope. A plan-explore
+ * chat reuses the existing worktree-chat machinery: it flows through the same
+ * chatStore / IPC / session paths as a normal worktree chat, but with
+ * `projectId = PLAN_EXPLORE_CHAT_PROJECT_ID` and `worktreeId = planId`. The
+ * main process resolves the sentinel's real working directory and chat-tabs
+ * file via a persisted planId → target registry. Lives alongside
+ * {@link STANDALONE_CHAT_PROJECT_ID} so storage keyed by
+ * `(projectId, worktreeId)` keeps plan-explore sessions isolated.
+ */
+export const PLAN_EXPLORE_CHAT_PROJECT_ID = 'plan-explore-chat';
+
+/**
  * Sentinel project id used by the Code Review chat scope. A code-review chat
  * reuses the existing worktree-chat machinery with
  * `projectId = CODE_REVIEW_CHAT_PROJECT_ID` and `worktreeId = <real
@@ -251,3 +268,111 @@ export const SHARED_CONTAINER_VIEWER_PROJECT_ID =
  * projectId by `resolveChatTabsFilePath`.
  */
 export const PIPELINE_EDITOR_PROJECT_ID = 'pipeline-editor';
+
+/**
+ * Synthetic worktree id paired with {@link PIPELINE_EDITOR_PROJECT_ID}.
+ *
+ * MUST be unique and MUST NOT reuse `'global'`. The backend `ipc/chat.ts`
+ * routes App Advisor on a *partial* target match
+ * (`projectId === APP_ADVISOR_PROJECT_ID || worktreeId === APP_ADVISOR_WORKTREE_ID`)
+ * and then throws when the full target does not match. Because
+ * {@link APP_ADVISOR_WORKTREE_ID} is `'global'`, a pipeline-editor chat with
+ * `worktreeId: 'global'` would satisfy that partial check, enter the App
+ * Advisor branch, fail its full-target assertion, and be rejected with
+ * "Invalid App Advisor chat target." A distinct `'pipeline-editor'` value
+ * avoids the collision entirely. Tab co-location is unaffected —
+ * `resolveChatTabsFilePath` keys the directory on the projectId, not the
+ * worktree id, so any non-`'global'` value distinct from the other worktree
+ * sentinels works.
+ */
+export const PIPELINE_EDITOR_WORKTREE_ID = 'pipeline-editor';
+
+/**
+ * The chat scope kinds a daemon chat host tells apart by project ID alone
+ * (CAN-9909 8a-H). `workspace` is any other project: a saved workspace,
+ * whose W5 manifest then decides. `bot_alias` is a project ID that is not a
+ * Bot's but folds to one, or carries the Bot prefix: on a case-insensitive
+ * file system it would name a Bot's folder under a second key. `cowork` is
+ * a saved workspace whose W5 manifest type is `cowork` (CAN-9909 8a-H SC-2):
+ * no project ID alone names it, so `classifyChatScopeProject` never answers
+ * it and the manifest gate does ({@link chatScopeKindOfWorkspaceType}).
+ * `code_review_alias` is any other letter case of `code-review-chat`, which
+ * would also name one folder under a second key (CAN-9909 8a-H SC-5a).
+ */
+export type ChatScopeKind =
+  | 'workspace'
+  | 'cowork'
+  | 'bot'
+  | 'bot_alias'
+  | 'standalone'
+  | 'plan_explore'
+  | 'code_review'
+  | 'code_review_alias'
+  | 'app';
+
+/**
+ * The kinds core-daemon serves chat queue and storage for. Grow-only: a slice
+ * appends the kind it admits, and an unlisted kind keeps its typed refusal.
+ */
+export const DAEMON_SERVED_CHAT_SCOPE_KINDS = [
+  'workspace',
+  'bot',
+  'cowork',
+  'code_review',
+] as const satisfies readonly ChatScopeKind[];
+
+export type DaemonServedChatScopeKind =
+  (typeof DAEMON_SERVED_CHAT_SCOPE_KINDS)[number];
+
+/** The typed refusal code of a kind the daemon does not serve. */
+export const CHAT_SCOPE_UNSERVED_CODES = {
+  cowork: 'cowork_scope_unserved',
+  bot: 'bot_scope_unserved',
+  bot_alias: 'bot_scope_unserved',
+  standalone: 'cowork_scope_unserved',
+  plan_explore: 'plan_explore_scope_unserved',
+  code_review: 'code_review_scope_unserved',
+  code_review_alias: 'code_review_scope_unserved',
+  app: 'workspace_scope_unverified',
+} as const satisfies Record<Exclude<ChatScopeKind, 'workspace'>, string>;
+
+/**
+ * The kind of a chat scope's project ID. Only the exact canonical Bot or code
+ * review ID is `bot` or `code_review`; any other casing of a Bot or product ID
+ * is its alias or sentinel.
+ */
+export function classifyChatScopeProject(projectId: string): ChatScopeKind {
+  const folded = projectId.toLowerCase();
+  if (projectId === CODE_REVIEW_CHAT_PROJECT_ID) return 'code_review';
+  if (folded === CODE_REVIEW_CHAT_PROJECT_ID) return 'code_review_alias';
+  if (folded === PLAN_EXPLORE_CHAT_PROJECT_ID) return 'plan_explore';
+  if (folded === STANDALONE_CHAT_PROJECT_ID) return 'standalone';
+  if (isBotProjectId(projectId)) return 'bot';
+  if (isBotProjectId(folded) || folded.startsWith(BOT_PROJECT_ID_PREFIX))
+    return 'bot_alias';
+  if (
+    folded === PIPELINE_EDITOR_PROJECT_ID ||
+    isReservedProjectId(projectId) ||
+    isReservedProjectId(folded)
+  )
+    return 'app';
+  return 'workspace';
+}
+
+/** Whether core-daemon serves chat queue and storage for this kind. */
+export function isDaemonServedChatScopeKind(
+  kind: ChatScopeKind,
+): kind is DaemonServedChatScopeKind {
+  return (DAEMON_SERVED_CHAT_SCOPE_KINDS as readonly string[]).includes(kind);
+}
+
+/**
+ * The kind a W5 manifest `type` gives a `workspace` project (own property
+ * only), or null for a type no chat host knows.
+ */
+export function chatScopeKindOfWorkspaceType(
+  type: unknown,
+): 'workspace' | 'cowork' | null {
+  if (type === 'single-repo' || type === 'multi-repo') return 'workspace';
+  return type === 'cowork' ? 'cowork' : null;
+}

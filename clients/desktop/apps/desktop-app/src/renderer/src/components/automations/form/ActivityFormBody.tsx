@@ -125,6 +125,7 @@ import {
 } from '@/components/automations/AutomationChatTargetPicker';
 import { useSharedBotsSnapshot } from '@canopy/app-state/bots';
 import { AutomationFormBotField } from './AutomationFormBotField';
+import { UsageCheckDestinationField } from './UsageCheckDestinationField';
 import {
   applyAppAdvisorActionCategorySelection,
   applyAppAdvisorRunModeSelection,
@@ -151,6 +152,7 @@ import {
   hasChatAuthoredPayload,
   resolveRepickedSharedPipeline,
   selectedAutomationWorkspaceId,
+  usageCheckFormTarget,
   workspaceActionModeForType,
   type ActionCategory,
   type FormState,
@@ -747,8 +749,12 @@ export function ActivityFormBody({
   // "the one you picked is gone" are different problems and read differently.
   // The destination picker is a definition field; a trigger-only body never
   // mounts it, so it never waits on it.
+  // CAN-9862: a usage check's destination is read-only, so the picker that
+  // reports this status isn't shown for it and never holds up Save.
+  const usageCheckTarget = usageCheckFormTarget(state);
   const chatTargetBlocked =
     showDefinition &&
+    usageCheckTarget === undefined &&
     chatRunMode === 'existing_chat' &&
     chatTargetStatus !== 'ready';
   const chatTargetBlockingMessage = !chatTargetBlocked
@@ -1575,151 +1581,163 @@ export function ActivityFormBody({
             name changes (CAN-4224). Choosing a target would replace it. */}
         {showDefinition && state.actionType !== 'pipeline_execution_resume' && (
           <>
-            <SegmentedControl
-              label="Target"
-              value={actionCategory}
-              options={[
-                {
-                  label: botsOn ? 'Bot' : ORCHESTRATOR_LABEL,
-                  value: 'app_advisor',
-                },
-                { label: 'Project', value: 'workspace' },
-                { label: 'No project', value: 'global' },
-              ]}
-              onChange={handleActionCategoryChange}
-              testId="automations-form-action-type"
-              disabled={destinationOnlyEdit}
-            />
-            {isGlobalPipeline && (
-              <div
-                className="flex flex-col gap-1 text-xs fg-secondary"
-                data-testid="automations-form-global-owner"
-              >
-                <span className="fg-primary">Owner: {ownerLabel}</span>
-                <span>Runs without a project. Uses this workflow’s owner.</span>
-              </div>
-            )}
-            <AutomationAuthorTargetRequirement
-              action={buildAction(state).action}
-              requirement={state.targetRequirement}
-              installed={state.installed}
-              onStatusChange={setPipelineTargetStatus}
-              onChange={(contexts): void =>
-                onChange({
-                  ...state,
-                  targetRequirement: contexts ? { contexts } : undefined,
-                })
-              }
-            />
-            {isAppAdvisorTarget && (
-              <AutomationFormBotField
-                state={state}
-                disabled={saving || destinationOnlyEdit}
-                ownerDocument={ownerDocument}
-                onPick={handleBotChange}
-              />
-            )}
-            {isAppAdvisorTarget && customBotId === undefined && runInControls}
-            {actionCategory === 'workspace' && (
+            {usageCheckTarget ? (
+              <UsageCheckDestinationField target={usageCheckTarget} />
+            ) : (
               <>
-                <Field label="Project">
-                  {(control) => (
-                    <SearchableSelect
-                      id={control.id}
-                      value={selectedWorkspaceId}
-                      ownerDocument={ownerDocument}
-                      selectedFallback={
-                        selectedProject && selectedOutsideContext
-                          ? projectPickerOption(selectedProject)
-                          : undefined
-                      }
-                      options={pickerProjects.map(projectPickerOption)}
-                      onChange={handleWorkspaceChange}
-                      placeholder={
-                        pickerProjects.length === 0
-                          ? 'No projects available'
-                          : 'Select a project'
-                      }
-                      searchPlaceholder="Search projects"
-                      emptyListMessage="No matching projects"
-                      disabled={pickerProjects.length === 0}
-                      testId="automations-form-workspace"
-                    />
-                  )}
-                </Field>
-                {contextNote && (
-                  <Notice data-testid="automations-form-context-note">
-                    {contextNote}
-                  </Notice>
+                <SegmentedControl
+                  label="Target"
+                  value={actionCategory}
+                  options={[
+                    {
+                      label: botsOn ? 'Bot' : ORCHESTRATOR_LABEL,
+                      value: 'app_advisor',
+                    },
+                    { label: 'Project', value: 'workspace' },
+                    { label: 'No project', value: 'global' },
+                  ]}
+                  onChange={handleActionCategoryChange}
+                  testId="automations-form-action-type"
+                  disabled={destinationOnlyEdit}
+                />
+                {isGlobalPipeline && (
+                  <div
+                    className="flex flex-col gap-1 text-xs fg-secondary"
+                    data-testid="automations-form-global-owner"
+                  >
+                    <span className="fg-primary">Owner: {ownerLabel}</span>
+                    <span>
+                      Runs without a project. Uses this workflow’s owner.
+                    </span>
+                  </div>
                 )}
-                {selectedProject && (
-                  <WorkspaceActionModeControl
-                    value={workspaceActionMode}
-                    onChange={handleWorkspaceActionModeChange}
-                    disabled={destinationOnlyEdit}
+                <AutomationAuthorTargetRequirement
+                  action={buildAction(state).action}
+                  requirement={state.targetRequirement}
+                  installed={state.installed}
+                  onStatusChange={setPipelineTargetStatus}
+                  onChange={(contexts): void =>
+                    onChange({
+                      ...state,
+                      targetRequirement: contexts ? { contexts } : undefined,
+                    })
+                  }
+                />
+                {isAppAdvisorTarget && (
+                  <AutomationFormBotField
+                    state={state}
+                    disabled={saving || destinationOnlyEdit}
+                    ownerDocument={ownerDocument}
+                    onPick={handleBotChange}
                   />
                 )}
-                {runInControls}
-                {state.actionType === 'worktree_pipeline' &&
-                  selectedProject && (
-                    <AutomationPipelineTargetFields
-                      projectKind={selectedIsCowork ? 'cowork' : 'code'}
-                      value={pipelineRunIn}
-                      onChange={(kind): void =>
-                        onChange(
-                          applyPipelineRunInSelection(
-                            state,
-                            kind,
-                            pipelineRunIn,
-                          ),
-                        )
-                      }
-                      taskId={pipelineTaskId}
-                      tasks={pipelineTasks}
-                      onTaskChange={(taskId): void =>
-                        onChange({ ...state, pipelineTaskId: taskId })
-                      }
-                      onRetryTasks={pipelineTaskList.retry}
-                      disabled={saving}
-                      testIdPrefix="automations-form"
-                    />
-                  )}
-                {selectedProject &&
-                  chatRunMode !== 'existing_chat' &&
-                  !selectedIsCowork &&
-                  (state.actionType !== 'worktree_pipeline' ||
-                    pipelineRunIn === 'new_worktree') && (
-                    <Field label={`Base ${WORKTREE_UNIT_LABEL}`}>
+                {isAppAdvisorTarget &&
+                  customBotId === undefined &&
+                  runInControls}
+                {actionCategory === 'workspace' && (
+                  <>
+                    <Field label="Project">
                       {(control) => (
                         <SearchableSelect
                           id={control.id}
-                          value={state.baseWorktreeId}
+                          value={selectedWorkspaceId}
                           ownerDocument={ownerDocument}
-                          options={selectedProjectWorktrees.map((worktree) => ({
-                            id: worktree.uuid,
-                            label: getAutomationWorktreeLabel(worktree),
-                          }))}
-                          onChange={(nextId): void =>
-                            onChange({
-                              ...state,
-                              baseWorktreeId: nextId,
-                              ...(nextId ? { baseBranch: '' } : {}),
-                              ...clearedPipelineSelection(),
-                            })
+                          selectedFallback={
+                            selectedProject && selectedOutsideContext
+                              ? projectPickerOption(selectedProject)
+                              : undefined
                           }
-                          placeholder="Project default"
-                          emptyOption={{
-                            id: '',
-                            label: 'Project default',
-                            subtitle: "Use the project's default branch",
-                          }}
-                          searchPlaceholder="Search worktrees"
-                          emptyListMessage="No matching worktrees"
-                          testId="automations-form-base-worktree"
+                          options={pickerProjects.map(projectPickerOption)}
+                          onChange={handleWorkspaceChange}
+                          placeholder={
+                            pickerProjects.length === 0
+                              ? 'No projects available'
+                              : 'Select a project'
+                          }
+                          searchPlaceholder="Search projects"
+                          emptyListMessage="No matching projects"
+                          disabled={pickerProjects.length === 0}
+                          testId="automations-form-workspace"
                         />
                       )}
                     </Field>
-                  )}
+                    {contextNote && (
+                      <Notice data-testid="automations-form-context-note">
+                        {contextNote}
+                      </Notice>
+                    )}
+                    {selectedProject && (
+                      <WorkspaceActionModeControl
+                        value={workspaceActionMode}
+                        onChange={handleWorkspaceActionModeChange}
+                        disabled={destinationOnlyEdit}
+                      />
+                    )}
+                    {runInControls}
+                    {state.actionType === 'worktree_pipeline' &&
+                      selectedProject && (
+                        <AutomationPipelineTargetFields
+                          projectKind={selectedIsCowork ? 'cowork' : 'code'}
+                          value={pipelineRunIn}
+                          onChange={(kind): void =>
+                            onChange(
+                              applyPipelineRunInSelection(
+                                state,
+                                kind,
+                                pipelineRunIn,
+                              ),
+                            )
+                          }
+                          taskId={pipelineTaskId}
+                          tasks={pipelineTasks}
+                          onTaskChange={(taskId): void =>
+                            onChange({ ...state, pipelineTaskId: taskId })
+                          }
+                          onRetryTasks={pipelineTaskList.retry}
+                          disabled={saving}
+                          testIdPrefix="automations-form"
+                        />
+                      )}
+                    {selectedProject &&
+                      chatRunMode !== 'existing_chat' &&
+                      !selectedIsCowork &&
+                      (state.actionType !== 'worktree_pipeline' ||
+                        pipelineRunIn === 'new_worktree') && (
+                        <Field label={`Base ${WORKTREE_UNIT_LABEL}`}>
+                          {(control) => (
+                            <SearchableSelect
+                              id={control.id}
+                              value={state.baseWorktreeId}
+                              ownerDocument={ownerDocument}
+                              options={selectedProjectWorktrees.map(
+                                (worktree) => ({
+                                  id: worktree.uuid,
+                                  label: getAutomationWorktreeLabel(worktree),
+                                }),
+                              )}
+                              onChange={(nextId): void =>
+                                onChange({
+                                  ...state,
+                                  baseWorktreeId: nextId,
+                                  ...(nextId ? { baseBranch: '' } : {}),
+                                  ...clearedPipelineSelection(),
+                                })
+                              }
+                              placeholder="Project default"
+                              emptyOption={{
+                                id: '',
+                                label: 'Project default',
+                                subtitle: "Use the project's default branch",
+                              }}
+                              searchPlaceholder="Search worktrees"
+                              emptyListMessage="No matching worktrees"
+                              testId="automations-form-base-worktree"
+                            />
+                          )}
+                        </Field>
+                      )}
+                  </>
+                )}
               </>
             )}
             {sidebarGroupScope &&

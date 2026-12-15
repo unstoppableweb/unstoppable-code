@@ -205,13 +205,3 @@ export function getAccountProxySessionUsage(
     })),
   };
 }
-
-export function forgetAccountProxySession(sessionId: string): void {
-  sessions.delete(sessionId);
-}
-
-export function resetAccountProxyAttributionForTests(): void {
-  sessions.clear();
-  changeListeners.clear();
-  responseListeners.clear();
-}

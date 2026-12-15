@@ -36,8 +36,8 @@ import type {
  *
  * The preference store constructs it only under a daemon-owned preferences
  * row (CAN-5722 F1c1), over `electron-daemon-access`'s session getters; the
- * compiled rows keep preferences legacy. It never opens, leases or starts a
- * daemon. With no session open
+ * compiled rows select that daemon-owned path (CAN-8422). It never opens,
+ * leases or starts a daemon. With no session open
  * a call fails as `DAEMON_PREFERENCES_UNAVAILABLE_CODE` before anything is
  * sent, a definite refusal and never an unknown outcome, so a caller (the
  * preference outbox, CAN-7993) can hold the save and send it later. No call
@@ -79,7 +79,7 @@ export function isReachedDaemonPreferencesRefusal(error: unknown): boolean {
   return code !== undefined && REACHED_REFUSAL_CODES.has(code);
 }
 
-/** While subscribed with no live stream, how often a new session is looked for. */
+/** Delay between bounded stream-attachment retries on a live session. */
 export const DAEMON_PREFERENCES_EVENTS_RECHECK_MS = 250;
 /** Failed stream openings on one connection before waiting for another. */
 const MAX_ATTACHES_PER_CONNECTION = 3;
@@ -94,7 +94,7 @@ type ConfigLoadErrorAcknowledgeResult = z.output<
 
 /**
  * The interface session calls the route makes: what `ElectronDaemonClient`
- * carries (its document definitions are typing only until the flip).
+ * carries for the daemon-owned preferences document.
  */
 interface DocumentCalls {
   query(
@@ -132,6 +132,8 @@ export interface DaemonPreferencesRouteOptions {
   readonly client: () => PreferencesDocumentSessionClient | null;
   /** The owner session's client; rejects while there is none. Read at each owner call. */
   readonly ownerClient: () => Promise<PreferencesDocumentOwnerClient>;
+  /** Rechecks the event stream when an established interface session is reached. */
+  readonly onReconnect: (listener: () => void) => () => void;
   /**
    * Whether the session's daemon is another build of this app (CAN-8121).
    * Without it every refusal stays typed.
@@ -307,10 +309,9 @@ export function createDaemonPreferencesRoute(
   function ensureStream(): void {
     if (closed || listener === null || attaching) return;
     const client = options.client();
-    if (client === null || client.signal.aborted) {
-      scheduleRecheck();
-      return;
-    }
+    // The session owner retries connections and announces each reach. Polling
+    // here while it is absent keeps this route and its host graph alive.
+    if (client === null || client.signal.aborted) return;
     if (client === attached && isLive(client)) return;
     const failures = attachFailures.get(client) ?? 0;
     // This connection keeps refusing: its end (the abort listener) looks for
@@ -320,7 +321,7 @@ export function createDaemonPreferencesRoute(
     attaching = true;
     if (!watched.has(client.signal)) {
       watched.add(client.signal);
-      client.signal.addEventListener('abort', scheduleRecheck, { once: true });
+      client.signal.addEventListener('abort', ensureStream, { once: true });
     }
     subscription
       .attach(client)
@@ -339,9 +340,17 @@ export function createDaemonPreferencesRoute(
       )
       .finally(() => {
         attaching = false;
-        if (!isLive(client)) scheduleRecheck();
+        // A reach can arrive while the previous connection is still attaching.
+        // Follow its replacement now, even if that notification was coalesced.
+        if (options.client() !== client) {
+          ensureStream();
+          return;
+        }
+        if (!client.signal.aborted && !isLive(client)) scheduleRecheck();
       });
   }
+
+  const stopReconnecting = options.onReconnect(ensureStream);
 
   /** The interface session's client; a call with none is never sent. */
   function connected(): PreferencesDocumentSessionClient {
@@ -418,7 +427,11 @@ export function createDaemonPreferencesRoute(
       listener = next;
       ensureStream();
       return () => {
-        if (listener === next) listener = null;
+        if (listener === next) {
+          listener = null;
+          clearTimeout(recheck);
+          recheck = undefined;
+        }
       };
     },
     close: async () => {
@@ -426,6 +439,7 @@ export function createDaemonPreferencesRoute(
       listener = null;
       clearTimeout(recheck);
       recheck = undefined;
+      stopReconnecting();
       await subscription.close();
     },
   };

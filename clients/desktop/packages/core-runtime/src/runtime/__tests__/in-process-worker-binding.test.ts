@@ -1,13 +1,36 @@
 import {
+  WORKER_CATALOG_CACHE_INSTRUCTION_DEFINITIONS,
+  WorkerCatalogCachePublishResultSchema,
   WORKER_FILESYSTEM_ENTRY_INSTRUCTION_DEFINITIONS,
+  WORKER_GIT_WORKTREE_WRITE_INSTRUCTION_DEFINITIONS,
   WORKER_QUERY_DEFINITIONS,
+  encodeCanopyError,
   type CanopyCallerDescriptor,
   type CanopyJsonRpcMessage,
 } from '@canopy/protocol/canopy-core';
+import {
+  type ClaudeEntryIdentityLookup,
+  type ClaudeIdentityPort,
+  type PluginCopyIndex,
+  type PluginCopyPlan,
+  type PluginCopyPublisher,
+  createMarketplaceCopyRetirementPort,
+  planPluginCopyReplacement,
+  publishCatalogRetiringCopies,
+  readClaudeEntryIdentities,
+  resolveClaudeEntryIdentity,
+  retirePluginCopies,
+} from '../../node/catalog/plugin-copy-retirement';
+import { createWorkerCatalogCacheHandlers } from '../../node/catalog/plugin-cache-store';
+import {
+  pluginCacheRootDigest,
+  projectPluginCacheHostPaths,
+} from '../../node/catalog/plugin-cache-paths';
+import { StorageOutcomeUnknownError } from '../../storage';
 import { createCanopyDispatcher } from '../dispatcher';
 import { createInProcessWorkerBinding } from '../in-process-worker-binding';
 import { connectLocalWorkerBinding } from '../local-worker-binding-client';
-import { CanopyOperationError } from '../errors';
+import { CanopyOperationError, canopyDeadlineExceededError } from '../errors';
 import type { CanopyDispatcherHandlerMap } from '../types';
 import { serializingWorkerPair } from './serializing-worker-pair';
 
@@ -688,4 +711,669 @@ describe('settling a keyed instruction whose binding stops (CAN-4730 E2-G)', () 
       expect(state.settled).toBe(true);
     },
   );
+});
+
+describe('a held worker reply for a serialized write (CAN-9221)', () => {
+  const writer: CanopyCallerDescriptor = {
+    ...caller,
+    grants: ['worker.git.worktree.write'],
+  };
+  const definitions = {
+    queries: {},
+    instructions: WORKER_GIT_WORKTREE_WRITE_INSTRUCTION_DEFINITIONS,
+    streams: {},
+  };
+  // Worktree add carries no idempotency key, as every serialized Git write.
+  const add = { scope: params.scope, branch: 'topic' };
+  const turns = async (): Promise<void> => {
+    for (let turn = 0; turn < 20; turn += 1)
+      await new Promise((resolve) => setImmediate(resolve));
+  };
+
+  /** Sends an unkeyed add; `settled` flips once the binding counts it settled. */
+  function send(
+    options: {
+      readonly hold?: boolean;
+      readonly deadlineMs?: number;
+      readonly workerExited?: Promise<unknown>;
+      readonly refuseSend?: 'transport' | 'other';
+    } = {},
+  ): {
+    hand: ReturnType<typeof handAnsweredConnection>;
+    client: ReturnType<typeof connectLocalWorkerBinding>;
+    state: { settled: boolean; error?: unknown };
+  } {
+    const hand = handAnsweredConnection();
+    const client = connectLocalWorkerBinding({
+      definitions,
+      caller: writer,
+      // The send fails with the connection still open: the transport's own
+      // refusal before writing a byte, or any other failure.
+      connection: options.refuseSend
+        ? {
+            ...hand.connection,
+            send: (): Promise<void> =>
+              Promise.reject(
+                options.refuseSend === 'transport'
+                  ? // core-transport's CanopyTransportError, which this package may not import.
+                    Object.assign(new Error('Too large to send.'), {
+                      name: 'CanopyTransportError',
+                      payload: {
+                        kind: 'invalid_argument',
+                        message: 'Too large to send.',
+                        retry: { kind: 'never' },
+                      },
+                    })
+                  : new Error('The pipe broke mid-write.'),
+              ),
+          }
+        : hand.connection,
+      ...(options.workerExited && { workerExited: options.workerExited }),
+    });
+    const state: { settled: boolean; error?: unknown } = { settled: false };
+    void client.forwarders.instructions['worker.git.worktree.add'](add, {
+      metadata:
+        options.deadlineMs === undefined
+          ? {}
+          : {
+              deadlineAt: new Date(
+                Date.now() + options.deadlineMs,
+              ).toISOString(),
+            },
+      signal: new AbortController().signal,
+      ...(options.hold ? { holdWorkerReply: true } : {}),
+      workerSettlement: (settled) => {
+        void settled.then(() => {
+          state.settled = true;
+        });
+      },
+    }).catch((error: unknown) => {
+      state.error = error;
+    });
+    return { hand, client, state };
+  }
+
+  it("rejects the caller at its deadline but sends the worker neither the deadline nor a cancel, and settles only on the worker's reply", async () => {
+    const { hand, state } = send({ hold: true, deadlineMs: 30 });
+    await turns();
+    const [request] = hand.sent;
+    expect(request).toMatchObject({ method: 'worker.git.worktree.add' });
+    expect(JSON.stringify(request)).not.toContain('deadlineAt');
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await turns();
+    expect(state.error).toMatchObject({
+      payload: { kind: 'deadline_exceeded' },
+    });
+    expect(hand.sent).toHaveLength(1);
+    expect(state.settled).toBe(false);
+    // The worker answers only once its handler has settled.
+    hand.deliver({
+      jsonrpc: '2.0',
+      id: (request as { id: string }).id,
+      error: encodeCanopyError(canopyDeadlineExceededError()),
+    });
+    await turns();
+    expect(state.settled).toBe(true);
+  });
+
+  it("still cancels an unheld call at the worker and counts the worker's early error reply settled", async () => {
+    const { hand, state } = send({ deadlineMs: 30 });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await turns();
+    expect(hand.sent).toHaveLength(2);
+    const [request] = hand.sent;
+    hand.deliver({
+      jsonrpc: '2.0',
+      id: (request as { id: string }).id,
+      error: encodeCanopyError(canopyDeadlineExceededError()),
+    });
+    await turns();
+    expect(state.settled).toBe(true);
+  });
+
+  it('settles a held call at once when the transport refuses its request before sending it, and the binding stays open', async () => {
+    const { client, state } = send({ hold: true, refuseSend: 'transport' });
+    await turns();
+    expect(state.error).toBeInstanceOf(CanopyOperationError);
+    expect(state.settled).toBe(true);
+    expect(client.signal.aborted).toBe(false);
+  });
+
+  it('keeps a held call held when a send fails in any other way, which may have written part of it', async () => {
+    const { client, state } = send({ hold: true, refuseSend: 'other' });
+    await turns();
+    expect(state.error).toBeInstanceOf(CanopyOperationError);
+    expect(state.settled).toBe(false);
+    expect(client.signal.aborted).toBe(false);
+  });
+
+  it('keeps a held call unsettled when an in-process binding stops, which has no worker exit to wait for', async () => {
+    const { client, state } = send({ hold: true });
+    await turns();
+    client.close();
+    await turns();
+    expect(state.settled).toBe(false);
+  });
+
+  it("settles a held call on a supervised worker's binding stop only once the worker has exited", async () => {
+    let exit: () => void = () => undefined;
+    const exited = new Promise<void>((resolve) => {
+      exit = resolve;
+    });
+    const { client, state } = send({ hold: true, workerExited: exited });
+    await turns();
+    client.close();
+    await turns();
+    expect(state.settled).toBe(false);
+    exit();
+    await turns();
+    expect(state.settled).toBe(true);
+  });
+});
+
+describe('a drained query whose in-process binding stops (CAN-9912)', () => {
+  const turns = async (): Promise<void> => {
+    for (let turn = 0; turn < 20; turn += 1)
+      await new Promise((resolve) => setImmediate(resolve));
+  };
+
+  it('counts the branch list settled only once its worker handler has drained', async () => {
+    const pair = serializingWorkerPair();
+    pairs.push(pair);
+    const definitions = {
+      queries: {
+        'worker.git.branch.list':
+          WORKER_QUERY_DEFINITIONS['worker.git.branch.list'],
+      },
+      instructions: {},
+      streams: {},
+    };
+    const started = Promise.withResolvers<void>();
+    const drain = Promise.withResolvers<void>();
+    let drained = false;
+    const binding = createInProcessWorkerBinding({
+      dispatcher: createCanopyDispatcher({
+        profile: 'worker',
+        definitions,
+        handlers: {
+          queries: {
+            // A write past its last abort check: it ignores the cancel.
+            'worker.git.branch.list': async () => {
+              started.resolve();
+              await drain.promise;
+              drained = true;
+              return {
+                branches: [],
+                defaultBranch: null,
+                defaultBranchSource: null,
+              };
+            },
+          },
+          instructions: {},
+          streams: {},
+        },
+        drainOnAbort: new Set(['worker.git.branch.list']),
+      }),
+      definitions,
+      caller: { ...caller, grants: ['worker.git.read'] },
+      pair,
+    });
+    let settled = false;
+    const call = binding.forwarders.queries['worker.git.branch.list'](
+      {
+        scope: { workspaceId: 'workspace' },
+        repository: { kind: 'reference' },
+      },
+      {
+        metadata: {},
+        signal: new AbortController().signal,
+        workerSettlement: (worker) => {
+          void worker.then(() => {
+            settled = true;
+          });
+        },
+      },
+    ).catch((error: unknown) => error);
+    await started.promise;
+    binding.close();
+    await turns();
+    await expect(call).resolves.toBeInstanceOf(CanopyOperationError);
+    expect(settled).toBe(false);
+    drain.resolve();
+    await turns();
+    expect(drained).toBe(true);
+    expect(settled).toBe(true);
+  });
+});
+
+describe('CAN-9911 plugin copy retirement', () => {
+  const sourceUrl = 'https://example.org/repo';
+  const binding = (
+    cachePath: string,
+    marketplaceEntryName?: string,
+  ): PluginCopyIndex['entries'][string] => ({
+    cachePath,
+    sourceUrl,
+    cachedAt: '2026-01-01',
+    ...(marketplaceEntryName === undefined
+      ? {}
+      : {
+          provenance: {
+            sourceUrl,
+            marketplaceEntryName,
+            installedAt: '2026-01-01',
+          },
+        }),
+  });
+  const row = {
+    id: 'a',
+    providerStatus: { claude: { marketplaceName: 'alias' } },
+    plugins: [
+      {
+        name: 'installed',
+        cachePath: '/data/old',
+        facets: {
+          claude: {
+            name: 'installed',
+            cachePath: '/data/facet',
+            provenance: { marketplaceEntryName: 'b/c' },
+          },
+        },
+      },
+    ],
+  };
+  const lookup = (complete = true): Promise<ClaudeEntryIdentityLookup> =>
+    readClaudeEntryIdentities(
+      {
+        readRegistry: () => Promise.resolve({ complete, ids: ['alias'] }),
+        readManifest: () =>
+          Promise.resolve({
+            plugins: [{ name: 'legacy', source: sourceUrl }],
+          }),
+        parseSource: (source) =>
+          source === sourceUrl ? { sourceUrl, pinned: 'invalid' } : undefined,
+        taintEvidence: jest.fn(),
+      },
+      [
+        row,
+        {
+          id: 'a/b',
+          plugins: [
+            {
+              name: 'c',
+              facets: {
+                claude: {
+                  name: 'c',
+                  provenance: { marketplaceEntryName: 'c' },
+                },
+              },
+            },
+          ],
+        },
+      ],
+    );
+  const index = {
+    version: 1 as const,
+    entries: {
+      'a/b/c': binding('/data/collision'),
+      'a/legacy': binding('/data/legacy'),
+      'a/detached': binding('/data/detached', 'detached'),
+      'aa/other': binding('/data/other', 'other'),
+    },
+    shared: { reviewed: { refused: true } },
+  };
+
+  it('resolves aliases and literal tuples without claiming ambiguous joined keys or reassigning by URL', async () => {
+    const ids = await lookup();
+    expect(ids.entries).toContainEqual({
+      marketplaceId: 'a',
+      entryName: 'legacy',
+      sourceUrl,
+      pinned: 'invalid',
+    });
+    const input = { entryName: 'b/c', requestedName: 'legacy' };
+    expect(resolveClaudeEntryIdentity(ids, 'a', input, index)).toEqual({
+      entryName: 'b/c',
+      bindingOwned: false,
+    });
+    expect(
+      resolveClaudeEntryIdentity(ids, 'a', { requestedName: 'literal' }, index),
+    ).toEqual({ entryName: 'literal', bindingOwned: true });
+    const recorded = {
+      ...index,
+      entries: { 'a/b/c': binding('/data/collision', 'b/c') },
+    };
+    expect(
+      resolveClaudeEntryIdentity(ids, 'a', input, recorded)?.bindingOwned,
+    ).toBe(true);
+    expect(
+      resolveClaudeEntryIdentity(ids, 'a/b', { entryName: 'c' }, recorded)
+        ?.bindingOwned,
+    ).toBe(false);
+  });
+
+  it('unbinds only owned slots on Claude removal, retaining other providers and shared refusal evidence', async () => {
+    const port = createMarketplaceCopyRetirementPort({
+      identities: await lookup(),
+      readIndex: () => Promise.resolve(index),
+      platform: 'linux',
+    });
+    const plan = await port.plan({ marketplace: row, rowDeleted: false });
+    expect(plan?.index.entries).toEqual({
+      'a/b/c': index.entries['a/b/c'],
+      'aa/other': index.entries['aa/other'],
+    });
+    expect(plan?.index.shared).toEqual(index.shared);
+    expect(plan?.retiring).toEqual([
+      '/data/old',
+      '/data/facet',
+      '/data/legacy',
+      '/data/detached',
+    ]);
+    expect(plan?.unbound).toBe(true);
+    expect(Object.keys(index.entries)).toHaveLength(4);
+    expect(
+      await port.plan({
+        marketplace: { id: 'absent', plugins: [] },
+        rowDeleted: true,
+      }),
+    ).toBeNull();
+  });
+
+  it('keeps unresolved legacy copies even under win32 case, separator and dot aliases', async () => {
+    const port = createMarketplaceCopyRetirementPort({
+      identities: await lookup(false),
+      platform: 'win32',
+      readIndex: () =>
+        Promise.resolve<PluginCopyIndex>({
+          ...index,
+          entries: {
+            'a/legacy': binding('C:\\Cache\\Old'),
+            'a/known': binding('C:\\Cache\\New', 'known'),
+          },
+        }),
+    });
+    const plan = await port.plan({
+      marketplace: {
+        id: 'a',
+        plugins: [{ name: 'legacy', cachePath: 'c:/cache/x/../OLD' }],
+      },
+      rowDeleted: true,
+    });
+    expect(plan?.retiring).toEqual(['C:\\Cache\\New']);
+    expect(plan?.index.entries).toEqual({
+      'a/legacy': binding('C:\\Cache\\Old'),
+    });
+  });
+
+  it('defers legacy unbinding if a registered manifest is unreadable or has multiple catalog owners', async () => {
+    const taintEvidence = jest.fn();
+    const registry: ClaudeIdentityPort = {
+      readRegistry: () => Promise.resolve({ ids: ['alias'], complete: true }),
+      readManifest: () => Promise.reject(new Error('unreadable')),
+      parseSource: () => undefined,
+      taintEvidence,
+    };
+    expect(
+      (await readClaudeEntryIdentities(registry, [row])).legacyOwnershipKnown,
+    ).toBe(false);
+    expect(taintEvidence).toHaveBeenCalledTimes(1);
+    expect(
+      (
+        await readClaudeEntryIdentities(
+          { ...registry, readManifest: () => Promise.resolve({ plugins: [] }) },
+          [row, { id: 'alias', plugins: [] }],
+        )
+      ).legacyOwnershipKnown,
+    ).toBe(false);
+  });
+
+  it('replaces only the updated entry, keeps the new copy and excludes unmanaged prior paths', async () => {
+    const plan = planPluginCopyReplacement({
+      index,
+      identities: await lookup(),
+      marketplaceId: 'a',
+      entryName: 'legacy',
+      replacement: binding('/data/new', 'legacy'),
+      currentPlugin: {
+        name: 'installed',
+        cachePath: '/outside',
+        facets: { claude: { cachePath: '/data/facet' } },
+      },
+      isManagedCopy: (path) => path.startsWith('/data/'),
+      platform: 'linux',
+    });
+    expect(plan.index.entries).toEqual({
+      ...index.entries,
+      'a/legacy': binding('/data/new', 'legacy'),
+    });
+    expect(plan.retiring).toEqual(['/data/legacy', '/data/facet']);
+    expect(plan.unbound).toBe(false);
+    const replay = planPluginCopyReplacement({
+      index: plan.index,
+      identities: await lookup(),
+      marketplaceId: 'a',
+      entryName: 'legacy',
+      replacement: binding('/data/new', 'legacy'),
+      currentPlugin: { name: 'installed', cachePath: '/data/new' },
+      isManagedCopy: () => true,
+      platform: 'linux',
+    });
+    expect(replay.index).toEqual(plan.index);
+    expect(replay.retiring).toEqual([]);
+  });
+
+  const expected = { instance: 'run', revision: 0, digest: 'a'.repeat(64) };
+  const catalog = { version: 2, lastRefreshed: '2026-01-02', marketplaces: [] };
+  function writer(fail?: (document: string) => void): {
+    writes: string[];
+    store: PluginCopyPublisher;
+  } {
+    const writes: string[] = [];
+    const roots = { data: '/data' };
+    const handlers = createWorkerCatalogCacheHandlers({
+      instance: expected.instance,
+      roots,
+      port: {
+        catalogIsLegacy: () => Promise.resolve(false),
+        digest: () => Promise.resolve(expected.digest),
+        normalizeIndex: (input) => input,
+        normalizeCatalog: (input) => Promise.resolve(input),
+        install: (document) => {
+          writes.push(document);
+          fail?.(document);
+        },
+      },
+    });
+    const definitions = {
+      queries: {},
+      instructions: WORKER_CATALOG_CACHE_INSTRUCTION_DEFINITIONS,
+      streams: {},
+    };
+    const pair = serializingWorkerPair();
+    pairs.push(pair);
+    const client = createInProcessWorkerBinding({
+      pair,
+      definitions,
+      caller: { ...caller, grants: ['worker.catalog.cache.write'] },
+      dispatcher: createCanopyDispatcher({
+        profile: 'worker',
+        definitions,
+        handlers: { queries: {}, instructions: handlers, streams: {} },
+      }),
+    });
+    const send = async (
+      name: string,
+      request: {
+        expected: typeof expected;
+        catalog?: unknown;
+        index?: unknown;
+      },
+    ): ReturnType<PluginCopyPublisher['publishPair']> => {
+      const result = await client.instruction(name, {
+        expected: request.expected,
+        catalog: request.catalog,
+        ...(request.index === undefined
+          ? {}
+          : {
+              index: projectPluginCacheHostPaths(request.index, { roots })
+                .document,
+            }),
+        roots: { data: pluginCacheRootDigest(roots.data) },
+        _meta: { idempotencyKey: 'remove' },
+      });
+      return WorkerCatalogCachePublishResultSchema.parse(result);
+    };
+    return {
+      writes,
+      store: {
+        publish: (request: Parameters<typeof send>[1]) =>
+          send('worker.catalog.cache.publish', request),
+        publishPair: (request: Parameters<typeof send>[1]) =>
+          send('worker.catalog.cache.publishPair', request),
+      },
+    };
+  }
+
+  async function removal(unbind = true): Promise<PluginCopyPlan> {
+    const port = createMarketplaceCopyRetirementPort({
+      identities: await lookup(),
+      readIndex: () =>
+        Promise.resolve<PluginCopyIndex>(
+          unbind ? index : { version: 1, entries: {} },
+        ),
+      platform: 'linux',
+    });
+    const plan = await port.plan({ marketplace: row, rowDeleted: true });
+    if (!plan) throw new Error('Missing copy retirement');
+    return plan;
+  }
+
+  it('publishes the removal through the T03 worker once across same-key replay', async () => {
+    const { store, writes } = writer();
+    const plan = await removal();
+    const publish = (): ReturnType<typeof publishCatalogRetiringCopies> =>
+      publishCatalogRetiringCopies(store, { plan, catalog, expected });
+    const result = await publish();
+    expect(result.token.revision).toBe(2);
+    expect(await publish()).toEqual(result);
+    expect(writes).toEqual(['plugin_cache_index', 'plugins_cache']);
+  });
+
+  it('retains the partial pair outcome on replay and never retries a failed catalog leg', async () => {
+    const { store, writes } = writer((doc) => {
+      if (doc === 'plugins_cache') throw new Error('disk full');
+    });
+    const plan = await removal(false);
+    for (let i = 0; i < 2; i++)
+      await expect(
+        publishCatalogRetiringCopies(store, { plan, catalog, expected }),
+      ).rejects.toMatchObject({
+        payload: {
+          code: 'worker.catalog.cache.writeFailed',
+          details: {
+            token: { revision: 1 },
+            outcomes: [
+              { document: 'plugin_cache_index', state: 'durable' },
+              { document: 'plugins_cache', state: 'not_installed' },
+            ],
+          },
+        },
+      });
+    expect(writes).toEqual(['plugin_cache_index', 'plugins_cache']);
+  });
+
+  it.each([true, false])(
+    'only permits catalog-only fallback for a retirement without a changed binding (unbind %s)',
+    async (unbind) => {
+      const { store, writes } = writer((doc) => {
+        if (doc === 'plugin_cache_index') throw new Error('disk full');
+      });
+      const plan = await removal(unbind);
+      const attempt = publishCatalogRetiringCopies(store, {
+        plan,
+        catalog,
+        expected,
+      });
+      if (unbind) {
+        await expect(attempt).rejects.toMatchObject({
+          payload: { code: 'worker.catalog.cache.writeFailed' },
+        });
+        expect(writes).toEqual(['plugin_cache_index']);
+      } else {
+        await expect(attempt).resolves.toMatchObject({
+          token: { revision: 1 },
+          outcomes: [
+            { document: 'plugin_cache_index', state: 'not_installed' },
+            { document: 'plugins_cache', state: 'durable' },
+          ],
+        });
+        expect(writes).toEqual(['plugin_cache_index', 'plugins_cache']);
+      }
+    },
+  );
+
+  it('uses the post-install fence for an uncertain retirement but refuses a stale observation', async () => {
+    const { store, writes } = writer((doc) => {
+      if (doc === 'plugin_cache_index')
+        throw new StorageOutcomeUnknownError('directory_flush', undefined);
+    });
+    const plan = await removal(false);
+    await expect(
+      publishCatalogRetiringCopies(store, { plan, catalog, expected }),
+    ).resolves.toMatchObject({
+      token: { revision: 2 },
+      outcomes: [
+        { document: 'plugin_cache_index', state: 'installed_uncertain' },
+        { document: 'plugins_cache', state: 'durable' },
+      ],
+    });
+    const other = writer();
+    await expect(
+      publishCatalogRetiringCopies(other.store, {
+        plan,
+        catalog,
+        expected: { ...expected, revision: 1 },
+      }),
+    ).rejects.toMatchObject({
+      payload: { code: 'worker.catalog.cache.stale' },
+    });
+    expect(other.writes).toEqual([]);
+    expect(writes).toEqual(['plugin_cache_index', 'plugins_cache']);
+  });
+
+  it('preserves unknown grace periods and restarts grace only for a newly retired copy', () => {
+    const retired = [
+      { cachePath: '/data/old', retiredAt: '2020-01-01' },
+      { cachePath: '/data/unknown', retiredAt: 'unknown' },
+      { cachePath: '/data/./unknown', retiredAt: '2026-01-01' },
+      { cachePath: '/data/other', retiredAt: '2025-01-01' },
+      { cachePath: '/data/other/', retiredAt: '2024-01-01' },
+    ];
+    const next = retirePluginCopies(
+      { ...index, retired },
+      ['/data/old'],
+      'linux',
+    );
+    expect(next.retired?.[0]?.cachePath).toBe('/data/old');
+    expect(Date.parse(next.retired?.[0]?.retiredAt ?? '')).toBeGreaterThan(
+      Date.parse('2020-01-01'),
+    );
+    expect(next.retired?.slice(1)).toEqual([retired[1], retired[3]]);
+  });
+
+  it('refuses to bind a replacement under a different recorded entry', async () => {
+    const identities = await lookup();
+    expect(() =>
+      planPluginCopyReplacement({
+        index,
+        identities,
+        marketplaceId: 'a',
+        entryName: 'legacy',
+        replacement: binding('/data/new', 'different'),
+        platform: 'linux',
+        isManagedCopy: () => true,
+      }),
+    ).toThrow();
+  });
 });

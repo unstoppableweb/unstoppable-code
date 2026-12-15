@@ -34,6 +34,7 @@ export const MUTATION_FENCE_HOLDS = [
   'splitLock',
   'archive',
   'autoDelete',
+  'dataCleanup',
 ] as const;
 export type MutationFenceHold = (typeof MUTATION_FENCE_HOLDS)[number];
 
@@ -54,12 +55,17 @@ const TARGETS = z
 const EPOCH = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 
 /**
- * The minor schema revision of `core.mutationFence.publish` (protocol rule 5,
- * CAN-4730 E2 2b): revision 2 adds `writes` to the result, and the daemon
- * admits writes only for a set published at revision 2. The daemon
- * advertises it (CAN-7472), and the owner sends it only when advertised.
+ * The minor schema revisions of `core.mutationFence.publish` (protocol rule
+ * 5). Revision 2 (CAN-4730 E2 2b) adds `writes` to the result, and the daemon
+ * admits writes only for a set published at revision 2 or later. Revision 3
+ * (CAN-4167) adds the `dataCleanup` hold, refused below it. The daemon
+ * advertises the latest (CAN-7472); the owner sends the highest revision both
+ * serve, and none to a daemon that advertises neither.
  */
-export const CORE_MUTATION_FENCE_PUBLISH_SCHEMA_REVISION = 2;
+export const CORE_MUTATION_FENCE_WRITES_SCHEMA_REVISION = 2;
+export const CORE_MUTATION_FENCE_DATA_CLEANUP_SCHEMA_REVISION = 3;
+export const CORE_MUTATION_FENCE_PUBLISH_SCHEMA_REVISION =
+  CORE_MUTATION_FENCE_DATA_CLEANUP_SCHEMA_REVISION;
 
 /** The revisions the daemon's fence module serves above version 1. */
 export const CORE_MUTATION_FENCE_SCHEMA_REVISIONS: Readonly<
@@ -68,7 +74,10 @@ export const CORE_MUTATION_FENCE_SCHEMA_REVISIONS: Readonly<
   'core.mutationFence.publish': CORE_MUTATION_FENCE_PUBLISH_SCHEMA_REVISION,
 };
 const REVISION = z
-  .literal(CORE_MUTATION_FENCE_PUBLISH_SCHEMA_REVISION)
+  .literal([
+    CORE_MUTATION_FENCE_WRITES_SCHEMA_REVISION,
+    CORE_MUTATION_FENCE_DATA_CLEANUP_SCHEMA_REVISION,
+  ])
   .optional();
 
 /**

@@ -11,7 +11,10 @@ import type {
   WorkspaceOwnershipUpdate,
 } from '../lib/workspace-persistence';
 import type { WorkspaceOwnerRecord } from '../lib/workspace-ownership';
-import type { withOrganizationAccessLoss } from '../lib/canopy-cloud-account-store';
+import {
+  completeOrganizationAccessLoss,
+  withOrganizationAccessLoss,
+} from '../lib/canopy-cloud-account-store';
 import type { WorkspaceOwnershipChange } from './background-execution-rebinding';
 import { logMainProcessError } from '../lib/main-process-logging';
 
@@ -271,13 +274,9 @@ export function getOrganizationAccessLossService(): OrganizationAccessLossServic
     recordOwner: async (record): Promise<WorkspaceOwnershipUpdate> =>
       (await import('../lib/workspace-ownership')).recordWorkspaceOwner(record),
     withCurrent: async (record, operation) =>
-      (
-        await import('../lib/canopy-cloud-account-store')
-      ).withOrganizationAccessLoss(record, operation),
+      withOrganizationAccessLoss(record, operation),
     complete: async (record): Promise<void> =>
-      (
-        await import('../lib/canopy-cloud-account-store')
-      ).completeOrganizationAccessLoss(record),
+      completeOrganizationAccessLoss(record),
     rebind: async (change): Promise<unknown> =>
       (await import('./background-execution-rebinding'))
         .getBackgroundExecutionContextRebinder()

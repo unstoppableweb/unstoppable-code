@@ -16,7 +16,7 @@ export interface DesktopFilesGuestGate {
 /**
  * Host authentication stays in the existing singleton gate; files are never
  * retained. Only a cloud chat's files, which Canopy Cloud holds, need an
- * account; the shared-container viewer gates itself. Pass
+ * account. Pass
  * `requireAccount: false` for files on this computer, which then always
  * count as `signed-in` while keeping the scope fence.
  */

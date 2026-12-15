@@ -351,6 +351,28 @@ export function usesStampedChatDefault(tab: ChatTab): boolean {
   );
 }
 
+/** The chat state {@link hasUnsentChatDraft} reads. */
+export type UnsentChatDraftState = Pick<
+  ChatState,
+  'tabDrafts' | 'composerTextPresent' | 'worktreeChats'
+>;
+
+/**
+ * Whether any chat holds unsent work: typed text or file references (the
+ * open composer, or a draft kept for another tab) or attachments waiting to
+ * send. An edit that empties a composer drops its tab's kept draft, so a
+ * restored draft the user cleared no longer counts (CAN-10028).
+ */
+export function hasUnsentChatDraft(state: UnsentChatDraftState): boolean {
+  return (
+    Object.keys(state.composerTextPresent).length > 0 ||
+    Object.values(state.tabDrafts).some(draftHasContent) ||
+    Object.values(state.worktreeChats).some((chats) =>
+      chats.tabs.some((tab) => (tab.pendingAttachments?.length ?? 0) > 0),
+    )
+  );
+}
+
 /** Composer state, keyed by tab ID, that {@link isPristineChatTab} reads. */
 export type PristineChatTabComposerState = Pick<
   ChatState,

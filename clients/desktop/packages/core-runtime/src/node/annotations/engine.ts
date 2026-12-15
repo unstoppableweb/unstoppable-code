@@ -22,6 +22,7 @@ import {
 } from './document';
 import {
   keepDamagedAnnotationStateCopy,
+  keepVersionOneAnnotationStateCopy,
   type AnnotationFolderFlush,
   readAnnotationStateBytes,
   readAnnotationStateText,
@@ -50,7 +51,7 @@ export interface FileAnnotationEngineOptions {
    * Admits a write before the state file is read for it, copied or replaced;
    * throws to refuse. The desktop host checks storage ownership here (CAN-4735).
    */
-  admitWrite?(this: void, scope: AnnotationScope): void;
+  admitWrite?(this: void, scope: AnnotationScope): void | Promise<void>;
   /**
    * The version each write saves, and the newest it writes over (default 1).
    * The daemon passes 2 once it owns file_annotations (CAN-4735), so a v1
@@ -155,6 +156,19 @@ function damagedStateError(cause: unknown): CanopyOperationError {
       message:
         "This worktree's file comments could not be read, so they were left unchanged.",
       details: { reason: 'DAMAGED_STATE' },
+      retry: { kind: 'never' },
+    },
+    cause,
+  );
+}
+
+/** No copy of a version 1 file could be kept before its upgrade: nothing was written. */
+function unkeptCopyError(cause: unknown): CanopyOperationError {
+  return new CanopyOperationError(
+    {
+      kind: 'unavailable',
+      message:
+        "This worktree's file comments couldn't be backed up before the change, so they were left unchanged.",
       retry: { kind: 'never' },
     },
     cause,
@@ -310,11 +324,12 @@ export function createFileAnnotationEngine(
    *
    * A v1 file may still hold entries this version can't read. The write
    * goes ahead without them, as it always has, but only once a copy of the
-   * file holds them.
+   * file holds them. A version 1 file a version 2 writer reads comes back as
+   * `upgrading`, its bytes, for the write to copy once the change is accepted.
    */
   const readForWrite = async (
     statePath: string,
-  ): Promise<FileAnnotationsStateV1> => {
+  ): Promise<{ state: FileAnnotationsStateV1; upgrading?: Buffer }> => {
     let bytes: Buffer | null;
     try {
       bytes = await readAnnotationStateBytes(statePath);
@@ -323,12 +338,16 @@ export function createFileAnnotationEngine(
     }
     if (bytes === null) {
       copiedBytes.delete(statePath);
-      return { version: 1, files: [] };
+      return { state: { version: 1, files: [] } };
     }
     const read = readFileAnnotationsState(bytes.toString('utf8'), stateVersion);
+    const upgrading =
+      read.kind === 'ok' && read.storedVersion < stateVersion
+        ? bytes
+        : undefined;
     if (read.kind === 'ok' && read.unreadableEntries === 0) {
       copiedBytes.delete(statePath);
-      return read.state;
+      return { state: read.state, upgrading };
     }
     const copied = await keepCopyOnce(statePath, bytes);
     if (read.kind === 'damaged')
@@ -337,7 +356,7 @@ export function createFileAnnotationEngine(
       throw damagedStateError(
         new Error('Unreadable file annotation entries could not be copied.'),
       );
-    return read.state;
+    return { state: read.state, upgrading };
   };
 
   /** Runs one read-modify-write under the state file's lock. */
@@ -348,11 +367,23 @@ export function createFileAnnotationEngine(
       result: Result;
     },
   ): Promise<Result> => {
-    options.admitWrite?.(scope);
+    await options.admitWrite?.(scope);
     const statePath = options.statePath(scope);
     return withAnnotationStateLock(statePath, async () => {
-      const state = await readForWrite(statePath);
+      const { state, upgrading } = await readForWrite(statePath);
       const { document, result } = change(state);
+      // A version 1 file the owner flip didn't back up (a link repaired since,
+      // a project saved later) is copied aside first, once the change is
+      // accepted, so a refused save leaves no copy.
+      if (upgrading !== undefined)
+        await keepVersionOneAnnotationStateCopy(
+          statePath,
+          upgrading,
+          options.dataRoot(),
+          options.flushDirectory,
+        ).catch((cause: unknown) => {
+          throw unkeptCopyError(cause);
+        });
       try {
         await writeAnnotationStateText(
           statePath,

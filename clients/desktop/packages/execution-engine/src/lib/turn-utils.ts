@@ -12,7 +12,7 @@ import type {
 } from '@canopy/protocol/remote-control/shell';
 import {
   classifyTurnStepOutcome,
-  countRecoveredTurnFailures,
+  findRecoveredTurnFailures,
   turnStepKind,
 } from '@canopy/protocol/remote-control/shell';
 import {
@@ -660,12 +660,22 @@ export function countTurnRecoveredFailures(
   calls: ReadonlyMap<string, TurnStepCall>,
   states: ReadonlyMap<string, TurnOutcomeStep['outcome'] | undefined>,
 ): number {
-  return countRecoveredTurnFailures(
+  return getTurnRecoveredFailureIds(calls, states).size;
+}
+
+/** The ids of the errored `states` a later call of the same kind recovered. */
+export function getTurnRecoveredFailureIds(
+  calls: ReadonlyMap<string, TurnStepCall>,
+  states: ReadonlyMap<string, TurnOutcomeStep['outcome'] | undefined>,
+): Set<string> {
+  const recovered = findRecoveredTurnFailures(
     Array.from(calls, ([toolUseId, call]) => ({
       ...call,
+      toolUseId,
       outcome: states.get(toolUseId),
     })),
   );
+  return new Set(Array.from(recovered, (step) => step.toolUseId));
 }
 
 /** {@link countTurnRecoveredFailures} over the same inputs as {@link computeTurnOutcomes}. */
@@ -772,6 +782,11 @@ export function getTurnOutcomeStepDetails(
   const outcomeById = new Map(
     steps.map((step) => [step.toolUseId, step.outcome]),
   );
+  // A step missing here succeeded (or never answered), as in the states.
+  const recoveredIds = getTurnRecoveredFailureIds(
+    getTurnStepCalls(countedMessages),
+    outcomeById,
+  );
   const calls = new Map<string, ReturnType<typeof getOutcomeStepCall>>();
   for (const message of countedMessages) {
     for (const block of message.blocks) {
@@ -804,6 +819,7 @@ export function getTurnOutcomeStepDetails(
     if (call.result !== undefined) detail.output = call.result.output;
     if (call.result?.interruption !== undefined)
       detail.interruption = call.result.interruption;
+    if (recoveredIds.has(step.toolUseId)) detail.recovered = true;
     return [detail];
   });
 }

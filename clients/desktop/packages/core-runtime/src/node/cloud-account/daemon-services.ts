@@ -15,6 +15,10 @@ import {
   type CloudAiCreditsAvailabilityService,
   type CloudJsonRequest,
 } from './availability';
+import {
+  createCloudAccountMcpConnectionReader,
+  type CloudAccountMcpConnectionReader,
+} from './mcp-connections';
 import { createCloudAccountCustody, type CloudAccountCustody } from './custody';
 import { CLOUD_ACCOUNT_PROBE_TIMEOUT_MS, probeCloudAccount } from './probe';
 import {
@@ -25,6 +29,11 @@ import {
 import { createCloudAccountModule } from './module';
 import { applyCloudAccountHeader } from './authorization';
 import { buildCloudAccountSnapshot } from './snapshot';
+import {
+  createCloudAccountRequestPort,
+  withCloudAccountRejection,
+  type CloudAccountRequestPort,
+} from './request-port';
 import type { RuntimeModule } from '../../kernel/runtime-profile-graph';
 import type { RuntimeService } from '../../kernel/service-container';
 
@@ -74,7 +83,14 @@ export interface DaemonCloudAccountServices {
   readonly authority: CloudAccountAuthority;
   readonly refresher: CloudAccountRefresher;
   readonly availability: CloudAiCreditsAvailabilityService;
+  readonly mcpConnections: CloudAccountMcpConnectionReader;
   readonly broker: DaemonModelBroker;
+  /**
+   * The only path from a daemon handler to Cloud with this account (CAN-6997):
+   * fenced to the credential generation, a 401 evicts it, no credential is
+   * returned. Refuses after `dispose`.
+   */
+  readonly requests: CloudAccountRequestPort;
   /** `core.integration.cloudAccount.*` over this composition. */
   readonly module: RuntimeModule;
   /**
@@ -137,42 +153,47 @@ export function createDaemonCloudAccountServices(
     buildSnapshot: buildCloudAccountSnapshot,
     ...(options.onRefresh ? { onResult: options.onRefresh } : {}),
   });
-  const request: CloudJsonRequest = async ({
-    path,
-    apiKey,
-    headers,
-    signal,
-  }) => {
-    const deadline = AbortSignal.timeout(timeoutMs);
-    const requestHeaders = new Headers({
-      ...headers,
-      Accept: 'application/json',
-    });
-    applyCloudAccountHeader(requestHeaders, apiKey);
-    const response = await fetcher(`${baseUrl()}${path}`, {
-      redirect: 'error',
-      headers: requestHeaders,
-      signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
-    });
-    if (response.status < 200 || response.status > 299) {
-      void response.body?.cancel().catch(() => undefined);
-      return { status: response.status, body: null };
-    }
-    const text = await response.text();
-    let body: unknown = null;
-    if (text.length > 0) {
-      try {
-        body = JSON.parse(text);
-      } catch {
-        body = null;
+  const jsonRequest =
+    (send: typeof fetch): CloudJsonRequest =>
+    async ({ path, apiKey, headers, signal }) => {
+      const deadline = AbortSignal.timeout(timeoutMs);
+      const requestHeaders = new Headers({
+        ...headers,
+        Accept: 'application/json',
+      });
+      applyCloudAccountHeader(requestHeaders, apiKey);
+      const response = await send(`${baseUrl()}${path}`, {
+        redirect: 'error',
+        headers: requestHeaders,
+        signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+      });
+      if (response.status < 200 || response.status > 299) {
+        void response.body?.cancel().catch(() => undefined);
+        return { status: response.status, body: null };
       }
-    }
-    return { status: response.status, body };
-  };
+      const text = await response.text();
+      let body: unknown = null;
+      if (text.length > 0) {
+        try {
+          body = JSON.parse(text);
+        } catch {
+          body = null;
+        }
+      }
+      return { status: response.status, body };
+    };
+  // Availability records its own 401s; the MCP connection reader does not,
+  // so its fetch evicts a rejected generation (CAN-6997).
+  const request = jsonRequest(fetcher);
   const availability = createCloudAiCreditsAvailability({
     authority,
     request,
     organizationNamespace: cloud?.apiNamespace ?? '',
+  });
+  const mcpConnections = createCloudAccountMcpConnectionReader({
+    authority,
+    request: jsonRequest(withCloudAccountRejection(authority, fetcher)),
+    enabled: cloud !== null,
   });
   const broker = createDaemonModelBroker({
     // No app session-failure sink: the daemon has no chat session to mark.
@@ -184,6 +205,14 @@ export function createDaemonCloudAccountServices(
     refreshAccount: async (): Promise<void> => {
       await refresher.refresh();
     },
+  });
+
+  const requestLifetime = new AbortController();
+  const requests = createCloudAccountRequestPort({
+    authority,
+    baseUrl: cloud?.baseUrl ?? null,
+    fetch: fetcher,
+    signal: requestLifetime.signal,
   });
 
   const operations = createCloudAccountModule({
@@ -230,6 +259,8 @@ export function createDaemonCloudAccountServices(
   }
   /** Idempotent: every shutdown path shares one drain and one broker shutdown. */
   function dispose(): Promise<void> {
+    requestLifetime.abort();
+    mcpConnections.clear();
     // A custody read can hold the drain; it must not hold the broker's routes.
     return (disposal ??= Promise.all([drainRefresh(), shutdownBroker()]).then(
       () => undefined,
@@ -256,7 +287,9 @@ export function createDaemonCloudAccountServices(
     authority,
     refresher,
     availability,
+    mcpConnections,
     broker,
+    requests,
     module,
     start,
     dispose,

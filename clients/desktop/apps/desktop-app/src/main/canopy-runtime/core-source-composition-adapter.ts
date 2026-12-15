@@ -38,12 +38,11 @@ function lazyHost(
     promote: async (input, call) => (await host()).promote(input, call),
     renameBranch: async (input, call) =>
       (await host()).renameBranch(input, call),
-    fork: async (input, call) => (await host()).fork(input, call),
   };
 }
 
 /**
- * The keyed source, composition, rename and fork lifecycles (W7b-4) over the
+ * The keyed source, composition and rename lifecycles (W7b-4) over the
  * desktop's Electron boundaries, reached only through the dispatcher's grant
  * check. `dispatcher` runs a wire call's Git effect (`worker.git.*`).
  */

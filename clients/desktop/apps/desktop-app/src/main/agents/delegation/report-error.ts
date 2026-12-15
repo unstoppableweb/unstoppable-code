@@ -2,7 +2,7 @@ import {
   cleanupLogRecord,
   LocalDelegationCleanupError,
 } from '@canopy/desktop-shared/node/delegation/cleanup-diagnostics';
-import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import { logMainProcessWarn } from '../../lib/main-process-logging';
 
 // The runner reports a cleanup failure when it happens; the broker re-reports

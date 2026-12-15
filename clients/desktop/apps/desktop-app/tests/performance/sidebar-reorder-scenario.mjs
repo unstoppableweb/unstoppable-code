@@ -2,6 +2,7 @@ import { expect } from '@playwright/test';
 import {
   seedSidebarReorderWorkspace,
   dragSidebarReorderRow,
+  sidebarReorderRowLabel,
   sidebarReorderRows,
 } from '../electron/sidebarReorderFixture.mjs';
 import { expandCoworkWorkspace } from '../electron/coworkWorkEntryDoneFixture.mjs';
@@ -22,14 +23,9 @@ export async function runSidebarReorder({
   await expandCoworkWorkspace(page, fixture.workspaceId);
   const rows = sidebarReorderRows(page);
   await expect(rows).toHaveCount(11);
-  await page
-    .getByTestId(`sidebar-work-entry-${fixture.ids[0]}`)
-    .locator('p')
-    .first()
-    .click();
-  await expect(
-    page.getByTestId(`sidebar-work-entry-${fixture.ids[0]}`),
-  ).toHaveAttribute('data-sidebar-selected-item', '');
+  const firstRow = page.getByTestId(`sidebar-work-entry-${fixture.ids[0]}`);
+  await (await sidebarReorderRowLabel(firstRow)).click();
+  await expect(firstRow).toHaveAttribute('data-sidebar-selected-item', '');
   await expect
     .poll(() =>
       page.evaluate(() =>
@@ -166,7 +162,7 @@ export async function runSidebarReorder({
           const row = document.querySelector(
             `[data-testid="sidebar-work-entry-${source}"]`,
           );
-          const title = row?.querySelector('p');
+          const title = row?.querySelector('span.truncate-fade, p');
           const rect = title?.getBoundingClientRect();
           return {
             iteration,

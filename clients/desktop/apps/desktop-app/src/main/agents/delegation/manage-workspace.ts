@@ -31,7 +31,7 @@ import {
   validDelegationPath,
 } from '@canopy/desktop-shared/node/delegation/file-access';
 import { assertPrivateDirectoryAcl } from '@canopy/desktop-shared/node/delegation/private-storage';
-import type { AgentSessionOptions } from '../types';
+import type { AgentSessionOptions } from '@canopy/core-runtime/node/agent/session';
 import type { AgentBrokerPort } from '../agent-broker-port';
 import { canonicalDelegationRoot, openDelegationFiles } from './file-process';
 import {

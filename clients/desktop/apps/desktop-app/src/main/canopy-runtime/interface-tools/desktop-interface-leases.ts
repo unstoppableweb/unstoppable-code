@@ -4,7 +4,7 @@ import {
   type CanopyCallerDescriptor,
   type InterfaceToolName,
 } from '@canopy/protocol/canopy-core';
-import { canopyPermissionDeniedError } from '@canopy/core-runtime';
+import { canopyPermissionDeniedError } from '@canopy/core-runtime/runtime/errors';
 import type {
   InterfaceToolCall,
   InterfaceToolCallPort,

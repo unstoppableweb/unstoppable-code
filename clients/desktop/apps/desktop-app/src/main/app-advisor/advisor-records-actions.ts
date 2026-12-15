@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type {
   ArchiveChatGetResult,
   ArchiveContainerListResult,

@@ -8,6 +8,7 @@ import {
 import {
   computePluginShareableRef,
   getShareablePluginRefKey,
+  ownShareRefKeys,
   type ShareablePluginRef,
 } from '@canopy/execution-engine/plugin-refs';
 import {
@@ -54,6 +55,8 @@ export type ResolvedShareTarget =
       kind: 'plugin';
       target: Extract<ShareTarget, { kind: 'plugin' }>;
       pluginRef: ShareablePluginRef;
+      /** Every key an earlier share of it may carry (CAN-10032). */
+      refKeys: readonly string[];
       description: string | null;
       displayName: string;
     };
@@ -132,6 +135,7 @@ export function resolveShareTarget(
       kind: 'plugin',
       target,
       pluginRef,
+      refKeys: ownShareRefKeys(match.plugin, match.marketplace),
       description: match.plugin.description?.trim() || null,
       displayName: match.plugin.displayName?.trim() || match.plugin.name,
     },
@@ -255,11 +259,14 @@ export function shareAudienceForTarget(
   if (inputs.sharedPlugins === null || inputs.accountId === null)
     return { status: 'unknown' };
   const refKey = getShareablePluginRefKey(resolution.resolved.pluginRef);
-  const existing = inputs.sharedPlugins.find(
-    (candidate) =>
-      candidate.refKey === refKey &&
-      candidate.createdBy.id === inputs.accountId,
+  const { refKeys } = resolution.resolved;
+  const own = inputs.sharedPlugins.filter(
+    (candidate) => candidate.createdBy.id === inputs.accountId,
   );
+  // An older share named it by its own name (CAN-10032).
+  const existing =
+    own.find((candidate) => candidate.refKey === refKey) ??
+    own.find((candidate) => refKeys.includes(candidate.refKey));
   if (!existing) return { status: 'unshared' };
   if (existing.publicShare) return { status: 'shared', audience: 'public' };
   if (existing.shareScope === 'team') {

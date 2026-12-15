@@ -22,6 +22,7 @@ import {
   readLocalPipelineAgentStore,
 } from '@canopy/core-runtime/node/pipeline/host/start-setup';
 import type { PipelineAgentModelAliasResolution } from '@canopy/execution-engine/node/pipelines/executor/types';
+import { matchesCodexAppServerSessionFeatures } from '@canopy/execution-engine/node/codex-runtime/app-server-features';
 import {
   isForbiddenCodexSpawnEnvironmentKey,
   sanitizeCodexSpawnEnvironment,
@@ -32,7 +33,7 @@ import {
   findClaudeProjectGitRoot,
   listClaudeAutoLoadedPlugins,
 } from '@canopy/execution-engine/node/plugins/claude-mod-admission';
-import { resolveClaudeModAdmissionContext } from '../agents/claude-mod-admission-launch';
+import { resolveClaudeModAdmissionContext } from '@canopy/desktop-shared/node/claude/claude-mod-admission-launch';
 import type { NativePipelineRouteInspection } from './daemon-pipeline-native-admission';
 import { getDataDir } from '../lib/paths';
 import { getCodexRuntimeService } from '../codex/runtime-service';
@@ -473,8 +474,9 @@ export async function buildNativePipelineStartSetup(input: {
       if (!record(layer) || !record(layer.name)) return decline('codex-layer');
       const source = layer.name;
       if (source.type === 'sessionFlags') {
-        // The runtime adds only this performance flag to our empty configArgs.
-        // Any additional session setting must be classified, not silently trusted.
+        // The runtime's process `-c` flags are the only session settings on
+        // our empty configArgs. Any additional session setting must be
+        // classified, not silently trusted.
         const flags = layer.config;
         if (
           !record(flags) ||
@@ -484,8 +486,7 @@ export async function buildNativePipelineStartSetup(input: {
         if (
           flags.features !== undefined &&
           (!record(flags.features) ||
-            Object.keys(flags.features).length !== 1 ||
-            flags.features.plugin_discovery_prefetch !== false)
+            !matchesCodexAppServerSessionFeatures(flags.features))
         )
           return decline('codex-layer');
         continue;

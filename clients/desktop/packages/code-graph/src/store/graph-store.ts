@@ -277,7 +277,6 @@ export interface CodeGraphDerivedStats {
 // database lifetime and always see current transaction state.
 const HOT_STATEMENTS = {
   fileById: `${FILE_SELECT} WHERE f.id = ?`,
-  symbolById: `${SYMBOL_SELECT} WHERE s.id = ?`,
   symbolByQualifiedName: `${SYMBOL_SELECT} WHERE s.qualified_name = ? AND s.repository_id = ?`,
   symbolsForFile: `${SYMBOL_SELECT} WHERE s.file_id = ? ORDER BY s.byte_start`,
   updateResolution:
@@ -773,11 +772,6 @@ export class CodeGraphStore {
       .map(symbolFromRow);
   }
 
-  public getSymbolById(symbolId: string): CodeGraphSymbolRecord | null {
-    const row = this.prepareHot('symbolById').get(symbolId);
-    return row === undefined ? null : symbolFromRow(row);
-  }
-
   // Full symbol records for a repo's ENTIRE built graph -- unlike
   // `listSymbols` (a narrow qualifiedName/kind/signature/filePath projection
   // built for the before-graph diff), this returns every column
@@ -1243,25 +1237,6 @@ export class CodeGraphStore {
       )
       .all(symbolId, boundedListLimit(limit))
       .map(flowFromRow);
-  }
-
-  // Full symbol records for a community's members, ordered by qualified
-  // name -- reuses `symbolFromRow`/`SYMBOL_SELECT` rather than inventing a
-  // parallel projection, since a community member IS just a symbol.
-  public listCommunityMembers(
-    communityId: string,
-    limit = 100,
-  ): CodeGraphSymbolRecord[] {
-    return this.db
-      .prepare(
-        `${SYMBOL_SELECT}
-         JOIN community_memberships m ON m.symbol_id = s.id
-         WHERE m.community_id = ?
-         ORDER BY s.qualified_name
-         LIMIT ?`,
-      )
-      .all(communityId, boundedListLimit(limit))
-      .map(symbolFromRow);
   }
 
   // Distinct CALLER symbols of `symbolId` whose community differs from

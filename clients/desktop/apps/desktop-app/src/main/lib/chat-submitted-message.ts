@@ -121,26 +121,37 @@ function rewriteInlineFileReferences(
   if (!cwd || fileReferences.length === 0) {
     return text;
   }
-  let result = text;
+  const offsets = inlineFileReferenceOffsets(
+    text,
+    fileReferences.map((reference) => reference.displayPath),
+  );
+  let result = '';
   let cursor = 0;
-  for (const reference of fileReferences) {
-    const newPath = formatFileReferencePath(reference.absolutePath, cwd);
-    if (newPath === reference.displayPath) {
-      const idx = result.indexOf(reference.displayPath, cursor);
-      cursor = idx === -1 ? cursor : idx + reference.displayPath.length;
-      continue;
-    }
-    const idx = result.indexOf(reference.displayPath, cursor);
-    if (idx === -1) {
-      continue;
-    }
-    result =
-      result.slice(0, idx) +
-      newPath +
-      result.slice(idx + reference.displayPath.length);
-    cursor = idx + newPath.length;
+  for (const [index, reference] of fileReferences.entries()) {
+    const offset = offsets[index] ?? -1;
+    if (offset === -1) continue;
+    result +=
+      text.slice(cursor, offset) +
+      formatFileReferencePath(reference.absolutePath, cwd);
+    cursor = offset + reference.displayPath.length;
   }
-  return result;
+  return result + text.slice(cursor);
+}
+
+/**
+ * Where the prompt places each file reference in `text`: the first match of
+ * its display path after the previous match, or -1 when there is none.
+ */
+export function inlineFileReferenceOffsets(
+  text: string,
+  displayPaths: readonly string[],
+): number[] {
+  let cursor = 0;
+  return displayPaths.map((displayPath) => {
+    const offset = text.indexOf(displayPath, cursor);
+    if (offset !== -1) cursor = offset + displayPath.length;
+    return offset;
+  });
 }
 
 /**

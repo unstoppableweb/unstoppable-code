@@ -7,7 +7,7 @@ import {
 import { randomUUID } from 'node:crypto';
 import type { Dirent } from 'node:fs';
 import { readFile, readdir, rename } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import {
   publishW5RootEvidence,
   readW5RootEvidence,
@@ -17,6 +17,7 @@ import {
   type W5RootEvidenceScope,
 } from '@canopy/core-runtime/node/w5/service-history';
 import {
+  createReadOnlyW5BackupContext,
   observeW5LogBeforeWriters,
   w5LogMatchesObservation,
   type W5PreWriterLog,
@@ -36,20 +37,48 @@ import { syncDirectory, writeFileAtomically } from './atomic-file';
 import {
   getDataDir,
   getW5FlipBackupMarkerPath,
+  getWorkspacesRootDir,
   w5RecordReadPaths,
 } from './paths';
 import { isErrnoException, isRecord } from './type-guards';
 import {
   captureW5Backup,
-  desktopW5BackupContext,
-  desktopW5BackupRootScope,
   requireVerifiedW5Backup,
   verifyW5Backup,
+  withW5BackupPlatform,
   W5BackupRefusedError,
   type W5BackupContext,
+  type W5BackupPlatform,
   type W5BackupReadContext,
-} from './w5-backup';
+} from '@canopy/core-runtime/node/w5/backup';
+import { withStorageAdmission } from './w5-storage';
 import type { W5HandoffFailure } from './w5-handoff-store';
+
+/** Desktop main's backup platform: its durable directory sync and admission. */
+const DESKTOP_W5_BACKUP_PLATFORM: W5BackupPlatform = {
+  syncDirectory,
+  admit: withStorageAdmission,
+};
+
+/**
+ * Recovery copies require a canonical root. Retain its identity so protected
+ * bootstrap can refuse replacement or alias retargeting before admission.
+ */
+async function desktopW5BackupRootScope(): Promise<W5RootEvidenceScope> {
+  const dataDir = getDataDir();
+  if (resolve(getWorkspacesRootDir()) !== join(resolve(dataDir), 'workspaces'))
+    throw new W5BackupRefusedError('source-unreadable', 'W5 root projection');
+  try {
+    return await w5RootEvidenceScope(dataDir);
+  } catch (error) {
+    throw new W5BackupRefusedError('source-unreadable', 'data root', error);
+  }
+}
+
+async function desktopW5BackupContext(): Promise<W5BackupReadContext> {
+  const { canonicalDataRoot } = await desktopW5BackupRootScope();
+  return createReadOnlyW5BackupContext(canonicalDataRoot);
+}
 import {
   BACKGROUND_SERVICE_BACKUP_WARNINGS,
   type BackgroundServiceBackupWarning,
@@ -518,9 +547,19 @@ async function captureOnce(
     const context = bootstrapContext ?? (await desktopW5BackupContext());
     scope = await w5RootEvidenceScope(context.dataRoot);
     try {
-      backup = await captureW5Backup(context);
-      commitId = (await requireVerifiedW5Backup(context, backup, 0)).position
-        .commitId;
+      const captured = await withW5BackupPlatform(
+        DESKTOP_W5_BACKUP_PLATFORM,
+        async () => {
+          const path = await captureW5Backup(context);
+          return {
+            path,
+            commitId: (await requireVerifiedW5Backup(context, path, 0)).position
+              .commitId,
+          };
+        },
+      );
+      backup = captured.path;
+      commitId = captured.commitId;
     } catch (error) {
       if (!(error instanceof W5BackupRefusedError)) throw error;
       if (

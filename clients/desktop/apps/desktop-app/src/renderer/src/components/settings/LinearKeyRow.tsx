@@ -4,6 +4,8 @@ import { unknownSecureStorageFailure } from '@/lib/secureStorageNotice';
 import {
   Button,
   Notice,
+  ProviderStatusDot,
+  type ProviderStatusDotTone,
   SettingsMarkLabel,
   StatusLabel,
   TextLink,
@@ -38,10 +40,9 @@ const TOKEN_SAVE_DEBOUNCE_MS = 600;
 let linearTokenWriteQueue: Promise<void> = Promise.resolve();
 
 /**
- * The Linear API key row: the Linear mark and name over its state in words
- * (no status dot), the saved key, and the secure-storage notices. Returns a
- * bare `SettingsRow`, so the caller places it in a group (Connections, the
- * legacy Accounts tab).
+ * The Linear API key row: the Linear mark, name and status dot over its
+ * state in words, the saved key, and the secure-storage notices. Returns a
+ * bare `SettingsRow`, so the caller places it in a group (the Linear tab).
  */
 export function LinearKeyRow(): JSX.Element {
   const [linearValue, setLinearValue] = useState('');
@@ -196,12 +197,17 @@ export function LinearKeyRow(): JSX.Element {
 
   // One status line for the Linear row, like the provider rows beside it:
   // the signed-in account, the key's error, or where to get a key.
+  // The dot waits for the saved key, so it never flashes Not connected.
   let linearHint: ReactNode;
+  let linearTone: ProviderStatusDotTone | null;
   if (linearError) {
     linearHint = 'Your key is not available.';
+    linearTone = 'failed';
   } else if (linearValidating) {
     linearHint = 'Validating API key…';
+    linearTone = 'pending';
   } else if (linearStatus?.authenticated) {
+    linearTone = 'connected';
     // Session replay blocks the account name, not the copy around it.
     linearHint = linearStatus.displayName ? (
       <>
@@ -214,6 +220,7 @@ export function LinearKeyRow(): JSX.Element {
       'API key is valid.'
     );
   } else if (linearStatus) {
+    linearTone = 'failed';
     linearHint = (
       <>
         <StatusLabel>{linearStatus.error || 'Invalid API key.'}</StatusLabel>{' '}
@@ -230,7 +237,8 @@ export function LinearKeyRow(): JSX.Element {
       </>
     );
   } else {
-    linearHint = 'Optional.';
+    linearHint = linearLoaded ? 'Not connected.' : 'Optional.';
+    linearTone = linearLoaded ? 'signed-out' : null;
   }
 
   return (
@@ -241,6 +249,14 @@ export function LinearKeyRow(): JSX.Element {
         <SettingsMarkLabel
           mark={<LinearIcon size="md" className="shrink-0" aria-hidden />}
           title="Linear"
+          status={
+            linearTone ? (
+              <ProviderStatusDot
+                tone={linearTone}
+                data-testid="settings-linear-status"
+              />
+            ) : undefined
+          }
           subtitle={linearHint}
         />
       }

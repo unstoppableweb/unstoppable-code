@@ -1,10 +1,7 @@
-import {
-  EXTRACTED_EARLY_ACCESS_EXPERIMENT_IDS,
-  migrateExtractedLabsChoices,
-} from '@canopy/protocol/experiments';
 import { createHash, createHmac } from 'node:crypto';
 import { MCP_CATALOG_API_VERSION } from '@canopy/protocol/mcp-catalog';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 
 import {
@@ -16,8 +13,14 @@ import {
   registerScenario,
   waitForBarrier,
 } from '../control-plane.mjs';
-import { isSharedContainersCloudApiKey } from '../../sharedContainersCloudFixtureKey.mjs';
 import { AI_GATEWAY_MODEL_CATALOG } from './ai-gateway-catalog.mjs';
+
+// Required, not imported: the core.featureFlag protocol reaches this module
+// too, and Playwright loads that as CommonJS through web-core-wire.ts. An ESM
+// import here would load the same source a second way and empty the lane
+// (CAN-6351).
+const { EXTRACTED_EARLY_ACCESS_EXPERIMENT_IDS, migrateExtractedLabsChoices } =
+  createRequire(import.meta.url)('@canopy/protocol/experiments');
 
 // Canopy Cloud surface for the shared UI-automation mock server.
 //
@@ -58,26 +61,6 @@ const CLOUD_CAPABILITIES = [
   'shared-container-dismissals-v1',
   'shared-container-owner-departures-v1',
 ];
-
-/**
- * Models a Canopy Cloud deployed before recoverable share removal
- * (CAN-4052): `cloud.withholdSharedContainerDismissalsCapability: true` drops
- * `shared-container-dismissals-v1` from every capability list the key reads,
- * so the desktop's unsupported-server fallback can be exercised end to end.
- * `cloud.withholdSharedContainerOwnerDeparturesCapability: true` does the same
- * for a Cloud deployed before owner departure notices (CAN-5120).
- */
-function withoutWithheldCapabilities(capabilities, cloudScenario) {
-  const withheld = new Set([
-    ...(cloudScenario?.withholdSharedContainerDismissalsCapability === true
-      ? ['shared-container-dismissals-v1']
-      : []),
-    ...(cloudScenario?.withholdSharedContainerOwnerDeparturesCapability === true
-      ? ['shared-container-owner-departures-v1']
-      : []),
-  ]);
-  return capabilities.filter((capability) => !withheld.has(capability));
-}
 
 /** The account `/api/v1/<ns>/account` reports unless a scenario renames it. */
 export const CLOUD_ACCOUNT = {
@@ -141,28 +124,6 @@ const SCOPED_LINKS_ORGANIZATION = {
   updatedAt: NOW,
 };
 const SCOPED_LINKS_PIPELINE_ID = '33333333-3333-4333-8333-333333333333';
-const SHARED_CONTAINERS_ORGANIZATION_ID =
-  '77777777-7777-4777-8777-777777777777';
-const SHARED_CONTAINERS_TEAM_ID = '88888888-8888-4888-8888-888888888888';
-
-/**
- * The shared-container fixture organization summary. Its
- * `allowExternalContainerSharing` mirrors the server default (off) unless the
- * scenario sets `sharedContainers.allowExternalContainerSharing: true`, the
- * same knob the shared-container routes read before accepting an email
- * recipient for an organization-owned container.
- */
-function sharedContainersOrganization(scenarioKey) {
-  return {
-    id: SHARED_CONTAINERS_ORGANIZATION_ID,
-    name: 'Shared Containers E2E',
-    allowExternalContainerSharing:
-      getScenario(scenarioKey)?.sharedContainers
-        ?.allowExternalContainerSharing === true,
-    createdAt: NOW,
-    updatedAt: NOW,
-  };
-}
 
 const pipelinePackageUploads = new Map();
 const committedPipelinePackages = new Map();
@@ -3024,13 +2985,7 @@ export async function handleCloudRequest(request, response, url) {
     (pathname === '/.well-known/canopy' ||
       pathname === '/.well-known/unstoppable-code')
   ) {
-    const scenarioKey = keyFromBearer(request);
-    jsonResponse(response, 200, {
-      capabilities: withoutWithheldCapabilities(
-        CLOUD_CAPABILITIES,
-        scenarioKey ? getScenario(scenarioKey).cloud : undefined,
-      ),
-    });
+    jsonResponse(response, 200, { capabilities: CLOUD_CAPABILITIES });
     return true;
   }
 
@@ -3262,36 +3217,12 @@ export async function handleCloudRequest(request, response, url) {
       ...(bearer === ORG_FUNDED_CREDITS_KEY
         ? { organizations: ORG_FUNDED_ORGANIZATIONS }
         : {}),
-      ...(isSharedContainersCloudApiKey(bearer)
-        ? {
-            organizations: [sharedContainersOrganization(scenarioKey)],
-            // Opt-in so existing invite specs keep the Organization default:
-            // `sharedContainers.team: true` puts the account in the fixture
-            // organization's one team (Ada's), enabling the Team audience.
-            ...(getScenario(scenarioKey)?.sharedContainers?.team === true
-              ? {
-                  teams: [
-                    {
-                      id: SHARED_CONTAINERS_TEAM_ID,
-                      name: 'Shared Containers Team',
-                      organization: sharedContainersOrganization(scenarioKey),
-                      createdAt: NOW,
-                      updatedAt: NOW,
-                    },
-                  ],
-                }
-              : {}),
-            orgBillingStates: [
-              {
-                organizationId: SHARED_CONTAINERS_ORGANIZATION_ID,
-                organizationName: 'Shared Containers E2E',
-                teamsEntitled: true,
-              },
-            ],
-          }
-        : {}),
       ...(cloudScenario?.personalModelGateway
         ? { personalModelGateway: cloudScenario.personalModelGateway }
+        : {}),
+      // Every switched-on Personal gateway, the default first (CAN-10011).
+      ...(Array.isArray(cloudScenario?.personalModelGateways)
+        ? { personalModelGateways: cloudScenario.personalModelGateways }
         : {}),
       ...(cloudScenario?.personalModelGatewayConfig
         ? {
@@ -3342,20 +3273,7 @@ export async function handleCloudRequest(request, response, url) {
           }
         : {}),
     };
-    jsonResponse(
-      response,
-      200,
-      cloudScenario?.withholdSharedContainerDismissalsCapability === true ||
-        cloudScenario?.withholdSharedContainerOwnerDeparturesCapability === true
-        ? {
-            ...accountPayload,
-            capabilities: withoutWithheldCapabilities(
-              accountPayload.capabilities ?? CLOUD_CAPABILITIES,
-              cloudScenario,
-            ),
-          }
-        : accountPayload,
-    );
+    jsonResponse(response, 200, accountPayload);
     return true;
   }
 
@@ -3576,14 +3494,9 @@ export async function handleCloudRequest(request, response, url) {
     const bearer = scenarioKey;
     // The Usage tile key resolves to an active paid `Pro` subscription so the
     // tile's native plan chip renders `Pro`.
-    if (
-      bearer === USAGE_AI_CREDITS_TILE_KEY ||
-      isSharedContainersCloudApiKey(bearer)
-    ) {
+    if (bearer === USAGE_AI_CREDITS_TILE_KEY) {
       jsonResponse(response, 200, {
-        plan: isSharedContainersCloudApiKey(bearer)
-          ? { key: 'business', displayName: 'Business' }
-          : { key: 'pro', displayName: 'Pro' },
+        plan: { key: 'pro', displayName: 'Pro' },
         source: 'subscription',
         trial: null,
         capabilities: ['data_sync_control'],

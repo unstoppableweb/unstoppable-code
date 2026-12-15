@@ -1,4 +1,4 @@
-import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import {
   agentActionToolResult,
   createAgentActionSurface,
@@ -132,6 +132,7 @@ export async function desktopAgentActionCall(
       action.type === 'experiments.set_enabled' ||
       action.type === 'inventory_sync.set_enabled' ||
       action.type === 'pipeline.run' ||
+      action.type === 'shared_artifact.publish' ||
       (typeof action.type === 'string' &&
         action.type.startsWith('installed_items.')));
   const scoped =
@@ -174,6 +175,7 @@ export async function desktopAgentActionCall(
       action.type === 'worktree.run_script' ||
       action.type === 'pull_request.review.publish' ||
       action.type === 'shared_artifact.republish' ||
+      action.type === 'shared_artifact.publish' ||
       action.type === 'shared_run.comment.create' ||
       action.type === 'shared_run.comment.reply' ||
       action.type === 'shared_run.comment.update');

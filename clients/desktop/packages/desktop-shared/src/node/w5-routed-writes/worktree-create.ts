@@ -6,6 +6,8 @@ import type { W5CommitLogFileStore } from '@canopy/core-runtime/node/w5/commit-l
 import { createW5KeyedOperationRunner } from '@canopy/core-runtime/node/w5/keyed-operation';
 import { createW5DecisionOnlyRetry } from '@canopy/core-runtime/node/w5/workspace-metadata/retry';
 import { decodeW5WorktreeOutcome } from '@canopy/core-runtime/node/w5/worktree-outcome';
+import { projectW5WorktreeCreationOutcome } from '@canopy/core-runtime/node/w5/stored-outcome-projection';
+import { W5CommitRefusedError } from '@canopy/core-runtime/node/w5/commit-log/errors';
 import type { WorkspaceCreationDiagnostics } from '@canopy/core-runtime/node/w5/commit-log/reservation-diagnostics';
 import {
   newWorktreeId,
@@ -29,6 +31,7 @@ import {
   normalizeWorktree,
 } from '../lib/worktree-cli-reads';
 import { updateCliWorktreeList } from '../lib/worktree-create-records';
+import { workspaceWorktreeCheckoutRootName } from '../lib/worktree-checkout-roots';
 import {
   createWorktreeGit,
   proveFailedWorktreeCreationAbsent,
@@ -75,10 +78,28 @@ export class CliWorktreeCoworkError extends Error {
   }
 }
 
+/**
+ * A key whose create maintenance settled as abandoned (CAN-7263) replays a
+ * refusal, never a worktree. One the stored-outcome projection refuses fails
+ * to decode. Any other saved outcome passes.
+ */
+export function refuseAbandonedWorktreeCreation(
+  workspaceId: string,
+  value: unknown,
+): void {
+  if (!isRecord(value) || value.status !== 'create-abandoned') return;
+  projectW5WorktreeCreationOutcome(value, { workspaceId });
+  throw new W5CommitRefusedError(
+    'create-abandoned',
+    'This create was abandoned and settled; its files were kept. Start a new create.',
+  );
+}
+
 function decodeWorktreeCreationOutcome(
   workspaceId: string,
   value: unknown,
 ): WorktreeData {
+  refuseAbandonedWorktreeCreation(workspaceId, value);
   const normalized = normalizeWorktree(value, workspaceId);
   if (normalized) return normalized;
 
@@ -180,11 +201,12 @@ export function createRoutedCliWorktree(
             );
           const explicitBranch = normalizeBranchName(options.branchName);
           // Use the workspace's checkout root, not an ID-resolved checkout path.
+          // Reading the workspace above reported the root its manifest records.
           const checkoutRoot = join(
             getCanopyDataDir(),
             'workspaces',
             workspace.id,
-            'worktrees',
+            workspaceWorktreeCheckoutRootName(workspace.id),
           );
           const repositoryPaths =
             workspace.type === 'single-repo'

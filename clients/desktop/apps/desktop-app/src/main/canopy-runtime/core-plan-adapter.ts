@@ -2,10 +2,12 @@ import {
   CanopyOperationError,
   canopyCancelledError,
   canopyInternalError,
+} from '@canopy/core-runtime/runtime/errors';
+import {
   type CanopyDispatcherHandlerMap,
   type CanopyDispatcherInstructionHandlerMap,
 } from '@canopy/core-runtime';
-import { KeyedOutcomes } from '@canopy/core-runtime/node/operations';
+import { KeyedOutcomes } from '@canopy/core-runtime/node/operations/keyed-outcomes';
 import type {
   DetectedPlanEntry,
   TrackedPlanData,
@@ -25,6 +27,10 @@ import {
   getPlanInDaemon,
   listPlansInDaemon,
 } from '../lib/daemon-plan-read-route';
+import {
+  scanDetectedPlansOnDaemon,
+  updateDetectedPlanOnDaemon,
+} from '../lib/daemon-plan-detected-write-route';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { isDaemonRoutableCaller } from './daemon-routable-caller';
 import type { DesktopInstructionDefinitions } from './desktop-instruction-definitions';
@@ -35,6 +41,7 @@ import {
 } from './plan-operations';
 import type * as PlanDiagramHost from './plan-diagram-host';
 import {
+  outsideTrackedPlansIpcProjection,
   publishDispatchedPlanChange,
   type DispatchedPlanChange,
 } from './plan-update-publisher';
@@ -46,8 +53,9 @@ import {
  * The `tracked-plans:*` IPC handlers, and Remote Control through them, reach
  * plans only through these operations, but for the import channel's browse
  * branch, whose dialog-picked file has no worktree path. The detected-plan
- * list, scan and update (PR 5b) run over the detected-plans writer. A
- * detected-plan write from another binding reaches every window (PR 7c).
+ * list reads the daemon, and the scan and update run there only: the daemon
+ * is the detected-plans file's only writer (CAN-9910). A detected-plan write
+ * from another binding reaches every window (PR 7c).
  */
 
 type PlanQueryName =
@@ -139,10 +147,21 @@ const desktopPlanDiagrams: PlanDiagramRequests = {
     (await loadDiagramHost()).requestPlanDiagramGeneration(plan, attended),
 };
 
+/** The detected-plan writes, which the daemon serves (CAN-9910). */
+export interface DetectedPlanWrites {
+  scan: typeof scanDetectedPlansOnDaemon;
+  update: typeof updateDetectedPlanOnDaemon;
+}
+
 export interface CorePlanAdapterOptions {
   operations?: DesktopPlanOperations;
   publish?: (change: DispatchedPlanChange) => void;
   diagrams?: PlanDiagramRequests;
+  detectedWrites?: DetectedPlanWrites;
+  /** When a lost reply's worktree reads its list again; tests shorten it. */
+  lateReconcileDelaysMs?: readonly number[];
+  /** How long a fresh read of a worktree's list may hold its announcements. */
+  reconcileReadTimeoutMs?: number;
 }
 
 /**
@@ -158,6 +177,22 @@ function isPersonCaller(caller: CanopyCallerDescriptor): boolean {
   );
 }
 
+/**
+ * When the windows hear a detected list again after a lost reply: a write
+ * the daemon was still running (a scan's checkout probes can take up to
+ * 30 s per repository) commits within these in practice (CAN-9910).
+ */
+const LATE_RECONCILE_DELAYS_MS = [5_000, 60_000] as const;
+
+/**
+ * How long a fresh read of a worktree's list may hold that worktree's
+ * announcements. The daemon's list query carries no deadline, so a read that
+ * never answers would otherwise hold every later write's reply and window
+ * push; past this the read is dropped, nothing is announced for it, and the
+ * next announcement runs (CAN-9910).
+ */
+const RECONCILE_READ_TIMEOUT_MS = 10_000;
+
 /** Whether `kinds` names every diagram kind, which is all this version serves. */
 function namesEveryKind(kinds: readonly string[]): boolean {
   return PLAN_DIAGRAM_KINDS.every((kind) => kinds.includes(kind));
@@ -167,6 +202,12 @@ export function createCorePlanAdapter({
   operations = desktopPlanOperations,
   publish = publishDispatchedPlanChange,
   diagrams = desktopPlanDiagrams,
+  detectedWrites = {
+    scan: scanDetectedPlansOnDaemon,
+    update: updateDetectedPlanOnDaemon,
+  },
+  lateReconcileDelaysMs = LATE_RECONCILE_DELAYS_MS,
+  reconcileReadTimeoutMs = RECONCILE_READ_TIMEOUT_MS,
 }: CorePlanAdapterOptions = {}): CorePlanAdapter {
   // A repeat under the same caller and key answers the first outcome without
   // writing again; a failed attempt may be retried under its key.
@@ -195,7 +236,9 @@ export function createCorePlanAdapter({
   // afresh, so only the recent outcomes a retry could replay are kept. 256
   // covers a same-key retry's window with room: the relay admits 32 calls per
   // window, and the banner sends every pending dismissal at once, so many
-  // other detected writes can commit before a lost reply's retry lands.
+  // other detected writes can commit before a lost reply's retry lands. A
+  // replay here answers without announcing the change again; the daemon keys
+  // the write itself, so a retry this process did not keep replays there.
   // shortcut: a count cap, not a byte budget; CAN-7633 adds one for all writes.
   const detectedScans = new KeyedOutcomes<{
     detected: DetectedPlan[];
@@ -206,6 +249,169 @@ export function createCorePlanAdapter({
     forget,
     max: 256,
   });
+  type DetectedScope = { projectId: string; worktreeId: string };
+  // The writes whose outcome is uncertain: sent, then their reply lost or
+  // their lease fenced. A same-key retry may replay a list the daemon kept
+  // from before later writes, so the windows never hear a replay; they hear
+  // the list as it is now. A key stays until a retry of it succeeds.
+  // Bounded as the replays are (CAN-9910).
+  const uncertain = new Set<string>();
+  const uncertainKey = (
+    operation: 'scan' | 'update',
+    context: {
+      caller: { principalId: string };
+      metadata: { idempotencyKey?: string };
+    },
+  ): string | undefined =>
+    context.metadata.idempotencyKey === undefined
+      ? undefined
+      : `${operation}\0${context.caller.principalId}\0${context.metadata.idempotencyKey}`;
+  const scopeKey = (scope: DetectedScope): string =>
+    `${scope.projectId}\0${scope.worktreeId}`;
+  // Each list announced, numbered, and per worktree the last one: a write
+  // whose worktree heard another list after the write was sent may answer a
+  // list older than that one, so its windows hear the list as it is now
+  // instead (CAN-9910). A worktree dropped from the bounded map counts as
+  // announced at the latest number dropped, which only costs a fresh read.
+  let announcedCount = 0;
+  let forgottenAnnouncement = 0;
+  const lastAnnouncement = new Map<string, number>();
+  const noteAnnounced = (key: string): void => {
+    announcedCount += 1;
+    lastAnnouncement.delete(key);
+    lastAnnouncement.set(key, announcedCount);
+    if (lastAnnouncement.size > 1_024)
+      for (const [oldest, at] of lastAnnouncement) {
+        lastAnnouncement.delete(oldest);
+        forgottenAnnouncement = Math.max(forgottenAnnouncement, at);
+        break;
+      }
+  };
+  const announcedSince = (key: string, since: number): boolean =>
+    (lastAnnouncement.get(key) ?? forgottenAnnouncement) > since;
+  // Each worktree's announcements run one at a time, in the order the
+  // writes settle, so a fresh read never lands after a newer write's list.
+  const announcing = new Map<string, Promise<void>>();
+  function inOrder(
+    scope: DetectedScope,
+    task: () => Promise<void>,
+  ): Promise<void> {
+    const key = scopeKey(scope);
+    const next = (announcing.get(key) ?? Promise.resolve())
+      .then(task)
+      .catch(() => undefined);
+    announcing.set(key, next);
+    void next.then(() => {
+      if (announcing.get(key) === next) announcing.delete(key);
+    });
+    return next;
+  }
+  /**
+   * The worktree's list as it is now, or a refusal once the read has run
+   * past its bound; a late answer is dropped, never announced. The bound
+   * also aborts the read, so its daemon request is released, not left
+   * pending until the session closes.
+   */
+  async function readCurrent(
+    scope: DetectedScope,
+  ): Promise<DetectedPlanEntry[]> {
+    const bound = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        // Settled first, so the abort's own refusal never answers instead.
+        reject(new Error('The detected-plan list read timed out.'));
+        bound.abort();
+      }, reconcileReadTimeoutMs);
+      timer.unref?.();
+    });
+    try {
+      return await Promise.race([
+        operations.detectedList(scope, { signal: bound.signal }),
+        expired,
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  /**
+   * Announces the list as it is now to every window; nothing is announced
+   * if it can't be read in time. Runs inside the worktree's turn.
+   */
+  async function announceCurrent(scope: DetectedScope): Promise<void> {
+    const entries = portableDetected(scope, await readCurrent(scope));
+    noteAnnounced(scopeKey(scope));
+    // The channel that asked pushes only a write it answered, so the
+    // current list reaches every window from here.
+    outsideTrackedPlansIpcProjection(() => {
+      publish({ kind: 'detected', scope, entries });
+    });
+  }
+  /**
+   * Announces a committed write's list, sent when `since` was the latest
+   * announcement. If the worktree heard another list after that, this reply
+   * may be older than it, so the windows hear the list as it is now.
+   */
+  const announce = (
+    scope: DetectedScope,
+    entries: DetectedPlan[],
+    since: number,
+  ): Promise<void> =>
+    inOrder(scope, async () => {
+      const key = scopeKey(scope);
+      if (announcedSince(key, since)) {
+        await announceCurrent(scope);
+        return;
+      }
+      noteAnnounced(key);
+      publish({ kind: 'detected', scope, entries });
+    });
+  /** The list as it is now; nothing is announced if it can't be read. */
+  const reconcile = (scope: DetectedScope): Promise<void> =>
+    inOrder(scope, () => announceCurrent(scope));
+  /**
+   * After a lost reply the daemon may still be running the write (a scan's
+   * checkout probes), so the list is read again later too: a write that
+   * commits after the first read still reaches the windows.
+   */
+  const reconcileLater = (scope: DetectedScope): void => {
+    for (const delay of lateReconcileDelaysMs)
+      setTimeout(() => {
+        void reconcile(scope);
+      }, delay).unref();
+  };
+  /** Runs a routed write; an uncertain outcome reconciles the windows. */
+  async function routed<T>(
+    scope: DetectedScope,
+    key: string | undefined,
+    send: () => Promise<T>,
+  ): Promise<{ result: T; wasUncertain: boolean }> {
+    try {
+      const result = await send();
+      const wasUncertain = key !== undefined && uncertain.delete(key);
+      return { result, wasUncertain };
+    } catch (error) {
+      if (
+        error instanceof CanopyOperationError &&
+        error.payload.retry.kind === 'same_idempotency_key'
+      ) {
+        if (key !== undefined) {
+          uncertain.delete(key);
+          uncertain.add(key);
+          if (uncertain.size > 256)
+            for (const oldest of uncertain) {
+              uncertain.delete(oldest);
+              break;
+            }
+        }
+        // The write may have landed: the windows hear what is saved now,
+        // and again once a write still running would have committed.
+        void reconcile(scope);
+        reconcileLater(scope);
+      }
+      throw error;
+    }
+  }
   const diagramRequests = new KeyedOutcomes<{
     status: 'started' | 'queued' | 'missing';
     revision?: number;
@@ -325,39 +531,46 @@ export function createCorePlanAdapter({
           publish({ kind: 'upserted', scope: params.scope, plan: stored });
           return { plan };
         }),
+      // Sent with the caller's key bound to its principal, so a same-key
+      // retry this process no longer keeps answers the first outcome there.
       'core.plan.detected.scan': (params, context) =>
         detectedScans.run(context, params, async () => {
-          const { entries, newlyDetected } = await operations.detectedScan({
-            ...params.scope,
-            chatId: params.chatId,
-            candidatePaths: params.candidatePaths,
-          });
-          const detected = portableDetected(params.scope, entries);
-          if (newlyDetected.length > 0)
-            publish({
-              kind: 'detected',
-              scope: params.scope,
-              entries: detected,
-            });
-          return {
-            detected,
-            newlyDetected: portableDetected(params.scope, newlyDetected),
-          };
+          const since = announcedCount;
+          const { result: scanned, wasUncertain } = await routed(
+            params.scope,
+            uncertainKey('scan', context),
+            () =>
+              detectedWrites.scan(
+                params,
+                context.caller,
+                context.metadata.idempotencyKey,
+                context.signal,
+                context.metadata.deadlineAt,
+              ),
+          );
+          if (wasUncertain) await reconcile(params.scope);
+          else if (scanned.newlyDetected.length > 0)
+            await announce(params.scope, scanned.detected, since);
+          return scanned;
         }),
       'core.plan.detected.update': (params, context) =>
         detectedUpdates.run(context, params, async () => {
-          const detected = portableDetected(
+          const since = announcedCount;
+          const { result: updated, wasUncertain } = await routed(
             params.scope,
-            await operations.detectedUpdate({
-              ...params.scope,
-              entryId: params.entryId,
-              status: params.status,
-              bannerSeen: params.bannerSeen,
-              importedPlanId: params.importedPlanId,
-            }),
+            uncertainKey('update', context),
+            () =>
+              detectedWrites.update(
+                params,
+                context.caller,
+                context.metadata.idempotencyKey,
+                context.signal,
+                context.metadata.deadlineAt,
+              ),
           );
-          publish({ kind: 'detected', scope: params.scope, entries: detected });
-          return { detected };
+          if (wasUncertain) await reconcile(params.scope);
+          else await announce(params.scope, updated.detected, since);
+          return updated;
         }),
       'core.plan.diagram.generate': (params, context) =>
         diagramRequests.run(context, params, async () => {

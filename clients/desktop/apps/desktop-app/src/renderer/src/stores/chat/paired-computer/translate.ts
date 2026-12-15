@@ -9,6 +9,7 @@ import {
 } from '@canopy/protocol/remote-control/channels';
 import {
   isDeliveryEditToken,
+  isQueuedMessageSteerRefusal,
   type RemoteControlChatTabPluginSelections,
 } from '@canopy/protocol/remote-control/shell';
 import {
@@ -1231,6 +1232,14 @@ function sanitizePairedQueuedMessage(
   for (const key of PAIRED_QUEUED_MESSAGE_OPTIONAL_KEYS) {
     copyOwnField(entry, sanitized, key);
   }
+  // A paired computer's code joins only from the closed set, beside the
+  // reason it explains (CAN-9857).
+  if (
+    sanitized.waitingReason === 'steer_unavailable' &&
+    isQueuedMessageSteerRefusal(entry.steerRefusal)
+  ) {
+    sanitized.steerRefusal = entry.steerRefusal;
+  }
   return sanitized;
 }
 
@@ -1557,6 +1566,22 @@ function sanitizePairedApprovalFileChange(
   };
 }
 
+/** An app-action card's Details rows, kept only in the protocol's shape. */
+function pairedApprovalFacts(facts: unknown): {
+  facts?: { label: string; value: string }[];
+} {
+  if (!Array.isArray(facts) || facts.length > 10) return {};
+  const kept: { label: string; value: string }[] = [];
+  for (const fact of facts) {
+    if (typeof fact !== 'object' || fact === null) return {};
+    const label: unknown = Reflect.get(fact, 'label');
+    const value: unknown = Reflect.get(fact, 'value');
+    if (typeof label !== 'string' || typeof value !== 'string') return {};
+    kept.push({ label, value });
+  }
+  return kept.length === 0 ? {} : { facts: kept };
+}
+
 function sanitizePairedApprovalDetails(
   details: ApprovalRequestDetails,
 ): ApprovalRequestDetails {
@@ -1613,6 +1638,10 @@ function sanitizePairedApprovalDetails(
           ? { inputSummary: details.inputSummary }
           : {}),
         ...(details.reason !== undefined ? { reason: details.reason } : {}),
+        ...(details.presentation === 'app-action'
+          ? { presentation: 'app-action' }
+          : {}),
+        ...pairedApprovalFacts(details.facts),
       };
     case 'browser-upload':
       return {

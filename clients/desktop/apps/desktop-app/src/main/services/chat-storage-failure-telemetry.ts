@@ -1,4 +1,4 @@
-import { failDesktopOperation } from '@canopy/desktop-instrumentation/electron/main';
+import { failDesktopOperation } from '@canopy/desktop-instrumentation/node';
 import { logMainProcessError } from '../lib/main-process-logging';
 import {
   chatFormat4FailureReason,

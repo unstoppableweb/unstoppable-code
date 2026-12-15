@@ -493,33 +493,6 @@ async function projectIndexedWorkspace(
   );
 }
 
-/**
- * The `core.workspace.get` projection of one workspace, without a read view
- * or a revision, or null when the index has no such workspace: what
- * `core.workspace.update` answers (W7a, DM-2). Inside a W5 decision's scope
- * the reads see the files it staged.
- */
-export async function readDecidedCoreWorkspace(
-  workspaceId: string,
-): Promise<CoreWorkspace | null> {
-  const services = {
-    readWorkspaceIndexEntry,
-    readWorkspaceIndexEntryDetailed,
-    readWorkspaceConfig,
-    readWorkspaceConfigDetailed,
-    readEffectiveWorkspaceConfig,
-  };
-  const indexRead = await readIndexEntry(services, workspaceId);
-  if (!indexRead) return null;
-  return (
-    await projectIndexedWorkspace(
-      services,
-      indexRead,
-      await readConfig(services, workspaceId),
-    )
-  ).item;
-}
-
 // Client reads never persist removal cleanup (RR1); list writes do.
 export function defaultCoreWorkspaceReadServices(): CoreWorkspaceReadServices {
   return {

@@ -33,8 +33,12 @@ import {
   type EditableSharedCollection,
 } from '@/lib/sharedCollections';
 import {
+  currentShareLink,
+  useOpenedShareLink,
   missingRemoteShareCanBeRecreated,
   readSharedResourceErrorStatus,
+  writtenShareLinkOf,
+  type WrittenShareLink,
 } from '@/lib/sharedResourceErrors';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import {
@@ -161,6 +165,10 @@ export function ShareCollectionModal({
   const [localVersion, setLocalVersion] = useState<string | null>(null);
   const versionRead = useRef(0);
   const pendingShared = useRef<{ detail: SharedCollectionDetail } | null>(null);
+  // The last share this dialog wrote (CAN-10116); `collection.remote` keeps
+  // the link the dialog opened with.
+  const writtenLink = useRef<WrittenShareLink | null>(null);
+  const openedLink = useOpenedShareLink(collection.remote);
 
   const loadExistingShare = useCallback(
     async (assertCurrent?: () => void) => {
@@ -176,11 +184,14 @@ export function ShareCollectionModal({
       setRemoteDetail(null);
       assertCurrent?.();
       setRemoteLink(null);
-      if (!collection.remote?.remoteId) return { status: 'ready' } as const;
+      const link = currentShareLink(
+        writtenLink.current,
+        collection.id,
+        openedLink,
+      );
+      if (!link?.remoteId) return { status: 'ready' } as const;
       try {
-        const detail = await window.collections.getShared(
-          collection.remote.remoteId,
-        );
+        const detail = await window.collections.getShared(link.remoteId);
         assertCurrent?.();
         setRemoteDetail(detail);
         const refreshedLink = await collectionLinks.linkFromDetail(detail);
@@ -192,7 +203,7 @@ export function ShareCollectionModal({
       } catch (error: unknown) {
         if (
           readSharedResourceErrorStatus(error) === 404 &&
-          (await missingRemoteShareCanBeRecreated(collection.remote.accountId))
+          (await missingRemoteShareCanBeRecreated(link.accountId))
         ) {
           return { status: 'ready' } as const;
         }
@@ -201,9 +212,9 @@ export function ShareCollectionModal({
     },
     [
       reconciliationRevision,
+      collection.id,
       collection.mcpServers.length,
-      collection.remote?.accountId,
-      collection.remote?.remoteId,
+      openedLink,
     ],
   );
 
@@ -224,10 +235,7 @@ export function ShareCollectionModal({
           skillsResult.success && skillsResult.data ? skillsResult.data : [];
         const marketplaces =
           marketplacesResult.success && marketplacesResult.data
-            ? marketplacesResult.data.marketplaces.map((marketplace) => ({
-                id: marketplace.id,
-                sourceUrl: marketplace.sourceUrl,
-              }))
+            ? marketplacesResult.data.marketplaces
             : [];
         const { editable }: { editable: EditableSharedCollection } =
           convertLocalCollectionToEditable({
@@ -325,37 +333,58 @@ export function ShareCollectionModal({
 
           setRemoteLink(refreshedLink);
         }
+        const link = currentShareLink(
+          writtenLink.current,
+          collection.id,
+          openedLink,
+        );
+        // Main links the collection to every share it writes, naming its
+        // creator, before it replies.
+        const recordWritten = (
+          written: SharedCollectionDetail,
+        ): SharedCollectionDetail => {
+          writtenLink.current = writtenShareLinkOf(
+            collection.id,
+            written,
+            written.createdBy.id,
+          );
+          return written;
+        };
         let detail: SharedCollectionDetail;
-        if (collection.remote) {
+        if (link) {
           try {
             input.assertAllowed?.();
-            detail = unwrapShareOperationResult(
-              await window.collections.updateShared({
-                collectionId: collection.remote.remoteId,
-                expectedContentHash:
-                  remoteDetail?.contentHash ?? collection.remote.contentHash,
-                ...request,
-              }),
+            detail = recordWritten(
+              unwrapShareOperationResult(
+                await window.collections.updateShared({
+                  collectionId: link.remoteId,
+                  expectedContentHash:
+                    remoteDetail?.contentHash ?? link.contentHash,
+                  ...request,
+                }),
+              ),
             );
           } catch (error: unknown) {
             const status = readSharedResourceErrorStatus(error);
             if (status === 409) throw new ShareConflictError();
             if (
               status !== 404 ||
-              !(await missingRemoteShareCanBeRecreated(
-                collection.remote.accountId,
-              ))
+              !(await missingRemoteShareCanBeRecreated(link.accountId))
             )
               throw error;
             input.assertAllowed?.();
-            detail = unwrapShareOperationResult(
-              await window.collections.createShared(request),
+            detail = recordWritten(
+              unwrapShareOperationResult(
+                await window.collections.createShared(request),
+              ),
             );
           }
         } else {
           input.assertAllowed?.();
-          detail = unwrapShareOperationResult(
-            await window.collections.createShared(request),
+          detail = recordWritten(
+            unwrapShareOperationResult(
+              await window.collections.createShared(request),
+            ),
           );
         }
 
@@ -409,7 +438,7 @@ export function ShareCollectionModal({
         throw error;
       }
     },
-    [collection, remoteDetail],
+    [collection, openedLink, remoteDetail],
   );
 
   const retryPublicLink = useCallback(

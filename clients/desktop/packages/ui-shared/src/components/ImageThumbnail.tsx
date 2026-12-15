@@ -9,7 +9,7 @@ const PHOTO_EDGE_CLASS =
 const VARIANT_CLASS = {
   'attachment-preview': `max-h-50 max-w-full rounded object-contain ${PHOTO_EDGE_CLASS}`,
   'tool-image': `max-h-80 max-w-full rounded-md object-contain ${PHOTO_EDGE_CLASS}`,
-  'generated-image': `max-h-[70vh] max-w-full self-start rounded-lg object-contain ${PHOTO_EDGE_CLASS}`,
+  'generated-image': `max-h-[70vh] max-w-full self-start rounded-xl object-contain ${PHOTO_EDGE_CLASS}`,
   'menu-icon': 'h-4 w-4 rounded object-contain',
   'terminal-icon': 'h-6 w-6 rounded object-contain',
   'terminal-option': 'h-7 w-7 shrink-0 rounded object-contain',

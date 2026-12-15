@@ -1,5 +1,8 @@
+import { canopyPermissionDeniedError } from '@canopy/core-runtime';
+import type { AgentSessionEventHub } from '@canopy/core-runtime/node/agent/session-events';
 import { WORKER_GIT_FACT_QUERY_DEFINITIONS } from '@canopy/protocol/canopy-core';
 import { createWorkerGitFactsHandlers } from '@canopy/core-runtime/node/git';
+import { createCoreReviewReadModule } from '@canopy/core-runtime/node/review/daemon-review-reads';
 import { WORKER_GIT_WORKTREE_WRITE_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core';
 import { createWorkerGitWorktreeWriteHandlers } from '@canopy/core-runtime/node/git';
 import {
@@ -46,6 +49,10 @@ import {
 import {
   createWorkerGitBranchListHandlers,
   createWorkerGitBranchWriteHandlers,
+  createWorkerGitCheckoutWriteHandlers,
+  createWorkerGitRepoShadowHandlers,
+  createCoreRepoShadowPinHandlers,
+  type WorkerGitRepoShadowHost,
   createWorkerGitDiffHandlers,
   createWorkerGitExecutableHandlers,
   createWorkerGitRemoteHandlers,
@@ -62,6 +69,8 @@ import {
   type CanopyInMemoryFramedPairOptions,
 } from '@canopy/core-transport';
 import {
+  WORKER_FILESYSTEM_DIRECTORY_CREATE_BRIDGE_ORIGIN_REVISION,
+  WORKER_FILESYSTEM_FILE_WRITE_BRIDGE_ORIGIN_REVISION,
   WORKER_FILESYSTEM_FILE_READ_MAX_RESULT_BYTES,
   WORKER_FILESYSTEM_QUERY_DEFINITIONS,
   WORKER_FILESYSTEM_WRITE_INSTRUCTION_DEFINITIONS,
@@ -70,14 +79,26 @@ import {
   WORKER_FILESYSTEM_SEARCH_MAX_RESULT_BYTES,
   WORKER_GIT_BRANCH_REF_INSTRUCTION_DEFINITIONS,
   WORKER_GIT_BRANCH_WRITE_INSTRUCTION_DEFINITIONS,
+  WORKER_GIT_CHECKOUT_WRITE_INSTRUCTION_DEFINITIONS,
+  WORKER_GIT_REPO_SHADOW_INSTRUCTION_DEFINITIONS,
+  CORE_REPO_SHADOW_PIN_INSTRUCTION_DEFINITIONS,
   WORKER_GIT_DIFF_QUERY_DEFINITIONS,
   WORKER_GIT_EXECUTABLE_QUERY_DEFINITIONS,
+  WORKER_AGENT_GRANTS,
+  SESSION_EVENTS_OWNER,
+  WORKER_AGENT_SESSION_EVENT_STREAM_DEFINITIONS,
+  WORKER_AGENT_SUBAGENT_CONTROL_GRANTS,
   WORKER_GIT_GRANTS,
   WORKER_GIT_QUERY_DEFINITIONS,
   WORKER_GIT_REMOTE_QUERY_DEFINITIONS,
   WORKER_GIT_SYNC_WRITE_INSTRUCTION_DEFINITIONS,
   WORKER_GIT_COMMIT_PUSH_INSTRUCTION_DEFINITIONS,
+  WORKER_GIT_BRANCH_LIST_SCHEMA_REVISION,
+  WorkerGitBranchListParamsSchema,
   WORKER_GIT_COMMIT_SCHEMA_REVISION,
+  WORKER_GIT_EXECUTABLE_SCHEMA_REVISION,
+  WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION,
+  WORKER_GIT_CHECKOUT_FILE_REVERT_SCHEMA_REVISION,
   WORKER_GIT_MERGE_INSTRUCTION_DEFINITIONS,
   WORKER_GIT_WORKTREE_HEALTH_QUERY_DEFINITIONS,
   WORKER_CODE_GRAPH_GRANTS,
@@ -87,7 +108,9 @@ import {
   PIPELINE_DEFINITION_IMPORT_GRANTS,
   OPERATION_LEDGER_OWNER_GRANTS,
   WORKER_TERMINAL_GRANTS,
+  WORKER_CATALOG_CACHE_GRANTS,
   WORKER_OPERATION_RECEIPT_INSTRUCTION_DEFINITIONS,
+  ANTIGRAVITY_RUNTIME_GRANT,
   WORKER_OPERATION_RECEIPT_QUERY_DEFINITIONS,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
@@ -157,6 +180,9 @@ export const DAEMON_PEER_SCOPED_IDEMPOTENCY: ReadonlySet<string> = new Set([
   'worker.filesystem.entry.copy',
   'worker.filesystem.entry.move',
   'worker.filesystem.entry.delete',
+  'worker.agent.subagent.interrupt',
+  'worker.catalog.cache.publish',
+  'worker.catalog.cache.publishPair',
 ]);
 
 /**
@@ -226,6 +252,8 @@ export interface CanopyDaemonFilesystemOptions {
   readonly entryTransferIo?: FilesystemEntryTransferIo;
   /** Resolves the selected scope and its trusted owner on every request. */
   readonly resolveScope: FilesystemScopeResolver;
+  /** The data root's `file.write` lock folder, shared with desktop main. */
+  readonly fileWriteLockDirectory?: string;
   readonly watch?: DaemonFilesystemWatchOptions;
   /** Per-request indexing policy and Git ignore inputs for directory reads and searches. */
   readonly directoryInputs: ReadOnlyDirectoryInputs;
@@ -244,10 +272,14 @@ export function createDaemonFilesystemModule({
   trash,
   entryDeleteIo,
   entryTransferIo,
+  fileWriteLockDirectory,
 }: CanopyDaemonFilesystemOptions): RuntimeModule {
   // Paused search walks behind this module's cursors, for every peer.
   const searches = createFilesystemSearchEngine();
-  const writeHost = createDaemonFilesystemWriteHost(resolveScope);
+  const writeHost = createDaemonFilesystemWriteHost(
+    resolveScope,
+    fileWriteLockDirectory,
+  );
   const host = createDaemonEntryMutationHost({
     resolveScope,
     os,
@@ -349,11 +381,34 @@ export function createDaemonFilesystemModule({
             ...(entryTransferIo && { io: entryTransferIo }),
           }),
         'worker.filesystem.file.write': (params, { signal }) =>
-          writeFilesystemFile(params, { host: writeHost, signal }),
+          writeFilesystemFile(params, {
+            host: params.createOnly
+              ? writeHost
+              : createDaemonFilesystemWriteHost(
+                  resolveScope,
+                  fileWriteLockDirectory,
+                  params.scope,
+                ),
+            signal,
+          }),
         'worker.filesystem.directory.create': (params, { signal }) =>
           createFilesystemDirectory(params, { host: writeHost, signal }),
       },
     },
+    // CAN-9912: replaces take the data root's lock that desktop main shares,
+    // so main may route its text saves here. Without the lock, main keeps
+    // them. Revision 3 adds the paired-device origin the instruction guard
+    // admits (git-bridge-admission.ts), so main may send a paired
+    // controller's saves and creates here too; without the lock it sends
+    // none of them.
+    ...(fileWriteLockDirectory !== undefined && {
+      schemaRevisions: {
+        'worker.filesystem.file.write':
+          WORKER_FILESYSTEM_FILE_WRITE_BRIDGE_ORIGIN_REVISION,
+        'worker.filesystem.directory.create':
+          WORKER_FILESYSTEM_DIRECTORY_CREATE_BRIDGE_ORIGIN_REVISION,
+      },
+    }),
   });
 }
 
@@ -376,7 +431,24 @@ export const DAEMON_GIT_INSTRUCTION_DEFINITIONS = {
   ...WORKER_GIT_COMMIT_PUSH_INSTRUCTION_DEFINITIONS,
   ...WORKER_GIT_MERGE_INSTRUCTION_DEFINITIONS,
   ...WORKER_GIT_WORKTREE_WRITE_INSTRUCTION_DEFINITIONS,
+  ...WORKER_GIT_CHECKOUT_WRITE_INSTRUCTION_DEFINITIONS,
+  // CAN-9912: the repository shadow single writer and its leases.
+  ...WORKER_GIT_REPO_SHADOW_INSTRUCTION_DEFINITIONS,
 };
+
+/** The `worker.git` revisions above version 1 the bundled module serves (protocol rule 5). */
+const DAEMON_GIT_SCHEMA_REVISIONS: Readonly<Record<string, number>> =
+  Object.freeze({
+    // CAN-4731: a routed commit returns its new head.
+    'worker.git.commit': WORKER_GIT_COMMIT_SCHEMA_REVISION,
+    // CAN-9905: executable status carries the selected Git's path and message.
+    'worker.git.executable.get': WORKER_GIT_EXECUTABLE_SCHEMA_REVISION,
+    // CAN-9221: the recorded host serves worktree create's add modes.
+    'worker.git.worktree.add': WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION,
+    // CAN-9912: a file revert may name the paired device it was sent for.
+    'worker.git.checkout.file.revert':
+      WORKER_GIT_CHECKOUT_FILE_REVERT_SCHEMA_REVISION,
+  });
 
 /**
  * The `worker.git.*` partition over the Files module's Git read and write
@@ -386,7 +458,8 @@ export const DAEMON_GIT_INSTRUCTION_DEFINITIONS = {
  * mutation fence first; `worker.git.diff.get` serves changed files only
  * (CAN-4103).
  * The worktree add/remove/prune instructions need
- * `worker.git.worktree.write` instead, which no daemon caller holds (CAN-7197).
+ * `worker.git.worktree.write` instead (CAN-7197), which only the desktop's
+ * proven peer holds, for worktree create's add (CAN-9221).
  */
 export function createDaemonGitModule(
   hosts: RecordedWorkerGitHosts,
@@ -404,7 +477,9 @@ export function createDaemonGitModule(
       queries: {
         ...createWorkerGitBranchListHandlers(hosts.branchList),
         ...createWorkerGitFactsHandlers(hosts.facts),
-        ...createWorkerGitExecutableHandlers(hosts.executable),
+        ...createWorkerGitExecutableHandlers(hosts.executable, {
+          executableRevision: WORKER_GIT_EXECUTABLE_SCHEMA_REVISION,
+        }),
         ...createWorkerGitRemoteHandlers(hosts.remote),
         ...createWorkerGitWorktreeHealthHandlers(hosts.worktreeHealth),
         ...createWorkerGitDiffHandlers(hosts.diff),
@@ -417,11 +492,40 @@ export function createDaemonGitModule(
         }),
         ...createWorkerGitMergeHandlers(hosts.mergeWrite),
         ...createWorkerGitWorktreeWriteHandlers(hosts.worktreeWrite),
+        ...createWorkerGitCheckoutWriteHandlers(hosts.checkoutWrite),
+        ...createWorkerGitRepoShadowHandlers(hosts.repoShadow),
       },
     },
-    // CAN-4731: a routed commit returns its new head (protocol rule 5).
     schemaRevisions: {
-      'worker.git.commit': WORKER_GIT_COMMIT_SCHEMA_REVISION,
+      ...DAEMON_GIT_SCHEMA_REVISIONS,
+      ...(hosts.branchList.remoteDefaultEffect && {
+        'worker.git.branch.list': WORKER_GIT_BRANCH_LIST_SCHEMA_REVISION,
+      }),
+    },
+  });
+}
+
+/**
+ * CAN-9912: the owner-only repository shadow pins. Bundled only: a pin is the
+ * repository lock of the same manager the Git module's shadow writes take,
+ * reached in process, never by re-entering dispatch.
+ */
+export function createCoreRepoShadowPinModule(
+  host: WorkerGitRepoShadowHost,
+): RuntimeModule {
+  return defineRuntimeModule({
+    name: 'core.repoShadow',
+    plane: 'core',
+    definitions: {
+      ...NONE,
+      instructions: CORE_REPO_SHADOW_PIN_INSTRUCTION_DEFINITIONS,
+    },
+    handlers: {
+      ...NONE,
+      instructions: createCoreRepoShadowPinHandlers(
+        host,
+        (context) => daemonPrincipalFor(context) === 'owning-core',
+      ),
     },
   });
 }
@@ -448,9 +552,14 @@ export function daemonWorkerCaller(
   authorityId: string,
   options: {
     readonly terminals?: boolean;
+    readonly catalogCache?: boolean;
     readonly codeGraph?: boolean;
     readonly scripts?: boolean;
     readonly pipelines?: boolean;
+    readonly agentTurns?: boolean;
+    readonly delegationSubagentControl?: boolean;
+    readonly antigravityRuntime?: boolean;
+    readonly agentProviders?: boolean;
   } = {},
 ): CanopyCallerDescriptor {
   return {
@@ -466,8 +575,15 @@ export function daemonWorkerCaller(
       WORKER_GIT_GRANTS.read,
       // CAN-4731: and the fenced Git writes they hold.
       WORKER_GIT_GRANTS.write,
+      // CAN-9221: and worktree create's checkout add, which only the
+      // desktop's proven peer holds; the core refuses remove and prune.
+      WORKER_GIT_GRANTS.worktreeWrite,
       // CAN-5088: the owning core forwards interface terminal calls.
       ...(options.terminals ? WORKER_TERMINAL_CALLER_GRANTS : []),
+      // CAN-9911 T03: and the plugin catalog publications its proven peer sends.
+      ...(options.catalogCache
+        ? [WORKER_CATALOG_CACHE_GRANTS.scan, WORKER_CATALOG_CACHE_GRANTS.write]
+        : []),
       // CAN-5089: and its code-graph builds and reads.
       ...(options.codeGraph ? WORKER_CODE_GRAPH_CALLER_GRANTS : []),
       // CAN-5087: and its script runs, reads and output streams.
@@ -476,6 +592,15 @@ export function daemonWorkerCaller(
       ...(options.pipelines ? WORKER_PIPELINE_CALLER_GRANTS : []),
       // CAN-5771: and the owner's host request settlement.
       ...(options.pipelines ? WORKER_PIPELINE_OWNER_GRANTS : []),
+      // CAN-6995 S5c-1: and the agent turn runs, where the gate composes them.
+      ...(options.agentTurns ? [WORKER_AGENT_GRANTS.execute] : []),
+      // CAN-9909: and worker-plane native subagent interruption.
+      ...(options.delegationSubagentControl
+        ? [WORKER_AGENT_SUBAGENT_CONTROL_GRANTS.interact]
+        : []),
+      // CAN-9909: and worker-plane provider platform support.
+      ...(options.antigravityRuntime ? [ANTIGRAVITY_RUNTIME_GRANT] : []),
+      ...(options.agentProviders ? [WORKER_AGENT_GRANTS.read] : []),
     ],
   };
 }
@@ -505,6 +630,13 @@ export const DAEMON_WORKER_MODULES: readonly SupervisedWorkerModule[] =
         queries: DAEMON_GIT_QUERY_DEFINITIONS,
         instructions: DAEMON_GIT_INSTRUCTION_DEFINITIONS,
       },
+      // Split qualification has no worker-side access to the core's fence.
+      // It keeps read-only v1 branch lists and cannot accept routed lists.
+      // A split core advertises the executable revision (CAN-9905); the
+      // write revisions stay bundled-only, so split write routing is unchanged.
+      schemaRevisions: {
+        'worker.git.executable.get': WORKER_GIT_EXECUTABLE_SCHEMA_REVISION,
+      },
     },
     {
       name: 'worker.operation.receipts',
@@ -517,6 +649,8 @@ export const DAEMON_WORKER_MODULES: readonly SupervisedWorkerModule[] =
   ]);
 
 interface DaemonCoreOptions {
+  /** S4 pipeline execution reads and light writes in either daemon composition (CAN-3166). */
+  readonly pipelineExecutionReads?: RuntimeModule;
   /** Daemon-only vault; never part of the Electron in-process graph. */
   readonly vault?: RuntimeModule;
   readonly credentials?: RuntimeModule;
@@ -534,18 +668,83 @@ interface DaemonCoreOptions {
   readonly planDetected?: RuntimeModule;
   /** `core.plan.list` and `core.plan.get` over the data root, bundled or split. */
   readonly planReads?: RuntimeModule;
+  /** `core.summary.get` and `core.worktree.*` reads over the data root (CAN-9912), bundled or split. */
+  readonly worktreeReads?: RuntimeModule;
+  /** `core.worktree.activityEntities.list` over the data root (CAN-9912), bundled or split. */
+  readonly worktreeActivity?: RuntimeModule;
+  /** `core.panelLayout.*` default templates and layout modes over the data root (CAN-9905). */
+  readonly panelLayout?: RuntimeModule;
+  /** `core.workspace.localRepository.*` add-repository reads (CAN-9912), bundled or split. */
+  readonly localRepositories?: RuntimeModule;
   /** `core.memory.snapshot.list` over the data root's device-local memory. */
   readonly memoryMaintenanceReads?: RuntimeModule;
+  /** `core.approval.*` rules, default-mode resolution and mode transitions (CAN-3166). */
+  readonly approvalRules?: RuntimeModule;
   /**
-   * `core.workspace.instructions.get` over the data root (CAN-8801), bundled
-   * or split; the update stays with Electron main.
+   * `core.liveShareHost.*` (CAN-10120): the live-share host's grant list,
+   * viewer admission and scoped viewer file reads. Bundled graph only: it
+   * reads through this daemon's own filesystem scope readers.
+   */
+  readonly liveShareHost?: RuntimeModule;
+  /** CAN-9905: the one writer of external memory imports. */
+  readonly memoryImport?: RuntimeModule;
+  /** Read-only `core.config.*` queries over the data root (CAN-3166). */
+  readonly configReads?: RuntimeModule;
+  /** `core.memory.document.*` and `core.memory.item.*` Explorer CRUD (CAN-9910 M1a). */
+  readonly memoryExplorer?: RuntimeModule;
+  /** `core.memory.consolidation.status.get` over device-local memory (CAN-9910 M2a). */
+  readonly memoryConsolidation?: RuntimeModule;
+  /** `core.memory.snapshot.restore` over device-local memory (CAN-9910 M2a). */
+  readonly memorySnapshotRestore?: RuntimeModule;
+  /** `core.memory.{search,entry.get,entry.append,scopes.list,scope.events}` (CAN-9910 M1b). */
+  readonly memorySync?: RuntimeModule;
+  readonly memoryTools?: RuntimeModule;
+  /** `core.memory.chats.learn` chat transcript learning (CAN-9910 M2c). */
+  readonly memoryChatsLearn?: RuntimeModule;
+  /** `core.memory.consolidation.{run,rebuild}` over device-local memory (CAN-9910 M2b). */
+  readonly memoryConsolidationRun?: RuntimeModule;
+  /** `core.bots.*` B1 registry, placement, settings, and event stream (CAN-9910). */
+  readonly bots?: RuntimeModule;
+  /** `core.bots.*` B2 monitors, proposals, and task-result delivery (CAN-9910). */
+  readonly botsMonitorsProposals?: RuntimeModule;
+  /** `core.bots.archive`, `.unarchive`, `.archive.progress`, `.delete` (CAN-9910 B3b). */
+  readonly botsArchive?: RuntimeModule;
+  /** `core.bots.legacyMigration.*` B3a legacy Orchestrator task migration (CAN-9910). */
+  readonly botsLegacyMigration?: RuntimeModule;
+  /** `core.bots.approvals.*` Bot-mode approvals and their notices (CAN-10157). */
+  readonly botsApprovals?: RuntimeModule;
+  /** `core.bots.sharedUpdates.*` check, review and dismiss, shared Bots (CAN-9910 B4). */
+  readonly botsShare?: RuntimeModule;
+  /** `core.featureFlag.*`, the one feature flag evaluator (CAN-9905). */
+  readonly featureFlags?: RuntimeModule;
+  /** `core.featureFlag.labs.*`, Labs experiments over that evaluator (CAN-9905). */
+  readonly labsExperiments?: RuntimeModule;
+  /**
+   * `core.bots.share.*` Share, Publish update, Stop sharing and a delete's
+   * share steps (CAN-9910): only where the daemon's Cloud-account authority
+   * is composed; the daemon is then the share record's one writer.
+   */
+  readonly botsShareWrites?: RuntimeModule;
+  /**
+   * `core.workspace.instructions.*` over the data root (CAN-8801, CAN-9912):
+   * the bundled graph serves `.get` and `.update`; the split graph serves `.get`.
    */
   readonly workspaceInstructions?: RuntimeModule;
+  /**
+   * `core.workspace.repoRules.*` over the data root and the daemon's Git
+   * reader (CAN-9912): the daemon is the workspace_repo_rules writer.
+   */
+  readonly workspaceRepoRules?: RuntimeModule;
   /**
    * `core.initiatedWork.source.get` over the data root (CAN-9076), bundled or
    * split; binding an organization's hooks stays with Electron main.
    */
   readonly hookSources?: RuntimeModule;
+  /**
+   * `core.hookConfig.*` over the data root and W5 host (CAN-9909), bundled or
+   * split.
+   */
+  readonly hookConfig?: RuntimeModule;
   /**
    * The annotation document and thread reads over the data root (CAN-4735),
    * bundled or split.
@@ -556,13 +755,140 @@ interface DaemonCoreOptions {
    * name the daemon file_annotations' writer; no production build's do.
    */
   readonly annotationWrites?: RuntimeModule;
+  /** Pipeline package installs/readiness reads and dismissals store (CAN-9910 S6). */
+  readonly pipelinePackages?: RuntimeModule;
+  /** Automation run archive reads (CAN-9910 S8). */
+  readonly automationRuns?: RuntimeModule;
   /**
    * `core.archive.container.list` over the data root (CAN-4098), bundled or
    * split; Electron main keeps every archive write.
    */
   readonly archiveReads?: RuntimeModule;
+  /**
+   * An archived container's pipeline execution reads (CAN-9910 s20v2), on
+   * the list's grant; Electron main keeps every archive write.
+   */
+  readonly archiveExecutionReads?: RuntimeModule;
   /** The plugin cache's source list, read-only (CAN-9057); the writes stay with Electron main. */
   readonly catalogSourceList?: RuntimeModule;
+  /** Local MCP server lifecycle & probes (CAN-3166 S11a). */
+  readonly mcpServers?: RuntimeModule;
+  /** `core.catalog.plugin.shared.*` cloud CRUD ops (CAN-9911). */
+  readonly pluginShared?: RuntimeModule;
+  readonly pipelineShared?: RuntimeModule;
+  /** Plugin and marketplace reads and operation-progress stream (CAN-3166 S8). */
+  readonly pluginReads?: RuntimeModule;
+  /** MCP curated catalog, remote image cache, read-only removal candidates and inspection, and recommended connectors (CAN-3166 S11b). */
+  readonly catalogMcpCurated?: RuntimeModule;
+  /** The org shared connections relay, `core.integration.sharedConnection.*` (CAN-9911). */
+  readonly integrationSharedConnections?: RuntimeModule;
+  /** Curated Cowork blueprint catalog (CAN-9199 S38). */
+  readonly catalogBlueprints?: RuntimeModule;
+  /** Local Agent definitions (`core.agentDefinitions.*`), bundled or split (CAN-3166). */
+  readonly agentDefinitions?: RuntimeModule;
+  /** Local plugin and marketplace writes for the launching desktop peer (CAN-3166 S9). */
+  readonly pluginWrites?: RuntimeModule;
+  /**
+   * MCP harness install records and the provider connector read (CAN-3166
+   * S14); the daemon is the record file's one writer.
+   */
+  readonly mcpHarnessInstalls?: RuntimeModule;
+  /** Desktop invocable inventory cache reads, rebuilds and selection resolution (CAN-9911). */
+  readonly invocableInventory?: RuntimeModule;
+  /** The local Collection store (CAN-9911 T02); the daemon is its one writer. */
+  readonly catalogCollections?: RuntimeModule;
+  /**
+   * Hosted Collection sharing (CAN-9911 T04), under the daemon's cloud
+   * account; its share links go through catalogCollections' store.
+   */
+  readonly collectionShared?: RuntimeModule;
+  /**
+   * Collection entry delete and the management read (CAN-9911 S-E1), over
+   * catalogCollections' store and the daemon's operation ledger.
+   */
+  readonly catalogCollectionEntries?: RuntimeModule;
+  /** Stars the build brand's repository with the bundled `gh` (CAN-9907). */
+  readonly integrationSourceRepository?: RuntimeModule;
+  /** Model harness overrides (CAN-9905); the daemon is the file's one writer. */
+  readonly modelHarnessOverrides?: RuntimeModule;
+  /** AI Gateway model catalog refresh (CAN-9909); the daemon owns the cache. */
+  readonly modelGatewayCatalog?: RuntimeModule;
+  /**
+   * Model harness assignments over main's published catalog (CAN-9905,
+   * CAN-5092); shares the overrides store.
+   */
+  readonly modelHarnessAssignments?: RuntimeModule;
+  /**
+   * `core.ollama.*` (CAN-9909 P1); the daemon is the one writer of the
+   * managed Ollama server, its port and model cache.
+   */
+  readonly ollama?: RuntimeModule;
+  /**
+   * `core.cursor.connection.*` (CAN-9909); the daemon is the one writer of
+   * `cursorEnabled` and Cursor setup admission.
+   */
+  readonly cursorConnection?: RuntimeModule;
+  /**
+   * `core.opencode.*` (CAN-9909); the daemon is the one writer of
+   * `opencodeEnabled` and owns setup admission, enable, disable and status.
+   */
+  readonly opencode?: RuntimeModule;
+  /**
+   * `core.dictation.model.*` and `core.voice.model.*` (CAN-9909); the daemon
+   * is the single writer of `<dataRoot>/dictation/models` and `.staging/`.
+   */
+  readonly speechModels?: RuntimeModule;
+  /**
+   * Claude Mod admission reads and preference-backed updates (CAN-9911).
+   * Composed alongside `preferences` for the launching desktop's proven peer.
+   */
+  readonly claudeMods?: RuntimeModule;
+  /**
+   * `core.workspace.item.{get,list,import,delete}` for code-workspace
+   * attachments over the data root (CAN-9912), bundled or split; notes and
+   * prompts stay with Electron main (CAN-4735).
+   */
+  readonly workspaceItems?: RuntimeModule;
+  /**
+   * `core.workspace.context.{get,set,syncAccount,events}` over the data root
+   * (CAN-9912), bundled or split.
+   */
+  readonly workspaceContext?: RuntimeModule;
+  /**
+   * `core.cost.scope.get` and `core.cost.chat.get` over the data root
+   * (CAN-9231), bundled or split; Electron main keeps every cost index write.
+   */
+  readonly costReads?: RuntimeModule;
+  /**
+   * The Agent Ledger store and its journals (CAN-9905 LG-2a), whose only
+   * writer is this daemon, bundled or split.
+   */
+  readonly ledgerStore?: RuntimeModule;
+  /** Shared custom Agent operations (`core.agentSharing.*`), bundled or split (CAN-9909). */
+  readonly agentSharing?: RuntimeModule;
+  /** Deferred tools search/load and host bridge (`core.agent.deferredTools.*`), bundled or split (CAN-9909). */
+  readonly agentDeferredTools?: RuntimeModule;
+  /** Electron main's Claude CLI and Codex app-server PID records (CAN-9909). */
+  readonly agentProcessPids?: RuntimeModule;
+  /**
+   * `core.catalog.mcpAccount.*` daemon-served cloud operations (CAN-3166 S12):
+   * read queries (`get`, `list`, `tools.listUpstream`) and narrow-grant writes
+   * (`remove`, `disconnect`, `tools.set`) backed by the daemon's vault API key.
+   * Credential-bearing writes (`start`, `update`), account-bound polling
+   * (`await`), and `refs.rewrite` stay in Electron main.
+   */
+  readonly mcpAccountOps?: RuntimeModule;
+  /** Delegation control instructions and proven-owner host requests (CAN-9909). */
+  readonly delegationControl?: RuntimeModule;
+  /**
+   * `core.observability.audit.list`, `core.observability.usage.query` and
+   * `core.observability.summary.get` (tab summaries) over the data root
+   * (CAN-9905), bundled or split; Electron main keeps every observability
+   * write, live overview reads and the audit list's enrichment.
+   */
+  readonly observabilityReads?: RuntimeModule;
+  /** `core.managedDelegation.*` read queries and change streams over the data root (CAN-3166). */
+  readonly delegationReads?: RuntimeModule;
   readonly identity: CanopyRuntimeIdentity;
   /** Extra core services; tests use one to drive health-change events. */
   readonly services?: readonly RuntimeService[];
@@ -584,6 +910,8 @@ export interface CanopyDaemonGraphOptions extends DaemonCoreOptions {
   readonly filesystem: CanopyDaemonFilesystemOptions;
   /** Hosts over the Files module's Git read and write hosts; never a second host. */
   readonly git: RecordedWorkerGitHosts;
+  /** The settings read and reference repository status owner (CAN-9912). */
+  readonly workspaceReferenceRepo?: RuntimeModule;
   /** Test seam for observing the binding; production uses the default. */
   readonly createWorkerPair?: () => Promise<CanopyFramedPair>;
   /**
@@ -591,6 +919,11 @@ export interface CanopyDaemonGraphOptions extends DaemonCoreOptions {
    * Windows CAN-5091). The bundled composition only.
    */
   readonly terminals?: RuntimeModule;
+  /**
+   * `worker.catalog.cache.*`: the daemon's single writer of the plugin
+   * catalog and cache index (CAN-9911 T03). The bundled composition only.
+   */
+  readonly catalogCache?: RuntimeModule;
   /**
    * `worker.codeGraph.*` over budgeted graph hosts (CAN-5089; on Windows
    * CAN-5091). The bundled composition only.
@@ -601,6 +934,17 @@ export interface CanopyDaemonGraphOptions extends DaemonCoreOptions {
    * Windows CAN-5091). The bundled composition only.
    */
   readonly scripts?: RuntimeModule;
+  /**
+   * `core.worktree.setup.cancel` over the scripts module's worker, where the
+   * desktop peer holds `core.worktree.write` (CAN-4737). The bundled
+   * composition only.
+   */
+  readonly worktreeSetup?: RuntimeModule;
+  /**
+   * `core.initiatedWork.hookRun.*` over the daemon's own execution processes
+   * (CAN-3166). The bundled composition only.
+   */
+  readonly hookRuns?: RuntimeModule;
   /**
    * `core.script.definition.list` and `.get` with the scripts module
    * (CAN-7973). The bundled composition only.
@@ -654,6 +998,34 @@ export interface CanopyDaemonGraphOptions extends DaemonCoreOptions {
    * bundled composition only; production composes none.
    */
   readonly agentWorker?: RuntimeService;
+  /**
+   * The approval-pending broker (CAN-6995 S4), only where the daemon is the
+   * agent host. The bundled composition only; production composes none.
+   */
+  readonly approvalPending?: RuntimeModule;
+  /**
+   * The agent worker's turn runs (CAN-6995 S5c-1), composed with it and
+   * only with it. The owning core then holds `worker.agent.execute`.
+   */
+  readonly agentTurns?: RuntimeModule;
+  /**
+   * Worker-plane native subagent interrupt (`worker.agent.subagent.interrupt`,
+   * CAN-9909). Bundled composition only.
+   */
+  readonly delegationSubagentControl?: RuntimeModule;
+  /**
+   * Worker-plane provider platform support
+   * (`worker.agent.provider.platform.get`, CAN-9909). Bundled composition only.
+   */
+  readonly agentProviders?: RuntimeModule;
+  readonly antigravityRuntime?: RuntimeModule;
+  /**
+   * The helper owner channel (CAN-9909 B1): `worker.agent.hostRequests` and
+   * its respond, composed with the operation ledger. Only the owner holds
+   * `worker.agent.host`.
+   */
+  readonly agentHelpers?: RuntimeModule;
+  readonly agentSessionEvents?: AgentSessionEventHub;
 }
 
 function authorityOf({ authorityId }: CanopyRuntimeIdentity): string {
@@ -672,6 +1044,7 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
       handlers: NONE,
     },
     ...(options.w5?.modules ?? []),
+    ...(options.pipelineExecutionReads ? [options.pipelineExecutionReads] : []),
     ...(options.vault ? [options.vault] : []),
     ...(options.credentials ? [options.credentials] : []),
     ...(options.mutationFence ? [options.mutationFence] : []),
@@ -679,17 +1052,93 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.cloudAccount ? [options.cloudAccount] : []),
     ...(options.planDetected ? [options.planDetected] : []),
     ...(options.planReads ? [options.planReads] : []),
+    ...(options.worktreeReads ? [options.worktreeReads] : []),
+    ...(options.worktreeActivity ? [options.worktreeActivity] : []),
+    ...(options.panelLayout ? [options.panelLayout] : []),
+    ...(options.localRepositories ? [options.localRepositories] : []),
     ...(options.memoryMaintenanceReads ? [options.memoryMaintenanceReads] : []),
+    ...(options.approvalRules ? [options.approvalRules] : []),
+    ...(options.liveShareHost ? [options.liveShareHost] : []),
+    ...(options.memoryImport ? [options.memoryImport] : []),
+    ...(options.configReads ? [options.configReads] : []),
+    ...(options.memoryExplorer ? [options.memoryExplorer] : []),
+    ...(options.memoryConsolidation ? [options.memoryConsolidation] : []),
+    ...(options.memorySnapshotRestore ? [options.memorySnapshotRestore] : []),
+    ...(options.memorySync ? [options.memorySync] : []),
+    ...(options.memoryTools ? [options.memoryTools] : []),
+    ...(options.memoryChatsLearn ? [options.memoryChatsLearn] : []),
+    ...(options.memoryConsolidationRun ? [options.memoryConsolidationRun] : []),
+    ...(options.bots ? [options.bots] : []),
+    ...(options.botsMonitorsProposals ? [options.botsMonitorsProposals] : []),
+    ...(options.botsArchive ? [options.botsArchive] : []),
+    ...(options.botsLegacyMigration ? [options.botsLegacyMigration] : []),
+    ...(options.botsApprovals ? [options.botsApprovals] : []),
+    ...(options.botsShare ? [options.botsShare] : []),
+    ...(options.botsShareWrites ? [options.botsShareWrites] : []),
+    ...(options.featureFlags ? [options.featureFlags] : []),
+    ...(options.labsExperiments ? [options.labsExperiments] : []),
     ...(options.workspaceInstructions ? [options.workspaceInstructions] : []),
+    ...(options.workspaceRepoRules ? [options.workspaceRepoRules] : []),
     ...(options.hookSources ? [options.hookSources] : []),
+    ...(options.hookConfig ? [options.hookConfig] : []),
     ...(options.annotationReads ? [options.annotationReads] : []),
     ...(options.annotationWrites ? [options.annotationWrites] : []),
+    ...(options.pipelinePackages ? [options.pipelinePackages] : []),
+    ...(options.automationRuns ? [options.automationRuns] : []),
     ...(options.archiveReads ? [options.archiveReads] : []),
+    ...(options.archiveExecutionReads ? [options.archiveExecutionReads] : []),
     ...(options.catalogSourceList ? [options.catalogSourceList] : []),
+    ...(options.mcpServers ? [options.mcpServers] : []),
+    ...(options.pluginShared ? [options.pluginShared] : []),
+    ...(options.pipelineShared ? [options.pipelineShared] : []),
+    ...(options.pluginReads ? [options.pluginReads] : []),
+    ...(options.catalogMcpCurated ? [options.catalogMcpCurated] : []),
+    ...(options.integrationSharedConnections
+      ? [options.integrationSharedConnections]
+      : []),
+    ...(options.catalogBlueprints ? [options.catalogBlueprints] : []),
+    ...(options.agentDefinitions ? [options.agentDefinitions] : []),
+    ...(options.pluginWrites ? [options.pluginWrites] : []),
+    ...(options.mcpHarnessInstalls ? [options.mcpHarnessInstalls] : []),
+    ...(options.invocableInventory ? [options.invocableInventory] : []),
+    ...(options.claudeMods ? [options.claudeMods] : []),
+    ...(options.catalogCollections ? [options.catalogCollections] : []),
+    ...(options.collectionShared ? [options.collectionShared] : []),
+    ...(options.catalogCollectionEntries
+      ? [options.catalogCollectionEntries]
+      : []),
+    ...(options.integrationSourceRepository
+      ? [options.integrationSourceRepository]
+      : []),
+    ...(options.modelHarnessOverrides ? [options.modelHarnessOverrides] : []),
+    ...(options.modelHarnessAssignments
+      ? [options.modelHarnessAssignments]
+      : []),
+    ...(options.modelGatewayCatalog ? [options.modelGatewayCatalog] : []),
+    ...(options.ollama ? [options.ollama] : []),
+    ...(options.cursorConnection ? [options.cursorConnection] : []),
+    ...(options.opencode ? [options.opencode] : []),
+    ...(options.speechModels ? [options.speechModels] : []),
+    ...(options.workspaceItems ? [options.workspaceItems] : []),
+    ...(options.workspaceContext ? [options.workspaceContext] : []),
+    ...(options.costReads ? [options.costReads] : []),
+    ...(options.ledgerStore ? [options.ledgerStore] : []),
+    ...(options.agentSharing ? [options.agentSharing] : []),
+    ...(options.agentDeferredTools ? [options.agentDeferredTools] : []),
+    ...(options.agentProcessPids ? [options.agentProcessPids] : []),
+    ...(options.mcpAccountOps ? [options.mcpAccountOps] : []),
+    ...(options.delegationControl ? [options.delegationControl] : []),
+    ...(options.observabilityReads ? [options.observabilityReads] : []),
+    ...(options.delegationReads ? [options.delegationReads] : []),
   ];
 }
 
 const GRAPH_TIMING = { phaseDeadlineMs: 5_000, shutdownTimeoutMs: 2_000 };
+// CAN-9912: a cancelled branch list answers only once its handler, and any
+// Git or remote-default write it started, has settled.
+const DAEMON_DRAINED_QUERIES: { drainedQueries: ReadonlySet<string> } = {
+  drainedQueries: new Set(['worker.git.branch.list']),
+};
 
 /**
  * The bundled `core+worker` graph the daemon serves. Its `localWorker` is the
@@ -700,9 +1149,14 @@ export async function createCanopyDaemonGraph(
 ): Promise<RuntimeProfileGraph> {
   const workerCaller = daemonWorkerCaller(authorityOf(options.identity), {
     terminals: options.terminals !== undefined,
+    catalogCache: options.catalogCache !== undefined,
     codeGraph: options.codeGraph !== undefined,
     scripts: options.scripts !== undefined,
     pipelines: options.pipelines !== undefined,
+    agentTurns: options.agentTurns !== undefined,
+    delegationSubagentControl: options.delegationSubagentControl !== undefined,
+    antigravityRuntime: options.antigravityRuntime !== undefined,
+    agentProviders: options.agentProviders !== undefined,
   });
   const workerBinding = await (
     options.createWorkerPair ?? createBundledWorkerPair
@@ -713,9 +1167,20 @@ export async function createCanopyDaemonGraph(
     modules: [
       createDaemonFilesystemModule(options.filesystem),
       createDaemonGitModule(options.git),
+      // CAN-8939: core.review.get over the recorded Git hosts' review host.
+      // Bundled only: the split daemon has no Git reader of its own.
+      createCoreReviewReadModule(options.git.review),
+      createCoreRepoShadowPinModule(options.git.repoShadow),
+      // CAN-9912: its probes send the health shadow ensure above, outside W5.
+      ...(options.workspaceReferenceRepo
+        ? [options.workspaceReferenceRepo]
+        : []),
       ...(options.terminals ? [options.terminals] : []),
+      ...(options.catalogCache ? [options.catalogCache] : []),
       ...(options.codeGraph ? [options.codeGraph] : []),
       ...(options.scripts ? [options.scripts] : []),
+      ...(options.worktreeSetup ? [options.worktreeSetup] : []),
+      ...(options.hookRuns ? [options.hookRuns] : []),
       ...(options.scriptDefinitions ? [options.scriptDefinitions] : []),
       ...(options.pullRequestReads ? [options.pullRequestReads] : []),
       ...(options.pipelines ? [options.pipelines] : []),
@@ -744,24 +1209,79 @@ export async function createCanopyDaemonGraph(
               definitions: NONE,
               handlers: NONE,
             },
+            ...(options.agentTurns ? [options.agentTurns] : []),
           ]
         : []),
+      ...(options.delegationSubagentControl
+        ? [options.delegationSubagentControl]
+        : []),
+      ...(options.antigravityRuntime ? [options.antigravityRuntime] : []),
+      ...(options.agentProviders ? [options.agentProviders] : []),
+      ...(options.agentHelpers ? [options.agentHelpers] : []),
+      ...(options.agentSessionEvents
+        ? [
+            defineRuntimeModule({
+              name: 'worker.agent.session.events',
+              plane: 'worker',
+              definitions: {
+                queries: {},
+                instructions: {},
+                streams: WORKER_AGENT_SESSION_EVENT_STREAM_DEFINITIONS,
+              },
+              handlers: {
+                queries: {},
+                instructions: {},
+                streams: options.agentSessionEvents.handlers(),
+              },
+            }),
+          ]
+        : []),
+      ...(options.approvalPending ? [options.approvalPending] : []),
       ...coreModules(options),
     ],
     daemonEpoch: options.daemonEpoch,
     // Control-plane connections are interfaces, except the proven owner (CAN-5771); the host resolves this, never the caller.
     principalFor: daemonPrincipalFor,
-    workerCaller,
+    // The second dispatcher re-checks the same definition after forwarding.
+    // Only its private transport gets this grant. The public worker caller
+    // remains unprivileged and streamGuard checks the original principal.
+    workerCaller: options.agentSessionEvents
+      ? {
+          ...workerCaller,
+          grants: [...workerCaller.grants, SESSION_EVENTS_OWNER],
+        }
+      : workerCaller,
     workerBinding,
+    // Check the original principal. Every call inside the binding carries
+    // the core's Git grants, including calls from read-only clients.
+    prepareWorkerQuery: {
+      'worker.git.branch.list': (input, { caller }) => {
+        const { recordRemoteDefault, ...read } =
+          WorkerGitBranchListParamsSchema.parse(input);
+        return recordRemoteDefault &&
+          caller.grants.includes(WORKER_GIT_GRANTS.write)
+          ? input
+          : read;
+      },
+    },
     peerScopedIdempotency: DAEMON_PEER_SCOPED_IDEMPOTENCY,
     replayedKeyedInstructions: DAEMON_REPLAYED_KEYED_INSTRUCTIONS,
     ...(options.instructionGuard && {
       instructionGuard: options.instructionGuard,
     }),
-    ...(options.streamGuard && { streamGuard: options.streamGuard }),
+    streamGuard(operation, params, context, sink) {
+      if (
+        operation === 'worker.agent.session.events' &&
+        (daemonPrincipalFor(context) !== 'owning-core' ||
+          context.caller.interfaceKind !== 'desktop')
+      )
+        throw canopyPermissionDeniedError();
+      return options.streamGuard?.(operation, params, context, sink);
+    },
     operationReceipts: true,
     ...DAEMON_DISPATCH_TAG_BOUNDS,
     ...GRAPH_TIMING,
+    ...DAEMON_DRAINED_QUERIES,
   });
 }
 
@@ -796,6 +1316,7 @@ export function createCanopyDaemonSplitGraph(
     ...(options.streamGuard && { streamGuard: options.streamGuard }),
     operationReceipts: true,
     ...GRAPH_TIMING,
+    ...DAEMON_DRAINED_QUERIES,
   });
 }
 
@@ -820,5 +1341,6 @@ export function createCanopyDaemonWorkerGraph(
     operationReceipts: true,
     ...DAEMON_DISPATCH_TAG_BOUNDS,
     ...GRAPH_TIMING,
+    ...DAEMON_DRAINED_QUERIES,
   });
 }

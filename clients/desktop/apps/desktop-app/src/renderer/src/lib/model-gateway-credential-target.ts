@@ -5,6 +5,10 @@
  * organization, connected ones first, so a shared id would land on whichever
  * row comes first and a key would be pasted for the wrong gateway.
  */
-export function modelGatewayCredentialTarget(organizationId: string): string {
-  return `settings-model-gateway-credential-${organizationId}`;
+export function modelGatewayCredentialTarget(
+  organizationId: string,
+  /** An owner's gateway other than its default (CAN-10012); its own row. */
+  gatewayId?: string,
+): string {
+  return `settings-model-gateway-credential-${organizationId}${gatewayId ? `-${gatewayId}` : ''}`;
 }

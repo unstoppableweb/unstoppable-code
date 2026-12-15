@@ -1,4 +1,8 @@
 import type {
+  CloudSpeechClient,
+  CloudSpeechFunding,
+  ReadAloudNotice,
+  ReadAloudOptions,
   ReadAloudSnapshot,
   ReadAloudTurnState,
   VoiceFeaturesClient,
@@ -11,6 +15,7 @@ import {
   toSpokenUtterancesOfParts,
 } from '@canopy/app-core/conversation';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import { CLOUD_SPEECH_MODELS } from '@canopy/protocol/canopy-core';
 import type { PreferencesData } from '@canopy/protocol/preferences';
 import {
   DEFAULT_VOICE_ID,
@@ -19,12 +24,13 @@ import {
 import {
   getModelDisplayName,
   isOllamaModel,
+  type NativeAiCreditsAvailability,
   type VoiceApi,
   type VoiceCallApi,
 } from '@canopy/desktop-shared/types';
 import { groupsOffer, modelGroups } from '@/lib/settings-model-groups';
 import { createDesktopVoiceMode } from './desktop-voice-mode';
-import { createVoiceModeCues } from './voice-mode-cues';
+import { createVoiceModeCues } from '@canopy/ui-app/voice/voice-mode-cues';
 import { VoiceAudioEngine } from '@canopy/desktop-shared/voice-call/audio-engine';
 import {
   READ_ALOUD_PORT_MESSAGE,
@@ -57,8 +63,46 @@ interface Player {
   close(): void;
 }
 
+/**
+ * The paid cloud voice's funding from an owner-less AI Credits read: funded
+ * when the personal wallet or the probed pool can pay; unfunded only when
+ * the read is conclusive and the person belongs to no organization (an
+ * owner-less read doesn't see every pool, so a member is `unknown` and never
+ * sees a wrong notice).
+ */
+export function cloudSpeechFunding(
+  availability: NativeAiCreditsAvailability,
+): CloudSpeechFunding {
+  if (availability.inconclusive === true) return 'unknown';
+  if (availability.personalEligible || availability.orgSpendable)
+    return 'funded';
+  return availability.inOrg ? 'unknown' : 'unfunded';
+}
+
+/** The paid cloud voice for the Voice tab. */
+export interface DesktopCloudSpeechDeps {
+  /** Availability through the core renderer relay. */
+  readonly api: Pick<CloudSpeechClient, 'status'>;
+  /** An owner-less AI Credits read; called only while a paid voice is chosen. */
+  loadCredits(): Promise<NativeAiCreditsAvailability>;
+  /** The renderer's account and credits change signals. */
+  subscribe(listener: () => void): () => void;
+}
+
+export function createDesktopCloudSpeech(
+  deps: DesktopCloudSpeechDeps,
+): CloudSpeechClient {
+  return {
+    status: () => deps.api.status(),
+    funding: async () => cloudSpeechFunding(await deps.loadCredits()),
+    subscribe: (listener) => deps.subscribe(listener),
+  };
+}
+
 export interface DesktopVoiceFeaturesDeps {
   readonly api: Pick<VoiceApi, 'readAloud' | 'voiceModel' | 'speechModel'>;
+  /** The paid cloud voice; absent offers the free voice only. */
+  readonly cloudSpeech?: DesktopCloudSpeechDeps;
   /** Voice mode's calls (`voice-call:local`). */
   readonly voiceCall: VoiceCallApi;
   /** This computer's microphones; injected in tests. */
@@ -143,7 +187,7 @@ export function createDesktopVoiceFeatures(
     models: deps.api,
     microphoneId: async () =>
       (await deps.loadPreferences()).voiceMicrophoneDeviceId ?? null,
-    cues: createVoiceModeCues(),
+    cues: createVoiceModeCues(reportClientAppError),
   });
   const voiceMode: VoiceFeaturesClient['voiceMode'] = {
     ...baseVoiceMode,
@@ -155,6 +199,7 @@ export function createDesktopVoiceFeatures(
   };
   let session: { readonly id: string; readonly player: Player } | null = null;
   let unsubscribeEvents: (() => void) | null = null;
+  const noticeListeners = new Set<(notice: ReadAloudNotice) => void>();
 
   const publish = (next: ReadAloudSnapshot): void => {
     snapshot = next;
@@ -173,6 +218,15 @@ export function createDesktopVoiceFeatures(
   };
 
   const onEvent = (event: ReadAloudEvent): void => {
+    if (event.type === 'notice') {
+      if (event.sessionId !== session?.id) return;
+      const notice: ReadAloudNotice = {
+        notice: event.notice,
+        reason: event.reason,
+      };
+      for (const listener of noticeListeners) listener(notice);
+      return;
+    }
     if (event.type !== 'state' || event.sessionId !== session?.id) return;
     const key = snapshot.key;
     switch (event.state) {
@@ -220,7 +274,11 @@ export function createDesktopVoiceFeatures(
     void deps.api.readAloud.stop(current.id);
   };
 
-  const start = (key: string, text: string | readonly string[]): void => {
+  const start = (
+    key: string,
+    text: string | readonly string[],
+    chat: ReadAloudOptions['chat'],
+  ): void => {
     // A reply reads as one text; several messages share the session's
     // utterance limit fairly, each parsed and cut on its own.
     const sentences = joinShortUtterances(
@@ -246,14 +304,16 @@ export function createDesktopVoiceFeatures(
       : createSpeakerPlayer(id, lastId, onPlayed);
     session = { id, player };
     publish({ key, state: { phase: 'loading' } });
-    deps.api.readAloud.start({ sessionId: id, sentences }).catch((error) => {
-      reportClientAppError(error);
-      if (session?.id === id)
-        endSession({
-          phase: 'failed',
-          message: readAloudFailureMessage('engine_failed', undefined),
-        });
-    });
+    deps.api.readAloud
+      .start({ sessionId: id, sentences, ...(chat ? { chat } : {}) })
+      .catch((error) => {
+        reportClientAppError(error);
+        if (session?.id === id)
+          endSession({
+            phase: 'failed',
+            message: readAloudFailureMessage('engine_failed', undefined),
+          });
+      });
   };
 
   return {
@@ -269,16 +329,26 @@ export function createDesktopVoiceFeatures(
           listeners.delete(listener);
         };
       },
-      toggle(key, text) {
+      toggle(key, text, options) {
         const playing =
           snapshot.key === key &&
           session !== null &&
           snapshot.state.phase !== 'idle' &&
           snapshot.state.phase !== 'failed';
         if (playing) stop();
-        else start(key, text);
+        else start(key, text, options?.chat);
+      },
+      onNotice(listener) {
+        ensureEvents();
+        noticeListeners.add(listener);
+        return (): void => {
+          noticeListeners.delete(listener);
+        };
       },
     },
+    ...(deps.cloudSpeech
+      ? { cloudSpeech: createDesktopCloudSpeech(deps.cloudSpeech) }
+      : {}),
     voiceMode,
     async microphones() {
       const devices = await (deps.listMicrophones
@@ -332,6 +402,10 @@ export function createDesktopVoiceFeatures(
         return {
           voice: preferences.voiceReadAloudVoice ?? DEFAULT_VOICE_ID,
           speed: preferences.voiceSpeakingSpeed ?? DEFAULT_VOICE_SPEAKING_SPEED,
+          speechModel: preferences.voiceSpeechModel ?? 'local',
+          cloudVoice:
+            preferences.voiceCloudVoice ??
+            CLOUD_SPEECH_MODELS[0].defaultVoiceId,
           agentModel: preferences.voiceAgentModel ?? null,
           handoffAsksFirst: preferences.voiceHandoffAsksFirst === true,
           microphoneId: preferences.voiceMicrophoneDeviceId ?? null,
@@ -344,6 +418,12 @@ export function createDesktopVoiceFeatures(
             : {}),
           ...(patch.speed !== undefined
             ? { voiceSpeakingSpeed: patch.speed }
+            : {}),
+          ...(patch.speechModel !== undefined
+            ? { voiceSpeechModel: patch.speechModel }
+            : {}),
+          ...(patch.cloudVoice !== undefined
+            ? { voiceCloudVoice: patch.cloudVoice }
             : {}),
           // Null clears a choice back to its default.
           ...(patch.agentModel !== undefined

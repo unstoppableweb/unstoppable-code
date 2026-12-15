@@ -23,7 +23,7 @@ import type { SkillUpdateProgress } from '@canopy/desktop-shared/types/skills';
 import type { MarketplaceOperationProgress } from '@canopy/execution-engine/types/plugins';
 import { enqueueStartupLocalMemoryImportBatch } from './memory/local/import/import-job';
 import { sweepCodexMarketplaceStaging } from './plugins/codex-staging-janitor';
-import { prefetchBlueprints } from './blueprints/blueprint-catalog';
+import { prefetchBlueprintsInDaemon } from './lib/daemon-blueprint-catalog-route';
 import {
   reconcileLedgerScopesAtStartup,
   type LedgerStartupPassOutcome,
@@ -208,7 +208,7 @@ async function runStartupBackgroundTasks(
           )
         : skipped,
       allowsAutomaticCall('cloud.blueprint-prefetch')
-        ? prefetchBlueprints()
+        ? prefetchBlueprintsInDaemon()
         : skipped,
     ]);
 

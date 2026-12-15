@@ -1,20 +1,13 @@
-import { app } from 'electron';
+import { CanopyClientError } from '@canopy/core-client';
+import { CanopyOperationError } from '@canopy/core-runtime';
 import {
-  CanopyClientError,
-  createCanopyClient,
-  type CanopyClient,
-} from '@canopy/core-client';
-import {
-  CORE_INTEGRATION_ORGANIZATION_CONNECTION_INSTRUCTION_DEFINITIONS,
-  CORE_INTEGRATION_SHARED_CONNECTION_QUERY_DEFINITIONS,
-  CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
-  CORE_TRANSPORT_QUERY_DEFINITIONS,
-  composeCanopyInstructionRegistries,
-  composeCanopyQueryRegistries,
+  CORE_INTEGRATION_ORGANIZATION_CONNECTION_INSTRUCTION_DEFINITIONS as WRITES,
+  type CanopyErrorKind,
   type SharedConnectionUsageListParams,
 } from '@canopy/protocol/canopy-core';
-import { connectWebCore } from '../canopy-cloud/web-core-connection';
-import { desktopWebCoreBindingOptions } from '../ipc/cloud-chats';
+import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
+import { loadCanopyCloudAccount } from '../lib/canopy-cloud-account-store';
+import { runOnDaemon } from '../lib/daemon-integration-credential-seam-route';
 
 // ---------------------------------------------------------------------------
 // The organization Settings Connectors page's calls on desktop (CAN-6245):
@@ -22,29 +15,14 @@ import { desktopWebCoreBindingOptions } from '../ipc/cloud-chats';
 // disconnect,remove}` on the web core as the signed-in account. Refusals stay the web
 // core's `CanopyClientError`, so the settings page tells lost access from a
 // server it cannot reach; an absent operation answers capability_unavailable.
+// CAN-9911: core-daemon relays them with its own credential, bound to that
+// account; main never runs them in process: no daemon answers `unavailable`.
 // ---------------------------------------------------------------------------
 
+/** The removed in-process call's bound; the daemon gets the same deadline. */
 const CALL_TIMEOUT_MS = 30_000;
 
-const DEFINITIONS = {
-  queries: composeCanopyQueryRegistries(
-    CORE_TRANSPORT_QUERY_DEFINITIONS,
-    CORE_INTEGRATION_SHARED_CONNECTION_QUERY_DEFINITIONS,
-  ),
-  instructions: composeCanopyInstructionRegistries(
-    CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
-    CORE_INTEGRATION_ORGANIZATION_CONNECTION_INSTRUCTION_DEFINITIONS,
-  ),
-  streams: {},
-};
-
-type Client = CanopyClient<
-  (typeof DEFINITIONS)['queries'],
-  (typeof DEFINITIONS)['instructions']
->;
-
-type InstructionName =
-  keyof typeof CORE_INTEGRATION_ORGANIZATION_CONNECTION_INSTRUCTION_DEFINITIONS;
+type InstructionName = keyof typeof WRITES;
 
 export interface OrganizationConnectionsCalls {
   list(organizationId: string): Promise<unknown>;
@@ -59,74 +37,126 @@ export interface OrganizationConnectionsCalls {
   instruction(name: InstructionName, params: unknown): Promise<unknown>;
 }
 
-async function withClient<T>(
-  method: string,
-  call: (client: Client) => Promise<T>,
-): Promise<T> {
-  // Not behind the cloud chats flag: the web core gates these calls itself.
-  const binding = {
-    ...desktopWebCoreBindingOptions(),
-    isEnabled: (): boolean => true,
-  };
+function refused(kind: CanopyErrorKind, message: string): CanopyClientError {
+  return new CanopyClientError({ kind, message, retry: { kind: 'never' } });
+}
+
+/** The page's request, checked against its operation's schema before any send. */
+function valid<T>(
+  schema: {
+    safeParse(value: unknown): { success: true; data: T } | { success: false };
+  },
+  params: unknown,
+): T {
+  const parsed = schema.safeParse(params);
+  if (!parsed.success) throw refused('invalid_argument', 'Invalid request.');
+  return parsed.data;
+}
+
+/** Call options for the daemon: the request's `_meta`, binding and bound. */
+type Bound = { readonly metadata: object; readonly signal: AbortSignal };
+type Send = (client: ElectronDaemonClient, options: Bound) => Promise<unknown>;
+
+/**
+ * The integration-credential route's session (its one grant, Ruling 06:34
+ * Q2). Each call is bound to the signed-in account in its host-reserved
+ * `_meta`; the daemon refuses a call bound to another or no account
+ * (failed_precondition, Ruling 10:24 Q2). A keyed write past the bound stays
+ * retryable with its key (runOnDaemon).
+ */
+async function withClient(
+  keyed: boolean,
+  meta: object | undefined,
+  send: Send,
+): Promise<unknown> {
+  const expectedCloudAccountId = (await loadCanopyCloudAccount())?.account?.id;
+  if (!expectedCloudAccountId)
+    throw refused('unauthenticated', 'Not signed in.');
+  const deadlineAt = new Date(Date.now() + CALL_TIMEOUT_MS).toISOString();
+  const metadata = { ...meta, expectedCloudAccountId, deadlineAt };
   const signal = AbortSignal.timeout(CALL_TIMEOUT_MS);
-  const client: Client = await createCanopyClient({
-    connection: await connectWebCore(binding, signal),
-    clientName: 'canopy-desktop-organization-connections',
-    clientVersion: app.getVersion(),
-    definitions: DEFINITIONS,
-    signal,
-  });
   try {
-    if (!client.manifest.has('operations', method))
-      throw new CanopyClientError({
-        kind: 'capability_unavailable',
-        message: `The web core does not serve ${method}.`,
-        retry: { kind: 'never' },
-      });
-    return await call(client);
-  } finally {
-    await client.close();
+    return await runOnDaemon(keyed, (client) =>
+      send(client, { metadata, signal }),
+    );
+  } catch (error) {
+    throw error instanceof CanopyOperationError
+      ? new CanopyClientError(error.payload)
+      : refused('unavailable', 'Daemon unavailable.');
   }
 }
+
+// Each write by name, so the census sees what main sends (one copy each).
+const CONNECT = 'core.integration.sharedConnection.connect';
+const RECONNECT = 'core.integration.sharedConnection.reconnect';
+const DISCONNECT = 'core.integration.sharedConnection.disconnect';
+const REMOVE = 'core.integration.sharedConnection.remove';
+const PROJECTS = 'core.integration.sharedConnection.projects.update';
+const INSTRUCTIONS: Readonly<
+  Record<InstructionName, (params: unknown) => Promise<unknown>>
+> = {
+  [CONNECT]: (params) => {
+    const data = valid(WRITES[CONNECT].params, params);
+    return withClient(true, data._meta, (c, o) =>
+      c.instruction(CONNECT, data, o),
+    );
+  },
+  [RECONNECT]: (params) => {
+    const data = valid(WRITES[RECONNECT].params, params);
+    return withClient(true, data._meta, (c, o) =>
+      c.instruction(RECONNECT, data, o),
+    );
+  },
+  [DISCONNECT]: (params) => {
+    const data = valid(WRITES[DISCONNECT].params, params);
+    return withClient(true, data._meta, (c, o) =>
+      c.instruction(DISCONNECT, data, o),
+    );
+  },
+  [REMOVE]: (params) => {
+    const data = valid(WRITES[REMOVE].params, params);
+    return withClient(true, data._meta, (c, o) =>
+      c.instruction(REMOVE, data, o),
+    );
+  },
+  [PROJECTS]: (params) => {
+    const data = valid(WRITES[PROJECTS].params, params);
+    return withClient(true, data._meta, (c, o) =>
+      c.instruction(PROJECTS, data, o),
+    );
+  },
+};
 
 export function createWebCoreOrganizationConnectionsCalls(): OrganizationConnectionsCalls {
   return {
     list: (organizationId) =>
-      withClient('core.integration.sharedConnection.list', (client) =>
-        client.query('core.integration.sharedConnection.list', {
-          organizationId,
-        }),
+      withClient(false, undefined, (client, options) =>
+        client.query(
+          'core.integration.sharedConnection.list',
+          { organizationId },
+          options,
+        ),
       ),
     usage: (params) =>
-      withClient('core.integration.sharedConnection.usage.list', (client) =>
-        client.query('core.integration.sharedConnection.usage.list', params),
+      withClient(false, undefined, (client, options) =>
+        client.query(
+          'core.integration.sharedConnection.usage.list',
+          params,
+          options,
+        ),
       ),
     tools: (organizationId, connectionId, projectId) =>
-      withClient('core.integration.sharedConnection.tools', (client) =>
-        client.query('core.integration.sharedConnection.tools', {
-          organizationId,
-          connectionId,
-          ...(projectId === undefined ? {} : { projectId }),
-        }),
+      withClient(false, undefined, (client, options) =>
+        client.query(
+          'core.integration.sharedConnection.tools',
+          {
+            organizationId,
+            connectionId,
+            ...(projectId === undefined ? {} : { projectId }),
+          },
+          options,
+        ),
       ),
-    instruction: (name, params) =>
-      withClient(name, (client) =>
-        CORE_INTEGRATION_ORGANIZATION_CONNECTION_INSTRUCTION_DEFINITIONS[
-          name
-        ].params.safeParse(params).success
-          ? client.instruction(
-              name,
-              CORE_INTEGRATION_ORGANIZATION_CONNECTION_INSTRUCTION_DEFINITIONS[
-                name
-              ].params.parse(params),
-            )
-          : Promise.reject(
-              new CanopyClientError({
-                kind: 'invalid_argument',
-                message: `Invalid ${name} request.`,
-                retry: { kind: 'never' },
-              }),
-            ),
-      ),
+    instruction: async (name, params) => await INSTRUCTIONS[name](params),
   };
 }

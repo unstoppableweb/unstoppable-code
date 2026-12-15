@@ -44,7 +44,7 @@ import {
 } from './preserve-stored-keys';
 import {
   createPreferencesRepository,
-  type PreferencesRepository,
+  type PreferencesOwnerRepository,
   type PreferencesRepositoryHooks,
 } from './repository';
 
@@ -93,6 +93,11 @@ export interface DaemonPreferencesOptions<K extends string> {
   /** Trusted composition only; defaults to the compiled ownership rows. */
   readonly ownership?: readonly StorageOwnershipRow[];
   readonly writeVersion?: number;
+  /**
+   * The repository's `lastGoodWriteVersion`: last-good stays readable by
+   * builds that read only an older envelope version (CAN-8422).
+   */
+  readonly lastGoodWriteVersion?: number;
   /** The repository's `readMayRecover`: the host's write latch. */
   readonly readMayRecover?: () => boolean;
   readonly hooks?: Omit<
@@ -109,7 +114,7 @@ export type StoredUsageDataChoices = Record<
 >;
 
 export interface DaemonPreferences {
-  readonly repository: PreferencesRepository<DaemonStoredPreferences>;
+  readonly repository: PreferencesOwnerRepository<DaemonStoredPreferences>;
   /** The wrapped codec the repository merges with. */
   readonly codec: PreferencesCodec<DaemonStoredPreferences>;
   /**
@@ -274,6 +279,8 @@ export function createDaemonPreferences<K extends string>(
         observation.primaryText = text;
       return text;
     },
+    // The consent journal's overlay keeps this one as is.
+    readStoredText: (slot) => readFile(slotPath(slot), 'utf8'),
     exists: (slot) =>
       stat(slotPath(slot)).then(
         () => true,
@@ -319,6 +326,7 @@ export function createDaemonPreferences<K extends string>(
     document: () => document,
     codec,
     writeVersion: options.writeVersion,
+    lastGoodWriteVersion: options.lastGoodWriteVersion,
     ...(options.readMayRecover && { readMayRecover: options.readMayRecover }),
     log: options.log,
     hooks: {

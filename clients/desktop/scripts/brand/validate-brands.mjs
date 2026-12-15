@@ -163,6 +163,21 @@ function validateAssets(brand, manifest, errors) {
       'an ICNS file',
     );
   }
+  // An Icon Composer `.icon` is a directory bundle, so it can't go through
+  // assertAsset's file check.
+  const macIconComposer = brand.__paths.macIconComposer;
+  if (macIconComposer !== undefined) {
+    const rel = relative(root, macIconComposer);
+    if (
+      extname(macIconComposer).toLowerCase() !== '.icon' ||
+      !statSync(macIconComposer).isDirectory() ||
+      !existsSync(join(macIconComposer, 'icon.json'))
+    ) {
+      errors.push(
+        `${brand.id}: assets.macIconComposer must be an Icon Composer .icon directory with an icon.json: ${rel}`,
+      );
+    }
+  }
   if (brand.__paths.windowsIconIco !== undefined) {
     assertAsset(
       errors,

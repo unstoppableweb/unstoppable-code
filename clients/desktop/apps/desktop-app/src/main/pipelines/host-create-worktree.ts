@@ -22,6 +22,7 @@ import { access, mkdir } from 'node:fs/promises';
 import * as path from 'node:path';
 import type { BrowserWindow } from 'electron';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import type { TaskCreator } from '@canopy/desktop-shared/types';
 import { W5CommitRefusedError } from '@canopy/desktop-shared/node/w5-commit-log/errors';
 import {
   PipelineHostRefusal,
@@ -39,6 +40,7 @@ import type {
   PipelineHostActionResult,
 } from '@canopy/execution-engine/node/pipelines/executor/types';
 import { writeFileAtomically } from '../lib/atomic-file';
+import { creatingBot } from '../lib/creating-bot';
 import { getWorkspaceWorktreeDir, getWorktreeDir } from '../lib/paths';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { readWorkspaceConfigDetailed } from '../lib/workspace-persistence';
@@ -373,7 +375,7 @@ class CreateWorktreeOperation {
       return await this.execute();
     } catch (error) {
       // Another caller's deadline finalized the shared attempt: its result stands.
-      if (this.finalizing) return this.finalizing;
+      if (this.finalizing) return await this.finalizing;
       await this.markUncertain(error);
       throw error;
     } finally {
@@ -537,6 +539,7 @@ class CreateWorktreeOperation {
         base: toBaseSelection(inputs),
         idempotencyKey: this.caller.idempotencyKey,
         callerSource: 'pipeline-host',
+        ...stepCreator(this.caller),
         onKeyedReplay: () => {
           this.replayed = true;
         },
@@ -568,6 +571,13 @@ class CreateWorktreeOperation {
     error: unknown,
   ): PipelineHostActionResult | undefined {
     const outputs = projectOutputs(this.inputs.projectId);
+    // CAN-10101: the Bot's limit clears when one of its tasks finishes.
+    if (
+      error instanceof WorktreeCreationRefusedError &&
+      (error.reason === 'bot-work-limit' ||
+        error.reason === 'bot-work-limit-unreadable')
+    )
+      return failure('target_not_ready', error.message, outputs);
     if (
       error instanceof WorktreeCreationRefusedError ||
       error instanceof IdentifierValidationError
@@ -588,6 +598,14 @@ class CreateWorktreeOperation {
           return failure(
             'target_not_ready',
             `Task creation in project \`${this.inputs.projectId}\` can't continue right now; check the project and try again`,
+            outputs,
+          );
+        // Maintenance settled this step's create without a task and kept its
+        // files (CAN-7263); its key refuses for good.
+        case 'create-abandoned':
+          return failure(
+            'authorization_conflict',
+            "This step's task creation was abandoned and its files were kept; start a new run",
             outputs,
           );
         default:
@@ -1376,6 +1394,20 @@ function waitOrAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
       signal.removeEventListener('abort', onAbort);
     });
   });
+}
+
+/**
+ * CAN-10101: the custom Bot behind a step, from its run's trusted agent
+ * origin (the execution record, never the step inputs). Its worktree is that
+ * Bot's task: recorded, counted and admitted against the Bot's work limit.
+ * The Orchestrator records none, as its relayed creates (CAN-10087). Kept
+ * out of both fingerprints.
+ */
+function stepCreator(caller: PipelineHostActionCaller): {
+  createdBy?: TaskCreator;
+} {
+  const createdBy = creatingBot(caller.agentOrigin?.projectId);
+  return createdBy === undefined ? {} : { createdBy };
 }
 
 export async function runCreateWorktreeHostAction(

@@ -10,6 +10,7 @@ import {
   ToolApprovalDock as SharedToolApprovalDock,
   type ToolApprovalDockDisplayed,
 } from '@canopy/ui-shared/components';
+import { localProposalChat } from './bot-proposal-rows';
 import { useScopeCapabilities } from '@/hooks/useScopeCapabilities';
 import { mintFenceTokenFor } from '@/stores/chat/paired-computer/dispatch-fence';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
@@ -119,6 +120,8 @@ export const ToolApprovalDock = memo(function ToolApprovalDock({
       focusComposer={focusComposer}
       onDisplayedChange={setDisplayed}
       ruleScopes={ruleScopes}
+      // CAN-9953: turned on only at the computer whose Bots it covers.
+      botAlwaysAllow={localProposalChat(chatId) !== undefined}
       {...(readOnlyHint !== undefined ? { readOnlyHint } : {})}
     />
   );

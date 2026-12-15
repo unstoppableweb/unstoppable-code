@@ -29,19 +29,12 @@ import { WorktreeTopBar } from '@/components/panels/WorktreeTopBar';
 import { AuxPanelWindow } from '@/components/panels/AuxPanelWindow';
 import { PanelContentRoot } from '@/components/panels/PanelContentRoot';
 import { PanelGridSurface } from '@/components/panels/PanelGridSurface';
-import { ForkedContainerNotice } from '@/components/shared-containers/ForkedContainerNotice';
 import { WorktreeGitActionError } from '@/components/github/WorktreeGitActionError';
 import { useWorktreeScriptActions } from '@/components/panels/useWorktreeScriptActions';
 import { PairedWorktreeTopBar } from '@/paired-computers/PairedWorktreeTopBar';
 import { ChatStateNotices } from '@/components/chat/ChatStateNotices';
 import { useChatStore } from '@/stores/chatStore';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
-
-/** Where a forked worktree's focus request lands (CAN-4782). */
-const WORKTREE_FORK_FOCUS_TARGET = {
-  page: 'main',
-  headerTestId: 'worktree-top-bar',
-} as const;
 
 const HomeSurface = lazy(async () => {
   const mod = await import('@/components/home/HomeSurface');
@@ -226,11 +219,6 @@ export function WorktreePart({
           <WorktreeGitActionError
             projectId={projectId}
             worktreeId={worktreeId}
-          />
-          <ForkedContainerNotice
-            projectId={projectId}
-            worktreeId={worktreeId}
-            focusTarget={WORKTREE_FORK_FOCUS_TARGET}
           />
         </>
       )}

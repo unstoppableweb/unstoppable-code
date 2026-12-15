@@ -8,10 +8,15 @@ import {
   rmdir,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { chatEvidenceFileHasVerification } from '../feedback/feedback-chat-evidence';
 import { ChatStateV2Backend } from '../services/chat-state-v2-backend';
+import './chat-storage-host-ports';
 import { ChatStorageV2 } from './chat-storage-v2';
+import {
+  CHAT_SCOPE_WRITER_LOCKS_DIRECTORY,
+  releaseChatScopeWriterLock,
+} from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/writer';
 import { openStandaloneHistorySnapshot } from './standalone-history';
 import { isErrnoException } from './type-guards';
 import { portableChatMessage } from './portable-chat-message';
@@ -63,6 +68,8 @@ export async function flushStagedScope(store: ChatStorageV2): Promise<void> {
     await backend.flush();
   } finally {
     backend.releaseJournal();
+    // A private copy: nobody else writes it, and its folder is deleted next.
+    await releaseChatScopeWriterLock(store.directory);
   }
 }
 
@@ -83,7 +90,13 @@ export async function copyPortableHistory(
     validateId(chatId, 'chatId');
     await withTransferStaging(async (staging) => {
       const stagedChat = join(staging, chatId);
-      await cp(src, stagedChat, { recursive: true });
+      // Never open a writer lock file: reading one this process holds would
+      // release it, and a lock means nothing in another data root.
+      await cp(src, stagedChat, {
+        recursive: true,
+        filter: (path) =>
+          !path.split(sep).includes(CHAT_SCOPE_WRITER_LOCKS_DIRECTORY),
+      });
       const snapshot = join(stagedChat, 'conversation.json');
       const candidate = new ChatStorageV2(stagedChat, chatId, [snapshot]);
       const store = (await candidate.journalFile())
@@ -106,6 +119,7 @@ export async function copyPortableHistory(
             'conversation.json',
             'chat-storage-v2',
             'chat-storage-manifests',
+            CHAT_SCOPE_WRITER_LOCKS_DIRECTORY,
           ].includes(sidecar)
         )
           continue;

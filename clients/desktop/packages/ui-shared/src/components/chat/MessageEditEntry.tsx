@@ -233,6 +233,7 @@ export function MessageEditSurface({
         {...props}
         {...gesture}
         variant="subtle"
+        corner="16"
         padding="compact"
         className="relative"
       >

@@ -17,12 +17,12 @@ jest.mock('../../lib/github-pat-env', () => ({
   readGitHubPatForExecution: jest.fn(),
 }));
 jest.mock('../../lib/linear-auth', () => ({ resolveLinearToken: jest.fn() }));
-jest.mock('../../shared-containers/run-env-store', () => ({
-  readSharedContainerRunEnvironment: jest.fn(),
-}));
 
 import { readEnvironmentConfig } from '../../lib/user-environment-store';
 import { readGitHubPatForExecution } from '../../lib/github-pat-env';
+import * as safeStorageModule from '../../lib/safe-storage';
+import { SafeStorageWriteError } from '../../lib/safe-storage';
+import { getEnvironmentValueWritePolicy } from '../../lib/secure-storage-policy';
 import { storedSecretRef } from '../../lib/stored-secrets';
 import { environmentSecretSlot } from '../../lib/environment-secret-view';
 import { desktopExecutionSecretReader } from '../reader';
@@ -201,5 +201,48 @@ it('the worker host modules import no secret store', () => {
         forbidden.some((suffix) => specifier.endsWith(suffix)),
       ),
     ).toEqual([]);
+  }
+});
+
+it('refuses the default plaintext environment-value exception when no Electron safeStorage context exists', () => {
+  // Jest maps 'electron' to a mock, so simulate a missing Electron safeStorage context.
+  const spy = jest
+    .spyOn(safeStorageModule, 'getReadableSafeStorage')
+    .mockReturnValue(null);
+  try {
+    const envPolicy = getEnvironmentValueWritePolicy();
+    expect(envPolicy.encryptionAvailable).toBe(false);
+    let caught: unknown;
+    try {
+      envPolicy.encode('SHOULD_NOT_FALLBACK_TO_PLAINTEXT');
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(SafeStorageWriteError);
+    if (caught instanceof SafeStorageWriteError) {
+      expect(caught.state).toBe('unavailable');
+      expect(caught.backend).toBeNull();
+    }
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it('keeps the historical plaintext exception only while a provider exists and says encryption is unavailable', () => {
+  const spy = jest
+    .spyOn(safeStorageModule, 'getReadableSafeStorage')
+    .mockReturnValue({
+      isEncryptionAvailable: (): boolean => false,
+      decryptString: (): string => '',
+    });
+  try {
+    const envPolicy = getEnvironmentValueWritePolicy();
+    expect(envPolicy.encryptionAvailable).toBe(false);
+    expect(envPolicy.encode('PLAIN_EXCEPTION=value')).toEqual({
+      kind: 'plain-text',
+      value: 'PLAIN_EXCEPTION=value',
+    });
+  } finally {
+    spy.mockRestore();
   }
 });

@@ -2,16 +2,18 @@ import { lstat, open, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import {
   createPlatformEndpointServices,
-  createLinuxColdPathMapper,
   createPlatformServices,
+  OWNED_CHILD_FILE,
+  WINDOWS_PROCESS_FILE,
+} from '@canopy/core-platform';
+import {
+  createLinuxColdPathMapper,
   observeLinuxColdProcesses,
   observeWindowsColdProcesses,
-  OWNED_CHILD_FILE,
   WindowsColdInspectionError,
-  WINDOWS_PROCESS_FILE,
   type NativeColdProcess,
   type LinuxColdCensusOptions,
-} from '@canopy/core-platform';
+} from '@canopy/core-platform/internal-root-cold';
 import { internalRootMigrationProgress } from './progress';
 import { InternalRootMigrationRefused } from '@canopy/core-runtime/node/internal-root-migration';
 import { daemonName, type BrandCore } from '@canopy/protocol/brand';
@@ -118,17 +120,40 @@ export async function readInternalRootManagedPids(
         typeof value !== 'object' ||
         value === null ||
         !('version' in value) ||
-        value.version !== 1
+        (value.version !== 1 && value.version !== 2)
       )
         throw new Error('Invalid managed process registry');
-      const records: unknown = name.startsWith('claude')
-        ? 'processes' in value
-          ? value.processes
-          : undefined
-        : 'pids' in value
-          ? value.pids
-          : undefined;
-      if (!Array.isArray(records) || records.length > 4096)
+      const key = name.startsWith('claude') ? 'processes' : 'pids';
+      // Version 2 (CAN-9909, core-daemon its writer) holds one slice per
+      // owner; every owner's PIDs are hints.
+      const slices: readonly unknown[] =
+        value.version === 1
+          ? [value]
+          : 'owners' in value &&
+              typeof value.owners === 'object' &&
+              value.owners !== null &&
+              !Array.isArray(value.owners)
+            ? Object.values(value.owners)
+            : [undefined];
+      const records: unknown = slices.every(
+        (slice) => typeof slice === 'object' && slice !== null,
+      )
+        ? slices.flatMap((slice) => {
+            const entries: unknown =
+              typeof slice === 'object' && slice !== null && key in slice
+                ? (slice as Record<string, unknown>)[key]
+                : undefined;
+            const list: readonly unknown[] = Array.isArray(entries)
+              ? entries
+              : [undefined];
+            return list;
+          })
+        : undefined;
+      if (
+        !Array.isArray(records) ||
+        records.length > 4096 ||
+        records.includes(undefined)
+      )
         throw new Error('Incomplete managed process registry');
       const entries: readonly unknown[] = records;
       for (const record of entries) {

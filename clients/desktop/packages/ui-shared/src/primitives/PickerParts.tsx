@@ -114,7 +114,7 @@ const PICKER_TRIGGER_SHELLS: Record<PickerTriggerVariant, string> = {
   // The shared field look (`TextInput`, `Select`): the 1px `shadow-field` edge
   // on a transparent fill, the shared row corners. Default callers sit in
   // 32px rows; the composer size opts into a 40px filled field.
-  field: `gap-2 rounded-row text-s shadow-field transition-[box-shadow,background-color,transform,scale] ${DROPDOWN_TRIGGER_INTERACTION_CLASS} disabled:pointer-events-none`,
+  field: `gap-2 rounded-row text-s shadow-field transition-[box-shadow,transform,scale] ${DROPDOWN_TRIGGER_INTERACTION_CLASS} disabled:pointer-events-none`,
 };
 
 // Capsule heights, in small text. Field geometry is selected separately below.
@@ -140,10 +140,22 @@ const PICKER_TRIGGER_INKS: Record<PickerTriggerVariant, string> = {
   field: 'fg-primary',
 };
 
+// A capsule dims like the composer chip: 40% opacity, no hover surface, and
+// the resting ink kept under the pointer. A field takes the shared field's
+// disabled fill and ink, as `Select` does (colors.md, CAN-9674).
+const PICKER_TRIGGER_DISABLED: Record<PickerTriggerVariant, string> = {
+  capsule: 'disabled:opacity-40',
+  field: 'disabled:bg-disabled disabled:fg-disabled',
+};
+
+const PICKER_TRIGGER_UNAVAILABLE: Record<PickerTriggerVariant, string> = {
+  capsule: ' cursor-not-allowed opacity-40',
+  field:
+    ' cursor-not-allowed aria-disabled:bg-disabled aria-disabled:fg-disabled',
+};
+
 /**
- * Shared trigger geometry; callers compose their domain icon and label. The
- * disabled treatment is the composer chip's: 40% opacity, no hover surface,
- * and the resting ink kept under the pointer.
+ * Shared trigger geometry; callers compose their domain icon and label.
  */
 export const PickerTrigger = forwardRef<HTMLButtonElement, PickerTriggerProps>(
   function PickerTrigger(
@@ -170,7 +182,7 @@ export const PickerTrigger = forwardRef<HTMLButtonElement, PickerTriggerProps>(
         ref={ref}
         type={type}
         aria-disabled={unavailable || props['aria-disabled']}
-        className={`${PICKER_TRIGGER_FOCUS[variant]}${coarsePointerTarget ? ` ${COARSE_HIT_AREA_CLASS}` : ''}${unavailable ? ' cursor-not-allowed opacity-40' : ''} flex min-w-0 items-center text-left disabled:cursor-not-allowed disabled:opacity-40 ${variant === 'capsule' ? PICKER_TRIGGER_HEIGHTS[size] : size === 'composer' ? COMPOSER_PICKER_FIELD : 'h-8 bg-transparent px-2'} ${tone === 'selected' && variant === 'capsule' ? PICKER_TRIGGER_SELECTED_CAPSULE_SHELL : PICKER_TRIGGER_SHELLS[variant]}${
+        className={`${PICKER_TRIGGER_FOCUS[variant]}${coarsePointerTarget ? ` ${COARSE_HIT_AREA_CLASS}` : ''}${unavailable ? PICKER_TRIGGER_UNAVAILABLE[variant] : ''} flex min-w-0 items-center text-left disabled:cursor-not-allowed ${PICKER_TRIGGER_DISABLED[variant]} ${variant === 'capsule' ? PICKER_TRIGGER_HEIGHTS[size] : size === 'composer' ? COMPOSER_PICKER_FIELD : 'h-8 bg-transparent px-2'} ${tone === 'selected' && variant === 'capsule' ? PICKER_TRIGGER_SELECTED_CAPSULE_SHELL : PICKER_TRIGGER_SHELLS[variant]}${
           variant !== 'capsule' || size === 'page'
             ? ''
             : labelOnly
@@ -306,7 +318,7 @@ export const PickerSearchInput = forwardRef<
             input?.focus();
           }}
         >
-          <CloseIcon size={16} />
+          <CloseIcon size="sm" />
         </Button>
       ) : null}
     </div>
@@ -428,13 +440,10 @@ export const PickerTab = forwardRef<HTMLButtonElement, PickerTabProps>(
 
 PickerTab.displayName = 'PickerTab';
 
-const NATIVE_PICKER_LIST_CLASS_NAMES = {
+/** Lists that sit in a scroller their host owns. */
+const HOSTED_PICKER_LIST_CLASS_NAMES = {
   palette: 'p-2',
   'grouped-files': 'py-1',
-  'bounded-options':
-    'grid max-h-40 grid-cols-1 content-start gap-1 overflow-y-auto',
-  'scrolling-tabs':
-    'canopy-panel-tab-list-rows min-h-0 overflow-y-auto outline-none',
 } as const;
 
 type PickerListProps = HTMLAttributes<HTMLDivElement> & {
@@ -445,10 +454,22 @@ type PickerListProps = HTMLAttributes<HTMLDivElement> & {
   edges?: 'both' | 'right';
   /** Fade the scrolled edges over this many pixels. */
   edgeFadeSize?: number;
-  /** `scrollbar` keeps rows clear of an always-visible scrollbar. */
-  gutter?: 'none' | 'scrollbar';
-  /** Lists integrated into a native viewport use the matching spacing and focus treatment. */
-  presentation?: keyof typeof NATIVE_PICKER_LIST_CLASS_NAMES;
+  /**
+   * Insets the rows 16px on both sides so a scrollbar rail never covers a
+   * row's trailing control (layout.md: a pointer-catching region never
+   * covers anything clickable). The same inset on both sides, so the rows
+   * stay centered whether or not the list scrolls.
+   */
+  clearRail?: boolean;
+  /**
+   * Spacing and focus treatment for a list outside a picker surface.
+   * `palette` and `grouped-files` sit in their host's scroller;
+   * `bounded-options` and `scrolling-tabs` scroll themselves.
+   */
+  presentation?:
+    | keyof typeof HOSTED_PICKER_LIST_CLASS_NAMES
+    | 'bounded-options'
+    | 'scrolling-tabs';
 };
 
 export const PickerList = forwardRef<HTMLDivElement, PickerListProps>(
@@ -458,20 +479,46 @@ export const PickerList = forwardRef<HTMLDivElement, PickerListProps>(
       role = 'listbox',
       edges = 'both',
       edgeFadeSize = 0,
-      gutter = 'none',
+      clearRail = false,
       presentation,
       children,
       ...props
     },
     ref,
   ): JSX.Element {
+    if (presentation === 'bounded-options') {
+      return (
+        <OverlayScrollArea
+          viewportRef={ref}
+          viewportProps={{ ...props, role }}
+          viewportClassName={`max-h-40 ${className}`}
+          contentClassName="grid grid-cols-1 content-start gap-1"
+        >
+          {children}
+        </OverlayScrollArea>
+      );
+    }
+    if (presentation === 'scrolling-tabs') {
+      return (
+        <OverlayScrollArea
+          viewportRef={ref}
+          viewportProps={{ ...props, role }}
+          viewportClassName={className}
+          // Out of the menu's 4px inset, so the thumb rides the surface edge
+          // instead of covering the rows' close buttons.
+          railClassName="-right-1"
+        >
+          <div className="canopy-panel-tab-list-rows">{children}</div>
+        </OverlayScrollArea>
+      );
+    }
     if (presentation) {
       return (
         <div
           {...props}
           ref={ref}
           role={role}
-          className={`${NATIVE_PICKER_LIST_CLASS_NAMES[presentation]} ${className}`}
+          className={`${HOSTED_PICKER_LIST_CLASS_NAMES[presentation]} ${className}`}
         >
           {children}
         </div>
@@ -491,8 +538,8 @@ export const PickerList = forwardRef<HTMLDivElement, PickerListProps>(
         viewportRef={ref}
         viewportProps={{ ...props, role }}
         viewportClassName={
-          gutter === 'scrollbar'
-            ? `overflow-x-hidden py-1 pl-1 pr-4 ${className}`
+          clearRail
+            ? `overflow-x-hidden px-4 py-1 ${className}`
             : `overflow-x-hidden ${className}`
         }
         contentClassName="px-1"
@@ -519,8 +566,6 @@ export type PickerOptionTone = 'primary' | 'secondary' | 'accent';
 
 export interface PickerOptionProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   active?: boolean;
-  /** Distinguishes a keyboard-active option from the neutral hover surface. */
-  activeTone?: 'neutral' | 'accent';
   selected?: boolean;
   tone?: PickerOptionTone;
   /**
@@ -574,16 +619,14 @@ const OPTION_UNAVAILABLE_CLASS_NAME =
 
 /**
  * The parts below read the row's tone and disabled state through the
- * `picker-option` group, so a caller sets them once on the row. An
- * unavailable row stays readable in the quaternary ink rather than the
- * control-disabled ink: the picker keeps every row and explains why one is
- * unavailable (DESIGN.md), which a faded row cannot do.
+ * `picker-option` group, so a caller sets them once on the row. A disabled
+ * row draws in the disabled ink, as a disabled menu row does (colors.md,
+ * CAN-9674).
  */
 export const PickerOption = forwardRef<HTMLButtonElement, PickerOptionProps>(
   function PickerOption(
     {
       active = false,
-      activeTone = 'neutral',
       className = '',
       selected = false,
       tone = 'primary',
@@ -597,10 +640,6 @@ export const PickerOption = forwardRef<HTMLButtonElement, PickerOptionProps>(
     ref,
   ): JSX.Element {
     const textClassName = usePickerTextClassName();
-    const accentActive = active && !selected && activeTone === 'accent';
-    const interactionClassName = accentActive
-      ? 'bg-accent-subtle fg-accent-strong hover:bg-accent-subtle focus-visible:bg-accent-subtle'
-      : 'hover:bg-subtle focus-visible:bg-subtle';
     return (
       <button
         {...props}
@@ -609,17 +648,13 @@ export const PickerOption = forwardRef<HTMLButtonElement, PickerOptionProps>(
         data-active={active || undefined}
         data-selected={selected ? 'true' : undefined}
         data-tone={tone === 'primary' ? undefined : tone}
-        className={`canopy-picker-menu-option group/picker-option focus-ring flex min-h-8 pointer-coarse:min-h-11 w-full min-w-0 items-center gap-2 rounded-md px-2 py-2 text-left ${textClassName} font-normal transition-colors ${interactionClassName} disabled:cursor-not-allowed disabled:fg-quaternary disabled:opacity-100 disabled:hover:bg-transparent ${
-          accentActive
-            ? unavailable
-              ? 'cursor-not-allowed opacity-50'
-              : ''
-            : unavailable
-              ? OPTION_UNAVAILABLE_CLASS_NAME
-              : OPTION_TONE_CLASS_NAMES[tone]
+        className={`canopy-picker-menu-option group/picker-option focus-ring flex min-h-8 pointer-coarse:min-h-11 w-full min-w-0 items-center gap-2 rounded-md px-2 py-2 text-left ${textClassName} font-normal transition-colors hover:bg-subtle focus-visible:bg-subtle disabled:cursor-not-allowed disabled:fg-disabled disabled:opacity-100 disabled:hover:bg-transparent ${
+          unavailable
+            ? OPTION_UNAVAILABLE_CLASS_NAME
+            : OPTION_TONE_CLASS_NAMES[tone]
         }${trailingControl ? ' pr-10' : ''}${TRAILING_SLOT_CLASS_NAMES[trailingSlots]}${
           rowHoverSurface ? ' group-hover/model-row:bg-subtle' : ''
-        } ${active && !selected && !accentActive ? 'bg-subtle' : ''} ${className}`}
+        } ${active && !selected ? 'bg-subtle' : ''} ${className}`}
       />
     );
   },
@@ -644,7 +679,7 @@ const LEADING_TONE_CLASS_NAMES: Record<PickerOptionLeadingTone, string> = {
 
 /** The row's tone and disabled state, read through the `picker-option` group. */
 const FOLLOWS_ROW_CLASS_NAME =
-  'group-data-[tone=accent]/picker-option:fg-accent group-disabled/picker-option:fg-quaternary';
+  'group-data-[tone=accent]/picker-option:fg-accent group-disabled/picker-option:fg-disabled';
 
 export interface PickerOptionLeadingProps extends HTMLAttributes<HTMLSpanElement> {
   /**
@@ -722,7 +757,7 @@ export function PickerOptionDescription({
   return (
     <span
       {...props}
-      className={`block truncate text-2xs leading-3 fg-tertiary group-disabled/picker-option:fg-quaternary ${className}`}
+      className={`block truncate text-2xs leading-3 fg-tertiary group-disabled/picker-option:fg-disabled ${className}`}
     />
   );
 }

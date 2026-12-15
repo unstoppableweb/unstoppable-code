@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import type { WorkspaceLayoutMode } from '@canopy/desktop-shared/types';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { isWebCoreScope } from '@/lib/chat-authority';
+import { resolveIpcOperationFailure } from '@/lib/ipc-operation-failure';
 import { webCorePanelLayouts } from '@/lib/panels/panel-layout-storage';
 import {
   dropWorktreeLayoutReadAhead,
@@ -23,7 +24,10 @@ export interface WorkspaceLayoutModeEntry {
   mode: WorkspaceLayoutMode;
   status: WorkspaceLayoutModeStatus;
   error?: string;
+  nonRetryable?: boolean;
   requestId: number;
+  /** True while reloading a previously errored entry before committing mode. */
+  recovering?: boolean;
 }
 interface WorkspaceLayoutModeState {
   entries: Record<string, WorkspaceLayoutModeEntry>;
@@ -44,6 +48,204 @@ let failNextSaveForE2e = false;
 // One counter for every worktree: an entry dropped and created again never
 // reuses the id of a read that is still out.
 let lastRequestId = 0;
+
+// Background-service recovery tracking: retries mounted local entries stuck in
+// `status === 'error'` once the local daemon returns to `state === 'ok'`,
+// deferring while an explicit `save()` is in flight so a stale read can never
+// supersede an active user save.
+let backgroundServiceOkGeneration = 0;
+let stopBackgroundServiceStatusListener: (() => void) | null = null;
+const inFlightSaves = new Map<string, number>();
+const latestSaveRequestIds = new Map<string, number>();
+interface SettledLatestSaveOutcome {
+  readonly requestId: number;
+  readonly succeeded: boolean;
+  readonly uncertainLocal: boolean;
+  readonly okGenAtStart: number;
+}
+const settledLatestSaveOutcomes = new Map<string, SettledLatestSaveOutcome>();
+const supersededSucceededSaveKeys = new Set<string>();
+const deferredRecoveryKeys = new Set<string>();
+const deferredReadsAfterSave = new Set<string>();
+// Keys whose last local save failed with an unknown outcome (for example, the
+// daemon committed the mode change and its response was lost). Tracked so
+// background-service recovery and subsequent loads re-read the committed mode
+// instead of staying pinned to the pre-save `ready` value.
+const uncertainSaveOutcomeKeys = new Set<string>();
+// Bounded retry schedule for transient local mode-read errors (for example, an
+// atomic registry replacement causing a retryable daemon read failure while the
+// daemon connection itself stays healthy so no status-change event fires).
+const TRANSIENT_MODE_READ_RETRY_DELAYS_MS = [250, 1_000, 3_000] as const;
+const transientReadRetryTimers = new Map<
+  string,
+  ReturnType<typeof setTimeout>
+>();
+const transientReadRetryAttempts = new Map<string, number>();
+
+function clearTransientReadRetry(
+  worktreeKey: string,
+  resetAttempts: boolean,
+): void {
+  const timer = transientReadRetryTimers.get(worktreeKey);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    transientReadRetryTimers.delete(worktreeKey);
+  }
+  if (resetAttempts) {
+    transientReadRetryAttempts.delete(worktreeKey);
+  }
+}
+
+function scheduleTransientReadRetry(
+  worktreeKey: string,
+  failedRequestId: number,
+): void {
+  if (!isLocalBackgroundServiceKey(worktreeKey)) return;
+  clearTransientReadRetry(worktreeKey, false);
+  const attempt = transientReadRetryAttempts.get(worktreeKey) ?? 0;
+  if (attempt >= TRANSIENT_MODE_READ_RETRY_DELAYS_MS.length) {
+    return;
+  }
+  transientReadRetryAttempts.set(worktreeKey, attempt + 1);
+  const delayMs = TRANSIENT_MODE_READ_RETRY_DELAYS_MS[attempt];
+  const timer = setTimeout(() => {
+    if (transientReadRetryTimers.get(worktreeKey) === timer) {
+      transientReadRetryTimers.delete(worktreeKey);
+    }
+    if ((inFlightSaves.get(worktreeKey) ?? 0) > 0) {
+      deferredRecoveryKeys.add(worktreeKey);
+      return;
+    }
+    const state = useWorkspaceLayoutModeStore.getState();
+    const entry = state.entries[worktreeKey];
+    if (
+      entry?.status === 'error' &&
+      entry.nonRetryable !== true &&
+      entry.requestId === failedRequestId
+    ) {
+      void state.load(worktreeKey);
+    }
+  }, delayMs);
+  transientReadRetryTimers.set(worktreeKey, timer);
+}
+
+function scheduleUncertainSaveReadback(
+  worktreeKey: string,
+  expectedRequestId: number,
+): void {
+  if (!isLocalBackgroundServiceKey(worktreeKey)) return;
+  clearTransientReadRetry(worktreeKey, false);
+  const attempt = transientReadRetryAttempts.get(worktreeKey) ?? 0;
+  if (attempt >= TRANSIENT_MODE_READ_RETRY_DELAYS_MS.length) {
+    return;
+  }
+  transientReadRetryAttempts.set(worktreeKey, attempt + 1);
+  const delayMs = TRANSIENT_MODE_READ_RETRY_DELAYS_MS[attempt];
+  const timer = setTimeout(() => {
+    if (transientReadRetryTimers.get(worktreeKey) === timer) {
+      transientReadRetryTimers.delete(worktreeKey);
+    }
+    if ((inFlightSaves.get(worktreeKey) ?? 0) > 0) {
+      deferredReadsAfterSave.add(worktreeKey);
+      return;
+    }
+    const state = useWorkspaceLayoutModeStore.getState();
+    const entry = state.entries[worktreeKey];
+    if (
+      entry !== undefined &&
+      entry.requestId === expectedRequestId &&
+      uncertainSaveOutcomeKeys.has(worktreeKey)
+    ) {
+      schedulePostSaveRefresh(worktreeKey);
+    }
+  }, delayMs);
+  transientReadRetryTimers.set(worktreeKey, timer);
+}
+
+function schedulePostSaveRefresh(worktreeKey: string): void {
+  const state = useWorkspaceLayoutModeStore.getState();
+  const current = state.entries[worktreeKey];
+  if (current === undefined) return;
+  useWorkspaceLayoutModeStore.setState((prev) => {
+    const entry = prev.entries[worktreeKey];
+    if (entry === undefined) return prev;
+    return {
+      entries: {
+        ...prev.entries,
+        [worktreeKey]: {
+          mode: entry.mode,
+          status: 'loading',
+          recovering: true,
+          requestId: entry.requestId,
+        },
+      },
+    };
+  });
+  void useWorkspaceLayoutModeStore.getState().load(worktreeKey);
+}
+
+function isLocalBackgroundServiceKey(worktreeKey: string): boolean {
+  const { projectId } = splitKey(worktreeKey);
+  return !isWebCoreScope(projectId) && !isPairedComputerId(projectId);
+}
+
+function isNonRetryableModeLoadError(error: unknown): boolean {
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.appErrors?.resolveOperationFailure === 'function'
+  ) {
+    const failure = resolveIpcOperationFailure(error);
+    return !(
+      failure !== undefined &&
+      failure.retry.kind !== 'never' &&
+      (failure.status === 'unavailable' ||
+        failure.status === 'deadline_exceeded')
+    );
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return message.includes('does not support panel layout storage');
+}
+
+function scheduleRecoveryLoad(worktreeKey: string): void {
+  if (!isLocalBackgroundServiceKey(worktreeKey)) return;
+  clearTransientReadRetry(worktreeKey, true);
+  if ((inFlightSaves.get(worktreeKey) ?? 0) > 0) {
+    deferredRecoveryKeys.add(worktreeKey);
+    return;
+  }
+  const state = useWorkspaceLayoutModeStore.getState();
+  const entry = state.entries[worktreeKey];
+  if (entry?.status === 'error' && entry.nonRetryable !== true) {
+    void state.load(worktreeKey);
+  }
+}
+
+function ensureBackgroundServiceRecoveryListener(): void {
+  if (stopBackgroundServiceStatusListener !== null) return;
+  if (
+    typeof window === 'undefined' ||
+    typeof window.api?.backgroundService?.onStatusChanged !== 'function'
+  ) {
+    return;
+  }
+  stopBackgroundServiceStatusListener =
+    window.api.backgroundService.onStatusChanged((status) => {
+      if (status.state !== 'ok') return;
+      backgroundServiceOkGeneration += 1;
+      const state = useWorkspaceLayoutModeStore.getState();
+      for (const [worktreeKey, entry] of Object.entries(state.entries)) {
+        if (entry.status === 'error') {
+          scheduleRecoveryLoad(worktreeKey);
+        } else if (uncertainSaveOutcomeKeys.has(worktreeKey)) {
+          if ((inFlightSaves.get(worktreeKey) ?? 0) > 0) {
+            deferredReadsAfterSave.add(worktreeKey);
+          } else {
+            schedulePostSaveRefresh(worktreeKey);
+          }
+        }
+      }
+    });
+}
 
 /**
  * Whether a worktree can be shown in the mode it had on its last visit while
@@ -112,12 +314,21 @@ export const useWorkspaceLayoutModeStore = create<WorkspaceLayoutModeState>(
     lastKnownModes: {},
     load: async (worktreeKey): Promise<WorkspaceLayoutMode> => {
       const existing = get().entries[worktreeKey];
-      if (existing?.status === 'ready') return existing.mode;
+      const hasUncertainSave = uncertainSaveOutcomeKeys.has(worktreeKey);
+      if (existing?.status === 'ready' && !hasUncertainSave) {
+        return existing.mode;
+      }
       lastRequestId += 1;
       const requestId = lastRequestId;
+      const recoveringFromError =
+        existing?.status === 'error' ||
+        existing?.recovering === true ||
+        hasUncertainSave;
+      clearTransientReadRetry(worktreeKey, !recoveringFromError);
+      const layoutInMemory = canShowRememberedMode(worktreeKey);
       const remembered = get().lastKnownModes[worktreeKey];
       const shownFromMemory =
-        remembered !== undefined && canShowRememberedMode(worktreeKey);
+        !recoveringFromError && remembered !== undefined && layoutInMemory;
       if (shownFromMemory) {
         // A worktree the user comes back to: its grid shows in the mode it
         // had, without waiting on the read below. Waiting cost every switch
@@ -125,13 +336,19 @@ export const useWorkspaceLayoutModeStore = create<WorkspaceLayoutModeState>(
         // it was built again.
         setPanelLayoutFixedTopology(worktreeKey, remembered === 'minimal');
       }
+      if (recoveringFromError) {
+        dropWorktreeLayoutReadAhead(worktreeKey);
+      }
       // A first visit whose row the user pointed at or pressed: the saved
       // mode was read then, and is used while it is still current (see
       // `layout-read-ahead.ts`). The entry is ready before this returns, so
-      // the grid's host never renders a wait for it.
-      const readAhead = shownFromMemory
-        ? undefined
-        : worktreeModeReadAhead(worktreeKey);
+      // the grid's host never renders a wait for it. Skip read-ahead when
+      // recovering from an error or when a layout is already in memory with
+      // no trusted remembered mode, so mounted Minimal repair always runs.
+      const readAhead =
+        shownFromMemory || recoveringFromError || layoutInMemory
+          ? undefined
+          : worktreeModeReadAhead(worktreeKey);
       if (readAhead !== undefined) {
         const mode: WorkspaceLayoutMode =
           readAhead.mode === 'minimal' ? 'minimal' : 'advanced';
@@ -150,22 +367,104 @@ export const useWorkspaceLayoutModeStore = create<WorkspaceLayoutModeState>(
           ...state.entries,
           [worktreeKey]: shownFromMemory
             ? { mode: remembered, status: 'ready', requestId }
-            : { mode: 'advanced', status: 'loading', requestId },
+            : recoveringFromError
+              ? {
+                  mode: existing?.mode ?? 'advanced',
+                  status: 'loading',
+                  recovering: true,
+                  requestId,
+                }
+              : { mode: 'advanced', status: 'loading', requestId },
         },
       }));
       const read = (async (): Promise<WorkspaceLayoutMode> => {
+        ensureBackgroundServiceRecoveryListener();
+        const okGenAtStart = backgroundServiceOkGeneration;
+        const canCommit = (): boolean =>
+          get().entries[worktreeKey]?.requestId === requestId &&
+          (inFlightSaves.get(worktreeKey) ?? 0) === 0;
+        const noteDeferredReadIfSaveInFlight = (): void => {
+          if (
+            get().entries[worktreeKey]?.requestId === requestId &&
+            (inFlightSaves.get(worktreeKey) ?? 0) > 0
+          ) {
+            deferredReadsAfterSave.add(worktreeKey);
+          }
+        };
         try {
           // Each worktree opens in its own saved mode. Early access never
           // picks one for it, but the Minimal layout repair reads the setting,
           // so it has to be known before the layout loads.
           await whenExperimentalFeaturesHydrated();
           const mode = await loadOwnWorktreeLayoutMode(worktreeKey);
+          if (!canCommit()) {
+            noteDeferredReadIfSaveInFlight();
+            return get().entries[worktreeKey]?.mode ?? mode;
+          }
           const current = get().entries[worktreeKey];
-          if (current?.requestId === requestId) {
+          const needsMountedMinimalRepair =
+            mode === 'minimal' &&
+            (recoveringFromError || current?.mode !== 'minimal') &&
+            canShowRememberedMode(worktreeKey);
+          if (needsMountedMinimalRepair) {
+            const { prepareAndRepairMountedMinimalLayout } =
+              await import('@/lib/panels/persistence-bridge');
+            const repairOutcome = await prepareAndRepairMountedMinimalLayout(
+              worktreeKey,
+              canCommit,
+            );
+            if (repairOutcome === 'aborted') {
+              noteDeferredReadIfSaveInFlight();
+              return get().entries[worktreeKey]?.mode ?? mode;
+            }
+            if (repairOutcome === 'failed') {
+              if (canCommit()) {
+                setPanelLayoutFixedTopology(worktreeKey, false);
+                set((state) => {
+                  const lastKnownModes = { ...state.lastKnownModes };
+                  delete lastKnownModes[worktreeKey];
+                  return {
+                    entries: {
+                      ...state.entries,
+                      [worktreeKey]: {
+                        mode: 'advanced',
+                        status: 'error',
+                        requestId,
+                        error: 'Failed to repair Minimal layout after recovery',
+                      },
+                    },
+                    lastKnownModes,
+                  };
+                });
+                if (isLocalBackgroundServiceKey(worktreeKey)) {
+                  if (backgroundServiceOkGeneration !== okGenAtStart) {
+                    scheduleRecoveryLoad(worktreeKey);
+                  } else {
+                    scheduleTransientReadRetry(worktreeKey, requestId);
+                  }
+                }
+              } else {
+                noteDeferredReadIfSaveInFlight();
+              }
+              return 'advanced';
+            }
+            if (repairOutcome === 'not-mounted') {
+              if (!canCommit()) {
+                noteDeferredReadIfSaveInFlight();
+                return get().entries[worktreeKey]?.mode ?? mode;
+              }
+              setPanelLayoutFixedTopology(worktreeKey, true);
+            }
+          } else {
             setPanelLayoutFixedTopology(worktreeKey, mode === 'minimal');
+          }
+          const latest = get().entries[worktreeKey];
+          if (canCommit() && latest !== undefined) {
+            clearTransientReadRetry(worktreeKey, true);
+            uncertainSaveOutcomeKeys.delete(worktreeKey);
             // A remembered mode the read confirms changes nothing: writing
             // it again would only wake every subscriber of this store.
-            if (current.status !== 'ready' || current.mode !== mode) {
+            if (latest.status !== 'ready' || latest.mode !== mode) {
               set((state) => ({
                 entries: {
                   ...state.entries,
@@ -177,24 +476,57 @@ export const useWorkspaceLayoutModeStore = create<WorkspaceLayoutModeState>(
                 },
               }));
             }
+          } else {
+            noteDeferredReadIfSaveInFlight();
           }
           return mode;
         } catch (error) {
-          if (get().entries[worktreeKey]?.requestId === requestId) {
-            setPanelLayoutFixedTopology(worktreeKey, false);
-            set((state) => ({
-              entries: {
-                ...state.entries,
-                [worktreeKey]: {
-                  mode: 'advanced',
-                  status: 'error',
-                  requestId,
-                  error: error instanceof Error ? error.message : String(error),
+          let fallbackMode: WorkspaceLayoutMode = 'advanced';
+          if (canCommit()) {
+            const nonRetryable = isNonRetryableModeLoadError(error);
+            const retryableReadback =
+              !nonRetryable && isLocalBackgroundServiceKey(worktreeKey);
+            const retainedMode = retryableReadback
+              ? get().lastKnownModes[worktreeKey]
+              : undefined;
+            fallbackMode = retainedMode ?? 'advanced';
+            setPanelLayoutFixedTopology(
+              worktreeKey,
+              fallbackMode === 'minimal',
+            );
+            set((state) => {
+              const lastKnownModes = { ...state.lastKnownModes };
+              if (retainedMode === undefined) {
+                delete lastKnownModes[worktreeKey];
+              }
+              return {
+                entries: {
+                  ...state.entries,
+                  [worktreeKey]: {
+                    mode: fallbackMode,
+                    status: 'error',
+                    requestId,
+                    ...(nonRetryable ? { nonRetryable: true } : {}),
+                    error:
+                      error instanceof Error ? error.message : String(error),
+                  },
                 },
-              },
-            }));
+                lastKnownModes,
+              };
+            });
+            if (retryableReadback) {
+              if (backgroundServiceOkGeneration !== okGenAtStart) {
+                scheduleRecoveryLoad(worktreeKey);
+              } else {
+                scheduleTransientReadRetry(worktreeKey, requestId);
+              }
+            } else {
+              clearTransientReadRetry(worktreeKey, true);
+            }
+          } else {
+            noteDeferredReadIfSaveInFlight();
           }
-          return 'advanced';
+          return fallbackMode;
         }
       })();
       if (shownFromMemory) {
@@ -207,34 +539,168 @@ export const useWorkspaceLayoutModeStore = create<WorkspaceLayoutModeState>(
     },
     save: async (worktreeKey, mode): Promise<void> => {
       const existing = get().entries[worktreeKey];
+      clearTransientReadRetry(worktreeKey, true);
       lastRequestId += 1;
       const requestId = lastRequestId;
-      set((state) => ({
-        entries: {
-          ...state.entries,
-          [worktreeKey]: {
-            mode: existing?.mode ?? 'advanced',
-            status: existing?.status ?? 'loading',
-            requestId,
-          },
-        },
-      }));
-      if (__CANOPY_E2E__ && failNextSaveForE2e) {
-        failNextSaveForE2e = false;
-        throw new Error('E2E forced project layout mode save failure');
+      ensureBackgroundServiceRecoveryListener();
+      const okGenAtSaveStart = backgroundServiceOkGeneration;
+      inFlightSaves.set(worktreeKey, (inFlightSaves.get(worktreeKey) ?? 0) + 1);
+      latestSaveRequestIds.set(worktreeKey, requestId);
+      settledLatestSaveOutcomes.delete(worktreeKey);
+      if (existing?.recovering === true) {
+        deferredRecoveryKeys.add(worktreeKey);
       }
-      await saveOwnWorktreeLayoutMode(worktreeKey, mode);
-      if (get().entries[worktreeKey]?.requestId !== requestId) return;
-      setPanelLayoutFixedTopology(worktreeKey, mode === 'minimal');
-      set((state) => ({
-        entries: {
-          ...state.entries,
-          [worktreeKey]: { mode, status: 'ready', requestId },
-        },
-        lastKnownModes: { ...state.lastKnownModes, [worktreeKey]: mode },
-      }));
+      let succeeded = false;
+      let forcedE2eFailure = false;
+      let nonRetryableSaveFailure = false;
+      try {
+        set((state) => ({
+          entries: {
+            ...state.entries,
+            [worktreeKey]: {
+              mode: existing?.mode ?? 'advanced',
+              status:
+                existing?.recovering === true
+                  ? 'error'
+                  : (existing?.status ?? 'loading'),
+              requestId,
+            },
+          },
+        }));
+        if (__CANOPY_E2E__ && failNextSaveForE2e) {
+          failNextSaveForE2e = false;
+          forcedE2eFailure = true;
+          throw new Error('E2E forced project layout mode save failure');
+        }
+        await saveOwnWorktreeLayoutMode(worktreeKey, mode);
+        succeeded = true;
+        deferredRecoveryKeys.delete(worktreeKey);
+        uncertainSaveOutcomeKeys.delete(worktreeKey);
+        if (latestSaveRequestIds.get(worktreeKey) !== requestId) {
+          // Record that an older save committed while a newer save superseded
+          // it, so if the newer save fails we reconcile against the daemon.
+          supersededSucceededSaveKeys.add(worktreeKey);
+          set((state) => ({
+            lastKnownModes: { ...state.lastKnownModes, [worktreeKey]: mode },
+          }));
+          return;
+        }
+        const currentEntry = get().entries[worktreeKey];
+        if (currentEntry?.requestId === requestId) {
+          setPanelLayoutFixedTopology(worktreeKey, mode === 'minimal');
+          set((state) => ({
+            entries: {
+              ...state.entries,
+              [worktreeKey]: { mode, status: 'ready', requestId },
+            },
+            lastKnownModes: { ...state.lastKnownModes, [worktreeKey]: mode },
+          }));
+        } else {
+          // Entry was unmounted or remounted while this save was in flight:
+          // record the committed mode so subsequent visits see it, and if the
+          // entry is mounted under a newer requestId, reconcile it once
+          // inFlightSaves drains.
+          set((state) => ({
+            lastKnownModes: { ...state.lastKnownModes, [worktreeKey]: mode },
+          }));
+          if (currentEntry !== undefined) {
+            deferredReadsAfterSave.add(worktreeKey);
+          }
+        }
+      } catch (error) {
+        nonRetryableSaveFailure = isNonRetryableModeLoadError(error);
+        throw error;
+      } finally {
+        const remaining = (inFlightSaves.get(worktreeKey) ?? 1) - 1;
+        const wasLatestSave =
+          latestSaveRequestIds.get(worktreeKey) === requestId;
+        const thisSaveUncertainLocal =
+          !succeeded &&
+          !forcedE2eFailure &&
+          !nonRetryableSaveFailure &&
+          isLocalBackgroundServiceKey(worktreeKey);
+        if (wasLatestSave) {
+          settledLatestSaveOutcomes.set(worktreeKey, {
+            requestId,
+            succeeded,
+            uncertainLocal: thisSaveUncertainLocal,
+            okGenAtStart: okGenAtSaveStart,
+          });
+        }
+        if (remaining <= 0) {
+          inFlightSaves.delete(worktreeKey);
+          const latestOutcome = settledLatestSaveOutcomes.get(worktreeKey);
+          settledLatestSaveOutcomes.delete(worktreeKey);
+          latestSaveRequestIds.delete(worktreeKey);
+          const hadSupersededSuccess =
+            supersededSucceededSaveKeys.delete(worktreeKey);
+          const latestSucceeded = latestOutcome
+            ? latestOutcome.succeeded
+            : succeeded;
+          const isUncertainLocalSave = latestOutcome
+            ? latestOutcome.uncertainLocal
+            : thisSaveUncertainLocal;
+          const latestOkGenAtStart = latestOutcome
+            ? latestOutcome.okGenAtStart
+            : okGenAtSaveStart;
+          if (isUncertainLocalSave) {
+            uncertainSaveOutcomeKeys.add(worktreeKey);
+          }
+          const needsPostSaveRefresh =
+            deferredReadsAfterSave.delete(worktreeKey) ||
+            (hadSupersededSuccess && !latestSucceeded);
+          const needsRecovery =
+            !latestSucceeded && deferredRecoveryKeys.delete(worktreeKey);
+          const recoveredDuringFailedSave =
+            isUncertainLocalSave &&
+            backgroundServiceOkGeneration !== latestOkGenAtStart;
+          if (needsPostSaveRefresh || recoveredDuringFailedSave) {
+            const current = get().entries[worktreeKey];
+            if (current !== undefined) {
+              if (
+                latestSucceeded &&
+                wasLatestSave &&
+                mode === 'advanced' &&
+                !recoveredDuringFailedSave
+              ) {
+                lastRequestId += 1;
+                const appliedRequestId = lastRequestId;
+                setPanelLayoutFixedTopology(worktreeKey, false);
+                set((state) => ({
+                  entries: {
+                    ...state.entries,
+                    [worktreeKey]: {
+                      mode: 'advanced',
+                      status: 'ready',
+                      requestId: appliedRequestId,
+                    },
+                  },
+                  lastKnownModes: {
+                    ...state.lastKnownModes,
+                    [worktreeKey]: 'advanced',
+                  },
+                }));
+              } else {
+                schedulePostSaveRefresh(worktreeKey);
+              }
+            }
+          } else if (needsRecovery) {
+            scheduleRecoveryLoad(worktreeKey);
+          } else if (isUncertainLocalSave) {
+            const current = get().entries[worktreeKey];
+            if (current !== undefined) {
+              scheduleUncertainSaveReadback(worktreeKey, current.requestId);
+            }
+          }
+        } else {
+          inFlightSaves.set(worktreeKey, remaining);
+        }
+      }
     },
     dispose: (worktreeKey): void => {
+      clearTransientReadRetry(worktreeKey, true);
+      deferredRecoveryKeys.delete(worktreeKey);
+      deferredReadsAfterSave.delete(worktreeKey);
       setPanelLayoutFixedTopology(worktreeKey, false);
       set((state) => {
         const entries = { ...state.entries };
@@ -261,7 +727,11 @@ export function useShownWorkspaceLayoutMode(
   );
   return useWorkspaceLayoutModeStore((state): WorkspaceLayoutMode | null => {
     const entry = state.entries[worktreeKey];
-    if (entry?.status === 'ready' || entry?.status === 'error') {
+    if (
+      entry?.status === 'ready' ||
+      entry?.status === 'error' ||
+      entry?.recovering === true
+    ) {
       return entry.mode;
     }
     return layoutInMemory ? (state.lastKnownModes[worktreeKey] ?? null) : null;

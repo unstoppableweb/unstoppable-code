@@ -410,12 +410,45 @@ const FOOTER_CASES: readonly ActionsCase[] = [
     { placement: 'footer', onSteer: noop, onInterrupt: noop, canSteer: false },
   ],
   [
-    'Interrupt disabled',
+    'Scheduled message: Change time, Cancel schedule, Send now',
     {
       placement: 'footer',
-      onSteer: noop,
-      onInterrupt: noop,
-      interruptDisabled: true,
+      variant: 'badge',
+      scheduled: {
+        occurrenceKey: 'lab-scheduled',
+        sendTimeLabel: 'Mon 9:00 AM',
+        onChangeTime: noop,
+        onCancelSchedule: noop,
+        onSendNow: noop,
+      },
+    },
+  ],
+  [
+    'Scheduled message, shared workflow: no Change time',
+    {
+      placement: 'footer',
+      variant: 'badge',
+      scheduled: {
+        occurrenceKey: 'lab-scheduled-shared',
+        sendTimeLabel: 'Mon 9:00 AM',
+        onCancelSchedule: noop,
+        onSendNow: noop,
+      },
+    },
+  ],
+  [
+    'Scheduled message, sending now: Send now disabled',
+    {
+      placement: 'footer',
+      variant: 'badge',
+      scheduled: {
+        occurrenceKey: 'lab-scheduled-busy',
+        sendTimeLabel: 'Mon 9:00 AM',
+        onChangeTime: noop,
+        onCancelSchedule: noop,
+        onSendNow: noop,
+        sendNowBusy: true,
+      },
     },
   ],
   [
@@ -658,6 +691,12 @@ export function QueuedMessageReasonSpecimen(): JSX.Element {
         </SpecimenCell>
         <SpecimenCell label="Host reason: the agent cannot take it yet">
           <QueuedMessageReason waitingReason="steer_unavailable" />
+        </SpecimenCell>
+        <SpecimenCell label="Host reason: a refused steer says why">
+          <QueuedMessageReason
+            waitingReason="steer_unavailable"
+            steerRefusal="not-steerable"
+          />
         </SpecimenCell>
         <SpecimenCell label="Host reason: background work">
           <QueuedMessageReason waitingReason="background_work" />

@@ -17,12 +17,18 @@ import {
   getProviderForModel,
 } from '@canopy/desktop-shared/types';
 import { parseAgentRouteModelId } from '@canopy/protocol/agents';
+import {
+  type UsageHoldProvider,
+  usageWaitIsCurrent,
+} from '@canopy/desktop-shared/lib/automation-usage-wait';
 
-export type UsageHoldProvider = 'claude' | 'codex';
-export const USAGE_HOLD_PROVIDERS: readonly UsageHoldProvider[] = [
-  'claude',
-  'codex',
-];
+// Rule V's predicate and the provider allow-list live in desktop-shared, so
+// the views that show the waiting record read it the same way (slice 3).
+export {
+  USAGE_HOLD_PROVIDERS,
+  type UsageHoldProvider,
+  usageWaitIsCurrent,
+} from '@canopy/desktop-shared/lib/automation-usage-wait';
 
 /** What a due Bot routine's run starts on, as the scheduler read it. */
 export interface BotRoutineRun {
@@ -74,21 +80,6 @@ export function usageHoldProvider(
   if (deps.routesThroughAiCredits(provider, run.aiCreditsRouting))
     return undefined;
   return provider;
-}
-
-/**
- * Rule V: a waiting record counts only while the routine is on and the
- * occurrence it holds is still the routine's next run.
- */
-export function usageWaitIsCurrent(
-  activity: Pick<ScheduledActivity, 'enabled' | 'nextRunAt' | 'usageLimitWait'>,
-): boolean {
-  const wait = activity.usageLimitWait;
-  return (
-    wait !== undefined &&
-    activity.enabled &&
-    wait.scheduledFor === activity.nextRunAt
-  );
 }
 
 /** Drops a record that no longer counts. Returns whether it changed. */

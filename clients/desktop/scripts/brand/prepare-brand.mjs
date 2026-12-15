@@ -137,6 +137,7 @@ function materializeDesktopBrand(brand) {
   const logoTarget = join(brandCacheDir, 'logo.svg');
   const appIconTarget = join(resourcesDir, 'icon.png');
   const macIconTarget = join(resourcesDir, 'icon.icns');
+  const macIconComposerTarget = join(resourcesDir, 'icon.icon');
   const windowsIconTarget = join(resourcesDir, 'icon.ico');
   const windowsFullIconTarget = join(resourcesDir, 'icon-full.ico');
   const webIconTarget = join(resourcesDir, 'web-icon.png');
@@ -148,6 +149,11 @@ function materializeDesktopBrand(brand) {
     copyFile(brand.__paths.macIconIcns, macIconTarget);
   } else {
     rmSync(macIconTarget, { force: true });
+  }
+  if (brand.__paths.macIconComposer) {
+    copyDir(brand.__paths.macIconComposer, macIconComposerTarget);
+  } else {
+    rmSync(macIconComposerTarget, { recursive: true, force: true });
   }
   if (brand.__paths.windowsIconIco) {
     copyFile(brand.__paths.windowsIconIco, windowsIconTarget);
@@ -176,6 +182,9 @@ function materializeDesktopBrand(brand) {
     assets: {
       logoSvg: readFileSync(brand.__paths.logoSvg, 'utf8'),
       logoSvgPath: cacheRelativePath(logoTarget),
+      ...(brand.__paths.loadingMaskSvg
+        ? { loadingMaskSvg: readFileSync(brand.__paths.loadingMaskSvg, 'utf8') }
+        : {}),
       appIconPng: cacheRelativePath(appIconTarget),
       macIconIcns: cacheRelativePath(
         brand.__paths.macIconIcns ? macIconTarget : appIconTarget,

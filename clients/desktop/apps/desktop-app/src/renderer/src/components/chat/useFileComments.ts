@@ -1,13 +1,18 @@
 import { describeReviewCommentContext } from '@canopy/desktop-shared/types/code-review';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import type { AppError } from '@canopy/protocol/app-errors';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ChatSendMessageRequest,
   FileAnnotationDocument,
+  FileAnnotationsApi,
   ReviewAnnotation,
   ReviewComment,
   ReviewCommentAnchor,
   ReviewCommentThread,
 } from '@canopy/desktop-shared/types';
+import { resolveIpcAppError } from '@/lib/ipc-app-error';
+import { resolveIpcOperationFailure } from '@/lib/ipc-operation-failure';
 
 export type FileCommentSubmitHiddenContext = Extract<
   NonNullable<ChatSendMessageRequest['hiddenContext']>,
@@ -26,6 +31,9 @@ export interface UseFileComments {
   stagedCount: number;
   otherViewCount: number;
   view: 'file' | 'diff';
+  /** Why main refused a comment change for good; null when none is shown. */
+  refusal: FileCommentRefusal | null;
+  clearRefusal: () => void;
   addComment: (anchor: ReviewCommentAnchor, body: string) => void;
   discussAnnotation: (annotation: ReviewAnnotation, body: string) => void;
   addReply: (threadId: string, body: string) => void;
@@ -171,12 +179,32 @@ function withEffectiveDiffState(
   };
 }
 
-type DocumentUpdate = (
+export type DocumentUpdate = (
   current: FileAnnotationDocument,
 ) => FileAnnotationDocument;
 
 /** Refreshes and retries before leaving a refused edit for the next one. */
 const MAX_SAVE_REBASES = 3;
+
+/** What a write main refused for good shows; catalog copy when main sent it. */
+export type FileCommentRefusal = AppError | string;
+
+/**
+ * A save or dismissal main says never to retry, such as a comment on a file
+ * outside the project's folders once the daemon owns comments. A lookup miss
+ * proves nothing, so it keeps today's retry.
+ * shortcut: the advice comes from the preload's cache, keyed by the error's
+ * display text, so two failures that share a text but not their advice
+ * resolve to a miss and keep the edit as before; carry refusals as typed
+ * data on the save and dismiss answers with CAN-9976.
+ */
+function readRefusal(error: unknown): FileCommentRefusal | undefined {
+  if (resolveIpcOperationFailure(error)?.retry.kind !== 'never')
+    return undefined;
+  return (
+    resolveIpcAppError(error) ?? "Couldn't change the comments on this file."
+  );
+}
 
 /**
  * One file's comment state against main: the last document main acknowledged
@@ -185,13 +213,28 @@ const MAX_SAVE_REBASES = 3;
  * document, so no acknowledged change from another window or agent is lost.
  * Edits are idempotent so replaying one over a document that has it is a no-op.
  */
-interface CommentSession {
+export interface CommentSession {
   readonly projectId: string;
   readonly worktreeId: string;
   readonly filePath: string;
+  readonly api: Pick<FileAnnotationsApi, 'get' | 'save' | 'dismiss'>;
   acknowledged: FileAnnotationDocument;
   pending: DocumentUpdate[];
   flushing: Promise<void> | null;
+  /** The view following this session; null once it stops. */
+  show: ((document: FileAnnotationDocument) => void) | null;
+  /** Where the view shows a refused write; null once it stops. */
+  refuse: ((refusal: FileCommentRefusal) => void) | null;
+  /** Comment versions chat accepted: shown as submitted even if that save is refused. */
+  readonly submitted: Map<string, string>;
+}
+
+function readLatest(session: CommentSession): Promise<FileAnnotationDocument> {
+  return session.api.get({
+    projectId: session.projectId,
+    worktreeId: session.worktreeId,
+    filePath: session.filePath,
+  });
 }
 
 function isOlderRevision(
@@ -203,6 +246,143 @@ function isOlderRevision(
     current.revision !== undefined &&
     next.revision < current.revision
   );
+}
+
+/**
+ * Shows the acknowledged document with the session's unsaved edits on top.
+ * A stale document is discarded, but the view is still rebuilt: the save
+ * that returned it retired its edit, whose optimistic state must go too.
+ */
+export function acknowledge(
+  session: CommentSession,
+  next: FileAnnotationDocument,
+  authoritative = false,
+): void {
+  if (authoritative || !isOlderRevision(next, session.acknowledged))
+    session.acknowledged = next;
+  if (!session.show) return;
+  session.show(
+    markFileCommentsSubmitted(
+      session.pending.reduce(
+        (current, update) => update(current),
+        session.acknowledged,
+      ),
+      session.submitted,
+    ),
+  );
+}
+
+export function flush(session: CommentSession): Promise<void> {
+  if (session.flushing) return session.flushing;
+  // A run must reach its first save before it can end, or it would stay
+  // registered after it finished.
+  if (session.pending.length === 0) return Promise.resolve();
+  const run = (async (): Promise<void> => {
+    let rebases = 0;
+    try {
+      for (;;) {
+        const update = session.pending[0];
+        if (!update) return;
+        const base = session.acknowledged;
+        try {
+          const saved = await session.api.save({
+            projectId: session.projectId,
+            worktreeId: session.worktreeId,
+            // Accepted comments are saved as submitted even after the save
+            // that marked them was refused, so a reopen doesn't resend them.
+            document: markFileCommentsSubmitted(
+              update(base),
+              session.submitted,
+            ),
+            baseCommentThreadIds: base.commentThreads.map(
+              (thread) => thread.id,
+            ),
+            ...(base.revision !== undefined
+              ? { expectedRevision: base.revision }
+              : {}),
+          });
+          // An `outcome: 'unknown'` answer (installed, flush failed) retires
+          // the edit like a done save, so it never replays; its document is
+          // the stored one and wins. Main drops the field on later saves.
+          // shortcut: if another writer changed the comment before the
+          // re-read, our edit is dropped with no 'may not be saved' notice;
+          // add one with CAN-7920.
+          session.pending.shift();
+          rebases = 0;
+          acknowledge(session, saved);
+        } catch (error) {
+          // A refused save means another write landed first: replay the
+          // edit on the latest document. Any other failure keeps the
+          // edits pending, and the next edit retries them. A save refused
+          // for good is dropped instead, so it never shows as saved.
+          const refusal = readRefusal(error);
+          if (refusal !== undefined) {
+            session.pending.shift();
+            rebases = 0;
+            // Rebuilt before the reread, so a submit meanwhile can't send
+            // the refused edit to chat.
+            acknowledge(session, session.acknowledged);
+            session.refuse?.(refusal);
+          }
+          const before = session.acknowledged;
+          let latest: FileAnnotationDocument;
+          try {
+            latest = await readLatest(session);
+          } catch {
+            if (refusal === undefined) return;
+            latest = session.acknowledged;
+          }
+          const moved = latest.revision !== base.revision;
+          // A refusal's reread is the stored state, even a reset one (revision
+          // 0), unless a newer document arrived while it was out.
+          acknowledge(
+            session,
+            latest,
+            refusal === undefined || session.acknowledged === before,
+          );
+          if (refusal !== undefined) continue;
+          if (!moved || ++rebases > MAX_SAVE_REBASES) return;
+        }
+      }
+    } finally {
+      // Cleared in the same step the run ends, so an edit queued after it
+      // starts a new run instead of joining this finished one.
+      session.flushing = null;
+    }
+  })();
+  session.flushing = run;
+  return run;
+}
+
+export function dismissSessionAnnotation(
+  session: CommentSession,
+  annotationId: string,
+): Promise<void> {
+  return session.api
+    .dismiss({
+      projectId: session.projectId,
+      worktreeId: session.worktreeId,
+      filePath: session.filePath,
+      annotationId,
+    })
+    .then((next) => acknowledge(session, next))
+    .catch(async (error: unknown) => {
+      // Leave the annotation visible when persistence rejects the
+      // dismissal so the UI never implies it was successfully cleared.
+      // One refused for good shows why, over the stored document.
+      const refusal = readRefusal(error);
+      if (refusal === undefined) return;
+      session.refuse?.(refusal);
+      const before = session.acknowledged;
+      try {
+        const latest = await readLatest(session);
+        // As for a refused save: stored, unless something newer arrived.
+        acknowledge(session, latest, session.acknowledged === before);
+      } catch (cause) {
+        // The refusal stays shown over the document last read.
+        reportClientAppError(cause);
+      }
+    });
 }
 
 export function useFileComments(
@@ -221,101 +401,16 @@ export function useFileComments(
   const documentRef = useRef(document);
   const submitInFlightRef = useRef(false);
   const sessionRef = useRef<CommentSession | null>(null);
+  const [refusal, setRefusal] = useState<FileCommentRefusal | null>(null);
+  const clearRefusal = useCallback((): void => setRefusal(null), []);
   const replaceDocument = useCallback((next: FileAnnotationDocument): void => {
     documentRef.current = next;
     setDocument(next);
   }, []);
 
-  /**
-   * Shows the acknowledged document with the session's unsaved edits on top.
-   * A stale document is discarded, but the view is still rebuilt: the save
-   * that returned it retired its edit, whose optimistic state must go too.
-   */
-  const acknowledge = useCallback(
-    (
-      session: CommentSession,
-      next: FileAnnotationDocument,
-      authoritative = false,
-    ): void => {
-      if (authoritative || !isOlderRevision(next, session.acknowledged))
-        session.acknowledged = next;
-      if (sessionRef.current !== session) return;
-      replaceDocument(
-        session.pending.reduce(
-          (current, update) => update(current),
-          session.acknowledged,
-        ),
-      );
-    },
-    [replaceDocument],
-  );
-
-  const flush = useCallback(
-    (session: CommentSession): Promise<void> => {
-      if (session.flushing) return session.flushing;
-      // A run must reach its first save before it can end, or it would stay
-      // registered after it finished.
-      if (session.pending.length === 0) return Promise.resolve();
-      const run = (async (): Promise<void> => {
-        let rebases = 0;
-        try {
-          for (;;) {
-            const update = session.pending[0];
-            if (!update) return;
-            const base = session.acknowledged;
-            try {
-              const saved = await window.api.fileAnnotations.save({
-                projectId: session.projectId,
-                worktreeId: session.worktreeId,
-                document: update(base),
-                baseCommentThreadIds: base.commentThreads.map(
-                  (thread) => thread.id,
-                ),
-                ...(base.revision !== undefined
-                  ? { expectedRevision: base.revision }
-                  : {}),
-              });
-              // An `outcome: 'unknown'` answer (installed, flush failed) retires
-              // the edit like a done save, so it never replays; its document is
-              // the stored one and wins. Main drops the field on later saves.
-              // shortcut: if another writer changed the comment before the
-              // re-read, our edit is dropped with no 'may not be saved' notice;
-              // add one with CAN-7920.
-              session.pending.shift();
-              rebases = 0;
-              acknowledge(session, saved);
-            } catch {
-              // A refused save means another write landed first: replay the
-              // edit on the latest document. Any other failure keeps the
-              // edits pending, and the next edit retries them.
-              let latest: FileAnnotationDocument;
-              try {
-                latest = await window.api.fileAnnotations.get({
-                  projectId: session.projectId,
-                  worktreeId: session.worktreeId,
-                  filePath: session.filePath,
-                });
-              } catch {
-                return;
-              }
-              const moved = latest.revision !== base.revision;
-              acknowledge(session, latest, true);
-              if (!moved || ++rebases > MAX_SAVE_REBASES) return;
-            }
-          }
-        } finally {
-          // Cleared in the same step the run ends, so an edit queued after it
-          // starts a new run instead of joining this finished one.
-          session.flushing = null;
-        }
-      })();
-      session.flushing = run;
-      return run;
-    },
-    [acknowledge],
-  );
-
   useEffect(() => {
+    // A refusal belongs to the file it was shown for.
+    setRefusal(null);
     if (!enabled) {
       sessionRef.current = null;
       replaceDocument(emptyDocument(filePath));
@@ -325,9 +420,13 @@ export function useFileComments(
       projectId,
       worktreeId,
       filePath,
+      api: window.api.fileAnnotations,
       acknowledged: emptyDocument(filePath),
       pending: [],
       flushing: null,
+      show: replaceDocument,
+      refuse: setRefusal,
+      submitted: new Map(),
     };
     sessionRef.current = session;
     replaceDocument(emptyDocument(filePath));
@@ -350,9 +449,11 @@ export function useFileComments(
     return (): void => {
       // Edits already queued still save; the view stops following them.
       if (sessionRef.current === session) sessionRef.current = null;
+      session.show = null;
+      session.refuse = null;
       unsubscribe();
     };
-  }, [acknowledge, enabled, filePath, projectId, replaceDocument, worktreeId]);
+  }, [enabled, filePath, projectId, replaceDocument, worktreeId]);
 
   const persist = useCallback(
     (update: DocumentUpdate): Promise<void> => {
@@ -362,7 +463,7 @@ export function useFileComments(
       replaceDocument(update(documentRef.current));
       return flush(session);
     },
-    [flush, replaceDocument],
+    [replaceDocument],
   );
 
   const addComment = useCallback(
@@ -502,20 +603,11 @@ export function useFileComments(
     [persist],
   );
 
-  const dismissAnnotation = useCallback(
-    (annotationId: string): void => {
-      const session = sessionRef.current;
-      if (!session) return;
-      void window.api.fileAnnotations
-        .dismiss({ projectId, worktreeId, filePath, annotationId })
-        .then((next) => acknowledge(session, next))
-        .catch(() => {
-          // Leave the annotation visible when persistence rejects the
-          // dismissal so the UI never implies it was successfully cleared.
-        });
-    },
-    [acknowledge, filePath, projectId, worktreeId],
-  );
+  const dismissAnnotation = useCallback((annotationId: string): void => {
+    const session = sessionRef.current;
+    if (!session) return;
+    void dismissSessionAnnotation(session, annotationId);
+  }, []);
 
   const submit = useCallback(
     async (
@@ -540,7 +632,9 @@ export function useFileComments(
         if (!sent) return;
 
         // Dispatch was accepted, so the comments stay submitted locally even
-        // if persistence fails; the edit stays queued for the next save.
+        // if persistence fails or is refused for good.
+        for (const [id, body] of submittedComments)
+          sessionRef.current?.submitted.set(id, body);
         await persist((current) =>
           markFileCommentsSubmitted(current, submittedComments),
         );
@@ -587,6 +681,8 @@ export function useFileComments(
     document: visibleDocument,
     drawerThreads,
     view,
+    refusal,
+    clearRefusal,
     otherViewCount,
     stagedCount,
     addComment,

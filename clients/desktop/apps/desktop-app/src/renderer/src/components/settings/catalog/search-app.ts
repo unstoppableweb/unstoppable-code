@@ -72,7 +72,8 @@ export const APP_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     id: 'voice-picker',
     label: 'Voice',
     tabId: 'voice',
-    keywords: 'Read aloud speaker text to speech narrator preview listen',
+    keywords:
+      'Speaking voice read aloud speaker text to speech narrator preview listen model ElevenLabs AI Credits',
     scrollTo: 'voice-picker-row',
     shown: (facts) => facts.voice,
   },

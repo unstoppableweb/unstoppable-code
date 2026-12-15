@@ -27,6 +27,13 @@ const DATA_STORES: readonly Store[] = [
   ['chat-approval-records', '**'],
 ];
 
+/**
+ * The chat store's backups and the folders a restore sets aside beside them
+ * (CAN-7167): a restore puts them back as the live chats, so a planted or
+ * changed backup would come back as a user's chats.
+ */
+const BACKUP_STORES: readonly Store[] = [['chat-storage', '**']];
+
 /** Folders whose every child is a store of its own. */
 const NESTED_STORE_PARENTS = [
   'archived-containers',
@@ -88,6 +95,7 @@ export async function chatStateProtectedEntries(): Promise<
     ),
     ...nested.flat(),
     ...storeEntries(getDataDir(), DATA_STORES),
+    ...storeEntries(join(getDataDir(), 'backups'), BACKUP_STORES),
   ];
 }
 

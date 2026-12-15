@@ -1,3 +1,30 @@
+import {
+  mkdtemp,
+  mkdir,
+  readFile,
+  readdir,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type * as Electron from 'electron';
+import { createCanopyDispatcher } from '@canopy/core-runtime';
+import { orgDefaultCoworkWorkspaceId } from '@canopy/protocol/ui-labels';
+import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
+import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import { mergeWorkspaceDriftReads } from '@canopy/desktop-shared/lib/workspace-drift-reads';
+import { registerWorkspaceItemHandlers } from '../../ipc/workspace-items';
+import { registerWorktreeAttachmentHandlers } from '../../ipc/worktree-attachments';
+import { writeStagedOrPromotedAttachment } from '../../lib/standalone-workspace-files';
+import {
+  beginWorkspaceRegistryRead,
+  publishWorkspaceRegistry,
+  resetWorkspaceRegistry,
+} from '../../lib/workspace-registry';
+import { createCoreWorkspaceItemsAdapter } from '../core-workspace-items-adapter';
+import { deriveDesktopIpcCaller } from '../desktop-ipc-caller';
 import type * as SidebarModule from '../../lib/sidebar-items';
 import type * as W5FileStoreModule from '../../lib/w5-commit-log-file-store';
 import type * as CorePlatform from '@canopy/core-platform';
@@ -9,12 +36,19 @@ import {
   isDesktopW5ReadCacheSelected,
   runDesktopW5CachedReadView,
 } from '../w5-cached-workspace-services';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   CoreWorkspaceSchema,
   CoreWorktreeSchema,
   hasHostAbsolutePath,
   type CanopyQueryParams,
+  CORE_WORKSPACE_ITEM_GRANTS,
+  CORE_WORKSPACE_ITEM_INSTRUCTIONS,
+  CORE_WORKSPACE_ITEM_LIST_MAX_LIMIT,
+  CORE_WORKSPACE_ITEM_QUERIES,
+  type CanopyCallerDescriptor,
+  type CoreWorkspaceItemDeleteResult,
+  type CoreWorkspaceItemListResult,
 } from '@canopy/protocol/canopy-core';
 import type {
   SidebarItemsFile,
@@ -2826,6 +2860,1499 @@ describe('cached read views answer as a fresh capture (CAN-7155 Seam A)', () => 
       status: 'unserved',
       reason: 'invalid-index',
       refresh: [],
+    });
+  });
+});
+
+const mockHandlers = new Map<
+  string,
+  (event: unknown, request: unknown) => Promise<unknown>
+>();
+jest.mock('electron', () => ({
+  ...jest.requireActual<typeof Electron>('electron'),
+  ipcMain: {
+    handle: (
+      channel: string,
+      invoke: (event: unknown, request: unknown) => Promise<unknown>,
+    ): void => {
+      mockHandlers.set(channel, invoke);
+    },
+    removeHandler: (channel: string): void => {
+      mockHandlers.delete(channel);
+    },
+  },
+}));
+
+test('draft attachment IPC stages, discards and rolls back only the addressed files', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'draft-attachment-ipc-'));
+  const oldDataDir = process.env.CANOPY_DATA_DIR;
+  process.env.CANOPY_DATA_DIR = join(base, 'app-data');
+  try {
+    const projectId = orgDefaultCoworkWorkspaceId('test-organization');
+    const project = join(base, 'project');
+    const attachments = getCoworkManagedSubdir(project, 'attachments');
+    await mkdir(attachments, { recursive: true });
+    await writeFile(join(attachments, 'shot.png'), 'existing');
+    publishWorkspaceRegistry(
+      beginWorkspaceRegistryRead(getWorkspacesRootDir()),
+      new Map([[projectId, 'cowork']]),
+      new Map([[projectId, project]]),
+      { completeIndex: true },
+    );
+    const adapter = createCoreWorkspaceItemsAdapter();
+    const listPage = adapter.queries['core.workspace.item.list'];
+    const pagesRead: Array<string | null> = [];
+    const dispatcher = createCanopyDispatcher({
+      profile: 'core+worker',
+      definitions: {
+        queries: CORE_WORKSPACE_ITEM_QUERIES,
+        instructions: CORE_WORKSPACE_ITEM_INSTRUCTIONS,
+        streams: {},
+      },
+      handlers: {
+        ...adapter,
+        queries: {
+          ...adapter.queries,
+          'core.workspace.item.list': (params, context) => {
+            if (params.limit !== CORE_WORKSPACE_ITEM_LIST_MAX_LIMIT)
+              return listPage(params, context);
+            pagesRead.push(params.cursor);
+            return listPage({ ...params, limit: 2 }, context);
+          },
+        },
+        streams: {},
+      },
+    });
+    const url = 'file:///trusted/index.html';
+    const frame = { url, detached: false, isDestroyed: (): boolean => false };
+    const sender = {
+      id: 17,
+      mainFrame: frame,
+      getURL: (): string => url,
+      isDestroyed: (): boolean => false,
+    };
+    const event = { sender, senderFrame: frame };
+    const resolveCaller = (
+      input: Parameters<typeof deriveDesktopIpcCaller>[0],
+    ): CanopyCallerDescriptor =>
+      deriveDesktopIpcCaller(input, {
+        getAppWindows: () => [
+          { isDestroyed: (): boolean => false, webContents: sender },
+        ],
+        packagedRendererUrls: [url],
+      });
+    const runtime = { dispatcher, resolveCaller };
+    registerWorkspaceItemHandlers(runtime);
+    registerWorktreeAttachmentHandlers(runtime);
+    function invoke(
+      channel: string,
+      request: unknown,
+      senderEvent: unknown = event,
+    ): Promise<unknown> {
+      const handler = mockHandlers.get(channel);
+      if (!handler) throw new Error(`Missing handler: ${channel}`);
+      return handler(senderEvent, request);
+    }
+    const chatId = 'chat-a';
+    const draftScope = { workspaceId: projectId, worktreeId: 'draft-chat-a' };
+    const projectScope = { workspaceId: projectId, worktreeId: null };
+    const list = (
+      scope: typeof draftScope | typeof projectScope,
+    ): Promise<CoreWorkspaceItemListResult> =>
+      dispatcher.query(
+        'core.workspace.item.list',
+        {
+          ...scope,
+          kinds: ['attachment'],
+          cursor: null,
+          limit: 100,
+        },
+        {
+          caller: {
+            ...resolveCaller(event),
+            grants: [CORE_WORKSPACE_ITEM_GRANTS.read],
+          },
+        },
+      );
+    const deleteItem = (
+      itemId: string,
+      expectedRevision: number,
+    ): Promise<CoreWorkspaceItemDeleteResult> =>
+      dispatcher.instruction(
+        'core.workspace.item.delete',
+        { itemId, expectedRevision },
+        {
+          caller: {
+            ...resolveCaller(event),
+            grants: [CORE_WORKSPACE_ITEM_GRANTS.write],
+          },
+          metadata: { idempotencyKey: randomUUID() },
+        },
+      );
+    const stage = (worktreeId: string, bytes: string[]): Promise<unknown> =>
+      invoke(IPC_CHANNELS.worktreeImportAttachments, {
+        projectId,
+        worktreeId,
+        filePaths: [],
+        clipboardItems: bytes.map((data) => ({
+          filename: 'shot.png',
+          data: Buffer.from(data),
+        })),
+      });
+    const draft = join(
+      base,
+      'app-data',
+      'chat-draft-attachments',
+      projectId,
+      chatId,
+    );
+    await stage(draftScope.worktreeId, ['first', 'middle', 'third']);
+    await stage('draft-chat-b', ['other chat']);
+    const source = join(base, 'picked.txt');
+    await writeFile(source, 'picked');
+    await invoke(IPC_CHANNELS.worktreeImportAttachments, {
+      projectId,
+      worktreeId: draftScope.worktreeId,
+      filePaths: [source],
+    });
+    const staged = (await list(draftScope)).items;
+    const first = staged.find((item) => item.title === 'shot.png');
+    const existing = (await list(projectScope)).items[0];
+    if (!first || !existing)
+      throw new Error('Expected staged and project items');
+    expect(staged).toHaveLength(4);
+    await expect(deleteItem(first.itemId, 1)).rejects.toMatchObject({
+      payload: {
+        code: 'core.workspace.item.revisionConflict',
+        details: { currentRevision: 0 },
+      },
+    });
+    await expect(deleteItem(existing.itemId, 1)).rejects.toMatchObject({
+      payload: {
+        code: 'core.workspace.item.revisionConflict',
+        details: { currentRevision: 0 },
+      },
+    });
+    expect(await readFile(join(attachments, 'shot.png'), 'utf8')).toBe(
+      'existing',
+    );
+    const discard = (
+      filenames?: string[],
+      senderEvent?: unknown,
+    ): Promise<unknown> =>
+      invoke(
+        IPC_CHANNELS.workspaceAttachmentsDiscardDraft,
+        { projectId, chatId, filenames },
+        senderEvent,
+      );
+    const middle = 'shot-2.png';
+    await expect(discard([middle, 'NUL.png'])).rejects.toThrow();
+    await expect(
+      discard([middle], { sender, senderFrame: { ...frame } }),
+    ).rejects.toThrow();
+    await expect(discard([])).resolves.toEqual({ discarded: [], failed: [] });
+    await expect(readFile(join(draft, middle), 'utf8')).resolves.toBe('middle');
+    await expect(discard([middle])).resolves.toEqual({
+      discarded: [middle],
+      failed: [],
+    });
+    await expect(discard([middle])).resolves.toEqual({
+      discarded: [middle],
+      failed: [],
+    });
+
+    const promote = (filename: string): Promise<unknown> =>
+      invoke(IPC_CHANNELS.workspaceAttachmentsImport, {
+        projectId,
+        worktreeId: draftScope.worktreeId,
+        filePaths: [join(draft, filename)],
+      });
+    const promotedName = 'shot-2.png';
+    const promotion = await promote('shot.png');
+    await expect(promote('missing.png')).rejects.toThrow();
+    const promoted = (await list(projectScope)).items.find(
+      (item) => item.title === promotedName,
+    );
+    if (!promoted) throw new Error('Expected a promoted item');
+    const receipt = {
+      filename: promoted.title,
+      sizeBytes: promoted.sizeBytes,
+      createdAt: promoted.createdAt,
+    };
+    expect(promotion).toEqual({
+      attachments: [
+        { ...receipt, absolutePath: join(attachments, promotedName) },
+      ],
+    });
+    const rollback = (receipts: unknown[]): Promise<unknown> =>
+      invoke(IPC_CHANNELS.workspaceAttachmentsRollbackPromoted, {
+        projectId,
+        receipts,
+      });
+    const reconcile = (receipts: unknown[]): Promise<unknown> =>
+      invoke(IPC_CHANNELS.workspaceAttachmentsRollbackPromoted, {
+        projectId,
+        receipts,
+        reconcileOnly: true,
+      });
+    await expect(
+      reconcile([receipt, { ...receipt, filename: 'missing.png' }]),
+    ).resolves.toEqual({
+      removed: [],
+      kept: [promotedName, 'missing.png'],
+      verified: [promotedName],
+    });
+    await expect(
+      rollback([receipt, { ...receipt, filename: '../shot.png' }]),
+    ).rejects.toThrow();
+    await expect(
+      readFile(join(attachments, promotedName), 'utf8'),
+    ).resolves.toBe('first');
+    await expect(rollback([{ ...receipt, sizeBytes: 6 }])).resolves.toEqual({
+      removed: [],
+      kept: [promotedName],
+    });
+    await expect(rollback([receipt])).resolves.toEqual({
+      removed: [promotedName],
+      kept: [],
+    });
+    await expect(rollback([receipt])).resolves.toEqual({
+      removed: [promotedName],
+      kept: [],
+    });
+    await expect(readFile(join(draft, 'shot.png'), 'utf8')).resolves.toBe(
+      'first',
+    );
+    const expectedDiscards: unknown = expect.arrayContaining([
+      'shot.png',
+      'shot-3.png',
+      'picked.txt',
+    ]);
+    await expect(discard()).resolves.toEqual({
+      discarded: expectedDiscards,
+      failed: [],
+    });
+    expect(pagesRead).toEqual([null, expect.any(String)]);
+    await expect(readdir(draft)).rejects.toMatchObject({ code: 'ENOENT' });
+    async function* brokenSource(): AsyncGenerator<Uint8Array> {
+      yield await readFile(source);
+      throw new Error('Source read failed after opening the destination');
+    }
+    await expect(
+      writeStagedOrPromotedAttachment(attachments, 'shot.png', brokenSource),
+    ).rejects.toThrow('Source read failed');
+    await symlink(attachments, draft, 'junction');
+    await expect(
+      stage(draftScope.worktreeId, ['not in project']),
+    ).rejects.toThrow();
+    await expect(discard(['shot.png'])).resolves.toEqual({
+      discarded: [],
+      failed: ['shot.png'],
+    });
+    await expect(readdir(attachments)).resolves.toEqual(['shot.png']);
+    await expect(readFile(join(attachments, 'shot.png'), 'utf8')).resolves.toBe(
+      'existing',
+    );
+    await expect(readFile(source, 'utf8')).resolves.toBe('picked');
+    await expect(
+      readFile(join(draft, '..', 'chat-b', 'shot.png'), 'utf8'),
+    ).resolves.toBe('other chat');
+  } finally {
+    if (oldDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = oldDataDir;
+    resetWorkspaceRegistry();
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+// CAN-9913 PR 7.11n (Ruling 17:00 option b): this computer's own windows'
+// core.workspace.list and core.workspace.get, routed to the daemon, fail
+// closed on a daemon outage. Only the daemon session, its health and the host
+// platform are doubled; the route's own selection and refusal logic runs.
+import type * as WorkspaceFailClosedHealth from '../electron-daemon-health';
+import type * as WorkspaceFailClosedAccess from '../electron-daemon-access';
+import type * as WorkspaceFailClosedConnection from '../electron-daemon-connection';
+import type * as WorkspaceFailClosedRoute from '../../lib/daemon-workspace-read-route';
+import type * as WorkspaceFailClosedCoreClient from '@canopy/core-client';
+
+describe('workspace reads fail closed on a daemon outage for a local window (CAN-9913 PR 7.11n)', () => {
+  const WINDOW: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:7',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop',
+    grants: ['core.workspace.read'],
+  };
+  const RELAY: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-renderer:main',
+    clientInstanceId: 'renderer-relay:main-1',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop',
+    grants: ['core.workspace.read'],
+  };
+  const REMOTE_BRIDGE: CanopyCallerDescriptor = {
+    principalId: 'remote-device:phone-1',
+    clientInstanceId: 'remote-bridge:12',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop',
+    grants: ['core.workspace.read'],
+  };
+  const AGENT_ACTION: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'agent-action:chat-1',
+    authorityId: 'local-desktop',
+    interfaceKind: 'mcp',
+    grants: ['core.workspace.read'],
+  };
+  const UNAVAILABLE = {
+    payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+  };
+  const LEASE_REQUIRED =
+    'This operation requires a live client lease on this connection.';
+  const DAEMON_LIST = { items: [], nextCursor: 'daemon-cursor-1' };
+  const IN_PROCESS_LIST = { items: [], nextCursor: undefined };
+  const DAEMON_GET = { workspace: { id: 'from-daemon' } };
+  const IN_PROCESS_GET = { workspace: { id: 'in-process' } };
+
+  let health: typeof WorkspaceFailClosedHealth;
+  let access: typeof WorkspaceFailClosedAccess;
+  let markUnreachable: (typeof WorkspaceFailClosedConnection)['markUnreachable'];
+  let route: typeof WorkspaceFailClosedRoute;
+  let CanopyClientError: (typeof WorkspaceFailClosedCoreClient)['CanopyClientError'];
+
+  let latched = false;
+  const noteFallback = jest.fn();
+  const filesContext = jest.fn<Promise<unknown>, []>();
+  const connect = jest.fn<Promise<{ client: unknown }>, [unknown, unknown]>();
+  const query = jest.fn<Promise<unknown>, [string, unknown]>();
+  let sessionSignal = new AbortController();
+  const listInProcess = jest.fn(() => Promise.resolve(IN_PROCESS_LIST));
+  const getInProcess = jest.fn(() => Promise.resolve(IN_PROCESS_GET));
+  const spies: jest.SpyInstance[] = [];
+
+  beforeAll(async () => {
+    health = await import('../electron-daemon-health');
+    access = await import('../electron-daemon-access');
+    ({ markUnreachable } = await import('../electron-daemon-connection'));
+    route = await import('../../lib/daemon-workspace-read-route');
+    ({ CanopyClientError } = await import('@canopy/core-client'));
+  });
+
+  beforeEach(() => {
+    latched = false;
+    sessionSignal = new AbortController();
+    noteFallback.mockReset();
+    filesContext.mockReset().mockResolvedValue({ authorityId: 'daemon-auth' });
+    query.mockReset();
+    connect.mockReset().mockImplementation(() =>
+      Promise.resolve({
+        client: {
+          query: (operation: string, params: unknown) =>
+            query(operation, params),
+          signal: sessionSignal.signal,
+        },
+      }),
+    );
+    listInProcess.mockClear();
+    getInProcess.mockClear();
+    route.resetDaemonWorkspaceCursorsForTests();
+    jest.mocked(hostPlatformOperatingSystem).mockReturnValue('linux');
+    jest.mocked(isW5DaemonFlipCompiled).mockReturnValue(true);
+    spies.push(
+      jest.spyOn(health, 'getElectronDaemonHealth').mockReturnValue({
+        setConsumerEnabled: (): void => undefined,
+        isLatched: (): boolean => latched,
+        noteFallback: (...args: unknown[]): void => {
+          noteFallback(...args);
+        },
+      } as unknown as ReturnType<
+        (typeof WorkspaceFailClosedHealth)['getElectronDaemonHealth']
+      >),
+      jest
+        .spyOn(access, 'getElectronDaemonFilesContext')
+        .mockImplementation(
+          () =>
+            filesContext() as ReturnType<
+              (typeof WorkspaceFailClosedAccess)['getElectronDaemonFilesContext']
+            >,
+        ),
+      jest.spyOn(access, 'getElectronDaemonConnections').mockReturnValue({
+        get: (caller: unknown, signal: unknown) => connect(caller, signal),
+      } as unknown as ReturnType<
+        (typeof WorkspaceFailClosedAccess)['getElectronDaemonConnections']
+      >),
+    );
+  });
+
+  afterEach(() => {
+    for (const spy of spies.splice(0)) spy.mockRestore();
+    route.resetDaemonWorkspaceCursorsForTests();
+    jest
+      .mocked(hostPlatformOperatingSystem)
+      .mockImplementation(
+        jest.requireActual<typeof CorePlatform>('@canopy/core-platform')
+          .hostPlatformOperatingSystem,
+      );
+    jest
+      .mocked(isW5DaemonFlipCompiled)
+      .mockImplementation(
+        jest.requireActual<typeof W5FlipGate>('../../lib/w5-flip-gate')
+          .isW5DaemonFlipCompiled,
+      );
+  });
+
+  const list = (
+    caller: CanopyCallerDescriptor,
+    params: CanopyQueryParams<'core.workspace.list'> = {},
+  ): Promise<unknown> =>
+    route.readWorkspaceListInDaemon(
+      params,
+      caller,
+      false,
+      listInProcess as never,
+    );
+  const get = (caller: CanopyCallerDescriptor): Promise<unknown> =>
+    route.readWorkspaceGetInDaemon(
+      { workspaceId: 'ws-1' },
+      caller,
+      false,
+      getInProcess as never,
+    );
+  const leaseLapsed = (): Promise<never> =>
+    Promise.reject(
+      new CanopyClientError({
+        kind: 'not_found',
+        message: LEASE_REQUIRED,
+        retry: { kind: 'never' },
+      }),
+    );
+  const inProcessReads = (): number =>
+    listInProcess.mock.calls.length + getInProcess.mock.calls.length;
+
+  const outages: [string, () => void, string | null][] = [
+    [
+      'the daemon is latched',
+      (): void => {
+        latched = true;
+      },
+      null,
+    ],
+    [
+      'its host cannot be set up',
+      (): void => {
+        filesContext.mockRejectedValue(new Error('no trusted host'));
+      },
+      'host_unavailable',
+    ],
+    [
+      'it is found unreachable',
+      (): void => {
+        connect.mockRejectedValue(
+          markUnreachable(new Error('dial failed'), 'connect_timeout'),
+        );
+      },
+      'connect_timeout',
+    ],
+    [
+      'the session drops under the read',
+      (): void => {
+        query.mockImplementation(() => {
+          sessionSignal.abort();
+          return Promise.reject(new Error('socket closed'));
+        });
+      },
+      'connection_lost',
+    ],
+    [
+      'the lease lapsed',
+      (): void => {
+        query.mockImplementation(leaseLapsed);
+      },
+      null,
+    ],
+  ];
+
+  it.each(['linux', 'darwin', 'win32'] as const)(
+    'serves a window read from the daemon on %s',
+    async (os) => {
+      jest.mocked(hostPlatformOperatingSystem).mockReturnValue(os);
+      query.mockImplementation((operation) =>
+        Promise.resolve(
+          operation === 'core.workspace.list' ? DAEMON_LIST : DAEMON_GET,
+        ),
+      );
+      await expect(list(WINDOW)).resolves.toEqual(DAEMON_LIST);
+      await expect(get(RELAY)).resolves.toEqual(DAEMON_GET);
+      expect(inProcessReads()).toBe(0);
+    },
+  );
+
+  describe.each(outages)('when %s', (_label, arrange, reason) => {
+    it.each([
+      ['core.workspace.list', WINDOW],
+      ['core.workspace.list', RELAY],
+      ['core.workspace.get', WINDOW],
+      ['core.workspace.get', RELAY],
+    ] as const)(
+      '%s refuses as unavailable for %o, reading nothing in process',
+      async (operation, caller) => {
+        arrange();
+        const read = operation === 'core.workspace.list' ? list : get;
+        await expect(read(caller)).rejects.toMatchObject(UNAVAILABLE);
+        expect(inProcessReads()).toBe(0);
+        if (latched) {
+          expect(filesContext).not.toHaveBeenCalled();
+          expect(connect).not.toHaveBeenCalled();
+        }
+        expect(noteFallback.mock.calls).toEqual(
+          reason === null ? [] : [['workspace_reads', reason]],
+        );
+      },
+    );
+
+    it('a daemon cursor resume refuses as unavailable, not expired, and resumes after recovery', async () => {
+      query.mockResolvedValueOnce(DAEMON_LIST);
+      await expect(list(WINDOW)).resolves.toEqual(DAEMON_LIST);
+      query.mockReset();
+      arrange();
+      await expect(
+        list(WINDOW, { cursor: 'daemon-cursor-1' }),
+      ).rejects.toMatchObject(UNAVAILABLE);
+      expect(inProcessReads()).toBe(0);
+
+      latched = false;
+      filesContext
+        .mockReset()
+        .mockResolvedValue({ authorityId: 'daemon-auth' });
+      sessionSignal = new AbortController();
+      connect.mockReset().mockImplementation(() =>
+        Promise.resolve({
+          client: {
+            query: (operation: string, params: unknown) =>
+              query(operation, params),
+            signal: sessionSignal.signal,
+          },
+        }),
+      );
+      query.mockReset().mockResolvedValue({ items: [], nextCursor: undefined });
+      await expect(
+        list(WINDOW, { cursor: 'daemon-cursor-1' }),
+      ).resolves.toEqual({ items: [], nextCursor: undefined });
+      expect(query).toHaveBeenCalledWith(
+        'core.workspace.list',
+        expect.objectContaining({ cursor: 'daemon-cursor-1' }),
+      );
+      expect(inProcessReads()).toBe(0);
+    });
+
+    it.each([
+      ['a Remote Control bridge', REMOTE_BRIDGE],
+      ['an agent action', AGENT_ACTION],
+    ] as const)(
+      '%s, never sent to the daemon, still reads in process',
+      async (_who, caller) => {
+        arrange();
+        await expect(list(caller)).resolves.toEqual(IN_PROCESS_LIST);
+        await expect(get(caller)).resolves.toEqual(IN_PROCESS_GET);
+        expect(connect).not.toHaveBeenCalled();
+        expect(query).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it('a host where W5 is not compiled for the daemon still reads in process, even latched', async () => {
+    jest.mocked(isW5DaemonFlipCompiled).mockReturnValue(false);
+    latched = true;
+    await expect(list(WINDOW)).resolves.toEqual(IN_PROCESS_LIST);
+    await expect(get(WINDOW)).resolves.toEqual(IN_PROCESS_GET);
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it('a read inside a legacy projection still reads in process, even latched', async () => {
+    latched = true;
+    await expect(
+      route.readWorkspaceListInDaemon({}, WINDOW, true, listInProcess as never),
+    ).resolves.toEqual(IN_PROCESS_LIST);
+    await expect(
+      route.readWorkspaceGetInDaemon(
+        { workspaceId: 'ws-1' },
+        WINDOW,
+        true,
+        getInProcess as never,
+      ),
+    ).resolves.toEqual(IN_PROCESS_GET);
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it("a window's cursor the daemon did not issue resumes on the daemon, whose expired refusal stands", async () => {
+    query.mockRejectedValue(
+      new CanopyClientError({
+        kind: 'failed_precondition',
+        message:
+          'This list cursor has expired. Restart the listing without a cursor.',
+        retry: { kind: 'never' },
+      }),
+    );
+    await expect(
+      list(WINDOW, { cursor: 'never-issued-by-the-daemon' }),
+    ).rejects.toMatchObject({ payload: { kind: 'failed_precondition' } });
+    expect(query).toHaveBeenCalledWith(
+      'core.workspace.list',
+      expect.objectContaining({ cursor: 'never-issued-by-the-daemon' }),
+    );
+    expect(inProcessReads()).toBe(0);
+  });
+
+  it('any other daemon refusal stands as the answer', async () => {
+    query.mockRejectedValue(
+      new CanopyClientError({
+        kind: 'not_found',
+        message: 'No such workspace.',
+        retry: { kind: 'never' },
+      }),
+    );
+    await expect(get(WINDOW)).rejects.toMatchObject({
+      payload: { kind: 'not_found', message: 'No such workspace.' },
+    });
+    expect(inProcessReads()).toBe(0);
+  });
+
+  describe('drift summary reads (CAN-9910)', () => {
+    const CLEAN = {
+      hasDrift: false,
+      blockingIssueCount: 0,
+      warningIssueCount: 0,
+    };
+    const drift = (worktreeId: string): Promise<unknown> =>
+      route.readWorkspaceDriftSummaryInDaemon(
+        { workspaceId: 'ws-1', worktreeId },
+        WINDOW,
+      );
+    const flush = async (): Promise<void> => {
+      for (let i = 0; i < 20; i += 1) await Promise.resolve();
+    };
+
+    it('keeps at most the bounded number of drift reads on the daemon', async () => {
+      const limit = route.DAEMON_DRIFT_READ_CONCURRENCY;
+      let active = 0;
+      let peak = 0;
+      const pending: Array<() => void> = [];
+      query.mockImplementation(() => {
+        active += 1;
+        peak = Math.max(peak, active);
+        return new Promise((resolve) => {
+          pending.push(() => {
+            active -= 1;
+            resolve(CLEAN);
+          });
+        });
+      });
+      const reads = Array.from({ length: limit * 5 }, (_, index) =>
+        drift(`wt-${index}`),
+      );
+      await flush();
+      expect(query).toHaveBeenCalledTimes(limit);
+      while (pending.length > 0) {
+        pending.shift()?.();
+        await flush();
+      }
+      await expect(Promise.all(reads)).resolves.toHaveLength(limit * 5);
+      expect(peak).toBe(limit);
+      expect(query).toHaveBeenCalledTimes(limit * 5);
+    });
+
+    it.each([
+      [
+        'refused as overloaded',
+        (): Promise<never> =>
+          Promise.reject(
+            new CanopyClientError({
+              kind: 'resource_exhausted',
+              message: 'Too many active requests.',
+              retry: { kind: 'same_request' },
+            }),
+          ),
+        { payload: { kind: 'resource_exhausted' } },
+      ],
+      ['lost under the read', 'drop' as const, UNAVAILABLE],
+      [
+        'timed out',
+        (): Promise<never> =>
+          Promise.reject(
+            new CanopyClientError({
+              kind: 'deadline_exceeded',
+              message: 'The request timed out.',
+              retry: { kind: 'same_request' },
+            }),
+          ),
+        { payload: { kind: 'deadline_exceeded' } },
+      ],
+    ])(
+      'a drift read %s rejects rather than answering zero drift',
+      async (_name, failure, expected) => {
+        query.mockImplementation(
+          failure === 'drop'
+            ? (): Promise<never> => {
+                sessionSignal.abort();
+                return Promise.reject(new Error('socket closed'));
+              }
+            : failure,
+        );
+        await expect(drift('wt-1')).rejects.toMatchObject(expected);
+      },
+    );
+
+    it('a refused drift read frees its slot for the next one', async () => {
+      const limit = route.DAEMON_DRIFT_READ_CONCURRENCY;
+      query.mockRejectedValue(
+        new CanopyClientError({
+          kind: 'resource_exhausted',
+          message: 'Too many active requests.',
+          retry: { kind: 'same_request' },
+        }),
+      );
+      await Promise.allSettled(
+        Array.from({ length: limit + 1 }, (_, index) => drift(`wt-${index}`)),
+      );
+      query.mockReset().mockResolvedValue(CLEAN);
+      await expect(drift('wt-after')).resolves.toEqual(CLEAN);
+    });
+
+    it('a latched daemon refuses drift as unavailable without sending', async () => {
+      latched = true;
+      await expect(drift('wt-1')).rejects.toMatchObject(UNAVAILABLE);
+      expect(query).not.toHaveBeenCalled();
+    });
+
+    // The sidebar's merge of a refresh: before, a failed read became zero
+    // issues and cleared a real drift warning.
+    describe('the sidebar keeps a failed read unknown, never zero drift', () => {
+      const DRIFT = {
+        hasDrift: true,
+        blockingIssueCount: 2,
+        warningIssueCount: 1,
+      };
+
+      it('a failed read keeps the known drift warning', () => {
+        expect(
+          mergeWorkspaceDriftReads({ 'ws/wt': DRIFT }, [
+            { key: 'ws/wt', summary: null },
+          ]),
+        ).toEqual({ 'ws/wt': DRIFT });
+      });
+
+      it('a failed read with nothing known stays unknown, not zero drift', () => {
+        const next = mergeWorkspaceDriftReads({}, [
+          { key: 'ws/wt', summary: null },
+        ]);
+        expect(next).toEqual({});
+        expect(next['ws/wt']).toBeUndefined();
+      });
+
+      it('a successful read replaces the known summary, clean included', () => {
+        expect(
+          mergeWorkspaceDriftReads({ 'ws/a': DRIFT, 'ws/b': CLEAN }, [
+            { key: 'ws/a', summary: CLEAN },
+            { key: 'ws/b', summary: DRIFT },
+          ]),
+        ).toEqual({ 'ws/a': CLEAN, 'ws/b': DRIFT });
+      });
+
+      it('drops worktrees the refresh no longer lists', () => {
+        expect(
+          mergeWorkspaceDriftReads({ 'ws/gone': DRIFT }, [
+            { key: 'ws/wt', summary: CLEAN },
+          ]),
+        ).toEqual({ 'ws/wt': CLEAN });
+      });
+    });
+  });
+});
+
+import { CanopyClientError } from '@canopy/core-client';
+import { desktopWorkspaceInstructionsHost } from '../core-workspace-instructions-adapter';
+import { getWorkspaceInstructions } from '../workspace-instructions-dispatch';
+import * as daemonAccess from '../electron-daemon-access';
+import { markUnreachable } from '../electron-daemon-connection';
+import { getElectronDaemonHealth } from '../electron-daemon-health';
+import { remoteBridgeCaller } from '../desktop-ipc-caller';
+
+describe('workspace instruction reads during a daemon outage (CAN-9913)', () => {
+  const local: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:7',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop',
+    grants: ['core.workspace.read'],
+  };
+  const unavailable = {
+    payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+  };
+  const query = jest.fn();
+  const connect = jest.fn();
+  const inProcess = jest.fn<Promise<string>, [string]>();
+  const noteFallback = jest.fn();
+  const isLatched = jest.fn<boolean, []>();
+  const session = new AbortController();
+  let runtime: DesktopCanopyDispatcher;
+  beforeAll(() => {
+    runtime = createDesktopRuntime();
+  });
+  const read = (reader = local): Promise<{ content: string }> =>
+    runtime.query(
+      'core.workspace.instructions.get',
+      { workspaceId: 'ws-1' },
+      { caller: reader },
+    );
+
+  beforeEach(() => {
+    query.mockReset().mockResolvedValue({ content: 'daemon' });
+    connect.mockReset().mockResolvedValue({
+      client: { query, signal: session.signal },
+    });
+    inProcess.mockReset().mockResolvedValue('main');
+    noteFallback.mockClear();
+    isLatched.mockReset().mockReturnValue(false);
+    jest
+      .spyOn(desktopWorkspaceInstructionsHost, 'read')
+      .mockImplementation(inProcess);
+    jest
+      .spyOn(daemonAccess, 'getElectronDaemonFilesContext')
+      .mockResolvedValue({
+        authorityId: local.authorityId,
+        canonicalDataRoot: '/data',
+      });
+    jest
+      .spyOn(daemonAccess, 'getElectronDaemonConnections')
+      .mockImplementation(jest.fn().mockReturnValue({ get: connect }));
+    const health = getElectronDaemonHealth();
+    jest.spyOn(health, 'isLatched').mockImplementation(isLatched);
+    jest.spyOn(health, 'noteFallback').mockImplementation(noteFallback);
+    jest
+      .spyOn(health, 'setConsumerEnabled')
+      .mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  test.each(['darwin', 'linux', 'win32'] as const)(
+    'workspace:load-claude-md on %s refuses a latched daemon without opening a session',
+    async (platform) => {
+      jest.mocked(hostPlatformOperatingSystem).mockReturnValueOnce(platform);
+      isLatched.mockReturnValue(true);
+      await expect(
+        getWorkspaceInstructions(runtime, local, 'ws-1'),
+      ).rejects.toMatchObject(unavailable);
+      expect(daemonAccess.getElectronDaemonFilesContext).not.toHaveBeenCalled();
+      expect(inProcess).not.toHaveBeenCalled();
+    },
+  );
+
+  test.each(['host_unavailable', 'start_failed', 'connection_lost'] as const)(
+    '%s records the outage and never reads the local file',
+    async (reason) => {
+      const error = new Error(reason);
+      if (reason === 'host_unavailable') {
+        jest
+          .mocked(daemonAccess.getElectronDaemonFilesContext)
+          .mockRejectedValueOnce(error);
+      } else if (reason === 'start_failed') {
+        connect.mockRejectedValueOnce(markUnreachable(error, reason));
+      } else {
+        const dropped = new AbortController();
+        connect.mockResolvedValueOnce({
+          client: { query, signal: dropped.signal },
+        });
+        query.mockImplementationOnce(() => {
+          dropped.abort();
+          return Promise.reject(error);
+        });
+      }
+      await expect(read()).rejects.toMatchObject(unavailable);
+      expect(noteFallback).toHaveBeenCalledWith(
+        'workspace_instruction_reads',
+        reason,
+      );
+      expect(inProcess).not.toHaveBeenCalled();
+    },
+  );
+
+  test('a lapsed lease refuses a local renderer relay read without retrying', async () => {
+    query.mockRejectedValueOnce(
+      new CanopyClientError({
+        kind: 'not_found',
+        message:
+          'This operation requires a live client lease on this connection.',
+        retry: { kind: 'never' },
+      }),
+    );
+    await expect(
+      read({
+        ...local,
+        principalId: 'local-desktop-renderer:main',
+        clientInstanceId: 'renderer-relay:main-1',
+      }),
+    ).rejects.toMatchObject(unavailable);
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(inProcess).not.toHaveBeenCalled();
+  });
+
+  test.each(['capability_unavailable', 'permission_denied'] as const)(
+    'the daemon refusal %s stays authoritative',
+    async (kind) => {
+      query.mockRejectedValueOnce(
+        new CanopyClientError({
+          kind,
+          message: 'Refused',
+          retry: { kind: 'never' },
+        }),
+      );
+      await expect(read()).rejects.toMatchObject({ payload: { kind } });
+      expect(inProcess).not.toHaveBeenCalled();
+    },
+  );
+
+  test('a healthy daemon serves the read and an unknown host stays in process', async () => {
+    await expect(read()).resolves.toEqual({ content: 'daemon' });
+    jest.mocked(hostPlatformOperatingSystem).mockImplementationOnce(() => {
+      throw new Error('Unsupported host');
+    });
+    await expect(read()).resolves.toEqual({ content: 'main' });
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(inProcess).toHaveBeenCalledTimes(1);
+  });
+
+  test('Remote Control, Portal and App Advisor actions keep their own in-process reads', async () => {
+    const remote = remoteBridgeCaller(
+      { controllerDeviceId: 'phone', bridgeId: 7 },
+      local.grants,
+    );
+    await expect(read(remote)).resolves.toEqual({ content: 'main' });
+    await expect(read({ ...local, interfaceKind: 'portal' })).resolves.toEqual({
+      content: 'main',
+    });
+    await expect(
+      read({
+        ...local,
+        interfaceKind: 'mcp',
+        clientInstanceId: 'agent-action:chat',
+      }),
+    ).resolves.toEqual({ content: 'main' });
+    expect(daemonAccess.getElectronDaemonFilesContext).not.toHaveBeenCalled();
+    expect(inProcess).toHaveBeenCalledTimes(3);
+  });
+});
+
+import {
+  CanopyOperationError,
+  DAEMON_LEASE_REQUIRED_MESSAGE,
+} from '@canopy/core-runtime/runtime/errors';
+import { MUTATION_FENCE_RESERVED_WORKSPACE_IDS } from '@canopy/protocol/canopy-core';
+import {
+  createDaemonWorkspaceScriptsRoute,
+  DAEMON_WORKSPACE_SCRIPTS_PLATFORMS,
+  routeWorkspaceScriptsUpdate,
+  type DaemonWorkspaceScriptsClient,
+} from '../../lib/daemon-workspace-scripts-route';
+import * as w5CommitLogFileStore from '../../lib/w5-commit-log-file-store';
+import {
+  ScriptHookSettingsRefusedError,
+  updateWorkspaceScripts,
+  type WorkspaceScriptsUpdateRequest,
+} from '../../lib/workspace-script-hook-settings';
+import { registerDesktopDaemonWorkspaceScriptsRoute } from '../electron-daemon-workspace-scripts-access';
+import * as w5ReadCacheServer from '../w5-read-cache-server';
+
+describe('workspace project-target script saves fail closed on pre-send daemon outage (CAN-9913 PR 7.11bi)', () => {
+  const WORKSPACE_ID = 'scripts-fail-closed-ws';
+  const KEY = '711bi-script-save-key';
+  const PARAMS = {
+    workspaceId: WORKSPACE_ID,
+    change: {
+      kind: 'definition' as const,
+      name: 'setup',
+      value: 'pnpm install',
+    },
+  };
+  const REQUEST: WorkspaceScriptsUpdateRequest = {
+    workspaceId: WORKSPACE_ID,
+    change: PARAMS.change,
+    source: 'desktop',
+    idempotencyKey: KEY,
+  };
+  const WINDOW: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:11',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop',
+    grants: ['core.workspace.write'],
+  };
+
+  function makeDirectClient(
+    instruction: jest.Mock,
+    offered = true,
+  ): { client: DaemonWorkspaceScriptsClient; signal: AbortController } {
+    const signal = new AbortController();
+    const client = {
+      instruction,
+      signal: signal.signal,
+      manifest: {
+        has: (kind: string, name: string): boolean =>
+          kind === 'operations' &&
+          offered &&
+          name === 'core.workspace.scripts.update',
+      },
+    } as unknown as DaemonWorkspaceScriptsClient;
+    return { client, signal };
+  }
+
+  describe('direct route (createDaemonWorkspaceScriptsRoute)', () => {
+    it('keeps win32 selected and preserves default failClosed=false fallback for pre-send outages', async () => {
+      expect(DAEMON_WORKSPACE_SCRIPTS_PLATFORMS).toEqual({
+        darwin: true,
+        linux: true,
+        win32: true,
+      });
+      const session = jest.fn(() => Promise.reject(new Error('unreachable')));
+      const onFallback = jest.fn();
+      const afterSend = jest.fn();
+      const latchedRoute = createDaemonWorkspaceScriptsRoute({
+        platform: 'linux',
+        reachable: () => false,
+        session,
+        unreachableReason: () => 'connection_lost',
+        onFallback,
+        afterSend,
+      });
+      await expect(latchedRoute.run(PARAMS, KEY)).resolves.toBe(false);
+      expect(session).not.toHaveBeenCalled();
+
+      const unreachableRoute = createDaemonWorkspaceScriptsRoute({
+        platform: 'linux',
+        session,
+        unreachableReason: () => 'connection_lost',
+        onFallback,
+        afterSend,
+      });
+      await expect(unreachableRoute.run(PARAMS, KEY)).resolves.toBe(false);
+      expect(onFallback).toHaveBeenCalledWith('connection_lost');
+      expect(afterSend).not.toHaveBeenCalled();
+    });
+
+    it.each(['darwin', 'linux', 'win32'] as const)(
+      'failClosed=true on %s rejects latch, host_unavailable, dial/connection_lost and lapsed lease with unavailable and no afterSend',
+      async (platform) => {
+        for (const outage of [
+          'latched',
+          'host_unavailable',
+          'start_failed',
+          'connection_lost',
+          'lease_lapsed',
+        ] as const) {
+          const instruction = jest.fn(() =>
+            outage === 'lease_lapsed'
+              ? Promise.reject(
+                  new CanopyClientError({
+                    kind: 'not_found',
+                    message: DAEMON_LEASE_REQUIRED_MESSAGE,
+                    retry: { kind: 'never' },
+                  }),
+                )
+              : Promise.resolve({}),
+          );
+          const { client } = makeDirectClient(instruction);
+          const sessionError = new Error(outage);
+          const session = jest.fn(() =>
+            outage === 'host_unavailable' ||
+            outage === 'start_failed' ||
+            outage === 'connection_lost'
+              ? Promise.reject(sessionError)
+              : Promise.resolve(client),
+          );
+          const onFallback = jest.fn();
+          const afterSend = jest.fn();
+          const route = createDaemonWorkspaceScriptsRoute({
+            platform,
+            failClosed: true,
+            reachable: () => outage !== 'latched',
+            session,
+            unreachableReason: (error) =>
+              error === sessionError &&
+              (outage === 'host_unavailable' ||
+                outage === 'start_failed' ||
+                outage === 'connection_lost')
+                ? outage
+                : null,
+            onFallback,
+            afterSend,
+          });
+          const caught = await route
+            .run(PARAMS, KEY)
+            .then(() => null)
+            .catch((error: unknown) => error);
+          expect(caught).toBeInstanceOf(CanopyOperationError);
+          if (!(caught instanceof CanopyOperationError)) {
+            throw new Error('Expected CanopyOperationError');
+          }
+          expect(caught.payload).toMatchObject({
+            kind: 'unavailable',
+            details: { idempotencyKey: KEY, reason: outage },
+            retry: { kind: 'same_idempotency_key' },
+          });
+          expect(caught.payload.code).toBeUndefined();
+          expect(session).toHaveBeenCalledTimes(outage === 'latched' ? 0 : 1);
+          expect(instruction).toHaveBeenCalledTimes(
+            outage === 'lease_lapsed' ? 1 : 0,
+          );
+          expect(onFallback.mock.calls).toEqual(
+            outage === 'latched' || outage === 'lease_lapsed' ? [] : [[outage]],
+          );
+          expect(afterSend).not.toHaveBeenCalled();
+        }
+      },
+    );
+
+    it('failClosed=true preserves unselected OS, unadvertised op, unclassified acquisition errors and post-send outcomes', async () => {
+      const instruction = jest.fn();
+      const { client } = makeDirectClient(instruction, false);
+      const session = jest.fn(() => Promise.resolve(client));
+      const afterSend = jest.fn();
+      const onFallback = jest.fn();
+
+      // Unselected OS stays in process without dialing.
+      const unselected = createDaemonWorkspaceScriptsRoute({
+        platform: null,
+        failClosed: true,
+        reachable: () => false,
+        session,
+        unreachableReason: () => null,
+        onFallback,
+        afterSend,
+      });
+      await expect(unselected.run(PARAMS, KEY)).resolves.toBe(false);
+      expect(session).not.toHaveBeenCalled();
+
+      // Unadvertised op stays in process without sending or dirtying cache.
+      const unadvertised = createDaemonWorkspaceScriptsRoute({
+        platform: 'linux',
+        failClosed: true,
+        session,
+        unreachableReason: () => null,
+        onFallback,
+        afterSend,
+      });
+      await expect(unadvertised.run(PARAMS, KEY)).resolves.toBe(false);
+      expect(instruction).not.toHaveBeenCalled();
+      expect(afterSend).not.toHaveBeenCalled();
+
+      // Unclassified session error propagates unchanged without onFallback or afterSend.
+      const unexpected = new Error('unclassified-session-boom');
+      const unclassified = createDaemonWorkspaceScriptsRoute({
+        platform: 'linux',
+        failClosed: true,
+        session: () => Promise.reject(unexpected),
+        unreachableReason: () => null,
+        onFallback,
+        afterSend,
+      });
+      await expect(unclassified.run(PARAMS, KEY)).rejects.toBe(unexpected);
+      expect(onFallback).not.toHaveBeenCalled();
+      expect(afterSend).not.toHaveBeenCalled();
+
+      // Post-send fenced mid-flight lease still runs afterSend and reports may-have-completed.
+      const fencedInstruction = jest.fn(() =>
+        Promise.reject(
+          new CanopyClientError({
+            kind: 'not_found',
+            message: 'The client lease expired.',
+            retry: { kind: 'same_idempotency_key' },
+          }),
+        ),
+      );
+      const fenced = createDaemonWorkspaceScriptsRoute({
+        platform: 'linux',
+        failClosed: true,
+        session: () =>
+          Promise.resolve(makeDirectClient(fencedInstruction).client),
+        unreachableReason: () => null,
+        afterSend,
+      });
+      const fencedErr = await fenced
+        .run(PARAMS, KEY)
+        .catch((error: unknown) => error);
+      expect(fencedErr).toBeInstanceOf(CanopyOperationError);
+      if (!(fencedErr instanceof CanopyOperationError)) {
+        throw new Error('Expected CanopyOperationError');
+      }
+      expect(fencedErr.payload).toMatchObject({
+        kind: 'unavailable',
+        details: { idempotencyKey: KEY },
+        retry: { kind: 'same_idempotency_key' },
+      });
+      expect(fencedErr.payload.details).toEqual({ idempotencyKey: KEY });
+      expect(afterSend).toHaveBeenCalledWith(WORKSPACE_ID);
+
+      // Post-send typed refusal still runs afterSend and maps to ScriptHookSettingsRefusedError.
+      afterSend.mockClear();
+      const refusedInstruction = jest.fn(() =>
+        Promise.reject(
+          new CanopyClientError({
+            kind: 'not_found',
+            code: 'core.workspace.repositoryNotFound',
+            message: 'Repo missing',
+            details: { reason: 'not-found' },
+            retry: { kind: 'never' },
+          }),
+        ),
+      );
+      const refusedRoute = createDaemonWorkspaceScriptsRoute({
+        platform: 'linux',
+        failClosed: true,
+        session: () =>
+          Promise.resolve(makeDirectClient(refusedInstruction).client),
+        unreachableReason: () => null,
+        afterSend,
+      });
+      await expect(refusedRoute.run(PARAMS, KEY)).rejects.toBeInstanceOf(
+        ScriptHookSettingsRefusedError,
+      );
+      expect(afterSend).toHaveBeenCalledWith(WORKSPACE_ID);
+    });
+  });
+
+  describe('production registration (registerDesktopDaemonWorkspaceScriptsRoute)', () => {
+    const instruction = jest.fn();
+    const connect = jest.fn();
+    const noteFallback = jest.fn();
+    const isLatched = jest.fn<boolean, []>();
+    const markDirty = jest.fn();
+    const localCommit = jest.fn();
+    let offered = true;
+    let unregister: (() => void) | undefined;
+
+    function registerForPlatform(
+      platform: 'darwin' | 'linux' | 'win32' | 'unsupported',
+    ): void {
+      unregister?.();
+      if (platform === 'unsupported') {
+        jest.mocked(hostPlatformOperatingSystem).mockImplementationOnce(() => {
+          throw new Error('Unsupported host');
+        });
+      } else {
+        jest.mocked(hostPlatformOperatingSystem).mockReturnValueOnce(platform);
+      }
+      unregister = registerDesktopDaemonWorkspaceScriptsRoute(() => undefined);
+    }
+
+    beforeEach(() => {
+      offered = true;
+      instruction.mockReset().mockResolvedValue({});
+      const signal = new AbortController().signal;
+      connect.mockReset().mockResolvedValue({
+        client: {
+          instruction,
+          signal,
+          manifest: {
+            has: (kind: string, name: string): boolean =>
+              kind === 'operations' &&
+              offered &&
+              name === 'core.workspace.scripts.update',
+          },
+        },
+      });
+      noteFallback.mockClear();
+      isLatched.mockReset().mockReturnValue(false);
+      markDirty.mockClear();
+      localCommit.mockReset().mockRejectedValue(new Error('local-write-ran'));
+
+      jest
+        .spyOn(daemonAccess, 'getElectronDaemonFilesContext')
+        .mockResolvedValue({
+          authorityId: WINDOW.authorityId,
+          canonicalDataRoot: '/data',
+        });
+      jest
+        .spyOn(daemonAccess, 'getElectronDaemonConnections')
+        .mockImplementation(jest.fn().mockReturnValue({ get: connect }));
+      const health = getElectronDaemonHealth();
+      jest.spyOn(health, 'isLatched').mockImplementation(isLatched);
+      jest.spyOn(health, 'noteFallback').mockImplementation(noteFallback);
+      jest
+        .spyOn(health, 'setConsumerEnabled')
+        .mockImplementation(() => undefined);
+      jest
+        .spyOn(w5ReadCacheServer, 'markDesktopW5ReadCacheDirty')
+        .mockImplementation(markDirty);
+      jest
+        .spyOn(w5CommitLogFileStore, 'withW5Commit')
+        .mockImplementation(localCommit);
+    });
+
+    afterEach(() => {
+      unregister?.();
+      unregister = undefined;
+      jest.restoreAllMocks();
+      jest
+        .mocked(hostPlatformOperatingSystem)
+        .mockImplementation(
+          jest.requireActual<typeof CorePlatform>('@canopy/core-platform')
+            .hostPlatformOperatingSystem,
+        );
+    });
+
+    test.each(['darwin', 'linux', 'win32'] as const)(
+      'updateWorkspaceScripts on %s fails closed on latched, host_unavailable, start_failed, connection_lost and lapsed lease with zero local write and no afterSend',
+      async (platform) => {
+        registerForPlatform(platform);
+
+        for (const outage of [
+          'latched',
+          'host_unavailable',
+          'start_failed',
+          'connection_lost',
+          'lease_lapsed',
+        ] as const) {
+          noteFallback.mockClear();
+          markDirty.mockClear();
+          localCommit.mockClear();
+          connect.mockClear();
+          instruction.mockClear();
+          jest.mocked(daemonAccess.getElectronDaemonFilesContext).mockClear();
+          isLatched.mockReturnValue(outage === 'latched');
+
+          if (outage === 'host_unavailable') {
+            jest
+              .mocked(daemonAccess.getElectronDaemonFilesContext)
+              .mockRejectedValueOnce(new Error('host unavailable'));
+          } else if (
+            outage === 'start_failed' ||
+            outage === 'connection_lost'
+          ) {
+            connect.mockRejectedValueOnce(
+              markUnreachable(new Error(outage), outage),
+            );
+          } else if (outage === 'lease_lapsed') {
+            instruction.mockRejectedValueOnce(
+              new CanopyClientError({
+                kind: 'not_found',
+                message: DAEMON_LEASE_REQUIRED_MESSAGE,
+                retry: { kind: 'never' },
+              }),
+            );
+          }
+
+          const caught = await updateWorkspaceScripts(REQUEST, WINDOW)
+            .then(() => null)
+            .catch((error: unknown) => error);
+          expect(caught).toBeInstanceOf(CanopyOperationError);
+          if (!(caught instanceof CanopyOperationError)) {
+            throw new Error('Expected CanopyOperationError');
+          }
+          expect(caught.payload).toMatchObject({
+            kind: 'unavailable',
+            details: { idempotencyKey: KEY, reason: outage },
+            retry: { kind: 'same_idempotency_key' },
+          });
+          expect(caught.payload.code).toBeUndefined();
+          expect(
+            daemonAccess.getElectronDaemonFilesContext,
+          ).toHaveBeenCalledTimes(outage === 'latched' ? 0 : 1);
+          expect(connect).toHaveBeenCalledTimes(
+            outage === 'latched' || outage === 'host_unavailable' ? 0 : 1,
+          );
+          expect(instruction).toHaveBeenCalledTimes(
+            outage === 'lease_lapsed' ? 1 : 0,
+          );
+          expect(noteFallback.mock.calls).toEqual(
+            outage === 'latched' || outage === 'lease_lapsed'
+              ? []
+              : [['workspace_metadata', outage]],
+          );
+          expect(markDirty).not.toHaveBeenCalled();
+          expect(localCommit).not.toHaveBeenCalled();
+        }
+      },
+    );
+
+    test('preserves RC bridge, non-window callers, unselected OS, unadvertised daemon and healthy/post-send saves', async () => {
+      registerForPlatform('linux');
+      isLatched.mockReturnValue(true);
+
+      // Remote Control bridge and non-window callers stay in process with zero daemon contact.
+      const remote = remoteBridgeCaller(
+        { controllerDeviceId: 'phone', bridgeId: 7 },
+        WINDOW.grants,
+      );
+      for (const caller of [
+        undefined,
+        remote,
+        { ...WINDOW, interfaceKind: 'portal' as const },
+        {
+          ...WINDOW,
+          interfaceKind: 'mcp' as const,
+          clientInstanceId: 'agent-action:chat',
+        },
+      ]) {
+        await expect(
+          routeWorkspaceScriptsUpdate(REQUEST, caller),
+        ).resolves.toBe(false);
+      }
+      for (const reservedId of MUTATION_FENCE_RESERVED_WORKSPACE_IDS) {
+        await expect(
+          routeWorkspaceScriptsUpdate(
+            { ...REQUEST, workspaceId: reservedId },
+            WINDOW,
+          ),
+        ).resolves.toBe(false);
+      }
+      expect(daemonAccess.getElectronDaemonFilesContext).not.toHaveBeenCalled();
+
+      // Unselected OS stays in process with zero daemon contact.
+      registerForPlatform('unsupported');
+      await expect(routeWorkspaceScriptsUpdate(REQUEST, WINDOW)).resolves.toBe(
+        false,
+      );
+      expect(daemonAccess.getElectronDaemonFilesContext).not.toHaveBeenCalled();
+
+      // Unadvertised daemon stays in process with no send and no afterSend.
+      registerForPlatform('linux');
+      isLatched.mockReturnValue(false);
+      offered = false;
+      await expect(routeWorkspaceScriptsUpdate(REQUEST, WINDOW)).resolves.toBe(
+        false,
+      );
+      expect(instruction).not.toHaveBeenCalled();
+      expect(markDirty).not.toHaveBeenCalled();
+
+      // Healthy daemon save sends once, marks manifest dirty, and runs zero local write.
+      offered = true;
+      await expect(
+        updateWorkspaceScripts(REQUEST, WINDOW),
+      ).resolves.toBeUndefined();
+      expect(instruction).toHaveBeenCalledTimes(1);
+      expect(markDirty).toHaveBeenCalledWith([
+        { kind: 'manifest', workspaceId: WORKSPACE_ID },
+      ]);
+      expect(localCommit).not.toHaveBeenCalled();
+
+      // Post-send lost answer refuses as may-have-completed, marks dirty, and runs zero local write.
+      markDirty.mockClear();
+      instruction.mockRejectedValueOnce(new Error('socket closed'));
+      await expect(
+        updateWorkspaceScripts(REQUEST, WINDOW),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          details: { idempotencyKey: KEY },
+          retry: { kind: 'same_idempotency_key' },
+        },
+      });
+      expect(markDirty).toHaveBeenCalledWith([
+        { kind: 'manifest', workspaceId: WORKSPACE_ID },
+      ]);
+      expect(localCommit).not.toHaveBeenCalled();
     });
   });
 });

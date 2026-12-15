@@ -1,4 +1,4 @@
-import { setDesktopPostHogCapturePolicy } from '@canopy/desktop-instrumentation/electron/main';
+import { setDesktopPostHogCapturePolicy } from '@canopy/desktop-instrumentation/node';
 import {
   CLIENT_FEATURE_FLAGS,
   type FeatureFlagSnapshot,

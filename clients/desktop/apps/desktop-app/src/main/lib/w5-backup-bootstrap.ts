@@ -21,7 +21,7 @@ import {
   type W5MaintenanceExclusion,
 } from '@canopy/desktop-shared/node/w5-host-cohort';
 import type { CanopyDaemonBeforeSpawn } from '@canopy/core-client/node';
-import type { W5BackupContext } from './w5-backup';
+import type { W5BackupContext } from '@canopy/core-runtime/node/w5/backup';
 
 export type W5BackupBootstrapProtection = Parameters<
   CanopyDaemonBeforeSpawn['run']

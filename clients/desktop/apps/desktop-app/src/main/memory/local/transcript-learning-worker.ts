@@ -1,13 +1,12 @@
 import { parentPort, workerData } from 'node:worker_threads';
-import { readPinnedCommittedTranscript } from '../../lib/chat-transcript-log';
-import { groundedChatFacts } from '@canopy/memory-consolidation/transcript-extraction';
-import { collectChatEvidence } from './transcript-learning-evidence';
-import { prepareInboxNote } from './prepared-note';
+import { z } from 'zod';
+import { collectChatEvidence } from '@canopy/core-runtime/node/memory/transcript-learning/evidence';
 import {
   ChatLearningWorkerRequestSchema,
   type ChatLearningWorkerResult,
-} from './transcript-learning-protocol';
-import { z } from 'zod';
+} from '@canopy/core-runtime/node/memory/transcript-learning/protocol';
+import { redactMemoryContent } from '@canopy/memory-consolidation/redaction';
+import { readPinnedCommittedTranscript } from '../../lib/chat-transcript-log';
 
 const envelope = z.object({
   request: ChatLearningWorkerRequestSchema,
@@ -17,26 +16,13 @@ async function run(): Promise<ChatLearningWorkerResult> {
   const { request, deadline } = envelope.parse(workerData);
   const current = (): boolean => Date.now() < deadline;
   if (!current()) throw new Error('Chat learning deadline exceeded');
-  if (request.kind === 'extract') {
-    const evidence = await collectChatEvidence(
-      readPinnedCommittedTranscript(request.snapshot, deadline),
-      new Set(request.allowed),
-      current,
-    );
-    return { kind: 'evidence', evidence, prompt: JSON.stringify(evidence) };
-  }
-  const notes = groundedChatFacts(request.value, request.evidence).flatMap(
-    (text) => {
-      if (!current()) throw new Error('Chat learning deadline exceeded');
-      const note = prepareInboxNote({
-        text,
-        source: request.source,
-        ...(request.origin ? { origin: request.origin } : {}),
-      });
-      return note ? [note] : [];
-    },
+  const evidence = await collectChatEvidence(
+    readPinnedCommittedTranscript(request.snapshot, deadline),
+    new Set(request.allowed),
+    current,
+    redactMemoryContent,
   );
-  return { kind: 'notes', notes };
+  return { kind: 'evidence', evidence, prompt: JSON.stringify(evidence) };
 }
 void run()
   .then(

@@ -37,9 +37,13 @@ export type GitReadRouteOperation =
   | 'git.mergeBase.get'
   | 'git.branch.publication.get';
 
+/** CAN-8939: a window's code review read. */
+export type ReviewReadRouteOperation = 'core.review.get';
+
 export type ReadRouteOperation =
   | FilesReadRouteOperation
-  | GitReadRouteOperation;
+  | GitReadRouteOperation
+  | ReviewReadRouteOperation;
 
 export type ReadRoutePlatform = PlatformOperatingSystem;
 
@@ -53,10 +57,17 @@ export type ReadRouteDisposition =
     };
 
 const ELIGIBLE: ReadRouteDisposition = { kind: 'eligible' };
+const ELIGIBLE_ALL_PLATFORMS: Readonly<
+  Record<ReadRoutePlatform, ReadRouteDisposition>
+> = {
+  darwin: ELIGIBLE,
+  win32: ELIGIBLE,
+  linux: ELIGIBLE,
+};
 const WINDOWS_PENDING: ReadRouteDisposition = {
   kind: 'blocked',
   until: 'CAN-4732',
-  reason: 'Windows daemon reads beyond roots and directory are not verified.',
+  reason: 'Windows daemon Git reads are not verified.',
 };
 const ELIGIBLE_EXCEPT_WINDOWS: Readonly<
   Record<ReadRoutePlatform, ReadRouteDisposition>
@@ -65,27 +76,10 @@ const ELIGIBLE_EXCEPT_WINDOWS: Readonly<
   win32: WINDOWS_PENDING,
   linux: ELIGIBLE,
 };
-/**
- * CAN-4729's decision: Electron main's own Git spawns, Browse and the
- * installer resolve Git from this detection, so a daemon route would add a
- * round trip without retiring main's detection. Reconsider when main no
- * longer runs Git (CAN-6803).
- */
-const EXECUTABLE_RETAINED: ReadRouteDisposition = {
-  kind: 'blocked',
-  until: 'CAN-4729',
-  reason: 'Stays in-process: main resolves Git for its own spawns from it.',
-};
 const CHANGED_FILES_PENDING: ReadRouteDisposition = {
   kind: 'blocked',
   until: 'CAN-4103',
   reason: 'Reserved for the changed-files and diff reads.',
-};
-const PROTOCOL_QUALIFICATION_PENDING: ReadRouteDisposition = {
-  kind: 'blocked',
-  until: 'CAN-4729',
-  reason:
-    'Platform qualification has not been assessed for this reserved read.',
 };
 const CHANGED_FILES_QUALIFICATION_PENDING: ReadRouteDisposition = {
   kind: 'blocked',
@@ -98,7 +92,11 @@ const CHANGED_FILES_QUALIFICATION_PENDING: ReadRouteDisposition = {
  * Platform qualification only, not route selection or proof of serving.
  * Roots and directory keep their shipped reach on all three hosts. File,
  * search, link and branch list qualified on Linux in CAN-5547 after their
- * equivalence suites passed; Linux owns the daemon since CAN-4966. Worktree
+ * equivalence suites passed; Linux owns the daemon since CAN-4966. File,
+ * search and link qualified on Windows in CAN-9905: the daemon runs the
+ * direct reader's own core-runtime engines, whose real-path containment
+ * refuses junction and symbolic-link escapes without `O_NOFOLLOW`, and the
+ * packaged Windows smoke serves each over the secured pipe. Worktree
  * health qualified on macOS and Linux in CAN-4729: its checks run no network
  * Git, and the daemon answers with codes only. The diff read qualified there
  * in CAN-4729 too: revision 3 answers the reads the legacy changed-files
@@ -108,7 +106,17 @@ const CHANGED_FILES_QUALIFICATION_PENDING: ReadRouteDisposition = {
  * configuration and runs no network Git. Its other callers (`repo:get-remote-url`
  * and the workspace reference repository health) answer with the origin URL
  * as Git printed it, which the contract withholds or strips, so they never
- * call the route.
+ * call the route. CAN-9905 qualified all six routed Git reads (branch list,
+ * remote, worktree health, diff, merge base and branch publication) on Windows
+ * after the five fact commands joined the native-job Windows repository
+ * manifest (CAN-5943).
+ * Git executable status qualified on all three in CAN-9905, superseding
+ * CAN-4729's decision to keep it in process: the daemon now runs most of the
+ * app's Git, so its selection is the one the status should show, and the
+ * daemon selects with the same shared policy and saved preference. Revision 2
+ * carries the selected Git's path and message only. Main keeps its own
+ * detection for Browse, the installers and its spawns; a routed status runs
+ * it once in the background only while main has published no Git.
  * Reserved cells stay blocked pending assessment even when prerequisites
  * are met.
  * A missing row or platform fails to compile.
@@ -121,25 +129,24 @@ export const READ_ROUTE_TABLE: Readonly<
 > = {
   'files.roots': { darwin: ELIGIBLE, win32: ELIGIBLE, linux: ELIGIBLE },
   'files.directory': { darwin: ELIGIBLE, win32: ELIGIBLE, linux: ELIGIBLE },
-  'files.file': ELIGIBLE_EXCEPT_WINDOWS,
-  'files.search': ELIGIBLE_EXCEPT_WINDOWS,
-  'files.link': ELIGIBLE_EXCEPT_WINDOWS,
-  'git.branch.list': ELIGIBLE_EXCEPT_WINDOWS,
-  'git.remote.get': ELIGIBLE_EXCEPT_WINDOWS,
-  'git.worktree.health.get': ELIGIBLE_EXCEPT_WINDOWS,
-  'git.executable.get': {
-    darwin: PROTOCOL_QUALIFICATION_PENDING,
-    win32: PROTOCOL_QUALIFICATION_PENDING,
-    linux: PROTOCOL_QUALIFICATION_PENDING,
-  },
+  'files.file': { darwin: ELIGIBLE, win32: ELIGIBLE, linux: ELIGIBLE },
+  'files.search': { darwin: ELIGIBLE, win32: ELIGIBLE, linux: ELIGIBLE },
+  'files.link': { darwin: ELIGIBLE, win32: ELIGIBLE, linux: ELIGIBLE },
+  'git.branch.list': ELIGIBLE_ALL_PLATFORMS,
+  'git.remote.get': ELIGIBLE_ALL_PLATFORMS,
+  'git.worktree.health.get': ELIGIBLE_ALL_PLATFORMS,
+  'git.executable.get': ELIGIBLE_ALL_PLATFORMS,
   'git.status.get': {
     darwin: CHANGED_FILES_QUALIFICATION_PENDING,
     win32: WINDOWS_PENDING,
     linux: CHANGED_FILES_QUALIFICATION_PENDING,
   },
-  'git.diff.get': ELIGIBLE_EXCEPT_WINDOWS,
-  'git.mergeBase.get': ELIGIBLE_EXCEPT_WINDOWS,
-  'git.branch.publication.get': ELIGIBLE_EXCEPT_WINDOWS,
+  'git.diff.get': ELIGIBLE_ALL_PLATFORMS,
+  'git.mergeBase.get': ELIGIBLE_ALL_PLATFORMS,
+  'git.branch.publication.get': ELIGIBLE_ALL_PLATFORMS,
+  // CAN-8939: the review read's lazy fetch and Git reads are qualified on
+  // macOS and Linux only.
+  'core.review.get': ELIGIBLE_EXCEPT_WINDOWS,
 };
 
 /** Non-platform blockers survive any platform qualification change. */
@@ -154,11 +161,12 @@ export const READ_ROUTE_PREREQUISITES: Readonly<
   'git.branch.list': ELIGIBLE,
   'git.remote.get': ELIGIBLE,
   'git.worktree.health.get': ELIGIBLE,
-  'git.executable.get': EXECUTABLE_RETAINED,
+  'git.executable.get': ELIGIBLE,
   'git.status.get': CHANGED_FILES_PENDING,
   'git.diff.get': ELIGIBLE,
   'git.mergeBase.get': ELIGIBLE,
   'git.branch.publication.get': ELIGIBLE,
+  'core.review.get': ELIGIBLE,
 };
 
 /**
@@ -185,6 +193,7 @@ export const READ_ROUTE_SCOPE_SHAPES: Readonly<
   'git.diff.get': 'repository',
   'git.mergeBase.get': 'repository',
   'git.branch.publication.get': 'repository',
+  'core.review.get': 'worktree',
 };
 
 /** The trusted ids a plan carries, after alias resolution. */
@@ -292,8 +301,21 @@ export function evaluateLocalRouteTarget(
     readonly shape: ReadRouteScopeShape;
   },
 ): ReadRouteTarget | null {
-  const { caller, scope, lookups, shape } = input;
-  if (!isLocalWindowCaller(caller, input.senderId)) return null;
+  if (!isLocalWindowCaller(input.caller, input.senderId)) return null;
+  return resolveLocalRouteScope(input);
+}
+
+/**
+ * The scope half of {@link evaluateLocalRouteTarget}, with no caller check:
+ * only for a route that admits its caller itself, such as the paired-device
+ * file revert (CAN-9912), which the daemon admits or nothing does.
+ */
+export function resolveLocalRouteScope(
+  input: Pick<ReadRouteInput, 'scope' | 'lookups'> & {
+    readonly shape: ReadRouteScopeShape;
+  },
+): ReadRouteTarget | null {
+  const { scope, lookups, shape } = input;
   const { workspaceId, worktreeId, repoId } = scope;
   if (
     workspaceId === undefined ||

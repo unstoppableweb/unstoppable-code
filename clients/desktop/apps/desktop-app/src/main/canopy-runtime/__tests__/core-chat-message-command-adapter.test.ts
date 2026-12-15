@@ -1,3 +1,6 @@
+import type { CanopyInstructionParams } from '@canopy/protocol/canopy-core';
+import { CanopyClientError } from '@canopy/core-client';
+import type { CanopyInstructionResult } from '@canopy/protocol/canopy-core';
 import type {
   ChatCommand,
   ChatCommandEnvelope,
@@ -6,11 +9,29 @@ import type {
   ChatStateCommandPort,
 } from '@canopy/desktop-shared/types';
 import { createDesktopRuntime } from '../desktop-runtime';
-import { CHAT_MESSAGE_COMMAND_ROUTES } from '../core-chat-message-command-adapter';
+import {
+  DAEMON_CHAT_QUEUE_PLATFORMS,
+  type DaemonChatQueueWrites,
+} from '../daemon-chat-queue-route';
+import {
+  DAEMON_CHAT_MESSAGING_PLATFORMS,
+  type DaemonChatMessagingWrites,
+} from '../daemon-chat-messaging-route';
+import {
+  CHAT_MESSAGE_COMMAND_ROUTES,
+  withLegacyChatMessageCommand,
+} from '../core-chat-message-command-adapter';
 import {
   createChatCommandDispatchOptions,
   dispatchTrustedChatCommand,
 } from '../core-chat-command-adapter';
+import {
+  DAEMON_CHAT_LIVE_TURN_PLATFORMS,
+  readDaemonChatQueueSnapshot,
+  respondDaemonChatQuestion,
+  resumeDaemonStoppedChatTurn,
+  routeChatLiveTurnInstructions,
+} from '../daemon-chat-live-turns-route';
 
 const caller = {
   principalId: 'test-user',
@@ -263,6 +284,44 @@ describe('chat message command adapter', () => {
       );
       expect(command).toHaveBeenCalledWith(
         expect.objectContaining({ command: send }),
+      );
+
+      // A send that asked for nothing carries no steer request either way.
+      const plain: ChatCommand = {
+        type: 'chat.send_message',
+        chatId: 'chat-1',
+        userMessageId: 'message-2',
+        text: 'Queue this.',
+      };
+      instruction.mockClear();
+      await dispatchTrustedChatCommand(
+        { ...request(plain), commandId: 'command-2' },
+        createChatCommandDispatchOptions(port, runtime, caller),
+      );
+      const sent = instruction.mock.calls
+        .filter(([name]) => name === 'core.chat.message.send')
+        .map(([, params]) => params);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({ messageId: 'message-2' });
+      expect(sent[0]).not.toHaveProperty('sendWhileRunning');
+      expect(sent[0]).not.toHaveProperty('steerTurnId');
+      command.mockClear();
+      await runtime.instruction(
+        'core.chat.message.send',
+        {
+          scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' },
+          commandId: 'portable-plain',
+          chatId: plain.chatId,
+          messageId: plain.userMessageId,
+          text: plain.text,
+          _meta: { idempotencyKey: 'portable-plain' },
+        },
+        { caller, metadata: { idempotencyKey: 'portable-plain' } },
+      );
+      // Equality skips only fields left undefined, so a steer field set on
+      // the command fails this.
+      expect(command).toHaveBeenCalledWith(
+        expect.objectContaining({ command: plain }),
       );
     } finally {
       await runtime.shutdown();
@@ -639,6 +698,76 @@ describe('chat message command adapter', () => {
     }
   });
 
+  it("keeps a window edit's attachments in process as replace or clear, and refuses a core caller's host attachments (CAN-9199 S29a)", async () => {
+    const { port, command } = createPort(receipt);
+    const runtime = createDesktopRuntime({
+      chatCommandPort: port,
+      chatQueueRoute: { route: () => 'in_process', platform: () => 'linux' },
+    });
+    const options = createChatCommandDispatchOptions(port, runtime, caller);
+    const local = (
+      commandId: string,
+      edit: Partial<Extract<ChatCommand, { type: 'chat.edit_queued_message' }>>,
+    ): ChatCommandEnvelope => ({
+      schemaVersion: 1,
+      commandId,
+      projectId: 'project-1',
+      worktreeId: 'worktree-1',
+      command: {
+        type: 'chat.edit_queued_message',
+        chatId: 'chat-1',
+        queuedMessageId: 'queue-1',
+        text: 'edited',
+        ...edit,
+      },
+    });
+    try {
+      // replace: the port gets exactly the window's attachments.
+      const replace = local('edit-replace', {
+        attachmentPaths: ['/tmp/new.png'],
+        fileReferences: [{ displayPath: 'a.ts', absolutePath: '/repo/a.ts' }],
+      });
+      await dispatchTrustedChatCommand(replace, options);
+      expect(command).toHaveBeenLastCalledWith(replace);
+      // clear: none, which the port's local edit commits as no attachments.
+      const clear = local('edit-clear', {});
+      await dispatchTrustedChatCommand(clear, options);
+      expect(command).toHaveBeenLastCalledWith(clear);
+      expect(command).toHaveBeenCalledTimes(2);
+      for (const attachments of [
+        { mode: 'replace' as const, attachmentPaths: ['/tmp/new.png'] },
+        { mode: 'clear' as const },
+      ]) {
+        const key = `core-${attachments.mode}`;
+        await expect(
+          runtime.instruction(
+            'core.chat.queue.entry.update',
+            {
+              scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' },
+              commandId: key,
+              chatId: 'chat-1',
+              entryId: 'queue-1',
+              mutation: { kind: 'edit', text: 'edited', attachments },
+              _meta: { idempotencyKey: key },
+            },
+            { caller, metadata: { idempotencyKey: key } },
+          ),
+        ).rejects.toMatchObject({
+          payload: {
+            kind: 'capability_unavailable',
+            details: {
+              reason: 'unserved',
+              unsupported: ['mutation.attachments'],
+            },
+          },
+        });
+      }
+      expect(command).toHaveBeenCalledTimes(2);
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
   it('preserves an absent revision and a replayed receipt', async () => {
     const replay = { ...receipt, outcome: 'already_applied' as const };
     const { port, command } = createPort(replay);
@@ -810,5 +939,1411 @@ describe('chat message command adapter', () => {
         request(cancel),
       ),
     ).toMatchObject({ entryId: 'queue-1', entryRevision: 2 });
+  });
+
+  describe('daemon chat queue route (CAN-9199 S29a)', () => {
+    it('enables darwin, linux, and win32 platforms', () => {
+      expect(DAEMON_CHAT_QUEUE_PLATFORMS).toEqual({
+        darwin: true,
+        linux: true,
+        win32: true,
+      });
+    });
+
+    it('routes queue cancel and update to core-daemon under daemon route without in-process fallback', async () => {
+      const { port, command } = createPort(receipt);
+      const daemonReceipt: CanopyInstructionResult<'core.chat.queue.entry.cancel'> =
+        {
+          commandId: 'daemon-cmd-1',
+          revision: 12,
+          outcome: 'applied',
+          entityId: 'chat-1',
+        };
+      const daemonCancel = jest.fn<
+        ReturnType<DaemonChatQueueWrites['cancel']>,
+        Parameters<DaemonChatQueueWrites['cancel']>
+      >((_params, attempt) => {
+        attempt.markReached();
+        attempt.markDispatched();
+        return Promise.resolve(daemonReceipt);
+      });
+      const daemonUpdate = jest.fn<
+        ReturnType<DaemonChatQueueWrites['update']>,
+        Parameters<DaemonChatQueueWrites['update']>
+      >((params, attempt) => {
+        attempt.markReached();
+        attempt.markDispatched();
+        if (params.mutation.kind === 'steer') {
+          return Promise.reject(
+            new CanopyClientError({
+              kind: 'capability_unavailable',
+              message: 'Queued message steering requires live turn execution.',
+              details: { reason: 'execution_uncomposed', mutation: 'steer' },
+              retry: { kind: 'never' },
+            }),
+          );
+        }
+        return Promise.resolve({
+          ...daemonReceipt,
+          commandId: params.commandId,
+        });
+      });
+      const daemon: DaemonChatQueueWrites = {
+        cancel: daemonCancel,
+        update: daemonUpdate,
+      };
+      const runtime = createDesktopRuntime({
+        chatCommandPort: port,
+        chatQueueRoute: {
+          route: () => 'daemon',
+          platform: () => 'win32',
+          daemon,
+        },
+      });
+      try {
+        await expect(
+          runtime.instruction(
+            'core.chat.queue.entry.cancel',
+            {
+              scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' },
+              commandId: 'daemon-cmd-1',
+              chatId: 'chat-1',
+              entryId: 'queue-1',
+              entryRevision: 2,
+              _meta: { idempotencyKey: 'daemon-cmd-1' },
+            },
+            { caller, metadata: { idempotencyKey: 'daemon-cmd-1' } },
+          ),
+        ).resolves.toEqual(daemonReceipt);
+
+        for (const [commandId, mutation] of [
+          ['daemon-edit', { kind: 'edit' as const, text: 'edited' }],
+          ['daemon-move', { kind: 'move' as const, beforeEntryId: null }],
+          [
+            'daemon-lock',
+            { kind: 'lock' as const, locked: true, acquisitionId: 'acq-1' },
+          ],
+        ] as const) {
+          await expect(
+            runtime.instruction(
+              'core.chat.queue.entry.update',
+              {
+                scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' },
+                commandId,
+                chatId: 'chat-1',
+                entryId: 'queue-1',
+                mutation,
+                _meta: { idempotencyKey: commandId },
+              },
+              { caller, metadata: { idempotencyKey: commandId } },
+            ),
+          ).resolves.toMatchObject({ commandId, outcome: 'applied' });
+        }
+
+        // Steer refusal stays typed with zero in-process fallback.
+        await expect(
+          runtime.instruction(
+            'core.chat.queue.entry.update',
+            {
+              scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' },
+              commandId: 'daemon-steer',
+              chatId: 'chat-1',
+              entryId: 'queue-1',
+              mutation: { kind: 'steer' },
+              _meta: { idempotencyKey: 'daemon-steer' },
+            },
+            { caller, metadata: { idempotencyKey: 'daemon-steer' } },
+          ),
+        ).rejects.toMatchObject({
+          payload: {
+            kind: 'capability_unavailable',
+            details: { reason: 'execution_uncomposed', mutation: 'steer' },
+          },
+        });
+
+        expect(daemonCancel).toHaveBeenCalledTimes(1);
+        expect(daemonUpdate).toHaveBeenCalledTimes(4);
+        expect(command).not.toHaveBeenCalled();
+
+        // Force and send both stay in process in S29a.
+        await runtime.instruction(
+          'core.chat.queue.entry.force',
+          {
+            scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' },
+            commandId: 'inproc-force',
+            chatId: 'chat-1',
+            entryId: 'queue-1',
+            _meta: { idempotencyKey: 'inproc-force' },
+          },
+          { caller, metadata: { idempotencyKey: 'inproc-force' } },
+        );
+        await runtime.instruction(
+          'core.chat.message.send',
+          {
+            scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' },
+            commandId: 'inproc-send',
+            chatId: 'chat-1',
+            messageId: 'message-inproc-1',
+            text: 'Stay in process under daemon queue route.',
+            _meta: { idempotencyKey: 'inproc-send' },
+          },
+          { caller, metadata: { idempotencyKey: 'inproc-send' } },
+        );
+        expect(command).toHaveBeenCalledTimes(2);
+        expect(command).toHaveBeenNthCalledWith(
+          1,
+          expect.objectContaining({
+            commandId: 'inproc-force',
+            command: {
+              type: 'chat.force_queued_message',
+              chatId: 'chat-1',
+              queuedMessageId: 'queue-1',
+            },
+          }),
+        );
+        expect(command.mock.calls).toHaveProperty(
+          '1.0.commandId',
+          'inproc-send',
+        );
+        expect(command.mock.calls).toHaveProperty(
+          '1.0.command.type',
+          'chat.send_message',
+        );
+        expect(command.mock.calls).toHaveProperty(
+          '1.0.command.userMessageId',
+          'message-inproc-1',
+        );
+        expect(daemonCancel).toHaveBeenCalledTimes(1);
+        expect(daemonUpdate).toHaveBeenCalledTimes(4);
+      } finally {
+        await runtime.shutdown();
+      }
+    });
+
+    describe('remote-controller authorization on the daemon route', () => {
+      const daemonReceipt: CanopyInstructionResult<'core.chat.queue.entry.cancel'> =
+        {
+          commandId: 'command-1',
+          revision: 12,
+          outcome: 'applied',
+          entityId: 'chat-1',
+        };
+      function routedRuntime(): {
+        runtime: ReturnType<typeof createDesktopRuntime>;
+        port: ChatStateCommandPort;
+        command: jest.Mock<Promise<ChatCommandResult>>;
+        daemonCancel: jest.Mock<
+          ReturnType<DaemonChatQueueWrites['cancel']>,
+          Parameters<DaemonChatQueueWrites['cancel']>
+        >;
+        daemonUpdate: jest.Mock<
+          ReturnType<DaemonChatQueueWrites['update']>,
+          Parameters<DaemonChatQueueWrites['update']>
+        >;
+      } {
+        const { port, command } = createPort(receipt);
+        const daemonCancel = jest.fn<
+          ReturnType<DaemonChatQueueWrites['cancel']>,
+          Parameters<DaemonChatQueueWrites['cancel']>
+        >((params, attempt) => {
+          attempt.markReached();
+          attempt.markDispatched();
+          return Promise.resolve({
+            ...daemonReceipt,
+            commandId: params.commandId,
+          });
+        });
+        const daemonUpdate = jest.fn<
+          ReturnType<DaemonChatQueueWrites['update']>,
+          Parameters<DaemonChatQueueWrites['update']>
+        >((params, attempt) => {
+          attempt.markReached();
+          attempt.markDispatched();
+          return Promise.resolve({
+            ...daemonReceipt,
+            commandId: params.commandId,
+          });
+        });
+        const runtime = createDesktopRuntime({
+          chatCommandPort: port,
+          chatQueueRoute: {
+            route: () => 'daemon',
+            platform: () => 'linux',
+            daemon: { cancel: daemonCancel, update: daemonUpdate },
+          },
+        });
+        return { runtime, port, command, daemonCancel, daemonUpdate };
+      }
+      function localRequest(command: ChatCommand): ChatCommandEnvelope {
+        const { origin: _origin, ...local } = request(command);
+        void _origin;
+        return local;
+      }
+
+      it('refuses an unpaired remote controller before routing, as the in-process port does', async () => {
+        const { runtime, port, command, daemonCancel, daemonUpdate } =
+          routedRuntime();
+        const canCommitSend = jest.fn(() => false);
+        const executionOptions: ChatCommandExecutionOptions = {
+          canCommitSend,
+          remoteController: true,
+          remoteInput: true,
+        };
+        const options = {
+          ...createChatCommandDispatchOptions(port, runtime, caller),
+          executionOptions,
+        };
+        try {
+          await expect(
+            dispatchTrustedChatCommand(
+              localRequest({
+                type: 'chat.cancel_queued_message',
+                chatId: 'chat-1',
+                queuedMessageId: 'queue-1',
+              }),
+              options,
+            ),
+          ).rejects.toThrow(
+            'The paired session no longer authorizes this send.',
+          );
+          await expect(
+            dispatchTrustedChatCommand(
+              {
+                ...localRequest({
+                  type: 'chat.move_queued_message',
+                  chatId: 'chat-1',
+                  queuedMessageId: 'queue-1',
+                  beforeQueuedMessageId: null,
+                }),
+                commandId: 'command-2',
+              },
+              options,
+            ),
+          ).rejects.toThrow(
+            'The paired session no longer authorizes this send.',
+          );
+          expect(canCommitSend).toHaveBeenCalled();
+          expect(daemonCancel).not.toHaveBeenCalled();
+          expect(daemonUpdate).not.toHaveBeenCalled();
+          expect(command).not.toHaveBeenCalled();
+        } finally {
+          await runtime.shutdown();
+        }
+      });
+
+      it('refuses a paired remote controller edit whose hold and input restrictions the daemon cannot enforce', async () => {
+        const { runtime, port, command, daemonCancel, daemonUpdate } =
+          routedRuntime();
+        const options = {
+          ...createChatCommandDispatchOptions(port, runtime, caller),
+          executionOptions: {
+            canCommitSend: (): boolean => true,
+            remoteInput: true,
+            remoteHoldOwner: 'remote-session-1',
+          } satisfies ChatCommandExecutionOptions,
+        };
+        try {
+          await expect(
+            dispatchTrustedChatCommand(
+              localRequest({
+                type: 'chat.edit_queued_message',
+                chatId: 'chat-1',
+                queuedMessageId: 'queue-1',
+                text: 'remote edit',
+              }),
+              options,
+            ),
+          ).rejects.toMatchObject({
+            payload: {
+              kind: 'capability_unavailable',
+              details: {
+                reason: 'remote_authorization_unbound',
+                operation: 'core.chat.queue.entry.update',
+                unsupported: [
+                  'canCommitSend',
+                  'remoteInput',
+                  'remoteHoldOwner',
+                ],
+              },
+              retry: { kind: 'never' },
+            },
+          });
+          await expect(
+            dispatchTrustedChatCommand(
+              {
+                ...localRequest({
+                  type: 'chat.set_queued_message_edit_lock',
+                  chatId: 'chat-1',
+                  queuedMessageId: 'queue-1',
+                  locked: true,
+                }),
+                commandId: 'command-lock',
+              },
+              options,
+            ),
+          ).rejects.toMatchObject({
+            payload: {
+              kind: 'capability_unavailable',
+              details: { reason: 'remote_authorization_unbound' },
+            },
+          });
+          // A Portal-origin cancel carries no trusted daemon binding either.
+          await expect(
+            dispatchTrustedChatCommand(
+              {
+                ...request({
+                  type: 'chat.cancel_queued_message',
+                  chatId: 'chat-1',
+                  queuedMessageId: 'queue-1',
+                }),
+                commandId: 'command-portal',
+              },
+              createChatCommandDispatchOptions(port, runtime, caller),
+            ),
+          ).rejects.toMatchObject({
+            payload: {
+              kind: 'capability_unavailable',
+              details: {
+                reason: 'remote_authorization_unbound',
+                operation: 'core.chat.queue.entry.cancel',
+                unsupported: ['origin'],
+              },
+            },
+          });
+          expect(daemonCancel).not.toHaveBeenCalled();
+          expect(daemonUpdate).not.toHaveBeenCalled();
+          expect(command).not.toHaveBeenCalled();
+
+          // This computer's own window carries no remote facts and routes.
+          await expect(
+            dispatchTrustedChatCommand(
+              {
+                ...localRequest({
+                  type: 'chat.edit_queued_message',
+                  chatId: 'chat-1',
+                  queuedMessageId: 'queue-1',
+                  text: 'local edit',
+                }),
+                commandId: 'command-local',
+              },
+              createChatCommandDispatchOptions(port, runtime, caller),
+            ),
+          ).resolves.toMatchObject({
+            commandId: 'command-local',
+            outcome: 'applied',
+          });
+          expect(daemonUpdate).toHaveBeenCalledTimes(1);
+          expect(command).not.toHaveBeenCalled();
+        } finally {
+          await runtime.shutdown();
+        }
+      });
+
+      it("carries a window edit's captured attachments to the daemon as replace, or clear when it has none", async () => {
+        const { runtime, port, command, daemonUpdate } = routedRuntime();
+        const options = createChatCommandDispatchOptions(port, runtime, caller);
+        const fileReferences = [
+          {
+            displayPath: 'src/app.ts',
+            absolutePath: '/repo/src/app.ts',
+            repoName: 'repo',
+            textStart: 4,
+          },
+        ];
+        try {
+          await expect(
+            dispatchTrustedChatCommand(
+              {
+                ...localRequest({
+                  type: 'chat.edit_queued_message',
+                  chatId: 'chat-1',
+                  queuedMessageId: 'queue-1',
+                  text: 'with files',
+                  fileReferences,
+                  attachmentPaths: ['/tmp/shot.png'],
+                  attachmentPromptContexts: [
+                    {
+                      attachmentPath: '/tmp/shot.png',
+                      promptKind: 'in-app-browser-resource',
+                    },
+                  ],
+                  queuedMessageRevision: 2,
+                }),
+                commandId: 'command-replace',
+              },
+              options,
+            ),
+          ).resolves.toMatchObject({ outcome: 'applied' });
+          expect(daemonUpdate.mock.calls[0]?.[0]).toEqual({
+            scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' },
+            commandId: 'command-replace',
+            chatId: 'chat-1',
+            entryId: 'queue-1',
+            entryRevision: 2,
+            mutation: {
+              kind: 'edit',
+              text: 'with files',
+              attachments: {
+                mode: 'replace',
+                fileReferences,
+                attachmentPaths: ['/tmp/shot.png'],
+                attachmentPromptContexts: [
+                  {
+                    attachmentPath: '/tmp/shot.png',
+                    promptKind: 'in-app-browser-resource',
+                  },
+                ],
+              },
+            },
+            _meta: { idempotencyKey: 'command-replace' },
+          });
+
+          // The window removed every attachment: the daemon clears them.
+          await expect(
+            dispatchTrustedChatCommand(
+              {
+                ...localRequest({
+                  type: 'chat.edit_queued_message',
+                  chatId: 'chat-1',
+                  queuedMessageId: 'queue-1',
+                  text: 'no files',
+                }),
+                commandId: 'command-clear',
+              },
+              options,
+            ),
+          ).resolves.toMatchObject({ outcome: 'applied' });
+          expect(daemonUpdate.mock.calls[1]?.[0].mutation).toEqual({
+            kind: 'edit',
+            text: 'no files',
+            attachments: { mode: 'clear' },
+          });
+
+          // A move carries no attachments.
+          await dispatchTrustedChatCommand(
+            {
+              ...localRequest({
+                type: 'chat.move_queued_message',
+                chatId: 'chat-1',
+                queuedMessageId: 'queue-1',
+                beforeQueuedMessageId: null,
+              }),
+              commandId: 'command-move',
+            },
+            options,
+          );
+          expect(daemonUpdate.mock.calls[2]?.[0].mutation).toEqual({
+            kind: 'move',
+            beforeEntryId: null,
+          });
+
+          // A core caller's edit has no captured command: text only, so the
+          // daemon keeps the entry's attachments.
+          await runtime.instruction(
+            'core.chat.queue.entry.update',
+            {
+              scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' },
+              commandId: 'command-core',
+              chatId: 'chat-1',
+              entryId: 'queue-1',
+              mutation: { kind: 'edit', text: 'core text' },
+              _meta: { idempotencyKey: 'command-core' },
+            },
+            { caller, metadata: { idempotencyKey: 'command-core' } },
+          );
+          expect(daemonUpdate.mock.calls[3]?.[0].mutation).toEqual({
+            kind: 'edit',
+            text: 'core text',
+          });
+
+          // Its own host paths are refused before routing, never forwarded.
+          for (const attachments of [
+            { mode: 'replace' as const, attachmentPaths: ['/etc/passwd'] },
+            { mode: 'clear' as const },
+          ]) {
+            await expect(
+              runtime.instruction(
+                'core.chat.queue.entry.update',
+                {
+                  scope: {
+                    workspaceId: 'project-1',
+                    worktreeId: 'worktree-1',
+                  },
+                  commandId: `command-core-${attachments.mode}`,
+                  chatId: 'chat-1',
+                  entryId: 'queue-1',
+                  mutation: { kind: 'edit', text: 'core text', attachments },
+                  _meta: {
+                    idempotencyKey: `command-core-${attachments.mode}`,
+                  },
+                },
+                {
+                  caller,
+                  metadata: {
+                    idempotencyKey: `command-core-${attachments.mode}`,
+                  },
+                },
+              ),
+            ).rejects.toMatchObject({
+              payload: {
+                kind: 'capability_unavailable',
+                details: {
+                  reason: 'unserved',
+                  unsupported: ['mutation.attachments'],
+                },
+              },
+            });
+          }
+          expect(daemonUpdate).toHaveBeenCalledTimes(4);
+          expect(command).not.toHaveBeenCalled();
+        } finally {
+          await runtime.shutdown();
+        }
+      });
+    });
+
+    it('throws typed without falling back when daemon is unreachable or reply is lost after dispatch', async () => {
+      const { port, command } = createPort(receipt);
+      const daemon: DaemonChatQueueWrites = {
+        cancel: jest.fn(() =>
+          Promise.reject(
+            new CanopyClientError({
+              kind: 'unavailable',
+              message: 'Daemon socket unreachable.',
+              retry: { kind: 'never' },
+            }),
+          ),
+        ),
+        update: jest.fn((_params, attempt) => {
+          attempt.markReached();
+          attempt.markDispatched();
+          return Promise.reject(
+            new CanopyClientError({
+              kind: 'unavailable',
+              message: 'Connection dropped after send.',
+              retry: { kind: 'same_idempotency_key', delayMs: 250 },
+            }),
+          );
+        }),
+      };
+      const runtime = createDesktopRuntime({
+        chatCommandPort: port,
+        chatQueueRoute: {
+          route: () => 'daemon',
+          platform: () => 'darwin',
+          daemon,
+        },
+      });
+      try {
+        await expect(
+          runtime.instruction(
+            'core.chat.queue.entry.cancel',
+            {
+              scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' },
+              commandId: 'unreachable-cancel',
+              chatId: 'chat-1',
+              entryId: 'queue-1',
+              _meta: { idempotencyKey: 'unreachable-cancel' },
+            },
+            { caller, metadata: { idempotencyKey: 'unreachable-cancel' } },
+          ),
+        ).rejects.toMatchObject({
+          payload: { kind: 'unavailable' },
+        });
+
+        await expect(
+          runtime.instruction(
+            'core.chat.queue.entry.update',
+            {
+              scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' },
+              commandId: 'unknown-edit',
+              chatId: 'chat-1',
+              entryId: 'queue-1',
+              mutation: { kind: 'edit', text: 'edited' },
+              _meta: { idempotencyKey: 'unknown-edit' },
+            },
+            { caller, metadata: { idempotencyKey: 'unknown-edit' } },
+          ),
+        ).rejects.toMatchObject({
+          payload: {
+            kind: 'unavailable',
+            message: 'The outcome is unknown.',
+            retry: { kind: 'never' },
+          },
+        });
+
+        expect(command).not.toHaveBeenCalled();
+      } finally {
+        await runtime.shutdown();
+      }
+    });
+  });
+
+  describe('daemon chat live-turn routes (CAN-9199 B2-A)', () => {
+    const scope = { workspaceId: 'project-1', worktreeId: 'worktree-1' };
+    const context = (key?: string): never =>
+      ({
+        caller,
+        metadata: key === undefined ? {} : { idempotencyKey: key },
+        signal: new AbortController().signal,
+      }) as never;
+    const session = (): {
+      instruction: jest.Mock;
+      query: jest.Mock;
+      open: () => Promise<never>;
+    } => {
+      const instruction = jest.fn((name: string) =>
+        Promise.resolve(
+          name === 'core.chat.turn.resume'
+            ? { disposition: 'stale' }
+            : { commandId: 'c', revision: 1, outcome: 'applied' },
+        ),
+      );
+      const query = jest.fn(() =>
+        Promise.resolve({
+          snapshots: [
+            {
+              projectId: 'project-1',
+              worktreeId: 'worktree-1',
+              chatId: 'chat-1',
+              queue: [{ id: 'q-1', text: 'Hi', enqueuedAtMs: 1 }],
+            },
+          ],
+        }),
+      );
+      return {
+        instruction,
+        query,
+        open: () => Promise.resolve({ instruction, query } as never),
+      };
+    };
+    const passThrough = <T>(
+      _scope: unknown,
+      run: () => Promise<T>,
+    ): Promise<T> => run();
+
+    it('enables darwin, linux, and win32 platforms', () => {
+      expect(DAEMON_CHAT_LIVE_TURN_PLATFORMS).toEqual({
+        darwin: true,
+        linux: true,
+        win32: true,
+      });
+    });
+
+    it('keeps force, input delivery and question answers in process under in_process, and routes them under daemon with no fallback', async () => {
+      const inProcess = {
+        'core.chat.queue.entry.force': jest.fn(() => Promise.resolve('local')),
+        'core.chat.inputDelivery.action': jest.fn(() =>
+          Promise.resolve('local'),
+        ),
+        'core.chat.question.respond': jest.fn(() => Promise.resolve('local')),
+      };
+      const daemon = session();
+      const force = {
+        scope,
+        commandId: 'force-1',
+        chatId: 'chat-1',
+        entryId: 'q-1',
+        _meta: { idempotencyKey: 'force-1' },
+      };
+      const local = routeChatLiveTurnInstructions(
+        inProcess as never,
+        passThrough,
+        {
+          route: () => 'in_process',
+          platform: () => 'win32',
+          session: daemon.open,
+        },
+      );
+      await expect(
+        local['core.chat.queue.entry.force']?.(
+          force as never,
+          context('force-1'),
+        ),
+      ).resolves.toBe('local');
+      expect(daemon.instruction).not.toHaveBeenCalled();
+
+      const routed = routeChatLiveTurnInstructions(
+        inProcess as never,
+        passThrough,
+        {
+          route: () => 'daemon',
+          platform: () => 'win32',
+          session: daemon.open,
+        },
+      );
+      await routed['core.chat.queue.entry.force']?.(force, context('force-1'));
+      await routed['core.chat.question.respond']?.(
+        { chatId: 'chat-1', questionId: 'qq', dismissed: true },
+        context(),
+      );
+      await routed['core.chat.inputDelivery.action']?.(
+        {
+          scope,
+          commandId: 'row-1',
+          chatId: 'chat-1',
+          rowId: 'r',
+          rowRevision: 1,
+          action: 'dismiss',
+          _meta: { idempotencyKey: 'row-1' },
+        },
+        context('row-1'),
+      );
+      expect(
+        daemon.instruction.mock.calls.map(([name]): unknown => name as unknown),
+      ).toEqual([
+        'core.chat.queue.entry.force',
+        'core.chat.question.respond',
+        'core.chat.inputDelivery.action',
+      ]);
+      expect(inProcess['core.chat.queue.entry.force']).toHaveBeenCalledTimes(1);
+      expect(inProcess['core.chat.question.respond']).not.toHaveBeenCalled();
+      await expect(
+        routed['core.chat.queue.entry.force']?.(
+          force as never,
+          context('other'),
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+
+      // A daemon refusal stays typed; nothing falls back.
+      daemon.instruction.mockRejectedValueOnce(
+        new CanopyClientError({
+          kind: 'capability_unavailable',
+          message: 'uncomposed',
+          details: { reason: 'execution_uncomposed' },
+          retry: { kind: 'never' },
+        }),
+      );
+      await expect(
+        routed['core.chat.queue.entry.force']?.(
+          force as never,
+          context('force-1'),
+        ),
+      ).rejects.toMatchObject({
+        payload: { details: { reason: 'execution_uncomposed' } },
+      });
+      expect(inProcess['core.chat.queue.entry.force']).toHaveBeenCalledTimes(1);
+    });
+
+    it('refuses a held-row release and a remote controller Run now typed on the daemon route (CAN-7947)', async () => {
+      const daemon = session();
+      const routed = routeChatLiveTurnInstructions(
+        { 'core.chat.queue.entry.force': jest.fn() },
+        passThrough,
+        {
+          route: () => 'daemon',
+          platform: () => 'darwin',
+          session: daemon.open,
+        },
+      );
+      for (const executionOptions of [
+        { releaseHold: true as const },
+        { canCommitSend: (): boolean => true, remoteInput: true as const },
+      ])
+        await expect(
+          withLegacyChatMessageCommand(
+            {
+              ...request({
+                type: 'chat.force_queued_message',
+                chatId: 'chat-1',
+                queuedMessageId: 'q-1',
+              } as never),
+              commandId: 'force-held',
+              origin: 'desktop',
+            },
+            () =>
+              routed['core.chat.queue.entry.force']?.(
+                {
+                  scope,
+                  commandId: 'force-held',
+                  chatId: 'chat-1',
+                  entryId: 'q-1',
+                  _meta: { idempotencyKey: 'force-held' },
+                },
+                context('force-held'),
+              ) as Promise<unknown>,
+            jest.fn(),
+            executionOptions as never,
+          ),
+        ).rejects.toMatchObject({
+          payload: {
+            kind: 'capability_unavailable',
+            details: { reason: 'remote_authorization_unbound' },
+          },
+        });
+      expect(daemon.instruction).not.toHaveBeenCalled();
+    });
+
+    it('reads queue snapshots and resumes from the daemon only under the daemon route', async () => {
+      const daemon = session();
+      const target = {
+        projectId: 'project-1',
+        worktreeId: 'worktree-1',
+        chatId: 'chat-1',
+        userMessageId: 'm-1',
+      };
+      expect(
+        await readDaemonChatQueueSnapshot(target, {
+          route: () => 'in_process',
+          platform: () => 'linux',
+          session: daemon.open,
+        }),
+      ).toBeNull();
+      expect(
+        await resumeDaemonStoppedChatTurn(target, {
+          route: () => 'in_process',
+          platform: () => 'linux',
+          session: daemon.open,
+        }),
+      ).toBeNull();
+      const options = {
+        route: (): 'daemon' => 'daemon',
+        platform: (): 'win32' => 'win32',
+        session: daemon.open,
+      };
+      expect(await readDaemonChatQueueSnapshot(target, options)).toEqual([
+        {
+          projectId: 'project-1',
+          worktreeId: 'worktree-1',
+          chatId: 'chat-1',
+          queue: [{ id: 'q-1', text: 'Hi', enqueuedAtMs: 1 }],
+        },
+      ]);
+      expect(daemon.query).toHaveBeenCalledWith(
+        'core.chat.queue.snapshot.get',
+        {
+          scope,
+        },
+      );
+      expect(await resumeDaemonStoppedChatTurn(target, options)).toEqual({
+        disposition: 'stale',
+      });
+      expect(daemon.instruction).toHaveBeenCalledWith('core.chat.turn.resume', {
+        scope,
+        chatId: 'chat-1',
+        userMessageId: 'm-1',
+      });
+    });
+
+    it("finds a renderer answer's question in the daemon snapshot, and refuses an unknown or stale request id typed for answer and dismiss (Ruling 17:58 Q1)", async () => {
+      const daemon = session();
+      daemon.query.mockImplementation(() =>
+        Promise.resolve({
+          pendingQuestions: [
+            {
+              requestId: 'req-1',
+              chatId: 'chat-1',
+              questions: [
+                { id: 'pick', question: 'Which?' },
+                { question: 'Why?' },
+              ],
+            },
+          ],
+        }),
+      );
+      const options = {
+        route: (): 'daemon' => 'daemon',
+        platform: (): 'darwin' => 'darwin',
+        session: daemon.open,
+      };
+      // The asking window's declared chats name the scopes to read.
+      const chats = [
+        { projectId: 'project-1', worktreeId: 'worktree-1', chatId: 'chat-1' },
+        { projectId: 'project-1', worktreeId: 'worktree-1', chatId: 'chat-2' },
+      ];
+      expect(
+        await respondDaemonChatQuestion(
+          { requestId: 'req-1', chats },
+          { ...options, route: () => 'in_process' },
+        ),
+      ).toBeNull();
+      expect(daemon.query).not.toHaveBeenCalled();
+
+      for (const answers of [
+        [{ questionId: 'pick', question: 'Which?', selectedOptions: ['A'] }],
+        undefined,
+      ]) {
+        await expect(
+          respondDaemonChatQuestion(
+            { requestId: 'req-unknown', answers, chats },
+            options,
+          ),
+        ).rejects.toMatchObject({
+          payload: { kind: 'not_found', code: 'core.chat.question.notFound' },
+        });
+        // A window that declared no chats has no scope to read: refused too.
+        await expect(
+          respondDaemonChatQuestion(
+            { requestId: 'req-1', answers, chats: [] },
+            options,
+          ),
+        ).rejects.toMatchObject({
+          payload: { kind: 'not_found', code: 'core.chat.question.notFound' },
+        });
+        // A remote controller's answer carries facts no daemon binding holds.
+        await expect(
+          respondDaemonChatQuestion(
+            { requestId: 'req-1', answers, chats, remote: true },
+            options,
+          ),
+        ).rejects.toMatchObject({
+          payload: { details: { reason: 'remote_authorization_unbound' } },
+        });
+      }
+      expect(daemon.instruction).not.toHaveBeenCalled();
+      // One snapshot read per distinct scope, task-wide.
+      expect(daemon.query.mock.calls).toEqual([
+        ['core.chat.snapshot.get', { scope }],
+        ['core.chat.snapshot.get', { scope }],
+      ]);
+
+      await expect(
+        respondDaemonChatQuestion(
+          {
+            requestId: 'req-1',
+            answers: [
+              {
+                questionId: 'pick',
+                question: 'Which?',
+                selectedOptions: ['A'],
+              },
+              {
+                question: 'Why?',
+                selectedOptions: [],
+                freeformText: 'Because',
+              },
+            ],
+            chats,
+          },
+          options,
+        ),
+      ).resolves.toBe(true);
+      await respondDaemonChatQuestion({ requestId: 'req-1', chats }, options);
+      expect(daemon.instruction.mock.calls).toEqual([
+        [
+          'core.chat.question.respond',
+          {
+            chatId: 'chat-1',
+            questionId: 'req-1',
+            answers: {
+              pick: { selectedOptions: ['A'] },
+              1: { selectedOptions: [], freeformText: 'Because' },
+            },
+          },
+        ],
+        [
+          'core.chat.question.respond',
+          { chatId: 'chat-1', questionId: 'req-1', dismissed: true },
+        ],
+      ]);
+
+      // The daemon's own refusal (a secret request, D7) stays typed.
+      daemon.instruction.mockRejectedValueOnce(
+        new CanopyClientError({
+          kind: 'invalid_argument',
+          code: 'core.chat.question.invalidState',
+          message: 'settled',
+          retry: { kind: 'never' },
+        }),
+      );
+      await expect(
+        respondDaemonChatQuestion({ requestId: 'req-1', chats }, options),
+      ).rejects.toMatchObject({
+        payload: { code: 'core.chat.question.invalidState' },
+      });
+    });
+
+    it('keeps searching past an unrelated refused scope for answer and dismiss, and keeps the refusal when no scope holds the question (Run 2 I1)', async () => {
+      const daemon = session();
+      const assistant = {
+        workspaceId: 'project-1',
+        worktreeId: 'workflow-assistant-1',
+      };
+      const refusal = (): CanopyClientError =>
+        new CanopyClientError({
+          kind: 'permission_denied',
+          message: 'Workflow assistant chats are not read here.',
+          retry: { kind: 'never' },
+        });
+      daemon.query.mockImplementation(
+        (_name: string, params: { scope: { worktreeId: string } }) =>
+          params.scope.worktreeId === assistant.worktreeId
+            ? Promise.reject(refusal())
+            : Promise.resolve({
+                pendingQuestions: [
+                  {
+                    requestId: 'req-1',
+                    chatId: 'chat-1',
+                    questions: [{ id: 'pick', question: 'Which?' }],
+                  },
+                ],
+              }),
+      );
+      const options = {
+        route: (): 'daemon' => 'daemon',
+        platform: (): 'darwin' => 'darwin',
+        session: daemon.open,
+      };
+      // A pulled-out panel can declare a Workflow Assistant before a worktree chat.
+      const chats = [
+        {
+          projectId: assistant.workspaceId,
+          worktreeId: assistant.worktreeId,
+        },
+        { projectId: 'project-1', worktreeId: 'worktree-1' },
+      ];
+      await expect(
+        respondDaemonChatQuestion(
+          {
+            requestId: 'req-1',
+            answers: [
+              {
+                questionId: 'pick',
+                question: 'Which?',
+                selectedOptions: ['A'],
+              },
+            ],
+            chats,
+          },
+          options,
+        ),
+      ).resolves.toBe(true);
+      await expect(
+        respondDaemonChatQuestion({ requestId: 'req-1', chats }, options),
+      ).resolves.toBe(true);
+      expect(daemon.instruction.mock.calls).toEqual([
+        [
+          'core.chat.question.respond',
+          {
+            chatId: 'chat-1',
+            questionId: 'req-1',
+            answers: { pick: { selectedOptions: ['A'] } },
+          },
+        ],
+        [
+          'core.chat.question.respond',
+          { chatId: 'chat-1', questionId: 'req-1', dismissed: true },
+        ],
+      ]);
+
+      // Not found anywhere: the scope refusal stays the typed answer.
+      await expect(
+        respondDaemonChatQuestion({ requestId: 'req-unknown', chats }, options),
+      ).rejects.toMatchObject({
+        payload: { kind: 'permission_denied' },
+      });
+
+      // A transport failure is not a scope refusal: it still stops the search.
+      daemon.query.mockReset();
+      daemon.query.mockRejectedValueOnce(new Error('socket closed'));
+      await expect(
+        respondDaemonChatQuestion(
+          { requestId: 'req-1', chats: chats.slice(1).concat(chats[0]) },
+          options,
+        ),
+      ).rejects.toThrow('socket closed');
+      expect(daemon.query).toHaveBeenCalledTimes(1);
+      expect(daemon.instruction).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe('daemon chat messaging route (CAN-9199 S31a)', () => {
+    const scope = { workspaceId: 'project-1', worktreeId: 'worktree-1' };
+    const terminalParams = (
+      commandId: string,
+    ): CanopyInstructionParams<'core.chat.message.send'> => ({
+      scope,
+      commandId,
+      chatId: 'chat-1',
+      messageId: `message-${commandId}`,
+      text: 'Hello',
+      origin: {
+        kind: 'terminalInitialPrompt' as const,
+        turnTimerMessageId: `timer-${commandId}`,
+      },
+      _meta: { idempotencyKey: commandId },
+    });
+
+    it('enables darwin, linux, and win32 platforms', () => {
+      expect(DAEMON_CHAT_MESSAGING_PLATFORMS).toEqual({
+        darwin: true,
+        linux: true,
+        win32: true,
+      });
+    });
+
+    it('routes plain terminal prompt commits and plain standard sends to core-daemon; host-state sends and commits refuse typed and never write in process (S31a, B2-A S31b, Ruling 17:58 Q3)', async () => {
+      const { port, command } = createPort(receipt);
+      const daemonSend = jest.fn<
+        ReturnType<DaemonChatMessagingWrites['send']>,
+        Parameters<DaemonChatMessagingWrites['send']>
+      >((params, attempt) => {
+        attempt.markReached();
+        attempt.markDispatched();
+        return Promise.resolve({
+          commandId: params.commandId,
+          revision: 4,
+          outcome: 'applied',
+          entityId: 'chat-1',
+          messageId: params.messageId,
+        });
+      });
+      const runtime = createDesktopRuntime({
+        chatCommandPort: port,
+        chatMessagingRoute: {
+          route: () => 'daemon',
+          platform: () => 'win32',
+          daemon: { send: daemonSend },
+        },
+      });
+      try {
+        await expect(
+          runtime.instruction(
+            'core.chat.message.send',
+            terminalParams('term-1'),
+            { caller, metadata: { idempotencyKey: 'term-1' } },
+          ),
+        ).resolves.toMatchObject({ commandId: 'term-1', outcome: 'applied' });
+        expect(daemonSend).toHaveBeenCalledTimes(1);
+        expect(daemonSend.mock.calls[0]?.[3]).toMatchObject({
+          idempotencyKey: 'term-1',
+        });
+        expect(command).not.toHaveBeenCalled();
+
+        // B2-A (S31b): a plain standard send goes to the daemon too.
+        const plainSend = {
+          scope,
+          commandId: 'command-1',
+          chatId: 'chat-1',
+          messageId: 'message-1',
+          text: 'Hello',
+          _meta: { idempotencyKey: 'command-1' },
+        };
+        await runtime.instruction('core.chat.message.send', plainSend, {
+          caller,
+          metadata: { idempotencyKey: 'command-1' },
+        });
+        expect(daemonSend).toHaveBeenCalledTimes(2);
+        expect(command).not.toHaveBeenCalled();
+
+        // After the flip, a legacy send carrying a model the wire cannot
+        // carry refuses typed; it never writes in main (Ruling 17:58 Q3).
+        const hostStateRefusal = {
+          payload: {
+            kind: 'capability_unavailable',
+            details: { reason: 'host_state_unwired' },
+          },
+        };
+        await expect(
+          withLegacyChatMessageCommand(
+            {
+              ...request({
+                type: 'chat.send_message',
+                chatId: 'chat-1',
+                userMessageId: 'message-model',
+                text: 'Hello',
+                model: 'sonnet',
+              } as never),
+              commandId: 'command-model',
+              origin: 'desktop',
+            },
+            () =>
+              runtime.instruction(
+                'core.chat.message.send',
+                {
+                  ...plainSend,
+                  commandId: 'command-model',
+                  messageId: 'message-model',
+                  _meta: { idempotencyKey: 'command-model' },
+                },
+                { caller, metadata: { idempotencyKey: 'command-model' } },
+              ),
+            jest.fn(),
+          ),
+        ).rejects.toMatchObject(hostStateRefusal);
+        expect(command).not.toHaveBeenCalled();
+
+        // So does a legacy commit carrying attachments the wire cannot carry.
+        const legacy = request({
+          type: 'chat.commit_terminal_initial_prompt',
+          chatId: 'chat-1',
+          userMessageId: 'message-host',
+          turnTimerMessageId: 'timer-host',
+          text: 'Hello',
+          attachmentPaths: ['/host/only/a.png'],
+        });
+        const release = jest.fn();
+        await expect(
+          withLegacyChatMessageCommand(
+            { ...legacy, commandId: 'host-1' },
+            () =>
+              runtime.instruction(
+                'core.chat.message.send',
+                {
+                  ...terminalParams('host-1'),
+                  messageId: 'message-host',
+                  origin: {
+                    kind: 'terminalInitialPrompt',
+                    turnTimerMessageId: 'timer-host',
+                  },
+                },
+                { caller, metadata: { idempotencyKey: 'host-1' } },
+              ),
+            release,
+          ),
+        ).rejects.toMatchObject(hostStateRefusal);
+        expect(command).not.toHaveBeenCalled();
+        expect(daemonSend).toHaveBeenCalledTimes(2);
+      } finally {
+        await runtime.shutdown();
+      }
+    });
+
+    it('keeps every send in process under the in_process route', async () => {
+      const { port, command } = createPort(receipt);
+      const daemonSend = jest.fn();
+      const runtime = createDesktopRuntime({
+        chatCommandPort: port,
+        chatMessagingRoute: {
+          route: () => 'in_process',
+          platform: () => 'linux',
+          daemon: { send: daemonSend },
+        },
+      });
+      try {
+        await runtime.instruction(
+          'core.chat.message.send',
+          { ...terminalParams('command-1'), messageId: 'message-1' },
+          { caller, metadata: { idempotencyKey: 'command-1' } },
+        );
+        expect(command).toHaveBeenCalledTimes(1);
+        expect(daemonSend).not.toHaveBeenCalled();
+      } finally {
+        await runtime.shutdown();
+      }
+    });
+
+    it('throws typed without falling back when the daemon is unreachable or the reply is lost after dispatch', async () => {
+      const { port, command } = createPort(receipt);
+      let calls = 0;
+      const daemon: DaemonChatMessagingWrites = {
+        send: jest.fn((_params, attempt) => {
+          calls += 1;
+          if (calls === 1)
+            return Promise.reject(
+              new CanopyClientError({
+                kind: 'unavailable',
+                message: 'Daemon socket unreachable.',
+                retry: { kind: 'never' },
+              }),
+            );
+          attempt.markReached();
+          attempt.markDispatched();
+          return Promise.reject(
+            new CanopyClientError({
+              kind: 'unavailable',
+              message: 'Connection dropped after send.',
+              retry: { kind: 'same_idempotency_key', delayMs: 250 },
+            }),
+          );
+        }),
+      };
+      const runtime = createDesktopRuntime({
+        chatCommandPort: port,
+        chatMessagingRoute: {
+          route: () => 'daemon',
+          platform: () => 'darwin',
+          daemon,
+        },
+      });
+      try {
+        await expect(
+          runtime.instruction(
+            'core.chat.message.send',
+            terminalParams('unreachable-1'),
+            { caller, metadata: { idempotencyKey: 'unreachable-1' } },
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+        await expect(
+          runtime.instruction(
+            'core.chat.message.send',
+            terminalParams('unknown-1'),
+            { caller, metadata: { idempotencyKey: 'unknown-1' } },
+          ),
+        ).rejects.toMatchObject({
+          payload: { kind: 'unavailable', message: 'The outcome is unknown.' },
+        });
+        expect(command).not.toHaveBeenCalled();
+      } finally {
+        await runtime.shutdown();
+      }
+    });
+
+    it('routes a plain desktop terminal prompt commit to core-daemon and refuses the same commit from Portal typed, never in process (Ruling 17:58 Q3)', async () => {
+      const { port, command } = createPort(receipt);
+      const daemonSend = jest.fn<
+        ReturnType<DaemonChatMessagingWrites['send']>,
+        Parameters<DaemonChatMessagingWrites['send']>
+      >((params, attempt) => {
+        attempt.markReached();
+        attempt.markDispatched();
+        return Promise.resolve({
+          commandId: params.commandId,
+          revision: 4,
+          outcome: 'applied',
+          entityId: 'chat-1',
+          messageId: params.messageId,
+        });
+      });
+      const runtime = createDesktopRuntime({
+        chatCommandPort: port,
+        chatMessagingRoute: {
+          route: () => 'daemon',
+          platform: () => 'darwin',
+          daemon: { send: daemonSend },
+        },
+      });
+      const commit = (
+        commandId: string,
+        origin: 'desktop' | 'portal',
+      ): Promise<unknown> =>
+        withLegacyChatMessageCommand(
+          {
+            ...request({
+              type: 'chat.commit_terminal_initial_prompt',
+              chatId: 'chat-1',
+              userMessageId: `message-${commandId}`,
+              turnTimerMessageId: `timer-${commandId}`,
+              text: 'Hello',
+            }),
+            commandId,
+            origin,
+          },
+          () =>
+            runtime.instruction(
+              'core.chat.message.send',
+              terminalParams(commandId),
+              { caller, metadata: { idempotencyKey: commandId } },
+            ),
+          jest.fn(),
+        );
+      try {
+        await commit('desktop-1', 'desktop');
+        expect(daemonSend).toHaveBeenCalledTimes(1);
+        expect(command).not.toHaveBeenCalled();
+        // Portal's origin checks run only in main's in-process port, which
+        // no longer writes after the flip: the commit refuses typed.
+        await expect(commit('portal-1', 'portal')).rejects.toMatchObject({
+          payload: {
+            kind: 'capability_unavailable',
+            details: { reason: 'host_state_unwired' },
+          },
+        });
+        expect(daemonSend).toHaveBeenCalledTimes(1);
+        expect(command).not.toHaveBeenCalled();
+      } finally {
+        await runtime.shutdown();
+      }
+    });
   });
 });

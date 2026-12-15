@@ -2,7 +2,10 @@ import { createWindowsClosureWitness } from '../supervision/windows-closure';
 import { ChildProcess } from 'node:child_process';
 import { LocalAuthorityIdentityError } from '../local-authority';
 import {
+  createWindowsTerminator,
   runWindowsProcess,
+  windowsStartTicks,
+  windowsTerminationReceipt,
   windowsPrincipal,
   windowsPrincipalObserver,
   windowsPrincipalSid,
@@ -602,4 +605,162 @@ it('closure accepts a closed principal child and refuses a pre-launch principal 
     expect(report).toMatchObject({ started: 1, pending: 0 });
     expect(witness.accepts(report)).toBe(mode === 'closed');
   }
+});
+
+describe('Windows proven termination (CAN-9905)', () => {
+  const TICKS = '134359142061234560';
+  it("names the identity's own creation time, to the microsecond it keeps", () => {
+    expect(windowsStartTicks(ID, 4242)).toBe(TICKS);
+    expect(
+      windowsStartIdentity(`canopy-process-v1 4242 ${TICKS}\n`, 4242),
+    ).toBe(ID);
+    for (const [iso, micros] of [
+      ['2024-02-29T23:59:59Z', '999999'],
+      ['1601-01-01T00:00:01Z', '000000'],
+    ]) {
+      const identity = `win32:v1:4242:${iso?.replace(/[-T:Z]/g, '')}${micros}`;
+      const ticks = windowsStartTicks(identity, 4242);
+      expect(ticks).not.toBeNull();
+      expect(
+        windowsStartIdentity(`canopy-process-v1 4242 ${ticks}\n`, 4242),
+      ).toBe(identity);
+    }
+  });
+  it('refuses anything but a Windows identity for this PID', () => {
+    for (const identity of [
+      '',
+      ID.replace('4242', '4243'),
+      ID.replace('win32', 'linux'),
+      ID.replace('v1', 'v2'),
+      `${ID}0`,
+      ID.slice(0, -1),
+      'win32:v1:4242:20260230062326123456',
+      'win32:v1:4242:20261008246026123456',
+      'win32:v1:4242:16000101000000000000',
+      'linux:v1:4242:0b1f6c6e-4d0e-4b7a-9e1c-1234567890ab:123',
+    ])
+      expect(windowsStartTicks(identity, 4242)).toBeNull();
+  });
+  it('reads only one pinned termination receipt for this PID', () => {
+    expect(
+      windowsTerminationReceipt('canopy-terminate-v1 4242 terminated\n', 4242),
+    ).toBe('terminated');
+    expect(
+      windowsTerminationReceipt('canopy-terminate-v1 4242 absent\r\n', 4242),
+    ).toBe('absent');
+    expect(
+      windowsTerminationReceipt('canopy-terminate-v1 4242 not-same\n', 4242),
+    ).toBe('not_same');
+    expect(
+      windowsTerminationReceipt(
+        'canopy-terminate-v1 4242 still-running\n',
+        4242,
+      ),
+    ).toBe('still_running');
+    for (const text of [
+      '',
+      'canopy-terminate-v1 4243 terminated\n',
+      'canopy-terminate-v1 4242 terminated',
+      'canopy-terminate-v1 4242 terminated\ncanopy-terminate-v1 4242 terminated\n',
+      'canopy-terminate-v1 4242 not_same\n',
+      'canopy-terminate-v2 4242 terminated\n',
+      RECEIPT,
+    ])
+      expect(windowsTerminationReceipt(text, 4242)).toBeNull();
+  });
+  it('launches only the fixed terminate mode with the PID and creation ticks', async () => {
+    jest.useFakeTimers();
+    try {
+      const work = pending();
+      const result = runWindowsProcess(
+        FILE,
+        { mode: 'terminate', pid: 4242, ticks: TICKS },
+        undefined,
+        work.execute,
+      );
+      work.finish(null, 'canopy-terminate-v1 4242 terminated\n');
+      expect(work.execute).toHaveBeenCalledWith(
+        FILE,
+        ['--terminate', '4242', TICKS],
+        {
+          encoding: 'utf8',
+          windowsHide: true,
+          maxBuffer: 65536,
+          env: {},
+          cwd: 'C:\\trusted',
+        },
+        expect.any(Function),
+      );
+      close(work.child);
+      await expect(result).resolves.toBe(
+        'canopy-terminate-v1 4242 terminated\n',
+      );
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+  it("gives a terminate the helper's exit wait before its deadline", async () => {
+    jest.useFakeTimers();
+    try {
+      const work = pending();
+      const result = runWindowsProcess(
+        FILE,
+        { mode: 'terminate', pid: 4242, ticks: TICKS },
+        undefined,
+        work.execute,
+      ).catch((error: unknown) => error);
+      jest.advanceTimersByTime(4000);
+      await expect(
+        Promise.race([result, Promise.resolve('pending')]),
+      ).resolves.toBe('pending');
+      jest.advanceTimersByTime(4000);
+      await expect(result).resolves.toBeInstanceOf(Error);
+      close(work.child);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+  it('terminates only by the recorded identity and never reads a failure as absent', async () => {
+    const native = jest.fn(
+      (pid: number): Promise<string> =>
+        Promise.resolve(`canopy-terminate-v1 ${pid} not-same\n`),
+    );
+    const terminate = createWindowsTerminator(native);
+    await expect(terminate({ pid: 4242, startIdentity: ID })).resolves.toEqual({
+      state: 'not_same',
+    });
+    expect(native).toHaveBeenCalledWith(4242, TICKS, undefined);
+    native.mockClear();
+    // A PID alone, or another platform's identity, never reaches the helper.
+    for (const startIdentity of [
+      '',
+      ID.replace('4242', '4243'),
+      'linux:v1:4242:x:1',
+    ])
+      await expect(
+        terminate({ pid: 4242, startIdentity }),
+      ).resolves.toMatchObject({ state: 'unverifiable' });
+    expect(native).not.toHaveBeenCalled();
+    native.mockRejectedValueOnce(new Error('helper failed'));
+    await expect(
+      terminate({ pid: 4242, startIdentity: ID }),
+    ).resolves.toMatchObject({ state: 'unverifiable' });
+    native.mockResolvedValueOnce('canopy-terminate-v1 4243 terminated\n');
+    await expect(
+      terminate({ pid: 4242, startIdentity: ID }),
+    ).resolves.toMatchObject({ state: 'unverifiable' });
+    native.mockResolvedValueOnce('canopy-terminate-v1 4242 terminated\n');
+    await expect(terminate({ pid: 4242, startIdentity: ID })).resolves.toEqual({
+      state: 'terminated',
+    });
+    const reason = new Error('exact');
+    await expect(
+      terminate({
+        pid: 4242,
+        startIdentity: ID,
+        signal: AbortSignal.abort(reason),
+      }),
+    ).rejects.toBe(reason);
+  });
 });

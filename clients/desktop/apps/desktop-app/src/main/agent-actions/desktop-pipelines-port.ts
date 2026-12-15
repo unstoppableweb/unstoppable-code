@@ -61,6 +61,7 @@ import { CLOUD_PIPELINE_RUN_TARGET_ID } from '@canopy/protocol/canopy-core/core/
 import { inlineWatcherSetupJson } from './desktop-legacy-family';
 import { readDesktopPipelineHistory } from './desktop-pipeline-history';
 import { worktreeWatcherDestination } from './desktop-watcher-port';
+import { assertNotSplitLocked } from '../services/split-lock-service';
 
 type Host = CanopyInjectedToolRuntime;
 
@@ -471,8 +472,6 @@ async function runInAppAdvisorTask(
   host: Host,
   watcherCall: WatcherCall,
 ): Promise<AgentPipelineRunResult> {
-  const { assertNotSplitLocked } =
-    await import('../services/split-lock-service');
   try {
     assertNotSplitLocked(
       target.projectId,

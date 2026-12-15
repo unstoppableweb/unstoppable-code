@@ -14,6 +14,9 @@ import {
   CatalogRecommendedConnectorCandidatesResultSchema,
   CatalogRecommendedConnectorProjectsUpdateResultSchema,
   CatalogRecommendedConnectorsDismissResultSchema,
+  CatalogSuggestedBotsHideResultSchema,
+  type CatalogSuggestedBotsHideParamsSchema,
+  type CatalogSuggestedBotsHideResult,
   CatalogRecommendedConnectorsListResultSchema,
   type CatalogOrganizationRecommendedConnectorsListParams,
   type CatalogOrganizationRecommendedConnectorsListResult,
@@ -69,6 +72,14 @@ import {
   type WebCoreCredentials,
 } from '../canopy-cloud/web-core-connection';
 import { desktopWebCoreBindingOptions } from '../ipc/cloud-chats';
+import {
+  readCapabilitySetupInDaemon,
+  writeCapabilitySetupInDaemon,
+  type CapabilitySetupReadOperation,
+  type CapabilitySetupReadParams,
+  type CapabilitySetupWriteOperation,
+  type CapabilitySetupWriteParams,
+} from '../lib/daemon-mcp-curated-route';
 
 /**
  * What a read answered: the result; `unavailable` when the web core does not
@@ -169,7 +180,7 @@ function recommendationAccountChanged(): CanopyClientError {
  */
 export async function requireRecommendationAccount(
   accountKey: string,
-): Promise<void> {
+): Promise<string> {
   let credentials: WebCoreCredentials;
   try {
     credentials = await desktopWebCoreBindingOptions().readCredentials();
@@ -178,6 +189,8 @@ export async function requireRecommendationAccount(
   }
   if (recommendationAccountKey(credentials) !== accountKey)
     throw recommendationAccountChanged();
+  // The id the key names binds a daemon call to it (CAN-9911).
+  return credentials.accountId.trim();
 }
 
 /** Whether `signedIn`, read under the account fence, is what `accountKey` names. */
@@ -193,9 +206,32 @@ export function recommendationAccountGone(): CanopyClientError {
   return recommendationAccountChanged();
 }
 
+/**
+ * The signed-in account's HMAC binding key and the account id it names, read
+ * together, or null when signed out. The id binds a daemon call to the
+ * account the key labels its result with (CAN-9911).
+ */
+export async function currentRecommendationAccount(): Promise<{
+  readonly accountKey: string;
+  readonly accountId: string | null;
+} | null> {
+  try {
+    const credentials = await desktopWebCoreBindingOptions().readCredentials();
+    const accountId = credentials.accountId.trim();
+    return {
+      accountKey: recommendationAccountKey(credentials),
+      accountId: accountId.length > 0 ? accountId : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function withRecommendationAccount<T>(
   expectedAccountKey: string | undefined,
   call: (client: Client) => Promise<T>,
+  /** Refuses before sending unless the credential is this account's. */
+  expectedAccountId?: string,
 ): Promise<{ accountKey: string; value: T }> {
   const binding = desktopWebCoreBindingOptions();
   let accountKey: string | undefined;
@@ -212,8 +248,10 @@ async function withRecommendationAccount<T>(
           const credentials = await binding.readCredentials();
           accountKey = recommendationAccountKey(credentials);
           if (
-            expectedAccountKey !== undefined &&
-            accountKey !== expectedAccountKey
+            (expectedAccountKey !== undefined &&
+              accountKey !== expectedAccountKey) ||
+            (expectedAccountId !== undefined &&
+              credentials.accountId !== expectedAccountId)
           ) {
             mismatch = recommendationAccountChanged();
             throw mismatch;
@@ -228,17 +266,62 @@ async function withRecommendationAccount<T>(
   }
 }
 
+/**
+ * A read through core-daemon bound to the signed-in account (CAN-9911), or
+ * `inProcess` when signed out or when the daemon declines before sending.
+ */
+async function readInDaemon<O extends CapabilitySetupReadOperation>(
+  method: O,
+  params: CapabilitySetupReadParams<O>,
+  inProcess: () => Promise<unknown>,
+): Promise<unknown> {
+  const accountId = (await currentRecommendationAccount())?.accountId;
+  return accountId
+    ? readCapabilitySetupInDaemon(method, params, accountId, inProcess)
+    : inProcess();
+}
+
+/**
+ * A keyed organization-admin write through core-daemon bound to the signed-in
+ * account (CAN-9911); in process when signed out or when the daemon declines
+ * before sending. The web core keeps the admin check either way.
+ */
+async function writeInDaemon<O extends CapabilitySetupWriteOperation>(
+  method: O,
+  params: CapabilitySetupWriteParams<O> & {
+    readonly _meta: { readonly idempotencyKey: string };
+  },
+): Promise<unknown> {
+  const inProcess = (): Promise<unknown> =>
+    withWebCoreClient(async (client) => {
+      requireOperation(client, method);
+      return client.instruction(method, params as never);
+    });
+  const accountId = (await currentRecommendationAccount())?.accountId;
+  return accountId
+    ? writeCapabilitySetupInDaemon(method, params, accountId, inProcess)
+    : inProcess();
+}
+
+const NOT_OFFERED = Symbol('not offered');
+
 export function createWebCoreOrganizationCapabilityCalls(): OrganizationCapabilityCalls {
-  async function withClient<T>(
-    method: string,
-    call: (client: Client) => Promise<T>,
+  async function withClient<O extends CapabilitySetupReadOperation, T>(
+    method: O,
+    params: CapabilitySetupReadParams<O>,
+    parse: (raw: unknown) => T,
   ): Promise<OrganizationCapabilityRead<T>> {
     try {
-      return await withWebCoreClient(async (client) =>
-        client.manifest.has('operations', method)
-          ? { kind: 'ok', value: await call(client) }
-          : { kind: 'unavailable' },
+      const raw = await readInDaemon(method, params, () =>
+        withWebCoreClient(async (client) =>
+          client.manifest.has('operations', method)
+            ? client.query(method, params as never)
+            : NOT_OFFERED,
+        ),
       );
+      return raw === NOT_OFFERED
+        ? { kind: 'unavailable' }
+        : { kind: 'ok', value: parse(raw) };
     } catch (error) {
       if (
         error instanceof CanopyClientError &&
@@ -250,18 +333,14 @@ export function createWebCoreOrganizationCapabilityCalls(): OrganizationCapabili
   }
   return {
     projectSetup: (projectId) =>
-      withClient('core.catalog.projectSetup.get', async (client) =>
-        CatalogProjectSetupGetResultSchema.parse(
-          await client.query('core.catalog.projectSetup.get', { projectId }),
-        ),
+      withClient('core.catalog.projectSetup.get', { projectId }, (raw) =>
+        CatalogProjectSetupGetResultSchema.parse(raw),
       ),
     organizationDefaults: (organizationId) =>
-      withClient('core.catalog.organizationDefaults.get', async (client) =>
-        CatalogOrganizationDefaultsGetResultSchema.parse(
-          await client.query('core.catalog.organizationDefaults.get', {
-            organizationId,
-          }),
-        ),
+      withClient(
+        'core.catalog.organizationDefaults.get',
+        { organizationId },
+        (raw) => CatalogOrganizationDefaultsGetResultSchema.parse(raw),
       ),
   };
 }
@@ -350,16 +429,40 @@ export async function dismissRecommendedConnector(
   return value;
 }
 
+/**
+ * A member's own Hide of a suggested Bot (CAN-9818, rule A): sent only with
+ * the credential of `accountId`, the account the member's list was read for.
+ */
+export async function hideSuggestedBot(
+  accountId: string,
+  params: z.output<typeof CatalogSuggestedBotsHideParamsSchema>,
+): Promise<CatalogSuggestedBotsHideResult> {
+  const method = 'core.catalog.suggestedBots.hide';
+  const { value } = await withRecommendationAccount(
+    undefined,
+    async (client): Promise<CatalogSuggestedBotsHideResult> => {
+      requireOperation(client, method);
+      return CatalogSuggestedBotsHideResultSchema.parse(
+        await client.instruction(method, params),
+      );
+    },
+    accountId,
+  );
+  return value;
+}
+
 async function readRecommendedConnectorCandidates(
   params: CatalogRecommendedConnectorCandidatesParams,
 ): Promise<CatalogRecommendedConnectorCandidatesResult> {
-  const method = 'core.catalog.recommendedConnectors.candidates';
-  return withWebCoreClient(async (client) => {
-    requireOperation(client, method);
-    return CatalogRecommendedConnectorCandidatesResultSchema.parse(
-      await client.query(method, params),
-    );
-  });
+  const candidatesMethod = 'core.catalog.recommendedConnectors.candidates';
+  return CatalogRecommendedConnectorCandidatesResultSchema.parse(
+    await readInDaemon(candidatesMethod, params, () =>
+      withWebCoreClient(async (client) => {
+        requireOperation(client, candidatesMethod);
+        return client.query(candidatesMethod, params);
+      }),
+    ),
+  );
 }
 
 export function createWebCoreOrganizationDefaultsSettingsCalls(): OrganizationDefaultsSettingsCalls {
@@ -369,34 +472,35 @@ export function createWebCoreOrganizationDefaultsSettingsCalls(): OrganizationDe
         ...page,
         scope: { kind: 'organization', organizationId },
       }),
-    recommendedConnectors: (params) =>
-      withWebCoreClient(async (client) => {
-        const method = 'core.catalog.recommendedConnectors.organization.list';
-        requireOperation(client, method);
-        return CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
-          await client.query(method, params),
-        );
-      }),
-    updateRecommendedConnectorProjects: ({ idempotencyKey, ...params }) =>
-      withWebCoreClient(async (client) => {
-        const method = 'core.catalog.recommendedConnectors.projects.update';
-        requireOperation(client, method);
-        return CatalogRecommendedConnectorProjectsUpdateResultSchema.parse(
-          await client.instruction(method, {
-            ...params,
-            _meta: { idempotencyKey },
+    recommendedConnectors: async (params) => {
+      const listMethod = 'core.catalog.recommendedConnectors.organization.list';
+      return CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
+        await readInDaemon(listMethod, params, () =>
+          withWebCoreClient(async (client) => {
+            requireOperation(client, listMethod);
+            return client.query(listMethod, params);
           }),
-        );
-      }),
-    read: (organizationId) =>
-      withWebCoreClient(async (client) => {
-        requireOperation(client, 'core.catalog.organizationDefaults.get');
-        return CatalogOrganizationDefaultsGetResultSchema.parse(
-          await client.query('core.catalog.organizationDefaults.get', {
-            organizationId,
+        ),
+      );
+    },
+    updateRecommendedConnectorProjects: async ({ idempotencyKey, ...params }) =>
+      CatalogRecommendedConnectorProjectsUpdateResultSchema.parse(
+        await writeInDaemon(
+          'core.catalog.recommendedConnectors.projects.update',
+          { ...params, _meta: { idempotencyKey } },
+        ),
+      ),
+    read: async (organizationId) => {
+      const method = 'core.catalog.organizationDefaults.get';
+      return CatalogOrganizationDefaultsGetResultSchema.parse(
+        await readInDaemon(method, { organizationId }, () =>
+          withWebCoreClient(async (client) => {
+            requireOperation(client, method);
+            return client.query(method, { organizationId });
           }),
-        );
-      }),
+        ),
+      );
+    },
     update: ({
       organizationId,
       expectedRevision,
@@ -406,26 +510,21 @@ export function createWebCoreOrganizationDefaultsSettingsCalls(): OrganizationDe
       suggestedBots,
       idempotencyKey,
     }) =>
-      withWebCoreClient(async (client) => {
-        requireOperation(client, 'core.catalog.organizationDefaults.update');
-        return CatalogOrganizationDefaultsUpdateResultSchema.parse(
-          await client.instruction('core.catalog.organizationDefaults.update', {
-            organizationId,
-            expectedRevision,
-            items: [...items],
-            ...(connectors === undefined
-              ? {}
-              : { connectors: [...connectors] }),
-            ...(recommendedConnectors === undefined
-              ? {}
-              : { recommendedConnectors: [...recommendedConnectors] }),
-            ...(suggestedBots === undefined
-              ? {}
-              : { suggestedBots: [...suggestedBots] }),
-            _meta: { idempotencyKey },
-          }),
-        );
-      }),
+      writeInDaemon('core.catalog.organizationDefaults.update', {
+        organizationId,
+        expectedRevision,
+        items: [...items],
+        ...(connectors === undefined ? {} : { connectors: [...connectors] }),
+        ...(recommendedConnectors === undefined
+          ? {}
+          : { recommendedConnectors: [...recommendedConnectors] }),
+        ...(suggestedBots === undefined
+          ? {}
+          : { suggestedBots: [...suggestedBots] }),
+        _meta: { idempotencyKey },
+      }).then((raw) =>
+        CatalogOrganizationDefaultsUpdateResultSchema.parse(raw),
+      ),
   };
 }
 
@@ -463,13 +562,17 @@ export function createWebCoreProjectSetupSettingsCalls(): ProjectSetupSettingsCa
         ...page,
         scope: { kind: 'project', projectId },
       }),
-    read: (projectId) =>
-      withWebCoreClient(async (client) => {
-        requireOperation(client, 'core.catalog.projectSetup.get');
-        return CatalogProjectSetupGetResultSchema.parse(
-          await client.query('core.catalog.projectSetup.get', { projectId }),
-        );
-      }),
+    read: async (projectId) => {
+      const method = 'core.catalog.projectSetup.get';
+      return CatalogProjectSetupGetResultSchema.parse(
+        await readInDaemon(method, { projectId }, () =>
+          withWebCoreClient(async (client) => {
+            requireOperation(client, method);
+            return client.query(method, { projectId });
+          }),
+        ),
+      );
+    },
     update: ({
       idempotencyKey,
       added,
@@ -477,26 +580,21 @@ export function createWebCoreProjectSetupSettingsCalls(): ProjectSetupSettingsCa
       dismissedRecommendations,
       ...input
     }) =>
-      withWebCoreClient(async (client) => {
-        requireOperation(client, 'core.catalog.projectSetup.update');
-        return CatalogProjectSetupUpdateResultSchema.parse(
-          await client.instruction('core.catalog.projectSetup.update', {
-            ...input,
-            added: [...added],
-            removed: [...removed],
-            dismissedRecommendations: [...dismissedRecommendations],
-            ...(input.recommendedConnectors === undefined
-              ? {}
-              : {
-                  recommendedConnectors: {
-                    added: [...input.recommendedConnectors.added],
-                    removed: [...input.recommendedConnectors.removed],
-                  },
-                }),
-            _meta: { idempotencyKey },
-          }),
-        );
-      }),
+      writeInDaemon('core.catalog.projectSetup.update', {
+        ...input,
+        added: [...added],
+        removed: [...removed],
+        dismissedRecommendations: [...dismissedRecommendations],
+        ...(input.recommendedConnectors === undefined
+          ? {}
+          : {
+              recommendedConnectors: {
+                added: [...input.recommendedConnectors.added],
+                removed: [...input.recommendedConnectors.removed],
+              },
+            }),
+        _meta: { idempotencyKey },
+      }).then((raw) => CatalogProjectSetupUpdateResultSchema.parse(raw)),
   };
 }
 

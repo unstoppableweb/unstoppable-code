@@ -5,6 +5,7 @@ import type { AppErrorPresentation } from '@canopy/protocol/app-errors';
 import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
 import { CopyButton } from './CopyButton';
 import { Disclosure } from './Disclosure';
+import { OverlayScrollArea } from './OverlayScrollArea';
 
 export interface AppErrorDetailsProps {
   readonly presentation: Pick<
@@ -66,14 +67,20 @@ export function AppErrorDetails({
         >
           {/* The reference's caption style, not code: the trace keeps its
               line breaks and scrolls, and replay never records it. */}
-          <p
-            className={`max-h-64 max-w-full overflow-auto whitespace-pre-wrap break-words text-xs fg-secondary ${centered ? 'text-left' : ''} ${REPLAY_BLOCK_CLASS}`}
-            data-selectable
+          <OverlayScrollArea
+            className="max-w-full"
+            viewportClassName="max-h-64"
+            keyboardScrollLabel="Technical details"
           >
-            {[rawDetail.name, rawDetail.message, rawDetail.stack]
-              .filter(Boolean)
-              .join('\n')}
-          </p>
+            <p
+              className={`whitespace-pre-wrap break-words text-xs fg-secondary ${centered ? 'text-left' : ''} ${REPLAY_BLOCK_CLASS}`}
+              data-selectable
+            >
+              {[rawDetail.name, rawDetail.message, rawDetail.stack]
+                .filter(Boolean)
+                .join('\n')}
+            </p>
+          </OverlayScrollArea>
         </Disclosure>
       ) : null}
     </div>

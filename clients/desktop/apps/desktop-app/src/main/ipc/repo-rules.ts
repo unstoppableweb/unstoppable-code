@@ -1,8 +1,5 @@
 import type { IpcMainInvokeEvent } from 'electron';
-import {
-  CORE_WORKSPACE_REPO_RULES_GRANTS,
-  type CanopyCallerDescriptor,
-} from '@canopy/protocol/canopy-core';
+import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import {
   repoRulesScanRequestSchema,
   repoRulesApplyRequestSchema,
@@ -21,25 +18,31 @@ import {
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { preserveRuntimeCauseError } from '../canopy-runtime/runtime-cause-error';
+import {
+  daemonWorkspaceRepoRulesRoute,
+  type DaemonWorkspaceRepoRulesRoute,
+} from '../lib/daemon-workspace-repo-rules-route';
 import { registerIpcHandler } from './register';
-import { resolveRepoRuleCheckouts } from '../repo-rules/host';
-import { repoRulesWorker } from '../repo-rules/worker';
 
-/*
- * Compatibility projections over `core.workspace.repoRules.*`. Each handler
- * parses with the request schema first, so malformed input keeps its legacy
- * error, then authorizes the workspace and dispatches holding only the grant
- * each call requires. The core handlers repeat the local-only check.
- */
+// Keep any synchronous failure inside the same promise as a failed send for
+// the IPC error and presence projections.
+async function send<T>(
+  call: (route: DaemonWorkspaceRepoRulesRoute) => Promise<T>,
+): Promise<T> {
+  return call(daemonWorkspaceRepoRulesRoute());
+}
+
+// Parse before authorization to preserve the legacy validation errors. The
+// dispatcher authorizes the workspace and checkout. Only the daemon runs rules.
 export function registerRepoRulesHandlers(
-  dispatcher: Pick<DesktopCanopyDispatcher, 'query' | 'instruction'>,
+  dispatcher: Pick<DesktopCanopyDispatcher, 'query'>,
   resolveCaller: (event: IpcMainInvokeEvent) => CanopyCallerDescriptor,
 ): void {
   const authorize = async (
     event: IpcMainInvokeEvent,
     workspaceId: string,
     worktreeId?: string,
-  ): Promise<CanopyCallerDescriptor> => {
+  ): Promise<string> => {
     const caller = resolveCaller(event);
     // Local opt-in grants ongoing checkout reads. Remote bridge callers cannot
     // consent on behalf of the local account in this Phase 1 implementation.
@@ -60,28 +63,19 @@ export function registerRepoRulesHandlers(
       if (worktree.workspaceId !== workspaceId)
         throw new Error('The checkout does not belong to this workspace.');
     }
-    return caller;
+    return caller.clientInstanceId;
   };
-  const reading = (
-    caller: CanopyCallerDescriptor,
-  ): { caller: CanopyCallerDescriptor } => ({
-    caller: { ...caller, grants: [CORE_WORKSPACE_REPO_RULES_GRANTS.read] },
-  });
   registerIpcHandler<[unknown], RepoRulesScanResponse>(
     IPC_CHANNELS.repoRulesScan,
     async (event, input) => {
       const request = repoRulesScanRequestSchema.parse(input);
-      const caller = await authorize(
+      const windowId = await authorize(
         event,
         request.workspaceId,
         request.worktreeId,
       );
       return preserveRuntimeCauseError(
-        dispatcher.query(
-          'core.workspace.repoRules.scan',
-          request,
-          reading(caller),
-        ),
+        send((route) => route.scan(request, windowId)),
       );
     },
   );
@@ -89,14 +83,9 @@ export function registerRepoRulesHandlers(
     IPC_CHANNELS.repoRulesApply,
     async (event, input) => {
       const request = repoRulesApplyRequestSchema.parse(input);
-      const caller = await authorize(event, request.workspaceId);
+      const windowId = await authorize(event, request.workspaceId);
       return preserveRuntimeCauseError(
-        dispatcher.instruction('core.workspace.repoRules.apply', request, {
-          caller: {
-            ...caller,
-            grants: [CORE_WORKSPACE_REPO_RULES_GRANTS.write],
-          },
-        }),
+        send((route) => route.apply(request, windowId)),
       );
     },
   );
@@ -106,14 +95,8 @@ export function registerRepoRulesHandlers(
       const request = repoRulesScanRequestSchema
         .pick({ workspaceId: true })
         .parse(input);
-      const caller = await authorize(event, request.workspaceId);
-      return preserveRuntimeCauseError(
-        dispatcher.query(
-          'core.workspace.repoRules.status',
-          request,
-          reading(caller),
-        ),
-      );
+      await authorize(event, request.workspaceId);
+      return preserveRuntimeCauseError(send((route) => route.status(request)));
     },
   );
   registerIpcHandler<[unknown], RepoRulesCheckResponse>(
@@ -122,40 +105,30 @@ export function registerRepoRulesHandlers(
       const request = repoRulesScanRequestSchema
         .pick({ workspaceId: true })
         .parse(input);
-      const caller = await authorize(event, request.workspaceId);
-      return preserveRuntimeCauseError(
-        dispatcher.query(
-          'core.workspace.repoRules.check',
-          request,
-          reading(caller),
-        ),
-      );
+      await authorize(event, request.workspaceId);
+      return preserveRuntimeCauseError(send((route) => route.check(request)));
     },
   );
   registerIpcHandler<[unknown], RepoRulesPreviewResponse>(
     IPC_CHANNELS.repoRulesPreview,
     async (event, input) => {
       const request = repoRulesPreviewRequestSchema.parse(input);
-      const caller = await authorize(event, request.workspaceId);
+      const windowId = await authorize(event, request.workspaceId);
       return preserveRuntimeCauseError(
-        dispatcher.query(
-          'core.workspace.repoRules.preview',
-          request,
-          reading(caller),
-        ),
+        send((route) => route.preview(request, windowId)),
       );
     },
   );
-  // Out of scope for CAN-4905 (CAN-3745 RC-12): presence still reads the
-  // checkouts directly after the same authorization.
+  // CAN-9912: the daemon lists the checkouts' rule files; main reads none.
+  // The hint never blocks Settings, so any failure answers absent.
   registerIpcHandler<[unknown], EditorSetupPresence>(
     IPC_CHANNELS.editorSetupPresence,
     async (event, input) => {
       const request = repoRulesScanRequestSchema.parse(input);
       await authorize(event, request.workspaceId, request.worktreeId);
-      return repoRulesWorker
-        .presence(await resolveRepoRuleCheckouts(request))
-        .catch(() => ({ cursorRulesPresent: false }));
+      return send((route) => route.presence(request)).catch(() => ({
+        cursorRulesPresent: false,
+      }));
     },
   );
 }

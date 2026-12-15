@@ -476,13 +476,15 @@ export function useChangedFilesSectionHostModel({
   diffTree?: boolean;
   turnDiff?: TurnDiffData;
 }): DesktopChangedFilesSectionModel {
-  // The shared-container recipient reads the published diff; nothing reverts.
+  // A read-only scope reads the diff; nothing reverts.
   const readOnly = useWorkspaceIsReadOnly();
   const chrome = useActivitySectionChrome();
   const worktreeKey = `${projectId}/${worktreeId}`;
   const liveChangedFiles = useActivityStore(
-    (state): ActivityChangedFilesResponse =>
-      state.changedFiles[worktreeKey] ?? EMPTY_CHANGED_FILES,
+    (state) => state.changedFiles[worktreeKey],
+  );
+  const unavailable = useActivityStore(
+    (state) => !turnDiff && state.changedFilesUnavailable[worktreeKey],
   );
   const [revertTarget, setRevertTarget] = useState<ChangedFileInfo | null>(
     null,
@@ -492,7 +494,7 @@ export function useChangedFilesSectionHostModel({
     () =>
       turnDiff
         ? { uncommitted: turnDiff.files, committed: [] }
-        : liveChangedFiles,
+        : (liveChangedFiles ?? EMPTY_CHANGED_FILES),
     [turnDiff, liveChangedFiles],
   );
   const [revertError, setRevertError] = useState<string | null>(null);
@@ -685,17 +687,17 @@ export function useChangedFilesSectionHostModel({
     () => ({ workspaceLocalId: projectId, worktreeLocalId: worktreeId }),
     [projectId, worktreeId],
   );
-  const remoteControlChangedFiles = useMemo(
-    () =>
-      toRemoteControlChangedFiles(
-        {
-          uncommitted: filter.visibleUncommitted,
-          committed: filter.visibleCommitted,
-        },
-        scope.worktreeLocalId,
-      ),
-    [filter.visibleCommitted, filter.visibleUncommitted, scope],
-  );
+  const remoteControlChangedFiles = useMemo(() => {
+    const files = toRemoteControlChangedFiles(
+      {
+        uncommitted: filter.visibleUncommitted,
+        committed: filter.visibleCommitted,
+      },
+      scope.worktreeLocalId,
+    );
+    if (unavailable) files.notices = [{ kind: 'unavailable' }];
+    return files;
+  }, [filter.visibleCommitted, filter.visibleUncommitted, scope, unavailable]);
   const total = filter.totalCount;
 
   return {
@@ -715,8 +717,9 @@ export function useChangedFilesSectionHostModel({
     headerSubtitle: changedFilesHeaderSubtitle({
       totalCount: total,
       visibleCount: filter.visibleCount,
+      notices: remoteControlChangedFiles.notices,
     }),
-    totalFileCount: total,
+    totalFileCount: turnDiff || liveChangedFiles ? total : undefined,
     headerAction: diffTree ? (
       filterAction
     ) : total > 0 ? (

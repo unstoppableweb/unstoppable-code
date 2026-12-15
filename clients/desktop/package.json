@@ -65,15 +65,15 @@
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
     "ansi_up": "^6.0.6",
+    "builder-util-runtime": "9.5.1",
     "electron-log": "^5.4.4",
     "electron-updater": "^6.7.3",
     "ignore": "^5.3.2",
     "js-yaml": "^4.1.1",
-    "launchdarkly-node-client-sdk": "^3.3.1",
+    "jsonc-parser": "3.3.1",
     "markdown-to-jsx": "^9.9.0",
     "monaco-editor": "^0.58.0",
     "node-pty": "^1.1.0",
-    "ollama": "^0.6.3",
     "openpgp": "6.3.2",
     "picomatch": "^4.0.4",
     "posthog-js": "1.434.8",
@@ -94,6 +94,7 @@
     "yazl": "^3.3.1",
     "zod": "4.3.6",
     "zustand": "^5.0.11",
+    "launchdarkly-node-client-sdk": "^3.3.1",
     "@types/picomatch": "^4.0.3"
   },
   "devDependencies": {
@@ -105,7 +106,6 @@
     "@types/js-yaml": "^4.0.9",
     "app-builder-lib": "26.16.1",
     "builder-util": "26.16.0",
-    "builder-util-runtime": "9.5.1",
     "colorjs.io": "^0.6.1",
     "electron": "^45.3.3",
     "electron-vite": "^5.0.0",
@@ -442,19 +442,38 @@
     }
   },
   "codex": {
-    "version": "0.169.0",
+    "version": "0.177.1",
     "appServerTypesDir": "packages/execution-engine/src/node/codex-runtime/generated",
     "models": [
+      {
+        "id": "gpt-6.3-astra",
+        "label": "GPT-6.3-Astra",
+        "family": "codex",
+        "familyLabel": "Codex",
+        "vendor": "openai",
+        "sortOrder": 40,
+        "description": "Our most capable and intuitive model.",
+        "contextWindow": 272000,
+        "showMoreOnly": false,
+        "supportedThinkingLevels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ]
+      },
       {
         "id": "gpt-6.2-astra",
         "label": "GPT 6.2 Astra",
         "family": "codex",
         "familyLabel": "Codex",
         "vendor": "openai",
-        "sortOrder": 40,
+        "sortOrder": 47,
         "description": "Frontier Codex model for complex coding work",
         "contextWindow": 272000,
-        "showMoreOnly": false,
+        "showMoreOnly": true,
         "supportedThinkingLevels": [
           "low",
           "medium",

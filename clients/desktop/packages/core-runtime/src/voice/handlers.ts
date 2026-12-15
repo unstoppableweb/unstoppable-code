@@ -16,7 +16,7 @@ import {
 
 type VoiceQueryHandlers = Pick<
   CanopyQueryHandlerMap<CanopyHandlerContext>,
-  'core.voice.model.status.get'
+  'core.voice.model.status.get' | 'core.voice.speech.availability.get'
 >;
 type VoiceInstructionHandlers = Pick<
   CanopyInstructionHandlerMap<CanopyHandlerContext>,
@@ -35,6 +35,8 @@ export interface CoreVoiceHandlers {
 export interface CoreVoiceHandlerOptions {
   /** The model this version installs; defaults to the manifest's. */
   readonly model?: VoiceModelManifestEntry;
+  /** The signed-in account's hosted speech capability; absent without a web-core binding. */
+  readonly cloudSpeechAvailable?: () => Promise<boolean>;
 }
 
 function publicModel(entry: VoiceModelManifestEntry): VoiceModel {
@@ -80,6 +82,10 @@ export function createCoreVoiceHandlers(
 
   return {
     queries: {
+      'core.voice.speech.availability.get': async () => {
+        if (!options.cloudSpeechAvailable) throw unsupported();
+        return { available: await options.cloudSpeechAvailable() };
+      },
       'core.voice.model.status.get': async () => slot.status(),
     },
     instructions: {

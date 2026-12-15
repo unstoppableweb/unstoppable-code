@@ -60,7 +60,7 @@ import {
   runWithCapturedWorktreeKeys,
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import type { ExecutionState } from '@canopy/execution-engine/node/pipelines/executor/types';
-import { getActiveChatIds } from '../agents/session-manager';
+import { getActiveChatIds } from '@canopy/core-runtime/node/agent/session';
 import { createElectronExecutionRuntime } from '../pipelines/execution-runtime';
 import { listExecutionSummaries } from '@canopy/execution-engine/node/pipelines/executor/execution-state';
 import {

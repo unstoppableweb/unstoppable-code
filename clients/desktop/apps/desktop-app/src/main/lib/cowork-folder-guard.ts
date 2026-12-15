@@ -1,7 +1,7 @@
 import { STANDALONE_CHAT_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { mkdir } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type { CoworkFolderStatus } from '@canopy/protocol/canopy-core';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';

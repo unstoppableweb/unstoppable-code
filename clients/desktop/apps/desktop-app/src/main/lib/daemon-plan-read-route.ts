@@ -1,9 +1,7 @@
 import { CanopyClientError } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import {
-  CanopyOperationError,
-  type PlatformOperatingSystem,
-} from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { type PlatformOperatingSystem } from '@canopy/core-runtime';
 import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
 import {
   PLAN_GRANTS,
@@ -25,19 +23,20 @@ import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-healt
  * Electron main's tracked plan reads on the daemon. On a selected host main
  * asks the daemon on its own plan read session; the daemon reads the same
  * tracked-plans file under the same data root with the same filter. The
- * shared-container viewer scope, a host that isn't selected, a daemon latched
- * or found unreachable (its host setup included), a session that closes under
- * the read, or a read refused for a lapsed lease, reads in process. Any other
- * refusal is the answer.
+ * shared-container viewer scope and a host that isn't selected read in
+ * process. A daemon latched or found unreachable (its host setup included), a
+ * session that closes under the read, or a read refused for a lapsed lease
+ * fails closed as `unavailable` and reads nothing in process (CAN-9913 PR
+ * 7.11d). Any other refusal is the answer.
  */
 
-/** Which hosts read tracked plans from the daemon. Windows stays in process. */
+/** Which hosts read tracked plans from the daemon. macOS, Linux and Windows. */
 export const DAEMON_PLAN_READ_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
   darwin: true,
   linux: true,
-  win32: false,
+  win32: true,
 };
 
 type PlanReadScope = { projectId: string; worktreeId: string };
@@ -52,15 +51,24 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-/** Reads only local state: a daemon scope, a selected host, the daemon not latched. */
+/** Reads only local state: a daemon scope and a selected host. */
 export function selectDaemonPlanRead(scope: PlanReadScope): boolean {
   const platform = hostPlatform();
   return (
     scope.projectId !== SHARED_CONTAINER_VIEWER_PROJECT_ID &&
     platform !== null &&
-    DAEMON_PLAN_READ_PLATFORMS[platform] === true &&
-    !getElectronDaemonHealth().isLatched()
+    DAEMON_PLAN_READ_PLATFORMS[platform] === true
   );
+}
+
+/** A selected read the daemon can't serve now; nothing runs in process. */
+function planReadUnavailable(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    message:
+      "The app's background service is unavailable. Try again in a moment.",
+    retry: { kind: 'same_request' },
+  });
 }
 
 const owner = new AbortController();
@@ -109,17 +117,18 @@ async function readOnDaemon<T>(
   inProcess: () => Promise<T>,
 ): Promise<T> {
   if (!selectDaemonPlanRead(scope)) return inProcess();
+  if (getElectronDaemonHealth().isLatched()) throw planReadUnavailable();
   try {
     return await onSession(read);
   } catch (error) {
     const reason = daemonUnreachableReason(error);
     if (reason !== null) {
       getElectronDaemonHealth().noteFallback('plan_reads', reason);
-      return inProcess();
+      throw planReadUnavailable();
     }
     // Neither read answers not_found, so one means the session's lease
-    // was gone when the daemon took the read.
-    if (isNotFound(error)) return inProcess();
+    // was gone when the daemon took the read: the same request can be retried.
+    if (isNotFound(error)) throw planReadUnavailable();
     throw error instanceof CanopyClientError
       ? new CanopyOperationError(error.payload, error)
       : error;

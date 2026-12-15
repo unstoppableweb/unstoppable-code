@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   codeGraphQueueUnavailableError,
+  codeGraphUnavailableError,
   createCodeGraphBuildQueueWorker,
   createWorkerCodeGraphHandlers,
   KeyedOutcomes,
@@ -8,7 +9,7 @@ import {
   type CodeGraphBuildQueueWorker,
   type WorkerCodeGraphHandlers,
 } from '@canopy/core-runtime/node/code-graph';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type {
   CanopyInstructionOptions,
   CanopyQueryOptions,
@@ -35,15 +36,20 @@ import type {
   CodeGraphReorderGenerationQueueRequest,
   CodeGraphReorderGenerationQueueResponse,
 } from '@canopy/desktop-shared/types';
-import { onDaemonCodeGraphRoute } from '../code-graph/daemon-code-graph-route-context';
+import {
+  onDaemonCodeGraphRoute,
+  withDaemonCodeGraphRoute,
+} from '../code-graph/daemon-code-graph-route-context';
+import { selectDaemonCodeGraphForMainExclusion } from '../code-graph/daemon-code-graph-route';
 import type { MergedGenerationQueue } from '../code-graph/merged-generation-queue';
 
 /*
  * Registers the code-graph build queue controls (CAN-4149) on the desktop
- * dispatcher over Electron main's build scheduler, and projects the
- * `code-graph:*-generation-queue` channels over the merged queue of Electron
- * main's scheduler and the daemon's (CAN-5628). The scheduler loads on the
- * first call, because its host modules import back into main.
+ * dispatcher, and projects the `code-graph:*-generation-queue` channels over
+ * the daemon's queue with Electron main's placeholder builds appended
+ * (CAN-5628, CAN-9905). Electron main's scheduler, which builds only those
+ * placeholders, loads on the first call, because its host modules import
+ * back into main.
  */
 
 /** The scheduler surface the build and queue operations need. */
@@ -114,6 +120,7 @@ export function createWorkerCodeGraphAdapter(
 ): WorkerCodeGraphHandlers {
   const reorders = new KeyedOutcomes<WorkerCodeGraphBuildQueue>();
   const cancels = new KeyedOutcomes<WorkerCodeGraphBuildCancelResult>();
+  const baseBuilds = new KeyedOutcomes<WorkerCodeGraphBuildResult>();
   let loading: Promise<WorkerCodeGraphHandlers> | undefined;
   const handlers = (): Promise<WorkerCodeGraphHandlers> =>
     (loading ??= load().then(
@@ -138,13 +145,35 @@ export function createWorkerCodeGraphAdapter(
             context,
           );
         const { graphScope } = params;
-        // Only a renderer worktree build may take the daemon route (CAN-5089).
-        return graphScope.kind === 'worktree'
-          ? onDaemonCodeGraphRoute(
-              (daemon) => daemon.buildCodeGraphInDaemon(graphScope),
-              inProcess,
-            )
-          : inProcess();
+        // Workspace bases build in core-daemon only, and fail closed when it
+        // can't be reached or main's health latch holds it (CAN-9905). A
+        // resent request joins its caller's key; other parameters under the
+        // key are refused, as the worker's keyed builds do.
+        if (graphScope.kind === 'workspace_base') {
+          if (selectDaemonCodeGraphForMainExclusion(graphScope.workspaceId))
+            return Promise.reject(codeGraphUnavailableError());
+          return baseBuilds.run(context, params, () =>
+            withDaemonCodeGraphRoute(true, () =>
+              onDaemonCodeGraphRoute(
+                (daemon) => daemon.buildCodeGraphInDaemon(graphScope),
+                () => Promise.reject(codeGraphUnavailableError()),
+              ),
+            ).then(({ value }) => value),
+          );
+        }
+        if (graphScope.kind !== 'worktree') return inProcess();
+        // Every worktree build runs in the daemon and fails closed
+        // (CAN-9905), except a placeholder workspace's, which borrows its
+        // worktree through Electron main's registries.
+        const exclusion = selectDaemonCodeGraphForMainExclusion(
+          graphScope.workspaceId,
+        );
+        if (exclusion === 'workspace') return inProcess();
+        if (exclusion !== null)
+          return Promise.reject(codeGraphUnavailableError());
+        return onDaemonCodeGraphRoute((daemon) =>
+          daemon.buildCodeGraphInDaemon(graphScope),
+        );
       },
       'worker.codeGraph.buildQueue.update': (params, context) =>
         reorders.run(context, params, async () =>

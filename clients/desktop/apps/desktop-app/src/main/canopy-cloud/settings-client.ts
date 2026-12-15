@@ -1,5 +1,10 @@
+import {
+  orgBotModePolicyFromConfig,
+  type OrgBotModePolicy,
+} from '@canopy/protocol/bots';
 import type { FeedItem } from '@canopy/protocol/feed';
 import {
+  organizationConfigDetailSchema,
   SettingsOperationError,
   settingsCreditPoolEnvelopeSchema,
   settingsCreditPoolStreamPath,
@@ -359,6 +364,31 @@ export async function executeSettingsOperation(
     },
   );
   return validatedResult(name, json);
+}
+
+/**
+ * Read an organization's Bot mode settings (CAN-10152) through the member
+ * config read, validated by `orgBotModePolicyFromConfig`. For an organization
+ * context only: a Personal organization has no such settings and its config
+ * read is refused. Throws {@link SettingsOperationError} when the read fails,
+ * which means "unknown", not "not set".
+ */
+export async function readOrgBotModePolicy(
+  session: SettingsBridgeSession,
+  organizationId: string,
+  options: { signal?: AbortSignal } = {},
+): Promise<OrgBotModePolicy> {
+  // Already schema-validated by `executeSettingsOperation`; parsed again
+  // only to type it.
+  const config = organizationConfigDetailSchema.parse(
+    await executeSettingsOperation(
+      session,
+      'organization.settings.config',
+      { organizationId },
+      options,
+    ),
+  );
+  return orgBotModePolicyFromConfig(config);
 }
 
 /**

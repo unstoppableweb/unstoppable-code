@@ -1,7 +1,7 @@
 import type { AgentProviderType } from '../agent-providers';
 import type { ChatModel } from '../chat-models';
 import type { ShortcutPlatform } from '../shortcuts';
-import type { ThinkingLevel } from '../thinking';
+import type { StandardThinkingLevel } from '../thinking';
 
 /**
  * Whether the core doing the normalizing can run a model now. `unknown`: its
@@ -38,7 +38,10 @@ export interface PreferencesModelFacts {
   provider(model: ChatModel): AgentProviderType | undefined;
   isOllamaModel(model: string): boolean;
   /** The level clamped to what the model supports. */
-  clampThinkingLevel(level: ThinkingLevel, model: ChatModel): ThinkingLevel;
+  clampThinkingLevel(
+    level: StandardThinkingLevel,
+    model: ChatModel,
+  ): StandardThinkingLevel;
   /** Whether AI Credits can route the model. */
   isGatewayRoutable(model: ChatModel): boolean;
   /** Whether a model preference row offers the model (Claude, Codex, optionally Ollama). */

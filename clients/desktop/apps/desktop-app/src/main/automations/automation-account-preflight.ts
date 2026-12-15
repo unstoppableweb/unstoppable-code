@@ -100,6 +100,7 @@ async function withSessionLayers(
       projectId: target.projectId,
       worktreeId: target.worktreeId,
       chatId: target.chatId ?? NEW_CHAT_ID,
+      accountResolution: 'unattended',
     },
     target.chatId !== undefined ? true : { inheritsProjectDefaults: true },
   );

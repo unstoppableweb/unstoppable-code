@@ -60,12 +60,9 @@ import {
   type WorktreeChatOpenArchiveTranscriptDetail,
 } from './types';
 import { worktreeKey } from './utils';
-import {
-  __chatStoreSurface,
-  canReceiveWorktreeChatActivity,
-  isAppAdvisorWindowFocused,
-} from './surface';
+import { __chatStoreSurface, canReceiveWorktreeChatActivity } from './surface';
 import { isChatAgentResponseEvent } from './unread-previews';
+import { isBotChatSeen } from '@/lib/bots/bot-chat-seen';
 import { isNewResponseTurnEventData } from './turn-events';
 import { tagStatusWrite } from './runtime-divergence';
 import { registerPairedTeardown } from '@/lib/paired-teardown';
@@ -859,7 +856,10 @@ export function getChatToastAttribution(target: WorktreeChatNavigationTarget): {
     const botName = botChatName(target.projectId);
     return {
       meta:
-        target.projectId === APP_ADVISOR_PROJECT_ID
+        // CAN-10062: a renamed Orchestrator's toast is titled with its name,
+        // as a custom Bot's is.
+        target.projectId === APP_ADVISOR_PROJECT_ID &&
+        botName === ORCHESTRATOR_LABEL
           ? { workspaceName: ORCHESTRATOR_LABEL }
           : { workspaceName: botName, title: sentenceStart(botName) },
       onClick,
@@ -962,7 +962,7 @@ function deliverChatActivityNotification(
     body,
     category: 'Chat',
     ...(isBotToast
-      ? { visible: isAppAdvisorWindowFocused() }
+      ? { visible: isBotChatSeen(options.projectId, options.worktreeId) }
       : {
           projectId: options.projectId,
           worktreeId: options.worktreeId,

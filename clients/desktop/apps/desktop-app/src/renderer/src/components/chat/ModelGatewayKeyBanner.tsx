@@ -4,7 +4,9 @@ import { useNavigationStore } from '@/stores/navigationStore';
 import {
   findGatewayForOrganization,
   selectGatewayForOwner,
+  useOrgModelGatewayList,
   useOrgModelGateways,
+  usePersonalModelGatewayList,
   useRoutedPersonalModelGateway,
 } from '@/hooks/useOrgModelGateway';
 import { useModelCatalogStore } from '@/stores/modelCatalogStore';
@@ -43,13 +45,28 @@ type KeyState =
  */
 export function ModelGatewayKeyBanner({
   selectedGatewayOrganizationId,
+  selectedAiGatewayId,
 }: {
   selectedGatewayOrganizationId?: string;
+  /** The selected model's gateway when it is not its owner's default. */
+  selectedAiGatewayId?: string;
 }): JSX.Element | null {
   const gateways = useOrgModelGateways();
   const personal = useRoutedPersonalModelGateway();
+  const personalList = usePersonalModelGatewayList();
+  const organizationList = useOrgModelGatewayList();
   const activeOwner = useModelCatalogStore((state) => state.activeOwner);
   const gateway = useMemo(() => {
+    // A model of another gateway in the owner's list (CAN-10012) speaks for
+    // that gateway and its own key, not the default's.
+    if (selectedGatewayOrganizationId && selectedAiGatewayId) {
+      const listed = [...personalList, ...(organizationList ?? [])].find(
+        (candidate) =>
+          candidate.organizationId === selectedGatewayOrganizationId &&
+          candidate.gatewayId === selectedAiGatewayId,
+      );
+      if (listed) return listed;
+    }
     if (selectedGatewayOrganizationId === personal?.organizationId)
       return personal;
     if (activeOwner?.kind === 'personal') return personal;
@@ -66,12 +83,22 @@ export function ModelGatewayKeyBanner({
     return (
       gateways.find((candidate) => candidate.enforced) ?? gateways[0] ?? null
     );
-  }, [gateways, personal, activeOwner, selectedGatewayOrganizationId]);
+  }, [
+    gateways,
+    personal,
+    personalList,
+    organizationList,
+    activeOwner,
+    selectedGatewayOrganizationId,
+    selectedAiGatewayId,
+  ]);
   const openSettings = useNavigationStore((state) => state.openSettings);
   const [keyState, setKeyState] = useState<KeyState>({ status: 'loading' });
 
   const organizationId = gateway?.organizationId;
   const baseUrl = gateway?.baseUrl;
+  const gatewayId =
+    gateway?.isDefault === false ? gateway.gatewayId : undefined;
 
   useEffect(() => {
     if (!organizationId) {
@@ -81,8 +108,11 @@ export function ModelGatewayKeyBanner({
     let cancelled = false;
     const readCredential = async (): Promise<void> => {
       try {
-        const record =
-          await window.api.loadModelGatewayCredential(organizationId);
+        const record = await window.api.loadModelGatewayCredential(
+          organizationId,
+          undefined,
+          gatewayId,
+        );
         if (cancelled) return;
         if (!record.apiKey.trim()) {
           setKeyState({
@@ -116,6 +146,7 @@ export function ModelGatewayKeyBanner({
     );
     const unsubscribeRuntime =
       window.api.onModelGatewayCredentialChanged?.((changedOrganizationId) => {
+        // Any of the owner's gateways: the default reads without an id.
         if (changedOrganizationId === organizationId) void readCredential();
       }) ?? ((): void => undefined);
     return (): void => {
@@ -123,7 +154,7 @@ export function ModelGatewayKeyBanner({
       unsubscribe();
       unsubscribeRuntime();
     };
-  }, [organizationId, baseUrl]);
+  }, [organizationId, baseUrl, gatewayId]);
 
   if (!gateway) return null;
   if (keyState.status === 'loading' || keyState.status === 'ok') return null;
@@ -170,7 +201,10 @@ export function ModelGatewayKeyBanner({
             // The key row of the gateway this banner is about, yours or an
             // organization's.
             openSettings('account', {
-              scrollTo: modelGatewayCredentialTarget(gateway.organizationId),
+              scrollTo: modelGatewayCredentialTarget(
+                gateway.organizationId,
+                gatewayId,
+              ),
             })
           }
         >

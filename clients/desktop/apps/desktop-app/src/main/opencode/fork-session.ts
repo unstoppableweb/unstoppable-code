@@ -10,13 +10,13 @@ import {
   forkOpenCodeSession,
   discardOpenCodeSessionFork,
 } from '@canopy/desktop-shared/node/opencode/session-fork';
-import { buildChatSessionKey } from '../agents/session-key';
+import { buildChatSessionKey } from '@canopy/core-runtime/node/agent/session';
 import {
   assertOpenCodeConnectionGeneration,
   openManagedOpenCodeRuntime,
   type ManagedOpenCodeRuntime,
 } from './connection';
-import { getOpenCodeSessionProfile } from './session-profile';
+import { getOpenCodeSessionProfile } from '@canopy/core-runtime/node/agent/providers/opencode';
 
 interface OpenCodeForkOptions {
   projectId: string;

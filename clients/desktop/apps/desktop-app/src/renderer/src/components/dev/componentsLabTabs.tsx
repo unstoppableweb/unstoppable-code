@@ -36,11 +36,13 @@ function LiveTabBar({
   density,
   orientation,
   inset,
+  scrollable,
 }: {
   readonly items: readonly TabBarItem<PageTab>[];
   readonly density?: 'default' | 'compact';
   readonly orientation?: 'horizontal' | 'vertical';
   readonly inset?: 'none' | 'dialog';
+  readonly scrollable?: boolean;
 }): JSX.Element {
   const [value, setValue] = useState<PageTab>('overview');
   return (
@@ -52,6 +54,7 @@ function LiveTabBar({
       density={density}
       orientation={orientation}
       inset={inset}
+      scrollable={scrollable}
     />
   );
 }
@@ -66,6 +69,14 @@ export function TabBarSpecimen(): JSX.Element {
         <Surface variant="subtle">
           <LiveTabBar items={PAGE_TABS} density="compact" inset="dialog" />
         </Surface>
+      </SpecimenPanel>
+      <SpecimenPanel
+        title="Scrollable"
+        hint="Narrower than its tabs: scroll sideways, the hiding end fades"
+      >
+        <div className="max-w-56">
+          <LiveTabBar items={PAGE_TABS} density="compact" scrollable />
+        </div>
       </SpecimenPanel>
       <SpecimenPanel title="With icons and a count">
         <SpecimenCell label="Horizontal" wide>

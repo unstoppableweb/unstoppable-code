@@ -1,4 +1,4 @@
-import { assertWorktreeCanBeRemoved } from '../agents/background-work';
+import { assertWorktreeCanBeRemoved } from '@canopy/core-runtime/node/agent/session';
 import {
   assertNotSplitDestinationWorktreeClaimed,
   assertNotSplitLocked,

@@ -9,34 +9,37 @@ import {
   type WorkerAgentTurnRunParams,
   type WorkerAgentTurnRunResult,
 } from '@canopy/protocol/canopy-core';
-import {
-  agentRunLaunchUnavailableError,
-  type TurnEventSink,
-} from '@canopy/core-runtime/node/agent/turns';
+import { agentRunLaunchUnavailableError } from '@canopy/core-runtime/node/agent/turns/worker-agent-runs';
+import { type TurnEventSink } from '@canopy/core-runtime/node/agent/turns';
 import {
   DEFAULT_CODEX_SPEED,
   applyAgentSessionCodexSpeed,
 } from '@canopy/execution-engine/lib/codex-speed';
 import type { ApprovalMode, ApprovalRule } from '@canopy/desktop-shared/types';
 import type { AgentInterfacePort } from '../agents/agent-interface-port';
-import type { ChatTurnRootAcceptanceResult } from '../agents/session-event-router';
-import type { AgentSession, AgentSessionOptions } from '../agents/types';
+import type { ChatTurnRootAcceptanceResult } from '@canopy/core-runtime/node/agent/session';
+import type {
+  AgentSession,
+  AgentSessionOptions,
+} from '@canopy/core-runtime/node/agent/session';
 import type { PipelineEditorToolRuntime } from '../pipeline-editor/runtime';
 import {
   getChatTurnAuditStatus,
   isRootTerminalChatEventData,
   readCodexRootThreadId,
   readCodexRootTurnId,
-} from '../lib/chat-turn-audit';
+} from '@canopy/desktop-shared/node/lib/chat-turn-audit';
 import { isRecord } from '../lib/type-guards';
 import { z } from 'zod';
 import { SERVED_TURN_SURFACES } from './served-turn-surfaces';
+import { AgentRunClosedError } from './staged-agent-run';
 import {
   TurnHostMembersSchema,
   receiveTurnHostMembers,
   type PipelineEditorRuntimeDescriptor,
 } from './turn-host-members';
 import { resolveTurnLaunch } from './turn-launch';
+import { turnSessionPreparations } from './turn-worker-host';
 import {
   TurnGateRefusedError,
   evaluateTurnGate,
@@ -306,34 +309,43 @@ async function serveLaunch(
   signal.addEventListener('abort', onAbort, { once: true });
   try {
     signal.throwIfAborted();
-    const session = await host.createSession(
-      ref,
-      options,
-      onEvent,
-      host.interfacePort(),
-      {
-        turnUserMessageId: params.turnId,
-        acceptTurnRoot: (id) => route.acceptTurnRoot(id),
-        drainEventsBeforeRemoval: () => route.drainEventsBeforeRemoval(),
-        onRemoved: () => route.onRemoved(),
-      },
-    );
-    await applyAgentSessionCodexSpeed(
-      session,
-      options.modelConfig?.speed ?? DEFAULT_CODEX_SPEED,
-    );
-    await session.setContextWindow?.(options.modelConfig?.contextWindow);
-    await session.setPlanMode(options.planMode ?? false);
-    if (options.providerType === 'claude' && session.setRtkEnabled)
-      await session.setRtkEnabled(options.rtkEnabled ?? false);
-    if (
-      session.setCodexAppServerIdleTimeoutMinutes &&
-      options.codexAppServerIdleTimeoutMinutes !== undefined
-    )
-      await session.setCodexAppServerIdleTimeoutMinutes(
-        options.codexAppServerIdleTimeoutMinutes,
+    const prepareSession = async (): Promise<AgentSession> => {
+      const session = await host.createSession(
+        ref,
+        options,
+        onEvent,
+        host.interfacePort(),
+        {
+          turnUserMessageId: params.turnId,
+          acceptTurnRoot: (id) => route.acceptTurnRoot(id),
+          drainEventsBeforeRemoval: () => route.drainEventsBeforeRemoval(),
+          onRemoved: () => route.onRemoved(),
+        },
       );
-    for (let pass = 1; ; pass++) {
+      await applyAgentSessionCodexSpeed(
+        session,
+        options.modelConfig?.speed ?? DEFAULT_CODEX_SPEED,
+      );
+      await session.setContextWindow?.(options.modelConfig?.contextWindow);
+      await session.setPlanMode(options.planMode ?? false);
+      if (options.providerType === 'claude' && session.setRtkEnabled)
+        await session.setRtkEnabled(options.rtkEnabled ?? false);
+      if (
+        session.setCodexAppServerIdleTimeoutMinutes &&
+        options.codexAppServerIdleTimeoutMinutes !== undefined
+      )
+        await session.setCodexAppServerIdleTimeoutMinutes(
+          options.codexAppServerIdleTimeoutMinutes,
+        );
+      return session;
+    };
+    const prepareSessionAgain = turnSessionPreparations({
+      scope: params.scope,
+      turnId: params.turnId,
+      ended: () => signal.aborted,
+    });
+    let session = await prepareSession();
+    for (let pass = 1; ; ) {
       const read = await host.readApproval(ref, send.approval);
       host.applyApproval(ref, read);
       await session.setApprovalMode(read.approvalMode);
@@ -354,6 +366,18 @@ async function serveLaunch(
             'approvalStillCurrent',
             'the approval kept changing before the send',
           );
+        pass += 1;
+        continue;
+      }
+      const sessionRoute = evaluateTurnGate(
+        host.gates,
+        'sessionRouteCurrent',
+        (gates) => gates.sessionRouteCurrent(ref),
+      );
+      if (sessionRoute.kind === 'stale') {
+        const prepared = await prepareSessionAgain(prepareSession);
+        if (prepared !== session) route.sessionReplaced();
+        session = prepared;
         continue;
       }
       evaluateTurnGate(host.gates, 'pipelineEditorTurnCurrent', (gates) =>
@@ -373,6 +397,11 @@ async function serveLaunch(
     const outcome = await settled;
     await sink({ kind: 'terminal', turnRunId, sequence: sequence++, outcome });
     return resultOf(turnRunId, outcome, sequence);
+  } catch (error) {
+    // A Stop while the session was prepared again: nothing was sent.
+    if (error instanceof AgentRunClosedError)
+      return resultOf(turnRunId, 'cancelled', sequence);
+    throw error;
   } finally {
     signal.removeEventListener('abort', onAbort);
   }

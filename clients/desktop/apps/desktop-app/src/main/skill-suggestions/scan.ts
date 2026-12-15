@@ -5,7 +5,7 @@ import {
   enqueueBackgroundHelperTask,
 } from '../lib/background-helper-queue';
 import { logMainProcessWarn } from '../lib/main-process-logging';
-import { isHelperNoBillingSourceError } from '../agents/helper-no-billing-source';
+import { isHelperNoBillingSourceError } from '@canopy/desktop-shared/node/agent/helper-no-billing-source';
 import {
   findChainCandidates,
   findPromptCandidates,

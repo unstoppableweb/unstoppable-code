@@ -3,6 +3,7 @@ import { activeChatSelection } from '../active-chat-selection';
 import { isAgentDelegationTranscript } from '@canopy/protocol/delegation';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { isBotChatSeen } from '@/lib/bots/bot-chat-seen';
 import { isPlanProposal } from '@canopy/desktop-shared/plan-review';
 import { useDelegationTranscriptStore } from '../../delegationTranscriptStore';
 import {
@@ -12,8 +13,6 @@ import {
 } from '../optimistic-presentation';
 import {
   canReceiveWorktreeChatActivity,
-  isAppAdvisorWindowFocused,
-  isMirroredBotChatInFocusedView,
   isReadOnlyAppAdvisorMirrorTarget,
   isSyntheticChatTarget,
 } from '../surface';
@@ -1255,7 +1254,7 @@ export const createEventsSlice: StateCreator<
         };
 
         const isResult = isUnreadBoundary;
-        const replyInView = isMirroredBotChatInFocusedView(event.projectId);
+        const replyInView = isBotChatSeen(event.projectId, event.worktreeId);
 
         const applyMirrorEvent = (tab: ChatTab): ChatTab => {
           let nextTab = applyAppAdvisorMirrorNavEvent(tab, data);
@@ -1460,8 +1459,8 @@ export const createEventsSlice: StateCreator<
         if (isResult) {
           const eventProviderType = resolveResultNotificationProviderType(tab);
           const visibleKey = getVisibleWorktreeKey(activeChatSelection(state));
-          // Bot targets use renderer-window focus as the unread predicate. A
-          // visible-but-blurred Bot window still accrues unread until focused.
+          // Bot targets: unread unless the chat is seen (CAN-9868), focused
+          // or not.
           const isBotTarget = isBotProjectId(event.projectId);
           // A collapsed chat panel is not on screen even when it is the
           // worktree's active tab, so it is not exempt from unread.
@@ -1477,7 +1476,7 @@ export const createEventsSlice: StateCreator<
             wc.activeTabId === chatId &&
             !activeChatHidden;
           const shouldMarkUnread = isBotTarget
-            ? !isAppAdvisorWindowFocused()
+            ? !isBotChatSeen(event.projectId, event.worktreeId)
             : !planExploreActiveChatVisible &&
               !codeReviewActiveChatVisible &&
               (wc.activeTabId !== chatId ||
@@ -1569,7 +1568,7 @@ export const createEventsSlice: StateCreator<
       }
 
       // Mark as unread if a turn completed while this worktree is not selected.
-      // Bot targets use renderer-window focus instead of selected-worktree
+      // Bot targets use the seen rule instead of selected-worktree
       // visibility — the same predicate the per-tab branch above uses.
       const visibleKey = getVisibleWorktreeKey(activeChatSelection(state));
       const isBotTargetForKey = isBotProjectId(event.projectId);
@@ -1582,7 +1581,7 @@ export const createEventsSlice: StateCreator<
         isVisibleCodeReviewChat(event.projectId, event.worktreeId) &&
         wc.activeTabId === chatId;
       const targetNotVisible = isBotTargetForKey
-        ? !isAppAdvisorWindowFocused()
+        ? !isBotChatSeen(event.projectId, event.worktreeId)
         : !planExploreActiveChatVisibleForKey &&
           !codeReviewActiveChatVisibleForKey &&
           key !== visibleKey;

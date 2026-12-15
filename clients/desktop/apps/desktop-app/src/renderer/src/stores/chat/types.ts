@@ -27,6 +27,7 @@ import type {
   PersistedChatMessage,
   PersistedChatTab,
   QueuedMessageRetryBlockedReason,
+  QueuedMessageSteerRefusal,
   QueuedMessageWaitingReason,
   ResolvedAgentModelConfig,
   StaleSessionInfo,
@@ -190,6 +191,11 @@ export interface QueuedChatMessage {
    */
   heldRemoteSenderLabel?: string;
   /**
+   * Host-reported, with `waitingReason: 'steer_unavailable'`: why this row's
+   * steer was refused (CAN-9857). Transient: never persisted.
+   */
+  steerRefusal?: QueuedMessageSteerRefusal;
+  /**
    * Host-reported reason an explicit retry cannot send yet. Present only on
    * host-mirror rows. Transient: never persisted.
    */
@@ -337,6 +343,7 @@ export interface SendMessageDispatchOptions {
    */
   onTargetResolved?: (target: ChatActionTarget & { chatId: string }) => void;
   onDispatchAccepted?: () => void;
+  onTerminalQueueAccepted?: () => void;
   /** The host's refusal, when it confirms the message was never saved. */
   onDispatchRejected?: (
     refusal?: ChatSendAuthRefusal | ChatSendRefusal,
@@ -388,6 +395,7 @@ export type QueuedChatDispatchOptions = Omit<
   | 'canSubmit'
   | 'suppressDispatchErrorToast'
   | 'onTargetResolved'
+  | 'onTerminalQueueAccepted'
   | 'onPreDispatchRejected'
   | 'onQueuedWithoutDispatch'
   | 'steerIntent'

@@ -9,10 +9,6 @@
  * the watched one. (An explicit `turnId` page only pages a turn's interior.)
  */
 import type { PersistedChatMessage } from '@canopy/agent-transcript';
-import type {
-  TranscriptPage,
-  TranscriptTurnSummary,
-} from '@canopy/agent-transcript/transcript-storage';
 import type { BotChatAddress } from '@canopy/desktop-shared/lib/bot-discovery';
 import {
   serializeVisibleReadMessage,
@@ -29,7 +25,12 @@ import {
   nextBefore,
   scanBudgetExceeded,
 } from './last-message';
-import { RAW_PAGE_BUDGET, TranscriptReader } from './transcript';
+import {
+  RAW_PAGE_BUDGET,
+  TranscriptReader,
+  type ReadPage,
+  type ReadTurn,
+} from './transcript';
 
 export interface TurnReply {
   messageId: string;
@@ -65,7 +66,7 @@ function resolveBinding(
 async function findTurn(
   reader: TranscriptReader,
   turnId: string,
-): Promise<{ page: TranscriptPage; turn: TranscriptTurnSummary } | undefined> {
+): Promise<{ page: ReadPage; turn: ReadTurn } | undefined> {
   let before: number | undefined;
   for (let pageIndex = 0; pageIndex < RAW_PAGE_BUDGET; pageIndex += 1) {
     const page = await reader.readPage({

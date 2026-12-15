@@ -1,5 +1,7 @@
 import { useEffect, useState, type JSX, type ReactNode } from 'react';
 import { LoadingRegion, Surface } from '@canopy/ui-shared/components';
+import { AppLoadingScreen } from '@/components/onboarding/AppLoadingScreen';
+import { brand } from '@/lib/brand';
 import { applyDisplayPreferences } from '@/lib/theme';
 
 type StartupState =
@@ -44,6 +46,8 @@ export function WorkspaceStartupGate({
 
   if (startup.state === 'failed') throw startup.error;
   if (startup.state === 'ready') return <>{children}</>;
+  if (brand.assets.loadingMaskSvg)
+    return <AppLoadingScreen waitingForWorkspaces />;
   return (
     <Surface
       variant="pane"

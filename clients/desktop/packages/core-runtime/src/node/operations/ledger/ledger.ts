@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 
+import { stripEphemeralErrorDetails } from '../../../runtime/errors';
+
 import {
   CanopyErrorReferenceIdSchema,
   CanopyJsonValueSchema,
@@ -396,13 +398,15 @@ interface OperationPatch {
 
 /**
  * A failure as `error_json` keeps it: without a reference, which has its own
- * column, so older builds still read the row.
+ * column, so older builds still read the row, and without ephemeral
+ * `details.commitOutput` (CAN-4731: pre-commit hook output may contain
+ * secret-scanner matches and must never be persisted).
  */
 function withoutReference(
   error: CanopyErrorPayload | undefined,
 ): CanopyErrorPayload | null {
   if (!error) return null;
-  const stored: CanopyErrorPayload = { ...error };
+  const stored: CanopyErrorPayload = { ...stripEphemeralErrorDetails(error) };
   delete stored.referenceId;
   return stored;
 }

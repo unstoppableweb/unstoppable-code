@@ -25,8 +25,8 @@ import {
   type WorkerFilesystemFileWriteParams,
   type WorkerFilesystemFileWriteResult,
 } from '@canopy/protocol/canopy-core';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
-  CanopyOperationError,
   type CanopyDispatcherInstructionHandlerMap,
   type CanopyInstructionOptions,
   type PlatformServices,
@@ -39,6 +39,7 @@ import {
   normalizeEntryDeletePath,
   normalizeEntryTransferPaths,
   normalizeFileCreatePath,
+  confirmFilesystemFileWrite,
   writeFilesystemFile,
   type FilesystemEntryDeleteIo,
   type FilesystemEntryMutationHost,
@@ -50,7 +51,10 @@ import type {
   FileTreeMutationRequest,
   FileTreeMutationResponse,
 } from '@canopy/desktop-shared/types';
-import { markIpcOperationPayload } from '@canopy/desktop-shared/ipc/operation-failure';
+import {
+  markIpcOperationPayload,
+  readIpcOperationFailure,
+} from '@canopy/desktop-shared/ipc/operation-failure';
 import { getFileBrowserRoots } from '../lib/file-browser-roots';
 import { assertWritableScope } from '../lib/read-only-scope';
 import { resolveWorktreeTargetIds } from '../lib/resolve-worktree';
@@ -98,7 +102,10 @@ function reservationKey(projectId: string, worktreeId: string): string {
 export type DesktopEntryMutationPlatform = Pick<
   PlatformServices,
   'os' | 'trash'
->;
+> & {
+  /** The data root's `file.write` lock folder, shared with core-daemon. */
+  readonly fileWriteLockDirectory?: string;
+};
 
 type DeleteFileTreeRequest = Extract<
   FileTreeMutationRequest,
@@ -151,6 +158,9 @@ export function createDesktopEntryMutationHost(
   return {
     os: platform.os,
     ...(platform.trash && { trash: platform.trash }),
+    ...(platform.fileWriteLockDirectory !== undefined && {
+      fileWriteLockDirectory: platform.fileWriteLockDirectory,
+    }),
     assertMutable: (scope) =>
       hostCall(() => {
         const { projectId, worktreeId } = requireDesktopScope(scope);
@@ -290,20 +300,32 @@ type FileTreeMutationErrorCode =
   | WorkerFilesystemFileWriteErrorCode
   | WorkerFilesystemDirectoryCreateErrorCode;
 
+// Keep the exhaustive invalid-target list in the type checker. The other
+// two outcomes are the only cases that need runtime comparisons.
+type InvalidTargetCode =
+  | 'worker.filesystem.entry.invalidState'
+  | 'worker.filesystem.entry.revisionConflict'
+  | 'worker.filesystem.source.conflict'
+  | 'worker.filesystem.split.locked'
+  | 'worker.filesystem.file.invalidState'
+  | 'worker.filesystem.file.revisionConflict'
+  | 'worker.filesystem.entry.invalidPath'
+  | 'worker.filesystem.entry.outsideRoot'
+  | 'worker.filesystem.entry.changed'
+  | 'worker.filesystem.entry.exists'
+  | 'worker.filesystem.entry.nested'
+  | 'worker.filesystem.entry.crossRootSymlink'
+  | 'worker.filesystem.destination.exists'
+  | 'worker.filesystem.path.escape'
+  | 'worker.filesystem.destination.nested'
+  | 'worker.filesystem.symlink.rejected'
+  | 'worker.filesystem.root.excluded'
+  | 'worker.filesystem.path.invalid';
+
 function legacyErrorCode(
   code: FileTreeMutationErrorCode,
 ): RemoteControlServiceErrorCode {
   switch (code) {
-    // Unreachable here: the projection sends `recursive: true`, the host
-    // compares no entry version, a create never replaces, and a split lock
-    // fails as the host's own error. Listed so the switch stays exhaustive.
-    case 'worker.filesystem.entry.invalidState':
-    case 'worker.filesystem.entry.revisionConflict':
-    case 'worker.filesystem.source.conflict':
-    case 'worker.filesystem.split.locked':
-    case 'worker.filesystem.file.invalidState':
-    case 'worker.filesystem.file.revisionConflict':
-      return 'invalid_target';
     case 'worker.filesystem.entry.notFound':
     case 'worker.filesystem.source.notFound':
     case 'worker.filesystem.root.notFound':
@@ -312,20 +334,34 @@ function legacyErrorCode(
     case 'worker.filesystem.trash.unavailable':
     case 'worker.filesystem.trash.failed':
       return 'execution_failed';
-    case 'worker.filesystem.entry.invalidPath':
-    case 'worker.filesystem.entry.outsideRoot':
-    case 'worker.filesystem.entry.changed':
-    case 'worker.filesystem.entry.exists':
-    case 'worker.filesystem.entry.nested':
-    case 'worker.filesystem.entry.crossRootSymlink':
-    case 'worker.filesystem.destination.exists':
-    case 'worker.filesystem.path.escape':
-    case 'worker.filesystem.destination.nested':
-    case 'worker.filesystem.symlink.rejected':
-    case 'worker.filesystem.root.excluded':
-    case 'worker.filesystem.path.invalid':
+    // A paired controller's create refused before any effect (CAN-9912).
+    case 'worker.filesystem.write.callerRefused':
+      return 'execution_failed';
+    default:
+      code satisfies InvalidTargetCode;
       return 'invalid_target';
   }
+}
+
+/** Main-only refusal before a window write can take effect. Keep it typed
+ * through both legacy projections so IPC can present the service outage. */
+export class EntryWriteUnavailable extends CanopyOperationError {
+  constructor(parentCreated = false) {
+    super({
+      kind: 'unavailable',
+      code: 'worker.filesystem.daemonUnavailable',
+      message: 'The background service is unavailable. Try again.',
+      ...(!parentCreated && { details: { effects: 'none' } }),
+      retry: { kind: 'same_request' },
+    });
+  }
+}
+
+function ambiguousRoot(): RemoteControlServiceError {
+  return new RemoteControlServiceError(
+    'invalid_target',
+    'File root is ambiguous; provide fileRootLocalId or repoId.',
+  );
 }
 
 function isEntryErrorCode(
@@ -340,12 +376,27 @@ function isEntryErrorCode(
 }
 
 /**
+ * Whether the IPC reply keeps the typed failure: an outcome that may have
+ * completed (CAN-8657), or a paired controller's refused write (CAN-9912),
+ * whose code presents with copy the controller may show.
+ */
+function keepsOperationPayload(
+  payload: CanopyOperationError['payload'],
+): boolean {
+  return (
+    payload.retry.kind === 'same_idempotency_key' ||
+    payload.code === 'worker.filesystem.write.callerRefused'
+  );
+}
+
+/**
  * What `mutateFileTree` threw: a host refusal or Node error as itself, an
  * engine refusal as the `RemoteControlServiceError` the explorer displays.
  * An outcome that may have completed keeps its same-key advice for IPC
  * (CAN-8657), so the explorer never offers a generic Try again for it.
  */
 export function toLegacyFileTreeMutationError(error: unknown): unknown {
+  if (error instanceof EntryWriteUnavailable) return error;
   if (!(error instanceof CanopyOperationError)) return error;
   if (error.runtimeCause !== undefined) return error.runtimeCause;
   const { payload } = error;
@@ -356,7 +407,7 @@ export function toLegacyFileTreeMutationError(error: unknown): unknown {
       )
     : new Error(payload.message);
   // Only the error built here is marked: a runtime cause may be shared.
-  return payload.retry.kind === 'same_idempotency_key'
+  return keepsOperationPayload(payload)
     ? markIpcOperationPayload(legacy, payload)
     : legacy;
 }
@@ -409,10 +460,7 @@ export async function deleteFileTreeEntryForLegacyIpc(
       const roots = await host.roots(scope);
       const [only] = roots;
       if (roots.length !== 1 || !only) {
-        throw new RemoteControlServiceError(
-          'invalid_target',
-          'File root is ambiguous; provide fileRootLocalId or repoId.',
-        );
+        throw ambiguousRoot();
       }
       fileRootId = only.fileRootId;
     }
@@ -480,10 +528,7 @@ async function resolveTransferRootIds(
     const [only] = roots;
     if (hint === undefined) {
       if (roots.length !== 1 || !only) {
-        throw new RemoteControlServiceError(
-          'invalid_target',
-          'File root is ambiguous; provide fileRootLocalId or repoId.',
-        );
+        throw ambiguousRoot();
       }
       return only.fileRootId;
     }
@@ -737,6 +782,7 @@ export async function createFileTreeEntryForLegacyIpc(
   host: FilesystemEntryMutationHost,
   request: CreateFileTreeRequest,
   options: { caller: CanopyCallerDescriptor },
+  catalog: LegacyEntryMutationHost = host,
 ): Promise<FileTreeMutationResponse> {
   const scope = {
     workspaceId: request.projectId,
@@ -753,6 +799,7 @@ export async function createFileTreeEntryForLegacyIpc(
       options: { caller: options.caller, metadata: { idempotencyKey } },
     };
   };
+  let parentCreated = false;
   try {
     // The host refusals precede the root id's check, as in mutateFileTree.
     await host.assertMutable(scope);
@@ -766,13 +813,10 @@ export async function createFileTreeEntryForLegacyIpc(
     validateOptionalRepoId(request.target.repoId, 'fileRootLocalId');
     let fileRootId = request.target.repoId;
     if (fileRootId === undefined) {
-      const roots = await host.roots(scope);
+      const roots = await catalog.roots(scope);
       const [only] = roots;
       if (roots.length !== 1 || !only) {
-        throw new RemoteControlServiceError(
-          'invalid_target',
-          'File root is ambiguous; provide fileRootLocalId or repoId.',
-        );
+        throw ambiguousRoot();
       }
       fileRootId = only.fileRootId;
     }
@@ -820,6 +864,7 @@ export async function createFileTreeEntryForLegacyIpc(
           },
           call.options,
         );
+        parentCreated = true;
       } catch (error) {
         // A folder made meanwhile passes, as `mkdir -p` let it; the file
         // create below still checks it is inside the root and no other root.
@@ -848,9 +893,16 @@ export async function createFileTreeEntryForLegacyIpc(
       target: { repoId: fileRootId, relativePath: written.relativePath },
     };
   } catch (error) {
+    // A later refusal cannot claim that the parent mkdir had no effect.
+    if (parentCreated && error instanceof EntryWriteUnavailable)
+      throw new EntryWriteUnavailable(true);
     throw toLegacyFileTreeMutationError(error);
   }
 }
+
+export type LegacyTextFileSaveResult =
+  | { readonly sizeBytes: number; readonly modifiedAtMs: number }
+  | 'unrouted';
 
 /** One text save `file:save-content` validated against its save roots. */
 export interface LegacyTextFileSave {
@@ -863,10 +915,16 @@ export interface LegacyTextFileSave {
   readonly expectedVersion: string;
 }
 
-async function realpathOrNull(pathValue: string): Promise<string | null> {
+async function realpathOrNull(
+  pathValue: string,
+  strict?: boolean,
+): Promise<string | null> {
   try {
     return await realpath(pathValue);
-  } catch {
+  } catch (error) {
+    // Strict: only a missing path is known; any other failure is unknown.
+    if (strict && (error as NodeJS.ErrnoException).code !== 'ENOENT')
+      throw error;
     return null;
   }
 }
@@ -879,18 +937,20 @@ function isInside(pathValue: string, rootPath: string): boolean {
  * The explorer root a saved file belongs to: the most specific one whose real
  * path holds the file outside its other roots. `null` names a save-only root
  * (CAN-4100 debt): a Cowork or App Advisor worktree attachment store, or a
- * folder under `repos/` that is no configured checkout.
+ * folder under `repos/` that is no configured checkout. `strict` throws for a
+ * root it can't resolve, so that root never reads as no root.
  */
 async function explorerRootForSave(
   roots: readonly FilesystemEntryRoot[],
   realPath: string,
+  strict?: boolean,
 ): Promise<{ fileRootId: string; relativePath: string } | null> {
   let best: { fileRootId: string; rootReal: string } | null = null;
   for (const root of roots) {
-    const rootReal = await realpathOrNull(root.absolutePath);
+    const rootReal = await realpathOrNull(root.absolutePath, strict);
     if (rootReal === null || !isInside(realPath, rootReal)) continue;
     const excluded = await Promise.all(
-      root.excludedDescendantRoots.map(realpathOrNull),
+      root.excludedDescendantRoots.map((path) => realpathOrNull(path, strict)),
     );
     if (excluded.some((path) => path !== null && isInside(realPath, path)))
       continue;
@@ -904,13 +964,104 @@ async function explorerRootForSave(
   };
 }
 
+/**
+ * Where `file.write` replaces a text save: its scope, explorer root and
+ * relative path. `null` keeps the caller's direct write (CAN-4100 debt): a
+ * save-only root, a managed chat target that resolves to no worktree, a scope
+ * whose explorer roots can't be read, or a POSIX name the engine's path check
+ * refuses. `strict` admits only a target positively known save-only: a scope
+ * or root it can't read throws instead of returning `null`.
+ */
+export async function textSaveTarget(
+  host: FilesystemEntryMutationHost,
+  save: Pick<LegacyTextFileSave, 'projectId' | 'worktreeId' | 'realPath'>,
+  strict?: boolean,
+): Promise<{
+  scope: { workspaceId: string; worktreeId: string };
+  fileRootId: string;
+  relativePath: string;
+} | null> {
+  if (resolveWorktreeTargetIds(save.projectId, save.worktreeId) === null)
+    return null;
+  const scope = { workspaceId: save.projectId, worktreeId: save.worktreeId };
+  let roots: readonly FilesystemEntryRoot[];
+  try {
+    roots = await host.roots(scope);
+  } catch (error) {
+    // An outage is no unreadable scope: it refuses, never writes in place.
+    if (
+      strict ||
+      (error instanceof CanopyOperationError &&
+        error.payload.kind === 'unavailable')
+    )
+      throw new EntryWriteUnavailable();
+    // The legacy save never read the explorer's roots; a scope they can't
+    // be read for keeps its direct write instead of a new refusal.
+    return null;
+  }
+  const route = await explorerRootForSave(roots, save.realPath, strict);
+  if (!route) return null;
+  // file.write's path check (the create shares it). On a real path inside
+  // the root it refuses only POSIX names with `\` or a drive-like first
+  // segment, which keep the direct write (CAN-4100 debt, case 7).
+  try {
+    normalizeFileCreatePath(route.relativePath, host.os);
+  } catch {
+    return null;
+  }
+  return { scope, ...route };
+}
+
+/**
+ * A daemon-routed text save whose outcome is uncertain (its reply was lost
+ * after it was sent) is settled here, so the editor never sees a bare
+ * failure for a save that may have landed. The worker engine checks the file
+ * as `file.write` addresses it, under the replace lock: only the same
+ * regular file, still at that path and holding exactly the saved bytes, is
+ * a success. Anything else, or a file that can't be checked safely, is the
+ * existing stale-version refusal, which tells the person to check the file.
+ * The reply shape is unchanged.
+ */
+export async function settleUncertainTextSave(
+  pending: Promise<LegacyTextFileSaveResult>,
+  save: Pick<
+    LegacyTextFileSave,
+    'projectId' | 'worktreeId' | 'realPath' | 'content'
+  >,
+  host: FilesystemEntryMutationHost,
+): Promise<LegacyTextFileSaveResult> {
+  try {
+    return await pending;
+  } catch (error) {
+    if (readIpcOperationFailure(error)?.retry.kind !== 'same_idempotency_key')
+      throw error;
+    try {
+      const target = await textSaveTarget(host, save);
+      if (target) {
+        const confirmed = await confirmFilesystemFileWrite(host, {
+          ...target,
+          content: save.content,
+        });
+        if (confirmed) return confirmed;
+      }
+    } catch {
+      // An unreadable or replaced target cannot confirm a lost reply.
+    }
+    throw new FileSaveConflictError();
+  }
+}
+
 /** What the text save threw: a stale version as `FileSaveConflictError`. */
 export function toLegacyFileSaveError(error: unknown): unknown {
+  if (error instanceof EntryWriteUnavailable) return error;
   if (!(error instanceof CanopyOperationError)) return error;
   if (error.payload.code === 'worker.filesystem.file.revisionConflict')
     return new FileSaveConflictError();
   if (error.runtimeCause !== undefined) return error.runtimeCause;
-  return new Error(error.payload.message);
+  const legacy = new Error(error.payload.message);
+  return keepsOperationPayload(error.payload)
+    ? markIpcOperationPayload(legacy, error.payload)
+    : legacy;
 }
 
 /**
@@ -927,32 +1078,14 @@ export async function saveTextFileForLegacyIpc(
   host: FilesystemEntryMutationHost,
   save: LegacyTextFileSave,
   options: { caller: CanopyCallerDescriptor },
-): Promise<'written' | 'unrouted'> {
+): Promise<LegacyTextFileSaveResult> {
   try {
-    if (resolveWorktreeTargetIds(save.projectId, save.worktreeId) === null)
-      return 'unrouted';
-    const scope = { workspaceId: save.projectId, worktreeId: save.worktreeId };
-    let roots: readonly FilesystemEntryRoot[];
-    try {
-      roots = await host.roots(scope);
-    } catch {
-      // The legacy save never read the explorer's roots; a scope they can't
-      // be read for keeps its direct write instead of a new refusal.
-      return 'unrouted';
-    }
-    const route = await explorerRootForSave(roots, save.realPath);
-    if (!route) return 'unrouted';
-    // file.write's path check (the create shares it). On a real path inside
-    // the root it refuses only POSIX names with `\` or a drive-like first
-    // segment, which keep the direct write (CAN-4100 debt, case 7).
-    try {
-      normalizeFileCreatePath(route.relativePath, host.os);
-    } catch {
-      return 'unrouted';
-    }
+    const target = await textSaveTarget(host, save);
+    if (!target) return 'unrouted';
+    const { scope, ...route } = target;
     // A fresh key per call: the host retains no outcome to replay (CAN-4733).
     const idempotencyKey = randomUUID();
-    await heldTextSaveReservation().run(
+    const written = await heldTextSaveReservation().run(
       reservationKey(save.projectId, save.worktreeId),
       () =>
         dispatch(
@@ -968,7 +1101,11 @@ export async function saveTextFileForLegacyIpc(
           { caller: options.caller, metadata: { idempotencyKey } },
         ),
     );
-    return 'written';
+    // The worker captured this stamp on the open file under the lock.
+    return {
+      sizeBytes: written.sizeBytes,
+      modifiedAtMs: Date.parse(written.modifiedAt),
+    };
   } catch (error) {
     throw toLegacyFileSaveError(error);
   }

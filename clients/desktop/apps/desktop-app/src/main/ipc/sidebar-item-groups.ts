@@ -12,10 +12,8 @@ import { assertSidebarChangeAuthorized } from '../services/chat-dispatch-authori
 import { remoteBridgeCommitGuard } from '../remote-control/host/bridge-window';
 import { randomUUID } from 'node:crypto';
 import { CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core';
-import {
-  CanopyOperationError,
-  type CanopyInstructionOptions,
-} from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { type CanopyInstructionOptions } from '@canopy/core-runtime';
 import { validateId } from '../lib/validation';
 import { getActiveDesktopRuntime } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
@@ -203,6 +201,26 @@ const groupWrites = {
       ),
     );
   },
+  async moveGroup(
+    event: { readonly sender: { readonly id: number } },
+    request: unknown,
+  ): Promise<void> {
+    const options = commitOptions(event);
+    assertGroupIds(request);
+    const name = 'core.sidebar.group.move';
+    const parsed = CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS[
+      name
+    ].params.safeParse(groupParams(request));
+    if (!parsed.success) throw schemaRefusal(name);
+    await runWithSidebarGroupCommitOptions(options, () =>
+      preserveRuntimeCauseError(
+        getActiveDesktopRuntime().instruction(name, parsed.data, {
+          ...DESKTOP_SIDEBAR_CALL,
+          metadata: { idempotencyKey: randomUUID() },
+        }),
+      ),
+    );
+  },
 };
 
 /** Group collapse is not part of core.sidebar.group.update; it stays here. */
@@ -252,6 +270,6 @@ export function registerSidebarItemGroupHandlers(): void {
   );
   registerIpcHandler<[unknown], void>(
     IPC_CHANNELS.sidebarItemGroupsMoveGroup,
-    (_event, request) => sidebarItemGroupsService.moveGroup(request),
+    (event, request) => groupWrites.moveGroup(event, request),
   );
 }

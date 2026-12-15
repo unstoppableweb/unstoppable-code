@@ -1,8 +1,6 @@
 import {
   CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS,
   type CanopyCallerDescriptor,
-  type CoreSharedContainerForkParams,
-  type CoreSharedContainerForkResult,
   type CoreWorkspaceSourceChangesApplyParams,
   type CoreWorkspaceSourceChangesApplyResult,
   type CoreWorkspaceSourceRepoInitializeResult,
@@ -26,7 +24,7 @@ import {
 } from './source-composition-wire-errors';
 
 /*
- * The keyed source, composition, rename and fork lifecycles (W7b-4,
+ * The keyed source, composition and rename lifecycles (W7b-4,
  * CAN-5552) over a host port. Core admits the caller (Q8), maps the wire
  * request to the host's typed command and its failures to the pages' A7
  * codes; the host runs its existing lifecycle boundary, scopes receipts to
@@ -77,10 +75,6 @@ export interface CoreSourceCompositionHost {
     input: Input<CoreWorktreeBranchRenameParams>,
     call: CoreSourceCompositionCall,
   ): Promise<CoreWorktreeBranchRenameResult>;
-  fork(
-    input: Input<CoreSharedContainerForkParams>,
-    call: CoreSourceCompositionCall,
-  ): Promise<CoreSharedContainerForkResult>;
 }
 
 export type CoreSourceCompositionHandlers =
@@ -137,7 +131,7 @@ function cloudOnly(message: string): CoreLifecycleRefusedError {
   return new CoreLifecycleRefusedError('feature-unavailable', message);
 }
 
-/** The nine handlers over `host`; register them only where `host` runs. */
+/** The eight handlers over `host`; register them only where `host` runs. */
 export function createCoreSourceCompositionHandlers(
   host: CoreSourceCompositionHost,
 ): CoreSourceCompositionHandlers {
@@ -216,10 +210,6 @@ export function createCoreSourceCompositionHandlers(
     'core.worktree.branch.rename': (params, context) =>
       run('core.worktree.branch.rename', context, (wire) =>
         host.renameBranch(params, wire),
-      ),
-    'core.sharedContainer.fork': (params, context) =>
-      run('core.sharedContainer.fork', context, (wire) =>
-        host.fork(params, wire),
       ),
   };
 }

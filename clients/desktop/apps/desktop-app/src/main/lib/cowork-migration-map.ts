@@ -17,6 +17,10 @@ import { logMainProcessWarn } from './main-process-logging';
 import { getCoworkMigrationMapFilePath } from './paths';
 import { reportStartupStepFailure } from './startup-step';
 import { isErrnoException, isRecord } from './type-guards';
+import {
+  COWORK_HOME_WORKTREE_ID,
+  STANDALONE_CHAT_PROJECT_ID,
+} from '@canopy/protocol/chat-targets';
 
 export interface CoworkMigrationMapFile {
   version: 1;
@@ -312,6 +316,76 @@ export function resolveCoworkWorkspaceId(legacyOrWorkspaceId: string): string {
     getCoworkWorkspaceIdForLegacyChatProject(legacyOrWorkspaceId) ??
     legacyOrWorkspaceId
   );
+}
+
+/**
+ * CAN-9909 8a-H SC-2: the cowork workspace this id-map records for a legacy
+ * standalone-chat scope, else null (another scope, or a legacy id with no
+ * entry). The one lookup behind both the scope every forwarder sends
+ * ({@link canonicalDaemonChatScope}) and so of the owner of the scope's flush
+ * and deletion fences (daemon-chat-scope-route.ts `daemonServesChatScope`).
+ */
+export function mappedStandaloneCoworkWorkspaceId(scope: {
+  readonly projectId: string;
+  readonly worktreeId: string;
+}): string | null {
+  return scope.projectId === STANDALONE_CHAT_PROJECT_ID
+    ? getCoworkWorkspaceIdForLegacyChatProject(scope.worktreeId)
+    : null;
+}
+
+/**
+ * CAN-9909 8a-H SC-2 (Codex Run 3 I1): whether this id-map records
+ * `workspaceId` as a cowork workspace, the destination of a migrated legacy
+ * standalone-chat project. Lets the owner of a canonical cowork scope's flush
+ * and deletion fences (daemon-chat-scope-route.ts `daemonServesChatScope`) be
+ * decided before main's registry types the workspace, as its reads and queue
+ * writes already go to the daemon then.
+ */
+export function isCoworkWorkspaceIdInMigrationMap(
+  workspaceId: string,
+): boolean {
+  return Object.values(cachedIdMap).includes(workspaceId);
+}
+
+/**
+ * CAN-9909 8a-H SC-2: the chat scope core-daemon serves for this one. The
+ * legacy standalone-chat sentinel aliases its cowork workspace's `home` entry
+ * (`chat-scope-paths.ts`), so it is sent as `(coworkWorkspaceId, 'home')`
+ * from this id-map; the daemon refuses the alias and never reads the map.
+ * Every other scope is already canonical.
+ */
+export function canonicalDaemonChatScope<
+  Scope extends { readonly projectId: string; readonly worktreeId: string },
+>(scope: Scope): Scope {
+  if (scope.projectId !== STANDALONE_CHAT_PROJECT_ID) return scope;
+  return {
+    ...scope,
+    projectId: mappedStandaloneCoworkWorkspaceId(scope) ?? scope.worktreeId,
+    worktreeId: COWORK_HOME_WORKTREE_ID,
+  };
+}
+
+/**
+ * {@link canonicalDaemonChatScope} over a routed `{ workspaceId, worktreeId }`
+ * scope: what every Electron main forwarder sends to core-daemon. The same
+ * object when it is already canonical.
+ */
+export function canonicalDaemonRoutedChatScope<
+  Scope extends { readonly workspaceId: string; readonly worktreeId: string },
+>(scope: Scope): Scope {
+  const canonical = canonicalDaemonChatScope({
+    projectId: scope.workspaceId,
+    worktreeId: scope.worktreeId,
+  });
+  return canonical.projectId === scope.workspaceId &&
+    canonical.worktreeId === scope.worktreeId
+    ? scope
+    : {
+        ...scope,
+        workspaceId: canonical.projectId,
+        worktreeId: canonical.worktreeId,
+      };
 }
 
 /** @internal - exposed for testing only */

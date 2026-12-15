@@ -1,11 +1,20 @@
 import type { MessagePortMain } from 'electron';
-import type { VoiceModelStatus } from '@canopy/protocol/canopy-core';
+import type {
+  VoiceChatTarget,
+  VoiceModelStatus,
+} from '@canopy/protocol/canopy-core';
 import type {
   ReadAloudEvent,
+  ReadAloudFallbackReason,
   ReadAloudState,
 } from '@canopy/desktop-shared/voice-call/read-aloud';
-import type { TtsModelFiles } from '../voice-call/config';
+import type {
+  CloudTtsConfig,
+  LocalTtsFiles,
+  TtsModelFiles,
+} from '../voice-call/config';
 import type { SpeechWorker } from '../voice-call/speech-host';
+import type { SpeechWorkerCommand } from '../voice-call/speech-protocol';
 
 /** How often a first-use download's progress is read. */
 const PROGRESS_POLL_MS = 250;
@@ -30,9 +39,23 @@ export interface ReadAloudDeps {
   installModel(): Promise<VoiceModelStatus>;
   /** The verified voices' directory, or null when none is installed. */
   modelDirectory(): Promise<string | null>;
-  /** The chosen voice and speaking speed. */
-  voiceSettings(): Promise<{ readonly voice: string; readonly speed: number }>;
+  /**
+   * The chosen local voice and speaking speed, and the paid cloud voice when
+   * it is the effective choice (chosen and available now), else null.
+   */
+  voiceSettings(): Promise<{
+    readonly voice: string;
+    readonly speed: number;
+    readonly cloud: CloudTtsConfig | null;
+  }>;
   startWorker(files: TtsModelFiles): Promise<SpeechWorker>;
+  /** One session's cloud voice; see `cloud-speech-host.ts`. */
+  cloudSession(options: {
+    readonly config: CloudTtsConfig;
+    readonly chat: VoiceChatTarget | null;
+    readonly reply: (command: SpeechWorkerCommand) => void;
+    readonly onFallback: (reason: ReadAloudFallbackReason) => void;
+  }): ReadAloudCloudSession;
   newChannel(): { port1: MessagePortMain; port2: MessagePortMain };
   readonly timers: {
     setTimeout(callback: () => void, ms: number): NodeJS.Timeout;
@@ -42,12 +65,23 @@ export interface ReadAloudDeps {
   readonly idleMs?: number;
 }
 
+/** A session's cloud voice: answers the worker's `synthesize`. */
+export interface ReadAloudCloudSession {
+  synthesize(event: { id: string; epoch: number; text: string }): void;
+  close(): void;
+}
+
 interface Session {
   readonly owner: ReadAloudOwner;
   readonly sessionId: string;
+  readonly chat: VoiceChatTarget | null;
   readonly offGone: () => void;
   /** Set once its sentences went to the engine. */
   epoch: number | null;
+  /** The cloud voice, while the session speaks with it. */
+  cloud: ReadAloudCloudSession | null;
+  /** Whether it already told the window it switched to the free voice. */
+  noticed: boolean;
 }
 
 interface Engine {
@@ -56,7 +90,19 @@ interface Engine {
 }
 
 function engineKey(files: TtsModelFiles): string {
-  return JSON.stringify([files.root, files.voice, files.speed ?? 1]);
+  const local = (part: LocalTtsFiles | null): unknown[] | null =>
+    part === null ? null : [part.root, part.voice, part.speed ?? 1];
+  return JSON.stringify(
+    files.kind === 'local'
+      ? ['local', ...(local(files) ?? [])]
+      : [
+          'cloud',
+          files.modelId,
+          files.voiceId,
+          files.speed ?? 1,
+          local(files.local),
+        ],
+  );
 }
 
 /**
@@ -89,6 +135,7 @@ export class ReadAloudService {
     owner: ReadAloudOwner,
     sessionId: string,
     sentences: readonly string[],
+    chat: VoiceChatTarget | null = null,
   ): Promise<void> {
     if (!this.deps.enabled()) {
       owner.send({
@@ -104,22 +151,61 @@ export class ReadAloudService {
     const session: Session = {
       owner,
       sessionId,
+      chat,
       epoch: null,
+      cloud: null,
+      noticed: false,
       offGone: owner.onGone(() => this.end(session, { state: 'stopped' })),
     };
     this.session = session;
 
-    const root = await this.ensureModel(session).catch(() => {
-      this.end(session, { state: 'failed', reason: 'download_failed' });
-      return null;
-    });
-    if (root === null || !this.current(session)) return;
+    // The engine choice is fixed here: a preference change or a sign-out
+    // during the session applies to the next one.
+    let settings: Awaited<ReturnType<ReadAloudDeps['voiceSettings']>>;
+    try {
+      settings = await this.deps.voiceSettings();
+    } catch {
+      this.end(session, { state: 'failed', reason: 'engine_failed' });
+      return;
+    }
+    if (!this.current(session)) return;
+
+    let files: TtsModelFiles;
+    if (settings.cloud !== null) {
+      // The cloud voice needs no download first; the free voice falls back
+      // with the installed files, or downloads them on a fallback.
+      const root = await this.deps.modelDirectory().catch(() => null);
+      if (!this.current(session)) return;
+      files = {
+        ...settings.cloud,
+        local:
+          root === null
+            ? null
+            : {
+                kind: 'local',
+                root,
+                voice: settings.voice,
+                speed: settings.speed,
+              },
+      };
+    } else {
+      const root = await this.ensureModel(session).catch(() => {
+        this.end(session, { state: 'failed', reason: 'download_failed' });
+        return null;
+      });
+      if (root === null || !this.current(session)) return;
+      files = {
+        kind: 'local',
+        root,
+        voice: settings.voice,
+        speed: settings.speed,
+      };
+    }
 
     this.emit(session, { state: 'loading' });
     let worker: SpeechWorker;
     try {
-      const settings = await this.deps.voiceSettings();
-      worker = await this.ensureEngine({ root, ...settings });
+      worker = await this.ensureEngine(files);
     } catch {
       this.end(session, { state: 'failed', reason: 'engine_failed' });
       return;
@@ -127,6 +213,16 @@ export class ReadAloudService {
     if (!this.current(session)) return;
 
     try {
+      if (files.kind === 'cloud') {
+        const config = files;
+        session.cloud = this.deps.cloudSession({
+          config,
+          chat,
+          reply: (command) => worker.post(command),
+          onFallback: (reason) =>
+            this.fellBack(session, worker, config, settings, reason),
+        });
+      }
       const { port1, port2 } = this.deps.newChannel();
       worker.transfer({ type: 'output', paced: true }, port1);
       owner.send({ type: 'port', sessionId }, port2);
@@ -176,6 +272,49 @@ export class ReadAloudService {
     return this.session === session;
   }
 
+  /**
+   * The session switched to the free voice: tell the window once, and when
+   * the free voice's files are missing, download them as a first read
+   * aloud does and hand them to the engine.
+   */
+  private fellBack(
+    session: Session,
+    worker: SpeechWorker,
+    config: CloudTtsConfig,
+    settings: { readonly voice: string; readonly speed: number },
+    reason: ReadAloudFallbackReason,
+  ): void {
+    if (!this.current(session)) return;
+    if (!session.noticed) {
+      session.noticed = true;
+      session.owner.send({
+        type: 'notice',
+        sessionId: session.sessionId,
+        notice: 'cloud_voice_fallback',
+        reason,
+      });
+    }
+    if (config.local !== null) return;
+    void this.ensureModel(session)
+      .catch(() => {
+        this.end(session, { state: 'failed', reason: 'download_failed' });
+        return null;
+      })
+      .then((root) => {
+        if (root === null || !this.current(session)) return;
+        worker.post({
+          type: 'local-voices',
+          tts: {
+            kind: 'local',
+            root,
+            voice: settings.voice,
+            speed: settings.speed,
+          },
+        });
+        this.emit(session, { state: 'playing' });
+      });
+  }
+
   private emit(session: Session, state: ReadAloudState): void {
     if (this.current(session))
       session.owner.send({
@@ -191,6 +330,8 @@ export class ReadAloudService {
     this.emit(session, last);
     this.session = null;
     session.offGone();
+    session.cloud?.close();
+    session.cloud = null;
     if (session.epoch !== null && this.engine) {
       // Drops whatever it was still synthesizing for the session.
       this.epoch += 1;
@@ -275,6 +416,18 @@ export class ReadAloudService {
     worker.then(
       (started) => {
         started.onEvent((event) => {
+          if (event.type === 'synthesize') {
+            // To the live session of that epoch; any other is dropped (the
+            // worker cancelled it already).
+            const session = this.session;
+            if (
+              this.engine === engine &&
+              session?.epoch === event.epoch &&
+              session.cloud !== null
+            )
+              session.cloud.synthesize(event);
+            return;
+          }
           if (event.type !== 'error') return;
           // The worker still sends the window an empty `end` for a sentence
           // it couldn't synthesize, so the reply skips it and keeps going.

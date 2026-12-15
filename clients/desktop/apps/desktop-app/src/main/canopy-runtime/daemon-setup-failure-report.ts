@@ -4,19 +4,21 @@ import {
   canopyLaunchDetails,
 } from '@canopy/core-client/node';
 import { LocalAuthorityIdentityError } from '@canopy/core-platform';
-import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import { createAppError } from '@canopy/protocol/app-errors';
+import type { ElectronDaemonSetupPhase } from './electron-daemon-connection';
 
 /**
  * The allowlisted app-error source for a failed daemon setup:
  * `daemon.<reason>[.<refusal | claim cause | privacy cause | native stage |
- * root cause>][.holder_<guard holder>][.exit_<n>][.<SIGNAL>][.<ERRNO>]`. Every
- * token is a closed value, so no message, path, SID or native diagnostic can
- * reach telemetry.
+ * root cause>][.holder_<guard holder>][.exit_<n>][.<SIGNAL>][.<ERRNO>]
+ * [.setup_<timeout phase>]`. Every token is a closed value, so no message,
+ * path, SID or native diagnostic can reach telemetry.
  */
 export function daemonSetupFailureSource(
   error: unknown,
   reason: BackgroundServiceUnreachableReason,
+  timeoutPhase?: ElectronDaemonSetupPhase,
 ): string {
   const { errno, exitCode, signal, nativeStage, cause, guardHolder, privacy } =
     canopyLaunchDetails(error);
@@ -31,6 +33,7 @@ export function daemonSetupFailureSource(
     exitCode === undefined ? undefined : `exit_${exitCode}`,
     signal,
     errno,
+    timeoutPhase && `setup_${timeoutPhase}`,
   ]
     .filter((token) => token !== undefined)
     .join('.');
@@ -40,14 +43,44 @@ export function daemonSetupFailureSource(
 export function reportDaemonSetupFailure(
   error: unknown,
   reason: BackgroundServiceUnreachableReason,
+  timeoutPhase?: ElectronDaemonSetupPhase,
 ): void {
   try {
     reportMainAppError(
       createAppError('external.service_unavailable', {
-        source: daemonSetupFailureSource(error, reason),
+        source: daemonSetupFailureSource(error, reason, timeoutPhase),
       }),
     );
   } catch {
     // Reporting never changes the failure the caller handles.
   }
+}
+
+/** Connection setup failure sources reported since a lease was last active. */
+const reportedConnectionSources = new Set<string>();
+
+/**
+ * CAN-10106: a connection setup failure, reported once per source until a
+ * lease is active again. Automatic retries against a stalled daemon then send
+ * one report for each way it fails, not one every few minutes.
+ */
+export function reportDaemonConnectionSetupFailure(
+  error: unknown,
+  reason: BackgroundServiceUnreachableReason,
+  timeoutPhase?: ElectronDaemonSetupPhase,
+): void {
+  let source: string;
+  try {
+    source = daemonSetupFailureSource(error, reason, timeoutPhase);
+  } catch {
+    return;
+  }
+  if (reportedConnectionSources.has(source)) return;
+  reportedConnectionSources.add(source);
+  reportDaemonSetupFailure(error, reason, timeoutPhase);
+}
+
+/** A lease is active: the next failure of any source is new again. */
+export function noteDaemonConnectionLeaseActive(): void {
+  reportedConnectionSources.clear();
 }

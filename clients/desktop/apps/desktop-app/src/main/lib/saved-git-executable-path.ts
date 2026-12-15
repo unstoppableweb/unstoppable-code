@@ -1,5 +1,4 @@
-import { stat } from 'node:fs/promises';
-import { getPreferencesFilePath } from './paths';
+import { statPreferencesFile } from './preferences-store';
 
 /*
  * The saved Git path that spawn-time resolution checks on every Linux Git
@@ -26,7 +25,7 @@ function bigintField(value: object, key: string): bigint | undefined {
 async function preferencesFileIdentity(now: number): Promise<string | null> {
   let stats: unknown;
   try {
-    stats = await stat(getPreferencesFilePath(), { bigint: true });
+    stats = await statPreferencesFile();
   } catch {
     return null;
   }

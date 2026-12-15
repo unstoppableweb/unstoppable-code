@@ -545,10 +545,17 @@ export function createDesktopSkillCatalogHost(
     },
 
     async remove(ref) {
-      const { service, refreshInventory } = await guard(ref, 'remove');
+      const { service, context, refreshInventory } = await guard(ref, 'remove');
+      const localId = `${ref.sourceId}/${ref.skillName}`;
       succeeded(
         await call('remove', () =>
-          service.removeSkillForContext(ref.sourceId, ref.skillName),
+          // Checked again after the uninstall reads the folder, before it commits.
+          service.removeSkillForContext(
+            ref.sourceId,
+            ref.skillName,
+            undefined,
+            () => context.assertStoredSkillContext(localId),
+          ),
         ),
         'remove',
       );

@@ -1,8 +1,6 @@
 import {
   MAX_SHARED_ARTIFACT_AUTOMATION_LABEL_LENGTH,
-  SHARED_ARTIFACT_AUTO_UPDATE_FAILURE_CODES,
   SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED,
-  type SharedArtifactAutoUpdateFailureCode,
 } from '@canopy/protocol/shared-artifacts';
 import type { SharedArtifactRepublishGrant } from '@canopy/protocol/canopy-core';
 import type {
@@ -44,14 +42,6 @@ export interface ArtifactRepublishGrantDeps {
     account: SharedArtifactAccount,
   ) => SharedArtifactHostedClient;
   /**
-   * Why the workflow a bound automation runs can't hold a grant from the
-   * editor: an agent last wrote it, or its authorship can't be read. Null
-   * when the person's save stands.
-   */
-  readonly workflowAuthorshipRefusal: (
-    activity: Pick<ScheduledActivity, 'action'>,
-  ) => Promise<WorkflowAuthorshipRefusal | null>;
-  /**
    * The digest of the stored content of the user workflow `activity` runs,
    * recorded on the binding it gets (CAN-8220); undefined for an action
    * that runs no workflow, or content that can't be read.
@@ -65,15 +55,6 @@ export const DEFAULT_ARTIFACT_REPUBLISH_GRANT_DEPS: ArtifactRepublishGrantDeps =
   {
     requireAccount: requireSharedArtifactAccount,
     client: (account) => createSharedArtifactHostedClient(account.credentials),
-    workflowAuthorshipRefusal: async (activity) => {
-      const { isPipelineLocalMetadataReadable, readPipelineLocalMetadata } =
-        await import('../pipelines/pipeline-local-metadata-store');
-      return workflowAuthorshipRefusal(
-        activity,
-        isPipelineLocalMetadataReadable(),
-        readPipelineLocalMetadata,
-      );
-    },
     workflowContentHash: async ({ action }) => {
       if (action.type !== 'worktree_pipeline') return undefined;
       const { userPipelineContentHash } =
@@ -81,114 +62,6 @@ export const DEFAULT_ARTIFACT_REPUBLISH_GRANT_DEPS: ArtifactRepublishGrantDeps =
       return userPipelineContentHash(action.pipelineId) ?? undefined;
     },
   };
-
-/** The CAN-7228 authorship markers a workflow's local metadata holds. */
-export interface WorkflowAuthorshipMarkers {
-  readonly agentAuthor?: unknown;
-  readonly personAuthoredAt?: string;
-  /** The digest of the content the person saved at `personAuthoredAt`. */
-  readonly personAuthoredContentHash?: string;
-}
-
-/** Why a workflow's authorship refuses a grant: the editor's failure codes. */
-type WorkflowAuthorshipRefusal = SharedArtifactAutoUpdateFailureCode;
-
-type ReadWorkflowAuthorship = (locator: {
-  type: 'stored';
-  source: 'user';
-  value: string;
-}) => WorkflowAuthorshipMarkers;
-
-/** The digest of a user workflow's stored content, or null when unreadable. */
-type ReadWorkflowContentHash = (pipelineId: string) => string | null;
-
-/**
- * Why the user workflow a bound automation runs can't be trusted as the
- * person's setup, or null when it can: an agent's write records its marker
- * and clears the person's, and a person's later save records theirs again.
- * Any agent marker refuses, even beside a person's stamp, as
- * `personTakeoverHolds` reads them (CAN-8220). An unreadable metadata store
- * is no proof either way, so it refuses too (fail closed), under its own
- * code so the editor can say so. Actions that run no user workflow answer
- * null; eligibility already refuses every other workflow source.
- */
-export function workflowAuthorshipRefusal(
-  activity: Pick<ScheduledActivity, 'action'>,
-  metadataReadable: boolean,
-  readMetadata: ReadWorkflowAuthorship,
-): WorkflowAuthorshipRefusal | null {
-  const { action } = activity;
-  if (action.type !== 'worktree_pipeline') return null;
-  return markerRefusal(metadataReadable, () =>
-    readMetadata(userWorkflowLocator(action.pipelineId)),
-  ).refusal;
-}
-
-/**
- * Whether the republish port refuses a bound automation's run for the
- * workflow it runs (CAN-8220): its markers refuse it, or its stored content
- * is neither what the person bound (`workflowContentHash`) nor what they
- * last saved in the editor (`personAuthoredContentHash`). A write that left
- * no marker, such as an edit of the file on disk, therefore ends the grant
- * until the person saves the workflow or the automation's choice again.
- * Content that can't be read refuses (fail closed); a binding made before
- * the snapshot holds only for the person's last save.
- */
-export function isWorkflowRefusedForRun(
-  activity: Pick<ScheduledActivity, 'action' | 'artifactRepublish'>,
-  metadataReadable: boolean,
-  readMetadata: ReadWorkflowAuthorship,
-  readContentHash: ReadWorkflowContentHash,
-): boolean {
-  const { action } = activity;
-  if (action.type !== 'worktree_pipeline') return false;
-  const { refusal, markers } = markerRefusal(metadataReadable, () =>
-    readMetadata(userWorkflowLocator(action.pipelineId)),
-  );
-  if (refusal !== null) return true;
-  const current = readContentHash(action.pipelineId);
-  if (current === null) return true;
-  return (
-    activity.artifactRepublish?.workflowContentHash !== current &&
-    markers.personAuthoredContentHash !== current
-  );
-}
-
-function userWorkflowLocator(pipelineId: string): {
-  type: 'stored';
-  source: 'user';
-  value: string;
-} {
-  return { type: 'stored', source: 'user', value: pipelineId };
-}
-
-/**
- * The refusal a user workflow's markers give, read once, with the markers.
- * An unreadable store refuses without reading; any agent marker refuses,
- * even beside a person's stamp.
- */
-function markerRefusal(
-  metadataReadable: boolean,
-  read: () => WorkflowAuthorshipMarkers,
-): {
-  readonly refusal: WorkflowAuthorshipRefusal | null;
-  readonly markers: WorkflowAuthorshipMarkers;
-} {
-  if (!metadataReadable)
-    return {
-      refusal:
-        SHARED_ARTIFACT_AUTO_UPDATE_FAILURE_CODES.workflowAuthorshipUnreadable,
-      markers: {},
-    };
-  const markers = read();
-  return {
-    refusal:
-      markers.agentAuthor !== undefined
-        ? SHARED_ARTIFACT_AUTO_UPDATE_FAILURE_CODES.workflowAgentWritten
-        : null,
-    markers,
-  };
-}
 
 /**
  * Actions whose runs can republish: the native chat automations and the
@@ -205,9 +78,8 @@ const ELIGIBLE_ACTION_TYPES: ReadonlySet<string> = new Set([
 /**
  * Whether `activity` may hold a binding: a local automation of an eligible
  * kind. A workflow automation qualifies only for a workflow saved in this
- * app (`pipelineSource: 'user'`), the one source whose authorship markers
- * say who last wrote it; a project pipeline is a file any agent in the
- * worktree can rewrite unmarked, and shared, curated and bundled workflows
+ * app (`pipelineSource: 'user'`), whose content main stores; a project
+ * pipeline is a repository file, and shared, curated and bundled workflows
  * are written elsewhere.
  */
 export function isArtifactRepublishEligible(

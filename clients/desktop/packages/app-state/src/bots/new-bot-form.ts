@@ -5,6 +5,7 @@ import {
   type BotStarterTemplateId,
 } from '@canopy/app-core/bots';
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
+import { botNameTaken } from '@canopy/protocol/ui-labels';
 import {
   BOT_DESCRIPTION_MAX_LENGTH,
   BOT_NAME_MAX_LENGTH,
@@ -104,24 +105,23 @@ export function newBotInstructions(draft: NewBotDraft): string {
   return draft.instructions ?? newBotTemplateInstructions(draft);
 }
 
-/** Case-insensitive, as the registry compares names. */
-function nameKey(name: string): string {
-  return name.trim().toLocaleLowerCase();
-}
-
+/**
+ * `bots` are the Bots whose names count; `botId` is the Bot being edited,
+ * when it is among them (its own names are never taken, CAN-10062).
+ */
 export function validateNewBotDraft(
   draft: NewBotDraft,
   bots: readonly BotRecord[],
+  botId?: string,
 ): NewBotValidation {
   const name = draft.name.trim();
-  const key = nameKey(name);
   return {
     name:
       name === ''
         ? 'required'
         : name.length > BOT_NAME_MAX_LENGTH
           ? 'too_long'
-          : bots.some((bot) => nameKey(bot.name) === key)
+          : botNameTaken(name, botId, bots)
             ? 'taken'
             : null,
     description: /[\r\n]/.test(draft.description)
@@ -134,6 +134,29 @@ export function validateNewBotDraft(
         ? 'too_long'
         : null,
   };
+}
+
+/**
+ * `base` made free by `validateNewBotDraft`'s name rule (CAN-9782): `base`
+ * itself when free, else the first free "<base> 2", "<base> 3", …, with
+ * `base` cut so the name stays within `BOT_NAME_MAX_LENGTH`. A blank base
+ * stays blank, which the form shows as required. The `bots.length + 1`
+ * suffixed names all differ, so at least one of them is free.
+ */
+export function freeNewBotName(
+  base: string,
+  bots: readonly BotRecord[],
+): string {
+  const name = base.trim().slice(0, BOT_NAME_MAX_LENGTH).trim();
+  const isTaken = (candidate: string): boolean =>
+    botNameTaken(candidate, undefined, bots);
+  if (name === '' || !isTaken(name)) return name;
+  for (let n = 2; n <= bots.length + 2; n += 1) {
+    const suffix = ` ${n}`;
+    const free = `${name.slice(0, BOT_NAME_MAX_LENGTH - suffix.length).trimEnd()}${suffix}`;
+    if (!isTaken(free)) return free;
+  }
+  return name;
 }
 
 export function isNewBotDraftValid(validation: NewBotValidation): boolean {

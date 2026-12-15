@@ -66,7 +66,7 @@ export class EchoGuard {
    * with that echo ("two plus two is four, stop, tell me a joke"), which is
    * dropped. The heard words are lined up with what the call said, in
    * order; the echo ends where they stop following it, so a person who
-   * repeats the call's words ("should I send it" ... "yes, send it") keeps
+   * repeats the call's words ("should I go ahead" ... "yes, go ahead") keeps
    * them.
    */
   withoutLeadingEcho(heard: string): string {

@@ -104,7 +104,8 @@ export {
   inspectPreferencesPayload,
   DESKTOP_PREFERENCES_CODEC,
 } from './desktop-preferences-codec';
-export { DOMAIN_PREFERENCES_RECORD_CODEC } from './record-codec';
+// The daemon's preferences record codec is `./record-codec`, so Electron main,
+// which never reads that record, does not load it through this entry.
 export {
   installPreferencesNormalizationEnvironment,
   preferencesNormalizationEnvironment,

@@ -7,12 +7,14 @@ import { logMainProcessInfo } from '../lib/main-process-logging';
 import {
   isRemoteBridgeSender,
   remoteBridgeCommitGuard,
+  remoteBridgeControllerKind,
   resolveRemoteBridgeSender,
 } from '../remote-control/host/bridge-window';
 import { VoiceCall, type CallOwner } from '../voice-call/call';
 import {
   resolveVoiceCallConfig,
   type AsrModelFiles,
+  type LocalTtsFiles,
   type TtsModelFiles,
   type VoiceCallConfig,
 } from '../voice-call/config';
@@ -25,7 +27,7 @@ import {
 import { phoneVoiceCallsEnabled } from '../voice/voice-features';
 import { phoneCallCaller, voiceModeCaller } from '../voice/voice-mode-caller';
 import { voiceChatWritable } from '../voice/voice-agent-host';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type {
   CanopyCallerDescriptor,
   DictationModelStatus,
@@ -56,6 +58,10 @@ import { getFeatureFlagService } from '../feature-flags';
 import { subscribeCanopyCloudAccountChanges } from '../lib/canopy-cloud-account-store';
 import { VoiceCallService, type ReplyModel } from '../voice-call/service';
 import { startSpeechEngines } from '../voice-call/speech-host';
+import {
+  createCloudSpeechSession,
+  effectiveCloudTts,
+} from '../voice-call/cloud-speech-host';
 import { requestMicrophoneAccess } from '../voice/preload-bridge';
 import { sendToWebContents } from '../lib/web-contents-send';
 import { registerIpcHandler } from './register';
@@ -92,7 +98,9 @@ async function replyModel(): Promise<ReplyModel | null> {
 /**
  * The managed speech models (CAN-8467): the verified recognition model, and
  * the verified voices in the chosen voice and speed. Null where one is not
- * installed; Settings → Voice downloads them.
+ * installed; Settings → Voice downloads them. With the paid cloud voice
+ * chosen and available, synthesis speaks with it, the installed voices
+ * standing by for a fallback: calls still need them up front.
  */
 async function installedModels(): Promise<{
   asr: AsrModelFiles | null;
@@ -103,17 +111,22 @@ async function installedModels(): Promise<{
     resolveInstalledVoiceModel(),
     readPreferencesFile(),
   ]);
+  const local: LocalTtsFiles | null = voices
+    ? {
+        kind: 'local',
+        root: voices,
+        voice: resolveVoiceId(preferences.voiceReadAloudVoice),
+        ...(preferences.voiceSpeakingSpeed !== undefined
+          ? { speed: preferences.voiceSpeakingSpeed }
+          : {}),
+      }
+    : null;
   return {
     asr,
-    tts: voices
-      ? {
-          root: voices,
-          voice: resolveVoiceId(preferences.voiceReadAloudVoice),
-          ...(preferences.voiceSpeakingSpeed !== undefined
-            ? { speed: preferences.voiceSpeakingSpeed }
-            : {}),
-        }
-      : null,
+    tts:
+      local === null
+        ? null
+        : ((await effectiveCloudTts(preferences, local)) ?? local),
   };
 }
 
@@ -298,6 +311,7 @@ function createService(): VoiceCallService {
         target,
         openMedia: openVoiceMediaWindow,
         startSpeech: startSpeechEngines,
+        cloudSpeech: createCloudSpeechSession,
         newId,
         timers,
         log: (message, fields): void =>
@@ -328,9 +342,11 @@ export function ownerFor(
   sender: WebContents,
   controllerDeviceId: string,
   isAuthorized: () => boolean,
+  greets: boolean,
 ): CallOwner {
   return {
     controllerDeviceId,
+    greets,
     bridgeId: sender.id,
     // The bridge forwards what main sends it to its own session only. Only
     // `sendToWebContents` reaches the bridge's push path: a raw `send` goes to
@@ -350,6 +366,8 @@ function localOwnerFor(sender: WebContents): CallOwner {
   return {
     controllerDeviceId: 'this-computer',
     bridgeId: sender.id,
+    // Voice mode opens quietly (it starts through `local-started`).
+    greets: false,
     push: (event: VoiceCallEvent): void => {
       if (!sender.isDestroyed())
         sender.send(IPC_CHANNELS.voiceCallLocalEvent, event);
@@ -384,7 +402,16 @@ export function registerVoiceCallHandlers(): void {
           'Voice calls come only from a paired phone or web Remote Control.',
         );
       return voiceCalls().handle(
-        ownerFor(event.sender, controllerDeviceId, isAuthorized),
+        ownerFor(
+          event.sender,
+          controllerDeviceId,
+          isAuthorized,
+          // Web Remote Control's voice mode opens quietly, as this
+          // computer's voice mode does. Every other caller is a phone, which
+          // keeps its greeting even when its pairing predates device kinds
+          // and reads as another kind.
+          remoteBridgeControllerKind(event.sender) !== 'browser',
+        ),
         request,
       );
     },

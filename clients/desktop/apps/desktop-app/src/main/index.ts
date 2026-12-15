@@ -2,6 +2,7 @@ import './lifecycle/build-storage-startup';
 // Must stay before every import that can open a connection (local-only
 // builds only; docs/local-only-build.md).
 import './local-only/install-egress-guard';
+import { startHeapGuard } from './lib/heap-guard';
 import {
   isWorkflowScopedMessageBlocked,
   setWorkflowScopeSelectedOwnerReader,
@@ -10,13 +11,13 @@ import { setChatRunningTurnReader } from './pipeline-editor/editor-turns';
 import { setOutboundMessageGate } from './lib/web-contents-send';
 import { prepareCanopySecureStorage } from '@canopy/desktop-shared/node/build-storage-startup';
 import { startWorkEntryAutoDeleteScheduler } from './lib/work-entry-auto-delete';
-import { windowAgentInterfacePort } from './agents/agent-interface-port';
+import { windowAgentInterfacePort } from './agent-host-adapters/window-agent-interface-port';
 import { reportStartupStepFailure, runStartupStep } from './lib/startup-step';
 import { replayHookChatPlaceholders } from './lib/hook-chat-placeholders';
 import { BRAND } from '@canopy/brand/current';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type { TurnBinding } from '@canopy/protocol/canopy-core';
-import type { TurnLifecycleProvider } from './agents/provider-turn-lifecycle';
+import type { TurnLifecycleProvider } from '@canopy/core-runtime/node/agent/session';
 import {
   deliverWatcherMessageToChat,
   type WatcherChatDelivery,
@@ -45,10 +46,7 @@ import {
 } from 'electron';
 import { existsSync } from 'fs';
 import { stat } from 'node:fs/promises';
-import {
-  COWORK_HOME_WORKTREE_ID,
-  SHARED_CONTAINER_VIEWER_PROJECT_ID,
-} from '@canopy/desktop-shared/types';
+import { COWORK_HOME_WORKTREE_ID } from '@canopy/desktop-shared/types';
 import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'path';
 import { advertiseWindowsDefaultBrowserCapabilities } from './browser/windows-default-browser-capabilities';
@@ -65,6 +63,18 @@ import {
   registerBotProposalHandlers,
 } from './ipc/bot-proposals';
 import { isBotsExperimentEnabled } from './bots/gate';
+import { isBotModesEnabled } from './bots/bot-modes-rollout';
+import { registerBotDecisionOverrideHandler } from './ipc/bot-decision-override';
+import {
+  disposeDaemonBotsRoute,
+  getLegacyTaskMigrationInDaemon,
+  listLegacyTaskMigrationsInDaemon,
+  notifyBotDeliveriesStartupUnlocked,
+  readBotAlwaysAllow,
+  registerDaemonBotOwnerHandler,
+  runLegacyTaskMigrationInDaemon,
+  setBotAlwaysAllow,
+} from './lib/daemon-bots-route';
 import {
   createBotAsPerson,
   registerBotCreateHandler,
@@ -72,10 +82,12 @@ import {
 } from './ipc/bot-create';
 import { registerLegacyTaskMigrationHandler } from './ipc/bot-legacy-task-migration';
 import { registerBotSettingsHandlers } from './ipc/bot-settings';
+import { registerBotAvatarGenerationHandlers } from './ipc/bot-avatar-generation';
+import { registerBotShareFixHandler } from './ipc/bot-share-fix';
 import {
   registerBotShareHandlers,
   registerBotShareImportHandlers,
-} from './ipc/bot-share';
+} from './ipc/bot-share-lazy';
 import {
   botShareClient,
   botShareWebUrl,
@@ -83,21 +95,16 @@ import {
 } from './bots/share/bot-share-client';
 import type { SharedBotImporter } from './bots/share/import-shared-bot';
 import {
-  getBotProposalNoticeDelivery,
-  getBotProposalService,
-  readBotProposalProjectNames,
-} from './bots/proposals-host';
-import { buildBotProposalView } from './bots/proposal-view';
-import { readVisibleBots } from './bots/visibility';
-import {
   admitBotWindowTarget,
   botWindowLayout,
   botWindowNewEntryPlacement,
   botWindowSelectionProjectId,
   resolveBotWindowChat,
+  showsCustomBotAfterRequest,
 } from './bots/bot-window-target';
 import {
   createDesktopRuntime,
+  installDesktopAgentSessionRuntime,
   type DesktopCanopyDispatcher,
 } from './canopy-runtime/desktop-runtime';
 import { createDesktopW5CachedWorkspaceServices } from './canopy-runtime/w5-cached-workspace-services';
@@ -110,6 +117,7 @@ import {
   getDesktopDaemonGitRoute,
 } from './canopy-runtime/electron-daemon-git-access';
 import {
+  abortLifecycleGitWrites,
   desktopGitWriteDispatcher,
   settleDaemonGitWrites,
 } from './canopy-runtime/electron-daemon-git-write-access';
@@ -118,9 +126,15 @@ import {
   settleDaemonHookPauses,
 } from './canopy-runtime/electron-daemon-hook-pause-access';
 import {
+  registerDesktopDaemonBranchRenameRoute,
+  settleDaemonBranchRenames,
+} from './canopy-runtime/electron-daemon-branch-rename-access';
+import {
   registerDesktopDaemonHookSettingsRoute,
   settleDaemonHookSettingsSaves,
 } from './canopy-runtime/electron-daemon-hook-settings-access';
+import { registerDesktopDaemonOperationListRoute } from './canopy-runtime/electron-daemon-operation-access';
+import { registerDesktopDaemonPullRequestWriteRoute } from './canopy-runtime/electron-daemon-pull-request-write-access';
 import {
   disposeElectronDaemonFiles,
   getDesktopDaemonFilesRoute,
@@ -146,42 +160,31 @@ import {
   handleOrgProjectDeepLink,
   setOrgProjectDeepLinkSender,
 } from './deep-link/org-project-deep-link-host';
+import { resolveDeepLinkSchemes } from './deep-link/deep-link-schemes';
 import { registerAllIpcHandlers } from './ipc';
 import { setApprovalOwnerResolver } from './ipc/approvals';
 import { RENDERER_RELAY_GRANTS } from './ipc/canopy-core-relay';
-import {
-  addLedgerEntryForE2e,
-  handBackLedgerEntryForE2e,
-  pausePipelineAgentForE2e,
-  resumePipelineExecutionForE2e,
-  updateLedgerEntryForE2e,
-} from './ledger/e2e-ledger-seeder';
 import { pinIsolateSandboxedIframes } from './lib/chromium-feature-switches';
+import { runStartupCrashDumpSweepWithDeps } from './observability/startup-crash-dump-sweep';
 import { bindConfiguredPromptFilesystemDispatcher } from './lib/configured-prompt-resolution';
-import {
-  armE2eClaudeQueryPrelude,
-  readE2eClaudeQueryPreludeState,
-  resetE2eClaudeQueryPreludes,
-} from './lib/e2e-claude-query-prelude';
-import {
-  captureBrowserBoundary,
-  observeBrowserCreate,
-  observeLoadedTaskReset,
-  observeProfileOperations,
-} from './lib/e2e-profile-operation-diagnostics';
-import { markE2eStartup } from './lib/e2e-startup-marks';
 import {
   attachEditableContextMenu,
   attachEditableContextMenuToContents,
 } from './lib/editable-context-menu';
 import {
+  isRecord,
+  getErrorCode,
+  getErrorSyscall,
+} from './lib/error-properties';
+import {
   attachLinkContextMenu,
   attachLinkContextMenuToContents,
-  isLinkBrowserTargetAvailable,
   setLinkBrowserTargetAvailable,
-  shouldOfferOpenInBrowser,
-  type LinkContextMenuDeps,
 } from './lib/link-context-menu';
+import {
+  createLinkContextMenuDeps,
+  type LinkContextMenuDeps,
+} from './lib/link-context-menu-deps';
 import {
   drainMainProcessLogging,
   drainMainProcessLoggingBestEffort,
@@ -203,6 +206,7 @@ import {
 } from './lib/renderer-pages';
 import { configureLinuxSecureStorage } from './lib/secure-storage-policy';
 import { configureLinuxDesktopIdentity } from './lib/linux-desktop-identity';
+import { resolveAppIconPath } from './lib/app-icon-path';
 import { isAllowedMainWindowFrameNavigation } from './lib/subframe-navigation-guard';
 import {
   getUiAutomationWindowWebPreferences,
@@ -223,6 +227,7 @@ import { broadcastPipelineExecutionEvent } from './pipelines/pipeline-execution-
 import { pauseAllActivePipelineExecutions } from './pipelines/pipeline-execution-registry';
 import { checkpointPipelinesThroughLocalWorker } from './pipelines/pipeline-worker-dispatch';
 import { startPipelineTransientRetries } from './pipelines/transient-retry-startup';
+import { initializeLiveShare } from './live-share';
 import {
   flushRemoteWebPreviewConsent,
   getRemoteControlRuntime,
@@ -248,6 +253,7 @@ import {
 } from './renderer-origin/renderer-origin-migration';
 import { shutdownCloneJobs } from './services/clone-jobs-host';
 import { installSplitLockKeyResolver } from './services/split-lock-keys';
+import { beginDaemonOwnerQuit } from './canopy-runtime/electron-daemon-owner';
 import { installSplitLockFencePublisher } from './canopy-runtime/daemon-split-lock-fences';
 import { getForeignActivityCarryoverService } from './services/foreign-activity-carryover-service';
 import {
@@ -270,10 +276,7 @@ import {
   createMainCrashDeliveryReceipts,
   createForeignCrashDumpFilter,
   flushDesktopInstrumentation,
-  initializePostHogMain,
-  suspendPostHogMain,
 } from '@canopy/desktop-instrumentation/electron/main';
-import { getPostHogEmailDomain } from '@canopy/desktop-instrumentation/posthog-account';
 import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
 import { isGuestAccount } from '@canopy/desktop-shared/lib/guest-account';
 import {
@@ -301,12 +304,14 @@ import {
   CLIENT_FEATURE_FLAGS,
   IPC_CHANNELS,
   appAdvisorInitialLayoutArgument,
+  appAdvisorWindowCommandKeepsShownBot,
   clampAppAdvisorFloatingSize,
   type AppAdvisorDockResult,
   type AppAdvisorFloatingSize,
   type AppAdvisorSelectChatCommand,
   type AppAdvisorSelectEntryCommand,
   type AppAdvisorNewEntryCommand,
+  type AppAdvisorOpenArchivedOverviewCommand,
   type AppAdvisorWindowCloseResult,
   type AppAdvisorWindowCommand,
   type AppAdvisorWindowLayout,
@@ -316,12 +321,14 @@ import {
   type ChatWindowCommand,
   type PersistedPendingQuestion,
   type PreferencesData,
-  type WindowBounds,
 } from '@canopy/desktop-shared/types';
+import { saveWindowStateWithWriter } from './lib/window-state-persistence';
+import { saveAppAdvisorWindowStateWithWriter } from './lib/app-advisor-window-state-persistence';
 import {
   isPanelAuxWindowFrameName,
   ORCHESTRATOR_LABEL,
 } from '@canopy/protocol';
+import { startDesktopInstrumentation as startDesktopInstrumentationWithDeps } from './lib/desktop-instrumentation-lifecycle';
 import { shutdownLocalAccountProxyAtQuit } from './account-proxy/local-shutdown';
 import {
   clearAiCreditsRoutingContextCache,
@@ -340,25 +347,31 @@ import {
   getCodexGatewayProxyService,
   setCodexGatewayProxyDiagnosticSink,
 } from './agents/codex-gateway-proxy-service';
-import { shutdownDelegationLifecycle } from './agents/delegation/lifecycle';
+import { shutdownDelegationLifecycle } from '@canopy/core-runtime/node/agent/session';
 import { startNativeAccountChangeTracking } from './agents/native-account-change';
 import { startProviderUsageLock } from './agents/provider-usage-lock';
-import { startAppBotRunUsageResume } from './pipelines/bot-run-usage-resume';
-import { getRoutedSessionPressureSnapshot } from './agents/session-event-router';
 import {
+  recordBotRunCleanQuit,
+  startAppBotRunUsageResume,
+} from './pipelines/bot-run-usage-resume';
+import { getRoutedSessionPressureSnapshot } from '@canopy/core-runtime/node/agent/session';
+import {
+  agentSessionRuntime,
   applyE2eIngestedLiveBackgroundTaskEvent,
   destroyAllSessions,
+  hasAgentSessionRuntime,
   getChatTurnConcurrencySnapshot,
   getChildToolLiveness,
   getProviderTurnUserMessageId,
-  hasActiveChatTurnsForProject,
+  getTurnLifecycleProducer,
   updateClaudeSessionIdleTimeoutMinutes,
-} from './agents/session-manager';
-import { startChildToolsSettlement } from './agents/child-tools-settlement';
+} from '@canopy/core-runtime/node/agent/session';
+
+import { gatewayCatalogDaemonRoute } from './models/daemon-model-gateway-catalog-route';
 import {
-  createAiGatewayModelCatalogService,
-  type AiGatewayModelCatalogService,
-} from './ai-gateway-models/service';
+  createAiGatewayModelCatalogFollower,
+  type AiGatewayModelCatalogFollower,
+} from './ai-gateway-models/follower';
 import {
   setAiGatewayCatalogRetryHandler,
   setAiGatewayCatalogStatus,
@@ -366,18 +379,22 @@ import {
 import { AppAdvisorViewHost } from './app-advisor/advisor-host';
 import {
   appAdvisorCloseLeavesBubble,
-  appAdvisorDockOnlyCloseRefused,
+  appAdvisorDockOnlyCloseRefusal,
   isAppAdvisorDockOnlyClose,
-  appAdvisorLayoutAfterFloatingShow,
   appAdvisorPaintProbe,
   appAdvisorRequestedLayout,
   floatingAppAdvisorBounds,
+  placeAppAdvisorView,
   resolveAppAdvisorWindowLayout,
   shouldRemakeAppAdvisorWindow,
 } from './app-advisor/floating-layout';
 import { getAppAdvisorWatcherService } from './app-advisor/watchers';
+import { decideMainWindowOpenAction } from './lib/main-window-open-policy';
 import { whenInitiatedPresentationReady } from './app-advisor/initiated-presentation-registration';
-import { getLatestAppAdvisorWindowUiState } from './app-advisor/window-ui-state';
+import {
+  clearLatestAppAdvisorWindowSelection,
+  getLatestAppAdvisorWindowUiState,
+} from './app-advisor/window-ui-state';
 import {
   APP_ADVISOR_SELECTION_COMMAND_TYPES,
   createLatestWindowSelection,
@@ -398,6 +415,11 @@ import {
   routeSafeNavigation,
 } from './browser/app-link-router';
 import { getBrowserProfileService } from './browser/browser-profile-service';
+import {
+  buildTrustedRendererPages,
+  decideMainWindowPermissionRequest,
+} from './lib/window-permission-policy';
+import { attachMainWindowStateTracking } from './lib/window-state-tracking';
 import { getBrowserService } from './browser/browser-service';
 import {
   getDefaultBrowserRegistrationService,
@@ -411,10 +433,8 @@ import {
 } from './chat-search/service';
 import { installTurnStateAudit } from './observability/turn-state-audit';
 import { installTurnStateInvariantGuard } from './observability/turn-state-invariant-guard';
-import {
-  getCodeGraphGenerationQueueSnapshot,
-  killAllBuilds,
-} from './code-graph/build-runner';
+import { killAllBuilds } from './code-graph/build-runner';
+import { getDesktopGenerationQueue } from './code-graph/merged-generation-queue';
 import { shutdownCodeGraphFingerprintWorkers } from './code-graph/fingerprint-runner';
 import { shutdownCodeGraphReadWorkers } from './code-graph/read-runner';
 import {
@@ -433,6 +453,16 @@ import {
   scheduleCostIndexStartup,
 } from './cost-index/bootstrap';
 import { subscribeConfirmedCursorAccount } from './cursor/connection';
+import {
+  buildRendererDidFailLoadDiagnostic,
+  classifyRendererConsoleMessage,
+  formatRendererDidFailLoadErrorMessage,
+} from './lib/renderer-lifecycle-diagnostics';
+import {
+  buildRendererProcessGoneDiagnostic,
+  buildRendererReloadDiagnostic,
+  buildRendererResponsivenessDiagnostic,
+} from './lib/renderer-recovery-diagnostics';
 import {
   disposeFeatureFlagService,
   getFeatureFlagService,
@@ -458,6 +488,7 @@ import { disposeDesktopSessionSnapshotHandlers } from './ipc/desktop-session-sna
 import { releaseIdleSplitLocksForRendererLifecycle } from './ipc/github';
 import { setModelHarnessAssignmentController } from './ipc/model-harness-assignments';
 import { installClaudeModAdmissionHost } from './agents/claude-mod-admission-launch';
+import { deliverWebLink } from './deep-link/web-link-delivery';
 import { shutdownOpenCodeConnections } from './ipc/opencode-connection';
 import { shutdownAntigravityRuntimeInstalls } from './ipc/antigravity-runtime';
 import {
@@ -481,12 +512,15 @@ import {
   setLedgerSyncProhibitionHandler,
   stopLedgerSync,
 } from './ledger/sync-host';
-import { startMemorySync, stopMemorySync } from './memory/sync/host';
-import { refreshAgentModelsFromStore } from './lib/agent-models';
 import {
-  getPostHogInstallLaunch,
-  getStablePostHogAnonymousKey,
-} from './lib/anonymous-id';
+  attachMemorySync,
+  detachMemorySync,
+} from './lib/daemon-memory-sync-route';
+import {
+  refreshAgentModelsAtStartup,
+  refreshAgentModelsFromStore,
+} from './lib/agent-models';
+import { incrementGuestSessionCountOnLaunchWithDeps } from './canopy-cloud/guest-session-count';
 import { migrateAppAdvisorChatsToWorkEntries } from './lib/app-advisor-work-entry-migration';
 import {
   initializeAppAdvisorWorkspace,
@@ -514,17 +548,13 @@ import {
 import { shutdownBackgroundHelperQueue } from './lib/background-helper-queue';
 import { stopAllOutputPolling } from './lib/bg-output-poller';
 import { scheduleMissingBundledBinaryReport } from './lib/bundled-binary-report';
-import {
-  loadCanopyCloudAccount,
-  subscribeCanopyCloudAccountChanges,
-  type CanopyCloudAccountEntry,
-} from './lib/canopy-cloud-account-store';
+import { loadCanopyCloudAccount } from './lib/canopy-cloud-account-store';
 import { readChatArchivesFile } from './lib/chat-archives';
 import { readChatTabsFile } from './lib/chat-tabs-reader';
 import { syncWorktreeChatBadgesFromWrite } from './lib/chat-badge-sync';
 import { startChatStorageActivityDiagnostics } from './lib/chat-storage-activity-diagnostics';
 import { setCodeGraphPreferences } from './lib/code-graph-availability';
-import { shutdownCodeGraphBaseManager } from './lib/code-graph-base-manager';
+import { shutdownCodeGraphBaseMaintenance } from './code-graph/base-maintenance-runs';
 import { migrateStandaloneChatToCowork } from './lib/cowork-migration';
 import { loadCoworkMigrationMapCache } from './lib/cowork-migration-map';
 import { setAppAdvisorProjectAgentAccess } from './lib/app-advisor-project-agent-access';
@@ -542,6 +572,7 @@ import {
 } from './lib/cowork-work-entries';
 import { migrateCoworkChatsToWorkEntries } from './lib/cowork-work-entry-migration';
 import { migrateDefaultCoworkWorkspaceName } from './lib/default-cowork-workspace-name-migration';
+import { removeSharedContainerLeftovers } from './lib/shared-container-leftover-cleanup';
 import { startProviderAccountConnectTelemetry } from './lib/desktop-telemetry';
 import { getGitHubBroker } from './lib/github-broker';
 import { holdHooksForShutdown } from './lib/hook-runner';
@@ -555,8 +586,10 @@ import { buildMainEventLoopStallDiagnostic } from './lib/main-event-loop-stall-d
 import {
   focusMainWindow,
   focusWindow,
+  cancelDeferredPresentation,
+  hasDeferredPresentation,
   isAppFrontmost,
-  mayTakeForeground,
+  presentWhenForegroundAllowed,
   setMainWindowResolver,
 } from './lib/main-window-focus';
 import {
@@ -572,7 +605,6 @@ import {
 import { installOrgDefaultCoworkProvisioning } from './lib/org-cowork-binding-deps';
 import { updatePerformanceLimitsFromPreferences } from './lib/performance-limits';
 import { installPostHogOperationCaptureGate } from './lib/posthog-operation-capture-gate';
-import { getUsageDataPolicy } from './lib/usage-data-policy';
 import {
   nativeCrashAnnotation,
   observeNativeCrashPolicy,
@@ -580,7 +612,6 @@ import {
 import {
   attachUsageDataPolicyToWorkspaceContext,
   initializeStartupUsageDataPolicy,
-  installPostHogMainLifecycle,
   installUsageDataPolicyFeatureFlagRefresh,
 } from './lib/usage-data-policy-host';
 import {
@@ -595,6 +626,11 @@ import {
   migrateSidebarMorePagesToMain,
   migrateSidebarRemoteControlVisible,
 } from './lib/preferences-migrations';
+import {
+  deliverBillingReturnDeepLink,
+  deliverDeepLink,
+  deliverOrgProjectDeepLink,
+} from './deep-link/deep-link-delivery';
 import {
   arePreferencesUnconfirmed,
   flushPreferencesWrites,
@@ -612,6 +648,8 @@ import {
   type RendererSurfaceWindow,
 } from './lib/renderer-surface';
 import { stopAllRunningShellScripts } from './lib/script-runner';
+import { stopAllRunChecks } from './app-advisor/run-check-runner';
+import { recordRendererOriginDiagnostic as recordRendererOriginDiagnosticWithRecorder } from './renderer-origin/renderer-origin-diagnostics';
 import {
   discardAllStagedSessionImports,
   discardStaleSessionImportArtifacts,
@@ -662,6 +700,14 @@ import { sendToAllWindows, sendToWindowDetailed } from './lib/window-send';
 import { broadcastCanopyCloudAccountChanges } from './canopy-cloud/account-change-broadcast';
 import { subscribeCanopyCloudSessionStatus } from './canopy-cloud/session-status';
 import { validateWindowBounds } from './lib/window-state';
+import {
+  APP_ADVISOR_MIN_SIZE,
+  APP_ADVISOR_PAINT_WAIT_MS,
+  DEFAULT_WINDOW_WIDTH,
+  MAIN_WINDOW_MIN_SIZE,
+  WORKTREE_BRANCH_ENROLLMENT_FALLBACK_MS,
+  resolveWorkAreaForBounds,
+} from './lib/window-layout-constants';
 import { getWindowTitleBarOptions } from './lib/window-title-bar';
 import {
   flushWorkspaceTargetTouches,
@@ -681,20 +727,21 @@ import { stopWorktreesFileWatchers } from './lib/worktrees-file-watcher';
 import {
   resolveAppActivationTarget,
   resolveTrayOpenTarget,
-  type AppActivationTarget,
-  type AppActivationWindows,
 } from './lifecycle/app-activation';
 import {
+  createAppActivationWindowHelpers,
+  reportMainWindowRecreationFailure,
+} from './lifecycle/app-activation-window-helpers';
+import {
   destroyBackgroundTray,
-  discloseCloseToTray,
   isActivationJourneyEnabled,
   isCloseToTrayEnabled,
   setCloseToTrayPreference,
   setTrayOptions,
-  shouldDiscloseCloseToTray,
   shouldQuitOnAllWindowsClosed,
   syncActivationTray,
 } from './lifecycle/background-presence';
+import { maybeDiscloseCloseToTray } from './lifecycle/close-to-tray-disclosure';
 import {
   disposeGlobalFocusShortcutService,
   getGlobalFocusShortcutService,
@@ -709,6 +756,7 @@ import {
   settleBestEffortCleanup,
   type RuntimeCleanupDiagnostic,
 } from './lifecycle/runtime-cleanup';
+import { buildShutdownCleanupError } from './lifecycle/runtime-cleanup-errors';
 import { createUnsavedCloseGuard } from './lifecycle/unsaved-close-guard';
 import { getMcpHttpProxyService } from './mcp/http-proxy-service';
 import { startCuratedMcpRefresh } from './mcp/refresh-scheduler';
@@ -762,8 +810,8 @@ import { installExecutionAccountingHost } from './execution-accounting';
 import {
   configureMemoryDiagnostics,
   getMemoryDiagnosticsService,
-  type MemoryDiagnosticsRendererTarget,
 } from './memory-diagnostics';
+import { collectMemoryDiagnosticsRendererTargets } from './memory-diagnostics/app-renderer-targets';
 import {
   disposeResourceMonitorService,
   initializeResourceMonitorService,
@@ -784,6 +832,7 @@ import {
 import { startModelGatewayStaleKeyCleanup } from './lib/model-gateway-stale-key-cleanup';
 import { startOrgProjectAutoConversion } from './services/org-project-auto-conversion-host';
 import { getOrgProjectCatalogService } from './services/org-project-catalog-service';
+import { buildChildProcessGoneDiagnostic } from './observability/child-process-gone-diagnostic';
 import { installOrgProjectSnapshotInvalidation } from './services/org-project-snapshot-invalidation';
 import {
   startPersonalCatalogSync,
@@ -802,7 +851,6 @@ import {
   disposeProductActivityReporter,
   initializeProductActivityReporter,
 } from './services/product-activity-reporter';
-import { getSharedContainerInboxWatcher } from './services/shared-container-inbox-watcher';
 import { getSharedRunAutoUpdater } from './services/shared-run-auto-updater';
 import { getSharedRunCommentPoller } from './services/shared-run-comment-poller';
 import {
@@ -930,28 +978,14 @@ let mainWindowRendererReady = false;
  */
 let mainWindowPageDown = false;
 
-/**
- * Link context menu actions for a page (CAN-2632). The window label is read
- * at right-click, after pull-outs registered theirs; "Open in browser" places
- * the tab through the main renderer, as left-click app links do.
- */
 function linkContextMenuDeps(contents: WebContents): LinkContextMenuDeps {
-  return {
-    canOpenInBrowser: () =>
-      shouldOfferOpenInBrowser({
-        label: ipcWindowLabel(contents),
-        isMainWindow: contents === mainWindow?.webContents,
-        available: isLinkBrowserTargetAvailable(),
-      }),
-    openInBrowser: (url) =>
-      openLinkInBuiltInBrowser({
-        url,
-        sender: mainWindowRendererReady
-          ? (mainWindow?.webContents ?? null)
-          : null,
-      }),
-    openExternal: openExternalGuarded,
-  };
+  return createLinkContextMenuDeps(contents, {
+    getMainWindowContents: () => mainWindow?.webContents ?? null,
+    isMainWindowRendererReady: () => mainWindowRendererReady,
+    ipcWindowLabel,
+    openLinkInBuiltInBrowser,
+    openExternalGuarded,
+  });
 }
 let pendingAutoArchiveNotifications: AutoArchiveNotification[] = [];
 /**
@@ -969,6 +1003,8 @@ let appAdvisorWindow: BrowserWindow | null = null;
  * `closed`.
  */
 let appAdvisorViewContents: WebContents | null = null;
+/** The Bot page's view while it is hosted in one (CAN-9868 on-screen). */
+let appAdvisorView: WebContentsView | null = null;
 let appAdvisorHost: AppAdvisorViewHost<WebContentsView, BrowserWindow> | null =
   null;
 /** Transparent native surfaces, each owned by the renderer that opened it. */
@@ -1001,30 +1037,11 @@ let appAdvisorMinimized = false;
 let appAdvisorWindowReady = false;
 let rendererRecoveryReloadPending = false;
 let appAdvisorRendererRecoveryReloadPending = false;
-const DEFAULT_WINDOW_WIDTH = 1400;
-const APP_ADVISOR_MIN_WIDTH = 360;
-/** How long the floating panel waits for its page to paint before showing. */
-const APP_ADVISOR_PAINT_WAIT_MS = 500;
-// Matches the deferred startup tasks' delay.
-const WORKTREE_BRANCH_ENROLLMENT_FALLBACK_MS = 5_000;
-/**
- * Window minimums at 100% interface scale. The live minimum is
- * `base × zoom` (`lib/ui-zoom.ts`), so the renderer's CSS-px layout floors
- * still fit at every scale.
- */
-const MAIN_WINDOW_MIN_SIZE = { width: 800, height: 500 };
-const APP_ADVISOR_MIN_SIZE = { width: APP_ADVISOR_MIN_WIDTH, height: 420 };
 
-/**
- * The work area of the display a window is about to open on: the one
- * matching its persisted bounds, or the primary display for a fresh window.
- */
 function workAreaForBounds(
   bounds: Electron.Rectangle | null,
 ): Electron.Rectangle {
-  return bounds
-    ? screen.getDisplayMatching(bounds).workArea
-    : screen.getPrimaryDisplay().workArea;
+  return resolveWorkAreaForBounds(bounds, screen);
 }
 let appIsQuitting = false;
 // Asks the main-window renderer before a close or quit drops unsaved workflow
@@ -1084,15 +1101,16 @@ let disposeLocalModelGatewayMigration: (() => void) | null = null;
 let usageAnalyticsOptOutPing: ReturnType<
   typeof startProductionUsageAnalyticsOptOutPing
 > | null = null;
-let childToolsSettlement: ReturnType<typeof startChildToolsSettlement> | null =
-  null;
+let childToolsSettlement: ReturnType<
+  ReturnType<typeof agentSessionRuntime>['startChildToolsSettlement']
+> | null = null;
 let disposeProviderPluginBackfill: (() => void) | null = null;
 let disposeCloudReachBack: (() => void) | null = null;
 let disposeNativeAccountChangeTracking: (() => void) | null = null;
 let disposeProviderUsageLock: (() => void) | null = null;
 let disposeBotRunUsageResume: (() => void) | null = null;
 let disposeProviderAccountConnectTelemetry: (() => void) | null = null;
-let aiGatewayModelCatalogService: AiGatewayModelCatalogService | null = null;
+let aiGatewayModelCatalogService: AiGatewayModelCatalogFollower | null = null;
 let startupUnlocked = false;
 const recordCrashDumpClassification = createCrashDumpClassificationRecorder(
   (diagnostic): void =>
@@ -1119,8 +1137,25 @@ interface E2eChatEventPayload {
  * Give deterministic Electron specs the same commit-before-broadcast ingress
  * as real providers. The build-time gate removes this seam from production.
  */
-function installE2eChatEventIngestor(): void {
+async function installE2eChatEventIngestor(): Promise<void> {
   if (!__CANOPY_E2E__) return;
+  const {
+    captureBrowserBoundary,
+    observeBrowserCreate,
+    observeProfileOperations,
+  } = await import('./lib/e2e-profile-operation-diagnostics');
+  const {
+    addLedgerEntryForE2e,
+    handBackLedgerEntryForE2e,
+    pausePipelineAgentForE2e,
+    resumePipelineExecutionForE2e,
+    updateLedgerEntryForE2e,
+  } = await import('./ledger/e2e-ledger-seeder');
+  const {
+    armE2eClaudeQueryPrelude,
+    readE2eClaudeQueryPreludeState,
+    resetE2eClaudeQueryPreludes,
+  } = await import('./lib/e2e-claude-query-prelude');
   Object.defineProperty(globalThis, '__CANOPY_E2E_FLUSH_OBSERVABILITY__', {
     configurable: true,
     value: async (): Promise<Readonly<Record<string, string>>> => {
@@ -1213,8 +1248,10 @@ function installE2eChatEventIngestor(): void {
       chatId: string;
       turnUserMessageId: string;
     }): Promise<void> => {
-      const { getChatQueueService } =
+      const { getChatQueueService, isMainChatQueueAdmitted } =
         await import('./services/chat-queue-service');
+      // A daemon-owned chat queue has no main queue to hold (CAN-9199 CQ-1).
+      if (!isMainChatQueueAdmitted()) return;
       const queue = getChatQueueService();
       // Model the host gate held by a dispatched turn, without a live provider.
       // Normal completion and Stop release it through the production queue.
@@ -1237,11 +1274,8 @@ function installE2eChatEventIngestor(): void {
       atMs?: number;
       providerType?: TurnLifecycleProvider;
     }): Promise<void> => {
-      const [{ getTurnLifecycleProducer }, { setE2eInjectedTurnLive }] =
-        await Promise.all([
-          import('./agents/provider-turn-lifecycle'),
-          import('./lib/e2e-injected-turns'),
-        ]);
+      const { setE2eInjectedTurnLive } =
+        await import('./lib/e2e-injected-turns');
       // The injected turn stands in for a provider session's live host.
       setE2eInjectedTurnLive(input, input.phase === 'start');
       const producer = getTurnLifecycleProducer(
@@ -1952,98 +1986,34 @@ function installE2eChatEventIngestor(): void {
   });
 }
 
-function getInstrumentationAccountEmail(
-  account: CanopyCloudAccountEntry | null,
-): string | undefined {
-  return isGuestAccount(account) ? undefined : account?.account?.email;
-}
-
-/**
- * The main PostHog client follows the effective usage-data policy (see
- * `installPostHogMainLifecycle`): it starts once the policy settles on the
- * selected context and while Usage analytics or Error reports is on.
- */
 function startDesktopInstrumentation(): void {
-  installPostHogMainLifecycle(
-    getUsageDataPolicy(),
-    suspendPostHogMain,
-    () =>
-      void initializePostHogMain(
-        getStablePostHogAnonymousKey,
-        {
-          getSnapshot: async (): Promise<string | null> =>
-            getPostHogEmailDomain(
-              getInstrumentationAccountEmail(await loadCanopyCloudAccount()),
-            ),
-          onSnapshotChanged: (listener): (() => void) =>
-            subscribeCanopyCloudAccountChanges((account): void => {
-              const domain = getPostHogEmailDomain(
-                getInstrumentationAccountEmail(account),
-              );
-              listener(domain);
-              sendToAllWindows(
-                IPC_CHANNELS.observabilityPostHogEmailDomainUpdate,
-                domain,
-              );
-            }),
-        },
-        getPostHogInstallLaunch,
-        () => ({
-          osVersion: process.getSystemVersion(),
-          cpuArchitecture: app.runningUnderARM64Translation
-            ? 'arm64'
-            : process.arch,
-        }),
-      ).then((result) => {
-        if (!result.enabled && result.reason && result.reason !== 'disabled') {
-          getObservabilityService().recordAppDiagnostic({
-            version: 1,
-            timestamp: new Date().toISOString(),
-            kind: 'desktop_instrumentation_init_failed',
-            reason: `posthog: ${result.reason}`,
-          });
-        }
-      }),
-  );
+  startDesktopInstrumentationWithDeps({
+    isRunningUnderArm64Translation: () => app.runningUnderARM64Translation,
+    broadcastEmailDomain: (domain) =>
+      sendToAllWindows(
+        IPC_CHANNELS.observabilityPostHogEmailDomainUpdate,
+        domain,
+      ),
+  });
 }
 
 const crashDeliveryReceipts = createMainCrashDeliveryReceipts(() =>
   join(app.getPath('crashDumps'), 'canopy-crash-delivered'),
 );
-/**
- * Startup retention for the local Crashpad database (`uploadToServer: false`,
- * so nothing else prunes it). Foreign dumps are deleted where the filter
- * applies; on other hosts every dump is treated as Canopy's.
- */
-async function runStartupCrashDumpSweep(): Promise<void> {
-  const hostOs = hostOperatingSystem();
-  const crashDumpsDir = app.getPath('crashDumps');
-  const counts = await sweepStartupCrashDumps({
-    crashDumpsDir,
-    policy: nativeCrashAnnotation.readPolicy,
+function runStartupCrashDumpSweep(): Promise<void> {
+  return runStartupCrashDumpSweepWithDeps({
+    getHostOperatingSystem: hostOperatingSystem,
+    getCrashDumpsDir: () => app.getPath('crashDumps'),
+    getExePath: () => app.getPath('exe'),
+    readPolicy: nativeCrashAnnotation.readPolicy,
     receipts: crashDeliveryReceipts,
-    report: (dumpPaths, onDelivered): Promise<boolean> =>
-      capturePreviousMainCrashes(
-        dumpPaths,
-        nativeCrashAnnotation.readPolicy,
-        onDelivered,
-      ),
-    ...(hostOs && {
-      classify: createForeignCrashDumpFilter({
-        getCrashDumpsDir: () => app.getPath('crashDumps'),
-        getExePath: () => app.getPath('exe'),
-        platform: hostOs,
-        onClassified: recordCrashDumpClassification,
-      }),
-    }),
-  });
-  // An empty, error-free sweep is the common launch; recording it adds noise.
-  if (counts.listed === 0 && counts.errors === 0) return;
-  getObservabilityService().recordAppDiagnostic({
-    version: 1,
-    timestamp: new Date().toISOString(),
-    kind: 'crash_dump_sweep',
-    crashDumpSweep: counts,
+    sweepStartupCrashDumps,
+    capturePreviousMainCrashes,
+    createForeignCrashDumpFilter,
+    recordCrashDumpClassification,
+    recordDiagnostic: (diagnostic) => {
+      getObservabilityService().recordAppDiagnostic(diagnostic);
+    },
   });
 }
 
@@ -2174,15 +2144,15 @@ function unlockStartupWork(): void {
   stopMainEventLoopMonitor = startMainEventLoopMonitor({
     readCommitCount: chatStorageCommitTotal,
     onStall: (stall): void => {
-      const queue = getCodeGraphGenerationQueueSnapshot();
+      const queue = getDesktopGenerationQueue().knownItems();
       getObservabilityService().recordAppDiagnostic(
         buildMainEventLoopStallDiagnostic(stall, {
           timestamp: new Date().toISOString(),
-          runningCodeGraphBuildCount: queue.entries.filter(
-            (entry) => entry.status === 'running',
+          runningCodeGraphBuildCount: queue.filter(
+            (item) => item.state === 'running',
           ).length,
-          queuedCodeGraphBuildCount: queue.entries.filter(
-            (entry) => entry.status === 'queued',
+          queuedCodeGraphBuildCount: queue.filter(
+            (item) => item.state === 'queued',
           ).length,
           activeTurnCount: getChatTurnConcurrencySnapshot().activeTurns,
         }),
@@ -2354,6 +2324,19 @@ function isAppAdvisorVisible(): boolean {
   return win !== null && !win.isDestroyed() && win.isVisible();
 }
 
+/**
+ * CAN-9868: the Bot page is drawn on screen: open, its view drawn (a docked
+ * page the main window has left or covered is set invisible), and the window
+ * holding it shown and not minimised. Keyboard focus plays no part.
+ */
+function isAppAdvisorOnScreen(): boolean {
+  if (!isAppAdvisorVisible()) return false;
+  const holder = appAdvisorInMainWindow() ? mainWindow : appAdvisorWindow;
+  if (!holder || holder.isDestroyed()) return false;
+  if (!holder.isVisible() || holder.isMinimized()) return false;
+  return appAdvisorView === null || appAdvisorView.getVisible();
+}
+
 function isAppAdvisorFocused(): boolean {
   if (appAdvisorHost) return appAdvisorHost.isFocused();
   const win = appAdvisorWindow;
@@ -2434,11 +2417,16 @@ async function cleanupRuntimeResources(
   stopMainEventLoopMonitor = null;
   stopPersonalCatalogSync();
   stopCloudProjectBinding();
+  beginDaemonOwnerQuit();
   stopCloudProjectSetupSweep();
   stopResumeQueue();
   beginSplitTemporaryWorkspaceShutdown();
   cancelPendingW5FlipHandoff();
+  // CAN-10106: no automatic background service retry starts a new setup
+  // during the drains; existing sessions keep serving them.
+  getElectronDaemonHealth().endAutomaticRetry();
   let diagnosticsOpen = true;
+  abortLifecycleGitWrites();
   const reportCleanup = (event: RuntimeCleanupDiagnostic): void => {
     // The file sink survives observability disposal and the updater's direct
     // cleanup path (which runs before Electron emits before-quit).
@@ -2581,10 +2569,17 @@ async function cleanupRuntimeResources(
     });
     // The checkpoint goes through core while its runtime still runs; with
     // none, nothing could have started a run, so only admission closes.
+    const pipelinePauseFrom = Date.now();
     const pipelinePause = stages.run('pipeline-recovery', () =>
       desktopCanopyRuntime
         ? checkpointPipelinesThroughLocalWorker()
         : pauseAllActivePipelineExecutions(),
+    );
+    // CAN-10055 R3: only a checkpoint that completed opens a clean-quit
+    // window, whose Bot run pauses the next launch may resume.
+    const pipelinePauseTo = pipelinePause.then(
+      () => Date.now(),
+      () => undefined,
     );
     const splitBackgroundDrain = stages
       .run('split-background', drainSplitTemporaryWorkspaceBackgroundPhases)
@@ -2608,7 +2603,9 @@ async function cleanupRuntimeResources(
         );
       });
     const chatShutdown = stages.run('chat-recovery', () =>
-      destroyAllSessions({ recordInterrupted: true }),
+      hasAgentSessionRuntime()
+        ? destroyAllSessions({ recordInterrupted: true })
+        : Promise.resolve(),
     );
     const claudeTerminalShutdown = stages.run('terminal-recovery', () =>
       getClaudeTerminalSessionService().shutdown({
@@ -2631,6 +2628,12 @@ async function cleanupRuntimeResources(
     const recoveryDrainFailures = recoveryDrainResults.filter(
       (result) => result.status === 'rejected',
     );
+    // A fatal exit's cleanup is no clean quit: its pauses stay offered.
+    const cleanQuitTo = await pipelinePauseTo;
+    if (reason === 'app-quit' && cleanQuitTo !== undefined)
+      await stages.bestEffort('bot-run-restart-window', () =>
+        recordBotRunCleanQuit([pipelinePauseFrom, cleanQuitTo]),
+      );
     // Stop every Codex app-server (pooled and one-shot) with a bounded,
     // awaited SIGTERM → SIGKILL escalation. The pool's own force-kill timers
     // are unref'd and die with the main process, and the app-servers are
@@ -2673,6 +2676,7 @@ async function cleanupRuntimeResources(
       .catch(() => undefined);
     cancelAllDiscoveries();
     stopAllRunningShellScripts();
+    stopAllRunChecks();
     disposeTurnFeedbackFlush?.();
     disposeTurnFeedbackFlush = null;
     disposeSharedItemSubscriptionFlush?.();
@@ -2689,7 +2693,7 @@ async function cleanupRuntimeResources(
     // awaited just before `getCodeGraphWorktreeService().closeAll()` below so
     // no worker is left racing that close.
     const codeGraphBaseTeardown = stages
-      .run('code-graph-base', shutdownCodeGraphBaseManager)
+      .run('code-graph-base', shutdownCodeGraphBaseMaintenance)
       .catch(() => undefined);
     const codeGraphWorkerTeardown = codeGraphBaseTeardown.then(() =>
       stages.run('code-graph-builds', killAllBuilds),
@@ -2742,7 +2746,6 @@ async function cleanupRuntimeResources(
       })
       .catch(() => undefined);
     getDesktopInventorySyncService().dispose();
-    getSharedContainerInboxWatcher().shutdown();
     uninstallFeatureFlagRecoveryTriggers?.();
     uninstallFeatureFlagRecoveryTriggers = null;
     await stages.run('labs-experiments', disposeLabsExperimentsService);
@@ -2799,17 +2802,33 @@ async function cleanupRuntimeResources(
     await stages.bestEffort('daemon-git-writes', settleDaemonGitWrites);
     // CAN-8885: so does a routed hook pause.
     await stages.bestEffort('daemon-hook-pauses', settleDaemonHookPauses);
+    // CAN-3820: so does a routed branch rename.
+    await stages.bestEffort('daemon-branch-renames', settleDaemonBranchRenames);
     // CAN-4413: so does a routed hook settings save.
     await stages.bestEffort(
       'daemon-hook-settings',
       settleDaemonHookSettingsSaves,
     );
+    // The Agent Ledger store and journals live on the daemon (CAN-9905
+    // LG-2a), so the Ledger stops before its daemon session closes below.
+    // Sync first, so a purge waiting at quit does not wait on the network.
+    await stages.run('ledger-sync', () => stopLedgerSync());
+    await stages.run('ledger-lifecycle', () => drainLedgerLifecycle());
+    await stages
+      .run('ledger-storage', () => shutdownLedgerStorageHost())
+      .catch(() => undefined);
     await stages.bestEffort(
       'electron-daemon-connections',
       async (): Promise<void> => {
+        // Stop Bot event reconnects, Labs gate mirroring, and fallback drain
+        // before closing the owner session (CAN-9910).
+        await disposeDaemonBotsRoute();
         // The owner subscription closes before the shared sessions (CAN-5771).
         await import('./pipelines/daemon-pipeline-owner')
           .then((owner) => owner.disposeDaemonPipelineOwnerSettlement())
+          .catch(() => undefined);
+        await import('./lib/daemon-pipeline-execution-route')
+          .then((r) => r.stopDaemonPipelineExecutionRoute())
           .catch(() => undefined);
         disposeDesktopDaemonGitRoute();
         await disposeElectronDaemonFiles();
@@ -2838,13 +2857,7 @@ async function cleanupRuntimeResources(
     await stages
       .run('chat-search', closeChatSearchService)
       .catch(() => undefined);
-    // Sync first, so a purge waiting at quit does not wait on the network.
-    await stages.run('ledger-sync', () => stopLedgerSync());
-    await stages.run('memory-sync', () => stopMemorySync());
-    await stages.run('ledger-lifecycle', () => drainLedgerLifecycle());
-    await stages
-      .run('ledger-storage', () => shutdownLedgerStorageHost())
-      .catch(() => undefined);
+    await stages.run('memory-sync', () => detachMemorySync());
     // After every W5 writer above (including the workspace touch flush), so
     // no commit is refused or cut off at quit.
     if (__CANOPY_E2E__ && w5StoreArm) {
@@ -2922,20 +2935,12 @@ async function cleanupRuntimeResources(
       diagnosticsOpen = false;
       return getObservabilityService().dispose();
     });
-    if (recoveryDrainFailures.length > 0) {
-      throw new Error(
-        `Application shutdown recovery drain failed: ${recoveryDrainFailures
-          .map((result) => formatUnknownError(result.reason))
-          .join('; ')}`,
-      );
-    }
-    // Failed preparatory stages already reported and logged; rethrow the first.
-    if (preparationFailures.length > 0) {
-      const [failure] = preparationFailures;
-      throw failure instanceof Error
-        ? failure
-        : new Error(formatUnknownError(failure));
-    }
+    const shutdownCleanupError = buildShutdownCleanupError(
+      recoveryDrainFailures,
+      preparationFailures,
+      formatUnknownError,
+    );
+    if (shutdownCleanupError) throw shutdownCleanupError;
   });
   // Datadog starts Electron's Crashpad handler. On Linux it can outlive all
   // windows and app-owned children. Stop it last, on success or cleanup failure,
@@ -2975,27 +2980,6 @@ async function cleanupRuntimeResources(
     },
   );
   return runtimeCleanupPromise;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
-
-function readPropertyString(value: unknown, key: string): string | undefined {
-  if (!isRecord(value)) {
-    return undefined;
-  }
-
-  const property = value[key];
-  return typeof property === 'string' ? property : undefined;
-}
-
-function getErrorCode(value: unknown): string | undefined {
-  return readPropertyString(value, 'code');
-}
-
-function getErrorSyscall(value: unknown): string | undefined {
-  return readPropertyString(value, 'syscall');
 }
 
 function exitAfterSignalCleanup(exitCode: number): void {
@@ -3079,69 +3063,17 @@ if (hasSingleInstanceLock) {
 }
 
 function getIconPath(): string {
-  if (is.dev) {
-    const devResourcesPath = resolveDevResourcesPath();
-    switch (process.platform) {
-      case 'darwin':
-        return join(devResourcesPath, 'icon-dev-256.png');
-      case 'win32':
-        return join(devResourcesPath, 'icon-dev-full.ico');
-      default:
-        return join(devResourcesPath, 'icon-dev.png');
-    }
-  }
-
-  const resourcesPath = process.resourcesPath;
-
-  switch (process.platform) {
-    case 'darwin':
-      return join(resourcesPath, 'icon.icns');
-    case 'win32':
-      return join(resourcesPath, 'icon-full.ico');
-    default:
-      return join(resourcesPath, 'icon.png');
-  }
-}
-
-function resolveDevResourcesPath(): string {
-  const candidates = [
-    resolve(process.cwd(), 'apps/desktop-app/dev-resources'),
-    resolve(process.cwd(), 'dev-resources'),
-    resolve(__dirname, '../../dev-resources'),
-    resolve(__dirname, '../../apps/desktop-app/dev-resources'),
-  ];
-  return candidates.find((candidate) => existsSync(candidate)) ?? candidates[0];
-}
-
-async function writeWindowStateToPreferences(
-  state: Pick<
-    PreferencesData,
-    'windowBounds' | 'windowMaximized' | 'windowFullScreen'
-  >,
-): Promise<void> {
-  try {
-    await writePreferencesFile(state);
-  } catch {
-    // Window state is opportunistic; a later preference save can recreate it.
-  }
+  return resolveAppIconPath({
+    isDev: is.dev,
+    platform: hostOperatingSystem(),
+    resourcesPath: process.resourcesPath,
+    baseDir: __dirname,
+    pathExists: (candidate) => existsSync(candidate),
+  });
 }
 
 function saveWindowState(win: BrowserWindow): Promise<void> {
-  const isMaximized = win.isMaximized();
-  const isFullScreen = win.isFullScreen();
-  const normalBounds = win.getNormalBounds();
-  const bounds: WindowBounds = {
-    x: normalBounds.x,
-    y: normalBounds.y,
-    width: normalBounds.width,
-    height: normalBounds.height,
-  };
-
-  return writeWindowStateToPreferences({
-    windowBounds: bounds,
-    windowMaximized: isMaximized,
-    windowFullScreen: isFullScreen,
-  });
+  return saveWindowStateWithWriter(win, writePreferencesFile);
 }
 
 function debouncedSaveWindowState(win: BrowserWindow): void {
@@ -3162,24 +3094,8 @@ function cancelDebouncedSaveAndFlush(win: BrowserWindow): Promise<void> {
   return saveWindowState(win);
 }
 
-async function writeAppAdvisorWindowStateToPreferences(
-  bounds: PreferencesData['appAdvisorDialogBounds'],
-): Promise<void> {
-  try {
-    await writePreferencesFile({ appAdvisorDialogBounds: bounds });
-  } catch {
-    // Window state is opportunistic; a later preference save can recreate it.
-  }
-}
-
 function saveAppAdvisorWindowState(win: BrowserWindow): Promise<void> {
-  const normalBounds = win.getNormalBounds();
-  return writeAppAdvisorWindowStateToPreferences({
-    x: normalBounds.x,
-    y: normalBounds.y,
-    width: normalBounds.width,
-    height: normalBounds.height,
-  });
+  return saveAppAdvisorWindowStateWithWriter(win, writePreferencesFile);
 }
 
 function debouncedSaveAppAdvisorWindowState(win: BrowserWindow): void {
@@ -3209,6 +3125,7 @@ function getAppAdvisorWindowState(): AppAdvisorWindowState {
   if (!win || win.isDestroyed()) {
     return {
       open: false,
+      onScreen: false,
       focused: false,
       layout: 'full',
       mainWindowOpen,
@@ -3217,6 +3134,7 @@ function getAppAdvisorWindowState(): AppAdvisorWindowState {
   }
   return {
     open: isAppAdvisorVisible(),
+    onScreen: isAppAdvisorOnScreen(),
     mainWindowOpen,
     focused: isAppAdvisorFocused(),
     layout: currentAppAdvisorLayout(),
@@ -3348,7 +3266,10 @@ async function setAppAdvisorDock(
       return { state: getAppAdvisorWindowState() };
     }
   }
+  const wasOnScreen = isAppAdvisorOnScreen();
   host.setDock(dipRect, visible);
+  // Leaving or covering the docked page changes whether it is on screen.
+  if (isAppAdvisorOnScreen() !== wasOnScreen) broadcastAppAdvisorWindowState();
   return { state: getAppAdvisorWindowState(), ...(frame ? { frame } : {}) };
 }
 
@@ -3416,15 +3337,21 @@ const beginAppAdvisorWindowSelection = createLatestWindowSelection(
  */
 async function sendAppAdvisorWindowRequestCommands(
   request?: AppAdvisorWindowOpenRequest,
-  send: (
+  sendCommand: (
     command: AppAdvisorWindowCommand,
   ) => void = sendAppAdvisorWindowCommand,
 ): Promise<{
   readonly archivedChat: boolean;
   readonly customBot: boolean;
-  readonly selectsBotChat: boolean;
 }> {
   let archivedChat = false;
+  // Whether a command moves the renderer off the Bot it shows, to the
+  // default Bot (CAN-9934).
+  let leavesShownBot = false;
+  const send = (command: AppAdvisorWindowCommand): void => {
+    if (!appAdvisorWindowCommandKeepsShownBot(command)) leavesShownBot = true;
+    sendCommand(command);
+  };
   // BOTS-09: one renderer hosts every Bot. A named Bot is admitted first
   // (fail closed) and shown before anything else the request selects.
   const botTarget = await admitBotWindowTarget(request, {
@@ -3462,6 +3389,7 @@ async function sendAppAdvisorWindowRequestCommands(
     | AppAdvisorSelectChatCommand
     | AppAdvisorSelectEntryCommand
     | AppAdvisorNewEntryCommand
+    | AppAdvisorOpenArchivedOverviewCommand
   )[] = [];
   if (request?.chatId) {
     validateId(request.chatId, 'chatId');
@@ -3517,6 +3445,11 @@ async function sendAppAdvisorWindowRequestCommands(
   if (newEntryPlacement === 'select') {
     selections.push({ type: 'new_entry' });
   }
+  // A custom Bot's own Archived and deleted overview rides on its
+  // `select_bot` too; admission refused it beside anything else (CAN-9797).
+  if (customBotSelection && request?.archivedOverview !== undefined) {
+    selections.push({ type: 'open_archived_overview' });
+  }
   // Settings name their Bot on `open_settings` instead: selecting it would
   // move the window off the chat it shows (CAN-7405).
   const opensSettings = request?.openSettings === true;
@@ -3554,7 +3487,7 @@ async function sendAppAdvisorWindowRequestCommands(
       ...(planId ? { planId } : {}),
     });
   }
-  if (request?.archivedOverview) {
+  if (request?.archivedOverview && !customBotSelection) {
     if (request.archivedOverview.requestId) {
       validateId(request.archivedOverview.requestId, 'requestId');
     }
@@ -3649,8 +3582,10 @@ async function sendAppAdvisorWindowRequestCommands(
   }
   return {
     archivedChat,
-    customBot: customBotSelection,
-    selectsBotChat: botSelection !== undefined,
+    customBot: showsCustomBotAfterRequest(botTarget, {
+      leavesShownBot,
+      reportedBotId: getLatestAppAdvisorWindowUiState().botId,
+    }),
   };
 }
 
@@ -3900,7 +3835,9 @@ async function createAppAdvisorWindowIfMissing(
       hostsView: appAdvisorHost !== null,
       earlyAccess: true,
       visible: isAppAdvisorVisible(),
-      turnsActive: hasActiveChatTurnsForProject(APP_ADVISOR_PROJECT_ID),
+      turnsActive: agentSessionRuntime().hasActiveChatTurnsForProject(
+        APP_ADVISOR_PROJECT_ID,
+      ),
       unsentDraft: getLatestAppAdvisorWindowUiState().hasUnsentDraft === true,
     });
   if (existing && !remake) {
@@ -4012,6 +3949,7 @@ async function createAppAdvisorWindowIfMissing(
       );
     }
     appAdvisorViewContents = view ? contents : null;
+    appAdvisorView = view ?? null;
     appAdvisorPanelZoom = uiScaleToZoomFactor(preferences.uiScale);
     const stopHostingRenderer = view
       ? hostRendererInView(win.webContents, () =>
@@ -4074,11 +4012,13 @@ async function createAppAdvisorWindowIfMissing(
         return;
       }
       event.preventDefault();
+      dropWaitingAppAdvisorPresentation(win);
       void cancelDebouncedAppAdvisorWindowStateAndFlush(win);
       win.hide();
       broadcastAppAdvisorWindowState();
     });
     win.on('closed', () => {
+      dropWaitingAppAdvisorPresentation(win);
       if (appAdvisorWindow === win) {
         appAdvisorWindow = null;
         appAdvisorMinimized = false;
@@ -4087,6 +4027,13 @@ async function createAppAdvisorWindowIfMissing(
         stopHostingRenderer?.();
         if (view && !contents.isDestroyed()) contents.close();
         appAdvisorViewContents = null;
+        appAdvisorView = null;
+        // CAN-9868: the next Bot page starts with no selection.
+        sendToWindowDetailed(
+          mainWindow,
+          IPC_CHANNELS.appAdvisorWindowUiStateChanged,
+          clearLatestAppAdvisorWindowSelection(),
+        );
       }
       if (appAdvisorWindowStateSaveTimeout !== null) {
         clearTimeout(appAdvisorWindowStateSaveTimeout);
@@ -4271,17 +4218,15 @@ async function createAppAdvisorWindowIfMissing(
 
 /**
  * Early access: puts the App Advisor renderer where an open request leaves it
- * (see `resolveAppAdvisorWindowLayout`). Floating shows it as a panel inside
- * the main window, hiding the full window if it was showing; full moves it
- * back into the full window, which the caller shows. Returns the layout,
- * `superseded` when a newer move (a close, another open) replaced this one
- * while the panel painted, so the caller shows nothing, or null when the
- * window was made without early access (the window is the renderer, always
- * full).
+ * (see `resolveAppAdvisorWindowLayout` and `placeAppAdvisorView`). Returns
+ * the layout, `superseded` when a newer open or a close replaced this open,
+ * so the caller shows nothing, or null when the window was made without
+ * early access (the window is the renderer, always full).
  */
 async function applyAppAdvisorWindowLayout(
   win: BrowserWindow,
   requested: AppAdvisorWindowLayout | undefined,
+  stillWanted: () => boolean,
 ): Promise<AppAdvisorWindowLayout | 'superseded' | null> {
   const host = appAdvisorHost;
   if (!host) return null;
@@ -4294,63 +4239,106 @@ async function applyAppAdvisorWindowLayout(
     // to its full window.
     earlyAccess: true,
   });
-  if (layout === 'floating' || layout === 'docked') {
-    if (host.placement === layout) return layout;
-    if (win.isVisible()) {
+  return placeAppAdvisorView(host, layout, {
+    hideFullWindow: async (): Promise<void> => {
+      if (!win.isVisible()) return;
       await cancelDebouncedAppAdvisorWindowStateAndFlush(win);
-      win.hide();
-    }
-    if (layout === 'docked') {
-      // The main window's page then reports where the page goes.
-      if (host.showDocked()) return 'docked';
-    } else {
-      const shown = appAdvisorLayoutAfterFloatingShow(
-        await host.showFloating(),
-      );
-      if (shown !== 'full') return shown;
-    }
+      // A newer open may have shown the full window meanwhile.
+      if (stillWanted()) win.hide();
+    },
+    stillWanted,
+  });
+}
+
+/**
+ * Counts App Advisor opens and closes. A presentation waiting for the person
+ * to come back is dropped when a newer open or a close has happened since,
+ * so a stale request never shows an emptied or closed window.
+ */
+let appAdvisorPresentationGeneration = 0;
+/** The generation of the latest App Advisor show that had to wait. */
+let appAdvisorWaitingGeneration: number | null = null;
+
+/** Whether the latest App Advisor open is still waiting for the person. */
+function isAppAdvisorOpenWaiting(): boolean {
+  if (appAdvisorWaitingGeneration !== appAdvisorPresentationGeneration) {
+    return false;
   }
-  host.showFull();
-  return 'full';
+  const win = appAdvisorWindow;
+  const main = mainWindow;
+  return (
+    (win !== null && !win.isDestroyed() && hasDeferredPresentation(win)) ||
+    (main !== null && !main.isDestroyed() && hasDeferredPresentation(main))
+  );
+}
+
+/**
+ * Every close of App Advisor (its close button, a close request, the window
+ * going away) wins over an open still waiting for the person to come back,
+ * in the separate window or in the main window's panel.
+ */
+function dropWaitingAppAdvisorPresentation(win: BrowserWindow): void {
+  appAdvisorPresentationGeneration += 1;
+  appAdvisorWaitingGeneration = null;
+  cancelDeferredPresentation(win);
 }
 
 /**
  * Shows the main window for the floating panel inside it, without taking OS
  * focus from another app for a background request (CAN-1993).
  */
-function presentAppAdvisorPanel(request?: AppAdvisorWindowOpenRequest): void {
+function presentAppAdvisorPanel(
+  request: AppAdvisorWindowOpenRequest | undefined,
+  stillWanted: () => boolean,
+): 'presented' | 'waiting' | 'dropped' {
   const main = mainWindow;
-  if (!main || main.isDestroyed() || !shouldShowUiAutomationWindow()) return;
-  if (main.isMinimized()) main.restore();
+  if (!main || main.isDestroyed() || !shouldShowUiAutomationWindow()) {
+    return 'dropped';
+  }
   // A request that arrives while the person is in another app did not come
-  // from their own input here, whether or not it says `background`.
-  if (!mayTakeForeground()) {
-    if (!main.isVisible()) main.showInactive();
-    return;
-  }
-  if (!main.isVisible()) main.show();
-  if (request?.focus !== false) {
-    main.focus();
-    appAdvisorHost?.focus();
-  }
+  // from their own input here, whether or not it says `background`. It
+  // waits for them to come back: restoring or showing the window now, even
+  // inactive, would put it in front of the app they are using.
+  return presentWhenForegroundAllowed(
+    main,
+    (): void => {
+      if (main.isMinimized()) main.restore();
+      if (!main.isVisible()) main.show();
+      if (request?.focus !== false) {
+        main.focus();
+        appAdvisorHost?.focus();
+      }
+    },
+    { stillWanted },
+  );
 }
 
 async function openAppAdvisorWindow(
   request?: AppAdvisorWindowOpenRequest,
 ): Promise<AppAdvisorWindowState> {
-  const selection = beginAppAdvisorWindowSelection(request, 'open');
+  // Taken before any await: from here on, a presentation an older open
+  // left waiting is stale, whichever window it targets.
+  appAdvisorPresentationGeneration += 1;
+  const presentation = appAdvisorPresentationGeneration;
+  const stillWanted = (): boolean =>
+    presentation === appAdvisorPresentationGeneration;
+  // Once a newer open or a close replaced this one, it sends no selection,
+  // the same check that skips its placement below (CAN-9542).
+  const selection = beginAppAdvisorWindowSelection(request, stillWanted);
   const win = await createAppAdvisorWindowIfMissing(
     appAdvisorRequestedLayout(request),
   );
-  const { archivedChat, customBot, selectsBotChat } =
-    await sendAppAdvisorWindowRequestCommands(request, selection.send);
-  // A newer open selected something meanwhile: it places and shows the
-  // window, and this one's selection was not sent. A newer ensure only drops
-  // this one's selection; this open still places the window (CAN-8917).
-  if (selection.superseded()) return getAppAdvisorWindowState();
+  const { archivedChat, customBot } = await sendAppAdvisorWindowRequestCommands(
+    request,
+    selection.send,
+  );
+  // A newer open of any kind, or a close, decided what shows, and this
+  // one sent no selection once it was replaced (CAN-9542). A newer ensure only drops this
+  // one's selection; this open still places the window (CAN-8917).
+  if (!stillWanted()) return getAppAdvisorWindowState();
   appAdvisorMinimized = false;
-  // A custom Bot never opens in the floating panel, which cannot show it,
-  // and its chat opens in its separate window when that shows (CAN-8614).
+  // A custom Bot opens only on the docked page, never in the floating panel
+  // or the separate window (CAN-8614, CAN-9934).
   const layout = await applyAppAdvisorWindowLayout(
     win,
     botWindowLayout(
@@ -4358,47 +4346,48 @@ async function openAppAdvisorWindow(
         archivedChat,
         docked: appAdvisorHost?.placement === 'docked',
       }),
-      {
-        customBot,
-        selectsChat: selectsBotChat,
-        shown: isAppAdvisorVisible() ? currentAppAdvisorLayout() : null,
-      },
+      customBot,
     ),
+    stillWanted,
   );
   if (layout === 'superseded') {
-    // A close (or another open) replaced this one while the panel painted;
-    // that move decided what shows.
+    // A close (or another open) replaced this one before it showed the
+    // view; that move decided what shows.
   } else if (layout === 'floating' || layout === 'docked') {
-    presentAppAdvisorPanel(request);
+    if (presentAppAdvisorPanel(request, stillWanted) === 'waiting') {
+      appAdvisorWaitingGeneration = presentation;
+      // The waiting show reveals the main window without this open's own
+      // callback; its panel's state goes out when that happens.
+      mainWindow?.once('show', broadcastAppAdvisorWindowState);
+    }
   } else if (shouldShowUiAutomationWindow()) {
     // Keep UI-automation windows hidden/unfocused (still scriptable) so both
     // E2E and unpackaged release-like suites stay headless by default.
-    if (!mayTakeForeground()) {
-      // CAN-1993: an agent or automation asked for the window while the user
-      // is in another application, whether or not it says `background`. `show()` is `activateIgnoringOtherApps:YES`
-      // on macOS and would yank this app in front of theirs, so only make the
-      // window visible; it comes forward when they return on their own.
-      if (win.isMinimized()) {
-        win.restore();
-      }
-      if (!win.isVisible()) {
-        win.showInactive();
-      }
-    } else {
-      win.show();
-      if (win.isMinimized()) {
-        win.restore();
-      }
-      if (request?.focus !== false) {
-        win.focus();
-        if (typeof win.moveTop === 'function') {
-          win.moveTop();
+    // CAN-1993: an agent or automation that asks for the window while the
+    // user is in another application, whether or not it says `background`,
+    // waits for them to come back. `show()` is `activateIgnoringOtherApps:YES`
+    // on macOS, and `restore()` or `showInactive()` would still put the
+    // window in front of their app.
+    const outcome = presentWhenForegroundAllowed(
+      win,
+      (): void => {
+        win.show();
+        if (win.isMinimized()) {
+          win.restore();
         }
-        appAdvisorHost?.focus();
-      }
-    }
+        if (request?.focus !== false) {
+          win.focus();
+          if (typeof win.moveTop === 'function') {
+            win.moveTop();
+          }
+          appAdvisorHost?.focus();
+        }
+      },
+      { stillWanted },
+    );
+    if (outcome === 'waiting') appAdvisorWaitingGeneration = presentation;
   }
-  if (request?.focusComposer === true) {
+  if (request?.focusComposer === true && layout !== 'superseded') {
     sendAppAdvisorWindowCommand({ type: 'focus_composer' });
   }
   broadcastAppAdvisorWindowState();
@@ -4410,7 +4399,7 @@ async function ensureAppAdvisorWindow(
 ): Promise<AppAdvisorWindowState> {
   // An ensure drops an older request's stale selection but never cancels a
   // pending open's placement: it does not show the window (CAN-8917).
-  const selection = beginAppAdvisorWindowSelection(request, 'ensure');
+  const selection = beginAppAdvisorWindowSelection(request);
   await createAppAdvisorWindowIfMissing();
   await sendAppAdvisorWindowRequestCommands(request, selection.send);
   return getAppAdvisorWindowState();
@@ -4421,18 +4410,20 @@ async function closeAppAdvisorWindow(
 ): Promise<AppAdvisorWindowCloseResult> {
   const win = appAdvisorWindow;
   if (!win || win.isDestroyed()) {
+    // An open still making the window is replaced too (CAN-9542).
+    appAdvisorPresentationGeneration += 1;
     return { open: false, focused: false, layout: 'full' };
   }
   // CAN-9059: Back's close checks placement here, synchronously with the
   // hide below, so it never hides a panel or window that replaced the dock.
-  if (
-    appAdvisorDockOnlyCloseRefused({
-      options,
-      docked: appAdvisorHost?.placement === 'docked',
-    })
-  ) {
-    return { ...getAppAdvisorWindowState(), dockOnlyClose: 'refused' };
+  const refusal = appAdvisorDockOnlyCloseRefusal({
+    options,
+    placement: appAdvisorHost?.placement ?? 'full',
+  });
+  if (refusal !== null) {
+    return { ...getAppAdvisorWindowState(), dockOnlyClose: refusal };
   }
+  dropWaitingAppAdvisorPresentation(win);
   appAdvisorMinimized = appAdvisorCloseLeavesBubble({
     options,
     floating: appAdvisorHost?.placement === 'floating',
@@ -4457,6 +4448,14 @@ async function toggleAppAdvisorWindow(
   request?: AppAdvisorWindowOpenRequest,
 ): Promise<AppAdvisorWindowState> {
   if (isAppAdvisorVisible()) {
+    return closeAppAdvisorWindow();
+  }
+  // An open still waiting for the person counts as open: toggling again
+  // closes it, through the same path as any close, instead of queueing
+  // another. The waiting entry leaves once it runs.
+  // A minimized one is not waiting on the toggle: this toggle comes from the
+  // person, so it opens (restores) it.
+  if (isAppAdvisorOpenWaiting() && appAdvisorWindow?.isMinimized() !== true) {
     return closeAppAdvisorWindow();
   }
   return openAppAdvisorWindow({ ...request, focus: true });
@@ -4582,23 +4581,10 @@ function createWindowWithState(preferences: PreferencesData): void {
   }
 
   // Window state tracking
-  mainWindow.on('resize', () => {
-    if (mainWindow) debouncedSaveWindowState(mainWindow);
-  });
-  mainWindow.on('move', () => {
-    if (mainWindow) debouncedSaveWindowState(mainWindow);
-  });
-  mainWindow.on('maximize', () => {
-    if (mainWindow) void saveWindowState(mainWindow);
-  });
-  mainWindow.on('unmaximize', () => {
-    if (mainWindow) void saveWindowState(mainWindow);
-  });
-  mainWindow.on('enter-full-screen', () => {
-    if (mainWindow) void saveWindowState(mainWindow);
-  });
-  mainWindow.on('leave-full-screen', () => {
-    if (mainWindow) void saveWindowState(mainWindow);
+  attachMainWindowStateTracking(mainWindow, {
+    getCurrentWindow: () => mainWindow,
+    debouncedSaveWindowState,
+    saveWindowState,
   });
   // Abandonment anchor for the activation journey (CAN-1967). Focus is the
   // cheapest reliable "user is here" signal; the mutator is monotonic so a
@@ -4616,6 +4602,13 @@ function createWindowWithState(preferences: PreferencesData): void {
       if (result.changed) requestActivationRecompute();
     });
   });
+
+  // The docked page and floating panel are on screen only while the main
+  // window is (CAN-9868).
+  mainWindow.on('minimize', broadcastAppAdvisorWindowState);
+  mainWindow.on('restore', broadcastAppAdvisorWindowState);
+  mainWindow.on('hide', broadcastAppAdvisorWindowState);
+  mainWindow.on('show', broadcastAppAdvisorWindowState);
 
   mainWindow.on('ready-to-show', () => {
     // Linux is already mapped; do not undo a user's hide during startup.
@@ -4697,119 +4690,58 @@ function createWindowWithState(preferences: PreferencesData): void {
   });
 
   const panelClipboardWriters = new WeakSet<WebContents>();
-  /** The app's own renderer pages, which the permission checks below trust. */
-  const trustedRendererPages = (): {
-    pages: string[];
-    devUrl: string | undefined;
-  } => {
-    const pages = rendererOrigin.trustedRendererPageUrls();
-    const devUrl = is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined;
-    if (devUrl) {
-      pages.push(new URL(MAIN_WINDOW_RENDERER_PAGE, devUrl).href);
-      pages.push(appAdvisorDevServerUrl(devUrl));
-    }
-    return { pages, devUrl };
-  };
   mainWindow.webContents.session.setPermissionRequestHandler(
     (webContents, permission, callback, details) => {
-      if (permission === 'clipboard-sanitized-write') {
-        const { pages, devUrl } = trustedRendererPages();
-        callback(
-          allowsRendererClipboardWrite(
-            webContents,
-            details,
-            pages,
-            devUrl,
-            panelClipboardWriters.has(webContents),
-          ),
-        );
-        return;
-      }
-      // Voice dictation is the only renderer feature that requests media.
-      // Grant microphone-only access, deny everything else (including video).
-      if (permission !== 'media' || !('mediaTypes' in details)) {
-        callback(false);
-        return;
-      }
-      const hostOs = hostOperatingSystem();
-      if (!hostOs || !isVoiceDictationPlatform(hostOs)) {
-        callback(false);
-        return;
-      }
-      const mediaTypes = details.mediaTypes ?? [];
-      const isAudioOnly =
-        mediaTypes.length > 0 && mediaTypes.every((type) => type === 'audio');
-      if (!isAudioOnly) {
-        callback(false);
-        return;
-      }
-      if (isVoiceSystemAccessPlatform(hostOs)) {
-        // macOS defers to its TCC decision.
-        callback(
-          systemPreferences.getMediaAccessStatus('microphone') === 'granted',
-        );
-        return;
-      }
-      // Linux has no system microphone permission (and no
-      // getMediaAccessStatus), so the app is the only gate: allow audio-only
-      // capture to the app's own renderer pages (the check the clipboard uses
-      // too), and getUserMedia reports a missing or busy device.
-      const { pages, devUrl } = trustedRendererPages();
       callback(
-        isTrustedRendererPageRequest(webContents, details, pages, devUrl),
+        decideMainWindowPermissionRequest(
+          { webContents, permission, details },
+          {
+            getTrustedRendererPages: () =>
+              buildTrustedRendererPages(
+                rendererOrigin.trustedRendererPageUrls(),
+                is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined,
+              ),
+            isPanelClipboardWriter: () =>
+              panelClipboardWriters.has(webContents),
+            allowsRendererClipboardWrite,
+            isTrustedRendererPageRequest,
+            getHostOperatingSystem: hostOperatingSystem,
+            isVoiceDictationPlatform,
+            isVoiceSystemAccessPlatform,
+            isMicrophoneAccessGranted: () =>
+              systemPreferences.getMediaAccessStatus('microphone') ===
+              'granted',
+          },
+        ),
       );
     },
   );
 
   const layerOpenerWindow = mainWindow;
   mainWindow.webContents.setWindowOpenHandler((details) => {
-    // Only the main renderer may open a recognized same-origin layer.
-    // Everything else falls through to the existing aux/deny-all policy.
-    const openerWindow = mainWindow;
-    if (openerWindow === layerOpenerWindow && !openerWindow.isDestroyed()) {
-      const slot = decideOverlayLayerWindowOpen(
-        details,
-        layerOpenerWindow.webContents.id,
-        openerWindow.webContents.id,
-      );
-      if (slot) {
-        return overlayLayerHost.createWindowOpenResponse(openerWindow, slot);
-      }
+    const decision = decideMainWindowOpenAction(details, {
+      layerOpenerWindow,
+      currentMainWindow: mainWindow,
+      decideOverlayLayerWindowOpen,
+      createOverlayLayerWindowOpenResponse: (openerWindow, slot) =>
+        overlayLayerHost.createWindowOpenResponse(openerWindow, slot),
+      decidePanelAuxWindowOpen,
+      isOpenExternallyClick,
+    });
+    if (decision.externalNavigation) {
+      void (
+        decision.externalNavigation.kind === 'open-external'
+          ? openExternalGuarded(decision.externalNavigation.url)
+          : routeSafeNavigation({
+              url: decision.externalNavigation.url,
+              sender: mainWindowRendererReady
+                ? (mainWindow?.webContents ?? null)
+                : null,
+              source: 'app-link',
+            })
+      ).catch(() => undefined);
     }
-
-    // Panel pull-outs retain their existing narrow about:blank allow path.
-    const auxWebContentsId = mainWindow?.webContents.id;
-    const auxDecision = decidePanelAuxWindowOpen(
-      details,
-      auxWebContentsId,
-      auxWebContentsId,
-      // The pull-out opens at the main window's interface scale.
-      { zoomFactor: mainWindow?.webContents.getZoomFactor() },
-    );
-    if (auxDecision) {
-      return auxDecision;
-    }
-
-    const safeSchemes = new Set(['http:', 'https:', 'mailto:']);
-    try {
-      const parsed = new URL(details.url);
-      if (safeSchemes.has(parsed.protocol)) {
-        void (
-          isOpenExternallyClick(details)
-            ? openExternalGuarded(details.url)
-            : routeSafeNavigation({
-                url: details.url,
-                sender: mainWindowRendererReady
-                  ? (mainWindow?.webContents ?? null)
-                  : null,
-                source: 'app-link',
-              })
-        ).catch(() => undefined);
-      }
-    } catch {
-      // Malformed URL — do not open
-    }
-    return { action: 'deny' };
+    return decision.response;
   });
 
   // Harden every panel aux window the allow-path above creates: deny-all
@@ -4894,56 +4826,34 @@ function createWindowWithState(preferences: PreferencesData): void {
   mainWindow.webContents.on(
     'did-fail-load',
     (_event, errorCode, errorDescription, _validatedURL, isMainFrame): void => {
-      if (!isMainFrame || errorCode === -3) return;
-      getObservabilityService().recordAppDiagnostic({
-        version: 1,
-        timestamp: new Date().toISOString(),
-        kind: 'renderer_did_fail_load',
-        reason: `${errorDescription} (code ${String(errorCode)})`,
-      });
+      const diagnostic = buildRendererDidFailLoadDiagnostic(
+        errorCode,
+        errorDescription,
+        isMainFrame,
+      );
+      if (!diagnostic) return;
+      getObservabilityService().recordAppDiagnostic(diagnostic);
       // eslint-disable-next-line no-console
       console.error(
-        `Renderer failed to load: ${errorDescription} (code ${errorCode})`,
+        formatRendererDidFailLoadErrorMessage(errorCode, errorDescription),
       );
     },
   );
 
   mainWindow.webContents.on('console-message', (details): void => {
-    if (
-      details.level !== 'error' &&
-      details.level !== 'warning' &&
-      !details.message.startsWith('[renderer]')
-    ) {
-      return;
+    const result = classifyRendererConsoleMessage(details);
+    if (!result) return;
+    if (result.diagnostic) {
+      getObservabilityService().recordAppDiagnostic(result.diagnostic);
     }
-
-    const location =
-      details.sourceId && details.lineNumber > 0
-        ? ` (${details.sourceId}:${String(details.lineNumber)})`
-        : '';
-    if (details.level === 'error' || details.level === 'warning') {
-      getObservabilityService().recordAppDiagnostic({
-        version: 1,
-        timestamp: new Date().toISOString(),
-        kind:
-          details.level === 'error'
-            ? 'renderer_console_error'
-            : 'renderer_console_warning',
-        reason: details.message,
-        ...(details.sourceId ? { sourceId: details.sourceId } : {}),
-        ...(details.lineNumber > 0 ? { lineNumber: details.lineNumber } : {}),
-      });
-    }
-    if (details.level === 'error') {
+    if (result.logLevel === 'error') {
       // eslint-disable-next-line no-console
-      console.error(
-        `[renderer:${details.level}] ${details.message}${location}`,
-      );
+      console.error(result.logMessage);
       return;
     }
 
     // eslint-disable-next-line no-console
-    console.warn(`[renderer:${details.level}] ${details.message}${location}`);
+    console.warn(result.logMessage);
   });
 
   mainWindow.webContents.on('render-process-gone', (_event, details): void => {
@@ -4954,14 +4864,9 @@ function createWindowWithState(preferences: PreferencesData): void {
     // survives the crash and its approve settle releases them).
     releaseIdleSplitLocksForRendererLifecycle();
 
-    getExecutionObservabilityIngest().recordAppDiagnostic({
-      version: 1,
-      timestamp: new Date().toISOString(),
-      kind: 'renderer_process_gone',
-      reason: details.reason,
-      exitCode: details.exitCode,
-      rendererSurface: 'main_window',
-    });
+    getExecutionObservabilityIngest().recordAppDiagnostic(
+      buildRendererProcessGoneDiagnostic(details, 'main_window'),
+    );
     // eslint-disable-next-line no-console
     console.error('Renderer process gone', {
       reason: details.reason,
@@ -4979,13 +4884,9 @@ function createWindowWithState(preferences: PreferencesData): void {
     }
 
     rendererRecoveryReloadPending = true;
-    getObservabilityService().recordAppDiagnostic({
-      version: 1,
-      timestamp: new Date().toISOString(),
-      kind: 'renderer_reload_scheduled',
-      reason: details.reason,
-      exitCode: details.exitCode,
-    });
+    getObservabilityService().recordAppDiagnostic(
+      buildRendererReloadDiagnostic('scheduled', details),
+    );
     setTimeout((): void => {
       rendererRecoveryReloadPending = false;
       if (appIsQuitting || !mainWindow || mainWindow.isDestroyed()) {
@@ -4997,17 +4898,13 @@ function createWindowWithState(preferences: PreferencesData): void {
         return;
       }
       mainWindow.webContents.once('did-finish-load', (): void => {
-        getObservabilityService().recordAppDiagnostic({
-          version: 1,
-          timestamp: new Date().toISOString(),
-          kind: 'renderer_reload_finished',
-        });
+        getObservabilityService().recordAppDiagnostic(
+          buildRendererReloadDiagnostic('finished'),
+        );
       });
-      getObservabilityService().recordAppDiagnostic({
-        version: 1,
-        timestamp: new Date().toISOString(),
-        kind: 'renderer_reload_started',
-      });
+      getObservabilityService().recordAppDiagnostic(
+        buildRendererReloadDiagnostic('started'),
+      );
       // A gone renderer leaves the window blank; reloading mirrors the manual
       // Cmd+R recovery while preserving the main process and worktree sessions.
       mainWindow.webContents.reload();
@@ -5037,19 +4934,15 @@ function createWindowWithState(preferences: PreferencesData): void {
   });
 
   mainWindow.on('unresponsive', (): void => {
-    getObservabilityService().recordAppDiagnostic({
-      version: 1,
-      timestamp: new Date().toISOString(),
-      kind: 'renderer_unresponsive',
-    });
+    getObservabilityService().recordAppDiagnostic(
+      buildRendererResponsivenessDiagnostic('unresponsive'),
+    );
   });
 
   mainWindow.on('responsive', (): void => {
-    getObservabilityService().recordAppDiagnostic({
-      version: 1,
-      timestamp: new Date().toISOString(),
-      kind: 'renderer_responsive',
-    });
+    getObservabilityService().recordAppDiagnostic(
+      buildRendererResponsivenessDiagnostic('responsive'),
+    );
   });
 
   if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
@@ -5085,39 +4978,7 @@ const rendererOriginRecordStore: RendererOriginRecordStore = {
 };
 
 function recordRendererOriginDiagnostic(event: RendererOriginDiagnostic): void {
-  const timestamp = new Date().toISOString();
-  if (event.kind === 'migrated') {
-    getObservabilityService().recordAppDiagnostic({
-      version: 1,
-      timestamp,
-      kind: 'renderer_origin_storage_migrated',
-      reason: `${event.from}->${event.to}:${event.outcome}:keys=${String(
-        event.keyCount,
-      )}:indexeddb=${String(event.indexedDbCount)}`,
-    });
-    return;
-  }
-  if (event.kind === 'migration-failed') {
-    getObservabilityService().recordAppDiagnostic({
-      version: 1,
-      timestamp,
-      kind: 'renderer_origin_storage_migration_failed',
-      reason: `${event.from}->${event.to}`,
-      error: event.error,
-    });
-    return;
-  }
-  getObservabilityService().recordAppDiagnostic({
-    version: 1,
-    timestamp,
-    kind: 'renderer_code_cache_scheme_fallback',
-    reason: `${event.reason}:storage_migrated=${String(event.storageMigrated)}`,
-    ...(event.detail ? { error: event.detail } : {}),
-  });
-  // eslint-disable-next-line no-console
-  console.warn(
-    `Renderer scheme fell back to file:// (${event.reason}); the experiment was turned off.`,
-  );
+  recordRendererOriginDiagnosticWithRecorder(getObservabilityService(), event);
 }
 
 /**
@@ -5159,25 +5020,12 @@ const rendererOrigin = createRendererOriginController({
 });
 setRendererCodeCacheSchemeStatusSource(() => rendererOrigin.status());
 
-/**
- * Increment the persisted guest-session counter once per app launch when the
- * saved cloud credential is a guest credential (CAN-936, WS3). Runs in the main
- * process so renderer double-mounts cannot double-count. Best-effort: any
- * failure is logged and swallowed so it never blocks startup.
- */
-async function incrementGuestSessionCountOnLaunch(): Promise<void> {
-  try {
-    const account = await loadCanopyCloudAccount();
-    if (!isGuestAccount(account)) {
-      return;
-    }
-    await updatePreferencesFile((existing) => ({
-      guestSessionCount: (existing.guestSessionCount ?? 0) + 1,
-    }));
-  } catch (error) {
-    // eslint-disable-next-line no-console
-    console.error('Failed to increment guest session count:', error);
-  }
+function incrementGuestSessionCountOnLaunch(): Promise<void> {
+  return incrementGuestSessionCountOnLaunchWithDeps({
+    loadAccount: loadCanopyCloudAccount,
+    isGuestAccount,
+    updatePreferences: updatePreferencesFile,
+  });
 }
 
 // --- Share deep links (CAN-2361) -----------------------------------------
@@ -5188,16 +5036,9 @@ async function incrementGuestSessionCountOnLaunch(): Promise<void> {
 // `@canopy/protocol/share-deep-link` and buffering in
 // `./deep-link/deep-link-service`.
 
-// CAN-2781: canopy-branded staging share pages emit canopy:// links while the
-// internal desktop build retains its unstoppable-code primary identity.
-const INTERNAL_DEEP_LINK_COMPATIBILITY_SCHEME = 'canopy';
-const DEEP_LINK_SCHEMES: readonly string[] = Array.from(
-  new Set([
-    BRAND.internalName,
-    ...(getCanopyReleaseFlavor() === 'internal'
-      ? [INTERNAL_DEEP_LINK_COMPATIBILITY_SCHEME]
-      : []),
-  ]),
+const DEEP_LINK_SCHEMES: readonly string[] = resolveDeepLinkSchemes(
+  BRAND.internalName,
+  getCanopyReleaseFlavor(),
 );
 
 function focusMainWindowForDeepLink(): void {
@@ -5288,32 +5129,15 @@ function showMainWindowFromRemoteWindow(): void {
   });
 }
 
-function reportMainWindowRecreationFailure(error: unknown): void {
-  // eslint-disable-next-line no-console
-  console.error('Failed to recreate the main window:', error);
-}
-
-function appActivationWindows(): AppActivationWindows<BrowserWindow> {
-  return {
-    mainWindow,
-    remoteWindows: getRemoteControlRuntime()?.liveMachineWindows() ?? [],
+const { appActivationWindows, bringAppWindowForward } =
+  createAppActivationWindowHelpers<BrowserWindow>({
+    getMainWindow: () => mainWindow,
+    getRemoteWindows: () =>
+      getRemoteControlRuntime()?.liveMachineWindows() ?? [],
     lastFocusedAt: (window) => primaryWindowFocus.lastFocusedAt(window),
-  };
-}
-
-/**
- * Bring forward the window a Dock click or the tray chose (CAN-4247). No
- * `steal`: the user already activated the app.
- */
-function bringAppWindowForward(
-  target: AppActivationTarget<BrowserWindow>,
-): void {
-  if (target.kind === 'focus') {
-    focusWindow(target.window);
-    return;
-  }
-  ensureMainWindowFromPreferences().catch(reportMainWindowRecreationFailure);
-}
+    focusWindow,
+    ensureMainWindow: ensureMainWindowFromPreferences,
+  });
 
 function registerDeepLinkProtocolClient(): void {
   // E2E launches must not mutate the developer machine's OS handler
@@ -5374,143 +5198,83 @@ if (!hasSingleInstanceLock) {
   // nothing until a launch that uses it registers the handler.
   registerRendererSchemePrivileges();
 
-  setOrgProjectDeepLinkSender((event): boolean => {
-    const target = mainWindow;
-    // A window that exists is not a window that can receive: IPC sent before
-    // the renderer's listener attaches goes nowhere and is not replayed. Same
-    // readiness gate the auto-archive notification buffer uses, so an
-    // undelivered result is retried from `notifyStartupUnlocked`.
-    if (
-      !mainWindowRendererReady ||
-      !target ||
-      target.isDestroyed() ||
-      target.webContents.isDestroyed()
-    ) {
-      return false;
-    }
-    sendToWebContents(
-      target.webContents,
-      IPC_CHANNELS.deepLinkOrgProjectOpen,
-      event,
-    );
-    return true;
-  });
+  setOrgProjectDeepLinkSender((event): boolean =>
+    deliverOrgProjectDeepLink(event, {
+      getMainWindow: () => mainWindow,
+      isMainWindowRendererReady: () => mainWindowRendererReady,
+      sendOrgProjectOpen: (webContents, payload) =>
+        sendToWebContents(
+          webContents,
+          IPC_CHANNELS.deepLinkOrgProjectOpen,
+          payload,
+        ),
+    }),
+  );
 
-  setDeepLinkSender((link): boolean => {
-    const window = mainWindow;
-    if (!window || window.isDestroyed()) return false;
-    focusMainWindowForDeepLink();
-    if ('destination' in link && link.destination === 'org-project') {
-      // Authorization is asynchronous, so the result is delivered through the
-      // host's own buffer against whatever window is current then — this
-      // `window` may be gone by the time there is one.
-      handleOrgProjectDeepLink(link);
-      return true;
-    }
-    if ('destination' in link && link.destination === 'workflow-draft') {
-      if (!mainWindowRendererReady || window.webContents.isDestroyed())
-        return false;
-      sendToWebContents(
-        window.webContents,
-        IPC_CHANNELS.appAdvisorWorkflowDraftOpen,
-        { botId: link.botId },
-      );
-      return true;
-    }
-    if ('destination' in link && link.destination === 'settings') {
-      if (!mainWindowRendererReady || window.webContents.isDestroyed())
-        return false;
-      if (link.section === 'privacy' && link.optIn) {
+  setDeepLinkSender((link): boolean =>
+    deliverDeepLink(link, {
+      getMainWindow: () => mainWindow,
+      isMainWindowRendererReady: () => mainWindowRendererReady,
+      focusMainWindow: focusMainWindowForDeepLink,
+      handleOrgProjectDeepLink,
+      sendWorkflowDraftOpen: (webContents, payload) =>
         sendToWebContents(
-          window.webContents,
+          webContents,
+          IPC_CHANNELS.appAdvisorWorkflowDraftOpen,
+          payload,
+        ),
+      sendPrivacyOptInOpen: (webContents, payload) =>
+        sendToWebContents(
+          webContents,
           IPC_CHANNELS.deepLinkPrivacyOptInOpen,
-          link.optIn,
-        );
-      } else {
+          payload,
+        ),
+      sendSettingsOpen: (webContents, section) =>
         sendToWebContents(
-          window.webContents,
+          webContents,
           IPC_CHANNELS.deepLinkSettingsOpen,
-          link.section,
-        );
-      }
-      recordDesktopInstanceEvent({
-        event: 'link-delivered',
-        windowId: window.id,
-        destination: 'settings',
-      });
-      return true;
-    }
-    if ('destination' in link) {
-      sendToWebContents(
-        window.webContents,
-        IPC_CHANNELS.deepLinkRemoteControlOpen,
-      );
-      return true;
-    }
-    sendToWebContents(window.webContents, IPC_CHANNELS.deepLinkShareOpen, link);
-    // APP_OPENED funnel leg (CAN-2361 PR4): reported at delivery, when the
-    // link demonstrably reached a live window. Fire-and-forget.
-    // A shared-container externalId is the capability token itself. It must
-    // never enter public-share analytics or logs.
-    if (
-      link.entity !== 'shared-container' &&
-      link.automationSource !== 'curated'
-    ) {
-      void reportShareHandoffEvent({
-        entity: link.entity,
-        externalId: link.externalId,
-        eventType: 'APP_OPENED',
-        audience: link.audience,
-      });
-    }
-    return true;
-  });
+          section,
+        ),
+      recordSettingsLinkDelivered: (windowId) =>
+        recordDesktopInstanceEvent({
+          event: 'link-delivered',
+          windowId,
+          destination: 'settings',
+        }),
+      sendRemoteControlOpen: (webContents) =>
+        sendToWebContents(webContents, IPC_CHANNELS.deepLinkRemoteControlOpen),
+      sendShareOpen: (webContents, payload) =>
+        sendToWebContents(webContents, IPC_CHANNELS.deepLinkShareOpen, payload),
+      reportShareHandoffEvent,
+    }),
+  );
 
   // Returning from browser checkout (CAN-4028). The link is a refresh hint:
   // the renderer re-reads access from the server and decides everything from
   // that answer. Nothing here grants access or names a model to select.
-  setBillingReturnSender((link): boolean => {
-    const window = mainWindow;
-    if (
-      !window ||
-      window.isDestroyed() ||
-      !mainWindowRendererReady ||
-      window.webContents.isDestroyed()
-    )
-      return false;
-    focusMainWindowForDeepLink();
-    sendToWebContents(
-      window.webContents,
-      IPC_CHANNELS.deepLinkBillingUnlocked,
-      link,
-    );
-    return true;
-  });
+  setBillingReturnSender((link): boolean =>
+    deliverBillingReturnDeepLink(link, {
+      getMainWindow: () => mainWindow,
+      isMainWindowRendererReady: () => mainWindowRendererReady,
+      focusMainWindow: focusMainWindowForDeepLink,
+      sendBillingUnlocked: (webContents, payload) =>
+        sendToWebContents(
+          webContents,
+          IPC_CHANNELS.deepLinkBillingUnlocked,
+          payload,
+        ),
+    }),
+  );
 
-  setWebLinkSender(async (url): Promise<boolean> => {
-    const guardedDelivery = await consumeExternalOpenLoopGuard(url);
-    if (guardedDelivery !== null) return guardedDelivery;
-    const window = mainWindow;
-    if (
-      !mainWindowRendererReady ||
-      !window ||
-      window.isDestroyed() ||
-      window.webContents.isDestroyed()
-    ) {
-      return false;
-    }
-    focusMainWindowForDeepLink();
-    try {
-      await routeAppLink({
-        url,
-        sender: window.webContents,
-        source: 'system-default',
-      });
-      return true;
-    } catch {
-      return false;
-    }
-  });
+  setWebLinkSender((url) =>
+    deliverWebLink(url, {
+      consumeExternalOpenLoopGuard,
+      getMainWindow: () => mainWindow,
+      isMainWindowRendererReady: () => mainWindowRendererReady,
+      focusMainWindow: focusMainWindowForDeepLink,
+      routeAppLink,
+    }),
+  );
 }
 
 // -------------------------------------------------------------------------
@@ -5576,7 +5340,6 @@ async function terminalScopeExists(
   // These scopes have no canonical worktree row. Their host projection must exist.
   const { isCoworkWorkspace } = await import('./lib/workspace-registry');
   if (
-    target.projectId !== SHARED_CONTAINER_VIEWER_PROJECT_ID &&
     !isBotProjectId(target.projectId) &&
     !(
       target.worktreeId === COWORK_HOME_WORKTREE_ID &&
@@ -5591,6 +5354,20 @@ async function terminalScopeExists(
 
 void app.whenReady().then(async (): Promise<void> => {
   if (!hasSingleInstanceLock) return;
+  try {
+    await installDesktopAgentSessionRuntime();
+  } catch (error) {
+    // Without the agent runtimes no session can run; fail visibly instead of
+    // leaving startup stalled with no window. The refusal also writes the
+    // message to stderr for diagnostics.
+    exitForW5HostRefusal(
+      `Agent runtimes failed to load: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+    return;
+  }
+  startHeapGuard();
   // Before any memory work starts, so no Bot memory commit runs by path.
   installBotMemoryFolderCommit();
   try {
@@ -5673,13 +5450,14 @@ void app.whenReady().then(async (): Promise<void> => {
   initializeSidebarItemGroups();
   if (__CANOPY_E2E__) {
     // The performance harness's J1 journey reads when main became ready.
+    const { markE2eStartup } = await import('./lib/e2e-startup-marks');
     markE2eStartup('mainReady');
   }
   app.setName(getRuntimeAppName());
   electronApp.setAppUserModelId(getRuntimeAppUserModelId());
   await discardStaleSessionImportArtifacts().catch(() => undefined);
   if (__CANOPY_E2E__) {
-    installE2eChatEventIngestor();
+    await installE2eChatEventIngestor();
     // The performance harness reads and resets the work counters here.
     installWorkCountersQuery();
   }
@@ -5723,7 +5501,7 @@ void app.whenReady().then(async (): Promise<void> => {
   usageAnalyticsOptOutPing ??= startProductionUsageAnalyticsOptOutPing(
     () => appIsQuitting,
   );
-  childToolsSettlement ??= startChildToolsSettlement();
+  childToolsSettlement ??= agentSessionRuntime().startChildToolsSettlement();
   setCodexGatewayProxyDiagnosticSink((record) => {
     getObservabilityService().recordSessionDiagnostic(record);
   });
@@ -5762,9 +5540,6 @@ void app.whenReady().then(async (): Promise<void> => {
   // client in Electron main; it self-gates on the cloud capability and never
   // throws.
   getSharedRunCommentPoller().start();
-  // Realtime accelerates recipient-inbox discovery; the independent heartbeat
-  // remains the delivery guarantee when SSE is unavailable or disconnected.
-  getSharedContainerInboxWatcher().start();
   // Resolve the user's login-shell PATH in the background now so the first
   // terminal/agent spawn never blocks on (or falls back around) the
   // multi-second interactive shell init. Lookups launch through the
@@ -5851,18 +5626,22 @@ void app.whenReady().then(async (): Promise<void> => {
     })
     .catch(() => undefined);
 
-  // Set dock icon on macOS (cosmetic — app bundle icon is the fallback)
+  // Set the dev Dock icon on macOS. Packaged builds keep the bundle icon:
+  // a static setIcon would replace the system-rendered Icon Composer icon
+  // (light, dark, and tinted) for the life of the process.
   if (process.platform === 'darwin' && app.dock) {
-    const iconPath = getIconPath();
-    try {
-      app.dock.setIcon(iconPath);
-    } catch (error) {
-      // Icon loading is non-critical; the .app bundle icon is used by default
-      // eslint-disable-next-line no-console
-      console.warn('Failed to set dock icon, falling back to bundle icon.', {
-        iconPath,
-        error,
-      });
+    if (is.dev) {
+      const iconPath = getIconPath();
+      try {
+        app.dock.setIcon(iconPath);
+      } catch (error) {
+        // Icon loading is non-critical; the .app bundle icon is used by default
+        // eslint-disable-next-line no-console
+        console.warn('Failed to set dock icon, falling back to bundle icon.', {
+          iconPath,
+          error,
+        });
+      }
     }
   }
 
@@ -5876,13 +5655,12 @@ void app.whenReady().then(async (): Promise<void> => {
     attachLinkContextMenu(window, linkContextMenuDeps(window.webContents));
   });
 
-  // A failed or timed-out LaunchDarkly start leaves every flag on its
-  // enabled-but-unavailable fallback. The service retries with backoff and
-  // records the outage in app-events; focus and power resume retry early
-  // (CAN-3511). Consumers below react through snapshot broadcasts.
-  getFeatureFlagService().setDiagnosticRecorder((record): void => {
-    getObservabilityService().recordAppDiagnostic(record);
-  });
+  // Core-daemon runs the one feature flag evaluator (CAN-9905): a failed or
+  // timed-out LaunchDarkly start leaves every flag on its
+  // enabled-but-unavailable fallback, and the daemon retries with backoff and
+  // logs the outage. Focus and power resume ask it to retry early (CAN-3511).
+  // Main mirrors its state; consumers below react through snapshot
+  // broadcasts.
   await loadCanopyCloudAccount().catch((error: unknown): void => {
     // Account storage is optional for startup; Labs uses the cached account
     // until the existing account recovery path publishes a newer snapshot.
@@ -5939,7 +5717,10 @@ void app.whenReady().then(async (): Promise<void> => {
   loadModelsFromPackageJson(initialFeatureFlags);
   try {
     let initialCatalogHydrated = false;
-    const service = createAiGatewayModelCatalogService({
+    // CAN-9909: core-daemon owns the catalog refresh and its cache; main
+    // reads the cache once, then applies what the daemon publishes.
+    const service = createAiGatewayModelCatalogFollower({
+      route: gatewayCatalogDaemonRoute,
       serverOrigin: getCanopyCloudBaseUrl(),
       brandApiNamespace: BRAND.web.apiNamespace,
       onCatalog: async (catalog): Promise<void> => {
@@ -5962,7 +5743,7 @@ void app.whenReady().then(async (): Promise<void> => {
     setAiGatewayCatalogStatus(service.getStatus());
     setAiGatewayCatalogRetryHandler(() => service.retry());
     // Await one small asynchronous disk read before persisted model
-    // preferences are validated. Network work begins only after hydration.
+    // preferences are validated. Following the daemon begins only after it.
     await service.hydrate();
     initialCatalogHydrated = true;
     service.start();
@@ -5987,7 +5768,8 @@ void app.whenReady().then(async (): Promise<void> => {
   }
   await initializeModelHarnessRegistry();
   setModelHarnessAssignmentController(modelHarnessAssignmentController);
-  await refreshAgentModelsFromStore();
+  // A daemon outage must not keep the main window from opening (CAN-9909).
+  await refreshAgentModelsAtStartup(broadcastModelRegistryUpdated);
   const preferences = await readPreferencesFile();
   // Decide this launch's renderer origin now, moving origin-keyed storage
   // first when the experiment changed since the last launch (off and never
@@ -6097,8 +5879,16 @@ void app.whenReady().then(async (): Promise<void> => {
   setDesktopCanopyRuntime(desktopCanopyRuntime);
   // CAN-8885: main's unwired hook pauses go to the daemon where selected.
   registerDesktopDaemonHookPauseRoute();
+  // CAN-3820: main's unwired branch renames go to the daemon where selected.
+  registerDesktopDaemonBranchRenameRoute();
   // CAN-4413: the local window's own hook saves go to the daemon where selected.
   registerDesktopDaemonHookSettingsRoute();
+  // CAN-9238: the transient-retry readers list operations on the daemon where
+  // it holds the operation ledger.
+  registerDesktopDaemonOperationListRoute();
+  // CAN-9827: a window's pull request create and base update go to the
+  // daemon where selected; merge stays in process.
+  registerDesktopDaemonPullRequestWriteRoute();
   // CAN-8244 phase 01f2: a workflow assistant scope's chat data leaves main
   // only toward its pinned owner, decided on every outbound message.
   setWorkflowScopeSelectedOwnerReader(
@@ -6119,1049 +5909,40 @@ void app.whenReady().then(async (): Promise<void> => {
       logMainProcessWarn('[script-run] Start-up reap did not load', error),
   );
   if (__CANOPY_E2E__) {
-    // Selected Windows acceptance fixtures only. Activation shares startup's
-    // existing service registration; no diagnostic transport request is added.
-    interface WindowsBoundaryDiagnosticsConfig {
-      file: string;
-      mode: string;
-      launchId?: string;
-      caseId?: string;
-      fixturePid?: number;
-      owners?: { projectId: string; worktreeId: string }[];
-      firstProjectsLoad?: boolean;
-      firstProjectsLoadFile?: string;
-    }
-    const isWindowsBoundaryDiagnosticsConfig = (
-      value: unknown,
-    ): value is WindowsBoundaryDiagnosticsConfig => {
-      if (
-        !isRecord(value) ||
-        typeof value.file !== 'string' ||
-        typeof value.mode !== 'string'
-      )
-        return false;
-      if (value.launchId !== undefined && typeof value.launchId !== 'string')
-        return false;
-      if (value.caseId !== undefined && typeof value.caseId !== 'string')
-        return false;
-      if (
-        value.fixturePid !== undefined &&
-        typeof value.fixturePid !== 'number'
-      )
-        return false;
-      if (
-        value.firstProjectsLoad !== undefined &&
-        typeof value.firstProjectsLoad !== 'boolean'
-      )
-        return false;
-      if (
-        value.firstProjectsLoadFile !== undefined &&
-        typeof value.firstProjectsLoadFile !== 'string'
-      )
-        return false;
-      return (
-        value.owners === undefined ||
-        (Array.isArray(value.owners) &&
-          value.owners.every(
-            (owner) =>
-              isRecord(owner) &&
-              typeof owner.projectId === 'string' &&
-              typeof owner.worktreeId === 'string',
-          ))
-      );
+    const { installE2eWindowsBoundaryDiagnostics } =
+      await import('./lib/e2e-windows-boundary-diagnostics');
+    const { captureBrowserBoundary, observeLoadedTaskReset } =
+      await import('./lib/e2e-profile-operation-diagnostics');
+    const firstProjectsLoadChannel = 'canopy:e2e:first-projects-load';
+    const firstProjectsLoadStopChannel = 'canopy:e2e:first-projects-load-stop';
+    const releaseFirstProjectsLoad = (window: BrowserWindow): void => {
+      sendToWebContents(window.webContents, firstProjectsLoadStopChannel);
     };
-    const raw = process.env.CANOPY_E2E_WINDOWS_BOUNDARY_DIAGNOSTICS;
-    if (raw && raw.length <= 4096) {
-      try {
-        const parsedConfig: unknown = JSON.parse(raw);
-        if (!isWindowsBoundaryDiagnosticsConfig(parsedConfig))
-          throw new Error('Invalid fixture diagnostic configuration');
-        const config = parsedConfig;
-        const fs = process.getBuiltinModule('fs');
-        const path = process.getBuiltinModule('path');
-        if (
-          !path.isAbsolute(config.file) ||
-          !config.file.endsWith('.jsonl') ||
-          !['setup', 'close', 'loaded-task', 'screenshot'].includes(config.mode)
-        )
-          throw new Error('Invalid fixture diagnostic output');
-        if (
-          [config.launchId, config.caseId].some(
-            (id) =>
-              id !== undefined &&
-              (typeof id !== 'string' || !/^[a-z0-9_-]{1,160}$/i.test(id)),
-          ) ||
-          (config.fixturePid !== undefined &&
-            (!Number.isInteger(config.fixturePid) || config.fixturePid <= 0)) ||
-          (config.firstProjectsLoad !== undefined &&
-            typeof config.firstProjectsLoad !== 'boolean') ||
-          (config.firstProjectsLoad === true &&
-            (config.mode !== 'close' ||
-              typeof config.firstProjectsLoadFile !== 'string' ||
-              !path.isAbsolute(config.firstProjectsLoadFile) ||
-              !config.firstProjectsLoadFile.endsWith('.jsonl') ||
-              config.firstProjectsLoadFile === config.file)) ||
-          (config.firstProjectsLoad !== true &&
-            config.firstProjectsLoadFile !== undefined) ||
-          (config.mode === 'close' &&
-            config.owners !== undefined &&
-            (!Array.isArray(config.owners) ||
-              config.owners.length > 2 ||
-              config.owners.some(
-                (owner) =>
-                  !owner ||
-                  [owner.projectId, owner.worktreeId].some(
-                    (id) =>
-                      typeof id !== 'string' ||
-                      !/^[a-z0-9_-]{1,128}$/i.test(id),
-                  ),
-              ))) ||
-          (config.mode === 'screenshot' &&
-            (config.caseId !== 'two-browser-panels-screenshot' ||
-              typeof config.launchId !== 'string' ||
-              !Number.isInteger(config.fixturePid) ||
-              (config.fixturePid ?? 0) <= 0))
-        )
-          throw new Error('Invalid fixture diagnostic identity');
-        let count = 0,
-          size = 0,
-          stopped = false;
-        const makeLine = (
-          stage: string,
-          details: Record<string, unknown> = {},
-        ): string =>
-          JSON.stringify({
-            stage,
-            pid: process.pid,
-            launchId: config.launchId,
-            caseId: config.caseId,
-            fixturePid: config.fixturePid,
-            wallTime: new Date().toISOString(),
-            monotonicNs: process.hrtime.bigint().toString(),
-            ...details,
-          }) + '\n';
-        const appendLine = (candidate: string): boolean => {
-          if (stopped) return false;
-          try {
-            let line = candidate;
-            const lineBytes = Buffer.byteLength(line);
-            if (
-              count >= 255 ||
-              lineBytes > 16384 ||
-              size + lineBytes > 127 * 1024
-            ) {
-              line = JSON.stringify({ stage: 'observer-truncated' }) + '\n';
-              stopped = true;
-            }
-            fs.appendFileSync(config.file, line);
-            count++;
-            size += Buffer.byteLength(line);
-            return line === candidate;
-          } catch {
-            stopped = true;
-            return false;
-          }
-        };
-        const record = (
-          stage: string,
-          details: Record<string, unknown> = {},
-        ): boolean => {
-          if (stopped) return false;
-          try {
-            return appendLine(makeLine(stage, details));
-          } catch {
-            stopped = true;
-            return false;
-          }
-        };
-        record('app-identity', {
-          userDataDir: app.getPath('userData'),
-          expectedUserDataDir: process.env.CANOPY_DATA_DIR,
-        });
-        if (config.firstProjectsLoad === true) {
-          const firstProjectsLoadChannel = 'canopy:e2e:first-projects-load';
-          const firstProjectsLoadStopChannel =
-            'canopy:e2e:first-projects-load-stop';
-          const firstProjectsLoadObserverKey =
-            '__CANOPY_E2E_FIRST_PROJECTS_LOAD_MAIN__';
-          const firstProjectsLoadFile = config.firstProjectsLoadFile;
-          const allowedStages = new Set([
-            'projects-load-main-entered',
-            'projects-load-main-resolved',
-            'projects-load-main-rejected',
-            'projects-load-renderer-entered',
-            'projects-load-renderer-ipc-resolved',
-            'projects-load-renderer-superseded',
-            'projects-load-renderer-applied',
-            'projects-load-renderer-error',
-            'projects-load-renderer-completed',
-          ]);
-          const allowedErrorKinds = new Set([
-            'error',
-            'type-error',
-            'range-error',
-            'syntax-error',
-            'non-error',
-            'unknown',
-          ]);
-          const allowedErrorCodes = new Set([
-            'ENOENT',
-            'EACCES',
-            'EPERM',
-            'EIO',
-            'ETIMEDOUT',
-            'ECONNRESET',
-            'ERR_IPC_CHANNEL_CLOSED',
-            'unknown',
-          ]);
-          const allowedWarningCodes = new Set([
-            'invalid-canopy-json',
-            'workspace-load-failed',
-          ]);
-          const allowedPhases = new Set(['caught', 'state-preserved']);
-          const allowedSettlementStages = new Set([
-            'ipc',
-            'post-ipc',
-            'post-apply',
-          ]);
-          const allowedSettlements = new Set(['resolved', 'rejected']);
-          const numberKeys = new Set([
-            'requestOrdinal',
-            'generation',
-            'latestGeneration',
-            'rendererSequence',
-            'rendererTimeMs',
-            'itemCount',
-            'priorProjectCount',
-            'warningCount',
-            'invalidIdCount',
-            'invalidWarningIdCount',
-            'workspaceInspectedCount',
-            'workspaceOmittedCount',
-            'worktreeInspectedCount',
-            'worktreeOmittedCount',
-            'warningInspectedCount',
-            'warningOmittedCount',
-          ]);
-          const booleanKeys = new Set([
-            'reconciliationAlreadyAttempted',
-            'silent',
-            'isLoading',
-            'hasHydratedProjects',
-            'superseded',
-            'resolvedThrough',
-            'truncated',
-            'worktreeCountAvailable',
-            'worktreeOmittedCountAvailable',
-            'warningTruncated',
-          ]);
-          const nestedKeys = new Set([
-            'loaded',
-            'merged',
-            'visible',
-            'applied',
-            'preserved',
-          ]);
-          let firstProjectsLoadCount = 0;
-          let firstProjectsLoadBytes = 0;
-          let firstProjectsLoadSequence = 0;
-          let firstProjectsLoadReleased = false;
-          const safeRead = (
-            input: Record<string, unknown>,
-            key: string,
-          ): unknown => {
-            try {
-              return input[key];
-            } catch {
-              return undefined;
-            }
-          };
-          const safeId = (value: unknown): value is string =>
-            typeof value === 'string' &&
-            value.length <= 128 &&
-            /^[a-z0-9._-]+$/i.test(value);
-          const sanitizeDetails = (
-            input: unknown,
-          ): Record<string, unknown> | undefined => {
-            if (!input || typeof input !== 'object' || Array.isArray(input))
-              return undefined;
-            if (!isRecord(input)) return undefined;
-            const source = input;
-            let remainingWorkspaceIds = 8;
-            let remainingWorktreeIds = 32;
-            let remainingWarnings = 8;
-            let remainingWorkspaceInspections = 16;
-            let remainingWorktreeInspections = 64;
-            let remainingWarningInspections = 16;
-            const sanitizeObject = (
-              value: unknown,
-              depth = 0,
-            ): Record<string, unknown> => {
-              if (depth > 1 || !isRecord(value) || Array.isArray(value))
-                return {};
-              const object = value;
-              const projected: Record<string, unknown> = {};
-              for (const key of Array.from(numberKeys)) {
-                const candidate = safeRead(object, key);
-                if (
-                  typeof candidate === 'number' &&
-                  Number.isFinite(candidate) &&
-                  candidate >= 0
-                )
-                  projected[key] = candidate;
-              }
-              for (const key of Array.from(booleanKeys)) {
-                const candidate = safeRead(object, key);
-                if (typeof candidate === 'boolean') projected[key] = candidate;
-              }
-              for (const [key, allowed] of [
-                ['errorKind', allowedErrorKinds],
-                ['errorCode', allowedErrorCodes],
-                ['phase', allowedPhases],
-                ['settlementStage', allowedSettlementStages],
-                ['settlement', allowedSettlements],
-              ] as const) {
-                const candidate = safeRead(object, key);
-                if (typeof candidate === 'string' && allowed.has(candidate))
-                  projected[key] = candidate;
-              }
-              const documentId = safeRead(object, 'documentId');
-              if (safeId(documentId)) projected.documentId = documentId;
-              for (const [key, remaining] of [
-                ['workspaceIds', (): number => remainingWorkspaceIds],
-                ['worktreeIds', (): number => remainingWorktreeIds],
-              ] as const) {
-                const rawValues = safeRead(object, key);
-                if (!Array.isArray(rawValues)) continue;
-                const values: unknown[] = rawValues;
-                const ids: string[] = [];
-                let length: number;
-                try {
-                  length = values.length;
-                } catch {
-                  projected[
-                    `receiver${key === 'workspaceIds' ? 'Workspace' : 'Worktree'}CountAvailable`
-                  ] = false;
-                  continue;
-                }
-                let inspected = 0;
-                for (
-                  let index = 0;
-                  index < length &&
-                  remaining() > 0 &&
-                  (key === 'workspaceIds'
-                    ? remainingWorkspaceInspections > 0
-                    : remainingWorktreeInspections > 0);
-                  index++
-                ) {
-                  inspected++;
-                  if (key === 'workspaceIds') remainingWorkspaceInspections--;
-                  else remainingWorktreeInspections--;
-                  const candidate: unknown = ((): unknown => {
-                    try {
-                      return values[index];
-                    } catch {
-                      return undefined;
-                    }
-                  })();
-                  if (!safeId(candidate)) continue;
-                  ids.push(candidate);
-                  if (key === 'workspaceIds') remainingWorkspaceIds--;
-                  else remainingWorktreeIds--;
-                }
-                projected[key] = ids;
-                const prefix =
-                  key === 'workspaceIds' ? 'Workspace' : 'Worktree';
-                projected[`receiver${prefix}InspectedCount`] = inspected;
-                projected[`receiver${prefix}OmittedCount`] = Math.max(
-                  0,
-                  length - inspected,
-                );
-                if (length > inspected) projected.truncated = true;
-              }
-              const warnings = safeRead(object, 'warningIdentities');
-              if (Array.isArray(warnings)) {
-                const identities: Array<Record<string, string>> = [];
-                let warningLength: number;
-                try {
-                  warningLength = warnings.length;
-                } catch {
-                  warningLength = 0;
-                }
-                let warningInspectedCount = 0;
-                for (
-                  let index = 0;
-                  index < warningLength &&
-                  remainingWarnings > 0 &&
-                  remainingWarningInspections > 0;
-                  index++
-                ) {
-                  warningInspectedCount++;
-                  remainingWarningInspections--;
-                  let warning: unknown;
-                  try {
-                    warning = warnings[index];
-                  } catch {
-                    continue;
-                  }
-                  if (!isRecord(warning) || Array.isArray(warning)) continue;
-                  const workspaceId = safeRead(warning, 'workspaceId');
-                  const code = safeRead(warning, 'code');
-                  const identity: Record<string, string> = {};
-                  if (remainingWorkspaceIds > 0 && safeId(workspaceId)) {
-                    identity.workspaceId = workspaceId;
-                    remainingWorkspaceIds--;
-                  }
-                  if (typeof code === 'string' && allowedWarningCodes.has(code))
-                    identity.code = code;
-                  identities.push(identity);
-                  remainingWarnings--;
-                }
-                projected.warningIdentities = identities;
-                projected.receiverWarningInspectedCount = warningInspectedCount;
-                projected.receiverWarningOmittedCount = Math.max(
-                  0,
-                  warningLength - warningInspectedCount,
-                );
-                if (warningLength > warningInspectedCount)
-                  projected.warningTruncated = true;
-              }
-              for (const key of Array.from(nestedKeys)) {
-                const nested = safeRead(object, key);
-                if (
-                  nested &&
-                  typeof nested === 'object' &&
-                  !Array.isArray(nested)
-                )
-                  projected[key] = sanitizeObject(nested, depth + 1);
-              }
-              return projected;
-            };
-            return sanitizeObject(source);
-          };
-          const senderIdentity = (event: {
-            sender?: WebContents;
-            senderFrame?: Electron.WebFrameMain | null;
-          }): Record<string, number> | undefined => {
-            try {
-              const window = getMainWindow();
-              if (
-                !window ||
-                window.isDestroyed() ||
-                event.sender !== window.webContents ||
-                !event.senderFrame ||
-                event.senderFrame !== event.sender.mainFrame
-              )
-                return undefined;
-              return {
-                senderWebContentsId: event.sender.id,
-                senderFrameRoutingId: event.senderFrame.routingId,
-                senderFrameProcessId: event.senderFrame.processId,
-              };
-            } catch {
-              return undefined;
-            }
-          };
-          const writeSummary = (reason: string): void => {
-            if (!firstProjectsLoadFile) return;
-            try {
-              const line =
-                JSON.stringify({
-                  stage: 'projects-load-observer-summary',
-                  reason,
-                  regularEventCount: firstProjectsLoadCount,
-                  regularBytes: firstProjectsLoadBytes,
-                }) + '\n';
-              const bytes = Buffer.byteLength(line);
-              if (firstProjectsLoadBytes + bytes <= 65536)
-                fs.appendFileSync(firstProjectsLoadFile, line);
-            } catch {
-              /* Disk failure makes the summary unavailable. */
-            }
-          };
-          const writeFirstProjectsLoad = (
-            event: {
-              sender?: WebContents;
-              senderFrame?: Electron.WebFrameMain | null;
-            },
-            source: 'main' | 'renderer',
-            stage: unknown,
-            rawDetails: unknown,
-          ): void => {
-            if (
-              firstProjectsLoadReleased ||
-              typeof stage !== 'string' ||
-              !allowedStages.has(stage) ||
-              !firstProjectsLoadFile
-            )
-              return;
-            const sender = senderIdentity(event);
-            if (!sender) return;
-            const details = sanitizeDetails(rawDetails);
-            if (!details) return;
-            try {
-              const line =
-                JSON.stringify({
-                  stage,
-                  source,
-                  pid: process.pid,
-                  launchId: config.launchId,
-                  caseId: config.caseId,
-                  fixturePid: config.fixturePid,
-                  sequence: firstProjectsLoadSequence + 1,
-                  receiverWallTime: new Date().toISOString(),
-                  receiverMonotonicNs: process.hrtime.bigint().toString(),
-                  ...sender,
-                  ...details,
-                }) + '\n';
-              const bytes = Buffer.byteLength(line);
-              if (
-                firstProjectsLoadCount >= 96 ||
-                bytes > 8192 ||
-                firstProjectsLoadBytes + bytes > 64512
-              ) {
-                writeSummary(
-                  bytes > 8192 ? 'event-oversize' : 'stream-overflow',
-                );
-                releaseFirstProjectsLoad();
-                return;
-              }
-              fs.appendFileSync(firstProjectsLoadFile, line);
-              firstProjectsLoadCount++;
-              firstProjectsLoadBytes += bytes;
-              firstProjectsLoadSequence++;
-            } catch {
-              releaseFirstProjectsLoad();
-            }
-          };
-          const observeMainProjectsLoad = (
-            event: Electron.IpcMainInvokeEvent,
-            stage: string,
-            details: Record<string, unknown>,
-          ): void => {
-            writeFirstProjectsLoad(event, 'main', stage, details);
-          };
-          const receiveFirstProjectsLoad = (
-            event: Electron.IpcMainEvent,
-            stage: unknown,
-            details: unknown,
-          ): void => {
-            writeFirstProjectsLoad(event, 'renderer', stage, details);
-          };
-          const teardownFirstProjectsLoad = (): void => {
-            writeSummary('teardown');
-            releaseFirstProjectsLoad();
-          };
-          const releaseFirstProjectsLoad = (): void => {
-            if (firstProjectsLoadReleased) return;
-            firstProjectsLoadReleased = true;
-            try {
-              const window = getMainWindow();
-              if (window && !window.isDestroyed())
-                sendToWebContents(
-                  window.webContents,
-                  firstProjectsLoadStopChannel,
-                );
-            } catch {
-              /* Renderer stop delivery is best effort; persistence is retired. */
-            }
-            clearTimeout(firstProjectsLoadTimer);
-            ipcMain.removeListener(
-              firstProjectsLoadChannel,
-              receiveFirstProjectsLoad,
-            );
-            app.removeListener('quit', teardownFirstProjectsLoad);
-            const descriptor = Object.getOwnPropertyDescriptor(
-              globalThis,
-              firstProjectsLoadObserverKey,
-            );
-            if (descriptor?.value === observeMainProjectsLoad)
-              Reflect.deleteProperty(globalThis, firstProjectsLoadObserverKey);
-          };
-          Object.defineProperty(globalThis, firstProjectsLoadObserverKey, {
-            configurable: true,
-            value: observeMainProjectsLoad,
-          });
-          ipcMain.on(firstProjectsLoadChannel, receiveFirstProjectsLoad);
-          app.once('quit', teardownFirstProjectsLoad);
-          const firstProjectsLoadTimer = setTimeout(() => {
-            writeSummary('observer-expired');
-            releaseFirstProjectsLoad();
-          }, 60000);
-          firstProjectsLoadTimer.unref();
-        }
-        if (config.mode === 'close') {
-          const inventory = (stage: string): void => {
-            try {
-              const windows = BrowserWindow.getAllWindows();
-              const contents = webContents.getAllWebContents();
-              record(stage, {
-                windowCount: windows.length,
-                webContentsCount: contents.length,
-                windows: windows.slice(0, 32).map((win) => {
-                  try {
-                    return win.isDestroyed()
-                      ? { id: win.id, status: 'destroyed' }
-                      : {
-                          id: win.id,
-                          webContentsId: win.webContents.id,
-                          status: 'present',
-                        };
-                  } catch {
-                    return { status: 'unavailable' };
-                  }
-                }),
-                webContents: contents.slice(0, 64).map((wc) => {
-                  try {
-                    return { id: wc.id, type: wc.getType() };
-                  } catch {
-                    return { status: 'unavailable' };
-                  }
-                }),
-                owners: (config.owners ?? []).map((owner) =>
-                  captureBrowserBoundary(
-                    getBrowserService(),
-                    windows.slice(0, 32),
-                    owner,
-                  ),
-                ),
-                truncated: windows.length > 32 || contents.length > 64,
-              });
-            } catch {
-              record(stage, { status: 'unavailable' });
-            }
-          };
-          const beforeQuit = (): void => {
-            record('main.before-quit');
-            inventory('close-entry-inventory');
-          };
-          const willQuit = (): void => {
-            record('main.will-quit');
-            inventory('will-quit-inventory');
-          };
-          const quit = (): void => {
-            record('main.quit');
-            inventory('quit-inventory');
-          };
-          app.on('before-quit', beforeQuit);
-          app.on('will-quit', willQuit);
-          app.on('quit', quit);
-          const release = (): void => {
-            clearTimeout(timer);
-            app.removeListener('before-quit', beforeQuit);
-            app.removeListener('will-quit', willQuit);
-            app.removeListener('quit', quit);
-            app.removeListener('quit', release);
-            Reflect.deleteProperty(
-              globalThis,
-              '__CANOPY_E2E_WINDOWS_BOUNDARY_DIAGNOSTICS__',
-            );
-          };
-          Object.defineProperty(
-            globalThis,
-            '__CANOPY_E2E_WINDOWS_BOUNDARY_DIAGNOSTICS__',
-            {
-              configurable: true,
-              value: (stage: string): void => {
-                record(stage);
-                if (stage === 'close-entry') inventory('pre-close-inventory');
-              },
-            },
-          );
-          app.once('quit', release);
-          const timer = setTimeout(() => {
-            release();
-            record('observer-expired');
-          }, 180000);
-          timer.unref();
-        } else if (config.mode === 'loaded-task') {
-          try {
-            observeLoadedTaskReset(
-              getBrowserService(),
-              getBrowserProfileService(),
-              config.owners ?? [],
-              (row) => record('operation', row),
-            );
-            record('loaded-task-observer-armed');
-          } catch {
-            record('loaded-task-observer-unavailable');
-          }
-        } else if (config.mode === 'screenshot') {
-          const callbackKey = '__CANOPY_E2E_BROWSER_SCREENSHOT_DIAGNOSTICS__';
-          const screenshotStage = 'browser-screenshot-observation';
-          const screenshotMaximumRows = 64;
-          const screenshotMaximumBytes = 81920;
-          const screenshotMarkerReserveBytes = 512;
-          let screenshotRows = 0;
-          let screenshotBytes = 0;
-          let screenshotReleased = false;
-          const releaseScreenshot = (): void => {
-            if (screenshotReleased) return;
-            screenshotReleased = true;
-            app.removeListener('quit', releaseScreenshot);
-            const descriptor = Object.getOwnPropertyDescriptor(
-              globalThis,
-              callbackKey,
-            );
-            if (
-              descriptor &&
-              Object.prototype.hasOwnProperty.call(descriptor, 'value') &&
-              descriptor.value === screenshotCallback
-            ) {
-              Reflect.deleteProperty(globalThis, callbackKey);
-            }
-          };
-          const writeScreenshotMarker = (): void => {
-            if (screenshotRows >= screenshotMaximumRows) {
-              releaseScreenshot();
-              return;
-            }
-            const line = makeLine(screenshotStage, {
-              phase: 'observer-truncated',
-            });
-            const lineBytes = Buffer.byteLength(line);
-            if (
-              screenshotBytes + lineBytes <= screenshotMaximumBytes &&
-              appendLine(line)
-            ) {
-              screenshotRows++;
-              screenshotBytes += lineBytes;
-            }
-            releaseScreenshot();
-          };
-          const read = (
-            input: Record<string, unknown>,
-            key: string,
-          ): unknown => {
-            try {
-              const descriptor = Object.getOwnPropertyDescriptor(input, key);
-              return descriptor &&
-                Object.prototype.hasOwnProperty.call(descriptor, 'value')
-                ? descriptor.value
-                : undefined;
-            } catch {
-              return undefined;
-            }
-          };
-          const boundedId = (
-            value: unknown,
-          ): { value: string; truncated: boolean } | undefined => {
-            if (typeof value !== 'string') return undefined;
-            let bounded = '';
-            let bytes = 0;
-            for (const character of value) {
-              const characterBytes = Buffer.byteLength(character);
-              if (bytes + characterBytes > 128) {
-                return { value: bounded, truncated: true };
-              }
-              bounded += character;
-              bytes += characterBytes;
-            }
-            return { value: bounded, truncated: false };
-          };
-          const screenshotCallback = (input: unknown): void => {
-            if (
-              screenshotReleased ||
-              !input ||
-              typeof input !== 'object' ||
-              Array.isArray(input)
-            )
-              return;
-            if (!isRecord(input)) return;
-            try {
-              const source = input;
-              const phase = read(source, 'phase');
-              if (
-                ![
-                  'capture-entered',
-                  'capture-returned',
-                  'validation',
-                  'operation-threw',
-                  'capture-exhausted',
-                ].includes(typeof phase === 'string' ? phase : '')
-              )
-                return;
-              const requestSequence = read(source, 'requestSequence');
-              const requested = boundedId(read(source, 'requestedBrowserId'));
-              const resolved = boundedId(read(source, 'resolvedBrowserId'));
-              const attempt = read(source, 'attempt');
-              if (
-                typeof requestSequence !== 'number' ||
-                !Number.isSafeInteger(requestSequence) ||
-                requestSequence <= 0 ||
-                !requested ||
-                !resolved ||
-                typeof attempt !== 'number' ||
-                !Number.isInteger(attempt) ||
-                attempt < 1 ||
-                attempt > 3
-              )
-                return;
-              const requestedTruncated = read(
-                source,
-                'requestedBrowserIdTruncated',
-              );
-              const resolvedTruncated = read(
-                source,
-                'resolvedBrowserIdTruncated',
-              );
-              const projected: Record<string, unknown> = {
-                phase,
-                requestSequence,
-                requestedBrowserId: requested.value,
-                requestedBrowserIdTruncated:
-                  requested.truncated || requestedTruncated === true,
-                resolvedBrowserId: resolved.value,
-                resolvedBrowserIdTruncated:
-                  resolved.truncated || resolvedTruncated === true,
-                attempt,
-              };
-              for (const key of ['webContentsId', 'hostWindowId']) {
-                const value = read(source, key);
-                if (
-                  value === null ||
-                  (typeof value === 'number' &&
-                    Number.isSafeInteger(value) &&
-                    value > 0)
-                )
-                  projected[key] = value;
-              }
-              const bounds = read(source, 'stateBounds');
-              if (bounds === null) projected.stateBounds = null;
-              else if (isRecord(bounds) && !Array.isArray(bounds)) {
-                try {
-                  const x = read(bounds, 'x');
-                  const y = read(bounds, 'y');
-                  const width = read(bounds, 'width');
-                  const height = read(bounds, 'height');
-                  if ([x, y, width, height].every(Number.isFinite)) {
-                    projected.stateBounds = { x, y, width, height };
-                  } else {
-                    projected.projectionUnavailable = 'state-bounds';
-                  }
-                } catch {
-                  projected.projectionUnavailable = 'state-bounds';
-                }
-              }
-              const stateVisible = read(source, 'stateVisible');
-              if (stateVisible === null || typeof stateVisible === 'boolean')
-                projected.stateVisible = stateVisible;
-              if (phase === 'capture-entered' || phase === 'capture-returned') {
-                const projectRectangle = (key: string): void => {
-                  const candidate = read(source, key);
-                  if (candidate === null) {
-                    projected[key] = null;
-                    return;
-                  }
-                  if (!isRecord(candidate) || Array.isArray(candidate)) return;
-                  const x = read(candidate, 'x');
-                  const y = read(candidate, 'y');
-                  const width = read(candidate, 'width');
-                  const height = read(candidate, 'height');
-                  if ([x, y, width, height].every(Number.isFinite)) {
-                    projected[key] = { x, y, width, height };
-                  }
-                };
-                for (const key of [
-                  'viewBounds',
-                  'hostBounds',
-                  'hostContentBounds',
-                  'contentViewBounds',
-                ]) {
-                  projectRectangle(key);
-                }
-                for (const key of [
-                  'viewVisible',
-                  'webContentsDestroyed',
-                  'hostDestroyed',
-                  'hostVisible',
-                  'hostMinimized',
-                  'contentViewVisible',
-                  'directChildOverflow',
-                ]) {
-                  const value = read(source, key);
-                  if (value === null || typeof value === 'boolean') {
-                    projected[key] = value;
-                  }
-                }
-                for (const [key, maximum] of [
-                  ['directChildCount', Number.MAX_SAFE_INTEGER],
-                  ['directChildInspectedCount', 32],
-                ] as const) {
-                  const value = read(source, key);
-                  if (
-                    value === null ||
-                    (typeof value === 'number' &&
-                      Number.isSafeInteger(value) &&
-                      value >= 0 &&
-                      value <= maximum)
-                  ) {
-                    projected[key] = value;
-                  }
-                }
-                const directChildMembership = read(
-                  source,
-                  'directChildMembership',
-                );
-                if (
-                  [
-                    'present',
-                    'absent',
-                    'unknown-overflow',
-                    'unavailable',
-                  ].includes(
-                    typeof directChildMembership === 'string'
-                      ? directChildMembership
-                      : '',
-                  )
-                ) {
-                  projected.directChildMembership = directChildMembership;
-                }
-                const nativeGeometryUnavailable = read(
-                  source,
-                  'nativeGeometryUnavailable',
-                );
-                const allowed = [
-                  'view-bounds',
-                  'view-visible',
-                  'web-contents-destroyed',
-                  'host-destroyed',
-                  'host-visible',
-                  'host-minimized',
-                  'host-bounds',
-                  'host-content-bounds',
-                  'content-view-bounds',
-                  'content-view-visible',
-                  'direct-children',
-                ];
-                if (
-                  typeof nativeGeometryUnavailable === 'string' &&
-                  nativeGeometryUnavailable.length > 0 &&
-                  nativeGeometryUnavailable.length <= allowed.join(',').length
-                ) {
-                  const codes = nativeGeometryUnavailable.split(',');
-                  const canonicalCodes = allowed.filter((code) =>
-                    codes.includes(code),
-                  );
-                  if (
-                    codes.length === new Set(codes).size &&
-                    codes.every((code) => allowed.includes(code)) &&
-                    codes.join(',') === canonicalCodes.join(',')
-                  ) {
-                    projected.nativeGeometryUnavailable =
-                      nativeGeometryUnavailable;
-                  }
-                }
-              }
-              for (const key of [
-                'captureEnteredNs',
-                'captureReturnedNs',
-                'validationNs',
-              ]) {
-                const value = read(source, key);
-                if (typeof value === 'string' && /^\d{1,32}$/.test(value))
-                  projected[key] = value;
-              }
-              const liveSessionAssertion = read(source, 'liveSessionAssertion');
-              if (liveSessionAssertion === 'passed')
-                projected.liveSessionAssertion = liveSessionAssertion;
-              for (const key of [
-                'imageEmpty',
-                'encodingPrefixValid',
-                'encodingNonempty',
-              ]) {
-                const value = read(source, key);
-                if (
-                  typeof value === 'boolean' ||
-                  value === 'not-evaluated' ||
-                  value === 'operation-threw'
-                )
-                  projected[key] = value;
-              }
-              const dataUrlLength = read(source, 'dataUrlLength');
-              if (
-                typeof dataUrlLength === 'number' &&
-                Number.isSafeInteger(dataUrlLength) &&
-                dataUrlLength >= 0
-              )
-                projected.dataUrlLength = dataUrlLength;
-              const operation = read(source, 'operation');
-              if (
-                [
-                  'capture-page',
-                  'post-capture-live-session-assertion',
-                  'to-data-url',
-                  'to-png',
-                  'is-empty',
-                  'invalidate',
-                  'post-invalidate-live-session-assertion',
-                ].includes(typeof operation === 'string' ? operation : '')
-              )
-                projected.operation = operation;
-              if (read(source, 'outcome') === 'threw')
-                projected.outcome = 'threw';
-              const thrownType = read(source, 'thrownType');
-              if (
-                [
-                  'undefined',
-                  'object',
-                  'boolean',
-                  'number',
-                  'bigint',
-                  'string',
-                  'symbol',
-                  'function',
-                  'null',
-                ].includes(typeof thrownType === 'string' ? thrownType : '')
-              )
-                projected.thrownType = thrownType;
-              const projectionUnavailable = read(
-                source,
-                'projectionUnavailable',
-              );
-              if (
-                typeof projectionUnavailable === 'string' &&
-                projectionUnavailable.length <= 128
-              )
-                projected.projectionUnavailable = projectionUnavailable;
-              const line = makeLine(screenshotStage, projected);
-              const lineBytes = Buffer.byteLength(line);
-              if (
-                screenshotRows >= screenshotMaximumRows - 1 ||
-                screenshotBytes + lineBytes + screenshotMarkerReserveBytes >
-                  screenshotMaximumBytes
-              ) {
-                writeScreenshotMarker();
-                return;
-              }
-              if (!appendLine(line)) {
-                releaseScreenshot();
-                return;
-              }
-              screenshotRows++;
-              screenshotBytes += lineBytes;
-            } catch {
-              /* The trusted synchronous observer must remain nonthrowing. */
-            }
-          };
-          if (!stopped) {
-            Object.defineProperty(globalThis, callbackKey, {
-              configurable: true,
-              value: screenshotCallback,
-            });
-            app.once('quit', releaseScreenshot);
-          } else {
-            screenshotReleased = true;
-          }
-        }
-      } catch {
-        /* Bounded optional observation must not block startup. */
-      }
-    }
+    installE2eWindowsBoundaryDiagnostics({
+      app,
+      ipcMain,
+      BrowserWindow,
+      webContents,
+      getMainWindow,
+      getBrowserService,
+      getBrowserProfileService,
+      isRecord,
+      captureBrowserBoundary,
+      observeLoadedTaskReset,
+      firstProjectsLoadChannel,
+      listenFirstProjectsLoad: (listener) => {
+        ipcMain.on(firstProjectsLoadChannel, listener);
+      },
+      sendFirstProjectsLoadStop: releaseFirstProjectsLoad,
+    });
   }
-  const { getChatQueueService: getStartupChatQueue } =
-    await import('./services/chat-queue-service');
-  getStartupChatQueue().holdDrainsForStartup();
+  const {
+    getChatQueueService: getStartupChatQueue,
+    isMainChatQueueAdmitted: isStartupChatQueueAdmitted,
+  } = await import('./services/chat-queue-service');
+  // Once core-daemon owns chats, main builds no queue (CAN-9199 CQ-1).
+  const startupChatQueueAdmitted = isStartupChatQueueAdmitted();
+  if (startupChatQueueAdmitted) getStartupChatQueue().holdDrainsForStartup();
   const activeDesktopCanopyRuntime = desktopCanopyRuntime;
   bindConfiguredPromptFilesystemDispatcher(activeDesktopCanopyRuntime);
   bindLedgerToolsDispatcher(activeDesktopCanopyRuntime);
@@ -7236,22 +6017,17 @@ void app.whenReady().then(async (): Promise<void> => {
         mainWindowPageDown = false;
         // The main window mirrors App Advisor's notifications again.
         broadcastAppAdvisorWindowState();
+        // A fresh main window page gets the Bot page's last report, since it
+        // reports only on a change (CAN-9868).
+        sendToWindowDetailed(
+          getMainWindow(),
+          IPC_CHANNELS.appAdvisorWindowUiStateChanged,
+          getLatestAppAdvisorWindowUiState(),
+        );
         flushPendingAutoArchiveNotifications();
         unlockStartupWork();
+        notifyBotDeliveriesStartupUnlocked();
         void getAppAdvisorWatcherService().reconcileAtStartup();
-        // CAN-8133: Bot proposal outcomes owed from before a restart.
-        void getBotProposalNoticeDelivery().flush();
-        // CAN-8875: task results owed to Bot chats from before a restart.
-        void import('./bots/task-result-delivery')
-          .then(({ resumeBotTaskResultDeliveries }) =>
-            resumeBotTaskResultDeliveries(),
-          )
-          .catch((error: unknown) =>
-            logMainProcessWarn(
-              '[bots] Owed task results could not be resumed.',
-              error,
-            ),
-          );
         // BOTS-56: a Bot left archiving by a quit or crash is active again.
         void import('./bots/archive-host')
           .then(({ getBotArchiveService }) =>
@@ -7342,47 +6118,37 @@ void app.whenReady().then(async (): Promise<void> => {
   registerSkillHandlers();
   // CAN-8133: the Bot proposal card answers only from this computer's own
   // app windows: the same admission as the desktop caller, minus bridges.
+  // Every Bot route below shares this one check.
+  const isOwnAppWindowSender = (
+    event: Parameters<typeof isLocalAppWindowSender>[0],
+  ): boolean =>
+    isLocalAppWindowSender(event, {
+      getAppWindows: () => [getMainWindow(), getAppAdvisorRendererSurface()],
+      resolveRemoteBridgeSender,
+      packagedRendererUrls: rendererOrigin.trustedRendererPageUrls(),
+      devServerUrl: is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined,
+    });
   registerBotProposalHandlers({
-    isTrustedSender: (event) =>
-      isLocalAppWindowSender(event, {
-        getAppWindows: () => [getMainWindow(), getAppAdvisorRendererSurface()],
-        resolveRemoteBridgeSender,
-        packagedRendererUrls: rendererOrigin.trustedRendererPageUrls(),
-        devServerUrl: is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined,
-      }),
+    isTrustedSender: isOwnAppWindowSender,
     isEnabled: isBotsExperimentEnabled,
-    service: getBotProposalService,
-    buildView: (record) =>
-      buildBotProposalView(record, {
-        readVisibleBots,
-        projectNames: readBotProposalProjectNames,
-      }),
-    flushNotices: () => getBotProposalNoticeDelivery().flush(),
   });
+  registerBotDecisionOverrideHandler({
+    isTrustedSender: isOwnAppWindowSender,
+    isEnabled: () => isBotsExperimentEnabled() && isBotModesEnabled(),
+  });
+  registerDaemonBotOwnerHandler();
   registerBotCreateHandler({
-    isTrustedSender: (event) =>
-      isLocalAppWindowSender(event, {
-        getAppWindows: () => [getMainWindow(), getAppAdvisorRendererSurface()],
-        resolveRemoteBridgeSender,
-        packagedRendererUrls: rendererOrigin.trustedRendererPageUrls(),
-        devServerUrl: is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined,
-      }),
+    isTrustedSender: isOwnAppWindowSender,
     isEnabled: isBotsExperimentEnabled,
     runtime: getDesktopCanopyRuntime,
-    // Loaded on first use: Bot homes are not on the startup path.
-    readInstructions: async (botId) =>
-      (await import('./bots/bot-home')).readBotInstructions(botId),
-    saveInstructions: async (botId, request) =>
-      (await import('./bots/bot-home')).saveBotInstructions(botId, request),
+  });
+  // CAN-10030: Fix flagged Bot instruction lines before a share.
+  registerBotShareFixHandler({
+    isTrustedSender: isOwnAppWindowSender,
+    isEnabled: isBotsExperimentEnabled,
   });
   registerBotShareHandlers({
-    isTrustedSender: (event) =>
-      isLocalAppWindowSender(event, {
-        getAppWindows: () => [getMainWindow(), getAppAdvisorRendererSurface()],
-        resolveRemoteBridgeSender,
-        packagedRendererUrls: rendererOrigin.trustedRendererPageUrls(),
-        devServerUrl: is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined,
-      }),
+    isTrustedSender: isOwnAppWindowSender,
     isEnabled: isBotsExperimentEnabled,
     // Loaded on first use: sharing is not on the startup path.
     build: async (botId, include) =>
@@ -7414,18 +6180,18 @@ void app.whenReady().then(async (): Promise<void> => {
   });
   let sharedBotImporter: Promise<SharedBotImporter> | null = null;
   registerBotShareImportHandlers({
-    isTrustedSender: (event) =>
-      isLocalAppWindowSender(event, {
-        getAppWindows: () => [getMainWindow(), getAppAdvisorRendererSurface()],
-        resolveRemoteBridgeSender,
-        packagedRendererUrls: rendererOrigin.trustedRendererPageUrls(),
-        devServerUrl: is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined,
-      }),
+    onImportAnswered: () => {
+      void import('./organization-capabilities/suggested-bots-host').then(
+        ({ rebroadcastOrganizationSuggestedBots }) =>
+          rebroadcastOrganizationSuggestedBots(),
+      );
+    },
+    isTrustedSender: isOwnAppWindowSender,
     // Loaded on first use, and kept: it serializes imports per share.
     importer: () =>
       (sharedBotImporter ??= import('./bots/share/main-bot-share-import').then(
         ({ createMainSharedBotImporter }) => {
-          const person: BotCreateDependencies = {
+          const person: Required<BotCreateDependencies> = {
             runtime: getDesktopCanopyRuntime,
             readInstructions: async (botId) =>
               (await import('./bots/bot-home')).readBotInstructions(botId),
@@ -7452,74 +6218,31 @@ void app.whenReady().then(async (): Promise<void> => {
       )),
   });
   registerLegacyTaskMigrationHandler({
-    isTrustedSender: (event) =>
-      isLocalAppWindowSender(event, {
-        getAppWindows: () => [getMainWindow(), getAppAdvisorRendererSurface()],
-        resolveRemoteBridgeSender,
-        packagedRendererUrls: rendererOrigin.trustedRendererPageUrls(),
-        devServerUrl: is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined,
-      }),
+    isTrustedSender: isOwnAppWindowSender,
     isEnabled: isBotsExperimentEnabled,
-    // Loaded on first use: the migration is not on the startup path.
-    migrate: async (request) =>
-      (await import('./bots/legacy-task-migration')).migrateLegacyTask(request),
-    readJournal: async (taskId) =>
-      (
-        await import('./bots/legacy-task-migration')
-      ).readLegacyTaskMigrationJournal(taskId),
-    listJournals: async () =>
-      (
-        await import('./bots/legacy-task-migration')
-      ).listLegacyTaskMigrationJournals(),
+    migrate: (request) => runLegacyTaskMigrationInDaemon(request),
+    readJournal: (taskId) => getLegacyTaskMigrationInDaemon(taskId),
+    listJournals: () => listLegacyTaskMigrationsInDaemon(),
   });
   registerBotSettingsHandlers({
-    isTrustedSender: (event) =>
-      isLocalAppWindowSender(event, {
-        getAppWindows: () => [getMainWindow(), getAppAdvisorRendererSurface()],
-        resolveRemoteBridgeSender,
-        packagedRendererUrls: rendererOrigin.trustedRendererPageUrls(),
-        devServerUrl: is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined,
-      }),
+    isTrustedSender: isOwnAppWindowSender,
     isEnabled: isBotsExperimentEnabled,
     runtime: getDesktopCanopyRuntime,
-    // Loaded on first use: Bot homes and settings are not on the startup path.
-    readInstructions: async (botId) =>
-      (await import('./bots/bot-home')).readBotInstructions(botId),
-    saveInstructions: async (botId, request) =>
-      (await import('./bots/bot-home')).saveBotInstructions(botId, request),
-    readSettings: async (botId) =>
-      (await import('./bots/bot-settings')).readBotSettings(botId),
-    updateSettings: async (botId, patch) =>
-      (await import('./bots/bot-settings')).updateBotSettings(botId, patch),
-    readProposalAutoApply: (botId, scope) =>
-      getBotProposalService().readAutoApply(botId, scope),
-    revokeProposalAutoApply: (botId, scope) =>
-      getBotProposalService().revokeAutoApply(botId, scope),
+    readAlwaysAllow: readBotAlwaysAllow,
+    setAlwaysAllow: setBotAlwaysAllow,
+  });
+  registerBotAvatarGenerationHandlers({
+    isTrustedSender: isOwnAppWindowSender,
+    isEnabled: isBotsExperimentEnabled,
   });
 
   getWakeLockService().setEnabled(preferences.keepSystemAwakeWhileAgentsActive);
   configureMemoryDiagnostics({
-    getAppRenderers: (): readonly MemoryDiagnosticsRendererTarget[] => {
-      const targets: MemoryDiagnosticsRendererTarget[] = [];
-      const main = getMainWindow();
-      if (main && !main.isDestroyed() && !main.webContents.isDestroyed()) {
-        targets.push({ label: 'main', webContents: main.webContents });
-      }
-      // Advisor's one page moves between its pop-out and the floating panel.
-      // Its blank shell, browser/preview pages and remote bridges are not app pages.
-      const advisor = getAppAdvisorRendererSurface();
-      if (
-        advisor &&
-        !advisor.isDestroyed() &&
-        !advisor.webContents.isDestroyed()
-      ) {
-        targets.push({
-          label: 'app-advisor',
-          webContents: advisor.webContents,
-        });
-      }
-      return targets;
-    },
+    getAppRenderers: () =>
+      collectMemoryDiagnosticsRendererTargets(
+        getMainWindow(),
+        getAppAdvisorRendererSurface(),
+      ),
   });
   getMemoryDiagnosticsService().setEnabled(
     preferences.memoryDiagnosticsEnabled,
@@ -7712,6 +6435,11 @@ void app.whenReady().then(async (): Promise<void> => {
     await runStartupStep('migration.built_in_browser_links', async () => {
       await migrateOpenAppLinksInBuiltInBrowserDefault();
     });
+    // CAN-10121: replicas can be large, so their removal never holds startup.
+    void runStartupStep(
+      'migration.shared_container_leftovers',
+      removeSharedContainerLeftovers,
+    );
     if (appIsQuitting) return;
     // BOTS-20 (CAN-7420): after the Orchestrator's chat migrations above, so
     // its Primary scope is written only once its Work Entries are in place.
@@ -7743,22 +6471,26 @@ void app.whenReady().then(async (): Promise<void> => {
       reportStartupStepFailure('service.interrupted_work_recovery', error);
     });
     if (appIsQuitting) return;
-    await sweepInterruptedPipelinesAtStartup()?.catch(
-      (error: unknown): void => {
+    const interruptedPipelineSweep = sweepInterruptedPipelinesAtStartup();
+    if (interruptedPipelineSweep) {
+      await interruptedPipelineSweep.catch((error: unknown): void => {
         // eslint-disable-next-line no-console
         console.error('Failed to recover interrupted workflow runs:', error);
         reportStartupStepFailure(
           'service.interrupted_pipeline_recovery',
           error,
         );
-      },
-    );
+      });
+      // The sweep reports no event for a workflow it finds ended (CAN-9951).
+      void getAutomationsService().reconcileWorkflowRuns();
+    }
     if (appIsQuitting) return;
     // Queued chats recovered at startup drain once core accepts turns and the
     // chat dispatch hooks (Auto model routing among them) are installed
     // (CAN-4112); no window is needed.
     if (appIsQuitting) return;
-    getStartupChatQueue().releaseStartupDrainHold();
+    if (startupChatQueueAdmitted)
+      getStartupChatQueue().releaseStartupDrainHold();
     // Git HEAD observation runs in main, independent of the renderer. Every
     // build, E2E included, enrolls at the first projects:load or the
     // first-paint fallback, so perf measures the production trigger (CAN-4899).
@@ -7771,7 +6503,11 @@ void app.whenReady().then(async (): Promise<void> => {
     // startup.
     if (appIsQuitting) return;
     try {
+      // Live share (CAN-10120) rides Remote Control's relay; compose it
+      // first so the relay can carry it.
+      const liveShare = initializeLiveShare({ getMainWindow });
       initializeRemoteControl({
+        liveShare: liveShare.hosting,
         getMainWindow,
         showMainWindow: showMainWindowFromRemoteWindow,
         iconPath: getIconPath(),
@@ -7792,7 +6528,10 @@ void app.whenReady().then(async (): Promise<void> => {
     }
     if (!appIsQuitting) {
       workspaceStartup.complete();
-      if (__CANOPY_E2E__) markE2eStartup('workspaceBarrierReleased');
+      if (__CANOPY_E2E__) {
+        const { markE2eStartup } = await import('./lib/e2e-startup-marks');
+        markE2eStartup('workspaceBarrierReleased');
+      }
     }
   }
   startupRecoveryPromise = finishWorkspaceStartup();
@@ -7854,7 +6593,7 @@ void app.whenReady().then(async (): Promise<void> => {
   );
   // Cloud memory sync (CAN-5185): runs only for an account carrying
   // memory-sync-v1, and waits out the launch quiet period before any request.
-  startMemorySync();
+  attachMemorySync();
   setLedgerPendingTitleScheduler(enqueueDesktopPendingTitle);
   startDesktopPendingTitleOrchestrator({
     isEnabled: (): boolean =>
@@ -7864,16 +6603,9 @@ void app.whenReady().then(async (): Promise<void> => {
   });
 
   app.on('child-process-gone', (_event, details): void => {
-    getExecutionObservabilityIngest().recordAppDiagnostic({
-      version: 1,
-      timestamp: new Date().toISOString(),
-      kind: 'child_process_gone',
-      reason: details.reason,
-      exitCode: details.exitCode,
-      processType: details.type,
-      ...(details.serviceName ? { serviceName: details.serviceName } : {}),
-      ...(details.name ? { processName: details.name } : {}),
-    });
+    getExecutionObservabilityIngest().recordAppDiagnostic(
+      buildChildProcessGoneDiagnostic(details),
+    );
   });
 });
 
@@ -7918,30 +6650,6 @@ if (hasSingleInstanceLock) {
         app.exit(0);
       });
   });
-}
-
-/**
- * One-time notice: a user who closes the window and sees nothing reasonably
- * concludes the app quit. Only stamps `closeToTrayDisclosedAt` once, and only
- * when a tray actually exists -- promising a tray icon that failed to be
- * created would strand the user with no window and no way back.
- */
-function maybeDiscloseCloseToTray(): void {
-  void readPreferencesFile()
-    .then(async (prefs) => {
-      if (
-        !shouldDiscloseCloseToTray({
-          disclosedAt: prefs.closeToTrayDisclosedAt,
-        })
-      ) {
-        return;
-      }
-      if (!discloseCloseToTray(BRAND.displayName)) return;
-      await writePreferencesFile({
-        closeToTrayDisclosedAt: new Date().toISOString(),
-      });
-    })
-    .catch(() => undefined);
 }
 
 if (hasSingleInstanceLock)

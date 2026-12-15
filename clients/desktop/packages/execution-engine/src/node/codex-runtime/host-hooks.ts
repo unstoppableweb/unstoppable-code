@@ -173,6 +173,28 @@ export interface CodexRuntimeHostHooks {
    * (`confined-sandbox.ts`). Undefined, or empty: the legacy sandboxes.
    */
   sandboxDeniedReadPaths?(): readonly string[];
+  /**
+   * Sends `signal` to the process group of `proc`, an app-server whose
+   * leader has exited and been reaped, during its termination. Undefined:
+   * the group's ID is signalled directly (`process-kill.ts`). A host that
+   * can prove the group is still this app-server's signals only then.
+   */
+  signalExitedAppServerGroup?(
+    this: void,
+    proc: ChildProcess,
+    signal: NodeJS.Signals,
+  ): Promise<void> | void;
+  /**
+   * Logs a chunk of an app-server's stderr. Undefined: `console.warn`. A
+   * host whose app-servers may print routed request URLs logs none.
+   */
+  logAppServerStderr?(this: void, text: string): void;
+  /**
+   * CAN-10040: the data dir whose `plugin-cache-index.json` is read at each
+   * app-server spawn to tell which marketplaces a share named. Undefined, or
+   * a host without the hook: every git marketplace is treated as share-named.
+   */
+  sharedPluginDataDir?(): string | undefined;
 }
 
 /** What one owner may have delivered to it and not yet admitted. */

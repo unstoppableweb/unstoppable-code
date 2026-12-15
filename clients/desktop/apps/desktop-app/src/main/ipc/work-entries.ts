@@ -1,3 +1,4 @@
+import { isRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import { randomUUID } from 'node:crypto';
 import {
   IPC_CHANNELS,
@@ -17,9 +18,9 @@ import {
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
 import { CORE_WORK_ENTRY_REORDER_MAX_ENTRY_IDS } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { withConversationChannels } from '../remote-control/host/hosted-orchestrator-desktop';
-import { getActiveChatIds } from '../agents/session-manager';
+import { getActiveChatIds } from '@canopy/core-runtime/node/agent/session';
 import {
   createWorkEntry,
   listWorkEntries,
@@ -32,10 +33,7 @@ import { getActiveDesktopRuntime } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { preserveRuntimeCauseError } from '../canopy-runtime/runtime-cause-error';
 import { registerIpcHandler } from './register';
-import {
-  assertWorkEntryWorkspace,
-  updateWorkEntryMutation,
-} from '../lib/work-entry-mutations';
+import { assertWorkEntryWorkspace } from '../lib/work-entry-mutations';
 
 export { assertWorkEntryWorkspace };
 
@@ -60,6 +58,49 @@ async function deleteWorkEntryThroughRuntime(
         ...(request.lockAfterArchive === true
           ? { lockAfterArchive: true }
           : {}),
+      },
+      {
+        caller: {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'desktop-main-work-entries',
+          authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+          interfaceKind: 'desktop',
+          grants: ['core.workEntry.write'],
+        },
+        metadata: { idempotencyKey: randomUUID() },
+      },
+    ),
+  );
+}
+
+/**
+ * `work-entries:update` on the desktop dispatcher (CAN-4727). The checks run
+ * first, in the direct path's order, so every refusal keeps its message.
+ */
+async function updateWorkEntryThroughRuntime(
+  request: CoworkWorkEntryUpdateRequest,
+): Promise<void> {
+  const workspaceId = assertWorkEntryWorkspace(request.projectId);
+  validateId(request.entryId, 'entryId');
+  if (
+    request.status !== undefined &&
+    request.status !== 'active' &&
+    request.status !== 'done'
+  ) {
+    throw new Error(`Invalid work entry status ${String(request.status)}`);
+  }
+  if (request.pinned !== undefined && typeof request.pinned !== 'boolean') {
+    throw new Error('Invalid work entry pinned state');
+  }
+  await preserveRuntimeCauseError(
+    getActiveDesktopRuntime().instruction(
+      'core.workEntry.update',
+      {
+        workspaceId,
+        entryId: request.entryId,
+        ...(request.title !== undefined ? { title: request.title } : {}),
+        ...(request.status !== undefined ? { status: request.status } : {}),
+        ...(request.pinned !== undefined ? { pinned: request.pinned } : {}),
       },
       {
         caller: {
@@ -148,7 +189,7 @@ export function registerWorkEntryHandlers(): void {
 
   registerIpcHandler<[CoworkWorkEntryUpdateRequest], void>(
     IPC_CHANNELS.workEntriesUpdate,
-    async (_event, request) => updateWorkEntryMutation(request),
+    async (_event, request) => updateWorkEntryThroughRuntime(request),
   );
 
   registerIpcHandler<[CoworkWorkEntryReorderRequest], void>(
@@ -188,7 +229,7 @@ export function registerWorkEntryHandlers(): void {
   registerIpcHandler<
     [CoworkWorkEntryResolveChatRequest],
     CoworkWorkEntryResolveChatResponse
-  >(IPC_CHANNELS.workEntriesResolveChat, async (_event, request) => {
+  >(IPC_CHANNELS.workEntriesResolveChat, async (event, request) => {
     const workspaceId = assertWorkEntryWorkspace(request.projectId);
     validateId(request.chatId, 'chatId');
     const located = await preserveRuntimeCauseError(
@@ -198,7 +239,10 @@ export function registerWorkEntryHandlers(): void {
         {
           caller: {
             principalId: 'local-desktop-user',
-            clientInstanceId: 'desktop-main-work-entries',
+            clientInstanceId:
+              isBotProjectId(workspaceId) && !isRemoteBridgeSender(event.sender)
+                ? 'desktop-main-work-entries-local'
+                : 'desktop-main-work-entries',
             authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
             interfaceKind: 'desktop',
             grants: ['core.chat.read'],

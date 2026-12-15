@@ -15,6 +15,7 @@ import {
   createDaemonCloudAccountRoute,
   followAppCloudAccount,
   type DaemonCloudAccountClient,
+  type DaemonCloudAccountSession,
 } from './daemon-account-route';
 
 /**
@@ -61,4 +62,37 @@ export function daemonCloudAccountAdmissionIdentity(
   client: DaemonCloudAccountClient,
 ): Promise<string | undefined> {
   return daemonCloudAccountRoute.admissionIdentity(client);
+}
+
+/**
+ * The cloud-account daemon route gateway returned by the Lane 7 seam
+ * (CAN-9913, CAN-6997). Callers resolving it through
+ * `getDaemonDomainRoute(DAEMON_DOMAIN_IDS.cloudAccount)` share this module's
+ * provisioning route when account authority composition is selected, or get
+ * `null` when unselected.
+ */
+export interface CloudAccountDaemonRoute {
+  readonly observe: (session: DaemonCloudAccountSession) => void;
+  readonly provisioned: (client: DaemonCloudAccountClient) => boolean;
+  readonly admissionIdentity: (
+    client: DaemonCloudAccountClient,
+  ) => Promise<string | undefined>;
+  /** Whether an undefined admission was a definite refusal (CAN-9913). */
+  readonly admissionRefused: (client: DaemonCloudAccountClient) => boolean;
+}
+
+/**
+ * Returns the cloud-account daemon route gateway when daemon account
+ * authority composition is selected, or `null` when unselected (CAN-9913).
+ * Called by the Lane 7 cutover factory.
+ */
+export function createCloudAccountDaemonRoute(): CloudAccountDaemonRoute | null {
+  if (!CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED) return null;
+  return {
+    observe: (session) => daemonCloudAccountRoute.observe(session),
+    provisioned: isDaemonCloudAccountAuthorityActive,
+    admissionIdentity: daemonCloudAccountAdmissionIdentity,
+    admissionRefused: (client) =>
+      daemonCloudAccountRoute.admissionRefused(client),
+  };
 }

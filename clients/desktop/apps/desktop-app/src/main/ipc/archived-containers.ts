@@ -1,4 +1,4 @@
-import { basename, isAbsolute, resolve, sep } from 'node:path';
+import { isAbsolute } from 'node:path';
 import {
   ARCHIVED_CONTAINER_CHANGES_DEFAULT_PAGE_SIZE,
   ARCHIVED_CONTAINER_CHANGES_MAX_PAGE_SIZE,
@@ -38,21 +38,13 @@ import {
   type ChangedFileInfo,
   type ChangedFileStatus,
 } from '@canopy/desktop-shared/types';
-import {
-  getStepLogFilePath,
-  listExecutionSummariesWithStates,
-  loadExecutionState,
-} from '@canopy/execution-engine/node/pipelines/executor';
-import type { ExecutionState } from '@canopy/execution-engine/types/pipeline';
 import { validatePipelineRuntimeIdentifier } from '@canopy/execution-engine/pipelines/normalize-pipeline';
 import {
   listArchivedContainers,
   purgeArchivedContainer,
   readArchivedContainerChatArchives,
   readArchivedContainerChats,
-  readArchivedContainerFile,
   readArchivedContainerManifest,
-  readArchivedContainerTrackedPlans,
   setArchivedContainerLocked,
   withArchivedWorkspaceOperationLock,
 } from '../lib/archived-containers';
@@ -65,14 +57,15 @@ import {
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { listAttachmentsInDir } from '../lib/agent-attachments';
 import { toArchivedChatSummary } from '../lib/chat-archives';
+import { getArchivedContainerAttachmentsDir } from '../lib/paths';
 import {
-  getArchivedContainerAttachmentsDir,
-  getArchivedContainerExecutionsDir,
-} from '../lib/paths';
-import { isPathInside } from '../lib/path-safety';
-import { isErrnoException } from '../lib/type-guards';
+  listArchivedExecutionsOnDaemon,
+  listArchivedPlansOnDaemon,
+  readArchivedExecutionOnDaemon,
+  readArchivedExecutionReportOnDaemon,
+  readArchivedExecutionStepLogOnDaemon,
+} from '../lib/daemon-archive-execution-reads';
 import { retryDeferredTemporaryWorkspaceDeletion } from '../lib/worktree-service';
-import { createElectronExecutionRuntime } from '../pipelines/execution-runtime';
 import { validateId } from '../lib/validation';
 import {
   assertArchivedGitStateMatchesWorkspace,
@@ -154,6 +147,18 @@ function validateArchivedFilePath(
     filePath.includes('\0')
   ) {
     throw new Error('Invalid filePath');
+  }
+}
+
+function validateStepCounter(value: unknown, name: string): void {
+  if (
+    value !== undefined &&
+    (typeof value !== 'number' ||
+      !Number.isInteger(value) ||
+      value < 0 ||
+      value > 10_000)
+  ) {
+    throw new Error(`Invalid ${name}`);
   }
 }
 
@@ -338,38 +343,6 @@ function turnCountForTab(tab: {
     tab.transcript?.userMessageCount ??
     tab.messages.filter((message) => message.role === 'user').length
   );
-}
-
-function archivedExecutionRuntime(
-  projectId: string,
-  containerId: string,
-): ReturnType<typeof createElectronExecutionRuntime> {
-  return {
-    ...createElectronExecutionRuntime(),
-    executionsDir: getArchivedContainerExecutionsDir(projectId, containerId),
-  };
-}
-
-function resolveArchivedOutputPath(args: {
-  executionsDir: string;
-  executionId: string;
-  persistedPath: string;
-}): string {
-  const marker = `${sep}${args.executionId}${sep}`;
-  const markerIndex = args.persistedPath.lastIndexOf(marker);
-  const relativePath =
-    markerIndex >= 0
-      ? args.persistedPath.slice(markerIndex + marker.length)
-      : basename(args.persistedPath);
-  const resolvedPath = resolve(
-    args.executionsDir,
-    args.executionId,
-    relativePath,
-  );
-  if (!isPathInside(args.executionsDir, resolvedPath)) {
-    throw new Error('Invalid archived output path');
-  }
-  return resolvedPath;
 }
 
 /**
@@ -567,20 +540,12 @@ export function registerArchivedContainerHandlers(
   registerIpcHandler<
     [ArchivedContainerIdentityRequest],
     ArchivedContainerListExecutionsResponse
-  >(IPC_CHANNELS.archivedContainersListExecutions, async (_event, request) => {
+  >(IPC_CHANNELS.archivedContainersListExecutions, async (event, request) => {
     validateIdentity(request);
-    await readArchivedContainerManifest(request.projectId, request.containerId);
-    const entries = await listExecutionSummariesWithStates(
-      getArchivedContainerExecutionsDir(request.projectId, request.containerId),
-    );
-    const statesById: Record<string, ExecutionState> = {};
-    for (const entry of entries) {
-      statesById[entry.summary.id] = entry.state;
-    }
-    return {
-      executions: entries.map((entry) => entry.summary),
-      statesById,
-    };
+    return listArchivedExecutionsOnDaemon(event.sender, {
+      projectId: request.projectId,
+      containerId: request.containerId,
+    });
   });
 
   registerIpcHandler<
@@ -602,33 +567,25 @@ export function registerArchivedContainerHandlers(
   registerIpcHandler<
     [ArchivedContainerIdentityRequest],
     ArchivedContainerListPlansResponse
-  >(IPC_CHANNELS.archivedContainersListPlans, async (_event, request) => {
+  >(IPC_CHANNELS.archivedContainersListPlans, async (event, request) => {
     validateIdentity(request);
-    const file = await readArchivedContainerTrackedPlans(
-      request.projectId,
-      request.containerId,
-    );
-    return {
-      plans: [...file.plans].sort((left, right) =>
-        right.updatedAt.localeCompare(left.updatedAt),
-      ),
-    };
+    return listArchivedPlansOnDaemon(event.sender, {
+      projectId: request.projectId,
+      containerId: request.containerId,
+    });
   });
 
   registerIpcHandler<
     [ArchivedContainerReadExecutionRequest],
     ArchivedContainerReadExecutionResponse
-  >(IPC_CHANNELS.archivedContainersReadExecution, async (_event, request) => {
+  >(IPC_CHANNELS.archivedContainersReadExecution, async (event, request) => {
     validateIdentity(request);
     validateId(request.executionId, 'executionId');
-    await readArchivedContainerManifest(request.projectId, request.containerId);
-    const state = await loadExecutionState(
-      request.executionId,
-      getArchivedContainerExecutionsDir(request.projectId, request.containerId),
-    );
-    if (!state)
-      throw new Error(`Execution ${request.executionId} was not found`);
-    return state;
+    return readArchivedExecutionOnDaemon(event.sender, {
+      projectId: request.projectId,
+      containerId: request.containerId,
+      executionId: request.executionId,
+    });
   });
 
   registerIpcHandler<
@@ -636,43 +593,18 @@ export function registerArchivedContainerHandlers(
     ArchivedContainerReadExecutionReportResponse
   >(
     IPC_CHANNELS.archivedContainersReadExecutionReport,
-    async (_event, request) => {
+    async (event, request) => {
       validateIdentity(request);
       validateId(request.executionId, 'executionId');
-      await readArchivedContainerManifest(
-        request.projectId,
-        request.containerId,
-      );
       if (request.kind !== 'text' && request.kind !== 'json') {
         throw new Error('Invalid report kind');
       }
-      const executionsDir = getArchivedContainerExecutionsDir(
-        request.projectId,
-        request.containerId,
-      );
-      const state = await loadExecutionState(
-        request.executionId,
-        executionsDir,
-      );
-      if (!state)
-        throw new Error(`Execution ${request.executionId} was not found`);
-      const persistedPath =
-        request.kind === 'text'
-          ? state.report_outputs?.report_file
-          : state.report_outputs?.report_json_file;
-      if (!persistedPath) throw new Error('Execution report was not found');
-      const filePath = resolveArchivedOutputPath({
-        executionsDir,
+      return readArchivedExecutionReportOnDaemon(event.sender, {
+        projectId: request.projectId,
+        containerId: request.containerId,
         executionId: request.executionId,
-        persistedPath,
+        kind: request.kind,
       });
-      const content = await readArchivedContainerFile(
-        request.projectId,
-        request.containerId,
-        filePath,
-        'execution-report',
-      );
-      return { content, filePath };
     },
   );
 
@@ -681,7 +613,7 @@ export function registerArchivedContainerHandlers(
     ArchivedContainerReadExecutionStepLogResponse
   >(
     IPC_CHANNELS.archivedContainersReadExecutionStepLog,
-    async (_event, request) => {
+    async (event, request) => {
       validateIdentity(request);
       validateId(request.executionId, 'executionId');
       // Persisted pipeline-authored ids use the documented IPC exception:
@@ -696,57 +628,31 @@ export function registerArchivedContainerHandlers(
         }
         validateId(legacyMatrixChildId, 'matrix_child_id');
       }
-      await readArchivedContainerManifest(
-        request.projectId,
-        request.containerId,
-      );
-      const runtime = archivedExecutionRuntime(
-        request.projectId,
-        request.containerId,
-      );
-      const state = await loadExecutionState(
-        request.executionId,
-        runtime.executionsDir,
-      );
-      const definition = state?.job_definitions[request.jobId];
-      const filePath = request.logFilePath
-        ? resolveArchivedOutputPath({
-            executionsDir: runtime.executionsDir,
-            executionId: request.executionId,
-            persistedPath: request.logFilePath,
-          })
-        : getStepLogFilePath(
-            runtime,
-            request.executionId,
-            definition?.artifact_locator?.job_id ?? request.jobId,
-            request.stepId,
-            request.attempt ?? 0,
-            request.iteration ?? 1,
-            request.recovery ?? 0,
-            definition?.artifact_locator?.matrix_child_id,
-          );
-      if (!isPathInside(runtime.executionsDir, filePath)) {
-        throw new Error('Invalid archived step log path');
+      validateStepCounter(request.attempt, 'attempt');
+      validateStepCounter(request.iteration, 'iteration');
+      validateStepCounter(request.recovery, 'recovery');
+      if (
+        request.logFilePath !== undefined &&
+        (typeof request.logFilePath !== 'string' ||
+          request.logFilePath.length > 4096)
+      ) {
+        throw new Error('Invalid logFilePath');
       }
-      try {
-        const lines = (
-          await readArchivedContainerFile(
-            request.projectId,
-            request.containerId,
-            filePath,
-            'step-log',
-          )
-        )
-          .replace(/\r\n/g, '\n')
-          .split('\n');
-        if (lines[lines.length - 1] === '') lines.pop();
-        return { lines };
-      } catch (error) {
-        if (isErrnoException(error) && error.code === 'ENOENT') {
-          return { lines: [] };
-        }
-        throw error;
-      }
+      return readArchivedExecutionStepLogOnDaemon(event.sender, {
+        projectId: request.projectId,
+        containerId: request.containerId,
+        executionId: request.executionId,
+        jobId: request.jobId,
+        stepId: request.stepId,
+        ...(request.attempt !== undefined ? { attempt: request.attempt } : {}),
+        ...(request.iteration !== undefined
+          ? { iteration: request.iteration }
+          : {}),
+        ...(request.recovery !== undefined
+          ? { recovery: request.recovery }
+          : {}),
+        ...(request.logFilePath ? { logFilePath: request.logFilePath } : {}),
+      });
     },
   );
 

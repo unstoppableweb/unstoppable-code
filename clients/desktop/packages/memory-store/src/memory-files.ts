@@ -498,6 +498,7 @@ export async function ensureOwnerOnlyMemoryDir(
 
 /** A scope lock a critical section holds (see `withMemoryScopeLock`). */
 export interface HeldMemoryScopeLock {
+  readonly token?: string;
   assertHeld(): Promise<void>;
 }
 
@@ -507,6 +508,26 @@ interface ScopeLockHold {
 }
 
 const heldScopeLocks = new AsyncLocalStorage<readonly ScopeLockHold[]>();
+
+export function heldMemoryScopeLockId(): string {
+  const locks = heldScopeLocks.getStore();
+  const hold = locks?.[locks.length - 1];
+  if (!hold?.active || !hold.lock.token)
+    throw new Error('Memory scope lock required');
+  return hold.lock.token;
+}
+
+type MemoryWriteBarrier = <T>(critical: () => Promise<T>) => Promise<T>;
+const writeBarrier = new AsyncLocalStorage<MemoryWriteBarrier>();
+
+/** Serialize the scope's locked writes (including read backfills) with an
+ * external authority. Never hold its lock while queued for the scope. */
+export function runWithMemoryWriteBarrier<T>(
+  barrier: MemoryWriteBarrier,
+  operation: () => Promise<T>,
+): Promise<T> {
+  return writeBarrier.run(barrier, operation);
+}
 
 export type MemoryWriteAdmission = () => boolean | Promise<boolean>;
 
@@ -541,10 +562,11 @@ export async function runHoldingMemoryScopeLock<T>(
   critical: () => Promise<T>,
 ): Promise<T> {
   const hold: ScopeLockHold = { lock, active: true };
+  const barrier = writeBarrier.getStore();
   try {
     return await heldScopeLocks.run(
       [...(heldScopeLocks.getStore() ?? []), hold],
-      critical,
+      barrier ? (): Promise<T> => barrier(critical) : critical,
     );
   } finally {
     hold.active = false;
@@ -666,15 +688,69 @@ function assertBotMemoryCommitAvailable(scopeDir: string, path: string): void {
   }
 }
 
+// On Windows a scanner or reader holding a memory file open briefly causes
+// rename() to fail with EPERM/EACCES/EBUSY; five retries with linear backoff
+// match the durable-write pattern used for bot files (CAN-9910).
+const MEMORY_RENAME_MAX_RETRIES = 5;
+const MEMORY_RENAME_RETRY_STEP_MS = 50;
+
+function isTransientMemoryRenameError(error: unknown): boolean {
+  return (
+    isNodeError(error, 'EPERM') ||
+    isNodeError(error, 'EACCES') ||
+    isNodeError(error, 'EBUSY')
+  );
+}
+
+interface CommitRenameOptions {
+  /**
+   * Revalidated immediately before every rename attempt (including after
+   * transient retry backoff). Returning `false` aborts without renaming;
+   * throwing propagates immediately.
+   */
+  beforeAttempt?: (attempt: number) => Promise<boolean | void>;
+  /** Maximum transient retry count; defaults to `MEMORY_RENAME_MAX_RETRIES`. */
+  maxRetries?: number;
+}
+
 /** Renames a memory file, through folder handles in a Bot scope. */
 async function commitRename(
   scopeDir: string,
   from: string,
   to: string,
-): Promise<void> {
+  options?: CommitRenameOptions,
+): Promise<boolean> {
   const commit = botFolderCommit(scopeDir);
-  if (commit === null) await rename(from, to);
-  else await commitThroughFolderHandles(commit, 'rename', from, to);
+  if (commit === null) {
+    const maxRetries = options?.maxRetries ?? MEMORY_RENAME_MAX_RETRIES;
+    for (let attempt = 0; ; attempt += 1) {
+      if (
+        options?.beforeAttempt !== undefined &&
+        (await options.beforeAttempt(attempt)) === false
+      ) {
+        return false;
+      }
+      try {
+        await rename(from, to);
+        return true;
+      } catch (error) {
+        if (attempt >= maxRetries || !isTransientMemoryRenameError(error)) {
+          throw error;
+        }
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, MEMORY_RENAME_RETRY_STEP_MS * (attempt + 1));
+        });
+      }
+    }
+  }
+  if (
+    options?.beforeAttempt !== undefined &&
+    (await options.beforeAttempt(0)) === false
+  ) {
+    return false;
+  }
+  await commitThroughFolderHandles(commit, 'rename', from, to);
+  return true;
 }
 
 /** Hard links a memory file, through folder handles in a Bot scope. */
@@ -695,6 +771,17 @@ async function commitUnlink(scopeDir: string, path: string): Promise<void> {
   else await commitThroughFolderHandles(commit, 'unlink', path);
 }
 
+export interface RenameMemoryEntryOptions {
+  /**
+   * Revalidated immediately before every rename attempt (including after
+   * transient retry backoff). Throw to abort the rename and propagate the
+   * error (for example a revision conflict, lock loss, or containment error).
+   */
+  beforeAttempt?: (attempt: number) => Promise<void>;
+  /** Maximum transient retry count; defaults to `MEMORY_RENAME_MAX_RETRIES`. */
+  maxRetries?: number;
+}
+
 /**
  * Renames a memory file whose names the caller checked are contained, under
  * the scope lock, replacing an existing target as rename does. In a Bot
@@ -705,8 +792,9 @@ export async function renameMemoryEntry(
   scopeDir: string,
   from: string,
   to: string,
+  options?: RenameMemoryEntryOptions,
 ): Promise<void> {
-  await commitRename(scopeDir, from, to);
+  await commitRename(scopeDir, from, to, options);
 }
 
 /**
@@ -798,6 +886,13 @@ export async function sweepAbandonedMemoryWrites(
  * new bytes with a new modification time, even after a crash. The temp file
  * is a dot entry whose name does not grow with the target's, so a target
  * near the file name length limit can still be replaced.
+ *
+ * Unconditional replacement: retries transient rename errors (`EPERM`,
+ * `EACCES`, `EBUSY`) without checking prior target bytes. Restrict to
+ * intentionally unconditional writes (for example derived caches or internal
+ * state files); callers with content or absence preconditions must use
+ * {@link replaceMemoryFileIfUnchanged}, {@link writeNewMemoryFile}, or
+ * {@link writeMemoryFileDurably} with `{ replace: false }`.
  */
 export async function writeMemoryFileAtomically(
   scopeDir: string,
@@ -841,14 +936,9 @@ export function replaceMemoryFileIfUnchanged(
   filePath: string,
   content: string | Buffer,
   unchanged: () => Promise<boolean>,
+  times?: MemoryFileTimes,
 ): Promise<boolean> {
-  return replaceThroughTempFile(
-    scopeDir,
-    filePath,
-    content,
-    undefined,
-    unchanged,
-  );
+  return replaceThroughTempFile(scopeDir, filePath, content, times, unchanged);
 }
 
 async function replaceThroughTempFile(
@@ -879,16 +969,23 @@ async function replaceThroughTempFile(
       await assertMemoryWriteAdmitted();
       await utimes(temporaryPath, times.atime, times.mtime);
     }
-    await assertMemoryPathContained(scopeDir, directory);
-    await assertMemoryScopeLockHeld();
-    if (unchanged !== undefined && !(await unchanged())) {
+    const renamed = await commitRename(scopeDir, temporaryPath, filePath, {
+      beforeAttempt: async () => {
+        await assertMemoryPathContained(scopeDir, directory);
+        await assertMemoryScopeLockHeld();
+        if (unchanged !== undefined && !(await unchanged())) {
+          return false;
+        }
+        await assertMemoryAccessContained(scopeDir, temporaryPath);
+        await assertMemoryAccessContained(scopeDir, filePath);
+        await assertMemoryWriteAdmitted();
+        return true;
+      },
+    });
+    if (!renamed) {
       await removeMemoryWriteTemp(scopeDir, temporaryPath);
       return false;
     }
-    await assertMemoryAccessContained(scopeDir, temporaryPath);
-    await assertMemoryAccessContained(scopeDir, filePath);
-    await assertMemoryWriteAdmitted();
-    await commitRename(scopeDir, temporaryPath, filePath);
     return true;
   } catch (error) {
     await removeMemoryWriteTemp(scopeDir, temporaryPath);
@@ -968,11 +1065,16 @@ async function publishWithoutReplacing(
       if (!hardLinksUnsupported(error)) throw error;
     }
   }
-  await assertAbsent(destination);
-  await assertMemoryAccessContained(scopeDir, temporary);
-  await assertMemoryAccessContained(scopeDir, destination);
-  await assertMemoryWriteAdmitted();
-  await commitRename(scopeDir, temporary, destination);
+  await commitRename(scopeDir, temporary, destination, {
+    beforeAttempt: async () => {
+      await assertMemoryPathContained(scopeDir, dirname(destination));
+      await assertMemoryScopeLockHeld();
+      await assertAbsent(destination);
+      await assertMemoryAccessContained(scopeDir, temporary);
+      await assertMemoryAccessContained(scopeDir, destination);
+      await assertMemoryWriteAdmitted();
+    },
+  });
 }
 
 /**
@@ -1013,6 +1115,8 @@ export async function writeNewMemoryFile(
  * for a file that must survive a crash before the caller drops the only other
  * copy of its content: the bytes and the name are flushed to disk before it
  * resolves. A taken name rejects with EEXIST unless `replace` is set.
+ * Callers with content preconditions on a replacement must use
+ * {@link replaceMemoryFileDurablyIfUnchanged} instead of `{ replace: true }`.
  */
 export async function writeMemoryFileDurably(
   scopeDir: string,
@@ -1020,6 +1124,38 @@ export async function writeMemoryFileDurably(
   content: string | Buffer,
   options: { replace: boolean; times?: MemoryFileTimes },
 ): Promise<void> {
+  await writeThroughDurableTempFile(scopeDir, filePath, content, options);
+}
+
+/**
+ * {@link writeMemoryFileDurably} with `replace: true` while `unchanged` still
+ * holds immediately before each rename attempt; false, with nothing replaced
+ * and the temp file removed, once it does not.
+ */
+export function replaceMemoryFileDurablyIfUnchanged(
+  scopeDir: string,
+  filePath: string,
+  content: string | Buffer,
+  unchanged: () => Promise<boolean>,
+  times?: MemoryFileTimes,
+): Promise<boolean> {
+  return writeThroughDurableTempFile(scopeDir, filePath, content, {
+    replace: true,
+    times,
+    unchanged,
+  });
+}
+
+async function writeThroughDurableTempFile(
+  scopeDir: string,
+  filePath: string,
+  content: string | Buffer,
+  options: {
+    replace: boolean;
+    times?: MemoryFileTimes;
+    unchanged?: () => Promise<boolean>;
+  },
+): Promise<boolean> {
   const directory = dirname(filePath);
   assertBotMemoryCommitAvailable(scopeDir, filePath);
   await assertMemoryAccessContained(scopeDir, filePath);
@@ -1041,14 +1177,27 @@ export async function writeMemoryFileDurably(
     } finally {
       await handle.close();
     }
-    await assertMemoryPathContained(scopeDir, directory);
-    await assertMemoryScopeLockHeld();
     if (options.replace) {
-      await assertMemoryAccessContained(scopeDir, temporaryPath);
-      await assertMemoryAccessContained(scopeDir, filePath);
-      await assertMemoryWriteAdmitted();
-      await commitRename(scopeDir, temporaryPath, filePath);
+      const renamed = await commitRename(scopeDir, temporaryPath, filePath, {
+        beforeAttempt: async () => {
+          await assertMemoryPathContained(scopeDir, directory);
+          await assertMemoryScopeLockHeld();
+          if (options.unchanged !== undefined && !(await options.unchanged())) {
+            return false;
+          }
+          await assertMemoryAccessContained(scopeDir, temporaryPath);
+          await assertMemoryAccessContained(scopeDir, filePath);
+          await assertMemoryWriteAdmitted();
+          return true;
+        },
+      });
+      if (!renamed) {
+        await removeMemoryWriteTemp(scopeDir, temporaryPath);
+        return false;
+      }
     } else {
+      await assertMemoryPathContained(scopeDir, directory);
+      await assertMemoryScopeLockHeld();
       await publishWithoutReplacing(scopeDir, temporaryPath, filePath, true);
     }
   } catch (error) {
@@ -1057,6 +1206,7 @@ export async function writeMemoryFileDurably(
   }
   await assertMemoryAccessContained(scopeDir, directory);
   await flushDirectory(directory);
+  return true;
 }
 
 /** A move whose source changed after it was linked: nothing was moved. */
@@ -1112,42 +1262,87 @@ async function isOneEntry(left: string, right: string): Promise<boolean> {
 
 const RETIRE_TEMP_PREFIX = '.memory-retire-';
 
+async function restoreRetiredName(
+  scopeDir: string,
+  retired: string,
+  path: string,
+): Promise<void> {
+  try {
+    await publishWithoutReplacing(scopeDir, retired, path, true);
+  } catch (error) {
+    if (!isTransientMemoryRenameError(error)) throw error;
+    // `commitLink` does not treat EACCES/EBUSY as hard-links-unsupported; fall
+    // back to the absent-rechecked retrying rename path to restore `path`.
+    await publishWithoutReplacing(scopeDir, retired, path, false);
+  }
+}
+
 /**
  * Takes `path`'s name away from whatever file holds it now, atomically, and
  * removes that file only when `moved` says it is the file the caller moved
  * elsewhere. Any other file, one an editor saved there since, gets its name
- * back. A name never loses a file nobody checked: the check runs on the
- * file the rename took, which no one else can reach under its retired
- * name. A crash in between leaves the retired name, a dot entry no reader
- * or sweep touches, with the bytes it holds.
+ * back. `moved(path)` is checked immediately before every rename attempt so a
+ * retry after transient backoff never hides a newer file under a retired temp
+ * name, and is checked again on the retired path after the rename so a name
+ * never loses a file nobody verified. A crash in between leaves the retired
+ * name, a dot entry no reader or sweep touches, with the bytes it holds.
  */
 async function retireName(
   scopeDir: string,
   path: string,
-  moved: (retired: string) => Promise<boolean>,
+  moved: (candidate: string) => Promise<boolean>,
 ): Promise<'retired' | 'gone' | 'kept'> {
   const retired = join(
     dirname(path),
     `${RETIRE_TEMP_PREFIX}${randomUUID()}.tmp`,
   );
-  await assertMemoryScopeLockHeld();
+  let renamed = false;
   try {
-    await assertMemoryAccessContained(scopeDir, path);
-    await assertMemoryAccessContained(scopeDir, retired);
-    await assertMemoryWriteAdmitted();
-    await commitRename(scopeDir, path, retired);
+    renamed = await commitRename(scopeDir, path, retired, {
+      beforeAttempt: async () => {
+        await assertMemoryScopeLockHeld();
+        await assertMemoryAccessContained(scopeDir, path);
+        await assertMemoryAccessContained(scopeDir, retired);
+        await assertMemoryWriteAdmitted();
+        // Verify `path` still holds the moved file (and any caller guard such
+        // as `expectedBytes` and destination ownership) before renaming it
+        // aside, so retry backoff never moves a newer external save to a
+        // hidden `.memory-retire-*.tmp` entry.
+        if (!(await moved(path))) {
+          return false;
+        }
+        return true;
+      },
+    });
   } catch (error) {
     if (isNodeError(error, 'ENOENT')) return 'gone';
     throw error;
   }
-  if (await moved(retired)) {
-    await assertMemoryAccessContained(scopeDir, retired);
-    await assertMemoryWriteAdmitted();
-    await commitUnlink(scopeDir, retired);
+  if (!renamed) {
+    return (await identityOf(path)) === null ? 'gone' : 'kept';
+  }
+  let shouldUnlink = false;
+  try {
+    shouldUnlink = await moved(retired);
+  } catch (error) {
+    await restoreRetiredName(scopeDir, retired, path).catch(() => undefined);
+    throw error;
+  }
+  if (shouldUnlink) {
+    try {
+      await assertMemoryAccessContained(scopeDir, retired);
+      await assertMemoryWriteAdmitted();
+      await commitUnlink(scopeDir, retired);
+    } catch (error) {
+      // Restore the original name before propagating so callers that roll back
+      // the destination never leave the file stranded under `.memory-retire-*.tmp`.
+      await restoreRetiredName(scopeDir, retired, path).catch(() => undefined);
+      throw error;
+    }
     return 'retired';
   }
   try {
-    await publishWithoutReplacing(scopeDir, retired, path, true);
+    await restoreRetiredName(scopeDir, retired, path);
   } catch (error) {
     if (!isNodeError(error, 'EEXIST')) throw error;
     // A later save took the name meanwhile and supersedes this one, as an
@@ -1343,14 +1538,22 @@ export async function moveWithoutReplacing(
     expected === null ||
     (await readMemoryFileBytes(path, scopeDir))?.equals(expected) === true;
   if (await isOneEntry(source, destination)) {
-    if (!(await holdsExpected(source))) {
-      throw new MemoryFileChangedError(source);
-    }
-    await assertMemoryScopeLockHeld();
-    await assertMemoryAccessContained(scopeDir, source);
-    await assertMemoryAccessContained(scopeDir, destination);
-    await assertMemoryWriteAdmitted();
-    await commitRename(scopeDir, source, destination);
+    await commitRename(scopeDir, source, destination, {
+      beforeAttempt: async () => {
+        await assertMemoryPathContained(scopeDir, source);
+        await assertMemoryPathContained(scopeDir, dirname(destination));
+        if (!(await isOneEntry(source, destination))) {
+          throw new MemoryFileChangedError(source);
+        }
+        if (!(await holdsExpected(source))) {
+          throw new MemoryFileChangedError(source);
+        }
+        await assertMemoryScopeLockHeld();
+        await assertMemoryAccessContained(scopeDir, source);
+        await assertMemoryAccessContained(scopeDir, destination);
+        await assertMemoryWriteAdmitted();
+      },
+    });
     return;
   }
   await assertMemoryScopeLockHeld();
@@ -1372,8 +1575,16 @@ export async function moveWithoutReplacing(
       return !destinationTaken;
     });
   } catch (error) {
-    // Leave exactly one copy: the source, where it was.
-    await retireName(scopeDir, destination, holds).catch(() => undefined);
+    // Leave a visible copy: remove `destination` only while `source` itself
+    // still holds the moved file, rechecked before every retry attempt and
+    // after retirement so an external edit replacing `source` during cleanup
+    // backoff never deletes the last visible copy of the moved note.
+    await retireName(
+      scopeDir,
+      destination,
+      async (candidate) =>
+        (await holds(candidate)) && (await holds(source).catch(() => false)),
+    ).catch(() => undefined);
     throw error;
   }
   if (retired === 'retired') return;

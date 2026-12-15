@@ -12,7 +12,7 @@ import {
   inheritedClaudePluginRefs,
   type InheritedPluginRef,
 } from './inherited-cursor-plugins';
-import { readClaudeEnabledPlugins } from './claude-enabled-plugins';
+import { readClaudeEnabledPlugins } from '@canopy/execution-engine/node/claude/claude-enabled-plugins';
 import { loadMarketplacesCacheOnly } from './plugin-service';
 import { readInstalledItemPolicy } from '../installed-items/installed-item-policy';
 

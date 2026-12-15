@@ -18,6 +18,10 @@ import {
   type DesktopCanopyDispatcher,
 } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import type { SidebarItem } from '@canopy/desktop-shared/types';
+import { WORKSPACE_ROOT_REPO_ID } from '@canopy/desktop-shared/types';
+import { isCodeGraphAvailableForWorkspace } from '../lib/code-graph-availability';
+import { recordRealisticStartupPerformanceEvent } from '../lib/realistic-startup-performance';
 
 /*
  * The code-graph base manager's maintenance as core initiated work
@@ -26,8 +30,15 @@ import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-id
  * origin, and the run dispatches `worker.codeGraph.build` for the
  * workspace's bases in maintenance mode. The worker rebuilds a base only when
  * its shadow moved, one repository at a time, in the `maintenance` class, so
- * queue policy is unchanged. The cycle's cadence stays with the base manager.
+ * queue policy is unchanged. core-daemon builds the bases (CAN-9905); the
+ * cycle's cadence, over the sidebar's workspaces, is below.
  */
+
+interface DesiredBaseWorkspace {
+  workspaceId: string;
+  customLanguageRepoPath: string | null;
+  repositories: { repoId: string; repoPath: string }[];
+}
 
 const BASE_MAINTENANCE_CALLER: CanopyCallerDescriptor = {
   principalId: 'desktop-code-graph-base-maintenance',
@@ -228,4 +239,225 @@ export function cancelCodeGraphBaseMaintenance(reason: string): void {
       reason,
     })
     .catch(() => undefined);
+}
+
+// --- The maintenance cadence ------------------------------------------------
+
+const desiredWorkspaces = new Map<string, DesiredBaseWorkspace>();
+let started = false;
+let stopped = false;
+let dirty = false;
+let cyclePromise: Promise<void> | null = null;
+let cycleTimer: NodeJS.Timeout | null = null;
+let periodicTimer: NodeJS.Timeout | null = null;
+const MAINTENANCE_INTERVAL_MS = 15 * 60 * 1000;
+// Base maintenance is opportunistic background work. Give latency-sensitive
+// startup, project hydration, and worktree creation a chance to settle before
+// cloning shadows or starting parser workers for the first time.
+const MAINTENANCE_START_DELAY_MS = 10_000;
+
+async function runMaintenanceCycle(): Promise<void> {
+  if (stopped) {
+    return;
+  }
+  const workspaces = Array.from(desiredWorkspaces.values()).filter(
+    (workspace) => isCodeGraphAvailableForWorkspace(workspace.workspaceId),
+  );
+  recordRealisticStartupPerformanceEvent(
+    'startup:code-graph-base:cycle-started',
+    {
+      workspaceCount: workspaces.length,
+      repositoryCount: workspaces.reduce(
+        (total, workspace) => total + workspace.repositories.length,
+        0,
+      ),
+    },
+  );
+  // Each workspace's maintenance is one initiated-work run that dispatches
+  // worker.codeGraph.build in maintenance mode (CAN-5619); the run lands in
+  // core-daemon's base builds (CAN-9905). Workspaces run one at a time.
+  for (const workspace of workspaces) {
+    if (stopped) {
+      return;
+    }
+    if (!isCodeGraphAvailableForWorkspace(workspace.workspaceId)) {
+      continue;
+    }
+    await runCodeGraphBaseMaintenance({
+      workspaceId: workspace.workspaceId,
+      repositoryCount: workspace.repositories.length,
+      available: () => isCodeGraphAvailableForWorkspace(workspace.workspaceId),
+      stopped: () => stopped,
+    });
+  }
+  recordRealisticStartupPerformanceEvent(
+    'startup:code-graph-base:cycle-completed',
+  );
+}
+
+function scheduleMaintenanceCycle(options?: { immediate?: boolean }): void {
+  dirty = true;
+  if (!started || stopped || cyclePromise !== null) {
+    return;
+  }
+  if (cycleTimer !== null) {
+    if (!options?.immediate) {
+      return;
+    }
+    clearTimeout(cycleTimer);
+    cycleTimer = null;
+  }
+  if (periodicTimer !== null) {
+    clearTimeout(periodicTimer);
+    periodicTimer = null;
+  }
+  cycleTimer = setTimeout(
+    () => {
+      cycleTimer = null;
+      dirty = false;
+      cyclePromise = runMaintenanceCycle().finally(() => {
+        cyclePromise = null;
+        if (dirty) {
+          scheduleMaintenanceCycle();
+        } else if (!stopped && desiredWorkspaces.size > 0) {
+          periodicTimer = setTimeout(() => {
+            periodicTimer = null;
+            scheduleMaintenanceCycle();
+          }, MAINTENANCE_INTERVAL_MS);
+          periodicTimer.unref?.();
+        }
+      });
+    },
+    options?.immediate ? 0 : MAINTENANCE_START_DELAY_MS,
+  );
+  cycleTimer.unref?.();
+}
+
+function workspaceDescriptor(item: SidebarItem): DesiredBaseWorkspace | null {
+  if (item.type === 'cowork') {
+    return null;
+  }
+  if (item.type === 'single-repo') {
+    return {
+      workspaceId: item.id,
+      customLanguageRepoPath: item.repoPath,
+      repositories: [
+        { repoId: WORKSPACE_ROOT_REPO_ID, repoPath: item.repoPath },
+      ],
+    };
+  }
+  return {
+    workspaceId: item.id,
+    customLanguageRepoPath: item.sourceRepoPath ?? null,
+    repositories: [
+      ...(item.sourceRepoPath
+        ? [
+            {
+              repoId: WORKSPACE_ROOT_REPO_ID,
+              repoPath: item.sourceRepoPath,
+            },
+          ]
+        : []),
+      ...item.repos.map((repository) => ({
+        repoId: repository.id,
+        repoPath: repository.repoPath,
+      })),
+    ],
+  };
+}
+
+/** Order-independent identity of the desired base set. */
+function desiredWorkspacesSignature(): string {
+  return JSON.stringify(
+    Array.from(desiredWorkspaces.values())
+      .map((workspace) => [
+        workspace.workspaceId,
+        workspace.customLanguageRepoPath,
+        workspace.repositories.map((repository) => [
+          repository.repoId,
+          repository.repoPath,
+        ]),
+      ])
+      .sort(([left], [right]) => String(left).localeCompare(String(right))),
+  );
+}
+
+export function syncCodeGraphBaseRepositories(
+  items: SidebarItem[],
+  preserveWorkspaceIds: ReadonlySet<string> = new Set(),
+): void {
+  const previousSignature = desiredWorkspacesSignature();
+  const nextDesiredWorkspaces = new Map<string, DesiredBaseWorkspace>();
+  for (const item of items) {
+    const descriptor = workspaceDescriptor(item);
+    if (descriptor !== null) {
+      nextDesiredWorkspaces.set(descriptor.workspaceId, descriptor);
+    }
+  }
+  for (const workspaceId of Array.from(preserveWorkspaceIds)) {
+    const existing = desiredWorkspaces.get(workspaceId);
+    if (existing !== undefined && !nextDesiredWorkspaces.has(workspaceId)) {
+      nextDesiredWorkspaces.set(workspaceId, existing);
+    }
+  }
+  desiredWorkspaces.clear();
+  for (const [workspaceId, descriptor] of Array.from(
+    nextDesiredWorkspaces.entries(),
+  )) {
+    desiredWorkspaces.set(workspaceId, descriptor);
+  }
+  recordRealisticStartupPerformanceEvent(
+    'startup:code-graph-base:repositories-synced',
+    {
+      workspaceCount: desiredWorkspaces.size,
+      repositoryCount: Array.from(desiredWorkspaces.values()).reduce(
+        (total, workspace) => total + workspace.repositories.length,
+        0,
+      ),
+    },
+  );
+  // Projects reload on many unrelated events. Re-arming here on every reload
+  // replaced the 15-minute cadence with a cycle 10 seconds after each one, so
+  // only an actual change to the desired repositories reschedules.
+  if (desiredWorkspacesSignature() !== previousSignature) {
+    scheduleMaintenanceCycle();
+  }
+}
+
+/**
+ * Availability changed: a cycle now. core-daemon stops the base builds of a
+ * project turned off on its own preference poll.
+ */
+export function reconcileCodeGraphBaseMaintenance(): Promise<void> {
+  if (!stopped) scheduleMaintenanceCycle({ immediate: true });
+  return Promise.resolve();
+}
+
+export function startCodeGraphBaseMaintenance(): void {
+  if (started) {
+    return;
+  }
+  started = true;
+  stopped = false;
+  recordRealisticStartupPerformanceEvent(
+    'startup:code-graph-base:manager-started',
+  );
+  scheduleMaintenanceCycle();
+}
+
+export async function shutdownCodeGraphBaseMaintenance(): Promise<void> {
+  stopped = true;
+  dirty = false;
+  if (cycleTimer !== null) {
+    clearTimeout(cycleTimer);
+    cycleTimer = null;
+  }
+  if (periodicTimer !== null) {
+    clearTimeout(periodicTimer);
+    periodicTimer = null;
+  }
+  cancelCodeGraphBaseMaintenance('The app is shutting down.');
+  await cyclePromise?.catch(() => undefined);
+  desiredWorkspaces.clear();
+  started = false;
 }

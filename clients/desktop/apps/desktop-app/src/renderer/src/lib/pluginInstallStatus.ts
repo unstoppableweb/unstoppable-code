@@ -1,6 +1,7 @@
 import { installedItemKey } from '@canopy/protocol/installed-items';
 import {
   parseHarnessCompatibility,
+  type HarnessCompatibility,
   type MarketplaceInfo,
   type PluginInfo,
 } from '@canopy/protocol/plugins';
@@ -8,6 +9,8 @@ import {
   pluginInfoHarnessRows,
   type PluginHarnessId,
 } from '@canopy/plugin-interop/harness-support';
+import { pluginHarnessCompatibility } from '@canopy/plugin-interop/harness-compatibility';
+import type { SelectedOfficialCodexListing } from '@canopy/execution-engine/types/plugins';
 import type { UnifiedMarketplaceInput } from '@canopy/ui-app/capability';
 import type { InstalledItemSnapshotState } from '@canopy/ui-shared/lib';
 import { pluginNeedsInstall } from '@canopy/ui-shared/lib/plugin-install-status';
@@ -21,6 +24,22 @@ export {
   countPluginsNeedingInstall,
 } from '@canopy/ui-shared/lib/plugin-install-status';
 
+/**
+ * How this app's sessions load the plugin, for Works with's support labels:
+ * the rating one Add checks, read from the same facets. `rating` is the
+ * listing's own, with a manifest preview's results when one was read.
+ */
+export function loadedHarnessCompatibility(
+  plugin: Pick<PluginInfo, 'facets' | 'harnessCompatibility'>,
+  rating: HarnessCompatibility | undefined = plugin.harnessCompatibility,
+): HarnessCompatibility | undefined {
+  const valid = parseHarnessCompatibility(rating);
+  return pluginHarnessCompatibility({
+    facets: plugin.facets,
+    ...(valid ? { harnessCompatibility: valid } : {}),
+  });
+}
+
 /** A checkout can provide content before the provider owns an installation. */
 export function projectDesktopMarketplaceInventory(
   marketplaces: readonly MarketplaceInfo[],
@@ -30,6 +49,8 @@ export function projectDesktopMarketplaceInventory(
    * harness rows, read as its plugin page reads them, for the tile chips.
    */
   harnesses?: readonly PluginHarnessId[],
+  /** The host's `officialCodexPluginAdd`. */
+  canAddOfficialCodex = false,
 ): UnifiedMarketplaceInput[] {
   const owned = new Set<string>();
   if (state.kind === 'ready') {
@@ -93,14 +114,46 @@ export function projectDesktopMarketplaceInventory(
           pluginName: plugin.name,
         }),
       );
-    // The existing external install action stages a Claude facet only.
-    // Package identity alone cannot authorize a Codex install through it.
+    // The existing external install action stages a Claude facet only; Codex
+    // itself installs its own listing.
     const browseInstallAvailable =
-      provider === 'Claude' &&
-      pluginNeedsInstall(plugin) &&
-      Boolean(plugin.externalSource?.url?.trim());
+      provider === 'Claude'
+        ? pluginNeedsInstall(plugin) &&
+          Boolean(plugin.externalSource?.url?.trim())
+        : !installed &&
+          officialCodexListing(canAddOfficialCodex, marketplace, plugin) !==
+            undefined;
     return { ...plugin, installed, browseInstallAvailable };
   }
+}
+
+/**
+ * The official Codex listing an Add of this row names, or undefined where Add
+ * isn't offered (CAN-7546). Tiles offer and the page sends this one value;
+ * main checks it against Codex's own list before anything is installed.
+ */
+export function officialCodexListing(
+  canAddOfficialCodex: boolean,
+  marketplace: MarketplaceInfo,
+  plugin: PluginInfo,
+): SelectedOfficialCodexListing | undefined {
+  const facet = plugin.facets.codex;
+  const { marketplacePath, marketplaceName } =
+    marketplace.providerStatus?.codex ?? {};
+  if (
+    !canAddOfficialCodex ||
+    !CODEX_OFFICIAL_CATALOG_IDS.has(marketplace.id) ||
+    marketplaceName !== marketplace.id ||
+    plugin.marketplaceId !== marketplace.id ||
+    plugin.externalSource ||
+    plugin.facets.claude ||
+    facet?.mode !== 'native' ||
+    !facet.name ||
+    !marketplacePath ||
+    (facet.marketplacePath ?? marketplacePath) !== marketplacePath
+  )
+    return undefined;
+  return { marketplacePath, marketplaceName, pluginName: facet.name };
 }
 
 /**

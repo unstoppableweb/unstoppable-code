@@ -183,7 +183,7 @@ function repositoryRoots(
 async function repositoryWorkflows(
   items: readonly SidebarItem[],
 ): Promise<WorkflowWebhookWorkflowSource[]> {
-  const { readProjectPipelinesWithinBounds, loadProjectPipelineFromDisk } =
+  const { readProjectPipelinesWithinBounds, loadProjectPipelineWithinBounds } =
     await import('../pipelines/project-pipeline-discovery');
   const sources: WorkflowWebhookWorkflowSource[] = [];
   for (const item of items) {
@@ -196,10 +196,11 @@ async function repositoryWorkflows(
       for (const info of found.pipelines) {
         const fileName = info.filename;
         if (!fileName || !/^[^/\\]+\.ya?ml$/.test(fileName)) continue;
+        const cwd = root.cwd;
         const pipeline =
           info.filePath === undefined
             ? null
-            : await loadProjectPipelineFromDisk(info.filePath).catch(
+            : await loadProjectPipelineWithinBounds(cwd, info.filePath).catch(
                 () => null,
               );
         sources.push({

@@ -1,5 +1,9 @@
 import type { PersistedChatBlock } from '../types';
 import { stripMemoryCitationTags } from './memory-citation';
+import {
+  redactToolCallInput,
+  redactToolResultOutput,
+} from './tool-call-input-redaction';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -41,10 +45,11 @@ export function parseClaudeAssistantBlocks(
           type: 'tool_use',
           toolUseId: asString(block.id),
           toolName: asString(block.name, 'unknown'),
-          input:
+          input: redactToolCallInput(
             typeof block.input === 'string'
               ? block.input
               : JSON.stringify(block.input ?? {}),
+          ),
         });
         onToolSlot?.(sourceIndex, blocks.length - 1);
         break;
@@ -54,8 +59,14 @@ export function parseClaudeAssistantBlocks(
   return blocks;
 }
 
+/**
+ * The `tool_result` blocks of a Claude `user` message. `toolNameOf` names the
+ * call a result answers, when the caller saw it, so result text that repeats
+ * the call's input is masked as the input is (CAN-9904).
+ */
 export function parseClaudeToolResults(
   content: unknown[],
+  toolNameOf: (toolUseId: string) => string | undefined,
   onToolSlot?: (sourceIndex: number, blockOrdinal: number) => void,
 ): PersistedChatBlock[] {
   const blocks: PersistedChatBlock[] = [];
@@ -80,11 +91,12 @@ export function parseClaudeToolResults(
         .join('\n');
     }
 
+    const toolUseId = asString(block.tool_use_id);
     blocks.push({
       type: 'tool_result',
-      toolUseId: asString(block.tool_use_id),
+      toolUseId,
       toolName: '',
-      output,
+      output: redactToolResultOutput(toolNameOf(toolUseId), output),
       isError: block.is_error === true,
     });
     onToolSlot?.(sourceIndex, blocks.length - 1);

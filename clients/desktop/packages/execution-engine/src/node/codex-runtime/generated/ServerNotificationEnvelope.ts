@@ -73,6 +73,8 @@ import type { ThreadRealtimeStartedNotification } from './v2/ThreadRealtimeStart
 import type { ThreadRealtimeTranscriptDeltaNotification } from './v2/ThreadRealtimeTranscriptDeltaNotification';
 import type { ThreadRealtimeTranscriptDoneNotification } from './v2/ThreadRealtimeTranscriptDoneNotification';
 import type { ThreadRevertedNotification } from './v2/ThreadRevertedNotification';
+import type { ThreadSampleTextDeltaNotification } from './v2/ThreadSampleTextDeltaNotification';
+import type { ThreadSearchPartialNotification } from './v2/ThreadSearchPartialNotification';
 import type { ThreadSectionChangedNotification } from './v2/ThreadSectionChangedNotification';
 import type { ThreadSettingsUpdatedNotification } from './v2/ThreadSettingsUpdatedNotification';
 import type { ThreadStartedNotification } from './v2/ThreadStartedNotification';
@@ -153,6 +155,10 @@ export type ServerNotificationEnvelope = {
       method: 'thread/tokenUsage/updated';
       params: ThreadTokenUsageUpdatedNotification;
     }
+  | {
+      method: 'thread/sample/textDelta';
+      params: ThreadSampleTextDeltaNotification;
+    }
   | { method: 'turn/started'; params: TurnStartedNotification }
   | { method: 'hook/started'; params: HookStartedNotification }
   | { method: 'turn/completed'; params: TurnCompletedNotification }
@@ -188,6 +194,7 @@ export type ServerNotificationEnvelope = {
       params: CommandExecOutputDeltaNotification;
     }
   | { method: 'process/outputDelta'; params: ProcessOutputDeltaNotification }
+  | { method: 'thread/search/partial'; params: ThreadSearchPartialNotification }
   | { method: 'process/exited'; params: ProcessExitedNotification }
   | {
       method: 'item/commandExecution/outputDelta';

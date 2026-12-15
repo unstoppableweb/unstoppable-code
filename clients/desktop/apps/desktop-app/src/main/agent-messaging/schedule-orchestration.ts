@@ -13,7 +13,6 @@ import {
   type AutomationTrigger,
   type ScheduledActivity,
 } from '@canopy/desktop-shared/types';
-import { chatDisplayLabel } from '@canopy/protocol';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   canonicalSource,
@@ -24,35 +23,29 @@ import {
   buildAgentSenderRequest,
   isAgentSenderContextError,
 } from './sender-context';
-import { resolveAuthorizedChat } from '../project-discovery/chat-target';
+import { resolveAuthorizedChatTarget } from '../project-discovery/chat-target';
 import { DiscoveryError } from '../project-discovery/errors';
 import type { ProjectDiscoveryCaller } from '../project-discovery';
 import { getAutomationsService } from '../automations/service';
+import { NO_BOT_MODE_ORIGINS } from '@canopy/protocol/bots/bot-mode-origins';
 import {
   AUTOMATION_TURN_SCHEDULE_ERROR,
   BOT_SCHEDULE_LIMIT_ERROR,
-  askBeforeScheduleChange,
+  SCHEDULE_CHANGE_STOPPED_ERROR,
   refusesAutomationTurnScheduleMutation,
-  type ScheduleChangeAsk,
 } from '../automations/schedule-mutation-policy';
-import type { SendableBrowserWindow } from '../lib/window-send';
-
-/**
- * CAN-7370: the calling turn's facts for the card that asks before the
- * schedule is saved. Without a window the ask, and so the schedule, is
- * refused.
- */
-export interface AgentChatScheduleAskContext {
-  toolUseId?: string;
-  signal?: AbortSignal;
-  provider?: ScheduleChangeAsk['provider'];
-  approvalWindow?: () => SendableBrowserWindow | null;
-}
 
 type AgentChatScheduleContext = Pick<
   AgentChatSendContext,
   'caller' | 'admission'
-> & { scheduleChangeAsk?: AgentChatScheduleAskContext };
+> & {
+  /**
+   * The calling turn's stop signal. Nothing asks the person before a message
+   * is scheduled (headless, 2026-12-11), so a windowless turn schedules too;
+   * a stopped turn schedules nothing.
+   */
+  signal?: AbortSignal;
+};
 
 /**
  * Capture trusted sender facts once; the automation revalidates them at
@@ -123,7 +116,7 @@ async function scheduleMessage(
     trustedCaller.kind === 'app_advisor'
       ? { kind: 'app_advisor', chatId: source.chatId }
       : { kind: 'project_agent', ...source };
-  const target = await resolveAuthorizedChat(
+  const target = await resolveAuthorizedChatTarget(
     {
       projectId: action.projectId,
       taskId: action.taskId,
@@ -131,11 +124,7 @@ async function scheduleMessage(
     },
     caller,
   );
-  if (
-    target.tab.readOnly ||
-    target.tab.staleSessionDetected !== undefined ||
-    target.tab.kind === 'file'
-  )
+  if (!target.acceptsInput)
     throw new AgentChatSendError(
       'not_found',
       'The target chat is not available.',
@@ -168,42 +157,23 @@ async function scheduleMessage(
     source,
     randomUUID(),
     target.scope.workspaceId,
+    // CAN-10162 C1b reads the sending turn's own set here (D0 R2).
+    NO_BOT_MODE_ORIGINS,
   );
   if (!fields.agentSent || !fields.agentSenderProvenance)
     throw new AgentChatSendError(
       'validation_failed',
       'The scheduled sender context is incomplete.',
     );
-  // CAN-7370 (BOTS-16c): the person allows the schedule before it is saved.
-  const ask = context.scheduleChangeAsk;
+  // Headless (2026-12-11, replacing CAN-7370's card): the schedule is saved
+  // without asking, so a windowless turn can schedule a message. A stopped
+  // turn still writes nothing.
   const name = action.name?.trim() ?? 'Scheduled message';
-  // The card names the target chat as the person sees it: a name they gave
-  // it wins over the title it was created with ("New Chat").
-  const targetName = chatDisplayLabel({
-    customTitle: target.tab.customTitle,
-    description: target.tab.description,
-    title: target.tab.title,
-    fallback: target.tab.title,
-  });
-  const answer = await askBeforeScheduleChange({
-    chat: source,
-    getWindow: ask?.approvalWindow ?? ((): null => null),
-    ...(ask?.provider ? { provider: ask.provider } : {}),
-    ...(ask?.toolUseId ? { toolUseId: ask.toolUseId } : {}),
-    ...(ask?.signal ? { signal: ask.signal } : {}),
-    toolName: input.type,
-    title: 'Schedule a message?',
-    description: `The agent wants to send a message to "${targetName}" later, with the schedule "${name}". Nothing is saved unless you allow it.`,
-    inputSummary: JSON.stringify({
-      name,
-      runAt: action.runAt,
-      text: action.text,
-      inputMode: action.inputMode ?? 'typed',
-      ...action.attachments,
-    }),
-  });
-  if (!answer.ok)
-    throw new AgentChatSendError(answer.error.code, answer.error.message);
+  if (context.signal?.aborted)
+    throw new AgentChatSendError(
+      SCHEDULE_CHANGE_STOPPED_ERROR.code,
+      SCHEDULE_CHANGE_STOPPED_ERROR.message,
+    );
   let expiredBeforeWrite = false;
   const result = await getAutomationsService().create(
     {
@@ -218,7 +188,7 @@ async function scheduleMessage(
         prompt: action.text,
         purpose: 'scheduled_send',
         inputMode: action.inputMode ?? 'typed',
-        chatTitle: target.tab.title,
+        chatTitle: target.title,
         ...action.attachments,
       },
     },

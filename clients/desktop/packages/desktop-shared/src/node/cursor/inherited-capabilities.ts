@@ -84,6 +84,11 @@ export interface InheritedCursorCapabilities {
   fingerprint: string;
 }
 
+/** Maximum bytes read from a single inherited SKILL.md or command markdown file. */
+const MAX_MARKDOWN_READ_BYTES = 128 * 1024;
+/** Maximum bytes read from a cached Cursor plugin manifest. */
+const MAX_INHERITED_MANIFEST_BYTES = 512 * 1024;
+
 /** Codex's own built-in skill names, which the CLI hides under `.codex/skills`. */
 const HIDDEN_CODEX_BUILTIN_SKILLS = new Set([
   'imagegen',
@@ -295,6 +300,10 @@ async function collectSkillEntry(
     skipped.push({ label, reason: 'SKILL.md is not a regular file' });
     return;
   }
+  if (info.size > MAX_MARKDOWN_READ_BYTES) {
+    skipped.push({ label, reason: 'SKILL.md exceeds size limit' });
+    return;
+  }
   if (
     !CURSOR_INVOCATION_ID_PATTERN.test(sanitizeCursorInvocationSegment(name))
   ) {
@@ -376,12 +385,27 @@ async function collectCommandFile(
     return;
   }
   if (!info.isFile()) return;
+  if (info.size > MAX_MARKDOWN_READ_BYTES) {
+    skipped.push({ label, reason: 'command markdown exceeds size limit' });
+    return;
+  }
+  let readTarget = file;
   if (root.within !== undefined) {
     try {
-      if (!isInside(root.within, await realpath(file))) {
+      const realFile = await realpath(file);
+      if (!isInside(root.within, realFile)) {
         skipped.push({ label, reason: OUTSIDE_PLUGIN });
         return;
       }
+      const realInfo = await lstat(realFile);
+      if (!realInfo.isFile() || realInfo.size > MAX_MARKDOWN_READ_BYTES) {
+        skipped.push({
+          label,
+          reason: 'command markdown is not a bounded regular file',
+        });
+        return;
+      }
+      readTarget = realFile;
     } catch (error) {
       skipped.push({
         label,
@@ -401,7 +425,7 @@ async function collectCommandFile(
   }
   let markdown: string;
   try {
-    markdown = await readFile(file, 'utf8');
+    markdown = await readFile(readTarget, 'utf8');
   } catch (error) {
     skipped.push({
       label,
@@ -501,9 +525,16 @@ async function pluginMemberPaths(
   let manifest: Record<string, unknown> = {};
   for (const relative of PLUGIN_MANIFESTS) {
     try {
-      const parsed: unknown = JSON.parse(
-        await readFile(join(dir, relative), 'utf8'),
-      );
+      const realManifest = await realpath(join(dir, relative));
+      if (!isInside(dir, realManifest)) continue;
+      const manifestInfo = await lstat(realManifest);
+      if (
+        !manifestInfo.isFile() ||
+        manifestInfo.size > MAX_INHERITED_MANIFEST_BYTES
+      ) {
+        continue;
+      }
+      const parsed: unknown = JSON.parse(await readFile(realManifest, 'utf8'));
       if (isRecord(parsed)) manifest = parsed;
       break;
     } catch {
@@ -552,6 +583,26 @@ async function collectSkillsAt(
   root: Omit<SkillRoot, 'dir'>,
   target: string,
 ): Promise<void> {
+  if (root.within !== undefined) {
+    try {
+      const canonicalTarget = await realpath(target);
+      if (!isInside(root.within, canonicalTarget)) {
+        collector.skipped.push({
+          label: root.rootLabel,
+          reason: OUTSIDE_PLUGIN,
+        });
+        return;
+      }
+    } catch (error) {
+      if (!missing(error)) {
+        collector.skipped.push({
+          label: root.rootLabel,
+          reason: `could not be resolved: ${describeError(error)}`,
+        });
+      }
+      return;
+    }
+  }
   let holdsSkill = false;
   try {
     holdsSkill = (await lstat(join(target, 'SKILL.md'))).isFile();
@@ -576,6 +627,26 @@ async function collectCommandsAt(
   root: Omit<CommandRoot, 'dir'>,
   target: string,
 ): Promise<void> {
+  if (root.within !== undefined) {
+    try {
+      const canonicalTarget = await realpath(target);
+      if (!isInside(root.within, canonicalTarget)) {
+        collector.skipped.push({
+          label: root.rootLabel,
+          reason: OUTSIDE_PLUGIN,
+        });
+        return;
+      }
+    } catch (error) {
+      if (!missing(error)) {
+        collector.skipped.push({
+          label: root.rootLabel,
+          reason: `could not be resolved: ${describeError(error)}`,
+        });
+      }
+      return;
+    }
+  }
   let info: Stats;
   try {
     info = await stat(target);

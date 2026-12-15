@@ -121,6 +121,11 @@ export class LocalVoiceMedia {
     return this.engine?.stream ?? null;
   }
 
+  /** The call's speech playing now, from 0 to 1; 0 while nothing plays. */
+  outputLevel(): number {
+    return this.engine?.outputLevel() ?? 0;
+  }
+
   /** Stops audio and listens no more (the window is going away). */
   dispose(): void {
     this.stop();

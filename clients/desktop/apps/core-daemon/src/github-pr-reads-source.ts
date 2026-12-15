@@ -7,7 +7,13 @@ import {
   type GitHubRequestErrorCode,
   type GitHubRequestHandle,
 } from '@canopy/core-runtime/node/github';
-import type { RuntimeModule } from '@canopy/core-runtime';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import {
+  CanopyOperationError,
+  type CanopyHandlerContext,
+  type RuntimeModule,
+} from '@canopy/core-runtime';
+import { CORE_PULL_REQUEST_GRANTS } from '@canopy/protocol/canopy-core';
 import type { GitHubCredentialLeasePort } from '@canopy/core-runtime/node/git';
 import type { GitHubCredentialAuthority } from '@canopy/core-runtime/node/vault';
 import {
@@ -33,12 +39,14 @@ import {
   invalidateGitHubPullRequest,
   listGitHubPullRequestProjections,
   readGitHubPullRequestProjection,
+  dropGitHubPullRequestReadCache,
   resetGitHubPullRequestReadModel,
   type GitHubPullRequestProjection,
 } from '@canopy/desktop-shared/node/github/github-pr-read-model';
 import {
   GITHUB_MERGE_QUEUE_READ_DOCUMENT,
   getGitHubMergeQueue,
+  dropGitHubMergeQueueReadCache,
   resetGitHubMergeQueueReadModel,
 } from '@canopy/desktop-shared/node/github/merge-queue-read-model';
 import type { GitHubClient } from '@canopy/desktop-shared/node/github/pull-request-client';
@@ -56,12 +64,23 @@ import {
   type GitHubPullRequestWriteOperation,
 } from '@canopy/desktop-shared/node/github/pull-request-write-client';
 import {
+  closeGitHubPullRequest,
   createGitHubPullRequest,
   findOpenGitHubPullRequestForBranch,
   readGitHubBranchHead,
+  reopenGitHubPullRequest,
+  replaceGitHubPullRequestLabels,
+  requestGitHubPullRequestReviewers,
   updateGitHubPullRequest,
 } from '@canopy/desktop-shared/node/github/pull-request-writes';
-import { createDaemonGitHubReadTransport } from './github-read-transport';
+import {
+  createDaemonGitHubReadTransport,
+  resolveGitHubCliScope,
+} from './github-read-transport';
+import {
+  createGitHubCliFallbackLeasePort,
+  GITHUB_CLI_READ_OPERATIONS,
+} from './github-cli-credential';
 
 /**
  * The GitHub queries the daemon's leases serve, by operation: the documents
@@ -78,7 +97,29 @@ export const DAEMON_GITHUB_READ_DOCUMENTS: GitHubReadDocuments = Object.freeze({
   'core.pullRequest.create': Object.freeze([]),
   'core.pullRequest.update': Object.freeze([]),
   'core.pullRequest.merge': GITHUB_PULL_REQUEST_READ_DOCUMENTS.get,
+  'core.pullRequest.close': Object.freeze([]),
+  'core.pullRequest.reopen': Object.freeze([]),
+  'core.pullRequest.labels.replace': Object.freeze([]),
+  'core.pullRequest.reviewers.request': Object.freeze([]),
 });
+
+/** Keep the peer's shared write grant confined to the hosted PR operations. */
+export function assertDaemonPullRequestWrite(operation: string): void {
+  if (
+    operation.startsWith('core.pullRequest.') &&
+    !Object.prototype.hasOwnProperty.call(
+      DAEMON_GITHUB_READ_DOCUMENTS,
+      operation,
+    )
+  ) {
+    throw new CanopyOperationError({
+      kind: 'capability_unavailable',
+      message:
+        'This pull request operation is not hosted by the background service.',
+      retry: { kind: 'never' },
+    });
+  }
+}
 
 /** The daemon's GitHub read broker, bound to the documents above. */
 export function createDaemonGitHubReadBroker(options: {
@@ -211,30 +252,76 @@ export function createDaemonGitHubRequestHandle(options: {
    * when there is none. Never the credential itself.
    */
   credentialEpoch: () => Promise<string | null>;
+  /**
+   * CAN-9912: whether this dispatch's caller is the launching desktop's
+   * proven peer, read when each dispatch starts. Defaults to none.
+   */
+  desktopPeer?: () => boolean;
+  /**
+   * CAN-9912: set where the peer-only `gh` sign-in fallback is composed.
+   * Only one of the three reads (get, list, mergeQueue.get) the peer starts
+   * while there is no desktop PAT (a `null` epoch) may use `gh`. Any other
+   * dispatch is refused before the read models in that state; and a dispatch
+   * that saw a PAT never uses `gh`, even if the PAT is removed before its
+   * lease.
+   */
+  githubCliFallback?: GitHubCredentialLeasePort;
+  /**
+   * CAN-9912: the vault's key protection state (`available`, `locked`, ...).
+   * On a null epoch, an `absent` lease refusal may pass through as
+   * `noCredential` only while this explicitly resolves to `available`.
+   */
+  vaultProtection?: () => Promise<string>;
 }): GitHubRequestHandle {
   setGitHubBrokerProvider(() => options.broker.current());
-  // A cached read is answered without a lease, so nothing read under another
-  // credential may be served: a changed or absent credential drops it all.
-  let servedEpoch: string | null = null;
-  const forgetOtherCredentials = async (): Promise<void> => {
-    let epoch: string | null;
-    try {
-      epoch = await options.credentialEpoch();
-    } catch {
-      epoch = null;
-    }
-    if (epoch === null || epoch !== servedEpoch) {
-      resetGitHubPullRequestReadModel();
-      resetGitHubMergeQueueReadModel();
-    }
-    servedEpoch = epoch;
-  };
+  // A cached or in-flight read is answered without a lease of the caller's
+  // own, so the read models serve one credential namespace at a time: the
+  // dispatch's fallback eligibility and its own epoch. A dispatch in another
+  // namespace, or with no PAT (a `null` epoch), resets them first.
+  let served: string | null = null;
   const dispatched = async <T>(
     operation: GitHubReadOperation,
     read: () => Promise<T>,
   ): Promise<T> => {
-    await forgetOtherCredentials();
-    return translated(() => options.broker.dispatch(operation, read));
+    const desktopPeer = options.desktopPeer?.() === true;
+    /** The epoch, or `undefined` when it could not be read. */
+    let epoch: string | null | undefined;
+    try {
+      epoch = await options.credentialEpoch();
+    } catch {
+      epoch = undefined;
+    }
+    if (epoch === undefined && options.githubCliFallback)
+      throw new GitHubRequestError(
+        'not_authenticated',
+        'GitHub credential state is unavailable.',
+      );
+    const fallback = options.githubCliFallback;
+    const githubCliScope =
+      epoch === null && fallback
+        ? await translated(() =>
+            resolveGitHubCliScope(
+              fallback,
+              operation,
+              desktopPeer && GITHUB_CLI_READ_OPERATIONS.has(operation),
+              options.vaultProtection,
+            ),
+          )
+        : undefined;
+    // From here to the read model's entry runs in one synchronous step (the
+    // broker's dispatch calls `read` at once, and each read model keys its
+    // cache and in-flight reads before its first await), so no other
+    // dispatch can reset or enter the models in between: a dispatch never
+    // joins or reuses a read made in another namespace.
+    const namespace = epoch ?? null;
+    if (namespace === null || namespace !== served) {
+      resetGitHubPullRequestReadModel();
+      resetGitHubMergeQueueReadModel();
+    }
+    served = namespace;
+    return translated(() =>
+      options.broker.dispatch(operation, read, { githubCliScope }),
+    );
   };
   /**
    * The shared writer's client for one write (E1): each call it makes is one
@@ -448,6 +535,52 @@ export function createDaemonGitHubRequestHandle(options: {
           invalidateGitHubPullRequest(ref);
         }
       }),
+    closePullRequest: (ref) =>
+      dispatched('core.pullRequest.close', async () => {
+        try {
+          return await closeGitHubPullRequest(
+            ref,
+            writeClient('core.pullRequest.close'),
+          );
+        } catch (error) {
+          throw writeRejection(error, false);
+        }
+      }),
+    reopenPullRequest: (ref) =>
+      dispatched('core.pullRequest.reopen', async () => {
+        try {
+          return await reopenGitHubPullRequest(
+            ref,
+            writeClient('core.pullRequest.reopen'),
+          );
+        } catch (error) {
+          throw writeRejection(error, false);
+        }
+      }),
+    replacePullRequestLabels: (ref, labels) =>
+      dispatched('core.pullRequest.labels.replace', async () => {
+        try {
+          await replaceGitHubPullRequestLabels(
+            ref,
+            labels,
+            writeClient('core.pullRequest.labels.replace'),
+          );
+        } catch (error) {
+          throw writeRejection(error, false);
+        }
+      }),
+    requestPullRequestReviewers: (ref, reviewers) =>
+      dispatched('core.pullRequest.reviewers.request', async () => {
+        try {
+          await requestGitHubPullRequestReviewers(
+            ref,
+            reviewers,
+            writeClient('core.pullRequest.reviewers.request'),
+          );
+        } catch (error) {
+          throw writeRejection(error, false);
+        }
+      }),
   };
 }
 
@@ -491,43 +624,131 @@ export function createGitHubCredentialEpoch(options: {
 }
 
 /**
+ * Whether `caller` is the launching desktop's proven peer: the daemon issues
+ * `core.pullRequest.lifecycle.write` only to that peer outside any window
+ * (daemon.ts callerFor, `peer && window === null`), never to windows, the
+ * bridge, Portal or the CLI.
+ */
+export function isLaunchingDesktopPeer(
+  caller: CanopyHandlerContext['caller'] | undefined,
+): boolean {
+  // No caller (an in-process call) is never the peer.
+  return (
+    caller?.grants.includes(CORE_PULL_REQUEST_GRANTS.lifecycleWrite) === true
+  );
+}
+
+/**
+ * Runs each `core.pullRequest` handler inside `scope` (CAN-9912): the three
+ * read queries (get, list, mergeQueue.get) with whether their caller is the
+ * launching desktop's proven peer, every other handler, including each
+ * instruction and the reads it makes (a merge's preflight get, a write's
+ * projection), with `false`. The handle reads it when a dispatch starts,
+ * before any read model or queue, so the peer flag on a dispatch's audience
+ * is always its own caller's, and only a read query's.
+ */
+export function withDesktopPeerScope(
+  module: RuntimeModule,
+  scope: AsyncLocalStorage<boolean>,
+): RuntimeModule {
+  const scoped = (
+    handlers: RuntimeModule['handlers']['queries'],
+    reads: boolean,
+  ): RuntimeModule['handlers']['queries'] =>
+    Object.fromEntries(
+      Object.entries(handlers).map(([name, handler]) => [
+        name,
+        (params: unknown, context: CanopyHandlerContext): unknown =>
+          scope.run(
+            reads &&
+              GITHUB_CLI_READ_OPERATIONS.has(name) &&
+              !(
+                name === 'core.pullRequest.get' &&
+                typeof params === 'object' &&
+                params !== null &&
+                'forMerge' in params &&
+                params.forMerge === true
+              ) &&
+              isLaunchingDesktopPeer(context?.caller),
+            () => handler(params, context),
+          ),
+      ]),
+    );
+  return {
+    ...module,
+    handlers: {
+      ...module.handlers,
+      queries: scoped(module.handlers.queries, true),
+      instructions: scoped(module.handlers.instructions, false),
+    },
+  };
+}
+
+/**
  * The daemon's `core.pullRequest` read module (CAN-4109): the recorded
  * repository's checkout names the GitHub repository, and every GitHub request
  * goes through the read transport under a single-use `github-api` lease.
  */
 export function createDaemonPullRequestReads(options: {
   readonly leases: GitHubCredentialLeasePort;
+  /**
+   * CAN-9912: leases of the `gh` sign-in, used only for a `github-api` read
+   * the launching desktop's proven peer started while `leases` has no
+   * credential (`createGitHubCliFallbackLeasePort`).
+   */
+  readonly githubCliLeases?: GitHubCredentialLeasePort;
+  /** See {@link createDaemonGitHubRequestHandle}'s `vaultProtection`. */
+  readonly vaultProtection?: () => Promise<string>;
   readonly dataRoot: string;
   readonly readOriginUrl: (repoPath: string) => Promise<string>;
   /** See {@link createDaemonGitHubRequestHandle}'s `credentialEpoch`. */
   readonly credentialEpoch: () => Promise<string | null>;
   readonly log: (message: string) => void;
   readonly fetch?: typeof fetch;
-}): { readonly module: RuntimeModule; shutdown(): void } {
+}): { readonly module: RuntimeModule; clearCaches(): void; shutdown(): void } {
+  const fallback = options.githubCliLeases
+    ? createGitHubCliFallbackLeasePort({
+        primary: options.leases,
+        fallback: options.githubCliLeases,
+      })
+    : undefined;
   const broker = createDaemonGitHubReadBroker({
     transport: createDaemonGitHubReadTransport({
-      leases: options.leases,
+      leases: fallback ?? options.leases,
       ...(options.fetch ? { fetch: options.fetch } : {}),
     }),
     log: options.log,
   });
+  const peerScope = new AsyncLocalStorage<boolean>();
   const github = createDaemonGitHubRequestHandle({
     broker,
     describe: readsOnly,
     credentialEpoch: options.credentialEpoch,
+    desktopPeer: () => peerScope.getStore() === true,
+    ...(fallback && { githubCliFallback: fallback }),
+    ...(options.vaultProtection && {
+      vaultProtection: options.vaultProtection,
+    }),
     isRecordedRepository: createRecordedGitHubRepositories({
       dataRoot: options.dataRoot,
       readOriginUrl: options.readOriginUrl,
     }),
   });
   return {
-    module: createCorePullRequestModule(
-      createDaemonPullRequestHost({
-        github,
-        dataRoot: options.dataRoot,
-        readOriginUrl: options.readOriginUrl,
-      }),
+    module: withDesktopPeerScope(
+      createCorePullRequestModule(
+        createDaemonPullRequestHost({
+          github,
+          dataRoot: options.dataRoot,
+          readOriginUrl: options.readOriginUrl,
+        }),
+      ),
+      peerScope,
     ),
+    clearCaches: (): void => {
+      dropGitHubPullRequestReadCache();
+      dropGitHubMergeQueueReadCache();
+    },
     shutdown: () => broker.shutdown(),
   };
 }

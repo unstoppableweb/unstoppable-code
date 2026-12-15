@@ -3,7 +3,9 @@ import type { CanopyErrorPayload } from './errors';
 /**
  * Whether a keyed write's error leaves its outcome unknown, so it may have
  * landed (CAN-7196). Fail-closed: a lost reply (unavailable, never retried)
- * is unknown, and so is every answer that asks for the same key again,
+ * is unknown, unless it carries the exact code of a surveyed refusal that a
+ * producer raises before admitting anything ({@link NOT_ADMITTED_MARKS}),
+ * and so is every answer that asks for the same key again,
  * unless it carries a not-applied mark ({@link NOT_APPLIED_MARKS}) that a
  * surveyed producer sets only before any write. A running rebuild's refusal
  * before any post, by its exact code, is a refusal too. A producer nobody has
@@ -19,7 +21,7 @@ export function isUnknownKeyedWriteOutcome(
 ): boolean {
   if (isRebuildAdmissionRefusal(payload)) return false;
   if (payload.kind === 'unavailable' && payload.retry.kind === 'never')
-    return true;
+    return !isNotAdmitted(payload);
   if (payload.kind === 'internal' && payload.code === undefined) return true;
   return (
     payload.retry.kind === 'same_idempotency_key' && !isNotApplied(payload)
@@ -72,6 +74,26 @@ export const NOT_APPLIED_MARKS: readonly NotAppliedMark[] = [
   },
 ];
 
+/**
+ * The surveyed refusals answered `unavailable` and never retried that a
+ * producer raises before it admits anything: only these, by their exact
+ * code, read as refusals. Every other `unavailable` answer that is never
+ * retried, a lost reply above all, stays unknown.
+ */
+export const NOT_ADMITTED_MARKS: readonly NotAppliedMark[] = [
+  // CAN-9199 S27a: the scope's storage did not resolve, so the daemon chat
+  // host admitted, fenced and counted nothing.
+  {
+    code: 'core.chat.scope.storageUnresolved',
+    source:
+      'apps/core-daemon/src/chat-host-scope.ts (chatScopeStorageUnresolvedError)',
+  },
+];
+
+function isNotAdmitted(payload: CanopyErrorPayload): boolean {
+  return NOT_ADMITTED_MARKS.some((mark) => payload.code === mark.code);
+}
+
 function detail(payload: CanopyErrorPayload, name: string): unknown {
   const { details } = payload;
   return typeof details === 'object' && details !== null
@@ -120,6 +142,14 @@ export const KEYED_WRITE_OUTCOME_SHAPES: readonly KeyedWriteOutcomeShape[] = [
     'S7c lost reply (packages/core-client/src/outcome.ts)',
     'unavailable',
     { kind: 'never' },
+  ),
+  shape(
+    'unavailable, never retried, with a code that only starts like a not-admitted one',
+    true,
+    'none: only the exact codes in NOT_ADMITTED_MARKS are refusals',
+    'unavailable',
+    { kind: 'never' },
+    { code: 'core.chat.scope.storageUnresolvedLater' },
   ),
   shape(
     'a same-key retry',
@@ -219,6 +249,16 @@ export const KEYED_WRITE_OUTCOME_SHAPES: readonly KeyedWriteOutcomeShape[] = [
         cloudCode: 'cloud-worktree-recovery-in-progress',
       },
     },
+  ),
+  ...NOT_ADMITTED_MARKS.map((mark) =>
+    shape(
+      `refused before admission as ${mark.code}`,
+      false,
+      mark.source,
+      'unavailable',
+      { kind: 'never' },
+      { code: mark.code },
+    ),
   ),
   ...NOT_APPLIED_MARKS.map((mark) =>
     shape(

@@ -19,13 +19,17 @@ import {
   forkPanelLayoutForTabs,
   type ForkedPanelTabBinding,
 } from '@canopy/desktop-shared/panels/fork-layout';
-import { forkCodexThreadByIdViaOneShot } from '../codex/fork-thread';
+import { forkCodexThreadByIdViaOneShot } from '@canopy/core-runtime/node/agent/providers/codex';
 import { settlePersistedForkMessages } from './persisted-chat-settle';
 import { withWorktreeRelocationInstruction } from '@canopy/desktop-shared/lib/pending-system-instructions';
 import { withChatAddressChangedInstruction } from '@canopy/desktop-shared/lib/chat-address-prompt';
 import { agentChatAddress } from './agent-chat-address';
 import { panelLayoutPersistenceStore } from '../panels/persistence';
 import { readChatTabsFile } from './chat-tabs-reader';
+import {
+  readMcpServersBefore,
+  saveReturningChats,
+} from './inherited-plugin-defaults-normalization';
 import { getChatStateService } from '../services/chat-state-service';
 import { resolveWorktreeCwd } from './resolve-worktree';
 import { getCurrentBranch } from './git';
@@ -318,6 +322,8 @@ async function forkOpenWorktreeTabsLocked(
   request: ForkOpenWorktreeTabsRequest,
   deps: ForkOpenWorktreeTabsDependencies,
 ): Promise<ReadonlyMap<string, ForkedPanelTabBinding>> {
+  // Before the source: the defaults its chats ran under (CAN-7661).
+  const before = await readMcpServersBefore(request.projectId);
   const source = await deps.readTabs(
     request.projectId,
     request.sourceWorktreeId,
@@ -391,6 +397,15 @@ async function forkOpenWorktreeTabsLocked(
             messages: [],
           }
         : base;
+    // The window copied the source's plugins before it made the worktree,
+    // so they can be older than this read. Another computer chooses them.
+    if (callerTab && !remote) {
+      cloned.pluginSelections = base.pluginSelections;
+      cloned.disabledGlobalPluginSelections =
+        base.disabledGlobalPluginSelections;
+      cloned.inheritedPluginDefaultsVersion =
+        base.inheritedPluginDefaultsVersion;
+    }
     if (selected && sourceTab.kind !== 'file') {
       if (resolvePersistedTabHarness(sourceTab) === 'opencode') {
         // Native IDs belong to the source profile; ordinary branches seed text.
@@ -652,33 +667,36 @@ async function forkOpenWorktreeTabsLocked(
       request.sourceWorktreeId,
     );
   };
-  if (sourceTabs.some((tab) => tab.transcript)) {
-    const throughMessageIds =
-      request.selectedTab?.throughMessageId === undefined
-        ? undefined
-        : {
-            [request.selectedTab.destinationTab.id]:
-              request.selectedTab.throughMessageId,
-          };
-    await deps.copyTabs(
-      request,
-      destination,
-      Object.fromEntries(
-        Array.from(idMap.entries()).map(([from, to]) => [to, from]),
-      ),
-      throughMessageIds,
-      assertSelectedApprovalModeStillAllowed,
-      refreshSelectedDefaultApprovalMode,
-    );
-  } else {
-    await deps.writeTabs(
-      request.projectId,
-      request.destinationWorktreeId,
-      destination,
-      assertSelectedApprovalModeStillAllowed,
-      refreshSelectedDefaultApprovalMode,
-    );
-  }
+  await saveReturningChats(request.projectId, before, async (keep) => {
+    const kept = { ...destination, tabs: destination.tabs.map(keep) };
+    if (sourceTabs.some((tab) => tab.transcript)) {
+      const throughMessageIds =
+        request.selectedTab?.throughMessageId === undefined
+          ? undefined
+          : {
+              [request.selectedTab.destinationTab.id]:
+                request.selectedTab.throughMessageId,
+            };
+      await deps.copyTabs(
+        request,
+        kept,
+        Object.fromEntries(
+          Array.from(idMap.entries()).map(([from, to]) => [to, from]),
+        ),
+        throughMessageIds,
+        assertSelectedApprovalModeStillAllowed,
+        refreshSelectedDefaultApprovalMode,
+      );
+    } else {
+      await deps.writeTabs(
+        request.projectId,
+        request.destinationWorktreeId,
+        kept,
+        assertSelectedApprovalModeStillAllowed,
+        refreshSelectedDefaultApprovalMode,
+      );
+    }
+  });
 
   if (request.forkPanelLayout !== false) {
     const panelLayout = forkPanelLayoutForTabs(

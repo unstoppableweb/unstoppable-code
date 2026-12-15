@@ -1,6 +1,5 @@
 import type { ChatReadSelection } from '../services/chat-state-v2-backend';
-import { readFile, writeFile, mkdir, rename, rm } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { readFile } from 'node:fs/promises';
 import {
   getProviderForModel,
   type ArchivedChatEntry,
@@ -8,7 +7,6 @@ import {
   type ArchivedChatsFile,
   type PersistedChatTab,
 } from '@canopy/desktop-shared/types';
-import { KeyedAsyncLock } from './keyed-async-lock';
 import {
   resolveChatArchivesFilePath,
   resolveChatTabsFilePath,
@@ -21,8 +19,6 @@ import { isRecord } from './type-guards';
 export type { ArchivedChatsFile } from '@canopy/desktop-shared/types';
 
 export const RESTORE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
-
-const archiveMutationLocks = new KeyedAsyncLock();
 
 interface ArchivedChatsFileEnvelope extends Omit<
   ArchivedChatsFile,
@@ -100,15 +96,6 @@ export async function readChatArchivesFileForIndex(
   return readChatArchivesFile(projectId, worktreeId);
 }
 
-/** Test-only snapshot reader for low-level storage coverage. */
-export async function readChatArchivesSnapshotForTests(
-  projectId: string,
-  worktreeId: string,
-): Promise<ArchivedChatsFile> {
-  await waitForArchiveMutation(projectId, worktreeId);
-  return readChatArchivesFileUnlocked(projectId, worktreeId);
-}
-
 async function readChatArchivesFileUnlocked(
   projectId: string,
   worktreeId: string,
@@ -148,25 +135,6 @@ async function readChatArchivesFileStrict(
 
 class ChatArchiveFileCorruptionError extends Error {}
 
-export async function writeChatArchivesSnapshotForTests(
-  projectId: string,
-  worktreeId: string,
-  data: ArchivedChatsFile,
-): Promise<void> {
-  const filePath = resolveChatArchivesFilePath(projectId, worktreeId);
-  const tempPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random()
-    .toString(36)
-    .slice(2)}.tmp`;
-  await mkdir(dirname(filePath), { recursive: true });
-  try {
-    await writeFile(tempPath, JSON.stringify(data, null, 2), 'utf8');
-    await rename(tempPath, filePath);
-  } catch (error) {
-    await rm(tempPath, { force: true }).catch(() => undefined);
-    throw error;
-  }
-}
-
 /** Deprecated compatibility adapter; canonical persistence is service-owned. */
 export async function writeChatArchivesFile(
   projectId: string,
@@ -197,53 +165,6 @@ export async function removeChatArchive(
     { projectId, worktreeId },
     chatId,
   );
-}
-
-/** Test-only read/modify/write helper for the low-level snapshot suite. */
-export async function appendChatArchiveSnapshotForTests(
-  projectId: string,
-  worktreeId: string,
-  entry: ArchivedChatEntry,
-): Promise<ArchivedChatsFile> {
-  return withArchiveMutationLock(projectId, worktreeId, async () => {
-    const current = await readChatArchivesFileUnlocked(projectId, worktreeId);
-    const next: ArchivedChatsFile = {
-      version: 1,
-      archived: [
-        entry,
-        ...current.archived.filter(
-          (candidate) => candidate.tab.id !== entry.tab.id,
-        ),
-      ],
-    };
-    await writeChatArchivesSnapshotForTests(projectId, worktreeId, next);
-    return next;
-  });
-}
-
-/** Test-only read/modify/write helper for the low-level snapshot suite. */
-export async function removeChatArchiveSnapshotForTests(
-  projectId: string,
-  worktreeId: string,
-  chatId: string,
-): Promise<ArchivedChatEntry | null> {
-  return withArchiveMutationLock(projectId, worktreeId, async () => {
-    const current = await readChatArchivesFileUnlocked(projectId, worktreeId);
-    const entry = current.archived.find(
-      (candidate) => candidate.tab.id === chatId,
-    );
-    if (!entry) {
-      return null;
-    }
-
-    await writeChatArchivesSnapshotForTests(projectId, worktreeId, {
-      version: 1,
-      archived: current.archived.filter(
-        (candidate) => candidate.tab.id !== chatId,
-      ),
-    });
-    return entry;
-  });
 }
 
 /**
@@ -304,47 +225,6 @@ export function toArchivedChatSummary(
   };
 }
 
-/** Set a single archived chat's `unread` flag to false. */
-/** Test-only read/modify/write helper for the low-level snapshot suite. */
-export async function markChatArchiveReadSnapshotForTests(
-  projectId: string,
-  worktreeId: string,
-  chatId: string,
-): Promise<ArchivedChatsFile> {
-  return withArchiveMutationLock(projectId, worktreeId, async () => {
-    const current = await readChatArchivesFileUnlocked(projectId, worktreeId);
-    const next: ArchivedChatsFile = {
-      version: 1,
-      archived: current.archived.map((entry) =>
-        entry.tab.id === chatId && entry.unread
-          ? { ...entry, unread: false }
-          : entry,
-      ),
-    };
-    await writeChatArchivesSnapshotForTests(projectId, worktreeId, next);
-    return next;
-  });
-}
-
-/** Clear the `unread` flag on every archived chat for a worktree. */
-/** Test-only read/modify/write helper for the low-level snapshot suite. */
-export async function markAllChatArchivesReadSnapshotForTests(
-  projectId: string,
-  worktreeId: string,
-): Promise<ArchivedChatsFile> {
-  return withArchiveMutationLock(projectId, worktreeId, async () => {
-    const current = await readChatArchivesFileUnlocked(projectId, worktreeId);
-    const next: ArchivedChatsFile = {
-      version: 1,
-      archived: current.archived.map((entry) =>
-        entry.unread ? { ...entry, unread: false } : entry,
-      ),
-    };
-    await writeChatArchivesSnapshotForTests(projectId, worktreeId, next);
-    return next;
-  });
-}
-
 function isArchivedChatEntry(value: unknown): value is ArchivedChatEntry {
   if (!isRecord(value)) {
     return false;
@@ -355,33 +235,4 @@ function isArchivedChatEntry(value: unknown): value is ArchivedChatEntry {
     typeof value.archivedAt === 'string' &&
     typeof value.turnCount === 'number'
   );
-}
-
-export function isArchivedChatsFile(
-  value: unknown,
-): value is ArchivedChatsFile {
-  if (!isRecord(value)) {
-    return false;
-  }
-
-  return (
-    value.version === 1 &&
-    Array.isArray(value.archived) &&
-    value.archived.every(isArchivedChatEntry)
-  );
-}
-
-async function withArchiveMutationLock<T>(
-  projectId: string,
-  worktreeId: string,
-  mutate: () => Promise<T>,
-): Promise<T> {
-  return archiveMutationLocks.run(`${projectId}\0${worktreeId}`, mutate);
-}
-
-async function waitForArchiveMutation(
-  projectId: string,
-  worktreeId: string,
-): Promise<void> {
-  await archiveMutationLocks.wait(`${projectId}\0${worktreeId}`);
 }

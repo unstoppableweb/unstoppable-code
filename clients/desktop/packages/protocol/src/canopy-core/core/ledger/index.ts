@@ -2,6 +2,7 @@ export * from './limits';
 export * from './text';
 export * from './schemas';
 export * from './operations';
+export * from './store-operations';
 export * from './policy';
 export * from './redaction';
 export * from './revisions';

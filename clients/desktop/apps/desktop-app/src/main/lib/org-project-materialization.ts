@@ -4301,7 +4301,4 @@ export function getOrgProjectMaterialization(): OrgProjectMaterialization {
   singleton ??= createOrgProjectMaterialization(createProductionDeps());
   return singleton;
 }
-export function resetOrgProjectMaterializationForTests(): void {
-  singleton = undefined;
-}
 import { createProductionDeps } from './org-project-materialization-deps';

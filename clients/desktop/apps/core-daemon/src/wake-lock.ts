@@ -6,7 +6,7 @@ import {
   type PlatformPowerServices,
   WakeLockPolicy,
 } from '@canopy/core-runtime';
-import { readDesktopPreferencesRecord } from '@canopy/core-runtime/node';
+import { readDesktopPreferencesRecord } from '@canopy/core-runtime/node/filesystem/directory-read-preferences';
 
 /*
  * The daemon's wake lock (CAN-5872): the CAN-5066 core holder policy over

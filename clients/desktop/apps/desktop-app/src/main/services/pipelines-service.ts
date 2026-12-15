@@ -1,6 +1,6 @@
 import { WorkerPipelineSurvivalAssessmentSchema } from '@canopy/protocol/canopy-core';
 import { withSharedProjectDiscovery } from '../pipelines/shared-project-discovery';
-import { windowAgentInterfacePort } from '../agents/agent-interface-port';
+import { windowAgentInterfacePort } from '../agent-host-adapters/window-agent-interface-port';
 import {
   isPipelineDefinitionNotFound,
   listDesktopPipelines,
@@ -30,24 +30,20 @@ import {
 import type {
   AgentModelConfig,
   RemoteControlEntityEnvelope,
-  RemoteControlPipelineCancelPayload,
   RemoteControlPipelineExecutionListPayload,
   RemoteControlPipelineExecutionListResult,
   RemoteControlPipelineExecutionGetPayload,
   RemoteControlPipelineGetPayload,
   RemoteControlPipelineGetResult,
   RemoteControlPipelineListPayload,
-  RemoteControlPipelineLogRequestPayload,
   RemoteControlPipelineRun,
   RemoteControlPipelineRunPayload,
-  RemoteControlPipelineRerunPayload,
   RemoteControlPipelineResumePayload,
-  RemoteControlPipelineRetryPayload,
   RemoteControlPipelineRunVariant,
   RemoteControlPipelinePauseCheckpoint,
   RemoteControlPipelineSummary,
 } from '@canopy/desktop-shared/types';
-import { access, open, readFile, stat } from 'node:fs/promises';
+import { access, open, readFile } from 'node:fs/promises';
 import {
   exceedsSerializedBudget,
   measureSerializedBytes,
@@ -66,7 +62,6 @@ import {
   validateId,
   validatePipelineDefinitionLocator,
 } from '../lib/validation';
-import { validatePipelineRuntimeIdentifier } from '@canopy/execution-engine/pipelines/normalize-pipeline';
 import {
   executionOwnerKind,
   stepBillingRoute,
@@ -88,6 +83,7 @@ import {
   discoverProjectPipelinesBoundedWithDocuments,
   type DiscoverProjectPipelinesLimits,
   loadProjectPipelineFromDisk,
+  loadProjectPipelineWithinBounds,
 } from '../pipelines/project-pipeline-discovery';
 import {
   getStoredPipeline,
@@ -100,10 +96,7 @@ import {
   listExecutionSummaries,
   loadExecutionState,
 } from '@canopy/execution-engine/node/pipelines/executor/execution-state';
-import {
-  cancelPipelineExecutionFromMain,
-  startPipelineExecutionFromMain,
-} from '../pipelines/pipeline-handlers';
+import { startPipelineExecutionFromMain } from '../pipelines/pipeline-handlers';
 import {
   getSharedPipeline,
   listSharedPipelines,
@@ -128,7 +121,6 @@ import {
 } from '@canopy/desktop-shared/pipelines/package-readiness';
 import { createElectronExecutionRuntime } from '../pipelines/execution-runtime';
 import { getStepLogFilePath } from '@canopy/execution-engine/node/pipelines/executor/step-runner';
-import type { BrowserWindow } from 'electron';
 import type {
   ExecutionState,
   ExecutionEvent,
@@ -151,16 +143,7 @@ import {
   projectRemoteControlPipelineMetadata,
   worktreeScopedParentLocalId,
   type RemoteControlPipelineChatFollowUpPreparePayload,
-  type RemoteControlPipelineContentReadPayload,
-  type RemoteControlPipelineContentReadResult,
 } from '@canopy/protocol/remote-control/shell';
-import {
-  agentTranscriptDocument,
-  pipelineContentPage,
-  plainLogDocument,
-  reportDocument,
-  type PipelineContentDocument,
-} from './pipeline-content';
 import {
   getPipelineRunChatLinks,
   type PipelineRunChatLinksScope,
@@ -168,17 +151,10 @@ import {
 import { logMainProcessError } from '../lib/main-process-logging';
 import { toPipelineDefinitionViewModelWithoutCanonicalYaml } from '@canopy/desktop-shared/pipelines/pipeline-read-detail-adapter';
 import type { PipelineInfo } from '@canopy/execution-engine/types/pipeline';
-import {
-  canResumeExecution,
-  canRetryExecution,
-  canRerunExecution,
-  hasRerunReplayData,
-} from '@canopy/ui-shared/lib/execution-actions';
+import { canResumeExecution } from '@canopy/ui-shared/lib/execution-actions';
 import {
   listExecutions,
-  rerunExecution,
   resumeExecution,
-  retryExecution,
   type WorktreeActionRuntime,
 } from '../canopy-tools/worktree-actions';
 
@@ -830,11 +806,6 @@ export function clearSharedPipelineListCache(): void {
   sharedPipelineListGeneration += 1;
 }
 
-/** Test seam: drop the cross-worktree memo so a case starts from a cold read. */
-export function resetSharedPipelineListCacheForTests(): void {
-  clearSharedPipelineListCache();
-}
-
 subscribeCanopyCloudAccountChanges((): void => {
   clearSharedPipelineListCache();
 });
@@ -1212,6 +1183,36 @@ export async function listPipelines(
       },
     )),
   ];
+}
+
+/**
+ * Projects a parsed worktree pipeline definition into the Portal get result,
+ * rejecting workflows that only declare local triggers (CAN-3166 S4).
+ */
+export function projectWorktreePipelineGetResult(
+  pipeline: Pipeline,
+): RemoteControlPipelineGetResult {
+  const triggerTypes = getTriggerTypes(pipeline.on);
+  if (hasOnlyLocalPipelineTriggers(triggerTypes)) {
+    throw new RemoteControlServiceError('not_found', 'Workflow not found.');
+  }
+  const remoteControlPipeline: Pipeline = {
+    ...pipeline,
+    on: setTriggerTypes(
+      pipeline.on,
+      portablePipelineTriggerTypes(triggerTypes),
+    ),
+  };
+  return {
+    definition: toPipelineDefinitionViewModelWithoutCanonicalYaml(
+      remoteControlPipeline,
+    ),
+    ...(getTriggerTypes(pipeline.on).includes('dispatch')
+      ? projectRemoteControlPipelineDispatchInputs(
+          remoteControlInputDefs(pipeline, 'dispatch'),
+        )
+      : {}),
+  };
 }
 
 export interface StrictPipelineList {
@@ -1669,7 +1670,10 @@ async function resolveLocalPipeline(
   );
   if (pipelineInfo?.filePath) {
     return {
-      pipeline: await loadProjectPipelineFromDisk(pipelineInfo.filePath),
+      pipeline: await loadProjectPipelineWithinBounds(
+        cwd,
+        pipelineInfo.filePath,
+      ),
       pipelineInfo,
     };
   }
@@ -1679,6 +1683,16 @@ async function resolveLocalPipeline(
     throw new RemoteControlServiceError('not_found', 'Workflow not found.');
   }
   return { pipeline: stored.data.content, pipelineInfo };
+}
+
+/** Returns true when the given project (and optional worktree) is known to this desktop session. */
+export async function resolveWorktreeScope(
+  projectId: string,
+  worktreeId?: string,
+): Promise<boolean> {
+  return (
+    (await resolvePipelineDefinitionTarget(projectId, worktreeId)) !== null
+  );
 }
 
 export async function getPipeline(
@@ -2297,43 +2311,6 @@ function createRemoteControlPipelineForwarder(options: {
   };
 }
 
-async function cancelPipelineUnlocked(
-  request: RemoteControlPipelineCancelPayload & PipelineExecutionScope,
-  options: {
-    portalCommandId?: string;
-    getWindow?: () => BrowserWindow | null;
-  } = {},
-): Promise<RemoteControlPipelineRun | null> {
-  validateId(request.executionId, 'executionId');
-  validatePipelineExecutionScope(request);
-  const existingState = await loadExecutionState(
-    request.executionId,
-    getPipelineExecutionsDir(),
-  );
-  assertExecutionMatchesScope(existingState, request);
-  const state = await cancelPipelineExecutionFromMain({
-    executionId: request.executionId,
-    getWindow: options.getWindow ?? ((): null => null),
-  });
-  return projectRemoteControlPipelineRun(
-    request.executionId,
-    () => stateToRemoteControlRun(state),
-    options,
-  );
-}
-
-export function cancelPipeline(
-  request: RemoteControlPipelineCancelPayload & PipelineExecutionScope,
-  options: {
-    portalCommandId?: string;
-    getWindow?: () => BrowserWindow | null;
-  } = {},
-): Promise<RemoteControlPipelineRun | null> {
-  return serializeRemoteControlPipelineMutation(request.executionId, () =>
-    cancelPipelineUnlocked(request, options),
-  );
-}
-
 type PipelineControlOptions = {
   portalCommandId?: string;
   onRunUpdate?: (run: RemoteControlPipelineRun) => void;
@@ -2495,125 +2472,6 @@ export function resumePipeline(
   );
 }
 
-async function retryPipelineUnlocked(
-  request: RemoteControlPipelineRetryPayload & PipelineExecutionScope,
-  options: PipelineControlOptions = {},
-): Promise<RemoteControlPipelineRun> {
-  if (options.portalCommandId) {
-    validateId(options.portalCommandId, 'portalCommandId');
-  }
-  const state = await loadScopedPipelineExecution(request);
-  if (hasRemoteControlCommandReceipt(state, options.portalCommandId)) {
-    return projectRemoteControlCommandReceipt(state, options);
-  }
-  if (!canRetryExecution(state)) {
-    throw new RemoteControlServiceError(
-      'execution_failed',
-      'Only failed or cancelled root workflow executions can be retried.',
-    );
-  }
-  const response = await retryExecution(
-    {
-      type: 'pipeline.execution_retry',
-      executionId: request.executionId,
-    },
-    remoteControlPipelineActionRuntime(state, options),
-  );
-  throwForPipelineActionFailure(response);
-  return updatedRemoteControlRun(request.executionId, request, options);
-}
-
-export function retryPipeline(
-  request: RemoteControlPipelineRetryPayload & PipelineExecutionScope,
-  options: PipelineControlOptions = {},
-): Promise<RemoteControlPipelineRun> {
-  return serializeRemoteControlPipelineMutation(request.executionId, () =>
-    retryPipelineUnlocked(request, options),
-  );
-}
-
-async function rerunPipelineUnlocked(
-  request: RemoteControlPipelineRerunPayload & PipelineExecutionScope,
-  options: PipelineControlOptions = {},
-): Promise<RemoteControlPipelineRun> {
-  if (!request.projectId || !request.worktreeId) {
-    throw new RemoteControlServiceError(
-      'invalid_target',
-      'projectId and worktreeId are required.',
-    );
-  }
-  if (options.portalCommandId) {
-    validateId(options.portalCommandId, 'portalCommandId');
-    validatePipelineExecutionScope(request);
-    const receipt = await loadExecutionState(
-      options.portalCommandId,
-      getPipelineExecutionsDir(),
-    );
-    if (receipt) {
-      assertExecutionMatchesScope(receipt, request);
-      if (receipt.rerun_source_id !== request.executionId) {
-        throw new RemoteControlServiceError(
-          'not_found',
-          'Pipeline rerun receipt does not match this command.',
-        );
-      }
-      const run = await projectRemoteControlPipelineRun(
-        receipt.id,
-        () => stateToRemoteControlRun(receipt),
-        options,
-      );
-      if (!run) {
-        throw new RemoteControlServiceError(
-          'not_found',
-          'Pipeline rerun receipt could not be projected.',
-        );
-      }
-      return run;
-    }
-  }
-  const state = await loadScopedPipelineExecution(request);
-  if (!canRerunExecution(state) || !hasRerunReplayData(state)) {
-    throw new RemoteControlServiceError(
-      'execution_failed',
-      'This workflow execution cannot be rerun from its saved inputs.',
-    );
-  }
-  const response = await rerunExecution(
-    {
-      type: 'pipeline.execution_rerun',
-      executionId: request.executionId,
-      rerunExecutionId: options.portalCommandId,
-    },
-    remoteControlPipelineActionRuntime(state, options),
-  );
-  throwForPipelineActionFailure(response);
-  const result = response.result;
-  const execution =
-    result && typeof result === 'object' && !Array.isArray(result)
-      ? result.execution
-      : undefined;
-  const executionId =
-    execution && typeof execution === 'object' && !Array.isArray(execution)
-      ? execution.id
-      : undefined;
-  if (typeof executionId !== 'string') {
-    throw new RemoteControlServiceError(
-      'execution_failed',
-      'Pipeline rerun did not return an execution id.',
-    );
-  }
-  return updatedRemoteControlRun(executionId, request, options);
-}
-
-export function rerunPipeline(
-  request: RemoteControlPipelineRerunPayload & PipelineExecutionScope,
-  options: PipelineControlOptions = {},
-): Promise<RemoteControlPipelineRun> {
-  return serializeRemoteControlPipelineMutation(request.executionId, () =>
-    rerunPipelineUnlocked(request, options),
-  );
-}
-
 export async function listPipelineExecutions(
   request: RemoteControlPipelineExecutionListPayload,
 ): Promise<RemoteControlPipelineExecutionListResult> {
@@ -2715,78 +2573,6 @@ export function getPipelineExecution(
   );
 }
 
-async function getPipelineLogUnlocked(
-  request: RemoteControlPipelineLogRequestPayload & PipelineExecutionScope,
-  options: { portalCommandId?: string } = {},
-): Promise<{
-  lines: string[];
-  run?: RemoteControlPipelineRun;
-}> {
-  validateId(request.executionId, 'executionId');
-  validatePipelineRuntimeIdentifier(request.jobId, 'jobId');
-  validatePipelineRuntimeIdentifier(request.stepId, 'stepId');
-  validatePipelineExecutionScope(request);
-  const state = await loadExecutionState(
-    request.executionId,
-    getPipelineExecutionsDir(),
-  );
-  assertExecutionMatchesScope(state, request);
-  const physicalJobId = request.jobId;
-  const job = physicalJobId ? state?.jobs[physicalJobId] : undefined;
-  const definition = physicalJobId
-    ? (state?.job_definitions?.[physicalJobId] ??
-      state?.pipeline_snapshot.jobs[physicalJobId])
-    : undefined;
-  const stepOwner = job;
-  const step = stepOwner?.steps[request.stepId];
-  if (!state || !job || !stepOwner || !step) {
-    throw new RemoteControlServiceError(
-      'not_found',
-      'Workflow step not found.',
-    );
-  }
-
-  const logPath =
-    step.log_file ??
-    getStepLogFilePath(
-      createElectronExecutionRuntime(),
-      request.executionId,
-      definition?.artifact_locator?.job_id ?? request.jobId,
-      request.stepId,
-      request.attempt ?? currentAttempt(stepOwner),
-      request.iteration ?? currentIteration(stepOwner),
-      0,
-      definition?.artifact_locator?.matrix_child_id,
-    );
-  const lines = await readLogLines(logPath, 500);
-  const run = await stateToRemoteControlRun(state, {
-    requestedStep: {
-      jobId: request.jobId,
-      stepId: request.stepId,
-      attempt: request.attempt ?? currentAttempt(stepOwner),
-      iteration: request.iteration ?? currentIteration(stepOwner),
-      recovery: currentRecovery(step),
-      outputTail: trimUtf8Tail(lines.join('\n'), STEP_TAIL_MAX_BYTES),
-    },
-  });
-  if (run) notifyPipelineRunUpdate(run, options);
-  return run ? { lines, run } : { lines };
-}
-
-export function getPipelineLog(
-  request: RemoteControlPipelineLogRequestPayload & PipelineExecutionScope,
-  options: { portalCommandId?: string } = {},
-): Promise<{
-  lines: string[];
-  run?: RemoteControlPipelineRun;
-}> {
-  return serializeKeyedOperation(
-    remoteControlPipelineProjectionQueues,
-    request.executionId,
-    () => getPipelineLogUnlocked(request, options),
-  );
-}
-
 /**
  * The saved reference a chat follow-up reviews, with the same precedence as
  * the desktop's follow-up actions (`usePipelineExecutionActions`). Paths stay
@@ -2801,191 +2587,6 @@ function pipelineChatFollowUpReference(
         state.event_data?.task_ready?.plan_path)
     : (state.report_outputs?.report_file ??
         state.report_outputs?.report_json_file);
-}
-
-/**
- * Builds the review prompt for one saved output of a run (CAN-3719). The run
- * is reloaded and must belong to the requested owner, and the owner worktree
- * must still exist, so a client cannot redirect the follow-up elsewhere.
- * Reads no report content and changes nothing.
- */
-export async function preparePipelineChatFollowUp(
-  request: RemoteControlPipelineChatFollowUpPreparePayload,
-): Promise<{ prompt: string }> {
-  const state = await loadScopedPipelineExecution(request);
-  if (
-    !(await resolvePipelineDefinitionTarget(
-      request.projectId,
-      request.worktreeId,
-    ))
-  ) {
-    throw new RemoteControlServiceError(
-      'not_found',
-      "This run's worktree is no longer available.",
-    );
-  }
-  const reference = pipelineChatFollowUpReference(state, request.output);
-  if (!reference) {
-    throw new RemoteControlServiceError(
-      'not_found',
-      request.output === 'plan'
-        ? 'This workflow run does not have a saved plan file.'
-        : 'This workflow run does not have a saved report file.',
-    );
-  }
-  return {
-    prompt:
-      request.output === 'plan'
-        ? `Review this plan: ${reference}`
-        : `Review this report: ${reference}`,
-  };
-}
-
-/**
- * The last built content document, so the later pages of one read do not
- * read and parse the files again. Keyed by the source and its files' sizes
- * and change times, which are also the revision a later page must match.
- */
-let lastPipelineContent:
-  | { key: string; document: PipelineContentDocument }
-  | undefined;
-
-/**
- * One page of a step's complete readable output or of the run's saved report
- * (`portal.pipeline.content.read`, CAN-3717), as the desktop shows them. Read
- * on demand; the streamed run projection keeps its bounded step tails. Every
- * file comes from the scoped execution state and stays inside the executions
- * directory.
- */
-export async function readPipelineContent(
-  request: RemoteControlPipelineContentReadPayload,
-): Promise<RemoteControlPipelineContentReadResult> {
-  const state = await loadScopedPipelineExecution(request);
-  const source = request.source;
-  const executionsDir = getPipelineExecutionsDir();
-  const confined = (path: string): string => {
-    const resolved = resolve(path);
-    if (!isPathInsideExecutionsDir(executionsDir, resolved)) {
-      throw new RemoteControlServiceError(
-        'not_found',
-        'This content is unavailable.',
-      );
-    }
-    return resolved;
-  };
-  // Each file read for the document; a missing optional file reads as empty.
-  let files: Array<{ path: string; required: boolean }>;
-  let build: (contents: string[]) => PipelineContentDocument;
-  if (source.kind === 'step_output') {
-    validatePipelineRuntimeIdentifier(source.jobId, 'jobId');
-    validatePipelineRuntimeIdentifier(source.stepId, 'stepId');
-    const job = state.jobs[source.jobId];
-    const step = job?.steps[source.stepId];
-    if (!job || !step) {
-      throw new RemoteControlServiceError(
-        'not_found',
-        'Workflow step not found.',
-      );
-    }
-    const definition =
-      state.job_definitions?.[source.jobId] ??
-      state.pipeline_snapshot.jobs[source.jobId];
-    const log = confined(
-      step.log_file ??
-        getStepLogFilePath(
-          createElectronExecutionRuntime(),
-          request.executionId,
-          definition?.artifact_locator?.job_id ?? source.jobId,
-          source.stepId,
-          currentAttempt(job),
-          currentIteration(job),
-          currentRecovery(step),
-          definition?.artifact_locator?.matrix_child_id,
-        ),
-    );
-    // The desktop's rich step view reads an agent step's transcript, and
-    // its plain view the log.
-    const agent = step.log_format_hint === 'agent';
-    const transcriptFile = step.outputs.transcript_file;
-    files = [{ path: log, required: false }];
-    if (agent && transcriptFile) {
-      files.push({ path: confined(transcriptFile), required: false });
-    }
-    build = ([logText = '', transcript = logText]): PipelineContentDocument =>
-      (agent
-        ? agentTranscriptDocument(transcript, step.agent_provider)
-        : null) ?? plainLogDocument(logText);
-  } else if (source.kind === 'report') {
-    const textFile = state.report_outputs?.report_file;
-    const jsonFile = state.report_outputs?.report_json_file;
-    files = [textFile, jsonFile].flatMap((path) =>
-      path ? [{ path: confined(path), required: true }] : [],
-    );
-    build = (contents): PipelineContentDocument => {
-      const queue = [...contents];
-      const text = textFile ? queue.shift() : undefined;
-      const json = jsonFile ? queue.shift() : undefined;
-      return reportDocument({
-        ...(text === undefined
-          ? {}
-          : {
-              text: {
-                content: text,
-                markdown: /\.(md|markdown)$/i.test(textFile?.trim() ?? ''),
-              },
-            }),
-        ...(json === undefined ? {} : { json }),
-      });
-    };
-  } else {
-    throw new RemoteControlServiceError(
-      'invalid_payload',
-      'Invalid content source.',
-    );
-  }
-
-  const unavailable = (): RemoteControlServiceError =>
-    new RemoteControlServiceError(
-      'not_found',
-      "This run's report is no longer available.",
-    );
-  const identities = await Promise.all(
-    files.map(async ({ path, required }) => {
-      const info = await stat(path).catch(() => undefined);
-      if (!info && required) throw unavailable();
-      return info ? `${String(info.size)}:${String(info.mtimeMs)}` : '-';
-    }),
-  );
-  const revision = identities.join('/');
-  if (request.revision !== undefined && request.revision !== revision) {
-    throw new RemoteControlServiceError(
-      'execution_failed',
-      'The content changed while it was loading. Try again.',
-    );
-  }
-  const key = JSON.stringify([request.executionId, source, revision]);
-  let document =
-    lastPipelineContent?.key === key ? lastPipelineContent.document : undefined;
-  if (!document) {
-    const contents = await Promise.all(
-      files.map(({ path, required }) =>
-        readFile(path, 'utf8').catch(() => {
-          if (required) throw unavailable();
-          return '';
-        }),
-      ),
-    );
-    document = build(contents);
-    lastPipelineContent = { key, document };
-  }
-  const page = pipelineContentPage(document, request.offset ?? 0, revision);
-  if (!page) {
-    throw new RemoteControlServiceError(
-      'invalid_payload',
-      'Invalid content offset.',
-    );
-  }
-  return page;
 }
 
 export async function getPipelineFailureDebugContext(
@@ -3353,45 +2954,6 @@ async function readStepOutputTail(
       return trimUtf8Tail(raw.replace(/\r\n/g, '\n'), STEP_TAIL_MAX_BYTES);
     } catch {
       return undefined;
-    } finally {
-      await fileHandle?.close().catch(() => undefined);
-    }
-  });
-}
-
-async function readLogLines(path: string, maxLines: number): Promise<string[]> {
-  return stepTailReadLimit.run(async (): Promise<string[]> => {
-    let fileHandle: Awaited<ReturnType<typeof open>> | undefined;
-    try {
-      fileHandle = await open(path, 'r');
-      const stats = await fileHandle.stat();
-      if (!stats.isFile() || stats.size <= 0) return [];
-
-      const readLength = Math.min(stats.size, STEP_TAIL_READ_BYTES);
-      const start = stats.size - readLength;
-      const bytes = Buffer.allocUnsafe(readLength);
-      let bytesRead = 0;
-      while (bytesRead < readLength) {
-        const result = await fileHandle.read(
-          bytes,
-          bytesRead,
-          readLength - bytesRead,
-          start + bytesRead,
-        );
-        if (result.bytesRead === 0) break;
-        bytesRead += result.bytesRead;
-      }
-      if (bytesRead === 0) return [];
-
-      const raw = trimUtf8Tail(
-        bytes.subarray(0, bytesRead).toString('utf8').replace(/\r\n/g, '\n'),
-        STEP_TAIL_MAX_BYTES,
-      );
-      const lines = raw.split('\n');
-      if (lines[lines.length - 1] === '') lines.pop();
-      return lines.length > maxLines ? lines.slice(-maxLines) : lines;
-    } catch {
-      return [];
     } finally {
       await fileHandle?.close().catch(() => undefined);
     }

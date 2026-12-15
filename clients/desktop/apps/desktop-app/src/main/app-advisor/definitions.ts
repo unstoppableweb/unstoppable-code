@@ -61,6 +61,9 @@ import {
 } from '@canopy/agent-actions/families/conversation/actions';
 import {
   appAdvisorPipelineRunActionSchema,
+  appAdvisorSharedArtifactActionSchema,
+  sharedArtifactDispatchJsonSchema,
+  type AppAdvisorSharedArtifactAction,
   pipelineHistoryActionSchema,
   type AppAdvisorPipelineRunAction,
   type PipelineHistoryAction,
@@ -371,6 +374,11 @@ const appAdvisorActionTypes = [
   ...CHAT_HISTORY_ACTION_TYPES,
 ];
 const appAdvisorActionTypeSchema = z.enum(appAdvisorActionTypes);
+/** The shared artifact actions the Orchestrator offers; never republish. */
+const APP_ADVISOR_SHARED_ARTIFACT_ACTION_TYPES = [
+  'shared_artifact.publish',
+  'shared_artifact.list_audiences',
+] as const;
 const visibleAppAdvisorActionTypes = APP_ADVISOR_ACTION_CATALOG.filter(
   (entry) => !entry.hidden,
 ).map((entry) => entry.type);
@@ -391,6 +399,7 @@ export const searchActionsSchema = z.object({
       z.enum(REMOTE_CONTROL_ACTION_TYPES),
       z.enum(SETTINGS_ACTION_TYPES),
       z.enum(PIPELINES_ACTION_TYPES),
+      z.enum(APP_ADVISOR_SHARED_ARTIFACT_ACTION_TYPES),
       // CAN-7749: listed only in a Slack tab; the executor drops them elsewhere.
       z.enum(SLACK_THREAD_ACTION_TYPES),
       // CAN-9004: listed only in another messaging channel's tab with history.
@@ -413,6 +422,7 @@ export const searchActionsToolShape = {
       z.enum(INVENTORY_SYNC_ACTION_TYPES),
       z.enum(REMOTE_CONTROL_ACTION_TYPES),
       z.enum(SETTINGS_ACTION_TYPES),
+      z.enum(APP_ADVISOR_SHARED_ARTIFACT_ACTION_TYPES),
       z.enum(SLACK_THREAD_ACTION_TYPES),
       z.enum(CONVERSATION_ACTION_TYPES),
     ])
@@ -460,6 +470,7 @@ const settingsSectionSchema = z.enum([
   'ollama',
   'account-proxy',
   'git',
+  'linear',
   'applications',
   'mcp',
   'plugins',
@@ -2419,28 +2430,6 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
     chatId: z.string(),
   }),
   z.object({
-    type: z.literal('shared-containers.open_invite'),
-    projectId: z.string(),
-    worktreeId: z.string(),
-    containerType: z.enum(['CODE_WORKTREE', 'COWORK_WORK_ENTRY']),
-    audience: z.enum(['team', 'organization', 'public']).optional(),
-  }),
-  z.object({
-    type: z.literal('shared-containers.revoke_recipient'),
-    containerId: z.string(),
-    recipientId: z.string(),
-    organizationId: z.string().optional(),
-  }),
-  z.object({
-    type: z.literal('shared-containers.open_received'),
-    containerId: z.string(),
-    organizationId: z.string().optional(),
-  }),
-  z.object({
-    type: z.literal('shared-containers.retry_received'),
-    containerId: z.string(),
-  }),
-  z.object({
     type: z.literal('pipeline.update_shared'),
     pipelineId: z.string().optional(),
     remoteId: z.string().optional(),
@@ -2911,6 +2900,7 @@ const appAdvisorDispatchPayloadSchema: z.ZodType<
   | AiGatewayAction
   | AppAdvisorPipelineRunAction
   | PipelineHistoryAction
+  | AppAdvisorSharedArtifactAction
   // CAN-7749: main-only Orchestrator reads; never part of the renderer's
   // AppAdvisorAction, so they can't reach a window. CAN-9004 adds the other
   // messaging channels' conversation read on the same terms.
@@ -2928,6 +2918,7 @@ const appAdvisorDispatchPayloadSchema: z.ZodType<
   aiGatewayActionSchema,
   appAdvisorPipelineRunActionSchema,
   pipelineHistoryActionSchema,
+  appAdvisorSharedArtifactActionSchema,
   slackThreadActionSchema,
   conversationActionSchema,
 ]);
@@ -2990,6 +2981,32 @@ export const appAdvisorSetProjectWorkEntryAutoDeleteJsonSchema: JsonValue = {
   additionalProperties: false,
 };
 
+/** RunApprovedAction (CAN-10157): the approval the person answered. */
+export const RUN_APPROVED_ACTION_DESCRIPTION =
+  "Run an action the person approved, once. Use it only when a refusal or a message says the person approved an action and gives its approvalId. It runs the stored call exactly as it was approved, after checking this Bot's mode again; you can't change what runs. Check the current state first if it may have changed since you asked.";
+
+export const runApprovedActionSchema = z
+  .object({
+    approvalId: z
+      .string()
+      .regex(/^bot_approval_[0-9a-f-]{36}$/)
+      .describe('The approvalId from the approval message.'),
+  })
+  .strict();
+
+export const runApprovedActionJsonSchema: JsonValue = {
+  type: 'object',
+  properties: {
+    approvalId: {
+      type: 'string',
+      pattern: '^bot_approval_[0-9a-f-]{36}$',
+      description: 'The approvalId from the approval message.',
+    },
+  },
+  required: ['approvalId'],
+  additionalProperties: false,
+};
+
 export const appAdvisorReadPipelineYamlBaseSchema =
   readPipelineYamlBaseSchema.extend({
     projectId: z.string().optional(),
@@ -3043,6 +3060,7 @@ export const searchActionsJsonSchema: JsonValue = {
         ...REMOTE_CONTROL_ACTION_TYPES,
         ...SETTINGS_ACTION_TYPES,
         ...PIPELINES_ACTION_TYPES,
+        ...APP_ADVISOR_SHARED_ARTIFACT_ACTION_TYPES,
         ...SLACK_THREAD_ACTION_TYPES,
         ...CONVERSATION_ACTION_TYPES,
       ],
@@ -3117,6 +3135,22 @@ export const dispatchActionJsonSchema: JsonValue = {
         ...browserFrameJsonSchemaRules(),
         ...browserPointerViewportJsonSchemaRules('advisor'),
         ...browserTransferJsonSchemaRules(),
+        // Inside the conditional, so `source` and `audience` constrain only
+        // shared_artifact.publish and not other Advisor payloads.
+        {
+          if: {
+            properties: { type: { const: 'shared_artifact.publish' } },
+            required: ['type'],
+          },
+          then: {
+            required: ['source'],
+            properties: {
+              source: sharedArtifactDispatchJsonSchema.properties.source,
+              audience: sharedArtifactDispatchJsonSchema.properties.audience,
+              public: sharedArtifactDispatchJsonSchema.properties.public,
+            },
+          },
+        },
         ...(pipelineRunScopeJsonSchema === undefined
           ? []
           : [

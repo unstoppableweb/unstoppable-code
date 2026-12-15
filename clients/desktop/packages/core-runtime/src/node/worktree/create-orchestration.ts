@@ -48,7 +48,11 @@ export type WorktreeCreationRefusal =
   | 'unsupported-workspace'
   | 'invalid-repository-selection'
   /** The project's settings read was not authoritative (CAN-7900). */
-  | 'configuration-unavailable';
+  | 'configuration-unavailable'
+  /** CAN-10092: the creating Bot already runs as many tasks as it may. */
+  | 'bot-work-limit'
+  /** CAN-10101: the creating Bot's running tasks could not be read in time. */
+  | 'bot-work-limit-unreadable';
 
 /**
  * The refusals a person can act on, by what they do next (CAN-9854). A closed
@@ -63,6 +67,9 @@ const PRESENTED_REFUSALS: Readonly<
   'branch-checked-out': 'external.worktree_branch_in_use',
   'branch-not-found': 'external.worktree_branch_not_found',
   'base-not-found': 'external.worktree_branch_not_found',
+  // CAN-10101: a Bot reads these through a relayed create in every build.
+  'bot-work-limit': 'external.bot_work_limit',
+  'bot-work-limit-unreadable': 'external.bot_work_limit_unreadable',
 };
 
 /**

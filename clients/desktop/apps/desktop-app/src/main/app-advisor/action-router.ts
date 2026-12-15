@@ -1,13 +1,20 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { BRAND } from '@canopy/brand/current';
 import { z } from 'zod';
+import type {
+  AppAdvisorSharedArtifactAction,
+  SharedArtifactAction,
+} from '@canopy/agent-actions';
 import { scriptPreferencesActionSchema } from '@canopy/agent-actions/families/settings/script-preferences';
 import type {
   AdvisorActionRunOutcome,
   AdvisorActionRunRequest,
   AdvisorActionRuns,
 } from '@canopy/core-runtime/node/agent/advisor';
-import { appAdvisorActionDisposition } from '@canopy/desktop-shared/lib/app-advisor-action-dispositions';
+import {
+  appAdvisorActionDisposition,
+  type AppAdvisorActionDisposition,
+} from '@canopy/desktop-shared/lib/app-advisor-action-dispositions';
 import { PIPELINE_ASSISTANT_CREATION_UNCONFIRMED_MESSAGE } from '@canopy/desktop-shared/lib/app-advisor-replay';
 import type { CanopyJsonValue } from '@canopy/protocol/canopy-core';
 import type {
@@ -37,8 +44,10 @@ import {
   type AppAdvisorPipelineAssistantContext,
   type ReadAppAdvisorPipelineAssistantContext,
 } from '../ipc/app-advisor';
-import { localMainWindowServes } from '../agents/interface-tool-binding';
+import { localMainWindowServes } from '@canopy/desktop-shared/node/agent/interface-tool-binding';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
+import { requireAuthorizedProject } from '../project-discovery/owner-policy';
+import { canonicalProjectTaskId } from '../project-discovery/task-reference';
 import { validateAbsolutePath, validateId } from '../lib/validation';
 import {
   appAdvisorActionCaller,
@@ -281,6 +290,80 @@ async function resourceDispatch(
   };
 }
 
+/**
+ * Where an Orchestrator `shared_artifact.publish` resolves its source: the
+ * task the call named (its worktree's files), only in a project this chat
+ * is authorized for, or this chat itself (a visual it showed, or a file in
+ * its Bot or Orchestrator home). The chat id is always this turn's, so a
+ * visual resolves only in the chat that showed it. Any failure is a typed
+ * refusal, never a throw out of the router.
+ */
+async function sharedArtifactDispatch(
+  action: AppAdvisorSharedArtifactAction,
+  runtime: AppAdvisorToolRuntime,
+): Promise<
+  | {
+      readonly action: SharedArtifactAction;
+      readonly runtime: AppAdvisorToolRuntime;
+    }
+  | { readonly error: string }
+> {
+  const destination = runtime.watcherDestination;
+  if (action.type === 'shared_artifact.list_audiences')
+    return { action, runtime };
+  const { projectId, worktreeId: taskReference, ...shared } = action;
+  const scoped = (scope: {
+    projectId: string;
+    worktreeId: string;
+    cwd: string;
+  }): {
+    readonly action: SharedArtifactAction;
+    readonly runtime: AppAdvisorToolRuntime;
+  } => ({
+    action: shared,
+    runtime: {
+      ...runtime,
+      sharedArtifactSourceScope: { ...scope, chatId: destination.chatId },
+    },
+  });
+  try {
+    if (projectId === undefined || taskReference === undefined)
+      return scoped({
+        projectId: destination.projectId,
+        worktreeId: destination.worktreeId,
+        cwd: getBotHomeDirForProjectId(destination.projectId),
+      });
+    validateId(projectId, 'projectId');
+    if (isBotProjectId(projectId))
+      return {
+        error:
+          'Orchestrator and Bot ids do not identify a task. Name a real task, or omit projectId and worktreeId to publish from this chat.',
+      };
+    // The task's ID, name or UUID, as projects.* and pipeline.run take it,
+    // resolved only for a project this chat may reach.
+    const caller = { kind: 'app_advisor' as const, chatId: destination.chatId };
+    await requireAuthorizedProject(projectId, caller);
+    const worktreeId = await canonicalProjectTaskId(
+      projectId,
+      taskReference,
+      caller,
+    );
+    validateId(worktreeId, 'worktreeId');
+    return scoped({
+      projectId,
+      worktreeId,
+      cwd: resolveWorktreeCwd(projectId, worktreeId),
+    });
+  } catch (error) {
+    return {
+      error:
+        error instanceof Error
+          ? error.message
+          : 'That task is not one this chat can publish from.',
+    };
+  }
+}
+
 /** Whether this chat is driven from another computer, whose window serves it (D15). */
 function remoteRouted(
   action: AppAdvisorDispatchPayload,
@@ -357,6 +440,52 @@ async function readRecoveredWorkflowAssistantCreation(
   }
 }
 
+/** D12: worktree-chat.open_tab with a chatId is pure presentation. */
+function isPresentationDispatch(
+  disposition: AppAdvisorActionDisposition,
+  action: { readonly type: string; readonly chatId?: unknown },
+): boolean {
+  return (
+    disposition.kind === 'presentation' ||
+    (disposition.kind === 'core' &&
+      disposition.access === 'write' &&
+      disposition.presentationWhenChatId === true &&
+      action.type === 'worktree-chat.open_tab' &&
+      Boolean(action.chatId))
+  );
+}
+
+/** A core or legacy write: the dispositions the action-runs ledger records. */
+function isLedgerWrite(
+  disposition: AppAdvisorActionDisposition,
+): disposition is Extract<
+  AppAdvisorActionDisposition,
+  { kind: 'core' | 'legacy'; access: 'write' }
+> {
+  return (
+    (disposition.kind === 'core' || disposition.kind === 'legacy') &&
+    disposition.access === 'write'
+  );
+}
+
+/**
+ * Whether a dispatched action runs through the action-runs ledger, keyed by
+ * its chat and toolUseId, so a re-delivered call joins the first run's
+ * replay instead of running again. RunApprovedAction (CAN-10157) lets the
+ * same toolUseId claim a grant twice only for these actions.
+ */
+export function isLedgerRecordedAppAdvisorAction(action: {
+  readonly type: string;
+  readonly chatId?: unknown;
+}): boolean {
+  const disposition = appAdvisorActionDisposition(action.type);
+  return (
+    disposition !== undefined &&
+    !isPresentationDispatch(disposition, action) &&
+    isLedgerWrite(disposition)
+  );
+}
+
 function defaultRuns(): AdvisorActionRuns | null {
   return getActiveDesktopRuntimeIfAccepting()?.appAdvisorActions ?? null;
 }
@@ -381,14 +510,7 @@ export async function routeAppAdvisorAction(
       },
     });
 
-  // D12: worktree-chat.open_tab with a chatId is pure presentation.
-  const presentation =
-    disposition.kind === 'presentation' ||
-    (disposition.kind === 'core' &&
-      disposition.access === 'write' &&
-      disposition.presentationWhenChatId === true &&
-      action.type === 'worktree-chat.open_tab' &&
-      Boolean(action.chatId));
+  const presentation = isPresentationDispatch(disposition, action);
 
   // D11: renderer-only and window-opening actions need the main window's
   // lease (or a remote route); without one they answer before any receipt.
@@ -586,6 +708,27 @@ export async function routeAppAdvisorAction(
         runtime,
         call.context,
       );
+    if (
+      action.type === 'shared_artifact.publish' ||
+      action.type === 'shared_artifact.list_audiences'
+    ) {
+      const dispatch = await sharedArtifactDispatch(action, runtime);
+      if ('error' in dispatch)
+        return {
+          text: jsonText({
+            requestId: call.toolUseId,
+            ok: false,
+            error: { code: 'invalid_target', message: dispatch.error },
+          }),
+          isError: true,
+        };
+      return executeDesktopAgentActionTool(
+        'dispatch_action',
+        { action: dispatch.action },
+        dispatch.runtime,
+        call.context,
+      );
+    }
     if (action.type === 'pipeline.run') {
       const dispatch = appAdvisorPipelineRunDispatch(action, runtime);
       if ('error' in dispatch) {
@@ -652,16 +795,9 @@ export async function routeAppAdvisorAction(
           } catch (cause) {
             return respond({ ...agentResourceActionFailure(cause), requestId });
           }
-          const approvalWindow = runtime.approvalWindow;
           const response = await dispatchAgentResourceAction(resolved.action, {
             ...resolved.runtime,
             ...(signal ? { signal } : {}),
-            // CAN-7370: a schedule change asks where the Advisor's other
-            // cards show (CAN-7262).
-            scheduleChangeAsk: {
-              toolUseId: requestId,
-              ...(approvalWindow ? { getWindow: approvalWindow } : {}),
-            },
           });
           return respond({ ...response, requestId });
         }
@@ -754,12 +890,7 @@ export async function routeAppAdvisorAction(
     return respond({ ...response, requestId });
   };
 
-  if (
-    presentation ||
-    (disposition.kind !== 'core' && disposition.kind !== 'legacy') ||
-    disposition.access === 'read'
-  )
-    return execute();
+  if (presentation || !isLedgerWrite(disposition)) return execute();
 
   const destination = runtime.watcherDestination;
   const caller = appAdvisorActionCaller(destination.chatId);

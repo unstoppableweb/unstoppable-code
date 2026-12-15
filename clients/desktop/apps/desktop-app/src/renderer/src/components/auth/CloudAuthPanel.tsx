@@ -1,4 +1,5 @@
 import { Notice } from '@canopy/ui-shared/components';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { SecureStorageNotice } from '@/components/auth/SecureStorageNotice';
 import {
   type JSX,
@@ -6,7 +7,9 @@ import {
   type RefObject,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
+  useState,
 } from 'react';
 import {
   ArchiveIcon,
@@ -25,6 +28,12 @@ import {
   useCanopyCloudAuth,
   type CanopyCloudConnectSuccess,
 } from './useCanopyCloudAuth';
+import { useCanopyCloudSignInMethods } from './useCanopyCloudSignInMethods';
+import {
+  AccountSignInPanel,
+  type AccountSignInHost,
+  type AccountSignInStepKind,
+} from '@canopy/ui-app/account-sign-in';
 
 export interface CloudAuthBenefit {
   /** Stable key; also the testid suffix. */
@@ -65,17 +74,18 @@ export const DEFAULT_CLOUD_AUTH_BENEFITS: CloudAuthBenefit[] = [
 ];
 
 /**
- * Supporting line under the title on the sign-in gate.
+ * Supporting line under the title on the in-app account screen: what an
+ * account gives, the same promise as the guest upgrade nudge
+ * (`GUEST_UPGRADE_NUDGE_BODY`) in fewer words. The legacy pane skips it,
+ * because its benefit rows already say this.
  *
- * It says nothing about signing in: the title, the button, and the line under
- * it already do. It never says "free" (docs/ux-writing/sign-in.md) and never
- * promises that guest work carries over, because that merge can be skipped or
- * fail.
- *
- * No brand name on purpose: the title already names the app, and this reads the
- * same under any brand pack.
+ * It says nothing about logging in: the title and the buttons already do. It
+ * never says "free" (docs/ux-writing/sign-in.md) and never promises that guest
+ * work carries over, because that merge can be skipped or fail. No brand name
+ * on purpose, so it reads the same under any brand pack.
  */
-export const CLOUD_AUTH_DEFAULT_LEAD = 'No card needed to sign up.';
+export const CLOUD_AUTH_DEFAULT_LEAD =
+  'Sync your work and check on your agents from any device.';
 
 const OAUTH_MICROCOPY = 'Opens your browser.';
 
@@ -182,6 +192,30 @@ export function CloudAuthPanel({
     connectCompletionPending,
   } = auth;
 
+  const signInMethods = useCanopyCloudSignInMethods();
+  const [accountScreenPending, setAccountScreenPending] = useState(false);
+  // The account screen's step: the lead line and the API key path belong to
+  // the method list, not to sign-up, codes, the browser wait or two-factor.
+  const [accountScreenStep, setAccountScreenStep] =
+    useState<AccountSignInStepKind>('signin');
+  const onMethodList = accountScreenStep === 'signin';
+  const runSignInStep = auth.runSignInStep;
+  const cancelOAuthLogin = auth.handleCancelOAuthLogin;
+  const accountScreenHost = useMemo<AccountSignInHost>(
+    () => ({
+      runStep: runSignInStep,
+      cancel: async (): Promise<void> => {
+        if (await cancelOAuthLogin()) return;
+        // No live attempt: a second factor may still be waiting in main,
+        // with no request for the hook to cancel, so end it directly.
+        await window.api
+          .cancelCanopyCloudOAuthLogin()
+          .catch((error: unknown) => reportClientAppError(error));
+      },
+    }),
+    [cancelOAuthLogin, runSignInStep],
+  );
+
   const isSplash = layout === 'splash';
   const confirmedGuest = isGuestAccount(account);
   // Replacing a guest credential with a manual key cannot mint the link ticket
@@ -197,7 +231,8 @@ export function CloudAuthPanel({
   const previousValidatingRef = useRef(validating);
   const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
   const apiKeySubmitRef = useRef<HTMLButtonElement | null>(null);
-  const modeRef = useRef(renderedMode);
+  const modeRef = useRef<string | null>(null);
+  const accountScreenEmailRef = useRef<HTMLInputElement | null>(null);
   const readyReportedRef = useRef(false);
   const previousUnreadableRef = useRef(accountUnreadable);
 
@@ -215,16 +250,26 @@ export function CloudAuthPanel({
   // `DialogModal`'s focus trap depends only on `[trapFocus, ownerDocument]`, so
   // it does not re-run when the panel swaps and `initialFocusRef` is honored at
   // mount only. Move focus by hand on each swap, after paint.
+  // The sign-in pane only exists once the server's methods are known, so the
+  // pane key includes them.
+  const paneKey =
+    renderedMode === 'oauth'
+      ? `oauth:${signInMethods.kind}`
+      : (renderedMode ?? null);
   useEffect(() => {
     const previous = modeRef.current;
-    modeRef.current = renderedMode;
-    if (!renderedMode || previous === renderedMode) return;
+    modeRef.current = paneKey;
+    if (!paneKey || paneKey === 'oauth:loading' || previous === paneKey) {
+      return;
+    }
     const frame = requestAnimationFrame(() => {
       const target =
-        renderedMode === 'api_key' ? apiKeyInputRef.current : ctaRef.current;
+        paneKey === 'api_key'
+          ? apiKeyInputRef.current
+          : (ctaRef.current ?? accountScreenEmailRef.current);
       if (!target) return;
 
-      if (previous === null) {
+      if (previous === null || previous === 'oauth:loading') {
         // The modal opens on a short loading state, before its named CTA exists,
         // so DialogModal initially falls back to the header close button. Claim
         // focus once the first real pane resolves, but do not steal it if the
@@ -242,7 +287,7 @@ export function CloudAuthPanel({
       target.focus();
     });
     return (): void => cancelAnimationFrame(frame);
-  }, [renderedMode, ctaRef]);
+  }, [paneKey, ctaRef]);
 
   // The host's Escape/backdrop/X policy must update in the same paint as the
   // pending controls. A passive effect leaves one frame where the parent dialog
@@ -252,9 +297,14 @@ export function CloudAuthPanel({
     // request purges local replicas and renames the credential on disk, and an
     // unmount during that window leaves the user with no view of the outcome.
     onAuthPendingChange?.(
-      oauthPending || validating || repairing || connectCompletionPending,
+      oauthPending ||
+        validating ||
+        repairing ||
+        connectCompletionPending ||
+        accountScreenPending,
     );
   }, [
+    accountScreenPending,
     connectCompletionPending,
     oauthPending,
     onAuthPendingChange,
@@ -274,6 +324,8 @@ export function CloudAuthPanel({
   }, [accountUnreadable, ctaRef]);
 
   useLayoutEffect(() => {
+    // The in-app account screen manages its own focus between steps.
+    if (signInMethods.kind === 'direct') return;
     const wasPending = previousOauthPendingRef.current;
     previousOauthPendingRef.current = oauthPending;
     if (oauthPending) {
@@ -281,7 +333,7 @@ export function CloudAuthPanel({
     } else if (wasPending) {
       ctaRef.current?.focus();
     }
-  }, [ctaRef, oauthPending]);
+  }, [ctaRef, oauthPending, signInMethods.kind]);
 
   useLayoutEffect(() => {
     const wasValidating = previousValidatingRef.current;
@@ -331,7 +383,11 @@ export function CloudAuthPanel({
     lead === null ? null : <p className="text-s fg-secondary">{lead}</p>;
 
   let panel: ReactNode;
-  if (loading || !mode) {
+  if (
+    loading ||
+    !mode ||
+    (renderedMode === 'oauth' && signInMethods.kind === 'loading')
+  ) {
     panel = (
       <div className={`flex flex-1 flex-col ${PANEL_GROUP_GAP}`}>
         <p className="text-s fg-secondary">
@@ -357,6 +413,53 @@ export function CloudAuthPanel({
         />
       </div>
     );
+  } else if (renderedMode === 'oauth' && signInMethods.kind === 'direct') {
+    // The in-app account screen (CAN-10018): the server's methods, chosen
+    // here, with no benefit list or browser hand-off page in between. A
+    // contextual prompt keeps its one short line above it.
+    // The host dialog's tight header spacing (8px) exists for the lead line,
+    // which reads as the title's supporting line. Without one (a host
+    // subtitle, or a step past the method list), the first control is a body
+    // block and starts 16px below the header (docs/design/layout.md, dialog
+    // body), so this pane adds the other 8px.
+    const leadShown = onMethodList && leadSlot !== null;
+    panel = (
+      <div
+        key="account-screen"
+        // 16px (group), the account screen's own block rhythm, between the
+        // lead line, the screen and the API key path.
+        className={`flex flex-1 flex-col gap-4 animate-fade-in ${
+          isSplash ? 'items-stretch text-left' : ''
+        }${!isSplash && !leadShown ? ' pt-2' : ''}`}
+        data-testid="settings-account-canopy-cloud-account-screen"
+      >
+        {onMethodList && leadSlot}
+        {errorSlot}
+        <AccountSignInPanel
+          options={signInMethods.options}
+          host={accountScreenHost}
+          disabled={!storageAvailable}
+          hostBusy={oauthPending}
+          onPendingChange={setAccountScreenPending}
+          onStepChange={setAccountScreenStep}
+          firstControlRef={ctaRef}
+          emailFieldRef={accountScreenEmailRef}
+        />
+        {apiKeyFallbackAvailable && onMethodList && !accountScreenPending ? (
+          <div className="flex justify-center">
+            <Button
+              variant="ghost"
+              size="compact"
+              onClick={(): void => setMode('api_key')}
+              disabled={busy}
+              data-testid="settings-account-canopy-cloud-mode-api-key"
+            >
+              Use an API key instead
+            </Button>
+          </div>
+        ) : null}
+      </div>
+    );
   } else if (renderedMode === 'oauth') {
     panel = (
       <div
@@ -366,7 +469,9 @@ export function CloudAuthPanel({
         }`}
         data-testid="settings-account-canopy-cloud-oauth"
       >
-        {leadSlot}
+        {/* The benefit rows below say what the default lead says, so only a
+            host's own lead shows here. */}
+        {lead === CLOUD_AUTH_DEFAULT_LEAD ? null : leadSlot}
         <ul className={`flex flex-col gap-3 ${isSplash ? 'text-left' : ''}`}>
           {benefits.map((benefit) => {
             const Icon = benefit.icon;

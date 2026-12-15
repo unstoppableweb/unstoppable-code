@@ -36,7 +36,7 @@ export interface ScriptRunChildStopOptions {
   readonly mode: ScriptRunChildStopMode;
   readonly supervision: Pick<
     PlatformSupervisionServices,
-    'inspectProcess' | 'identifyProcess'
+    'inspectProcess' | 'identifyProcess' | 'terminateIdentifiedProcess'
   >;
   /**
    * Default `process.kill`; a negative target is a process group, and signal
@@ -64,6 +64,70 @@ export function isScriptRunChildIdentified(
     child.processGroupId !== undefined &&
     child.executablePath !== undefined
   );
+}
+
+const WINDOWS_START_IDENTITY = /^win32:v1:([1-9]\d{0,9}):\d{20}$/;
+
+/**
+ * Whether the record names a Windows start identity (CAN-9905): its PID and
+ * creation time, as the host's inspector reported them. A Windows process
+ * cannot exec and has no process group, so that is its whole identity; it
+ * is proven again, on the handle that would end it, before any Stop.
+ */
+export function isScriptRunChildWindowsIdentified(
+  child: ScriptRunChild,
+): child is ScriptRunChild & { startIdentity: string } {
+  const match =
+    child.startIdentity === undefined
+      ? null
+      : WINDOWS_START_IDENTITY.exec(child.startIdentity);
+  return (
+    child.processGroupId === undefined &&
+    child.executablePath === undefined &&
+    match !== null &&
+    match[1] === String(child.pid)
+  );
+}
+
+/** Identified on its platform's terms: a full POSIX record or a Windows start identity. */
+export function isScriptRunChildProven(child: ScriptRunChild): boolean {
+  return (
+    isScriptRunChildIdentified(child) ||
+    isScriptRunChildWindowsIdentified(child)
+  );
+}
+
+/**
+ * A Windows record's Stop (CAN-9905): ended only by the host's proven
+ * termination, never by its PID alone. Windows has no graceful stop for a
+ * hidden-console tree (taskkill /t needs /f there too), so `stop` and `force`
+ * both terminate. Only the recorded process is ended: Windows has no process
+ * group to prove, and a parent-PID walk could reach a reused PID's process.
+ * Its descendants are bounded by the spawning host's kill-on-close job
+ * (the daemon's refuses breakaway), which ended when that host did.
+ */
+async function stopWindowsScriptRunChild(
+  child: ScriptRunChild & { startIdentity: string },
+  supervision: Pick<PlatformSupervisionServices, 'terminateIdentifiedProcess'>,
+): Promise<ScriptRunChildStop> {
+  const terminate = supervision.terminateIdentifiedProcess;
+  if (!terminate) return 'unverifiable';
+  const ended = await terminate({
+    pid: child.pid,
+    startIdentity: child.startIdentity,
+  }).catch((): { state: 'unverifiable' } => ({ state: 'unverifiable' }));
+  switch (ended.state) {
+    case 'terminated':
+      return 'stopped';
+    case 'absent':
+      return 'gone';
+    case 'not_same':
+      return 'not_same';
+    case 'still_running':
+      return 'still_running';
+    default:
+      return 'unverifiable';
+  }
 }
 
 /** `process.kill`'s shape: SIGTERM, SIGKILL, or 0 to ask whether a target exists. */
@@ -201,6 +265,8 @@ export async function stopScriptRunChild(
     if ((last === 'absent' || last === 'reused') && ended()) return 'stopped';
     return last === 'absent' ? 'group_remains' : 'still_running';
   }
+  if (isScriptRunChildWindowsIdentified(child))
+    return stopWindowsScriptRunChild(child, supervision);
   const alive = async (): Promise<boolean> =>
     (await supervision.inspectProcess({ pid: child.pid })).state !== 'absent';
   if (!(await alive())) return 'gone';
@@ -486,8 +552,24 @@ export async function forceStopScriptRunGroup(
  */
 export async function identifyScriptRunChild(
   pid: number,
-  supervision: Pick<PlatformSupervisionServices, 'identifyProcess'>,
+  supervision: Pick<
+    PlatformSupervisionServices,
+    'inspectProcess' | 'identifyProcess' | 'terminateIdentifiedProcess'
+  >,
 ): Promise<ScriptRunChild | null> {
+  // Windows (CAN-9905): its start identity is the whole identity, and only a
+  // host that can end a process by it records one.
+  if (supervision.terminateIdentifiedProcess) {
+    const seen = await supervision
+      .inspectProcess({ pid })
+      .catch((): null => null);
+    if (seen?.state === 'absent') return null;
+    const child = {
+      pid,
+      ...(seen?.state === 'running' && { startIdentity: seen.startIdentity }),
+    };
+    return isScriptRunChildWindowsIdentified(child) ? child : { pid };
+  }
   let found = await supervision.identifyProcess?.({ pid });
   // A child read between fork and exec still runs this executable; read
   // it again once it runs its own, for at most a second.
@@ -523,9 +605,11 @@ export async function reapScriptRunChild(
   options: ScriptRunChildReapOptions | undefined,
   supervision: Pick<
     PlatformSupervisionServices,
-    'inspectProcess' | 'identifyProcess'
+    'inspectProcess' | 'identifyProcess' | 'terminateIdentifiedProcess'
   >,
 ): Promise<ScriptRunChildReap> {
+  if (isScriptRunChildWindowsIdentified(child))
+    return reapWindowsScriptRunChild(child, options, supervision);
   if (!supervision.identifyProcess) {
     const seen = await supervision.inspectProcess({ pid: child.pid });
     return seen.state === 'absent' ? 'gone' : 'unproven';
@@ -570,4 +654,31 @@ export async function reapScriptRunChild(
     return code === 'ESRCH' ? 'gone' : 'unproven';
   }
   return 'reaped';
+}
+
+/**
+ * A Windows record's reap (CAN-9905), proven as its Stop is: ended only by
+ * the host's proven termination; a run another host started is only read.
+ */
+async function reapWindowsScriptRunChild(
+  child: ScriptRunChild & { startIdentity: string },
+  options: ScriptRunChildReapOptions | undefined,
+  supervision: Pick<
+    PlatformSupervisionServices,
+    'inspectProcess' | 'terminateIdentifiedProcess'
+  >,
+): Promise<ScriptRunChildReap> {
+  if (options?.signal === false || !supervision.terminateIdentifiedProcess) {
+    const seen = await supervision
+      .inspectProcess({ pid: child.pid })
+      .catch((): { state: 'unverifiable' } => ({ state: 'unverifiable' }));
+    if (seen.state === 'absent') return 'gone';
+    return seen.state === 'running' &&
+      seen.startIdentity !== child.startIdentity
+      ? 'gone'
+      : 'unproven';
+  }
+  const outcome = await stopWindowsScriptRunChild(child, supervision);
+  if (outcome === 'stopped') return 'reaped';
+  return outcome === 'gone' || outcome === 'not_same' ? 'gone' : 'unproven';
 }

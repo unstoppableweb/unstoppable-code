@@ -17,11 +17,11 @@ import { tmpdir } from 'node:os';
 import * as paths from 'node:path';
 import { join } from 'node:path';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
+import { createDirectoryReadPreferenceSource } from '@canopy/core-runtime/node/filesystem/directory-read-preferences';
 import {
-  createDirectoryReadPreferenceSource,
   createReadOnlyDirectoryInputs,
   GitIgnoreHostError,
-} from '@canopy/core-runtime/node';
+} from '@canopy/core-runtime/node/filesystem/read-only-directory-inputs';
 import { createFileIndexingMatchPolicy } from '../file-indexing';
 import {
   createGitReadHostWith,

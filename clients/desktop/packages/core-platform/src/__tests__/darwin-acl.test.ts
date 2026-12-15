@@ -1,8 +1,14 @@
 import { execFileSync } from 'node:child_process';
+import { constants } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir, userInfo } from 'node:os';
-import { checkDarwinAcl, probeDarwinAcl } from '../secure-files/darwin-acl';
+import {
+  checkDarwinAcl,
+  probeDarwinAcl,
+  verifyDarwinDirectoryAcl,
+  verifyDarwinDirectoryAcls,
+} from '../secure-files/darwin-acl';
 import { createSecureFileServices } from '../secure-files';
 
 const darwinIt = process.platform === 'darwin' ? it : it.skip;
@@ -60,6 +66,50 @@ afterEach(async () => {
   if (process.platform === 'darwin')
     execFileSync('/bin/chmod', ['-R', '-N', dir]);
   await fs.rm(dir, { recursive: true, force: true });
+});
+
+darwinIt('matches directory ACL verdicts on fds 3 through 6', async () => {
+  const folders = ['plain', 'deny-only', 'another-plain', 'later'].map((name) =>
+    path.join(dir, name),
+  );
+  const denyOnly = path.join(dir, 'deny-only');
+  const later = path.join(dir, 'later');
+  for (const folder of folders) await fs.mkdir(folder, { mode: 0o700 });
+  execFileSync('/bin/chmod', ['+a', 'everyone deny add_file', denyOnly]);
+  const handles: fs.FileHandle[] = [];
+  try {
+    for (const folder of folders) {
+      handles.push(
+        await fs.open(
+          folder,
+          constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+        ),
+      );
+    }
+    const entries = await Promise.all(
+      handles.map(async (handle) => ({
+        handle,
+        observed: await handle.stat({ bigint: true }),
+      })),
+    );
+    expect(new Set(entries.map(({ observed }) => observed.ino)).size).toBe(4);
+    for (const { handle, observed } of entries) {
+      await expect(verifyDarwinDirectoryAcl(handle, observed)).resolves.toBe(
+        true,
+      );
+    }
+    await expect(verifyDarwinDirectoryAcls(entries)).resolves.toBe(true);
+
+    execFileSync('/bin/chmod', ['+a', 'everyone allow list', later]);
+    const last = entries.at(-1);
+    if (last === undefined) throw new Error('Missing later-slot directory');
+    await expect(
+      verifyDarwinDirectoryAcl(last.handle, last.observed),
+    ).rejects.toMatchObject({ code: 'ACL_PROBE_FAILED' });
+    await expect(verifyDarwinDirectoryAcls(entries)).resolves.toBe(false);
+  } finally {
+    await Promise.all(handles.map((handle) => handle.close()));
+  }
 });
 
 darwinIt.each(['file', 'directory'] as const)(

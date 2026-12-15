@@ -75,17 +75,6 @@ export async function resolveSharedSkillUrl(
   return `${base}${normalizedPath}`;
 }
 
-/**
- * Shareable web URL for a shared container's capability link. `linkPath` is
- * the server-returned path (`SharedContainerLink.url`); the renderer never
- * builds it, so the token format stays server-owned.
- */
-export async function resolveSharedContainerLinkUrl(
-  linkPath: string,
-): Promise<string | null> {
-  return resolveSharedSkillUrl(linkPath);
-}
-
 export async function resolveSharedPipelineUrl(
   sharePath: string,
 ): Promise<string | null> {

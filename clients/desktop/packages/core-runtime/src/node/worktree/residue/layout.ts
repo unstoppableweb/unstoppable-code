@@ -1,4 +1,11 @@
-import { dirname, join } from 'node:path';
+import {
+  dirname,
+  posix,
+  relative,
+  sep,
+  win32,
+  type PlatformPath,
+} from 'node:path';
 import { isWorktreeUuid } from '@canopy/protocol/uuid';
 import type {
   CoreWorktreeResidueEntry,
@@ -9,6 +16,7 @@ import {
   resolveWorktreeStoreRoots,
   worktreeStorePath,
 } from '../storage-layout';
+import type { ResiduePlatform } from './contained-fs';
 
 export interface ResidueRoot {
   id: CoreWorktreeResidueRoot;
@@ -16,51 +24,84 @@ export interface ResidueRoot {
   extension: string;
   kind: 'directory' | 'file';
 }
-/** The folder that holds this workspace's worktree checkouts. */
+
+function platformPath(platform?: ResiduePlatform): PlatformPath {
+  if (platform === 'win32') return win32;
+  if (platform === 'darwin' || platform === 'linux') return posix;
+  return sep === '\\' ? win32 : posix;
+}
+
+function projectToPlatform(
+  dataRoot: string,
+  hostPath: string,
+  platform?: ResiduePlatform,
+): string {
+  if (platform !== 'win32' || sep === '\\') return hostPath;
+  const rel = relative(dataRoot, hostPath);
+  return win32.join(dataRoot, ...rel.split(sep).filter(Boolean));
+}
+
+/**
+ * The folder that holds this workspace's worktree checkouts: `checkoutRoot`,
+ * the directory its manifest names, inside the workspace directory.
+ */
 export function residueCheckoutsRoot(
   dataRoot: string,
   workspaceId: string,
+  checkoutRoot: string,
+  platform?: ResiduePlatform,
 ): string {
-  return join(
+  const pathMod = platformPath(platform);
+  const workspaceDir = projectToPlatform(
+    dataRoot,
     resolveWorktreeStoreRoots({
       dataRoot,
       workspaceId,
       chatRootKind: 'workspace',
     })['workspace-dir'],
-    'worktrees',
+    platform,
   );
+  return pathMod.join(workspaceDir, checkoutRoot);
 }
 export function residueRoots(
   dataRoot: string,
   workspaceId: string,
+  checkoutRoot: string,
+  platform?: ResiduePlatform,
 ): ResidueRoot[] {
+  const pathMod = platformPath(platform);
   const roots = resolveWorktreeStoreRoots({
     dataRoot,
     workspaceId,
     chatRootKind: 'workspace',
   });
+  const chatRoot = projectToPlatform(dataRoot, roots['chat-root'], platform);
   return [
     ...WORKTREE_STORES.map((store) => ({
       id: store.id,
-      path: dirname(worktreeStorePath(store, roots, 'placeholder')),
+      path: projectToPlatform(
+        dataRoot,
+        dirname(worktreeStorePath(store, roots, 'placeholder')),
+        platform,
+      ),
       extension: store.extension,
       kind: store.entryKind,
     })),
     {
       id: 'checkouts',
-      path: residueCheckoutsRoot(dataRoot, workspaceId),
+      path: residueCheckoutsRoot(dataRoot, workspaceId, checkoutRoot, platform),
       extension: '',
       kind: 'directory',
     },
     {
       id: 'archived-containers',
-      path: join(roots['chat-root'], 'archived-containers'),
+      path: pathMod.join(chatRoot, 'archived-containers'),
       extension: '',
       kind: 'directory',
     },
     {
       id: 'browser-task-slots',
-      path: join(dataRoot, 'browser-profiles', 'task-slots'),
+      path: pathMod.join(dataRoot, 'browser-profiles', 'task-slots'),
       extension: '.json',
       kind: 'file',
     },

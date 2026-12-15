@@ -5,6 +5,7 @@ import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import { CanopyAppDriver } from './canopyApp.mjs';
 import { seedDemoWorkspaces } from './demoWorkspaces.mjs';
+import { emitIpcMain } from './helpers/ipcEmit.mjs';
 import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
 import { buildPrStatusData, injectGithubPrStatus } from './seeders/index.mjs';
 import { writeLoggingGitShim } from './seeders/gitCommandLog.mjs';
@@ -12,6 +13,11 @@ import { seededWorktreeIdentity } from './seededWorktreeIdentity.mjs';
 
 const WORKSPACE_ID = 'demo-ts-pnpm-vite';
 const WORKTREE_NAME = 'demo-main';
+const INVOKE_OVERRIDE_REGISTRY_KEY =
+  'canopy.e2e.gitSyncOfflineOrigin.invokeOverrides.v1';
+const INVOKE_OVERRIDE_READY_TIMEOUT_MS = 15_000;
+const INVOKE_OVERRIDE_POLL_INTERVAL_MS = 50;
+let nextOverrideInstallId = 1;
 const GIT_IDENTITY = [
   '-c',
   'user.name=E2E',
@@ -43,6 +49,164 @@ function seedOfflineOrigin(userDataDir, prepare) {
 }
 
 /**
+ * Installs the spec's `github:get-repo-slug` and `preferences:load` invoke
+ * overrides in the Electron shell process via `ipcMain._invokeHandlers`.
+ * Returns an idempotent `restore()` that removes both overrides cleanly.
+ */
+async function installGitSyncInvokeOverrides(electronApp) {
+  const token = `git-sync-override-${nextOverrideInstallId}`;
+  nextOverrideInstallId += 1;
+  const deadline = Date.now() + INVOKE_OVERRIDE_READY_TIMEOUT_MS;
+
+  while (true) {
+    const result = await electronApp.evaluate(
+      ({ ipcMain }, payload) => {
+        const invokeHandlers = ipcMain._invokeHandlers;
+        if (
+          !invokeHandlers ||
+          typeof invokeHandlers.get !== 'function' ||
+          typeof invokeHandlers.get('preferences:load') !== 'function'
+        ) {
+          return { status: 'wait-legacy' };
+        }
+
+        const restores = [];
+        const rollback = () => {
+          for (let i = restores.length - 1; i >= 0; i -= 1) {
+            try {
+              restores[i]();
+            } catch {
+              // Best-effort rollback of already-installed overrides.
+            }
+          }
+        };
+
+        try {
+          const replaceLegacy = (channel, handler) => {
+            const previous = ipcMain._invokeHandlers.get(channel);
+            ipcMain.removeHandler(channel);
+            ipcMain.handle(channel, handler);
+            const installed = ipcMain._invokeHandlers.get(channel);
+            let restored = false;
+            return () => {
+              if (restored) return;
+              restored = true;
+              if (ipcMain._invokeHandlers.get(channel) === installed) {
+                ipcMain.removeHandler(channel);
+                if (typeof previous === 'function') {
+                  ipcMain.handle(channel, previous);
+                }
+              }
+            };
+          };
+          // Deterministic GitHub metadata, rather than treating any origin as GitHub.
+          restores.push(
+            replaceLegacy('github:get-repo-slug', () => ({
+              owner: 'acme',
+              repo: 'app',
+            })),
+          );
+          // Commit straight away, without the commit-message review step.
+          const load = ipcMain._invokeHandlers.get('preferences:load');
+          if (typeof load !== 'function') {
+            throw new Error("Missing ipcMain handler for 'preferences:load'");
+          }
+          restores.push(
+            replaceLegacy('preferences:load', async (event, ...args) => ({
+              ...(await load(event, ...args)),
+              reviewCommitMessage: false,
+            })),
+          );
+        } catch (error) {
+          rollback();
+          throw error;
+        }
+
+        const registrySymbol = Symbol.for(payload.registryKey);
+        let registry = globalThis[registrySymbol];
+        if (!(registry instanceof Map)) {
+          registry = new Map();
+          globalThis[registrySymbol] = registry;
+        }
+        let pendingRestores = [...restores];
+        registry.set(payload.token, () => {
+          let firstError;
+          const failed = [];
+          for (let i = pendingRestores.length - 1; i >= 0; i -= 1) {
+            try {
+              pendingRestores[i]();
+            } catch (error) {
+              firstError ??= error;
+              failed.unshift(pendingRestores[i]);
+            }
+          }
+          pendingRestores = failed;
+          if (firstError !== undefined) throw firstError;
+        });
+
+        return { status: 'installed' };
+      },
+      { registryKey: INVOKE_OVERRIDE_REGISTRY_KEY, token },
+    );
+
+    if (result?.status === 'installed') {
+      let restored = false;
+      const restore = async () => {
+        if (restored) return;
+        await electronApp.evaluate(
+          (_electron, payload) => {
+            const registrySymbol = Symbol.for(payload.registryKey);
+            const registry = globalThis[registrySymbol];
+            if (!(registry instanceof Map)) return;
+            const restoreEntry = registry.get(payload.token);
+            if (typeof restoreEntry !== 'function') return;
+            try {
+              restoreEntry();
+              registry.delete(payload.token);
+            } finally {
+              if (registry.size === 0) {
+                Reflect.deleteProperty(globalThis, registrySymbol);
+              }
+            }
+          },
+          { registryKey: INVOKE_OVERRIDE_REGISTRY_KEY, token },
+        );
+        restored = true;
+      };
+      return { restore };
+    }
+
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) break;
+    await new Promise((resolve) =>
+      setTimeout(
+        resolve,
+        Math.min(INVOKE_OVERRIDE_POLL_INTERVAL_MS, remainingMs),
+      ),
+    );
+  }
+
+  throw new Error(
+    `Legacy ipcMain handler for 'preferences:load' did not become available within ${INVOKE_OVERRIDE_READY_TIMEOUT_MS}ms`,
+  );
+}
+
+async function teardownWorktree(
+  electronApp,
+  userDataDir,
+  restoreOverrides,
+  { suppressRestoreError = false } = {},
+) {
+  try {
+    await restoreOverrides?.();
+  } catch (error) {
+    if (!suppressRestoreError) throw error;
+  } finally {
+    await closeCanopy(electronApp, userDataDir);
+  }
+}
+
+/**
  * Launches with a logging Git shim and selects the worktree, its header pinned
  * to an open PR so live PR polling cannot replace the branch-sync action.
  */
@@ -58,20 +222,28 @@ async function openWorktree({ userDataDir, branch, commandLogPath }) {
       CANOPY_GIT_EXECUTABLE: shimPath,
     },
   });
-  await electronApp.evaluate(({ ipcMain }) => {
-    const replace = (channel, handler) => {
-      ipcMain.removeHandler(channel);
-      ipcMain.handle(channel, handler);
-    };
-    // Deterministic GitHub metadata, rather than treating any origin as GitHub.
-    replace('github:get-repo-slug', () => ({ owner: 'acme', repo: 'app' }));
-    // Commit straight away, without the commit-message review step.
-    const load = ipcMain._invokeHandlers.get('preferences:load');
-    replace('preferences:load', async (event, request) => ({
-      ...(await load(event, request)),
-      reviewCommitMessage: false,
-    }));
-  });
+  let restoreOverrides;
+  try {
+    ({ restore: restoreOverrides } =
+      await installGitSyncInvokeOverrides(electronApp));
+    const window = await finishOpenWorktree(electronApp, {
+      userDataDir,
+      branch,
+    });
+    return { electronApp, window, restoreOverrides };
+  } catch (error) {
+    try {
+      await teardownWorktree(electronApp, userDataDir, restoreOverrides, {
+        suppressRestoreError: true,
+      });
+    } catch {
+      // Preserve the original setup error.
+    }
+    throw error;
+  }
+}
+
+async function finishOpenWorktree(electronApp, { userDataDir, branch }) {
   const window = await electronApp.firstWindow();
   const app = new CanopyAppDriver(window);
   await app.waitForShell({ timeout: 30_000 });
@@ -83,16 +255,16 @@ async function openWorktree({ userDataDir, branch, commandLogPath }) {
     WORKSPACE_ID,
     WORKTREE_NAME,
   );
-  await electronApp.evaluate(
-    ({ ipcMain }, target) => {
-      if (
-        ipcMain.emit('github:e2e-suspend-pr-status-tracking', {}, target) !==
-        true
-      )
-        throw new Error('Failed to suspend PR-status tracking');
-    },
-    { projectId: WORKSPACE_ID, worktreeId },
-  );
+  if (
+    (await emitIpcMain(
+      electronApp,
+      'github:e2e-suspend-pr-status-tracking',
+      {},
+      { projectId: WORKSPACE_ID, worktreeId },
+    )) !== true
+  ) {
+    throw new Error('Failed to suspend PR-status tracking');
+  }
   await injectGithubPrStatus(electronApp, {
     projectId: WORKSPACE_ID,
     worktreeId,
@@ -108,7 +280,7 @@ async function openWorktree({ userDataDir, branch, commandLogPath }) {
       ],
     },
   });
-  return { electronApp, window };
+  return window;
 }
 
 function loggedCommands(commandLogPath) {
@@ -151,11 +323,12 @@ test('Pull with an offline origin reports the failed fetch and pulls nothing', a
   );
   const head = git(['-C', worktreePath, 'rev-parse', 'HEAD']);
 
-  const { electronApp, window } = await openWorktree({
+  const { electronApp, window, restoreOverrides } = await openWorktree({
     userDataDir,
     branch,
     commandLogPath,
   });
+  let testError;
   try {
     const pull = window
       .getByTestId('pr-status-bar-branch-sync')
@@ -181,8 +354,13 @@ test('Pull with an offline origin reports the failed fetch and pulls nothing', a
       'no pull ran from the stale origin refs',
     ).toEqual([]);
     expect(git(['-C', worktreePath, 'rev-parse', 'HEAD'])).toBe(head);
+  } catch (error) {
+    testError = error;
+    throw error;
   } finally {
-    await closeCanopy(electronApp, userDataDir);
+    await teardownWorktree(electronApp, userDataDir, restoreOverrides, {
+      suppressRestoreError: Boolean(testError),
+    });
   }
 });
 
@@ -201,11 +379,12 @@ test('Commit & push with an offline origin fails before committing', async () =>
   writeFileSync(path.join(worktreePath, 'can-4108.txt'), 'Pending work\n');
   const head = git(['-C', worktreePath, 'rev-parse', 'HEAD']);
 
-  const { electronApp, window } = await openWorktree({
+  const { electronApp, window, restoreOverrides } = await openWorktree({
     userDataDir,
     branch,
     commandLogPath,
   });
+  let testError;
   try {
     const commitAndPush = window
       .getByTestId('pr-status-bar-branch-sync')
@@ -236,7 +415,12 @@ test('Commit & push with an offline origin fails before committing', async () =>
     expect(git(['-C', worktreePath, 'status', '--porcelain'])).toContain(
       'can-4108.txt',
     );
+  } catch (error) {
+    testError = error;
+    throw error;
   } finally {
-    await closeCanopy(electronApp, userDataDir);
+    await teardownWorktree(electronApp, userDataDir, restoreOverrides, {
+      suppressRestoreError: Boolean(testError),
+    });
   }
 });

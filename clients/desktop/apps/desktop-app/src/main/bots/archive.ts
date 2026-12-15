@@ -13,7 +13,7 @@ import {
   BotRegistryError,
   botArchiveLifecycle,
   type BotRegistryStore,
-} from './registry-store';
+} from '@canopy/core-runtime/node/bots/registry-store';
 
 /** How long one stop, count or release may take before the archive gives up. */
 export const BOT_ARCHIVE_STEP_TIMEOUT_MS = 30_000;

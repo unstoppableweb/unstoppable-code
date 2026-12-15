@@ -32,6 +32,73 @@ export function isDiffSource(value: unknown): boolean {
 }
 
 /**
+ * Whether a value has the shape of a chat file tab's diff context
+ * (`FileDiffContext`, `fileDiffContext`), matching Electron main's chat
+ * command validation for the daemon chat host (CAN-9199 S28).
+ */
+export function isFileDiffContextShape(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.path === 'string' &&
+    value.path.length > 0 &&
+    isDiffSource(value.source) &&
+    (value.turnDiff === undefined || isStoredTurnDiff(value.turnDiff)) &&
+    ['repoId', 'previousPath', 'startTree', 'endTree'].every(
+      (key) => value[key] === undefined || typeof value[key] === 'string',
+    ) &&
+    (value.source !== 'turn' ||
+      (typeof value.startTree === 'string' &&
+        value.startTree.length > 0 &&
+        typeof value.endTree === 'string' &&
+        value.endTree.length > 0))
+  );
+}
+
+/** A stored turn diff (`TurnDiffData`) a diff context may carry. */
+function isStoredTurnDiff(value: unknown): boolean {
+  if (
+    !isRecord(value) ||
+    !Array.isArray(value.files) ||
+    !Array.isArray(value.treeRefs)
+  )
+    return false;
+  return (
+    ['totalInsertions', 'totalDeletions', 'capturedAt'].every(
+      (key) => typeof value[key] === 'number' && Number.isFinite(value[key]),
+    ) &&
+    value.files.every(
+      (file) =>
+        isRecord(file) &&
+        typeof file.path === 'string' &&
+        file.path.length > 0 &&
+        [
+          'added',
+          'modified',
+          'deleted',
+          'renamed',
+          'copied',
+          'unmerged',
+          'type-changed',
+          'untracked',
+          'unknown',
+        ].includes(String(file.status)) &&
+        typeof file.insertions === 'number' &&
+        typeof file.deletions === 'number' &&
+        ['repoId', 'repoName', 'previousPath'].every(
+          (key) => file[key] === undefined || typeof file[key] === 'string',
+        ),
+    ) &&
+    value.treeRefs.every(
+      (ref) =>
+        isRecord(ref) &&
+        typeof ref.startTree === 'string' &&
+        typeof ref.endTree === 'string' &&
+        (ref.repoId === undefined || typeof ref.repoId === 'string'),
+    )
+  );
+}
+
+/**
  * Where a review comment thread is attached. Code anchors carry
  * repo/file/side/line data plus the exact quoted source lines (the ground
  * truth for re-anchoring and for the agent). Diagram anchors carry the

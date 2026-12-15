@@ -12,7 +12,7 @@ import type {
 import {
   DELEGATION_SETTLED_STATUSES,
   sameDelegationItem,
-} from './item-changes';
+} from '@canopy/desktop-shared/node/agent/delegation/item-changes';
 
 /**
  * Progress items reach the delegate log at most this often per chat: one

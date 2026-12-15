@@ -1,9 +1,5 @@
 import type { PersistedChatMessage } from '@canopy/agent-transcript';
 import type {
-  TranscriptPage,
-  TranscriptTurnSummary,
-} from '@canopy/agent-transcript/transcript-storage';
-import type {
   LastMessageResult,
   VisibleMessage,
 } from '@canopy/desktop-shared/lib/project-reads';
@@ -11,7 +7,7 @@ import { serializeVisibleReadMessage } from '@canopy/desktop-shared/lib/chat-his
 import { DiscoveryError } from '../errors';
 import type { ChatReadAddress, ChatReadContext } from '../chat-target';
 import { RAW_PAGE_BUDGET, turnLookup } from './transcript';
-import type { TranscriptReader } from './transcript';
+import type { ReadPage, ReadTurn, TranscriptReader } from './transcript';
 
 export type ChatLastMessageResult<TAddress extends ChatReadAddress> = Omit<
   LastMessageResult,
@@ -120,8 +116,8 @@ export async function getLastAgentResponse<TContext extends ChatReadContext>(
 
 /** The turn's final visible assistant row, as the turn view selected it. */
 export function finalAssistantMessageInTurn(
-  page: TranscriptPage,
-  turn: TranscriptTurnSummary,
+  page: ReadPage,
+  turn: ReadTurn,
 ): PersistedChatMessage | undefined {
   // A completed tools-loaded continuation answers the prompt; its projection
   // keeps the answer, and the latest one comes last in transcript order.
@@ -147,8 +143,8 @@ export function finalAssistantMessageInTurn(
 
 /** Shared visible-output policy for latest-response and turn-correlated reads. */
 export function finalVisibleAssistantMessage(
-  page: TranscriptPage,
-  turn: TranscriptTurnSummary,
+  page: ReadPage,
+  turn: ReadTurn,
 ): VisibleMessage | undefined {
   const message = finalAssistantMessageInTurn(page, turn);
   return message
@@ -157,7 +153,7 @@ export function finalVisibleAssistantMessage(
 }
 
 export function nextBefore(
-  page: TranscriptPage,
+  page: ReadPage,
   currentBefore: number | undefined,
   currentEnd: number,
 ): number {
@@ -174,26 +170,12 @@ export function nextBefore(
   return next;
 }
 
+/** CAN-10128: the turn's stored outcome, from the read target's core facts. */
 function terminalDisposition(
   context: ChatReadContext,
   turnId: string,
 ): string | undefined {
-  let latest: { outcome: string; settledAt: number } | undefined;
-  for (const row of context.tab.inputDelivery?.rows ?? []) {
-    for (const attempt of row.attempts) {
-      if (
-        attempt.rootUserMessageId !== turnId ||
-        attempt.turnOutcome === undefined
-      ) {
-        continue;
-      }
-      const settledAt = attempt.turnSettledAt ?? attempt.createdAt;
-      if (latest === undefined || settledAt >= latest.settledAt) {
-        latest = { outcome: attempt.turnOutcome, settledAt };
-      }
-    }
-  }
-  return latest?.outcome;
+  return context.turnOutcomes.find((entry) => entry.turnId === turnId)?.outcome;
 }
 
 function toLastMessageResult<TContext extends ChatReadContext>(

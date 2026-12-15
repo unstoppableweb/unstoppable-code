@@ -359,7 +359,7 @@ export type PipelinePackageInstallResult =
       resourceCount: 0;
     };
 
-import type { ThinkingLevel } from './thinking';
+import type { StandardThinkingLevel } from '@canopy/protocol/thinking';
 import type { ModelHarness } from './model-harnesses';
 import type { AgentProviderType } from '@canopy/agent-transcript';
 import type {
@@ -1743,7 +1743,7 @@ export interface PipelineAdvisorSnapshot {
   stateFilePath: string;
   provider: 'claude' | 'codex';
   model: string;
-  thinkingLevel: ThinkingLevel;
+  thinkingLevel: StandardThinkingLevel;
   sdkSessionId?: string;
   status:
     | 'starting'

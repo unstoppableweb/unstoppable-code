@@ -1,11 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { BRAND } from '@canopy/brand/current';
-import {
-  createCanopyDispatcher,
-  createInProcessCanopyClient,
-  type InProcessCanopyClient,
-} from '@canopy/core-runtime';
+import { createCanopyDispatcher } from '@canopy/core-runtime/runtime/dispatcher';
+import { createInProcessCanopyClient } from '@canopy/core-runtime/runtime/in-process-client';
+import { type InProcessCanopyClient } from '@canopy/core-runtime';
 import {
   createCorePipelineDefinitionHandlers,
   createPipelineDefinitionService,

@@ -4,11 +4,37 @@
 // the real overrides file under a temporary data root. Only IPC registration
 // is captured, and one fs seam fails reads or the corrupt-file set-aside on
 // demand, so the failures are deterministic and need no file permissions.
+//
+// CAN-9905: the daemon is the overrides file's one writer. Main's route
+// reaches the daemon's own module (`core.model.harnessOverrides.*`) behind a
+// JSON wire, so every change above is the daemon's compare-and-swap write.
+//
+// CAN-9909: main's startup read and the load channel read through
+// `core.model.harnessOverrides.get` too. Only while the daemon cannot answer
+// does main read the file itself, read-only, so a fresh chat never pins a
+// default harness over a saved one.
+//
+// CAN-9905 (model catalog, CAN-5092): the daemon runs the assignment policy.
+// Main publishes its live catalog (`core.model.catalog.hostFacts.publish`),
+// takes the daemon's snapshot and sends each change as
+// `core.model.harnessAssignments.set` or `.reset`; the daemon reads, applies
+// the policy and compare-and-swaps the file under one queue. `store` logs the
+// daemon's own file calls, and `beforeReplace` runs right before its write.
 import type * as FsPromises from 'node:fs/promises';
+import type * as CoreClientModule from '@canopy/core-client';
+import type * as CoreRuntimeModule from '@canopy/core-runtime';
+import type * as DaemonConnectionModule from '../canopy-runtime/electron-daemon-connection';
+import type * as PathsModule from '../lib/paths';
+import type * as OpenCodeAvailabilityModule from '../opencode/runtime-availability';
+import type * as DesktopTypesModule from '@canopy/desktop-shared/types';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { IPC_CHANNELS, initOllamaModels } from '@canopy/desktop-shared/types';
+import {
+  IPC_CHANNELS,
+  getExecutionHarnessForModel,
+  initOllamaModels,
+} from '@canopy/desktop-shared/types';
 import { resetResolvedCanopyDataDirCache } from '@canopy/execution-engine/canopy-paths';
 
 const mockFaults: { read?: string; rename?: string } = {};
@@ -41,8 +67,243 @@ jest.mock('node:fs/promises', () => {
   };
 });
 
+/** The daemon session: the wire log, and how the next call is answered. */
+let mockCatalogConnections: object | undefined;
+const mockDaemon: {
+  wire: { name: string; params: unknown }[];
+  setup: 'answer' | 'refused' | 'latched' | 'stall' | 'dropped';
+  /** How many of the next connections are refused, whatever the setup. */
+  refuseNext: number;
+  /** The signals of reads the daemon held without answering. */
+  stalled: AbortSignal[];
+  /** Runs before a change reaches the daemon (main's send). */
+  beforeChange: (() => Promise<void>) | null;
+  /** Runs inside the daemon, between its read and its compare-and-swap. */
+  beforeReplace: (() => Promise<void>) | null;
+  /** The daemon's own overrides store calls. */
+  store: string[];
+  /** Main's reconnect listeners (onElectronDaemonLeaseActive). */
+  leaseActive: Set<() => void>;
+  dispatcher: {
+    query(name: string, params: unknown, options: unknown): Promise<unknown>;
+    instruction(
+      name: string,
+      params: unknown,
+      options: unknown,
+    ): Promise<unknown>;
+  } | null;
+  grants: readonly string[];
+} = {
+  wire: [],
+  setup: 'answer',
+  refuseNext: 0,
+  stalled: [],
+  beforeChange: null,
+  beforeReplace: null,
+  store: [],
+  leaseActive: new Set(),
+  dispatcher: null,
+  grants: [],
+};
+
+const mockFallbacks: { consumer: string; reason: string }[] = [];
+
+/** Main's own assignment policy runs (CAN-5092): none while the daemon answers. */
+const mockMainPolicy = { build: 0, apply: 0 };
+jest.mock('@canopy/desktop-shared/types', () => {
+  const actual = jest.requireActual<typeof DesktopTypesModule>(
+    '@canopy/desktop-shared/types',
+  );
+  const counted: Partial<typeof actual> = {
+    buildModelHarnessAssignmentSnapshot: (input) => {
+      mockMainPolicy.build += 1;
+      return actual.buildModelHarnessAssignmentSnapshot(input);
+    },
+    applyModelHarnessOverrideMutation: (input) => {
+      mockMainPolicy.apply += 1;
+      return actual.applyModelHarnessOverrideMutation(input);
+    },
+  };
+  // A proxy, so the catalog's live bindings stay live.
+  return new Proxy(actual, {
+    get: (target, key): unknown =>
+      typeof key === 'string' && key in counted
+        ? counted[key as keyof typeof counted]
+        : Reflect.get(target, key),
+  });
+});
+
+const mockListCursorModels = jest.fn(
+  (): Promise<never[]> => Promise.resolve([]),
+);
+jest.mock('../cursor/models', () => ({
+  listCursorModels: (): Promise<never[]> => mockListCursorModels(),
+}));
+
+/** Holds main's OpenCode probe open while set; records each probe. */
+const mockOpenCode: { gate: Promise<void> | null; probes: number } = {
+  gate: null,
+  probes: 0,
+};
+
+jest.mock('../opencode/runtime-availability', () => ({
+  ...jest.requireActual<typeof OpenCodeAvailabilityModule>(
+    '../opencode/runtime-availability',
+  ),
+  isOpenCodeRuntimeAvailable: async (): Promise<boolean> => {
+    mockOpenCode.probes += 1;
+    await mockOpenCode.gate;
+    return false;
+  },
+}));
+
+jest.mock('../canopy-runtime/electron-daemon-health', () => ({
+  getElectronDaemonHealth: (): object => ({
+    isLatched: (): boolean => mockDaemon.setup === 'latched',
+    setConsumerEnabled: (): void => undefined,
+    noteFallback: (consumer: string, reason: string): void => {
+      mockFallbacks.push({ consumer, reason });
+    },
+  }),
+}));
+
+/** Main's bounded owner-credential adoption (CAN-9905 Run 4 (a)). */
+const mockAdoptOwner = jest.fn<Promise<unknown>, [options?: unknown]>(() =>
+  Promise.reject(new Error('not the owner')),
+);
+jest.mock('../canopy-runtime/electron-daemon-owner', () => ({
+  getDaemonOwnerSession: (options?: unknown): Promise<unknown> =>
+    mockAdoptOwner(options),
+}));
+
+jest.mock('../canopy-runtime/electron-daemon-access', () => {
+  const { getDataDir } = jest.requireActual<typeof PathsModule>('../lib/paths');
+  const { markUnreachable } = jest.requireActual<typeof DaemonConnectionModule>(
+    '../canopy-runtime/electron-daemon-connection',
+  );
+  const { CanopyClientError } = jest.requireActual<typeof CoreClientModule>(
+    '@canopy/core-client',
+  );
+  const { CanopyOperationError } = jest.requireActual<typeof CoreRuntimeModule>(
+    '@canopy/core-runtime',
+  );
+  async function send(
+    kind: 'query' | 'instruction',
+    caller: unknown,
+    name: string,
+    params: unknown,
+  ): Promise<unknown> {
+    const wired: unknown = JSON.parse(JSON.stringify(params));
+    mockDaemon.wire.push({ name, params: wired });
+    if (
+      (name === 'core.model.harnessAssignments.set' ||
+        name === 'core.model.harnessAssignments.reset') &&
+      mockDaemon.beforeChange
+    )
+      await mockDaemon.beforeChange();
+    const daemon = mockDaemon.dispatcher;
+    if (!daemon) throw new Error('no daemon');
+    const options = { caller };
+    try {
+      const result =
+        kind === 'query'
+          ? await daemon.query(name, wired, options)
+          : await daemon.instruction(name, wired, options);
+      return JSON.parse(JSON.stringify(result)) as unknown;
+    } catch (error) {
+      if (error instanceof CanopyOperationError)
+        throw new CanopyClientError(error.payload);
+      throw error;
+    }
+  }
+  return {
+    // Each reconnect's lease: main publishes its catalog again.
+    onElectronDaemonLeaseActive: (listener: () => void): (() => void) => {
+      mockDaemon.leaseActive.add(listener);
+      return () => mockDaemon.leaseActive.delete(listener);
+    },
+    getElectronDaemonFilesContext: (): Promise<object> =>
+      Promise.resolve({
+        authorityId: 'daemon-authority',
+        canonicalDataRoot: getDataDir(),
+      }),
+    onElectronDaemonConnectionsDisposed: (): (() => void) => (): void =>
+      undefined,
+    getElectronDaemonConnections: (): object =>
+      mockCatalogConnections ?? {
+        get: (caller: { grants: readonly string[] }): Promise<object> => {
+          if (mockDaemon.setup === 'refused' || mockDaemon.refuseNext > 0) {
+            mockDaemon.refuseNext = Math.max(0, mockDaemon.refuseNext - 1);
+            const refused = new Error('connect refused');
+            markUnreachable(refused, 'start_failed');
+            return Promise.reject(refused);
+          }
+          mockDaemon.grants = caller.grants;
+          const daemonCaller = { ...caller, authorityId: 'daemon-authority' };
+          const connection = new AbortController();
+          return Promise.resolve({
+            client: {
+              manifest: { has: (): boolean => true },
+              signal: connection.signal,
+              query: (
+                name: string,
+                params: unknown,
+                options?: { signal?: AbortSignal },
+              ): Promise<unknown> => {
+                if (mockDaemon.setup === 'dropped') {
+                  // The connection goes away after the read was sent.
+                  mockDaemon.wire.push({ name, params });
+                  connection.abort();
+                  return Promise.reject(new Error('connection closed'));
+                }
+                if (mockDaemon.setup !== 'stall')
+                  return send('query', daemonCaller, name, params);
+                // The lease stays up but the read never answers.
+                const signal = options?.signal ?? new AbortController().signal;
+                mockDaemon.stalled.push(signal);
+                return new Promise((_resolve, reject) => {
+                  signal.addEventListener('abort', () =>
+                    reject(new Error('read dropped')),
+                  );
+                });
+              },
+              instruction: async (
+                name: string,
+                params: unknown,
+                options?: { signal?: AbortSignal },
+              ): Promise<unknown> => {
+                if (mockDaemon.setup === 'stall') {
+                  // The lease stays up but the publish never answers.
+                  const signal =
+                    options?.signal ?? new AbortController().signal;
+                  mockDaemon.stalled.push(signal);
+                  return new Promise((_resolve, reject) => {
+                    signal.addEventListener('abort', () =>
+                      reject(new Error('call dropped')),
+                    );
+                  });
+                }
+                const result = await send(
+                  'instruction',
+                  daemonCaller,
+                  name,
+                  params,
+                );
+                if (mockDaemon.setup === 'dropped') {
+                  connection.abort();
+                  throw new Error('connection closed');
+                }
+                return result;
+              },
+            },
+          });
+        },
+      },
+  };
+});
+
 // The test reads and writes the file itself without the fault seam.
-const { mkdtemp, readFile, readdir, rm, writeFile } =
+const { mkdir, mkdtemp, readFile, readdir, rm, writeFile } =
   jest.requireActual<typeof FsPromises>('node:fs/promises');
 
 const mockHandlers = new Map<
@@ -63,9 +324,64 @@ import {
   setModelHarnessAssignmentController,
 } from '../ipc/model-harness-assignments';
 import {
+  buildModelRegistrySnapshot,
+  initializeModelHarnessRegistry,
   modelHarnessAssignmentController,
   resetModelHarnessRegistryForTests,
+  setModelHarnessReadRetryDelayForTests,
 } from '../models/model-registry';
+import { electronDaemonRefusal } from '../canopy-runtime/electron-daemon-connection';
+import {
+  DAEMON_MODEL_HARNESS_ASSIGNMENTS_PLATFORMS,
+  setModelHarnessOverridesDeadlinesForTests,
+} from '../models/daemon-model-harness-assignments-route';
+import {
+  buildModelHarnessAssignmentSnapshot,
+  getModelHarnessAssignmentSnapshot,
+} from '@canopy/execution-engine/model-harnesses';
+import { getCurrentModelHarnessCatalog } from '@canopy/execution-engine/model-catalog';
+import { createCanopyDispatcher } from '@canopy/core-runtime';
+import { createCoreModelHarnessAssignmentsModule } from '@canopy/core-runtime/node/model-harnesses/assignments';
+import {
+  createModelHarnessOverrideFileStore,
+  hashModelHarnessOverridesBytes,
+} from '@canopy/core-runtime/node/model-harnesses/overrides';
+import {
+  CORE_MODEL_HARNESS_ASSIGNMENTS_INSTRUCTION_DEFINITIONS,
+  CORE_MODEL_HARNESS_ASSIGNMENTS_QUERY_DEFINITIONS,
+  CORE_MODEL_HARNESS_ASSIGNMENTS_STREAM_DEFINITIONS,
+  CORE_MODEL_HARNESS_OVERRIDES_GRANT,
+  CORE_MODEL_HARNESS_OVERRIDES_INSTRUCTION_DEFINITIONS,
+  CORE_MODEL_HARNESS_OVERRIDES_QUERY_DEFINITIONS,
+} from '@canopy/protocol/canopy-core';
+import { createDaemonModelHarnessOverrides } from '../../../../core-daemon/src/model-harness-overrides';
+import { daemonModelHarnessPolicy } from '../../../../core-daemon/src/model-harness-assignments';
+import {
+  AI_GATEWAY_MODEL_CATALOG_CACHE_VERSION,
+  AI_GATEWAY_MODEL_CATALOG_TTL_MS,
+} from '@canopy/desktop-shared/node/ai-gateway-model-catalog';
+import {
+  AI_GATEWAY_MODEL_CATALOG_VERSION,
+  type AiGatewayModelCatalogResponse,
+} from '@canopy/protocol/ai-gateway-models';
+import {
+  CORE_MODEL_GATEWAY_CATALOG_GRANT,
+  CORE_MODEL_GATEWAY_CATALOG_INSTRUCTION_DEFINITIONS,
+  CORE_MODEL_GATEWAY_CATALOG_QUERY_DEFINITIONS,
+  CORE_MODEL_GATEWAY_CATALOG_STREAM_DEFINITIONS,
+  type CoreModelGatewayCatalogRetryResult,
+  type CoreModelGatewayCatalogState,
+} from '@canopy/protocol/canopy-core';
+import type { AiGatewayCatalogStatus } from '@canopy/desktop-shared/types';
+import {
+  createDaemonModelGatewayCatalog,
+  daemonGatewayCatalogCacheFilePath,
+} from '../../../../core-daemon/src/model-gateway-catalog';
+import { gatewayCatalogDaemonRoute } from '../models/daemon-model-gateway-catalog-route';
+import {
+  createAiGatewayModelCatalogFollower,
+  type AiGatewayCatalogDaemonRoute,
+} from '../ai-gateway-models/follower';
 
 // Ollama models run on Codex by default and may be moved to Claude, so both
 // are configurable with no account, gateway or runtime.
@@ -106,11 +422,136 @@ async function savedOverrides(): Promise<unknown> {
     : undefined;
 }
 
-/** Starts the desktop the way main does, over the overrides file on disk. */
-async function startDesktop(): Promise<void> {
+type Wire = typeof mockDaemon.wire;
+
+const PUBLISH = 'core.model.catalog.hostFacts.publish';
+const SET = 'core.model.harnessAssignments.set';
+const RESET = 'core.model.harnessAssignments.reset';
+
+/** Calls the daemon as main's own session would. */
+const AS_MAIN = {
+  caller: {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'test',
+    authorityId: 'daemon-authority',
+    interfaceKind: 'desktop',
+    grants: [CORE_MODEL_HARNESS_OVERRIDES_GRANT],
+  },
+};
+
+function daemonCall(
+  kind: 'query' | 'instruction',
+  name: string,
+  params: object = {},
+): Promise<unknown> {
+  const daemon = mockDaemon.dispatcher;
+  if (!daemon) throw new Error('no daemon');
+  return daemon[kind](name, params, AS_MAIN);
+}
+
+async function until(condition: () => boolean): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (!condition() && Date.now() < deadline)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+}
+
+/** The operation names main sent. */
+function sent(wire: Wire = mockDaemon.wire): string[] {
+  return wire.map(({ name }) => name);
+}
+
+/**
+ * Starts a daemon over the data root: the overrides and assignments modules
+ * over one store, as the daemon composes them, with the store's calls logged
+ * and `beforeReplace` run right before its compare-and-swap.
+ */
+function bootDaemon(): void {
+  const store = createModelHarnessOverrideFileStore({
+    filePath: overridesPath(),
+    platform: { flushDirectory: () => Promise.resolve() },
+  });
+  const logged: typeof store = {
+    get: () => {
+      mockDaemon.store.push('get');
+      return store.get();
+    },
+    replace: async (expectedHash, overrides) => {
+      mockDaemon.store.push('replace');
+      // Queued at once unless a test holds it, as the daemon's store is.
+      const hold = mockDaemon.beforeReplace;
+      if (hold) await hold();
+      return store.replace(expectedHash, overrides);
+    },
+  };
+  const overrides = createDaemonModelHarnessOverrides({
+    dataRoot: root,
+    store: logged,
+  });
+  const assignments = createCoreModelHarnessAssignmentsModule({
+    store: logged,
+    policy: daemonModelHarnessPolicy,
+  });
+  mockDaemon.dispatcher = createCanopyDispatcher({
+    profile: 'core',
+    definitions: {
+      queries: {
+        ...CORE_MODEL_HARNESS_OVERRIDES_QUERY_DEFINITIONS,
+        ...CORE_MODEL_HARNESS_ASSIGNMENTS_QUERY_DEFINITIONS,
+      },
+      instructions: {
+        ...CORE_MODEL_HARNESS_OVERRIDES_INSTRUCTION_DEFINITIONS,
+        ...CORE_MODEL_HARNESS_ASSIGNMENTS_INSTRUCTION_DEFINITIONS,
+      },
+      streams: CORE_MODEL_HARNESS_ASSIGNMENTS_STREAM_DEFINITIONS,
+    },
+    handlers: {
+      queries: {
+        ...overrides.handlers.queries,
+        ...assignments.handlers.queries,
+      },
+      instructions: {
+        ...overrides.handlers.instructions,
+        ...assignments.handlers.instructions,
+      },
+      streams: assignments.handlers.streams,
+    },
+  });
+}
+
+function loadAssignments(): Promise<unknown> {
+  return invoke(IPC_CHANNELS.harnessAssignmentsLoad);
+}
+
+/** The harness each listed model is assigned, as a load answered it. */
+function harnessesOf(snapshot: unknown, ...modelIds: string[]): string[][] {
+  const { assignments } = snapshot as {
+    assignments: { modelId: string; harness: string }[];
+  };
+  return assignments
+    .filter(({ modelId }) => modelIds.includes(modelId))
+    .map(({ modelId, harness }) => [modelId, harness])
+    .sort();
+}
+
+/**
+ * Starts the desktop the way main does (index.ts: the registry's startup
+ * read, then the controller), then a window's first load. Returns what the
+ * startup and that load sent, and what the load answered or refused with;
+ * the wire log starts empty for the test's own steps.
+ */
+async function startDesktop(): Promise<{
+  wire: Wire;
+  loaded: unknown;
+  store: string[];
+}> {
   resetModelHarnessRegistryForTests();
+  await initializeModelHarnessRegistry();
   setModelHarnessAssignmentController(modelHarnessAssignmentController);
-  await invoke(IPC_CHANNELS.harnessAssignmentsLoad);
+  const loaded = await loadAssignments().catch((error: unknown) => error);
+  const { wire, store } = mockDaemon;
+  mockDaemon.wire = [];
+  mockDaemon.store = [];
+  return { wire, loaded, store };
 }
 
 beforeAll(() => {
@@ -132,6 +573,19 @@ beforeEach(async () => {
   resetResolvedCanopyDataDirCache();
   delete mockFaults.read;
   delete mockFaults.rename;
+  // The daemon serves this data root through its own module.
+  mockDaemon.wire = [];
+  mockDaemon.setup = 'answer';
+  mockDaemon.refuseNext = 0;
+  mockDaemon.stalled = [];
+  mockOpenCode.gate = null;
+  mockOpenCode.probes = 0;
+  mockDaemon.beforeChange = null;
+  mockDaemon.beforeReplace = null;
+  mockDaemon.store = [];
+  mockDaemon.grants = [];
+  mockFallbacks.length = 0;
+  bootDaemon();
 });
 
 afterEach(async () => {
@@ -139,6 +593,8 @@ afterEach(async () => {
   else process.env.CANOPY_DATA_DIR = originalDataDir;
   resetResolvedCanopyDataDirCache();
   resetModelHarnessRegistryForTests();
+  setModelHarnessReadRetryDelayForTests(undefined);
+  setModelHarnessOverridesDeadlinesForTests(undefined);
   setModelHarnessAssignmentController(undefined);
   await rm(root, { recursive: true, force: true });
 });
@@ -146,7 +602,12 @@ afterEach(async () => {
 it('refuses a change while the saved overrides cannot be read, then builds on them', async () => {
   await writeFile(overridesPath(), SAVED_FILE);
   mockFaults.read = 'EIO';
-  await startDesktop();
+  const { loaded } = await startDesktop();
+  // CAN-9909: the load refuses instead of answering the defaults.
+  expect(loaded).toBeInstanceOf(Error);
+  expect((loaded as Error).message).toMatch(
+    /MODEL_HARNESS_ASSIGNMENT_UNAVAILABLE.*could not be read \(EIO\)/,
+  );
 
   await expect(setHarness(EDITED, 'claude')).rejects.toThrow(
     /MODEL_HARNESS_ASSIGNMENT_UNAVAILABLE.*could not be read \(EIO\)/,
@@ -186,6 +647,671 @@ it('leaves a corrupt overrides file in place while it cannot be set aside', asyn
   await expect(readFile(join(root, copies[0] ?? ''), 'utf8')).resolves.toBe(
     CORRUPT_FILE,
   );
+});
+
+// CAN-9905: the daemon is the overrides file's one writer. Main reads the
+// file at startup without writing, and every change reads the file through
+// the daemon, applies main's assignment policy and has the daemon write the
+// whole document only while the file still has the hash main read. The
+// desktop CLI keeps its own direct writer; its write between main's read and
+// the daemon's write is never lost.
+describe('model harness overrides on the daemon (CAN-9905)', () => {
+  const CLI_MODEL = 'ollama-cli-model';
+  const cliFile = (overrides: Record<string, string>): string =>
+    `${JSON.stringify({ version: 1, overrides }, null, 2)}\n`;
+
+  beforeAll(() => {
+    initOllamaModels(
+      [SAVED, EDITED, CLI_MODEL].map((id) => ({
+        id,
+        rawModelId: id.replace(/^ollama-/, ''),
+        label: id,
+        show: { capabilities: ['completion', 'tools'] },
+      })),
+    );
+  });
+
+  it('writes through the daemon, which runs the policy, in the file format main always wrote', async () => {
+    await writeFile(overridesPath(), SAVED_FILE);
+    const { wire, loaded, store } = await startDesktop();
+    // CAN-9909: startup reads through the daemon once and writes nothing;
+    // the window's load answers from that read. CAN-5092: the read is the
+    // catalog publish, answered with the daemon's snapshot.
+    expect(sent(wire)).toEqual([PUBLISH]);
+    expect(store).toEqual(['get']);
+    expect(harnessesOf(loaded, SAVED)).toEqual([[SAVED, 'claude']]);
+    await expect(readFile(overridesPath(), 'utf8')).resolves.toBe(SAVED_FILE);
+
+    await setHarness(EDITED, 'claude');
+    expect(mockDaemon.grants).toEqual([CORE_MODEL_HARNESS_OVERRIDES_GRANT]);
+    expect(mockDaemon.wire).toEqual([
+      { name: SET, params: { modelId: EDITED, harness: 'claude' } },
+    ]);
+    // The daemon read and compare-and-swapped the file.
+    expect(mockDaemon.store).toEqual(['get', 'replace']);
+    await expect(readFile(overridesPath(), 'utf8')).resolves.toBe(
+      `${JSON.stringify(
+        { version: 1, overrides: { [EDITED]: 'claude', [SAVED]: 'claude' } },
+        null,
+        2,
+      )}\n`,
+    );
+
+    // A reset back to the default removes the entry; a no-op writes nothing.
+    mockDaemon.wire = [];
+    mockDaemon.store = [];
+    await resetHarness(SAVED);
+    await resetHarness(SAVED);
+    expect(sent()).toEqual([RESET, RESET]);
+    expect(mockDaemon.store).toEqual(['get', 'replace', 'get']);
+    await expect(savedOverrides()).resolves.toEqual({ [EDITED]: 'claude' });
+  });
+
+  it("runs each of main's changes in turn, so a later change never puts back older overrides", async () => {
+    await writeFile(overridesPath(), SAVED_FILE);
+    await startDesktop();
+
+    await Promise.all([setHarness(EDITED, 'claude'), resetHarness(SAVED)]);
+    // Serialized: each change reads what the one before it wrote.
+    expect(sent()).toEqual([SET, RESET]);
+    expect(mockDaemon.store).toEqual(['get', 'replace', 'get', 'replace']);
+    await expect(savedOverrides()).resolves.toEqual({ [EDITED]: 'claude' });
+    expect(harnessesOf(await loadAssignments(), SAVED, EDITED)).toEqual([
+      [EDITED, 'claude'],
+      [SAVED, 'codex'],
+    ]);
+  });
+
+  // CAN-9909: while the daemon cannot answer, main reads the file itself,
+  // read-only, and says so; changes still go to the daemon only.
+  it.each(['refused', 'latched'] as const)(
+    'starts with the daemon %s on the saved overrides, and reads through the daemon once it answers',
+    async (setup) => {
+      await writeFile(overridesPath(), SAVED_FILE);
+      mockDaemon.setup = setup;
+      const { wire, loaded } = await startDesktop();
+      expect(wire).toEqual([]);
+      expect(harnessesOf(loaded, SAVED)).toEqual([[SAVED, 'claude']]);
+      // A latched daemon was recorded when it latched.
+      if (setup === 'refused') {
+        expect(mockFallbacks.length).toBeGreaterThan(0);
+        // A file read sends no update that reads again: no read loop.
+        const attempts = mockFallbacks.length;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        expect(mockFallbacks).toHaveLength(attempts);
+      }
+      expect(
+        mockFallbacks.every(
+          ({ consumer }) => consumer === 'model_harness_overrides',
+        ),
+      ).toBe(true);
+      await expect(setHarness(EDITED, 'claude')).rejects.toThrow(
+        /MODEL_HARNESS_ASSIGNMENT_UNAVAILABLE/,
+      );
+      expect(mockDaemon.wire).toEqual([]);
+
+      // The daemon is back: the next load reads again.
+      mockDaemon.setup = 'answer';
+      expect(harnessesOf(await loadAssignments(), SAVED)).toEqual([
+        [SAVED, 'claude'],
+      ]);
+      expect(sent()).toEqual([PUBLISH]);
+      await expect(readFile(overridesPath(), 'utf8')).resolves.toBe(SAVED_FILE);
+    },
+  );
+
+  it('never lets a retried startup read land over a change', async () => {
+    await writeFile(overridesPath(), SAVED_FILE);
+    mockDaemon.setup = 'refused';
+    await startDesktop();
+    mockDaemon.setup = 'answer';
+
+    // A load and a change both wait on one read; the change builds on it.
+    await Promise.all([loadAssignments(), setHarness(EDITED, 'claude')]);
+    expect(sent()).toEqual([PUBLISH, SET]);
+    mockDaemon.wire = [];
+    expect(harnessesOf(await loadAssignments(), SAVED, EDITED)).toEqual([
+      [EDITED, 'claude'],
+      [SAVED, 'claude'],
+    ]);
+    // The read succeeded once; later loads answer from main's copy.
+    expect(mockDaemon.wire).toEqual([]);
+  });
+
+  // CAN-9909 review: a daemon that keeps its lease but never answers the
+  // read must not hold the window or later changes.
+  it('opens the window when the daemon never answers the startup read', async () => {
+    await writeFile(overridesPath(), SAVED_FILE);
+    setModelHarnessOverridesDeadlinesForTests({ readMs: 50, replaceMs: 50 });
+    mockDaemon.setup = 'stall';
+    const { loaded } = await startDesktop();
+    // Startup and the window's load each gave up on their read and asked
+    // the daemon to drop it; both answered from the file, read-only.
+    expect(mockDaemon.stalled).toHaveLength(2);
+    expect(mockDaemon.stalled.every(({ aborted }) => aborted)).toBe(true);
+    expect(harnessesOf(loaded, SAVED)).toEqual([[SAVED, 'claude']]);
+    await expect(setHarness(EDITED, 'claude')).rejects.toThrow(
+      /MODEL_HARNESS_ASSIGNMENT_UNAVAILABLE/,
+    );
+
+    // The daemon answers again: the next load reads and builds on the file.
+    mockDaemon.setup = 'answer';
+    expect(harnessesOf(await loadAssignments(), SAVED)).toEqual([
+      [SAVED, 'claude'],
+    ]);
+    await expect(readFile(overridesPath(), 'utf8')).resolves.toBe(SAVED_FILE);
+  });
+
+  it('gives up on a write the daemon never confirms without holding the next change', async () => {
+    await writeFile(overridesPath(), SAVED_FILE);
+    setModelHarnessOverridesDeadlinesForTests({ readMs: 1_000, replaceMs: 50 });
+    await startDesktop();
+    mockDaemon.beforeChange = (): Promise<void> => new Promise(() => {});
+    await expect(setHarness(EDITED, 'claude')).rejects.toThrow(
+      /MODEL_HARNESS_ASSIGNMENT_UNAVAILABLE.*stopped before it confirmed/,
+    );
+
+    // Main's copy may be stale now: the next load reads the file again.
+    mockDaemon.wire = [];
+    mockDaemon.beforeChange = null;
+    await loadAssignments();
+    expect(sent()).toEqual([PUBLISH]);
+    await setHarness(EDITED, 'claude');
+    await expect(savedOverrides()).resolves.toEqual({
+      [SAVED]: 'claude',
+      [EDITED]: 'claude',
+    });
+  });
+
+  // CAN-9909 review: a fresh chat pins its harness once, through
+  // getExecutionHarnessForModel, on every send path (Portal and worktree
+  // sends in chat-service.ts and worktree-chat-turn.ts, inline Cowork in
+  // ipc/chat.ts). With the daemon down at startup it must pin the saved
+  // harness, not the default: an Ollama model saved on Claude stays on Claude.
+  it.each(['refused', 'latched', 'stall', 'dropped'] as const)(
+    'pins a fresh chat to the saved harness while the daemon is %s at startup',
+    async (setup) => {
+      await writeFile(overridesPath(), SAVED_FILE);
+      setModelHarnessOverridesDeadlinesForTests({ readMs: 50, replaceMs: 50 });
+      mockDaemon.setup = setup;
+      resetModelHarnessRegistryForTests();
+      await initializeModelHarnessRegistry();
+      // No window has loaded: the send paths ask the registry directly.
+      expect(getExecutionHarnessForModel(SAVED)).toBe('claude');
+      expect(getExecutionHarnessForModel(EDITED)).toBe('codex');
+      // Read-only: the file is as it was and nothing was sent to write it.
+      await expect(readFile(overridesPath(), 'utf8')).resolves.toBe(SAVED_FILE);
+      expect(sent().filter((name) => name === SET || name === RESET)).toEqual(
+        [],
+      );
+      expect(mockDaemon.store).not.toContain('replace');
+    },
+  );
+
+  // CAN-9909 review: a write the daemon did not confirm may still land. A
+  // re-read that cannot reach the daemon must not keep main's older copy.
+  it('pins the harness a write the daemon committed unconfirmed when the re-read cannot reach it', async () => {
+    await writeFile(overridesPath(), SAVED_FILE);
+    setModelHarnessOverridesDeadlinesForTests({ readMs: 1_000, replaceMs: 50 });
+    await startDesktop();
+    let commit: () => void = () => undefined;
+    mockDaemon.beforeChange = (): Promise<void> =>
+      new Promise((resolve) => {
+        commit = resolve;
+      });
+    await expect(setHarness(EDITED, 'claude')).rejects.toThrow(
+      /stopped before it confirmed/,
+    );
+    // The daemon commits the write it never confirmed, then goes away.
+    mockDaemon.beforeChange = null;
+    commit();
+    const deadline = Date.now() + 5_000;
+    while (
+      !(await readFile(overridesPath(), 'utf8')).includes(EDITED) &&
+      Date.now() < deadline
+    )
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    mockDaemon.setup = 'refused';
+
+    expect(harnessesOf(await loadAssignments(), EDITED)).toEqual([
+      [EDITED, 'claude'],
+    ]);
+    expect(getExecutionHarnessForModel(EDITED)).toBe('claude');
+    expect(getExecutionHarnessForModel(SAVED)).toBe('claude');
+  });
+
+  // CAN-9909 review: the renderer bootstraps from model-registry:get, which
+  // builds this snapshot; it is the path that must read again.
+  it('sends windows the saved assignments while the daemon is down, and reads through the daemon again from the snapshot', async () => {
+    await writeFile(overridesPath(), SAVED_FILE);
+    setModelHarnessReadRetryDelayForTests(60_000);
+    mockDaemon.setup = 'refused';
+    await startDesktop();
+    expect(
+      harnessesOf(buildModelRegistrySnapshot().harnessAssignments, SAVED),
+    ).toEqual([[SAVED, 'claude']]);
+
+    mockDaemon.setup = 'answer';
+    // model-registry:get reads again on its own, with no load asking.
+    buildModelRegistrySnapshot();
+    const deadline = Date.now() + 5_000;
+    while (mockDaemon.wire.length === 0 && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(sent()).toEqual([PUBLISH]);
+    expect(
+      harnessesOf(buildModelRegistrySnapshot().harnessAssignments, SAVED),
+    ).toEqual([[SAVED, 'claude']]);
+  });
+
+  // A daemon that answered with a failure is not an outage: main does not
+  // read the file around it, and the defaults are not sent as the saved
+  // assignments.
+  it('keeps the defaults out of the registry snapshot while the daemon cannot read the file', async () => {
+    await writeFile(overridesPath(), SAVED_FILE);
+    mockFaults.read = 'EIO';
+    await startDesktop();
+    expect(buildModelRegistrySnapshot().harnessAssignments).toBeUndefined();
+    expect(mockFallbacks).toEqual([]);
+  });
+
+  it('reads again on its own after a failed startup read, with no window asking', async () => {
+    await writeFile(overridesPath(), SAVED_FILE);
+    setModelHarnessReadRetryDelayForTests(20);
+    mockDaemon.setup = 'refused';
+    await startDesktop();
+    mockDaemon.setup = 'answer';
+
+    const deadline = Date.now() + 5_000;
+    while (mockDaemon.wire.length === 0 && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(sent()).toEqual([PUBLISH]);
+    mockDaemon.wire = [];
+    expect(harnessesOf(await loadAssignments(), SAVED)).toEqual([
+      [SAVED, 'claude'],
+    ]);
+    expect(mockDaemon.wire).toEqual([]);
+  });
+
+  it.each(['timer', 'snapshot'])(
+    'keeps the %s retry after a pre-edit read finishes discovery past an unconfirmed write',
+    async (retry) => {
+      await writeFile(
+        overridesPath(),
+        cliFile({ [SAVED]: 'claude', 'ollama-other': 'cursor' }),
+      );
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+      try {
+        mockDaemon.setup = 'refused';
+        await startDesktop();
+        mockDaemon.setup = 'answer';
+        // The edit reads the file during recovery, then sends its replace.
+        mockDaemon.refuseNext = 1;
+        mockDaemon.beforeChange = async (): Promise<void> => {
+          // A window reads the pre-edit copy through the daemon. Hold its
+          // discovery until the daemon commits and loses the acknowledgement.
+          const discovering = Promise.withResolvers<void>();
+          mockListCursorModels.mockImplementationOnce(() => {
+            discovering.resolve();
+            return new Promise(() => {});
+          });
+          buildModelRegistrySnapshot();
+          await discovering.promise;
+          mockDaemon.setup = 'dropped';
+        };
+        await expect(setHarness(EDITED, 'claude')).rejects.toThrow(
+          /stopped before it confirmed/,
+        );
+        await expect(savedOverrides()).resolves.toMatchObject({
+          [EDITED]: 'claude',
+        });
+        mockDaemon.setup = 'answer';
+        mockDaemon.wire = [];
+        await jest.advanceTimersByTimeAsync(2_000);
+
+        if (retry === 'snapshot') buildModelRegistrySnapshot();
+        await jest.advanceTimersByTimeAsync(retry === 'timer' ? 3_000 : 0);
+        expect(sent()).toEqual([PUBLISH]);
+        // Join the retry only after it has sent its own read.
+        await initializeModelHarnessRegistry();
+        expect(getExecutionHarnessForModel(EDITED)).toBe('claude');
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+  );
+
+  // CAN-9909 review: a read that waits on the OpenCode probe after taking
+  // the daemon's copy must not put that copy back over a change the daemon
+  // confirmed meanwhile.
+  it('never lets a read waiting on the OpenCode probe land over a confirmed change', async () => {
+    const OPENCODE = 'ollama-opencode-model';
+    await writeFile(
+      overridesPath(),
+      cliFile({ [SAVED]: 'claude', [OPENCODE]: 'opencode' }),
+    );
+    setModelHarnessReadRetryDelayForTests(60_000);
+    mockDaemon.setup = 'refused';
+    await startDesktop();
+    mockDaemon.setup = 'answer';
+
+    // The change's own read reaches only the file; its write is held.
+    mockDaemon.refuseNext = 1;
+    let confirm: () => void = () => undefined;
+    let replaceSent: () => void = () => undefined;
+    const replacing = new Promise<void>((resolve) => {
+      replaceSent = resolve;
+    });
+    mockDaemon.beforeChange = (): Promise<void> => {
+      // Holds the change once; the daemon, which never had main's catalog,
+      // has it published and the change sent again.
+      mockDaemon.beforeChange = null;
+      replaceSent();
+      return new Promise((resolve) => {
+        confirm = resolve;
+      });
+    };
+    const change = setHarness(EDITED, 'claude');
+    await replacing;
+
+    // A window's bootstrap reads again. It reaches only the file, still the
+    // copy main has, so it sends no update; it holds on the probe.
+    mockDaemon.refuseNext = 1;
+    let openProbe: () => void = () => undefined;
+    mockOpenCode.gate = new Promise((resolve) => {
+      openProbe = resolve;
+    });
+    const probesBefore = mockOpenCode.probes;
+    buildModelRegistrySnapshot();
+    const deadline = Date.now() + 5_000;
+    while (mockOpenCode.probes === probesBefore && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(mockOpenCode.probes).toBeGreaterThan(probesBefore);
+
+    // The daemon confirms the change, then the read finishes.
+    confirm();
+    await change;
+    expect(getExecutionHarnessForModel(EDITED)).toBe('claude');
+    openProbe();
+    mockOpenCode.gate = null;
+    for (let tick = 0; tick < 20; tick += 1)
+      await new Promise((resolve) => setTimeout(resolve, 5));
+
+    expect(getExecutionHarnessForModel(EDITED)).toBe('claude');
+    expect(getExecutionHarnessForModel(SAVED)).toBe('claude');
+    await expect(savedOverrides()).resolves.toMatchObject({
+      [SAVED]: 'claude',
+      [EDITED]: 'claude',
+    });
+  });
+
+  it('reads after a write still running on the daemon, so an abandoned write is never undone unseen', async () => {
+    await writeFile(overridesPath(), SAVED_FILE);
+    const daemon = mockDaemon.dispatcher;
+    if (!daemon) throw new Error('no daemon');
+    const options = {
+      caller: {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'test',
+        authorityId: 'daemon-authority',
+        interfaceKind: 'desktop',
+        grants: [CORE_MODEL_HARNESS_OVERRIDES_GRANT],
+      },
+    };
+    // A replace main gave up on keeps running; the next read waits for it.
+    const written = daemon.instruction(
+      'core.model.harnessOverrides.replace',
+      {
+        expectedHash: hashModelHarnessOverridesBytes(SAVED_FILE),
+        overrides: { [EDITED]: 'claude', [SAVED]: 'claude' },
+      },
+      options,
+    );
+    const read = daemon.query('core.model.harnessOverrides.get', {}, options);
+    const [{ hash }, saved] = (await Promise.all([written, read])) as [
+      { hash: string },
+      { hash: string; overrides: Record<string, string> },
+    ];
+    expect(saved.hash).toBe(hash);
+    expect(saved.overrides).toEqual({ [EDITED]: 'claude', [SAVED]: 'claude' });
+  });
+
+  it('reads and saves a file larger than any cap a read could have had', async () => {
+    const many = Object.fromEntries(
+      Array.from({ length: 3_000 }, (_, index) => [
+        `ollama-stale-${String(index)}`,
+        'claude',
+      ]),
+    );
+    await writeFile(overridesPath(), cliFile({ ...many, [SAVED]: 'claude' }));
+    await startDesktop();
+
+    await setHarness(EDITED, 'claude');
+    const saved = (await savedOverrides()) as Record<string, string>;
+    expect(Object.keys(saved)).toHaveLength(3_002);
+    expect(saved[EDITED]).toBe('claude');
+    expect(saved['ollama-stale-2999']).toBe('claude');
+  });
+
+  it('reads again and keeps a CLI write that lands between the read and the write', async () => {
+    await writeFile(overridesPath(), SAVED_FILE);
+    await startDesktop();
+    mockDaemon.beforeReplace = async (): Promise<void> => {
+      mockDaemon.beforeReplace = null;
+      await writeFile(
+        overridesPath(),
+        cliFile({ [CLI_MODEL]: 'claude', [SAVED]: 'claude' }),
+      );
+    };
+
+    await setHarness(EDITED, 'claude');
+    // The daemon read again under its queue; main sent one change.
+    expect(sent()).toEqual([SET]);
+    expect(mockDaemon.store).toEqual(['get', 'replace', 'get', 'replace']);
+    await expect(savedOverrides()).resolves.toEqual({
+      [CLI_MODEL]: 'claude',
+      [EDITED]: 'claude',
+      [SAVED]: 'claude',
+    });
+  });
+
+  it("gives up after three lost races and leaves the other writer's file", async () => {
+    await writeFile(overridesPath(), SAVED_FILE);
+    await startDesktop();
+    let races = 0;
+    mockDaemon.beforeReplace = async (): Promise<void> => {
+      races += 1;
+      await writeFile(
+        overridesPath(),
+        cliFile({ [CLI_MODEL]: races % 2 === 0 ? 'codex' : 'claude' }),
+      );
+    };
+
+    await expect(setHarness(EDITED, 'claude')).rejects.toThrow(
+      /MODEL_HARNESS_ASSIGNMENT_UNAVAILABLE.*changed since they were read/,
+    );
+    expect(races).toBe(3);
+    await expect(readFile(overridesPath(), 'utf8')).resolves.toBe(
+      cliFile({ [CLI_MODEL]: 'claude' }),
+    );
+  });
+
+  it.each(['refused', 'latched'] as const)(
+    'writes nothing in process when the daemon is %s',
+    async (setup) => {
+      await writeFile(overridesPath(), SAVED_FILE);
+      await startDesktop();
+      mockDaemon.setup = setup;
+
+      await expect(setHarness(EDITED, 'claude')).rejects.toThrow(
+        /MODEL_HARNESS_ASSIGNMENT_UNAVAILABLE.*background service is unavailable/,
+      );
+      expect(mockDaemon.wire).toEqual([]);
+      await expect(readFile(overridesPath(), 'utf8')).resolves.toBe(SAVED_FILE);
+    },
+  );
+
+  it('never writes over a file from a newer version', async () => {
+    const newer = `${JSON.stringify({ version: 2, overrides: {} })}\n`;
+    await writeFile(overridesPath(), newer);
+    // A newer file loads as no overrides, as before; only a change refuses.
+    const { wire, loaded } = await startDesktop();
+    expect(sent(wire)).toEqual([PUBLISH]);
+    expect(harnessesOf(loaded, SAVED)).toEqual([[SAVED, 'codex']]);
+
+    await expect(setHarness(EDITED, 'claude')).rejects.toThrow(
+      /MODEL_HARNESS_ASSIGNMENT_UNAVAILABLE.*version 2 is newer/,
+    );
+    expect(sent()).toEqual([SET]);
+    expect(mockDaemon.store).not.toContain('replace');
+    await expect(readFile(overridesPath(), 'utf8')).resolves.toBe(newer);
+  });
+
+  it('drops malformed entries on the next save and refuses a malformed document', async () => {
+    await writeFile(
+      overridesPath(),
+      cliFile({ [SAVED]: 'claude', 'bad id': 'claude', [EDITED]: 'nope' }),
+    );
+    await startDesktop();
+
+    await resetHarness(CLI_MODEL);
+    await expect(savedOverrides()).resolves.toEqual({ [SAVED]: 'claude' });
+
+    // The daemon refuses a replace whose document is not model ids mapped
+    // to known harnesses, whoever sends it.
+    const current = await readFile(overridesPath(), 'utf8');
+    await expect(
+      mockDaemon.dispatcher?.instruction(
+        'core.model.harnessOverrides.replace',
+        {
+          expectedHash: hashModelHarnessOverridesBytes(current),
+          overrides: { [SAVED]: 'not-a-harness' },
+        },
+        {
+          caller: {
+            principalId: 'local-desktop-user',
+            clientInstanceId: 'test',
+            authorityId: 'daemon-authority',
+            interfaceKind: 'desktop',
+            grants: [CORE_MODEL_HARNESS_OVERRIDES_GRANT],
+          },
+        },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+    await expect(readFile(overridesPath(), 'utf8')).resolves.toBe(current);
+  });
+
+  // CAN-5092: the daemon runs the assignment policy over the catalog main
+  // publishes. Its snapshot is the one main's own policy computes over that
+  // catalog, and main runs none of the policy while the daemon answers.
+  it("answers main's own snapshot and runs no policy in main while the daemon answers", async () => {
+    await writeFile(overridesPath(), SAVED_FILE);
+    const before = { ...mockMainPolicy };
+    const { wire, loaded } = await startDesktop();
+    expect(sent(wire)).toEqual([PUBLISH]);
+    const expected = buildModelHarnessAssignmentSnapshot({
+      catalog: {
+        ...getCurrentModelHarnessCatalog(),
+        openCodeGatewayModels: [],
+      },
+      overrides: { [SAVED]: 'claude' },
+    });
+    expect(expected.assignments.length).toBeGreaterThan(2);
+    expect((loaded as typeof expected).assignments).toEqual(
+      expected.assignments,
+    );
+
+    // A fresh chat pins the new harness as soon as the change answers.
+    expect(getExecutionHarnessForModel(EDITED)).toBe('codex');
+    await setHarness(EDITED, 'claude');
+    expect(getExecutionHarnessForModel(EDITED)).toBe('claude');
+    await resetHarness(SAVED);
+    expect(getExecutionHarnessForModel(SAVED)).toBe('codex');
+    buildModelRegistrySnapshot();
+    await loadAssignments();
+    expect(mockMainPolicy).toEqual(before);
+  });
+
+  it('refuses unknown and locked models with the codes main always answered', async () => {
+    await startDesktop();
+    await expect(setHarness('ollama-not-listed', 'claude')).rejects.toThrow(
+      /MODEL_HARNESS_ASSIGNMENT_UNKNOWN_MODEL.*Unknown model "ollama-not-listed"/,
+    );
+    // An account-billed model runs only on its own harness.
+    await expect(setHarness('copilot:gpt-5', 'codex')).rejects.toThrow(
+      /MODEL_HARNESS_ASSIGNMENT_NOT_CONFIGURABLE.*locked to its managed harness/,
+    );
+    // A harness the model cannot use is the policy's own refusal.
+    await expect(
+      daemonCall('instruction', SET, { modelId: EDITED, harness: 'copilot' }),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.model.harnessAssignments.invalidHarness' },
+    });
+    expect(mockDaemon.store).not.toContain('replace');
+  });
+
+  it('answers catalogPending until main publishes, and gets the catalog again after a daemon restart', async () => {
+    await writeFile(overridesPath(), SAVED_FILE);
+    // A daemon no host has published to has no catalog yet.
+    await expect(
+      daemonCall('query', 'core.model.harnessAssignments.get'),
+    ).resolves.toEqual({ state: 'catalogPending' });
+    await expect(
+      daemonCall('instruction', SET, { modelId: EDITED, harness: 'claude' }),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.model.harnessAssignments.catalogPending' },
+    });
+    const { loaded } = await startDesktop();
+    const { revision } = loaded as { revision: number };
+
+    // The daemon restarts: main's lease is active again on the new daemon,
+    // and main publishes its catalog again; revisions keep rising.
+    bootDaemon();
+    for (const listener of mockDaemon.leaseActive) listener();
+    await until(() => sent().includes(PUBLISH));
+    expect(sent()).toEqual([PUBLISH]);
+    const state = (await daemonCall(
+      'query',
+      'core.model.harnessAssignments.get',
+    )) as { state: string; snapshot: { revision: number } };
+    expect(state.state).toBe('ready');
+    expect(state.snapshot.revision).toBeGreaterThan(revision);
+
+    // A restart main has not noticed yet: the change publishes first.
+    bootDaemon();
+    mockDaemon.wire = [];
+    await setHarness(EDITED, 'claude');
+    expect(sent()).toEqual([SET, PUBLISH, SET]);
+    expect(getExecutionHarnessForModel(EDITED)).toBe('claude');
+    expect(getModelHarnessAssignmentSnapshot().revision).toBeGreaterThan(
+      state.snapshot.revision,
+    );
+
+    // The same host's older publish never replaces a newer catalog.
+    const { params } = mockDaemon.wire[1] as {
+      params: { epoch: number; catalog: object };
+    };
+    const newer = (await daemonCall('instruction', PUBLISH, {
+      ...params,
+      epoch: params.epoch + 5,
+      catalog: { ...params.catalog, ollamaModels: [] },
+    })) as { epoch: number };
+    const older = (await daemonCall('instruction', PUBLISH, params)) as {
+      epoch: number;
+      snapshot: { assignments: { modelId: string }[] };
+    };
+    expect(older.epoch).toBe(newer.epoch);
+    expect(
+      older.snapshot.assignments.map(({ modelId }) => modelId),
+    ).not.toContain(EDITED);
+  });
+
+  it('routes every assignment operation on macOS, Linux and Windows', () => {
+    expect(DAEMON_MODEL_HARNESS_ASSIGNMENTS_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+  });
 });
 
 // CAN-9459: Copilot's connection reads no longer assert the retired Copilot
@@ -397,5 +1523,836 @@ describe('Copilot connection reads (CAN-9459)', () => {
       ])
         jest.dontMock(name);
     }
+  });
+});
+
+// CAN-9909: core-daemon owns the AI Gateway model catalog refresh and is the
+// desktop's one writer of the cache. Main's catalog follower runs here
+// against the daemon's own module (`core.model.gatewayCatalog.*`) behind a
+// JSON wire, over a real cache file in a temporary data root; only the
+// network fetch is faked. Main reads the cache once, never fetches, never
+// writes, and keeps no timer of its own.
+describe('the AI Gateway model catalog on core-daemon (CAN-9909)', () => {
+  const ORIGIN = 'https://cloud.example.test';
+  const NAMESPACE = 'canopy';
+
+  function catalog(label: string): AiGatewayModelCatalogResponse {
+    return {
+      version: AI_GATEWAY_MODEL_CATALOG_VERSION,
+      models: [
+        {
+          id: 'gateway-model',
+          gatewayId: 'vendor/gateway-model',
+          label,
+          family: 'custom',
+          familyLabel: 'Custom',
+          recommendedHarness: 'codex',
+          contextWindow: 200_000,
+          supportsPromptCaching: false,
+          requiresLocalHarnessSupport: false,
+          showMoreOnly: false,
+          supportedThinkingLevels: [],
+          toolSchemaProfile: 'standard',
+        },
+      ],
+    };
+  }
+
+  function cacheFile(
+    body: AiGatewayModelCatalogResponse,
+    fetchedAt: string,
+  ): string {
+    return `${JSON.stringify({
+      cacheVersion: AI_GATEWAY_MODEL_CATALOG_CACHE_VERSION,
+      serverOrigin: ORIGIN,
+      brandApiNamespace: NAMESPACE,
+      fetchedAt,
+      catalog: body,
+    })}\n`;
+  }
+
+  const wire = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+
+  /** Yields to queued callbacks and file I/O until `check` holds. */
+  async function until(check: () => boolean, what: string): Promise<void> {
+    for (let i = 0; i < 20_000; i += 1) {
+      if (check()) return;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    throw new Error(`timed out waiting for ${what}`);
+  }
+
+  /** A few turns of the loop, for asserting that nothing more happens. */
+  async function settle(): Promise<void> {
+    for (let i = 0; i < 50; i += 1)
+      await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+
+  interface Daemon {
+    route: AiGatewayCatalogDaemonRoute;
+    fetches: string[];
+    /** Each fetch's abort signal, in order. */
+    signals: AbortSignal[];
+    gets: number;
+    answered: number;
+    retries: number;
+    respond: (() => Response | Promise<Response>) | null;
+    reachable: boolean;
+    dispose(): void;
+  }
+
+  /** The daemon's real module behind a JSON wire, as main's route sends. */
+  function startDaemon(
+    catalogRoot: string,
+    cloud = true,
+    baseUrl = ORIGIN,
+  ): Daemon {
+    const daemon: Daemon = {
+      fetches: [],
+      signals: [],
+      gets: 0,
+      answered: 0,
+      retries: 0,
+      respond: null,
+      reachable: true,
+      route: undefined as unknown as AiGatewayCatalogDaemonRoute,
+      dispose: () => undefined,
+    };
+    const composed = createDaemonModelGatewayCatalog({
+      dataRoot: catalogRoot,
+      cloud: cloud
+        ? {
+            baseUrl,
+            wellKnownNamespace: NAMESPACE,
+            apiNamespace: NAMESPACE,
+          }
+        : null,
+      fetch: (
+        input: string | URL | Request,
+        init?: RequestInit,
+      ): Promise<Response> => {
+        daemon.fetches.push(
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url,
+        );
+        // The daemon never follows a redirect off the configured server.
+        expect(init?.redirect).toBe('error');
+        if (init?.signal) daemon.signals.push(init.signal);
+        if (!daemon.respond) return Promise.reject(new Error('offline'));
+        return Promise.resolve(daemon.respond());
+      },
+    });
+    const dispatcher = createCanopyDispatcher({
+      profile: 'core',
+      definitions: {
+        queries: CORE_MODEL_GATEWAY_CATALOG_QUERY_DEFINITIONS,
+        instructions: CORE_MODEL_GATEWAY_CATALOG_INSTRUCTION_DEFINITIONS,
+        streams: CORE_MODEL_GATEWAY_CATALOG_STREAM_DEFINITIONS,
+      },
+      handlers: composed.module.handlers,
+    });
+    const caller = {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'electron-main:model-gateway-catalog',
+      authorityId: 'daemon-authority',
+      interfaceKind: 'desktop' as const,
+      grants: [CORE_MODEL_GATEWAY_CATALOG_GRANT],
+    };
+    const unreachable = (): Error => new Error('daemon unreachable');
+    const streams = composed.module.handlers.streams;
+    const events = streams?.['core.model.gatewayCatalog.events'];
+    daemon.route = {
+      get: async (expectedSource): Promise<CoreModelGatewayCatalogState> => {
+        if (!daemon.reachable) throw unreachable();
+        daemon.gets += 1;
+        const answer = wire(
+          await dispatcher.query(
+            'core.model.gatewayCatalog.get',
+            { expectedSource },
+            { caller },
+          ),
+        );
+        daemon.answered += 1;
+        return answer;
+      },
+      retry: async (
+        expectedSource,
+      ): Promise<CoreModelGatewayCatalogRetryResult> => {
+        if (!daemon.reachable) throw unreachable();
+        daemon.retries += 1;
+        const answer = wire(
+          await dispatcher.instruction(
+            'core.model.gatewayCatalog.retry',
+            { expectedSource },
+            { caller },
+          ),
+        );
+        // A Retry's answer never carries the catalog back.
+        expect(answer).not.toHaveProperty('catalog');
+        return answer;
+      },
+      follow: (handlers, expectedSource) => {
+        if (!daemon.reachable || !events) {
+          handlers.onUnavailable();
+          return (): void => undefined;
+        }
+        let open = true;
+        let close: (() => void) | void;
+        void (
+          events as (
+            params: unknown,
+            context: unknown,
+            sink: { emit(item: unknown): number | null },
+          ) => Promise<(() => void) | void>
+        )(
+          { cursor: null, expectedSource },
+          {},
+          {
+            emit: (item) => {
+              if (!open) return null;
+              handlers.onItem(wire(item as CoreModelGatewayCatalogState));
+              return 1;
+            },
+          },
+        ).then((stop) => {
+          close = stop;
+          handlers.onAttached();
+        });
+        return (): void => {
+          open = false;
+          if (close) close();
+        };
+      },
+    };
+    daemon.dispose = (): void => {
+      composed.peekService()?.dispose();
+    };
+    return daemon;
+  }
+
+  /** A route the test drives by hand: stream items, drops and snapshots. */
+  function manualRoute(snapshot: () => CoreModelGatewayCatalogState): {
+    route: AiGatewayCatalogDaemonRoute;
+    handlers: () => Parameters<AiGatewayCatalogDaemonRoute['follow']>[0];
+  } {
+    let followed: Parameters<AiGatewayCatalogDaemonRoute['follow']>[0] | null =
+      null;
+    return {
+      route: {
+        follow: (handlers) => {
+          followed = handlers;
+          return (): void => undefined;
+        },
+        get: () => Promise.resolve(snapshot()),
+        retry: () => Promise.reject(new Error('unused')),
+      },
+      handlers: () => {
+        if (!followed) throw new Error('not following');
+        return followed;
+      },
+    };
+  }
+
+  function state(
+    instance: string,
+    revision: number,
+    status: CoreModelGatewayCatalogState['status'],
+    label: string | null,
+  ): CoreModelGatewayCatalogState {
+    return {
+      instance,
+      source:
+        status === 'unconfigured'
+          ? null
+          : { serverOrigin: ORIGIN, brandApiNamespace: NAMESPACE },
+      revision,
+      status,
+      catalogRevision: label === null ? 0 : revision,
+      catalog: label === null ? null : catalog(label),
+    };
+  }
+
+  const labels = (applied: AiGatewayModelCatalogResponse[]): unknown[] =>
+    applied.map((entry) => entry.models[0]?.label);
+
+  let catalogRoot = '';
+  let daemons: Daemon[] = [];
+
+  beforeEach(async () => {
+    catalogRoot = await mkdtemp(join(tmpdir(), 'aigw-catalog-follower-'));
+    daemons = [];
+  });
+
+  afterEach(async () => {
+    for (const daemon of daemons) daemon.dispose();
+    jest.useRealTimers();
+    await rm(catalogRoot, { recursive: true, force: true });
+  });
+
+  function follower(
+    daemon: Daemon,
+    applied: AiGatewayModelCatalogResponse[],
+    statuses: (AiGatewayCatalogStatus | undefined)[],
+    onCatalog?: (next: AiGatewayModelCatalogResponse) => void,
+  ): ReturnType<typeof createAiGatewayModelCatalogFollower> {
+    daemons.push(daemon);
+    return createAiGatewayModelCatalogFollower({
+      serverOrigin: ORIGIN,
+      brandApiNamespace: NAMESPACE,
+      cacheFilePath: daemonGatewayCatalogCacheFilePath(catalogRoot),
+      route: daemon.route,
+      onCatalog: (next) => {
+        onCatalog?.(next);
+        applied.push(next);
+      },
+      onStatus: (status) => statuses.push(status),
+    });
+  }
+
+  it('main applies the catalog the daemon fetched and wrote, and fetches nothing itself', async () => {
+    const daemon = startDaemon(catalogRoot);
+    const body = catalog('From the daemon');
+    daemon.respond = (): Response =>
+      new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { etag: '"v1"' },
+      });
+    const applied: AiGatewayModelCatalogResponse[] = [];
+    const statuses: (AiGatewayCatalogStatus | undefined)[] = [];
+    const main = follower(daemon, applied, statuses);
+
+    await main.hydrate();
+    expect(applied).toEqual([]);
+    expect(main.getStatus()).toBe('loading');
+
+    main.start();
+    await until(() => main.getStatus() === 'ready', 'the catalog');
+
+    expect(daemon.fetches).toEqual([
+      `${ORIGIN}/api/v1/${NAMESPACE}/ai-gateway/models?catalogVersion=${AI_GATEWAY_MODEL_CATALOG_VERSION}`,
+    ]);
+    expect(applied).toEqual([body]);
+    expect(statuses).toEqual(['ready']);
+    // The daemon wrote the shared cache main and the CLI read.
+    const written: unknown = JSON.parse(
+      await readFile(daemonGatewayCatalogCacheFilePath(catalogRoot), 'utf8'),
+    );
+    expect(written).toMatchObject({
+      serverOrigin: ORIGIN,
+      brandApiNamespace: NAMESPACE,
+      etag: '"v1"',
+      catalog: body,
+    });
+    main.dispose();
+  });
+
+  it('main hydrates from the cache once without a write, and neither re-applies it nor fetches while it is fresh', async () => {
+    const body = catalog('Cached');
+    const file = daemonGatewayCatalogCacheFilePath(catalogRoot);
+    await mkdir(join(catalogRoot, '.cache', 'model-catalog'), {
+      recursive: true,
+    });
+    const bytes = cacheFile(body, new Date().toISOString());
+    await writeFile(file, bytes);
+    const daemon = startDaemon(catalogRoot);
+    const applied: AiGatewayModelCatalogResponse[] = [];
+    const statuses: (AiGatewayCatalogStatus | undefined)[] = [];
+    const main = follower(daemon, applied, statuses);
+
+    await main.hydrate();
+    expect(applied).toEqual([body]);
+    expect(main.getStatus()).toBe('ready');
+
+    main.start();
+    // The daemon answered with the catalog it read from the same file; the
+    // follower applies a snapshot in microtasks, which settle() outlasts.
+    await until(() => daemon.answered === 1, "the daemon's snapshot");
+    await settle();
+    // The daemon served the same fresh file: no fetch, no rewrite, and main
+    // does not apply (or broadcast) the same catalog a second time.
+    expect(daemon.fetches).toEqual([]);
+    await expect(readFile(file, 'utf8')).resolves.toBe(bytes);
+    expect(applied).toEqual([body]);
+    expect(statuses).toEqual(['ready']);
+    main.dispose();
+  });
+
+  it('a failed daemon fetch reads as failed, and Retry asks the daemon to fetch again, once for a burst', async () => {
+    const daemon = startDaemon(catalogRoot);
+    const applied: AiGatewayModelCatalogResponse[] = [];
+    const statuses: (AiGatewayCatalogStatus | undefined)[] = [];
+    const main = follower(daemon, applied, statuses);
+    await main.hydrate();
+    main.start();
+    await until(() => main.getStatus() === 'failed', 'the failure');
+    expect(daemon.fetches).toHaveLength(1);
+
+    const body = catalog('After retry');
+    daemon.respond = (): Response =>
+      new Response(JSON.stringify(body), { status: 200 });
+    await Promise.all([main.retry(), main.retry(), main.retry()]);
+    expect(daemon.retries).toBe(1);
+    expect(daemon.fetches).toHaveLength(2);
+    expect(applied).toEqual([body]);
+    expect(main.getStatus()).toBe('ready');
+    expect(statuses).toEqual(['failed', 'loading', 'ready']);
+
+    // A loaded catalog keeps its TTL: Retry sends nothing more.
+    await main.retry();
+    expect(daemon.retries).toBe(1);
+    expect(daemon.fetches).toHaveLength(2);
+    main.dispose();
+  });
+
+  it('a catalog main failed to apply is applied again by Retry, with no new fetch', async () => {
+    const daemon = startDaemon(catalogRoot);
+    const body = catalog('Applied late');
+    daemon.respond = (): Response =>
+      new Response(JSON.stringify(body), { status: 200 });
+    const applied: AiGatewayModelCatalogResponse[] = [];
+    const statuses: (AiGatewayCatalogStatus | undefined)[] = [];
+    let failing = true;
+    const main = follower(daemon, applied, statuses, () => {
+      if (failing) throw new Error('registry busy');
+    });
+    await main.hydrate();
+    main.start();
+    await until(() => main.getStatus() === 'failed', 'the failed apply');
+    await settle();
+    expect(applied).toEqual([]);
+    failing = false;
+
+    await main.retry();
+    expect(applied).toEqual([body]);
+    expect(main.getStatus()).toBe('ready');
+    expect(daemon.fetches).toHaveLength(1);
+    expect(daemon.retries).toBe(0);
+    main.dispose();
+  });
+
+  it('with the daemon unreachable main shows failed and never refreshes in process', async () => {
+    const daemon = startDaemon(catalogRoot);
+    daemon.reachable = false;
+    const applied: AiGatewayModelCatalogResponse[] = [];
+    const statuses: (AiGatewayCatalogStatus | undefined)[] = [];
+    const main = follower(daemon, applied, statuses);
+
+    await main.hydrate();
+    main.start();
+    await main.retry();
+    await settle();
+
+    expect(main.getStatus()).toBe('failed');
+    expect(daemon.fetches).toEqual([]);
+    await expect(
+      readFile(daemonGatewayCatalogCacheFilePath(catalogRoot), 'utf8'),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+    main.dispose();
+  });
+
+  it('a reattach resyncs a failure main showed while the stream was down', async () => {
+    const current = state('a', 3, 'loading', null);
+    const manual = manualRoute(() => current);
+    const main = createAiGatewayModelCatalogFollower({
+      serverOrigin: ORIGIN,
+      brandApiNamespace: NAMESPACE,
+      cacheFilePath: daemonGatewayCatalogCacheFilePath(catalogRoot),
+      route: manual.route,
+      onCatalog: () => undefined,
+    });
+    main.start();
+    manual.handlers().onItem(current);
+    await settle();
+    expect(main.getStatus()).toBe('loading');
+
+    manual.handlers().onUnavailable();
+    expect(main.getStatus()).toBe('failed');
+    // The daemon is still loading at the same revision; the reattach's
+    // snapshot puts that back instead of leaving a stale failure.
+    manual.handlers().onAttached();
+    await until(() => main.getStatus() === 'loading', 'the resync');
+    main.dispose();
+  });
+
+  it('a build with no Cloud endpoint shows no status, fetches nothing, and a dropped stream never turns it into a failure', async () => {
+    const daemon = startDaemon(catalogRoot, false);
+    const applied: AiGatewayModelCatalogResponse[] = [];
+    const statuses: (AiGatewayCatalogStatus | undefined)[] = [];
+    const main = follower(daemon, applied, statuses);
+    await main.hydrate();
+    main.start();
+    await until(() => main.getStatus() === undefined, 'no status');
+    expect(daemon.fetches).toEqual([]);
+
+    const manual = manualRoute(() => state('b', 1, 'unconfigured', null));
+    const unconfigured = createAiGatewayModelCatalogFollower({
+      serverOrigin: ORIGIN,
+      brandApiNamespace: NAMESPACE,
+      cacheFilePath: daemonGatewayCatalogCacheFilePath(catalogRoot),
+      route: manual.route,
+      onCatalog: () => undefined,
+    });
+    unconfigured.start();
+    manual.handlers().onItem(state('b', 1, 'unconfigured', null));
+    await settle();
+    manual.handlers().onUnavailable();
+    expect(unconfigured.getStatus()).toBeUndefined();
+    main.dispose();
+    unconfigured.dispose();
+  });
+
+  // CAN-9905 Run 4 (b): the refresh lives only while main follows. Desktop
+  // quitting (or stopping) closes its stream, which must cancel the daemon's
+  // in-flight fetch and its timers, so a daemon another client keeps alive
+  // never contacts a previous origin or rewrites the shared cache.
+  it('closing the last catalog stream aborts the daemon fetch and stops its timers, and a new follower resumes', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const daemon = startDaemon(catalogRoot);
+    const late = Promise.withResolvers<Response>();
+    daemon.respond = (): Promise<Response> => late.promise;
+    const main = follower(daemon, [], []);
+    main.start();
+    await until(() => daemon.fetches.length === 1, 'the first fetch');
+
+    main.dispose();
+    await settle();
+    expect(daemon.signals[0]?.aborted).toBe(true);
+    late.resolve(new Response(JSON.stringify(catalog('Late'))));
+    await settle();
+    await jest.advanceTimersByTimeAsync(2 * AI_GATEWAY_MODEL_CATALOG_TTL_MS);
+    await settle();
+    expect(daemon.fetches).toHaveLength(1);
+    await expect(
+      readFile(daemonGatewayCatalogCacheFilePath(catalogRoot), 'utf8'),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // A Retry with no stream open fetches once and leaves no timer behind.
+    daemon.respond = (): Response =>
+      new Response(JSON.stringify(catalog('Retried')));
+    await daemon.route.retry({
+      serverOrigin: ORIGIN,
+      brandApiNamespace: NAMESPACE,
+    });
+    expect(daemon.fetches).toHaveLength(2);
+    await jest.advanceTimersByTimeAsync(2 * AI_GATEWAY_MODEL_CATALOG_TTL_MS);
+    await settle();
+    expect(daemon.fetches).toHaveLength(2);
+
+    // The next Desktop follows again, and the daemon refreshes for it.
+    const applied: AiGatewayModelCatalogResponse[] = [];
+    const next = follower(daemon, applied, []);
+    next.start();
+    await until(() => applied.length === 1, 'the next catalog');
+    await jest.advanceTimersByTimeAsync(AI_GATEWAY_MODEL_CATALOG_TTL_MS);
+    await until(() => daemon.fetches.length === 3, 'the TTL refresh');
+    next.dispose();
+  });
+
+  it('the daemon re-fetches on its own TTL timer and main applies the refresh', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const daemon = startDaemon(catalogRoot);
+    let label = 'First';
+    daemon.respond = (): Response =>
+      new Response(JSON.stringify(catalog(label)), { status: 200 });
+    const applied: AiGatewayModelCatalogResponse[] = [];
+    const main = follower(daemon, applied, []);
+    await main.hydrate();
+    main.start();
+    await until(() => applied.length === 1, 'the first catalog');
+    expect(labels(applied)).toEqual(['First']);
+
+    label = 'Second';
+    jest.advanceTimersByTime(AI_GATEWAY_MODEL_CATALOG_TTL_MS);
+    await until(() => applied.length === 2, 'the refresh');
+    expect(daemon.fetches).toHaveLength(2);
+    expect(labels(applied)).toEqual(['First', 'Second']);
+    main.dispose();
+  });
+
+  it('a catalog main failed to apply is applied again on its own after a minute, with no fetch', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const daemon = startDaemon(catalogRoot);
+    const body = catalog('Re-applied');
+    daemon.respond = (): Response =>
+      new Response(JSON.stringify(body), { status: 200 });
+    const applied: AiGatewayModelCatalogResponse[] = [];
+    let failing = true;
+    const main = follower(daemon, applied, [], () => {
+      if (failing) throw new Error('registry busy');
+    });
+    await main.hydrate();
+    main.start();
+    await until(() => main.getStatus() === 'failed', 'the failed apply');
+    await settle();
+    failing = false;
+    expect(applied).toEqual([]);
+
+    jest.advanceTimersByTime(60_000);
+    await until(() => main.getStatus() === 'ready', 'the re-apply');
+    expect(applied).toEqual([body]);
+    expect(daemon.fetches).toHaveLength(1);
+    expect(daemon.retries).toBe(0);
+    main.dispose();
+  });
+
+  it('reinstalls A after B changed the registry but failed to finish applying', async () => {
+    const manual = manualRoute(() => state('a', 0, 'loading', null));
+    const applied: AiGatewayModelCatalogResponse[] = [];
+    const main = createAiGatewayModelCatalogFollower({
+      serverOrigin: ORIGIN,
+      brandApiNamespace: NAMESPACE,
+      route: manual.route,
+      onCatalog: (next) => {
+        applied.push(next);
+        if (next.models[0]?.label === 'B')
+          return Promise.reject(new Error('refresh failed'));
+        return Promise.resolve();
+      },
+    });
+    main.start();
+    for (const [index, label] of ['A', 'B', 'A', 'A'].entries()) {
+      manual.handlers().onItem(state('a', index + 1, 'ready', label));
+    }
+    await settle();
+    main.dispose();
+    expect(labels(applied)).toEqual(['A', 'B', 'A']);
+  });
+
+  it('a stale daemon origin cannot start a fetch or replace the shared cache through events, get or Retry', async () => {
+    const daemon = startDaemon(catalogRoot, true, 'https://old.example.test');
+    daemon.respond = (): Response =>
+      new Response(JSON.stringify(catalog('Foreign')));
+    const file = daemonGatewayCatalogCacheFilePath(catalogRoot);
+    const original = cacheFile(catalog('Local'), new Date().toISOString());
+    await mkdir(join(catalogRoot, '.cache', 'model-catalog'), {
+      recursive: true,
+    });
+    await writeFile(file, original);
+    const applied: AiGatewayModelCatalogResponse[] = [];
+    const main = follower(daemon, applied, []);
+    main.start();
+    await until(() => daemon.gets > 0, 'the first snapshot');
+    await main.retry();
+    await settle();
+    main.dispose();
+    expect(daemon.fetches).toEqual([]);
+    expect(daemon.answered).toBeGreaterThan(0);
+    expect(daemon.retries).toBe(1);
+    expect(applied).toEqual([]);
+    expect(await readFile(file, 'utf8')).toBe(original);
+  });
+
+  it('a change of source cancels a previous refresh even if its response arrives late', async () => {
+    const daemon = startDaemon(catalogRoot);
+    daemons.push(daemon);
+    const response = Promise.withResolvers<Response>();
+    daemon.respond = (): Promise<Response> => response.promise;
+    const previous = daemon.route.retry({
+      serverOrigin: ORIGIN,
+      brandApiNamespace: NAMESPACE,
+    });
+    await until(() => daemon.fetches.length > 0, 'the previous refresh');
+    await daemon.route.get({
+      serverOrigin: 'https://new.example.test',
+      brandApiNamespace: NAMESPACE,
+    });
+    response.resolve(new Response(JSON.stringify(catalog('Late'))));
+    await previous;
+    await expect(
+      readFile(daemonGatewayCatalogCacheFilePath(catalogRoot), 'utf8'),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  // CAN-9905 Run 4 (a): a daemon this app did not spawn (a CLI-started one
+  // the workspace-records lease keeps alive) offers the catalog only to the
+  // launching desktop's proven peer. Main adopts its owner credential once,
+  // bounded, and a fresh handshake then proves the peer. Until then nothing
+  // is leased, so the CLI daemon's idle grace is never reset by a probe.
+  function surviving(): {
+    adopted: boolean;
+    gets: { reprobe: boolean }[];
+    leased: number;
+    release: () => void;
+  } {
+    const daemon = {
+      adopted: false,
+      gets: [] as { reprobe: boolean }[],
+      leased: 0,
+      release: (): void => {
+        mockCatalogConnections = undefined;
+      },
+    };
+    mockCatalogConnections = {
+      get: (
+        _caller: unknown,
+        _owner: AbortSignal,
+        options?: {
+          reprobe?: boolean;
+          acceptClient?: (client: object) => boolean;
+        },
+      ): Promise<object> => {
+        daemon.gets.push({ reprobe: options?.reprobe === true });
+        const client = {
+          manifest: { has: (): boolean => daemon.adopted },
+          signal: new AbortController().signal,
+          query: (): Promise<CoreModelGatewayCatalogState> =>
+            Promise.resolve(state('cli-daemon', 1, 'ready', 'Adopted')),
+          instruction: (): Promise<unknown> =>
+            Promise.reject(new Error('unused')),
+          openStream: (): Promise<object> =>
+            Promise.resolve({
+              onFrame: (): (() => void) => (): void => undefined,
+              close: (): void => undefined,
+            }),
+        };
+        if (options?.acceptClient && !options.acceptClient(client))
+          return Promise.reject(electronDaemonRefusal());
+        daemon.leased += 1;
+        return Promise.resolve({ client });
+      },
+    };
+    return daemon;
+  }
+
+  function routeFollower(
+    applied: AiGatewayModelCatalogResponse[],
+  ): ReturnType<typeof createAiGatewayModelCatalogFollower> {
+    return createAiGatewayModelCatalogFollower({
+      route: gatewayCatalogDaemonRoute,
+      serverOrigin: ORIGIN,
+      brandApiNamespace: NAMESPACE,
+      onCatalog: (next) => void applied.push(next),
+    });
+  }
+
+  it('adopts a surviving daemon that does not offer the catalog, then serves it after one reprobe', async () => {
+    const daemon = surviving();
+    mockAdoptOwner.mockImplementation(() => {
+      daemon.adopted = true;
+      return Promise.resolve({});
+    });
+    const applied: AiGatewayModelCatalogResponse[] = [];
+    const main = routeFollower(applied);
+    try {
+      main.start();
+      await until(() => main.getStatus() === 'ready', 'the adopted catalog');
+      expect(mockAdoptOwner).toHaveBeenCalledTimes(1);
+      expect(mockAdoptOwner).toHaveBeenCalledWith({ reprobe: true });
+      expect(daemon.gets.slice(0, 2)).toEqual([
+        { reprobe: false },
+        { reprobe: true },
+      ]);
+      expect(labels(applied)).toEqual(['Adopted']);
+    } finally {
+      main.dispose();
+      daemon.release();
+      mockAdoptOwner.mockReset();
+    }
+  });
+
+  it('never leases a daemon that still lacks the catalog after a refused adoption, and backs off through Retry for the full idle grace', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const daemon = surviving();
+    mockAdoptOwner.mockImplementation(() =>
+      Promise.reject(new Error('another app still owns it')),
+    );
+    const main = routeFollower([]);
+    try {
+      main.start();
+      await until(() => main.getStatus() === 'failed', 'unsupported daemon');
+      expect(mockAdoptOwner).toHaveBeenCalledTimes(1);
+      expect(daemon.gets).toHaveLength(1);
+      await jest.advanceTimersByTimeAsync(29_999);
+      await main.retry();
+      await settle();
+      expect(daemon.gets).toHaveLength(1);
+      await jest.advanceTimersByTimeAsync(30_001);
+      await until(() => daemon.gets.length > 1, 'lease-free probe');
+      expect(daemon.leased).toBe(0);
+    } finally {
+      main.dispose();
+      daemon.release();
+      mockAdoptOwner.mockReset();
+    }
+  });
+
+  it('an adoption that completes after its bound reattaches at once instead of waiting out the back-off', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const daemon = surviving();
+    const adoption = Promise.withResolvers<unknown>();
+    mockAdoptOwner.mockImplementation(() => adoption.promise);
+    const applied: AiGatewayModelCatalogResponse[] = [];
+    const main = routeFollower(applied);
+    // Past the route's back-off an earlier case left on the fake clock.
+    await jest.advanceTimersByTimeAsync(5 * 60_000);
+    try {
+      main.start();
+      await until(() => mockAdoptOwner.mock.calls.length === 1, 'adoption');
+      await jest.advanceTimersByTimeAsync(5_000);
+      await until(() => main.getStatus() === 'failed', 'the bounded wait');
+      expect(daemon.leased).toBe(0);
+      daemon.adopted = true;
+      adoption.resolve({});
+      await until(() => main.getStatus() === 'ready', 'the late adoption');
+      expect(labels(applied)).toEqual(['Adopted']);
+    } finally {
+      main.dispose();
+      daemon.release();
+      mockAdoptOwner.mockReset();
+    }
+  });
+
+  it("a daemon serving another server's catalog is not applied and shows no failure", async () => {
+    const applied: AiGatewayModelCatalogResponse[] = [];
+    const manual = manualRoute(() => state('a', 1, 'ready', 'Elsewhere'));
+    const main = createAiGatewayModelCatalogFollower({
+      serverOrigin: ORIGIN,
+      brandApiNamespace: NAMESPACE,
+      cacheFilePath: daemonGatewayCatalogCacheFilePath(catalogRoot),
+      route: manual.route,
+      onCatalog: (next) => {
+        applied.push(next);
+      },
+    });
+    main.start();
+    manual.handlers().onItem({
+      ...state('a', 1, 'ready', 'Elsewhere'),
+      source: {
+        serverOrigin: 'https://staging.example.test',
+        brandApiNamespace: NAMESPACE,
+      },
+    });
+    await settle();
+    manual.handlers().onUnavailable();
+    expect(applied).toEqual([]);
+    expect(main.getStatus()).toBeUndefined();
+    main.dispose();
+  });
+
+  it('a state from a new daemon instance applies, an older revision of the same one does not', async () => {
+    const applied: AiGatewayModelCatalogResponse[] = [];
+    const manual = manualRoute(() => state('a', 0, 'loading', null));
+    const main = createAiGatewayModelCatalogFollower({
+      serverOrigin: ORIGIN,
+      brandApiNamespace: NAMESPACE,
+      cacheFilePath: daemonGatewayCatalogCacheFilePath(catalogRoot),
+      route: manual.route,
+      onCatalog: (next) => {
+        applied.push(next);
+      },
+    });
+    main.start();
+    // Each carries a different catalog, so only the revision order can
+    // keep the late one out.
+    manual.handlers().onItem(state('a', 2, 'ready', 'A2'));
+    manual.handlers().onItem(state('a', 1, 'ready', 'A1 late'));
+    manual.handlers().onItem(state('b', 1, 'ready', 'B1'));
+    await until(() => applied.length >= 2, 'both catalogs');
+    await settle();
+    expect(labels(applied)).toEqual(['A2', 'B1']);
+    main.dispose();
   });
 });

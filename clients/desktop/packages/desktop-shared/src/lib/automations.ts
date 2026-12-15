@@ -925,6 +925,9 @@ export function validateAutomationActionForWrite(
 ): string | null {
   const actionError = validateAutomationAction(action);
   if (actionError) return actionError;
+  // CAN-10174: only main marks a check its Bot's setting created.
+  if (isPlainObject(action) && action.usageResumeArmedBy !== undefined)
+    return 'Only the app can mark a usage check as armed by a Bot setting.';
   if (
     isPlainObject(action) &&
     action.type === 'worktree_pipeline' &&

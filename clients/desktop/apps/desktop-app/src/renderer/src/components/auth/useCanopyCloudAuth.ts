@@ -1,8 +1,11 @@
+import { accountSignInStepSignsIn } from '@canopy/protocol/canopy-server/desktop-sign-in';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   CanopyCloudAccountPublicState,
+  CanopyCloudSignInRequest,
   CanopyServerStatus,
 } from '@canopy/desktop-shared/types';
+import type { AccountSignInStepOutcome } from '@canopy/ui-app/account-sign-in';
 import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { isGuestAccount } from '@canopy/desktop-shared/lib/guest-account';
@@ -197,7 +200,15 @@ export interface UseCanopyCloudAuthResult {
   /** A user-initiated connection has not yet notified its host. */
   connectCompletionPending: boolean;
   handleStartOAuthLogin: () => Promise<void>;
-  handleCancelOAuthLogin: () => Promise<void>;
+  /** One in-app account screen step (CAN-10018). */
+  runSignInStep: (
+    request: CanopyCloudSignInRequest,
+  ) => Promise<AccountSignInStepOutcome>;
+  /**
+   * Cancels the live sign-in attempt. Resolves `false` when no attempt is
+   * live, so a caller can end other waiting state itself.
+   */
+  handleCancelOAuthLogin: () => Promise<boolean>;
   handleDisconnect: () => Promise<void>;
   handleSubmitApiKey: () => Promise<void>;
   /**
@@ -1024,58 +1035,78 @@ export function useCanopyCloudAuth({
     }
   }, []);
 
-  const handleStartOAuthLogin = useCallback(async (): Promise<void> => {
-    // The state flag updates after render, so the ref also closes the small
-    // same-tick window in which two callers could both start a login.
-    if (
-      !storageAvailableRef.current ||
-      activeOauthAttemptRef.current !== null ||
-      oauthPending ||
-      disconnecting ||
-      apiKeyWriteInFlightRef.current !== null
-    ) {
-      return;
-    }
-    const attempt = oauthAttemptSequenceRef.current + 1;
-    oauthAttemptSequenceRef.current = attempt;
-    activeOauthAttemptRef.current = attempt;
-    oauthCancelRequestedAttemptRef.current = null;
-    storageRetryActionRef.current = null;
-    setOauthPending(true);
-    setErrorMessage(null);
-    setSuccessMessage(null);
-    // A manual key currently in storage/input is being superseded by OAuth.
-    const prior = accountRef.current;
-    const upgradingGuest = isGuestAccount(prior);
-    cancelPendingApiKeySave();
-    const replacingManual =
-      !upgradingGuest && isManualOrLegacyCloudCredential(prior);
-    try {
-      const result = await window.api.startCanopyCloudOAuthLogin();
-      if (activeOauthAttemptRef.current !== attempt) return;
-      if (!mountedRef.current) {
-        if (!describeCanopyCloudStatus(result.status, result.account)) {
-          window.dispatchEvent(new Event(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT));
-          announceConnectSuccess(
-            'oauth',
-            result.account,
-            replacingManual,
-            upgradingGuest,
-            result.guestDataMerged,
-          );
-        }
-        return;
+  /**
+   * Runs one sign-in step through desktop main (CAN-10018): the legacy
+   * browser login, an in-app provider login, an email step, or the second
+   * factor. A step that signs in is handled exactly like the browser login
+   * always was (account state, announcement, replaced-key notice); every other
+   * outcome is returned for the account screen to act on.
+   */
+  const runSignInStep = useCallback(
+    async (
+      request: CanopyCloudSignInRequest,
+    ): Promise<AccountSignInStepOutcome> => {
+      // The state flag updates after render, so the ref also closes the small
+      // same-tick window in which two callers could both start a login.
+      if (
+        !storageAvailableRef.current ||
+        activeOauthAttemptRef.current !== null ||
+        disconnecting ||
+        apiKeyWriteInFlightRef.current !== null
+      ) {
+        return { outcome: 'cancelled' };
       }
-      storageRetryActionRef.current = result.account.secureStorageFailure
-        ? 'oauth'
-        : null;
-      const failure = describeCanopyCloudStatus(result.status, result.account);
-      setSecureStorageFailure(result.account.secureStorageFailure ?? null);
-      setAccount(result.account);
-      hasApiKeyRef.current = result.account.hasApiKey;
-      if (failure) {
-        setErrorMessage(failure.message);
-      } else {
+      const attempt = oauthAttemptSequenceRef.current + 1;
+      oauthAttemptSequenceRef.current = attempt;
+      activeOauthAttemptRef.current = attempt;
+      oauthCancelRequestedAttemptRef.current = null;
+      storageRetryActionRef.current = null;
+      setOauthPending(true);
+      setErrorMessage(null);
+      setSuccessMessage(null);
+      // A manual key currently in storage/input is being superseded by OAuth.
+      const prior = accountRef.current;
+      const upgradingGuest = isGuestAccount(prior);
+      // Only a step that can sign in supersedes a pending key save.
+      if (accountSignInStepSignsIn(request)) cancelPendingApiKeySave();
+      const replacingManual =
+        !upgradingGuest && isManualOrLegacyCloudCredential(prior);
+      try {
+        const result = await window.api.canopyCloudSignInStep(request);
+        if (activeOauthAttemptRef.current !== attempt) {
+          return { outcome: 'cancelled' };
+        }
+        if (result.outcome !== 'signed_in') {
+          return result;
+        }
+        if (!mountedRef.current) {
+          if (!describeCanopyCloudStatus(result.status, result.account)) {
+            window.dispatchEvent(new Event(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT));
+            announceConnectSuccess(
+              'oauth',
+              result.account,
+              replacingManual,
+              upgradingGuest,
+              result.guestDataMerged,
+            );
+          }
+          return { outcome: 'signed_in' };
+        }
+        storageRetryActionRef.current = result.account.secureStorageFailure
+          ? 'oauth'
+          : null;
+        const failure = describeCanopyCloudStatus(
+          result.status,
+          result.account,
+        );
+        setSecureStorageFailure(result.account.secureStorageFailure ?? null);
+        setAccount(result.account);
+        hasApiKeyRef.current = result.account.hasApiKey;
+        if (failure) {
+          // The caller shows it: the legacy pane through `errorMessage`
+          // (handleStartOAuthLogin), the account screen beside the method.
+          return { outcome: 'failed', message: failure.message };
+        }
         pendingApiKeyFlushRef.current = false;
         setApiKeyInput('');
         if (replacingManual) {
@@ -1091,49 +1122,55 @@ export function useCanopyCloudAuth({
           upgradingGuest,
           result.guestDataMerged,
         );
-      }
-    } catch (error: unknown) {
-      // A cancellation, including a sign-in replaced from another surface,
-      // shows nothing; `finally` still clears the pending state (CAN-6895).
-      const failure = describeSignInFailure(
-        error,
-        `Couldn't finish logging in to ${cloudName}.`,
-      );
-      if (
-        !failure.cancelled &&
-        mountedRef.current &&
-        activeOauthAttemptRef.current === attempt &&
-        oauthCancelRequestedAttemptRef.current !== attempt
-      ) {
-        setErrorMessage(failure.message);
-      }
-    } finally {
-      if (activeOauthAttemptRef.current === attempt) {
-        activeOauthAttemptRef.current = null;
+        return { outcome: 'signed_in' };
+      } catch (error: unknown) {
+        // A cancellation, including a sign-in replaced from another surface,
+        // shows nothing; `finally` still clears the pending state (CAN-6895).
+        const failure = describeSignInFailure(
+          error,
+          `Couldn't finish logging in to ${cloudName}.`,
+        );
         if (
-          mountedRef.current &&
+          failure.cancelled ||
+          !mountedRef.current ||
+          activeOauthAttemptRef.current !== attempt ||
           oauthCancelRequestedAttemptRef.current === attempt
         ) {
-          setErrorMessage(null);
+          return { outcome: 'cancelled' };
         }
-        // The request has settled, whether or not the surface is on screen: a
-        // hidden Settings page keeps this state, and is shown again with it.
-        setOauthPending(false);
-        if (oauthCancelRequestedAttemptRef.current === attempt) {
-          oauthCancelRequestedAttemptRef.current = null;
-        }
-        if (oauthCancelInFlightAttemptRef.current === attempt) {
-          oauthCancelInFlightAttemptRef.current = null;
+        return { outcome: 'failed', message: failure.message };
+      } finally {
+        if (activeOauthAttemptRef.current === attempt) {
+          activeOauthAttemptRef.current = null;
+          if (
+            mountedRef.current &&
+            oauthCancelRequestedAttemptRef.current === attempt
+          ) {
+            setErrorMessage(null);
+          }
+          // The request has settled, whether or not the surface is on screen:
+          // a hidden Settings page keeps this state, and is shown again with
+          // it.
+          setOauthPending(false);
+          if (oauthCancelRequestedAttemptRef.current === attempt) {
+            oauthCancelRequestedAttemptRef.current = null;
+          }
+          if (oauthCancelInFlightAttemptRef.current === attempt) {
+            oauthCancelInFlightAttemptRef.current = null;
+          }
         }
       }
+    },
+    [announceConnectSuccess, cloudName, disconnecting, cancelPendingApiKeySave],
+  );
+
+  const handleStartOAuthLogin = useCallback(async (): Promise<void> => {
+    if (oauthPending) return;
+    const outcome = await runSignInStep({ method: 'browser' });
+    if (outcome.outcome === 'failed' && mountedRef.current) {
+      setErrorMessage(outcome.message);
     }
-  }, [
-    announceConnectSuccess,
-    cloudName,
-    oauthPending,
-    disconnecting,
-    cancelPendingApiKeySave,
-  ]);
+  }, [oauthPending, runSignInStep]);
 
   const handleDisconnect = useCallback(async (): Promise<void> => {
     if (disconnecting) return;
@@ -1218,11 +1255,10 @@ export function useCanopyCloudAuth({
     }
   }, [cancelPendingApiKeySave]);
 
-  const handleCancelOAuthLogin = useCallback(async (): Promise<void> => {
+  const handleCancelOAuthLogin = useCallback(async (): Promise<boolean> => {
     const attempt = activeOauthAttemptRef.current;
-    if (attempt === null || oauthCancelInFlightAttemptRef.current === attempt) {
-      return;
-    }
+    if (attempt === null) return false;
+    if (oauthCancelInFlightAttemptRef.current === attempt) return true;
     oauthCancelInFlightAttemptRef.current = attempt;
     oauthCancelRequestedAttemptRef.current = attempt;
     setErrorMessage(null);
@@ -1240,6 +1276,7 @@ export function useCanopyCloudAuth({
         oauthCancelInFlightAttemptRef.current = null;
       }
     }
+    return true;
   }, []);
 
   const retrySecureStorage = useCallback(async (): Promise<void> => {
@@ -1323,6 +1360,7 @@ export function useCanopyCloudAuth({
     connected,
     connectCompletionPending: pendingConnectSuccess !== null,
     handleStartOAuthLogin,
+    runSignInStep,
     handleCancelOAuthLogin,
     handleDisconnect,
     handleSubmitApiKey,

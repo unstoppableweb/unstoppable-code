@@ -36,6 +36,11 @@ export function runWithGitAttributeSources<T>(
   );
 }
 
+/** Whether the caller runs inside a {@link runWithGitAttributeSources} scope. */
+export function hasGitAttributeSources(): boolean {
+  return attributeSourceStorage.getStore() !== undefined;
+}
+
 function isWorktreeAdd(args: readonly string[]): boolean {
   const index = args.indexOf('worktree');
   return index >= 0 && args[index + 1] === 'add';

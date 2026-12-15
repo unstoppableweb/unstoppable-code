@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import { RECENT_STEP_COUNT } from '@canopy/protocol/chat-detail';
+import { isAgentDelegationCardData } from '@canopy/protocol/delegation';
 import {
   classifyTurnStepOutcome,
   type RemoteControlChatMessage,
@@ -8,10 +9,10 @@ import {
 } from '@canopy/protocol/remote-control/shell';
 import {
   describeCleanRun,
-  settledCleanRunSteps,
   getToolDisplayFamily,
   groupCleanSteps,
   isAskUserQuestionToolName,
+  liveThinkingActivity,
   liveToolCallActivity,
   NO_TOOL_APPROVAL_WAIT,
   readToolCallResult,
@@ -225,8 +226,6 @@ export function stepParts(
 export function describeCleanTurnSteps(
   segment: Extract<CleanTurnSegment, { kind: 'steps' }>,
   evidence?: TurnOutcomeEvidence,
-  /** Count only the steps already done (a running turn's Compact line). */
-  settledOnly = false,
 ): {
   label: string;
   failed: number;
@@ -267,9 +266,7 @@ export function describeCleanTurnSteps(
             'interrupted'),
     };
   });
-  const { label, failed, blocked, interrupted, kind } = describeCleanRun(
-    settledOnly ? settledCleanRunSteps(steps) : steps,
-  );
+  const { label, failed, blocked, interrupted, kind } = describeCleanRun(steps);
   return {
     label,
     failed,
@@ -279,7 +276,7 @@ export function describeCleanTurnSteps(
   };
 }
 
-const THINKING = { label: 'Thinking', icon: null, showWhenUngrouped: true };
+const THINKING = { ...liveThinkingActivity(), showWhenUngrouped: true };
 
 /**
  * What the running turn does now, from the last step of its live run. A call
@@ -291,7 +288,7 @@ export function cleanLiveActivity(
   approvalWait: ToolApprovalWait = NO_TOOL_APPROVAL_WAIT,
 ): ChatToolStepLive {
   const thinking = workingLabel
-    ? { label: workingLabel, icon: null, showWhenUngrouped: true }
+    ? { ...liveThinkingActivity(workingLabel), showWhenUngrouped: true }
     : THINKING;
   if (!segment) return thinking;
   const parts = stepParts(segment);
@@ -310,8 +307,14 @@ export function cleanLiveActivity(
       approvalWait,
     );
   }
-  if (last.kind === 'agent' && data.result === undefined) {
+  if (
+    last.kind === 'agent' &&
+    data.result === undefined &&
+    !managedHelperSettled(data)
+  ) {
+    const id = agentActivityId(data);
     return {
+      ...(id === undefined ? {} : { id }),
       label:
         typeof data.description === 'string' && data.description !== '' ? (
           <span className={REPLAY_BLOCK_CLASS}>{data.description}</span>
@@ -324,6 +327,32 @@ export function cleanLiveActivity(
   return last.kind === 'thinking'
     ? { ...thinking, showWhenUngrouped: false }
     : thinking;
+}
+
+/**
+ * What names a running helper on the live line, so its words are held like
+ * any call's: a native helper's tool use, a Codex helper's spawn call, or a
+ * managed helper's delegation.
+ */
+function agentActivityId(data: Record<string, unknown>): string | undefined {
+  if (typeof data.toolUseId === 'string') return data.toolUseId;
+  if (typeof data.callId === 'string') return data.callId;
+  if (isAgentDelegationCardData(data.delegation))
+    return data.delegation.delegationId;
+  return undefined;
+}
+
+/**
+ * Whether a managed helper has finished. Its card keeps no `result`: the
+ * delegation carries the status instead, so a finished one would otherwise
+ * read as running and hold the next call's words.
+ */
+function managedHelperSettled(data: Record<string, unknown>): boolean {
+  return (
+    isAgentDelegationCardData(data.delegation) &&
+    data.delegation.status !== 'pending' &&
+    data.delegation.status !== 'running'
+  );
 }
 
 type CleanStepsSegment = Extract<CleanTurnSegment, { kind: 'steps' }>;

@@ -127,6 +127,8 @@ export type FileAnnotationsStateRead =
        * built on it drops them.
        */
       unreadableEntries: number;
+      /** The version the file holds; 1 before the first write. */
+      storedVersion: FileAnnotationsStateVersion;
     }
   | { kind: 'damaged' };
 
@@ -144,6 +146,7 @@ export function readFileAnnotationsState(
       kind: 'ok',
       state: { version: 1, files: [] },
       unreadableEntries: 0,
+      storedVersion: 1,
     };
   let value: unknown;
   try {
@@ -165,7 +168,12 @@ export function readFileAnnotationsState(
     unreadableEntries += read.unreadableEntries;
     if (read.document) files.push(read.document);
   }
-  return { kind: 'ok', state: { version: 1, files }, unreadableEntries };
+  return {
+    kind: 'ok',
+    state: { version: 1, files },
+    unreadableEntries,
+    storedVersion: value.version === 1 ? 1 : newest,
+  };
 }
 
 /**

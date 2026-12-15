@@ -42,10 +42,12 @@ import { useEffect, useMemo, useState, type JSX, type ReactNode } from 'react';
 import type { PanelTabModel } from '@canopy/ui-shared/panels';
 import {
   PANEL_TAB_BUSY_ATTRIBUTE,
+  PanelChatTabAttentionGlyph,
   PanelChatTabBackgroundGlyph,
   PanelChatTabQuestionMarker,
   PanelFillChatTabGlyph,
   PANEL_TAB_UNREAD_ATTRIBUTE,
+  usePanelTabPosition,
   usePanelTabStyle,
 } from '@canopy/ui-shared/components/panels';
 import {
@@ -421,26 +423,31 @@ function showsBackgroundGlyph(state: {
 }
 
 /**
- * True while a fill tab's unread state shows only on its background glyph.
- * The tab bar hides the glyph's slot from assistive technology, so the label
- * names the state instead of the right-hand dot.
+ * The states a fill tab shows only on its leading glyph, spoken after its
+ * title: the tab bar hides that slot from assistive technology. A classic
+ * tab names its question in its trailing content instead.
  */
-function useUnreadOnBackgroundGlyph(chatTabId: string): boolean {
+function useFillLeadingGlyphStatus(chatTabId: string): string | null {
   const tab = useBoundChatTab(chatTabId);
-  const background = useBoundChatBackgroundWork(chatTabId);
   const awaitingApproval = useAwaitingApproval(tab);
   const awaitingToolApproval = useAwaitingToolApproval(tab);
   const awaitingQuestion = useAwaitingQuestion(chatTabId);
-  return (
-    usePanelTabStyle() === 'fill' &&
-    tab?.unread === true &&
-    showsBackgroundGlyph({
-      backgroundTasks: background.tasks,
-      streaming: tab.status === 'streaming',
-      awaitingUser:
-        awaitingApproval || awaitingToolApproval || awaitingQuestion,
-    })
-  );
+  const fillTabs = usePanelTabStyle() === 'fill';
+  if (!fillTabs || tab === undefined) return null;
+  const awaitingUser =
+    awaitingQuestion || awaitingToolApproval || awaitingApproval;
+  const states = [
+    // The spinner shows while the turn streams, unless a needs-input dot
+    // outranks it.
+    tab.status === 'streaming' && !awaitingUser ? 'running' : null,
+    awaitingQuestion ? 'question waiting' : null,
+    !awaitingQuestion && awaitingToolApproval ? 'approval needed' : null,
+    !awaitingQuestion && !awaitingToolApproval && awaitingApproval
+      ? 'plan waiting for review'
+      : null,
+    tab.unread === true ? 'unread' : null,
+  ].filter((state) => state !== null);
+  return states.length > 0 ? states.join(', ') : null;
 }
 
 /** ChatTabBar's default-model fallback for the provider logo. */
@@ -478,16 +485,19 @@ function ChatPanelTabLeadingContent({
     primaryBot !== null && tab !== undefined && tab.role === 'primary'
       ? primaryBot.glyph
       : null;
-  // A `fill` tab bar (early access) shows the states on the tab's right.
-  // Read from the bar itself: a collapsed group's icon strip has no right
-  // side, so it keeps the classic icon states.
+  // Every chat state shows in this one leading slot, in both tab styles: a
+  // fill tab draws its needs-input states as dots, a classic tab as glyphs.
+  // Read the style from the bar itself: a collapsed group's icon strip keeps
+  // the classic glyphs.
   const fillTabs = usePanelTabStyle() === 'fill';
+  const tabPosition = usePanelTabPosition();
   const unread = tab?.unread === true;
   const unreadProps = unread
     ? {
         'aria-label': 'Unread chat tab',
         'data-testid': `panel-tab-unread-${chatTabId}`,
-        'data-unread': true,
+        // The tab bar reads it to dot ⌄ while this tab is out of view.
+        [PANEL_TAB_UNREAD_ATTRIBUTE]: true,
         title: 'Unread chat tab',
       }
     : {};
@@ -499,17 +509,40 @@ function ChatPanelTabLeadingContent({
       </span>
     );
   }
-  if (!fillTabs && awaitingQuestion) {
-    // A waiting question outranks every other state, working included: the
-    // turn may still stream while it waits, and the user is what it needs.
+  // Waiting on the user outranks every other state, working included: the
+  // turn may still stream while it waits, and the user is what it needs. A
+  // fill tab shows one orange needs-input dot for a question, a tool approval
+  // or a plan review, as the sidebar row does.
+  if (
+    fillTabs &&
+    (awaitingQuestion || awaitingToolApproval || awaitingApproval)
+  ) {
+    const label = awaitingQuestion
+      ? 'Question waiting'
+      : awaitingToolApproval
+        ? 'Approval needed'
+        : 'Plan waiting for review';
+    return (
+      <PanelChatTabAttentionGlyph
+        label={label}
+        data-testid={
+          awaitingQuestion
+            ? `panel-tab-question-${chatTabId}`
+            : awaitingToolApproval
+              ? `panel-tab-tool-approval-${chatTabId}`
+              : `panel-tab-plan-review-${chatTabId}`
+        }
+        {...unreadProps}
+      />
+    );
+  }
+  if (awaitingQuestion) {
     return (
       <span className="inline-flex shrink-0 items-center" {...unreadProps}>
         <PanelChatTabQuestionMarker chatId={chatTabId} />
       </span>
     );
   }
-  // Fill tabs show the question on their right, so the slot keeps the
-  // chat icon rather than a busy spinner.
   if (
     showsBackgroundGlyph({
       backgroundTasks: background.tasks,
@@ -541,7 +574,8 @@ function ChatPanelTabLeadingContent({
     // classic tab also keeps this spinner visible on hover, where it would
     // otherwise hide the leading icon and reveal the close button in that
     // slot, erasing the only signal that the tab is working.
-    if (fillTabs) return <PanelFillChatTabGlyph busy {...unreadProps} />;
+    if (fillTabs)
+      return <PanelFillChatTabGlyph busy unread={unread} {...unreadProps} />;
     return (
       <span
         className="inline-flex shrink-0 items-center"
@@ -558,7 +592,7 @@ function ChatPanelTabLeadingContent({
       </span>
     );
   }
-  if (!fillTabs && awaitingApproval) {
+  if (awaitingApproval) {
     return (
       <span className="inline-flex shrink-0 items-center" {...unreadProps}>
         <PlanModeIcon
@@ -568,7 +602,7 @@ function ChatPanelTabLeadingContent({
       </span>
     );
   }
-  if (!fillTabs && awaitingToolApproval) {
+  if (awaitingToolApproval) {
     // The sidebar dot only says this worktree needs input; this says which
     // tab, so landing here is not a hunt through the strip. Orange matches
     // the row's needs-input dot rather than the blue plan-review glyph.
@@ -584,6 +618,11 @@ function ChatPanelTabLeadingContent({
       </span>
     );
   }
+  // A fill tab shows unread on its left: the blue dot takes the icon's
+  // place, a Bot's glyph included, so the tab keeps one status mark there.
+  if (fillTabs && unread) {
+    return <PanelFillChatTabGlyph busy={false} unread {...unreadProps} />;
+  }
   if (primaryGlyph !== null) {
     return (
       <span
@@ -595,14 +634,19 @@ function ChatPanelTabLeadingContent({
       </span>
     );
   }
-  // Fill tabs (early access) show one chat icon on every chat tab instead of
-  // a provider glyph per tab.
-  if (fillTabs) {
+  // Fill tabs (early access) number their chats by place in the strip
+  // instead of repeating the provider glyph on every tab.
+  if (fillTabs && tabPosition !== null) {
     return <PanelFillChatTabGlyph busy={false} {...unreadProps} />;
   }
   const provider = resolveChatTabProvider(tab, defaultWorktreeModel);
   // Classic tabs color the glyph: status-amber is their unread indicator.
-  const glyphClassName = `shrink-0 ${unread ? OPERATIONAL_STATUS_COLORS.unread.foreground : 'fg-secondary'}`;
+  // Fill tabs show unread, plan review, and tool approval in this slot
+  // above, so the glyph inherits the tab's ink: secondary at rest, primary
+  // when the tab is selected or hovered.
+  const glyphClassName = fillTabs
+    ? 'shrink-0'
+    : `shrink-0 ${unread ? OPERATIONAL_STATUS_COLORS.unread.foreground : 'fg-secondary'}`;
   return (
     <span
       className="inline-flex shrink-0 items-center"
@@ -614,7 +658,7 @@ function ChatPanelTabLeadingContent({
         <ModelProviderIcon
           provider={provider}
           size="xs"
-          tone={unread ? 'unread' : 'secondary'}
+          tone={fillTabs ? 'inherit' : unread ? 'unread' : 'secondary'}
           className="shrink-0"
         />
       ) : (
@@ -905,7 +949,7 @@ function BoundChatTabLabel({
 }): JSX.Element {
   const tab = useBoundChatTab(tabId);
   const earlierPrimary = useEarlierPrimaryProvider(tabId);
-  const unreadOnGlyph = useUnreadOnBackgroundGlyph(tabId);
+  const glyphStatus = useFillLeadingGlyphStatus(tabId);
   // ChatTabBar parity: chats prefer a custom name, then the generated
   // description; file tabs always show their (uniquely suffixed) title.
   const label =
@@ -920,7 +964,9 @@ function BoundChatTabLabel({
   ) : (
     <>
       <span className={POSTHOG_REPLAY_MASK_CLASS}>{label}</span>
-      {unreadOnGlyph ? <span className="sr-only">, unread</span> : null}
+      {glyphStatus !== null ? (
+        <span className="sr-only">, {glyphStatus}</span>
+      ) : null}
     </>
   );
 }
@@ -1117,11 +1163,9 @@ function ClassicChatPanelTabTrailing({
 }
 
 /**
- * A fill tab shows every state indicator on its right, where the close button
- * appears on hover (the tab bar hides them while it shows the button): a
- * waiting question, plan review, tool approval, unread, and read-only. A
- * question outranks the other needs-input dots, so one indicator says what
- * the chat waits on. Unread moves left while the background glyph shows.
+ * A fill tab shows its chat states (question, plan review, tool approval,
+ * unread) on its leading glyph, so its right side keeps only the read-only
+ * lock, where the close button appears on hover.
  */
 function FillChatPanelTabTrailing({
   chatTabId,
@@ -1129,64 +1173,7 @@ function FillChatPanelTabTrailing({
   chatTabId: string;
 }): JSX.Element | null {
   const tab = useBoundChatTab(chatTabId);
-  const awaitingApproval = useAwaitingApproval(tab);
-  const awaitingToolApproval = useAwaitingToolApproval(tab);
-  const awaitingQuestion = useAwaitingQuestion(chatTabId);
-  const unreadOnGlyph = useUnreadOnBackgroundGlyph(chatTabId);
-  if (tab === undefined) {
-    return null;
-  }
-  // The background glyph on the left turns blue instead, so the tab keeps
-  // one status mark.
-  const unread = tab.unread === true && !unreadOnGlyph;
-  if (
-    !awaitingQuestion &&
-    !awaitingApproval &&
-    !awaitingToolApproval &&
-    !unread &&
-    tab.readOnly !== true
-  ) {
-    return null;
-  }
-  return (
-    <>
-      {/* Plan review and tool approval both wait on the user, so both show
-          the orange needs-input dot the sidebar row uses; one dot covers
-          either. */}
-      {awaitingQuestion ? null : awaitingToolApproval ? (
-        <span title="Approval needed" className="inline-flex shrink-0">
-          <Dot
-            tone="attention"
-            label="Approval needed"
-            data-testid={`panel-tab-tool-approval-${chatTabId}`}
-          />
-        </span>
-      ) : awaitingApproval ? (
-        <span title="Plan waiting for review" className="inline-flex shrink-0">
-          <Dot
-            tone="attention"
-            label="Plan waiting for review"
-            data-testid={`panel-tab-plan-review-${chatTabId}`}
-          />
-        </span>
-      ) : null}
-      {unread ? (
-        <span
-          title="Unread"
-          // The tab bar reads it to dot ⌄ while this tab is out of view.
-          {...{ [PANEL_TAB_UNREAD_ATTRIBUTE]: 'true' }}
-          className="inline-flex shrink-0"
-        >
-          <Dot
-            tone="unread"
-            label="Unread"
-            data-testid={`panel-tab-unread-dot-${chatTabId}`}
-          />
-        </span>
-      ) : null}
-      {tab.readOnly === true ? <ReadOnlyLockGlyph /> : null}
-    </>
-  );
+  return tab?.readOnly === true ? <ReadOnlyLockGlyph /> : null;
 }
 
 function FilePanelTabTrailing({
@@ -1383,23 +1370,14 @@ function ChatPanelTabQuestionDescription({
 }: {
   chatTabId: string;
 }): ReactNode {
-  return useAwaitingQuestion(chatTabId) ? 'Question waiting' : null;
-}
-
-/** Persistent fill-tab attention, outside the label that wraps away. */
-export function renderPanelTabAttention(tab: PanelTabModel): ReactNode {
-  const chatId = tab.kind === 'chat' ? tab.instance?.chatTabId : undefined;
-  return chatId ? <ChatPanelTabAttention chatTabId={chatId} /> : null;
-}
-
-function ChatPanelTabAttention({
-  chatTabId,
-}: {
-  chatTabId: string;
-}): ReactNode {
-  return useAwaitingQuestion(chatTabId) ? (
-    <PanelChatTabQuestionMarker chatId={chatTabId} />
-  ) : null;
+  const awaitingQuestion = useAwaitingQuestion(chatTabId);
+  // A pinned fill tab shows no label, so its status names every state its
+  // leading glyph shows, as the label's sr-only suffix does.
+  const glyphStatus = useFillLeadingGlyphStatus(chatTabId);
+  if (glyphStatus !== null) {
+    return glyphStatus.charAt(0).toUpperCase() + glyphStatus.slice(1);
+  }
+  return awaitingQuestion ? 'Question waiting' : null;
 }
 
 export { BrowserPanelTabFavicon as BrowserPanelTabIcon };

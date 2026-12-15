@@ -454,7 +454,7 @@ export const WorkStartToolCard = memo(function WorkStartToolCard({
     rows.push({ label: 'Project', value: projectName });
   }
   if (branch !== null && branch !== undefined && branch !== '') {
-    rows.push({ label: 'Branch', value: branch, mono: true });
+    rows.push({ label: 'Branch', value: branch });
   } else if (
     worktree !== undefined &&
     work.kind === 'workflow-run' &&
@@ -489,9 +489,6 @@ export const WorkStartToolCard = memo(function WorkStartToolCard({
         kind={kind}
         title={title}
         status={status}
-        {...(status === 'replied' && resultPosted && viewReply === null
-          ? { statusLabel: 'Replied ↓' }
-          : {})}
         rows={rows}
         unread={unread}
         {...(route !== null

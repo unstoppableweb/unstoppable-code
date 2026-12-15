@@ -18,6 +18,7 @@ import {
   readNativeRootIdentity,
 } from '@canopy/core-runtime/node';
 import { createRecordedWorkerGitHosts } from '@canopy/core-runtime/node/git';
+import { withGitHomeCheckouts } from './git-home-checkout';
 import type { CanopyFramedConnection } from '@canopy/core-transport';
 import { CANOPY_IN_PROCESS_WORKER_TARGET_ID } from '@canopy/protocol/canopy-core';
 import {
@@ -105,6 +106,14 @@ export async function startCanopyDaemonWorker(
   const disconnected = new Promise<void>((settle) => {
     disconnect = settle;
   });
+  const resolveScope = await createFilesystemScopeResolver({
+    canonicalDataRoot: dataRoot,
+    authorityId: handoff.authorityId,
+    targetId: CANOPY_IN_PROCESS_WORKER_TARGET_ID,
+    coworkManagedDirName: handoff.coworkManagedDirName,
+    paths: { join, resolve, isAbsolute, sep, basename },
+    rootIdentity: readNativeRootIdentity,
+  });
   const graph = createCanopyDaemonWorkerGraph({
     identity: {
       runtimeId: randomUUID(),
@@ -114,26 +123,27 @@ export async function startCanopyDaemonWorker(
     filesystem: {
       // The split qualifier has no Trash backend; trash requests fail closed.
       os,
-      resolveScope: await createFilesystemScopeResolver({
-        canonicalDataRoot: dataRoot,
-        authorityId: handoff.authorityId,
-        targetId: CANOPY_IN_PROCESS_WORKER_TARGET_ID,
-        coworkManagedDirName: handoff.coworkManagedDirName,
-        paths: { join, resolve, isAbsolute, sep, basename },
-        rootIdentity: readNativeRootIdentity,
-      }),
+      resolveScope,
       directoryInputs: inputs.directoryInputs,
       services: inputs.services,
     },
-    git: createRecordedWorkerGitHosts({
-      dataRoot,
-      authorityId: handoff.authorityId,
-      recordsTargetId: CANOPY_IN_PROCESS_WORKER_TARGET_ID,
-      os,
-      arch: process.arch,
-      git: inputs.git,
-      writes: inputs.writes,
-    }),
+    // CAN-9912 L6 (Ruling 13:58): Cowork and custom Bot homes revert here.
+    git: withGitHomeCheckouts(
+      createRecordedWorkerGitHosts({
+        dataRoot,
+        authorityId: handoff.authorityId,
+        recordsTargetId: CANOPY_IN_PROCESS_WORKER_TARGET_ID,
+        os,
+        arch: process.arch,
+        git: inputs.git,
+        writes: inputs.writes,
+      }),
+      {
+        dataRoot,
+        resolveScope,
+        coworkManagedDirName: handoff.coworkManagedDirName,
+      },
+    ),
   });
   const { executor } = graph;
   if (executor === null) throw new Error('Worker graph has no executor.');

@@ -32,8 +32,21 @@ export function createReadAloudApi(
   const invoke = (body: unknown): Promise<void> =>
     ipcRenderer.invoke(IPC_CHANNELS.voiceReadAloud, body);
   return {
-    start: ({ sessionId, sentences }) =>
-      invoke({ op: 'start', sessionId, sentences: [...sentences] }),
+    start: ({ sessionId, sentences, chat }) =>
+      invoke({
+        op: 'start',
+        sessionId,
+        sentences: [...sentences],
+        ...(chat
+          ? {
+              chat: {
+                projectId: chat.projectId,
+                worktreeId: chat.worktreeId,
+                chatId: chat.chatId,
+              },
+            }
+          : {}),
+      }),
     stop: (sessionId) => invoke({ op: 'stop', sessionId }),
     played: (sessionId) => invoke({ op: 'played', sessionId }),
     onEvent: (callback: (event: ReadAloudEvent) => void) => {

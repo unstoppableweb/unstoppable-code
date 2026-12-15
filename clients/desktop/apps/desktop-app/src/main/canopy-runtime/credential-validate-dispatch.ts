@@ -9,7 +9,7 @@ import {
   type CanopyCallerDescriptor,
   type CoreIntegrationCredentialValidateParams,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   captureCredentialForLegacyIpc,
   type CoreIntegrationDispatcher,
@@ -122,6 +122,10 @@ export async function validateModelGatewayCredentialForIpc(
     organizationId: field(input, 'organizationId'),
     baseUrl: field(input, 'baseUrl'),
     secret: field(input, 'apiKey'),
+    // The gateway in the owner's list, when the renderer names one.
+    ...(field(input, 'gatewayId') === undefined
+      ? {}
+      : { gatewayId: field(input, 'gatewayId') }),
   });
   if (!params.success) return legacy(input);
   return dispatchForLegacy(route, params.data, (dispatch) =>

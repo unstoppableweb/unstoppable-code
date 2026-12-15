@@ -29,7 +29,6 @@ import {
   useActivityCardStore,
 } from '@/stores/activityCardStore';
 import { usePanelPlacement } from '@/lib/panels/panel-placement-context';
-import { isSharedContainerViewerLayout } from '@/lib/panels/shared-container-viewer-layout';
 import { SharedActivityPanelAdapter } from './SharedActivityPanelAdapter';
 
 /**
@@ -83,8 +82,7 @@ export function ActivityCardToggle({
     isActivityCardOpen(state, worktreeKey),
   );
   const setCardShown = useActivityCardStore((state) => state.setCardShown);
-  // A shared container's viewer keeps the stacked Activity panel instead.
-  if (hostedChatTabId === null || isSharedContainerViewerLayout(worktreeKey)) {
+  if (hostedChatTabId === null) {
     return null;
   }
   return (

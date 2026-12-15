@@ -24,14 +24,15 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { expect } from '@playwright/test';
 import { closePanelTab } from './canopyApp.mjs';
+import { stubOpenDialog as stubElectronOpenDialog } from './helpers/nativeStubBridge.mjs';
 import { closeCanopy } from './launchCanopy.mjs';
 import {
   collectLeaves,
-  expandDefaultActivityRail,
   getLayout,
   SEEDED_CHAT_TAB_ID,
   seedPanelWorktree,
 } from './panelHarness.mjs';
+import { openActivitySectionTab } from './workflowRunsSection.mjs';
 import {
   buildTrackedPlan,
   dataModelDiffFor,
@@ -222,9 +223,8 @@ function writeDemoLayoutMode(userDataDir, mode) {
 
 /**
  * Seed `planSets` (`{ workspaceId, plans }`, each in that workspace's
- * demo-main worktree) and launch through `seedPanelWorktree()`. An Advanced
- * layout gets its activity rail expanded; a Minimal one keeps its seeded
- * (collapsed) Side Panel.
+ * demo-main worktree) and launch through `seedPanelWorktree()`. A Minimal
+ * layout keeps its seeded (collapsed) Side Panel.
  */
 async function launchWithPlans({
   planSets,
@@ -263,16 +263,13 @@ async function launchWithPlans({
     await closeCanopy(launched.electronApp, launched.userDataDir);
     throw seedError;
   }
-  if (layoutMode !== 'minimal') {
-    await expandDefaultActivityRail(launched.window);
-  }
   return launched;
 }
 
 /**
  * `seedPanelWorktree()` with `plans` seeded into the demo worktree before
- * launch, and the activity rail expanded so its group's chrome (and the
- * Plans section) is on screen. `chatTab` adds fields to the seeded chat tab;
+ * launch; {@link openPlansListTab} puts the Plans list on screen.
+ * `chatTab` adds fields to the seeded chat tab;
  * `layoutMode: 'minimal'` launches the worktree in a Minimal layout (its
  * Side Panel, which holds the activity section, stays collapsed);
  * `onBeforeLaunch({ userDataDir, workspaceIds })` seeds anything else.
@@ -330,19 +327,64 @@ export function dispatchAdvisorAction(electronApp, requestId, action) {
         return url !== 'about:blank' && !url.includes('surface=app-advisor');
       });
       if (!mainWindow) throw new Error('Main window not found');
-      ipcMain.removeHandler(responseChannel);
-      return new Promise((resolve, reject) => {
-        const timer = setTimeout(
-          () => reject(new Error('Timed out waiting for App Advisor tool')),
-          10_000,
-        );
-        ipcMain.handle(responseChannel, (_event, candidate) => {
-          if (candidate?.requestId !== request.requestId) return;
-          clearTimeout(timer);
-          resolve(candidate);
+      const b2Override = globalThis.__CANOPY_E2E_B2_OVERRIDE__;
+      const useB2 =
+        b2Override && typeof b2Override.overrideInvoke === 'function';
+      const original = useB2
+        ? null
+        : ipcMain._invokeHandlers?.get(responseChannel);
+      let restore = () => {};
+      try {
+        return await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            restore();
+            reject(new Error('Timed out waiting for App Advisor tool'));
+          }, 10_000);
+          const handleCandidate = (forward, event, candidate) => {
+            if (candidate?.requestId !== request.requestId) {
+              return typeof forward === 'function'
+                ? forward(event, candidate)
+                : undefined;
+            }
+            clearTimeout(timer);
+            restore();
+            resolve(candidate);
+            return undefined;
+          };
+          if (useB2) {
+            restore = b2Override.overrideInvoke(
+              responseChannel,
+              handleCandidate,
+            );
+          } else {
+            const wrapped = (event, candidate) =>
+              handleCandidate(original, event, candidate);
+            ipcMain.removeHandler(responseChannel);
+            ipcMain.handle(responseChannel, wrapped);
+            const installed = ipcMain._invokeHandlers?.get(responseChannel);
+            let restored = false;
+            restore = () => {
+              if (restored) return;
+              restored = true;
+              if (ipcMain._invokeHandlers?.get(responseChannel) === installed) {
+                ipcMain.removeHandler(responseChannel);
+                if (typeof original === 'function') {
+                  ipcMain.handle(responseChannel, original);
+                }
+              }
+            };
+          }
+          try {
+            mainWindow.webContents.send('app-advisor:tool-request', request);
+          } catch (error) {
+            clearTimeout(timer);
+            restore();
+            reject(error);
+          }
         });
-        mainWindow.webContents.send('app-advisor:tool-request', request);
-      });
+      } finally {
+        restore();
+      }
     },
     {
       kind: 'dispatch_action',
@@ -370,13 +412,7 @@ export async function planGroupOf(electronApp, window, planId, kind = 'plan') {
  * shot) instead of showing the native picker.
  */
 export function stubOpenDialog(electronApp, filePaths) {
-  return electronApp.evaluate(({ dialog }, paths) => {
-    const original = dialog.showOpenDialog;
-    dialog.showOpenDialog = async () => {
-      dialog.showOpenDialog = original;
-      return { canceled: false, filePaths: paths };
-    };
-  }, filePaths);
+  return stubElectronOpenDialog(electronApp, { filePaths, once: true });
 }
 
 /** The document panel content frame of `planId`. */
@@ -400,6 +436,11 @@ export async function openAddPanelMenu(page, groupId) {
   await expect(menu).toBeVisible();
   await expect(menu).toHaveAttribute('data-group-id', groupId);
   return menu;
+}
+
+/** Opens the Plans list as its own tab beside the chat; returns its content. */
+export function openPlansListTab(page) {
+  return openActivitySectionTab(page, 'plans');
 }
 
 /** Open Add Panel → Plans for `groupId`; returns the submenu locator. */

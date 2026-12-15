@@ -65,10 +65,12 @@ import {
   buildSessionKey,
   destroyAllSessions,
   getLiveBackgroundTasksForChat,
+} from '@canopy/core-runtime/node/agent/session';
+import {
   recordSessionEvent,
   registerSession,
-} from '../agents/session-manager';
-import type { AgentSession } from '../agents/types';
+} from '@canopy/desktop-shared/node/agent/session/session-manager';
+import type { AgentSession } from '@canopy/core-runtime/node/agent/session';
 import {
   requestChangedFilesRefresh,
   clearWorktreeActivity,
@@ -110,6 +112,10 @@ import {
   ELECTRON_DAEMON_DEFINITIONS,
   type ElectronDaemonClient,
 } from '../canopy-runtime/electron-daemon-host';
+import * as electronDaemonAccess from '../canopy-runtime/electron-daemon-access';
+import * as electronDaemonHealth from '../canopy-runtime/electron-daemon-health';
+import { resetDaemonWorktreeActivitySessionForTests } from '../lib/daemon-worktree-activity-route';
+import * as viewRedaction from '../agent-secrets/view-redaction';
 import { resolveRepository } from '../canopy-runtime/worker-git-adapter';
 import { FakeSender } from '../canopy-runtime/__tests__/daemon-files-route-harness';
 import { resolveWorktreeTargetIds } from '../lib/resolve-worktree';
@@ -124,6 +130,8 @@ import {
   registerWorkspaceTypes,
 } from '../lib/workspace-registry';
 import { diffScopeAdmitted } from '../lib/worktree-health';
+import * as mainGit from '../lib/git';
+import * as workflowRunReader from '../lib/workflow-run-reader';
 import {
   gitChangeSetReads,
   listUntrackedFilesStrict,
@@ -994,6 +1002,53 @@ describe('activity:read-chat-workflow-run (CAN-8572)', () => {
     return handler(event, request);
   };
   const localEvent = { sender: { id: 1 } };
+  /**
+   * A daemon that does not serve the transcript read (an earlier build):
+   * this computer's own path read stays main's in-process reader. The
+   * daemon's answer is proven in the CAN-9912 real-daemon golden.
+   */
+  const withUnservedTranscriptDaemon = async (
+    run: () => Promise<void>,
+  ): Promise<void> => {
+    resetDaemonWorktreeActivitySessionForTests();
+    const spies = [
+      jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+        .mockResolvedValue({
+          authorityId: 'authority-unserved',
+          canonicalDataRoot: fixture.dataDir,
+        }),
+      jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
+        .mockReturnValue({
+          get: () =>
+            Promise.resolve({
+              client: {
+                signal: new AbortController().signal,
+                manifest: { has: () => false },
+                query: jest.fn(),
+              },
+            }),
+        } as unknown as ReturnType<
+          typeof electronDaemonAccess.getElectronDaemonConnections
+        >),
+      jest
+        .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+        .mockReturnValue({
+          isLatched: () => false,
+          setConsumerEnabled: jest.fn(),
+          noteFallback: jest.fn(),
+        } as unknown as ReturnType<
+          typeof electronDaemonHealth.getElectronDaemonHealth
+        >),
+    ];
+    try {
+      await run();
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+      resetDaemonWorktreeActivitySessionForTests();
+    }
+  };
 
   it("reads an agent's transcript inside its own chat's run, by ids alone (CAN-9219)", async () => {
     seedAgentRun('wf_agent');
@@ -1106,9 +1161,11 @@ describe('activity:read-chat-workflow-run (CAN-8572)', () => {
       readAgentByPath({ transcriptDir: dir, agentId: 'a1' }, remoteEvent),
     ).resolves.toMatchObject({ lines: agentLines });
     // This computer keeps its path policy: the same non-run dir still reads.
-    await expect(
-      readAgentByPath({ transcriptDir: notRun, agentId: 'a1' }, localEvent),
-    ).resolves.toMatchObject({ lines: [agentLines[0]] });
+    await withUnservedTranscriptDaemon(async () => {
+      await expect(
+        readAgentByPath({ transcriptDir: notRun, agentId: 'a1' }, localEvent),
+      ).resolves.toMatchObject({ lines: [agentLines[0]] });
+    });
   });
 
   (process.platform === 'win32' ? it.skip : it)(
@@ -1116,9 +1173,11 @@ describe('activity:read-chat-workflow-run (CAN-8572)', () => {
     async () => {
       const dir = seedAgentRun('wf_agent-fifo');
       execFileSync('mkfifo', [join(dir, 'agent-pipe.jsonl')]);
-      await expect(
-        readAgentByPath({ transcriptDir: dir, agentId: 'pipe' }, localEvent),
-      ).resolves.toEqual({ lines: [], truncated: false });
+      await withUnservedTranscriptDaemon(async () => {
+        await expect(
+          readAgentByPath({ transcriptDir: dir, agentId: 'pipe' }, localEvent),
+        ).resolves.toEqual({ lines: [], truncated: false });
+      });
       await expect(
         readChatAgent(
           { ...CHAT, runId: 'wf_agent-fifo', agentId: 'pipe' },
@@ -3922,6 +3981,48 @@ it('classifies refused start-polling and full-read requests as input.not_accepte
 });
 
 describe('activity:file-diff', () => {
+  // This block tests main's in-process remote-pin and git-ignore diff semantics
+  // without a live daemon; daemon-routed equivalence runs in the daemon block below.
+  const activityRouteSpies: jest.SpyInstance[] = [];
+  beforeAll(() => {
+    resetDaemonWorktreeActivitySessionForTests();
+    activityRouteSpies.push(
+      jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+        .mockResolvedValue({
+          authorityId: 'in-process-test',
+          canonicalDataRoot: fixture.dataDir,
+        }),
+      jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
+        .mockReturnValue({
+          get: () =>
+            Promise.resolve({
+              client: {
+                signal: new AbortController().signal,
+                manifest: { has: () => false },
+                query: jest.fn(),
+              },
+            }),
+        } as unknown as ReturnType<
+          typeof electronDaemonAccess.getElectronDaemonConnections
+        >),
+      jest
+        .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+        .mockReturnValue({
+          isLatched: () => false,
+          setConsumerEnabled: jest.fn(),
+          noteFallback: jest.fn(),
+        } as unknown as ReturnType<
+          typeof electronDaemonHealth.getElectronDaemonHealth
+        >),
+    );
+  });
+  afterAll(() => {
+    for (const spy of activityRouteSpies.splice(0)) spy.mockRestore();
+    resetDaemonWorktreeActivitySessionForTests();
+  });
+
   // A remote controller never gets a git-ignored file (CAN-8685); this
   // computer's own windows still do.
   it('refuses a git-ignored file to a remote caller only', async () => {
@@ -4268,8 +4369,8 @@ it('refuses worker.git.diff.get revision 2 and an omitted base as capability_una
     };
     // Production's route (electron-daemon-git-access.ts) over the test daemon.
     const routeFor = (): DaemonGitRoute => createDesktopDaemonGitRoute(host);
-    // The production inputs on win32, which the host platform cannot select.
-    const windowsRoute = (): DaemonGitRoute =>
+    // The production inputs on an explicit platform (win32 or unknown host null).
+    const platformRoute = (platform: 'win32' | null): DaemonGitRoute =>
       createReachableDaemonGitRoute({
         inputs: {
           hostContext: host.hostContext,
@@ -4280,7 +4381,7 @@ it('refuses worker.git.diff.get revision 2 and an omitted base as capability_una
         createRoute: (inputs) =>
           createDaemonGitRoute({
             lifetime,
-            platform: 'win32',
+            platform,
             workspaceType: getWorkspaceType,
             resolveWorktreeTargetIds,
             diffScopeAdmitted,
@@ -4520,16 +4621,27 @@ it('refuses worker.git.diff.get revision 2 and an omitted base as capability_una
             await restore();
           }
         }
-        // Windows keeps the in-process read until CAN-4732.
+        // CAN-9905: Windows routes changed files through the daemon; an unknown
+        // host (platform: null) keeps the in-process read.
         asked.mockClear();
-        const windows = registerActivityGoldenHandlers(windowsRoute());
+        const windows = registerActivityGoldenHandlers(platformRoute('win32'));
+        try {
+          expect(await changedFiles(single, event)).toEqual(
+            await inProcess(single),
+          );
+          expect(asked).toHaveBeenCalled();
+        } finally {
+          await windows.shutdown();
+        }
+        asked.mockClear();
+        const unknownHost = registerActivityGoldenHandlers(platformRoute(null));
         try {
           expect(await changedFiles(single, event)).toEqual(
             await inProcess(single),
           );
           expect(asked).not.toHaveBeenCalled();
         } finally {
-          await windows.shutdown();
+          await unknownHost.shutdown();
         }
       } finally {
         asked.mockRestore();
@@ -4684,3 +4796,705 @@ it('refuses worker.git.diff.get revision 2 and an omitted base as capability_una
     });
   },
 );
+
+(POSIX ? describe : describe.skip)(
+  'activity:file-diff, activity:turn-file-diff, and activity:read-workflow-run through the bundled daemon (CAN-9912)',
+  () => {
+    it('routes activity:file-diff, activity:turn-file-diff, and activity:read-workflow-run to core-daemon with parity and preserves secretSafeView (CAN-9912)', async () => {
+      const ownerSecret = Buffer.alloc(32, 0x42);
+      const claudeDir = join(fixture.dir, 'claude-workflow-root');
+      const runId = 'wf_golden_1';
+      const sessionDir = join(claudeDir, 'projects', 'p', 's');
+      const transcriptDir = join(sessionDir, 'subagents', 'workflows', runId);
+      await mkdir(join(sessionDir, 'workflows'), { recursive: true });
+      await mkdir(transcriptDir, { recursive: true });
+      await writeFile(
+        join(sessionDir, 'workflows', `${runId}.json`),
+        JSON.stringify({
+          runId,
+          status: 'completed',
+          workflowName: 'Golden Check',
+          phases: [{ title: 'Verify' }],
+          workflowProgress: [],
+        }),
+        'utf8',
+      );
+
+      const previousClaudeDir = process.env['CLAUDE_CONFIG_DIR'];
+      process.env['CLAUDE_CONFIG_DIR'] = claudeDir;
+      chmodSync(fixture.dataDir, 0o700);
+      const { authorityId: localAuthority } =
+        await deriveLocalAuthorityIdentity(
+          { brandId: 'canopy', dataRoot: fixture.dataDir },
+          hostLocalAuthorityObservation(),
+        );
+
+      const activityDaemon = await startCanopyDaemon({
+        dataRoot: fixture.dataDir,
+        runtimeMode: 'dev',
+        buildVersion: 'test',
+        brandId: 'canopy',
+        secureDataRoot: join(fixture.dir, 'secure-activity'),
+        coworkManagedDirName: '.canopy',
+        environment: {
+          HOME: fixture.dir,
+          TMPDIR: tmpdir(),
+          PATH: process.env.PATH ?? '/usr/bin:/bin',
+          CLAUDE_CONFIG_DIR: claudeDir,
+        },
+        ownerSecret,
+      });
+      const dataRootHash = createHash('sha256')
+        .update(fixture.dataDir)
+        .digest('hex');
+      const { createCanopyDesktopPeerProof } =
+        await import('@canopy/core-transport');
+      const provenClient = await connectCanopyClient({
+        endpoint: {
+          kind: 'socket',
+          path: activityDaemon.descriptor.endpoint.path,
+          auth: {
+            secret: readFileSync(activityDaemon.descriptor.tokenRef, 'utf8'),
+            dataRootHash,
+          },
+        },
+        clientName: 'activity-panel-golden',
+        clientVersion: '0',
+        definitions: ELECTRON_DAEMON_DEFINITIONS,
+        desktopPeerProof: (connectionId: string): string =>
+          createCanopyDesktopPeerProof(ownerSecret, connectionId, dataRootHash),
+      });
+      await provenClient.instruction('core.client.lease.acquire', {
+        clientInstanceId: 'electron-main:worktree-activity',
+        interfaceKind: 'desktop',
+        label: 'Activity panel golden',
+        interactive: false,
+        foreground: false,
+        renewalIntervalMs: 15_000,
+        _meta: { idempotencyKey: 'activity-panel-golden-lease' },
+      });
+
+      const worktree = fixture.worktreePath(SINGLE_WS);
+      const startTree = git(worktree, ['rev-parse', 'HEAD~1^{tree}']);
+      const endTree = git(worktree, ['rev-parse', 'HEAD^{tree}']);
+      const trackedFile = git(worktree, [
+        'diff',
+        '--name-only',
+        startTree,
+        endTree,
+      ])
+        .split('\n')
+        .find((line) => line.trim().length > 0);
+      if (!trackedFile)
+        throw new Error('Expected a changed file between HEAD~1 and HEAD');
+
+      // Compute reference in-process answers BEFORE spying so we prove exact
+      // daemon-vs-in-process parity AND prove zero in-process fallback ran.
+      const expectedCommitted = await mainGit.getFileDiffCommitted(
+        worktree,
+        trackedFile,
+      );
+      const expectedUncommitted = await mainGit.getFileDiffUncommitted(
+        worktree,
+        trackedFile,
+      );
+      const expectedCombined = await mainGit.getFileDiffCombined(
+        worktree,
+        trackedFile,
+      );
+      const expectedTurn = await mainGit.getFileDiffBetweenTrees(
+        worktree,
+        trackedFile,
+        startTree,
+        endTree,
+      );
+
+      const inProcessCommittedSpy = jest.spyOn(mainGit, 'getFileDiffCommitted');
+      const inProcessUncommittedSpy = jest.spyOn(
+        mainGit,
+        'getFileDiffUncommitted',
+      );
+      const inProcessCombinedSpy = jest.spyOn(mainGit, 'getFileDiffCombined');
+      const inProcessTurnSpy = jest.spyOn(mainGit, 'getFileDiffBetweenTrees');
+      const inProcessWorkflowSpy = jest.spyOn(
+        workflowRunReader,
+        'readWorkflowArtifactFile',
+      );
+      const querySpy = jest.spyOn(provenClient, 'query');
+      const secretSpy = jest.spyOn(viewRedaction, 'secretSafeView');
+      resetDaemonWorktreeActivitySessionForTests();
+      const spies = [
+        jest
+          .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+          .mockResolvedValue({
+            authorityId: localAuthority,
+            canonicalDataRoot: fixture.dataDir,
+          }),
+        jest
+          .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
+          .mockReturnValue({
+            get: () => Promise.resolve({ client: provenClient }),
+          } as unknown as ReturnType<
+            typeof electronDaemonAccess.getElectronDaemonConnections
+          >),
+        jest
+          .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+          .mockReturnValue({
+            isLatched: () => false,
+            setConsumerEnabled: jest.fn(),
+            noteFallback: jest.fn(),
+          } as unknown as ReturnType<
+            typeof electronDaemonHealth.getElectronDaemonHealth
+          >),
+      ];
+
+      try {
+        const committedOutcome = await ipc(IPC_CHANNELS.activityFileDiff, {
+          projectId: SINGLE_WS,
+          worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+          filePath: trackedFile,
+          source: 'committed',
+        });
+        expect(committedOutcome).toEqual({
+          result: {
+            ...expectedCommitted,
+            filePath: trackedFile,
+            source: 'committed',
+          },
+        });
+        expect(querySpy).toHaveBeenCalledWith(
+          'core.worktree.activityFileDiff.get',
+          expect.objectContaining({
+            workspaceId: SINGLE_WS,
+            worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+            filePath: trackedFile,
+            source: 'committed',
+          }),
+        );
+        expect(secretSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            paths: [join(worktree, trackedFile)],
+          }),
+        );
+
+        const uncommittedOutcome = await ipc(IPC_CHANNELS.activityFileDiff, {
+          projectId: SINGLE_WS,
+          worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+          filePath: trackedFile,
+          source: 'uncommitted',
+        });
+        expect(uncommittedOutcome).toEqual({
+          result: {
+            ...expectedUncommitted,
+            filePath: trackedFile,
+            source: 'uncommitted',
+          },
+        });
+
+        const combinedOutcome = await ipc(IPC_CHANNELS.activityFileDiff, {
+          projectId: SINGLE_WS,
+          worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+          filePath: trackedFile,
+          source: 'combined',
+        });
+        expect(combinedOutcome).toEqual({
+          result: {
+            ...expectedCombined,
+            filePath: trackedFile,
+            source: 'combined',
+          },
+        });
+
+        // Single-repo workspace with a bogus repoId strips repoId before
+        // calling the daemon so daemon and secretSafeView inspect the exact
+        // same checkout path.
+        querySpy.mockClear();
+        secretSpy.mockClear();
+        const singleRepoWithRepoId = await ipc(IPC_CHANNELS.activityFileDiff, {
+          projectId: SINGLE_WS,
+          worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+          repoId: 'unregistered-child',
+          filePath: trackedFile,
+          source: 'uncommitted',
+        });
+        expect(singleRepoWithRepoId).toEqual({
+          result: {
+            ...expectedUncommitted,
+            filePath: trackedFile,
+            source: 'uncommitted',
+          },
+        });
+        const singleRepoCallArgs = querySpy.mock.calls[0]?.[1];
+        expect(singleRepoCallArgs).not.toHaveProperty('repoId');
+        expect(secretSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            paths: [join(worktree, trackedFile)],
+          }),
+        );
+
+        const turnOutcome = await ipc(IPC_CHANNELS.activityTurnFileDiff, {
+          projectId: SINGLE_WS,
+          worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+          filePath: trackedFile,
+          startTree,
+          endTree,
+        });
+        expect(turnOutcome).toEqual({
+          result: {
+            ...expectedTurn,
+            filePath: trackedFile,
+          },
+        });
+        expect(querySpy).toHaveBeenCalledWith(
+          'core.worktree.activityTurnFileDiff.get',
+          expect.objectContaining({
+            workspaceId: SINGLE_WS,
+            worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+            filePath: trackedFile,
+            startTree,
+            endTree,
+          }),
+        );
+
+        const wfOutcome = await ipc(IPC_CHANNELS.activityReadWorkflowRun, {
+          transcriptDir,
+          runId,
+        });
+        expect(wfOutcome).toMatchObject({
+          result: {
+            runId,
+            status: 'completed',
+            workflowName: 'Golden Check',
+          },
+        });
+        expect(querySpy).toHaveBeenCalledWith(
+          'core.worktree.activityWorkflowRun.read',
+          { transcriptDir, runId },
+        );
+
+        // Prove zero in-process fallback occurred on any of the routed IPC calls.
+        expect(inProcessCommittedSpy).not.toHaveBeenCalled();
+        expect(inProcessUncommittedSpy).not.toHaveBeenCalled();
+        expect(inProcessCombinedSpy).not.toHaveBeenCalled();
+        expect(inProcessTurnSpy).not.toHaveBeenCalled();
+        expect(inProcessWorkflowSpy).not.toHaveBeenCalled();
+      } finally {
+        for (const spy of spies) spy.mockRestore();
+        inProcessCommittedSpy.mockRestore();
+        inProcessUncommittedSpy.mockRestore();
+        inProcessCombinedSpy.mockRestore();
+        inProcessTurnSpy.mockRestore();
+        inProcessWorkflowSpy.mockRestore();
+        querySpy.mockRestore();
+        secretSpy.mockRestore();
+        resetDaemonWorktreeActivitySessionForTests();
+        if (previousClaudeDir === undefined) {
+          delete process.env['CLAUDE_CONFIG_DIR'];
+        } else {
+          process.env['CLAUDE_CONFIG_DIR'] = previousClaudeDir;
+        }
+        await provenClient.close();
+        await activityDaemon.stop('test');
+      }
+    }, 60_000);
+
+    it('routes activity:read-workflow-agent-transcript to core-daemon with parity, confines the file, and reads nothing in process (CAN-9912)', async () => {
+      const ownerSecret = Buffer.alloc(32, 0x43);
+      const claudeDir = join(fixture.dir, 'claude-transcript-root');
+      const runId = 'wf_transcript_1';
+      const transcriptDir = join(
+        claudeDir,
+        'projects',
+        'p',
+        's',
+        'subagents',
+        'workflows',
+        runId,
+      );
+      await mkdir(transcriptDir, { recursive: true });
+      const transcriptLines = [
+        JSON.stringify({
+          type: 'user',
+          timestamp: '2026-12-13T10:00:00.000Z',
+          message: { content: [{ type: 'text', text: '  Review the diff  ' }] },
+        }),
+        '',
+        JSON.stringify({ type: 'assistant', message: { content: 'ok "q"' } }),
+        JSON.stringify({ type: 'assistant', message: { content: 'done' } }),
+      ];
+      await writeFile(
+        join(transcriptDir, 'agent-a1.jsonl'),
+        `${transcriptLines.join('\r\n')}\n`,
+        'utf8',
+      );
+      // A transcript reached through a link is refused, never followed.
+      const outside = join(fixture.dir, 'outside-transcript.jsonl');
+      await writeFile(outside, `${transcriptLines[0]}\n`, 'utf8');
+      await symlink(outside, join(transcriptDir, 'agent-linked.jsonl'));
+      // A FIFO at the name is no transcript, and is never waited on.
+      execFileSync('mkfifo', [join(transcriptDir, 'agent-pipe.jsonl')]);
+      // A workflows folder that is not a run's own still reads for this
+      // computer, as main's path policy allowed.
+      const notRun = join(transcriptDir, '..');
+      await writeFile(
+        join(notRun, 'agent-a1.jsonl'),
+        `${transcriptLines[0]}\n`,
+        'utf8',
+      );
+      // Boundaries: a transcript over the 4 MiB tail whose cut falls inside
+      // a line and whose prompt lies only in the 64 KiB prefix, and the
+      // 20,000-line cap at and one past the limit.
+      const TAIL_BYTES = 4 * 1024 * 1024;
+      const LINES_MAX = 20_000;
+      const promptLine = JSON.stringify({
+        type: 'user',
+        message: { content: [{ type: 'text', text: 'Summarize the tail' }] },
+      });
+      const padLine = (i: number): string =>
+        JSON.stringify({
+          type: 'assistant',
+          n: String(i).padStart(6, '0'),
+          pad: 'x'.repeat(1_000),
+        });
+      const padLines = Array.from({ length: 4_300 }, (_, i) => padLine(i));
+      const bigText = `${[promptLine, ...padLines].join('\n')}\n`;
+      await writeFile(join(transcriptDir, 'agent-big.jsonl'), bigText, 'utf8');
+      const padLineBytes = Buffer.byteLength(padLine(0)) + 1;
+      const promptBytes = Buffer.byteLength(promptLine) + 1;
+      const cut = Buffer.byteLength(bigText) - TAIL_BYTES;
+      // The cut is past the prompt prefix and inside a pad line.
+      expect(cut).toBeGreaterThan(64 * 1024);
+      expect((cut - promptBytes) % padLineBytes).not.toBe(0);
+      const firstWholePad = Math.floor((cut - promptBytes) / padLineBytes) + 1;
+      const shortLines = Array.from({ length: LINES_MAX }, (_, i) =>
+        JSON.stringify({ type: 'assistant', n: i }),
+      );
+      await writeFile(
+        join(transcriptDir, 'agent-many.jsonl'),
+        `${[promptLine, ...shortLines].join('\n')}\n`,
+        'utf8',
+      );
+      await writeFile(
+        join(transcriptDir, 'agent-exact.jsonl'),
+        `${[promptLine, ...shortLines.slice(1)].join('\n')}\n`,
+        'utf8',
+      );
+
+      const previousClaudeDir = process.env['CLAUDE_CONFIG_DIR'];
+      process.env['CLAUDE_CONFIG_DIR'] = claudeDir;
+      // Main's own answer, read before the spy, is the parity reference.
+      const expected = await workflowRunReader.readWorkflowAgentTranscript(
+        join(transcriptDir, 'agent-a1.jsonl'),
+      );
+      expect(expected).toEqual({
+        lines: [transcriptLines[0], transcriptLines[2], transcriptLines[3]],
+        truncated: false,
+        initialPrompt: 'Review the diff',
+      });
+      const expectedBig = await workflowRunReader.readWorkflowAgentTranscript(
+        join(transcriptDir, 'agent-big.jsonl'),
+      );
+      // The partial first line after the cut is dropped; the prompt comes
+      // from the separate prefix read.
+      expect(expectedBig).toEqual({
+        lines: padLines.slice(firstWholePad),
+        truncated: true,
+        initialPrompt: 'Summarize the tail',
+      });
+      const expectedMany = await workflowRunReader.readWorkflowAgentTranscript(
+        join(transcriptDir, 'agent-many.jsonl'),
+      );
+      expect(expectedMany).toEqual({
+        lines: shortLines,
+        truncated: true,
+        initialPrompt: 'Summarize the tail',
+      });
+      const expectedExact = await workflowRunReader.readWorkflowAgentTranscript(
+        join(transcriptDir, 'agent-exact.jsonl'),
+      );
+      expect(expectedExact).toEqual({
+        lines: [promptLine, ...shortLines.slice(1)],
+        truncated: false,
+        initialPrompt: 'Summarize the tail',
+      });
+
+      chmodSync(fixture.dataDir, 0o700);
+      const { authorityId: localAuthority } =
+        await deriveLocalAuthorityIdentity(
+          { brandId: 'canopy', dataRoot: fixture.dataDir },
+          hostLocalAuthorityObservation(),
+        );
+      const transcriptDaemon = await startCanopyDaemon({
+        dataRoot: fixture.dataDir,
+        runtimeMode: 'dev',
+        buildVersion: 'test',
+        brandId: 'canopy',
+        secureDataRoot: join(fixture.dir, 'secure-transcript'),
+        coworkManagedDirName: '.canopy',
+        environment: {
+          HOME: fixture.dir,
+          TMPDIR: tmpdir(),
+          PATH: process.env.PATH ?? '/usr/bin:/bin',
+          CLAUDE_CONFIG_DIR: claudeDir,
+        },
+        ownerSecret,
+      });
+      const dataRootHash = createHash('sha256')
+        .update(fixture.dataDir)
+        .digest('hex');
+      const { createCanopyDesktopPeerProof } =
+        await import('@canopy/core-transport');
+      const provenClient = await connectCanopyClient({
+        endpoint: {
+          kind: 'socket',
+          path: transcriptDaemon.descriptor.endpoint.path,
+          auth: {
+            secret: readFileSync(transcriptDaemon.descriptor.tokenRef, 'utf8'),
+            dataRootHash,
+          },
+        },
+        clientName: 'activity-transcript-golden',
+        clientVersion: '0',
+        definitions: ELECTRON_DAEMON_DEFINITIONS,
+        desktopPeerProof: (connectionId: string): string =>
+          createCanopyDesktopPeerProof(ownerSecret, connectionId, dataRootHash),
+      });
+      await provenClient.instruction('core.client.lease.acquire', {
+        clientInstanceId: 'electron-main:worktree-activity',
+        interfaceKind: 'desktop',
+        label: 'Activity transcript golden',
+        interactive: false,
+        foreground: false,
+        renewalIntervalMs: 15_000,
+        _meta: { idempotencyKey: 'activity-transcript-golden-lease' },
+      });
+      expect(
+        provenClient.manifest.has(
+          'operations',
+          'core.worktree.activityWorkflowAgentTranscript.read',
+        ),
+      ).toBe(true);
+
+      const inProcessSpy = jest.spyOn(
+        workflowRunReader,
+        'readWorkflowAgentTranscript',
+      );
+      const querySpy = jest.spyOn(provenClient, 'query');
+      resetDaemonWorktreeActivitySessionForTests();
+      const spies = [
+        jest
+          .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+          .mockResolvedValue({
+            authorityId: localAuthority,
+            canonicalDataRoot: fixture.dataDir,
+          }),
+        jest
+          .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
+          .mockReturnValue({
+            get: () => Promise.resolve({ client: provenClient }),
+          } as unknown as ReturnType<
+            typeof electronDaemonAccess.getElectronDaemonConnections
+          >),
+        jest
+          .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+          .mockReturnValue({
+            isLatched: () => false,
+            setConsumerEnabled: jest.fn(),
+            noteFallback: jest.fn(),
+          } as unknown as ReturnType<
+            typeof electronDaemonHealth.getElectronDaemonHealth
+          >),
+      ];
+      const read = (agentId: string): Promise<Outcome> =>
+        ipc(IPC_CHANNELS.activityReadWorkflowAgentTranscript, {
+          transcriptDir,
+          agentId,
+        });
+
+      try {
+        expect(await read('a1')).toEqual({ result: expected });
+        expect(querySpy).toHaveBeenCalledWith(
+          'core.worktree.activityWorkflowAgentTranscript.read',
+          { transcriptDir, agentId: 'a1' },
+        );
+        // Tail cut inside a line, prefix-only prompt, and the line cap.
+        expect(await read('big')).toEqual({ result: expectedBig });
+        expect(await read('many')).toEqual({ result: expectedMany });
+        expect(await read('exact')).toEqual({ result: expectedExact });
+
+        // A missing transcript is no lines, as main's reader answered.
+        expect(await read('missing')).toEqual({
+          result: { lines: [], truncated: false },
+        });
+        expect(await read('pipe')).toEqual({
+          result: { lines: [], truncated: false },
+        });
+        expect(
+          await ipc(IPC_CHANNELS.activityReadWorkflowAgentTranscript, {
+            transcriptDir: notRun,
+            agentId: 'a1',
+          }),
+        ).toEqual({
+          result: {
+            lines: [transcriptLines[0]],
+            truncated: false,
+            initialPrompt: 'Review the diff',
+          },
+        });
+
+        // A linked transcript is refused by the daemon's confined open.
+        const linked = await read('linked');
+        expect(linked).toHaveProperty('error');
+        expect(JSON.stringify(linked)).not.toContain('Review the diff');
+
+        // An unsafe agent id never reaches the daemon.
+        querySpy.mockClear();
+        expect(await read('../escape')).toEqual({ result: { lines: [] } });
+        expect(querySpy).not.toHaveBeenCalled();
+
+        expect(inProcessSpy).not.toHaveBeenCalled();
+      } finally {
+        for (const spy of spies) spy.mockRestore();
+        inProcessSpy.mockRestore();
+        querySpy.mockRestore();
+        resetDaemonWorktreeActivitySessionForTests();
+        if (previousClaudeDir === undefined) {
+          delete process.env['CLAUDE_CONFIG_DIR'];
+        } else {
+          process.env['CLAUDE_CONFIG_DIR'] = previousClaudeDir;
+        }
+        await provenClient.close();
+        await transcriptDaemon.stop('test');
+      }
+    }, 60_000);
+  },
+);
+
+describe('workflow-run-cache local transient recovery (CAN-9912)', () => {
+  it('recovers a completed local workflow run after a transient initial daemon read failure and bounds persistent failures', async () => {
+    const previousWindow = Object.getOwnPropertyDescriptor(
+      globalThis,
+      'window',
+    );
+    const readWorkflowRun = jest.fn<
+      Promise<{
+        runId: string;
+        status: string;
+        workflowName: string;
+        phases: never[];
+        agents: never[];
+      } | null>,
+      [{ transcriptDir: string; runId: string }]
+    >();
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        api: {
+          activity: {
+            readWorkflowRun,
+          },
+        },
+        setTimeout,
+        clearTimeout,
+      },
+    });
+
+    const { useActivityStore } =
+      await import('../../renderer/src/stores/activityStore');
+    const {
+      WORKFLOW_RUN_POLL_INTERVAL_MS,
+      acquireWorkflowRun,
+      getWorkflowRunEntry,
+      resetWorkflowRunCacheForTests,
+    } =
+      await import('../../renderer/src/components/subagents/workflow-run-cache');
+
+    jest.useFakeTimers();
+    resetWorkflowRunCacheForTests();
+    useActivityStore.setState({ bgProcesses: {} });
+
+    const completedSnapshot = {
+      runId: 'wf_transient_recover',
+      status: 'completed',
+      workflowName: 'Recovered Local Run',
+      phases: [],
+      agents: [],
+    };
+    const target = {
+      runId: 'wf_transient_recover',
+      transcriptDir: '/tmp/wf-transient-recover',
+    };
+    const permanentTarget = {
+      runId: 'wf_permanent_fail',
+      transcriptDir: '/tmp/wf-permanent-fail',
+    };
+
+    let transientAttempts = 0;
+    let permanentAttempts = 0;
+    readWorkflowRun.mockImplementation(({ runId }) => {
+      if (runId === target.runId) {
+        transientAttempts += 1;
+        if (transientAttempts === 1) {
+          return Promise.reject(
+            new Error('core.worktree.activityWorkflowRun.daemonUnavailable'),
+          );
+        }
+        return Promise.resolve(completedSnapshot);
+      }
+      permanentAttempts += 1;
+      return Promise.reject(new Error('persistent workflow limit error'));
+    });
+
+    let releaseRecovered: (() => void) | undefined;
+    let releasePermanent: (() => void) | undefined;
+    try {
+      releaseRecovered = acquireWorkflowRun(target);
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+
+      // Initial failure with no live process marks the run interrupted.
+      expect(transientAttempts).toBe(1);
+      expect(getWorkflowRunEntry(target)).toEqual({
+        loaded: true,
+        state: null,
+        failed: true,
+        status: 'interrupted',
+      });
+
+      // After the bounded retry delay, a successful read recovers the completed run.
+      await jest.advanceTimersByTimeAsync(WORKFLOW_RUN_POLL_INTERVAL_MS);
+      expect(transientAttempts).toBe(2);
+      expect(getWorkflowRunEntry(target)).toEqual({
+        loaded: true,
+        state: completedSnapshot,
+        failed: false,
+        status: 'completed',
+      });
+
+      // No further polls once recovered as completed.
+      await jest.advanceTimersByTimeAsync(WORKFLOW_RUN_POLL_INTERVAL_MS * 10);
+      expect(transientAttempts).toBe(2);
+
+      // Persistent failures retry a bounded number of times (3 retries = 4 total)
+      // and then stop rather than polling forever.
+      releasePermanent = acquireWorkflowRun(permanentTarget);
+      await jest.advanceTimersByTimeAsync(WORKFLOW_RUN_POLL_INTERVAL_MS * 30);
+      expect(permanentAttempts).toBe(4);
+      expect(getWorkflowRunEntry(permanentTarget)).toEqual({
+        loaded: true,
+        state: null,
+        failed: true,
+        status: 'interrupted',
+      });
+    } finally {
+      releaseRecovered?.();
+      releasePermanent?.();
+      resetWorkflowRunCacheForTests();
+      jest.useRealTimers();
+      if (previousWindow) {
+        Object.defineProperty(globalThis, 'window', previousWindow);
+      } else {
+        Reflect.deleteProperty(globalThis, 'window');
+      }
+    }
+  });
+});

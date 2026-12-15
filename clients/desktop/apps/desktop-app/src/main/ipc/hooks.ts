@@ -41,11 +41,13 @@ import type { RunHookOptions } from '../lib/hook-runner';
 import { sendToWebContents } from '../lib/web-contents-send';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import type { DesktopIpcCallerResolver } from './file-tree';
-import {
-  projectedWorkspaceGuardedCommands,
-  type ProjectedWorkspaceGuardedCommands,
-} from '../canopy-runtime/workspace-guarded-dispatch';
 import { getHookSourceInfoThroughCore } from '../canopy-runtime/hook-source-dispatch';
+import {
+  inspectHookChatPluginDependenciesThroughCore,
+  loadWorktreeHookRunsThroughCore,
+  runHookThroughCore,
+  stopHookThroughCore,
+} from '../canopy-runtime/core-initiated-work-hook-run-adapter';
 
 function createManualHookRunCallbacks(
   event: IpcMainInvokeEvent,
@@ -90,40 +92,30 @@ export function registerHookHandlers(
     resolveCaller: DesktopIpcCallerResolver;
   },
 ): void {
-  const guardedCommands = (
-    event: IpcMainInvokeEvent,
-  ): ProjectedWorkspaceGuardedCommands =>
-    projectedWorkspaceGuardedCommands({
-      dispatcher: runtime.dispatcher,
-      caller: runtime.resolveCaller(event),
-    });
   registerIpcHandler(
     IPC_CHANNELS.projectSaveHooks,
     async (event, request: SaveProjectHooksRequest): Promise<void> => {
+      runtime.resolveCaller(event);
       assertWritableScope(request.projectId);
-      await saveProjectHooksFromService(request, (update) =>
-        guardedCommands(event).updateHooks(update),
-      );
+      await saveProjectHooksFromService(request);
     },
   );
 
   registerIpcHandler(
     IPC_CHANNELS.workspaceSaveHooks,
     async (event, request: SaveWorkspaceHooksRequest): Promise<void> => {
+      runtime.resolveCaller(event);
       assertWritableScope(request.workspaceId);
-      await saveWorkspaceHooksFromService(request, (update) =>
-        guardedCommands(event).updateHooks(update),
-      );
+      await saveWorkspaceHooksFromService(request);
     },
   );
 
   registerIpcHandler(
     IPC_CHANNELS.workspaceSaveRepoHooks,
     async (event, request: SaveWorkspaceRepoHooksRequest): Promise<void> => {
+      runtime.resolveCaller(event);
       assertWritableScope(request.workspaceId);
-      await saveWorkspaceRepoHooksFromService(request, (update) =>
-        guardedCommands(event).updateHooks(update),
-      );
+      await saveWorkspaceRepoHooksFromService(request);
     },
   );
 
@@ -133,29 +125,82 @@ export function registerHookHandlers(
       const projectId =
         request.target === 'project' ? request.projectId : request.workspaceId;
       assertWritableScope(projectId);
-      return runHookCommand(request, {
-        getWindow,
-        ...createManualHookRunCallbacks(event, projectId, request.worktreeId),
-      });
+      const callbacks = createManualHookRunCallbacks(
+        event,
+        projectId,
+        request.worktreeId,
+      );
+      return runHookThroughCore(
+        runtime.dispatcher,
+        runtime.resolveCaller(event),
+        request,
+        {
+          onStarted: (startedHook, runId) => {
+            callbacks.onStarted?.(startedHook, {
+              projectId,
+              worktreeId: request.worktreeId,
+              hook: startedHook,
+              runId,
+            });
+          },
+          onOutput: (outputHook, lines, runId, activeActionIndex) => {
+            callbacks.onOutput?.(
+              outputHook,
+              lines,
+              {
+                projectId,
+                worktreeId: request.worktreeId,
+                hook: outputHook,
+                runId,
+              },
+              activeActionIndex,
+            );
+          },
+          onComplete: (completedHook, result, runId) => {
+            callbacks.onComplete?.(completedHook, result, {
+              projectId,
+              worktreeId: request.worktreeId,
+              hook: completedHook,
+              runId,
+            });
+          },
+        },
+        () =>
+          runHookCommand(request, {
+            getWindow,
+            ...callbacks,
+          }),
+      );
     },
   );
 
   registerIpcHandler(
     IPC_CHANNELS.hookStop,
     async (
-      _event,
+      event,
       request: HookStopRequest,
     ): Promise<HookRunResponse | null> => {
-      return cancelHook(request);
+      return stopHookThroughCore(
+        runtime.dispatcher,
+        runtime.resolveCaller(event),
+        request,
+        () => cancelHook(request),
+      );
     },
   );
 
   registerIpcHandler(
     IPC_CHANNELS.hookLoadWorktreeRuns,
     async (
-      _event,
+      event,
       request: LoadWorktreeHookRunsRequest,
-    ): Promise<HookRunSnapshot[]> => loadWorktreeHookRuns(request),
+    ): Promise<HookRunSnapshot[]> =>
+      loadWorktreeHookRunsThroughCore(
+        runtime.dispatcher,
+        runtime.resolveCaller(event),
+        request,
+        () => loadWorktreeHookRuns(request),
+      ),
   );
 
   // Pause or resume one listed hook or every listed hook on the latest
@@ -167,6 +212,7 @@ export function registerHookHandlers(
       event,
       request: HookPauseChangeRequest,
     ): Promise<HookPauseChangeResponse> => {
+      runtime.resolveCaller(event);
       const hookKey =
         typeof request.hookKey === 'string' && request.hookKey.length > 0
           ? request.hookKey
@@ -183,17 +229,15 @@ export function registerHookHandlers(
       }
       validateId(request.projectId, 'projectId');
       validateId(request.worktreeId, 'worktreeId');
+      assertWritableScope(request.projectId);
       try {
-        const { pausedHookKeys } = await changeListedHookPause(
-          {
-            projectId: request.projectId,
-            worktreeId: request.worktreeId,
-            kind: request.kind,
-            selection: hookKey === undefined ? { all: true } : { hookKey },
-            source: 'desktop',
-          },
-          (change) => guardedCommands(event).setWorktreeHooksPaused(change),
-        );
+        const { pausedHookKeys } = await changeListedHookPause({
+          projectId: request.projectId,
+          worktreeId: request.worktreeId,
+          kind: request.kind,
+          selection: hookKey === undefined ? { all: true } : { hookKey },
+          source: 'desktop',
+        });
         return { ok: true, pausedHookKeys };
       } catch (error) {
         if (
@@ -210,9 +254,9 @@ export function registerHookHandlers(
   registerIpcHandler(
     IPC_CHANNELS.worktreeSetPausedHooks,
     async (event, request: SetWorktreePausedHooksRequest): Promise<void> => {
-      await setWorktreePausedHookKeys(request, (change) =>
-        guardedCommands(event).setWorktreeHooksPaused(change),
-      );
+      runtime.resolveCaller(event);
+      assertWritableScope(request.projectId);
+      await setWorktreePausedHookKeys(request);
     },
   );
 
@@ -233,12 +277,17 @@ export function registerHookHandlers(
   registerIpcHandler(
     IPC_CHANNELS.hookChatPluginDependenciesInspect,
     async (
-      _event,
+      event,
       request: InspectHookChatPluginDependenciesRequest,
     ): Promise<InspectHookChatPluginDependenciesResponse> => {
       validateId(request.projectId, 'projectId');
       validateId(request.worktreeId, 'worktreeId');
-      return inspectHookChatPluginDependencies(request);
+      return inspectHookChatPluginDependenciesThroughCore(
+        runtime.dispatcher,
+        runtime.resolveCaller(event),
+        request,
+        () => inspectHookChatPluginDependencies(request),
+      );
     },
   );
 }

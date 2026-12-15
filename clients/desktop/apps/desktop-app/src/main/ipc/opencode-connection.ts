@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { BrowserWindow, type IpcMainInvokeEvent } from 'electron';
 import {
   IPC_CHANNELS,
@@ -12,6 +13,7 @@ import { peekOpenCodeRuntimeAvailability } from '../opencode/runtime-availabilit
 import { broadcastModelRegistryUpdated } from '../models/model-registry';
 import { notifyModelCatalogChanged } from '../remote-projection/agent-catalog-compatibility';
 import type { OpenCodeRevokeOptions } from '../opencode/connection';
+import { instructOpenCodeOnDaemon } from '../opencode/daemon-opencode-route';
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import {
   SIGN_IN_ALREADY_RUNNING_MESSAGE,
@@ -25,6 +27,8 @@ const operations = new Set<{
   done: Promise<unknown>;
   mutation: boolean;
   operationId?: string;
+  /** The daemon's id for a connect this operation runs (CAN-9909). */
+  setupId?: string;
 }>();
 let shuttingDown = false;
 
@@ -49,13 +53,15 @@ function assertOwner(event: IpcMainInvokeEvent): void {
  * Connect and disconnect revoke every live OpenCode runtime, which ends an
  * OpenCode sign-in running on one. A remote bridge may not do that to a
  * sign-in another window started or is starting (CAN-6718); this
- * computer's own window still may, as it may replace any sign-in.
+ * computer's own window still may, as it may replace any sign-in. Remote
+ * ownership is captured at admission so bridge teardown while awaiting the
+ * daemon never relaxes the final guard.
  */
-function assertSignInsUntouched(event: IpcMainInvokeEvent): void {
-  if (
-    resolveRemoteBridgeSender(event.sender) !== null &&
-    wouldEndAnotherOwnersOpenCodeSignIn(event.sender)
-  )
+function assertSignInsUntouched(
+  sender: OpenCodeOwner,
+  isRemote: boolean,
+): void {
+  if (isRemote && wouldEndAnotherOwnersOpenCodeSignIn(sender))
     throw new Error(SIGN_IN_ALREADY_RUNNING_MESSAGE);
 }
 
@@ -67,9 +73,10 @@ async function owned<T>(
     progress: (status: OpenCodeConnectionStatus) => void,
   ) => Promise<T>,
   operationId?: string,
+  setupId?: string,
 ): Promise<T> {
   assertOwner(event);
-  return ownedBy(event.sender, mutation, run, operationId);
+  return ownedBy(event.sender, mutation, run, operationId, undefined, setupId);
 }
 
 async function ownedBy<T>(
@@ -81,6 +88,7 @@ async function ownedBy<T>(
   ) => Promise<T>,
   operationId?: string,
   callerSignal?: AbortSignal,
+  setupId?: string,
 ): Promise<T> {
   assertOwnerContents(owner);
   // A Stop before this call started is never replayed to a listener.
@@ -122,6 +130,7 @@ async function ownedBy<T>(
     done,
     mutation,
     operationId,
+    setupId,
   };
   operations.add(operation);
   try {
@@ -149,18 +158,31 @@ function publish(): void {
 
 export async function shutdownOpenCodeConnections(): Promise<void> {
   shuttingDown = true;
-  for (const operation of Array.from(operations)) operation.controller.abort();
-  const { revokeOpenCodeRuntimes } = await import('../opencode/connection');
+  const pending = Array.from(operations);
+  for (const operation of pending) operation.controller.abort();
+  const { abortOpenCodeSetup, revokeOpenCodeRuntimes } =
+    await import('../opencode/connection');
+  abortOpenCodeSetup();
   await Promise.allSettled([
+    ...pending.flatMap((operation) =>
+      operation.setupId === undefined
+        ? []
+        : [
+            instructOpenCodeOnDaemon('core.opencode.connection.cancel', {
+              operationId: operation.setupId,
+            }),
+          ],
+    ),
     revokeOpenCodeRuntimes(),
-    ...Array.from(operations).map((operation) => operation.done),
+    ...pending.map((operation) => operation.done),
   ]);
 }
 
 async function readStatus(): Promise<OpenCodeConnectionStatus> {
   const before = peekOpenCodeRuntimeAvailability();
   const { opencodeConnectionStatus } = await import('../opencode/connection');
-  const status = await opencodeConnectionStatus();
+  // Settings reads the daemon's status (CAN-9909: core.opencode.connection.status.get).
+  const status = await opencodeConnectionStatus({ fromDaemon: true });
   if (before !== peekOpenCodeRuntimeAvailability()) publish();
   return status;
 }
@@ -198,11 +220,12 @@ async function disconnect(options: OpenCodeRevokeOptions = {}): Promise<void> {
  * (CAN-6718). This computer's own window holds nothing.
  */
 async function heldForBridge<T>(
-  event: IpcMainInvokeEvent,
+  sender: OpenCodeOwner,
+  isRemote: boolean,
   run: () => Promise<T>,
 ): Promise<T> {
-  if (resolveRemoteBridgeSender(event.sender) === null) return run();
-  const release = holdOpenCodeSignInStarts(event.sender);
+  if (!isRemote) return run();
+  const release = holdOpenCodeSignInStarts(sender);
   try {
     return await run();
   } finally {
@@ -212,13 +235,17 @@ async function heldForBridge<T>(
 
 /**
  * The revoke check for a call: a remote bridge's setup checks again right
- * before it revokes, since a sign-in can start while it waits. This
- * computer's own window keeps none.
+ * before it revokes, since a sign-in can start while it waits. Remote
+ * ownership is captured at admission so bridge teardown never bypasses it.
+ * This computer's own window keeps none.
  */
-function revokeOptionsFor(event: IpcMainInvokeEvent): OpenCodeRevokeOptions {
-  return resolveRemoteBridgeSender(event.sender) === null
-    ? {}
-    : { beforeRevoke: () => assertSignInsUntouched(event) };
+function revokeOptionsFor(
+  sender: OpenCodeOwner,
+  isRemote: boolean,
+): OpenCodeRevokeOptions {
+  return isRemote
+    ? { beforeRevoke: () => assertSignInsUntouched(sender, true) }
+    : {};
 }
 
 async function cancelOwned(
@@ -231,7 +258,20 @@ async function cancelOwned(
       (operationId === undefined || operation.operationId === operationId),
   );
   for (const operation of pending) operation.controller.abort();
-  await Promise.allSettled(pending.map((operation) => operation.done));
+  // The daemon runs the setup: cancel each of this owner's connects there
+  // too, by the id it runs under, never another window's (CAN-9909).
+  await Promise.allSettled([
+    ...pending.flatMap((operation) =>
+      operation.setupId === undefined
+        ? []
+        : [
+            instructOpenCodeOnDaemon('core.opencode.connection.cancel', {
+              operationId: operation.setupId,
+            }),
+          ],
+    ),
+    ...pending.map((operation) => operation.done),
+  ]);
 }
 
 /**
@@ -250,14 +290,18 @@ export async function runOpenCodeConnectionForWindow(
       return readStatus();
     case 'models':
       return ownedBy(owner, false, listModels, undefined, signal);
-    case 'connect':
+    case 'connect': {
+      const setupId = randomUUID();
       return ownedBy(
         owner,
         true,
-        (setupSignal, progress) => connect(setupSignal, progress),
+        (setupSignal, progress) =>
+          connect(setupSignal, progress, { operationId: setupId }),
         undefined,
         signal,
+        setupId,
       );
+    }
     case 'cancel':
       return cancelOwned(owner, undefined);
     case 'disconnect':
@@ -277,14 +321,20 @@ export function registerOpenCodeConnectionHandlers(): void {
     IPC_CHANNELS.opencodeConnectionConnect,
     (event, operationId?: unknown) => {
       const id = parseOperationId(operationId);
-      assertSignInsUntouched(event);
-      const options = revokeOptionsFor(event);
-      return heldForBridge(event, () =>
+      const isRemote = resolveRemoteBridgeSender(event.sender) !== null;
+      assertSignInsUntouched(event.sender, isRemote);
+      const setupId = randomUUID();
+      const options = {
+        ...revokeOptionsFor(event.sender, isRemote),
+        operationId: setupId,
+      };
+      return heldForBridge(event.sender, isRemote, () =>
         owned(
           event,
           true,
           (signal, progress) => connect(signal, progress, options),
           id,
+          setupId,
         ),
       );
     },
@@ -297,9 +347,10 @@ export function registerOpenCodeConnectionHandlers(): void {
     },
   );
   registerIpcHandler(IPC_CHANNELS.opencodeConnectionDisconnect, (event) => {
-    assertSignInsUntouched(event);
-    const options = revokeOptionsFor(event);
-    return heldForBridge(event, () =>
+    const isRemote = resolveRemoteBridgeSender(event.sender) !== null;
+    assertSignInsUntouched(event.sender, isRemote);
+    const options = revokeOptionsFor(event.sender, isRemote);
+    return heldForBridge(event.sender, isRemote, () =>
       owned(event, true, () => disconnect(options)),
     );
   });

@@ -48,12 +48,6 @@ export interface MinimalLayoutSidePanelOptions {
    * Activity and File explorer.
    */
   readonly seedSidePanels?: boolean;
-  /**
-   * Keeps the stacked Activity panel. Only a layout with no Activity card (a
-   * shared-container viewer) passes it; everywhere else Activity is the card
-   * in the chat, so a saved Activity tab is dropped and none is added.
-   */
-  readonly keepActivityPanel?: boolean;
 }
 
 export interface MinimalLayoutPlanOptions extends MinimalLayoutSidePanelOptions {
@@ -227,10 +221,12 @@ function dropActivityPanels(
   }
 }
 
-/** The tabs a seeded Side Panel leads with. */
+/**
+ * The tabs a seeded Side Panel leads with. Activity is the card in the chat,
+ * so a saved Activity tab is dropped and none is added.
+ */
 function seededSidePanels(
   existing: readonly ISerializedPanelEntry[],
-  keepActivityPanel: boolean,
 ): ISerializedPanelEntry[] {
   const explorer: ISerializedPanelEntry = existing.find(
     (panel) => panel.kind === 'file-explorer',
@@ -238,14 +234,7 @@ function seededSidePanels(
     panelId: DEFAULT_FILE_EXPLORER_PANEL_ID,
     kind: 'file-explorer',
   };
-  if (!keepActivityPanel) return [explorer];
-  const activity: ISerializedPanelEntry = existing.find(
-    (panel) => panel.kind === 'activity-section',
-  ) ?? {
-    panelId: DEFAULT_ACTIVITY_PANEL_ID,
-    kind: 'activity-section',
-  };
-  return [activity, explorer];
+  return [explorer];
 }
 
 function dropDefaultSidePanels(
@@ -323,13 +312,13 @@ export function repairMinimalLayout(
     }
   }
 
-  const keepActivityPanel = options.keepActivityPanel === true;
-  if (!keepActivityPanel) dropActivityPanels(buckets);
+  dropActivityPanels(buckets);
   if (options.seedSidePanels !== false) {
-    const seeded = seededSidePanels(
-      [...buckets.chat, ...buckets.side, ...buckets.bottom],
-      keepActivityPanel,
-    );
+    const seeded = seededSidePanels([
+      ...buckets.chat,
+      ...buckets.side,
+      ...buckets.bottom,
+    ]);
     const seededIds = new Set(seeded.map((panel) => panel.panelId));
     for (const target of MINIMAL_DESTINATIONS) {
       buckets[target] = buckets[target].filter(
@@ -500,12 +489,11 @@ export function planMinimalLayout(
     }
   }
 
-  const keepActivityPanel = options.keepActivityPanel === true;
-  if (!keepActivityPanel) dropActivityPanels(buckets);
+  dropActivityPanels(buckets);
   if (options.seedSidePanels === false) {
     if (options.initial === true) dropDefaultSidePanels(buckets);
   } else {
-    const seeded = seededSidePanels(buckets.side, keepActivityPanel);
+    const seeded = seededSidePanels(buckets.side);
     const seededIds = new Set(seeded.map((panel) => panel.panelId));
     buckets.side = [
       ...seeded,

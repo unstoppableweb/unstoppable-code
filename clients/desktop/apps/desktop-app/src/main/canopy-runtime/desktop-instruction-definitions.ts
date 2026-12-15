@@ -3,10 +3,13 @@ import {
   CORE_WORKTREE_RECOVERY_INSTRUCTIONS,
   CORE_WORKTREE_SETUP_INSTRUCTIONS,
   CORE_COWORK_FOLDER_INSTRUCTIONS,
+  CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_SOURCE_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_SKILL_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_MCP_REMOVAL_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_MCP_HARNESS_INSTALL_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_MCP_PROXY_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_PUBLISH_INSTRUCTION_DEFINITIONS,
   CORE_INTEGRATION_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_QUESTION_INSTRUCTION_DEFINITIONS,
@@ -19,13 +22,14 @@ import {
   CORE_LOCAL_SANDBOX_INSTRUCTIONS,
   CORE_CONFIG_INSTRUCTION_DEFINITIONS,
   CORE_INITIATED_WORK_WATCHER_INSTRUCTION_DEFINITIONS,
+  CORE_HOOK_RUN_INSTRUCTION_DEFINITIONS,
   CORE_AGENT_DEFERRED_TOOLS_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_VISUAL_STAGE_INSTRUCTION_DEFINITIONS,
+  CORE_FEEDBACK_INSTRUCTION_DEFINITIONS,
   CORE_MANAGED_DELEGATION_INSTRUCTION_DEFINITIONS,
   CORE_PLAN_INSTRUCTION_DEFINITIONS,
   CORE_PUBLICATION_COMMENT_INSTRUCTION_DEFINITIONS,
   CORE_PUBLICATION_COMMENT_THREAD_INSTRUCTION_DEFINITIONS,
-  CORE_PUBLICATION_SHARED_CONTAINER_INSTRUCTION_DEFINITIONS,
   CORE_REVIEW_INSTRUCTION_DEFINITIONS,
   CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS,
   CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS,
@@ -33,8 +37,8 @@ import {
   WORKER_AGENT_HELPER_INSTRUCTION_DEFINITIONS,
   WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS,
   WORKER_AGENT_SIGN_IN_INSTRUCTION_DEFINITIONS,
+  WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS,
   WORKER_CATALOG_INSTRUCTION_DEFINITIONS,
-  WORKER_GIT_LOCAL_MUTATION_INSTRUCTION_DEFINITIONS,
   WORKER_GIT_REPOSITORY_CREATION_INSTRUCTION_DEFINITIONS,
   composeCanopyInstructionRegistries,
   type WorkerFilesystemEntryInstructionDefinitions,
@@ -44,14 +48,28 @@ import { CORE_WORKSPACE_LIFECYCLE_COMMAND_DEFINITIONS } from '@canopy/core-runti
 import { CORE_WORKSPACE_GUARDED_COMMAND_DEFINITIONS } from '@canopy/core-runtime/node/workspace/guarded-commands';
 import { CORE_SOURCE_COMPOSITION_COMMAND_DEFINITIONS } from '@canopy/core-runtime/node/workspace/source-composition-commands';
 
-// Credential writes are daemon-only: Electron never owns or opens the vault.
+// Credential writes forwarded to the daemon vault (CAN-9913 PR 7.9j):
+// core-integration-adapter now serves these by routing through the seam
+// (DAEMON_DOMAIN_IDS.integrationCredential). They are included in the
+// composition registry so the runtime can dispatch them.
+// CAN-9905: code-graph snapshot import is core-daemon's alone; this
+// dispatcher registers no copy, so a relayed call is an unknown operation.
+// CAN-9910: Bot sharing (`core.bots.share.*`) is core-daemon's alone; the
+// desktop dispatcher registers no copy and calls it only through the owner
+// daemon client.
 const {
-  'core.integration.credential.set': daemonCredentialSet,
-  'core.integration.credential.clear': daemonCredentialClear,
+  'worker.codeGraph.snapshot.import': codeGraphSnapshotImport,
+  'core.bots.share.state': botShareState,
+  'core.bots.share.publish': botSharePublish,
+  'core.bots.share.stop': botShareStop,
+  'core.bots.share.deletion': botShareDeletion,
   ...DESKTOP_BASE_INSTRUCTION_DEFINITIONS
 } = CANOPY_INSTRUCTION_DEFINITIONS;
-void daemonCredentialSet;
-void daemonCredentialClear;
+void codeGraphSnapshotImport;
+void botShareState;
+void botSharePublish;
+void botShareStop;
+void botShareDeletion;
 
 // The code review state writes (CAN-4167 PR 2c); generation joins in PR 2d.
 // Resolve isn't served yet: code-review persistence has no status change it
@@ -73,9 +91,11 @@ const CORE_WORK_ENTRY_SERVED_INSTRUCTION_DEFINITIONS = {
     CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS['core.workEntry.reorder'],
   'core.workEntry.delete':
     CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS['core.workEntry.delete'],
+  'core.workEntry.update':
+    CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS['core.workEntry.update'],
 };
-// The sidebar group writes it serves (CAN-4727 L7c); group.move joins with
-// its own leg.
+// The sidebar group writes it serves (CAN-4727 L7c; group.move in its own
+// leg).
 const CORE_SIDEBAR_GROUP_SERVED_INSTRUCTION_DEFINITIONS = {
   'core.sidebar.group.create':
     CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS['core.sidebar.group.create'],
@@ -85,6 +105,16 @@ const CORE_SIDEBAR_GROUP_SERVED_INSTRUCTION_DEFINITIONS = {
     CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS['core.sidebar.group.ungroup'],
   'core.sidebar.group.item.move':
     CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS['core.sidebar.group.item.move'],
+  'core.sidebar.group.move':
+    CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS['core.sidebar.group.move'],
+};
+// A member's own Hide of a suggested Bot (CAN-9818), sent on to the
+// organization's hosted web core; the rest of capability setup stays there.
+const CORE_SUGGESTED_BOTS_INSTRUCTION_DEFINITIONS = {
+  'core.catalog.suggestedBots.hide':
+    CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS[
+      'core.catalog.suggestedBots.hide'
+    ],
 };
 // Local collections (CAN-4170 PR 3b), and import: PR 4a serves its analyze
 // mode, PR 4c its commit mode and PR 4d its install mode.
@@ -113,9 +143,8 @@ const CORE_CATALOG_COLLECTION_LOCAL_INSTRUCTION_DEFINITIONS =
  * the tracked-plan writes (CAN-4165 PR 3b-2), import (PR 5a) and the
  * detected-plan writes (PR 5b), the code review state writes (CAN-4167
  * PR 2c), the shared-run comment seen marker (CAN-4169 PR 2) and comment
- * thread writes (PR 3b), and the
- * shared-container scope save (CAN-6501 PR 6), this
- * dispatcher only.
+ * thread writes (PR 3b), a member's Hide of a suggested Bot (CAN-9818) and the turn and memory feedback writes
+ * (CAN-4171 B3a), this dispatcher only.
  * Composing throws on a name two maps define, so a registry that later
  * gains one of these fails at startup instead of serving two definitions.
  */
@@ -125,10 +154,10 @@ export const DESKTOP_INSTRUCTION_DEFINITIONS =
     CORE_WORKTREE_RECOVERY_INSTRUCTIONS,
     CORE_WORKTREE_SETUP_INSTRUCTIONS,
     CORE_COWORK_FOLDER_INSTRUCTIONS,
-    WORKER_GIT_LOCAL_MUTATION_INSTRUCTION_DEFINITIONS,
     WORKER_GIT_REPOSITORY_CREATION_INSTRUCTION_DEFINITIONS,
     WORKER_AGENT_HELPER_INSTRUCTION_DEFINITIONS,
     WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS,
+    WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS,
     WORKER_AGENT_SIGN_IN_INSTRUCTION_DEFINITIONS,
     CORE_WORKSPACE_METADATA_COMMAND_DEFINITIONS,
     CORE_WORKSPACE_LIFECYCLE_COMMAND_DEFINITIONS,
@@ -139,8 +168,11 @@ export const DESKTOP_INSTRUCTION_DEFINITIONS =
     CORE_CATALOG_SOURCE_INSTRUCTION_DEFINITIONS,
     CORE_CATALOG_SKILL_INSTRUCTION_DEFINITIONS,
     CORE_CATALOG_MCP_REMOVAL_INSTRUCTION_DEFINITIONS,
+    CORE_CATALOG_MCP_HARNESS_INSTALL_INSTRUCTION_DEFINITIONS,
+    CORE_CATALOG_MCP_PROXY_INSTRUCTION_DEFINITIONS,
     CORE_CATALOG_PUBLISH_INSTRUCTION_DEFINITIONS,
     CORE_INTEGRATION_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS,
+    CORE_SUGGESTED_BOTS_INSTRUCTION_DEFINITIONS,
     WORKER_CATALOG_INSTRUCTION_DEFINITIONS,
     CORE_CHAT_TRANSFER_INSTRUCTION_DEFINITIONS,
     CORE_CHAT_INPUT_DELIVERY_INSTRUCTION_DEFINITIONS,
@@ -150,6 +182,7 @@ export const DESKTOP_INSTRUCTION_DEFINITIONS =
     CORE_LOCAL_SANDBOX_INSTRUCTIONS,
     CORE_CONFIG_INSTRUCTION_DEFINITIONS,
     CORE_INITIATED_WORK_WATCHER_INSTRUCTION_DEFINITIONS,
+    CORE_HOOK_RUN_INSTRUCTION_DEFINITIONS,
     CORE_AGENT_DEFERRED_TOOLS_INSTRUCTION_DEFINITIONS,
     CORE_CHAT_VISUAL_STAGE_INSTRUCTION_DEFINITIONS,
     CORE_MANAGED_DELEGATION_INSTRUCTION_DEFINITIONS,
@@ -160,9 +193,9 @@ export const DESKTOP_INSTRUCTION_DEFINITIONS =
     CORE_PUBLICATION_COMMENT_INSTRUCTION_DEFINITIONS,
     CORE_PUBLICATION_COMMENT_THREAD_INSTRUCTION_DEFINITIONS,
     CORE_CATALOG_COLLECTION_LOCAL_INSTRUCTION_DEFINITIONS,
-    CORE_PUBLICATION_SHARED_CONTAINER_INSTRUCTION_DEFINITIONS,
     CORE_WORK_ENTRY_SERVED_INSTRUCTION_DEFINITIONS,
     CORE_SIDEBAR_GROUP_SERVED_INSTRUCTION_DEFINITIONS,
+    CORE_FEEDBACK_INSTRUCTION_DEFINITIONS,
   );
 
 export type DesktopInstructionDefinitions =

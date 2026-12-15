@@ -4,6 +4,7 @@ import {
   SEND_WHILE_RUNNING_CHOICES,
   type SendWhileRunning,
 } from '../remote-control/shell/input-delivery';
+import { loadedAccountSchema } from './account-precondition';
 
 /**
  * Web Account → Appearance → "When a turn is running" (CAN-7352): the
@@ -31,13 +32,31 @@ export type AccountSendWhileRunning = z.infer<
   typeof accountSendWhileRunningSchema
 >;
 
-/** A save, and its answer: the choice the account now holds. */
+/** The load as the route answers it: with the account it was read for. */
+export const accountSendWhileRunningForAccountSchema =
+  accountSendWhileRunningSchema.extend({ account: loadedAccountSchema });
+
+export type AccountSendWhileRunningForAccount = z.infer<
+  typeof accountSendWhileRunningForAccountSchema
+>;
+
+/** A save's answer: the choice the account now holds. */
 export const accountSendWhileRunningUpdateSchema = z.strictObject({
   sendWhileRunning: sendWhileRunningSchema,
 });
 
 export type AccountSendWhileRunningUpdate = z.infer<
   typeof accountSendWhileRunningUpdateSchema
+>;
+
+/** A save: the choice, with the account the row was loaded for (CAN-9860). */
+export const accountSendWhileRunningUpdateInputSchema = z.strictObject({
+  sendWhileRunning: sendWhileRunningSchema,
+  account: loadedAccountSchema,
+});
+
+export type AccountSendWhileRunningUpdateInput = z.infer<
+  typeof accountSendWhileRunningUpdateInputSchema
 >;
 
 /** A stored value as a choice: anything but `steer` or `queue` is unset. */

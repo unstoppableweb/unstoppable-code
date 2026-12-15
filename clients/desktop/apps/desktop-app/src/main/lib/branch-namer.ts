@@ -32,7 +32,7 @@ import {
   readPreferencesFile,
 } from '../lib/preferences-store';
 import { checkGitHubCliStatus } from './github-auth';
-import type { HelperUsage } from '../agents/utils';
+import type { HelperUsage } from '@canopy/core-runtime/node/agent/session';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
 import type { BranchMatchResult } from './resolve-worktree';
 import { doesBranchMatchWorktreeId } from './resolve-worktree';
@@ -51,7 +51,7 @@ import {
   resolveHelperInvocation,
   resolveHelperWorkOwner,
 } from '../ollama/helper-invocation';
-import { isHelperNoBillingSourceError } from '../agents/helper-no-billing-source';
+import { isHelperNoBillingSourceError } from '@canopy/desktop-shared/node/agent/helper-no-billing-source';
 import { markObservedHelperTaskAiCreditsRouted } from './helper-observed-task';
 import { withResolvedHelperPlugins } from './helper-plugin-resolution';
 import { recordWorktreeBranchChange } from './worktree-branch-watcher';

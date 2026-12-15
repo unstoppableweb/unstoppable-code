@@ -1,6 +1,13 @@
 import { CanopyOperationError } from '../../runtime/errors';
 import type { GitChildEnvironment } from './repository-reads';
 
+export {
+  isSafeWorkerGitRelativePath,
+  isSafeWorkerGitRemoteUrl,
+  WORKER_GIT_CHECKOUT_MAX_PATHS,
+  WORKER_GIT_PATCH_MAX_CHARS,
+} from '@canopy/protocol/canopy-core';
+
 /**
  * The fixed commands the `worker.git` mutations run through a Git write host,
  * beyond the read host's repository reads. Each names one command; nothing
@@ -82,9 +89,25 @@ export type GitRepositoryWrite =
       readonly branch: string;
       readonly create: boolean;
       readonly startPoint: string | null;
+      /** `--track`: the new branch tracks its start point (CAN-9221). */
+      readonly track?: boolean;
+      /** `--no-guess-remote`: never create a branch from a remote one (CAN-9221). */
+      readonly noGuessRemote?: boolean;
     }
   | { readonly kind: 'worktree-remove'; readonly path: string }
-  | { readonly kind: 'worktree-prune' };
+  | { readonly kind: 'worktree-prune' }
+  /**
+   * CAN-9912, a repository shadow's checkout: hooks off,
+   * `worktree add --detach -- <path> refs/remotes/origin/<branch>`.
+   */
+  | {
+      readonly kind: 'shadow-worktree-add';
+      readonly path: string;
+      readonly branch: string;
+    }
+  /** CAN-9912: hooks off, `checkout --detach refs/remotes/origin/<branch>`. */
+  | { readonly kind: 'shadow-checkout-detached'; readonly branch: string }
+  | GitRepositoryCheckoutWrite;
 
 /**
  * The fixed commands `worker.git.fetch` and `worker.git.pull` run (CAN-5517).
@@ -126,11 +149,22 @@ export interface GitRepositoryWriteOutput {
   readonly stdout: string;
   /** A non-zero exit only: why Git failed. */
   readonly failure?: GitRepositoryWriteFailureReason;
+  /** A failed fetch whose origin Git could not reach or open. */
+  readonly originUnavailable?: boolean;
+  /**
+   * Bounded diagnostic output for a failed local `commit-message` command
+   * only (such as pre-commit hook lint output). Absent for every other write
+   * command, which stays strictly value-free per CAN-7113.
+   */
+  readonly commitOutput?: string;
 }
 
 /**
  * The value-free facts a failure carries: the classified `gitFailure` and Git's
- * exit code, an allowlisted signal name, or a spawn's allowlisted errno.
+ * exit code, an allowlisted signal name, a spawn's allowlisted errno, or the
+ * commit phase (`precondition`, `stage`, `commit`) where the write failed. A
+ * failed local `commit-message` may also carry a bounded `commitOutput`
+ * excerpt for the desktop pre-commit failure hook and user-facing error.
  */
 type GitRepositoryWriteFailureDetails = {
   readonly gitFailure?: GitRepositoryWriteFailureReason;
@@ -138,6 +172,8 @@ type GitRepositoryWriteFailureDetails = {
   readonly signal?: string;
   readonly errno?: string;
   readonly stage?: 'spawn';
+  readonly phase?: 'precondition' | 'stage' | 'commit';
+  readonly commitOutput?: string;
 };
 
 export type GitRepositoryWriteFailureCode =
@@ -146,7 +182,9 @@ export type GitRepositoryWriteFailureCode =
   | 'unsupported_command'
   | 'timeout'
   | 'exit_status'
-  | 'stopped';
+  | 'stopped'
+  /** The request was cancelled before Git was launched (CAN-9912). */
+  | 'cancelled';
 
 const GIT_REPOSITORY_WRITE_FAILURE_MESSAGES: Record<
   GitRepositoryWriteFailureCode,
@@ -158,6 +196,7 @@ const GIT_REPOSITORY_WRITE_FAILURE_MESSAGES: Record<
   timeout: 'Git timed out.',
   exit_status: 'Git exited with an unexpected status.',
   stopped: 'The Git host stopped.',
+  cancelled: 'The Git command was cancelled before it started.',
 };
 
 /** Fixed, value-free text: no paths, arguments or Git output. */
@@ -168,12 +207,25 @@ export class GitRepositoryWriteError extends Error {
   constructor(
     code: GitRepositoryWriteFailureCode,
     details?: GitRepositoryWriteFailureDetails,
+    cause?: unknown,
   ) {
     super(GIT_REPOSITORY_WRITE_FAILURE_MESSAGES[code]);
     this.name = 'GitRepositoryWriteError';
     this.code = code;
     this.details = details;
+    if (cause !== undefined) Object.assign(this, { cause });
   }
+}
+
+/** Returns a shallow copy of write-failure details without `commitOutput`. */
+export function omitCommitOutput(
+  details: GitRepositoryWriteFailureDetails,
+): GitRepositoryWriteFailureDetails {
+  const copy: {
+    -readonly [K in keyof GitRepositoryWriteFailureDetails]: GitRepositoryWriteFailureDetails[K];
+  } = { ...details };
+  delete copy.commitOutput;
+  return copy;
 }
 
 /** The `exit_status` failure of a command that ran and exited non-zero. */
@@ -183,6 +235,9 @@ export function gitWriteExitError(
   return new GitRepositoryWriteError('exit_status', {
     gitFailure: output.failure ?? 'other',
     exitCode: output.exitCode,
+    ...(output.commitOutput !== undefined && {
+      commitOutput: output.commitOutput,
+    }),
   });
 }
 
@@ -224,12 +279,39 @@ export function gitWriteOperationError(error: unknown): unknown {
  * {@link GitRepositoryWriteError} when the command cannot run.
  */
 export interface GitRepositoryWritePort {
+  /**
+   * `signal` is the request's cancellation (CAN-9912). It is checked last,
+   * immediately before Git is launched, so a cancelled request starts no
+   * command; a launched one still drains.
+   */
   run(
     this: void,
     write: GitRepositoryWrite,
     cwd: string,
     environment?: GitChildEnvironment,
+    signal?: AbortSignal,
   ): Promise<GitRepositoryWriteOutput>;
+}
+
+/**
+ * CAN-9905: whether a request's forwarded environment asks for Git Credential
+ * Manager's own sign-in prompt: it names `GCM_INTERACTIVE` (in any case) and
+ * every spelling is exactly `auto`. Only the desktop's proven peer may send
+ * these writes, and its route asks only on Windows. The write host honors it
+ * only on Windows and never for a bounded command; the startup environment
+ * never asks.
+ */
+export function requestsGitCredentialSignIn(
+  environment: GitChildEnvironment | undefined,
+): boolean {
+  if (environment === undefined) return false;
+  let named = false;
+  for (const [key, value] of Object.entries(environment)) {
+    if (key.toUpperCase() !== 'GCM_INTERACTIVE') continue;
+    if (value !== 'auto') return false;
+    named = true;
+  }
+  return named;
 }
 
 /** CAN-5884: fixed local-base merge commands; all run without a signal or timeout. */
@@ -244,3 +326,79 @@ export type GitRepositoryMergeWrite =
   | { readonly kind: 'merge-local'; readonly branch: string }
   | { readonly kind: 'merge-abort' }
   | { readonly kind: 'merge-head' };
+
+/**
+ * CAN-9912: fixed checkout, snapshot, turn-ref, patch, and remote-attach
+ * commands for the remaining daemon Git write operations.
+ */
+export type GitRepositoryCheckoutWrite =
+  | {
+      readonly kind: 'restore-from-head';
+      readonly paths: readonly string[];
+    }
+  | {
+      readonly kind: 'remove-paths';
+      readonly paths: readonly string[];
+    }
+  | {
+      readonly kind: 'checkout-paths-from-ref';
+      readonly ref: string;
+      readonly paths: readonly string[];
+    }
+  | {
+      readonly kind: 'reset-hard';
+      readonly ref: string;
+      readonly disableHooks?: boolean;
+    }
+  | {
+      readonly kind: 'clean-fd';
+      readonly disableHooks?: boolean;
+    }
+  | {
+      readonly kind: 'delete-head-ref';
+      readonly disableHooks?: boolean;
+    }
+  | {
+      readonly kind: 'read-tree-empty';
+      readonly disableHooks?: boolean;
+    }
+  | {
+      readonly kind: 'read-tree-reset';
+      readonly treeSha: string;
+      readonly disableHooks?: boolean;
+    }
+  | {
+      readonly kind: 'update-turn-ref';
+      readonly namespace: 'trees' | 'pairs';
+      readonly workspaceId: string;
+      readonly storageKey: string;
+      readonly refSuffix: string;
+      readonly treeSha: string;
+    }
+  | {
+      readonly kind: 'apply-patch';
+      readonly patch: string;
+      readonly mode: 'index' | 'three-way';
+      readonly unidiffZero?: boolean;
+    }
+  | { readonly kind: 'unmerged-files' }
+  | { readonly kind: 'remote-get-origin-url' }
+  | { readonly kind: 'remote-add-origin'; readonly remoteUrl: string }
+  | { readonly kind: 'remote-remove-origin' }
+  | { readonly kind: 'rev-list-head-count' }
+  | {
+      readonly kind: 'pull-origin-allow-unrelated';
+      readonly branch: string;
+      readonly strategy: 'theirs' | 'ours';
+    }
+  | {
+      readonly kind: 'push-origin-upstream';
+      readonly targetBranch?: string;
+    }
+  | { readonly kind: 'remote-symbolic-head' }
+  | { readonly kind: 'ls-remote-symref-head' }
+  /**
+   * Effect (CAN-9912): `remote set-head origin -- <branch>`, the local
+   * origin/HEAD repair a remote-verified default earns; no network.
+   */
+  | { readonly kind: 'remote-set-head'; readonly branch: string };

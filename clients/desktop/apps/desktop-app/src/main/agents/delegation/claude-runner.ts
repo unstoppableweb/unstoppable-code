@@ -5,7 +5,7 @@ import {
   AGENT_TRANSIENT_RETRY_CONTINUE_PROMPT,
 } from '@canopy/execution-engine/agent-failures';
 import type { DelegationParent } from '@canopy/desktop-shared/node/delegation/parent';
-import { delegationStopSignal } from './stop-signal';
+import { delegationStopSignal } from '@canopy/desktop-shared/node/agent/delegation/stop-signal';
 import type { UUID } from 'node:crypto';
 import { BRAND } from '@canopy/brand/current';
 import {
@@ -36,7 +36,7 @@ import {
   type SDKResultMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import { redactSecrets } from '@canopy/execution-engine/lib/redaction';
-import { ClaudeInputDelivery } from '../claude-input-delivery';
+import { ClaudeInputDelivery } from '@canopy/desktop-shared/node/agent/providers/claude/claude-input-delivery';
 import { chatInputRefusal } from '@canopy/protocol/remote-control/shell/input-delivery';
 import type { AgentDelegationUsage } from '@canopy/protocol/delegation';
 import { buildClaudeThinkingOptions } from '@canopy/desktop-shared/types';
@@ -54,8 +54,8 @@ import type { DelegationTranscriptPort } from '@canopy/desktop-shared/node/deleg
 import { getBundledClaudeBinaryPath } from '../../pipelines/config-paths';
 import { spawnClaudeCodeProcessOffMain } from '../claude-process-host-runner';
 import { recordHostedClaudeProcessDiagnostic } from '../claude-process-diagnostics';
-import { ClaudeDelegationUsage } from './claude-usage';
-import { ChildAppendQueue } from './child-append-queue';
+import { ClaudeDelegationUsage } from '@canopy/desktop-shared/node/agent/delegation/claude-usage';
+import { ChildAppendQueue } from '@canopy/desktop-shared/node/agent/delegation/child-append-queue';
 import { DelegationChildNormalizer } from './child-row-normalizers';
 import type { DelegationTranscriptChange } from '@canopy/desktop-shared/node/delegation/transcript-port';
 import { delegationBlockId } from '@canopy/agent-transcript';
@@ -70,12 +70,12 @@ import {
   delegatedToolDenialReason,
   type DelegationNativePolicy,
 } from './native-policy';
-import { claudePermissionModeFor } from '../claude-approval-adapter';
+import { claudePermissionModeFor } from '@canopy/desktop-shared/node/claude/claude-approval-adapter';
 import type {
   DelegationCapabilityReloadController,
   DelegationCapabilityReloadHost,
   PendingDelegationCapabilityReload,
-} from './capability-reload';
+} from '@canopy/desktop-shared/node/agent/delegation/capability-reload';
 
 /** Throws the Allowed models refusal for a later provider turn of a run. */
 async function refuseDisallowedContinuation(prepared: {
@@ -181,7 +181,7 @@ function selectedMcpTool(
  * Server/tool identity for a provider-gated MCP call. Splits the flattened
  * `mcp__<server>__<tool>` name against the *known* gated server names,
  * mirroring `approvalCheckForClaudeTool`'s MCP branch
- * (`agents/claude-approval-adapter.ts`) closely enough to share its
+ * (`packages/desktop-shared/src/node/claude/claude-approval-adapter.ts`) closely enough to share its
  * approval identity and its fail-closed posture: more than one gated server
  * name explaining the same flattened string, or a second `__` surviving
  * inside the derived tool name (the same "server `a` + tool `b__c` / server

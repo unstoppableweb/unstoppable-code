@@ -26,20 +26,18 @@ import {
   rename,
   rm,
   stat,
-  symlink,
-  unlink,
   writeFile,
 } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import { devNull } from 'node:os';
 import { tmpdir } from 'node:os';
+import { STRICT_REMOTE_CONFIG } from '@canopy/core-runtime/node/catalog/plugin-write-security';
 import {
   basename,
   dirname,
   extname,
   isAbsolute,
   join,
-  posix,
   relative,
   resolve,
   sep,
@@ -54,7 +52,6 @@ import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storag
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type {
   ChangedFileInfo,
-  ChangedFileStatus,
   FileDiffImagePreview,
   ListBranchesResponse,
 } from '@canopy/desktop-shared/types';
@@ -72,6 +69,7 @@ import {
   GIT_EXACT_CATALOGUE_REF_ARGS,
   gitChangeSetReadArgs,
   gitReviewFingerprintReadArgs,
+  REVIEW_PATCH_GIT_ALLOW_PROTOCOL,
   REVIEW_PATCH_MAX_BYTES,
   hasGitBranchRefConflict,
   listGitBranches,
@@ -144,64 +142,21 @@ import { settleAll } from '@canopy/desktop-shared/node/lib/detached-work';
 import { refuseOptionLikeWorktreePath } from '@canopy/desktop-shared/node/lib/worktree-path-refusal';
 export { removeWindowsWorktreeReparsePoints } from './windows-worktree-reparse-points';
 import {
-  bufferContainsLfsAttributes,
-  fileContainsLfsAttributes,
-  MAX_GIT_ATTRIBUTES_INSPECTION_BYTES,
-} from '../shared-containers/git-lfs';
+  invalidateGitStatusCache,
+  isGitWriteSubcommand,
+  runCoalescedGitStatus,
+} from './git-tree-snapshot';
 
 const execFileAsync: typeof execFile.__promisify__ = promisify(execFile);
 if (typeof setGitExecutableResolver === 'function') {
   setGitExecutableResolver(getResolvedGitExecutableForSpawn);
 }
 export const WORKTREE_GIT_TIMEOUT_MS = 30_000;
-const SHARED_CONTAINER_GIT_REMOTE_TIMEOUT_MS = 10_000;
-/**
- * Push budget for the shared-container recovery flow.
- *
- * Deliberately separate from `SHARED_CONTAINER_GIT_REMOTE_TIMEOUT_MS`, which
- * is sized for metadata probes (`ls-remote` / `cat-file`). A push transfers
- * objects, so a large repository or a slow uplink routinely needs more than
- * the probe budget. Sharing the probe timeout made the recovery button fail
- * permanently for exactly those users, because every retry hit the same
- * ceiling.
- */
-const SHARED_CONTAINER_GIT_PUSH_TIMEOUT_MS = 120_000;
+/** Budget for a metadata probe against origin (`ls-remote`, `fetch` of one ref). */
+const GIT_REMOTE_PROBE_TIMEOUT_MS = 10_000;
 const CHECK_IGNORE_CHUNK_SIZE = 5_000;
 const IGNORED_LISTING_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const MAX_IMAGE_DIFF_PREVIEW_BYTES = 5 * 1024 * 1024;
-
-export interface RawGitTreeUsage {
-  fileCount: number;
-  totalBytes: bigint;
-}
-
-export class RawGitTreeSymlinkUnsupportedError extends Error {
-  constructor() {
-    super('Raw Git tree contains a symbolic link');
-    this.name = 'RawGitTreeSymlinkUnsupportedError';
-  }
-}
-
-export interface MaterializeGitCommitRawOptions {
-  /**
-   * Optional guards. Shared-container base checkouts pass neither: their bytes
-   * come from the caller's own authenticated access to a repository whose share
-   * the recipient explicitly accepted, so they are neither charged to the
-   * artifact quota nor capped.
-   */
-  maxFiles?: number;
-  maxBytes?: bigint;
-  rejectSymlinks?: boolean;
-  /**
-   * Defaults to true for replica materialization, where missing promisor blobs
-   * may be fetched while authenticated access is available. Set false only
-   * when every required blob has already been materialized locally.
-   */
-  allowPromisorFetch?: boolean;
-  resolveDestination: (relativePath: string) => string;
-  signal?: AbortSignal;
-  timeoutMs?: number;
-}
 
 const IMAGE_DIFF_MIME_MAP: Record<string, string> = {
   '.png': 'image/png',
@@ -514,10 +469,39 @@ function descendantPidsOf(root: number, psOutput: string): number[] {
   return found;
 }
 
+/**
+ * `env` without the variables whose name contains `ASKPASS` (`GIT_ASKPASS`,
+ * `SSH_ASKPASS`, `SSH_ASKPASS_REQUIRE`) when `drop` is set (CAN-8939).
+ */
+function withoutAskpass(
+  drop: boolean | undefined,
+  env: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  if (!drop) return env;
+  return Object.fromEntries(
+    Object.entries(env).filter(
+      ([key]) => !key.toUpperCase().includes('ASKPASS'),
+    ),
+  );
+}
+
+/**
+ * `env` with `GIT_ALLOW_PROTOCOL` set last to `allowed`, over any inherited
+ * value, when `allowed` is given (CAN-8939).
+ */
+function withAllowedProtocols(
+  allowed: string | undefined,
+  env: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  return allowed === undefined ? env : { ...env, GIT_ALLOW_PROTOCOL: allowed };
+}
+
 async function runGit(
   args: string[],
   cwd?: string,
   options?: {
+    /** Exact environment shared by the routed branch hint and daemon lookup. */
+    environment?: NodeJS.ProcessEnv;
     timeoutMs?: number;
     maxBuffer?: number;
     preserveWhitespace?: boolean;
@@ -531,6 +515,10 @@ async function runGit(
     beforeLaunch?: AbortSignal;
     /** Untranslated diagnostics, for a caller that matches git's stderr. */
     untranslated?: boolean;
+    /** Drops every `*ASKPASS*` variable, so no inherited askpass helper runs. */
+    dropAskpass?: boolean;
+    /** Replaces any inherited `GIT_ALLOW_PROTOCOL`, so only these transports run. */
+    allowProtocol?: string;
   },
 ): Promise<string> {
   await assertWorkingDirectoryAvailable(cwd);
@@ -538,12 +526,25 @@ async function runGit(
   const scopedAttributeCheck = assertScopedWorktreeAddAttributes(cwd, args);
   if (scopedAttributeCheck) await scopedAttributeCheck;
   const scoped = scopedWorktreeAddLaunch(cwd, args);
+  const environment = (): NodeJS.ProcessEnv =>
+    options?.environment ??
+    withGitRequestContextEnv(
+      getEnhancedEnv({ includeCanopySecrets: false, environment: false }),
+    );
+  const launchEnv = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv =>
+    withAllowedProtocols(
+      options?.allowProtocol,
+      withoutAskpass(options?.dropAskpass, scoped.env(env)),
+    );
   const launch = prepareBackgroundProcessLaunch(
     await getResolvedGitExecutableForSpawn(),
     scoped.args,
     options?.backgroundPriority === true,
   );
   options?.beforeLaunch?.throwIfAborted();
+  const invalidateStatusOnWrite =
+    cwd !== undefined && isGitWriteSubcommand(args);
+  if (invalidateStatusOnWrite) invalidateGitStatusCache(cwd);
   const cancel = gitTreeCancel(options?.signal, options?.timeoutMs);
   if (options?.stdin !== undefined) {
     const stdinInput = options.stdin;
@@ -553,13 +554,8 @@ async function runGit(
         launch.args,
         {
           cwd,
-          env: scoped.env({
-            ...withGitRequestContextEnv(
-              getEnhancedEnv({
-                includeCanopySecrets: false,
-                environment: false,
-              }),
-            ),
+          env: launchEnv({
+            ...environment(),
             ...(options?.disableReplaceObjects
               ? { GIT_NO_REPLACE_OBJECTS: '1' }
               : {}),
@@ -575,6 +571,7 @@ async function runGit(
         },
         (failure, stdout, stderr) => {
           cancel.done();
+          if (invalidateStatusOnWrite) invalidateGitStatusCache(cwd);
           // A cancelled call reports the cancel, even if Git exited (0 or not)
           // while its helpers were being ended.
           if (options.signal?.aborted) {
@@ -628,13 +625,8 @@ async function runGit(
 
   const pending = execFileAsync(launch.command, launch.args, {
     cwd,
-    env: scoped.env({
-      ...withGitRequestContextEnv(
-        getEnhancedEnv({
-          includeCanopySecrets: false,
-          environment: false,
-        }),
-      ),
+    env: launchEnv({
+      ...environment(),
       ...(options?.disableReplaceObjects
         ? { GIT_NO_REPLACE_OBJECTS: '1' }
         : {}),
@@ -651,13 +643,20 @@ async function runGit(
   if (launch.lowerPriorityAfterSpawn && typeof pending.child.pid === 'number') {
     lowerSpawnedProcessPriority(pending.child.pid);
   }
-  const { stdout } = await settleGit(
-    pending,
-    cancel,
-    options?.signal,
-    async (error) =>
-      rethrowClassifiedGitError(await workingDirectoryLaunchError(error, cwd)),
-  );
+  let stdout: string;
+  try {
+    ({ stdout } = await settleGit(
+      pending,
+      cancel,
+      options?.signal,
+      async (error) =>
+        rethrowClassifiedGitError(
+          await workingDirectoryLaunchError(error, cwd),
+        ),
+    ));
+  } finally {
+    if (invalidateStatusOnWrite) invalidateGitStatusCache(cwd);
+  }
 
   return options?.preserveWhitespace ? stdout : stdout.trim();
 }
@@ -876,14 +875,6 @@ function buildTurnDiffRefPrefix(projectId: string, worktreeId: string): string {
   return `${TURN_DIFF_REF_NAMESPACE}/${projectId}/${worktreeStorageKey(projectId, worktreeId)}`;
 }
 
-function buildTurnDiffRefName(
-  projectId: string,
-  worktreeId: string,
-  treeSha: string,
-): string {
-  return `${buildTurnDiffRefPrefix(projectId, worktreeId)}/${treeSha}`;
-}
-
 /** A captured turn's start-end pair, written only by the host (CAN-8806). */
 function buildTurnDiffPairRefName(
   projectId: string,
@@ -901,11 +892,12 @@ function resolveGitPath(repoPath: string, gitPath: string): string {
 async function resolveGitCommonDir(
   repoPath: string,
   signal?: AbortSignal,
+  environment?: NodeJS.ProcessEnv,
 ): Promise<string> {
   const gitCommonDir = await runGit(
     ['rev-parse', '--git-common-dir'],
     repoPath,
-    { signal },
+    { signal, environment },
   );
   return resolveGitPath(repoPath, gitCommonDir);
 }
@@ -913,13 +905,16 @@ async function resolveGitCommonDir(
 export async function getGitCommonDir(
   repoPath: string,
   signal?: AbortSignal,
+  environment?: NodeJS.ProcessEnv,
 ): Promise<string> {
   // macOS exposes /var through the /private/var symlink. Electron launches can
   // therefore observe two spellings for the same repository across processes,
   // which would split any durable state keyed by the common Git directory.
   const read = async (): Promise<string> =>
-    realpath(await resolveGitCommonDir(repoPath, signal));
-  return signal ? read() : observeGitCommonDirectory(repoPath, read);
+    realpath(await resolveGitCommonDir(repoPath, signal, environment));
+  return signal || environment
+    ? read()
+    : observeGitCommonDirectory(repoPath, read);
 }
 
 export async function getGitPath(
@@ -1021,8 +1016,10 @@ export async function getHeadCommitSha(
  * ...` is still honoured as a remote. `getRemoteHeadCommitSha` is reached from
  * an UNATTENDED background marketplace refresh using a persisted `sourceUrl`,
  * with no user in the loop to notice, so the transport is allowlisted here
- * rather than relying on the separator. `cloneRepo` has the same exposure but
- * is always user-initiated.
+ * rather than relying on the separator. `cloneRepo` has the same exposure; its
+ * one unattended caller, the refresh of Canopy's checkout of a shared
+ * marketplace for Codex (CAN-10114), admits only https without credentials or
+ * `git@host:path` (`SHARED_CODEX_MARKETPLACE_SOURCE` in plugin-service.ts).
  */
 const ALLOWED_GIT_REMOTE_SCHEMES = ['https', 'http', 'ssh', 'git', 'file'];
 
@@ -1203,26 +1200,6 @@ export async function listWorkingTreeDiffAgainstCommit(
   return result;
 }
 
-export async function listUnchangedWorkingTreePaths(
-  repoPath: string,
-  options: StrictWorkingTreeGitOptions,
-): Promise<ReadonlySet<string>> {
-  const records = decodeStrictGitPaths(
-    await runGitUntrimmedBuffer(
-      ['diff', 'HEAD', '--numstat', '-z', '--no-renames'],
-      repoPath,
-      options,
-    ),
-  );
-  const unchanged = new Set<string>();
-  for (const record of records) {
-    const match = /^(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(record);
-    if (!match) throw new Error('Git returned malformed numstat output');
-    if (match[1] === '0' && match[2] === '0') unchanged.add(match[3]);
-  }
-  return unchanged;
-}
-
 export async function listUntrackedFilesStrict(
   repoPath: string,
   options: StrictWorkingTreeGitOptions,
@@ -1263,246 +1240,6 @@ export async function getHeadCommitShaStrict(
       throw error;
     }
   }
-}
-
-export async function repositoryUsesGitLfs(
-  repoPath: string,
-  options: StrictWorkingTreeGitOptions,
-): Promise<boolean> {
-  const headCommit = await getHeadCommitShaStrict(repoPath, options);
-  if (headCommit) {
-    const headAttributes = decodeStrictGitPaths(
-      await runGitUntrimmedBuffer(
-        [
-          'ls-tree',
-          '-rz',
-          '--name-only',
-          headCommit,
-          '--',
-          '**/.gitattributes',
-          '.gitattributes',
-        ],
-        repoPath,
-        options,
-      ),
-    );
-    for (const path of headAttributes) {
-      const objectSpec = `${headCommit}:${path}`;
-      const sizeBuffer = await runGitUntrimmedBuffer(
-        ['cat-file', '-s', objectSpec],
-        repoPath,
-        options,
-      );
-      const sizeText = sizeBuffer.toString('utf8').trim();
-      if (!/^\d+$/.test(sizeText)) {
-        throw new Error('Git returned an invalid attributes blob size');
-      }
-      if (BigInt(sizeText) > BigInt(MAX_GIT_ATTRIBUTES_INSPECTION_BYTES)) {
-        return true;
-      }
-      const contents = await runGitUntrimmedBuffer(
-        ['cat-file', 'blob', '--end-of-options', objectSpec],
-        repoPath,
-        options,
-      );
-      if (bufferContainsLfsAttributes(contents)) return true;
-    }
-  }
-
-  const workingAttributes = decodeStrictGitPaths(
-    await runGitUntrimmedBuffer(
-      [
-        'ls-files',
-        '--cached',
-        '--others',
-        '--exclude-standard',
-        '-z',
-        '**/.gitattributes',
-        '.gitattributes',
-      ],
-      repoPath,
-      options,
-    ),
-  );
-  for (const path of workingAttributes) {
-    try {
-      if (await fileContainsLfsAttributes(join(repoPath, path))) return true;
-    } catch (error) {
-      if (
-        typeof error !== 'object' ||
-        error === null ||
-        !('code' in error) ||
-        error.code !== 'ENOENT'
-      ) {
-        throw error;
-      }
-    }
-  }
-  return false;
-}
-
-export type SharedContainerSymlinkTargetClassification =
-  | 'in-repository'
-  | 'escaping'
-  | 'oversized';
-
-export interface RepositoryTreeEntry {
-  mode: string;
-  type: 'blob' | 'commit' | 'tree';
-  objectId: string;
-  path: string;
-  symlinkTarget?: string;
-  symlinkEscapesRepository?: boolean;
-  symlinkTargetClassification?: SharedContainerSymlinkTargetClassification;
-}
-
-export function decodeUtf8SymlinkTarget(
-  bytes: Uint8Array,
-  errorMessage: string,
-): string {
-  try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  } catch {
-    throw new Error(errorMessage);
-  }
-}
-
-export function isInRepositorySymlinkTarget(
-  linkPath: string,
-  target: string,
-): boolean {
-  if (
-    target.length === 0 ||
-    target.includes('\0') ||
-    posix.isAbsolute(target) ||
-    /^[A-Za-z]:/.test(target)
-  ) {
-    return false;
-  }
-  const resolved = posix.normalize(posix.join(posix.dirname(linkPath), target));
-  return resolved !== '..' && !resolved.startsWith('../');
-}
-
-// macOS rejects symlink targets at or above its 1 KiB path limit. Keep the
-// publisher and every recipient path below that host boundary so an accepted
-// target is materializable rather than becoming an OS-dependent failure.
-export const MAX_SHARED_CONTAINER_SYMLINK_TARGET_BYTES = 1023;
-
-export function classifySharedContainerSymlinkTarget(
-  linkPath: string,
-  target: string,
-): SharedContainerSymlinkTargetClassification {
-  if (!isInRepositorySymlinkTarget(linkPath, target)) return 'escaping';
-  if (
-    Buffer.byteLength(target, 'utf8') >
-    MAX_SHARED_CONTAINER_SYMLINK_TARGET_BYTES
-  ) {
-    return 'oversized';
-  }
-  return 'in-repository';
-}
-
-export async function inspectRepositoryTreeEntryKinds(
-  repoPath: string,
-  options: StrictWorkingTreeGitOptions,
-): Promise<RepositoryTreeEntry[]> {
-  const records = decodeStrictGitPaths(
-    await runGitUntrimmedBuffer(
-      ['ls-tree', '-rz', '--full-tree', 'HEAD'],
-      repoPath,
-      options,
-    ),
-  );
-  const entries: RepositoryTreeEntry[] = [];
-  for (const record of records) {
-    const match =
-      /^(\d{6}) (blob|commit|tree) ([0-9a-f]{40,64})\t([\s\S]+)$/.exec(record);
-    if (!match) throw new Error(`Git returned malformed tree entry: ${record}`);
-    const entry: RepositoryTreeEntry = {
-      mode: match[1],
-      type: match[2] as RepositoryTreeEntry['type'],
-      objectId: match[3],
-      path: match[4],
-    };
-    if (entry.mode !== '120000') {
-      entries.push(entry);
-      continue;
-    }
-    const sizeBuffer = await runGitUntrimmedBuffer(
-      ['cat-file', '-s', entry.objectId],
-      repoPath,
-      options,
-    );
-    const sizeText = sizeBuffer.toString('utf8').trim();
-    if (!/^\d+$/.test(sizeText)) {
-      throw new Error('Git returned an invalid symlink blob size');
-    }
-    if (BigInt(sizeText) > BigInt(MAX_SHARED_CONTAINER_SYMLINK_TARGET_BYTES)) {
-      entries.push({
-        ...entry,
-        symlinkTargetClassification: 'oversized',
-      });
-      continue;
-    }
-    const targetBuffer = await runGitUntrimmedBuffer(
-      ['cat-file', 'blob', '--end-of-options', entry.objectId],
-      repoPath,
-      options,
-    );
-    const target = decodeUtf8SymlinkTarget(
-      targetBuffer,
-      'Repository contains a non-UTF-8 symlink target',
-    );
-    const classification = classifySharedContainerSymlinkTarget(
-      entry.path,
-      target,
-    );
-    entries.push({
-      ...entry,
-      symlinkTarget: target,
-      symlinkEscapesRepository: classification === 'escaping',
-      symlinkTargetClassification: classification,
-    });
-  }
-  return entries;
-}
-
-export async function persistTurnDiffTreeRef(
-  repoPath: string,
-  projectId: string,
-  worktreeId: string,
-  treeSha: string,
-  pairStartTrees: readonly string[] = [],
-): Promise<void> {
-  if (
-    ![treeSha, ...pairStartTrees].every((tree) => GIT_OBJECT_ID_RE.test(tree))
-  ) {
-    throw new Error('Invalid tree SHA');
-  }
-
-  await runGit(
-    [
-      'update-ref',
-      buildTurnDiffRefName(projectId, worktreeId, treeSha),
-      treeSha,
-    ],
-    repoPath,
-  );
-  // A pair only lets a remote caller read the turn: a failed write leaves it
-  // refused remotely and never costs the local turn diff (#11775 review 4).
-  for (const startTree of pairStartTrees)
-    await runGit(
-      [
-        'update-ref',
-        '--end-of-options',
-        buildTurnDiffPairRefName(projectId, worktreeId, startTree, treeSha),
-        treeSha,
-      ],
-      repoPath,
-    ).catch((error: unknown) => {
-      // eslint-disable-next-line no-console
-      console.warn('[git] Could not record a turn diff pair', { error });
-    });
 }
 
 /**
@@ -1656,55 +1393,10 @@ async function fetchOriginBranchRef(
     ],
     repoPath,
     {
-      signal: AbortSignal.timeout(SHARED_CONTAINER_GIT_REMOTE_TIMEOUT_MS),
+      signal: AbortSignal.timeout(GIT_REMOTE_PROBE_TIMEOUT_MS),
       nonInteractive: true,
     },
   );
-}
-
-/**
- * Resolve an origin branch against the live remote instead of trusting the
- * local tracking ref, which may remain after the branch was deleted remotely.
- * Transport/authentication failures intentionally propagate so callers can
- * distinguish an inconclusive probe from a confirmed missing branch.
- */
-export async function getLiveOriginBranchSha(
-  repoPath: string,
-  branchName: string,
-): Promise<string | null> {
-  const refName = `refs/heads/${branchName}`;
-  const signal = AbortSignal.timeout(SHARED_CONTAINER_GIT_REMOTE_TIMEOUT_MS);
-  const output = await runGit(
-    ['ls-remote', '--heads', 'origin', refName],
-    repoPath,
-    { signal, nonInteractive: true, preserveWhitespace: true },
-  );
-  for (const line of output.split(/\r?\n/)) {
-    const [sha, resolvedRefName] = line.split('\t', 2);
-    if (
-      resolvedRefName === refName &&
-      typeof sha === 'string' &&
-      /^[0-9a-f]{40}$/i.test(sha)
-    ) {
-      await runGit(['fetch', '--no-tags', 'origin', refName], repoPath, {
-        signal,
-        nonInteractive: true,
-      });
-      // Verify the advertised object directly. FETCH_HEAD is shared mutable
-      // state for the worktree and may be rewritten by an unrelated background
-      // fetch between these commands.
-      await runGit(
-        ['cat-file', '-e', '--end-of-options', `${sha}^{commit}`],
-        repoPath,
-        {
-          signal,
-          nonInteractive: true,
-        },
-      );
-      return sha;
-    }
-  }
-  return null;
 }
 
 async function listOriginBranchNames(
@@ -1869,67 +1561,6 @@ export async function getMergeBaseForBranch(
   }
 }
 
-export async function listRemoteTrackingCandidates(
-  repoPath: string,
-  effectiveBaseBranch?: string,
-): Promise<string[]> {
-  const branch = await getCurrentBranch(repoPath).catch(() => null);
-  const candidates: string[] = [];
-  if (branch) {
-    const upstream = await runGit(
-      ['for-each-ref', '--format=%(upstream)', `refs/heads/${branch}`],
-      repoPath,
-      { preserveWhitespace: true },
-    ).then(
-      (value) => value.replace(/\r?\n$/, ''),
-      () => '',
-    );
-    if (upstream) candidates.push(upstream);
-    candidates.push(`refs/remotes/origin/${branch}`);
-  }
-  if (effectiveBaseBranch) {
-    candidates.push(
-      effectiveBaseBranch.startsWith('refs/remotes/')
-        ? effectiveBaseBranch
-        : `refs/remotes/origin/${effectiveBaseBranch}`,
-    );
-  }
-  candidates.push('refs/remotes/origin/HEAD');
-  const existing: string[] = [];
-  for (const candidate of Array.from(new Set(candidates))) {
-    const resolved = await resolveExactRefSha(repoPath, candidate).catch(
-      () => '',
-    );
-    if (/^[a-fA-F0-9]{40}$/.test(resolved)) existing.push(candidate);
-  }
-  return existing;
-}
-
-/**
- * Read the local SHA a push/fetch last recorded for the current branch.
- *
- * The diff-stats sweep calls this frequently, so it deliberately performs no
- * network I/O and resolves exactly one commit ref: the configured upstream,
- * falling back to `origin/<branch>` when no upstream is configured.
- */
-export async function getRemoteTrackingCommitSha(
-  repoPath: string,
-): Promise<string | null> {
-  const branch = await getCurrentBranch(repoPath).catch(() => null);
-  if (!branch || branch === 'HEAD') return null;
-  const upstream = await runGit(
-    ['for-each-ref', '--format=%(upstream)', `refs/heads/${branch}`],
-    repoPath,
-    { preserveWhitespace: true },
-  ).then(
-    (value) => value.replace(/\r?\n$/, ''),
-    () => '',
-  );
-  const ref = upstream || `refs/remotes/origin/${branch}`;
-  const sha = await resolveExactRefSha(repoPath, ref).catch(() => '');
-  return /^[a-fA-F0-9]{40}$/.test(sha) ? sha : null;
-}
-
 export async function mergeBase(
   repoPath: string,
   a: string,
@@ -1948,47 +1579,6 @@ export async function mergeBase(
     repoPath,
   ).catch(() => '');
   return /^[a-fA-F0-9]{40}$/.test(result) ? result : null;
-}
-
-export async function countCommits(
-  repoPath: string,
-  range: string,
-): Promise<number> {
-  const result = await runGit(
-    ['rev-list', '--count', '--end-of-options', range],
-    repoPath,
-  );
-  const count = Number.parseInt(result, 10);
-  if (!Number.isSafeInteger(count) || count < 0) {
-    throw new Error('Git returned an invalid commit count');
-  }
-  return count;
-}
-
-export async function listTrackedFiles(
-  cwd: string,
-  options?: {
-    pathspecs: string[];
-    maxBuffer: number;
-    timeoutMs: number;
-    /** List only index entries, without untracked files. */
-    cachedOnly?: boolean;
-  },
-): Promise<string[]> {
-  const output = await runGit(
-    [
-      ...(options
-        ? ['-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false']
-        : []),
-      'ls-files',
-      '--cached',
-      ...(options?.cachedOnly ? [] : ['--others', '--exclude-standard']),
-      ...(options ? ['-z', '--', ...options.pathspecs] : []),
-    ],
-    cwd,
-    options ? { ...options, preserveWhitespace: true } : undefined,
-  );
-  return output.split(options ? '\0' : '\n').filter(Boolean);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -2221,7 +1811,7 @@ export async function getRepoName(dir: string): Promise<string> {
 /**
  * Build the `git` argv for a clone.
  *
- * When `followRedirects` is false, `-c http.followRedirects=false` is placed
+ * When `followRedirects` is false, {@link STRICT_REMOTE_CONFIG} is placed
  * BEFORE the `clone` subcommand — the only position git honors a config
  * override — which refuses ALL HTTP redirects for this clone. That is the SSRF
  * defense the initial-URL allowlist cannot provide: an attacker-influenceable
@@ -2239,7 +1829,7 @@ export function buildCloneRepoArgs(
   cloneFlags: readonly string[] = [],
 ): string[] {
   return [
-    ...(followRedirects ? [] : ['-c', 'http.followRedirects=false']),
+    ...(followRedirects ? [] : STRICT_REMOTE_CONFIG),
     'clone',
     ...cloneFlags,
     '--',
@@ -2263,10 +1853,12 @@ export async function cloneRepo(
 ): Promise<void> {
   // Default stays redirect-following so unrelated callers (workspace/repo
   // clones of trusted remotes) are unchanged; only callers that pass
-  // `followRedirects: false` (the portal external-install path) refuse them.
+  // `followRedirects: false` (a plugin from a share or a remote session)
+  // refuse them.
+  const strict = options?.followRedirects === false;
   const gitOptions = {
     nonInteractive: options?.nonInteractive === true,
-    skipLfsSmudge: options?.skipLfsSmudge === true,
+    skipLfsSmudge: strict || options?.skipLfsSmudge === true,
     signal: options?.signal,
     timeoutMs: options?.timeoutMs,
   };
@@ -2285,7 +1877,12 @@ export async function cloneRepo(
         gitOptions,
       );
     },
-    checkOut: () => checkOutClonedHead(destination, gitOptions),
+    checkOut: () =>
+      strict
+        ? withoutCheckoutFilters(destination, '* -filter\n', () =>
+            checkOutClonedHead(destination, gitOptions, STRICT_REMOTE_CONFIG),
+          )
+        : checkOutClonedHead(destination, gitOptions),
   });
 }
 
@@ -2302,9 +1899,10 @@ async function checkOutClonedHead(
     signal?: AbortSignal;
     timeoutMs?: number;
   },
+  config: readonly string[] = [],
 ): Promise<void> {
   if (await clonedHeadExists(destination, gitOptions.signal))
-    await runGit(['checkout', '-q', '-f'], destination, gitOptions);
+    await runGit([...config, 'checkout', '-q', '-f'], destination, gitOptions);
 }
 
 /** Whether a fresh clone's HEAD names a commit; an unborn HEAD does not. */
@@ -2613,445 +2211,121 @@ async function cloneThenCheckOutWithLiveProgress(
   });
 }
 
-interface BoundedRemoteGitOptions {
-  nonInteractive?: boolean;
-  skipLfsSmudge?: boolean;
-  signal?: AbortSignal;
-  timeoutMs?: number;
-}
-
 /**
- * Initialize a managed checkout without downloading repository history or
- * blobs outside one validated commit. The filtered, depth-one fetch leaves the
- * worktree empty; the caller can inspect its publisher-independent budget
- * before checkout lazily downloads the already-accounted blobs.
+ * Check out one revision of `url` into a new `destination`: the pinned
+ * `commitSha` when given (verified after checkout, never another commit), else
+ * `ref`, else the remote's HEAD. Returns the checked-out commit. The caller
+ * validates `ref` and `commitSha` against its allow-list first; both are passed
+ * after `--end-of-options`. Hooks, filters (LFS) and redirects behave as in
+ * `cloneRepo`.
  */
-export async function cloneRepoAtCommit(
+export async function fetchRepoRevision(
   url: string,
   destination: string,
-  commitSha: string,
-  options: BoundedRemoteGitOptions = {},
-): Promise<void> {
-  if (!/^[a-fA-F0-9]{40}$/.test(commitSha)) {
-    throw new Error('A full commit SHA is required for a bounded clone');
-  }
-  const runOptions = {
-    nonInteractive: options.nonInteractive === true,
-    skipLfsSmudge: options.skipLfsSmudge === true,
-    signal: options.signal,
-    timeoutMs: options.timeoutMs,
-  };
-  await runGit(['init', '--', destination], undefined, runOptions);
-  await runGit(['remote', 'add', '--', 'origin', url], destination, runOptions);
-  await fetchRemoteCommit(destination, commitSha, options);
-}
-
-/** Fetch only one commit graph/tree, deferring its blobs until checkout. */
-export async function fetchRemoteCommit(
-  repoPath: string,
-  commitSha: string,
-  options: BoundedRemoteGitOptions = {},
-): Promise<void> {
-  if (!/^[a-fA-F0-9]{40}$/.test(commitSha)) {
-    throw new Error('A full commit SHA is required for a bounded fetch');
-  }
-  await runGit(
-    ['fetch', '--depth=1', '--filter=blob:none', 'origin', commitSha],
-    repoPath,
-    {
-      nonInteractive: options.nonInteractive === true,
-      skipLfsSmudge: options.skipLfsSmudge === true,
-      signal: options.signal,
-      timeoutMs: options.timeoutMs,
-    },
-  );
-}
-
-/** Initialize a local repository from the fixed ref in a verified snapshot bundle. */
-export async function initializeRepoFromSnapshotBundle(
-  bundlePath: string,
-  destination: string,
-  commitSha: string,
-  options: BoundedRemoteGitOptions = {},
-): Promise<void> {
-  if (!/^[a-fA-F0-9]{40}$/.test(commitSha)) {
-    throw new Error('A full commit SHA is required for a snapshot bundle');
-  }
-  const runOptions = {
-    nonInteractive: true,
-    skipLfsSmudge: true,
-    signal: options.signal,
-    timeoutMs: options.timeoutMs,
-  };
-  await runGit(['init', '--', destination], undefined, runOptions);
-  await runGit(
-    ['fetch', '--no-tags', '--', bundlePath, 'refs/heads/snapshot'],
-    destination,
-    runOptions,
-  );
-  await runGit(
-    ['cat-file', '-e', '--end-of-options', `${commitSha}^{commit}`],
-    destination,
-    runOptions,
-  );
-}
-
-/**
- * Realize the blobs a two-commit diff needs, in one bounded pass.
- *
- * A shared-container replica is a `--filter=blob:none` partial clone whose tree
- * is sealed read-only once materialization finishes, so git can no longer write
- * lazily fetched objects at read time. Walking the diff here — while the tree is
- * still writable — hydrates exactly the blobs the changed paths need and nothing
- * else, so later committed-file reads are purely local (CAN-2551).
- *
- * The cost is bounded by the size of the branch's own diff, not by the
- * repository, which is why the whole tree is still never un-filtered.
- */
-export async function warmCommitRangeDiffObjects(
-  repoPath: string,
-  oldCommitSha: string,
-  newCommitSha: string,
-  options: BoundedRemoteGitOptions = {},
-): Promise<void> {
+  revision: { commitSha?: string; ref?: string },
+  options: { followRedirects?: boolean } = {},
+): Promise<string> {
   if (
-    !/^[a-fA-F0-9]{40}$/.test(oldCommitSha) ||
-    !/^[a-fA-F0-9]{40}$/.test(newCommitSha)
+    revision.commitSha !== undefined &&
+    !/^[a-fA-F0-9]{40}$/.test(revision.commitSha)
   ) {
-    throw new Error('Full commit SHAs are required to warm a diff range');
+    throw new Error('A full commit SHA is required for a pinned fetch');
   }
-  // The warm decides which blobs get hydrated, so its object view must match
-  // the reader's exactly — every read-side call in this file disables object
-  // replacement, and a mismatch here would leave the reader hitting missing
-  // blobs behind a marker that says the range is ready (CAN-2551).
+  const strict = options.followRedirects === false;
+  const config = strict ? STRICT_REMOTE_CONFIG : [];
+  await runGit(['init', '-q', '--', destination]);
+  await runGit(['remote', 'add', '--', 'origin', url], destination);
   await runGit(
     [
-      'diff',
-      '--numstat',
-      '--no-renames',
-      '--no-ext-diff',
-      '--no-textconv',
+      ...config,
+      'fetch',
+      '--depth=1',
+      '--no-tags',
+      'origin',
       '--end-of-options',
-      oldCommitSha,
-      newCommitSha,
+      revision.commitSha ?? revision.ref ?? 'HEAD',
     ],
-    repoPath,
-    {
-      nonInteractive: options.nonInteractive === true,
-      skipLfsSmudge: options.skipLfsSmudge === true,
-      disableReplaceObjects: true,
-      signal: options.signal,
-      timeoutMs: options.timeoutMs,
-    },
+    destination,
   );
-}
-
-/**
- * Materialize the literal blobs stored by a commit without invoking checkout,
- * clean/smudge filters, EOL conversion, or working-tree encodings.
- */
-export async function materializeGitCommitRaw(
-  repoPath: string,
-  commitSha: string,
-  options: MaterializeGitCommitRawOptions,
-): Promise<RawGitTreeUsage> {
-  if (!/^[a-fA-F0-9]{40}$/.test(commitSha)) {
-    throw new Error('A full commit SHA is required for raw materialization');
-  }
-  const deadline =
-    options.timeoutMs !== undefined && options.timeoutMs > 0
-      ? Date.now() + options.timeoutMs
-      : null;
-  const remainingTimeout = (): number | undefined => {
-    if (deadline === null) return undefined;
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) {
-      throw new Error('Raw Git materialization timed out');
-    }
-    return remaining;
-  };
-  const entries = (await readdir(repoPath)).filter((entry) => entry !== '.git');
-  await Promise.all(
-    entries.map((entry) =>
-      rm(join(repoPath, entry), { recursive: true, force: true }),
-    ),
-  );
-  const localOnlyGitConfig =
-    options.allowPromisorFetch === false
-      ? ['-c', 'remote.origin.promisor=false']
-      : [];
-  const listing = await runGit(
-    [
-      ...localOnlyGitConfig,
-      'ls-tree',
-      '-rz',
-      '--full-tree',
-      '--end-of-options',
-      commitSha,
-    ],
-    repoPath,
-    {
-      signal: options.signal,
-      timeoutMs: remainingTimeout(),
-      nonInteractive: true,
-      skipLfsSmudge: true,
-      disableReplaceObjects: true,
-    },
-  );
-  const records = listing.split('\0').filter(Boolean);
-  if (options.maxFiles !== undefined && records.length > options.maxFiles) {
-    throw new Error('Raw Git tree exceeds the materialized file limit');
-  }
-  const blobs = records
-    .map((record) => {
-      const tab = record.indexOf('\t');
-      const header = tab >= 0 ? record.slice(0, tab) : '';
-      const relativePath = tab >= 0 ? record.slice(tab + 1) : '';
-      const match = /^(100644|100755|120000) blob ([a-f0-9]{40,64})$/.exec(
-        header,
-      );
-      if (!match) {
-        throw new Error('Raw Git tree contains an unsupported entry');
-      }
-      return {
-        mode: match[1] as '100644' | '100755' | '120000',
-        objectId: match[2],
-        relativePath,
-        destination: options.resolveDestination(relativePath),
-      };
-    })
-    .sort(
-      (left, right) =>
-        Number(left.mode === '120000') - Number(right.mode === '120000'),
+  const checkOut = async (): Promise<void> => {
+    await runGit(
+      [...config, 'checkout', '-q', '-f', '--detach', 'FETCH_HEAD'],
+      destination,
+      { skipLfsSmudge: strict },
     );
-  if (options.rejectSymlinks && blobs.some((blob) => blob.mode === '120000')) {
-    throw new RawGitTreeSymlinkUnsupportedError();
-  }
-
-  const isPromisorRemote = await runGit(
-    [
-      'config',
-      '--bool',
-      '--default',
-      'false',
-      '--get',
-      'remote.origin.promisor',
-    ],
-    repoPath,
-    { timeoutMs: remainingTimeout() },
-  ).then((value) => value === 'true');
+  };
+  await (strict
+    ? withoutCheckoutFilters(destination, '* -filter\n', checkOut)
+    : checkOut());
+  const head = await runGit(
+    ['rev-parse', '--verify', 'HEAD^{commit}'],
+    destination,
+  );
   if (
-    options.allowPromisorFetch !== false &&
-    isPromisorRemote &&
-    blobs.length > 0
+    revision.commitSha !== undefined &&
+    head.toLowerCase() !== revision.commitSha.toLowerCase()
   ) {
+    throw new Error('The fetched commit does not match the pinned commit');
+  }
+  return head;
+}
+
+/**
+ * CAN-9546: resolves only when `commitSha` is `tip` or one of its ancestors
+ * on `url`, so a pin can't name a commit the listing never offered (a
+ * fork-network object GitHub serves by sha, a force-pushed-away commit).
+ * Fetches the tip's commits only (`--filter=tree:0`) into `scratch`, which it
+ * removes. `tip` is validated by the caller and passed after
+ * `--end-of-options`.
+ */
+export async function assertCommitReachable(
+  url: string,
+  scratch: string,
+  commitSha: string,
+  tip: string,
+  options: { followRedirects?: boolean } = {},
+): Promise<void> {
+  if (!/^[a-fA-F0-9]{40}$/.test(commitSha)) {
+    throw new Error('A full commit SHA is required for a reachability check');
+  }
+  const config = options.followRedirects === false ? STRICT_REMOTE_CONFIG : [];
+  try {
+    await runGit(['init', '-q', '--', scratch]);
+    await runGit(['remote', 'add', '--', 'origin', url], scratch);
     await runGit(
       [
+        ...config,
         'fetch',
-        '--quiet',
+        '--filter=tree:0',
         '--no-tags',
-        '--no-write-fetch-head',
-        '--stdin',
         'origin',
+        '--end-of-options',
+        tip,
       ],
-      repoPath,
-      {
-        stdin: `${Array.from(new Set(blobs.map(({ objectId }) => objectId))).join('\n')}\n`,
-        signal: options.signal,
-        timeoutMs: remainingTimeout(),
-        nonInteractive: true,
-        skipLfsSmudge: true,
-        disableReplaceObjects: true,
-      },
+      scratch,
     );
+    // No promisor remote is left, so a commit absent from the tip's history
+    // is never fetched lazily (outside the strict settings): it rejects, as
+    // exit 1 (not an ancestor) does.
+    await runGit(['remote', 'remove', 'origin'], scratch);
+    await runGit(
+      ['config', '--unset-all', 'extensions.partialclone'],
+      scratch,
+    ).catch(() => undefined);
+    await runGit(
+      [
+        ...config,
+        'merge-base',
+        '--is-ancestor',
+        '--end-of-options',
+        commitSha.toLowerCase(),
+        'FETCH_HEAD',
+      ],
+      scratch,
+    );
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
   }
-  if (blobs.length === 0) {
-    return { fileCount: 0, totalBytes: BigInt(0) };
-  }
-
-  const launch = prepareBackgroundProcessLaunch(
-    await getResolvedGitExecutableForSpawn(),
-    [...localOnlyGitConfig, 'cat-file', '--batch'],
-    false,
-  );
-  const child = spawn(launch.command, launch.args, {
-    cwd: repoPath,
-    env: {
-      ...withGitRequestContextEnv(
-        getEnhancedEnv({ includeCanopySecrets: false, environment: false }),
-      ),
-      GIT_NO_REPLACE_OBJECTS: '1',
-      GIT_TERMINAL_PROMPT: '0',
-      GCM_INTERACTIVE: 'never',
-      GIT_LFS_SKIP_SMUDGE: '1',
-      ...(options.allowPromisorFetch === false
-        ? { GIT_NO_LAZY_FETCH: '1' }
-        : {}),
-    },
-    signal: options.signal,
-    timeout: remainingTimeout(),
-    windowsHide: process.platform === 'win32',
-  });
-  if (launch.lowerPriorityAfterSpawn && typeof child.pid === 'number') {
-    lowerSpawnedProcessPriority(child.pid);
-  }
-  child.stdin.on('error', () => undefined);
-  child.stdin.end(`${blobs.map(({ objectId }) => objectId).join('\n')}\n`);
-  let stderr = '';
-  child.stderr.setEncoding('utf8');
-  child.stderr.on('data', (chunk: string) => {
-    if (stderr.length < 64 * 1024) stderr += chunk;
-  });
-  const childCompletion = new Promise<number | null>((resolveExit, reject) => {
-    child.once('error', reject);
-    child.once('close', resolveExit);
-  });
-  void childCompletion.catch(() => undefined);
-  const stdout = child.stdout[Symbol.asyncIterator]();
-  let pending = Buffer.alloc(0);
-  const fillPending = async (): Promise<void> => {
-    const next = await stdout.next();
-    if (next.done) {
-      throw new Error(stderr.trim() || 'Raw Git blob stream ended early');
-    }
-    const value: unknown = next.value;
-    if (!Buffer.isBuffer(value)) {
-      throw new Error('Raw Git blob stream returned invalid data');
-    }
-    const chunk = Buffer.from(value);
-    pending =
-      pending.byteLength === 0 ? chunk : Buffer.concat([pending, chunk]);
-  };
-  const readHeader = async (): Promise<string> => {
-    let newline = pending.indexOf(0x0a);
-    while (newline < 0) {
-      if (pending.byteLength > 256) {
-        throw new Error('Raw Git blob header is invalid');
-      }
-      await fillPending();
-      newline = pending.indexOf(0x0a);
-    }
-    const header = pending.subarray(0, newline).toString('ascii');
-    pending = pending.subarray(newline + 1);
-    return header;
-  };
-  const writeBlob = async (
-    handle: Awaited<ReturnType<typeof open>>,
-    size: bigint,
-  ): Promise<void> => {
-    let remaining = size;
-    while (remaining > BigInt(0)) {
-      if (pending.byteLength === 0) await fillPending();
-      const length =
-        remaining < BigInt(pending.byteLength)
-          ? Number(remaining)
-          : pending.byteLength;
-      const bytes = pending.subarray(0, length);
-      let offset = 0;
-      while (offset < bytes.byteLength) {
-        const { bytesWritten } = await handle.write(bytes, offset);
-        if (bytesWritten === 0) {
-          throw new Error('Unable to persist raw Git blob');
-        }
-        offset += bytesWritten;
-      }
-      pending = pending.subarray(length);
-      remaining -= BigInt(length);
-    }
-    if (pending.byteLength === 0) await fillPending();
-    if (pending[0] !== 0x0a) {
-      throw new Error('Raw Git blob separator is invalid');
-    }
-    pending = pending.subarray(1);
-  };
-  const readBlob = async (size: bigint): Promise<Buffer | null> => {
-    const bytes =
-      size <= BigInt(MAX_SHARED_CONTAINER_SYMLINK_TARGET_BYTES)
-        ? Buffer.alloc(Number(size))
-        : null;
-    let remaining = size;
-    let offset = 0;
-    while (remaining > BigInt(0)) {
-      if (pending.byteLength === 0) await fillPending();
-      const length =
-        remaining < BigInt(pending.byteLength)
-          ? Number(remaining)
-          : pending.byteLength;
-      if (bytes) pending.copy(bytes, offset, 0, length);
-      pending = pending.subarray(length);
-      offset += length;
-      remaining -= BigInt(length);
-    }
-    if (pending.byteLength === 0) await fillPending();
-    if (pending[0] !== 0x0a) {
-      throw new Error('Raw Git blob separator is invalid');
-    }
-    pending = pending.subarray(1);
-    return bytes;
-  };
-
-  let totalBytes = BigInt(0);
-  try {
-    for (const blob of blobs) {
-      remainingTimeout();
-      const header = await readHeader();
-      const match = /^([a-f0-9]{40,64}) blob ([0-9]+)$/.exec(header);
-      if (!match || match[1] !== blob.objectId) {
-        throw new Error('Raw Git blob header is invalid');
-      }
-      const blobBytes = BigInt(match[2]);
-      totalBytes += blobBytes;
-      if (options.maxBytes !== undefined && totalBytes > options.maxBytes) {
-        throw new Error('Raw Git tree exceeds the materialized byte limit');
-      }
-      await mkdir(dirname(blob.destination), { recursive: true });
-      const temporaryPath = `${blob.destination}.canopy-raw-${randomUUID()}`;
-      if (blob.mode === '120000') {
-        const targetBytes = await readBlob(blobBytes);
-        if (!targetBytes) continue;
-        const target = decodeUtf8SymlinkTarget(
-          targetBytes,
-          'Raw Git tree contains a non-UTF-8 symlink target',
-        );
-        if (
-          classifySharedContainerSymlinkTarget(blob.relativePath, target) !==
-          'in-repository'
-        ) {
-          continue;
-        }
-        await symlink(target, temporaryPath);
-        try {
-          await rename(temporaryPath, blob.destination);
-        } finally {
-          await rm(temporaryPath, { force: true });
-        }
-        continue;
-      }
-      const handle = await open(
-        temporaryPath,
-        'wx',
-        blob.mode === '100755' ? 0o755 : 0o644,
-      );
-      try {
-        await writeBlob(handle, blobBytes);
-        await handle.close();
-        await rename(temporaryPath, blob.destination);
-      } catch (error) {
-        await handle.close().catch(() => undefined);
-        await rm(temporaryPath, { force: true });
-        throw error;
-      }
-    }
-    const exitCode = await childCompletion;
-    if (exitCode !== 0) {
-      throw new Error(stderr.trim() || 'Unable to read raw Git blobs');
-    }
-  } catch (error) {
-    child.kill();
-    await childCompletion.catch(() => undefined);
-    throw error;
-  }
-  return { fileCount: records.length, totalBytes };
 }
 
 export async function fetchOrigin(
@@ -3296,175 +2570,17 @@ export async function hasAutostashEntry(repoPath: string): Promise<boolean> {
 
 export async function hasUnmergedPaths(repoPath: string): Promise<boolean> {
   try {
-    const output = await runGit(['status', '--porcelain=v1'], repoPath);
+    const output = await runGitStatusCoalesced(
+      ['status', '--porcelain=v1'],
+      repoPath,
+      { ttlMs: 0, fresh: true },
+    );
     return output
       .split('\n')
       .some((line) => /^(U[UADM]|[ADM]U|DD|AA)/.test(line));
   } catch {
     return false;
   }
-}
-
-export async function discardUncommittedChanges(
-  repoPath: string,
-): Promise<void> {
-  await runGit(['reset', '--hard', 'HEAD'], repoPath);
-  await runGit(['clean', '-fd'], repoPath);
-}
-
-export interface SnapshotRestoreRef {
-  treeSha: string;
-  headCommitSha?: string;
-}
-
-/**
- * Restore a repository to a previously captured snapshot.
- *
- * - When `headCommitSha` is provided, hard-resets HEAD to that commit so
- *   commits the agent created during a turn are rolled back.
- * - Then overlays the captured working-tree state via `read-tree --reset -u`
- *   so any uncommitted edits at snapshot time are restored.
- * - Finally `git clean -fd` removes files that were created since the
- *   snapshot. Ignored files (gitignored build artifacts like `node_modules`)
- *   are left alone.
- *
- * The order matters: the HEAD reset is what makes the index/working tree
- * match the captured commit; `read-tree --reset -u` then puts in any
- * uncommitted state that existed at snapshot time.
- */
-export async function restoreToSnapshot(
-  repoPath: string,
-  ref: SnapshotRestoreRef,
-): Promise<void> {
-  if (!GIT_OBJECT_ID_RE.test(ref.treeSha)) {
-    throw new Error('Invalid tree SHA');
-  }
-  if (
-    ref.headCommitSha !== undefined &&
-    !GIT_OBJECT_ID_RE.test(ref.headCommitSha)
-  ) {
-    throw new Error('Invalid HEAD commit SHA');
-  }
-
-  if (ref.headCommitSha) {
-    await runGit(
-      disableGitHooks(['reset', '--hard', revisionArgument(ref.headCommitSha)]),
-      repoPath,
-    );
-  } else {
-    let headExists = false;
-    try {
-      await runGit(
-        disableGitHooks(['rev-parse', '--verify', 'HEAD']),
-        repoPath,
-      );
-      headExists = true;
-    } catch {
-      headExists = false;
-    }
-    if (headExists) {
-      await runGit(disableGitHooks(['update-ref', '-d', 'HEAD']), repoPath);
-    }
-    await runGit(disableGitHooks(['read-tree', '--empty']), repoPath);
-  }
-
-  await runGit(
-    disableGitHooks(['read-tree', '--reset', '-u', ref.treeSha]),
-    repoPath,
-  );
-  await runGit(disableGitHooks(['clean', '-fd']), repoPath);
-}
-
-/**
- * Revert a single uncommitted file to its HEAD state.
- * Strategy varies by status to handle files that may not exist in HEAD.
- */
-export async function revertUncommittedFile(
-  repoPath: string,
-  filePath: string,
-  status: ChangedFileStatus,
-  previousPath?: string,
-): Promise<void> {
-  switch (status) {
-    case 'untracked':
-      await unlink(join(repoPath, filePath));
-      break;
-
-    case 'added':
-      // Newly staged files don't exist in HEAD; git rm -f reliably removes them.
-      await runGit(['rm', '-f', '--', filePath], repoPath);
-      break;
-
-    case 'copied':
-      // Remove the copy; the original at previousPath is unchanged.
-      await runGit(['rm', '-f', '--', filePath], repoPath);
-      break;
-
-    case 'renamed': {
-      if (!previousPath) {
-        throw new Error(
-          `Cannot revert renamed file "${filePath}": previousPath is required`,
-        );
-      }
-      // A rename is delete(previousPath) + add(filePath); restore both.
-      await runGit(
-        [
-          'restore',
-          '--source=HEAD',
-          '--staged',
-          '--worktree',
-          '--',
-          filePath,
-          previousPath,
-        ],
-        repoPath,
-      );
-      break;
-    }
-
-    case 'modified':
-    case 'deleted':
-    case 'type-changed':
-    case 'unmerged':
-      await runGit(
-        ['restore', '--source=HEAD', '--staged', '--worktree', '--', filePath],
-        repoPath,
-      );
-      break;
-
-    case 'unknown':
-      throw new Error(
-        `Cannot revert file "${filePath}": unknown status is not supported`,
-      );
-
-    default: {
-      const _exhaustive: never = status;
-      throw new Error(`Unhandled file status: ${String(_exhaustive)}`);
-    }
-  }
-}
-
-export async function checkoutLocalOrRemoteBranch(
-  repoPath: string,
-  branchName: string,
-): Promise<void> {
-  if (await doesLocalBranchExist(repoPath, branchName)) {
-    await runGit(['switch', '--no-guess', '--', branchName], repoPath);
-    return;
-  }
-
-  await runGit(
-    [
-      ...GIT_EXACT_CATALOGUE_REF_ARGS,
-      'checkout',
-      '-b',
-      branchName,
-      '--track',
-      `refs/remotes/origin/${branchName}`,
-      '--',
-    ],
-    repoPath,
-  );
 }
 
 async function abortMerge(repoPath: string): Promise<void> {
@@ -4756,11 +3872,8 @@ export async function getChangedFilesList(
   // the same C-quoted fields as `diff`; quoted tabs and newlines stay on one
   // line. The builders decode those fields to actual filename identity.
   //
-  // This helper feeds display surfaces — the activity panel and the
-  // shared-container share preview — which rendered `"caf\303\251.md"`
-  // verbatim. It is *not* the publish path: the manifest's uncommitted half
-  // goes through `listWorkingTreeDiffAgainstHead` and `listUntrackedFilesStrict`,
-  // which are already `-z` and unaffected (CAN-2551).
+  // This helper feeds display surfaces such as the activity panel, which
+  // rendered `"caf\303\251.md"` verbatim (CAN-2551).
   // `diff HEAD` can omit unmerged index paths (merge, rebase, cherry-pick, or
   // revert).
   const [statusOutput, numstatOutput, untrackedOutput, unmergedOutput] =
@@ -5035,11 +4148,8 @@ export async function getCommittedFilesBetween(
 ): Promise<ChangedFileInfo[]> {
   // `core.quotePath=false` keeps non-ASCII paths as raw UTF-8. Git's default
   // renders them C-quoted and octal-escaped (`"caf\303\251.md"`): before
-  // CAN-2551, the activity panel showed the escaped form, and
-  // shared-container publishing rejected the quotes outright and dropped every
-  // accented, CJK, or emoji-named committed file from the manifest with no
-  // disclosure. Other C-quoted fields are decoded by the builder (CAN-3224);
-  // downstream portability validation remains responsible for publication.
+  // CAN-2551, the activity panel showed the escaped form. Other C-quoted
+  // fields are decoded by the builder (CAN-3224).
   const [statusOutput, numstatOutput] = await Promise.all([
     runGit(
       [
@@ -5121,6 +4231,13 @@ export function gitReviewFingerprintReads({
         return await runGit(gitReviewFingerprintReadArgs(read), repoPath, {
           preserveWhitespace: true,
           maxBuffer: REVIEW_PATCH_MAX_BYTES,
+          ...(read.kind === 'review-patch'
+            ? {
+                nonInteractive: true,
+                dropAskpass: true,
+                allowProtocol: REVIEW_PATCH_GIT_ALLOW_PROTOCOL,
+              }
+            : {}),
         });
       } catch (error) {
         const overLimit =
@@ -5188,17 +4305,19 @@ export async function commitWithLocalIdentity(
 export async function getRemoteUrl(
   repoPath: string,
   signal?: AbortSignal,
+  environment?: NodeJS.ProcessEnv,
 ): Promise<string | null> {
   const read = async (): Promise<string | null> => {
     try {
       return await runGit(['remote', 'get-url', 'origin'], repoPath, {
         signal,
+        environment,
       });
     } catch {
       return null;
     }
   };
-  return signal ? read() : observeGitOriginUrl(repoPath, read);
+  return signal || environment ? read() : observeGitOriginUrl(repoPath, read);
 }
 
 /**
@@ -5331,9 +4450,10 @@ export function gitMergeWritePort(
     },
     isDirty: async (path) =>
       (
-        await runGit(
+        await runGitStatusCoalesced(
           ['status', '--porcelain', '--untracked-files=normal'],
           path,
+          { ttlMs: 0, fresh: true },
         )
       ).trim().length > 0,
     merge: async (path, source, base) => {
@@ -6034,77 +5154,6 @@ export async function getFileDiffUncommitted(
   };
 }
 
-/**
- * Diff one path between two explicit commits.
- *
- * Unlike {@link getFileDiffCommitted} this never resolves a branch name, so it
- * works in a bounded shared-container replica where only the two commits
- * themselves were fetched and no local branch ref exists (CAN-2551).
- */
-export async function getFileDiffBetweenCommits(
-  repoPath: string,
-  filePath: string,
-  oldCommitSha: string,
-  newCommitSha: string,
-): Promise<FileDiffContent> {
-  if (
-    !/^[a-fA-F0-9]{40}$/.test(oldCommitSha) ||
-    !/^[a-fA-F0-9]{40}$/.test(newCommitSha)
-  ) {
-    throw new Error('Full commit SHAs are required to diff between commits');
-  }
-  // A shared-container replica is another user's repository, so its config must
-  // never drive object replacement or a textconv filter — not just on the probe
-  // but on every read that produces what the recipient actually sees. The
-  // materializer's own git calls set the same flag (CAN-2551).
-  const untrustedRepoOptions = { disableReplaceObjects: true } as const;
-  if (isPreviewableImagePath(filePath)) {
-    return buildImageDiffContent(
-      filePath,
-      getFileAtRefBuffer(
-        repoPath,
-        oldCommitSha,
-        filePath,
-        untrustedRepoOptions,
-      ),
-      getFileAtRefBuffer(
-        repoPath,
-        newCommitSha,
-        filePath,
-        untrustedRepoOptions,
-      ),
-    );
-  }
-  if (
-    await isFileBinary(repoPath, filePath, oldCommitSha, newCommitSha, {
-      disableReplaceObjects: true,
-      disableTextconv: true,
-    })
-  ) {
-    return { oldValue: '', newValue: '', truncated: false, binary: true };
-  }
-  const oldRaw = await getFileAtRef(
-    repoPath,
-    oldCommitSha,
-    filePath,
-    untrustedRepoOptions,
-  );
-  const newRaw = await getFileAtRef(
-    repoPath,
-    newCommitSha,
-    filePath,
-    untrustedRepoOptions,
-  );
-  const old = truncateContent(oldRaw);
-  const nw = truncateContent(newRaw);
-  return {
-    oldValue: old.value,
-    newValue: nw.value,
-    truncated: old.truncated || nw.truncated,
-    binary: false,
-  };
-}
-
 /** True when `commitSha` is present locally, without contacting the remote. */
 export async function hasLocalCommit(
   repoPath: string,
@@ -6333,18 +5382,6 @@ export async function addRemoteAndSync(
 }
 
 /**
- * Create a commit, allowing an empty tree (no staged changes). Used by the
- * split-PR carve engine, which sometimes needs a commit boundary even when a
- * carved slice has no file changes of its own.
- */
-export async function commitAllowEmpty(
-  worktreePath: string,
-  message: string,
-): Promise<void> {
-  await runGit(['commit', '--allow-empty', '-m', message], worktreePath);
-}
-
-/**
  * Apply a patch to both the index and working tree via stdin.
  * `unidiffZero` maps to `--unidiff-zero`, used for zero-context patches.
  */
@@ -6570,40 +5607,6 @@ export async function pushNamedBranch(
   );
 }
 
-/**
- * Push `branch` to a same-named branch on `origin` for the shared-container
- * recovery flow, under the same bounded remote timeout and non-interactive
- * credential policy the readiness probe uses.
- *
- * Deliberately narrow: an argument array (never a shell string), no force
- * option, no refspec rewriting, and no working-tree mutation. It publishes the
- * commit `branch` already points at; it never stages, commits, or checks out.
- * Kept separate from `pushNamedBranch` so the PR-splitter's interactive,
- * unbounded push behavior is unchanged.
- *
- * Also omits `-u` on purpose. `pushNamedBranch` sets upstream because its
- * callers want the branch tracked afterwards; this one is a repair step whose
- * only job is to make the commit reachable on `origin`. The readiness
- * classification never consults `branch.<name>.remote`/`.merge` — it resolves
- * the same-named branch against the live remote — so setting upstream would
- * silently rewrite the user's local Git config (changing what a later `git
- * pull` outside Canopy does) to no benefit here.
- */
-export async function pushBranchToOriginNonInteractive(
-  repoPath: string,
-  branch: string,
-): Promise<void> {
-  // CAN-7169: a refspec under refs/heads/ never parses as an option.
-  await runGit(
-    ['push', 'origin', `refs/heads/${branch}:refs/heads/${branch}`],
-    repoPath,
-    {
-      timeoutMs: SHARED_CONTAINER_GIT_PUSH_TIMEOUT_MS,
-      nonInteractive: true,
-    },
-  );
-}
-
 /** Every configured value of a git config key; empty when it isn't set. */
 async function getConfigValues(
   repoPath: string,
@@ -6678,21 +5681,6 @@ export async function getCheckedOutBranch(
 ): Promise<string | null> {
   const name = await getCurrentBranch(worktreePath).catch(() => 'HEAD');
   return name === 'HEAD' ? null : name;
-}
-
-/**
- * Create a branch pointing at `startPoint` WITHOUT switching the repo's
- * checkout. Uses `git branch <name> <startPoint>` plumbing so the user's
- * working tree is never mutated. Used by the split-PR orchestrator to create
- * the integration branch and reconstruct-tip scaffolding off the original
- * worktree path without disturbing what it has checked out.
- */
-export async function createBranchAt(
-  repoPath: string,
-  branch: string,
-  startPoint: string,
-): Promise<void> {
-  await runGit(['branch', '--end-of-options', branch, startPoint], repoPath);
 }
 
 /**
@@ -6906,18 +5894,16 @@ export async function cloneRepoWithProgress(
 }
 
 /**
- * Populate the working tree of a `--no-checkout` clone without letting the
- * repository choose what runs on this machine.
- *
- * `.git/info/attributes` outranks any `.gitattributes` committed in the tree,
- * so one `* -filter` line unsets the filter attribute for every path. That
- * covers whatever driver the repository names, not a list of the ones we
- * thought of — LFS included — and needs no knowledge of the user's global Git
- * configuration.
+ * Runs a checkout with `rule` in `.git/info/attributes`, which outranks any
+ * `.gitattributes` committed in the tree, so one `* -filter` line unsets the
+ * filter attribute for every path. That covers whatever driver the repository
+ * names, not a list of the ones we thought of — LFS included — and needs no
+ * knowledge of the user's global Git configuration.
  */
-async function checkoutClonedWorktree(
+async function withoutCheckoutFilters(
   repoPath: string,
-  options?: { signal?: AbortSignal; timeoutMs?: number },
+  rule: string,
+  checkOut: () => Promise<void>,
 ): Promise<void> {
   const attributes = join(repoPath, '.git', 'info', 'attributes');
   // A clone made from a configured `init.templateDir` can arrive with this
@@ -6940,8 +5926,28 @@ async function checkoutClonedWorktree(
     );
   });
   await mkdir(dirname(attributes), { recursive: true });
-  await writeFile(attributes, '* -filter -diff -merge -text\n', 'utf8');
+  await writeFile(attributes, rule, 'utf8');
   try {
+    await checkOut();
+  } finally {
+    // The file exists to make *this* checkout safe. Leaving it behind would
+    // silently disable LFS, diff and merge drivers, and text normalization for
+    // every later operation in the user's own repository.
+    if (original === null) await rm(attributes, { force: true });
+    else await writeFile(attributes, original);
+  }
+}
+
+/**
+ * Populate the working tree of a `--no-checkout` clone without letting the
+ * repository choose what runs on this machine.
+ */
+async function checkoutClonedWorktree(
+  repoPath: string,
+  options?: { signal?: AbortSignal; timeoutMs?: number },
+): Promise<void> {
+  const rule = '* -filter -diff -merge -text\n';
+  await withoutCheckoutFilters(repoPath, rule, async () => {
     // A repository with no commits has nothing to populate, and asking for HEAD
     // there exits non-zero rather than returning nothing. `--quiet` makes that
     // exit code the only signal, so the two cases are told apart by asking
@@ -6979,11 +5985,35 @@ async function checkoutClonedWorktree(
         timeoutMs: options?.timeoutMs,
       },
     );
-  } finally {
-    // The file exists to make *this* checkout safe. Leaving it behind would
-    // silently disable LFS, diff and merge drivers, and text normalization for
-    // every later operation in the user's own repository.
-    if (original === null) await rm(attributes, { force: true });
-    else await writeFile(attributes, original);
-  }
+  });
+}
+
+/**
+ * Coalesced per-repo `git status` executed through `runGit` (CAN-9870):
+ * concurrent callers for the same repository and arguments share one in-flight
+ * process and reuse results within the short TTL until invalidated by a write.
+ */
+export function runGitStatusCoalesced(
+  args: string[],
+  cwd: string,
+  options?: {
+    ttlMs?: number;
+    fresh?: boolean;
+    preserveWhitespace?: boolean;
+    timeoutMs?: number;
+    now?: () => number;
+  },
+): Promise<string> {
+  return runCoalescedGitStatus(cwd, args, {
+    ttlMs: options?.ttlMs,
+    fresh: options?.fresh,
+    trim: options?.preserveWhitespace !== true,
+    now: options?.now,
+    runnerKey: `lib-git:${String(options?.timeoutMs ?? 'default')}`,
+    run: () =>
+      runGit(args, cwd, {
+        preserveWhitespace: options?.preserveWhitespace,
+        timeoutMs: options?.timeoutMs,
+      }),
+  });
 }

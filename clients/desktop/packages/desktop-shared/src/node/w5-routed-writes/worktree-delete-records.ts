@@ -22,6 +22,7 @@ import {
   worktreeStorageKeyOfRow,
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { isJsonObject } from '@canopy/core-runtime/node/w5/file-store';
+import { worktreeCheckoutRootOfManifest } from '@canopy/core-runtime/node/workspace/worktree-checkout-location';
 import {
   readWorkspaceIndex,
   readWorkspaceManifest,
@@ -212,7 +213,7 @@ export async function readWorktreeDeletePlan(
     getCanopyDataDir(),
     'workspaces',
     workspaceId,
-    'worktrees',
+    worktreeCheckoutRootOfManifest(config),
     worktreeCheckoutNameOfRow(target),
   );
   const targets: Array<{ repositoryPath: string; member: boolean }> = [];

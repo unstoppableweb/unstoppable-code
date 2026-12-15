@@ -1,5 +1,5 @@
 import { CanopyClientError } from '@canopy/core-client';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { IdentifierValidationError } from '@canopy/core-runtime/node/identifiers';
 import {
   W5AuthorityUnreachableError,

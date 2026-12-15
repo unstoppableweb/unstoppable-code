@@ -15,7 +15,7 @@ import {
   type ImportStateStagedEntry,
 } from '@canopy/memory-store/import/ledger';
 import { listPendingInboxNotes, listPendingSources } from './pending-sources';
-import type { LocalMemoryWriteGuard } from './snapshots';
+import type { LocalMemoryWriteGuard } from '@canopy/memory-store/snapshot-restore';
 import {
   assertMemoryPathContained,
   assertMemoryScopeLockHeld,
@@ -373,7 +373,7 @@ export async function stageImportOriginalsAgain(
   }
   // Kept off the startup import path: only a rebuild stages originals.
   const { ImportRestageRefusedError, restageImportSource } =
-    await import('./import/import-runner');
+    await import('./import-restage');
   const stagedImports: string[] = [];
   let ledgerWritten = false;
   const undo = async (): Promise<boolean> => {

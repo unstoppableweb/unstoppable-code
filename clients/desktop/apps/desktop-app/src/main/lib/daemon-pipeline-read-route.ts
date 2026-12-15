@@ -1,9 +1,7 @@
 import { CanopyClientError } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import {
-  CanopyOperationError,
-  type PlatformOperatingSystem,
-} from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { type PlatformOperatingSystem } from '@canopy/core-runtime';
 import { encodePipelineListCursor } from '@canopy/core-runtime/node/pipeline';
 import {
   recordPipelineReadRoute,
@@ -36,13 +34,13 @@ import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-healt
  * is counted in the `route` work counters, where it ran.
  */
 
-/** Which hosts read pipeline executions from the daemon. Windows stays in process. */
+/** Which hosts read pipeline executions from the daemon. macOS, Linux and Windows. */
 export const DAEMON_PIPELINE_READ_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
   darwin: true,
   linux: true,
-  win32: false,
+  win32: true,
 };
 
 function hostPlatform(): PlatformOperatingSystem | null {
@@ -231,4 +229,30 @@ export async function listPipelineExecutionsInDaemon(
   const page = mergePipelineExecutionPages(daemon, await local, limit);
   recordPipelineReadRoute('list', 'daemon.served');
   return page;
+}
+
+/**
+ * The pipeline execution read daemon route gateway returned by the Lane 7
+ * seam (CAN-9913). Callers that resolve the gateway through
+ * `getDaemonDomainRoute(DAEMON_DOMAIN_IDS.pipelineReads)` get the same
+ * per-module read helpers without taking a dynamic import on eligible hosts.
+ */
+export interface PipelineReadDaemonRoute {
+  readPipelineExecutionInDaemon: typeof readPipelineExecutionInDaemon;
+  listPipelineExecutionsInDaemon: typeof listPipelineExecutionsInDaemon;
+}
+
+/**
+ * Returns the pipeline execution read daemon route gateway when this platform
+ * routes pipeline execution reads through the daemon, or `null` on ineligible
+ * platforms (CAN-9913).
+ */
+export function createPipelineReadDaemonRoute(): PipelineReadDaemonRoute | null {
+  const platform = hostPlatform();
+  if (platform === null || DAEMON_PIPELINE_READ_PLATFORMS[platform] !== true)
+    return null;
+  return {
+    readPipelineExecutionInDaemon,
+    listPipelineExecutionsInDaemon,
+  };
 }

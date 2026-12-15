@@ -34,8 +34,11 @@ import {
 } from '@canopy/desktop-shared/types';
 import type * as LegacyStorage from './fixtures/w5-legacy-storage';
 import type * as BotsGate from '../../bots/gate';
-import type * as BotRegistryStore from '../../bots/registry-store';
-import { botIdForProjectId } from '@canopy/protocol/chat-targets';
+import type * as BotRegistryStore from '../../bots/store-runtime';
+import {
+  botIdForProjectId,
+  projectIdForBotId,
+} from '@canopy/protocol/chat-targets';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS,
@@ -50,7 +53,9 @@ import {
   createWorkEntryLifecycleHandlers,
   createWorkEntryRepository,
   workEntryRegistryRevision,
+  WorkEntryRegistryRevisionConflictError,
   WorkEntryRemovalRefusedError,
+  WorkEntryRowIncarnationConflictError,
   WorkEntryWorkspaceRefusedError,
   type WorkEntryLifecycleHost,
   type WorkEntryRegistryFile,
@@ -61,6 +66,7 @@ import {
 import type * as CorePlatform from '@canopy/core-platform';
 import * as DaemonAccess from '../../canopy-runtime/electron-daemon-access';
 import * as DaemonHealth from '../../canopy-runtime/electron-daemon-health';
+import * as AgentHostRoute from '@canopy/desktop-shared/node/agent-host-route/selector';
 import * as AtomicFile from '../atomic-file';
 import * as SidebarItemGroups from '../sidebar-item-groups';
 import {
@@ -111,26 +117,39 @@ import { registerWorkEntryHandlers } from '../../ipc/work-entries';
 import {
   APP_ADVISOR_PROJECT_ID,
   APP_ADVISOR_WORKTREE_ID,
+  COWORK_HOME_WORKTREE_ID,
   SHARED_CONTAINER_VIEWER_PROJECT_ID,
   type CoworkWorkEntryDeleteRequest,
+  type CoworkWorkEntryUpdateRequest,
 } from '@canopy/desktop-shared/types';
 import { BOT_PRIMARY_SCOPE_ID } from '@canopy/protocol/chat-targets';
-import * as SessionManager from '../../agents/session-manager';
-import * as BackgroundWork from '../../agents/background-work';
+import * as SessionManager from '@canopy/core-runtime/node/agent/session';
+import * as BackgroundWork from '@canopy/core-runtime/node/agent/session';
 import {
   BACKGROUND_WORK_REMOVAL_REFUSAL,
   LiveDelegationsError,
-} from '../../agents/delegation/activity';
+} from '@canopy/core-runtime/node/agent/session';
 import * as TelemetrySync from '../../services/telemetry-sync-service';
 import * as WorktreeDataCleanup from '../worktree-data-cleanup';
 import * as ArchiveCapture from '../archived-container-capture';
 import * as ArchiveRetention from '../archived-container-retention';
 import * as ChatQueue from '../../services/chat-queue-service';
 import * as ChatState from '../../services/chat-state-service';
+import * as WorkspaceRegistry from '../workspace-registry';
+import { StorageWriteRefusedError } from '@canopy/core-runtime/storage';
+import { archiveWorkEntry } from '../work-entry-archive';
+import { deleteWorkEntry } from '../work-entry-delete';
+import {
+  electronRemovalEnvelopeHost,
+  runWithWorktreeArchiveDeletionLifecycle,
+} from '../worktree-service';
+import { createChatScopeRoute } from '../../canopy-runtime/daemon-chat-scope-route';
+import { createChatStateServiceFixture } from '../../__tests__/helpers/chat-state-service-fixture';
 import * as BrowserLifecycle from '../../browser/browser-profile-lifecycle';
 import * as Watchers from '../../app-advisor/watchers';
 import * as LedgerLifecycle from '../../ledger/lifecycle';
 import * as StandaloneChatService from '../../services/standalone-chat-service';
+import * as WorkspaceTargetExclusion from '../workspace-target-exclusion';
 import * as CoworkWorkEntries from '../cowork-work-entries';
 import { PrimaryChatProtectedError } from '../../bots/primary-chat';
 import { READ_ONLY_SCOPE_ERROR } from '../read-only-scope';
@@ -141,6 +160,7 @@ import {
 import { createArchivedContainerTiming } from '../archived-container-retention';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
 import { preserveRuntimeCauseError } from '../../canopy-runtime/runtime-cause-error';
+import type { CoreWorkEntryUpdateParams } from '@canopy/protocol/canopy-core';
 import { DESKTOP_WORK_ENTRY_HOST } from '../../canopy-runtime/core-work-entry-adapter';
 import { createRemoteControlCaller } from '../../remote-projection/remote-control-caller';
 import { registerSidebarItemGroupHandlers } from '../../ipc/sidebar-item-groups';
@@ -177,6 +197,20 @@ jest.mock('electron', () => ({
   dialog: { showOpenDialog: jest.fn() },
 }));
 jest.mock('../../ipc/register', () => ({ registerIpcHandler: jest.fn() }));
+// CAN-10110: a Bot's work limit at its one admission boundary. `refuse`
+// models a Bot at its limit; `calls` counts admissions asked.
+const mockBotAdmission = { calls: 0, refuse: false };
+jest.mock('../../bots/bot-work-limit', () => ({
+  admitBotStart: <T>(
+    _creator: unknown,
+    start: () => Promise<T>,
+  ): Promise<T> => {
+    mockBotAdmission.calls += 1;
+    return mockBotAdmission.refuse
+      ? Promise.reject(new Error('This Bot is at its limit.'))
+      : start();
+  },
+}));
 // Bot-project Work Entry writes are admission-gated (CAN-7722): each `bot`
 // workspace below belongs to an active custom Bot with the Bots gate on.
 const mockAdmittedBots: { botId: string; kind: 'custom'; deletedAt: null }[] =
@@ -185,8 +219,8 @@ jest.mock('../../bots/gate', () => ({
   ...jest.requireActual<typeof BotsGate>('../../bots/gate'),
   isBotsExperimentEnabled: (): boolean => true,
 }));
-jest.mock('../../bots/registry-store', () => ({
-  ...jest.requireActual<typeof BotRegistryStore>('../../bots/registry-store'),
+jest.mock('../../bots/store-runtime', () => ({
+  ...jest.requireActual<typeof BotRegistryStore>('../../bots/store-runtime'),
   getBotRegistryStore: (): unknown => ({
     // The Bot storage guard (CAN-7448) loads the registry before it reads.
     loadForRead: (): Promise<void> => Promise.resolve(),
@@ -273,7 +307,12 @@ const MISSING_SUMMARY = {
 };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-type Kind = 'cowork' | 'app-advisor' | 'bot';
+/**
+ * `unregistered`: a workspace directory with no registry row, so no
+ * workspace type and no registry or daemon scope serves it (CAN-9199
+ * CQ-2c-0, Ruling 23:05 Q3).
+ */
+type Kind = 'cowork' | 'app-advisor' | 'bot' | 'unregistered';
 interface Workspace {
   id: string;
   root: string;
@@ -281,6 +320,16 @@ interface Workspace {
 let serial = 0;
 function workspace(kind: Kind): Workspace {
   serial += 1;
+  if (kind === 'unregistered') {
+    const id = `unregistered-${String(serial)}`;
+    publishWorkspaceRegistry(
+      beginWorkspaceRegistryRead(getWorkspacesRootDir()),
+      new Map(),
+      new Map(),
+      { completeIndex: true },
+    );
+    return { id, root: join(dataRoot, 'workspaces', id) };
+  }
   if (kind === 'cowork') {
     const id = `cowork-${String(serial)}`;
     publishWorkspaceRegistry(
@@ -2039,6 +2088,209 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
       expect(steps).toEqual([]);
       expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
     });
+    describe('main holds no chat queue under the daemon route (CAN-9199 CQ-2c-0)', () => {
+      // CQ-1: once compiled rows hand chats to core-daemon, main builds no
+      // queue and its getter refuses as it does in production.
+      function daemonRoute(): jest.SpyInstance {
+        jest.spyOn(ChatQueue, 'isMainChatQueueAdmitted').mockReturnValue(false);
+        return jest
+          .spyOn(ChatQueue, 'getChatQueueService')
+          .mockImplementation(() => {
+            throw new StorageWriteRefusedError(
+              'chat_storage_v2',
+              'electron_main',
+              'daemon_owned',
+            );
+          });
+      }
+      const UNSERVED_MESSAGE =
+        'Removing these chats is not available from the background service yet.';
+      const unserved = {
+        kind: 'capability_unavailable',
+        message: UNSERVED_MESSAGE,
+        details: { reason: 'scope_queue_unserved' },
+        retry: { kind: 'never' },
+      };
+      async function typedRejection(
+        promise: Promise<unknown>,
+      ): Promise<unknown> {
+        try {
+          await promise;
+        } catch (error) {
+          return error;
+        }
+        throw new Error('Expected a rejection');
+      }
+
+      // Ruling 23:05 Q3: the refused scope is an unregistered workspace, one
+      // no registry serves, so serving cowork, plan explore or code review
+      // (CAN-9909 SC-2/SC-5) leaves these rows as they are. The channel's own
+      // workspace gate refuses an unregistered id first, so the delete row
+      // drives deleteWorkEntry, the entry the channel's host calls.
+      test('refuses deleting an entry no daemon queue serves yet, typed, before any teardown', async () => {
+        const queue = daemonRoute();
+        const ws = workspace('unregistered');
+        await seed(ws, `${bytes(rows)}\n`);
+        const refused = await typedRejection(
+          deleteWorkEntry({ workspaceId: ws.id, entryId: 'a' }),
+        );
+        expect(refused).toBeInstanceOf(CanopyOperationError);
+        expect((refused as CanopyOperationError).payload).toMatchObject(
+          unserved,
+        );
+        expect(queue).not.toHaveBeenCalled();
+        // Refused first: the entry's browser views are never disposed.
+        expect(
+          BrowserLifecycle.prepareTaskBrowserRetirement,
+        ).not.toHaveBeenCalled();
+        expect(
+          BrowserLifecycle.abortTaskBrowserRetirement,
+        ).not.toHaveBeenCalled();
+        expect(steps).toEqual([]);
+        expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+        expect(deletion.commit).not.toHaveBeenCalled();
+      });
+
+      test("keeps a Bot Primary Work Entry's own refusal ahead of the queue refusal", async () => {
+        const queue = daemonRoute();
+        const refused = await typedRejection(
+          deleteWorkEntry({
+            workspaceId: projectIdForBotId('bot_01m8s1g2qf0nex3ns0tne8ac24'),
+            entryId: BOT_PRIMARY_SCOPE_ID,
+          }),
+        );
+        expect(refused).toBeInstanceOf(PrimaryChatProtectedError);
+        expect(queue).not.toHaveBeenCalled();
+        expect(
+          BrowserLifecycle.prepareTaskBrowserRetirement,
+        ).not.toHaveBeenCalled();
+        expect(steps).toEqual([]);
+      });
+
+      test('refuses archiving an entry no daemon queue serves yet, typed, before any teardown', async () => {
+        const queue = daemonRoute();
+        const ws = workspace('unregistered');
+        await seed(ws, `${bytes(rows)}\n`);
+        const refused = await typedRejection(
+          archiveWorkEntry({ workspaceId: ws.id, entryId: 'a' }),
+        );
+        expect(refused).toBeInstanceOf(CanopyOperationError);
+        expect((refused as CanopyOperationError).payload).toMatchObject(
+          unserved,
+        );
+        expect(queue).not.toHaveBeenCalled();
+        expect(steps).toEqual([]);
+        expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+      });
+
+      // The worktree removal envelope is CAN-4737's (Val-owned) and keeps
+      // develop's queue member: under the daemon route main's queue getter
+      // refuses it, typed, before its work, whatever the scope.
+      test("the removal envelope's queue member keeps develop's refusal under the daemon route, before its work", async () => {
+        const queue = daemonRoute();
+        const work = jest.fn(() => Promise.resolve('removed'));
+        for (const workspaceId of ['cq2c0-repo', 'cq2c0-unregistered']) {
+          const refused = await typedRejection(
+            electronRemovalEnvelopeHost.withQueueDeletion(
+              { workspaceId, worktreeId: 'wt-1' },
+              work as never,
+            ),
+          );
+          expect(refused).toBeInstanceOf(StorageWriteRefusedError);
+        }
+        expect(queue).toHaveBeenCalledTimes(2);
+        expect(work).not.toHaveBeenCalled();
+        expect(deletion.commit).not.toHaveBeenCalled();
+      });
+
+      // The member row above skips the chat state fence the envelope runs
+      // first. Through the real entry and a real ChatStateService, a scope
+      // core-daemon serves is refused by that fence (S27a: its cleanup
+      // writes chat storage, served from S27b on) before the envelope enters
+      // the queue half; any other scope enters the queue half and main's
+      // queue getter refuses it there, as on develop. Either way nothing is
+      // torn down.
+      test('a worktree removal through its real entry is refused, typed: a served scope before the queue half, any other scope by it, and neither before any work', async () => {
+        const queue = daemonRoute();
+        const workspaceType = (projectId: string): 'single-repo' | null =>
+          projectId === 'cq2c0-repo' ? 'single-repo' : null;
+        jest
+          .spyOn(WorkspaceRegistry, 'getWorkspaceType')
+          .mockImplementation(workspaceType);
+        const daemon = jest.fn();
+        // The production refusal: ChatStateService's own lifecycle over the
+        // production scope route under the daemon route.
+        const chatState = createChatStateServiceFixture({
+          scopeRoute: createChatScopeRoute({
+            route: () => 'daemon',
+            daemon: daemon as never,
+            workspaceType,
+          }),
+        });
+        try {
+          jest
+            .spyOn(ChatState, 'getChatStateService')
+            .mockReturnValue(chatState.service);
+          const queueHalf = jest.spyOn(
+            electronRemovalEnvelopeHost,
+            'withQueueDeletion',
+          );
+          const work = jest.fn(() => Promise.resolve('removed'));
+          const servedRefusal = await typedRejection(
+            runWithWorktreeArchiveDeletionLifecycle('cq2c0-repo', 'wt-1', work),
+          );
+          expect(servedRefusal).toBeInstanceOf(CanopyOperationError);
+          expect((servedRefusal as CanopyOperationError).payload).toMatchObject(
+            {
+              kind: 'capability_unavailable',
+              details: { reason: 'scope_writes_unserved' },
+              retry: { kind: 'never' },
+            },
+          );
+          expect(daemon).not.toHaveBeenCalled();
+          expect(queueHalf).not.toHaveBeenCalled();
+
+          const unservedRefusal = await typedRejection(
+            runWithWorktreeArchiveDeletionLifecycle(
+              'cq2c0-unregistered',
+              'wt-1',
+              work,
+            ),
+          );
+          expect(unservedRefusal).toBeInstanceOf(StorageWriteRefusedError);
+          expect(queueHalf).toHaveBeenCalledTimes(1);
+          expect(queueHalf.mock.calls[0]?.[0]).toEqual({
+            workspaceId: 'cq2c0-unregistered',
+            worktreeId: 'wt-1',
+          });
+
+          expect(daemon).not.toHaveBeenCalled();
+          expect(work).not.toHaveBeenCalled();
+          expect(queue).toHaveBeenCalledTimes(1);
+          expect(
+            BrowserLifecycle.prepareTaskBrowserRetirement,
+          ).not.toHaveBeenCalled();
+          expect(deletion.commit).not.toHaveBeenCalled();
+          expect(deletion.rollback).not.toHaveBeenCalled();
+        } finally {
+          // The fixture resets main's queue as it disposes; the refusal rows
+          // above found it throwing under the daemon route.
+          jest.mocked(ChatQueue.getChatQueueService).mockRestore();
+          await chatState.dispose();
+        }
+      });
+
+      test("in process, a worktree removal still freezes main's own queue", async () => {
+        await expect(
+          electronRemovalEnvelopeHost.withQueueDeletion(
+            { workspaceId: 'cq2c0-repo', worktreeId: 'wt-1' },
+            () => Promise.resolve('removed'),
+          ),
+        ).resolves.toBe('removed');
+        expect(deletion.commit).toHaveBeenCalledTimes(1);
+        expect(deletion.rollback).not.toHaveBeenCalled();
+      });
+    });
   });
 
   describe('core.workEntry.delete on a dispatcher', () => {
@@ -2082,6 +2334,8 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
           await removal(options.onArchiveCommitted);
           return { browserCleanupPending: false };
         },
+        update: (): Promise<never> =>
+          Promise.reject(new Error('Not served in the delete cases')),
         isRetired: (): Promise<boolean> => Promise.resolve(retired),
         onListChanged: (): void => undefined,
       };
@@ -2193,7 +2447,8 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
       | typeof IPC_CHANNELS.sidebarItemGroupsCreate
       | typeof IPC_CHANNELS.sidebarItemGroupsUpdate
       | typeof IPC_CHANNELS.sidebarItemGroupsUngroup
-      | typeof IPC_CHANNELS.sidebarItemGroupsMoveItem;
+      | typeof IPC_CHANNELS.sidebarItemGroupsMoveItem
+      | typeof IPC_CHANNELS.sidebarItemGroupsMoveGroup;
     let runtime: ReturnType<typeof createDesktopRuntime> | undefined;
 
     function send(channel: Channel, request: unknown): Promise<unknown> {
@@ -2441,6 +2696,141 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
       expect(await groupFile(ws)).toBe(groupBytes([group(['a'])]));
     });
 
+    // Captured on develop before move-group joined the dispatcher (CAN-4727
+    // slice G): the block and empty-slot moves and their refusals.
+    test.each(['cowork', 'app-advisor'] as const)(
+      'moves a %s group as one block, and a kept empty group by its slot',
+      async (kind) => {
+        const ws = await project(kind);
+        const scope = scopeOf(ws);
+        const created = await send(IPC_CHANNELS.sidebarItemGroupsCreate, {
+          scope,
+          itemId: 'a',
+        });
+        const groupId = (created as { id: string }).id;
+        await send(IPC_CHANNELS.sidebarItemGroupsMoveItem, {
+          scope,
+          itemId: 'b',
+          groupId,
+        });
+        await expect(
+          send(IPC_CHANNELS.sidebarItemGroupsMoveGroup, {
+            scope,
+            groupId,
+            after: 'c',
+          }),
+        ).resolves.toBeUndefined();
+        expect(await groupFile(ws)).toBe(groupBytes([group(['a', 'b'])]));
+        expect(await raw(ws)).toBe(bytes([rows[2], rows[0], rows[1]]));
+        await expect(
+          send(IPC_CHANNELS.sidebarItemGroupsMoveGroup, {
+            scope,
+            groupId,
+            before: 'c',
+          }),
+        ).resolves.toBeUndefined();
+        expect(await raw(ws)).toBe(bytes(rows));
+        // Neither anchor: nothing moves.
+        await expect(
+          send(IPC_CHANNELS.sidebarItemGroupsMoveGroup, { scope, groupId }),
+        ).resolves.toBeUndefined();
+        expect(await raw(ws)).toBe(bytes(rows));
+
+        await send(IPC_CHANNELS.sidebarItemGroupsUpdate, {
+          scope,
+          groupId,
+          keepWhenEmpty: true,
+        });
+        for (const itemId of ['a', 'b'])
+          await send(IPC_CHANNELS.sidebarItemGroupsMoveItem, {
+            scope,
+            itemId,
+            groupId: null,
+          });
+        const kept = (emptyAnchorId?: string): object => ({
+          id: 'grp-0',
+          name: 'Group 1',
+          color: 'neutral',
+          collapsed: true,
+          labelHidden: true,
+          keepWhenEmpty: true,
+          ...(emptyAnchorId === undefined ? {} : { emptyAnchorId }),
+          memberIds: [],
+        });
+        expect(await groupFile(ws)).toBe(groupBytes([kept('c')]));
+        // The empty group moves only its slot: past the last row, no anchor.
+        await expect(
+          send(IPC_CHANNELS.sidebarItemGroupsMoveGroup, {
+            scope,
+            groupId,
+            after: 'c',
+          }),
+        ).resolves.toBeUndefined();
+        expect(await groupFile(ws)).toBe(groupBytes([kept()]));
+        expect(await raw(ws)).toBe(bytes(rows));
+      },
+    );
+
+    test('refuses a group move as the service does today', async () => {
+      const ws = await project('cowork');
+      const scope = scopeOf(ws);
+      expect(
+        await refusal(
+          send(IPC_CHANNELS.sidebarItemGroupsMoveGroup, {
+            scope,
+            groupId: 'grp-missing',
+            after: 'a',
+          }),
+        ),
+      ).toEqual({
+        message: 'Sidebar item group no longer exists',
+        code: 'group_not_found',
+      });
+      const created = await send(IPC_CHANNELS.sidebarItemGroupsCreate, {
+        scope,
+        itemId: 'a',
+      });
+      const groupId = (created as { id: string }).id;
+      const written = { groups: await groupFile(ws), registry: await raw(ws) };
+      for (const anchor of [{ before: 'nope' }, { after: 'a' }])
+        expect(
+          await refusal(
+            send(IPC_CHANNELS.sidebarItemGroupsMoveGroup, {
+              scope,
+              groupId,
+              ...anchor,
+            }),
+          ),
+        ).toEqual({
+          message: 'Invalid sidebar group move anchor',
+          code: undefined,
+        });
+      expect(
+        await refusal(
+          send(IPC_CHANNELS.sidebarItemGroupsMoveGroup, {
+            scope: { workspaceLocalId: SHARED_CONTAINER_VIEWER_PROJECT_ID },
+            groupId,
+            after: 'b',
+          }),
+        ),
+      ).toEqual({ message: READ_ONLY_SCOPE_ERROR, code: undefined });
+      expect(
+        await refusal(
+          send(IPC_CHANNELS.sidebarItemGroupsMoveGroup, {
+            scope: { workspaceLocalId: `cowork-missing-${String(serial)}` },
+            groupId,
+            after: 'b',
+          }),
+        ),
+      ).toEqual({
+        message: 'Sidebar group project is unavailable',
+        code: undefined,
+      });
+      expect({ groups: await groupFile(ws), registry: await raw(ws) }).toEqual(
+        written,
+      );
+    });
+
     // CAN-4727 slice C: the channels on core.sidebar.group. These rows hold
     // only once the channels dispatch.
     const restores: Array<{ mockRestore: () => void }> = [];
@@ -2584,6 +2974,240 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
       });
     });
 
+    // CAN-4727 slice G: the move-group channel on core.sidebar.group.move.
+    /** A project with `a` grouped and `b`, `c` loose, in manual order. */
+    async function groupedProject(): Promise<{
+      ws: Workspace;
+      scope: object;
+      groupId: string;
+    }> {
+      const ws = await project('cowork');
+      const scope = scopeOf(ws);
+      const created = await send(IPC_CHANNELS.sidebarItemGroupsCreate, {
+        scope,
+        itemId: 'a',
+      });
+      return { ws, scope, groupId: (created as { id: string }).id };
+    }
+
+    test('moves a group through core.sidebar.group.move, never the service directly', async () => {
+      const { ws, scope, groupId } = await groupedProject();
+      const service = SidebarItemGroupsService.sidebarItemGroupsService;
+      const moveGroup = track(jest.spyOn(service, 'moveGroup'));
+      const host = track(jest.spyOn(DESKTOP_SIDEBAR_GROUP_HOST, 'moveGroup'));
+      await expect(
+        send(IPC_CHANNELS.sidebarItemGroupsMoveGroup, {
+          scope,
+          groupId,
+          after: 'c',
+        }),
+      ).resolves.toBeUndefined();
+      expect(await raw(ws)).toBe(bytes([rows[1], rows[2], rows[0]]));
+      expect(host.mock.calls).toEqual([
+        [{ scope: { workspaceId: ws.id }, groupId, after: 'c' }],
+      ]);
+      // The host is the only way in: the service gets the operation's
+      // request and this computer's commit options.
+      expect(moveGroup.mock.calls).toEqual([
+        [{ scope: { workspaceLocalId: ws.id }, groupId, after: 'c' }, {}],
+      ]);
+
+      // With the host stubbed, the channel never reaches the service.
+      moveGroup.mockClear();
+      host.mockResolvedValueOnce(undefined);
+      await send(IPC_CHANNELS.sidebarItemGroupsMoveGroup, {
+        scope,
+        groupId,
+        before: 'b',
+      });
+      expect(host).toHaveBeenCalledTimes(2);
+      expect(moveGroup).not.toHaveBeenCalled();
+
+      // Both anchors match no branch of the operation schema.
+      const written = await raw(ws);
+      expect(
+        await typed(
+          send(IPC_CHANNELS.sidebarItemGroupsMoveGroup, {
+            scope,
+            groupId,
+            before: 'b',
+            after: 'c',
+          }),
+        ),
+      ).toEqual({ kind: 'invalid_argument', code: undefined, retry: NEVER });
+      expect(host).toHaveBeenCalledTimes(2);
+      expect(await raw(ws)).toBe(written);
+      expect(mockDaemonConnect).not.toHaveBeenCalled();
+    });
+
+    test('a pairing lost before a group move refuses it, writing nothing', async () => {
+      const { ws, scope, groupId } = await groupedProject();
+      const before = { groups: await groupFile(ws), registry: await raw(ws) };
+      let paired = true;
+      track(
+        jest
+          .spyOn(BridgeWindow, 'remoteBridgeCommitGuard')
+          .mockReturnValue(() => paired),
+      );
+      const served = DESKTOP_SIDEBAR_GROUP_HOST.moveGroup.bind(
+        DESKTOP_SIDEBAR_GROUP_HOST,
+      );
+      // The bridge closes after the channel's entry check, before the lock.
+      track(
+        jest
+          .spyOn(DESKTOP_SIDEBAR_GROUP_HOST, 'moveGroup')
+          .mockImplementation((params) => {
+            paired = false;
+            return served(params);
+          }),
+      );
+      expect(
+        await rejection(
+          send(IPC_CHANNELS.sidebarItemGroupsMoveGroup, {
+            scope,
+            groupId,
+            after: 'c',
+          }),
+        ),
+      ).toBe(SIDEBAR_CHANGE_AUTHORIZATION_REVOKED_MESSAGE);
+      expect({ groups: await groupFile(ws), registry: await raw(ws) }).toEqual(
+        before,
+      );
+      // Typed for a caller that reads codes.
+      expect(
+        await typed(
+          runWithSidebarGroupCommitOptions({ canCommit: () => false }, () =>
+            getActiveDesktopRuntime().instruction(
+              'core.sidebar.group.move',
+              { scope: { workspaceId: ws.id }, groupId, after: 'c' },
+              call(),
+            ),
+          ),
+        ),
+      ).toEqual({
+        kind: 'permission_denied',
+        code: 'core.sidebar.callerRefused',
+        retry: NEVER,
+      });
+      expect({ groups: await groupFile(ws), registry: await raw(ws) }).toEqual(
+        before,
+      );
+    });
+
+    test('the service checks a group move pairing inside its lock', async () => {
+      const { ws, groupId } = await groupedProject();
+      const before = { groups: await groupFile(ws), registry: await raw(ws) };
+      const canCommit = jest.fn(() => false);
+      expect(
+        await rejection(
+          SidebarItemGroupsService.sidebarItemGroupsService.moveGroup(
+            { scope: { workspaceLocalId: ws.id }, groupId, after: 'c' },
+            { canCommit },
+          ),
+        ),
+      ).toBe(SIDEBAR_CHANGE_AUTHORIZATION_REVOKED_MESSAGE);
+      expect(canCommit).toHaveBeenCalled();
+      expect({ groups: await groupFile(ws), registry: await raw(ws) }).toEqual(
+        before,
+      );
+    });
+
+    test('answers group move refusals with their codes and replays its key', async () => {
+      const { ws, scope, groupId } = await groupedProject();
+      const operationScope = { workspaceId: ws.id };
+      const runtime = getActiveDesktopRuntime();
+      expect(
+        await typed(
+          runtime.instruction(
+            'core.sidebar.group.move',
+            { scope: operationScope, groupId: 'grp-missing', after: 'c' },
+            call(),
+          ),
+        ),
+      ).toEqual({
+        kind: 'not_found',
+        code: 'core.sidebar.groupNotFound',
+        retry: NEVER,
+      });
+      const INVALID_ANCHOR = {
+        kind: 'conflict',
+        code: 'core.sidebar.invalidAnchor',
+        retry: { kind: 'after_refresh', resource: 'core.sidebar' },
+      };
+      expect(
+        await typed(
+          runtime.instruction(
+            'core.sidebar.group.move',
+            { scope: operationScope, groupId, before: 'nope' },
+            call(),
+          ),
+        ),
+      ).toEqual(INVALID_ANCHOR);
+      // An empty group's own slot is its anchor (moveEmptyGroup).
+      await send(IPC_CHANNELS.sidebarItemGroupsUpdate, {
+        scope,
+        groupId,
+        keepWhenEmpty: true,
+      });
+      await send(IPC_CHANNELS.sidebarItemGroupsMoveItem, {
+        scope,
+        itemId: 'a',
+        groupId: null,
+      });
+      const emptied = { groups: await groupFile(ws), registry: await raw(ws) };
+      expect(
+        await typed(
+          runtime.instruction(
+            'core.sidebar.group.move',
+            { scope: operationScope, groupId, before: 'nope' },
+            call(),
+          ),
+        ),
+      ).toEqual(INVALID_ANCHOR);
+      expect({ groups: await groupFile(ws), registry: await raw(ws) }).toEqual(
+        emptied,
+      );
+
+      // A refusal frees its key; the same key then moves once and replays.
+      const host = track(jest.spyOn(DESKTOP_SIDEBAR_GROUP_HOST, 'moveGroup'));
+      const key = randomUUID();
+      expect(
+        (
+          await typed(
+            runtime.instruction(
+              'core.sidebar.group.move',
+              { scope: operationScope, groupId, before: 'nope' },
+              call(WRITER, key),
+            ),
+          )
+        ).code,
+      ).toBe('core.sidebar.invalidAnchor');
+      const params = { scope: operationScope, groupId, after: 'c' };
+      for (let attempt = 0; attempt < 2; attempt += 1)
+        await expect(
+          runtime.instruction(
+            'core.sidebar.group.move',
+            params,
+            call(WRITER, key),
+          ),
+        ).resolves.toEqual({});
+      expect(host).toHaveBeenCalledTimes(2);
+      expect(
+        await typed(
+          runtime.instruction(
+            'core.sidebar.group.move',
+            { ...params, after: 'b' },
+            call(WRITER, key),
+          ),
+        ),
+      ).toEqual({
+        kind: 'conflict',
+        code: 'core.sidebar.idempotencyKeyReused',
+        retry: NEVER,
+      });
+      expect(host).toHaveBeenCalledTimes(2);
+    });
+
     test('no window, peer or remote device reaches a group write', async () => {
       const ws = await project('cowork');
       const operationScope = { workspaceId: ws.id };
@@ -2597,6 +3221,7 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
         track(jest.spyOn(DESKTOP_SIDEBAR_GROUP_HOST, 'update')),
         track(jest.spyOn(DESKTOP_SIDEBAR_GROUP_HOST, 'ungroup')),
         track(jest.spyOn(DESKTOP_SIDEBAR_GROUP_HOST, 'moveItem')),
+        track(jest.spyOn(DESKTOP_SIDEBAR_GROUP_HOST, 'moveGroup')),
       ];
       const callers: CanopyCallerDescriptor[] = [
         // A desktop window through the renderer relay.
@@ -2647,8 +3272,16 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
               call(caller),
             ),
           ),
+          await typed(
+            runtime.instruction(
+              'core.sidebar.group.move',
+              { scope: operationScope, groupId: 'grp-x' },
+              call(caller),
+            ),
+          ),
         ];
         expect(refusals.map((refusal) => refusal.kind)).toEqual([
+          'permission_denied',
           'permission_denied',
           'permission_denied',
           'permission_denied',
@@ -3113,6 +3746,462 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
           { scope, itemId: 'a', groupId: 'grp-gone' },
         ],
       ]);
+    });
+  });
+});
+
+describe('CAN-4727: work-entries:update through the desktop dispatcher', () => {
+  // Migration golden for the update channel, captured on develop before the
+  // channel moved onto the desktop dispatcher: the registry bytes each patch
+  // leaves, every refusal the direct path gives, and when the standalone
+  // summary and the telemetry refresh fire.
+  describe('the work-entries:update channel', () => {
+    function updateHandler(): (event: unknown, request: unknown) => unknown {
+      const calls = jest.mocked(registerIpcHandler).mock.calls;
+      for (let index = calls.length - 1; index >= 0; index -= 1) {
+        const [channel, handler] = calls[index];
+        if (channel === IPC_CHANNELS.workEntriesUpdate)
+          return (event, request): unknown => {
+            const result: unknown = Reflect.apply(handler, undefined, [
+              event,
+              request,
+            ]);
+            return result;
+          };
+      }
+      throw new Error('No work-entries:update handler');
+    }
+    function update(request: CoworkWorkEntryUpdateRequest): Promise<unknown> {
+      return Promise.resolve(updateHandler()({ sender: { id: 1 } }, request));
+    }
+
+    const rows = [
+      { id: 'a', createdAt: T0, lastTouchedAt: T0 },
+      { id: 'b', createdAt: T0 },
+    ];
+    const signals: string[] = [];
+    let runtime: ReturnType<typeof createDesktopRuntime> | undefined;
+
+    silenceDaemon();
+    beforeEach(() => {
+      signals.length = 0;
+      jest
+        .spyOn(StandaloneChatService, 'emitStandaloneWorkEntrySummary')
+        .mockImplementation(() => {
+          signals.push('summary');
+        });
+      jest.spyOn(TelemetrySync, 'getTelemetrySyncService').mockReturnValue({
+        refreshWorktreeMetadata: (workspaceId: string, entryId: string) => {
+          signals.push(`telemetry:${entryId}`);
+          return workspaceId === 'reject-telemetry'
+            ? Promise.reject(new Error('telemetry down'))
+            : Promise.resolve();
+        },
+      } as unknown as ReturnType<typeof TelemetrySync.getTelemetrySyncService>);
+      runtime = createDesktopRuntime();
+      registerWorkEntryHandlers();
+    });
+    afterEach(async () => {
+      await runtime?.shutdown();
+      runtime = undefined;
+    });
+
+    test.each(['cowork', 'app-advisor', 'bot'] as const)(
+      'renames, marks done, pins and clears a %s entry',
+      async (kind) => {
+        const ws = workspace(kind);
+        await seed(ws, `${bytes(rows)}\n`);
+        setClock(T1);
+        await expect(
+          update({
+            projectId: ws.id,
+            entryId: 'a',
+            title: ' Renamed ',
+            status: 'done',
+          }),
+        ).resolves.toBeUndefined();
+        const renamed = {
+          ...rows[0],
+          lastTouchedAt: T1,
+          hasUserChanges: true,
+          title: 'Renamed',
+          status: 'done',
+        };
+        expect(await raw(ws)).toBe(bytes([renamed, rows[1]]));
+        // A pin alone leaves the activity watermark where it was.
+        setClock(T2);
+        await update({ projectId: ws.id, entryId: 'a', pinned: true });
+        expect(await raw(ws)).toBe(
+          bytes([{ ...renamed, pinned: true }, rows[1]]),
+        );
+        await update({
+          projectId: ws.id,
+          entryId: 'a',
+          title: '',
+          status: 'active',
+          pinned: false,
+        });
+        expect(await raw(ws)).toBe(
+          bytes([
+            { ...rows[0], lastTouchedAt: T2, hasUserChanges: true },
+            rows[1],
+          ]),
+        );
+        await update({ projectId: ws.id, entryId: 'b', title: null });
+        expect(await raw(ws)).toBe(
+          bytes([
+            { ...rows[0], lastTouchedAt: T2, hasUserChanges: true },
+            // New keys follow the row's existing keys.
+            { ...rows[1], hasUserChanges: true, lastTouchedAt: T2 },
+          ]),
+        );
+        const summary = kind === 'cowork' ? ['summary'] : [];
+        expect(signals).toEqual([
+          ...summary,
+          'telemetry:a',
+          ...summary,
+          'telemetry:a',
+          ...summary,
+          'telemetry:a',
+          ...summary,
+          'telemetry:b',
+        ]);
+      },
+    );
+
+    test('an unknown entry or an empty patch writes nothing but still signals', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      await expect(
+        update({ projectId: ws.id, entryId: 'missing', pinned: true }),
+      ).resolves.toBeUndefined();
+      await expect(
+        update({ projectId: ws.id, entryId: 'a' }),
+      ).resolves.toBeUndefined();
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+      expect(signals).toEqual([
+        'summary',
+        'telemetry:missing',
+        'summary',
+        'telemetry:a',
+      ]);
+    });
+
+    test('refuses everything the direct path refuses, writing and signalling nothing', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      expect(
+        await rejection(update({ projectId: 'Bad Id', entryId: 'a' })),
+      ).toBe('Invalid projectId: must be lowercase alphanumeric with hyphens');
+      expect(
+        await rejection(update({ projectId: ws.id, entryId: 'Bad Id' })),
+      ).toBe('Invalid entryId: must be lowercase alphanumeric with hyphens');
+      expect(
+        await rejection(
+          update({
+            projectId: ws.id,
+            entryId: 'a',
+            status: 'archived' as 'done',
+          }),
+        ),
+      ).toBe('Invalid work entry status archived');
+      expect(
+        await rejection(
+          update({
+            projectId: ws.id,
+            entryId: 'a',
+            pinned: 'yes' as unknown as boolean,
+          }),
+        ),
+      ).toBe('Invalid work entry pinned state');
+      const unregistered = `cowork-unregistered-${String(serial)}`;
+      expect(
+        await rejection(update({ projectId: unregistered, entryId: 'a' })),
+      ).toBe(`Project ${unregistered} is not a cowork project`);
+      const code = `code-${String(serial)}`;
+      publishWorkspaceRegistry(
+        beginWorkspaceRegistryRead(getWorkspacesRootDir()),
+        new Map([[code, 'single-repo']]),
+        new Map([[code, null]]),
+        { completeIndex: true },
+      );
+      expect(await rejection(update({ projectId: code, entryId: 'a' }))).toBe(
+        `Project ${code} is not a cowork project`,
+      );
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+      expect(signals).toEqual([]);
+    });
+
+    test('refuses a rename or a status change while the entry is being removed; a pin still lands', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      await WorkspaceTargetExclusion.withWorkspaceTargetArchiveDrain(
+        ws.id,
+        'a',
+        async () => {
+          expect(
+            await rejection(
+              update({ projectId: ws.id, entryId: 'a', title: 'Late' }),
+            ),
+          ).toBe(
+            'This worktree is being archived. Retry after archiving finishes.',
+          );
+          await update({ projectId: ws.id, entryId: 'a', pinned: true });
+        },
+      );
+      await WorkspaceTargetExclusion.withWorkspaceTargetAutoArchiveLease(
+        ws.id,
+        'b',
+        async () => {
+          expect(
+            await rejection(
+              update({ projectId: ws.id, entryId: 'b', status: 'done' }),
+            ),
+          ).toBe(
+            'This workspace target is being automatically deleted. Retry after deletion finishes.',
+          );
+        },
+      );
+      expect(await raw(ws)).toBe(
+        bytes([{ ...rows[0], hasUserChanges: true, pinned: true }, rows[1]]),
+      );
+      expect(signals).toEqual(['summary', 'telemetry:a']);
+    });
+
+    // CAN-4727 PR D: the channel on core.workEntry.update. These rows hold
+    // only once the channel dispatches.
+    const WRITER: CanopyCallerDescriptor = {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'work-entry-update-test',
+      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+      interfaceKind: 'desktop',
+      grants: ['core.workEntry.write'],
+    };
+    function dispatch(
+      params: Record<string, unknown>,
+      options: { caller?: CanopyCallerDescriptor; key?: string } = {},
+    ): Promise<unknown> {
+      return getActiveDesktopRuntime().instruction(
+        'core.workEntry.update',
+        params as CoreWorkEntryUpdateParams,
+        {
+          caller: options.caller ?? WRITER,
+          metadata: { idempotencyKey: options.key ?? randomUUID() },
+        },
+      );
+    }
+    async function typed(
+      promise: Promise<unknown>,
+    ): Promise<{ kind: string; code: string | undefined; retry: unknown }> {
+      try {
+        await promise;
+      } catch (error) {
+        if (!(error instanceof CanopyOperationError)) throw error;
+        const { kind, code, retry } = error.payload;
+        return { kind, code, retry };
+      }
+      throw new Error('Expected a typed refusal');
+    }
+
+    test('serves the channel through core.workEntry.update', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      const served = jest.spyOn(DESKTOP_WORK_ENTRY_HOST, 'update');
+      await expect(
+        update({ projectId: ws.id, entryId: 'a', title: 'Renamed' }),
+      ).resolves.toBeUndefined();
+      expect(served.mock.calls).toEqual([[ws.id, 'a', { title: 'Renamed' }]]);
+      expect(mockDaemonConnect).not.toHaveBeenCalled();
+    });
+
+    test('answers whether it wrote the row', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      await expect(
+        dispatch({ workspaceId: ws.id, entryId: 'a', pinned: true }),
+      ).resolves.toEqual({ updated: true });
+      await expect(
+        dispatch({ workspaceId: ws.id, entryId: 'missing', pinned: true }),
+      ).resolves.toEqual({ updated: false });
+      await expect(
+        dispatch({ workspaceId: ws.id, entryId: 'a' }),
+      ).resolves.toEqual({ updated: false });
+    });
+
+    test('core refuses each bad field and workspace on its own, before the host', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      const served = jest.spyOn(DESKTOP_WORK_ENTRY_HOST, 'update');
+      for (const params of [
+        { workspaceId: 'Bad Id', entryId: 'a' },
+        { workspaceId: ws.id, entryId: 'Bad Id' },
+        { workspaceId: ws.id, entryId: 'a', status: 'archived' },
+        { workspaceId: ws.id, entryId: 'a', pinned: 'yes' },
+        { workspaceId: ws.id, entryId: 'a', hasUserChanges: true },
+        { workspaceId: ws.id, entryId: 'a', title: 5 },
+      ])
+        expect((await typed(dispatch(params))).kind).toBe('invalid_argument');
+      expect(served).not.toHaveBeenCalled();
+      const unregistered = `cowork-unregistered-${String(serial)}`;
+      expect(
+        await typed(dispatch({ workspaceId: unregistered, entryId: 'a' })),
+      ).toEqual({
+        kind: 'unavailable',
+        code: 'core.workEntry.workspaceUnavailable',
+        retry: { kind: 'same_idempotency_key' },
+      });
+      const code = `code-${String(serial)}`;
+      publishWorkspaceRegistry(
+        beginWorkspaceRegistryRead(getWorkspacesRootDir()),
+        new Map([[code, 'single-repo']]),
+        new Map([[code, null]]),
+        { completeIndex: true },
+      );
+      expect(
+        await typed(dispatch({ workspaceId: code, entryId: 'a' })),
+      ).toEqual({
+        kind: 'failed_precondition',
+        code: 'core.workEntry.notWorkEntryWorkspace',
+        retry: { kind: 'never' },
+      });
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+      expect(signals).toEqual([]);
+    });
+
+    test('a removal in progress frees the key, and the same key runs once it ends', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      const key = randomUUID();
+      const params = { workspaceId: ws.id, entryId: 'a', status: 'done' };
+      await WorkspaceTargetExclusion.withWorkspaceTargetArchiveDrain(
+        ws.id,
+        'a',
+        async () => {
+          expect(await typed(dispatch(params, { key }))).toEqual({
+            kind: 'unavailable',
+            code: 'core.workEntry.removalInProgress',
+            retry: { kind: 'same_idempotency_key' },
+          });
+        },
+      );
+      await WorkspaceTargetExclusion.withWorkspaceTargetAutoArchiveLease(
+        ws.id,
+        'a',
+        async () => {
+          expect((await typed(dispatch(params, { key }))).code).toBe(
+            'core.workEntry.removalInProgress',
+          );
+        },
+      );
+      await expect(dispatch(params, { key })).resolves.toEqual({
+        updated: true,
+      });
+      expect(signals).toEqual(['summary', 'telemetry:a']);
+    });
+
+    test("any other failure is the key's outcome, and a replay signals nothing", async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      const write = jest
+        .spyOn(CoworkWorkEntries, 'updateWorkEntry')
+        .mockRejectedValueOnce(new Error('registry write failed'));
+      const failed = randomUUID();
+      for (let attempt = 0; attempt < 2; attempt += 1)
+        expect(
+          await rejection(
+            preserveRuntimeCauseError(
+              dispatch(
+                { workspaceId: ws.id, entryId: 'a', pinned: true },
+                {
+                  key: failed,
+                },
+              ),
+            ),
+          ),
+        ).toBe('registry write failed');
+      expect(write).toHaveBeenCalledTimes(1);
+      const key = randomUUID();
+      for (let attempt = 0; attempt < 2; attempt += 1)
+        await expect(
+          dispatch({ workspaceId: ws.id, entryId: 'a', pinned: true }, { key }),
+        ).resolves.toEqual({ updated: true });
+      expect(write).toHaveBeenCalledTimes(2);
+      expect(signals).toEqual(['summary', 'telemetry:a']);
+    });
+
+    test('a telemetry failure never fails the call', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      jest.spyOn(TelemetrySync, 'getTelemetrySyncService').mockReturnValue({
+        refreshWorktreeMetadata: () => Promise.reject(new Error('offline')),
+      } as unknown as ReturnType<typeof TelemetrySync.getTelemetrySyncService>);
+      await expect(
+        update({ projectId: ws.id, entryId: 'a', title: 'Renamed' }),
+      ).resolves.toBeUndefined();
+    });
+
+    test('a workspace retired while the call ran answers workspaceNotFound', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      jest
+        .spyOn(CoworkWorkEntries, 'updateWorkEntry')
+        .mockRejectedValueOnce(new Error('registry retired'));
+      jest.spyOn(DESKTOP_WORK_ENTRY_HOST, 'isRetired').mockResolvedValue(true);
+      expect(
+        await typed(
+          dispatch({ workspaceId: ws.id, entryId: 'a', pinned: true }),
+        ),
+      ).toEqual({
+        kind: 'not_found',
+        code: 'core.workEntry.workspaceNotFound',
+        retry: { kind: 'never' },
+      });
+    });
+
+    test.each<[string, CanopyCallerDescriptor]>([
+      [
+        'a Remote Control (portal) caller',
+        createRemoteControlCaller({ sessionId: 'session-1' }, [
+          'core.worktree.read',
+        ]),
+      ],
+      [
+        'an agent action (mcp) caller',
+        {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'agent-action:chat-1',
+          authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+          interfaceKind: 'mcp',
+          grants: ['core.workspace.read', 'core.worktree.read'],
+        },
+      ],
+      [
+        'a window',
+        {
+          principalId: 'local-desktop-renderer:main',
+          clientInstanceId: 'renderer-main',
+          authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+          interfaceKind: 'desktop',
+          grants: ['core.workspace.read', 'core.worktree.read'],
+        },
+      ],
+    ])('refuses %s at the dispatcher', async (_name, caller) => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      const served = jest.spyOn(DESKTOP_WORK_ENTRY_HOST, 'update');
+      expect(
+        (
+          await typed(
+            dispatch(
+              { workspaceId: ws.id, entryId: 'a', title: 'X' },
+              { caller },
+            ),
+          )
+        ).kind,
+      ).toBe('permission_denied');
+      expect(served).not.toHaveBeenCalled();
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+      expect(signals).toEqual([]);
     });
   });
 });
@@ -3604,6 +4693,8 @@ describe('CAN-4727: work-entries:reorder through the desktop dispatcher', () => 
         assertWritableScope: (): Promise<void> => Promise.resolve(),
         delete: (): Promise<never> =>
           Promise.reject(new Error('Not served in the reorder cases')),
+        update: (): Promise<never> =>
+          Promise.reject(new Error('Not served in the reorder cases')),
         isRetired: (workspaceId): Promise<boolean> =>
           Promise.resolve(repository.isRetired(workspaceId)),
         onListChanged: (workspaceId): void => {
@@ -3948,4 +5039,614 @@ describe('explicit work entry ids over the 128-character cap (CAN-9256)', () => 
     const created = await createWorkEntry(ws.id, { id });
     expect(created.entry.id).toBe(id);
   });
+});
+
+describe("A Bot's planned entry is a replay only while it exists (CAN-10110)", () => {
+  const createdBy = {
+    kind: 'bot',
+    botId: 'bot_01jabcdefghjkmnpqrstvwxyc3',
+  } as const;
+  beforeAll(() => {
+    setWorkEntryRegistryReconciler((_workspaceId, entries) =>
+      Promise.resolve({ rows: entries, ...reconciler.plan }),
+    );
+  });
+  beforeEach(() => {
+    mockBotAdmission.calls = 0;
+    mockBotAdmission.refuse = false;
+  });
+
+  test('replays an existing entry without admission, and admits one removed before the replay commits', async () => {
+    const ws = workspace('cowork');
+    await createWorkEntry(ws.id, { id: 'planned', createdBy });
+    expect(mockBotAdmission.calls).toBe(1);
+    // The Bot is now at its limit: a replay of its entry is still answered.
+    mockBotAdmission.refuse = true;
+    const replay = await createWorkEntry(ws.id, { id: 'planned', createdBy });
+    expect(replay.entry.id).toBe('planned');
+    expect(mockBotAdmission.calls).toBe(1);
+
+    // A removal holds the entry transaction while the replay's first read
+    // still sees the entry; the replay must not recreate it unadmitted.
+    let release = (): void => undefined;
+    const gate = new Promise<void>((done) => {
+      release = done;
+    });
+    const removal = updateWorkEntryRegistry(ws.id, async (entries) => {
+      await gate;
+      return entries.filter((entry) => entry.id !== 'planned');
+    });
+    const racing = rejection(
+      createWorkEntry(ws.id, { id: 'planned', createdBy }),
+    );
+    await new Promise((done) => setTimeout(done, 50));
+    release();
+    await removal;
+    expect(await racing).toBe('This Bot is at its limit.');
+    expect(mockBotAdmission.calls).toBe(2);
+    expect(await listWorkEntryIds(ws.id)).not.toContain('planned');
+  });
+});
+
+// CAN-9488: the rows of the Work Entry repository test that the budget prune
+// deleted (packages/core-runtime/src/node/work-entries/__tests__/
+// work-entry-repository.test.ts at ba690578057^1), on the core repository
+// with injected roots and ports. Two rows are not restored; develop covers
+// them (see scripts/golden-why/CAN-9488.json).
+describe('the Work Entry repository on injected ports (restored)', () => {
+  interface Row {
+    id: string;
+    createdAt: string;
+    pinned?: boolean;
+  }
+
+  const COWORK = 'cowork-1';
+  const BOT = 'bot--helper';
+
+  function isRow(value: unknown): value is Row {
+    return (
+      typeof value === 'object' &&
+      value !== null &&
+      'id' in value &&
+      typeof value.id === 'string' &&
+      'createdAt' in value &&
+      typeof value.createdAt === 'string'
+    );
+  }
+
+  function parse(text: string): WorkEntryRegistryFile<Row> {
+    const parsed: unknown = JSON.parse(text);
+    if (
+      typeof parsed !== 'object' ||
+      parsed === null ||
+      !('version' in parsed) ||
+      parsed.version !== 1 ||
+      !('entries' in parsed) ||
+      !Array.isArray(parsed.entries) ||
+      !parsed.entries.every(isRow)
+    )
+      throw new Error('Invalid work-entry registry');
+    return { version: 1, entries: parsed.entries.filter(isRow) };
+  }
+
+  const bytes = (entries: Row[]): string =>
+    JSON.stringify({ version: 1, entries }, null, 2);
+
+  let root: string;
+  let renameHook:
+    | ((source: string, target: string) => Promise<void>)
+    | undefined;
+  let reconciliation: Partial<WorkEntryRegistryReconciliation<Row>> | undefined;
+  let listChanged: string[];
+  let published: string[];
+  let writerChecks: number;
+  let repository: WorkEntryRepository<Row>;
+
+  function registryPath(workspaceId: string): string {
+    const family =
+      workspaceId.startsWith('bot--') || workspaceId === 'app-advisor'
+        ? 'app-workspaces'
+        : 'workspaces';
+    return join(root, family, workspaceId, 'work-entries.json');
+  }
+
+  const raw = (workspaceId: string): Promise<string> =>
+    readFile(registryPath(workspaceId), 'utf8');
+
+  async function seed(workspaceId: string, text: string): Promise<void> {
+    await mkdir(dirname(registryPath(workspaceId)), { recursive: true });
+    await writeFile(registryPath(workspaceId), text, 'utf8');
+  }
+
+  async function strays(workspaceId: string): Promise<string[]> {
+    return (await readdir(dirname(registryPath(workspaceId)))).filter((name) =>
+      name.endsWith('.tmp'),
+    );
+  }
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'work-entry-repository-'));
+    renameHook = undefined;
+    reconciliation = undefined;
+    listChanged = [];
+    published = [];
+    writerChecks = 0;
+    repository = createWorkEntryRepository<Row>({
+      registryPath,
+      io: {
+        readText: (path) =>
+          readFile(path, 'utf8').catch((error: unknown) => {
+            // Not `instanceof Error`: fs errors can come from another realm.
+            if (
+              typeof error === 'object' &&
+              error !== null &&
+              'code' in error &&
+              error.code === 'ENOENT'
+            )
+              return null;
+            throw error;
+          }),
+        exists: (path) =>
+          stat(path).then(
+            () => true,
+            () => false,
+          ),
+        async mkdirParent(path) {
+          await mkdir(dirname(path), { recursive: true });
+        },
+        tempPath: (path) =>
+          join(dirname(path), `.work-entries-${randomUUID()}.tmp`),
+        writeFile: (path, data) => writeFile(path, data, 'utf8'),
+        rename: (source, target) =>
+          renameHook ? renameHook(source, target) : rename(source, target),
+        unlink: (path) => unlink(path),
+      },
+      codec: { parse, serialize: (file) => JSON.stringify(file, null, 2) },
+      reconciler: () =>
+        reconciliation === undefined
+          ? undefined
+          : (
+              _workspaceId,
+              entries,
+            ): Promise<WorkEntryRegistryReconciliation<Row>> =>
+              Promise.resolve({ ...reconciliation, rows: entries }),
+      publishGroups: (workspaceId) => published.push(workspaceId),
+      onListChanged: (workspaceId) => listChanged.push(workspaceId),
+      assertWriter: () => {
+        writerChecks += 1;
+      },
+    });
+  });
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  describe('Work Entry repository with injected roots (CAN-4476)', () => {
+    test('writes under both roots through one atomic install each', async () => {
+      for (const workspaceId of [COWORK, BOT]) {
+        await repository.transact(workspaceId, async (tx) => {
+          const file = await tx.read();
+          await tx.write({
+            version: 1,
+            entries: [...file.entries, { id: 'a', createdAt: T0 }],
+          });
+        });
+        expect(await raw(workspaceId)).toBe(
+          bytes([{ id: 'a', createdAt: T0 }]),
+        );
+        expect(await strays(workspaceId)).toEqual([]);
+      }
+      expect(registryPath(BOT)).toContain(join('app-workspaces', BOT));
+      expect(writerChecks).toBe(2);
+      expect(listChanged).toEqual([]);
+      await expect(repository.rowState(COWORK, 'a')).resolves.toBe('present');
+      await expect(repository.rowState(COWORK, 'b')).resolves.toBe('absent');
+      await expect(repository.rowState('cowork-2', 'a')).resolves.toBe(
+        'missing-registry',
+      );
+    });
+
+    test('a refused install rolls the group back, or reports both failures', async () => {
+      const a = { id: 'a', createdAt: T0 };
+      await seed(COWORK, bytes([a]));
+      renameHook = (): Promise<void> =>
+        Promise.reject(
+          Object.assign(new Error('registry EACCES'), { code: 'EACCES' }),
+        );
+      const rollbacks: string[] = [];
+      reconciliation = {
+        rollback: (): Promise<void> => {
+          rollbacks.push('rollback');
+          return Promise.resolve();
+        },
+      };
+      const write = (): Promise<void> =>
+        repository.transact(COWORK, (tx) =>
+          tx.write({ version: 1, entries: [{ ...a, pinned: true }] }),
+        );
+      await expect(write()).rejects.toMatchObject({
+        message: 'registry EACCES',
+      });
+      expect(rollbacks).toEqual(['rollback']);
+
+      reconciliation = {
+        rollback: (): Promise<void> =>
+          Promise.reject(new Error('group rollback')),
+      };
+      await expect(write()).rejects.toMatchObject({
+        message: 'Registry write and group rollback failed',
+        errors: [
+          expect.objectContaining({ message: 'registry EACCES' }),
+          expect.objectContaining({ message: 'group rollback' }),
+        ],
+      });
+      // A refused grouped write without a reconciler never reaches the disk.
+      reconciliation = undefined;
+      renameHook = undefined;
+      await expect(
+        repository.transact(COWORK, (tx) =>
+          tx.write({ version: 1, entries: [] }, { sidebarItemGroupId: 'g' }),
+        ),
+      ).rejects.toMatchObject({
+        message: 'Sidebar item group service is not initialized',
+      });
+      expect(await raw(COWORK)).toBe(bytes([a]));
+      expect(await strays(COWORK)).toEqual([]);
+      expect(published).toEqual([]);
+    });
+
+    test('a retire during a write keeps the installed bytes and fences the queue', async () => {
+      const a = { id: 'a', createdAt: T0 };
+      await seed(COWORK, bytes([a]));
+      let retired: Promise<unknown> | undefined;
+      renameHook = async (source, target): Promise<void> => {
+        await rename(source, target);
+        retired ??= repository.retire(COWORK);
+      };
+      const rollbacks: string[] = [];
+      reconciliation = {
+        rollback: (): Promise<void> => {
+          rollbacks.push('rollback');
+          return Promise.resolve();
+        },
+      };
+      const deleted = {
+        message: `Work Entry project has been deleted: ${COWORK}`,
+      };
+      const first = repository.transact(COWORK, (tx) =>
+        tx.write({ version: 1, entries: [{ ...a, pinned: true }] }),
+      );
+      // Queued behind the first write; the tombstone lands before it runs.
+      const second = repository.removeRow(COWORK, 'a');
+      await expect(first).rejects.toMatchObject(deleted);
+      await expect(second).rejects.toMatchObject(deleted);
+      await retired;
+      // The post-rename admission check: the install stays, the group rolls back.
+      expect(await raw(COWORK)).toBe(bytes([{ ...a, pinned: true }]));
+      expect(rollbacks).toEqual(['rollback']);
+      expect(repository.isRetired(COWORK)).toBe(true);
+      await expect(repository.appendRows(COWORK, [])).rejects.toMatchObject(
+        deleted,
+      );
+      expect(published).toEqual([]);
+      expect(listChanged).toEqual([]);
+
+      repository.activate(COWORK);
+      await expect(repository.appendRows(COWORK, [a])).resolves.toBe(false);
+      await expect(
+        repository.appendRows(COWORK, [{ id: 'b', createdAt: T1 }]),
+      ).resolves.toBe(true);
+      expect(
+        (await repository.readStrict(COWORK)).entries.map((r) => r.id),
+      ).toEqual(['a', 'b']);
+    });
+
+    test('an expected revision refuses a stale registry and passes a current one', async () => {
+      const a = { id: 'a', createdAt: T0 };
+      const b = { id: 'b', createdAt: T1 };
+      const pinnedA = { ...a, pinned: true };
+      await seed(COWORK, bytes([a, b]));
+      const { file, revision } = await repository.readWithRevision(COWORK);
+      expect(file.entries).toEqual([a, b]);
+      expect(revision).toMatch(/^wer1-[0-9a-f]{32}$/);
+      expect(revision).toBe(workEntryRegistryRevision([a, b]));
+      // Order and row identity change the revision; a new createdAt is a new row.
+      expect(workEntryRegistryRevision([b, a])).not.toBe(revision);
+      expect(
+        workEntryRegistryRevision([{ id: 'a', createdAt: T1 }, b]),
+      ).not.toBe(revision);
+      await expect(repository.readWithRevision('cowork-2')).resolves.toEqual({
+        file: { version: 1, entries: [] },
+        revision: workEntryRegistryRevision([]),
+      });
+
+      // A display-field write keeps the revision, so a guarded write still runs.
+      await repository.transact(COWORK, (tx) =>
+        tx.write({ version: 1, entries: [pinnedA, b] }),
+      );
+      await expect(
+        repository.transact(
+          COWORK,
+          async (tx) => (await tx.read()).entries.map((row) => row.pinned),
+          { expectedRevision: revision },
+        ),
+      ).resolves.toEqual([true, undefined]);
+
+      await repository.reorder(COWORK, ['b', 'a']);
+      let ran = false;
+      const staleTransaction = repository.transact(
+        COWORK,
+        () => {
+          ran = true;
+          return Promise.resolve();
+        },
+        { expectedRevision: revision },
+      );
+      await expect(staleTransaction).rejects.toBeInstanceOf(
+        WorkEntryRegistryRevisionConflictError,
+      );
+      expect(ran).toBe(false);
+      const stale = repository.reorder(COWORK, ['a', 'b'], {
+        expectedRevision: revision,
+      });
+      await expect(stale).rejects.toBeInstanceOf(
+        WorkEntryRegistryRevisionConflictError,
+      );
+      await expect(stale).rejects.toMatchObject({
+        expected: revision,
+        current: workEntryRegistryRevision([b, a]),
+      });
+      expect(await raw(COWORK)).toBe(bytes([b, pinnedA]));
+      expect(listChanged).toEqual([]);
+
+      const current = await repository.readWithRevision(COWORK);
+      await repository.reorder(COWORK, ['a', 'b'], {
+        expectedRevision: current.revision,
+      });
+      expect(await raw(COWORK)).toBe(bytes([pinnedA, b]));
+
+      // An edit made on disk outside the repository is a conflict too.
+      const beforeOutsideEdit = await repository.readWithRevision(COWORK);
+      await seed(COWORK, bytes([pinnedA]));
+      await expect(
+        repository.reorder(COWORK, ['a'], {
+          expectedRevision: beforeOutsideEdit.revision,
+        }),
+      ).rejects.toBeInstanceOf(WorkEntryRegistryRevisionConflictError);
+      expect(await raw(COWORK)).toBe(bytes([pinnedA]));
+    });
+
+    test('a guarded write queued behind a retire reports the deletion', async () => {
+      await seed(COWORK, bytes([{ id: 'a', createdAt: T0 }]));
+      let release = (): void => undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const blocking = repository.transact(COWORK, () => gate);
+      const guarded = repository.reorder(COWORK, ['a'], {
+        expectedRevision: 'wer1-stale',
+      });
+      const retired = repository.retire(COWORK);
+      release();
+      await blocking;
+      await expect(guarded).rejects.toMatchObject({
+        message: `Work Entry project has been deleted: ${COWORK}`,
+      });
+      await retired;
+    });
+
+    test('a row removal with an expected createdAt refuses another incarnation', async () => {
+      const a = { id: 'a', createdAt: T0 };
+      const b = { id: 'b', createdAt: T1 };
+      await seed(COWORK, bytes([a, b]));
+      const stale = repository.removeRow(COWORK, 'a', {
+        expectedCreatedAt: T1,
+      });
+      await expect(stale).rejects.toBeInstanceOf(
+        WorkEntryRowIncarnationConflictError,
+      );
+      await expect(stale).rejects.toMatchObject({
+        entryId: 'a',
+        expectedCreatedAt: T1,
+        currentCreatedAt: T0,
+      });
+      expect(await raw(COWORK)).toBe(bytes([a, b]));
+      expect(writerChecks).toBe(0);
+      expect(listChanged).toEqual([]);
+      await repository.removeRow(COWORK, 'a', { expectedCreatedAt: T0 });
+      expect(await raw(COWORK)).toBe(bytes([b]));
+      // An absent row is already gone; without the guard nothing is refused.
+      await repository.removeRow(COWORK, 'a', { expectedCreatedAt: T0 });
+      await repository.removeRow(COWORK, 'b');
+      expect(await raw(COWORK)).toBe(bytes([]));
+
+      // A guarded removal queued behind a retire reports the deletion.
+      await seed(COWORK, bytes([a]));
+      let release = (): void => undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const blocking = repository.transact(COWORK, () => gate);
+      const guarded = repository.removeRow(COWORK, 'a', {
+        expectedCreatedAt: T1,
+      });
+      const retired = repository.retire(COWORK);
+      release();
+      await blocking;
+      await expect(guarded).rejects.toMatchObject({
+        message: `Work Entry project has been deleted: ${COWORK}`,
+      });
+      await retired;
+    });
+
+    test('an unstarted removal takes only the same, empty incarnation', async () => {
+      const b = { id: 'b', createdAt: T1 };
+      await seed(COWORK, bytes([b]));
+      const removed: string[] = [];
+      const unstarted = (createdAt: string, empty: boolean): Promise<boolean> =>
+        repository.removeIfUnstarted(COWORK, 'b', createdAt, {
+          isEmpty: () => Promise.resolve(empty),
+          onRemoved: () => removed.push('b'),
+        });
+      await expect(unstarted(T0, true)).resolves.toBe(false);
+      await expect(unstarted(T1, false)).resolves.toBe(false);
+      expect(await raw(COWORK)).toBe(bytes([b]));
+      await expect(unstarted(T1, true)).resolves.toBe(true);
+      expect(await raw(COWORK)).toBe(bytes([]));
+      expect(removed).toEqual(['b']);
+    });
+
+    test('a raw install keeps the bytes, refuses an invalid file and skips the reconciler', async () => {
+      // Bytes that are not valid UTF-8 inside a string still parse, as cp kept them.
+      const text = Buffer.concat([
+        Buffer.from(
+          `{"version":1,"entries":[{"id":"a","createdAt":"${T0}","t":"`,
+        ),
+        Buffer.from([0xff, 0xc3]),
+        Buffer.from('"}]}\n'),
+      ]);
+      let reconciled = 0;
+      reconciliation = {
+        afterWrite: (): Promise<void> => {
+          reconciled += 1;
+          return Promise.resolve();
+        },
+      };
+      await repository.installRaw(BOT, text);
+      expect(await readFile(registryPath(BOT))).toEqual(text);
+      expect(reconciled).toBe(0);
+      expect(published).toEqual([]);
+      expect(listChanged).toEqual([]);
+      expect(writerChecks).toBe(1);
+
+      await expect(
+        repository.installRaw(BOT, Buffer.from('{"version":2}')),
+      ).rejects.toMatchObject({ message: 'Invalid work-entry registry' });
+      expect(await readFile(registryPath(BOT))).toEqual(text);
+      expect(await strays(BOT)).toEqual([]);
+
+      await repository.retire(BOT);
+      await expect(repository.installRaw(BOT, text)).rejects.toMatchObject({
+        message: `Work Entry project has been deleted: ${BOT}`,
+      });
+      await expect(repository.exists(BOT)).resolves.toBe(true);
+      await expect(
+        repository.readIfPresent('bot--missing'),
+      ).resolves.toBeNull();
+    });
+  });
+});
+
+// CAN-9199 S37, Rulings 13:50/13:55 (Dec 12): standalone-chat:read-archive and
+// standalone-chat:read-summary are the Remote Control tunnel (CAN-8398) and
+// stay on today's in-process path. S37 serves core.chat.history.archive.get
+// on the daemon side only; these channels never open a daemon connection,
+// even with the daemon agent host route selected.
+describe('standalone-chat archive reads stay in process (CAN-9199 S37, CAN-8398)', () => {
+  const platform = jest.requireMock<{
+    hostPlatformOperatingSystem: jest.Mock;
+  }>('@canopy/core-platform');
+  afterEach(() => {
+    platform.hostPlatformOperatingSystem.mockImplementation(
+      jest.requireActual<typeof CorePlatform>('@canopy/core-platform')
+        .hostPlatformOperatingSystem,
+    );
+  });
+
+  test.each(['darwin', 'linux', 'win32'] as const)(
+    'reads the local archive and summary under the daemon route on %s',
+    async (os) => {
+      platform.hostPlatformOperatingSystem.mockReturnValue(os);
+      jest
+        .spyOn(AgentHostRoute, 'selectAgentHostRoute')
+        .mockReturnValue('daemon');
+      const connections = jest.mocked(
+        DaemonAccess.getElectronDaemonConnections,
+      );
+      connections.mockClear();
+      const filesContext = jest.spyOn(
+        DaemonAccess,
+        'getElectronDaemonFilesContext',
+      );
+      const ws = workspace('cowork');
+      const chatId = 'archived-local';
+      const historyDir = join(ws.root, 'chat-history', chatId);
+      await mkdir(historyDir, { recursive: true });
+      await writeFile(join(historyDir, 'summary.md'), 'Local summary');
+      const tab: PersistedChatTab = {
+        id: chatId,
+        title: 'Local archive',
+        createdAt: T0,
+        messages: [
+          {
+            id: 'prompt',
+            role: 'user',
+            timestamp: 1,
+            blocks: [{ type: 'text', text: 'Archived prompt' }],
+          },
+        ],
+      };
+      await writeFile(
+        join(historyDir, 'conversation.json'),
+        JSON.stringify({
+          version: 1,
+          projectId: ws.id,
+          chatId,
+          archivedAt: T1,
+          tab,
+        }),
+      );
+      jest.mocked(registerIpcHandler).mockClear();
+      registerStandaloneChatHandlers();
+      function handler(channel: string): (request: object) => unknown {
+        const call = jest
+          .mocked(registerIpcHandler)
+          .mock.calls.find(([registered]) => registered === channel);
+        const registered = call?.[1];
+        if (typeof registered !== 'function')
+          throw new Error(`No handler for ${channel}`);
+        return (request) => {
+          const reply: unknown = Reflect.apply(registered, undefined, [
+            undefined,
+            request,
+          ]);
+          return reply;
+        };
+      }
+      const request = { projectId: ws.id, chatId };
+
+      const archive = await handler(IPC_CHANNELS.standaloneChatReadArchive)(
+        request,
+      );
+      const summary = await handler(IPC_CHANNELS.standaloneChatReadSummary)(
+        request,
+      );
+
+      const localTab: unknown = expect.objectContaining({
+        id: chatId,
+        title: 'Local archive',
+      });
+      expect(archive).toEqual({
+        snapshot: {
+          version: 1,
+          projectId: ws.id,
+          chatId,
+          archivedAt: T1,
+          tab: localTab,
+        },
+        transcriptScope: {
+          projectId: ws.id,
+          worktreeId: COWORK_HOME_WORKTREE_ID,
+          chatId,
+          standaloneHistory: true,
+        },
+        summary: 'Local summary',
+        legacySummaryOnly: false,
+      });
+      expect(summary).toEqual({ summary: 'Local summary' });
+      expect(connections).not.toHaveBeenCalled();
+      expect(filesContext).not.toHaveBeenCalled();
+    },
+  );
 });

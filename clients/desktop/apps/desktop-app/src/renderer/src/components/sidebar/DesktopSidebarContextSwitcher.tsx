@@ -112,7 +112,6 @@ function AvailableContextSwitcher({
           organizations={switcher.organizations}
           disabled={switcher.switching}
           contextsWithUpdates={switcher.contextsWithUpdates}
-          pendingSharesByContext={switcher.pendingSharesByContext}
           invitations={invitations}
           menuInstantInteractions
           onSelect={switcher.select}

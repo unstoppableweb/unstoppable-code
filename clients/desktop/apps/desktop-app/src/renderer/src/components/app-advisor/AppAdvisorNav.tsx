@@ -47,6 +47,8 @@ import {
   useStandaloneChatStore,
 } from '@/stores/standaloneChatStore';
 import { useChatSidebarStore } from '@/stores/chatSidebarStore';
+import { useChatStore } from '@/stores/chatStore';
+import { workEntryAwaitsQuestion } from '@/lib/bots/question-waiting';
 import { useGitHubStore } from '@/stores/githubStore';
 import { orderWorkEntryRows } from '@/lib/sidebar-ordering';
 import {
@@ -55,6 +57,14 @@ import {
   useArchivedContainersStore,
 } from '@/stores/archivedContainersStore';
 import { WorkEntryRemovalConfirmDialog } from '@/components/standalone-chat/WorkEntryRemovalConfirmDialog';
+import {
+  useWorkEntryRemovalConfirmation,
+  useWorkEntryRemovalDisabledReason,
+} from '@/components/sidebar/useWorkEntryRemovalConfirmation';
+import {
+  getWorktreeRemovalBlocker,
+  removalBlockedReason,
+} from '@/stores/chat/close-guard';
 import {
   ARCHIVE_TOOLTIP,
   CodeSidebarItemGroups,
@@ -153,6 +163,68 @@ interface AppAdvisorNavEntryRowProps {
 }
 
 /**
+ * The nav's Archive or Delete confirm for one entry: the main sidebar's
+ * blocked reason and re-check before removal, so a busy entry is refused
+ * here too (CAN-9781). Mounted per confirm, keyed by the entry.
+ */
+function AppAdvisorNavRemovalConfirm({
+  projectId,
+  entryId,
+  mode,
+  entryTitle,
+  retentionDays,
+  deleting,
+  onDelete,
+  onClose,
+}: {
+  readonly projectId: string;
+  readonly entryId: string;
+  readonly mode: WorkEntryRemovalMode;
+  readonly entryTitle: string;
+  readonly retentionDays: number;
+  readonly deleting: boolean;
+  readonly onDelete: (
+    entryId: string,
+    options: { mode: WorkEntryRemovalMode },
+  ) => Promise<void>;
+  readonly onClose: () => void;
+}): JSX.Element | null {
+  const removal = useWorkEntryRemovalConfirmation({
+    workspaceId: projectId,
+    entryId,
+    deleting,
+    onDelete,
+    initialMode: mode,
+  });
+  const { confirmingRemoval } = removal;
+  // The entry leaves the list before its removal settles; keep its last name
+  // on the busy dialog.
+  const [shownTitle, setShownTitle] = useState(entryTitle);
+  if (entryTitle !== '' && entryTitle !== shownTitle) setShownTitle(entryTitle);
+  useEffect(() => {
+    if (confirmingRemoval === null) onClose();
+  }, [confirmingRemoval, onClose]);
+  if (confirmingRemoval === null) return null;
+  return (
+    <WorkEntryRemovalConfirmDialog
+      projectId={projectId}
+      entryId={entryId}
+      mode={confirmingRemoval}
+      entryTitle={shownTitle}
+      retentionDays={retentionDays}
+      rowTestId={`${NAV_ROW_TEST_ID_PREFIX}-${entryId}`}
+      busy={removal.busy}
+      blockedReason={removal.blockedReason}
+      confirmDisabled={removal.confirmDisabled}
+      onCancel={removal.cancel}
+      onConfirm={(): void => {
+        void removal.confirm();
+      }}
+    />
+  );
+}
+
+/**
  * One App Advisor entry: the shared Work Entry row the Chats section uses,
  * with its menu (Pin, the group organizer, Rename, Archive, Delete). Rename
  * and the removal confirm are the nav's dialogs, outside the list.
@@ -203,6 +275,11 @@ function AppAdvisorNavEntryRow({
     [sortable],
   );
   const pinned = entry.pinned === true;
+  // The removal rule, as on the main sidebar's rows (CAN-9781).
+  const removalDisabledReason = useWorkEntryRemovalDisabledReason(
+    botProjectId,
+    entry.id,
+  );
   const renderMenuItems = useCallback(
     (menu: WorkEntryRowMenuContext): ReactNode => {
       // Rendered only while the menu is open.
@@ -245,6 +322,7 @@ function AppAdvisorNavEntryRow({
             ) : undefined
           }
           onRename={(): void => onRename(entry.id)}
+          removalDisabledReason={removalDisabledReason}
           onArchive={(): void => onRemove(entry.id, 'archive')}
           archiveTitle={ARCHIVE_TOOLTIP}
           onDelete={(): void => onRemove(entry.id, 'delete')}
@@ -270,6 +348,7 @@ function AppAdvisorNavEntryRow({
       onRename,
       onRemove,
       deleteTitle,
+      removalDisabledReason,
       selectionBinding,
       selectionKey,
       rowTestId,
@@ -332,9 +411,22 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
       .sort()
       .join('\n'),
   );
+  // Its own questions wait in their chat's turn instead (CAN-9517).
+  const botQuestionEntryIdList = useChatStore((s) =>
+    workEntries
+      .filter((entry) =>
+        workEntryAwaitsQuestion(s, `${botProjectId}/${entry.id}`),
+      )
+      .map((entry) => entry.id)
+      .join('\n'),
+  );
   const questionEntryIds = useMemo(
-    () => new Set(questionEntryIdList.split('\n')),
-    [questionEntryIdList],
+    () =>
+      new Set([
+        ...questionEntryIdList.split('\n'),
+        ...botQuestionEntryIdList.split('\n'),
+      ]),
+    [questionEntryIdList, botQuestionEntryIdList],
   );
   const backgroundCounts = useBackgroundTaskCounts(
     botProjectId,
@@ -592,9 +684,12 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
   );
 
   const handleDeleteEntry = useCallback(
-    (entryId: string, options: { mode: WorkEntryRemovalMode }): void => {
+    (
+      entryId: string,
+      options: { mode: WorkEntryRemovalMode },
+    ): Promise<void> => {
       setRemovingEntryIds((current) => new Set(current).add(entryId));
-      void deleteWorkEntry(entryId, undefined, {
+      return deleteWorkEntry(entryId, undefined, {
         lockAfterArchive: options.mode === 'archive',
       })
         .catch(() => {
@@ -636,15 +731,21 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
       deleteWorkEntry(entryId, workspaceId, {
         lockAfterArchive: mode === 'archive',
       }),
-    // Read live, so an entry removed elsewhere mid-batch is skipped. App
-    // Advisor entries have no delegates block.
-    getFacts: (workspaceId, entryId) =>
-      getSidebarProjectEntries(
-        useStandaloneChatStore.getState(),
-        workspaceId,
-      ).some((candidate) => candidate.id === entryId)
-        ? {}
-        : undefined,
+    // Read live, so an entry removed elsewhere mid-batch is skipped, and a
+    // busy one is refused by the same rule as the single row (CAN-9781).
+    getFacts: (workspaceId, entryId) => {
+      if (
+        !getSidebarProjectEntries(
+          useStandaloneChatStore.getState(),
+          workspaceId,
+        ).some((candidate) => candidate.id === entryId)
+      )
+        return undefined;
+      const blockedReason = removalBlockedReason(
+        getWorktreeRemovalBlocker(workspaceId, entryId),
+      );
+      return blockedReason === undefined ? {} : { blockedReason };
+    },
     rows: selectionRows.rows,
     activeKey:
       activeWorkEntryId === null
@@ -918,20 +1019,16 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
         />
       )}
       {confirmingRemoval !== null && (
-        <WorkEntryRemovalConfirmDialog
+        <AppAdvisorNavRemovalConfirm
+          key={confirmingRemoval.entryId}
           projectId={botProjectId}
           entryId={confirmingRemoval.entryId}
           mode={confirmingRemoval.mode}
           entryTitle={removingEntry?.title ?? ''}
           retentionDays={effectiveRetentionDays}
-          rowTestId={`${NAV_ROW_TEST_ID_PREFIX}-${confirmingRemoval.entryId}`}
-          busy={removingEntryIds.has(confirmingRemoval.entryId)}
-          onCancel={(): void => setConfirmingRemoval(null)}
-          onConfirm={(): void => {
-            const { entryId, mode } = confirmingRemoval;
-            setConfirmingRemoval(null);
-            handleDeleteEntry(entryId, { mode });
-          }}
+          deleting={removingEntryIds.has(confirmingRemoval.entryId)}
+          onDelete={handleDeleteEntry}
+          onClose={(): void => setConfirmingRemoval(null)}
         />
       )}
       <SidebarAutoDeleteNotice />

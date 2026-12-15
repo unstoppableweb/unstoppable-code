@@ -17,6 +17,10 @@ import {
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
 import type { ExternalAgentSender } from '@canopy/protocol/remote-control/shell';
+import {
+  isRetiredScopeRefusedCommand,
+  retiredChatScopeReason,
+} from '../../lib/retired-chat-scope-guard';
 import { RpcPublicError } from '../transport/rpc-peer';
 import type {
   ChatCommand,
@@ -356,6 +360,12 @@ export function createHostedChatDispatcher(
     if (attribution.firstPartyClient !== undefined)
       return refused(request, 'rejected', HOSTED_CHAT_COMMAND_REFUSAL);
     const command = request.command;
+    const retired = retiredChatScopeReason(
+      request.projectId,
+      request.worktreeId,
+    );
+    if (retired !== null && isRetiredScopeRefusedCommand(command, request))
+      return refused(request, 'rejected', retired);
     switch (command.type) {
       case 'chat.create_tab': {
         const target = {

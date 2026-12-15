@@ -1,38 +1,187 @@
 import {
   WORKER_GIT_FACT_QUERY_DEFINITIONS,
+  WORKER_GIT_CHECKOUT_WRITE_INSTRUCTION_DEFINITIONS,
+  WORKER_GIT_REPO_SHADOW_INSTRUCTION_DEFINITIONS,
   CANOPY_QUERY_DEFINITIONS,
+  CORE_ARCHIVE_EXECUTION_QUERY_DEFINITIONS,
+  CORE_WORKSPACE_DRIFT_QUERY_DEFINITIONS,
+  CORE_WORKSPACE_REFERENCE_REPO_INSTRUCTION_DEFINITIONS,
+  CORE_WORKSPACE_REFERENCE_REPO_STREAM_DEFINITIONS,
+  CORE_WORKSPACE_SETTINGS_QUERY_DEFINITIONS,
   CANOPY_INSTRUCTION_DEFINITIONS,
   CANOPY_STREAM_DEFINITIONS,
   CORE_TRANSPORT_QUERY_DEFINITIONS,
   CORE_CLOUD_ACCOUNT_CUSTODY_INSTRUCTION_DEFINITIONS,
+  CORE_FEATURE_FLAG_INSTRUCTION_DEFINITIONS,
+  CORE_FEATURE_FLAG_LABS_INSTRUCTION_DEFINITIONS,
+  CORE_FEATURE_FLAG_LABS_QUERY_DEFINITIONS,
+  CORE_FEATURE_FLAG_LABS_STREAM_DEFINITIONS,
+  CORE_FEATURE_FLAG_QUERY_DEFINITIONS,
+  CORE_FEATURE_FLAG_STREAM_DEFINITIONS,
+  CORE_LIVE_SHARE_HOST_INSTRUCTION_DEFINITIONS,
+  CORE_LIVE_SHARE_HOST_QUERY_DEFINITIONS,
+  CORE_LIVE_SHARE_HOST_STREAM_DEFINITIONS,
   CORE_CLOUD_ACCOUNT_CUSTODY_QUERY_DEFINITIONS,
   CORE_CLOUD_ACCOUNT_INSTRUCTION_DEFINITIONS,
+  CORE_INTEGRATION_ORGANIZATION_CONNECTION_INSTRUCTION_DEFINITIONS,
+  CORE_INTEGRATION_SHARED_CONNECTION_QUERY_DEFINITIONS,
   CORE_CLIENT_WINDOW_INSTRUCTION_DEFINITIONS,
   CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS,
   CORE_CONFIG_DOCUMENT_QUERY_DEFINITIONS,
+  CORE_CONFIG_QUERY_DEFINITIONS,
+  CORE_MANAGED_DELEGATION_CONTROL_EXTENSION_INSTRUCTION_DEFINITIONS,
+  CORE_MANAGED_DELEGATION_HOST_INSTRUCTION_DEFINITIONS,
+  CORE_MANAGED_DELEGATION_HOST_STREAM_DEFINITIONS,
+  CORE_MANAGED_DELEGATION_INSTRUCTION_DEFINITIONS,
+  CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS,
+  ANTIGRAVITY_RUNTIME_QUERY_DEFINITIONS,
+  ANTIGRAVITY_RUNTIME_INSTRUCTION_DEFINITIONS,
+  ANTIGRAVITY_RUNTIME_STREAM_DEFINITIONS,
+  WORKER_AGENT_SUBAGENT_CONTROL_INSTRUCTION_DEFINITIONS,
+  CORE_MANAGED_DELEGATION_READ_QUERY_DEFINITIONS,
+  CORE_MANAGED_DELEGATION_READ_STREAM_DEFINITIONS,
+  CORE_CONFIG_INSTRUCTION_DEFINITIONS,
+  CORE_CONFIG_TELEMETRY_SHARING_INSTRUCTION_DEFINITIONS,
+  CORE_CONFIG_GIT_EXECUTABLE_INSTRUCTION_DEFINITIONS,
   CORE_VAULT_QUERY_DEFINITIONS,
   CORE_VAULT_INSTRUCTION_DEFINITIONS,
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   CORE_MIGRATION_INSTRUCTION_DEFINITIONS,
   CORE_MUTATION_FENCE_INSTRUCTION_DEFINITIONS,
+  CORE_REPO_SHADOW_PIN_INSTRUCTION_DEFINITIONS,
   CORE_OPERATION_LEDGER_INSTRUCTION_DEFINITIONS,
+  BOT_PRIMARY_INSTRUCTION_DEFINITIONS,
   CORE_OPERATION_LEDGER_QUERY_DEFINITIONS,
   CORE_OPERATION_LEDGER_STREAM_DEFINITIONS,
+  CORE_APPROVAL_RULES_INSTRUCTION_DEFINITIONS,
+  CORE_APPROVAL_RULES_QUERY_DEFINITIONS,
+  CORE_AGENT_DEFERRED_TOOLS_HOST_INSTRUCTION_DEFINITIONS,
+  CORE_AGENT_DEFERRED_TOOLS_HOST_STREAM_DEFINITIONS,
+  CORE_AGENT_DEFERRED_TOOLS_INSTRUCTION_DEFINITIONS,
+  CORE_AGENT_DEFERRED_TOOLS_QUERY_DEFINITIONS,
+  CORE_AGENT_PROCESS_PIDS_INSTRUCTION_DEFINITIONS,
+  CORE_AGENT_PROCESS_PIDS_QUERY_DEFINITIONS,
+  CORE_AGENT_DEFINITIONS_INSTRUCTION_DEFINITIONS,
+  CORE_AGENT_DEFINITIONS_QUERY_DEFINITIONS,
+  CORE_AGENT_DEFINITIONS_STREAM_DEFINITIONS,
+  CORE_OLLAMA_INSTRUCTION_DEFINITIONS,
+  CORE_OLLAMA_QUERY_DEFINITIONS,
+  CORE_OLLAMA_STREAM_DEFINITIONS,
+  COST_INDEX_INSTRUCTION_DEFINITIONS,
+  COST_INDEX_QUERY_DEFINITIONS,
+  COST_INDEX_STREAM_DEFINITIONS,
+  LEDGER_STORE_INSTRUCTION_DEFINITIONS,
+  LEDGER_STORE_QUERY_DEFINITIONS,
+  CORE_CURSOR_CONNECTION_INSTRUCTION_DEFINITIONS,
+  CORE_CURSOR_CONNECTION_QUERY_DEFINITIONS,
+  CORE_OPENCODE_INSTRUCTION_DEFINITIONS,
+  CORE_OPENCODE_QUERY_DEFINITIONS,
+  CORE_MODEL_GATEWAY_CATALOG_INSTRUCTION_DEFINITIONS,
+  CORE_MODEL_GATEWAY_CATALOG_QUERY_DEFINITIONS,
+  CORE_MODEL_GATEWAY_CATALOG_STREAM_DEFINITIONS,
+  CORE_AGENT_SHARING_INSTRUCTION_DEFINITIONS,
+  CORE_AGENT_SHARING_QUERY_DEFINITIONS,
+  CORE_AGENT_SHARING_STREAM_DEFINITIONS,
   CORE_ARCHIVE_QUERY_DEFINITIONS,
+  CORE_AUTOMATION_RUN_QUERY_DEFINITIONS,
+  CORE_CHAT_VISUAL_STAGE_INSTRUCTION_DEFINITIONS,
+  CORE_CHAT_INPUT_DELIVERY_INSTRUCTION_DEFINITIONS,
+  CORE_CHAT_QUESTION_INSTRUCTION_DEFINITIONS,
+  CORE_MEMORY_IMPORT_AUTOMATIC_INSTRUCTION_DEFINITIONS,
+  CORE_MEMORY_MAINTENANCE_INSTRUCTION_DEFINITIONS,
   CORE_MEMORY_MAINTENANCE_QUERY_DEFINITIONS,
+  PIPELINE_PACKAGE_INSTRUCTION_DEFINITIONS,
+  PIPELINE_PACKAGE_QUERY_DEFINITIONS,
+  CORE_MEMORY_CONSOLIDATION_QUERY_DEFINITIONS,
+  CORE_PIPELINE_QUEUE_INSTRUCTION_DEFINITIONS,
+  CORE_PIPELINE_EXECUTION_INSTRUCTION_DEFINITIONS,
+  CORE_PIPELINE_EXECUTION_QUERY_DEFINITIONS,
+  CORE_MEMORY_SYNC_QUERY_DEFINITIONS,
+  CORE_MEMORY_EXPLORER_QUERY_DEFINITIONS,
+  CORE_MEMORY_SYNC_INSTRUCTION_DEFINITIONS,
+  CORE_MEMORY_EXPLORER_INSTRUCTION_DEFINITIONS,
+  CORE_MEMORY_QUERY_DEFINITIONS,
+  CORE_MEMORY_INSTRUCTION_DEFINITIONS,
+  CORE_MEMORY_SYNC_STREAM_DEFINITIONS,
+  CORE_MEMORY_STREAM_DEFINITIONS,
+  CORE_PLAN_INSTRUCTION_DEFINITIONS,
   CORE_PLAN_QUERY_DEFINITIONS,
+  CORE_REVIEW_QUERY_DEFINITIONS,
+  CORE_CATALOG_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS,
   CORE_CATALOG_SOURCE_QUERY_DEFINITIONS,
+  CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS,
+  CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS,
+  BOT_APPROVAL_INSTRUCTION_DEFINITIONS,
+  BOT_APPROVAL_QUERY_DEFINITIONS,
+  BOT_LEGACY_MIGRATION_INSTRUCTION_DEFINITIONS,
+  BOT_LEGACY_MIGRATION_QUERY_DEFINITIONS,
+  CORE_CATALOG_PLUGIN_SHARED_INSTRUCTION_DEFINITIONS,
+  CORE_PIPELINE_SHARED_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_PLUGIN_SHARED_QUERY_DEFINITIONS,
+  CORE_PIPELINE_SHARED_QUERY_DEFINITIONS,
+  CORE_CATALOG_PLUGIN_READ_QUERY_DEFINITIONS,
+  CORE_CATALOG_PLUGIN_READ_STREAM_DEFINITIONS,
+  CORE_CATALOG_MCP_HARNESS_INSTALL_QUERY_DEFINITIONS,
+  CORE_CATALOG_MCP_HARNESS_INSTALL_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_BLUEPRINT_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_BLUEPRINT_QUERY_DEFINITIONS,
+  CORE_CATALOG_INVOCABLE_INVENTORY_QUERY_DEFINITIONS,
+  CORE_CATALOG_INVOCABLE_INVENTORY_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_CLAUDE_MODS_QUERY_DEFINITIONS,
+  CORE_CATALOG_CLAUDE_MODS_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_COLLECTION_STORE_QUERY_DEFINITIONS,
+  CORE_CATALOG_COLLECTION_STORE_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_COLLECTION_SHARED_QUERY_DEFINITIONS,
+  CORE_CATALOG_COLLECTION_SHARED_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_COLLECTION_QUERY_DEFINITIONS,
+  CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS,
+  CORE_MODEL_HARNESS_OVERRIDES_QUERY_DEFINITIONS,
+  CORE_MODEL_HARNESS_OVERRIDES_INSTRUCTION_DEFINITIONS,
+  CORE_MODEL_HARNESS_ASSIGNMENTS_QUERY_DEFINITIONS,
+  CORE_MODEL_HARNESS_ASSIGNMENTS_INSTRUCTION_DEFINITIONS,
+  CORE_MODEL_HARNESS_ASSIGNMENTS_STREAM_DEFINITIONS,
+  CORE_CATALOG_MCP_CURATED_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_MCP_CURATED_QUERY_DEFINITIONS,
+  CORE_CATALOG_MCP_CURATED_STREAM_DEFINITIONS,
+  CORE_CATALOG_MCP_REMOVAL_QUERY_DEFINITIONS,
+  CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_CAPABILITY_SETUP_QUERY_DEFINITIONS,
+  CORE_CATALOG_RECOMMENDED_CONNECTORS_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_RECOMMENDED_CONNECTORS_QUERY_DEFINITIONS,
+  CORE_CATALOG_PLUGIN_WRITE_INSTRUCTION_DEFINITIONS,
   CORE_MUTATION_FENCE_STREAM_DEFINITIONS,
   CORE_W5_RECOVERY_INSTRUCTIONS,
   CORE_TRANSPORT_STREAM_DEFINITIONS,
   CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS,
+  CORE_HOOK_CONFIG_INSTRUCTION_DEFINITIONS,
+  CORE_HOOK_CONFIG_QUERY_DEFINITIONS,
+  CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS,
+  CORE_WORKTREE_SETUP_INSTRUCTIONS,
+  CORE_HOOK_RUN_INSTRUCTION_DEFINITIONS,
+  CORE_HOOK_RUN_QUERY_DEFINITIONS,
+  CORE_HOOK_RUN_STREAM_DEFINITIONS,
+  CORE_APPROVAL_PENDING_INSTRUCTION_DEFINITIONS,
+  CORE_APPROVAL_PENDING_QUERY_DEFINITIONS,
+  CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS,
+  CORE_APPROVAL_PENDING_STREAM_DEFINITIONS,
   CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS,
+  CORE_WORKSPACE_CONTEXT_INSTRUCTION_DEFINITIONS,
+  CORE_WORKSPACE_CONTEXT_QUERY_DEFINITIONS,
+  CORE_WORKSPACE_CONTEXT_STREAM_DEFINITIONS,
   CORE_WORKSPACE_METADATA_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_RECORDS_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_RECORDS_QUERY_DEFINITIONS,
+  CORE_WORKSPACE_LOCAL_REPOSITORY_QUERY_DEFINITIONS,
+  CORE_WORKTREE_ACTIVITY_QUERY_DEFINITIONS,
+  CORE_WORKTREE_READ_QUERY_DEFINITIONS,
   CORE_WORKTREE_RESIDUE_QUERY_DEFINITIONS,
+  CORE_PANEL_LAYOUT_INSTRUCTION_DEFINITIONS,
+  CORE_PANEL_LAYOUT_QUERY_DEFINITIONS,
   WORKER_CODE_GRAPH_STREAM_DEFINITIONS,
   WORKER_SCRIPT_STREAM_DEFINITIONS,
+  WORKER_MARKETPLACE_SCAN_QUERY_DEFINITIONS,
+  WORKER_CATALOG_CACHE_INSTRUCTION_DEFINITIONS,
   WORKER_TERMINAL_INSTRUCTION_DEFINITIONS,
   WORKER_TERMINAL_QUERY_DEFINITIONS,
   WORKER_TERMINAL_RECORD_INSTRUCTION_DEFINITIONS,
@@ -45,6 +194,11 @@ import {
   type CanopyQueryDefinitionMap,
   type CanopyStreamDefinitionMap,
   type CoreRuntimeManifestOperation,
+  WORKER_AGENT_HOST_REQUEST_INSTRUCTION_DEFINITIONS,
+  WORKER_AGENT_HOST_REQUEST_STREAM_DEFINITIONS,
+  WORKER_AGENT_SESSION_EVENT_STREAM_DEFINITIONS,
+  WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS,
+  WORKER_AGENT_RUN_STREAM_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
 import type { CanopyRuntimeProfile } from '../runtime/types';
 import {
@@ -64,6 +218,7 @@ export type RuntimeOperationKind = 'query' | 'instruction' | 'stream';
 
 const CATALOG = {
   query: {
+    ...ANTIGRAVITY_RUNTIME_QUERY_DEFINITIONS,
     ...WORKER_GIT_FACT_QUERY_DEFINITIONS,
     ...CANOPY_QUERY_DEFINITIONS,
     ...CORE_TRANSPORT_QUERY_DEFINITIONS,
@@ -71,8 +226,21 @@ const CATALOG = {
     ...CORE_VAULT_QUERY_DEFINITIONS,
     // CAN-6997: only a daemon holding the Cloud account installs these.
     ...CORE_CLOUD_ACCOUNT_CUSTODY_QUERY_DEFINITIONS,
+    // CAN-9911: the org shared connections reads, relayed (not session.issue).
+    ...CORE_INTEGRATION_SHARED_CONNECTION_QUERY_DEFINITIONS,
+    // The daemon's feature flag evaluator (CAN-9905).
+    ...CORE_FEATURE_FLAG_QUERY_DEFINITIONS,
+    ...CORE_FEATURE_FLAG_LABS_QUERY_DEFINITIONS,
+    // Admission only: the live-share host the daemon composes (CAN-10120).
+    ...CORE_LIVE_SHARE_HOST_QUERY_DEFINITIONS,
     ...CORE_WORKSPACE_RECORDS_QUERY_DEFINITIONS,
+    ...CORE_WORKTREE_ACTIVITY_QUERY_DEFINITIONS,
+    // CAN-9912: add-repository local reads, served by the core daemon.
+    ...CORE_WORKSPACE_LOCAL_REPOSITORY_QUERY_DEFINITIONS,
+    ...CORE_WORKTREE_READ_QUERY_DEFINITIONS,
     ...CORE_WORKTREE_RESIDUE_QUERY_DEFINITIONS,
+    // Admission only: the daemon's default panel layouts and layout modes (CAN-9905).
+    ...CORE_PANEL_LAYOUT_QUERY_DEFINITIONS,
     ...WORKER_TERMINAL_QUERY_DEFINITIONS,
     // Admission only: the ledger owner's internal reads (CAN-6986 L3).
     ...CORE_OPERATION_LEDGER_QUERY_DEFINITIONS,
@@ -80,6 +248,8 @@ const CATALOG = {
     ...WORKER_TERMINAL_RECORD_QUERY_DEFINITIONS,
     // Admission only: the daemon's preference document (CAN-8106); never Electron.
     ...CORE_CONFIG_DOCUMENT_QUERY_DEFINITIONS,
+    // Admission only: the daemon's read-only config namespace query (CAN-9905).
+    'core.config.get': CORE_CONFIG_QUERY_DEFINITIONS['core.config.get'],
     // Admission only: the daemon's detected-plan list.
     'core.plan.detected.list':
       CORE_PLAN_QUERY_DEFINITIONS['core.plan.detected.list'],
@@ -89,15 +259,147 @@ const CATALOG = {
     // Admission only: the daemon's archived container list (CAN-4098).
     'core.archive.container.list':
       CORE_ARCHIVE_QUERY_DEFINITIONS['core.archive.container.list'],
+    // Admission only: an archived container's execution reads (CAN-9910 s20v2).
+    ...CORE_ARCHIVE_EXECUTION_QUERY_DEFINITIONS,
+    // Admission only: a worktree's drift counts (CAN-9910).
+    ...CORE_WORKSPACE_DRIFT_QUERY_DEFINITIONS,
+    // Admission only: the settings read on core-daemon (CAN-9912).
+    ...CORE_WORKSPACE_SETTINGS_QUERY_DEFINITIONS,
     // Admission only: the daemon's read-only catalog source list (CAN-9057).
+    ...WORKER_MARKETPLACE_SCAN_QUERY_DEFINITIONS,
     'core.catalog.source.list':
       CORE_CATALOG_SOURCE_QUERY_DEFINITIONS['core.catalog.source.list'],
+    // Admission only: the daemon's MCP server lifecycle reads (CAN-3166 S11a).
+    ...CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS,
+    // Admission only: the daemon's MCP account read queries (CAN-3166 S12).
+    ...CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS,
+    // Admission only: the daemon's shared-plugin cloud CRUD reads (CAN-9911).
+    ...CORE_CATALOG_PLUGIN_SHARED_QUERY_DEFINITIONS,
+    ...CORE_PIPELINE_SHARED_QUERY_DEFINITIONS,
+    // Admission only: the daemon's Bot legacy task migration reads (CAN-9910 B3a).
+    ...BOT_LEGACY_MIGRATION_QUERY_DEFINITIONS,
+    // Admission only: the daemon's Bot-mode approvals read (CAN-10157).
+    ...BOT_APPROVAL_QUERY_DEFINITIONS,
+    // Admission only: the daemon's plugin and marketplace reads (CAN-3166 S8).
+    ...CORE_CATALOG_PLUGIN_READ_QUERY_DEFINITIONS,
+    // Admission only: the daemon's MCP harness install records and provider
+    // connector read (CAN-3166 S14).
+    ...CORE_CATALOG_MCP_HARNESS_INSTALL_QUERY_DEFINITIONS,
+    // Admission only: the daemon's desktop invocable inventory reads (CAN-9911).
+    ...CORE_CATALOG_INVOCABLE_INVENTORY_QUERY_DEFINITIONS,
+    // Admission only: the daemon's Claude Mod admission read (CAN-9911).
+    ...CORE_CATALOG_CLAUDE_MODS_QUERY_DEFINITIONS,
+    // Admission only: the daemon's local Collection store reads (CAN-9911 T02).
+    ...CORE_CATALOG_COLLECTION_STORE_QUERY_DEFINITIONS,
+    // Admission only: the daemon's hosted Collection share reads (CAN-9911 T04).
+    ...CORE_CATALOG_COLLECTION_SHARED_QUERY_DEFINITIONS,
+    // Admission only: the daemon's Collection entry management read (CAN-9911 S-E1).
+    ...CORE_CATALOG_COLLECTION_QUERY_DEFINITIONS,
+    // Admission only: the daemon's model harness overrides read (CAN-9905).
+    ...CORE_MODEL_HARNESS_OVERRIDES_QUERY_DEFINITIONS,
+    // Admission only: the daemon's model harness assignments (CAN-9905).
+    ...CORE_MODEL_HARNESS_ASSIGNMENTS_QUERY_DEFINITIONS,
     // Admission only: the daemon's memory snapshot list (CAN-9056).
     'core.memory.snapshot.list':
       CORE_MEMORY_MAINTENANCE_QUERY_DEFINITIONS['core.memory.snapshot.list'],
+    // Admission only: the daemon's pipeline execution reads (CAN-3166 S4).
+    ...CORE_PIPELINE_EXECUTION_QUERY_DEFINITIONS,
+    // Admission only: the daemon's memory Explorer CRUD reads on macOS and
+    // Linux (CAN-9910 M1a); the daemon installs these, never Electron.
+    ...CORE_MEMORY_SYNC_QUERY_DEFINITIONS,
+    ...CORE_MEMORY_EXPLORER_QUERY_DEFINITIONS,
+    // Admission only: the daemon's memory consolidation status read on macOS
+    // and Linux (CAN-9910 M2a); the daemon installs this, never Electron.
+    ...CORE_MEMORY_CONSOLIDATION_QUERY_DEFINITIONS,
+    // Admission only: the daemon's memory agent tool reads and scope list on
+    // macOS, Linux, and Windows (CAN-9910 M1b); the daemon installs these.
+    'core.memory.chats.search':
+      CORE_MEMORY_QUERY_DEFINITIONS['core.memory.chats.search'],
+    'core.memory.chats.excerpt':
+      CORE_MEMORY_QUERY_DEFINITIONS['core.memory.chats.excerpt'],
+    'core.memory.search': CORE_MEMORY_QUERY_DEFINITIONS['core.memory.search'],
+    'core.memory.entry.get':
+      CORE_MEMORY_QUERY_DEFINITIONS['core.memory.entry.get'],
+    'core.memory.scopes.list':
+      CORE_MEMORY_QUERY_DEFINITIONS['core.memory.scopes.list'],
+    // Admission only: the daemon's local Agent definitions (CAN-3166).
+    ...CORE_AGENT_DEFINITIONS_QUERY_DEFINITIONS,
+    // Admission only: the daemon's local Ollama server (CAN-9909 P1).
+    ...CORE_OLLAMA_QUERY_DEFINITIONS,
+    // Admission only: the daemon's cost index, its only writer (CAN-9905).
+    ...COST_INDEX_QUERY_DEFINITIONS,
+    // Admission only: the daemon's Agent Ledger store, its only writer (CAN-9905 LG-2a).
+    ...LEDGER_STORE_QUERY_DEFINITIONS,
+    // Admission only: the daemon's Cursor connection (CAN-9909).
+    ...CORE_CURSOR_CONNECTION_QUERY_DEFINITIONS,
+    // Admission only: the daemon's managed OpenCode connection (CAN-9909).
+    ...CORE_OPENCODE_QUERY_DEFINITIONS,
+    // Admission only: the daemon's AI Gateway model catalog (CAN-9909).
+    ...CORE_MODEL_GATEWAY_CATALOG_QUERY_DEFINITIONS,
+    // Admission only: the daemon's Agent sharing queries (CAN-9909).
+    ...CORE_AGENT_SHARING_QUERY_DEFINITIONS,
+    // Admission only: the daemon's delegation reads (CAN-3166, CAN-9911).
+    ...CORE_MANAGED_DELEGATION_READ_QUERY_DEFINITIONS,
+    ...CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS,
+    // Admission only: the daemon's code review read (CAN-8939).
+    'core.review.get': CORE_REVIEW_QUERY_DEFINITIONS['core.review.get'],
+    // Admission only: the daemon's manual memory import list (CAN-9123).
+    'core.memory.import.sources.list':
+      CORE_MEMORY_MAINTENANCE_QUERY_DEFINITIONS[
+        'core.memory.import.sources.list'
+      ],
+    // Admission only: the daemon's pipeline package reads (CAN-9910 S6).
+    ...PIPELINE_PACKAGE_QUERY_DEFINITIONS,
+    // Admission only: the daemon's automation run archive read (CAN-9910 S8).
+    ...CORE_AUTOMATION_RUN_QUERY_DEFINITIONS,
+    // Admission only: the daemon's approval rules and default-mode resolution (CAN-3166).
+    ...CORE_APPROVAL_RULES_QUERY_DEFINITIONS,
+    // Admission only: the daemon's curated Cowork blueprint catalog (CAN-9199 S38).
+    ...CORE_CATALOG_BLUEPRINT_QUERY_DEFINITIONS,
+    // Admission only: the daemon's hook-config reads (CAN-9909).
+    ...CORE_HOOK_CONFIG_QUERY_DEFINITIONS,
+    // Curated catalog and both removal reads. Force stays in main.
+    ...CORE_CATALOG_MCP_CURATED_QUERY_DEFINITIONS,
+    ...CORE_CATALOG_MCP_REMOVAL_QUERY_DEFINITIONS,
+    'core.catalog.recommendedConnectors.list':
+      CORE_CATALOG_RECOMMENDED_CONNECTORS_QUERY_DEFINITIONS[
+        'core.catalog.recommendedConnectors.list'
+      ],
+    // CAN-9911: the organization capability setup reads, relayed.
+    ...CORE_CATALOG_CAPABILITY_SETUP_QUERY_DEFINITIONS,
+    'core.catalog.recommendedConnectors.candidates':
+      CORE_CATALOG_RECOMMENDED_CONNECTORS_QUERY_DEFINITIONS[
+        'core.catalog.recommendedConnectors.candidates'
+      ],
+    'core.catalog.recommendedConnectors.organization.list':
+      CORE_CATALOG_RECOMMENDED_CONNECTORS_QUERY_DEFINITIONS[
+        'core.catalog.recommendedConnectors.organization.list'
+      ],
+    // Admission only: the daemon's workspace context authority (CAN-9912).
+    ...CORE_WORKSPACE_CONTEXT_QUERY_DEFINITIONS,
+    // Admission only: the daemon's hook run reads (CAN-3166).
+    ...CORE_HOOK_RUN_QUERY_DEFINITIONS,
+    // Admission only: the daemon's pending approval broker (CAN-9909).
+    ...CORE_APPROVAL_PENDING_QUERY_DEFINITIONS,
+    // Admission only: the daemon's deferred tools search (CAN-9909).
+    ...CORE_AGENT_DEFERRED_TOOLS_QUERY_DEFINITIONS,
+    // Admission only: the daemon's Electron main PID records (CAN-9909).
+    ...CORE_AGENT_PROCESS_PIDS_QUERY_DEFINITIONS,
   },
   instruction: {
     ...CANOPY_INSTRUCTION_DEFINITIONS,
+    // The daemon's feature flag evaluator controls (CAN-9905).
+    ...CORE_FEATURE_FLAG_INSTRUCTION_DEFINITIONS,
+    ...CORE_FEATURE_FLAG_LABS_INSTRUCTION_DEFINITIONS,
+    // Admission only: the live-share host's grant list writes (CAN-10120).
+    ...CORE_LIVE_SHARE_HOST_INSTRUCTION_DEFINITIONS,
+    ...CORE_CHAT_VISUAL_STAGE_INSTRUCTION_DEFINITIONS,
+    // The daemon chat host's live-turn instructions (CAN-9199 B2-A).
+    ...CORE_CHAT_QUESTION_INSTRUCTION_DEFINITIONS,
+    ...CORE_CHAT_INPUT_DELIVERY_INSTRUCTION_DEFINITIONS,
+    ...WORKER_GIT_CHECKOUT_WRITE_INSTRUCTION_DEFINITIONS,
+    ...WORKER_GIT_REPO_SHADOW_INSTRUCTION_DEFINITIONS,
+    ...CORE_WORKSPACE_REFERENCE_REPO_INSTRUCTION_DEFINITIONS,
     ...CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
     ...CORE_MIGRATION_INSTRUCTION_DEFINITIONS,
     ...CORE_W5_RECOVERY_INSTRUCTIONS,
@@ -105,13 +407,19 @@ const CATALOG = {
     // CAN-6997: the daemon's account authority; never composed by Electron.
     ...CORE_CLOUD_ACCOUNT_INSTRUCTION_DEFINITIONS,
     ...CORE_CLOUD_ACCOUNT_CUSTODY_INSTRUCTION_DEFINITIONS,
+    // CAN-9911: the org shared connections admin writes, relayed.
+    ...CORE_INTEGRATION_ORGANIZATION_CONNECTION_INSTRUCTION_DEFINITIONS,
     ...CORE_WORKSPACE_RECORDS_INSTRUCTION_DEFINITIONS,
     // Admission only: the desktop owner's split-lock fences (CAN-4730 E2-G);
     // the daemon installs this, never Electron, and no interface profile.
     ...CORE_MUTATION_FENCE_INSTRUCTION_DEFINITIONS,
+    ...CORE_REPO_SHADOW_PIN_INSTRUCTION_DEFINITIONS,
     // Admission only: the ledger owner's internal writes (CAN-6986 L3); the
     // daemon installs these, never Electron, and no interface profile.
     ...CORE_OPERATION_LEDGER_INSTRUCTION_DEFINITIONS,
+    // Admission only: the Bot Primary write (CAN-9910); the daemon installs
+    // it for its proven desktop owner, never Electron, and no interface profile.
+    ...BOT_PRIMARY_INSTRUCTION_DEFINITIONS,
     // Window admission (CAN-8039); the daemon installs these, never Electron.
     ...CORE_CLIENT_WINDOW_INSTRUCTION_DEFINITIONS,
     // The W5 metadata commands the qualification daemon composes (W7a-3);
@@ -124,10 +432,47 @@ const CATALOG = {
       CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[
         'core.worktree.hooks.setPaused'
       ],
+    // The worktree branch rename the daemon's W5 host composes (CAN-3820).
+    'core.worktree.branch.rename':
+      CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS[
+        'core.worktree.branch.rename'
+      ],
+    // Admission only: the daemon's detected-plan writes (CAN-9910).
+    'core.plan.detected.scan':
+      CORE_PLAN_INSTRUCTION_DEFINITIONS['core.plan.detected.scan'],
+    'core.plan.detected.update':
+      CORE_PLAN_INSTRUCTION_DEFINITIONS['core.plan.detected.update'],
+    // The worktree setup cancel the daemon's scripts compose (CAN-4737).
+    ...CORE_WORKTREE_SETUP_INSTRUCTIONS,
     // The hook settings save the daemon's W5 host composes (CAN-4413).
     'core.workspace.hooks.update':
       CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[
         'core.workspace.hooks.update'
+      ],
+    // Admission only: the daemon's hook-config writes and pauses (CAN-9909).
+    ...CORE_HOOK_CONFIG_INSTRUCTION_DEFINITIONS,
+    // The conversion to single-repo the daemon's W5 host composes (CAN-9912).
+    'core.workspace.type.convert':
+      CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS[
+        'core.workspace.type.convert'
+      ],
+    // The worktree update and move and the retention save the daemon's W5
+    // host composes (CAN-9912).
+    'core.worktree.update':
+      CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS['core.worktree.update'],
+    'core.worktree.reorder':
+      CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS['core.worktree.reorder'],
+    'core.workspace.plugins.update':
+      CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[
+        'core.workspace.plugins.update'
+      ],
+    'core.workspace.retention.update':
+      CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[
+        'core.workspace.retention.update'
+      ],
+    'core.workspace.cowork.update':
+      CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[
+        'core.workspace.cowork.update'
       ],
     // The terminal operations the daemon's terminal module composes
     // (CAN-5088); the web core serves the first set too (CAN-4160).
@@ -136,10 +481,183 @@ const CATALOG = {
     ...WORKER_TERMINAL_RECORD_INSTRUCTION_DEFINITIONS,
     // Admission only: the daemon's preference document (CAN-8106); never Electron.
     ...CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's pipeline execution light writes (CAN-3166 S4).
+    ...CORE_PIPELINE_QUEUE_INSTRUCTION_DEFINITIONS,
+    ...CORE_PIPELINE_EXECUTION_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's MCP harness install record commits (CAN-3166 S14).
+    ...CORE_CATALOG_MCP_HARNESS_INSTALL_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's desktop invocable inventory refresh (CAN-9911).
+    ...CORE_CATALOG_INVOCABLE_INVENTORY_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's Claude Mod admission updates (CAN-9911).
+    ...CORE_CATALOG_CLAUDE_MODS_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's local Collection store writes (CAN-9911 T02);
+    // the daemon is the store's one writer, never Electron.
+    ...CORE_CATALOG_COLLECTION_STORE_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's hosted Collection share writes (CAN-9911 T04).
+    ...CORE_CATALOG_COLLECTION_SHARED_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's Collection entry delete (CAN-9911 S-E1)
+    // and upsert (S-E2).
+    'core.catalog.entry.delete':
+      CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[
+        'core.catalog.entry.delete'
+      ],
+    'core.catalog.entry.upsert':
+      CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[
+        'core.catalog.entry.upsert'
+      ],
+    // Admission only: the daemon's model harness overrides write (CAN-9905).
+    ...CORE_MODEL_HARNESS_OVERRIDES_INSTRUCTION_DEFINITIONS,
+    // Admission only: assignment changes and main's catalog facts (CAN-9905).
+    ...CORE_MODEL_HARNESS_ASSIGNMENTS_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's memory Explorer CRUD writes on macOS and
+    // Linux (CAN-9910 M1a); the daemon installs these, never Electron.
+    ...CORE_MEMORY_SYNC_INSTRUCTION_DEFINITIONS,
+    ...CORE_MEMORY_EXPLORER_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's memory snapshot restore on macOS and
+    // Linux (CAN-9910 M2a); the daemon installs this, never Electron.
+    'core.memory.snapshot.restore':
+      CORE_MEMORY_MAINTENANCE_INSTRUCTION_DEFINITIONS[
+        'core.memory.snapshot.restore'
+      ],
+    // Admission only: the daemon's memory note append on macOS, Linux, and
+    // Windows (CAN-9910 M1b); the daemon installs this.
+    'core.memory.entry.append':
+      CORE_MEMORY_INSTRUCTION_DEFINITIONS['core.memory.entry.append'],
+    // Admission only: the daemon's owner-only chat transcript learning on
+    // macOS, Linux, and Windows (CAN-9910 M2c); never exposed to interface/relay.
+    'core.memory.chats.learn':
+      CORE_MEMORY_INSTRUCTION_DEFINITIONS['core.memory.chats.learn'],
+    // Admission only: the daemon's memory consolidation run and rebuild
+    // (CAN-9910 M2b); the daemon installs these, never Electron.
+    'core.memory.consolidation.run':
+      CORE_MEMORY_MAINTENANCE_INSTRUCTION_DEFINITIONS[
+        'core.memory.consolidation.run'
+      ],
+    'core.memory.consolidation.rebuild':
+      CORE_MEMORY_MAINTENANCE_INSTRUCTION_DEFINITIONS[
+        'core.memory.consolidation.rebuild'
+      ],
+    // Admission only: the daemon's external memory imports on macOS, Linux
+    // and Windows (CAN-9905), confirmed and automatic; the daemon installs
+    // these, never Electron.
+    'core.memory.import.external':
+      CORE_MEMORY_MAINTENANCE_INSTRUCTION_DEFINITIONS[
+        'core.memory.import.external'
+      ],
+    ...CORE_MEMORY_IMPORT_AUTOMATIC_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's local Agent definitions (CAN-3166).
+    ...CORE_AGENT_DEFINITIONS_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's local Ollama server (CAN-9909 P1).
+    ...CORE_OLLAMA_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's cost index, its only writer (CAN-9905).
+    ...COST_INDEX_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's Agent Ledger store, its only writer (CAN-9905 LG-2a).
+    ...LEDGER_STORE_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's Cursor connection (CAN-9909).
+    ...CORE_CURSOR_CONNECTION_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's managed OpenCode connection (CAN-9909).
+    ...CORE_OPENCODE_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's AI Gateway model catalog Retry (CAN-9909).
+    ...CORE_MODEL_GATEWAY_CATALOG_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's Agent sharing mutations & host bridge (CAN-9909).
+    ...CORE_AGENT_SHARING_INSTRUCTION_DEFINITIONS,
+    // Admission only: local plugin and marketplace writes for the launching desktop peer (CAN-3166 S9).
+    ...CORE_CATALOG_PLUGIN_WRITE_INSTRUCTION_DEFINITIONS,
+    // Admission only: namespaced preference writes on the daemon (CAN-9905).
+    ...CORE_CONFIG_INSTRUCTION_DEFINITIONS,
+    // Admission only: telemetry-sharing feature opt-in on the daemon (CAN-9905 / CAN-6997).
+    ...CORE_CONFIG_TELEMETRY_SHARING_INSTRUCTION_DEFINITIONS,
+    // Admission only: Settings' Browse for Git on the daemon (CAN-9912).
+    ...CORE_CONFIG_GIT_EXECUTABLE_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's agent turn runs behind the agent host gate
+    // (CAN-6995 S5c-1); the gate is closed in every build.
+    'worker.agent.turn.run':
+      WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS['worker.agent.turn.run'],
+    // Admission only: the daemon's pipeline package dismissal write (CAN-9910 S6).
+    ...PIPELINE_PACKAGE_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's approval rule and mode mutations (CAN-3166).
+    ...CORE_APPROVAL_RULES_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's MCP server lifecycle writes & probes (CAN-3166 S11a).
+    ...CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS,
+    // Admission only: managed delegation control & owner host-request settlement (CAN-9909, CAN-9911).
+    ...CORE_MANAGED_DELEGATION_INSTRUCTION_DEFINITIONS,
+    ...CORE_MANAGED_DELEGATION_CONTROL_EXTENSION_INSTRUCTION_DEFINITIONS,
+    ...CORE_MANAGED_DELEGATION_HOST_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's default panel layouts and layout modes (CAN-9905).
+    ...CORE_PANEL_LAYOUT_INSTRUCTION_DEFINITIONS,
+    ...ANTIGRAVITY_RUNTIME_INSTRUCTION_DEFINITIONS,
+    ...WORKER_AGENT_SUBAGENT_CONTROL_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's curated Cowork blueprint refresh (CAN-9199 S38).
+    ...CORE_CATALOG_BLUEPRINT_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's MCP curated refresh and recommended connectors (CAN-3166 S11b).
+    ...CORE_CATALOG_MCP_CURATED_INSTRUCTION_DEFINITIONS,
+    'core.catalog.recommendedConnectors.dismiss':
+      CORE_CATALOG_RECOMMENDED_CONNECTORS_INSTRUCTION_DEFINITIONS[
+        'core.catalog.recommendedConnectors.dismiss'
+      ],
+    // CAN-9911: the member's suggested-Bot Hide, relayed like dismiss.
+    'core.catalog.suggestedBots.hide':
+      CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS[
+        'core.catalog.suggestedBots.hide'
+      ],
+    // CAN-9911: the organization-admin capability setup writes, relayed.
+    'core.catalog.organizationDefaults.update':
+      CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS[
+        'core.catalog.organizationDefaults.update'
+      ],
+    'core.catalog.projectSetup.update':
+      CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS[
+        'core.catalog.projectSetup.update'
+      ],
+    'core.catalog.recommendedConnectors.projects.update':
+      CORE_CATALOG_RECOMMENDED_CONNECTORS_INSTRUCTION_DEFINITIONS[
+        'core.catalog.recommendedConnectors.projects.update'
+      ],
+    // Admission only: the daemon's workspace context authority (CAN-9912).
+    ...CORE_WORKSPACE_CONTEXT_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's subagent runs on the same serving host,
+    // behind the same gate (CAN-9909).
+    'worker.agent.subagent.run':
+      WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS['worker.agent.subagent.run'],
+    // Admission only: the daemon's MCP account writes (CAN-3166 S12).
+    ...CORE_CATALOG_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's hook run execution and stop (CAN-3166).
+    ...CORE_HOOK_RUN_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's shared-plugin cloud CRUD writes (CAN-9911).
+    ...CORE_CATALOG_PLUGIN_SHARED_INSTRUCTION_DEFINITIONS,
+    ...CORE_PIPELINE_SHARED_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's Bot legacy task migration writes (CAN-9910 B3a).
+    ...BOT_LEGACY_MIGRATION_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's Bot-mode approvals writes (CAN-10157).
+    ...BOT_APPROVAL_INSTRUCTION_DEFINITIONS,
+    // Admission only: the agent worker's owner channel, settled by its owner
+    // alone (CAN-9909 B1).
+    ...WORKER_AGENT_HOST_REQUEST_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's pending approval broker (CAN-9909).
+    ...CORE_APPROVAL_PENDING_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's deferred tools load & host bridge (CAN-9909).
+    ...CORE_AGENT_DEFERRED_TOOLS_INSTRUCTION_DEFINITIONS,
+    ...CORE_AGENT_DEFERRED_TOOLS_HOST_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's Electron main PID record replaces (CAN-9909).
+    ...CORE_AGENT_PROCESS_PIDS_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's plugin catalog and cache index
+    // publication, its single writer (CAN-9911 T03).
+    ...WORKER_CATALOG_CACHE_INSTRUCTION_DEFINITIONS,
+    // Admission only: served by the daemon chat host's scope module
+    // (CAN-9199 S27a flush and deletion fence; CAN-9176 S15 capture, import
+    // and copy); no composed core registry lists them (scope.ts).
+    ...CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS,
   },
   stream: {
+    ...CORE_WORKSPACE_REFERENCE_REPO_STREAM_DEFINITIONS,
     ...CANOPY_STREAM_DEFINITIONS,
+    // The daemon's feature flag events (CAN-9905).
+    ...CORE_FEATURE_FLAG_STREAM_DEFINITIONS,
+    ...CORE_FEATURE_FLAG_LABS_STREAM_DEFINITIONS,
+    // Admission only: a live-share viewer's file change notices (CAN-10120).
+    ...CORE_LIVE_SHARE_HOST_STREAM_DEFINITIONS,
     ...CORE_TRANSPORT_STREAM_DEFINITIONS,
+    ...ANTIGRAVITY_RUNTIME_STREAM_DEFINITIONS,
     ...WORKER_TERMINAL_STREAM_DEFINITIONS,
     // The terminal events stream the daemon's terminal module composes (CAN-8038).
     ...WORKER_TERMINAL_EVENTS_STREAM_DEFINITIONS,
@@ -152,6 +670,44 @@ const CATALOG = {
     // Admission only: the daemon's write activity for its owner (CAN-4730
     // E2 2b); the daemon installs this, never Electron, and no interface.
     ...CORE_MUTATION_FENCE_STREAM_DEFINITIONS,
+    // Admission only: the daemon's local Agent definitions change stream (CAN-3166).
+    ...CORE_AGENT_DEFINITIONS_STREAM_DEFINITIONS,
+    // Admission only: the daemon's local Ollama events (CAN-9909 P1).
+    ...CORE_OLLAMA_STREAM_DEFINITIONS,
+    // Admission only: the daemon's model harness assignment events (CAN-9905).
+    ...CORE_MODEL_HARNESS_ASSIGNMENTS_STREAM_DEFINITIONS,
+    // Admission only: the daemon's cost index, its only writer (CAN-9905).
+    ...COST_INDEX_STREAM_DEFINITIONS,
+    // Admission only: the daemon's AI Gateway model catalog events (CAN-9909).
+    ...CORE_MODEL_GATEWAY_CATALOG_STREAM_DEFINITIONS,
+    // Admission only: the daemon's Agent sharing host-request stream (CAN-9909).
+    ...CORE_AGENT_SHARING_STREAM_DEFINITIONS,
+    // Admission only: the daemon's delegation change streams (CAN-3166).
+    ...CORE_MANAGED_DELEGATION_READ_STREAM_DEFINITIONS,
+    // Admission only: the daemon's agent turn events (CAN-6995 S5c-1).
+    'worker.agent.turn.events':
+      WORKER_AGENT_RUN_STREAM_DEFINITIONS['worker.agent.turn.events'],
+    // Admission only: the daemon's memory scope watch stream on macOS, Linux,
+    // and Windows (CAN-9910 M1b); the daemon installs this.
+    ...CORE_MEMORY_SYNC_STREAM_DEFINITIONS,
+    ...CORE_MEMORY_STREAM_DEFINITIONS,
+    // Admission only: managed delegation control owner host-request stream (CAN-9909).
+    ...CORE_MANAGED_DELEGATION_HOST_STREAM_DEFINITIONS,
+    // Admission only: the daemon's plugin operation-progress stream (CAN-3166 S8).
+    ...CORE_CATALOG_PLUGIN_READ_STREAM_DEFINITIONS,
+    // Admission only: the daemon's MCP curated & removal change stream (CAN-3166 S11b).
+    ...CORE_CATALOG_MCP_CURATED_STREAM_DEFINITIONS,
+    // Admission only: the daemon's workspace context stream (CAN-9912).
+    ...CORE_WORKSPACE_CONTEXT_STREAM_DEFINITIONS,
+    // Admission only: the daemon's live hook run event stream (CAN-3166).
+    ...CORE_HOOK_RUN_STREAM_DEFINITIONS,
+    // Admission only: the agent worker's owner channel (CAN-9909 B1).
+    ...WORKER_AGENT_HOST_REQUEST_STREAM_DEFINITIONS,
+    ...WORKER_AGENT_SESSION_EVENT_STREAM_DEFINITIONS,
+    // Admission only: the daemon's pending approval broker events (CAN-9909).
+    ...CORE_APPROVAL_PENDING_STREAM_DEFINITIONS,
+    // Admission only: the daemon's deferred tools host-request stream (CAN-9909).
+    ...CORE_AGENT_DEFERRED_TOOLS_HOST_STREAM_DEFINITIONS,
   },
 };
 

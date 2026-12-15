@@ -1,8 +1,8 @@
 import type { ProjectReadAction } from '@canopy/desktop-shared/lib/project-reads';
 import { getWorkspaceContextService } from '../../lib/workspace-context-service';
 import {
-  resolveAuthorizedChat,
-  type AuthorizedChatReadContext,
+  resolveAuthorizedChatRead,
+  type AuthorizedChatRead,
 } from '../chat-target';
 import { DiscoveryError } from '../errors';
 import type { ProjectDiscoveryCaller } from '../index';
@@ -13,9 +13,7 @@ import {
   withProjectWorktreeReadMemo,
 } from '../sources';
 
-async function taskIdentity(
-  context: AuthorizedChatReadContext,
-): Promise<string> {
+async function taskIdentity(context: AuthorizedChatRead): Promise<string> {
   const { projectId, taskId } = context.address;
   if (context.projectType === 'cowork') {
     const entry = (await readProjectEntries(projectId)).entries.find(
@@ -51,21 +49,21 @@ async function taskIdentity(
 export function resolveReadBinding(
   action: ProjectReadAction,
   caller: ProjectDiscoveryCaller,
-): Promise<{ binding: string; context: AuthorizedChatReadContext }> {
+): Promise<{ binding: string; context: AuthorizedChatRead }> {
   return withProjectWorktreeReadMemo(() => readBinding(action, caller));
 }
 
 async function readBinding(
   action: ProjectReadAction,
   caller: ProjectDiscoveryCaller,
-): Promise<{ binding: string; context: AuthorizedChatReadContext }> {
+): Promise<{ binding: string; context: AuthorizedChatRead }> {
   const service = getWorkspaceContextService();
   await service.initialize();
   await service.whenIdle();
   const accountEpoch = service.accountEpoch();
   const owner = await getCallerOwner(caller);
   const project = await requireAuthorizedProject(action.projectId, caller);
-  const context = await resolveAuthorizedChat(action, caller);
+  const context = await resolveAuthorizedChatRead(action, caller);
   const task = await taskIdentity(context);
   await service.whenIdle();
   if (accountEpoch !== service.accountEpoch())

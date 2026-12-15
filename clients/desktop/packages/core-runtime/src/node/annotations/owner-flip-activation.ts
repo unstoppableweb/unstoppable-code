@@ -43,6 +43,11 @@ import {
   writeOwnerFlipRecord,
 } from '../storage-records';
 import {
+  isDaemonAnnotationScope,
+  readIndexedProjects,
+} from './daemon-writer-row';
+import {
+  keepVersionOneAnnotationStateCopy,
   withAnnotationStateLock,
   writeAnnotationStateText,
 } from './state-file';
@@ -51,14 +56,16 @@ import {
  * The file_annotations owner-flip activation (CAN-4735 7b-2). Inert: under
  * the compiled rows, where the row is legacy, it returns `inert` before it
  * reads anything. Otherwise, in this order: one verified backup of every
- * state file, each state file rewritten at version 2 (which builds from
- * v1.24.0 refuse to write), then the owner record. Unlike preferences, a
- * failed backup stops the flip: no state file changes without a copy.
+ * state file of a scope the daemon serves, each such file rewritten at
+ * version 2 (which builds from v1.24.0 refuse to write), then the owner
+ * record. Unlike preferences, a failed backup stops the flip: no state file
+ * changes without a copy.
  */
 
 const NAMESPACE_ID = 'file_annotations';
 const BACKUPS = 'backups/file_annotations';
-const CONTAINERS = ['app-workspaces', 'workspaces'];
+/** Only a saved project's scope is the daemon's; `app-workspaces` stays with Electron main. */
+const CONTAINER = 'workspaces';
 const STATE_FILE = 'file-annotations.json';
 /** Names nothing a restore would run yet: the post-flip restore entry waits on the gate-2 owner ruling. */
 const ROLLBACK_MIGRATION = 'restoreFileAnnotationsBackup';
@@ -144,44 +151,59 @@ interface StateFile {
 }
 
 /**
- * A scanned folder's subfolders. A symbolic link or a non-folder on the
- * scanned path, or a linked subfolder, refuses the scan: it never reaches
- * outside the data root, and never leaves a linked worktree's state unbacked.
+ * A real folder's subfolders, never following a link: a linked entry is left
+ * out, and so is a `path` that is missing, a link or not a folder. A scope
+ * left out keeps no flipped file, and the daemon's host refuses it (gate
+ * item 7).
  */
-async function folders(path: string): Promise<string[]> {
+async function subfolders(path: string): Promise<string[]> {
   const stats = await lstat(path).catch(whenMissing(undefined));
-  if (stats === undefined) return [];
-  if (!stats.isDirectory()) throw new Error(`${path} is not a folder.`);
-  const entries = await readdir(path, { withFileTypes: true });
-  const linked = entries.find((entry) => entry.isSymbolicLink());
-  if (linked) throw new Error(`${path}/${linked.name} is a symbolic link.`);
-  return entries
+  if (stats === undefined || !stats.isDirectory()) return [];
+  // Each entry describes itself, so a link is never a directory here.
+  return (await readdir(path, { withFileTypes: true }))
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
 }
 
-/** Every state file the row's patterns match. */
+/** Whether the daemon serves each project; a linked or unreadable index refuses the scan. */
+async function indexedProjects(
+  dataRoot: string,
+): Promise<(projectId: string) => boolean> {
+  const indexed = await readIndexedProjects(dataRoot);
+  if (indexed === undefined)
+    throw new Error('The workspace index is linked or unreadable.');
+  // A project the daemon can't select is left alone, like an unlisted scope.
+  return (projectId) => indexed(projectId) === 'served';
+}
+
+/**
+ * Every state file of a scope the daemon serves. A Bot's, the app's own and
+ * an unlisted scope stay with Electron main at version 1, as does a worktree
+ * whose folder or state file is a link.
+ */
 async function stateFiles(dataRoot: string): Promise<StateFile[]> {
+  const root = join(dataRoot, CONTAINER);
+  const stats = await lstat(root).catch(whenMissing(undefined));
+  if (stats !== undefined && !stats.isDirectory())
+    throw new Error(`${root} is not a folder.`);
+  const indexed = await indexedProjects(dataRoot);
   const found: StateFile[] = [];
-  for (const container of CONTAINERS)
-    for (const workspace of await folders(join(dataRoot, container)))
-      for (const worktree of await folders(
-        join(dataRoot, container, workspace, 'worktree-data'),
-      )) {
-        const path = `${container}/${workspace}/worktree-data/${worktree}/${STATE_FILE}`;
-        const stats = await lstat(hostPath(dataRoot, path)).catch(
-          whenMissing(undefined),
-        );
-        if (stats === undefined) continue;
-        if (!stats.isFile()) throw new Error(`${path} is not a regular file.`);
-        // Five folders deep under backups/, inside CAN-7924's deny rules
-        // for agent writes; mirroring the source tree would be seven.
-        found.push({
-          path,
-          copy: `${container}/${workspace}/${worktree}.json`,
-        });
-      }
+  for (const workspace of await subfolders(root)) {
+    if (!isDaemonAnnotationScope(workspace, indexed(workspace))) continue;
+    for (const worktree of await subfolders(
+      join(root, workspace, 'worktree-data'),
+    )) {
+      const path = `${CONTAINER}/${workspace}/worktree-data/${worktree}/${STATE_FILE}`;
+      const file = await lstat(hostPath(dataRoot, path)).catch(
+        whenMissing(undefined),
+      );
+      if (file === undefined || !file.isFile()) continue;
+      // Five folders deep under backups/, inside CAN-7924's deny rules
+      // for agent writes; mirroring the source tree would be seven.
+      found.push({ path, copy: `${CONTAINER}/${workspace}/${worktree}.json` });
+    }
+  }
   return found;
 }
 
@@ -290,6 +312,7 @@ export async function activateFileAnnotationsOwnerFlip(
 
   let files: StateFile[];
   let backup: NamespaceBackupRecord;
+  let retrying = false;
   try {
     files = await stateFiles(dataRoot);
     const rewriting = (
@@ -308,6 +331,7 @@ export async function activateFileAnnotationsOwnerFlip(
       throw new Error(
         'A state file is at version 2 but no verified backup is persisted.',
       );
+    retrying = kept !== undefined;
     backup = kept ?? (await backUp(options, rows, files, flush, clock, writes));
   } catch (error) {
     log.error(
@@ -319,7 +343,17 @@ export async function activateFileAnnotationsOwnerFlip(
 
   try {
     assertStorageWriteAllowed(NAMESPACE_ID, 'daemon', rows);
-    for (const file of files) await rewriteAtVersion2(dataRoot, file, flush);
+    for (const file of files)
+      await rewriteAtVersion2(
+        dataRoot,
+        file,
+        flush,
+        // A file the kept backup lacks (a link repaired since) is copied aside.
+        retrying &&
+          !(await isOccupied(
+            hostPath(dataRoot, `${backup.backupPath}/${file.copy}`),
+          )),
+      );
   } catch (error) {
     log.error(
       'The file annotations could not all be rewritten at version 2; the next launch retries the owner flip.',
@@ -452,19 +486,21 @@ async function backUp(
  * Rewrites a version 1 state file at version 2, as it is otherwise; any other
  * file is left as it is. A file already at version 2 may be an earlier
  * attempt's rename whose folder flush failed, so its folder is flushed again.
+ * With `unbacked`, the version 1 bytes are kept beside it first.
  */
 async function rewriteAtVersion2(
   dataRoot: string,
   file: StateFile,
   flush: (folder: string) => Promise<void>,
+  unbacked: boolean,
 ): Promise<void> {
   const statePath = hostPath(dataRoot, file.path);
   await withAnnotationStateLock(statePath, async () => {
-    const text = await readFile(statePath, 'utf8').catch(whenMissing(null));
-    if (text === null) return;
+    const bytes = await readFile(statePath).catch(whenMissing(null));
+    if (bytes === null) return;
     let value: unknown;
     try {
-      value = JSON.parse(text);
+      value = JSON.parse(bytes.toString('utf8'));
     } catch {
       // No build reads it; the engine keeps refusing writes to it.
       return;
@@ -474,6 +510,13 @@ async function rewriteAtVersion2(
       return;
     }
     if (!isRecord(value) || value.version !== 1) return;
+    if (unbacked)
+      await keepVersionOneAnnotationStateCopy(
+        statePath,
+        bytes,
+        dataRoot,
+        flush,
+      );
     await writeAnnotationStateText(
       statePath,
       JSON.stringify({ ...value, version: 2 }, null, 2),

@@ -12,12 +12,12 @@ import type {
 import {
   listBackgroundWorkTargets,
   subscribeBackgroundWork,
-} from '../agents/background-work';
-import { subscribeDelegationActivity } from '../agents/delegation/activity';
+} from '@canopy/core-runtime/node/agent/session';
+import { subscribeDelegationActivity } from '@canopy/core-runtime/node/agent/session';
 import {
   getAllActiveSessionInfos,
   subscribeChatSessionActivity,
-} from '../agents/session-manager';
+} from '@canopy/core-runtime/node/agent/session';
 import {
   listActiveHookRunTargets,
   subscribeActiveHookRunsChanged,

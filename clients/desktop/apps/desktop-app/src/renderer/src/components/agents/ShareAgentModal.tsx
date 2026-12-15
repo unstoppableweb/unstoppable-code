@@ -43,7 +43,7 @@ import {
   readSharedResourceErrorStatus,
 } from '@/lib/sharedResourceErrors';
 import { canManagePublicLink } from '@/components/shared/share/canManagePublicLink';
-import { unpublishedWhenDifferent } from '@/lib/sharing/unpublished-changes';
+import { agentUnpublishedChanges } from '@/lib/sharing/unpublished-changes';
 import { sha256Hex } from '@/lib/sharing/content-hash';
 
 const AGENTS_CRUD_CAPABILITY = 'agents-crud-v1';
@@ -57,6 +57,24 @@ const agentLinks = createShareLinkResolver(
   resolveSharedAgentUrl,
   'agent',
 );
+
+/** A preset's link to its cloud share, as main's agent store records it. */
+type AgentRemoteLink = Pick<
+  AgentModelDefinition,
+  'remoteId' | 'remoteAccountId' | 'remoteContentHash'
+>;
+
+function remoteLinkOf(agent: AgentModelDefinition): AgentRemoteLink {
+  return {
+    ...(agent.remoteId ? { remoteId: agent.remoteId } : {}),
+    ...(agent.remoteAccountId
+      ? { remoteAccountId: agent.remoteAccountId }
+      : {}),
+    ...(agent.remoteContentHash
+      ? { remoteContentHash: agent.remoteContentHash }
+      : {}),
+  };
+}
 
 interface ShareAgentModalProps {
   agent: AgentModelDefinition;
@@ -88,17 +106,32 @@ export function ShareAgentModal({
     copied: false,
   });
   const pendingShared = useRef<SharedAgentDetail | null>(null);
+  // The preset as main stored it at the last read (CAN-10117): the daemon
+  // publishes main's definition, so the dialog hashes and sends that one, not
+  // the snapshot it opened with. Every preset edit broadcasts a change, and
+  // the reload it starts reads this again.
+  const [definition, setDefinition] = useState<AgentModelDefinition>(agent);
   const { rows, loading: catalogLoading } = useUnifiedTableData({
     includeCollections: false,
     includeMcp: false,
   });
   const shareablePlugins = useMemo(
     () =>
-      deriveShareablePluginsLenient(agent.pluginSelections, rows, {
+      deriveShareablePluginsLenient(definition.pluginSelections, rows, {
         packageLocalCapabilities: true,
       }),
-    [agent.pluginSelections, rows],
+    [definition.pluginSelections, rows],
   );
+
+  // CAN-10113: the share this dialog reads and updates is the preset's cloud
+  // link as main stores it now. `agent` is the snapshot the dialog opened
+  // with: after a first share, or a share recreated under a new id, its link
+  // is missing or stale, while main links the preset before the share replies.
+  const currentDefinition =
+    useCallback(async (): Promise<AgentModelDefinition> => {
+      const current = await window.agents.get(agent.id);
+      return current ?? agent;
+    }, [agent]);
 
   const loadExistingShare = useCallback(
     async (assertCurrent?: () => void) => {
@@ -107,9 +140,14 @@ export function ShareAgentModal({
       setRemoteDetail(null);
       assertCurrent?.();
       setRemoteLink(null);
-      if (!agent.remoteId) return { status: 'ready' } as const;
+      // A failed read rejects, and the dialog shows its blocked state.
+      const current = await currentDefinition();
+      assertCurrent?.();
+      setDefinition(current);
+      const link = remoteLinkOf(current);
+      if (!link.remoteId) return { status: 'ready' } as const;
       try {
-        const detail = await window.agents.getShared(agent.remoteId);
+        const detail = await window.agents.getShared(link.remoteId);
         assertCurrent?.();
         setRemoteDetail(detail);
         const refreshedLink = await agentLinks.linkFromDetail(detail);
@@ -120,14 +158,14 @@ export function ShareAgentModal({
         return { status: 'ready' } as const;
       } catch (error: unknown) {
         if (readSharedResourceErrorStatus(error) === 404) {
-          return (await missingRemoteShareCanBeRecreated(agent.remoteAccountId))
+          return (await missingRemoteShareCanBeRecreated(link.remoteAccountId))
             ? ({ status: 'ready' } as const)
             : existingShareLoadFailure('agent');
         }
         return existingShareLoadFailure('agent');
       }
     },
-    [agent.remoteAccountId, agent.remoteId, remoteLoadRevision],
+    [currentDefinition, remoteLoadRevision],
   );
 
   useEffect(() => {
@@ -161,17 +199,17 @@ export function ShareAgentModal({
   const document = useMemo(
     (): SharedAgentDocument => ({
       version: 1,
-      id: agent.id,
-      name: agent.name,
-      baseModel: agent.baseModel,
-      instructions: agent.instructions,
+      id: definition.id,
+      name: definition.name,
+      baseModel: definition.baseModel,
+      instructions: definition.instructions,
       plugins: shareablePlugins.plugins,
     }),
     [
-      agent.baseModel,
-      agent.id,
-      agent.instructions,
-      agent.name,
+      definition.baseModel,
+      definition.id,
+      definition.instructions,
+      definition.name,
       shareablePlugins.plugins,
     ],
   );
@@ -200,6 +238,15 @@ export function ShareAgentModal({
 
   const share = useCallback(
     async (input: ShareResourceShareInput): Promise<ShareResourceOutcome> => {
+      // Read before the package commit, so a failed read uploads nothing.
+      const link = remoteLinkOf(await currentDefinition());
+      input.assertAllowed?.();
+      // The hash of the share this write updates: the detail this dialog
+      // holds only while it is that share.
+      const expectedContentHash =
+        remoteDetail !== null && remoteDetail.id === link.remoteId
+          ? remoteDetail.contentHash
+          : link.remoteContentHash;
       const selection = input.packageSelection;
       let capabilityPackage: PipelinePackageRef | undefined;
       let committedPackageUploadId: string | undefined;
@@ -237,18 +284,13 @@ export function ShareAgentModal({
 
       input.assertAllowed?.();
       let detail: SharedAgentDetail;
-      if (agent.remoteId) {
+      if (link.remoteId) {
         try {
           detail = unwrapShareOperationResult(
             await window.agents.updateShared({
-              agentId: agent.remoteId,
+              agentId: link.remoteId,
               agent: document,
-              ...((remoteDetail?.contentHash ?? agent.remoteContentHash)
-                ? {
-                    expectedContentHash:
-                      remoteDetail?.contentHash ?? agent.remoteContentHash,
-                  }
-                : {}),
+              ...(expectedContentHash ? { expectedContentHash } : {}),
               ...(revokePublicShare ? { revokePublicShare } : {}),
               ...owner,
               ...packageFields,
@@ -259,7 +301,7 @@ export function ShareAgentModal({
           if (status === 409) throw new ShareConflictError();
           if (
             status !== 404 ||
-            !(await missingRemoteShareCanBeRecreated(agent.remoteAccountId))
+            !(await missingRemoteShareCanBeRecreated(link.remoteAccountId))
           )
             throw error;
           input.assertAllowed?.();
@@ -324,13 +366,7 @@ export function ShareAgentModal({
         ...(publicLinkFailed ? { publicLinkFailed: true } : {}),
       };
     },
-    [
-      agent.remoteAccountId,
-      agent.remoteContentHash,
-      agent.remoteId,
-      document,
-      remoteDetail,
-    ],
+    [currentDefinition, document, remoteDetail],
   );
 
   const retryPublicLink = useCallback(
@@ -400,7 +436,13 @@ export function ShareAgentModal({
     ? deriveExistingShare({
         ...remoteDetail,
         link: remoteLink,
-        ...unpublishedWhenDifferent(localContentHash, remoteDetail.contentHash),
+        ...agentUnpublishedChanges(
+          {
+            contentHash: localContentHash,
+            pluginSelections: definition.pluginSelections,
+          },
+          remoteDetail,
+        ),
       })
     : undefined;
 

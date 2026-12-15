@@ -13,7 +13,6 @@ import {
 } from '@canopy/core-runtime/node';
 import {
   COWORK_WORKSPACE_FILE_ROOT_ID,
-  SHARED_CONTAINER_VIEWER_PROJECT_ID,
   WORKSPACE_ROOT_REPO_ID,
   WORKSPACE_ROOT_REPO_NAME,
   type FileTreeRoot,
@@ -36,7 +35,6 @@ import { basename } from 'node:path';
 import { desktopW5FileStore } from './w5-commit-log-file-store';
 import { readWorkspaceConfig } from './workspace-persistence';
 import { isCoworkWorkspace, isMultiRepoWorkspace } from './workspace-registry';
-import { resolveSharedContainerViewerReadRoots } from '../shared-containers/read/viewer-root';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 
 export type FileBrowserRootKind = FileTreeRoot['rootKind'];
@@ -44,8 +42,6 @@ export type FileBrowserRootKind = FileTreeRoot['rootKind'];
 export interface FileBrowserRoot extends FileTreeRoot {
   gitAware: boolean;
   excludedDescendantRoots: string[];
-  /** Revision root used by the sealed-replica no-follow read boundary. */
-  readBoundaryRoot?: string;
 }
 
 export interface FileBrowserRootsResult {
@@ -57,11 +53,7 @@ export function getFileBrowserSupplementalWatchPaths(
   projectId: string,
   worktreeId: string,
 ): string[] {
-  if (
-    isBotProjectId(projectId) ||
-    projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID
-  )
-    return [];
+  if (isBotProjectId(projectId)) return [];
   if (isCoworkWorkspace(projectId)) {
     return [
       getCoworkManagedSubdir(
@@ -121,15 +113,6 @@ export async function getFileBrowserRoots(
   projectId: string,
   worktreeId: string,
 ): Promise<FileBrowserRootsResult> {
-  if (projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
-    const roots = await resolveSharedContainerViewerReadRoots(worktreeId);
-    return finalizeRoots(
-      roots.map((root) => ({
-        ...createStandaloneRoot(root.repoId, root.repoName, root.absolutePath),
-        readBoundaryRoot: root.revisionRoot,
-      })),
-    );
-  }
   if (isBotProjectId(projectId)) {
     // BOTS-49: a custom Bot's roots are listed only for an active Bot with
     // a link-free folder.

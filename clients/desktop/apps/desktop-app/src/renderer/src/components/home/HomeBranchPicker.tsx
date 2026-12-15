@@ -86,7 +86,10 @@ import {
   getBranchProvenanceBadge,
 } from '../worktree/branch-options';
 import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
-import { openIntegrationSettings } from '@/lib/navigation/settings-destinations';
+import {
+  openGitHubSettings,
+  openLinearSettings,
+} from '@/lib/navigation/settings-destinations';
 
 /** The four tabs of the Create-from dropdown, in render order. */
 type HomeBranchTab = 'new' | 'prs' | 'branches' | 'issues';
@@ -936,11 +939,14 @@ function BranchTargetPicker({
     [commitTarget],
   );
 
-  // Shared by the Linear and GitHub "connect" rows: send the user to
-  // their Settings destination and close the picker so focus returns to the
-  // trigger.
-  const openConnectSettings = useCallback((): void => {
-    openIntegrationSettings();
+  // The GitHub and Linear "connect" rows: send the user to that Settings
+  // page and close the picker so focus returns to the trigger.
+  const openGitHubConnectSettings = useCallback((): void => {
+    openGitHubSettings();
+    closePicker();
+  }, [closePicker]);
+  const openLinearConnectSettings = useCallback((): void => {
+    openLinearSettings();
     closePicker();
   }, [closePicker]);
 
@@ -1160,7 +1166,10 @@ function BranchTargetPicker({
           }),
         );
       if (prConnectRowVisible) {
-        options.push({ key: 'pr-connect', onSelect: openConnectSettings });
+        options.push({
+          key: 'pr-connect',
+          onSelect: openGitHubConnectSettings,
+        });
       }
       if (addWorkspaceOfferVisible) {
         options.push({
@@ -1177,7 +1186,7 @@ function BranchTargetPicker({
       return options;
     }
     if (!linearAvailable) {
-      return [{ key: 'issues-connect', onSelect: openConnectSettings }];
+      return [{ key: 'issues-connect', onSelect: openLinearConnectSettings }];
     }
     return linearResults.map(
       (ticket): PickerNavOption => ({
@@ -1204,7 +1213,8 @@ function BranchTargetPicker({
     linearResults,
     commitTarget,
     commitPullRequest,
-    openConnectSettings,
+    openGitHubConnectSettings,
+    openLinearConnectSettings,
     handleResolvePr,
     handleOfferAddWorkspace,
   ]);
@@ -1633,7 +1643,7 @@ function BranchTargetPicker({
                     id="home-branch-picker-option-pr-connect"
                     aria-selected={false}
                     tabIndex={-1}
-                    onClick={openConnectSettings}
+                    onClick={openGitHubConnectSettings}
                     onMouseEnter={() => setActiveKey('pr-connect')}
                     data-option-key="pr-connect"
                     data-testid="home-branch-picker-pr-connect"
@@ -1848,7 +1858,7 @@ function BranchTargetPicker({
                     id="home-branch-picker-option-issues-connect"
                     aria-selected={false}
                     tabIndex={-1}
-                    onClick={openConnectSettings}
+                    onClick={openLinearConnectSettings}
                     onMouseEnter={() => setActiveKey('issues-connect')}
                     data-option-key="issues-connect"
                     data-testid="home-branch-picker-issues-connect"

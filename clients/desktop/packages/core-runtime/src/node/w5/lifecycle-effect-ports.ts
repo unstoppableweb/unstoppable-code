@@ -3,11 +3,12 @@ import type { WorktreeRecordTarget } from './lifecycle-ports';
 /*
  * The W5 lifecycle effect ports (CAN-4098 L6a): the live resources, teardown
  * scripts, archive capture and archive evidence that core orchestration of an
- * archive, deletion or restore drives through its host. No caller uses them
- * yet; the L6 legs that move orchestration into core adopt them, keeping
- * today's order and scope. Members are append-only; L6b-1 confirms the
- * capture and evidence granularity against its first orchestrator slice.
- * Host state (captures, plans, manifests, requests) stays opaque to core.
+ * archive, deletion or restore drives through its host. The L6 legs that
+ * move orchestration into core adopt them, keeping today's order and scope:
+ * the worktree discard and finalize drive the live resources (L6b-1), and the
+ * single-repo archive the teardown and the capture's teardown members
+ * (CAN-4737 D1a). Members are append-only. Host state (captures, plans,
+ * manifests, requests) stays opaque to core.
  */
 
 // ---------------------------------------------------------------------------
@@ -79,6 +80,14 @@ export interface W5TeardownRequest extends WorktreeRecordTarget {
   operation: string;
   /** A failed teardown script becomes a warning instead of a failure. */
   tolerateFailure: boolean;
+  /**
+   * The id core derives for these runs from the removal's journal: one id per
+   * journal operation, and a successor lifecycle after an interruption is a
+   * new attempt with a new id (CAN-4737; CAN-10006 carries it over after
+   * D2). The host records it; D2 passes it
+   * to `worker.script.execute`.
+   */
+  executionId: string;
 }
 
 export type W5TeardownFailureCode = 'TEARDOWN_TIMEOUT' | 'TEARDOWN_FAILED';

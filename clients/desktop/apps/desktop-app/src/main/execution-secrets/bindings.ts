@@ -9,11 +9,9 @@ import {
   ExecutionSecretStageError,
   executionSecretUnavailableError,
 } from '@canopy/core-runtime/node/execution-secrets';
+import { scriptContextUnavailableError } from '@canopy/core-runtime/node/script/execution';
 import { resolveEnvironmentSecretSlots } from '@canopy/desktop-shared/lib/user-environment';
-import type {
-  ResolveEnvironmentRequest,
-  UserEnvironmentEntry,
-} from '@canopy/execution-engine/types/user-environment';
+import type { ResolveEnvironmentRequest } from '@canopy/execution-engine/types/user-environment';
 import { readEnvironmentConfig } from '../lib/user-environment-store';
 import {
   environmentSecretSlot,
@@ -21,8 +19,6 @@ import {
 } from '../lib/environment-secret-view';
 import { storedSecretRef } from '../lib/stored-secrets';
 import { readGitHubPatForExecution } from '../lib/github-pat-env';
-import { readSharedContainerRunEnvironment } from '../shared-containers/run-env-store';
-import { isAllowedSharedContainerRunEnvName } from '../lib/shared-container-run-env';
 
 async function environmentBindings(
   request: ResolveEnvironmentRequest,
@@ -77,40 +73,10 @@ export async function buildScriptSecretBindings(args: {
   workspaceId: string | undefined;
   worktreeId: string | undefined;
 }): Promise<ExecutionSecretBinding[]> {
-  if (args.context.kind === 'shared-container') {
-    const record = args.worktreeId;
-    if (record === undefined) return [];
-    const declared = new Set(args.context.environmentKeys);
-    let values: UserEnvironmentEntry[];
-    try {
-      values = await readSharedContainerRunEnvironment(record);
-    } catch {
-      throw executionSecretUnavailableError();
-    }
-    return checkedBindings(
-      values
-        .filter(
-          (entry) =>
-            declared.has(entry.key) &&
-            isAllowedSharedContainerRunEnvName(entry.key),
-        )
-        .map(
-          (entry): ExecutionSecretBinding => ({
-            name: entry.key,
-            source: {
-              kind: 'stored-secret',
-              family: 'shared_container.run_env',
-              record,
-              ref: storedSecretRef(
-                'shared_container.run_env',
-                record,
-                entry.key,
-              ),
-            },
-          }),
-        ),
-    );
-  }
+  // Every host refuses the retired shared-container context (CAN-10121), so
+  // refuse it before any secret is resolved or staged.
+  if (args.context.kind === 'shared-container')
+    throw scriptContextUnavailableError();
   const bindings = await environmentBindings({
     runtime: 'canopy',
     ...(args.context.kind !== 'automation-home' &&

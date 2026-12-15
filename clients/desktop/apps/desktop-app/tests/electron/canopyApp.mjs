@@ -1,200 +1,16 @@
 import { expect } from '@playwright/test';
-import { pipelineDispatchButton } from './workflowRunsSection.mjs';
-
-const DEFAULT_ACTIVITY_GROUP_ID = 'group-activity';
+import {
+  openActivitySectionTab,
+  pipelineDispatchButton,
+  WORKFLOW_RUNS_SECTION_ID,
+} from './workflowRunsSection.mjs';
 
 /** Hosted account pages whose "On this computer" region always renders. */
 const ACCOUNT_PAGES_WITH_DEVICE_SETTINGS = new Set([
   'account',
   'notifications',
-  'integrations',
+  'git',
 ]);
-
-/**
- * Expands the default activity rail after its panel layout has hydrated.
- *
- * Returns `false` when `optional` is true and the rail cannot be expanded
- * because the surface has no default activity group to expand — either the
- * selected layout does not contain one (for example, a Minimal layout), or no
- * panel layout hydrates at all (the panel test API is not installed on this
- * surface). Both are "nothing to do" for an optional caller, so neither may
- * throw: `selectWorktree()` runs this on EVERY selection, and a surface
- * without a hydrated panel layout would otherwise turn every such selection
- * into a poll-timeout failure across the whole suite.
- *
- * The never-throw guarantee for `optional` callers covers both the hydration
- * wait and the expand limb — a rail that stays collapsed because the expand
- * never takes degrades to `false` rather than throwing. (A page-level
- * rejection, such as a destroyed execution context, still propagates; only
- * in-page failures are absorbed.) A REQUIRED caller throws on all of them.
- *
- * `hydrationTimeout` bounds EACH phase, not the pair: a slow hydration
- * followed by a failing expand poll costs up to 2x that budget, plus up to the
- * inner click's 1s, since `expect.poll` only checks its deadline between
- * callback completions.
- */
-export async function expandDefaultActivityRail(page, options = {}) {
-  // Scope the affordance lookup to the activity group itself. Note this is
-  // readability, not a strict-mode guarantee: both renderers of
-  // `panel-group-expand-*` (PanelChrome and PanelCollapsedBar) live inside
-  // this same container and are mutually exclusive within a group, so the
-  // scoped locator resolves to the same match set as an unscoped one. If two
-  // SURFACES each mount a collapsed `group-activity`, this still matches two
-  // buttons — that hazard is upstream (one `__canopyPanelTestApi` per grid
-  // mount) and is not solved here; the surrounding catch is what keeps it from
-  // becoming an unhandled throw.
-  const activityGroup = page.getByTestId(
-    `panel-group-${DEFAULT_ACTIVITY_GROUP_ID}`,
-  );
-  // `hydrationTimeout` governs BOTH paths: the optional branch's bounded wait
-  // and the required branch's `expect.poll`. Previously it was consulted only
-  // on the optional branch, so a required caller's value was silently ignored
-  // in favour of the ambient Playwright expect timeout.
-  const { optional = false, hydrationTimeout = 5_000 } = options;
-  const activityGroupState = () =>
-    page.evaluate((groupId) => {
-      let layout;
-      try {
-        layout = window.__canopyPanelTestApi?.getSerializedLayout();
-      } catch {
-        return null;
-      }
-      if (!layout) return null;
-      const findGroup = (node) => {
-        if (node.type === 'leaf') return node.groupId === groupId ? node : null;
-        for (const child of node.children) {
-          const found = findGroup(child);
-          if (found) return found;
-        }
-        return null;
-      };
-      const group = findGroup(layout.root);
-      if (!group) return 'missing';
-      return group.collapsed == null ? 'expanded' : 'collapsed';
-    }, DEFAULT_ACTIVITY_GROUP_ID);
-  // An optional caller treats "never hydrated" the same as "no activity
-  // group": bound the wait and fall through to `false` instead of letting
-  // `expect.poll` throw. A required caller keeps the hard assertion so a
-  // genuinely broken layout still fails loudly.
-  if (optional) {
-    const deadline = Date.now() + hydrationTimeout;
-    let state = await activityGroupState();
-    while (state === null && Date.now() < deadline) {
-      await page.waitForTimeout(100);
-      state = await activityGroupState();
-    }
-    if (state === null || state === 'missing') return false;
-    return expandActivityRailFromState(state);
-  }
-
-  // Capture the value the poll settled on rather than re-reading. A second
-  // evaluation can transiently return `null` — exactly what the try/catch
-  // inside `activityGroupState` absorbs — and a `null` here would skip both
-  // the `'missing'` branch and the expand, handing a required caller a
-  // success signal for a rail that was never opened.
-  let state = null;
-  await expect
-    .poll(
-      async () => {
-        state = await activityGroupState();
-        return state;
-      },
-      {
-        message: 'selected worktree panel layout should hydrate',
-        timeout: hydrationTimeout,
-      },
-    )
-    .not.toBeNull();
-
-  if (state === 'missing') {
-    throw new Error('selected panel layout has no default activity group');
-  }
-
-  return expandActivityRailFromState(state);
-
-  async function expandActivityRailFromState(resolvedState) {
-    if (resolvedState !== 'collapsed') {
-      return true;
-    }
-    // Expanding a collapsed group follows the same click path as a user and
-    // therefore makes that group active. This compatibility helper should
-    // reveal the old activity surface without stealing keyboard ownership
-    // from the panel the spec already selected.
-    const previouslyActiveGroupId = await page.evaluate(
-      () => window.__canopyPanelTestApi?.getActiveGroupId() ?? null,
-    );
-    // Poll to the TERMINAL state rather than asserting on the transient
-    // expand affordance. The state read and the click are separate renderer
-    // round-trips, and CAN-2836's own auto-expand can commit in between
-    // whenever the selected worktree already has work content at hydration —
-    // which unmounts the collapsed bar. Asserting `toBeVisible()` on the
-    // button would then time out and THROW, even for an `optional` caller
-    // this helper promises never to throw for. Treating a concurrent
-    // auto-expand as an accepted outcome is the whole point.
-    //
-    // Re-clicking on each collapsed iteration is safe: both renderers of
-    // `panel-group-expand-*` call `onCollapseGroup(groupId, false)`, which is
-    // expand-only and idempotent, so a stale read cannot toggle the rail shut.
-    let lastClickError = null;
-    try {
-      await expect
-        .poll(
-          async () => {
-            const current = await activityGroupState();
-            // No affordance can exist in these states, so skip the click
-            // attempt. This is NOT an early exit — `expect.poll` keeps
-            // retrying until `.toBe('expanded')` passes or the timeout
-            // elapses, which is what still makes a required caller fail
-            // loudly. What it saves is the 1s click attempt per iteration.
-            // `null` is deliberately treated as retryable rather than fatal:
-            // `activityGroupState` returns it for a transient in-page failure,
-            // and a later iteration can still recover to 'collapsed'.
-            if (current === null || current === 'missing') {
-              return current;
-            }
-            if (current === 'collapsed') {
-              await activityGroup
-                .getByTestId(`panel-group-expand-${DEFAULT_ACTIVITY_GROUP_ID}`)
-                .click({ timeout: 1_000 })
-                .catch((error) => {
-                  // Keep the reason for the failure message. Swallowing it
-                  // outright leaves only a generic poll timeout, which is
-                  // expensive to triage in a driver every spec routes through.
-                  lastClickError = error;
-                });
-            }
-            return current;
-          },
-          {
-            message: 'activity rail should finish expanding',
-            timeout: hydrationTimeout,
-          },
-        )
-        .toBe('expanded');
-    } catch (error) {
-      // An `optional` caller is promised a `false`, never a throw — including
-      // on this limb, where the expand itself never takes. A required caller
-      // still fails loudly, now with the click error attached.
-      if (optional) return false;
-      if (lastClickError !== null) {
-        throw new Error(
-          `activity rail never expanded; last click error: ${lastClickError}`,
-          { cause: error },
-        );
-      }
-      throw error;
-    }
-    if (
-      previouslyActiveGroupId !== null &&
-      previouslyActiveGroupId !== DEFAULT_ACTIVITY_GROUP_ID
-    ) {
-      await page.evaluate((groupId) => {
-        window.__canopyPanelTestApi?.focusPanel(groupId);
-      }, previouslyActiveGroupId);
-    }
-    return true;
-  }
-}
 
 /**
  * Driver over the unified left sidebar (AppSidebar + More menu + account menu)
@@ -517,6 +333,7 @@ export class CanopyAppDriver {
   }
 
   async openPipelineDispatchModal(pipelineName) {
+    await openActivitySectionTab(this.window, WORKFLOW_RUNS_SECTION_ID);
     await pipelineDispatchButton(this.window).click();
     const modal = this.window.getByTestId('pipeline-trigger-modal-body');
     await expect(modal).toBeVisible();
@@ -727,7 +544,7 @@ export class CanopyAppDriver {
    * title over the branch label, so callers that hold a name or id must not
    * depend on that branch text remaining visible.
    */
-  async selectWorktree(branchOrText, options = {}) {
+  async selectWorktree(branchOrText) {
     const byWorktreeName = this.window.locator(
       `[data-testid="worktree-row"][data-worktree-name="${branchOrText}"]`,
     );
@@ -773,29 +590,6 @@ export class CanopyAppDriver {
     // can immediately use the selected worktree surface.
     await expect(this.window.getByTestId('worktree-part')).toBeVisible();
     await expect(this.window.getByTestId('panel-grid-root')).toBeVisible();
-
-    // COMPATIBILITY SHIM (CAN-2836): the shipped default now seeds a worktree
-    // with the activity rail COLLAPSED, but ~150 specs predate that and assume
-    // an expanded rail. Rather than flip all of them in one change, the driver
-    // re-expands by default and the specs that assert the real product default
-    // opt out with `{ expandDefaultActivityRail: false }`.
-    //
-    // TODO(CAN-2836-followup): invert this to opt-in
-    // (`options.expandDefaultActivityRail === true`) so the harness reflects
-    // production, migrating the activity-dependent call sites explicitly. Until
-    // then, a NEW spec that cares about the rail's real default must pass
-    // `{ expandDefaultActivityRail: false }` — it will otherwise silently
-    // inherit an expanded rail that users never see.
-    if (options.expandDefaultActivityRail !== false) {
-      // Short hydration budget on purpose: this runs on every worktree
-      // selection across the suite, so a systemic harness break must not
-      // silently add 5s per call. A locally-mounted grid hydrates well
-      // inside 2s.
-      await expandDefaultActivityRail(this.window, {
-        optional: true,
-        hydrationTimeout: 2_000,
-      });
-    }
   }
 
   /**
@@ -855,7 +649,7 @@ export class CanopyAppDriver {
 
   /**
    * Open a hosted account settings page (CAN-4421) from the Settings rail:
-   * `account`, `profile`, `digests`, `notifications`, `integrations`,
+   * `account`, `profile`, `digests`, `notifications`, `integrations`, `git`,
    * `security` or `billing`. Settings must already be open with hosted
    * settings available (the launcher pins the flag on).
    */
@@ -867,7 +661,7 @@ export class CanopyAppDriver {
   /**
    * Assert a hosted account page is showing, in any host state. Pages with
    * "On this computer" sections that always render (Account, Notifications,
-   * Integrations) also wait for that region; Public profile's catalog card is
+   * Git) also wait for that region; Public profile's catalog card is
    * flag-gated, so it waits for the page frame only.
    */
   async expectAccountSettingsPage(page) {

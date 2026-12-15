@@ -1,16 +1,21 @@
 'use client';
 
 import type { JSX } from 'react';
-import type {
-  BotContentFinding,
-  SharedBotScreenedPart,
+import {
+  isSharedWorkflowRoutine,
+  type SharedBotDocument,
 } from '@canopy/protocol/bots';
-import { ChoiceField, CodeBlock } from '@canopy/ui-shared/components';
 import {
   REPLAY_BLOCK_CLASS,
   REPLAY_MASK_CLASS,
 } from '@canopy/ui-shared/lib/replay-privacy';
 import { BOT_SHARE_COPY } from '../bots-copy';
+import { sharedBotNeededPlugins } from './SharedBotPreview';
+import { SharedBotWorkflowRoutineList } from './SharedBotWorkflowRoutineList';
+import {
+  namesGitHubRepository,
+  SharedBotPluginList,
+} from './SharedBotPluginList';
 
 export interface BotShareExclusionRow {
   readonly kind: 'plugin' | 'routine';
@@ -23,20 +28,10 @@ export interface BotShareExclusionRow {
 }
 
 export interface BotShareIncludedListProps {
-  readonly instructions: string;
-  readonly pluginCount: number;
-  readonly includePlugins: boolean;
-  readonly onIncludePluginsChange: (next: boolean) => void;
-  readonly routineCount: number;
-  readonly includeRoutines: boolean;
-  readonly onIncludeRoutinesChange: (next: boolean) => void;
+  /** The copy Share would send: main's latest preview, as main hashed it. */
+  readonly document: SharedBotDocument;
   readonly excluded: readonly BotShareExclusionRow[];
-  readonly blocked: readonly BotContentFinding[];
-  readonly warnings: readonly BotContentFinding[];
-  readonly disabled?: boolean;
 }
-
-const PREVIEW_LINES = 8;
 
 /**
  * A routine row by its schedule's id, since two routines may share a name
@@ -48,144 +43,66 @@ function exclusionRowKey(row: BotShareExclusionRow): string {
     : `${row.kind}-${row.label}-${row.reason}-${row.detail ?? ''}`;
 }
 
-/** Instructions lines with a finding, by kind; secrets win over warnings. */
-function instructionFindings(
-  findings: readonly BotContentFinding[],
-): Map<number, BotContentFinding['kind']> {
-  const lines = new Map<number, BotContentFinding['kind']>();
-  for (const finding of findings) {
-    if (finding.part !== 'instructions') continue;
-    if (lines.get(finding.line) !== 'secret')
-      lines.set(finding.line, finding.kind);
-  }
-  return lines;
-}
-
-/** The field a finding outside the instructions is in, as the person reads it. */
-function fieldLabel(
-  part: Exclude<SharedBotScreenedPart, 'instructions'>,
-): string {
-  return typeof part === 'string'
-    ? BOT_SHARE_COPY.field[part]
-    : BOT_SHARE_COPY.field.routine(part.routine);
-}
-
 /**
- * What a shared Bot carries (CAN-9525): its instructions (always, with any
- * line the share check flagged), its plugins and its chat routines (each
- * optional), then what stays behind and why.
+ * What a shared Bot carries besides its instructions (CAN-9525): its plugins,
+ * each by name and source (CAN-9924), its workflow routines, with what each
+ * runs and when (CAN-9550), then what stays behind and why. Everything that
+ * can be shared is (CAN-10029): there is nothing to tick.
  */
 export function BotShareIncludedList({
-  instructions,
-  pluginCount,
-  includePlugins,
-  onIncludePluginsChange,
-  routineCount,
-  includeRoutines,
-  onIncludeRoutinesChange,
+  document,
   excluded,
-  blocked,
-  warnings,
-  disabled = false,
 }: BotShareIncludedListProps): JSX.Element {
-  const flagged = instructionFindings([...blocked, ...warnings]);
-  const lines = instructions.split(/\r\n|\r|\n/);
-  // Always show the flagged lines, even past the preview's first lines.
-  const shown = lines
-    .map((text, index) => ({ text, line: index + 1 }))
-    .filter(({ line }) => line <= PREVIEW_LINES || flagged.has(line));
-  // Rule F: every warning shows. Instructions lines are highlighted and
-  // named by line; other fields are named by field.
-  const warningLines = warnings.filter(
-    (finding) => finding.part === 'instructions',
-  );
-  const fieldWarnings = warnings.flatMap((finding) =>
-    finding.part === 'instructions' || finding.kind === 'secret'
-      ? []
-      : [BOT_SHARE_COPY.fieldWarning[finding.kind](fieldLabel(finding.part))],
-  );
+  const plugins = sharedBotNeededPlugins(document);
+  const workflows = document.routines.filter(isSharedWorkflowRoutine);
   return (
     <div
       className="flex flex-col gap-3 text-s"
       data-testid="bot-share-included"
     >
-      <div className="flex flex-col gap-1">
-        <span className="fg-primary">{BOT_SHARE_COPY.instructions}</span>
-        {instructions.trim().length === 0 ? (
+      {plugins.length > 0 && (
+        <div className="flex flex-col gap-1">
           <span className="text-xs fg-tertiary">
-            {BOT_SHARE_COPY.instructionsEmpty}
+            {BOT_SHARE_COPY.pluginCount(plugins.length)}
           </span>
-        ) : (
-          // Bot content, which may hold a flagged secret: never recorded.
-          <div className={REPLAY_BLOCK_CLASS}>
-            <CodeBlock
-              variant="tint"
-              size="xs"
-              font="sans"
-              className="max-h-40"
-              data-testid="bot-share-instructions-preview"
-            >
-              {shown.map(({ text, line }) => {
-                const kind = flagged.get(line);
-                return (
-                  <div
-                    key={line}
-                    data-line={line}
-                    {...(kind === undefined ? {} : { 'data-finding': kind })}
-                    // The line a finding names stands out; the dialog's own
-                    // feedback says why (a secret blocks Share).
-                    className={
-                      kind === undefined ? undefined : 'font-medium fg-warning'
-                    }
-                  >
-                    {text.length === 0 ? ' ' : text}
-                  </div>
-                );
-              })}
-            </CodeBlock>
-          </div>
-        )}
-        {warningLines.map((finding) =>
-          finding.kind === 'secret' ? null : (
-            <span
-              key={`${finding.kind}-${String(finding.line)}`}
-              className="text-xs fg-warning"
-              data-testid="bot-share-warning"
-            >
-              {BOT_SHARE_COPY.warning[finding.kind](finding.line)}
-            </span>
-          ),
-        )}
-        {[...new Set(fieldWarnings)].map((message) => (
-          <span
-            key={message}
-            className="text-xs fg-warning"
-            data-testid="bot-share-warning"
+          <div
+            className="max-h-40 overflow-y-auto overscroll-contain"
+            data-testid="bot-share-plugins-scroll"
           >
-            {message}
+            <SharedBotPluginList
+              plugins={plugins}
+              dataTestId="bot-share-plugins"
+              rowTestId="bot-share-plugin"
+            />
+          </div>
+          {plugins.some(namesGitHubRepository) && (
+            <span
+              className="text-xs fg-secondary"
+              data-testid="bot-share-plugin-sources-visible"
+            >
+              {BOT_SHARE_COPY.pluginSourcesVisible}
+            </span>
+          )}
+        </div>
+      )}
+      {workflows.length > 0 && (
+        <div className="flex flex-col gap-1">
+          <span className="text-xs fg-tertiary">
+            {BOT_SHARE_COPY.workflowRoutines}
           </span>
-        ))}
-      </div>
-      <ChoiceField
-        checked={includePlugins}
-        disabled={disabled}
-        onChange={(event): void =>
-          onIncludePluginsChange(event.currentTarget.checked)
-        }
-        data-testid="bot-share-include-plugins"
-        label={BOT_SHARE_COPY.plugins}
-        description={BOT_SHARE_COPY.pluginCount(pluginCount)}
-      />
-      <ChoiceField
-        checked={includeRoutines}
-        disabled={disabled}
-        onChange={(event): void =>
-          onIncludeRoutinesChange(event.currentTarget.checked)
-        }
-        data-testid="bot-share-include-routines"
-        label={BOT_SHARE_COPY.routines}
-        description={BOT_SHARE_COPY.routineCount(routineCount)}
-      />
+          <SharedBotWorkflowRoutineList
+            routines={workflows}
+            dataTestId="bot-share-workflows"
+            rowTestId="bot-share-workflow"
+          />
+          <span
+            className="text-xs fg-secondary"
+            data-testid="bot-share-workflow-text-shared"
+          >
+            {BOT_SHARE_COPY.workflowTextShared}
+          </span>
+        </div>
+      )}
       {excluded.length > 0 && (
         <div className="flex flex-col gap-1" data-testid="bot-share-excluded">
           <span className="text-xs fg-tertiary">

@@ -31,7 +31,14 @@ import {
   SCENARIO_SCOPED_SWITCHES,
   parsePerformanceArgs,
 } from './profiles.mjs';
+import { bundleIdentityEvidenceFailure } from './baseline-admission.mjs';
 import { aggregateSampleMetrics, isRepeatedResult } from './results.mjs';
+import {
+  RUNNER_EXIT_TIMEOUT_MS,
+  RUNNER_KILL_SIGNAL,
+  formatRunnerExitLines,
+  noteRunnerKilledAfterResult,
+} from './runner-exit.mjs';
 import { roundMetric } from './statistics.mjs';
 import { VERDICT_DEFAULTS } from './verdicts.mjs';
 import { parseW5StoreArms } from './w5-store-arms.mjs';
@@ -519,8 +526,13 @@ export function parseInterleavedArgs(argv) {
     throw new Error(
       'The interleaved driver needs an explicit --scenarios list',
     );
-  if (plan.releaseLike && Object.keys(plan.format4Options).length > 0)
+  const hasFormat4Overrides = Object.keys(plan.format4Options).length > 0;
+  if (plan.releaseLike && hasFormat4Overrides)
     throw new Error('The format 4 options cannot be used with --release-like');
+  if (hasFormat4Overrides && plan.scenarios.includes('cowork-switch-parity'))
+    throw new Error(
+      'cowork-switch-parity requires canonical format 4 on both sides and cannot run with per-side format-4 overrides (--baseline-format4 or --candidate-format4)',
+    );
   validatePlan(plan);
   return plan;
 }
@@ -536,6 +548,16 @@ export function interleavedSideEnvironment(
     const value = plan.format4Options[side];
     if (value === 'unset') delete env[CHAT_FORMAT4_ENV];
     else env[CHAT_FORMAT4_ENV] = value;
+  }
+  if (!plan.releaseLike && plan.scenarios.includes('cowork-switch-parity')) {
+    const format4 = env[CHAT_FORMAT4_ENV];
+    if (format4 && format4 !== '1')
+      throw new Error(
+        `cowork-switch-parity requires canonical format 4 and cannot run with ${CHAT_FORMAT4_ENV}=${JSON.stringify(format4)}`,
+      );
+    // A mixed plan keeps its shared environment for the other scenarios.
+    if (plan.scenarios.every((scenario) => scenario === 'cowork-switch-parity'))
+      env[CHAT_FORMAT4_ENV] = '1';
   }
   return {
     env,
@@ -688,6 +710,36 @@ export function assertMatchedScenarioConfigs(baselineRuns, candidateRuns) {
   }
 }
 
+function combineBundleIdentity(runs) {
+  let failure;
+  let commit;
+  for (const { artifact } of runs) {
+    const identity = artifact.source?.bundleIdentity;
+    if (identity?.status === 'mismatch') return identity;
+    if (identity?.status === 'unverified') {
+      failure ??= identity;
+      continue;
+    }
+    const evidenceFailure = bundleIdentityEvidenceFailure(identity);
+    if (evidenceFailure) {
+      failure ??= {
+        ...identity,
+        status: 'unverified',
+        reasons: [evidenceFailure],
+        stamp: identity?.stamp ?? null,
+        checkout: identity?.checkout ?? null,
+      };
+      continue;
+    }
+    const stampCommit = identity.stamp.commit;
+    const checkoutCommit = identity.checkout.commit;
+    if (stampCommit !== checkoutCommit || (commit && stampCommit !== commit))
+      return { ...identity, status: 'mismatch', reasons: ['sample-commit'] };
+    commit = stampCommit;
+  }
+  return failure ?? runs[0].artifact.source.bundleIdentity;
+}
+
 /**
  * Folds one side's single-sample artifacts (one per sample and scenario) into
  * a repeated-sample artifact with the shape `run.mjs --repeat` writes. Refuses
@@ -721,7 +773,7 @@ export function combineSampleArtifacts(
     config,
     ...(first.treatment ? { treatment: first.treatment } : {}),
     requestedScenarios: scenarios,
-    source: first.source,
+    source: { ...first.source, bundleIdentity: combineBundleIdentity(runs) },
     environment: first.environment,
     diagnosticInstrumentation: first.diagnosticInstrumentation,
     caveats: [
@@ -782,13 +834,20 @@ function assertBuiltCheckouts(plan, roots) {
  * launch that wrote nothing. A launch that exits without writing one stops
  * the comparison; one that wrote an artifact is read whatever its exit code,
  * so a failed sample still reaches the clean-sample check.
+ * A launch killed at its exit timeout after writing one is kept with a note.
  */
 export function readLaunchArtifact(output, launch, description) {
   rmSync(output, { force: true });
   const child = launch();
-  if (child.error)
+  // The one timeout that keeps its sample: the result was written before the
+  // runner hung on exit. Any other error or signal still stops the run.
+  const keptAfterTimeout =
+    child.error?.code === 'ETIMEDOUT' && existsSync(output)
+      ? noteRunnerKilledAfterResult(output, child)
+      : null;
+  if (child.error && !keptAfterTimeout)
     throw new Error(`Could not start a sample run: ${child.error.message}`);
-  if (child.signal)
+  if (child.signal && !keptAfterTimeout)
     throw new Error(`${description} was stopped by ${child.signal}`);
   if (!existsSync(output))
     throw new Error(
@@ -835,6 +894,8 @@ function runSideOnce(plan, roots, { side, scenario, output, label }) {
           env: sideEnvironment.env,
           stdio: 'inherit',
           shell: false,
+          timeout: RUNNER_EXIT_TIMEOUT_MS,
+          killSignal: RUNNER_KILL_SIGNAL,
         },
       ),
     `The ${side} ${label} run of ${scenario}`,
@@ -847,7 +908,7 @@ function runSideOnce(plan, roots, { side, scenario, output, label }) {
  * The warm-ups absorb one-time costs (cold file caches after a build), which
  * would otherwise land on whichever side runs first.
  */
-function collectInterleavedSamples(plan, roots, samplesDir) {
+function collectInterleavedSamples(plan, roots, samplesDir, saveBaseline) {
   for (let warmup = 0; warmup < plan.warmup; warmup += 1)
     for (const scenario of plan.scenarios)
       for (const side of SIDES)
@@ -861,9 +922,10 @@ function collectInterleavedSamples(plan, roots, samplesDir) {
           label: `warm-up ${warmup + 1}/${plan.warmup}`,
         });
   const runs = { baseline: [], candidate: [] };
+  const baselineCount = plan.repeat * plan.scenarios.length;
   for (const { sample, sides } of interleavedSchedule(plan.repeat, plan.order))
     for (const scenario of plan.scenarios)
-      for (const side of sides)
+      for (const side of sides) {
         runs[side].push({
           side,
           sample,
@@ -878,6 +940,9 @@ function collectInterleavedSamples(plan, roots, samplesDir) {
             label: `sample ${sample + 1}/${plan.repeat}`,
           }),
         });
+        if (side === 'baseline' && runs.baseline.length === baselineCount)
+          saveBaseline(runs.baseline);
+      }
   return runs;
 }
 
@@ -921,12 +986,10 @@ function runInterleavedComparison(plan) {
     console.log(
       '[interleave] Both sides name one build: this is a calibration run and should report no regression.',
     );
-  const runs = collectInterleavedSamples(plan, roots, samplesDir);
-  assertMatchedScenarioConfigs(runs.baseline, runs.candidate);
   const combined = {};
   const runId = randomUUID();
-  for (const side of SIDES) {
-    combined[side] = combineSampleArtifacts(runs[side], {
+  const saveSide = (side, samples) => {
+    combined[side] = combineSampleArtifacts(samples, {
       count: plan.repeat,
       config: plan.config,
       scenarioConfigs: plan.scenarioConfigs,
@@ -941,7 +1004,19 @@ function runInterleavedComparison(plan) {
       },
     });
     writeJson(path.join(outputDir, `${side}.json`), combined[side]);
-  }
+  };
+  let baselineSaveError = null;
+  const saveBaseline = (baseline) => {
+    try {
+      saveSide('baseline', baseline);
+    } catch (error) {
+      baselineSaveError = error;
+    }
+  };
+  const runs = collectInterleavedSamples(plan, roots, samplesDir, saveBaseline);
+  if (baselineSaveError) throw baselineSaveError;
+  assertMatchedScenarioConfigs(runs.baseline, runs.candidate);
+  saveSide('candidate', runs.candidate);
   const comparison = compareRepeatedPerformanceResults(
     combined.baseline,
     combined.candidate,
@@ -952,6 +1027,7 @@ function runInterleavedComparison(plan) {
     profile: plan.profile,
   }))
     console.log(line);
+  for (const line of formatRunnerExitLines(runs)) console.log(line);
   const frameAreas = compareFrameAreas(combined.baseline, combined.candidate);
   writeJson(path.join(outputDir, 'frame-areas.json'), frameAreas);
   for (const line of formatFrameAreaComparisonLines(frameAreas))

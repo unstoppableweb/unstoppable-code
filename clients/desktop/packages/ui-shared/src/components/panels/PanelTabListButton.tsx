@@ -2,8 +2,6 @@
 
 import { ControlButton } from '../../primitives/Button';
 import {
-  createContext,
-  useContext,
   useEffect,
   useId,
   useMemo,
@@ -48,8 +46,8 @@ export interface PanelTabListButtonProps {
   readonly onSelectTab: (groupId: string, panelId: string) => void;
   readonly onCloseTab: (groupId: string, panelId: string) => void;
   readonly canCloseTab?: (tab: PanelTabModel) => boolean;
-  /** The tab's status glyph, drawn as the strip draws it. */
-  readonly renderIcon: (tab: PanelTabModel) => ReactNode;
+  /** The tab's status glyph, drawn as the strip draws it at `position`. */
+  readonly renderIcon: (tab: PanelTabModel, position: number) => ReactNode;
   readonly renderLabel: (tab: PanelTabModel) => ReactNode;
   readonly renderTrailing?: (tab: PanelTabModel) => ReactNode;
   readonly getTitle: (tab: PanelTabModel) => string;
@@ -64,22 +62,11 @@ export interface PanelTabListButtonProps {
 }
 
 /**
- * Set while a glyph renders inside the ⌄ list rather than the strip: chat
- * glyphs keep their number there and hand a running spinner to the row's
- * right-hand status slot.
- */
-export const PanelTabListRowContext = createContext(false);
-
-/** Whether the caller renders inside a ⌄ list row. */
-export function useInPanelTabList(): boolean {
-  return useContext(PanelTabListRowContext);
-}
-
-/**
  * The ⌄ button after a panel's tab strip and the list of every tab it opens:
- * each row shows the tab's status glyph, its title, and at its right end the
- * tab's state dot, which the close button replaces while the row is under the
- * pointer or keyboard (never for a tab still working). The current tab
+ * each row shows the tab's status glyph (running, unread, waiting on the user)
+ * in its leading slot, as the strip does, then its title, and at its right end
+ * any trailing mark, which the close button replaces while the row is under
+ * the pointer or keyboard (never for a tab still working). The current tab
  * carries the pickers' checkmark, and a long list gets a search field. Pure
  * display: selecting and closing go through the bar's own intents, so the
  * list never disagrees with the strip.
@@ -122,9 +109,12 @@ export function PanelTabListButton({
   const rows = useMemo(() => {
     // A query only filters while its field is there to show it.
     const needle = searchable ? query.trim().toLowerCase() : '';
-    return tabs.filter(
-      (tab) => needle === '' || getTitle(tab).toLowerCase().includes(needle),
-    );
+    return tabs
+      .map((tab, index) => ({ tab, position: index + 1 }))
+      .filter(
+        ({ tab }) =>
+          needle === '' || getTitle(tab).toLowerCase().includes(needle),
+      );
   }, [tabs, query, searchable, getTitle]);
 
   // A closed or filtered-out row never leaves the highlight past the end:
@@ -132,7 +122,7 @@ export function PanelTabListButton({
   const current = Math.min(highlight, Math.max(rows.length - 1, 0));
   const currentRow = rows[current];
   const activeDescendant =
-    currentRow === undefined ? undefined : rowId(currentRow.panelId);
+    currentRow === undefined ? undefined : rowId(currentRow.tab.panelId);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -176,11 +166,11 @@ export function PanelTabListButton({
   };
 
   const keyboard = {
-    keys: rows.map((tab) => tab.panelId),
-    activeKey: currentRow?.panelId ?? null,
+    keys: rows.map(({ tab }) => tab.panelId),
+    activeKey: currentRow?.tab.panelId ?? null,
     onActiveKeyChange: (key: string): void => {
       setKeyboardMoved(true);
-      setHighlight(rows.findIndex((tab) => tab.panelId === key));
+      setHighlight(rows.findIndex(({ tab }) => tab.panelId === key));
     },
     onPick: select,
   };
@@ -268,7 +258,7 @@ export function PanelTabListButton({
                 No matching tabs
               </div>
             ) : null}
-            {rows.map((tab, index) => {
+            {rows.map(({ tab, position }, index) => {
               const title = getTitle(tab);
               const privateTitle = isTitlePrivate?.(tab) === true;
               const closeLabelId = `${idBase}-close-${tab.panelId}`;
@@ -305,9 +295,7 @@ export function PanelTabListButton({
                     onClick={(): void => select(tab.panelId)}
                   >
                     <PickerOptionLeading tone="tertiary">
-                      <PanelTabListRowContext.Provider value>
-                        {renderIcon(tab)}
-                      </PanelTabListRowContext.Provider>
+                      {renderIcon(tab, position)}
                     </PickerOptionLeading>
                     <PickerOptionContent>
                       <PickerOptionLabel>
@@ -317,10 +305,10 @@ export function PanelTabListButton({
                       </PickerOptionLabel>
                     </PickerOptionContent>
                   </PickerOption>
-                  {/* One slot at the row's end for every status: the current
-                      tab's ✓, the unread dot, or a running spinner (the
-                      glyph hands it here, panels.css). Hover, or a keyboard
-                      move, swaps it for the close button. */}
+                  {/* One slot at the row's end: the current tab's ✓ or a
+                      trailing mark (unsaved, read-only). Hover, or a
+                      keyboard move, swaps it for the close button. States
+                      stay in the leading glyph. */}
                   <span className="canopy-panel-tab-list-end">
                     {selected ? (
                       <span

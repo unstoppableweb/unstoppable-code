@@ -321,7 +321,7 @@ export async function resolveHostBot(
   const [{ isBotsExperimentEnabled }, { getBotRegistryStore }] =
     await Promise.all([
       import('../bots/gate'),
-      import('../bots/registry-store'),
+      import('../bots/store-runtime'),
     ]);
   return createHostBotResolver({
     isEnabled: isBotsExperimentEnabled,

@@ -1,4 +1,4 @@
-import { app, globalShortcut, ipcMain } from 'electron';
+import { app, globalShortcut } from 'electron';
 import type {
   GlobalFocusShortcutFailureReason,
   GlobalFocusShortcutStatus,
@@ -256,19 +256,11 @@ export function createElectronGlobalShortcutRegistrar(): GlobalShortcutRegistrar
 /**
  * E2E-only substitute for the OS. `CANOPY_E2E_GLOBAL_SHORTCUT_FLOW=in-use:<accelerator>[,<accelerator>]`
  * makes those chords register as refused (another app holds them); every
- * other chord registers. Specs fire the registered chord by emitting
- * {@link E2E_GLOBAL_FOCUS_SHORTCUT_TRIGGER_CHANNEL} on `ipcMain`.
+ * other chord registers.
  */
 export interface E2eGlobalShortcutFlow {
   inUse: string[];
 }
-
-export interface E2eGlobalShortcutRegistrar extends GlobalShortcutRegistrar {
-  trigger(): void;
-}
-
-export const E2E_GLOBAL_FOCUS_SHORTCUT_TRIGGER_CHANNEL =
-  'e2e:global-focus-shortcut-trigger';
 
 export function parseE2eGlobalShortcutFlow(
   value: string | undefined,
@@ -285,7 +277,7 @@ export function parseE2eGlobalShortcutFlow(
 
 export function createE2eGlobalShortcutRegistrar(
   flow: E2eGlobalShortcutFlow,
-): E2eGlobalShortcutRegistrar {
+): GlobalShortcutRegistrar {
   const registered = new Map<string, () => void>();
   const canonical = (accelerator: string): string =>
     normalizeAccelerator(accelerator) ?? accelerator;
@@ -298,9 +290,6 @@ export function createE2eGlobalShortcutRegistrar(
     },
     unregister(accelerator): void {
       registered.delete(canonical(accelerator));
-    },
-    trigger(): void {
-      for (const callback of Array.from(registered.values())) callback();
     },
   };
 }
@@ -341,10 +330,10 @@ export type InitializeGlobalFocusShortcutOptions = Omit<
 
 /**
  * Create the process-lifetime service. Production wraps Electron's
- * `globalShortcut`; the E2E build wraps the in-memory fake and exposes the
- * trigger seam. Idempotent, and first caller wins: a second call returns the
- * live instance and its options (`onTrigger`, `onStatusChanged`, `now`) are
- * ignored, so there must be exactly one initializing call site.
+ * `globalShortcut`; the E2E build wraps the in-memory fake. Idempotent, and
+ * first caller wins: a second call returns the live instance and its options
+ * (`onTrigger`, `onStatusChanged`, `now`) are ignored, so there must be
+ * exactly one initializing call site.
  */
 export function initializeGlobalFocusShortcutService(
   options: InitializeGlobalFocusShortcutOptions,
@@ -353,13 +342,9 @@ export function initializeGlobalFocusShortcutService(
   let registrar = options.registrar;
   if (registrar === undefined) {
     if (isE2eBuild()) {
-      const fake = createE2eGlobalShortcutRegistrar(
+      registrar = createE2eGlobalShortcutRegistrar(
         parseE2eGlobalShortcutFlow(process.env.CANOPY_E2E_GLOBAL_SHORTCUT_FLOW),
       );
-      ipcMain.on(E2E_GLOBAL_FOCUS_SHORTCUT_TRIGGER_CHANNEL, () => {
-        fake.trigger();
-      });
-      registrar = fake;
     } else {
       registrar = createElectronGlobalShortcutRegistrar();
       if (!app.isPackaged) {

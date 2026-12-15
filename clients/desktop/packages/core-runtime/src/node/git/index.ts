@@ -20,18 +20,11 @@ export * from './worker-git-sync-writes';
 export * from './worker-git-remote-get';
 export * from './worker-git-worktree-health';
 export * from './worktree-health';
-export * from './github-credential-lease';
+export type * from './github-credential-lease';
 export * from './worker-git-commit-push';
 export * from './recorded-worker-git-commit-push-host';
 export * from './merge-writes';
 export * from './worker-git-merge';
-export {
-  createWorkerGitLocalMutationHandlers,
-  type WorkerGitLocalMutationName,
-  type WorkerGitLocalMutationPort,
-  type WorkerGitLocalMutationHost,
-  type WorkerGitLocalMutationHandlers,
-} from './worker-git-local-mutations';
 export {
   createWorkerGitRepositoryCreationHandlers,
   type WorkerGitRepositoryCreationName,
@@ -41,5 +34,16 @@ export {
 
 export * from './worktree-writes';
 export * from './worker-git-worktree-writes';
+export * from './git-action-cancellation';
+export * from './worker-git-checkout-writes';
+// These factories have no import-time effects. Keep the daemon composition
+// out of main when it imports only the recorded checkout resolver.
+export { createRepoShadowManager } from './repo-shadow/repo-shadow-manager';
+export {
+  createCoreRepoShadowPinHandlers,
+  createWorkerGitRepoShadowHandlers,
+  type WorkerGitRepoShadowHost,
+} from './repo-shadow/worker-git-repo-shadow';
 export * from './review-fingerprint-reads';
+export * from './worker-activity-file-diff';
 export * from './worker-git-facts';

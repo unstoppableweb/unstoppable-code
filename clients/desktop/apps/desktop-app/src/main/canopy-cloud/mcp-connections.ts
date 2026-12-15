@@ -1,4 +1,8 @@
 import { AccountMcpConnectionError } from '@canopy/execution-engine/types/mcp-servers';
+import {
+  McpScopeAccountsListSchema,
+  type McpScopeClaim,
+} from '@canopy/protocol/canopy-core';
 import { forgetAccountMcpServerAccounts } from '../mcp/account-mcp-server-accounts';
 import {
   ACCOUNT_MCP_CLIENT_CREDENTIALS_REQUIRED,
@@ -61,6 +65,73 @@ export function accountMcpConnectionsChanged(): void {
 }
 
 const CONNECTIONS_PATH = '/api/v1/mcp-connections';
+
+/** Who a credential reads as: one cache, and one fill, per base URL and key. */
+export function credentialOwner(
+  credentials: Pick<CanopyCloudCredentialContext, 'baseUrl' | 'apiKey'>,
+): string {
+  return createHash('sha256')
+    .update(JSON.stringify([credentials.baseUrl, credentials.apiKey]))
+    .digest('hex');
+}
+
+/**
+ * One fetched account list's "All projects" claims (CAN-7661), for the
+ * signed-in Canopy account it names: `claims` to fill from, and
+ * `storedClaims`, every claim whatever its account's state, for the Projects
+ * editor (CAN-8553). `connectionIds` are every listed account, whatever its
+ * state.
+ */
+export interface McpScopeAccountsSnapshot {
+  readonly owner: string;
+  readonly accountId: string;
+  readonly claims: readonly McpScopeClaim[];
+  readonly storedClaims: readonly (McpScopeClaim & {
+    readonly usable: boolean;
+  })[];
+  readonly connectionIds: readonly string[];
+}
+
+let scopeAccountsListener:
+  | ((snapshot: McpScopeAccountsSnapshot | null) => unknown)
+  | undefined;
+
+/** Hands each account list fetched from the cloud to `listener`. */
+export function subscribeMcpScopeAccounts(
+  listener: (snapshot: McpScopeAccountsSnapshot | null) => unknown,
+): void {
+  scopeAccountsListener = listener;
+}
+
+/**
+ * The claims a list response carries for the signed-in account, or null: a
+ * cloud that predates "All projects" sends none, and a list for an account
+ * this credential doesn't name, or doesn't know, is not this account's.
+ */
+export function mcpScopeAccountsSnapshot(
+  payload: unknown,
+  credentials: CanopyCloudCredentialContext,
+  rows: readonly { readonly id: string }[],
+): McpScopeAccountsSnapshot | null {
+  const listed =
+    typeof payload === 'object' &&
+    payload !== null &&
+    'scopeAccounts' in payload
+      ? McpScopeAccountsListSchema.safeParse(payload.scopeAccounts)
+      : undefined;
+  if (!listed?.success || listed.data.accountId !== credentials.account?.id)
+    return null;
+  return {
+    owner: credentialOwner(credentials),
+    accountId: listed.data.accountId,
+    claims: listed.data.claims,
+    // A cloud that sends no stored claims shows the ones it fills from.
+    storedClaims:
+      listed.data.storedClaims ??
+      listed.data.claims.map((claim) => ({ ...claim, usable: true })),
+    connectionIds: rows.map(({ id }) => id),
+  };
+}
 
 async function connectionRequest(
   path: string,
@@ -634,9 +705,7 @@ export async function listAccountMcpConnections(): Promise<
       'missing-api-key',
       'Sign in to use account MCP connections.',
     );
-  const owner = createHash('sha256')
-    .update(JSON.stringify([credentials.baseUrl, credentials.apiKey]))
-    .digest('hex');
+  const owner = credentialOwner(credentials);
   if (cache && cache.owner === owner && cache.expiresAt > Date.now())
     return structuredClone(cache.rows);
   if (pending?.owner === owner) return structuredClone(await pending.promise);
@@ -666,8 +735,14 @@ export async function listAccountMcpConnections(): Promise<
     )
       throw new AccountMcpConnectionError('account-changed');
     const rows = payload.connections.map(projectConnection);
-    if (generation === startedGeneration)
+    // A list a change made stale, such as a claim ended meanwhile, is
+    // neither kept nor handed on: a newer read follows.
+    if (generation === startedGeneration) {
       cache = { owner, rows, expiresAt: Date.now() + 60_000 };
+      scopeAccountsListener?.(
+        mcpScopeAccountsSnapshot(payload, credentials, rows),
+      );
+    }
     return rows;
   })();
   pending = { owner, promise };
@@ -698,10 +773,7 @@ export async function getCachedAccountMcpConnection(
 ): Promise<AccountMcpConnection | undefined> {
   if (!cache || cache.expiresAt <= Date.now()) return undefined;
   try {
-    const credentials = await resolveCanopyCloudCredentialContext();
-    const owner = createHash('sha256')
-      .update(JSON.stringify([credentials.baseUrl, credentials.apiKey]))
-      .digest('hex');
+    const owner = credentialOwner(await resolveCanopyCloudCredentialContext());
     return cache?.owner === owner
       ? structuredClone(matchConnection(cache.rows, target))
       : undefined;

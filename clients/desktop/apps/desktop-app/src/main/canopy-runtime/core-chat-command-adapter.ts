@@ -1,3 +1,4 @@
+import type { ChatLifecycleInstruction as LifecycleOperation } from '@canopy/desktop-shared/node/agent-host-route/chat-lifecycle';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { lstat, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -44,7 +45,7 @@ import {
   canopyCapabilityUnavailableError,
   canopyPermissionDeniedError,
   canopyUnavailableError,
-} from '@canopy/core-runtime';
+} from '@canopy/core-runtime/runtime/errors';
 import { validateChatCommandRequest } from '../ipc/chat-state';
 import { validateId } from '../lib/validation';
 import { assertNewChatIdsWithinCap } from '../lib/new-id-cap';
@@ -54,6 +55,7 @@ import type { DesktopInstructionDefinitions } from './desktop-instruction-defini
 import { ChatCommandKeyFingerprints } from './chat-command-key-fingerprints';
 import {
   CHAT_MESSAGE_COMMAND_ROUTES,
+  isPortableTerminalPrompt,
   withLegacyChatMessageCommand,
 } from './core-chat-message-command-adapter';
 import { INPUT_DELIVERY_ACTION_ROUTE } from './core-chat-input-delivery-route';
@@ -64,6 +66,7 @@ interface ChatFileRef {
 }
 
 interface ChatCommandCapture {
+  archiveHost?: 'daemon' | 'in_process';
   request: ChatCommandRequest;
   executionOptions?: ChatCommandExecutionOptions;
   fileRef?: ChatFileRef;
@@ -71,9 +74,146 @@ interface ChatCommandCapture {
   releaseAdmission?: () => void;
   /** Run a plan, thinking or speed patch through the settings host. */
   throughSettingsHost?: boolean;
+  /**
+   * The command goes to core-daemon (CAN-9199 S28): Electron main is not its
+   * writer, so no shutdown or outage path may commit it through the port.
+   */
+  daemonRouted?: boolean;
 }
 
 const commandCapture = new AsyncLocalStorage<ChatCommandCapture>();
+
+/** Only the archive IPC command whose manifest was just verified may use that decision. */
+export function capturedArchiveHost(params: {
+  commandId: string;
+  projectId: string;
+  worktreeId: string;
+}): ChatCommandCapture['archiveHost'] {
+  const capture = commandCapture.getStore();
+  if (!capture?.archiveHost) return undefined;
+  const { request } = capture;
+  if (
+    request.commandId !== params.commandId ||
+    request.projectId !== params.projectId ||
+    request.worktreeId !== params.worktreeId
+  )
+    return undefined;
+  switch (request.command.type) {
+    case 'chat.restore_archive':
+    case 'chat.mark_archive_read':
+    case 'chat.mark_all_archives_read':
+      return capture.archiveHost;
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Whether the legacy command this call runs for carries main-only effects:
+ * trusted execution options (another computer's pairing, a create's
+ * preparation, provider checks) or the settings host (CAN-9199 S28). The
+ * daemon chat lifecycle route keeps such a command in process.
+ */
+export function capturedChatCommandRunsInMain(): boolean {
+  const capture = commandCapture.getStore();
+  if (!capture) return false;
+  return (
+    capture.throughSettingsHost === true ||
+    (capture.executionOptions !== undefined &&
+      Object.keys(capture.executionOptions).length > 0)
+  );
+}
+
+export function assertChatCommandMayRunInMain(
+  required = commandCapture.getStore()?.daemonRouted,
+): void {
+  if (required)
+    throw new CanopyOperationError({
+      kind: 'failed_precondition',
+      message: 'The selected chat route is no longer available.',
+      retry: { kind: 'never' },
+    });
+}
+
+/** Marks the legacy command this call runs for as sent to core-daemon. */
+export function markCapturedChatCommandDaemonRouted(): void {
+  const capture = commandCapture.getStore();
+  if (capture) capture.daemonRouted = true;
+}
+
+/** Whether a lifecycle instruction with these params goes to core-daemon. */
+export type ChatLifecycleDaemonProbe = (
+  instruction: LifecycleOperation,
+  params: unknown,
+  caller?: CanopyCallerDescriptor,
+) => boolean;
+
+let installedLifecycleDaemonProbe: ChatLifecycleDaemonProbe | null = null;
+
+/** Installed by the desktop runtime with its chat lifecycle route (CAN-9199 S28). */
+export function setChatLifecycleDaemonProbe(
+  probe: ChatLifecycleDaemonProbe | null,
+): void {
+  installedLifecycleDaemonProbe = probe;
+}
+
+/**
+ * Whether this legacy command would go to core-daemon: a create or update
+ * the installed route sends there, without trusted execution options, the
+ * settings host or a host file path.
+ */
+function legacyCommandRoutesToDaemon(
+  request: ChatCommandRequest,
+  options: DispatchChatCommandOptions,
+): boolean {
+  const route = CHAT_COMMAND_ROUTES[request.command.type];
+  const probe = installedLifecycleDaemonProbe;
+  if (
+    !probe ||
+    !route ||
+    (route.instruction !== 'core.chat.create' &&
+      route.instruction !== 'core.chat.update' &&
+      route.instruction !== 'core.chat.archive' &&
+      route.instruction !== 'core.chat.fork') ||
+    options.throughSettingsHost === true ||
+    (options.executionOptions !== undefined &&
+      Object.keys(options.executionOptions).length > 0) ||
+    commandFilePath(request.command) !== undefined
+  )
+    return false;
+  return probe(
+    route.instruction,
+    route.toParams(request.command, request),
+    options.caller,
+  );
+}
+
+/**
+ * CAN-9199 CQ-1: a command the daemon chat state port may send to core-daemon
+ * whole. The queue instructions and the input delivery action carry every
+ * field they need. A send qualifies only as a portable terminal prompt: the
+ * daemon messaging route still refuses any other send as carrying host state,
+ * so it never drops attachments, file references or trusted agent-send
+ * fields on the way. Anything else refuses rather than run against main's
+ * chat state.
+ */
+function isDaemonOnlyPortableCommand(request: ChatCommandRequest): boolean {
+  const operation =
+    CHAT_MESSAGE_COMMAND_ROUTES[request.command.type]?.instruction ??
+    CHAT_COMMAND_ROUTES[request.command.type]?.instruction;
+  switch (operation) {
+    case 'core.chat.queue.entry.cancel':
+    case 'core.chat.queue.entry.update':
+    case 'core.chat.queue.entry.force':
+    case 'core.chat.inputDelivery.action':
+      return true;
+    case 'core.chat.message.send':
+      return isPortableTerminalPrompt(request);
+    default:
+      return false;
+  }
+}
+
 const commandAdmission = new Map<string, Promise<void>>();
 let outOfRootPathFallthroughs = 0;
 let unavailableFileRootsFallthroughs = 0;
@@ -424,6 +564,9 @@ export function runCapturedChatCommand(
 }
 
 export interface DispatchChatCommandOptions {
+  daemonOnly?: boolean;
+  /** The archive command and its companion read must share a host. */
+  archiveHost?: ChatCommandCapture['archiveHost'];
   port: ChatStateCommandPort;
   executionOptions?: ChatCommandExecutionOptions;
   /**
@@ -452,6 +595,7 @@ export function createChatCommandDispatchOptions(
 ): DispatchChatCommandOptions {
   return {
     port,
+    daemonOnly: dispatcher.daemonChatStatePort === port,
     caller,
     isShuttingDown: () => dispatcher.isShuttingDown(),
     instruction: (name, params, options): Promise<unknown> => {
@@ -523,19 +667,65 @@ export function createChatCommandDispatchOptions(
   };
 }
 
+/** A prepared raw request to validate and dispatch, or its answer as is. */
+export type ChatCommandPrepared =
+  | { request: unknown }
+  | { result: ChatCommandResult };
+
+/**
+ * Prepares a raw request inside its scope's admission, before it is
+ * validated: a browser's root-relative mentions resolve on disk there
+ * (CAN-8398 R-a), so a later command to the worktree waits its turn.
+ */
+export interface ChatCommandPreparation {
+  projectId: string;
+  worktreeId: string;
+  run: () => Promise<ChatCommandPrepared>;
+}
+
 export async function dispatchChatCommandForLegacyIpc(
   request: unknown,
   options: DispatchChatCommandOptions,
+  preparation?: ChatCommandPreparation,
 ): Promise<ChatCommandResult> {
-  const validated = validateChatCommandRequest(request);
-  return dispatchTrustedChatCommand(validated, options);
+  if (!preparation)
+    return dispatchTrustedChatCommand(
+      validateChatCommandRequest(request),
+      options,
+    );
+  return withChatCommandAdmission(
+    preparation.projectId,
+    preparation.worktreeId,
+    async (release) => {
+      const prepared = await preparation.run();
+      return 'result' in prepared
+        ? prepared.result
+        : dispatchAdmittedChatCommand(
+            validateChatCommandRequest(prepared.request),
+            options,
+            release,
+          );
+    },
+  );
 }
 
 export async function dispatchTrustedChatCommand(
   request: ChatCommandRequest,
   options: DispatchChatCommandOptions,
 ): Promise<ChatCommandResult> {
-  const scope = JSON.stringify([request.projectId, request.worktreeId]);
+  return withChatCommandAdmission(
+    request.projectId,
+    request.worktreeId,
+    (release) => dispatchAdmittedChatCommand(request, options, release),
+  );
+}
+
+async function withChatCommandAdmission(
+  projectId: string,
+  worktreeId: string,
+  run: (release: () => void) => Promise<ChatCommandResult>,
+): Promise<ChatCommandResult> {
+  const scope = JSON.stringify([projectId, worktreeId]);
   const previous = commandAdmission.get(scope);
   let release = (): void => undefined;
   const admitted = new Promise<void>((resolve) => {
@@ -544,7 +734,7 @@ export async function dispatchTrustedChatCommand(
   commandAdmission.set(scope, admitted);
   try {
     if (previous) await previous;
-    return await dispatchAdmittedChatCommand(request, options, release);
+    return await run(release);
   } finally {
     release();
     if (commandAdmission.get(scope) === admitted)
@@ -562,13 +752,34 @@ async function dispatchAdmittedChatCommand(
 ): Promise<ChatCommandResult> {
   assertNewChatIdsWithinCap(request.command);
   const commandPort = (): Promise<ChatCommandResult> => {
+    // A daemon port is itself a dispatcher client. Never re-enter admission
+    // through the compatibility fallback (even during shutdown).
+    if (options.daemonOnly) throw canopyCapabilityUnavailableError();
     const result = options.executionOptions
       ? options.port.command(request, options.executionOptions)
       : options.port.command(request);
     releaseAdmission();
     return result;
   };
-  if (options.isShuttingDown?.()) return commandPort();
+  // A daemon-routed command never falls back to this port, even at quit.
+  const { archiveHost } = options;
+  const probe = (): boolean => legacyCommandRoutesToDaemon(request, options);
+  const daemonRouted = archiveHost
+    ? commandCapture.run({ request, archiveHost }, probe)
+    : probe();
+  if (options.daemonOnly) {
+    if (
+      request.origin === 'portal' ||
+      options.executionOptions !== undefined ||
+      options.throughSettingsHost ||
+      (!daemonRouted && !isDaemonOnlyPortableCommand(request))
+    ) {
+      throw canopyCapabilityUnavailableError();
+    }
+  }
+  if (!daemonRouted && archiveHost === 'daemon')
+    assertChatCommandMayRunInMain(true);
+  if (options.isShuttingDown?.() && !daemonRouted) return commandPort();
   const messageRoute = CHAT_MESSAGE_COMMAND_ROUTES[request.command.type];
   if (messageRoute) {
     const params = messageRoute.toParams(request.command, request);
@@ -626,16 +837,19 @@ async function dispatchAdmittedChatCommand(
   }
   const capture: ChatCommandCapture = {
     request,
+    archiveHost,
     fileRef,
     releaseAdmission,
     executionOptions: options.executionOptions,
     ...(options.throughSettingsHost === true
       ? { throughSettingsHost: true }
       : {}),
+    ...(daemonRouted ? { daemonRouted: true } : {}),
   };
   try {
     return await commandCapture.run(capture, async () => {
-      if (options.isShuttingDown?.()) return commandPort();
+      if (options.isShuttingDown?.() && capture.daemonRouted !== true)
+        return commandPort();
       const params = commandRoute.toParams(request.command, request);
       const schema =
         commandRoute.instruction === 'core.chat.create'
@@ -668,7 +882,9 @@ async function dispatchAdmittedChatCommand(
     });
   } catch (error) {
     if (
+      !options.daemonOnly &&
       options.isShuttingDown?.() &&
+      capture.daemonRouted !== true &&
       error instanceof CanopyOperationError &&
       (error.payload.kind === 'unavailable' ||
         error.payload.kind === 'cancelled')

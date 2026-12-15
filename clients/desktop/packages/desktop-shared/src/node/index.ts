@@ -12,9 +12,8 @@ export * from './lib/packaged-module-loader';
 export * from '@canopy/execution-engine/node/lib/windows-process';
 export * from './lib/canopy-json';
 export * from './git-request-context';
-export * from './code-graph';
 export * from '@canopy/execution-engine/node/codex-runtime';
-export * from './ai-gateway-model-catalog';
+export * from '@canopy/core-runtime/node/model-gateway-catalog/cache';
 export * from './model-harnesses';
 export * from './ollama';
 

@@ -6,7 +6,11 @@ import {
   type GitExecutableInstallProgress,
 } from '@canopy/desktop-shared/types';
 import type { WorkerGitDispatcher } from '../canopy-runtime/worker-git-adapter';
-import { getGitExecutableStatus } from '../canopy-runtime/worker-git-dispatch';
+import {
+  getGitExecutableStatus,
+  windowGitReadRouting,
+} from '../canopy-runtime/worker-git-dispatch';
+import type { DaemonGitRoute } from '../canopy-runtime/daemon-git-route';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import {
   detectGitExecutable,
@@ -14,11 +18,30 @@ import {
   getGitExecutablePlatformStatus,
   installGitWithWinget,
   installGitWithXcode,
-  setCachedGitExecutablePath,
-  validateGitExecutable,
+  selectGitExecutableInOrder,
 } from '../lib/git-executable';
+import { CanopyOperationError } from '@canopy/core-runtime';
+import type { DaemonGitExecutableSelect } from '../canopy-runtime/daemon-git-executable-select-route';
 import { registerIpcHandler } from './register';
 import { sendToWebContents } from '../lib/web-contents-send';
+
+// The route loads with its daemon modules on the first Browse only.
+const selectGitExecutableInDaemon: DaemonGitExecutableSelect = async (
+  candidate,
+  signal,
+) =>
+  (
+    await import('../canopy-runtime/daemon-git-executable-select-route')
+  ).selectGitExecutableInDaemon(candidate, signal);
+
+/** The daemon's refusal of the chosen file itself (CAN-9912). */
+function isRejection(error: unknown): error is CanopyOperationError {
+  return (
+    error instanceof CanopyOperationError &&
+    error.payload.kind === 'invalid_argument' &&
+    error.payload.code === 'core.config.gitExecutable.rejected'
+  );
+}
 
 function sendInstallProgress(
   getWindow: () => BrowserWindow | null,
@@ -40,20 +63,33 @@ export function registerGitExecutableHandlers(
   runtime: {
     dispatcher: WorkerGitDispatcher;
     resolveCaller: DesktopIpcCallerResolver;
+    daemonGitRoute?: () => DaemonGitRoute;
+    /** Test seam; production sends Browse's choice to the daemon. */
+    selectGitExecutable?: DaemonGitExecutableSelect;
   },
 ): void {
-  // worker.git.executable.get; Browse, the installers and spawn-time
-  // resolution keep the direct detection (CAN-5137).
+  const selectGitExecutable =
+    runtime.selectGitExecutable ?? selectGitExecutableInDaemon;
+  // worker.git.executable.get, from the daemon for a local window (CAN-9905);
+  // the installers and spawn-time resolution keep the direct detection
+  // (CAN-5137), as UI and main's own spawns. Browse shows the dialog here and
+  // the daemon validates and saves the choice (CAN-9912).
   registerIpcHandler(IPC_CHANNELS.gitExecutableStatus, async (event) =>
-    getGitExecutableStatus(runtime.dispatcher, runtime.resolveCaller(event), {
-      recheck: false,
-    }),
+    getGitExecutableStatus(
+      runtime.dispatcher,
+      runtime.resolveCaller(event),
+      { recheck: false },
+      windowGitReadRouting(runtime.daemonGitRoute?.(), event.sender),
+    ),
   );
 
   registerIpcHandler(IPC_CHANNELS.gitExecutableRedetect, async (event) =>
-    getGitExecutableStatus(runtime.dispatcher, runtime.resolveCaller(event), {
-      recheck: true,
-    }),
+    getGitExecutableStatus(
+      runtime.dispatcher,
+      runtime.resolveCaller(event),
+      { recheck: true },
+      windowGitReadRouting(runtime.daemonGitRoute?.(), event.sender),
+    ),
   );
 
   registerIpcHandler(IPC_CHANNELS.gitExecutableBrowse, async (event) => {
@@ -76,8 +112,10 @@ export function registerGitExecutableHandlers(
     const selected = result.filePaths[0];
     const winget = await detectWinget();
     try {
-      const validated = await validateGitExecutable(selected);
-      await setCachedGitExecutablePath(validated.path);
+      // No fallback: an outage or a daemon that can't save rejects, typed.
+      const validated = await selectGitExecutableInOrder(() =>
+        selectGitExecutable(selected),
+      );
       return {
         ...getGitExecutablePlatformStatus(),
         ready: true,
@@ -88,6 +126,7 @@ export function registerGitExecutableHandlers(
         checkedAt: new Date().toISOString(),
       };
     } catch (error) {
+      if (!isRejection(error)) throw error;
       return {
         ...getGitExecutablePlatformStatus(),
         ready: false,
@@ -96,7 +135,7 @@ export function registerGitExecutableHandlers(
         source: 'not-found' as const,
         wingetAvailable: winget.available,
         checkedAt: new Date().toISOString(),
-        error: error instanceof Error ? error.message : String(error),
+        error: error.payload.message,
       };
     }
   });

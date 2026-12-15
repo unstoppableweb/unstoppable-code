@@ -1,14 +1,14 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { AgentFailureClassification } from '@canopy/execution-engine/types/agent-failures';
-import type { TransientAgentRetryOptions } from '@canopy/execution-engine/agent-failures';
 import type { AccountProxyStatus } from '@canopy/desktop-shared/types/account-proxy';
 import { accountProxyNoUsableAccountsMessage } from '@canopy/desktop-shared/lib/account-proxy';
 import { getAccountProxyStatus } from './service';
 import { canResumeAccountProxyChat } from './quota-recovery';
 
-export type AccountProxyQuotaWait = NonNullable<
-  TransientAgentRetryOptions<unknown>['waitForQuotaRecovery']
->;
+export type AccountProxyQuotaWait = (
+  failure: Pick<AgentFailureClassification, 'resets_at'>,
+  signal?: AbortSignal,
+) => Promise<void>;
 let shutdown = new AbortController();
 
 export function stopAccountProxyQuotaWaits(): void {

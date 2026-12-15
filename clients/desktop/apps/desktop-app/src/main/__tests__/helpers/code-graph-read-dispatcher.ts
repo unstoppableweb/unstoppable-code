@@ -1,11 +1,17 @@
 import { createCanopyDispatcher } from '@canopy/core-runtime';
+import { WORKER_CODE_GRAPH_READ_QUERY_DEFINITIONS } from '@canopy/protocol/canopy-core';
 import {
-  WORKER_CODE_GRAPH_READ_QUERY_DEFINITIONS,
-  WORKER_CODE_GRAPH_WRITE_INSTRUCTION_DEFINITIONS,
-} from '@canopy/protocol/canopy-core';
-import type { WorkerCodeGraphReadHandlers } from '@canopy/core-runtime/node/code-graph';
-import { createWorkerCodeGraphReadAdapter } from '../../canopy-runtime/worker-code-graph-read-adapter';
+  createWorkerCodeGraphReadAdapter,
+  type DesktopCodeGraphReadHandlers,
+} from '../../canopy-runtime/worker-code-graph-read-adapter';
 import { setCodeGraphReadDispatcherForTests } from '../../code-graph/graph-reads';
+
+// Snapshot export and import are core-daemon's alone (CAN-9905).
+const {
+  'worker.codeGraph.snapshot.export': snapshotExport,
+  ...DESKTOP_CODE_GRAPH_READ_QUERY_DEFINITIONS
+} = WORKER_CODE_GRAPH_READ_QUERY_DEFINITIONS;
+void snapshotExport;
 
 /**
  * Routes Electron main's code-graph reads through a dispatcher over the real
@@ -13,13 +19,13 @@ import { setCodeGraphReadDispatcherForTests } from '../../code-graph/graph-reads
  * without composing the whole runtime. Returns the uninstall.
  */
 export function installCodeGraphReadDispatcherForTests(
-  adapter: WorkerCodeGraphReadHandlers = createWorkerCodeGraphReadAdapter(),
+  adapter: DesktopCodeGraphReadHandlers = createWorkerCodeGraphReadAdapter(),
 ): () => void {
   const dispatcher = createCanopyDispatcher({
     profile: 'worker',
     definitions: {
-      queries: WORKER_CODE_GRAPH_READ_QUERY_DEFINITIONS,
-      instructions: WORKER_CODE_GRAPH_WRITE_INSTRUCTION_DEFINITIONS,
+      queries: DESKTOP_CODE_GRAPH_READ_QUERY_DEFINITIONS,
+      instructions: {},
       streams: {},
     },
     handlers: {

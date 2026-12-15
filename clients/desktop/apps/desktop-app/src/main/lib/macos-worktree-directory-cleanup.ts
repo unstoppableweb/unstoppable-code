@@ -12,11 +12,13 @@ import { randomUUID } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
   getOrphanedWorktreeCleanupFilePath,
-  getWorkspaceWorktreeDir,
-  getWorkspaceWorktreeRepoDir,
+  getWorkspaceDir,
   getWorkspaceWorktreesRootDir,
 } from './paths';
+import { isWorktreeCheckoutRootDir } from '@canopy/core-runtime/node/workspace/worktree-checkout-location';
+import { worktreeCheckoutName } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { validateId } from './validation';
+import { loadWorkspaceWorktreeCheckoutRoot } from './workspace-persistence';
 import { getWorktreeDeleteTimeoutMs } from './worktree-delete-config';
 
 const ORPHANED_WORKTREE_CLEANUP_VERSION = 1;
@@ -80,13 +82,16 @@ function isCleanupEntry(value: unknown): value is OrphanedWorktreeCleanupEntry {
  * Resolve and validate the only path the macOS native fallback may remove.
  * The candidate must exactly equal either the top-level directory derived from
  * the validated workspace/worktree ids or, when repoId is provided, that
- * repository's exact nested worktree directory.
+ * repository's exact nested worktree directory. `checkoutsRoot` is the
+ * workspace's checkout root directory, by default the one its manifest
+ * records.
  */
 export function resolveExactWorktreeDirectoryTarget(
   workspaceId: string,
   worktreeId: string,
   candidatePath: string,
   repoId?: string,
+  checkoutsRoot: string = getWorkspaceWorktreesRootDir(workspaceId),
 ): string {
   validateId(workspaceId, 'workspaceId');
   validateId(worktreeId, 'worktreeId');
@@ -94,15 +99,15 @@ export function resolveExactWorktreeDirectoryTarget(
     validateId(repoId, 'repoId');
   }
 
+  const worktreeDir = join(
+    checkoutsRoot,
+    worktreeCheckoutName(workspaceId, worktreeId),
+  );
   const expectedParent = resolve(
-    repoId === undefined
-      ? getWorkspaceWorktreesRootDir(workspaceId)
-      : join(getWorkspaceWorktreeDir(workspaceId, worktreeId), 'repos'),
+    repoId === undefined ? checkoutsRoot : join(worktreeDir, 'repos'),
   );
   const expectedPath = resolve(
-    repoId === undefined
-      ? getWorkspaceWorktreeDir(workspaceId, worktreeId)
-      : getWorkspaceWorktreeRepoDir(workspaceId, worktreeId, repoId),
+    repoId === undefined ? worktreeDir : join(worktreeDir, 'repos', repoId),
   );
   const expectedName = repoId ?? worktreeId;
   const resolvedCandidate = resolve(candidatePath);
@@ -127,12 +132,14 @@ function resolveWorktreeCleanupTarget(
   worktreePath: string,
   cleanupPath?: string,
   repoId?: string,
+  checkoutsRoot?: string,
 ): string {
   const exactWorktreePath = resolveExactWorktreeDirectoryTarget(
     workspaceId,
     worktreeId,
     worktreePath,
     repoId,
+    checkoutsRoot,
   );
   if (cleanupPath === undefined) {
     return exactWorktreePath;
@@ -463,11 +470,19 @@ export async function queueOrphanedMacosWorktreeDirectory(options: {
   if (process.platform !== 'darwin') {
     return;
   }
+  // When the manifest can't name the checkout root, validate against the
+  // root the candidate path sits in, as the sweep does.
+  const checkoutsRoot = (await loadWorkspaceWorktreeCheckoutRoot(
+    options.workspaceId,
+  ))
+    ? undefined
+    : queuedCheckoutsRoot(options);
   const worktreePath = resolveExactWorktreeDirectoryTarget(
     options.workspaceId,
     options.worktreeId,
     options.worktreePath,
     options.repoId,
+    checkoutsRoot,
   );
   const cleanupPath = resolveWorktreeCleanupTarget(
     options.workspaceId,
@@ -475,6 +490,7 @@ export async function queueOrphanedMacosWorktreeDirectory(options: {
     worktreePath,
     options.cleanupPath,
     options.repoId,
+    checkoutsRoot,
   );
   let directoryIdentity: { device: number; inode: number };
   try {
@@ -506,6 +522,27 @@ export async function queueOrphanedMacosWorktreeDirectory(options: {
   });
 }
 
+/**
+ * The checkout root directory a queued entry's path sits in, when it is one
+ * of the workspace's app-owned checkout roots.
+ */
+function queuedCheckoutsRoot(
+  entry: Pick<
+    OrphanedWorktreeCleanupEntry,
+    'workspaceId' | 'worktreePath' | 'repoId'
+  >,
+): string | undefined {
+  const worktreeDir =
+    entry.repoId === undefined
+      ? entry.worktreePath
+      : dirname(dirname(entry.worktreePath));
+  const root = dirname(resolve(worktreeDir));
+  return dirname(root) === resolve(getWorkspaceDir(entry.workspaceId)) &&
+    isWorktreeCheckoutRootDir(basename(root))
+    ? root
+    : undefined;
+}
+
 export async function sweepOrphanedMacosWorktreeDirectories(): Promise<void> {
   if (process.platform !== 'darwin') {
     return;
@@ -516,12 +553,16 @@ export async function sweepOrphanedMacosWorktreeDirectories(): Promise<void> {
 
     for (const entry of file.entries) {
       try {
+        // The sweep runs at startup, possibly after the project was
+        // deleted, so it validates against the checkout root the entry was
+        // queued under rather than the project's manifest.
         const cleanupPath = resolveWorktreeCleanupTarget(
           entry.workspaceId,
           entry.worktreeId,
           entry.worktreePath,
           entry.cleanupPath,
           entry.repoId,
+          queuedCheckoutsRoot(entry),
         );
         let stats: Awaited<ReturnType<typeof lstat>>;
         try {

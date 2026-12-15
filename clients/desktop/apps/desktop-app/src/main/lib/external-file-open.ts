@@ -5,10 +5,7 @@ import {
   getAuthorizedFileRoots,
   type AuthorizedFileRoots,
 } from './authorized-file-open';
-import {
-  assertPathOutsideSharedContainerReplicas,
-  assertWritableScope,
-} from './read-only-scope';
+import { assertWritableScope } from './read-only-scope';
 import { validateAbsolutePath, validateId } from './validation';
 
 /** Fails unless this computer would open the file in its default app. */
@@ -17,7 +14,6 @@ export async function assertExternalFileOpenAllowed(
 ): Promise<void> {
   if (request.projectId) assertWritableScope(request.projectId);
   validateAbsolutePath(request.absolutePath, 'absolutePath');
-  await assertPathOutsideSharedContainerReplicas(request.absolutePath);
   // CAN-8244 phase 01f2: workflow assistant storage is not opened, except a
   // provider home for its scope's pinned owner.
   await assertWorkflowDataPathReadable(

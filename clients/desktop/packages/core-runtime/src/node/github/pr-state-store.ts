@@ -3,16 +3,28 @@
 // resolved: it must be absolute, carry no '..' segment, sit in a state
 // directory the host recognises, and reach it through no symbolic link from
 // the state directory down. Refusals never name the path.
+import { lstat, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import {
-  lstat,
-  mkdir,
-  realpath,
-  rename,
-  rm,
-  writeFile,
-} from 'node:fs/promises';
-import { dirname, isAbsolute, resolve, sep } from 'node:path';
+  renameReplacing,
+  type RenameReplacingOptions,
+} from '../rename-replacing';
 import { isErrnoException } from '../w5/maintenance-guards';
+
+/** Canonical read-only snapshot paths under a worktree's GitHub PR state directory. */
+export function githubPrStateSnapshotPaths(
+  worktreeDataDir: string,
+  repoStorageKey: string,
+): {
+  readonly currentSnapshotPath: string;
+  readonly previousSnapshotPath: string;
+} {
+  const prDir = join(worktreeDataDir, 'github-pr', repoStorageKey);
+  return {
+    currentSnapshotPath: join(prDir, 'current.json'),
+    previousSnapshotPath: join(prDir, 'previous.json'),
+  };
+}
 
 export type GitHubPrStateWriteOp = 'mkdir' | 'writeFile' | 'rename' | 'rm';
 
@@ -46,6 +58,12 @@ export interface GitHubPrStateWriterOptions {
   /** True only for a directory the host resolves as a PR state directory. */
   readonly isStateDir: (directory: string) => boolean;
   readonly onWrite?: (write: GitHubPrStateWrite) => void;
+  /** Host platform. Only `win32` retries transient rename errors. */
+  readonly platform?: RenameReplacingOptions['platform'];
+  /** Optional rename override for tests. */
+  readonly rename?: RenameReplacingOptions['rename'];
+  /** Optional retry backoff delay override for tests. */
+  readonly sleep?: RenameReplacingOptions['sleep'];
 }
 
 function ancestorsOrSelf(path: string): string[] {
@@ -139,7 +157,11 @@ export function createGitHubPrStateWriter(
     async rename(from, to) {
       const source = await admit('rename', from, false);
       const target = await admit('rename', to, false);
-      await rename(source, target);
+      await renameReplacing(source, target, {
+        platform: options.platform ?? null,
+        rename: options.rename,
+        sleep: options.sleep,
+      });
       record('rename', target);
     },
     async rm(path, rmOptions) {

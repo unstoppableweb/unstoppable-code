@@ -359,8 +359,8 @@ export function CommandPalette({
     return sections;
   }, [hostedLayout]);
 
-  // The hosted account pages, with the rail's flag gating (Integrations is
-  // always listed on desktop), and the Organizations list. A page whose name
+  // The hosted account pages, with the rail's flag gating (Git is always
+  // listed on desktop), and the Organizations list. A page whose name
   // a local section above already carries (Notifications) stays one entry.
   const accountPageEntries = useMemo((): AccountOrganizationPageEntry[] => {
     if (!hostedLayout) return [];
@@ -372,6 +372,7 @@ export function CommandPalette({
         billingEnabled,
         digestsEnabled,
         integrationsEnabled: true,
+        gitEnabled: true,
       },
     ).flatMap((item) =>
       // External agents is a hosted web page, not a settings route.

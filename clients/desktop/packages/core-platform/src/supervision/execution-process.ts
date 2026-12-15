@@ -6,10 +6,8 @@ import {
 import { statSync } from 'node:fs';
 import { connect as netConnect } from 'node:net';
 import type { Duplex, Readable, Writable } from 'node:stream';
-import {
-  spawnFailureDetails,
-  type SpawnFailureDetails,
-} from '@canopy/core-runtime';
+import { spawnFailureDetails } from '@canopy/core-runtime/runtime/errors';
+import { type SpawnFailureDetails } from '@canopy/core-runtime';
 import type {
   PlatformExecutionInput,
   PlatformExecutionOutcome,
@@ -20,7 +18,7 @@ import type {
   PlatformOperatingSystem,
   PlatformStopMode,
 } from '@canopy/core-runtime';
-import { candidatesIn } from '../git-read/resolve';
+import { candidatesIn } from '../git-read/candidates';
 import { createChildServices } from './child';
 import {
   bounded,

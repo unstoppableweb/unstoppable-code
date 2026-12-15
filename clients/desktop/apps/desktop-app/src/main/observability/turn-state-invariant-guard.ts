@@ -4,7 +4,7 @@
  * belong to its one running turn. A violation is reported once per chat and
  * invariant, and never changes the commit.
  */
-import { buildChatSessionKey } from '../agents/session-key';
+import { buildChatSessionKey } from '@canopy/core-runtime/node/agent/session';
 import type {
   ChatTurnStateChange,
   ChatTurnStateCommit,

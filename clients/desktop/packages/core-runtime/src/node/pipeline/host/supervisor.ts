@@ -20,6 +20,8 @@ import {
   type WorkerPipelineExecutionView,
   type WorkerPipelineHostLaunch,
   type WorkerPipelineHostRequest,
+  type WorkerPipelineMatrixJobRetryParams,
+  type WorkerPipelineMatrixVariantCancelParams,
   type WorkerPipelineOwnerResult,
   type WorkerPipelineOwnerValues,
   type WorkerPipelinePortableLaunch,
@@ -29,7 +31,10 @@ import {
   type WorkerPipelineSurvivalAssessment,
 } from '@canopy/protocol/canopy-core';
 
-import type { SpawnFailureDetails } from '../../../runtime/errors';
+import {
+  canopyUnavailableError,
+  type SpawnFailureDetails,
+} from '../../../runtime/errors';
 import type { RedeemedExecutionSecrets } from '../../execution-secrets';
 import {
   PipelineHostUnavailableError,
@@ -328,6 +333,37 @@ const UNDELIVERED_NOTIFICATIONS_MAX = 32;
 /** How long they are kept once the run pauses or ends. */
 const UNDELIVERED_NOTIFICATIONS_TTL_MS = 60_000;
 const OWNER_ABSENT_PAUSE_MS = 10_000;
+
+/** Resolves once `pending` settles, or rejects as soon as `signal` aborts. */
+function settledUnlessAborted(
+  pending: Promise<unknown>,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  if (!signal) return pending.then(() => undefined);
+  return new Promise((resolve, reject) => {
+    const aborted = (): void => {
+      reject(new Error('The owner checkpoint call ended.'));
+    };
+    if (signal.aborted) {
+      aborted();
+      return;
+    }
+    signal.addEventListener('abort', aborted, { once: true });
+    pending.then(
+      () => {
+        signal.removeEventListener('abort', aborted);
+        resolve();
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', aborted);
+        reject(
+          error instanceof Error ? error : new Error('An admission failed.'),
+        );
+      },
+    );
+  });
+}
+
 /**
  * How long before an owner request's deadline a remote owner's silence
  * pauses the run: the host fails the step at the deadline itself.
@@ -586,6 +622,75 @@ function hasSecretBindings(request: PipelineControlRequest): boolean {
 }
 
 /** The execution a control runs: a start over runs a new one. */
+/**
+ * What a recovery control brings (CAN-9910 S3): the execution secrets its
+ * owner redeemed for that control only, and the run's current public
+ * environment; absent when the control brings none.
+ */
+export type ControlSecretEnv =
+  | {
+      readonly secretEnv: Readonly<Record<string, string>>;
+      readonly env?: Readonly<Record<string, string>>;
+      readonly codexEnvironment?: {
+        readonly environment: Readonly<Record<string, string>>;
+        readonly logicalWorkspaceEnvironmentId: string;
+      };
+      readonly holdPaused?: true;
+    }
+  | undefined;
+
+/**
+ * The launch kept for a run's later controls (CAN-9910 S3): nothing
+ * secret-bearing. Its execution secrets and its Codex app-server profile,
+ * which was resolved with the secrets applied, are dropped; only the fact
+ * that the run has Codex steps remains, so a control brings both again.
+ */
+export function retainedLaunchOf(
+  launch: PipelineHostLaunch,
+): PipelineHostLaunch {
+  const { codexEnvironment, ...rest } = launch.launch;
+  return {
+    ...launch,
+    launch: {
+      ...rest,
+      secretEnv: {},
+      ...(codexEnvironment && {
+        codexEnvironment: {
+          environment: {},
+          logicalWorkspaceEnvironmentId:
+            codexEnvironment.logicalWorkspaceEnvironmentId,
+        },
+      }),
+    },
+  };
+}
+
+/**
+ * The launch a control runs (CAN-9910 S3): the retained one, with the
+ * control's own secrets, current public environment and Codex profile. A
+ * run with Codex steps whose control brings no profile keeps none, so those
+ * steps refuse to start rather than run with stale values.
+ */
+export function controlledLaunch(
+  stored: PipelineHostLaunch,
+  control: ControlSecretEnv,
+): PipelineHostLaunch['launch'] {
+  const { codexEnvironment: retained, ...rest } = stored.launch;
+  const codexEnvironment = retained && control?.codexEnvironment;
+  return {
+    ...rest,
+    ...(control?.env && { env: { ...control.env } }),
+    secretEnv: { ...control?.secretEnv },
+    ...(codexEnvironment && {
+      codexEnvironment: {
+        environment: { ...codexEnvironment.environment },
+        logicalWorkspaceEnvironmentId:
+          codexEnvironment.logicalWorkspaceEnvironmentId,
+      },
+    }),
+  };
+}
+
 function controlTargetOf(control: PipelineHostControl): string {
   return control.operation === 'worker.pipeline.execution.retry' &&
     control.params.mode === 'from_start' &&
@@ -664,8 +769,24 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
   /** Each portable start, by execution id, for recovery controls (CAN-6103). */
   private readonly recoverable = new Map<string, RecoverableStart>();
 
+  /**
+   * Each host-local launch, by execution id, for daemon-side controls
+   * (CAN-9910 S3). The daemon has no `resolvePortableLaunch`, so it stores
+   * each launch as it is sent to the host, and reconstructs it on control.
+   * A launch is kept without its secrets: each control brings the ones its
+   * owner redeemed for it, so a rotated or revoked secret is never reused.
+   */
+  private readonly localLaunches = new Map<string, PipelineHostLaunch>();
+
   /** Executions a recovery control is resuming or retrying (CAN-6103). */
   private readonly controlling = new Set<string>();
+
+  private ownerQuitting = false;
+  private readonly ownerAdmissions = new Set<Promise<void>>();
+  /** Counts owner subscriptions; a quit pauses only its own owner's runs. */
+  private ownerGeneration = 0;
+  /** The owner generation each `ownerBound` run was admitted under. */
+  private readonly ownerBoundGeneration = new Map<string, number>();
 
   /** Executions started with `ownerBound` that have not paused or ended (CAN-5771). */
   private readonly ownerBound = new Set<string>();
@@ -880,6 +1001,22 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
     await this.liveHost();
   }
 
+  /** Quit waits for each owner-bound start or control to publish its run
+   * (including its survival decision) or fail before choosing what to pause. */
+  private beginOwnerAdmission(ownerBound: boolean): (() => void) | undefined {
+    if (!ownerBound) return;
+    if (this.ownerQuitting) throw pipelineOwnerUnavailableError();
+    let finish: () => void;
+    const admission = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    this.ownerAdmissions.add(admission);
+    return (): void => {
+      this.ownerAdmissions.delete(admission);
+      finish();
+    };
+  }
+
   public async start(
     params: WorkerPipelineExecutionStartParams,
     signal: AbortSignal,
@@ -895,12 +1032,14 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
       const current = await this.get(executionId);
       if (current) return current;
     }
+    const release = this.beginOwnerAdmission(prepared.ownerBound);
     const run = this.runStart(params, signal, prepared, secrets);
     this.starts.set(executionId, run);
     try {
       return await run;
     } finally {
       if (this.starts.get(executionId) === run) this.starts.delete(executionId);
+      release?.();
     }
   }
 
@@ -973,7 +1112,10 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
       const current = await this.get(executionId);
       if (current) return current;
     }
-    if (prepared.ownerBound && this.options.owner?.ownerSubscribed() !== true)
+    if (
+      prepared.ownerBound &&
+      (this.ownerQuitting || this.options.owner?.ownerSubscribed() !== true)
+    )
       throw pipelineOwnerUnavailableError({
         retryable: this.options.remoteOwner !== undefined,
       });
@@ -1129,6 +1271,7 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
       throw pipelineHostLostError();
     }
     if (prepared.recoverable) this.keepRecoverable(prepared.recoverable);
+    else this.keepLocalLaunch(executionId, start);
     // A request answered meanwhile may already have revoked survival.
     if (
       !this.options.remoteOwner &&
@@ -1194,6 +1337,7 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
     host.executions.add(executionId);
     if (ownerBound) {
       this.ownerBound.add(executionId);
+      this.ownerBoundGeneration.set(executionId, this.ownerGeneration);
       // The owner went past the deadline while this start was pending.
       if (this.ownerGone) void this.pauseOwnerBound();
     }
@@ -1207,6 +1351,34 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
     const oldest = this.recoverable.keys().next();
     if (this.recoverable.size > RECOVERABLE_RUNS_MAX && !oldest.done)
       this.recoverable.delete(oldest.value);
+  }
+
+  private keepLocalLaunch(
+    executionId: string,
+    launch: PipelineHostLaunch,
+  ): void {
+    this.localLaunches.delete(executionId);
+    this.localLaunches.set(executionId, retainedLaunchOf(launch));
+    if (this.localLaunches.size > RECOVERABLE_RUNS_MAX) {
+      // Evict the oldest entry that is not currently being controlled, started,
+      // or actively running/pending on the host, so a live run's control record
+      // is never silently dropped (CAN-9910 S3).
+      const host = this.host;
+      const running =
+        host && !host.exited
+          ? new Set([...host.executions, ...host.pendingStarts])
+          : new Set<string>();
+      for (const id of this.localLaunches.keys()) {
+        if (
+          !this.controlling.has(id) &&
+          !this.starts.has(id) &&
+          !running.has(id)
+        ) {
+          this.localLaunches.delete(id);
+          break;
+        }
+      }
+    }
   }
 
   private async sendStart(
@@ -1289,6 +1461,9 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
       throw pipelineControlFailedError(
         new Error('Another control or start of this run is under way.'),
       );
+    const release = this.beginOwnerAdmission(
+      kept.portableLaunch.ownerBound === true,
+    );
     for (const executionId of claimed) this.controlling.add(executionId);
     try {
       return await this.runControl(request, control, kept, target, signal, {
@@ -1297,6 +1472,7 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
       });
     } finally {
       for (const executionId of claimed) this.controlling.delete(executionId);
+      release?.();
     }
   }
 
@@ -1424,6 +1600,276 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
     return parsed.data;
   }
 
+  /**
+   * Resumes or retries a host-local run this supervisor started (CAN-9910 S3).
+   * Uses the launch stored when the run started, with the secrets the
+   * control brings (CAN-9910 S3): the stored launch keeps none, so a rotated
+   * or revoked secret is never replayed. Throws {@link pipelineExecutionNotFoundError}
+   * when no stored launch is found and {@link pipelineControlFailedError} on
+   * host refusal.
+   */
+  public async controlLocalRun(
+    request: Extract<
+      PipelineControlRequest,
+      {
+        operation:
+          | 'worker.pipeline.execution.resume'
+          | 'worker.pipeline.execution.retry';
+      }
+    >,
+    signal: AbortSignal,
+    secretEnv?: ControlSecretEnv,
+  ): Promise<WorkerPipelineControlResult> {
+    const { executionId } = request.params;
+    const stored = this.localLaunches.get(executionId);
+    if (!stored) throw pipelineExecutionNotFoundError();
+    const control = hostControlOf(request);
+    if (!control)
+      throw pipelineControlFailedError(new Error('Not a host control.'));
+    const target = controlTargetOf(control);
+    const claimed = [executionId, target];
+    if (claimed.some((id) => this.controlling.has(id) || this.starts.has(id)))
+      throw pipelineControlFailedError(
+        new Error('Another control or start of this run is under way.'),
+      );
+    const release = this.beginOwnerAdmission(stored.launch.ownerBound === true);
+    for (const id of claimed) this.controlling.add(id);
+    try {
+      // Use the target execution ID in the launch so the host sees the correct
+      // new execution ID on a from_start retry (finding CAN-9910 S3 #8).
+      const start: PipelineHostLaunch = {
+        ...stored,
+        params: { ...stored.params, executionId: target },
+        launch: controlledLaunch(stored, secretEnv),
+      };
+      const host = await this.liveHost();
+      if (signal.aborted)
+        throw pipelineControlFailedError(
+          new Error('The workflow control was cancelled.'),
+        );
+      this.revokeSurvivalAcrossCatalog(start.launch, target);
+      host.pendingStarts.add(target);
+      let result: WorkerPipelineControlResult;
+      try {
+        result = await this.sendControl(host, control, start);
+      } finally {
+        host.pendingStarts.delete(target);
+        host.settledEarly.delete(target);
+      }
+      if (host.fenced) throw pipelineHostLostError();
+      if (target !== executionId) this.keepLocalLaunch(target, start);
+      if (
+        result.outcome === 'started' &&
+        !host.exited &&
+        !isSettled(result.execution)
+      ) {
+        this.admitRunning(host, target, start.launch.ownerBound === true);
+        await this.releaseIfSettled(host, target);
+      }
+      return result;
+    } finally {
+      for (const id of claimed) this.controlling.delete(id);
+      release?.();
+    }
+  }
+
+  /**
+   * Cancels one matrix variant in a host-local run (CAN-9910 S3), either in
+   * place while live or against stored state once paused (auto-resuming if
+   * cancelling the last blocker leaves pending work). Throws
+   * {@link pipelineExecutionNotFoundError} for an unknown execution.
+   */
+  public async cancelVariantLocal(
+    params: WorkerPipelineMatrixVariantCancelParams,
+    signal?: AbortSignal,
+    secretEnv?: ControlSecretEnv,
+  ): Promise<WorkerPipelineControlResult> {
+    const { executionId, jobId, variantJobId } = params;
+    const stored = this.localLaunches.get(executionId);
+    if (!stored) throw pipelineExecutionNotFoundError();
+    if (this.controlling.has(executionId) || this.starts.has(executionId))
+      throw pipelineControlFailedError(
+        new Error('Another control or start of this run is under way.'),
+      );
+    const release = this.beginOwnerAdmission(stored.launch.ownerBound === true);
+    this.controlling.add(executionId);
+    try {
+      // A cancel that leaves pending work resumes the run with these secrets.
+      const start: PipelineHostLaunch = {
+        ...stored,
+        launch: controlledLaunch(stored, secretEnv),
+      };
+      if (signal?.aborted)
+        throw pipelineControlFailedError(
+          new Error('The workflow control was cancelled.'),
+        );
+      const host = await this.liveHost();
+      if (signal?.aborted)
+        throw pipelineControlFailedError(
+          new Error('The workflow control was cancelled.'),
+        );
+      if (!host.executions.has(executionId))
+        this.revokeSurvivalAcrossCatalog(start.launch, executionId);
+      host.pendingStarts.add(executionId);
+      let value: unknown;
+      try {
+        value = await this.send(
+          host,
+          {
+            op: 'cancelVariant',
+            executionId,
+            jobId,
+            variantJobId,
+            start,
+            ...(secretEnv?.holdPaused && { holdPaused: true }),
+          },
+          this.requestTimeoutMs,
+        );
+      } catch (error) {
+        if (error instanceof HostRequestFailure) {
+          if (error.code === 'not_found')
+            throw pipelineExecutionNotFoundError();
+          if (isPipelineSandboxErrorCode(error.code))
+            throw pipelineSandboxAdmissionError(error.code);
+          if (error.reason === 'exited') throw pipelineHostLostError();
+          if (error.reason === 'timeout') {
+            host.process.kill();
+            throw pipelineControlFailedError(
+              new Error('The pipeline host did not answer.'),
+            );
+          }
+        }
+        throw pipelineControlFailedError(
+          new Error('The pipeline host refused the control.'),
+          factsOf(error),
+        );
+      } finally {
+        host.pendingStarts.delete(executionId);
+        host.settledEarly.delete(executionId);
+      }
+      if (host.fenced) throw pipelineHostLostError();
+      const parsed = WorkerPipelineControlResultSchema.safeParse(value);
+      if (!parsed.success)
+        throw pipelineControlFailedError(
+          new Error('The pipeline host refused the control.'),
+        );
+      const result = parsed.data;
+      if (
+        result.outcome === 'started' &&
+        !host.exited &&
+        !isSettled(result.execution)
+      ) {
+        this.admitRunning(host, executionId, start.launch.ownerBound === true);
+        await this.releaseIfSettled(host, executionId);
+      }
+      return result;
+    } finally {
+      this.controlling.delete(executionId);
+      release?.();
+    }
+  }
+
+  /**
+   * Retries one matrix job from a stored host-local execution (CAN-9910 S3).
+   * Throws {@link pipelineExecutionNotFoundError} for an unknown execution.
+   */
+  public async retryJobLocal(
+    params: WorkerPipelineMatrixJobRetryParams,
+    signal: AbortSignal,
+    secretEnv?: ControlSecretEnv,
+  ): Promise<WorkerPipelineControlResult> {
+    const { executionId } = params;
+    const stored = this.localLaunches.get(executionId);
+    if (!stored) throw pipelineExecutionNotFoundError();
+    if (this.controlling.has(executionId) || this.starts.has(executionId))
+      throw pipelineControlFailedError(
+        new Error('Another control or start of this run is under way.'),
+      );
+    const release = this.beginOwnerAdmission(stored.launch.ownerBound === true);
+    this.controlling.add(executionId);
+    try {
+      const start: PipelineHostLaunch = {
+        ...stored,
+        launch: controlledLaunch(stored, secretEnv),
+      };
+      if (signal.aborted)
+        throw pipelineControlFailedError(
+          new Error('The workflow control was cancelled.'),
+        );
+      const host = await this.liveHost();
+      if (signal.aborted)
+        throw pipelineControlFailedError(
+          new Error('The workflow control was cancelled.'),
+        );
+      this.revokeSurvivalAcrossCatalog(start.launch, executionId);
+      host.pendingStarts.add(executionId);
+      let value: unknown;
+      try {
+        value = await this.send(
+          host,
+          {
+            op: 'retryJob',
+            start,
+            executionId: params.executionId,
+            jobId: params.jobId,
+            mode: params.mode,
+            ...(params.variantJobIds && {
+              variantJobIds: params.variantJobIds,
+            }),
+            secretEnv: start.launch.secretEnv,
+          },
+          this.requestTimeoutMs,
+        );
+      } catch (error) {
+        if (error instanceof HostRequestFailure) {
+          if (error.code === 'not_found')
+            throw pipelineExecutionNotFoundError();
+          if (isPipelineSandboxErrorCode(error.code))
+            throw pipelineSandboxAdmissionError(error.code);
+          if (error.reason === 'exited') throw pipelineHostLostError();
+          if (error.reason === 'timeout') {
+            host.process.kill();
+            throw pipelineControlFailedError(
+              new Error('The pipeline host did not answer.'),
+            );
+          }
+        }
+        throw pipelineControlFailedError(
+          new Error('The pipeline host refused the control.'),
+          factsOf(error),
+        );
+      } finally {
+        host.pendingStarts.delete(executionId);
+        host.settledEarly.delete(executionId);
+      }
+      if (host.fenced) throw pipelineHostLostError();
+      const parsed = WorkerPipelineControlResultSchema.safeParse(value);
+      if (!parsed.success)
+        throw pipelineControlFailedError(
+          new Error('The pipeline host refused the control.'),
+        );
+      const result = parsed.data;
+      const target = result.execution.executionId;
+      if (target !== executionId)
+        this.keepLocalLaunch(target, {
+          ...start,
+          params: { ...start.params, executionId: target },
+        });
+      if (
+        result.outcome === 'started' &&
+        !host.exited &&
+        !isSettled(result.execution)
+      ) {
+        this.admitRunning(host, target, start.launch.ownerBound === true);
+        await this.releaseIfSettled(host, target);
+      }
+      return result;
+    } finally {
+      this.controlling.delete(executionId);
+      release?.();
+    }
+  }
+
   /** One read the host answers; a host that exits under it is lost, as during a start. */
   private async read(request: PipelineHostRequest): Promise<unknown> {
     const host = await this.liveHost();
@@ -1500,20 +1946,72 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
   public async sweep(
     params: WorkerPipelineRecoverySweepParams,
   ): Promise<WorkerPipelineRecoverySweepResult> {
-    const host = await this.liveHost();
-    let value: unknown;
     try {
-      value = await this.send(
+      const host = await this.liveHost();
+      const value = await this.send(
         host,
         { op: 'sweep', executionIds: [...params.executionIds] },
         this.requestTimeoutMs,
       );
+      return WorkerPipelineRecoverySweepResultSchema.parse(value);
     } catch {
-      throw pipelineHostUnavailableError();
+      // The recovery contract has no launch-specific host error code.
+      throw canopyUnavailableError('Workflow recovery is unavailable.', {
+        kind: 'same_idempotency_key',
+      });
     }
-    const parsed = WorkerPipelineRecoverySweepResultSchema.safeParse(value);
-    if (!parsed.success) throw pipelineHostUnavailableError();
-    return parsed.data;
+  }
+
+  /** Desktop quit pauses only runs that cannot outlive this owner. The
+   * shared host and its independent runs stay available to other clients.
+   * `signal` ends with the owner's call (its deadline, cancel or connection):
+   * an ended checkpoint sends no further pause. */
+  public async checkpointOwner(
+    signal?: AbortSignal,
+  ): Promise<WorkerPipelineRecoveryCheckpointResult> {
+    this.ownerQuitting = true;
+    const generation = this.ownerGeneration;
+    try {
+      signal?.throwIfAborted();
+      // Pause stable runs while admissions finish. A control can resume an
+      // existing ID, so leave those IDs and pending survival decisions for
+      // the second snapshot. Join both pauses even if one fails.
+      const running = new Set(
+        [...this.ownerBound].filter(
+          (id) =>
+            !this.controlling.has(id) &&
+            !this.starts.has(id) &&
+            !this.survivesOwnerLoss.has(id),
+        ),
+      );
+      // A replacement owner may subscribe and start runs before the last
+      // admission settles: those stay with it, never paused by this quit.
+      // Runs admitted under an earlier subscription of this owner, still
+      // live once their control settles, are paused with the rest.
+      const [active, admitted] = await Promise.allSettled([
+        this.pauseDependentRuns([...running]),
+        settledUnlessAborted(Promise.all(this.ownerAdmissions), signal).then(
+          () => {
+            signal?.throwIfAborted();
+            return this.pauseDependentRuns(
+              [...this.ownerBound].filter((id) => {
+                const admittedUnder = this.ownerBoundGeneration.get(id);
+                return (
+                  !running.has(id) &&
+                  admittedUnder !== undefined &&
+                  admittedUnder <= generation
+                );
+              }),
+            );
+          },
+        ),
+      ]);
+      if (active.status === 'rejected') throw active.reason;
+      if (admitted.status === 'rejected') throw admitted.reason;
+      return { checkpointedCount: active.value + admitted.value };
+    } catch (error) {
+      throw pipelineCheckpointFailedError(error, factsOf(error));
+    }
   }
 
   public async checkpoint(_params?: {
@@ -2050,6 +2548,9 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
         signal,
         DEPENDENCY_UNVERIFIED,
       );
+    // Set while forwarding an app's answer: that failure is rethrown as is,
+    // so the daemon never answers a request the app already answered.
+    let forwardingAppAnswer = false;
     try {
       // A model step's owner request (CAN-5095) takes the owner's answer and values as they are.
       if (isWorkerPipelineOwnerAction(request.request.action)) {
@@ -2072,8 +2573,10 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
           } finally {
             this.appOwnerCalls.delete(epoch);
           }
-          if (answered !== undefined)
-            return this.forwardAppOwnerAnswer(runId, answered, signal);
+          if (answered !== undefined) {
+            forwardingAppAnswer = true;
+            return await this.forwardAppOwnerAnswer(runId, answered, signal);
+          }
           // The app left without answering: it may have acted on the request,
           // so no later app receives it again (withdrawAppOwnerCalls).
           // Only a survivor's request or an epoch-bound Ledger call is
@@ -2104,6 +2607,7 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
         values: answer.values ?? null,
       };
     } catch (error) {
+      if (forwardingAppAnswer) throw error;
       if (error instanceof PipelineHostUnavailableError) {
         // No app received it, so the survivor's daemon authority may answer.
         if (
@@ -2207,7 +2711,7 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
           code: 'policy',
           explanation: 'The refreshed account policy blocks this model.',
         });
-        return this.answerPaused(runId, signal);
+        return await this.answerPaused(runId, signal);
       }
       if (answer !== undefined && answer.result.status !== 'failure')
         return {
@@ -2332,7 +2836,7 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
           code: 'policy',
           explanation: 'The refreshed account policy blocks this model.',
         });
-        return this.answerPaused(runId, signal);
+        return await this.answerPaused(runId, signal);
       } else if (answer !== undefined && answer.result.status !== 'failure')
         return {
           kind: 'owner',
@@ -2501,6 +3005,8 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
   /** Owner-bound runs pause once the owner has been gone a while (CAN-5771). */
   private ownerChanged(subscribed: boolean): void {
     if (subscribed) {
+      this.ownerQuitting = false;
+      this.ownerGeneration += 1;
       this.sendLedgerOwnerAvailability(true);
       this.ownerGone = false;
       if (this.ownerAbsentTimer !== undefined)
@@ -2526,6 +3032,10 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
    */
   private ownerEpochEnded(replaced: boolean): void {
     this.ownerLosses += 1;
+    if (replaced) {
+      this.ownerQuitting = false;
+      this.ownerGeneration += 1;
+    }
     if (this.options.remoteOwner) return;
     this.sendLedgerOwnerAvailability(false);
     for (const executionId of [
@@ -2595,11 +3105,20 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
   private async pauseOwnerBound(
     executionIds: readonly string[] = [...this.ownerBound],
   ): Promise<boolean> {
+    return this.pauseDependentRuns(executionIds).then(
+      (count) => count > 0,
+      () => false,
+    );
+  }
+
+  private async pauseDependentRuns(
+    executionIds: readonly string[],
+  ): Promise<number> {
     const host = this.host;
     const dependent = executionIds.filter(
       (id) => !this.survivesOwnerLoss.has(id),
     );
-    if (!host || host.exited || dependent.length === 0) return false;
+    if (!host || host.exited || dependent.length === 0) return 0;
     const answer = await this.send(
       host,
       {
@@ -2609,14 +3128,18 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
         ...(this.options.remoteOwner && { reason: 'owner_lost' as const }),
       },
       this.options.checkpointTimeoutMs ?? CHECKPOINT_TIMEOUT_MS,
-    ).catch(() => undefined);
-    return (
-      typeof answer === 'object' &&
-      answer !== null &&
-      'pausedCount' in answer &&
-      typeof answer.pausedCount === 'number' &&
-      answer.pausedCount > 0
     );
+    if (
+      typeof answer !== 'object' ||
+      answer === null ||
+      !('pausedCount' in answer) ||
+      typeof answer.pausedCount !== 'number' ||
+      !Number.isInteger(answer.pausedCount) ||
+      answer.pausedCount < 0 ||
+      answer.pausedCount > dependent.length
+    )
+      throw new Error('Invalid pipeline pause result.');
+    return answer.pausedCount;
   }
 
   /**
@@ -2772,6 +3295,7 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
   private releaseExecution(executionId: string): void {
     this.releaseOwnerAuthority(executionId);
     this.ownerBound.delete(executionId);
+    this.ownerBoundGeneration.delete(executionId);
     // A run let go lets go of its children; a resume reports them again.
     const host = this.host;
     if (host)

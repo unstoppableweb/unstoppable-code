@@ -27,6 +27,7 @@ import {
 import { quitSummaryLines } from './quit-latency.mjs';
 import { finalizeResult, performanceRunSucceeded } from './results.mjs';
 import { roundMetric } from './statistics.mjs';
+import { armRunnerExitWatchdog } from './runner-exit.mjs';
 import { formatScalingRatioLines } from './scaling-ratios.mjs';
 import { failedPerformanceScenario } from './scenario-failure-diagnostics.mjs';
 import { shouldRunPerformanceDiagnostics } from './scenario-status.mjs';
@@ -243,14 +244,18 @@ function printScenarioSummary(scenario) {
     );
   }
   const journey = scenario.startupJourney?.timings;
-  if (journey?.j1 || journey?.app_advisor) {
+  const appAdvisorTimings = journey?.app_advisor_docked ?? journey?.app_advisor;
+  const appAdvisorLabel = journey?.app_advisor_docked
+    ? 'App Advisor docked ready'
+    : 'App Advisor ready';
+  if (journey?.j1 || appAdvisorTimings) {
     const ms = (value) =>
       Number.isFinite(value) ? `${value.toFixed(0)}ms` : 'n/a';
     console.log(
       `[perf]   J1: main ready ${ms(journey.j1?.main_ready_ms)}, ` +
         `React mount ${ms(journey.j1?.react_mount_ms)}, ` +
         `composer ${ms(journey.j1?.composer_ready_ms)}; ` +
-        `App Advisor ready ${ms(journey.app_advisor?.ready_ms)} after the click`,
+        `${appAdvisorLabel} ${ms(appAdvisorTimings?.ready_ms)} after the click`,
     );
   }
   for (const error of scenario.startupJourney?.errors ?? []) {
@@ -547,6 +552,9 @@ async function main() {
   if (!performanceRunSucceeded(result)) {
     process.exitCode = 1;
   }
+  // A handle that outlives the run would keep this process (and its app or
+  // daemon children) alive: name it, end those children by PID, exit nonzero.
+  armRunnerExitWatchdog({ outputPath });
 }
 
 /**

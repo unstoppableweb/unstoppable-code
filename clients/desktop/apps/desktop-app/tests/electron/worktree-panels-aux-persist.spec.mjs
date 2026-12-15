@@ -83,7 +83,7 @@ test('a popped-out window (with an inner split) is re-created on relaunch', asyn
     );
     const aux = await auxWindowPromise;
     await expect(aux.getByTestId('panel-aux-window-root')).toBeVisible();
-    await expect.poll(() => countLeaves(first.window)).toBe(2);
+    await expect.poll(() => countLeaves(first.window)).toBe(1);
 
     // Split inside the aux window so the persisted aux grid is non-trivial.
     // Split lives in the overflow ("…") menu; open it first.
@@ -137,11 +137,10 @@ test('a popped-out window (with an inner split) is re-created on relaunch', asyn
     await expect(aux.getByTestId('panel-content-terminal')).toHaveCount(1);
 
     // The main grid still excludes the popped-out group.
-    await expect.poll(() => countLeaves(second.window)).toBe(2);
+    await expect.poll(() => countLeaves(second.window)).toBe(1);
     const mainLayout = await getLayout(second.window);
     expect(collectLeaves(mainLayout.root).map((leaf) => leaf.groupId)).toEqual([
       DEFAULT_GROUP_IDS.chat,
-      DEFAULT_GROUP_IDS.activity,
     ]);
     expect(await mainLayoutPanelIds(second.window)).not.toContain(
       DEFAULT_PANEL_IDS.terminal,
@@ -201,7 +200,7 @@ test('bounds-only main and aux window resizes persist without any layout mutatio
     );
     const aux = await auxWindowPromise;
     await expect(aux.getByTestId('panel-aux-window-root')).toBeVisible();
-    await expect.poll(() => countLeaves(first.window)).toBe(2);
+    await expect.poll(() => countLeaves(first.window)).toBe(1);
     // Let the pop-out's own save (with the ORIGINAL bounds) land first, so
     // the relaunch genuinely proves the bounds-only change scheduled a save.
     await first.window.waitForTimeout(1500);
@@ -333,7 +332,7 @@ test('closing the popped-out window persists the merge-back: no aux window on re
     );
     const aux = await auxWindowPromise;
     await expect(aux.getByTestId('panel-aux-window-root')).toBeVisible();
-    await expect.poll(() => countLeaves(first.window)).toBe(2);
+    await expect.poll(() => countLeaves(first.window)).toBe(1);
     // Let the popped-out save land first, so the relaunch genuinely proves
     // the LATER merge-back save overwrote it.
     await first.window.waitForTimeout(1500);
@@ -367,12 +366,11 @@ test('closing the popped-out window persists the merge-back: no aux window on re
     await expect
       .poll(() => mainLayoutPanelIds(second.window))
       .toContain(DEFAULT_PANEL_IDS.terminal);
-    await expect.poll(() => countLeaves(second.window)).toBe(3);
+    await expect.poll(() => countLeaves(second.window)).toBe(2);
     const mainLayout = await getLayout(second.window);
     expect(collectLeaves(mainLayout.root).map((leaf) => leaf.groupId)).toEqual([
       DEFAULT_GROUP_IDS.chat,
       DEFAULT_GROUP_IDS.terminal,
-      DEFAULT_GROUP_IDS.activity,
     ]);
     // The terminal content is mounted in the re-created singleton group.
     await expect(

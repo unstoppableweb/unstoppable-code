@@ -1,6 +1,16 @@
+import {
+  CanopyClientError,
+  runAgentHostRead,
+  type AgentHostReadAttempt,
+} from '@canopy/core-client';
 import type {
+  CanopyCallerDescriptor,
+  CanopyErrorPayload,
+  CanopyInstructionHandler,
   CanopyInstructionHandlerMap,
+  CanopyInstructionParams,
   CanopyInstructionResult,
+  CanopyRequestMetadata,
 } from '@canopy/protocol/canopy-core';
 import { chatDisplayLabel } from '@canopy/protocol';
 import type {
@@ -12,8 +22,22 @@ import type {
 import {
   CanopyOperationError,
   canopyInternalError,
+} from '@canopy/core-runtime/runtime/errors';
+import type {
+  CanopyHandlerContext,
+  PlatformOperatingSystem,
 } from '@canopy/core-runtime';
+import type { AgentHostRoute } from '@canopy/desktop-shared/node/agent-host-route/selector';
+import { getChatTurnOwnership } from '../services/chat-turn-ownership';
+import { currentLegacyChatMessageCommand } from './core-chat-message-command-adapter';
+import { isDaemonRoutableCaller } from './daemon-routable-caller';
+import { remoteBridgeOfCaller } from './desktop-ipc-caller';
 import { listState } from './core-chat-state-adapter';
+import {
+  assertDaemonChatWriter,
+  openDaemonChatSession,
+  resolveDaemonChatRoute,
+} from './daemon-chat-session';
 
 type TurnCancelResult = CanopyInstructionResult<'core.chat.turn.cancel'>;
 
@@ -165,5 +189,230 @@ export function createCoreChatTurnAdapter(
           : {}),
       };
     },
+  };
+}
+
+/*
+ * CAN-9199 S32a: where `core.chat.turn.cancel` runs. Under `in_process`, which
+ * production compiles to, the in-process Stop answers as before. Under
+ * `daemon` only the cases the daemon serves go there:
+ *
+ * - Only this computer's own callers go to the daemon: main's own windows
+ *   by window IPC or renderer relay (daemon-routable-caller.ts), outside any
+ *   legacy chat command. A Remote Control bridge
+ *   (`remote-device:` principal), Portal or any other caller keeps the
+ *   in-process Stop, whose pairing and one-window checks the daemon's
+ *   proven-peer session cannot carry (as S29a's queue route).
+ * - A Stop of a turn Electron main runs right now (its synchronous Stop
+ *   capture names this exact turn) stays in process: stopping a provider turn
+ *   needs the agent host's provider stop port, which the daemon lacks.
+ * - Otherwise the Stop goes to the daemon, which answers an idle or archived
+ *   chat (nothing to stop) itself. When main captured the turn meanwhile, the
+ *   in-process Stop runs after the daemon's answer, so it is never skipped.
+ * - The daemon refuses `capability_unavailable` with `details.reason:
+ *   'action_unserved'` for a scope it does not serve, a read-only scope or
+ *   state it has not loaded, and the in-process Stop answers, so no Stop that
+ *   works today starts refusing. For `requires: 'provider_stop'` (the turn
+ *   runs) the in-process Stop answers only when main runs the turn; else the
+ *   daemon runs it, nothing here can stop it (CAN-9909), and the Stop
+ *   refuses typed rather than answering as if it stopped.
+ * - The daemon side commits nothing, so this is read-routed: an unreachable
+ *   daemon or any other refusal throws typed, with no in-process retry.
+ */
+
+export const DAEMON_CHAT_TURN_CANCEL_PLATFORMS: Readonly<
+  Record<PlatformOperatingSystem, boolean>
+> = Object.freeze({
+  darwin: true,
+  linux: true,
+  win32: true,
+});
+
+type TurnCancelParams = CanopyInstructionParams<'core.chat.turn.cancel'>;
+export type TurnCancelHandler = CanopyInstructionHandler<
+  'core.chat.turn.cancel',
+  CanopyHandlerContext
+>;
+
+/** The daemon's side of a routed turn cancel; tests inject one. */
+export type DaemonChatTurnCancel = (
+  params: TurnCancelParams,
+  attempt: AgentHostReadAttempt,
+  signal?: AbortSignal,
+  metadata?: CanopyRequestMetadata,
+) => Promise<TurnCancelResult>;
+
+export interface ChatTurnCancelRouteOptions {
+  readonly route?: () => AgentHostRoute;
+  readonly platform?: () => PlatformOperatingSystem | null;
+  readonly daemon?: DaemonChatTurnCancel;
+  /** Whether Electron main runs `turnId` of `chatId` now; tests inject one. */
+  readonly runsInProcess?: (chatId: string, turnId: string) => Promise<boolean>;
+}
+
+/** Electron main's turn cancel on its proven-peer daemon session. */
+export const electronDaemonChatTurnCancel: DaemonChatTurnCancel = async (
+  params,
+  attempt,
+  signal,
+  metadata,
+) => {
+  const client = await openDaemonChatSession('electron-main:chat-turn-cancel', [
+    'core.chat.write',
+  ]);
+  attempt.markReached();
+  return client.instruction('core.chat.turn.cancel', params, {
+    signal,
+    metadata,
+  });
+};
+
+/**
+ * Whether Electron main runs the named turn now: the same synchronous Stop
+ * capture `stopChatForUser` checks, over each live session and preparing
+ * send of the chat and each scope with turn state here.
+ */
+export async function electronMainRunsChatTurn(
+  chatId: string,
+  turnId: string,
+): Promise<boolean> {
+  // Lazy: the Stop modules load with the chat IPC graph, on the first Stop.
+  const [{ captureChatTurnStopsForChat }, { captureChatTurnStopWithTurn }] =
+    await Promise.all([
+      import('../lib/chat-turn-cancel'),
+      import('../lib/chat-turn-stop'),
+    ]);
+  if (
+    captureChatTurnStopsForChat(chatId).some(
+      (context) => context.turn?.userMessageId === turnId,
+    )
+  )
+    return true;
+  return getChatTurnOwnership()
+    .scopesForChat(chatId)
+    .some(
+      (scope) => captureChatTurnStopWithTurn(scope).userMessageId === turnId,
+    );
+}
+
+/** The daemon's refusal that hands a turn cancel back to the in-process Stop. */
+export function isTurnCancelHandback(payload: CanopyErrorPayload): boolean {
+  const details: unknown = payload.details;
+  return (
+    payload.kind === 'capability_unavailable' &&
+    typeof details === 'object' &&
+    details !== null &&
+    Reflect.get(details, 'reason') === 'action_unserved'
+  );
+}
+
+/** Whether a hand-back says the named turn runs (the daemon cannot stop it). */
+function isProviderStopHandback(payload: CanopyErrorPayload): boolean {
+  const details: unknown = payload.details;
+  return (
+    isTurnCancelHandback(payload) &&
+    typeof details === 'object' &&
+    details !== null &&
+    Reflect.get(details, 'requires') === 'provider_stop'
+  );
+}
+
+/** A Stop of a turn the core daemon runs: nothing on this computer stops it yet. */
+export function daemonTurnStopUnavailable(
+  cause?: unknown,
+): CanopyOperationError {
+  return new CanopyOperationError(
+    {
+      kind: 'capability_unavailable',
+      message: 'This turn runs on the core daemon, which cannot stop it yet.',
+      details: {
+        reason: 'provider_stop_unavailable',
+        requires: 'provider_stop',
+      },
+      retry: { kind: 'never' },
+    },
+    cause,
+  );
+}
+
+/**
+ * This computer's own caller: one of main's own windows, by window IPC or by
+ * its renderer relay surface, with the client id its own issuer mints (the
+ * shared CAN-8983 guard), outside any legacy chat command (whose
+ * remote-controller or Portal facts the daemon session cannot carry). A
+ * Remote Control bridge, Portal, another renderer surface or a mismatched
+ * client instance does not qualify.
+ */
+export function isDaemonRoutableTurnCancelCaller(
+  caller: CanopyCallerDescriptor,
+): boolean {
+  if (!isDaemonRoutableCaller(caller)) return false;
+  return currentLegacyChatMessageCommand() === undefined;
+}
+
+/** Where turn cancels run: the injected route, else the compiled one. */
+export function resolveChatTurnCancelRoute(
+  options: ChatTurnCancelRouteOptions = {},
+): () => AgentHostRoute {
+  return resolveDaemonChatRoute(DAEMON_CHAT_TURN_CANCEL_PLATFORMS, options);
+}
+
+/** Wraps the in-process turn cancel with the daemon route described above. */
+export function routeChatTurnCancel(
+  inProcess: TurnCancelHandler,
+  options: ChatTurnCancelRouteOptions = {},
+): TurnCancelHandler {
+  const route = resolveChatTurnCancelRoute(options);
+  const daemon = options.daemon ?? electronDaemonChatTurnCancel;
+  const runsInProcess = options.runsInProcess ?? electronMainRunsChatTurn;
+  return async (params, context) => {
+    if (route() !== 'daemon') return inProcess(params, context);
+    // CAN-9199 CQ-2a (Ruling 17:46 Q2): a remote device is refused typed,
+    // never served by main's cancel, until a trusted binding carries it.
+    if (remoteBridgeOfCaller(context.caller) !== null)
+      assertDaemonChatWriter(context.caller, 'core.chat.turn.cancel');
+    // Fields neither core serves refuse in process, exactly as today.
+    if (
+      params.reason !== 'user' ||
+      params.firstMessage !== undefined ||
+      params.turnId === undefined
+    )
+      return inProcess(params, context);
+    // Remote Control, Portal and every other caller keep the in-process
+    // Stop and the authorization it carries.
+    if (!isDaemonRoutableTurnCancelCaller(context.caller))
+      return inProcess(params, context);
+    const { chatId, turnId } = params;
+    if (await runsInProcess(chatId, turnId)) return inProcess(params, context);
+    const { deadlineAt, traceparent, tracestate } = context.metadata;
+    let answer: TurnCancelResult;
+    try {
+      answer = await runAgentHostRead({
+        operation: 'core.chat.turn.cancel',
+        daemon: (attempt) =>
+          daemon(params, attempt, context.signal, {
+            deadlineAt,
+            traceparent,
+            tracestate,
+          }),
+      });
+    } catch (error) {
+      if (error instanceof CanopyClientError) {
+        if (isProviderStopHandback(error.payload)) {
+          // The turn runs: in process only if main runs it, never a silent
+          // answer for a turn the daemon runs (CAN-9909 provider stop).
+          if (await runsInProcess(chatId, turnId))
+            return inProcess(params, context);
+          throw daemonTurnStopUnavailable(error);
+        }
+        if (isTurnCancelHandback(error.payload))
+          return inProcess(params, context);
+        throw new CanopyOperationError(error.payload, error);
+      }
+      throw error;
+    }
+    // Main captured the turn while the daemon answered: Stop it here too.
+    if (await runsInProcess(chatId, turnId)) return inProcess(params, context);
+    return answer;
   };
 }

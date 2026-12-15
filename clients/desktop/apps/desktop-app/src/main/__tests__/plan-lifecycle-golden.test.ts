@@ -36,18 +36,30 @@ import {
   trackedPlanUpdateParams,
 } from '@canopy/desktop-shared/lib/tracked-plan-params';
 import { getRemoteChannelDisposition } from '@canopy/desktop-shared/remote-control/channel-dispositions';
-import type {
-  CanopyCallerDescriptor,
-  WorkerPipelineHostRequest,
+import {
+  CORE_CATALOG_PLUGIN_SHARED_READ_GRANT,
+  CORE_CATALOG_PLUGIN_SHARED_WRITE_GRANT,
+  MCP_HARNESS_INSTALL_GRANT,
+  MCP_PROVIDER_CONNECTOR_READ_GRANT,
+  WORKER_CATALOG_CACHE_GRANTS,
+  type CanopyCallerDescriptor,
+  type WorkerPipelineHostRequest,
 } from '@canopy/protocol/canopy-core';
 import type { ExecutionPlanPersistenceHooks } from '@canopy/execution-engine/node/pipelines/executor/types';
 import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import type * as PlanPersistence from '../lib/plan-persistence';
+import type * as DetectedWriteRoute from '../lib/daemon-plan-detected-write-route';
+import type * as CorePlans from '@canopy/core-runtime/node/plans/daemon-detected-plans';
+import type * as CoreRuntime from '@canopy/core-runtime';
+import type * as CoreClient from '@canopy/core-client';
+import type * as DaemonPlanDetectedSources from '../../../../core-daemon/src/plan-detected-sources';
+import type * as DaemonCanopyJsonSource from '../../../../core-daemon/src/canopy-json-source';
+import type * as Paths from '../lib/paths';
 import type * as OwnerRequests from '../pipelines/pipeline-owner-requests';
 import type * as ExecutionRuntime from '../pipelines/execution-runtime';
-import type * as PlanMode from '../agents/plan-mode-tracked-plan';
+import type * as PlanMode from '@canopy/desktop-shared/node/agent/providers/claude/plan-mode-tracked-plan';
 import type * as PlanExit from '../services/chat-state-plan-exit';
-import type * as InterfacePort from '../agents/agent-interface-port';
+import type * as InterfacePort from '../agent-host-adapters/window-agent-interface-port';
 import type * as HostWriters from '../canopy-runtime/plan-host-writers';
 import type * as BridgeWindow from '../remote-control/host/bridge-window';
 import { createChatRecoveryHandlers } from '@canopy/ipc-canopy-client/chat-recovery';
@@ -97,11 +109,113 @@ jest.mock('../lib/daemon-plan-detected-route', () => ({
       }>('../lib/detected-plan-persistence')
       .readDetectedPlans(projectId, worktreeId),
 }));
+// No daemon process in this golden: the detected-plan writes run the
+// daemon's own core.plan.detected module in process over the same data root
+// (CAN-9910), fed by main's own rule and repository reads as the daemon's
+// sources, and keyed as the route keys them. A refusal crosses as the wire
+// carries it: its payload, in the client error the route keeps as its cause.
+jest.mock('../lib/daemon-plan-detected-write-route', () => {
+  type Handler = (params: unknown, context: unknown) => Promise<unknown>;
+  const route = jest.requireActual<typeof DetectedWriteRoute>(
+    '../lib/daemon-plan-detected-write-route',
+  );
+  let handlers: Record<string, Handler> | undefined;
+  function daemonHandlers(): Record<string, Handler> {
+    if (handlers) return handlers;
+    const { createCorePlanDetectedModule } = jest.requireActual<
+      typeof CorePlans
+    >('@canopy/core-runtime/node/plans/daemon-detected-plans');
+    const { createDaemonPlanDetectedSources } = jest.requireActual<
+      typeof DaemonPlanDetectedSources
+    >('../../../../core-daemon/src/plan-detected-sources');
+    const {
+      desktopSharedCanopyJsonSource,
+      desktopSharedWorkspaceConfigNormalizer,
+    } = jest.requireActual<typeof DaemonCanopyJsonSource>(
+      '../../../../core-daemon/src/canopy-json-source',
+    );
+    const paths = jest.requireActual<typeof Paths>('../lib/paths');
+    // The daemon's own rule and checkout sources over this golden's data
+    // root; only the fence's admission is the daemon fence golden's.
+    const sources = createDaemonPlanDetectedSources({
+      dataRoot: paths.getDataDir(),
+      canopyJson: desktopSharedCanopyJsonSource,
+      normalizer: desktopSharedWorkspaceConfigNormalizer,
+      isGitRepo: async (directory): Promise<boolean> =>
+        (await import('../lib/git')).isGitRepo(directory),
+      admitKey: () => (): void => undefined,
+    });
+    const module = createCorePlanDetectedModule({
+      dataRoot: paths.getDataDir(),
+      writes: {
+        rules: (scope) => sources.rules(scope),
+        checkout: (scope) => sources.checkout(scope),
+        admit: () => Promise.resolve(() => undefined),
+      },
+    });
+    handlers = module.handlers.instructions as Record<string, Handler>;
+    return handlers;
+  }
+  async function send(
+    operation: 'core.plan.detected.scan' | 'core.plan.detected.update',
+    params: unknown,
+    caller: { principalId: string },
+    idempotencyKey: string | undefined,
+  ): Promise<never> {
+    const { CanopyOperationError } = jest.requireActual<typeof CoreRuntime>(
+      '@canopy/core-runtime',
+    );
+    const { CanopyClientError } = jest.requireActual<typeof CoreClient>(
+      '@canopy/core-client',
+    );
+    try {
+      return (await daemonHandlers()[operation](params, {
+        requestId: `daemon-${operation}`,
+        caller: {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'electron-main:plan-detected-writes',
+          authorityId: 'golden-daemon',
+          interfaceKind: 'desktop',
+          grants: ['core.plan.write'],
+        },
+        metadata: {
+          idempotencyKey: route.forwardedDetectedPlanKey(
+            operation,
+            caller.principalId,
+            idempotencyKey ?? `unkeyed-${Math.random()}`,
+          ),
+        },
+        signal: new AbortController().signal,
+      })) as never;
+    } catch (error) {
+      throw error instanceof CanopyOperationError
+        ? new CanopyOperationError(
+            error.payload,
+            new CanopyClientError(error.payload),
+          )
+        : error;
+    }
+  }
+  return {
+    ...route,
+    scanDetectedPlansOnDaemon: (
+      params: unknown,
+      caller: { principalId: string },
+      key: string | undefined,
+    ): Promise<never> => send('core.plan.detected.scan', params, caller, key),
+    updateDetectedPlanOnDaemon: (
+      params: unknown,
+      caller: { principalId: string },
+      key: string | undefined,
+    ): Promise<never> => send('core.plan.detected.update', params, caller, key),
+  };
+});
 // Pass-through, so one case can fail a save partway (CAN-4165 PR 7c).
 jest.mock('node:fs/promises', () => {
   const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
   return {
     ...actual,
+    readFile: jest.fn(actual.readFile),
     rename: jest.fn(actual.rename),
     writeFile: jest.fn(actual.writeFile),
   };
@@ -1425,6 +1539,42 @@ describe('tracked plans on core.plan (CAN-4165 equivalence)', () => {
       );
       expect(relayAllows('app-advisor', 'instruction', method)).toBe(false);
     }
+    // CAN-9911: MCP harness install and provider connector operations are
+    // Electron main's own caller only; the renderer relay must never hold either grant.
+    expect(RENDERER_RELAY_GRANTS).not.toContain(MCP_HARNESS_INSTALL_GRANT);
+    expect(RENDERER_RELAY_GRANTS).not.toContain(
+      MCP_PROVIDER_CONNECTOR_READ_GRANT,
+    );
+    // Shared-plugin cloud CRUD runs under the daemon's cloud credential:
+    // Electron main's proven-peer caller only, never the renderer relay.
+    expect(RENDERER_RELAY_GRANTS).not.toContain(
+      CORE_CATALOG_PLUGIN_SHARED_READ_GRANT.read,
+    );
+    expect(RENDERER_RELAY_GRANTS).not.toContain(
+      CORE_CATALOG_PLUGIN_SHARED_WRITE_GRANT.write,
+    );
+    expect(RENDERER_RELAY_GRANTS).not.toContain(
+      WORKER_CATALOG_CACHE_GRANTS.scan,
+    );
+    for (const surface of ['main', 'app-advisor'] as const) {
+      expect(
+        relayAllows(surface, 'query', 'worker.catalog.marketplace.scan'),
+      ).toBe(false);
+    }
+    // CAN-9911 T03: plugin catalog publication is Electron main's own
+    // caller; no renderer surface reaches it or holds its grant.
+    expect(RENDERER_RELAY_GRANTS).not.toContain(
+      WORKER_CATALOG_CACHE_GRANTS.write,
+    );
+    for (const method of [
+      'worker.catalog.cache.publish',
+      'worker.catalog.cache.publishPair',
+    ]) {
+      expect(relayAllows('main', 'instruction', method, 'authority')).toBe(
+        false,
+      );
+      expect(relayAllows('app-advisor', 'instruction', method)).toBe(false);
+    }
   });
 
   // The main window reads plans through the local relay (CAN-4165 PR 7a), whose
@@ -1964,9 +2114,11 @@ describe('plan-mode agent and pipeline plan writes on core.plan (CAN-7295)', () 
 
   beforeAll(async () => {
     owner = await import('../pipelines/pipeline-owner-requests');
-    planMode = await import('../agents/plan-mode-tracked-plan');
+    planMode =
+      await import('@canopy/desktop-shared/node/agent/providers/claude/plan-mode-tracked-plan');
     planExit = await import('../services/chat-state-plan-exit');
-    interfaces = await import('../agents/agent-interface-port');
+    interfaces =
+      await import('../agent-host-adapters/window-agent-interface-port');
     executionRuntime = await import('../pipelines/execution-runtime');
     const access = await import('../canopy-runtime/desktop-runtime-access');
     access.setDesktopCanopyRuntime(dispatcher);
@@ -3822,14 +3974,17 @@ describe('detected plans on core.plan (CAN-4165 PR 5b)', () => {
             code: 'core.plan.damagedState',
           },
         });
-      // The channel keeps the writer's own error, as before.
+      // The channel answers the daemon's refusal: the writer's own error
+      // stays in the daemon (CAN-9910).
       await expect(
         invoke(IPC_CHANNELS.detectedPlansUpdate, {
           ...scope,
           entryId,
           status: 'dismissed',
         }),
-      ).rejects.toThrow('EACCES');
+      ).rejects.toThrow(
+        "This worktree's detected plans could not be read, so they were left unchanged.",
+      );
     } finally {
       chmodSync(file, 0o600);
     }
@@ -4157,14 +4312,17 @@ describe('detected plans on core.plan (CAN-4165 PR 5b)', () => {
       await expect(
         dispatcher.query('core.plan.detected.list', { scope }, reader()),
       ).resolves.toEqual({ detected: [] });
-    // Through the channel a damaged scan keeps the refusal it always had.
+    // Through the channel a damaged scan answers the daemon's refusal: the
+    // writer's own error stays in the daemon (CAN-9910).
     await expect(
       invoke(IPC_CHANNELS.detectedPlansScan, {
         ...damaged,
         chatId: 'golden-chat-5b',
         candidatePaths: ['plan.md'],
       }),
-    ).rejects.toThrow('Invalid or unsupported detected-plan state');
+    ).rejects.toThrow(
+      "This worktree's detected plans could not be read, so they were left unchanged.",
+    );
     expect(readFileSync(file, 'utf8')).toBe(DAMAGED);
     expect(windowSends).toEqual([]);
   });
@@ -4175,14 +4333,15 @@ describe('detected plans on core.plan (CAN-4165 PR 5b)', () => {
     // answers the recipient's refusal.
     const file = writeDetected(VIEWER, DAMAGED);
     // The rules and the display read swallow failures, so only a spy shows
-    // they never run for a refused scope.
-    const rules = jest.spyOn(
-      await import('../lib/plan-detection-config'),
-      'resolveWorktreePlanDetectionRules',
-    );
-    const persistence = await import('../lib/detected-plan-persistence');
-    const reads = jest.spyOn(persistence, 'readDetectedPlans');
-    const updates = jest.spyOn(persistence, 'updateDetectedPlan');
+    // they never run for a refused scope: the daemon's rule source reads the
+    // preferences file first, and its reads and saves go through these mocks.
+    const fsPromises = await import('node:fs/promises');
+    const reads = jest.mocked(fsPromises.readFile);
+    const updates = jest.mocked(fsPromises.writeFile);
+    reads.mockClear();
+    updates.mockClear();
+    const readsOf = (path: string): unknown[][] =>
+      reads.mock.calls.filter(([read]) => read === path);
     try {
       await expect(
         dispatcher.instruction(
@@ -4212,13 +4371,16 @@ describe('detected plans on core.plan (CAN-4165 PR 5b)', () => {
           code: 'core.plan.readOnlyScope',
         },
       });
-      expect(rules).not.toHaveBeenCalled();
-      expect(reads).not.toHaveBeenCalled();
+      expect(
+        reads.mock.calls.filter(
+          ([read]) =>
+            typeof read === 'string' && read.endsWith('preferences.json'),
+        ),
+      ).toEqual([]);
+      expect(readsOf(file)).toEqual([]);
       expect(updates).not.toHaveBeenCalled();
     } finally {
-      rules.mockRestore();
-      reads.mockRestore();
-      updates.mockRestore();
+      reads.mockClear();
     }
     expect(readFileSync(file, 'utf8')).toBe(DAMAGED);
     rmSync(file, { force: true });
@@ -4312,5 +4474,398 @@ describe('detected plans on core.plan (CAN-4165 PR 5b)', () => {
         candidatePaths: Array.from({ length: 10_001 }, () => 'src/index.ts'),
       }),
     ).rejects.toThrow('Invalid operation parameters.');
+  });
+});
+
+describe('detected-plan writes after a lost daemon reply (CAN-9910)', () => {
+  it('announces the list as it is now when a same-key retry replays an older one', async () => {
+    const { createCorePlanAdapter } =
+      await import('../canopy-runtime/core-plan-adapter');
+    const { CanopyOperationError } = await import('@canopy/core-runtime');
+    const scope = { projectId: 'golden-plans', worktreeId: 'golden-wt-lost' };
+    const entry = (
+      status: 'detected' | 'dismissed' | 'imported',
+    ): Record<string, unknown> => ({
+      id: 'entry-1',
+      sourceRepoId: WORKSPACE_ROOT_REPO_ID,
+      sourceFilePath: 'plan.md',
+      status,
+      bannerSeen: false,
+      detectedInChatId: 'golden-chat-lost',
+      detectedAt: '2026-12-11T00:00:00.000Z',
+    });
+    // The dismissal commits, but its reply is lost and the windows can't be
+    // reconciled during the outage; a retry is refused before the send; a
+    // newer import commits; the next retry replays the dismissal's list,
+    // which is no longer current.
+    const update = jest
+      .fn()
+      .mockRejectedValueOnce(
+        new CanopyOperationError({
+          kind: 'unavailable',
+          message: 'The reply was lost.',
+          retry: { kind: 'same_idempotency_key' },
+        }),
+      )
+      .mockRejectedValueOnce(
+        new CanopyOperationError({
+          kind: 'unavailable',
+          message: 'Nothing was sent.',
+          retry: { kind: 'never' },
+        }),
+      )
+      .mockResolvedValueOnce({ detected: [entry('dismissed')] });
+    const detectedList = jest
+      .fn()
+      .mockRejectedValueOnce(new Error('The daemon is unavailable.'))
+      .mockResolvedValue([entry('imported')]);
+    // The production publisher, inside the legacy channels' projection,
+    // which announces nothing for a write the channel answers itself.
+    const { withTrackedPlansIpcProjection } =
+      await import('../canopy-runtime/plan-update-publisher');
+    const adapter = createCorePlanAdapter({
+      operations: { detectedList } as never,
+      detectedWrites: { scan: jest.fn(), update },
+      lateReconcileDelaysMs: [],
+    });
+    broadcasts.length = 0;
+    const published = (): unknown[] =>
+      broadcasts
+        .filter(({ channel }) => channel === IPC_CHANNELS.detectedPlansUpdated)
+        .map(({ payload }) => payload);
+    const direct = adapter.instructions['core.plan.detected.update'];
+    const handler = (...args: Parameters<typeof direct>): Promise<unknown> =>
+      withTrackedPlansIpcProjection(async () => direct(...args));
+    const params = { scope, entryId: 'entry-1', status: 'dismissed' as const };
+    const context = {
+      requestId: 'lost-reply',
+      caller: { ...RENDERER, grants: ['core.plan.write' as const] },
+      metadata: {
+        idempotencyKey: 'lost-reply-key',
+        deadlineAt: '2999-01-01T00:00:00.000Z',
+      },
+      signal: new AbortController().signal,
+    };
+    await expect(handler(params, context)).rejects.toMatchObject({
+      payload: { retry: { kind: 'same_idempotency_key' } },
+    });
+    // The caller's own deadline goes with the write, so the daemon ends it
+    // there too.
+    expect(update).toHaveBeenNthCalledWith(
+      1,
+      params,
+      context.caller,
+      'lost-reply-key',
+      context.signal,
+      '2999-01-01T00:00:00.000Z',
+    );
+    await expect(handler(params, context)).rejects.toMatchObject({
+      payload: { retry: { kind: 'never' } },
+    });
+    // Nothing was announced: the outage's read failed, and a refusal before
+    // the send keeps the write uncertain.
+    expect(published()).toEqual([]);
+    // The caller gets the first outcome; the windows hear the list as it is.
+    await expect(handler(params, context)).resolves.toEqual({
+      detected: [entry('dismissed')],
+    });
+    // Every window hears the reconciled list, even from a channel's call.
+    expect(published()).toEqual([{ ...scope, entries: [entry('imported')] }]);
+  });
+
+  it("sends a channel write's own push in the worktree's order, never after a newer reconciled list", async () => {
+    const { createCorePlanAdapter } =
+      await import('../canopy-runtime/core-plan-adapter');
+    const { CanopyOperationError } = await import('@canopy/core-runtime');
+    const { withTrackedPlansIpcProjection } =
+      await import('../canopy-runtime/plan-update-publisher');
+    const { sendToWindow } = await import('../lib/window-send');
+    const scope = { projectId: 'golden-plans', worktreeId: 'golden-wt-order' };
+    const entry = (
+      status: 'detected' | 'dismissed' | 'imported',
+    ): Record<string, unknown> => ({
+      id: 'entry-1',
+      sourceRepoId: WORKSPACE_ROOT_REPO_ID,
+      sourceFilePath: 'plan.md',
+      status,
+      bannerSeen: false,
+      detectedInChatId: 'golden-chat-order',
+      detectedAt: '2026-12-11T00:00:00.000Z',
+    });
+    const lost = (): Promise<never> =>
+      Promise.reject(
+        new CanopyOperationError({
+          kind: 'unavailable',
+          message: 'The reply was lost.',
+          retry: { kind: 'same_idempotency_key' },
+        }),
+      );
+    // A lost write's reconciliation holds the worktree's turn on a slow read;
+    // a channel's dismissal commits meanwhile; another lost write's
+    // reconciliation then reads the newer import at once.
+    let finishSlowRead!: (entries: unknown[]) => void;
+    const detectedList = jest
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishSlowRead = resolve;
+          }),
+      )
+      .mockResolvedValue([entry('imported')]);
+    let commitDismissal!: (result: unknown) => void;
+    const update = jest
+      .fn()
+      .mockImplementationOnce(lost)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            commitDismissal = resolve;
+          }),
+      )
+      .mockImplementationOnce(lost);
+    const adapter = createCorePlanAdapter({
+      operations: { detectedList } as never,
+      detectedWrites: { scan: jest.fn(), update },
+      lateReconcileDelaysMs: [],
+    });
+    const direct = adapter.instructions['core.plan.detected.update'];
+    // The detected-plans channel's projection, with its push to the window
+    // that asked.
+    const channel = (key: string): Promise<unknown> =>
+      withTrackedPlansIpcProjection(
+        async () =>
+          direct(
+            { scope, entryId: 'entry-1', status: 'dismissed' },
+            {
+              requestId: key,
+              caller: { ...RENDERER, grants: ['core.plan.write' as const] },
+              metadata: { idempotencyKey: key },
+              signal: new AbortController().signal,
+            },
+          ),
+        (event) => {
+          sendToWindow(null, IPC_CHANNELS.detectedPlansUpdated, event);
+        },
+      );
+    pushes.length = 0;
+    await expect(channel('order-lost-1')).rejects.toMatchObject({
+      payload: { retry: { kind: 'same_idempotency_key' } },
+    });
+    const dismissal = channel('order-dismiss');
+    await new Promise((resolve) => setImmediate(resolve));
+    commitDismissal({ detected: [entry('dismissed')] });
+    await new Promise((resolve) => setImmediate(resolve));
+    await expect(channel('order-lost-2')).rejects.toMatchObject({
+      payload: { retry: { kind: 'same_idempotency_key' } },
+    });
+    finishSlowRead([entry('detected')]);
+    await expect(dismissal).resolves.toEqual({
+      detected: [entry('dismissed')],
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    // The dismissal's reply settled after another list reached the
+    // windows, so it may be older than that list: the windows hear the list
+    // as it is now in its turn, and the older dismissal never lands after
+    // the newer import.
+    expect(
+      pushes
+        .filter(
+          ({ channel: sent }) => sent === IPC_CHANNELS.detectedPlansUpdated,
+        )
+        .map(({ payload }) => payload),
+    ).toEqual([
+      { ...scope, entries: [entry('detected')] },
+      { ...scope, entries: [entry('imported')] },
+      { ...scope, entries: [entry('imported')] },
+    ]);
+  });
+
+  it("sends a channel write's list to the window that asked, in the worktree's turn", async () => {
+    const { createCorePlanAdapter } =
+      await import('../canopy-runtime/core-plan-adapter');
+    const { withTrackedPlansIpcProjection } =
+      await import('../canopy-runtime/plan-update-publisher');
+    const scope = { projectId: 'golden-plans', worktreeId: 'golden-wt-push' };
+    const dismissed = {
+      id: 'entry-1',
+      sourceRepoId: WORKSPACE_ROOT_REPO_ID,
+      sourceFilePath: 'plan.md',
+      status: 'dismissed',
+      bannerSeen: false,
+      detectedInChatId: 'golden-chat-push',
+      detectedAt: '2026-12-11T00:00:00.000Z',
+    };
+    const adapter = createCorePlanAdapter({
+      operations: { detectedList: jest.fn() } as never,
+      detectedWrites: {
+        scan: jest.fn(),
+        update: jest.fn().mockResolvedValue({ detected: [dismissed] }),
+      },
+      lateReconcileDelaysMs: [],
+    });
+    const channelPushes: unknown[] = [];
+    broadcasts.length = 0;
+    await withTrackedPlansIpcProjection(
+      async () =>
+        adapter.instructions['core.plan.detected.update'](
+          { scope, entryId: 'entry-1', status: 'dismissed' },
+          {
+            requestId: 'push-key',
+            caller: { ...RENDERER, grants: ['core.plan.write' as const] },
+            metadata: { idempotencyKey: 'push-key' },
+            signal: new AbortController().signal,
+          },
+        ),
+      (event) => {
+        channelPushes.push(event);
+      },
+    );
+    // The window that asked hears it from its channel, and no other window.
+    expect(channelPushes).toEqual([{ ...scope, entries: [dismissed] }]);
+    expect(
+      broadcasts.filter(
+        ({ channel }) => channel === IPC_CHANNELS.detectedPlansUpdated,
+      ),
+    ).toEqual([]);
+  });
+
+  it('reads the list again after a lost reply, so a scan the daemon commits later still reaches the windows', async () => {
+    const { createCorePlanAdapter } =
+      await import('../canopy-runtime/core-plan-adapter');
+    const { CanopyOperationError } = await import('@canopy/core-runtime');
+    const scope = { projectId: 'golden-plans', worktreeId: 'golden-wt-late' };
+    const detected = {
+      id: 'entry-late',
+      sourceRepoId: WORKSPACE_ROOT_REPO_ID,
+      sourceFilePath: 'late.md',
+      status: 'detected',
+      bannerSeen: false,
+      detectedInChatId: 'golden-chat-late',
+      detectedAt: '2026-12-11T00:00:00.000Z',
+    };
+    // The scan's reply is lost while the daemon is still probing the
+    // checkout: the first read finds nothing yet, a later one the commit.
+    const detectedList = jest
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([detected]);
+    const adapter = createCorePlanAdapter({
+      operations: { detectedList } as never,
+      detectedWrites: {
+        scan: jest.fn().mockRejectedValue(
+          new CanopyOperationError({
+            kind: 'unavailable',
+            message: 'The reply was lost.',
+            retry: { kind: 'same_idempotency_key' },
+          }),
+        ),
+        update: jest.fn(),
+      },
+      lateReconcileDelaysMs: [20],
+    });
+    broadcasts.length = 0;
+    await expect(
+      adapter.instructions['core.plan.detected.scan'](
+        { scope, chatId: 'golden-chat-late', candidatePaths: ['late.md'] },
+        {
+          requestId: 'late-key',
+          caller: { ...RENDERER, grants: ['core.plan.write' as const] },
+          metadata: { idempotencyKey: 'late-key' },
+          signal: new AbortController().signal,
+        },
+      ),
+    ).rejects.toMatchObject({
+      payload: { retry: { kind: 'same_idempotency_key' } },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(
+      broadcasts
+        .filter(({ channel }) => channel === IPC_CHANNELS.detectedPlansUpdated)
+        .map(({ payload }) => payload),
+    ).toEqual([
+      { ...scope, entries: [] },
+      { ...scope, entries: [detected] },
+    ]);
+  });
+
+  it("drops a lost reply's list read that never answers once its bound passes, so a later write's reply and window push still arrive", async () => {
+    const { createCorePlanAdapter } =
+      await import('../canopy-runtime/core-plan-adapter');
+    const { CanopyOperationError } = await import('@canopy/core-runtime');
+    const { withTrackedPlansIpcProjection } =
+      await import('../canopy-runtime/plan-update-publisher');
+    const scope = { projectId: 'golden-plans', worktreeId: 'golden-wt-stall' };
+    const dismissed = {
+      id: 'entry-stall',
+      sourceRepoId: WORKSPACE_ROOT_REPO_ID,
+      sourceFilePath: 'stall.md',
+      status: 'dismissed',
+      bannerSeen: false,
+      detectedInChatId: 'golden-chat-stall',
+      detectedAt: '2026-12-11T00:00:00.000Z',
+    };
+    // The lost reply's reconciliation read never answers, as a daemon list
+    // query with no deadline can; a later read would answer at once. The
+    // stalled read is handed a signal that its bound aborts, so the daemon
+    // request it sent is released rather than left pending.
+    const readSignals: (AbortSignal | undefined)[] = [];
+    const detectedList = jest
+      .fn()
+      .mockImplementationOnce(
+        (_scope: unknown, options?: { signal?: AbortSignal }) => {
+          readSignals.push(options?.signal);
+          return new Promise<never>(() => undefined);
+        },
+      )
+      .mockResolvedValue([dismissed]);
+    const update = jest
+      .fn()
+      .mockRejectedValueOnce(
+        new CanopyOperationError({
+          kind: 'unavailable',
+          message: 'The reply was lost.',
+          retry: { kind: 'same_idempotency_key' },
+        }),
+      )
+      .mockResolvedValueOnce({ detected: [dismissed] });
+    const adapter = createCorePlanAdapter({
+      operations: { detectedList } as never,
+      detectedWrites: { scan: jest.fn(), update },
+      lateReconcileDelaysMs: [],
+      reconcileReadTimeoutMs: 20,
+    });
+    const write = (key: string, pushed: unknown[]): Promise<unknown> =>
+      withTrackedPlansIpcProjection(
+        async () =>
+          adapter.instructions['core.plan.detected.update'](
+            { scope, entryId: 'entry-stall', status: 'dismissed' },
+            {
+              requestId: key,
+              caller: { ...RENDERER, grants: ['core.plan.write' as const] },
+              metadata: { idempotencyKey: key },
+              signal: new AbortController().signal,
+            },
+          ),
+        (event) => {
+          pushed.push(event);
+        },
+      );
+    await expect(write('stall-lost', [])).rejects.toMatchObject({
+      payload: { retry: { kind: 'same_idempotency_key' } },
+    });
+    const pushed: unknown[] = [];
+    const late = Symbol('late');
+    // The daemon answered the later write; its reply and its window's push
+    // arrive within the read's bound, not only once the stalled read does.
+    await expect(
+      Promise.race([
+        write('stall-next', pushed),
+        new Promise((resolve) => setTimeout(() => resolve(late), 1_000)),
+      ]),
+    ).resolves.toEqual({ detected: [dismissed] });
+    expect(pushed).toEqual([{ ...scope, entries: [dismissed] }]);
+    expect(readSignals).toHaveLength(1);
+    expect(readSignals[0]?.aborted).toBe(true);
   });
 });

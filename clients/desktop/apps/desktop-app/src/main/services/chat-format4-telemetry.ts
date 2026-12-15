@@ -3,7 +3,7 @@ import { createDesktopInstrumentationOperationKey } from '@canopy/desktop-instru
 import {
   startDesktopOperation,
   succeedDesktopOperation,
-} from '@canopy/desktop-instrumentation/electron/main';
+} from '@canopy/desktop-instrumentation/node';
 import { ChatDeltaJournalIntegrityError } from '../lib/chat-delta-journal/format';
 
 /**

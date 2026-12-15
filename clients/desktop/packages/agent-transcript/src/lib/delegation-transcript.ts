@@ -11,6 +11,7 @@ import type {
 } from '../types';
 import type { TranscriptReducerState } from './transcript-parser';
 import { isPersistedToolOutputReference } from '../transcript-storage';
+import { redactToolCallInput } from './tool-call-input-redaction';
 import {
   persistedDelegationSnapshot,
   STREAM_CARD_KEY_CLASSES,
@@ -152,7 +153,7 @@ export function delegationChildMessages(
               type: 'tool_use',
               toolUseId: id,
               toolName: item.toolName,
-              input: item.input,
+              input: redactToolCallInput(item.input),
             },
             ...(item.output !== undefined
               ? [

@@ -30,6 +30,7 @@ import { redactSecrets } from '@canopy/execution-engine/lib/redaction';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { evaluateApproval } from '@canopy/desktop-shared/lib/approval-engine';
 import { addWorkspaceApprovalRule } from '../lib/approvals-persistence';
+import { addApprovalRuleInDaemon } from '../canopy-runtime/daemon-approvals-route';
 import { updatePreferencesFile } from '../lib/preferences-store';
 import { sendToWindow, type SendableBrowserWindow } from '../lib/window-send';
 import { getObservabilityService } from '../observability';
@@ -52,7 +53,9 @@ import {
   resolveExistingAncestorPath as resolveExistingAncestorPathFrom,
 } from './approval-rule-sources';
 import { clampToLiveApprovalMode } from './live-approval-modes';
+import type { ApprovalRevalidation } from '@canopy/core-runtime/node/agent/approvals/approval-requests';
 import {
+  getApprovalAuthorityRevision,
   getGlobalApprovalRulesRevision,
   getGlobalApprovalRulesSaveGeneration,
   getWorkspaceApprovalRulesRevision,
@@ -71,6 +74,37 @@ import {
 } from '../app-advisor/ambient-turn-policy';
 
 const RULES_CACHE_TTL_MS = 5000;
+
+/**
+ * Whether a mode-widening release the broker already settled may be applied
+ * (CAN-9909). Releases cross to the broker and back, and authority can move
+ * meanwhile: a narrowing or a saved deny rule whose `revise` has not reached
+ * the broker yet. The release stands unchanged only at the authority revision
+ * it was decided under. Otherwise the check is evaluated again against
+ * current policy and applied only if policy still allows it, at a revision
+ * that held still for the whole evaluation; a revision that keeps moving, or
+ * an evaluation that fails, denies it.
+ */
+async function hostReleaseStillStands(options: {
+  decidedUnder: number;
+  currentRevision: () => number;
+  reevaluate: () => Promise<ApprovalRevalidation>;
+  maxAttempts?: number;
+}): Promise<boolean> {
+  if (options.currentRevision() === options.decidedUnder) return true;
+  const attempts = options.maxAttempts ?? 3;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const revision = options.currentRevision();
+    let outcome: ApprovalRevalidation;
+    try {
+      outcome = await options.reevaluate();
+    } catch {
+      return false;
+    }
+    if (options.currentRevision() === revision) return outcome === 'allow';
+  }
+  return false;
+}
 
 export const APPROVAL_REQUEST_RESOLVED = 'approval_request_resolved';
 
@@ -360,6 +394,32 @@ export function createApprovalSession(
    */
   const modeWidenedRequestIds = new Set<string>();
   /**
+   * A mode-widening release crosses to the pending approval broker, and
+   * authority can move while it is in flight, before main's `revise` reaches
+   * the broker to fence it (a narrowing, or a deny rule just saved). The
+   * grant is only applied here in main, so each release gets one verdict,
+   * taken the first time anyone asks (the release loop or the resuming
+   * check) by `hostReleaseStillStands`: unchanged authority, or policy that
+   * still allows the check at a stable revision. A release that does not
+   * stand is denied, never run. Verdicts are kept until dispose or
+   * invalidation, so both readers always see the same one; request ids are
+   * never reused.
+   */
+  const hostReleaseChecks = new Map<string, () => Promise<boolean>>();
+  const hostReleaseVerdicts = new Map<string, Promise<boolean>>();
+  function hostReleaseStands(requestId: string): Promise<boolean> {
+    const known = hostReleaseVerdicts.get(requestId);
+    if (known !== undefined) return known;
+    const stands =
+      hostReleaseChecks.get(requestId)?.() ?? Promise.resolve(true);
+    hostReleaseVerdicts.set(requestId, stands);
+    return stands;
+  }
+  function forgetHostRelease(requestId: string): void {
+    hostReleaseChecks.delete(requestId);
+    hostReleaseVerdicts.delete(requestId);
+  }
+  /**
    * Bumped by every widening that gets as far as re-evaluating. A check whose
    * policy read cleared under the *old* mode, and which was still inside
    * `setApprovalTurnTimerPaused`'s durable write when the widening landed, is
@@ -565,14 +625,28 @@ export function createApprovalSession(
       return true;
     }
     if (scope === 'project') {
-      await addWorkspaceApprovalRule(policyWorkspaceId, rule);
+      await addApprovalRuleInDaemon(
+        { scope: 'project', workspaceId: policyWorkspaceId, rule },
+        {},
+        async () => {
+          await addWorkspaceApprovalRule(policyWorkspaceId, rule);
+        },
+      );
       projectRulesCache = null;
       return true;
     }
-    await updatePreferencesFile((existing) => ({
-      globalApprovalRules: [...existing.globalApprovalRules, rule],
-    }));
-    markGlobalApprovalRulesChanged();
+    await addApprovalRuleInDaemon({ scope: 'global', rule }, {}, async () => {
+      // A widening is never queued for a later replay: while the daemon
+      // cannot take it, the save is refused and this check denied (CAN-9909).
+      await updatePreferencesFile(
+        (existing) => ({
+          globalApprovalRules: [...existing.globalApprovalRules, rule],
+        }),
+        undefined,
+        { route: 'internal', conditional: rule.behavior !== 'deny' },
+      );
+      markGlobalApprovalRulesChanged();
+    });
     globalRulesCache = null;
     return true;
   }
@@ -602,7 +676,13 @@ export function createApprovalSession(
     let canonical: Awaited<ReturnType<typeof canonicalizeCheck>>;
     let protectedFileWritePaths: string[];
     let protectedFileWriteOnlyPaths: string[];
+    // Rule saves bump these when they start and when they settle; both only
+    // grow, so an unchanged sum means no save started or ended meanwhile.
+    const savesSoFar = (): number =>
+      getWorkspaceApprovalRulesSaveGeneration(policyWorkspaceId) +
+      getGlobalApprovalRulesSaveGeneration();
     for (;;) {
+      const saves = savesSoFar();
       [
         projectRules,
         globalRules,
@@ -619,7 +699,12 @@ export function createApprovalSession(
       if (
         projectRules.revision ===
           getWorkspaceApprovalRulesRevision(policyWorkspaceId) &&
-        globalRules.revision === getGlobalApprovalRulesRevision()
+        globalRules.revision === getGlobalApprovalRulesRevision() &&
+        // A save that started after the rules loaded may commit a removal
+        // before this check's caller acts: load again (CAN-9909). The loads
+        // wait for saves in flight, so none is in flight past this test, and
+        // there is no await from it to the evaluation below.
+        saves === savesSoFar()
       ) {
         break;
       }
@@ -801,8 +886,17 @@ export function createApprovalSession(
       });
       cancellation.throwIfCancelled();
       cancellation.accept();
-      if (bridged.kind === 'decision') promptDecision = bridged.decision;
-      else policyEnded = bridged.kind;
+      if (
+        bridged.kind === 'decision' &&
+        bridged.by === 'host' &&
+        registeredRequestId !== undefined &&
+        !(await hostReleaseStands(registeredRequestId))
+      ) {
+        // Released under a mode that narrowed before the grant was applied.
+        policyEnded = 'revalidation_failed';
+      } else if (bridged.kind === 'decision') {
+        promptDecision = bridged.decision;
+      } else policyEnded = bridged.kind;
     } catch {
       cancellation.throwIfCancelled();
       recordDecision({
@@ -1558,79 +1652,114 @@ export function createApprovalSession(
       return entry !== undefined && !entry.cancellation.isCancelled();
     });
 
-    // Third and final read of the live authority registry, immediately before
-    // the synchronous claim below and with no await after it. The downgrade
-    // path publishes to that registry synchronously *before* entering its
-    // queued operation, so a restriction that landed while the commit above
-    // was writing would otherwise be invisible here — and these prompts would
-    // be allowed under the wider mode while live authority had already
-    // narrowed. Narrowing leaves every card standing; the speculative receipt
+    // Read the live authority registry again immediately before each release.
+    // The downgrade path publishes to that registry synchronously *before*
+    // entering its queued operation, so a restriction that landed while the
+    // commit above was writing, or during an earlier release's daemon round
+    // trip, would otherwise be invisible here — and these prompts would be
+    // allowed under the wider mode while live authority had already narrowed.
+    // Narrowing leaves every remaining card standing; the speculative receipt
     // is withdrawn below.
-    const liveModeAtGrant =
-      clampToLiveApprovalMode(
+    const liveModeIsWide = (): boolean =>
+      (clampToLiveApprovalMode(
         ctx.projectId,
         ctx.worktreeId,
         ctx.chatId,
         effectiveMode,
-      ) ?? effectiveMode;
+      ) ?? effectiveMode) === effectiveMode;
 
     const released: string[] = [];
     const releasedTitles: string[] = [];
-    if (liveModeAtGrant === effectiveMode) {
-      for (const { requestId, check, title, grantScope } of claimable) {
-        const entry = inFlightPrompts.get(requestId);
-        if (!entry || entry.cancellation.isCancelled()) {
-          continue;
-        }
-        // Mark before settling: `resolveApprovalFromMain` settles the bridge
-        // promise synchronously, so the resuming `promptForDecision` could
-        // read this map at any point afterwards. It is NOT merely the next
-        // microtask — that continuation first runs its `finally`, which awaits
-        // the durable turn-timer resume — so the mark has to survive an
-        // arbitrary I/O window, and a concurrent re-evaluation must not clear
-        // one it did not create.
-        //
-        // `claimable` was rechecked after the receipt write, so a request
-        // removed by a competing settlement cannot be claimed twice. Keep
-        // mark ownership explicit as a defensive compare-and-delete guard:
-        // when resolution loses to another actor, clear only a mark this
-        // iteration added, never one already protecting that actor's grant.
-        const hadMark = modeWidenedRequestIds.has(requestId);
-        modeWidenedRequestIds.add(requestId);
-        const resolved = resolveApprovalFromMain(requestId, ctx.sessionKey, {
+    for (const { requestId, check, title, grantScope } of claimable) {
+      const entry = inFlightPrompts.get(requestId);
+      if (!entry || entry.cancellation.isCancelled()) {
+        continue;
+      }
+      // The authority revision is read before the live mode, with no await
+      // between them, and the release carries it: the daemon refuses the
+      // release once main reported a newer revision (a narrowing that lands
+      // during the round trip), so a stale wider mode cannot settle it.
+      const authorityRevision = getApprovalAuthorityRevision();
+      if (
+        disposed ||
+        promptGeneration !== startGeneration ||
+        !liveModeIsWide()
+      ) {
+        break;
+      }
+      // Mark before settling. `resolveApprovalFromMain` awaits a daemon round
+      // trip; the resuming `promptForDecision` continuation can run at any
+      // point after the daemon settles. The mark must survive an arbitrary
+      // I/O window; a concurrent re-evaluation must not clear one it did not
+      // create. Keep mark ownership explicit as a defensive compare-and-delete
+      // guard: when resolution loses to another actor, clear only a mark this
+      // iteration added, never one already protecting that actor's grant.
+      //
+      // `claimable` was rechecked after the receipt write, so a request
+      // removed by a competing settlement cannot be claimed twice.
+      const hadMark = modeWidenedRequestIds.has(requestId);
+      modeWidenedRequestIds.add(requestId);
+      hostReleaseVerdicts.delete(requestId);
+      hostReleaseChecks.set(requestId, () =>
+        hostReleaseStillStands({
+          decidedUnder: authorityRevision,
+          currentRevision: getApprovalAuthorityRevision,
+          reevaluate: async () =>
+            (await evaluateCheckFailClosed(check))?.evaluation.outcome ??
+            'failed',
+        }),
+      );
+      const resolved = await resolveApprovalFromMain(
+        requestId,
+        ctx.sessionKey,
+        {
           behavior: 'allow',
           // `once` deliberately: the widening already persisted the *mode*.
           // Minting a rule from a mode change would be a second, unrequested
           // durable grant the user never asked for.
           scope: 'once',
-        });
-        if (!resolved) {
-          if (!hadMark) {
-            modeWidenedRequestIds.delete(requestId);
-          }
-          continue;
+        },
+        authorityRevision,
+      );
+      if (!resolved) {
+        if (!hadMark) {
+          modeWidenedRequestIds.delete(requestId);
         }
-        entry.cancellation.accept();
-        inFlightPrompts.delete(requestId);
-        // Recorded HERE, not in the resuming continuation. This is the one
-        // point that knows the grant actually happened, and it has no early
-        // return after it. `promptForDecision`'s `disposed || generation !==
-        // promptGeneration` guards return without recording, and one is
-        // reachable for a widened grant precisely because the `finally` above
-        // it awaits a durable write. Recording there could drop the audit
-        // record for a privileged action already committed to the transcript
-        // and announced to the renderer. `grantScope` names the tier that
-        // actually granted the allow, which a rule landing while the card sat
-        // there can own instead of the mode change.
-        recordDecision({
-          decision: 'allow',
-          scope: grantScope,
-          targetKind: check.kind,
-          source: 'mode-widened',
-        });
-        released.push(requestId);
-        releasedTitles.push(title);
+        forgetHostRelease(requestId);
+        continue;
       }
+      // The broker settled it. A narrowing that landed during the round trip
+      // denies it (the resuming check reads the same verdict) and stops the
+      // remaining releases; otherwise it is recorded in full.
+      if (!(await hostReleaseStands(requestId))) {
+        if (!hadMark) modeWidenedRequestIds.delete(requestId);
+        // The broker withdraws nothing for a host answer and this release
+        // gets no auto-resolved notice, so take its card down here.
+        sendToWindow(ctx.getWindow(), IPC_CHANNELS.approvalCancelled, {
+          requestId,
+        });
+        break;
+      }
+      entry.cancellation.accept();
+      inFlightPrompts.delete(requestId);
+      // Recorded HERE, not in the resuming continuation. This is the one
+      // point that knows the grant actually happened, and it has no early
+      // return after it. `promptForDecision`'s `disposed || generation !==
+      // promptGeneration` guards return without recording, and one is
+      // reachable for a widened grant precisely because the `finally` above
+      // it awaits a durable write. Recording there could drop the audit
+      // record for a privileged action already committed to the transcript
+      // and announced to the renderer. `grantScope` names the tier that
+      // actually granted the allow, which a rule landing while the card sat
+      // there can own instead of the mode change.
+      recordDecision({
+        decision: 'allow',
+        scope: grantScope,
+        targetKind: check.kind,
+        source: 'mode-widened',
+      });
+      released.push(requestId);
+      releasedTitles.push(title);
     }
 
     // Correct the speculative receipt whenever the claim set shrank — the user
@@ -1696,6 +1825,8 @@ export function createApprovalSession(
     invalidatePending(): void {
       promptGeneration++;
       modeWidenedRequestIds.clear();
+      hostReleaseChecks.clear();
+      hostReleaseVerdicts.clear();
       staleDenyObservedRequestIds.clear();
       lastWideningPreviousMode = undefined;
       rejectAllApprovalsForSession(ctx.sessionKey, 'turn_cancelled');
@@ -1705,6 +1836,8 @@ export function createApprovalSession(
       unregisterSession();
       inFlightPrompts.clear();
       modeWidenedRequestIds.clear();
+      hostReleaseChecks.clear();
+      hostReleaseVerdicts.clear();
       staleDenyObservedRequestIds.clear();
       lastWideningPreviousMode = undefined;
       rejectAllApprovalsForSession(ctx.sessionKey);

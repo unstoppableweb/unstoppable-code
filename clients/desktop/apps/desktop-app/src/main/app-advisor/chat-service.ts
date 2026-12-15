@@ -1,3 +1,7 @@
+import { BRAND } from '@canopy/brand/current';
+import { botModeHarnessRefusal } from './bot-mode-gate';
+import { botTaskResultContextFrom } from '@canopy/core-runtime/node/bots/task-result-delivery';
+import { readChatTabsFile } from '../lib/chat-tabs-reader';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { isDirectChatTurn } from '@canopy/desktop-shared/lib/input-request-kind';
 import { agentProcessIdleTimeoutMinutes } from '@canopy/desktop-shared/lib/agent-idle-timeout';
@@ -8,7 +12,7 @@ import {
   clearPresentationTurn,
   capturePresentationTurn,
   presentationChatKey,
-} from '../canopy-tools/presentation-state';
+} from '@canopy/desktop-shared/node/lib/presentation-state';
 import { browserHandoffs } from '../browser/browser-handoffs';
 import { assertCopilotModelAvailable } from '../copilot/connection';
 import { isCopilotRuntimeAvailable } from '../copilot/runtime-availability';
@@ -22,15 +26,15 @@ import {
   getTurnRootAcceptance,
   isOwnedDelegationEvent,
   parkBehindWake,
-} from '../agents/session-event-router';
-import { windowAgentInterfacePort } from '../agents/agent-interface-port';
+} from '@canopy/core-runtime/node/agent/session';
+import { windowAgentInterfacePort } from '../agent-host-adapters/window-agent-interface-port';
 import {
   beginChatTurnRun,
   deferredReloadEventNamespace,
   type ChatTurnRunHandle,
 } from '../agent-runs/turn-runs';
 import { chatTurnApprovalRevision } from '../agent-runs/turn-approval-revision';
-import type { AgentSessionOptions } from '../agents/types';
+import type { AgentSessionOptions } from '@canopy/core-runtime/node/agent/session';
 import type { BrowserWindow } from 'electron';
 import {
   APP_ADVISOR_PROJECT_ID,
@@ -54,6 +58,10 @@ import { resolveAiCreditsScopeOwner } from '../agents/work-owner';
 import { assertTurnModelGatewayRoute } from '../lib/model-gateway-turn';
 import { codexServiceTierForModelConfig } from '@canopy/execution-engine/lib/codex-model-config';
 import { applyAgentSessionCodexSpeed } from '@canopy/execution-engine/lib/codex-speed';
+import {
+  applyQuickTurnThinking,
+  quickTurnModelConfig,
+} from '../lib/quick-turn-model-config';
 import { turnSessionApprovalRules } from '@canopy/desktop-shared/lib/send-approval-narrowing';
 import {
   appendUserOverallPreferencesBlock,
@@ -75,8 +83,9 @@ import {
   shouldRecreateSessionOnNextTurn,
   isSessionAccountProxyRouted,
   isSessionAiCreditsRouted,
-} from '../agents/session-manager';
-import { captureTypedSteerTurnModelConfig } from '../agents/typed-steer-turn-model-config';
+  type AgentSession,
+} from '@canopy/core-runtime/node/agent/session';
+import { captureTypedSteerTurnModelConfig } from '@canopy/core-runtime/node/agent/session';
 import { sendToWindowDetailed } from '../lib/window-send';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
 import {
@@ -85,9 +94,12 @@ import {
   isRecord,
   isTerminalChatEventData,
   readCodexRootThreadId,
-} from '../lib/chat-turn-audit';
-import { buildAppAdvisorUserPromptEvent } from '../lib/chat-trusted-user-prompt';
-import { describeChatEventData } from '../lib/chat-event-description';
+} from '@canopy/desktop-shared/node/lib/chat-turn-audit';
+import {
+  buildAppAdvisorUserPromptEvent,
+  retryableAcceptance,
+} from '../lib/chat-trusted-user-prompt';
+import { describeChatEventData } from '@canopy/desktop-shared/node/lib/chat-event-description';
 import { getResourceMonitorService } from '../resource-monitor';
 import { createAppAdvisorToolRuntime } from './runtime';
 import type { AppAdvisorToolRuntimeSurfaces } from './runtime';
@@ -105,8 +117,10 @@ import { chatAddressPrompt } from '@canopy/desktop-shared/lib/chat-address-promp
 import { isBotProjectId, type BotId } from '@canopy/protocol/chat-targets';
 import {
   APP_ADVISOR_TOOL_REGISTRY,
-  isAppAdvisorMemoryToolKey,
+  isAppAdvisorBotChatToolKey,
+  isAppAdvisorDecisionToolKey,
 } from '@canopy/desktop-shared/lib/app-advisor-tools';
+import { isBotModesEnabled } from '../bots/bot-modes-rollout';
 import { isBotsExperimentEnabled } from '../bots/gate';
 import { botMemoryPromptFor } from '../bots/memory-prompt';
 import {
@@ -170,7 +184,7 @@ import {
   classifyProviderRunEvent,
   copyProviderRunProvenance,
   getProviderRunDescriptor,
-} from '../lib/provider-run-reconciliation';
+} from '@canopy/desktop-shared/node/lib/provider-run-reconciliation';
 import {
   claudeForkSessionIdFromInit,
   consumePersistedClaudeForkSessionMarker,
@@ -427,6 +441,7 @@ export async function dispatchAppAdvisorChatMessage(
   let advisorTurnRun: ChatTurnRunHandle | undefined;
   // Set once this send opens its observability chat turn.
   let observedTurnStarted = false;
+  let preparedAgain = false;
   try {
     const deferredToolsReloadEnabledResources =
       request.deferredToolsReloadEnabledResources;
@@ -575,6 +590,13 @@ export async function dispatchAppAdvisorChatMessage(
     if (ambientTurn && authoritativeExecutionHarness !== 'claude') {
       throw new Error(SLACK_AMBIENT_UNAVAILABLE_REFUSAL);
     }
+    // Bot modes (CAN-10155): only Claude checks each tool call against the
+    // Bot's mode, so a Bot turn on another harness runs only on Autopilot.
+    const harnessRefusal = await botModeHarnessRefusal(
+      request.projectId,
+      authoritativeExecutionHarness,
+    );
+    if (harnessRefusal !== null) throw new Error(harnessRefusal);
     if (
       request.executionHarness !== undefined &&
       request.executionHarness !== authoritativeExecutionHarness &&
@@ -621,12 +643,14 @@ export async function dispatchAppAdvisorChatMessage(
     // gets the shared Bot rules after the base prompt and a generated
     // identity block at the start of each turn's message (BOTS-05). Off, the
     // prompt and the message are exactly as before (N1).
-    const botIdentity = await resolveBotTurnIdentity(
-      turnBotId,
-      request.contextProjectId === undefined
+    // An ambient Slack turn gets no Bot mode lines: its own read-only
+    // guidance decides (CAN-10153).
+    const botIdentity = await resolveBotTurnIdentity(turnBotId, {
+      ambientTurn,
+      ...(request.contextProjectId === undefined
         ? {}
-        : { contextProjectId: request.contextProjectId },
-    );
+        : { contextProjectId: request.contextProjectId }),
+    });
     const appAdvisorSystemPrompt = [
       APP_ADVISOR_SYSTEM_PROMPT,
       ...(botIdentity === null ? [] : [botIdentity.systemPrompt]),
@@ -728,15 +752,23 @@ export async function dispatchAppAdvisorChatMessage(
         : null;
     // CAN-8875: task results posted into this chat since the Bot's last
     // reply (no Bot turn ran for them) reach the Bot with this turn.
-    const taskResultContext = await import('../bots/task-result-delivery')
-      .then(({ botTaskResultTurnContext }) =>
-        botTaskResultTurnContext({
-          projectId: request.projectId,
-          worktreeId: request.worktreeId,
-          chatId: request.chatId,
-          userMessageId: request.userMessageId,
-        }),
-      )
+    const taskResultContext = await readChatTabsFile(
+      request.projectId,
+      request.worktreeId,
+      { chatIds: [request.chatId], pageOnly: true },
+    )
+      .then((tabs) => {
+        const tab = tabs.tabs.find(
+          (candidate) => candidate.id === request.chatId,
+        );
+        return tab
+          ? botTaskResultContextFrom(
+              tab.messages,
+              request.userMessageId,
+              BRAND.displayName,
+            )
+          : null;
+      })
       .catch(() => null);
     // An ambient turn's own guidance comes first, from this computer: the
     // message's note is the web's, and its text is someone else's.
@@ -789,9 +821,7 @@ export async function dispatchAppAdvisorChatMessage(
       providerType,
       get approvalMode(): ApprovalMode {
         // Warm sessions retain this runtime, not the next dispatch's context.
-        return (
-          toolApprovalSession?.getAppliedApprovalMode?.() ?? toolApprovalMode
-        );
+        return session?.getAppliedApprovalMode?.() ?? toolApprovalMode;
       },
       sessionApprovalRules: turnApproval.sessionApprovalRules,
       pluginSelections,
@@ -818,16 +848,22 @@ export async function dispatchAppAdvisorChatMessage(
       codexMaxConcurrentSubagents: preferences.codexMaxConcurrentSubagents,
       // The memory tools are left out so every session's hash is the same
       // as before BOTS-25 phase 02c; a session's memory tools come from its
-      // start-time record instead.
+      // start-time record instead. RunCheck counts only while the Bot modes
+      // switch is on, so turning it on starts sessions that list it.
       tools: Object.values(APP_ADVISOR_TOOL_REGISTRY)
-        .filter((tool) => !isAppAdvisorMemoryToolKey(tool.canonicalKey))
+        .filter(
+          (tool) =>
+            !isAppAdvisorBotChatToolKey(tool.canonicalKey) &&
+            !isAppAdvisorDecisionToolKey(tool.canonicalKey) &&
+            (tool.canonicalKey !== 'run_check' || isBotModesEnabled()),
+        )
         .map((tool) => ({
           key: tool.canonicalKey,
           claude: tool.claudeToolName,
           codex: tool.codexToolName,
         })),
     });
-    const modelConfig = resolveProviderModelConfig(
+    const chatModelConfig = resolveProviderModelConfig(
       executionHarness,
       {
         thinkingLevel,
@@ -839,6 +875,12 @@ export async function dispatchAppAdvisorChatMessage(
       },
       preferences.providerModelConfigDefaults,
     );
+    // A quick turn (voice mode's lookups) caps this turn only: the chat and
+    // its session keep the chat's own settings.
+    const modelConfig =
+      request.quickTurn === true
+        ? quickTurnModelConfig(chatModelConfig, executionHarness)
+        : chatModelConfig;
     const chatStateService = getChatStateService();
     // Trusted send's atomic compare-and-create has no chat command equivalent in Phase 0A.
     await chatStateService.ensureChatForTrustedSend(
@@ -848,7 +890,7 @@ export async function dispatchAppAdvisorChatMessage(
         providerType,
         model: selectedModel,
         executionHarness,
-        modelConfig,
+        modelConfig: chatModelConfig,
         pluginSelections,
         deferredToolsAllowed,
       },
@@ -887,6 +929,17 @@ export async function dispatchAppAdvisorChatMessage(
         );
         if (accepted) {
           options.onTurnAccepted?.();
+          // Sent before, so no provider terminal follows this replay. Settle
+          // it here, as a worktree replay does, to release its gate.
+          endBotChatTurn({
+            projectId: request.projectId,
+            chatId: request.chatId,
+          });
+          getChatQueueService().onTurnTerminal(
+            request,
+            'complete',
+            request.userMessageId,
+          );
           return 'already_accepted';
         }
         // A replay whose prompt the queue removed after a refusal (possible
@@ -932,8 +985,8 @@ export async function dispatchAppAdvisorChatMessage(
     let eventCommitTail = Promise.resolve();
     // Commits this send's `:accepted` receipt and its chat start.
     let commitAcceptance: (() => Promise<void>) | undefined;
-    // Set once a remote send is handed off: its acceptance, retried before
-    // each provider event until it lands, so it precedes the turn's output.
+    // Set once the send is handed off: its acceptance, retried before each
+    // provider event until it lands, so it precedes the turn's output.
     let acceptanceAfterHandoff: (() => Promise<void>) | undefined;
     const retainedObservation = advisorChatObservations.get(request.chatId);
     let observation =
@@ -971,8 +1024,8 @@ export async function dispatchAppAdvisorChatMessage(
       planMode: false,
       approvalMode: turnApproval.approvalMode,
       sessionApprovalRules: turnApproval.sessionApprovalRules,
-      thinkingLevel: modelConfig.thinkingLevel,
-      modelConfig,
+      thinkingLevel: chatModelConfig.thinkingLevel,
+      modelConfig: chatModelConfig,
       model,
       selectedModel,
       // A provider's session id is meaningless to the other one, and
@@ -1021,6 +1074,11 @@ export async function dispatchAppAdvisorChatMessage(
       toolProfileHash,
       appAdvisorRuntime,
       ...(botMemorySession.tools ? { appAdvisorMemoryTools: true } : {}),
+      // RecordDecision (CAN-10156) rides on the Bot chat session's tools and
+      // the Bot modes switch as this session starts or resumes.
+      ...(botMemorySession.tools && isBotModesEnabled()
+        ? { appAdvisorDecisionTool: true }
+        : {}),
     };
     const turnRun = await beginChatTurnRun({
       scope: {
@@ -1051,278 +1109,297 @@ export async function dispatchAppAdvisorChatMessage(
       },
     });
     advisorTurnRun = turnRun;
-    const session = await turnRun.execute(() =>
-      getOrCreateRoutedSession(
-        sessionOptions,
-        turnRun.observe(
-          (
-            data: unknown,
-            markPersistenceSettled?: () => void,
-          ): Promise<void> => {
-            const receiptClassification = classifyProviderRunEvent(data, {
-              projectId: request.projectId,
-              worktreeId: request.worktreeId,
-              chatId: request.chatId,
-            });
-            const isLateAtReceipt = receiptClassification.kind !== 'ordinary';
-            // Router acceptance metadata is held against the original routed event.
-            // A deferred-tools continuation clone below cannot carry that metadata.
-            const turnRootAcceptance = getTurnRootAcceptance(data);
-            if (!isLateAtReceipt) {
-              const initSessionId = readCodexRootThreadId(data);
-              codexRootThreadId = initSessionId ?? codexRootThreadId;
-              // The provider session's root `system/init` names it (a Claude
-              // session or a Codex thread): a Bot chat session with memory
-              // is stored under it, to keep its memory across a restart.
+    const acquireSession = (): Promise<AgentSession> =>
+      turnRun.execute(() =>
+        getOrCreateRoutedSession(
+          sessionOptions,
+          turnRun.observe(
+            (
+              data: unknown,
+              markPersistenceSettled?: () => void,
+            ): Promise<void> => {
+              const receiptClassification = classifyProviderRunEvent(data, {
+                projectId: request.projectId,
+                worktreeId: request.worktreeId,
+                chatId: request.chatId,
+              });
+              const isLateAtReceipt = receiptClassification.kind !== 'ordinary';
+              // Router acceptance metadata is held against the original routed event.
+              // A deferred-tools continuation clone below cannot carry that metadata.
+              const turnRootAcceptance = getTurnRootAcceptance(data);
+              if (!isLateAtReceipt) {
+                const initSessionId = readCodexRootThreadId(data);
+                codexRootThreadId = initSessionId ?? codexRootThreadId;
+                // The provider session's root `system/init` names it (a Claude
+                // session or a Codex thread): a Bot chat session with memory
+                // is stored under it, to keep its memory across a restart.
+                if (
+                  initSessionId !== undefined &&
+                  isRecord(data) &&
+                  typeof data.parent_tool_use_id !== 'string'
+                )
+                  void bindBotChatMemorySession({
+                    projectId: request.projectId,
+                    chatId: request.chatId,
+                    providerSessionId: initSessionId,
+                  });
+              }
+              const occurredAt = new Date(Date.now()).toISOString();
+              let pickupObservation:
+                | Promise<AdvisorChatObservation | undefined>
+                | undefined;
               if (
-                initSessionId !== undefined &&
                 isRecord(data) &&
-                typeof data.parent_tool_use_id !== 'string'
+                data.type === 'canopy_input_delivery' &&
+                data.phase === 'picked-up' &&
+                data.startsTurn === true &&
+                data.turnRootAccepted !== false &&
+                typeof data.userMessageId === 'string'
+              ) {
+                pickupObservation =
+                  inputObservations.get(data.userMessageId) ??
+                  captureAdvisorChatObservation(request, data.userMessageId);
+                inputObservations.set(data.userMessageId, pickupObservation);
+              }
+              const forkSessionId =
+                !isLateAtReceipt && request.claudeForkSession
+                  ? claudeForkSessionIdFromInit(data)
+                  : null;
+              if (forkSessionId) {
+                void consumePersistedClaudeForkSessionMarker({
+                  workspaceId: request.projectId,
+                  worktreeId: request.worktreeId,
+                  chatId: request.chatId,
+                  sessionId: forkSessionId,
+                }).catch(() => undefined);
+              }
+              // Capture the terminal's role before queued persistence. The reload
+              // coordinator can finish starting the continuation while this event
+              // waits for disk, but the old terminal must still keep its timer open.
+              const preserveRemoteControlTimerForDeferredReload =
+                !isLateAtReceipt &&
+                isTerminalRuntimeChatEvent(data) &&
+                deferredToolsReloadCoordinator.hasActiveReload({
+                  projectId: request.projectId,
+                  worktreeId: request.worktreeId,
+                  chatId: request.chatId,
+                });
+              const providerEvent =
+                isDeferredToolsReloadContinuation &&
+                !continuationSettled &&
+                isRecord(data) &&
+                !isLateAtReceipt
+                  ? copyProviderRunProvenance(data, {
+                      ...data,
+                      canopy_turn_revival: true,
+                    })
+                  : data;
+              if (
+                !isLateAtReceipt &&
+                isDeferredToolsReloadContinuation &&
+                isRootTerminalChatEventData(data, codexRootThreadId)
+              ) {
+                continuationSettled = true;
+              }
+              // The turn ended: its Bot memory admission ends with it (R8-D02).
+              // A deferred-tools reload continues the same turn and keeps it.
+              if (
+                !isLateAtReceipt &&
+                isRootTerminalChatEventData(data, codexRootThreadId) &&
+                !preserveRemoteControlTimerForDeferredReload
               )
-                void bindBotChatMemorySession({
+                endBotChatTurn({
                   projectId: request.projectId,
                   chatId: request.chatId,
-                  providerSessionId: initSessionId,
                 });
-            }
-            const occurredAt = new Date(Date.now()).toISOString();
-            let pickupObservation:
-              | Promise<AdvisorChatObservation | undefined>
-              | undefined;
-            if (
-              isRecord(data) &&
-              data.type === 'canopy_input_delivery' &&
-              data.phase === 'picked-up' &&
-              data.startsTurn === true &&
-              data.turnRootAccepted !== false &&
-              typeof data.userMessageId === 'string'
-            ) {
-              pickupObservation =
-                inputObservations.get(data.userMessageId) ??
-                captureAdvisorChatObservation(request, data.userMessageId);
-              inputObservations.set(data.userMessageId, pickupObservation);
-            }
-            const forkSessionId =
-              !isLateAtReceipt && request.claudeForkSession
-                ? claudeForkSessionIdFromInit(data)
-                : null;
-            if (forkSessionId) {
-              void consumePersistedClaudeForkSessionMarker({
-                workspaceId: request.projectId,
-                worktreeId: request.worktreeId,
-                chatId: request.chatId,
-                sessionId: forkSessionId,
-              }).catch(() => undefined);
-            }
-            // Capture the terminal's role before queued persistence. The reload
-            // coordinator can finish starting the continuation while this event
-            // waits for disk, but the old terminal must still keep its timer open.
-            const preserveRemoteControlTimerForDeferredReload =
-              !isLateAtReceipt &&
-              isTerminalRuntimeChatEvent(data) &&
-              deferredToolsReloadCoordinator.hasActiveReload({
-                projectId: request.projectId,
-                worktreeId: request.worktreeId,
-                chatId: request.chatId,
-              });
-            const providerEvent =
-              isDeferredToolsReloadContinuation &&
-              !continuationSettled &&
-              isRecord(data) &&
-              !isLateAtReceipt
-                ? copyProviderRunProvenance(data, {
-                    ...data,
-                    canopy_turn_revival: true,
-                  })
-                : data;
-            if (
-              !isLateAtReceipt &&
-              isDeferredToolsReloadContinuation &&
-              isRootTerminalChatEventData(data, codexRootThreadId)
-            ) {
-              continuationSettled = true;
-            }
-            // The turn ended: its Bot memory admission ends with it (R8-D02).
-            // A deferred-tools reload continues the same turn and keeps it.
-            if (
-              !isLateAtReceipt &&
-              isRootTerminalChatEventData(data, codexRootThreadId) &&
-              !preserveRemoteControlTimerForDeferredReload
-            )
-              endBotChatTurn({
-                projectId: request.projectId,
-                chatId: request.chatId,
-              });
-            const eventData = isRecord(providerEvent) ? providerEvent : null;
-            const isStartingPickup = Boolean(
-              eventData &&
-              eventData.type === 'canopy_input_delivery' &&
-              eventData.phase === 'picked-up' &&
-              eventData.startsTurn === true &&
-              typeof eventData.userMessageId === 'string',
-            );
-            // At receipt, before the commit tail: a cancel still awaiting its
-            // lookup must already see that a newer turn began.
-            if (isStartingPickup) bumpRemoteControlTurnEpoch(request.chatId);
-            const sequence = eventSequence;
-            eventSequence += 1;
-            eventCommitTail = eventCommitTail
-              .then(async () => {
-                await acceptanceAfterHandoff?.().catch((error: unknown) =>
-                  logMainProcessError(
-                    'Failed to commit a remote Bot acceptance before a provider event',
-                    error,
-                  ),
-                );
-                const providerRunClassification = classifyProviderRunEvent(
-                  providerEvent,
-                  {
-                    projectId: request.projectId,
-                    worktreeId: request.worktreeId,
-                    chatId: request.chatId,
-                  },
-                );
-                if (providerRunClassification.kind === 'reject') {
-                  const descriptor = getProviderRunDescriptor(providerEvent);
-                  recordChatEventDropped({
-                    projectId: request.projectId,
-                    worktreeId: request.worktreeId,
-                    chatId: request.chatId,
-                    providerType,
-                    gate: 'canonical_admission_rejected',
-                    reason: providerRunClassification.reason,
-                    data: providerEvent,
-                    turnUserMessageId:
-                      descriptor?.executionUserMessageId ??
-                      executionUserMessageId,
-                  });
-                  markPersistenceSettled?.();
-                  return;
-                }
-                if (providerRunClassification.kind === 'transcript_only') {
-                  await chatStateService.ingestProviderEventWithResult({
-                    projectId: request.projectId,
-                    worktreeId: request.worktreeId,
-                    chatId: request.chatId,
-                    data: providerEvent,
-                    mutationId: request.deferredToolsReloadRequestId
-                      ? `${request.chatId}:${request.userMessageId}:deferred-reload:${request.deferredToolsReloadRequestId}:provider:${sequence}`
-                      : `${request.chatId}:${request.userMessageId}:provider:${sequence}`,
-                    providerType,
-                    turnUserMessageId:
-                      providerRunClassification.run.executionUserMessageId,
-                  });
-                  markPersistenceSettled?.();
-                  return;
-                }
-                const taggedRootId =
-                  eventData &&
-                  typeof eventData.canopy_turn_user_message_id === 'string'
-                    ? eventData.canopy_turn_user_message_id
-                    : undefined;
-                const isIdleStatusEvent =
-                  eventData?.type === 'system' &&
-                  eventData.subtype === 'status' &&
-                  eventData.status === 'idle';
-                // A delegate's snapshot keeps the tag of the turn that started
-                // it, so it is delivered even when that root was rejected.
-                if (
-                  taggedRootId &&
-                  rejectedTurnRoots.has(taggedRootId) &&
-                  !isStartingPickup &&
-                  !isOwnedDelegationEvent(eventData)
-                ) {
-                  const rejectedLease = rejectedTurnRoots.get(taggedRootId);
+              const eventData = isRecord(providerEvent) ? providerEvent : null;
+              const isStartingPickup = Boolean(
+                eventData &&
+                eventData.type === 'canopy_input_delivery' &&
+                eventData.phase === 'picked-up' &&
+                eventData.startsTurn === true &&
+                typeof eventData.userMessageId === 'string',
+              );
+              // At receipt, before the commit tail: a cancel still awaiting its
+              // lookup must already see that a newer turn began.
+              if (isStartingPickup) bumpRemoteControlTurnEpoch(request.chatId);
+              const sequence = eventSequence;
+              eventSequence += 1;
+              eventCommitTail = eventCommitTail
+                .then(async () => {
+                  await acceptanceAfterHandoff?.().catch((error: unknown) =>
+                    logMainProcessError(
+                      'Failed to commit a Bot acceptance before a provider event',
+                      error,
+                    ),
+                  );
+                  const providerRunClassification = classifyProviderRunEvent(
+                    providerEvent,
+                    {
+                      projectId: request.projectId,
+                      worktreeId: request.worktreeId,
+                      chatId: request.chatId,
+                    },
+                  );
+                  if (providerRunClassification.kind === 'reject') {
+                    const descriptor = getProviderRunDescriptor(providerEvent);
+                    recordChatEventDropped({
+                      projectId: request.projectId,
+                      worktreeId: request.worktreeId,
+                      chatId: request.chatId,
+                      providerType,
+                      gate: 'canonical_admission_rejected',
+                      reason: providerRunClassification.reason,
+                      data: providerEvent,
+                      turnUserMessageId:
+                        descriptor?.executionUserMessageId ??
+                        executionUserMessageId,
+                    });
+                    markPersistenceSettled?.();
+                    return;
+                  }
+                  if (providerRunClassification.kind === 'transcript_only') {
+                    await chatStateService.ingestProviderEventWithResult({
+                      projectId: request.projectId,
+                      worktreeId: request.worktreeId,
+                      chatId: request.chatId,
+                      data: providerEvent,
+                      mutationId: request.deferredToolsReloadRequestId
+                        ? `${request.chatId}:${request.userMessageId}:deferred-reload:${request.deferredToolsReloadRequestId}:provider:${sequence}`
+                        : `${request.chatId}:${request.userMessageId}:provider:${sequence}`,
+                      providerType,
+                      turnUserMessageId:
+                        providerRunClassification.run.executionUserMessageId,
+                    });
+                    markPersistenceSettled?.();
+                    return;
+                  }
+                  const taggedRootId =
+                    eventData &&
+                    typeof eventData.canopy_turn_user_message_id === 'string'
+                      ? eventData.canopy_turn_user_message_id
+                      : undefined;
+                  const isIdleStatusEvent =
+                    eventData?.type === 'system' &&
+                    eventData.subtype === 'status' &&
+                    eventData.status === 'idle';
+                  // A delegate's snapshot keeps the tag of the turn that started
+                  // it, so it is delivered even when that root was rejected.
                   if (
-                    rejectedLease &&
-                    isRootTerminalChatEventData(eventData, codexRootThreadId)
+                    taggedRootId &&
+                    rejectedTurnRoots.has(taggedRootId) &&
+                    !isStartingPickup &&
+                    !isOwnedDelegationEvent(eventData)
                   ) {
-                    // Retry cleanup only with the exact rejected lease. A newer
-                    // same-id acceptance has a different epoch and is untouched.
-                    getChatQueueService().rollbackTurnRevival(
-                      request,
-                      rejectedLease,
-                    );
+                    const rejectedLease = rejectedTurnRoots.get(taggedRootId);
+                    if (
+                      rejectedLease &&
+                      isRootTerminalChatEventData(eventData, codexRootThreadId)
+                    ) {
+                      // Retry cleanup only with the exact rejected lease. A newer
+                      // same-id acceptance has a different epoch and is untouched.
+                      getChatQueueService().rollbackTurnRevival(
+                        request,
+                        rejectedLease,
+                      );
+                    }
+                    if (isIdleStatusEvent) {
+                      // Idle is lifecycle-only for a rejected root. Session activity
+                      // listeners also reconcile, but wake reconciliation here when
+                      // this tagged provider frame is the only idle signal.
+                      getChatQueueService().reconcileSessionActivity();
+                    }
+                    markPersistenceSettled?.();
+                    return;
                   }
-                  if (isIdleStatusEvent) {
-                    // Idle is lifecycle-only for a rejected root. Session activity
-                    // listeners also reconcile, but wake reconciliation here when
-                    // this tagged provider frame is the only idle signal.
-                    getChatQueueService().reconcileSessionActivity();
-                  }
-                  markPersistenceSettled?.();
-                  return;
-                }
 
-                // A Bot turn's end is checked for `[SILENCE]` on the turn's
-                // committed messages (BOTS-05). A stamped copy keeps the
-                // event's provider-run provenance. Off, the event is unchanged.
-                const turnEvent =
-                  botIdentity !== null &&
-                  eventData !== null &&
-                  isRootTerminalChatEventData(eventData, codexRootThreadId)
-                    ? copyProviderRunProvenance(
-                        eventData,
-                        await stampBotSilentTurn(
+                  // A Bot turn's end is checked for `[SILENCE]` on the turn's
+                  // committed messages (BOTS-05). A stamped copy keeps the
+                  // event's provider-run provenance. Off, the event is unchanged.
+                  const turnEvent =
+                    botIdentity !== null &&
+                    eventData !== null &&
+                    isRootTerminalChatEventData(eventData, codexRootThreadId)
+                      ? copyProviderRunProvenance(
                           eventData,
-                          {
-                            projectId: request.projectId,
-                            worktreeId: request.worktreeId,
-                            chatId: request.chatId,
-                            userMessageId: executionUserMessageId,
-                          },
-                          (target) =>
-                            chatStateService.turnOpeningAndReplies(target),
-                        ),
-                      )
-                    : providerEvent;
-                const ingestResult =
-                  await chatStateService.ingestProviderEventWithResult({
-                    projectId: request.projectId,
-                    worktreeId: request.worktreeId,
-                    chatId: request.chatId,
-                    data: turnEvent,
-                    mutationId: request.deferredToolsReloadRequestId
-                      ? `${request.chatId}:${request.userMessageId}:deferred-reload:${request.deferredToolsReloadRequestId}:provider:${sequence}`
-                      : `${request.chatId}:${request.userMessageId}:provider:${sequence}`,
-                    providerType,
-                    turnUserMessageId: executionUserMessageId,
-                    // A Bot turn's `[SILENCE]` reply is marked in its own
-                    // write, before the turn's end can show it (BOTS-05).
-                    ...(botIdentity !== null
-                      ? { botTurnOpeningMessageId: executionUserMessageId }
-                      : {}),
-                  });
-                markPersistenceSettled?.();
-                if (
-                  isStartingPickup &&
-                  eventData &&
-                  typeof eventData.userMessageId === 'string' &&
-                  turnRootAcceptance?.accepted === true &&
-                  turnRootAcceptance.lease
-                ) {
-                  const pickupRootId = eventData.userMessageId;
-                  const isCurrentExecutionRoot =
-                    pickupRootId === executionUserMessageId;
+                          await stampBotSilentTurn(
+                            eventData,
+                            {
+                              projectId: request.projectId,
+                              worktreeId: request.worktreeId,
+                              chatId: request.chatId,
+                              userMessageId: executionUserMessageId,
+                            },
+                            (target) =>
+                              chatStateService.turnOpeningAndReplies(target),
+                          ),
+                        )
+                      : providerEvent;
+                  const ingestResult =
+                    await chatStateService.ingestProviderEventWithResult({
+                      projectId: request.projectId,
+                      worktreeId: request.worktreeId,
+                      chatId: request.chatId,
+                      data: turnEvent,
+                      mutationId: request.deferredToolsReloadRequestId
+                        ? `${request.chatId}:${request.userMessageId}:deferred-reload:${request.deferredToolsReloadRequestId}:provider:${sequence}`
+                        : `${request.chatId}:${request.userMessageId}:provider:${sequence}`,
+                      providerType,
+                      turnUserMessageId: executionUserMessageId,
+                      // A Bot turn's `[SILENCE]` reply is marked in its own
+                      // write, before the turn's end can show it (BOTS-05).
+                      ...(botIdentity !== null
+                        ? { botTurnOpeningMessageId: executionUserMessageId }
+                        : {}),
+                    });
+                  markPersistenceSettled?.();
                   if (
-                    ingestResult.pickup === 'accepted' ||
-                    ingestResult.pickup === 'already-accepted'
+                    isStartingPickup &&
+                    eventData &&
+                    typeof eventData.userMessageId === 'string' &&
+                    turnRootAcceptance?.accepted === true &&
+                    turnRootAcceptance.lease
                   ) {
-                    const confirmed = getChatQueueService().confirmTurnRevival(
-                      request,
-                      turnRootAcceptance.lease,
-                    );
-                    if (confirmed) {
-                      if (!isCurrentExecutionRoot) {
-                        executionUserMessageId = pickupRootId;
-                      }
-                      rejectedTurnRoots.delete(pickupRootId);
-                      observation = await pickupObservation;
-                      if (observation)
-                        advisorChatObservations.set(
-                          request.chatId,
-                          observation,
+                    const pickupRootId = eventData.userMessageId;
+                    const isCurrentExecutionRoot =
+                      pickupRootId === executionUserMessageId;
+                    if (
+                      ingestResult.pickup === 'accepted' ||
+                      ingestResult.pickup === 'already-accepted'
+                    ) {
+                      const confirmed =
+                        getChatQueueService().confirmTurnRevival(
+                          request,
+                          turnRootAcceptance.lease,
                         );
+                      if (confirmed) {
+                        if (!isCurrentExecutionRoot) {
+                          executionUserMessageId = pickupRootId;
+                        }
+                        rejectedTurnRoots.delete(pickupRootId);
+                        observation = await pickupObservation;
+                        if (observation)
+                          advisorChatObservations.set(
+                            request.chatId,
+                            observation,
+                          );
+                      } else if (!isCurrentExecutionRoot) {
+                        getChatQueueService().rollbackTurnRevival(
+                          request,
+                          turnRootAcceptance.lease,
+                        );
+                        if (!rejectedTurnRoots.has(pickupRootId)) {
+                          rejectedTurnRoots.set(
+                            pickupRootId,
+                            turnRootAcceptance.lease,
+                          );
+                        }
+                      } else {
+                        getChatQueueService().rollbackTurnRevival(
+                          request,
+                          turnRootAcceptance.lease,
+                        );
+                      }
                     } else if (!isCurrentExecutionRoot) {
                       getChatQueueService().rollbackTurnRevival(
                         request,
@@ -1334,163 +1411,149 @@ export async function dispatchAppAdvisorChatMessage(
                           turnRootAcceptance.lease,
                         );
                       }
-                    } else {
-                      getChatQueueService().rollbackTurnRevival(
-                        request,
-                        turnRootAcceptance.lease,
-                      );
-                    }
-                  } else if (!isCurrentExecutionRoot) {
-                    getChatQueueService().rollbackTurnRevival(
-                      request,
-                      turnRootAcceptance.lease,
-                    );
-                    if (!rejectedTurnRoots.has(pickupRootId)) {
-                      rejectedTurnRoots.set(
-                        pickupRootId,
-                        turnRootAcceptance.lease,
-                      );
                     }
                   }
-                }
-                // A router refusal remains a false-stamped presentation event even
-                // when canonical pickup observation rejects it. Other rejected
-                // provider events must not be observed or delivered.
-                const routerRefusal =
-                  isStartingPickup && turnRootAcceptance?.accepted === false;
-                if (ingestResult.outcome === 'not-applied' && !routerRefusal) {
-                  return;
-                }
-                getExecutionObservabilityIngest().observeChatEvent(
-                  request.projectId,
-                  request.worktreeId,
-                  request.chatId,
-                  turnEvent,
-                );
-                sendAppAdvisorChatEvent(
-                  options.getMainWindow,
-                  options.getAppAdvisorWindow,
-                  request.projectId,
-                  request.worktreeId,
-                  request.chatId,
-                  turnEvent,
-                  {
-                    providerType,
-                    model,
-                  },
-                );
-                if (
-                  eventData &&
-                  isRootTerminalChatEventData(eventData, codexRootThreadId)
-                ) {
-                  if (preserveRemoteControlTimerForDeferredReload) {
+                  // A router refusal remains a false-stamped presentation event even
+                  // when canonical pickup observation rejects it. Other rejected
+                  // provider events must not be observed or delivered.
+                  const routerRefusal =
+                    isStartingPickup && turnRootAcceptance?.accepted === false;
+                  if (
+                    ingestResult.outcome === 'not-applied' &&
+                    !routerRefusal
+                  ) {
                     return;
                   }
-                  const status = getChatTurnAuditStatus(eventData);
-                  getChatQueueService().onTurnTerminal(
-                    request,
-                    status === 'success'
-                      ? 'complete'
-                      : status === 'failure'
-                        ? 'error'
-                        : 'cancelled',
-                    executionUserMessageId,
-                  );
-                  const error =
-                    eventData.type === 'error'
-                      ? typeof eventData.error === 'string'
-                        ? eventData.error
-                        : 'Unknown error'
-                      : eventData.is_error === true &&
-                          typeof eventData.result === 'string'
-                        ? eventData.result
-                        : undefined;
-                  clearPresentationTurn(
-                    presentationChatKey(presentationOrigin),
-                    executionUserMessageId,
-                  );
-                  getExecutionObservabilityIngest().completeChatTurn(
+                  getExecutionObservabilityIngest().observeChatEvent(
                     request.projectId,
                     request.worktreeId,
                     request.chatId,
-                    status,
-                    error,
+                    turnEvent,
                   );
-                  // Resolve the root here, inside the ordered commit stream. A
-                  // pickup queued before this terminal must win, but a later
-                  // pickup must not steal this terminal while disk is blocked.
-                  const terminalObservation = observation;
+                  sendAppAdvisorChatEvent(
+                    options.getMainWindow,
+                    options.getAppAdvisorWindow,
+                    request.projectId,
+                    request.worktreeId,
+                    request.chatId,
+                    turnEvent,
+                    {
+                      providerType,
+                      model,
+                    },
+                  );
                   if (
-                    ingestResult.outcome === 'applied' &&
-                    terminalObservation &&
-                    terminalObservation.sourceInputId ===
-                      executionUserMessageId &&
-                    !settledInputs.has(executionUserMessageId)
+                    eventData &&
+                    isRootTerminalChatEventData(eventData, codexRootThreadId)
                   ) {
-                    settledInputs.add(executionUserMessageId);
-                    const hasVisibleOutput =
-                      await hasCanonicalTurnVisibleOutput(
-                        request,
-                        executionUserMessageId,
-                      );
-                    await getAppAdvisorWatcherService().handleCanonicalChatTerminalEvent(
-                      {
-                        kind: 'terminal',
-                        eventId: `canonical-chat:${stableHash(terminalObservation.address)}:${executionUserMessageId}:terminal`,
-                        ...terminalObservation,
-                        occurredAt,
-                        observedAt: new Date(Date.now()).toISOString(),
-                        disposition: getCanonicalChatTerminalDisposition(
-                          eventData,
-                          status,
-                          hasVisibleOutput,
-                        ),
-                      },
+                    if (preserveRemoteControlTimerForDeferredReload) {
+                      return;
+                    }
+                    const status = getChatTurnAuditStatus(eventData);
+                    getChatQueueService().onTurnTerminal(
+                      request,
+                      status === 'success'
+                        ? 'complete'
+                        : status === 'failure'
+                          ? 'error'
+                          : 'cancelled',
+                      executionUserMessageId,
                     );
+                    const error =
+                      eventData.type === 'error'
+                        ? typeof eventData.error === 'string'
+                          ? eventData.error
+                          : 'Unknown error'
+                        : eventData.is_error === true &&
+                            typeof eventData.result === 'string'
+                          ? eventData.result
+                          : undefined;
+                    clearPresentationTurn(
+                      presentationChatKey(presentationOrigin),
+                      executionUserMessageId,
+                    );
+                    getExecutionObservabilityIngest().completeChatTurn(
+                      request.projectId,
+                      request.worktreeId,
+                      request.chatId,
+                      status,
+                      error,
+                    );
+                    // Resolve the root here, inside the ordered commit stream. A
+                    // pickup queued before this terminal must win, but a later
+                    // pickup must not steal this terminal while disk is blocked.
+                    const terminalObservation = observation;
                     if (
-                      advisorChatObservations.get(request.chatId) ===
-                      terminalObservation
+                      ingestResult.outcome === 'applied' &&
+                      terminalObservation &&
+                      terminalObservation.sourceInputId ===
+                        executionUserMessageId &&
+                      !settledInputs.has(executionUserMessageId)
                     ) {
-                      advisorChatObservations.delete(request.chatId);
+                      settledInputs.add(executionUserMessageId);
+                      const hasVisibleOutput =
+                        await hasCanonicalTurnVisibleOutput(
+                          request,
+                          executionUserMessageId,
+                        );
+                      await getAppAdvisorWatcherService().handleCanonicalChatTerminalEvent(
+                        {
+                          kind: 'terminal',
+                          eventId: `canonical-chat:${stableHash(terminalObservation.address)}:${executionUserMessageId}:terminal`,
+                          ...terminalObservation,
+                          occurredAt,
+                          observedAt: new Date(Date.now()).toISOString(),
+                          disposition: getCanonicalChatTerminalDisposition(
+                            eventData,
+                            status,
+                            hasVisibleOutput,
+                          ),
+                        },
+                      );
+                      if (
+                        advisorChatObservations.get(request.chatId) ===
+                        terminalObservation
+                      ) {
+                        advisorChatObservations.delete(request.chatId);
+                      }
                     }
                   }
+                })
+                .catch((error: unknown) => {
+                  markPersistenceSettled?.();
+                  logMainProcessError(
+                    `Failed to durably commit App Advisor event for ${request.worktreeId}/${request.chatId}`,
+                    error,
+                  );
+                });
+              return eventCommitTail;
+            },
+          ),
+          windowAgentInterfacePort(
+            () => options.getAppAdvisorWindow() ?? options.getMainWindow(),
+          ),
+          {
+            turnUserMessageId: executionUserMessageId,
+            // An admitted dispatch is a pending destination, so a wake already
+            // running keeps its output (as on the worktree path).
+            ...(options.authorization
+              ? {
+                  dispatchOwner: options.authorization.dispatchOwner,
+                  operationEpoch: options.authorization.operationEpoch,
                 }
-              })
-              .catch((error: unknown) => {
-                markPersistenceSettled?.();
-                logMainProcessError(
-                  `Failed to durably commit App Advisor event for ${request.worktreeId}/${request.chatId}`,
-                  error,
-                );
-              });
-            return eventCommitTail;
+              : {}),
+            acceptTurnRoot: async (turnUserMessageId) => {
+              await eventCommitTail;
+              return getChatQueueService().acceptTurnRevival(
+                request,
+                turnUserMessageId,
+              );
+            },
+            drainEventsBeforeRemoval: () => eventCommitTail,
           },
         ),
-        windowAgentInterfacePort(
-          () => options.getAppAdvisorWindow() ?? options.getMainWindow(),
-        ),
-        {
-          turnUserMessageId: executionUserMessageId,
-          // An admitted dispatch is a pending destination, so a wake already
-          // running keeps its output (as on the worktree path).
-          ...(options.authorization
-            ? {
-                dispatchOwner: options.authorization.dispatchOwner,
-                operationEpoch: options.authorization.operationEpoch,
-              }
-            : {}),
-          acceptTurnRoot: async (turnUserMessageId) => {
-            await eventCommitTail;
-            return getChatQueueService().acceptTurnRevival(
-              request,
-              turnUserMessageId,
-            );
-          },
-          drainEventsBeforeRemoval: () => eventCommitTail,
-        },
-      ),
-    );
-    const toolApprovalSession = session;
+      );
+    let session = await acquireSession();
     const authoritativeGlobalInstructionsSnapshot =
       getSessionGlobalInstructionsSnapshot(
         request.projectId,
@@ -1612,6 +1675,7 @@ export async function dispatchAppAdvisorChatMessage(
           admission.release();
           throw error;
         }
+        admission.handedOff();
         if (reloadRequest.signal.aborted) {
           await destroySession(
             request.projectId,
@@ -1627,34 +1691,27 @@ export async function dispatchAppAdvisorChatMessage(
     // turn, portal frames, acceptance, provider send). A session that cannot
     // receive Ultra fast rejects the send here instead of running at another
     // speed; the in-session admission runs again right before `turn/start`.
-    await applyAgentSessionCodexSpeed(session, modelConfig.speed);
-    await session.setContextWindow?.(modelConfig.contextWindow);
+    const applyModelSettings = async (): Promise<void> => {
+      await applyAgentSessionCodexSpeed(session, modelConfig.speed);
+      await applyQuickTurnThinking(session, request.quickTurn === true, {
+        turn: modelConfig.thinkingLevel,
+        chat: chatModelConfig.thinkingLevel,
+      });
+      await session.setContextWindow?.(modelConfig.contextWindow);
+    };
+    await applyModelSettings();
     // A wake that started while the prompt was prepared keeps the foreground,
     // and the prompt parks behind it (contracts §3), before its audit turn.
     // A wake needs an earlier turn on this session, as on the worktree path.
-    const parkingOwner =
+    const currentParkingOwner = (): AuthorizedChatDispatch | undefined =>
       executionHarness === 'codex' || session === sessionBeforeDispatch
         ? options.authorization
         : undefined;
+    const parkingOwner = currentParkingOwner();
     const parkedEarly = parkingOwner && wakeParkingOutcome(parkingOwner);
     if (parkedEarly) await parkBehindWake(request, parkedEarly);
 
-    if (deferredToolsReloadEnabledResources) {
-      getExecutionObservabilityIngest().recordInjectedPromptForOpenChatTurn(
-        request.projectId,
-        request.worktreeId,
-        request.chatId,
-        {
-          kind: 'system_prompt_append',
-          provider: providerType,
-          applicationCondition: 'deferred_tools_reload_continuation',
-          text: request.text,
-          deferredToolsReload: buildDeferredToolsReloadMetadata(
-            deferredToolsReloadEnabledResources,
-          ),
-        },
-      );
-    } else {
+    const startObservedTurn = (): void => {
       observedTurnStarted = true;
       getExecutionObservabilityIngest().startChatTurn({
         projectId: request.projectId,
@@ -1689,27 +1746,48 @@ export async function dispatchAppAdvisorChatMessage(
         assistantMode: 'app-advisor',
         initiationSource: request.initiationSource ?? 'app_advisor',
       });
+    };
+    if (deferredToolsReloadEnabledResources) {
+      getExecutionObservabilityIngest().recordInjectedPromptForOpenChatTurn(
+        request.projectId,
+        request.worktreeId,
+        request.chatId,
+        {
+          kind: 'system_prompt_append',
+          provider: providerType,
+          applicationCondition: 'deferred_tools_reload_continuation',
+          text: request.text,
+          deferredToolsReload: buildDeferredToolsReloadMetadata(
+            deferredToolsReloadEnabledResources,
+          ),
+        },
+      );
+    } else {
+      startObservedTurn();
     }
 
-    await session.setPlanMode(false);
-    if (
-      (providerType === 'claude' ||
-        providerType === 'cursor' ||
-        providerType === 'copilot' ||
-        providerType === 'opencode') &&
-      session.setRtkEnabled
-    ) {
-      await session.setRtkEnabled(preferences.rtkEnabled);
-    }
-    if (session.setCodexAppServerIdleTimeoutMinutes) {
-      await session.setCodexAppServerIdleTimeoutMinutes(
-        agentProcessIdleTimeoutMinutes(preferences),
-      );
-    }
-    // The last check comes before the Portal frames and the accepted record:
-    // a re-dispatch of an accepted prompt would not send it again.
-    const parked = parkingOwner && wakeParkingOutcome(parkingOwner);
-    if (parked) {
+    const applyRuntimeSettings = async (): Promise<void> => {
+      await session.setPlanMode(false);
+      if (
+        (providerType === 'claude' ||
+          providerType === 'cursor' ||
+          providerType === 'copilot' ||
+          providerType === 'opencode') &&
+        session.setRtkEnabled
+      ) {
+        await session.setRtkEnabled(preferences.rtkEnabled);
+      }
+      if (session.setCodexAppServerIdleTimeoutMinutes) {
+        await session.setCodexAppServerIdleTimeoutMinutes(
+          agentProcessIdleTimeoutMinutes(preferences),
+        );
+      }
+    };
+    await applyRuntimeSettings();
+    // The last wake check comes before the Portal frames.
+    const parkBehindStartedWake = async (
+      outcome: Parameters<typeof parkBehindWake>[1],
+    ): Promise<void> => {
       if (!deferredToolsReloadEnabledResources)
         getExecutionObservabilityIngest().completeChatTurn(
           request.projectId,
@@ -1717,8 +1795,10 @@ export async function dispatchAppAdvisorChatMessage(
           request.chatId,
           'interrupted',
         );
-      await parkBehindWake(request, parked);
-    }
+      await parkBehindWake(request, outcome);
+    };
+    const parked = parkingOwner && wakeParkingOutcome(parkingOwner);
+    if (parked) await parkBehindStartedWake(parked);
     if (!isDeferredToolsReloadContinuation) {
       bumpRemoteControlTurnEpoch(request.chatId);
       const occurredAt = new Date(Date.now()).toISOString();
@@ -1776,40 +1856,64 @@ export async function dispatchAppAdvisorChatMessage(
           );
         }
       };
-      // A remote send is accepted only once its handoff passes the pairing
-      // check (CAN-8594): a refused handoff leaves no receipt, so a same-id
-      // retry is delivered. A local send is accepted here, as before.
-      if (options.canCommit === undefined) await commitAcceptance();
     }
-    const liveApprovalAuthority = await resolveChatTurnApprovalAuthority(
-      request,
-      { checkAdmission: false },
-    );
-    restrictSessionApprovalRules(
-      request.projectId,
-      request.worktreeId,
-      request.chatId,
-      liveApprovalAuthority.sessionApprovalRules,
-    );
-    // Provider sessions and retained Advisor runtimes share this array.
-    const narrowedToolRules = turnSessionApprovalRules(
-      toolApprovalContext.sessionApprovalRules,
-      undefined,
-      liveApprovalAuthority.sessionApprovalRules,
-    );
-    toolApprovalContext.sessionApprovalRules.splice(
-      0,
-      toolApprovalContext.sessionApprovalRules.length,
-      ...narrowedToolRules,
-    );
-    toolApprovalMode = liveApprovalAuthority.approvalMode;
-    setLiveApprovalMode(
-      request.projectId,
-      request.worktreeId,
-      request.chatId,
-      liveApprovalAuthority.chatApprovalMode,
-    );
-    await session.setApprovalMode(liveApprovalAuthority.approvalMode);
+    const applyLiveApproval = async (): Promise<void> => {
+      const liveApprovalAuthority = await resolveChatTurnApprovalAuthority(
+        request,
+        { checkAdmission: false },
+      );
+      restrictSessionApprovalRules(
+        request.projectId,
+        request.worktreeId,
+        request.chatId,
+        liveApprovalAuthority.sessionApprovalRules,
+      );
+      // Provider sessions and retained Advisor runtimes share this array.
+      const narrowedToolRules = turnSessionApprovalRules(
+        toolApprovalContext.sessionApprovalRules,
+        undefined,
+        liveApprovalAuthority.sessionApprovalRules,
+      );
+      toolApprovalContext.sessionApprovalRules.splice(
+        0,
+        toolApprovalContext.sessionApprovalRules.length,
+        ...narrowedToolRules,
+      );
+      toolApprovalMode = liveApprovalAuthority.approvalMode;
+      setLiveApprovalMode(
+        request.projectId,
+        request.worktreeId,
+        request.chatId,
+        liveApprovalAuthority.chatApprovalMode,
+      );
+      await session.setApprovalMode(liveApprovalAuthority.approvalMode);
+    };
+    await applyLiveApproval();
+    // The last awaits before the send: a policy or AI gateway change since the
+    // session was acquired prepares it again (CAN-9961).
+    const wakeOnSession = (): ReturnType<typeof wakeParkingOutcome> => {
+      const owner = currentParkingOwner();
+      return owner ? wakeParkingOutcome(owner) : undefined;
+    };
+    while (turnRun.awaitsNewSession() && !wakeOnSession()) {
+      const replaced = session;
+      preparedAgain = true;
+      await turnRun.prepareAgain(async () => {
+        // One may have started while the change was being applied.
+        if (wakeOnSession()) return;
+        session = await acquireSession();
+        await applyModelSettings();
+        await applyRuntimeSettings();
+        await applyLiveApproval();
+      });
+      // Its billing and route labels come from the session.
+      if (session !== replaced && observedTurnStarted) startObservedTurn();
+    }
+    // A wake on the old session is not cut off, and one that began on a kept
+    // session keeps the foreground: the prompt parks behind it.
+    const wake =
+      preparedAgain || turnRun.awaitsNewSession() ? wakeOnSession() : undefined;
+    if (wake) await parkBehindStartedWake(wake);
     options.admissionSignal?.throwIfAborted();
     turnRun.signal.throwIfAborted();
     // Checked before the route activates: nothing awaits from here to the
@@ -1829,6 +1933,7 @@ export async function dispatchAppAdvisorChatMessage(
       request.userMessageId,
       presentationSource,
     );
+    let firstAcceptance: Promise<void> | undefined;
     try {
       turnRun.executeSync(() => {
         // The last check before the provider: a refusal ends the turn unsent.
@@ -1854,28 +1959,15 @@ export async function dispatchAppAdvisorChatMessage(
         );
       });
       turnRun.accepted();
-      const remoteAcceptance =
-        options.canCommit === undefined ? undefined : commitAcceptance;
-      if (remoteAcceptance) {
-        // Handed off, so it is committed with no further check. A crash
-        // before it lands leaves a retry that sends the prompt again, the
-        // same tradeoff as the worktree and cowork sends.
-        let landed: Promise<void> | undefined;
-        acceptanceAfterHandoff = (): Promise<void> => {
-          if (!landed) {
-            const attempt = remoteAcceptance();
-            landed = attempt;
-            void attempt.catch(() => {
-              if (landed === attempt) landed = undefined;
-            });
-          }
-          return landed;
-        };
-        void acceptanceAfterHandoff().catch((error: unknown) =>
-          logMainProcessError(
-            'Failed to commit a remote Bot acceptance',
-            error,
-          ),
+      options.onTurnAccepted?.();
+      if (commitAcceptance) {
+        // Accepted only here, once the prompt is handed off: a check that
+        // fails before it leaves no receipt, so a same-id retry is delivered
+        // (CAN-8594, CAN-9964). Nothing after it fails the send. A crash
+        // before it lands leaves an interrupted turn and no receipt.
+        acceptanceAfterHandoff = retryableAcceptance(commitAcceptance);
+        firstAcceptance = acceptanceAfterHandoff().catch((error: unknown) =>
+          logMainProcessError('Failed to commit a Bot acceptance', error),
         );
       }
     } catch (error) {
@@ -1912,15 +2004,17 @@ export async function dispatchAppAdvisorChatMessage(
           ),
         );
     }
-    options.onTurnAccepted?.();
+    // A local caller reads the receipt once this returns.
+    if (options.canCommit === undefined) await firstAcceptance;
     return 'dispatched';
   } catch (error) {
     advisorTurnRun?.abandon(error);
-    // A send refused for its pairing starts no provider turn, so nothing
+    // A send refused for its pairing, or while its session was prepared
+    // again, starts no provider turn, so nothing
     // else would close its observability turn.
     if (
       observedTurnStarted &&
-      error instanceof ChatSendAuthorizationRevokedError
+      (preparedAgain || error instanceof ChatSendAuthorizationRevokedError)
     )
       getExecutionObservabilityIngest().completeChatTurn(
         request.projectId,

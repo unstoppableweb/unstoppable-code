@@ -24,20 +24,29 @@ import {
 } from '../lib/workspace-script-hook-settings';
 import {
   updateWorkspaceRetention,
+  withWorkspaceRetentionHold,
+  WorkspaceRetentionRefusedError,
   type WorkspaceRetentionUpdateOutcome,
   type WorkspaceRetentionUpdateRequest,
 } from '../lib/workspace-retention';
 import {
   updateWorkspacePlugins,
+  recordWorkspacePluginDefaultsSave,
   type WorkspacePluginsUpdateOutcome,
   type WorkspacePluginsUserChange,
   type WorkspacePluginsUserChangeRequest,
 } from '../lib/workspace-plugin-defaults';
 import {
+  admitCoworkSettingsDaemonSave,
+  isRefusedCoworkSettingsDecision,
+  prepareCoworkSettingsDaemonSave,
+  reconcileCoworkSettingsAfterDaemonSave,
   updateCoworkWorkspaceSettings,
+  withCoworkSettingsHold,
   type CoworkSettingsUpdateOutcome,
   type CoworkSettingsUpdateRequest,
 } from '../lib/cowork-workspace-crud';
+import { CoworkWorkspaceRecordRefusedError } from '../lib/cowork-workspace-records';
 import {
   moveWorktree,
   updateWorktree,
@@ -45,6 +54,18 @@ import {
   type WorktreeUpdateOutcome,
   type WorktreeUpdateRequest,
 } from '../lib/worktree-update';
+import {
+  isDaemonCoworkSettingsRoutable,
+  routeCoworkSettingsUpdate,
+  routeWorkspaceRetentionUpdate,
+  routeWorkspacePluginDefaultsUpdate,
+  routeWorktreeMove,
+  routeWorktreeUpdate,
+} from '../lib/daemon-worktree-settings-route';
+import {
+  prepareDaemonPluginDefaultsSave,
+  normalizeWorkspacePluginDefaultsForSave,
+} from '../lib/workspace-persistence';
 import {
   project,
   type WorkspaceMetadataProjection,
@@ -134,22 +155,45 @@ function wirePluginsChange(change: WorkspacePluginsUserChange): unknown {
         optOutKeys: [...change.optOutKeys],
         clearOptOutKeys: [...change.clearOptOutKeys],
       };
+    // A recommended connector's add is decided by the daemon (CAN-9911);
+    // main never projects one, so it keeps the in-process call.
     case 'addMcpAccount':
-      return {
-        kind: change.kind,
-        ref: { serverId: change.ref.serverId, configId: change.ref.configId },
-        replaceConfigIds: [...change.replaceConfigIds],
-        onlyIfNoneSelected: change.onlyIfNoneSelected,
-        ...(change.expectedOwner === undefined
-          ? {}
-          : {
-              expectedOwner: {
-                organizationId: change.expectedOwner.organizationId,
-                projectId: change.expectedOwner.projectId,
-              },
-            }),
-      };
+      return undefined;
   }
+}
+
+/**
+ * The settings route's default-plugins save (CAN-9912). A recommended
+ * connector's add on legacy account refs saves through it too (CAN-9911).
+ */
+export function routeDefaultPluginsSave(
+  request: {
+    workspaceId: string;
+    expectedRevision?: number;
+    idempotencyKey?: string;
+  },
+  selections: Extract<
+    WorkspacePluginsUserChange,
+    { kind: 'setDefaults' }
+  >['defaultPluginSelections'],
+  caller: CanopyCallerDescriptor,
+  prepare: () => Promise<string>,
+): ReturnType<typeof routeWorkspacePluginDefaultsUpdate> {
+  return routeWorkspacePluginDefaultsUpdate(
+    {
+      workspaceId: request.workspaceId,
+      ...revision(request),
+      ...(request.idempotencyKey !== undefined && {
+        idempotencyKey: request.idempotencyKey,
+      }),
+      change: wirePluginsChange({
+        kind: 'setDefaults',
+        defaultPluginSelections: selections,
+      }),
+    },
+    caller,
+    prepare,
+  );
 }
 
 /** #12's settings: the request's Cowork settings fields (A28'(a)). */
@@ -191,13 +235,12 @@ export interface ProjectedWorkspaceGuardedCommands {
     request: WorkspaceRetentionUpdateRequest,
   ): Promise<WorkspaceRetentionUpdateOutcome>;
   /**
-   * Projected with them: the host-only `expectedCreatedAt` and
-   * `worktreeOrder` ride in the host request only; the wire never carries
-   * them (CAN-5526).
+   * Projected with them. `expectedCreatedAt` and `worktreeOrder` are sent
+   * to a daemon advertising `core.worktree.update` schema revision 2
+   * (CAN-9912); in process (an older daemon, a non-window caller, a branch
+   * grouping change) they ride in the host request only.
    */
-  updateWorktree(
-    request: WorktreeUpdateRequest,
-  ): Promise<WorktreeUpdateOutcome>;
+  updateWorktree(request: WorktreeUpdateRequest): Promise<void>;
   moveWorktree(request: WorktreeMoveRequest): Promise<void>;
   setWorktreeHooksPaused(
     request: WorktreeHooksSetPausedRequest,
@@ -243,7 +286,27 @@ export function projectedWorkspaceGuardedCommands(
           ),
       );
     },
-    updatePlugins(request) {
+    async updatePlugins(request) {
+      if (
+        request.change.kind === 'setDefaults' &&
+        (request.source === 'workspace_settings' ||
+          request.source === 'project_settings')
+      ) {
+        const selections = await normalizeWorkspacePluginDefaultsForSave(
+          request.change.defaultPluginSelections,
+        );
+        const routed = await routeDefaultPluginsSave(
+          request,
+          selections,
+          caller,
+          () =>
+            prepareDaemonPluginDefaultsSave(request.workspaceId, selections),
+        );
+        if (routed !== null) {
+          await recordWorkspacePluginDefaultsSave(request.workspaceId);
+          return routed;
+        }
+      }
       const run = (): Promise<WorkspacePluginsUpdateOutcome> =>
         updateWorkspacePlugins(request);
       const idempotencyKey = randomUUID();
@@ -267,7 +330,51 @@ export function projectedWorkspaceGuardedCommands(
           ),
       );
     },
-    updateCoworkSettings(request) {
+    async updateCoworkSettings(request) {
+      // CAN-9912: the local window's own save, decided by the daemon where
+      // selected, under the workspace queue and archive lock main holds
+      // against its own deletions and archive operations.
+      if (
+        request.idempotencyKey === undefined &&
+        isDaemonCoworkSettingsRoutable(caller, request.projectId)
+      ) {
+        const admitted = admitCoworkSettingsDaemonSave(request);
+        const routed = await withCoworkSettingsHold(
+          request.projectId,
+          async () => {
+            try {
+              const outcome = await routeCoworkSettingsUpdate(
+                {
+                  workspaceId: request.projectId,
+                  ...revision(request),
+                  prepareSettings: async () =>
+                    definedEntries(
+                      await prepareCoworkSettingsDaemonSave(
+                        request.projectId,
+                        admitted,
+                      ),
+                    ),
+                },
+                caller,
+                (reason, message) =>
+                  new CoworkWorkspaceRecordRefusedError(reason, message),
+              );
+              if (outcome) {
+                await reconcileCoworkSettingsAfterDaemonSave(
+                  outcome.workspaceId,
+                );
+              }
+              return outcome;
+            } catch (error) {
+              if (!isRefusedCoworkSettingsDecision(error)) {
+                await reconcileCoworkSettingsAfterDaemonSave(request.projectId);
+              }
+              throw error;
+            }
+          },
+        );
+        if (routed) return routed;
+      }
       const run = (): Promise<CoworkSettingsUpdateOutcome> =>
         updateCoworkWorkspaceSettings(request);
       const idempotencyKey = randomUUID();
@@ -291,7 +398,27 @@ export function projectedWorkspaceGuardedCommands(
           ),
       );
     },
-    updateRetention(request) {
+    async updateRetention(request) {
+      // CAN-9912: the local window's own save, decided by the daemon where
+      // selected, under the retention lease and archive lock main holds
+      // against its own splits, deletions and archive operations.
+      if (request.idempotencyKey === undefined) {
+        const routed = await withWorkspaceRetentionHold(
+          request.workspaceId,
+          () =>
+            routeWorkspaceRetentionUpdate(
+              {
+                workspaceId: request.workspaceId,
+                ...revision(request),
+                patch: request.patch,
+              },
+              caller,
+              (reason, message) =>
+                new WorkspaceRetentionRefusedError(reason, message),
+            ),
+        );
+        if (routed) return routed;
+      }
       const run = (): Promise<WorkspaceRetentionUpdateOutcome> =>
         updateWorkspaceRetention(request);
       const idempotencyKey = randomUUID();
@@ -315,7 +442,31 @@ export function projectedWorkspaceGuardedCommands(
           ),
       );
     },
-    updateWorktree(request) {
+    async updateWorktree(request) {
+      // CAN-9912: the local window's own save, decided by the daemon where
+      // selected, with `expectedCreatedAt` and `worktreeOrder` (the sidebar
+      // save's guard and branch grouping's order) as schema revision 2.
+      if (
+        await routeWorktreeUpdate(
+          {
+            workspaceId: request.workspaceId,
+            worktreeId: request.worktreeId,
+            patch: defined({ ...request.patch }),
+            ...revision(request),
+            ...(request.expectedCreatedAt !== undefined && {
+              expectedCreatedAt: request.expectedCreatedAt,
+            }),
+            ...(request.worktreeOrder !== undefined && {
+              worktreeOrder: request.worktreeOrder,
+            }),
+            ...(request.idempotencyKey !== undefined && {
+              idempotencyKey: request.idempotencyKey,
+            }),
+          },
+          caller,
+        )
+      )
+        return;
       const run = (): Promise<WorktreeUpdateOutcome> => updateWorktree(request);
       const idempotencyKey = randomUUID();
       const params = CoreWorktreeUpdateParamsSchema.safeParse({
@@ -326,11 +477,14 @@ export function projectedWorkspaceGuardedCommands(
         patch: defined({ ...request.patch }),
         _meta: { idempotencyKey },
       });
-      if (request.idempotencyKey !== undefined || !params.success) return run();
+      if (request.idempotencyKey !== undefined || !params.success) {
+        await run();
+        return;
+      }
       const projection: WorkspaceMetadataProjection<WorktreeUpdateOutcome> = {
         run,
       };
-      return project({ 'core.worktree.update': projection }, projection, () =>
+      await project({ 'core.worktree.update': projection }, projection, () =>
         dispatcher.instruction(
           'core.worktree.update',
           params.data,
@@ -338,7 +492,10 @@ export function projectedWorkspaceGuardedCommands(
         ),
       );
     },
-    moveWorktree(request) {
+    async moveWorktree(request) {
+      // CAN-9912: the local window's own move, decided by the daemon where
+      // selected.
+      if (await routeWorktreeMove(request, caller)) return;
       const run = (): Promise<void> => moveWorktree(request);
       const idempotencyKey = randomUUID();
       const params = CoreWorktreeReorderParamsSchema.safeParse({

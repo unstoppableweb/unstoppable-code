@@ -27,6 +27,98 @@ async function waitForHomeWorkspaceSelection(homePage) {
   );
 }
 
+/**
+ * Installs a per-app shell helper that routes invoke overrides through the
+ * `__CANOPY_E2E__`-gated B2 shell proxy seam (`globalThis.__CANOPY_E2E_B2_OVERRIDE__`)
+ * when active, falling back to `ipcMain._invokeHandlers` on legacy builds (or
+ * for shell-owned channels explicitly marked `allowShellFallback`).
+ */
+async function ensureShellInvokeOverrides(electronApp) {
+  await electronApp.evaluate(({ ipcMain }) => {
+    if (globalThis.__canopyE2eInvokeOverrides) return;
+    const cleanups = [];
+    globalThis.__canopyE2eInvokeOverrides = {
+      onCleanup(fn) {
+        cleanups.push(fn);
+      },
+      override(channel, handler, options = {}) {
+        const { allowShellFallback = false } = options;
+        const b2 = globalThis.__CANOPY_E2E_B2_OVERRIDE__;
+        let restore;
+        let usedB2 = false;
+        if (b2 && typeof b2.overrideInvoke === 'function') {
+          try {
+            restore = b2.overrideInvoke(channel, handler);
+            usedB2 = true;
+          } catch (error) {
+            const isNonManifest =
+              error instanceof Error &&
+              error.message.includes(
+                'Cannot override non-manifest B2 invoke channel',
+              );
+            if (!allowShellFallback || !isNonManifest) {
+              throw error;
+            }
+          }
+        }
+        if (!usedB2) {
+          const original = ipcMain._invokeHandlers.get(channel);
+          if (typeof original !== 'function') {
+            throw new Error(`Expected ${channel} handler to be registered`);
+          }
+          const forward = async (event, ...args) => original(event, ...args);
+          const wrapped = (event, ...args) => handler(forward, event, ...args);
+          ipcMain.removeHandler(channel);
+          ipcMain.handle(channel, wrapped);
+          const installed = ipcMain._invokeHandlers.get(channel);
+          let restored = false;
+          restore = () => {
+            if (restored) return;
+            restored = true;
+            if (ipcMain._invokeHandlers.get(channel) === installed) {
+              ipcMain.removeHandler(channel);
+              ipcMain.handle(channel, original);
+            }
+          };
+        }
+        cleanups.push(restore);
+        return restore;
+      },
+      restoreAll() {
+        const errors = [];
+        for (let i = cleanups.length - 1; i >= 0; i -= 1) {
+          try {
+            cleanups[i]();
+          } catch (error) {
+            errors.push(error);
+          }
+        }
+        cleanups.length = 0;
+        if (errors.length > 0) {
+          throw errors[0];
+        }
+      },
+    };
+  });
+}
+
+async function restoreShellInvokeOverrides(electronApp) {
+  try {
+    await electronApp.evaluate(() => {
+      const scope = globalThis.__canopyE2eInvokeOverrides;
+      if (!scope) return;
+      delete globalThis.__canopyE2eInvokeOverrides;
+      scope.restoreAll();
+    });
+  } catch (error) {
+    const proc = electronApp.process?.();
+    if (proc && (proc.exitCode !== null || proc.signalCode !== null)) {
+      return;
+    }
+    throw error;
+  }
+}
+
 test.describe('Home chat send', () => {
   test('workspace startup admits Home only after the local boot barrier settles, including reloads', async () => {
     const userDataDir = mkdtempSync(
@@ -45,12 +137,20 @@ test.describe('Home chat send', () => {
       // Exercise the real completed handler before holding the local admission
       // reply for a reload; no canonical store or writer is replaced.
       await window.evaluate(() => window.api.waitForWorkspaceStartup());
-      await electronApp.evaluate(({ ipcMain }) => {
+      await ensureShellInvokeOverrides(electronApp);
+      await electronApp.evaluate(() => {
+        const scope = globalThis.__canopyE2eInvokeOverrides;
         const ready = new Promise((resolve) => {
           globalThis.__releaseHomeStartup = resolve;
         });
-        ipcMain.removeHandler('app:workspace-startup-wait');
-        ipcMain.handle('app:workspace-startup-wait', () => ready);
+        scope.onCleanup(() => {
+          globalThis.__releaseHomeStartup?.();
+          delete globalThis.__releaseHomeStartup;
+        });
+        // app:workspace-startup-wait is shell-owned (not in the B2 manifest).
+        scope.override('app:workspace-startup-wait', () => ready, {
+          allowShellFallback: true,
+        });
       });
       await window.reload();
       const loading = window.getByTestId('workspace-startup-loading');
@@ -67,8 +167,30 @@ test.describe('Home chat send', () => {
         globalThis.__releaseHomeStartup();
         delete globalThis.__releaseHomeStartup;
       });
+      // Inspect the first exposed frame, before waiting for the editor.
+      // An eventual visibility check misses a sidebar beside a blank page.
+      const firstFrame = await window.waitForFunction(() => {
+        const sidebar = document.querySelector('[data-testid="app-sidebar"]');
+        if (!sidebar) return null;
+        const cover = document.querySelector(
+          '[data-testid="app-loading-screen"]',
+        );
+        if (cover && getComputedStyle(cover).opacity === '1') {
+          if (!sidebar.closest('[inert]')) return { exposedWhileCovered: true };
+          return null;
+        }
+        const home = document.querySelector(
+          '[data-testid="page-home"] [data-testid="home-surface"], [data-testid="home-loading"]',
+        );
+        return { hasHome: Boolean(home?.getClientRects().length) };
+      });
+      expect(await firstFrame.jsonValue()).toEqual({ hasHome: true });
       await app.waitForShell({ timeout: 30_000 });
       await expect(loading).toHaveCount(0);
+      await expect(window.getByTestId('app-loading-screen')).toHaveCount(0);
+      await expect(
+        window.locator('[inert] [data-testid="app-sidebar"]'),
+      ).toHaveCount(0);
       await window.reload();
       await app.waitForShell({ timeout: 30_000 });
       await window.getByTestId('sidebar-create-task').click();
@@ -77,7 +199,11 @@ test.describe('Home chat send', () => {
       await waitForHomeWorkspaceSelection(home);
       await expect(home.getByTestId('home-composer-editor')).toBeVisible();
     } finally {
-      await closeCanopy(electronApp, userDataDir);
+      try {
+        await restoreShellInvokeOverrides(electronApp);
+      } finally {
+        await closeCanopy(electronApp, userDataDir);
+      }
     }
   });
 
@@ -191,10 +317,14 @@ test.describe('Home chat send', () => {
       // A send whose worktree is still being created when the window
       // reloads was never dispatched: it is still a draft, and comes back
       // as one.
-      await electronApp.evaluate(({ ipcMain }) => {
+      await ensureShellInvokeOverrides(electronApp);
+      await electronApp.evaluate(() => {
+        const scope = globalThis.__canopyE2eInvokeOverrides;
         globalThis.__homeWorktreeCreate = { called: false };
-        ipcMain.removeHandler('worktree:create');
-        ipcMain.handle('worktree:create', () => {
+        scope.onCleanup(() => {
+          delete globalThis.__homeWorktreeCreate;
+        });
+        scope.override('worktree:create', () => {
           globalThis.__homeWorktreeCreate.called = true;
           return new Promise(() => {});
         });
@@ -235,7 +365,11 @@ test.describe('Home chat send', () => {
       );
       await expect(window.getByTestId('worktree-row')).toHaveCount(0);
     } finally {
-      await closeCanopy(electronApp, userDataDir);
+      try {
+        await restoreShellInvokeOverrides(electronApp);
+      } finally {
+        await closeCanopy(electronApp, userDataDir);
+      }
     }
   });
 
@@ -258,23 +392,23 @@ test.describe('Home chat send', () => {
       await app.waitForShell({ timeout: 30_000 });
       // Once main accepts the first message, hold the work-entry list the
       // Cowork send refreshes after it, so the window reloads mid-send.
-      await electronApp.evaluate(({ ipcMain }) => {
+      await ensureShellInvokeOverrides(electronApp);
+      await electronApp.evaluate(() => {
+        const scope = globalThis.__canopyE2eInvokeOverrides;
         const state = { accepted: false, holding: false };
         globalThis.__homeCoworkSend = state;
-        const send = ipcMain._invokeHandlers.get('chat:send-message');
-        const list = ipcMain._invokeHandlers.get('work-entries:list');
-        if (!send || !list)
-          throw new Error('Cowork send handlers are missing.');
-        ipcMain.removeHandler('chat:send-message');
-        ipcMain.handle('chat:send-message', async (...args) => {
-          const result = await send(...args);
+        scope.onCleanup(() => {
+          state.holding = false;
+          delete globalThis.__homeCoworkSend;
+        });
+        scope.override('chat:send-message', async (forward, event, ...args) => {
+          const result = await forward(event, ...args);
           state.accepted = true;
           state.holding = true;
           return result;
         });
-        ipcMain.removeHandler('work-entries:list');
-        ipcMain.handle('work-entries:list', (...args) =>
-          state.holding ? new Promise(() => {}) : list(...args),
+        scope.override('work-entries:list', (forward, event, ...args) =>
+          state.holding ? new Promise(() => {}) : forward(event, ...args),
         );
       });
       let home = await app.openHomeForProject('cowork-reload');
@@ -319,7 +453,11 @@ test.describe('Home chat send', () => {
         prompt,
       );
     } finally {
-      await closeCanopy(electronApp, userDataDir);
+      try {
+        await restoreShellInvokeOverrides(electronApp);
+      } finally {
+        await closeCanopy(electronApp, userDataDir);
+      }
     }
   });
 
@@ -352,18 +490,28 @@ test.describe('Home chat send', () => {
       await app.waitForShell({ timeout: 30_000 });
       // Hold the first message in main until released, so its send is still
       // under way while the person starts a new draft.
-      await electronApp.evaluate(({ ipcMain }) => {
-        const state = { called: false, done: false, release: () => {} };
+      await ensureShellInvokeOverrides(electronApp);
+      await electronApp.evaluate(() => {
+        const scope = globalThis.__canopyE2eInvokeOverrides;
+        const state = {
+          called: false,
+          done: false,
+          disposed: false,
+          release: () => {},
+        };
         globalThis.__homeHeldSend = state;
-        const send = ipcMain._invokeHandlers.get('chat:send-message');
-        if (!send) throw new Error('The send handler is missing.');
-        ipcMain.removeHandler('chat:send-message');
-        ipcMain.handle('chat:send-message', async (...args) => {
+        scope.onCleanup(() => {
+          state.disposed = true;
+          state.release();
+          delete globalThis.__homeHeldSend;
+        });
+        scope.override('chat:send-message', async (forward, event, ...args) => {
           state.called = true;
           await new Promise((resolve) => {
             state.release = resolve;
           });
-          const result = await send(...args);
+          if (state.disposed) return undefined;
+          const result = await forward(event, ...args);
           state.done = true;
           return result;
         });
@@ -414,7 +562,11 @@ test.describe('Home chat send', () => {
         )
         .toEqual({ draft: prompt, outbox: null });
     } finally {
-      await closeCanopy(electronApp, userDataDir);
+      try {
+        await restoreShellInvokeOverrides(electronApp);
+      } finally {
+        await closeCanopy(electronApp, userDataDir);
+      }
     }
   });
 
@@ -437,15 +589,22 @@ test.describe('Home chat send', () => {
       const app = new CanopyAppDriver(window);
       await app.waitForShell({ timeout: 30_000 });
       // Main holds each first message until released, then refuses it.
-      await electronApp.evaluate(({ ipcMain }) => {
-        const state = { calls: 0, release: () => {} };
+      await ensureShellInvokeOverrides(electronApp);
+      await electronApp.evaluate(() => {
+        const scope = globalThis.__canopyE2eInvokeOverrides;
+        const state = { calls: 0, disposed: false, release: () => {} };
         globalThis.__homeRefusedSend = state;
-        ipcMain.removeHandler('chat:send-message');
-        ipcMain.handle('chat:send-message', async () => {
+        scope.onCleanup(() => {
+          state.disposed = true;
+          state.release();
+          delete globalThis.__homeRefusedSend;
+        });
+        scope.override('chat:send-message', async () => {
           state.calls += 1;
           await new Promise((resolve) => {
             state.release = resolve;
           });
+          if (state.disposed) return undefined;
           throw new Error('Main refused this message.');
         });
       });
@@ -513,7 +672,11 @@ test.describe('Home chat send', () => {
         prompt,
       );
     } finally {
-      await closeCanopy(electronApp, userDataDir);
+      try {
+        await restoreShellInvokeOverrides(electronApp);
+      } finally {
+        await closeCanopy(electronApp, userDataDir);
+      }
     }
   });
 
@@ -539,15 +702,22 @@ test.describe('Home chat send', () => {
         return page;
       };
       // Main holds the first message until released, then fails it.
-      await electronApp.evaluate(({ ipcMain }) => {
-        const state = { calls: 0, release: () => {} };
+      await ensureShellInvokeOverrides(electronApp);
+      await electronApp.evaluate(() => {
+        const scope = globalThis.__canopyE2eInvokeOverrides;
+        const state = { calls: 0, disposed: false, release: () => {} };
         globalThis.__homeHeldByChat = state;
-        ipcMain.removeHandler('chat:send-message');
-        ipcMain.handle('chat:send-message', async () => {
+        scope.onCleanup(() => {
+          state.disposed = true;
+          state.release();
+          delete globalThis.__homeHeldByChat;
+        });
+        scope.override('chat:send-message', async () => {
           state.calls += 1;
           await new Promise((resolve) => {
             state.release = resolve;
           });
+          if (state.disposed) return undefined;
           throw new Error('Main refused this message.');
         });
       });
@@ -599,7 +769,11 @@ test.describe('Home chat send', () => {
         )
         .toEqual({ draft: prompt, kept: 0, outbox: null });
     } finally {
-      await closeCanopy(electronApp, userDataDir);
+      try {
+        await restoreShellInvokeOverrides(electronApp);
+      } finally {
+        await closeCanopy(electronApp, userDataDir);
+      }
     }
   });
 
@@ -623,26 +797,27 @@ test.describe('Home chat send', () => {
       await app.waitForShell({ timeout: 30_000 });
       // Main answers the saved-account read as account A, later B, and can
       // hold the Cowork chat's creation.
-      await electronApp.evaluate(({ ipcMain }) => {
+      await ensureShellInvokeOverrides(electronApp);
+      await electronApp.evaluate(() => {
+        const scope = globalThis.__canopyE2eInvokeOverrides;
         const state = {
           who: 'acct-a',
           hold: false,
           held: false,
           created: false,
+          disposed: false,
           release: () => {},
         };
         globalThis.__homeAccountSwitch = state;
-        const load = ipcMain._invokeHandlers.get(
+        scope.onCleanup(() => {
+          state.disposed = true;
+          state.release();
+          delete globalThis.__homeAccountSwitch;
+        });
+        scope.override(
           'settings:load-canopy-cloud-account',
-        );
-        const create = ipcMain._invokeHandlers.get('work-entries:create');
-        if (!load || !create)
-          throw new Error('The account or create handler is missing.');
-        ipcMain.removeHandler('settings:load-canopy-cloud-account');
-        ipcMain.handle(
-          'settings:load-canopy-cloud-account',
-          async (...args) => {
-            const real = await load(...args);
+          async (forward, event, ...args) => {
+            const real = await forward(event, ...args);
             // A whole account record: the window renders it, not just New task.
             return {
               ...(real ?? {}),
@@ -657,18 +832,21 @@ test.describe('Home chat send', () => {
             };
           },
         );
-        ipcMain.removeHandler('work-entries:create');
-        ipcMain.handle('work-entries:create', async (...args) => {
-          if (state.hold) {
-            state.held = true;
-            await new Promise((resolve) => {
-              state.release = resolve;
-            });
-          }
-          const result = await create(...args);
-          state.created = true;
-          return result;
-        });
+        scope.override(
+          'work-entries:create',
+          async (forward, event, ...args) => {
+            if (state.hold) {
+              state.held = true;
+              await new Promise((resolve) => {
+                state.release = resolve;
+              });
+              if (state.disposed) return undefined;
+            }
+            const result = await forward(event, ...args);
+            state.created = true;
+            return result;
+          },
+        );
       });
       const keys = () =>
         window.evaluate(() =>
@@ -743,7 +921,11 @@ test.describe('Home chat send', () => {
         home.locator('[data-testid^="home-outbox-"]', { hasText: prompt }),
       ).toHaveCount(0);
     } finally {
-      await closeCanopy(electronApp, userDataDir);
+      try {
+        await restoreShellInvokeOverrides(electronApp);
+      } finally {
+        await closeCanopy(electronApp, userDataDir);
+      }
     }
   });
 
@@ -775,14 +957,12 @@ test.describe('Home chat send', () => {
 
       // Fail the first catalogue read at the real IPC boundary. Retry uses
       // the original handler, including its real Git reads.
-      await electronApp.evaluate(({ ipcMain }) => {
-        const channel = 'home:list-branch-targets';
-        const original = ipcMain._invokeHandlers.get(channel);
-        if (!original) throw new Error('Home catalogue handler is missing.');
-        ipcMain.removeHandler(channel);
-        ipcMain.handle(channel, () => {
-          ipcMain.removeHandler(channel);
-          ipcMain.handle(channel, original);
+      await ensureShellInvokeOverrides(electronApp);
+      await electronApp.evaluate(() => {
+        const scope = globalThis.__canopyE2eInvokeOverrides;
+        let restore;
+        restore = scope.override('home:list-branch-targets', () => {
+          restore();
           throw new Error('Fixture: the first branch list failed.');
         });
       });
@@ -852,15 +1032,12 @@ test.describe('Home chat send', () => {
       await window.keyboard.press('Escape');
       // The confirmed absence belongs to the saved selection, including
       // while reopening or after a failed refresh. It still blocks sending.
-      await electronApp.evaluate(({ ipcMain }) => {
-        const channel = 'home:list-branch-targets';
-        const original = ipcMain._invokeHandlers.get(channel);
-        if (!original) throw new Error('Home catalogue handler is missing.');
-        ipcMain.removeHandler(channel);
-        ipcMain.handle(channel, async () => {
+      await electronApp.evaluate(() => {
+        const scope = globalThis.__canopyE2eInvokeOverrides;
+        let restore;
+        restore = scope.override('home:list-branch-targets', async () => {
           await new Promise((resolve) => setTimeout(resolve, 200));
-          ipcMain.removeHandler(channel);
-          ipcMain.handle(channel, original);
+          restore();
           throw new Error('Fixture: refresh after confirmed absence failed.');
         });
       });
@@ -888,9 +1065,9 @@ test.describe('Home chat send', () => {
       // Keep the approval lookup in flight long enough for a premature Code
       // navigation to become a user-visible empty frame. The fixed flow keeps
       // Home mounted until the starter tab has consumed this result.
-      await electronApp.evaluate(({ ipcMain }) => {
-        ipcMain.removeHandler('approval:resolved-default');
-        ipcMain.handle('approval:resolved-default', async () => {
+      await electronApp.evaluate(() => {
+        const scope = globalThis.__canopyE2eInvokeOverrides;
+        scope.override('approval:resolved-default', async () => {
           await new Promise((resolve) => setTimeout(resolve, 250));
           return 'ask';
         });
@@ -953,7 +1130,11 @@ test.describe('Home chat send', () => {
         timeout: 30_000,
       });
     } finally {
-      await closeCanopy(electronApp, userDataDir);
+      try {
+        await restoreShellInvokeOverrides(electronApp);
+      } finally {
+        await closeCanopy(electronApp, userDataDir);
+      }
     }
   });
 
@@ -978,23 +1159,24 @@ test.describe('Home chat send', () => {
         .click();
       await dialog.getByText('New branch…', { exact: true }).click();
 
-      await electronApp.evaluate(({ ipcMain }) => {
-        const channel = 'worktree:create-branch';
-        const original = ipcMain._invokeHandlers.get(channel);
-        if (!original) throw new Error('Branch create handler missing');
-        ipcMain.removeHandler(channel);
-        ipcMain.handle(channel, async (event, request) => {
-          ipcMain.removeHandler(channel);
-          ipcMain.handle(channel, original);
-          const result = await original(event, request);
-          if (!result.success) throw new Error('Fixture checkout failed');
-          return {
-            success: false,
-            branchName: result.branchName,
-            failureMessage:
-              'Could not verify checkout after Git switched branches.',
-          };
-        });
+      await ensureShellInvokeOverrides(electronApp);
+      await electronApp.evaluate(() => {
+        const scope = globalThis.__canopyE2eInvokeOverrides;
+        let restore;
+        restore = scope.override(
+          'worktree:create-branch',
+          async (forward, event, request) => {
+            restore();
+            const result = await forward(event, request);
+            if (!result.success) throw new Error('Fixture checkout failed');
+            return {
+              success: false,
+              branchName: result.branchName,
+              failureMessage:
+                'Could not verify checkout after Git switched branches.',
+            };
+          },
+        );
       });
       await dialog
         .getByRole('textbox', { name: 'Branch name' })
@@ -1013,7 +1195,11 @@ test.describe('Home chat send', () => {
         /after-checkout/,
       );
     } finally {
-      await closeCanopy(electronApp, userDataDir);
+      try {
+        await restoreShellInvokeOverrides(electronApp);
+      } finally {
+        await closeCanopy(electronApp, userDataDir);
+      }
     }
   });
 
@@ -1136,27 +1322,31 @@ test.describe('Home chat send', () => {
         .click();
       await dialog.getByText('New branch…', { exact: true }).click();
 
+      await ensureShellInvokeOverrides(electronApp);
       await electronApp.evaluate(({ ipcMain }) => {
-        const create = 'worktree:create-branch';
-        const list = 'worktree:list-branches';
-        const originalCreate = ipcMain._invokeHandlers.get(create);
-        const originalList = ipcMain._invokeHandlers.get(list);
-        if (!originalCreate || !originalList)
+        const scope = globalThis.__canopyE2eInvokeOverrides;
+        const listChannel = 'worktree:list-branches';
+        if (
+          !globalThis.__CANOPY_E2E_B2_OVERRIDE__ &&
+          typeof ipcMain._invokeHandlers.get(listChannel) !== 'function'
+        ) {
           throw new Error('Branch fixture handlers missing');
-        ipcMain.removeHandler(create);
-        ipcMain.handle(create, async (event, request) => {
-          ipcMain.removeHandler(create);
-          ipcMain.handle(create, originalCreate);
-          const result = await originalCreate(event, request);
-          if (!result.success) throw new Error('Fixture checkout failed');
-          ipcMain.removeHandler(list);
-          ipcMain.handle(list, () => {
-            ipcMain.removeHandler(list);
-            ipcMain.handle(list, originalList);
-            throw new Error('Branch list unavailable after create');
-          });
-          return result;
-        });
+        }
+        let restoreCreate;
+        restoreCreate = scope.override(
+          'worktree:create-branch',
+          async (forward, event, request) => {
+            restoreCreate();
+            const result = await forward(event, request);
+            if (!result.success) throw new Error('Fixture checkout failed');
+            let restoreList;
+            restoreList = scope.override(listChannel, () => {
+              restoreList();
+              throw new Error('Branch list unavailable after create');
+            });
+            return result;
+          },
+        );
       });
       await dialog
         .getByRole('textbox', { name: 'Branch name' })
@@ -1200,7 +1390,11 @@ test.describe('Home chat send', () => {
           .filter((ref) => ref.startsWith('refs/heads/retry-checkout')),
       ).toEqual(['refs/heads/retry-checkout']);
     } finally {
-      await closeCanopy(electronApp, userDataDir);
+      try {
+        await restoreShellInvokeOverrides(electronApp);
+      } finally {
+        await closeCanopy(electronApp, userDataDir);
+      }
     }
   });
 
@@ -1429,22 +1623,31 @@ test.describe('Sidebar worktree create', () => {
 
       // Hold main's create at its real IPC boundary, so "at once" means
       // before the host has answered, not merely fast.
-      await electronApp.evaluate(({ ipcMain }) => {
-        const channel = 'worktree:create';
-        const original = ipcMain._invokeHandlers.get(channel);
-        if (!original) throw new Error('Worktree create handler is missing.');
+      await ensureShellInvokeOverrides(electronApp);
+      await electronApp.evaluate(() => {
+        const scope = globalThis.__canopyE2eInvokeOverrides;
         let release;
+        let disposed = false;
         globalThis.__can6957ReleaseCreate = new Promise((resolve) => {
           release = resolve;
         });
         globalThis.__can6957Release = () => release();
-        ipcMain.removeHandler(channel);
-        ipcMain.handle(channel, async (...args) => {
-          ipcMain.removeHandler(channel);
-          ipcMain.handle(channel, original);
-          await globalThis.__can6957ReleaseCreate;
-          return original(...args);
+        scope.onCleanup(() => {
+          disposed = true;
+          release();
+          delete globalThis.__can6957ReleaseCreate;
+          delete globalThis.__can6957Release;
         });
+        let restore;
+        restore = scope.override(
+          'worktree:create',
+          async (forward, event, ...args) => {
+            restore();
+            await globalThis.__can6957ReleaseCreate;
+            if (disposed) return undefined;
+            return forward(event, ...args);
+          },
+        );
       });
 
       // Every worktree id this project's rows show from the click on.
@@ -1525,7 +1728,11 @@ test.describe('Sidebar worktree create', () => {
       ).toEqual([shownId]);
       await expect(rows).toHaveCount(1);
     } finally {
-      await closeCanopy(electronApp, userDataDir);
+      try {
+        await restoreShellInvokeOverrides(electronApp);
+      } finally {
+        await closeCanopy(electronApp, userDataDir);
+      }
     }
   });
 });

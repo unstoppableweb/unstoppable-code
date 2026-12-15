@@ -10,6 +10,7 @@ import type {
   ChatTurnPhase,
   ChatWatcherFiredInfo,
   QueuedMessageRetryBlockedReason,
+  QueuedMessageSteerRefusal,
   QueuedMessageWaitingReason,
   SettingsHeldChange,
 } from '@canopy/protocol/remote-control/shell';
@@ -42,6 +43,8 @@ export interface QueuedMessageBubbleMessage {
   readonly waitingReason?: QueuedMessageWaitingReason;
   /** A held remote row's sending computer (CAN-7947). */
   readonly heldRemoteSenderLabel?: string;
+  /** Why a typed steer went back to the queue (CAN-9857). */
+  readonly steerRefusal?: QueuedMessageSteerRefusal;
   readonly editLocked?: boolean;
   /** The host cannot hold the row while editing, so double-click stays off. */
   readonly editLockAdvisory?: boolean;
@@ -176,6 +179,9 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
                 ? { senderLabel: message.heldRemoteSenderLabel }
                 : {})}
               {...(heldOn ? { heldOn } : {})}
+              {...(message.steerRefusal
+                ? { steerRefusal: message.steerRefusal }
+                : {})}
               heading={
                 <>
                   {message.agentSent && (

@@ -26,7 +26,7 @@ import {
 import { migrateSecureStorageFile } from './secure-storage-migration';
 import { isMissingFileError } from './fs-utils';
 import { createAppError } from '@canopy/protocol/app-errors';
-import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import { reportSecureStorageFailure } from '../observability/secure-storage-failure-reporter';
 import {
   getBundledGhBinaryPath,

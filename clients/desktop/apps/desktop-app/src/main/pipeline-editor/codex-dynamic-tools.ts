@@ -6,7 +6,7 @@ import type { DynamicToolCallParams } from '@canopy/execution-engine/node/codex-
 import type { DynamicToolCallResponse } from '@canopy/execution-engine/node/codex-runtime/generated/v2/DynamicToolCallResponse';
 import type { DynamicToolSpec } from '@canopy/execution-engine/node/codex-runtime/generated/v2/DynamicToolSpec';
 import type { CanopyInjectedToolContext } from '../canopy-tools/core';
-import { defineCodexFunctionToolSpec } from '../codex/dynamic-tool-spec';
+import { defineCodexFunctionToolSpec } from '@canopy/core-runtime/node/agent/providers/codex';
 import { ASK_USER_QUESTION_DESCRIPTION } from '../canopy-tools/definitions';
 import {
   LOAD_DEFERRED_TOOLS_DESCRIPTION,

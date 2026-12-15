@@ -9,5 +9,8 @@ export * from './snapshot';
 export * from './activation';
 export * from './daemon-services';
 export * from './availability';
+export * from './mcp-connections';
 export * from './authorization';
 export * from './access';
+export * from './expected-account';
+export * from './request-port';

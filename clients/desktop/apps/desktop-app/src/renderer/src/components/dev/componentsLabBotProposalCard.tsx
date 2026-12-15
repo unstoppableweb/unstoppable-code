@@ -1,10 +1,13 @@
-import type { JSX } from 'react';
+import { useState, type JSX } from 'react';
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
 import {
   BotProposalCard,
   deriveBotProposalCardModel,
+  deriveRoutineChangeLineModel,
   type BotProposalCardLocal,
   type BotProposalCardSource,
+  type RoutineChangeCall,
+  type RoutineChangeLineState,
 } from '@canopy/ui-shared/components/bots';
 import { SpecimenCell, SpecimenPanel } from './componentsLabParts';
 
@@ -59,6 +62,35 @@ const instructionsSource: BotProposalCardSource = {
   refusal: null,
 };
 
+/** CAN-9953: a change applied without asking that can be taken back. */
+const appliedSource: BotProposalCardSource = {
+  kind: 'update',
+  state: 'accepted',
+  botName: 'QA Notes',
+  description: 'Writes a short checklist for each change.',
+  glyph: { kind: 'default' },
+  pinsAdded: [],
+  pinsRemoved: [],
+  expiresAt: LATER,
+  acceptInterrupted: false,
+  refusal: null,
+  appliedWithoutAsking: true,
+  undo: 'available',
+};
+
+/** CAN-9969: the fields were saved and the pins were refused. */
+const halfAppliedSource: BotProposalCardSource = {
+  ...updateSource,
+  showInSidebar: undefined,
+  pinnedToTop: undefined,
+  refusal: 'unknown_project',
+  savedPart: {
+    saved: ['name', 'description'],
+    rest: ['pins'],
+    restUnknown: false,
+  },
+};
+
 const idle: BotProposalCardLocal = { pending: null, error: null };
 
 const iconGlyph: BotGlyph = {
@@ -95,8 +127,73 @@ function Cell({
       <div className="w-full max-w-md">
         <BotProposalCard
           model={model}
-          {...(answerable ? { onAnswer: noop } : {})}
+          {...(answerable ? { onAnswer: noop, onUndo: noop } : {})}
         />
+      </div>
+    </SpecimenCell>
+  );
+}
+
+/** CAN-9969: the card's buttons, answered as main answers them. */
+function HalfAppliedCell({
+  label,
+  undoError = null,
+}: {
+  readonly label: string;
+  readonly undoError?: BotProposalCardLocal['error'];
+}): JSX.Element {
+  const [source, setSource] = useState(halfAppliedSource);
+  const [local, setLocal] = useState(idle);
+  return (
+    <SpecimenCell label={label} wide>
+      <div className="w-full max-w-md">
+        <BotProposalCard
+          model={deriveBotProposalCardModel(source, local, NOW_MS)}
+          onAnswer={(answer): void => {
+            if (answer === 'decline')
+              setSource({
+                ...halfAppliedSource,
+                state: 'declined',
+                refusal: null,
+                undo: 'available',
+              });
+          }}
+          onUndo={(): void => {
+            setLocal({ pending: null, error: undoError });
+            if (undoError === null) setSource({ ...source, undo: 'undone' });
+          }}
+        />
+      </div>
+    </SpecimenCell>
+  );
+}
+
+/** CAN-9953: the same line for a routine change applied without asking. */
+function RoutineCell({
+  label,
+  change,
+  state,
+  error = null,
+}: {
+  readonly label: string;
+  readonly change: RoutineChangeCall['change'];
+  readonly state: RoutineChangeLineState['state'];
+  readonly error?: RoutineChangeLineState['error'];
+}): JSX.Element {
+  const model = deriveRoutineChangeLineModel(
+    {
+      undoId: 'specimen',
+      routineId: 'specimen',
+      name: 'Morning digest',
+      change,
+      changed: ['schedule', 'prompt'],
+    },
+    { state, pending: false, error },
+  );
+  return (
+    <SpecimenCell label={label} wide>
+      <div className="w-full max-w-md">
+        <BotProposalCard model={model} onUndo={noop} />
       </div>
     </SpecimenCell>
   );
@@ -153,6 +250,34 @@ export function BotProposalCardSpecimen(): JSX.Element {
           label="Unavailable"
           source={create}
           local={{ pending: null, error: 'unavailable' }}
+        />
+      </SpecimenPanel>
+
+      <SpecimenPanel
+        title="Always allow"
+        hint="Main offers it only on a change its rule allows. The sentence is the consent, so it always shows."
+      >
+        <Cell
+          label="Create, offered"
+          source={{ ...create, pinsAdded: [], offersAlwaysAllow: true }}
+        />
+        <Cell
+          label="Change, offered"
+          source={{ ...update, pinsAdded: [], offersAlwaysAllow: true }}
+        />
+        <Cell
+          label="Change, offered, accepting"
+          source={{ ...update, pinsAdded: [], offersAlwaysAllow: true }}
+          local={{ pending: 'accept', error: null }}
+        />
+        <Cell
+          label="Bot created without asking"
+          source={{
+            ...create,
+            state: 'accepted',
+            appliedWithoutAsking: true,
+            createdBotId: 'specimen',
+          }}
         />
       </SpecimenPanel>
 
@@ -236,6 +361,86 @@ export function BotProposalCardSpecimen(): JSX.Element {
       </SpecimenPanel>
 
       <SpecimenPanel
+        title="Partly applied"
+        hint="Every state says what was saved. Once it is closed, Undo takes that part back."
+      >
+        <Cell
+          label="Waiting, name and description saved"
+          source={halfAppliedSource}
+        />
+        <Cell
+          label="Partly applied, outcome unknown"
+          source={{
+            ...halfAppliedSource,
+            refusal: null,
+            acceptInterrupted: true,
+            savedPart: {
+              saved: ['name', 'description'],
+              rest: ['pins'],
+              restUnknown: true,
+            },
+          }}
+        />
+        <HalfAppliedCell label="Not now, then Undo" />
+        <HalfAppliedCell
+          label="Not now, then Undo after a later edit"
+          undoError="undo_changed"
+        />
+        <Cell
+          label="Partly applied, expired"
+          source={{
+            ...halfAppliedSource,
+            state: 'expired',
+            refusal: null,
+            undo: 'available',
+          }}
+        />
+        <Cell
+          label="Partly applied, chat archived"
+          source={{
+            ...halfAppliedSource,
+            state: 'expired',
+            refusal: 'chat_archived',
+            undo: 'available',
+          }}
+        />
+        <Cell
+          label="Undo running"
+          source={{
+            ...halfAppliedSource,
+            state: 'declined',
+            refusal: null,
+            undo: 'available',
+          }}
+          local={{ pending: 'undo', error: null }}
+        />
+        <Cell
+          label="New Bot without its instructions"
+          source={{
+            ...create,
+            refusal: 'instructions_changed',
+            savedPart: {
+              saved: ['bot'],
+              rest: ['instructions', 'brief'],
+              restUnknown: false,
+            },
+          }}
+        />
+        <Cell
+          label="New Bot without its instructions, declined"
+          source={{
+            ...create,
+            state: 'declined',
+            savedPart: {
+              saved: ['bot'],
+              rest: ['instructions', 'brief'],
+              restUnknown: false,
+            },
+          }}
+        />
+      </SpecimenPanel>
+
+      <SpecimenPanel
         title="Read-only viewer"
         hint="Without an answer handler the card shows the proposal and its state, no buttons."
       >
@@ -312,6 +517,36 @@ export function BotProposalCardSpecimen(): JSX.Element {
             state: 'accepted',
             appliedWithoutAsking: true,
           }}
+        />
+        <Cell
+          label="Change applied without asking: Undo"
+          source={appliedSource}
+        />
+        <Cell
+          label="Undo didn't finish"
+          source={appliedSource}
+          local={{ pending: null, error: 'try_again' }}
+        />
+        <Cell
+          label="Undo refused: changed since"
+          source={appliedSource}
+          local={{ pending: null, error: 'undo_changed' }}
+        />
+        <Cell label="Undone" source={{ ...appliedSource, undo: 'undone' }} />
+        <RoutineCell label="New routine" change="create" state="available" />
+        <RoutineCell label="Turned off" change="create" state="undone" />
+        <RoutineCell label="Routine edit" change="update" state="available" />
+        <RoutineCell
+          label="Routine changed since"
+          change="update"
+          state="available"
+          error="undo_changed"
+        />
+        <RoutineCell label="Routine paused" change="pause" state="available" />
+        <RoutineCell
+          label="Paused, with more than a plain prompt"
+          change="pause"
+          state="open"
         />
         <Cell
           label="Long title and long row values truncate"

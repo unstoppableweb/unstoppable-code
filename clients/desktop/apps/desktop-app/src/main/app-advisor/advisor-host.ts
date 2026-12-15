@@ -32,8 +32,9 @@ export type AppAdvisorViewLayout = 'floating' | 'docked' | 'full';
 
 /**
  * What {@link AppAdvisorViewHost.showFloating} did: showed the panel, was
- * replaced by a newer move (hide, full, another show) while the panel
- * painted, or had no main window to show it in.
+ * replaced while the panel painted (by a newer move: hide, full, another
+ * show; or by a newer open or close that had not moved it, which hides it),
+ * or had no main window to show it in.
  */
 export type AppAdvisorFloatingShowResult =
   | 'shown'
@@ -123,7 +124,7 @@ export class AppAdvisorViewHost<
   private layoutValue: AppAdvisorViewLayout = 'floating';
   private painted: PaintedFrame | null = null;
   /** Set while the page paints out of sight, before the panel shows. */
-  private painting = false;
+  private paintingValue = false;
   /** Bumped by each move, so a superseded paint wait does not show it. */
   private generation = 0;
   private hostWindow: Window | null = null;
@@ -140,7 +141,7 @@ export class AppAdvisorViewHost<
     this.options.onPlacementChange();
   private readonly onHostClosed = (): void => {
     this.generation += 1;
-    this.painting = false;
+    this.paintingValue = false;
     this.detach();
     this.placementValue = 'hidden';
     this.painted = null;
@@ -161,6 +162,11 @@ export class AppAdvisorViewHost<
 
   get placement(): AppAdvisorViewPlacement {
     return this.placementValue;
+  }
+
+  /** Whether the page paints out of sight, before the panel shows. */
+  get painting(): boolean {
+    return this.paintingValue;
   }
 
   /**
@@ -198,9 +204,12 @@ export class AppAdvisorViewHost<
    * bottom-right corner, visible to the page but not to the user, and the
    * panel shows once {@link AppAdvisorViewHostOptions.whenPainted} resolves,
    * so its first frame is already the panel. A window that cannot paint
-   * (hidden, minimized) shows it right away.
+   * (hidden, minimized) shows it right away. `stillWanted` is the open's
+   * own check, asked again once the paint wait ends.
    */
-  async showFloating(): Promise<AppAdvisorFloatingShowResult> {
+  async showFloating(
+    stillWanted: () => boolean,
+  ): Promise<AppAdvisorFloatingShowResult> {
     const main = this.options.getMainWindow();
     if (!main || main.isDestroyed()) return 'unavailable';
     this.generation += 1;
@@ -216,7 +225,7 @@ export class AppAdvisorViewHost<
       main.isVisible() &&
       !main.isMinimized()
     ) {
-      this.painting = true;
+      this.paintingValue = true;
       this.fit();
       this.options.view.setVisible(true);
       this.options.onPlacementChange();
@@ -225,7 +234,14 @@ export class AppAdvisorViewHost<
         height: target.height,
       });
       if (generation !== this.generation) return 'superseded';
-      this.painting = false;
+      if (!stillWanted()) {
+        // A newer open or close replaced this show before moving the view
+        // (CAN-9542), and may never move it (a failed open): hide it, so
+        // nothing stays at the window's corner and nothing reads as open.
+        this.hide();
+        return 'superseded';
+      }
+      this.paintingValue = false;
     }
     this.fit();
     this.options.view.setVisible(true);
@@ -243,7 +259,7 @@ export class AppAdvisorViewHost<
     const main = this.options.getMainWindow();
     if (!main || main.isDestroyed()) return false;
     this.generation += 1;
-    this.painting = false;
+    this.paintingValue = false;
     this.attach(main, 'bottom');
     this.placementValue = 'docked';
     this.layoutValue = 'docked';
@@ -266,7 +282,7 @@ export class AppAdvisorViewHost<
   showFull(): void {
     if (this.options.shell.isDestroyed()) return;
     this.generation += 1;
-    this.painting = false;
+    this.paintingValue = false;
     this.attach(this.options.shell, 'bottom');
     this.placementValue = 'full';
     this.layoutValue = 'full';
@@ -284,7 +300,7 @@ export class AppAdvisorViewHost<
    */
   hide(): void {
     this.generation += 1;
-    this.painting = false;
+    this.paintingValue = false;
     const wasInMainWindow =
       this.placementValue === 'floating' || this.placementValue === 'docked';
     this.placementValue = 'hidden';
@@ -337,7 +353,7 @@ export class AppAdvisorViewHost<
     if (this.placementValue === 'floating') {
       // Painting out of sight is not open yet: the main window would draw
       // the panel's shadow without it.
-      return !this.painting && window.isVisible();
+      return !this.paintingValue && window.isVisible();
     }
     if (this.placementValue === 'full') {
       return this.options.shell.isVisible();
@@ -374,7 +390,7 @@ export class AppAdvisorViewHost<
   /** Detaches the view and stops following its host window. */
   dispose(): void {
     this.generation += 1;
-    this.painting = false;
+    this.paintingValue = false;
     this.detach();
     this.placementValue = 'hidden';
   }
@@ -495,7 +511,7 @@ export class AppAdvisorViewHost<
       return;
     }
     const panel = this.floatingRect(window);
-    if (this.painting) {
+    if (this.paintingValue) {
       this.options.view.setBounds({
         x: content.width - 1,
         y: content.height - 1,

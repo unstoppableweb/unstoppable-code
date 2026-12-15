@@ -64,9 +64,19 @@ export interface GitHubCredentialAudience {
     | 'core.pullRequest.mergeQueue.get'
     | 'core.pullRequest.create'
     | 'core.pullRequest.update'
-    | 'core.pullRequest.merge';
+    | 'core.pullRequest.merge'
+    | 'core.pullRequest.close'
+    | 'core.pullRequest.reopen'
+    | 'core.pullRequest.labels.replace'
+    | 'core.pullRequest.reviewers.request';
   /** One dispatch, matching ExecutionSecretAudience.key. */
   readonly key: string;
+  /**
+   * CAN-9912: set only on a pull request read dispatch the launching
+   * desktop's proven peer started while the desktop held no PAT. The daemon's
+   * `gh` sign-in fallback serves no audience without it.
+   */
+  readonly githubCliFallback?: true;
 }
 export interface GitHubCredentialLeaseRequest {
   readonly purpose: GitHubCredentialPurpose;
@@ -121,7 +131,12 @@ function validPurpose(request: GitHubCredentialLeaseRequest): boolean {
         : request.purpose === 'github-api-write' &&
           (request.audience.operation === 'core.pullRequest.create' ||
             request.audience.operation === 'core.pullRequest.update' ||
-            request.audience.operation === 'core.pullRequest.merge');
+            request.audience.operation === 'core.pullRequest.merge' ||
+            request.audience.operation === 'core.pullRequest.close' ||
+            request.audience.operation === 'core.pullRequest.reopen' ||
+            request.audience.operation === 'core.pullRequest.labels.replace' ||
+            request.audience.operation ===
+              'core.pullRequest.reviewers.request');
 }
 
 export function createGitHubCredentialLeasePort(options: {

@@ -44,6 +44,7 @@ import {
   PinIcon,
   PipelineIcon,
   RocketLaunchIcon,
+  ShareIcon,
   StopIcon,
   WorktreeIcon,
   TemporaryMultiRepoIcon,
@@ -189,6 +190,8 @@ export interface WorktreeMenuCallbacks {
    * host supplies it only for a Personal project it can move.
    */
   readonly onMoveToOrganizationRequested?: () => void;
+  /** Opens the live-share dialog for the row's entry (CAN-10120). */
+  readonly onShareRequested?: () => void;
   readonly onToggleHiddenRequested?: () => void;
   /** Pin or unpin the row at the top of its section; desktop only. */
   readonly onTogglePinnedRequested?: () => void;
@@ -217,6 +220,8 @@ export type WorktreeMenuTestIdKey =
   | 'grouping'
   | 'addRepository'
   | 'moveToOrganization'
+  /** "Share…", live share (CAN-10120). */
+  | 'share'
   | 'createBranch'
   | 'toggleHidden'
   | 'togglePin'
@@ -544,6 +549,15 @@ export function deriveWorktreeMenuItems(
             : context.setupPhase !== undefined
               ? 'Wait for setup to finish before adding a repo'
               : undefined,
+    });
+  }
+  if (callbacks.onShareRequested) {
+    items.push({
+      key: 'live-share',
+      label: 'Share…',
+      icon: <ShareIcon />,
+      onSelect: callbacks.onShareRequested,
+      testId: callbacks.testIds?.share,
     });
   }
   if (callbacks.onMoveToOrganizationRequested) {

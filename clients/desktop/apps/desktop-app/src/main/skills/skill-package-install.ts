@@ -199,6 +199,8 @@ async function installSkillCapabilityPackageUnlocked(
   assertNewSkillFolderName(request.skillName, 'skillName');
   // A lookup key in the package, not a local folder.
   assertSafeSkillFolderName(request.primaryRootName, 'primaryRootName');
+  // It picks free names, and an unfinished uninstall's name reads as free.
+  await (await import('./skill-service')).assertNoPendingUninstall();
   const contextEnabled = skillResourceContextEnabled();
   const snapshot = contextEnabled ? await skillContextSnapshot() : undefined;
   // A public share ID is not an owned skill ID. Its public package response
@@ -352,6 +354,13 @@ export async function installSubjectCapabilityPackage(
   // before the next skill writer starts.
   await serialize(async () => {
     try {
+      // Names are planned next, and an unfinished uninstall's name reads as
+      // free. Under the skill lock it is finished or refuses; without it, any
+      // uninstall record refuses.
+      const skills = await import('./skill-service');
+      if (request.serializeMaterialization)
+        await skills.assertNoPendingUninstall();
+      else await skills.assertNoUninstallRecord();
       await copyBoundResources();
       if (snapshot !== undefined) await assertSkillContextSnapshot(snapshot);
       const localContentHash = request.finalizeInstall

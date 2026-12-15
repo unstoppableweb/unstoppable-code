@@ -7,7 +7,10 @@ import {
   type InstalledItemStatusController,
   type InstalledItemStatusSource,
 } from '@canopy/ui-shared';
-import type { InstalledItemUninstallTarget } from '@canopy/protocol/installed-items';
+import type {
+  InstalledItemUninstallTarget,
+  UninstallInstalledItemRequest,
+} from '@canopy/protocol/installed-items';
 import { withIpcErrorMessage } from '@/lib/ipcErrorMessage';
 import { uninstallDesktopInstalledItem } from '@/lib/desktopMcpSignIn';
 import { SKILLS_CHANGED_EVENT } from '@/lib/skillsChanged';
@@ -186,8 +189,9 @@ export function useDesktopInstalledItemStatuses(
   const uninstall = useCallback(
     async (
       target: InstalledItemUninstallTarget,
+      companions?: UninstallInstalledItemRequest['companions'],
     ): Promise<InstalledItemMutationOutcome> => {
-      const outcome = await uninstallItem(target);
+      const outcome = await uninstallItem(target, companions);
       if (
         target.kind === 'mcp-server' &&
         !outcome.ok &&

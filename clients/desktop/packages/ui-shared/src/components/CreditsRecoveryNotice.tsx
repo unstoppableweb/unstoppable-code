@@ -29,6 +29,11 @@ export type CreditsRecoveryNoticeProps = RecoveryNoticeProps<NoticeProps> & {
   readonly queued?: boolean;
   /** Billing refusal uses the same approved recovery card on every host. */
   readonly outOfCredits?: boolean;
+  /**
+   * CAN-8894 — with `outOfCredits`, the refused turn had already used tools:
+   * the copy says its changes stay and how to continue.
+   */
+  readonly interruptedTurn?: boolean;
   readonly orgPoolUnavailable?: boolean;
   readonly canConnectClaude?: boolean;
   /**
@@ -64,6 +69,7 @@ function rendersContent(node: ReactNode): boolean {
 export function CreditsRecoveryNotice({
   queued = false,
   outOfCredits = false,
+  interruptedTurn = false,
   orgPoolUnavailable = false,
   connectAction,
   canConnectClaude = connectAction !== undefined,
@@ -76,7 +82,9 @@ export function CreditsRecoveryNotice({
   ...props
 }: CreditsRecoveryNoticeProps): JSX.Element {
   const recovery = outOfCredits
-    ? outOfAiCreditsCopy(canConnectClaude, orgPoolUnavailable)
+    ? outOfAiCreditsCopy(canConnectClaude, orgPoolUnavailable, {
+        interrupted: interruptedTurn,
+      })
     : null;
   const message =
     recovery?.message ?? (queued ? CREDIT_HELD_MESSAGE_WARNING_COPY : children);

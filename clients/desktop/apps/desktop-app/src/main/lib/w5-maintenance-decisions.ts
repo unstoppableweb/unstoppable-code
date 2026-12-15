@@ -1,6 +1,7 @@
 import type { W5RecoveryRetryOutcome } from '../w5-commit-log/commit-log-worker-contract';
 import { isRecord } from './type-guards';
 import type { W5Diagnosis } from './w5-maintenance-diagnosis';
+import { W5MaintenanceRefusedError } from '@canopy/core-runtime/node/w5/maintenance-types';
 
 /**
  * Operations whose key offline maintenance may release (RX2), by resolving a
@@ -44,19 +45,33 @@ export type W5MaintenanceDecision =
    * Unkeyed or 1D-keyed commits only; dropping another receipt would let its
    * key rerun a lifecycle's effects.
    */
-  | { readonly kind: 'abandon-commit'; readonly commitId: number };
+  | { readonly kind: 'abandon-commit'; readonly commitId: number }
+  /**
+   * End a held `core.worktree.create` reservation as `create-abandoned`
+   * (CAN-7263): its key replays a refusal for good and its files are kept.
+   * A reservation with no idempotency key is removed and writes no receipt.
+   * Needs the host's `settleCreateReservation`.
+   */
+  | { readonly kind: 'settle-reservation'; readonly reservationId: string };
 
 export type W5MaintenanceDecisionResult = {
   readonly decision: W5MaintenanceDecision;
   /** `recovery-required`: a retried commit still matches neither side. */
-  readonly status: 'resolved' | 'abandoned' | 'applied' | 'recovery-required';
+  readonly status:
+    | 'resolved'
+    | 'abandoned'
+    | 'applied'
+    | 'recovery-required'
+    | 'create-abandoned';
 };
 
 export type W5MaintenanceDecisionRefusal =
   | 'log-unavailable'
   | 'invalid-state'
   | 'operation-excluded'
-  | 'launch-recovery-pending';
+  | 'launch-recovery-pending'
+  /** This build's host cannot settle a create reservation. */
+  | 'exposure-gated';
 
 function readDecision(value: unknown): W5MaintenanceDecision | null {
   if (!isRecord(value)) return null;
@@ -64,6 +79,12 @@ function readDecision(value: unknown): W5MaintenanceDecision | null {
   const keys = Object.keys(value).sort().join();
   const { kind, reservationId, commitId } = value;
   if (kind === 'resolve-reservation')
+    return keys === 'kind,reservationId' &&
+      typeof reservationId === 'string' &&
+      reservationId.length > 0
+      ? Object.freeze({ kind, reservationId })
+      : null;
+  if (kind === 'settle-reservation')
     return keys === 'kind,reservationId' &&
       typeof reservationId === 'string' &&
       reservationId.length > 0
@@ -79,7 +100,8 @@ function readDecision(value: unknown): W5MaintenanceDecision | null {
 }
 
 function target(decision: W5MaintenanceDecision): string {
-  return decision.kind === 'resolve-reservation'
+  return decision.kind === 'resolve-reservation' ||
+    decision.kind === 'settle-reservation'
     ? `reservation:${decision.reservationId}`
     : `commit:${decision.commitId}`;
 }
@@ -134,6 +156,7 @@ function releasedOperations(
 export function refuseW5MaintenanceDecisions(
   diagnosis: W5Diagnosis,
   decisions: readonly W5MaintenanceDecision[],
+  host?: Pick<W5MaintenanceDecisionHost, 'settleCreateReservation'>,
 ): {
   readonly reason: W5MaintenanceDecisionRefusal;
   readonly decision?: number;
@@ -143,6 +166,19 @@ export function refuseW5MaintenanceDecisions(
   for (let index = 0; index < decisions.length; index += 1) {
     const decision = decisions[index];
     if (!decision) return { reason: 'invalid-state', decision: index };
+    if (decision.kind === 'settle-reservation') {
+      // Settling releases no key: the create's key replays its refusal.
+      const held = diagnosis.reservations.find(
+        ({ reservationId }) => reservationId === decision.reservationId,
+      );
+      if (!held) return { reason: 'invalid-state', decision: index };
+      if (held.operation !== 'core.worktree.create')
+        return { reason: 'operation-excluded', decision: index };
+      if (!host?.settleCreateReservation)
+        return { reason: 'exposure-gated', decision: index };
+      states.push(held);
+      continue;
+    }
     const found =
       decision.kind === 'resolve-reservation'
         ? diagnosis.reservations.find(
@@ -179,6 +215,11 @@ export interface W5MaintenanceDecisionHost {
     commitId: number,
   ): Promise<W5RecoveryRetryOutcome>;
   abandonRecoveryRequiredCommit(commitId: number): Promise<void>;
+  /**
+   * Settles a held create reservation as `create-abandoned` in one commit-log
+   * transaction (CAN-7263). Without it, settle decisions are refused.
+   */
+  settleCreateReservation?(reservationId: string): Promise<void>;
 }
 
 /**
@@ -219,5 +260,10 @@ async function run(
       return 'abandoned';
     case 'retry-commit':
       return (await host.retryRecoveryRequiredCommit(decision.commitId)).status;
+    case 'settle-reservation':
+      if (!host.settleCreateReservation)
+        throw new W5MaintenanceRefusedError('exposure-gated');
+      await host.settleCreateReservation(decision.reservationId);
+      return 'create-abandoned';
   }
 }

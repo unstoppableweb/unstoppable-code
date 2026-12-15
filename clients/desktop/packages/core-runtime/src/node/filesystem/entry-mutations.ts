@@ -57,6 +57,13 @@ export interface FilesystemEntryMutationHost {
    * every check; the desktop records worktree activity. Creates skip it.
    */
   beforeReplace?(this: void, scope: CanopyWorkspaceScope): Promise<void>;
+  /**
+   * Where a `file.write` replace takes its cross-process lock, shared by
+   * every process that replaces files under the same data root (desktop
+   * main and core-daemon): `fileWriteLockDirectory(dataRoot)`. Absent: the
+   * replace is serialized in this process only.
+   */
+  readonly fileWriteLockDirectory?: string;
 }
 
 export interface FilesystemEntryRemoveOptions {

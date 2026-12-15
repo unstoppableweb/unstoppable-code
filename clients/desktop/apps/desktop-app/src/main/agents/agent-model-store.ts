@@ -1,28 +1,25 @@
-import { agentResourceContextEnabled } from './resource-lanes';
 import {
-  assertStoredAgentContext,
-  filterStoredAgentContexts,
-  recordSharedAgentInstall,
-  sharedAgentIsAuthoredByCurrentAccount,
-} from './agent-install-context';
+  agentContextSnapshot,
+  agentResourceContextEnabled,
+  assertAgentContext,
+  assertAgentContextSnapshot,
+} from './resource-lanes';
+import type { ResourceContextInput } from '@canopy/execution-engine/lib/resource-context-policy';
+import { classifyResourceOwner } from '@canopy/execution-engine/lib/resource-context';
+import { createResourceInstallReceiptsStore } from '../lib/resource-install-receipts';
+import { readCanopyCloudAccountWithStatus } from '../lib/canopy-cloud-account-store';
+import { getSharedAgent } from './canopy-server-client';
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
-import { dirname } from 'node:path';
 import {
-  AGENT_MODEL_PREFIX,
-  agentModelIdFromSlug,
-  deriveAgentModelSlug,
-  normalizeAgentModelSlug,
-  resolveAgentModelIdCollision,
   type AgentModelDefinition,
+  type AgentModelRegistryEntry,
   type DeleteAgentModelRequest,
-  type ImportSharedAgentResponse,
   type SaveAgentModelRequest,
   type SharedAgentDetail,
   type SharedAgentDocument,
 } from '@canopy/execution-engine/types/agent-models';
 import {
+  initAgentModels,
   isAgentModel,
   isBaseModelSelectableForAgent,
   type ChatModel,
@@ -31,54 +28,32 @@ import {
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import {
   isAgentDefaultBaseModel,
-  validateSharedAgentDocument,
+  isValidSharedAgentModelId,
 } from '@canopy/protocol/agents';
+import type { CoreAgentDefinitionsRemovedProvenance } from '@canopy/protocol/canopy-core';
 import { getAgentModelsFilePath } from '../lib/paths';
+import { logMainProcessError } from '../lib/main-process-logging';
+import { markAgentModelsLoaded } from '../lib/preferences-store';
+import { getWorkspaceContextService } from '../lib/workspace-context-service';
 import {
   recordSharedItemInstall,
   recordSharedItemUninstall,
 } from '../canopy-cloud/shared-item-subscriptions';
-
-const FILE_VERSION = 1;
-const MAX_AGENT_INSTRUCTIONS_BYTES = 64 * 1024;
-
-interface AgentModelsFileV1 {
-  version: 1;
-  agents: AgentModelDefinition[];
-}
-
-interface RemoteMetadataUpdate {
-  id: string;
-  remoteId?: string;
-  remoteAccountId?: string;
-  remoteContentHash?: string;
-}
+import { readAgentModelsEntries } from '@canopy/core-runtime/node/agent/definitions/store';
+import {
+  getDaemonAgentDefinitionsRoute,
+  unwrapAgentDefinitionsError,
+} from '../canopy-runtime/daemon-agent-definitions-route';
+import {
+  getDaemonAgentSharingRoute,
+  unwrapAgentSharingError,
+} from '../canopy-runtime/daemon-agent-sharing-route';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function byteLength(value: string): number {
-  return new TextEncoder().encode(value).length;
-}
-
-function normalizeName(name: string): string {
-  const trimmed = name.trim();
-  if (!trimmed) {
-    throw new Error('Agent name is required.');
-  }
-  return trimmed;
-}
-
-function assertInstructions(instructions: string): void {
-  if (byteLength(instructions) > MAX_AGENT_INSTRUCTIONS_BYTES) {
-    throw new Error(
-      `Agent instructions exceed ${String(MAX_AGENT_INSTRUCTIONS_BYTES)} bytes.`,
-    );
-  }
-}
-
-function assertBaseModel(baseModel: ChatModel): void {
+export function assertBaseModel(baseModel: ChatModel): void {
   if (isAgentModel(baseModel)) {
     throw new Error(
       'Agent base model must be a provider model, not another Agent.',
@@ -165,72 +140,43 @@ function normalizeAgent(value: unknown): AgentModelDefinition | null {
   };
 }
 
-function readAgentsFromParsed(parsed: unknown): AgentModelDefinition[] {
-  if (!isRecord(parsed) || parsed.version !== FILE_VERSION) {
-    return [];
-  }
-  if (!Array.isArray(parsed.agents)) {
-    return [];
-  }
-  return parsed.agents.flatMap((entry) => {
+/**
+ * Each read row's stored entry. A write puts back the stored entry for every
+ * row it did not change, so this writer's normalizer never rewrites another
+ * Agent (the daemon's store does the same).
+ */
+const storedEntryOf = new WeakMap<object, unknown>();
+
+function readAgentsFromEntries(
+  entries: readonly unknown[],
+): AgentModelDefinition[] {
+  return entries.flatMap((entry) => {
     const normalized = normalizeAgent(entry);
-    return normalized ? [normalized] : [];
+    if (!normalized) return [];
+    storedEntryOf.set(normalized, entry);
+    return [normalized];
   });
 }
 
+/**
+ * The file's raw `agents` entries: `[]` when it does not exist, `null` when
+ * it can't be read or isn't a version-1 agent list.
+ */
+function readRawAgentEntries(): Promise<unknown[] | null> {
+  return readAgentModelsEntries(getAgentModelsFilePath());
+}
+
+const UNREADABLE_AGENT_MODELS_MESSAGE =
+  'agent-models.json could not be read, so it was left unchanged.';
+
 async function readAgentModelsFile(): Promise<AgentModelDefinition[]> {
-  const filePath = getAgentModelsFilePath();
-  if (!existsSync(filePath)) {
-    return [];
-  }
-  try {
-    const raw = await readFile(filePath, 'utf8');
-    return readAgentsFromParsed(JSON.parse(raw));
-  } catch (error) {
+  const entries = await readRawAgentEntries();
+  if (entries === null) {
     // eslint-disable-next-line no-console
-    console.error('Failed to read Agent models file:', error);
+    console.error(UNREADABLE_AGENT_MODELS_MESSAGE);
     return [];
   }
-}
-
-async function writeAgentModelsFile(
-  agents: AgentModelDefinition[],
-): Promise<void> {
-  assertUniqueAgentModelIds(agents);
-  const filePath = getAgentModelsFilePath();
-  await mkdir(dirname(filePath), { recursive: true });
-  const payload: AgentModelsFileV1 = {
-    version: FILE_VERSION,
-    agents,
-  };
-  const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(tempPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-  await rename(tempPath, filePath);
-}
-
-function assertUniqueAgentModelIds(
-  agents: readonly AgentModelDefinition[],
-): void {
-  if (new Set(agents.map((agent) => agent.id)).size !== agents.length) {
-    throw new Error('Agent model IDs must be unique.');
-  }
-}
-
-function slugFromAgentModelId(id: string): string {
-  return id.startsWith(AGENT_MODEL_PREFIX)
-    ? id.slice(AGENT_MODEL_PREFIX.length)
-    : id;
-}
-
-function hasDuplicateName(
-  agents: readonly AgentModelDefinition[],
-  name: string,
-  exceptId?: string,
-): boolean {
-  const key = name.trim().toLowerCase();
-  return agents.some(
-    (agent) => agent.id !== exceptId && agent.name.trim().toLowerCase() === key,
-  );
+  return readAgentsFromEntries(entries);
 }
 
 function computeAgentContentHash(input: {
@@ -253,76 +199,17 @@ function computeAgentContentHash(input: {
     .digest('hex');
 }
 
-function withLocalHash(
-  agent: Omit<AgentModelDefinition, 'contentHash'>,
-): AgentModelDefinition {
-  return {
-    ...agent,
-    contentHash: computeAgentContentHash(agent),
-  };
-}
-
-function agentsEqual(
-  left: AgentModelDefinition,
-  right: AgentModelDefinition,
-): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
-}
-
-function agentLocalContentEqual(
-  agent: AgentModelDefinition,
-  input: {
-    name: string;
-    baseModel: ChatModel;
-    instructions: string;
-    pluginSelections: ChatTabPluginSelections;
-  },
-): boolean {
-  return (
-    agent.name === input.name &&
-    agent.baseModel === input.baseModel &&
-    agent.instructions === input.instructions &&
-    JSON.stringify(agent.pluginSelections) ===
-      JSON.stringify(input.pluginSelections)
-  );
-}
-
-function resolveCopyName(
-  desiredName: string,
-  agents: readonly AgentModelDefinition[],
-): string {
-  const baseName = normalizeName(desiredName);
-  if (!hasDuplicateName(agents, baseName)) {
-    return baseName;
-  }
-  for (let suffix = 2; ; suffix += 1) {
-    const candidate = `${baseName} (${String(suffix)})`;
-    if (!hasDuplicateName(agents, candidate)) {
-      return candidate;
-    }
-  }
-}
-
-export async function listAgentModels(): Promise<AgentModelDefinition[]> {
-  return filterStoredAgentContexts(await readAgentModelsFile());
-}
-
-/**
- * Every stored Agent, across all contexts, for the one-time install
- * subscription backfill. Reads provenance only.
- */
-export async function listAgentModelsForInstallBackfill(): Promise<
-  AgentModelDefinition[]
-> {
-  return readAgentModelsFile();
-}
-
 /**
  * Drop the install subscriptions an Agent's provenance names: a team or
  * organization import and a Public import. The author's own share link
  * (`remoteId` alone) is not an install.
  */
-function unregisterAgentInstalls(agent: AgentModelDefinition): void {
+function unregisterAgentInstalls(
+  agent: Pick<
+    AgentModelDefinition,
+    'id' | 'importedFromRemoteId' | 'publicShareExternalId'
+  >,
+): void {
   if (agent.importedFromRemoteId !== undefined)
     recordSharedItemUninstall({
       kind: 'agent',
@@ -339,22 +226,14 @@ function unregisterAgentInstalls(agent: AgentModelDefinition): void {
     });
 }
 
-/** Register a shared import, unless the copy is the author's own share. */
-function registerSharedAgentImport(
-  agent: AgentModelDefinition,
-  detail: SharedAgentDetail,
+function unregisterProvenance(
+  provenance: CoreAgentDefinitionsRemovedProvenance | undefined,
 ): void {
-  if (agent.importedFromRemoteId !== detail.id) return;
-  recordSharedItemInstall({
-    kind: 'agent',
-    remoteId: detail.id,
-    sourceKind: 'shared',
-    contentHash: detail.contentHash,
-    localId: agent.id,
-  });
+  if (!provenance) return;
+  unregisterAgentInstalls(provenance);
 }
 
-function registerPublicAgentImport(agent: AgentModelDefinition): void {
+export function registerPublicAgentImport(agent: AgentModelDefinition): void {
   if (agent.publicShareExternalId === undefined) return;
   recordSharedItemInstall({
     kind: 'agent',
@@ -365,18 +244,46 @@ function registerPublicAgentImport(agent: AgentModelDefinition): void {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Agent-definitions slice (CAN-3166): served exclusively by core-daemon via
+// `core.agentDefinitions.*` with no legacy Electron main writer.
+// ---------------------------------------------------------------------------
+
+export async function listAgentModels(): Promise<AgentModelDefinition[]> {
+  try {
+    const { agents } = await getDaemonAgentDefinitionsRoute().list({
+      resourceContextEnabled: agentResourceContextEnabled(),
+    });
+    return await filterStoredAgentContexts(agents);
+  } catch (error) {
+    unwrapAgentDefinitionsError(error);
+  }
+}
+
 export async function getAgentModel(
   id: string,
   projectId?: string,
 ): Promise<AgentModelDefinition | null> {
-  const agents = await readAgentModelsFile();
-  const agent = agents.find((row) => row.id === id) ?? null;
-  await assertStoredAgentContext(
-    id,
-    projectId,
-    agent?.importedFromRemoteId ?? agent?.remoteId,
-  );
-  return agent;
+  if (!isValidSharedAgentModelId(id)) {
+    // No stored Agent can have this id; answer null as the file read did,
+    // after the same context check, instead of the daemon's invalid_argument.
+    await assertStoredAgentContext(id, projectId, undefined);
+    return null;
+  }
+  try {
+    const { agent } = await getDaemonAgentDefinitionsRoute().get({
+      id,
+      resourceContextEnabled: agentResourceContextEnabled(),
+    });
+    await assertStoredAgentContext(
+      id,
+      projectId,
+      agent?.importedFromRemoteId ?? agent?.remoteId,
+    );
+    return agent;
+  } catch (error) {
+    unwrapAgentDefinitionsError(error);
+  }
 }
 
 export async function saveAgentModel(
@@ -384,116 +291,43 @@ export async function saveAgentModel(
   // Main-process package finalization only; never accepted from the IPC DTO.
   importedContentHash?: string,
 ): Promise<AgentModelDefinition> {
-  const agents = await readAgentModelsFile();
-  if (request.id)
-    await assertStoredAgentContext(
-      request.id,
-      undefined,
-      ((): string | undefined => {
-        const stored = agents.find((row) => row.id === request.id);
-        return stored?.importedFromRemoteId ?? stored?.remoteId;
-      })(),
-    );
-  const now = new Date().toISOString();
-  const name = normalizeName(request.name);
-  const instructions = request.instructions ?? '';
-  assertInstructions(instructions);
   assertBaseModel(request.baseModel);
-  const pluginSelections = normalizePluginSelections(request.pluginSelections);
-
-  if (request.id) {
-    const existingIndex = agents.findIndex((agent) => agent.id === request.id);
-    if (existingIndex >= 0) {
-      if (hasDuplicateName(agents, name, request.id)) {
-        throw new Error(`An Agent named "${name}" already exists.`);
-      }
-      const existing = agents[existingIndex];
-      if (importedContentHash !== undefined) {
-        assertImportedContentUnchanged(existing);
-        if (
-          existing.contentHash !== importedContentHash ||
-          (!existing.importedFromRemoteId && !existing.publicShareExternalId)
-        ) {
-          throw new Error(
-            'The imported Agent changed during package installation.',
-          );
-        }
-      }
-      if (
-        request.modelIdSlug !== undefined &&
-        normalizeAgentModelSlug(request.modelIdSlug) !==
-          slugFromAgentModelId(existing.id)
-      ) {
-        throw new Error(
-          'Agent model ID cannot be changed after the Agent is created.',
-        );
-      }
-      if (
-        agentLocalContentEqual(existing, {
-          name,
-          baseModel: request.baseModel,
-          instructions,
-          pluginSelections,
-        })
-      ) {
-        return existing;
-      }
-      const next = withLocalHash({
-        ...existing,
-        name,
-        baseModel: request.baseModel,
-        instructions,
-        pluginSelections,
-        updatedAt: now,
+  const resourceContextEnabled = agentResourceContextEnabled();
+  try {
+    if (request.id) {
+      // The get and save are separate IPC calls; agent metadata could
+      // change between them. This is an inherent limitation of the
+      // two-call pattern. The daemon's internal lock prevents concurrent
+      // daemon writes, but remote-metadata updates (writeAgentRemoteMetadata)
+      // can still race the context check here.
+      const { agent: existing } = await getDaemonAgentDefinitionsRoute().get({
+        id: request.id,
+        resourceContextEnabled,
       });
-      if (importedContentHash !== undefined) {
-        next.importedContentHash = next.contentHash;
-      }
-      const updated = [...agents];
-      updated[existingIndex] = next;
-      await writeAgentModelsFile(updated);
-      return next;
+      await assertStoredAgentContext(
+        request.id,
+        undefined,
+        existing?.importedFromRemoteId ?? existing?.remoteId,
+      );
     }
-    throw new Error(`Agent model "${request.id}" does not exist.`);
-  }
-
-  if (hasDuplicateName(agents, name)) {
-    throw new Error(`An Agent named "${name}" already exists.`);
-  }
-  const slug =
-    request.modelIdSlug !== undefined
-      ? normalizeAgentModelSlug(request.modelIdSlug)
-      : deriveAgentModelSlug(name);
-  const baseId = agentModelIdFromSlug(slug);
-  const id = resolveAgentModelIdCollision(
-    baseId,
-    agents.map((agent) => agent.id),
-  );
-  const created = withLocalHash({
-    id,
-    name,
-    baseModel: request.baseModel,
-    instructions,
-    pluginSelections,
-    createdAt: now,
-    updatedAt: now,
-  });
-  await writeAgentModelsFile([...agents, created]);
-  return created;
-}
-
-function importedContentUnchanged(agent: AgentModelDefinition): boolean {
-  return (
-    agent.importedContentHash !== undefined &&
-    agent.importedContentHash === computeAgentContentHash(agent)
-  );
-}
-
-function assertImportedContentUnchanged(agent: AgentModelDefinition): void {
-  if (!importedContentUnchanged(agent)) {
-    throw new Error(
-      'The imported Agent is locally changed or its original content is unknown. Delete it from the Agents page instead.',
-    );
+    const { agent } = await getDaemonAgentDefinitionsRoute().save({
+      ...(request.id !== undefined ? { id: request.id } : {}),
+      name: request.name,
+      ...(request.modelIdSlug !== undefined
+        ? { modelIdSlug: request.modelIdSlug }
+        : {}),
+      baseModel: request.baseModel,
+      instructions: request.instructions,
+      // Drop unknown keys the renderer may send; the protocol schema is strict.
+      pluginSelections: normalizePluginSelections(request.pluginSelections),
+      ...(importedContentHash !== undefined
+        ? { expectedImportedContentHash: importedContentHash }
+        : {}),
+      resourceContextEnabled,
+    });
+    return agent;
+  } catch (error) {
+    unwrapAgentDefinitionsError(error);
   }
 }
 
@@ -503,55 +337,108 @@ export async function deleteAgentModel(
   // Main-process package rollback only; never accepted from the IPC DTO.
   rollbackContentHash?: string,
 ): Promise<boolean> {
-  let agents = await readAgentModelsFile();
-  await assertStoredAgentContext(
-    id,
-    undefined,
-    ((): string | undefined => {
-      const stored = agents.find((row) => row.id === id);
-      return stored?.importedFromRemoteId ?? stored?.remoteId;
-    })(),
-  );
-  if (rollbackContentHash !== undefined) {
-    // Authorization can await a remote read, so compare freshly persisted content.
-    agents = await readAgentModelsFile();
-    const installed = agents.find((agent) => agent.id === id);
-    if (!installed) return false;
-    if (computeAgentContentHash(installed) !== rollbackContentHash) {
-      // Keep the user's copy without install markers. Retain shared access-control
-      // provenance (remote metadata and receipts) for organization-origin content.
-      const installMarkers = { ...installed };
-      delete installed.importedContentHash;
-      delete installed.importedFromRemoteId;
-      delete installed.publicShareExternalId;
-      delete installed.publicShareContentHash;
-      await writeAgentModelsFile(agents);
-      // The copy is no longer an install, so it no longer follows the share.
-      unregisterAgentInstalls(installMarkers);
-      return false;
-    }
+  // No stored Agent can have this id (the file read answered false).
+  if (!isValidSharedAgentModelId(id)) return false;
+  const resourceContextEnabled = agentResourceContextEnabled();
+  try {
+    const { agent: existing } = await getDaemonAgentDefinitionsRoute().get({
+      id,
+      resourceContextEnabled,
+    });
+    await assertStoredAgentContext(
+      id,
+      undefined,
+      existing?.importedFromRemoteId ?? existing?.remoteId,
+    );
+    const result = await getDaemonAgentDefinitionsRoute().delete({
+      id,
+      ...(importedShare !== undefined ? { importedShare } : {}),
+      ...(rollbackContentHash !== undefined ? { rollbackContentHash } : {}),
+      resourceContextEnabled,
+    });
+    unregisterProvenance(result.removedProvenance);
+    return result.deleted;
+  } catch (error) {
+    unwrapAgentDefinitionsError(error);
   }
-  if (agentResourceContextEnabled() && importedShare !== undefined) {
-    // Authorization may await a remote read; inspect the current persisted content.
-    agents = await readAgentModelsFile();
-    const installed = agents.find((agent) => agent.id === id);
-    if (!installed) return false;
-    if (
-      installed.importedFromRemoteId !== importedShare.remoteId ||
-      installed.remoteContentHash !== importedShare.contentHash
-    ) {
-      throw new Error('The Agent is not an installed copy of this share.');
-    }
-    assertImportedContentUnchanged(installed);
+}
+
+export async function findInstalledPublicAgent(
+  document: SharedAgentDocument,
+  pluginSelections: ChatTabPluginSelections,
+  externalId: string,
+  contentHash: string,
+): Promise<AgentModelDefinition | null> {
+  try {
+    const { agent } = await getDaemonAgentDefinitionsRoute().detectPublic({
+      agent: document,
+      externalId,
+      contentHash,
+      resolvedPluginSelections: pluginSelections,
+      resourceContextEnabled: agentResourceContextEnabled(),
+    });
+    return agent;
+  } catch (error) {
+    unwrapAgentDefinitionsError(error);
   }
-  const removed = agents.find((agent) => agent.id === id);
-  const next = agents.filter((agent) => agent.id !== id);
-  if (!removed || next.length === agents.length) {
-    return false;
+}
+
+export async function importPublicAgent(
+  document: SharedAgentDocument,
+  pluginSelections: ChatTabPluginSelections,
+  externalId: string,
+  contentHash: string,
+): Promise<AgentModelDefinition> {
+  assertBaseModel(document.baseModel);
+  try {
+    const result = await getDaemonAgentDefinitionsRoute().importPublic({
+      agent: document,
+      externalId,
+      contentHash,
+      resolvedPluginSelections: pluginSelections,
+      resourceContextEnabled: agentResourceContextEnabled(),
+    });
+    registerPublicAgentImport(result.agent);
+    return result.agent;
+  } catch (error) {
+    unwrapAgentDefinitionsError(error);
   }
-  await writeAgentModelsFile(next);
-  unregisterAgentInstalls(removed);
-  return true;
+}
+
+export async function uninstallPublicAgent(
+  agentId: string,
+  externalId: string,
+  contentHash: string,
+): Promise<boolean> {
+  const resourceContextEnabled = agentResourceContextEnabled();
+  try {
+    await assertStoredAgentContext(agentId);
+    const result = await getDaemonAgentDefinitionsRoute().uninstallPublic({
+      agentId,
+      externalId,
+      contentHash,
+      resourceContextEnabled,
+    });
+    unregisterProvenance(result.removedProvenance);
+    return result.deleted;
+  } catch (error) {
+    unwrapAgentDefinitionsError(error);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Untouched sibling-slice helpers (agent sharing, organization capabilities,
+// and install-subscription backfill). Owned by the agent-sharing slice.
+// ---------------------------------------------------------------------------
+
+/**
+ * Every stored Agent, across all contexts, for the one-time install
+ * subscription backfill. Reads provenance only.
+ */
+export async function listAgentModelsForInstallBackfill(): Promise<
+  AgentModelDefinition[]
+> {
+  return readAgentModelsFile();
 }
 
 /**
@@ -563,377 +450,260 @@ export async function deleteAgentModel(
 export async function removeOrganizationAgentCopy(
   id: string,
 ): Promise<boolean> {
-  const agents = await readAgentModelsFile();
-  const removed = agents.find((agent) => agent.id === id);
-  if (
-    !removed ||
-    removed.importedFromRemoteId === undefined ||
-    !importedContentUnchanged(removed)
-  )
-    return false;
-  await writeAgentModelsFile(agents.filter((agent) => agent.id !== id));
-  unregisterAgentInstalls(removed);
-  return true;
-}
-
-export async function writeAgentRemoteMetadata(
-  update: RemoteMetadataUpdate,
-): Promise<AgentModelDefinition | null> {
-  const agents = await readAgentModelsFile();
-  const index = agents.findIndex((agent) => agent.id === update.id);
-  if (index < 0) {
-    return null;
-  }
-  const existing = agents[index];
-  const next: AgentModelDefinition = {
-    ...existing,
-    ...(update.remoteId ? { remoteId: update.remoteId } : {}),
-    ...(update.remoteAccountId
-      ? { remoteAccountId: update.remoteAccountId }
-      : {}),
-    ...(update.remoteContentHash
-      ? { remoteContentHash: update.remoteContentHash }
-      : {}),
-  };
-  if (update.remoteId === undefined) {
-    delete next.remoteId;
-    delete next.remoteAccountId;
-  }
-  if (update.remoteAccountId === undefined) delete next.remoteAccountId;
-  if (update.remoteContentHash === undefined) {
-    delete next.remoteContentHash;
-  }
-  if (agentsEqual(existing, next)) {
-    return existing;
-  }
-  const updated = [...agents];
-  updated[index] = next;
-  await writeAgentModelsFile(updated);
-  return next;
-}
-
-export async function clearAgentRemoteMetadataByRemoteId(
-  remoteId: string,
-): Promise<number> {
-  const agents = await readAgentModelsFile();
-  let clearedCount = 0;
-  const updated = agents.map((agent) => {
-    if (agent.remoteId !== remoteId) {
-      return agent;
+  try {
+    const result = await getDaemonAgentSharingRoute().removeOrganizationCopy({
+      agentId: id,
+    });
+    if (result.removed) {
+      unregisterProvenance(result.removedProvenance);
     }
-    clearedCount += 1;
-    const next: AgentModelDefinition = { ...agent };
-    delete next.remoteId;
-    delete next.remoteAccountId;
-    delete next.remoteContentHash;
-    return next;
-  });
-
-  if (clearedCount === 0) {
-    return 0;
+    return result.removed;
+  } catch (error) {
+    unwrapAgentSharingError(error);
   }
-
-  await writeAgentModelsFile(updated);
-  return clearedCount;
 }
+
+async function loadAgentModelRegistryEntries(): Promise<
+  AgentModelRegistryEntry[]
+> {
+  const agents = await listAgentModels();
+  return agents.map((agent) => ({
+    id: agent.id,
+    name: agent.name,
+    baseModel: agent.baseModel,
+    instructions: agent.instructions,
+    pluginSelections: agent.pluginSelections,
+    createdAt: agent.createdAt,
+    updatedAt: agent.updatedAt,
+    available: false,
+  }));
+}
+
+let authorizedRegistryContext: string | undefined;
+
+/** Synchronous preload snapshots may only reuse a main-authorized context. */
+export function agentModelRegistryContextCurrent(): boolean {
+  if (!agentResourceContextEnabled()) return true;
+  const service = getWorkspaceContextService();
+  const state = service.getState();
+  return (
+    authorizedRegistryContext ===
+    JSON.stringify([service.accountEpoch(), state.revision, state.context])
+  );
+}
+
+export async function refreshAgentModelsFromStore(): Promise<void> {
+  if (!agentResourceContextEnabled()) {
+    initAgentModels(await loadAgentModelRegistryEntries());
+    authorizedRegistryContext = undefined;
+    markAgentModelsLoaded();
+    return;
+  }
+  const snapshot = await agentContextSnapshot();
+  const entries = await loadAgentModelRegistryEntries();
+  await assertAgentContextSnapshot(snapshot);
+  initAgentModels(entries);
+  authorizedRegistryContext = snapshot;
+  markAgentModelsLoaded();
+}
+
+export async function assertStoredAgentContext(
+  localId: string,
+  projectId?: string,
+  remoteId?: string,
+): Promise<void> {
+  if (!agentResourceContextEnabled()) return;
+  const snapshot = await agentContextSnapshot();
+  const account = await readCanopyCloudAccountWithStatus();
+  const accountId =
+    account.status === 'ok' ? account.entry?.account?.id : undefined;
+  const binding = await createResourceInstallReceiptsStore(
+    accountId ?? 'signed-out',
+  ).findLocal('agents', localId);
+  await assertAgentContextSnapshot(snapshot);
+  if (!binding && remoteId) {
+    const detail = await getSharedAgent(remoteId);
+    await assertAgentContext({ owner: detail.owner }, projectId);
+    await assertAgentContextSnapshot(snapshot);
+    await recordSharedAgentInstall(detail, localId);
+    await assertAgentContextSnapshot(snapshot);
+    return;
+  }
+  if (!binding) {
+    await assertAgentContext(
+      {
+        owner: { type: 'user', id: 'local', name: null },
+      },
+      projectId,
+    );
+    await assertAgentContextSnapshot(snapshot);
+    return;
+  }
+  if (!accountId || binding.accountId !== accountId) {
+    await assertAgentContext({ owner: undefined });
+    throw new Error('Agent unavailable (access-removed)');
+  }
+  // An install receipt is provenance, never a grant: reauthorize the remote id.
+  const detail = await getSharedAgent(binding.receipt.remoteId);
+  await assertAgentContext(
+    {
+      owner: detail.owner,
+      provenance: binding.receipt,
+    },
+    projectId,
+  );
+  await assertAgentContextSnapshot(snapshot);
+}
+
+export async function recordSharedAgentInstall(
+  detail: SharedAgentDetail,
+  localId: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  signal?.throwIfAborted();
+  if (!agentResourceContextEnabled()) return;
+  const snapshot = await agentContextSnapshot();
+  await assertAgentContext({ owner: detail.owner });
+  const account = await readCanopyCloudAccountWithStatus();
+  const accountId =
+    account.status === 'ok' ? account.entry?.account?.id : undefined;
+  if (!accountId) throw new Error('Agent unavailable (access-removed)');
+  const owner = classifyResourceOwner(detail.owner, { strict: true });
+  if (owner === 'unknown')
+    throw new Error('Agent unavailable (unknown-provenance)');
+  await assertAgentContextSnapshot(snapshot);
+  // A withdrawn host request must not leave a receipt after the daemon refused its write.
+  signal?.throwIfAborted();
+  await createResourceInstallReceiptsStore(accountId).record({
+    family: 'agents',
+    remoteId: detail.id,
+    localResourceIds: [localId],
+    shareScope: detail.shareScope ?? 'private',
+    ownerContext:
+      typeof owner === 'object'
+        ? { kind: 'organization', organizationId: owner.organizationId }
+        : { kind: 'personal' },
+    hash: createHash('sha256')
+      .update(JSON.stringify(detail.agent))
+      .digest('hex'),
+    authorizedAt: new Date().toISOString(),
+  });
+  await assertAgentContextSnapshot(snapshot);
+}
+
+async function filterStoredAgentContexts<
+  T extends { id: string; remoteId?: string; importedFromRemoteId?: string },
+>(rows: T[]): Promise<T[]> {
+  if (!agentResourceContextEnabled()) return rows;
+  const snapshot = await agentContextSnapshot();
+  const allowed = await Promise.all(
+    rows.map(async (row): Promise<boolean> => {
+      try {
+        await assertStoredAgentContext(
+          row.id,
+          undefined,
+          row.importedFromRemoteId ?? row.remoteId,
+        );
+        return true;
+      } catch {
+        return false;
+      }
+    }),
+  );
+  await assertAgentContextSnapshot(snapshot);
+  return rows.filter((_row, index) => allowed[index]);
+}
+
+/** An organization-origin copy must not be republished as a portable private copy. */
+export async function assertAgentShareOrigin(
+  localId: string,
+  destinationOwner: unknown,
+): Promise<void> {
+  if (!agentResourceContextEnabled()) return;
+  const account = await readCanopyCloudAccountWithStatus();
+  const accountId =
+    account.status === 'ok' ? account.entry?.account?.id : undefined;
+  const binding = await createResourceInstallReceiptsStore(
+    accountId ?? 'signed-out',
+  ).findLocal('agents', localId);
+  if (binding?.receipt.ownerContext.kind !== 'organization') return;
+  const resource: ResourceContextInput['resource'] = {
+    owner: { type: 'system' },
+    provenance: binding.receipt,
+  };
+  await assertAgentDestination(resource, destinationOwner);
+}
+
+export async function assertAgentOwnerDestination(
+  sourceOwner: unknown,
+  destinationOwner: unknown,
+): Promise<void> {
+  if (typeof classifyResourceOwner(sourceOwner, { strict: true }) !== 'object')
+    return;
+  await assertAgentDestination({ owner: sourceOwner }, destinationOwner);
+}
+
+async function assertAgentDestination(
+  resource: ResourceContextInput['resource'],
+  destinationOwner: unknown,
+): Promise<void> {
+  const owner = classifyResourceOwner(destinationOwner, { strict: true });
+  const { getResourceContextPolicyService } =
+    await import('../services/resource-context-policy-service');
+  const decision = await getResourceContextPolicyService().decide({
+    resource,
+    invocation: {
+      mode: 'foreground',
+      context: getWorkspaceContextService().getState().context,
+    },
+    target: {
+      workspaceOwner:
+        typeof owner === 'object'
+          ? { kind: 'organization', organizationId: owner.organizationId }
+          : { kind: 'personal' },
+    },
+  });
+  if (!decision.allow)
+    throw new Error(`Agent unavailable (${decision.reason})`);
+}
+
+/** Background retries after a failed startup read (about two minutes in all). */
+const STARTUP_RETRY_DELAYS_MS: readonly number[] = [
+  2_000, 5_000, 15_000, 30_000, 60_000,
+];
 
 /**
- * Updates an Agent copy the organization capabilities layer made when its
- * organization's share changed (CAN-6237, phase 10a): the same id, the name
- * kept unless the share renamed it, the new content and content hashes.
- * Null, with nothing written, when the copy is gone, is not an import of
- * this share, the person changed it (it is theirs now) or the share is
- * unchanged: the caller imports as usual then. Never used for a person's
- * own import.
+ * Startup's first Agent list read. Agent definitions are served by
+ * core-daemon, so the read can fail while the daemon is unavailable; that
+ * must never keep the main window from opening. On failure the registry stays
+ * empty (and not marked loaded), and the read is retried in the background;
+ * `onRecovered` runs after a later read succeeds.
  */
-export async function updateOrganizationAgentCopy(
-  id: string,
-  detail: SharedAgentDetail,
-  pluginSelections: ChatTabPluginSelections,
-): Promise<AgentModelDefinition | null> {
-  const validation = validateSharedAgentDocument(detail.agent);
-  if (!validation.ok) throw new Error(validation.error);
-  const agents = await readAgentModelsFile();
-  const index = agents.findIndex((agent) => agent.id === id);
-  const existing = index >= 0 ? agents[index] : undefined;
-  if (
-    !existing ||
-    existing.importedFromRemoteId !== detail.id ||
-    !importedContentUnchanged(existing) ||
-    existing.remoteContentHash === detail.contentHash
-  )
-    return null;
-  const document = validation.document;
-  assertInstructions(document.instructions);
-  assertBaseModel(document.baseModel);
-  const updated = withLocalHash({
-    ...existing,
-    name: resolveCopyName(
-      document.name,
-      agents.filter((agent) => agent.id !== id),
-    ),
-    baseModel: document.baseModel,
-    instructions: document.instructions,
-    pluginSelections: normalizePluginSelections(pluginSelections),
-    updatedAt: new Date().toISOString(),
-    remoteContentHash: detail.contentHash,
-  });
-  updated.importedContentHash = updated.contentHash;
-  await recordSharedAgentInstall(detail, id);
-  // A save may have landed while the receipt was recorded: read the list
-  // again and write only if the copy is still the unchanged import checked
-  // above, so a person's edit is never overwritten (it is theirs then).
-  const latest = await readAgentModelsFile();
-  const current = latest.find((agent) => agent.id === id);
-  if (
-    !current ||
-    current.contentHash !== existing.contentHash ||
-    !importedContentUnchanged(current)
-  )
-    return null;
-  await writeAgentModelsFile(
-    latest.map((agent) => (agent.id === id ? updated : agent)),
-  );
-  registerSharedAgentImport(updated, detail);
-  return updated;
-}
-
-export async function importSharedAgent(
-  detail: SharedAgentDetail,
-  pluginSelections: ChatTabPluginSelections,
-): Promise<ImportSharedAgentResponse> {
-  const validation = validateSharedAgentDocument(detail.agent);
-  if (!validation.ok) {
-    throw new Error(validation.error);
-  }
-
-  const agents = await readAgentModelsFile();
-  const document = validation.document;
-  const scoped = agentResourceContextEnabled();
-  const existingByRemoteMetadata = agents.find(
-    (agent) =>
-      (!scoped ||
-        ((agent.importedFromRemoteId === detail.id ||
-          (agent.importedFromRemoteId === undefined &&
-            agent.remoteId === detail.id)) &&
-          importedContentUnchanged(agent))) &&
-      (agent.importedFromRemoteId === detail.id ||
-        // Compatibility for copies imported before source provenance was
-        // separated from the author's own share link.
-        (agent.importedFromRemoteId === undefined &&
-          agent.remoteId === detail.id)) &&
-      agent.remoteContentHash === detail.contentHash,
-  );
-  if (existingByRemoteMetadata) {
-    const legacyRemoteLink =
-      existingByRemoteMetadata.importedFromRemoteId === undefined;
-    const legacyImport =
-      legacyRemoteLink &&
-      !(await sharedAgentIsAuthoredByCurrentAccount(detail));
-    const importedAgent = legacyImport
-      ? { ...existingByRemoteMetadata }
-      : existingByRemoteMetadata;
-    if (legacyImport) {
-      importedAgent.importedFromRemoteId = detail.id;
-      delete importedAgent.remoteId;
-      await writeAgentModelsFile(
-        agents.map((agent) =>
-          agent.id === importedAgent.id ? importedAgent : agent,
-        ),
-      );
-    }
-    await recordSharedAgentInstall(detail, importedAgent.id);
-    registerSharedAgentImport(importedAgent, detail);
-    return {
-      agent: importedAgent,
-      requestedId: document.id,
-      finalId: importedAgent.id,
-      idChanged: importedAgent.id !== document.id,
-    };
-  }
-
-  const existingByDocumentId = agents.find((agent) => agent.id === document.id);
-  if (
-    existingByDocumentId &&
-    (!scoped ||
-      ((existingByDocumentId.importedFromRemoteId === detail.id ||
-        (existingByDocumentId.importedFromRemoteId === undefined &&
-          existingByDocumentId.remoteId === detail.id)) &&
-        importedContentUnchanged(existingByDocumentId))) &&
-    (existingByDocumentId.importedFromRemoteId === detail.id ||
-      (existingByDocumentId.importedFromRemoteId === undefined &&
-        existingByDocumentId.remoteId === detail.id)) &&
-    existingByDocumentId.remoteContentHash === detail.contentHash
-  ) {
-    await recordSharedAgentInstall(detail, existingByDocumentId.id);
-    registerSharedAgentImport(existingByDocumentId, detail);
-    return {
-      agent: existingByDocumentId,
-      requestedId: document.id,
-      finalId: existingByDocumentId.id,
-      idChanged: existingByDocumentId.id !== document.id,
-    };
-  }
-
-  assertInstructions(document.instructions);
-  assertBaseModel(document.baseModel);
-
-  const name = resolveCopyName(document.name, agents);
-  const usedIds = agents.map((agent) => agent.id);
-  const id = resolveAgentModelIdCollision(document.id, usedIds);
-  const now = new Date().toISOString();
-  const imported = withLocalHash({
-    id,
-    name,
-    baseModel: document.baseModel,
-    instructions: document.instructions,
-    pluginSelections: normalizePluginSelections(pluginSelections),
-    createdAt: now,
-    updatedAt: now,
-    importedFromRemoteId: detail.id,
-    remoteContentHash: detail.contentHash,
-  });
-  if (scoped) imported.importedContentHash = imported.contentHash;
-  await recordSharedAgentInstall(detail, id);
-  await writeAgentModelsFile([...agents, imported]);
-  registerSharedAgentImport(imported, detail);
-  return {
-    agent: imported,
-    requestedId: document.id,
-    finalId: imported.id,
-    idChanged: imported.id !== document.id,
-  };
-}
-
-function matchesPublicAgentDocument(
-  agent: AgentModelDefinition,
-  document: SharedAgentDocument,
-  pluginSelections: ChatTabPluginSelections,
-  externalId: string,
-  contentHash: string,
-): boolean {
-  const normalizedName = normalizeName(document.name);
-  const isResolvedCopy = (
-    value: string,
-    base: string,
-    prefix: string,
-    suffix = '',
-  ): boolean => {
-    const start = `${base}${prefix}`;
-    if (!value.startsWith(start) || !value.endsWith(suffix)) return false;
-    const digits = value.slice(
-      start.length,
-      suffix ? -suffix.length : undefined,
+export async function refreshAgentModelsAtStartup(
+  onRecovered: () => void,
+  delaysMs: readonly number[] = STARTUP_RETRY_DELAYS_MS,
+): Promise<void> {
+  try {
+    await refreshAgentModelsFromStore();
+    return;
+  } catch (error) {
+    logMainProcessError(
+      'Agent models are unavailable at startup; retrying in the background:',
+      error,
     );
-    const copyNumber = Number(digits);
-    return (
-      Number.isSafeInteger(copyNumber) &&
-      copyNumber >= 2 &&
-      String(copyNumber) === digits
-    );
+  }
+  const retry = (attempt: number): void => {
+    const delayMs = delaysMs[attempt];
+    if (delayMs === undefined) return;
+    const timer = setTimeout(() => {
+      refreshAgentModelsFromStore().then(onRecovered, (error: unknown) => {
+        if (attempt + 1 >= delaysMs.length) {
+          logMainProcessError('Agent models are still unavailable:', error);
+        }
+        retry(attempt + 1);
+      });
+    }, delayMs);
+    timer.unref?.();
   };
-  return (
-    (!agentResourceContextEnabled() || importedContentUnchanged(agent)) &&
-    agent.publicShareExternalId === externalId &&
-    agent.publicShareContentHash === contentHash &&
-    (agent.id === document.id || isResolvedCopy(agent.id, document.id, '_')) &&
-    (agent.name === normalizedName ||
-      isResolvedCopy(agent.name, normalizedName, ' (', ')')) &&
-    agent.baseModel === document.baseModel &&
-    agent.instructions === document.instructions &&
-    JSON.stringify(normalizePluginSelections(agent.pluginSelections)) ===
-      JSON.stringify(normalizePluginSelections(pluginSelections))
-  );
-}
-
-export async function findInstalledPublicAgent(
-  document: SharedAgentDocument,
-  pluginSelections: ChatTabPluginSelections,
-  externalId: string,
-  contentHash: string,
-): Promise<AgentModelDefinition | null> {
-  const validation = validateSharedAgentDocument(document);
-  if (!validation.ok) throw new Error(validation.error);
-  const agents = await readAgentModelsFile();
-  return (
-    agents.find((agent) =>
-      matchesPublicAgentDocument(
-        agent,
-        validation.document,
-        pluginSelections,
-        externalId,
-        contentHash,
-      ),
-    ) ?? null
-  );
-}
-
-export async function importPublicAgent(
-  document: SharedAgentDocument,
-  pluginSelections: ChatTabPluginSelections,
-  externalId: string,
-  contentHash: string,
-): Promise<AgentModelDefinition> {
-  const validation = validateSharedAgentDocument(document);
-  if (!validation.ok) throw new Error(validation.error);
-  const normalizedDocument = validation.document;
-  const normalizedSelections = normalizePluginSelections(pluginSelections);
-  const agents = await readAgentModelsFile();
-  const existing = agents.find((agent) =>
-    matchesPublicAgentDocument(
-      agent,
-      normalizedDocument,
-      normalizedSelections,
-      externalId,
-      contentHash,
-    ),
-  );
-  if (existing) {
-    registerPublicAgentImport(existing);
-    return existing;
-  }
-
-  assertInstructions(normalizedDocument.instructions);
-  assertBaseModel(normalizedDocument.baseModel);
-  const now = new Date().toISOString();
-  const imported = withLocalHash({
-    id: resolveAgentModelIdCollision(
-      normalizedDocument.id,
-      agents.map((agent) => agent.id),
-    ),
-    name: resolveCopyName(normalizedDocument.name, agents),
-    baseModel: normalizedDocument.baseModel,
-    instructions: normalizedDocument.instructions,
-    pluginSelections: normalizedSelections,
-    createdAt: now,
-    updatedAt: now,
-    publicShareExternalId: externalId,
-    publicShareContentHash: contentHash,
-  });
-  if (agentResourceContextEnabled())
-    imported.importedContentHash = imported.contentHash;
-  await writeAgentModelsFile([...agents, imported]);
-  registerPublicAgentImport(imported);
-  return imported;
-}
-
-export async function uninstallPublicAgent(
-  agentId: string,
-  externalId: string,
-  contentHash: string,
-): Promise<boolean> {
-  await assertStoredAgentContext(agentId);
-  const agents = await readAgentModelsFile();
-  const installed = agents.find((agent) => agent.id === agentId);
-  if (!installed) return false;
-  if (
-    installed.publicShareExternalId !== externalId ||
-    installed.publicShareContentHash !== contentHash
-  ) {
-    throw new Error('The Agent is not an installed copy of this public share.');
-  }
-  if (agentResourceContextEnabled()) assertImportedContentUnchanged(installed);
-  await writeAgentModelsFile(agents.filter((agent) => agent.id !== agentId));
-  unregisterAgentInstalls(installed);
-  return true;
+  retry(0);
 }

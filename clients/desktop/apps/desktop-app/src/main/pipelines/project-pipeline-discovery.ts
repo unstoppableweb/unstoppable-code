@@ -1,5 +1,13 @@
-import type { Dirent } from 'node:fs';
-import { lstat, opendir, readFile, realpath, stat } from 'node:fs/promises';
+import { constants as fsConstants, type Dirent } from 'node:fs';
+import {
+  lstat,
+  open,
+  opendir,
+  readFile,
+  realpath,
+  stat,
+  type FileHandle,
+} from 'node:fs/promises';
 import * as path from 'node:path';
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
 import { normalizePipeline } from '@canopy/execution-engine/pipelines/normalize-pipeline';
@@ -515,4 +523,216 @@ export async function loadProjectPipelineFromDisk(
 ): Promise<Pipeline> {
   const raw = await readFile(filePath, 'utf8');
   return parsePipelineText(raw);
+}
+
+/** Bounds for reading one repository pipeline file. */
+export interface ProjectPipelineFileLimits {
+  /** Bytes on disk; a larger file is refused before it is read in full. */
+  maxBytes: number;
+  /** Serialized size of the parsed document, measured before anyone copies it. */
+  maxSerializedBytes: number;
+}
+
+export const PROJECT_PIPELINE_FILE_LIMITS: ProjectPipelineFileLimits = {
+  maxBytes: 4 * 1024 * 1024,
+  maxSerializedBytes: 4 * 1024 * 1024,
+};
+
+export type ProjectPipelineFileRefusalReason =
+  | 'outside-pipelines-directory'
+  | 'not-a-file'
+  | 'changed-during-read'
+  | 'too-large'
+  | 'too-large-when-parsed'
+  | 'invalid-yaml';
+
+const PROJECT_PIPELINE_FILE_REFUSAL_MESSAGES: Record<
+  ProjectPipelineFileRefusalReason,
+  string
+> = {
+  'outside-pipelines-directory':
+    'Workflow file is outside the project pipelines directory',
+  'not-a-file': 'Workflow path is not a regular file',
+  'changed-during-read': 'Workflow file changed while it was being read',
+  'too-large': 'Workflow file is too large',
+  'too-large-when-parsed': 'Workflow file is too large once parsed',
+  'invalid-yaml': 'Workflow file is not valid YAML',
+};
+
+/**
+ * A repository pipeline file the bounded loader would not read. The message
+ * names only the reason (and, for a YAML syntax error, its line and column):
+ * never the path, a link target or the file's content.
+ */
+export class ProjectPipelineFileRefusal extends Error {
+  readonly reason: ProjectPipelineFileRefusalReason;
+
+  constructor(reason: ProjectPipelineFileRefusalReason, detail?: string) {
+    const message = PROJECT_PIPELINE_FILE_REFUSAL_MESSAGES[reason];
+    super(detail ? `${message} (${detail})` : message);
+    this.name = 'ProjectPipelineFileRefusal';
+    this.reason = reason;
+  }
+}
+
+// Neither flag exists on Windows, where both are `undefined` at runtime
+// although Node's types declare numbers: OR in 0 there, never NaN. The
+// identity check after the open still refuses a swapped file, and a FIFO is
+// still refused by the regular-file check.
+const OPEN_NO_FOLLOW: number = fsConstants.O_NOFOLLOW ?? 0;
+// A FIFO opened for reading without it blocks until a writer appears.
+const OPEN_NON_BLOCKING: number = fsConstants.O_NONBLOCK ?? 0;
+
+/** The pipelines directory that lexically holds `filePath`, resolved. */
+async function realPipelinesDirectoryFor(
+  cwd: string,
+  filePath: string,
+): Promise<string> {
+  const pipelinesDir = getProjectPipelinesDirCandidates(cwd)
+    .map((candidate) => path.resolve(candidate))
+    .find((candidate) => isPathInside(candidate, filePath));
+  if (pipelinesDir === undefined) {
+    throw new ProjectPipelineFileRefusal('outside-pipelines-directory');
+  }
+  const [realCwd, realDir] = await Promise.all([
+    realpath(cwd),
+    realpath(pipelinesDir),
+  ]);
+  // A repository-controlled symlink must not move the directory itself out
+  // of the checkout.
+  if (!isPathInside(realCwd, realDir)) {
+    throw new ProjectPipelineFileRefusal('outside-pipelines-directory');
+  }
+  return realDir;
+}
+
+/** Read at most `min(size, maxBytes) + 1` bytes, refusing anything larger. */
+async function readBoundedText(
+  handle: FileHandle,
+  size: number,
+  maxBytes: number,
+): Promise<string> {
+  const buffer = Buffer.alloc(Math.min(size, maxBytes) + 1);
+  let filled = 0;
+  while (filled < buffer.length) {
+    const { bytesRead } = await handle.read(
+      buffer,
+      filled,
+      buffer.length - filled,
+      filled,
+    );
+    if (bytesRead === 0) break;
+    filled += bytesRead;
+  }
+  if (filled > maxBytes) throw new ProjectPipelineFileRefusal('too-large');
+  // More bytes than the open file reported: it grew while being read.
+  if (filled > size) {
+    throw new ProjectPipelineFileRefusal('changed-during-read');
+  }
+  return buffer.toString('utf8', 0, filled);
+}
+
+function yamlErrorPosition(error: unknown): string | undefined {
+  if (!(error instanceof Error) || error.name !== 'YAMLException') {
+    return undefined;
+  }
+  if (!('mark' in error)) return '';
+  const mark = error.mark;
+  if (
+    typeof mark !== 'object' ||
+    mark === null ||
+    !('line' in mark) ||
+    !('column' in mark) ||
+    typeof mark.line !== 'number' ||
+    typeof mark.column !== 'number'
+  ) {
+    return '';
+  }
+  return `line ${mark.line + 1}, column ${mark.column + 1}`;
+}
+
+/** Parse without letting a YAML syntax error quote the file's lines. */
+function parseBoundedPipelineText(raw: string): Pipeline {
+  try {
+    return parsePipelineText(raw);
+  } catch (error) {
+    const position = yamlErrorPosition(error);
+    if (position === undefined) throw error;
+    throw new ProjectPipelineFileRefusal('invalid-yaml', position || undefined);
+  }
+}
+
+/**
+ * Read one repository pipeline file the caller already named by path,
+ * contained to the project pipelines directory that holds it and bounded
+ * like discovery. Unlike {@link readProjectPipelineWithinBounds}, which
+ * scans the checkout for a match, this opens exactly `filePath`; it is the
+ * read for every repository pipeline path a caller holds, and
+ * {@link loadProjectPipelineFromDisk} stays for the app's own store files.
+ *
+ * - The real file must be inside the real pipelines directory, which must be
+ *   inside the real checkout. A symlinked file that resolves inside it still
+ *   loads, as discovery lists it.
+ * - The real path is opened without following a final symlink (one swapped
+ *   in is refused) and without blocking (a FIFO is refused as not a file).
+ *   With the file held open, a fresh real path of `filePath` must still be
+ *   inside the directory and name the same file, so a swap between the check
+ *   and the open is refused.
+ * - The byte bound is checked on the held file and enforced while reading
+ *   it, then the parsed document's serialized size is bounded before any
+ *   caller normalizes or copies it.
+ */
+export async function loadProjectPipelineWithinBounds(
+  cwd: string,
+  filePath: string,
+  limits: ProjectPipelineFileLimits = PROJECT_PIPELINE_FILE_LIMITS,
+): Promise<Pipeline> {
+  const resolvedFile = path.resolve(filePath);
+  const realDir = await realPipelinesDirectoryFor(cwd, resolvedFile);
+  const realFile = await realpath(resolvedFile);
+  if (!isPathInside(realDir, realFile)) {
+    throw new ProjectPipelineFileRefusal('outside-pipelines-directory');
+  }
+
+  let handle: FileHandle;
+  try {
+    handle = await open(
+      realFile,
+      fsConstants.O_RDONLY | OPEN_NO_FOLLOW | OPEN_NON_BLOCKING,
+    );
+  } catch (error) {
+    const code = getErrorCode(error);
+    if (code === 'ELOOP' || code === 'EMLINK') {
+      throw new ProjectPipelineFileRefusal('changed-during-read');
+    }
+    throw error;
+  }
+  let raw: string;
+  // Closed on every path: refusal, read error or success.
+  try {
+    // BigInt stats: Windows file ids can exceed 2^53, where number stats
+    // would round two different files to the same `ino`.
+    const opened = await handle.stat({ bigint: true });
+    if (!opened.isFile()) throw new ProjectPipelineFileRefusal('not-a-file');
+    const reachedPath = await realpath(resolvedFile);
+    if (!isPathInside(realDir, reachedPath)) {
+      throw new ProjectPipelineFileRefusal('outside-pipelines-directory');
+    }
+    const reached = await stat(reachedPath, { bigint: true });
+    if (opened.dev !== reached.dev || opened.ino !== reached.ino) {
+      throw new ProjectPipelineFileRefusal('changed-during-read');
+    }
+    if (opened.size > BigInt(limits.maxBytes)) {
+      throw new ProjectPipelineFileRefusal('too-large');
+    }
+    raw = await readBoundedText(handle, Number(opened.size), limits.maxBytes);
+  } finally {
+    await handle.close();
+  }
+
+  const pipeline = parseBoundedPipelineText(raw);
+  if (measureSerializedBytes(pipeline, limits.maxSerializedBytes).exceeded) {
+    throw new ProjectPipelineFileRefusal('too-large-when-parsed');
+  }
+  return pipeline;
 }

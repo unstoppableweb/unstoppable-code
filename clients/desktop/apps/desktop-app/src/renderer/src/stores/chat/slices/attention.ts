@@ -333,7 +333,7 @@ function markUnreadOnPairedComputer(
 
 /**
  * The task on screen, a paired computer's included (CAN-8042), while its
- * chat panel is in view: no archive or shared-container page covers it.
+ * chat panel is in view: no archive page covers it.
  */
 function shownChatSelection(
   state: ChatState,

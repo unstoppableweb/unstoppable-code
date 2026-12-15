@@ -2,6 +2,7 @@ import {
   assertAdmittedWriter,
   STORAGE_OWNERSHIP,
 } from '@canopy/core-runtime/storage';
+import { botModeWatchRefusal } from './bot-mode-gate';
 import { publishAutoDeleteActivity } from '../lib/work-entry-auto-delete/activity';
 import { collectWatcherTargetKeys } from '../lib/auto-archive';
 import { z } from 'zod';
@@ -12,6 +13,7 @@ import {
   worktreeIdForSavedReference,
   worktreeSavedReferences,
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import { automationRunAwaitsWorkflow } from '@canopy/desktop-shared/lib/automation-run-phase';
 import {
   newInlineWatcherSchema,
   type AgentSendAcceptanceFacts,
@@ -73,6 +75,7 @@ import {
   writeCanonicalWatcherStore,
 } from './chat-watcher-storage';
 import { TranscriptReader } from '../project-discovery/reads/transcript';
+import type { AuthorizedWatcherChatIdentity } from '../project-discovery/chat-target';
 import {
   GENERIC_MUTATION_PHASE,
   recordForPurgedWorktree,
@@ -154,7 +157,7 @@ import {
   noteWatcherDeliveryAuthorityChange,
   watcherDeliveryAuthorityGeneration,
 } from '../services/watcher-delivery-authority';
-import { ChildMessageAdmissionRefusedError } from '../agents/delegation/child-messages';
+import { ChildMessageAdmissionRefusedError } from '@canopy/desktop-shared/node/agent/delegation/child-messages';
 import {
   backgroundExecutionDeniedMessage,
   backgroundExecutionRetryMessage,
@@ -274,6 +277,7 @@ import {
   type GitHubWorkflowRunWatchProgress,
   type GitHubPullRequestWatchProgress,
   type GitHubWorkflowWatcherEvent,
+  type ScheduledActivityRun,
   type WatchGitHubItemsInput,
   type WatchGitHubItemsResult,
 } from '@canopy/desktop-shared/types';
@@ -344,7 +348,7 @@ import {
 import {
   getActiveSessionInfos,
   getAllActiveSessionInfos,
-} from '../agents/session-manager';
+} from '@canopy/core-runtime/node/agent/session';
 import { readChatTabsFile } from '../lib/chat-tabs-reader';
 import {
   getAppAdvisorWatchersFilePath,
@@ -370,6 +374,10 @@ import {
   isWorkEntryWorkspace,
 } from '../lib/workspace-registry';
 import { lastChatSendRunResult } from '../automations/pipeline-run-chat-sends';
+import {
+  workflowRunOutcome,
+  type WorkflowRunOutcome,
+} from '../automations/workflow-run-outcome';
 import {
   loadExecutionState,
   type ExecutionEvent,
@@ -1355,7 +1363,10 @@ interface WatchersFileSnapshot {
   path: string;
   signature: string;
   updatedAt: string;
-  /** Validated rows as persisted; every read normalizes them again. */
+  /**
+   * Validated rows with legacy fields normalized once on load. The cache is
+   * filled only from disk, so these rows are never edited after that.
+   */
   watchers: AppAdvisorWatcher[];
   /** Opaque upgrade evidence, excluded from active reads and retention. */
   legacyDelegateRows: unknown[];
@@ -1400,6 +1411,229 @@ function parseLegacyWatcherFile(raw: string): {
   return { updatedAt: parsed.updatedAt, watchers: parsed.watchers };
 }
 
+interface WatcherCopy {
+  current: ChatWatcherRecord;
+  copied: boolean;
+}
+
+const watcherCopies = new WeakMap<object, WatcherCopy>();
+
+/**
+ * Scalar scans (id, status, trigger) need no deep copy. Copy a row before
+ * exposing a nested object or changing it, so array methods, detached nested
+ * references and spreads retain ordinary object semantics. The cache is never
+ * exposed to a mutable nested read. Reading any nested field (target,
+ * destination, runtimeState) or spreading the row copies the whole row, so
+ * only scans that stop at top-level scalars skip the clone.
+ */
+function wrapCowWatcher(source: ChatWatcherRecord): ChatWatcherRecord {
+  if (watcherCopies.has(source)) return source;
+  const copy: WatcherCopy = { current: source, copied: false };
+  const mutable = (): ChatWatcherRecord => materializeWatcherCopy(copy);
+  // The traps never read the target. A frozen cached row (tests freeze them)
+  // would bind every trap to its non-configurable fields, so it gets a plain
+  // stand-in instead.
+  const target: ChatWatcherRecord = Object.isFrozen(source)
+    ? { ...source }
+    : source;
+  const proxy = new Proxy(target, {
+    get(_target, key): unknown {
+      const value: unknown = Reflect.get(copy.current, key);
+      return typeof value === 'object' && value !== null
+        ? Reflect.get(mutable(), key)
+        : value;
+    },
+    set(_target, key, value): boolean {
+      return Reflect.set(mutable(), key, value);
+    },
+    deleteProperty(_target, key): boolean {
+      return Reflect.deleteProperty(mutable(), key);
+    },
+    defineProperty(_target, key, descriptor): boolean {
+      return Reflect.defineProperty(mutable(), key, descriptor);
+    },
+    has(_target, key): boolean {
+      return Reflect.has(copy.current, key);
+    },
+    ownKeys(): (string | symbol)[] {
+      return Reflect.ownKeys(copy.current);
+    },
+    getOwnPropertyDescriptor(_target, key): PropertyDescriptor | undefined {
+      const found = Reflect.getOwnPropertyDescriptor(copy.current, key);
+      const descriptor =
+        found && typeof found.value === 'object' && found.value !== null
+          ? Reflect.getOwnPropertyDescriptor(mutable(), key)
+          : found;
+      // A proxy may report a field as non-configurable only when its target
+      // pins that field too; a frozen cached row's fields are not pinned there.
+      return descriptor && { ...descriptor, configurable: true };
+    },
+  });
+  watcherCopies.set(proxy, copy);
+  return proxy;
+}
+
+function materializeWatcherCopy(copy: WatcherCopy): ChatWatcherRecord {
+  if (!copy.copied) {
+    copy.current = structuredClone(copy.current);
+    copy.copied = true;
+  }
+  return copy.current;
+}
+
+/** A private plain record for delivery outside the mutation step. */
+function unwrapCowWatcher(row: ChatWatcherRecord): ChatWatcherRecord {
+  const copy = watcherCopies.get(row);
+  return copy ? materializeWatcherCopy(copy) : row;
+}
+
+/**
+ * A mutation's result leaves the queue for delivery, IPC and observers, where
+ * a copy-on-write view would throw on structured clone. Replace every view in
+ * the result (the result itself, or a member of an array or plain object up to
+ * two levels down) with its private plain row, so a step that returns a row
+ * without {@link unwrapCowWatcher} cannot leak a proxy.
+ */
+function releaseCowWatcherViews<T>(result: T): T {
+  const holder = { result };
+  releaseCowWatcherViewsIn(holder, 0);
+  if (process.env.NODE_ENV === 'test' && holdsCowWatcherView(holder, new Set()))
+    throw new Error(
+      'A copy-on-write watcher view escaped a mutation result; return unwrapCowWatcher(row).',
+    );
+  return holder.result;
+}
+
+/** Tests only: whether a view is left anywhere the release walk doesn't reach. */
+function holdsCowWatcherView(value: unknown, seen: Set<object>): boolean {
+  if (typeof value !== 'object' || value === null || seen.has(value))
+    return false;
+  if (watcherCopies.has(value)) return true;
+  seen.add(value);
+  const children: Iterable<unknown> =
+    value instanceof Map
+      ? [...value.keys(), ...value.values()]
+      : value instanceof Set || Array.isArray(value)
+        ? value
+        : Object.values(value);
+  for (const child of children)
+    if (holdsCowWatcherView(child, seen)) return true;
+  return false;
+}
+
+function releaseCowWatcherViewsIn(container: object, depth: number): void {
+  for (const key of Object.keys(container)) {
+    const value: unknown = Reflect.get(container, key);
+    if (typeof value !== 'object' || value === null) continue;
+    const copy = watcherCopies.get(value);
+    if (copy) Reflect.set(container, key, materializeWatcherCopy(copy));
+    else if (
+      depth < 2 &&
+      (Array.isArray(value) ||
+        Object.getPrototypeOf(value) === Object.prototype)
+    )
+      releaseCowWatcherViewsIn(value, depth + 1);
+  }
+}
+
+/** Read-only plain view of a row without triggering a copy-on-write clone. */
+function peekCowWatcher(row: ChatWatcherRecord): ChatWatcherRecord {
+  return watcherCopies.get(row)?.current ?? row;
+}
+
+function decodeCanonicalRow(raw: unknown): unknown {
+  if (
+    isRecord(raw) &&
+    raw.kind === 'inline_chat_pending_watcher' &&
+    isPersistedWatcher(raw.watcher) &&
+    'inlineReservationId' in raw.watcher &&
+    typeof raw.watcher.inlineReservationId === 'string'
+  )
+    return raw.watcher;
+  return raw;
+}
+
+/**
+ * One-time format normalization for legacy persisted rows loaded from disk, so
+ * cached snapshot rows stay immutable on subsequent reads.
+ */
+function normalizeLoadedWatcherFields(
+  watcher: AppAdvisorWatcher,
+): AppAdvisorWatcher {
+  if (COMPLETED_STATUSES.has(watcher.status))
+    delete watcher.pendingLocalDelivery;
+  if (
+    watcher.target.kind === 'github_workflow_runs' &&
+    watcher.runtimeState?.kind === 'github_workflow_runs'
+  ) {
+    watcher.target.notifyOn.jobConclusions ??= [];
+    watcher.dedupeKey = buildDedupeKey(
+      watcher.trigger,
+      watcher.target,
+      watcher.destination,
+    );
+    const targetByLegacyKey = new Map(
+      watcher.target.items.map((item) => [
+        `${item.repository}/${item.runId}`,
+        item,
+      ]),
+    );
+    for (const runtimeItem of watcher.runtimeState.items) {
+      const legacyTarget = targetByLegacyKey.get(runtimeItem.key);
+      if (legacyTarget && legacyTarget.requestedAttempt === undefined) {
+        runtimeItem.key = githubTargetKey(legacyTarget);
+      }
+    }
+    for (const sample of watcher.target.display.sample) {
+      if (sample.runAttempt !== undefined) continue;
+      const runtimeItem = watcher.runtimeState.items.find((item) =>
+        item.key.startsWith(`${sample.repository}/${sample.runId}/`),
+      );
+      sample.runAttempt = runtimeItem?.runAttempt ?? 1;
+    }
+    const pending = watcher.runtimeState.pendingDelivery;
+    if (pending && 'transitions' in pending && pending.transitions) {
+      watcher.runtimeState.pendingDelivery = {
+        eventId: pending.eventId,
+        observedAt: pending.observedAt,
+        events: pending.transitions.map((transition) => ({
+          kind: 'workflow_run_transition',
+          ...transition,
+        })),
+        consumeAfterDelivery: pending.consumeAfterDelivery,
+        attempts: pending.attempts,
+        nextAttemptAt: pending.nextAttemptAt,
+      };
+    }
+  }
+  return watcher;
+}
+
+/**
+ * Normalize a loaded row once, then, in tests, freeze it: the cache shares
+ * these rows with every reader, so a write through one must fail where it
+ * happens instead of silently changing later reads. A row whose legacy GitHub
+ * fields lack the expected shape loads as stored rather than failing the
+ * whole store.
+ */
+function loadCachedWatcher(watcher: AppAdvisorWatcher): AppAdvisorWatcher {
+  try {
+    normalizeLoadedWatcherFields(watcher);
+  } catch {
+    // Kept as stored; the row's own readers meet the malformed field.
+  }
+  if (process.env.NODE_ENV === 'test') deepFreeze(watcher);
+  return watcher;
+}
+
+function deepFreeze(value: object): void {
+  if (Object.isFrozen(value)) return;
+  Object.freeze(value);
+  const children: unknown[] = Object.values(value);
+  for (const child of children)
+    if (typeof child === 'object' && child !== null) deepFreeze(child);
+}
+
 function parseWatchersSnapshot(
   filePath: string,
   signature: string,
@@ -1417,7 +1651,7 @@ function parseWatchersSnapshot(
     // A store written before retention existed is bounded from its first
     // read; the next write persists the same rows.
     watchers: retainRecentCompletedWatchers(
-      watchers.filter(isPersistedWatcher),
+      watchers.filter(isPersistedWatcher).map(loadCachedWatcher),
     ),
   };
 }
@@ -2053,7 +2287,8 @@ class WatcherRowWrites {
         continue;
       let row = file.watchers.find((watcher) => watcher.id === id);
       if (!row) {
-        row = { ...stored };
+        // `stored` is a cached snapshot row; edit it through a private view.
+        row = wrapCowWatcher(stored);
         file.watchers.push(row);
       }
       await endRefusedCustomBotRow(
@@ -5441,22 +5676,53 @@ async function automationCorrelationCanResume(
  * events instead.
  */
 /**
- * The chat a correlated pipeline sent to, once its execution has ended, as
- * the run-result fields its completion event carries (CAN-5381).
+ * When a saved run counts for a watcher that missed it. One that started a
+ * workflow counts from its start, not its end (CAN-9951): a watcher that
+ * took it live fires as it ends, and must not take it again after a restart.
  */
-async function correlatedPipelineChatSend(
-  correlation: Partial<AutomationRunCorrelation>,
-): Promise<AutomationRunResult | undefined> {
-  if (!correlation.pipelineExecutionId) return undefined;
-  const state = await loadExecutionState(
-    correlation.pipelineExecutionId,
-    join(getDataDir(), 'pipeline-executions'),
+function runObservedAt(run: ScheduledActivityRun): number {
+  return Date.parse(
+    (run.result?.pipelineExecutionId === undefined
+      ? run.completedAt
+      : run.startedAt) ?? '',
   );
-  if (!state || !isPipelineTerminalStatus(state.status)) return undefined;
-  const sent = lastChatSendRunResult(state);
-  return sent
-    ? { ...sent, pipelineExecutionId: correlation.pipelineExecutionId }
-    : undefined;
+}
+
+/** What an automation run's dispatched work ended with. */
+interface AutomationRunCompletion {
+  /** The workflow's outcome (CAN-9951); a chat's end carries none. */
+  outcome?: WorkflowRunOutcome;
+  /** The chat a workflow sent to, as run-result fields (CAN-5381). */
+  dispatched?: AutomationRunResult;
+}
+
+function pipelineRunCompletion(
+  executionId: string,
+  state: ExecutionState | null,
+): AutomationRunCompletion {
+  const outcome = workflowRunOutcome(state ? state.status : 'missing');
+  if (!outcome) return {};
+  const sent = state ? lastChatSendRunResult(state) : undefined;
+  return {
+    outcome,
+    ...(sent
+      ? { dispatched: { ...sent, pipelineExecutionId: executionId } }
+      : {}),
+  };
+}
+
+/** How a correlated pipeline ended; nothing for a chat or one still going. */
+async function correlatedPipelineCompletion(
+  correlation: Partial<AutomationRunCorrelation>,
+): Promise<AutomationRunCompletion> {
+  if (!correlation.pipelineExecutionId) return {};
+  return pipelineRunCompletion(
+    correlation.pipelineExecutionId,
+    await loadExecutionState(
+      correlation.pipelineExecutionId,
+      join(getDataDir(), 'pipeline-executions'),
+    ),
+  );
 }
 
 async function automationCorrelationAlreadyComplete(
@@ -7019,8 +7285,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   /** Advanced by shutdown, so a fence step queued before it raises no block. */
   private localFenceEpoch = 0;
   private localScheduler = new LocalWatcherScheduler({
-    list: async (): Promise<AppAdvisorWatcher[]> =>
-      (await this.readFile()).watchers,
+    list: async (): Promise<AppAdvisorWatcher[]> => this.readSharedWatchers(),
     update: (id, mutate): Promise<AppAdvisorWatcher | undefined> =>
       this.localSchedulerStep(id, mutate),
     // CAN-9632: the effect boundary of a command attempt. Its attempt write
@@ -7029,6 +7294,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     admitLaunch: async (watcher): Promise<boolean> =>
       !isCustomBotRow(watcher) ||
       (await this.localSchedulerStep(watcher.id)) !== undefined,
+    modeRefusal: async (watcher): Promise<string | null> =>
+      (await botModeWatchRefusal(watcher.destination.projectId)) ?? null,
     deliver: (watcher, event, deliveryId): Promise<void> =>
       this.deliverWatcher(watcher, event, deliveryId),
     run: runWatcherCommand,
@@ -7119,7 +7386,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         else {
           const admitted = await writes.admitDeliverable(row);
           if (!admitted && !custom) return undefined;
-          if (admitted && !mutate) return row;
+          if (admitted && !mutate) return unwrapCowWatcher(row);
           // A refused row still takes its step's change (a delivered row's
           // `fired` stays), and its ending keeps a terminal status.
           mutate?.(row);
@@ -7127,7 +7394,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         row.updatedAt = new Date().toISOString();
         await this.writeFile(file, undefined, undefined, { rows: writes });
         this.notifyChange(file.watchers);
-        if (writes.has(id) || !custom) return row;
+        if (writes.has(id) || !custom) return unwrapCowWatcher(row);
         this.refusedCustomBotDeliveries.delete(id);
         return undefined;
       },
@@ -7924,15 +8191,40 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           )
         )
           continue;
-        const context = access.context;
         const id = reservation.acceptedInputId;
-        let queued = context.snapshot.runtimeByChatId[
-          context.tab.id
-        ]?.queuedMessages?.find((row) => row.request.userMessageId === id);
-        // Transcript commits precede queue acceptance and cannot prove dispatch.
-        let accepted =
-          context.tab.inputDelivery?.rows.some((row) => row.id === id) ===
-            true || queued !== undefined;
+        // The earliest pending watcher bounds how far back acceptance can be.
+        const reservedAt = Math.min(
+          ...file.watchers
+            .filter((row) => pendingIds.has(row.id))
+            .map((row) => Date.parse(row.createdAt)),
+        );
+        const probe = (
+          context: AuthorizedWatcherChatIdentity,
+        ): {
+          queued:
+            | AuthorizedWatcherChatIdentity['queuedInputs'][number]
+            | undefined;
+          accepted: boolean;
+          unknown: boolean;
+        } => {
+          const queued = context.queuedInputs.find((row) => row.inputId === id);
+          const { rows, truncated } = context.inputs;
+          const oldest = rows[rows.length - 1]?.acceptedAt;
+          return {
+            queued,
+            // Transcript commits precede queue acceptance and cannot prove dispatch.
+            accepted:
+              queued !== undefined || rows.some((row) => row.inputId === id),
+            // CAN-10128: a window that may have left the input out is unknown.
+            // An unparsable arming time is unknown too.
+            unknown:
+              truncated && oldest !== undefined && !(reservedAt > oldest),
+          };
+        };
+        const first = probe(access.context);
+        let queued = first.queued;
+        let accepted = first.accepted;
+        let unknown = !accepted && first.unknown;
         // A failed or inaccessible probe is unknown, never proof of non-acceptance.
         const fresh = await decideChatWatcherAccess(
           trustedRecipient(reservation.destination),
@@ -7949,20 +8241,23 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         if (this.liveInlineReservations.has(reservation.reservationId))
           continue;
         if (fresh.context) {
-          queued ??= fresh.context.snapshot.runtimeByChatId[
-            fresh.context.tab.id
-          ]?.queuedMessages?.find((row) => row.request.userMessageId === id);
-          accepted ||=
-            queued !== undefined ||
-            fresh.context.tab.inputDelivery?.rows.some(
-              (row) => row.id === id,
-            ) === true;
+          const second = probe(fresh.context);
+          queued ??= second.queued;
+          accepted ||= second.accepted;
+          unknown = !accepted && (unknown || second.unknown);
+        }
+        // A failed or inaccessible probe is unknown, never proof of non-acceptance.
+        if (unknown) {
+          logMainProcessWarn(
+            'Inline watcher reservation recovery deferred: its input may be older than the chat facts read.',
+          );
+          continue;
         }
         if (accepted) {
           await this.confirmInlineChatWatchers(reservation.reservationId, {
             acceptedInputId: id,
             disposition: queued ? 'queued' : 'started',
-            ...(queued ? { queuedMessageId: queued.id } : {}),
+            ...(queued ? { queuedMessageId: queued.queueId } : {}),
             acceptedAt: new Date().toISOString(),
           });
           const confirmed = await this.readFile();
@@ -8691,7 +8986,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     else delete destination.delegationId;
     return withProjectWorktreeReadMemo(async () =>
       Promise.all(
-        (await this.readFile()).watchers
+        (await this.readSharedWatchers())
           .filter(
             (row) =>
               isChatWatcher(row) &&
@@ -8744,7 +9039,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     deliveryId,
     target,
   ) => {
-    let row = (await this.readFile()).watchers.find(
+    let row = (await this.readSharedWatchers()).find(
       (candidate) =>
         candidate.pendingLocalDelivery?.deliveryId === deliveryId ||
         candidate.chatDeliveryId === deliveryId ||
@@ -8803,18 +9098,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     event: CanonicalChatTerminalEvent,
     admission?: BotEffectAdmission,
   ): Promise<void> {
-    // BOTS-21: Bot monitors see the same turn ends; they never block these.
-    void import('../bots/monitors-host')
-      .then(({ noteBotMonitorChatTerminal }) =>
-        noteBotMonitorChatTerminal(event),
-      )
-      .catch(() => undefined);
-    // CAN-8875: a Bot-opened turn's reply is posted into that Bot chat once,
-    // without a Bot turn, independent of watchers and monitors. Never blocks
-    // them.
-    void import('../bots/task-result-delivery')
-      .then(({ noteBotTaskResultChatTerminal }) =>
-        noteBotTaskResultChatTerminal(event),
+    // BOTS-21 & CAN-8875: Bot monitors and background task-result delivery run
+    // in core-daemon; forward the canonical terminal event without blocking.
+    void import('../lib/daemon-bots-route')
+      .then(({ noteBotChatTerminalInDaemon }) =>
+        noteBotChatTerminalInDaemon(event),
       )
       .catch(() => undefined);
     void (await this.dispatchCanonicalTerminal(event, { admission }));
@@ -9187,6 +9475,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           event.evidence,
         );
         if (!access.allowed) {
+          // CAN-10128: state that could not be read is not a denial, so the
+          // terminal stays recoverable instead of falling under the watermark.
+          if (access.stateUnreadable) continue;
           if (
             !row.deniedChatEventsThrough ||
             Date.parse(row.deniedChatEventsThrough) <
@@ -9287,6 +9578,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           eventTarget,
           event.evidence,
         );
+        if (!fresh.allowed && fresh.stateUnreadable) continue;
         if (
           !fresh.allowed ||
           JSON.stringify(fresh.sourceOwner) !==
@@ -9439,7 +9731,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           return [];
         }
       }
-      return deliveries;
+      return deliveries.map(({ row, admission }) => ({
+        row: unwrapCowWatcher(row),
+        admission,
+      }));
     });
     // The firing is durable; never make the producer's turn wait on another
     // chat's delivery acknowledgement (a cross-chat wait cycle). Callers off
@@ -9592,42 +9887,48 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         return;
       }
       if (!observation || !access.context) return;
-      const inputs = (access.context.tab.inputDelivery?.rows ?? [])
-        .flatMap((input, index) =>
-          input.attempts.map((attempt, attemptIndex) => ({
+      const { rows, truncated } = access.context.inputs;
+      const oldest = rows[rows.length - 1]?.acceptedAt;
+      // CAN-10128: a truncated window may have left out the bound input or
+      // the first input after arming; that is unknown, so the watcher stays
+      // armed instead of firing on a later turn.
+      if (
+        truncated &&
+        oldest !== undefined &&
+        (binding.inputId !== undefined
+          ? !rows.some((row) => row.inputId === binding.inputId)
+          : !(Date.parse(observation.armedAt) > oldest))
+      )
+        return;
+      const inputs = rows
+        .flatMap((input) =>
+          input.settled.map((attempt, attemptIndex) => ({
             input,
             attempt,
-            index,
             attemptIndex,
           })),
         )
         // A steering attempt names the earlier root it joined, so its
-        // admission time is not that root's acceptance. A terminal at or
-        // before the denied watermark would be discarded, so skip it here
-        // instead of ending recovery on it.
+        // admission time is not that root's acceptance; the watcher facts
+        // keep only a row's own root attempts. A terminal at or before the
+        // denied watermark would be discarded, so skip it here instead of
+        // ending recovery on it.
         .filter(
-          ({ input, attempt }) =>
-            attempt.rootUserMessageId === input.id &&
-            attempt.turnOutcome !== undefined &&
-            attempt.turnSettledAt !== undefined &&
-            (!row.deniedChatEventsThrough ||
-              attempt.turnSettledAt > Date.parse(row.deniedChatEventsThrough)),
+          ({ attempt }) =>
+            !row.deniedChatEventsThrough ||
+            attempt.settledAt > Date.parse(row.deniedChatEventsThrough),
         )
         .sort(
           (left, right) =>
-            left.input.createdAt - right.input.createdAt ||
-            (left.attempt.rootUserMessageId ?? '').localeCompare(
-              right.attempt.rootUserMessageId ?? '',
-            ) ||
-            left.index - right.index ||
+            left.input.acceptedAt - right.input.acceptedAt ||
+            left.input.inputId.localeCompare(right.input.inputId) ||
             left.attemptIndex - right.attemptIndex,
         );
       for (const { input, attempt } of inputs) {
-        const inputId = attempt.rootUserMessageId;
-        if (!inputId || attempt.turnSettledAt === undefined) continue;
+        const inputId = input.inputId;
         // The live producer dates a root by its input row, not by provider
         // admission, which can land after a watcher arms.
-        const acceptedAt = input.createdAt;
+        const acceptedAt = input.acceptedAt;
         // An unbound cursor, `current` included (a dialog-held setup with no
         // turn to select), waits for the first input accepted after arming.
         if (
@@ -9654,14 +9955,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           address,
           sourceInputId: inputId,
           sourceInputAcceptedAt: new Date(acceptedAt).toISOString(),
-          occurredAt: new Date(attempt.turnSettledAt).toISOString(),
+          occurredAt: new Date(attempt.settledAt).toISOString(),
           observedAt: new Date().toISOString(),
           evidence,
           disposition:
-            attempt.turnOutcome === 'failed'
+            attempt.outcome === 'failed'
               ? 'error'
-              : attempt.turnOutcome === 'cancelled' ||
-                  attempt.turnOutcome === 'interrupted'
+              : attempt.outcome === 'cancelled' ||
+                  attempt.outcome === 'interrupted'
                 ? 'interrupted'
                 : 'completed',
         };
@@ -9676,7 +9977,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     }
     // Scope starts recover only durable first-input ledger evidence. Never a
     // latest runtime status or a guessed chat/task identity.
-    const { readTaskRuntimeSnapshot } =
+    const { readTaskWatcherChats } =
       await import('../project-discovery/runtime-state');
     let projectId: string;
     let taskIds: string[];
@@ -9711,7 +10012,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           await this.reconcileCanonicalChatWatcher(row, primaryRetry + 1);
         return;
       }
-      const snapshot = await readTaskRuntimeSnapshot(projectId, taskId);
+      const chats = await readTaskWatcherChats(projectId, taskId);
       const latest = await decideChatWatcherAccess(
         trustedRecipient(row.destination),
         chatRowAccessTarget(row, resolved.target),
@@ -9722,43 +10023,26 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           await this.reconcileCanonicalChatWatcher(row, primaryRetry + 1);
         return;
       }
-      for (const tab of snapshot.tabsFile.tabs) {
-        if (tab.kind === 'file') continue;
-        const first = (tab.inputDelivery?.rows ?? [])
-          .map((input, index) => ({ input, index }))
-          .sort(
-            (a, b) =>
-              a.input.createdAt - b.input.createdAt || a.index - b.index,
-          )[0]?.input;
-        // Only a row that started its own turn is start evidence. A steering
-        // row joins an earlier root, which may have no ledger row of its own.
-        const attempt = first?.attempts.find(
-          (entry) =>
-            entry.rootUserMessageId === first.id &&
-            (entry.admittedAt !== undefined || entry.pickedUpAt !== undefined),
-        );
-        if (!first || !attempt?.rootUserMessageId) continue;
-        // The durable chat-start marker records the original start, which a
-        // root persisted without a ledger row can predate the first row by.
-        const marker = tab.newChatStartedWatcherFiredAt;
-        const occurredAt =
-          marker !== undefined && !Number.isNaN(Date.parse(marker))
-            ? new Date(marker).toISOString()
-            : new Date(attempt.admittedAt ?? first.createdAt).toISOString();
+      for (const chat of chats) {
+        // Only a first input that started its own turn is start evidence; the
+        // watcher facts date it by the durable chat-start marker when stored.
+        const start = chat.inputs.start;
+        if (!start) continue;
+        const occurredAt = new Date(start.occurredAt).toISOString();
         if (Date.parse(occurredAt) < Date.parse(row.createdAt)) continue;
         const address: CanonicalChatAddress =
           resolved.target.kind === 'project'
-            ? { projectId, taskId, chatId: tab.id }
-            : { botId: resolved.target.address.botId, taskId, chatId: tab.id };
+            ? { projectId, taskId, chatId: chat.chatId }
+            : {
+                botId: resolved.target.address.botId,
+                taskId,
+                chatId: chat.chatId,
+              };
         starts.push({
           kind: 'started',
-          eventId: JSON.stringify([
-            'started',
-            address,
-            attempt.rootUserMessageId,
-          ]),
+          eventId: JSON.stringify(['started', address, start.inputId]),
           address,
-          sourceInputId: attempt.rootUserMessageId,
+          sourceInputId: start.inputId,
           occurredAt,
           observedAt: new Date().toISOString(),
           evidence,
@@ -9787,7 +10071,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     const { getChatQueueService } =
       await import('../services/chat-queue-service');
     getChatQueueService().retryHeldWatcherDeliveries();
-    for (const row of (await this.readFile()).watchers)
+    for (const row of await this.readSharedWatchers())
       if (
         isChatWatcher(row) &&
         row.pendingLocalDelivery &&
@@ -9800,7 +10084,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     if (!this.configured || this.presenterHeldWatcherIds.size === 0) return;
     const generation = this.configurationGeneration;
     const held = new Set(this.presenterHeldWatcherIds);
-    for (const row of (await this.readFile()).watchers)
+    for (const row of await this.readSharedWatchers())
       if (
         held.has(row.id) &&
         row.pendingLocalDelivery &&
@@ -9808,7 +10092,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       ) {
         await this.deliverWatcher(row);
         if (!row.pendingLocalDelivery.consume) {
-          const refreshed = (await this.readFile()).watchers.find(
+          const refreshed = (await this.readSharedWatchers()).find(
             (watcher) => watcher.id === row.id,
           );
           if (refreshed?.status === 'active' && !refreshed.pendingLocalDelivery)
@@ -10926,9 +11210,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     const diagnostics = recordForPurgedWorktree();
     // BOTS-21: every caller reaches this after the task is gone for good, so
     // its Bot monitors end even if a step below fails.
-    void import('../bots/monitors-host')
-      .then(({ noteBotMonitorScopeEnded }) =>
-        noteBotMonitorScopeEnded(projectId, worktreeId),
+    void import('../lib/daemon-bots-route')
+      .then(({ noteBotMonitorScopeEndedInDaemon }) =>
+        noteBotMonitorScopeEndedInDaemon(projectId, worktreeId),
       )
       .catch((error: unknown) => {
         logMainProcessWarn('Bot monitor task end unavailable.', error);
@@ -11001,9 +11285,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     // BOTS-21: the project and its tasks are already gone, so their Bot
     // monitors end even if a step below fails. A Cowork project's tasks never
     // reach the per-task commit in commitLocalScopeCancellation.
-    void import('../bots/monitors-host')
-      .then(({ noteBotMonitorProjectEnded }) =>
-        noteBotMonitorProjectEnded(projectId),
+    void import('../lib/daemon-bots-route')
+      .then(({ noteBotMonitorProjectEndedInDaemon }) =>
+        noteBotMonitorProjectEndedInDaemon(projectId),
       )
       .catch((error: unknown) => {
         logMainProcessWarn('Bot monitor project end unavailable.', error);
@@ -13005,9 +13289,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   async listGitHubPullRequestSubscriptions(): Promise<
     GitHubPullRequestWatcherSubscription[]
   > {
-    const file = await this.readFile();
     const subscriptions: GitHubPullRequestWatcherSubscription[] = [];
-    for (const watcher of file.watchers) {
+    for (const watcher of await this.readSharedWatchers()) {
       const state = watcher.runtimeState;
       if (
         watcher.status !== 'active' ||
@@ -13034,7 +13317,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         });
       }
     }
-    return subscriptions;
+    // The observer keeps these between polls; they must not alias the store.
+    return structuredClone(subscriptions);
   }
 
   /**
@@ -13329,7 +13613,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         const delegationId = recipientDelegationId(watcher);
         // A delegate subscriber is notified after the deletion commits; its
         // host delivery can wait on a run and must not hold this queue.
-        if (delegationId) delegateNotice = { watcher, delegationId };
+        if (delegationId)
+          delegateNotice = { watcher: unwrapCowWatcher(watcher), delegationId };
         else {
           wait.phase('subscriber_notification');
           await this.deliverDeletedWatcherNotification(watcher);
@@ -14289,11 +14574,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     // notifications are deliberately not forwarded to automation watchers.
     if (!isPipelinePauseEvent(event)) {
       // CAN-5381: the chat the pipeline sent to rides on the delivered event.
-      const sent = lastChatSendRunResult(event.state);
       await this.fireCorrelatedAutomationWatchers(
         (correlation) => correlationMatchesPipelineEvent(correlation, event),
         event,
-        sent ? { ...sent, pipelineExecutionId: event.executionId } : undefined,
+        pipelineRunCompletion(event.executionId, event.state),
       );
     }
   }
@@ -14455,7 +14739,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               kind: 'automation_run',
               pendingCorrelation: { ...correlation, recordedAt: now },
             };
-            correlated.push({ ...watcher });
+            correlated.push({ ...unwrapCowWatcher(watcher) });
           } else {
             watcher.pendingLocalDelivery = createLocalDelivery(watcher, {
               ...event,
@@ -14466,7 +14750,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               markAppAdvisorPromptDelivery(watcher);
             }
             watcher.status = 'firing';
-            fired.push({ ...watcher });
+            fired.push({ ...unwrapCowWatcher(watcher) });
           }
           watcher.updatedAt = now;
         }
@@ -14500,7 +14784,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         await this.fireAutomationWatchersByIds(
           toFire.correlated.map((watcher) => watcher.id),
           'The dispatched work had already completed when the automation run was recorded.',
-          await correlatedPipelineChatSend(correlation),
+          await correlatedPipelineCompletion(correlation),
         );
       }
     }
@@ -14514,11 +14798,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   private async fireAutomationWatchersByIds(
     watcherIds: string[],
     note: string,
-    dispatched?: AutomationRunResult,
+    ended?: AutomationRunCompletion,
   ): Promise<void> {
     const ids = new Set(watcherIds);
     const build = (watcher: AppAdvisorWatcher): AppAdvisorAutomationRunEvent =>
-      this.buildAutomationCompletionEvent(watcher, note, undefined, dispatched);
+      this.buildAutomationCompletionEvent(watcher, note, undefined, ended);
     // One event per watcher: classified, queued and delivered the same.
     const events = new Map<string, AppAdvisorAutomationRunEvent>();
     const eventFor = (
@@ -14581,7 +14865,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         this.notifyChange(file.watchers);
         return watchers
           .filter(({ id }) => writes.has(id))
-          .map((watcher) => ({ ...watcher }));
+          .map((watcher) => ({ ...unwrapCowWatcher(watcher) }));
       },
       undefined,
       {
@@ -14603,14 +14887,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   private async fireCorrelatedAutomationWatchers(
     matches: (correlation: AutomationRunCorrelation) => boolean,
     completion: WatcherFiringEvent,
-    dispatched?: AutomationRunResult,
+    ended?: AutomationRunCompletion,
   ): Promise<void> {
     const build = (watcher: AppAdvisorWatcher): AppAdvisorAutomationRunEvent =>
       this.buildAutomationCompletionEvent(
         watcher,
         'The automation run succeeded and its dispatched work has completed.',
         sanitizeWatcherEvent(completion),
-        dispatched,
+        ended,
       );
     // One event per watcher: classified, queued and delivered the same.
     const events = new Map<string, AppAdvisorAutomationRunEvent>();
@@ -14675,7 +14959,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         this.notifyChange(file.watchers);
         return watchers
           .filter(({ id }) => writes.has(id))
-          .map((watcher) => ({ ...watcher }));
+          .map((watcher) => ({ ...unwrapCowWatcher(watcher) }));
       },
       undefined,
       {
@@ -14692,8 +14976,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     watcher: AppAdvisorWatcher,
     note: string,
     completion?: unknown,
-    dispatched?: AutomationRunResult,
+    ended: AutomationRunCompletion = {},
   ): AppAdvisorAutomationRunEvent {
+    const { outcome, dispatched } = ended;
     const correlation =
       watcher.runtimeState?.kind === 'automation_run'
         ? watcher.runtimeState.pendingCorrelation
@@ -14709,10 +14994,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           : ''),
       runId: correlation?.runId ?? '',
       manual: correlation?.manual ?? false,
-      status: 'success',
+      status: outcome?.status ?? 'success',
+      ...(outcome?.error === undefined ? {} : { message: outcome.error }),
       ...(dispatched ? { dispatched } : {}),
       completedAt: new Date().toISOString(),
-      note,
+      note:
+        outcome === undefined || outcome.status === 'success'
+          ? note
+          : 'The workflow the automation started did not succeed.',
       ...(completion !== undefined ? { completion } : {}),
     };
   }
@@ -14798,7 +15087,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           );
           continue;
         }
-        const dispatched = await correlatedPipelineChatSend(
+        const completion = await correlatedPipelineCompletion(
           watcher.runtimeState.pendingCorrelation,
         );
         writes.assertCurrent();
@@ -14807,7 +15096,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         await this.fireAutomationWatchersByIds(
           [watcher.id],
           PRIOR_PROCESS_AUTOMATION_NOTE,
-          dispatched,
+          completion,
         );
       } catch (error) {
         if (watcherAdmissionRefusal(error)) {
@@ -14959,32 +15248,37 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           (run.status === 'success' ||
             run.status === 'failure' ||
             run.status === 'skipped' ||
-            run.status === 'canceled') &&
+            run.status === 'canceled' ||
+            automationRunAwaitsWorkflow(run)) &&
           // `already_running` occurrence skips are deliberately never
           // delivered in the live path (the in-flight run owns the
           // watcher) — replaying one would consume the watcher with an
           // outcome the design suppresses.
           run.skipReason !== 'already_running' &&
-          typeof run.completedAt === 'string' &&
-          Date.parse(run.completedAt) > armedAtMs,
+          runObservedAt(run) > armedAtMs,
       )
-      .sort(
-        (left, right) =>
-          Date.parse(left.completedAt ?? '') -
-          Date.parse(right.completedAt ?? ''),
-      );
+      .sort((left, right) => runObservedAt(left) - runObservedAt(right));
     const missed = missedRuns[0];
     if (!missed) return;
     const executionContext = backgroundExecutionContextEnabled()
       ? missed.executionContext
       : undefined;
+    // A run whose workflow goes on is reported as started, as it is live; one
+    // whose workflow ended since reads its outcome.
+    const workflowEnd = automationRunAwaitsWorkflow(missed)
+      ? ((await correlatedPipelineCompletion(missed.result ?? {})).outcome ?? {
+          status: 'success' as const,
+        })
+      : undefined;
     const status =
-      missed.status === 'success' ||
+      workflowEnd?.status ??
+      (missed.status === 'success' ||
       missed.status === 'failure' ||
       missed.status === 'skipped' ||
       missed.status === 'canceled'
         ? missed.status
-        : 'failure';
+        : 'failure');
+    const message = workflowEnd?.error ?? missed.error;
     const missedEvent: AppAdvisorAutomationRunEvent = {
       kind: 'automation_run',
       activityId: missed.activityId,
@@ -14993,7 +15287,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       ...(executionContext === undefined ? {} : { executionContext }),
       manual: missed.manual,
       status,
-      ...(missed.error ? { message: missed.error } : {}),
+      ...(message ? { message } : {}),
       ...(missed.result ? { dispatched: { ...missed.result } } : {}),
       completedAt: missed.completedAt ?? new Date().toISOString(),
     };
@@ -15214,7 +15508,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         this.notifyChange(file.watchers);
         return watchers
           .filter(({ id }) => writes.has(id))
-          .map((watcher) => ({ ...watcher }));
+          .map((watcher) => ({ ...unwrapCowWatcher(watcher) }));
       },
       undefined,
       {
@@ -15339,7 +15633,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         if (this.localDeliveriesInFlight.has(key)) return null;
         this.localDeliveriesInFlight.add(key);
         this.presenterHeldWatcherIds.delete(current.id);
-        return { watcher: current, key };
+        return { watcher: unwrapCowWatcher(current), key };
       },
       undefined,
       {
@@ -15447,7 +15741,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             if (initialAdvisorAccess) markAppAdvisorPromptDelivery(stored);
           }
           await this.writeFile(file, undefined, undefined, { rows: writes });
-          return writes.has(stored.id) ? { ...stored } : undefined;
+          return writes.has(stored.id)
+            ? { ...unwrapCowWatcher(stored) }
+            : undefined;
         },
         undefined,
         {
@@ -15730,9 +16026,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   }
 
   private async resumePendingGitHubDeliveries(): Promise<void> {
-    const file = await this.readFile();
+    const watchers = await this.readSharedWatchers();
     const now = Date.now();
-    const due = file.watchers.filter((watcher) => {
+    const due = watchers.filter((watcher) => {
       const pending = githubRuntimeStateOf(watcher)?.pendingDelivery;
       return (
         watcher.status === 'firing' &&
@@ -16001,9 +16297,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       this.githubDeliveryTimer = null;
     }
     if (!this.configured) return;
-    const file = await this.readFile();
+    const watchers = await this.readSharedWatchers();
     const nextAttemptAt = Math.min(
-      ...file.watchers
+      ...watchers
         .flatMap((watcher) => {
           const runtimeState = githubRuntimeStateOf(watcher);
           if (
@@ -16363,7 +16659,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   }
 
   private async retryDelegateDelivery(watcherId: string): Promise<void> {
-    const watcher = (await this.readFile()).watchers.find(
+    const watcher = (await this.readSharedWatchers()).find(
       (entry) => entry.id === watcherId,
     );
     if (
@@ -16602,10 +16898,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   }
 
   private notifyChange(watchers: AppAdvisorWatcher[]): void {
+    // Read-only summary publication must not materialize copy-on-write clones
+    // for untouched rows in a mutation's view. The deferred publish reads these
+    // plain rows, so a step calls this after its last change.
+    const rows = watchers.map(peekCowWatcher);
     // A cloud run watcher back to active after a held delivery needs the
     // observer looking again (CAN-6391); the rescan arms it only then.
     if (
-      watchers.some(
+      rows.some(
         (watcher) =>
           watcher.status === 'active' &&
           watcher.target.kind === 'worktree_pipeline' &&
@@ -16616,13 +16916,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     publishAutoDeleteActivity(
       'watchers',
       collectWatcherTargetKeys(
-        watchers.map((watcher) => toSummary(watcher)),
+        rows.map((watcher) => toSummary(watcher)),
         new Map(),
       ),
     );
     const generation = ++this.summaryNotificationGeneration;
     const surfaces = this.surfaces;
-    const visible = watchers
+    const visible = rows
       .filter(isVisibleWatcher)
       .filter((watcher) => isSameDestination(watcher, undefined));
     if (surfaces?.onChange) {
@@ -16632,7 +16932,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           this.surfaces !== surfaces
         )
           return;
-        const completedGitHub = recentCompletedWatcherRows(watchers)
+        const completedGitHub = recentCompletedWatcherRows(rows)
           .filter(
             (watcher) =>
               watcher.trigger === 'github_workflow_runs_changed' ||
@@ -16679,54 +16979,17 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     // Recovery remains the existing lifecycle transition, not migration: a
     // stale firing row with no outbox must still become delivery_failed.
     // Older builds kept the pending delivery of a failed consuming delivery.
-    // A terminal watcher has nothing left to deliver.
-    if (COMPLETED_STATUSES.has(watcher.status))
-      delete watcher.pendingLocalDelivery;
-    if (watcher.runtimeState?.kind === 'local_watcher') return watcher;
+    // A terminal watcher has nothing left to deliver. Load-time normalization
+    // drops it too; this covers a row that completed since it was loaded.
     if (
-      watcher.target.kind === 'github_workflow_runs' &&
-      watcher.runtimeState?.kind === 'github_workflow_runs'
+      COMPLETED_STATUSES.has(watcher.status) &&
+      watcher.pendingLocalDelivery !== undefined
     ) {
-      watcher.target.notifyOn.jobConclusions ??= [];
-      watcher.dedupeKey = buildDedupeKey(
-        watcher.trigger,
-        watcher.target,
-        watcher.destination,
-      );
-      const targetByLegacyKey = new Map(
-        watcher.target.items.map((item) => [
-          `${item.repository}/${item.runId}`,
-          item,
-        ]),
-      );
-      for (const runtimeItem of watcher.runtimeState.items) {
-        const legacyTarget = targetByLegacyKey.get(runtimeItem.key);
-        if (legacyTarget && legacyTarget.requestedAttempt === undefined) {
-          runtimeItem.key = githubTargetKey(legacyTarget);
-        }
-      }
-      for (const sample of watcher.target.display.sample) {
-        if (sample.runAttempt !== undefined) continue;
-        const runtimeItem = watcher.runtimeState.items.find((item) =>
-          item.key.startsWith(`${sample.repository}/${sample.runId}/`),
-        );
-        sample.runAttempt = runtimeItem?.runAttempt ?? 1;
-      }
-      const pending = watcher.runtimeState.pendingDelivery;
-      if (pending && 'transitions' in pending && pending.transitions) {
-        watcher.runtimeState.pendingDelivery = {
-          eventId: pending.eventId,
-          observedAt: pending.observedAt,
-          events: pending.transitions.map((transition) => ({
-            kind: 'workflow_run_transition',
-            ...transition,
-          })),
-          consumeAfterDelivery: pending.consumeAfterDelivery,
-          attempts: pending.attempts,
-          nextAttemptAt: pending.nextAttemptAt,
-        };
-      }
+      const normalized: AppAdvisorWatcher = { ...watcher };
+      delete normalized.pendingLocalDelivery;
+      return normalized;
     }
+    if (watcher.runtimeState?.kind === 'local_watcher') return watcher;
     if (watcher.pendingLocalDelivery || watcher.status !== 'firing') {
       return watcher;
     }
@@ -16779,8 +17042,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
    * The store as last read or written. Watcher reads run several times per
    * poll, chat completion, and renderer refresh, so the parsed rows are kept
    * and reread only when the file's signature changes (another writer, or a
-   * test seeding the file). Reads never share rows with a mutation: mutations
-   * receive copies from {@link readFile}.
+   * test seeding the file). Reads never share mutable
+   * rows with a mutation: mutations receive copy-on-write views from
+   * {@link readFile}.
    */
   private async loadSnapshot(): Promise<WatchersFileSnapshot | null> {
     const filePath = getAppAdvisorWatchersFilePath();
@@ -16835,22 +17099,21 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       this.canonicalSnapshot.signature === signature
     )
       return this.canonicalSnapshot.rows;
-    const rows = (await readCanonicalWatcherStore(path)).map((raw) => {
-      if (
-        isRecord(raw) &&
-        raw.kind === 'inline_chat_pending_watcher' &&
-        isPersistedWatcher(raw.watcher) &&
-        'inlineReservationId' in raw.watcher &&
-        typeof raw.watcher.inlineReservationId === 'string'
-      )
-        return raw.watcher;
-      return raw;
+    const diskRows = await readCanonicalWatcherStore(path);
+    const rows = diskRows.map((raw) => {
+      const decoded = decodeCanonicalRow(raw);
+      return isPersistedWatcher(decoded) ? loadCachedWatcher(decoded) : decoded;
     });
     this.canonicalSnapshot = { path, signature, rows };
     return rows;
   }
 
-  /** A private copy of the store that a mutation may edit and write back. */
+  /**
+   * A copy-on-write view of the store that a mutation may edit and write back.
+   * Its rows are views until the mutation queue releases them; a read outside
+   * the queue must not send one across IPC or structured clone (use
+   * {@link readSharedWatchers} for read-only scans).
+   */
   private readFile(): Promise<AppAdvisorWatchersFile> {
     return withinChatWaitPhase('storage_read', () => this.readStoreCopy());
   }
@@ -16867,18 +17130,22 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         const parsed = inlineReservationSchema.safeParse(raw);
         return parsed.success ? [parsed.data] : [];
       }),
-      watchers: retainRecentCompletedWatchers(
-        structuredClone([
-          ...(snapshot?.watchers ?? []),
-          ...committedCanonicalRows(sidecar, snapshot?.watchers ?? []).filter(
-            isPersistedWatcher,
-          ),
-        ]),
-      ).map((row) => this.normalizePersistedWatcher(row)),
+      watchers: retainRecentCompletedWatchers([
+        ...(snapshot?.watchers ?? []),
+        ...committedCanonicalRows(sidecar, snapshot?.watchers ?? []).filter(
+          isPersistedWatcher,
+        ),
+      ]).map((row) => wrapCowWatcher(this.normalizePersistedWatcher(row))),
     };
   }
 
-  private async readSharedWatchers(): Promise<ChatWatcherRecord[]> {
+  /**
+   * The cached snapshot rows themselves, shared by every reader and never
+   * copied. Callers may only read them: a write would change the cache for
+   * every later read without reaching disk. Edit through {@link readFile}
+   * inside a mutation instead.
+   */
+  private async readSharedWatchers(): Promise<Readonly<ChatWatcherRecord>[]> {
     const [snapshot, sidecar] = await Promise.all([
       this.loadSnapshot(),
       this.loadCanonicalRows(),
@@ -17006,12 +17273,15 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       );
       await rowWrites.endRefusedCustomBotRows(file, previousRows);
       const retainedIds = new Set(file.watchers.map(({ id }) => id));
-      file.watchers = file.watchers.flatMap((row) =>
-        rowWrites.includes(row.id) ? [row] : (previousRows.get(row.id) ?? []),
-      );
+      file.watchers = file.watchers.flatMap((row) => {
+        if (rowWrites.includes(row.id)) return [row];
+        const previous = previousRows.get(row.id);
+        return previous ? [wrapCowWatcher(previous)] : [];
+      });
       for (const id of rowWrites.refused) {
         const row = previousRows.get(id);
-        if (row && !retainedIds.has(id)) file.watchers.push(row);
+        if (row && !retainedIds.has(id))
+          file.watchers.push(wrapCowWatcher(row));
       }
       if (rowWrites.refused.size) {
         file.inlineReservations = [
@@ -17030,6 +17300,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       if (!rowWrites.size) return;
     }
     file.watchers = retainRecentCompletedWatchers(file.watchers);
+    // Serialize plain rows without exposing them back to callers: the file
+    // retains its private views for any later mutations in the same step.
+    // These are shared snapshot rows or this step's private copies; the cache
+    // is refilled only from disk, never from them.
+    const persistedWatchers = file.watchers.map(peekCowWatcher);
     const oldLegacyIds = new Set(previousLegacy.map((row) => row.id));
     const oldCanonicalIds = new Set(
       previousSidecar.filter(isPersistedWatcher).map((row) => row.id),
@@ -17043,10 +17318,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         ? oldCanonicalIds.has(row.id)
         : isCanonicalChatWatcherTrigger(row.trigger);
     // A pending row is inert in either file, so it needs no batch witness.
-    const newLegacy = file.watchers.filter(
+    const newLegacy = persistedWatchers.filter(
       (row) => inLegacy(row) && !oldLegacyIds.has(row.id) && !isPending(row),
     );
-    const newCanonical = file.watchers.filter(
+    const newCanonical = persistedWatchers.filter(
       (row) =>
         inCanonical(row) && !oldCanonicalIds.has(row.id) && !isPending(row),
     );
@@ -17060,7 +17335,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     const updatedFile: AppAdvisorWatchersFile = {
       version: 1,
       updatedAt: new Date().toISOString(),
-      watchers: file.watchers
+      watchers: persistedWatchers
         .filter(inLegacy)
         .map((row) =>
           batchId && newLegacyIds.has(row.id)
@@ -17094,7 +17369,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         row.chatDeliveryId ? [row.chatDeliveryId] : [],
       ),
     );
-    for (const row of file.watchers) {
+    for (const row of persistedWatchers) {
       if (
         !isChatWatcher(row) ||
         recipientDelegationId(row) !== undefined ||
@@ -17153,7 +17428,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       opaqueSidecar.push({ kind: 'chat_delivery_authority', watcher: receipt });
       receiptIds.add(row.chatDeliveryId);
     }
-    const retainedIds = new Set(file.watchers.map((row) => row.id));
+    const retainedIds = new Set(persistedWatchers.map((row) => row.id));
     const recentConfirmedReservations = new Set(
       (file.inlineReservations ?? [])
         .filter((row) => row.state === 'confirmed')
@@ -17168,7 +17443,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     );
     const releaseIds = new Set<string>();
     const lifecycleRows: ChatWatcherRecord[] = [
-      ...file.watchers,
+      ...persistedWatchers,
       ...previousLegacy,
       ...previousSidecar.filter(isPersistedWatcher),
     ];
@@ -17196,7 +17471,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         );
       }),
       ...retainedReservations,
-      ...file.watchers
+      ...persistedWatchers
         .filter(inCanonical)
         .map((row) =>
           isPending(row)
@@ -17398,7 +17673,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       this.activeMutationWait = wait;
       try {
         checkRegistrationSignal(signal);
-        const result = await runWithChatWaitOperation(wait, () => fn(wait));
+        const result = releaseCowWatcherViews(
+          await runWithChatWaitOperation(wait, () => fn(wait)),
+        );
         if (diagnostics?.finishOnSuccess !== false) wait.finish('completed');
         return result;
       } catch (error) {

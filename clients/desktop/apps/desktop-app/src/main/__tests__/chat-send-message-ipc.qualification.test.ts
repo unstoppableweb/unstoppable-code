@@ -1,6 +1,14 @@
 import { toAppError } from '@canopy/protocol/app-errors';
 import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
+import { PLAN_EXPLORE_CHAT_PROJECT_ID } from '@canopy/protocol/chat-targets';
+import { RETIRED_PLAN_CHAT_MESSAGE } from '@canopy/protocol/retired-chat-scopes';
 import type * as ActiveChatInputModule from '../services/active-chat-input';
+import type * as DaemonOllamaRouteModule from '../ollama/daemon-ollama-route';
+import type * as LoopbackListenersModule from '../lib/loopback-listeners';
+import type * as CoreOllamaModuleExports from '@canopy/core-runtime/node/ollama';
+import type * as CoreRuntimeExports from '@canopy/core-runtime';
+import type * as NodeOs from 'node:os';
+import type * as NodePath from 'node:path';
 import type { inlineTurnRunsModule } from './helpers/inline-agent-runs';
 import type * as BackgroundServiceRefusalModule from '../agent-runs/background-service-refusal';
 import type * as TurnRunsForRefusalModule from '../agent-runs/turn-runs';
@@ -14,19 +22,24 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { registerOllamaHandlers } from '../ipc/ollama';
+import { getOllamaService } from '../ollama/service';
+import { isReservedLoopbackPort } from '../lib/loopback-listeners';
 import * as approvalAuthority from '../lib/chat-turn-approval-authority';
 import * as mainProcessLogging from '../lib/main-process-logging';
 import { getWorktreeAttachmentsDir } from '../lib/paths';
 import { dispatchWorktreeChatTurn } from '../lib/worktree-chat-turn';
-import type {
-  WorkerAgentTurnEvent,
-  WorkerAgentTurnLaunch,
-  WorkerAgentTurnRunParams,
+import {
+  WORKER_FILESYSTEM_GRANTS,
+  type WorkerAgentTurnEvent,
+  type WorkerAgentTurnLaunch,
+  type WorkerAgentTurnRunParams,
 } from '@canopy/protocol/canopy-core';
-import { windowAgentInterfacePort } from '../agents/agent-interface-port';
+import { windowAgentInterfacePort } from '../agent-host-adapters/window-agent-interface-port';
 import { serveTurn, type TurnServingHost } from '../agent-runs/served-turn';
 import { SERVED_TURN_SURFACES } from '../agent-runs/served-turn-surfaces';
 import { receiveTurnHostMembers } from '../agent-runs/turn-host-members';
@@ -67,12 +80,147 @@ const mockEditRetainedTerminalAgentInput = jest
 const mockReadCursorAccount = jest.fn(
   (): Promise<{ email: string } | null> => Promise.resolve({ email: '' }),
 );
+// CAN-9909 P1: the daemon serves core.ollama.*; these tests run the real
+// core-runtime Ollama module in process behind the daemon route, so main's
+// mirror, IPC handlers and refusal mapping run against the daemon's handlers.
+const mockOllamaDaemon: {
+  unavailable: boolean;
+  calls: string[];
+  /** Each call's params and whether its reserved port was held when sent. */
+  sent: Array<{ operation: string; params: unknown; held: boolean }>;
+  onItem: ((item: unknown) => void) | null;
+  /** The saved settings the daemon reports as using a model (CAN-9905). */
+  usages: string[];
+  preferences: {
+    mode: 'managed' | 'manual';
+    port: number;
+    executablePath: string;
+  };
+} = {
+  unavailable: false,
+  calls: [],
+  sent: [],
+  onItem: null,
+  usages: [],
+  preferences: { mode: 'manual', port: 11534, executablePath: '' },
+};
+jest.mock('../ollama/daemon-ollama-route', () => {
+  const actual = jest.requireActual<typeof DaemonOllamaRouteModule>(
+    '../ollama/daemon-ollama-route',
+  );
+  const { createCoreOllamaModule } = jest.requireActual<
+    typeof CoreOllamaModuleExports
+  >('@canopy/core-runtime/node/ollama');
+  const { CanopyOperationError } = jest.requireActual<
+    typeof CoreRuntimeExports
+  >('@canopy/core-runtime');
+  const os = jest.requireActual<typeof NodeOs>('node:os');
+  const path = jest.requireActual<typeof NodePath>('node:path');
+  const core = createCoreOllamaModule({
+    platform: process.platform,
+    brand: {
+      id: 'canopy',
+      displayName: 'Canopy',
+      environmentPrefixes: ['CANOPY'],
+    },
+    environment: {},
+    readPreferences: () => Promise.resolve({ ...mockOllamaDaemon.preferences }),
+    preferenceUsages: () => Promise.resolve([...mockOllamaDaemon.usages]),
+    writeConfiguration: (update) => {
+      Object.assign(mockOllamaDaemon.preferences, update);
+      return Promise.resolve();
+    },
+    modelCacheFilePath: () =>
+      path.join(os.tmpdir(), `ollama-cache-${String(process.pid)}.json`),
+    logWarn: () => undefined,
+  });
+  const context = {
+    requestId: 'ollama-test',
+    caller: {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'electron-main:ollama',
+      authorityId: 'local',
+      interfaceKind: 'desktop',
+      grants: ['core.ollama.server'],
+    },
+    metadata: {},
+    signal: new AbortController().signal,
+  };
+  const call = async (
+    kind: 'queries' | 'instructions',
+    operation: string,
+    params: unknown,
+  ): Promise<unknown> => {
+    mockOllamaDaemon.calls.push(operation);
+    const reservedPort = (params as { reservedPort?: unknown }).reservedPort;
+    mockOllamaDaemon.sent.push({
+      operation,
+      params,
+      held:
+        typeof reservedPort === 'number' &&
+        jest
+          .requireActual<
+            typeof LoopbackListenersModule
+          >('../lib/loopback-listeners')
+          .isReservedLoopbackPort(reservedPort),
+    });
+    if (mockOllamaDaemon.unavailable)
+      throw new actual.OllamaDaemonUnavailableError();
+    const handler = core.module.handlers[kind][operation] as (
+      params: unknown,
+      context: unknown,
+    ) => Promise<unknown>;
+    try {
+      return await handler(params, context);
+    } catch (error) {
+      if (error instanceof CanopyOperationError)
+        throw new actual.OllamaDaemonRefusal(
+          error.payload.message,
+          error.payload.code,
+          error.payload.details,
+        );
+      throw error;
+    }
+  };
+  return {
+    ...actual,
+    queryOllamaOnDaemon: (
+      operation: string,
+      params: unknown,
+    ): Promise<unknown> => call('queries', operation, params),
+    instructOllamaOnDaemon: (
+      operation: string,
+      params: unknown,
+    ): Promise<unknown> => call('instructions', operation, params),
+    followOllamaEventsOnDaemon: (handlers: {
+      onItem: (item: unknown) => void;
+    }): (() => void) => {
+      mockOllamaDaemon.onItem = handlers.onItem;
+      return (): void => {
+        mockOllamaDaemon.onItem = null;
+      };
+    },
+  };
+});
 jest.mock('../cursor/connection', () => ({
   readCursorAccount: (): Promise<{ email: string } | null> =>
     mockReadCursorAccount(),
 }));
+// This suite runs without a live core-daemon and has no Agent definitions.
+jest.mock('../canopy-runtime/daemon-agent-definitions-route', () => ({
+  getDaemonAgentDefinitionsRoute: (): {
+    list: () => Promise<{ agents: never[] }>;
+    get: () => Promise<{ agent: null }>;
+  } => ({
+    list: (): Promise<{ agents: never[] }> => Promise.resolve({ agents: [] }),
+    get: (): Promise<{ agent: null }> => Promise.resolve({ agent: null }),
+  }),
+  unwrapAgentDefinitionsError: (error: unknown): never => {
+    throw error;
+  },
+}));
 /* eslint-disable @typescript-eslint/explicit-function-return-type */
-import type * as SessionManagerModule from '../agents/session-manager';
+import type * as SessionManagerModule from '@canopy/core-runtime/node/agent/session';
 import type * as AgentDefaultModelModule from '../agents/agent-default-model';
 import type * as SplitLockServiceModule from '../services/split-lock-service';
 import type * as DesktopSharedTypesModule from '@canopy/desktop-shared/types';
@@ -86,7 +234,7 @@ import type * as DeliveryTrackerModule from '../memory/delivery-tracker';
 import type * as ModelGatewayStateModule from '../lib/model-gateway-state';
 import type * as HookChatModule from '../lib/hook-chat';
 import type * as ApprovalModeResolutionModule from '../lib/approval-mode-resolution';
-import type * as CodexCapabilityTransitionModule from '../codex/capability-transition';
+import type * as CodexCapabilityTransitionModule from '@canopy/desktop-shared/node/agent/providers/codex/capability-transition';
 
 const mockPrepareOrgMemory = jest
   .fn<Promise<unknown>, [unknown]>()
@@ -170,6 +318,7 @@ jest.mock('../opencode/connection', () => ({
 }));
 jest.mock('../opencode/runtime-availability', () => ({
   isOpenCodeRuntimeAvailable: () => Promise.resolve(true),
+  peekOpenCodeRuntimeAvailability: () => undefined,
 }));
 
 const mockAssertCopilotModelAvailable = jest.fn<
@@ -286,13 +435,8 @@ jest.mock('../agents/agent-default-model', () => {
   };
 });
 
-jest.mock('../agents/utils', () => ({
-  HANDOFF_SUMMARY_MODEL: 'claude-haiku-4-5-20251001',
-  generateHandoffSummary: jest.fn().mockResolvedValue({
-    text: 'handoff summary',
-    usage: {},
-  }),
-}));
+// Helper summary mocks are merged into the unified
+// `@canopy/core-runtime/node/agent/session` mock below.
 
 const mockResolveSessionWorkOwner = jest.fn<
   ReturnType<typeof WorkOwnerModule.resolveSessionWorkOwner>,
@@ -314,9 +458,12 @@ jest.mock('../agents/work-owner', () => {
   };
 });
 
-jest.mock('../codex/fork-thread', () => ({
-  forkCodexThreadByIdViaOneShot: jest.fn(),
-}));
+jest.mock(
+  '@canopy/desktop-shared/node/agent/providers/codex/fork-thread',
+  () => ({
+    forkCodexThreadByIdViaOneShot: jest.fn(),
+  }),
+);
 
 jest.mock('../lib/validation', () => ({
   validateId: jest.fn(),
@@ -460,10 +607,22 @@ jest.mock('../lib/hook-chat', () => ({
     updateQueuedHookChatPluginSelectionsMock(...args),
 }));
 
-jest.mock('../agents/session-manager', () => ({
+jest.mock('@canopy/core-runtime/node/agent/session', () => ({
+  __esModule: true,
+  ...jest.requireActual<typeof SessionManagerModule>(
+    '@canopy/core-runtime/node/agent/session',
+  ),
+  HANDOFF_SUMMARY_MODEL: 'claude-haiku-4-5-20251001',
+  generateHandoffSummary: jest.fn().mockResolvedValue({
+    text: 'handoff summary',
+    usage: {},
+  }),
   restrictSessionApprovalRules: jest.fn(),
   beginSessionTurnPreparation: jest.fn(() => jest.fn()),
   releaseSessionTurnPreparationOnActivation: jest.fn(),
+  currentSessionPolicyRevision: jest.fn(() => 0),
+  chatSessionAwaitsNewRoute: jest.fn(() => false),
+  sessionPolicyChangesSettled: jest.fn(() => Promise.resolve(true)),
   getOrCreateSession: jest.fn(),
   getSession: jest.fn(),
   getSessionSelectedModel: jest.fn(),
@@ -501,7 +660,7 @@ jest.mock('../agents/session-manager', () => ({
     (projectId: string, worktreeId: string, chatId: string) => {
       const { getSession, getActiveChatIds } = jest.requireMock<
         typeof SessionManagerModule
-      >('../agents/session-manager');
+      >('@canopy/core-runtime/node/agent/session');
       const session = getSession(projectId, worktreeId, chatId);
       return {
         foreground:
@@ -520,9 +679,19 @@ jest.mock('../agents/session-manager', () => ({
   getSessionExecutionHarness: jest.fn(() => undefined),
   getSessionDeferredToolsAllowed: jest.fn(() => undefined),
   getSessionGlobalPluginDefaultsRevision: jest.fn(() => undefined),
-  getGlobalPluginDefaultsRevision: jest.fn(() => 0),
-  subscribeGlobalPluginDefaultsRevision: jest.fn((): (() => void) => () => {}),
 }));
+
+jest.mock('@canopy/desktop-shared/node/agent/session/session-manager', () =>
+  jest.requireMock<typeof SessionManagerModule>(
+    '@canopy/core-runtime/node/agent/session',
+  ),
+);
+
+jest.mock('@canopy/desktop-shared/node/agent/session/utils', () =>
+  jest.requireMock<typeof SessionManagerModule>(
+    '@canopy/core-runtime/node/agent/session',
+  ),
+);
 
 jest.mock('../mcp/pending-requests', () => ({
   resolveRequest: jest.fn(),
@@ -636,6 +805,7 @@ jest.mock('../lib/preferences-store', () => ({
   },
   updatePreferencesFile: (...args: unknown[]): unknown =>
     mockUpdatePreferencesFile(...(args as [(previous: unknown) => unknown])),
+  setOllamaDiscoveryProbe: (): void => undefined,
 }));
 
 // The bridges this test marks as a one-window session's (CAN-7854), each
@@ -1082,15 +1252,18 @@ const mockMaterializeCodexCapabilityTransition = jest.fn<
     typeof CodexCapabilityTransitionModule.materializeCodexCapabilityTransition
   >
 >();
-jest.mock('../codex/capability-transition', () => ({
-  materializeCodexCapabilityTransition: (
-    ...args: Parameters<
+jest.mock(
+  '@canopy/desktop-shared/node/agent/providers/codex/capability-transition',
+  () => ({
+    materializeCodexCapabilityTransition: (
+      ...args: Parameters<
+        typeof CodexCapabilityTransitionModule.materializeCodexCapabilityTransition
+      >
+    ): ReturnType<
       typeof CodexCapabilityTransitionModule.materializeCodexCapabilityTransition
-    >
-  ): ReturnType<
-    typeof CodexCapabilityTransitionModule.materializeCodexCapabilityTransition
-  > => mockMaterializeCodexCapabilityTransition(...args),
-}));
+    > => mockMaterializeCodexCapabilityTransition(...args),
+  }),
+);
 
 const mockDispatchAppAdvisorChatMessage = jest.fn<
   Promise<void>,
@@ -1144,7 +1317,7 @@ jest.mock('../integration/claude-terminal-session-service', () => ({
 }));
 
 import type { BrowserWindow } from 'electron';
-import type { AgentSession } from '../agents/types';
+import type { AgentSession } from '@canopy/core-runtime/node/agent/session';
 import type {
   ChatStateSnapshot,
   PersistedChatMessage,
@@ -1168,17 +1341,21 @@ import {
   initClaudeModels,
   initCodexModels,
   initOllamaModels,
+  isOllamaServerUnavailableError,
+  isSelectableOllamaModel,
   PIPELINE_EDITOR_PROJECT_ID,
   PIPELINE_EDITOR_WORKTREE_ID,
 } from '@canopy/desktop-shared/types';
 import { registerIpcHandler } from '../ipc/register';
 import {
+  chatHasNativeBackgroundWork,
+  shouldRecreateSessionOnNextTurn,
+} from '@canopy/core-runtime/node/agent/session';
+import {
   getOrCreateSession,
   isProviderChangeAllowed,
   sessionHasActiveTurnOrNativeWork,
-  chatHasNativeBackgroundWork,
-  shouldRecreateSessionOnNextTurn,
-} from '../agents/session-manager';
+} from '@canopy/desktop-shared/node/agent/session/session-manager';
 import {
   doesBranchMatchWorktreeId,
   isBranchPromptSent,
@@ -1199,6 +1376,8 @@ import {
 } from '../lib/remote-chat-settings';
 import type * as AuthPreflightModule from '../lib/auth-preflight';
 import { registerChatHandlers } from '../ipc/chat';
+import type { DesktopCanopyRuntimeAccessors } from '../ipc/index';
+import { coworkSettingsUnavailable } from '../lib/cowork-folder-guard';
 import { approvePlanExit, denyPlanExit } from '../mcp/plan-pending-requests';
 import {
   getDesktopChatWaits,
@@ -1208,7 +1387,7 @@ import { setChatStateCommandPort } from '../ipc/chat-state';
 import { CHAT_ANSWER_AUTHORIZATION_REVOKED_MESSAGE } from '../services/chat-dispatch-authorization';
 import { SplitLockError } from '../services/split-lock-service';
 import { backgroundHelperQueueTestExports } from '../lib/background-helper-queue';
-import { getStoppedTurnResumeService } from '../services/stopped-turn-resume-service';
+import { getStoppedTurnResumeService } from '@canopy/core-runtime/node/chat/state/services/stopped-turn-resume-service';
 import {
   chatDriver,
   resetChatDriversForTests,
@@ -1256,7 +1435,9 @@ initClaudeModels([
   { id: 'claude-haiku-4-5-20251001', label: 'Haiku 4.5' },
 ]);
 initCodexModels([{ id: 'gpt-5.5', label: 'GPT 5.5' }]);
-initOllamaModels([
+/** The Ollama models these tests start with; a test that lets main's mirror
+ * replace them restores them afterwards. */
+const SEEDED_OLLAMA_MODELS: Parameters<typeof initOllamaModels>[0] = [
   {
     id: 'ollama-qwen3-coder',
     rawModelId: 'qwen3-coder',
@@ -1265,7 +1446,8 @@ initOllamaModels([
       capabilities: ['completion', 'tools'],
     },
   },
-]);
+];
+initOllamaModels(SEEDED_OLLAMA_MODELS);
 
 function makePreferences(
   overrides: Partial<PreferencesData> = {},
@@ -1515,7 +1697,8 @@ afterEach(() => {
 
 describe('chat:send-message IPC qualification (CAN-5897)', () => {
   it("builds another computer's Continue on <provider> summary from this computer's transcript (CAN-9101)", async () => {
-    const utils = await import('../agents/utils');
+    const utils =
+      await import('@canopy/desktop-shared/node/agent/session/utils');
     const generate = jest.mocked(utils.generateHandoffSummary);
     const request = {
       projectId: 'proj-1',
@@ -1825,7 +2008,7 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
       let botEntries: jest.SpyInstance | undefined;
       let agentRuntime: jest.SpyInstance | undefined;
       const sessions = (): Promise<typeof SessionManagerModule> =>
-        import('../agents/session-manager');
+        import('@canopy/core-runtime/node/agent/session');
       beforeEach(async () => {
         const workEntries = await import('../lib/cowork-work-entries');
         botEntries =
@@ -1876,6 +2059,17 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
           .getWorktreeSnapshots(projectId, worktreeId)
           .flatMap((event) => event.queue)
           .filter((row) => row.blockedByBackgroundWork === true).length;
+      // The hold decision loads modules and reads state before the queue
+      // holds the row, so wait for it in real time, not a count of ticks.
+      const untilHeldOrDelivered = async (userMessageId: string) => {
+        const deadline = Date.now() + 2_000;
+        while (
+          Date.now() < deadline &&
+          heldRows() === 0 &&
+          delivered(userMessageId) === 0
+        )
+          await new Promise((resolve) => setTimeout(resolve, 10));
+      };
       const sendWith = (userMessageId: string, pluginSelections: object) =>
         getHandler(IPC_CHANNELS.chatSendMessage)(
           { sender: { id: 1 } },
@@ -1893,12 +2087,7 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
         const userMessageId = `held-${projectId}`;
         await sendWith(userMessageId, NONE);
         // Let the queue try it: held, it stays queued and unsaved.
-        for (
-          let tick = 0;
-          tick < 100 && heldRows() === 0 && delivered(userMessageId) === 0;
-          tick += 1
-        )
-          await new Promise((resolve) => setImmediate(resolve));
+        await untilHeldOrDelivered(userMessageId);
         expect(savedPrompt(userMessageId)).toBe(false);
         expect(delivered(userMessageId)).toBe(0);
         expect(heldRows()).toBe(1);
@@ -1941,12 +2130,7 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
                 ...overrides,
               },
             );
-            for (
-              let tick = 0;
-              tick < 100 && heldRows() === 0 && delivered(userMessageId) === 0;
-              tick += 1
-            )
-              await new Promise((resolve) => setImmediate(resolve));
+            await untilHeldOrDelivered(userMessageId);
             expect(savedPrompt(userMessageId)).toBe(false);
             expect(delivered(userMessageId)).toBe(0);
             expect(heldRows()).toBe(1);
@@ -3414,6 +3598,366 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
     expect(localCall?.[1]).not.toHaveProperty('canCommit');
   });
 
+  it("resolves another device's Bot file mention in the Bot home and drops one whose real path leaves it (CAN-8398 R-a2)", async () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'bot-mention-')));
+    const home = join(base, 'home');
+    mkdirSync(home);
+    writeFileSync(join(home, 'notes.md'), 'notes');
+    mkdirSync(join(base, 'outside'));
+    writeFileSync(join(base, 'outside', 'secret.md'), 'secret');
+    symlinkSync(join(base, 'outside', 'secret.md'), join(home, 'leak.md'));
+    const workEntries = await import('../lib/cowork-work-entries');
+    const entries = jest
+      .spyOn(workEntries, 'listWorkEntryIds')
+      .mockResolvedValue(['advisor-entry']);
+    // The real dispatcher, with only its roots service standing in.
+    const { createDesktopRuntime } =
+      await import('../canopy-runtime/desktop-runtime');
+    const listFileTreeRoots = jest.fn(() =>
+      Promise.resolve({
+        roots: [
+          {
+            repoId: 'app-advisor',
+            repoName: 'app-advisor',
+            absolutePath: home,
+            rootKind: 'standalone' as const,
+          },
+        ],
+      }),
+    );
+    const runtime = createDesktopRuntime({
+      services: { listFileTreeRoots, listFileTreeDirectory: jest.fn() },
+    });
+    const readRoots = runtime.queryFileTreeRootsForLegacyIpc.bind(runtime);
+    const queryFileTreeRootsForLegacyIpc = jest.spyOn(
+      runtime,
+      'queryFileTreeRootsForLegacyIpc',
+    );
+    const caller = {
+      principalId: 'remote-device:controller-1',
+      clientInstanceId: 'bot-mention:controller-1',
+      authorityId: 'local-desktop',
+      interfaceKind: 'desktop' as const,
+      grants: ['core.chat.read', 'core.chat.write'],
+    };
+    registerChatHandlers(makeWindowAccessors(), {
+      dispatcher: runtime,
+      resolveCaller: () => caller,
+    } as unknown as DesktopCanopyRuntimeAccessors);
+    mockRemoteSenders.set(8, () => true);
+    mockDispatchAppAdvisorChatMessage.mockClear();
+    try {
+      await getHandler(IPC_CHANNELS.chatSendMessage)(
+        { sender: { id: 8 } },
+        {
+          ...send,
+          projectId: 'app-advisor',
+          worktreeId: 'advisor-entry',
+          userMessageId: 'remote-bot-mention',
+          fileReferences: [
+            {
+              displayPath: 'notes.md',
+              file: { fileRootId: 'app-advisor', relativePath: 'notes.md' },
+            },
+            {
+              displayPath: 'leak.md',
+              file: { fileRootId: 'app-advisor', relativePath: 'leak.md' },
+            },
+          ],
+        },
+      );
+      // The roots are read for this send's scope as the paired device, with
+      // only the read grant, and the real dispatcher admits that caller.
+      expect(queryFileTreeRootsForLegacyIpc).toHaveBeenCalledWith(
+        { scope: { workspaceId: 'app-advisor', worktreeId: 'advisor-entry' } },
+        { caller: { ...caller, grants: [WORKER_FILESYSTEM_GRANTS.read] } },
+      );
+      expect(listFileTreeRoots).toHaveBeenCalledWith({
+        projectId: 'app-advisor',
+        worktreeId: 'advisor-entry',
+      });
+      const [request] =
+        mockDispatchAppAdvisorChatMessage.mock.calls.at(-1) ?? [];
+      expect(request).toHaveProperty('fileReferences', [
+        { displayPath: 'notes.md', absolutePath: join(home, 'notes.md') },
+      ]);
+      expect(JSON.stringify(request)).not.toContain(join(base, 'outside'));
+      // A file mention with no display path, or an empty one, refuses the
+      // whole send, as chat:command's metadata check does.
+      for (const [index, label] of [{}, { displayPath: '' }].entries()) {
+        mockDispatchAppAdvisorChatMessage.mockClear();
+        await expect(
+          getHandler(IPC_CHANNELS.chatSendMessage)(
+            { sender: { id: 8 } },
+            {
+              ...send,
+              projectId: 'app-advisor',
+              worktreeId: 'advisor-entry',
+              userMessageId: `remote-bot-unlabelled-mention-${String(index)}`,
+              fileReferences: [
+                {
+                  ...label,
+                  file: { fileRootId: 'app-advisor', relativePath: 'notes.md' },
+                },
+              ],
+            },
+          ),
+        ).rejects.toThrow();
+        expect(mockDispatchAppAdvisorChatMessage).not.toHaveBeenCalled();
+      }
+      // So does malformed metadata on a file mention beside a valid one and
+      // an attachment (a numeric repoName, a negative textStart, an unknown
+      // field), or a path unsafe on its own, before any root is read, as an
+      // input refusal: the saved prompt would otherwise lose every
+      // reference's metadata.
+      const rootReads = queryFileTreeRootsForLegacyIpc.mock.calls.length;
+      for (const [index, metadata] of [
+        { repoName: 42 },
+        { textStart: -1 },
+        { lineRange: '1-2' },
+        { file: { fileRootId: 'app-advisor', relativePath: '../outside' } },
+      ].entries()) {
+        mockDispatchAppAdvisorChatMessage.mockClear();
+        const refused: unknown = await Promise.resolve(
+          getHandler(IPC_CHANNELS.chatSendMessage)(
+            { sender: { id: 8 } },
+            {
+              ...send,
+              projectId: 'app-advisor',
+              worktreeId: 'advisor-entry',
+              userMessageId: `remote-bot-malformed-mention-${String(index)}`,
+              attachmentPaths: [join(home, 'notes.md')],
+              fileReferences: [
+                {
+                  displayPath: 'notes.md',
+                  file: { fileRootId: 'app-advisor', relativePath: 'notes.md' },
+                },
+                {
+                  displayPath: 'notes.md',
+                  file: { fileRootId: 'app-advisor', relativePath: 'notes.md' },
+                  ...metadata,
+                },
+              ],
+            },
+          ),
+        ).then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+        expect(refused).toBeInstanceOf(Error);
+        expect(String(refused)).toMatch(/fileReferences\[1\]/);
+        expect(readErrorClassification(refused)?.code).toBe(
+          'input.not_accepted',
+        );
+        expect(mockDispatchAppAdvisorChatMessage).not.toHaveBeenCalled();
+        expect(queryFileTreeRootsForLegacyIpc).toHaveBeenCalledTimes(rootReads);
+      }
+      // A dropped mention (`@notes`, then typed `.md`) that would move where
+      // the prompt places the sent one refuses the send.
+      mockDispatchAppAdvisorChatMessage.mockClear();
+      await expect(
+        getHandler(IPC_CHANNELS.chatSendMessage)(
+          { sender: { id: 8 } },
+          {
+            ...send,
+            projectId: 'app-advisor',
+            worktreeId: 'advisor-entry',
+            userMessageId: 'remote-bot-moved-mention',
+            text: 'See @notes.md and @notes.md',
+            fileReferences: [
+              {
+                displayPath: 'notes',
+                file: { fileRootId: 'app-advisor', relativePath: 'notes' },
+              },
+              {
+                displayPath: 'notes.md',
+                file: { fileRootId: 'app-advisor', relativePath: 'notes.md' },
+              },
+            ],
+          },
+        ),
+      ).rejects.toThrow();
+      expect(mockDispatchAppAdvisorChatMessage).not.toHaveBeenCalled();
+      // The same send retried after it was accepted is answered from its
+      // receipt, though its mention would now be refused.
+      mockHasMutation.mockImplementation((_scope, mutationId) =>
+        Promise.resolve(
+          mutationId === 'chat:remote-bot-moved-mention:accepted',
+        ),
+      );
+      mockRepairAcceptedUserPrompt.mockClear();
+      try {
+        await expect(
+          getHandler(IPC_CHANNELS.chatSendMessage)(
+            { sender: { id: 8 } },
+            {
+              ...send,
+              projectId: 'app-advisor',
+              worktreeId: 'advisor-entry',
+              userMessageId: 'remote-bot-moved-mention',
+              text: 'See @notes.md and @notes.md',
+              fileReferences: [
+                {
+                  displayPath: 'notes',
+                  file: { fileRootId: 'app-advisor', relativePath: 'notes' },
+                },
+                {
+                  displayPath: 'notes.md',
+                  file: { fileRootId: 'app-advisor', relativePath: 'notes.md' },
+                },
+              ],
+            },
+          ),
+        ).resolves.toEqual({ disposition: 'already_accepted' });
+        expect(mockDispatchAppAdvisorChatMessage).not.toHaveBeenCalled();
+        expect(mockRepairAcceptedUserPrompt).toHaveBeenCalledTimes(1);
+        // A retry sent while the original was still in flight: the original
+        // is accepted while the retry reads its roots, so the receipt is read
+        // only once the retry's mention fails.
+        let accepted = false;
+        mockHasMutation.mockImplementation((_scope, mutationId) =>
+          Promise.resolve(
+            accepted && mutationId === 'chat:remote-bot-in-flight:accepted',
+          ),
+        );
+        queryFileTreeRootsForLegacyIpc.mockImplementationOnce((...args) => {
+          accepted = true;
+          return readRoots(...args);
+        });
+        mockRepairAcceptedUserPrompt.mockClear();
+        await expect(
+          getHandler(IPC_CHANNELS.chatSendMessage)(
+            { sender: { id: 8 } },
+            {
+              ...send,
+              projectId: 'app-advisor',
+              worktreeId: 'advisor-entry',
+              userMessageId: 'remote-bot-in-flight',
+              text: 'See @notes.md and @notes.md',
+              fileReferences: [
+                {
+                  displayPath: 'notes',
+                  file: { fileRootId: 'app-advisor', relativePath: 'notes' },
+                },
+                {
+                  displayPath: 'notes.md',
+                  file: { fileRootId: 'app-advisor', relativePath: 'notes.md' },
+                },
+              ],
+            },
+          ),
+        ).resolves.toEqual({ disposition: 'already_accepted' });
+        expect(mockDispatchAppAdvisorChatMessage).not.toHaveBeenCalled();
+        expect(mockRepairAcceptedUserPrompt).toHaveBeenCalledTimes(1);
+        // A retry whose mention is malformed or unsafe is refused even once
+        // its original was accepted: only what resolution finds may replay.
+        mockHasMutation.mockResolvedValue(true);
+        for (const [index, mention] of [
+          { displayPath: 'notes.md', repoName: 42 },
+          {
+            displayPath: 'notes.md',
+            file: { fileRootId: 'app-advisor', relativePath: '../outside' },
+          },
+        ].entries()) {
+          mockDispatchAppAdvisorChatMessage.mockClear();
+          mockRepairAcceptedUserPrompt.mockClear();
+          const refused: unknown = await Promise.resolve(
+            getHandler(IPC_CHANNELS.chatSendMessage)(
+              { sender: { id: 8 } },
+              {
+                ...send,
+                projectId: 'app-advisor',
+                worktreeId: 'advisor-entry',
+                userMessageId: `remote-bot-malformed-retry-${String(index)}`,
+                fileReferences: [
+                  {
+                    file: {
+                      fileRootId: 'app-advisor',
+                      relativePath: 'notes.md',
+                    },
+                    ...mention,
+                  },
+                ],
+              },
+            ),
+          ).then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+          expect(readErrorClassification(refused)?.code).toBe(
+            'input.not_accepted',
+          );
+          expect(mockDispatchAppAdvisorChatMessage).not.toHaveBeenCalled();
+          expect(mockRepairAcceptedUserPrompt).not.toHaveBeenCalled();
+        }
+      } finally {
+        mockHasMutation.mockResolvedValue(false);
+      }
+      // chat:command's caps hold here too, before any roots are read: more
+      // than 1,000 references, or a request over 1 MiB as sent, each field
+      // within its own bound (a text of 3-byte characters).
+      const looked = queryFileTreeRootsForLegacyIpc.mock.calls.length;
+      const mention = (displayPath: string): Record<string, unknown> => ({
+        displayPath,
+        file: { fileRootId: 'app-advisor', relativePath: 'notes.md' },
+      });
+      for (const [index, [fileReferences, text, refusal]] of (
+        [
+          [
+            Array.from({ length: 1_001 }, () => mention('notes.md')),
+            send.text,
+            /too many entries/,
+          ],
+          [[mention('notes.md')], '界'.repeat(350_000), /payload-size limit/],
+        ] as const
+      ).entries()) {
+        mockDispatchAppAdvisorChatMessage.mockClear();
+        await expect(
+          getHandler(IPC_CHANNELS.chatSendMessage)(
+            { sender: { id: 8 } },
+            {
+              ...send,
+              projectId: 'app-advisor',
+              worktreeId: 'advisor-entry',
+              userMessageId: `remote-bot-over-cap-${String(index)}`,
+              text,
+              fileReferences,
+            },
+          ),
+        ).rejects.toThrow(refusal);
+        expect(mockDispatchAppAdvisorChatMessage).not.toHaveBeenCalled();
+        expect(queryFileTreeRootsForLegacyIpc).toHaveBeenCalledTimes(looked);
+      }
+      // The cap measures the request as sent: exactly 1 MiB with no
+      // initiationSource, which the host adds, is admitted.
+      const atCap: Record<string, unknown> = {
+        ...send,
+        projectId: 'app-advisor',
+        worktreeId: 'advisor-entry',
+        userMessageId: 'remote-bot-at-cap',
+        text: '',
+        fileReferences: [mention('notes.md')],
+      };
+      atCap.text = 'a'.repeat(
+        1024 * 1024 - Buffer.byteLength(JSON.stringify(atCap), 'utf8'),
+      );
+      expect(Buffer.byteLength(JSON.stringify(atCap), 'utf8')).toBe(
+        1024 * 1024,
+      );
+      // Admitted past the cap: its roots are read and the send is handed on.
+      await expect(
+        getHandler(IPC_CHANNELS.chatSendMessage)({ sender: { id: 8 } }, atCap),
+      ).resolves.toMatchObject({ disposition: 'dispatched' });
+      expect(queryFileTreeRootsForLegacyIpc).toHaveBeenCalledTimes(looked + 1);
+    } finally {
+      // Back to the suite's handlers, with no runtime.
+      registerChatHandlers(makeWindowAccessors());
+      entries.mockRestore();
+      mockRemoteSenders.delete(8);
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   it("decides another device's send once, before anything else (CAN-8210)", async () => {
     const startedTab = (
       model: string,
@@ -3610,6 +4154,64 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
       mockRemoteSenders.delete(8);
       mockRemoteSenders.delete(9);
       mockSendRefusalReaders.delete(8);
+    }
+  });
+
+  it('refuses Resume in a retired plan chat before reading its settings', async () => {
+    const chatService = await import('../services/chat-service');
+    const readTab = jest
+      .spyOn(chatService, 'buildExistingTabDispatchOptions')
+      .mockResolvedValue({});
+    const request = { ...send, projectId: PLAN_EXPLORE_CHAT_PROJECT_ID };
+    const resume = getStoppedTurnResumeService();
+    try {
+      resume.completeOffer(
+        request,
+        resume.beginOffer(request, request.userMessageId),
+      );
+      await expect(
+        getHandler(IPC_CHANNELS.chatResumeStoppedTurn)({}, request),
+      ).rejects.toThrow(RETIRED_PLAN_CHAT_MESSAGE);
+      expect(readTab).not.toHaveBeenCalled();
+    } finally {
+      readTab.mockRestore();
+    }
+  });
+
+  // CAN-9965: only a prompt reported as handed over ends with its session.
+  it('Resume reports its prompt as handed to the session, and releases it when the dispatch fails', async () => {
+    const chatService = await import('../services/chat-service');
+    const readTab = jest
+      .spyOn(chatService, 'buildExistingTabDispatchOptions')
+      .mockResolvedValue({});
+    const dispatch = jest
+      .spyOn(chatService, 'resumeStoppedWorktreeChatTurn')
+      .mockResolvedValue(undefined);
+    const release = jest.fn();
+    const handedOff = jest.fn();
+    const admit = jest
+      .spyOn(getChatQueueService(), 'admitDirectDispatch')
+      .mockResolvedValue({ authorization: undefined, release, handedOff });
+    const resumeService = getStoppedTurnResumeService();
+    const resume = async (): Promise<void> => {
+      resumeService.completeOffer(
+        send,
+        resumeService.beginOffer(send, send.userMessageId),
+      );
+      await getHandler(IPC_CHANNELS.chatResumeStoppedTurn)({}, send);
+    };
+    try {
+      await resume();
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(handedOff).toHaveBeenCalledTimes(1);
+      expect(release).not.toHaveBeenCalled();
+
+      dispatch.mockRejectedValueOnce(new Error('No session.'));
+      await resume();
+      expect(handedOff).toHaveBeenCalledTimes(1);
+      expect(release).toHaveBeenCalledTimes(1);
+    } finally {
+      for (const spy of [readTab, dispatch, admit]) spy.mockRestore();
     }
   });
 
@@ -3859,6 +4461,28 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
     }
   });
 
+  it('refuses a send with the Cowork root check refusal before anything runs (CAN-9324)', async () => {
+    // The live send checks its Cowork root before the scope, the queue or a
+    // session; workspace-index-integrity pins that the check refuses a
+    // damaged workspace.
+    const refused = coworkSettingsUnavailable();
+    mockAssertCoworkChatRootPresent.mockRejectedValueOnce(refused);
+    const submit = jest.spyOn(getChatQueueService(), 'submit');
+    await expect(
+      getHandler(IPC_CHANNELS.chatSendMessage)(
+        { sender: { id: 1 } },
+        { ...send, userMessageId: 'composer-root-refused' },
+      ),
+    ).rejects.toBe(refused);
+    expect(mockAssertCoworkChatRootPresent).toHaveBeenCalledWith(
+      send.projectId,
+      send.worktreeId,
+    );
+    expect(mockHoldLocalSendForWorktreeSetup).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
+    expect(mockedGetOrCreateSession).not.toHaveBeenCalled();
+  });
+
   it('rejects caller-supplied forged or non-iterable consolidatedWatcherUserMessageIds on chat:send-message (CAN-7877)', async () => {
     mockOneWindowSenders.set(80, () => true);
     const submit = jest.spyOn(getChatQueueService(), 'submit');
@@ -4101,9 +4725,179 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
     }
   });
 
+  it('reads readiness through ollama:test-connection without sending a turn (CAN-8293)', async () => {
+    const fetchProbe = jest.spyOn(globalThis, 'fetch');
+    const probePort = 11435;
+    try {
+      registerOllamaHandlers(() => null);
+      const probe = getHandler(IPC_CHANNELS.ollamaTestConnection);
+      const event = { sender: { id: 89 } };
+      fetchProbe
+        .mockResolvedValueOnce(Response.json({ version: '0.14.1' }))
+        .mockResolvedValueOnce(Response.json({ models: [] }))
+        .mockResolvedValueOnce(Response.json({ version: '0.14.1' }))
+        .mockResolvedValueOnce(Response.json({ models: [{}] }))
+        .mockRejectedValueOnce(new Error('Server unreachable'));
+
+      const request = {
+        port: probePort,
+        background: true,
+        includeInstalledModels: true,
+      };
+      await expect(probe(event, request)).resolves.toMatchObject({
+        ok: true,
+        port: probePort,
+        installedModelIds: [],
+      });
+      const missingInventory: unknown = await probe(event, request);
+      expect(missingInventory).toMatchObject({ ok: true, port: probePort });
+      expect(missingInventory).not.toHaveProperty('installedModelIds');
+      await expect(probe(event, request)).resolves.toMatchObject({
+        ok: false,
+        port: probePort,
+      });
+      expect(fetchProbe.mock.calls.map(([url]) => url)).toEqual([
+        'http://127.0.0.1:11435/api/version',
+        'http://127.0.0.1:11435/api/tags',
+        'http://127.0.0.1:11435/api/version',
+        'http://127.0.0.1:11435/api/tags',
+        'http://127.0.0.1:11435/api/version',
+      ]);
+      expect(mockedGetOrCreateSession).not.toHaveBeenCalled();
+    } finally {
+      fetchProbe.mockRestore();
+    }
+  });
+
+  it('routes ollama:delete-model and ollama:install to the daemon, and ends sessions only on its providerModelsChanged (CAN-9905)', async () => {
+    const sessions = await import('@canopy/core-runtime/node/agent/session');
+    // The mocked session module stands in for the runtime here and has no
+    // per-model teardown of its own.
+    const runtime = sessions.agentSessionRuntime() as {
+      destroySessionsByModel?: (model: string) => Promise<void>;
+    };
+    const ownByModel = runtime.destroySessionsByModel;
+    const byModel = jest
+      .fn<Promise<void>, [string]>()
+      .mockResolvedValue(undefined);
+    runtime.destroySessionsByModel = byModel;
+    const byProvider = jest
+      .spyOn(sessions, 'destroySessionsByProvider')
+      .mockResolvedValue(undefined);
+    const fetchProbe = jest
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('connect ECONNREFUSED'));
+    try {
+      registerOllamaHandlers(() => null);
+      await getOllamaService().getState();
+      mockOllamaDaemon.calls.length = 0;
+      mockReadPreferencesFile.mockClear();
+      const remove = getHandler(IPC_CHANNELS.ollamaDeleteModel);
+
+      mockOllamaDaemon.usages = ['Settings → Models → Git writing'];
+      await expect(
+        remove({ sender: { id: 89 } }, { model: 'llama3:8b' }),
+      ).resolves.toEqual({
+        ok: false,
+        blockedByPreferences: ['Settings → Models → Git writing'],
+      });
+      expect(mockOllamaDaemon.calls).toContain('core.ollama.model.remove');
+      expect(mockReadPreferencesFile).not.toHaveBeenCalled();
+      expect(byModel).not.toHaveBeenCalled();
+
+      // Main ends sessions only when the daemon says the models changed.
+      mockOllamaDaemon.usages = [];
+      await expect(
+        remove({ sender: { id: 89 } }, { model: 'qwen3:4b' }),
+      ).rejects.toThrow();
+      expect(byModel).not.toHaveBeenCalled();
+      mockOllamaDaemon.onItem?.({
+        kind: 'providerModelsChanged',
+        removedModel: 'qwen3:4b',
+      });
+      await Promise.resolve();
+      expect(byModel).toHaveBeenCalledWith('ollama-qwen3:4b');
+      expect(byProvider).not.toHaveBeenCalled();
+
+      mockOllamaDaemon.calls.length = 0;
+      await Promise.resolve(
+        getHandler(IPC_CHANNELS.ollamaInstall)({ sender: { id: 89 } }),
+      ).catch(() => undefined);
+      expect(mockOllamaDaemon.calls).toContain('core.ollama.install');
+      expect(byProvider).not.toHaveBeenCalled();
+      mockOllamaDaemon.onItem?.({ kind: 'providerModelsChanged' });
+      await Promise.resolve();
+      expect(byProvider).toHaveBeenCalledWith('ollama');
+      expect(byModel).toHaveBeenCalledTimes(1);
+    } finally {
+      // getState()'s snapshot reported no installed models, and main's
+      // mirror replaced the registry with that.
+      initOllamaModels(SEEDED_OLLAMA_MODELS);
+      mockOllamaDaemon.usages = [];
+      fetchProbe.mockRestore();
+      if (ownByModel) runtime.destroySessionsByModel = ownByModel;
+      else delete runtime.destroySessionsByModel;
+      byProvider.mockRestore();
+    }
+  });
+
+  it.each([
+    ['claude-haiku-4-5-20251001', 'claude', 'fallback notice'],
+    ['ollama-local-model', 'ollama', 'fallback notice'],
+    ['ollama-local-model', 'ollama', 'explicit pick'],
+  ] as const)(
+    'sends a model-less first prompt on %s (%s, %s) (CAN-8293)',
+    async (model, providerType, selection) => {
+      const resolveWorktree = await import('../lib/resolve-worktree');
+      const { sendWorktreeChatMessage } =
+        await import('../services/chat-service');
+      const resolveTarget = jest
+        .spyOn(resolveWorktree, 'resolveWorktreeTargetIds')
+        .mockReturnValue({
+          projectId: send.projectId,
+          worktreeId: send.worktreeId,
+        });
+      mockReadChatTabsFile.mockResolvedValue({
+        version: 1,
+        activeTabId: send.chatId,
+        tabs: [
+          {
+            id: send.chatId,
+            title: 'Chat',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            model,
+            providerType,
+            modelExplicitlyChosen: selection === 'explicit pick',
+            messages:
+              selection === 'fallback notice'
+                ? [
+                    {
+                      id: 'fallback-notice',
+                      role: 'system',
+                      timestamp: 42,
+                      blocks: [{ type: 'text', text: `Switched to ${model}.` }],
+                    },
+                  ]
+                : [],
+          },
+        ],
+      });
+      try {
+        await sendWorktreeChatMessage(send, { getWindow: () => null });
+        expect(mockedGetOrCreateSession).toHaveBeenCalledTimes(1);
+        expect(mockedGetOrCreateSession.mock.calls[0]?.[0]).toMatchObject({
+          model,
+          providerType,
+        });
+      } finally {
+        resolveTarget.mockRestore();
+      }
+    },
+  );
+
   it("saves a turn's instruction snapshot on the host, with no window to write it back (CAN-9225)", async () => {
     const resolveWorktree = await import('../lib/resolve-worktree');
-    const sessions = await import('../agents/session-manager');
+    const sessions = await import('@canopy/core-runtime/node/agent/session');
     const { sendWorktreeChatMessage } =
       await import('../services/chat-service');
     const resolveTargetSpy = jest
@@ -4164,7 +4958,7 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
 
   it('saves and publishes the snapshot of a lane fallback that runs another provider than the chat (CAN-9225)', async () => {
     const resolveWorktree = await import('../lib/resolve-worktree');
-    const sessions = await import('../agents/session-manager');
+    const sessions = await import('@canopy/core-runtime/node/agent/session');
     const { sendWorktreeChatMessage } =
       await import('../services/chat-service');
     const resolveTargetSpy = jest
@@ -4228,7 +5022,7 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
 
   it('publishes and saves no snapshot when the chat switched provider before the save (CAN-9225)', async () => {
     const resolveWorktree = await import('../lib/resolve-worktree');
-    const sessions = await import('../agents/session-manager');
+    const sessions = await import('@canopy/core-runtime/node/agent/session');
     const { sendWorktreeChatMessage } =
       await import('../services/chat-service');
     const resolveTargetSpy = jest
@@ -4583,6 +5377,28 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
         userMessageId: implementation.userMessageId,
         text: implementation.text,
       });
+
+      // The terminal has the prompt from here on: a later save that fails
+      // neither rejects the send nor lets it read as unsent (CAN-9973).
+      const accepted = jest.fn();
+      mockIngestProviderEvent.mockRejectedValueOnce(new Error('disk full'));
+      await expect(
+        sendWorktreeChatMessage(
+          {
+            ...implementation,
+            userMessageId: 'resumed',
+            initiationSource: 'automation',
+            autoResume: {
+              resumesUserMessageId: 'implement-plan',
+              reason: 'usage_limit',
+              resendsUserMessage: false,
+            },
+          },
+          { getWindow: () => null, onTurnAccepted: accepted },
+        ),
+      ).resolves.toEqual({ ok: true, chatId: send.chatId });
+      expect(accepted).toHaveBeenCalledTimes(1);
+      expect(typed()).toBe(2);
     } finally {
       tuiModeSpy.mockRestore();
       resolveTargetSpy.mockRestore();
@@ -5831,6 +6647,412 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
     }
   });
 
+  it('CAN-9964: a Cowork send already handed off never fails on a later write, and its acceptance lands before output', async () => {
+    const order: string[] = [];
+    let onEvent: ((data: unknown) => void | Promise<void>) | undefined;
+    const sendMessage = jest.fn(() => order.push('send'));
+    mockedGetOrCreateSession.mockImplementationOnce((_opts, handler) => {
+      onEvent = handler;
+      return Promise.resolve({ ...makeMockSession(), sendMessage });
+    });
+    let failures = 1;
+    mockIngestProviderEvent.mockImplementation((input) => {
+      if (input.mutationId?.endsWith(':accepted')) {
+        if (failures-- > 0) return Promise.reject(new Error('disk full'));
+        order.push('accepted');
+      } else if (input.mutationId?.includes(':provider:')) order.push('output');
+      return Promise.resolve(true);
+    });
+    try {
+      await expect(
+        getHandler(IPC_CHANNELS.chatSendMessage)(
+          { sender: { id: 1 } },
+          {
+            ...send,
+            projectId: 'cowork-default',
+            userMessageId: 'cowork-local-handoff',
+            text: 'Cowork local send',
+          },
+        ),
+      ).resolves.toEqual({ disposition: 'dispatched' });
+      await onEvent?.({
+        type: 'assistant',
+        message: {
+          id: 'assistant-1',
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Delivered' }],
+        },
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(order).toEqual(['send', 'accepted', 'output']);
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+    } finally {
+      mockIngestProviderEvent.mockResolvedValue(true);
+    }
+  });
+
+  it.each(['worktree', 'cowork'])(
+    'CAN-9961: a %s send whose session a policy change retired goes once, to a new session with its settings',
+    async (kind) => {
+      const resolveWorktree = await import('../lib/resolve-worktree');
+      const { sendWorktreeChatMessage } =
+        await import('../services/chat-service');
+      const runtime = await import('@canopy/core-runtime/node/agent/session');
+      const resolveTargetSpy = jest
+        .spyOn(resolveWorktree, 'resolveWorktreeTargetIds')
+        .mockReturnValue({
+          projectId: send.projectId,
+          worktreeId: send.worktreeId,
+        });
+      mockReadChatTabsFile.mockResolvedValue({
+        version: 1,
+        activeTabId: send.chatId,
+        tabs: [
+          {
+            id: send.chatId,
+            title: 'Chat',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            messages: [],
+            kind: 'chat',
+          },
+        ],
+      });
+      const sendOnRetired = jest.fn();
+      const sendOnFresh = jest.fn();
+      // Every setting the retired session got, the new one gets too.
+      const settings: { retired: string[]; fresh: string[] } = {
+        retired: [],
+        fresh: [],
+      };
+      const sessionRecording = (
+        name: keyof typeof settings,
+        sendMessage: jest.Mock,
+      ): AgentSession => {
+        const record = (setting: string) => (): Promise<void> => {
+          settings[name].push(setting);
+          return Promise.resolve();
+        };
+        return {
+          ...makeMockSession(),
+          sendMessage,
+          setPlanMode: record('plan'),
+          setApprovalMode: record('approval'),
+          setRtkEnabled: record('rtk'),
+          setThinkingLevel: record('thinking'),
+          setContextWindow: record('context'),
+        };
+      };
+      mockedGetOrCreateSession
+        .mockImplementationOnce(() =>
+          Promise.resolve(sessionRecording('retired', sendOnRetired)),
+        )
+        .mockImplementationOnce(() =>
+          Promise.resolve(sessionRecording('fresh', sendOnFresh)),
+        );
+      // The refresh lands once the first session exists, and is over once the
+      // second one does.
+      const awaits = jest
+        .spyOn(runtime.agentSessionRuntime(), 'chatSessionAwaitsNewRoute')
+        .mockImplementation(() => settings.fresh.length === 0);
+      startChatTurnMock.mockClear();
+      try {
+        const request = {
+          ...send,
+          userMessageId: `retired-session-${kind}`,
+          text: 'Follow the new policy',
+        };
+        if (kind === 'worktree')
+          await sendWorktreeChatMessage(request, { getWindow: () => null });
+        else
+          await getHandler(IPC_CHANNELS.chatSendMessage)(
+            { sender: { id: 1 } },
+            { ...request, projectId: 'cowork-default' },
+          );
+        expect(sendOnRetired).not.toHaveBeenCalled();
+        expect(sendOnFresh).toHaveBeenCalledTimes(1);
+        expect(settings.fresh).toContain('approval');
+        expect(settings.fresh).toEqual(settings.retired);
+        // The worktree turn's record starts before the session is ready, so it
+        // starts again for the session that ran it. A Cowork turn's starts at
+        // the send.
+        expect(startChatTurnMock).toHaveBeenCalledTimes(
+          kind === 'worktree' ? 2 : 1,
+        );
+      } finally {
+        awaits.mockRestore();
+        resolveTargetSpy.mockRestore();
+      }
+    },
+  );
+
+  it.each(['app-advisor', 'cowork-default', PIPELINE_EDITOR_PROJECT_ID])(
+    'CAN-9964: a queued send to %s reports its hand-off as it happens, so a later failure never reads as unsent',
+    async (projectId) => {
+      const { dispatchHostQueuedWorktreeChatMessage } =
+        await import('../services/chat-service');
+      registerChatHandlers(makeWindowAccessors());
+      const order: string[] = [];
+      const later = new Error('A later step failed.');
+      const handOffThenFail = (_request: unknown, options: unknown) => {
+        order.push('send');
+        (options as { onTurnAccepted?: () => void }).onTurnAccepted?.();
+        order.push('failure');
+        return Promise.reject(later);
+      };
+      if (projectId === 'app-advisor')
+        mockDispatchAppAdvisorChatMessage.mockImplementationOnce(
+          handOffThenFail,
+        );
+      else if (projectId === PIPELINE_EDITOR_PROJECT_ID)
+        mockDispatchPipelineEditorChatMessage.mockImplementationOnce(
+          handOffThenFail,
+        );
+      else
+        mockedGetOrCreateSession.mockImplementationOnce(() =>
+          Promise.resolve({
+            ...makeMockSession(),
+            sendMessage: jest.fn(() => order.push('send')),
+            // Read right after the hand-off.
+            isDisposed: () => {
+              if (!order.includes('send')) return false;
+              order.push('failure');
+              throw later;
+            },
+          }),
+        );
+      await expect(
+        dispatchHostQueuedWorktreeChatMessage(
+          {
+            ...send,
+            projectId,
+            worktreeId:
+              projectId === PIPELINE_EDITOR_PROJECT_ID
+                ? 'wf-cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+                : send.worktreeId,
+            userMessageId: 'reported-handoff',
+          },
+          'desktop',
+          true,
+          undefined,
+          {
+            reportHandoff: (handedOff) =>
+              order.push(handedOff ? 'handed off' : 'not sent'),
+          },
+        ),
+      ).rejects.toThrow(later.message);
+      expect(order).toEqual(['send', 'handed off', 'failure']);
+    },
+  );
+
+  it.each([
+    ['an unguarded portal send', ['portal-own']],
+    ['a consolidated watcher send', ['watcher-first', 'portal-own']],
+  ])(
+    'CAN-9964: %s retries each accepted write that failed before its output',
+    async (kind, receipts) => {
+      const resolveWorktree = await import('../lib/resolve-worktree');
+      const { dispatchHostQueuedWorktreeChatMessage, sendWorktreeChatMessage } =
+        await import('../services/chat-service');
+      const resolveTargetSpy = jest
+        .spyOn(resolveWorktree, 'resolveWorktreeTargetIds')
+        .mockReturnValue({
+          projectId: send.projectId,
+          worktreeId: send.worktreeId,
+        });
+      mockReadChatTabsFile.mockResolvedValue({
+        version: 1,
+        activeTabId: send.chatId,
+        tabs: [
+          {
+            id: send.chatId,
+            title: 'Chat',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            messages: [],
+            kind: 'chat',
+          },
+        ],
+      });
+      let onEvent: ((data: unknown) => void | Promise<void>) | undefined;
+      const sendMessage = jest.fn();
+      mockedGetOrCreateSession.mockImplementationOnce((_opts, handler) => {
+        onEvent = handler;
+        return Promise.resolve({ ...makeMockSession(), sendMessage });
+      });
+      const failed = new Set<string>();
+      const order: string[] = [];
+      mockIngestProviderEvent.mockImplementation((input) => {
+        const id = input.mutationId?.split(':')[1] ?? '';
+        if (input.mutationId?.endsWith(':accepted')) {
+          if (!failed.has(id)) {
+            failed.add(id);
+            return Promise.reject(new Error('disk full'));
+          }
+          order.push(id);
+        } else if (input.mutationId?.includes(':provider:'))
+          order.push('output');
+        return Promise.resolve(true);
+      });
+      const request = { ...send, userMessageId: 'portal-own' };
+      try {
+        await (kind === 'an unguarded portal send'
+          ? sendWorktreeChatMessage(request, { getWindow: () => null })
+          : dispatchHostQueuedWorktreeChatMessage(
+              {
+                ...request,
+                consolidatedWatcherUserMessageIds: receipts,
+              },
+              'desktop',
+              true,
+            ));
+        expect(sendMessage).toHaveBeenCalledTimes(1);
+        expect(order).toEqual([]);
+        await onEvent?.({
+          type: 'assistant',
+          message: {
+            id: 'assistant-1',
+            role: 'assistant',
+            content: [{ type: 'text', text: 'Delivered' }],
+          },
+        });
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(order).toEqual([...receipts, 'output']);
+      } finally {
+        mockIngestProviderEvent.mockResolvedValue(true);
+        mockReadChatTabsFile.mockReset();
+        resolveTargetSpy.mockRestore();
+      }
+    },
+  );
+
+  it.each(['app-advisor', 'proj'])(
+    'CAN-9973: a save that fails after the hand-off never fails a %s send, and is tried again',
+    async (projectId) => {
+      const resolveWorktree = await import('../lib/resolve-worktree');
+      const { sendWorktreeChatMessage } =
+        await import('../services/chat-service');
+      const isBot = projectId === 'app-advisor';
+      const target = { projectId, worktreeId: send.worktreeId };
+      const resolveTargetSpy = jest
+        .spyOn(resolveWorktree, 'resolveWorktreeTargetIds')
+        .mockReturnValue(target);
+      let file: ChatTabsFile = {
+        version: 1,
+        activeTabId: send.chatId,
+        tabs: [
+          {
+            id: send.chatId,
+            title: 'Chat',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            messages: [],
+            kind: 'chat',
+            ...(isBot
+              ? { pendingSystemInstructions: [{ id: 'handoff', text: 'Read' }] }
+              : {
+                  providerType: 'claude' as const,
+                  sdkSessionId: 'source-session',
+                  claudeForkSessionOnNextSend: true,
+                }),
+          },
+        ],
+      };
+      mockReadChatTabsFile.mockImplementation(() => Promise.resolve(file));
+      const write = mockWriteChatTabsFile.getMockImplementation();
+      let failures = 2;
+      mockWriteChatTabsFile.mockImplementation((_project, _worktree, next) => {
+        const [saved] = next.tabs;
+        const consumes = isBot
+          ? saved?.pendingSystemInstructions === undefined
+          : saved?.claudeForkSessionOnNextSend === undefined;
+        if (consumes && failures > 0) {
+          failures -= 1;
+          return Promise.reject(new Error('disk full'));
+        }
+        file = next;
+        return Promise.resolve();
+      });
+      let onEvent: ((data: unknown) => void | Promise<void>) | undefined;
+      const init = {
+        type: 'system',
+        subtype: 'init',
+        session_id: 'child-session',
+      };
+      if (isBot)
+        mockDispatchAppAdvisorChatMessage.mockImplementationOnce(
+          (_request: unknown, options: unknown) => {
+            (options as { onTurnAccepted?: () => void }).onTurnAccepted?.();
+            return Promise.resolve();
+          },
+        );
+      else
+        mockedGetOrCreateSession.mockImplementationOnce((_opts, handler) => {
+          onEvent = handler;
+          // The provider names its new session before the send returns.
+          return Promise.resolve(handler(init)).then(() => makeMockSession());
+        });
+      const workEntries = isBot
+        ? jest
+            .spyOn(
+              await import('../lib/cowork-work-entries'),
+              'listWorkEntryIds',
+            )
+            .mockResolvedValue([send.worktreeId])
+        : undefined;
+      const accepted = jest.fn();
+      try {
+        await expect(
+          sendWorktreeChatMessage(
+            { ...send, ...target, userMessageId: `late-save-${projectId}` },
+            {
+              getWindow: () => null,
+              queueDispatch: {},
+              appAdvisorSurfaces: {
+                getMainWindow: () => null,
+                getAppAdvisorWindow: () => null,
+                openAppAdvisorWindow: jest.fn(),
+                ensureAppAdvisorWindow: jest.fn(),
+              },
+              onTurnAccepted: accepted,
+            },
+          ),
+        ).resolves.toMatchObject({ ok: true });
+        expect(accepted).toHaveBeenCalledTimes(1);
+        for (let attempt = 0; attempt < 60 && failures > 0; attempt += 1) {
+          await onEvent?.({
+            type: 'assistant',
+            message: {
+              id: `output-${attempt}`,
+              role: 'assistant',
+              content: [],
+            },
+          });
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        for (
+          let attempt = 0;
+          attempt < 60 &&
+          (file.tabs[0]?.pendingSystemInstructions !== undefined ||
+            file.tabs[0]?.claudeForkSessionOnNextSend !== undefined);
+          attempt += 1
+        ) {
+          await onEvent?.({
+            type: 'assistant',
+            message: { id: `later-${attempt}`, role: 'assistant', content: [] },
+          });
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        expect(failures).toBe(0);
+        expect(file.tabs[0]).not.toHaveProperty('pendingSystemInstructions');
+        expect(file.tabs[0]).not.toHaveProperty('claudeForkSessionOnNextSend');
+        if (!isBot) expect(file.tabs[0]?.sdkSessionId).toBe('child-session');
+      } finally {
+        workEntries?.mockRestore();
+        if (write) mockWriteChatTabsFile.mockImplementation(write);
+        mockReadChatTabsFile.mockReset();
+        resolveTargetSpy.mockRestore();
+      }
+    },
+  );
+
   it('completes the audit turn and discards the diff baseline on pre-acceptance pairing-guard rejection (CAN-7877)', async () => {
     const resolveWorktree = await import('../lib/resolve-worktree');
     const { sendWorktreeChatMessage } =
@@ -6043,19 +7265,50 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
       durable.add(input.mutationId);
       return Promise.resolve(true);
     });
-    const authorization = (): AuthorizedChatDispatch => ({
-      authorizationToken: Symbol('authorization'),
-      scope: {
-        projectId: send.projectId,
-        worktreeId: send.worktreeId,
-        chatId: send.chatId,
+    // Each dispatch carries a capability issued for its own installed owner,
+    // as the queue issues one; the dispatch reads its authority again later.
+    const { getChatDispatchAuthorization } = jest.requireActual<
+      typeof ChatDispatchAuthorizationModule
+    >('../services/chat-dispatch-authorization');
+    const chatTurnOwnership = await import('../services/chat-turn-ownership');
+    const { initialChatTurnState, serializeChatTurnState } =
+      await import('@canopy/agent-transcript/turn');
+    const idleTurnState = serializeChatTurnState(initialChatTurnState());
+    const ownership = chatTurnOwnership.getChatTurnOwnership();
+    const unbindOwnership = ownership.bind(
+      {
+        getTurnState: () => idleTurnState,
+        onTurnStateChange: () => () => undefined,
+        onTurnStateCommitted: () => () => undefined,
       },
-      dispatchOwner: Symbol('dispatch-owner'),
-      userMessageId,
-      operationEpoch: 0,
-      kind: 'ordinary',
-      canDispatch: () => true,
-    });
+      () => Promise.resolve(idleTurnState),
+    );
+    const scope = {
+      projectId: send.projectId,
+      worktreeId: send.worktreeId,
+      chatId: send.chatId,
+    };
+    await ownership.hydrate(scope);
+    ownership.markBackgroundFresh(scope);
+    let installed: { token: symbol; operationEpoch: number } | undefined;
+    const authorization = (): AuthorizedChatDispatch => {
+      if (installed)
+        ownership.removeDispatchOwner(
+          scope,
+          installed.token,
+          installed.operationEpoch,
+        );
+      const record = ownership.registerDispatchOwner(scope, {
+        token: Symbol('dispatch-owner'),
+        userMessageId,
+      });
+      installed = record;
+      return getChatDispatchAuthorization().issue(
+        scope,
+        { ...record, kind: 'dispatch', userMessageId },
+        () => true,
+      );
+    };
     const promptAnnouncements = (): number =>
       mockedSendToWindow.mock.calls.filter(
         ([, , payload]) =>
@@ -6091,6 +7344,8 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
     } finally {
       mockIngestProviderEvent.mockResolvedValue(true);
       mockHasMutation.mockResolvedValue(false);
+      unbindOwnership();
+      ownership.resetScopesForTests();
     }
   });
 
@@ -6137,7 +7392,8 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
 
   it('rejects a revoked guarded send instead of parking it into the queue when a concurrent wake starts (CAN-7877)', async () => {
     const chatTurnOwnership = await import('../services/chat-turn-ownership');
-    const sessionEventRouter = await import('../agents/session-event-router');
+    const sessionEventRouter =
+      await import('@canopy/core-runtime/node/agent/session');
     const { initialChatTurnState, reduceChatTurn, serializeChatTurnState } =
       await import('@canopy/agent-transcript/turn');
     const queue = getChatQueueService();
@@ -6376,9 +7632,282 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
     }
   });
 
+  // CAN-9909 R2-5: the dispatch's authority is read again after preparation's
+  // awaits, not only when it starts. A newer owner or service for the same
+  // message, a Stop or a lost pairing sends nothing and releases nothing of
+  // the replacement's; only a wake under current authority parks, once.
+  it('superseding the dispatch during preparation sends nothing (CAN-9909 R2-5)', async () => {
+    const chatTurnOwnership = await import('../services/chat-turn-ownership');
+    const sessionEventRouter =
+      await import('@canopy/core-runtime/node/agent/session');
+    const { initialChatTurnState, reduceChatTurn, serializeChatTurnState } =
+      await import('@canopy/agent-transcript/turn');
+    const queue = getChatQueueService();
+    // Each row sends in its own chat, so one row's park leaves the next alone.
+    let scope = {
+      projectId: send.projectId,
+      worktreeId: send.worktreeId,
+      chatId: send.chatId,
+    };
+    const idleTurnState = serializeChatTurnState(initialChatTurnState());
+    let currentTurnState = idleTurnState;
+    let emitTurnStateChange:
+      | ((change: {
+          scope: typeof scope;
+          state: typeof idleTurnState;
+          effects: readonly [];
+          generation: number;
+          cause: 'lifecycle';
+        }) => void)
+      | undefined;
+    let generation = 0;
+    const emitWake = (turnId: string): void => {
+      const started = reduceChatTurn(initialChatTurnState(), {
+        version: 1,
+        provider: 'claude',
+        projectId: scope.projectId,
+        worktreeId: scope.worktreeId,
+        chatId: scope.chatId,
+        sequence: generation + 1,
+        eventId: `evt-${turnId}`,
+        observedAtMs: Date.now(),
+        type: 'TurnStarted',
+        phase: 'start',
+        startedAtMs: Date.now(),
+        turnId,
+        origin: 'autonomous',
+        binding: 'unbound',
+        submissionIds: [],
+        userMessageIds: [],
+        providerUserMessageUuids: [],
+      });
+      currentTurnState = serializeChatTurnState(started.state);
+      generation += 1;
+      emitTurnStateChange?.({
+        scope,
+        state: currentTurnState,
+        effects: [],
+        generation,
+        cause: 'lifecycle',
+      });
+    };
+    const ownership = chatTurnOwnership.getChatTurnOwnership();
+    const bindOwnership = (): (() => void) =>
+      ownership.bind(
+        {
+          getTurnState: () => currentTurnState,
+          onTurnStateChange: (listener) => {
+            emitTurnStateChange = listener;
+            return () => {
+              if (emitTurnStateChange === listener) {
+                emitTurnStateChange = undefined;
+              }
+            };
+          },
+          onTurnStateCommitted: () => () => undefined,
+        },
+        () => Promise.resolve(currentTurnState),
+      );
+    let unbindOwnership = bindOwnership();
+    const actualRead = approvalAuthority.resolveChatTurnApprovalAuthority;
+    const reads = jest.spyOn(
+      approvalAuthority,
+      'resolveChatTurnApprovalAuthority',
+    );
+    const parks = jest.spyOn(sessionEventRouter, 'parkBehindWake');
+    // One send whose approval read, after its session exists, is held while
+    // `change` runs; then the read finishes and the dispatch carries on.
+    const sendAcross = async (
+      userMessageId: string,
+      change: () => void | Promise<void>,
+      senderId = 1,
+    ): Promise<{
+      settled: unknown;
+      held: boolean;
+      sent: number;
+      parked: number;
+    }> => {
+      scope = { ...scope, chatId: `chat-${userMessageId}` };
+      ownership.resetScope(scope);
+      currentTurnState = idleTurnState;
+      await ownership.hydrate(scope);
+      ownership.markBackgroundFresh(scope);
+      queue.resetForTests();
+      parks.mockClear();
+      const sendMessage = jest.fn();
+      const session = { ...makeMockSession(), sendMessage };
+      const live = jest
+        .spyOn(sessionEventRouter, 'getLiveRoutedSession')
+        .mockReturnValue(session);
+      let sessionReady = false;
+      mockedGetOrCreateSession.mockImplementationOnce(() => {
+        sessionReady = true;
+        return Promise.resolve(session);
+      });
+      let reached!: () => void;
+      const atRead = new Promise<void>((resolve) => {
+        reached = resolve;
+      });
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let holding = true;
+      reads.mockImplementation(async (...args) => {
+        if (sessionReady && holding) {
+          holding = false;
+          reached();
+          await held;
+        }
+        return actualRead(...args);
+      });
+      try {
+        const outcome = Promise.resolve(
+          getHandler(IPC_CHANNELS.chatSendMessage)(
+            { sender: { id: senderId } },
+            { ...send, chatId: scope.chatId, userMessageId },
+          ),
+        ).then(
+          () => 'resolved',
+          (error: unknown) => error,
+        );
+        await Promise.race([atRead, outcome]);
+        const held = !holding;
+        if (held) await change();
+        release();
+        const settled = await outcome;
+        return {
+          settled,
+          held,
+          sent: sendMessage.mock.calls.length,
+          parked: parks.mock.calls.length,
+        };
+      } finally {
+        live.mockRestore();
+        reads.mockReset();
+      }
+    };
+    const replacementOwned = (token: symbol): boolean =>
+      ownership
+        .getSnapshot(scope)
+        .dispatchOwners.some((owner) => owner.token === token);
+    // Each row reached its held read, so the change landed mid-preparation.
+    const row = ({
+      held,
+      sent,
+      parked,
+    }: {
+      held: boolean;
+      sent: number;
+      parked: number;
+    }): { held: boolean; sent: number; parked: number } => ({
+      held,
+      sent,
+      parked,
+    });
+    try {
+      // Control: the same held read with its authority intact sends once.
+      const current = await sendAcross('current-authority', () => undefined);
+      // A newer owner for the same message, with identical text.
+      const replacement = Symbol('replacement');
+      const owner = await sendAcross('superseded-owner', () => {
+        ownership.registerDispatchOwner(scope, {
+          token: replacement,
+          userMessageId: 'superseded-owner',
+        });
+      });
+      const replacementKept = replacementOwned(replacement);
+      // The ownership service it was admitted under is replaced.
+      const service = await sendAcross('superseded-service', () => {
+        unbindOwnership();
+        unbindOwnership = bindOwnership();
+      });
+      // Superseded while a wake starts: the stale attempt never parks.
+      const wakeReplacement = Symbol('wake-replacement');
+      const ownerAndWake = await sendAcross('superseded-with-wake', () => {
+        emitWake('wake-superseded');
+        ownership.registerDispatchOwner(scope, {
+          token: wakeReplacement,
+          userMessageId: 'superseded-with-wake',
+        });
+      });
+      const wakeReplacementKept = replacementOwned(wakeReplacement);
+      // The pairing it was sent under goes.
+      let paired = true;
+      mockOneWindowSenders.set(95, () => paired);
+      const revoked = await sendAcross(
+        'revoked-pairing',
+        () => {
+          paired = false;
+        },
+        95,
+      ).finally(() => mockOneWindowSenders.delete(95));
+      // A Stop while it prepares, as the window's Stop button sends it: the
+      // chat alone, no expected turn. That is the plain Stop, which takes
+      // the chat's Stop ownership; the exact-turn form is the portal's and
+      // a paired window's, and stops only a turn already running. The Stop's
+      // tail settles turn runs this suite's inline turn-runs mock lacks, so
+      // its own outcome is not asserted here.
+      let stopped: Promise<unknown> = Promise.resolve();
+      const stop = await sendAcross('stopped-in-preparation', async () => {
+        const before = ownership.getSnapshot(scope).operationEpoch;
+        stopped = Promise.resolve(
+          getHandler(IPC_CHANNELS.chatCancel)(
+            { sender: { id: 1 } },
+            { ...scope },
+          ),
+        ).catch(() => undefined);
+        // The read finishes only once the Stop has taken the chat.
+        for (
+          let turn = 0;
+          turn < 200 && ownership.getSnapshot(scope).operationEpoch === before;
+          turn += 1
+        )
+          await new Promise((resolve) => setImmediate(resolve));
+        expect(ownership.getSnapshot(scope).operationEpoch).not.toBe(before);
+      });
+      await stopped;
+      // Control: a wake under current authority parks the prompt once.
+      const wake = await sendAcross('parks-behind-wake', () => {
+        emitWake('wake-current');
+      });
+      expect({
+        current: { ...row(current), settled: current.settled },
+        owner: { ...row(owner), replacementKept },
+        service: row(service),
+        ownerAndWake: { ...row(ownerAndWake), wakeReplacementKept },
+        revoked: {
+          ...row(revoked),
+          refused: /no longer authorizes/i.test(String(revoked.settled)),
+        },
+        stop: row(stop),
+        wake: row(wake),
+      }).toEqual({
+        current: { held: true, sent: 1, parked: 0, settled: 'resolved' },
+        owner: { held: true, sent: 0, parked: 0, replacementKept: true },
+        service: { held: true, sent: 0, parked: 0 },
+        ownerAndWake: {
+          held: true,
+          sent: 0,
+          parked: 0,
+          wakeReplacementKept: true,
+        },
+        revoked: { held: true, sent: 0, parked: 0, refused: true },
+        stop: { held: true, sent: 0, parked: 0 },
+        wake: { held: true, sent: 0, parked: 1 },
+      });
+    } finally {
+      reads.mockRestore();
+      parks.mockRestore();
+      unbindOwnership();
+      ownership.resetScopesForTests();
+    }
+  });
+
   it('discards the pending provider route when a guarded send is rejected for revocation after route registration (CAN-8007)', async () => {
     const chatTurnOwnership = await import('../services/chat-turn-ownership');
-    const sessionEventRouter = await import('../agents/session-event-router');
+    const sessionEventRouter =
+      await import('@canopy/desktop-shared/node/agent/session/session-event-router');
     const { initialChatTurnState, serializeChatTurnState } =
       await import('@canopy/agent-transcript/turn');
     const { pendingRouteCount } =
@@ -7330,7 +8859,7 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
     });
 
     it('leaves the live session alone when the pairing goes as the save publishes', async () => {
-      const sessions = await import('../agents/session-manager');
+      const sessions = await import('@canopy/core-runtime/node/agent/session');
       const { ChatSendAuthorizationRevokedError } =
         await import('../services/chat-dispatch-authorization');
       const setModel = jest.fn();
@@ -7413,7 +8942,7 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
         | { pluginSelections?: Selections; deferredToolsAllowed?: boolean }
         | 'unreadable',
     ): Promise<Ran> {
-      const sessions = await import('../agents/session-manager');
+      const sessions = await import('@canopy/core-runtime/node/agent/session');
       const { dispatchHostQueuedWorktreeChatMessage } =
         await import('../services/chat-service');
       jest.mocked(sessions.getSessionTurnSettings).mockReturnValue(
@@ -7831,6 +9360,7 @@ describe('a Pipeline Editor turn the worker serves from its launch (CAN-9113)', 
   function servingHost(
     gates: {
       approval?: () => TurnGateAnswer;
+      route?: () => TurnGateAnswer;
       current?: () => TurnGateAnswer;
     } = {},
   ) {
@@ -7855,6 +9385,8 @@ describe('a Pipeline Editor turn the worker serves from its launch (CAN-9113)', 
       gates: {
         approvalStillCurrent: () =>
           (gates.approval ?? (() => ({ kind: 'pass' })))(),
+        sessionRouteCurrent: () =>
+          (gates.route ?? (() => ({ kind: 'pass' })))(),
         pipelineEditorTurnCurrent: () =>
           (gates.current ?? (() => ({ kind: 'pass' })))(),
       },
@@ -7989,6 +9521,37 @@ describe('a Pipeline Editor turn the worker serves from its launch (CAN-9113)', 
         ),
       ).rejects.toThrow('kept changing');
       expect(always.reads()).toBe(3);
+      expect(always.sent).toEqual([]);
+    });
+
+    it('a session a policy change retired is prepared again before the send, and a fourth time is refused (CAN-9961)', async () => {
+      let answers = 0;
+      const once = servingHost({
+        route: () => (answers++ === 0 ? { kind: 'stale' } : { kind: 'pass' }),
+      });
+      await serveTurn(
+        params,
+        record,
+        once.host,
+        new AbortController().signal,
+        once.sink,
+      );
+      expect(once.created).toHaveLength(2);
+      // The new session gets the chat's approval as it is now.
+      expect(once.reads()).toBe(2);
+      expect(once.sent).toEqual(['Add a step']);
+
+      const always = servingHost({ route: () => ({ kind: 'stale' }) });
+      await expect(
+        serveTurn(
+          params,
+          record,
+          always.host,
+          new AbortController().signal,
+          always.sink,
+        ),
+      ).rejects.toThrow('was not sent');
+      expect(always.created).toHaveLength(4);
       expect(always.sent).toEqual([]);
     });
 
@@ -8161,7 +9724,10 @@ describe('a Pipeline Editor turn the worker serves from its launch (CAN-9113)', 
 
     it('chat state marks every tab key the re-read uses, selectedRepoId included', () => {
       const repository = readFileSync(
-        join(__dirname, '../services/chat-state-v2-repository.ts'),
+        join(
+          __dirname,
+          '../../../../../packages/core-runtime/src/node/chat/state/services/chat-state-v2-repository.ts',
+        ),
         'utf8',
       );
       const keys =
@@ -8200,6 +9766,7 @@ describe('a Pipeline Editor turn the worker serves from its launch (CAN-9113)', 
     function coreRun(
       host: TurnServingHost,
       signal: AbortSignal,
+      writeMarker: () => Promise<void> = () => Promise.resolve(),
     ): CoreChatTurnRun {
       const ref = {
         turnRunId: params.turnRunId,
@@ -8208,17 +9775,19 @@ describe('a Pipeline Editor turn the worker serves from its launch (CAN-9113)', 
         turnId: params.turnId,
         eventNamespace: params.eventNamespace,
       };
-      let accept: (outcome: 'accepted' | CoreChatTurnRunResult) => void = () =>
-        undefined;
-      const accepted = new Promise<'accepted' | CoreChatTurnRunResult>(
-        (resolve) => {
-          accept = resolve;
-        },
-      );
-      const settled = serveTurn(params, record, host, signal, (event) => {
-        if (event.kind === 'accepted') accept('accepted');
-        return Promise.resolve();
-      })
+      type Accepted = Awaited<NonNullable<CoreChatTurnRun['accepted']>>;
+      let accept: (outcome: Accepted) => void = () => undefined;
+      const accepted = new Promise<Accepted>((resolve) => {
+        accept = resolve;
+      });
+      const settled = serveTurn(params, record, host, signal, (event) =>
+        event.kind === 'accepted'
+          ? writeMarker().then(
+              () => accept('accepted'),
+              (error: unknown) => accept({ status: 'accept_failed', error }),
+            )
+          : Promise.resolve(),
+      )
         .then(
           (result): CoreChatTurnRunResult =>
             result.status === 'failed'
@@ -8334,40 +9903,50 @@ describe('a Pipeline Editor turn the worker serves from its launch (CAN-9113)', 
       expect(servedRunRouteCount()).toBe(0);
     });
 
-    it("a marker the core could not write rejects the dispatch with the writer's error", async () => {
-      const writeFailure = new Error('The marker was not written.');
-      const ref = {
-        turnRunId: 'marker-run',
-        operationId: 'marker-operation',
-        scope: params.scope,
-        turnId: params.turnId,
-        eventNamespace: params.eventNamespace,
-      };
+    it('a marker the core could not write neither rejects the dispatch nor ends the sent turn (CAN-9964)', async () => {
+      const h = servingHost();
+      const stop = jest.fn(() => Promise.resolve());
+      let endTurn: () => Promise<void> = () => Promise.resolve();
+      const controller = new AbortController();
+      let run: CoreChatTurnRun | undefined;
       const handle = await beginServedTurnHandle({
-        turnRunId: 'marker-run',
+        turnRunId: params.turnRunId,
         route,
-        controller: new AbortController(),
-        begin: () =>
-          Promise.resolve({
-            ref,
-            settled: Promise.resolve<CoreChatTurnRunResult>({
-              status: 'failed',
-              ref,
-              error: {
-                kind: 'internal',
-                message: 'The turn failed.',
-                retry: { kind: 'never' },
+        controller,
+        begin: () => {
+          run = coreRun(
+            {
+              ...h.host,
+              routes: desktopTurnRouteLifecycle,
+              stop,
+              createSession: async (ref, options, onEvent, ...rest) => {
+                endTurn = () => onEvent({ type: 'result', subtype: 'success' });
+                return {
+                  ...(await h.host.createSession(
+                    ref,
+                    options,
+                    onEvent,
+                    ...rest,
+                  )),
+                  sendMessage: jest.fn(),
+                };
               },
-              eventCount: 1,
-            }),
-            accepted: Promise.resolve({
-              status: 'accept_failed' as const,
-              error: writeFailure,
-            }),
-          }),
+            },
+            controller.signal,
+            () => Promise.reject(new Error('The marker was not written.')),
+          );
+          return Promise.resolve(run);
+        },
       });
-      await expect(handle.untilAccepted()).rejects.toBe(writeFailure);
-      await Promise.resolve();
+      await expect(handle.untilAccepted()).resolves.toBeUndefined();
+      // Whatever its dispatch does next, the provider has the prompt.
+      handle.abandon(new Error('A later step failed.'));
+      expect(controller.signal.aborted).toBe(false);
+      await endTurn();
+      await expect(run?.settled).resolves.toMatchObject({
+        status: 'completed',
+      });
+      expect(stop).not.toHaveBeenCalled();
       expect(servedRunRouteCount()).toBe(0);
     });
 
@@ -8499,6 +10078,8 @@ describe('a Pipeline Editor turn the worker serves from its launch (CAN-9113)', 
             accepted: () => undefined,
             settle,
             abandon: () => undefined,
+            awaitsNewSession: () => false,
+            prepareAgain: (prepare) => prepare(),
             untilAccepted: () => Promise.resolve(),
           },
         };
@@ -8580,7 +10161,7 @@ describe('a Pipeline Editor turn the worker serves from its launch (CAN-9113)', 
     it("the serving host acquires a served run's session inside that run's worker execution", async () => {
       const { desktopTurnServingHost } =
         await import('../agent-runs/turn-serving-host');
-      const router = await import('../agents/session-event-router');
+      const router = await import('@canopy/core-runtime/node/agent/session');
       const { currentAgentWorkerContext } =
         await import('../agent-runs/agent-worker-context');
       let seen: unknown;
@@ -8635,7 +10216,9 @@ describe('a Pipeline Editor turn the worker serves from its launch (CAN-9113)', 
         | 'staged'
         | ((
             handle: TurnRunsForRefusalModule.ChatTurnRunHandle,
+            request: TurnRunsForRefusalModule.BeginChatTurnRunRequest,
           ) => Promise<TurnRunsForRefusalModule.ChatTurnRunHandle>),
+      onTurnAccepted?: () => void,
     ): Promise<{ begin: jest.Mock; createSession: jest.Mock }> {
       const { dispatchPipelineEditorChatMessage } = jest.requireActual<
         typeof PipelineEditorChatServiceModule
@@ -8646,7 +10229,7 @@ describe('a Pipeline Editor turn the worker serves from its launch (CAN-9113)', 
       const gateway = await import('../lib/model-gateway-turn');
       const paths = await import('../lib/paths');
       const editorRuntime = await import('../pipeline-editor/runtime');
-      const router = await import('../agents/session-event-router');
+      const router = await import('@canopy/core-runtime/node/agent/session');
       const turnRuns = jest.requireMock<typeof TurnRunsForRefusalModule>(
         '../agent-runs/turn-runs',
       );
@@ -8666,7 +10249,7 @@ describe('a Pipeline Editor turn the worker serves from its launch (CAN-9113)', 
         .spyOn(turnRuns, 'beginChatTurnRun')
         .mockImplementation(async (request) => {
           const handle = await inlineBegin(request);
-          if (typeof begin === 'function') return begin(handle);
+          if (typeof begin === 'function') return begin(handle, request);
           return begin === 'served' ? { ...handle, served: true } : handle;
         });
       spies.push(
@@ -8711,7 +10294,11 @@ describe('a Pipeline Editor turn the worker serves from its launch (CAN-9113)', 
           model: 'claude-sonnet-4-6',
           ...overrides,
         } as never,
-        { getMainWindow: () => null, toolSurfaces: {} as never },
+        {
+          getMainWindow: () => null,
+          toolSurfaces: {} as never,
+          ...(onTurnAccepted ? { onTurnAccepted } : {}),
+        },
       );
       return {
         begin: beginSpy as unknown as jest.Mock,
@@ -8735,6 +10322,37 @@ describe('a Pipeline Editor turn the worker serves from its launch (CAN-9113)', 
       expect(launchPrompt(begin)).toBeNull();
       expect(startChatTurn).toHaveBeenCalledTimes(1);
       expect(order(startChatTurn)).toBeGreaterThan(order(createSession));
+    });
+
+    it('a staged turn whose session a policy change retired starts it again for the new session, which alone gets the prompt (CAN-9961)', async () => {
+      const sent: string[] = [];
+      let retired = true;
+      const { createSession } = await dispatchEditorTurn(
+        { hiddenContext: { text: 'context' } },
+        (handle) => {
+          let acquired = 0;
+          return Promise.resolve({
+            ...handle,
+            execute: async (fn) => {
+              await handle.execute(fn);
+              acquired += 1;
+              const name = `session-${acquired}`;
+              return {
+                ...makeMockSession(),
+                sendMessage: () => void sent.push(name),
+              } as never;
+            },
+            awaitsNewSession: () => retired,
+            prepareAgain: async (prepare) => {
+              retired = false;
+              return handle.prepareAgain(prepare);
+            },
+          });
+        },
+      );
+      expect(createSession).toHaveBeenCalledTimes(2);
+      expect(sent).toEqual(['session-2']);
+      expect(startChatTurn).toHaveBeenCalledTimes(2);
     });
 
     it('a served launch starts it once, before begin, and creates no session', async () => {
@@ -8778,6 +10396,99 @@ describe('a Pipeline Editor turn the worker serves from its launch (CAN-9113)', 
         ],
       ]);
     });
+
+    it.each(['served', 'staged'] as const)(
+      'CAN-9964: a %s turn whose accepted write fails is still sent and running, and the write lands before its output',
+      async (kind) => {
+        const order: string[] = [];
+        let attempts = 0;
+        mockIngestProviderEvent.mockImplementation((input) => {
+          if (input.mutationId?.endsWith(':accepted')) {
+            attempts += 1;
+            if (attempts === 1) return Promise.reject(new Error('disk full'));
+            order.push('accepted');
+          } else if (input.mutationId?.includes(':provider:'))
+            order.push('output');
+          return Promise.resolve(true);
+        });
+        const controller = new AbortController();
+        let endRun: (result: CoreChatTurnRunResult) => void = () => undefined;
+        const settled = new Promise<CoreChatTurnRunResult>((resolve) => {
+          endRun = resolve;
+        });
+        const ref = {
+          turnRunId: 'editor-marker-run',
+          operationId: 'editor-marker-operation',
+          scope: params.scope,
+          turnId: params.turnId,
+          eventNamespace: 'initial',
+        };
+        let transcript: ((data: unknown) => void | Promise<void>) | undefined;
+        let early: Promise<void> | undefined;
+        const onTurnAccepted = jest.fn();
+        try {
+          const { createSession } = await dispatchEditorTurn(
+            {},
+            (handle, { launch }) => {
+              const serving = launch?.serving;
+              if (kind === 'staged' || !serving)
+                return Promise.resolve({ ...handle, served: false });
+              transcript = serving.transcript;
+              const marker = serving.acceptedWriter();
+              // Reported in the send's own tick, before the write settles.
+              expect(onTurnAccepted).toHaveBeenCalledTimes(1);
+              // Output that arrives while that write is still failing.
+              early = Promise.resolve(
+                serving.transcript({ type: 'stream_event', early: true }),
+              );
+              return beginServedTurnHandle({
+                turnRunId: ref.turnRunId,
+                route: serving.route,
+                controller,
+                begin: () =>
+                  Promise.resolve({
+                    ref,
+                    settled,
+                    accepted: marker.then(
+                      () => 'accepted' as const,
+                      (error: unknown) => ({
+                        status: 'accept_failed' as const,
+                        error,
+                      }),
+                    ),
+                  }),
+              });
+            },
+            onTurnAccepted,
+          );
+          if (kind === 'staged')
+            transcript = (
+              createSession.mock.calls[0] as [
+                unknown,
+                (data: unknown) => Promise<void>,
+              ]
+            )[1];
+          await early;
+          expect(attempts).toBe(kind === 'served' ? 2 : 1);
+          expect(onTurnAccepted).toHaveBeenCalledTimes(1);
+          expect(completeChatTurn).not.toHaveBeenCalled();
+          expect(controller.signal.aborted).toBe(false);
+          await transcript?.({
+            type: 'assistant',
+            message: { id: 'a', role: 'assistant', content: [] },
+          });
+          expect(order).toEqual([
+            'accepted',
+            ...(kind === 'served' ? ['output'] : []),
+            'output',
+          ]);
+        } finally {
+          endRun({ status: 'completed', ref, eventCount: 1 });
+          await settled;
+          mockIngestProviderEvent.mockResolvedValue(true);
+        }
+      },
+    );
 
     it('a served launch that begin refuses completes its started turn once, as failed, and rejects with the refusal', async () => {
       const refusal = new Error('This turn could not begin.');
@@ -9143,5 +10854,578 @@ describe('a Pipeline Editor turn the worker serves from its launch (CAN-9113)', 
           /getPipelineEditorHomeDir|getWorkflowAssistantHomeDir|'app-managed:/,
         );
     });
+  });
+});
+
+// The B2 channel core tests live in this qualification golden because the
+// jest golden budget (scripts/golden-budget.json) is full; CAN-9871's golden-why
+// entry extends this suite instead of adding a new test file.
+
+describe('the Ollama IPC handlers on core-daemon (CAN-9909 P1)', () => {
+  beforeEach(() => {
+    mockOllamaDaemon.unavailable = false;
+    mockOllamaDaemon.calls.length = 0;
+    mockOllamaDaemon.sent.length = 0;
+  });
+
+  it('sends every Ollama call to core.ollama and runs nothing in process when the daemon cannot take it', async () => {
+    const fetchProbe = jest.spyOn(globalThis, 'fetch');
+    try {
+      registerOllamaHandlers(() => null);
+      mockOllamaDaemon.unavailable = true;
+      const event = { sender: { id: 89 } };
+      await expect(
+        getHandler(IPC_CHANNELS.ollamaTestConnection)(event, { port: 11435 }),
+      ).rejects.toThrow("The app's background service is unavailable");
+      await expect(
+        getHandler(IPC_CHANNELS.ollamaSetConfiguration)(event, {
+          mode: 'manual',
+          port: 11436,
+        }),
+      ).rejects.toThrow("The app's background service is unavailable");
+      expect(mockOllamaDaemon.calls).toEqual([
+        'core.ollama.connection.test',
+        'core.ollama.configuration.set',
+      ]);
+      // Nothing probed, started or saved in process.
+      expect(fetchProbe).not.toHaveBeenCalled();
+      expect(mockOllamaDaemon.preferences.port).toBe(11534);
+    } finally {
+      fetchProbe.mockRestore();
+    }
+  });
+
+  it("rethrows the daemon's unreachable-server refusal as main's server-unavailable error", async () => {
+    const fetchProbe = jest
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('connect ECONNREFUSED'));
+    try {
+      const failure: unknown = await getOllamaService()
+        .ensureServerRunning('chat')
+        .then(
+          () => null,
+          (error: unknown) => error,
+        );
+      // Main may read the state first to learn the managed port it reserves.
+      expect(
+        mockOllamaDaemon.calls.filter((op) => op !== 'core.ollama.state.get'),
+      ).toEqual(['core.ollama.server.prepare']);
+      expect(isOllamaServerUnavailableError(failure)).toBe(true);
+    } finally {
+      fetchProbe.mockRestore();
+    }
+  });
+
+  it('feeds the mirror, the model list and the Remote Control deny registry from the daemon events', async () => {
+    const service = getOllamaService();
+    const statuses: unknown[] = [];
+    service.setBroadcastHandlers({ status: (state) => statuses.push(state) });
+    const fetchProbe = jest
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('connect ECONNREFUSED'));
+    try {
+      await service.refreshModels().catch(() => undefined);
+    } finally {
+      fetchProbe.mockRestore();
+    }
+    // Only the event's status counts here (a write without an attached
+    // stream re-reads and broadcasts the state itself).
+    statuses.length = 0;
+    expect(mockOllamaDaemon.onItem).not.toBeNull();
+    const model = {
+      id: 'ollama-qwen3:8b',
+      rawModelId: 'qwen3:8b',
+      label: 'qwen3:8b',
+      show: { capabilities: ['completion', 'tools'] },
+    };
+    mockOllamaDaemon.onItem?.({
+      kind: 'status',
+      snapshot: {
+        state: {
+          port: 12_345,
+          status: 'running-managed',
+          models: [model],
+          mode: 'managed',
+          installation: {
+            platform: process.platform,
+            ready: true,
+            path: '/usr/local/bin/ollama',
+            version: '0.14.1',
+            source: 'persisted',
+            checkedAt: new Date(0).toISOString(),
+            automaticInstallSupported: false,
+          },
+        },
+        installedModels: [model],
+      },
+    });
+    expect(statuses).toHaveLength(1);
+    expect(service.peekInstalledModels()).toEqual([model]);
+    expect(service.getCachedModels()).toEqual([model]);
+    expect(isSelectableOllamaModel('ollama-qwen3:8b')).toBe(true);
+    // The configured managed port is Canopy's before any start is asked for.
+    expect(isReservedLoopbackPort(12_345)).toBe(true);
+    mockOllamaDaemon.onItem?.({
+      kind: 'status',
+      snapshot: {
+        state: {
+          port: 12_346,
+          status: 'running-external',
+          models: [],
+          mode: 'manual',
+          installation: {
+            platform: process.platform,
+            ready: false,
+            path: null,
+            version: null,
+            source: 'not-found',
+            checkedAt: new Date(0).toISOString(),
+            automaticInstallSupported: false,
+          },
+        },
+        installedModels: [],
+      },
+    });
+    // A manual server is not Canopy's: the reservation is released.
+    expect(isReservedLoopbackPort(12_345)).toBe(false);
+    expect(isReservedLoopbackPort(12_346)).toBe(false);
+    expect(isSelectableOllamaModel('ollama-qwen3:8b')).toBe(false);
+  });
+
+  it('reserves the exact managed port before a start-capable call and holds it while the call runs (CAN-7679)', async () => {
+    const service = getOllamaService();
+    const previous = { ...mockOllamaDaemon.preferences };
+    const fetchProbe = jest
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('connect ECONNREFUSED'));
+    try {
+      await service.setConfiguration({ mode: 'managed', port: 12_400 });
+      expect(isReservedLoopbackPort(12_400)).toBe(true);
+      mockOllamaDaemon.sent.length = 0;
+      await service.refreshModels({ allowStart: true }).catch(() => undefined);
+      expect(
+        mockOllamaDaemon.sent.filter(
+          (call) => call.operation === 'core.ollama.models.refresh',
+        ),
+      ).toEqual([
+        {
+          operation: 'core.ollama.models.refresh',
+          params: { allowStart: true, reservedPort: 12_400 },
+          held: true,
+        },
+      ]);
+    } finally {
+      await service
+        .setConfiguration({ mode: previous.mode, port: previous.port })
+        .catch(() => undefined);
+      fetchProbe.mockRestore();
+    }
+  });
+});
+
+// CAN-9909 P1 (Ruling 23:06 (4)): managed-process facts missed while the
+// events stream was detached are reconciled from the state snapshot.
+describe('the Ollama deny registry after a missed managed-process fact (CAN-9909 P1)', () => {
+  beforeEach(() => {
+    mockOllamaDaemon.unavailable = false;
+  });
+
+  it('holds a live managed server and releases an exited one from the snapshot, and a fact newer than the read wins', async () => {
+    const route = jest.requireMock<typeof DaemonOllamaRouteModule>(
+      '../ollama/daemon-ollama-route',
+    );
+    const real = route.queryOllamaOnDaemon as (
+      operation: string,
+      params: unknown,
+    ) => Promise<unknown>;
+    let live: { pid: number; port: number }[] = [
+      { pid: 424_242, port: 12_500 },
+    ];
+    let duringRead: (() => void) | null = null;
+    const query = jest
+      .spyOn(route, 'queryOllamaOnDaemon')
+      .mockImplementation((async (operation: string, params: unknown) => {
+        const result = await real(operation, params);
+        if (operation !== 'core.ollama.state.get') return result;
+        duringRead?.();
+        return {
+          ...(result as Record<string, unknown>),
+          managedProcesses: live,
+        };
+      }) as unknown as typeof route.queryOllamaOnDaemon);
+    try {
+      const service = getOllamaService();
+      // A start fact missed: the snapshot's live server is held.
+      await service.getState();
+      expect(isReservedLoopbackPort(12_500)).toBe(true);
+      // An exit fact missed: a server the snapshot no longer lists is released.
+      live = [];
+      await service.getState();
+      expect(isReservedLoopbackPort(12_500)).toBe(false);
+      // The exit fact arrives while the read is in flight; the older
+      // snapshot still lists the server, and the fact wins.
+      live = [{ pid: 424_243, port: 12_501 }];
+      duringRead = (): void => {
+        mockOllamaDaemon.onItem?.({
+          kind: 'managedProcess',
+          port: 12_501,
+          pid: 424_243,
+          running: false,
+        });
+      };
+      await service.getState();
+      expect(isReservedLoopbackPort(12_501)).toBe(false);
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
+// CAN-9909 P1 (Ruling 23:59 (3)): a session that ends while main attaches to
+// core.ollama.events is retried, so main never stops following for good.
+describe('the Ollama events follower after an abort mid-reattach (CAN-9909 P1)', () => {
+  it('retries an attach whose session aborted as the stream opened, and follows on the next session', async () => {
+    const sessions: AbortController[] = [];
+    let opened = 0;
+    const handle = {
+      onFrame: (): (() => void) => () => undefined,
+      close: jest.fn(),
+    };
+    const nextClient = (): Record<string, unknown> => {
+      const session = new AbortController();
+      sessions.push(session);
+      const first = sessions.length === 1;
+      return {
+        signal: session.signal,
+        manifest: { has: () => true },
+        query: jest.fn(),
+        instruction: jest.fn(),
+        openStream: () => {
+          opened += 1;
+          // The first session ends just as its stream opens.
+          if (first) session.abort();
+          return Promise.resolve(handle);
+        },
+      };
+    };
+    let follow!: typeof DaemonOllamaRouteModule.followOllamaEventsOnDaemon;
+    jest.isolateModules(() => {
+      jest.doMock('../canopy-runtime/electron-daemon-access', () => ({
+        getElectronDaemonConnections: () => ({
+          get: () => Promise.resolve({ client: nextClient() }),
+        }),
+        getElectronDaemonFilesContext: () =>
+          Promise.resolve({ authorityId: 'local', canonicalDataRoot: '/x' }),
+        onElectronDaemonConnectionsDisposed: () => () => undefined,
+      }));
+      jest.doMock('../canopy-runtime/electron-daemon-health', () => ({
+        getElectronDaemonHealth: () => ({
+          isLatched: () => false,
+          setConsumerEnabled: () => undefined,
+          noteFallback: () => undefined,
+        }),
+      }));
+      jest.doMock('../lib/paths', () => ({
+        ...jest.requireActual<Record<string, unknown>>('../lib/paths'),
+        getDataDir: () => '/x',
+        isSameDataRoot: () => Promise.resolve(true),
+      }));
+      follow = jest.requireActual<typeof DaemonOllamaRouteModule>(
+        '../ollama/daemon-ollama-route',
+      ).followOllamaEventsOnDaemon;
+    });
+    const onAttached = jest.fn();
+    const stop = follow({ onItem: () => undefined, onAttached });
+    try {
+      const deadline = Date.now() + 5_000;
+      while (onAttached.mock.calls.length === 0 && Date.now() < deadline)
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(sessions.length).toBeGreaterThanOrEqual(2);
+      expect(opened).toBeGreaterThanOrEqual(2);
+      expect(handle.close).toHaveBeenCalledTimes(1);
+      expect(onAttached).toHaveBeenCalledTimes(1);
+    } finally {
+      stop();
+      jest.dontMock('../canopy-runtime/electron-daemon-access');
+      jest.dontMock('../canopy-runtime/electron-daemon-health');
+      jest.dontMock('../lib/paths');
+    }
+  });
+});
+
+// CAN-9909 P1 Run 6 (R6-A, R6-E): main's production sender, the real route,
+// in front of a fake daemon session.
+describe("main's Ollama route after Run 6 (CAN-9909 P1)", () => {
+  type Call = (
+    operation: string,
+    params: Record<string, unknown>,
+    options: { execution?: { childEnvironment?: Record<string, string> } },
+  ) => Promise<unknown>;
+  const isolatedRoute = (
+    session: { query: Call; instruction: Call },
+    configPaths?: Record<string, unknown>,
+  ): {
+    route: typeof DaemonOllamaRouteModule;
+    service: { getOllamaService: typeof getOllamaService };
+    /** The isolated route's own error class (module identity matters). */
+    OperationError: typeof CoreRuntimeExports.CanopyOperationError;
+  } => {
+    let route!: typeof DaemonOllamaRouteModule;
+    let service!: { getOllamaService: typeof getOllamaService };
+    let OperationError!: typeof CoreRuntimeExports.CanopyOperationError;
+    jest.isolateModules(() => {
+      jest.doMock('../canopy-runtime/electron-daemon-access', () => ({
+        getElectronDaemonConnections: () => ({
+          get: () =>
+            Promise.resolve({
+              client: {
+                signal: new AbortController().signal,
+                manifest: { has: () => true },
+                query: session.query,
+                instruction: session.instruction,
+                // The events stream never attaches here.
+                openStream: () => new Promise(() => undefined),
+              },
+            }),
+        }),
+        getElectronDaemonFilesContext: () =>
+          Promise.resolve({ authorityId: 'local', canonicalDataRoot: '/x' }),
+        onElectronDaemonConnectionsDisposed: () => () => undefined,
+      }));
+      jest.doMock('../canopy-runtime/electron-daemon-health', () => ({
+        getElectronDaemonHealth: () => ({
+          isLatched: () => false,
+          setConsumerEnabled: () => undefined,
+          noteFallback: () => undefined,
+        }),
+      }));
+      jest.doMock('../lib/paths', () => ({
+        ...jest.requireActual<Record<string, unknown>>('../lib/paths'),
+        getDataDir: () => '/x',
+        isSameDataRoot: () => Promise.resolve(true),
+      }));
+      if (configPaths)
+        jest.doMock('../pipelines/config-paths', () => ({
+          ...jest.requireActual<Record<string, unknown>>(
+            '../pipelines/config-paths',
+          ),
+          ...configPaths,
+        }));
+      // The file's route mock is already instantiated, and jest serves a
+      // cached mock even inside isolateModules: unmark it, so the isolated
+      // service and this test share one real route.
+      jest.dontMock('../ollama/daemon-ollama-route');
+      service = jest.requireActual<{
+        getOllamaService: typeof getOllamaService;
+      }>('../ollama/service');
+      route = jest.requireActual<typeof DaemonOllamaRouteModule>(
+        '../ollama/daemon-ollama-route',
+      );
+      OperationError = jest.requireActual<typeof CoreRuntimeExports>(
+        '@canopy/core-runtime',
+      ).CanopyOperationError;
+    });
+    return { route, service, OperationError };
+  };
+  const undoIsolatedMocks = (): void => {
+    jest.dontMock('../canopy-runtime/electron-daemon-access');
+    jest.dontMock('../canopy-runtime/electron-daemon-health');
+    jest.dontMock('../lib/paths');
+    jest.dontMock('../pipelines/config-paths');
+    // Marks the route mocked again; jest returns the file's cached mock.
+    jest.doMock('../ollama/daemon-ollama-route');
+  };
+  const installation = {
+    platform: process.platform,
+    ready: true,
+    path: '/usr/local/bin/ollama',
+    version: '0.9.0',
+    source: 'persisted',
+    checkedAt: new Date(0).toISOString(),
+    automaticInstallSupported: false,
+  };
+
+  it('R6-E: a port-not-reserved retry sends nothing once app quit began during its state re-read', async () => {
+    const sent: string[] = [];
+    let refused = false;
+    let reread = (): void => undefined;
+    const rereadStarted = new Promise<void>((resolve) => {
+      reread = resolve;
+    });
+    let releaseRead = (): void => undefined;
+    const readHeld = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    let refusal = (): Error => new Error('not isolated');
+    const { service, OperationError } = isolatedRoute({
+      query: async (operation) => {
+        sent.push(operation);
+        if (refused) {
+          reread();
+          await readHeld;
+        }
+        return {
+          state: {
+            port: 12_610,
+            status: 'stopped',
+            models: [],
+            mode: 'managed',
+            installation,
+          },
+          installedModels: [],
+          managedProcesses: [],
+        };
+      },
+      instruction: (operation) => {
+        sent.push(operation);
+        if (operation === 'core.ollama.shutdown') return Promise.resolve({});
+        refused = true;
+        return Promise.reject(refusal());
+      },
+    });
+    refusal = (): Error =>
+      new OperationError({
+        kind: 'failed_precondition',
+        code: 'core.ollama.portNotReserved',
+        message: 'The managed port moved.',
+        retry: { kind: 'never' },
+      });
+    try {
+      const ollama = service.getOllamaService();
+      const pending = ollama.refreshModels({ allowStart: true }).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      // The refused send's state re-read is in flight (not an early failure).
+      await expect(
+        Promise.race([
+          rereadStarted.then(() => 'state re-read'),
+          pending.then((settled) => ({ settled, sent: [...sent] })),
+        ]),
+      ).resolves.toBe('state re-read');
+      await ollama.shutdown('app-quit');
+      releaseRead();
+      const failure = await pending;
+      expect(failure).toBeInstanceOf(Error);
+      expect(
+        sent.filter((operation) => operation === 'core.ollama.models.refresh'),
+      ).toHaveLength(1);
+      expect(sent).toContain('core.ollama.shutdown');
+    } finally {
+      releaseRead();
+      undoIsolatedMocks();
+    }
+  });
+
+  it("R6-A: the daemon finds Ollama from main's own OLLAMA_EXECUTABLE and login-shell PATH, never from saved settings, with a system-only daemon environment", async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ollama-r6a-'));
+    const fake = (directory: string, marker: string): string => {
+      mkdirSync(directory, { recursive: true });
+      const executable = join(directory, 'ollama');
+      writeFileSync(
+        executable,
+        `#!/bin/sh\necho ran >> "${marker}"\necho "ollama version is 0.9.0"\n`,
+        { mode: 0o755 },
+      );
+      return executable;
+    };
+    const overrideExecutable = fake(
+      join(root, 'override'),
+      join(root, 'override-ran'),
+    );
+    const loginExecutable = fake(join(root, 'login'), join(root, 'login-ran'));
+    const savedMarker = join(root, 'saved-ran');
+    const savedExecutable = fake(join(root, 'saved'), savedMarker);
+    let loginPath = join(root, 'login');
+    const { createCoreOllamaModule } = jest.requireActual<
+      typeof CoreOllamaModuleExports
+    >('@canopy/core-runtime/node/ollama');
+    // The production launcher's daemon environment: a system-only PATH, no
+    // Ollama overrides.
+    const core = createCoreOllamaModule({
+      platform: process.platform,
+      brand: {
+        id: 'canopy',
+        displayName: 'Canopy',
+        environmentPrefixes: ['CANOPY'],
+      },
+      environment: { PATH: '/nonexistent-system-bin' },
+      readPreferences: () =>
+        Promise.resolve({ mode: 'manual', port: 12_620, executablePath: '' }),
+      preferenceUsages: () => Promise.resolve([]),
+      writeConfiguration: () => Promise.resolve(),
+      modelCacheFilePath: () => join(root, 'cache.json'),
+      logWarn: () => undefined,
+    });
+    const forward: Call = (operation, params, options) => {
+      const kind =
+        operation === 'core.ollama.state.get' ? 'queries' : 'instructions';
+      const handler = (
+        core.module.handlers[kind] as Record<
+          string,
+          (params: unknown, context: unknown) => Promise<unknown>
+        >
+      )[operation];
+      return handler(params, {
+        requestId: 'ollama-r6a',
+        caller: {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'electron-main:ollama',
+          authorityId: 'local',
+          interfaceKind: 'desktop',
+          grants: ['core.ollama.server'],
+        },
+        metadata: {},
+        signal: new AbortController().signal,
+        ...(options.execution ? { execution: options.execution } : {}),
+      });
+    };
+    const { route } = isolatedRoute(
+      { query: forward, instruction: forward },
+      {
+        getLoginShellPath: () => loginPath,
+        // Saved user settings: they reach `ollama serve`, never the search.
+        getEnhancedEnv: () => ({
+          PATH: join(root, 'saved'),
+          OLLAMA_EXECUTABLE: savedExecutable,
+          CANOPY_OLLAMA_BINARY_PATH: savedExecutable,
+        }),
+      },
+    );
+    const previous = process.env.OLLAMA_EXECUTABLE;
+    const detect = async (): Promise<{
+      path: string | null;
+      source: string;
+    }> =>
+      (
+        await route.instructOllamaOnDaemon('core.ollama.installation.detect', {
+          force: true,
+        })
+      ).installation;
+    try {
+      delete process.env.OLLAMA_EXECUTABLE;
+      // Found on main's login-shell PATH (initialization already saw it,
+      // so redetection may report it as the persisted candidate).
+      await expect(detect()).resolves.toMatchObject({
+        path: loginExecutable,
+      });
+      // Main's own override comes before the path found last time.
+      process.env.OLLAMA_EXECUTABLE = overrideExecutable;
+      await expect(detect()).resolves.toMatchObject({
+        path: overrideExecutable,
+        source: 'environment',
+      });
+      delete process.env.OLLAMA_EXECUTABLE;
+      loginPath = '/nonexistent-login-bin';
+      await expect(detect()).resolves.not.toMatchObject({
+        path: savedExecutable,
+      });
+      expect(() => readFileSync(savedMarker)).toThrow();
+    } finally {
+      if (previous === undefined) delete process.env.OLLAMA_EXECUTABLE;
+      else process.env.OLLAMA_EXECUTABLE = previous;
+      undoIsolatedMocks();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

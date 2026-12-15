@@ -70,11 +70,11 @@ import {
 import {
   approvalCheckForClaudeTool,
   CLAUDE_PLAN_MODE_READ_ONLY_TOOLS,
-} from '../agents/claude-approval-adapter';
+} from '@canopy/desktop-shared/node/claude/claude-approval-adapter';
 import {
   clearClaudeModAdmissionSessionRecords,
   replaceClaudeModAdmissionSessionRecords,
-} from '../agents/claude-mod-admission-session';
+} from '@canopy/desktop-shared/node/lib/claude-mod-admission-session';
 
 type EventSender = (
   channel:

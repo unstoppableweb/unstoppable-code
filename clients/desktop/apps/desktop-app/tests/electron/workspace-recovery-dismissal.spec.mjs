@@ -1,69 +1,187 @@
 import { expect, test } from '@playwright/test';
 import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
 
+let nextRecoveryFixtureToken = 0;
+
 async function installBlockedRecoveryFixture(electronApp, recoverable = false) {
   // Stand in for a blocked daemon at the IPC seam; exercise the real host,
   // preload, polling and shared notice without changing recovery records.
-  await electronApp.evaluate(({ ipcMain }, recoverable) => {
-    const state = {
-      status: {
-        state: 'blocked',
-        canRecover: recoverable,
-        entries: recoverable
-          ? [
-              {
-                id: 'commit:1',
-                operation: 'Commit 1',
-                detail: 'Operation details are available after restart.',
-              },
-            ]
-          : [
-              {
-                id: 'reservation:held-create',
-                operation: 'core.worktree.create',
-                detail:
-                  '{"operation":"core.worktree.create","errorName":"Error"}',
-              },
-            ],
-      },
-      prepares: 0,
-      restarts: 0,
-    };
-    globalThis.workspaceRecoveryFixture = state;
-    globalThis.workspaceRecoveryStatusReads = 0;
-    for (const channel of [
-      'w5-recovery:status',
-      'w5-recovery:prepare',
-      'app-window:restart',
-    ])
-      ipcMain.removeHandler(channel);
-    ipcMain.handle('w5-recovery:status', () => {
-      globalThis.workspaceRecoveryStatusReads += 1;
-      return state.status;
-    });
-    ipcMain.handle('w5-recovery:prepare', () => {
-      state.prepares += 1;
-      state.status = {
-        ...state.status,
-        state: 'restart-required',
-        canRecover: false,
+  nextRecoveryFixtureToken += 1;
+  const fixtureToken = nextRecoveryFixtureToken;
+  await electronApp.evaluate(
+    ({ ipcMain }, { recoverable: isRecoverable, token }) => {
+      const existingRestore = globalThis.__workspaceRecoveryFixtureRestore;
+      if (existingRestore && typeof existingRestore.restore === 'function') {
+        existingRestore.restore();
+      }
+
+      const state = {
+        status: {
+          state: 'blocked',
+          canRecover: isRecoverable,
+          entries: isRecoverable
+            ? [
+                {
+                  id: 'commit:1',
+                  operation: 'Commit 1',
+                  detail: 'Operation details are available after restart.',
+                },
+              ]
+            : [
+                {
+                  id: 'reservation:held-create',
+                  operation: 'core.worktree.create',
+                  detail:
+                    '{"operation":"core.worktree.create","errorName":"Error"}',
+                },
+              ],
+        },
+        prepares: 0,
+        restarts: 0,
       };
-      return state.status;
-    });
-    ipcMain.handle('app-window:restart', () => {
-      state.restarts += 1;
-      return true;
-    });
-  }, recoverable);
+
+      const restorers = [];
+      const overrideInvokeChannel = (channel, handler) => {
+        const invokeHandlers = ipcMain._invokeHandlers;
+        const original =
+          invokeHandlers && typeof invokeHandlers.get === 'function'
+            ? invokeHandlers.get(channel)
+            : undefined;
+        const wrapped = (event, ...args) =>
+          handler(
+            (fwdEvent, ...fwdArgs) =>
+              typeof original === 'function'
+                ? Promise.resolve(original(fwdEvent, ...fwdArgs))
+                : Promise.reject(
+                    new Error(`No handler registered for '${channel}'`),
+                  ),
+            event,
+            ...args,
+          );
+        ipcMain.removeHandler(channel);
+        try {
+          ipcMain.handle(channel, wrapped);
+        } catch (error) {
+          if (typeof original === 'function') {
+            ipcMain.handle(channel, original);
+          }
+          throw error;
+        }
+        let restored = false;
+        return () => {
+          if (restored) return;
+          restored = true;
+          if (
+            !invokeHandlers ||
+            typeof invokeHandlers.get !== 'function' ||
+            invokeHandlers.get(channel) === wrapped
+          ) {
+            ipcMain.removeHandler(channel);
+            if (typeof original === 'function') {
+              ipcMain.handle(channel, original);
+            }
+          }
+        };
+      };
+
+      let cleanedUp = false;
+      const cleanup = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        const errors = [];
+        for (let i = restorers.length - 1; i >= 0; i -= 1) {
+          try {
+            restorers[i]();
+          } catch (error) {
+            errors.push(error);
+          }
+        }
+        if (globalThis.__workspaceRecoveryFixtureRestore?.token === token) {
+          delete globalThis.__workspaceRecoveryFixtureRestore;
+        }
+        if (globalThis.workspaceRecoveryFixture === state) {
+          delete globalThis.workspaceRecoveryFixture;
+          delete globalThis.workspaceRecoveryStatusReads;
+        }
+        if (errors.length === 1) {
+          throw errors[0];
+        }
+        if (errors.length > 1) {
+          throw new AggregateError(
+            errors,
+            'Multiple errors while restoring workspace recovery IPC overrides.',
+          );
+        }
+      };
+
+      try {
+        globalThis.workspaceRecoveryFixture = state;
+        globalThis.workspaceRecoveryStatusReads = 0;
+
+        restorers.push(
+          overrideInvokeChannel('w5-recovery:status', () => {
+            globalThis.workspaceRecoveryStatusReads += 1;
+            return state.status;
+          }),
+        );
+        restorers.push(
+          overrideInvokeChannel('w5-recovery:prepare', () => {
+            state.prepares += 1;
+            state.status = {
+              ...state.status,
+              state: 'restart-required',
+              canRecover: false,
+            };
+            return state.status;
+          }),
+        );
+        restorers.push(
+          overrideInvokeChannel('app-window:restart', () => {
+            state.restarts += 1;
+            return true;
+          }),
+        );
+
+        globalThis.__workspaceRecoveryFixtureRestore = {
+          token,
+          restore: cleanup,
+        };
+      } catch (error) {
+        try {
+          cleanup();
+        } catch {
+          // Preserve the original install error.
+        }
+        throw error;
+      }
+    },
+    { recoverable, token: fixtureToken },
+  );
+
+  let restored = false;
+  return async () => {
+    if (restored) return;
+    await electronApp.evaluate((_electron, expectedToken) => {
+      const entry = globalThis.__workspaceRecoveryFixtureRestore;
+      if (entry && entry.token === expectedToken) {
+        entry.restore();
+      }
+    }, fixtureToken);
+    restored = true;
+  };
 }
 
 test('dismissed workspace recovery returns for new entries and relaunch without changing recovery', async () => {
+  // Two Electron + core-daemon launches, three renderer reloads, and three
+  // ordinary 10 s recovery polls (~30 s floor) exceed the 60 s default under load.
+  test.setTimeout(120_000);
   const { electronApp: initialApp, userDataDir } = await launchCanopy();
   let electronApp = initialApp;
+  let restoreFixture = null;
   try {
     let window = await electronApp.firstWindow();
     await expect(window.getByTestId('app-sidebar')).toBeVisible();
-    await installBlockedRecoveryFixture(electronApp);
+    restoreFixture = await installBlockedRecoveryFixture(electronApp);
     const readFixture = () =>
       electronApp.evaluate(() => globalThis.workspaceRecoveryFixture);
     const initial = await readFixture();
@@ -143,11 +261,13 @@ test('dismissed workspace recovery returns for new entries and relaunch without 
 
     // Dismissal lasts only in renderer memory. Relaunch with the same profile
     // and unchanged blocked IDs to recover the Restart for recovery action.
+    await restoreFixture();
+    restoreFixture = null;
     await closeCanopy(electronApp, userDataDir, { keepUserData: true });
     ({ electronApp } = await launchCanopy({ userDataDir }));
     window = await electronApp.firstWindow();
     await expect(window.getByTestId('app-sidebar')).toBeVisible();
-    await installBlockedRecoveryFixture(electronApp, true);
+    restoreFixture = await installBlockedRecoveryFixture(electronApp, true);
     await window.reload();
     notice = window.getByTestId('w5-recovery-notice');
     await expect(notice).toBeVisible();
@@ -171,7 +291,15 @@ test('dismissed workspace recovery returns for new entries and relaunch without 
     expect((await readFixture()).status.entries).toEqual(
       recoverable.status.entries,
     );
+    await restoreFixture();
+    restoreFixture = null;
   } finally {
-    await closeCanopy(electronApp, userDataDir);
+    try {
+      await restoreFixture?.();
+    } catch {
+      // Best-effort restore when tearing down after an earlier failure.
+    } finally {
+      await closeCanopy(electronApp, userDataDir);
+    }
   }
 });

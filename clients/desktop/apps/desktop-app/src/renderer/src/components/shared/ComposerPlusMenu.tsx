@@ -18,7 +18,7 @@ import {
 } from '@canopy/ui-app';
 import { PluginsIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { useLinearAvailability } from '@/hooks/useLinearStatus';
-import { useSettingsLocationLabel } from '@/lib/navigation/settings-destinations';
+import { LINEAR_SETTINGS_LOCATION } from '@/lib/navigation/settings-destinations';
 
 export type ComposerPlusMenuItem = ComposerMenuItem;
 
@@ -91,7 +91,6 @@ function ComposerPlusMenuWithLinear(props: ComposerPlusMenuProps): JSX.Element {
   const settingsReachableHere =
     typeof document === 'undefined' ||
     document.body.dataset.rendererSurface !== 'app-advisor';
-  const settingsLocation = useSettingsLocationLabel('integrations');
   // "Exists" means a stored token (`tokenPresent`), not a validated one.
   const linear: ComposerMenuLinear | null =
     linearAvailability.tokenPresent || available
@@ -102,8 +101,8 @@ function ComposerPlusMenuWithLinear(props: ComposerPlusMenuProps): JSX.Element {
             : statusPending
               ? 'Checking your Linear connection'
               : settingsReachableHere
-                ? `Check your Linear API key. Update it in ${settingsLocation}.`
-                : 'Check your Linear API key. Update it in Account settings in the main window.',
+                ? `Check your Linear API key. Update it in ${LINEAR_SETTINGS_LOCATION}.`
+                : `Check your Linear API key. Update it in ${LINEAR_SETTINGS_LOCATION} in the main window.`,
         }
       : null;
   return <ComposerPlusMenuContent {...props} linear={linear} />;

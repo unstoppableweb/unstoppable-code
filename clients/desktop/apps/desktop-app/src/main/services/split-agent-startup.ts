@@ -5,6 +5,7 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type { ProviderEventInput } from './chat-state-service';
 import { logMainProcessWarn } from '../lib/main-process-logging';
+import { destroySession } from '@canopy/core-runtime/node/agent/session';
 
 /** The existing dispatch owners supply their canonical state capability. */
 export async function closeRejectedSplitAgentStartup(
@@ -21,10 +22,8 @@ export async function closeRejectedSplitAgentStartup(
 ): Promise<never> {
   const message = error instanceof Error ? error.message : String(error);
   // Recovery may have launched a replacement query before dispatch rejected.
-  // Resolve lazily because provider sessions also start independent chats.
   let stopped = false;
   try {
-    const { destroySession } = await import('../agents/session-manager');
     await destroySession(target.projectId, target.worktreeId, target.chatId);
     stopped = true;
   } catch (stopError) {

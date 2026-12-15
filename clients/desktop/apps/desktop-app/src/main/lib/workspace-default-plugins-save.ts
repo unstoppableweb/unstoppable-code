@@ -1,5 +1,5 @@
 import type { SaveDefaultPluginsRequest } from '@canopy/desktop-shared/types';
-import { updateWorkspaceMetadata } from './workspace-metadata';
+import type { WorkspaceMetadataUpdateRequest } from './workspace-metadata';
 import {
   updateWorkspacePlugins,
   type WorkspacePluginsSource,
@@ -15,7 +15,8 @@ import {
  * then Always show through `core.workspace.update`. Each writes only this
  * workspace's manifest; a refused plugins change writes neither. The IPC
  * handlers pass the projection of the registered plugins operation as
- * `updatePlugins` (W7b-1c).
+ * `updatePlugins` (W7b-1c), and the window's metadata save, which only the
+ * daemon decides, as `saveMetadata` (CAN-9912 C1).
  */
 export async function saveDefaultPluginsAndVisibility(
   request: SaveDefaultPluginsRequest,
@@ -26,7 +27,18 @@ export async function saveDefaultPluginsAndVisibility(
   updatePlugins: (
     request: WorkspacePluginsUserChangeRequest,
   ) => Promise<WorkspacePluginsUpdateOutcome> = updateWorkspacePlugins,
+  saveMetadata: (
+    request: WorkspaceMetadataUpdateRequest & {
+      source: 'desktop_canopy_client';
+    },
+  ) => Promise<void>,
 ): Promise<void> {
+  const { expectedRevision } = request;
+  if (
+    expectedRevision !== undefined &&
+    !(Number.isSafeInteger(expectedRevision) && expectedRevision >= 0)
+  )
+    throw new Error('Invalid workspace revision.');
   await updatePlugins({
     workspaceId: request.projectId,
     change: {
@@ -34,9 +46,10 @@ export async function saveDefaultPluginsAndVisibility(
       defaultPluginSelections: request.defaultPluginSelections,
     },
     source,
+    ...(expectedRevision !== undefined && { expectedRevision }),
   });
   if (request.alwaysShow !== undefined) {
-    await updateWorkspaceMetadata({
+    await saveMetadata({
       workspaceId: request.projectId,
       patch: { alwaysShow: request.alwaysShow },
       source: 'desktop_canopy_client',

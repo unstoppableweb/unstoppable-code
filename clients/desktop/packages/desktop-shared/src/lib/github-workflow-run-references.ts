@@ -4,6 +4,12 @@ import type {
   GitHubWorkflowRunTarget,
   WatchGitHubItemsResult,
 } from '../types/github-watchers';
+import {
+  normalizeGitHubRepositoryReference,
+  normalizeRepositoryParts,
+} from '@canopy/protocol/portable-tasks/pull-request-reference';
+
+export { normalizeGitHubRepositoryReference };
 
 const INVALID_REFERENCE_MESSAGE =
   'Use a workflow run ID, owner/repository#run_id, or a GitHub workflow run, attempt, job, or step URL.';
@@ -15,7 +21,6 @@ const REFERENCE_CONFLICT_MESSAGE =
   'The repository, run ID, or attempt values in this item do not agree.';
 const UNSAFE_ID_MESSAGE =
   "Quote workflow run IDs larger than JavaScript's safe integer range.";
-const MAX_GITHUB_REPOSITORY_SEGMENT_LENGTH = 100;
 const MAX_GITHUB_NUMERIC_ID_DIGITS = 20;
 
 type ReferenceFailure = Extract<WatchGitHubItemsResult, { ok: false }>;
@@ -123,80 +128,6 @@ function normalizePositiveDecimal(
 function normalizeAttempt(value: unknown): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
     ? value
-    : null;
-}
-
-function decodePathSegment(value: string): string | null {
-  if (/%2f|%5c/i.test(value)) return null;
-  try {
-    return decodeURIComponent(value);
-  } catch {
-    return null;
-  }
-}
-
-function normalizeRepositoryParts(
-  owner: string,
-  repository: string,
-): string | null {
-  const decodedOwner = decodePathSegment(owner);
-  const decodedRepository = decodePathSegment(repository);
-  if (!decodedOwner || !decodedRepository) return null;
-  const repo = decodedRepository.replace(/\.git$/i, '');
-  if (
-    decodedOwner === '.' ||
-    decodedOwner === '..' ||
-    repo === '.' ||
-    repo === '..' ||
-    decodedOwner.length > MAX_GITHUB_REPOSITORY_SEGMENT_LENGTH ||
-    repo.length > MAX_GITHUB_REPOSITORY_SEGMENT_LENGTH ||
-    !/^[A-Za-z0-9_.-]+$/.test(decodedOwner) ||
-    !/^[A-Za-z0-9_.-]+$/.test(repo)
-  ) {
-    return null;
-  }
-  return `${decodedOwner.toLowerCase()}/${repo.toLowerCase()}`;
-}
-
-/** Normalize an owner/repository slug or a normal GitHub repository URL. */
-export function normalizeGitHubRepositoryReference(
-  value: unknown,
-): string | null {
-  if (
-    typeof value !== 'string' ||
-    value.length === 0 ||
-    value !== value.trim()
-  ) {
-    return null;
-  }
-  if (!value.includes('://')) {
-    const segments = value.split('/');
-    return segments.length === 2
-      ? normalizeRepositoryParts(segments[0], segments[1])
-      : null;
-  }
-  let url: URL;
-  try {
-    url = new URL(value);
-  } catch {
-    return null;
-  }
-  if (
-    url.protocol !== 'https:' ||
-    (url.hostname.toLowerCase() !== 'github.com' &&
-      url.hostname.toLowerCase() !== 'www.github.com') ||
-    url.username ||
-    url.password ||
-    url.port ||
-    url.search ||
-    url.hash
-  ) {
-    return null;
-  }
-  if (/\/{2,}/.test(url.pathname)) return null;
-  const segments = url.pathname.replace(/\/$/, '').split('/').filter(Boolean);
-  return segments.length === 2
-    ? normalizeRepositoryParts(segments[0], segments[1])
     : null;
 }
 

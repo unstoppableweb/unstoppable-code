@@ -118,14 +118,6 @@ export class CanopyEventLedger {
     return this.slots.length;
   }
 
-  public get bufferedOutput(): number {
-    return this.outputCount;
-  }
-
-  public get bufferedOutputBytes(): number {
-    return this.outputBytes;
-  }
-
   private get committed(): number {
     return this.current?.sequence ?? -1;
   }

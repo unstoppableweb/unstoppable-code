@@ -21,6 +21,7 @@ import {
   PLUGIN_MANIFEST_PREVIEW_DESCRIPTION_MAX_LENGTH,
   PLUGIN_MANIFEST_PREVIEW_MAX_NAMES,
   PLUGIN_MANIFEST_PREVIEW_README_MAX_LENGTH,
+  isPluginRevision,
   type HarnessCompatibilityHarness,
   type PluginInfo,
   type PluginManifestPreview,
@@ -230,12 +231,6 @@ interface CacheEntry {
 const cache = new Map<string, CacheEntry>();
 /** The host's own "try again after"; no request goes out before it. */
 let rateLimitedUntil = 0;
-
-/** Clears the cache and the rate-limit wait; tests and sign-out use it. */
-export function resetPluginManifestPreviewCache(): void {
-  cache.clear();
-  rateLimitedUntil = 0;
-}
 
 /**
  * Waits `ms` through the global timer, or less when `signal` aborts first;
@@ -490,8 +485,9 @@ function resolvePreviewSource(
     typeof externalSource.url === 'string' ? externalSource.url : undefined;
   const repo = url ? parseGitHubRepo(url) : null;
   if (!repo || !REPO_PATTERN.test(repo)) return null;
-  // Add does not honor a plugin folder or a named branch/tag. Do not preview
-  // those listings; preserve existing pinned-commit previews.
+  // The preview reads the repository root only, while Add installs a
+  // git-subdir listing's folder at its ref. Do not preview those listings;
+  // preserve existing pinned-commit previews.
   if (
     ('ref' in externalSource && isNamed(externalSource.ref)) ||
     ('path' in externalSource && isNamed(externalSource.path))
@@ -2263,13 +2259,20 @@ async function previewCheckoutReadme(
  * The preview of one catalog plugin, read from its cached listing. `retry` is
  * the user asking again after a failed read: a settled failure is dropped and
  * read afresh, while a read still out is shared and a host's rate limit is
- * still waited out.
+ * still waited out. `revision` (CAN-10045) reads the listing's repository at
+ * that full commit instead of its own sha or HEAD; anything that can't be read
+ * at a commit is refused, never previewed at HEAD.
  */
 export async function previewPluginManifest(
   marketplaceId: string,
   pluginName: string,
-  { retry = false }: { readonly retry?: boolean } = {},
+  {
+    retry = false,
+    revision,
+  }: { readonly retry?: boolean; readonly revision?: string } = {},
 ): Promise<PluginManifestPreviewResult> {
+  if (revision !== undefined && !isPluginRevision(revision))
+    return { ok: false, reason: 'unsupported_source' };
   const catalog = await loadMarketplacesCacheOnly();
   if (!catalog.success || !catalog.data)
     return { ok: false, reason: 'unavailable' };
@@ -2281,6 +2284,9 @@ export async function previewPluginManifest(
   );
   if (!marketplace || !plugin) return { ok: false, reason: 'not_found' };
   if (!plugin.externalSource) {
+    // The marketplace's checkout is at whatever commit it was added at.
+    if (revision !== undefined)
+      return { ok: false, reason: 'unsupported_source' };
     // The catalog projects the Claude facet first. A Codex-only plugin can
     // belong to a different checkout of this marketplace.
     const provider = plugin.facets.claude ? 'claude' : 'codex';
@@ -2294,8 +2300,10 @@ export async function previewPluginManifest(
   if (!allowsAutomaticCall('marketplace.manifest-preview'))
     return { ok: false, reason: 'unavailable' };
   // Only the catalog's own source is read, never a URL from the caller.
-  const source = resolvePreviewSource(plugin.externalSource);
-  if (!source) return { ok: false, reason: 'unsupported_source' };
+  const listed = resolvePreviewSource(plugin.externalSource);
+  if (!listed) return { ok: false, reason: 'unsupported_source' };
+  const source =
+    revision === undefined ? listed : { repo: listed.repo, ref: revision };
   const provider =
     plugin.providerSupport.claude === 'none' &&
     plugin.providerSupport.codex !== 'none'

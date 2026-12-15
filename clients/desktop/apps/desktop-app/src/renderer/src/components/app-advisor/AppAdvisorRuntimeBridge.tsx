@@ -358,6 +358,7 @@ function RuntimeBridge({
           request.question,
           request.chatId,
           request.originProjectId,
+          request.originWorktreeId,
         );
       const uiState = await getBestEffortEnvelope(surface);
       if (answer === null) {

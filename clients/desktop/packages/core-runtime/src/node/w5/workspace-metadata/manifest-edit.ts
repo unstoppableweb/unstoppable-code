@@ -26,6 +26,7 @@ import type {
   W5WorkspaceManifestEditor,
   W5WorkspaceManifestView,
 } from './ports';
+import { normalizeCoworkSettings } from '../../workspace/workspace-config-normalizer';
 import type { HookOverrides } from '../../workspace/workspace-config-types';
 
 /**
@@ -180,6 +181,7 @@ export function readW5ManifestView(
     repoPath,
     sourceRepoPath,
     temporary,
+    autoArchiveDays,
   } = document;
   const type = readType(document);
   const classifiedOwner = classifyPersistedWorkspaceOwner(owner);
@@ -202,6 +204,13 @@ export function readW5ManifestView(
       ...(typeof sourceRepoPath === 'string' && { sourceRepoPath }),
       ...(type === 'multi-repo' &&
         typeof temporary === 'boolean' && { temporary }),
+      ...((typeof autoArchiveDays === 'number' || autoArchiveDays === null) && {
+        autoArchiveDays,
+      }),
+      ...(type === 'cowork' && {
+        cowork: normalizeCoworkSettings(document.cowork),
+        ...(isJsonObject(document.cowork) && { rawCowork: document.cowork }),
+      }),
     },
     read: {
       authority: 'ok',
@@ -349,6 +358,13 @@ export function applyW5ManifestChange(
       normalizeWorkspacePlanDetection(change.planDetection),
       order,
     );
+  // Retention keeps a `null` as stored: the desktop config write does.
+  for (const key of [
+    'archiveRetentionDays',
+    'autoArchiveDays',
+    'autoArchiveDeleteBranch',
+  ] as const)
+    if (has(key)) next = setKey(next, key, change[key], order);
   if (has('startPage'))
     next = setKey(
       next,
@@ -358,6 +374,62 @@ export function applyW5ManifestChange(
         : undefined,
       order,
     );
+  if (has('cowork')) next = setKey(next, 'cowork', change.cowork, order);
+  if (has('defaultPluginSelections'))
+    next = setKey(
+      next,
+      'defaultPluginSelections',
+      change.defaultPluginSelections,
+      order,
+    );
+  return next;
+}
+
+/**
+ * The fields a multi-repo project's conversion to single-repo clears: those
+ * the converted sidebar item does not carry, as Electron main's conversion
+ * assigns `toSidebarItemWorkspaceConfig` of it (CAN-3819). The owner keys
+ * stay as stored, as that write preserves ownership.
+ */
+const SINGLE_REPO_CONVERSION_CLEARED = [
+  'sourceRepoPath',
+  'suppressedRepoIds',
+  'temporary',
+  'externalPath',
+  'folderPath',
+  'disabledGlobalPluginSelections',
+  'hooks',
+  'alwaysShow',
+  'archiveRetentionDays',
+  'autoArchiveDays',
+  'autoArchiveDeleteBranch',
+  'startPage',
+] as const;
+
+/**
+ * `core.workspace.type.convert`'s single-repo manifest (CAN-9912): the
+ * stored document with the converted project's fields written as Electron
+ * main's conversion writes them, every other key kept as stored.
+ */
+export function applyW5SingleRepoConversion(
+  document: Readonly<Record<string, unknown>>,
+  repoPath: string,
+): Record<string, unknown> {
+  const order = WORKSPACE_MANIFEST_KEYS;
+  let next: Record<string, unknown> = { ...document };
+  next = setKey(next, 'version', 1, order);
+  next = setKey(next, 'type', 'single-repo', order);
+  next = setKey(next, 'repoPath', repoPath, order);
+  next = setKey(next, 'repos', [], order);
+  next = setKey(
+    next,
+    'itemSortMode',
+    document.itemSortMode === 'last-updated' ? 'last-updated' : undefined,
+    order,
+  );
+  next = withScripts(next, readW5ManifestScripts(document), order);
+  for (const key of SINGLE_REPO_CONVERSION_CLEARED)
+    next = setKey(next, key, undefined, order);
   return next;
 }
 

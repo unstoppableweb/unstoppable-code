@@ -329,10 +329,3 @@ export function installOrgDefaultCoworkProvisioning(): void {
     startForContext(state.context);
   });
 }
-
-export function resetOrgCoworkBindingForTests(): void {
-  binding = undefined;
-  installed = false;
-  permanentlyIneligibleOrganizations.clear();
-  forgetProvisioning();
-}

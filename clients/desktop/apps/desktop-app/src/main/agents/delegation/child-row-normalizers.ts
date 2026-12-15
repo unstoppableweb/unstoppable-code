@@ -433,18 +433,11 @@ export class DelegationChildNormalizer {
               string(delta.thinking) ?? '',
             ),
           };
-        else if (delta.type === 'input_json_delta') {
-          const partial = appendText(
-            state.block.__canopyPartialJson,
-            string(delta.partial_json) ?? '',
-          );
-          state.block = {
-            ...state.block,
-            __canopyPartialJson: partial,
-            input: partial,
-          };
-        }
-        this.updateClaudeBlock(state);
+        // A tool's input is not shown while it streams: a partial input can
+        // end mid-credential, where masking cannot recognise it. The completed
+        // `assistant` event carries the whole, masked input (CAN-9834), as in
+        // the main chat's reducer.
+        if (delta.type !== 'input_json_delta') this.updateClaudeBlock(state);
       }
     }
 
@@ -508,7 +501,10 @@ export class DelegationChildNormalizer {
     }
 
     if (event.type === 'user' && Array.isArray(message?.content)) {
-      for (const block of parseClaudeToolResults(message.content)) {
+      const blocks = parseClaudeToolResults(message.content, (toolId) =>
+        this.claudeToolName(toolId),
+      );
+      for (const block of blocks) {
         if (block.type !== 'tool_result') continue;
         const toolId = block.toolUseId;
         const correlation = this.claudeToolIndex.get(toolId);
@@ -542,6 +538,17 @@ export class DelegationChildNormalizer {
     }
 
     return this.publish();
+  }
+
+  /** The tool of an unfinished Claude call this run made. */
+  private claudeToolName(toolId: string): string | undefined {
+    const correlation = this.claudeToolIndex.get(toolId);
+    const use = correlation
+      ? this.claudeTools
+          .get(correlation.id)
+          ?.blocks.find((block) => block.type === 'tool_use')
+      : undefined;
+    return use?.type === 'tool_use' ? use.toolName : undefined;
   }
 
   private updateClaudeBlock(state: ClaudeBlockState): void {

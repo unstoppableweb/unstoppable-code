@@ -1,6 +1,11 @@
 import { InlineCode } from '@canopy/ui-shared/components';
 import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
-import { Stack, Notice, Surface } from '@canopy/ui-shared/components';
+import {
+  ErrorBanner,
+  Stack,
+  Notice,
+  Surface,
+} from '@canopy/ui-shared/components';
 import type { AgentProviderType } from '@canopy/desktop-shared/types';
 import type {
   NormalizedStep,
@@ -32,7 +37,11 @@ import { AnsiOutput } from '../AnsiOutput';
 import { TranscriptViewer } from '../../chat/TranscriptViewer';
 import { LoadingSpinner } from '../../shared/loading/spinners/LoadingSpinner';
 import { TerminalModeBanner } from './TerminalModeBanner';
-import { useArchivedStepLog } from './useArchivedStepLog';
+import {
+  archivedStepLogMessage,
+  archivedStepLogFooter,
+  useArchivedStepLog,
+} from './useArchivedStepLog';
 import {
   stepSessionKey,
   useRetainedSessionValue,
@@ -294,6 +303,12 @@ export function PipelineStepDetail({
     logSources.richLogFile !== undefined && !userToggledLogViewRef.current,
   );
   const richTranscriptAvailable = logSources.richLogFile !== undefined;
+  const archivedLog =
+    logViewMode === 'rich' && richIsSeparateSource && !isStepRunning
+      ? archivedSeparateRichLog
+      : archivedPlainLog;
+  const logMessage = archivedStepLogMessage(archivedLog);
+  const footer = archivedStepLogFooter(archivedLog);
   const loadingOutput =
     logViewMode === 'rich' ? !isStepRunning && loadingRich : loadingPlain;
 
@@ -517,9 +532,16 @@ export function PipelineStepDetail({
         />
 
         <div data-testid={`pipeline-step-log-output-${stepDef.id}`}>
-          {loadingOutput ? (
+          {archivedLog.retry ? (
+            <ErrorBanner
+              error={logMessage}
+              errorSource="archive.stepLog"
+              onRetry={archivedLog.retry}
+              blockMessageFromReplay={false}
+            />
+          ) : logMessage || loadingOutput ? (
             <div className="flex min-h-40 items-center justify-center text-s fg-secondary">
-              Loading output…
+              {logMessage ?? 'Loading output…'}
             </div>
           ) : logViewMode === 'rich' && richTranscriptAvailable ? (
             <Surface variant="subtle" className="overflow-hidden">
@@ -559,6 +581,7 @@ export function PipelineStepDetail({
               className="max-h-120 min-h-40"
             />
           )}
+          {footer && <div className="text-xs fg-secondary">{footer}</div>}
         </div>
       </Stack>
     </div>

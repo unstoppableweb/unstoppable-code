@@ -92,12 +92,6 @@ export async function notifyChatTabsMaterialized(
   const observer = chatTabsWriteObserver;
   if (!observer) return;
   await observer(projectId, worktreeId, data, delta, revision, isCurrent);
-  if (isCurrent?.() === false) return;
-  void import('../shared-containers/publish/scheduler')
-    .then(({ getSharedContainerPublishScheduler }) =>
-      getSharedContainerPublishScheduler().scheduleKnown(projectId, worktreeId),
-    )
-    .catch(() => undefined);
 }
 
 export async function writeChatTabsSnapshotForTests(

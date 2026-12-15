@@ -304,3 +304,16 @@ export {
 export function backgroundExecutionUnavailableMessage(): string {
   return "Couldn't verify access to this activity's resources. It'll try again on the next run.";
 }
+
+/**
+ * CAN-10131: whether saving a schedule that stays off, and isn't being run
+ * now, goes ahead despite `decision`, the check's first refusal. Only a
+ * missing dependency does: a schedule saved off never runs, and turning it on
+ * or running it checks again in full. Any other first refusal (access,
+ * provenance, context, catalog) still blocks the save.
+ */
+export function savingOffIgnoresRefusal(
+  decision: ResourceContextDecision,
+): boolean {
+  return !decision.allow && decision.reason === 'missing-dependency';
+}

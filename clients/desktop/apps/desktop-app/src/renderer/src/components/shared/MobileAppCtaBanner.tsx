@@ -1,9 +1,6 @@
 import { type JSX, useCallback, useEffect, useMemo, useState } from 'react';
-import { Smartphone } from 'lucide-react';
-import {
-  CtaBanner,
-  type CtaBannerAlign,
-} from '@canopy/ui-shared/components/CtaBanner';
+import { CtaBanner } from '@canopy/ui-shared/components/CtaBanner';
+import { PhoneDynamicIslandIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   MobileAppQrPromo,
   type MobileAppQrLink,
@@ -13,15 +10,14 @@ import { brandText } from '@/lib/brand';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { useMobileAppPromo } from '@/hooks/useMobileAppPromo';
 import { useStoreQrCodes } from '@/hooks/useStoreQrCodes';
-import { useInAppNotificationPlacement } from '@/lib/useInAppNotificationPlacement';
 
 /**
  * Desktop adapter wiring the generic {@link CtaBanner} to the mobile-app promo.
  *
  * Mounts inside the in-app notification stack (beside `GuestUpgradeNudge` and
- * the toasts) rather than portalling into the bottom status host — a
- * promotional CTA is not a status indicator, and the stack already follows the
- * user's corner placement preference.
+ * the toasts) as a toast card rather than portalling into the bottom status
+ * host — a promotional CTA is not a status indicator, and the stack already
+ * follows the user's corner placement preference.
  *
  * Gates on the shared `useMobileAppPromo` state, so it is mutually exclusive
  * with `GuestUpgradeNudge` (which gates on guest) by construction, and it
@@ -33,12 +29,6 @@ import { useInAppNotificationPlacement } from '@/lib/useInAppNotificationPlaceme
  */
 export function MobileAppCtaBanner(): JSX.Element | null {
   const { links, showPromotional, snooze } = useMobileAppPromo();
-  // The pill hugs its copy rather than filling the notification column, so it
-  // no longer inherits that column's edge for free. Subscribed, not read once:
-  // `NotificationsTab` changes placement live, without a reload.
-  const placement = useInAppNotificationPlacement();
-  const align: CtaBannerAlign =
-    placement === 'top-right' || placement === 'bottom-right' ? 'end' : 'start';
   // Latched: QR generation starts on the first popover open and the codes stay
   // cached for later opens, so re-expanding never flashes an empty tile.
   const [qrRequested, setQrRequested] = useState(false);
@@ -85,10 +75,9 @@ export function MobileAppCtaBanner(): JSX.Element | null {
   return (
     <CtaBanner
       data-testid="mobile-app-cta-banner"
-      icon={<Smartphone size={16} aria-hidden="true" />}
+      icon={<PhoneDynamicIslandIcon size={16} aria-hidden="true" />}
       message={`Get ${brandText.appName} on your phone`}
       actionLabel="Get the app"
-      align={align}
       onDismiss={snooze}
       dismissAriaLabel={`Dismiss the ${brandText.appName} mobile app reminder`}
       popoverAriaLabel={`${brandText.appName} mobile apps`}

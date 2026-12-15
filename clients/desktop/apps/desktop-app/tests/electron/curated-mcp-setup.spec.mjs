@@ -135,24 +135,44 @@ test('curated device install can be cancelled in detail and reconnected from Cus
     expect(await fixture.consent()).toBe(200);
     await expect.poll(() => fixture.authenticatedToolLists).toBeGreaterThan(0);
     expect(fixture.exchanges).toBe(1);
+    // The cache is visible before the final credential check. Wait for the
+    // connected health result published with that same discovery timestamp.
     await expect
       .poll(() =>
         window.evaluate(
           async ({ serverId, configId }) => {
             const tools = await window.mcpServers.getTools(serverId, configId);
-            return tools?.tools;
+            if (!tools) return null;
+            const statuses = await window.mcpServers.listStatus();
+            const status = statuses.find((item) => item.serverId === serverId);
+            return {
+              tools: tools.tools,
+              connection: status?.connectionStatus,
+              sameProbe: status?.lastCheckedAt === tools.discoveredAt,
+            };
           },
           { serverId, configId },
         ),
       )
-      .toEqual([TOOL_NAME]);
-    await row.getByText(/^Golden notes$/i).click();
-    await expect(detail).toBeVisible();
-    await expect(window.getByTestId('detail-primary-cta')).toHaveAttribute(
-      'data-state',
-      'try',
+      .toEqual({
+        tools: [TOOL_NAME],
+        connection: 'connected',
+        sameProbe: true,
+      });
+    // The row keeps Test connection disabled until its action finishes.
+    // Inspect the menu without starting a second row probe.
+    const menu = row.getByTestId(
+      `customize-row-menu-mcp-catalog:${CURATED_KEY}`,
     );
-    await expect(window.getByTestId('detail-primary-cta')).toBeEnabled();
+    await menu.click();
+    await expect(
+      window.getByRole('menuitem', { name: 'Test connection', exact: true }),
+    ).toBeEnabled();
+    await window.keyboard.press('Escape');
+    await expect(menu).toHaveAttribute('aria-expanded', 'false');
+    await expect(signIn).toBeHidden();
+    // Opening the detail starts another verification for this config. Finish
+    // the explicit check first because a newer probe cancels the previous one.
     expect(
       await window.evaluate(
         ({ serverId, configId }) => {
@@ -168,6 +188,13 @@ test('curated device install can be cancelled in detail and reconnected from Cus
         { serverId, configId },
       ),
     ).toMatchObject({ status: 'ready', tools: [TOOL_NAME] });
+    await row.getByText(/^Golden notes$/i).click();
+    await expect(detail).toBeVisible();
+    await expect(window.getByTestId('detail-primary-cta')).toHaveAttribute(
+      'data-state',
+      'try',
+    );
+    await expect(window.getByTestId('detail-primary-cta')).toBeEnabled();
     expect(await savedConfiguration()).toEqual(saved);
   } finally {
     await testInfo.attach('fixture-http-stages', {

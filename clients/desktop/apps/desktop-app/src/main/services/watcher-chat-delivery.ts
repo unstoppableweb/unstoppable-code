@@ -173,7 +173,27 @@ export function isTerminalBackedClaudeTab(tab: PersistedChatTab): boolean {
 async function deliverWithinScope(
   delivery: GeneratedWatcherMessageDelivery,
   scope: ChatScopeKey,
+  options?: { readonly canDeliver?: () => boolean },
 ): Promise<GeneratedWatcherMessageDeliveryOutcome> {
+  if (options?.canDeliver && !options.canDeliver()) {
+    return 'parent_gone';
+  }
+  // CAN-10128: under the daemon route a served chat's presence and archive
+  // answer come from the core snapshot, never main's recovered store, and its
+  // settings are refused before main reconciles anything: the delivery stays
+  // pending instead of being dropped as if the chat were gone. A served chat
+  // therefore never reaches the delivered or terminal presenter answers.
+  const { routeTaskChatSettingsRead, TaskChatSettingsUnservedError } =
+    await import('../project-discovery/runtime-state');
+  const route = await routeTaskChatSettingsRead(
+    delivery.projectId,
+    delivery.worktreeId,
+    delivery.chatId,
+  );
+  if (route.kind === 'missing' || route.kind === 'read_only')
+    return 'parent_gone';
+  if (route.kind === 'settings_unserved')
+    throw new TaskChatSettingsUnservedError();
   const usageCleanupBefore = Date.now();
   const state = (await import('./chat-state-service')).getChatStateService();
   const recovered = await state.recoverHostRuntime(scope);
@@ -305,13 +325,21 @@ async function deliverWithinScope(
         : 'user',
   };
 
+  if (options?.canDeliver && !options.canDeliver()) {
+    return 'parent_gone';
+  }
   const target = { ...scope, chatId: delivery.chatId };
-  (await import('./stopped-turn-resume-service'))
+  (
+    await import('@canopy/core-runtime/node/chat/state/services/stopped-turn-resume-service')
+  )
     .getStoppedTurnResumeService()
     .invalidateForNewTurn(target, delivery.userMessageId);
   if (__CANOPY_E2E__) {
     recordE2eWatcherDelivery(delivery);
     await waitForE2eWatcherDeliveryHold(delivery.chatId);
+  }
+  if (options?.canDeliver && !options.canDeliver()) {
+    return 'parent_gone';
   }
   await chatService.dispatchLocalWorktreeChatMessage(request);
   await (
@@ -322,6 +350,7 @@ async function deliverWithinScope(
 
 async function enqueueGeneratedWatcherMessage(
   delivery: GeneratedWatcherMessageDelivery,
+  options?: { readonly canDeliver?: () => boolean },
 ): Promise<GeneratedWatcherMessageDeliveryOutcome> {
   const scope = {
     projectId: delivery.projectId,
@@ -332,11 +361,14 @@ async function enqueueGeneratedWatcherMessage(
   const current = previous
     .catch(() => undefined)
     .then(async () => {
+      if (options?.canDeliver && !options.canDeliver()) {
+        return 'parent_gone' as const;
+      }
       const state = (
         await import('./chat-state-service')
       ).getChatStateService();
       return state.runWithScopeActivity(scope, () =>
-        deliverWithinScope(delivery, scope),
+        deliverWithinScope(delivery, scope, options),
       );
     });
   const settled = current.then(
@@ -353,7 +385,11 @@ async function enqueueGeneratedWatcherMessage(
 
 export async function deliverGeneratedWatcherMessageToChat(
   delivery: GeneratedWatcherMessageDelivery,
+  options?: { readonly canDeliver?: () => boolean },
 ): Promise<GeneratedWatcherMessageDeliveryOutcome> {
+  if (options?.canDeliver && !options.canDeliver()) {
+    return 'parent_gone';
+  }
   validateId(delivery.projectId, 'projectId');
   validateId(delivery.worktreeId, 'worktreeId');
   validateId(delivery.chatId, 'chatId');
@@ -375,7 +411,7 @@ export async function deliverGeneratedWatcherMessageToChat(
     return 'parent_gone';
   }
 
-  return enqueueGeneratedWatcherMessage(delivery);
+  return enqueueGeneratedWatcherMessage(delivery, options);
 }
 
 export async function deliverWatcherMessageToChat(

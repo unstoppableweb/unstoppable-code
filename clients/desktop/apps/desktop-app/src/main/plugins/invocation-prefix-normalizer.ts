@@ -1,5 +1,7 @@
 import type { InvocableInventoryKind } from '@canopy/desktop-shared/types';
-import { BUILTIN_APP_PLUGIN_NAME } from './codex-plugin-compat';
+
+/** The aggregate Codex plugin's name (the compat worker's, kept off main). */
+export const BUILTIN_APP_PLUGIN_NAME = 'builtin-app-plugin';
 
 export interface InvocationTokenInventoryEntry {
   invocationKey: string;

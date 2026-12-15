@@ -1488,6 +1488,14 @@ onPullRequestSwept((event) => {
   }
 });
 
+/**
+ * Drops cached responses only. Unlike a reset, reads in flight keep their
+ * generation and still resolve; the heap guard uses this under memory pressure.
+ */
+export function dropGitHubPullRequestReadCache(): void {
+  cache.clear();
+}
+
 /** Forget every cached status; call when GitHub credentials change. */
 export function resetGitHubPullRequestReadModel(): void {
   bumpGeneration();

@@ -1,15 +1,18 @@
 import type { BrowserWindow } from 'electron';
 import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { CanopyClientError } from '@canopy/core-client';
 import type { RedeemedExecutionSecrets } from '@canopy/core-runtime/node/execution-secrets';
 import {
   PipelineDrainTimeoutError,
+  pipelineControlFailedError,
   pipelineExecutionNotFoundError,
   pipelineStartFailedError,
+  type PipelineControlRequest,
 } from '@canopy/core-runtime/node/pipeline';
 import {
   CanopyChildEnvironmentSchema,
@@ -17,6 +20,8 @@ import {
   WorkerPipelineHostLaunchSchema,
   type CanopyCallerDescriptor,
   type WorkerPipelineCancelMode,
+  type WorkerPipelineControlOutcome,
+  type WorkerPipelineControlResult,
   type WorkerPipelineExecution,
   type WorkerPipelineExecutionResult,
   type WorkerPipelineExecutionStartParams,
@@ -71,6 +76,7 @@ import type {
 import {
   daemonUnreachableReason,
   markUnreachable,
+  type ElectronDaemonSession,
 } from '../canopy-runtime/electron-daemon-connection';
 import {
   getElectronDaemonConnections,
@@ -84,13 +90,20 @@ import {
   type DaemonRouteNote,
 } from '../canopy-runtime/daemon-route-telemetry';
 import { isDaemonPipelineOwnerPossible } from '../canopy-runtime/electron-daemon-owner';
+import {
+  DAEMON_DOMAIN_IDS,
+  getDaemonDomainRoute,
+} from '../canopy-runtime/electron-daemon-runtime-client';
+import type { CloudAccountDaemonRoute } from '../canopy-runtime/daemon-cloud-account-cutover';
 import { getExecutionAccounting } from '../execution-accounting';
 import { reportPipelinePersistFailure } from './instrumentation';
 import {
   DaemonPipelineExecutionHandle,
+  getDaemonPipelineExecutionHandle,
   registerDaemonPipelineExecution,
   type DaemonPipelineEventsFrame,
   type DaemonPipelineEventsSubscription,
+  type DaemonPipelineExecutionHandleOptions,
 } from './daemon-pipeline-execution';
 import {
   catchUpDaemonCommitHooks,
@@ -98,6 +111,7 @@ import {
   hasDaemonCommitHooksPending,
   hasDaemonCommitSteps,
   markDaemonCommitHooksPending,
+  daemonCommitHookScansSettled,
   type DaemonCommitHookScope,
 } from './daemon-pipeline-commit-hooks';
 import {
@@ -110,6 +124,7 @@ import type { prepareNativePipelineStartAdmission } from './daemon-pipeline-star
 import { desktopPipelineHostActionsOf } from './pipeline-host-requests';
 import { isErrnoException } from '../lib/type-guards';
 import { attachDaemonPipelineOwnerRun } from './daemon-pipeline-model-owner';
+import type { PipelineOwnerRun } from './pipeline-owner-requests';
 import { registerDaemonDefinitionOwnerRequests } from './daemon-definition-owner-requests';
 import { resolveCodexRuntimeEnvironmentProfile } from '../lib/user-environment-runtime';
 import { buildModelRegistrySnapshot } from '@canopy/execution-engine/node/pipelines/executor/model-registry-snapshot';
@@ -145,13 +160,6 @@ export function daemonPipelineRouteExclusion(
   if (input.context?.localWindow !== true) return 'caller';
   if (input.daemonLatched) return 'latched';
   return null;
-}
-
-/** Whether a renderer start may go to the daemon, as code (D6). */
-export function isDaemonPipelineRouteEligible(
-  input: DaemonPipelineRouteInput,
-): boolean {
-  return daemonPipelineRouteExclusion(input) === null;
 }
 
 function isDaemonPipelinePlatformEligible(
@@ -648,7 +656,9 @@ export function noteDaemonPipelineFallback(error: unknown): boolean {
 const owner = new AbortController();
 
 /** Main's own workflow session with the daemon, under its verified authority. */
-async function client(): Promise<ElectronDaemonClient> {
+async function pipelineSession(): Promise<
+  ElectronDaemonSession<ElectronDaemonClient>
+> {
   getElectronDaemonHealth().setConsumerEnabled('pipelines', true);
   const { authorityId } = await getElectronDaemonFilesContext();
   const caller: CanopyCallerDescriptor = {
@@ -658,8 +668,68 @@ async function client(): Promise<ElectronDaemonClient> {
     interfaceKind: 'desktop',
     grants: [WORKER_PIPELINE_GRANTS.read, WORKER_PIPELINE_GRANTS.write],
   };
-  return (await getElectronDaemonConnections().get(caller, owner.signal))
-    .client;
+  return getElectronDaemonConnections().get(caller, owner.signal);
+}
+
+async function client(): Promise<ElectronDaemonClient> {
+  return (await pipelineSession()).client;
+}
+
+/** How long a keyed resend waits for the dropped session to reconnect. */
+const DAEMON_PIPELINE_RESEND_RECONNECT_MS = 30_000;
+
+/**
+ * The client a keyed resend goes out on. A connection that dropped leaves
+ * the cached session in place while its lease reconnects, and its `client`
+ * getter refuses until then: wait for the lease to be live on a connected
+ * client first. Rejects, unreachable, when the session ends or the wait
+ * runs out.
+ */
+async function reconnectedClient(): Promise<ElectronDaemonClient> {
+  const session = await pipelineSession();
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let unregister: (() => void) | undefined;
+    const settle = (message?: string): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      session.signal.removeEventListener('abort', ended);
+      unregister?.();
+      if (message === undefined) {
+        resolve();
+        return;
+      }
+      const error = new CanopyClientError({
+        kind: 'unavailable',
+        message,
+        retry: { kind: 'never' },
+      });
+      markUnreachable(error, 'connection_lost');
+      reject(error);
+    };
+    const ended = (): void =>
+      settle('The background service session ended before it reconnected.');
+    const timer = setTimeout(
+      () => settle('The background service did not reconnect in time.'),
+      DAEMON_PIPELINE_RESEND_RECONNECT_MS,
+    );
+    if (session.signal.aborted) {
+      ended();
+      return;
+    }
+    session.signal.addEventListener('abort', ended, { once: true });
+    // A live lease issues the registration before `register` returns.
+    const remove = session.lease.register(
+      `pipeline-resend:${randomUUID()}`,
+      (_lease, connected) => {
+        if (!connected.signal.aborted) settle();
+      },
+    );
+    if (settled) remove();
+    else unregister = remove;
+  });
+  return session.client;
 }
 
 /** A daemon run's step notifications, shown in its space as an in-process run's are (CAN-5868). */
@@ -923,23 +993,21 @@ async function startPipelineRoute(
       : (): void => undefined;
   // A model step can ask its owner before the start returns (CAN-5095): its
   // run's owner context answers from the start's own scope until it settles.
-  const detachOwner = launch.pipelineLaunch.providerBinaries
-    ? attachDaemonPipelineOwnerRun({
+  const ownerRun: PipelineOwnerRun | undefined = launch.pipelineLaunch
+    .providerBinaries
+    ? {
         executionId: params.executionId,
         scope: () => ({
-          ...(options.projectId !== undefined && {
-            projectId: options.projectId,
-          }),
-          ...(options.worktreeId !== undefined && {
-            worktreeId: options.worktreeId,
-          }),
-          ...(options.executionContext !== undefined && {
-            executionContext: options.executionContext,
-          }),
+          projectId: options.projectId,
+          worktreeId: options.worktreeId,
+          executionContext: options.executionContext,
           folder: options.executionCheckoutRoot ?? options.cwd,
         }),
         secretValues: getSecretValues(secrets.env),
-      })
+      }
+    : undefined;
+  const detachOwner = ownerRun
+    ? attachDaemonPipelineOwnerRun(ownerRun)
     : undefined;
   let handedOff = false;
   try {
@@ -1002,10 +1070,13 @@ async function startPipelineRoute(
                   )
                 )
                   return independent;
-                const { daemonCloudAccountAdmissionIdentity } =
-                  await import('../canopy-cloud/daemon-account-provisioning');
-                const accountIdentity =
-                  await daemonCloudAccountAdmissionIdentity(session);
+                const cloudAccountRoute =
+                  getDaemonDomainRoute<CloudAccountDaemonRoute>(
+                    DAEMON_DOMAIN_IDS.cloudAccount,
+                  );
+                const accountIdentity = cloudAccountRoute
+                  ? await cloudAccountRoute.admissionIdentity(session)
+                  : undefined;
                 if (accountIdentity === undefined) return independent;
                 return inspectNativePipelineLaunch({
                   ...input,
@@ -1032,8 +1103,10 @@ async function startPipelineRoute(
       if (
         targetSurvival.nativeRouteEvidence &&
         !(
-          await import('../canopy-cloud/daemon-account-provisioning')
-        ).isDaemonCloudAccountAuthorityActive(target)
+          getDaemonDomainRoute<CloudAccountDaemonRoute>(
+            DAEMON_DOMAIN_IDS.cloudAccount,
+          )?.provisioned(target) ?? false
+        )
       ) {
         const legacy = { ...targetSurvival.nativeRouteEvidence };
         delete legacy.policyScope;
@@ -1088,21 +1161,22 @@ async function startPipelineRoute(
       if (clientErrorCode(error) === 'worker.pipeline.hostUnavailable') {
         getElectronDaemonHealth().noteFallback('pipelines', 'host_unavailable');
         note('host_unavailable');
-        return fallBack();
+        return await fallBack();
       }
       // The daemon saw no owner subscription and ran nothing (CAN-5771).
       if (clientErrorCode(error) === 'worker.pipeline.ownerUnavailable') {
         note('owner_unavailable');
-        return fallBack();
+        return await fallBack();
       }
       const dropped =
         session.signal.aborted && !owner.signal.aborted
           ? markUnreachable(error, 'connection_lost')
           : error;
       if (daemonUnreachableReason(dropped) === null) throw answerOf(error);
-      // The start may have run: resend it once, keyed, never in process.
+      // The start may have run: resend it once, keyed, never in process,
+      // once the session reconnected.
       try {
-        session = await client();
+        session = await reconnectedClient();
         await send(session);
       } catch (resendError) {
         throw pipelineStartFailedError(resendError);
@@ -1112,11 +1186,13 @@ async function startPipelineRoute(
     note('served');
     const { executionId } = params;
     const executionsDir = options.runtime.executionsDir;
+    await markDaemonRun(executionsDir, executionId, {
+      ownerBound: ownerBound && hostActions !== undefined,
+      modelSteps: ownerRun !== undefined,
+      commitHooks: commitHooksPending,
+    });
     const state = await loadExecutionState(executionId, executionsDir);
-    if (!state)
-      throw pipelineStartFailedError(
-        new Error('The background workflow run has no stored state.'),
-      );
+    if (!state) throw pipelineStartFailedError(new Error(NO_STORED_STATE));
     const host = await import('./pipeline-worker-host');
     const dispatch = await import('./pipeline-worker-dispatch');
     const notifications = await daemonPipelineNotifications();
@@ -1177,6 +1253,352 @@ async function startPipelineRoute(
   }
 }
 
+const DAEMON_RUN_MARKER = 'daemon-run.json';
+const NO_STORED_STATE = 'The background workflow run has no stored state.';
+
+/**
+ * What the app recorded when the daemon took a run: that it ran there, and
+ * whether its steps ask this app as their owner (host steps, model steps), so
+ * a later control restores those bindings, after an app restart too.
+ */
+interface DaemonRunMark {
+  readonly ownerBound: boolean;
+  readonly modelSteps: boolean;
+  /** The app runs its commit steps' precommit-failure hooks (CAN-6012 D3). */
+  readonly commitHooks: boolean;
+}
+
+/** `<executionsDir>/<executionId>/host/daemon-run.json`: this app sent the run to the daemon. */
+function daemonRunMarkerPath(
+  executionsDir: string,
+  executionId: string,
+): string {
+  return path.join(executionsDir, executionId, 'host', DAEMON_RUN_MARKER);
+}
+
+/**
+ * Records, in the run's main-owned host folder, that the daemon runs this
+ * execution (CAN-9910 S3), so its recovery controls go to the daemon after an
+ * app restart too, and never to a second writer in this app.
+ */
+async function markDaemonRun(
+  executionsDir: string,
+  executionId: string,
+  mark: DaemonRunMark,
+): Promise<void> {
+  const file = daemonRunMarkerPath(executionsDir, executionId);
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, `${JSON.stringify({ version: 1, ...mark })}\n`, {
+    mode: 0o600,
+  });
+}
+
+/** The run's mark, from its durable file; null when this app never sent it to the daemon. */
+export async function readDaemonRunMark(
+  executionsDir: string,
+  executionId: string,
+): Promise<DaemonRunMark | null> {
+  const parsed: unknown = await readFile(
+    daemonRunMarkerPath(executionsDir, executionId),
+    'utf8',
+  )
+    .then((text): unknown => JSON.parse(text))
+    .catch(() => null);
+  if (typeof parsed !== 'object' || parsed === null) return null;
+  const flag = (name: string): boolean => Reflect.get(parsed, name) === true;
+  return {
+    ownerBound: flag('ownerBound'),
+    modelSteps: flag('modelSteps'),
+    commitHooks: flag('commitHooks'),
+  };
+}
+
+/** Drops the mark of a run the app took over from the daemon. */
+export async function forgetDaemonRun(
+  executionsDir: string,
+  executionId: string,
+): Promise<void> {
+  await rm(daemonRunMarkerPath(executionsDir, executionId), { force: true });
+}
+
+/**
+ * Whether a run this app sent to the daemon takes its recovery controls
+ * there (CAN-9910 S3): the platforms its start goes to, Windows included
+ * (#13001 gives every daemon spawn its owner credential), while the daemon
+ * is not latched unreachable.
+ */
+export function selectDaemonPipelineControl(): boolean {
+  return (
+    isDaemonPipelinePlatformEligible(hostPlatform()) &&
+    !getElectronDaemonHealth().isLatched()
+  );
+}
+
+/** A control's params without its secret bindings, which never cross. */
+function withoutBindings<P extends { readonly secrets?: unknown }>(
+  params: P,
+): Omit<P, 'secrets'> {
+  const { secrets: _bindings, ...rest } = params;
+  void _bindings;
+  return rest;
+}
+
+/** What one daemon control carries besides its request (CAN-9910 S3). */
+export interface DaemonPipelineControlCarry {
+  /** The execution secrets core redeemed for this control alone. */
+  readonly secretEnv: Readonly<Record<string, string>>;
+  /**
+   * The run's current public environment, as the app's own resume uses;
+   * absent for a held control, which starts nothing.
+   */
+  readonly env?: Readonly<Record<string, string>>;
+  /**
+   * The app admitted no new start: a variant cancel is recorded and a run
+   * it would continue stays paused.
+   */
+  readonly holdPaused?: boolean;
+}
+
+/**
+ * The Codex app-server profile a control's run uses, resolved now, as a
+ * start resolves it: the daemon keeps no earlier one, whose values may
+ * include a secret revoked since (CAN-9910 S3).
+ */
+function controlCodexEnvironment(
+  projectId: string | undefined,
+): NonNullable<WorkerPipelineHostLaunch['codexEnvironment']> {
+  const profile = resolveCodexRuntimeEnvironmentProfile({
+    runtime: 'pipeline',
+    ...(projectId ? { workspaceId: projectId } : {}),
+  });
+  return {
+    environment: definedEntries(profile.environment),
+    logicalWorkspaceEnvironmentId: profile.logicalWorkspaceEnvironmentId,
+  };
+}
+
+/**
+ * Sends one recovery control with the secrets redeemed for it. Bindings
+ * never cross: the daemon redeems nothing, so the values travel in
+ * `_execution.pipelineControl` for this control only.
+ */
+async function sendPipelineControl(
+  control: PipelineControlRequest,
+  carry: DaemonPipelineControlCarry,
+  codexEnvironment: WorkerPipelineHostLaunch['codexEnvironment'],
+): Promise<WorkerPipelineControlResult> {
+  let session: ElectronDaemonClient;
+  try {
+    session = await client();
+  } catch (error) {
+    noteDaemonPipelineFallback(error);
+    throw answerOf(error);
+  }
+  const options = {
+    metadata: { idempotencyKey: control.params.requestId },
+    execution: {
+      childEnvironment: {},
+      pipelineControl: {
+        secretEnv: { ...carry.secretEnv },
+        ...(carry.env && { env: { ...carry.env } }),
+        ...(codexEnvironment && { codexEnvironment }),
+        ...(carry.holdPaused && { holdPaused: true as const }),
+      },
+    },
+  };
+  const send = (
+    target: ElectronDaemonClient,
+  ): Promise<WorkerPipelineControlResult> => {
+    switch (control.operation) {
+      case 'worker.pipeline.execution.resume':
+        return target.instruction(
+          control.operation,
+          withoutBindings(control.params),
+          options,
+        );
+      case 'worker.pipeline.execution.retry':
+        return target.instruction(
+          control.operation,
+          withoutBindings(control.params),
+          options,
+        );
+      case 'worker.pipeline.matrixJob.retry':
+        return target.instruction(
+          control.operation,
+          withoutBindings(control.params),
+          options,
+        );
+      case 'worker.pipeline.matrixVariant.cancel':
+        return target.instruction(control.operation, control.params, options);
+    }
+  };
+  try {
+    return await send(session);
+  } catch (error) {
+    const dropped =
+      session.signal.aborted && !owner.signal.aborted
+        ? markUnreachable(error, 'connection_lost')
+        : error;
+    if (daemonUnreachableReason(dropped) === null) {
+      noteDaemonPipelineFallback(dropped);
+      throw answerOf(error);
+    }
+    // The control may have reached the daemon and started work: resend it
+    // once, keyed by the same request id, so the daemon's receipt answers
+    // with what it did (an identical resend replays, one still under way is
+    // joined). A daemon that restarted meanwhile no longer holds the run and
+    // answers executionNotFound, so the app takes over a run nothing runs.
+    // The resend waits for the dropped session to reconnect.
+    try {
+      return await send(await reconnectedClient());
+    } catch (resendError) {
+      noteDaemonPipelineFallback(resendError);
+      throw answerOf(resendError);
+    }
+  }
+}
+
+/**
+ * Sends a Resume, Retry, matrix job retry or matrix variant cancel of a run
+ * this app started in the daemon (CAN-9910 S3). The caller authorized it and
+ * core redeemed `secretEnv` for this control alone. A paused run lost its
+ * follower, and with it the host steps and model owner context its steps
+ * ask; the daemon can restart the run as soon as the control arrives, so both
+ * are registered first. A run that runs again gets a new follower, carrying
+ * them, that streams its events until it pauses or ends. Resolves null when
+ * the daemon no longer holds the run (it restarted since), so the app may
+ * take over a run nothing executes.
+ */
+export async function controlPipelineInDaemon(
+  control: PipelineControlRequest,
+  carry: DaemonPipelineControlCarry,
+  executionsDir: string,
+): Promise<{
+  readonly outcome: WorkerPipelineControlOutcome;
+  readonly state: ExecutionState;
+} | null> {
+  const { executionId } = control.params;
+  const target =
+    control.operation === 'worker.pipeline.execution.retry' &&
+    control.params.mode === 'from_start' &&
+    control.params.newExecutionId !== undefined
+      ? control.params.newExecutionId
+      : executionId;
+  // The run's bindings, rebuilt from what its start stored: its follower
+  // released them when it paused, and an app restart forgets them.
+  const mark = (await readDaemonRunMark(executionsDir, executionId)) ?? {
+    ownerBound: false,
+    modelSteps: false,
+    commitHooks: false,
+  };
+  const stored = await loadExecutionState(executionId, executionsDir);
+  const actions =
+    mark.ownerBound && stored
+      ? desktopPipelineHostActionsOf(
+          (
+            await import('./execution-runtime')
+          ).createElectronExecutionRuntime(),
+        )
+      : undefined;
+  const hostSteps =
+    stored && actions
+      ? {
+          context: {
+            pipelineId: stored.pipeline_id,
+            pipelineName: stored.pipeline_snapshot.name,
+            executionContext: stored.execution_context,
+            initiationSource: stored.initiation_source,
+            agentOrigin: stored.agent_origin,
+            initiator: stored.initiator,
+          },
+          actions,
+        }
+      : undefined;
+  const ownerRun: PipelineOwnerRun | undefined =
+    mark.modelSteps && stored
+      ? {
+          executionId: target,
+          scope: () => ({
+            projectId: stored.project_id,
+            worktreeId: stored.worktree_id,
+            executionContext: stored.execution_context,
+            folder: stored.execution_checkout_root ?? stored.cwd,
+          }),
+          secretValues: getSecretValues(carry.secretEnv),
+        }
+      : undefined;
+  if (hostSteps) {
+    registerDaemonDefinitionOwnerRequests();
+    await ensureDaemonPipelineOwnerSettlement();
+  }
+  const release = hostSteps
+    ? expectDaemonPipelineHostSteps(target, { executionsDir, hostSteps })
+    : (): void => undefined;
+  const detachOwner = ownerRun
+    ? attachDaemonPipelineOwnerRun(ownerRun)
+    : undefined;
+  let handedOff = false;
+  try {
+    // The paused follower's scans cleared the hooks' pending mark: once they
+    // have run, the run that goes on is marked before the control is sent,
+    // so startup catches up after a crash too.
+    if (mark.commitHooks) {
+      await daemonCommitHookScansSettled(executionId);
+      await markDaemonCommitHooksPending(executionsDir, target);
+    }
+    let result: WorkerPipelineControlResult;
+    try {
+      result = await sendPipelineControl(
+        control,
+        carry,
+        // Only a run with model steps can reach Codex, and a held control
+        // starts nothing.
+        mark.modelSteps && stored && !carry.holdPaused
+          ? controlCodexEnvironment(stored.project_id)
+          : undefined,
+      );
+    } catch (error) {
+      // The daemon lost the run, for one when it restarted since.
+      if (
+        error instanceof CanopyOperationError &&
+        error.payload.code === 'worker.pipeline.executionNotFound'
+      )
+        return null;
+      throw error;
+    }
+    const id = result.execution.executionId;
+    if (id !== executionId) await markDaemonRun(executionsDir, id, mark);
+    const state = await loadExecutionState(id, executionsDir);
+    if (!state) throw pipelineControlFailedError(new Error(NO_STORED_STATE));
+    // A new follower carries the run on, or, for a run the control left
+    // paused or ended, reports that state to every window and subscriber
+    // once and settles. Its commit hooks come from the mark: the previous
+    // follower cleared their pending file when it paused. Only a run the
+    // daemon started again is Workflow Advisor's to watch.
+    if (!getDaemonPipelineExecutionHandle(id)) {
+      await followResumedDaemonRun(
+        state,
+        executionsDir,
+        true,
+        {
+          ...(hostSteps && { ownerBound: true, hostSteps }),
+          ...(detachOwner && { detachOwner }),
+          ...(mark.commitHooks && {
+            commitHooks: await daemonCommitHooks(state),
+          }),
+        },
+        { attach: true, advise: result.outcome === 'started' },
+      );
+      handedOff = true;
+    }
+    return { outcome: result.outcome, state };
+  } finally {
+    release();
+    // Nothing runs again here, so its steps ask nothing until the next control.
+    if (!handedOff) void detachOwner?.(null).catch(() => undefined);
+  }
+}
+
 /** Cancel or drain a daemon run Electron main follows (D11). */
 export async function cancelPipelineInDaemon(
   executionId: string,
@@ -1213,6 +1635,18 @@ function isLiveOtherProcess(pid: number | undefined): boolean {
 }
 
 /**
+ * Whether another live process, such as the daemon's pipeline host after an
+ * app restart, still executes this stored run (D10, CAN-9910 S3): the app
+ * then takes no recovery control of it, so it never becomes a second writer.
+ */
+export function isExecutedElsewhere(state: ExecutionState): boolean {
+  return (
+    (state.status === 'running' || state.status === 'pending') &&
+    isLiveOtherProcess(state.owner_pid)
+  );
+}
+
+/**
  * A resumed run skips the start lifecycle, so it takes only the wake lock
  * that start would have taken. Its settle reports a save that failed, as an
  * in-process run's does (CAN-7095).
@@ -1239,9 +1673,6 @@ export async function followSurvivingDaemonRuns(
   executionIds: readonly string[],
   executionsDir: string,
 ): Promise<void> {
-  const host = await import('./pipeline-worker-host');
-  const dispatch = await import('./pipeline-worker-dispatch');
-  const notifications = await daemonPipelineNotifications();
   const daemonServes = isDaemonPipelinePlatformEligible(hostPlatform());
   for (const executionId of executionIds) {
     const state = await loadExecutionState(executionId, executionsDir).catch(
@@ -1253,32 +1684,139 @@ export async function followSurvivingDaemonRuns(
       !isLiveOtherProcess(state.owner_pid)
     )
       continue;
-    const handle = new DaemonPipelineExecutionHandle({
-      executionId,
-      initialState: state,
-      executionsDir,
-      ...(daemonServes && {
-        openEvents: async (
-          onFrame: (frame: DaemonPipelineEventsFrame) => void,
-        ): Promise<DaemonPipelineEventsSubscription> =>
-          openDaemonPipelineEvents(await client(), executionId, onFrame),
-      }),
-      cancel: (): Promise<WorkerPipelineExecution> =>
-        cancelPipelineInDaemon(executionId, 'finalize'),
-      deliverEvent: (event): void =>
-        host.deliverDaemonPipelineEvent(event, { executionsDir }),
-      deliverOutput: (event): void => host.deliverDaemonPipelineOutput(event),
-      deliverNotification: notifications(state),
-      // Only a run this app marked is its to hook (CAN-6012 D3).
-      ...((await hasDaemonCommitHooksPending(executionsDir, executionId)) && {
-        commitHooks: await daemonCommitHooks(state),
-      }),
-      sweep: async (id): Promise<void> => {
-        await dispatch.sweepOrphanedPipelinesThroughLocalWorker([id]);
-      },
-      lifecycle: resumedRunLifecycle(executionId),
-    });
-    registerDaemonPipelineExecution(handle);
-    handle.follow({ resumed: true });
+    await followResumedDaemonRun(state, executionsDir, daemonServes);
   }
+}
+
+/**
+ * Follows a daemon run this launch did not start, or one a recovery control
+ * restarted (CAN-9910 S3), carrying `extra` (its owner bindings, if any).
+ */
+async function followResumedDaemonRun(
+  state: ExecutionState,
+  executionsDir: string,
+  daemonServes: boolean,
+  extra: Pick<
+    DaemonPipelineExecutionHandleOptions,
+    'ownerBound' | 'hostSteps' | 'detachOwner' | 'commitHooks'
+  > = {},
+  join: {
+    /** Joins the run's existing subscribers, which outlive its paused follower. */
+    readonly attach: boolean;
+    /**
+     * Workflow Advisor watches it: only a run a control started again. A
+     * control that left it paused or ended adds no Advisor turn.
+     */
+    readonly advise: boolean;
+  } = { attach: false, advise: false },
+): Promise<void> {
+  const { attach, advise } = join;
+  const executionId = state.id;
+  const host = await import('./pipeline-worker-host');
+  const dispatch = await import('./pipeline-worker-dispatch');
+  const notifications = await daemonPipelineNotifications();
+  const handle = new DaemonPipelineExecutionHandle({
+    executionId,
+    initialState: state,
+    executionsDir,
+    ...(daemonServes && {
+      openEvents: async (
+        onFrame: (frame: DaemonPipelineEventsFrame) => void,
+      ): Promise<DaemonPipelineEventsSubscription> =>
+        openDaemonPipelineEvents(await client(), executionId, onFrame),
+    }),
+    cancel: (): Promise<WorkerPipelineExecution> =>
+      cancelPipelineInDaemon(executionId, 'finalize'),
+    deliverEvent: (event): void =>
+      host.deliverDaemonPipelineEvent(event, { executionsDir }),
+    deliverOutput: (event): void => host.deliverDaemonPipelineOutput(event),
+    deliverNotification: notifications(state),
+    // Only a run this app marked is its to hook (CAN-6012 D3).
+    ...((await hasDaemonCommitHooksPending(executionsDir, executionId)) && {
+      commitHooks: await daemonCommitHooks(state),
+    }),
+    sweep: async (id): Promise<void> => {
+      await dispatch.sweepOrphanedPipelinesThroughLocalWorker([id]);
+    },
+    lifecycle: resumedRunLifecycle(executionId),
+    ...extra,
+  });
+  registerDaemonPipelineExecution(handle);
+  if (attach) {
+    // As a start's daemon run: its subscribers and its core run record
+    // follow the new handle.
+    dispatch.followExecutionHandle(handle);
+  }
+  if (advise) {
+    // As a start's: Workflow Advisor's reports and ETA follow a run that
+    // goes on.
+    const [{ getPipelineAdvisorService }, runtime, { getMainWindow }] =
+      await Promise.all([
+        import('./pipeline-advisor'),
+        import('./execution-runtime'),
+        import('../lib/main-window-focus'),
+      ]);
+    getPipelineAdvisorService().watchExecution({
+      handle,
+      runtime: runtime.createElectronExecutionRuntime(getMainWindow),
+      getWindow: getMainWindow,
+    });
+  }
+  // A run a control resumed that already ended still reports what its steps
+  // notified meanwhile (CAN-9910 S3).
+  handle.follow({ resumed: true, drain: attach });
+}
+
+/**
+ * The pipeline workflow daemon route gateway returned by the Lane 7 seam
+ * (CAN-9913). Each field is a function already owned by this module; callers
+ * resolve it through `resolvePipelineDaemonRoute()`.
+ */
+export interface PipelineDaemonRouteGateway {
+  selectDaemonPipeline: typeof selectDaemonPipeline;
+  buildDaemonPipelineLaunch: typeof buildDaemonPipelineLaunch;
+  noteDaemonPipelineIneligible: typeof noteDaemonPipelineIneligible;
+  startPipelineInDaemon: typeof startPipelineInDaemon;
+  cancelPipelineInDaemon: typeof cancelPipelineInDaemon;
+  drainDaemonCommitHooksBeforeTakeover: typeof drainDaemonCommitHooksBeforeTakeover;
+  catchUpDaemonCommitHooksFor: typeof catchUpDaemonCommitHooksFor;
+  followSurvivingDaemonRuns: typeof followSurvivingDaemonRuns;
+  controlPipelineInDaemon: typeof controlPipelineInDaemon;
+  readDaemonRunMark: typeof readDaemonRunMark;
+  forgetDaemonRun: typeof forgetDaemonRun;
+  isExecutedElsewhere: typeof isExecutedElsewhere;
+  selectDaemonPipelineControl: typeof selectDaemonPipelineControl;
+}
+
+/**
+ * Lazy handle registered under `DAEMON_DOMAIN_IDS.pipelines` (CAN-9913) so
+ * `desktop-runtime.ts` registers the pipelines domain at startup without
+ * pulling `daemon-pipeline-route.ts` (and `@canopy/execution-engine`) into its
+ * static boot graph.
+ */
+export interface PipelineDaemonRoute {
+  load(): Promise<PipelineDaemonRouteGateway | null>;
+}
+
+/**
+ * Returns the pipeline daemon route gateway when this platform hosts
+ * workflows in the daemon, or `null` on ineligible platforms (CAN-9913).
+ */
+export function createPipelineDaemonRoute(): PipelineDaemonRouteGateway | null {
+  if (!isDaemonPipelinePlatformEligible(hostPlatform())) return null;
+  return {
+    selectDaemonPipeline,
+    buildDaemonPipelineLaunch,
+    noteDaemonPipelineIneligible,
+    startPipelineInDaemon,
+    cancelPipelineInDaemon,
+    drainDaemonCommitHooksBeforeTakeover,
+    catchUpDaemonCommitHooksFor,
+    followSurvivingDaemonRuns,
+    controlPipelineInDaemon,
+    readDaemonRunMark,
+    forgetDaemonRun,
+    isExecutedElsewhere,
+    selectDaemonPipelineControl,
+  };
 }

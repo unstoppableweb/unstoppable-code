@@ -104,7 +104,7 @@ function unavailable(
  * Whether each part of `parts` below `root` that exists is a real folder, and
  * the last a regular file: the flip's scan rule, so a link never leads out.
  */
-async function confinedBelow(
+export async function confinedBelow(
   root: string,
   parts: readonly string[],
 ): Promise<boolean> {

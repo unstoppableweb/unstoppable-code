@@ -3,11 +3,8 @@ import {
   agentActionIdempotencyKey,
   type AgentActionCall,
 } from '@canopy/agent-actions';
-import type {
-  CanopyCallerDescriptor,
-  CoreWorktreeHooksSetPausedResult,
-} from '@canopy/protocol/canopy-core';
-import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import type { CoreHookConfigPauseResult } from '@canopy/protocol/canopy-core';
+import { getDaemonHooksConfigRoute } from '../canopy-runtime/daemon-hooks-config-route';
 
 /**
  * CAN-5830: the domain writes a worktree or Cowork chat's DispatchAction
@@ -19,8 +16,9 @@ export interface WorktreeChatCoreWrites {
   setHooksPaused(request: {
     workspaceId: string;
     worktreeId: string;
-    change: { kind: 'pause' | 'resume'; hookKeys: string[] };
-  }): Promise<CoreWorktreeHooksSetPausedResult>;
+    kind: 'pause' | 'resume';
+    selection: { kind: 'hook'; hookKey: string } | { kind: 'all' };
+  }): Promise<CoreHookConfigPauseResult>;
   /**
    * The execution id a script run started by this tool call uses, so a retry
    * finds that run instead of starting another. Derived from the project,
@@ -68,16 +66,6 @@ export function worktreeChatCallKey(
     : `agent-chat-action:${chatId}:untracked:${randomUUID()}:${actionType}`;
 }
 
-function worktreeChatCaller(chatId: string): CanopyCallerDescriptor {
-  return {
-    principalId: 'local-desktop-user',
-    clientInstanceId: `agent-action:${chatId}`,
-    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-    interfaceKind: 'mcp',
-    grants: ['core.worktree.write'],
-  };
-}
-
 export function worktreeChatCoreWrites(input: {
   chatId: string;
   call?: AgentActionCall<unknown>;
@@ -99,21 +87,18 @@ export function worktreeChatCoreWrites(input: {
       return `agent-run-${digest}`;
     },
     async setHooksPaused(request) {
-      const { activeAgentCoreOperations } =
-        await import('./active-agent-core-operations');
       const idempotencyKey = worktreeChatCallKey(
         input.chatId,
         input.call,
-        request.change.kind === 'pause' ? 'hook.pause' : 'hook.resume',
+        request.kind === 'pause' ? 'hook.pause' : 'hook.resume',
       );
-      return activeAgentCoreOperations('worktreeActions').instruction(
-        'core.worktree.hooks.setPaused',
-        { ...request, _meta: { idempotencyKey } },
-        {
-          caller: worktreeChatCaller(input.chatId),
-          metadata: { idempotencyKey },
-        },
-      );
+      return getDaemonHooksConfigRoute().changePause({
+        workspaceId: request.workspaceId,
+        worktreeId: request.worktreeId,
+        kind: request.kind,
+        selection: request.selection,
+        _meta: { idempotencyKey },
+      });
     },
   };
 }

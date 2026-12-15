@@ -54,6 +54,11 @@ export interface OperationLedgerBackupOptions {
   isOutsideCheckouts: (dataRootRelativePath: string) => boolean;
   /** The host's folder flush: its secure-files port's `syncDirectory`. */
   syncDirectory: (path: string) => Promise<'flushed' | 'unsupported'>;
+  /**
+   * Flush the copy through a read-write handle. Windows needs it:
+   * `FlushFileBuffers` refuses a read-only handle (CAN-9905).
+   */
+  flushRequiresWriteHandle?: boolean;
   clock?: () => number;
 }
 
@@ -61,8 +66,8 @@ function sha256(path: string): string {
   return createHash('sha256').update(readFileSync(path)).digest('hex');
 }
 
-function syncFile(path: string): void {
-  const fd = openSync(path, 'r');
+function syncFile(path: string, writeHandle: boolean): void {
+  const fd = openSync(path, writeHandle ? 'r+' : 'r');
   try {
     fsyncSync(fd);
   } finally {
@@ -221,7 +226,7 @@ export async function backupOperationLedger(
   const createdAt = new Date(clock()).toISOString();
   const source = readFacts(ledger.connection);
   ledger.connection.prepare('VACUUM INTO ?').run(target);
-  syncFile(target);
+  syncFile(target, options.flushRequiresWriteHandle === true);
   if ((await options.syncDirectory(dirname(target))) !== 'flushed')
     throw new OperationLedgerError('BACKUP_UNVERIFIED', 'Backup not flushed.');
   verifyCopy(target, source);

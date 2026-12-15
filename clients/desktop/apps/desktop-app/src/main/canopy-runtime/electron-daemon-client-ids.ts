@@ -1,0 +1,307 @@
+/**
+ * CAN-10106: every Electron main daemon client instance id, reviewed. The
+ * daemon closes a control client past its live-client cap before the
+ * handshake, and one socket plus lease per id exhausted it, so an id rides
+ * one of main's two shared sessions unless the daemon keys state by it.
+ *
+ * Every session the connection service opens is the same proven, window-less
+ * peer: the daemon assigns its grants per connection (`connectionCaller`),
+ * and a lease sends only the id, kind and label, so pooling widens no daemon
+ * grant. An id stays on its own session when the daemon keys state by the
+ * id or its lease, or when its route closes its own session to recover.
+ *
+ * `scripts/check-daemon-client-ids.mjs` fails on any `electron-main:*` id in
+ * production main code that is not listed here. A new route reuses `shared`;
+ * a new dedicated id needs the reason the daemon needs it apart.
+ */
+
+/**
+ * - `shared`: unary calls on the shared session.
+ * - `shared-events`: long-lived streams on the shared streams session, so
+ *   stream backpressure and slots never delay unary calls.
+ * - `dedicated`: its own session; closed when idle only under budget
+ *   pressure, never while busy.
+ * - `pinned`: its own session the daemon ties lease-bound state to; never
+ *   closed by the budget.
+ * - `owner`: never a session the connection service opens: the owner-proof
+ *   session (`electron-daemon-owner.ts`), or an in-process authority id.
+ */
+export type ElectronMainClientLane =
+  | 'shared'
+  | 'shared-events'
+  | 'dedicated'
+  | 'pinned'
+  | 'owner';
+
+interface ElectronMainClientEntry {
+  readonly lane: ElectronMainClientLane;
+  readonly reason: string;
+}
+
+const CALLS = 'unary calls; daemon state keyed by random idempotency keys only';
+const READS = 'reads only';
+const STREAMS = 'long-lived streams; no lease-bound state of its own';
+
+const shared = (reason: string = CALLS): ElectronMainClientEntry => ({
+  lane: 'shared',
+  reason,
+});
+const events = (reason: string = STREAMS): ElectronMainClientEntry => ({
+  lane: 'shared-events',
+  reason,
+});
+
+/** Exact ids. */
+export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
+  Record<string, ElectronMainClientEntry>
+> = {
+  'electron-main:agent-providers': shared(READS),
+  'electron-main:annotation-reads': shared(),
+  'electron-main:app-advisor-file-writes': shared(),
+  'electron-main:annotation-writes': shared(),
+  'electron-main:approval-rules': shared(),
+  'electron-main:catalog-blueprints': shared(),
+  'electron-main:catalog-cache': shared(),
+  'electron-main:catalog-claude-mods': shared(),
+  'electron-main:catalog-plugin-writes': shared(),
+  'electron-main:catalog-source-list': shared(READS),
+  'electron-main:chat-attachment-preview': shared(READS),
+  'electron-main:chat-lifecycle': shared(),
+  'electron-main:chat-live-turns': shared(),
+  'electron-main:chat-messaging': shared(),
+  'electron-main:chat-queue': shared(),
+  'electron-main:chat-reads': shared(READS),
+  'electron-main:chat-reset': shared(),
+  'electron-main:chat-sessions': shared(),
+  'electron-main:chat-turn-cancel': shared(),
+  'electron-main:code-graph': shared(),
+  'electron-main:collection-store': shared(),
+  'electron-main:collection-shared-read': shared(),
+  'electron-main:collection-shared-write': shared(),
+  'electron-main:plugin-shared-read': shared(),
+  'electron-main:plugin-shared-write': shared(),
+  'electron-main:config-reads': shared(READS),
+  'electron-main:config-updates': shared(),
+  'electron-main:cost-reads': shared(READS),
+  'electron-main:delegation-control': shared(),
+  'electron-main:hooks-config': shared(),
+  'electron-main:hook-source-reads': shared(READS),
+  'electron-main:integration-credential': shared(),
+  'electron-main:invocable-inventory': shared(),
+  // CAN-9905 LG-2a: the Agent Ledger store calls and journals; nothing
+  // keyed by the id or its lease.
+  'electron-main:ledger-store': shared(),
+  'electron-main:local-repositories': shared(READS),
+  'electron-main:mcp-account': shared(),
+  'electron-main:mcp-harness-installs': shared(),
+  'electron-main:mcp-servers': shared(),
+  'electron-main:memory-chats': shared(READS),
+  'electron-main:memory-consolidation-run': shared(),
+  'electron-main:memory-explorer': shared(),
+  'electron-main:memory-import': shared(),
+  'electron-main:memory-reads': shared(READS),
+  'electron-main:model-harness-overrides': shared(),
+  'electron-main:observability-reads': shared(READS),
+  'electron-main:opencode': shared(),
+  'electron-main:operation-list': shared(READS),
+  'electron-main:pipeline-executions': shared(),
+  'electron-main:pipeline-reads': shared(READS),
+  'electron-main:pipeline-shared': shared(),
+  'electron-main:plan-reads': shared(READS),
+  'electron-main:pull-request-reads': shared(READS),
+  'electron-main:pull-request-writes': shared(),
+  'electron-main:search-reads': shared(READS),
+  'electron-main:source-repository-star': shared(),
+  'electron-main:speech-models': shared(),
+  'electron-main:terminal-settings': shared(),
+  'electron-main:workspace-hook-settings': shared(),
+  'electron-main:workspace-instruction-reads': shared(READS),
+  'electron-main:workspace-instruction-writes': shared(),
+  'electron-main:workspace-metadata': shared(),
+  'electron-main:workspace-plugins': shared(),
+  'electron-main:workspace-repo-rules': shared(),
+  'electron-main:workspace-scripts': shared(),
+  'electron-main:workspace-type-convert': shared(),
+  'electron-main:worktree-activity': shared(READS),
+  'electron-main:worktree-branch-rename': shared(),
+  'electron-main:worktree-hook-pauses': shared(),
+  'electron-main:worktree-settings': shared(),
+  // Held PRs (Ruling 21:34-B and follow-ups), reviewed on their heads.
+  'electron-main:catalog-selection': shared(), // #13305
+  'electron-main:process-pids': shared(), // #13641
+  'electron-main:automation-runs': shared(), // #12847, #13618
+  'electron-main:pipeline-packages': shared(), // #12847
+  'electron-main:automation-store': shared(), // #13618
+  'electron-main:chat-live-turns-reads': shared(READS), // #13662
+  'electron-main:cursor-connection': shared(), // #13620
+  'electron-main:collection-entries': shared(), // #13670
+  'electron-main:pipeline-preferences': shared(), // #12893
+  'electron-main:skill-catalog-list': shared(), // #12549
+  'electron-main:panel-layout': shared(), // #13219
+  'electron-main:provider-auth': events(), // #13287: provider auth events
+
+  'electron-main:agent-definitions': events(),
+  'electron-main:antigravity-runtime': events(),
+  'electron-main:bots': events(),
+  'electron-main:catalog-mcp-curated': events(),
+  'electron-main:catalog-plugin-reads': events(),
+  'electron-main:delegation-reads': events(),
+  'electron-main:hook-runs': events(),
+  'electron-main:memory-tools': events(),
+  'electron-main:ollama': events(),
+  'electron-main:operation-reads': events(),
+
+  'electron-main:workspace-preflight': {
+    lane: 'pinned',
+    reason:
+      'the daemon treats this exact id as a window preflight (local-repositories.ts)',
+  },
+  'electron-main:approval-host': {
+    lane: 'pinned',
+    reason:
+      'approval host/responder identity; closes and reauthenticates after owner takeover',
+  },
+  'electron-main:approval-events': {
+    lane: 'pinned',
+    reason: 'approval events lane apart from the ordered control socket',
+  },
+  'electron-main:deferred-tools': {
+    lane: 'pinned',
+    reason: 'host bridge subscribes and responds by client id',
+  },
+  'electron-main:agent-sharing': {
+    lane: 'pinned',
+    reason: 'host bridge subscribes and responds by client id',
+  },
+  'electron-main:chat-scope': {
+    lane: 'pinned',
+    reason:
+      'chat scope fences are held by caller plus lease; a lease end aborts them',
+  },
+  'electron-main:terminals': {
+    lane: 'pinned',
+    reason:
+      "window terminal sockets close when their issuer's lease ends (window-admission.ts)",
+  },
+  'electron-main:workspace-items': {
+    lane: 'pinned',
+    reason: 'lease registration replayed on reconnect',
+  },
+  'electron-main:scripts': {
+    lane: 'pinned',
+    reason: 'lease registration replayed on reconnect',
+  },
+  'electron-main:worktree-setup-cancel': {
+    lane: 'pinned',
+    reason: 'cancels runs held by the scripts lease',
+  },
+  'electron-main:pipelines': {
+    lane: 'pinned',
+    reason: 'lease registration replayed on reconnect',
+  },
+  'electron-main:pipeline-definitions': {
+    lane: 'pinned',
+    reason: '#12123: declares lease-bound client capabilities under this id',
+  },
+  'electron-main:chat-events': {
+    lane: 'dedicated',
+    reason:
+      'one stream per chat subscriber: keeps its own stream and request limits apart from the shared events session',
+  },
+  'electron-main:plan-detected-reads': {
+    lane: 'dedicated',
+    reason: 'closes its own session to recover a lapsed lease',
+  },
+  'electron-main:plan-detected-writes': {
+    lane: 'dedicated',
+    reason: 'closes its own session to reopen one that serves the writes',
+  },
+  'electron-main:archive-list-reads': {
+    lane: 'dedicated',
+    reason: 'read cursors keyed by client id',
+  },
+  'electron-main:worktree-reads': {
+    lane: 'dedicated',
+    reason: 'read cursors keyed by client id',
+  },
+  'electron-main:feature-flags': {
+    lane: 'dedicated',
+    reason:
+      '#13637: closes its probe session when a CLI-launched daemon denies the grant, so the daemon can idle out',
+  },
+  'electron-main:model-gateway-catalog': {
+    lane: 'dedicated',
+    reason:
+      'CAN-9905: closes its probe session before any lease when a daemon does not offer the catalog, so a CLI-launched daemon can idle out',
+  },
+  'electron-main:feature-flags-relay': {
+    lane: 'dedicated',
+    reason: '#13637: relay-style route, kept apart like other relays',
+  },
+  'electron-main:telemetry-sharing': {
+    lane: 'dedicated',
+    reason: '#13600: closes its own session after a failed connect',
+  },
+  'electron-main:pipeline-owner': {
+    lane: 'owner',
+    reason: 'owner-proof session; owner and peer are exclusive',
+  },
+  'electron-main:in-process-approvals': {
+    lane: 'owner',
+    reason: 'an in-process authority id, never a daemon session',
+  },
+  // CAN-10120: the live-share host's grant list writes, admissions and a
+  // viewer's file reads (unary), and its change notices (streams).
+  'electron-main:live-share-host': shared(),
+  'electron-main:live-share-watch': events(),
+  'electron-main:live-share-transcript': {
+    lane: 'owner',
+    reason:
+      "an in-process caller of the owner's own chat reads for live-share viewers, never a daemon session",
+  },
+};
+
+/** Id families built at runtime, by prefix. */
+export const ELECTRON_MAIN_CLIENT_ID_FAMILIES: Readonly<
+  Record<string, ElectronMainClientEntry>
+> = {
+  'electron-main:archive-execution-reads-': {
+    lane: 'dedicated',
+    reason: 'closes its transport on a timed-out read',
+  },
+  'electron-main:worktree-reads:': {
+    lane: 'dedicated',
+    reason:
+      "per-window read cursors and snapshot quota keyed by the id's digest",
+  },
+  'electron-main:workspace-reads:': {
+    lane: 'dedicated',
+    reason:
+      "per-window read cursors and snapshot quota keyed by the id's digest",
+  },
+  'electron-main:w5-records:': {
+    lane: 'pinned',
+    reason: 'W5 commit-origin suppression by this per-process id',
+  },
+  'electron-main:recovery-probe:': {
+    lane: 'pinned',
+    reason: 'W5 recovery probe, opened and closed per attempt',
+  },
+  'electron-main:preferences:': {
+    lane: 'pinned',
+    reason: 'preferences echo suppression compares publishedBy to this id',
+  },
+};
+
+/** The reviewed lane of `clientInstanceId`, or `null` for an unlisted id. */
+export function electronMainClientLane(
+  clientInstanceId: string,
+): ElectronMainClientLane | null {
+  const exact = ELECTRON_MAIN_CLIENT_IDS[clientInstanceId];
+  if (exact) return exact.lane;
+  for (const [prefix, entry] of Object.entries(
+    ELECTRON_MAIN_CLIENT_ID_FAMILIES,
+  ))
+    if (clientInstanceId.startsWith(prefix)) return entry.lane;
+  return null;
+}

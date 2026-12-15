@@ -4,6 +4,7 @@ import { Button } from '@canopy/ui-shared/primitives/Button';
 import { RunningGlyph, Tooltip } from '@canopy/ui-shared/components';
 import { OPERATIONAL_STATUS_COLORS } from '@canopy/ui-shared/lib/operational-status-colors';
 import { AppAdvisorIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { OrchestratorGlyph } from '@canopy/ui-app/orchestrator/OrchestratorGlyph';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 
 /**
@@ -49,7 +50,11 @@ export function AppAdvisorMinimizedBubble({
             }`}
           >
             <RunningGlyph running={running}>
-              <AppAdvisorIcon size={20} aria-hidden="true" />
+              <OrchestratorGlyph
+                size="sm"
+                running={running}
+                fallback={<AppAdvisorIcon size={20} aria-hidden="true" />}
+              />
             </RunningGlyph>
           </span>
         </Button>

@@ -11,7 +11,7 @@ import type { AgentDelegationEvent } from '@canopy/protocol/delegation';
 import {
   approvalCheckForClaudeTool,
   isContainedGlobPattern,
-} from '../claude-approval-adapter';
+} from '@canopy/desktop-shared/node/claude/claude-approval-adapter';
 import { suggestedCommandPattern } from '@canopy/desktop-shared/lib/approval-engine';
 
 export const DELEGATION_NATIVE_CLAUDE_TOOLS = [
@@ -1171,13 +1171,11 @@ export class DelegationNativePolicy {
     // repeat the existing private-path and symlink checks.
     try {
       const canonicalRoot = await realpath(this.options.cwd);
-      return (
-        within(canonicalRoot, cwd) &&
+      return await (within(canonicalRoot, cwd) &&
         this.pathAllowed(
           path.join(this.options.cwd, path.relative(canonicalRoot, cwd)),
           false,
-        )
-      );
+        ));
     } catch {
       return false;
     }

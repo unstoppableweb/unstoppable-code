@@ -2,7 +2,11 @@ import {
   capabilitySetupItemKey,
   type CatalogProjectSetupItem,
 } from '@canopy/protocol/canopy-core';
-import type { ShareablePluginRef } from '@canopy/protocol/plugins';
+import {
+  normalizePinnedShareablePluginRef,
+  type PinnedShareablePluginRef,
+  type ShareablePluginRef,
+} from '@canopy/protocol/plugins';
 import type { InstalledOrganizationItem } from '@canopy/desktop-shared/lib/organization-capabilities';
 import { organizationSkillSourceId } from '@canopy/desktop-shared/lib/organization-capabilities';
 
@@ -29,8 +33,9 @@ export interface OrganizationInstallDeps {
     readonly ref: ShareablePluginRef;
     readonly owner: { readonly type: string; readonly id?: string };
   }>;
+  /** Installs a pinned ref's commit or throws (CAN-10044). */
   importMarketplacePlugin(
-    ref: ShareablePluginRef,
+    ref: PinnedShareablePluginRef,
   ): Promise<{ marketplaceId: string; pluginName: string } | null>;
   /**
    * Whether organization Agents install on this computer, and organization
@@ -158,7 +163,7 @@ export async function installOrganizationItem(
           return { ...base, status: 'failed' };
         return pluginInstalled(
           base,
-          await deps.importMarketplacePlugin(detail.ref),
+          await deps.importMarketplacePlugin(pinnedLinkRef(detail.ref)),
         );
       }
       case 'marketplacePlugin':
@@ -186,6 +191,16 @@ export async function installOrganizationItem(
       ? previous
       : { ...base, status: 'failed' };
   }
+}
+
+/**
+ * A plugin link's ref as the organization import installs it (CAN-10044).
+ * The link's JSON is read without a parse, so a pin it names is validated
+ * here: an invalid one fails the item instead of installing the default
+ * branch. A ref without one is passed as before.
+ */
+function pinnedLinkRef(ref: ShareablePluginRef): PinnedShareablePluginRef {
+  return 'revision' in ref ? normalizePinnedShareablePluginRef(ref) : ref;
 }
 
 /**

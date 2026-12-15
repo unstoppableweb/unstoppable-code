@@ -7,13 +7,13 @@ import {
   botIdForProjectId,
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
-import { destroyWorktreeSessions } from '../agents/session-manager';
+import { destroyWorktreeSessions } from '@canopy/core-runtime/node/agent/session';
 import {
   listWorkEntries,
   removeWorkEntryRow,
   workEntryRegistryExists,
 } from './cowork-work-entries';
-import { assertWorktreeCanBeRemoved } from '../agents/background-work';
+import { assertWorktreeCanBeRemoved } from '@canopy/core-runtime/node/agent/session';
 import { getTelemetrySyncService } from '../services/telemetry-sync-service';
 import { cleanupPersistedWorktreeData } from './worktree-data-cleanup';
 import { validateId } from './validation';
@@ -25,7 +25,10 @@ import {
 import { resolveContainerRetentionDays } from './archived-container-retention';
 import { captureWorkEntryArchivedContainer } from './archived-container-capture';
 import { getChatStateService } from '../services/chat-state-service';
-import { getChatQueueService } from '../services/chat-queue-service';
+import {
+  assertChatQueueScopeDeletable,
+  beginChatQueueScopeDeletion,
+} from '../canopy-runtime/daemon-chat-scope-queue-deletion';
 import { scheduleDesktopStructureChanged } from '../services/desktop-structure-signal';
 import { notifyLedgerContainerArchived } from '../ledger/lifecycle';
 import { workEntryLedgerIncarnation } from '../ledger/lifecycle-containers';
@@ -176,6 +179,13 @@ export async function withWorkEntryDeletionRetirement<T>(
     async () => {
       if (revalidate && !(await revalidate())) return operation(undefined);
       const context = await preflightWorkEntryDeletion(request);
+      // CAN-9199 CQ-2c-0: a scope whose chat queue half would be refused is
+      // refused here, after the preflight's own refusals (a Bot's Primary
+      // Work Entry) and before the retirement disposes its browser views.
+      assertChatQueueScopeDeletable({
+        projectId: request.workspaceId,
+        worktreeId: request.entryId,
+      });
       return withWorkEntryDeletionLifecycle(
         request.workspaceId,
         request.entryId,
@@ -359,10 +369,7 @@ export async function deleteWorkEntry({
     // Close-blocking work can start while this waits for the archive lock;
     // refuse it here, before teardown would interrupt it.
     assertWorktreeCanBeRemoved(workspaceId, entryId);
-    const queueDeletion = getChatQueueService().beginWorktreeDeletion(
-      workspaceId,
-      entryId,
-    );
+    const queueDeletion = beginChatQueueScopeDeletion(scope);
     let sessionsDestroyed = false;
     try {
       await waitForE2eWorkEntryDeletionFenceCheckpoint();
@@ -376,44 +383,74 @@ export async function deleteWorkEntry({
       await destroyWorktreeSessions(workspaceId, entryId);
       sessionsDestroyed = true;
       await chatStateService.runWithScopeDeletion(scope, async () => {
-        // Last checks, after the drain and right before the
-        // archive commit: the server confirms the pairing, then the local
-        // check runs again. Archive capture, telemetry drain, live-data
-        // deletion and row removal then run as one commit sequence, so a
-        // refusal never leaves an archive copy to undo.
-        if (confirmBeforeCommit) await confirmBeforeCommit();
-        beforeTeardown?.();
-        // Deletion retention is always on: every removal lands in the
-        // archive, either as a "Deleted" item the sweep purges after
-        // `retentionDays` or — when the caller asked to archive — as a
-        // locked "Archived" item kept until the user deletes it.
-        await captureWorkEntryArchivedContainer({
-          workspaceId,
-          entryId: entryId,
-          entryTitle: entry.title,
-          entryCreatedAt: entry.createdAt,
-          retentionDays,
-          ...(lockAfterArchive === true ? { lockAfterArchive: true } : {}),
-        });
-        retained = true;
-        onArchiveCommitted?.();
-        // From here the live data is deleted, so the archive is kept even if
-        // a later step fails: it is then the only copy, and a retry resumes.
-        // Drain and drop this entry's telemetry queue, mirroring what code
-        // worktrees do via `worktree-live-cleanup`. Newly load-bearing: a
-        // `metaDirty` envelope has no collection items, so nothing else would
-        // ever retire it — a mark-done followed by a delete would otherwise leave
-        // an immortal queue entry that keeps uploading metadata for a Work Entry
-        // that no longer exists locally.
-        await getTelemetrySyncService()
-          .drainWorktreeForDeletion(workspaceId, entryId)
-          .catch(() => undefined);
-        await cleanupPersistedWorktreeData(workspaceId, entryId, {
-          chatSearchDisposition: retained ? 'container-archived' : 'delete',
-          deferLocalWatcherCancellationCommit: true,
-        });
-        await removeWorkEntryRow(workspaceId, entryId);
-        retirementState.rowRemoved = true;
+        // Suspend local layout-mode writes BEFORE final commit checks and
+        // archive capture (failing closed on outbox read error without
+        // committing an archive, while preserving queued seeds if confirmation
+        // or archive capture fails and leaves the row live). Once capture
+        // succeeds, discard queued seeds and hold both local exclusion and the
+        // daemon's dataCleanup fence through directory purge and registry row
+        // removal.
+        const { panelLayoutModePersistenceStore } =
+          await import('../panels/layout-mode-persistence');
+        const modeHold =
+          await panelLayoutModePersistenceStore.suspendForCleanup(
+            workspaceId,
+            entryId,
+          );
+        let releaseWorktreeDataHold: () => void = () => undefined;
+        try {
+          // Last checks, after the session and suspension drains and right
+          // before the archive commit: the server confirms the pairing, then
+          // the local check runs again. A refusal releases the suspension and
+          // preserves any queued layout-mode seed; archive capture, telemetry
+          // drain, live-data deletion and row removal then run as one commit
+          // sequence, so a refusal never leaves an archive copy to undo.
+          if (confirmBeforeCommit) await confirmBeforeCommit();
+          beforeTeardown?.();
+          // Deletion retention is always on: every removal lands in the
+          // archive, either as a "Deleted" item the sweep purges after
+          // `retentionDays` or — when the caller asked to archive — as a
+          // locked "Archived" item kept until the user deletes it.
+          await captureWorkEntryArchivedContainer({
+            workspaceId,
+            entryId: entryId,
+            entryTitle: entry.title,
+            entryCreatedAt: entry.createdAt,
+            retentionDays,
+            ...(lockAfterArchive === true ? { lockAfterArchive: true } : {}),
+          });
+          retained = true;
+          onArchiveCommitted?.();
+          await modeHold.commitDiscard();
+          // From here the live data is deleted, so the archive is kept even if
+          // a later step fails: it is then the only copy, and a retry resumes.
+          // Drain and drop this entry's telemetry queue, mirroring what code
+          // worktrees do via `worktree-live-cleanup`. Newly load-bearing: a
+          // `metaDirty` envelope has no collection items, so nothing else would
+          // ever retire it — a mark-done followed by a delete would otherwise leave
+          // an immortal queue entry that keeps uploading metadata for a Work Entry
+          // that no longer exists locally.
+          await getTelemetrySyncService()
+            .drainWorktreeForDeletion(workspaceId, entryId)
+            .catch(() => undefined);
+          const { holdWorktreeDataForCleanup } =
+            await import('./worktree-data-purge-queue');
+          releaseWorktreeDataHold = await holdWorktreeDataForCleanup(
+            workspaceId,
+            entryId,
+          );
+          await cleanupPersistedWorktreeData(workspaceId, entryId, {
+            chatSearchDisposition: retained ? 'container-archived' : 'delete',
+            deferLocalWatcherCancellationCommit: true,
+            worktreeDataHoldHeld: true,
+            modeWriteHoldHeld: true,
+          });
+          await removeWorkEntryRow(workspaceId, entryId);
+          retirementState.rowRemoved = true;
+        } finally {
+          releaseWorktreeDataHold();
+          modeHold.release();
+        }
       });
     } catch (error) {
       if (!retirementState.rowRemoved) throw error;

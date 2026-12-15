@@ -220,6 +220,16 @@ export const APP_ERROR_CATALOG = {
     },
     summary: 'Local connection to the model gateway interrupted',
   },
+  // Only for a change refused before sending. A lost reply proves less.
+  'external.preference_change_unsent': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: "Couldn't save this change.",
+      description: 'Refresh your settings before trying again.',
+    },
+    summary: 'Preference change refused before sending',
+  },
   'external.service_unavailable': {
     kind: 'external',
     recovery: 'try_again',
@@ -325,6 +335,26 @@ export const APP_ERROR_CATALOG = {
       description: 'Check that it still exists, or pick another one.',
     },
     summary: 'Worktree create refused a missing branch or base',
+  },
+  // CAN-10101: a Bot's start refused by its work limit (CAN-10092).
+  'external.bot_work_limit': {
+    kind: 'external',
+    recovery: 'wait',
+    copy: {
+      title: 'This Bot is already running as many tasks as it can at once.',
+      description: 'It can start another when one finishes.',
+    },
+    summary: "A Bot's start was refused at its work limit",
+  },
+  'external.bot_work_limit_unreadable': {
+    kind: 'external',
+    recovery: 'try_again',
+    copy: {
+      title: "Couldn't check this Bot's running tasks.",
+      description: 'Try again in a moment.',
+    },
+    summary:
+      "A Bot's start was refused because its running tasks could not be read",
   },
   'external.worktree_branch_changed': {
     kind: 'external',
@@ -433,6 +463,39 @@ export const APP_ERROR_CATALOG = {
     },
     summary: 'Old MCP server removal incomplete after its references moved',
   },
+  // Expected share-install refusals (CAN-10090), classified by main's IPC
+  // rejection mapping. Nothing was installed. The pinned-version copy joined
+  // equals the sentence the importer throws (SHARED_PLUGIN_PIN_UNAVAILABLE).
+  'external.shared_plugin_version_unavailable': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: "This plugin isn't installed.",
+      description: "The version the share names couldn't be downloaded.",
+    },
+    summary: 'Shared plugin pinned version unavailable',
+  },
+  'external.shared_plugin_not_installed': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: "This share uses a plugin that isn't installed here.",
+      description: 'Install the share to add it.',
+    },
+    summary: 'Shared preset plugin not installed locally',
+  },
+  // A file comment change main refused for good (CAN-9927), routed from its
+  // operation code by `operation-codes.ts`. Nothing was written.
+  'external.file_comment_unchangeable': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: "Couldn't change the comments on this file.",
+      description:
+        "Comments on a file outside the project's folders can't be changed.",
+    },
+    summary: 'File comment change refused for a file outside the project',
+  },
   // A paired computer that stayed connected but didn't answer a call in time
   // (CAN-8536). A change may still have been made there.
   'external.remote_request_timed_out': {
@@ -474,6 +537,29 @@ export const APP_ERROR_CATALOG = {
         'Set a default browser in your system settings, then try again.',
     },
     summary: 'System browser could not be opened',
+  },
+  // A local `file:` page opened from the in-app browser. CAN-9149's copy:
+  // the page opens in the default web browser, never the file's own handler.
+  'external.local_page_browser_unavailable': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: "Couldn't open this file in a web browser.",
+      description:
+        'Set a default web browser in your system settings, then try again.',
+    },
+    summary: 'Local page could not be opened in the default web browser',
+  },
+  // Linux snap browsers get a bounded copy of the page's folder; a smaller
+  // folder fixes this, a different default browser does not.
+  'external.local_page_folder_too_large': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: "This page's folder is too large to open in your web browser.",
+      description: 'Move the page to a smaller folder, then try again.',
+    },
+    summary: 'Local page folder exceeded the snap browser copy limits',
   },
   // OpenCode's sign-in program is installed separately, so the copy must not
   // assume the app ships the program (CAN-6895).

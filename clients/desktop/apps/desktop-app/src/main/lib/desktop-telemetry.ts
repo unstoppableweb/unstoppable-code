@@ -29,7 +29,7 @@ import {
   startDesktopOperation,
   succeedDesktopOperation,
   failDesktopOperation,
-} from '@canopy/desktop-instrumentation/electron/main';
+} from '@canopy/desktop-instrumentation/node';
 import { validateAcquisitionContextValue } from '@canopy/desktop-instrumentation/acquisition-context';
 import type {
   PairingTelemetryAttempt,
@@ -717,28 +717,13 @@ export function recordStandaloneFeatureTelemetry(options: {
   });
 }
 
-export type InviteSendTelemetryInput =
-  | {
-      inviteType: 'organization';
-      inviteId: string;
-      recipientKind: 'email';
-      sendSurface: 'invite_dialog' | 'members_tab';
-      delivery?:
-        | 'sent'
-        | 'resent'
-        | 'deferred-for-payment'
-        | 'email-suppressed';
-    }
-  | {
-      inviteType: 'teammate_share';
-      /** Container identity; acceptance is per container, not per grant. */
-      inviteId: string;
-      grantId: string;
-      recipientKind: 'member' | 'email';
-      sendSurface: 'share_dialog';
-      shareAudience: 'team' | 'organization' | 'public';
-      containerType: 'WORKTREE' | 'COWORK' | 'CLOUD_CHAT';
-    };
+export interface InviteSendTelemetryInput {
+  inviteType: 'organization';
+  inviteId: string;
+  recipientKind: 'email';
+  sendSurface: 'invite_dialog' | 'members_tab';
+  delivery?: 'sent' | 'resent' | 'deferred-for-payment' | 'email-suppressed';
+}
 
 function validAcquisitionContext(
   name: DesktopOperationName,
@@ -778,18 +763,7 @@ export function recordInviteSendTelemetry(
       invite_ref: invitationReference(input.inviteType, input.inviteId),
       recipient_kind: input.recipientKind,
       send_surface: input.sendSurface,
-      ...(input.inviteType === 'organization'
-        ? input.delivery === undefined
-          ? {}
-          : { delivery: input.delivery }
-        : {
-            grant_ref: invitationReference(
-              'teammate_share_grant',
-              input.grantId,
-            ),
-            share_audience: input.shareAudience,
-            container_type: input.containerType,
-          }),
+      ...(input.delivery === undefined ? {} : { delivery: input.delivery }),
     };
     scheduleAcquisitionOperation('canopy.invite_send', context);
   } catch {
@@ -798,10 +772,9 @@ export function recordInviteSendTelemetry(
 }
 
 export interface InviteAcceptTelemetryInput {
-  inviteType: 'organization' | 'teammate_share';
+  inviteType: 'organization';
   inviteId: string;
-  acceptSurface: 'desktop_switcher' | 'desktop_share_accept';
-  containerType?: 'WORKTREE' | 'COWORK' | 'CLOUD_CHAT';
+  acceptSurface: 'desktop_switcher';
 }
 
 let inviteAcceptanceOrder: Promise<void> = Promise.resolve();
@@ -815,10 +788,6 @@ export function recordInviteAcceptTelemetry(
       invite_type: input.inviteType,
       invite_ref: invitationReference(input.inviteType, input.inviteId),
       accept_surface: input.acceptSurface,
-      ...(input.inviteType === 'teammate_share' &&
-      input.containerType !== undefined
-        ? { container_type: input.containerType }
-        : {}),
     };
     if (!validAcquisitionContext('canopy.invite_accept', context)) return;
     // Begin a read now, never identity creation. Fence deferred work against reset.

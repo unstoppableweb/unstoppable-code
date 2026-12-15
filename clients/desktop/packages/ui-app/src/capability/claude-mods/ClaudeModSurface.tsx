@@ -10,7 +10,11 @@ import {
   type JSX,
 } from 'react';
 import type { CanopyClient, ClaudeModSurfaceEvent } from '@canopy/app-core';
-import { useCanopyClient, useCapabilities } from '@canopy/app-state';
+import {
+  useCanopyClient,
+  useCapabilities,
+  useOptionalCanopyClient,
+} from '@canopy/app-state';
 import {
   CLAUDE_MOD_PANE_CELLS,
   EMPTY_CLAUDE_MOD_PANE_ROSTER,
@@ -638,15 +642,20 @@ function storeFor(client: CanopyClient): SurfaceStore {
  * on. A host composer mounts this once per chat, with the element that holds
  * its editor (`null` until it mounts): use there tells the session that the
  * person is using this client's composer, so the chat's requests come here.
+ *
+ * Inert outside a `CanopyClientProvider`: a composer with no client to
+ * reach (the signed-out web guest composer) has no Mods to answer.
  */
 export function useClaudeModComposerAnswerer(
   chat: ClaudeModSurfaceChat | null,
   answerer: ClaudeModComposerAnswerer,
   composerRoot: HTMLElement | null,
 ): void {
-  const client = useCanopyClient();
+  const client = useOptionalCanopyClient();
   const store =
-    useCapabilities().claudeModSurface === true ? storeFor(client) : null;
+    client !== null && client.capabilities.claudeModSurface === true
+      ? storeFor(client)
+      : null;
   const key = chat === null ? null : chatKey(chat);
   const projectId = chat?.projectId;
   const worktreeId = chat?.worktreeId;

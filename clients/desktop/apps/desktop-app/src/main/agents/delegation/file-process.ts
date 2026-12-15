@@ -11,7 +11,7 @@ import {
 } from '@canopy/desktop-shared/node/delegation/file-access';
 import { getBundledDelegationFileBrokerPath } from '../../pipelines/config-paths';
 import { spawnClaudeCodeProcessOffMain } from '../claude-process-host-runner';
-import { delegationStopSignal } from './stop-signal';
+import { delegationStopSignal } from '@canopy/desktop-shared/node/agent/delegation/stop-signal';
 
 /** Actionable copy when the staged helper is missing, non-executable, or
  * otherwise invalid. Kept identical to the parent discovery disabled reason. */

@@ -10,13 +10,20 @@
     "rootDir": "../..",
     "types": ["node"]
   },
-  "include": ["src/**/*.ts", "../../.cache/brand/**/*.ts"],
+  "include": [
+    "src/**/*.ts",
+    "src/node/canopy-tools/generated/*.json",
+    "../../.cache/brand/**/*.ts"
+  ],
   "exclude": [
     "src/**/*.test.ts",
     "src/**/__tests__/**",
     "src/**/__scratch__/**"
   ],
   "references": [
+    {
+      "path": "../agent-actions"
+    },
     {
       "path": "../agent-transcript"
     },

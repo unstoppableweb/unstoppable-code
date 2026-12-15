@@ -3,10 +3,10 @@
 import {
   autoResumeIsMarkerOnly,
   CHAT_META_TEXT_CLASS,
+  TRANSCRIPT_ROW_CARD_BLEED_CLASS,
 } from '@canopy/ui-shared/components/chat';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
-  AgentSentTitle,
   useAgentSentReceivingContext,
   type AgentSentReceivingContext,
 } from '@canopy/ui-shared';
@@ -14,6 +14,10 @@ import {
   ChatMessageMedia,
   useChatMessageAttachmentSplit,
 } from './ChatMessageAttachments';
+import {
+  AgentSentRunFrame,
+  chatAgentSentRunMessage,
+} from './AgentSentRunFrame';
 import {
   Fragment,
   memo,
@@ -584,18 +588,54 @@ function ChatMessageViewImpl({
     ) : undefined;
     // Plain messages keep an undefined header so memoized bubbles can skip.
     // An agent-sent message has no text-derived presentation (see
-    // `textPresentation`), so its title row carries the steering state itself.
-    const header = message.agentSent ? (
-      <AgentSentTitle
-        agentSent={message.agentSent}
-        receivingContext={receivingContext}
-        steering={isSteering}
-      />
-    ) : autoResume ? undefined : (
-      (existingHeader ??
-      (readChatPromptSource(message) === 'automated' ? (
-        <span>Sent automatically</span>
-      ) : undefined))
+    // `textPresentation`); its run decides its title row
+    // (`AgentSentRunFrame`).
+    const header = autoResume
+      ? undefined
+      : (existingHeader ??
+        (readChatPromptSource(message) === 'automated' ? (
+          <span>Sent automatically</span>
+        ) : undefined));
+    const bubble = (bubbleHeader: ReactNode): JSX.Element => (
+      <UserBubble
+        copyText={body}
+        dataTestId="chat-message"
+        dataStatus={message.status}
+        contextMenu={contextMenuTarget}
+        variant={
+          watcher
+            ? 'transcript-row'
+            : (steeringRequest?.variant ?? (autoResume ? 'muted' : 'default'))
+        }
+        {...(!watcher && bubbleHeader ? { header: bubbleHeader } : {})}
+        {...(attachmentSplit.media.length > 0
+          ? {
+              media: (
+                <ChatMessageMedia
+                  key={message.chatId}
+                  media={attachmentSplit.media}
+                  onMediaFailed={attachmentSplit.onMediaFailed}
+                  alone={body.trim() === ''}
+                />
+              ),
+            }
+          : {})}
+      >
+        {watcher ? (
+          <div data-chat-message-id={message.messageId}>
+            <WakeTurnBoundary
+              watcher={watcher}
+              followUp={body}
+              timestamp={message.createdAtMs}
+            />
+          </div>
+        ) : (
+          <div className={`${REPLAY_BLOCK_CLASS} ${PROSE_CLASSES}`}>
+            <Prose text={body} options={USER_MARKDOWN_OPTIONS} />
+          </div>
+        )}
+        {message.status === 'cancelled' && <UserBubbleCancelledNote />}
+      </UserBubble>
     );
     return (
       <>
@@ -605,45 +645,19 @@ function ChatMessageViewImpl({
             title={subagentReference.reference.title}
           />
         ) : null}
-        <UserBubble
-          copyText={body}
-          dataTestId="chat-message"
-          dataStatus={message.status}
-          contextMenu={contextMenuTarget}
-          variant={
-            watcher
-              ? 'transcript-row'
-              : (steeringRequest?.variant ?? (autoResume ? 'muted' : 'default'))
-          }
-          {...(!watcher && header ? { header } : {})}
-          {...(attachmentSplit.media.length > 0
-            ? {
-                media: (
-                  <ChatMessageMedia
-                    key={message.chatId}
-                    media={attachmentSplit.media}
-                    onMediaFailed={attachmentSplit.onMediaFailed}
-                    alone={body.trim() === ''}
-                  />
-                ),
-              }
-            : {})}
-        >
-          {watcher ? (
-            <div data-chat-message-id={message.messageId}>
-              <WakeTurnBoundary
-                watcher={watcher}
-                followUp={body}
-                timestamp={message.createdAtMs}
-              />
-            </div>
-          ) : (
-            <div className={`${REPLAY_BLOCK_CLASS} ${PROSE_CLASSES}`}>
-              <Prose text={body} options={USER_MARKDOWN_OPTIONS} />
-            </div>
-          )}
-          {message.status === 'cancelled' && <UserBubbleCancelledNote />}
-        </UserBubble>
+        {message.agentSent ? (
+          <AgentSentRunFrame
+            message={chatAgentSentRunMessage(message)}
+            agentSent={message.agentSent}
+            receivingContext={receivingContext}
+            timestamp={message.createdAtMs}
+            steering={isSteering}
+            text={body}
+            bubble={bubble}
+          />
+        ) : (
+          bubble(header)
+        )}
         {contextMenu}
       </>
     );
@@ -742,8 +756,9 @@ function ChatMessageViewImpl({
         // px-3 matches the user bubble's internal text inset
         // (`BUBBLE_SURFACE_CLASS`), so flat assistant/system prose shares the
         // bubble text's left and right edges — the desktop `ChatMessageItem`
-        // wraps its flat content the same way.
-        className="focus-ring flex min-w-0 max-w-full justify-start px-3"
+        // wraps its flat content the same way. Transcript cards step back
+        // out to the row's edges.
+        className={`focus-ring flex min-w-0 max-w-full justify-start px-3 ${TRANSCRIPT_ROW_CARD_BLEED_CLASS}`}
         data-testid="chat-message"
         data-status={message.status}
         data-role={message.role}
@@ -756,7 +771,7 @@ function ChatMessageViewImpl({
             ChatMessageItem. Keep a space before the interpolation: Tailwind
             does not extract a class that touches `${`. */}
         <div
-          className={`min-w-0 max-w-full flex flex-col gap-1 text-s fg-primary has-[[data-testid=chat-visual-block]]:w-full has-[[data-chat-notice]]:w-full has-[[data-step-row]]:w-full ${
+          className={`min-w-0 max-w-full flex flex-col gap-1 text-s fg-primary has-[[data-testid=chat-visual-block]]:w-full has-[[data-chat-notice]]:w-full has-[[data-step-row]]:w-full has-[[data-transcript-card]]:w-full ${
             hasAgentPart ? 'w-full' : ''
           }`}
         >

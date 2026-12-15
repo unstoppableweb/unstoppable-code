@@ -21,7 +21,7 @@ import {
   buildSequenceDiagramSystemPrompt,
 } from '@canopy/desktop-shared/lib/plan-diagram-prompts';
 import type { HelperTranscriptObserver } from '@canopy/desktop-shared/lib/helper-transcript';
-import type { HelperUsage } from '../agents/utils';
+import type { HelperUsage } from '@canopy/core-runtime/node/agent/session';
 import { resolveHelperInvocation } from '../ollama/helper-invocation';
 import { readLocalMemoryEnabledPreference } from './preferences-store';
 import {

@@ -2,7 +2,7 @@ import { sanitizedDestructiveCode } from '../lib/destructive-failure-context';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { archiveErrorWithFrames } from '../lib/archive-error-frames';
 import * as path from 'node:path';
-import { utilityProcess, type UtilityProcess } from 'electron';
+import { forkHelperProcess, type HelperProcess } from '../lib/helper-process';
 import { killProcessGroupByPid } from '@canopy/execution-engine/node/lib/process-kill';
 import {
   ARCHIVE_IO_GIT_RECOVERY_REQUIRED_CODE,
@@ -28,7 +28,7 @@ export const ARCHIVE_IO_INTERRUPTED_MESSAGE =
   'Archive work was interrupted. Retry the operation.';
 
 interface WorkerState {
-  child: UtilityProcess;
+  child: HelperProcess;
   generation: number;
   ready: Promise<void>;
   resolveReady(): void;
@@ -38,7 +38,7 @@ interface WorkerState {
 }
 
 interface PendingRequest {
-  child: UtilityProcess;
+  child: HelperProcess;
   generation: number;
   request: ArchiveIoOperationRequest;
   childPids: Set<number>;
@@ -113,7 +113,7 @@ function operationKey(request: ArchiveIoOperationRequest): string {
   return `${request.type}\0${request.operationId}`;
 }
 
-function post(child: UtilityProcess, message: unknown): void {
+function post(child: HelperProcess, message: unknown): void {
   child.postMessage(message);
 }
 
@@ -279,7 +279,7 @@ async function terminateTrackedChildren(state: WorkerState): Promise<void> {
 }
 
 function createWorkerState(): WorkerState {
-  const child = utilityProcess.fork(
+  const child = forkHelperProcess(
     path.join(__dirname, WORKER_ENTRY_FILENAME),
     [],
     { serviceName: WORKER_SERVICE_NAME },

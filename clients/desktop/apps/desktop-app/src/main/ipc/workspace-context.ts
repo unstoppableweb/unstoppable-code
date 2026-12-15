@@ -5,8 +5,13 @@ import {
   type SetWorkspaceContextRequest,
   type WorkspaceContextSnapshot,
 } from '@canopy/desktop-shared/types';
+import type { CoreWorkspaceContextSnapshot } from '@canopy/protocol/canopy-core';
+import { getWorkspaceContextInDaemon } from '../canopy-runtime/daemon-workspace-items-route';
 import { validateId } from '../lib/validation';
-import { getWorkspaceContextService } from '../lib/workspace-context-service';
+import {
+  getWorkspaceContextService,
+  type WorkspaceContextService,
+} from '../lib/workspace-context-service';
 import { registerIpcHandler } from './register';
 import { sendToWebContents } from '../lib/web-contents-send';
 
@@ -35,6 +40,50 @@ function parseSetRequest(value: unknown): SetWorkspaceContextRequest {
   return { context: value.context, expectedRevision };
 }
 
+/**
+ * Read the workspace context snapshot for `workspace-context:get`, serialized
+ * against context mutations and always returning Electron main's authority
+ * `accountEpoch` so hydrated windows stay in the same epoch space as
+ * `workspace-context:set` responses and `workspace-context:changed` broadcasts.
+ *
+ * Note: if `getFromDaemon` triggers a lazy `ensureWorkspaceContextSynced`,
+ * `onDaemonSynced` may emit a `workspace-context:changed` broadcast before
+ * this IPC reply resolves. That ordering is safe because both carry Electron
+ * main's `accountEpoch` (serialized by `withSelectionLock`).
+ */
+export function readWorkspaceContextSnapshotForIpc(
+  service: WorkspaceContextService,
+  getFromDaemon: (
+    inProcess: () => Promise<CoreWorkspaceContextSnapshot>,
+  ) => Promise<CoreWorkspaceContextSnapshot> = getWorkspaceContextInDaemon,
+): Promise<WorkspaceContextSnapshot> {
+  return service.withSelectionLock(async () => {
+    const localState = service.getState();
+    const localEpoch = service.accountEpoch();
+    const daemon = await getFromDaemon(() =>
+      Promise.resolve({
+        context: localState.context,
+        revision: localState.revision,
+        organizations: localState.organizations.map((organization) => ({
+          id: organization.id,
+          name: organization.name,
+          ...(organization.logoUrl !== undefined
+            ? { logoUrl: organization.logoUrl }
+            : {}),
+          role: organization.role,
+        })),
+        accountEpoch: localEpoch,
+      }),
+    );
+    return {
+      context: daemon.context,
+      revision: daemon.revision,
+      organizations: [...daemon.organizations],
+      accountEpoch: service.accountEpoch(),
+    };
+  });
+}
+
 export function registerWorkspaceContextHandlers(): void {
   const service = getWorkspaceContextService();
   const snapshot = (): WorkspaceContextSnapshot => ({
@@ -56,10 +105,7 @@ export function registerWorkspaceContextHandlers(): void {
 
   registerIpcHandler<[], WorkspaceContextSnapshot>(
     IPC_CHANNELS.workspaceContextGet,
-    async () => {
-      await service.whenIdle();
-      return snapshot();
-    },
+    () => readWorkspaceContextSnapshotForIpc(service),
   );
 
   registerIpcHandler<[unknown], WorkspaceContextSnapshot>(

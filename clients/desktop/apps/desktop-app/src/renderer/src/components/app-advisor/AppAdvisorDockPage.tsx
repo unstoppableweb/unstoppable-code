@@ -31,6 +31,11 @@ import {
   useSharedBotsSnapshot,
 } from '@canopy/app-state/bots';
 import { BotOpeningRegion } from '@canopy/ui-app/bots';
+import { OrchestratorGlyph } from '@canopy/ui-app/orchestrator/OrchestratorGlyph';
+import {
+  OrchestratorName,
+  useOrchestratorName,
+} from '@canopy/ui-app/orchestrator/OrchestratorName';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import {
   BotGlyph,
@@ -56,6 +61,7 @@ import {
 } from '@/lib/browserNativeOverlay';
 import { botHistorySearchProjectId } from '@/lib/bots/bot-history';
 import { useShownCustomBot } from '@/components/bots/useBotWorkspace';
+import { DesktopBotModeControl } from '@/components/bots/DesktopBotModeControl';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useBotOpeningStore } from '@/stores/botOpeningStore';
 import { useBotShareDialogStore } from '@/stores/botShareDialogStore';
@@ -114,6 +120,7 @@ function AppAdvisorDockTopBar(): JSX.Element {
   // than the one shown before it (CAN-8917); the controls act on the shown
   // Bot until the opening one shows.
   const titleBot = useOpeningTitleBot(customBot);
+  const orchestratorName = useOrchestratorName();
   const shownProjectId =
     customBot === null
       ? APP_ADVISOR_PROJECT_ID
@@ -136,14 +143,23 @@ function AppAdvisorDockTopBar(): JSX.Element {
           >
             {titleBot === null ? (
               <>
-                <AppAdvisorIcon
-                  size={16}
-                  aria-hidden="true"
-                  className="shrink-0 fg-secondary"
+                <OrchestratorGlyph
+                  size="xs"
+                  fallback={
+                    <AppAdvisorIcon
+                      size={16}
+                      aria-hidden="true"
+                      className="shrink-0 fg-secondary"
+                    />
+                  }
                 />
                 <Heading level={1} variant="title" truncate className="min-w-0">
-                  {ORCHESTRATOR_LABEL}
+                  <OrchestratorName />
                 </Heading>
+                <DesktopBotModeControl
+                  botId={APP_ADVISOR_BOT_ID}
+                  botName={orchestratorName}
+                />
               </>
             ) : (
               <>
@@ -153,6 +169,10 @@ function AppAdvisorDockTopBar(): JSX.Element {
                     {titleBot.name}
                   </span>
                 </Heading>
+                <DesktopBotModeControl
+                  botId={titleBot.botId}
+                  botName={titleBot.name}
+                />
               </>
             )}
           </div>
@@ -170,17 +190,21 @@ function AppAdvisorDockTopBar(): JSX.Element {
                   }
                 />
               )}
-              {/* A custom Bot's own Archived and deleted view is not built
-                  yet, and this opens the Orchestrator's, so it stays hidden
-                  for it rather than switching Bots. */}
-              {customBot === null && (
-                <TitlebarIconButton
-                  icon={ArchiveBoxIcon}
-                  aria-label="Archived and deleted"
-                  data-testid="app-advisor-dock-archived"
-                  onClick={(): void => openDocked({ archivedOverview: {} })}
-                />
-              )}
+              {/* The shown Bot's own Archived and deleted view, where its
+                  archived Tasks and chats are restored: a custom Bot names
+                  itself so the view never opens on another Bot (CAN-9797). */}
+              <TitlebarIconButton
+                icon={ArchiveBoxIcon}
+                aria-label="Archived and deleted"
+                data-testid="app-advisor-dock-archived"
+                onClick={(): void =>
+                  openDocked(
+                    customBot === null
+                      ? { archivedOverview: {} }
+                      : { botId: customBot.botId, archivedOverview: {} },
+                  )
+                }
+              />
               {/* CAN-9525: the same Share dialog as the sidebar row menu;
                   the Orchestrator is never shared. */}
               {customBot !== null && (
@@ -235,8 +259,9 @@ function AppAdvisorDockTopBar(): JSX.Element {
 function useOpeningBot(): { readonly name: string | null } | null {
   const openingBotId = useBotOpeningStore((s) => s.openingBotId);
   const snapshot = useSharedBotsSnapshot();
+  const orchestratorName = useOrchestratorName();
   if (openingBotId === null) return null;
-  if (openingBotId === APP_ADVISOR_BOT_ID) return { name: ORCHESTRATOR_LABEL };
+  if (openingBotId === APP_ADVISOR_BOT_ID) return { name: orchestratorName };
   return { name: findActiveCustomBot(snapshot, openingBotId)?.name ?? null };
 }
 

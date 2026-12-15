@@ -3,6 +3,27 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 /** One operation's hold on the local watcher scope fences it raises. */
 export class LocalFenceHolder {
   active = true;
+  private readonly cleanups: Array<() => void> = [];
+
+  /** Registers a cleanup callback to run when this holder exits. */
+  onRelease(cleanup: () => void): boolean {
+    if (!this.active) return false;
+    this.cleanups.push(cleanup);
+    return true;
+  }
+
+  /** Marks the holder inactive and runs registered cleanups in LIFO order. */
+  release(): void {
+    this.active = false;
+    while (this.cleanups.length > 0) {
+      const cleanup = this.cleanups.pop();
+      try {
+        cleanup?.();
+      } catch {
+        // Cleanup callbacks must not mask the operation outcome.
+      }
+    }
+  }
 }
 
 const UNSCOPED_HOLDER = new LocalFenceHolder();
@@ -23,8 +44,19 @@ export async function runAsLocalFenceHolder<T>(
   try {
     return await holderContext.run(holder, operation);
   } finally {
-    holder.active = false;
+    holder.release();
   }
+}
+
+/**
+ * Defers a cleanup callback until the enclosing {@link runAsLocalFenceHolder}
+ * exits. Returns `true` when attached to an active scoped holder, or `false`
+ * when no scoped holder is active (so the caller should release immediately).
+ */
+export function deferUntilLocalFenceHolderEnds(cleanup: () => void): boolean {
+  const holder = holderContext.getStore();
+  if (!holder || !holder.active) return false;
+  return holder.onRelease(cleanup);
 }
 
 /**

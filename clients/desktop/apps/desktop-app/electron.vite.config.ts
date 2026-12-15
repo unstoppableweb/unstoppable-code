@@ -16,6 +16,7 @@ import {
   linuxSafeStorageHelperPlugin,
   withOneBytePlaceholder,
 } from '../../scripts/lib/desktop-main-entry.mjs';
+import { compiledSigningTeamId } from '../../scripts/lib/signing-team.mjs';
 import {
   readCloudBaseUrlForBundle,
   readLocalOnlyBuildEnv,
@@ -36,12 +37,18 @@ import {
   rendererManualChunk,
   rendererStartupBoundaryPlugin,
 } from './src/main/build/renderer-chunks';
+import { acpSessionSchemaPlugin } from './src/main/build/acp-session-schema';
 import { rendererOutputPlugins } from './src/main/build/renderer-minification';
 import {
   compileRendererReactWorkHook,
   rendererReactWorkHookPlugin,
 } from './src/main/build/renderer-react-work-hook';
 import { rendererStylesheetCredentialPlugin } from './src/main/build/renderer-stylesheet-credentials';
+import {
+  botProposalsLeaf,
+  mainModuleLeafOptions,
+  type MainModuleLeaf,
+} from './src/main/build/main-module-leaf';
 import { sandboxedPreloadsPlugin } from './src/main/build/sandboxed-preloads';
 
 // Keep Babel's syntax tree bounded to one module rather than the whole main chunk.
@@ -760,7 +767,7 @@ const externalProjectsStoreReadWorkerEntry = resolve(
 
 const ledgerStorageWorkerEntry = resolve(
   repoRoot,
-  'apps/desktop-app/src/main/ledger/storage-worker.ts',
+  'packages/core-runtime/src/node/ledger/storage-worker.ts',
 );
 
 const w5CommitLogWorkerEntry = resolve(
@@ -890,6 +897,39 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
       // Import-free by design, so nothing in main's graph retriggers it.
       this.addWatchFile(cursorRuntimeHashWorkerEntry);
       this.addWatchFile(
+        resolve(repoRoot, 'apps/desktop-app/src/main/lib/app-detection.ts'),
+      );
+      this.addWatchFile(
+        resolve(
+          repoRoot,
+          'apps/desktop-app/src/main/lib/pr-split-planner-prompt.ts',
+        ),
+      );
+      this.addWatchFile(
+        resolve(repoRoot, 'apps/desktop-app/src/main/ipc/bot-share.ts'),
+      );
+      // The Bot run restart resume leaf left main's graph (CAN-10055).
+      this.addWatchFile(
+        resolve(
+          repoRoot,
+          'apps/desktop-app/src/main/pipelines/bot-run-restart-resume.ts',
+        ),
+      );
+      // The shared-Bot update leaf's modules left main's graph (CAN-10050).
+      for (const leafSource of [
+        'shared-bot-update-logic.ts',
+        'bot-update.ts',
+        'bot-update-apply.ts',
+        'bot-update-name.ts',
+      ])
+        this.addWatchFile(
+          resolve(repoRoot, 'apps/desktop-app/src/main/bots/share', leafSource),
+        );
+      // The Bot proposals leaf's modules left main's graph (CAN-10058).
+      const proposalsLeaf = botProposalsLeaf(repoRoot);
+      for (const leafSource of [proposalsLeaf.entry, ...proposalsLeaf.owned])
+        this.addWatchFile(leafSource);
+      this.addWatchFile(
         resolve(
           repoRoot,
           'apps/desktop-app/src/main/memory/local/document-parser.ts',
@@ -987,40 +1027,102 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
             entry: openCodeSchemaValidationWorkerEntry,
             outfile: 'opencode-schema-validation-worker.js',
           },
-        ].map(({ entry, outfile }) =>
-          esbuildBuild({
-            entryPoints: [entry],
-            outfile: resolve(resolvedOutDir, outfile),
-            bundle: true,
-            platform: 'node',
-            target: 'node20',
-            format: 'cjs',
-            minify: true,
-            sourcemap: performanceSourceMapsEnabled,
-            logLevel: 'warning',
-            // Reuse main's workspace + brand aliases so `@canopy/*` and the
-            // materialized brand module resolve identically to the main bundle.
-            alias: aliases,
-            external: [
-              'electron',
-              'electron-updater',
-              '@electron-toolkit/preload',
-              '@electron-toolkit/utils',
-              'web-tree-sitter',
-              'typescript',
-              // Speech engines, development builds only (voice calls). The
-              // Moonshine module loads its .wasm beside itself, so it stays
-              // in node_modules rather than in the bundle.
-              '@moonshine-ai/moonshine-wasm',
-              'node:*',
-            ],
-            // Reuse main's build-time constants so any `__CANOPY_*`/`__DEP_*`
-            // reference that ever reaches the worker graph is inlined the same way.
-            define,
-            // Workers bundle outside main's module graph; E2E builds report
-            // their inputs so the main unit's input scope covers them too.
-            metafile: isE2eBuild,
-          }),
+          {
+            entry: resolve(
+              repoRoot,
+              'apps/desktop-app/src/main/lib/app-detection.ts',
+            ),
+            outfile: 'app-detection.js',
+          },
+          {
+            // Stateless prompt text loaded by lib/pr-split-planner.ts (CAN-9912).
+            entry: resolve(
+              repoRoot,
+              'apps/desktop-app/src/main/lib/pr-split-planner-prompt.ts',
+            ),
+            outfile: 'pr-split-planner-prompt.js',
+          },
+          {
+            // Bot share handlers, loaded on first use by ipc/bot-share-lazy.ts
+            // (CAN-10047). Main's error classes come in through dependencies.
+            entry: resolve(
+              repoRoot,
+              'apps/desktop-app/src/main/ipc/bot-share.ts',
+            ),
+            outfile: 'bot-share-handlers.js',
+          },
+          {
+            // Bot run restart resume, loaded on first use by
+            // pipelines/bot-run-usage-resume.ts (CAN-10055). Main's
+            // data dir, atomic write and Bot reads come in through `io`.
+            entry: resolve(
+              repoRoot,
+              'apps/desktop-app/src/main/pipelines/bot-run-restart-resume.ts',
+            ),
+            outfile: 'bot-run-restart-resume.js',
+          },
+          {
+            // Shared-Bot update logic, loaded on first use by
+            // bots/share/shared-bot-update-logic-lazy.ts (CAN-10050). Main's
+            // error class and `provenance` come in through dependencies.
+            entry: resolve(
+              repoRoot,
+              'apps/desktop-app/src/main/bots/share/shared-bot-update-logic.ts',
+            ),
+            outfile: 'shared-bot-update-logic.js',
+          },
+          {
+            // Bot proposals, loaded on first use by lib/bot-proposals-lazy.ts
+            // (CAN-10058). The file holds the three proposals modules only and
+            // takes every other module from main (build/main-module-leaf.ts).
+            entry: botProposalsLeaf(repoRoot).entry,
+            outfile: 'bot-proposals-logic.js',
+            leaf: botProposalsLeaf(repoRoot),
+          },
+        ].map(
+          ({
+            entry,
+            outfile,
+            leaf,
+          }: {
+            entry: string;
+            outfile: string;
+            leaf?: MainModuleLeaf;
+          }) =>
+            esbuildBuild({
+              ...(leaf === undefined ? {} : mainModuleLeafOptions(leaf)),
+              entryPoints: [entry],
+              outfile: resolve(resolvedOutDir, outfile),
+              bundle: true,
+              platform: 'node',
+              target: 'node20',
+              format: 'cjs',
+              minify: true,
+              sourcemap: performanceSourceMapsEnabled,
+              logLevel: 'warning',
+              // Reuse main's workspace + brand aliases so `@canopy/*` and the
+              // materialized brand module resolve identically to the main bundle.
+              alias: aliases,
+              external: [
+                'electron',
+                'electron-updater',
+                '@electron-toolkit/preload',
+                '@electron-toolkit/utils',
+                'web-tree-sitter',
+                'typescript',
+                // Speech engines, development builds only (voice calls). The
+                // Moonshine module loads its .wasm beside itself, so it stays
+                // in node_modules rather than in the bundle.
+                '@moonshine-ai/moonshine-wasm',
+                'node:*',
+              ],
+              // Reuse main's build-time constants so any `__CANOPY_*`/`__DEP_*`
+              // reference that ever reaches the worker graph is inlined the same way.
+              define,
+              // Workers bundle outside main's module graph; E2E builds report
+              // their inputs so the main unit's input scope covers them too.
+              metafile: isE2eBuild,
+            }),
         ),
       );
       if (isE2eBuild) {
@@ -1177,6 +1279,7 @@ export default defineConfig(({ mode }) => {
     main: {
       plugins: [
         ...mainPreloadPlugins,
+        acpSessionSchemaPlugin(),
         ...(process.env.NODE_ENV_ELECTRON_VITE === 'production'
           ? [mainBytecodeArrowsPlugin()]
           : []),
@@ -1235,6 +1338,11 @@ export default defineConfig(({ mode }) => {
                 repoRoot,
                 '.cache/bin/win32-x64/canopy-process-identity.exe',
               ),
+        ),
+        // CAN-9055 B1: the team the packaged daemon must be signed by; the
+        // daemon compiles the same value (daemonBuildIdentity).
+        __CANOPY_SIGNING_TEAM_ID__: JSON.stringify(
+          compiledSigningTeamId(process.env),
         ),
         // The dev W5 commit-log host's owned-child addon (CAN-5202).
         __CANOPY_OWNED_CHILD_SOURCE_DIR__: JSON.stringify(

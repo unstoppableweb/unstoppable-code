@@ -259,7 +259,7 @@ export interface AiGatewayModelEntry extends ConfiguredModelBillingMetadata {
   contextWindow: number;
   supportsPromptCaching: boolean;
   supportsImages?: boolean;
-  supportedThinkingLevels: ThinkingLevel[];
+  supportedThinkingLevels: GatewayModelConfig['supportedThinkingLevels'];
   toolSchemaProfile: GatewayModelConfig['toolSchemaProfile'];
   family?: string;
   familyLabel?: string;

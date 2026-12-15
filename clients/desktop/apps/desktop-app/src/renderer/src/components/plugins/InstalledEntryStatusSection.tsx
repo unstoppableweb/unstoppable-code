@@ -1,7 +1,14 @@
 import { type JSX, useCallback, useMemo } from 'react';
 import { useCustomizeDiscoveryEnabled } from '@canopy/ui-app/capability';
 import {
+  batchOutcome,
+  batchPendingKeys,
+  batchRemovalPlan,
+  batchStatusTargets,
+  collectCopyMembers,
+  copiesNotRemovedMessage,
   entryHasInstalledStatus,
+  installedBatch,
   installedEntryStatusState,
   InstalledItemStatusRow,
   type InstalledItemMutationOutcome,
@@ -13,14 +20,7 @@ import type {
   InstalledItemUninstallTarget,
 } from '@canopy/protocol/installed-items';
 import { useDesktopInstalledItemStatuses } from '@/hooks/useDesktopInstalledItemStatuses';
-import {
-  batchOutcome,
-  batchPendingKeys,
-  batchRemovalScope,
-  batchStatusTargets,
-  collectCopyMembers,
-  installedBatch,
-} from './installedEntryBatch';
+import { addToast } from '@/stores/toastStore';
 
 /**
  * The installed-item Status row for a desktop detail page (CAN-4255): status
@@ -29,8 +29,8 @@ import {
  *
  * A plugin's status change also runs on the installed copies its saved links
  * name (`alsoAvailableFrom` entries marked `addedWithItem`, CAN-7547). The
- * uninstall confirmation names only the item, and the item's uninstall
- * removes only the item (`UNINSTALL_REMOVES_COMPANIONS` off). With
+ * uninstall confirmation lists those copies, and the item's uninstall
+ * removes them too (`UNINSTALL_REMOVES_COMPANIONS`, CAN-9832). With
  * `WORKS_WITH_SHOWS_LINKED_COMPANIONS` off no copy is marked, and the row
  * covers only the primary.
  */
@@ -99,8 +99,10 @@ export function InstalledEntryStatusSection({
       controller.state,
     ],
   );
-  const removalScope = useMemo(
-    () => batchRemovalScope(batch, entry, sourceName),
+  // One plan names the copies the confirmation lists and the request sends
+  // (CAN-9864), the same rule the Customize row's confirmation uses.
+  const removalPlan = useMemo(
+    () => batchRemovalPlan(batch, entry, sourceName),
     [batch, entry, sourceName],
   );
   const pendingKeys = useMemo(
@@ -124,14 +126,22 @@ export function InstalledEntryStatusSection({
     },
     [batch, setStatus],
   );
-  // Only the item's own uninstall is sent. Linked copies stay installed
-  // while `UNINSTALL_REMOVES_COMPANIONS` is off (CAN-9832 turns it on, with
-  // main removing them by `companionKeysLinkedElsewhere`).
+  // The item's uninstall carries the copies the confirmation lists, and
+  // main removes only those (CAN-9832). A copy it could not remove stays
+  // installed as its own item; the page still closes, so a toast says so in
+  // fixed copy.
+  const removalCopies = removalPlan.companions;
+  const itemName = entry.name;
   const onUninstall = useCallback(
-    (
+    async (
       target: InstalledItemUninstallTarget,
-    ): Promise<InstalledItemMutationOutcome> => uninstall(target),
-    [uninstall],
+    ): Promise<InstalledItemMutationOutcome> => {
+      const outcome = await uninstall(target, removalCopies);
+      if (outcome.ok && outcome.copiesNotRemoved !== undefined)
+        addToast(copiesNotRemovedMessage(itemName), 'warning');
+      return outcome;
+    },
+    [uninstall, itemName, removalCopies],
   );
   if (!state || !entryHasInstalledStatus(entry, controller.state)) return null;
   return (
@@ -142,7 +152,7 @@ export function InstalledEntryStatusSection({
       onSetStatus={onSetStatus}
       onUninstall={headerOwnsRemoval ? undefined : onUninstall}
       onUninstalled={onUninstalled}
-      removalScope={removalScope}
+      removalScope={removalPlan.rows}
       onManageSource={onManageSource}
       testId="plugins-entry-detail-status"
     />

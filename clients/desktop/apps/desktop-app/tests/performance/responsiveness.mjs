@@ -15,8 +15,8 @@ export const SCENARIO_LONG_TASK_CEILING_MS = 250;
 
 /**
  * The checks a scenario may relax, each with its hard ceiling. A scenario
- * budget is the worst measured baseline sample plus 50% headroom, rounded up.
- * These are liveness gates, not performance budgets.
+ * budget is the worst measured baseline sample plus 50% headroom, rounded up
+ * to the next 10 ms. These are liveness gates, not performance budgets.
  */
 const SCENARIO_BUDGET_CEILINGS_MS = Object.freeze({
   rendererFrameDelayMaxMs: SCENARIO_FRAME_DELAY_CEILING_MS,
@@ -34,7 +34,7 @@ export const SCENARIO_RESPONSIVENESS_THRESHOLDS = Object.freeze({
   // samples (runs 43580874538 and 43582613105). Every sample's worst frame
   // delay sat between 115.9 and 251.5 ms, with a median of 166.6 ms (ten
   // 60 Hz frames), on unchanged and changed builds alike. The budget is the
-  // worst sample plus 50% headroom, 377 ms, rounded up to 380 ms.
+  // worst sample plus 50% headroom (377 ms), rounded up to the next 10 ms (380 ms).
   'cloud-cowork-first-open': Object.freeze({ rendererFrameDelayMaxMs: 380 }),
 });
 

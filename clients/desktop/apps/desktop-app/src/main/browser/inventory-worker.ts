@@ -1,13 +1,13 @@
-import type { ParentPort } from 'electron';
 import { isAbsolute } from 'node:path';
+import { connectExecutionHostChannel } from '@canopy/core-platform/execution-host/channel';
 import {
   isProfileId,
   isProfileRecord,
 } from '@canopy/protocol/browser-profiles';
 import { scanBrowserProfileDirectory } from '@canopy/desktop-shared/node/browser-profiles/inventory-scan';
 
-// No runtime Electron/main import: this entry executes in a utility process.
-const port: ParentPort | undefined = process.parentPort;
+// No runtime Electron/main import: this entry executes in a forked helper process.
+const port = connectExecutionHostChannel();
 if (port)
   port.once('message', (event: unknown): void => {
     void (async (): Promise<void> => {
@@ -37,11 +37,11 @@ if (port)
         });
         // Exit only after the parent has accepted the result. An immediate exit
         // after postMessage can drop the final message before its IPC transport flushes.
-        const deadline = setTimeout(() => process.exit(1), 10_000);
+        const deadline = setTimeout(() => port.exit(1), 10_000);
         port.once('message', (event: unknown) => {
           const ack = isProfileRecord(event) ? event.data : undefined;
           clearTimeout(deadline);
-          process.exit(
+          port.exit(
             isProfileRecord(ack) &&
               ack.kind === 'ack' &&
               ack.profileId === identity.profileId &&
@@ -57,7 +57,7 @@ if (port)
           kind: 'error',
           message: 'Browser inventory could not measure this storage.',
         });
-        process.exit(1);
+        port.exit(1);
       }
     })();
   });

@@ -1,5 +1,5 @@
 import { createAppError } from '@canopy/protocol/app-errors';
-import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 
 /**
  * Carries a background failure's fixed source as its own message, so the

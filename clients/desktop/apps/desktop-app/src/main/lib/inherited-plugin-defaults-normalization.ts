@@ -1,10 +1,17 @@
+import { isDeepStrictEqual } from 'node:util';
 import type {
+  ArchivedProjectMcpServer,
   ChatTabPluginSelections,
   ChatTabsFile,
   PersistedChatTab,
   PluginSelectionTombstones,
+  WorkspaceConfigFile,
 } from '@canopy/desktop-shared/types';
 import { hasAnySelections } from '@canopy/desktop-shared/types';
+import { outsideStorageAdmission } from '@canopy/execution-engine/node/lib/storage-admission';
+import { isFilledMcpRef } from '@canopy/protocol/canopy-core';
+import { keepMcpServerChoice } from '@canopy/protocol/mcp-servers';
+import { connectorScopeForOwnership } from '@canopy/desktop-shared/lib/connector-scope';
 import {
   effectiveChatPluginSelections,
   INHERITED_PLUGIN_DEFAULTS_VERSION,
@@ -14,6 +21,7 @@ import {
   unionPluginSelections,
 } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
+import { readChatArchiveMetadata } from './chat-archives';
 import {
   chatStorageScopeIds,
   readChatStorageDiscoveryIndex,
@@ -24,6 +32,13 @@ import {
   hasPersistedPreferencesFile,
   readPreferencesFileDetailed,
 } from './preferences-store';
+import { withinW5LockFreeStep } from '@canopy/core-runtime/node/w5/repository-locks';
+import { outsideW5CommitScope } from './w5-commit-scope';
+import { WorkspaceConfigUnreadableError } from './workspace-manifest-repository';
+import {
+  getWorkspaceManifestRepository,
+  readWorkspaceConfigDetailed,
+} from './workspace-persistence';
 import { inMcpRefRewritePhase } from '../mcp/server-ref-rewrite-outcome';
 import { worktreeIdForStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 
@@ -117,6 +132,87 @@ export function normalizeTabForInheritedPluginDefaults(
   if (nextTombstones) next.disabledGlobalPluginSelections = nextTombstones;
   else delete next.disabledGlobalPluginSelections;
   return next;
+}
+
+/** A scope's open and archived chats as indexed, without loading the scope. */
+async function readIndexedChats(
+  projectId: string,
+  scopeId: string,
+): Promise<object[]> {
+  const root = getWorkspaceDir(projectId);
+  const worktreeId = worktreeIdForStorageKey(projectId, scopeId);
+  const { tabs } = await readChatStorageDiscoveryIndex(root, scopeId);
+  const { archived } = await readChatArchiveMetadata(projectId, worktreeId);
+  return [...tabs, ...archived.map(({ tab }) => tab)];
+}
+
+/** Whether a fill of `serverKeys` may have to change a chat, as indexed. */
+function mayNeedFillChange(
+  tab: object,
+  serverKeys: readonly string[],
+): boolean {
+  const saved = JSON.stringify(tab);
+  return (
+    needsNormalization(tab) ||
+    saved.includes('"account:') ||
+    serverKeys.some((serverKey) => saved.includes(JSON.stringify(serverKey)))
+  );
+}
+
+/**
+ * The chat for when "All projects" gives its project another account
+ * (CAN-7661): one that made its own choice for the server keeps exactly the
+ * accounts it runs with now ({@link keepMcpServerChoice}). Null when nothing
+ * changes. It runs before the project's defaults change, and what it saves
+ * gives the chat the same accounts under the old ones, so a fill cut off in
+ * between changes nothing.
+ */
+function keepTabMcpServerChoices(
+  tab: PersistedChatTab,
+  previous: WorkspaceConfigFile,
+  next: WorkspaceConfigFile,
+  global: ChatTabPluginSelections | undefined,
+  serverKeys: readonly string[],
+): PersistedChatTab | null {
+  const connectorScope = connectorScopeForOwnership({
+    authority: 'ok',
+    owner: next.owner,
+  });
+  let kept: PersistedChatTab | null = null;
+  for (const serverKey of serverKeys) {
+    const chat: PersistedChatTab = kept ?? tab;
+    const local = normalizePluginSelections(chat.pluginSelections);
+    const tombstones = normalizePluginSelectionTombstones(
+      chat.disabledGlobalPluginSelections,
+    );
+    const choice = {
+      added: local.mcpServerRefs ?? [],
+      removed: tombstones?.mcpServerRefs ?? [],
+    };
+    const choices = keepMcpServerChoice(
+      choice,
+      serverKey,
+      effectiveChatPluginSelections({
+        global,
+        connectorScope,
+        projectDefaults: previous.defaultPluginSelections,
+        projectTombstones: previous.disabledGlobalPluginSelections,
+        local,
+        chatTombstones: tombstones,
+      }).mcpServerRefs ?? [],
+      next.defaultPluginSelections?.mcpServerRefs ?? [],
+    );
+    if (choices === null || isDeepStrictEqual(choices, choice)) continue;
+    kept = {
+      ...chat,
+      pluginSelections: { ...local, mcpServerRefs: [...choices.added] },
+      disabledGlobalPluginSelections: normalizePluginSelectionTombstones({
+        ...tombstones,
+        mcpServerRefs: choices.removed,
+      }),
+    };
+  }
+  return kept;
 }
 
 /**
@@ -223,4 +319,190 @@ export async function normalizeWorkspaceChatsForInheritedPluginDefaults(
     throw new Error(
       `Could not normalize ${failedScopes} chat scope${failedScopes === 1 ? '' : 's'} of workspace ${workspaceId}`,
     );
+}
+
+/**
+ * The chat step of an "All projects" fill (CAN-7661), before it saves `next`:
+ * pins every older chat of the project, archived ones too, against the
+ * `previous` config, then keeps the accounts of each chat that made its own
+ * choice for one of `serverKeys`. Rejects if any chat can't be saved, and the
+ * caller must then leave the project as it is.
+ */
+export async function keepWorkspaceMcpServerChoices(
+  workspaceId: string,
+  previous: WorkspaceConfigFile,
+  next: WorkspaceConfigFile,
+  serverKeys: readonly string[],
+): Promise<void> {
+  const global = await readInheritedGlobalLayer();
+  const { getChatStateService } =
+    await import('../services/chat-state-service');
+  for (const scopeId of await chatStorageScopeIds(
+    getWorkspaceDir(workspaceId),
+  )) {
+    const chats = await readIndexedChats(workspaceId, scopeId).catch(
+      (): null => null,
+    );
+    if (chats && !chats.some((tab) => mayNeedFillChange(tab, serverKeys)))
+      continue;
+    const worktreeId = worktreeIdForStorageKey(workspaceId, scopeId);
+    await getChatStateService().updateChatsMetadata(
+      { projectId: workspaceId, worktreeId },
+      (tab) => {
+        const pinned = normalizeTabForInheritedPluginDefaults(
+          tab,
+          previous.defaultPluginSelections,
+          {
+            global,
+            projectTombstones: previous.disabledGlobalPluginSelections,
+          },
+        );
+        const chat = pinned ?? tab;
+        return (
+          keepTabMcpServerChoices(chat, previous, next, global, serverKeys) ??
+          pinned
+        );
+      },
+    );
+  }
+}
+
+/**
+ * A project's own default server refs, each with the connection an "All
+ * projects" fill put it there for (CAN-7661): what a chat ran under, recorded
+ * for when it comes back.
+ */
+export function mcpServersBefore(
+  config: Pick<
+    WorkspaceConfigFile,
+    'defaultPluginSelections' | 'mcpScopeFills'
+  >,
+): ArchivedProjectMcpServer[] {
+  const fills = Object.values(config.mcpScopeFills ?? {});
+  return (config.defaultPluginSelections?.mcpServerRefs ?? []).flatMap(
+    (ref) => {
+      if (ref.owner !== undefined) return [];
+      const connectionId = fills
+        .map((byServer) => byServer[ref.serverId])
+        .find((fill) => fill && isFilledMcpRef(ref, ref.serverId, fill))
+        ?.filled?.connectionId;
+      return [
+        {
+          serverId: ref.serverId,
+          configId: ref.configId,
+          ...(connectionId ? { connectionId } : {}),
+        },
+      ];
+    },
+  );
+}
+
+/** {@link mcpServersBefore} of the stored project; undefined if unreadable. */
+export async function readMcpServersBefore(
+  projectId: string,
+): Promise<ArchivedProjectMcpServer[] | undefined> {
+  const read = await readWorkspaceConfigDetailed(projectId).catch(
+    (): null => null,
+  );
+  return read && read.authority !== 'unreadable'
+    ? mcpServersBefore(read.config)
+    : undefined;
+}
+
+/**
+ * Saves chats that come back to a project (CAN-7661): restored with an
+ * archive, branched or forked, or resumed from an older archive. `save` gets
+ * `keep`, which gives a chat that made its own choice for a connector exactly
+ * the accounts it ran with under `before`, never one an "All projects" fill
+ * put in the project since. Without `before` (older archives) that is the
+ * defaults less their filled refs, which may turn off an account the chat ran
+ * but never adds one.
+ *
+ * The project's manifest queue is held until `save` ends, so no fill lands
+ * in between; a fill after it pins these chats like any other. Everything
+ * else is read before the queue, and `save` runs as a lock-free step: taking
+ * the index, a manifest or an archive lock inside it throws instead of
+ * waiting on this queue. An unreadable manifest refuses, before anything is
+ * saved.
+ */
+export async function saveReturningChats<T>(
+  projectId: string,
+  before: readonly ArchivedProjectMcpServer[] | undefined,
+  save: (keep: (tab: PersistedChatTab) => PersistedChatTab) => Promise<T>,
+): Promise<T> {
+  // Read before the queue; an unreadable layer fails only where a fill needs it.
+  const global = readInheritedGlobalLayer().then(
+    (layer) => ({ layer }),
+    (error: unknown) => ({ error }),
+  );
+  return getWorkspaceManifestRepository().serialize(projectId, async () => {
+    const { authority, config } = await readWorkspaceConfigDetailed(projectId);
+    if (authority === 'unreadable') throw new WorkspaceConfigUnreadableError();
+    const defaults = config.defaultPluginSelections?.mcpServerRefs ?? [];
+    // The servers whose account a fill put in the project, by server.
+    const filled = new Map<
+      string,
+      { configId: string; connectionId: string }
+    >();
+    for (const byServer of Object.values(config.mcpScopeFills ?? {}))
+      for (const [serverKey, fill] of Object.entries(byServer))
+        if (
+          fill.filled &&
+          defaults.some((ref) => isFilledMcpRef(ref, serverKey, fill))
+        )
+          filled.set(serverKey, fill.filled);
+    let keep = (tab: PersistedChatTab): PersistedChatTab => tab;
+    if (filled.size > 0) {
+      // A recorded ref the same configuration now names for another
+      // connection was another account.
+      const ran = before
+        ? before.filter(({ serverId, configId, connectionId }) => {
+            const now = filled.get(serverId);
+            return !(
+              connectionId !== undefined &&
+              now?.configId === configId &&
+              now.connectionId !== connectionId
+            );
+          })
+        : mcpServersBefore(config).filter(
+            ({ connectionId }) => connectionId === undefined,
+          );
+      const previous: WorkspaceConfigFile = {
+        ...config,
+        defaultPluginSelections: {
+          ...(config.defaultPluginSelections ?? {
+            collectionIds: [],
+            skillRefs: [],
+            pluginRefs: [],
+          }),
+          mcpServerRefs: ran.map(({ serverId, configId }) => ({
+            serverId,
+            configId,
+          })),
+        },
+      };
+      const read = await global;
+      if ('error' in read) throw read.error;
+      const serverKeys = Array.from(filled.keys());
+      // A chat older than live defaults inherits none of them.
+      keep = (tab): PersistedChatTab =>
+        needsNormalization(tab)
+          ? tab
+          : (keepTabMcpServerChoices(
+              tab,
+              previous,
+              config,
+              read.layer,
+              serverKeys,
+            ) ?? tab);
+    }
+    return outsideStorageAdmission(() =>
+      outsideW5CommitScope(() =>
+        withinW5LockFreeStep(
+          'chats that come back are saved under the manifest lock',
+          () => save(keep),
+        ),
+      ),
+    );
+  });
 }

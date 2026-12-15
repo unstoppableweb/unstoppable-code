@@ -1,4 +1,4 @@
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   SHARED_ARTIFACT_ERROR_CODES,
   WORKER_SHARED_ARTIFACT_SOURCE_ERROR_CODES,

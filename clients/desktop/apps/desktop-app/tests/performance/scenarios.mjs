@@ -130,6 +130,8 @@ import {
 import { CanopyAppDriver, closePanelTab } from '../electron/canopyApp.mjs';
 import { selectModelOption } from '../electron/model-selection-fixture.mjs';
 import {
+  openActivitySectionTab,
+  WORKFLOW_RUNS_SECTION_ID,
   WORKFLOW_RUNS_SECTION_TEST_ID,
   pipelineDispatchButton,
   pipelineRunCards,
@@ -327,8 +329,10 @@ export function missingRealisticStartupProcedureEvents(eventCounts) {
 }
 
 class RendererPaintTimeoutError extends Error {
-  constructor(timeoutMs) {
-    super(`Timed out waiting ${timeoutMs}ms for the renderer to paint`);
+  constructor(timeoutMs, detail) {
+    super(
+      `Timed out waiting ${timeoutMs}ms for the renderer to paint${detail ? `: ${detail}` : ''}`,
+    );
     this.name = 'RendererPaintTimeoutError';
     this.timeoutMs = timeoutMs;
   }
@@ -409,47 +413,6 @@ export async function drainTransientItems({
   throw new Error(
     `Timed out after ${timeoutMs}ms waiting for transient items to remain empty`,
   );
-}
-
-/**
- * Opt out of the CAN-2836 activity-rail harness shim (`CanopyAppDriver.selectWorktree`
- * re-expands the rail by default for spec compatibility).
- *
- * Use in any scenario that never renders the activity rail, or that opens the
- * rail itself with `openActivityRail`: the shim adds
- * renderer round-trips — and possibly a click plus a poll — inside measured,
- * responsiveness-budgeted blocks, whose breach triggers a CPU-profile replay.
- *
- * Note this measures the SHIPPED default, in which the rail is collapsed. That
- * is deliberate, but it is NOT the pre-PR layout: pre-PR baselines had the rail
- * expanded, so the chat column here is correspondingly wider and a one-time
- * baseline shift in these scenarios is expected rather than a harness bug.
- */
-const NO_ACTIVITY_RAIL = { expandDefaultActivityRail: false };
-
-/**
- * Opens the default-collapsed activity rail through its own expand control,
- * as a user would. Unlike `expandDefaultActivityRail`, this needs no E2E panel
- * test API, so release-like runs reveal the rail too.
- *
- * Pair it with `NO_ACTIVITY_RAIL` on every `selectWorktree` call of the
- * scenario, including measured navigation, because the shim otherwise waits
- * 2 s for that test API in release-like runs.
- */
-async function openActivityRail(page) {
-  const section = page.getByTestId('panel-content-activity-section');
-  const expand = page
-    .getByTestId('panel-group-group-activity')
-    .getByTestId('panel-group-expand-group-activity');
-  await expect(
-    section.or(expand).filter({ visible: true }).first(),
-  ).toBeVisible({ timeout: 30_000 });
-  if (!(await section.isVisible())) {
-    // CAN-2836's auto-reopen can unmount the control first; the assertion
-    // below still requires the section.
-    await expand.click({ timeout: 5_000 }).catch(() => undefined);
-  }
-  await expect(section).toBeVisible();
 }
 
 /**
@@ -1688,7 +1651,7 @@ async function runFileExplorer({ page, app, config, tasks, fixture }) {
   const watchDiagnostic = process.env.CANOPY_FILE_TREE_WATCH_DIAGNOSTIC === '1';
   await recordTask(tasks, 'open_file_explorer', async () => {
     await openMainPage(page);
-    await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+    await app.selectWorktree(WORKTREE_BRANCH);
     await openPanelAddMenu(page, 'group-chat');
     await page.getByTestId('panel-add-menu-item-file-explorer').click();
     await expect(page.getByTestId('files-tree-tab')).toBeVisible({
@@ -1700,6 +1663,37 @@ async function runFileExplorer({ page, app, config, tasks, fixture }) {
       { timeout: 30_000 },
     );
   });
+
+  if (process.env.CANOPY_PERF_WINDOW_SAVE === '1') {
+    const samples = await page.evaluate(
+      async (request) => {
+        const times = [];
+        for (let i = 0; i < 35; i++) {
+          const start = performance.now();
+          const saved = await window.api.saveFileContent({
+            ...request,
+            content: `export const value = ${i};\n`,
+          });
+          times.push(performance.now() - start);
+          if (!Number.isFinite(saved.modifiedAtMs))
+            throw new Error('Missing save stamp');
+          request.expectedModifiedAtMs = saved.modifiedAtMs;
+        }
+        return times.slice(5);
+      },
+      {
+        projectId: WORKSPACE_ID,
+        worktreeId: WORKTREE_ID,
+        absolutePath: path.join(
+          fixture.worktreePath,
+          'explorer-performance',
+          'directory-0001',
+          'file-0001.ts',
+        ),
+      },
+    );
+    console.log('SAVE_MS', JSON.stringify(samples));
+  }
 
   const explorer = page.getByTestId('files-tree-tab');
   const performanceRoot = explorer.locator(
@@ -2424,7 +2418,7 @@ async function searchPluginPicker(page, dialog, target) {
 
 async function runPluginPicker({ page, app, config, tasks, fixture }) {
   await openMainPage(page);
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
 
   let dialog;
@@ -2621,7 +2615,7 @@ const paletteShortcut = (key) =>
 
 async function runMenuSurfaces({ page, app, config, tasks, fixture }) {
   await openMainPage(page);
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
   const composer = visibleChatPanel(page)
     .locator('[data-chat-composer-root]')
@@ -3214,7 +3208,8 @@ function powerUserPanelLayout(chatTabs, ordinal) {
       panels: [
         {
           panelId: `power-activity-panel-${ordinal}`,
-          kind: 'activity-section',
+          kind: 'activity-card',
+          instance: { sectionId: WORKFLOW_RUNS_SECTION_ID },
         },
         {
           panelId: `power-usage-${ordinal}`,
@@ -3786,6 +3781,7 @@ async function runRealisticStartup({
   tasks,
   fixture,
   launchStartedAt,
+  releaseLike = false,
 }) {
   const initialTypingMs = Math.min(
     4_000,
@@ -3879,14 +3875,20 @@ async function runRealisticStartup({
       }, new Map()),
     ),
   );
-  const missingEvents = missingRealisticStartupProcedureEvents(eventCounts);
-  if (missingEvents.length > 0) {
-    const relevantTimeline = startupEvents
-      .filter((entry) => entry.event.startsWith('startup:code-graph-base:'))
-      .slice(-20);
-    throw new Error(
-      `Realistic startup did not activate required procedures: ${missingEvents.join(', ')}; code graph timeline=${JSON.stringify(relevantTimeline)}`,
-    );
+  // Production (`--release-like`) builds compile `__CANOPY_E2E__` to false, so
+  // `recordRealisticStartupPerformanceEvent` is a compile-time no-op while the
+  // underlying startup procedures run unconditionally. Assert the E2E event
+  // hooks only on E2E builds.
+  if (!releaseLike) {
+    const missingEvents = missingRealisticStartupProcedureEvents(eventCounts);
+    if (missingEvents.length > 0) {
+      const relevantTimeline = startupEvents
+        .filter((entry) => entry.event.startsWith('startup:code-graph-base:'))
+        .slice(-20);
+      throw new Error(
+        `Realistic startup did not activate required procedures: ${missingEvents.join(', ')}; code graph timeline=${JSON.stringify(relevantTimeline)}`,
+      );
+    }
   }
 
   return {
@@ -3977,6 +3979,20 @@ function settledRetainedRow(row, chatName) {
     : settled;
 }
 
+/**
+ * Installs the host ports legacy migration reaches, as production's chat
+ * repository module does before it imports migration (CAN-9199).
+ */
+function installLegacyChatMigrationPorts(tsRequire) {
+  for (const installer of [
+    '../../src/main/lib/chat-host-ports/workspace.ts',
+    '../../src/main/lib/chat-host-ports/repository.ts',
+    '../../src/main/lib/chat-storage-host-ports.ts',
+  ])
+    tsRequire(installer, import.meta.url);
+  return {};
+}
+
 /** Production's chat storage upgrade and chat naming, loaded once. */
 let retainedChatModules;
 async function loadRetainedChatModules() {
@@ -3984,12 +4000,17 @@ async function loadRetainedChatModules() {
     const { require: tsRequire } = await import('tsx/cjs/api');
     retainedChatModules = {
       ...tsRequire('../../src/main/lib/chat-storage-v2.ts', import.meta.url),
+      ...installLegacyChatMigrationPorts(tsRequire),
       ...tsRequire(
-        '../../src/main/lib/legacy-chat-migration.ts',
+        '../../../../packages/core-runtime/src/node/chat/state/lib/legacy-chat-migration.ts',
         import.meta.url,
       ),
       ...tsRequire(
         '../../../../packages/desktop-shared/src/lib/worktree-chat-name.ts',
+        import.meta.url,
+      ),
+      ...tsRequire(
+        '../../../../packages/core-runtime/src/node/chat/storage/chat-delta-journal/writer-lock.ts',
         import.meta.url,
       ),
     };
@@ -4028,12 +4049,19 @@ async function settleRetainedChatScope(workspaceDir, storageKey) {
     throw new Error(
       `Retained chat ${storageKey} would carry badges; the settled row assumes none`,
     );
-  const { ChatStorageV2, deriveWorktreeChatName, migrateLegacyChatScope } =
-    await loadRetainedChatModules();
-  await migrateLegacyChatScope(
-    ChatStorageV2.fromLegacyPaths(paths, { maxManifestVersion: 4 }),
-    paths,
-  );
+  const {
+    ChatStorageV2,
+    deriveWorktreeChatName,
+    migrateLegacyChatScope,
+    releaseChatScopeWriterLock,
+  } = await loadRetainedChatModules();
+  const store = ChatStorageV2.fromLegacyPaths(paths, { maxManifestVersion: 4 });
+  await migrateLegacyChatScope(store, paths);
+  // The upgrade takes the scope's cross-process writer lock, which a writer
+  // keeps until it exits. This harness is done with the scope before the app
+  // launches, so it hands the lock back; held, main's first write to the
+  // scope fails WRITER_UNAVAILABLE and the chat never starts.
+  await releaseChatScopeWriterLock(store.directory);
   return { settled: true, chatName: deriveWorktreeChatName(file.tabs) };
 }
 
@@ -4403,9 +4431,9 @@ async function runPowerUserIdle(args) {
       await openMainPage(page);
       await app.selectWorktree(WORKTREE_BRANCH);
       await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
-      await expect(
-        page.getByTestId('panel-content-activity-section'),
-      ).toBeVisible({ timeout: 30_000 });
+      await expect(page.getByTestId(WORKFLOW_RUNS_SECTION_TEST_ID)).toBeVisible(
+        { timeout: 30_000 },
+      );
       await nextPaint(page);
     },
     { persistedPanelLayouts: fixture.shape.panelLayoutCount },
@@ -4476,9 +4504,9 @@ async function runPowerUserActive(args) {
       await openMainPage(page);
       await app.selectWorktree(WORKTREE_BRANCH);
       await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
-      await expect(
-        page.getByTestId('panel-content-activity-section'),
-      ).toBeVisible({ timeout: 30_000 });
+      await expect(page.getByTestId(WORKFLOW_RUNS_SECTION_TEST_ID)).toBeVisible(
+        { timeout: 30_000 },
+      );
       await nextPaint(page);
     },
     { persistedPanelLayouts: fixture.shape.panelLayoutCount },
@@ -4613,14 +4641,8 @@ export async function runLoadedUi({ page, app, config, tasks }) {
   );
   await recordTask(tasks, 'select_worktree', async () => {
     await openMainPage(page);
-    // This fixture already seeds the expanded activity panel. Production
-    // has no E2E panel test API, so the compatibility shim only adds a
-    // hydration timeout; verify the real panel below instead.
-    await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+    await app.selectWorktree(WORKTREE_BRANCH);
     await expect(visibleChatPanel(page)).toBeVisible();
-    await expect(
-      page.getByTestId('panel-content-activity-section'),
-    ).toBeVisible();
   });
 
   const tabs = page.locator('[role="tab"][data-panel-kind="chat"]');
@@ -4646,7 +4668,7 @@ export async function runLoadedUi({ page, app, config, tasks }) {
       'navigate_page',
       async () => {
         await openPipelinesPage(page);
-        await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+        await app.selectWorktree(WORKTREE_BRANCH);
         await expect(page.getByTestId('page-main')).toBeVisible({
           timeout: 30_000,
         });
@@ -5393,6 +5415,785 @@ async function runDefaultCoworkWorkspace({ page, config, tasks, fixture }) {
   };
 }
 
+/*
+ * Measure Cowork and worktree switches in one launch with matched transcripts:
+ * every destination has one chat with the same message count and size.
+ *
+ * - A separate cold Cowork open precedes one first-visit round that covers
+ *   W→W, W→E, E→E and E→W. Four revisit rounds cycle the same destinations.
+ * - Each switch dispatches a direct sidebar click without pointer intent.
+ * - The end point is click dispatch to usable paint: the last message is
+ *   painted in the visible chat panel and its composer is editable.
+ */
+// Keep the full five-entry Chats sidebar and matching Code fixture.
+const COWORK_SWITCH_PARITY_WORKLOAD_VERSION = 3;
+export const COWORK_SWITCH_PARITY_REVISITS = 4;
+export const COWORK_SWITCH_PARITY_MESSAGES = 24;
+export const COWORK_SWITCH_PARITY_MESSAGE_BYTES = 1_200;
+
+async function loadCoworkSwitchParityStorage() {
+  const { require: tsRequire } = await import('tsx/cjs/api');
+  const { resolveWorktreeStoreRoots, worktreeStorePath } = tsRequire(
+    '@canopy/core-runtime/node/worktree/storage-layout',
+    import.meta.url,
+  );
+  const {
+    getChatStateBackupFilePath,
+    getWorkspaceChatHistoryDir,
+    getWorkspaceWorkEntriesFilePath,
+    getWorkspaceWorktreesFilePath,
+  } = tsRequire('../../src/main/lib/paths.ts', import.meta.url);
+  return {
+    resolveWorktreeStoreRoots,
+    worktreeStorePath,
+    getChatStateBackupFilePath,
+    getWorkspaceChatHistoryDir,
+    getWorkspaceWorkEntriesFilePath,
+    getWorkspaceWorktreesFilePath,
+    ...tsRequire('../../src/main/lib/chat-storage-v2.ts', import.meta.url),
+    ...tsRequire(
+      '../../src/main/services/chat-state-v2-backend.ts',
+      import.meta.url,
+    ),
+    ...tsRequire(
+      '../../../../packages/core-runtime/src/node/chat/storage/chat-delta-journal/writer-lock.ts',
+      import.meta.url,
+    ),
+  };
+}
+
+function coworkSwitchParityStorageStamp(file) {
+  const { ino, size, mtimeNs } = statSync(file, { bigint: true });
+  return `${ino}:${size}:${mtimeNs}`;
+}
+
+async function seedCoworkSwitchParityChat(
+  storage,
+  userDataDir,
+  workspaceId,
+  storageKey,
+  chatId,
+) {
+  const messages = buildSyntheticTranscriptMessages({
+    transcriptId: chatId,
+    messageCount: COWORK_SWITCH_PARITY_MESSAGES,
+    messageBytes: COWORK_SWITCH_PARITY_MESSAGE_BYTES,
+    shape: 'rich',
+  });
+  const lastMessage = messages.at(-1);
+  const lastText = lastMessage.blocks.findLast(
+    (block) => block.type === 'text',
+  );
+  const marker = `${chatId} transcript end`;
+  const suffix = `\n\n${marker}`;
+  // Initial transcript scroll lands at the tail. Put the marker there
+  // while keeping each message's configured text payload.
+  lastText.text = lastText.text.slice(0, -suffix.length) + suffix;
+  const title = `Parity ${chatId}`;
+  const metadata = {
+    id: chatId,
+    title,
+    customTitle: title,
+    createdAt: new Date(messages[0].timestamp).toISOString(),
+    kind: 'chat',
+    providerType: 'codex',
+    pluginSelections: { collectionIds: [], skillRefs: [], pluginRefs: [] },
+  };
+  const roots = storage.resolveWorktreeStoreRoots({
+    dataRoot: userDataDir,
+    workspaceId,
+    chatRootKind: 'workspace',
+  });
+  const legacyFiles = ['chats', 'chat-archives', 'chat-journals'].map(
+    (family) => storage.worktreeStorePath(family, roots, storageKey),
+  );
+  const legacyPaths = legacyFiles.flatMap((file) => [
+    file,
+    storage.getChatStateBackupFilePath(file),
+  ]);
+  const store = new storage.ChatStorageV2(
+    roots['chat-root'],
+    storageKey,
+    legacyFiles,
+  );
+  const backend = new storage.ChatStateV2Backend(store, {
+    deltaJournal: {},
+    enableFormat4: true,
+  });
+  try {
+    // Seed the canonical store directly. Start at format 4 so opening the
+    // destination cannot run legacy migration or either storage promotion.
+    await store.migrate(async () => ({
+      revision: 0,
+      index: { activeTabId: chatId, runtimeByChatId: {} },
+      recovery: {
+        receipts: [],
+        mutationIds: [],
+        removedTabIds: [],
+        removedArchiveEntryIds: [],
+        removedMessageIds: [],
+      },
+      chats: (async function* () {
+        yield {
+          metadata,
+          messages: (async function* () {
+            yield* messages;
+          })(),
+        };
+      })(),
+    }));
+    await backend.promoteToDeltaJournal();
+    await backend.promoteToFormat4();
+    const journalFile = await store.journalFile();
+    if ((await store.format()) !== 'v4' || !journalFile) {
+      throw new Error(`Expected a canonical format 4 journal for ${chatId}`);
+    }
+    // Reopen from disk and check the data the timed readiness probe will use.
+    backend.releaseJournal();
+    const { tabsFile } = await backend.state({
+      chatIds: [chatId],
+      fullTranscript: true,
+    });
+    const [tab] = tabsFile.tabs;
+    if (
+      tabsFile.activeTabId !== chatId ||
+      tabsFile.tabs.length !== 1 ||
+      tab.id !== chatId ||
+      tab.title !== title ||
+      tab.messages.length !== messages.length ||
+      !tab.messages
+        .at(-1)
+        ?.blocks.some(
+          (block) => block.type === 'text' && block.text.endsWith(marker),
+        )
+    ) {
+      throw new Error(
+        `Canonical parity transcript did not round-trip for ${chatId}`,
+      );
+    }
+    const journalPath = path.join(store.directory, journalFile);
+    const writerLockPath = await storage.chatScopeWriterLockPath(
+      store.directory,
+    );
+    return {
+      projectId: workspaceId,
+      chatId,
+      title,
+      marker,
+      scopeStorage: {
+        legacyPaths,
+        writerLockPath,
+        writerLockStamp: coworkSwitchParityStorageStamp(writerLockPath),
+        manifestPath: store.manifestPath,
+        manifestStamp: coworkSwitchParityStorageStamp(store.manifestPath),
+        journalPath,
+        journalStamp: coworkSwitchParityStorageStamp(journalPath),
+      },
+      createdAt: metadata.createdAt,
+      lastMessageAt: new Date(lastMessage.timestamp).toISOString(),
+      lastMessageRole: lastMessage.role,
+      pluginSelections: metadata.pluginSelections,
+    };
+  } finally {
+    backend.releaseJournal();
+    // Keep the published database for the runtime's first writer admission.
+    await storage.releaseChatScopeWriterLock(store.directory);
+  }
+}
+
+function coworkSwitchParityFixturePaths(
+  storage,
+  userDataDir,
+  legacyHomeChatId,
+) {
+  const previousDataDir = process.env.CANOPY_DATA_DIR;
+  process.env.CANOPY_DATA_DIR = userDataDir;
+  try {
+    // These accessors resolve getDataDir() synchronously in the Node harness.
+    return {
+      worktreesPath: storage.getWorkspaceWorktreesFilePath(WORKSPACE_ID),
+      workEntriesPath: storage.getWorkspaceWorkEntriesFilePath(
+        DEFAULT_COWORK_WORKSPACE_ID,
+      ),
+      legacyHomeHistoryDir: storage.getWorkspaceChatHistoryDir(
+        DEFAULT_COWORK_WORKSPACE_ID,
+        legacyHomeChatId,
+      ),
+    };
+  } finally {
+    if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = previousDataDir;
+  }
+}
+
+export async function prepareCoworkSwitchParity(
+  userDataDir,
+  _config,
+  { releaseLike = false } = {},
+) {
+  const storage = await loadCoworkSwitchParityStorage();
+  const worktreeCount = 5;
+  const entryCount = 5;
+  const seed = seedWorkspace(userDataDir);
+  const seededCount = seedPreexistingWorktrees(
+    userDataDir,
+    worktreeCount,
+    seed,
+  );
+  if (seededCount !== worktreeCount) {
+    throw new Error(
+      `Switch-parity fixture needs ${worktreeCount} worktrees, has ${seededCount}`,
+    );
+  }
+  const { chatId: legacyHomeChatId } = seedCoworkWorkspace({
+    userDataDir,
+    workspaceId: DEFAULT_COWORK_WORKSPACE_ID,
+    name: 'Default',
+    collapsed: false,
+    mergeIndex: true,
+    seedMessage: false,
+  });
+  const { worktreesPath, workEntriesPath, legacyHomeHistoryDir } =
+    coworkSwitchParityFixturePaths(storage, userDataDir, legacyHomeChatId);
+  const worktreeList = JSON.parse(readFileSync(worktreesPath, 'utf8'));
+  const worktrees = [];
+  for (const [index, row] of worktreeList.worktrees.entries()) {
+    const chatId = `parity-w-${coworkEntryOrdinal(index)}`;
+    // Legacy rows keep their name on disk and expose a stable UUID in the UI.
+    const storageKey =
+      index === 0 ? WORKTREE_BRANCH : preexistingWorktreeName(index);
+    const id = index === 0 ? WORKTREE_ID : preexistingWorktreeUuid(index);
+    if (row.id !== storageKey) {
+      throw new Error(
+        `Unexpected parity fixture worktree ${row.id} at ${index}`,
+      );
+    }
+    const { projectId, title, marker, scopeStorage } =
+      await seedCoworkSwitchParityChat(
+        storage,
+        userDataDir,
+        WORKSPACE_ID,
+        storageKey,
+        chatId,
+      );
+    // Match deriveWorktreeChatBadgesSummary for the single, already-read
+    // chat. Version 2 also keeps main's badge backfill off the chat file.
+    row.chatBadges = {
+      version: 2,
+      chatName: title,
+      unreadChats: [],
+      approvalChats: [],
+      needsHydration: false,
+      updatedAt: statSync(scopeStorage.journalPath).mtime.toISOString(),
+    };
+    worktrees.push({
+      kind: 'worktree',
+      projectId,
+      id,
+      storageKey,
+      chatId,
+      title,
+      marker,
+      scopeStorage,
+    });
+  }
+  writeJsonSync(worktreesPath, worktreeList);
+
+  const coworkRoots = storage.resolveWorktreeStoreRoots({
+    dataRoot: userDataDir,
+    workspaceId: DEFAULT_COWORK_WORKSPACE_ID,
+    chatRootKind: 'workspace',
+  });
+  // The legacy-home migration splits even an empty tab into a Work Entry.
+  // This fixture already seeds Work Entries and needs all five sidebar slots.
+  rmSync(storage.worktreeStorePath('chats', coworkRoots, 'home'));
+  rmSync(legacyHomeHistoryDir, { recursive: true });
+  const registryEntries = [];
+  const entries = [];
+  for (let index = 0; index < entryCount; index += 1) {
+    const ordinal = coworkEntryOrdinal(index);
+    const entryId = `parity-entry-${ordinal}`;
+    const chatId = `parity-e-${ordinal}`;
+    const {
+      projectId,
+      title,
+      createdAt,
+      lastMessageAt,
+      lastMessageRole,
+      pluginSelections,
+      marker,
+      scopeStorage,
+    } = await seedCoworkSwitchParityChat(
+      storage,
+      userDataDir,
+      DEFAULT_COWORK_WORKSPACE_ID,
+      entryId,
+      chatId,
+    );
+    registryEntries.push({
+      id: entryId,
+      title,
+      createdAt,
+      summary: {
+        version: 1,
+        title,
+        lastMessageAt,
+        providerType: 'codex',
+        chatCount: 1,
+        chats: [
+          {
+            id: chatId,
+            title,
+            customTitle: title,
+            createdAt,
+            lastMessageAt,
+            lastMessageRole,
+            providerType: 'codex',
+            pluginSelections,
+          },
+        ],
+        sourceMtimeNs: statSync(scopeStorage.journalPath, {
+          bigint: true,
+        }).mtimeNs.toString(),
+      },
+    });
+    entries.push({
+      kind: 'cowork',
+      projectId,
+      id: entryId,
+      storageKey: entryId,
+      chatId,
+      title,
+      marker,
+      scopeStorage,
+    });
+  }
+  writeJsonSync(workEntriesPath, {
+    version: 1,
+    entries: registryEntries,
+  });
+  for (const destination of [...worktrees, ...entries]) {
+    assertCoworkSwitchParityCold(destination);
+  }
+
+  return {
+    releaseLike,
+    revisits: COWORK_SWITCH_PARITY_REVISITS,
+    worktrees,
+    entries,
+    messagesPerTranscript: COWORK_SWITCH_PARITY_MESSAGES,
+    messageBytes: COWORK_SWITCH_PARITY_MESSAGE_BYTES,
+  };
+}
+
+function coworkSwitchParityRowSelector(destination) {
+  return destination.kind === 'worktree'
+    ? `[data-testid="worktree-row"][data-project-id="${destination.projectId}"][data-worktree-id="${destination.id}"]`
+    : `[data-testid="sidebar-work-entry-${destination.id}"]`;
+}
+
+function coworkSwitchParityRow(page, destination) {
+  return page
+    .getByTestId('app-sidebar')
+    .locator(coworkSwitchParityRowSelector(destination));
+}
+
+/**
+ * Serialized as one browser evaluation. Two consecutive ready rAF callbacks
+ * put a paint opportunity between readiness and confirmation, like nextPaint.
+ */
+function coworkSwitchParityPaint({ destination, rowSelector, timeoutMs }) {
+  const worktree = destination.kind === 'worktree';
+  const pageId = worktree ? 'page-main' : 'page-chat';
+  const headerId = worktree ? 'worktree-top-bar' : 'cowork-top-bar';
+  const panelId = `panel-chat-${CSS.escape(destination.chatId)}`;
+  const visible = (node) =>
+    node?.checkVisibility({
+      visibilityProperty: true,
+      opacityProperty: true,
+    }) === true;
+
+  function pendingConditions() {
+    const surface = document.querySelector(`[data-testid="${pageId}"]`);
+    const header = surface?.querySelector(`[data-testid="${headerId}"]`);
+    const title = surface?.querySelector(
+      `[data-testid="panel-tab-${panelId}"][aria-selected="true"] .canopy-panel-tab-title`,
+    );
+    const panel = surface?.querySelector(
+      `[data-testid="panel-content-chat"][data-panel-id="${panelId}"]`,
+    );
+    const viewport = panel?.querySelector(
+      '[data-testid="chat-message-list-scroll"]',
+    );
+    const tail = Array.from(viewport?.querySelectorAll('p') ?? []).find(
+      (paragraph) => paragraph.textContent.trim() === destination.marker,
+    );
+    const editor = panel?.querySelector(
+      '[data-chat-composer-root] [data-chat-textarea]',
+    );
+    const pending = [];
+    if (!visible(header)) pending.push('route header');
+    if (
+      !visible(title) ||
+      (title.firstElementChild ?? title).textContent.trim() !==
+        destination.title
+    )
+      pending.push('active chat title');
+    if (!visible(panel)) pending.push('chat panel');
+    const tailRect = visible(tail) ? tail.getBoundingClientRect() : null;
+    const clip = viewport?.getBoundingClientRect();
+    if (
+      !tailRect ||
+      !clip ||
+      Math.max(tailRect.top, clip.top, 0) >=
+        Math.min(tailRect.bottom, clip.bottom, window.innerHeight) ||
+      Math.max(tailRect.left, clip.left, 0) >=
+        Math.min(tailRect.right, clip.right, window.innerWidth)
+    )
+      pending.push('transcript tail in viewport');
+    if (
+      !visible(editor) ||
+      !editor.isContentEditable ||
+      editor.closest(
+        '[aria-disabled="true"], [aria-readonly="true"], [inert], :disabled',
+      )
+    )
+      pending.push('enabled editable composer');
+    return pending;
+  }
+
+  let startedAt;
+  if (rowSelector) {
+    const row = document.querySelector(
+      `[data-testid="app-sidebar"] ${rowSelector}`,
+    );
+    if (!(row instanceof HTMLElement)) {
+      throw new Error(`Parity sidebar row disappeared: ${destination.id}`);
+    }
+    // Dispatch the click without synthesizing pointer or focus intent.
+    startedAt = performance.now();
+    row.click();
+  }
+  return new Promise((resolve) => {
+    let frame;
+    let readyOnPreviousFrame = false;
+    let pending = ['first animation frame'];
+    const timer = setTimeout(() => {
+      cancelAnimationFrame(frame);
+      resolve({ painted: false, pending });
+    }, timeoutMs);
+    const check = () => {
+      pending = pendingConditions();
+      if (pending.length === 0 && readyOnPreviousFrame) {
+        const paintedAt = performance.now();
+        clearTimeout(timer);
+        resolve(
+          startedAt === undefined
+            ? { painted: true }
+            : { painted: true, durationMs: paintedAt - startedAt },
+        );
+        return;
+      }
+      readyOnPreviousFrame = pending.length === 0;
+      if (readyOnPreviousFrame) pending = ['paint confirmation'];
+      frame = requestAnimationFrame(check);
+    };
+    frame = requestAnimationFrame(check);
+  });
+}
+
+async function waitForCoworkSwitchParityDestination(
+  page,
+  destination,
+  rowSelector,
+) {
+  const abort = new AbortController();
+  const timeoutMs = 30_000;
+  try {
+    const result = await Promise.race([
+      page.evaluate(coworkSwitchParityPaint, {
+        destination,
+        rowSelector,
+        timeoutMs,
+      }),
+      delay(
+        timeoutMs + 1_000,
+        {
+          painted: false,
+          pending: ['renderer did not return readiness state'],
+        },
+        { signal: abort.signal },
+      ),
+    ]);
+    if (!result.painted) {
+      throw new RendererPaintTimeoutError(
+        timeoutMs,
+        `${destination.kind} ${destination.id} still waiting for ${result.pending.join(', ')}`,
+      );
+    }
+    return result;
+  } finally {
+    abort.abort();
+  }
+}
+
+function assertCoworkSwitchParityCanonical(
+  destination,
+  { untouchedJournal = false } = {},
+) {
+  const {
+    legacyPaths,
+    manifestPath,
+    manifestStamp,
+    journalPath,
+    journalStamp,
+    writerLockPath,
+    writerLockStamp,
+  } = destination.scopeStorage;
+  if (
+    coworkSwitchParityStorageStamp(manifestPath) !== manifestStamp ||
+    coworkSwitchParityStorageStamp(writerLockPath) !== writerLockStamp ||
+    !existsSync(journalPath) ||
+    (untouchedJournal &&
+      coworkSwitchParityStorageStamp(journalPath) !== journalStamp) ||
+    legacyPaths.some((file) => existsSync(file))
+  ) {
+    throw new Error(
+      `Canonical parity storage changed for ${destination.kind} ${destination.id}`,
+    );
+  }
+}
+
+function coworkSwitchParityWriterHeld(writerLockPath) {
+  // The lock database has no owner row and acquisition leaves its bytes
+  // unchanged. This read-only probe runs in the harness process after seed
+  // release, so closing it cannot release Electron's SQLite file lock.
+  let db;
+  try {
+    db = new DatabaseSync(writerLockPath, { readOnly: true });
+    db.exec('PRAGMA busy_timeout = 0');
+    db.prepare('PRAGMA schema_version').get();
+    return false;
+  } catch (error) {
+    const code = error.errcode & 0xff;
+    if (code === 5 || code === 6) return true; // SQLITE_BUSY or SQLITE_LOCKED
+    throw error;
+  } finally {
+    db?.close();
+  }
+}
+
+function assertCoworkSwitchParityCold(destination) {
+  assertCoworkSwitchParityCanonical(destination, { untouchedJournal: true });
+  if (coworkSwitchParityWriterHeld(destination.scopeStorage.writerLockPath)) {
+    throw new Error(
+      `Expected an available writer lock for cold ${destination.kind} ${destination.id} before intent`,
+    );
+  }
+}
+
+async function setupCoworkSwitchParity({ page, app, fixture }) {
+  const [start, ...worktrees] = fixture.worktrees;
+  const unvisited = [...worktrees, ...fixture.entries];
+  await openMainPage(page);
+  const chatsToggle = page.getByTestId('sidebar-section-chats-toggle');
+  await expect(chatsToggle).toBeVisible({ timeout: 30_000 });
+  if ((await chatsToggle.getAttribute('aria-expanded')) === 'false') {
+    await chatsToggle.click();
+  }
+  await app.selectWorktree(start.id);
+  await waitForCoworkSwitchParityDestination(page, start);
+  assertCoworkSwitchParityCanonical(start);
+  if (!coworkSwitchParityWriterHeld(start.scopeStorage.writerLockPath)) {
+    throw new Error(
+      `Parity writer probe did not see the open starting scope ${start.id}`,
+    );
+  }
+  // Wait for the sidebar list, leaving the Cowork page unopened until the
+  // first measured switch into it.
+  await Promise.all(
+    fixture.entries.map((entry) =>
+      expect(coworkSwitchParityRow(page, entry)).toBeVisible({
+        timeout: 30_000,
+      }),
+    ),
+  );
+  await page.mouse.move(0, 0);
+  for (const destination of unvisited) {
+    assertCoworkSwitchParityCold(destination);
+  }
+}
+
+/** Median of `values`, or null for none. */
+function coworkSwitchParityMedian(values) {
+  return percentile(values, 0.5);
+}
+
+/**
+ * The cross-kind parity calculation: per population (visit × prefetch), each
+ * direction's median against the W→W median of the same population.
+ */
+export function coworkSwitchParitySummary(samples) {
+  const populations = new Map();
+  for (const sample of samples) {
+    if (sample.status !== 'ok') continue;
+    const key = `${sample.visit}/${sample.prefetch}`;
+    const population = populations.get(key) ?? new Map();
+    const durations = population.get(sample.direction) ?? [];
+    durations.push(sample.durationMs);
+    population.set(sample.direction, durations);
+    populations.set(key, population);
+  }
+  const summary = {};
+  for (const [key, population] of populations) {
+    const reference = coworkSwitchParityMedian(
+      population.get('worktree_to_worktree') ?? [],
+    );
+    const directions = {};
+    for (const [direction, durations] of population) {
+      const median = coworkSwitchParityMedian(durations);
+      directions[direction] = {
+        samples: durations.length,
+        medianMs: median,
+        deltaFromWorktreeMs:
+          median !== null && reference !== null ? median - reference : null,
+        ratioToWorktree:
+          median !== null && reference !== null && reference > 0
+            ? median / reference
+            : null,
+      };
+    }
+    summary[key] = directions;
+  }
+  return summary;
+}
+
+function coworkSwitchParityCompletedCounters(tasks) {
+  let switches = 0;
+  const overBudgetCompletedSwitches = { count: 0, byGroup: {} };
+  for (const { status, direction, visit, prefetch } of tasks) {
+    if (status === 'ok' || status === 'unresponsive') switches += 1;
+    // This runs only after the journey returned; a paint timeout throws and
+    // cannot be counted as a completed switch.
+    if (status !== 'unresponsive') continue;
+    overBudgetCompletedSwitches.count += 1;
+    const key = `${visit}/${prefetch}`;
+    const group = (overBudgetCompletedSwitches.byGroup[key] ??= {});
+    group[direction] = (group[direction] ?? 0) + 1;
+  }
+  return { switches, overBudgetCompletedSwitches };
+}
+
+function coworkSwitchParityPasses(fixture) {
+  const [w0, w1, w2] = fixture.worktrees;
+  const [cold, e1, e2] = fixture.entries;
+  return [
+    {
+      start: w0,
+      destinations: [cold],
+      visit: 'cold',
+      rounds: 1,
+    },
+    {
+      start: w0,
+      destinations: [w1, e1, e2, w2],
+      visit: 'first',
+      rounds: 1,
+    },
+    {
+      start: w1,
+      destinations: [w2, e1, e2, w1],
+      visit: 'revisit',
+      rounds: fixture.revisits,
+    },
+  ];
+}
+
+async function runCoworkSwitchParity({ page, config, tasks, fixture }) {
+  const taskOffset = tasks.length;
+  const switchTo = async (from, to, { visit, round }) => {
+    const direction = `${from.kind}_to_${to.kind}`;
+    const row = coworkSwitchParityRow(page, to);
+    await row.scrollIntoViewIfNeeded({ timeout: 30_000 });
+    if (visit !== 'revisit') assertCoworkSwitchParityCold(to);
+    await recordResponsiveTask(
+      tasks,
+      `switch_${direction}_${visit}_none`,
+      async () => {
+        const paint = await waitForCoworkSwitchParityDestination(
+          page,
+          to,
+          coworkSwitchParityRowSelector(to),
+        );
+        return { performanceTaskMetrics: { durationMs: paint.durationMs } };
+      },
+      {
+        direction,
+        visit,
+        prefetch: 'none',
+        round,
+        from: from.id,
+        to: to.id,
+        coldFirstCoworkOpen: visit === 'cold',
+      },
+      config.responsivenessBudgetMs,
+    );
+  };
+
+  let current = fixture.worktrees[0];
+  const passes = coworkSwitchParityPasses(fixture);
+  for (const { start, destinations, visit, rounds } of passes) {
+    if (current !== start) {
+      await page.mouse.move(0, 0);
+      await coworkSwitchParityRow(page, start).scrollIntoViewIfNeeded({
+        timeout: 30_000,
+      });
+      await waitForCoworkSwitchParityDestination(
+        page,
+        start,
+        coworkSwitchParityRowSelector(start),
+      );
+      current = start;
+    }
+    for (let round = 1; round <= rounds; round += 1) {
+      for (const destination of destinations) {
+        await switchTo(current, destination, { visit, round });
+        current = destination;
+      }
+    }
+  }
+
+  for (const destination of [...fixture.worktrees, ...fixture.entries]) {
+    assertCoworkSwitchParityCanonical(destination);
+  }
+  const switchTasks = tasks.slice(taskOffset);
+  const { releaseLike } = fixture;
+  return {
+    workloadVersion: COWORK_SWITCH_PARITY_WORKLOAD_VERSION,
+    chatFormat4: {
+      effective: 'format-4',
+      CANOPY_E2E_CHAT_FORMAT4: releaseLike ? null : '1',
+      source: releaseLike ? 'production-default' : 'scenario-launch-env',
+    },
+    rounds: passes.filter(({ visit }) => visit === 'first').length,
+    revisits: fixture.revisits,
+    worktrees: fixture.worktrees.length,
+    coworkEntries: fixture.entries.length,
+    messagesPerTranscript: fixture.messagesPerTranscript,
+    messageBytes: fixture.messageBytes,
+    ...coworkSwitchParityCompletedCounters(switchTasks),
+    startupUnvisitedScopes: {
+      worktrees: fixture.worktrees.length - 1,
+      coworkEntries: fixture.entries.length,
+    },
+    notMeasured: [
+      'hover-dwell prefetch timing',
+      'pre-shell layout-read IPC observation',
+    ],
+    parity: coworkSwitchParitySummary(switchTasks),
+  };
+}
+
 function multiLineCodeStats(text) {
   const stats = {
     multiLineCodeBlocks: 0,
@@ -5527,7 +6328,7 @@ async function runMathTranscripts({ page, app, config, tasks, fixture }) {
     tasks,
     'select_math_transcript_worktree',
     async () => {
-      await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+      await app.selectWorktree(WORKTREE_BRANCH);
       await expect(visibleChatPanel(page)).toBeVisible({ timeout: 60_000 });
       await nextPaint(page);
     },
@@ -5901,7 +6702,7 @@ async function runLinearReferenceTranscripts({
     tasks,
     'select_linear_reference_worktree',
     async () => {
-      await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+      await app.selectWorktree(WORKTREE_BRANCH);
       await expect(visibleChatPanel(page)).toBeVisible({ timeout: 60_000 });
       await nextPaint(page);
     },
@@ -6604,7 +7405,7 @@ async function runChatSearchIndexing({
     tasks,
     'select_chat_search_fixture',
     async () => {
-      await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+      await app.selectWorktree(WORKTREE_BRANCH);
       await expect(visibleChatPanel(page)).toBeVisible({ timeout: 60_000 });
       await nextPaint(page);
     },
@@ -6819,7 +7620,7 @@ async function settleLegacyChatScopes(page, worktreeIds) {
 }
 
 async function selectLargeTranscriptWorktree({ page, app, descriptor }) {
-  await app.selectWorktree(descriptor.branchName, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(descriptor.branchName);
   const primaryTab = page.getByTestId(
     `panel-tab-panel-chat-${descriptor.primaryTabId}`,
   );
@@ -8893,7 +9694,7 @@ async function runFrameSmoothness({
 
   await area('switching', 'worktree', async () => {
     for (let iteration = 0; iteration < iterations; iteration += 1) {
-      await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+      await app.selectWorktree(WORKTREE_BRANCH);
       await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
       await nextPaint(page);
       await openStressEntry(page);
@@ -8901,7 +9702,7 @@ async function runFrameSmoothness({
     }
   });
 
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   const loadedTabs = page.locator('[role="tab"][data-panel-kind="chat"]');
   await expect(loadedTabs).toHaveCount(config.loadedChatTabs, {
     timeout: 30_000,
@@ -9038,7 +9839,7 @@ async function runFrameSmoothness({
     }
   });
   // The worktree page: its top bar, tab strips and chat.
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
   await nextPaint(page);
   // The window resized over a worktree page: chat, tab strips and top bar.
@@ -9284,7 +10085,7 @@ async function runTranscriptToolActiveTurn({
   fixture,
 }) {
   await openMainPage(page);
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   const panel = visibleChatPanel(page);
   const userMessage = `[${fixture.marker}] [Canopy-Mock-Request:${fixture.requestTag}] Run the controlled tool-heavy turn.`;
   await recordStreamedReply(tasks, 'tool_active_turn', async () => {
@@ -10199,7 +11000,7 @@ async function runMixedProviderAgentConcurrency({
   fixture,
 }) {
   await openMainPage(page);
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   await installMixedProviderAgentEventMonitor(page, fixture.descriptors);
   // Release-like only: each chat's start task, to record its request route.
   const releaseLikeStartTasks = new Map();
@@ -10300,7 +11101,7 @@ async function runMixedProviderAgentConcurrency({
         await expect(liveTab).toHaveAttribute('aria-selected', 'true');
         await nextPaint(page);
         await openPipelinesPage(page);
-        await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+        await app.selectWorktree(WORKTREE_BRANCH);
         const probeTab = page.getByTestId(probeTabId);
         await probeTab.click();
         await expect(probeTab).toHaveAttribute('aria-selected', 'true');
@@ -10842,7 +11643,7 @@ async function runManagedDelegationConcurrency({
   const childRunMs =
     config.managedDelegationChildSteps * config.managedDelegationChildStepMs;
   await openMainPage(page);
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   await installManagedDelegationMonitor(page);
   const panel = visibleChatPanel(page);
   for (const descriptor of fixture.descriptors) {
@@ -11386,6 +12187,10 @@ async function prepareDelegationRestartCycles(userDataDir, config) {
     '../../src/main/lib/chat-storage-v2.ts',
     import.meta.url,
   );
+  const { releaseChatScopeWriterLock } = tsRequire(
+    '../../../../packages/core-runtime/src/node/chat/storage/chat-delta-journal/writer-lock.ts',
+    import.meta.url,
+  );
   const storage = new ChatStorageV2(workspaceRoot, WORKTREE_BRANCH);
   await storage.migrate(async () => ({
     revision: 1,
@@ -11408,6 +12213,10 @@ async function prepareDelegationRestartCycles(userDataDir, config) {
       };
     })(),
   }));
+  // The seed takes the scope's cross-process writer lock, which this harness
+  // process would hold until it exits; hand it back so main can write the
+  // scope after launch.
+  await releaseChatScopeWriterLock(storage.directory);
   const transcriptPath = path.join(
     workspaceRoot,
     'chat-storage-v2',
@@ -11576,7 +12385,7 @@ async function runDelegationRestartCycles({
     electronApp.evaluate(() => process.env.CANOPY_E2E_CHAT_FORMAT4 === '1'),
   );
   await openMainPage(page);
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   await installManagedDelegationMonitor(page);
   const parentTab = page.getByTestId(
     `panel-tab-panel-chat-${DELEGATION_CYCLES_CHAT_ID}`,
@@ -12260,7 +13069,7 @@ async function residencyChatTurnActive(page, chat) {
 async function runManyChatResidency({ page, app, tasks, fixture }) {
   const labWindowStartedAt = new Date().toISOString();
   await openMainPage(page);
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   await expect
     .poll(() => page.locator('[role="tab"][data-panel-kind="chat"]').count(), {
       timeout: 30_000,
@@ -12555,7 +13364,7 @@ async function scopeResidencyReadWarmChats(electronApp, page, fixture) {
 async function runScopeResidency({ page, app, electronApp, tasks, fixture }) {
   const labWindowStartedAt = new Date().toISOString();
   await openMainPage(page);
-  await app.selectWorktree(fixture.neutralWorktreeId, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(fixture.neutralWorktreeId);
   await nextPaint(page);
   await delay(250);
 
@@ -12565,14 +13374,14 @@ async function runScopeResidency({ page, app, electronApp, tasks, fixture }) {
       tasks,
       'scope_residency_visit',
       async () => {
-        await app.selectWorktree(worktree.worktreeId, NO_ACTIVITY_RAIL);
+        await app.selectWorktree(worktree.worktreeId);
         await scopeResidencyWaitForActiveChat(page, worktree);
       },
       { worktreeId: worktree.worktreeId, chatId: worktree.activeChatId },
     );
   }
 
-  await app.selectWorktree(fixture.neutralWorktreeId, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(fixture.neutralWorktreeId);
   await nextPaint(page);
   const loaded = await scopeResidencySampleMainHeap(electronApp, 'loaded');
   const warmChats = await scopeResidencyReadWarmChats(
@@ -12590,7 +13399,7 @@ async function runScopeResidency({ page, app, electronApp, tasks, fixture }) {
     tasks,
     'scope_residency_cold_return',
     async () => {
-      await app.selectWorktree(firstWorktree.worktreeId, NO_ACTIVITY_RAIL);
+      await app.selectWorktree(firstWorktree.worktreeId);
       await scopeResidencyWaitForActiveChat(page, firstWorktree);
     },
     {
@@ -12600,13 +13409,13 @@ async function runScopeResidency({ page, app, electronApp, tasks, fixture }) {
   );
   const coldReturnMs = tasks.at(-1).durationMs;
 
-  await app.selectWorktree(fixture.neutralWorktreeId, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(fixture.neutralWorktreeId);
   await nextPaint(page);
   await recordTask(
     tasks,
     'scope_residency_warm_return',
     async () => {
-      await app.selectWorktree(firstWorktree.worktreeId, NO_ACTIVITY_RAIL);
+      await app.selectWorktree(firstWorktree.worktreeId);
       await scopeResidencyWaitForActiveChat(page, firstWorktree);
     },
     {
@@ -12658,7 +13467,7 @@ async function runScopeResidency({ page, app, electronApp, tasks, fixture }) {
 }
 
 async function openFileSearchPaletteFor(page, app, worktree) {
-  await app.selectWorktree(worktree.id, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(worktree.id);
   const startedAt = performance.now();
   await page.keyboard.press(
     `${process.platform === 'darwin' ? 'Meta' : 'Control'}+P`,
@@ -12863,7 +13672,7 @@ async function waitForGateFile(filePath, timeoutMs, label) {
 }
 
 async function sendMultiChatStreamingMessage({ page, app, chat }) {
-  await app.selectWorktree(chat.worktreeId, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(chat.worktreeId);
   const panel = chatPanelForTab(page, chat.chatId);
   await expect(panel).toBeVisible({ timeout: 30_000 });
   const userMessage = `[${chat.marker}] Stream the ${chat.providerType} workload for ${chat.key}.`;
@@ -13148,15 +13957,12 @@ async function runMultiChatStreaming({ page, app, config, tasks, fixture }) {
       'navigate_during_multi_chat_streaming',
       async () => {
         const other = fixture.chats[index % (fixture.chats.length - 1)];
-        await app.selectWorktree(other.worktreeId, NO_ACTIVITY_RAIL);
+        await app.selectWorktree(other.worktreeId);
         await expect(chatPanelForTab(page, other.chatId)).toBeVisible({
           timeout: 30_000,
         });
         await nextPaint(page);
-        await app.selectWorktree(
-          fixture.chats.at(-1).worktreeId,
-          NO_ACTIVITY_RAIL,
-        );
+        await app.selectWorktree(fixture.chats.at(-1).worktreeId);
         const probeTab = page.getByTestId(probeTabId);
         await probeTab.click();
         await expect(probeTab).toHaveAttribute('aria-selected', 'true');
@@ -13221,7 +14027,7 @@ async function runBackgroundStreaming({
   // The composer path leaves the last stream's worktree selected; the cold
   // path selects it too, so the observer chat opens in the same place.
   if (config.backgroundStreamingColdStart === true) {
-    await app.selectWorktree(fixture.chats.at(-1).worktreeId, NO_ACTIVITY_RAIL);
+    await app.selectWorktree(fixture.chats.at(-1).worktreeId);
   }
   // Keep a different chat surface visible while all provider-backed workload
   // chats continue. `createResponsivenessChat` uses the existing UI path and
@@ -13427,7 +14233,7 @@ async function measureChatSwitchCatchUpReturn({
       async () => {
         // Inside the task, so recordTask's pre-task sampling stays untimed.
         const clickStartedAt = performance.now();
-        await app.selectWorktree(chat.worktreeId, NO_ACTIVITY_RAIL);
+        await app.selectWorktree(chat.worktreeId);
         await expect(panel).toBeVisible({ timeout: 30_000 });
         await nextPaint(page);
         clickToShellMs = performance.now() - clickStartedAt;
@@ -13516,7 +14322,7 @@ async function runChatSwitchCatchUp({
 
   // Warm B is selected first, then hidden behind A. Releasing each Claude
   // gate separately makes the next assistant step commit while B is hidden.
-  await app.selectWorktree(observer.worktreeId, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(observer.worktreeId);
   const observerPanel = chatPanelForTab(page, observer.chatId);
   await expect(observerPanel).toBeVisible({ timeout: 30_000 });
   await expect(warmPanel).toBeHidden();
@@ -13571,7 +14377,7 @@ async function runChatSwitchCatchUp({
 
   // Cold B is started through normal chat IPC while A stays selected. Its
   // worktree is never selected before the measured first return.
-  await app.selectWorktree(observer.worktreeId, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(observer.worktreeId);
   await expect(observerPanel).toBeVisible({ timeout: 30_000 });
   await expect(chatPanelForTab(page, coldChat.chatId)).toBeHidden();
   await nextPaint(page);
@@ -13732,7 +14538,7 @@ async function runMultiChatStreamingSequential({
   const segmentChunks = 20;
 
   for (const chat of fixture.chats) {
-    await app.selectWorktree(chat.worktreeId, NO_ACTIVITY_RAIL);
+    await app.selectWorktree(chat.worktreeId);
     await expect(chatPanelForTab(page, chat.chatId)).toBeVisible({
       timeout: 30_000,
     });
@@ -14781,7 +15587,7 @@ async function createResponsivenessChat(page, tasks) {
 
 async function runChats({ page, app, config, tasks, fixture }) {
   await openMainPage(page);
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   const { peakConcurrentTurns, tabIds } = await startConcurrentChats({
     page,
     config,
@@ -14819,7 +15625,7 @@ async function runChats({ page, app, config, tasks, fixture }) {
         await liveTab.click();
         await expect(liveTab).toHaveAttribute('aria-selected', 'true');
         await openPipelinesPage(page);
-        await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+        await app.selectWorktree(WORKTREE_BRANCH);
         await expect(page.getByTestId('page-main')).toBeVisible({
           timeout: 30_000,
         });
@@ -15165,7 +15971,7 @@ async function runPairedChatStreamTyping({
 
 async function runChatStreamTyping({ page, app, config, tasks }) {
   await openMainPage(page);
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   const panel = visibleChatPanel(page);
   await expect(panel).toBeVisible({ timeout: 30_000 });
   await recordTask(tasks, 'start_streamed_reply', async () => {
@@ -15734,7 +16540,7 @@ async function concurrentPipelineHistoryListSnapshot(page) {
 
 async function runPipelineHistory({ page, app, config, tasks, fixture }) {
   await openMainPage(page);
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
   const durations = [];
   let interactionsOverlappingList = 0;
@@ -15796,7 +16602,7 @@ async function runPipelineHistory({ page, app, config, tasks, fixture }) {
       'navigate_after_pipeline_history_list',
       async () => {
         await openPipelinesPage(page);
-        await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+        await app.selectWorktree(WORKTREE_BRANCH);
         await nextPaint(page);
       },
       { iteration: index + 1 },
@@ -16131,8 +16937,8 @@ async function verifyPerformancePipelineOutput(page, cards) {
 
 async function runPipelines({ page, app, config, tasks }) {
   await openMainPage(page);
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
-  await openActivityRail(page);
+  await app.selectWorktree(WORKTREE_BRANCH);
+  await openActivitySectionTab(page, WORKFLOW_RUNS_SECTION_ID);
   const cards = pipelineRunCards(page, PERFORMANCE_PIPELINE_NAME);
   const peakConcurrentRuns = await dispatchConcurrentPipelines({
     page,
@@ -16172,7 +16978,7 @@ async function runPipelines({ page, app, config, tasks }) {
       'navigate_during_pipeline_load',
       async () => {
         await openPipelinesPage(page);
-        await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+        await app.selectWorktree(WORKTREE_BRANCH);
         await expect(page.getByTestId('page-main')).toBeVisible({
           timeout: 30_000,
         });
@@ -16181,11 +16987,11 @@ async function runPipelines({ page, app, config, tasks }) {
       { iteration: index + 1, activeRuns },
       config.responsivenessBudgetMs,
     );
-    // The rail opened above must survive the round-trip, or later samples
-    // measure a different layout.
-    await expect(
-      page.getByTestId('panel-content-activity-section'),
-    ).toBeVisible({ timeout: 30_000 });
+    // The Workflow runs tab opened above must survive the round-trip, or
+    // later samples measure a different layout.
+    await expect(page.getByTestId(WORKFLOW_RUNS_SECTION_TEST_ID)).toBeVisible({
+      timeout: 30_000,
+    });
   }
   if (interactionsWithActiveRuns === 0) {
     throw new Error(
@@ -16231,7 +17037,7 @@ async function readPerformanceScriptState(page) {
 
 async function runScripts({ page, app, config, tasks }) {
   await openMainPage(page);
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   await expect(page.getByTestId('page-main')).toBeVisible({ timeout: 30_000 });
   await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
 
@@ -16629,7 +17435,7 @@ async function runCodeGraphConcurrencyMode(
       requestedFilesPerWorktree: fixture.filesPerWorktree,
     },
   );
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
 
   await recordTask(tasks, 'wait_for_empty_code_graph_queue', () =>
@@ -16761,7 +17567,7 @@ async function runCodeGraphConcurrencyMode(
       'navigate_during_code_graph_builds',
       async () => {
         await openPipelinesPage(page);
-        await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+        await app.selectWorktree(WORKTREE_BRANCH);
         await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
         await nextPaint(page);
       },
@@ -17249,7 +18055,7 @@ async function runCodeGraphNewWorktree({ page, app, tasks, fixture }) {
       },
     ),
   );
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   const initial = await recordTask(tasks, 'build_initial_code_graphs', () =>
     ensureCodeGraphsReady(
       page,
@@ -17502,7 +18308,7 @@ async function runCodeGraphSmallEdit({ page, app, tasks, fixture }) {
       { timeoutMs: 60_000, label: 'Code Graph small-edit worktrees' },
     ),
   );
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   await recordTask(tasks, 'build_initial_code_graphs', () =>
     ensureCodeGraphsReady(
       page,
@@ -17619,9 +18425,9 @@ async function runWorktreeConcurrency({ page, app, config, tasks }) {
     );
   }
 
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
-  await openActivityRail(page);
+  await openActivitySectionTab(page, WORKFLOW_RUNS_SECTION_ID);
 
   const { peakConcurrentTurns, tabIds } = await startConcurrentChats({
     page,
@@ -17679,7 +18485,7 @@ async function runWorktreeConcurrency({ page, app, config, tasks }) {
         await liveTab.click();
         await expect(liveTab).toHaveAttribute('aria-selected', 'true');
         await openPipelinesPage(page);
-        await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+        await app.selectWorktree(WORKTREE_BRANCH);
         await expect(page.getByTestId('page-main')).toBeVisible({
           timeout: 30_000,
         });
@@ -17772,9 +18578,9 @@ async function runLargeTranscriptConcurrency({
     tasks,
     releaseLike: fixture.releaseLike === true,
   });
-  // Keep the large-transcript cold-open path collapsed, then reveal the
-  // pipeline action before dispatching runs from the activity rail.
-  await openActivityRail(page);
+  // Keep the large-transcript cold-open path as it is, then open the
+  // Workflow runs tab before dispatching runs from it.
+  await openActivitySectionTab(page, WORKFLOW_RUNS_SECTION_ID);
   const cards = pipelineRunCards(page, PERFORMANCE_PIPELINE_NAME);
   const peakConcurrentRuns = await dispatchConcurrentPipelines({
     page,
@@ -18075,7 +18881,7 @@ function prepareInnerPanelCollapse(userDataDir) {
 async function runInnerPanelCollapse({ page, app, config, tasks }) {
   await recordTask(tasks, 'inner_panels_workspace_ready', async () => {
     await openMainPage(page);
-    await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+    await app.selectWorktree(WORKTREE_BRANCH);
     await expect(page.getByTestId('panel-group-inner-C')).toBeVisible({
       timeout: 30_000,
     });
@@ -18226,7 +19032,8 @@ async function closePlanView(page, fixture, surface) {
     return;
   }
   // The panel surface closes like any other content panel, through its tab
-  // strip's close button; rail re-expansion happens outside this timed step
+  // strip's close button; bringing the Plans tab back happens outside this
+  // timed step
   // (see the caller) since it is bookkeeping for the next iteration's row
   // click, not part of closing the plan view.
   await closePanelTab(page, planOpenPanelId(fixture));
@@ -18246,10 +19053,13 @@ async function runPlanOpen({ page, app, config, tasks, fixture }) {
   const row = page.getByTestId(`activity-plan-row-${fixture.planId}`);
   await recordTask(tasks, 'plan_open_workspace_ready', async () => {
     await openMainPage(page);
-    // The plan list lives in the activity rail, so keep it expanded.
     await app.selectWorktree(WORKTREE_BRANCH);
-    await expect(row).toBeVisible({ timeout: 30_000 });
+    await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
   });
+  // The plan list is the Plans section, opened as its own tab beside the
+  // chat outside the timed step.
+  await openActivitySectionTab(page, 'plans');
+  await expect(row).toBeVisible({ timeout: 30_000 });
 
   let surface;
   const openDurationsMs = [];
@@ -18292,13 +19102,10 @@ async function runPlanOpen({ page, app, config, tasks, fixture }) {
       { iteration },
     );
     if (surface === 'panel') {
-      // Opening the plan panel collapses the activity rail that holds the
-      // row (the side-open policy collapses the full-height rail it splits
-      // from); re-expand it so the next iteration can click the row again.
-      // Kept outside both the 'plan_close' and next 'plan_open' timed steps.
-      // Through the rail's own control: release-like bundles have no panel
-      // test API, which expandDefaultActivityRail requires.
-      await openActivityRail(page);
+      // The plan panel can open over the Plans tab that holds the row; bring
+      // the tab back so the next iteration can click the row again. Kept
+      // outside both the 'plan_close' and next 'plan_open' timed steps.
+      await openActivitySectionTab(page, 'plans');
     }
   }
 
@@ -18454,7 +19261,7 @@ async function runBrowserPanels({
 }) {
   await recordTask(tasks, 'browser_workspace_ready', async () => {
     await openMainPage(page);
-    await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+    await app.selectWorktree(WORKTREE_BRANCH);
     await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
     await expect
       .poll(() => page.evaluate(() => Boolean(window.__canopyPanelTestApi)), {
@@ -18711,7 +19518,7 @@ async function setupBrowserActions({ page, app, config, fixture }) {
   });
   const origin = `http://127.0.0.1:${lab.address().port}`;
   await openMainPage(page);
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
   // Read the rendered tab/pane rather than the E2E-only panel test API:
   // production bundles intentionally do not install that automation seam.
@@ -19033,7 +19840,7 @@ async function setupBrowserAgentActions({ page, app, electronApp, fixture }) {
   });
   const origin = `http://127.0.0.1:${lab.address().port}`;
   await openMainPage(page);
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
   // Bind through the rendered live Browser tab, as the existing browser-actions
   // scenario does, rather than relying on a test-only panel API.
@@ -19471,7 +20278,7 @@ async function createIndependentWorktree(page, app, workspace) {
     },
   );
   if (!worktreeId) throw new Error('Independent worktree id was not reserved');
-  await app.selectWorktree(worktreeId, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(worktreeId);
   await expect(visibleChatPanel(page)).toBeVisible({ timeout: 5_000 });
   return worktreeId;
 }
@@ -19523,7 +20330,7 @@ async function runArchiveResponsiveness({
     },
   });
   await openMainPage(page);
-  await app.selectWorktree(fixture.original.id, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(fixture.original.id);
   await installArchiveCaptureBarrier(electronApp, {
     projectId: fixture.workspace.id,
     worktreeId: originalWorktreeId,
@@ -19551,7 +20358,7 @@ async function runArchiveResponsiveness({
         .toBe(true);
     });
 
-    await app.selectWorktree(fixture.otherId, NO_ACTIVITY_RAIL);
+    await app.selectWorktree(fixture.otherId);
     const siblingPanel = visibleChatPanel(page);
     await recordResponsiveTask(
       tasks,
@@ -21192,7 +21999,7 @@ async function runLedgerPanel({
   releaseLike,
 }) {
   await openMainPage(page);
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
   const scope = { projectId: WORKSPACE_ID, worktreeId: WORKTREE_ID };
   const unavailable = ledgerUnavailableReason(
@@ -21447,7 +22254,7 @@ async function runLedgerFeedOverview({
   releaseLike,
 }) {
   await openMainPage(page);
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
   if (releaseLike) {
     // A production build mints its guest account at launch; wait for that
@@ -21575,7 +22382,7 @@ async function runLedgerDisabledIdle({
   fixture,
 }) {
   await openMainPage(page);
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
   await recordTask(
     tasks,
@@ -21603,8 +22410,8 @@ async function runLedgerDisabledIdle({
 
 /*
  * `cost-index-first-build` shows a worktree with a week of audit history and
- * its Activity rail, whose Cost section reads the worktree's cost before any
- * summary exists, then idles past the cost index's 60-second startup delay
+ * its chat, whose Activity card reads the worktree's cost before any summary
+ * exists, then idles past the cost index's 60-second startup delay
  * while the composer is typed into. The audit files come from
  * `cost-index-fixture.mjs`. A build without the cost index runs the same
  * journey over the same files, so a matched comparison isolates its reading
@@ -21840,7 +22647,7 @@ async function runSkillSuggestionsBackfill({
   fixture,
 }) {
   await openMainPage(page);
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   await expect(visibleChatPanel(page)).toBeVisible({ timeout: 60_000 });
 
   // The seeded history is a legacy tabs file; its one-time migration to V2
@@ -22196,10 +23003,8 @@ async function readStartupClocks(electronApp, page) {
 }
 
 /**
- * Opens the App Advisor window from the sidebar and times it from the click:
- * window created, DOMContentLoaded, React mount, workspace surface visible,
- * and bootstrap finished and painted. With `traceDir`, a Perfetto trace of
- * the opening records its V8 compile events.
+ * Times the docked App Advisor workspace from the sidebar click until its
+ * surface is visible and its bootstrap has finished and painted.
  */
 async function measureAppAdvisorOpening({ electronApp, page, traceDir }) {
   const tracePath = traceDir
@@ -22213,45 +23018,98 @@ async function measureAppAdvisorOpening({ electronApp, page, traceDir }) {
       });
     }, STARTUP_TRACE_CATEGORIES);
   }
-  const clickEpochMs = performance.timeOrigin + performance.now();
-  const startedAt = performance.now();
-  const since = () => performance.now() - startedAt;
-  const windowPromise = electronApp.waitForEvent('window', { timeout: 30_000 });
-  await page.getByTestId('sidebar-nav-app-advisor').click();
-  const advisor = await windowPromise;
-  const timings = { window_created_ms: since() };
-  await advisor.waitForLoadState('domcontentloaded');
-  timings.dom_content_loaded_ms = since();
-  await expect(
-    advisor.getByTestId('app-advisor-workspace-surface'),
-  ).toBeVisible({ timeout: 30_000 });
-  timings.surface_visible_ms = since();
-  await expect(
-    advisor.getByTestId('app-advisor-workspace-loading'),
-  ).toHaveCount(0, { timeout: 30_000 });
-  await nextPaint(advisor);
-  timings.ready_ms = since();
-  const reactFirstCommit = await advisor.evaluate(() => {
-    const firstCommitAtMs =
-      window.__CANOPY_REACT_WORK__?.snapshot().milestones?.firstCommitAtMs;
-    return Number.isFinite(firstCommitAtMs)
-      ? performance.timeOrigin + firstCommitAtMs
-      : null;
-  });
-  if (Number.isFinite(reactFirstCommit)) {
-    timings.react_mount_ms = reactFirstCommit - clickEpochMs;
+  let tracingActive = Boolean(tracePath);
+  let mainWindow;
+  try {
+    mainWindow = await electronApp.browserWindow(page);
+    const defaultBot = page.getByTestId('sidebar-bot-app_advisor');
+    const navRow = page.getByTestId('sidebar-nav-app-advisor');
+    const dockPage = page.getByTestId('app-advisor-dock-page');
+    await defaultBot.or(navRow).first().hover();
+    const openAdvisor = defaultBot
+      .or(page.getByTestId('sidebar-app-advisor-new-chat'))
+      .first();
+    const timings = {};
+    const clickEpochMs = performance.timeOrigin + performance.now();
+    const startedAt = performance.now();
+    await openAdvisor.click();
+    let advisor;
+    await expect
+      .poll(
+        async () => {
+          if (!(await dockPage.isVisible())) return false;
+          advisor = electronApp
+            .windows()
+            .find(
+              (window) =>
+                window !== page &&
+                URL.parse(window.url())?.pathname?.split('/').pop() ===
+                  'app-advisor.html',
+            );
+          if (!advisor) return false;
+          const nativeVisible = await mainWindow.evaluate((window, url) => {
+            const view = window.contentView.children.find(
+              (child) => child.webContents?.getURL() === url,
+            );
+            if (!view?.getVisible()) return false;
+            const { width, height } = view.getBounds();
+            return width > 0 && height > 0;
+          }, advisor.url());
+          if (!nativeVisible) return false;
+          return advisor
+            .locator(
+              '[data-testid="app-advisor-workspace-surface"][data-layout="docked"]',
+            )
+            .isVisible();
+        },
+        {
+          timeout: 30_000,
+          intervals: [16],
+          message: 'App Advisor docked workspace is visible',
+        },
+      )
+      .toBe(true);
+    timings.surface_visible_ms = performance.now() - startedAt;
+    await expect(
+      advisor.getByTestId('app-advisor-workspace-loading'),
+    ).toHaveCount(0, { timeout: 30_000 });
+    await nextPaint(advisor);
+    timings.ready_ms = performance.now() - startedAt;
+    const reactFirstCommit = await advisor.evaluate(() => {
+      const firstCommitAtMs =
+        window.__CANOPY_REACT_WORK__?.snapshot().milestones?.firstCommitAtMs;
+      return Number.isFinite(firstCommitAtMs)
+        ? performance.timeOrigin + firstCommitAtMs
+        : null;
+    });
+    if (Number.isFinite(reactFirstCommit)) {
+      timings.react_mount_ms = reactFirstCommit - clickEpochMs;
+    }
+    let v8Compile;
+    if (tracePath) {
+      await electronApp.evaluate(async ({ contentTracing }, destination) => {
+        await contentTracing.stopRecording(destination);
+      }, tracePath);
+      tracingActive = false;
+      // Electron 45+ contentTracing writes Perfetto protobuf, not JSON.
+      v8Compile = summarizeV8CompileTrace(
+        perfettoTraceEvents(readFileSync(tracePath)),
+      );
+    }
+    return { timings, ...(v8Compile ? { v8Compile } : {}) };
+  } finally {
+    try {
+      if (tracingActive && tracePath) {
+        await electronApp
+          .evaluate(async ({ contentTracing }, destination) => {
+            await contentTracing.stopRecording(destination);
+          }, tracePath)
+          .catch(() => undefined);
+      }
+    } finally {
+      await mainWindow?.dispose();
+    }
   }
-  let v8Compile;
-  if (tracePath) {
-    await electronApp.evaluate(async ({ contentTracing }, destination) => {
-      await contentTracing.stopRecording(destination);
-    }, tracePath);
-    // Electron 45+ contentTracing writes Perfetto protobuf, not JSON.
-    v8Compile = summarizeV8CompileTrace(
-      perfettoTraceEvents(readFileSync(tracePath)),
-    );
-  }
-  return { timings, ...(v8Compile ? { v8Compile } : {}) };
 }
 
 /**
@@ -22298,7 +23156,7 @@ async function measureStartupJourney({
       page,
       traceDir,
     });
-    timings.app_advisor = appAdvisor.timings;
+    timings.app_advisor_docked = appAdvisor.timings;
     if (appAdvisor.v8Compile)
       journey.appAdvisorV8Compile = appAdvisor.v8Compile;
   } catch (error) {
@@ -23095,7 +23953,7 @@ async function runClaudeGraphOrientation({
     : null;
   if (fixture.releaseLike) assertClaudeGraphMainEntry(mainEntryModules);
   await openMainPage(page);
-  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  await app.selectWorktree(WORKTREE_BRANCH);
   await recordTask(tasks, 'build_initial_code_graph', () =>
     fixture.releaseLike
       ? buildClaudeGraphThroughManualIpc(page, fixture)
@@ -23176,6 +24034,17 @@ const W5_STORE = w5StoreScenarios({
   startupJourneyMilestones,
   waitUntil,
 });
+
+// Scenarios that sample the POSIX native process tree (two `ps` runs per
+// resource sample) so CAN-9870 baselines report the Electron shell and the B2
+// host separately for startup, loaded, and idle footprints.
+const NATIVE_TREE_SCENARIOS = new Set([
+  'archive-responsiveness',
+  'startup-settle',
+  'loaded-ui',
+  'power-user-idle',
+  'retained-worktrees-idle',
+]);
 
 const SCENARIOS = {
   'sidebar-reorder': { prepare: prepareSidebarReorder, run: runSidebarReorder },
@@ -23289,6 +24158,21 @@ const SCENARIOS = {
       prepareDefaultCoworkWorkspace(userDataDir, config, 500),
     run: runDefaultCoworkWorkspace,
     workloadVersion: DEFAULT_COWORK_WORKLOAD_VERSION,
+  },
+  'cowork-switch-parity': {
+    prepare: prepareCoworkSwitchParity,
+    launchEnv(fixture) {
+      if (fixture.releaseLike) return {};
+      const { CANOPY_E2E_CHAT_FORMAT4: format4 } = process.env;
+      if (format4 && format4 !== '1')
+        throw new Error(
+          `cowork-switch-parity requires canonical format 4 and cannot run with CANOPY_E2E_CHAT_FORMAT4=${JSON.stringify(format4)}`,
+        );
+      return { CANOPY_E2E_CHAT_FORMAT4: '1' };
+    },
+    beforeCapture: setupCoworkSwitchParity,
+    run: runCoworkSwitchParity,
+    workloadVersion: COWORK_SWITCH_PARITY_WORKLOAD_VERSION,
   },
   'math-transcripts': {
     prepare: prepareMathTranscripts,
@@ -23548,7 +24432,6 @@ const SCENARIOS = {
     worktreeId: WORKTREE_ID,
     worktreeStorageKey: WORKTREE_BRANCH,
     worktreeBranch: WORKTREE_BRANCH,
-    selectWorktreeOptions: NO_ACTIVITY_RAIL,
   }),
   // CAN-5532 W5 store arms; run them with `--w5-store` or `--w5-store-arms`.
   'w5-store-startup': {
@@ -24187,7 +25070,7 @@ async function runPerformanceScenarioAttempt(
         workCounters: collection.appCounters,
         estimateIpcBytes: collection.ipcBytes,
         frameBudgets: collection.frameBudgets,
-        ...(name === 'archive-responsiveness'
+        ...(NATIVE_TREE_SCENARIOS.has(name)
           ? { nativeTreeRootPid: launched.supervisedTreePid }
           : {}),
       });

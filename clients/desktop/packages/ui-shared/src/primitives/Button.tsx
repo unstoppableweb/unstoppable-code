@@ -329,7 +329,7 @@ const DISABLED_NO_FILL_CLASS_NAME =
   'disabled:bg-transparent aria-busy:data-[busy-appearance=preserved]:bg-transparent';
 
 const VARIANT_CLASS_NAMES: Record<ButtonVariant, string> = {
-  primary: `bg-accent fg-emphasis hover:bg-[color-mix(in_oklab,var(--bg-accent),#000_12%)] ${DISABLED_FILL_CLASS_NAME} aria-busy:data-[busy-appearance=preserved]:bg-accent`,
+  primary: `bg-accent fg-emphasis hover:bg-accent-hover ${DISABLED_FILL_CLASS_NAME} aria-busy:data-[busy-appearance=preserved]:bg-accent`,
   // The house secondary control surface shared with action chips and the
   // header `Open in` split control; only the ink is added here.
   secondary: `${SECONDARY_SURFACE_CLASS} ${SECONDARY_SURFACE_OPEN_CLASS} fg-primary ${DISABLED_FILL_CLASS_NAME} disabled:[background-image:none] aria-busy:data-[busy-appearance=preserved]:[background-image:none]`,
@@ -345,11 +345,13 @@ const VARIANT_CLASS_NAMES: Record<ButtonVariant, string> = {
   // any surface (a page, a card, a hovered row) instead of punching an
   // opaque hole in it. Open (a menu, `aria-expanded`) holds the hover look;
   // pressed (a toggle, `aria-pressed`) or on (a switch, `aria-checked`)
-  // takes a stronger overlay than hover, so the state shows at rest.
-  ghost: `bg-transparent fg-secondary hover:bg-subtle hover:fg-primary not-disabled:aria-expanded:bg-subtle not-disabled:aria-expanded:fg-primary not-disabled:aria-pressed:bg-muted not-disabled:aria-pressed:fg-primary not-disabled:aria-checked:bg-muted not-disabled:aria-checked:fg-primary ${DISABLED_NO_FILL_CLASS_NAME} aria-busy:data-[busy-appearance=preserved]:fg-secondary`,
+  // takes a stronger overlay than hover, so the state shows at rest. A
+  // calendar's today (`aria-current="date"`) takes the same fill, like the
+  // other `aria-current` markers.
+  ghost: `bg-transparent fg-secondary hover:bg-subtle hover:fg-primary not-disabled:aria-expanded:bg-subtle not-disabled:aria-expanded:fg-primary not-disabled:aria-pressed:bg-muted not-disabled:aria-pressed:fg-primary not-disabled:aria-checked:bg-muted not-disabled:aria-checked:fg-primary not-disabled:aria-[current=date]:bg-muted not-disabled:aria-[current=date]:fg-primary ${DISABLED_NO_FILL_CLASS_NAME} aria-busy:data-[busy-appearance=preserved]:fg-secondary`,
   // A quiet destructive action beside other actions (Delete next to Edit),
   // where the filled `destructive` would outweigh the primary choice.
-  'ghost-destructive': `bg-transparent fg-destructive hover:bg-destructive-subtle hover:fg-destructive ${DISABLED_NO_FILL_CLASS_NAME}`,
+  'ghost-destructive': `bg-transparent fg-destructive hover:bg-destructive-subtle hover:fg-destructive-strong ${DISABLED_NO_FILL_CLASS_NAME}`,
   destructive: `bg-destructive fg-emphasis hover:bg-destructive-hover ${DISABLED_FILL_CLASS_NAME} aria-busy:data-[busy-appearance=preserved]:bg-destructive`,
 };
 
@@ -486,8 +488,7 @@ const FILL_ROW_STYLE: CSSProperties = {
 
 /** Each variant's hover look, painted by the `group/checklist` row's hover. */
 const FILL_ROW_HOVER_CLASS_NAMES: Record<ButtonVariant, string> = {
-  primary:
-    'group-hover/checklist:bg-[color-mix(in_oklab,var(--bg-accent),#000_12%)]',
+  primary: 'group-hover/checklist:bg-accent-hover',
   // Written out in full: Tailwind generates only the classes it finds in
   // source, so a class built by string replacement never gets a rule.
   secondary:
@@ -497,7 +498,7 @@ const FILL_ROW_HOVER_CLASS_NAMES: Record<ButtonVariant, string> = {
     'group-hover/checklist:bg-[color-mix(in_srgb,var(--bg-inverse),var(--bg-base)_12%)]',
   ghost: 'group-hover/checklist:bg-subtle group-hover/checklist:fg-primary',
   'ghost-destructive':
-    'group-hover/checklist:bg-destructive-subtle group-hover/checklist:fg-destructive',
+    'group-hover/checklist:bg-destructive-subtle group-hover/checklist:fg-destructive-strong',
   destructive: 'group-hover/checklist:bg-destructive-hover',
 };
 
@@ -506,8 +507,7 @@ const FILL_ROW_HOVER_CLASS_NAMES: Record<ButtonVariant, string> = {
  * hover (`groupHover`). `enabled:` keeps a disabled button out of it.
  */
 const GROUP_HOVER_CLASS_NAMES: Record<ButtonVariant, string> = {
-  primary:
-    'enabled:group-hover/gitaction:bg-[color-mix(in_oklab,var(--bg-accent),#000_12%)]',
+  primary: 'enabled:group-hover/gitaction:bg-accent-hover',
   secondary:
     'enabled:group-hover/gitaction:[background-image:linear-gradient(var(--bg-subtle),var(--bg-subtle))]',
   outline: 'enabled:group-hover/gitaction:bg-subtle',
@@ -515,21 +515,22 @@ const GROUP_HOVER_CLASS_NAMES: Record<ButtonVariant, string> = {
     'enabled:group-hover/gitaction:bg-[color-mix(in_srgb,var(--bg-inverse),var(--bg-base)_12%)]',
   ghost:
     'enabled:group-hover/gitaction:bg-subtle enabled:group-hover/gitaction:fg-primary',
-  'ghost-destructive': 'enabled:group-hover/gitaction:bg-destructive-subtle',
+  'ghost-destructive':
+    'enabled:group-hover/gitaction:bg-destructive-subtle enabled:group-hover/gitaction:fg-destructive-strong',
   destructive: 'enabled:group-hover/gitaction:bg-destructive-hover',
 };
 
 /** Each variant's hover look, held while the toggle is pressed (`pressedHover`). */
 const PRESSED_HOVER_CLASS_NAMES: Record<ButtonVariant, string> = {
-  primary:
-    'enabled:aria-pressed:bg-[color-mix(in_oklab,var(--bg-accent),#000_12%)]',
+  primary: 'enabled:aria-pressed:bg-accent-hover',
   secondary:
     'enabled:aria-pressed:[background-image:linear-gradient(var(--bg-subtle),var(--bg-subtle))]',
   outline: 'enabled:aria-pressed:bg-subtle',
   inverse:
     'enabled:aria-pressed:bg-[color-mix(in_srgb,var(--bg-inverse),var(--bg-base)_12%)]',
   ghost: 'enabled:aria-pressed:bg-subtle enabled:aria-pressed:fg-primary',
-  'ghost-destructive': 'enabled:aria-pressed:bg-destructive-subtle',
+  'ghost-destructive':
+    'enabled:aria-pressed:bg-destructive-subtle enabled:aria-pressed:fg-destructive-strong',
   destructive: 'enabled:aria-pressed:bg-destructive-hover',
 };
 

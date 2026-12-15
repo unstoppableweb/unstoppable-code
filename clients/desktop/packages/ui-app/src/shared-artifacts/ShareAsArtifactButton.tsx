@@ -110,8 +110,11 @@ export function ShareAsArtifactButton({
   file,
   onShare,
   dataTestId = SHARE_AS_ARTIFACT_TEST_ID,
+  placement = 'detail',
 }: {
   readonly file: ShareAsArtifactFile;
+  /** The Share button's look: see `SharedArtifactShareButton`. */
+  readonly placement?: 'detail' | 'toolbar';
   /** The Share button's test id; the menu rows keep their own on every host. */
   readonly dataTestId?: string;
   /**
@@ -194,6 +197,7 @@ export function ShareAsArtifactButton({
         // open (CAN-8241).
         {...(siteFolder === null ? {} : { expanded: menuOpen, popup: 'menu' })}
         dataTestId={dataTestId}
+        placement={placement}
         onShare={onPress}
       />
       {siteFolder !== null && (

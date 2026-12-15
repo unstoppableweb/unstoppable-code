@@ -1,5 +1,11 @@
+import { dirname, join } from 'node:path';
+import { app } from 'electron';
+import { BRAND } from '@canopy/brand/current';
 import {
+  createPeerIdentityServices,
   daemonRequirement,
+  hostPlatformOperatingSystem,
+  PEER_IDENTITY_FILE,
   peerCaptureFor,
   type OwnedChildServices,
   type PeerIdentityServices,
@@ -24,11 +30,78 @@ import type {
   CanopyOwnedDaemonChild,
 } from '@canopy/core-client/node';
 import { CORE_MIGRATION_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core';
+import { daemonName } from '@canopy/protocol/brand';
+
+declare const __CANOPY_SIGNING_TEAM_ID__: string | undefined;
 
 export const ELECTRON_MIGRATION_ROLE = Object.freeze({
   enabled: false,
   reason: 'release-gate-and-v5-ports',
 } as const);
+
+/** What a migration launch authenticates the daemon by (CAN-9055). */
+export interface ElectronMigrationDaemonFacts {
+  readonly peerIdentity: PeerIdentityServices;
+  readonly expected: MigrationDaemonExpectation;
+}
+
+/**
+ * CAN-9055 B1, CAN-9921: the packaged macOS daemon's facts, read only from
+ * the app bundle's fixed `Contents/Resources/bin/` (never env, settings or
+ * getBundledBinDir()). The app's seal must vouch for the daemon: the whole
+ * app strictly validates under the compiled team, its seal records the
+ * daemon's content, and the daemon validates under the team and its own
+ * name. Anything else, or no compiled team, yields none, so no migration.
+ * Inert: only an enabled role reads, since the strict check hashes the app.
+ */
+export function packagedDaemonMigration({
+  role = ELECTRON_MIGRATION_ROLE,
+  teamId = typeof __CANOPY_SIGNING_TEAM_ID__ === 'string'
+    ? __CANOPY_SIGNING_TEAM_ID__
+    : '',
+}: {
+  readonly role?: { readonly enabled: boolean };
+  readonly teamId?: string;
+} = {}): ElectronMigrationDaemonFacts | undefined {
+  if (
+    !role.enabled ||
+    hostPlatformOperatingSystem() !== 'darwin' ||
+    !app.isPackaged ||
+    teamId === ''
+  )
+    return undefined;
+  const resources = process.resourcesPath;
+  const bundle = dirname(dirname(resources));
+  // Only an app's own Contents/Resources: its seal covers nothing else.
+  if (
+    !bundle.endsWith('.app') ||
+    join(bundle, 'Contents', 'Resources') !== resources
+  )
+    return undefined;
+  const identifier = daemonName(BRAND);
+  const peerIdentity = createPeerIdentityServices({
+    os: 'darwin',
+    nativePath: join(resources, 'bin', PEER_IDENTITY_FILE),
+  });
+  let read: ReturnType<PeerIdentityServices['readSealedDaemonCdhash']>;
+  try {
+    read = peerIdentity.readSealedDaemonCdhash(bundle, {
+      team: teamId,
+      identifier,
+    });
+  } catch {
+    return undefined;
+  }
+  if (!read.ok) return undefined;
+  return {
+    peerIdentity,
+    expected: {
+      teamId,
+      identifier,
+      binding: { kind: 'cdhash', cdhash: read.cdhash },
+    },
+  };
+}
 
 /**
  * The Remote Control device key as the launcher sends it to the daemon's copy
@@ -223,6 +296,15 @@ export function createElectronMigrationLaunch(
       } catch (error) {
         close();
         signal.removeEventListener('abort', close);
+        // CAN-9055 B3-pre: a declined copy is an owned launch with no migration.
+        if (Reflect.get(Object(error), 'declined') === true && !signal.aborted)
+          return {
+            pid: child.pid,
+            exited: child.exited,
+            commit: (commitSignal): void => child.commit(commitSignal),
+            terminate: (stopSignal): Promise<void> =>
+              child.terminate(stopSignal),
+          };
         // Retain startup ownership if the launched child cannot be proved stopped.
         await child.terminate(AbortSignal.timeout(2000)).catch(() => {
           throw Object.assign(new Error('Migration child cleanup failed.'), {

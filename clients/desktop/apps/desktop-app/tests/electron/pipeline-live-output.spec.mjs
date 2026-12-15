@@ -8,6 +8,7 @@ import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
 import {
   closePipelineRunPanels,
   expectPipelineRunPanel,
+  openWorkflowRunsTab,
   pipelineRunsSection,
   reopenCompletedStep,
   showPipelineJobList,
@@ -42,12 +43,6 @@ const WORKTREE_BRANCH = 'demo-main';
 const FIXTURE_DIR = path.join('.canopy', 'e2e-pipeline-live-output');
 const PLAIN_PIPELINE_NAME = 'E2E Live Plain Output';
 const CANCEL_PIPELINE_NAME = 'E2E Cancel And Retry';
-
-const waitForActivityPanel = async (window) => {
-  await expect(
-    window.getByTestId('panel-content-activity-section'),
-  ).toBeVisible();
-};
 
 function writeFixtureFile(worktreePath, relativePath, contents) {
   const filePath = path.join(worktreePath, relativePath);
@@ -199,7 +194,7 @@ async function launchFixtureApp(
     await app.waitForShell({ timeout: 30_000 });
     await app.openMainPage();
     await app.selectWorktree(WORKTREE_BRANCH);
-    await waitForActivityPanel(window);
+    await openWorkflowRunsTab(window);
     return { electronApp, userDataDir, window, worktreePath, dir };
   } catch (error) {
     await cleanup(electronApp, userDataDir, dir);

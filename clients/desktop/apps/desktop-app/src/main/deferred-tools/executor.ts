@@ -92,10 +92,6 @@ export function deferredToolsUnavailable(): DeferredToolsExecutionResult {
   };
 }
 
-export function resetDeferredToolsRefRegistryForTests(): void {
-  // Kept for older tests that reset executor module state between cases.
-}
-
 export async function executeSearchDeferredTools(
   rawArgs: unknown,
   runtime: DeferredToolsExecutorRuntime,

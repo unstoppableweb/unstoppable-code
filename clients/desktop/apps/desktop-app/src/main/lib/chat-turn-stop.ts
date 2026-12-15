@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ChatCancelRequest } from '@canopy/desktop-shared/types';
-import { buildChatSessionKey } from '../agents/session-key';
+import { buildChatSessionKey } from '@canopy/core-runtime/node/agent/session';
 import { captureWaitingSecretRequests } from '../agent-secrets/waiting-secret-requests';
 import { deferredToolsReloadCoordinator } from '../deferred-tools/reload-coordinator';
 import { getChatTurnOwnership } from '../services/chat-turn-ownership';

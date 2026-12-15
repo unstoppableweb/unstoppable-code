@@ -1,4 +1,5 @@
 import { BRAND } from '@canopy/brand/current';
+import { getDataDir } from '../lib/paths';
 import {
   configureCodexRuntimeHostHooks,
   GROUP_COMMIT_OWNER_ADMISSION_BUDGET,
@@ -7,7 +8,7 @@ import {
 import type { ClientInfo } from '@canopy/execution-engine/node/codex-runtime/generated/ClientInfo';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
 import { getResourceMonitorService } from '../resource-monitor';
-import { codexSandboxDeniedReadPathsFor } from './approval-policy';
+import { codexSandboxDeniedReadPathsFor } from '@canopy/core-runtime/node/agent/providers/codex';
 import {
   registerCodexAppServerProcess,
   unregisterCodexAppServerProcess,
@@ -64,4 +65,5 @@ configureCodexRuntimeHostHooks({
   // Helper and pipeline threads in a legacy read-only or workspace-write
   // sandbox can't read any chat's Full-access agent secrets either.
   sandboxDeniedReadPaths: () => codexSandboxDeniedReadPathsFor(),
+  sharedPluginDataDir: getDataDir,
 });

@@ -25,9 +25,116 @@ import { readPreferencesFile } from '../lib/preferences-store';
 
 const endpointHealth = new Map<string, McpServerHealthCheckResult>();
 const endpointHealthGenerations = new Map<string, number>();
+const endpointHealthInvalidatedAt = new Map<string, number>();
 
 export function getMcpServerHealthGeneration(serverId: string): number {
   return endpointHealthGenerations.get(serverId) ?? 0;
+}
+
+function daemonHealthFenceMs(
+  entry: Pick<McpServerStatusEntry, 'lastCheckedAt' | 'probeStartedAt'>,
+): number {
+  // Use the probe's admission time when available: a probe admitted before an
+  // OAuth token change can still complete with a newer lastCheckedAt timestamp,
+  // which would bypass the invalidation fence if we used only completion time.
+  const probeStartedAtMs =
+    entry.probeStartedAt !== undefined ? Date.parse(entry.probeStartedAt) : NaN;
+  if (Number.isFinite(probeStartedAtMs)) {
+    return probeStartedAtMs;
+  }
+  return entry.lastCheckedAt !== undefined
+    ? Date.parse(entry.lastCheckedAt)
+    : NaN;
+}
+
+/**
+ * Decides whether Electron may hydrate a daemon-reported health check into
+ * `endpointHealth`. Never restores `auth_required` (OAuth state is owned by
+ * Electron) or any daemon health recorded at or before an OAuth invalidation.
+ */
+export function shouldHydrateDaemonMcpServerHealth(
+  entry: Pick<
+    McpServerStatusEntry,
+    'serverId' | 'connectionStatus' | 'lastCheckedAt' | 'probeStartedAt'
+  >,
+): boolean {
+  if (!entry.lastCheckedAt) return false;
+  if (entry.connectionStatus === 'auth_required') return false;
+  const checkedAtMs = Date.parse(entry.lastCheckedAt);
+  if (!Number.isFinite(checkedAtMs)) return false;
+  const fenceMs = daemonHealthFenceMs(entry);
+  const invalidatedAt = endpointHealthInvalidatedAt.get(entry.serverId);
+  if (invalidatedAt !== undefined && fenceMs <= invalidatedAt) {
+    return false;
+  }
+  const existing = endpointHealth.get(entry.serverId);
+  if (existing) {
+    if (existing.status === 'needs_auth') return false;
+    const existingMs = Date.parse(existing.checkedAt);
+    if (!Number.isFinite(existingMs) || checkedAtMs <= existingMs) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Returns true when a daemon-computed status entry cannot be returned
+ * verbatim in a local-only build because Electron owns local OAuth status,
+ * newer/conflicting Electron-owned probe health (e.g. provider-managed HTTP
+ * configs with retained OAuth credentials or fallback probes), or an OAuth
+ * invalidation that supersedes the daemon's cached health admission time.
+ */
+export function daemonMcpServerStatusNeedsLocalResolution(
+  entry: McpServerStatusEntry,
+): boolean {
+  if (
+    entry.transport === 'http' &&
+    entry.handler === 'canopy' &&
+    entry.configs.some((config) => config.authStatus !== 'connected')
+  ) {
+    return true;
+  }
+  const invalidatedAt = endpointHealthInvalidatedAt.get(entry.serverId);
+  if (
+    invalidatedAt !== undefined &&
+    (entry.lastCheckedAt !== undefined || entry.probeStartedAt !== undefined)
+  ) {
+    const daemonMs =
+      entry.lastCheckedAt !== undefined ? Date.parse(entry.lastCheckedAt) : NaN;
+    const fenceMs = daemonHealthFenceMs(entry);
+    if (!Number.isFinite(daemonMs) || fenceMs <= invalidatedAt) {
+      return true;
+    }
+  }
+  const localHealth = endpointHealth.get(entry.serverId);
+  if (localHealth) {
+    if (!entry.lastCheckedAt) return true;
+    if (reachabilityOf(localHealth) !== entry.reachability) return true;
+    if (
+      localHealth.status === 'needs_auth' &&
+      entry.handler !== 'provider' &&
+      entry.connectionStatus !== 'auth_required'
+    ) {
+      return true;
+    }
+    if (
+      entry.connectionStatus === 'auth_required' &&
+      localHealth.status !== 'needs_auth'
+    ) {
+      return true;
+    }
+    const localMs = Date.parse(localHealth.checkedAt);
+    const daemonMs = Date.parse(entry.lastCheckedAt);
+    if (
+      !Number.isFinite(daemonMs) ||
+      (Number.isFinite(localMs) && localMs > daemonMs)
+    ) {
+      return true;
+    }
+    return false;
+  }
+  return false;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -73,15 +180,18 @@ export function recordMcpServerHealth(
 }
 
 export function clearMcpServerAuthHealthCache(serverIds: string[]): void {
+  const invalidatedAt = Date.now();
   Array.from(new Set(serverIds)).forEach((id) => {
     endpointHealth.delete(id);
     endpointHealthGenerations.set(id, getMcpServerHealthGeneration(id) + 1);
+    endpointHealthInvalidatedAt.set(id, invalidatedAt);
   });
 }
 
 export function clearMcpServerHealthCache(): void {
   endpointHealth.clear();
   endpointHealthGenerations.clear();
+  endpointHealthInvalidatedAt.clear();
 }
 
 export function getMcpServerHealth(

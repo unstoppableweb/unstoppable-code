@@ -560,9 +560,9 @@ export function initializeVisibleContextSync(): () => void {
     else state.acknowledgeShownPairedChat();
   });
 
-  // Closing an archive or shared-container page shows the task's chat again
-  // (CAN-8362). One can close as the next opens in the same action (Past
-  // shares), so the read waits a tick and acknowledges only if still shown.
+  // Closing an archive page shows the task's chat again (CAN-8362). One can
+  // close as the next opens in the same action, so the read waits a tick and
+  // acknowledges only if still shown.
   let surfaceCovered = isWorktreeSurfaceCovered();
   const unsubscribeSurfaceCover = subscribeWorktreeSurfaceCover(() => {
     const wasCovered = surfaceCovered;

@@ -16,11 +16,9 @@ import {
 // eslint-disable-next-line react-refresh/only-export-components
 export function usePromptsHeaderChrome(
   projectId: string,
-  worktreeId?: string,
 ): ReturnType<typeof useWorkspaceMarkdownItemsHeaderChrome> {
   return useWorkspaceMarkdownItemsHeaderChrome({
     projectId,
-    ...(worktreeId !== undefined ? { worktreeId } : {}),
     kind: 'prompt',
     noun: 'prompt',
   });

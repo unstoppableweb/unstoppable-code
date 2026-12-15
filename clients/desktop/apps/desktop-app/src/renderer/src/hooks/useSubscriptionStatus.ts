@@ -249,9 +249,9 @@ export function useSubscriptionStatus(): UseSubscriptionStatusResult {
       useCloudConnectGateStore.getState().requestConnect(
         {
           // Overridable because this handler is shared by every guest sign-in
-          // entry point, and the default title names one specific offer. A
-          // surface with its own pitch (Remote Control pairing) must be able to
-          // keep the dialog on the subject of the button that opened it.
+          // entry point, and the default title is a plain "Log in". A surface
+          // with its own pitch (Remote Control pairing) must be able to keep
+          // the dialog on the subject of the button that opened it.
           title: options?.title ?? GUEST_SIGN_IN_CTA_LABEL,
           // No subheading on either default path. For a guest the credits line
           // that used to sit here ("already available") argued against signing

@@ -183,7 +183,7 @@ export function WorkspaceMultiSelectPicker<
         >
           <ChoiceList
             aria-label={label}
-            className="min-h-0 overflow-x-hidden"
+            className="min-h-0"
             data-testid={`${testIdPrefix}-list`}
           >
             {filteredOptions.map((option) => {

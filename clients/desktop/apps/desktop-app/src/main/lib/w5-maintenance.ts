@@ -33,9 +33,11 @@ import {
 import { CanopyRuntimeDescriptorSchema } from '@canopy/protocol/canopy-core';
 import {
   restoreW5Backup,
+  withW5BackupPlatform,
   type W5BackupContext,
   type W5ExclusiveMaintenance,
-} from './w5-backup';
+} from '@canopy/core-runtime/node/w5/backup';
+import { syncDirectory } from './atomic-file';
 import { isErrnoException } from './type-guards';
 import {
   readW5MaintenanceDecisions,
@@ -173,7 +175,27 @@ function refuse(reason: W5MaintenanceRefusal, decision?: number): never {
  * Resolve (RX2) checks every decision against the diagnosis before its cold
  * writer starts.
  */
-export async function runW5Maintenance(
+export function runW5Maintenance(
+  context: W5MaintenanceContext,
+  request: W5MaintenanceRequest,
+  signal?: AbortSignal,
+): Promise<W5MaintenanceResult> {
+  return withW5BackupPlatform(
+    {
+      syncDirectory,
+      admit: withStorageAdmission,
+      // This module issues the capability, so only its held state counts.
+      maintenance: {
+        isHeld: isW5MaintenanceHeld,
+        isHostHeld: isW5MaintenanceHostHeld,
+        withRestoreStorage: withW5MaintenanceRestoreStorage,
+      },
+    },
+    () => runMaintenance(context, request, signal),
+  );
+}
+
+async function runMaintenance(
   contextInput: W5MaintenanceContext,
   requestInput: W5MaintenanceRequest,
   signal?: AbortSignal,

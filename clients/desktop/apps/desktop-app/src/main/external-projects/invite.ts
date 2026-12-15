@@ -3,12 +3,12 @@ import type {
   ExternalProjectProvider,
 } from '@canopy/desktop-shared/types';
 import { readPreferencesFile } from '../lib/preferences-store';
-import { readAllSidebarItems } from '../lib/sidebar-items';
 import {
   markExternalProjectInviteShown,
   readExternalProjectImportLedger,
 } from './ledger';
 import { detectProviderStorePresenceByProvider } from './provider-presence';
+import { readSidebarItemsViaRuntime } from './workspace-reads';
 
 /**
  * One-time invitation for installs that finished onboarding before the bulk
@@ -63,7 +63,7 @@ export async function hasAnyProviderStore(): Promise<boolean> {
  */
 async function attachedCoworkFolders(): Promise<string[]> {
   try {
-    const { items } = await readAllSidebarItems();
+    const items = await readSidebarItemsViaRuntime('external-project-invite');
     return items.flatMap((item) =>
       item.type === 'cowork' && item.externalPath ? [item.externalPath] : [],
     );

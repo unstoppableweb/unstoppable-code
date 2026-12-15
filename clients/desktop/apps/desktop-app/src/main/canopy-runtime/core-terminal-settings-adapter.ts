@@ -1,5 +1,7 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { CanopyOutcomeUnknownError } from '@canopy/core-client/outcome';
+import { CanopyOperationError } from '@canopy/core-runtime';
 import {
   createCoreTerminalSettingsHandlers,
   TerminalPresetIconMissingError,
@@ -15,12 +17,18 @@ import type {
   CoreTerminalSettings,
 } from '@canopy/protocol/canopy-core';
 import type { TerminalPreset } from '@canopy/desktop-shared/types';
+import { isTerminalPresetImageDataUrl } from '@canopy/desktop-shared/lib/terminal-preset-images';
 import type { DomainPreferencesData } from '@canopy/desktop-shared/node/preferences/client-local-preferences';
 
+/**
+ * Prefix for terminal preset image artifact IDs (matches
+ * `@canopy/core-runtime/node/terminal/preset-images`, kept inline here so the
+ * main bundle does not pull in an additional module).
+ */
 export const TERMINAL_PRESET_IMAGE_ARTIFACT_PREFIX =
   'terminal-preset-image:sha256:';
 
-/** The artifact id of a preset image data URL (CAN-4148 D6). */
+/** Stable content-addressed ID for a preset image data URL. */
 export function terminalPresetImageArtifactId(dataUrl: string): string {
   return `${TERMINAL_PRESET_IMAGE_ARTIFACT_PREFIX}${createHash('sha256').update(dataUrl, 'utf8').digest('hex')}`;
 }
@@ -151,6 +159,7 @@ export function createDesktopTerminalSettingsStore(
       expected: number,
       next: TerminalSettingsValue,
       signal?: AbortSignal,
+      presetImages?: ReadonlyMap<string, string>,
     ) => {
       let conflict = false;
       let aborted = false;
@@ -176,6 +185,23 @@ export function createDesktopTerminalSettingsStore(
               if (url) images.set(terminalPresetImageArtifactId(url), url);
             }
           }
+          if (presetImages) {
+            for (const [id, url] of presetImages) {
+              if (
+                !isTerminalPresetImageDataUrl(url) ||
+                terminalPresetImageArtifactId(url) !== id
+              ) {
+                throw new CanopyOperationError({
+                  kind: 'invalid_argument',
+                  code: 'core.terminal.settingsInvalid',
+                  message:
+                    'Preset icons must be PNG, JPEG, GIF, WebP, or SVG images.',
+                  retry: { kind: 'never' },
+                });
+              }
+              images.set(id, url);
+            }
+          }
           return {
             disabledTerminalShellProfileIds: [...next.disabledProfileIds],
             terminalPresets: next.presets.map((preset) =>
@@ -197,7 +223,10 @@ export function createDesktopTerminalSettingsStore(
         ) {
           throw new TerminalSettingsUnavailableError();
         }
-        if (isStorageOutcomeUnknownError(error))
+        if (
+          isStorageOutcomeUnknownError(error) ||
+          error instanceof CanopyOutcomeUnknownError
+        )
           throw new TerminalSettingsOutcomeUnknownError();
         throw error;
       }
@@ -206,17 +235,38 @@ export function createDesktopTerminalSettingsStore(
 }
 
 export function createCoreTerminalSettingsAdapter(
-  store: TerminalSettingsStore = createDesktopTerminalSettingsStore(),
+  store?: TerminalSettingsStore,
 ): CoreTerminalSettingsHandlers {
-  const handlers = createCoreTerminalSettingsHandlers(store);
+  const inProcess = createCoreTerminalSettingsHandlers(
+    store ?? createDesktopTerminalSettingsStore(),
+  );
+  if (store !== undefined) return inProcess;
+  let routedPromise: Promise<CoreTerminalSettingsHandlers> | undefined;
+  const resolve = (): Promise<CoreTerminalSettingsHandlers> => {
+    if (!routedPromise) {
+      routedPromise = import('./daemon-terminal-settings-route')
+        .then((r) => r.daemonTerminalSettings(inProcess))
+        .catch((error: unknown) => {
+          routedPromise = undefined;
+          throw error;
+        });
+    }
+    return routedPromise;
+  };
   return {
     queries: {
-      'core.terminal.settings.get': (params, context) =>
-        handlers.queries['core.terminal.settings.get'](params, context),
+      'core.terminal.settings.get': async (params, context) =>
+        (await resolve()).queries['core.terminal.settings.get'](
+          params,
+          context,
+        ),
     },
     instructions: {
-      'core.terminal.settings.update': (params, context) =>
-        handlers.instructions['core.terminal.settings.update'](params, context),
+      'core.terminal.settings.update': async (params, context) =>
+        (await resolve()).instructions['core.terminal.settings.update'](
+          params,
+          context,
+        ),
     },
   };
 }

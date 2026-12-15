@@ -40,10 +40,8 @@ import {
   ledgerUnavailableResult,
   parseLedgerToolArgs,
 } from '@canopy/protocol/canopy-core';
-import {
-  CanopyOperationError,
-  type CanopyDispatcher,
-} from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { type CanopyDispatcher } from '@canopy/core-runtime';
 import type { CanopyInjectedToolKey } from '../../lib/canopy-injected-tools';
 import {
   ledgerToolNames,

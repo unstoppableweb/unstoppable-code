@@ -1,10 +1,12 @@
 import { type JSX, useMemo } from 'react';
 import {
   buildShareablePluginDisplay,
+  equivalentShareablePluginRefKeys,
   getShareablePluginRefKey,
   type ShareablePluginRef,
 } from '@canopy/execution-engine/plugin-refs';
 import {
+  rowShareKeys,
   useUnifiedTableData,
   type SourceOption,
   type UnifiedTableRow,
@@ -30,19 +32,8 @@ interface PortableRowEntry {
   row: UnifiedTableRow;
   ref: ShareablePluginRef;
   refKey: string;
-}
-
-function getEquivalentPluginRefKeys(ref: ShareablePluginRef): string[] {
-  const refKey = getShareablePluginRefKey(ref);
-  if (ref.type !== 'claude_plugin' && ref.type !== 'plugin') {
-    return [refKey];
-  }
-
-  const alternateRef: ShareablePluginRef = {
-    ...ref,
-    type: ref.type === 'plugin' ? 'claude_plugin' : 'plugin',
-  };
-  return [refKey, getShareablePluginRefKey(alternateRef)];
+  /** Every key a selection may name this row by (CAN-10001). */
+  matchKeys: readonly string[];
 }
 
 function buildMissingSelectionRow(
@@ -152,7 +143,7 @@ export function ShareablePluginSelector({
     const keys = new Set<string>();
     for (const ref of selections) {
       try {
-        for (const key of getEquivalentPluginRefKeys(ref)) {
+        for (const key of equivalentShareablePluginRefKeys(ref)) {
           keys.add(key);
         }
       } catch {
@@ -177,7 +168,14 @@ export function ShareablePluginSelector({
         continue;
       }
       try {
-        result.push({ row, ref, refKey: getShareablePluginRefKey(ref) });
+        result.push({
+          row,
+          ref,
+          refKey: getShareablePluginRefKey(ref),
+          // A selection saved before names an installed plugin by its own
+          // name; it still selects this row.
+          matchKeys: rowShareKeys(row)?.all ?? [],
+        });
       } catch {
         // Malformed ref; exclude it because callers cannot persist it anyway.
       }
@@ -189,11 +187,11 @@ export function ShareablePluginSelector({
     const result: PortableRowEntry[] = [...portableRows];
     const visibleRefKeys = new Set<string>();
     for (const entry of portableRows) {
-      visibleRefKeys.add(entry.refKey);
+      for (const key of entry.matchKeys) visibleRefKeys.add(key);
     }
 
     for (const [refKey, ref] of Array.from(selectedRefByKey.entries())) {
-      const isVisible = getEquivalentPluginRefKeys(ref).some((key) =>
+      const isVisible = equivalentShareablePluginRefKeys(ref).some((key) =>
         visibleRefKeys.has(key),
       );
       if (isVisible) {
@@ -203,6 +201,7 @@ export function ShareablePluginSelector({
         row: buildMissingSelectionRow(ref, refKey),
         ref,
         refKey,
+        matchKeys: equivalentShareablePluginRefKeys(ref),
       });
     }
     return result;
@@ -212,7 +211,7 @@ export function ShareablePluginSelector({
     () =>
       manifestOnly
         ? tableEntries.filter((entry) =>
-            selectedRefEquivalentKeys.has(entry.refKey),
+            entry.matchKeys.some((key) => selectedRefEquivalentKeys.has(key)),
           )
         : tableEntries,
     [manifestOnly, selectedRefEquivalentKeys, tableEntries],
@@ -252,9 +251,9 @@ export function ShareablePluginSelector({
   }, [displayedEntries, portableRows, sourceOptions]);
 
   const refByRowKey = useMemo(() => {
-    const map = new Map<string, { ref: ShareablePluginRef; refKey: string }>();
+    const map = new Map<string, PortableRowEntry>();
     for (const entry of displayedEntries) {
-      map.set(entry.row.key, { ref: entry.ref, refKey: entry.refKey });
+      map.set(entry.row.key, entry);
     }
     return map;
   }, [displayedEntries]);
@@ -265,7 +264,7 @@ export function ShareablePluginSelector({
   const selectedRowKeys = useMemo(() => {
     const next = new Set<string>();
     for (const entry of displayedEntries) {
-      if (selectedRefEquivalentKeys.has(entry.refKey)) {
+      if (entry.matchKeys.some((key) => selectedRefEquivalentKeys.has(key))) {
         next.add(entry.row.key);
       }
     }
@@ -279,10 +278,9 @@ export function ShareablePluginSelector({
       return;
     }
     const nextMap = new Map(selectedRefByKey);
-    const equivalentKeys = getEquivalentPluginRefKeys(entry.ref);
-    const existingKey = equivalentKeys.find((key) => nextMap.has(key));
+    const existingKey = entry.matchKeys.find((key) => nextMap.has(key));
     if (existingKey) {
-      for (const key of equivalentKeys) {
+      for (const key of entry.matchKeys) {
         nextMap.delete(key);
       }
     } else {

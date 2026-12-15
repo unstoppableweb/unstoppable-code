@@ -46,12 +46,20 @@ export interface WorkEntryAutoDeleteArm {
    * The initiating root chat, which receives failure reports. projectId and
    * worktreeId locate it when it lives outside the target (an Orchestrator
    * chat arming another item); absent, the chat is in the target itself.
+   * Absent on an arm Settings → Git "Archive on merge" set: that arm has
+   * `mergedHead` instead, and no chat receives its reports.
    */
-  readonly armedBy: {
+  readonly armedBy?: {
     readonly chatId: string;
     readonly projectId?: string;
     readonly worktreeId?: string;
   };
+  /**
+   * Set by "Archive on merge": the merged pull request's head commit. The
+   * archive runs only while the setting is on and the checkout is still clean
+   * at this commit.
+   */
+  readonly mergedHead?: string;
   /** Guards against removing a recreated target that reuses the id. */
   readonly identity: {
     readonly createdAt: string;
@@ -82,6 +90,8 @@ export interface WorkEntryAutoDeleteRowState {
   readonly state: WorkEntryAutoDeleteState;
   /** Title of the arming chat at projection time; absent if it is gone. */
   readonly armedByChatTitle?: string;
+  /** Set when "Archive on merge" armed it rather than an agent. */
+  readonly origin?: 'archive-on-merge';
   /** Human-readable busy reasons, e.g. "1 agent, 1 workflow". */
   readonly waitingFor?: string;
   readonly confirmationId?: string;

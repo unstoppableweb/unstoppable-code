@@ -5,8 +5,8 @@ import {
   normalizeCodeReviewFile,
   type CodeReviewFile,
   type CodeReviewStateMutationFailure,
-} from '../../review';
-import { readReviewStateText } from './state-file';
+} from '../../review/code-review-records';
+import { readReviewStateText } from './state-text-read';
 
 /** Where a review state read reports the comment threads it couldn't use. */
 export type ReviewStateWarn = (

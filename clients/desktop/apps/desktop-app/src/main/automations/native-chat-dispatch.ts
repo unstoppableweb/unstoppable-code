@@ -7,10 +7,15 @@
  */
 import type { ScheduledActivity } from '@canopy/desktop-shared/types';
 import { convertsToOwnedChatPipeline } from './chat-automation-conversion';
+import { isReviewHeld } from './review-hold';
 
-/** Whether `activity` must not run through the native chat dispatch. */
+/**
+ * Whether `activity` must not run through the native chat dispatch. CAN-9833:
+ * a routine held for review never runs; it doesn't convert while held either,
+ * so the two checks are no longer complements.
+ */
 export function refusesNativeChatDispatch(
   activity: ScheduledActivity,
 ): boolean {
-  return convertsToOwnedChatPipeline(activity);
+  return isReviewHeld(activity) || convertsToOwnedChatPipeline(activity);
 }

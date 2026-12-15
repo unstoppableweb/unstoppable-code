@@ -46,7 +46,7 @@ export function getDesktopDaemonFilesRoute(): ObservedDaemonFilesRoute {
     workspaceType: getWorkspaceType,
     resolveWorktreeTargetIds,
     reachability: {
-      // The W5 flip handoff is a restart window: read in-process, show nothing.
+      // During the W5 restart window, refuse selected reads without a new warning.
       isLatched: () => health.isLatched() || isElectronW5HandoffPending(),
       noteFallback: (reason) => health.noteFallback('files_reads', reason),
     },

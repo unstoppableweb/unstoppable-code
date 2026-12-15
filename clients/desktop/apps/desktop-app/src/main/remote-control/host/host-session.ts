@@ -21,7 +21,11 @@ import type { RemoteChannelDisposition } from '@canopy/desktop-shared/remote-con
 import type { BrowserWindow } from 'electron';
 import type { DeviceKind } from '@canopy/protocol/device-relay';
 import type { HostedInvocationProfile } from '@canopy/protocol/remote-control/channels';
-import { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
+import type { BotRecord } from '@canopy/protocol/canopy-core';
+import {
+  APP_ADVISOR_BOT_ID,
+  APP_ADVISOR_PROJECT_ID,
+} from '@canopy/protocol/chat-targets';
 import { ChatEventInterestFilter } from '../../ipc/chat-event-interest';
 import { shouldDropObservabilityEvent } from '../../ipc/observability-event-interest';
 import { getObservabilityService } from '../../observability';
@@ -35,6 +39,10 @@ import {
   projectControllerBotMemoryResult,
   type ControllerBotMemoryReads,
 } from './controller-bot-memory';
+import {
+  projectControllerBotIdentity,
+  type ControllerBotIdentityRead,
+} from './controller-bot-identity';
 import {
   remoteLiveTaskPush,
   remoteLiveTaskResult,
@@ -70,7 +78,6 @@ import {
   REMOTE_CORE_DEFAULT_DEADLINE_MS,
   REMOTE_CORE_GATE_CODES,
   REMOTE_CORE_OPERATIONS,
-  REMOTE_DESKTOP_CORE_OPERATIONS,
   REMOTE_EVENTS,
   REMOTE_TRANSPORT_RESUME_VERSION,
   REMOTE_TUNNEL_VERSION,
@@ -249,6 +256,24 @@ export interface HostSessionOptions {
   /** This computer's version; a controller on another protocol is refused. */
   version: RemoteVersion;
   hello: () => Pick<HelloResult, 'name' | 'platform'>;
+  /**
+   * The Orchestrator's custom name as the Bots registry last read it
+   * (CAN-10102), for a phone's hello; undefined without one. Absent in
+   * tests.
+   */
+  orchestratorName?: () => string | undefined;
+  /**
+   * A chat's Bot as the Bots registry last read it, for a phone's
+   * `chat:get-state` (display only); undefined with Bots off or for an
+   * unknown Bot. Absent in tests.
+   */
+  chatBotIdentity?: ControllerBotIdentityRead;
+  /**
+   * The Orchestrator's Primary chat ID a person's send may address, null
+   * while the Bots experiment is off: the whole of a phone's `bots:list`
+   * reply. Absent in tests, where it reads null.
+   */
+  orchestratorPrimaryChatId?: () => Promise<string | null>;
   onClose: (reason: SessionCloseReason) => void;
   /**
    * Bytes the relay connection still holds for its peers, recorded with each
@@ -1161,6 +1186,11 @@ export class RemoteHostSession {
             throw new RemoteChannelUnavailableError(channel);
           return orchestrator.relevance(args[0]);
         }
+        if (
+          this.options.kind === 'mobile' &&
+          channel === REMOTE_IPC_CHANNELS.botsList
+        )
+          return this.phoneBotList();
         if (this.servesWorkflowWebhook(channel)) {
           const serve =
             this.options.kind === 'hosted' &&
@@ -1227,7 +1257,14 @@ export class RemoteHostSession {
             this.options.session.grant,
           ),
         );
-        const textless = remoteLiveTaskResult(channel, urlResult);
+        // A phone's display-only Bot identity for the chat.
+        const textless = projectControllerBotIdentity(
+          channel,
+          this.options.kind,
+          args,
+          remoteLiveTaskResult(channel, urlResult),
+          this.options.chatBotIdentity,
+        );
         const projected =
           this.options.kind === 'browser'
             ? projectBrowserResult(channel, textless)
@@ -1379,7 +1416,6 @@ export class RemoteHostSession {
           request.params,
           {
             kind: this.options.kind,
-            oneWindow: this.oneWindow,
             signal: this.coreCalls.signal,
             ...gate,
           },
@@ -1672,6 +1708,8 @@ export class RemoteHostSession {
               chatWorkflowRuns: true,
               chatWorkflowAgentTranscripts: true,
               planApprovalRevision: true,
+              rootRelativeFiles: true,
+              rootRelativeReferences: true,
             }
           : {}),
         ...(this.options.secretRequests &&
@@ -1734,11 +1772,6 @@ export class RemoteHostSession {
       hello.coreOperations = { ...REMOTE_BROWSER_CORE_OPERATIONS };
       hello.clock = this.clock.read();
     }
-    if (this.options.core && this.options.kind === 'desktop' && !this.oneWindow)
-      hello.coreOperations = {
-        ...hello.coreOperations,
-        ...REMOTE_DESKTOP_CORE_OPERATIONS,
-      };
     if (parsed.data.coreCalls === true)
       this.coreCallOperations = new Set(
         Object.keys(hello.coreOperations ?? {}),
@@ -1786,6 +1819,9 @@ export class RemoteHostSession {
       // An agent's Slack interest terms and their removal (CAN-9847), for its
       // Slack tab, under the same controller kinds.
       hello.features.slackInterestTerms = true;
+      // The organization's suggested Bots, for the web Bots list only
+      // (CAN-9877).
+      if (this.options.kind === 'browser') hello.features.suggestedBots = true;
     }
     // A desktop window may start MCP sign-ins here, which open in its own
     // browser (CAN-7788); a one-window session has no window for them.
@@ -1804,6 +1840,13 @@ export class RemoteHostSession {
       voiceCallServed()
     )
       hello.features.voiceCall = true;
+    // A phone names the Orchestrator as the person named it here
+    // (CAN-10102); browsers and desktops read it from the Bot registry.
+    if (this.options.kind === 'mobile') {
+      const orchestratorName = this.readOrchestratorName();
+      if (orchestratorName !== undefined)
+        hello.orchestratorName = orchestratorName;
+    }
     this.webPreviewNegotiated = this.offersWebPreview(parsed.data);
     if (this.webPreviewNegotiated && hello.features) {
       hello.features.webPreview = {
@@ -1819,6 +1862,29 @@ export class RemoteHostSession {
     return resume
       ? { ...hello, transport: { resume: REMOTE_TRANSPORT_RESUME_VERSION } }
       : hello;
+  }
+
+  /**
+   * A phone's `bots:list`: only the Orchestrator and its Primary chat ID,
+   * which Home opens. It never reaches the registry handler, so a phone
+   * reads no custom Bot and starts no Primary repair. A failed read throws,
+   * so the phone reports it instead of opening a new chat.
+   */
+  private async phoneBotList(): Promise<{
+    bots: Pick<BotRecord, 'botId' | 'primaryChatId'>[];
+  }> {
+    const primaryChatId =
+      (await this.options.orchestratorPrimaryChatId?.()) ?? null;
+    return { bots: [{ botId: APP_ADVISOR_BOT_ID, primaryChatId }] };
+  }
+
+  /** No name, rather than a failed hello, when the registry can't be read. */
+  private readOrchestratorName(): string | undefined {
+    try {
+      return this.options.orchestratorName?.();
+    } catch {
+      return undefined;
+    }
   }
 
   /** A hosted session's chat dispatch, which this computer serves itself. */

@@ -4,11 +4,13 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { normalizeGeneratedWorktreeLabel } from '@canopy/protocol/worktree-display-labels';
 import { IdentifierValidationError, validateId } from './validation';
+import { readWorkspaceWorktrees } from './workspace-persistence';
 import { applyWorktreeRowDecision } from './worktree-record-decision-port';
 import type {
   WorktreeDiscoveryDecision,
   WorktreeHealthRecordSource,
   WorktreeRecordOutcome,
+  WorktreeRecordStatus,
   WorktreeRecoveryDecision,
 } from './worktree-record-decisions';
 
@@ -39,6 +41,16 @@ export class WorktreeRecordRefusedError extends Error {
   ) {
     super(message);
     this.name = 'WorktreeRecordRefusedError';
+  }
+}
+
+/** A checkout's repository was not recorded on the row its caller observed. */
+export class WorktreeCheckoutRecordError extends Error {
+  readonly reason = 'not-found';
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'WorktreeCheckoutRecordError';
   }
 }
 
@@ -222,6 +234,48 @@ export async function reconcileWorktreeRecovery(
     { workspaceId: command.workspaceId, worktreeId: command.worktreeId },
     reconcileDecision(command),
   );
+}
+
+/**
+ * Records, for the member checkout at `checkoutPath`, the repository it was
+ * made from or verified as a registered worktree of: the configured
+ * `repositoryPath` (CAN-9520). An existing `creation.checkouts` entry for
+ * that folder naming another repository is rewritten; a row with no record,
+ * or no entry for the folder, is left as is. Repair and add-repository are
+ * its only callers (`check:lifecycle-port-callers`). `createdAt` is the
+ * incarnation the caller observed; without one, the row read here is it.
+ */
+export async function recordCheckoutRepository(
+  command: WorktreeRowTarget & {
+    checkoutPath: string;
+    repositoryPath: string;
+    createdAt?: string;
+  },
+): Promise<WorktreeRecordStatus> {
+  admitTarget(command);
+  const target = {
+    workspaceId: command.workspaceId,
+    worktreeId: command.worktreeId,
+  };
+  const createdAt =
+    command.createdAt ??
+    (
+      await readWorkspaceWorktrees(command.workspaceId, {
+        persistRemovalCleanup: false,
+      })
+    ).find((row) => row.uuid === command.worktreeId)?.createdAt;
+  if (createdAt === undefined) return 'unchanged';
+  const { status } = await applyWorktreeRowDecision(target, {
+    kind: 'recovery.record-checkout-repository',
+    createdAt,
+    checkoutPath: command.checkoutPath,
+    repositoryPath: command.repositoryPath,
+  });
+  if (status === 'not-found')
+    throw new WorktreeCheckoutRecordError(
+      'The worktree changed while its checkout repository was being recorded.',
+    );
+  return status;
 }
 
 function reconcileDecision(

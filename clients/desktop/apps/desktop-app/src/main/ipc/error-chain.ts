@@ -1,4 +1,4 @@
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 
 /**
  * The deepest level the walk reads: the thrown value is level 0, so a cause

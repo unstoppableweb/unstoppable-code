@@ -76,6 +76,18 @@ export interface OrgMemberMultiRepoSyncDeps {
   };
 }
 
+/** What `addRepo` decided before it runs the addition. */
+export type OrgMultiRepoAddDecision = OrgMultiRepoRemoveDecision;
+
+/** What `removeRepo` decided before it runs the removal. */
+export interface OrgMultiRepoRemoveDecision {
+  /**
+   * True for an organization's multi-repo project: the sync pushes the
+   * removal to the organization, so it must run in process.
+   */
+  readonly organizationSynced: boolean;
+}
+
 /**
  * Keeps an organization-owned multi-repo project's repositories on the
  * organization (CAN-3546). Its settings add and remove repositories exactly
@@ -94,15 +106,25 @@ export interface OrgMemberMultiRepoSync {
   checkRepositories(
     request: OrgMultiRepoRepositoryCheckRequest,
   ): Promise<OrgMultiRepoRepositoryCheckResult>;
+  /**
+   * `add` learns whether this sync keeps the project's repositories on the
+   * organization, by the same read it decides with, so the save never leaves
+   * main when the sync owes the organization an update (CAN-9912).
+   */
   addRepo(
     workspaceId: string,
     repoPath: string,
-    add: () => Promise<WorkspaceRepoData>,
+    add: (decision: OrgMultiRepoAddDecision) => Promise<WorkspaceRepoData>,
   ): Promise<WorkspaceRepoData>;
+  /**
+   * `remove` learns whether this sync keeps the project's repositories on
+   * the organization, by the same read it decides with, so the save never
+   * leaves main when the sync owes the organization an update (CAN-9912).
+   */
   removeRepo(
     workspaceId: string,
     repoId: string,
-    remove: () => Promise<void>,
+    remove: (decision: OrgMultiRepoRemoveDecision) => Promise<void>,
   ): Promise<void>;
   /**
    * Source-controlled additions from settings (`canopy.json` in a worktree).
@@ -395,10 +417,13 @@ export function createOrgMemberMultiRepoSync(
     async addRepo(workspaceId, repoPath, add): Promise<WorkspaceRepoData> {
       const config = await deps.readConfig(workspaceId);
       const binding = bindingOf(config);
-      if (binding === null) return add();
+      const decision: OrgMultiRepoAddDecision = {
+        organizationSynced: binding !== null,
+      };
+      if (binding === null) return add(decision);
       const candidate = await checkoutOf(basename(repoPath), repoPath);
       // No remote: nothing the organization could hold, nothing to sync.
-      if (candidate === null) return add();
+      if (candidate === null) return add(decision);
       const catalog = await organizationCatalog(binding);
       // The new repository is refused by name before anything is written.
       repositoryProjectIds(catalog, [candidate], binding);
@@ -406,7 +431,7 @@ export function createOrgMemberMultiRepoSync(
         ...(await projectCheckouts(config, config.repos)),
         candidate,
       ]);
-      const repo = await add();
+      const repo = await add(decision);
       const failure = await push(binding, ids);
       if (failure !== null) {
         await deps.revert
@@ -420,26 +445,29 @@ export function createOrgMemberMultiRepoSync(
     async removeRepo(workspaceId, repoId, remove): Promise<void> {
       const config = await deps.readConfig(workspaceId);
       const binding = bindingOf(config);
+      const decision: OrgMultiRepoRemoveDecision = {
+        organizationSynced: binding !== null,
+      };
       const index = config.repos.findIndex((repo) => repo.id === repoId);
       const removed = config.repos[index];
-      if (binding === null || removed === undefined) return remove();
+      if (binding === null || removed === undefined) return remove(decision);
       // A repository without a remote never was on the organization's list.
       // One whose folder can't be read is still removable (CAN-3546).
       const removedCheckout = await checkoutOf(
         removed.name,
         removed.repoPath,
       ).catch((): undefined => undefined);
-      if (removedCheckout === null) return remove();
+      if (removedCheckout === null) return remove(decision);
       // A repository left behind that can't be read keeps the server list as
       // it is; the next change that can read them all brings it up to date.
       const remaining = await projectCheckouts(
         config,
         config.repos.filter((repo) => repo.id !== repoId),
       ).catch((): null => null);
-      if (remaining === null) return remove();
+      if (remaining === null) return remove(decision);
       const catalog = await organizationCatalog(binding);
       const ids = heldRepositoryProjectIds(catalog, remaining);
-      await remove();
+      await remove(decision);
       const failure = await push(binding, ids);
       if (failure !== null) {
         await deps.revert

@@ -14,7 +14,6 @@ import { waitForWorktreeGitSetup } from '../lib/worktree-git-setup';
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import {
-  SHARED_CONTAINER_VIEWER_PROJECT_ID,
   TERMINAL_USER_CLOSE_SIGNAL,
   type ManagedTerminalCommand,
   type RemoteControlEntityEnvelope,
@@ -44,25 +43,16 @@ import {
   workerTerminal,
 } from '../terminal/worker-terminal';
 import type { DaemonTerminalRouteContext } from '../terminal/daemon-terminal-route';
+import {
+  getDaemonDomainRoute,
+  DAEMON_DOMAIN_IDS,
+} from '../canopy-runtime/electron-daemon-runtime-client';
+import type { TerminalDaemonRoute } from '../canopy-runtime/daemon-terminal-reads-cutover';
 import { terminalPersistenceStore } from '../terminal/persistence';
 import { withWorkspaceTargetRuntimeStartReservation } from '../lib/workspace-target-exclusion';
 import { getBundledClaudeBinaryPath } from '../pipelines/config-paths';
 import { detectGitExecutable } from '../lib/git-executable';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { getFeatureFlagService } from '../feature-flags';
-import {
-  isSharedContainerAccepted,
-  isSharedContainerRunAllowed,
-  withSharedContainerRunLifecycle,
-} from '../shared-containers/acceptance-store';
-import { getSharedContainerReader } from '../shared-containers/read/reader';
-import {
-  ensureSharedContainerRunCopy,
-  getSharedContainerRunCopyState,
-} from '../shared-containers/run/run-copy';
-import { readSharedContainerRunEnvironment } from '../shared-containers/run-env-store';
 import { recordDaemonRoute } from '../canopy-runtime/daemon-route-telemetry';
-import { buildSharedContainerRunEnv } from '../lib/shared-container-run-env';
 import { guardBotEntry, isCustomBotProject } from '../bots/bot-entry-guard';
 
 export const MAX_TERMINAL_WRITE_BYTES = 64 * 1024;
@@ -339,16 +329,6 @@ function sessionMatchesTarget(
   return true;
 }
 
-export function spawnTerminal(request: TerminalSpawnRequest): TerminalSession {
-  if (request.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
-    throw new TerminalServiceError(
-      'invalid_target',
-      'Shared-container terminals require run consent.',
-    );
-  }
-  return spawnTerminalWithEnvironment(request);
-}
-
 /** The checks every terminal a request opens passes, wherever it runs. */
 function validateSpawnRequest(request: TerminalSpawnRequest): void {
   try {
@@ -382,10 +362,7 @@ function validateSpawnRequest(request: TerminalSpawnRequest): void {
   }
 }
 
-function spawnTerminalWithEnvironment(
-  request: TerminalSpawnRequest,
-  environmentOverride?: NodeJS.ProcessEnv,
-): TerminalSession {
+export function spawnTerminal(request: TerminalSpawnRequest): TerminalSession {
   validateSpawnRequest(request);
   let relativeCwd: string | undefined;
   if (request.relativeCwd !== undefined && request.relativeCwd !== '') {
@@ -422,7 +399,6 @@ function spawnTerminalWithEnvironment(
           profileId: request.terminalProfileId,
           initialCommand: request.initialCommand,
         }),
-    environment: environmentOverride,
   });
 }
 
@@ -469,14 +445,11 @@ async function authorizeRelativeTerminalTarget(
  * a Default shell may need the account lookup, so it is awaited off the main
  * thread first; shell selection remains synchronous and cache-only.
  */
-export async function spawnTerminalAfterShellPrewarm(
+export async function spawnTerminalForRenderer(
   request: TerminalSpawnRequest,
   route?: DaemonTerminalRouteContext,
   canStart?: () => boolean,
 ): Promise<TerminalSession> {
-  if (request.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
-    return spawnTerminal(request);
-  }
   validateSpawnRequest(request);
   // Creation returns its reservation before Git materializes the checkout.
   // Wait before resolving relative paths or selecting either execution host.
@@ -559,7 +532,9 @@ async function spawnDaemonTerminal(
 ): Promise<TerminalSession | null> {
   // Renderer ids pass the shared validators before any routing or path work.
   validateSpawnRequest(request);
-  const routing = await import('../terminal/daemon-terminal-route');
+  const routing =
+    getDaemonDomainRoute<TerminalDaemonRoute>(DAEMON_DOMAIN_IDS.terminal) ??
+    (await import('../terminal/daemon-terminal-route'));
   const target = await routing.selectDaemonTerminalTarget(request, route);
   if (!target) return null;
   const shell = desktopTerminalShells.profile(request.terminalProfileId);
@@ -594,7 +569,7 @@ async function spawnDaemonTerminal(
     routing.noteDaemonTerminalServed();
     return session;
   } catch (error) {
-    if (routing.noteDaemonTerminalFallback(error)) return null;
+    if (routing.noteDaemonTerminalFallback(error, route)) return null;
     throw error;
   }
 }
@@ -624,7 +599,9 @@ async function restoreDaemonTerminal(
     return null;
   }
   const { session } = persisted;
-  const routing = await import('../terminal/daemon-terminal-route');
+  const routing =
+    getDaemonDomainRoute<TerminalDaemonRoute>(DAEMON_DOMAIN_IDS.terminal) ??
+    (await import('../terminal/daemon-terminal-route'));
   if (!routing.fitsDaemonTerminalId(request.terminalId)) {
     recordDaemonRoute('terminals', 'legacy_id');
     return null;
@@ -700,88 +677,9 @@ async function restoreDaemonTerminal(
     routing.noteDaemonTerminalServed();
     return restored;
   } catch (error) {
-    if (routing.noteDaemonTerminalFallback(error)) return null;
+    if (routing.noteDaemonTerminalFallback(error, route)) return null;
     throw error;
   }
-}
-
-export async function spawnTerminalForRenderer(
-  request: TerminalSpawnRequest,
-  route?: DaemonTerminalRouteContext,
-  canStart?: () => boolean,
-): Promise<TerminalSession> {
-  if (request.projectId !== SHARED_CONTAINER_VIEWER_PROJECT_ID) {
-    return spawnTerminalAfterShellPrewarm(request, route, canStart);
-  }
-  if (request.relativeCwd !== undefined && request.relativeCwd !== '') {
-    throw new TerminalServiceError(
-      'invalid_target',
-      'Package terminal directories require a code workspace.',
-    );
-  }
-  recordDaemonRoute('terminals', 'shared_container');
-  return withSharedContainerRunLifecycle(
-    request.worktreeId,
-    async (): Promise<TerminalSession> => {
-      if (
-        process.platform !== 'darwin' ||
-        !getFeatureFlagService().isEnabled(
-          CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers.key,
-        ) ||
-        !(await isSharedContainerAccepted(request.worktreeId)) ||
-        !(await isSharedContainerRunAllowed(request.worktreeId))
-      ) {
-        throw new TerminalServiceError(
-          'invalid_target',
-          'Shared-container terminals require run consent.',
-        );
-      }
-      const reader = getSharedContainerReader();
-      const state = await reader.store.get(request.worktreeId);
-      if (state?.status !== 'available' && state?.status !== 'pinned') {
-        throw new TerminalServiceError(
-          'invalid_target',
-          'Shared-container revision is not available.',
-        );
-      }
-      const run = await reader.readRunConfig({
-        containerId: request.worktreeId,
-        revisionId: state.revisionId,
-      });
-      if (!run) {
-        throw new TerminalServiceError(
-          'invalid_target',
-          'This share did not publish run configuration.',
-        );
-      }
-      const runCopy = await getSharedContainerRunCopyState(request.worktreeId);
-      if (
-        runCopy.state === 'committed' &&
-        runCopy.revisionId !== state.revisionId
-      ) {
-        throw new TerminalServiceError(
-          'invalid_target',
-          'Update the shared-container run copy before opening a terminal.',
-        );
-      }
-      await ensureSharedContainerRunCopy(
-        request.worktreeId,
-        reader.store,
-        state.revisionId,
-      );
-      const declared = new Set(run.requiredEnv);
-      const values = (
-        await readSharedContainerRunEnvironment(request.worktreeId)
-      ).filter((entry) => declared.has(entry.key));
-      return spawnTerminalWithEnvironment(
-        request,
-        buildSharedContainerRunEnv(
-          request.worktreeId,
-          Object.fromEntries(values.map((entry) => [entry.key, entry.value])),
-        ),
-      );
-    },
-  );
 }
 
 export async function restoreTerminalForRenderer(
@@ -789,104 +687,35 @@ export async function restoreTerminalForRenderer(
   session: TerminalSession | undefined,
   route?: DaemonTerminalRouteContext,
 ): Promise<TerminalSession> {
-  if (session?.projectId !== SHARED_CONTAINER_VIEWER_PROJECT_ID) {
-    if (session && isCustomBotProject(session.projectId)) {
-      await guardBotEntry(session.projectId, [session.cwd]);
-    }
-    // A live daemon terminal stays there; a persisted one goes where the
-    // eligibility rules send the next terminal.
-    const daemon = workerTerminal.daemonTerminals;
-    if (daemon?.has(request.terminalId))
-      return daemon.reattach(request.terminalId, request.cols, request.rows);
-    if (!workerTerminal.get(request.terminalId)) {
-      if (route?.localWindow) {
-        const restored = await restoreDaemonTerminal(request, route);
-        if (restored) return restored;
-      } else recordDaemonRoute('terminals', 'caller');
-    }
-    return withPrefetchedHistory(request.terminalId, () => {
-      // Adoption can finish while preparation or history prefetch is awaiting.
-      const currentDaemon = workerTerminal.daemonTerminals;
-      if (currentDaemon?.has(request.terminalId))
-        return currentDaemon.reattach(
-          request.terminalId,
-          request.cols,
-          request.rows,
-        );
-      return workerTerminal.restore({
-        terminalId: request.terminalId,
-        cols: request.cols,
-        rows: request.rows,
-      });
-    });
+  if (session && isCustomBotProject(session.projectId)) {
+    await guardBotEntry(session.projectId, [session.cwd]);
   }
-  recordDaemonRoute('terminals', 'shared_container');
-  return withSharedContainerRunLifecycle(
-    session.worktreeId,
-    async (): Promise<TerminalSession> => {
-      if (
-        process.platform !== 'darwin' ||
-        !getFeatureFlagService().isEnabled(
-          CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers.key,
-        ) ||
-        !(await isSharedContainerAccepted(session.worktreeId)) ||
-        !(await isSharedContainerRunAllowed(session.worktreeId))
-      ) {
-        throw new TerminalServiceError(
-          'invalid_target',
-          'Shared-container terminals require run consent.',
-        );
-      }
-      const reader = getSharedContainerReader();
-      const state = await reader.store.get(session.worktreeId);
-      if (state?.status !== 'available' && state?.status !== 'pinned') {
-        throw new TerminalServiceError(
-          'invalid_target',
-          'Shared-container revision is not available.',
-        );
-      }
-      const run = await reader.readRunConfig({
-        containerId: session.worktreeId,
-        revisionId: state.revisionId,
-      });
-      if (!run) {
-        throw new TerminalServiceError(
-          'invalid_target',
-          'This share did not publish run configuration.',
-        );
-      }
-      const runCopy = await getSharedContainerRunCopyState(session.worktreeId);
-      if (
-        runCopy.state === 'committed' &&
-        runCopy.revisionId !== state.revisionId
-      ) {
-        throw new TerminalServiceError(
-          'invalid_target',
-          'Update the shared-container run copy before restoring this terminal.',
-        );
-      }
-      await ensureSharedContainerRunCopy(
-        session.worktreeId,
-        reader.store,
-        state.revisionId,
+  // A live daemon terminal stays there; a persisted one goes where the
+  // eligibility rules send the next terminal.
+  const daemon = workerTerminal.daemonTerminals;
+  if (daemon?.has(request.terminalId))
+    return daemon.reattach(request.terminalId, request.cols, request.rows);
+  if (!workerTerminal.get(request.terminalId)) {
+    if (route?.localWindow) {
+      const restored = await restoreDaemonTerminal(request, route);
+      if (restored) return restored;
+    } else recordDaemonRoute('terminals', 'caller');
+  }
+  return withPrefetchedHistory(request.terminalId, () => {
+    // Adoption can finish while preparation or history prefetch is awaiting.
+    const currentDaemon = workerTerminal.daemonTerminals;
+    if (currentDaemon?.has(request.terminalId))
+      return currentDaemon.reattach(
+        request.terminalId,
+        request.cols,
+        request.rows,
       );
-      const declared = new Set(run.requiredEnv);
-      const values = (
-        await readSharedContainerRunEnvironment(session.worktreeId)
-      ).filter((entry) => declared.has(entry.key));
-      return withPrefetchedHistory(request.terminalId, () =>
-        workerTerminal.restore({
-          terminalId: request.terminalId,
-          cols: request.cols,
-          rows: request.rows,
-          environment: buildSharedContainerRunEnv(
-            session.worktreeId,
-            Object.fromEntries(values.map((entry) => [entry.key, entry.value])),
-          ),
-        }),
-      );
-    },
-  );
+    return workerTerminal.restore({
+      terminalId: request.terminalId,
+      cols: request.cols,
+      rows: request.rows,
+    });
+  });
 }
 
 /**
@@ -1047,8 +876,18 @@ export async function spawnPlacedManagedTerminal(
 ): Promise<TerminalSession> {
   validateManagedSpawnRequest(request);
   const command = managedCommandOf(request);
+  const routing =
+    getDaemonDomainRoute<TerminalDaemonRoute>(DAEMON_DOMAIN_IDS.terminal) ??
+    (await import('../terminal/daemon-terminal-route'));
+  // Wherever this start is placed, what an earlier lost start of the same
+  // chat left in the daemon is killed first, or it is refused (CAN-10139).
+  const key = routing.managedStartKey({
+    projectId: request.projectId,
+    worktreeId: request.worktreeId,
+    ...(command.chatId !== undefined && { chatId: command.chatId }),
+  });
+  await routing.prepareManagedStart(key);
   if (request.cwd === undefined) return spawnManagedTerminal(request);
-  const routing = await import('../terminal/daemon-terminal-route');
   const target = await routing.selectDaemonManagedTerminalTarget({
     projectId: request.projectId,
     worktreeId: request.worktreeId,
@@ -1068,37 +907,39 @@ export async function spawnPlacedManagedTerminal(
       request.projectId,
       request.worktreeId,
       () =>
-        routing.getDaemonTerminals().create({
-          projectId: request.projectId,
-          worktreeId: request.worktreeId,
-          scope: target.scope,
-          cwdRootId: target.cwdRootId,
-          cwdRelativePath: '',
-          cwd: target.rootPath,
-          shell: {
-            shell: command.executable,
-            args: command.args,
-            shellBasename: path.basename(command.executable),
-          },
-          environment: desktopManagedTerminalEnvironmentFor(
-            request.projectId,
-            request.worktreeId,
-            command,
-          ),
-          cols: request.cols,
-          rows: request.rows,
-          managed: {
-            kind: command.kind,
-            title: command.title,
-            ...(command.focusOnSpawn !== undefined && {
-              focusOnSpawn: command.focusOnSpawn,
-            }),
-            ...(command.chatId !== undefined && { chatId: command.chatId }),
-            ...(command.sessionKey !== undefined && {
-              sessionKey: command.sessionKey,
-            }),
-          },
-        }),
+        routing.trackManagedDaemonStart(key, () =>
+          routing.getDaemonTerminals().create({
+            projectId: request.projectId,
+            worktreeId: request.worktreeId,
+            scope: target.scope,
+            cwdRootId: target.cwdRootId,
+            cwdRelativePath: '',
+            cwd: target.rootPath,
+            shell: {
+              shell: command.executable,
+              args: command.args,
+              shellBasename: path.basename(command.executable),
+            },
+            environment: desktopManagedTerminalEnvironmentFor(
+              request.projectId,
+              request.worktreeId,
+              command,
+            ),
+            cols: request.cols,
+            rows: request.rows,
+            managed: {
+              kind: command.kind,
+              title: command.title,
+              ...(command.focusOnSpawn !== undefined && {
+                focusOnSpawn: command.focusOnSpawn,
+              }),
+              ...(command.chatId !== undefined && { chatId: command.chatId }),
+              ...(command.sessionKey !== undefined && {
+                sessionKey: command.sessionKey,
+              }),
+            },
+          }),
+        ),
     );
     routing.noteDaemonTerminalServed();
     return managed;

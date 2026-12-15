@@ -8,7 +8,7 @@ import {
   CodexSpeedUnsupportedError,
   readCodexSpeedRecord,
 } from '@canopy/execution-engine/lib/codex-speed';
-import { assertAutoRoutingCodexSpeed } from '../codex/speed-policy';
+import { assertAutoRoutingCodexSpeed } from '@canopy/core-runtime/node/agent/providers/codex';
 
 /*
  * What another device's controller may change in a chat's settings here
@@ -97,7 +97,7 @@ export const REMOTE_SPEED_PROVIDER_REFUSAL =
 export const REMOTE_PLAN_APPROVAL_REFUSAL =
   'Approve this plan on the computer running the chat.';
 
-export const REMOTE_READ_ONLY_CHAT_REFUSAL = 'This chat is read-only.';
+export { REMOTE_READ_ONLY_CHAT_REFUSAL } from '@canopy/core-runtime/node/chat/host/remote/refusals';
 
 /**
  * A remote controller's approving resolution is refused for a plan that

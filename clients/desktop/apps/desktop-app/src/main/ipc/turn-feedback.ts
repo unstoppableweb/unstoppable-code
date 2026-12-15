@@ -9,43 +9,62 @@ import {
   type TurnFeedbackRateRequestIpc,
   type TurnFeedbackRateResponse,
 } from '@canopy/desktop-shared/types';
-import { isTurnFeedbackRating } from '@canopy/protocol/turn-feedback';
 import {
-  clearTurnFeedback,
-  listTurnFeedback,
-  rateTurnFeedback,
-  submitTurnFeedbackDetail,
-} from '../feedback/turn-feedback-client';
+  CoreFeedbackTurnDeleteParamsSchema,
+  CoreFeedbackTurnListParamsSchema,
+  CoreFeedbackTurnRateParamsSchema,
+  CoreFeedbackTurnUpdateParamsSchema,
+  FEEDBACK_GRANTS,
+  type CORE_FEEDBACK_INSTRUCTION_DEFINITIONS,
+  type CORE_FEEDBACK_QUERY_DEFINITIONS,
+} from '@canopy/protocol/canopy-core/core';
+import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import type { CanopyDispatcher } from '@canopy/core-runtime';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { registerIpcHandler } from './register';
 
+/** The `core.feedback.*` slice of the desktop dispatcher. */
+export type FeedbackDispatcher = Pick<
+  CanopyDispatcher<
+    typeof CORE_FEEDBACK_QUERY_DEFINITIONS,
+    typeof CORE_FEEDBACK_INSTRUCTION_DEFINITIONS
+  >,
+  'query' | 'instruction'
+>;
+
 /**
- * Turn-level thumbs up/down IPC (CAN-1521).
- *
- * Every handler **resolves and never rejects**, following the
- * `orgMemoryFeedbackSubmit` precedent. A rating is a lightweight, low-stakes
- * gesture; a rejected `invoke()` would surface as an unhandled renderer error
- * for something the user should never have to think about. Unreachable-server
- * cases come back as `{ recorded: false, queued: true }` instead.
- *
- * Note the ids here are deliberately NOT run through `validateId`: the
- * renderer's `msg-{n}-{epochMs}` and chat ids do not all match the
- * `/^[a-z0-9][a-z0-9-]*$/` contract, and rejecting on shape would silently
- * disable feedback for whole surfaces. The server re-validates and bounds them.
+ * The feedback IPC caller: the desktop user with only the feedback grants,
+ * which the IPC window caller's grants lack.
  */
-export function registerTurnFeedbackHandlers(): void {
+export const FEEDBACK_IPC_CALLER: CanopyCallerDescriptor = {
+  principalId: 'local-desktop-user',
+  clientInstanceId: 'desktop-ipc:feedback',
+  authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+  interfaceKind: 'desktop',
+  grants: [FEEDBACK_GRANTS.read, FEEDBACK_GRANTS.write],
+};
+
+/**
+ * Turn-level thumbs up/down IPC (CAN-1521), projected over `core.feedback.*`
+ * (CAN-4171 B3a). Every handler resolves and never rejects, following the
+ * `orgMemoryFeedbackSubmit` precedent: a refused or malformed call comes back
+ * as the "nothing happened" result, and unreachable-server cases as
+ * `{ recorded: false, queued: true }`. Ids are bounded by the contract, not by
+ * `validateId`: renderer message ids such as `msg-{n}-{epochMs}` don't match it.
+ */
+export function registerTurnFeedbackHandlers(
+  dispatcher: FeedbackDispatcher,
+): void {
+  const options = { caller: FEEDBACK_IPC_CALLER };
+
   registerIpcHandler<[TurnFeedbackRateRequestIpc], TurnFeedbackRateResponse>(
     IPC_CHANNELS.turnFeedbackRate,
     async (_event, request) => {
-      if (
-        typeof request?.clientUserMessageId !== 'string' ||
-        request.clientUserMessageId.length === 0 ||
-        typeof request.clientChatId !== 'string' ||
-        request.clientChatId.length === 0 ||
-        !isTurnFeedbackRating(request.rating)
-      ) {
-        return { recorded: false, queued: false };
-      }
-      return rateTurnFeedback(request);
+      const params = CoreFeedbackTurnRateParamsSchema.safeParse(request);
+      if (!params.success) return { recorded: false, queued: false };
+      return dispatcher
+        .instruction('core.feedback.turn.rate', params.data, options)
+        .catch(() => ({ recorded: false, queued: false }));
     },
   );
 
@@ -53,39 +72,45 @@ export function registerTurnFeedbackHandlers(): void {
     [TurnFeedbackDetailRequestIpc],
     TurnFeedbackDetailResponse
   >(IPC_CHANNELS.turnFeedbackDetail, async (_event, request) => {
-    if (
-      typeof request?.clientUserMessageId !== 'string' ||
-      request.clientUserMessageId.length === 0 ||
-      (request.reason === undefined && request.comment === undefined)
-    ) {
-      return { recorded: false, queued: false };
-    }
-    return submitTurnFeedbackDetail(request);
+    const params = CoreFeedbackTurnUpdateParamsSchema.safeParse(request);
+    if (!params.success) return { recorded: false, queued: false };
+    return dispatcher
+      .instruction('core.feedback.turn.update', params.data, options)
+      .catch(() => ({ recorded: false, queued: false }));
   });
 
   registerIpcHandler<[TurnFeedbackClearRequest], TurnFeedbackClearResponse>(
     IPC_CHANNELS.turnFeedbackClear,
     async (_event, request) => {
-      if (
-        typeof request?.clientUserMessageId !== 'string' ||
-        request.clientUserMessageId.length === 0
-      ) {
-        return { cleared: false };
-      }
-      return clearTurnFeedback(request);
+      const params = CoreFeedbackTurnDeleteParamsSchema.safeParse(request);
+      if (!params.success) return { cleared: false };
+      return dispatcher
+        .instruction('core.feedback.turn.delete', params.data, options)
+        .catch(() => ({ cleared: false }));
     },
   );
 
   registerIpcHandler<[TurnFeedbackListRequest], TurnFeedbackListResponseIpc>(
     IPC_CHANNELS.turnFeedbackList,
     async (_event, request) => {
-      if (
-        typeof request?.clientChatId !== 'string' ||
-        request.clientChatId.length === 0
-      ) {
+      const params = CoreFeedbackTurnListParamsSchema.safeParse(request);
+      if (!params.success) return { feedback: [] };
+      try {
+        const { feedback } = await dispatcher.query(
+          'core.feedback.turn.list',
+          params.data,
+          options,
+        );
+        // A queued rating has no hosted id yet; the IPC shape spells that ''.
+        return {
+          feedback: feedback.map((row) => ({
+            ...row,
+            feedbackId: row.feedbackId ?? '',
+          })),
+        };
+      } catch {
         return { feedback: [] };
       }
-      return listTurnFeedback(request);
     },
   );
 }

@@ -7,6 +7,9 @@ export function hasNonRecordInternalState(value: unknown): boolean {
     types.isDate(value) ||
     types.isMap(value) ||
     types.isSet(value) ||
+    types.isMapIterator(value) ||
+    types.isSetIterator(value) ||
+    types.isGeneratorObject(value) ||
     types.isWeakMap(value) ||
     types.isWeakSet(value) ||
     types.isRegExp(value) ||

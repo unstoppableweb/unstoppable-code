@@ -4,7 +4,7 @@ import { CHAT_UNIT_LABEL } from '@canopy/protocol';
 import { ChatIcon } from '@canopy/ui-shared/icons';
 import { useBrowserStore } from '@/stores/browserStore';
 import { stageBrowserConsoleEntry } from '@/lib/browserChatStaging';
-import { Button, SegmentedControl, Tooltip } from '@canopy/ui-shared';
+import { Button, SegmentedControl } from '@canopy/ui-shared';
 import { Surface } from '@canopy/ui-shared/components';
 
 interface BrowserConsolePanelProps {
@@ -69,16 +69,14 @@ export function BrowserConsolePanel({
             ]}
           />
           <div className="flex-1" />
-          <Tooltip label="Clear console">
-            <Button
-              variant="ghost"
-              size="compact"
-              onClick={(): void => clearConsole(browserId)}
-              aria-label="Clear console"
-            >
-              Clear
-            </Button>
-          </Tooltip>
+          <Button
+            variant="ghost"
+            size="compact"
+            onClick={(): void => clearConsole(browserId)}
+            aria-label="Clear console"
+          >
+            Clear
+          </Button>
         </div>
       </Surface>
       <div className="min-h-0 flex-1 overflow-auto font-mono text-2xs">

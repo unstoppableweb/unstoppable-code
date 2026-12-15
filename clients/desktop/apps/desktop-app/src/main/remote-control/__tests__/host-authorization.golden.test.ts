@@ -8,6 +8,8 @@
  * and the Orchestrator's tool routing holds such a turn to its read-only
  * tools, never replays it, and leaves the owner's own next turn unrestricted.
  */
+import type { LiveShareHostShare } from '@canopy/protocol/canopy-core';
+import * as liveShare from './live-share-harness';
 import {
   WorkflowWebhookAuthority,
   WorkflowWebhookStore,
@@ -17,6 +19,13 @@ import {
   type WorkflowWebhookHostPorts,
   type WorkflowWebhookHostStart,
 } from '@canopy/core-runtime/node/pipeline/workflow-webhooks';
+import type * as CodexMarketplaceService from '../../plugins/codex-marketplace-service';
+import type * as PluginCatalogStore from '../../plugins/plugin-catalog-store';
+import type { CodexAdminRequestOptions } from '@canopy/execution-engine/node/codex-runtime';
+import type * as PreferencesStore from '../../lib/preferences-store';
+import type * as CodexConnection from '@canopy/execution-engine/node/codex-runtime/connection';
+import type { CodexAppServerLateResponse } from '@canopy/execution-engine/node/codex-runtime/connection';
+import { DEFAULT_PREFERENCES } from '@canopy/core-runtime/node/preferences/domain/defaults';
 import type { Pipeline } from '@canopy/pipeline-interop/document';
 import type {
   WorkflowWebhookBindingConfig,
@@ -211,13 +220,16 @@ import {
 } from '../../mcp/remote-sign-in';
 import { setVoiceCallServed } from '../../voice-call/gate';
 import type { WebContents } from 'electron';
+import type * as SuggestedBotsIpc from '../../ipc/organization-suggested-bots';
 import { ownerFor } from '../../ipc/voice-call';
 import { interceptWebContentsSends } from '../../lib/web-contents-send';
 import {
   APP_ADVISOR_PROJECT_ID,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
   STANDALONE_CHAT_PROJECT_ID,
   type BotId,
 } from '@canopy/protocol/chat-targets';
+import { RETIRED_PLAN_CHAT_MESSAGE } from '@canopy/protocol/retired-chat-scopes';
 import { mergeAgentModelConfig } from '@canopy/execution-engine/lib/codex-speed';
 import {
   HOSTED_CHAT_COMMAND_REFUSAL,
@@ -231,6 +243,7 @@ import {
   type HostedSlackRoutingMessage,
 } from '../host/hosted-chat-dispatch';
 import { RemoteUploadStore } from '../host/uploads';
+import type { ControllerBotIdentityRead } from '../host/controller-bot-identity';
 import {
   AMBIENT_TURN_TOOL_REFUSAL,
   ambientTurnClaudeToolRefusal,
@@ -242,6 +255,7 @@ import {
   SLACK_BOT_ROUTING_MIN_SCORE,
   chooseSlackAgent,
   matchBotByName,
+  matchSlackAgentByName,
   type SlackAgentChoice,
   type SlackAgentRoutingDeps,
   type SlackRoutingBot,
@@ -289,7 +303,7 @@ import type {
   McpQuestion,
   McpQuestionAnswer,
 } from '@canopy/desktop-shared/types';
-import type * as ApprovalBrokerModule from '../../approvals/approval-broker';
+import { sharedApprovalDaemon } from '../../__tests__/helpers/in-memory-approval-daemon';
 import type * as PendingApprovalsModule from '../../approvals/pending-approvals';
 import type * as PromptBridgeModule from '../../approvals/prompt-bridge';
 import type * as ChatWaitsModule from '../../chat-waits/desktop-chat-waits';
@@ -548,6 +562,10 @@ interface HostOptions {
   invokeResult?: unknown;
   /** A reply per channel; takes precedence over `invokeResult`. */
   invokeResultFor?: (channel: string) => unknown;
+  /** A chat's Bot for a phone's `chat:get-state`, as the registry reads it. */
+  chatBotIdentity?: ControllerBotIdentityRead;
+  /** The Orchestrator's Primary chat ID for a phone's `bots:list`. */
+  orchestratorPrimaryChatId?: () => Promise<string | null>;
   /** A rejection per channel, as a bridge passes a handler's error. */
   invokeRejectFor?: (channel: string) => Error | undefined;
   /** Holds each hosted `chat:command` dispatch until it settles. */
@@ -917,6 +935,12 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
   const relayRevocations: string[] = [];
   const service = new RemoteControlService({
     store,
+    ...(options.chatBotIdentity
+      ? { chatBotIdentity: options.chatBotIdentity }
+      : {}),
+    ...(options.orchestratorPrimaryChatId
+      ? { orchestratorPrimaryChatId: options.orchestratorPrimaryChatId }
+      : {}),
     createRelay: (relay: RemoteRelayFactoryOptions): RemoteRelay =>
       new Endpoint(hub, relay.deviceInfo(), relay.onStatusChange),
     prepareRelayRevocation: () => {
@@ -1668,6 +1692,20 @@ describe('controller profiles', () => {
           ],
         ],
         [IPC_CHANNELS.botsShareStop, [{ botId }]],
+        // CAN-10030: fixing sends instruction lines to the helper model.
+        [
+          IPC_CHANNELS.botsShareFixLines,
+          [{ requestId: 'remote-fix', botId, lines: [1] }],
+        ],
+        // CAN-9946: generating an avatar runs this computer's helper model.
+        [
+          IPC_CHANNELS.botsGenerateAvatar,
+          [{ requestId: 'remote-avatar', description: 'a robot' }],
+        ],
+        [
+          IPC_CHANNELS.botsGenerateAvatarCancel,
+          [{ requestId: 'remote-avatar' }],
+        ],
         // CAN-9527: adding a shared Bot creates a Bot on this computer.
         [
           IPC_CHANNELS.botsShareInspectImport,
@@ -5784,6 +5822,87 @@ describe('browser controller channels', () => {
     expect(host.bridge.invokeArgs).toEqual([[chat], [task]]);
   });
 
+  it('advertises root-relative files to a paired browser (CAN-8398 R-a)', async () => {
+    const hub = new Hub();
+    const browser = addController(hub, 'browser');
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(browser, 'browser')] },
+    });
+    const { rpc } = await control(host, browser);
+    const answer = await hello(rpc, {
+      version: VERSION,
+      controller: { kind: 'browser', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    // R-a2: and it resolves a mention named that way on a send.
+    expect(answer.features).toMatchObject({
+      rootRelativeFiles: true,
+      rootRelativeReferences: true,
+    });
+  });
+
+  // CAN-8398 R-a: a browser names a file by its root and a path inside it,
+  // without the computer's path. Every restricted kind still needs a
+  // workspace target, and a read that names neither stays refused.
+  it('admits a scoped read that names only its file, never one without a workspace target', async () => {
+    const hub = new Hub();
+    const root = generateDeviceKeyPair();
+    const browser = addController(hub, 'browser');
+    const phone = addController(hub, 'mobile');
+    const host = await createHost(hub, {
+      settings: {
+        pairedControllers: [
+          pinned(browser, 'browser'),
+          pinned(phone, 'mobile'),
+          {
+            deviceId: root.deviceId,
+            name: 'Agents',
+            platform: 'linux',
+            kind: 'hosted',
+            publicKey: root.publicKey,
+            pairedAt: new Date(0).toISOString(),
+          },
+        ],
+      },
+    });
+    const fromBrowser = await control(host, browser);
+    await hello(fromBrowser.rpc, {
+      version: VERSION,
+      controller: { kind: 'browser', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    const fromPhone = await control(host, phone);
+    await hello(fromPhone.rpc, {
+      version: VERSION,
+      controller: { kind: 'mobile', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    const child = addController(hub, 'hosted');
+    const hosted = await control(
+      host,
+      child,
+      delegate(root, child.identity.publicKey, Date.now() + 60_000),
+    );
+    await hello(hosted.rpc);
+
+    const channel = IPC_CHANNELS.fileReadContent;
+    const workspaceTarget = { projectId: 'project', worktreeId: 'worktree' };
+    const file = { fileRootId: 'repo', relativePath: 'src/report.md' };
+    const fileOnly = { workspaceTarget, file };
+    expect(await invokeCodeWith(fromBrowser.rpc, channel, [fileOnly])).toBe(
+      'ok',
+    );
+    expect(host.bridge.invokeArgs).toEqual([[fileOnly]]);
+    for (const rpc of [fromBrowser.rpc, fromPhone.rpc, hosted.rpc]) {
+      for (const request of [
+        { workspaceTarget },
+        { file },
+        { workspaceTarget, file: { ...file, absolutePath: '/etc/hosts' } },
+      ])
+        expect(await invokeCodeWith(rpc, channel, [request])).toBe(
+          'remote_channel_unavailable',
+        );
+    }
+    expect(host.bridge.invokeArgs).toEqual([[fileOnly]]);
+  });
+
   it("advertises an agent's Slack interest terms to a paired browser, by the agent and a term's text only, never to a phone (CAN-9847)", async () => {
     const hub = new Hub();
     const browser = addController(hub, 'browser');
@@ -6541,11 +6660,14 @@ describe('browser controller channels', () => {
     expect(ended).toEqual([{ reason: 'disconnected' }]);
   });
 
-  it('announces Bots and serves the Bot registry read and Bot archive to desktops and browsers only (CAN-7400, CAN-8299)', async () => {
+  it('announces Bots and serves Bot archive to desktops and browsers only, and the Bot registry read to phones too (CAN-7400, CAN-8299)', async () => {
     // A controller names a custom Bot only after the host announces Bots,
     // and reads the visible Bots first. Bot chats themselves use the
     // Orchestrator channels and the host's own Bot admission. Archive,
     // Unarchive and the running archive follow `botsArchive` (CAN-8299).
+    // A phone reads only the Orchestrator's Primary chat ID, which its Home
+    // opens: the host answers it without the registry handler, so the phone
+    // sees no custom Bot and starts no Primary repair.
     const channel = IPC_CHANNELS.botsList;
     expect(channel).toBe('bots:list');
     const archiveChannels = [
@@ -6561,16 +6683,20 @@ describe('browser controller channels', () => {
     for (const each of [channel, ...archiveChannels]) {
       expect(getRemoteChannelDisposition(each)).toBe('tunnel');
       expect(BROWSER_CONTROLLER_CHANNELS).toContain(each);
-      expect(MOBILE_CONTROLLER_CHANNELS).not.toContain(each);
       expect(HOSTED_CONTROLLER_CHANNELS).not.toContain(each);
       expect(ONE_WINDOW_CONTROLLER_CHANNELS).not.toContain(each);
     }
+    expect(MOBILE_CONTROLLER_CHANNELS).toContain(channel);
+    for (const each of archiveChannels)
+      expect(MOBILE_CONTROLLER_CHANNELS).not.toContain(each);
     const hub = new Hub();
     const root = generateDeviceKeyPair();
     const browser = addController(hub, 'browser');
     const phone = addController(hub, 'mobile');
     const desktop = addController(hub, 'desktop');
+    let primaryChatId: string | null = 'primary-1';
     const host = await createHost(hub, {
+      orchestratorPrimaryChatId: () => Promise.resolve(primaryChatId),
       settings: {
         pairedControllers: [
           pinned(browser, 'browser'),
@@ -6594,7 +6720,17 @@ describe('browser controller channels', () => {
     });
     expect(phoneHello.features).not.toHaveProperty('bots');
     expect(phoneHello.features).not.toHaveProperty('botsArchive');
-    for (const each of [channel, ...archiveChannels])
+    const phoneList = (): Promise<unknown> =>
+      fromPhone.rpc.request(REMOTE_METHODS.invoke, { channel, args: [] });
+    expect(await phoneList()).toEqual({
+      bots: [{ botId: 'app_advisor', primaryChatId: 'primary-1' }],
+    });
+    // Bots off: the host names no Primary.
+    primaryChatId = null;
+    expect(await phoneList()).toEqual({
+      bots: [{ botId: 'app_advisor', primaryChatId: null }],
+    });
+    for (const each of archiveChannels)
       expect(await invokeCode(fromPhone.rpc, each)).toBe(
         'remote_channel_unavailable',
       );
@@ -6630,6 +6766,215 @@ describe('browser controller channels', () => {
     });
     expect(await invokeCode(fromDesktop.rpc, channel)).toBe('ok');
     expect(host.bridge.invokes).toEqual([channel, ...archiveChannels, channel]);
+  });
+
+  it("serves the organization's suggested Bots to browsers only, with an empty cue (CAN-9877)", async () => {
+    const list = IPC_CHANNELS.organizationSuggestedBotsList;
+    const changed = IPC_CHANNELS.organizationSuggestedBotsChanged;
+    for (const each of [list, changed]) {
+      expect(BROWSER_CONTROLLER_CHANNELS).toContain(each);
+      expect(MOBILE_CONTROLLER_CHANNELS).not.toContain(each);
+      expect(HOSTED_CONTROLLER_CHANNELS).not.toContain(each);
+      expect(ONE_WINDOW_CONTROLLER_CHANNELS).not.toContain(each);
+    }
+    const hub = new Hub();
+    const browser = addController(hub, 'browser');
+    const phone = addController(hub, 'mobile');
+    const desktop = addController(hub, 'desktop');
+    const host = await createHost(hub, {
+      settings: {
+        pairedControllers: [
+          pinned(browser, 'browser'),
+          pinned(phone, 'mobile'),
+          pinned(desktop),
+        ],
+      },
+    });
+    const request = {
+      organizationId: 'org-1',
+      expectedAccountId: 'account-1',
+    };
+    const fromPhone = await control(host, phone);
+    const phoneHello = await hello(fromPhone.rpc, {
+      version: VERSION,
+      controller: { kind: 'mobile', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    const fromDesktop = await control(host, desktop);
+    for (const [features, rpc] of [
+      [phoneHello.features, fromPhone.rpc],
+      [(await hello(fromDesktop.rpc)).features, fromDesktop.rpc],
+    ] as const) {
+      expect(features).not.toHaveProperty('suggestedBots');
+      expect(await invokeCodeWith(rpc, list, [request])).toBe(
+        'remote_channel_unavailable',
+      );
+    }
+    const fromBrowser = await control(host, browser);
+    const browserHello = await hello(fromBrowser.rpc, {
+      version: VERSION,
+      controller: { kind: 'browser', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    expect(browserHello.features).toMatchObject({ suggestedBots: true });
+    // Exactly the organization and the account, or it never reaches the host.
+    for (const args of [
+      [],
+      [{ organizationId: 'org-1' }],
+      [{ ...request, hidden: true }],
+      [request, request],
+    ])
+      expect(await invokeCodeWith(fromBrowser.rpc, list, args)).toBe(
+        'remote_arguments_refused',
+      );
+    expect(host.bridge.invokes).toEqual([]);
+    expect(await invokeCodeWith(fromBrowser.rpc, list, [request])).toBe('ok');
+    // This computer's windows get the whole view; a browser gets a cue, and
+    // no other controller hears of it.
+    host.mainPush(changed, [
+      {
+        accountId: 'account-1',
+        organizationId: 'org-1',
+        hiddenBotIds: ['hidden-bot'],
+        bots: [{ botId: 'bot-1', name: 'Notes', description: 'Private' }],
+      },
+    ]);
+    // A later push all of them hear, so silence about the first one is proven.
+    host.mainPush(IPC_CHANNELS.preferencesChanged, [{}]);
+    const channelsOf = (controller: Controller): unknown[] =>
+      controller.pushPayloads.map(
+        (payload) => (payload as { channel: string }).channel,
+      );
+    await until(() =>
+      [browser, desktop, phone].every((controller) =>
+        channelsOf(controller).includes(IPC_CHANNELS.preferencesChanged),
+      ),
+    );
+    expect(browser.pushPayloads[0]).toEqual({ channel: changed, args: [] });
+    expect(channelsOf(desktop)).not.toContain(changed);
+    expect(channelsOf(phone)).not.toContain(changed);
+  });
+
+  it('answers a remote caller ids and names for its own account only, and never a failure (CAN-9877)', async () => {
+    const DESIGN = '00000000-0000-4000-8000-00000000e001';
+    const NOTES = '00000000-0000-4000-8000-00000000e002';
+    const DOCS = '00000000-0000-4000-8000-00000000e003';
+    let account = 'account-1';
+    let labs = true;
+    let read = (): Promise<unknown> =>
+      Promise.resolve({
+        kind: 'ok',
+        value: {
+          revision: 3,
+          suggestedBots: {
+            items: [DESIGN, NOTES, DOCS].map((botId) => ({
+              ref: { kind: 'suggestedBot', botId },
+              name: `Bot ${botId.slice(-1)}`,
+              description: 'Only for the desktop',
+              contentHash: 'a'.repeat(64),
+            })),
+            hiddenBotIds: [DESIGN],
+          },
+        },
+      });
+    const asked: string[] = [];
+    const sent: unknown[] = [];
+    const mocks: Record<string, () => object> = {
+      '../../ipc/register': () => ({
+        registerIpcHandler: (_channel: string, handler: unknown) =>
+          handlers.push(handler as (typeof handlers)[number]),
+      }),
+      '../../remote-control/host/bridge-window': () => ({
+        isRemoteBridgeSender: (sender: { id: number }) => sender.id === 7,
+      }),
+      '../../bots/gate': () => ({ isBotsExperimentEnabled: () => labs }),
+      '../../bots/share/main-bot-share-import': () => ({
+        listCloudBotIdsHere: () => Promise.resolve([NOTES]),
+      }),
+      // The window here scopes to Personal: the browser names its own.
+      '../../lib/workspace-context-service': () => ({
+        getWorkspaceScopingContext: () => ({ kind: 'personal' }),
+      }),
+      '../../lib/web-contents-send': () => ({
+        sendToWebContents: (...args: unknown[]) => sent.push(args),
+      }),
+      '../../lib/canopy-cloud-account-store': () => ({
+        readCanopyCloudAccountWithStatus: () =>
+          Promise.resolve({
+            status: 'ok',
+            entry: { account: { id: account } },
+          }),
+      }),
+      '../../organization-capabilities/web-core-calls': () => ({
+        createWebCoreOrganizationCapabilityCalls: () => ({
+          organizationDefaults: (organizationId: string) => {
+            asked.push(organizationId);
+            return read();
+          },
+        }),
+      }),
+    };
+    const handlers: ((
+      event: { sender: { id: number } },
+      request?: unknown,
+    ) => Promise<unknown>)[] = [];
+    jest.isolateModules(() => {
+      for (const [path, factory] of Object.entries(mocks))
+        jest.doMock(path, factory);
+      jest
+        .requireActual<
+          typeof SuggestedBotsIpc
+        >('../../ipc/organization-suggested-bots')
+        .registerOrganizationSuggestedBotsHandlers();
+    });
+    // The host loads the copies on its first read, so the mocks stay until
+    // the end of this test.
+    cleanups.push(() => {
+      for (const path of Object.keys(mocks)) jest.dontMock(path);
+      return Promise.resolve();
+    });
+    const [handler] = handlers;
+    const fromBrowser = async (
+      request: unknown = {
+        organizationId: 'org-9',
+        expectedAccountId: 'account-1',
+      },
+    ): Promise<unknown> => handler({ sender: { id: 7 } }, request);
+    const none = { bots: [] };
+    // Not the hidden one, not the one added here, and nothing but the row.
+    const docs = { bots: [{ botId: DOCS, name: 'Bot 3' }] };
+    expect(await fromBrowser()).toEqual(docs);
+    expect(asked).toEqual(['org-9']);
+    // Read again every time, and never a broadcast that would cue another.
+    expect(await fromBrowser()).toEqual(docs);
+    expect(asked).toHaveLength(2);
+    expect(sent).toEqual([]);
+    // This computer's own window still gets its own (here Personal) view.
+    expect(await handler({ sender: { id: 1 } })).toMatchObject({
+      organizationId: null,
+      bots: [],
+      hiddenBotIds: [],
+    });
+    expect(
+      await fromBrowser({
+        organizationId: 'org-9',
+        expectedAccountId: 'account-2',
+      }),
+    ).toEqual(none);
+    expect(asked).toHaveLength(2);
+    labs = false;
+    expect(await fromBrowser()).toEqual(none);
+    labs = true;
+    // The account changes while the list is read: the answer is dropped.
+    const served = read;
+    read = (): Promise<unknown> => {
+      account = 'account-2';
+      return served();
+    };
+    expect(await fromBrowser()).toEqual(none);
+    account = 'account-1';
+    read = (): Promise<unknown> =>
+      Promise.reject(new Error('token abc refused at /internal'));
+    expect(await fromBrowser()).toEqual(none);
+    await expect(fromBrowser({ organizationId: 'org-9' })).rejects.toThrow();
   });
 
   it('announces Linux phone calls and refuses signaling when the phone flag turns off (CAN-8627)', async () => {
@@ -6674,6 +7019,7 @@ describe('browser controller channels', () => {
       const owner = {
         controllerDeviceId: phone.identity.deviceId,
         bridgeId: 1,
+        greets: true,
         isAuthorized: (): boolean => true,
         push: unexpected,
         onGone: unexpected,
@@ -6800,6 +7146,17 @@ describe('browser controller channels', () => {
         expect(await invokeCode(rpc, IPC_CHANNELS.voiceCallLocal)).toBe(
           'remote_channel_unavailable',
         );
+      // Read aloud serves this computer's own windows only: no controller
+      // starts a read, which a paid voice bills.
+      for (const channel of [
+        IPC_CHANNELS.voiceReadAloud,
+        IPC_CHANNELS.voiceReadAloudEvent,
+      ])
+        expect(getRemoteChannelDisposition(channel)).toBe('local');
+      for (const rpc of [fromPhone.rpc, fromBrowser.rpc, fromDesktop.rpc])
+        expect(await invokeCode(rpc, IPC_CHANNELS.voiceReadAloud)).toBe(
+          'remote_channel_unavailable',
+        );
       expect(host.bridge.invokes).toEqual([
         IPC_CHANNELS.voiceCallSignal,
         IPC_CHANNELS.voiceCallSignal,
@@ -6833,9 +7190,12 @@ describe('browser controller channels', () => {
       state: 'listening',
     } as const;
     try {
-      ownerFor(sender as unknown as WebContents, 'browser-1', () => true).push(
-        event,
-      );
+      ownerFor(
+        sender as unknown as WebContents,
+        'browser-1',
+        () => true,
+        false,
+      ).push(event);
     } finally {
       stop();
     }
@@ -11962,6 +12322,32 @@ describe('hosted delegation', () => {
     expect(canCommit?.()).toBe(false);
   });
 
+  it.each([send, answer])(
+    'refuses hosted %j in retired plan chats before preparing the turn',
+    async (command) => {
+      const { host, request } = await delegatedSession();
+      host.hostedChat.tabs.set('chat-1', DEFAULT_MODEL);
+      host.hostedChat.questions.set('question-1', {
+        requestId: 'question-1',
+        chatId: 'chat-1',
+        questions: [
+          { question: 'Which branch?', options: ['main', 'develop'] },
+        ],
+      });
+      await expect(
+        request('chat:command', [
+          { ...envelope(command), projectId: PLAN_EXPLORE_CHAT_PROJECT_ID },
+        ]),
+      ).resolves.toMatchObject({
+        outcome: 'rejected',
+        revision: 0,
+        reason: RETIRED_PLAN_CHAT_MESSAGE,
+      });
+      expect(host.hostedChat.dispatched).toEqual([]);
+      expect(host.hostedChat.answers).toEqual([]);
+    },
+  );
+
   it("refuses to commit a hosted controller's send that is in flight when its session ends, pairing kept (CAN-7872)", async () => {
     let release = (): void => undefined;
     const inFlight = new Promise<void>((resolve) => {
@@ -12933,6 +13319,8 @@ describe('hosted delegation', () => {
       bots: readonly SlackRoutingBot[],
       scores: ReadonlyMap<BotId, number> | null = new Map(),
       unavailable: ReadonlySet<BotId> = new Set(),
+      // The Orchestrator's stored name, as the registry holds it (CAN-10062).
+      orchestratorName: string | null = 'Orchestrator',
     ): {
       route: (
         chatId: string,
@@ -12948,6 +13336,7 @@ describe('hosted delegation', () => {
       const scored: string[] = [];
       const deps: SlackAgentRoutingDeps = {
         bots: () => Promise.resolve(bots),
+        orchestratorName: () => Promise.resolve(orchestratorName),
         threadAgent: (chatId) => Promise.resolve(threads.get(chatId) ?? null),
         recordThreadAgent: (chatId, botId) => {
           threads.set(chatId, botId);
@@ -13131,6 +13520,61 @@ describe('hosted delegation', () => {
     });
     expect(none.scored).toEqual([]);
     expect(none.threads.size).toBe(0);
+
+    // CAN-10062: when no custom Bot is named, a whole name of the
+    // Orchestrator's that addresses it routes there with no model call: the
+    // person's name for it, and "Orchestrator" always.
+    const renamed = routing(
+      [design],
+      new Map([[DESIGN_BOT, 90]]),
+      new Set(),
+      'Jarvis',
+    );
+    expect(await renamed.route('thread-o1', 'Jarvis, sum up the week')).toEqual(
+      { botId: 'app_advisor', reason: 'name' },
+    );
+    expect(
+      await renamed.route('thread-o2', 'orchestrator: sum up the week'),
+    ).toEqual({ botId: 'app_advisor', reason: 'name' });
+    expect(renamed.scored).toEqual([]);
+    // A custom Bot it names still wins.
+    expect(
+      await renamed.route('thread-o3', 'Jarvis, have design mock it'),
+    ).toEqual({ botId: DESIGN_BOT, reason: 'name' });
+    // Addressing it moves that Bot's thread to it.
+    expect(await renamed.route('thread-o3', 'Jarvis, take this over')).toEqual({
+      botId: 'app_advisor',
+      reason: 'name',
+    });
+    // In passing it names nothing: the helper scores.
+    expect(
+      await renamed.route('thread-o4', 'the orchestrator digest looks off'),
+    ).toEqual({ botId: DESIGN_BOT, reason: 'triage' });
+    // A custom Bot whose name is one of the Orchestrator's never routes by
+    // name: the Orchestrator keeps it.
+    expect(
+      matchSlackAgentByName(
+        'orchestrator, hi',
+        [{ botId: REVIEW_BOT, name: 'Orchestrator', description: null }],
+        ['Jarvis', 'Orchestrator'],
+      ),
+    ).toEqual({ kind: 'match', botId: 'app_advisor', addressed: true });
+    // Nor by a word of its name that is one of them ("Orchestrator 2",
+    // "Jarvis Design"); its other words and whole name still route.
+    const near: readonly SlackRoutingBot[] = [
+      { botId: REVIEW_BOT, name: 'Orchestrator 2', description: null },
+      { botId: DESIGN_BOT, name: 'Jarvis Design', description: null },
+    ];
+    for (const text of ['orchestrator, check the build', 'Jarvis, look'])
+      expect(
+        matchSlackAgentByName(text, near, ['Jarvis', 'Orchestrator']),
+      ).toEqual({ kind: 'match', botId: 'app_advisor', addressed: true });
+    expect(
+      matchSlackAgentByName('jarvis design, mock it', near, [
+        'Jarvis',
+        'Orchestrator',
+      ]),
+    ).toEqual({ kind: 'match', botId: DESIGN_BOT, addressed: true });
 
     // An ambient message is never routed by its text and never moves a
     // thread: a teammate naming a Bot doesn't choose the agent the owner's
@@ -16891,6 +17335,23 @@ describe("a paired window's delegated agent transcript reads (CAN-9185)", () => 
       getChatStateService: (): typeof chatState => chatState,
     }));
     jest.doMock('../../agents/delegation/service', () => delegationService);
+    // No core-daemon runs in this unit test; PR 7.11d fails delegation reads
+    // closed on daemon outages instead of falling back in process, so delegate
+    // these two read helpers to the test's in-process readers while exercising
+    // the paired-window authorization gate around them.
+    jest.doMock('../../canopy-runtime/daemon-delegation-route', () => ({
+      ...jest.requireActual<Record<string, unknown>>(
+        '../../canopy-runtime/daemon-delegation-route',
+      ),
+      readDelegationTranscriptInDaemon: (
+        _params: unknown,
+        inProcess: () => Promise<unknown>,
+      ): Promise<unknown> => inProcess(),
+      readDelegationTranscriptPageInDaemon: (
+        _params: unknown,
+        inProcess: () => Promise<unknown>,
+      ): Promise<unknown> => inProcess(),
+    }));
     // Bridge 7 serves a one-window session; any other sender is this
     // computer's own window or another Remote Control controller's bridge.
     // 'shop' is this computer's code task; 'ghost' is a task it doesn't have.
@@ -16997,6 +17458,7 @@ describe("a paired window's delegated agent transcript reads (CAN-9185)", () => 
       jest.dontMock('../../ipc/register');
       jest.dontMock('../../services/chat-state-service');
       jest.dontMock('../../agents/delegation/service');
+      jest.dontMock('../../canopy-runtime/daemon-delegation-route');
       jest.dontMock('../../remote-control/host/bridge-window');
       jest.dontMock('../../lib/workspace-registry');
       jest.dontMock('../../lib/worktree-read-availability');
@@ -17218,7 +17680,6 @@ const settlementBridgeIds = new Set<number>();
 const settlementPairingHolds = { value: true };
 
 interface SettlementModules {
-  broker: typeof ApprovalBrokerModule;
   pending: typeof PendingApprovalsModule;
   prompt: typeof PromptBridgeModule;
   waits: typeof ChatWaitsModule;
@@ -17240,12 +17701,19 @@ let settlementModules: Promise<SettlementModules> | undefined;
 function loadSettlementModules(): Promise<SettlementModules> {
   settlementModules ??= (async (): Promise<SettlementModules> => {
     const replaced = [
+      '../../canopy-runtime/daemon-approval-pending-route',
       '../../ipc/register',
       '../host/bridge-window',
       '../../observability',
       '../../observability/ingest',
       '../../services/attention-tracker',
     ];
+    // The production core-daemon approval module behind main's route,
+    // in-process: only the transport is replaced (CAN-9909).
+    jest.doMock(
+      '../../canopy-runtime/daemon-approval-pending-route',
+      () => sharedApprovalDaemon().route,
+    );
     jest.doMock('../../ipc/register', () => ({
       registerIpcHandler: (
         channel: string,
@@ -17287,7 +17755,6 @@ function loadSettlementModules(): Promise<SettlementModules> {
       const loaded: SettlementModules[] = [];
       await jest.isolateModulesAsync(async () => {
         loaded.push({
-          broker: await import('../../approvals/approval-broker'),
           pending: await import('../../approvals/pending-approvals'),
           prompt: await import('../../approvals/prompt-bridge'),
           waits: await import('../../chat-waits/desktop-chat-waits'),
@@ -17339,16 +17806,16 @@ type ApprovalSettled = ReturnType<
 
 interface ApprovalSettlement {
   /** Opens an approval in the main window and returns its delivered card. */
-  open: (event?: Partial<Omit<ApprovalRequestEvent, 'requestId'>>) => {
+  open: (event?: Partial<Omit<ApprovalRequestEvent, 'requestId'>>) => Promise<{
     settled: ApprovalSettled;
     card: ApprovalRequestEvent;
-  };
+  }>;
   respond: (
     sender: object,
     card: ApprovalRequestEvent,
     decision: unknown,
-  ) => unknown;
-  dismiss: (sender: object, card: ApprovalRequestEvent) => unknown;
+  ) => Promise<unknown>;
+  dismiss: (sender: object, card: ApprovalRequestEvent) => Promise<unknown>;
   /** The request is still waiting; this computer's window then ends it. */
   stillOpen: (
     card: ApprovalRequestEvent,
@@ -17372,6 +17839,7 @@ function approvalSettlement(): ApprovalSettlement {
     settlementBridgeIds.clear();
     settlementBridgeIds.add(settlementBridge.id);
     settlementPairingHolds.value = true;
+    sharedApprovalDaemon().calls.length = 0;
     settlementMain.webContents.send.mockClear();
     waits.resetDesktopChatWaitsForTest();
     waits.setDesktopChatWaitPresence({
@@ -17383,9 +17851,10 @@ function approvalSettlement(): ApprovalSettlement {
     );
   });
   afterEach(() => {
-    const { pending, broker, waits, approvalIpc } = modules();
+    const { pending, waits, approvalIpc } = modules();
     pending.rejectAllApprovalsForSession(SETTLEMENT_SESSION);
-    broker.resetDesktopApprovalBrokerForTests();
+    pending.resetPendingApprovalsForTests();
+    sharedApprovalDaemon().disconnect();
     waits.setDesktopChatWaitPresence(null);
     approvalIpc.setApprovalOwnerResolver(null);
   });
@@ -17393,21 +17862,28 @@ function approvalSettlement(): ApprovalSettlement {
     sender: object,
     card: ApprovalRequestEvent,
     decision: unknown,
-  ): unknown =>
-    settlementHandler(IPC_CHANNELS.approvalRespond)(
-      { sender },
-      {
-        requestId: card.requestId,
-        projectId: card.projectId,
-        worktreeId: card.worktreeId,
-        chatId: card.chatId,
-        decision,
-        policyRevision: card.policyRevision,
-      },
+  ): Promise<unknown> =>
+    Promise.resolve(
+      settlementHandler(IPC_CHANNELS.approvalRespond)(
+        { sender },
+        {
+          requestId: card.requestId,
+          projectId: card.projectId,
+          worktreeId: card.worktreeId,
+          chatId: card.chatId,
+          decision,
+          policyRevision: card.policyRevision,
+        },
+      ),
     );
   return {
     modules,
-    open: (event = {}) => {
+    open: async (event = {}) => {
+      const sends = (): number =>
+        settlementMain.webContents.send.mock.calls.filter(
+          ([channel]) => channel === IPC_CHANNELS.approvalRequest,
+        ).length;
+      const before = sends();
       const settled = modules().prompt.requestApprovalDecision({
         sessionKey: SETTLEMENT_SESSION,
         event: {
@@ -17423,6 +17899,8 @@ function approvalSettlement(): ApprovalSettlement {
           Promise.resolve('prompt'),
       });
       settled.catch(() => undefined);
+      for (let i = 0; i < 200 && sends() === before; i += 1)
+        await new Promise((resolve) => setTimeout(resolve, 5));
       const cards = settlementMain.webContents.send.mock.calls
         .filter(([channel]) => channel === IPC_CHANNELS.approvalRequest)
         .map(([, payload]) => payload as ApprovalRequestEvent);
@@ -17432,25 +17910,29 @@ function approvalSettlement(): ApprovalSettlement {
     },
     respond,
     dismiss: (sender, card) =>
-      settlementHandler(IPC_CHANNELS.approvalDismiss)(
-        { sender },
-        {
-          requestId: card.requestId,
-          projectId: card.projectId,
-          worktreeId: card.worktreeId,
-          chatId: card.chatId,
-        },
+      Promise.resolve(
+        settlementHandler(IPC_CHANNELS.approvalDismiss)(
+          { sender },
+          {
+            requestId: card.requestId,
+            projectId: card.projectId,
+            worktreeId: card.worktreeId,
+            chatId: card.chatId,
+          },
+        ),
       ),
     stillOpen: async (card, settled) => {
-      expect(modules().waits.getDesktopChatWaits().isOpen(card.requestId)).toBe(
-        true,
-      );
       expect(
+        modules()
+          .pending.pendingApprovalRequests([settlementMain.webContents])
+          .map(({ requestId }) => requestId),
+      ).toContain(card.requestId);
+      await expect(
         respond(settlementMain.webContents, card, {
           behavior: 'deny',
           scope: 'once',
         }),
-      ).toBe(true);
+      ).resolves.toBe(true);
       await expect(settled).resolves.toMatchObject({
         decision: { behavior: 'deny', scope: 'once' },
       });
@@ -17462,23 +17944,35 @@ describe("remote answer settlement: answers a chat's approval once from another 
   const { open, respond, dismiss } = approvalSettlement();
 
   it("answers a chat's approval once from another device, and dismisses one", async () => {
-    const allowed = open();
-    expect(
+    const allowed = await open();
+    await expect(
       respond(settlementBridge, allowed.card, {
         behavior: 'allow',
         scope: 'once',
       }),
-    ).toBe(true);
+    ).resolves.toBe(true);
     await expect(allowed.settled).resolves.toEqual({
       kind: 'decision',
       decision: { behavior: 'allow', scope: 'once' },
       by: 'client',
     });
-    const dismissed = open();
-    expect(dismiss(settlementBridge, dismissed.card)).toBe(true);
+    // approval:respond reaches the pending approval broker as its own call.
+    expect(
+      sharedApprovalDaemon().calls.filter(
+        ({ op }) => op === 'core.approval.pending.respond',
+      ),
+    ).toHaveLength(1);
+    const dismissed = await open();
+    await expect(dismiss(settlementBridge, dismissed.card)).resolves.toBe(true);
     await expect(dismissed.settled).resolves.toMatchObject({
       decision: { behavior: 'deny', scope: 'once' },
     });
+    // approval:dismiss settles through core.approval.pending.dismiss.
+    expect(
+      sharedApprovalDaemon().calls.filter(
+        ({ op }) => op === 'core.approval.pending.dismiss',
+      ),
+    ).toHaveLength(1);
   });
 });
 
@@ -17486,13 +17980,13 @@ describe('remote answer settlement: saves a session rule built from the request,
   const { open, respond, stillOpen } = approvalSettlement();
 
   it('saves a session rule built from the request, never the one the caller sends', async () => {
-    const built = open();
-    expect(
+    const built = await open();
+    await expect(
       respond(settlementBridge, built.card, {
         behavior: 'allow',
         scope: 'session',
       }),
-    ).toBe(true);
+    ).resolves.toBe(true);
     await expect(built.settled).resolves.toMatchObject({
       decision: {
         behavior: 'allow',
@@ -17501,14 +17995,14 @@ describe('remote answer settlement: saves a session rule built from the request,
       },
     });
 
-    const same = open();
-    expect(
+    const same = await open();
+    await expect(
       respond(settlementBridge, same.card, {
         behavior: 'deny',
         scope: 'session',
         target: { ...SETTLEMENT_SUGGESTED },
       }),
-    ).toBe(true);
+    ).resolves.toBe(true);
     await expect(same.settled).resolves.toMatchObject({
       decision: {
         behavior: 'deny',
@@ -17517,24 +18011,24 @@ describe('remote answer settlement: saves a session rule built from the request,
       },
     });
 
-    const other = open();
-    expect(
+    const other = await open();
+    await expect(
       respond(settlementBridge, other.card, {
         behavior: 'allow',
         scope: 'session',
         target: { kind: 'command', pattern: '*' },
       }),
-    ).toBe(false);
+    ).resolves.toBe(false);
     await stillOpen(other.card, other.settled);
 
     // No rule to offer: a session answer is refused.
-    const ruleless = open({ suggestedTarget: undefined });
-    expect(
+    const ruleless = await open({ suggestedTarget: undefined });
+    await expect(
       respond(settlementBridge, ruleless.card, {
         behavior: 'allow',
         scope: 'session',
       }),
-    ).toBe(false);
+    ).resolves.toBe(false);
     await stillOpen(ruleless.card, ruleless.settled);
   });
 });
@@ -17543,7 +18037,7 @@ describe("remote answer settlement: never cancels an approval through a question
   const { open, stillOpen, modules } = approvalSettlement();
 
   it("never cancels an approval through a question dismissal from another device, such as a cloud MCP reach-back's", async () => {
-    const { settled, card } = open({
+    const { settled, card } = await open({
       projectId: 'cloud-reach-back',
       worktreeId: 'cloud-reach-back',
       chatId: 'cloud-reach-back',
@@ -17564,12 +18058,12 @@ describe('remote answer settlement: settles nothing once the pairing is gone, wh
   const { open, respond, dismiss, stillOpen } = approvalSettlement();
 
   it('settles nothing once the pairing is gone, while the answer was in flight', async () => {
-    const { settled, card } = open();
+    const { settled, card } = await open();
     settlementPairingHolds.value = false;
-    expect(
+    await expect(
       respond(settlementBridge, card, { behavior: 'allow', scope: 'once' }),
-    ).toBe(false);
-    expect(dismiss(settlementBridge, card)).toBe(false);
+    ).resolves.toBe(false);
+    await expect(dismiss(settlementBridge, card)).resolves.toBe(false);
     await stillOpen(card, settled);
   });
 });
@@ -17579,14 +18073,14 @@ describe('remote answer settlement: refuses project and global rules from anothe
 
   it('refuses project and global rules from another device', async () => {
     for (const scope of ['project', 'global'] as const) {
-      const { settled, card } = open();
-      expect(
+      const { settled, card } = await open();
+      await expect(
         respond(settlementBridge, card, {
           behavior: 'allow',
           scope,
           target: SETTLEMENT_SUGGESTED,
         }),
-      ).toBe(false);
+      ).resolves.toBe(false);
       await stillOpen(card, settled);
     }
   });
@@ -17603,14 +18097,15 @@ describe('remote answer settlement: refuses an answer or dismissal of an approva
       surface: 'non-chat' as const,
     };
     for (const answer of [
-      (card: ApprovalRequestEvent): unknown =>
+      (card: ApprovalRequestEvent): Promise<unknown> =>
         respond(settlementBridge, card, { behavior: 'allow', scope: 'once' }),
-      (card: ApprovalRequestEvent): unknown =>
+      (card: ApprovalRequestEvent): Promise<unknown> =>
         respond(settlementBridge, card, { behavior: 'deny', scope: 'once' }),
-      (card: ApprovalRequestEvent): unknown => dismiss(settlementBridge, card),
+      (card: ApprovalRequestEvent): Promise<unknown> =>
+        dismiss(settlementBridge, card),
     ]) {
-      const { settled, card } = open(reachBack);
-      expect(answer(card)).toBe(false);
+      const { settled, card } = await open(reachBack);
+      await expect(answer(card)).resolves.toBe(false);
       await stillOpen(card, settled);
     }
   });
@@ -17630,22 +18125,24 @@ describe('remote answer settlement: takes only a Deny once of a secret prompt fr
       { behavior: 'allow', scope: 'session' },
       { behavior: 'deny', scope: 'session' },
     ]) {
-      const { settled, card } = open({ secretInput });
-      expect(respond(settlementBridge, card, decision)).toBe(false);
+      const { settled, card } = await open({ secretInput });
+      await expect(respond(settlementBridge, card, decision)).resolves.toBe(
+        false,
+      );
       await stillOpen(card, settled);
     }
-    const denied = open({ secretInput });
-    expect(
+    const denied = await open({ secretInput });
+    await expect(
       respond(settlementBridge, denied.card, {
         behavior: 'deny',
         scope: 'once',
       }),
-    ).toBe(true);
+    ).resolves.toBe(true);
     await expect(denied.settled).resolves.toMatchObject({
       decision: { behavior: 'deny', scope: 'once' },
     });
-    const dismissed = open({ secretInput });
-    expect(dismiss(settlementBridge, dismissed.card)).toBe(true);
+    const dismissed = await open({ secretInput });
+    await expect(dismiss(settlementBridge, dismissed.card)).resolves.toBe(true);
     await expect(dismissed.settled).resolves.toMatchObject({
       decision: { behavior: 'deny', scope: 'once' },
     });
@@ -17657,36 +18154,36 @@ describe("remote answer settlement: leaves this computer's own window as it was:
 
   it("leaves this computer's own window as it was: its rule target and wider scopes stand", async () => {
     const own: ApprovalRuleTarget = { kind: 'command', pattern: 'ls -la' };
-    const session = open();
-    expect(
+    const session = await open();
+    await expect(
       respond(settlementMain.webContents, session.card, {
         behavior: 'allow',
         scope: 'session',
         target: own,
       }),
-    ).toBe(true);
+    ).resolves.toBe(true);
     await expect(session.settled).resolves.toMatchObject({
       decision: { scope: 'session', target: own },
     });
-    const project = open();
-    expect(
+    const project = await open();
+    await expect(
       respond(settlementMain.webContents, project.card, {
         behavior: 'allow',
         scope: 'project',
         target: own,
       }),
-    ).toBe(true);
+    ).resolves.toBe(true);
     await expect(project.settled).resolves.toMatchObject({
       decision: { scope: 'project', target: own },
     });
     // This computer's window still names the rule it saves.
-    const missing = open();
-    expect(() =>
+    const missing = await open();
+    await expect(
       respond(settlementMain.webContents, missing.card, {
         behavior: 'allow',
         scope: 'session',
       }),
-    ).toThrow('Invalid approval decision');
+    ).rejects.toThrow('Invalid approval decision');
     await stillOpen(missing.card, missing.settled);
   });
 });
@@ -18185,16 +18682,11 @@ describe('plan publication: serves no core.publication operation over the remote
         'core.publication.delete',
       ];
       await withPublicationController('desktop', async (session) => {
-        // CAN-8398 2a / Nick Q1: exactly these two are listed for desktop
-        // controllers; any other publication operation listed fails here.
         expect(
-          Object.keys(session.hello.coreOperations ?? {})
-            .filter((operation) => operation.startsWith('core.publication.'))
-            .sort(),
-        ).toEqual([
-          'core.publication.fileScope.update',
-          'core.publication.preview.get',
-        ]);
+          Object.keys(session.hello.coreOperations ?? {}).filter((operation) =>
+            operation.startsWith('core.publication.'),
+          ),
+        ).toEqual([]);
         const clock = session.hello.clock;
         if (!clock) throw new Error('The host sent no session clock.');
         const expiry = {
@@ -18233,5 +18725,1344 @@ describe('plan publication: serves no core.publication operation over the remote
     } finally {
       hosted.mockRestore();
     }
+  });
+});
+
+describe('one owner per Codex plugin install (CAN-7546)', () => {
+  const busy = 'Codex is still adding this plugin. Try again in a moment.';
+  const params = {
+    pluginName: 'linear',
+    marketplacePath: '/curated/.agents/plugins/marketplace.json',
+    remoteMarketplaceName: null,
+  };
+  type Written = {
+    method: string;
+    answer: () => void;
+    refuse: (message: string) => void;
+    end: (message: string) => void;
+  };
+
+  const notified = jest.fn();
+  let service: typeof CodexMarketplaceService;
+  let store: typeof PluginCatalogStore;
+  let written: Written[];
+  let codexProcess: number;
+  let signedIn: Promise<void>;
+
+  beforeEach(async () => {
+    jest.useFakeTimers();
+    notified.mockReset();
+    written = [];
+    codexProcess = 1;
+    signedIn = Promise.resolve();
+    await jest.isolateModulesAsync(async () => {
+      const { CodexAppServerJsonRpcError, CodexAppServerRequestTimeoutError } =
+        await import('@canopy/execution-engine/node/codex-runtime/connection');
+      // Codex behind the real connection's order: wait for sign-in, name the
+      // process at the write, then keep a request past its 30 s timeout and
+      // report its one late end, where Codex's own error is a plain one.
+      const request = async (
+        method: string,
+        _params: unknown,
+        _profile?: unknown,
+        options?: CodexAdminRequestOptions,
+      ): Promise<unknown> => {
+        await signedIn;
+        options?.beforeSend?.(codexProcess);
+        return new Promise((resolve, reject) => {
+          let retained = false;
+          const timeout = setTimeout(() => {
+            retained = true;
+            reject(new CodexAppServerRequestTimeoutError(method, 30_000));
+          }, 30_000);
+          const settle = (
+            inTime: () => void,
+            late: CodexAppServerLateResponse,
+          ): void => {
+            clearTimeout(timeout);
+            if (retained) options?.onLateResponse?.(late);
+            else inTime();
+          };
+          const value = { authPolicy: 'ON_USE', appsNeedingAuth: [] };
+          written.push({
+            method,
+            answer: () =>
+              settle(() => resolve(value), { kind: 'success', value }),
+            refuse: (message) =>
+              settle(
+                () =>
+                  reject(
+                    new CodexAppServerJsonRpcError(method, message, -1, null),
+                  ),
+                { kind: 'error', error: new Error(message) },
+              ),
+            end: (message) => {
+              const error = new Error(message);
+              settle(() => reject(error), { kind: 'error', error });
+            },
+          });
+        });
+      };
+      jest.doMock('../../codex/runtime-service', () => ({
+        getCodexRuntimeService: (): unknown => ({
+          admin: () => ({ request }),
+        }),
+      }));
+      jest.doMock('../../codex/codex-executable-availability', () => ({
+        withInstalledCodex: <T>(action: () => Promise<T>): Promise<T> =>
+          action(),
+      }));
+      jest.doMock('../../installed-items/installed-item-events', () => ({
+        notifyInstalledItemsChanged: notified,
+      }));
+      service = await import('../../plugins/codex-marketplace-service');
+      store = await import('../../plugins/plugin-catalog-store');
+    });
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.dontMock('../../codex/runtime-service');
+    jest.dontMock('../../codex/codex-executable-availability');
+    jest.dontMock('../../installed-items/installed-item-events');
+  });
+
+  const advance = (ms: number): Promise<void> =>
+    jest.advanceTimersByTimeAsync(ms);
+  const methods = (): string[] => written.map((entry) => entry.method);
+  const holdSignIn = (): (() => void) => {
+    let signIn = (): void => undefined;
+    signedIn = new Promise((resolve) => {
+      signIn = resolve;
+    });
+    return signIn;
+  };
+
+  it('drops an install that waited 60 s and never sends it later', async () => {
+    const signIn = holdSignIn();
+    const install = service.installCodexPlugin(params, 1);
+    await advance(60_000);
+    await expect(install).resolves.toMatchObject({ kind: 'dropped' });
+
+    signIn();
+    await advance(120_000);
+    expect(written).toEqual([]);
+  });
+
+  it('never sends an install to a Codex its caller did not check', async () => {
+    codexProcess = 2;
+    for (const checked of [1, undefined])
+      expect((await service.installCodexPlugin(params, checked)).kind).toBe(
+        'dropped',
+      );
+    expect(written).toEqual([]);
+  });
+
+  it('counts only the wait in the 60 s, so an install written at 50 s gets its answer at 70 s', async () => {
+    const signIn = holdSignIn();
+    const install = service.installCodexPlugin(params, 1);
+    await advance(50_000);
+    signIn();
+    await advance(20_000);
+    written[0]?.answer();
+    await expect(install).resolves.toMatchObject({ kind: 'answered' });
+  });
+
+  it('sends an install to the process that answered its check, and reports its answer without the late notice', async () => {
+    codexProcess = 7;
+    const check = service.addCodexMarketplace('/curated');
+    await advance(0);
+    written[0]?.answer();
+    const checked = (await check).codexProcess;
+    const install = service.installCodexPlugin(params, checked);
+    await advance(0);
+    written[1]?.answer();
+    await expect(install).resolves.toMatchObject({
+      kind: 'answered',
+      response: { authPolicy: 'ON_USE' },
+    });
+    await advance(0);
+    expect(notified).not.toHaveBeenCalled();
+  });
+
+  it("reports failed only for Codex's own error in time; a Codex that ended is unknown", async () => {
+    const refused = service.installCodexPlugin(params, 1);
+    await advance(0);
+    written[0]?.refuse('plugin not found');
+    await expect(refused).resolves.toMatchObject({
+      kind: 'failed',
+      error: { message: 'plugin not found' },
+    });
+
+    const ended = service.installCodexPlugin(params, 1);
+    await advance(0);
+    written[1]?.end('Codex app-server exited');
+    await expect(ended).resolves.toMatchObject({ kind: 'unknown' });
+  });
+
+  it.each([
+    ['Codex answers late', (late: Written): void => late.answer()],
+    ['its process ends', (late: Written): void => late.end('Codex exited')],
+    ['the connection gives up', (late: Written): void => late.end('No answer')],
+  ])(
+    'says unknown after 30 s and holds the plugin until %s, then tells the app once',
+    async (_end, endLate) => {
+      const install = service.installCodexPlugin(params, 1);
+      await advance(30_000);
+      expect((await install).kind).toBe('unknown');
+      expect((await service.installCodexPlugin(params, 1)).kind).toBe(
+        'dropped',
+      );
+      expect(methods()).toEqual(['plugin/install']);
+      expect(notified).not.toHaveBeenCalled();
+
+      const before = store.observePluginCatalog();
+      written.forEach(endLate);
+      await advance(0);
+      expect(store.isPluginCatalogObservationCurrent(before)).toBe(false);
+      expect(notified).toHaveBeenCalledTimes(1);
+      expect(service.codexPluginInstallConflict('linear')).toBeNull();
+    },
+  );
+
+  it('refuses another install of the plugin from the write on, even one that was already waiting', async () => {
+    const signIn = holdSignIn();
+    const first = service.installCodexPlugin(params, 1);
+    const second = service.installCodexPlugin(
+      { ...params, pluginName: 'Linear' },
+      1,
+    );
+    signIn();
+    await advance(0);
+    expect(methods()).toEqual(['plugin/install']);
+    expect(await second).toEqual({ kind: 'dropped', error: new Error(busy) });
+    written[0]?.answer();
+    await expect(first).resolves.toMatchObject({ kind: 'answered' });
+  });
+
+  it('refuses to uninstall, turn off or turn on the plugin before anything is saved, with that reason', async () => {
+    const { createInstalledItemStatusService } =
+      await import('../../installed-items/installed-item-status-service');
+    const name = { marketplaceId: 'curated/cloud', pluginName: 'linear' };
+    const target = { kind: 'plugin', ...name } as const;
+    const write = jest.fn(() => Promise.reject(new Error('written')));
+    const items = createInstalledItemStatusService({
+      readPreferences: () => Promise.resolve(DEFAULT_PREFERENCES),
+      list: async () => {
+        // Ending during the list must not let the operation through.
+        written[0]?.answer();
+        await advance(0);
+        const codexEnabled = false;
+        return [{ ref: target, enabled: true, removable: true, codexEnabled }];
+      },
+      canonical: (ref) => Promise.resolve(ref),
+      serialize: (operation) => operation(),
+      codexInstallConflict: service.codexPluginInstallConflict,
+      scopeSelections: write,
+      updatePreferences: write,
+      setClaudeEnabled: write,
+      parkCodex: write,
+      restoreCodex: write,
+      setMcpEnabled: write,
+      remove: write,
+      removeDeviceServer: write,
+      prune: write,
+      publish: write,
+    });
+    for (const status of ['active', 'disabled', undefined] as const) {
+      written = [];
+      void service.installCodexPlugin(params, 1);
+      await advance(0);
+      const refused = await (status
+        ? items.setStatus({ target, status })
+        : items.uninstall({ target }));
+      expect(refused.errors).toEqual([
+        { target, code: 'provider_pending', message: busy, retryable: true },
+      ]);
+      written[0]?.answer();
+      await advance(0);
+    }
+    expect(write).not.toHaveBeenCalled();
+  });
+});
+
+// Codex is scripted: it lists what it holds, so an open install reads off.
+describe('official Codex plugins: only this computer’s own window adds one through Codex (CAN-7546)', () => {
+  const CATALOG = 'openai-api-curated';
+  const PLUGIN = 'game-studio';
+  const unreadable = /wasn't added because the app's settings/;
+  const off = /turned off. Turn it on instead/;
+  const changed = /listing for this plugin changed/;
+  const maybe = /may still be adding this plugin/;
+  const on = { installed: true, enabled: true };
+  const answer = { authPolicy: 'ON_USE', appsNeedingAuth: [] };
+  const notified = jest.fn();
+  let [root, manifest] = ['', ''];
+  let add: (change?: object, id?: number) => Promise<unknown>;
+  let preferences: typeof PreferencesStore;
+  let connection: typeof CodexConnection;
+  let asked: string[];
+  let sent: unknown[];
+  let codexProcess = 1;
+  let held: object;
+  let list: (listing: object) => unknown;
+  let onInstall: (options?: CodexAdminRequestOptions) => unknown;
+
+  const added = (held?: object): unknown => {
+    const codex: unknown = held && expect.objectContaining(held);
+    const checkedAt: unknown = expect.any(String);
+    const globalInstallStatus = held && { codex, checkedAt };
+    const plugin: unknown = expect.objectContaining({ globalInstallStatus });
+    const providerOutcomes = { codex: { installed: true } };
+    return { success: true, data: { plugin, providerOutcomes } };
+  };
+  const refused = (message: RegExp): unknown => {
+    const error: unknown = expect.stringMatching(message);
+    return expect.objectContaining({ success: false, error });
+  };
+  const fails = (error: Error) => (): never => {
+    throw error;
+  };
+  const shows =
+    (change: object = {}, marketplaceLoadErrors: object[] = []) =>
+    (it: object): unknown => ({
+      marketplaces: [{ ...it, ...change }],
+      marketplaceLoadErrors,
+    });
+  const dataFile = (name: string): string => join(getCanopyDataDir(), name);
+  const save = (name: string, value: object): Promise<void> =>
+    writeFile(dataFile(name), JSON.stringify({ version: 1, ...value }));
+  const request = async (
+    method: string,
+    params: unknown,
+    _profile?: unknown,
+    options?: CodexAdminRequestOptions,
+  ): Promise<unknown> => {
+    asked.push(method);
+    await Promise.resolve();
+    options?.beforeSend?.(codexProcess);
+    const plugins = [{ name: PLUGIN, ...held }];
+    if (method === 'plugin/list')
+      return list({ name: CATALOG, path: manifest, plugins });
+    sent.push(params);
+    return onInstall(options);
+  };
+  const admin = (): object => ({ request });
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  const mocks: Record<string, object> = {
+    '../../ipc/register': { registerIpcHandler: handlers.set.bind(handlers) },
+    '../host/bridge-window': {
+      ...jest.requireActual<object>('../host/bridge-window'),
+      resolveRemoteBridgeSender: ({ id }: { id: number }): string | null =>
+        id === 7 ? 'paired-browser' : null,
+      listGoneRemoteBridgeIds: (): number[] => [8],
+    },
+    '../../codex/runtime-service': {
+      getCodexRuntimeService: (): object => ({ admin }),
+    },
+    '../../codex/codex-executable-availability': {
+      withInstalledCodex: (action: () => unknown): unknown => action(),
+    },
+    '../../installed-items/installed-item-events': {
+      notifyInstalledItemsChanged: notified,
+    },
+  };
+
+  beforeEach(async () => {
+    root = await realpath(await mkdtemp(join(tmpdir(), 'canopy-codex-')));
+    manifest = join(root, '.agents', 'plugins', 'api_marketplace.json');
+    [asked, sent] = [[], []];
+    [held, list] = [{ installed: false, enabled: false }, shows()];
+    onInstall = (): unknown => ((held = on), answer);
+    notified.mockReset();
+    const checkedAt = '2026-12-08T00:00:00Z';
+    const status = { state: 'valid', accepted: true, pluginCount: 1 };
+    const facet = { name: PLUGIN, sourcePath: root, installLocation: root };
+    const plugin = {
+      ...facet,
+      marketplaceId: CATALOG,
+      providerSupport: { claude: 'none', codex: 'native' },
+      facets: { codex: { ...facet, provider: 'codex', mode: 'native' } },
+      // What an earlier refresh saved must not be repeated.
+      globalInstallStatus: { codex: { available: true, ...on }, checkedAt },
+    };
+    const listed = {
+      id: CATALOG,
+      sourceType: 'local',
+      sourceUrl: '',
+      installLocation: root,
+      pluginCount: 1,
+      validProviders: ['codex'],
+      providerStatus: {
+        claude: { ...status, provider: 'claude', lastCheckedAt: checkedAt },
+        codex: { ...status, provider: 'codex', lastCheckedAt: checkedAt },
+      },
+      plugins: [plugin],
+    };
+    await mkdir(getCanopyDataDir(), { recursive: true });
+    await save('preferences.json', { preferences: {} });
+    const catalog = { lastRefreshed: checkedAt, marketplaces: [listed] };
+    await save('plugins-cache.json', { ...catalog, version: 2 });
+    for (const [path, mock] of Object.entries(mocks))
+      jest.doMock(path, () => mock);
+    // One registry for the whole test: the service imports the notice late.
+    jest.resetModules();
+    connection =
+      await import('@canopy/execution-engine/node/codex-runtime/connection');
+    // The running app has read its settings before anyone clicks Add.
+    preferences = await import('../../lib/preferences-store');
+    await preferences.readPreferencesFile();
+    (await import('../../plugins/plugin-handlers')).registerPluginHandlers();
+    const install = handlers.get(PLUGINS_CHANNELS.INSTALL_BUILT_IN_PLUGIN);
+    const clicked = { marketplacePath: manifest, marketplaceName: CATALOG };
+    const body = {
+      marketplaceId: CATALOG,
+      pluginName: PLUGIN,
+      providers: ['codex'],
+      selectedOfficialCodexListing: { ...clicked, pluginName: PLUGIN },
+    };
+    add = (change, id = 1): Promise<unknown> =>
+      Promise.resolve(install?.({ sender: { id } }, { ...body, ...change }));
+  });
+
+  afterEach(async () => {
+    jest.useRealTimers();
+    for (const path of Object.keys(mocks)) jest.dontMock(path);
+    await rm(root, { recursive: true, force: true });
+    await rm(dataFile('plugins-cache.json'), { force: true });
+    await rm(dataFile('preferences.json'), { force: true });
+    await rm(dataFile('preferences.last-good.json'), { force: true });
+    await rm(dataFile('preference-outbox.json'), { force: true });
+  });
+
+  it('adds it from the manifest Codex lists, and a second click sends nothing', async () => {
+    notified.mockImplementation(fails(new Error('window closed')));
+    const both = await Promise.all([add(), add()]);
+    expect(both).toEqual([added(on), added(on)]);
+    expect(sent).toMatchObject([{ marketplacePath: manifest }]);
+    expect(notified).toHaveBeenCalledTimes(1);
+  });
+
+  it('never asks Codex for a paired browser, or without one official Codex selection', async () => {
+    const acme = { marketplaceName: 'acme', pluginName: PLUGIN };
+    const selected = { ...acme, marketplacePath: manifest };
+    const today = refused(/built-in or curated marketplace/);
+    for (const change of [
+      { providers: ['codex', 'claude'] },
+      { marketplaceId: 'openai-curated' },
+      { selectedOfficialCodexListing: acme },
+      { marketplaceId: 'acme', selectedOfficialCodexListing: selected },
+    ])
+      expect(await add(change)).toEqual(today);
+    expect(await add({}, 7)).toEqual(today);
+    // A bridge that closed while its request waited is no longer known as one.
+    expect(await add({}, 8)).toEqual(today);
+    expect(asked).toEqual([]);
+  });
+
+  it('refuses before asking Codex unless the saved settings clear the plugin', async () => {
+    const ids = { kind: 'plugin', marketplaceId: 'acme/tools' };
+    const key = (name: string): string =>
+      JSON.stringify(['v1', ...Object.values(ids), name]);
+    const removal = (pluginName: string): object => {
+      const target = { ...ids, pluginName };
+      return { target, refs: [target] };
+    };
+    const parked = (name: string, pluginName = name): object => ({
+      key: key(name),
+      pluginId: `${name}@acme`,
+      pluginName,
+      marketplacePath: '/acme/marketplace.json',
+      remoteMarketplaceName: null,
+      state: 'restoring',
+    });
+    for (const [preferences, error] of [
+      [{ disabledInstalledItems: [key(PLUGIN)] }, off],
+      [{ pendingInstalledItemUninstalls: [removal(PLUGIN)] }, /uninstall/],
+      [{ parkedCodexPlugins: [parked(PLUGIN)] }, off],
+      [{ parkedCodexPlugins: [parked('other', 'Game-Studio')] }, off],
+    ] as const) {
+      await save('preferences.json', { preferences });
+      expect(await add()).toEqual(refused(error));
+    }
+    // A damaged file is neither used nor restored from the last good copy.
+    const damaged = '{"version": 1,';
+    await writeFile(dataFile('preferences.json'), damaged);
+    expect(await add()).toEqual(refused(unreadable));
+    await save('preferences.last-good.json', { preferences: {} });
+    expect(await add()).toEqual(refused(unreadable));
+    expect(await readFile(dataFile('preferences.json'), 'utf8')).toBe(damaged);
+    expect(asked).toEqual([]);
+    const others = {
+      disabledInstalledItems: [key('other')],
+      pendingInstalledItemUninstalls: [removal('other')],
+      parkedCodexPlugins: [parked('other')],
+    };
+    await save('preferences.json', { preferences: others });
+    expect(await add()).toEqual(added(on));
+    // A Turn off still queued for the settings' owner counts.
+    void preferences.updatePreferencesFile((current) => ({
+      ...current,
+      disabledInstalledItems: [key(PLUGIN)],
+    }));
+    expect(await add()).toEqual(refused(off));
+  });
+
+  it('sends nothing unless Codex lists exactly the clicked plugin, not installed', async () => {
+    const summary = { name: PLUGIN, installed: true };
+    const cases: [typeof list, RegExp][] = [
+      [shows({ path: '/elsewhere.json' }), changed],
+      [shows({ plugins: [] }), changed],
+      [shows({ plugins: [summary] }), changed],
+      [shows({ plugins: [{ ...summary, enabled: false }] }), off],
+      [shows({}, [{ marketplacePath: manifest }]), changed],
+      [(it) => ({ ...answer, marketplaces: [it, it] }), changed],
+      [fails(new Error('Codex exited')), /Codex exited/],
+      // Codex restarted after its list: not the process that was checked.
+      [(it) => ((codexProcess += 1), shows()(it)), /Codex restarted/],
+    ];
+    for (const [listed, error] of cases) {
+      list = listed;
+      expect(await add()).toEqual(refused(error));
+    }
+    list = shows();
+    expect(await add({ pluginName: 'other' })).toEqual(refused(changed));
+    // A catalog from elsewhere under the official name, even if damaged.
+    await writeFile(join(root, '.codex-marketplace-install.json'), '{');
+    expect(await add()).toEqual(refused(changed));
+    expect(sent).toEqual([]);
+  });
+
+  it('says Installed only when Codex does, and failed only for Codex’s own error', async () => {
+    const { CodexAppServerJsonRpcError: CodexError } = connection;
+    const full = new CodexError('plugin/install', 'No space left', -1, null);
+    const ended = new Error('Codex exited');
+    const cases: [() => unknown, object, typeof list, unknown][] = [
+      [() => answer, {}, fails(ended), added()],
+      [() => answer, {}, shows(), refused(maybe)],
+      [() => answer, { installed: true }, shows(), refused(maybe)],
+      [fails(full), {}, shows(), refused(/couldn't add this.*No space left/)],
+      [fails(full), {}, fails(ended), refused(/No space left/)],
+      [fails(ended), {}, shows(), refused(maybe)],
+      [fails(ended), on, shows(), added(on)],
+    ];
+    for (const [answers, holds, lists, expected] of cases) {
+      [held, list] = [{ installed: false, enabled: false }, shows()];
+      onInstall = (): unknown => {
+        held = { ...held, ...holds };
+        list = lists;
+        return answers();
+      };
+      expect(await add()).toEqual(expected);
+    }
+    expect(sent).toHaveLength(cases.length);
+  });
+
+  it('says it may still be adding after 30 s of silence, and refuses a retry until Codex answers', async () => {
+    jest.useFakeTimers();
+    let late: CodexAdminRequestOptions | undefined;
+    onInstall = (options): never => {
+      late = options;
+      const { CodexAppServerRequestTimeoutError: Timeout } = connection;
+      throw new Timeout('plugin/install', 30_000);
+    };
+    // At least 100 s, then on until add() settles: on a loaded shard its real
+    // async work can outlast the first 100 steps and start its 30 s timer late.
+    const settled = async (): Promise<unknown> => {
+      let done = false;
+      const result = add().finally(() => {
+        done = true;
+      });
+      for (let second = 0; second < 100 || !done; second += 1)
+        await jest.advanceTimersByTimeAsync(1_000);
+      return result;
+    };
+    expect(await settled()).toEqual(refused(maybe));
+    asked = [];
+    expect(await settled()).toEqual(refused(/is still adding this plugin/));
+    expect(asked).toEqual([]);
+    held = on;
+    late?.onLateResponse?.({ kind: 'success', value: answer });
+    expect(await settled()).toEqual(added(on));
+    expect(notified).toHaveBeenCalledTimes(1);
+    expect(sent).toHaveLength(1);
+    // Headroom only for three fake-timer walks on a loaded shard; the loop in
+    // settled() is what keeps the row from hanging.
+  }, 60_000);
+});
+
+describe("a phone's Bot identity per chat", () => {
+  it("adds the chat's Bot to chat:get-state for a phone only, and never fails the reply", async () => {
+    const hub = new Hub();
+    const phone = addController(hub, 'mobile');
+    const browser = addController(hub, 'browser');
+    const identity = {
+      botId: 'app_advisor',
+      name: 'Juniper',
+      glyph: {
+        kind: 'icon',
+        name: 'rocket',
+        color: { kind: 'theme', key: 'categorical-2' },
+      },
+    } as const;
+    let reads = 0;
+    let failing = false;
+    const host = await createHost(hub, {
+      settings: {
+        pairedControllers: [
+          pinned(phone, 'mobile'),
+          pinned(browser, 'browser'),
+        ],
+      },
+      invokeResultFor: (channel) =>
+        channel === IPC_CHANNELS.chatGetState ? { revision: 7 } : 'ok',
+      chatBotIdentity: (botId: BotId) => {
+        reads += 1;
+        if (failing) throw new Error('registry unreadable');
+        return botId === 'app_advisor' ? identity : undefined;
+      },
+    });
+    const state = async (rpc: RpcPeer, projectId: string): Promise<unknown> =>
+      rpc.request(REMOTE_METHODS.invoke, {
+        channel: IPC_CHANNELS.chatGetState,
+        args: [{ projectId, worktreeId: 'home' }],
+      });
+    const mobile = await control(host, phone);
+    await hello(mobile.rpc, {
+      version: VERSION,
+      controller: { kind: 'mobile', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    // A Bot's chat carries its identity; any other project carries none.
+    expect(await state(mobile.rpc, APP_ADVISOR_PROJECT_ID)).toEqual({
+      revision: 7,
+      bot: identity,
+    });
+    expect(await state(mobile.rpc, 'project-1')).toEqual({ revision: 7 });
+    // A registry that can't be read sends no field, not a failed reply.
+    failing = true;
+    expect(await state(mobile.rpc, APP_ADVISOR_PROJECT_ID)).toEqual({
+      revision: 7,
+    });
+    failing = false;
+    // A browser reads the Bot registry itself; its reply is the core's.
+    const web = await control(host, browser);
+    await hello(web.rpc, {
+      version: VERSION,
+      controller: { kind: 'browser', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    const before = reads;
+    expect(await state(web.rpc, APP_ADVISOR_PROJECT_ID)).toEqual({
+      revision: 7,
+    });
+    expect(reads).toBe(before);
+  });
+});
+
+describe('live share host sessions (CAN-10120)', () => {
+  afterEach(async () => {
+    await liveShare.disposeLiveShareHarness();
+  });
+
+  it('serves two viewers the same chat and files, live, and ends one without disturbing the other', async () => {
+    const harness = await liveShare.createHarness();
+    const a = liveShare.createViewer(harness, liveShare.GRANT_A, 'user-a');
+    const b = liveShare.createViewer(harness, liveShare.GRANT_B, 'user-b');
+    a.connection.open();
+    b.connection.open();
+    await liveShare.waitFor(
+      () =>
+        a.statuses.at(-1) === 'connected' && b.statuses.at(-1) === 'connected',
+    );
+    expect(harness.transport.viewingNow(liveShare.SHARE_ID).sort()).toEqual(
+      [liveShare.GRANT_A, liveShare.GRANT_B].sort(),
+    );
+
+    for (const viewer of [a, b]) {
+      const list = await viewer.connection.call(
+        'core.liveShareTranscript.chats.list',
+        {},
+      );
+      expect(list).toMatchObject({
+        chats: [{ chatId: 'chat-1', state: 'running' }],
+        approvals: [{ requestId: 'req-1', toolName: 'Bash' }],
+      });
+      const page = await viewer.connection.call(
+        'core.liveShareTranscript.page',
+        { chatId: 'chat-1' },
+      );
+      const text = JSON.stringify(page);
+      // Hidden rows and hidden send context never reach a viewer; recorded
+      // and secret-shaped values are redacted.
+      expect(text).not.toContain('host-only orchestration canary');
+      expect(text).not.toContain('hidden-send-context-canary');
+      expect(text).not.toContain('/Users/owner');
+      expect(text).not.toContain(liveShare.CANARY);
+      expect(text).not.toContain('sk_live_51HxyzABCDEFGHIJKLMNOP');
+      expect(text).toContain('Make retries back off');
+    }
+
+    // A saved, uncommitted edit reaches both viewers without commit or push.
+    await a.connection.subscribe('files', 'core.liveShareHost.files.watch', {
+      fileRootId: 'project',
+    });
+    await b.connection.subscribe('files', 'core.liveShareHost.files.watch', {
+      fileRootId: 'project',
+    });
+    await liveShare.saveFile(harness, 'src/retry.ts', 'export const v = 2;\n');
+    await liveShare.waitFor(() => harness.watching() === 2);
+    harness.emitWatch({
+      kind: 'modified',
+      relativePath: 'src/retry.ts',
+      previousRelativePath: null,
+      version: '2',
+      occurredAt: new Date().toISOString(),
+    });
+    await liveShare.waitFor(() =>
+      [a, b].every((viewer) =>
+        viewer.frames.some((entry) => entry.subscriptionId === 'files'),
+      ),
+    );
+    for (const viewer of [a, b]) {
+      expect(
+        viewer.frames.some(
+          (entry) =>
+            entry.subscriptionId === 'files' &&
+            JSON.stringify(entry.frame).includes('src/retry.ts'),
+        ),
+      ).toBe(true);
+      const read = await viewer.connection.call(
+        'core.liveShareHost.files.read',
+        { fileRootId: 'project', relativePath: 'src/retry.ts' },
+      );
+      expect(read).toMatchObject({ content: 'export const v = 2;\n' });
+    }
+    // Recorded values are redacted in file payloads too.
+    const notes = await a.connection.call('core.liveShareHost.files.read', {
+      fileRootId: 'project',
+      relativePath: 'notes.md',
+    });
+    expect(JSON.stringify(notes)).not.toContain(liveShare.CANARY);
+
+    // Live transcript changes: a new hidden row never goes out.
+    await a.connection.subscribe('t', 'core.liveShareTranscript.events', {});
+    await liveShare.waitFor(() => harness.chatListeners() > 0);
+    harness.pushChat({
+      schemaVersion: 1,
+      eventId: 'e1',
+      occurredAt: new Date().toISOString(),
+      projectId: 'project',
+      worktreeId: liveShare.SHARED,
+      baseRevision: 3,
+      revision: 4,
+      changes: [
+        {
+          type: 'message.upserted',
+          chatId: 'chat-1',
+          message: {
+            id: 'm4',
+            role: 'assistant',
+            blocks: [{ type: 'text', text: 'Done.' }],
+            timestamp: 2,
+          },
+        },
+        {
+          type: 'message.upserted',
+          chatId: 'chat-1',
+          message: {
+            id: 'm5',
+            role: 'user',
+            blocks: [{ type: 'text', text: 'hidden-live-canary' }],
+            timestamp: 3,
+            hidden: true,
+          },
+        },
+      ],
+    } as never);
+    await liveShare.waitFor(() =>
+      a.frames.some((entry) => entry.subscriptionId === 't'),
+    );
+    const live = JSON.stringify(
+      a.frames.filter((entry) => entry.subscriptionId === 't'),
+    );
+    expect(live).toContain('Done.');
+    expect(live).not.toContain('hidden-live-canary');
+
+    // Revoke one viewer: its access ends at once; the other keeps reading.
+    await harness.store.removeViewer(liveShare.SHARE_ID, liveShare.GRANT_A);
+    harness.transport.endGrant(liveShare.GRANT_A);
+    await liveShare.waitFor(() => a.statuses.at(-1) === 'removed');
+    expect(a.statuses.at(-1)).toBe('removed');
+    await expect(
+      a.connection.call('core.liveShareTranscript.chats.list', {}),
+    ).rejects.toThrow();
+    await expect(
+      b.connection.call('core.liveShareTranscript.chats.list', {}),
+    ).resolves.toBeTruthy();
+    expect(harness.transport.viewingNow(liveShare.SHARE_ID)).toEqual([
+      liveShare.GRANT_B,
+    ]);
+  });
+
+  it('rechecks the grant on reconnect and refuses a removed one', async () => {
+    const harness = await liveShare.createHarness();
+    const b = liveShare.createViewer(harness, liveShare.GRANT_B, 'user-b');
+    b.connection.open();
+    await liveShare.waitFor(() => b.statuses.at(-1) === 'connected');
+    const admitsBefore = harness.admitted.length;
+    // The owner removes the grant from this computer's list while the viewer
+    // is away; the viewer comes back.
+    b.relay()?.stop();
+    await liveShare.flushRelay(20);
+    await harness.store.removeViewer(liveShare.SHARE_ID, liveShare.GRANT_B);
+    b.relay()?.start();
+    await liveShare.waitFor(() => harness.admitted.length > admitsBefore);
+    await liveShare.flushRelay(40);
+    expect(b.statuses.at(-1)).not.toBe('connected');
+    expect(harness.transport.viewingNow(liveShare.SHARE_ID)).toEqual([]);
+  });
+
+  it('shows the owner offline while the host does not serve live share', async () => {
+    const harness = await liveShare.createHarness();
+    harness.host.announce([]);
+    const a = liveShare.createViewer(harness, liveShare.GRANT_A, 'user-a');
+    a.connection.open();
+    await liveShare.flushRelay(40);
+    expect(a.statuses.at(-1)).toBe('connecting');
+    expect(a.relay()?.peers).toEqual([]);
+    harness.host.announce(['live-share']);
+    await liveShare.waitFor(() => a.statuses.at(-1) === 'connected');
+  });
+
+  it('refuses everything outside the one shared entry', async () => {
+    const harness = await liveShare.createHarness();
+    const a = liveShare.createViewer(harness, liveShare.GRANT_A, 'user-a');
+    a.connection.open();
+    await liveShare.waitFor(() => a.statuses.at(-1) === 'connected');
+    const read = (
+      relativePath: string,
+      fileRootId = 'project',
+    ): Promise<unknown> =>
+      a.connection.call('core.liveShareHost.files.read', {
+        fileRootId,
+        relativePath,
+      });
+    // Credential-shaped files and app data.
+    await expect(read('.env')).rejects.toThrow("This file isn't shared.");
+    // Names match in any case, as on a case-insensitive volume.
+    await expect(read('.ENV')).rejects.toThrow("This file isn't shared.");
+    await expect(read('.GIT/config')).rejects.toThrow(
+      "This file isn't shared.",
+    );
+    await expect(read('id_ed25519')).rejects.toThrow("This file isn't shared.");
+    await expect(read('.git/config')).rejects.toThrow(
+      "This file isn't shared.",
+    );
+    // A hard link, and links that leave the root (to the neighboring worktree).
+    await expect(read('linked.txt')).rejects.toThrow("This file isn't shared.");
+    await expect(read('escape.txt')).rejects.toThrow("This file isn't shared.");
+    await expect(read('escape-dir/secret.txt')).rejects.toThrow(
+      "This file isn't shared.",
+    );
+    // A link into another root of the same scope leaves the root it names.
+    await expect(read('cross-root.txt')).rejects.toThrow(
+      "This file isn't shared.",
+    );
+    // A path outside the roots, and a root it was never given.
+    await expect(read('../../../../outside.txt')).rejects.toThrow();
+    await expect(read('src/retry.ts', 'attachments')).rejects.toThrow();
+    // App data roots (chat attachments, the Cowork notes and prompts) are
+    // neither listed nor readable by id: only the entry's content roots.
+    const roots = await a.connection.call('core.liveShareHost.files.roots', {});
+    expect(JSON.stringify(roots)).not.toContain('attachments');
+    await expect(read('attached.txt', 'attachments')).rejects.toThrow();
+    // A link inside its own root is fine.
+    await expect(read('alias.ts')).resolves.toMatchObject({
+      content: 'export const v = 1;\n',
+    });
+    // The credential names withheld wherever they sit (best-effort, pinned
+    // here), and ordinary names that stay shared.
+    const { isCredentialShapedLiveSharePath } =
+      await import('@canopy/protocol/live-share');
+    for (const path of [
+      '.envrc',
+      '.dev.vars',
+      '.npmrc',
+      '.netrc',
+      '.pypirc',
+      'app/.env.local',
+      '.aws/credentials',
+      '.ssh/config',
+      '.docker/config.json',
+      'deploy/kubeconfig',
+      'serviceAccountKey.json',
+      'web-firebase-adminsdk-ab12c.json',
+      'client_secret_123.apps.googleusercontent.com.json',
+      'token.json',
+      '.zsh_history',
+      'home/.bash_history',
+      '.local/share/fish/fish_history',
+      'analysis/.Rhistory',
+      'certs/server.key',
+      '.config/gcloud/application_default_credentials.json',
+    ])
+      expect([path, isCredentialShapedLiveSharePath(path)]).toEqual([
+        path,
+        true,
+      ]);
+    for (const path of ['src/retry.ts', 'package.json', 'README.md'])
+      expect([path, isCredentialShapedLiveSharePath(path)]).toEqual([
+        path,
+        false,
+      ]);
+    // Secret-shaped values in an ordinary file are masked, as in chats.
+    const config = JSON.stringify(await read('config.json'));
+    expect(config).toContain('<redacted-token>');
+    expect(config).not.toContain('ghp_A1b2');
+    // Listings leave withheld names out.
+    const listing = JSON.stringify(
+      await a.connection.call('core.liveShareHost.files.directory', {
+        fileRootId: 'project',
+        relativePath: '',
+      }),
+    );
+    for (const name of [
+      '.env',
+      'id_ed25519',
+      '.git',
+      'linked.txt',
+      'escape.txt',
+      'escape-dir',
+    ])
+      expect(listing).not.toContain(`"name":"${name}"`);
+    expect(listing).toContain('"name":"src"');
+    // The viewer names its scope nowhere: a neighboring chat is not found.
+    await expect(
+      a.connection.call('core.liveShareTranscript.page', {
+        chatId: 'chat-neighbor',
+      }),
+    ).rejects.toThrow();
+    // Viewer params can't claim another identity.
+    await expect(
+      a.connection.call('core.liveShareTranscript.chats.list', {
+        viewer: { grantId: liveShare.GRANT_B, userId: 'user-b', deviceId: 'x' },
+      }),
+    ).resolves.toBeTruthy();
+    // Remote Control never tunnels the live-share channels: a paired
+    // controller can't share or view through this computer's IPC.
+    for (const channel of [
+      'live-share:owner',
+      'live-share:viewer',
+      'live-share:event',
+    ])
+      expect(getRemoteChannelDisposition(channel)).toBe('blocked');
+    // Owner-only operations and owner IPC are not served at all.
+    for (const operation of [
+      'core.chat.message.send',
+      'core.chat.turn.cancel',
+      'core.approval.pending.respond',
+      'worker.filesystem.file.write',
+      'worker.terminal.create',
+      'core.liveShareHost.viewer.put',
+      'core.liveShareHost.share.remove',
+    ])
+      await expect(a.connection.call(operation, {})).rejects.toThrow(
+        'This computer does not serve that request.',
+      );
+  });
+
+  it('keeps a removal when the web call fails, and caps streams under concurrent subscribes', async () => {
+    const { LiveShareOwnerService } =
+      await import('../../live-share/owner-service');
+    const harness = await liveShare.createHarness();
+    const a = liveShare.createViewer(harness, liveShare.GRANT_A, 'user-a');
+    a.connection.open();
+    await liveShare.waitFor(() => a.statuses.at(-1) === 'connected');
+
+    // Concurrent subscribes all wait on admission; the cap still holds.
+    await Promise.allSettled(
+      Array.from({ length: 24 }, (_, index) =>
+        a.connection.subscribe(
+          `files-${index}`,
+          'core.liveShareHost.files.watch',
+          { fileRootId: 'project' },
+        ),
+      ),
+    );
+    await liveShare.flushRelay(40);
+    expect(harness.watching()).toBeLessThanOrEqual(16);
+
+    // The owner removes A while the web is unreachable. This computer's
+    // list decides access, so the next dialog read never adds A back.
+    const onWeb = new Map(
+      [liveShare.GRANT_A, liveShare.GRANT_B].map((viewerId) => [
+        viewerId,
+        {
+          viewerId,
+          email: `${viewerId}@example.com`,
+          addedAt: '2026-12-14T00:00:00.000Z',
+        },
+      ]),
+    );
+    let webReachable = false;
+    const owner = new LiveShareOwnerService({
+      web: {
+        createShare: (): Promise<never> =>
+          Promise.reject(new Error('not used')),
+        deleteShare: (): Promise<boolean> => Promise.resolve(true),
+        addViewer: (): Promise<never> => Promise.reject(new Error('not used')),
+        removeViewer: (_shareId, viewerId): Promise<boolean> =>
+          webReachable
+            ? Promise.resolve(onWeb.delete(viewerId))
+            : Promise.reject(new Error('offline')),
+        listViewers: (): Promise<never> =>
+          Promise.resolve({ viewers: [...onWeb.values()] } as never),
+        sharedWithMe: (): Promise<never> =>
+          Promise.reject(new Error('not used')),
+      },
+      hosting: {
+        refresh: (): Promise<void> => Promise.resolve(),
+        endGrant: (grantId: string): void =>
+          harness.transport.endGrant(grantId),
+        viewingNow: (shareId: string): string[] =>
+          harness.transport.viewingNow(shareId),
+      },
+      hostList: harness.store,
+      ownerAccountId: (): string => liveShare.OWNER_ACCOUNT,
+      flagEnabled: (): boolean => true,
+      hostDeviceId: (): Promise<string> => Promise.resolve('a'.repeat(22)),
+    });
+    const entry = {
+      kind: 'worktree' as const,
+      projectId: 'project',
+      entryId: liveShare.SHARED,
+      title: 'can-9912-billing-retry',
+    };
+    await expect(owner.remove(entry, liveShare.GRANT_A)).resolves.toMatchObject(
+      {
+        ok: true,
+      },
+    );
+    await liveShare.waitFor(() => a.statuses.at(-1) === 'removed');
+    const state = await owner.state(entry);
+    expect(state.ok && state.state.people.map((p) => p.viewerId)).toEqual([
+      liveShare.GRANT_B,
+    ]);
+    expect(
+      (await harness.store.get('project', liveShare.SHARED)).share?.viewerIds,
+    ).toEqual([liveShare.GRANT_B]);
+    // Once the web is back, the next read finishes the removal there.
+    webReachable = true;
+    await owner.state(entry);
+    expect([...onWeb.keys()]).toEqual([liveShare.GRANT_B]);
+  });
+
+  it('ends an open stream once its grant is gone, and refuses viewers while not hosting', async () => {
+    let active = true;
+    const harness = await liveShare.createHarness({
+      readmitIntervalMs: 50,
+      active: (): boolean => active,
+    });
+    const a = liveShare.createViewer(harness, liveShare.GRANT_A, 'user-a');
+    a.connection.open();
+    await liveShare.waitFor(() => a.statuses.at(-1) === 'connected');
+    // Core admits an open stream again on its own: removing the grant from
+    // the list ends it even when nothing calls endGrant.
+    await a.connection.subscribe('files', 'core.liveShareHost.files.watch', {
+      fileRootId: 'project',
+    });
+    await liveShare.waitFor(() => harness.watching() === 1);
+    await harness.store.removeViewer(liveShare.SHARE_ID, liveShare.GRANT_A);
+    await liveShare.waitFor(() => harness.watching() === 0);
+    await liveShare.waitFor(() => a.statuses.at(-1) === 'removed');
+
+    // Not hosting (the owner's flag off): the host refuses an admitted
+    // viewer's reads and new handshakes, whatever the relay routes.
+    const b = liveShare.createViewer(harness, liveShare.GRANT_B, 'user-b');
+    b.connection.open();
+    await liveShare.waitFor(() => b.statuses.at(-1) === 'connected');
+    active = false;
+    await expect(
+      b.connection.call('core.liveShareTranscript.chats.list', {}),
+    ).rejects.toThrow();
+    const late = liveShare.createViewer(harness, liveShare.GRANT_B, 'user-b');
+    late.connection.open();
+    await liveShare.flushRelay(60);
+    expect(late.statuses).not.toContain('connected');
+  });
+
+  it('ends viewers as unavailable when hosting pauses, and they come back', async () => {
+    const harness = await liveShare.createHarness();
+    const a = liveShare.createViewer(harness, liveShare.GRANT_A, 'user-a');
+    a.connection.open();
+    await liveShare.waitFor(() => a.statuses.at(-1) === 'connected');
+    // A pause (flag off, or the host list unreadable) is not a revoke: the
+    // viewer reconnects once hosting resumes.
+    harness.transport.endAllGrants('unavailable');
+    await liveShare.waitFor(
+      () => a.statuses.filter((status) => status === 'connected').length >= 2,
+    );
+    expect(a.statuses).not.toContain('removed');
+  });
+
+  it('ends the open streams of a device the relay announces under another account, at once', async () => {
+    const harness = await liveShare.createHarness();
+    const a = liveShare.createViewer(harness, liveShare.GRANT_A, 'user-a');
+    a.connection.open();
+    await liveShare.waitFor(() => a.statuses.at(-1) === 'connected');
+    await a.connection.subscribe('t', 'core.liveShareTranscript.events', {});
+    await liveShare.waitFor(() => harness.chatListeners() === 1);
+    // No request from the viewer follows, and re-admission is 15 s away:
+    // the announcement alone ends the device's sessions and their streams.
+    const relay = a.relay();
+    expect(relay).not.toBeNull();
+    if (relay) harness.host.viewerOnline(relay, 'user-other');
+    await liveShare.waitFor(() => harness.chatListeners() === 0, 1_000);
+    expect(a.statuses).not.toContain('removed');
+
+    // The same when the device went offline first (its session suspended,
+    // not closed) and comes back under another account.
+    const b = liveShare.createViewer(harness, liveShare.GRANT_B, 'user-b');
+    b.connection.open();
+    await liveShare.waitFor(() => b.statuses.at(-1) === 'connected');
+    await b.connection.subscribe('t', 'core.liveShareTranscript.events', {});
+    await liveShare.waitFor(() => harness.chatListeners() === 1);
+    const relayB = b.relay();
+    expect(relayB).not.toBeNull();
+    if (relayB) {
+      harness.host.viewerOffline(relayB);
+      harness.host.viewerOnline(relayB, 'user-other');
+    }
+    await liveShare.waitFor(() => harness.chatListeners() === 0, 1_000);
+  });
+
+  it('ends a session whose stream falls behind its secret checks, as unavailable', async () => {
+    let ready = true;
+    const harness = await liveShare.createHarness({
+      secretSafeReady: (): boolean => ready,
+    });
+    const a = liveShare.createViewer(harness, liveShare.GRANT_A, 'user-a');
+    a.connection.open();
+    await liveShare.waitFor(() => a.statuses.at(-1) === 'connected');
+    // Closing a view the viewer asked to close ends that stream only.
+    await a.connection.subscribe('u', 'core.liveShareTranscript.events', {});
+    await liveShare.waitFor(() => harness.chatListeners() === 1);
+    await a.connection.unsubscribe('u');
+    await liveShare.waitFor(() => harness.chatListeners() === 0);
+    await liveShare.flushRelay(20);
+    expect(a.statuses.at(-1)).toBe('connected');
+    await a.connection.subscribe('t', 'core.liveShareTranscript.events', {});
+    await liveShare.waitFor(() => harness.chatListeners() === 1);
+    const burst = (from: number): void => {
+      for (let index = from; index < from + 400; index += 1)
+        harness.pushChat({
+          schemaVersion: 1,
+          eventId: `burst-${index}`,
+          occurredAt: new Date().toISOString(),
+          projectId: 'project',
+          worktreeId: liveShare.SHARED,
+          baseRevision: 3 + index,
+          revision: 4 + index,
+          changes: [
+            {
+              type: 'message.upserted',
+              chatId: 'chat-1',
+              message: {
+                id: `burst-${index}`,
+                role: 'assistant',
+                blocks: [{ type: 'text', text: 'tick' }],
+                timestamp: 3 + index,
+              },
+            },
+          ],
+        });
+    };
+    // A burst in one tick (a big checkout, say) drains: the session stays.
+    burst(0);
+    await liveShare.flushRelay(40);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(harness.chatListeners()).toBe(1);
+    expect(a.statuses.at(-1)).toBe('connected');
+    // The checks stall while the owner's chat keeps changing: the host
+    // stops queueing and the viewer is told to come back, not removed.
+    ready = false;
+    burst(400);
+    await liveShare.waitFor(() => harness.chatListeners() === 0, 2_000);
+    ready = true;
+    await liveShare.waitFor(() => a.statuses.at(-1) === 'connected', 10_000);
+    expect(a.statuses).not.toContain('removed');
+  });
+
+  it('reconnects a viewer whose stream ended unavailable, and leaves another account share alone', async () => {
+    const { LiveShareOwnerService } =
+      await import('../../live-share/owner-service');
+    let fault: Error | null = null;
+    const harness = await liveShare.createHarness({
+      readmitIntervalMs: 50,
+      admitFault: (): Error | null => fault,
+    });
+    const a = liveShare.createViewer(harness, liveShare.GRANT_A, 'user-a');
+    a.connection.open();
+    await liveShare.waitFor(() => a.statuses.at(-1) === 'connected');
+    await a.connection.subscribe('t', 'core.liveShareTranscript.events', {});
+    await liveShare.waitFor(() => harness.chatListeners() === 1);
+    // core-daemon unreachable during a re-admission: not a revoke. The
+    // session ends as unavailable, the viewer reconnects once admission
+    // works again, and its stream opens again.
+    fault = new Error('core-daemon unreachable');
+    await liveShare.waitFor(() => a.statuses.at(-1) !== 'connected');
+    fault = null;
+    await liveShare.waitFor(() => a.statuses.at(-1) === 'connected', 10_000);
+    await liveShare.waitFor(() => harness.chatListeners() === 1);
+    expect(a.statuses).not.toContain('removed');
+
+    // Another account signed in on this computer neither sees nor removes
+    // the share, even though the web answers not_found for it.
+    const other = new LiveShareOwnerService({
+      web: {
+        createShare: (): Promise<never> => Promise.reject(new Error('x')),
+        deleteShare: (): Promise<boolean> => Promise.resolve(true),
+        addViewer: (): Promise<never> => Promise.reject(new Error('x')),
+        removeViewer: (): Promise<boolean> => Promise.resolve(true),
+        listViewers: (): Promise<never> =>
+          Promise.reject(
+            Object.assign(new Error('not found'), {
+              payload: { kind: 'not_found' },
+            }),
+          ),
+        sharedWithMe: (): Promise<never> => Promise.reject(new Error('x')),
+      },
+      hosting: {
+        refresh: (): Promise<void> => Promise.resolve(),
+        endGrant: (grantId: string): void =>
+          harness.transport.endGrant(grantId),
+        viewingNow: (): string[] => [],
+      },
+      hostList: harness.store,
+      ownerAccountId: (): string => 'another-account',
+      flagEnabled: (): boolean => true,
+      hostDeviceId: (): Promise<string> => Promise.resolve('a'.repeat(22)),
+    });
+    const entry = {
+      kind: 'worktree' as const,
+      projectId: 'project',
+      entryId: liveShare.SHARED,
+      title: 'can-9912-billing-retry',
+    };
+    await expect(other.state(entry)).resolves.toEqual({
+      ok: false,
+      reason: 'unavailable',
+    });
+    expect(
+      (await harness.store.get('project', liveShare.SHARED)).share?.viewerIds,
+    ).toEqual([liveShare.GRANT_A, liveShare.GRANT_B]);
+    expect(a.statuses.at(-1)).toBe('connected');
+  }, 30_000);
+
+  it('backs off reconnects when a stream fails every time it opens', async () => {
+    const harness = await liveShare.createHarness({ failWatchOnOpen: true });
+    const a = liveShare.createViewer(harness, liveShare.GRANT_A, 'user-a');
+    a.connection.open();
+    await liveShare.waitFor(() => a.statuses.at(-1) === 'connected');
+    await a.connection.subscribe('files', 'core.liveShareHost.files.watch', {
+      fileRootId: 'project',
+    });
+    const before = harness.admitted.length;
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    // A session that closes soon after opening waits before the next one,
+    // so the two computers don't spin.
+    expect(harness.admitted.length - before).toBeLessThan(12);
+  }, 10_000);
+
+  it('checks a read again on the file actually read', async () => {
+    // The first look is fooled: every path is itself and has one link, as if
+    // a link were swapped in after it.
+    const harness = await liveShare.createHarness({
+      fileScopeIo: {
+        realpath: (path) => Promise.resolve(path),
+        stat: () => Promise.resolve({ isFile: () => true, nlink: 1 }),
+      },
+    });
+    const a = liveShare.createViewer(harness, liveShare.GRANT_A, 'user-a');
+    a.connection.open();
+    await liveShare.waitFor(() => a.statuses.at(-1) === 'connected');
+    const read = (relativePath: string): Promise<unknown> =>
+      a.connection.call('core.liveShareHost.files.read', {
+        fileRootId: 'project',
+        relativePath,
+      });
+    await expect(read('linked.txt')).rejects.toThrow("This file isn't shared.");
+    await expect(read('cross-root.txt')).rejects.toThrow(
+      "This file isn't shared.",
+    );
+    await expect(read('src/retry.ts')).resolves.toMatchObject({
+      content: 'export const v = 1;\n',
+    });
+  });
+});
+
+describe('live share hosting follows the owner flag (CAN-10120, D27)', () => {
+  afterEach(async () => {
+    await liveShare.disposeLiveShareHarness();
+  });
+
+  it('advertises and admits only while the flag is on, and ends open sessions when it turns off', async () => {
+    const { LiveShareHosting } = await import('../../live-share/hosting');
+    const harness = await liveShare.createHarness();
+    let flag = false;
+    const relayCalls: string[] = [];
+    const hosting = new LiveShareHosting({
+      flagEnabled: (): boolean => flag,
+      ownerAccountId: (): string => liveShare.OWNER_ACCOUNT,
+      listShares: async (): Promise<LiveShareHostShare[]> => [
+        ...(await harness.store.list()),
+      ],
+      reconcileRelay: (): void => {
+        relayCalls.push(hosting.hosting() ? 'live-share' : 'none');
+        harness.host.announce(hosting.hosting() ? ['live-share'] : []);
+      },
+      onPresenceChange: (): void => undefined,
+    });
+    // Off: shares on the list are not advertised, so no viewer reaches it.
+    await hosting.refresh();
+    expect(hosting.hosting()).toBe(false);
+    expect(relayCalls.at(-1)).toBe('none');
+    const a = liveShare.createViewer(harness, liveShare.GRANT_A, 'user-a');
+    a.connection.open();
+    await liveShare.flushRelay(40);
+    expect(a.relay()?.peers).toEqual([]);
+    expect(harness.transport.viewingNow(liveShare.SHARE_ID)).toEqual([]);
+    // On: advertised, the viewer connects.
+    flag = true;
+    hosting.flagChanged();
+    // Turning the flag on reads the host list again, then advertises.
+    await liveShare.waitFor(() => relayCalls.at(-1) === 'live-share');
+    await liveShare.waitFor(() => a.statuses.at(-1) === 'connected');
+    // Off again: open sessions end and nothing is advertised.
+    flag = false;
+    const detach = hosting.attach(
+      {
+        connectionStatus: 'connected',
+        peers: [],
+        features: [],
+        start: () => undefined,
+        stop: () => undefined,
+        announce: () => undefined,
+        reconnectNow: () => undefined,
+        sendFrame: (): boolean => false,
+        onFrame: () => (): void => undefined,
+        onPeerOffline: () => (): void => undefined,
+        onPeerOnline: () => (): void => undefined,
+        onUndeliverable: () => (): void => undefined,
+      },
+      () => {
+        throw new Error('not used');
+      },
+    );
+    hosting.flagChanged();
+    detach();
+    harness.transport.endAllGrants();
+    await liveShare.waitFor(() => a.statuses.at(-1) !== 'connected');
+    expect(relayCalls.at(-1)).toBe('none');
+    expect(hosting.hosting()).toBe(false);
   });
 });

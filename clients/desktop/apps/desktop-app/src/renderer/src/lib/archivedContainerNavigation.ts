@@ -23,7 +23,6 @@ import { useProjectsStore } from '@/stores/projectsStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useArchivedContainersStore } from '@/stores/archivedContainersStore';
-import { useSharedContainerReplicasStore } from '@/stores/sharedContainerReplicasStore';
 
 /** Open the archived-container viewer on the surface owning `workspaceId`. */
 export function openArchivedContainerSurface(
@@ -39,8 +38,6 @@ export function openArchivedContainerSurface(
   // The container viewer and the legacy single-chat archive overlay share the
   // cowork surface; close the legacy overlay so it cannot cover the viewer.
   useStandaloneChatStore.getState().closeArchiveOverlay();
-  useSharedContainerReplicasStore.getState().closeViewer();
-  useSharedContainerReplicasStore.getState().closePastShares();
   // Default Bot only: its archived viewer uses the singleton Bot window stores.
   if (workspaceId === APP_ADVISOR_PROJECT_ID) {
     // The App Advisor viewer renders in the popout window, whose renderer has
@@ -69,8 +66,6 @@ export function openArchivedContainerSurface(
 export function openArchivedOverviewSurface(workspaceId: string): void {
   const { openOverview } = useArchivedContainersStore.getState();
   useStandaloneChatStore.getState().closeArchiveOverlay();
-  useSharedContainerReplicasStore.getState().closeViewer();
-  useSharedContainerReplicasStore.getState().closePastShares();
   if (isBotProjectId(workspaceId)) {
     openOverview(workspaceId);
     return;

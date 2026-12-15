@@ -20,8 +20,8 @@ import type {
 import {
   CanopyOperationError,
   canopyInvalidArgumentError,
-  type CanopyHandlerContext,
-} from '@canopy/core-runtime';
+} from '@canopy/core-runtime/runtime/errors';
+import { type CanopyHandlerContext } from '@canopy/core-runtime';
 import type { DesktopDomainAdapter } from './desktop-runtime';
 import type { ChatCommandRoute } from './core-chat-command-adapter';
 import { ChatCommandKeyFingerprints } from './chat-command-key-fingerprints';
@@ -43,6 +43,105 @@ export function withLegacyChatMessageCommand<Result>(
     { request, releaseAdmission, executionOptions },
     call,
   );
+}
+
+/** The terminal prompt command fields `core.chat.message.send` carries. */
+const TERMINAL_PROMPT_WIRE_FIELDS: ReadonlySet<string> = new Set([
+  'type',
+  'chatId',
+  'userMessageId',
+  'turnTimerMessageId',
+  'text',
+]);
+
+/**
+ * CAN-9199 B2-A (S31b): the `chat.send_message` fields `core.chat.message.send`
+ * carries; a standard send with anything else keeps main-only state.
+ */
+const SEND_MESSAGE_WIRE_FIELDS: ReadonlySet<string> = new Set([
+  'type',
+  'chatId',
+  'userMessageId',
+  'text',
+  'sendWhileRunning',
+  'steerTurnId',
+  'trackedPlanImplementation',
+  'planReviewApproval',
+]);
+
+const WIRE_FIELDS: Readonly<Record<string, ReadonlySet<string>>> = {
+  'chat.commit_terminal_initial_prompt': TERMINAL_PROMPT_WIRE_FIELDS,
+  'chat.send_message': SEND_MESSAGE_WIRE_FIELDS,
+};
+
+function isPortableChatMessage(
+  request: ChatCommandEnvelope,
+  options?: ChatCommandExecutionOptions,
+): boolean {
+  const { command } = request;
+  const wire = WIRE_FIELDS[command.type];
+  // Portal-origin commands keep their origin checks in process.
+  return (
+    request.origin !== 'portal' &&
+    options === undefined &&
+    wire !== undefined &&
+    Object.entries(command).every(
+      ([field, value]) => value === undefined || wire.has(field),
+    )
+  );
+}
+
+export function isPortableTerminalPrompt(
+  request: ChatCommandEnvelope,
+  options?: ChatCommandExecutionOptions,
+): boolean {
+  return (
+    request.command.type === 'chat.commit_terminal_initial_prompt' &&
+    isPortableChatMessage(request, options)
+  );
+}
+
+/**
+ * CAN-9199 S31a: what a daemon route needs from the legacy command this
+ * instruction runs for, if any: whether it carries main-only state the wire
+ * params drop (attachments, file references, pending system instructions,
+ * input mode, watcher facts, execution options), and its admission release.
+ */
+export function capturedLegacyChatMessageCommand():
+  | {
+      readonly carriesHostState: boolean;
+      readonly releaseAdmission: () => void;
+    }
+  | undefined {
+  const context = legacyRequest.getStore();
+  if (!context) return undefined;
+  const carriesHostState = !isPortableChatMessage(
+    context.request,
+    context.executionOptions,
+  );
+  return {
+    carriesHostState,
+    releaseAdmission: () => context.releaseAdmission?.(),
+  };
+}
+
+/**
+ * The legacy command and host-only execution options captured for the
+ * current chat message instruction, if a legacy entry point dispatched it.
+ * A route that sends the instruction elsewhere reads them to keep the
+ * remote-controller authorization the in-process port enforces.
+ */
+export function currentLegacyChatMessageCommand():
+  | {
+      readonly request: ChatCommandEnvelope;
+      readonly executionOptions?: ChatCommandExecutionOptions;
+    }
+  | undefined {
+  const context = legacyRequest.getStore();
+  if (!context) return undefined;
+  return context.executionOptions
+    ? { request: context.request, executionOptions: context.executionOptions }
+    : { request: context.request };
 }
 
 /** Main-only acceptance bookkeeping, carried beside the portable command. */
@@ -540,6 +639,22 @@ export function createCoreChatMessageAdapter(
           details: {
             reason: 'unserved',
             unsupported: ['mutation.acquisitionId'],
+          },
+          retry: { kind: 'never' },
+        });
+      // The window's own edit sets its attachments from the captured legacy
+      // command; a core caller's host paths are refused, never dropped
+      // (CAN-9199 S29a). Only the daemon route's trusted binding sends them.
+      if (
+        params.mutation.kind === 'edit' &&
+        params.mutation.attachments !== undefined
+      )
+        throw new CanopyOperationError({
+          kind: 'capability_unavailable',
+          message: 'Queued edit attachments are not available on this core.',
+          details: {
+            reason: 'unserved',
+            unsupported: ['mutation.attachments'],
           },
           retry: { kind: 'never' },
         });

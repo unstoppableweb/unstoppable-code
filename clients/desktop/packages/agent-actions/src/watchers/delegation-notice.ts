@@ -1,7 +1,8 @@
+import { DELEGATION_NOTICE_KIND } from '@canopy/protocol/delegation';
 import type { AgentActionBrand } from '../brand';
 import { stringifyAgentWatcherPayload } from './fired-message';
 
-export const DELEGATION_NOTICE_KIND = 'Delegate finished';
+export { DELEGATION_NOTICE_KIND };
 
 export type DelegationNoticeStatus =
   | 'completed'

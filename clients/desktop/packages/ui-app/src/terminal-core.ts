@@ -45,3 +45,4 @@ export {
   notifyTerminalInput,
   subscribeTerminalInput,
 } from './code/terminal/terminal-input';
+export { terminalFailureDisplay } from './code/terminal/terminal-shell-unavailable';

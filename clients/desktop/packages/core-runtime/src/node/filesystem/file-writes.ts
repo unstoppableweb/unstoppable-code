@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import {
   link,
@@ -6,12 +6,14 @@ import {
   mkdir,
   mkdtemp,
   open,
+  readdir,
   realpath,
   rm,
   stat,
   type FileHandle,
 } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import {
   WORKER_FILESYSTEM_DIRECTORY_CREATE_ERROR_CODES,
   WORKER_FILESYSTEM_FILE_WRITE_ERROR_CODES,
@@ -71,6 +73,11 @@ const WRITE_LABEL = 'Write target';
 // `constants` (CAN-4100).
 function noFollowFlag(): number {
   return constants.O_NOFOLLOW ?? 0;
+}
+
+/** Opening a pipe never waits for a writer (POSIX; absent on Windows). */
+function nonBlockFlag(): number {
+  return constants.O_NONBLOCK ?? 0;
 }
 
 function errorCode(error: unknown): unknown {
@@ -294,12 +301,122 @@ function writeResult(
   };
 }
 
+/** The lock folder under a data root that `file.write` replaces share. */
+export function fileWriteLockDirectory(dataRoot: string): string {
+  return join(dataRoot, 'locks', 'file-writes');
+}
+
+/**
+ * The `worker.filesystem.file.write` schema revision a host advertises when
+ * its replaces take the shared lock below (CAN-9912). It adds no field, so a
+ * client never sends it. Desktop main routes a text save only to a daemon
+ * that advertises it; any other save stays in main.
+ */
+export const WORKER_FILESYSTEM_FILE_WRITE_SHARED_LOCK_REVISION = 2;
+
+/** How long a replace waits for another process's replace of the file. */
+const REPLACE_LOCK_WAIT_MS = 10_000;
+const REPLACE_LOCK_POLL_MS = 20;
+
+// Publish the owner in the name, atomically with the exclusive create. A
+// reader can never mistake a half-written claim for an abandoned one.
+const claimOwner = `${process.pid}.${Math.trunc(performance.timeOrigin)}`;
+
+/**
+ * Only positive evidence of exit permits removal. A suspended holder may
+ * already be inside truncate or write. A reused PID, an unknown format or
+ * a failed permission check conservatively keeps the claim live.
+ */
+function holderExited(suffix: string): boolean {
+  const match = /^(\d+)\.\d+\.[a-f0-9-]{36}\.lock$/.exec(suffix);
+  if (!match) return false;
+  const pid = Number(match[1]);
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid)
+    return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return errorCode(error) === 'ESRCH';
+  }
+}
+
+async function soleLiveClaim(
+  directory: string,
+  prefix: string,
+  mine: string,
+): Promise<boolean> {
+  for (const name of await readdir(directory)) {
+    if (name === mine || !name.startsWith(prefix)) continue;
+    if (!holderExited(name.slice(prefix.length))) return false;
+    // The nonce makes this exact name unique even if another waiter
+    // already reaped the claim and a successor has acquired the lock.
+    await rm(join(directory, name), { force: true });
+  }
+  return true;
+}
+
+/**
+ * Runs `replace` holding this file identity's lock in `directory`, so a
+ * replace in another process (desktop main or core-daemon) can't pass its
+ * version check between this one's check and its write. Each attempt creates
+ * its own uniquely named claim and holds the lock only when no other live
+ * claim exists. Otherwise it withdraws and retries until the deadline.
+ * A missing claim or a timeout is a conflict before any bytes are written.
+ */
+async function withCrossProcessReplaceLock<Result>(
+  directory: string | undefined,
+  identity: string,
+  signal: AbortSignal | undefined,
+  replace: (stillHeld: () => Promise<void>) => Promise<Result>,
+): Promise<Result> {
+  if (directory === undefined) return replace(() => Promise.resolve());
+  await mkdir(directory, { recursive: true });
+  const prefix = `${createHash('sha256').update(identity).digest('hex').slice(0, 40)}.`;
+  const deadline = Date.now() + REPLACE_LOCK_WAIT_MS;
+  for (;;) {
+    throwIfAborted(signal);
+    const mine = `${prefix}${claimOwner}.${randomUUID()}.lock`;
+    const claim = join(directory, mine);
+    await (await open(claim, 'wx')).close();
+    try {
+      if (await soleLiveClaim(directory, prefix, mine)) {
+        return await replace(async () => {
+          try {
+            await stat(claim);
+          } catch (error) {
+            if (errorCode(error) !== 'ENOENT') throw error;
+            throw revisionConflict(
+              'Another save took over this file. Nothing was written.',
+            );
+          }
+        });
+      }
+    } finally {
+      await rm(claim, { force: true });
+    }
+    if (Date.now() >= deadline)
+      throw revisionConflict(
+        'Another save of this file is still running. Nothing was written.',
+      );
+    // Jittered, so two processes that saw each other's claims don't keep
+    // withdrawing in step.
+    await new Promise((resolve) =>
+      setTimeout(
+        resolve,
+        REPLACE_LOCK_POLL_MS +
+          Math.floor(Math.random() * 2 * REPLACE_LOCK_POLL_MS),
+      ),
+    );
+  }
+}
+
 /** The tail of each file identity's queue of replaces in this process. */
 const replaceQueues = new Map<string, Promise<void>>();
 
 /**
- * Runs `replace` once every earlier replace of the same `dev:ino` settled.
- * In-process only: no OS advisory lock holds off another process.
+ * Runs `replace` once every earlier replace of the same `dev:ino` settled in
+ * this process; `withCrossProcessReplaceLock` holds off other processes.
  */
 async function serializeReplace<Result>(
   identity: string,
@@ -332,10 +449,13 @@ interface PinnedFile {
  * must be a regular file, and the path it was opened by must still resolve to
  * that same file, with no symlink on the way.
  */
-async function openContainedFile(targetReal: string): Promise<PinnedFile> {
+async function openContainedFile(
+  targetReal: string,
+  access: number = constants.O_RDWR,
+): Promise<PinnedFile> {
   let handle: FileHandle;
   try {
-    handle = await open(targetReal, constants.O_RDWR | noFollowFlag());
+    handle = await open(targetReal, access | noFollowFlag());
   } catch (error) {
     const code = errorCode(error);
     if (code === 'EISDIR')
@@ -375,10 +495,85 @@ async function openContainedFile(targetReal: string): Promise<PinnedFile> {
   }
 }
 
+/**
+ * Whether the file a replace names holds exactly its `content` now: how a
+ * caller settles a `file.write` replace whose reply was lost (CAN-9912). It
+ * resolves the target as the replace does, then checks under the same
+ * in-process queue and cross-process lock, so a replace already running in
+ * desktop main or core-daemon has finished. Only a regular file is opened,
+ * without following links or waiting on a pipe. Under the lock the path must
+ * still name the opened file, and its size must match before at most
+ * `content`'s byte length is read. Return that descriptor's stamp before
+ * releasing the lock. A mismatch returns null or throws.
+ */
+export async function confirmFilesystemFileWrite(
+  host: FilesystemEntryMutationHost,
+  params: Pick<
+    Extract<WorkerFilesystemFileWriteParams, { createOnly: false }>,
+    'scope' | 'fileRootId' | 'relativePath'
+  > & { readonly content: string },
+): Promise<{ sizeBytes: number; modifiedAtMs: number } | null> {
+  const bytes = Buffer.from(params.content, 'utf8');
+  const target = await resolveTarget(
+    host,
+    params.scope,
+    params.fileRootId,
+    params.relativePath,
+    WRITE_LABEL,
+  );
+  const targetReal = await resolveExistingEntryInsideRoot(
+    target.targetPath,
+    target.rootReal,
+  );
+  await assertOutsideExcludedDescendantRoots(
+    target.root,
+    [target.targetPath, targetReal],
+    { mayContainExcludedRoot: false },
+  );
+  if (!(await lstat(targetReal)).isFile()) return null;
+  const { handle, identity } = await openContainedFile(
+    targetReal,
+    constants.O_RDONLY | nonBlockFlag(),
+  );
+  try {
+    return await serializeReplace(identity, () =>
+      withCrossProcessReplaceLock(
+        host.fileWriteLockDirectory,
+        identity,
+        undefined,
+        async () => {
+          // A file renamed over the path while this waited is another file,
+          // whatever the opened one holds.
+          await assertStillPinned(targetReal, identity);
+          const before = await handle.stat({ bigint: true });
+          if (before.size !== BigInt(bytes.length)) return null;
+          if (!(await readAll(handle, bytes.length)).equals(bytes)) return null;
+          const after = await handle.stat({ bigint: true });
+          if (
+            after.size !== before.size ||
+            after.mtimeNs !== before.mtimeNs ||
+            after.ctimeNs !== before.ctimeNs
+          )
+            return null;
+          await assertStillPinned(targetReal, identity);
+          return {
+            sizeBytes: bytes.length,
+            modifiedAtMs:
+              Number(after.mtimeMs) + Number(after.mtimeNs % 1_000_000n) / 1e6,
+          };
+        },
+      ),
+    );
+  } finally {
+    await handle.close();
+  }
+}
+
 /** Refuses when `targetReal` no longer resolves, link-free, to `identity`. */
 async function assertStillPinned(
   targetReal: string,
   identity: string,
+  message = 'The file changed while it was being saved. Nothing was written.',
 ): Promise<void> {
   let current: { dev: bigint; ino: bigint };
   let currentReal: string;
@@ -396,9 +591,7 @@ async function assertStillPinned(
     currentReal !== targetReal ||
     `${current.dev}:${current.ino}` !== identity
   )
-    throw revisionConflict(
-      'The file changed while it was being saved. Nothing was written.',
-    );
+    throw revisionConflict(message);
 }
 
 /**
@@ -448,7 +641,12 @@ async function replaceFile(
     [target.targetPath, targetReal],
     { mayContainExcludedRoot: false },
   );
-  const pinned = await openContainedFile(targetReal);
+  // A queued save must not keep another writable handle open. Windows
+  // can defer the final mtime until the last writer closes.
+  const pinned = await openContainedFile(
+    targetReal,
+    constants.O_RDONLY | nonBlockFlag(),
+  );
   const { handle, identity } = pinned;
   const check = (): Promise<WorkerFilesystemFileWriteResult | null> =>
     checkExpectedVersion(
@@ -459,24 +657,51 @@ async function replaceFile(
       target.relativePath,
     );
   try {
-    // Serialized from the check through the write, so two saves under one
-    // version can't both win here.
-    return await serializeReplace(identity, async () => {
-      // A retry whose bytes already landed succeeds without writing again.
-      const settled = await check();
-      if (settled) return settled;
-      await host.beforeReplace?.(params.scope);
-      await io?.beforeEffect?.();
-      throwIfAborted(signal);
-      // Again after the host work, for a writer outside this process; a
-      // change between this stat and the write still lands unseen.
-      const changed = await check();
-      if (changed) return changed;
-      // In place: the inode, hard links and permissions stay; not atomic.
-      await handle.truncate(0);
-      await writeAll(handle, bytes);
-      return writeResult(target.relativePath, bytes, await handle.stat());
-    });
+    // Serialized from the check through the write, in this process and
+    // across processes sharing the host's lock folder, so two saves under
+    // one version can't both win.
+    return await serializeReplace(identity, () =>
+      withCrossProcessReplaceLock(
+        host.fileWriteLockDirectory,
+        identity,
+        signal,
+        async (stillHeld) => {
+          const writer = await openContainedFile(targetReal);
+          try {
+            if (writer.identity !== identity)
+              throw revisionConflict(
+                'The file changed while it was being saved. Nothing was written.',
+              );
+            // Check before invoking any hooks so a settled retry has no
+            // side effects. Without hooks the final check below suffices.
+            if (host.beforeReplace || io?.beforeEffect) {
+              const settled = await check();
+              if (settled) return settled;
+              await host.beforeReplace?.(params.scope);
+              await io?.beforeEffect?.();
+            }
+            throwIfAborted(signal);
+            // Recheck after host work. An external editor that takes no
+            // lock can still change the file between this stat and the write.
+            const changed = await check();
+            if (changed) return changed;
+            await stillHeld();
+            // In place: the inode, hard links and permissions stay; not atomic.
+            await writer.handle.truncate(0);
+            await writeAll(writer.handle, bytes);
+          } finally {
+            await writer.handle.close();
+          }
+          // The read-only handle still pins the inode under the same claim.
+          await assertStillPinned(
+            targetReal,
+            identity,
+            'The file changed while it was being saved.',
+          );
+          return writeResult(target.relativePath, bytes, await handle.stat());
+        },
+      ),
+    );
   } finally {
     await handle.close();
   }

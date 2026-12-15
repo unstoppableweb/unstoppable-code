@@ -15,7 +15,7 @@
 import type { IpcMainInvokeEvent } from 'electron';
 import { IPC_CHANNELS, type ChatEvent } from '@canopy/desktop-shared/types';
 import { ChatEventOutputEncoder } from '@canopy/desktop-shared/lib/chat-event-output';
-import { CODEX_COMMAND_OUTPUT_TRUNCATION_NOTICE } from '../codex/command-output-clamp';
+import { getCodexCommandOutputTruncationNotice } from '@canopy/core-runtime/node/agent/providers/codex';
 import { setRendererMessageEncoder } from '../lib/web-contents-send';
 import { validateId } from '../lib/validation';
 import { registerIpcHandler } from './register';
@@ -59,7 +59,7 @@ export class ChatEventOutputDelivery {
     if (!encoder) {
       encoder = new ChatEventOutputEncoder({
         nextRev: (): number => ++this.rev,
-        heads: [CODEX_COMMAND_OUTPUT_TRUNCATION_NOTICE],
+        heads: [getCodexCommandOutputTruncationNotice()],
       });
       this.encoders.set(target, encoder);
     }

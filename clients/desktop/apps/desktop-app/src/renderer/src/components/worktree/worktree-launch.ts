@@ -5,6 +5,7 @@ import type {
   SingleRepoSidebarItem,
 } from '@canopy/desktop-shared/types';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import { isRemoteWindow } from '@/client/relay-call';
 import {
   buildScriptEntries,
   findLaunchEntry,
@@ -280,11 +281,11 @@ export function stopWorktreeScript(
 
 /**
  * Stops every running script in a worktree: the row menu's Stop running
- * scripts, alone or across a bulk selection. The scripts store holds only
- * worktrees the user has opened, so main's runs are read too. Main lists the
- * latest run per script, which can hide an older instance still running, so
- * every script it knows is stopped: main cancels each running instance of a
- * key and does nothing for a key with none.
+ * scripts, alone or across a bulk selection. Local windows stop every live
+ * script main tracks for the worktree directly via `script:stop` with an empty
+ * `scriptKey`, covering keys absent from this window's store or hidden behind
+ * a settled entry without depending on persisted history (which fails closed
+ * during a daemon outage). Remote windows keep the history-backed per-key stop.
  */
 export async function stopWorktreeScripts(
   projectId: string,
@@ -295,18 +296,33 @@ export async function stopWorktreeScripts(
   for (const [scriptKey, run] of Object.entries(runs ?? {})) {
     if (run.status === 'running') keys.add(scriptKey);
   }
-  try {
-    const persisted = await window.api.loadWorktreeScriptRuns({
-      projectId,
-      worktreeId,
-      maxLines: 0,
-    });
-    for (const run of persisted) keys.add(run.script.scriptKey);
-  } catch (cause: unknown) {
-    // The store's own runs still stop below.
-    reportClientAppError(cause);
+  const remoteWindow =
+    typeof window !== 'undefined' &&
+    typeof window.api?.remoteControl?.getContext === 'function' &&
+    isRemoteWindow();
+  if (remoteWindow) {
+    try {
+      const persisted = await window.api.loadWorktreeScriptRuns({
+        projectId,
+        worktreeId,
+        maxLines: 0,
+      });
+      for (const run of persisted) keys.add(run.script.scriptKey);
+    } catch (cause: unknown) {
+      for (const key of Object.keys(runs ?? {})) keys.add(key);
+      reportClientAppError(cause);
+    }
+    for (const scriptKey of keys) {
+      stopWorktreeScript(projectId, worktreeId, scriptKey);
+    }
+    return;
   }
   for (const scriptKey of keys) {
     stopWorktreeScript(projectId, worktreeId, scriptKey);
+  }
+  try {
+    await window.api.stopScript({ projectId, worktreeId, scriptKey: '' });
+  } catch (cause: unknown) {
+    reportClientAppError(cause);
   }
 }

@@ -12,15 +12,15 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type {
   AgentProviderType,
-  PersistedChatMessage,
   StandaloneArchiveSnapshotFile,
   StandaloneChatMetaFile,
 } from '@canopy/desktop-shared/types';
 import {
   getWorkspaceChatHistoryConversationFilePath,
   getWorkspaceChatHistoryMetaFilePath,
-  getWorkspaceChatHistorySummaryFilePath,
+  getWorkspacesRootDir,
 } from './paths';
+import { readStandaloneHistorySummary } from '@canopy/core-runtime/node/chat/history-archive';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
 import { isErrnoException, isRecord } from './type-guards';
 
@@ -47,35 +47,6 @@ function isStandaloneChatMetaFile(
     typeof value.description === 'string' &&
     typeof value.createdAt === 'string'
   );
-}
-
-function extractTextBlocks(message: PersistedChatMessage): string[] {
-  return message.blocks
-    .filter(
-      (block): block is Extract<typeof block, { type: 'text' }> =>
-        block.type === 'text' && typeof block.text === 'string',
-    )
-    .map((block) => block.text.trim())
-    .filter(Boolean);
-}
-
-export function buildArchiveConversationText(
-  messages: PersistedChatMessage[],
-): string {
-  return messages
-    .map((message) => {
-      const text = extractTextBlocks(message).join('\n');
-      if (!text) return null;
-      const role =
-        message.role === 'user'
-          ? 'User'
-          : message.role === 'assistant'
-            ? 'Assistant'
-            : 'System';
-      return `${role}: ${text}`;
-    })
-    .filter((value): value is string => typeof value === 'string')
-    .join('\n\n');
 }
 
 async function sourceHash(path: string): Promise<string> {
@@ -306,76 +277,14 @@ export async function readArchiveMetaForIndex(
   return parsed;
 }
 
-export async function writeArchiveSnapshot(
-  projectId: string,
-  chatId: string,
-  snapshot: StandaloneArchiveSnapshotFile,
-): Promise<void> {
-  const filePath = getWorkspaceChatHistoryConversationFilePath(
-    resolveCoworkWorkspaceId(projectId),
-    chatId,
-  );
-  const store = await getStandaloneHistoryStorage(projectId, chatId);
-  if (!store) {
-    const target = new ChatStorageV2(dirname(filePath), chatId, [filePath]);
-    const { messages, ...metadata } = snapshot.tab;
-    await target.migrate(() =>
-      Promise.resolve({
-        revision: 0,
-        index: { activeTabId: '', runtimeByChatId: {} },
-        recovery: {
-          receipts: [],
-          mutationIds: [],
-          removedTabIds: [],
-          removedArchiveEntryIds: [],
-          removedMessageIds: [],
-        },
-        chats: iterateAsync([
-          {
-            metadata,
-            archive: {
-              archivedAt: snapshot.archivedAt,
-              turnCount: messages.filter((message) => message.role === 'user')
-                .length,
-            },
-            messages: iterateAsync(messages),
-          },
-        ]),
-      }),
-    );
-    return;
-  }
-  await new ChatStateV2Backend(store).transact(
-    () => [
-      {
-        type: 'archive.upserted',
-        entry: {
-          tab: snapshot.tab,
-          archivedAt: snapshot.archivedAt,
-          turnCount: snapshot.tab.messages.filter(
-            (message) => message.role === 'user',
-          ).length,
-        },
-        replaceTranscript: true,
-      },
-    ],
-    { source: 'import', fullTranscript: true },
-  );
-}
-
+/** Desktop shim over the shared core-runtime summary read (CAN-9199 S37). */
 export async function readArchiveSummary(
   projectId: string,
   chatId: string,
 ): Promise<string> {
-  try {
-    return await readFile(
-      getWorkspaceChatHistorySummaryFilePath(
-        resolveCoworkWorkspaceId(projectId),
-        chatId,
-      ),
-      'utf8',
-    );
-  } catch {
-    return 'Summary not available.';
-  }
+  return readStandaloneHistorySummary(
+    getWorkspacesRootDir(),
+    resolveCoworkWorkspaceId(projectId),
+    chatId,
+  );
 }

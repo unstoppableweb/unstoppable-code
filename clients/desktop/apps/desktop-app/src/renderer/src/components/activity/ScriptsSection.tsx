@@ -13,10 +13,12 @@ import {
   Stack,
   DialogModal,
   LoadingSpinner,
+  NoticeButton,
   SourceInfoButton,
   Surface,
   CodeBlock,
 } from '@canopy/ui-shared/components';
+import { TRY_AGAIN_LABEL, TRYING_AGAIN_LABEL } from '@canopy/ui-shared';
 import { RocketLaunchIcon } from '@canopy/ui-shared/icons';
 import type {
   ScriptRunResponse,
@@ -33,6 +35,9 @@ import { SourceInfoModal } from './SourceInfoModal';
 import { buildScriptEntries, type ScriptEntry } from './script-utils';
 import { SourceInfoLayers } from './SourceInfoLayers';
 import { useProjectsStore } from '@/stores/projectsStore';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import { DesktopErrorBanner } from '@/components/shared/DesktopErrorBanner';
+import { DesktopRestartAppAction } from '@/components/shared/DesktopRestartAppAction';
 import {
   clearScriptRun,
   stopOrphanedScriptRun,
@@ -373,6 +378,9 @@ export function useScriptsHeaderChrome({
   const runs = useScriptsStore(
     (state) => state.runs[`${projectId}/${worktreeId}`],
   );
+  const historyError = useScriptsStore(
+    (state) => state.historyErrors[`${projectId}/${worktreeId}`],
+  );
   const count = project
     ? buildScriptEntries(project, worktreeId, applied).length
     : 0;
@@ -381,7 +389,12 @@ export function useScriptsHeaderChrome({
     : false;
   return {
     subtitle: count > 0 ? `${count} configured` : 'None configured',
-    collapsedIconColor: running ? 'amber' : count > 0 ? 'blue' : 'muted',
+    collapsedIconColor:
+      running || historyError !== undefined
+        ? 'amber'
+        : count > 0
+          ? 'blue'
+          : 'muted',
   };
 }
 
@@ -442,6 +455,13 @@ export function useScriptsSectionHostModel({
   );
   const worktreeKey = `${projectId}/${worktreeId}`;
   const scriptRuns = useScriptsStore((state) => state.runs[worktreeKey]);
+  const historyError = useScriptsStore(
+    (state) => state.historyErrors[worktreeKey],
+  );
+  const loadingHistory = useScriptsStore(
+    (state) => state.loadingHistory[worktreeKey] === true,
+  );
+  const loadWorktreeRuns = useScriptsStore((state) => state.loadWorktreeRuns);
   const startRun = useScriptsStore((state) => state.startRun);
   const completeRun = useScriptsStore((state) => state.completeRun);
   const completeStaleRun = useScriptsStore((state) => state.completeStaleRun);
@@ -616,6 +636,11 @@ export function useScriptsSectionHostModel({
       throw cause;
     }
   };
+  const retryHistory = (): void => {
+    void loadWorktreeRuns(projectId, worktreeId).catch((cause: unknown) => {
+      reportClientAppError(cause);
+    });
+  };
   return {
     identityKey: worktreeKey,
     entries: project ? bodyEntries : [],
@@ -668,6 +693,36 @@ export function useScriptsSectionHostModel({
     },
     supplementaryContent: (
       <>
+        {historyError !== undefined && (
+          <DesktopErrorBanner
+            errorSource="activity-scripts-history-load"
+            className=""
+            error={historyError.error}
+            {...(historyError.details === undefined
+              ? {}
+              : { details: historyError.details })}
+            {...(typeof historyError.error === 'object' &&
+            historyError.error.code ===
+              'external.background_service_unavailable'
+              ? {
+                  secondaryAction: (
+                    <NoticeButton
+                      onClick={retryHistory}
+                      busy={loadingHistory}
+                      busyLabel={TRYING_AGAIN_LABEL}
+                    >
+                      {TRY_AGAIN_LABEL}
+                    </NoticeButton>
+                  ),
+                  primaryAction: <DesktopRestartAppAction />,
+                }
+              : {
+                  onRetry: retryHistory,
+                  retrying: loadingHistory,
+                })}
+            testId="activity-scripts-history-error"
+          />
+        )}
         {infoEntry && (
           <ScriptSourceInfoModal
             entry={infoEntry}

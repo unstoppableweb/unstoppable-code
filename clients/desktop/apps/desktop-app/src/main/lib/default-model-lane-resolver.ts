@@ -47,6 +47,7 @@ import {
 import {
   isGatewayOnlyModel,
   isGatewayRoutableModel,
+  resolveGatewayModelEntry,
   resolveOrgGatewayOrganizationId,
 } from '@canopy/execution-engine/lib/gateway-model-availability';
 import { hasUsableModelGatewayCredential } from './model-gateway-credential-store';
@@ -1113,9 +1114,12 @@ export async function resolveConcreteModelDispatchability(
   const gatewayOrganizationId = resolveOrgGatewayOrganizationId(model);
   if (
     gatewayOrganizationId !== undefined &&
-    (await hasUsableModelGatewayCredential(gatewayOrganizationId).catch(
-      () => false,
-    ))
+    (await hasUsableModelGatewayCredential(
+      gatewayOrganizationId,
+      undefined,
+      // The key of the gateway this model belongs to (CAN-10012).
+      resolveGatewayModelEntry(model)?.aiGatewayId,
+    ).catch(() => false))
   )
     return 'dispatchable';
   // A GATEWAY-ONLY model skips the native shortcut entirely.

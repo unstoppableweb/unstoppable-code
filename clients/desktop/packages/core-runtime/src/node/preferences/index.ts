@@ -20,10 +20,12 @@ export type {
   PreferencesRepositoryHooks,
   PreferencesRepositoryOptions,
   PreferencesRepository,
+  PreferencesOwnerRepository,
 } from './repository';
 export { createPreferencesRepository } from './repository';
 export {
   documentEnablementChain,
+  enablementSnapshotOfCommit,
   expectedEnablementGenerationFromSnapshot,
   isPreferencesEnablementChainUnbroken,
   type ExpectedEnablementGeneration,
@@ -40,8 +42,21 @@ export {
   type WithStoredKeys,
 } from './preserve-stored-keys';
 export {
+  configInvalidArgumentError,
+  configNamespaceDocument,
+  configNotServedError,
+  configUnavailableStateError,
+  isConfigReadOnlyPreferenceNamespace,
+  isConfigWritableNamespace,
+  projectConfigGitNamespace,
+  projectConfigPreferenceNamespace,
+  projectReadOnlyPreferenceNamespace,
+  readConfigNamespaceDocument,
   storedClientLocalValues,
   type ClientLocalPreferences,
+  type ConfigPreferenceNamespace,
+  type ConfigReadOnlyPreferenceNamespace,
+  type CoreConfigNamespaceReadHost,
   type DomainPreferencesData,
   type StoredDomainPreferences,
 } from './domain-preferences';
@@ -57,20 +72,14 @@ export type {
   PreferencesRestoreOptions,
   PreferencesRestoreResult,
 } from './preferences-backup';
-export {
-  PREFERENCES_ROLLBACK_MIGRATION,
-  backupPreferences,
-  restorePreferencesBackup,
-} from './preferences-backup';
-export {
-  PRE_FORMAT_V2_COPY,
-  backUpBeforeFormatV2,
-  isPreFormatV2CopyPath,
-  type PreFormatV2BackupOptions,
-  type PreFormatV2BackupOutcome,
+// The backup, pre-format copy and downgrade restore runtimes are their own
+// subpaths (`./preferences-backup`, `./pre-format-backup`, `./reset-restore`),
+// so Electron main, which never runs them, does not load them through here.
+export type {
+  PreFormatV2BackupOptions,
+  PreFormatV2BackupOutcome,
 } from './pre-format-backup';
-export {
-  createDowngradeResetRestore,
-  type DowngradeResetRestore,
-  type DowngradeResetRestoreOptions,
+export type {
+  DowngradeResetRestore,
+  DowngradeResetRestoreOptions,
 } from './reset-restore';

@@ -1,0 +1,1237 @@
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  CanopyOperationError,
+  canopyInvalidArgumentError,
+  defineRuntimeModule,
+  type CanopyHandlerContext,
+  type RuntimeModule,
+} from '@canopy/core-runtime';
+import type { CoreChatTurnRuns } from '@canopy/core-runtime/node/agent/turns';
+import {
+  ChatScopePathEscapeError,
+  validateChatScopeIds,
+} from '@canopy/core-runtime/node/chat/host/workspace/chat-scope-paths';
+import { withTurnEnd } from '@canopy/core-runtime/node/chat/state/lib/chat-turn-ends';
+import { isInputLedger } from '@canopy/core-runtime/node/chat/state/services/chat-input-delivery-state';
+import {
+  ChatStateRepositoryLoadError,
+  ChatStateRevisionConflictError,
+} from '@canopy/core-runtime/node/chat/state/services/chat-state-contracts';
+import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
+import {
+  IdentifierValidationError,
+  validateId,
+} from '@canopy/core-runtime/node/identifiers';
+import {
+  evaluateStorageWrite,
+  StorageWriteRefusedError,
+  type StorageOwnershipRow,
+} from '@canopy/core-runtime/storage';
+import {
+  CORE_INSTRUCTION_DEFINITIONS,
+  type CanopyInstructionParams,
+  type CanopyInstructionResult,
+} from '@canopy/protocol/canopy-core';
+import {
+  isLegacyWorkflowArchiveScopeId,
+  isWorkflowAssistantScopeId,
+  PIPELINE_EDITOR_PROJECT_ID,
+} from '@canopy/protocol/chat-targets';
+import { stableStringify } from '@canopy/protocol/plans';
+import { readAutoResumeMetadata } from '@canopy/protocol/remote-control/shell';
+import { chatAgentSent } from '@canopy/protocol/remote-control/shell/external-agent-sender';
+import {
+  isChatScopeWriterLockError,
+  retiredChatScopeReason,
+} from './chat-host-ports';
+import {
+  type DaemonChatCommandFingerprints,
+  wrapChatModuleWithSharedCommandFingerprints,
+} from './chat-host-queue';
+import {
+  assertDerivedChatStorageConfined,
+  unservedScope,
+  unwrapCauseChain,
+} from './chat-host-reads';
+import { DaemonRepositoryPortRefusalError } from './chat-repository-port';
+import {
+  DaemonWorkspacePathTransientError,
+  DaemonWorkspaceScopeUnservedError,
+} from './chat-workspace-port';
+import {
+  DaemonWorkspacePathConfinementError,
+  DaemonWorkspaceS2ScopeUnservedError,
+  DaemonWorkspaceWorktreeUnknownError,
+} from './chat-workspace-port-s2';
+
+/**
+ * The daemon chat messaging module (CAN-9199 S31a): serves
+ * `core.chat.message.send` over the chat host's `ChatStateV2Repository` and
+ * its `CoreChatTurnRuns`.
+ *
+ * - `origin.kind: 'terminalInitialPrompt'` is served in full, as Electron
+ *   main's `commitTerminalInitialPrompt` does it: one transaction appends the
+ *   user message and its open `turn_timer`, names a placeholder-titled chat
+ *   from the prompt, and writes the keyed receipt. A managed-terminal input
+ *   the durable ledger retains for a native automation run is committed from
+ *   that row. An agent-sent input is refused typed before any write: its
+ *   sender context (bots, cowork, App Advisor) is revalidated only by main.
+ * - A standard send checks scope, retired scopes, the cloud-only and
+ *   main-only fields, the chat and its runtime, then hands its turn to the
+ *   host's `CoreChatTurnRuns`. A turn without a portable launch is refused by
+ *   every worker with `worker.agent.runLaunchUnavailable`, and the daemon
+ *   cannot build a launch yet (S31b / Lane 3). Electron main answers a send
+ *   whose dispatch fails before any provider accepted it with `applied`,
+ *   `turnDispatch: 'failed'` and the reason, after recording the turn's
+ *   unaccepted `failed` end. The daemon writes that same end state, user
+ *   message, closed timer, `unacceptedTurnEnds`, `turnEnds`, a `failed`
+ *   runtime and the keyed receipt, in ONE transaction after the hand-off, so
+ *   no admitted message is ever left without its end, even across a crash.
+ * - A send to a chat whose runtime shows an unfinished turn (which would
+ *   queue or steer) is refused `execution_uncomposed` before any write.
+ * - Keyed idempotency: scope-partitioned command keys bind
+ *   `[operation, params]` (without `_meta`); settled outcomes replay as
+ *   `already_applied`, and the repository's durable receipt replays after a
+ *   restart only under the same binding (`sendRequestFingerprint`), which
+ *   both receipt writers store; a receipt without one answers conflict.
+ * - Ownership: `chat_storage_v2` and `chat_storage_manifests` must admit the
+ *   daemon before any I/O; otherwise `capability_unavailable` `ownership`.
+ */
+
+/** The messaging instructions this module registers, sorted. */
+export const DAEMON_CHAT_MESSAGING_OPERATIONS = [
+  'core.chat.message.send',
+] as const;
+
+export const DAEMON_CHAT_MESSAGING_MODULE = 'core.daemon.chat-messaging';
+
+/** The `reason` of a standard send whose turn no worker could launch. */
+export const DAEMON_CHAT_TURN_LAUNCH_UNAVAILABLE_REASON =
+  'This core cannot start agent turns yet.';
+
+const TURN_NOT_STARTED_REASON = 'The agent turn could not be started.';
+const REASON_CHAT_CHANGED = 'The chat changed since this command read it.';
+const REASON_NOT_SAVED = 'The message was not saved.';
+const REASON_READ_ONLY = 'This chat is read-only.';
+const REASON_KEY_REUSED =
+  'This idempotency key was used with other parameters.';
+
+/** The longest message text this module stores, as the lifecycle module bounds text. */
+const MAX_TEXT_LENGTH = 512 * 1024;
+
+const MESSAGING_WRITE_NAMESPACES = [
+  'chat_storage_v2',
+  'chat_storage_manifests',
+] as const;
+
+/** Statuses of a turn that has not finished: a send would queue or steer. */
+const UNFINISHED_RUNTIME_STATUSES: ReadonlySet<string> = new Set([
+  'queued',
+  'starting',
+  'streaming',
+  'awaiting_input',
+  'completing',
+]);
+
+const MAX_BOUND_COMMAND_KEYS = 4_096;
+const TITLE_MAX_LENGTH = 40;
+
+type SendParams = CanopyInstructionParams<'core.chat.message.send'>;
+type SendResult = CanopyInstructionResult<'core.chat.message.send'>;
+type ScopeKey = { readonly projectId: string; readonly worktreeId: string };
+type ChatState = Awaited<ReturnType<ChatStateV2Repository['getState']>>;
+type PersistedTab = ChatState['tabsFile']['tabs'][number];
+type PersistedMessage = PersistedTab['messages'][number];
+type ChatMutation = Parameters<ChatStateV2Repository['transact']>[1][number];
+type ChatRuntime = ChatState['runtimeByChatId'][string];
+type InputLedgerRow = NonNullable<
+  Extract<PersistedTab['inputDelivery'], { rows: unknown }>
+>['rows'][number];
+type RetainedRequest = InputLedgerRow['payload'];
+
+/** What the module hands a standard send's turn to. */
+export interface DaemonChatTurnLaunchPort {
+  /**
+   * Starts the turn of an admitted send. Resolves to the portable reason the
+   * turn did not start, or `null` when a provider accepted it.
+   */
+  launch(request: {
+    readonly scope: ScopeKey;
+    readonly chatId: string;
+    readonly messageId: string;
+    readonly tab: PersistedTab;
+    readonly context: CanopyHandlerContext;
+  }): Promise<string | null>;
+}
+
+export interface DaemonChatMessagingModuleOptions {
+  readonly getRepository: () => ChatStateV2Repository | undefined;
+  readonly getTurns: () => CoreChatTurnRuns | undefined;
+  readonly dataRoot: string;
+  readonly ownership: readonly StorageOwnershipRow[];
+  readonly now?: () => number;
+  /** Test seam; production hands turns to the host's `CoreChatTurnRuns`. */
+  readonly launch?: DaemonChatTurnLaunchPort;
+  /**
+   * The chat host's command-key store shared with the lifecycle and queue
+   * modules, so a command id reused across chat write instructions conflicts
+   * instead of replaying another operation's receipt.
+   */
+  readonly commandFingerprints?: DaemonChatCommandFingerprints;
+  /**
+   * Wraps the module before it is served: the chat host passes the S27a
+   * scope admission (`wrapChatModuleWithScopeAdmission`) here, as it does for
+   * the lifecycle and queue modules. It wraps outside the shared command
+   * keys, so a fenced scope's answer binds no command key, and an admitted
+   * send is counted while it runs so a new fence waits for it to drain.
+   */
+  readonly admit?: (module: RuntimeModule) => RuntimeModule;
+}
+
+function unavailable(
+  reason: string,
+  message: string,
+  details: Record<string, string | string[]> = {},
+): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'capability_unavailable',
+    message,
+    details: { reason, ...details },
+    retry: { kind: 'never' },
+  });
+}
+
+function invalid(message: string): CanopyOperationError {
+  return canopyInvalidArgumentError(message);
+}
+
+function readId(value: string, label: string): string {
+  try {
+    validateId(value, label);
+  } catch {
+    throw invalid(`Invalid ${label}.`);
+  }
+  return value;
+}
+
+/** Workflow assistant scopes stay behind Electron main's owner guard. */
+function assertScopeServed(scope: ScopeKey): void {
+  const project = scope.projectId.toLowerCase();
+  const worktree = scope.worktreeId.toLowerCase();
+  if (
+    project === PIPELINE_EDITOR_PROJECT_ID ||
+    isWorkflowAssistantScopeId(scope.worktreeId) ||
+    isWorkflowAssistantScopeId(worktree) ||
+    isLegacyWorkflowArchiveScopeId(scope.worktreeId) ||
+    isLegacyWorkflowArchiveScopeId(worktree)
+  ) {
+    throw new CanopyOperationError({
+      kind: 'permission_denied',
+      message: 'Workflow assistant chats are not managed here.',
+      retry: { kind: 'never' },
+    });
+  }
+}
+
+/** Scope, confinement and storage failures as fixed-message typed errors. */
+function translateMessagingStorageError(
+  error: unknown,
+): CanopyOperationError | null {
+  for (const candidate of unwrapCauseChain(error)) {
+    if (candidate instanceof CanopyOperationError) return candidate;
+    if (
+      candidate instanceof DaemonWorkspaceScopeUnservedError ||
+      candidate instanceof DaemonWorkspaceS2ScopeUnservedError
+    ) {
+      return unservedScope(candidate.code, error);
+    }
+    if (candidate instanceof DaemonRepositoryPortRefusalError) {
+      if (candidate.code === 'invalid_project_id') {
+        return invalid('Invalid chat workspace identifier.');
+      }
+      return unservedScope(candidate.code, error);
+    }
+    if (candidate instanceof DaemonWorkspaceWorktreeUnknownError) {
+      if (candidate.code === 'invalid_worktree_id') {
+        return invalid('Invalid chat worktree identifier.');
+      }
+      return new CanopyOperationError(
+        candidate.code === 'worktree_unknown'
+          ? {
+              kind: 'not_found',
+              message: 'Chat worktree scope was not found.',
+              retry: { kind: 'never' },
+            }
+          : {
+              kind: 'failed_precondition',
+              message: 'Workspace worktree registry is unreadable.',
+              retry: { kind: 'never' },
+            },
+        error,
+      );
+    }
+    if (candidate instanceof DaemonWorkspacePathTransientError) {
+      return new CanopyOperationError(
+        {
+          kind: 'unavailable',
+          message: 'Chat storage is temporarily unavailable.',
+          retry: { kind: 'same_idempotency_key', delayMs: 1_000 },
+        },
+        error,
+      );
+    }
+    if (
+      candidate instanceof IdentifierValidationError ||
+      candidate instanceof ChatScopePathEscapeError ||
+      candidate instanceof DaemonWorkspacePathConfinementError ||
+      (candidate instanceof Error &&
+        candidate.message === 'W5 record workspace ID is invalid')
+    ) {
+      return invalid('Invalid chat scope identifier.');
+    }
+    if (candidate instanceof StorageWriteRefusedError) {
+      return new CanopyOperationError(
+        {
+          kind: 'failed_precondition',
+          message: 'Chat storage writes are refused for this host.',
+          details: { reason: candidate.reason },
+          retry: { kind: 'never' },
+        },
+        error,
+      );
+    }
+    if (isChatScopeWriterLockError(candidate)) {
+      return new CanopyOperationError(
+        {
+          kind: 'unavailable',
+          message: 'Chat storage writer lock is unavailable.',
+          details: { reason: candidate.code },
+          retry: { kind: 'never' },
+        },
+        error,
+      );
+    }
+    if (candidate instanceof ChatStateRepositoryLoadError) {
+      return new CanopyOperationError(
+        {
+          kind: 'unavailable',
+          message: 'Chat storage could not be loaded.',
+          retry: { kind: 'never' },
+        },
+        error,
+      );
+    }
+  }
+  return null;
+}
+
+/** Electron main's first-message title: the first non-empty line, 40 chars. */
+export function initialChatTitle(text: string): string {
+  const firstLine = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  const title = firstLine ?? 'New chat';
+  return (
+    title.slice(0, TITLE_MAX_LENGTH) +
+    (title.length > TITLE_MAX_LENGTH ? '...' : '')
+  );
+}
+
+function hasPlaceholderChatTitle(title: string): boolean {
+  const normalized = title.trim().toLowerCase();
+  return normalized === '' || normalized === 'new chat';
+}
+
+type UserPromptSource = Pick<RetainedRequest, 'userMessageId' | 'text'> &
+  Partial<
+    Pick<
+      RetainedRequest,
+      | 'autoResume'
+      | 'agentSent'
+      | 'remoteInput'
+      | 'fileReferences'
+      | 'attachmentPaths'
+      | 'attachmentPromptContexts'
+      | 'inputMode'
+      | 'initiationSource'
+      | 'watcherFired'
+      | 'contextProjectId'
+    >
+  >;
+
+/** The one stored user prompt record, as Electron main's `buildUserMessage` writes it. */
+function buildUserMessage(
+  source: UserPromptSource,
+  timestamp: number,
+): PersistedMessage {
+  const autoResume = readAutoResumeMetadata(source.autoResume);
+  return {
+    id: source.userMessageId,
+    role: 'user',
+    ...(autoResume ? { autoResume } : {}),
+    userMessageSource: autoResume
+      ? 'auto_resume'
+      : chatAgentSent(source.agentSent)
+        ? 'agent'
+        : source.watcherFired
+          ? 'watcher'
+          : source.initiationSource === 'hook'
+            ? 'hook'
+            : 'human',
+    ...(source.agentSent ? { agentSent: source.agentSent } : {}),
+    ...(source.remoteInput === true ? { remoteInput: true } : {}),
+    timestamp,
+    blocks: [
+      ...(source.fileReferences?.length
+        ? [
+            {
+              type: 'file_references' as const,
+              references: source.fileReferences,
+            },
+          ]
+        : []),
+      { type: 'text' as const, text: source.text },
+    ],
+    ...(source.attachmentPaths?.length
+      ? { attachmentPaths: source.attachmentPaths }
+      : {}),
+    ...(source.attachmentPromptContexts?.length
+      ? { attachmentPromptContexts: source.attachmentPromptContexts }
+      : {}),
+    ...(source.inputMode && !(autoResume && !autoResume.resendsUserMessage)
+      ? { inputMode: source.inputMode }
+      : {}),
+    ...(source.watcherFired ? { watcherFired: source.watcherFired } : {}),
+    ...(source.contextProjectId !== undefined
+      ? { contextProjectId: source.contextProjectId }
+      : {}),
+  };
+}
+
+/**
+ * The managed-terminal input the durable ledger retains for this message:
+ * a native automation run's input, or an agent send's. Mirrors Electron
+ * main's `retainedTerminalInput`; a public message id alone is no authority.
+ */
+function retainedTerminalRequest(
+  tab: PersistedTab,
+  userMessageId: string,
+): RetainedRequest | undefined {
+  if (!isInputLedger(tab.inputDelivery)) return undefined;
+  const row = tab.inputDelivery.rows.find(
+    (candidate) => candidate.id === userMessageId,
+  );
+  if (!row) return undefined;
+  const attempt = row.attempts.find(
+    (candidate) =>
+      candidate.id === row.currentAttemptId &&
+      candidate.generation === 'managed-terminal' &&
+      candidate.withdrawnAt === undefined,
+  );
+  const request = attempt ? row.payload : undefined;
+  if (!request || request.userMessageId !== row.id || request.chatId !== tab.id)
+    return undefined;
+  if (request.nativeAutomationRunInputId === request.userMessageId)
+    return request;
+  if (
+    request.agentSent &&
+    request.agentSenderProvenance?.acceptedInputId === row.id &&
+    request.hiddenContext?.kind === 'agent-sender-context'
+  )
+    return request;
+  return undefined;
+}
+
+function carriesAgentSenderMetadata(request: RetainedRequest): boolean {
+  return (
+    request.agentSent !== undefined ||
+    request.agentSenderProvenance !== undefined ||
+    request.hiddenContext !== undefined ||
+    request.agentSendSetup !== undefined
+  );
+}
+
+/**
+ * The production launch port: hands the turn to the host's
+ * `CoreChatTurnRuns`. The daemon builds no portable launch yet, so every
+ * worker refuses the run with `worker.agent.runLaunchUnavailable`; the ledger
+ * records the refused run.
+ */
+export function createCoreChatTurnLaunchPort(
+  getTurns: () => CoreChatTurnRuns | undefined,
+): DaemonChatTurnLaunchPort {
+  return {
+    launch: async ({ scope, chatId, messageId, tab, context }) => {
+      const turns = getTurns();
+      if (!turns) return TURN_NOT_STARTED_REASON;
+      const principal = context.caller.principalId;
+      const run = await turns.begin(
+        {
+          params: {
+            turnRunId: randomUUID(),
+            scope: {
+              workspaceId: scope.projectId,
+              worktreeId: scope.worktreeId,
+              chatId,
+            },
+            turnId: messageId,
+            eventNamespace: 'initial',
+            providerId: tab.providerType ?? 'unresolved',
+            model: tab.model ?? null,
+            materializationId: null,
+          },
+          origin: { kind: 'client', sourceId: principal },
+          owner: { kind: 'principal', id: principal },
+          transcript: () => Promise.resolve(),
+        },
+        { signal: context.signal, cancelledBy: principal },
+      );
+      const settled = await run.settled;
+      if (settled.status === 'completed') return null;
+      if (
+        settled.status === 'failed' &&
+        settled.error.code === 'worker.agent.runLaunchUnavailable'
+      )
+        return DAEMON_CHAT_TURN_LAUNCH_UNAVAILABLE_REASON;
+      return TURN_NOT_STARTED_REASON;
+    },
+  };
+}
+
+/** The unaccepted `failed` end Electron main records for a send no provider accepted. */
+function failedSendMutations(
+  tab: PersistedTab,
+  runtime: ChatRuntime | undefined,
+  messageId: string,
+  reason: string,
+  timestamp: number,
+): ChatMutation[] {
+  return [
+    {
+      type: 'message.upserted',
+      chatId: tab.id,
+      afterMessageId: messageId,
+      message: {
+        id: `${messageId}-turn-timer`,
+        role: 'system',
+        timestamp,
+        blocks: [
+          { type: 'turn_timer', startedAt: timestamp, completedAt: timestamp },
+        ],
+      },
+    },
+    {
+      type: 'tab.metadata_patched',
+      tabId: tab.id,
+      patch: {
+        unacceptedTurnEnds: {
+          ...tab.unacceptedTurnEnds,
+          [messageId]: 'failed',
+        },
+        turnEnds: withTurnEnd(
+          tab.turnEnds,
+          messageId,
+          'failed',
+          timestamp,
+          tab.trackedPlanImplementation?.userMessageId ??
+            tab.lastAcceptedUserMessageId,
+        ),
+      },
+    },
+    {
+      type: 'runtime.patched',
+      chatId: tab.id,
+      runtime: {
+        status: 'failed',
+        queuedMessageIds: runtime?.queuedMessageIds ?? [],
+        ...(runtime?.queuedMessages
+          ? { queuedMessages: runtime.queuedMessages }
+          : {}),
+        ...(runtime?.turn !== undefined ? { turn: runtime.turn } : {}),
+        activeTurn: { userMessageId: messageId, startedAt: timestamp },
+        lastActivityAt: timestamp,
+        error: {
+          code: 'provider_error',
+          message: reason,
+          retryable: true,
+          occurredAt: new Date(timestamp).toISOString(),
+        },
+      },
+    },
+  ];
+}
+
+/** Receipt reasons this module may echo; anything else is replaced. */
+const PORTABLE_REASONS: ReadonlySet<string> = new Set([
+  DAEMON_CHAT_TURN_LAUNCH_UNAVAILABLE_REASON,
+  TURN_NOT_STARTED_REASON,
+  REASON_CHAT_CHANGED,
+  REASON_NOT_SAVED,
+  REASON_READ_ONLY,
+  REASON_KEY_REUSED,
+]);
+
+type StoredReceipt = NonNullable<
+  Awaited<ReturnType<ChatStateV2Repository['getReceipt']>>
+>;
+
+/**
+ * The sha256 binding of one send request: its operation name and canonical
+ * params (everything but `_meta`). The in-memory key registry and every
+ * durable receipt this module writes carry it.
+ */
+function sendRequestFingerprint(params: SendParams): string {
+  const { _meta: _ignored, ...canonical } = params;
+  void _ignored;
+  return createHash('sha256')
+    .update(stableStringify(['core.chat.message.send', canonical]) ?? 'null')
+    .digest('hex');
+}
+
+/**
+ * Whether a durable receipt is this exact send's: the same chat, message and
+ * request binding. A receipt without a binding (written before the binding
+ * was stored, or by main's send path) cannot prove its text or origin, so it
+ * answers conflict rather than replaying as success.
+ */
+function isSendReceiptFor(
+  stored: StoredReceipt,
+  params: SendParams,
+  fingerprint: string,
+): boolean {
+  return (
+    stored.sendRequestFingerprint === fingerprint &&
+    stored.createRequestFingerprint === undefined &&
+    stored.queueRequestFingerprint === undefined &&
+    stored.lifecycleRequestFingerprint === undefined &&
+    stored.portalSend === undefined &&
+    stored.messageId === params.messageId &&
+    (stored.entityId === undefined || stored.entityId === params.chatId)
+  );
+}
+
+interface CommandBinding {
+  readonly fingerprint: string;
+  holders: number;
+  inFlight?: Promise<SendResult>;
+  settled?: SendResult;
+}
+
+/**
+ * Registers `core.chat.message.send` on the daemon chat host over its
+ * composed `ChatStateV2Repository` and `CoreChatTurnRuns`.
+ */
+export function createDaemonChatMessagingModule(
+  options: DaemonChatMessagingModuleOptions,
+): RuntimeModule {
+  const now = options.now ?? Date.now;
+  const launchPort =
+    options.launch ?? createCoreChatTurnLaunchPort(options.getTurns);
+  const bindings = new Map<string, CommandBinding>();
+
+  const requireDaemonWriter = (): void => {
+    for (const namespace of MESSAGING_WRITE_NAMESPACES) {
+      if (
+        !evaluateStorageWrite(namespace, 'daemon', options.ownership).allowed
+      ) {
+        throw unavailable(
+          'ownership',
+          'The daemon does not write chat storage under the current ownership rows.',
+          { namespace },
+        );
+      }
+    }
+  };
+
+  const requireRepository = (): ChatStateV2Repository => {
+    const repository = options.getRepository();
+    if (!repository) {
+      throw new CanopyOperationError({
+        kind: 'unavailable',
+        message: 'The daemon chat messaging host is not ready.',
+        retry: { kind: 'never' },
+      });
+    }
+    return repository;
+  };
+
+  const confine = async (scope: ScopeKey): Promise<void> => {
+    try {
+      validateChatScopeIds(scope.projectId, scope.worktreeId);
+    } catch {
+      throw invalid('Invalid chat scope identifier.');
+    }
+    assertScopeServed(scope);
+    try {
+      await assertDerivedChatStorageConfined(options.dataRoot, {
+        workspaceId: scope.projectId,
+        worktreeId: scope.worktreeId,
+      });
+    } catch (error) {
+      throw (
+        translateMessagingStorageError(error) ??
+        new CanopyOperationError(
+          {
+            kind: 'unavailable',
+            message: 'Chat storage is temporarily unavailable.',
+            retry: { kind: 'same_idempotency_key', delayMs: 1_000 },
+          },
+          error,
+        )
+      );
+    }
+  };
+
+  const receipt = (
+    params: SendParams,
+    revision: number,
+    outcome: SendResult['outcome'],
+    details: Partial<
+      Pick<SendResult, 'reason' | 'entityId' | 'messageId' | 'turnDispatch'>
+    > = {},
+  ): SendResult => ({
+    commandId: params.commandId,
+    revision,
+    outcome,
+    ...details,
+  });
+
+  /** Refuses what this core does not serve, before any I/O. */
+  const refuseUnserved = (params: SendParams): void => {
+    // A cloud send's accepted-turn revision (CAN-6092); this core advertises none.
+    if (params.revision !== undefined)
+      throw new CanopyOperationError({
+        kind: 'capability_unavailable',
+        message: 'Desktop chats do not serve this revision.',
+        details: { unsupported: ['revision'], reason: 'unserved' },
+        retry: { kind: 'after_refresh', resource: 'core.runtime.manifest.get' },
+      });
+    // Uploads and composer settings stay with the trusted desktop binding.
+    const cloud = (
+      ['attachments', 'model', 'modelConfig', 'fileReferences'] as const
+    ).filter((field) => params[field] !== undefined);
+    if (cloud.length > 0)
+      throw unavailable(
+        'unserved',
+        'These send fields are not available on this core.',
+        { unsupported: cloud },
+      );
+    if (params.origin) return;
+    // Tracked plans live in main's plan store; steering needs a live turn.
+    const mainOnly = (
+      [
+        'trackedPlanImplementation',
+        'planReviewApproval',
+        'steerTurnId',
+      ] as const
+    ).filter((field) => params[field] !== undefined);
+    if (mainOnly.length > 0)
+      throw unavailable(
+        'unserved',
+        'These send fields are not available on this core.',
+        { unsupported: mainOnly },
+      );
+  };
+
+  const once = async (
+    params: SendParams,
+    fingerprint: string,
+    start: () => Promise<SendResult>,
+  ): Promise<SendResult> => {
+    const key = JSON.stringify([
+      params.scope.workspaceId,
+      params.scope.worktreeId,
+      params.commandId,
+    ]);
+    let binding = bindings.get(key);
+    if (binding && binding.fingerprint !== fingerprint) {
+      throw new CanopyOperationError({
+        kind: 'conflict',
+        message: 'This idempotency key was used with other parameters.',
+        retry: { kind: 'never' },
+      });
+    }
+    const replay = (outcome: SendResult): SendResult =>
+      outcome.outcome === 'applied'
+        ? { ...outcome, outcome: 'already_applied' }
+        : outcome;
+    if (binding?.settled) return replay(binding.settled);
+    if (binding?.inFlight) return replay(await binding.inFlight);
+    bindings.delete(key);
+    binding ??= { fingerprint, holders: 0 };
+    binding.holders += 1;
+    bindings.set(key, binding);
+    for (const oldest of bindings.keys()) {
+      if (bindings.size <= MAX_BOUND_COMMAND_KEYS) break;
+      bindings.delete(oldest);
+    }
+    const held = binding;
+    const release = (): void => {
+      held.holders -= 1;
+      if (held.holders === 0 && bindings.get(key) === held) {
+        bindings.delete(key);
+      }
+    };
+    const attempt = start();
+    held.inFlight = attempt;
+    try {
+      const outcome = await attempt;
+      // A conflict or an unsaved attempt wrote nothing; a retry may run again.
+      if (
+        outcome.outcome === 'conflict' ||
+        (outcome.outcome === 'rejected' && outcome.reason === REASON_NOT_SAVED)
+      )
+        release();
+      else held.settled = outcome;
+      return outcome;
+    } catch (error) {
+      release();
+      throw error;
+    } finally {
+      if (held.inFlight === attempt) delete held.inFlight;
+    }
+  };
+
+  /** Replays a durable receipt (a restart, or a send main already committed). */
+  const replayDurable = async (
+    repository: ChatStateV2Repository,
+    scope: ScopeKey,
+    params: SendParams,
+    fingerprint: string,
+  ): Promise<SendResult | undefined> => {
+    const stored = await repository.getReceipt(scope, params.commandId);
+    if (!stored) return undefined;
+    // One command id, one change: a receipt another chat write (create,
+    // update, queue, a remote send) or a send with other params wrote under
+    // this key is not this send's.
+    if (!isSendReceiptFor(stored, params, fingerprint))
+      return receipt(params, await repository.getRevision(scope), 'conflict', {
+        reason: REASON_KEY_REUSED,
+      });
+    if (stored.retryAttempt !== undefined) return undefined;
+    const reason =
+      stored.reason !== undefined && PORTABLE_REASONS.has(stored.reason)
+        ? stored.reason
+        : stored.outcome === 'conflict'
+          ? REASON_CHAT_CHANGED
+          : stored.outcome === 'rejected'
+            ? REASON_NOT_SAVED
+            : undefined;
+    const applied = stored.outcome === 'applied';
+    return receipt(
+      params,
+      stored.revision,
+      applied ? 'already_applied' : stored.outcome,
+      {
+        ...(stored.entityId !== undefined && { entityId: stored.entityId }),
+        ...(stored.messageId !== undefined && { messageId: stored.messageId }),
+        ...(reason !== undefined && { reason }),
+        // Only this module stores an applied receipt with a reason: the turn
+        // of that send never started.
+        ...(applied && reason !== undefined && { turnDispatch: 'failed' }),
+      },
+    );
+  };
+
+  const commitTerminalInitialPrompt = async (
+    repository: ChatStateV2Repository,
+    scope: ScopeKey,
+    params: SendParams & {
+      origin: NonNullable<SendParams['origin']>;
+    },
+    fingerprint: string,
+  ): Promise<SendResult> => {
+    const turnTimerMessageId = params.origin.turnTimerMessageId;
+    const snapshot = await repository.getState(scope, {
+      chatIds: [params.chatId],
+    });
+    const snapshotTab = snapshot.tabsFile.tabs.find(
+      (tab) => tab.id === params.chatId,
+    );
+    const trusted = snapshotTab
+      ? retainedTerminalRequest(snapshotTab, params.messageId)
+      : undefined;
+    if (trusted && carriesAgentSenderMetadata(trusted))
+      throw unavailable(
+        'agent_sender_unverifiable',
+        'An agent-sent terminal prompt is checked against its sender only by the desktop app.',
+      );
+    const timestamp = now();
+    const title = initialChatTitle(params.text);
+    let precommit: 'not_found' | 'already_applied' | 'rejected' | undefined;
+    const commit = await repository.transactWith(
+      scope,
+      (current, _revision, transaction) => {
+        const tab = current.tabsFile.tabs.find(
+          (candidate) => candidate.id === params.chatId,
+        );
+        if (!tab || tab.kind === 'file') {
+          precommit = 'not_found';
+          return [];
+        }
+        if (tab.readOnly) {
+          precommit = 'rejected';
+          return [];
+        }
+        if (tab.messages.some(({ id }) => id === params.messageId)) {
+          precommit = 'already_applied';
+          return [];
+        }
+        if (
+          transaction.hasRemovedMessage(params.messageId) ||
+          transaction.hasRemovedMessage(turnTimerMessageId)
+        ) {
+          precommit = 'not_found';
+          return [];
+        }
+        const mutations: ChatMutation[] = [];
+        if (
+          tab.messages.length === 0 &&
+          hasPlaceholderChatTitle(tab.title) &&
+          tab.title !== title
+        ) {
+          mutations.push({
+            type: 'tab.created',
+            tab: {
+              ...tab,
+              title,
+              automaticTitleState:
+                tab.automaticTitleState === 'closed' ? 'closed' : 'pending',
+            },
+          });
+        }
+        mutations.push(
+          {
+            type: 'message.upserted',
+            chatId: tab.id,
+            message: buildUserMessage(
+              trusted ?? { userMessageId: params.messageId, text: params.text },
+              timestamp,
+            ),
+          },
+          {
+            type: 'message.upserted',
+            chatId: tab.id,
+            message: {
+              id: turnTimerMessageId,
+              role: 'system',
+              timestamp,
+              blocks: [
+                { type: 'turn_timer', startedAt: timestamp, completedAt: null },
+              ],
+            },
+          },
+        );
+        return mutations;
+      },
+      {
+        source: 'terminal',
+        mutationId: params.commandId,
+        commandResult: {
+          commandId: params.commandId,
+          outcome: 'applied',
+          entityId: params.chatId,
+          messageId: params.messageId,
+          sendRequestFingerprint: fingerprint,
+        },
+        chatIds: [params.chatId],
+      },
+    );
+    const ids = { entityId: params.chatId, messageId: params.messageId };
+    if (precommit === 'rejected')
+      return receipt(params, commit.revision, 'rejected', {
+        ...ids,
+        reason: REASON_READ_ONLY,
+      });
+    if (precommit) return receipt(params, commit.revision, precommit, ids);
+    if (!commit.applied) {
+      const replayed = await replayDurable(
+        repository,
+        scope,
+        params,
+        fingerprint,
+      );
+      if (replayed) return replayed;
+    }
+    return receipt(
+      params,
+      commit.revision,
+      commit.applied ? 'applied' : 'already_applied',
+      ids,
+    );
+  };
+
+  const sendStandard = async (
+    repository: ChatStateV2Repository,
+    scope: ScopeKey,
+    params: SendParams,
+    fingerprint: string,
+    context: CanopyHandlerContext,
+  ): Promise<SendResult> => {
+    const ids = { entityId: params.chatId, messageId: params.messageId };
+    const state = await repository.getState(scope, {
+      chatIds: [params.chatId],
+    });
+    const tab = state.tabsFile.tabs.find(
+      (candidate) => candidate.id === params.chatId,
+    );
+    if (!tab || tab.kind === 'file')
+      return receipt(
+        params,
+        await repository.getRevision(scope),
+        'not_found',
+        ids,
+      );
+    if (tab.readOnly)
+      return receipt(params, await repository.getRevision(scope), 'rejected', {
+        ...ids,
+        reason: REASON_READ_ONLY,
+      });
+    if (tab.messages.some(({ id }) => id === params.messageId))
+      return receipt(
+        params,
+        await repository.getRevision(scope),
+        'already_applied',
+        ids,
+      );
+    const runtime = state.runtimeByChatId[params.chatId];
+    if (runtime && UNFINISHED_RUNTIME_STATUSES.has(runtime.status))
+      throw unavailable(
+        'execution_uncomposed',
+        'Sending while a turn runs requires live turn execution, which is not composed on this daemon.',
+      );
+    // Hand-off before the single admission commit: the turn's outcome is
+    // known before anything is written, so the message and its end land
+    // together or not at all.
+    const reason = await launchPort.launch({
+      scope,
+      chatId: params.chatId,
+      messageId: params.messageId,
+      tab,
+      context,
+    });
+    if (reason === null)
+      throw new CanopyOperationError({
+        kind: 'internal',
+        message: 'A turn started without its admitted message.',
+        retry: { kind: 'never' },
+      });
+    const timestamp = now();
+    const title = initialChatTitle(params.text);
+    let precommit:
+      | 'not_found'
+      | 'already_applied'
+      | 'rejected'
+      | 'conflict'
+      | undefined;
+    const commit = await repository.transactWith(
+      scope,
+      (current, _revision, transaction) => {
+        const latest = current.tabsFile.tabs.find(
+          (candidate) => candidate.id === params.chatId,
+        );
+        if (!latest || latest.kind === 'file') {
+          precommit = 'not_found';
+          return [];
+        }
+        if (latest.readOnly) {
+          precommit = 'rejected';
+          return [];
+        }
+        if (latest.messages.some(({ id }) => id === params.messageId)) {
+          precommit = 'already_applied';
+          return [];
+        }
+        if (transaction.hasRemovedMessage(params.messageId)) {
+          precommit = 'not_found';
+          return [];
+        }
+        const latestRuntime = current.runtimeByChatId[params.chatId];
+        // A turn started meanwhile: this send would now queue behind it.
+        if (
+          latestRuntime &&
+          UNFINISHED_RUNTIME_STATUSES.has(latestRuntime.status)
+        ) {
+          precommit = 'conflict';
+          return [];
+        }
+        const mutations: ChatMutation[] = [];
+        if (
+          latest.messages.length === 0 &&
+          hasPlaceholderChatTitle(latest.title) &&
+          latest.title !== title
+        ) {
+          mutations.push({
+            type: 'tab.created',
+            tab: {
+              ...latest,
+              title,
+              automaticTitleState:
+                latest.automaticTitleState === 'closed' ? 'closed' : 'pending',
+            },
+          });
+        }
+        mutations.push(
+          {
+            type: 'message.upserted',
+            chatId: latest.id,
+            message: buildUserMessage(
+              { userMessageId: params.messageId, text: params.text },
+              timestamp,
+            ),
+          },
+          ...failedSendMutations(
+            latest,
+            latestRuntime,
+            params.messageId,
+            reason,
+            timestamp,
+          ),
+        );
+        return mutations;
+      },
+      {
+        source: 'renderer-command',
+        mutationId: params.commandId,
+        commandResult: {
+          commandId: params.commandId,
+          outcome: 'applied',
+          ...ids,
+          reason,
+          sendRequestFingerprint: fingerprint,
+        },
+        chatIds: [params.chatId],
+      },
+    );
+    if (precommit === 'rejected')
+      return receipt(params, commit.revision, 'rejected', {
+        ...ids,
+        reason: REASON_READ_ONLY,
+      });
+    if (precommit === 'conflict')
+      return receipt(params, commit.revision, 'conflict', {
+        reason: REASON_CHAT_CHANGED,
+      });
+    if (precommit) return receipt(params, commit.revision, precommit, ids);
+    // Another write committed under this key meanwhile: its receipt answers.
+    if (!commit.applied) {
+      const replayed = await replayDurable(
+        repository,
+        scope,
+        params,
+        fingerprint,
+      );
+      if (replayed) return replayed;
+    }
+    return receipt(
+      params,
+      commit.revision,
+      commit.applied ? 'applied' : 'already_applied',
+      { ...ids, turnDispatch: 'failed', reason },
+    );
+  };
+
+  const execute = async (
+    params: SendParams,
+    fingerprint: string,
+    context: CanopyHandlerContext,
+  ): Promise<SendResult> => {
+    const scope: ScopeKey = {
+      projectId: params.scope.workspaceId,
+      worktreeId: params.scope.worktreeId,
+    };
+    // A retired scope takes nothing new, refused before any read (as main).
+    const retired = retiredChatScopeReason(scope.projectId, scope.worktreeId);
+    if (retired !== null)
+      return receipt(params, 0, 'rejected', { reason: retired });
+    await confine(scope);
+    const repository = requireRepository();
+    try {
+      const replayed = await replayDurable(
+        repository,
+        scope,
+        params,
+        fingerprint,
+      );
+      if (replayed) return replayed;
+      if (params.expectedRevision !== undefined)
+        await repository.assertExpectedRevision(scope, params.expectedRevision);
+      return params.origin
+        ? await commitTerminalInitialPrompt(
+            repository,
+            scope,
+            {
+              ...params,
+              origin: params.origin,
+            },
+            fingerprint,
+          )
+        : await sendStandard(repository, scope, params, fingerprint, context);
+    } catch (error) {
+      if (error instanceof ChatStateRevisionConflictError) {
+        const revision = await repository.getRevision(scope).catch(() => 0);
+        return receipt(params, revision, 'conflict', {
+          reason: REASON_CHAT_CHANGED,
+        });
+      }
+      const typed = translateMessagingStorageError(error);
+      if (typed) throw typed;
+      const revision = await repository.getRevision(scope).catch(() => 0);
+      return receipt(params, revision, 'rejected', {
+        reason: REASON_NOT_SAVED,
+      });
+    }
+  };
+
+  const module = defineRuntimeModule({
+    name: DAEMON_CHAT_MESSAGING_MODULE,
+    plane: 'core',
+    definitions: {
+      queries: {},
+      instructions: {
+        'core.chat.message.send':
+          CORE_INSTRUCTION_DEFINITIONS['core.chat.message.send'],
+      },
+      streams: {},
+    },
+    handlers: {
+      queries: {},
+      instructions: {
+        'core.chat.message.send': async (
+          params,
+          context,
+        ): Promise<SendResult> => {
+          requireDaemonWriter();
+          if (
+            params._meta.idempotencyKey !== params.commandId ||
+            (context.metadata.idempotencyKey !== undefined &&
+              context.metadata.idempotencyKey !== params.commandId)
+          ) {
+            throw invalid('Chat command id must match the idempotency key.');
+          }
+          refuseUnserved(params);
+          readId(params.commandId, 'commandId');
+          readId(params.chatId, 'chatId');
+          readId(params.messageId, 'messageId');
+          if (params.text.length > MAX_TEXT_LENGTH)
+            throw invalid('text must be a bounded string.');
+          if (params.origin)
+            readId(params.origin.turnTimerMessageId, 'turnTimerMessageId');
+          const fingerprint = sendRequestFingerprint(params);
+          return once(params, fingerprint, () =>
+            execute(params, fingerprint, context),
+          );
+        },
+      },
+      streams: {},
+    },
+  });
+  const keyed = options.commandFingerprints
+    ? wrapChatModuleWithSharedCommandFingerprints(
+        module,
+        options.commandFingerprints,
+      )
+    : module;
+  return options.admit ? options.admit(keyed) : keyed;
+}

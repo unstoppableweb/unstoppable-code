@@ -3,6 +3,11 @@ import {
   directoryRemovalOutcome,
   drainDirectoryEffects,
 } from './directory-effect-admission';
+import {
+  getDaemonDomainRoute,
+  DAEMON_DOMAIN_IDS,
+} from '../canopy-runtime/electron-daemon-runtime-client';
+import type { CodeGraphDaemonRoute } from '../code-graph/daemon-code-graph-route';
 import { destructiveStep } from './w5-destructive-recovery';
 import { rm } from 'node:fs/promises';
 import { guardBotStorage, isCustomBotProject } from '../bots/bot-entry-guard';
@@ -25,6 +30,7 @@ import { clearRemoteControlPrTracking } from '../services/pr-creation-progress';
 import { clearPrMergeTracking } from '../services/pr-merge-progress';
 import { cleanupWorktreeChatPluginDirs } from '../plugins/plugin-cleanup';
 import { getBrowserService } from '../browser/browser-service-registry';
+import { panelLayoutModePersistenceStore } from '../panels/layout-mode-persistence';
 import { panelLayoutPersistenceStore } from '../panels/persistence';
 import { terminalPersistenceStore } from '../terminal/persistence';
 import {
@@ -52,7 +58,10 @@ import { validateId } from './validation';
 import { getWorktreeItemStore } from './worktree-item-store';
 import { getChatStateService } from '../services/chat-state-service';
 import { releaseCodeReviewTasks } from './code-review-deletion-fence';
-import { runAsLocalFenceHolder } from '../app-advisor/local-fence-holder';
+import {
+  deferUntilLocalFenceHolderEnds,
+  runAsLocalFenceHolder,
+} from '../app-advisor/local-fence-holder';
 
 interface CleanupTask {
   label: string;
@@ -82,12 +91,25 @@ export interface CleanupPersistedWorktreeDataOptions {
    * the worktree's storage instead of a missed lookup's fallback.
    */
   captured?: CapturedWorktreeKeys;
+  /**
+   * True when the caller already holds `holdWorktreeDataForCleanup(projectId,
+   * worktreeId)` across both this cleanup and subsequent registry row removal
+   * so no daemon writer can recreate purged metadata in the gap between them.
+   */
+  worktreeDataHoldHeld?: boolean;
+  /**
+   * True when the caller already holds
+   * `panelLayoutModePersistenceStore.holdForCleanup(projectId, worktreeId)`
+   * across both this cleanup and subsequent registry row removal.
+   */
+  modeWriteHoldHeld?: boolean;
 }
 
 interface NormalizedCleanupPersistedWorktreeDataOptions {
   observabilityMode: 'persisted-only' | 'live-service';
   chatSearchDisposition: 'delete' | 'container-archived';
   deferTerminalRecordRetirement: boolean;
+  modeWriteHoldHeld: boolean;
   purgeObservabilityData?: (
     projectId: string,
     worktreeId: string,
@@ -168,6 +190,7 @@ function normalizeCleanupOptions(
     chatSearchDisposition: options?.chatSearchDisposition ?? 'delete',
     deferTerminalRecordRetirement:
       options?.deferTerminalRecordRetirement ?? false,
+    modeWriteHoldHeld: options?.modeWriteHoldHeld ?? false,
     purgeObservabilityData: options?.purgeObservabilityData,
   };
 }
@@ -312,11 +335,14 @@ function buildCleanupTasks(
         // pending exit resolve immediately.
         await cancelBuild(`${projectId}/${worktreeId}`);
         // And the builds this app sent to the daemon (CAN-5089), which write
-        // the same graph under the same lease. Deferred: the route pulls in
-        // the daemon connection.
-        const { drainDaemonCodeGraphWorktree } =
-          await import('../code-graph/daemon-code-graph-route');
-        await drainDaemonCodeGraphWorktree(projectId, worktreeId);
+        // the same graph under the same lease. The route is resolved through
+        // the Lane 7 seam (CAN-9913) when registered; the in-process module
+        // is the fallback when the registry is absent or the gate is off.
+        await (
+          getDaemonDomainRoute<CodeGraphDaemonRoute>(
+            DAEMON_DOMAIN_IDS.codeGraph,
+          ) ?? (await import('../code-graph/daemon-code-graph-route'))
+        ).drainDaemonCodeGraphWorktree(projectId, worktreeId);
         await getCodeGraphWorktreeService().closeWorktree(
           projectId,
           worktreeId,
@@ -416,6 +442,11 @@ function buildCleanupTasks(
             worktreeId,
           });
         panelLayoutPersistenceStore.cancelPendingWrite(projectId, worktreeId);
+        await panelLayoutModePersistenceStore.cancelPendingInitialization(
+          projectId,
+          worktreeId,
+          { bestEffortOutboxPrune: true },
+        );
         await drainDirectoryEffects(getWorktreeDataDir(projectId, worktreeId));
         return getWorktreeItemStore().purge({
           scope: 'worktree',
@@ -542,6 +573,42 @@ async function cleanupPersistedWorktreeDataAsHolder(
   const releaseCodeGraphReadFence = fenceCodeGraphReads(
     `${projectId}/${worktreeId}`,
   );
+  // Exclude desktop layout-mode writes throughout cleanup (even if remote
+  // daemon fence confirmation times out) and cancel/drain in-flight writes.
+  let releaseModeWriteHold: () => void = () => undefined;
+  let releaseWorktreeDataHold: () => void = () => undefined;
+  try {
+    if (!options?.modeWriteHoldHeld) {
+      // Every caller of cleanupPersistedWorktreeData is an already-committed
+      // removal or rollback (e.g. Code-worktree archive after Git quarantine or
+      // external removal): always acquire local write exclusion, cancel/drain
+      // in-flight writes, and retire the key in memory without letting a
+      // transient outbox EIO abort sidecar cleanup or canonical row removal.
+      releaseModeWriteHold =
+        await panelLayoutModePersistenceStore.holdForCleanup(
+          projectId,
+          worktreeId,
+          { bestEffortOutboxPrune: true },
+        );
+    }
+    // The daemon admits no write to this worktree's data until it is gone, so
+    // none of its writers can bring the plans, review, layout mode or detected
+    // plans back. When the caller already holds the dataCleanup fence across
+    // both cleanup and registry row removal, skip acquiring a duplicate hold.
+    if (!options?.worktreeDataHoldHeld) {
+      const { holdWorktreeDataForCleanup } =
+        await import('./worktree-data-purge-queue');
+      releaseWorktreeDataHold = await holdWorktreeDataForCleanup(
+        projectId,
+        worktreeId,
+      );
+    }
+  } catch (error) {
+    releaseWorktreeDataHold();
+    releaseModeWriteHold();
+    releaseCodeGraphReadFence();
+    throw error;
+  }
   try {
     await watcherService.cancelLocalScope(projectId, worktreeId);
     const warnings = await getChatStateService().runWithScopeDeletion(
@@ -592,6 +659,79 @@ async function cleanupPersistedWorktreeDataAsHolder(
   } finally {
     releaseCodeGraphReadFence();
     releaseCodeReviewTasks(projectId, worktreeId);
+    // When the caller defers local watcher cancellation commit inside an active
+    // LocalFenceHolder (e.g. code worktree delete/archive running across
+    // sidecar purge and canonical row removal), keep BOTH the daemon
+    // dataCleanup fence and local layout-mode write exclusion held until the
+    // enclosing holder exits so a late save cannot recreate files before the
+    // canonical worktree row is removed.
+    const releaseDataAndModeHolds = (): void => {
+      releaseWorktreeDataHold();
+      releaseModeWriteHold();
+    };
+    if (
+      !worktreeDataRemoved ||
+      !options?.deferLocalWatcherCancellationCommit ||
+      !deferUntilLocalFenceHolderEnds(releaseDataAndModeHolds)
+    ) {
+      releaseDataAndModeHolds();
+    }
+  }
+}
+
+/**
+ * Rolls back a published Work Entry while holding BOTH local layout-mode write
+ * exclusion and the daemon `dataCleanup` fence continuously across persisted
+ * metadata purge and `removeRow()` so a concurrent layout-mode save cannot
+ * recreate `panel-layout-mode.json` between purge and row removal.
+ */
+export async function rollbackWorkEntryWithCleanupHolds(
+  projectId: string,
+  worktreeId: string,
+  removeRow: () => Promise<unknown>,
+): Promise<void> {
+  let releaseModeHold: () => void = () => undefined;
+  let releaseDataHold: () => void = () => undefined;
+  let cleanupRan = false;
+  try {
+    try {
+      releaseModeHold = await panelLayoutModePersistenceStore.holdForCleanup(
+        projectId,
+        worktreeId,
+        { bestEffortOutboxPrune: true },
+      );
+      const { holdWorktreeDataForCleanup } =
+        await import('./worktree-data-purge-queue');
+      releaseDataHold = await holdWorktreeDataForCleanup(projectId, worktreeId);
+      try {
+        const warnings = await cleanupPersistedWorktreeData(
+          projectId,
+          worktreeId,
+          {
+            worktreeDataHoldHeld: true,
+            modeWriteHoldHeld: true,
+          },
+        );
+        cleanupRan = warnings.length === 0;
+      } catch {
+        // Cleanup failed after holds were acquired; finally queues a deferred
+        // purge (including panel-layout-mode.json) before removing the row.
+      }
+    } finally {
+      if (!cleanupRan) {
+        const { queueWorktreeDataPurge } =
+          await import('./worktree-data-purge-queue');
+        await queueWorktreeDataPurge({
+          projectId,
+          worktreeId,
+          includePanelLayoutMode: true,
+        }).catch(() => undefined);
+      }
+      await removeRow();
+    }
+  } finally {
+    releaseDataHold();
+    releaseModeHold();
   }
 }
 

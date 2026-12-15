@@ -33,6 +33,7 @@ import {
   type AppAdvisorWindowUiState,
   type OpenTurnFileRequest,
   type ShowFilesRendererResult,
+  type TaskCreator,
   getAppAdvisorRendererToolRequestOriginChatId,
   getRendererToolRequestScopeKey,
 } from '@canopy/desktop-shared/types';
@@ -47,14 +48,17 @@ import {
   normalizeAgentArtifactNavigationRequest,
 } from '@canopy/desktop-shared/lib/agent-artifacts';
 import { OPENCODE_CONNECTION_TIMEOUT_MS } from '@canopy/desktop-shared/types/opencode-connection';
-import { ASK_USER_TIMEOUT_MS } from '@canopy/execution-engine/lib/canopy-injected-tools';
+import { ASK_USER_TIMEOUT_MS } from '@canopy/execution-engine/lib/canopy-injected-tool-surfaces';
 import {
   BROWSER_TYPING_BUDGET_MAX_MS,
   browserTypingBudgetMs,
 } from '@canopy/agent-actions/families/browser/typing-budget';
 import { MAX_ARCHIVE_RETENTION_DAYS } from '@canopy/desktop-shared/lib/archive-retention';
 import { cancelBrowserAutomation } from '../browser/automation-cancellation';
-import { focusWindow } from '../lib/main-window-focus';
+import {
+  focusWindow,
+  presentWhenForegroundAllowed,
+} from '../lib/main-window-focus';
 import { openExternalGuarded } from '../lib/open-external';
 import { sendToWindowDetailed } from '../lib/window-send';
 import { sendToWebContents } from '../lib/web-contents-send';
@@ -70,11 +74,16 @@ import {
 } from '@canopy/desktop-shared/remote-control/surfaces';
 import { registerIpcHandler } from './register';
 import {
-  appAdvisorDockOnlyCloseRefused,
+  appAdvisorDockOnlyCloseRefusal,
   isAppAdvisorDockOnlyClose,
 } from '../app-advisor/floating-layout';
-import { setLatestAppAdvisorWindowUiState } from '../app-advisor/window-ui-state';
+import {
+  clearLatestAppAdvisorWindowSelection,
+  getLatestAppAdvisorWindowUiState,
+  setLatestAppAdvisorWindowUiState,
+} from '../app-advisor/window-ui-state';
 import { isRecord } from '../lib/type-guards';
+import { creatingBot } from '../lib/creating-bot';
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import type {
   InterfaceToolOutcome,
@@ -83,7 +92,7 @@ import type {
 import {
   getSessionInterfaceToolRegistry,
   interfaceToolAudienceOf,
-} from '../agents/interface-tool-binding';
+} from '@canopy/desktop-shared/node/agent/interface-tool-binding';
 
 export { getLatestAppAdvisorWindowUiState } from '../app-advisor/window-ui-state';
 
@@ -262,6 +271,8 @@ type TimedOutRequest = {
   workflowTabCreation: boolean;
   onLateResponse?: (response: AppAdvisorRendererToolResponse) => Promise<void>;
   senderId?: number;
+  /** The fenced relay, for `relayedActionCreator` (CAN-10087). */
+  request?: AppAdvisorRendererToolRequest;
 };
 
 const TIMED_OUT_FENCE_MS = 10 * 60_000;
@@ -309,6 +320,56 @@ function responseKey(response: AppAdvisorRendererToolResponse): string {
     response.originChatId,
   );
 }
+
+/** CAN-10087: relayed actions whose renderer create records the calling Bot. */
+const BOT_ATTRIBUTED_RELAY_ACTIONS: ReadonlySet<string> = new Set([
+  'worktree.create_from_link',
+  'worktree.create_from',
+]);
+/** Relays that already stamped a creator: each stamps at most one create. */
+const creatorClaimedRelays = new WeakSet<AppAdvisorRendererToolRequest>();
+
+/**
+ * CAN-10087: the creator of a worktree that `senderId`'s renderer creates
+ * while running the relay `reference` names. Main's own record of that relay
+ * is the only authority: it must still be pending (or fenced after a timeout,
+ * as it may still be running), be a Bot-attributed create delivered to that
+ * same window, and not have stamped a creator yet. Anything else gives none.
+ */
+export function relayedActionCreator(
+  reference: unknown,
+  senderId: number,
+): TaskCreator | undefined {
+  if (
+    !isRecord(reference) ||
+    typeof reference.requestId !== 'string' ||
+    typeof reference.originChatId !== 'string'
+  )
+    return undefined;
+  const key = getRendererToolRequestScopeKey(
+    reference.requestId,
+    reference.originChatId,
+  );
+  const active = pending.get(key);
+  const fence = active ? undefined : timedOut.get(key);
+  const request = active ? active.request : fence?.request;
+  const target = active?.target;
+  const deliveredTo = active
+    ? target && !target.isDestroyed()
+      ? target.webContents.id
+      : undefined
+    : fence?.senderId;
+  if (
+    request?.kind !== 'dispatch_action' ||
+    !BOT_ATTRIBUTED_RELAY_ACTIONS.has(request.action.type) ||
+    deliveredTo !== senderId ||
+    creatorClaimedRelays.has(request)
+  )
+    return undefined;
+  creatorClaimedRelays.add(request);
+  return creatingBot(request.originProjectId);
+}
+
 let latestUiState: AppAdvisorUiStateEnvelope | null = null;
 
 /**
@@ -522,9 +583,13 @@ function validateArtifactNavigationIds(
 }
 
 function focusMainWindow(window: BrowserWindow | null): void {
-  // Same restore/show/focus/moveTop behavior as before, now sharing the single
-  // implementation in `lib/main-window-focus` instead of duplicating it.
-  focusWindow(window, { moveTop: true });
+  if (!window || window.isDestroyed()) return;
+  // A renderer request is not the person asking for the app from outside
+  // it, so it does not let other raises through for a few seconds. While
+  // they are in another app the main window waits for them to come back.
+  presentWhenForegroundAllowed(window, (): void => {
+    focusWindow(window, { moveTop: true, countsAsUserActivation: false });
+  });
 }
 
 async function openAgentArtifactInMainWindow(
@@ -767,6 +832,11 @@ function serializeWindowUiState(
     ) ||
     !(state.activeChatId === null || typeof state.activeChatId === 'string') ||
     !(
+      state.shownWorkEntryId === undefined ||
+      state.shownWorkEntryId === null ||
+      typeof state.shownWorkEntryId === 'string'
+    ) ||
+    !(
       state.groupEditorId === undefined ||
       state.groupEditorId === null ||
       isSidebarItemGroupId(state.groupEditorId)
@@ -812,6 +882,10 @@ function serializeWindowUiState(
   if (state.activeChatId !== null) {
     validateId(state.activeChatId, 'activeChatId');
   }
+  const shownWorkEntryId = state.shownWorkEntryId ?? null;
+  if (shownWorkEntryId !== null) {
+    validateId(shownWorkEntryId, 'shownWorkEntryId');
+  }
   if (state.archivedOverviewWorkspaceId !== null) {
     validateId(
       state.archivedOverviewWorkspaceId,
@@ -827,6 +901,7 @@ function serializeWindowUiState(
   return {
     activeWorkEntryId: state.activeWorkEntryId,
     activeChatId: state.activeChatId,
+    shownWorkEntryId,
     navCollapsed: state.navCollapsed,
     groupEditorId: state.groupEditorId ?? null,
     settingsModalOpen: state.settingsModalOpen,
@@ -1045,7 +1120,13 @@ async function sendRendererToolRequest(
           (request.kind === 'show_files' &&
             request.payload.intent === 'agent' &&
             request.payload.presentation === 'background');
-        const prepareSurface = backgroundPresentation
+        // CAN-9517: a question's renderer decides whether its card is
+        // brought into view (`questionWindowOpen`); an Orchestrator question
+        // waits in its chat. An open here names no layout, so it would show
+        // the floating panel while the docked page is hidden.
+        const hiddenSafe =
+          backgroundPresentation || request.kind === 'ask_user_question';
+        const prepareSurface = hiddenSafe
           ? surfaces.ensureAppAdvisorWindow
           : surfaces.openAppAdvisorWindow;
         await prepareSurface({
@@ -1053,7 +1134,7 @@ async function sendRendererToolRequest(
           // create path so neither show() nor focus() can interrupt another window. Other
           // agent-driven open is `background`: the window is revealed, but it
           // only takes OS focus when this app is already frontmost (CAN-1993).
-          ...(backgroundPresentation ? {} : { focus: true, background: true }),
+          ...(hiddenSafe ? {} : { focus: true, background: true }),
           ...(request.kind === 'dispatch_action'
             ? { workEntryId: request.originWorktreeId }
             : request.kind === 'show_files'
@@ -1115,6 +1196,7 @@ function fenceTimedOutRequest(
     onLateResponse,
     senderId:
       target && !target.isDestroyed() ? target.webContents.id : undefined,
+    request: pending.get(key)?.request,
   };
   timedOut.set(key, fence);
   return fence;
@@ -1513,6 +1595,8 @@ export function redeliverPendingAppAdvisorAskUserRequests(
 export function registerAppAdvisorHandlers(
   accessors: AppAdvisorWindowAccessors,
   workspaceOperations?: AppAdvisorWorkspaceOperations,
+  /** The chat port's in-memory list of Bot scopes in a turn (CAN-9962). */
+  listWorkingBotScopes?: () => string[] | undefined,
 ): void {
   registerIpcHandler<[], void>(
     IPC_CHANNELS.appAdvisorOpenApprovalsSettings,
@@ -1802,6 +1886,14 @@ export function registerAppAdvisorHandlers(
     );
   });
 
+  const reloadWatchedSenders = new WeakSet<WebContents>();
+  const forwardLatestWindowUiState = (): void => {
+    sendToWindowDetailed(
+      accessors.getMainWindow(),
+      IPC_CHANNELS.appAdvisorWindowUiStateChanged,
+      getLatestAppAdvisorWindowUiState(),
+    );
+  };
   registerIpcHandler<[AppAdvisorWindowUiState], void>(
     IPC_CHANNELS.appAdvisorReportWindowUiState,
     (event, state) => {
@@ -1812,11 +1904,15 @@ export function registerAppAdvisorHandlers(
         return;
       }
       setLatestAppAdvisorWindowUiState(latestWindowUiState);
-      sendToWindowDetailed(
-        accessors.getMainWindow(),
-        IPC_CHANNELS.appAdvisorWindowUiStateChanged,
-        latestWindowUiState,
-      );
+      forwardLatestWindowUiState();
+      // CAN-9868: a reloaded Bot page has no selection until it reports again.
+      if (!reloadWatchedSenders.has(event.sender)) {
+        reloadWatchedSenders.add(event.sender);
+        event.sender.on('did-navigate', () => {
+          clearLatestAppAdvisorWindowSelection();
+          forwardLatestWindowUiState();
+        });
+      }
     },
   );
 
@@ -1844,15 +1940,19 @@ export function registerAppAdvisorHandlers(
       const remote = remoteWindowHostForSender?.(event.sender);
       if (!remote) return accessors.closeAppAdvisorWindow(options);
       // CAN-9059: a dock-only close (Back) never hides a controlled
-      // computer's window unless its mirrored state says it is docked.
+      // computer's window unless its mirrored state says it is docked. The
+      // mirror carries no placement (CAN-9261), so anything else is the
+      // separate window: refused, never `already_hidden`.
       const remoteState = remote.getAppAdvisorWindowState();
-      if (
-        appAdvisorDockOnlyCloseRefused({
-          options,
-          docked: remoteState.open && remoteState.layout === 'docked',
-        })
-      ) {
-        return { ...remoteState, dockOnlyClose: 'refused' };
+      const refusal = appAdvisorDockOnlyCloseRefusal({
+        options,
+        placement:
+          remoteState.open && remoteState.layout === 'docked'
+            ? 'docked'
+            : 'full',
+      });
+      if (refusal !== null) {
+        return { ...remoteState, dockOnlyClose: refusal };
       }
       const state = await remote.closeAppAdvisorWindow();
       return isAppAdvisorDockOnlyClose(options)
@@ -1872,10 +1972,19 @@ export function registerAppAdvisorHandlers(
 
   registerIpcHandler<[], AppAdvisorWindowState>(
     IPC_CHANNELS.appAdvisorWindowGetState,
-    (event) =>
-      (
-        remoteWindowHostForSender?.(event.sender) ?? accessors
-      ).getAppAdvisorWindowState(),
+    (event) => {
+      const remote = remoteWindowHostForSender?.(event.sender);
+      if (remote) return remote.getAppAdvisorWindowState();
+      const state = accessors.getAppAdvisorWindowState();
+      try {
+        const workingBotScopes = listWorkingBotScopes?.();
+        return workingBotScopes ? { ...state, workingBotScopes } : state;
+      } catch (error) {
+        // The window still needs its own state.
+        logMainProcessWarn('[app-advisor] working Bot chats not listed', error);
+        return state;
+      }
+    },
   );
 
   registerIpcHandler<[], AppAdvisorWindowState>(

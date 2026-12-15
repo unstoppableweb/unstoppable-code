@@ -7,10 +7,7 @@ import {
   useSharedArtifactList,
 } from '@canopy/app-state/shared-artifacts';
 import type { SharedArtifact } from '@canopy/protocol/canopy-core';
-import {
-  SHARED_ARTIFACT_AUTO_UPDATE_FAILURE_CODES,
-  SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED,
-} from '@canopy/protocol/shared-artifacts';
+import { SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED } from '@canopy/protocol/shared-artifacts';
 import {
   Button,
   ChoiceField,
@@ -74,18 +71,6 @@ export function sharedArtifactAutoUpdateSaveFailureCopy(
 ): string {
   if (failure.code === SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED)
     return SHARED_ARTIFACT_COPY.autoUpdateChoiceSuperseded;
-  if (
-    failure.code ===
-    SHARED_ARTIFACT_AUTO_UPDATE_FAILURE_CODES.workflowAgentWritten
-  )
-    return SHARED_ARTIFACT_COPY.autoUpdateWorkflowAgentWritten;
-  if (
-    failure.code ===
-    SHARED_ARTIFACT_AUTO_UPDATE_FAILURE_CODES.workflowAuthorshipUnreadable
-  )
-    return reselectionRequired
-      ? SHARED_ARTIFACT_COPY.autoUpdateWorkflowAuthorshipReselect
-      : SHARED_ARTIFACT_COPY.autoUpdateWorkflowAuthorshipUnreadable;
   if (failure.code === 'core.sharedArtifact.publicationDisabled')
     return SHARED_ARTIFACT_COPY.publicationDisabled;
   if (failure.kind === 'capability_unavailable')

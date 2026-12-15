@@ -261,7 +261,14 @@ async function writeStore(
   await writeStoreFileDurably(
     storePath,
     `${JSON.stringify(serializable, null, 2)}\n`,
-    { encoding: 'utf8' },
+    {
+      encoding: 'utf8',
+      admittedWriter: {
+        namespace: 'pipeline_package_installs',
+        writer: 'electron_main',
+        module: 'main/pipelines/pipeline-package-install-store',
+      },
+    },
   );
 }
 

@@ -53,14 +53,15 @@ async function createFixtureTls() {
       timeout: 10_000,
     });
   try {
+    // Pass both subjects explicitly. With prompt = no, macOS LibreSSL uses
+    // the configured CN for both certs and Node rejects the leaf as self-signed.
     writeFileSync(
       path.join(dir, 'tls.cnf'),
       `
 [req]
 distinguished_name = dn
-prompt = no
 [dn]
-CN = Canopy isolated MCP fixture
+CN = Common Name
 [ca]
 basicConstraints = critical,CA:TRUE
 keyUsage = critical,keyCertSign,cRLSign
@@ -98,6 +99,8 @@ subjectAltName = IP:127.0.0.1
       '-nodes',
       '-config',
       'tls.cnf',
+      '-subj',
+      '/CN=Canopy isolated MCP fixture',
       '-keyout',
       'server.private',
       '-out',

@@ -37,6 +37,10 @@ import {
 } from './worktree-update';
 import { w5LifecycleReceiptCaller, type W5WireCall } from './w5-wire-call';
 import type { WorktreeBranchRenameDecision } from './worktree-record-decisions';
+import {
+  routeWorktreeBranchRename,
+  type BranchRenameRouteCaller,
+} from './daemon-worktree-branch-rename-route';
 
 /**
  * The caller of a branch rename: the desktop renderer's branch dialogs today.
@@ -147,7 +151,12 @@ function resolveRenameCheckout(request: WorktreeBranchRenameRequest): string {
 export async function renameWorktreeBranch(
   request: WorktreeBranchRenameRequest,
   git: WorktreeBranchRenameGit,
+  routeCaller?: BranchRenameRouteCaller,
 ): Promise<WorktreeBranchRenameOutcome> {
+  if (!request.wireCall) {
+    const routed = await routeWorktreeBranchRename(request, routeCaller);
+    if (routed !== undefined) return routed;
+  }
   return withStorageAdmission([WORKTREE_LIST_STORAGE], async () => {
     const { workspaceId, worktreeId, repoId, newBranchName } = request;
     validateId(workspaceId, 'workspaceId');

@@ -10,10 +10,9 @@ import { createHash } from 'node:crypto';
 import {
   AUTOMATION_TURN_SCHEDULE_ERROR,
   BOT_SCHEDULE_LIMIT_ERROR,
-  askBeforeScheduleChange,
+  SCHEDULE_CHANGE_STOPPED_ERROR,
   refusesAutomationTurnScheduleMutation,
 } from '../automations/schedule-mutation-policy';
-import type { SendableBrowserWindow } from '../lib/window-send';
 import {
   portablePipelineTriggerTypes,
   workflowCreatedByRow,
@@ -33,7 +32,10 @@ import {
   type ProvenanceChatReadDecider,
 } from '../pipelines/workflow-provenance-reads';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
-import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_BOT_ID,
+  botIdForProjectId,
+} from '@canopy/protocol/chat-targets';
 import type { AgentArtifactChangedField } from '@canopy/protocol/agent-artifacts';
 import {
   analyzeSkillCapabilityPackage,
@@ -93,7 +95,6 @@ import type {
   AppAdvisorActionError,
   AppAdvisorActionResponse,
   AppAdvisorJson,
-  ApprovalRequestEvent,
   AutomationsListResponse,
   AutomationAction,
   AutomationUpdateRequest,
@@ -114,7 +115,16 @@ import {
   CanopyCloudClientError,
 } from '../canopy-cloud/client';
 import { isPathInside } from '../lib/path-safety';
-import { projectOwnedChatAutomation } from '../automations/owned-chat-projection';
+import {
+  agentPolicyAction,
+  scheduleApprovalConfiguration,
+  withResolvedWorktreeReferences,
+  type ScheduleApprovalConfiguration,
+} from '../automations/owned-chat-projection';
+import type {
+  recordRoutineChange,
+  RoutineChangeApplied,
+} from '../automations/routine-change-undo';
 import {
   isOwnedPipelineHiddenFromAgent,
   ownsOrchestratorPromptPipeline,
@@ -180,7 +190,7 @@ import {
 } from '../pipelines/canopy-server-client';
 import {
   discoverProjectPipelines,
-  loadProjectPipelineFromDisk,
+  loadProjectPipelineWithinBounds,
 } from '../pipelines/project-pipeline-discovery';
 import {
   withPipelineCrudTelemetry,
@@ -273,8 +283,8 @@ export interface AgentResourceActionRuntime {
   approvalChat?: { projectId: string; worktreeId: string; chatId: string };
   /** The call's stop signal: a stopped turn changes no schedule. */
   signal?: AbortSignal;
-  /** CAN-7370: how an agent's schedule change asks the person first. */
-  scheduleChangeAsk?: AgentScheduleChangeAskContext;
+  /** Host facts about a schedule change; see {@link AgentScheduleChangeContext}. */
+  scheduleChange?: AgentScheduleChangeContext;
   /**
    * Host-only: the owner the calling turn started for (a Pipeline Editor
    * turn, phase 01f3b). An automation action acts for the caller's owner only
@@ -290,23 +300,18 @@ export interface AgentResourceActionRuntime {
   personTurn?: true;
 }
 
-/** CAN-7370: the calling turn's facts for a schedule change's approval card. */
-export interface AgentScheduleChangeAskContext {
-  toolUseId?: string;
-  provider?: ApprovalRequestEvent['provider'];
-  /** The window the card shows in; defaults to the runtime's window. */
-  getWindow?: () => SendableBrowserWindow | null;
+/**
+ * Host facts about an agent's schedule change. No change asks the person
+ * (headless, 2026-12-11); this only marks the host's own follow-up write.
+ */
+export interface AgentScheduleChangeContext {
   /**
-   * Host-only, never from tool input: the person already allowed this
-   * change, as when a create with inline watchers turns itself on once its
-   * watchers are armed.
+   * Host-only, never from tool input: the host's own follow-up to a change
+   * the agent already made, as when a create with inline watchers turns
+   * itself on once its watchers are armed. It records no separate Undo and
+   * skips the Stop and staleness checks the agent's change already passed.
    */
-  approved?: true;
-  /**
-   * Host-only: a create with inline watchers is saved off until its watchers
-   * are armed; the card shows whether the agent asked for it on.
-   */
-  requestedEnabled?: boolean;
+  hostFollowUp?: true;
 }
 
 export function isAgentResourceActionType(type: string): boolean {
@@ -908,10 +913,14 @@ async function skillAction(
       );
     }
     case 'skills.delete_custom': {
-      await assertStoredSkillContext(`${CUSTOM_SOURCE_ID}/${action.name}`);
+      const localId = `${CUSTOM_SOURCE_ID}/${action.name}`;
+      await assertStoredSkillContext(localId);
+      // Checked again after the uninstall reads the folder, before it commits.
       const result = await skillService.removeSkillForContext(
         CUSTOM_SOURCE_ID,
         action.name,
+        undefined,
+        () => assertStoredSkillContext(localId),
       );
       if (!result.success)
         return ipcFailure(result.error ?? 'Failed to delete skill.');
@@ -1411,7 +1420,7 @@ async function loadAgentPipelineSnapshot(
     ? {
         pipeline: {
           info,
-          content: await loadProjectPipelineFromDisk(info.filePath),
+          content: await loadProjectPipelineWithinBounds(cwd, info.filePath),
         },
       }
     : null;
@@ -2051,20 +2060,6 @@ function automationOwnerDecisionFailure(
   return automationOwnerUnavailable();
 }
 
-/**
- * The action an agent's access and policy checks see. A converted chat
- * automation (CAN-4551) is checked as the chat action its owned pipeline
- * stands for, so converting it changes neither.
- */
-function agentPolicyAction(
-  activity: ScheduledActivity,
-): ScheduledActivity['action'] {
-  const projected = projectOwnedChatAutomation(activity);
-  // CAN-5782: an owner whose pipeline other schedules share still stands
-  // for its chat action, so the session-prompt checks still apply.
-  return projected.ownedPipeline?.chatAction ?? projected.action;
-}
-
 function isAppAdvisorAutomation(activity: ScheduledActivity): boolean {
   return (
     agentPolicyAction(activity).type === 'app_advisor_prompt' ||
@@ -2326,21 +2321,52 @@ async function automationAction(
       operation === 'delete' ? undefined : current.id,
     );
   };
-  const asksBeforeWrite = (): boolean =>
-    isBotsExperimentEnabled() && !runtime.scheduleChangeAsk?.approved;
-  const approvalConfiguration = (
+  /**
+   * Whether this write is the agent's own change rather than the host's
+   * follow-up to one (`hostFollowUp`). An agent's change is checked for a
+   * Stop and for a schedule changed since it was read, Bots on or off.
+   */
+  const agentChange = (): boolean => !runtime.scheduleChange?.hostFollowUp;
+  /**
+   * With Bots on, the Orchestrator's untyped patch may set only fields the
+   * host checks, and a create or trigger is validated before anything else.
+   */
+  const strictRequest = (): boolean =>
+    isBotsExperimentEnabled() && agentChange();
+  /** The schedule as the agent read it, for the staleness check and Undo. */
+  const readSnapshot = (
     activity: ScheduledActivity,
   ): ScheduleApprovalConfiguration | undefined =>
-    asksBeforeWrite() ? scheduleApprovalConfiguration(activity) : undefined;
-  const staleApproval = (
-    approved: ScheduleApprovalConfiguration | undefined,
+    agentChange() ? scheduleApprovalConfiguration(activity) : undefined;
+  const changedSince = (
+    read: ScheduleApprovalConfiguration | undefined,
     fresh: ScheduledActivity,
   ): AppAdvisorActionResponse | undefined =>
     staleScheduleApproval(
-      approved,
+      read,
       fresh,
       automationActionWithCurrentWorktreeReferences,
     );
+  /**
+   * What every queued schedule write checks, in this order: the caller's
+   * access, so one who lost it learns nothing more; that the schedule is
+   * still the one the agent read; the action's own checks; and the person's
+   * Stop, last, as close to the write as possible. The host's own follow-up
+   * write skips the second and the last.
+   */
+  const queuedRefusal = async (checks: {
+    access: (view: OwnerView) => Promise<AppAdvisorActionResponse | null>;
+    stale?: () => AppAdvisorActionResponse | undefined;
+    others?: (view: OwnerView) => Promise<AppAdvisorActionResponse | null>;
+  }): Promise<AppAdvisorActionResponse | undefined> => {
+    const view = await freshOwnerView();
+    return (
+      (await checks.access(view)) ??
+      checks.stale?.() ??
+      (await checks.others?.(view)) ??
+      (agentChange() ? stoppedRefusal(runtime) : undefined)
+    );
+  };
   const currentPolicyFailure = (
     current: ScheduledActivity,
     operation: 'update' | 'disable' | 'run_now',
@@ -2401,6 +2427,7 @@ async function automationAction(
     response: Awaited<ReturnType<typeof service.update>>,
     receipt: boolean,
     before?: ScheduledActivity,
+    appliedWithoutAsking?: RoutineChangeApplied,
   ): Promise<AppAdvisorActionResponse> => {
     // CAN-8174: the store's per-Bot limit refusal, typed as it is defined.
     if (!response.ok && response.error === BOT_SCHEDULE_LIMIT_ERROR.message)
@@ -2416,6 +2443,8 @@ async function automationAction(
     const success = ok({
       activity: responseActivity,
       ...(response.run ? { run: response.run } : {}),
+      // CAN-9953: what the chat's line shows and its button takes back.
+      ...(appliedWithoutAsking ? { appliedWithoutAsking } : {}),
     });
     return receipt
       ? withAgentArtifacts(success, [
@@ -2582,43 +2611,34 @@ async function automationAction(
       ) {
         return automationInterfaceModeFailure();
       }
-      // The service's first check, so an invalid request never asks.
-      if (asksBeforeWrite()) {
+      // The service's first check, before anything else is read.
+      if (strictRequest()) {
         const requestError = validateAutomationCreateRequest(action.input);
         if (requestError) return failure('validation_failed', requestError);
       }
-      const createRefusal = await scheduleChangeRefusal(runtime, {
-        toolName: action.type,
-        title: 'Create a schedule?',
-        description: `The agent wants to create the schedule "${action.input.name}". Nothing is saved unless you allow it.`,
-        input:
-          runtime.scheduleChangeAsk?.requestedEnabled === undefined
-            ? action.input
-            : {
-                ...action.input,
-                enabled: runtime.scheduleChangeAsk.requestedEnabled,
-              },
-      });
+      const undo: UndoRecord = { save: null };
+      const createRefusal = await scheduleChangeRefusal(runtime, undo);
       if (createRefusal) return createRefusal;
       let guardRefusal: AppAdvisorActionResponse | undefined;
       const authorize = async (): Promise<boolean> => {
-        const view = await freshOwnerView();
-        if (createInput.action.type === 'app_advisor_prompt') {
-          guardRefusal = (await view.advisorFailure()) ?? undefined;
-          if (guardRefusal) return false;
-        }
-        if (view.callerOwner.kind === 'unknown') {
-          guardRefusal = automationOwnerUnavailable();
-          return false;
-        }
-        // Again in the queue: the pipeline may have been hidden meanwhile.
-        guardRefusal =
-          (await hiddenPipelineTargetFailure(action.input.action)) ?? undefined;
-        if (guardRefusal) return false;
-        guardRefusal =
-          automationOwnerDecisionFailure(
-            await decideOwnerForAction(createInput.action, view, owner),
-          ) ?? undefined;
+        guardRefusal = await queuedRefusal({
+          access: async (view) => {
+            const advisorFailure =
+              createInput.action.type === 'app_advisor_prompt'
+                ? await view.advisorFailure()
+                : null;
+            if (advisorFailure) return advisorFailure;
+            return view.callerOwner.kind === 'unknown'
+              ? automationOwnerUnavailable()
+              : null;
+          },
+          // Again in the queue: the pipeline may have been hidden meanwhile.
+          others: async (view) =>
+            (await hiddenPipelineTargetFailure(action.input.action)) ??
+            automationOwnerDecisionFailure(
+              await decideOwnerForAction(createInput.action, view, owner),
+            ),
+        });
         return guardRefusal === undefined;
       };
       // CAN-4551 7c: converted while the chat automation pipelines
@@ -2636,7 +2656,8 @@ async function automationAction(
         service,
       );
       if (guardRefusal) return guardRefusal;
-      return respondMutation(action.type, response, true);
+      const applied = await undo.save?.(null, response);
+      return respondMutation(action.type, response, true, undefined, applied);
     }
     case 'automation.update': {
       // The Orchestrator keeps extra patch keys at its tool boundary, so the
@@ -2644,7 +2665,7 @@ async function automationAction(
       const unsupportedPatchFields = Object.keys(action.patch).filter(
         (field) => !AGENT_SCHEDULE_PATCH_FIELDS.has(field),
       );
-      if (asksBeforeWrite() && unsupportedPatchFields.length > 0)
+      if (strictRequest() && unsupportedPatchFields.length > 0)
         return failure(
           'validation_failed',
           `A schedule patch cannot set ${unsupportedPatchFields.join(', ')}.`,
@@ -2679,58 +2700,29 @@ async function automationAction(
       ) {
         return automationInterfaceModeFailure();
       }
-      if (asksBeforeWrite() && action.patch.schedule !== undefined) {
+      if (strictRequest() && action.patch.schedule !== undefined) {
         const triggerError = validateAutomationTrigger(action.patch.schedule);
         if (triggerError) return failure('validation_failed', triggerError);
       }
-      const onlyEnabled =
-        Object.keys(action.patch).length === 1 &&
-        action.patch.enabled !== undefined;
-      const approvedConfiguration = approvalConfiguration(current);
-      const updateRefusal = await scheduleChangeRefusal(runtime, {
-        toolName: action.type,
-        title: !onlyEnabled
-          ? 'Change a schedule?'
-          : action.patch.enabled
-            ? 'Turn on a schedule?'
-            : 'Turn off a schedule?',
-        description: `The agent wants to ${
-          !onlyEnabled
-            ? 'change'
-            : action.patch.enabled
-              ? 'turn on'
-              : 'turn off'
-        } the schedule "${approvedConfiguration?.details.name ?? current.name}". Nothing changes unless you allow it.`,
-        input: {
-          id: action.id,
-          current: approvedConfiguration?.details,
-          patch: action.patch,
-        },
-      });
+      const readConfiguration = readSnapshot(current);
+      const undo: UndoRecord = { save: null };
+      const updateRefusal = await scheduleChangeRefusal(runtime, undo);
       if (updateRefusal) return updateRefusal;
       let guardRefusal: AppAdvisorActionResponse | undefined;
       const authorize = async (fresh: ScheduledActivity): Promise<boolean> => {
-        const view = await freshOwnerView();
-        guardRefusal =
-          (await currentActivityFailure(fresh, 'update', view)) ?? undefined;
-        if (guardRefusal) return false;
-        guardRefusal = staleApproval(approvedConfiguration, fresh);
-        if (guardRefusal) return false;
-        guardRefusal =
-          (await patchTargetFailure(fresh, patch, view)) ?? undefined;
-        if (guardRefusal) return false;
-        guardRefusal =
-          currentPolicyFailure(fresh, 'update', patch) ?? undefined;
-        if (guardRefusal) return false;
-        if (
-          patch.action &&
-          !isClaudeTuiChatsEnabled() &&
-          hasAutomationTerminalInterfaceMode(patch.action)
-        ) {
-          guardRefusal = automationInterfaceModeFailure();
-          return false;
-        }
-        return true;
+        guardRefusal = await queuedRefusal({
+          access: (view) => currentActivityFailure(fresh, 'update', view),
+          stale: () => changedSince(readConfiguration, fresh),
+          others: async (view) =>
+            (await patchTargetFailure(fresh, patch, view)) ??
+            currentPolicyFailure(fresh, 'update', patch) ??
+            (patch.action &&
+            !isClaudeTuiChatsEnabled() &&
+            hasAutomationTerminalInterfaceMode(patch.action)
+              ? automationInterfaceModeFailure()
+              : null),
+        });
+        return guardRefusal === undefined;
       };
       // CAN-4551 7c: a converted automation stays converted, or converts
       // back once its agent-authored runs would be refused.
@@ -2747,8 +2739,9 @@ async function automationAction(
           // needs the caller's Orchestrator access, as a native create does.
           authorizeNative: async (native): Promise<boolean> => {
             if (native.type !== 'app_advisor_prompt') return true;
-            guardRefusal =
-              (await (await freshOwnerView()).advisorFailure()) ?? undefined;
+            guardRefusal = await queuedRefusal({
+              access: (view) => view.advisorFailure(),
+            });
             return guardRefusal === undefined;
           },
         },
@@ -2758,7 +2751,8 @@ async function automationAction(
       if (!response.ok && response.error === 'Activity not found.') {
         return hiddenAutomationNotFound(action.id);
       }
-      return respondMutation(action.type, response, true, current);
+      const applied = await undo.save?.(readConfiguration, response);
+      return respondMutation(action.type, response, true, current, applied);
     }
     case 'automation.disable': {
       const current = await find(action.id);
@@ -2767,26 +2761,17 @@ async function automationAction(
       if (existingFailure) return existingFailure;
       const policyFailure = currentPolicyFailure(current, 'disable');
       if (policyFailure) return policyFailure;
-      const approvedConfiguration = approvalConfiguration(current);
-      const disableRefusal = await scheduleChangeRefusal(runtime, {
-        toolName: action.type,
-        title: 'Turn off a schedule?',
-        description: `The agent wants to turn off the schedule "${approvedConfiguration?.details.name ?? current.name}". Nothing changes unless you allow it.`,
-        input: { id: action.id, current: approvedConfiguration?.details },
-      });
+      const readConfiguration = readSnapshot(current);
+      const undo: UndoRecord = { save: null };
+      const disableRefusal = await scheduleChangeRefusal(runtime, undo);
       if (disableRefusal) return disableRefusal;
       let guardRefusal: AppAdvisorActionResponse | undefined;
       const authorize = async (fresh: ScheduledActivity): Promise<boolean> => {
-        guardRefusal =
-          (await currentActivityFailure(
-            fresh,
-            'disable',
-            await freshOwnerView(),
-          )) ?? undefined;
-        if (guardRefusal) return false;
-        guardRefusal = staleApproval(approvedConfiguration, fresh);
-        if (guardRefusal) return false;
-        guardRefusal = currentPolicyFailure(fresh, 'disable') ?? undefined;
+        guardRefusal = await queuedRefusal({
+          access: (view) => currentActivityFailure(fresh, 'disable', view),
+          stale: () => changedSince(readConfiguration, fresh),
+          others: () => Promise.resolve(currentPolicyFailure(fresh, 'disable')),
+        });
         return guardRefusal === undefined;
       };
       const updateRequest = { id: action.id, enabled: false };
@@ -2804,7 +2789,8 @@ async function automationAction(
       if (!response.ok && response.error === 'Activity not found.') {
         return hiddenAutomationNotFound(action.id);
       }
-      return respondMutation(action.type, response, true);
+      const applied = await undo.save?.(readConfiguration, response);
+      return respondMutation(action.type, response, true, undefined, applied);
     }
     case 'automation.delete': {
       const current = await find(action.id);
@@ -2818,23 +2804,15 @@ async function automationAction(
       }
       const existingFailure = await currentActivityFailure(current, 'delete');
       if (existingFailure) return existingFailure;
-      const approvedConfiguration = approvalConfiguration(current);
-      const deleteRefusal = await scheduleChangeRefusal(runtime, {
-        toolName: action.type,
-        title: 'Delete a schedule?',
-        description: `The agent wants to delete the schedule "${approvedConfiguration?.details.name ?? current.name}". Nothing changes unless you allow it.`,
-        input: { id: action.id, current: approvedConfiguration?.details },
-      });
+      const readConfiguration = readSnapshot(current);
+      const deleteRefusal = await scheduleChangeRefusal(runtime);
       if (deleteRefusal) return deleteRefusal;
       let guardRefusal: AppAdvisorActionResponse | undefined;
       const authorize = async (fresh: ScheduledActivity): Promise<boolean> => {
-        guardRefusal =
-          (await currentActivityFailure(
-            fresh,
-            'delete',
-            await freshOwnerView(),
-          )) ?? undefined;
-        guardRefusal ??= staleApproval(approvedConfiguration, fresh);
+        guardRefusal = await queuedRefusal({
+          access: (view) => currentActivityFailure(fresh, 'delete', view),
+          stale: () => changedSince(readConfiguration, fresh),
+        });
         return guardRefusal === undefined;
       };
       const deleteRequest = { id: action.id };
@@ -3037,39 +3015,59 @@ export async function agentListedScheduleIds(
   );
 }
 
+/** The refusal of a schedule change whose turn the person has stopped. */
+function stoppedRefusal(
+  runtime: AgentResourceActionRuntime,
+): AppAdvisorActionResponse | undefined {
+  return runtime.signal?.aborted
+    ? { requestId: '', ok: false, error: SCHEDULE_CHANGE_STOPPED_ERROR }
+    : undefined;
+}
+
 /**
- * CAN-7370 (BOTS-16c): asks the agent's chat before a schedule change is
- * written. Null when the person allowed it; otherwise the refusal to return,
- * with nothing written.
+ * Headless schedule changes (2026-12-11, replacing CAN-7370's card): an
+ * agent's schedule change is written without asking, so a windowless turn (a
+ * Slack request, a Bot) can schedule work. The person's Stop still refuses,
+ * Bots on or off: a turn stopped before the write writes nothing. With Bots
+ * on, a change from a Bot chat is kept for Undo (CAN-9953's record); a
+ * delete keeps nothing to undo. Null when the change may be written.
  */
 async function scheduleChangeRefusal(
   runtime: AgentResourceActionRuntime,
-  card: {
-    toolName: string;
-    title: string;
-    description: string;
-    input: unknown;
-  },
+  undo?: UndoRecord,
 ): Promise<AppAdvisorActionResponse | null> {
-  const ask = runtime.scheduleChangeAsk;
-  if (ask?.approved) return null;
-  const answer = await askBeforeScheduleChange({
-    chat: runtime.approvalChat ??
-      runtime.authorChat ?? {
-        projectId: runtime.projectId,
-        worktreeId: runtime.worktreeId,
-        chatId: runtime.chatId,
-      },
-    getWindow: ask?.getWindow ?? runtime.getWindow,
-    ...(ask?.provider ? { provider: ask.provider } : {}),
-    ...(ask?.toolUseId ? { toolUseId: ask.toolUseId } : {}),
-    ...(runtime.signal ? { signal: runtime.signal } : {}),
-    toolName: card.toolName,
-    title: card.title,
-    description: card.description,
-    inputSummary: JSON.stringify(card.input),
-  });
-  return answer.ok ? null : { requestId: '', ok: false, error: answer.error };
+  if (runtime.scheduleChange?.hostFollowUp) return null;
+  const stopped = stoppedRefusal(runtime);
+  if (stopped) return stopped;
+  if (!isBotsExperimentEnabled()) return null;
+  const chat = runtime.approvalChat ??
+    runtime.authorChat ?? {
+      projectId: runtime.projectId,
+      worktreeId: runtime.worktreeId,
+      chatId: runtime.chatId,
+    };
+  const botId = botIdForProjectId(chat.projectId);
+  if (undo && botId !== null) {
+    // Loaded now, so nothing is waited for between the write and its record.
+    const undoStore = await import('../automations/routine-change-undo');
+    undo.save = (before, response): Promise<RoutineChangeApplied | undefined> =>
+      undoStore.recordRoutineChange(
+        { chatId: chat.chatId, botId },
+        before,
+        response,
+      );
+  }
+  return null;
+}
+
+/** CAN-9953: keeps what a Bot chat's change replaced, for its Undo. */
+interface UndoRecord {
+  save:
+    | ((
+        before: Parameters<typeof recordRoutineChange>[1],
+        response: Parameters<typeof recordRoutineChange>[2],
+      ) => Promise<RoutineChangeApplied | undefined>)
+    | null;
 }
 
 export async function dispatchAgentResourceAction(
@@ -3120,84 +3118,6 @@ const AGENT_SCHEDULE_PATCH_FIELDS: ReadonlySet<string> = new Set([
   'artifactRepublish',
 ] satisfies Array<keyof Omit<AutomationUpdateRequest, 'id'>>);
 
-/** CAN-7370: the schedule an approval card was shown for. */
-interface ScheduleApprovalConfiguration {
-  /** What the card shows. */
-  details: { name: string; action: AutomationAction } & Record<string, unknown>;
-  /** Host-only bindings the card leaves out, compared all the same. */
-  binding: { action: AutomationAction } & Record<string, unknown>;
-}
-
-// Compare the material configuration, not the scheduler's cursor, result,
-// or timestamps. Give the person the same configuration in the card, but
-// keep the host-only authority and grant bindings out of its details.
-function scheduleApprovalConfiguration(
-  activity: ScheduledActivity,
-): ScheduleApprovalConfiguration {
-  const shown = projectOwnedChatAutomation(activity);
-  const republish = activity.artifactRepublish;
-  const installed = activity.installedFrom;
-  return {
-    details: {
-      name: shown.name,
-      enabled: shown.enabled,
-      schedule: shown.schedule,
-      action: shown.ownedPipeline?.chatAction ?? shown.action,
-      ifCommand: activity.ifCommand,
-      dependencies: activity.dependencies,
-      targetRequirement: activity.targetRequirementCleared
-        ? null
-        : activity.targetRequirement,
-      executionLocation: activity.executionLocation,
-      artifactRepublish: republish && { artifactId: republish.artifactId },
-    },
-    binding: {
-      // The record written is the one the card named.
-      id: activity.id,
-      action: activity.action,
-      executionContext: activity.executionContext,
-      cloudSchedule: activity.cloudSchedule,
-      targetRequirement: activity.targetRequirement,
-      publicInstallContext: activity.publicInstallContext,
-      agentAuthor: activity.agentAuthor,
-      agentScheduledSend: activity.agentScheduledSend,
-      source: installed && {
-        remoteId: installed.remoteId,
-        contentHash: installed.contentHash,
-        sourceKind: installed.sourceKind,
-        bundledPipelineLocalId: installed.bundledPipelineLocalId,
-        bundledPipelineContentHash: installed.bundledPipelineContentHash,
-        pipelineDependencies: installed.pipelineDependencies,
-        capabilityPackage: installed.capabilityPackage,
-        approvedRunCondition: installed.approvedRunCondition,
-      },
-      artifactGrant: republish && {
-        accountId: republish.accountId,
-        grantId: republish.grantId,
-        workflowContentHash: republish.workflowContentHash,
-      },
-    },
-  };
-}
-
-// Saved worktree references resolve first: a write that only rewrote a legacy
-// worktree name to its UUID leaves the approved schedule as it was.
-function withResolvedWorktreeReferences(
-  configuration: ScheduleApprovalConfiguration,
-  resolve: (action: AutomationAction) => AutomationAction,
-): ScheduleApprovalConfiguration {
-  return {
-    details: {
-      ...configuration.details,
-      action: resolve(configuration.details.action),
-    },
-    binding: {
-      ...configuration.binding,
-      action: resolve(configuration.binding.action),
-    },
-  };
-}
-
 function staleScheduleApproval(
   approved: ScheduleApprovalConfiguration | undefined,
   current: ScheduledActivity,
@@ -3215,7 +3135,7 @@ function staleScheduleApproval(
   )
     return failure(
       'authorization_conflict',
-      'The schedule changed while approval was pending. Ask again before changing it.',
+      'The schedule changed while this change was being made, so nothing changed. Read it again before changing it.',
     );
   return undefined;
 }

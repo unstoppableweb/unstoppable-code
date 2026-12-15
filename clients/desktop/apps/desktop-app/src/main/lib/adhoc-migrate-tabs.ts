@@ -14,7 +14,7 @@ import {
   type ChatTabsFile,
   type PersistedChatTab,
 } from '@canopy/desktop-shared/types';
-import { forkCodexThreadByIdViaOneShot } from '../codex/fork-thread';
+import { forkCodexThreadByIdViaOneShot } from '@canopy/core-runtime/node/agent/providers/codex';
 import { normalizeAgentArtifactCarryByTurn } from '@canopy/desktop-shared/lib/agent-artifacts';
 import { prepareOpenCodeVisibleFork } from '@canopy/desktop-shared/lib/opencode-fork-context';
 import {

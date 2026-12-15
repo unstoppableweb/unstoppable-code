@@ -11,6 +11,30 @@ export interface GitHubFailureCodes {
   readonly notAuthenticated: CanopyOperationCode;
   readonly notFound?: CanopyOperationCode;
   readonly baseRejected?: CanopyOperationCode;
+  /**
+   * CAN-9827: the core holds no GitHub credential, so nothing was sent. Only
+   * a lease refused as absent answers it; a credential GitHub rejected keeps
+   * `notAuthenticated`.
+   */
+  readonly noCredential?: CanopyOperationCode;
+}
+
+/**
+ * Whether a lease for this request was refused because no credential is
+ * stored: the daemon transport's structured refusal, below the request
+ * error, before anything was sent (CAN-9827).
+ */
+function refusedForAbsentCredential(error: GitHubRequestError): boolean {
+  let cause: unknown = error.cause;
+  for (
+    let depth = 0;
+    depth < 4 && typeof cause === 'object' && cause;
+    depth++
+  ) {
+    if (Reflect.get(cause, 'credentialRefusal') === 'absent') return true;
+    cause = Reflect.get(cause, 'cause');
+  }
+  return false;
 }
 
 const NEVER = { kind: 'never' } as const;
@@ -22,6 +46,13 @@ function payloadFor(
 ): CanopyErrorPayload {
   switch (error.code) {
     case 'not_authenticated':
+      if (codes.noCredential && refusedForAbsentCredential(error))
+        return {
+          kind: 'failed_precondition',
+          code: codes.noCredential,
+          message: 'No GitHub credential is configured.',
+          retry: { kind: 'after_refresh', resource: 'github-credential' },
+        };
       return {
         kind: 'failed_precondition',
         code: codes.notAuthenticated,

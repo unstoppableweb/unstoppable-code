@@ -1,3 +1,4 @@
+import type { MarketplaceService } from '@canopy/core-runtime/node/catalog/marketplace-service';
 import { join } from 'node:path';
 import { defineRuntimeModule, type RuntimeModule } from '@canopy/core-runtime';
 import {
@@ -14,15 +15,14 @@ import {
 
 /*
  * CAN-9057: the daemon's read-only `core.catalog.source.list`. It reads the
- * plugin cache Electron main writes, without observing plugin copies, so it
- * publishes no reader lease and writes nothing. It never claims the cache's
- * writer and reports no running refresh: Electron main reads in process while
- * one of its refreshes runs.
+ * daemon-owned cache without a reader lease. A composed marketplace service
+ * supplies the running operation for each source in the active plan.
  */
 
 /** The plugin cache's sources under `dataRoot`; a legacy cache is refused as in Electron main. */
 export async function listDaemonCatalogSources(
   dataRoot: string,
+  refreshState?: MarketplaceService['refreshState'],
 ): Promise<CatalogSource[]> {
   const health = await readPluginCatalogUnobservedAsync(
     join(dataRoot, 'plugins-cache.json'),
@@ -35,13 +35,18 @@ export async function listDaemonCatalogSources(
   return health.data.marketplaces
     .filter((marketplace) => !isLegacyCodexChatPluginMarketplace(marketplace))
     .map((marketplace) =>
-      marketplaceCatalogSource(marketplace, null, parseGitHubRepo),
+      marketplaceCatalogSource(
+        marketplace,
+        refreshState?.(marketplace.id).operationId ?? null,
+        parseGitHubRepo,
+      ),
     )
     .filter((source): source is CatalogSource => source !== null);
 }
 
 export function createDaemonCatalogSourceList(options: {
   dataRoot: string;
+  refreshState?: MarketplaceService['refreshState'];
 }): RuntimeModule {
   return defineRuntimeModule({
     name: 'core.catalog.source.read',
@@ -54,7 +59,8 @@ export function createDaemonCatalogSourceList(options: {
     handlers: {
       queries: {
         'core.catalog.source.list': createCoreCatalogSourceListQuery({
-          listSources: () => listDaemonCatalogSources(options.dataRoot),
+          listSources: () =>
+            listDaemonCatalogSources(options.dataRoot, options.refreshState),
         }),
       },
       instructions: {},

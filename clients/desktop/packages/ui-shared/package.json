@@ -55,7 +55,6 @@
     "./lib/plugin-install-status": "./src/lib/plugin-install-status.ts",
     "./lib/customize-discovery": "./src/lib/customize-discovery.ts",
     "./lib/harness-catch-up": "./src/lib/harness-catch-up.ts",
-    "./sharing": "./src/sharing/index.ts",
     "./lib": "./src/lib/index.ts",
     "./lib/group-runs": "./src/lib/group-runs.ts",
     "./lib/sidebar-row-selection-gestures": "./src/lib/sidebar-row-selection-gestures.ts",

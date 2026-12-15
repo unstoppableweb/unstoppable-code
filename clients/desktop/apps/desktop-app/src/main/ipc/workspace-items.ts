@@ -1,12 +1,12 @@
 /**
  * Workspace items IPC — Notes/Prompts/Attachments for the shared activity
  * cards. Notes, prompts and attachment imports and lists are compatibility
- * projections over `core.workspace.item.*` on the desktop dispatcher; the
- * desktop host adapters keep the Cowork and Code stores (and their writers)
- * unchanged:
+ * projections over `core.workspace.item.*` on the desktop dispatcher:
  *
  * - Cowork workspaces keep the brand-managed subdirs under the cowork
- *   working folder (`../lib/standalone-workspace-files`).
+ *   working folder (`../lib/standalone-workspace-files`). Chat draft files
+ *   stay in private app data until promoted; discard uses core item deletion
+ *   and receipt-based rollback stays on the compatibility writer.
  * - Code workspaces store notes/prompts machine-locally under
  *   `{dataDir}/workspaces/{workspaceId}/notes|prompts/` with branch-origin
  *   tracking (`../lib/workspace-items`), and keep attachments in the
@@ -14,10 +14,14 @@
  *
  * The renderer is storage-agnostic: one `window.api.workspaceItems` surface.
  */
-import { rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { canopyPermissionDeniedError } from '@canopy/core-runtime';
+import { encodeChatDraftAttachmentScope } from '@canopy/desktop-shared/lib/chat-draft-attachment-scope';
 import {
   IPC_CHANNELS,
+  type DiscardDraftAttachmentsRequest,
+  type DiscardDraftAttachmentsResponse,
+  type RollbackPromotedAttachmentsRequest,
+  type RollbackPromotedAttachmentsResponse,
   type WorkspaceAttachmentDeleteRequest,
   type WorkspaceAttachmentItem,
   type WorkspaceAttachmentsImportRequest,
@@ -38,15 +42,16 @@ import {
   type WorkspacePromptSaveRequest,
   type WorkspacePromptsListRequest,
 } from '@canopy/desktop-shared/types';
-import { resolveAgentAttachmentsDir } from '../lib/agent-attachments';
-import { isWorkEntryWorkspace } from '../lib/workspace-registry';
-import { deleteAttachment as deleteCoworkAttachment } from '../lib/standalone-workspace-files';
-import { isPathInside } from '../lib/path-safety';
+import { rollbackPromotedCoworkAttachments } from '../lib/standalone-workspace-files';
+import { isSafeAttachmentLeaf } from '../lib/chat-draft-attachment-files';
+import { isDraftAttachmentWorkspace } from '../canopy-runtime/core-workspace-items-adapter';
 import { readWorkspacePromptBodyByPath } from '../lib/workspace-prompt-mentions';
 import { chooseFilesForEvent } from '../lib/dialog-window';
 import { validateId } from '../lib/validation';
 import { assertWritableScope } from '../lib/read-only-scope';
 import {
+  discardDraftAttachmentsForIpc,
+  deleteAttachmentForIpc,
   importAttachmentsForIpc,
   listAttachmentsForIpc,
   workspaceItemsChannelScope,
@@ -67,6 +72,18 @@ export interface WorkspaceItemsIpcRuntime {
   resolveCaller: DesktopIpcCallerResolver;
 }
 
+function assertLocalDraftAttachmentAccess(
+  caller: ReturnType<DesktopIpcCallerResolver>,
+  projectId: unknown,
+): asserts projectId is string {
+  if (caller.principalId !== 'local-desktop-user')
+    throw canopyPermissionDeniedError();
+  validateId(projectId, 'projectId');
+  assertWritableScope(projectId);
+  if (!isDraftAttachmentWorkspace(projectId))
+    throw new Error('Project does not support draft attachments');
+}
+
 export function registerWorkspaceItemHandlers(
   runtime: WorkspaceItemsIpcRuntime,
 ): void {
@@ -77,13 +94,11 @@ export function registerWorkspaceItemHandlers(
     IPC_CHANNELS.workspaceNotesList,
     async (event, req) => {
       const projectId = req.projectId;
-      const worktreeId = req.worktreeId;
       return listTextItemsForIpc(
         runtime.dispatcher,
         runtime.resolveCaller(event),
         'note',
         projectId,
-        worktreeId,
       );
     },
   );
@@ -93,14 +108,12 @@ export function registerWorkspaceItemHandlers(
     async (event, req) => {
       const projectId = req.projectId;
       const noteId = req.noteId;
-      const worktreeId = req.worktreeId;
       return readTextItemForIpc(
         runtime.dispatcher,
         runtime.resolveCaller(event),
         'note',
         projectId,
         noteId,
-        worktreeId,
       );
     },
   );
@@ -147,13 +160,11 @@ export function registerWorkspaceItemHandlers(
     IPC_CHANNELS.workspacePromptsList,
     async (event, req) => {
       const projectId = req.projectId;
-      const worktreeId = req.worktreeId;
       return listTextItemsForIpc(
         runtime.dispatcher,
         runtime.resolveCaller(event),
         'prompt',
         projectId,
-        worktreeId,
       );
     },
   );
@@ -163,14 +174,12 @@ export function registerWorkspaceItemHandlers(
     async (event, req) => {
       const projectId = req.projectId;
       const promptId = req.promptId;
-      const worktreeId = req.worktreeId;
       return readTextItemForIpc(
         runtime.dispatcher,
         runtime.resolveCaller(event),
         'prompt',
         projectId,
         promptId,
-        worktreeId,
       );
     },
   );
@@ -279,22 +288,88 @@ export function registerWorkspaceItemHandlers(
 
   registerIpcHandler<[WorkspaceAttachmentDeleteRequest], void>(
     IPC_CHANNELS.workspaceAttachmentsDelete,
-    async (_event, req) => {
-      validateId(req.projectId, 'projectId');
-      validateId(req.worktreeId, 'worktreeId');
-      assertWritableScope(req.projectId);
-      if (isWorkEntryWorkspace(req.projectId)) {
-        await deleteCoworkAttachment(req.projectId, req.filename);
-        return;
+    async (event, req) => {
+      // core.workspace.item.delete; read the fields first so a missing payload
+      // keeps its legacy TypeError.
+      const projectId = req.projectId;
+      const worktreeId = req.worktreeId;
+      const filename = req.filename;
+      await deleteAttachmentForIpc(
+        runtime.dispatcher,
+        runtime.resolveCaller(event),
+        projectId,
+        worktreeId,
+        filename,
+      );
+    },
+  );
+
+  registerIpcHandler<
+    [DiscardDraftAttachmentsRequest],
+    DiscardDraftAttachmentsResponse
+  >(IPC_CHANNELS.workspaceAttachmentsDiscardDraft, async (event, request) => {
+    const caller = runtime.resolveCaller(event);
+    assertLocalDraftAttachmentAccess(caller, request.projectId);
+    const scopeId = encodeChatDraftAttachmentScope(request.chatId);
+    if (!scopeId) throw new Error('Invalid chat draft attachment scope');
+    if (
+      request.filenames !== undefined &&
+      (!Array.isArray(request.filenames) ||
+        !Array.from(request.filenames).every(isSafeAttachmentLeaf))
+    ) {
+      throw new Error('Invalid draft attachment filename');
+    }
+    return discardDraftAttachmentsForIpc(
+      runtime.dispatcher,
+      caller,
+      {
+        workspaceId: request.projectId,
+        worktreeId: scopeId,
+      },
+      request.filenames,
+    );
+  });
+
+  registerIpcHandler<
+    [RollbackPromotedAttachmentsRequest],
+    RollbackPromotedAttachmentsResponse
+  >(
+    IPC_CHANNELS.workspaceAttachmentsRollbackPromoted,
+    async (event, request) => {
+      assertLocalDraftAttachmentAccess(
+        runtime.resolveCaller(event),
+        request.projectId,
+      );
+      if (!Array.isArray(request.receipts))
+        throw new Error('Invalid attachment receipts');
+      if (request.reconcileOnly !== undefined && request.reconcileOnly !== true)
+        throw new Error('Invalid attachment receipt reconciliation mode');
+      const seen = new Set<string>();
+      for (const receipt of request.receipts) {
+        if (
+          !receipt ||
+          !isSafeAttachmentLeaf(receipt.filename) ||
+          !Number.isSafeInteger(receipt.sizeBytes) ||
+          receipt.sizeBytes < 0 ||
+          typeof receipt.createdAt !== 'string'
+        )
+          throw new Error('Invalid attachment receipt');
+        const filenameKey = receipt.filename.normalize('NFD').toLowerCase();
+        if (seen.has(filenameKey))
+          throw new Error('Duplicate attachment receipt');
+        const time = Date.parse(receipt.createdAt);
+        if (
+          !Number.isFinite(time) ||
+          new Date(time).toISOString() !== receipt.createdAt
+        )
+          throw new Error('Invalid attachment receipt timestamp');
+        seen.add(filenameKey);
       }
-      // shortcut: delete stays on the host writer until CAN-4152 lands
-      // core.workspace.item.delete (CAN-4105 inventory debt).
-      const dir = resolveAgentAttachmentsDir(req.projectId, req.worktreeId);
-      const target = join(dir, req.filename);
-      if (!isPathInside(dir, target)) {
-        throw new Error('Invalid attachment filename');
-      }
-      await rm(target, { force: true });
+      return rollbackPromotedCoworkAttachments(
+        request.projectId,
+        request.receipts,
+        request.reconcileOnly,
+      );
     },
   );
 }

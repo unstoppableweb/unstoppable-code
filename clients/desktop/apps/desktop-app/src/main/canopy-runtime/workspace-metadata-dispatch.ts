@@ -4,25 +4,21 @@ import {
   CORE_WORKSPACE_METADATA_GRANTS,
   CoreWorkspacePlanDetectionUpdateParamsSchema,
   CoreWorkspacePrivateMemoryUpdateParamsSchema,
-  CoreWorkspaceReorderParamsSchema,
-  CoreWorkspaceRepositoryAddParamsSchema,
-  CoreWorkspaceRepositoryRemoveParamsSchema,
   CoreWorkspaceUpdateParamsSchema,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { markIpcOperationPayload } from '@canopy/desktop-shared/ipc/operation-failure';
 import type { WorkspaceRepoData } from '@canopy/desktop-shared/types';
 import type { WorkspaceMoveRequest } from '@canopy/core-runtime/node/w5/workspace-metadata/metadata';
 import type { WorkspaceRepositoryCandidate } from '@canopy/core-runtime/node/w5/workspace-metadata/repositories';
 import type { W5BoundaryOptions } from '@canopy/core-runtime/node/w5/boundary-operation';
 import {
-  reorderWorkspaces,
-  updateWorkspaceMetadata,
+  WorkspaceMetadataRefusedError,
   type WorkspaceMetadataPatch,
-  type WorkspaceMetadataUpdateOutcome,
   type WorkspaceMetadataUpdateRequest,
-  type WorkspaceReorderOutcome,
 } from '../lib/workspace-metadata';
+import type { WorkspaceMetadataRefusal } from '@canopy/core-runtime/node/w5/workspace-metadata/metadata';
 import {
   updateWorkspacePrivateMemory,
   type WorkspacePrivateMemoryUpdateOutcome,
@@ -43,9 +39,33 @@ import type { WorkspaceRetentionUpdateOutcome } from '../lib/workspace-retention
 import type { WorktreeUpdateOutcome } from '../lib/worktree-update';
 import type { WorkspacePluginsUpdateOutcome } from '../lib/workspace-plugin-defaults';
 import type { CoworkSettingsUpdateOutcome } from '../lib/cowork-workspace-crud';
+import {
+  mayHaveBeenSaved,
+  routeWorkspacePlanDetectionUpdate,
+  routeWorkspacePrivateMemoryUpdate,
+  routeWorkspaceReorder,
+  routeWorkspaceRepositoryAdd,
+  routeWorkspaceRepositoryRemove,
+  routeWorkspaceUpdate,
+  withWorkspaceRepositoryChange,
+  workspaceRepositoryAddParams,
+  workspaceRepositoryRemoveParams,
+} from '../lib/daemon-workspace-metadata-route';
+import { recordWorkspaceCrudTelemetry } from '../lib/desktop-telemetry';
+import { notifyWorkspaceMemoryBindingChanged } from '../lib/workspace-memory-binding-events';
+import { scheduleDesktopStructureChanged } from '../services/desktop-structure-signal';
+import { notifyScriptActionsRepositoryAdd } from '../services/script-actions-lifecycle';
+import { serializeWorkspaceMutation } from '../lib/chat-project-operation-queue';
+import { isProjectStartPage } from '@canopy/protocol/start-page';
+import { markDesktopW5ReadCacheDirty } from './w5-read-cache';
 import type { DesktopCanopyDispatcher } from './desktop-runtime';
 
 /*
+ * `core.workspace.update` and `core.workspace.reorder` are no projections:
+ * only the daemon decides them (CAN-9912 C1), through `saveMetadata`,
+ * `saveOrder` and `saveWorkspaceOrder` below; only the Cowork save's
+ * presentation part (`updateCoworkMetadata`) still projects #3.
+ *
  * The IPC projections of the registered `core.workspace.*` metadata commands
  * (W7a, CAN-5523). Each dispatches its operation with `core.workspace.write`
  * added for this call, so the dispatcher's grant check and draining apply,
@@ -64,7 +84,6 @@ type AddedRepository = WorkspaceRepoData & {
 interface ProjectedOutcomes {
   // The caller's own outcome type; the handler never reads it.
   'core.workspace.update': unknown;
-  'core.workspace.reorder': WorkspaceReorderOutcome;
   'core.workspace.planDetection.update': void;
   'core.workspace.privateMemory.update': WorkspacePrivateMemoryUpdateOutcome;
   'core.workspace.repository.add': AddedRepository;
@@ -155,12 +174,36 @@ export async function project<T>(
     await projections.run(slots, dispatch);
   } catch (error) {
     if (projection.outcome) return projection.outcome.value;
+    if (projection.failure)
+      markRevisionConflict(error, projection.failure.error);
     if (projection.failure) throw projection.failure.error;
     throw hostError(error);
   }
   if (!projection.outcome)
     throw new Error('The workspace metadata projection did not run.');
   return projection.outcome.value;
+}
+
+/**
+ * A revision conflict keeps its typed failure on the host error an IPC caller
+ * gets, so the renderer can refresh on it (CAN-3798). Only the wire mapping's
+ * own payload for this very host error counts, and only a workspace revision
+ * conflict to retry after a refresh: every other projected failure keeps
+ * today's untyped classification.
+ */
+function markRevisionConflict(dispatched: unknown, hostFailure: unknown): void {
+  if (
+    !(dispatched instanceof CanopyOperationError) ||
+    dispatched.runtimeCause !== hostFailure
+  )
+    return;
+  const { payload } = dispatched;
+  if (
+    payload.kind === 'conflict' &&
+    payload.code === 'core.workspace.revisionConflict' &&
+    payload.retry.kind === 'after_refresh'
+  )
+    markIpcOperationPayload(hostFailure, payload);
 }
 
 function hostError(error: unknown): unknown {
@@ -188,20 +231,149 @@ function wirePatch(
 ): Record<string, unknown> | undefined {
   const { startPage, ...fields } = patch;
   const defined = Object.fromEntries(
-    Object.entries(fields).filter(([, value]) => value !== undefined),
+    Object.entries(fields)
+      .filter(([, value]) => value !== undefined)
+      // The command stores a trimmed name; the wire bounds the sent one.
+      .map(([key, value]) =>
+        key === 'name' && typeof value === 'string'
+          ? [key, value.trim()]
+          : [key, value],
+      ),
   );
   if (startPage === undefined) return defined;
   if (startPage.kind === 'inherit')
     return { ...defined, startPage: { kind: 'inherit' } };
-  if (startPage.kind === 'set')
+  // A set is a page or null; anything else (an `inherit` object included)
+  // was refused by the in-process command, so it isn't sent as one.
+  if (
+    startPage.kind === 'set' &&
+    (startPage.startPage === null || isProjectStartPage(startPage.startPage))
+  )
     return { ...defined, startPage: startPage.startPage };
   return undefined;
 }
 
+/** `core.workspace.update`'s name bound (its params and its result). */
+const CORE_WORKSPACE_NAME_MAX_LENGTH = 256;
+
+/**
+ * After a save the daemon decided (CAN-9912): the files it may have written
+ * stop being served from main's read cache, and the desktop structure is
+ * scheduled, before the IPC answers, as the in-process commit hooks do. The
+ * W5 commit-event bridge still refreshes registries when the event arrives.
+ */
+function afterRoutedSave(
+  files: readonly (
+    | { readonly kind: 'index' }
+    | { readonly kind: 'manifest'; readonly workspaceId: string }
+  )[],
+): void {
+  markDesktopW5ReadCacheDirty(files);
+  scheduleDesktopStructureChanged('structural.workspace-metadata');
+}
+
+type RoutedFiles = Parameters<typeof afterRoutedSave>[0];
+
+/**
+ * One daemon-only send (CAN-9912 C1): main refreshes after the save, and
+ * after one the daemon may have applied, so the refresh it asks for reads
+ * past main's cache. A forwarded wire call's errors pass through as the wire
+ * mapped them.
+ */
+export async function forwardedMetadataSave<T>(
+  files: RoutedFiles,
+  send: () => Promise<T>,
+): Promise<T> {
+  let answer: T;
+  try {
+    // In main's workspace mutation queue, as the in-process command was, so
+    // a routed save never overtakes a projects:save in flight (re-entrant:
+    // the projects save's own sends run inside its turn).
+    answer = await serializeWorkspaceMutation(send);
+  } catch (error) {
+    if (mayHaveBeenSaved(error)) afterRoutedSave(files);
+    throw error;
+  }
+  afterRoutedSave(files);
+  return answer;
+}
+
+/** An IPC save's send: as forwarded, with its refusals as the IPC knew them. */
+async function strictSave(
+  files: RoutedFiles,
+  send: () => Promise<unknown>,
+): Promise<void> {
+  try {
+    await forwardedMetadataSave(files, send);
+  } catch (error) {
+    throw asMetadataRefusal(error);
+  }
+}
+
+const METADATA_REFUSALS: readonly WorkspaceMetadataRefusal[] = [
+  'invalid-patch',
+  'not-found',
+  'unsupported-for-cowork',
+  'index-unavailable',
+  'configuration-unavailable',
+];
+
+/**
+ * The daemon's refusal of a metadata save, as the in-process command refused
+ * it: only a revision conflict reaches the renderer typed (CAN-3798), and the
+ * projects save preserves a workspace by the refusal's reason.
+ */
+function asMetadataRefusal(error: unknown): unknown {
+  if (!(error instanceof CanopyOperationError)) return error;
+  const { code, details, message } = error.payload;
+  if (code === 'core.workspace.revisionConflict') return error;
+  const reason =
+    details !== null &&
+    typeof details === 'object' &&
+    !Array.isArray(details) &&
+    typeof details.reason === 'string'
+      ? details.reason
+      : undefined;
+  const refusal = METADATA_REFUSALS.find((known) => known === reason);
+  return refusal === undefined
+    ? error
+    : new WorkspaceMetadataRefusedError(refusal, message);
+}
+
+/**
+ * One routed send: main refreshes after a save the daemon took, and after one
+ * it may have applied ("may have been saved"), so the refresh the refusal
+ * asks for reads past main's cache. A falsy answer kept the save in process.
+ */
+async function routedSave<T>(
+  files: RoutedFiles,
+  send: () => Promise<T>,
+): Promise<T> {
+  try {
+    const answer = await send();
+    if (answer) afterRoutedSave(files);
+    return answer;
+  } catch (error) {
+    if (mayHaveBeenSaved(error)) afterRoutedSave(files);
+    throw error;
+  }
+}
+
+/** The window saves whose rename or recolor main records (CAN-9912). */
+type RoutedMetadataSource =
+  | 'desktop_canopy_client'
+  | 'desktop_set_start_page'
+  | 'projects_save';
+
 export interface ProjectedWorkspaceMetadataCommands {
-  updateMetadata(
-    request: WorkspaceMetadataUpdateRequest,
-  ): Promise<WorkspaceMetadataUpdateOutcome>;
+  /**
+   * A window's or Remote Control bridge's own metadata save: only the daemon
+   * decides it (CAN-9912 C1, Ruling 19:32). Nothing runs in process; an
+   * unreachable daemon refuses it with nothing written.
+   */
+  saveMetadata(
+    request: WorkspaceMetadataUpdateRequest & { source: RoutedMetadataSource },
+  ): Promise<void>;
   /**
    * #3 for the name, color and Always show part of a mixed Cowork save,
    * whose `run` writes that part; its Cowork settings project #12 first
@@ -214,9 +386,13 @@ export interface ProjectedWorkspaceMetadataCommands {
     },
     run: () => Promise<T>,
   ): Promise<T>;
-  reorder(
-    request: WorkspaceMoveRequest & W5BoundaryOptions,
-  ): Promise<WorkspaceReorderOutcome>;
+  /** A drag move: only the daemon decides it (CAN-9912 C1). */
+  saveOrder(request: WorkspaceMoveRequest & W5BoundaryOptions): Promise<void>;
+  /**
+   * The projects save's whole order (`core.workspace.reorder` schema
+   * revision 2): only the daemon decides it (CAN-9912 C1).
+   */
+  saveWorkspaceOrder(workspaceOrder: readonly string[]): Promise<void>;
   updatePlanDetection(
     request: WorkspacePlanDetectionUpdateRequest,
   ): Promise<void>;
@@ -224,14 +400,39 @@ export interface ProjectedWorkspaceMetadataCommands {
     request: WorkspacePrivateMemoryUpdateRequest,
   ): Promise<WorkspacePrivateMemoryUpdateOutcome>;
   /** A settings add of a trusted folder; the wire names it by a selection. */
-  addRepository(request: {
-    workspaceId: string;
-    source: 'workspace_settings';
-    repository: WorkspaceRepositoryCandidate;
-  }): Promise<AddedRepository>;
+  addRepository(
+    request: W5BoundaryOptions & {
+      workspaceId: string;
+      source: 'workspace_settings';
+      repository: WorkspaceRepositoryCandidate;
+    },
+  ): Promise<AddedRepository>;
+  /**
+   * A window's repository addition: the daemon decides it where selected
+   * (CAN-9912), unless the org sync around it keeps the project's
+   * repositories on the organization (`organizationSynced`).
+   */
+  saveRepositoryAdd(
+    request: W5BoundaryOptions & {
+      workspaceId: string;
+      source: 'workspace_settings';
+      repository: WorkspaceRepositoryCandidate;
+      readonly organizationSynced: boolean;
+    },
+  ): Promise<AddedRepository>;
   removeRepository(
     request: WorkspaceRepositoryRemoveRequest,
   ): Promise<WorkspaceRepositoryRemoveOutcome>;
+  /**
+   * A window's repository removal: the daemon decides it where selected
+   * (CAN-9912), unless the org sync around it keeps the project's
+   * repositories on the organization (`organizationSynced`).
+   */
+  saveRepositoryRemoval(
+    request: WorkspaceRepositoryRemoveRequest & {
+      readonly organizationSynced: boolean;
+    },
+  ): Promise<void>;
 }
 
 /** The desktop commands, each projected through its registered operation. */
@@ -264,36 +465,142 @@ export function projectedWorkspaceMetadataCommands(
       }),
     );
   }
-  return {
-    updateMetadata(request) {
-      const run = (): Promise<WorkspaceMetadataUpdateOutcome> =>
-        updateWorkspaceMetadata(request);
-      return request.idempotencyKey === undefined
-        ? projectUpdate(request, run)
-        : run();
+  const routeCaller = target.caller;
+  function addRepository(
+    request: W5BoundaryOptions & {
+      workspaceId: string;
+      source: 'workspace_settings';
+      repository: WorkspaceRepositoryCandidate;
     },
-    updateCoworkMetadata: projectUpdate,
-    reorder(request) {
-      const run = (): Promise<WorkspaceReorderOutcome> =>
-        reorderWorkspaces(request);
-      const params = CoreWorkspaceReorderParamsSchema.safeParse({
-        visibleWorkspaceIds: request.visibleWorkspaceIds,
-        activeWorkspaceId: request.activeWorkspaceId,
-        overWorkspaceId: request.overWorkspaceId,
-        ...revision(request),
-      });
-      if (request.idempotencyKey !== undefined || !params.success) return run();
-      const projection: WorkspaceMetadataProjection<WorkspaceReorderOutcome> = {
-        run,
-      };
-      return project({ 'core.workspace.reorder': projection }, projection, () =>
-        dispatcher.instruction('core.workspace.reorder', params.data, {
+  ): Promise<AddedRepository> {
+    const run = (): Promise<AddedRepository> => addWorkspaceRepository(request);
+    // Only this projection can redeem its trusted folder selection (D8).
+    const params = workspaceRepositoryAddParams(request, randomUUID());
+    if (request.idempotencyKey !== undefined || !params.success) return run();
+    const projection: WorkspaceMetadataProjection<AddedRepository> = { run };
+    return project(
+      { 'core.workspace.repository.add': projection },
+      projection,
+      () =>
+        dispatcher.instruction('core.workspace.repository.add', params.data, {
           caller,
           metadata: { idempotencyKey: randomUUID() },
         }),
+    );
+  }
+  function removeRepository(
+    request: WorkspaceRepositoryRemoveRequest,
+  ): Promise<WorkspaceRepositoryRemoveOutcome> {
+    const run = (): Promise<WorkspaceRepositoryRemoveOutcome> =>
+      removeWorkspaceRepository(request);
+    const params = workspaceRepositoryRemoveParams(request);
+    if (request.idempotencyKey !== undefined || !params.success) return run();
+    const projection: WorkspaceMetadataProjection<WorkspaceRepositoryRemoveOutcome> =
+      { run };
+    return project(
+      { 'core.workspace.repository.remove': projection },
+      projection,
+      () =>
+        dispatcher.instruction(
+          'core.workspace.repository.remove',
+          params.data,
+          { caller, metadata: { idempotencyKey: randomUUID() } },
+        ),
+    );
+  }
+  return {
+    async saveMetadata(request) {
+      const patch = wirePatch(request.patch);
+      // A start page the wire cannot express is refused before any send,
+      // untyped as the in-process command refused it (CAN-3798).
+      if (patch === undefined)
+        throw new WorkspaceMetadataRefusedError(
+          'invalid-patch',
+          'Invalid start page',
+        );
+      // The wire (and the decided result) carry a name of at most 256
+      // characters; a longer one is refused before any send.
+      if (
+        typeof patch.name === 'string' &&
+        patch.name.length > CORE_WORKSPACE_NAME_MAX_LENGTH
+      )
+        throw new WorkspaceMetadataRefusedError(
+          'invalid-patch',
+          `Project names can be at most ${CORE_WORKSPACE_NAME_MAX_LENGTH} characters.`,
+        );
+      // A patch with no field changes nothing, as the in-process command
+      // answered it: nothing is sent.
+      if (Object.keys(patch).length === 0) return;
+      await strictSave(
+        [
+          { kind: 'index' },
+          { kind: 'manifest', workspaceId: request.workspaceId },
+        ],
+        () =>
+          routeWorkspaceUpdate(
+            {
+              workspaceId: request.workspaceId,
+              patch,
+              ...revision(request),
+            },
+            routeCaller,
+          ),
+      );
+      // The daemon has no desktop telemetry, so main records a committed
+      // rename or recolor; a projects save's view edits never did.
+      if (
+        request.source !== 'projects_save' &&
+        (request.patch.name !== undefined || request.patch.color !== undefined)
+      )
+        recordWorkspaceCrudTelemetry({
+          action: 'update',
+          workspaceId: request.workspaceId,
+          source: request.source,
+        });
+    },
+    updateCoworkMetadata: projectUpdate,
+    async saveOrder(request) {
+      await strictSave([{ kind: 'index' }], () =>
+        routeWorkspaceReorder(
+          {
+            visibleWorkspaceIds: [...request.visibleWorkspaceIds],
+            activeWorkspaceId: request.activeWorkspaceId,
+            overWorkspaceId: request.overWorkspaceId,
+            ...revision(request),
+          },
+          routeCaller,
+        ),
       );
     },
-    updatePlanDetection(request) {
+    async saveWorkspaceOrder(workspaceOrder) {
+      // An empty order names no slot to fill: nothing to save.
+      if (workspaceOrder.length === 0) return;
+      await strictSave([{ kind: 'index' }], () =>
+        routeWorkspaceReorder(
+          { workspaceOrder: [...workspaceOrder] },
+          routeCaller,
+        ),
+      );
+    },
+    async updatePlanDetection(request) {
+      if (
+        await routedSave(
+          [{ kind: 'manifest', workspaceId: request.workspaceId }],
+          () =>
+            routeWorkspacePlanDetectionUpdate(
+              {
+                workspaceId: request.workspaceId,
+                planDetection: request.planDetection,
+                ...revision(request),
+                ...(request.idempotencyKey !== undefined && {
+                  idempotencyKey: request.idempotencyKey,
+                }),
+              },
+              routeCaller,
+            ),
+        )
+      )
+        return;
       const run = (): Promise<void> => updateWorkspacePlanDetection(request);
       const params = CoreWorkspacePlanDetectionUpdateParamsSchema.safeParse({
         workspaceId: request.workspaceId,
@@ -313,7 +620,36 @@ export function projectedWorkspaceMetadataCommands(
           ),
       );
     },
-    updatePrivateMemory(request) {
+    async updatePrivateMemory(request) {
+      let routed: WorkspacePrivateMemoryUpdateOutcome | null;
+      try {
+        routed = await routedSave(
+          [
+            { kind: 'index' },
+            { kind: 'manifest', workspaceId: request.workspaceId },
+          ],
+          () =>
+            routeWorkspacePrivateMemoryUpdate(
+              {
+                workspaceId: request.workspaceId,
+                privateMemory: request.privateMemory,
+                ...revision(request),
+                ...(request.idempotencyKey !== undefined && {
+                  idempotencyKey: request.idempotencyKey,
+                }),
+              },
+              routeCaller,
+            ),
+        );
+      } catch (error) {
+        // As the in-process command does whether or not it saved.
+        notifyWorkspaceMemoryBindingChanged(request.workspaceId);
+        throw error;
+      }
+      if (routed) {
+        notifyWorkspaceMemoryBindingChanged(request.workspaceId);
+        return routed;
+      }
       const run = (): Promise<WorkspacePrivateMemoryUpdateOutcome> =>
         updateWorkspacePrivateMemory(request);
       const params = CoreWorkspacePrivateMemoryUpdateParamsSchema.safeParse({
@@ -335,56 +671,36 @@ export function projectedWorkspaceMetadataCommands(
           ),
       );
     },
-    addRepository(request) {
-      const run = (): Promise<AddedRepository> =>
-        addWorkspaceRepository(request);
-      const { id, name } = request.repository;
-      // The projection's own selection of its trusted folder (D8): only this
-      // call's context redeems it.
-      const params = CoreWorkspaceRepositoryAddParamsSchema.safeParse({
-        workspaceId: request.workspaceId,
-        repository: {
-          selection: {
-            kind: 'local_picker_selection',
-            selectionId: randomUUID(),
-          },
-          ...(id !== undefined && { id }),
-          ...(name !== undefined && { name }),
-        },
+    addRepository,
+    async saveRepositoryAdd({ organizationSynced, ...request }) {
+      const change = { ...request, organizationSynced };
+      return withWorkspaceRepositoryChange(change, routeCaller, async () => {
+        const routed = await routedSave(
+          [{ kind: 'manifest', workspaceId: request.workspaceId }],
+          () => routeWorkspaceRepositoryAdd(change, routeCaller),
+        );
+        if (!routed) return addRepository(request);
+        const scriptActionsOperationId = notifyScriptActionsRepositoryAdd(
+          request.workspaceId,
+          [routed.repository.id],
+        );
+        return {
+          ...routed.repository,
+          repoPath: request.repository.repoPath,
+          scriptActionsOperationId,
+        };
       });
-      if (!params.success) return run();
-      const projection: WorkspaceMetadataProjection<AddedRepository> = { run };
-      return project(
-        { 'core.workspace.repository.add': projection },
-        projection,
-        () =>
-          dispatcher.instruction('core.workspace.repository.add', params.data, {
-            caller,
-            metadata: { idempotencyKey: randomUUID() },
-          }),
-      );
     },
-    removeRepository(request) {
-      const run = (): Promise<WorkspaceRepositoryRemoveOutcome> =>
-        removeWorkspaceRepository(request);
-      const params = CoreWorkspaceRepositoryRemoveParamsSchema.safeParse({
-        workspaceId: request.workspaceId,
-        repoId: request.repoId,
-        ...revision(request),
+    removeRepository,
+    async saveRepositoryRemoval({ organizationSynced, ...request }) {
+      const change = { ...request, organizationSynced };
+      return withWorkspaceRepositoryChange(change, routeCaller, async () => {
+        const routed = await routedSave(
+          [{ kind: 'manifest', workspaceId: request.workspaceId }],
+          () => routeWorkspaceRepositoryRemove(change, routeCaller),
+        );
+        if (!routed) await removeRepository(request);
       });
-      if (request.idempotencyKey !== undefined || !params.success) return run();
-      const projection: WorkspaceMetadataProjection<WorkspaceRepositoryRemoveOutcome> =
-        { run };
-      return project(
-        { 'core.workspace.repository.remove': projection },
-        projection,
-        () =>
-          dispatcher.instruction(
-            'core.workspace.repository.remove',
-            params.data,
-            { caller, metadata: { idempotencyKey: randomUUID() } },
-          ),
-      );
     },
   };
 }

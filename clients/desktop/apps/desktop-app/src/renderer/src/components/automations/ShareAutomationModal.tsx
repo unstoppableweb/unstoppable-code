@@ -1,5 +1,9 @@
-import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
-import { toAppError } from '@canopy/protocol/app-errors';
+import {
+  reportClientAppError,
+  resolveClientAppError,
+} from '@canopy/desktop-instrumentation/client';
+import { AppErrorSchema, toAppError } from '@canopy/protocol/app-errors';
+import { extractIpcErrorMessage } from '@canopy/protocol/app-errors/ipc-rejection';
 import { Fieldset, CodeBlock } from '@canopy/ui-shared/components';
 import {
   resolveAutomationSharedAgent,
@@ -66,6 +70,7 @@ import {
   SHARED_AUTOMATION_TARGET_REQUIREMENT_CAPABILITY,
   MAX_SHARED_AUTOMATION_DESCRIPTION_BYTES,
   automationSharePath,
+  isSharedAutomationContentHash,
   type SharedAutomationDetail,
   type TargetContext,
 } from '@canopy/protocol/automations';
@@ -77,13 +82,17 @@ import type {
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { useCanopyCloudAccountState } from '@/hooks/useCanopyCloudAccountState';
 import {
+  CapabilityPackageAnalysisError,
   ShareCheckbox,
   ShareConflictError,
+  SharePublicLinkRefusedError,
+  classifyShareFailure,
   deriveExistingShare,
   existingShareLoadFailure,
   shareOwnerFields,
   type CapabilityPackageAddablePipeline,
   type CapabilityPackageSharePort,
+  type ShareAudienceChange,
   type ShareDialogLink,
   type ShareResourceDialogState,
   type ShareResourceExtraOptionsContext,
@@ -108,10 +117,7 @@ import {
   createShareLinkResolver,
   resolveSharedAutomationUrl,
 } from '@/lib/share-links';
-import {
-  missingRemoteShareCanBeRecreated,
-  readSharedResourceErrorStatus,
-} from '@/lib/sharedResourceErrors';
+import { readSharedResourceErrorStatus } from '@/lib/sharedResourceErrors';
 import { canManagePublicLink } from '@/components/shared/share/canManagePublicLink';
 import { automationUnpublishedChanges } from '@/lib/sharing/unpublished-changes';
 import { sha256Hex } from '@/lib/sharing/content-hash';
@@ -122,6 +128,37 @@ import {
 } from '@/lib/automationTargets';
 
 const AUTOMATIONS_CRUD_CAPABILITY = 'automations-crud-v1';
+
+/**
+ * Main's reason for a failed included-files check, the only diagnostic the
+ * author sees. Stable builds send the error code's catalog copy instead
+ * ("Something went wrong. Reload…"), which would contradict Try again, so
+ * that and an empty message give no reason and the dialog shows its generic
+ * failure alone.
+ */
+function analysisFailureReason(error: unknown): string {
+  const reason = extractIpcErrorMessage(error);
+  if (reason === 'Unknown error') return '';
+  const appError = AppErrorSchema.safeParse(resolveClientAppError(error));
+  if (!appError.success) return reason;
+  const { title, description } = appError.data.copy;
+  const catalogCopy = description ? `${title} ${description}` : title;
+  return reason === catalogCopy ? '' : reason;
+}
+
+/** Runs the included-files check, keeping main's reason on a failure. */
+function analyzeWithFailureReason(
+  request: Parameters<
+    typeof window.api.automations.analyzeCapabilityPackage
+  >[0],
+): Promise<PipelinePackageAnalysisSummary> {
+  return window.api.automations
+    .analyzeCapabilityPackage(request)
+    .catch((error: unknown) => {
+      throw new CapabilityPackageAnalysisError(analysisFailureReason(error));
+    });
+}
+
 const SHARE_SCOPES: readonly ShareResourceScope[] = [
   'team',
   'organization',
@@ -132,6 +169,13 @@ const automationLinks = createShareLinkResolver(
   resolveSharedAutomationUrl,
   'automation',
 );
+// What a recipient keeps after an audience change removes their access
+// (CAN-8296). A scope change in the cloud can't reach their devices.
+const NARROWED_ACCESS_NOTE =
+  "People who lost access can't install this automation or get updates from this share. Copies they already installed aren't removed, but runs that depend on shared content still require access to that content.";
+const SHARE_RELOAD_MESSAGE =
+  'Close and reopen this panel to review the shared automation before changing who has access.';
+const SHARE_MISSING_MESSAGE = 'This shared automation was not found.';
 const INSTALLED_ANALYSIS_EXPIRES_AT = '9999-12-31T23:59:59.999Z';
 const DESCRIPTION_TOO_LONG_ERROR =
   'Description is too long. Shorten it to 4 KiB or less.';
@@ -285,7 +329,13 @@ export function ShareAutomationModal({
   const [descriptionLoading, setDescriptionLoading] = useState(
     activity.remote !== undefined,
   );
+  const createdRemoteId = useRef<string | undefined>(undefined);
   const pendingShared = useRef<SharedAutomationDetail | null>(null);
+  const pendingPublic = useRef<{
+    id: string;
+    expectedContentHash?: string;
+  } | null>(null);
+  const hydratedDraft = useRef<string | null>(null);
   const { rows, loading: catalogLoading } = useUnifiedTableData({
     includeCollections: true,
     includeMcp: false,
@@ -479,9 +529,15 @@ export function ShareAutomationModal({
     [addPipelineDependency, addablePipelines, offersPipelineAdd],
   );
 
+  const listedRemoteId = activity.remote?.remoteId;
+  const getLinkedRemoteId = useCallback(
+    (): string | undefined => listedRemoteId ?? createdRemoteId.current,
+    [listedRemoteId],
+  );
   const loadExistingShare = useCallback(
     async (assertCurrent?: () => void) => {
-      if (!activity.remote) {
+      const remoteId = getLinkedRemoteId();
+      if (remoteId === undefined) {
         setDescriptionLoading(false);
         assertCurrent?.();
         setRemoteDetail(null);
@@ -497,44 +553,93 @@ export function ShareAutomationModal({
       assertCurrent?.();
       setRemoteLink(null);
       try {
-        const detail = await api.getShared(activity.remote.remoteId);
+        const detail = await api.getShared(remoteId);
         assertCurrent?.();
         setRemoteDetail(detail);
-        const refreshedLink = await automationLinks.linkFromDetail(detail);
+        const refreshedLink =
+          pendingPublic.current?.id === detail.id
+            ? null
+            : await automationLinks.linkFromDetail(detail);
 
         assertCurrent?.();
 
         setRemoteLink(refreshedLink);
-        setDescription(detail.automation.description);
-        if (
-          activity.targetRequirement === undefined &&
-          !activity.targetRequirementCleared
-        )
-          setDeclaredTargetContexts(
-            detail.automation.targetRequirement?.contexts,
-          );
+        if (hydratedDraft.current !== detail.id) {
+          hydratedDraft.current = detail.id;
+          setDescription(detail.automation.description);
+          if (
+            activity.targetRequirement === undefined &&
+            !activity.targetRequirementCleared
+          )
+            setDeclaredTargetContexts(
+              detail.automation.targetRequirement?.contexts,
+            );
+        }
         assertCurrent?.();
         setRemoteMissing(false);
         return { status: 'ready' } as const;
       } catch (error: unknown) {
-        const missing =
-          readSharedResourceErrorStatus(error) === 404 &&
-          (await missingRemoteShareCanBeRecreated(activity.remote?.accountId));
         assertCurrent?.();
-        setRemoteMissing(missing);
-        return missing
-          ? ({ status: 'ready' } as const)
-          : existingShareLoadFailure('automation', error);
+        reportClientAppError(error);
+        setRemoteDetail(null);
+        setRemoteMissing(readSharedResourceErrorStatus(error) === 404);
+        return existingShareLoadFailure('automation', error);
       } finally {
+        assertCurrent?.();
         setDescriptionLoading(false);
       }
     },
     [
-      activity.remote,
+      getLinkedRemoteId,
       activity.targetRequirement,
       activity.targetRequirementCleared,
       api,
     ],
+  );
+
+  const readBackShare = useCallback(
+    async (id: string, assertAllowed?: () => void, resolveLink = true) => {
+      assertAllowed?.();
+      const detail = await api.getShared(id).catch((error: unknown) => {
+        assertAllowed?.();
+        reportClientAppError(error);
+        setRemoteMissing(readSharedResourceErrorStatus(error) === 404);
+        return null;
+      });
+      assertAllowed?.();
+      const link =
+        detail && resolveLink
+          ? await automationLinks
+              .linkFromDetail(detail)
+              .catch((error: unknown) => {
+                reportClientAppError(error);
+                return null;
+              })
+          : null;
+      assertAllowed?.();
+      setRemoteDetail(detail);
+      setRemoteLink(link);
+      if (detail) setRemoteMissing(false);
+      return detail;
+    },
+    [api],
+  );
+
+  const reconcileUpdateFailure = useCallback(
+    async (
+      id: string,
+      error: unknown,
+      assertAllowed?: () => void,
+    ): Promise<unknown> => {
+      await readBackShare(id, assertAllowed);
+      if (
+        readSharedResourceErrorStatus(error) === 409 ||
+        classifyShareFailure(error)?.kind === 'conflict'
+      )
+        return new ShareConflictError();
+      return error;
+    },
+    [readBackShare],
   );
 
   useEffect(() => {
@@ -843,7 +948,7 @@ export function ShareAutomationModal({
         pipelineSelections,
         audience,
       }): Promise<PipelinePackageAnalysisSummary> => {
-        const summary = await api.analyzeCapabilityPackage({
+        const summary = await analyzeWithFailureReason({
           rawContent: packageContentKey,
           activityId: activity.id,
           selections: pluginSelections ?? emptyPluginSelections(),
@@ -895,11 +1000,229 @@ export function ShareAutomationModal({
     installedCapabilityPackage === undefined &&
     shippedPackagedPipelines(latestAnalysis).length > 0;
 
+  /**
+   * Publishes or resolves the share's link once the cloud accepted `detail`,
+   * then records it as the share this panel reviews.
+   */
+  const finishShare = useCallback(
+    async (
+      input: ShareResourceShareInput,
+      shared: SharedAutomationDetail,
+      revokePublicShare:
+        | { readonly externalId: string; readonly updatedAt: string }
+        | undefined,
+      expectedContentHash?: string,
+    ): Promise<ShareResourceOutcome> => {
+      let detail = shared;
+      input.assertAllowed?.();
+      pendingPublic.current = null;
+      let link: ShareDialogLink | null = null;
+      let message: string | undefined;
+      if (input.scope === 'public') {
+        try {
+          if (
+            expectedContentHash !== undefined &&
+            (detail.contentHash !== expectedContentHash ||
+              detail.publicShare?.upToDate === false)
+          )
+            throw new ShareConflictError();
+          const published =
+            expectedContentHash !== undefined &&
+            detail.publicShare?.upToDate === true
+              ? detail.publicShare
+              : expectedContentHash === undefined
+                ? await api.publishPublicShare(detail.id)
+                : await api.publishPublicShare(detail.id, expectedContentHash);
+          if (expectedContentHash !== undefined && published.upToDate === false)
+            throw new ShareConflictError();
+          detail = { ...detail, publicShare: published };
+          link = await automationLinks.resolveLink({
+            kind: 'public',
+            id: detail.id,
+            sharePath: published.sharePath,
+          });
+          if (!link.url) throw new Error(SHARE_RELOAD_MESSAGE);
+        } catch (error: unknown) {
+          input.assertAllowed?.();
+          reportClientAppError(error);
+          pendingPublic.current = {
+            id: detail.id,
+            ...(expectedContentHash === undefined
+              ? {}
+              : { expectedContentHash }),
+          };
+          const current = await readBackShare(
+            detail.id,
+            input.assertAllowed,
+            false,
+          );
+          input.assertAllowed?.();
+          onShared(current ?? detail);
+          return {
+            acceptedShare: deriveExistingShare(current ?? shared) ?? {
+              audience: 'private',
+            },
+            publicLinkFailed: true,
+            message: current
+              ? 'The automation was saved, but the public link is not available here.'
+              : 'The automation was saved, but the current audience and public link could not be verified.',
+          };
+        }
+      } else if (detail.shareScope !== 'private' || detail.publicShare) {
+        try {
+          link = await automationLinks.resolveLink(
+            detail.publicShare
+              ? {
+                  kind: 'public',
+                  id: detail.id,
+                  sharePath: detail.publicShare.sharePath,
+                }
+              : { kind: 'scoped', id: detail.id },
+          );
+          if (!link.url) throw new Error(SHARE_RELOAD_MESSAGE);
+        } catch (error: unknown) {
+          input.assertAllowed?.();
+          reportClientAppError(error);
+          const current = await readBackShare(
+            detail.id,
+            input.assertAllowed,
+            false,
+          );
+          link = null;
+          if (!current) {
+            input.assertAllowed?.();
+            onShared(detail);
+            return {
+              acceptedShare: deriveExistingShare(detail) ?? {
+                audience: 'private',
+              },
+              message:
+                'The automation was saved, but the current audience and link could not be verified.',
+            };
+          }
+          detail = current;
+          message = 'Access was updated, but the link could not be loaded.';
+        }
+      }
+      input.assertAllowed?.();
+      if (input.scope === 'public' || revokePublicShare)
+        window.dispatchEvent(new Event(AUTOMATION_PUBLIC_SHARE_CHANGED_EVENT));
+      pendingShared.current = detail;
+      setRemoteDetail(detail);
+      setRemoteLink(link);
+      setRemoteMissing(false);
+      return {
+        acceptedShare: deriveExistingShare({ ...detail, link }) ?? {
+          audience: 'private',
+        },
+        ...(link ? { shareUrl: link.url } : {}),
+        ...(message ? { message } : {}),
+      };
+    },
+    [api, onShared, readBackShare],
+  );
+
+  /**
+   * CAN-8296: an audience change on the existing share sends the reviewed
+   * shared copy, never the local automation, so edits stay unpublished. Main
+   * sends the stored copy under the reviewed hash; this document also keeps
+   * an older host that ignores `keepsPublishedContent` from publishing edits.
+   */
+  const changeAudience = useCallback(
+    async (input: ShareResourceShareInput): Promise<ShareResourceOutcome> => {
+      const remoteId = getLinkedRemoteId();
+      if (remoteId && remoteMissing) throw new Error(SHARE_MISSING_MESSAGE);
+      if (
+        !remoteId ||
+        remoteDetail?.id !== remoteId ||
+        !isSharedAutomationContentHash(remoteDetail.contentHash)
+      )
+        throw new Error(SHARE_RELOAD_MESSAGE);
+      const reviewed = remoteDetail;
+      const revokePublicShare =
+        input.scope !== 'public' &&
+        !input.preservePublicLink &&
+        reviewed.publicShare
+          ? {
+              externalId: reviewed.publicShare.externalId,
+              updatedAt: reviewed.publicShare.updatedAt,
+            }
+          : undefined;
+      let detail: SharedAutomationDetail;
+      try {
+        input.assertAllowed?.();
+        detail = unwrapShareOperationResult(
+          await api.updateShared({
+            activityId: activity.id,
+            automationId: reviewed.id,
+            automation: reviewed.automation,
+            expectedContentHash: reviewed.contentHash,
+            keepsPublishedContent: true,
+            ...(revokePublicShare ? { revokePublicShare } : {}),
+            ...shareOwnerFields(input, reviewed),
+          }),
+        );
+      } catch (error: unknown) {
+        throw await reconcileUpdateFailure(
+          reviewed.id,
+          error,
+          input.assertAllowed,
+        );
+      }
+      return finishShare(
+        input,
+        detail,
+        revokePublicShare,
+        reviewed.contentHash,
+      );
+    },
+    [
+      activity.id,
+      api,
+      finishShare,
+      getLinkedRemoteId,
+      reconcileUpdateFailure,
+      remoteDetail,
+      remoteMissing,
+    ],
+  );
+
+  /**
+   * What an audience change on the existing share does to its content. A
+   * scoped copy with a package may hold files kept to teams and
+   * organizations, so making it public rebuilds the package from the
+   * automation as it is now, behind the public confirmation.
+   */
+  const audienceChange = useCallback(
+    (nextScope: ShareResourceScope): ShareAudienceChange =>
+      nextScope === 'public' &&
+      !remoteDetail?.publicShare &&
+      remoteDetail?.automation.capabilityPackage !== undefined
+        ? 'publishes-changes'
+        : 'keeps-published-version',
+    [remoteDetail],
+  );
+
   const share = useCallback(
     async (input: ShareResourceShareInput): Promise<ShareResourceOutcome> => {
+      if (input.keepPublishedVersion === true) return changeAudience(input);
+      input.assertAllowed?.();
+      const remoteId = getLinkedRemoteId();
+      const reviewed = remoteId ? remoteDetail : null;
+      if (remoteId && remoteMissing) throw new Error(SHARE_MISSING_MESSAGE);
+      if (remoteId && (reviewed?.id !== remoteId || !reviewed.contentHash))
+        throw new Error(SHARE_RELOAD_MESSAGE);
       if (!buildResult.ok) {
         throw new Error('This automation cannot be shared yet.');
       }
+      if (
+        !input.update &&
+        input.scope === 'public' &&
+        reviewed &&
+        (audienceChange('public') !== 'publishes-changes' ||
+          !input.packageSelection)
+      )
+        throw new Error(SHARE_RELOAD_MESSAGE);
       if (declaredTargetContexts !== undefined && !activity.installedFrom) {
         const persisted = await api.update({
           id: activity.id,
@@ -1011,6 +1334,15 @@ export function ShareAutomationModal({
       }
 
       const ownerFields = shareOwnerFields(input, remoteDetail);
+      // CAN-10044 rule C1: main pins the packaged workflow's plugin defaults
+      // from its YAML; it uses this text only when it hashes to the
+      // document's packaged pipeline.
+      const packagedWorkflow =
+        outgoing.action.type === 'worktree_pipeline' &&
+        outgoing.action.pipeline.source === 'packaged' &&
+        bundledPipeline
+          ? { packagedWorkflowYaml: bundledPipeline.rawPipeline }
+          : {};
       const create = async (): Promise<SharedAutomationDetail> => {
         input.assertAllowed?.();
         return unwrapShareOperationResult(
@@ -1018,6 +1350,7 @@ export function ShareAutomationModal({
             activityId: activity.id,
             automation: outgoing,
             ...(committedPackageUploadId ? { committedPackageUploadId } : {}),
+            ...packagedWorkflow,
             // Fork lineage names a team share. A public-share id or a curated
             // catalog key is a different namespace and is never one.
             ...(activity.installedFrom &&
@@ -1043,105 +1376,53 @@ export function ShareAutomationModal({
             }
           : undefined;
       let detail: SharedAutomationDetail;
-      if (activity.remote && !remoteMissing) {
+      if (reviewed) {
         try {
           input.assertAllowed?.();
           detail = unwrapShareOperationResult(
             await api.updateShared({
               activityId: activity.id,
-              automationId: activity.remote.remoteId,
+              automationId: reviewed.id,
               automation: outgoing,
-              expectedContentHash:
-                remoteDetail?.contentHash ?? activity.remote.contentHash,
+              expectedContentHash: reviewed.contentHash,
               ...(committedPackageUploadId ? { committedPackageUploadId } : {}),
+              ...packagedWorkflow,
               ...(revokePublicShare ? { revokePublicShare } : {}),
               ...ownerFields,
             }),
           );
         } catch (error: unknown) {
-          const status = readSharedResourceErrorStatus(error);
-          if (status === 409) throw new ShareConflictError();
-          if (
-            status !== 404 ||
-            !(await missingRemoteShareCanBeRecreated(activity.remote.accountId))
-          )
-            throw error;
-          detail = await create();
+          throw await reconcileUpdateFailure(
+            reviewed.id,
+            error,
+            input.assertAllowed,
+          );
         }
       } else {
-        if (
-          activity.remote &&
-          !(await missingRemoteShareCanBeRecreated(activity.remote.accountId))
-        ) {
-          throw new Error('This shared automation was not found.');
-        }
         detail = await create();
+        createdRemoteId.current = detail.id;
+        hydratedDraft.current = detail.id;
       }
 
-      input.assertAllowed?.();
-      let shareUrl: string | undefined;
-      let publicLinkFailed = false;
-      if (input.scope === 'public') {
-        input.assertAllowed?.();
-        try {
-          const published = await api.publishPublicShare(detail.id);
-          detail = { ...detail, publicShare: published };
-          const link = await automationLinks.resolveLink({
-            kind: 'public',
-            id: detail.id,
-            sharePath: published.sharePath,
-          });
-          shareUrl = link.url;
-          input.assertAllowed?.();
-          setRemoteLink(link);
-          input.assertAllowed?.();
-          window.dispatchEvent(
-            new Event(AUTOMATION_PUBLIC_SHARE_CHANGED_EVENT),
-          );
-        } catch {
-          publicLinkFailed = true;
-        }
-      } else {
-        if (revokePublicShare) {
-          detail = { ...detail, publicShare: null };
-          input.assertAllowed?.();
-          window.dispatchEvent(
-            new Event(AUTOMATION_PUBLIC_SHARE_CHANGED_EVENT),
-          );
-        }
-        if (input.scope === 'team' || input.scope === 'organization') {
-          const link = await automationLinks.resolveLink({
-            kind: 'scoped',
-            id: detail.id,
-          });
-          shareUrl = link.url;
-          input.assertAllowed?.();
-          setRemoteLink(link);
-        }
-      }
-      input.assertAllowed?.();
-      pendingShared.current = detail;
-      input.assertAllowed?.();
-      setRemoteDetail(detail);
-      input.assertAllowed?.();
-      setRemoteMissing(false);
-      return {
-        ...(shareUrl ? { shareUrl } : {}),
-        ...(publicLinkFailed ? { publicLinkFailed: true } : {}),
-      };
+      return finishShare(input, detail, revokePublicShare);
     },
     [
       activity,
       api,
+      audienceChange,
       baseBuildOptions,
       buildResult,
       chatProjection.action,
       chatProjection.name,
       declaredTargetContexts,
       bundledPipeline,
+      changeAudience,
+      finishShare,
       installedCapabilityPackage,
       installedWorkflow,
+      getLinkedRemoteId,
       packageContentKey,
+      reconcileUpdateFailure,
       remoteDetail,
       remoteMissing,
       serverAcceptsPipelineTarget,
@@ -1151,26 +1432,27 @@ export function ShareAutomationModal({
   const retryPublicLink = useCallback(
     async (assertCurrent?: () => void): Promise<ShareResourceOutcome> => {
       assertCurrent?.();
-      const detail = pendingShared.current;
-      if (!detail) return { publicLinkFailed: true };
-      const published = await api.publishPublicShare(detail.id);
-      const next = { ...detail, publicShare: published };
-      assertCurrent?.();
-      pendingShared.current = next;
-      assertCurrent?.();
-      setRemoteDetail(next);
-      assertCurrent?.();
-      window.dispatchEvent(new Event(AUTOMATION_PUBLIC_SHARE_CHANGED_EVENT));
-      const link = await automationLinks.resolveLink({
-        kind: 'public',
-        id: detail.id,
-        sharePath: published.sharePath,
-      });
-      assertCurrent?.();
-      setRemoteLink(link);
-      return { shareUrl: link.url };
+      const pending = pendingPublic.current;
+      if (!pending) return { publicLinkFailed: true };
+      const detail = await readBackShare(pending.id, assertCurrent, false);
+      if (!detail) throw new Error(SHARE_RELOAD_MESSAGE);
+      if (
+        pending.expectedContentHash !== undefined &&
+        (detail.contentHash !== pending.expectedContentHash ||
+          detail.publicShare?.upToDate === false)
+      )
+        throw new SharePublicLinkRefusedError(SHARE_RELOAD_MESSAGE);
+      return finishShare(
+        {
+          scope: 'public',
+          ...(assertCurrent ? { assertAllowed: assertCurrent } : {}),
+        },
+        detail,
+        undefined,
+        pending.expectedContentHash,
+      );
     },
-    [api],
+    [finishShare, readBackShare],
   );
 
   const handleCompleted = useCallback((): void => {
@@ -1182,7 +1464,17 @@ export function ShareAutomationModal({
 
   // What stops the automation from being shared, shown under General access
   // (CAN-8228): access changes wait until it's fixed.
-  const shareBlockedReason = sharedPipelinePinError ? (
+  const reviewedShareUnavailable =
+    (listedRemoteId !== undefined || remoteMissing) &&
+    !remoteDetail &&
+    !descriptionLoading;
+  const shareBlockedReason = reviewedShareUnavailable ? (
+    remoteMissing ? (
+      SHARE_MISSING_MESSAGE
+    ) : (
+      SHARE_RELOAD_MESSAGE
+    )
+  ) : sharedPipelinePinError ? (
     <span data-testid="share-automation-blockers">
       {sharedPipelinePinError}
     </span>
@@ -1429,19 +1721,35 @@ export function ShareAutomationModal({
     ],
   );
 
+  const contentRevision = useMemo(
+    () =>
+      JSON.stringify([
+        contentKey,
+        buildResult.ok ? buildResult.document : null,
+      ]),
+    [buildResult, contentKey],
+  );
+  const panelEdits =
+    remoteDetail !== null &&
+    buildResult.ok &&
+    (buildResult.document.description !== remoteDetail.automation.description ||
+      JSON.stringify(buildResult.document.targetRequirement?.contexts) !==
+        JSON.stringify(remoteDetail.automation.targetRequirement?.contexts) ||
+      buildResult.document.runCondition?.command !==
+        remoteDetail.automation.runCondition?.command);
   const existingShare = remoteDetail
-    ? deriveExistingShare({
+    ? (deriveExistingShare({
         ...remoteDetail,
         link: remoteLink,
-        ...automationUnpublishedChanges(
-          localContentHash,
-          listed.remote,
-          remoteDetail.contentHash,
-        ),
-      })
-    : activity.remote && activity.remote.shareScope !== 'private'
-      ? { audience: activity.remote.shareScope }
-      : undefined;
+        ...(panelEdits
+          ? { unpublishedChanges: true }
+          : automationUnpublishedChanges(
+              localContentHash,
+              listed.remote,
+              remoteDetail.contentHash,
+            )),
+      }) ?? { audience: 'private' as const })
+    : undefined;
 
   const revokePublicLink = useCallback(
     async (assertCurrent?: () => void): Promise<void> => {
@@ -1484,6 +1792,7 @@ export function ShareAutomationModal({
       landing="marketplace"
       shareDisabled={
         waitingOnData ||
+        reviewedShareUnavailable ||
         descriptionError !== null ||
         sharedPipelinePinError !== null ||
         !buildResult.ok
@@ -1498,7 +1807,16 @@ export function ShareAutomationModal({
         ...(pipelineAdd ? { pipelineAdd } : {}),
       }}
       preflight={loadExistingShare}
+      contentRevision={contentRevision}
+      reviewRevision={JSON.stringify([
+        remoteDetail?.id,
+        remoteDetail?.contentHash,
+        remoteDetail?.publicShare?.updatedAt,
+        contentRevision,
+      ])}
       {...(existingShare ? { existingShare } : {})}
+      audienceChange={audienceChange}
+      narrowedAccessNote={NARROWED_ACCESS_NOTE}
       keepsOrganizationOwnership
       extraOptions={extraOptions}
       {...(runConditionCollapsedHint === null

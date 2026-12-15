@@ -66,6 +66,11 @@ import {
 import { TerminalOutputDelivery } from '../terminal/output-delivery';
 import { terminalOutputDemand } from '../terminal/output-demand';
 import type { DaemonTerminalRouteContext } from '../terminal/daemon-terminal-route';
+import {
+  getDaemonDomainRoute,
+  DAEMON_DOMAIN_IDS,
+} from '../canopy-runtime/electron-daemon-runtime-client';
+import type { TerminalDaemonRoute } from '../canopy-runtime/daemon-terminal-reads-cutover';
 import type {
   TerminalWindowAdmission,
   TerminalWindowSurface,
@@ -170,15 +175,18 @@ const windowSendTargets = new WeakMap<object, IpcSendTarget>();
  * its own connection gets what main holds, nothing once main reads none of
  * its bytes, and streams the daemon's own replay from that `seq`. Any other
  * local window asks main to relay it, so main reads its bytes from then on.
+ * A window taking it over on its own connection asks with `takeover` and
+ * asks again without it if it can't (CAN-7051).
  */
 async function replayDaemonTerminal(
   daemon: RemoteTerminals,
   sender: IpcMainInvokeEvent['sender'] | undefined,
   terminalId: string,
+  takeover: boolean,
 ): Promise<TerminalAttachResponse> {
   const held = daemon.replay(terminalId);
   if (held && sender && admittedWindows?.reads(sender, terminalId)) return held;
-  if (sender && resolveRemoteBridgeSender(sender) === null)
+  if (!takeover && sender && resolveRemoteBridgeSender(sender) === null)
     terminalOutputDemand.noteReplayAsked(sender, terminalId);
   return (await daemon.readReplay(terminalId)) ?? replayFromRecord(terminalId);
 }
@@ -419,7 +427,8 @@ export function registerTerminalHandlers(
       const surface = terminalWindowSurface(event);
       if (!event || surface === null) return null;
       const { terminalWindowAdmission } =
-        await import('../terminal/daemon-terminal-route');
+        getDaemonDomainRoute<TerminalDaemonRoute>(DAEMON_DOMAIN_IDS.terminal) ??
+        (await import('../terminal/daemon-terminal-route'));
       const response = reconnect
         ? await terminalWindowAdmission.reconnect(event.sender, surface)
         : await terminalWindowAdmission.connect(
@@ -445,7 +454,8 @@ export function registerTerminalHandlers(
       const surface = terminalWindowSurface(event);
       if (!event || surface === null) return null;
       const { terminalWindowAdmission } =
-        await import('../terminal/daemon-terminal-route');
+        getDaemonDomainRoute<TerminalDaemonRoute>(DAEMON_DOMAIN_IDS.terminal) ??
+        (await import('../terminal/daemon-terminal-route'));
       const granted = await terminalWindowAdmission.route(
         event.sender,
         surface,
@@ -463,9 +473,10 @@ export function registerTerminalHandlers(
       validateId(request.terminalId, 'terminalId');
       const surface = terminalWindowSurface(event);
       if (!event || surface === null) return;
-      // The same import as route, so a release and a route ask stay in order.
+      // The same seam lookup as route, so a release and a route ask stay in order.
       const { terminalWindowAdmission } =
-        await import('../terminal/daemon-terminal-route');
+        getDaemonDomainRoute<TerminalDaemonRoute>(DAEMON_DOMAIN_IDS.terminal) ??
+        (await import('../terminal/daemon-terminal-route'));
       terminalWindowAdmission.release(
         event.sender,
         surface,
@@ -514,6 +525,7 @@ export function registerTerminalHandlers(
             daemon,
             event?.sender,
             request.terminalId,
+            request.takeover === true,
           );
         // A shell restored during an outage gains its recovered history.
         return terminalPersistenceStore.replayHeldTerminal(

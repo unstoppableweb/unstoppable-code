@@ -3,7 +3,48 @@ import {
   limitAllowRules,
   narrowSessionApprovalRules,
 } from '@canopy/desktop-shared/lib/send-approval-narrowing';
-import { advanceApprovalAuthorityRevision } from './rule-revisions';
+import {
+  createApprovalRuleRevisions,
+  narrowsFileWriteRules,
+  type ApprovalRuleRevisions,
+  type PreferencesApprovalAuthority,
+} from '@canopy/core-runtime/node/agent/approvals/approvals-persistence';
+
+export { narrowsFileWriteRules, type PreferencesApprovalAuthority };
+
+/*
+ * Electron main's approval rule revisions (CAN-3166). Hosted beside the live
+ * approval modes so main's bundle carries one approvals module for both;
+ * `./rule-revisions` re-exports these for every existing importer.
+ */
+export const approvalRuleRevisions: ApprovalRuleRevisions =
+  createApprovalRuleRevisions();
+
+export const {
+  getWorkspaceApprovalRulesRevision,
+  trackWorkspaceApprovalRulesSave,
+  getWorkspaceApprovalRulesSaveGeneration,
+  isWorkspaceApprovalRulesSettled,
+  markWorkspaceFileWriteNarrowing,
+  markWorkspaceApprovalRulesChanged,
+  getGlobalApprovalRulesRevision,
+  markGlobalApprovalRulesChanged,
+  markPreferencesAuthorityUnconfirmed,
+  markPreferencesAuthorityConfirmed,
+  trackPreferencesAuthoritySave,
+  isGlobalApprovalRulesSettled,
+  isFileWriteNarrowingInFlight,
+  getGlobalApprovalRulesSaveGeneration,
+  readPreferencesApprovalAuthority,
+  markApprovalDefaultsChanged,
+  getApprovalDefaultsRevision,
+  getApprovalSettingsRevision,
+  markChatApprovalStateChanged,
+  getChatApprovalStateRevision,
+  getApprovalAuthorityRevision,
+  advanceApprovalAuthorityRevision,
+  onApprovalAuthorityRevision,
+} = approvalRuleRevisions;
 
 const liveApprovalModeBySession = new Map<string, ApprovalMode>();
 const approvalModeOperationsBySession = new Map<string, Promise<void>>();

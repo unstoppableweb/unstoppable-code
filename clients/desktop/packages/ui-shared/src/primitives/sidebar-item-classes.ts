@@ -38,8 +38,8 @@ export const SIDEBAR_LIST_ICON_CLASSNAME =
  * count, a collapsed group's count, the "Archived and deleted" count, and any
  * other small number at a row's end. One style for all of them, so a column
  * of ages that ends in a count reads as one column: the same size, quiet
- * `fg-quaternary` ink, proportional digits (these are right-aligned labels,
- * not numbers compared digit by digit) and right edge.
+ * `fg-quaternary` ink, tabular digits (so a column of ages and counts lines
+ * up; typography.md, Figures) and right edge.
  *
  * A fixed 24px cell, one hover action button wide, so the hover Archive button
  * takes exactly this spot and the pin icon beside it stays put when the row's

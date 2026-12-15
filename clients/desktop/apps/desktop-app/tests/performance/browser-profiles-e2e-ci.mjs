@@ -1068,11 +1068,13 @@ const REVIEWED_MEMORY_SYNC_HELPERS = Object.freeze({
     '76acab5b21ecbc468f79ae273e1f79c3d21b75f16321631dd5a2d7173276a859',
 });
 // Sidebar reorder adds two helpers absent from the frozen study baseline.
+// CAN-9874 routes sidebarReorderFixture.mjs IPC barrier overrides through the
+// B2 E2E override seam when present (preserving legacy ipcMain fallback).
 const REVIEWED_SIDEBAR_REORDER_HELPERS = Object.freeze({
   'apps/desktop-app/tests/performance/sidebar-reorder-scenario.mjs':
-    '9200629d6acfc57a59e399877c65b1dcab4344c346cfeac961aa62945b922af7',
+    '155e987d7ffc48c782261daddcd72c872676c52f2dccbaec62d002ae9e9f4927',
   'apps/desktop-app/tests/electron/sidebarReorderFixture.mjs':
-    '4449473bf92cff60f9e5d9e6870001a7ecd01b0fdb4ae00273cd6a16b2494fbb',
+    '666581e3e6b6263e9ad1cc3b79f04ed30a4140eb1d9cc6038aa73dd3f01415be',
 });
 // CAN-5022 extracts the existing catalog from the cloud route. Pin the helper
 // bytes separately while preserving the closed study's original route source.
@@ -1082,7 +1084,7 @@ const REVIEWED_GATEWAY_CATALOG_HELPERS = Object.freeze({
   'apps/desktop-app/tests/electron/mock-server/routes/ai-gateway-catalog.mjs':
     '3694fbd3a00c10d6d651c1b59c34a538cada399d13bf9a080a519353bb5f6379',
   'apps/desktop-app/tests/electron/ai-gateway-catalog-versions.mjs':
-    '88d6d1c7db87def04df4c717580fe51cd4df66642136ff5cf8497dcf15f6e505',
+    '562ad4760f7dbd3c0b94094f96fba573344fbf27861b20f9a60eaed84d82a020',
 });
 // CAN-4495 adds the opt-in Code Review registry workload, absent from the
 // frozen study baseline.
@@ -1102,7 +1104,7 @@ const REVIEWED_W5_STORE_HELPERS = Object.freeze({
 // scenarios.mjs import, absent from the frozen study baseline.
 const REVIEWED_WORKFLOW_RUNS_HELPERS = Object.freeze({
   'apps/desktop-app/tests/electron/workflowRunsSection.mjs':
-    'a86090169e151f287adc4c9ea2346cfc96f9427ab5ed6969fcef1efd9106d694',
+    '1dd9ad114a717390bf4812db8467b3e8d1cdd466eb38dfbb9294d237f9bed3df',
 });
 const REVIEWED_ADDED_HARNESS_HELPERS = Object.freeze([
   ...Object.keys(REVIEWED_GATEWAY_CATALOG_HELPERS),

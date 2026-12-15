@@ -106,8 +106,10 @@ export function MarketplaceSkillDetailBody({
 }: MarketplaceSkillDetailBodyProps): JSX.Element {
   const headerOwned = headerTitle !== undefined;
   const { state, snapshot, installError } = landing;
+  // A context switch clears the plugins view that hosts this detail, so the
+  // switch offer is copy only here (CAN-10112).
   const recovery =
-    state.phase === 'error'
+    state.phase === 'error' && state.reason !== 'context-mismatch'
       ? shareLandingRecovery(state.reason, landing)
       : undefined;
   const skillPackage =
@@ -192,7 +194,11 @@ export function MarketplaceSkillDetailBody({
           <Stack data-testid="deep-link-share-error" gap="inline">
             <ErrorBanner
               errorSource="marketplace-skill-detail-body"
-              error={shareLandingErrorCopy(state.reason, entity)}
+              error={shareLandingErrorCopy(
+                state.reason,
+                entity,
+                state.organization?.name,
+              )}
               className="mb-0"
             />
             {recovery !== undefined && (

@@ -21,7 +21,7 @@ import {
   SecretFileValuesLostError,
   SecretFileValuesUnavailableError,
 } from './chat-secret-store';
-import { registerRunningSecretCommand } from './running-commands';
+import { registerRunningSecretCommand } from '@canopy/desktop-shared/node/lib/running-secret-commands';
 import { isRunWithSecretsSupported } from './feature-gate';
 import {
   RedactedOutput,

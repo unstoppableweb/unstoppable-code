@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { stat } from 'node:fs/promises';
 import { isOrgTeamsLapsed } from '@canopy/desktop-shared/lib/org-billing-state-parsing';
 import type { LedgerContainer } from '@canopy/protocol/canopy-core';
 import { LEDGER_GLOBAL_CAPABILITY } from '@canopy/protocol/canopy-server';
@@ -21,10 +20,6 @@ import {
 } from '../lib/canopy-cloud-account-store';
 import { readInstallationGeneration } from '../lib/installation-generation';
 import {
-  getLedgerDatabasePath,
-  getLedgerGuestRebindIntentsPath,
-} from '../lib/paths';
-import {
   readWorkspaceOwnership,
   type WorkspaceOwnershipRead,
 } from '../lib/workspace-persistence';
@@ -40,8 +35,11 @@ import {
   createLedgerGuestRebindJournal,
   createLedgerGuestRebinder,
   type LedgerGuestRebinder,
-} from './guest-rebind-intents';
-import { createLedgerLifecycleIntentFile } from './lifecycle-intents';
+} from '@canopy/core-runtime/node/ledger/guest-rebind-intents';
+import {
+  ledgerJournal,
+  statLedgerDatabase,
+} from '@canopy/core-runtime/node/ledger/host-ports';
 import type { LedgerSyncStatusSource } from './service';
 import { getLedgerStoreClient } from './storage-client';
 import { LedgerStorageHostError } from './storage-host';
@@ -50,12 +48,12 @@ import {
   ledgerSyncPolicyKey,
   type LedgerSyncAccount,
   type LedgerWorkspaceOwner,
-} from './sync-policy';
+} from '@canopy/core-runtime/node/ledger/sync-policy';
 import {
   LedgerSyncService,
   type LedgerSyncDiagnostic,
   type LedgerSyncTiming,
-} from './sync-service';
+} from '@canopy/core-runtime/node/ledger/sync-service';
 
 /*
  * The desktop's Ledger sync (phase 13): the sync service over the storage
@@ -216,7 +214,7 @@ let databaseFound = false;
 export async function ledgerDatabaseExists(): Promise<boolean> {
   if (databaseFound) return true;
   try {
-    databaseFound = (await stat(getLedgerDatabasePath())).isFile();
+    databaseFound = (await statLedgerDatabase()).isFile();
   } catch {
     return false;
   }
@@ -393,7 +391,7 @@ let guestRebinder: LedgerGuestRebinder | undefined;
 function getLedgerGuestRebinder(): LedgerGuestRebinder {
   guestRebinder ??= createLedgerGuestRebinder({
     journal: createLedgerGuestRebindJournal(
-      createLedgerLifecycleIntentFile(getLedgerGuestRebindIntentsPath()),
+      ledgerJournal('guestRebindIntents'),
       {
         onJournalFailure: (detail): void => {
           recordLedgerSyncDiagnostic({ code: 'rebind_failed', detail });

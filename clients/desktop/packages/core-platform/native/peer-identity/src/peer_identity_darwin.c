@@ -15,6 +15,7 @@
 #include <bsm/libbsm.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <mach/mach.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -169,19 +170,12 @@ static void set_text(napi_env env, napi_value out, const char *key, const char *
   napi_set_named_property(env, out, key, value);
 }
 
-// Snapshot the same SecCode used for the verdict, never a path-based recheck.
-static napi_value capture_code(napi_env env, SecCodeRef code,
-                               const audit_token_t *token,
-                               const char *requirement, uint32_t status) {
-  CFDictionaryRef signing = NULL;
-  if (SecCodeCopySigningInformation(code, kSecCSSigningInformation, &signing) != errSecSuccess)
-    return NULL;
+// Lowercase hex of the 20-byte CodeDirectory hash. The live capture and the
+// static read share it, so both report one form.
+static bool cdhash_hex(CFDictionaryRef signing, char hex[41]) {
   CFDataRef digest = CFDictionaryGetValue(signing, kSecCodeInfoUnique);
-  if (!digest || CFGetTypeID(digest) != CFDataGetTypeID() || CFDataGetLength(digest) != 20) {
-    CFRelease(signing);
-    return NULL;
-  }
-  char hex[41];
+  if (!digest || CFGetTypeID(digest) != CFDataGetTypeID() || CFDataGetLength(digest) != 20)
+    return false;
   const UInt8 *bytes = CFDataGetBytePtr(digest);
   const char *digits = "0123456789abcdef";
   for (int i = 0; i < 20; i++) {
@@ -189,6 +183,21 @@ static napi_value capture_code(napi_env env, SecCodeRef code,
     hex[2*i+1] = digits[bytes[i] & 15];
   }
   hex[40] = 0;
+  return true;
+}
+
+// Snapshot the same SecCode used for the verdict, never a path-based recheck.
+static napi_value capture_code(napi_env env, SecCodeRef code,
+                               const audit_token_t *token,
+                               const char *requirement, uint32_t status) {
+  CFDictionaryRef signing = NULL;
+  if (SecCodeCopySigningInformation(code, kSecCSSigningInformation, &signing) != errSecSuccess)
+    return NULL;
+  char hex[41];
+  if (!cdhash_hex(signing, hex)) {
+    CFRelease(signing);
+    return NULL;
+  }
   napi_value out, identity, process, verdict;
   napi_create_object(env, &out);
   napi_create_object(env, &identity);
@@ -555,6 +564,169 @@ static napi_value capture_guest(napi_env env, napi_callback_info info) {
   return check_guest_impl(env, info, true);
 }
 
+// A requirement compiled from a JS string; NULL when it is not one.
+static SecRequirementRef copy_sec_requirement(napi_env env, napi_value value) {
+  char *source = copy_requirement(env, value);
+  CFStringRef text =
+      source ? CFStringCreateWithCString(NULL, source, kCFStringEncodingUTF8) : NULL;
+  SecRequirementRef requirement = NULL;
+  if (text &&
+      SecRequirementCreateWithString(text, kSecCSDefaultFlags, &requirement) != errSecSuccess)
+    requirement = NULL;
+  if (text) CFRelease(text);
+  free(source);
+  return requirement;
+}
+
+static SecStaticCodeRef static_code_at(const char *path) {
+  SecStaticCodeRef code = NULL;
+  CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+      NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+  if (url && SecStaticCodeCreateWithPath(url, kSecCSDefaultFlags, &code) != errSecSuccess)
+    code = NULL;
+  if (url) CFRelease(url);
+  return code;
+}
+
+// The static cdhash of the signed file at `path` after strict validation
+// against `requirement`: NULL, or the refusal reason.
+static const char *read_static_cdhash(const char *path, SecRequirementRef requirement,
+                                      char hex[41]) {
+  const char *reason = "unavailable";
+  CFDictionaryRef signing = NULL;
+  SecStaticCodeRef code = static_code_at(path);
+  if (!code) return reason;
+  if (SecStaticCodeCheckValidity(code, kSecCSStrictValidate, requirement) != errSecSuccess)
+    reason = "requirement";
+  else if (SecCodeCopySigningInformation(code, kSecCSSigningInformation, &signing) ==
+               errSecSuccess &&
+           cdhash_hex(signing, hex))
+    reason = NULL;
+  if (signing) CFRelease(signing);
+  CFRelease(code);
+  return reason;
+}
+
+// staticCdhash(path, requirement) -> { state: 'satisfied', cdhash } |
+// { state: 'refused', reason }. Strictly validates the signed file on disk
+// against `requirement`; any non-zero status refuses (CAN-9055 B1).
+static napi_value static_cdhash(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc != 2) {
+    invalid_call(env);
+    return NULL;
+  }
+  char *path = copy_requirement(env, argv[0]);
+  SecRequirementRef requirement = copy_sec_requirement(env, argv[1]);
+  if (!path || path[0] != '/' || !requirement) {
+    if (requirement) CFRelease(requirement);
+    free(path);
+    invalid_call(env);
+    return NULL;
+  }
+  char hex[41];
+  const char *reason = read_static_cdhash(path, requirement, hex);
+  CFRelease(requirement);
+  free(path);
+  if (reason) return refused(env, reason);
+  napi_value out = make_state(env, "satisfied");
+  set_text(env, out, "cdhash", hex);
+  return out;
+}
+
+// Whether the app's signed resource seal (Contents/_CodeSignature/
+// CodeResources, files2) records the content of `resource`, a path relative
+// to Contents: a file hash or a nested cdhash, not an omission or a symlink.
+static bool sealed_resource(const char *app, const char *resource) {
+  char file[PATH_MAX];
+  int size = snprintf(file, sizeof file, "%s/Contents/_CodeSignature/CodeResources", app);
+  if (size < 0 || (size_t)size >= sizeof file) return false;
+  CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+      NULL, (const UInt8 *)file, (CFIndex)strlen(file), false);
+  CFReadStreamRef stream = url ? CFReadStreamCreateWithFile(NULL, url) : NULL;
+  CFPropertyListRef list = NULL;
+  if (stream && CFReadStreamOpen(stream)) {
+    list = CFPropertyListCreateWithStream(NULL, stream, 0, kCFPropertyListImmutable, NULL,
+                                          NULL);
+    CFReadStreamClose(stream);
+  }
+  CFStringRef key = CFStringCreateWithCString(NULL, resource, kCFStringEncodingUTF8);
+  bool sealed = false;
+  if (list && key && CFGetTypeID(list) == CFDictionaryGetTypeID()) {
+    CFTypeRef files = CFDictionaryGetValue((CFDictionaryRef)list, CFSTR("files2"));
+    CFTypeRef entry = files && CFGetTypeID(files) == CFDictionaryGetTypeID()
+                          ? CFDictionaryGetValue((CFDictionaryRef)files, key)
+                          : NULL;
+    sealed = entry && CFGetTypeID(entry) == CFDictionaryGetTypeID() &&
+             (CFDictionaryContainsKey((CFDictionaryRef)entry, CFSTR("hash2")) ||
+              CFDictionaryContainsKey((CFDictionaryRef)entry, CFSTR("cdhash")));
+  }
+  if (key) CFRelease(key);
+  if (list) CFRelease(list);
+  if (stream) CFRelease(stream);
+  if (url) CFRelease(url);
+  return sealed;
+}
+
+// sealedDaemonCdhash(app, resource, appRequirement, daemonRequirement) ->
+// { state: 'satisfied', cdhash } | { state: 'refused', reason } (CAN-9921).
+// The app's seal must record the content of <app>/Contents/<resource>; the
+// whole app must strictly validate, nested code included, against
+// `appRequirement`; and the daemon's static cdhash, read under
+// `daemonRequirement`, must be the same before and after that validation.
+static napi_value sealed_daemon_cdhash(napi_env env, napi_callback_info info) {
+  size_t argc = 4;
+  napi_value argv[4];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc != 4) {
+    invalid_call(env);
+    return NULL;
+  }
+  char *app = copy_requirement(env, argv[0]);
+  char *resource = copy_requirement(env, argv[1]);
+  SecRequirementRef app_requirement = copy_sec_requirement(env, argv[2]);
+  SecRequirementRef daemon_requirement = copy_sec_requirement(env, argv[3]);
+  char daemon[PATH_MAX];
+  int size = app && resource
+                 ? snprintf(daemon, sizeof daemon, "%s/Contents/%s", app, resource)
+                 : -1;
+  if (!app || app[0] != '/' || !resource || resource[0] == '/' ||
+      strstr(resource, "..") || size < 0 || (size_t)size >= sizeof daemon ||
+      !app_requirement || !daemon_requirement) {
+    if (app_requirement) CFRelease(app_requirement);
+    if (daemon_requirement) CFRelease(daemon_requirement);
+    free(app);
+    free(resource);
+    invalid_call(env);
+    return NULL;
+  }
+  const char *reason = "seal";
+  char before[41], after[41];
+  SecStaticCodeRef bundle = NULL;
+  if (!sealed_resource(app, resource)) goto done;
+  if ((reason = read_static_cdhash(daemon, daemon_requirement, before))) goto done;
+  reason = "seal";
+  bundle = static_code_at(app);
+  if (!bundle ||
+      SecStaticCodeCheckValidity(bundle, kSecCSStrictValidate | kSecCSCheckNestedCode,
+                                 app_requirement) != errSecSuccess)
+    goto done;
+  // A daemon swapped while the app was validated reads differently here.
+  if (read_static_cdhash(daemon, daemon_requirement, after) || strcmp(before, after) != 0)
+    goto done;
+  reason = NULL;
+done:
+  if (bundle) CFRelease(bundle);
+  CFRelease(app_requirement);
+  CFRelease(daemon_requirement);
+  free(app);
+  free(resource);
+  if (reason) return refused(env, reason);
+  napi_value out = make_state(env, "satisfied");
+  set_text(env, out, "cdhash", before);
+  return out;
+}
+
 NAPI_MODULE_INIT() {
   napi_property_descriptor methods[] = {
       {"claimLauncherChannel", NULL, claim_channel, NULL, NULL, NULL,
@@ -568,6 +740,9 @@ NAPI_MODULE_INIT() {
       {"launcherEvidence", NULL, launcher_evidence, NULL, NULL, NULL,
        napi_enumerable, NULL},
       {"captureGuest", NULL, capture_guest, NULL, NULL, NULL, napi_enumerable, NULL},
+      {"staticCdhash", NULL, static_cdhash, NULL, NULL, NULL, napi_enumerable, NULL},
+      {"sealedDaemonCdhash", NULL, sealed_daemon_cdhash, NULL, NULL, NULL, napi_enumerable,
+       NULL},
       {"checkGuest", NULL, check_guest, NULL, NULL, NULL, napi_enumerable,
        NULL},
   };

@@ -41,10 +41,8 @@ import type {
   HookFiringAdmission,
   InitiatedWorkAcceptance,
 } from '@canopy/core-runtime/node/initiated-work';
-import {
-  OperationLedgerError,
-  operationLedgerPath,
-} from '@canopy/core-runtime/node/operations';
+import { OperationLedgerError } from '@canopy/core-runtime/node/operations/ledger/errors';
+import { operationLedgerPath } from '@canopy/core-runtime/node/operations/ledger-path';
 import type { PersistedPrSnapshotFileV1 } from '@canopy/desktop-shared/types/github';
 import {
   PR_ADVANCE_SOURCE,
@@ -1153,6 +1151,25 @@ async function applyRepoRefreshes(
           mergedIntoBranchName:
             advancedState.currentSnapshot.branch.baseRefName,
         }).catch(() => []),
+      );
+      // Settings → Git "Archive on merge"; it decides whether it applies.
+      const { branch, pr } = advancedState.currentSnapshot;
+      trackDetachedWork(() =>
+        import('./work-entry-auto-delete')
+          .then(({ armArchiveOnMerge }) =>
+            armArchiveOnMerge({
+              workspaceId: projectId,
+              worktreeId,
+              mergedHead: branch.headSha,
+              mergedAt: pr.mergedAt,
+            }),
+          )
+          .catch((error: unknown) =>
+            logMainProcessWarn(
+              '[github-poller] archive on merge failed',
+              error,
+            ),
+          ),
       );
     }
     if (

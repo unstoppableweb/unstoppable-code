@@ -29,8 +29,8 @@ import {
   hostPlatformOperatingSystem,
   createPlatformEndpointServices,
   hostPlatformServices,
-  createNativeSecretProtectionOwner,
 } from '@canopy/core-platform';
+import { createNativeSecretProtectionOwner } from '@canopy/core-platform/secret-protection/owner';
 import {
   CanopyDaemonUsageError,
   parseCanopyDaemonArguments,
@@ -61,13 +61,21 @@ import { startCanopyDaemonWorker } from './worker-process';
 import { runRequestedCodexMcpLauncher } from './codex-mcp-launcher-entry';
 import { runRequestedExecutionHostShell } from '@canopy/core-platform/execution-host/shell';
 import { absorbClosedStderr } from './stderr-closure';
+import { startDaemonHeapGuard } from './heap-guard';
 
 declare const __CANOPY_DAEMON_BUILD_VERSION__: string | undefined;
 declare const __CANOPY_DAEMON_SECURE_DIR_NAMES__:
   | BrandSecureDirectoryNames
   | undefined;
 declare const __CANOPY_DAEMON_BUILD_BRAND_ID__: string | undefined;
+declare const __CANOPY_DAEMON_BUILD_BRAND_DISPLAY_NAME__: string | undefined;
+declare const __CANOPY_DAEMON_BUILD_BRAND_TOOL_NAMESPACE__: string | undefined;
+declare const __CANOPY_DAEMON_BUILD_SOURCE_REPOSITORY_URL__:
+  | string
+  | null
+  | undefined;
 declare const __CANOPY_DAEMON_BUILD_COWORK_DIR_NAME__: string | undefined;
+declare const __CANOPY_DAEMON_BUILD_TOOLS_NAMESPACE__: string | undefined;
 
 declare const __CANOPY_DAEMON_CLOUD_ENDPOINT__: unknown;
 declare const __CANOPY_DAEMON_E2E_CLOUD__:
@@ -124,29 +132,34 @@ function reportInvalidRemoteDefault(source: InvalidRemoteDefaultSource): void {
 async function runWorker(dataRoot: string): Promise<DaemonOutcome> {
   setInvalidRemoteDefaultSink(reportInvalidRemoteDefault);
   const stops = listenForStopSignals(process);
-  const handoff = await readDaemonWorkerHandoff(process.stdin);
-  const worker = await startCanopyDaemonWorker({
-    dataRoot,
-    handoff,
-    environment: { ...process.env },
-    pipeSecurityModule: join(
-      dirname(process.execPath),
-      WINDOWS_PIPE_SECURITY_FILE,
-    ),
-  });
-  await new Promise<void>((resolve, reject) =>
-    process.stdout.write(DAEMON_WORKER_READY, (error) =>
-      error ? reject(error) : resolve(),
-    ),
-  );
-  const reason = await stops.next(worker.disconnected);
-  let report: ShutdownReport;
+  const heapGuard = startDaemonHeapGuard({ host: 'core-daemon-worker' });
   try {
-    report = await worker.stop(reason);
+    const handoff = await readDaemonWorkerHandoff(process.stdin);
+    const worker = await startCanopyDaemonWorker({
+      dataRoot,
+      handoff,
+      environment: { ...process.env },
+      pipeSecurityModule: join(
+        dirname(process.execPath),
+        WINDOWS_PIPE_SECURITY_FILE,
+      ),
+    });
+    await new Promise<void>((resolve, reject) =>
+      process.stdout.write(DAEMON_WORKER_READY, (error) =>
+        error ? reject(error) : resolve(),
+      ),
+    );
+    const reason = await stops.next(worker.disconnected);
+    let report: ShutdownReport;
+    try {
+      report = await worker.stop(reason);
+    } finally {
+      await worker.seal();
+    }
+    return shutdownOutcome(report);
   } finally {
-    await worker.seal();
+    heapGuard.stop();
   }
-  return shutdownOutcome(report);
 }
 
 // Only fixed text reaches stderr; never print stacks, causes, or paths.
@@ -312,6 +325,7 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
           ? __CANOPY_DAEMON_BUILD_NUMBER__
           : '',
       executablePath: process.execPath,
+      peerIdentity,
     }),
     peerIdentity,
     dataRoot: parsed.dataRoot,
@@ -324,8 +338,10 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
         ? null
         : __CANOPY_DAEMON_CLOUD_ENDPOINT__),
   );
+  const heapGuard = startDaemonHeapGuard({ host: 'core-daemon' });
   const daemon = await startCanopyDaemon({
     startupSignal: stops.signal,
+    heapGuard,
     recordStartupSeal: (sealed) => lifetime.recordSeal(sealed),
     nativeProtectionFor: (platform, identity) =>
       createNativeSecretProtectionOwner({
@@ -348,10 +364,24 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
     // Taken after the handoff consumed its marker, so Git children never see it.
     environment: { ...process.env },
     brandId: buildIdentity.brandId,
+    ...(typeof __CANOPY_DAEMON_BUILD_BRAND_DISPLAY_NAME__ === 'string' && {
+      brandDisplayName: __CANOPY_DAEMON_BUILD_BRAND_DISPLAY_NAME__,
+    }),
+    ...(typeof __CANOPY_DAEMON_BUILD_BRAND_TOOL_NAMESPACE__ === 'string' && {
+      brandToolNamespace: __CANOPY_DAEMON_BUILD_BRAND_TOOL_NAMESPACE__,
+    }),
+    ...(typeof __CANOPY_DAEMON_BUILD_SOURCE_REPOSITORY_URL__ === 'string' && {
+      sourceRepositoryUrl: __CANOPY_DAEMON_BUILD_SOURCE_REPOSITORY_URL__,
+    }),
     coworkManagedDirName:
       typeof __CANOPY_DAEMON_BUILD_COWORK_DIR_NAME__ === 'string'
         ? __CANOPY_DAEMON_BUILD_COWORK_DIR_NAME__
         : '',
+    // The delegation host ports' brand tool namespace; a build without it
+    // installs none, so delegation reads keep refusing.
+    ...(typeof __CANOPY_DAEMON_BUILD_TOOLS_NAMESPACE__ === 'string' && {
+      toolsNamespace: __CANOPY_DAEMON_BUILD_TOOLS_NAMESPACE__,
+    }),
     ...(claimHandle && { claimHandle }),
     ...(ownerSecret && { ownerSecret }),
     ...(ownerProcess && { ownerProcess }),
@@ -380,13 +410,20 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
     scripts: true,
     // CAN-5086: workflows in a supervised pipeline host.
     pipelines: {},
-    // CAN-6997: composed but inert until account authority activation.
+    // CAN-6997: daemon Cloud account custody, selected on every platform.
     cloudAccount: {
       cloud: cloudEndpoint,
     },
     buildVersion,
+    buildFlavor: releaseBuild.flavor,
+    isPackaged: isSea(),
     ...(deviceKeyMigration && { migration: deviceKeyMigration }),
-  }).finally(() => ownerSecret?.fill(0));
+  })
+    .catch((error: unknown) => {
+      heapGuard.stop();
+      throw error;
+    })
+    .finally(() => ownerSecret?.fill(0));
   let e2eCompositionReceipt: string | undefined;
   let e2eReceiptFailure: { readonly error: unknown } | undefined;
   // A lane-only receipt: boolean composition facts, never an endpoint or key.
@@ -422,6 +459,7 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
   try {
     report = await daemon.stop(reason);
   } finally {
+    heapGuard.stop();
     // seal never rejects, so a failed stop keeps its own error.
     lifetime.recordSeal(await daemon.seal());
     // After the seal, which ends the Git host, so no later selection is missed.

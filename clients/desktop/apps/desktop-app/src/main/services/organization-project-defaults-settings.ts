@@ -12,6 +12,7 @@ import {
 } from '@canopy/protocol/settings/operations-organization';
 import type { OrganizationDefaultsSettingsCalls } from '../organization-capabilities/web-core-calls';
 import type { SettingsOrchestratedOperation } from './account-organization-settings';
+import { isRecord } from '../lib/type-guards';
 
 // ---------------------------------------------------------------------------
 // The organization Settings Project defaults and recommended connectors calls
@@ -85,7 +86,12 @@ export function projectDefaultsSettingsError(
     case 'not_found':
       return new SettingsOperationError({ code: 'not_found', status: 404 });
     case 'unauthenticated':
-      return new SettingsOperationError({ code: 'unauthenticated' });
+      // The account changed after the daemon sent the write (CAN-9911).
+      return write &&
+        isRecord(payload.details) &&
+        payload.details.outcome === 'unknown'
+        ? fallback
+        : new SettingsOperationError({ code: 'unauthenticated' });
     case 'capability_unavailable':
       return new SettingsOperationError({ code: 'unsupported_server' });
     default:

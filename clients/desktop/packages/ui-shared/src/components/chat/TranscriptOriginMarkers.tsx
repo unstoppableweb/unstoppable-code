@@ -34,7 +34,7 @@ export const ChatHookStartedBanner = memo(function ChatHookStartedBanner({
   readonly hookControl?: ReactNode;
 }): JSX.Element {
   return (
-    <Surface variant="subtle" data-testid="chat-hook-info-banner">
+    <Surface variant="subtle" corner="16" data-testid="chat-hook-info-banner">
       <div className="flex items-center gap-2 px-3 py-1.5 text-xs fg-secondary">
         <InfoIcon size="sm" className="flex-shrink-0" />
         <span>

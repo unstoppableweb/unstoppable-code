@@ -2,7 +2,7 @@ import type {
   AgentDelegationResult,
   PersistedAgentRouteSnapshot,
 } from '@canopy/protocol/delegation';
-import type { ThinkingLevel } from '@canopy/protocol/thinking';
+import type { StandardThinkingLevel } from '@canopy/protocol/thinking';
 import type { ResolvedAgentRouteSnapshot } from './types';
 
 /** Detach host-owned snapshots from mutable registries before crossing awaits. */
@@ -97,9 +97,9 @@ export function projectAgentRoute(
 
 export function validateAgentRoute(
   modelId: string,
-  requestedThinkingLevel: ThinkingLevel | undefined,
+  requestedThinkingLevel: StandardThinkingLevel | undefined,
   route: ResolvedAgentRouteSnapshot,
-): AgentDelegationResult<ThinkingLevel | undefined> {
+): AgentDelegationResult<StandardThinkingLevel | undefined> {
   if (route.selectedModelId !== modelId)
     return {
       ok: false,

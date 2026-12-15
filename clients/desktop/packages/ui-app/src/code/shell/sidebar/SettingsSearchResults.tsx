@@ -121,7 +121,9 @@ export function SettingsSearchResults({
     (tab) => matchedTabIds.has(tab.id) || holdingTabIds.has(tab.id),
   );
   return (
-    <>
+    // With the first group's own `pt-1`, the list starts `pt-2` below the
+    // field: the gap the scope picker keeps when no search is under way.
+    <div className="flex flex-col pt-1">
       {shownTabs.map((tab) => (
         <SidebarPageNavGroup
           key={tab.id}
@@ -163,6 +165,6 @@ export function SettingsSearchResults({
             ))}
         </SidebarPageNavGroup>
       ))}
-    </>
+    </div>
   );
 }

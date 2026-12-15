@@ -376,6 +376,19 @@ export function resolveOrgGatewayOrganizationId(
 }
 
 /**
+ * The gateway in its owner's list serving this model, when it is not that
+ * owner's default (CAN-10012), so a key banner reads that gateway's key.
+ */
+export function resolveOrgGatewayAiGatewayId(
+  modelId: string | undefined,
+): string | undefined {
+  const entry = resolveGatewayModelEntry(modelId);
+  return entry?.origin === 'org-gateway' && entry.defaultAiGateway === false
+    ? entry.aiGatewayId
+    : undefined;
+}
+
+/**
  * The single rule for "this org has clamped every model to its own gateway".
  *
  * ONE implementation on purpose. Enforcement previously lived only in the model

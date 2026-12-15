@@ -61,12 +61,17 @@ export const WINDOW_OPERATIONS: ReadonlySet<string> = new Set([
   'core.client.lease.release',
   'core.client.capabilities.register',
 ]);
+// Note: approval-pending operations are NOT in WINDOW_OPERATIONS.
+// All approval interactions go through the main-process IPC bridge
+// (CAN-6995 S4); windows never call the daemon approval broker directly.
 
 const WINDOW_CALLER_GRANTS: ReadonlySet<string> = new Set([
   'core.runtime.read',
   'core.client.manage',
   WORKER_TERMINAL_GRANTS.read,
   WORKER_TERMINAL_GRANTS.write,
+  // Approval grants are intentionally absent; they are scoped to the main
+  // desktop peer only (connectionCaller). Windows use the IPC bridge.
 ]);
 
 /**

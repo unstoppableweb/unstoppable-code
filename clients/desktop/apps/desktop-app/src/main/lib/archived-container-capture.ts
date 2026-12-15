@@ -3,7 +3,7 @@
  * kinds cannot drift: the work-entry delete path commits in one step here,
  * and the worktree flow (`worktree-service.ts`, which must interleave git
  * teardown and pipeline relocation before its commit) reuses the same
- * chat-counting rules via {@link countCapturedChats}.
+ * chat rules via {@link capturedChatsManifestFields}.
  */
 import type { ArchivedContainerManifest } from '@canopy/desktop-shared/types';
 import {
@@ -16,11 +16,20 @@ import { createArchivedContainerTiming } from './archived-container-retention';
 import { captureArchivedContainerProviderState } from './archived-container-provider-state';
 import { scheduleArchivedContainerDiskUsage } from './archived-container-disk-usage';
 
-/** Manifest chat counts derived from a staged capture. */
-export function countCapturedChats(
+/**
+ * Manifest chat counts derived from a staged capture, and the project's
+ * servers its chats ran under.
+ */
+export function capturedChatsManifestFields(
   capture: ArchivedContainerCaptureBase,
-): Pick<ArchivedContainerManifest, 'chatCount' | 'archivedChatCount'> {
+): Pick<
+  ArchivedContainerManifest,
+  'chatCount' | 'archivedChatCount' | 'projectMcpServers'
+> {
   return {
+    ...(capture.projectMcpServers
+      ? { projectMcpServers: capture.projectMcpServers }
+      : {}),
     chatCount: capture.chats.tabs.filter(
       (tab) => (tab.kind ?? 'chat') === 'chat',
     ).length,
@@ -85,7 +94,7 @@ export async function captureWorkEntryArchivedContainer(options: {
         ? { lockedAt: timing.archivedAt }
         : {}),
       retentionDays: options.retentionDays,
-      ...countCapturedChats(capture),
+      ...capturedChatsManifestFields(capture),
       executionCount: 0,
       originalEntry: {
         id: options.entryId,

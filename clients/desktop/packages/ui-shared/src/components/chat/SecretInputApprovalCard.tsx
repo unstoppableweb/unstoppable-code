@@ -113,6 +113,7 @@ export const SecretInputApprovalCard = memo(function SecretInputApprovalCard({
       // A pending-input form: the neutral group box (docs/design/surfaces.md).
       className={surfaceClassName({
         variant: 'subtle',
+        corner: '16',
         className: 'flex flex-col gap-3 px-4 py-3',
       })}
     >
@@ -166,7 +167,7 @@ export const SecretInputApprovalCard = memo(function SecretInputApprovalCard({
             <Button
               type="submit"
               variant="primary"
-              size="compact"
+              size="sm"
               disabled={!onRespondSecretInput}
               data-testid="tool-approval-allow"
             >
@@ -174,7 +175,7 @@ export const SecretInputApprovalCard = memo(function SecretInputApprovalCard({
             </Button>
             <Button
               type="button"
-              size="compact"
+              size="sm"
               onClick={deny}
               data-testid="tool-approval-deny"
             >

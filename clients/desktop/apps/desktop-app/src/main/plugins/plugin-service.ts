@@ -1,3 +1,32 @@
+import type {
+  MarketplaceScanRequest,
+  MarketplaceScanRow,
+} from '@canopy/protocol/canopy-core';
+import {
+  type ClaudeEntryIdentityLookup,
+  type ClaudeEntryIdentity,
+  type ResolvedClaudeEntryIdentity,
+  resolveClaudeEntryIdentity,
+  claudeManifestIdentities,
+  registeredClaudeIdentities,
+  indexClaudeEntryIdentities,
+  isLegacyCodexChatPluginMarketplace,
+  isPersistedCodexScanOnlyMarketplace,
+  normalizeMarketplaceSourceUrl,
+  normalizeMarketplaceSourceType,
+  normalizeMarketplaceId,
+  manifestText,
+  manifestAuthor,
+  refillCacheIndex,
+  providerStatus,
+  priorClaudeInstallationOwners,
+  readClaudePluginFacet,
+  mergeProviderPluginFacets,
+  nowIso,
+  isRecord,
+  cacheKey,
+  LEGACY_CODEX_CHAT_PLUGIN_MARKETPLACE_NAME,
+} from '@canopy/execution-engine/node/plugins/marketplace-facets';
 import * as fs from 'fs';
 import {
   BUILT_IN_PLUGIN_MARKETPLACE_REQUIRED_MESSAGE,
@@ -9,10 +38,15 @@ import {
   UNKNOWN_PLUGIN_PROVIDER_MESSAGE,
 } from '@canopy/protocol/plugins/remote-install';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
 import type { PluginCacheIndex } from '@canopy/execution-engine/node/plugins/catalog-read-health';
+import {
+  sharedMarketplaceGuardNames,
+  spawnedMarketplaceGuardNames,
+} from '@canopy/execution-engine/node/plugins/catalog-read-health';
 import {
   isUsablePluginCopyAsync,
   matchPluginSources,
@@ -34,13 +68,15 @@ import {
   taintPluginCopyEvidence,
   readPluginCopyJson,
   readPluginCopyJsonWithRecovery,
-  readRegistryNamedJsonWithRecovery,
   readPluginCopyProviderFile,
-  isPluginCopyInstallMetadata,
-  isPluginCopyEvidenceRecord,
-  isPluginCopyManifest,
 } from './plugin-copy-provider-evidence';
 import { BRAND } from '@canopy/brand/current';
+import { protectedPluginMarketplaceRefusal } from '@canopy/core-runtime/node/catalog/plugin-write-security';
+import {
+  CODEX_PINNED_MARKETPLACE_REMOVE_REASON,
+  parseHarnessCompatibility,
+  type HarnessCompatibility,
+} from '@canopy/protocol/plugins';
 import { StorageOutcomeUnknownError } from '@canopy/core-runtime/storage';
 import {
   claudeMarketplaceNames,
@@ -62,6 +98,8 @@ import {
   pluginCatalogReadValidator,
   notePluginCatalogEffects,
   setPluginCatalogChangeListener,
+  boundScanDiagnostic,
+  scanMarketplaceDisk,
   normalizePluginCatalog,
   normalizePluginCacheIndex,
   publishPluginCatalog,
@@ -80,10 +118,11 @@ import {
   installedItemKey,
   parseInstalledItemKey,
   type InstalledItemRef,
+  type InstalledItemTarget,
 } from '@canopy/protocol/installed-items';
 import { DEFAULT_CHAT_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { CODEX_OFFICIAL_CATALOG_IDS } from '@canopy/ui-shared/lib/unified-plugin-entry';
-import { normalizeGitHubRepoRef } from '@canopy/execution-engine/plugin-refs';
+import { type ShareablePluginRef } from '@canopy/execution-engine/plugin-refs';
 import {
   getBundledClaudePluginMarketplaceManifestPath,
   getBundledClaudeBinaryPath,
@@ -107,6 +146,7 @@ import {
   getChatProjectsFilePath,
   getCuratedPluginsMarketplaceDir,
   getCodexCompatibilityCacheRootDir,
+  getCodexSharedMarketplacesDir,
   getDataDir,
   getPluginCacheDir,
   getWorkspaceChatHistoryMetaFilePath,
@@ -121,6 +161,7 @@ import { isE2eBuild } from '../lib/e2e-gate';
 import {
   projectPreferencesForRuntime,
   readPreferencesFile,
+  readPreferencesFileDetailed,
   peekPreferencesLoadError,
   updatePreferencesFile,
 } from '../lib/preferences-store';
@@ -131,9 +172,8 @@ import { safeReadJson, safeReadJsonAsync } from '../lib/fs-utils';
 import {
   claudeInstalledPluginsMap,
   installPathOf,
-  isPluginInstallRoot,
   isUserScopedInstall,
-} from './claude-enabled-plugins';
+} from '@canopy/execution-engine/node/claude/claude-enabled-plugins';
 import {
   chatStorageScopeIds,
   readChatStorageDiscoveryIndex,
@@ -148,10 +188,18 @@ import {
   isPathInside,
   withContainedFile,
 } from '../lib/path-safety';
-import { parseGitHubSource } from '../skills/source-parser';
+import {
+  GIT_SUBDIR_INVALID_MESSAGE,
+  REVIEWED_REVISION_UNAVAILABLE_MESSAGE,
+  materializeGitSubdir,
+  type GitSubdirSource,
+} from './git-subdir-source';
 import {
   addCodexMarketplace as addCodexMarketplaceUnchecked,
+  checkCodexPlugins,
+  codexInstallOpen,
   codexMarketplaceManifestPath,
+  codexPluginInstallConflict,
   installCodexPlugin as installCodexPluginUnchecked,
   isStructuralCodexMarketplaceFailure,
   listCodexPlugins,
@@ -168,10 +216,22 @@ import {
   isNetworkPathSpelling,
 } from './codex-marketplace-paths';
 import { scanPluginDetails } from './plugin-scanner';
+import {
+  MARKETPLACE_REFRESH_CONCURRENCY,
+  builtInMarketplaceBrandNames,
+  createBuiltInMarketplaceScan,
+  type CodexPluginList,
+  type CodexPluginListResult,
+} from '@canopy/execution-engine/node/plugins/builtin-marketplace-scan';
 import { materializeCodexPluginsOffMain } from './codex-plugin-materialization-runner';
 import type { MaterializedCodexPlugin } from './codex-plugin-materialization-protocol';
 import { pruneMarketplacePluginRefsFromValue } from './marketplace-plugin-ref-prune';
-import { restrictedPluginSourceRefusal } from './remote-install-source-gate';
+import {
+  automaticInstallRefusal,
+  marketplacePluginKeys,
+  sharedKeysNameMarketplace,
+  sharedPluginKey,
+} from './remote-install-source-gate';
 import {
   updateWorkspacePlugins,
   WorkspacePluginsRefusedError,
@@ -191,6 +251,7 @@ import {
   type CuratedMarketplaceScanDeps,
 } from './curated-plugin-marketplace';
 import { isCuratedMarketplaceCopyRoot } from './curated-marketplace-copy';
+import { recordedClaudeEntryName } from './shared-plugin-identity';
 import { runClaudeCliProcessOffMain } from '../agents/claude-process-host-runner';
 import { withMarketplaceRefreshLock } from './marketplace-refresh-lock';
 import {
@@ -203,18 +264,16 @@ import {
 import {
   BUILTIN_PLUGIN_MARKETPLACE_ID,
   CURATED_PLUGIN_MARKETPLACE_ID,
-  BUILTIN_PLUGIN_MARKETPLACE_SOURCE_URL,
   isCuratedPluginMarketplaceId,
   type AnyPluginsCache,
-  type BuiltInPluginInstallStatus,
   type BuiltInProviderInstallStatus,
   type InstallBuiltInPluginRequest,
   type InstallBuiltInPluginResult,
   type KnownMarketplaceEntry,
+  type SelectedOfficialCodexListing,
   type KnownMarketplacesFile,
   type MarketplaceInfo,
   type MarketplaceInfoV1,
-  type MarketplaceManifest,
   type MarketplaceOperationKind,
   type MarketplaceOperationProgress,
   type MarketplaceProviderStatus,
@@ -240,17 +299,13 @@ import {
   settleAll,
   trackDetachedWork,
 } from '@canopy/desktop-shared/node/lib/detached-work';
+import { bumpGlobalPluginDefaultsRevision } from './plugin-defaults-revision';
 
 const DEFAULT_MARKETPLACE_REMOVAL_PROVIDERS: PluginProvider[] = [
   'claude',
   'codex',
 ];
-const MARKETPLACE_REFRESH_CONCURRENCY = 4;
 const PLUGIN_CLI_TIMEOUT_MS = 60_000;
-// One-release read-time cleanup for stale marketplace records written by the
-// removed per-chat Codex state implementation. This is not registered or used
-// as a capability source and can be deleted after the cleanup release ships.
-const LEGACY_CODEX_CHAT_PLUGIN_MARKETPLACE_NAME = 'canopy-chat-plugins';
 // How long startup marketplace discovery trusts the last full provider
 // refresh before re-running per-marketplace `claude plugin marketplace
 // update` / Codex upgrade commands. Discovery (scanning registrations and
@@ -323,9 +378,17 @@ function assertPluginPayloadPathAdmission(candidate: string): void {
     throw new Error('Plugin cache is outside its managed directory.');
 }
 
+/**
+ * CAN-9911 I1 (Q4): a plugin-cache write also holds the cross-process D3 lock
+ * the daemon's installs hold, taken inside the mutation slot as everywhere.
+ */
+function runPluginCacheWrite<T>(work: () => Promise<T>): Promise<T> {
+  return runSerializedPluginMutation(() => withMarketplaceRefreshLock(work));
+}
+
 /** Sweep policy stays separate; payload writes remain with the admitted owner. */
 export async function sweepRetiredPluginCopies(): Promise<void> {
-  await runSerializedPluginMutation(() =>
+  await runPluginCacheWrite(() =>
     sweepUnreferencedPluginCopies(
       async (candidate) => {
         assertPluginPayloadPathAdmission(candidate);
@@ -364,15 +427,237 @@ async function execPluginCli(
   });
 }
 
+/**
+ * CAN-9985 / CAN-10103: Codex is never handed the URL of a marketplace a share
+ * named. Every Codex app-server re-syncs its git marketplaces on its own, with
+ * its own environment, so no per-request setting can keep Git LFS off for
+ * one. Codex gets only Canopy's own LFS-free checkout, as a `local`
+ * marketplace, which it never runs git for. Claude, whose marketplace fetches
+ * never download LFS, still adds the URL.
+ */
+const SHARED_MARKETPLACE_CODEX_REFUSAL =
+  "Codex doesn't add a marketplace that came from a share. Its files could make Codex contact a server the marketplace names.";
+const SHARED_MARKETPLACE_CODEX_PREPARE_FAILURE =
+  "Codex couldn't get a copy of a marketplace that came from a share. Try again later.";
+
+/**
+ * CAN-10103: a share-named source Canopy may clone itself. Only https without
+ * credentials, or `git@host:path`; anything else keeps the refusal.
+ */
+const SHARED_CODEX_MARKETPLACE_CLONE_TIMEOUT_MS = 120_000;
+const SHARED_CODEX_MARKETPLACE_SOURCE =
+  /^(?:https:\/\/[^/@\s]+\/[^\s]+|git@[^:/\s]+:[^\s]+)$/;
+
+/** A checkout with its own `.git` (so git never answers for an enclosing repository) and a full-commit HEAD, read now. */
+async function sharedCheckoutHead(checkout: string): Promise<string | null> {
+  const isRepository = await fs.promises.stat(path.join(checkout, '.git')).then(
+    (stats) => stats.isDirectory(),
+    () => false,
+  );
+  if (!isRepository) return null;
+  const head = await getHeadCommitSha(checkout);
+  return head !== null && FULL_COMMIT.test(head) ? head : null;
+}
+
+/** CAN-10114: one prepare per checkout at a time; the recheck runs several marketplaces at once. */
+const sharedCheckoutQueues = new Map<string, Promise<unknown>>();
+
+/**
+ * CAN-10103 / CAN-10114: Canopy's LFS-free checkout of a share-named
+ * marketplace, at one stable folder per source, so every Codex add of it
+ * names the same `local` source. Without `refresh` an existing checkout is
+ * reused. Otherwise the strict clone (`followRedirects: false`: Git LFS
+ * smudging and filters, hooks, submodules and redirects off) fills a fresh
+ * stage that replaces the folder when its commit differs. A failed refresh
+ * keeps the old checkout. Returns undefined when no checkout exists.
+ */
+async function prepareSharedCodexMarketplace(
+  source: string,
+  options: { refresh: boolean },
+): Promise<{ folder: string; changed: boolean } | undefined> {
+  // `repo` and `repo.git` name the same repository, so they share a folder.
+  const key = crypto
+    .createHash('sha256')
+    .update(source.replace(/\/+$/, '').replace(/\.git$/, ''))
+    .digest('hex')
+    .slice(0, 32);
+  const previous = sharedCheckoutQueues.get(key) ?? Promise.resolve();
+  const run = previous.then(
+    () => prepareSharedCodexCheckout(source, key, options.refresh),
+    () => prepareSharedCodexCheckout(source, key, options.refresh),
+  );
+  const settled = run.catch(() => undefined);
+  sharedCheckoutQueues.set(key, settled);
+  try {
+    return await run;
+  } catch {
+    return undefined;
+  } finally {
+    if (sharedCheckoutQueues.get(key) === settled)
+      sharedCheckoutQueues.delete(key);
+  }
+}
+
+async function prepareSharedCodexCheckout(
+  source: string,
+  key: string,
+  refresh: boolean,
+): Promise<{ folder: string; changed: boolean } | undefined> {
+  const root = getCodexSharedMarketplacesDir();
+  const folder = path.join(root, key);
+  await fs.promises.mkdir(root, { recursive: true });
+  // A process stopped between the two renames below leaves the last good
+  // checkout retired: it comes back before anything is swept or fetched.
+  const leftovers = (await fs.promises.readdir(root)).filter(
+    (name) =>
+      name.startsWith(`.stage-${key}-`) || name.startsWith(`.retired-${key}-`),
+  );
+  let head = await sharedCheckoutHead(folder);
+  for (const name of leftovers) {
+    const leftover = path.join(root, name);
+    if (
+      head === null &&
+      name.startsWith('.retired-') &&
+      (await sharedCheckoutHead(leftover)) !== null
+    ) {
+      await fs.promises.rm(folder, { recursive: true, force: true });
+      await fs.promises.rename(leftover, folder);
+      head = await sharedCheckoutHead(folder);
+      continue;
+    }
+    await fs.promises.rm(leftover, { recursive: true, force: true });
+  }
+  if (head !== null && !refresh) return { folder, changed: false };
+  const kept = head === null ? undefined : { folder, changed: false };
+  const random = crypto.randomBytes(8).toString('hex');
+  const stage = path.join(root, `.stage-${key}-${random}`);
+  try {
+    try {
+      await cloneRepo(source, stage, {
+        followRedirects: false,
+        nonInteractive: true,
+        timeoutMs: SHARED_CODEX_MARKETPLACE_CLONE_TIMEOUT_MS,
+      });
+    } catch {
+      return kept;
+    }
+    const staged = await sharedCheckoutHead(stage);
+    // An unchanged commit, or a Codex install still reading the folder
+    // (CAN-7546), keeps the checkout as it is.
+    if (staged === null || staged === head) return kept;
+    if (head !== null && codexInstallOpen()) return kept;
+    // Codex writes this file only for its own git checkouts, and Canopy reads
+    // a marketplace's source from it: one shipped in the repository must not
+    // name another source.
+    await fs.promises.rm(path.join(stage, '.codex-marketplace-install.json'), {
+      force: true,
+    });
+    const retired = path.join(root, `.retired-${key}-${random}`);
+    let moved = false;
+    if (head !== null) {
+      // A folder gone since it was read is simply replaced.
+      const parked = await fs.promises.rename(folder, retired).then(
+        () => 'parked',
+        (error: unknown) =>
+          typeof error === 'object' &&
+          error !== null &&
+          'code' in error &&
+          error.code === 'ENOENT'
+            ? 'missing'
+            : 'failed',
+      );
+      if (parked === 'failed') return kept;
+      moved = parked === 'parked';
+    } else {
+      // A leftover without a checkout is replaced.
+      await fs.promises.rm(folder, { recursive: true, force: true });
+    }
+    try {
+      await fs.promises.rename(stage, folder);
+    } catch {
+      if (!moved) return undefined;
+      await fs.promises.rename(retired, folder);
+      return kept;
+    }
+    await fs.promises
+      .rm(retired, { recursive: true, force: true })
+      .catch(() => undefined);
+    return { folder, changed: true };
+  } finally {
+    await fs.promises
+      .rm(stage, { recursive: true, force: true })
+      .catch(() => undefined);
+  }
+}
+
+/**
+ * CAN-10103 / CAN-10114, the one place a share-named marketplace reaches
+ * Codex: Canopy's own checkout, refreshed when asked, then a Codex add of
+ * that folder, which re-registers it and makes Codex read it again.
+ */
+async function addSharedCodexMarketplace(
+  sourceUrl: string,
+  refresh: boolean,
+  options: Parameters<typeof addCodexMarketplaceUnchecked>[1],
+): Promise<
+  | {
+      checkout: { folder: string; changed: boolean };
+      added: CodexMarketplaceOperationResult;
+    }
+  | { refused: CodexMarketplaceOperationResult }
+> {
+  const source = normalizeMarketplaceSourceUrl(sourceUrl);
+  if (!SHARED_CODEX_MARKETPLACE_SOURCE.test(source))
+    return {
+      refused: { accepted: false, error: SHARED_MARKETPLACE_CODEX_REFUSAL },
+    };
+  const checkout = await prepareSharedCodexMarketplace(source, { refresh });
+  if (checkout === undefined)
+    return {
+      refused: {
+        accepted: false,
+        error: SHARED_MARKETPLACE_CODEX_PREPARE_FAILURE,
+      },
+    };
+  return {
+    checkout,
+    added: await addCodexMarketplaceUnchecked(checkout.folder, options),
+  };
+}
+
 async function addCodexMarketplace(
   ...args: Parameters<typeof addCodexMarketplaceUnchecked>
+): ReturnType<typeof addCodexMarketplaceUnchecked> {
+  return addCodexMarketplaceChecked(args, false);
+}
+
+/**
+ * CAN-10114: an add a person asked for, or the retry of a moved revision,
+ * also brings Canopy's checkout of a share-named marketplace up to date.
+ * Never from a path that repeats on every refresh.
+ */
+async function addCodexMarketplaceRefreshing(
+  sourceUrl: string,
+): ReturnType<typeof addCodexMarketplaceUnchecked> {
+  return addCodexMarketplaceChecked([sourceUrl], true);
+}
+
+async function addCodexMarketplaceChecked(
+  args: Parameters<typeof addCodexMarketplaceUnchecked>,
+  refresh: boolean,
 ): ReturnType<typeof addCodexMarketplaceUnchecked> {
   assertCatalogHealth({
     allowLegacy: providerRevalidation.getStore() === true,
   });
-  const result = await withPluginEffects(() =>
-    addCodexMarketplaceUnchecked(...args),
-  );
+  const [sourceUrl, options] = args;
+  const verdict = await marketplaceShareVerdict(sourceUrl);
+  if (verdict === 'unknown')
+    return { accepted: false, error: SHARED_MARKETPLACE_CODEX_REFUSAL };
+  const result = await withPluginEffects(async () => {
+    if (verdict === 'plain') return addCodexMarketplaceUnchecked(...args);
+    const shared = await addSharedCodexMarketplace(sourceUrl, refresh, options);
+    return 'refused' in shared ? shared.refused : shared.added;
+  });
   assertCatalogHealth({
     allowLegacy: providerRevalidation.getStore() === true,
   });
@@ -394,15 +679,48 @@ async function removeCodexMarketplace(
   return result;
 }
 
+/** `sourceUrl` is where the marketplace was added from (CAN-9985). */
 async function upgradeCodexMarketplace(
-  ...args: Parameters<typeof upgradeCodexMarketplaceUnchecked>
+  marketplaceName: string,
+  sourceUrl: string | undefined,
 ): ReturnType<typeof upgradeCodexMarketplaceUnchecked> {
   assertCatalogHealth({
     allowLegacy: providerRevalidation.getStore() === true,
   });
-  const result = await withPluginEffects(() =>
-    upgradeCodexMarketplaceUnchecked(...args),
+  const verdict = await marketplaceShareVerdict(sourceUrl);
+  const unchanged = { accepted: true, alreadySatisfied: true, marketplaceName };
+  // An unknown record: no fetch, the registration stays as it is.
+  if (verdict === 'unknown') return unchanged;
+  if (verdict === 'named' && sourceUrl !== undefined) {
+    // CAN-10114: Codex never fetches it; Canopy refreshes its own checkout.
+    // A failed refresh, or a same-name registration of the person's own that
+    // Codex keeps, leaves everything as it was, as before this change.
+    const shared = await withPluginEffects(() =>
+      addSharedCodexMarketplace(sourceUrl, true, undefined),
+    );
+    const refreshed =
+      'refused' in shared || !shared.added.accepted
+        ? unchanged
+        : {
+            ...shared.added,
+            marketplaceName: shared.added.marketplaceName ?? marketplaceName,
+            ...(shared.checkout.changed ? {} : { alreadySatisfied: true }),
+          };
+    assertCatalogHealth({
+      allowLegacy: providerRevalidation.getStore() === true,
+    });
+    return refreshed;
+  }
+  const upgraded = await withPluginEffects(() =>
+    upgradeCodexMarketplaceUnchecked(marketplaceName),
   );
+  // CAN-10103: a `local` registration (Canopy's checkout, after the share
+  // record went away) has nothing for Codex to fetch; it stays as it is.
+  const result =
+    !upgraded.accepted &&
+    /not configured as a Git marketplace/i.test(upgraded.error ?? '')
+      ? { accepted: true, alreadySatisfied: true, marketplaceName }
+      : upgraded;
   assertCatalogHealth({
     allowLegacy: providerRevalidation.getStore() === true,
   });
@@ -427,12 +745,28 @@ async function installCodexPlugin(
 type MarketplaceProgressReporter = (
   progress: MarketplaceOperationProgress,
 ) => void;
-type CodexPluginList = Awaited<ReturnType<typeof listCodexPlugins>>;
-type CodexPluginListResult =
-  | { success: true; data: CodexPluginList }
-  | { success: false; error: string };
 
 let backgroundSelectionPruneQueue: Promise<void> = Promise.resolve();
+
+/** CAN-9911 I2: the built-in scan main shares with core-daemon. */
+const builtInScan = createBuiltInMarketplaceScan({
+  ...builtInMarketplaceBrandNames(),
+  bundledPluginsDir: getBundledPluginsDir,
+  bundledClaudeManifestPath: getBundledClaudePluginMarketplaceManifestPath,
+  bundledCodexManifestPath: getBundledCodexPluginMarketplaceManifestPath,
+  curatedMarketplaceName: getCuratedPluginMarketplaceName,
+  curatedMarketplaceDir: getCuratedPluginsMarketplaceDir,
+  claudeInstalledPluginsPath: getClaudeInstalledPluginsPath,
+  claudeSettingsPath: getClaudeSettingsPath,
+  listCodexPlugins: () => listCodexPlugins(),
+  readJsonSync: safeReadJson,
+  pathExists: (file) => fs.existsSync(file),
+  readManifestJson: readPluginCopyJsonWithRecovery,
+  readCatalog: readCacheAsync,
+  readClaudeEntryIdentities,
+  readCacheIndex,
+  resolveCuratedActiveRoots,
+});
 
 function getKnownMarketplacesPath(): string {
   return path.join(
@@ -597,63 +931,6 @@ async function uninstallClaudeInstalledItemUnlocked(
   );
 }
 
-interface ClaudeEntryIdentity {
-  marketplaceId: string;
-  entryName: string;
-  sourceUrl?: string;
-}
-
-function claudeManifestIdentities(
-  marketplaceId: string,
-  manifest: { plugins?: unknown } | null,
-): ClaudeEntryIdentity[] {
-  const entries: unknown[] = Array.isArray(manifest?.plugins)
-    ? manifest.plugins
-    : [];
-  return entries.flatMap((entry) =>
-    isRecord(entry) &&
-    typeof entry.name === 'string' &&
-    entry.name.length > 0 &&
-    isRecord(entry.source) &&
-    typeof entry.source.url === 'string'
-      ? [
-          {
-            marketplaceId,
-            entryName: entry.name,
-            sourceUrl: entry.source.url,
-          },
-        ]
-      : [],
-  );
-}
-
-interface ClaudeEntryIdentityLookup {
-  entries: readonly ClaudeEntryIdentity[];
-  joinedKeyOwners: ReadonlyMap<string, ClaudeEntryIdentity | undefined>;
-  legacyOwnershipKnown: boolean;
-}
-
-function indexClaudeEntryIdentities(
-  entries: readonly ClaudeEntryIdentity[],
-): ClaudeEntryIdentityLookup {
-  const joinedKeyOwners = new Map<string, ClaudeEntryIdentity | undefined>();
-  for (const entry of entries) {
-    const key = cacheKey(entry.marketplaceId, entry.entryName);
-    if (!joinedKeyOwners.has(key)) {
-      joinedKeyOwners.set(key, entry);
-      continue;
-    }
-    const owner = joinedKeyOwners.get(key);
-    if (
-      !owner ||
-      owner.marketplaceId !== entry.marketplaceId ||
-      owner.entryName !== entry.entryName
-    )
-      joinedKeyOwners.set(key, undefined);
-  }
-  return { entries, joinedKeyOwners, legacyOwnershipKnown: true };
-}
-
 async function readClaudeEntryIdentities(
   knownCache?: AnyPluginsCache | null,
 ): Promise<ClaudeEntryIdentityLookup> {
@@ -679,40 +956,7 @@ async function readClaudeEntryIdentities(
     },
   );
   const cache = knownCache === undefined ? await readCacheAsync() : knownCache;
-  // An unreadable registry or registration could own any legacy key.
-  let legacyOwnershipKnown =
-    complete && manifests.every((registration) => registration !== null);
-  const normalized = manifests.flatMap((registration) => {
-    if (!registration) return [];
-    const owners = (cache?.version === 2 ? cache.marketplaces : []).filter(
-      (candidate) =>
-        candidate.id === registration.id ||
-        candidate.providerStatus.claude.marketplaceName === registration.id,
-    );
-    // Unresolved registration mappings defer removal, not unrelated legacy
-    // operations. Checked per registration: an empty or local-only manifest
-    // still hides which legacy keys it once owned.
-    if (owners.length !== 1) legacyOwnershipKnown = false;
-    return registration.entries.flatMap((entry) =>
-      owners.length
-        ? owners.map((owner) => ({ ...entry, marketplaceId: owner.id }))
-        : [entry],
-    );
-  });
-  // Recorded catalog tuples can reveal collisions even after a provider disappears.
-  const recorded = (cache?.version === 2 ? cache.marketplaces : []).flatMap(
-    (marketplace) =>
-      marketplace.plugins.flatMap((plugin): ClaudeEntryIdentity[] => {
-        const entryName = recordedClaudeEntryName(plugin);
-        return plugin.facets.claude && entryName !== undefined
-          ? [{ marketplaceId: marketplace.id, entryName }]
-          : [];
-      }),
-  );
-  return {
-    ...indexClaudeEntryIdentities([...normalized, ...recorded]),
-    legacyOwnershipKnown,
-  };
+  return registeredClaudeIdentities(manifests, cache, complete);
 }
 
 const CLAUDE_REGISTRY_FILE_MAX_BYTES = 16 * 1024 * 1024;
@@ -738,66 +982,8 @@ async function readClaudeRegistryJson(file: string): Promise<unknown> {
   }
 }
 
-function isMarketplaceEvidence(value: unknown): value is MarketplaceManifest {
-  return isPluginCopyManifest(value);
-}
-
-async function readClaudeMarketplaceManifest(
-  file: string,
-): Promise<MarketplaceManifest | null> {
-  return readPluginCopyJsonWithRecovery(file, isMarketplaceEvidence);
-}
-
-/** For manifests a Claude registration names; curated and bundled ones may be absent. */
-async function readRegisteredClaudeMarketplaceManifest(
-  file: string,
-): Promise<MarketplaceManifest | null> {
-  return readRegistryNamedJsonWithRecovery(file, isMarketplaceEvidence);
-}
-
-async function readCodexMarketplaceManifest(
-  file: string,
-): Promise<CodexMarketplaceManifest | null> {
-  const accepts = (value: unknown): value is CodexMarketplaceManifest =>
-    isPluginCopyEvidenceRecord(value) && Array.isArray(value.plugins);
-  return readPluginCopyJsonWithRecovery(file, accepts);
-}
-
-function recordedClaudeEntryName(
-  plugin: PluginInfo | undefined,
-): string | undefined {
-  return (
-    plugin?.facets.claude?.provenance?.marketplaceEntryName ??
-    plugin?.provenance?.marketplaceEntryName
-  );
-}
-
-interface ResolvedClaudeEntryIdentity {
-  entryName: string;
-  bindingOwned: boolean;
-}
-
-/** The recorded entry name, else the requested literal name, as on develop. */
-function resolveClaudeEntryIdentity(
-  identities: ClaudeEntryIdentityLookup,
-  marketplaceId: string,
-  input: { entryName?: string; requestedName?: string },
-  index: PluginCacheIndex,
-): ResolvedClaudeEntryIdentity | undefined {
-  const entryName = input.entryName ?? input.requestedName;
-  if (entryName === undefined) return undefined;
-  const key = cacheKey(marketplaceId, entryName);
-  const recorded = index.entries[key]?.provenance?.marketplaceEntryName;
-  if (recorded !== undefined)
-    return { entryName, bindingOwned: recorded === entryName };
-  // Joined keys do not encode tuple boundaries. Keep known collisions unclaimed.
-  const owner = identities.joinedKeyOwners.get(key);
-  const conflicting =
-    identities.joinedKeyOwners.has(key) &&
-    (!owner ||
-      owner.marketplaceId !== marketplaceId ||
-      owner.entryName !== entryName);
-  return { entryName, bindingOwned: !conflicting };
+function claudeSourceUrl(plugin: PluginInfo | undefined): string | undefined {
+  return (plugin?.facets.claude?.externalSource ?? plugin?.externalSource)?.url;
 }
 
 /**
@@ -874,7 +1060,8 @@ function resolvePluginInstallTarget(
         index,
         marketplaceId,
         currentPlugin,
-        pluginName,
+        // Rows match whatever the case; entries are bound by exact name.
+        currentPlugin?.facets.claude?.name ?? pluginName,
       );
   const repairEntryName = repairIdentity
     ? undefined
@@ -895,9 +1082,322 @@ function resolvePluginInstallTarget(
   };
 }
 
+const PLUGIN_LISTING_CHANGED_MESSAGE =
+  "This plugin's listing changed. Refresh the marketplace and try again.";
+
 /**
- * Whether an automatic repair clones under the restricted policy: the session's
- * row, the current row, an index binding the repair replaces or yields to, or
+ * The name a user's install is recorded under. A window left open across an
+ * uninstall and a refresh still sends the installed name, which can by then be
+ * nobody's or another plugin's. Its source then picks the entry, but only when
+ * the name is no entry's and the source is exactly one's; anything else is
+ * refused. Nothing installed is matched by source, and a marketplace whose
+ * entries can't be read is not checked.
+ */
+function listedInstallName(
+  identities: ClaudeEntryIdentityLookup,
+  marketplaceId: string,
+  pluginName: string,
+  sourceUrl: string,
+  currentPlugin: PluginInfo | undefined,
+): string {
+  const requested = (known: string | undefined): boolean =>
+    known !== undefined &&
+    matchPluginSources(sourceUrl, known, true) !== 'different';
+  // Only manifest entries carry a source; recorded catalog identities do not.
+  const listed = identities.entries.filter(
+    (entry) =>
+      entry.marketplaceId === marketplaceId && entry.sourceUrl !== undefined,
+  );
+  const named = listed.find((entry) => entry.entryName === pluginName);
+  if (
+    listed.length === 0 ||
+    requested(claudeSourceUrl(currentPlugin)) ||
+    requested(named?.sourceUrl)
+  )
+    return pluginName;
+  const sourced = listed.filter((entry) => requested(entry.sourceUrl));
+  // A git-subdir entry's URL names its repository, not the plugin.
+  if (named || sourced.length !== 1 || sourced[0].gitSubdir !== undefined)
+    throw new Error(PLUGIN_LISTING_CHANGED_MESSAGE);
+  return sourced[0].entryName;
+}
+
+/**
+ * The name and, for a git-subdir or pinned entry, the revision an install must
+ * fetch, settled before anything is cloned. The revision is read from the
+ * marketplace manifest entry the install binds (by name, as the commit
+ * resolves it), never from the caller. CAN-10002 rule P: a pinned entry, of any
+ * source kind, installs exactly its pin or nothing; it never falls back to the
+ * default branch.
+ */
+async function resolveInstallRequest(
+  marketplaceId: string,
+  requestedName: string,
+  sourceUrl: string,
+  repairIdentity: PluginRepairIdentity | undefined,
+): Promise<{
+  pluginName: string;
+  gitSubdir?: GitSubdirSource;
+  pinned?: GitSubdirSource;
+  sharedPin: SharedPin;
+  /** The row and index slot the install binds (CAN-10146 R1 reads them). */
+  target: PluginInstallTarget;
+}> {
+  const index = await readCacheIndex();
+  const cache = await readCacheAsync();
+  const plugins = marketplacePluginRows(cache, marketplaceId);
+  const identities = await readClaudeEntryIdentities();
+  const targetFor = (name: string): PluginInstallTarget =>
+    resolvePluginInstallTarget(
+      identities,
+      index,
+      plugins,
+      marketplaceId,
+      name,
+      sourceUrl,
+      repairIdentity,
+    );
+  let target = targetFor(requestedName);
+  const pluginName = repairIdentity
+    ? requestedName
+    : listedInstallName(
+        identities,
+        marketplaceId,
+        requestedName,
+        sourceUrl,
+        target.currentPlugin,
+      );
+  if (pluginName !== requestedName) target = targetFor(pluginName);
+  const sharedPin = readSharedPin(
+    index,
+    sharedPinKeys(cache, marketplaceId, [
+      pluginName,
+      target.marketplaceEntryName,
+    ]),
+  );
+  // Only manifest entries carry a source; recorded catalog identities do not.
+  const entry = identities.entries.find(
+    (candidate) =>
+      candidate.sourceUrl !== undefined &&
+      candidate.marketplaceId === marketplaceId &&
+      candidate.entryName === target.marketplaceEntryName,
+  );
+  if (!entry) {
+    const shown = target.currentPlugin?.facets.claude?.externalSource;
+    // A row that records a pin is never installed from the default branch.
+    if (
+      shown?.source === 'git-subdir' ||
+      shown?.sha !== undefined ||
+      (shown !== undefined && 'ref' in shown && shown.ref != null)
+    )
+      throw new Error(PLUGIN_LISTING_CHANGED_MESSAGE);
+    return { pluginName, sharedPin, target };
+  }
+  if (entry.pinned === 'invalid') throw new Error(GIT_SUBDIR_INVALID_MESSAGE);
+  if (entry.pinned !== undefined) {
+    // The address the caller checked is the one fetched, byte for byte.
+    if (entry.pinned.url !== sourceUrl)
+      throw new Error(PLUGIN_LISTING_CHANGED_MESSAGE);
+    return { pluginName, pinned: entry.pinned, sharedPin, target };
+  }
+  if (entry.gitSubdir === undefined) return { pluginName, sharedPin, target };
+  if (entry.gitSubdir === 'invalid')
+    throw new Error(GIT_SUBDIR_INVALID_MESSAGE);
+  if (entry.gitSubdir.url !== sourceUrl)
+    throw new Error(PLUGIN_LISTING_CHANGED_MESSAGE);
+  return { pluginName, gitSubdir: entry.gitSubdir, sharedPin, target };
+}
+
+/**
+ * A copy's shared pin (CAN-10046): none (`undefined`), a full commit, or one
+ * that can't be honoured (`null`).
+ */
+type SharedPin = string | null | undefined;
+const FULL_COMMIT = /^[0-9a-f]{40}$/;
+
+/**
+ * CAN-10046: the shared-record keys a copy's pin lives under, the same at
+ * write and read: by the name installed and the name listed (CAN-9966).
+ */
+function sharedPinKeys(
+  cache: AnyPluginsCache | null,
+  marketplaceId: string,
+  pluginNames: readonly string[],
+): readonly string[] {
+  const marketplace =
+    cache?.version === 2
+      ? cache.marketplaces.find((entry) => entry.id === marketplaceId)
+      : undefined;
+  return marketplace ? marketplacePluginKeys(marketplace, pluginNames) : [];
+}
+
+/**
+ * CAN-10046, the one reader, from main's index only. A key with a pin and
+ * another without is pinned; a pin that isn't a full commit, or two that
+ * differ, can't be honoured.
+ */
+function readSharedPin(
+  index: PluginCacheIndex,
+  keys: readonly string[],
+): SharedPin {
+  const pins = new Set(
+    keys.flatMap((key) => {
+      const revision = index.shared?.[key]?.revision;
+      return revision === undefined ? [] : [revision];
+    }),
+  );
+  if (pins.size === 0) return undefined;
+  const [pin] = pins;
+  return pins.size === 1 && pin !== undefined && FULL_COMMIT.test(pin)
+    ? pin
+    : null;
+}
+
+/**
+ * CAN-9968: whether a share named this plugin, by any of its names, unless
+ * this computer already installed exactly this address from this marketplace
+ * outside a share. Only the index is asked, so no caller can forget to say. A
+ * damaged record, or a marketplace no longer listed, reads as named.
+ */
+function sharedPluginRestricted(
+  index: PluginCacheIndex,
+  cache: AnyPluginsCache | null,
+  marketplaceId: string,
+  pluginNames: readonly string[],
+  sourceUrl: string,
+): boolean {
+  const shared = index.shared ?? {};
+  const marketplace =
+    cache?.version === 2
+      ? cache.marketplaces.find((entry) => entry.id === marketplaceId)
+      : undefined;
+  const named =
+    index.sharedUnknown === true ||
+    (marketplace
+      ? marketplacePluginKeys(marketplace, pluginNames).some(
+          (key) => shared[key] !== undefined,
+        )
+      : Object.keys(shared).some((key) =>
+          pluginNames.some((name) =>
+            key.endsWith(`:${name.trim().toLowerCase()}`),
+          ),
+        ));
+  return (
+    named &&
+    !Object.entries(index.entries).some(
+      ([key, entry]) =>
+        key.startsWith(`${marketplaceId}/`) &&
+        entry.sourceUrl === sourceUrl &&
+        entry.provenance?.remoteSourceRestricted !== true,
+    )
+  );
+}
+
+/**
+ * CAN-9968: records on disk the plugins someone else's share names, before an
+ * import installs or selects any, and those the strict check `refused`. Only
+ * adds. Rejects when it can't be saved: the import stops, since nothing later
+ * could tell where the plugin came from.
+ */
+export async function recordSharedPluginRefs(
+  refs: readonly ShareablePluginRef[],
+  { refused = false }: { readonly refused?: boolean } = {},
+): Promise<void> {
+  const keys = new Set(refs.flatMap((ref) => sharedPluginKey(ref) ?? []));
+  if (keys.size === 0) return;
+  // The mutation queue too: a publication under a running refresh or install
+  // would fail it.
+  await runSerializedPluginMutation(() =>
+    withCacheLock(async () => {
+      const index = await readCacheIndex();
+      const added = [...keys].filter(
+        (key) =>
+          index.shared?.[key] === undefined ||
+          (refused && index.shared[key].refused !== true),
+      );
+      if (added.length === 0) return;
+      await publishPluginCachePair({
+        ...index,
+        shared: {
+          ...index.shared,
+          ...Object.fromEntries(
+            // CAN-10046: a refusal keeps the pin recorded with it.
+            added.map((key) => [
+              key,
+              refused ? { ...index.shared?.[key], refused } : {},
+            ]),
+          ),
+        },
+      });
+    }),
+  );
+}
+
+type MarketplaceFetchEnvironment = Readonly<Record<string, string>>;
+const NO_LFS_FETCH: MarketplaceFetchEnvironment = { GIT_LFS_SKIP_SMUDGE: '1' };
+
+/**
+ * CAN-9985, the one place: the variables a fetch of the marketplace added
+ * from `sourceUrl` runs with. A marketplace a share named (the index's
+ * `shared` record) is fetched by Claude with Git LFS smudging off, so its
+ * `.lfsconfig` can't make git contact a server it names; Codex never fetches
+ * it ({@link addCodexMarketplace}); any other runs as before, LFS
+ * included. Read at each fetch, so a record written or removed
+ * since counts. A damaged or unreadable record, or an unknown source while
+ * any share is recorded, reads as named. A local folder is never fetched, so
+ * it stays plain. A daemon-side host would call this.
+ */
+async function marketplaceFetchEnvironment(
+  sourceUrl: string | undefined,
+): Promise<MarketplaceFetchEnvironment> {
+  return (await marketplaceShareVerdict(sourceUrl)) === 'plain'
+    ? {}
+    : NO_LFS_FETCH;
+}
+
+/**
+ * Whether a share named the marketplace added from `sourceUrl`: `named` when
+ * the record's keys match it, `unknown` when the record can't say (damaged,
+ * unreadable, from a newer version, or no source while any share is
+ * recorded). Codex gets Canopy's own checkout only for `named` (CAN-10103);
+ * `unknown` keeps the CAN-9985 refusal.
+ */
+async function marketplaceShareVerdict(
+  sourceUrl: string | undefined,
+): Promise<'plain' | 'named' | 'unknown'> {
+  if (sourceUrl !== undefined && path.isAbsolute(sourceUrl.trim()))
+    return 'plain';
+  try {
+    const index = await readCacheIndex();
+    if (index.sharedUnknown === true) return 'unknown';
+    const shared = Object.keys(index.shared ?? {});
+    if (shared.length === 0) return 'plain';
+    if (sourceUrl === undefined || sourceUrl.trim() === '') return 'unknown';
+    const cache = await readCacheAsync();
+    return sharedKeysNameMarketplace(
+      shared,
+      sourceUrl,
+      cache?.version === 2 ? cache.marketplaces : [],
+    )
+      ? 'named'
+      : 'plain';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/** The recorded plugins the strict check refused, by key (CAN-9968). */
+export async function readRefusedSharedPlugins(): Promise<ReadonlySet<string>> {
+  const { shared = {} } = await readCacheIndex();
+  return new Set(
+    Object.keys(shared).filter((key) => shared[key]?.refused === true),
+  );
+}
+
+/**
+ * Whether an automatic repair clones under the restricted policy: a share named
+ * the plugin ({@link sharedPluginRestricted}), or the session's row, the current
+ * row, an index binding the repair replaces or yields to, or
  * any copy of this source in the marketplace was installed restricted. The
  * index can be ahead of the catalog (index-first publication) under any key a
  * user install chose, and nothing in-process records that across a restart.
@@ -918,7 +1418,8 @@ async function automaticRepairRestricted(
   )
     return true;
   const index = await readCacheIndex();
-  const plugins = marketplacePluginRows(await readCacheAsync(), marketplaceId);
+  const cache = await readCacheAsync();
+  const plugins = marketplacePluginRows(cache, marketplaceId);
   const identities = await readClaudeEntryIdentities();
   const target = resolvePluginInstallTarget(
     identities,
@@ -952,6 +1453,14 @@ async function automaticRepairRestricted(
     copies.add(userInstalledCopy(index, expected)?.cachePath);
   }
   return (
+    sharedPluginRestricted(
+      index,
+      cache,
+      marketplaceId,
+      // A share names the plugin as listed, a chat as installed (CAN-9966).
+      [pluginName, target.marketplaceEntryName],
+      sourceUrl,
+    ) ||
     rows.some((row) => pluginRepairBinding(row).remoteSourceRestricted) ||
     Object.entries(index.entries).some(
       ([key, binding]) =>
@@ -964,80 +1473,6 @@ async function automaticRepairRestricted(
   );
 }
 
-/**
- * Read-side identity for damaged-index recovery and metadata-only history. A
- * row without a recorded entry matches its source to one manifest entry, as
- * develop's recovery did, and only while that entry's slot is empty or holds
- * the row's copy.
- */
-function resolveSourceClaudeEntryIdentity(
-  identities: ClaudeEntryIdentityLookup,
-  index: PluginCacheIndex,
-  marketplaceId: string,
-  plugin: PluginInfo,
-): ResolvedClaudeEntryIdentity | undefined {
-  const facet = plugin.facets.claude;
-  if (!facet) return undefined;
-  const recorded = recordedClaudeEntryName(plugin);
-  if (recorded !== undefined)
-    return resolveClaudeEntryIdentity(
-      identities,
-      marketplaceId,
-      { entryName: recorded },
-      index,
-    );
-  const provenance = facet.provenance ?? plugin.provenance;
-  // Catalog reads redact provenance URLs; prefer lossless or raw source text.
-  const lossless =
-    provenance?.sourceIdentityComplete === true
-      ? provenance.sourceUrl
-      : undefined;
-  const raw = lossless ?? (facet.externalSource?.url || undefined);
-  const sourceUrl = raw ?? provenance?.sourceUrl;
-  if (!sourceUrl) return undefined;
-  const compared = identities.entries
-    .filter((entry) => entry.marketplaceId === marketplaceId)
-    .map((entry) => ({
-      entry,
-      match:
-        entry.sourceUrl === undefined
-          ? 'different'
-          : matchPluginSources(sourceUrl, entry.sourceUrl, raw !== undefined),
-    }));
-  const exact = compared.filter(({ match }) => match === 'exact');
-  const matches =
-    exact.length > 0
-      ? exact
-      : compared.filter(({ match }) => match === 'alias');
-  const names = new Set(matches.map(({ entry }) => entry.entryName));
-  if (names.size !== 1) return undefined;
-  const entryName = matches[0].entry.entryName;
-  const holdsCopy = (
-    binding: PluginCacheIndex['entries'][string] | undefined,
-  ): boolean =>
-    !!binding &&
-    (binding.cachePath === facet.cachePath ||
-      binding.cachePath === plugin.cachePath);
-  const slot = index.entries[cacheKey(marketplaceId, entryName)];
-  // A copy still bound under another key already has its owner there.
-  if (
-    slot
-      ? !holdsCopy(slot)
-      : Object.entries(index.entries).some(
-          ([key, binding]) =>
-            key.startsWith(`${marketplaceId}/`) && holdsCopy(binding),
-        )
-  )
-    return undefined;
-  return resolveClaudeEntryIdentity(
-    identities,
-    marketplaceId,
-    { entryName },
-    index,
-  );
-}
-
-/** Base deleted a request's literal-key copies; skip keys another entry owns. */
 function isLiteralKeyForeign(
   identities: ClaudeEntryIdentityLookup,
   index: PluginCacheIndex,
@@ -1068,8 +1503,6 @@ function findRequestedClaudePlugin(
     listedSourceUrl: string | undefined;
   },
 ): PluginInfo | undefined {
-  const sourceOf = (plugin: PluginInfo): string | undefined =>
-    (plugin.facets.claude?.externalSource ?? plugin.externalSource)?.url;
   // Callers name catalog rows by their installed name, not their entry name.
   const named = plugins.filter(
     (plugin) => plugin.name.toLowerCase() === requestedName.toLowerCase(),
@@ -1077,7 +1510,8 @@ function findRequestedClaudePlugin(
   // An installed name can equal another listed entry's name. Installs and
   // Updates pass the row's own source, which tells the rows apart.
   const sourced = named.filter(
-    (plugin) => install !== undefined && sourceOf(plugin) === install.sourceUrl,
+    (plugin) =>
+      install !== undefined && claudeSourceUrl(plugin) === install.sourceUrl,
   );
   const row = named.length > 1 && sourced.length === 1 ? sourced[0] : named[0];
   const recorded = recordedClaudeEntryName(row);
@@ -1087,7 +1521,7 @@ function findRequestedClaudePlugin(
     recorded !== undefined &&
     recorded !== requestedName &&
     install.listedSourceUrl === install.sourceUrl &&
-    sourceOf(row) !== install.sourceUrl;
+    claudeSourceUrl(row) !== install.sourceUrl;
   // That entry's exact source names it, not the row its installed name merged into.
   return requestsListedEntry
     ? plugins.find(
@@ -1512,6 +1946,11 @@ async function removeInstalledPluginCacheUnlocked(
                               claude: row.facets.claude
                                 ? {
                                     ...row.facets.claude,
+                                    // The only link left to the entry the
+                                    // next install must bind (CAN-9993).
+                                    name:
+                                      recordedClaudeEntryName(row) ??
+                                      row.facets.claude.name,
                                     sourcePath: checkoutPathOrEmpty(
                                       row.facets.claude.sourcePath,
                                       marketplace,
@@ -1567,11 +2006,7 @@ async function removeInstalledPluginCacheUnlocked(
 }
 
 function getBuiltInProviderMarketplaceName(): string {
-  return `${BRAND.internalName}-plugins`;
-}
-
-function getBuiltInMarketplaceDisplayName(): string {
-  return `${BRAND.displayName} Marketplace`;
+  return builtInMarketplaceBrandNames().builtInMarketplaceName();
 }
 
 export {
@@ -1674,31 +2109,6 @@ function publishCatalogRetiringCopies(
   });
 }
 
-interface CodexDiscoveredMarketplaceSource {
-  id: string;
-  sourceUrl: string;
-  sourceType: string;
-  marketplaceName: string;
-  installedRoot?: string;
-  scanOnly: boolean;
-  listedMarketplace: PluginMarketplaceEntry;
-}
-
-interface MarketplaceRefreshSource {
-  id: string;
-  sourceUrl: string;
-  knownEntry: KnownMarketplaceEntry | null;
-  knownId?: string;
-  v1SourceType?: string;
-  v1InstallLocation?: string;
-  v1LastUpdated?: string;
-  codexMarketplaceName?: string;
-  codexInstalledRoot?: string;
-  codexScanOnly?: boolean;
-  codexListedMarketplace?: PluginMarketplaceEntry;
-  sourceType?: string;
-}
-
 async function readCacheIndex(
   knownIdentities?: ClaudeEntryIdentityLookup,
   knownCache?: AnyPluginsCache | null,
@@ -1709,42 +2119,9 @@ async function readCacheIndex(
   // A recovered index is refilled from the catalog's install facets, so the
   // next scan keeps installed plugins bound. The next index write persists it.
   const cache = knownCache === undefined ? await readCacheAsync() : knownCache;
-  const entries = { ...result.data.entries };
   const identities =
     knownIdentities ?? (await readClaudeEntryIdentities(cache));
-  for (const marketplace of cache?.version === 2 ? cache.marketplaces : []) {
-    for (const plugin of marketplace.plugins) {
-      const facet = plugin.facets.claude;
-      const provenance = { ...plugin.provenance, ...facet?.provenance };
-      // Redaction leaves '' for a URL it cannot parse.
-      const sourceUrl = provenance.sourceUrl || facet?.externalSource?.url;
-      const identity = resolveSourceClaudeEntryIdentity(
-        identities,
-        { ...result.data, entries },
-        marketplace.id,
-        plugin,
-      );
-      if (facet?.cachePath && sourceUrl && identity?.bindingOwned) {
-        const entryName = identity.entryName;
-        entries[cacheKey(marketplace.id, entryName)] ??= {
-          cachePath: facet.cachePath,
-          sourceUrl,
-          cachedAt: facet.cachedAt ?? '',
-          provenance: {
-            ...provenance,
-            sourceUrl: stripPluginSourceCredentials(sourceUrl),
-            installedAt: provenance.installedAt ?? facet.cachedAt ?? '',
-            installedName: provenance.installedName ?? facet.name,
-            marketplaceEntryName: entryName,
-            remoteSourceRestricted:
-              facet.provenance?.remoteSourceRestricted ??
-              plugin.provenance?.remoteSourceRestricted,
-          },
-        };
-      }
-    }
-  }
-  return { ...result.data, version: 1, entries };
+  return refillCacheIndex(result.data, identities, cache);
 }
 
 function validateCacheIndexPayload(index: PluginCacheIndex): PluginCacheIndex {
@@ -1940,10 +2317,6 @@ function legacyCopyKey(cachePath: string): string {
   );
 }
 
-function cacheKey(marketplaceId: string, pluginName: string): string {
-  return `${marketplaceId}/${pluginName}`;
-}
-
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -2007,95 +2380,8 @@ function mergePreservedCacheState(
   });
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 function isPluginProvider(value: unknown): value is PluginProvider {
   return value === 'claude' || value === 'codex';
-}
-
-function isLegacyCodexChatPluginMarketplace(marketplace: {
-  id?: string;
-  name?: string;
-  sourceUrl?: string;
-  providerStatus?: { codex?: { marketplaceName?: string } };
-}): boolean {
-  return (
-    marketplace.id === LEGACY_CODEX_CHAT_PLUGIN_MARKETPLACE_NAME ||
-    marketplace.name === LEGACY_CODEX_CHAT_PLUGIN_MARKETPLACE_NAME ||
-    marketplace.sourceUrl === LEGACY_CODEX_CHAT_PLUGIN_MARKETPLACE_NAME ||
-    marketplace.providerStatus?.codex?.marketplaceName ===
-      LEGACY_CODEX_CHAT_PLUGIN_MARKETPLACE_NAME
-  );
-}
-
-function normalizeMarketplaceSourceUrl(sourceUrl: string | undefined): string {
-  if (!sourceUrl) {
-    return '';
-  }
-  const parsed = parseGitHubSource(sourceUrl);
-  if (!parsed) {
-    return sourceUrl.trim();
-  }
-  try {
-    return `https://github.com/${normalizeGitHubRepoRef(
-      `${parsed.owner}/${parsed.repo}`,
-    )}`;
-  } catch {
-    return sourceUrl.trim();
-  }
-}
-
-function marketplaceInfoSourceUrl(
-  sourceUrl: string,
-  sourceType?: string,
-): string {
-  if (sourceType === 'codex') {
-    return sourceUrl.trim();
-  }
-  return normalizeMarketplaceSourceUrl(sourceUrl);
-}
-
-function normalizeMarketplaceId(source: string): string {
-  const parsed = parseGitHubSource(source);
-  if (!parsed) {
-    return source.trim();
-  }
-  try {
-    return normalizeGitHubRepoRef(`${parsed.owner}/${parsed.repo}`);
-  } catch {
-    return `${parsed.owner}/${parsed.repo}`;
-  }
-}
-
-function nowIso(): string {
-  return new Date().toISOString();
-}
-
-function marketplaceSourceKey(
-  source: Pick<
-    MarketplaceRefreshSource,
-    'sourceUrl' | 'sourceType' | 'codexScanOnly'
-  >,
-): string {
-  if (source.codexScanOnly === true || source.sourceType === 'codex') {
-    return `codex:${source.sourceUrl.trim().toLowerCase()}`;
-  }
-  return normalizeMarketplaceSourceUrl(source.sourceUrl).toLowerCase();
-}
-
-function normalizeMarketplaceSourceType(
-  sourceType: string | undefined,
-  sourceUrl: string,
-): string {
-  if (sourceType === 'codex') {
-    return 'codex';
-  }
-  if (parseGitHubSource(sourceUrl)) {
-    return 'github';
-  }
-  return sourceType ?? 'github';
 }
 
 // Types that are definitively not Git-configured, so `marketplace/upgrade`
@@ -2140,126 +2426,6 @@ function knownMarketplaceSourceType(
   );
 }
 
-async function readCodexMarketplaceInstallSource(
-  installedRoot: string | undefined,
-): Promise<{ sourceUrl: string; sourceType: string } | null> {
-  if (!installedRoot) {
-    return null;
-  }
-
-  const evidence = await readPluginCopyJson(
-    path.join(installedRoot, '.codex-marketplace-install.json'),
-    isPluginCopyInstallMetadata,
-  );
-  const metadata = evidence.state === 'present' ? evidence.value : null;
-  if (!isRecord(metadata) || typeof metadata.source !== 'string') return null;
-
-  return {
-    sourceUrl: normalizeMarketplaceSourceUrl(metadata.source),
-    sourceType: normalizeMarketplaceSourceType(
-      typeof metadata.source_type === 'string' ? metadata.source_type : 'codex',
-      metadata.source,
-    ),
-  };
-}
-
-async function codexDiscoveredMarketplaceSource(
-  entry: PluginMarketplaceEntry,
-): Promise<CodexDiscoveredMarketplaceSource> {
-  const installedRoot = codexMarketplaceRootFromPath(entry.path) ?? undefined;
-  const installedSource =
-    await readCodexMarketplaceInstallSource(installedRoot);
-  const sourceUrl = installedSource?.sourceUrl ?? entry.name;
-  const hasClaudeMarketplaceManifest = installedRoot
-    ? fs.existsSync(
-        path.join(installedRoot, '.claude-plugin', 'marketplace.json'),
-      )
-    : false;
-  return {
-    id: installedSource ? normalizeMarketplaceId(sourceUrl) : entry.name,
-    sourceUrl,
-    sourceType: installedSource?.sourceType ?? 'codex',
-    marketplaceName: entry.name,
-    installedRoot,
-    // Source metadata alone does not make a Codex catalog compatible with
-    // Claude. Registering a Codex-only repository makes Claude clone and reject
-    // it on every refresh, leaking the provider's staging directory each time.
-    scanOnly: installedSource === null || !hasClaudeMarketplaceManifest,
-    listedMarketplace: entry,
-  };
-}
-
-function mergeMarketplaceRefreshSource(
-  existing: MarketplaceRefreshSource | undefined,
-  incoming: MarketplaceRefreshSource,
-): MarketplaceRefreshSource {
-  if (!existing) {
-    return {
-      ...incoming,
-      sourceType: normalizeMarketplaceSourceType(
-        incoming.sourceType,
-        incoming.sourceUrl,
-      ),
-    };
-  }
-
-  const sourceUrl = existing.sourceUrl || incoming.sourceUrl;
-  const sourceType = normalizeMarketplaceSourceType(
-    existing.sourceType ?? incoming.sourceType,
-    sourceUrl,
-  );
-  return {
-    id: existing.id,
-    sourceUrl,
-    knownEntry: existing.knownEntry ?? incoming.knownEntry,
-    knownId: existing.knownId ?? incoming.knownId,
-    v1SourceType: existing.v1SourceType ?? incoming.v1SourceType,
-    v1InstallLocation: existing.v1InstallLocation ?? incoming.v1InstallLocation,
-    v1LastUpdated: existing.v1LastUpdated ?? incoming.v1LastUpdated,
-    codexMarketplaceName:
-      incoming.codexMarketplaceName ?? existing.codexMarketplaceName,
-    codexInstalledRoot:
-      incoming.codexInstalledRoot ?? existing.codexInstalledRoot,
-    // Later Codex discovery is authoritative over a persisted cache row. This
-    // keeps a freshly detected scan-only source sticky without preventing a
-    // future manifest from advertising newly added Claude compatibility.
-    codexScanOnly: incoming.codexScanOnly ?? existing.codexScanOnly,
-    codexListedMarketplace:
-      incoming.codexListedMarketplace ?? existing.codexListedMarketplace,
-    sourceType,
-  };
-}
-
-function isPersistedCodexScanOnlyMarketplace(
-  marketplace: MarketplaceInfo,
-): boolean {
-  return (
-    marketplace.sourceType === 'codex' ||
-    marketplace.providerStatus.claude.error ===
-      'Marketplace is available only through Codex.'
-  );
-}
-
-function providerStatus(
-  provider: PluginProvider,
-  input: Partial<MarketplaceProviderStatus>,
-): MarketplaceProviderStatus {
-  const accepted = input.accepted === true;
-  const pluginCount = input.pluginCount ?? 0;
-  return {
-    provider,
-    state: accepted && pluginCount > 0 ? 'valid' : 'invalid',
-    accepted,
-    pluginCount,
-    lastCheckedAt: input.lastCheckedAt ?? nowIso(),
-    error: input.error,
-    marketplaceName: input.marketplaceName,
-    marketplacePath: input.marketplacePath,
-    installLocation: input.installLocation,
-    structurallyInvalidAtRevision: input.structurallyInvalidAtRevision,
-  };
-}
-
 function providerSummary(status: MarketplaceProviderStatus): string {
   if (status.accepted && status.pluginCount === 0) {
     return 'accepted, 0 plugins detected';
@@ -2290,19 +2456,20 @@ function readKnownMarketplaces(): KnownMarketplacesFile {
   return safeReadJson<KnownMarketplacesFile>(getKnownMarketplacesPath()) ?? {};
 }
 
+function isRegistration(entry: unknown): entry is KnownMarketplaceEntry {
+  return (
+    isRecord(entry) &&
+    isRecord(entry.source) &&
+    typeof entry.source.source === 'string' &&
+    typeof entry.installLocation === 'string' &&
+    path.isAbsolute(entry.installLocation)
+  );
+}
+
 function isKnownMarketplacesEvidence(
   value: unknown,
 ): value is KnownMarketplacesFile {
-  return (
-    isRecord(value) &&
-    Object.values(value).every(
-      (entry) =>
-        isRecord(entry) &&
-        isRecord(entry.source) &&
-        typeof entry.source.source === 'string' &&
-        typeof entry.installLocation === 'string',
-    )
-  );
+  return isRecord(value) && Object.values(value).every(isRegistration);
 }
 
 /**
@@ -2338,7 +2505,10 @@ async function readKnownMarketplacesForDiscovery(): Promise<KnownMarketplacesFil
   const recovered = await safeReadJsonAsync<KnownMarketplacesFile>(
     getKnownMarketplacesPath(),
   );
-  return isRecord(recovered) ? recovered : {};
+  if (!isRecord(recovered)) return {};
+  return Object.fromEntries(
+    Object.entries(recovered).filter(([, entry]) => isRegistration(entry)),
+  );
 }
 
 function findKnownMarketplaceBySource(
@@ -2352,348 +2522,6 @@ function findKnownMarketplaceBySource(
     }
   }
   return null;
-}
-
-function manifestText(value: unknown): string | undefined {
-  return typeof value === 'string' ? value : undefined;
-}
-
-function manifestAuthor(value: unknown): string | undefined {
-  return typeof value === 'string'
-    ? value
-    : isRecord(value)
-      ? manifestText(value.name)
-      : undefined;
-}
-
-function priorClaudeInstallationOwners(
-  marketplaceId: string,
-  previousMarketplaces: readonly MarketplaceInfo[],
-  identities: ClaudeEntryIdentityLookup,
-  cacheIndex: PluginCacheIndex,
-): ReadonlyMap<string, PluginInfo | undefined> {
-  // Resolve installation owners once per scan, not for every uninstalled entry.
-  const owners = new Map<string, PluginInfo | undefined>();
-  for (const marketplace of previousMarketplaces) {
-    if (marketplace.id !== marketplaceId) continue;
-    for (const plugin of marketplace.plugins) {
-      // Uninstalled rows cannot own history or make installation ownership ambiguous.
-      if (
-        !plugin.facets.claude ||
-        (plugin.facets.claude.provenance?.sourceUrl === undefined &&
-          plugin.provenance?.sourceUrl === undefined)
-      )
-        continue;
-      const identity = resolveSourceClaudeEntryIdentity(
-        identities,
-        cacheIndex,
-        marketplaceId,
-        plugin,
-      );
-      if (identity)
-        owners.set(
-          identity.entryName,
-          owners.has(identity.entryName) ? undefined : plugin,
-        );
-    }
-  }
-  return owners;
-}
-
-async function readClaudePluginFacet(args: {
-  marketplaceId: string;
-  marketplaceInstallDir: string;
-  pluginEntry: MarketplaceManifest['plugins'][number];
-  cacheIndex: PluginCacheIndex;
-  identities: ClaudeEntryIdentityLookup;
-  priorInstallationOwners: ReadonlyMap<string, PluginInfo | undefined>;
-}): Promise<PluginProviderFacet | null> {
-  const {
-    marketplaceId,
-    marketplaceInstallDir,
-    pluginEntry,
-    cacheIndex,
-    identities,
-    priorInstallationOwners,
-  } = args;
-  if (
-    !pluginEntry ||
-    typeof pluginEntry.name !== 'string' ||
-    !pluginEntry.name
-  ) {
-    return null;
-  }
-
-  const resolvedRoot = path.resolve(marketplaceInstallDir);
-  const sourcePath =
-    typeof pluginEntry.source === 'string' ? pluginEntry.source : null;
-  const source = pluginEntry.source;
-  if (
-    source !== undefined &&
-    typeof source !== 'string' &&
-    (!isRecord(source) ||
-      (source.source !== undefined && typeof source.source !== 'string') ||
-      (source.url !== undefined && typeof source.url !== 'string'))
-  )
-    return null;
-  const externalSource =
-    isRecord(source) &&
-    (source.source === undefined || typeof source.source === 'string') &&
-    (source.url === undefined || typeof source.url === 'string')
-      ? {
-          ...source,
-          source: source.source,
-          url: source.url,
-          sha: manifestText(source.sha),
-        }
-      : undefined;
-
-  let pluginManifest: PluginManifest | null = null;
-  let pluginDir: string | null = null;
-  let cachePath: string | undefined;
-  let cachedAt: string | undefined;
-  let provenance: PluginProviderFacet['provenance'];
-  let sourceChanged: boolean | undefined;
-
-  if (sourcePath) {
-    pluginDir = path.resolve(marketplaceInstallDir, sourcePath);
-    if (!isPathInside(resolvedRoot, pluginDir)) {
-      return null;
-    }
-    pluginManifest = safeReadJson<PluginManifest>(
-      path.join(pluginDir, '.claude-plugin', 'plugin.json'),
-    );
-  } else if (typeof externalSource?.url === 'string') {
-    const binding =
-      cacheIndex.entries[cacheKey(marketplaceId, pluginEntry.name)];
-    const identity = resolveClaudeEntryIdentity(
-      identities,
-      marketplaceId,
-      { entryName: pluginEntry.name },
-      cacheIndex,
-    );
-    const entryName = identity?.bindingOwned ? identity.entryName : undefined;
-    const cached =
-      identity?.bindingOwned !== true ||
-      (binding?.provenance?.marketplaceEntryName !== undefined &&
-        binding.provenance.marketplaceEntryName !== pluginEntry.name)
-        ? undefined
-        : binding;
-    // Only an owned index wins partial publication. A slot a colliding entry
-    // holds must not undo a published catalog install.
-    const prior = cached
-      ? undefined
-      : priorInstallationOwners.get(pluginEntry.name);
-    if (cached) {
-      provenance = {
-        ...cached.provenance,
-        installedAt: cached.provenance?.installedAt ?? cached.cachedAt,
-        ...(entryName === undefined ? {} : { marketplaceEntryName: entryName }),
-        sourceUrl: stripPluginSourceCredentials(
-          cached.provenance?.sourceUrl ?? cached.sourceUrl,
-        ),
-      };
-    } else if (prior) {
-      const recorded = {
-        ...prior.provenance,
-        ...prior.facets.claude?.provenance,
-      };
-      if (recorded.sourceUrl !== undefined) {
-        provenance = {
-          ...recorded,
-          sourceUrl: stripPluginSourceCredentials(recorded.sourceUrl),
-          installedAt: recorded.installedAt ?? '',
-          ...(entryName === undefined
-            ? {}
-            : { marketplaceEntryName: entryName }),
-        };
-        const priorCopy = prior.facets.claude?.cachePath ?? prior.cachePath;
-        // The loser of a shared slot keeps its copy. It goes metadata-only, with
-        // its bytes left on disk, once the winner's marketplace removal unbinds
-        // the slot, or at once when its row recorded no source (legacy); only a
-        // copy the winner's Update retired is swept. Develop deleted those bytes
-        // when the winner took the slot. Accepted: revisit if users hit it.
-        if (
-          identity?.bindingOwned === false &&
-          priorCopy &&
-          (await fs.promises.stat(priorCopy).then(
-            (stat) => stat.isDirectory(),
-            () => false,
-          ))
-        ) {
-          pluginDir = priorCopy;
-          cachePath = priorCopy;
-          cachedAt = prior.facets.claude?.cachedAt ?? prior.cachedAt;
-          pluginManifest = safeReadJson<PluginManifest>(
-            path.join(priorCopy, '.claude-plugin', 'plugin.json'),
-          );
-        }
-      }
-    }
-    if (provenance)
-      sourceChanged =
-        matchPluginSources(
-          provenance.sourceUrl,
-          externalSource.url,
-          provenance.sourceIdentityComplete === true,
-        ) === 'different';
-    // Resolution alone verifies kept copies, so a same-source refresh cannot
-    // drop the path that later keeps a damaged copy through source drift.
-    if (cached && fs.existsSync(cached.cachePath)) {
-      pluginDir = cached.cachePath;
-      cachePath = cached.cachePath;
-      cachedAt = cached.cachedAt;
-      pluginManifest = safeReadJson<PluginManifest>(
-        path.join(pluginDir, '.claude-plugin', 'plugin.json'),
-      );
-    }
-  }
-
-  const details = pluginDir
-    ? scanPluginDetails(pluginDir, pluginManifest)
-    : undefined;
-  return {
-    provider: 'claude',
-    mode: 'native',
-    // A row without bytes keeps its entry name: an installed alias could name
-    // another entry and merge both rows.
-    name: manifestText(pluginManifest?.name) || pluginEntry.name,
-    displayName:
-      typeof pluginEntry.displayName === 'string'
-        ? pluginEntry.displayName.trim() || undefined
-        : undefined,
-    description:
-      manifestText(pluginManifest?.description) ||
-      manifestText(pluginEntry.description) ||
-      '',
-    version:
-      manifestText(pluginManifest?.version) ||
-      manifestText(pluginEntry.version) ||
-      '',
-    author:
-      manifestAuthor(pluginManifest?.author) ||
-      manifestAuthor(pluginEntry.author) ||
-      '',
-    category: manifestText(pluginEntry.category) || '',
-    homepage:
-      manifestText(pluginManifest?.homepage) ||
-      manifestText(pluginEntry.homepage) ||
-      '',
-    installLocation: pluginDir ?? '',
-    sourcePath: sourcePath || cachePath || '',
-    marketplacePath: path.join(
-      marketplaceInstallDir,
-      '.claude-plugin',
-      'marketplace.json',
-    ),
-    externalSource,
-    cachePath,
-    cachedAt,
-    provenance,
-    sourceChanged,
-    details,
-  };
-}
-
-async function scanClaudeMarketplace(input: {
-  id: string;
-  entry: KnownMarketplaceEntry | null;
-  claudeEntryIdentities?: ClaudeEntryIdentityLookup;
-  catalog?: AnyPluginsCache | null;
-}): Promise<{
-  facets: PluginProviderFacet[];
-  status: MarketplaceProviderStatus;
-  name?: string;
-  description?: string;
-  ownerName?: string;
-  sourceUrl?: string;
-  installLocation?: string;
-  lastUpdated?: string;
-}> {
-  const { id, entry } = input;
-  if (!entry?.installLocation || !fs.existsSync(entry.installLocation)) {
-    return {
-      facets: [],
-      status: providerStatus('claude', {
-        accepted: false,
-        error: entry
-          ? 'Claude marketplace install location is missing.'
-          : undefined,
-      }),
-    };
-  }
-
-  const manifestPath = path.join(
-    entry.installLocation,
-    '.claude-plugin',
-    'marketplace.json',
-  );
-  const manifest = await readRegisteredClaudeMarketplaceManifest(manifestPath);
-  if (!manifest || !Array.isArray(manifest.plugins)) {
-    return {
-      facets: [],
-      status: providerStatus('claude', {
-        accepted: true,
-        pluginCount: 0,
-        marketplacePath: manifestPath,
-        installLocation: entry.installLocation,
-        error: 'No Claude plugins were detected.',
-      }),
-      sourceUrl: knownMarketplaceSourceUrl(entry),
-      installLocation: entry.installLocation,
-      lastUpdated: manifestText(entry.lastUpdated),
-    };
-  }
-
-  const catalog =
-    input.catalog === undefined ? await readCacheAsync() : input.catalog;
-  const identities = indexClaudeEntryIdentities([
-    ...(
-      input.claudeEntryIdentities ?? (await readClaudeEntryIdentities(catalog))
-    ).entries,
-    ...claudeManifestIdentities(id, manifest),
-  ]);
-  const cacheIndex = await readCacheIndex(identities, catalog);
-  const priorInstallationOwners = priorClaudeInstallationOwners(
-    id,
-    catalog?.version === 2 ? catalog.marketplaces : [],
-    identities,
-    cacheIndex,
-  );
-  const facets = (
-    await mapWithConcurrency(
-      manifest.plugins,
-      MARKETPLACE_REFRESH_CONCURRENCY,
-      (pluginEntry) =>
-        readClaudePluginFacet({
-          marketplaceId: id,
-          marketplaceInstallDir: entry.installLocation,
-          pluginEntry,
-          cacheIndex,
-          identities,
-          priorInstallationOwners,
-        }),
-    )
-  ).filter((facet): facet is PluginProviderFacet => facet !== null);
-
-  return {
-    facets,
-    status: providerStatus('claude', {
-      accepted: true,
-      pluginCount: facets.length,
-      marketplaceName: manifestText(manifest.name) || id,
-      marketplacePath: manifestPath,
-      installLocation: entry.installLocation,
-      error:
-        facets.length === 0 ? 'No Claude plugins were detected.' : undefined,
-    }),
-    name: manifestText(manifest.name) || id,
-    description: manifestText(manifest.description) || '',
-    ownerName: manifestText(manifest.owner?.name)?.trim() || undefined,
-    sourceUrl: knownMarketplaceSourceUrl(entry),
-    installLocation: entry.installLocation,
-    lastUpdated: manifestText(entry.lastUpdated),
-  };
 }
 
 function pluginMetadataFromSummary(summary: PluginSummary | undefined): {
@@ -2715,227 +2543,6 @@ function pluginMetadataFromSummary(summary: PluginSummary | undefined): {
     homepage: manifestText(summary?.interface?.websiteUrl) ?? '',
     logoUrl: manifestText(summary?.interface?.logoUrl) ?? undefined,
   };
-}
-
-interface CodexMarketplaceManifestPluginEntry {
-  name?: string;
-  source?: { source?: string; path?: string } | string;
-  category?: string;
-}
-
-interface CodexMarketplaceManifest {
-  name?: string;
-  interface?: { displayName?: string };
-  plugins?: CodexMarketplaceManifestPluginEntry[];
-}
-
-function readCodexLocalPluginFacet(args: {
-  marketplaceRoot: string;
-  marketplacePath: string;
-  pluginEntry: CodexMarketplaceManifestPluginEntry;
-}): PluginProviderFacet | null {
-  const { marketplaceRoot, marketplacePath, pluginEntry } = args;
-  if (!pluginEntry) return null;
-  const sourcePath =
-    typeof pluginEntry.source === 'string'
-      ? pluginEntry.source
-      : pluginEntry.source?.source === 'local'
-        ? pluginEntry.source.path
-        : undefined;
-  if (
-    typeof pluginEntry.name !== 'string' ||
-    !pluginEntry.name ||
-    typeof sourcePath !== 'string' ||
-    !sourcePath
-  ) {
-    return null;
-  }
-  const pluginRoot = path.resolve(marketplaceRoot, sourcePath);
-  if (!isPathInside(marketplaceRoot, pluginRoot)) {
-    return null;
-  }
-  const manifest = safeReadJson<PluginManifest & Record<string, unknown>>(
-    path.join(pluginRoot, '.codex-plugin', 'plugin.json'),
-  );
-  if (!manifest) {
-    return null;
-  }
-  const details = scanPluginDetails(pluginRoot, manifest, {
-    manifestKind: 'codex',
-  });
-  return {
-    provider: 'codex',
-    mode: 'native',
-    name: typeof manifest.name === 'string' ? manifest.name : pluginEntry.name,
-    displayName:
-      typeof manifest.interface === 'object' &&
-      manifest.interface !== null &&
-      'displayName' in manifest.interface &&
-      typeof manifest.interface.displayName === 'string'
-        ? manifest.interface.displayName
-        : undefined,
-    description:
-      (typeof manifest.description === 'string' ? manifest.description : '') ||
-      '',
-    version:
-      (typeof manifest.version === 'string' ? manifest.version : '') || '',
-    author: manifestAuthor(manifest.author) ?? '',
-    category: manifestText(pluginEntry.category) ?? '',
-    homepage:
-      (typeof manifest.homepage === 'string' ? manifest.homepage : '') || '',
-    installLocation: pluginRoot,
-    sourcePath: pluginRoot,
-    marketplacePath,
-    details,
-  };
-}
-
-function scanBundledCodexMarketplace(
-  manifest: CodexMarketplaceManifest | null = safeReadJson<CodexMarketplaceManifest>(
-    getBundledCodexPluginMarketplaceManifestPath(),
-  ),
-): {
-  facets: PluginProviderFacet[];
-  status: MarketplaceProviderStatus;
-  name?: string;
-} {
-  const manifestPath = getBundledCodexPluginMarketplaceManifestPath();
-  if (!manifest || !Array.isArray(manifest.plugins)) {
-    return {
-      facets: [],
-      status: providerStatus('codex', {
-        accepted: false,
-        marketplaceName: getBuiltInProviderMarketplaceName(),
-        marketplacePath: manifestPath,
-        installLocation: getBundledPluginsDir(),
-        error: fs.existsSync(manifestPath)
-          ? 'No Codex plugins were detected.'
-          : undefined,
-      }),
-    };
-  }
-
-  const facets = manifest.plugins
-    .map((pluginEntry) =>
-      readCodexLocalPluginFacet({
-        marketplaceRoot: getBundledPluginsDir(),
-        marketplacePath: manifestPath,
-        pluginEntry,
-      }),
-    )
-    .filter((facet): facet is PluginProviderFacet => facet !== null);
-
-  return {
-    facets,
-    name:
-      manifestText(manifest.interface?.displayName) ??
-      manifestText(manifest.name),
-    status: providerStatus('codex', {
-      accepted: true,
-      pluginCount: facets.length,
-      marketplaceName:
-        manifestText(manifest.name) ?? getBuiltInProviderMarketplaceName(),
-      marketplacePath: manifestPath,
-      installLocation: getBundledPluginsDir(),
-      error:
-        facets.length === 0 ? 'No Codex plugins were detected.' : undefined,
-    }),
-  };
-}
-
-function readClaudeBuiltInPluginInstallStatus(
-  pluginName: string,
-  version?: string,
-  marketplaceName: string = getBuiltInProviderMarketplaceName(),
-): BuiltInProviderInstallStatus {
-  const key = `${pluginName}@${marketplaceName}`;
-  try {
-    const installedPluginsPath = getClaudeInstalledPluginsPath();
-    const installedPlugins = safeReadJson<unknown>(installedPluginsPath);
-    if (installedPlugins === null && fs.existsSync(installedPluginsPath)) {
-      // The file is there but could not be read or parsed: the install state
-      // is unknown, which is not the same as "not installed".
-      return {
-        available: true,
-        installed: false,
-        version,
-        error: `Could not read ${installedPluginsPath}.`,
-      };
-    }
-    // Parse the file with the helpers and user-scope rule chats use when they
-    // inherit Claude plugins without a project.
-    const entry = claudeInstalledPluginsMap(installedPlugins)?.[key];
-    const entries = Array.isArray(entry) ? entry : entry ? [entry] : [];
-    for (const candidate of entries) {
-      // Installs here are user-scoped; a project or local install belongs to
-      // one repository and does not make the plugin available everywhere.
-      if (!isRecord(candidate) || !isUserScopedInstall(candidate)) {
-        continue;
-      }
-      const installPath = installPathOf(candidate);
-      if (installPath === undefined || !isPluginInstallRoot(installPath)) {
-        continue;
-      }
-      const settingsPath = getClaudeSettingsPath();
-      const settings = safeReadJson<{
-        enabledPlugins?: Record<string, boolean>;
-      }>(settingsPath);
-      if (settings === null && fs.existsSync(settingsPath)) {
-        // The settings file is there but could not be read or parsed, so
-        // whether the user turned the plugin off is unknown: a failed read,
-        // not "on".
-        return {
-          available: true,
-          installed: true,
-          version,
-          installPath,
-          error: `Could not read ${settingsPath}.`,
-        };
-      }
-      return {
-        available: true,
-        installed: true,
-        enabled: settings?.enabledPlugins?.[key] !== false,
-        version,
-        installPath,
-      };
-    }
-  } catch (error) {
-    return {
-      available: true,
-      installed: false,
-      version,
-      error: errorMessage(error),
-    };
-  }
-  return { available: true, installed: false, version };
-}
-
-/** The on-disk root of a marketplace Canopy manages, by its provider name. */
-function managedMarketplaceRootForName(
-  marketplaceName: string,
-): string | undefined {
-  if (marketplaceName === getBuiltInProviderMarketplaceName())
-    return path.resolve(getBundledPluginsDir());
-  if (marketplaceName === getCuratedPluginMarketplaceName())
-    return path.resolve(getCuratedPluginsMarketplaceDir());
-  return undefined;
-}
-
-/**
- * Why Codex could not load the managed marketplace `marketplaceName`, when
- * `plugin/list` reports a load error under its root; `undefined` when it
- * loaded, or when the failures belong to other marketplaces.
- */
-function managedMarketplaceLoadError(
-  list: CodexPluginList,
-  marketplaceName: string,
-): string | undefined {
-  const root = managedMarketplaceRootForName(marketplaceName);
-  if (root === undefined) return undefined;
-  return list.marketplaceLoadErrors.find((failure) =>
-    isPathInside(root, failure.marketplacePath),
-  )?.message;
 }
 
 type CodexListingStatus = NonNullable<PluginInfo['globalInstallStatus']>;
@@ -2993,141 +2600,6 @@ function codexStatusFromListing(
       : {}),
     ...(version ? { version } : {}),
   };
-}
-
-async function readCodexBuiltInPluginInstallStatus(
-  pluginName: string,
-  version?: string,
-  pluginListResult?: CodexPluginListResult,
-  marketplaceName: string = getBuiltInProviderMarketplaceName(),
-): Promise<BuiltInProviderInstallStatus> {
-  try {
-    const listResult =
-      pluginListResult ??
-      ({
-        success: true,
-        data: await listCodexPlugins(),
-      } satisfies CodexPluginListResult);
-    if (!listResult.success) {
-      return {
-        available: true,
-        installed: false,
-        version,
-        error: listResult.error,
-      };
-    }
-    const list = listResult.data;
-    if (marketplaceName === getCuratedPluginMarketplaceName()) {
-      const error = managedMarketplaceLoadError(list, marketplaceName);
-      if (error) return { available: true, installed: false, version, error };
-    }
-    const marketplace = list.marketplaces.find(
-      (entry) => entry.name === marketplaceName,
-    );
-    if (marketplace === undefined) {
-      // A marketplace Codex failed to load is missing from the list, which
-      // would read as "not installed" for every plugin in it.
-      const loadError = managedMarketplaceLoadError(list, marketplaceName);
-      if (loadError !== undefined) {
-        return { available: true, installed: false, version, error: loadError };
-      }
-    }
-    const summary = marketplace?.plugins.find(
-      (entry) => entry.name.toLowerCase() === pluginName.toLowerCase(),
-    );
-    // First install registers Codex. Absence without a load error is known
-    // uninstalled; an existing marketplace omitting this plugin is incomplete.
-    if (
-      marketplaceName === getCuratedPluginMarketplaceName() &&
-      marketplace &&
-      !summary
-    ) {
-      return {
-        available: true,
-        installed: false,
-        version,
-        error: 'Incomplete curated Codex plugin listing.',
-      };
-    }
-    return {
-      available: true,
-      installed: summary?.installed === true,
-      enabled:
-        typeof summary?.enabled === 'boolean' ? summary.enabled : undefined,
-      version: manifestText(version) ?? manifestText(summary?.localVersion),
-    };
-  } catch (error) {
-    return {
-      available: true,
-      installed: false,
-      version,
-      error: errorMessage(error),
-    };
-  }
-}
-
-async function readBuiltInPluginInstallStatus(
-  plugin: PluginInfo,
-  codexPluginListResult?: CodexPluginListResult,
-  marketplaceName: string = getBuiltInProviderMarketplaceName(),
-): Promise<BuiltInPluginInstallStatus> {
-  const status: BuiltInPluginInstallStatus = { checkedAt: nowIso() };
-  if (plugin.facets.claude) {
-    status.claude = readClaudeBuiltInPluginInstallStatus(
-      plugin.facets.claude.name,
-      plugin.facets.claude.version,
-      marketplaceName,
-    );
-  } else {
-    status.claude = { available: false, installed: false };
-  }
-  if (plugin.facets.codex) {
-    status.codex = await readCodexBuiltInPluginInstallStatus(
-      plugin.facets.codex.name,
-      plugin.facets.codex.version,
-      codexPluginListResult,
-      marketplaceName,
-    );
-  } else {
-    status.codex = { available: false, installed: false };
-  }
-  return status;
-}
-
-/**
- * Populates `globalInstallStatus` for the plugins of a locally managed
- * marketplace (built-in or curated), sharing one `listCodexPlugins()` call
- * across every plugin that has a Codex facet.
- */
-async function withManagedPluginInstallStatus(
-  plugins: PluginInfo[],
-  marketplaceName: string,
-): Promise<PluginInfo[]> {
-  const codexPluginListResult: CodexPluginListResult | undefined = plugins.some(
-    (plugin) => plugin.facets.codex,
-  )
-    ? await listCodexPlugins()
-        .then((data) => ({ success: true as const, data }))
-        .catch((error) => ({
-          success: false as const,
-          error: errorMessage(error),
-        }))
-    : undefined;
-  const pluginsWithStatus: PluginInfo[] = [];
-  for (const plugin of plugins) {
-    pluginsWithStatus.push({
-      ...plugin,
-      globalInstallStatus: await readBuiltInPluginInstallStatus(
-        plugin,
-        codexPluginListResult,
-        marketplaceName,
-      ),
-    });
-  }
-  if (marketplaceName === getCuratedPluginMarketplaceName()) {
-    await resolveCuratedActiveRoots(pluginsWithStatus, codexPluginListResult);
-  }
-  return carryOverBuiltInPluginInstallErrors(pluginsWithStatus);
 }
 
 /** Claude reports readFromFolder; Codex executes its installed cache copy.
@@ -3252,7 +2724,7 @@ async function readCuratedClaudeListings(): Promise<unknown[]> {
 async function refreshLegacyCuratedClaudeCopies(): Promise<void> {
   const rows = await readCuratedClaudeListings();
   const marketplaceName = getCuratedPluginMarketplaceName();
-  const manifest = await readClaudeMarketplaceManifest(
+  const manifest = await builtInScan.readClaudeMarketplaceManifest(
     path.join(
       getCuratedPluginsMarketplaceDir(),
       '.claude-plugin',
@@ -3288,88 +2760,25 @@ async function refreshLegacyCuratedClaudeCopies(): Promise<void> {
   }
 }
 
-const BUILT_IN_INSTALL_PROVIDERS: readonly PluginProvider[] = [
-  'claude',
-  'codex',
-];
+/** One unresolved plugin's share of a row's diagnostic. */
+const UNRESOLVED_DIAGNOSTIC_MAX = 1024;
 
-/**
- * A failed install stays on the plugin's cached status until an install into
- * that provider succeeds. A scan rebuilds every status from the provider
- * apps, which know nothing of the attempt, so the recorded failure is carried
- * over from the cache while the plugin remains uninstalled there.
- */
-async function carryOverBuiltInPluginInstallErrors(
-  plugins: PluginInfo[],
-): Promise<PluginInfo[]> {
-  const cache = await readCacheAsync();
-  if (cache?.version !== 2) return plugins;
-  const previous = new Map<string, BuiltInPluginInstallStatus>();
-  for (const marketplace of cache.marketplaces) {
-    for (const plugin of marketplace.plugins) {
-      if (plugin.globalInstallStatus)
-        previous.set(
-          `${plugin.marketplaceId}\n${plugin.name}`,
-          plugin.globalInstallStatus,
-        );
-    }
-  }
-  return plugins.map((plugin) => {
-    const before = previous.get(`${plugin.marketplaceId}\n${plugin.name}`);
-    const status = plugin.globalInstallStatus;
-    if (!before || !status) return plugin;
-    let changed = false;
-    const next: BuiltInPluginInstallStatus = { ...status };
-    for (const provider of BUILT_IN_INSTALL_PROVIDERS) {
-      const current = status[provider];
-      const prior = before[provider];
-      if (
-        isCuratedPluginMarketplaceId(plugin.marketplaceId) &&
-        current?.error &&
-        prior?.installed
-      ) {
-        next[provider] = { ...prior, error: current.error };
-        changed = true;
-        continue;
-      }
-      const installError = before[provider]?.installError;
-      if (
-        installError === undefined ||
-        !current ||
-        current.installed ||
-        current.installError !== undefined
-      )
-        continue;
-      next[provider] = { ...current, installError };
-      changed = true;
-    }
-    return changed ? { ...plugin, globalInstallStatus: next } : plugin;
-  });
-}
-
-async function scanCodexMarketplace(input: {
+async function codexScanFacts(input: {
   marketplaceName?: string;
   installedRoot?: string;
   listedMarketplace?: PluginMarketplaceEntry;
   addResult?: CodexMarketplaceOperationResult;
   listingStatus?: { checkedAt: string; statuses: CodexListingStatuses };
 }): Promise<{
-  facets: PluginProviderFacet[];
-  status: MarketplaceProviderStatus;
-  name?: string;
-  description?: string;
-  installLocation?: string;
+  facts: MarketplaceScanRow['codex'];
+  listingStatus?: typeof input.listingStatus;
 }> {
   const { marketplaceName, installedRoot, addResult } = input;
   let accepted = addResult ? addResult.accepted : true;
   const name = addResult?.marketplaceName ?? marketplaceName;
   if (!name) {
     return {
-      facets: [],
-      status: providerStatus('codex', {
-        accepted: false,
-        error: addResult?.error,
-      }),
+      facts: { locations: [], accepted: false, error: addResult?.error },
     };
   }
 
@@ -3382,15 +2791,15 @@ async function scanCodexMarketplace(input: {
     }
   } catch (error) {
     return {
-      facets: [],
-      status: providerStatus('codex', {
+      facts: {
+        locations: [],
         accepted: false,
         marketplaceName: name,
         error: errorMessage(error),
         structurallyInvalidAtRevision:
           addResult?.structurallyInvalidAtRevision ??
           addResult?.structuralRevisionFallback,
-      }),
+      },
     };
   }
 
@@ -3402,8 +2811,8 @@ async function scanCodexMarketplace(input: {
     });
   } catch (error) {
     return {
-      facets: [],
-      status: providerStatus('codex', {
+      facts: {
+        locations: [],
         accepted,
         marketplaceName: name,
         marketplacePath: marketplaceEntry?.path ?? undefined,
@@ -3412,7 +2821,7 @@ async function scanCodexMarketplace(input: {
         structurallyInvalidAtRevision:
           addResult?.structurallyInvalidAtRevision ??
           addResult?.structuralRevisionFallback,
-      }),
+      },
     };
   }
 
@@ -3432,65 +2841,26 @@ async function scanCodexMarketplace(input: {
       summaryByName.set(summary.name.toLowerCase(), summary);
   }
 
-  const facets = accepted
-    ? resolved.locations.map<PluginProviderFacet>((location) => {
-        const manifestPath = path.join(
-          location.installRoot,
-          '.codex-plugin',
-          'plugin.json',
-        );
-        const manifest = safeReadJson<PluginManifest & Record<string, unknown>>(
-          manifestPath,
-        );
-        const summary = summaryByName.get(location.pluginName.toLowerCase());
-        const metadata = pluginMetadataFromSummary(summary);
-        const details = scanPluginDetails(location.installRoot, manifest, {
-          manifestKind: 'codex',
-        });
-        const facet: PluginProviderFacet = {
-          provider: 'codex',
-          mode: 'native',
-          name:
-            typeof manifest?.name === 'string'
-              ? manifest.name
-              : location.pluginName,
-          displayName: metadata.displayName,
-          description:
-            (typeof manifest?.description === 'string'
-              ? manifest.description
-              : '') || metadata.description,
-          version:
-            (typeof manifest?.version === 'string' ? manifest.version : '') ||
-            manifestText(summary?.localVersion) ||
-            '',
-          author: (manifestAuthor(manifest?.author) ?? '') || metadata.author,
-          category: metadata.category,
-          homepage:
-            (typeof manifest?.homepage === 'string' ? manifest.homepage : '') ||
-            metadata.homepage,
-          logoUrl: metadata.logoUrl,
-          installLocation: location.installRoot,
-          sourcePath: location.installRoot,
-          marketplacePath: marketplaceEntry?.path ?? undefined,
-          details,
+  const locations = accepted
+    ? resolved.locations.map(({ pluginName, installRoot }) => {
+        const summary = summaryByName.get(pluginName.toLowerCase());
+        return {
+          pluginName,
+          installRoot,
+          ...pluginMetadataFromSummary(summary),
+          version: manifestText(summary?.localVersion),
         };
-        if (listingStatus && input.listedMarketplace) {
-          const codex = codexStatusFromListing(
-            input.listedMarketplace,
-            location.pluginName,
-          );
-          if (codex)
-            listingStatus.statuses.set(facet, {
-              codex,
-              checkedAt: listingStatus.checkedAt,
-            });
-        }
-        return facet;
       })
     : [];
 
+  // Each entry is cut on its own so one long reason can't crowd out the
+  // rest; the scan bounds the joined text to the wire limit.
   const unresolvedMessages = resolved.unresolved.map(
-    (entry) => `${entry.pluginName}: ${entry.reason}`,
+    (entry) =>
+      boundScanDiagnostic(
+        `${entry.pluginName}: ${entry.reason}`,
+        UNRESOLVED_DIAGNOSTIC_MAX,
+      ) ?? '',
   );
   const operationError =
     addResult?.alreadySatisfied && !addResult.structurallyInvalidAtRevision
@@ -3499,7 +2869,7 @@ async function scanCodexMarketplace(input: {
   const structuralError =
     unresolvedMessages.join('; ') ||
     operationError ||
-    (facets.length === 0 ? 'No Codex plugins were detected.' : undefined);
+    (locations.length === 0 ? 'No Codex plugins were detected.' : undefined);
   // Classify PER ENTRY, never over the joined reason string. `structuralError`
   // is `unresolvedMessages.join('; ')` and the structural check is a `.test()`
   // that matches anywhere in it, which is wrong in two distinct ways:
@@ -3541,7 +2911,7 @@ async function scanCodexMarketplace(input: {
         isStructuralCodexMarketplaceFailure(structuralError);
   let structurallyInvalidAtRevision = addResult?.structurallyInvalidAtRevision;
   if (
-    // `facets` is NOT evidence of absence on its own - it is zeroed by
+    // The filtered location count is not evidence of absence on its own - it is zeroed by
     // `accepted` above, which reflects the add/upgrade operation rather than
     // the marketplace's contents. `upgradeCodexMarketplace` returns
     // `{ accepted: false, error: undefined }` whenever `marketplace/upgrade`
@@ -3550,7 +2920,7 @@ async function scanCodexMarketplace(input: {
     // sitting in `resolved.locations`. Deregistration mutates Codex's own
     // state, so it requires POSITIVE evidence that the scan found no Codex
     // plugin locations at all.
-    facets.length === 0 &&
+    locations.length === 0 &&
     resolved.locations.length === 0 &&
     !structurallyInvalidAtRevision &&
     structuralUnresolvedVerdict
@@ -3581,28 +2951,28 @@ async function scanCodexMarketplace(input: {
       }
     }
   }
-  if (facets.length === 0 && !structurallyInvalidAtRevision) {
+  if (locations.length === 0 && !structurallyInvalidAtRevision) {
     structurallyInvalidAtRevision = addResult?.structuralRevisionFallback;
   }
+
   return {
-    facets,
-    status: providerStatus('codex', {
+    listingStatus,
+    facts: {
+      locations,
       accepted,
-      pluginCount: facets.length,
       marketplaceName: name,
       marketplacePath: marketplaceEntry?.path ?? undefined,
       installLocation: addResult?.installedRoot ?? installedRoot,
       error:
-        facets.length === 0
+        locations.length === 0
           ? structuralError
           : unresolvedMessages.length > 0
             ? unresolvedMessages.join('; ')
             : operationError,
       structurallyInvalidAtRevision:
-        facets.length === 0 ? structurallyInvalidAtRevision : undefined,
-    }),
-    name: manifestText(marketplaceEntry?.interface?.displayName) ?? name,
-    installLocation: addResult?.installedRoot ?? installedRoot,
+        locations.length === 0 ? structurallyInvalidAtRevision : undefined,
+      name: manifestText(marketplaceEntry?.interface?.displayName) ?? name,
+    },
   };
 }
 
@@ -3665,7 +3035,7 @@ async function scanBuiltInMarketplace(
     const generation = builtInScanGeneration;
     const observation = observePluginCatalog();
     const current = currentManagedScanSnapshot(snapshot);
-    const marketplace = await scanBuiltInMarketplaceUncached(
+    const marketplace = await builtInScan.scanBuiltInMarketplaceUncached(
       current?.claudeEntryIdentities,
       current?.catalog,
     );
@@ -3681,102 +3051,6 @@ async function scanBuiltInMarketplace(
     };
     return structuredClone(marketplace);
   }
-}
-
-async function scanBuiltInMarketplaceUncached(
-  claudeEntryIdentities?: ClaudeEntryIdentityLookup,
-  knownCatalog?: AnyPluginsCache | null,
-): Promise<MarketplaceInfo | null> {
-  const claudeManifestPath = getBundledClaudePluginMarketplaceManifestPath();
-  const [claudeManifest, codexManifest] = await Promise.all([
-    readClaudeMarketplaceManifest(claudeManifestPath),
-    readCodexMarketplaceManifest(
-      getBundledCodexPluginMarketplaceManifestPath(),
-    ),
-  ]);
-  const catalog =
-    knownCatalog === undefined ? await readCacheAsync() : knownCatalog;
-  const identities = indexClaudeEntryIdentities([
-    ...(claudeEntryIdentities ?? (await readClaudeEntryIdentities(catalog)))
-      .entries,
-    ...claudeManifestIdentities(BUILTIN_PLUGIN_MARKETPLACE_ID, claudeManifest),
-  ]);
-  const cacheIndex = await readCacheIndex(identities, catalog);
-  const hasClaudeManifest = !!claudeManifest;
-  const hasCodexManifest = !!codexManifest;
-  if (!hasClaudeManifest && !hasCodexManifest) {
-    return null;
-  }
-  const priorInstallationOwners = priorClaudeInstallationOwners(
-    BUILTIN_PLUGIN_MARKETPLACE_ID,
-    catalog?.version === 2 ? catalog.marketplaces : [],
-    identities,
-    cacheIndex,
-  );
-  const claudeFacets =
-    claudeManifest && Array.isArray(claudeManifest.plugins)
-      ? (
-          await mapWithConcurrency(
-            claudeManifest.plugins,
-            MARKETPLACE_REFRESH_CONCURRENCY,
-            (pluginEntry) =>
-              readClaudePluginFacet({
-                marketplaceId: BUILTIN_PLUGIN_MARKETPLACE_ID,
-                marketplaceInstallDir: getBundledPluginsDir(),
-                pluginEntry,
-                cacheIndex,
-                identities,
-                priorInstallationOwners,
-              }),
-          )
-        ).filter((facet): facet is PluginProviderFacet => facet !== null)
-      : [];
-  const claudeStatus = providerStatus('claude', {
-    accepted: hasClaudeManifest,
-    pluginCount: claudeFacets.length,
-    marketplaceName:
-      manifestText(claudeManifest?.name) ?? getBuiltInProviderMarketplaceName(),
-    marketplacePath: claudeManifestPath,
-    installLocation: getBundledPluginsDir(),
-    error:
-      hasClaudeManifest && claudeFacets.length === 0
-        ? 'No Claude plugins were detected.'
-        : undefined,
-  });
-  const codex = scanBundledCodexMarketplace(codexManifest);
-  const plugins = mergeProviderPluginFacets({
-    marketplaceId: BUILTIN_PLUGIN_MARKETPLACE_ID,
-    claudePlugins: claudeFacets,
-    codexPlugins: codex.facets,
-  });
-  const pluginsWithStatus: PluginInfo[] = (
-    await withManagedPluginInstallStatus(
-      plugins,
-      getBuiltInProviderMarketplaceName(),
-    )
-  ).map((plugin) => ({ ...plugin, builtIn: true }));
-  const validProviders: PluginProvider[] = [
-    ...(claudeStatus.state === 'valid' ? (['claude'] as const) : []),
-    ...(codex.status.state === 'valid' ? (['codex'] as const) : []),
-  ];
-  return {
-    id: BUILTIN_PLUGIN_MARKETPLACE_ID,
-    name: getBuiltInMarketplaceDisplayName(),
-    description: `Built-in plugins bundled with ${BRAND.displayName}.`,
-    sourceType: 'builtin',
-    sourceUrl: BUILTIN_PLUGIN_MARKETPLACE_SOURCE_URL,
-    installLocation: getBundledPluginsDir(),
-    lastUpdated: nowIso(),
-    builtIn: true,
-    removable: false,
-    pluginCount: pluginsWithStatus.length,
-    plugins: pluginsWithStatus,
-    providerStatus: {
-      claude: claudeStatus,
-      codex: codex.status,
-    },
-    validProviders,
-  };
 }
 
 async function mergeBuiltInMarketplace(
@@ -3839,7 +3113,7 @@ const curatedMarketplaceScanDeps: CuratedMarketplaceScanDeps = {
   readCodexFacets: ({ marketplaceRoot, marketplacePath, pluginEntries }) =>
     pluginEntries
       .map((pluginEntry) =>
-        readCodexLocalPluginFacet({
+        builtInScan.readCodexLocalPluginFacet({
           marketplaceRoot,
           marketplacePath,
           pluginEntry,
@@ -3849,7 +3123,7 @@ const curatedMarketplaceScanDeps: CuratedMarketplaceScanDeps = {
   mergeProviderPluginFacets,
   providerStatus,
   readInstallStatuses: ({ plugins, marketplaceName }) =>
-    withManagedPluginInstallStatus(plugins, marketplaceName),
+    builtInScan.withManagedPluginInstallStatus(plugins, marketplaceName),
 };
 
 /**
@@ -3990,69 +3264,22 @@ function resolveManagedMarketplaceTarget(
   return null;
 }
 
-export function mergeProviderPluginFacets(input: {
-  marketplaceId: string;
-  claudePlugins: PluginProviderFacet[];
-  codexPlugins: PluginProviderFacet[];
-}): PluginInfo[] {
-  const byName = new Map<
-    string,
-    { claude?: PluginProviderFacet; codex?: PluginProviderFacet }
-  >();
-  for (const facet of input.claudePlugins) {
-    const key = facet.name.toLowerCase();
-    byName.set(key, { ...byName.get(key), claude: facet });
-  }
-  for (const facet of input.codexPlugins) {
-    const key = facet.name.toLowerCase();
-    byName.set(key, { ...byName.get(key), codex: facet });
-  }
+export { mergeProviderPluginFacets };
 
-  return Array.from(byName.values())
-    .map((facets) => {
-      const canonical = facets.claude ?? facets.codex;
-      const codexSupport = facets.codex
-        ? 'native'
-        : facets.claude
-          ? 'compat'
-          : 'none';
-      const plugin: PluginInfo = {
-        name: canonical?.name ?? '',
-        displayName:
-          facets.codex?.displayName ?? facets.claude?.displayName ?? undefined,
-        description:
-          facets.claude?.description ?? facets.codex?.description ?? '',
-        version: facets.claude?.version ?? facets.codex?.version ?? '',
-        author: facets.claude?.author ?? facets.codex?.author ?? '',
-        category: facets.claude?.category ?? facets.codex?.category ?? '',
-        homepage: facets.claude?.homepage ?? facets.codex?.homepage ?? '',
-        logoUrl: facets.codex?.logoUrl ?? facets.claude?.logoUrl,
-        sourcePath: canonical?.sourcePath ?? '',
-        marketplaceId: input.marketplaceId,
-        details: facets.claude?.details ?? facets.codex?.details,
-        externalSource:
-          facets.claude?.externalSource ?? facets.codex?.externalSource,
-        cachePath: facets.claude?.cachePath ?? facets.codex?.cachePath,
-        cachedAt: facets.claude?.cachedAt ?? facets.codex?.cachedAt,
-        provenance: facets.claude?.provenance ?? facets.codex?.provenance,
-        sourceChanged:
-          facets.claude?.sourceChanged ?? facets.codex?.sourceChanged,
-        providerSupport: {
-          claude: facets.claude ? 'native' : 'none',
-          codex: codexSupport,
-        },
-        facets: {
-          claude: facets.claude,
-          codex: facets.codex,
-        },
-      };
-      return plugin;
-    })
-    .filter((plugin) => plugin.name)
-    .sort((left, right) => left.name.localeCompare(right.name));
+function registration(
+  id: string,
+  entry: KnownMarketplaceEntry,
+): MarketplaceScanRequest['known'][number] {
+  return {
+    id,
+    sourceUrl: knownMarketplaceSourceUrl(entry),
+    sourceType: knownMarketplaceSourceType(entry),
+    installLocation: entry.installLocation,
+    lastUpdated: manifestText(entry.lastUpdated),
+  };
 }
 
-async function assembleMarketplace(input: {
+interface ProviderScanInput {
   id: string;
   sourceUrl: string;
   sourceType?: string;
@@ -4063,70 +3290,89 @@ async function assembleMarketplace(input: {
   codexListingStatus?: { checkedAt: string; statuses: CodexListingStatuses };
   codexAddResult?: CodexMarketplaceOperationResult;
   claudeResult?: ClaudeMarketplaceOperationResult;
-  claudeEntryIdentities?: ClaudeEntryIdentityLookup;
-  catalog?: AnyPluginsCache | null;
-}): Promise<MarketplaceInfo> {
-  const claude = await scanClaudeMarketplace({
-    id: input.id,
-    entry: input.knownEntry,
-    claudeEntryIdentities: input.claudeEntryIdentities,
-    catalog: input.catalog,
-  });
-  const codex = await scanCodexMarketplace({
-    marketplaceName:
-      input.codexAddResult?.marketplaceName ?? input.codexMarketplaceName,
-    installedRoot:
-      input.codexAddResult?.installedRoot ?? input.codexInstalledRoot,
-    listedMarketplace: input.codexListedMarketplace,
-    addResult: input.codexAddResult,
-    listingStatus: input.codexListingStatus,
-  });
-  if (input.claudeResult && !input.claudeResult.accepted) {
-    claude.status = providerStatus('claude', {
-      ...claude.status,
-      accepted: false,
-      pluginCount: 0,
-      error: input.claudeResult.error ?? claude.status.error,
-    });
-    claude.facets = [];
-  }
-  const plugins = mergeProviderPluginFacets({
-    marketplaceId: input.id,
-    claudePlugins: claude.facets,
-    codexPlugins: codex.facets,
-  });
-  const validProviders: PluginProvider[] = [
-    ...(claude.status.state === 'valid' ? (['claude'] as const) : []),
-    ...(codex.status.state === 'valid' ? (['codex'] as const) : []),
-  ];
-  const installLocation =
-    claude.installLocation ??
-    codex.installLocation ??
-    input.codexInstalledRoot ??
-    input.knownEntry?.installLocation ??
-    '';
-  return {
-    id: input.id,
-    name: claude.name ?? codex.name ?? input.id,
-    description: claude.description ?? codex.description ?? '',
-    ...(claude.ownerName ? { ownerName: claude.ownerName } : {}),
-    sourceType:
-      input.sourceType ??
-      knownMarketplaceSourceType(input.knownEntry) ??
-      'github',
-    sourceUrl: claude.sourceUrl
-      ? claude.sourceUrl
-      : marketplaceInfoSourceUrl(input.sourceUrl, input.sourceType),
-    installLocation,
-    lastUpdated: claude.lastUpdated ?? nowIso(),
-    pluginCount: plugins.length,
-    plugins,
-    providerStatus: {
-      claude: claude.status,
-      codex: codex.status,
+}
+
+async function assembleProviderRows(
+  inputs: ProviderScanInput[],
+  known: KnownMarketplacesFile,
+): Promise<MarketplaceInfo[]> {
+  const outcomes = await mapWithConcurrency(
+    inputs,
+    MARKETPLACE_REFRESH_CONCURRENCY,
+    async (input) => {
+      const codex = await codexScanFacts({
+        marketplaceName:
+          input.codexAddResult?.marketplaceName ?? input.codexMarketplaceName,
+        installedRoot:
+          input.codexAddResult?.installedRoot ?? input.codexInstalledRoot,
+        listedMarketplace: input.codexListedMarketplace,
+        addResult: input.codexAddResult,
+        listingStatus: input.codexListingStatus,
+      });
+
+      const row: MarketplaceScanRow = {
+        id: input.id,
+        sourceUrl: input.sourceUrl,
+        sourceType: input.sourceType,
+        knownEntry: input.knownEntry
+          ? registration(input.id, input.knownEntry)
+          : undefined,
+        claude: {
+          accepted: input.claudeResult?.accepted ?? true,
+          error: input.claudeResult?.error,
+        },
+        codex: codex.facts,
+        codexInstalledRoot: input.codexInstalledRoot,
+      };
+      return {
+        row,
+        listingStatus: codex.listingStatus,
+        listing: input.codexListedMarketplace,
+      };
     },
-    validProviders,
-  };
+  );
+  const result = await scanMarketplaceDisk({
+    phase: 'assemble',
+    known: Object.entries(known).map(([id, entry]) => registration(id, entry)),
+    rows: outcomes.map(({ row }) => row),
+  });
+  if (
+    result.phase !== 'assemble' ||
+    result.marketplaces.length !== inputs.length
+  )
+    throw new Error('Incomplete marketplace scan.');
+  // Keep the temporary install-state overlay attached to the returned facet
+  // objects. A manifest can rename its listing, so match by install root.
+  for (const [index, marketplace] of result.marketplaces.entries()) {
+    const { row, listingStatus, listing } = outcomes[index];
+    if (!listingStatus || !listing) continue;
+    const byRoot = new Map(
+      row.codex.locations.map((location) => [
+        location.installRoot,
+        location.pluginName,
+      ]),
+    );
+    for (const plugin of marketplace.plugins) {
+      const facet = plugin.facets.codex;
+      if (!facet) continue;
+      const name = byRoot.get(facet.installLocation);
+      const codex = name ? codexStatusFromListing(listing, name) : undefined;
+      if (codex)
+        listingStatus.statuses.set(facet, {
+          codex,
+          checkedAt: listingStatus.checkedAt,
+        });
+    }
+  }
+  return result.marketplaces;
+}
+
+async function scanProviderRow(
+  input: ProviderScanInput,
+  known: KnownMarketplacesFile,
+): Promise<MarketplaceInfo> {
+  const [marketplace] = await assembleProviderRows([input], known);
+  return marketplace;
 }
 
 async function recheckMarketplaceProviders(
@@ -4179,7 +3425,7 @@ async function recheckMarketplaceProviders(
     input.existing?.providerStatus.codex.structurallyInvalidAtRevision;
   const claudePromise = claudeRegistered
     ? providerUpdates
-      ? updateClaudeMarketplace(claudeName)
+      ? updateClaudeMarketplace(claudeName, input.sourceUrl)
       : Promise.resolve({ accepted: true })
     : codexScanOnly
       ? Promise.resolve({
@@ -4267,10 +3513,10 @@ async function recheckMarketplaceProviders(
     skipStructurallyInvalidCodexRevision
       ? Promise.resolve(structurallyInvalidCodexResult)
       : retryStructurallyInvalidCodexRevision
-        ? addCodexMarketplace(input.sourceUrl)
+        ? addCodexMarketplaceRefreshing(input.sourceUrl)
         : codexRegistered
           ? providerUpdates && codexUpgradeable
-            ? upgradeCodexMarketplace(codexName)
+            ? upgradeCodexMarketplace(codexName, input.sourceUrl)
             : Promise.resolve(alreadySatisfiedCodexResult)
           : codexScanOnly
             ? Promise.resolve(alreadySatisfiedCodexResult)
@@ -4306,35 +3552,6 @@ async function buildMarketplaces(
   const known = await readKnownMarketplacesForDiscovery();
   const isCatalogCurrent = pluginCatalogReadValidator();
   const cache = await readCacheAsync();
-  const sources = new Map<string, MarketplaceRefreshSource>();
-  const sourceKeyToSourceId = new Map<string, string>();
-
-  const upsertSource = (source: MarketplaceRefreshSource): void => {
-    const sourceKey = marketplaceSourceKey(source);
-    const existingId = sourceKeyToSourceId.get(sourceKey);
-    const canMatchCodexMarketplaceName =
-      !!source.codexMarketplaceName &&
-      !(
-        source.codexScanOnly === true &&
-        parseGitHubSource(source.codexMarketplaceName)
-      );
-    const marketplaceNameMatch = canMatchCodexMarketplaceName
-      ? Array.from(sources.entries()).find(
-          ([, entry]) =>
-            entry.codexMarketplaceName === source.codexMarketplaceName ||
-            entry.id === source.codexMarketplaceName ||
-            entry.knownId === source.codexMarketplaceName,
-        )
-      : undefined;
-    const targetId = existingId ?? marketplaceNameMatch?.[0] ?? source.id;
-    const existing = sources.get(targetId);
-    sources.set(targetId, mergeMarketplaceRefreshSource(existing, source));
-    sourceKeyToSourceId.set(sourceKey, targetId);
-    if (targetId !== source.id) {
-      sources.delete(source.id);
-    }
-  };
-
   // Claude keys `known_marketplaces.json` by the registered marketplace NAME
   // (see `known[marketplaceName]` in `ensureClaudeLocalManagedMarketplaceRegistered`),
   // so once Canopy registers the built-in or curated marketplace with Claude,
@@ -4352,76 +3569,26 @@ async function buildMarketplaces(
       target.root,
     ]),
   );
+  const registrations: MarketplaceScanRequest['known'] = [];
   for (const [id, entry] of Object.entries(known)) {
     const managedRoot = managedMarketplaceRootsByName.get(id);
-    if (
+
+    const managed =
       managedRoot !== undefined &&
       (isKnownMarketplaceEntryManagedRoot(id, managedRoot, entry) ||
-        (await isKnownMarketplaceEntryCuratedCopy(id, entry)))
-    ) {
-      continue;
-    }
-    upsertSource({
-      id,
-      sourceUrl: knownMarketplaceSourceUrl(entry),
-      knownEntry: entry,
-      knownId: id,
-      sourceType: knownMarketplaceSourceType(entry),
-    });
+        (await isKnownMarketplaceEntryCuratedCopy(id, entry)));
+    registrations.push({ ...registration(id, entry), managed });
   }
-
-  for (const marketplace of cache?.version === 2 ? cache.marketplaces : []) {
-    const id = marketplace.id;
-    if (
-      id === BUILTIN_PLUGIN_MARKETPLACE_ID ||
-      isCuratedPluginMarketplaceId(id) ||
-      isLegacyCodexChatPluginMarketplace(marketplace)
-    ) {
-      continue;
-    }
-    const sourceUrl = marketplace.sourceUrl || id;
-    const knownMatch = findKnownMarketplaceBySource(known, sourceUrl);
-    upsertSource({
-      id,
-      sourceUrl,
-      knownEntry: knownMatch?.entry ?? null,
-      knownId: knownMatch?.id,
-      codexMarketplaceName: marketplace.providerStatus?.codex?.marketplaceName,
-      codexInstalledRoot: marketplace.providerStatus?.codex?.installLocation,
-      codexScanOnly: isPersistedCodexScanOnlyMarketplace(marketplace)
-        ? true
-        : undefined,
-      sourceType: marketplace.sourceType,
-    });
-  }
-
-  for (const marketplace of cache?.version === 1 ? cache.marketplaces : []) {
-    const id = marketplace.id;
-    if (
-      id === BUILTIN_PLUGIN_MARKETPLACE_ID ||
-      isCuratedPluginMarketplaceId(id) ||
-      isLegacyCodexChatPluginMarketplace(marketplace)
-    ) {
-      continue;
-    }
-    const sourceUrl = marketplace.sourceUrl || id;
-    const knownMatch = findKnownMarketplaceBySource(known, sourceUrl);
-    upsertSource({
-      id,
-      sourceUrl,
-      knownEntry: knownMatch?.entry ?? null,
-      knownId: knownMatch?.id,
-      v1SourceType: marketplace.sourceType,
-      v1InstallLocation: marketplace.installLocation,
-      v1LastUpdated: marketplace.lastUpdated,
-    });
-  }
-
   // Provider state this refresh read anyway; a provider that could not be
   // read contributes no observations, so its receipts are left for later.
   const receiptObservations = claudeManagedMarketplaceObservations(known);
   // Official-catalog listings that may answer a status (when asked for).
-  const statusListings = new Set<PluginMarketplaceEntry>();
+
+  let listing: CodexPluginList | undefined;
+  const listings: Extract<
+    MarketplaceScanRequest,
+    { phase: 'discover' }
+  >['listings'] = [];
   const statusFlagOn = options.codexListingStatuses !== undefined;
   let checkedAt: string | undefined;
   try {
@@ -4430,60 +3597,61 @@ async function buildMarketplaces(
     receiptObservations.push(
       ...codexManagedMarketplaceObservations(codexList.marketplaces),
     );
-    for (const entry of codexList.marketplaces) {
-      if (entry.name === LEGACY_CODEX_CHAT_PLUGIN_MARKETPLACE_NAME) {
-        continue;
-      }
-      const discovered = await codexDiscoveredMarketplaceSource(entry);
-      if (
-        statusFlagOn &&
-        isAnswerableCodexOfficialListing(codexList, entry, discovered.id)
-      )
-        statusListings.add(entry);
-      const managedRoot = managedMarketplaceRootsByName.get(
-        discovered.marketplaceName,
-      );
+
+    listing = codexList;
+    for (const [index, entry] of codexList.marketplaces.entries()) {
+      if (entry.name === LEGACY_CODEX_CHAT_PLUGIN_MARKETPLACE_NAME) continue;
+      const installedRoot =
+        codexMarketplaceRootFromPath(entry.path) ?? undefined;
+      const managedRoot = managedMarketplaceRootsByName.get(entry.name);
       if (
         managedRoot !== undefined &&
         isManagedProviderMarketplaceSource(
           'codex',
-          discovered.marketplaceName,
+          entry.name,
           managedRoot,
-          discovered.installedRoot,
+          installedRoot,
         )
-      ) {
+      )
         continue;
-      }
-      upsertSource({
-        id: discovered.id,
-        sourceUrl: discovered.sourceUrl,
-        knownEntry: null,
-        codexMarketplaceName: discovered.marketplaceName,
-        codexInstalledRoot: discovered.installedRoot,
-        codexScanOnly: discovered.scanOnly,
-        codexListedMarketplace: discovered.listedMarketplace,
-        sourceType: discovered.sourceType,
-      });
+      listings.push({ index, name: entry.name, installedRoot });
     }
   } catch {
     if (statusFlagOn) notePluginCatalogEffects();
     // Known marketplace scans surface Codex errors separately. Direct-only
     // Codex marketplaces cannot be seeded if Codex cannot list them.
   }
+
+  const discovered = await scanMarketplaceDisk({
+    phase: 'discover',
+    known: registrations,
+    listings,
+  });
+  if (discovered.phase !== 'discover')
+    throw new Error('Incomplete marketplace discovery.');
+  const sources = discovered.sources.map((source) => ({
+    ...source,
+    knownEntry:
+      source.knownId !== undefined ? (known[source.knownId] ?? null) : null,
+    codexListedMarketplace:
+      source.listingIndex === undefined
+        ? undefined
+        : listing?.marketplaces[source.listingIndex],
+  }));
   logFailedReceiptWrite(
     reconcileManagedMarketplaceReceipts(receiptObservations),
     'managed marketplace receipts',
   );
 
   const checkedSources = await mapWithConcurrency(
-    Array.from(sources.values()),
+    sources,
     MARKETPLACE_REFRESH_CONCURRENCY,
     async (source, sourceIndex) => {
       const index = sourceIndex + 1;
       reportMarketplaceProgress(progress, 'refresh', {
         status: 'running',
         currentStep: index,
-        totalSteps: Math.max(sources.size, 1),
+        totalSteps: Math.max(sources.length, 1),
         marketplaceId: source.id,
         repo: source.sourceUrl,
         message: `Checking ${source.id} with Claude and Codex...`,
@@ -4495,29 +3663,16 @@ async function buildMarketplaces(
             ) ?? null)
           : null;
       const recheck = await recheckMarketplaceProviders(
-        {
-          id: source.id,
-          sourceUrl: source.sourceUrl,
-          sourceType: source.sourceType,
-          knownId: source.knownId,
-          knownEntry: source.knownEntry,
-          existing,
-          codexMarketplaceName: source.codexMarketplaceName,
-          codexInstalledRoot: source.codexInstalledRoot,
-          codexScanOnly: source.codexScanOnly,
-        },
+        { ...source, existing },
         options,
       );
       return { source, recheck };
     },
   );
-  // Rechecks may change manifests; share identities and the existing catalog snapshot.
-  const claudeEntryIdentities = await readClaudeEntryIdentities(cache);
-  const marketplaces = await mapWithConcurrency(
-    checkedSources,
-    MARKETPLACE_REFRESH_CONCURRENCY,
-    async ({ source, recheck }) => {
-      const refreshedKnown = await readKnownMarketplacesForDiscovery();
+
+  const refreshedKnown = await readKnownMarketplacesForDiscovery();
+  const inputs = checkedSources.map(
+    ({ source, recheck }): ProviderScanInput => {
       const refreshedKnownMatch =
         source.codexScanOnly === true || source.sourceType === 'codex'
           ? null
@@ -4533,32 +3688,33 @@ async function buildMarketplaces(
               lastUpdated: source.v1LastUpdated,
             }
           : null;
-      return assembleMarketplace({
+      return {
         ...source,
         knownEntry:
           refreshedKnownMatch?.entry ?? source.knownEntry ?? fallbackKnownEntry,
-        sourceType: source.sourceType,
-        codexListedMarketplace: source.codexListedMarketplace,
         codexListingStatus:
           checkedAt !== undefined &&
           options.codexListingStatuses &&
           CODEX_OFFICIAL_CATALOG_IDS.has(source.id) &&
           recheck.codexUntouched &&
           source.codexListedMarketplace !== undefined &&
-          statusListings.has(source.codexListedMarketplace)
+          listing &&
+          isAnswerableCodexOfficialListing(
+            listing,
+            source.codexListedMarketplace,
+            source.id,
+          )
             ? { checkedAt, statuses: options.codexListingStatuses }
             : undefined,
         claudeResult: recheck.claude,
         codexAddResult: recheck.codex,
-        claudeEntryIdentities,
-        catalog: cache,
-      });
+      };
     },
   );
+  const marketplaces = await assembleProviderRows(inputs, refreshedKnown);
   return mergeManagedMarketplaces(marketplaces, {
     catalog: cache,
     isCurrent: isCatalogCurrent,
-    claudeEntryIdentities,
   });
 }
 
@@ -4567,6 +3723,45 @@ export async function loadMarketplaces(
 ): Promise<IPCResult<PluginsCache>> {
   try {
     const result = await loadMarketplacesWithoutDefaults(progress);
+    if (result.success && result.data) {
+      await initializeCuratedPluginDefaults(result.data.marketplaces);
+      assertCatalogHealth();
+    }
+    return result;
+  } catch (error) {
+    return { success: false, error: errorMessage(error) };
+  }
+}
+
+/**
+ * Applies Electron main's managed-marketplace discovery (built-in and curated
+ * marketplace scans), Codex-compat/parked preference overlay, and one-time
+ * curated default initialization onto a refreshed cache returned by the core
+ * daemon (`core.catalog.plugin.marketplaces.load`), keeping bundled plugins in
+ * sync across app upgrades.
+ */
+export async function projectDaemonLoadedMarketplaces(
+  cache: PluginsCache,
+  isCatalogCurrent: () => boolean,
+): Promise<IPCResult<PluginsCache>> {
+  try {
+    assertCatalogHealth();
+    const filteredCachedMarketplaces = cache.marketplaces.filter(
+      (marketplace) => !isLegacyCodexChatPluginMarketplace(marketplace),
+    );
+    const nextCache: PluginsCache = isE2eBuild()
+      ? { ...cache, marketplaces: filteredCachedMarketplaces }
+      : {
+          ...cache,
+          marketplaces: await mergeManagedMarketplaces(
+            filteredCachedMarketplaces,
+            { catalog: cache, isCurrent: isCatalogCurrent },
+          ),
+        };
+    const result = await applyCodexCompatDisabledOverlay({
+      success: true,
+      data: nextCache,
+    });
     if (result.success && result.data) {
       await initializeCuratedPluginDefaults(result.data.marketplaces);
       assertCatalogHealth();
@@ -4640,10 +3835,6 @@ async function persistCuratedPluginDefaults(
     };
   });
   if (changed) {
-    // session-manager imports plugin resolution, which imports this service.
-    // Load it only after initialization to avoid that module cycle.
-    const { bumpGlobalPluginDefaultsRevision } =
-      await import('../agents/session-manager');
     bumpGlobalPluginDefaultsRevision();
     broadcastPreferencesSynced(preferences, projectPreferencesForRuntime);
   }
@@ -4846,7 +4037,7 @@ async function nudgeManagedProviderMarketplace(
       marketplaceName,
     ) === managedRoot
   ) {
-    const updated = await updateClaudeMarketplace(marketplaceName);
+    const updated = await updateClaudeMarketplace(marketplaceName, managedRoot);
     if (!updated.accepted) {
       process.stderr.write(
         `[plugins] Failed to refresh the ${label} Claude marketplace: ${
@@ -5175,7 +4366,10 @@ async function addClaudeMarketplace(
     await execPluginCli(
       getBundledClaudeBinaryPath(),
       ['plugin', 'marketplace', 'add', repo],
-      getEnhancedEnv({ environment: { runtime: 'canopy' } }),
+      {
+        ...getEnhancedEnv({ environment: { runtime: 'canopy' } }),
+        ...(await marketplaceFetchEnvironment(repo)),
+      },
     );
     return { accepted: true };
   } catch (error) {
@@ -5187,14 +4381,19 @@ async function addClaudeMarketplace(
   }
 }
 
+/** `sourceUrl` is where the marketplace was added from (CAN-9985). */
 async function updateClaudeMarketplace(
   name: string,
+  sourceUrl: string | undefined,
 ): Promise<{ accepted: boolean; error?: string }> {
   try {
     await execPluginCli(
       getBundledClaudeBinaryPath(),
       ['plugin', 'marketplace', 'update', name],
-      getEnhancedEnv({ environment: { runtime: 'canopy' } }),
+      {
+        ...getEnhancedEnv({ environment: { runtime: 'canopy' } }),
+        ...(await marketplaceFetchEnvironment(sourceUrl)),
+      },
     );
     return { accepted: true };
   } catch (error) {
@@ -5226,8 +4425,9 @@ export async function addMarketplace(
 ): ReturnType<typeof addMarketplaceUnlocked> {
   try {
     assertCatalogHealth();
+    // CAN-9911 T06 D3: the cross-process marketplace lock the daemon holds too.
     const result = await runSerializedPluginMutation(() =>
-      addMarketplaceUnlocked(...args),
+      withMarketplaceRefreshLock(() => addMarketplaceUnlocked(...args)),
     );
     assertCatalogHealth();
     return result;
@@ -5256,7 +4456,7 @@ async function addMarketplaceUnlocked(
   });
   const [claudeAdd, codexAdd] = await settleAll([
     addClaudeMarketplace(repo),
-    addCodexMarketplace(repo),
+    addCodexMarketplaceRefreshing(repo),
   ]);
 
   reportMarketplaceProgress(progress, 'add', {
@@ -5270,13 +4470,16 @@ async function addMarketplaceUnlocked(
   const known = await readKnownMarketplacesForDiscovery();
   const knownMatch = findKnownMarketplaceBySource(known, sourceUrl);
   const { value: marketplace, observation } = await withPluginCatalogScan(() =>
-    assembleMarketplace({
-      id: knownMatch?.id ?? id,
-      sourceUrl,
-      knownEntry: knownMatch?.entry ?? null,
-      claudeResult: claudeAdd,
-      codexAddResult: codexAdd,
-    }),
+    scanProviderRow(
+      {
+        id: knownMatch?.id ?? id,
+        sourceUrl,
+        knownEntry: knownMatch?.entry ?? null,
+        claudeResult: claudeAdd,
+        codexAddResult: codexAdd,
+      },
+      known,
+    ),
   );
 
   if (marketplace.validProviders.length === 0) {
@@ -5345,11 +4548,13 @@ async function updateMarketplaceUnlocked(
 ): Promise<IPCResultWithAppError<MarketplaceInfo>> {
   try {
     assertCatalogHealth();
-    if (isCuratedPluginMarketplaceId(id)) {
-      return {
-        success: false,
-        error: `The curated marketplace is managed by ${BRAND.displayName} and updates automatically.`,
-      };
+    const protectedRefusal = protectedPluginMarketplaceRefusal(
+      id,
+      'update',
+      BRAND.displayName,
+    );
+    if (protectedRefusal !== undefined) {
+      return { success: false, error: protectedRefusal };
     }
     if (id === BUILTIN_PLUGIN_MARKETPLACE_ID) {
       const { value: marketplace, observation } = await withPluginCatalogScan(
@@ -5450,6 +4655,7 @@ async function updateMarketplaceUnlocked(
             knownMatch?.id ??
               existing?.providerStatus.claude.marketplaceName ??
               id,
+            sourceUrl,
           )
         : codexScanOnly
           ? Promise.resolve({
@@ -5461,14 +4667,14 @@ async function updateMarketplaceUnlocked(
       // Git-only upgrade request. Git-backed Codex-only marketplaces retain
       // their named upgrade before the live plugin/list rescan below.
       codexStructurallyDeregistered
-        ? addCodexMarketplace(sourceUrl)
+        ? addCodexMarketplaceRefreshing(sourceUrl)
         : codexRegistered
           ? codexUpgradeable
-            ? upgradeCodexMarketplace(codexName)
+            ? upgradeCodexMarketplace(codexName, sourceUrl)
             : Promise.resolve(alreadySatisfiedCodexResult)
           : codexScanOnly
             ? Promise.resolve(alreadySatisfiedCodexResult)
-            : addCodexMarketplace(sourceUrl),
+            : addCodexMarketplaceRefreshing(sourceUrl),
     ]);
     const refreshedKnown = await readKnownMarketplacesForDiscovery();
     const refreshedKnownMatch = findKnownMarketplaceBySource(
@@ -5479,7 +4685,7 @@ async function updateMarketplaceUnlocked(
     // Resolve the revision this retry actually tested, the same way
     // `recheckMarketplaceProviders` does. Without it, a retry that fails
     // structurally at a NEW revision re-stamps the OLD one (Codex install
-    // metadata is gone after deregistration, so `scanCodexMarketplace` can
+    // metadata is gone after deregistration, so `codexScanFacts` can
     // resolve nothing and falls back), and the next automatic recheck sees a
     // changed revision and pays another add/clone cycle before converging -
     // exactly the clone this change exists to eliminate.
@@ -5513,17 +4719,20 @@ async function updateMarketplaceUnlocked(
       : codexUpdate;
     const { value: marketplace, observation } = await withPluginCatalogScan(
       () =>
-        assembleMarketplace({
-          id,
-          sourceUrl,
-          sourceType: existing?.sourceType,
-          knownEntry: refreshedKnownMatch?.entry ?? knownMatch?.entry ?? null,
-          codexMarketplaceName:
-            existing?.providerStatus.codex.marketplaceName ?? existing?.name,
-          codexInstalledRoot: existing?.providerStatus.codex.installLocation,
-          claudeResult: claudeUpdate,
-          codexAddResult: codexUpdateWithStructuralState,
-        }),
+        scanProviderRow(
+          {
+            id,
+            sourceUrl,
+            sourceType: existing?.sourceType,
+            knownEntry: refreshedKnownMatch?.entry ?? knownMatch?.entry ?? null,
+            codexMarketplaceName:
+              existing?.providerStatus.codex.marketplaceName ?? existing?.name,
+            codexInstalledRoot: existing?.providerStatus.codex.installLocation,
+            claudeResult: claudeUpdate,
+            codexAddResult: codexUpdateWithStructuralState,
+          },
+          refreshedKnown,
+        ),
     );
     reportMarketplaceProgress(progress, 'update', {
       status: 'running',
@@ -6206,7 +5415,7 @@ export async function pruneSelectionRefsForInstalledItem(
   }
 }
 
-function scheduleSelectionRefsPruneForMarketplace(
+export function scheduleSelectionRefsPruneForMarketplace(
   marketplaceId: string,
   fanOutRequestId: string | undefined,
 ): void {
@@ -6238,8 +5447,9 @@ export async function removeMarketplace(
 ): ReturnType<typeof removeMarketplaceUnlocked> {
   try {
     assertCatalogHealth();
+    // CAN-9911 T06 D3: the cross-process marketplace lock the daemon holds too.
     const result = await runSerializedPluginMutation(() =>
-      removeMarketplaceUnlocked(...args),
+      withMarketplaceRefreshLock(() => removeMarketplaceUnlocked(...args)),
     );
     assertCatalogHealth();
     return result;
@@ -6252,6 +5462,81 @@ export async function removeMarketplace(
   }
 }
 
+/**
+ * What a Codex pin is read from: the row's Codex marketplace name. Loose,
+ * so a daemon row (typed as JSON) and a main row both qualify.
+ */
+export interface CodexPinnableRow {
+  readonly name: string;
+  readonly providerStatus?: unknown;
+}
+
+/** The name `marketplace/remove` is sent for this row. */
+export function codexMarketplaceName(marketplace: CodexPinnableRow): string {
+  const status = marketplace.providerStatus;
+  if (typeof status === 'object' && status !== null && 'codex' in status) {
+    const codex = status.codex;
+    if (
+      typeof codex === 'object' &&
+      codex !== null &&
+      'marketplaceName' in codex &&
+      typeof codex.marketplaceName === 'string'
+    )
+      return codex.marketplaceName;
+  }
+  return marketplace.name;
+}
+
+/**
+ * Codex marketplace names an app-server runs pinned for a share (CAN-10040):
+ * what the next spawn would pin, read as it reads it, plus what a running
+ * one was started with. Codex refuses to remove these.
+ */
+export async function codexPinnedMarketplaceNames(): Promise<
+  ReadonlySet<string>
+> {
+  return new Set([
+    ...(await sharedMarketplaceGuardNames({
+      environment: process.env,
+      dataDir: getDataDir,
+    })),
+    ...spawnedMarketplaceGuardNames(),
+  ]);
+}
+
+function removesFromCodex(
+  providers: readonly PluginProvider[] | undefined,
+): boolean {
+  // No list means the default providers, Codex among them.
+  return (
+    providers === undefined ||
+    providers.length === 0 ||
+    providers.includes('codex')
+  );
+}
+
+/**
+ * Refuses removing a Codex-pinned marketplace before any provider runs:
+ * Codex would refuse after Claude had already let it go (CAN-10137).
+ */
+export async function codexPinnedRemoveRefusal(
+  id: string,
+  providers: readonly PluginProvider[] | undefined,
+): Promise<string | undefined> {
+  if (!removesFromCodex(providers)) return undefined;
+  const pinned = await codexPinnedMarketplaceNames();
+  if (pinned.size === 0) return undefined;
+  const cache = readCache();
+  const marketplace =
+    cache?.version === 2
+      ? cache.marketplaces.find((entry) => entry.id === id)
+      : undefined;
+  return marketplace !== undefined &&
+    pinned.has(codexMarketplaceName(marketplace))
+    ? CODEX_PINNED_MARKETPLACE_REMOVE_REASON
+    : undefined;
+}
+
 async function removeMarketplaceUnlocked(
   id: string,
   options?: {
@@ -6261,17 +5546,13 @@ async function removeMarketplaceUnlocked(
   },
   progress?: MarketplaceProgressReporter,
 ): Promise<IPCResultWithAppError<MarketplaceRemovalResult>> {
-  if (id === BUILTIN_PLUGIN_MARKETPLACE_ID) {
-    return {
-      success: false,
-      error: `The built-in marketplace cannot be removed from ${BRAND.displayName}.`,
-    };
-  }
-  if (isCuratedPluginMarketplaceId(id)) {
-    return {
-      success: false,
-      error: `The curated marketplace is managed by ${BRAND.displayName} and cannot be removed.`,
-    };
+  const protectedRefusal = protectedPluginMarketplaceRefusal(
+    id,
+    'remove',
+    BRAND.displayName,
+  );
+  if (protectedRefusal !== undefined) {
+    return { success: false, error: protectedRefusal };
   }
   const cache = readCache();
   if (cache?.version !== 2) {
@@ -6280,6 +5561,12 @@ async function removeMarketplaceUnlocked(
   const marketplace = cache.marketplaces.find((entry) => entry.id === id);
   if (!marketplace) {
     return { success: false, error: `Marketplace "${id}" not found.` };
+  }
+  if (
+    removesFromCodex(options?.providers) &&
+    (await codexPinnedMarketplaceNames()).has(codexMarketplaceName(marketplace))
+  ) {
+    return { success: false, error: CODEX_PINNED_MARKETPLACE_REMOVE_REASON };
   }
 
   const requestedProviders =
@@ -7129,7 +6416,7 @@ async function installClaudeLocalManagedPlugin(input: {
   } catch (error) {
     const message = errorMessage(error);
     if (isAlreadyRegisteredMessage(message)) {
-      const status = readClaudeBuiltInPluginInstallStatus(
+      const status = builtInScan.readClaudeBuiltInPluginInstallStatus(
         pluginName,
         undefined,
         marketplaceName,
@@ -7154,6 +6441,9 @@ async function installCodexLocalManagedPlugin(input: {
   root: string;
 }): Promise<{ installed: boolean; error?: string }> {
   const { pluginName, marketplaceName, root: sourceRoot } = input;
+  // Registering can remove and re-add the marketplace an open install reads.
+  const conflict = codexPluginInstallConflict(pluginName);
+  if (conflict) return { installed: false, error: conflict.message };
   const added = await addCodexMarketplace(sourceRoot, {
     repairEquivalentSourceConflict: true,
     repairMissingLocalSourceConflict: (conflict) =>
@@ -7184,16 +6474,22 @@ async function installCodexLocalManagedPlugin(input: {
     // setting it made the app-server resolve the plugin against
     // `chatgpt.com/backend-api/ps/plugins/<name>` and fail with a 404 for
     // every locally managed plugin, curated and built-in alike.
-    await installCodexPlugin({
-      remoteMarketplaceName: null,
-      marketplacePath: codexMarketplaceManifestPath(sourceRoot),
-      pluginName,
-    });
-    return { installed: true };
+    const outcome = await installCodexPlugin(
+      {
+        remoteMarketplaceName: null,
+        marketplacePath: codexMarketplaceManifestPath(sourceRoot),
+        pluginName,
+      },
+      added.codexProcess,
+    );
+    if (outcome.kind === 'answered') return { installed: true };
+    if (outcome.kind !== 'failed')
+      return { installed: false, error: outcome.error.message };
+    throw outcome.error;
   } catch (error) {
     const message = errorMessage(error);
     if (isAlreadyRegisteredMessage(message)) {
-      const status = await readCodexBuiltInPluginInstallStatus(
+      const status = await builtInScan.readCodexBuiltInPluginInstallStatus(
         pluginName,
         undefined,
         undefined,
@@ -7423,7 +6719,7 @@ async function recordBuiltInPluginInstallErrorUnlocked(
 
 async function installPluginUnlocked(
   marketplaceId: string,
-  pluginName: string,
+  requestedName: string,
   sourceUrl: string,
   options?: {
     /**
@@ -7444,32 +6740,98 @@ async function installPluginUnlocked(
     };
     /** An automatic repair, including one without a provable entry. */
     automaticRepair?: boolean;
+    /**
+     * CAN-9546 R5: the commit a shared Bot pinned. Exactly it is fetched, if
+     * it is on the listing's tip, or nothing; never the default branch.
+     */
+    reviewedRevision?: string;
+    /**
+     * CAN-10046: the person's own Install or Update, which moves a copy a
+     * share pinned to the listing's version and clears the pin. Any other
+     * install without `reviewedRevision` fetches the recorded pin.
+     */
+    movesToListing?: boolean;
   },
 ): Promise<IPCResultWithAppError<PluginInfo>> {
   try {
     assertCatalogHealth();
-    if (!marketplaceId || !pluginName || !sourceUrl) {
+    if (!marketplaceId || !requestedName || !sourceUrl) {
       return { success: false, error: 'Missing required parameters.' };
     }
 
+    const { pluginName, gitSubdir, pinned, sharedPin, target } =
+      await resolveInstallRequest(
+        marketplaceId,
+        requestedName,
+        sourceUrl,
+        options?.repairIdentity,
+      );
+    const listed = gitSubdir ?? pinned;
+    const recordedPin =
+      options?.reviewedRevision !== undefined ||
+      options?.movesToListing === true
+        ? undefined
+        : sharedPin;
+    if (recordedPin === null)
+      throw new Error(REVIEWED_REVISION_UNAVAILABLE_MESSAGE);
+    const reviewed = options?.reviewedRevision ?? recordedPin;
+    // Only a full commit is fetched or recorded (CAN-10046).
+    if (reviewed !== undefined && !FULL_COMMIT.test(reviewed))
+      throw new Error(REVIEWED_REVISION_UNAVAILABLE_MESSAGE);
+    const revision: GitSubdirSource | undefined =
+      reviewed === undefined
+        ? listed
+        : {
+            url: sourceUrl,
+            path: listed?.path ?? '',
+            sha: reviewed,
+            reachableFrom: listed?.ref ?? listed?.sha ?? 'HEAD',
+          };
+    // CAN-10146 R1: a share's pinned download is skipped when the share copy
+    // installed already is that commit, so an Apply works offline and after
+    // the pin left the branch.
+    if (
+      options?.reviewedRevision !== undefined &&
+      options.disableRedirects === true
+    ) {
+      const kept = await keptSharePinnedCopy(
+        target,
+        options.reviewedRevision,
+        sharedPin,
+        sourceUrl,
+        listed,
+      );
+      if (kept) return { success: true, data: kept };
+    }
     const randomId = crypto.randomBytes(4).toString('hex');
     const safeName = pluginName.replace(/[^a-zA-Z0-9_-]/g, '-');
     const cacheDir = path.join(getPluginCacheDir(), `${safeName}-${randomId}`);
+    const stageDir = `${cacheDir}.stage`;
     assertPluginPayloadPathAdmission(cacheDir);
+    if (revision) assertPluginPayloadPathAdmission(stageDir);
+    let commit: string | null | undefined;
     await withPluginEffects(async () => {
       fs.mkdirSync(path.dirname(cacheDir), { recursive: true });
+      if (revision) {
+        // The pinned commit is verified at checkout; the copy's HEAD records it.
+        commit = await materializeGitSubdir(revision, stageDir, cacheDir, {
+          followRedirects: options?.disableRedirects !== true,
+        });
+        return;
+      }
       await cloneRepo(sourceUrl, cacheDir, {
         followRedirects: options?.disableRedirects !== true,
       });
     });
 
-    let commit: string | null | undefined;
-    try {
-      commit = await getHeadCommitSha(cacheDir);
-    } catch (error) {
-      process.stderr.write(
-        `[plugins] Could not record downloaded HEAD: ${errorMessage(error)}\n`,
-      );
+    if (!revision) {
+      try {
+        commit = await getHeadCommitSha(cacheDir);
+      } catch (error) {
+        process.stderr.write(
+          `[plugins] Could not record downloaded HEAD: ${errorMessage(error)}\n`,
+        );
+      }
     }
     assertCatalogHealth();
     const observation = observePluginCatalog();
@@ -7522,6 +6884,29 @@ async function installPluginUnlocked(
         cachedAt,
         provenance,
       };
+      // CAN-10046, the one writer: in this index write, a pinned copy records
+      // its pin and the person's move to the listing clears it.
+      const pinKeys =
+        reviewed !== undefined || options?.movesToListing === true
+          ? sharedPinKeys(cache, marketplaceId, [
+              pluginName,
+              marketplaceEntryName,
+            ])
+          : [];
+      const shared = { ...index.shared };
+      // On the keys the share recorded; on all of them if it recorded none.
+      const recordedKeys = pinKeys.filter((key) => shared[key] !== undefined);
+      for (const sharedKey of recordedKeys.length > 0
+        ? recordedKeys
+        : pinKeys) {
+        const recorded = shared[sharedKey];
+        if (reviewed !== undefined)
+          shared[sharedKey] = { ...recorded, revision: reviewed };
+        else if (recorded?.revision !== undefined)
+          shared[sharedKey] =
+            recorded.refused === undefined ? {} : { refused: recorded.refused };
+      }
+      if (pinKeys.length > 0) index.shared = shared;
       const previousPaths = new Set([
         prev?.cachePath,
         currentPlugin?.cachePath,
@@ -7550,7 +6935,22 @@ async function installPluginUnlocked(
         homepage: manifestText(pluginManifest?.homepage) || '',
         installLocation: cacheDir,
         sourcePath: cacheDir,
-        externalSource: { source: 'github', url: sourceUrl },
+        // A pinned entry shows the commit installed, also for a `ref` pin.
+        externalSource: gitSubdir
+          ? {
+              source: 'git-subdir',
+              url: sourceUrl,
+              sha:
+                reviewed !== undefined
+                  ? (commit ?? undefined)
+                  : (gitSubdir.sha ??
+                    (gitSubdir.ref === undefined
+                      ? undefined
+                      : (commit ?? undefined))),
+            }
+          : pinned
+            ? { source: 'github', url: sourceUrl, sha: commit ?? undefined }
+            : { source: 'github', url: sourceUrl },
         cachePath: cacheDir,
         cachedAt,
         provenance,
@@ -7676,7 +7076,7 @@ export type {
 export function installPlugin(
   ...args: Parameters<typeof installPluginUnlocked>
 ): ReturnType<typeof installPluginUnlocked> {
-  return runSerializedPluginMutation(async () => {
+  return runPluginCacheWrite(async () => {
     try {
       assertCatalogHealth();
       const [marketplaceId, pluginName, sourceUrl, options] = args;
@@ -7727,7 +7127,7 @@ export function installPlugin(
       ) {
         // Rechecked here: the caller may have read an unrestricted snapshot, or
         // checked before waiting for this slot. A refusal fails this repair only.
-        const refusal = await restrictedPluginSourceRefusal(sourceUrl);
+        const refusal = await automaticInstallRefusal(sourceUrl);
         if (refusal !== undefined) return { success: false, error: refusal };
         disableRedirects = true;
       }
@@ -7752,7 +7152,7 @@ export function installPlugin(
 export function installBuiltInPlugin(
   ...args: Parameters<typeof installBuiltInPluginUnlocked>
 ): ReturnType<typeof installBuiltInPluginUnlocked> {
-  return runSerializedPluginMutation(async () => {
+  return runPluginCacheWrite(async () => {
     try {
       assertCatalogHealth();
       if (
@@ -7769,6 +7169,170 @@ export function installBuiltInPlugin(
       const result = await installBuiltInPluginUnlocked(...args);
       assertCatalogHealth();
       return result;
+    } catch (error) {
+      return {
+        success: false,
+        error: errorMessage(error),
+        ...reportInstallFailure(error, 'plugin.install_built_in'),
+      };
+    }
+  });
+}
+
+/** The official Codex listing a window's request picked for Codex alone, or null. */
+export function selectedOfficialCodexListing(
+  request: unknown,
+): SelectedOfficialCodexListing | null {
+  if (!isRecord(request) || typeof request.pluginName !== 'string') return null;
+  const { providers, selectedOfficialCodexListing: selection } = request;
+  if (!isDeepStrictEqual(providers, ['codex']) || !isRecord(selection))
+    return null;
+  const { marketplacePath, marketplaceName, pluginName } = selection;
+  return typeof marketplacePath === 'string' &&
+    typeof marketplaceName === 'string' &&
+    typeof pluginName === 'string' &&
+    request.marketplaceId === marketplaceName &&
+    CODEX_OFFICIAL_CATALOG_IDS.has(marketplaceName)
+    ? { marketplacePath, marketplaceName, pluginName }
+    : null;
+}
+
+const CODEX_ADD_TURNED_OFF =
+  'This plugin is turned off. Turn it on instead of adding it again.';
+
+/**
+ * Why the settings rule out adding a plugin with one of `names`, or null. Codex
+ * turns on what it installs, so the read must be proven current: a recovered
+ * copy could show nothing turned off. A record of a same-named plugin from any
+ * marketplace refuses too (CAN-9807).
+ */
+async function codexAddSettingsRefusal(
+  ...names: readonly string[]
+): Promise<string | null> {
+  const { authority, preferences } = await readPreferencesFileDetailed();
+  if (authority === 'unreadable')
+    return "This plugin wasn't added because the app's settings couldn't be read. Try again, or restart the app.";
+  const selected = new Set(names.map((name) => name.toLowerCase()));
+  const namesSelected = (item: InstalledItemTarget | null): boolean =>
+    item?.kind === 'plugin' && selected.has(item.pluginName.toLowerCase());
+  const removals = preferences.pendingInstalledItemUninstalls ?? [];
+  if (
+    removals.some((entry) => [entry.target, ...entry.refs].some(namesSelected))
+  )
+    return PLUGIN_UNINSTALL_PENDING_MESSAGE;
+  const parked = preferences.parkedCodexPlugins ?? [];
+  const keys = [
+    ...(preferences.disabledInstalledItems ?? []),
+    ...parked.map(({ key }) => key),
+  ];
+  return keys.some((key) => namesSelected(parseInstalledItemKey(key))) ||
+    parked.some(({ pluginName }) => selected.has(pluginName.toLowerCase()))
+    ? CODEX_ADD_TURNED_OFF
+    : null;
+}
+
+/**
+ * The status Codex's own list gives exactly the clicked listing, or null. A
+ * catalog added under the official name has install metadata, Codex's own
+ * doesn't. That is read last, so a network share is never touched.
+ */
+async function selectedOfficialStatus(
+  list: CodexPluginList,
+  selection: SelectedOfficialCodexListing,
+): Promise<BuiltInProviderInstallStatus | null> {
+  const entry = list.marketplaces.find(
+    ({ name }) => name === selection.marketplaceName,
+  );
+  const root = codexMarketplaceRootFromPath(entry?.path);
+  if (
+    !entry ||
+    !root ||
+    entry.path !== selection.marketplacePath ||
+    !isAnswerableCodexOfficialListing(list, entry, entry.name)
+  )
+    return null;
+  const status = codexStatusFromListing(entry, selection.pluginName);
+  if (!status || (status.installed && status.enabled === undefined))
+    return null;
+  const metadata = await readPluginCopyJson(
+    path.join(root, '.codex-marketplace-install.json'),
+  );
+  return metadata.state === 'absent' ? status : null;
+}
+
+/**
+ * Has Codex add a plugin from one of its official catalogs (CAN-7546). Only
+ * the install handler calls it, for this computer's own window. It refuses
+ * whatever is unclear, says Installed only when Codex does, and never says an
+ * install failed while Codex may still finish it. The app saves nothing.
+ */
+export function installOfficialCodexPlugin(
+  pluginName: string,
+  selection: SelectedOfficialCodexListing,
+): Promise<IPCResultWithAppError<InstallBuiltInPluginResult>> {
+  type Result = IPCResultWithAppError<InstallBuiltInPluginResult>;
+  const refuse = (
+    error = 'The Codex listing for this plugin changed. Refresh the marketplace and try again.',
+  ): Result => ({ success: false, error });
+  return runSerializedPluginMutation(async () => {
+    try {
+      assertCatalogHealth();
+      const refusal =
+        codexPluginInstallConflict(selection.pluginName)?.message ??
+        (await codexAddSettingsRefusal(pluginName, selection.pluginName));
+      if (refusal) return refuse(refusal);
+      const cache = readCache();
+      const marketplaces = cache?.version === 2 ? cache.marketplaces : [];
+      const plugin = findBuiltInPlugin(
+        marketplaces.find(({ id }) => id === selection.marketplaceName) ?? null,
+        pluginName,
+      );
+      if (plugin?.facets.codex?.name !== selection.pluginName) return refuse();
+      const installed = (codex?: BuiltInProviderInstallStatus): Result => ({
+        success: true,
+        data: {
+          plugin: {
+            ...plugin,
+            globalInstallStatus: codex && { codex, checkedAt: nowIso() },
+          },
+          providerOutcomes: { codex: { installed: true } },
+        },
+      });
+      const { listing, codexProcess } = await checkCodexPlugins();
+      const before = await selectedOfficialStatus(listing, selection);
+      if (!before) return refuse();
+      if (before.installed)
+        return before.enabled
+          ? installed(before)
+          : refuse(CODEX_ADD_TURNED_OFF);
+      // Unwrapped: a health check after the send could hide Codex's answer.
+      const outcome = await withPluginEffects(() =>
+        installCodexPluginUnchecked(
+          {
+            remoteMarketplaceName: null,
+            marketplacePath: selection.marketplacePath,
+            pluginName: selection.pluginName,
+          },
+          codexProcess,
+        ),
+      );
+      if (outcome.kind === 'dropped') return refuse(outcome.error.message);
+      const after = await checkCodexPlugins()
+        .then((check) => selectedOfficialStatus(check.listing, selection))
+        .catch(() => null);
+      const added = after
+        ? after.installed && after.enabled
+        : outcome.kind === 'answered';
+      if (!added)
+        return refuse(
+          outcome.kind === 'failed'
+            ? `Codex couldn't add this plugin: ${outcome.error.message}`
+            : 'Codex may still be adding this plugin, or may have added it already. Refresh the marketplace to check.',
+        );
+      await import('../installed-items/installed-item-events')
+        .then((events) => events.notifyInstalledItemsChanged())
+        .catch(() => undefined);
+      return installed(after ?? undefined);
     } catch (error) {
       return {
         success: false,
@@ -7879,6 +7443,46 @@ function bindsPluginSource(
   );
 }
 
+/**
+ * CAN-10146 R1, the one rule: the share copy an install pinned to `revision`
+ * keeps instead of downloading it again. Every condition must hold:
+ * - the share's pin is already recorded for this plugin, so later installs
+ *   keep fetching it (CAN-10046);
+ * - the listing extracts the repository root: the record names no subfolder,
+ *   so a git-subdir listing always downloads;
+ * - the copy came from a share's strict download, from the address the
+ *   listing names now, for this entry;
+ * - its recorded commit, which the writer takes from the clone's HEAD, is the
+ *   pin;
+ * - the row's Claude copy is that binding and has been scanned; and
+ * - on disk, Git reads the copy's HEAD as that commit, whatever its ref
+ *   layout, and the copy passes `verifiedClaudeCopy`.
+ * Its reachability from the listing's branch was checked by the download that
+ * made it; a pin that has since left the branch keeps the same files.
+ */
+async function keptSharePinnedCopy(
+  target: PluginInstallTarget,
+  revision: string,
+  sharedPin: SharedPin,
+  sourceUrl: string,
+  listed: GitSubdirSource | undefined,
+): Promise<PluginInfo | undefined> {
+  const binding = target.prev;
+  const claude = target.currentPlugin?.facets.claude;
+  if (
+    sharedPin !== revision ||
+    (listed !== undefined && listed.path !== '') ||
+    binding?.provenance?.remoteSourceRestricted !== true ||
+    binding.provenance.commit?.toLowerCase() !== revision ||
+    !isRequestedPluginCopy(binding, target.marketplaceEntryName, sourceUrl) ||
+    claude?.cachePath !== binding.cachePath ||
+    !claude.details ||
+    (await getHeadCommitSha(binding.cachePath))?.toLowerCase() !== revision
+  )
+    return undefined;
+  return verifiedClaudeCopy(target.currentPlugin, binding);
+}
+
 /** The copy a fresh session would load for the row, when it verifies. */
 async function verifiedClaudeCopy(
   plugin: PluginInfo | undefined,
@@ -7930,7 +7534,7 @@ async function pluginUninstallPending(
 export function removeInstalledPluginCache(
   ...args: Parameters<typeof removeInstalledPluginCacheUnlocked>
 ): ReturnType<typeof removeInstalledPluginCacheUnlocked> {
-  return runSerializedPluginMutation(async () => {
+  return runPluginCacheWrite(async () => {
     assertCatalogHealth();
     return removeInstalledPluginCacheUnlocked(...args);
   });
@@ -7970,4 +7574,53 @@ export function uninstallClaudeInstalledItem(
     assertCatalogHealth();
     return uninstallClaudeInstalledItemUnlocked(...args);
   });
+}
+
+/**
+ * The catalog fields the local reader would serve for one managed plugin,
+ * derived exactly as `plugin-catalog-service.ts` derives its rows.
+ */
+export interface ManagedPluginCatalogEntry {
+  name: string;
+  description: string;
+  marketplaceName: string;
+  claudeSupported: boolean;
+  codexSupported: boolean;
+  harnessCompatibility?: HarnessCompatibility;
+}
+
+/**
+ * Returns a map from `{marketplace.id}/{plugin.name}` to the catalog fields of
+ * every locally managed (built-in and curated) plugin, using the in-memory
+ * scan cache. The daemon catalog route compares keys in both directions and
+ * every projected field with its persisted snapshot, including an empty
+ * current bundle after removals. See CAN-9911 S8.
+ */
+export async function readActiveManagedPluginEntries(): Promise<
+  ReadonlyMap<string, ManagedPluginCatalogEntry>
+> {
+  const rows = await settleAll([
+    scanBuiltInMarketplace(),
+    scanCuratedMarketplace(curatedMarketplaceScanDeps),
+  ]);
+  const result = new Map<string, ManagedPluginCatalogEntry>();
+  for (const marketplace of rows) {
+    if (!marketplace) continue;
+    for (const plugin of marketplace.plugins) {
+      const harnessCompatibility = parseHarnessCompatibility(
+        plugin.harnessCompatibility,
+      );
+      result.set(`${marketplace.id}/${plugin.name}`, {
+        name: plugin.name,
+        description: plugin.description ?? '',
+        marketplaceName: marketplace.name,
+        claudeSupported: plugin.providerSupport.claude === 'native',
+        // PluginProviderSupport.codex is required, so the !== undefined guard
+        // the daemon reader adds (plugin-read-storage.ts) is unnecessary here.
+        codexSupported: plugin.providerSupport.codex !== 'none',
+        ...(harnessCompatibility ? { harnessCompatibility } : {}),
+      });
+    }
+  }
+  return result;
 }

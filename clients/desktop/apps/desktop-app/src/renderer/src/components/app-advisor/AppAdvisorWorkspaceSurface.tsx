@@ -1,7 +1,7 @@
 import { OrchestratorOverlay } from '@canopy/ui-app/orchestrator/OrchestratorOverlay';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { APP_ADVISOR_DOCK_EDGE_ROOM_PX } from '@/lib/appAdvisorDockEdgeRoom';
-import { draftHasContent } from '@/lib/chat-draft-content';
+import { hasUnsentChatDraft } from '@/stores/chat/tab-utils';
 import {
   desktopFileSessionController,
   useDesktopFileSessionRevision,
@@ -64,6 +64,9 @@ import { CoworkArchiveOverlay } from '@/components/standalone-chat/CoworkArchive
 import { AppAdvisorNav } from '@/components/app-advisor/AppAdvisorNav';
 import { AppAdvisorTitlebarCorner } from '@/components/app-advisor/AppAdvisorTitlebarCorner';
 import { AppAdvisorTopBar } from '@/components/app-advisor/AppAdvisorTopBar';
+import { BotUpdateHost } from '@/components/bots/share/BotUpdateHost';
+import { DesktopBotModeIntroHost } from '@/components/bots/DesktopBotModeIntroHost';
+import { useActiveCustomBot } from '@/components/bots/useBotWorkspace';
 import { WorktreeGitActionError } from '@/components/github/WorktreeGitActionError';
 import { AppAdvisorFloatingSurface } from '@/components/app-advisor/AppAdvisorFloatingSurface';
 import { useAppAdvisorDockedBrowserFallback } from '@/components/app-advisor/useAppAdvisorDockedBrowserFallback';
@@ -73,15 +76,6 @@ import { subscribeBrowserPanelActivation } from '@/lib/browserPanelActivation';
 import { initBrowserPanelActivation } from '@/lib/panels/browser-panel-activation';
 import { ensureWorktreePanelLayout } from '@/lib/panels/persistence-bridge';
 import { makeWorktreePanelKey } from '@/stores/panelLayoutStore';
-
-/** Whether any App Advisor chat tab holds attachments waiting to send. */
-function hasPendingAttachments(
-  worktreeChats: ReturnType<typeof useChatStore.getState>['worktreeChats'],
-): boolean {
-  return Object.values(worktreeChats).some((chats) =>
-    chats.tabs.some((tab) => (tab.pendingAttachments?.length ?? 0) > 0),
-  );
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -109,6 +103,8 @@ export function AppAdvisorWorkspaceSurface({
   const scopedWorkspaceId = useStandaloneChatStore((s) => s.scopedWorkspaceId);
   const activeWorkEntryId = useStandaloneChatStore((s) => s.activeWorkEntryId);
   const botProjectId = useActiveBotProjectId();
+  // CAN-9529: the custom Bot this surface shows, for its update notice.
+  const activeCustomBot = useActiveCustomBot();
   const refreshWorkEntries = useStandaloneChatStore(
     (s) => s.refreshWorkEntries,
   );
@@ -155,16 +151,10 @@ export function AppAdvisorWorkspaceSurface({
   const lastArchivedOverviewRequest = useArchivedContainersStore(
     (s) => s.lastArchivedOverviewRequest,
   );
-  // Unsaved work in App Advisor: typed, unsent text, file references or
-  // attachments in any chat (the open composer, or a draft kept for another
-  // tab), or a file tab's unsaved edits. Reported so the main process keeps
-  // this page instead of remaking it, which would lose that work.
-  const hasUnsentChatDraft = useChatStore(
-    (s) =>
-      Object.keys(s.composerTextPresent).length > 0 ||
-      Object.values(s.tabDrafts).some(draftHasContent) ||
-      hasPendingAttachments(s.worktreeChats),
-  );
+  // Unsaved work in App Advisor: unsent chat work (`hasUnsentChatDraft`) or a
+  // file tab's unsaved edits. Reported so the main process keeps this page
+  // instead of remaking it, which would lose that work.
+  const hasUnsentChatWork = useChatStore(hasUnsentChatDraft);
   const fileTabIds = useChatStore((s) =>
     Object.values(s.worktreeChats)
       .flatMap((chats) => chats.tabs)
@@ -179,7 +169,7 @@ export function AppAdvisorWorkspaceSurface({
     fileTabIds
       .split('\n')
       .some((tabId) => desktopFileSessionController.isDirty(tabId));
-  const hasUnsentDraft = hasUnsentChatDraft || hasDirtyFile;
+  const hasUnsentDraft = hasUnsentChatWork || hasDirtyFile;
 
   // ---------------------------------------------------------------------------
   // Scoped store bootstrap
@@ -346,6 +336,8 @@ export function AppAdvisorWorkspaceSurface({
       botId: customBotIdForProject(botProjectId),
       activeWorkEntryId: defaultBot ? activeWorkEntryId : null,
       activeChatId: defaultBot ? activeChatId : null,
+      // Any Bot's selected entry, for the mirror's seen rule (CAN-9868).
+      shownWorkEntryId: activeWorkEntryId,
       navCollapsed,
       groupEditorId,
       settingsModalOpen,
@@ -369,7 +361,11 @@ export function AppAdvisorWorkspaceSurface({
       reportTimerRef.current = null;
       lastReportedRef.current = serialized;
       void window.api.appAdvisor.reportWindowUiState(state).catch(() => {
-        // Reports are best-effort; the next semantic change retries.
+        // Reports are best-effort. A failed one is sent again by the next
+        // effect run unless a newer report has gone out since (CAN-9868).
+        if (lastReportedRef.current === serialized) {
+          lastReportedRef.current = null;
+        }
       });
     }, UI_STATE_REPORT_THROTTLE_MS);
     return (): void => {
@@ -556,10 +552,27 @@ export function AppAdvisorWorkspaceSurface({
           data-main-frame-under-host-bar=""
         >
           {ready && !containerViewerOpen && (
-            <WorktreeGitActionError
-              projectId={botProjectId}
-              worktreeId={activeWorkEntryId}
-            />
+            <>
+              {/* CAN-9529: a shared Bot copy's "Update available". */}
+              {activeCustomBot !== null && (
+                <BotUpdateHost
+                  key={activeCustomBot.botId}
+                  botId={activeCustomBot.botId}
+                />
+              )}
+              {/* CAN-10161: the one-time "switch to Autopilot?" card. */}
+              {activeCustomBot !== null && (
+                <DesktopBotModeIntroHost
+                  key={`intro-${activeCustomBot.botId}`}
+                  botId={activeCustomBot.botId}
+                  botName={activeCustomBot.name}
+                />
+              )}
+              <WorktreeGitActionError
+                projectId={botProjectId}
+                worktreeId={activeWorkEntryId}
+              />
+            </>
           )}
           <section
             className="relative flex min-h-55 min-w-0 flex-1 flex-col overflow-hidden"
@@ -585,8 +598,10 @@ export function AppAdvisorWorkspaceSurface({
                   includeAuxWindowContent={true}
                   onNewChatTab={handleTabStripNewChat}
                   // The top bar above is the main window's, in another
-                  // renderer: the Activity button rides the tab strip.
+                  // renderer: the Activity button rides the tab strip, and
+                  // so does the restore of this Task's archived chats.
                   activityToggleInTabStrip={true}
+                  archivedChatsInTabStrip={true}
                 />
                 <CoworkArchiveOverlay surface="app-advisor" />
               </>
@@ -622,6 +637,21 @@ export function AppAdvisorWorkspaceSurface({
         {ready && !containerViewerOpen && (
           <>
             <AppAdvisorTopBar navCollapsed={navCollapsed} />
+            {/* CAN-9529: a shared Bot copy's "Update available". */}
+            {activeCustomBot !== null && (
+              <BotUpdateHost
+                key={activeCustomBot.botId}
+                botId={activeCustomBot.botId}
+              />
+            )}
+            {/* CAN-10161: the one-time "switch to Autopilot?" card. */}
+            {activeCustomBot !== null && (
+              <DesktopBotModeIntroHost
+                key={`intro-${activeCustomBot.botId}`}
+                botId={activeCustomBot.botId}
+                botName={activeCustomBot.name}
+              />
+            )}
             {/* A failed git or GitHub action from this work entry's chats (a
                 watched pull request that couldn't open), under the bar as on
                 the worktree page. */}

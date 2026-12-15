@@ -1,6 +1,7 @@
 import type { JSX, Ref } from 'react';
 import { STATUS_GLYPHS, type StatusGlyphState } from '../lib/status-glyph';
 import { CometSpinner } from './CometSpinner';
+import { ContinuousMotionSpan } from '../lib/ContinuousMotionSpan';
 import { StatusGlyph } from './StatusGlyph';
 
 /**
@@ -97,9 +98,14 @@ export function ProgressBar({
       className={`relative w-full overflow-hidden rounded-full bg-muted ${BAR_HEIGHT[size]}${hideLabel && className ? ` ${className}` : ''}`}
     >
       {indeterminate ? (
-        <div
-          className={`${BAR_FILL[tone]} h-full w-1/3 rounded-full animate-progress-indeterminate motion-reduce:animate-none`}
-        />
+        // The box that pauses the sweep is the track's size, not the sweep:
+        // the sweep leaves the track on every pass, which would read as
+        // offscreen and restart it.
+        <ContinuousMotionSpan className="absolute inset-0">
+          <span
+            className={`${BAR_FILL[tone]} block h-full w-1/3 rounded-full animate-progress-indeterminate motion-reduce:animate-none`}
+          />
+        </ContinuousMotionSpan>
       ) : (
         <div
           className={`${BAR_FILL[tone]} h-full w-full rounded-full transition-transform duration-300 ease-out motion-reduce:transition-none`}
@@ -115,7 +121,7 @@ export function ProgressBar({
       data-testid={dataTestId}
     >
       <div
-        className="flex min-w-0 items-baseline justify-between gap-3 text-xs"
+        className="flex min-w-0 items-baseline justify-between gap-3 text-caption"
         aria-hidden="true"
         data-progress-label-row=""
       >
@@ -405,7 +411,7 @@ export function ProgressStepMark({
 export function ProgressStageRule(): JSX.Element {
   return (
     <span
-      className="h-px w-1.5 bg-fg-primary/20"
+      className="h-px w-1.5 bg-line-base"
       data-progress-stage-separator=""
     />
   );

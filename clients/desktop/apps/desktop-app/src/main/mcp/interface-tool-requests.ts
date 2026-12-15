@@ -2,6 +2,8 @@ import type { BrowserWindow } from 'electron';
 import type { McpQuestionAnswer } from '@canopy/desktop-shared/types';
 import { requestAnswersFromRenderer } from '../canopy-tools/session-runtime';
 import { requestShowFilesThroughLease } from '../canopy-tools/show-files-runtime';
+import { type AgentInterfacePort } from '../agents/agent-interface-port';
+import { windowAgentInterfacePort } from '../agent-host-adapters/window-agent-interface-port';
 
 export type InterfaceAnswerRequest = Omit<
   Parameters<typeof requestAnswersFromRenderer>[0],
@@ -25,8 +27,11 @@ export interface InterfaceToolRequests {
     request: InterfaceShowFilesRequest,
     options?: { signal?: AbortSignal },
   ): ReturnType<typeof requestShowFilesThroughLease>;
-  /** The window two legacy runtimes still take: file comment broadcasts and worktree actions. CAN-4131 removes it. */
-  legacyWindow(): BrowserWindow | null;
+  /**
+   * The chat interface's port: worktree actions run with its runtime, and
+   * secret requests go through its broker (CAN-6995 S3-3).
+   */
+  readonly interfacePort: AgentInterfacePort;
 }
 
 export function createWindowInterfaceToolRequests(
@@ -37,6 +42,6 @@ export function createWindowInterfaceToolRequests(
       requestAnswersFromRenderer({ ...request, getWindow }),
     showFiles: (request, options) =>
       requestShowFilesThroughLease(request, options),
-    legacyWindow: getWindow,
+    interfacePort: windowAgentInterfacePort(getWindow),
   };
 }

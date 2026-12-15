@@ -10,7 +10,7 @@ import {
   PLAN_ERROR_CODES,
   PLAN_RESOURCE,
 } from '@canopy/protocol/canopy-core/core';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { getChatStateService } from '../services/chat-state-service';
 
 /** This file's one chat state handle (the core chat boundary). */
@@ -60,7 +60,7 @@ import { validateId } from '../lib/validation';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
 import { sendToWindow } from '../lib/window-send';
 import { showOpenDialogForEvent } from '../lib/dialog-window';
-import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import { registerIpcHandler } from './register';
 import {
   remoteBridgeCommitGuard,

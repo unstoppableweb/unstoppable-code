@@ -12,6 +12,13 @@ export {
   type ClaudeConnectorNoticeProps,
 } from './code/ClaudeConnectorNotice';
 export {
+  GatewayTurnFailedNotice,
+  type GatewayTurnFailedNoticeFailure,
+  type GatewayTurnFailedNoticeProps,
+  type GatewayTurnFailedNoticeResume,
+  type GatewayTurnFailedNoticeRetry,
+} from './code/GatewayTurnFailedNotice';
+export {
   QueuedMessageComposer,
   type QueuedMessageEditControls,
 } from './code/composer/QueuedMessageComposer';

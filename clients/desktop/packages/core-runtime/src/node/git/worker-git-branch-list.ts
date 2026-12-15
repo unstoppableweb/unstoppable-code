@@ -1,3 +1,4 @@
+import { WORKER_GIT_GRANTS } from '@canopy/protocol/canopy-core';
 import type {
   CanopyQueryHandler,
   WorkerGitBranchListParams,
@@ -5,7 +6,11 @@ import type {
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
-import { listGitBranches, type GitBranchListSources } from './branch-list';
+import {
+  allGitReadsSettled,
+  listGitBranches,
+  type GitBranchListSources,
+} from './branch-list';
 import {
   selectGitDefaultBranch,
   type GitDefaultBranchFacts,
@@ -64,6 +69,18 @@ export interface WorkerGitBranchListHost<
     context: CanopyHandlerContext,
   ): WorkerGitRepositoryReads;
   now(): number;
+  /**
+   * CAN-9912: the one writer of what a remote-verified default earns
+   * (freshness record, local origin/HEAD repair). Prepared before the lookup,
+   * so the effect binds the identity observed then; `null` applies none.
+   */
+  remoteDefaultEffect?(
+    repository: Repository,
+    context: CanopyHandlerContext,
+    scope: WorkerGitBranchListParams['scope'],
+  ): Promise<
+    ((defaultBranch: string, resolvedAt: number) => Promise<void>) | null
+  >;
 }
 
 export interface WorkerGitBranchListHandlers {
@@ -148,7 +165,15 @@ export function createWorkerGitBranchListHandlers<Repository>(
                 Promise.resolve(params.defaultBranchHint ?? null),
             };
       const now = host.now();
-      const [listed, headUnborn] = await Promise.all([
+      const effect =
+        !params.recordRemoteDefault ||
+        !context.caller.grants.includes(WORKER_GIT_GRANTS.write) ||
+        params.allowRemoteLookup === false
+          ? null
+          : await host
+              .remoteDefaultEffect?.(repository, context, params.scope)
+              .catch(() => null);
+      const [listed, headUnborn] = await allGitReadsSettled([
         listGitBranches(
           {
             readBranchRefs: reads.readBranchRefs,
@@ -167,6 +192,13 @@ export function createWorkerGitBranchListHandlers<Repository>(
           ? reads.readHeadUnborn?.().catch(() => undefined)
           : undefined,
       ]);
+      const verified = listed.defaultBranch;
+      // Effects cannot be rolled back; once they begin, drain them before success.
+      if (effect && verified.source === 'remote' && verified.defaultBranch) {
+        // Advisory worktree and HEAD reads can swallow their own abort.
+        context.signal.throwIfAborted();
+        await effect(verified.defaultBranch, now).catch(() => undefined);
+      }
       return {
         branches: listed.branches,
         defaultBranch: listed.defaultBranch.defaultBranch,

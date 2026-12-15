@@ -1,4 +1,12 @@
+import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { PlatformOperatingSystem as Os } from '@canopy/core-runtime';
+import {
+  canonicalizeCodexHomePath,
+  hashCodexHomePath,
+  resolveCodexHomeFromEnvironment,
+} from '../codex-home';
 import { createPlatformPathServices as P, PlatformPathError } from '../paths';
 
 type Env = Readonly<Record<string, string | undefined>>;
@@ -121,6 +129,69 @@ describe('createPlatformPathServices', () => {
       expect(rt('linux', '/root')).toBe('/root/runtime');
     } finally {
       process.env = saved;
+    }
+  });
+});
+
+describe('codex-home canonicalization and hashing', () => {
+  it('preserves trailing backslashes as distinct filenames on POSIX while stripping trailing slashes', async () => {
+    expect(await canonicalizeCodexHomePath('/homes/codex/', 'linux')).toBe(
+      '/homes/codex',
+    );
+    expect(await canonicalizeCodexHomePath('/homes/codex\\', 'linux')).toBe(
+      '/homes/codex\\',
+    );
+    expect(await hashCodexHomePath('/homes/codex', 'linux')).toBe(
+      await hashCodexHomePath('/homes/codex/', 'linux'),
+    );
+    expect(await hashCodexHomePath('/homes/codex', 'linux')).not.toBe(
+      await hashCodexHomePath('/homes/codex\\', 'linux'),
+    );
+  });
+
+  it('normalizes Windows separators, case, trailing slashes, and extended prefixes', async () => {
+    const baseHash = await hashCodexHomePath('C:\\Users\\Dev\\Codex', 'win32');
+    expect(await hashCodexHomePath('c:/users/dev/codex/', 'win32')).toBe(
+      baseHash,
+    );
+    expect(
+      await hashCodexHomePath('\\\\?\\C:\\Users\\Dev\\Codex\\', 'win32'),
+    ).toBe(baseHash);
+    expect(
+      await hashCodexHomePath('\\\\?\\UNC\\srv\\share\\codex\\', 'win32'),
+    ).toBe(await hashCodexHomePath('\\\\SRV\\SHARE\\CODEX', 'win32'));
+    expect(
+      resolveCodexHomeFromEnvironment({
+        environment: { CODEX_HOME: 'C:\\A', codex_home: 'C:\\B' },
+        os: 'win32',
+        homeDir: () => 'C:\\Users\\Dev',
+      }),
+    ).toBeNull();
+  });
+
+  it('matches native symlink/junction aliases and extended prefixes through realpath', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'codex-home-native-'));
+    try {
+      const target = join(root, 'target-codex');
+      const link = join(root, 'alias-codex');
+      await mkdir(target, { recursive: true });
+      await symlink(
+        target,
+        link,
+        process.platform === 'win32' ? 'junction' : 'dir',
+      );
+
+      const targetHash = await hashCodexHomePath(target);
+      expect(await hashCodexHomePath(link)).toBe(targetHash);
+      expect(await hashCodexHomePath(join(link, 'missing-leaf'))).toBe(
+        await hashCodexHomePath(join(target, 'missing-leaf')),
+      );
+      if (process.platform === 'win32') {
+        expect(await hashCodexHomePath(`\\\\?\\${target}`)).toBe(targetHash);
+        expect(await hashCodexHomePath(`\\\\?\\${link}\\`)).toBe(targetHash);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
 });

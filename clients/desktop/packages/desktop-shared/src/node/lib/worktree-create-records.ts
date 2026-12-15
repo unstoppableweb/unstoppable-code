@@ -11,7 +11,10 @@ import { WorktreeRegistryUnreadableError } from '@canopy/core-runtime/node/w5/wo
 import type { WorktreeData } from '../../types';
 import type { WorktreeListRepository } from '@canopy/core-runtime/node/w5/worktree-list-repository';
 import { withStorageAdmission } from '@canopy/execution-engine/node/lib/storage-admission';
-import { getWorkspacesRootDir } from './workspace-cli-reads';
+import {
+  getWorkspacesRootDir,
+  loadWorkspaceWorktreeCheckoutRoot,
+} from './workspace-cli-reads';
 import {
   getSingleRepoWorktreeDir,
   getWorktreesFilePath,
@@ -120,11 +123,21 @@ export function updateCliWorktreeListRepository<T>(
 }
 
 /** CLI lifecycle order: checkout resource, then list. Git holds no list lock. */
-export function lockCheckout<T>(
+export async function lockCheckout<T>(
   workspaceId: string,
   worktreeId: string,
   work: () => Promise<T>,
 ): Promise<T> {
+  // The lock names the checkout path, under the root the manifest records. A
+  // manifest that exists but can't be read could name the other root, where
+  // desktop would lock, so the two processes would not exclude each other.
+  // A missing manifest locks under `worktrees/`, as desktop resolves it, and
+  // the operation's own reads refuse it.
+  const root = await loadWorkspaceWorktreeCheckoutRoot(workspaceId);
+  if (!root.known && root.error !== undefined)
+    throw new Error(
+      `The project's settings can't be read, so its worktree checkout can't be locked: ${root.error.message}`,
+    );
   return withW5ProcessFileLocks(
     [getSingleRepoWorktreeDir(workspaceId, worktreeId)],
     { dataRoot: getCanopyDataDir() },

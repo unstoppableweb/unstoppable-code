@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 /**
@@ -46,4 +46,30 @@ export function writeJsonl(filePath, values) {
 export function isoDay(value = Date.now()) {
   const date = value instanceof Date ? value : new Date(value);
   return date.toISOString().slice(0, 10);
+}
+
+/**
+ * The directory holding a workspace's worktree checkouts, as its
+ * `workspace.json` records it: `worktrees.noindex` for a code workspace the
+ * app created on macOS, otherwise (or without a manifest) `worktrees`.
+ *
+ * @param {string} userDataDir the app data root
+ * @param {string} workspaceId the workspace id
+ * @returns {string} the checkout root directory name
+ */
+export function worktreeCheckoutRootName(userDataDir, workspaceId) {
+  let manifest;
+  try {
+    manifest = JSON.parse(
+      readFileSync(
+        path.join(userDataDir, 'workspaces', workspaceId, 'workspace.json'),
+        'utf8',
+      ),
+    );
+  } catch {
+    return 'worktrees';
+  }
+  return manifest?.worktreeCheckoutRoot === 'worktrees.noindex'
+    ? 'worktrees.noindex'
+    : 'worktrees';
 }

@@ -66,11 +66,10 @@ function noop(): void {}
 /**
  * Copy/open actions for a shareable link attached to a toast. Rendered inside
  * both the compact toast and its detail modal so a "shared" notification always
- * hands the user the link. Both are the standard toast action button (the
- * `NoticeButton` recovery actions such as "Allow all sites" use), each with a
- * leading glyph, so they read as one set of peer actions (CAN-3510). Copy is
- * the shared `CopyLinkButton` in its `notice` variant, so its copy behavior and
- * `Copied` confirmation stay in one place. Clicks stop propagation so they
+ * hands the user the link. Both are the standard 28px toast action button,
+ * each with a leading glyph, so they read as one set of peer actions
+ * (CAN-3510). Copy is the shared `CopyLinkButton` in its `notice` variant, so
+ * its copy behavior and `Copied` confirmation stay in one place. Clicks stop propagation so they
  * never trigger the toast's own navigate-and-dismiss behavior.
  */
 function ToastLinkActions({ link }: { link: ToastLink }): JSX.Element {
@@ -91,13 +90,15 @@ function ToastLinkActions({ link }: { link: ToastLink }): JSX.Element {
         dataTestId="toast-copy-link"
         write={copyTextToClipboard}
       />
-      <NoticeButton
+      <Button
+        size="sm"
+        leadingIcon
         onClick={handleOpen}
         data-testid="toast-open-link"
-        icon={<ExternalIcon size="sm" />}
       >
+        <ExternalIcon size="sm" aria-hidden="true" />
         {OPEN_LABEL}
-      </NoticeButton>
+      </Button>
     </div>
   );
 }
@@ -188,7 +189,8 @@ function ModalMetaDetails({
         <span>
           <span className="fg-secondary/60">Title</span>{' '}
           <span
-            className="font-semibold fg-primary/80"
+            // A custom Bot's chat toast is titled with the Bot's name.
+            className={`font-semibold fg-primary/80 ${POSTHOG_REPLAY_MASK_CLASS}`}
             data-testid="toast-detail-title"
           >
             {meta.title}
@@ -566,6 +568,7 @@ function StackToastCardBody({
         {copyDetails !== undefined && (
           <CopyDetailsButton
             details={copyDetails}
+            size="sm"
             write={copyTextToClipboard}
             data-testid="toast-copy-details"
           />

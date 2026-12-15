@@ -5,10 +5,9 @@
  * workspace's allowed roots; main stays authoritative and these checks only
  * decide whether to offer the action.
  */
-import {
-  SHARED_CONTAINER_VIEWER_PROJECT_ID,
-  type ShowFilesWorkspaceTarget,
-  type ShowInFinderRequest,
+import type {
+  ShowFilesWorkspaceTarget,
+  ShowInFinderRequest,
 } from '@canopy/desktop-shared/types';
 import { readRemoteControlContext } from '@/stores/remoteControlStore';
 
@@ -62,8 +61,6 @@ export function resolveLocalFileActionRequest({
   if (!absolutePath || !isAbsoluteLocalPath(absolutePath)) return undefined;
   const scope = target ?? surfaceScope;
   if (!scope.projectId || !scope.worktreeId) return undefined;
-  // A shared-container replica is read-only wherever it is shown.
-  if (scope.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) return undefined;
   if (surfaceReadOnly && sameScope(scope, surfaceScope)) return undefined;
   return {
     absolutePath,

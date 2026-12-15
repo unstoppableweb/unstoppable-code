@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { createContext, useContext, useEffect, useState } from 'react';
 import { allowsRemoteImages } from '@canopy/app-core';
 import { useOptionalCanopyClient } from '@canopy/app-state';
 import { useCustomizeDiscoveryEnabled } from '@canopy/ui-app/customize-discovery';
@@ -35,8 +35,18 @@ export function safeRemoteImageUrl(value: string | undefined): string | null {
  */
 export function useRemoteImagesAllowed(): boolean {
   const client = useOptionalCanopyClient();
-  return client === null || allowsRemoteImages(client.capabilities);
+  const blocked = useContext(RemoteImagesBlockedContext);
+  return (
+    !blocked && (client === null || allowsRemoteImages(client.capabilities))
+  );
 }
+
+/**
+ * True where content from someone else (a live share's transcript) is shown:
+ * remote images there never load, so the content can't reach out from this
+ * computer.
+ */
+export const RemoteImagesBlockedContext = createContext(false);
 
 /** Resolve an untrusted image without allowing the renderer to request it. */
 export function useSafeRemoteImageUrl(

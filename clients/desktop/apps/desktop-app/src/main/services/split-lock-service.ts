@@ -174,10 +174,63 @@ function targetKey(workspaceId: string, worktreeId: string): string | null {
   }
 }
 
+/** Workflow controls being sent to core-daemon, each keeping split starts out of its worktree. */
+const workflowControlHolds = new Set<{
+  readonly workspaceId: string;
+  readonly worktreeId: string;
+}>();
+
+/**
+ * Refuses a workflow control in a split-locked worktree and, when it is
+ * not locked, keeps a Split PR from starting there until the returned
+ * release runs (CAN-9910 S3). A control core-daemon carries out starts its
+ * run there only once the daemon has it, so the check and the start are not
+ * one step: the hold spans that gap, from the check until the daemon
+ * answered. Synchronous, so the check and the hold are atomic with a
+ * split's own `acquire`. The release is idempotent.
+ */
+export function holdSplitStartsForWorkflowControl(
+  workspaceId: string,
+  worktreeId: string,
+  operation: string,
+): () => void {
+  assertNotSplitLocked(workspaceId, worktreeId, operation);
+  const hold = { workspaceId, worktreeId };
+  workflowControlHolds.add(hold);
+  return (): void => {
+    workflowControlHolds.delete(hold);
+  };
+}
+
+/** Whether a workflow control being sent holds split starts out of the worktree `key` names. */
+function hasWorkflowControlHold(
+  workspaceId: string,
+  worktreeId: string,
+  key?: string,
+): boolean {
+  for (const hold of workflowControlHolds) {
+    if (hold.workspaceId === workspaceId && hold.worktreeId === worktreeId)
+      return true;
+    if (
+      key !== undefined &&
+      targetKey(hold.workspaceId, hold.worktreeId) === key
+    )
+      return true;
+  }
+  return false;
+}
+
 function assertSplitStartAllowed(
   workspaceId: string,
   worktreeId: string,
+  key?: string,
 ): void {
+  if (hasWorkflowControlHold(workspaceId, worktreeId, key)) {
+    throw new SplitLockError(
+      'A workflow in this worktree is resuming or retrying. Try again once it has started.',
+      { workspaceId, worktreeId, operation: 'acquire' },
+    );
+  }
   try {
     assertWorkspaceTargetRuntimeStartAllowed(workspaceId, worktreeId);
   } catch (error) {
@@ -234,8 +287,9 @@ export async function prepareSplitLock(
     );
   }
   const take = (): HeldSplitLock => {
-    // Deletion and retention leases may have been taken since preparing.
-    assertSplitStartAllowed(workspaceId, worktreeId);
+    // Deletion and retention leases, and workflow control holds, may have
+    // been taken since preparing.
+    assertSplitStartAllowed(workspaceId, worktreeId, key);
     if (lockedWorktrees.has(key)) {
       throw new SplitLockError(
         'A Split PR workflow is already in progress for this worktree.',

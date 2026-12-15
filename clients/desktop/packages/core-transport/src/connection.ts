@@ -542,6 +542,7 @@ class FramedConnection implements CanopyFramedConnection {
   private peerMessageBytes: number;
   private closeReason: CanopyErrorPayload = CONNECTION_CLOSED;
   connectionId = '';
+  readonly transportClosed: Promise<void>;
   readonly signal = this.controller.signal;
 
   constructor(
@@ -561,7 +562,12 @@ class FramedConnection implements CanopyFramedConnection {
       for (const waiter of waiters) waiter.resolve();
     });
     duplex.on('end', () => this.finish(CONNECTION_CLOSED));
-    duplex.on('close', () => this.finish(CONNECTION_CLOSED));
+    this.transportClosed = new Promise<void>((resolve) => {
+      duplex.once('close', () => {
+        resolve();
+        this.finish(CONNECTION_CLOSED);
+      });
+    });
     duplex.on('error', () => this.finish(CONNECTION_CLOSED));
   }
 

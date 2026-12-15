@@ -44,7 +44,7 @@ import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posth
 
 export interface CoworkTopBarProps {
   workspaceId: string;
-  /** Read-only shared-container slots; omitting this keeps normal Cowork behavior. */
+  /** Read-only slots; omitting this keeps normal Cowork behavior. */
   readOnlyContent?: {
     leadingAccessory?: ReactNode;
     statusContent: ReactNode;

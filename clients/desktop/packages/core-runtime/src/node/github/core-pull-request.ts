@@ -78,6 +78,8 @@ export interface CorePullRequestHost {
 export interface PullRequestWriteReceipt {
   readonly github: GitHubRepositoryRef;
   readonly number: number;
+  /** CAN-9827: this core's own create made it; absent when it adopted one. */
+  readonly created?: true;
 }
 
 export interface CorePullRequestHandlerOptions {
@@ -113,6 +115,22 @@ export interface CorePullRequestInstructionHandlers {
     'core.pullRequest.update',
     CanopyHandlerContext
   >;
+  'core.pullRequest.close': CanopyInstructionHandler<
+    'core.pullRequest.close',
+    CanopyHandlerContext
+  >;
+  'core.pullRequest.reopen': CanopyInstructionHandler<
+    'core.pullRequest.reopen',
+    CanopyHandlerContext
+  >;
+  'core.pullRequest.labels.replace': CanopyInstructionHandler<
+    'core.pullRequest.labels.replace',
+    CanopyHandlerContext
+  >;
+  'core.pullRequest.reviewers.request': CanopyInstructionHandler<
+    'core.pullRequest.reviewers.request',
+    CanopyHandlerContext
+  >;
 }
 
 const FAILURE_CODES = {
@@ -125,11 +143,18 @@ const LIST_FAILURE_CODES = {
 const CREATE_FAILURE_CODES = {
   notAuthenticated: 'core.pullRequest.notAuthenticated',
   baseRejected: 'core.pullRequest.create.baseRejected',
+  noCredential: 'core.pullRequest.noCredential',
 } as const;
 const UPDATE_FAILURE_CODES = {
   notAuthenticated: 'core.pullRequest.notAuthenticated',
   notFound: 'core.pullRequest.notFound',
   baseRejected: 'core.pullRequest.update.baseRejected',
+  noCredential: 'core.pullRequest.noCredential',
+} as const;
+const LIFECYCLE_FAILURE_CODES = {
+  notAuthenticated: 'core.pullRequest.notAuthenticated',
+  notFound: 'core.pullRequest.notFound',
+  noCredential: 'core.pullRequest.noCredential',
 } as const;
 // One GitHub page: each item carries its first page of checks and review
 // threads, so a page this size keeps one query within GitHub's limits.
@@ -425,7 +450,10 @@ type CorePullRequestWriteCode =
   | 'core.pullRequest.merge.headMismatch'
   | 'core.pullRequest.merge.revisionConflict'
   | 'core.pullRequest.merge.notMergeable'
-  | 'core.pullRequest.merge.mergeQueueRequired';
+  | 'core.pullRequest.merge.mergeQueueRequired'
+  | 'core.pullRequest.close.revisionConflict'
+  | 'core.pullRequest.reopen.revisionConflict'
+  | 'core.pullRequest.notSent';
 
 function integrationUnavailable(): CanopyOperationError {
   return new CanopyOperationError({
@@ -439,7 +467,7 @@ function integrationUnavailable(): CanopyOperationError {
 function notSent(): CanopyOperationError {
   return failure(
     'cancelled',
-    null,
+    'core.pullRequest.notSent',
     'The call was cancelled before GitHub was asked to change anything.',
   );
 }
@@ -581,6 +609,7 @@ export function createCorePullRequestInstructionHandlers(
       );
     if (context.signal.aborted) throw notSent();
     let located: GitHubPullRequestLocator;
+    let createdHere = false;
     try {
       located = await host.github.createPullRequest(github, {
         headBranch: params.headBranch,
@@ -589,6 +618,7 @@ export function createCorePullRequestInstructionHandlers(
         body: params.body,
         draft: params.draft,
       });
+      createdHere = true;
     } catch (error) {
       if (!isGitHubRequestError(error, 'duplicate'))
         throw keyedGitHubFailure(error, CREATE_FAILURE_CODES);
@@ -607,6 +637,7 @@ export function createCorePullRequestInstructionHandlers(
         throw keyedGitHubFailure(error, CREATE_FAILURE_CODES);
       located = existing;
     }
+    if (createdHere) return { github, number: located.number, created: true };
     return { github, number: located.number };
   };
 
@@ -878,6 +909,11 @@ export function createCorePullRequestInstructionHandlers(
             context,
           ),
       );
+      if (written.created === true)
+        return {
+          ...(await projectWritten(repository, written, context)),
+          created: true,
+        };
       return projectWritten(repository, written, context);
     },
     'core.pullRequest.update': async (params, context) => {
@@ -928,6 +964,155 @@ export function createCorePullRequestInstructionHandlers(
         ]),
         identity.repository,
         () => update(params, identity, patch, context),
+      );
+      return projectWritten(identity.repository, written, context);
+    },
+    'core.pullRequest.close': async (params, context) => {
+      const identity = parsePullRequestId(params.pullRequestId);
+      if (!identity) throw invalidId();
+      const written = await runKeyed(
+        {
+          principalId: context.caller.principalId,
+          operation: 'core.pullRequest.close',
+          idempotencyKey: idempotencyKeyOf(context),
+        },
+        JSON.stringify([params.pullRequestId, params.expectedRevision]),
+        identity.repository,
+        async () => {
+          const github = await resolve(host, identity.repository, 'write');
+          if (!sameGitHubRepository(github, identity.github))
+            throw repositoryUnavailable();
+          const ref = { ...identity.github, number: identity.number };
+          let current: GitHubPullRequestRecord;
+          try {
+            current = await host.github.getPullRequest(ref, {
+              refresh: true,
+              signal: context.signal,
+            });
+          } catch (error) {
+            // gitHubFailure (non-keyed) so the lifecycle route knows the write
+            // was not attempted and can surface the error rather than throwing
+            // writeMayHaveCompleted.
+            throw gitHubFailure(error, LIFECYCLE_FAILURE_CODES);
+          }
+          if (revisionOf(current) !== params.expectedRevision)
+            throw failure(
+              'conflict',
+              'core.pullRequest.close.revisionConflict',
+              'The pull request changed since the expected revision.',
+              'pull-request',
+            );
+          if (context.signal.aborted) throw notSent();
+          try {
+            await host.github.closePullRequest(ref);
+          } catch (error) {
+            throw keyedGitHubFailure(error, LIFECYCLE_FAILURE_CODES);
+          }
+          return { github: identity.github, number: identity.number };
+        },
+      );
+      return projectWritten(identity.repository, written, context);
+    },
+    'core.pullRequest.reopen': async (params, context) => {
+      const identity = parsePullRequestId(params.pullRequestId);
+      if (!identity) throw invalidId();
+      const written = await runKeyed(
+        {
+          principalId: context.caller.principalId,
+          operation: 'core.pullRequest.reopen',
+          idempotencyKey: idempotencyKeyOf(context),
+        },
+        JSON.stringify([params.pullRequestId, params.expectedRevision]),
+        identity.repository,
+        async () => {
+          const github = await resolve(host, identity.repository, 'write');
+          if (!sameGitHubRepository(github, identity.github))
+            throw repositoryUnavailable();
+          const ref = { ...identity.github, number: identity.number };
+          let current: GitHubPullRequestRecord;
+          try {
+            current = await host.github.getPullRequest(ref, {
+              refresh: true,
+              signal: context.signal,
+            });
+          } catch (error) {
+            // gitHubFailure (non-keyed) so the lifecycle route knows the write
+            // was not attempted and can surface the error rather than throwing
+            // writeMayHaveCompleted.
+            throw gitHubFailure(error, LIFECYCLE_FAILURE_CODES);
+          }
+          if (revisionOf(current) !== params.expectedRevision)
+            throw failure(
+              'conflict',
+              'core.pullRequest.reopen.revisionConflict',
+              'The pull request changed since the expected revision.',
+              'pull-request',
+            );
+          if (context.signal.aborted) throw notSent();
+          try {
+            await host.github.reopenPullRequest(ref);
+          } catch (error) {
+            throw keyedGitHubFailure(error, LIFECYCLE_FAILURE_CODES);
+          }
+          return { github: identity.github, number: identity.number };
+        },
+      );
+      return projectWritten(identity.repository, written, context);
+    },
+    'core.pullRequest.labels.replace': async (params, context) => {
+      const identity = parsePullRequestId(params.pullRequestId);
+      if (!identity) throw invalidId();
+      const written = await runKeyed(
+        {
+          principalId: context.caller.principalId,
+          operation: 'core.pullRequest.labels.replace',
+          idempotencyKey: idempotencyKeyOf(context),
+        },
+        JSON.stringify([params.pullRequestId, params.labels]),
+        identity.repository,
+        async () => {
+          const github = await resolve(host, identity.repository, 'write');
+          if (!sameGitHubRepository(github, identity.github))
+            throw repositoryUnavailable();
+          const ref = { ...identity.github, number: identity.number };
+          if (context.signal.aborted) throw notSent();
+          try {
+            await host.github.replacePullRequestLabels(ref, params.labels);
+          } catch (error) {
+            throw keyedGitHubFailure(error, LIFECYCLE_FAILURE_CODES);
+          }
+          return { github: identity.github, number: identity.number };
+        },
+      );
+      return projectWritten(identity.repository, written, context);
+    },
+    'core.pullRequest.reviewers.request': async (params, context) => {
+      const identity = parsePullRequestId(params.pullRequestId);
+      if (!identity) throw invalidId();
+      const written = await runKeyed(
+        {
+          principalId: context.caller.principalId,
+          operation: 'core.pullRequest.reviewers.request',
+          idempotencyKey: idempotencyKeyOf(context),
+        },
+        JSON.stringify([params.pullRequestId, params.reviewers]),
+        identity.repository,
+        async () => {
+          const github = await resolve(host, identity.repository, 'write');
+          if (!sameGitHubRepository(github, identity.github))
+            throw repositoryUnavailable();
+          const ref = { ...identity.github, number: identity.number };
+          if (context.signal.aborted) throw notSent();
+          try {
+            await host.github.requestPullRequestReviewers(
+              ref,
+              params.reviewers,
+            );
+          } catch (error) {
+            throw keyedGitHubFailure(error, LIFECYCLE_FAILURE_CODES);
+          }
+          return { github: identity.github, number: identity.number };
+        },
       );
       return projectWritten(identity.repository, written, context);
     },

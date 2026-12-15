@@ -4,6 +4,7 @@ import { withBackgroundRefusalAsToolError } from '../services/background-executi
 import { executeShowCapabilities } from '../canopy-tools/show-capabilities';
 import {
   appAdvisorPipelinesActionCatalog,
+  appAdvisorSharedArtifactActionCatalog,
   searchAgentActionCatalog,
   installedItemActionCatalog,
   experimentActionCatalog,
@@ -45,7 +46,7 @@ import type { InterfaceToolName } from '@canopy/protocol/canopy-core';
 import {
   hasInterfaceTool,
   localMainWindowServes,
-} from '../agents/interface-tool-binding';
+} from '@canopy/desktop-shared/node/agent/interface-tool-binding';
 import {
   appAdvisorGetScriptOutputSchema,
   appAdvisorReadPipelineYamlSchema,
@@ -70,6 +71,19 @@ import {
 } from '../project-discovery/task-reference';
 import { scriptPreferencesActionSchema } from '@canopy/agent-actions/families/settings/script-preferences';
 import { routeAppAdvisorAction } from './action-router';
+import {
+  DEFAULT_BOT_MODE_GATE_DEPS,
+  botModeRefusal,
+  type BotModeGrant,
+} from './bot-mode-gate';
+import { isBotModesEnabled } from '../bots/bot-modes-rollout';
+import {
+  RUN_CHECK_UNAVAILABLE,
+  onceRunCheckPlan,
+  resolveRunCheckCall,
+  runCheckTool,
+} from './run-check-tool';
+import { runApprovedAction } from './run-approved-action';
 import { appAdvisorActionDisposition } from '@canopy/desktop-shared/lib/app-advisor-action-dispositions';
 import { projectSetupWatchersResultForProvider } from '@canopy/desktop-shared/lib/app-advisor-watchers';
 import { getFeatureFlagService } from '../feature-flags';
@@ -79,7 +93,9 @@ import { conversationActionCatalog } from '@canopy/agent-actions/families/conver
 import { conversationReadOfferedIn } from '../agent-actions/desktop-conversation-port';
 import { readWatcherOutputPreview } from './local-watcher-output';
 import { isBotsExperimentEnabled } from '../bots/gate';
+import { DiscoveryError } from '../project-discovery/errors';
 import { runBotChatMemoryTool } from '../bots/memory-tools';
+import { runRecordDecisionTool } from '../bots/decision-tool';
 import {
   ambientTurnToolRefusal,
   isAmbientTurnActionAllowed,
@@ -99,7 +115,15 @@ function actionIssueMessages(issues: readonly z.core.$ZodIssue[]): string[] {
     if (issue.code !== 'invalid_union') return [issue.message];
     const selected = issue.errors.filter(
       (branch) =>
-        !branch.some((inner) => inner.path[inner.path.length - 1] === 'type'),
+        !branch.some((inner) => inner.path[inner.path.length - 1] === 'type') &&
+        // CAN-9971: panel.add_tab is selected by its own `kind`, so it reports
+        // only that for every other action that has one, such as bots.propose.
+        !branch.every(
+          (inner) =>
+            inner.code === 'invalid_union' &&
+            inner.errors.length === 0 &&
+            inner.path.length === 1,
+        ),
     );
     return selected.length === 1 && selected[0]
       ? actionIssueMessages(selected[0])
@@ -185,6 +209,7 @@ function sharedEngineActionCatalog(): readonly AgentActionCatalogEntry[] {
     ...remoteControlActionCatalog(),
     ...settingsActionCatalog(),
     ...appAdvisorPipelinesActionCatalog(),
+    ...appAdvisorSharedArtifactActionCatalog(),
   ];
 }
 
@@ -519,6 +544,17 @@ export interface AppAdvisorToolContext extends CanopyInjectedToolContext {
    * call answers that this chat has no memory tools.
    */
   memoryTools?: { provider: string };
+  /**
+   * Present only for a Bot chat session that started with RecordDecision
+   * (CAN-10156). Without it the call answers that the tool is unavailable.
+   */
+  decisionTool?: true;
+  /**
+   * RunApprovedAction over the MCP proxy (CAN-10157 S6c): the fingerprint of
+   * the stored call whose direct transport the reply has, or null when the
+   * proxy couldn't read one.
+   */
+  approvedRunTransportFor?: string | null;
 }
 
 function isSlackThreadActionType(type: string): boolean {
@@ -540,6 +576,26 @@ export function getDispatchRequestId(
   return undefined;
 }
 
+/**
+ * A local watcher's expected refusal reaches the model as a tool error with
+ * its fixed copy (no folder for the command, a custom Bot's own folder, a
+ * terminal-interface Bot chat), instead of a failed call that the terminal's
+ * MCP route reports as "Internal error" (CAN-9797). Only the watcher
+ * service's `unsupported_action` refusals pass; any other failure still
+ * fails the call and is logged without its text.
+ */
+async function localWatcherRefusalAsToolError(
+  run: () => Promise<CanopyInjectedToolTextResult>,
+): Promise<CanopyInjectedToolTextResult> {
+  try {
+    return await run();
+  } catch (error) {
+    if (error instanceof DiscoveryError && error.code === 'unsupported_action')
+      return { text: error.message, isError: true };
+    throw error;
+  }
+}
+
 export async function executeAppAdvisorTool(
   canonicalKey: AppAdvisorToolKey,
   rawArgs: unknown,
@@ -551,11 +607,16 @@ export async function executeAppAdvisorTool(
   );
 }
 
+/**
+ * `grant` is set only by RunApprovedAction (CAN-10157) for the stored call it
+ * claimed; no route or tool argument can reach it.
+ */
 async function runAppAdvisorTool(
   canonicalKey: AppAdvisorToolKey,
   rawArgs: unknown,
   runtime: AppAdvisorToolRuntime,
   context?: AppAdvisorToolContext,
+  grant?: BotModeGrant,
 ): Promise<CanopyInjectedToolTextResult> {
   // An ambient Slack turn (CAN-9801) calls only its read-only tools and
   // actions; this is every harness's one route to the Orchestrator's tools.
@@ -565,6 +626,39 @@ async function runAppAdvisorTool(
     rawArgs,
   );
   if (ambientRefusal !== null) return { text: ambientRefusal, isError: true };
+  // Bot modes (CAN-10154): what the Bot's mode allows, read for this call.
+  // RunCheck's plan is resolved at most once, only when the gate needs it,
+  // and the handler runs the plan the gate classified (CAN-10170 R7). The
+  // gate reads it only for RunCheck.
+  const runCheckPlan = onceRunCheckPlan(() => resolveRunCheckCall(rawArgs));
+  const pendingModeRefusal = botModeRefusal(
+    runtime.watcherDestination,
+    canonicalKey,
+    rawArgs,
+    DEFAULT_BOT_MODE_GATE_DEPS,
+    {
+      ...(context?.toolUseId ? { toolUseId: context.toolUseId } : {}),
+      canonicalizeAction: (action) =>
+        withCanonicalDispatchWorktrees(action, runtime),
+      ...(grant ? { grant } : {}),
+      plan: runCheckPlan,
+    },
+  );
+  if (pendingModeRefusal !== null) {
+    const modeRefusal = await pendingModeRefusal;
+    if (modeRefusal !== null)
+      return { text: jsonText(modeRefusal), isError: true };
+  }
+  if (canonicalKey === 'run_check')
+    // With the switch off at the gate, the handler never runs the call: no
+    // plan is read without the mode (CAN-10170 R7).
+    return pendingModeRefusal === null
+      ? { text: RUN_CHECK_UNAVAILABLE, isError: true }
+      : runCheckTool(runtime.watcherDestination, rawArgs, runCheckPlan, {
+          isEnabled: () => isBotModesEnabled(),
+          resolveAgain: () => resolveRunCheckCall(rawArgs),
+          ...(context?.signal ? { signal: context.signal } : {}),
+        });
   const ambient = isAmbientTurnActive(runtime.watcherDestination);
   if (context?.interfaceTools)
     runtime.rememberInterfaceTools(context.interfaceTools);
@@ -1017,24 +1111,20 @@ async function runAppAdvisorTool(
       if (!parsed.success) return invalidArguments('ScheduleWakeup');
       if (!runtime.scheduleWakeup)
         return { text: 'Scheduled wakeup is unavailable.', isError: true };
-      return {
-        text: JSON.stringify({
-          ok: true,
-          watcher: await runtime.scheduleWakeup(parsed.data, context),
-        }),
-      };
+      const watcher = runtime.scheduleWakeup(parsed.data, context);
+      return localWatcherRefusalAsToolError(async () => ({
+        text: JSON.stringify({ ok: true, watcher: await watcher }),
+      }));
     }
     case 'watch_command': {
       const parsed = watchCommandSchema.safeParse(rawArgs);
       if (!parsed.success) return invalidArguments('WatchCommand');
       if (!runtime.watchCommand)
         return { text: 'Command watcher is unavailable.', isError: true };
-      return {
-        text: JSON.stringify({
-          ok: true,
-          watcher: await runtime.watchCommand(parsed.data, context),
-        }),
-      };
+      const watcher = runtime.watchCommand(parsed.data, context);
+      return localWatcherRefusalAsToolError(async () => ({
+        text: JSON.stringify({ ok: true, watcher: await watcher }),
+      }));
     }
     case 'add_ledger_entry':
     case 'search_ledger_entries':
@@ -1073,6 +1163,25 @@ async function runAppAdvisorTool(
           : {}),
       });
     }
+    case 'run_approved_action':
+      // The chat comes from the runtime; the stored call runs through this
+      // same route, with its gate, in this call's context.
+      return runApprovedAction(
+        runtime.watcherDestination,
+        rawArgs,
+        context?.toolUseId,
+        (key, args, claimed) =>
+          runAppAdvisorTool(key, args, runtime, context, claimed),
+        undefined,
+        {
+          ...(context?.approvedRunTransportFor !== undefined
+            ? { transportFor: context.approvedRunTransportFor }
+            : {}),
+          ...(context?.signal ? { signal: context.signal } : {}),
+        },
+      );
+    case 'record_decision':
+      return runRecordDecisionTool(rawArgs, context?.decisionTool === true);
     default: {
       const exhaustive: never = canonicalKey;
       return {

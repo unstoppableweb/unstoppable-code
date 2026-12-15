@@ -4,20 +4,20 @@ import {
   restoreArchivedWorkspaceRootPayload,
   type ArchivedWorkspaceRepositoryRelocation,
 } from './archived-workspace-root-payload';
-import { migrateLegacyChatScope } from './legacy-chat-migration';
+import { migrateLegacyChatScope } from '../services/chat-state-v2-repository';
 import {
   ChatStateV2Backend,
   type ChatReadSelection,
 } from '../services/chat-state-v2-backend';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   access,
   lstat,
   mkdir,
   readFile,
   readdir,
-  rename,
   rm,
   stat,
   writeFile,
@@ -30,6 +30,7 @@ import {
   type ArchivedContainerManifest,
   type ArchivedContainerSummary,
   type ArchivedGitState,
+  type ArchivedProjectMcpServer,
   type ChatTabsFile,
   type TrackedPlansFile,
 } from '@canopy/desktop-shared/types';
@@ -47,6 +48,7 @@ import {
   finishEntryCostArchive,
 } from '../cost-index/lifecycle';
 import { KeyedAsyncLock } from './keyed-async-lock';
+import { assertNoW5LockFreeStep } from '@canopy/core-runtime/node/w5/repository-locks';
 import {
   ContainedPathRefusedError,
   isPathInside,
@@ -56,7 +58,6 @@ import {
 import { logMainProcessWarn } from './main-process-logging';
 import {
   getArchivedContainerAttachmentsDir,
-  getArchivedContainerCostDir,
   getArchivedContainerChatArchivesPath,
   getArchivedContainerChatsPath,
   getArchivedContainerDir,
@@ -68,11 +69,11 @@ import {
   getArchivedContainerWorkspaceRootDir,
   getArchivedContainersRootDir,
   getTrackedPlansFilePath,
-  getEntryCostDir,
   getWorktreeAttachmentsDir,
   getWorktreeSummaryFilePath,
   getWorkspaceWorktreeDir,
 } from './paths';
+import { renameWithRetry } from './atomic-file';
 import { isErrnoException } from './type-guards';
 import { validateId } from './validation';
 import { sendToAllWindows } from './window-send';
@@ -88,6 +89,7 @@ import {
 } from './archived-container-git';
 import { runArchiveIoRequest } from '../archive/archive-io-runner';
 import { isWorkspaceWorktreeCurrent } from './workspace-persistence';
+import { readMcpServersBefore } from './inherited-plugin-defaults-normalization';
 import { readDestructiveRecoveryProtection } from './w5-destructive-recovery';
 import { readWorkEntriesFile } from './cowork-work-entries-file';
 import { isWorkEntryWorkspace } from './workspace-registry';
@@ -116,16 +118,20 @@ export interface ArchivedContainerCaptureBase {
   chatArchives: ArchivedChatsFile;
   chatFilePresent: boolean;
   chatArchivesFilePresent: boolean;
+  /** For the manifest: see `ArchivedContainerManifestBase.projectMcpServers`. */
+  projectMcpServers?: ArchivedProjectMcpServer[];
 }
 
 async function withWorkspaceMutationLock<T>(
   workspaceId: string,
   mutate: () => Promise<T>,
 ): Promise<T> {
+  assertNoW5LockFreeStep('The archive write lock');
   return workspaceMutationLocks.run(workspaceId, mutate);
 }
 
 async function waitForWorkspaceMutation(workspaceId: string): Promise<void> {
+  assertNoW5LockFreeStep('The archive write lock');
   await workspaceMutationLocks.wait(workspaceId);
 }
 
@@ -165,6 +171,7 @@ export async function withArchivedWorkspaceOperationLock<T>(
   validateId(projectId, 'projectId');
   signal?.throwIfAborted();
   if (isArchivedWorkspaceOperationLockHeld(projectId)) return operation();
+  assertNoW5LockFreeStep('The archive operation lock');
   const inheritedLeases = (
     archivedWorkspaceOperationContext.getStore() ?? []
   ).filter((lease) => lease.active);
@@ -316,6 +323,9 @@ export async function beginArchivedContainerCapture(
       await import('../services/chat-state-service');
     await prepareEntryCostArchive(projectId, sourceWorktreeId);
     costPrepared = true;
+    // Before the chats are copied: a fill after this read pins them first,
+    // and those pins give them the same accounts under these defaults.
+    const projectMcpServers = await readMcpServersBefore(projectId);
     // captureStorageScope flushes under the same lease as the copy. A separate
     // pre-flush would reject retries after source deletion, even when a durable
     // capture already holds the complete transcript.
@@ -361,6 +371,24 @@ export async function beginArchivedContainerCapture(
         append,
       );
       const capturedState = await new ChatStateV2Backend(captured).state();
+      // Chats a retry adds over a committed capture saw these defaults; the
+      // chats already there saw the committed ones. A retry that added none
+      // keeps the committed record; otherwise only a record both saw stays,
+      // and no record reads as an older archive's (CAN-7661).
+      const addedChats =
+        committed !== undefined &&
+        (capturedState.tabsFile.tabs.filter(
+          (tab) => (tab.kind ?? 'chat') === 'chat',
+        ).length !== committed.chatCount ||
+          capturedState.archivesFile.archived.length !==
+            committed.archivedChatCount);
+      const record =
+        committed === undefined ||
+        isDeepStrictEqual(committed.projectMcpServers, projectMcpServers)
+          ? projectMcpServers
+          : addedChats
+            ? undefined
+            : committed.projectMcpServers;
 
       const summarySource = getWorktreeSummaryFilePath(
         projectId,
@@ -428,35 +456,9 @@ export async function beginArchivedContainerCapture(
           ],
         },
       });
-      // Cost is optional: its own request, so a failure leaves the archive whole.
-      const costSource = getEntryCostDir(projectId, sourceWorktreeId);
-      await captureEntryCostArchive(() =>
-        runArchiveIoRequest({
-          version: 1,
-          type: 'copy-payload',
-          requestId: randomUUID(),
-          operationId: `archive:${projectId}:${containerId}:copy-cost-payload`,
-          projectId,
-          containerId,
-          expectedCreatedAt,
-          input: {
-            sourceRoots: [costSource],
-            destinationRoot: directory,
-            entries: [
-              {
-                kind: 'directory',
-                source: costSource,
-                destination: getArchivedContainerCostDir(
-                  projectId,
-                  containerId,
-                ),
-                missingSource: 'ignore',
-                keepExisting: append,
-              },
-            ],
-          },
-        }),
-      );
+      // Cost is optional and the cost index's own (CAN-9905): core-daemon
+      // keeps the sealed copy in its root, and a failure leaves the archive whole.
+      await captureEntryCostArchive(projectId, sourceWorktreeId, containerId);
 
       if (options?.captureWorkspaceRootFiles) {
         await captureArchivedWorkspaceRootPayload({
@@ -509,6 +511,7 @@ export async function beginArchivedContainerCapture(
         chatArchives: capturedState.archivesFile,
         chatFilePresent: true,
         chatArchivesFilePresent: true,
+        ...(record ? { projectMcpServers: record } : {}),
       };
     });
   } catch (error) {
@@ -570,7 +573,9 @@ export async function commitArchivedContainer(
         `${JSON.stringify(manifest, null, 2)}\n`,
         'utf8',
       );
-      await rename(tempPath, filePath);
+      // A Windows confined read holds the manifest without delete sharing.
+      // Keep the mutation lock and staged file through bounded sharing retries.
+      await renameWithRetry(tempPath, filePath);
     } catch (error) {
       await rm(tempPath, { force: true }).catch(() => undefined);
       throw error;

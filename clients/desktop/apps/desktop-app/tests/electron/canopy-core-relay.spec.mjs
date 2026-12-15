@@ -129,6 +129,69 @@ test('renderer health traverses the authenticated in-memory relay; admin and spo
     );
     expect(advisorWorkspaces.ok).toBe(false);
     expect(advisorWorkspaces.error.kind).toBe('capability_unavailable');
+    // App Advisor reads the flags core owns or shares from core (CAN-4181
+    // F6b); an interface-only flag stays the IPC snapshot's.
+    const advisorFlags = await advisor.evaluate(() =>
+      window.canopyCore.invoke({
+        kind: 'request',
+        method: 'core.featureFlag.snapshot.get',
+        params: {},
+      }),
+    );
+    expect(advisorFlags.ok).toBe(true);
+    expect(advisorFlags.value.flags).not.toHaveProperty(
+      'canopy-desktop-split-step-onboarding',
+    );
+    const advisorFlagEvents = await advisor.evaluate(() =>
+      window.canopyCore.invoke({
+        kind: 'openStream',
+        method: 'core.featureFlag.events',
+        params: {},
+      }),
+    );
+    expect(advisorFlagEvents.ok).toBe(true);
+    expect(
+      (
+        await advisor.evaluate(
+          (subscriptionId) =>
+            window.canopyCore.invoke({ kind: 'closeStream', subscriptionId }),
+          advisorFlagEvents.value.subscriptionId,
+        )
+      ).ok,
+    ).toBe(true);
+    await expect
+      .poll(() =>
+        advisor.evaluate(
+          () =>
+            window.__canopyFeatureFlagsTestApi.read('canopy-desktop-labs-bots')
+              .core,
+        ),
+      )
+      .toBe(advisorFlags.value.flags['canopy-desktop-labs-bots']);
+    // The value App Advisor acts on is core's for a core boolean flag.
+    const coreBoolean =
+      advisorFlags.value.flags['canopy-desktop-claude-mod-admission'];
+    expect(typeof coreBoolean).toBe('boolean');
+    await expect
+      .poll(() =>
+        advisor.evaluate(() =>
+          window.__canopyFeatureFlagsTestApi.read(
+            'canopy-desktop-claude-mod-admission',
+          ),
+        ),
+      )
+      .toEqual({ core: coreBoolean, ipc: coreBoolean, enabled: coreBoolean });
+    // launchCanopy pins this interface flag off against the store's default
+    // on, so `false` here arrived over IPC.
+    await expect
+      .poll(() =>
+        advisor.evaluate(() =>
+          window.__canopyFeatureFlagsTestApi.read(
+            'canopy-desktop-split-step-onboarding',
+          ),
+        ),
+      )
+      .toEqual({ core: undefined, ipc: false, enabled: false });
     expect(
       (await page.evaluate(() => window.canopyCore.invoke({ kind: 'close' })))
         .ok,

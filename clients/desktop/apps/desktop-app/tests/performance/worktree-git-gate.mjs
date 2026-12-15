@@ -58,7 +58,7 @@ function shellQuote(value) {
 }
 
 const APP_WORKTREE_ONLY = `case "$PWD" in
-  */workspaces/*/worktrees/*) ;;
+  */workspaces/*/worktrees/*|*/workspaces/*/worktrees.noindex/*) ;;
   *) exec cat ;;
 esac
 id=$(basename "$PWD")`;
@@ -253,16 +253,20 @@ export function selectCheckoutProcesses(psOutput, worktreeId) {
       const [pid, ppid] = line.split(/\s+/, 2);
       return { pid, ppid, line };
     });
-  const needle = `/worktrees/${worktreeId}`;
+  const needles = [
+    `/worktrees/${worktreeId}`,
+    `/worktrees.noindex/${worktreeId}`,
+  ];
   const namesWorktree = (line) => {
-    for (
-      let index = line.indexOf(needle);
-      index !== -1;
-      index = line.indexOf(needle, index + 1)
-    ) {
-      const next = line[index + needle.length];
-      if (next === undefined || next === ' ' || next === '/') return true;
-    }
+    for (const needle of needles)
+      for (
+        let index = line.indexOf(needle);
+        index !== -1;
+        index = line.indexOf(needle, index + 1)
+      ) {
+        const next = line[index + needle.length];
+        if (next === undefined || next === ' ' || next === '/') return true;
+      }
     return false;
   };
   const selected = new Set(

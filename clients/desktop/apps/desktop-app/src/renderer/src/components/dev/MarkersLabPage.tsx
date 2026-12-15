@@ -346,6 +346,11 @@ export function ChipSection(): JSX.Element {
             a-very-long-file-name-that-keeps-going.tsx
           </Chip>
         </Cell>
+        <Cell label="Selected: no remove button, even with onRemove">
+          <Chip onClick={noop} onRemove={noop} selected>
+            From develop
+          </Chip>
+        </Cell>
         <Cell label="Calendar event">
           <Chip icon={ScheduleIcon} onClick={noop}>
             Standup 10:00

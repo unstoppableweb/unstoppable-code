@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { formatGitActionDispatchId } from '@canopy/core-runtime/node/git';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import { WORKER_GIT_GRANTS } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   commitWithMessage,
   stageAllChanges,
@@ -16,7 +17,11 @@ import {
   GitHubTokenLockedError,
   isLockedVaultRefusal,
 } from '../lib/github-push-auth-failure';
-import { syncScope, type GitSyncRepository } from './worker-git-sync-dispatch';
+import {
+  syncScope,
+  type GitSyncRepository,
+  type GitWriteCancellation,
+} from './worker-git-sync-dispatch';
 import {
   commitForLegacyIpc,
   desktopTrackingHead,
@@ -30,13 +35,30 @@ function hostError(error: unknown): unknown {
     ? error.runtimeCause
     : error;
 }
-function options(caller: CanopyCallerDescriptor): {
+function options(
+  caller: CanopyCallerDescriptor,
+  cancellation?: GitWriteCancellation,
+): {
   caller: CanopyCallerDescriptor;
-  metadata: { idempotencyKey: string };
+  signal?: AbortSignal;
+  metadata: { idempotencyKey: string; dispatchId?: string };
 } {
   return {
     caller: { ...caller, grants: [WORKER_GIT_GRANTS.write] },
-    metadata: { idempotencyKey: randomUUID() },
+    ...(cancellation?.signal !== undefined
+      ? { signal: cancellation.signal }
+      : {}),
+    metadata: {
+      idempotencyKey: randomUUID(),
+      ...(cancellation?.operationId !== undefined
+        ? {
+            dispatchId: formatGitActionDispatchId(
+              cancellation.operationId,
+              randomUUID(),
+            ),
+          }
+        : {}),
+    },
   };
 }
 type Request = { readonly projectId: string; readonly worktreeId: string };
@@ -114,6 +136,7 @@ export async function pushWorktreeRepository(
   caller: CanopyCallerDescriptor,
   request: Request,
   entry: GitSyncRepository,
+  cancellation?: GitWriteCancellation,
 ): Promise<void> {
   const scope = syncScope(request, entry);
   const expectedLocalHeadSha = await getHeadCommitSha(entry.repoPath);
@@ -140,7 +163,7 @@ export async function pushWorktreeRepository(
           expectedRemoteHeadSha,
           setUpstream: true,
         },
-        options(caller),
+        options(caller, cancellation),
       ),
     );
   } catch (error) {

@@ -13,6 +13,9 @@ export type CodexErrorInfo =
   | 'contextWindowExceeded'
   | 'sessionBudgetExceeded'
   | 'usageLimitExceeded'
+  | 'apiKeySpendLimitExceeded'
+  | 'projectSpendLimitExceeded'
+  | 'organizationSpendLimitExceeded'
   | 'rateLimitExceeded'
   | 'flexUnavailable'
   | 'serverOverloaded'
@@ -20,6 +23,7 @@ export type CodexErrorInfo =
   | 'policyCapacityUnavailable'
   | 'inferenceHookDenied'
   | 'cyberPolicy'
+  | 'bioPolicy'
   | 'misalignmentPolicyViolation'
   | 'tooManyDenials'
   | { httpConnectionFailed: { httpStatusCode: number | null } }

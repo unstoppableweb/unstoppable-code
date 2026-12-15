@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react';
-import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
 import type { SharedArtifactSource } from '@canopy/protocol/shared-artifacts';
 import { canShareFileAsArtifact } from '@canopy/ui-app/shared-artifacts';
 import { innermostRootOf } from '@/lib/files/path-inside-root';
@@ -66,8 +65,8 @@ function rootsFor(projectId: string, worktreeId: string): RootsEntry['roots'] {
 
 /**
  * Whether a file could have a source, answered at once: a shareable type
- * (HTML, Markdown, an image or a PDF) in a worktree on this computer that
- * isn't someone else's shared folder. Only the file roots are left to read,
+ * (HTML, Markdown, an image or a PDF) in a worktree on this computer. Only
+ * the file roots are left to read,
  * so a chat card reserves its share state's space for these files alone
  * (CAN-8327).
  */
@@ -77,7 +76,6 @@ export function mayShareWorkspaceFile(
   path: string,
 ): boolean {
   return (
-    projectId !== SHARED_CONTAINER_VIEWER_PROJECT_ID &&
     workspaceFileSourceFor(worktreeId).onThisComputer &&
     canShareFileAsArtifact(path)
   );

@@ -24,7 +24,7 @@ import { internalRootMigrationProgress } from '../../../packages/desktop-shared/
 import {
   claudeProjectDirCandidates,
   normalizeClaudeProjectCwd,
-} from '../src/main/lib/claude-project-paths';
+} from '@canopy/execution-engine/node/claude/claude-project-paths';
 
 export interface ClaudeTranscriptCopyReport {
   configDirs: string[];

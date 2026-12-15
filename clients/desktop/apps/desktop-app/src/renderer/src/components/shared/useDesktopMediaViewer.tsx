@@ -175,7 +175,7 @@ const THUMBNAIL_EDGE_PX = 128;
  * opened. The viewer shows over the window the host is in: `viewer` is
  * always rendered, so a pulled-out panel's viewer finds its own document.
  * `canOpenExternal: false` leaves out Open in default app, for a folder
- * whose files another app may not open (a shared container's sealed copy).
+ * whose files another app may not open.
  * Tiles given `handle` (with their place in the set) are the viewer's morph
  * sources: opened with `fromTile`, the picture grows out of the tile and
  * shrinks back into it; any other opener shows the viewer in one step.

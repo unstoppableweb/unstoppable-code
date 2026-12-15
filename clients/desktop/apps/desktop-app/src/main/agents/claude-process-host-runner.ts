@@ -11,7 +11,7 @@ import { getExecutionHostPort } from '../execution-host/utility-process-host';
 import type {
   ClaudeProcessHostRequest,
   ClaudeProcessHostResponse,
-} from './claude-process-host-protocol';
+} from '@canopy/desktop-shared/node/agent/claude-process-host-protocol';
 import {
   registerHostedClaudeProcess,
   unregisterHostedClaudeProcess,

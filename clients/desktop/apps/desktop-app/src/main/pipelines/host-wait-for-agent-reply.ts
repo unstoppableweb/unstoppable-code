@@ -45,7 +45,7 @@ import { ADVISOR_ACCESS_DISABLED } from '../lib/app-advisor-project-agent-access
 import type { ProjectDiscoveryCaller } from '../project-discovery';
 import { resolveBotReadBinding } from '../project-discovery/bots/target';
 import {
-  resolveAuthorizedChat,
+  resolveAuthorizedChatRead,
   type ChatReadContext,
 } from '../project-discovery/chat-target';
 import { DiscoveryError } from '../project-discovery/errors';
@@ -258,7 +258,7 @@ async function defaultResolveChatContext(
         caller,
       )
     ).context;
-  return resolveAuthorizedChat(address, caller);
+  return resolveAuthorizedChatRead(address, caller);
 }
 
 async function defaultWaitDeps(

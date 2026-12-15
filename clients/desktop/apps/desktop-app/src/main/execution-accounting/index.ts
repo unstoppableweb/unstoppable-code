@@ -4,8 +4,8 @@ import {
   createProcessTableReader,
   hostPlatformOperatingSystem,
 } from '@canopy/core-platform';
+import { ExecutionAccounting } from '@canopy/core-runtime/execution/accounting';
 import {
-  ExecutionAccounting,
   type ExecutionAccountingLimits,
   type ExecutionAccountingSnapshot,
   type ExecutionLease,

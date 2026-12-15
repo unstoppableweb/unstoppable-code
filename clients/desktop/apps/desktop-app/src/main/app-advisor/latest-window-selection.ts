@@ -19,21 +19,12 @@ export const APP_ADVISOR_SELECTION_COMMAND_TYPES: ReadonlySet<
 
 /** One open request's sender for the Bot window's own commands. */
 export interface AppAdvisorWindowSelection {
-  /** Sends a command unless it is a selection a newer request replaced. */
-  readonly send: (command: AppAdvisorWindowCommand) => void;
   /**
-   * A newer open selects something, so it places and shows the window. An
-   * ensure never places the window, so it never supersedes an open's
-   * placement and is never superseded itself.
+   * Sends a command unless it is a selection that a newer selecting request
+   * replaced, or that belongs to an open a newer open or a close replaced.
    */
-  readonly superseded: () => boolean;
+  readonly send: (command: AppAdvisorWindowCommand) => void;
 }
-
-/**
- * `open` places and shows the window; `ensure` only creates it and sends
- * what the request selects.
- */
-export type AppAdvisorWindowSelectionKind = 'open' | 'ensure';
 
 /** Whether an open request selects what the Bot window shows. */
 function selectsInWindow(request?: AppAdvisorWindowOpenRequest): boolean {
@@ -56,41 +47,43 @@ function selectsInWindow(request?: AppAdvisorWindowOpenRequest): boolean {
  * check runs at the actual send, after every await; the held-command queue
  * already replaces a held selection with a newer one.
  *
- * Two orders: every selecting request (open or ensure) drops an older one's
- * stale selection, but only a newer open skips an older open's placement.
- * An ensure, such as an automation's focused Orchestrator send, never shows
- * the window, so letting it cancel a pending open's placement would leave
- * the clicked Bot unshown.
+ * Two rules:
+ * - Every selecting request (open or ensure) drops an older one's stale
+ *   selection.
+ * - An open passes `stillWanted`, the same check that skips its placement:
+ *   once a newer open of any kind or a close replaced it, it sends no
+ *   selection either (CAN-9542). A newer plain open (Cmd+L) selects nothing,
+ *   so without this the older open's custom Bot would land in the panel the
+ *   newer open placed. An ensure, such as an automation's focused
+ *   Orchestrator send, never shows the window and passes no `stillWanted`:
+ *   it never replaces an open's placement and is never replaced by one.
+ *
+ * Other commands (archive, quick prompt, new Task without a Bot, Settings)
+ * are actions the person asked for, not what shows, so they still go out.
  */
 export function createLatestWindowSelection(
   sendCommand: (command: AppAdvisorWindowCommand) => void,
 ): (
   request: AppAdvisorWindowOpenRequest | undefined,
-  kind: AppAdvisorWindowSelectionKind,
+  stillWanted?: () => boolean,
 ) => AppAdvisorWindowSelection {
   let latestSelection = 0;
-  let latestOpen = 0;
-  return (request, kind) => {
-    if (!selectsInWindow(request)) {
-      return { send: sendCommand, superseded: () => false };
+  return (request, stillWanted) => {
+    let selection: number | undefined;
+    if (selectsInWindow(request)) {
+      latestSelection += 1;
+      selection = latestSelection;
     }
-    latestSelection += 1;
-    const selection = latestSelection;
-    const staleSelection = (): boolean => selection !== latestSelection;
-    if (kind === 'open') latestOpen += 1;
-    const open = kind === 'open' ? latestOpen : undefined;
-    const superseded = (): boolean => open !== undefined && open !== latestOpen;
+    const stale = (): boolean =>
+      (selection !== undefined && selection !== latestSelection) ||
+      (stillWanted !== undefined && !stillWanted());
     return {
       send: (command): void => {
-        if (
-          staleSelection() &&
-          APP_ADVISOR_SELECTION_COMMAND_TYPES.has(command.type)
-        ) {
+        if (stale() && APP_ADVISOR_SELECTION_COMMAND_TYPES.has(command.type)) {
           return;
         }
         sendCommand(command);
       },
-      superseded,
     };
   };
 }

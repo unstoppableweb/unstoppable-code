@@ -385,9 +385,3 @@ export function getAttentionTracker(): AttentionTracker {
   }
   return tracker;
 }
-
-/** Test seam: drop the singleton so each test starts from a clean tracker. */
-export function resetAttentionTrackerForTests(): void {
-  tracker?.dispose();
-  tracker = null;
-}

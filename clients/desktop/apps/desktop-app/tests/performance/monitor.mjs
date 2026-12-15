@@ -260,14 +260,246 @@ export async function openRendererWorkSession(
   };
 }
 
-async function readPosixProcessTree(rootPid) {
-  if (process.platform === 'win32' || !Number.isSafeInteger(rootPid)) return [];
-  const { stdout } = await execFileAsync(
-    'ps',
-    ['-axo', 'pid=,ppid=,rss=,%cpu=,comm='],
-    { encoding: 'utf8', timeout: 5_000, maxBuffer: 4 * 1024 * 1024 },
+const GENERIC_INTERPRETER_NAMES = new Set([
+  'node',
+  'mainthread',
+  'sh',
+  'bash',
+  'zsh',
+  'fish',
+  'dash',
+  'ksh',
+  'python',
+  'python3',
+  'env',
+]);
+const ELECTRON_CHROMIUM_FLAG_PATTERN =
+  /(?:^|\s)--(?:type=(?:renderer|gpu-process|utility|zygote|broker|ppapi|crashpad-handler|extension|plugin)|utility-sub-type=|crashpad-handler)(?:\s|$|=)/i;
+const ELECTRON_HELPER_BUNDLE_PATTERN =
+  /\.app\/Contents\/Frameworks\/(?:[^/]*Helper(?:\s*\([^)]*\))?\.app\/|Electron Framework\.framework\/)/i;
+const ELECTRON_COMM_PATTERN =
+  /^(?:electron(?:\s+help.*)?|chromium(?:\s+help.*)?|chrome[-_]?crashpad.*|crashpad[-_]?handl.*|chrome[-_]?sandbox|nacl[-_]?helper)$/i;
+const GIT_EXECUTABLE_PATTERN =
+  /^(?:\S*[\\/])?git(?:-[a-z0-9._-]+)?(?:\.exe)?(?:\s|$)/i;
+const CORE_DAEMON_EXECUTABLE_PATTERN =
+  /^(?:.*[\\/])?(?:(?:[a-z0-9._-]+-)?core-dae(?:mon)?|canopyd|unstoppable-coded)(?:\.exe)?$/i;
+
+function isExitingProcess(row) {
+  const command = row.command?.trim() ?? '';
+  return (
+    /^\([^()]+\)$/.test(command) || /(?:^|\s)<defunct>(?:\s|$)/i.test(command)
   );
-  const rows = stdout
+}
+
+function commandBasename(value) {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  return trimmed.split(/[\\/]/).pop() ?? '';
+}
+
+function firstArgToken(args) {
+  if (typeof args !== 'string') return '';
+  const trimmed = args.trim();
+  if (!trimmed) return '';
+  return trimmed.split(/\s+/, 1)[0] ?? '';
+}
+
+function isChromiumChildProcess(row, args) {
+  const comm = typeof row.command === 'string' ? row.command.trim() : '';
+  const fullArgs = typeof args === 'string' ? args.trim() : '';
+  return (
+    (fullArgs && ELECTRON_CHROMIUM_FLAG_PATTERN.test(fullArgs)) ||
+    (comm && ELECTRON_CHROMIUM_FLAG_PATTERN.test(comm)) ||
+    (comm && ELECTRON_HELPER_BUNDLE_PATTERN.test(comm)) ||
+    (fullArgs && ELECTRON_HELPER_BUNDLE_PATTERN.test(fullArgs))
+  );
+}
+
+function isCoreDaemonProcess(row, args) {
+  const comm = typeof row.command === 'string' ? row.command.trim() : '';
+  if (comm && CORE_DAEMON_EXECUTABLE_PATTERN.test(comm)) return true;
+  const firstToken = firstArgToken(args);
+  return firstToken !== '' && CORE_DAEMON_EXECUTABLE_PATTERN.test(firstToken);
+}
+
+function isGitProcess(row, args) {
+  const comm = typeof row.command === 'string' ? row.command.trim() : '';
+  if (comm && GIT_EXECUTABLE_PATTERN.test(comm)) return true;
+  return typeof args === 'string' && GIT_EXECUTABLE_PATTERN.test(args.trim());
+}
+
+function isElectronOrChromiumProcess(row, args, rootBases) {
+  const comm = typeof row.command === 'string' ? row.command.trim() : '';
+  const fullArgs = typeof args === 'string' ? args.trim() : '';
+  if (isChromiumChildProcess(row, args)) return true;
+  const candidateBases = [
+    commandBasename(comm),
+    commandBasename(firstArgToken(fullArgs)),
+  ].filter(Boolean);
+  for (const base of candidateBases) {
+    if (ELECTRON_COMM_PATTERN.test(base)) return true;
+  }
+  for (const rootLower of rootBases) {
+    const helperPrefix = `${rootLower} helper`;
+    for (const base of candidateBases) {
+      const baseLower = base.toLowerCase();
+      if (
+        baseLower === rootLower ||
+        baseLower.startsWith(helperPrefix) ||
+        (baseLower.length === 15 && helperPrefix.startsWith(baseLower))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function inferRootPid(rows) {
+  if (rows.length === 0) return undefined;
+  const pids = new Set(rows.map((row) => row.pid));
+  const root = rows.find((row) => !pids.has(row.ppid));
+  return root ? root.pid : rows[0].pid;
+}
+
+function buildNativeTreeBucket(processes) {
+  const rssKb = processes.reduce((sum, entry) => sum + entry.rssKb, 0);
+  const cpuPercent = processes.reduce(
+    (sum, entry) => sum + entry.cpuPercent,
+    0,
+  );
+  return {
+    rssKb,
+    workingSetMb: rssKb / 1024,
+    cpuPercent,
+    processCount: processes.length,
+    processes,
+  };
+}
+
+function classifyPosixProcessTree(rows, rootPid, { argsByPid } = {}) {
+  const byPid = new Map();
+  const childrenByPpid = new Map();
+  for (const row of rows) {
+    byPid.set(row.pid, row);
+    const siblings = childrenByPpid.get(row.ppid);
+    if (siblings) siblings.push(row);
+    else childrenByPpid.set(row.ppid, [row]);
+  }
+  const effectiveRootPid = Number.isSafeInteger(rootPid)
+    ? rootPid
+    : inferRootPid(rows);
+  const rootRow =
+    effectiveRootPid !== undefined ? byPid.get(effectiveRootPid) : undefined;
+  const rootArgs = rootRow
+    ? (argsByPid?.get(rootRow.pid) ?? rootRow.args)
+    : undefined;
+  const rootBases = [
+    ...new Set(
+      [
+        rootRow ? commandBasename(rootRow.command) : '',
+        commandBasename(firstArgToken(rootArgs)),
+      ]
+        .map((name) => name.toLowerCase())
+        .filter((name) => name && !GENERIC_INTERPRETER_NAMES.has(name)),
+    ),
+  ];
+
+  // Classification order:
+  //   1. in-tree core daemon (and subtree) -> shell
+  //   2. Chromium child (`--type=*` flag or helper-bundle path) -> shell
+  //   3. other Electron/Chromium or root-app processes -> shell
+  //   4. git (and subtree) -> shell
+  //   5. anything else -> other
+  // Exiting rows remain in the raw tree for legacy supervisedTree totals but
+  // contribute to no role bucket.
+  const roleByPid = new Map();
+  if (effectiveRootPid !== undefined) {
+    roleByPid.set(effectiveRootPid, 'shell');
+    const queue = [effectiveRootPid];
+    for (let index = 0; index < queue.length; index += 1) {
+      const parentPid = queue[index];
+      const parentRole = roleByPid.get(parentPid);
+      for (const child of childrenByPpid.get(parentPid) ?? []) {
+        if (roleByPid.has(child.pid)) continue;
+        let childRole;
+        if (isExitingProcess(child)) {
+          childRole = 'ignored';
+        } else if (parentRole === 'shellSubtree') {
+          childRole = 'shellSubtree';
+        } else if (parentRole === 'other') {
+          childRole = 'other';
+        } else {
+          const args = argsByPid?.get(child.pid) ?? child.args;
+          if (isCoreDaemonProcess(child, args)) {
+            childRole = 'shellSubtree';
+          } else if (isChromiumChildProcess(child, args)) {
+            childRole = 'shell';
+          } else if (isElectronOrChromiumProcess(child, args, rootBases)) {
+            childRole = 'shell';
+          } else if (isGitProcess(child, args)) {
+            childRole = 'shellSubtree';
+          } else {
+            childRole = 'other';
+          }
+        }
+        roleByPid.set(child.pid, childRole);
+        queue.push(child.pid);
+      }
+    }
+  }
+
+  return rows.map((row) => ({
+    pid: row.pid,
+    ppid: row.ppid,
+    rssKb: row.rssKb,
+    cpuPercent: row.cpuPercent,
+    command: row.command,
+    bucket: isExitingProcess(row)
+      ? 'ignored'
+      : roleByPid.get(row.pid) === 'shellSubtree'
+        ? 'shell'
+        : (roleByPid.get(row.pid) ?? 'other'),
+  }));
+}
+
+/**
+ * Partitions POSIX process-tree rows into `shell` (Electron main, Chromium
+ * helpers, an in-tree core daemon, and git children, each with its subtree)
+ * and `other` (unidentified children). Exiting rows get bucket `ignored` and
+ * are excluded from both, while `processes` retains the full legacy tree.
+ *
+ * When every row already carries a valid `bucket` (the output of
+ * `readPosixProcessTree`) and no `argsByPid` is supplied, those buckets are
+ * kept as-is instead of being re-classified.
+ */
+export function partitionPosixProcessTree(rows, rootPid, { argsByPid } = {}) {
+  const input = Array.isArray(rows) ? rows : [];
+  const hasPreclassifiedBuckets =
+    !argsByPid &&
+    input.every(
+      (row) => row && ['shell', 'other', 'ignored'].includes(row.bucket),
+    );
+  const processes = hasPreclassifiedBuckets
+    ? input
+    : classifyPosixProcessTree(input, rootPid, { argsByPid });
+  const shellRows = [];
+  const otherRows = [];
+  for (const row of processes) {
+    if (isExitingProcess(row)) continue;
+    if (row.bucket === 'shell') shellRows.push(row);
+    else if (row.bucket === 'other') otherRows.push(row);
+  }
+  return {
+    processes,
+    shell: buildNativeTreeBucket(shellRows),
+    other: buildNativeTreeBucket(otherRows),
+  };
+}
+
+function parsePosixPsOutput(stdout) {
+  return String(stdout)
     .split('\n')
     .map((line) => {
       const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+([\d.]+)\s+(.+)$/.exec(line);
@@ -277,11 +509,44 @@ async function readPosixProcessTree(rootPid) {
             ppid: Number(match[2]),
             rssKb: Number(match[3]),
             cpuPercent: Number(match[4]),
-            command: match[5],
+            command: match[5].trimEnd(),
           }
         : null;
     })
     .filter(Boolean);
+}
+
+function parsePosixPsArgsOutput(stdout) {
+  const argsByPid = new Map();
+  for (const line of String(stdout).split('\n')) {
+    const match = /^\s*(\d+)\s+(.+)$/.exec(line);
+    if (match) argsByPid.set(Number(match[1]), match[2].trimEnd());
+  }
+  return argsByPid;
+}
+
+export async function readPosixProcessTree(
+  rootPid,
+  {
+    platform = process.platform,
+    execFile = execFileAsync,
+    env = process.env,
+    onArgsUnavailable,
+  } = {},
+) {
+  if (platform === 'win32' || !Number.isSafeInteger(rootPid)) return [];
+  const psOptions = {
+    encoding: 'utf8',
+    timeout: 5_000,
+    maxBuffer: 4 * 1024 * 1024,
+  };
+  const [{ stdout }, argsResult] = await Promise.all([
+    execFile('ps', ['-axo', 'pid=,ppid=,rss=,%cpu=,comm='], psOptions),
+    execFile('ps', ['-axww', '-o', 'pid=,command='], psOptions).catch(
+      () => null,
+    ),
+  ]);
+  const rows = parsePosixPsOutput(stdout);
   const included = new Set([rootPid]);
   let changed = true;
   while (changed) {
@@ -293,7 +558,35 @@ async function readPosixProcessTree(rootPid) {
       }
     }
   }
-  return rows.filter((row) => included.has(row.pid));
+  const treeRows = rows.filter((row) => included.has(row.pid));
+  const argsByPid = argsResult?.stdout
+    ? parsePosixPsArgsOutput(argsResult.stdout)
+    : undefined;
+  // Without full argv, classification falls back to (possibly truncated)
+  // `comm=`; let callers record that the buckets are less precise.
+  if (!argsByPid) onArgsUnavailable?.();
+  return partitionPosixProcessTree(treeRows, rootPid, { env, argsByPid })
+    .processes;
+}
+
+async function sampleNativeTree(rootPid) {
+  let argsUnavailable = false;
+  try {
+    const processes = await readPosixProcessTree(rootPid, {
+      onArgsUnavailable: () => {
+        argsUnavailable = true;
+      },
+    });
+    return {
+      ...partitionPosixProcessTree(processes, rootPid),
+      ...(argsUnavailable ? { argsUnavailable: true } : {}),
+    };
+  } catch (error) {
+    return {
+      error: String(error),
+      ...partitionPosixProcessTree([], rootPid),
+    };
+  }
 }
 
 async function raceWithTimeout(promise, timeoutMs) {
@@ -988,6 +1281,50 @@ export function normalizeAppMetrics(metrics) {
   }));
 }
 
+function summarizeNativeTreeProcesses(buckets) {
+  const byPid = new Map();
+  for (const bucket of buckets) {
+    for (const row of bucket.processes) {
+      let entry = byPid.get(row.pid);
+      if (!entry) {
+        entry = {
+          pid: row.pid,
+          ppid: row.ppid,
+          command: row.command,
+          rssKb: [],
+          workingSetMb: [],
+          cpuPercent: [],
+        };
+        byPid.set(row.pid, entry);
+      }
+      entry.rssKb.push(row.rssKb);
+      entry.workingSetMb.push(row.rssKb / 1024);
+      entry.cpuPercent.push(row.cpuPercent);
+    }
+  }
+  return [...byPid.values()]
+    .sort((left, right) => left.pid - right.pid)
+    .map((entry) => ({
+      pid: entry.pid,
+      ppid: entry.ppid,
+      command: entry.command,
+      sampleCount: entry.rssKb.length,
+      rssKb: summarize(entry.rssKb),
+      workingSetMb: summarize(entry.workingSetMb),
+      cpuPercent: summarize(entry.cpuPercent),
+    }));
+}
+
+function summarizeNativeTreeBucket(buckets) {
+  return {
+    rssKb: summarize(buckets.map((bucket) => bucket.rssKb)),
+    workingSetMb: summarize(buckets.map((bucket) => bucket.workingSetMb)),
+    cpuPercent: summarize(buckets.map((bucket) => bucket.cpuPercent)),
+    processCount: summarize(buckets.map((bucket) => bucket.processCount)),
+    processes: summarizeNativeTreeProcesses(buckets),
+  };
+}
+
 export function buildSummary(raw) {
   const resourceSampleErrors = raw.resourceSamples.filter(
     (sample) => sample.error,
@@ -1013,18 +1350,26 @@ export function buildSummary(raw) {
   const nativeTreeSampleErrors = (raw.nativeTreeSamples ?? []).filter(
     (sample) => sample.error,
   );
-  const nativeTreeTotals = (raw.nativeTreeSamples ?? [])
-    .filter((sample) => !sample.error)
-    .map((sample) => ({
-      totalCpuPercent: sample.processes.reduce(
-        (sum, process) => sum + process.cpuPercent,
-        0,
-      ),
-      totalWorkingSetMb:
-        sample.processes.reduce((sum, process) => sum + process.rssKb, 0) /
-        1024,
-      processCount: sample.processes.length,
-    }));
+  const validNativeTreeSamples = (raw.nativeTreeSamples ?? []).filter(
+    (sample) => !sample.error,
+  );
+  const nativeTreeTotals = validNativeTreeSamples.map((sample) => ({
+    totalCpuPercent: sample.processes.reduce(
+      (sum, process) => sum + process.cpuPercent,
+      0,
+    ),
+    totalWorkingSetMb:
+      sample.processes.reduce((sum, process) => sum + process.rssKb, 0) / 1024,
+    processCount: sample.processes.length,
+  }));
+  const nativeTreeBuckets = validNativeTreeSamples.map((sample) =>
+    sample.shell
+      ? {
+          shell: sample.shell,
+          other: sample.other ?? buildNativeTreeBucket([]),
+        }
+      : partitionPosixProcessTree(sample.processes ?? []),
+  );
   const workingSets = resourceTotals.map((entry) => entry.totalWorkingSetMb);
   const jsHeapMb = (raw.renderer?.jsHeapUsedBytes ?? []).map(
     (bytes) => bytes / 1024 / 1024,
@@ -1115,6 +1460,12 @@ export function buildSummary(raw) {
     ),
     supervisedTreeProcessCount: summarize(
       nativeTreeTotals.map((entry) => entry.processCount),
+    ),
+    shell: summarizeNativeTreeBucket(
+      nativeTreeBuckets.map((entry) => entry.shell),
+    ),
+    other: summarizeNativeTreeBucket(
+      nativeTreeBuckets.map((entry) => entry.other),
     ),
     nativeTreeSampleErrorCount: nativeTreeSampleErrors.length,
     resourceSampleErrorCount: resourceSampleErrors.length,
@@ -1805,10 +2156,7 @@ export async function startPerformanceMonitor({
     const [result, nativeTreeResult] = await Promise.all([
       readAppMetrics(electronApp, probeTimeoutMs),
       nativeTreeRootPid && process.platform !== 'win32'
-        ? readPosixProcessTree(nativeTreeRootPid).then(
-            (processes) => ({ processes }),
-            (error) => ({ error: String(error), processes: [] }),
-          )
+        ? sampleNativeTree(nativeTreeRootPid)
         : Promise.resolve(null),
     ]);
     if (nativeTreeResult) {

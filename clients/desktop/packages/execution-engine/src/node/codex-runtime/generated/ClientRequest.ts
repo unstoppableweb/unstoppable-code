@@ -12,6 +12,8 @@ import type { InitializeParams } from './InitializeParams';
 import type { RequestId } from './RequestId';
 import type { AccountSessionsListParams } from './v2/AccountSessionsListParams';
 import type { AccountSessionsSwitchParams } from './v2/AccountSessionsSwitchParams';
+import type { AccountVoiceSettingsReadParams } from './v2/AccountVoiceSettingsReadParams';
+import type { AccountVoiceSettingsWriteParams } from './v2/AccountVoiceSettingsWriteParams';
 import type { AppsInstalledParams } from './v2/AppsInstalledParams';
 import type { AppsListParams } from './v2/AppsListParams';
 import type { AppsReadParams } from './v2/AppsReadParams';
@@ -40,6 +42,7 @@ import type { FeedbackSaveParams } from './v2/FeedbackSaveParams';
 import type { FeedbackUploadParams } from './v2/FeedbackUploadParams';
 import type { FsCopyParams } from './v2/FsCopyParams';
 import type { FsCreateDirectoryParams } from './v2/FsCreateDirectoryParams';
+import type { FsCreateUniqueDirectoryParams } from './v2/FsCreateUniqueDirectoryParams';
 import type { FsGetMetadataParams } from './v2/FsGetMetadataParams';
 import type { FsReadDirectoryParams } from './v2/FsReadDirectoryParams';
 import type { FsReadFileParams } from './v2/FsReadFileParams';
@@ -69,6 +72,7 @@ import type { MockExperimentalMethodParams } from './v2/MockExperimentalMethodPa
 import type { ModelListParams } from './v2/ModelListParams';
 import type { ModelProviderCapabilitiesReadParams } from './v2/ModelProviderCapabilitiesReadParams';
 import type { ModelProviderConfigWriteParams } from './v2/ModelProviderConfigWriteParams';
+import type { ModelProviderDefaultSetParams } from './v2/ModelProviderDefaultSetParams';
 import type { ModelProviderListParams } from './v2/ModelProviderListParams';
 import type { PermissionProfileListParams } from './v2/PermissionProfileListParams';
 import type { PluginInstallParams } from './v2/PluginInstallParams';
@@ -119,6 +123,7 @@ import type { ThreadBackgroundTerminalsTerminateParams } from './v2/ThreadBackgr
 import type { ThreadCompactStartParams } from './v2/ThreadCompactStartParams';
 import type { ThreadDecrementElicitationParams } from './v2/ThreadDecrementElicitationParams';
 import type { ThreadDeleteParams } from './v2/ThreadDeleteParams';
+import type { ThreadEnvironmentAttachParams } from './v2/ThreadEnvironmentAttachParams';
 import type { ThreadForkParams } from './v2/ThreadForkParams';
 import type { ThreadGoalClearParams } from './v2/ThreadGoalClearParams';
 import type { ThreadGoalGetParams } from './v2/ThreadGoalGetParams';
@@ -132,6 +137,7 @@ import type { ThreadListParams } from './v2/ThreadListParams';
 import type { ThreadLoadedListParams } from './v2/ThreadLoadedListParams';
 import type { ThreadMemoryModeSetParams } from './v2/ThreadMemoryModeSetParams';
 import type { ThreadMemoryReadParams } from './v2/ThreadMemoryReadParams';
+import type { ThreadMetadataListParams } from './v2/ThreadMetadataListParams';
 import type { ThreadMetadataUpdateParams } from './v2/ThreadMetadataUpdateParams';
 import type { ThreadPredictionRequestParams } from './v2/ThreadPredictionRequestParams';
 import type { ThreadPrepareApprovedPlanParams } from './v2/ThreadPrepareApprovedPlanParams';
@@ -146,6 +152,7 @@ import type { ThreadReadStateUpdateParams } from './v2/ThreadReadStateUpdatePara
 import type { ThreadRealtimeAppendAudioParams } from './v2/ThreadRealtimeAppendAudioParams';
 import type { ThreadRealtimeAppendSpeechParams } from './v2/ThreadRealtimeAppendSpeechParams';
 import type { ThreadRealtimeAppendTextParams } from './v2/ThreadRealtimeAppendTextParams';
+import type { ThreadRealtimeListParams } from './v2/ThreadRealtimeListParams';
 import type { ThreadRealtimeListVoicesParams } from './v2/ThreadRealtimeListVoicesParams';
 import type { ThreadRealtimeStartParams } from './v2/ThreadRealtimeStartParams';
 import type { ThreadRealtimeStopParams } from './v2/ThreadRealtimeStopParams';
@@ -153,6 +160,7 @@ import type { ThreadResumeParams } from './v2/ThreadResumeParams';
 import type { ThreadRevertParams } from './v2/ThreadRevertParams';
 import type { ThreadSampleCancelParams } from './v2/ThreadSampleCancelParams';
 import type { ThreadSampleParams } from './v2/ThreadSampleParams';
+import type { ThreadSearchCancelParams } from './v2/ThreadSearchCancelParams';
 import type { ThreadSearchOccurrencesParams } from './v2/ThreadSearchOccurrencesParams';
 import type { ThreadSearchParams } from './v2/ThreadSearchParams';
 import type { ThreadSectionCreateParams } from './v2/ThreadSectionCreateParams';
@@ -310,6 +318,11 @@ export type ClientRequest =
       params: ThreadSectionMoveParams;
     }
   | {
+      method: 'thread/environment/attach';
+      id: RequestId;
+      params: ThreadEnvironmentAttachParams;
+    }
+  | {
       method: 'thread/settings/update';
       id: RequestId;
       params: ThreadSettingsUpdateParams;
@@ -389,6 +402,21 @@ export type ClientRequest =
     }
   | { method: 'thread/search'; id: RequestId; params: ThreadSearchParams }
   | {
+      method: 'thread/search/stream';
+      id: RequestId;
+      params: ThreadSearchParams;
+    }
+  | {
+      method: 'thread/search/cancel';
+      id: RequestId;
+      params: ThreadSearchCancelParams;
+    }
+  | {
+      method: 'thread/search/stream/cancel';
+      id: RequestId;
+      params: ThreadSearchCancelParams;
+    }
+  | {
       method: 'thread/searchOccurrences';
       id: RequestId;
       params: ThreadSearchOccurrencesParams;
@@ -408,6 +436,11 @@ export type ClientRequest =
       method: 'thread/turns/list';
       id: RequestId;
       params: ThreadTurnsListParams;
+    }
+  | {
+      method: 'thread/metadata/list';
+      id: RequestId;
+      params: ThreadMetadataListParams;
     }
   | {
       method: 'thread/items/list';
@@ -497,6 +530,11 @@ export type ClientRequest =
       id: RequestId;
       params: FsCreateDirectoryParams;
     }
+  | {
+      method: 'fs/createUniqueDirectory';
+      id: RequestId;
+      params: FsCreateUniqueDirectoryParams;
+    }
   | { method: 'fs/getMetadata'; id: RequestId; params: FsGetMetadataParams }
   | { method: 'fs/readDirectory'; id: RequestId; params: FsReadDirectoryParams }
   | { method: 'fs/remove'; id: RequestId; params: FsRemoveParams }
@@ -549,6 +587,11 @@ export type ClientRequest =
       params: ThreadTimelineListParams;
     }
   | {
+      method: 'thread/realtime/list';
+      id: RequestId;
+      params: ThreadRealtimeListParams;
+    }
+  | {
       method: 'thread/realtime/listVoices';
       id: RequestId;
       params: ThreadRealtimeListVoicesParams;
@@ -575,6 +618,11 @@ export type ClientRequest =
       method: 'modelProvider/config/write';
       id: RequestId;
       params: ModelProviderConfigWriteParams;
+    }
+  | {
+      method: 'modelProvider/default/set';
+      id: RequestId;
+      params: ModelProviderDefaultSetParams;
     }
   | {
       method: 'modelProvider/capabilities/read';
@@ -729,6 +777,16 @@ export type ClientRequest =
       method: 'account/usage/read';
       id: RequestId;
       params?: GetAccountTokenUsageParams | undefined;
+    }
+  | {
+      method: 'account/voiceSettings/read';
+      id: RequestId;
+      params?: AccountVoiceSettingsReadParams;
+    }
+  | {
+      method: 'account/voiceSettings/write';
+      id: RequestId;
+      params: AccountVoiceSettingsWriteParams;
     }
   | {
       method: 'account/workspaceMessages/read';

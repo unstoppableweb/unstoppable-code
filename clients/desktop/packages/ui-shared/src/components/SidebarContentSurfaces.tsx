@@ -181,7 +181,6 @@ export function SidebarRowBox({
 
 const SIDEBAR_SECTION_HEADER = {
   default: '',
-  'shared-containers': 'group group/shared-containers',
   'sticky-workspace': 'sidebar-workspace-sticky-header z-30',
   'hidden-workspaces': 'group group/hidden-workspaces',
 } as const;

@@ -312,3 +312,29 @@ export function moveVisibleWorktree<
     }),
   };
 }
+
+/**
+ * A list in a caller's order: each named row, once, in the order given, then
+ * every unnamed row in its stored order. An id not in the list takes no slot.
+ * Returns `worktrees` itself when nothing moved.
+ */
+export function reorderWorktreesById<Row extends { uuid: string }>(
+  worktrees: Row[],
+  worktreeOrder: readonly string[] | undefined,
+): Row[] {
+  if (!worktreeOrder || worktreeOrder.length === 0) return worktrees;
+  const byId = new Map(worktrees.map((worktree) => [worktree.uuid, worktree]));
+  const ordered: Row[] = [];
+  const added = new Set<string>();
+  for (const id of worktreeOrder) {
+    const worktree = byId.get(id);
+    if (!worktree || added.has(id)) continue;
+    ordered.push(worktree);
+    added.add(id);
+  }
+  for (const worktree of worktrees)
+    if (!added.has(worktree.uuid)) ordered.push(worktree);
+  return ordered.every((worktree, index) => worktree === worktrees[index])
+    ? worktrees
+    : ordered;
+}

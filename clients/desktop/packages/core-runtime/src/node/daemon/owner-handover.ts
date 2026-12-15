@@ -4,6 +4,7 @@ import {
   CORE_RUNTIME_CLAIM_OWNER_CODES,
   type CanopyErrorPayload,
 } from '@canopy/protocol/canopy-core';
+import type { PlatformPipePeer } from '../../platform/platform-services';
 import { CanopyOperationError } from '../../runtime/errors';
 import {
   createCanopyOwnerProofVerifier,
@@ -16,10 +17,33 @@ export interface CanopyOwnerProcess {
   readonly startIdentity: string;
 }
 
-/** The kernel's credentials for a claiming connection's peer. */
-export interface CanopyOwnerClaimPeer {
-  readonly uid: number;
-  readonly pid: number;
+/**
+ * A claiming connection's peer, as the host read it, never as the client said.
+ * macOS and Linux: the kernel's socket credentials. Windows: the named-pipe
+ * client's identity, read from its impersonation token after first input.
+ */
+export type CanopyOwnerClaimPeer =
+  | { readonly uid: number; readonly pid: number }
+  | { readonly pipe: PlatformPipePeer };
+
+/**
+ * Whether a Windows pipe client may take over (CAN-6986 PR5). Only token
+ * facts count: the client's user SID equals the daemon's, at medium integrity
+ * or above, outside an AppContainer and without restricting SIDs
+ * (`same-user`); it is not below the daemon (lower integrity or another
+ * elevation state, either way); and its token's session is the daemon's.
+ * Another logged-on session of the same user (RDP, fast user switching) sees
+ * the same global pipe name, but never takes over a daemon whose owner lived in
+ * this session. `unidentified`, any other trust, a null fact and a malformed
+ * record all refuse. The pid is the client's own claim and never authorizes.
+ */
+export function canopyWindowsPipeClaimAuthorized(peer: unknown): boolean {
+  if (typeof peer !== 'object' || peer === null) return false;
+  return (
+    Reflect.get(peer, 'trust') === 'same-user' &&
+    Reflect.get(peer, 'belowServer') === false &&
+    Reflect.get(peer, 'sameSession') === true
+  );
 }
 
 export type CanopyOwnerProcessState =
@@ -27,16 +51,29 @@ export type CanopyOwnerProcessState =
   | { readonly state: 'absent' }
   | { readonly state: 'unknown' };
 
-export interface CanopyOwnerHandoverOptions {
+interface CanopyOwnerHandoverBase {
   /** The spawn's owner secret; copied, so the caller zero-fills its own. */
   readonly secret: Uint8Array;
   readonly dataRootHash: string;
   /** The launcher that spawned this daemon, from its handoff. */
   readonly owner: CanopyOwnerProcess;
-  /** This daemon's own user; a claim from any other uid is refused. */
-  readonly uid: number;
   readonly inspectProcess: (pid: number) => Promise<CanopyOwnerProcessState>;
 }
+
+export type CanopyOwnerHandoverOptions = CanopyOwnerHandoverBase &
+  (
+    | {
+        /** This daemon's own user; a claim from any other uid is refused. */
+        readonly uid: number;
+      }
+    | {
+        /**
+         * Windows: claims arrive over the named pipe and authorize only by
+         * `canopyWindowsPipeClaimAuthorized`; a uid peer is refused.
+         */
+        readonly windowsPipe: true;
+      }
+  );
 
 /**
  * The daemon's owner secret and the process holding it (CAN-6986 B). A
@@ -48,7 +85,7 @@ export interface CanopyOwnerHandover {
   readonly verifier: CanopyOwnerProofVerifier;
   /**
    * Installs `secret` as the owner's and the peer's process as the owner, or
-   * throws a typed refusal. `peer` is the kernel's, never the client's.
+   * throws a typed refusal. `peer` is the host's read, never the client's.
    */
   claim(request: {
     readonly peer: CanopyOwnerClaimPeer | null | undefined;
@@ -131,20 +168,39 @@ export function createCanopyOwnerHandover(
     return observed.startIdentity !== recorded.startIdentity;
   };
 
+  /**
+   * The claimant's pid once its peer is authorized, else null. The pid is
+   * only the new owner's liveness record; on Windows the client sets it.
+   */
+  const claimant = (
+    peer: CanopyOwnerClaimPeer | null | undefined,
+  ): number | null => {
+    if (!peer) return null;
+    const pid =
+      'uid' in options
+        ? 'uid' in peer && peer.uid === options.uid
+          ? peer.pid
+          : null
+        : 'pipe' in peer && canopyWindowsPipeClaimAuthorized(peer.pipe)
+          ? peer.pipe.pid
+          : null;
+    return pid !== null && positivePid(pid) ? pid : null;
+  };
+
   const swap = async (
     peer: CanopyOwnerClaimPeer | null | undefined,
     secret: unknown,
   ): Promise<{ readonly ownerGeneration: number }> => {
     if (disposed) throw new CanopyOperationError(HANDOVER_CLOSED);
-    if (!peer || peer.uid !== options.uid || !positivePid(peer.pid))
-      throw new CanopyOperationError(PEER_REFUSED);
+    const pid = claimant(peer);
+    if (pid === null) throw new CanopyOperationError(PEER_REFUSED);
     if (typeof secret !== 'string' || !SECRET_PATTERN.test(secret))
       throw new CanopyOperationError(CLAIM_INVALID);
-    if (peer.pid === owner.pid && holds(secret))
+    if (pid === owner.pid && holds(secret))
       return { ownerGeneration: generation };
     if (!(await dead(owner))) throw new CanopyOperationError(OWNER_ALIVE);
-    const claimant = await options.inspectProcess(peer.pid);
-    if (claimant.state !== 'running')
+    const observed = await options.inspectProcess(pid);
+    if (observed.state !== 'running')
       throw new CanopyOperationError(CLAIM_INVALID);
     if (disposed) throw new CanopyOperationError(HANDOVER_CLOSED);
     const bytes = Buffer.from(secret, 'hex');
@@ -158,7 +214,7 @@ export function createCanopyOwnerHandover(
     } finally {
       bytes.fill(0);
     }
-    owner = { pid: peer.pid, startIdentity: claimant.startIdentity };
+    owner = { pid, startIdentity: observed.startIdentity };
     generation += 1;
     for (const listener of [...listeners]) listener(generation);
     return { ownerGeneration: generation };

@@ -44,7 +44,7 @@ function key(projectId: string, worktreeId: string): string {
 }
 
 /** A hold other hosts enforce while an archive or Auto Delete runs. */
-export type WorkspaceTargetHold = 'archive' | 'autoDelete';
+export type WorkspaceTargetHold = 'archive' | 'autoDelete' | 'dataCleanup';
 
 /**
  * Confirms a hold where other hosts enforce it (CAN-4730 E2 2a: the daemon's
@@ -79,11 +79,14 @@ async function confirmWorkspaceTargetHold(
   if (!confirm) return undefined;
   try {
     return await confirm(projectId, worktreeId, hold);
-  } catch {
+  } catch (cause) {
     if (hold === 'autoDelete')
       throw new WorkspaceTargetAutoArchiveExcludedError();
-    throw new Error(
-      "Couldn't archive this worktree because file changes couldn't be paused. Try again.",
+    throw Object.assign(
+      new Error(
+        "Couldn't archive this worktree because file changes couldn't be paused. Try again.",
+      ),
+      { cause },
     );
   }
 }
@@ -415,4 +418,19 @@ export function resetWorkspaceTargetExclusionsForTests(): void {
   );
   removalSettledWaiters.clear();
   preparationTokens.clear();
+}
+
+/**
+ * Holds a worktree's data (plans, review state, detected plans) on the daemon
+ * and resolves with the release; rejects when the hold could not be
+ * published. With no confirmer installed there is no daemon to hold it, and
+ * the release does nothing.
+ */
+export async function confirmWorktreeDataHold(
+  projectId: string,
+  worktreeId: string,
+): Promise<() => void> {
+  const confirm = holdConfirmer;
+  if (!confirm) return (): void => undefined;
+  return await confirm(projectId, worktreeId, 'dataCleanup');
 }

@@ -689,6 +689,62 @@ export interface AccountMcpConnectionFailure {
   } & AccountMcpConnectionErrorDetails;
 }
 
+/** The Projects editor's read of "All projects" on this computer (CAN-8553). */
+export interface McpScopeProjectsRequest {
+  readonly serverKey: string;
+  /** `personal` or `org:<organization id>`. */
+  readonly scopeKey: string;
+  /** The projects to read; those of another scope are left out. */
+  readonly projectIds: readonly string[];
+  /** Read the account list again first, after a claim or its end. */
+  readonly fresh?: boolean;
+  /** A save's claim was refused: other claims apply here again. */
+  readonly releaseHold?: string;
+}
+
+export interface McpScopeProjectsRead {
+  /** The signed-in Canopy account the records are read for. */
+  readonly accountId: string;
+  /**
+   * The scope's stored claim of the server, whichever account it names and
+   * whatever its state: `usable` while that account is turned on and
+   * connected, so it fills.
+   */
+  readonly claim: {
+    readonly claimId: string;
+    readonly scopeKey: string;
+    readonly serverKey: string;
+    readonly connectionId: string;
+    readonly configId: string;
+    readonly usable: boolean;
+  } | null;
+  /** Every account connection the person has, whatever its state. */
+  readonly liveConnectionIds: readonly string[];
+  readonly projects: readonly {
+    readonly projectId: string;
+    /** Its record for the server's claims, unparsed. */
+    readonly storedFill: unknown;
+    readonly sharedChat: boolean;
+    /** The fill takes nothing here, or keeps another choice. */
+    readonly otherChoice: boolean;
+  }[];
+}
+
+/** Projects a claim about to be made leaves out (CAN-8553). */
+export interface McpScopeClaimProjectsExclusion {
+  readonly accountId: string;
+  readonly scopeKey: string;
+  readonly serverKey: string;
+  readonly claimId: string;
+  /** The stored claim the new one replaces, as the editor read it. */
+  readonly expectedClaimId: string | null;
+  /** Each with its record as the editor read it. */
+  readonly projects: readonly {
+    readonly projectId: string;
+    readonly storedFill: unknown;
+  }[];
+}
+
 export interface McpServersAPI {
   removalCandidates(): Promise<McpRemovalCandidatesResult>;
   inspectRemoval(
@@ -731,6 +787,14 @@ export interface McpServersAPI {
     id: string,
     options?: { timeoutMs?: number },
   ): Promise<AccountMcpConnection | AccountMcpConnectionFailure>;
+  /** "All projects" of a scope on this computer, or null when unavailable. */
+  readScopeProjects(
+    request: McpScopeProjectsRequest,
+  ): Promise<McpScopeProjectsRead | null>;
+  /** Records projects a claim about to be made leaves out. */
+  excludeScopeClaimProjects(
+    request: McpScopeClaimProjectsExclusion,
+  ): Promise<void>;
   loadIndex(): Promise<McpServersIndexFile>;
   loadServer(id: string): Promise<McpServerFileView>;
   saveServer(

@@ -3,6 +3,7 @@ import type {
   PersistedToolOutputReference,
 } from '../types';
 import { stripMemoryCitationTags } from './memory-citation';
+import { redactToolCallInput } from './tool-call-input-redaction';
 import {
   codexDynamicToolOutput,
   previewCodexDynamicToolContent,
@@ -191,7 +192,7 @@ export function normalizeCodexNeutralItem(
           type: 'tool_use',
           toolUseId: codexToolId,
           toolName: 'command',
-          input: asString(item.command),
+          input: redactToolCallInput(asString(item.command)),
         },
       ];
       if (isTerminal) {
@@ -231,7 +232,7 @@ export function normalizeCodexNeutralItem(
           type: 'tool_use',
           toolUseId: codexToolId,
           toolName: 'file_change',
-          input: summary,
+          input: redactToolCallInput(summary),
         },
       ];
       if (isTerminal) {
@@ -266,7 +267,7 @@ export function normalizeCodexNeutralItem(
           type: 'tool_use',
           toolUseId: codexToolId,
           toolName: 'web_search',
-          input: actionText || asString(item.query),
+          input: redactToolCallInput(actionText || asString(item.query)),
         },
       ];
       if (eventType === 'item.completed' || item.status === 'completed') {
@@ -304,7 +305,9 @@ export function normalizeCodexNeutralItem(
         {
           type: 'image',
           path,
-          alt: asString(item.revised_prompt, 'Generated image'),
+          alt: redactToolCallInput(
+            asString(item.revised_prompt, 'Generated image'),
+          ),
         },
       ];
       break;
@@ -381,7 +384,7 @@ export function normalizeCodexNeutralItem(
           type: 'tool_use',
           toolUseId: codexToolId,
           toolName: rawToolName,
-          input: inputSerialized,
+          input: redactToolCallInput(inputSerialized),
         },
       ];
       const preparedDynamic =
@@ -431,7 +434,7 @@ export function normalizeCodexNeutralItem(
           type: 'tool_use',
           toolUseId: codexToolId,
           toolName,
-          input: JSON.stringify(item.arguments ?? {}),
+          input: redactToolCallInput(JSON.stringify(item.arguments ?? {})),
         },
       ];
       const preparedMcp =

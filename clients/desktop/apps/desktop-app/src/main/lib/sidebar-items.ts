@@ -33,7 +33,6 @@ import type {
   WorktreeData,
   WorktreeEffectiveOverrides,
 } from '@canopy/desktop-shared/types';
-import { getObservabilityService } from '../observability';
 import {
   PROJECT_W5_STORAGE,
   WORKSPACE_INDEX_STORAGE,
@@ -120,16 +119,22 @@ export {
 let lastKnownSidebarItemIds: Set<string> | null = null;
 
 function recordWorkspaceIndexWriteRefused(): void {
-  try {
-    getObservabilityService().recordAppDiagnostic({
-      version: 1,
-      timestamp: new Date().toISOString(),
-      kind: 'workspace_index_write_refused',
-      reason: 'unreadable',
+  // Loaded on demand: a static import of the observability service pulls
+  // agents/session-manager into every bundle that reaches this module.
+  const timestamp = new Date().toISOString();
+  // eslint-disable-next-line w5-detached-work/no-detached-work -- best-effort diagnostic must not hold W5 storage admission; remove when observability/host.ts no longer reaches agents/session-manager
+  void import('../observability')
+    .then(({ getObservabilityService }) => {
+      getObservabilityService().recordAppDiagnostic({
+        version: 1,
+        timestamp,
+        kind: 'workspace_index_write_refused',
+        reason: 'unreadable',
+      });
+    })
+    .catch(() => {
+      // Diagnostics are best effort; the refusal itself protects the index.
     });
-  } catch {
-    // Diagnostics are best effort; the refusal itself protects the index.
-  }
 }
 
 function createDesktopWorkspaceIndexRepository(): StoredWorkspaceIndexRepository {

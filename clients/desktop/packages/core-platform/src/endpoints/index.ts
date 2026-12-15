@@ -16,6 +16,7 @@ import type {
   PlatformSocketProbeResult as SocketProbe,
   PlatformSocketEndpointServices as SocketServices,
   PlatformPipeEndpointServices as PipeServices,
+  PlatformPipePeer,
   PlatformStartupClaim as StartupClaim,
   PlatformUnixSocketAddress as SocketAddress,
 } from '@canopy/core-runtime';
@@ -35,13 +36,23 @@ import {
 
 export { EndpointAliasError, verifySocketAlias } from './alias';
 export {
+  classifyWindowsPipePeer,
   evaluatePipeDescriptor,
   loadWindowsPipeSecurity,
+  parseWindowsPipePeer,
+  windowsPipePeerCapture,
   WINDOWS_PIPE_SECURITY_FILE,
+  type WindowsPipePeerFacts,
   type WindowsPipeSecurity,
 } from './windows-pipe';
 
+const DEFAULT_MAX_LIVE_CLIENTS = 32;
+const MAX_LIVE_CLIENTS = 128;
+const MAX_QUEUED_STREAMS = 32;
+
 export interface PlatformEndpointServiceOptions {
+  /** Host-selected live socket budget. The accept queue has its own bound. */
+  readonly maxLiveClients?: number;
   /** Trusted host authority: must prove this claim is currently held, not merely well-shaped. */
   readonly validateStartupClaim?: (claim: StartupClaim) => Promise<boolean>;
   /**
@@ -116,14 +127,15 @@ async function probe(address: SocketAddress): Promise<SocketProbe> {
   return { state: 'ambiguous', reason: result };
 }
 
-/** Shared accept queue: 32 live and 32 queued streams; close destroys every client. */
+/** Bounds live and queued streams independently; close destroys every client. */
 function streamQueue<T>(
   address: T,
+  maxLiveClients: number,
   closeSource: () => Promise<void>,
   removePublishedPath: () => Promise<void> = () => Promise.resolve(),
 ): {
   readonly listener: PlatformEndpointListener<T>;
-  admit(socket: Socket): void;
+  admit(socket: Socket, pipePeer?: () => PlatformPipePeer): void;
   open(): void;
 } {
   const clients = new Map<Socket, Promise<void>>();
@@ -146,8 +158,13 @@ function streamQueue<T>(
     return closing;
   }
   return {
-    admit: (socket): void => {
-      if (!accepting || closing || clients.size >= 32 || queued.length >= 32) {
+    admit: (socket, pipePeer): void => {
+      if (
+        !accepting ||
+        closing ||
+        clients.size >= maxLiveClients ||
+        queued.length >= MAX_QUEUED_STREAMS
+      ) {
         socket.destroy();
         return;
       }
@@ -156,7 +173,7 @@ function streamQueue<T>(
         new Promise((resolve) => socket.once('close', () => resolve())),
       );
       socket.once('close', () => clients.delete(socket));
-      queued.push(byteStream(socket));
+      queued.push(byteStream(socket, pipePeer));
       wake?.();
     },
     open: (): void => {
@@ -183,6 +200,7 @@ function streamQueue<T>(
 
 async function bind<R>(
   address: SocketAddress,
+  maxLiveClients: number,
   verifyAccess: () => Promise<R>,
   removePublishedPath: () => Promise<void>,
 ): Promise<
@@ -199,6 +217,7 @@ async function bind<R>(
   });
   const queue = streamQueue(
     address,
+    maxLiveClients,
     () =>
       new Promise<void>((resolve, reject) => {
         server.close((error) => {
@@ -211,7 +230,7 @@ async function bind<R>(
   server.on('connection', (socket) => queue.admit(socket));
   const error = await new Promise<Error | null>((resolve) => {
     server.once('error', resolve);
-    server.listen({ path: address.path, backlog: 32 }, () => {
+    server.listen({ path: address.path, backlog: MAX_QUEUED_STREAMS }, () => {
       server.off('error', resolve);
       resolve(null);
     });
@@ -239,6 +258,13 @@ export function createPlatformEndpointServices(
   os: PlatformOperatingSystem,
   options: PlatformEndpointServiceOptions = {},
 ): PlatformEndpointServices {
+  const maxLiveClients = options.maxLiveClients ?? DEFAULT_MAX_LIVE_CLIENTS;
+  if (
+    !Number.isSafeInteger(maxLiveClients) ||
+    maxLiveClients < 1 ||
+    maxLiveClients > MAX_LIVE_CLIENTS
+  )
+    throw new RangeError('Endpoint live client limit is out of range.');
   const host = os === 'win32' ? path.win32 : path.posix;
   const paths = createPlatformPathServices(os);
   const runtime = (request: { readonly dataRoot: string }): string =>
@@ -247,12 +273,12 @@ export function createPlatformEndpointServices(
     const native = options.namedPipeSecurity;
     if (!native) throw new Error('Named pipe security required.');
     const secure: { current?: SecurePipeServer } = {};
-    const queue = streamQueue(target, () => {
+    const queue = streamQueue(target, maxLiveClients, () => {
       secure.current?.close();
       return Promise.resolve();
     });
-    const opened = openSecurePipe(native, target.path, (socket) =>
-      queue.admit(socket),
+    const opened = openSecurePipe(native, target.path, (socket, peer) =>
+      queue.admit(socket, peer),
     );
     if (opened === 'in-use') return { kind: 'in-use' };
     secure.current = opened;
@@ -275,6 +301,7 @@ export function createPlatformEndpointServices(
     try {
       const result = await bind(
         temporary,
+        maxLiveClients,
         async (): Promise<PathIdentity> => {
           const current = await identity(temporary);
           if (typeof current === 'string') throw new Error('Socket replaced.');

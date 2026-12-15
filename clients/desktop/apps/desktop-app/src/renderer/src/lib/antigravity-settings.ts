@@ -5,6 +5,8 @@ import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { isChannelUnavailableRejection } from '@canopy/protocol/remote-control';
 import { useEffect, useState } from 'react';
+import { isRemoteWindow } from '@/client/relay-call';
+import { resolveIpcOperationFailure } from '@/lib/ipc-operation-failure';
 import type { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import type { ModelRegistrySnapshot } from '@canopy/desktop-shared/types';
 
@@ -71,19 +73,21 @@ export function isAntigravityPlatform(
 /** The host-support IPC channel, named in an older host's refusal. */
 const HOST_SUPPORT_CHANNEL = 'antigravity-runtime:host-support';
 
-/** One read per runtime bridge, which a window has one of. */
-const hostSupport = new WeakMap<object, Promise<boolean>>();
+/** Share in-flight reads and cache only definitive answers per window. */
+const hostSupport = new WeakMap<object, Promise<boolean | undefined>>();
+const SUPPORT_RETRY_MS: readonly number[] = [
+  1_000, 2_000, 4_000, 8_000, 15_000,
+];
 
 /**
  * Whether main pins an Antigravity CLI for this host. It asks host support,
  * which reads the pinned artifacts without resolving or hashing the CLI. A controlled computer older than that
  * channel refuses it, so this falls back to its runtime status's `supported`.
- * The answer can't change while the app runs, so each window reads it once;
- * a failed read reports unsupported and the next caller reads again.
+ * A retryable local outage leaves support unknown until the next read.
  */
 export function readAntigravityHostSupport(
   platform: NodeJS.Platform = window.platform,
-): Promise<boolean> {
+): Promise<boolean | undefined> {
   if (!isAntigravityPlatform(platform)) return Promise.resolve(false);
   const runtime = window.api.antigravityRuntime;
   if (!runtime) return Promise.resolve(false);
@@ -99,6 +103,13 @@ export function readAntigravityHostSupport(
     })
     .catch((reason: unknown) => {
       hostSupport.delete(runtime);
+      const failure = resolveIpcOperationFailure(reason);
+      if (
+        failure?.status === 'unavailable' &&
+        failure.retry.kind === 'same_request' &&
+        !isRemoteWindow()
+      )
+        return undefined;
       reportClientAppError(reason);
       return false;
     });
@@ -117,13 +128,47 @@ export function useAntigravityHostSupport(
   const [supported, setSupported] = useState<boolean | undefined>(undefined);
   useEffect(() => {
     if (!enabled) return undefined;
-    let current = true;
-    void readAntigravityHostSupport().then((value) => {
-      if (current) setSupported(value);
-    });
-    return (): void => {
-      current = false;
-    };
+    let stopped = false;
+    let reading = false;
+    let attempt = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let unsubscribe: (() => void) | undefined;
+
+    function stop(): void {
+      stopped = true;
+      clearTimeout(timer);
+      unsubscribe?.();
+      unsubscribe = undefined;
+    }
+
+    function load(): void {
+      if (stopped || reading) return;
+      clearTimeout(timer);
+      reading = true;
+      void readAntigravityHostSupport().then((value) => {
+        reading = false;
+        if (stopped) return;
+        if (value !== undefined) {
+          stop();
+          setSupported(value);
+          return;
+        }
+        // A lease can lapse without a health transition. Retry briefly, then
+        // keep listening for recovery even after the timers are spent.
+        unsubscribe ??= window.api.backgroundService.onStatusChanged(
+          (status) => {
+            if (status.state !== 'ok') return;
+            attempt = 0;
+            load();
+          },
+        );
+        const delay = SUPPORT_RETRY_MS[attempt++];
+        if (delay !== undefined) timer = setTimeout(load, delay);
+      });
+    }
+
+    load();
+    return stop;
   }, [enabled]);
   return enabled ? supported : undefined;
 }

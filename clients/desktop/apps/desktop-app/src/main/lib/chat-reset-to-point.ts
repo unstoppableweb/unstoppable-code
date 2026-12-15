@@ -9,14 +9,25 @@ import {
   type TurnDiffTreeRef,
 } from '@canopy/desktop-shared/types';
 import { readChatTabsFile } from './chat-tabs-reader';
-import { resolveWorktreeCwd } from './resolve-worktree';
+import {
+  resolveWorktreeCwd,
+  resolveWorktreeTargetIds,
+} from './resolve-worktree';
 import { isCoworkWorkspace, isMultiRepoWorkspace } from './workspace-registry';
 import { getWorktreeAttachmentsDir } from './paths';
 import {
   listWorkspaceWorktreeRepoEntries,
   type WorktreeRepoEntry,
 } from './worktree-repo-entries';
-import { restoreSnapshotThroughWorker } from '../canopy-runtime/worker-git-local-mutations-dispatch';
+import {
+  WorkerGitCheckoutScopeSchema,
+  WorkerGitObjectIdSchema,
+} from '@canopy/protocol/canopy-core';
+import {
+  isCheckoutWriteUnsent,
+  routeCoreSnapshotRestore,
+} from '../canopy-runtime/daemon-checkout-write-route';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   captureWorkingTreeSha,
   diffTreeObjects,
@@ -24,11 +35,34 @@ import {
 } from './git-tree-snapshot';
 import { getResolvedGitExecutableForSpawn } from './git-executable';
 import { guardBotEntry } from '../bots/bot-entry-guard';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 
 setGitTreeSnapshotRuntime({
   resolveExecutable: () => getResolvedGitExecutableForSpawn(process.env),
   environment: () => process.env,
 });
+
+/**
+ * A reset-to-point restore the daemon does not take (CAN-9912 L6, Ruling
+ * 13:51 Q3): no route, an unadvertised op, an unrouted or unregistered home,
+ * or a scope or tree the checkout schema refuses. Never run in main and
+ * never retried.
+ */
+export function restoreUnserved(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    code: 'worker.git.checkoutWrite.restoreUnserved',
+    message: "Couldn't restore this checkout here.",
+    retry: { kind: 'never' },
+  });
+}
+
+function isRestoreUnserved(error: unknown): boolean {
+  return (
+    error instanceof CanopyOperationError &&
+    error.payload.code === 'worker.git.checkoutWrite.restoreUnserved'
+  );
+}
 
 interface ResolvedRepoTarget {
   repoPath: string;
@@ -227,8 +261,12 @@ export async function resetChatToPoint(
 ): Promise<PersistedChatTab> {
   const { projectId, worktreeId, chatId, userMessageId } = params;
 
-  // Worktree chats only — the feature is git-centric.
-  if (isCoworkWorkspace(projectId)) {
+  // Worktree chats only — the feature is git-centric. Bot chats are not
+  // project checkouts: the app never makes a Bot home a repository and no
+  // Bot turn is snapshotted. Restoring a Bot home would reset the whole
+  // folder and rewrite or delete the Bot's AGENTS.md/CLAUDE.md instructions
+  // and its managed attachments and notes (CAN-9132).
+  if (isCoworkWorkspace(projectId) || isBotProjectId(projectId)) {
     throw new Error('Revert is only supported for worktree chats');
   }
 
@@ -271,18 +309,39 @@ export async function resetChatToPoint(
   // pre-click state. Non-fatal on failure.
   const { preRevertTrees } = await captureRevertDiffs(repoTargets);
 
+  // CAN-9912 L6 (Ruling 13:51): a code-review or plan-explore chat restores
+  // the worktree it borrows; main never restores a checkout itself.
+  const scopeIds = resolveWorktreeTargetIds(projectId, worktreeId);
+
   // Restore is sequential; on per-repo failure surface which repos already
   // restored so the user knows the workspace is partially restored.
   // Validation above guarantees every repo has a captured snapshot.
   for (let index = 0; index < repoTargets.length; index += 1) {
     const target = repoTargets[index];
     try {
-      await restoreSnapshotThroughWorker(target.repoPath, {
-        treeSha: target.ref.startTree,
-        ...(target.ref.startHeadCommitSha
-          ? { headCommitSha: target.ref.startHeadCommitSha }
-          : {}),
+      const parsedScope = WorkerGitCheckoutScopeSchema.safeParse({
+        workspaceId: scopeIds?.projectId,
+        worktreeId: scopeIds?.worktreeId,
+        ...(target.ref.repoId ? { repoId: target.ref.repoId } : {}),
       });
+      const treeOk = WorkerGitObjectIdSchema.safeParse(
+        target.ref.startTree,
+      ).success;
+      const headOk =
+        target.ref.startHeadCommitSha === undefined ||
+        WorkerGitObjectIdSchema.safeParse(target.ref.startHeadCommitSha)
+          .success;
+      if (!(parsedScope.success && treeOk && headOk)) throw restoreUnserved();
+      await routeCoreSnapshotRestore(
+        {
+          scope: parsedScope.data,
+          treeSha: target.ref.startTree,
+          ...(target.ref.startHeadCommitSha
+            ? { headCommitSha: target.ref.startHeadCommitSha }
+            : {}),
+        },
+        () => Promise.reject(restoreUnserved()),
+      );
     } catch (cause) {
       try {
         logMainProcessError(
@@ -292,6 +351,13 @@ export async function resetChatToPoint(
       } catch {
         // Diagnostics must preserve the existing restore rejection.
       }
+      // Nothing restored and nothing sent (CAN-9912): the typed refusal, so
+      // the window shows the outage and can retry.
+      if (
+        index === 0 &&
+        (isCheckoutWriteUnsent(cause) || isRestoreUnserved(cause))
+      )
+        throw cause;
       const detail = cause instanceof Error ? cause.message : String(cause);
       const partial =
         index > 0

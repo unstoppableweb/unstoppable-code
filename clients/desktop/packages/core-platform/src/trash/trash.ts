@@ -2,10 +2,10 @@ import { lstat } from 'node:fs/promises';
 import path from 'node:path';
 import {
   type PlatformOperatingSystem,
-  PlatformTrashError,
   type PlatformTrashErrorCode,
   type PlatformTrashServices,
 } from '@canopy/core-runtime';
+import { PlatformTrashError } from '@canopy/core-runtime/platform/trash-error';
 import { fullyQualified } from '../supervision/owned-child';
 
 /** What a backend reports for one entry, before the identity re-check. */

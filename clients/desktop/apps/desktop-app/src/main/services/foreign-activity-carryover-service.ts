@@ -35,6 +35,7 @@ import {
   type ForeignActivitySourceUpdate,
 } from './foreign-activity-sources';
 import { organizationProjectsAvailable } from '../local-only/hosted-features';
+import { getAllActiveSessionInfos } from '@canopy/core-runtime/node/agent/session';
 
 export const FOREIGN_ACTIVITY_CHANGED_ERROR =
   'Activity changed. Open the project to continue.';
@@ -421,12 +422,10 @@ export class ForeignActivityCarryoverService {
     // Lazy local imports avoid a service/execution initialization cycle.
     const [
       { getChatStateService },
-      { getAllActiveSessionInfos },
       { getActivePipelineExecutionHandles },
       { listTrackedShellScripts },
     ] = await Promise.all([
       import('./chat-state-service'),
-      import('../agents/session-manager'),
       import('../pipelines/pipeline-execution-registry'),
       import('../lib/script-runner'),
     ]);

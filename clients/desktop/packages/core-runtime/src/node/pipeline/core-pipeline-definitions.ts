@@ -20,6 +20,9 @@ import {
   type PipelineDefinitionSetEnabledResult,
   isUnknownKeyedWriteOutcome,
   PIPELINE_GRANTS,
+  PIPELINE_DEFINITION_RECEIPT_GRANTS,
+  type PipelineDefinitionOwnerReceipt,
+  type PipelineDefinitionReceiptGetResult,
   type CanopyErrorKind,
   type PipelineDefinitionUpsertResult,
   type PipelineDefinitionGetResult,
@@ -56,6 +59,10 @@ export interface CorePipelineDefinitionHandlers {
       'core.pipeline.definition.validate',
       CanopyHandlerContext
     >;
+    'core.pipeline.definition.receipt.get': CanopyQueryHandler<
+      'core.pipeline.definition.receipt.get',
+      CanopyHandlerContext
+    >;
   };
   instructions: {
     'core.pipeline.definition.upsert': CanopyInstructionHandler<
@@ -76,6 +83,14 @@ export interface CorePipelineDefinitionHandlers {
     >;
     'core.pipeline.definition.import': CanopyInstructionHandler<
       'core.pipeline.definition.import',
+      CanopyHandlerContext
+    >;
+    'core.pipeline.definition.receipt.unpin': CanopyInstructionHandler<
+      'core.pipeline.definition.receipt.unpin',
+      CanopyHandlerContext
+    >;
+    'core.pipeline.definition.receipt.recordRecovered': CanopyInstructionHandler<
+      'core.pipeline.definition.receipt.recordRecovered',
       CanopyHandlerContext
     >;
     'core.pipeline.definition.remote.set': CanopyInstructionHandler<
@@ -280,6 +295,32 @@ export function pipelineDefinitionReplayKey(
 export function pipelineDefinitionRequestFingerprint(params: object): string {
   const payload = Object.entries(params).filter(([name]) => name !== '_meta');
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+/** Refuses a caller without the owner receipt grant (CAN-7524, CAN-8244). */
+function assertReceiptOwner(caller: CanopyHandlerContext['caller']): void {
+  if (
+    !PIPELINE_DEFINITION_RECEIPT_GRANTS.every((g) => caller.grants.includes(g))
+  )
+    throw canopyPermissionDeniedError(
+      'Only the workflow definitions owner may read or keep write receipts.',
+    );
+}
+
+/**
+ * The owner's receipt on a keyed upsert or import, or none. Any other caller
+ * that sends one is refused before the write is admitted, so nothing is
+ * committed and no receipt is read or written.
+ */
+function ownerReceiptOf(
+  context: CanopyHandlerContext,
+  params: object,
+): PipelineDefinitionOwnerReceipt | undefined {
+  const sent = (params as { ownerReceipt?: PipelineDefinitionOwnerReceipt })
+    .ownerReceipt;
+  if (sent === undefined) return undefined;
+  assertReceiptOwner(context.caller);
+  return sent;
 }
 
 interface Replay<T> {
@@ -1415,12 +1456,27 @@ function createReplayLedger(
 
       return async (context, params, run, intent): Promise<T> => {
         context.signal.throwIfAborted();
+        // Only the owner names a write's receipt (CAN-7524 with CAN-8244):
+        // anyone else is refused here, before the receipts load and before
+        // the write is admitted. The field stays out of the fingerprint, as
+        // the owner computes it over the write alone.
+        const ownerReceipt = ownerReceiptOf(context, params);
+        if (ownerReceipt) {
+          const fingerprintParams = { ...params } as Record<string, unknown>;
+          delete fingerprintParams.ownerReceipt;
+          params = fingerprintParams as P;
+        }
         await load();
         if (beforeAdmitWrite) {
           await beforeAdmitWrite(operation);
           context.signal.throwIfAborted();
         }
-        const key = pipelineDefinitionReplayKey(
+        // The owner's key, and its pin, which the receipt is saved with.
+        const ownerKey = ownerReceipt?.key;
+        if (ownerKey !== undefined && ownerReceipt?.pinUntilPromoted === true)
+          pinnedKeys.add(ownerKey);
+        // prettier-ignore
+        const key = ownerKey ?? pipelineDefinitionReplayKey(
           context.caller,
           context.metadata.idempotencyKey,
         );
@@ -1921,6 +1977,17 @@ export function createCorePipelineDefinitionHandlers(
         assertServingAuthority(host, params.scope.authorityId);
         return (await host.load()).validate(params.document, params.targetId);
       },
+      // Owner only (CAN-7524 with CAN-8244): what core keeps for a key.
+      'core.pipeline.definition.receipt.get': async (
+        params,
+        { caller },
+      ): Promise<PipelineDefinitionReceiptGetResult> => {
+        assertReceiptOwner(caller);
+        return (await ledger.getReceipt(
+          params.operation,
+          params.key,
+        )) as PipelineDefinitionReceiptGetResult;
+      },
     },
     instructions: {
       'core.pipeline.definition.upsert': (
@@ -1981,6 +2048,34 @@ export function createCorePipelineDefinitionHandlers(
             ownerReplay(context),
           );
         }),
+      'core.pipeline.definition.receipt.unpin': async (
+        params,
+        { caller },
+      ): Promise<{ unpinned: boolean }> => {
+        assertReceiptOwner(caller);
+        return {
+          unpinned: await ledger.unpinPromotedReceipt(
+            params.operation,
+            params.key,
+          ),
+        };
+      },
+      'core.pipeline.definition.receipt.recordRecovered': async (
+        params,
+        { caller },
+      ): Promise<Record<string, never>> => {
+        assertReceiptOwner(caller);
+        await ledger.recordRecoveredReceipt({
+          operation: params.operation,
+          key: params.key,
+          fingerprint: params.fingerprint,
+          receipt: params.receipt,
+          ...(params.pinnedUntilPromoted === true && {
+            pinnedUntilPromoted: true,
+          }),
+        });
+        return {};
+      },
       'core.pipeline.definition.setEnabled': (
         params,
         context,

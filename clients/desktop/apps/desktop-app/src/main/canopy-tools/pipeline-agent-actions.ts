@@ -10,7 +10,7 @@ import type {
   ApprovalCheck,
   ApprovalRule,
 } from '@canopy/execution-engine/types/approvals';
-import { windowAgentInterfacePort } from '../agents/agent-interface-port';
+import { windowAgentInterfacePort } from '../agent-host-adapters/window-agent-interface-port';
 import type { WorktreeActionRuntime } from './worktree-actions';
 
 /*

@@ -15,7 +15,7 @@ import {
   type ResolvedDelegationGeneration,
   type DelegationRecordReader,
   type DelegationRecordReadInput,
-} from './record-reader-contract';
+} from '@canopy/desktop-shared/node/agent/delegation/record-reader-contract';
 import { UnsupportedDelegationRecordReader } from './record-reader';
 
 import {
@@ -46,14 +46,14 @@ export function configureManagedDelegationReaders(options: {
   };
 }
 
-import { getOpenCodeConnectionGeneration } from '../../opencode/connection';
-import { createOpenCodeDelegationRunner } from './opencode-runner';
-import { getCopilotAccountGeneration } from '../../copilot/connection';
-import { createCopilotDelegationRunner } from './copilot-runner';
-import { createAntigravityDelegationRunner } from './antigravity-runner';
-import { getAntigravityConnectionGeneration } from '../../antigravity/connection-generation';
-import { createCursorDelegationRunner } from './cursor-runner';
-import { getCursorAccountGeneration } from '../../cursor/connection';
+import { getOpenCodeConnectionGeneration } from './service-host-ports';
+import { createOpenCodeDelegationRunner } from './service-worker-ports';
+import { getCopilotAccountGeneration } from './service-host-ports';
+import { createCopilotDelegationRunner } from './service-worker-ports';
+import { createAntigravityDelegationRunner } from './service-worker-ports';
+import { getAntigravityConnectionGeneration } from './service-host-ports';
+import { createCursorDelegationRunner } from './service-worker-ports';
+import { getCursorAccountGeneration } from './service-host-ports';
 import type { LocalDelegationContext } from '@canopy/desktop-shared/node/delegation/local-runner';
 import {
   MAX_MANAGED_DELEGATION_CONCURRENCY,
@@ -81,7 +81,7 @@ import type { ManagedDelegationLifetimeStatus } from '@canopy/protocol/delegatio
 import {
   createIsolatedDelegationWorktree,
   reconcileIsolatedDelegationWorktree,
-} from './isolated-worktree';
+} from './service-worker-ports';
 import type {
   ManagedDelegationMode,
   DelegationModelDiscovery,
@@ -91,13 +91,13 @@ import {
   type DelegationAdmissionBucket,
   type DelegationAdmissionController,
 } from '@canopy/desktop-shared/node/delegation/queue-admission';
-import { DelegationMetrics } from './metrics';
+import { DelegationMetrics } from '@canopy/desktop-shared/node/agent/delegation/metrics';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   loadCanopyCloudAccount,
   subscribeCanopyCloudAccountChanges,
   type CanopyCloudAccountEntry,
-} from '../../lib/canopy-cloud-account-store';
+} from './service-host-ports';
 import type { JsonValue } from '@canopy/protocol';
 import type { ChatInputAdmission } from '@canopy/protocol/remote-control/shell/input-delivery';
 import type { ManagedDelegateSender } from '@canopy/protocol/remote-control/shell/external-agent-sender';
@@ -143,14 +143,14 @@ import type {
   DelegationFeedHooks,
 } from '@canopy/desktop-shared/node/delegation/projections';
 import path from 'node:path';
-import { stopDelegationForUser } from './user-stop';
+import { stopDelegationForUser } from '@canopy/desktop-shared/node/agent/delegation/user-stop';
 import {
   isLiveDelegation,
   joinStopAll,
   stopAllUnderFence,
   type StopAllOutcome,
   type StopAllRootStop,
-} from './user-stop-all';
+} from '@canopy/desktop-shared/node/agent/delegation/user-stop-all';
 import { BRAND } from '@canopy/brand/current';
 import { buildInjectedToolNamesForBrand } from '@canopy/protocol/brand';
 import { isJsonValue } from '@canopy/execution-engine/node/codex-runtime';
@@ -172,7 +172,7 @@ import {
   legacyPrefixView,
 } from '@canopy/desktop-shared/node/delegation/record-v3';
 import { AgentRunnerRegistry } from '@canopy/desktop-shared/node/delegation/runner-registry';
-import { withSubagentWorkerRuns } from '../../agent-runs/subagent-worker-runs';
+import { withSubagentWorkerRuns } from './service-worker-ports';
 import {
   FileDelegationStorage,
   FileManagedDelegationMessageStorage,
@@ -183,41 +183,63 @@ import {
   DelegationParent,
 } from '@canopy/desktop-shared/node/delegation/parent';
 import type { DelegationStopReason } from '@canopy/desktop-shared/node/delegation/types';
-import type { AgentSessionOptions } from '../types';
-import { getProviderAuthGeneration } from '../session-manager';
-import { buildChatSessionKey } from '../session-key';
-import { resolveSessionWorkOwner } from '../work-owner';
-import { clampToLiveApprovalMode } from '../../approvals/live-approval-modes';
-import { resolveAgentModelRuntime } from '../agent-model-runtime';
-import { getAuthoritativeConfiguredModel } from '../../lib/model-config';
-import { isModelBlockedByStoredPolicy } from '../../lib/model-policy-state';
-import { getWorktreeDataDir } from '../../lib/paths';
-import { guardBotEntry } from '../../bots/bot-entry-guard';
-import { validateId } from '../../lib/validation';
-import { logMainProcessWarn } from '../../lib/main-process-logging';
+import type { AgentSessionOptions } from './service-host-ports';
+import { getProviderAuthGeneration } from '@canopy/desktop-shared/node/agent/session/session-manager';
+import { buildChatSessionKey } from './service-host-ports';
+import { resolveSessionWorkOwner } from './service-host-ports';
+import { clampToLiveApprovalMode } from './service-host-ports';
+import { resolveAgentModelRuntime } from './service-host-ports';
+import { getAuthoritativeConfiguredModel } from './service-host-ports';
+import { isModelBlockedByStoredPolicy } from './service-host-ports';
+import { getWorktreeDataDir } from './service-host-ports';
+import { guardBotEntry } from './service-host-ports';
+import { validateId } from './service-host-ports';
+import { logMainProcessWarn } from './service-host-ports';
 import {
   windowAgentInterfacePort,
   type AgentInterfacePort,
-} from '../agent-interface-port';
-import { wakeLockHolder, wakeLockHolderKey } from '@canopy/core-runtime';
-import { getWakeLockService } from '../../power/wake-lock-service';
-import { createClaudeDelegationRunner } from './claude-runner';
-import { createCodexDelegationRunner } from './codex-runner';
+} from './service-host-ports';
+import {
+  loadAppAdvisorWatchers,
+  loadBotEffectAdmission,
+  loadChatService,
+  loadPreferencesStore,
+  loadResolveWorktree,
+} from './service-host-ports';
+import {
+  loadDelegationDiscovery,
+  loadManageWorkspace,
+} from './service-worker-ports';
+import {
+  wakeLockHolder,
+  wakeLockHolderKey,
+} from '@canopy/core-runtime/power/wake-lock-policy';
+import { agentHostHooks } from '@canopy/core-runtime/node/agent/host-hooks';
+import { createClaudeDelegationRunner } from './service-worker-ports';
+import { createCodexDelegationRunner } from './service-worker-ports';
 import { reportDelegationError as reportError } from './report-error';
-import { DelegationRouteRuntime } from './route-runtime';
-import { activeDelegationCount, setDelegationActivity } from './activity';
-import { installDelegationLifecycle } from './lifecycle';
-import { installRunsEnteringInterestListener } from '../../ipc/chat-interest-registry';
-import { observeDelegationWorkspace } from './workspace-observation';
-import { scanDelegationReplayEvidence } from './recovery';
-import { DelegationCardPublisher } from './card-publication';
-import { DelegationCardPersistence } from './card-persistence';
+import { DelegationRouteRuntime } from './service-worker-ports';
+import {
+  activeDelegationCount,
+  setDelegationActivity,
+} from '@canopy/core-runtime/node/agent/session';
+import {
+  installDelegationLifecycle,
+  resolveDelegationPolicyAgainstCommitted,
+  revokeDelegationLifecycle,
+  type DelegationPolicyIntent,
+} from './lifecycle';
+import { installRunsEnteringInterestListener } from './service-host-ports';
+import { observeDelegationWorkspace } from './service-worker-ports';
+import { scanDelegationReplayEvidence } from '@canopy/core-runtime/node/chat/delegation/recovery';
+import { DelegationCardPublisher } from '@canopy/desktop-shared/node/agent/delegation/card-publication';
+import { DelegationCardPersistence } from '@canopy/core-runtime/node/chat/delegation/card-persistence';
 import { shouldAuditTerminalStreamRecord } from './startup-stream-repair-checkpoint';
 import type {
   StartupStreamRepairScope,
   StartupStreamRepairScopeResult,
 } from './startup-stream-repair';
-import { StartupStreamRepairAdmissions } from './startup-stream-repair-admission';
+import { StartupStreamRepairAdmissions } from '@canopy/desktop-shared/node/agent/delegation/startup-stream-repair-admission';
 
 /** Live delegate snapshots reach the renderer at most this often. */
 const DELEGATION_LIVE_CARD_INTERVAL_MS = 100;
@@ -227,18 +249,18 @@ import {
   DELEGATION_SETTLED_STATUSES,
   DelegationLiveFrames,
   delegationRunKey,
-} from './item-changes';
-import { DelegationLiveFrameClassifier } from './live-frame-class';
-import { buildManagedDelegationToolPrompt } from '../../canopy-tools/prompting';
-import { getObservabilityService } from '../../observability';
-import { ManagedChildMessageInbox } from './child-messages';
+} from '@canopy/desktop-shared/node/agent/delegation/item-changes';
+import { DelegationLiveFrameClassifier } from '@canopy/desktop-shared/node/agent/delegation/live-frame-class';
+import { buildManagedDelegationToolPrompt } from './service-host-ports';
+import { getObservabilityService } from './service-host-ports';
+import { ManagedChildMessageInbox } from '@canopy/desktop-shared/node/agent/delegation/child-messages';
 import { DelegationNoticeAckStore } from './notice-acks';
 import {
   DelegationNoticeDelivery,
   delegationNoticeRootParentKey,
 } from './notice-delivery';
-import { WatcherRecipientNotReadyError } from '../../app-advisor/local-watcher-scheduler';
-import { isManagedDelegationSurfaceEnabled } from './surface-profiles';
+import { WatcherRecipientNotReadyError } from './service-host-ports';
+import { isManagedDelegationSurfaceEnabled } from '@canopy/desktop-shared/node/agent/delegation/surface-profiles';
 import type { LedgerContainer } from '@canopy/protocol/canopy-core';
 import {
   registerLedgerDelegateSource,
@@ -246,19 +268,19 @@ import {
   registerLedgerNewDelegateSource,
   type LedgerDelegateLineageOwner,
   type LedgerLiveDelegate,
-} from '../../ledger/delegate-owners';
+} from './service-host-ports';
 import {
   notifyLedgerSessionEnded,
   registerLedgerDelegateGenerationSource,
   registerLedgerDelegateSweepAdmission,
   type LedgerSessionEndTransition,
-} from '../../ledger/session-end-sweep-ports';
+} from './service-host-ports';
 import {
   openChildLedgerTools,
   toLedgerLiveDelegates,
   type ChildLedgerTools,
 } from './ledger-tools';
-import type { LedgerToolsRuntime } from '../../canopy-tools/ledger-tools-runtime';
+import type { LedgerToolsRuntime } from './service-host-ports';
 import { DelegationFeedHandoff } from './feed-handoff';
 
 /** The harnesses whose root sessions own a managed delegation tree. */
@@ -335,9 +357,15 @@ class ManagedDelegationLifetimeOwner {
   async initialize(): Promise<void> {
     try {
       this.baseline = await readDelegationLifetimeBaseline(this.storage);
+      this.unavailable = undefined;
     } catch {
       this.unavailable = 'unreadable';
     }
+  }
+
+  /** core-daemon reported an uncertain baseline write; fence until re-read. */
+  markUncertain(): void {
+    this.unavailable = 'uncertain';
   }
 
   policy(): DelegationLifetimePolicy {
@@ -765,6 +793,57 @@ let initialized = false;
 let disposeCloudAuthority: () => void = () => undefined;
 let disposeRunsEnteringInterest: () => void = () => undefined;
 let cloudAuthority: string | undefined;
+/**
+ * Set while a cloud-authority revocation has not settled: no new spawn or
+ * recovery replay is admitted under the superseded authority until the daemon
+ * confirms revocation (CAN-9909).
+ */
+let cloudAuthorityRevocationPending = false;
+let cloudAuthorityRevocationTimer: ReturnType<typeof setTimeout> | null = null;
+const CLOUD_AUTHORITY_REVOCATION_MAX_ATTEMPTS = 12;
+
+/**
+ * Revokes every tree through core-daemon after a cloud credential, membership
+ * or policy change. Admission stays fenced until revocation settles; failed
+ * deliveries retry with backoff while that authority is still current, so a
+ * transient daemon failure cannot leave old roots on a stale authority.
+ */
+function revokeForCloudAuthorityChange(
+  authority: string | undefined,
+  attempt = 1,
+  delayMs = 1_000,
+): void {
+  if (cloudAuthorityRevocationTimer !== null) {
+    clearTimeout(cloudAuthorityRevocationTimer);
+    cloudAuthorityRevocationTimer = null;
+  }
+  cloudAuthorityRevocationPending = true;
+  // This path keeps its own fenced retry while the authority is current.
+  void revokeDelegationLifecycle(undefined, { retainOnFailure: false }).then(
+    () => {
+      if (authority === cloudAuthority) cloudAuthorityRevocationPending = false;
+    },
+    (error: unknown) => {
+      reportError(error);
+      if (
+        shuttingDown ||
+        authority !== cloudAuthority ||
+        attempt >= CLOUD_AUTHORITY_REVOCATION_MAX_ATTEMPTS
+      )
+        return;
+      cloudAuthorityRevocationTimer = setTimeout(() => {
+        cloudAuthorityRevocationTimer = null;
+        if (shuttingDown || authority !== cloudAuthority) return;
+        revokeForCloudAuthorityChange(
+          authority,
+          attempt + 1,
+          Math.min(delayMs * 2, 30_000),
+        );
+      }, delayMs);
+      cloudAuthorityRevocationTimer.unref?.();
+    },
+  );
+}
 let disposeCommittedPlanModes: () => void = () => undefined;
 let committedPlanModeTracking: Promise<void> | undefined;
 /** Whether committed chat plan modes reach the roots; see `trackCommittedPlanModes`. */
@@ -994,13 +1073,13 @@ export async function repairStartupStreamScope(
   const releaseAdmission = startupRepairAdmissions.begin(directory);
   if (!releaseAdmission) return empty;
   try {
-    if (
-      shuttingDown ||
-      closingScopes.has(directory) ||
-      actors.has(directory) ||
-      !(await scope.revalidateScope())
-    )
+    if (shuttingDown || closingScopes.has(directory) || actors.has(directory))
       return empty;
+    // A scope that discovery identified but that is gone or replaced now is
+    // a FAILED scope, not a skipped one, so the pass
+    // writes no checkpoint.
+    if (!(await scope.revalidateScope()))
+      return { repaired: 0, failed: 1, skipped: false };
 
     const [chatStateModule, transcriptPortModule] = await Promise.all([
       import('../../services/chat-state-service'),
@@ -1013,7 +1092,16 @@ export async function repairStartupStreamScope(
       );
     const broker = new AgentDelegationBroker({
       repairOnly: true,
-      storage: new FileDelegationStorage(runsDirectory, { create: false }),
+      // Repair never replaces a record that changed since its scan read.
+      storage: new FileDelegationStorage(runsDirectory, {
+        create: false,
+        guardReplace: true,
+        // The repair reads the runs directory discovery identified; a
+        // replaced or missing one fails the scope.
+        ...(scope.expectedRunsDirectory
+          ? { expectedDirectory: scope.expectedRunsDirectory }
+          : {}),
+      }),
       transcriptPort,
       // The maintenance job reports bounded failure counts; provider/storage
       // errors can contain private paths or chat content and are not logged.
@@ -1251,7 +1339,11 @@ async function actorFor(
           requestSteering: (parent, request) =>
             broker.requestSteering(parent, request),
           authorizeSpawn: () =>
-            root.owns(owner) && latestManagedDelegationMode !== 'off',
+            root.owns(owner) &&
+            latestManagedDelegationMode !== 'off' &&
+            // Nested delegates are fenced with the root while a
+            // cloud-authority revocation is unsettled.
+            !cloudAuthorityRevocationPending,
           discoverModels: async (
             _parent,
             signal,
@@ -1260,7 +1352,7 @@ async function actorFor(
             if (!rootOptions) return { models: [], truncated: false };
             // Defer provider discovery until a nested child requests model data.
             const { discoverManagedDelegationModels } =
-              await import('./discovery');
+              await loadDelegationDiscovery();
             return discoverManagedDelegationModels(rootOptions, signal);
           },
           // A nested caller's choices come from its own retained grant.
@@ -1465,7 +1557,7 @@ async function actorFor(
       ): Promise<void> =>
         // Applying retained edits loads approval UI and file-process plumbing;
         // ordinary delegation startup must not eagerly install that machinery.
-        (await import('./manage-workspace')).manageIsolatedDelegationWorkspace({
+        (await loadManageWorkspace()).manageIsolatedDelegationWorkspace({
           record,
           operation,
           signal,
@@ -1491,7 +1583,7 @@ async function actorFor(
         failure: DelegationApplyFailure;
         pendingJournal?: DelegationApplyJournal;
       }> =>
-        (await import('./manage-workspace')).rollbackInterruptedDelegationApply(
+        (await loadManageWorkspace()).rollbackInterruptedDelegationApply(
           journal,
           { directory, delegationId: record.state.delegationId },
         ),
@@ -1548,6 +1640,11 @@ async function actorFor(
       // an attached provider session or an active parent turn.
       isParentActive: (parent): boolean =>
         !shuttingDown && rootFor(parent) !== undefined,
+      // Off and an unsettled cloud-authority revocation stop launches already
+      // queued in the broker, synchronously, before daemon delivery settles.
+      admissionOpen: (): boolean =>
+        latestManagedDelegationMode !== 'off' &&
+        !cloudAuthorityRevocationPending,
       resolveHostParent: (saved): DelegationParentContext | undefined =>
         chatRootFor(saved)?.hostContext(saved),
       resolveRoute: async (
@@ -1726,8 +1823,13 @@ async function actorFor(
         setDelegationActivity(key, parent.sessionKey, count, queued);
         chatRootFor(parent)?.notifyActivityChange(count);
         if (count)
-          getWakeLockService().acquire(...wakeLockHolder('delegation', key));
-        else getWakeLockService().release(wakeLockHolderKey('delegation', key));
+          agentHostHooks().wakeLock.acquire(
+            ...wakeLockHolder('delegation', key),
+          );
+        else
+          agentHostHooks().wakeLock.release(
+            wakeLockHolderKey('delegation', key),
+          );
       },
       onTranscript: (parent, transcript): void => {
         managedDelegationRootCache.delete(directory);
@@ -1840,8 +1942,8 @@ async function actorFor(
       { resolveBotEffectTarget, runSystemMaintenanceEffect },
     ] = await Promise.all([
       import('./notice-migration'),
-      import('../../app-advisor/watchers'),
-      import('../../bots/bot-effect-admission'),
+      loadAppAdvisorWatchers(),
+      loadBotEffectAdmission(),
     ]);
     const watcherService = getAppAdvisorWatcherService();
     const maintenance = resolveBotEffectTarget({ kind: 'system_maintenance' });
@@ -2441,7 +2543,7 @@ class ManagedDelegationChatRoot {
       const {
         dispatchLocalWorktreeChatMessage,
         buildExistingTabDispatchOptions,
-      } = await import('../../services/chat-service');
+      } = await loadChatService();
       const retained = await buildExistingTabDispatchOptions(
         this.target.projectId,
         this.target.worktreeId,
@@ -2735,7 +2837,7 @@ export class ManagedDelegationSession {
   }
 
   allowsRecoveryReplay(): boolean {
-    return !this.admissionRevoked;
+    return !this.admissionRevoked && !cloudAuthorityRevocationPending;
   }
 
   belongsTo(root: ManagedDelegationChatRoot): boolean {
@@ -3011,7 +3113,8 @@ export class ManagedDelegationSession {
         // is installed at module load. Defer that side effect until the parent
         // actually invokes model discovery; loading the delegation bundle alone
         // must not subscribe or install lifecycle work.
-        const { discoverManagedDelegationModels } = await import('./discovery');
+        const { discoverManagedDelegationModels } =
+          await loadDelegationDiscovery();
         return discoverManagedDelegationModels(this.currentOptions(), signal);
       },
       discoverCapabilities: (
@@ -3019,7 +3122,8 @@ export class ManagedDelegationSession {
         signal?: AbortSignal,
       ): Promise<DelegationCapabilityDiscovery> =>
         this.root.actor.runtime.discoverCapabilities(parent, signal),
-      authorizeSpawn: (): boolean => !this.admissionRevoked,
+      authorizeSpawn: (): boolean =>
+        !this.admissionRevoked && !cloudAuthorityRevocationPending,
       onInvocation: (parent, task, result): void =>
         this.metrics.invocation(
           `${parent.turnId}:${parent.toolCallId}`,
@@ -3059,14 +3163,11 @@ export async function readManagedDelegationLifetimeSnapshot(
       const actor = await prior;
       if (!active()) return { kind: 'error', reason: 'scope_unavailable' };
       if (actors.get(directory) !== prior)
-        return readManagedDelegationLifetimeSnapshot(scope);
+        return await readManagedDelegationLifetimeSnapshot(scope);
       return actor.broker.lifetimeSnapshot();
     }
     const [{ resolveWorktreeCwd }, { readPreferencesFileDetailed }] =
-      await Promise.all([
-        import('../../lib/resolve-worktree'),
-        import('../../lib/preferences-store'),
-      ]);
+      await Promise.all([loadResolveWorktree(), loadPreferencesStore()]);
     try {
       const info = await stat(
         resolveWorktreeCwd(scope.projectId, scope.worktreeId),
@@ -3085,7 +3186,7 @@ export async function readManagedDelegationLifetimeSnapshot(
     ]);
     if (!active()) return { kind: 'error', reason: 'scope_unavailable' };
     if (actors.has(directory))
-      return readManagedDelegationLifetimeSnapshot(scope);
+      return await readManagedDelegationLifetimeSnapshot(scope);
     if (baseline.kind === 'unavailable') return baseline;
     if (preferences.authority === 'unreadable')
       return { kind: 'error', reason: 'read_failed' };
@@ -3148,7 +3249,7 @@ export async function getManagedDelegationLifetimeStatus(
   // Scope liveness is not the expensive retained count and must not be cached:
   // dormant scopes may be removed before a delegation actor installs lifecycle hooks.
   try {
-    const { resolveWorktreeCwd } = await import('../../lib/resolve-worktree');
+    const { resolveWorktreeCwd } = await loadResolveWorktree();
     if (
       !(
         await stat(resolveWorktreeCwd(scope.projectId, scope.worktreeId))
@@ -3180,10 +3281,7 @@ export async function extendManagedDelegationLifetimeLimit(scope: {
     const prior = actors.get(directory);
     if (prior) return await (await prior).lifetime.extendLifetimeLimit();
     const [{ resolveWorktreeCwd }, { readPreferencesFile }] = await Promise.all(
-      [
-        import('../../lib/resolve-worktree'),
-        import('../../lib/preferences-store'),
-      ],
+      [loadResolveWorktree(), loadPreferencesStore()],
     );
     const preferences = await readPreferencesFile();
     const actor = await actorFor(
@@ -3397,12 +3495,74 @@ async function replayRetainedTranscripts(
   });
 }
 
+/** Synchronously fences live session admission on the execution host before async daemon policy propagation. */
+function fenceManagedDelegationAdmission(mode: ManagedDelegationMode): void {
+  latestManagedDelegationMode = mode;
+  for (const session of Array.from(sessions)) session.updatePolicy(mode);
+}
+
+/**
+ * Applies a committed preference change on the execution host at once (the
+ * lifecycle records it as the newest intent): switching to `off` fences
+ * admission and new limits hold before daemon delivery settles.
+ */
+function commitManagedDelegationPolicyIntent(
+  intent: DelegationPolicyIntent,
+): void {
+  if (intent.maxDepth !== undefined)
+    updateManagedDelegationMaxDepth(intent.maxDepth);
+  if (intent.maxConcurrent !== undefined)
+    updateManagedDelegationMaxConcurrent(intent.maxConcurrent);
+  if (intent.lifetimeLimit !== undefined)
+    updateManagedDelegationLifetimeLimit(intent.lifetimeLimit);
+  if (intent.mode !== undefined) fenceManagedDelegationAdmission(intent.mode);
+}
+
+/**
+ * Settles a daemon `policy.update` against the newest committed intent, so a
+ * stale request cannot reopen admission or restore an older limit. Revocation
+ * runs only when the resolved mode is `off`.
+ */
+export async function settleManagedDelegationPolicyUpdate(
+  requested: DelegationPolicyIntent,
+): Promise<DelegationPolicyIntent> {
+  const resolved = resolveDelegationPolicyAgainstCommitted(requested);
+  // Report the effective settings: each limit as normalization applies it.
+  const applied: DelegationPolicyIntent = {
+    ...(resolved.mode !== undefined ? { mode: resolved.mode } : {}),
+    ...(resolved.maxDepth !== undefined
+      ? { maxDepth: normalizeManagedDelegationMaxDepth(resolved.maxDepth) }
+      : {}),
+    ...(resolved.maxConcurrent !== undefined
+      ? {
+          maxConcurrent: normalizeManagedDelegationMaxConcurrent(
+            resolved.maxConcurrent,
+          ),
+        }
+      : {}),
+    ...(resolved.lifetimeLimit !== undefined
+      ? {
+          lifetimeLimit: managedDelegationLifetimeService.normalize(
+            resolved.lifetimeLimit,
+          ),
+        }
+      : {}),
+  };
+  const { mode, maxDepth, maxConcurrent, lifetimeLimit } = applied;
+  if (maxDepth !== undefined) updateManagedDelegationMaxDepth(maxDepth);
+  if (maxConcurrent !== undefined)
+    updateManagedDelegationMaxConcurrent(maxConcurrent);
+  if (lifetimeLimit !== undefined)
+    updateManagedDelegationLifetimeLimit(lifetimeLimit);
+  if (mode !== undefined) await updateManagedDelegationPolicy(mode);
+  return applied;
+}
+
 /** Preference changes revoke new launches on old tool generations immediately. */
 export async function updateManagedDelegationPolicy(
   mode: ManagedDelegationMode,
 ): Promise<void> {
-  latestManagedDelegationMode = mode;
-  for (const session of Array.from(sessions)) session.updatePolicy(mode);
+  fenceManagedDelegationAdmission(mode);
   if (mode === 'off') await revokeManagedDelegations();
 }
 
@@ -3445,6 +3605,10 @@ export async function shutdownManagedDelegations(): Promise<void> {
   shuttingDown = true;
   managedDelegationLifetimeStatus.changedAll();
   disposeCloudAuthority();
+  if (cloudAuthorityRevocationTimer !== null) {
+    clearTimeout(cloudAuthorityRevocationTimer);
+    cloudAuthorityRevocationTimer = null;
+  }
   disposeRunsEnteringInterest();
   disposeCommittedPlanModes();
   await startupRepairAdmissions.drain();
@@ -3551,8 +3715,7 @@ async function retireDelegateWatchers(
 ): Promise<void> {
   try {
     // Defer the local boundary to avoid the service/watcher cycle.
-    const { getAppAdvisorWatcherService } =
-      await import('../../app-advisor/watchers');
+    const { getAppAdvisorWatcherService } = await loadAppAdvisorWatchers();
     await getAppAdvisorWatcherService().removeDelegateWatchersForChat(
       {
         projectId: target.projectId,
@@ -3620,7 +3783,7 @@ export async function readManagedDelegationChangesForUser(
   ).loadOne(delegationId);
   if (!record?.isolationRevision || record.isolationRevision !== revision)
     throw new Error("The revision isn't this delegate's starting revision.");
-  const { readIsolatedDelegationChanges } = await import('./manage-workspace');
+  const { readIsolatedDelegationChanges } = await loadManageWorkspace();
   return readIsolatedDelegationChanges({
     directory,
     delegationId,
@@ -3821,6 +3984,99 @@ function projectBrokerMessageResult(
   );
 }
 
+/**
+ * Refreshes or fences any live actor's cached lifetime baseline after
+ * `core-daemon` writes (or encounters an uncertain write on)
+ * `lifetime-baseline.json` (CAN-9909).
+ */
+export async function syncManagedDelegationLifetimeBaselineForHost(
+  scope: {
+    readonly projectId: string;
+    readonly worktreeId: string;
+  },
+  options?: { readonly uncertain?: boolean },
+): Promise<void> {
+  const directory = delegationDirectory(scope);
+  const pending = actors.get(directory);
+  if (pending) {
+    try {
+      const actor = await pending;
+      if (actors.get(directory) === pending) {
+        if (options?.uncertain) {
+          actor.lifetime.markUncertain();
+        } else {
+          await actor.lifetime.initialize();
+        }
+        managedDelegationLifetimeStatus.observe(
+          scope,
+          actor.broker.lifetimeSnapshot(),
+        );
+      }
+    } catch {
+      /* Observation refresh is best-effort; file baseline is authoritative. */
+    }
+  }
+  managedDelegationLifetimeStatus.changed(scope);
+}
+
+/**
+ * Delivers a viewer message to a live Electron-hosted broker without writing
+ * duplicate receipt files (`core-daemon` owns `user-messages/` receipts, CAN-9909).
+ * Refuses delivery if the live broker's store codec disagrees with `expectedStore`.
+ */
+export async function deliverLiveManagedDelegationMessageForHost(
+  req: ManagedDelegationMessageRequest,
+  expectedStore: 'legacy' | 'stream',
+  signal?: AbortSignal,
+): Promise<
+  | { readonly kind: 'result'; readonly result: ManagedDelegationMessageResult }
+  | { readonly kind: 'no_live_broker' }
+  | { readonly kind: 'withdrawn' }
+> {
+  const resolved = await userStopContext(req);
+  // A withdrawal while the broker resolved must never reach broker admission.
+  if (signal?.aborted) return { kind: 'withdrawn' };
+  if (!resolved) return { kind: 'no_live_broker' };
+  const actualStore = resolved.broker.recordStore(
+    resolved.parent,
+    req.delegationId,
+  );
+  if (actualStore !== undefined && actualStore !== expectedStore) {
+    return {
+      kind: 'result',
+      result: userMessageError(
+        'failed',
+        'The delegate message could not be delivered.',
+      ),
+    };
+  }
+  const input =
+    req.operation === 'interrupt'
+      ? {
+          delegationId: req.delegationId,
+          operation: 'interrupt' as const,
+        }
+      : {
+          delegationId: req.delegationId,
+          operation: req.operation,
+          message: typeof req.message === 'string' ? req.message : '',
+        };
+  const result = await resolved.broker.message(
+    resolved.parent,
+    input,
+    req.operationId.toLowerCase(),
+  );
+  return {
+    kind: 'result',
+    result: projectBrokerMessageResult(
+      result,
+      resolved.broker,
+      resolved.parent,
+      req.delegationId,
+    ),
+  };
+}
+
 /** Sends a viewer message only through the existing root chat broker. */
 export async function messageManagedDelegationForUser(
   req: ManagedDelegationMessageRequest,
@@ -3998,7 +4254,7 @@ export async function messageManagedDelegationForUser(
             resolved.broker.recordStore(resolved.parent, req.delegationId) ===
               'stream'
           )
-            return completeManagedMessageReceipt(
+            return await completeManagedMessageReceipt(
               receiptStorage,
               receipt,
               userMessageError(
@@ -4660,8 +4916,7 @@ export async function readManagedDelegationWorktreeSummaryForUser(
   ).loadOne(delegationId);
   if (!record?.isolationRevision || record.isolationRevision !== revision)
     throw new Error("The revision isn't this delegate's starting revision.");
-  const { readIsolatedDelegationWorktreeSummary } =
-    await import('./manage-workspace');
+  const { readIsolatedDelegationWorktreeSummary } = await loadManageWorkspace();
   return readIsolatedDelegationWorktreeSummary({
     directory,
     delegationId,
@@ -4750,8 +5005,8 @@ async function actorForSessionEndSweep(scope: {
   if (prior) return prior;
 
   const [{ resolveWorktreeCwd }, { readPreferencesFile }] = await Promise.all([
-    import('../../lib/resolve-worktree'),
-    import('../../lib/preferences-store'),
+    loadResolveWorktree(),
+    loadPreferencesStore(),
   ]);
   const preferences = await readPreferencesFile();
   if (shuttingDown || closingScopes.has(directory)) return undefined;
@@ -4945,7 +5200,7 @@ function initializeManagedService(): void {
   registerLedgerNewDelegateSource(listNewLedgerDelegates);
   installDelegationLifecycle({
     shutdown: shutdownManagedDelegations,
-    revoke: revokeManagedDelegations,
+    commitPolicyIntent: commitManagedDelegationPolicyIntent,
     // Upward deliveries belong to the chat root, so a queued delivery stays
     // dispatchable while the chat's provider session is replaced.
     isDeliveryActive: (target, id) => {
@@ -4966,7 +5221,6 @@ function initializeManagedService(): void {
     retireDelivery: (target, id) => {
       roots.get(chatKey(target))?.hostMessages.retire(id);
     },
-    closeScope: closeManagedDelegationScopeForLifecycle,
   });
 
   // A changed cloud credential, membership or policy invalidates captured billing
@@ -4975,7 +5229,7 @@ function initializeManagedService(): void {
     const previous = cloudAuthority;
     cloudAuthority = accountAuthority(entry);
     if (previous !== undefined && previous !== cloudAuthority)
-      void revokeManagedDelegations().catch(reportError);
+      revokeForCloudAuthorityChange(cloudAuthority);
   });
 }
 

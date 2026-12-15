@@ -626,10 +626,10 @@ export const createApprovalsSlice: StateCreator<
             latestRequest?.forceFresh &&
             latestRequest.promise
           ) {
-            return latestRequest.promise;
+            return await latestRequest.promise;
           }
           if (options?.forceFresh === true) {
-            return get().fetchApprovalDefault(projectId, worktreeId, {
+            return await get().fetchApprovalDefault(projectId, worktreeId, {
               forceFresh: true,
             });
           }
@@ -651,10 +651,10 @@ export const createApprovalsSlice: StateCreator<
             latestRequest?.forceFresh &&
             latestRequest.promise
           ) {
-            return latestRequest.promise;
+            return await latestRequest.promise;
           }
           if (options?.forceFresh === true) {
-            return get().fetchApprovalDefault(projectId, worktreeId, {
+            return await get().fetchApprovalDefault(projectId, worktreeId, {
               forceFresh: true,
             });
           }

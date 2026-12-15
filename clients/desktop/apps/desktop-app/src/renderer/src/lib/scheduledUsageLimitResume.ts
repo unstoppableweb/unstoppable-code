@@ -1,6 +1,7 @@
 import type { ScheduledActivity } from '@canopy/desktop-shared/types';
 import {
   USAGE_RESUME_EXPIRED,
+  USAGE_RESUME_REFUSAL_MESSAGES,
   USAGE_RESUME_UNCHECKABLE,
 } from '@canopy/desktop-shared/lib/usage-limit-resume-outlook';
 
@@ -56,7 +57,11 @@ export function isUsageLimitResumeCheck(activity: ScheduledActivity): boolean {
 }
 
 /** Why a usage check for this chat stopped without resuming it. */
-export type StoppedUsageLimitCheckReason = 'expired' | 'unreadable';
+export type StoppedUsageLimitCheckReason =
+  | 'expired'
+  | 'unreadable'
+  /** A Bot or Orchestrator chat's resume was refused at dispatch (CAN-9878). */
+  | 'refused';
 
 /**
  * The newest usage check for exactly this chat and interruption that the
@@ -93,7 +98,11 @@ export function findStoppedUsageLimitCheck(
         ? 'expired'
         : message === USAGE_RESUME_UNCHECKABLE
           ? 'unreadable'
-          : null;
+          : message === USAGE_RESUME_REFUSAL_MESSAGES.ineligible ||
+              message === USAGE_RESUME_REFUSAL_MESSAGES.not_accepted ||
+              message === USAGE_RESUME_REFUSAL_MESSAGES.turned_off
+            ? 'refused'
+            : null;
     if (reason === null) continue;
     const at = Date.parse(activity.lastResult.completedAt);
     if (newest === null || (Number.isFinite(at) && at > newest.at)) {

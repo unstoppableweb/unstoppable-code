@@ -3,7 +3,7 @@ import type { W5CommitLogHost } from '@canopy/core-runtime/node/w5/commit-log-ho
 import type { W5Resource } from '@canopy/core-runtime/node/w5/commit-log/commit-log';
 import { fingerprintW5File } from '@canopy/core-runtime/node/w5/commit-log/fingerprint';
 import { flush } from '@canopy/desktop-shared/node/internal-root-migration/filesystem';
-import { validateW5Document } from './w5-backup';
+import { validateW5Document } from '@canopy/core-runtime/node/w5/backup';
 import type { W5Diagnosis, W5FileIssue } from './w5-maintenance-diagnosis';
 
 const METADATA_PATH = /^([A-Za-z0-9_-]+)\/(workspace|worktrees)\.json$/;

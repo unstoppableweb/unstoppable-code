@@ -1,5 +1,5 @@
 import { createAppError } from '@canopy/protocol/app-errors';
-import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import type { SecureStorageFailure } from '@canopy/execution-engine/types/secure-storage';
 
 /** Electron's selected Linux backends; any other value leaves as `other`. */

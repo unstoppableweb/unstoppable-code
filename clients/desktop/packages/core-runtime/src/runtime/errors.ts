@@ -1,4 +1,5 @@
 import {
+  CANOPY_NOT_ADMITTED_CODE,
   canopyErrorDiagnostic,
   CanopyErrorPayloadSchema,
   type CanopyErrorKind,
@@ -8,6 +9,10 @@ import {
 
 const NEVER_RETRY = { kind: 'never' } as const;
 const SAME_REQUEST_RETRY = { kind: 'same_request' } as const;
+
+/** Code-free control-plane refusal, shared by the daemon and lease-aware clients. */
+export const DAEMON_LEASE_REQUIRED_MESSAGE =
+  'This operation requires a live client lease on this connection.';
 
 export class CanopyOperationError extends Error {
   public readonly payload: CanopyErrorPayload;
@@ -89,6 +94,19 @@ export function canopyUnavailableError(
   return operationError('unavailable', message, retry);
 }
 
+/**
+ * The refusal of a call the runtime never admitted, carrying
+ * `core.runtime.notAdmitted` when the operation's error schema declares it.
+ */
+export function canopyNotAdmittedError(
+  payload: CanopyErrorPayload,
+  declared: boolean,
+): CanopyOperationError {
+  return new CanopyOperationError(
+    declared ? { ...payload, code: CANOPY_NOT_ADMITTED_CODE } : payload,
+  );
+}
+
 export function canopyStreamBufferExhaustedError(): CanopyOperationError {
   return operationError(
     'resource_exhausted',
@@ -143,6 +161,49 @@ export function allowlistedErrnoOrOther(error: unknown): string {
 /** A spawn error's own `code` when it is an allowlisted errno, else `other`. */
 export function spawnFailureDetails(error: unknown): SpawnFailureDetails {
   return { errno: allowlistedErrnoOrOther(error), stage: 'spawn' };
+}
+
+/**
+ * Error `details` keys that carry ephemeral diagnostics for the immediate
+ * caller only (for example local `commit-message` pre-commit hook output that
+ * may echo secret-scanner matches, CAN-4731 / CAN-7113) and must be stripped
+ * before persisting an error payload to a ledger or retaining it in a receipt.
+ */
+export const EPHEMERAL_ERROR_DETAIL_KEYS: ReadonlySet<string> = new Set([
+  'commitOutput',
+]);
+
+/**
+ * Returns `payload` with every key in {@link EPHEMERAL_ERROR_DETAIL_KEYS}
+ * removed from `payload.details`, dropping `details` altogether if empty.
+ */
+export function stripEphemeralErrorDetails(
+  payload: CanopyErrorPayload,
+): CanopyErrorPayload {
+  const details = payload.details;
+  if (
+    details === null ||
+    details === undefined ||
+    typeof details !== 'object' ||
+    Array.isArray(details)
+  )
+    return payload;
+  let hasEphemeral = false;
+  for (const key of EPHEMERAL_ERROR_DETAIL_KEYS) {
+    if (key in details) {
+      hasEphemeral = true;
+      break;
+    }
+  }
+  if (!hasEphemeral) return payload;
+  const sanitized: Record<string, (typeof details)[string]> = {};
+  for (const [key, value] of Object.entries(details)) {
+    if (!EPHEMERAL_ERROR_DETAIL_KEYS.has(key)) sanitized[key] = value;
+  }
+  const next: CanopyErrorPayload = { ...payload };
+  if (Object.keys(sanitized).length === 0) delete next.details;
+  else next.details = sanitized;
+  return next;
 }
 
 /**

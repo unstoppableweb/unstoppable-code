@@ -2648,31 +2648,3 @@ export async function completeRemoteAccountProxySignIn(
     throw new Error('The proxy did not accept the sign-in.');
   }
 }
-
-export function resetAccountProxyServiceForTests(): void {
-  endSignIn();
-  localListener?.();
-  localListener = null;
-  watchedLocalPort = null;
-  snapshot = null;
-  usageInventoryGeneration = -1;
-  usageInventoryListeners.clear();
-  refreshing = null;
-  generation = 0;
-  refreshAttemptAt = null;
-  refreshFailures = 0;
-  connectAttempt = 0;
-  persistence = Promise.resolve();
-  rejectedAt = 0;
-  generationAbort = new AbortController();
-  lastRouteRefreshAt = 0;
-  routeRefresh = null;
-  suspectClientKeys.clear();
-  clientKeyRepairs.clear();
-  clientKeyCheckFailedAt.clear();
-  openServerCheckedAt.clear();
-  lastSettings = null;
-  localStartWanted = null;
-  localAutoStart = null;
-  localReconcile = Promise.resolve();
-}

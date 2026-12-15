@@ -1,27 +1,34 @@
 import {
   CanopyClientError,
   type CanopyClientQueryOptions,
+  type CanopyEffectiveManifest,
 } from '@canopy/core-client';
 import { randomUUID } from 'node:crypto';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
-  CanopyOperationError,
   type CanopyHandlerContext,
   type CanopyQueryOptions,
 } from '@canopy/core-runtime';
 import type { CanopyRuntimeIdentity } from '@canopy/core-client';
-import type {
-  GitChangeSetSample,
-  GitReadOutcome,
+import {
+  isGitDefaultBranchHintFresh,
+  parseRemoteDefaultBranch,
+  type GitChangeSetSample,
+  type GitReadOutcome,
 } from '@canopy/core-runtime/node/git';
 import {
   WORKER_GIT_BRANCH_LIST_ERROR_CODES,
+  WORKER_GIT_BRANCH_LIST_SCHEMA_REVISION,
   WORKER_GIT_DIFF_ERROR_CODES,
   WORKER_GIT_DIFF_READS_REVISION,
+  WORKER_GIT_EXECUTABLE_ERROR_CODES,
+  WORKER_GIT_EXECUTABLE_SCHEMA_REVISION,
   WORKER_GIT_FACT_ERROR_CODES,
   WORKER_GIT_REMOTE_GET_ERROR_CODES,
   WORKER_GIT_WORKTREE_HEALTH_ERROR_CODES,
   WorkerGitBranchListResultSchema,
   WorkerGitDiffGetResultSchema,
+  WorkerGitExecutableGetResultSchema,
   WorkerGitMergeBaseGetResultSchema,
   WorkerGitBranchPublicationGetResultSchema,
   WorkerGitRemoteGetResultSchema,
@@ -34,6 +41,8 @@ import {
   type WorkerGitDiffGetParams,
   type WorkerGitDiffRead,
   type WorkerGitDiffReads,
+  type WorkerGitExecutableGetParams,
+  type WorkerGitExecutableGetResult,
   type WorkerGitFactScope,
   type WorkerGitMergeBaseGetParams,
   type WorkerGitMergeBaseGetResult,
@@ -53,15 +62,15 @@ import {
 } from '@canopy/desktop-shared/types';
 import { assertWorkingDirectoryAvailable } from '@canopy/desktop-shared/node/lib/working-directory';
 import { estimateUntrackedChanges } from '../lib/untracked-line-estimate';
-import {
-  applyDefaultBranchEffects,
-  readDefaultBranchHint,
-  type DefaultBranchObservation,
-} from '../lib/git-default-branch';
+import { readDefaultBranchHint } from '../lib/git-default-branch';
 import { resolveDiffRepository, resolveRepository } from './worker-git-adapter';
+import { isElectronDaemonRefusal } from './electron-daemon-connection';
 import { daemonGitRequestExecution } from './daemon-git-environment';
 import {
   evaluateReadRoute,
+  isLocalWindowCaller,
+  READ_ROUTE_PREREQUISITES,
+  READ_ROUTE_TABLE,
   resolveReadRoutePlatform,
   type ReadRouteLookups,
   type ReadRoutePlatform,
@@ -73,6 +82,7 @@ import type {
 
 export interface DaemonGitQueryClient {
   readonly signal: AbortSignal;
+  readonly manifest?: Pick<CanopyEffectiveManifest, 'schemaRevisions'>;
   /** The attached daemon's handshake; absent on a test double. */
   readonly identity?: Pick<
     CanopyRuntimeIdentity,
@@ -86,14 +96,16 @@ export interface DaemonGitQueryClient {
       | 'worker.git.diff.get'
       | 'worker.git.mergeBase.get'
       | 'worker.git.branch.publication.get'
-      | 'worker.git.remote.get',
+      | 'worker.git.remote.get'
+      | 'worker.git.executable.get',
     params:
       | WorkerGitBranchListParams
       | WorkerGitWorktreeHealthGetParams
       | WorkerGitDiffGetParams
       | WorkerGitMergeBaseGetParams
       | WorkerGitBranchPublicationGetParams
-      | WorkerGitRemoteGetParams,
+      | WorkerGitRemoteGetParams
+      | WorkerGitExecutableGetParams,
     options?: CanopyClientQueryOptions,
   ): Promise<unknown>;
 }
@@ -105,7 +117,8 @@ export type DaemonGitRouteOperation =
   | 'git.diff.get'
   | 'git.mergeBase.get'
   | 'git.branch.publication.get'
-  | 'git.remote.get';
+  | 'git.remote.get'
+  | 'git.executable.get';
 
 /** One comparison of `activity:changed-files`, with its base resolved. */
 export type DaemonChangeSetParams = Omit<
@@ -231,6 +244,17 @@ export interface DaemonGitRoute {
     request: DaemonGitRouteRequest,
     direct: () => Promise<WorkerGitBranchPublicationGetResult>,
   ): Promise<WorkerGitBranchPublicationGetResult>;
+  /**
+   * The machine's Git executable status for a local window (CAN-9905):
+   * revision 2's answer, with the selected Git's path and message. Remote
+   * bridge callers keep the in-process detection.
+   */
+  executable<T>(
+    params: { readonly recheck: boolean },
+    options: CanopyQueryOptions,
+    request: DaemonGitRouteRequest,
+    direct: () => Promise<T>,
+  ): Promise<WorkerGitExecutableGetResult | T>;
   /** The sender's current document owner, for `DaemonGitRouteRequest.owner`. */
   ownerFor(sender: DaemonGitRouteRequest['sender']): AbortSignal;
   dispose(): void;
@@ -251,9 +275,19 @@ const ROUTED_WORKSPACE_TYPES: ReadonlySet<WorkspaceType> = new Set([
 ]);
 
 /**
- * Per-platform production selection (CAN-4729, GA4b): reads that may leave
- * for the daemon. Windows waits on CAN-4732 and CAN-5943. Listed literally,
- * so a new read never becomes selectable by accident.
+ * Per-platform production selection (CAN-4729, GA4b, CAN-9905): reads that may
+ * leave for the daemon on macOS, Linux and Windows. Windows joined in CAN-9905
+ * once the five fact commands (`head-commit`, `symbolic-head`, `ref-object`,
+ * `origin-ref-object`, `merge-base`) entered the Windows native-job repository
+ * manifest (`REPOSITORY_CLOSURE`) and `READ_ROUTE_TABLE` qualified the six
+ * routed Git reads. Every eligible Windows `git.branch.list` routes too
+ * (CAN-9912): its `origin` lookup is silent, and sign-in is the user's own
+ * separate step.
+ * `git.executable.get` (CAN-9905) reports the daemon's own Git selection,
+ * with its path and message (revision 2), on every platform: the daemon runs
+ * the routed Git, and it selects with the same shared policy and saved
+ * preference main does. Listed literally, so a new read never becomes
+ * selectable by accident.
  */
 export const DAEMON_GIT_PRODUCTION_SELECTION: Readonly<
   Record<ReadRoutePlatform, ReadonlySet<DaemonGitRouteOperation>>
@@ -265,8 +299,17 @@ export const DAEMON_GIT_PRODUCTION_SELECTION: Readonly<
     'git.remote.get',
     'git.mergeBase.get',
     'git.branch.publication.get',
+    'git.executable.get',
   ]),
-  win32: new Set(),
+  win32: new Set([
+    'git.branch.list',
+    'git.worktree.health.get',
+    'git.diff.get',
+    'git.remote.get',
+    'git.mergeBase.get',
+    'git.branch.publication.get',
+    'git.executable.get',
+  ]),
   linux: new Set([
     'git.branch.list',
     'git.worktree.health.get',
@@ -274,6 +317,7 @@ export const DAEMON_GIT_PRODUCTION_SELECTION: Readonly<
     'git.remote.get',
     'git.mergeBase.get',
     'git.branch.publication.get',
+    'git.executable.get',
   ]),
 };
 const NO_SELECTION: ReadonlySet<DaemonGitRouteOperation> = new Set();
@@ -283,9 +327,20 @@ export const CHANGED_FILES = "Couldn't list changed files.";
 const REMOTE = "Couldn't read the repository's remote.";
 const MERGE_BASE = "Couldn't compare the branch with its base.";
 const PUBLICATION = "Couldn't check whether the branch is published.";
+const EXECUTABLE = "Couldn't check for Git.";
 
 function failure(kind: CanopyErrorKind, message: string): CanopyOperationError {
   return new CanopyOperationError({ kind, message, retry: { kind: 'never' } });
+}
+
+export class BranchListRevisionMismatch extends CanopyOperationError {}
+
+export function branchListUnavailable(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    message: "Couldn't list branches. The background service is unavailable.",
+    retry: { kind: 'same_request', delayMs: 1000 },
+  });
 }
 
 /** Wire errors have no host cause. Keep only this operation's declared codes. */
@@ -592,6 +647,9 @@ export function createDaemonGitRoute(
         ...(params.exactWorktreeBaseBranch
           ? { exactWorktreeBaseBranch: true }
           : {}),
+        ...(params.allowRemoteLookup === false
+          ? { allowRemoteLookup: false }
+          : {}),
       };
       const now = Date.now();
       const owner = request.owner ?? options.lifetime.ownerFor(request.sender);
@@ -602,25 +660,31 @@ export function createDaemonGitRoute(
         deadline,
         ...(context.signal ? [context.signal] : []),
       ]);
-      const observation: DefaultBranchObservation = {};
-      const read = async (): Promise<{
-        repoPath: string;
-        result: WorkerGitBranchListResult;
-      }> => {
+      // CAN-9912: the dispatched query, which a caller's cancellation waits
+      // for, and the connection whose loss ends that wait.
+      let inFlight: { query: Promise<unknown>; lost: AbortSignal } | undefined;
+      const read = async (): Promise<WorkerGitBranchListResult> => {
         signal.throwIfAborted();
-        const repoPath = await (options.repositoryPath ?? resolveRepository)(
-          selected,
-        );
-        signal.throwIfAborted();
-        if (repoPath === null)
-          throw new CanopyOperationError({
-            kind: 'failed_precondition',
-            code: 'worker.git.branch.repositoryUnavailable',
-            message: 'The workspace has no source repository.',
-            retry: { kind: 'never' },
-          });
-        const hint = await readDefaultBranchHint(repoPath, observation);
-        signal.throwIfAborted();
+        const requireRepository = async (): Promise<string> => {
+          const repoPath = await (options.repositoryPath ?? resolveRepository)(
+            selected,
+          );
+          signal.throwIfAborted();
+          if (repoPath === null)
+            throw new CanopyOperationError({
+              kind: 'failed_precondition',
+              code: 'worker.git.branch.repositoryUnavailable',
+              message: 'The workspace has no source repository.',
+              retry: { kind: 'never' },
+            });
+          return repoPath;
+        };
+        // Checkout resolution only reads workspace records. Home may run
+        // rev-parse to find the reference root, so defer it until negotiation.
+        const checkout =
+          selected.repository.kind === 'checkout'
+            ? await requireRepository()
+            : undefined;
         const host = await options.hostContext();
         signal.throwIfAborted();
         const session = await options
@@ -638,37 +702,65 @@ export function createDaemonGitRoute(
             );
         };
         assertActive();
+        // Dev worktrees share the data root and package version. Check the
+        // attached session before even running Git to resolve the hint.
+        if (
+          client.manifest?.schemaRevisions?.get('worker.git.branch.list') !==
+          WORKER_GIT_BRANCH_LIST_SCHEMA_REVISION
+        )
+          throw new BranchListRevisionMismatch(branchListUnavailable().payload);
+        const repoPath = checkout ?? (await requireRepository());
+        assertActive();
+        // Resolve the hint against the same effective origin as the daemon.
+        const execution =
+          options.execution?.() ??
+          daemonGitRequestExecution('branch-list', platform ?? undefined);
+        const hint = await readDefaultBranchHint(
+          repoPath,
+          {},
+          platform === 'win32' ? signal : undefined,
+          platform === 'win32' ? execution.childEnvironment : undefined,
+        );
+        signal.throwIfAborted();
+        // CAN-9912 (Ruling 18:45): every eligible Windows list runs in the
+        // daemon, whose lookup is silent (no prompt); a fresh hint still
+        // forbids contacting `origin`, so the TTL boundary cannot start one.
+        const warmWindows =
+          platform === 'win32' &&
+          hint !== null &&
+          parseRemoteDefaultBranch(hint.defaultBranch, 'recorded-hint') !==
+            null &&
+          isGitDefaultBranchHintFresh(hint, now);
+        assertActive();
         let result: unknown;
         try {
-          result = await untilAborted(
-            client.query(
-              'worker.git.branch.list',
-              {
-                ...selected,
-                scope: { ...scope, authorityId: host.authorityId },
-                ...(hint && {
-                  defaultBranchHint: {
-                    defaultBranch: hint.defaultBranch,
-                    // The legacy store accepts any Date.parse spelling; the wire is UTC.
-                    resolvedAt: new Date(hint.resolvedAt).toISOString(),
-                  },
-                }),
-              },
-              {
-                signal: querySignal,
-                metadata: {
-                  deadlineAt: new Date(
-                    now + (options.queryDeadlineMs ?? 60_000),
-                  ).toISOString(),
+          const dispatched = client.query(
+            'worker.git.branch.list',
+            {
+              ...selected,
+              recordRemoteDefault: true,
+              ...(warmWindows ? { allowRemoteLookup: false } : {}),
+              scope: { ...scope, authorityId: host.authorityId },
+              ...(hint && {
+                defaultBranchHint: {
+                  defaultBranch: hint.defaultBranch,
+                  // The legacy store accepts any Date.parse spelling; the wire is UTC.
+                  resolvedAt: new Date(hint.resolvedAt).toISOString(),
                 },
-                execution:
-                  options.execution?.() ??
-                  daemonGitRequestExecution('repository-read'),
+              }),
+            },
+            {
+              signal: querySignal,
+              metadata: {
+                deadlineAt: new Date(
+                  now + (options.queryDeadlineMs ?? 60_000),
+                ).toISOString(),
               },
-            ),
-            querySignal,
-            BRANCH_LIST,
+              execution,
+            },
           );
+          inFlight = { query: dispatched, lost: client.signal };
+          result = await untilAborted(dispatched, querySignal, BRANCH_LIST);
         } catch (error) {
           if (client.signal.aborted && !signal.aborted)
             throw failure(
@@ -684,27 +776,25 @@ export function createDaemonGitRoute(
             'internal',
             "Couldn't list branches. The background service returned an unreadable response.",
           );
-        return { repoPath, result: parsed.data };
+        return parsed.data;
       };
       try {
-        const { repoPath, result } = await untilAborted(
-          read(),
-          signal,
-          BRANCH_LIST,
-        );
+        // CAN-9912: the daemon alone records a remote-verified default and
+        // repairs origin/HEAD, before it answers.
+        const result = await untilAborted(read(), signal, BRANCH_LIST);
         signal.throwIfAborted();
-        // Effects cannot be rolled back; once they begin, drain them before success.
-        await applyDefaultBranchEffects(
-          repoPath,
-          {
-            defaultBranch: result.defaultBranch,
-            source: result.defaultBranchSource,
-          },
-          observation,
-          now,
-        );
         return result;
       } catch (error) {
+        // CAN-9912: a cancelled list settles once the daemon has answered it,
+        // which the client waits for after delivering the cancel, so no
+        // daemon write for it starts later. Deadline or connection loss
+        // still ends the wait.
+        if (inFlight && signal.aborted && !deadline.aborted)
+          await untilAborted(
+            inFlight.query.catch(() => undefined),
+            AbortSignal.any([deadline, inFlight.lost]),
+            BRANCH_LIST,
+          ).catch(() => undefined);
         if (deadline.aborted)
           throw failure(
             'deadline_exceeded',
@@ -715,6 +805,9 @@ export function createDaemonGitRoute(
             'cancelled',
             "Couldn't list branches. The request was cancelled.",
           );
+        if (error instanceof BranchListRevisionMismatch) throw error;
+        // W5 can start between selecting the route and attaching or sending.
+        if (isElectronDaemonRefusal(error)) throw branchListUnavailable();
         throw typedFailure(
           error,
           WORKER_GIT_BRANCH_LIST_ERROR_CODES,
@@ -1148,6 +1241,106 @@ export function createDaemonGitRoute(
           return parsed.success ? parsed.data : null;
         },
       ),
+    async executable<T>(
+      params: { readonly recheck: boolean },
+      context: CanopyQueryOptions,
+      request: DaemonGitRouteRequest,
+      direct: () => Promise<T>,
+    ): Promise<WorkerGitExecutableGetResult | T> {
+      // Git selection is per machine: only the local window's own call
+      // leaves, with the empty scope the host serves.
+      if (
+        lifetime.signal.aborted ||
+        platform === null ||
+        !selectable.has('git.executable.get') ||
+        READ_ROUTE_PREREQUISITES['git.executable.get'].kind !== 'eligible' ||
+        READ_ROUTE_TABLE['git.executable.get'][platform].kind !== 'eligible' ||
+        !isLocalWindowCaller(context.caller, request.sender.id)
+      )
+        return direct();
+      const deadlineMs = options.queryDeadlineMs ?? 60_000;
+      const deadlineAt = new Date(Date.now() + deadlineMs).toISOString();
+      const owner = request.owner ?? options.lifetime.ownerFor(request.sender);
+      const deadline = AbortSignal.timeout(deadlineMs);
+      const signal = AbortSignal.any([
+        owner,
+        lifetime.signal,
+        deadline,
+        ...(context.signal ? [context.signal] : []),
+      ]);
+      const disconnected = (): CanopyOperationError =>
+        failure(
+          'unavailable',
+          `${EXECUTABLE} The background service disconnected.`,
+        );
+      const read = async (): Promise<WorkerGitExecutableGetResult> => {
+        signal.throwIfAborted();
+        const host = await options.hostContext();
+        signal.throwIfAborted();
+        const { client } = await options
+          .connections()
+          .get({ ...context.caller, authorityId: host.authorityId }, owner);
+        signal.throwIfAborted();
+        if (client.signal.aborted) throw disconnected();
+        const querySignal = AbortSignal.any([signal, client.signal]);
+        let result: unknown;
+        try {
+          // No `_execution`: selection keeps the daemon's own environment (CAN-5496).
+          result = await untilAborted(
+            client.query(
+              'worker.git.executable.get',
+              {
+                scope: { authorityId: host.authorityId },
+                recheck: params.recheck,
+                revision: WORKER_GIT_EXECUTABLE_SCHEMA_REVISION,
+              },
+              { signal: querySignal, metadata: { deadlineAt } },
+            ),
+            querySignal,
+            EXECUTABLE,
+          );
+        } catch (error) {
+          if (client.signal.aborted && !signal.aborted) throw disconnected();
+          throw error;
+        }
+        signal.throwIfAborted();
+        if (client.signal.aborted) throw disconnected();
+        const parsed = WorkerGitExecutableGetResultSchema.safeParse(result);
+        // Revision 2 always carries both fields; a revision 1 answer cannot
+        // fill the legacy status.
+        if (
+          !parsed.success ||
+          parsed.data.path === undefined ||
+          parsed.data.message === undefined
+        )
+          throw failure(
+            'internal',
+            `${EXECUTABLE} The background service returned an unreadable response.`,
+          );
+        return parsed.data;
+      };
+      try {
+        const result = await untilAborted(read(), signal, EXECUTABLE);
+        signal.throwIfAborted();
+        return result;
+      } catch (error) {
+        if (deadline.aborted)
+          throw failure(
+            'deadline_exceeded',
+            `${EXECUTABLE} The background service took too long to respond.`,
+          );
+        if (signal.aborted)
+          throw failure(
+            'cancelled',
+            `${EXECUTABLE} The request was cancelled.`,
+          );
+        throw typedFailure(
+          error,
+          WORKER_GIT_EXECUTABLE_ERROR_CODES,
+          EXECUTABLE,
+        );
+      }
+    },
     ownerFor: (sender) => options.lifetime.ownerFor(sender),
     dispose: (): void => lifetime.abort(),
   };

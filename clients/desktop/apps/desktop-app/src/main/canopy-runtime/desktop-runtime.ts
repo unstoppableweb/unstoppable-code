@@ -1,47 +1,79 @@
+import {
+  configureCodexProviderHostPort,
+  configureCodexProviderRuntime,
+  hasCodexProviderHostPort,
+  hasCodexProviderRuntime,
+} from '@canopy/core-runtime/node/agent/providers/codex';
 import { createCoreWorktreeRecoveryAdapter } from './core-worktree-recovery-adapter';
 import {
   guardWorkflowChatStatePort,
+  isWorkflowChatScope,
   runWithWorkflowScopeAccess,
 } from '../pipeline-editor/workflow-scope-access';
 import { createCoreWorktreeSetupAdapter } from './core-worktree-setup-adapter';
+import { routeChatArchiveGetQuery } from './daemon-chat-archive-route';
 import {
-  createCoreMemoryChatsAdapter,
-  type CoreMemoryChatsHost,
-} from './core-memory-chats-adapter';
+  resolveChatStateReadRoute,
+  routeChatAttachmentPreviewQuery,
+  routeChatStateQueries,
+  routeChatContentQueries,
+  type ChatAttachmentPreviewRoute,
+  type ChatStateReadRoute,
+  type ChatContentReadRoute,
+} from './daemon-chat-route';
+import {
+  wrapChatMessageAdapterWithDaemonQueueRoute,
+  type ChatQueueRouteOptions,
+} from './daemon-chat-queue-route';
+import {
+  wrapChatMessageAdapterWithDaemonMessagingRoute,
+  type ChatMessagingRouteOptions,
+} from './daemon-chat-messaging-route';
+import {
+  routeChatQueueSnapshotQuery,
+  routeChatTurnResumeInstruction,
+  wrapAdapterWithDaemonLiveTurnRoute,
+} from './daemon-chat-live-turns-route';
+import { routeChatSessionOperations } from './daemon-chat-sessions-route';
+import { createCoreMemoryChatsAdapter } from './core-memory-chats-adapter';
 import { createCoworkFolderAdapter } from './cowork-folder-adapter';
 import { createDesktopWorktreeGitAdapter } from './worker-git-worktree-adapter';
-import { CoreHelperRuns } from '@canopy/core-runtime/node/agent/helpers';
+import {
+  CoreHelperRuns,
+  type HelperExecutionWorker,
+  type StructuredHelperService,
+} from '@canopy/core-runtime/node/agent/helpers';
+import {
+  createStructuredHelperHost,
+  type StructuredHelperHost,
+} from '@canopy/desktop-shared/node/agent/helpers/structured-helper-host';
+import { createDesktopStructuredHelperPorts } from '../helper-runs/structured-helper-ports';
 import { CoreSignInRuns } from '@canopy/core-runtime/node/agent/sign-in';
 import { AdvisorActionRuns } from '@canopy/core-runtime/node/agent/advisor';
 import { InterfaceToolRegistry } from '@canopy/core-runtime/node/client';
-import { setSessionInterfaceToolRegistry } from '../agents/interface-tool-binding';
-import {
-  CoreChatTurnRuns,
-  CoreSubagentRuns,
-  type CoreChatTurnApprovalAuthority,
-} from '@canopy/core-runtime/node/agent/turns';
+import { setSessionInterfaceToolRegistry } from '@canopy/desktop-shared/node/agent/interface-tool-binding';
+import { CoreChatTurnRuns } from '@canopy/core-runtime/node/agent/turns/core-chat-turn-runs';
+import { CoreSubagentRuns } from '@canopy/core-runtime/node/agent/turns/core-subagent-runs';
+import { type CoreChatTurnApprovalAuthority } from '@canopy/core-runtime/node/agent/turns';
 import {
   CoreDeferredToolReloads,
   type DeferredToolReloadHost,
 } from '@canopy/core-runtime/node/agent/deferred-tools';
-import {
-  createWorkerAgentAdapter,
-  type WorkerAgentAdapter,
-} from './worker-agent-adapter';
+import { createWorkerAgentAdapter } from './worker-agent-adapter';
 import { stopChatTurnExactly } from './chat-turn-stop';
 import { desktopDispatchTagsForPrincipal } from './desktop-dispatch-tag-bounds';
-import {
-  CoreSummarySchedule,
-  type CoreSummaryScheduleHost,
-} from '@canopy/core-runtime/node/summary';
+import { CoreSummarySchedule } from '@canopy/core-runtime/node/summary';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { basename, join, sep } from 'node:path';
 import {
   CANOPY_QUERY_DEFINITIONS,
   CANOPY_INSTRUCTION_DEFINITIONS,
+  CORE_WORKSPACE_REPO_RULES_QUERIES,
+  CORE_WORKSPACE_REPO_RULES_INSTRUCTIONS,
   WORKER_AGENT_HELPER_INSTRUCTION_DEFINITIONS,
   WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS,
   WORKER_AGENT_SIGN_IN_INSTRUCTION_DEFINITIONS,
+  WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS,
   WORKER_CATALOG_INSTRUCTION_DEFINITIONS,
   type CanopyStreamCursor,
   type OperationRecord,
@@ -77,27 +109,32 @@ import {
 } from '@canopy/protocol/canopy-core';
 import {
   createFilesystemSearchEngine,
+  fileWriteLockDirectory,
   type FilesystemSearchPage,
 } from '@canopy/core-runtime/node';
+import { getDataDir } from '../lib/paths';
 import type { FileIndexingPreferences } from '@canopy/protocol/file-indexing';
 import {
   CANOPY_DEFAULT_SHUTDOWN_TIMEOUT_MS,
+  createCanopyDispatcher,
+} from '@canopy/core-runtime/runtime/dispatcher';
+import {
   CanopyOperationError,
   canopyCancelledError,
   canopyDeadlineExceededError,
   canopyUnavailableError,
-  createCanopyDispatcher,
-  createCanopyRuntime,
-  createDirectLocalWorkerTransport,
-  createWorkerExecutorReceipts,
-  scopeForwardedDispatchTags,
+} from '@canopy/core-runtime/runtime/errors';
+import { createCanopyRuntime } from '@canopy/core-runtime/kernel/canopy-runtime';
+import { createDirectLocalWorkerTransport } from '@canopy/core-runtime/runtime/local-worker-transport';
+import { createWorkerExecutorReceipts } from '@canopy/core-runtime/runtime/worker-executor-receipts';
+import { scopeForwardedDispatchTags } from '@canopy/core-runtime/runtime/dispatch-tag-scope';
+import {
   type CanopyDispatcher,
   type CanopyDispatcherStreamHandlerMap,
   type CanopyDispatcherHandlerMap,
   type CanopyDispatcherInstructionHandlerMap,
   type CanopyRuntimeQueries,
   type CanopyRuntimeStreams,
-  type RuntimeService,
   type CanopyHandlerContext,
   type CanopyQueryOptions,
   type CanopyStreamFrame,
@@ -126,15 +163,21 @@ import type {
   ChatToolOutputResponse,
   WorktreeSummaryData,
 } from '@canopy/desktop-shared/types';
-import { createCoreChatStateAdapter } from './core-chat-state-adapter';
+import {
+  daemonChatSnapshot,
+  daemonTranscriptPage,
+  daemonTranscriptBlocks,
+} from './daemon-chat-view';
+import { isDaemonRoutableWindowCaller } from './daemon-routable-caller';
+import {
+  createCoreChatStateAdapter,
+  createDaemonChatStatePort,
+} from './core-chat-state-adapter';
 import {
   createCoreChatTurnAdapter,
-  type CoreChatTurnCancelHost,
+  routeChatTurnCancel,
 } from './core-chat-turn-adapter';
-import {
-  createCoreChatQuestionAdapter,
-  type CoreChatQuestionHost,
-} from './core-chat-question-adapter';
+import { createCoreChatQuestionAdapter } from './core-chat-question-adapter';
 import { stopSubagentNatively } from '../agent-runs/subagent-native-stop';
 import {
   createChatTurnApprovalAuthority,
@@ -145,11 +188,13 @@ import { getDesktopChatWaits } from '../chat-waits/desktop-chat-waits';
 import { installQuestionTurnWaits } from '../chat-questions/question-turn-waits';
 import { installApprovalTurnWaits } from '../approvals/approval-turn-waits';
 import type { TranscriptPage } from '@canopy/agent-transcript/transcript-storage';
+import { createCoreChatEventsAdapter } from './core-chat-events-adapter';
+import { createChatEventReplayLog } from '@canopy/core-runtime/node/chat/state/services/chat-event-replay-log';
 import {
-  createCoreChatEventsAdapter,
-  legacyChatStateEvent,
-} from './core-chat-events-adapter';
-import { createChatEventReplayLog } from './chat-event-replay-log';
+  createChatEventsRoute,
+  type ChatEventsRouteOptions,
+} from './daemon-chat-events-route';
+import { legacyChatStateEvent } from '@canopy/core-runtime/node/chat/state/services/chat-event-projection';
 import {
   coalesceFileIndexBuild,
   fileIndexEntriesPerRoot,
@@ -160,28 +205,35 @@ import type { FileBrowserRoot } from '../lib/file-browser-roots';
 import { validateId } from '../lib/validation';
 import { logMainProcessError } from '../lib/main-process-logging';
 import { getChatStateCommandPort } from '../ipc/chat-state';
-import { createCoreChatCommandAdapter } from './core-chat-command-adapter';
+import {
+  createCoreChatCommandAdapter,
+  setChatLifecycleDaemonProbe,
+} from './core-chat-command-adapter';
+import {
+  chatLifecycleRoutesToDaemon,
+  type ChatLifecycleRouteOptions,
+} from './daemon-chat-lifecycle-route';
+import {
+  routeChatLifecycleInstructions,
+  routeChatResetToPoint,
+} from './daemon-chat-lifecycle-instructions-route';
 import { assertAutoArchivePatchOnly } from './auto-archive-principal-guard';
 import {
-  createDesktopChatArchiveEffects,
+  createChatArchiveEffects,
   withChatArchiveEffects,
   type CoreChatArchiveEffects,
-} from './core-chat-archive-effects';
-import type { CoreChatSettingsHost } from './core-chat-command-adapter';
+} from '@canopy/core-runtime/node/chat/archive-effects';
+import { revokeClosedChatSecrets } from '../agent-secrets/lifecycle';
 import { ChatCommandKeyFingerprints } from './chat-command-key-fingerprints';
 import {
   createCoreChatLocateAdapter,
   createDesktopChatLocateHost,
-  type CoreChatLocateHost,
 } from './core-chat-locate-adapter';
 import {
   createCoreChatDirectoryAdapter,
   type CoreChatDirectoryHost,
 } from './core-chat-directory-adapter';
-import {
-  createCoreChatTransferAdapter,
-  type CoreChatTransferHost,
-} from './core-chat-transfer-adapter';
+import { createCoreChatTransferAdapter } from './core-chat-transfer-adapter';
 import { getChatStateService } from '../services/chat-state-service';
 import { getChatTurnOwnership } from '../services/chat-turn-ownership';
 import { createCoreChatMessageAdapter } from './core-chat-message-command-adapter';
@@ -193,20 +245,32 @@ import {
   type CoreWorkspaceReadServices,
 } from './core-workspace-adapter';
 import { daemonWorkspaceReads } from '../lib/daemon-workspace-read-route';
+import {
+  daemonWorktreeReads,
+  withDaemonWorktreeSummaryRead,
+} from './daemon-worktree-read-route';
+import { daemonOperationReads } from '../lib/daemon-operation-read-route';
+import { registerDesktopDaemonWorkspaceMetadataRoute } from './electron-daemon-workspace-metadata-access';
+import { registerDesktopDaemonWorkspaceScriptsRoute } from './electron-daemon-workspace-scripts-access';
+import { registerDesktopDaemonWorkspaceTypeConvertRoute } from './electron-daemon-workspace-type-convert-access';
+import { registerDesktopDaemonWorkspaceRepoRulesRoute } from './electron-daemon-repo-rules-access';
+import { registerDesktopDaemonWorktreeSettingsRoute } from './electron-daemon-worktree-settings-access';
 import type { CoreReadSnapshotLimits } from '@canopy/core-runtime/node/workspace/core-workspace-read-snapshots';
 import {
   createCoreLedgerInstructionHandlers,
   createCoreLedgerQueryHandlers,
   getDesktopLedgerService,
 } from '../ledger/core-ledger-adapter';
-import type { LedgerService } from '../ledger/service';
 import { createCoreCostAdapter } from './core-cost-adapter';
+import { createCoreLiveShareTranscriptAdapter } from './core-live-share-transcript-adapter';
+import { getDesktopCanopyRuntime } from './desktop-runtime-access';
 import { createCoreBotsAdapter, type CoreBotsHost } from './core-bots-adapter';
 import { createCoreWorkEntryAdapter } from './core-work-entry-adapter';
 import { createCoreSidebarGroupAdapter } from './core-sidebar-group-adapter';
 import { createCoreUpdateAdapter } from './core-update-adapter';
 import type { CoreFeatureFlagHandlers } from '@canopy/core-runtime/feature-flag';
 import { createCoreFeatureFlagAdapter } from './core-feature-flag-adapter';
+import { createCoreFeedbackAdapter } from './core-feedback-adapter';
 import {
   DESKTOP_STREAM_DEFINITIONS,
   type DesktopStreamDefinitions,
@@ -214,34 +278,29 @@ import {
 import { createCoreDictationAdapter } from './core-dictation-adapter';
 import { createCoreVoiceAdapter } from './core-voice-adapter';
 import type { CoreDictationHost } from '@canopy/core-runtime/dictation';
-import type { CoreVoiceConversationHost } from '@canopy/core-runtime/voice';
 import type { CoreUpdateHost } from '@canopy/core-runtime/update';
 import {
   createCoreSearchAdapter,
   type CoreSearchIndex,
 } from './core-search-adapter';
+import {
+  routeCoreSearchQueries,
+  type CoreSearchReadRoute,
+} from './daemon-search-route';
 import { createCoreWorkspaceInstructionsAdapter } from './core-workspace-instructions-adapter';
 import { createCoreWorkspaceItemsAdapter } from './core-workspace-items-adapter';
 import { createDesktopWorkspaceTextItemProviders } from './core-workspace-note-items-host';
 import { createCoreInitiatedWorkSourceAdapter } from './core-initiated-work-source-adapter';
+import { createCoreInitiatedWorkHookRunAdapter } from './core-initiated-work-hook-run-adapter';
 import { createCoreExecutionAdapter } from './core-execution-adapter';
 import { createCoreTerminalSettingsAdapter } from './core-terminal-settings-adapter';
 import {
   createCoreLocalSandboxAdapter,
   type DesktopLocalSandboxInstallation,
 } from './core-local-sandbox-adapter';
-import {
-  createCoreConfigAdapter,
-  type CoreConfigHost,
-} from './core-config-adapter';
-import {
-  createCoreMemoryAdapter,
-  type CoreMemoryHost,
-} from './core-memory-adapter';
-import {
-  createCoreMemoryMaintenanceAdapter,
-  type CoreMemoryMaintenanceHost,
-} from './core-memory-maintenance-adapter';
+import { createCoreConfigAdapter } from './core-config-adapter';
+import { createCoreMemoryAdapter } from './core-memory-adapter';
+import { createCoreMemoryMaintenanceAdapter } from './core-memory-maintenance-adapter';
 import {
   createCoreArchiveAdapter,
   type CoreArchiveHost,
@@ -250,27 +309,16 @@ import {
   createCoreWatcherAdapter,
   type CoreWatcherHost,
 } from './core-watcher-adapter';
-import {
-  createCoreManagedDelegationAdapter,
-  type CoreManagedDelegationHost,
-} from './core-managed-delegation-adapter';
-import {
-  createCoreDeferredToolsAdapter,
-  type CoreDeferredToolsHost,
-} from './core-deferred-tools-adapter';
-import {
-  createCoreChatVisualStageAdapter,
-  type CoreChatVisualStageHost,
-} from './core-chat-visual-stage-adapter';
+import { createCoreManagedDelegationAdapter } from './core-managed-delegation-adapter';
+import { createCoreDeferredToolsAdapter } from './core-deferred-tools-adapter';
+import { createCoreChatVisualStageAdapter } from './core-chat-visual-stage-adapter';
 import { createCoreCatalogAdapter } from './core-catalog-adapter';
 import { createCoreMcpAccountAdapter } from './core-mcp-account-adapter';
+import { createCoreSuggestedBotsAdapter } from './core-suggested-bots-adapter';
 import { accountMcpConnectionsAvailable } from '../mcp/account-catalog';
 import { workerOperationReceiptAdapter } from './worker-operation-receipt-adapter';
 import { createWorkerCatalogAdapter } from './worker-catalog-adapter';
-import {
-  createWorkerVisualAdapter,
-  type WorkerVisualHost,
-} from './worker-visual-adapter';
+import { createWorkerVisualAdapter } from './worker-visual-adapter';
 import {
   createWorkerSharedArtifactAdapter,
   type WorkerSharedArtifactSourceHost,
@@ -281,12 +329,9 @@ import {
   DESKTOP_QUERY_DEFINITIONS,
   type DesktopQueryDefinitions,
 } from './desktop-query-definitions';
-import type { TerminalSettingsStore } from '@canopy/core-runtime/node/terminal';
 import {
   CoreCatalogMaterializations,
-  type CatalogMaterializationResolver,
   type CoreCatalogHost,
-  type WorkerCatalogHost,
   type WorkerCatalogMaterializationReader,
 } from '@canopy/core-runtime/node/catalog';
 import { createCoreObservabilityAdapter } from './core-observability-adapter';
@@ -299,8 +344,8 @@ import {
   type SharedMultiRepoHost,
   type SharedMultiRepoCoordinator,
 } from '@canopy/core-runtime/node/workspace/org-shared-multi-repo';
-import { createCoreWorkspaceRepoRulesAdapter } from './core-workspace-repo-rules-adapter';
 import { createCorePipelineDefinitionAdapter } from './core-pipeline-definition-adapter';
+import { pipelineExecutionReadQueries } from '../lib/daemon-pipeline-execution-route';
 import { createCoreScriptDefinitionsAdapter } from './core-script-definitions-adapter';
 import { createCoreWorkspaceMetadataAdapter } from './core-workspace-metadata-adapter';
 import { createCoreWorkspaceLifecycleAdapter } from './core-workspace-lifecycle-adapter';
@@ -308,11 +353,10 @@ import { createCoreWorkspaceGuardedAdapter } from './core-workspace-guarded-adap
 import { createCoreSourceCompositionAdapter } from './core-source-composition-adapter';
 import { createCoreIntegrationAdapter } from './core-integration-adapter';
 import { createCorePullRequestAdapter } from './core-pull-request-adapter';
-import { routePullRequestReadsToDaemon } from './core-pull-request-route-adapter';
-import type {
-  CoreIntegrationHost,
-  CorePullRequestHost,
-} from '@canopy/core-runtime/node/github';
+import {
+  routePullRequestLifecycleWritesToDaemon,
+  routePullRequestReadsToDaemon,
+} from './core-pull-request-route-adapter';
 import {
   createWorkerScriptAdapter,
   type WorkerScriptAdapter,
@@ -322,33 +366,19 @@ import {
   type WorkerPipelineAdapter,
 } from './worker-pipeline-adapter';
 import { createWorkerCodeGraphAdapter } from './worker-code-graph-adapter';
-import type {
-  WorkerCodeGraphHandlers,
-  WorkerCodeGraphReadHandlers,
-} from '@canopy/core-runtime/node/code-graph';
 import { createWorkerCodeGraphReadAdapter } from './worker-code-graph-read-adapter';
-import {
-  createWorkerGitAdapter,
-  type DesktopHealthWorktree,
-} from './worker-git-adapter';
+import { createWorkerGitAdapter } from './worker-git-adapter';
 import { createWorkerGitCommitPushAdapter } from './worker-git-commit-push-adapter';
 import { createWorkerGitSyncWriteAdapter } from './worker-git-sync-adapter';
-import { createWorkerGitLocalMutationAdapter } from './worker-git-local-mutations-adapter';
 import { createWorkerGitRepositoryCreationAdapter } from './worker-git-repository-creation-adapter';
 import { registerLocalGitMutationDispatcher } from './worker-git-local-mutations-dispatch';
 import { createWorkerGitMergeAdapter } from './worker-git-merge-adapter';
 import type {
   WorkerGitBranchListHost,
   WorkerGitBranchWriteHost,
-  WorkerGitDiffHost,
-  WorkerGitExecutableHost,
   WorkerGitFactsHost,
-  WorkerGitRemoteHost,
-  WorkerGitSyncWriteHost,
-  WorkerGitMergeHost,
-  WorkerGitWorktreeHealthHost,
 } from '@canopy/core-runtime/node/git';
-import type { CoreWorkspaceRepoRulesHost } from '@canopy/core-runtime/node/workspace/workspace-repo-rules';
+import { localRepoRulesHandler } from '../lib/daemon-workspace-repo-rules-route';
 import type { WorkerPipelineExecution } from '@canopy/protocol/canopy-core';
 import {
   CorePipelineRuns,
@@ -359,19 +389,12 @@ import {
   type CorePipelineDefinitionReplayControls,
 } from '@canopy/core-runtime/node/pipeline';
 import type { CoreScriptDefinitionsHost } from '@canopy/core-runtime/node/script/core-script-definitions';
-import type { CoreWorkspaceMetadataHost } from '@canopy/core-runtime/node/workspace/metadata-commands';
-import type { CoreWorkspaceLifecycleHost } from '@canopy/core-runtime/node/workspace/lifecycle-commands';
-import type { CoreWorkspaceGuardedHost } from '@canopy/core-runtime/node/workspace/guarded-commands';
-import type { CoreSourceCompositionHost } from '@canopy/core-runtime/node/workspace/source-composition-commands';
 import {
   createCoreAnnotationAdapter,
   type CoreAnnotationAdapter,
 } from './core-annotation-adapter';
 import { publishFileAnnotationsUpdated } from './annotation-update-publisher';
-import {
-  createCorePlanAdapter,
-  type CorePlanAdapter,
-} from './core-plan-adapter';
+import { createCorePlanAdapter } from './core-plan-adapter';
 import {
   createCoreReviewAdapter,
   type CoreReviewAdapter,
@@ -380,30 +403,16 @@ import {
   createCorePublicationAdapter,
   type CorePublicationAdapter,
 } from './core-publication-adapter';
-import {
-  createCorePublicationSharedContainerAdapter,
-  type CorePublicationSharedContainerAdapter,
-} from './core-publication-shared-container-adapter';
-import {
-  createCoreSharedContainerAdapter,
-  type CoreSharedContainerAdapter,
-} from './core-shared-container-adapter';
-import {
-  createCoreOperationAdapter,
-  createDaemonCoreOperationAdapter,
-  type CoreOperationAdapter,
-} from './core-operation-adapter';
-import {
-  getDaemonPipelineOwnerClient,
-  replaceDaemonOwnerConnection,
-} from './electron-daemon-owner';
-import {
-  DAEMON_OPERATION_LEDGER_PLATFORMS,
-  LocalWorkerExecution,
-  operationLedgerPath,
-} from '@canopy/core-runtime/node/operations';
-import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import { getDataDir } from '../lib/paths';
+import { type CoreOperationAdapter } from './core-operation-adapter';
+import { LocalWorkerExecution } from '@canopy/core-runtime/node/operations/local-worker';
+import { requireDaemonOperationAdapter } from './daemon-operations-cutover';
+import './daemon-code-graph-reads-cutover';
+import './daemon-terminal-reads-cutover';
+import './daemon-integration-credential-cutover';
+import './daemon-catalog-reads-cutover';
+import './daemon-cloud-account-cutover';
+import './daemon-pipeline-reads-cutover';
+import './daemon-pipelines-cutover';
 import { CoreScriptRuns } from '@canopy/core-runtime/node/script/execution';
 import {
   HookChatClaims,
@@ -423,7 +432,6 @@ import { emitChatTurnWait } from '../agent-runs/turn-runs';
 import { createHookQueuePayloadStore } from '../lib/hook-queue-store';
 import { PipelineTransientRetries } from '../pipelines/transient-error-retry-scheduler';
 import type { CostService } from '../cost-index/service';
-import type { ObservabilityReadModel } from '@canopy/core-runtime/observability';
 import {
   createWorkerFilesystemAdapter,
   WorkerFilesystemAdapterError,
@@ -454,6 +462,7 @@ import {
 } from './worker-filesystem-watch-adapter';
 import {
   createCoreChatReadAdapter,
+  desktopScreenAttachmentPreview,
   type CoreChatReadServices,
 } from './core-chat-read-adapter';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
@@ -461,7 +470,6 @@ import { createDesktopSummaryScheduleHost } from './core-summary-schedule-host';
 import {
   createCoreSummaryAdapter,
   DESKTOP_SUMMARY_ADAPTER_HOST,
-  type CoreSummaryAdapterHost,
 } from './core-summary-adapter';
 import type {
   DaemonFilesRoute,
@@ -471,8 +479,16 @@ import type {
 import type { DaemonEntryRouteOptions } from './daemon-entry-route';
 import {
   routedEntryMutation,
+  routedTextSave,
   type CapableDaemonEntryRoute,
+  type DaemonEntryRouteRequest,
+  type DaemonEntryRouting,
 } from './daemon-entry-selection';
+import {
+  isDaemonWatchSelected,
+  type DaemonWatchRoute,
+} from './daemon-watch-route';
+import { getDesktopDaemonWatchRoute } from './electron-daemon-files-routes';
 import type {
   FilesystemEntryDeleteIo,
   FilesystemEntryTransferIo,
@@ -496,14 +512,204 @@ import {
   createWorkerFilesystemMutationAdapter,
   deleteFileTreeEntryForLegacyIpc,
   saveTextFileForLegacyIpc,
+  settleUncertainTextSave,
   transferFileTreeEntryForLegacyIpc,
   type DesktopEntryMutationPlatform,
   type LegacyTextFileSave,
+  type LegacyTextFileSaveResult,
 } from './worker-filesystem-mutation-adapter';
 import {
   createInterfaceToolProvenance,
   type InterfaceToolProvenanceIngest,
 } from './interface-tools/interface-tool-provenance';
+import { installElectronAgentHostHooks } from '../agent-host-adapters/electron-agent-host';
+import { desktopChatTurnFrameSink } from '../lib/chat-host-ports/turn-frames';
+import {
+  configureAgentSessionHostPort,
+  configureAgentSessionRuntime,
+  hasAgentSessionHostPort,
+  hasAgentSessionRuntime,
+  installDelegationLifecycle,
+} from '@canopy/core-runtime/node/agent/session';
+import {
+  configureClaudeRuntime,
+  configureClaudeRuntimeHostPort,
+  hasClaudeRuntime,
+  hasClaudeRuntimeHostPort,
+} from '@canopy/core-runtime/node/agent/providers/claude';
+import {
+  createDesktopClaudeRuntimeHostPort,
+  hasDesktopClaudeSessionHost,
+  installDesktopClaudeSessionHost,
+} from '../agent-host-adapters/desktop-claude-runtime-host';
+import {
+  configureAntigravityHostPort,
+  configureAntigravityRuntime,
+  hasAntigravityHostPort,
+  hasAntigravityRuntime,
+} from '@canopy/core-runtime/node/agent/providers/antigravity';
+import {
+  configureCopilotHostPort,
+  configureCopilotRuntime,
+  hasCopilotHostPort,
+  hasCopilotRuntime,
+} from '@canopy/core-runtime/node/agent/providers/copilot';
+import {
+  configureCursorHostPort,
+  configureCursorRuntime,
+  hasCursorHostPort,
+  hasCursorRuntime,
+} from '@canopy/core-runtime/node/agent/providers/cursor';
+import {
+  configureOpenCodeHostPort,
+  configureOpenCodeRuntime,
+  hasOpenCodeHostPort,
+  hasOpenCodeRuntime,
+} from '@canopy/core-runtime/node/agent/providers/opencode';
+
+/*
+ * Electron main composes its agent host here (CAN-9909): `main/index.ts`
+ * loads this module before any agent session runs, so the sessions' host
+ * hooks answer from Electron's power blocker and windows.
+ */
+installElectronAgentHostHooks();
+
+// The shared Claude launch helpers answer from main's services (PR 4a).
+// Configured at module load so non-session launch callers can read the host
+// port before `installDesktopAgentSessionRuntime()` resolves; its members are
+// arrow-wrapped so no imported function is captured during module evaluation.
+if (!hasClaudeRuntimeHostPort()) {
+  configureClaudeRuntimeHostPort(createDesktopClaudeRuntimeHostPort());
+}
+
+let installAgentSessionPromise: Promise<void> | undefined;
+
+function allDesktopAgentRuntimesInstalled(): boolean {
+  return (
+    hasAgentSessionHostPort() &&
+    hasAgentSessionRuntime() &&
+    hasClaudeRuntimeHostPort() &&
+    hasDesktopClaudeSessionHost() &&
+    hasClaudeRuntime() &&
+    hasAntigravityHostPort() &&
+    hasAntigravityRuntime() &&
+    hasCopilotHostPort() &&
+    hasCopilotRuntime() &&
+    hasCursorHostPort() &&
+    hasCursorRuntime() &&
+    hasOpenCodeHostPort() &&
+    hasOpenCodeRuntime() &&
+    hasCodexProviderHostPort() &&
+    hasCodexProviderRuntime()
+  );
+}
+
+/**
+ * Install Electron main's `AgentSessionHostPort`, `AgentSessionRuntimePort`,
+ * Claude runtime, and provider host/runtime ports, including Codex, which is
+ * composed only in Electron main.
+ * Loaded lazily from `main/index.ts` at startup so non-session importers of
+ * `desktop-runtime` (and isolated route tests) do not pull the full agent SDK
+ * and session graph at module evaluation time.
+ */
+export function installDesktopAgentSessionRuntime(): Promise<void> {
+  if (allDesktopAgentRuntimesInstalled()) {
+    return Promise.resolve();
+  }
+  installAgentSessionPromise ??= Promise.all([
+    import('../agent-host-adapters/desktop-agent-session-host'),
+    import('@canopy/desktop-shared/node/agent/session/runtime'),
+    import('@canopy/desktop-shared/node/agent/providers/claude/runtime'),
+    import('../agents/delegation/lifecycle'),
+    import('../agent-host-adapters/desktop-agent-providers-host'),
+    import('@canopy/desktop-shared/node/agent/providers/antigravity/runtime'),
+    import('@canopy/desktop-shared/node/agent/providers/copilot/runtime'),
+    import('@canopy/desktop-shared/node/agent/providers/cursor/runtime'),
+    import('@canopy/desktop-shared/node/agent/providers/opencode/runtime'),
+    import('../agent-host-adapters/desktop-codex-provider-host'),
+    import('@canopy/desktop-shared/node/agent/providers/codex/runtime'),
+    import('../agent-host-adapters/desktop-claude-session-host'),
+  ])
+    .then(
+      ([
+        { createDesktopAgentSessionHostPort },
+        { createAgentSessionRuntime },
+        { createClaudeRuntime },
+        { desktopDelegationLifecycle },
+        { createDesktopAgentProviderHostPorts },
+        { createAntigravityProviderRuntime },
+        { createCopilotProviderRuntime },
+        { createCursorProviderRuntime },
+        { createOpenCodeProviderRuntime },
+        { createDesktopCodexProviderHostPort },
+        { createCodexProviderRuntime },
+        { createDesktopClaudeSessionHostPort },
+      ]) => {
+        // The session port's delegation calls reach main's lifecycle, which
+        // routes to core-daemon delegation control when it is selected.
+        installDelegationLifecycle(desktopDelegationLifecycle);
+        if (!hasAgentSessionHostPort()) {
+          configureAgentSessionHostPort(
+            createDesktopAgentSessionHostPort({
+              turnFrames: {
+                ingestProviderEventWithResult: (frame) =>
+                  desktopChatTurnFrameSink(
+                    getChatStateService(),
+                  ).ingestProviderEventWithResult(frame),
+              },
+            }),
+          );
+        }
+        if (!hasAgentSessionRuntime()) {
+          configureAgentSessionRuntime(createAgentSessionRuntime());
+        }
+        // The moved Claude session reaches main's services through these (PR 4b).
+        installDesktopClaudeSessionHost(createDesktopClaudeSessionHostPort);
+        // The Claude runtime answers main's IPC and chat services (PR 4a).
+        if (!hasClaudeRuntime()) {
+          configureClaudeRuntime(createClaudeRuntime());
+        }
+        const providerHostPorts = createDesktopAgentProviderHostPorts();
+        if (!hasAntigravityHostPort()) {
+          configureAntigravityHostPort(providerHostPorts.antigravity);
+        }
+        if (!hasAntigravityRuntime()) {
+          configureAntigravityRuntime(createAntigravityProviderRuntime());
+        }
+        if (!hasCopilotHostPort()) {
+          configureCopilotHostPort(providerHostPorts.copilot);
+        }
+        if (!hasCopilotRuntime()) {
+          configureCopilotRuntime(createCopilotProviderRuntime());
+        }
+        if (!hasCursorHostPort()) {
+          configureCursorHostPort(providerHostPorts.cursor);
+        }
+        if (!hasCursorRuntime()) {
+          configureCursorRuntime(createCursorProviderRuntime());
+        }
+        if (!hasOpenCodeHostPort()) {
+          configureOpenCodeHostPort(providerHostPorts.opencode);
+        }
+        if (!hasOpenCodeRuntime()) {
+          configureOpenCodeRuntime(createOpenCodeProviderRuntime());
+        }
+        if (!hasCodexProviderHostPort()) {
+          configureCodexProviderHostPort(createDesktopCodexProviderHostPort());
+        }
+        if (!hasCodexProviderRuntime()) {
+          configureCodexProviderRuntime(createCodexProviderRuntime());
+        }
+      },
+    )
+    .catch((error: unknown) => {
+      // Do not cache a failed install: a later call retries the imports, and
+      // the has*() guards skip whatever was already configured.
+      installAgentSessionPromise = undefined;
+      throw error;
+    });
+  return installAgentSessionPromise;
+}
 
 /** Deferred: observability loads after the runtime it records. */
 const loadInterfaceToolProvenanceIngest =
@@ -522,92 +728,58 @@ const loadInterfaceToolProvenanceIngest =
 
 export interface CreateDesktopRuntimeOptions {
   services?: WorkerFilesystemServices;
-  /** Paused search walks kept for cursors; the engine's default otherwise. */
-  fileSearchMaxOpenWalks?: number;
-  runtimeServices?: readonly RuntimeService[];
   getChatStatePort?: () => ChatStateCommandPort | null;
   workspaceServices?: CoreWorkspaceReadServices;
   /** Retention bounds for list continuation; defaults otherwise. */
   workspaceReadSnapshotLimits?: CoreReadSnapshotLimits;
   chatServices?: CoreChatReadServices;
   chatCommandPort?: ChatStateCommandPort;
+  /** Where the chat state reads run (CAN-6995 S7b-1); the compiled agent host route by default. */
+  chatStateReadRoute?: ChatStateReadRoute;
+  /** Where `core.chat.events` runs (CAN-9199 S26); the compiled agent host route by default. */
+  chatEventsRoute?: ChatEventsRouteOptions;
+  /** Where the chat content, receipt and directory reads run (CAN-9913 7.3b); the compiled agent host route by default. */
+  chatContentReadRoute?: ChatContentReadRoute;
+  /** Where Remote Control attachment previews read (CAN-9199); the compiled agent host route by default. */
+  chatAttachmentPreviewRoute?: ChatAttachmentPreviewRoute;
+  /** Where chat queue cancel and update run (CAN-9199 S29a); the compiled agent host route by default. */
+  chatQueueRoute?: ChatQueueRouteOptions;
+  /** Where terminal prompt commits run (CAN-9199 S31a); the compiled agent host route by default. */
+  chatMessagingRoute?: ChatMessagingRouteOptions;
   /** Bookkeeping after core archives and restores; null disables it; tests may inject one. */
   chatArchiveEffects?: CoreChatArchiveEffects | null;
-  /** Host behind `core.chat.update` settings changes; null disables them; tests may inject one. */
-  chatSettingsHost?: CoreChatSettingsHost | null;
-  /** Work Entry lookup behind `core.chat.locate`; tests may inject one. */
-  chatLocateHost?: CoreChatLocateHost;
+  /** Where chat create and update run (CAN-9199 S28); the compiled agent host route by default. */
+  chatLifecycleRoute?: ChatLifecycleRouteOptions;
   /** Chat reads behind `core.chat.directory.list`; tests may inject one. */
   chatDirectoryHost?: CoreChatDirectoryHost;
-  /** Session transfer behind core.chat.transfer.*; tests may inject one. */
-  chatTransferHost?: CoreChatTransferHost;
-  /** Effects behind `core.chat.turn.cancel`; default to the desktop Stop. */
-  turnCancelHost?: CoreChatTurnCancelHost;
-  /** Effects behind core.chat.question.respond; default to the chat store and the question wait lifecycle. */
-  questionHost?: CoreChatQuestionHost;
   adapters?: DesktopDomainAdapter[];
-  /**
-   * Handler logic for `core.ledger.*`. Defaults to the app's Ledger service,
-   * which touches storage only on the first Ledger operation.
-   */
-  ledgerService?: LedgerService;
-  /** Handler logic for `core.cost.*`; tests may inject an isolated service. */
-  costService?: CostService;
   /** Index behind `core.search.query`; defaults to the chat search service. */
   searchIndex?: () => Promise<CoreSearchIndex>;
-  /** Host facts and generation for the core summary schedule; tests inject one. */
-  summaryScheduleHost?: CoreSummaryScheduleHost;
-  /** Summary file reads behind `core.summary.*`; tests inject one. */
-  summaryAdapterHost?: CoreSummaryAdapterHost;
-  /** Store behind `core.terminal.settings.*`; tests may inject one. */
-  terminalSettingsStore?: TerminalSettingsStore;
+  /** Where `core.search.query` runs (CAN-9913 7.9h); the compiled agent host route by default. */
+  searchReadRoute?: CoreSearchReadRoute;
   localSandbox?: DesktopLocalSandboxInstallation;
   /** Host behind `core.catalog.*`; tests may inject one. */
   catalogHost?: CoreCatalogHost;
-  /** Namespace reads behind `core.config.get`; tests may inject them. */
-  configHost?: Partial<CoreConfigHost>;
-  /** Local memory behind `core.memory.*`; tests may inject one. */
-  memoryHost?: CoreMemoryHost;
-  memoryChatsHost?: CoreMemoryChatsHost;
-  /** Consolidation, rebuild, snapshots and import behind `core.memory.*`; tests may inject one. */
-  memoryMaintenanceHost?: CoreMemoryMaintenanceHost;
   /** Archived containers behind the `core.archive` reads and lock; tests may inject one. */
   archiveHost?: CoreArchiveHost;
   /** Store and visibility behind `core.bots.*`; tests may inject them. */
   botsHost?: CoreBotsHost;
   /** Watcher service behind `core.initiatedWork.watcher.*`; tests may inject one. */
   watcherHost?: CoreWatcherHost;
-  /** Delegation broker behind `core.managedDelegation.*`; tests may inject one. */
-  managedDelegationHost?: CoreManagedDelegationHost;
-  /** Catalog and reload lifecycle behind `core.agent.deferredTools.*`; tests may inject one. */
-  deferredToolsHost?: CoreDeferredToolsHost;
-  /** Staging writer behind `core.chat.visual.stage`; tests may inject one. */
-  visualStageHost?: CoreChatVisualStageHost;
-  /** Render engine behind `worker.visual.render`; tests may inject one. */
-  visualRenderHost?: WorkerVisualHost;
   /** Shared artifact source reads behind `worker.sharedArtifact.source.*`; tests may inject them. */
   sharedArtifactSourceHost?: WorkerSharedArtifactSourceHost;
-  /** Worker host behind `worker.catalog.*` and the resolver behind materialization; tests may inject them. */
-  workerCatalogHost?: WorkerCatalogHost;
-  catalogMaterializationResolver?: CatalogMaterializationResolver;
   /** Installer behind `core.update.*`; defaults to this process's updater. */
   updateHost?: CoreUpdateHost;
   /** Speech model store behind `core.dictation.*`; defaults to this process's. */
   dictationHost?: CoreDictationHost;
   /** The voices' store behind `core.voice.*`; defaults to this process's. */
   voiceHost?: CoreDictationHost;
-  /** Voice mode's chats and model behind `core.voice.*`; defaults to this process's. */
-  voiceConversationHost?: CoreVoiceConversationHost;
-  /** Read model for `core.observability.*`; tests may inject isolated stores. */
-  observabilityReadModel?: ObservabilityReadModel;
   /** Host port for `core.workspace.instructions.*`; defaults to the desktop files. */
   workspaceInstructionsHost?: CoreWorkspaceInstructionsHost;
   /** Hosts and providers for `core.workspace.item.*`; default to the desktop stores. */
   workspaceItems?: Partial<CoreWorkspaceItemHandlerOptions>;
   /** Host port for `core.initiatedWork.source.*`; defaults to the desktop hook files. */
   hookSourceHost?: CoreHookSourceHost<HookAction>;
-  /** Host port for `core.workspace.repoRules.*`; defaults to the desktop policy. */
-  repoRulesHost?: CoreWorkspaceRepoRulesHost;
   /** Host port for `core.pipeline.definition.*`; defaults to the desktop sources. */
   pipelineDefinitionHost?: CorePipelineDefinitionHost;
   sharedMultiRepoHost?: SharedMultiRepoHost;
@@ -615,34 +787,10 @@ export interface CreateDesktopRuntimeOptions {
   scriptDefinitionsHost?: CoreScriptDefinitionsHost;
   /** `worker.script.*` over this process's local worker (CAN-4143). */
   workerScriptAdapter?: WorkerScriptAdapter;
-  workerAgentAdapter?: WorkerAgentAdapter;
-  /** Host port for the W5 `core.workspace.*` metadata commands (W7a). */
-  workspaceMetadataHost?: CoreWorkspaceMetadataHost;
-  /**
-   * Host port for the lifecycle commands: the creates #1, #2 and #21
-   * (W7b-3) and archive, restore and workspace delete (W7b-2a).
-   */
-  workspaceLifecycleHost?: CoreWorkspaceLifecycleHost;
-  /** Host port for the guarded W5 commands (W7b-1b and 1c). */
-  workspaceGuardedHost?: CoreWorkspaceGuardedHost;
-  /** Host port for the keyed source, composition, rename and fork lifecycles (W7b-4). */
-  sourceCompositionHost?: CoreSourceCompositionHost;
   /** `worker.pipeline.execution.*`; defaults to the desktop pipeline worker. */
   workerPipelineAdapter?: WorkerPipelineAdapter;
-  /** The code-graph build queue controls; default to main's build scheduler. */
-  workerCodeGraphAdapter?: WorkerCodeGraphHandlers;
-  /** The code-graph reads; default to main's code-graph read service. */
-  workerCodeGraphReadAdapter?: WorkerCodeGraphReadHandlers;
   /** Host port for `worker.git.branch.list`; defaults to the desktop checkouts. */
   workerGitHost?: WorkerGitBranchListHost<string>;
-  /** Host port for `worker.git.executable.get`; defaults to the desktop detection. */
-  workerGitExecutableHost?: WorkerGitExecutableHost;
-  /** Host port for `worker.git.remote.get`; defaults to the workspace records. */
-  workerGitRemoteHost?: WorkerGitRemoteHost<string>;
-  /** Host port for `worker.git.worktree.health.get`; defaults to the desktop checkouts. */
-  workerGitWorktreeHealthHost?: WorkerGitWorktreeHealthHost<DesktopHealthWorktree>;
-  /** Host port for `worker.git.diff.get`; defaults to the desktop checkouts. */
-  workerGitDiffHost?: WorkerGitDiffHost<string>;
   /** Host port for the CAN-6803 Git facts; defaults to the desktop checkouts. */
   workerGitFactsHost?: WorkerGitFactsHost<string>;
   /**
@@ -650,28 +798,16 @@ export interface CreateDesktopRuntimeOptions {
    * defaults to the desktop checkouts.
    */
   workerGitBranchWriteHost?: WorkerGitBranchWriteHost<string>;
-  /** Host port for `worker.git.fetch` and `worker.git.pull`; defaults to the desktop checkouts. */
-  workerGitSyncWriteHost?: WorkerGitSyncWriteHost<string>;
-  /** Host port for `worker.git.merge`; defaults to the desktop checkouts. */
-  workerGitMergeHost?: WorkerGitMergeHost<string>;
-  /** Host port for `core.integration.*`; defaults to the desktop GitHub connections. */
-  integrationHost?: CoreIntegrationHost;
-  /** Host port for `core.pullRequest.*`; defaults to the desktop records and GitHub handle. */
-  pullRequestHost?: CorePullRequestHost;
   /** Handler logic for `core.annotation.*`; tests may inject an isolated adapter. */
   annotationAdapter?: CoreAnnotationAdapter;
-  /** Handler logic for `core.plan.*`; tests may inject an isolated adapter. */
-  planAdapter?: CorePlanAdapter;
   /** Handler logic for `core.review.*`; tests may inject an isolated adapter. */
   reviewAdapter?: CoreReviewAdapter;
   /** Handler logic for `core.publication.*`; tests may inject an isolated adapter. */
   publicationAdapter?: CorePublicationAdapter;
-  /** Handler logic for the shared-container `core.publication.*` scope and preview; tests may inject an isolated adapter. */
-  publicationSharedContainerAdapter?: CorePublicationSharedContainerAdapter;
-  /** Handler logic for the `core.sharedContainer.*` reads; tests may inject an isolated adapter. */
-  sharedContainerAdapter?: CoreSharedContainerAdapter;
   /** Handler logic for `core.featureFlag.*`; tests may inject an isolated adapter. */
   featureFlagAdapter?: CoreFeatureFlagHandlers;
+  /** Handler logic for `core.feedback.*`; tests may inject an isolated adapter. */
+  feedbackAdapter?: DesktopDomainAdapter;
   /**
    * The operation service behind `core.operation.*`; tests may inject one
    * over an isolated ledger. The runtime closes it at shutdown.
@@ -684,7 +820,7 @@ export interface CreateDesktopRuntimeOptions {
    */
   daemonFilesRoute?: () => DaemonFilesRoute;
   /**
-   * The daemon route for file-tree IPC delete, copy and move (CAN-4730 E2-4),
+   * The daemon route for file-tree mutations and text saves,
    * used only for an operation its production selection selects, built per
    * mutation with that mutation's failure callback. It checks the runtime's
    * own mutation host before any daemon contact, and a request its capability
@@ -695,19 +831,32 @@ export interface CreateDesktopRuntimeOptions {
     onFailure: NonNullable<DaemonEntryRouteOptions['onFailure']>,
   ) => CapableDaemonEntryRoute;
   /**
-   * Whether a window's file-tree delete, copy or move may use the daemon
+   * Whether a window's file-tree mutation or text save may use the daemon
    * entry route: its trusted local caller and sender, and a registered,
    * routed worktree. Any other request stays in process, as the route would
-   * refuse it. Without it, no request is routed.
+   * refuse it. Without it, no request is routed. App Advisor's writes have no
+   * sender (`null`, CAN-9912): only their worktree is checked.
    */
   daemonFilesRouteTarget?: (input: {
     readonly scope: CanopyWorkspaceScope;
     readonly caller: CanopyCallerDescriptor;
-    readonly senderId: number;
+    readonly senderId: number | null;
   }) => boolean;
   /**
-   * Native watch and resolution dependencies for `worker.filesystem.watch`.
-   * The stream always runs in process; it is never routed to the daemon.
+   * The opt-in daemon route for file-tree IPC watches (CAN-3166). Defaults to
+   * the production watch route when `daemonEntryRoute` is wired (production
+   * main), and stays absent in harnesses that supply neither.
+   */
+  daemonWatchRoute?: () => DaemonWatchRoute;
+  /**
+   * Whether this host routes file-tree watches to the daemon; the host's
+   * DAEMON_WATCH_PLATFORMS selection by default. Unselected hosts never
+   * resolve the route, so building it cannot turn on the Files consumer.
+   */
+  daemonWatchSelected?: () => boolean;
+  /**
+   * Native watch and resolution dependencies for `worker.filesystem.watch`,
+   * used for in-process watches and when the daemon watch route falls back.
    */
   filesystemWatch?: Omit<
     WorkerFilesystemWatchAdapterOptions,
@@ -734,8 +883,22 @@ export interface CreateDesktopRuntimeOptions {
 }
 
 function defaultEntryMutationPlatform(): DesktopEntryMutationPlatform {
-  // Only win32 changes the path rules; any other host keeps POSIX's.
-  return { os: hostOperatingSystem() ?? 'linux', trash: electronTrashServices };
+  // Only win32 changes the path rules; any other host keeps POSIX's. Text
+  // saves lock under the data root that core-daemon shares.
+  return {
+    os: hostOperatingSystem() ?? 'linux',
+    trash: electronTrashServices,
+    ...sharedFileWriteLock(),
+  };
+}
+
+/** No resolvable data dir keeps a replace serialized in this process only. */
+function sharedFileWriteLock(): { fileWriteLockDirectory?: string } {
+  try {
+    return { fileWriteLockDirectory: fileWriteLockDirectory(getDataDir()) };
+  } catch {
+    return {};
+  }
 }
 
 export interface DesktopDomainAdapter {
@@ -859,7 +1022,8 @@ interface FileSearchProjectionContext {
 /** A scoped `file:read-content` request, addressed as the renderer sent it. */
 export interface DesktopFileContentRequest {
   scope: { workspaceId: string; worktreeId: string };
-  absolutePath: string;
+  /** Absent when a browser names only `file` (CAN-8398 R-a). */
+  absolutePath?: string;
   /** When set, read as addressed instead of mapping `absolutePath`. */
   file?: FileContentReadIdentity;
 }
@@ -874,6 +1038,33 @@ type FileTreeWatchHandle = CanopyStreamHandle<
   CanopyStreamItem<'worker.filesystem.watch'>,
   CanopyStreamEnd<'worker.filesystem.watch'>
 >;
+
+/**
+ * A relay hand-off's in-process handle whose close also takes it out of
+ * `tracked` explicitly, rather than relying on its stream emitting `end` on
+ * close (CAN-3166). Everything else reads through to the inner handle.
+ */
+export function untrackOnClose<
+  T extends CanopyStreamHandle<
+    CanopyStreamItem<'worker.filesystem.watch'>,
+    CanopyStreamEnd<'worker.filesystem.watch'>
+  >,
+>(tracked: Set<T>, inner: T): FileTreeWatchHandle {
+  return {
+    get requestId() {
+      return inner.requestId;
+    },
+    get openResult() {
+      return inner.openResult;
+    },
+    frames: inner.frames,
+    onFrame: (next) => inner.onFrame(next),
+    close: (): void => {
+      tracked.delete(inner);
+      inner.close();
+    },
+  };
+}
 
 interface WorkspaceProjectionContext {
   /** Trusted scoped legacy read: finish before projecting or pinning a page. */
@@ -905,6 +1096,7 @@ export interface DesktopCanopyDispatcher extends CanopyDispatcher<
   DesktopInstructionDefinitions,
   DesktopStreamDefinitions & CanopyRuntimeStreams
 > {
+  daemonChatStatePort?: ChatStateCommandPort;
   openChatEventsForLegacyIpc(
     params: CanopyStreamParams<'core.chat.events'>,
     options: CanopyStreamOptions<
@@ -926,9 +1118,15 @@ export interface DesktopCanopyDispatcher extends CanopyDispatcher<
   /** Serialized replay controls for core pipeline definition recovery (CAN-8244). */
   readonly pipelineDefinitionReplays: CorePipelineDefinitionReplayControls;
   /**
-   * Opens an in-process `worker.filesystem.watch` stream for the file-tree
-   * IPC. `attached` settles once its native handle is attached, or rejects
-   * with the original failure when the stream ends first.
+   * Whether file-tree watches go through the daemon watch route on this
+   * host: the one selection both the watch and its roots lookup follow.
+   */
+  isFileTreeWatchDaemonRouted?(): boolean;
+  /**
+   * Opens a `worker.filesystem.watch` stream for the file-tree IPC, routed
+   * through the daemon watch route when selected and eligible, or in process
+   * otherwise. `attached` settles once attached, or rejects with the original
+   * failure when the stream ends first.
    */
   openFileTreeWatchForLegacyIpc(
     params: WorkerFilesystemWatchParams,
@@ -938,7 +1136,13 @@ export interface DesktopCanopyDispatcher extends CanopyDispatcher<
         CanopyStreamEnd<'worker.filesystem.watch'>
       >
     >,
-  ): Promise<{ handle: FileTreeWatchHandle; attached: Promise<void> }>;
+    route?: DaemonFilesRouteRequest,
+  ): Promise<{
+    handle: FileTreeWatchHandle;
+    attached: Promise<void>;
+    /** Per-root route state, including open-time fallback and later hand-off. */
+    isDaemonRouted?: () => boolean;
+  }>;
   /**
    * Opens an in-process `gitHead` watch stream for main's branch observer,
    * with the same `attached` contract as the file-tree projection.
@@ -984,6 +1188,8 @@ export interface DesktopCanopyDispatcher extends CanopyDispatcher<
   readonly scriptRuns: CoreScriptRuns;
   /** Helper model calls (CAN-4122): each a core.helper.run operation whose worker.agent.helper.run dispatch runs on the local worker. */
   readonly helperRuns: CoreHelperRuns;
+  /** Structured helper model calls (CAN-9909): policy pre-flight, routing and audit, then a core.helper.run whose worker runs the staged request. */
+  readonly structuredHelpers: StructuredHelperService;
   /** Provider sign-in attempts (CAN-5070): each a core.signIn.run operation whose worker.agent.signIn.run dispatch runs on the local worker. */
   readonly signInRuns: CoreSignInRuns;
   /** Catalog materialization (CAN-4123): the core resolves a chat's selection and the local worker materializes it under an immutable id. */
@@ -1121,6 +1327,8 @@ export interface DesktopCanopyDispatcher extends CanopyDispatcher<
     request: FileIndexRequest,
     options: CanopyQueryOptions,
     route?: DaemonFilesRouteRequest,
+    /** Home's child repo scope: only that root, capped as the only one. */
+    repoId?: string,
   ): Promise<FileIndexResponse>;
   /**
    * `file-reference:resolve` over `worker.filesystem.link.resolve`. Every
@@ -1173,7 +1381,7 @@ export interface DesktopCanopyDispatcher extends CanopyDispatcher<
   deleteFileTreeEntryForLegacyIpc(
     request: Extract<FileTreeMutationRequest, { operation: 'delete' }>,
     options: { caller: CanopyCallerDescriptor },
-    route?: DaemonFilesRouteRequest,
+    route?: DaemonEntryRouteRequest,
   ): Promise<FileTreeMutationResponse>;
   /**
    * A `file-tree:mutate` copy or move over `worker.filesystem.entry.copy` or
@@ -1182,7 +1390,7 @@ export interface DesktopCanopyDispatcher extends CanopyDispatcher<
   transferFileTreeEntryForLegacyIpc(
     request: Extract<FileTreeMutationRequest, { operation: 'copy' | 'move' }>,
     options: { caller: CanopyCallerDescriptor },
-    route?: DaemonFilesRouteRequest,
+    route?: DaemonEntryRouteRequest,
   ): Promise<FileTreeMutationResponse>;
   /**
    * A `file-tree:mutate` create over `worker.filesystem.directory.create` and
@@ -1194,6 +1402,7 @@ export interface DesktopCanopyDispatcher extends CanopyDispatcher<
       { operation: 'create-file' | 'create-directory' }
     >,
     options: { caller: CanopyCallerDescriptor },
+    route?: DaemonEntryRouteRequest,
   ): Promise<FileTreeMutationResponse>;
   /**
    * A `file:save-content` text save over `worker.filesystem.file.write`;
@@ -1202,7 +1411,8 @@ export interface DesktopCanopyDispatcher extends CanopyDispatcher<
   saveTextFileForLegacyIpc(
     save: LegacyTextFileSave,
     options: { caller: CanopyCallerDescriptor },
-  ): Promise<'written' | 'unrouted'>;
+    route?: DaemonFilesRouteRequest,
+  ): Promise<LegacyTextFileSaveResult>;
 }
 
 let activeDesktopRuntime: DesktopCanopyDispatcher | null = null;
@@ -1251,7 +1461,7 @@ export function createDesktopRuntime(
     legacyResult?: WorktreeSummaryData | null;
   }>();
   const chatLocateAdapter = createCoreChatLocateAdapter(
-    options.chatLocateHost ?? createDesktopChatLocateHost(),
+    createDesktopChatLocateHost(),
   );
   const chatEventReplay = createChatEventReplayLog(
     options.getChatStatePort ?? ((): ChatStateCommandPort | null => null),
@@ -1263,15 +1473,57 @@ export function createDesktopRuntime(
     const port = options.getChatStatePort?.() ?? null;
     return port && guardWorkflowChatStatePort(port);
   };
-  const chatStateAdapter = createCoreChatStateAdapter(
-    getGuardedChatStatePort,
-    {
-      captureState: (result): void => {
-        const context = chatProjectionContext.getStore();
-        if (context) context.legacyResult = result;
-      },
+  const chatStateReadRoute = resolveChatStateReadRoute(
+    options.chatStateReadRoute,
+  );
+  // Created before chatStateAdapter so transcript in-process handlers can be
+  // passed to routeChatStateQueries without a lazy reference.
+  const chatReadProjectionContext =
+    new AsyncLocalStorage<ChatReadProjectionContext>();
+  const captureToolOutput = (result: ChatToolOutputResponse): void => {
+    const context = chatReadProjectionContext.getStore();
+    if (context) context.legacyResult = result;
+  };
+  const chatAdapter = createCoreChatReadAdapter(options.chatServices, {
+    requestId: (): string | undefined =>
+      chatReadProjectionContext.getStore()?.requestId,
+    page: (result): void => {
+      const context = chatReadProjectionContext.getStore();
+      if (context) context.legacyResult = result;
     },
-    chatEventReplay,
+    search: (result): void => {
+      const context = chatReadProjectionContext.getStore();
+      if (context) context.legacyResult = result;
+    },
+    toolOutput: captureToolOutput,
+    toolOutputPending: (read): void => {
+      const context = chatReadProjectionContext.getStore();
+      if (context) context.toolOutputRead = read;
+    },
+    blocks: (result): void => {
+      const context = chatReadProjectionContext.getStore();
+      if (context) context.legacyResult = result;
+    },
+  });
+  const chatStateAdapter = routeChatStateQueries(
+    {
+      ...createCoreChatStateAdapter(
+        getGuardedChatStatePort,
+        {
+          captureState: (result): void => {
+            const context = chatProjectionContext.getStore();
+            if (context) context.legacyResult = result;
+          },
+        },
+        chatEventReplay,
+      ),
+      'core.chat.transcript.search': chatAdapter['core.chat.transcript.search'],
+      'core.chat.transcript.page': chatAdapter['core.chat.transcript.page'],
+      'core.chat.transcript.blocks.page':
+        chatAdapter['core.chat.transcript.blocks.page'],
+    },
+    runWithWorkflowScopeAccess,
+    options.chatStateReadRoute,
   );
   const workspaceProjectionContext =
     new AsyncLocalStorage<WorkspaceProjectionContext>();
@@ -1315,42 +1567,42 @@ export function createDesktopRuntime(
   );
   // CAN-8809: canonical list and get read from the daemon where selected; a
   // legacy projection reads in process, where its captures are made.
+  // CAN-9912: canonical worktree list and get follow the same daemon route.
   Object.assign(
     workspaceAdapter,
     daemonWorkspaceReads(
       workspaceAdapter,
       () => workspaceProjectionContext.getStore() !== undefined,
     ),
+    daemonWorktreeReads(
+      workspaceAdapter,
+      () => workspaceProjectionContext.getStore() !== undefined,
+    ),
   );
-  const chatReadProjectionContext =
-    new AsyncLocalStorage<ChatReadProjectionContext>();
   const chatDirectoryAdapter = createCoreChatDirectoryAdapter(
     options.chatDirectoryHost,
   );
-  const chatAdapter = createCoreChatReadAdapter(options.chatServices, {
-    requestId: (): string | undefined =>
-      chatReadProjectionContext.getStore()?.requestId,
-    page: (result): void => {
-      const context = chatReadProjectionContext.getStore();
-      if (context) context.legacyResult = result;
+  const chatContentAdapter = routeChatContentQueries(
+    {
+      'core.chat.content.read': chatAdapter['core.chat.content.read'],
+      'core.chat.toolOutput.read': chatAdapter['core.chat.toolOutput.read'],
+      'core.chat.visual.read': chatAdapter['core.chat.visual.read'],
+      'core.chat.directory.list': (params, context) => {
+        // CAN-8244 phase 01f1: checked before the read and again before its
+        // result is returned, like every guarded chat read.
+        const { workspaceId, worktreeId } = params.scope;
+        return runWithWorkflowScopeAccess(
+          { projectId: workspaceId, worktreeId },
+          () =>
+            chatDirectoryAdapter['core.chat.directory.list'](params, context),
+        );
+      },
+      'core.chat.send.receipt': chatAdapter['core.chat.send.receipt'],
     },
-    search: (result): void => {
-      const context = chatReadProjectionContext.getStore();
-      if (context) context.legacyResult = result;
-    },
-    toolOutput: (result): void => {
-      const context = chatReadProjectionContext.getStore();
-      if (context) context.legacyResult = result;
-    },
-    toolOutputPending: (read): void => {
-      const context = chatReadProjectionContext.getStore();
-      if (context) context.toolOutputRead = read;
-    },
-    blocks: (result): void => {
-      const context = chatReadProjectionContext.getStore();
-      if (context) context.legacyResult = result;
-    },
-  });
+    runWithWorkflowScopeAccess,
+    options.chatContentReadRoute,
+    { toolOutput: captureToolOutput },
+  );
   // Frames reach the legacy consumer in emit order, so captures form a FIFO.
   const legacyEvents: Array<{
     event: ChatStateChangedEvent;
@@ -1373,6 +1625,7 @@ export function createDesktopRuntime(
       };
     },
     chatEventReplay,
+    createChatEventsRoute(options.chatEventsRoute),
   );
   const adapter = createWorkerFilesystemAdapter(
     options.services ?? { listFileTreeRoots, listFileTreeDirectory },
@@ -1417,11 +1670,7 @@ export function createDesktopRuntime(
   const fileSearchServices: WorkerFilesystemSearchServices =
     options.fileSearchServices ?? DEFAULT_FILE_SEARCH_SERVICES;
   // Paused walks behind this dispatcher's `worker.filesystem.search` cursors.
-  const searchEngine = createFilesystemSearchEngine(
-    options.fileSearchMaxOpenWalks === undefined
-      ? {}
-      : { maxOpenWalks: options.fileSearchMaxOpenWalks },
-  );
+  const searchEngine = createFilesystemSearchEngine({});
   const searchAdapter = createWorkerFilesystemSearchAdapter({
     engine: searchEngine,
     services: fileSearchServices,
@@ -1451,6 +1700,14 @@ export function createDesktopRuntime(
   const entryMutationHost = createDesktopEntryMutationHost(
     options.platform ?? defaultEntryMutationPlatform(),
   );
+  const entryRouting = <Result>(
+    direct: () => Promise<Result>,
+  ): DaemonEntryRouting<Result> => ({
+    entryRoute: options.daemonEntryRoute,
+    routeTarget: options.daemonFilesRouteTarget,
+    host: entryMutationHost,
+    direct,
+  });
   const mutationAdapter = createWorkerFilesystemMutationAdapter(
     entryMutationHost,
     options.entryDeleteIo,
@@ -1469,30 +1726,30 @@ export function createDesktopRuntime(
       throw error;
     }
   };
+  // CAN-9199 B2-B: served by the daemon chat host only.
+  const chatSessionOwners = routeChatSessionOperations();
   const builtInHandlers: Partial<CanopyQueryHandlerMap<CanopyHandlerContext>> =
     {
       ...chatStateAdapter,
-      'core.chat.send.receipt': chatAdapter['core.chat.send.receipt'],
-      'core.chat.transcript.page': chatAdapter['core.chat.transcript.page'],
-      'core.chat.transcript.search': chatAdapter['core.chat.transcript.search'],
-      'core.chat.toolOutput.read': chatAdapter['core.chat.toolOutput.read'],
-      'core.chat.content.read': chatAdapter['core.chat.content.read'],
-      'core.chat.transcript.blocks.page':
-        chatAdapter['core.chat.transcript.blocks.page'],
-      'core.chat.visual.read': chatAdapter['core.chat.visual.read'],
-      'core.chat.attachmentPreview.read':
+      ...chatSessionOwners.queries,
+      ...chatContentAdapter,
+      'core.chat.attachmentPreview.read': routeChatAttachmentPreviewQuery(
         chatAdapter['core.chat.attachmentPreview.read'],
+        runWithWorkflowScopeAccess,
+        options.chatServices?.screenAttachmentPreview ??
+          desktopScreenAttachmentPreview,
+        options.chatAttachmentPreviewRoute,
+        // CAN-9199: sealed workflow attachments stay with main's store.
+        ({ workspaceId, worktreeId }) =>
+          isWorkflowChatScope(workspaceId, worktreeId),
+      ),
       'core.chat.locate': chatLocateAdapter['core.chat.locate'],
-      'core.chat.directory.list': async (params, context) => {
-        // CAN-8244 phase 01f1: checked before the read and again before its
-        // result is returned, like every guarded chat read.
-        const { workspaceId, worktreeId } = params.scope;
-        return runWithWorkflowScopeAccess(
-          { projectId: workspaceId, worktreeId },
-          () =>
-            chatDirectoryAdapter['core.chat.directory.list'](params, context),
-        );
-      },
+      // CAN-9199 S39: served by the daemon chat host only.
+      // CAN-9199 B2-A: served by the daemon chat host only.
+      'core.chat.queue.snapshot.get': routeChatQueueSnapshotQuery(),
+      'core.chat.archive.get': routeChatArchiveGetQuery(
+        options.chatStateReadRoute,
+      ),
       'worker.filesystem.roots.list': (params, context) => {
         const direct = (): Promise<WorkerFilesystemRootsListResult> =>
           translateAdapterCall(() =>
@@ -1575,33 +1832,66 @@ export function createDesktopRuntime(
       },
     };
 
-  const ledgerService = options.ledgerService ?? getDesktopLedgerService();
+  const ledgerService = getDesktopLedgerService();
   const chatCommandKeys = new ChatCommandKeyFingerprints();
   const commandAdapter = createCoreChatCommandAdapter(
     getChatStateCommandPort,
-    options.chatSettingsHost === undefined
-      ? undefined
-      : (): CoreChatSettingsHost | null => options.chatSettingsHost ?? null,
+    undefined,
     chatCommandKeys,
   );
+  // Archive bookkeeping (CAN-4113 D4) runs in core-runtime over the desktop's
+  // steps, loaded on first use, its workflow scope check, agent-secret vault
+  // and main log.
   const chatCommandsWithEffects = withChatArchiveEffects(
     commandAdapter,
     getChatStateCommandPort,
     options.chatArchiveEffects === undefined
-      ? createDesktopChatArchiveEffects()
+      ? createChatArchiveEffects({
+          loadBookkeeping: () => import('../lib/chat-archive-bookkeeping'),
+          logError: logMainProcessError,
+        })
       : options.chatArchiveEffects,
+    {
+      isWorkflowChatScope,
+      revokeClosedChatSecrets,
+      logError: logMainProcessError,
+    },
+  );
+  // CAN-9199 S28: create and update follow the daemon chat lifecycle route
+  // for the commands the daemon serves whole; the rest stay in process. Both
+  // sides bind the same command keys, and a daemon-routed legacy command is
+  // never committed through the in-process port.
+  const chatLifecycleRoute: ChatLifecycleRouteOptions = {
+    ...options.chatLifecycleRoute,
+    fingerprints: chatCommandKeys,
+  };
+  setChatLifecycleDaemonProbe(chatLifecycleRoutesToDaemon(chatLifecycleRoute));
+  const chatLifecycle = routeChatLifecycleInstructions(
+    {
+      'core.chat.archive': (params) =>
+        chatCommandsWithEffects.instructions['core.chat.archive'](params),
+      'core.chat.fork': (params) =>
+        chatCommandsWithEffects.instructions['core.chat.fork'](params),
+      'core.chat.create': (params) =>
+        chatCommandsWithEffects.instructions['core.chat.create'](params),
+      'core.chat.update': (params) =>
+        chatCommandsWithEffects.instructions['core.chat.update'](params),
+    },
+    runWithWorkflowScopeAccess,
+    chatLifecycleRoute,
   );
   const chatCommandsAdapter = {
     instructions: {
       ...chatCommandsWithEffects.instructions,
+      'core.chat.archive': chatLifecycle['core.chat.archive'],
+      'core.chat.fork': chatLifecycle['core.chat.fork'],
+      'core.chat.create': chatLifecycle['core.chat.create'],
       'core.chat.update': (
         params: unknown,
         context: CanopyHandlerContext,
-      ): ReturnType<
-        (typeof chatCommandsWithEffects.instructions)['core.chat.update']
-      > => {
+      ): ReturnType<(typeof chatLifecycle)['core.chat.update']> => {
         assertAutoArchivePatchOnly(context.caller, params);
-        return chatCommandsWithEffects.instructions['core.chat.update'](params);
+        return chatLifecycle['core.chat.update'](params, context);
       },
     },
   };
@@ -1611,27 +1901,36 @@ export function createDesktopRuntime(
     guardWorkflowChatStatePort(
       options.chatCommandPort ?? getChatStateService(),
     );
-  const chatTransferAdapter = createCoreChatTransferAdapter(
-    options.chatTransferHost,
+  const chatTransferAdapter = createCoreChatTransferAdapter();
+  // CAN-9199 B2-A: Run now, input delivery and question answers follow the
+  // agent host route too.
+  const messageAdapter = wrapAdapterWithDaemonLiveTurnRoute(
+    wrapChatMessageAdapterWithDaemonMessagingRoute(
+      wrapChatMessageAdapterWithDaemonQueueRoute(
+        createCoreChatMessageAdapter(guardedChatPort, chatCommandKeys),
+        runWithWorkflowScopeAccess,
+        options.chatQueueRoute,
+      ),
+      runWithWorkflowScopeAccess,
+      options.chatMessagingRoute,
+    ),
+    runWithWorkflowScopeAccess,
   );
-  const messageAdapter = createCoreChatMessageAdapter(
-    guardedChatPort,
-    chatCommandKeys,
-  );
-  const inputDeliveryAdapter = createCoreChatInputDeliveryAdapter(
-    guardedChatPort,
-    chatCommandKeys,
+  const inputDeliveryAdapter = wrapAdapterWithDaemonLiveTurnRoute(
+    createCoreChatInputDeliveryAdapter(guardedChatPort, chatCommandKeys),
+    runWithWorkflowScopeAccess,
   );
   const ledgerAdapter: DesktopDomainAdapter = {
     queries: createCoreLedgerQueryHandlers(ledgerService),
     instructions: createCoreLedgerInstructionHandlers(ledgerService),
   };
+  // CAN-10120: live-share viewers' chat reads (main-op ratchet exception).
+  const liveShareTranscriptAdapter = createCoreLiveShareTranscriptAdapter(
+    getDesktopCanopyRuntime,
+  );
   const costAdapter = createCoreCostAdapter(
-    options.costService ??
-      (async (): Promise<CostService> => {
-        const serviceModule = await import('../cost-index/service');
-        return serviceModule.getDesktopCostService();
-      }),
+    async (): Promise<CostService> =>
+      (await import('../cost-index/service')).getDesktopCostService(),
   );
   const botsAdapter = createCoreBotsAdapter(options.botsHost, [
     async (bot): Promise<void> => {
@@ -1649,8 +1948,8 @@ export function createDesktopRuntime(
   ]);
   const workEntryAdapter = createCoreWorkEntryAdapter();
   const sidebarGroupAdapter = createCoreSidebarGroupAdapter();
-  const summaryAdapter = createCoreSummaryAdapter(
-    options.summaryAdapterHost ?? DESKTOP_SUMMARY_ADAPTER_HOST,
+  const rawSummaryAdapter = createCoreSummaryAdapter(
+    DESKTOP_SUMMARY_ADAPTER_HOST,
     {
       schedule: () => summarySchedule,
       captureLegacy: (summary): void => {
@@ -1659,16 +1958,26 @@ export function createDesktopRuntime(
       },
     },
   );
-  const coreSearchAdapter = createCoreSearchAdapter(
-    options.searchIndex ??
-      (async (): Promise<CoreSearchIndex> => {
-        const { getChatSearchService } = await import('../chat-search/service');
-        const service = getChatSearchService();
-        // Not awaited, as the palette catalog does: a query reads the current
-        // index while the scan fills it, and indexRevision advances with it.
-        service.ensureInitialScan();
-        return service;
-      }),
+  // CAN-9912: canonical core.summary.get reads from the daemon where selected
+  // when no local regeneration is pending and no legacy capture is active.
+  const summaryAdapter = withDaemonWorktreeSummaryRead(rawSummaryAdapter, {
+    isPending: (scope) => summarySchedule.isPending(scope),
+    inLegacyProjection: () => summaryProjectionContext.getStore() !== undefined,
+  });
+  const coreSearchAdapter = routeCoreSearchQueries(
+    createCoreSearchAdapter(
+      options.searchIndex ??
+        (async (): Promise<CoreSearchIndex> => {
+          const { getChatSearchService } =
+            await import('../chat-search/service');
+          const service = getChatSearchService();
+          // Not awaited, as the palette catalog does: a query reads the current
+          // index while the scan fills it, and indexRevision advances with it.
+          service.ensureInitialScan();
+          return service;
+        }),
+    ),
+    options.searchReadRoute,
   );
   const injectedUpdateHost = options.updateHost;
   const updateAdapter = createCoreUpdateAdapter(
@@ -1683,14 +1992,9 @@ export function createDesktopRuntime(
       : undefined,
   );
   const injectedVoiceHost = options.voiceHost;
-  const injectedVoiceConversationHost = options.voiceConversationHost;
   const voiceAdapter = createCoreVoiceAdapter(
     injectedVoiceHost
       ? (): Promise<CoreDictationHost> => Promise.resolve(injectedVoiceHost)
-      : undefined,
-    injectedVoiceConversationHost
-      ? (): Promise<CoreVoiceConversationHost> =>
-          Promise.resolve(injectedVoiceConversationHost)
       : undefined,
   );
   const workspaceInstructionsAdapter = createCoreWorkspaceInstructionsAdapter(
@@ -1703,52 +2007,33 @@ export function createDesktopRuntime(
   const initiatedWorkSourceAdapter = createCoreInitiatedWorkSourceAdapter(
     options.hookSourceHost,
   );
+  const initiatedWorkHookRunAdapter = createCoreInitiatedWorkHookRunAdapter();
   const executionAdapter = createCoreExecutionAdapter();
-  const terminalSettingsAdapter = createCoreTerminalSettingsAdapter(
-    options.terminalSettingsStore,
-  );
+  const terminalSettingsAdapter = createCoreTerminalSettingsAdapter();
   const localSandboxAdapter = createCoreLocalSandboxAdapter(
     hostOperatingSystem(),
     options.localSandbox,
   );
-  const configAdapter = createCoreConfigAdapter(options.configHost);
-  const memoryStoreAdapter = createCoreMemoryAdapter(options.memoryHost);
-  const memoryChatsAdapter = createCoreMemoryChatsAdapter(
-    options.memoryChatsHost,
-  );
+  const configAdapter = createCoreConfigAdapter();
+  const memoryStoreAdapter = createCoreMemoryAdapter();
+  const memoryChatsAdapter = createCoreMemoryChatsAdapter();
   const memoryAdapter: DesktopDomainAdapter = {
     ...memoryStoreAdapter,
     queries: { ...memoryStoreAdapter.queries, ...memoryChatsAdapter.queries },
   };
-  const memoryMaintenanceAdapter = createCoreMemoryMaintenanceAdapter(
-    options.memoryMaintenanceHost,
-  );
+  const memoryMaintenanceAdapter = createCoreMemoryMaintenanceAdapter();
   const archiveAdapter = createCoreArchiveAdapter(options.archiveHost);
   const worktreeRecoveryAdapter = createCoreWorktreeRecoveryAdapter();
   const worktreeSetupAdapter = createCoreWorktreeSetupAdapter();
   const watcherAdapter = createCoreWatcherAdapter(options.watcherHost);
-  const managedDelegationAdapter = createCoreManagedDelegationAdapter(
-    options.managedDelegationHost,
-  );
-  const deferredToolsAdapter = createCoreDeferredToolsAdapter(
-    options.deferredToolsHost,
-  );
-  const visualStageAdapter = createCoreChatVisualStageAdapter(
-    options.visualStageHost,
-  );
-  const visualRenderAdapter = createWorkerVisualAdapter(
-    options.visualRenderHost,
-  );
+  const managedDelegationAdapter = createCoreManagedDelegationAdapter();
+  const deferredToolsAdapter = createCoreDeferredToolsAdapter();
+  const visualStageAdapter = createCoreChatVisualStageAdapter();
+  const visualRenderAdapter = createWorkerVisualAdapter();
   const sharedArtifactSourceAdapter = createWorkerSharedArtifactAdapter(
     options.sharedArtifactSourceHost,
   );
-  const observabilityReadModel = options.observabilityReadModel;
-  const observabilityAdapter = createCoreObservabilityAdapter(
-    observabilityReadModel
-      ? (): Promise<ObservabilityReadModel> =>
-          Promise.resolve(observabilityReadModel)
-      : undefined,
-  );
+  const observabilityAdapter = createCoreObservabilityAdapter();
   const sharedMultiRepoAdapter = createCoreSharedMultiRepoHandlers(
     options.sharedMultiRepoHost ?? {
       load: async (): Promise<SharedMultiRepoCoordinator> =>
@@ -1757,19 +2042,14 @@ export function createDesktopRuntime(
         ).desktopSharedMultiRepoHost.load(),
     },
   );
-  const repoRulesAdapter = createCoreWorkspaceRepoRulesAdapter(
-    options.repoRulesHost,
-  );
   const pipelineDefinitionAdapter = createCorePipelineDefinitionAdapter(
     options.pipelineDefinitionHost,
   );
   const workerPipelineAdapter =
     options.workerPipelineAdapter ?? createWorkerPipelineAdapter();
   const pipelineHostRequests = workerPipelineAdapter.hostRequests;
-  const workerCodeGraphAdapter =
-    options.workerCodeGraphAdapter ?? createWorkerCodeGraphAdapter();
-  const workerCodeGraphReadAdapter =
-    options.workerCodeGraphReadAdapter ?? createWorkerCodeGraphReadAdapter();
+  const workerCodeGraphAdapter = createWorkerCodeGraphAdapter();
+  const workerCodeGraphReadAdapter = createWorkerCodeGraphReadAdapter();
   const scriptDefinitionsAdapter = createCoreScriptDefinitionsAdapter(
     options.scriptDefinitionsHost,
   );
@@ -1780,31 +2060,31 @@ export function createDesktopRuntime(
   } = {
     current: null,
   };
-  const workerAgentAdapter =
-    options.workerAgentAdapter ??
-    createWorkerAgentAdapter({
-      sinkFor: (id) => chatTurnRunsRef.current?.sinkFor(id) ?? null,
-    });
-  const workerCatalogAdapter = createWorkerCatalogAdapter(
-    options.workerCatalogHost,
-  );
+  // Composed with helperRuns below; the worker reads it at dispatch.
+  const structuredHelperHostRef: { current: StructuredHelperHost | null } = {
+    current: null,
+  };
+  const workerAgentAdapter = createWorkerAgentAdapter({
+    sinkFor: (id) => chatTurnRunsRef.current?.sinkFor(id) ?? null,
+    loadHelpers: async (): Promise<HelperExecutionWorker> => {
+      const host = structuredHelperHostRef.current;
+      if (host) return host.worker;
+      return (await import('../helper-runs/helper-worker-host'))
+        .desktopHelperWorker;
+    },
+  });
+  const workerCatalogAdapter = createWorkerCatalogAdapter();
   const workerScriptHandlers: DesktopDomainAdapter = {
     queries: workerScriptAdapter.queries,
     instructions: workerScriptAdapter.instructions,
   };
-  const workspaceMetadataAdapter = createCoreWorkspaceMetadataAdapter(
-    options.workspaceMetadataHost,
-  );
-  const workspaceLifecycleAdapter = createCoreWorkspaceLifecycleAdapter(
-    options.workspaceLifecycleHost,
-  );
-  const workspaceGuardedAdapter = createCoreWorkspaceGuardedAdapter(
-    options.workspaceGuardedHost,
-  );
+  const workspaceMetadataAdapter = createCoreWorkspaceMetadataAdapter();
+  const workspaceLifecycleAdapter = createCoreWorkspaceLifecycleAdapter();
+  const workspaceGuardedAdapter = createCoreWorkspaceGuardedAdapter();
   // A wire lifecycle's Git effect dispatches on this runtime, once built.
   const lifecycleEffects: { dispatcher?: DesktopCanopyDispatcher } = {};
   const sourceCompositionAdapter = createCoreSourceCompositionAdapter(
-    options.sourceCompositionHost,
+    undefined,
     () => {
       if (!lifecycleEffects.dispatcher)
         throw new Error('Desktop Canopy runtime is unavailable.');
@@ -1813,62 +2093,49 @@ export function createDesktopRuntime(
   );
   const workerGitAdapter = createWorkerGitAdapter(
     options.workerGitHost,
-    options.workerGitExecutableHost,
-    options.workerGitRemoteHost,
-    options.workerGitWorktreeHealthHost,
-    options.workerGitDiffHost,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
     options.workerGitBranchWriteHost,
     options.workerGitFactsHost,
   );
   const workerGitLocalMutationAdapter: DesktopDomainAdapter = {
     instructions: {
-      ...createWorkerGitLocalMutationAdapter(),
       ...createWorkerGitRepositoryCreationAdapter(),
       ...createDesktopWorktreeGitAdapter(),
     },
   };
   const workerGitMergeAdapter: DesktopDomainAdapter = {
-    instructions: createWorkerGitMergeAdapter(options.workerGitMergeHost),
+    instructions: createWorkerGitMergeAdapter(),
   };
   const workerGitSyncAdapter: DesktopDomainAdapter = {
     instructions: {
-      ...createWorkerGitSyncWriteAdapter(options.workerGitSyncWriteHost),
+      ...createWorkerGitSyncWriteAdapter(),
       ...createWorkerGitCommitPushAdapter(),
     },
   };
-  const integrationAdapter = createCoreIntegrationAdapter(
-    options.integrationHost,
-  );
+  const integrationAdapter = createCoreIntegrationAdapter();
   const mcpAccountAdapter = createCoreMcpAccountAdapter({
     accountEnabled: accountMcpConnectionsAvailable,
   });
-  const pullRequestAdapter = routePullRequestReadsToDaemon(
-    createCorePullRequestAdapter(options.pullRequestHost),
+  const suggestedBotsAdapter = createCoreSuggestedBotsAdapter();
+  const pullRequestAdapter = routePullRequestLifecycleWritesToDaemon(
+    routePullRequestReadsToDaemon(createCorePullRequestAdapter()),
   );
   const annotationAdapter =
     options.annotationAdapter ??
     createCoreAnnotationAdapter({ publish: publishFileAnnotationsUpdated });
-  const planAdapter = options.planAdapter ?? createCorePlanAdapter();
+  const planAdapter = createCorePlanAdapter();
   const reviewAdapter = options.reviewAdapter ?? createCoreReviewAdapter();
   const publicationAdapter =
     options.publicationAdapter ?? createCorePublicationAdapter();
-  const publicationSharedContainerAdapter =
-    options.publicationSharedContainerAdapter ??
-    createCorePublicationSharedContainerAdapter();
-  const sharedContainerAdapter =
-    options.sharedContainerAdapter ?? createCoreSharedContainerAdapter();
   const featureFlagAdapter =
     options.featureFlagAdapter ?? createCoreFeatureFlagAdapter();
+  const feedbackAdapter =
+    options.feedbackAdapter ?? createCoreFeedbackAdapter();
   const operationAdapter =
-    options.operationAdapter ??
-    (DAEMON_OPERATION_LEDGER_PLATFORMS[hostPlatformOperatingSystem()]
-      ? createDaemonCoreOperationAdapter({
-          ownerClient: getDaemonPipelineOwnerClient,
-          replaceConnection: replaceDaemonOwnerConnection,
-        })
-      : createCoreOperationAdapter({
-          ledgerPath: () => operationLedgerPath(getDataDir()),
-        }));
+    options.operationAdapter ?? requireDaemonOperationAdapter();
   let catalogDispatcher: DesktopCanopyDispatcher | null = null;
   const catalogAdapter = createCoreCatalogAdapter({
     operations: operationAdapter.service,
@@ -1885,8 +2152,26 @@ export function createDesktopRuntime(
           )
         : Promise.reject(canopyUnavailableError()),
   });
+  const routedOperationReads = options.operationAdapter
+    ? null
+    : daemonOperationReads({
+        get: operationAdapter.queries['core.operation.get'],
+        events: operationAdapter.streams['core.operation.events'],
+      });
+  const operationQueries = routedOperationReads
+    ? {
+        ...operationAdapter.queries,
+        'core.operation.get': routedOperationReads.get,
+      }
+    : operationAdapter.queries;
+  const operationStreams = routedOperationReads
+    ? {
+        ...operationAdapter.streams,
+        'core.operation.events': routedOperationReads.events,
+      }
+    : operationAdapter.streams;
   const operationQueriesAndInstructions: DesktopDomainAdapter = {
-    queries: operationAdapter.queries,
+    queries: operationQueries,
     instructions: operationAdapter.instructions,
   };
   const defaultChatScopesForChat = async (
@@ -1927,38 +2212,51 @@ export function createDesktopRuntime(
   const defaultChatState = (
     scope: ChatCancelRequest,
   ): Promise<ChatStateSnapshot> => guardedChatPort().getState(scope);
+  const inProcessTurnCancel = createCoreChatTurnAdapter({
+    scopesForChat: defaultChatScopesForChat,
+    getState: defaultChatState,
+    stop: stopChatTurnExactly,
+  })['core.chat.turn.cancel'];
   const turnAdapter: DesktopDomainAdapter = {
-    instructions: createCoreChatTurnAdapter(
-      options.turnCancelHost ?? {
-        scopesForChat: defaultChatScopesForChat,
-        getState: defaultChatState,
-        stop: stopChatTurnExactly,
-      },
-    ),
+    // CAN-9199 S32a: an idle or archived chat's Stop follows the agent host
+    // route; a Stop of a turn main runs stays in process.
+    instructions: {
+      'core.chat.turn.cancel': routeChatTurnCancel(inProcessTurnCancel),
+      // CAN-9199 B2-A: served by the daemon chat host only.
+      'core.chat.turn.resume': routeChatTurnResumeInstruction(),
+      // CAN-9199 B2-B: served by the daemon chat host only.
+      ...chatSessionOwners.instructions,
+      // CAN-9199 B3-E: served by the daemon chat host only.
+      'core.chat.resetToPoint': routeChatResetToPoint(
+        options.chatLifecycleRoute,
+      ),
+    },
   };
-  const questionAdapter: DesktopDomainAdapter = {
-    instructions: createCoreChatQuestionAdapter(
-      options.questionHost ?? {
-        scopesForChat: defaultChatScopesForChat,
-        getState: defaultChatState,
-        liveScope: (questionId) => {
-          const live = getDesktopChatWaits().scopeOf(questionId);
-          return live
-            ? {
-                projectId: live.workspaceId,
-                worktreeId: live.worktreeId,
-                chatId: live.chatId,
-              }
-            : null;
-        },
-        respond: (request) =>
-          respondToChatQuestion({
-            ...request,
-            port: guardedChatPort(),
-          }),
+  const questionAdapter: DesktopDomainAdapter =
+    wrapAdapterWithDaemonLiveTurnRoute(
+      {
+        instructions: createCoreChatQuestionAdapter({
+          scopesForChat: defaultChatScopesForChat,
+          getState: defaultChatState,
+          liveScope: (questionId) => {
+            const live = getDesktopChatWaits().scopeOf(questionId);
+            return live
+              ? {
+                  projectId: live.workspaceId,
+                  worktreeId: live.worktreeId,
+                  chatId: live.chatId,
+                }
+              : null;
+          },
+          respond: (request) =>
+            respondToChatQuestion({
+              ...request,
+              port: guardedChatPort(),
+            }),
+        }),
       },
-    ),
-  };
+      runWithWorkflowScopeAccess,
+    );
   const adapters: DesktopDomainAdapter[] = [
     chatCommandsAdapter,
     turnAdapter,
@@ -1976,6 +2274,7 @@ export function createDesktopRuntime(
       instructions: updateAdapter.instructions,
     },
     { queries: featureFlagAdapter.queries },
+    feedbackAdapter,
     dictationAdapter,
     voiceAdapter,
     summaryAdapter,
@@ -1998,9 +2297,12 @@ export function createDesktopRuntime(
     workspaceInstructionsAdapter,
     workspaceItemsAdapter,
     initiatedWorkSourceAdapter,
+    {
+      queries: initiatedWorkHookRunAdapter.queries,
+      instructions: initiatedWorkHookRunAdapter.instructions,
+    },
     { queries: executionAdapter.queries },
     { queries: observabilityAdapter.queries },
-    repoRulesAdapter,
     pipelineDefinitionAdapter,
     sharedMultiRepoAdapter,
     scriptDefinitionsAdapter,
@@ -2013,6 +2315,7 @@ export function createDesktopRuntime(
     workerGitLocalMutationAdapter,
     integrationAdapter,
     mcpAccountAdapter,
+    suggestedBotsAdapter,
     pullRequestAdapter,
     workerPipelineAdapter,
     workerCodeGraphAdapter,
@@ -2021,8 +2324,6 @@ export function createDesktopRuntime(
     planAdapter,
     reviewAdapter,
     publicationAdapter,
-    publicationSharedContainerAdapter,
-    sharedContainerAdapter,
     operationQueriesAndInstructions,
     ...(options.adapters ?? []),
   ];
@@ -2031,12 +2332,27 @@ export function createDesktopRuntime(
     {
       ...builtInHandlers,
       ...workspaceAdapter,
+      ...pipelineExecutionReadQueries,
+      'core.workspace.repoRules.scan': localRepoRulesHandler((r) => r.scan),
+      'core.workspace.repoRules.preview': localRepoRulesHandler(
+        (r) => r.preview,
+      ),
+      'core.workspace.repoRules.status': localRepoRulesHandler((r) => r.status),
+      'core.workspace.repoRules.check': localRepoRulesHandler((r) => r.check),
+      'core.workspace.repoRules.compose': localRepoRulesHandler(
+        (r) => r.compose,
+      ),
+      'core.workspace.repoRules.presence': localRepoRulesHandler(
+        (r) => r.presence,
+      ),
       'core.workspace.cowork.folder.check':
         coworkFolderAdapter['core.workspace.cowork.folder.check'],
+      ...liveShareTranscriptAdapter.queries,
     };
   const instructions: Partial<
     CanopyDispatcherInstructionHandlerMap<DesktopInstructionDefinitions>
   > = {
+    'core.workspace.repoRules.apply': localRepoRulesHandler((r) => r.apply),
     'core.workspace.cowork.send.rollback':
       coworkFolderAdapter['core.workspace.cowork.send.rollback'],
   };
@@ -2045,11 +2361,13 @@ export function createDesktopRuntime(
   > = {
     ...chatEventsAdapter.handlers,
     ...watchAdapter.handlers,
-    ...operationAdapter.streams,
+    ...operationStreams,
     ...executionAdapter.streams,
     ...observabilityAdapter.streams,
     ...updateAdapter.streams,
     ...featureFlagAdapter.streams,
+    ...initiatedWorkHookRunAdapter.streams,
+    ...liveShareTranscriptAdapter.streams,
   };
   for (const entry of adapters) {
     for (const name of Object.keys(entry.queries ?? {}))
@@ -2076,6 +2394,7 @@ export function createDesktopRuntime(
     ...CANOPY_INSTRUCTION_DEFINITIONS,
     ...WORKER_AGENT_HELPER_INSTRUCTION_DEFINITIONS,
     ...WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS,
+    ...WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS,
     ...WORKER_AGENT_SIGN_IN_INSTRUCTION_DEFINITIONS,
     ...WORKER_CATALOG_INSTRUCTION_DEFINITIONS,
   };
@@ -2144,7 +2463,10 @@ export function createDesktopRuntime(
       streams: DESKTOP_STREAM_DEFINITIONS,
     },
     owners: [
-      owned('core.chat.state', chatStateAdapter),
+      owned('core.chat.state', {
+        'core.chat.snapshot.get': chatStateAdapter['core.chat.snapshot.get'],
+        'core.chat.list': chatStateAdapter['core.chat.list'],
+      }),
       {
         name: 'core.chat.read',
         operations: [
@@ -2158,6 +2480,11 @@ export function createDesktopRuntime(
           'core.chat.attachmentPreview.read',
           'core.chat.locate',
           'core.chat.directory.list',
+          'core.chat.archive.get',
+          'core.chat.queue.snapshot.get',
+          'core.chat.sessions.active.list',
+          'core.chat.session.contextUsage.get',
+          'core.chat.transientRetry.snapshot.get',
         ],
       },
       owned(
@@ -2178,6 +2505,11 @@ export function createDesktopRuntime(
       ownedAdapter('core.chat.transfer', chatTransferAdapter),
       ownedAdapter('core.ledger', ledgerAdapter),
       ownedAdapter('core.cost', costAdapter),
+      owned(
+        'core.liveShareTranscript',
+        liveShareTranscriptAdapter.queries,
+        liveShareTranscriptAdapter.streams,
+      ),
       ownedAdapter('core.bots', botsAdapter),
       ownedAdapter('core.workEntry', workEntryAdapter),
       ownedAdapter('core.sidebar', sidebarGroupAdapter),
@@ -2192,6 +2524,7 @@ export function createDesktopRuntime(
         featureFlagAdapter.queries,
         featureFlagAdapter.streams,
       ),
+      ownedAdapter('core.feedback', feedbackAdapter),
       ownedAdapter('core.dictation', dictationAdapter),
       ownedAdapter('core.voice', voiceAdapter),
       ownedAdapter('core.summary', summaryAdapter),
@@ -2223,6 +2556,12 @@ export function createDesktopRuntime(
       ownedAdapter('core.workspace.item', workspaceItemsAdapter),
       ownedAdapter('core.initiatedWork.source', initiatedWorkSourceAdapter),
       owned(
+        'core.initiatedWork.hookRuns',
+        initiatedWorkHookRunAdapter.queries,
+        initiatedWorkHookRunAdapter.instructions,
+        initiatedWorkHookRunAdapter.streams,
+      ),
+      owned(
         'core.execution',
         executionAdapter.queries,
         executionAdapter.streams,
@@ -2232,8 +2571,13 @@ export function createDesktopRuntime(
         observabilityAdapter.queries,
         observabilityAdapter.streams,
       ),
-      ownedAdapter('core.workspace.repoRules', repoRulesAdapter),
+      owned(
+        'core.workspace.repoRules',
+        CORE_WORKSPACE_REPO_RULES_QUERIES,
+        CORE_WORKSPACE_REPO_RULES_INSTRUCTIONS,
+      ),
       ownedAdapter('core.pipeline', pipelineDefinitionAdapter),
+      owned('core.pipeline.execution.reads', pipelineExecutionReadQueries),
       ownedAdapter('core.workspace.sharedMultiRepo', sharedMultiRepoAdapter),
       ownedAdapter('core.script.definition', scriptDefinitionsAdapter),
       ownedAdapter('worker.script', workerScriptHandlers),
@@ -2255,6 +2599,7 @@ export function createDesktopRuntime(
       ),
       ownedAdapter('core.integration', integrationAdapter),
       ownedAdapter('core.integration.mcpAccount', mcpAccountAdapter),
+      ownedAdapter('core.catalog.suggestedBots', suggestedBotsAdapter),
       ownedAdapter('core.pullRequest', pullRequestAdapter),
       ownedAdapter('worker.pipeline', workerPipelineAdapter),
       owned(
@@ -2268,11 +2613,6 @@ export function createDesktopRuntime(
       ownedAdapter('core.plan', planAdapter),
       ownedAdapter('core.review', reviewAdapter),
       ownedAdapter('core.publication', publicationAdapter),
-      ownedAdapter(
-        'core.publication.sharedContainer',
-        publicationSharedContainerAdapter,
-      ),
-      ownedAdapter('core.sharedContainer', sharedContainerAdapter),
       owned(
         'core.operation',
         operationAdapter.queries,
@@ -2284,7 +2624,7 @@ export function createDesktopRuntime(
       ),
     ],
     // Writer ownership stays with the existing desktop services for now.
-    services: options.runtimeServices ?? [],
+    services: [],
     // CAN-4097 L5-1: the add's create modes; the daemon does not serve them.
     schemaRevisions: {
       'worker.git.worktree.add': WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION,
@@ -2356,6 +2696,21 @@ export function createDesktopRuntime(
     operations: operationAdapter.service,
     localWorker,
   });
+  const structuredHelperHost = createStructuredHelperHost({
+    helperRuns: () => helperRuns,
+    ...createDesktopStructuredHelperPorts(),
+    systemOwnerId: LOCAL_DESKTOP_AUTHORITY_ID,
+    cancelledBy: 'local-desktop-user',
+    // Closure-staged helper kinds still run on main's staged launches.
+    fallback: {
+      run: async (params, signal) =>
+        (
+          await import('../helper-runs/helper-worker-host')
+        ).desktopHelperWorker.run(params, signal),
+    },
+    warn: (message, details) => logMainProcessWarn(message, details),
+  });
+  structuredHelperHostRef.current = structuredHelperHost;
   const signInRuns = new CoreSignInRuns({
     operations: operationAdapter.service,
     localWorker,
@@ -2363,9 +2718,7 @@ export function createDesktopRuntime(
   const catalogMaterializations = new CoreCatalogMaterializations({
     operations: operationAdapter.service,
     localWorker,
-    resolver:
-      options.catalogMaterializationResolver ??
-      createDesktopMaterializationResolver(),
+    resolver: createDesktopMaterializationResolver(),
     secrets: getDesktopExecutionSecrets(),
   });
   const appAdvisorActions = new AdvisorActionRuns({
@@ -2377,9 +2730,7 @@ export function createDesktopRuntime(
     operations: operationAdapter.service,
     ownerId: LOCAL_DESKTOP_AUTHORITY_ID,
   });
-  summarySchedule.registerHost(
-    options.summaryScheduleHost ?? createDesktopSummaryScheduleHost(),
-  );
+  summarySchedule.registerHost(createDesktopSummaryScheduleHost());
   const chatTurnApprovals = createChatTurnApprovalAuthority();
   const chatTurnRuns = new CoreChatTurnRuns({
     operations: operationAdapter.service,
@@ -2390,7 +2741,9 @@ export function createDesktopRuntime(
   });
   chatTurnRunsRef.current = chatTurnRuns;
   installQuestionTurnWaits(getDesktopChatWaits());
-  installApprovalTurnWaits(getDesktopChatWaits());
+  installApprovalTurnWaits(getDesktopChatWaits(), (pause) =>
+    getChatStateService().commitTurnPause(pause),
+  );
   const subagentRuns = new CoreSubagentRuns({
     operations: operationAdapter.service,
     localWorker,
@@ -2464,6 +2817,11 @@ export function createDesktopRuntime(
   const hookQueue = new HookQueue({
     operations: operationAdapter.service,
     payloads: createHookQueuePayloadStore(),
+    // The pipeline owner imports desktop runtime services. Defer that cycle.
+    cancelPipeline: async (operationId, queueId): Promise<boolean> =>
+      (
+        await import('../pipelines/daemon-pipeline-owner')
+      ).cancelQueuedPipelineInDaemon(operationId, queueId),
     onError: (error, context): void => {
       logMainProcessWarn(`[hook-queue] ${context} failed`, error);
     },
@@ -2518,55 +2876,128 @@ export function createDesktopRuntime(
       takeLegacyEvent: takeChatEventForLegacyIpc,
     });
   const legacyWatchHandles = new Set<FileTreeWatchHandle>();
+  const resolveDaemonWatchRoute =
+    options.daemonWatchRoute ??
+    (options.daemonEntryRoute ? getDesktopDaemonWatchRoute : undefined);
+  const openInProcessWatch = async (
+    params: WorkerFilesystemWatchParams,
+    streamOptions: Parameters<
+      DesktopCanopyDispatcher['openFileTreeWatchForLegacyIpc']
+    >[1],
+  ): Promise<{ handle: FileTreeWatchHandle; attached: Promise<void> }> => {
+    let settle: { resolve(): void; reject(error: unknown): void } | null = null;
+    const attached = new Promise<void>((resolve, reject) => {
+      settle = { resolve, reject };
+    });
+    // A projection that closes before attaching never awaits this promise.
+    attached.catch(() => undefined);
+    const finish = (error?: unknown): void => {
+      const current = settle;
+      settle = null;
+      if (!current) return;
+      if (error === undefined) current.resolve();
+      else current.reject(error);
+    };
+    // The end frame can arrive before openStream resolves.
+    const opened: { handle?: FileTreeWatchHandle; ended: boolean } = {
+      ended: false,
+    };
+    const onFrame = streamOptions.onFrame;
+    const context: WatchProjectionContext = {
+      attached: () => finish(),
+      failed: (error) => finish(error),
+    };
+    const handle = await watchProjectionContext.run(context, () =>
+      dispatcher.openStream('worker.filesystem.watch', params, {
+        ...streamOptions,
+        onFrame: (frame): void => {
+          if (frame.kind === 'end') {
+            opened.ended = true;
+            if (opened.handle) legacyWatchHandles.delete(opened.handle);
+            finish(
+              new CanopyOperationError(
+                frame.error ?? {
+                  kind: 'cancelled',
+                  message: 'The filesystem watch ended before attaching.',
+                  retry: { kind: 'never' },
+                },
+              ),
+            );
+          }
+          onFrame?.(frame);
+        },
+      }),
+    );
+    opened.handle = handle;
+    if (!opened.ended) legacyWatchHandles.add(handle);
+    return { handle, attached };
+  };
+  const isFileTreeWatchDaemonRouted = (): boolean =>
+    resolveDaemonWatchRoute !== undefined &&
+    (options.daemonWatchSelected ?? isDaemonWatchSelected)();
   const openFileTreeWatchForLegacyIpc: DesktopCanopyDispatcher['openFileTreeWatchForLegacyIpc'] =
-    async (params, streamOptions) => {
-      let settle: { resolve(): void; reject(error: unknown): void } | null =
-        null;
-      const attached = new Promise<void>((resolve, reject) => {
-        settle = { resolve, reject };
-      });
-      // A projection that closes before attaching never awaits this promise.
-      attached.catch(() => undefined);
-      const finish = (error?: unknown): void => {
-        const current = settle;
-        settle = null;
-        if (!current) return;
-        if (error === undefined) current.resolve();
-        else current.reject(error);
-      };
-      // The end frame can arrive before openStream resolves.
+    async (params, streamOptions, route) => {
+      if (
+        !route ||
+        !resolveDaemonWatchRoute ||
+        params.subject === 'gitHead' ||
+        !isFileTreeWatchDaemonRouted()
+      )
+        return {
+          ...(await openInProcessWatch(params, streamOptions)),
+          isDaemonRouted: () => false,
+        };
       const opened: { handle?: FileTreeWatchHandle; ended: boolean } = {
         ended: false,
       };
+      let usedDirect = false;
+      let handedOff = false;
       const onFrame = streamOptions.onFrame;
-      const context: WatchProjectionContext = {
-        attached: () => finish(),
-        failed: (error) => finish(error),
-      };
-      const handle = await watchProjectionContext.run(context, () =>
-        dispatcher.openStream('worker.filesystem.watch', params, {
+      const result = await resolveDaemonWatchRoute().open(
+        params,
+        {
           ...streamOptions,
           onFrame: (frame): void => {
             if (frame.kind === 'end') {
               opened.ended = true;
               if (opened.handle) legacyWatchHandles.delete(opened.handle);
-              finish(
-                new CanopyOperationError(
-                  frame.error ?? {
-                    kind: 'cancelled',
-                    message: 'The filesystem watch ended before attaching.',
-                    retry: { kind: 'never' },
-                  },
-                ),
-              );
             }
             onFrame?.(frame);
           },
-        }),
+        },
+        route,
+        {
+          direct: (mode) => {
+            // A mid-stream hand-off relays through the route's handle, which
+            // already feeds `onFrame`; giving it here too would double-deliver.
+            if (mode?.relay)
+              return openInProcessWatch(params, {
+                ...streamOptions,
+                onFrame: mode.relay,
+              }).then((relayed) => {
+                // A failed attach still belongs to daemon recovery. Only a
+                // live in-process delegate takes over its normal end policy.
+                void relayed.attached.then(
+                  () => {
+                    handedOff = true;
+                  },
+                  () => undefined,
+                );
+                return {
+                  ...relayed,
+                  handle: untrackOnClose(legacyWatchHandles, relayed.handle),
+                };
+              });
+            usedDirect = true;
+            return openInProcessWatch(params, streamOptions);
+          },
+        },
       );
-      opened.handle = handle;
-      if (!opened.ended) legacyWatchHandles.add(handle);
-      return { handle, attached };
+      if (!usedDirect) {
+        opened.handle = result.handle;
+        if (!opened.ended) legacyWatchHandles.add(result.handle);
+      }
+      return { ...result, isDaemonRouted: () => !usedDirect && !handedOff };
     };
   const closeFileTreeWatchesForLegacyIpc = (): void => {
     for (const handle of Array.from(legacyWatchHandles)) handle.close();
@@ -2579,6 +3010,27 @@ export function createDesktopRuntime(
     canonicalResult: CanopyQueryResult<'core.chat.snapshot.get'>;
     legacyResult: ChatStateSnapshot;
   }> => {
+    if (chatStateReadRoute() === 'daemon') {
+      if (
+        !isDaemonRoutableWindowCaller(queryOptions.caller) ||
+        params.chatId !== undefined
+      )
+        throw new CanopyOperationError({
+          kind: 'capability_unavailable',
+          message:
+            'This chat state view is not served by the background service.',
+          retry: { kind: 'never' },
+        });
+      const canonicalResult = await dispatcher.query(
+        'core.chat.snapshot.get',
+        params,
+        queryOptions,
+      );
+      return {
+        canonicalResult,
+        legacyResult: daemonChatSnapshot(canonicalResult),
+      };
+    }
     const context: { legacyResult?: ChatStateSnapshot } = {};
     const canonicalResult = await chatProjectionContext.run(context, () =>
       dispatcher.query('core.chat.snapshot.get', params, queryOptions),
@@ -2660,7 +3112,9 @@ export function createDesktopRuntime(
       legacyResult: FileContentResponse;
     } => ({
       canonicalResult: null,
-      legacyResult: missingFileContent(basename(request.absolutePath)),
+      legacyResult: missingFileContent(
+        basename(request.absolutePath ?? request.file?.relativePath ?? ''),
+      ),
     });
     const roots = await fileReadServices.getFileBrowserRoots(
       projectId,
@@ -2668,7 +3122,9 @@ export function createDesktopRuntime(
     );
     const identity =
       request.file ??
-      (await resolveLegacyFileReadIdentity(roots, request.absolutePath));
+      (request.absolutePath === undefined
+        ? null
+        : await resolveLegacyFileReadIdentity(roots, request.absolutePath));
     if (identity === null) return missing();
     const context: FileReadProjectionContext = {
       roots: { projectId, worktreeId, value: roots },
@@ -2788,14 +3244,18 @@ export function createDesktopRuntime(
     request: FileIndexRequest,
     queryOptions: CanopyQueryOptions,
     route: FileSearchProjectionContext['route'],
+    repoId: string | undefined,
   ): Promise<FileIndexResponse> => {
-    const [{ roots }, fileIndexing] = await Promise.all([
+    const [{ roots: allRoots }, fileIndexing] = await Promise.all([
       fileSearchServices.getFileBrowserRoots(
         request.projectId,
         request.worktreeId,
       ),
       fileSearchServices.readFileIndexingPreferences(),
     ]);
+    const roots = repoId
+      ? allRoots.filter((root) => root.repoId === repoId)
+      : allRoots;
     const cap = fileIndexEntriesPerRoot(request.purpose, roots.length);
     return {
       repos: await Promise.all(
@@ -2816,6 +3276,7 @@ export function createDesktopRuntime(
     request: FileIndexRequest,
     queryOptions: CanopyQueryOptions,
     route?: DaemonFilesRouteRequest,
+    repoId?: string,
   ): Promise<FileIndexResponse> => {
     validateId(request.projectId, 'projectId');
     validateId(request.worktreeId, 'worktreeId');
@@ -2835,17 +3296,19 @@ export function createDesktopRuntime(
           }
         : undefined;
     const build = (): Promise<FileIndexResponse> =>
-      indexForLegacyIpc(request, queryOptions, walk).catch((error: unknown) => {
-        // Retained direct callers can join this walk, so it fails with the
-        // walk's own error, as their direct walk would.
-        throw error instanceof CanopyOperationError &&
-          error.runtimeCause instanceof Error
-          ? error.runtimeCause
-          : error;
-      });
+      indexForLegacyIpc(request, queryOptions, walk, repoId).catch(
+        (error: unknown) => {
+          // Retained direct callers can join this walk, so it fails with the
+          // walk's own error, as their direct walk would.
+          throw error instanceof CanopyOperationError &&
+            error.runtimeCause instanceof Error
+            ? error.runtimeCause
+            : error;
+        },
+      );
     return coalesceFileIndexBuild(
       request,
-      undefined,
+      repoId,
       build,
       walk?.walk.lane ?? undefined,
     );
@@ -3115,10 +3578,16 @@ export function createDesktopRuntime(
       shuttingDown ? Promise.reject(canopyUnavailableError()) : read(...args);
   // Daemon-routed file mutations are not dispatcher calls, so the
   // dispatcher's drain never sees them; shutdown waits them out itself.
-  const routedMutations = new Set<Promise<FileTreeMutationResponse>>();
-  const trackRoutedMutation = (
-    pending: Promise<FileTreeMutationResponse> | undefined,
-  ): Promise<FileTreeMutationResponse> | undefined => {
+  const routedMutations = new Set<Promise<unknown>>();
+  // A routed save the daemon may have applied is settled in main (CAN-9912).
+  const settledRoutedTextSave = (
+    pending: Promise<LegacyTextFileSaveResult> | undefined,
+    save: LegacyTextFileSave,
+  ): Promise<LegacyTextFileSaveResult> | undefined =>
+    pending && settleUncertainTextSave(pending, save, entryMutationHost);
+  const trackRoutedMutation = <Result>(
+    pending: Promise<Result> | undefined,
+  ): Promise<Result> | undefined => {
     if (!pending) return undefined;
     routedMutations.add(pending);
     const forget = (): void => {
@@ -3127,11 +3596,50 @@ export function createDesktopRuntime(
     pending.then(forget, forget);
     return pending;
   };
+  // CAN-9912: the local window's own worktree update and move and retention
+  // saves are decided by the daemon where selected; shutdown waits them out
+  // with the file mutations.
+  const routedSettingsSaves = new Set<Promise<unknown>>();
+  const unregisterSettingsRoute = registerDesktopDaemonWorktreeSettingsRoute(
+    (pending) => {
+      routedSettingsSaves.add(pending);
+      const forget = (): void => {
+        routedSettingsSaves.delete(pending);
+      };
+      pending.then(forget, forget);
+    },
+  );
+  // CAN-9912: the local window's own W5 metadata saves are decided by the
+  // daemon where selected; shutdown waits them out with the file mutations.
+  const routedMetadataSaves = new Set<Promise<unknown>>();
+  const trackRoutedMetadataSave = (pending: Promise<unknown>): void => {
+    routedMetadataSaves.add(pending);
+    const forget = (): void => {
+      routedMetadataSaves.delete(pending);
+    };
+    pending.then(forget, forget);
+  };
+  const unregisterMetadataRoute = registerDesktopDaemonWorkspaceMetadataRoute(
+    trackRoutedMetadataSave,
+  );
+  // CAN-9912: and the window's conversion to single-repo, drained with them.
+  const unregisterTypeConvertRoute =
+    registerDesktopDaemonWorkspaceTypeConvertRoute(trackRoutedMetadataSave);
+  // CAN-9912: repository rules, whose policy and reviews the daemon owns.
+  const unregisterRepoRulesRoute = registerDesktopDaemonWorkspaceRepoRulesRoute(
+    trackRoutedMetadataSave,
+  );
+  // CAN-9912: the local window's own script saves, decided by the daemon's
+  // hosted metadata module; shutdown waits them out with the metadata saves.
+  const unregisterScriptsRoute = registerDesktopDaemonWorkspaceScriptsRoute(
+    trackRoutedMetadataSave,
+  );
   const desktopDispatcher: DesktopCanopyDispatcher = Object.assign(dispatcher, {
     isShuttingDown: (): boolean => shuttingDown,
     localWorker,
     scriptRuns,
     helperRuns,
+    structuredHelpers: structuredHelperHost.service,
     signInRuns,
     catalogMaterializations,
     catalogMaterializationReader: workerCatalogAdapter.reader,
@@ -3158,6 +3666,15 @@ export function createDesktopRuntime(
     ),
     shutdown: async (): Promise<void> => {
       shuttingDown = true;
+      // A save after this runs in process, where the draining dispatcher
+      // refuses it; one already routed settles in the drain below. Both
+      // commit through the daemon's record port, whose fingerprints fence
+      // them, so neither can overwrite the other.
+      unregisterMetadataRoute();
+      unregisterTypeConvertRoute();
+      unregisterRepoRulesRoute();
+      unregisterScriptsRoute();
+      unregisterSettingsRoute();
       releaseLocalGitMutationDispatcher();
       deferredToolReloads.close();
       setDeferredToolReloads(null);
@@ -3180,6 +3697,8 @@ export function createDesktopRuntime(
         Promise.all([
           publicationAdapter.close(),
           Promise.allSettled([...routedMutations]),
+          Promise.allSettled([...routedMetadataSaves]),
+          Promise.allSettled([...routedSettingsSaves]),
         ]),
         new Promise<void>((resolve) => {
           closeTimer = setTimeout(resolve, shutdownTimeoutMs);
@@ -3216,6 +3735,7 @@ export function createDesktopRuntime(
     openFileTreeWatchForLegacyIpc: refuseOnceShuttingDown(
       openFileTreeWatchForLegacyIpc,
     ),
+    isFileTreeWatchDaemonRouted,
     openGitHeadWatchForBranchObserver: refuseOnceShuttingDown(
       (
         params: Pick<WorkerFilesystemWatchParams, 'scope' | 'fileRootId'>,
@@ -3250,20 +3770,16 @@ export function createDesktopRuntime(
       (
         request: Extract<FileTreeMutationRequest, { operation: 'delete' }>,
         deleteOptions: { caller: CanopyCallerDescriptor },
-        route?: DaemonFilesRouteRequest,
+        route?: DaemonEntryRouteRequest,
       ) =>
         trackRoutedMutation(
           routedEntryMutation(
-            {
-              entryRoute: options.daemonEntryRoute,
-              routeTarget: options.daemonFilesRouteTarget,
-              host: entryMutationHost,
-              direct: () =>
-                desktopDispatcher.deleteFileTreeEntryForLegacyIpc(
-                  request,
-                  deleteOptions,
-                ),
-            },
+            entryRouting(() =>
+              desktopDispatcher.deleteFileTreeEntryForLegacyIpc(
+                request,
+                deleteOptions,
+              ),
+            ),
             request,
             deleteOptions.caller,
             route,
@@ -3288,20 +3804,16 @@ export function createDesktopRuntime(
           { operation: 'copy' | 'move' }
         >,
         transferOptions: { caller: CanopyCallerDescriptor },
-        route?: DaemonFilesRouteRequest,
+        route?: DaemonEntryRouteRequest,
       ) =>
         trackRoutedMutation(
           routedEntryMutation(
-            {
-              entryRoute: options.daemonEntryRoute,
-              routeTarget: options.daemonFilesRouteTarget,
-              host: entryMutationHost,
-              direct: () =>
-                desktopDispatcher.transferFileTreeEntryForLegacyIpc(
-                  request,
-                  transferOptions,
-                ),
-            },
+            entryRouting(() =>
+              desktopDispatcher.transferFileTreeEntryForLegacyIpc(
+                request,
+                transferOptions,
+              ),
+            ),
             request,
             transferOptions.caller,
             route,
@@ -3334,7 +3846,21 @@ export function createDesktopRuntime(
           { operation: 'create-file' | 'create-directory' }
         >,
         createOptions: { caller: CanopyCallerDescriptor },
+        route?: DaemonEntryRouteRequest,
       ) =>
+        trackRoutedMutation(
+          routedEntryMutation(
+            entryRouting(() =>
+              desktopDispatcher.createFileTreeEntryForLegacyIpc(
+                request,
+                createOptions,
+              ),
+            ),
+            request,
+            createOptions.caller,
+            route,
+          ),
+        ) ??
         createFileTreeEntryForLegacyIpc(
           {
             file: (params, instructionOptions) =>
@@ -3359,7 +3885,21 @@ export function createDesktopRuntime(
       (
         save: LegacyTextFileSave,
         saveOptions: { caller: CanopyCallerDescriptor },
+        route?: DaemonFilesRouteRequest,
       ) =>
+        trackRoutedMutation(
+          settledRoutedTextSave(
+            routedTextSave(
+              entryRouting(() =>
+                desktopDispatcher.saveTextFileForLegacyIpc(save, saveOptions),
+              ),
+              save,
+              saveOptions.caller,
+              route,
+            ),
+            save,
+          ),
+        ) ??
         saveTextFileForLegacyIpc(
           (params, instructionOptions) =>
             dispatcher.instruction(
@@ -3380,6 +3920,24 @@ export function createDesktopRuntime(
         canonicalResult: CoreChatTranscriptPageResult;
         legacyResult: TranscriptPage;
       }> => {
+        if (chatStateReadRoute() === 'daemon') {
+          if (!isDaemonRoutableWindowCaller(queryOptions.caller))
+            throw new CanopyOperationError({
+              kind: 'capability_unavailable',
+              message:
+                'Chat transcript reads are not served by the background service.',
+              retry: { kind: 'never' },
+            });
+          const canonicalResult = await dispatcher.query(
+            'core.chat.transcript.page',
+            params,
+            queryOptions,
+          );
+          return {
+            canonicalResult,
+            legacyResult: daemonTranscriptPage(canonicalResult),
+          };
+        }
         const context: ChatReadProjectionContext = {};
         const canonicalResult = await chatReadProjectionContext.run(
           context,
@@ -3400,6 +3958,24 @@ export function createDesktopRuntime(
         canonicalResult: CoreChatTranscriptBlocksPageResult;
         legacyResult: ChatTranscriptBlocksPage;
       }> => {
+        if (chatStateReadRoute() === 'daemon') {
+          if (!isDaemonRoutableWindowCaller(queryOptions.caller))
+            throw new CanopyOperationError({
+              kind: 'capability_unavailable',
+              message:
+                'Chat transcript reads are not served by the background service.',
+              retry: { kind: 'never' },
+            });
+          const canonicalResult = await dispatcher.query(
+            'core.chat.transcript.blocks.page',
+            params,
+            queryOptions,
+          );
+          return {
+            canonicalResult,
+            legacyResult: daemonTranscriptBlocks(canonicalResult),
+          };
+        }
         const context: ChatReadProjectionContext = {};
         const canonicalResult = await chatReadProjectionContext.run(
           context,
@@ -3427,6 +4003,21 @@ export function createDesktopRuntime(
         canonicalResult: CoreChatTranscriptSearchResult;
         legacyResult: ChatTranscriptSearchResult;
       }> => {
+        if (chatStateReadRoute() === 'daemon') {
+          if (!isDaemonRoutableWindowCaller(queryOptions.caller))
+            throw new CanopyOperationError({
+              kind: 'capability_unavailable',
+              message:
+                'Chat transcript reads are not served by the background service.',
+              retry: { kind: 'never' },
+            });
+          const canonicalResult = await dispatcher.query(
+            'core.chat.transcript.search',
+            params,
+            queryOptions,
+          );
+          return { canonicalResult, legacyResult: canonicalResult };
+        }
         const context: ChatReadProjectionContext = { requestId };
         const canonicalResult = await chatReadProjectionContext.run(
           context,
@@ -3474,6 +4065,11 @@ export function createDesktopRuntime(
       },
     ),
   });
+  if (chatStateReadRoute() === 'daemon') {
+    desktopDispatcher.daemonChatStatePort = guardWorkflowChatStatePort(
+      createDaemonChatStatePort(desktopDispatcher),
+    );
+  }
   setDeferredToolReloads(deferredToolReloads);
   catalogDispatcher = desktopDispatcher;
   lifecycleEffects.dispatcher = desktopDispatcher;

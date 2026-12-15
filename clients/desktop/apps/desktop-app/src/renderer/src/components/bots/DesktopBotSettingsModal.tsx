@@ -4,7 +4,14 @@
  * person-only Bot settings route and the desktop plugin picker. Plugins save
  * as soon as they change, as the Orchestrator's do; the rest saves with Save.
  */
-import { useCallback, useEffect, useMemo, useState, type JSX } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type JSX,
+} from 'react';
 import {
   BotsWriteRefusedError,
   type BotsWriteFailureReason,
@@ -18,11 +25,12 @@ import {
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import {
   BotPluginsSaveFailure,
-  BotProposalAutoApplySetting,
   BotSettingsDialog,
+  BotResumeAfterUsageLimitsSetting,
+  BotWorkAtOnceSetting,
   type BotDeleteStopSharing,
+  type BotWorkAtOnceValue,
 } from '@canopy/ui-app/bots';
-import type { BotProposalStandingScope } from '@canopy/desktop-shared/lib/bot-proposals';
 import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
@@ -31,8 +39,17 @@ import {
 } from '@canopy/ui-shared/lib';
 import { SettingsPluginPicker } from '@/components/settings/SettingsPluginPicker';
 import { useBotPinProjects } from '@/components/bots/useBotPinProjects';
-import { useStopSharingFirst } from '@/components/bots/useStopSharingFirst';
-import { saveDesktopBotPluginSelections } from '@/lib/bots/desktop-bots-client';
+import {
+  readShareRecord,
+  useBotShareRead,
+} from '@/components/bots/useBotShareRead';
+import { resolveSharedResourceErrorMessage } from '@/lib/sharedResourceErrors';
+import {
+  generateDesktopBotAvatar,
+  saveDesktopBotPluginSelections,
+  saveDesktopBotResumeAfterUsageLimits,
+  saveDesktopBotWorkAtOnce,
+} from '@/lib/bots/desktop-bots-client';
 
 export interface DesktopBotSettingsModalProps {
   readonly botId: string;
@@ -106,113 +123,231 @@ function BotPluginsPicker({ botId }: { readonly botId: string }): JSX.Element {
 }
 
 /**
- * The Bot's "Don't ask again" choices for agents' proposals, per kind
- * (CAN-8702, CAN-8925), read from and turned off through its settings route.
+ * CAN-10100: the Bot's Work at once, read from and saved to its settings
+ * right away. The field stays disabled while a save runs and, after a failed
+ * save, until the stored value is read again: an unknown outcome shows what
+ * main actually holds, and no read can land over a later save.
  */
-function BotProposalAutoApplyControl({
+function BotWorkAtOncePicker({
   botId,
 }: {
   readonly botId: string;
 }): JSX.Element {
-  const [enabled, setEnabled] = useState<Readonly<
-    Record<BotProposalStandingScope, boolean>
-  > | null>(null);
-  const [saving, setSaving] = useState<BotProposalStandingScope | null>(null);
-  const [failed, setFailed] = useState<BotProposalStandingScope | null>(null);
+  const [value, setValue] = useState<BotWorkAtOnceValue | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [failure, setFailure] = useState<BotsWriteFailureReason | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   useEffect(() => {
     let cancelled = false;
+    setLoadFailed(false);
     void window.api.bots
       .loadSettings({ botId })
       .then((settings) => {
-        if (!cancelled) setEnabled(settings.proposalAutoApply);
+        if (!cancelled) setValue(settings.workAtOnce);
       })
-      .catch((error: unknown) => reportClientAppError(error));
+      .catch((error: unknown) => {
+        reportClientAppError(error);
+        if (!cancelled) setLoadFailed(true);
+      });
     return (): void => {
       cancelled = true;
     };
-  }, [botId]);
+  }, [botId, loadAttempt]);
   return (
-    <BotProposalAutoApplySetting
-      enabled={enabled}
+    <BotWorkAtOnceSetting
+      value={value}
       saving={saving}
-      failed={failed}
-      onTurnOff={(scope): void => {
-        setSaving(scope);
-        setFailed(null);
-        void window.api.bots
-          .saveSettings({
-            botId,
-            kind: 'proposal_auto_apply',
-            scope,
-            enabled: false,
-          })
-          .then((saved) => {
-            if (saved.kind === 'proposal_auto_apply')
-              setEnabled((current) =>
-                current === null
-                  ? current
-                  : { ...current, [saved.scope]: saved.enabled },
-              );
-          })
+      failure={failure}
+      loadFailed={loadFailed}
+      onRetry={(): void => setLoadAttempt((attempt) => attempt + 1)}
+      onChange={(next): void => {
+        setSaving(true);
+        setFailure(null);
+        void saveDesktopBotWorkAtOnce(botId, next)
+          .then((saved) => setValue(saved))
           .catch((error: unknown) => {
             reportClientAppError(error);
-            setFailed(scope);
+            setFailure(
+              error instanceof BotsWriteRefusedError
+                ? error.reason
+                : 'storage_failed',
+            );
+            setValue(null);
+            setLoadAttempt((attempt) => attempt + 1);
           })
-          .finally(() => setSaving(null));
+          .finally(() => setSaving(false));
       }}
     />
   );
 }
 
 /**
- * CAN-9525: deleting a shared Bot stops its share first, as archiving does,
- * with no opt-out, behind the same share-read gate (`useStopSharingFirst`):
- * Delete waits while the share state is read, and a failed read says Delete
- * also stops any sharing. If the share can't be stopped, nothing is deleted and the
- * confirm shows why, in the share dialog's words (an unreachable cloud reads
- * as "Could not reach … Cloud", not "fetch failed"; a refusal such as "Log in
- * to share Bots." keeps the cloud's text). Every Delete asks main to stop
- * first, whatever the earlier read said: stopping an unshared Bot's share is
- * a no-op, and main can stop it after a partial delete archived the Bot.
+ * CAN-10174: the Bot's Resume after usage limits, read from and saved to its
+ * settings right away, as Work at once is. After a failed save it reads the
+ * stored value again, so an unknown outcome shows what main holds.
  */
-function useDeleteStopSharing(dialog: BotSettingsDialogControls): {
+function BotResumeAfterUsageLimitsPicker({
+  botId,
+}: {
+  readonly botId: string;
+}): JSX.Element {
+  const [value, setValue] = useState<boolean | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [failure, setFailure] = useState<BotsWriteFailureReason | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  useEffect(() => {
+    let cancelled = false;
+    setLoadFailed(false);
+    void window.api.bots
+      .loadSettings({ botId })
+      .then((settings) => {
+        if (!cancelled) setValue(settings.resumeAfterUsageLimits);
+      })
+      .catch((error: unknown) => {
+        reportClientAppError(error);
+        if (!cancelled) setLoadFailed(true);
+      });
+    return (): void => {
+      cancelled = true;
+    };
+  }, [botId, loadAttempt]);
+  return (
+    <BotResumeAfterUsageLimitsSetting
+      value={value}
+      saving={saving}
+      failure={failure}
+      loadFailed={loadFailed}
+      onRetry={(): void => setLoadAttempt((attempt) => attempt + 1)}
+      onChange={(next): void => {
+        setSaving(true);
+        setFailure(null);
+        void saveDesktopBotResumeAfterUsageLimits(botId, next)
+          .then((saved) => setValue(saved))
+          .catch((error: unknown) => {
+            reportClientAppError(error);
+            setFailure(
+              error instanceof BotsWriteRefusedError
+                ? error.reason
+                : 'storage_failed',
+            );
+            setValue(null);
+            setLoadAttempt((attempt) => attempt + 1);
+          })
+          .finally(() => setSaving(false));
+      }}
+    />
+  );
+}
+
+/**
+ * CAN-9594: main stops a shared Bot's share itself before it deletes the
+ * Bot, and refuses when it can't; this only says so. The confirm waits while
+ * the share record is read, and a failed read says Delete also stops any
+ * sharing. A refusal shows main's sentence in the share dialog's words (an
+ * unreachable cloud reads as "Could not reach … Cloud", not "fetch failed").
+ * After `share_unconfirmed`, Delete anyway forgets the share here first,
+ * which only the person may choose: the one the record held when they
+ * pressed Delete. Main forgets nothing when it holds another share by then
+ * (rule N), and stops whatever share it still holds before deleting.
+ */
+function useDeleteSharing(dialog: BotSettingsDialogControls): {
   dialog: BotSettingsDialogControls;
   stopSharing: BotDeleteStopSharing;
 } {
   const confirmingBotId =
     dialog.deletePhase === 'confirming' ? (dialog.bot?.botId ?? null) : null;
-  const {
-    reading,
-    offer,
-    stopping,
-    error,
-    forgetOffered,
-    clearError,
-    stopThen,
-  } = useStopSharingFirst(confirmingBotId);
+  const { reading, offer } = useBotShareRead(confirmingBotId);
   const { cancelDelete, requestDelete, confirmDelete: deleteNow } = dialog;
+  const failure = dialog.deleteFailure;
+  // Before main's delete starts: the record read, or Forget.
+  const [preparing, setPreparing] = useState(false);
+  const inFlight = useRef(false);
+  const [forgetError, setForgetError] = useState<string | null>(null);
+  // The share named at the last Delete; null for none, or an unreadable one.
+  const named = useRef<string | null>(null);
+  const forgetOffered =
+    forgetError === null && failure?.reason === 'share_unconfirmed';
+  // The Bot confirming now; null once this unmounts. Checked after every
+  // await, so nothing is deleted for a confirm no longer on screen.
+  const confirming = useRef<string | null>(null);
+  useEffect(() => {
+    confirming.current = confirmingBotId;
+    return (): void => {
+      confirming.current = null;
+    };
+  }, [confirmingBotId]);
   const confirmDelete = useCallback((): void => {
-    if (confirmingBotId !== null) stopThen(confirmingBotId, deleteNow);
-  }, [confirmingBotId, deleteNow, stopThen]);
+    if (confirmingBotId === null || reading || inFlight.current) return;
+    inFlight.current = true;
+    setPreparing(true);
+    setForgetError(null);
+    const prepare = async (): Promise<string | null> => {
+      if (!forgetOffered) {
+        named.current = await readShareRecord(confirmingBotId).catch(
+          (error: unknown) => {
+            reportClientAppError(error);
+            return null;
+          },
+        );
+        return null;
+      }
+      const reply = await window.api.bots.shareStop({
+        botId: confirmingBotId,
+        expectedSharedBotId: named.current,
+        forget: true,
+        forDelete: true,
+      });
+      return reply.ok ? null : resolveSharedResourceErrorMessage(reply.message);
+    };
+    void prepare()
+      .catch((error: unknown) => {
+        reportClientAppError(error);
+        return resolveSharedResourceErrorMessage(error);
+      })
+      .then((error) => {
+        inFlight.current = false;
+        setPreparing(false);
+        if (confirming.current !== confirmingBotId) return;
+        if (error === null) deleteNow();
+        else setForgetError(error);
+      });
+  }, [confirmingBotId, deleteNow, forgetOffered, reading]);
   const wrapped = useMemo(
     (): BotSettingsDialogControls => ({
       ...dialog,
+      // A new attempt shows no earlier refusal.
+      deleteFailure: preparing ? null : dialog.deleteFailure,
       confirmDelete,
       requestDelete: (): void => {
-        clearError();
+        setForgetError(null);
         requestDelete();
       },
       cancelDelete: (): void => {
-        if (stopping) return;
-        clearError();
+        if (preparing) return;
+        setForgetError(null);
         cancelDelete();
       },
     }),
-    [cancelDelete, clearError, confirmDelete, dialog, requestDelete, stopping],
+    [cancelDelete, confirmDelete, dialog, preparing, requestDelete],
   );
+  const refusedForShare =
+    failure?.reason === 'share_unconfirmed' ||
+    failure?.reason === 'sharing_not_stopped';
   return {
     dialog: wrapped,
-    stopSharing: { reading, offer, stopping, error, forgetOffered },
+    stopSharing: {
+      reading,
+      offer,
+      stopping: preparing,
+      error:
+        forgetError ??
+        (!preparing && refusedForShare && failure.message !== null
+          ? resolveSharedResourceErrorMessage(failure.message)
+          : null),
+      forgetOffered,
+    },
   };
 }
 
@@ -224,7 +359,7 @@ export function DesktopBotSettingsModal({
   const client = useOptionalCanopyClient();
   const bots = client?.capabilities.bots === true ? client.bots : undefined;
   const snapshot = useSharedBotsSnapshot();
-  const { dialog, stopSharing } = useDeleteStopSharing(
+  const { dialog, stopSharing } = useDeleteSharing(
     useBotSettingsDialog(bots, snapshot, botId, { onDeleted }),
   );
   const settingsClient = useMemo(
@@ -239,11 +374,17 @@ export function DesktopBotSettingsModal({
       dialog={dialog}
       {...(settingsClient === undefined ? {} : { settingsClient })}
       projects={projects}
-      plugins={dialog.editable ? <BotPluginsPicker botId={botId} /> : null}
-      proposalAutoApply={
-        dialog.editable ? <BotProposalAutoApplyControl botId={botId} /> : null
+      plugins={
+        dialog.editable ? (
+          <>
+            <BotWorkAtOncePicker botId={botId} />
+            <BotResumeAfterUsageLimitsPicker botId={botId} />
+            <BotPluginsPicker botId={botId} />
+          </>
+        ) : null
       }
       deleteStopSharing={stopSharing}
+      generateAvatar={generateDesktopBotAvatar}
       onClose={close}
     />
   );

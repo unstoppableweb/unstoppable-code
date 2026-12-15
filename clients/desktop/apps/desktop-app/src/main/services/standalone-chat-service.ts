@@ -1,90 +1,31 @@
-import { turnAccountResolution } from '../agents/turn-account-resolution';
-import { assertAgentModelAdmission } from '../agents/agent-default-model';
-import { readCoworkFolderMissing } from '@canopy/protocol/canopy-core';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
-import { removeUnstartedWorkEntry } from '../lib/cowork-work-entries';
-import {
-  assertCoworkWorkspaceRootPresent,
-  coworkSettingsUnavailable,
-} from '../lib/cowork-folder-guard';
-import {
-  hasChatContinuationSession,
-  resolveChatModelChangeHarness,
-  supportsChatHarnessChoice,
-} from '@canopy/desktop-shared/lib/chat-model-selection';
-import { assertOpenCodeSelectionAvailable } from '../opencode/selection';
-import type { AgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
-import { resolvePresentationSource } from '../canopy-tools/presentation-state';
+import { coworkSettingsUnavailable } from '../lib/cowork-folder-guard';
+import { hasChatContinuationSession } from '@canopy/desktop-shared/lib/chat-model-selection';
 import { chatLastMessageRole } from '../lib/chat-last-message-role';
-import { isOpenCodeRuntimeAvailable } from '../opencode/runtime-availability';
-import { assertCopilotModelAvailable } from '../copilot/connection';
-import { isCopilotRuntimeAvailable } from '../copilot/runtime-availability';
-import { randomUUID } from 'node:crypto';
 import { inputDeliveryViews } from '@canopy/desktop-shared/chat-input-delivery';
-import { newChatPluginDefaultsStamp } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import {
   getChatQueueService,
-  type ChatQueueSubmitOptions,
   queuedMessageWaitingFields,
 } from './chat-queue-service';
-import { resolvePersonalGatewaySendRoute } from '../agents/no-billing-source-refusal';
-import type { BrowserWindow } from 'electron';
 import {
-  CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE,
-  getExecutionHarnessForModel,
   getModelDisplayName,
-  getProviderForChatModel,
-  getProviderForModel,
-  resolvePersistedChatExecutionHarness,
-  resolveKnownModel,
   COWORK_HOME_WORKTREE_ID,
   DEFAULT_CHAT_PROJECT_ID,
-  IPC_CHANNELS,
-  STANDALONE_CHAT_PROJECT_ID,
   type ChatProjectData,
+  type ChatQueueUpdatedEvent,
   type CoworkWorkEntryChatSummary,
-  type AgentModelConfig,
-  type AgentProviderType,
   type ChatActiveSessionInfo,
-  type ModelHarness,
-  type PersistedChatMessage,
   type PersistedChatTab,
   type PersistedPendingQuestion,
-  type RemoteControlChatMessage,
-  type RemoteControlStandaloneChatCancelPayload,
-  type RemoteControlStandaloneChatSendPayload,
-  type RemoteControlStandaloneChatSetModelPayload,
   type RemoteControlStandaloneChatSummary,
   type RemoteControlStandaloneWorkEntryFields,
   type RemoteControlSessionShellState,
-  type ChatTabPluginSelections,
-  type UsageInitiationSource,
-  type ThinkingLevel,
-  type ApprovalMode,
-  type ApprovalRule,
-  type FileReference,
-  type ChatCommand,
-  type ChatCommandRequest,
-  type ChatCommandResult,
-  type ChatCommandExecutionOptions,
 } from '@canopy/desktop-shared/types';
-import type {
-  RemoteControlChatScheduledMessages,
-  RemoteControlStandaloneChatCreatePayload,
-  RemoteControlStandaloneChatCreateResult,
-} from '@canopy/protocol/remote-control/shell';
-import { mergeAgentModelConfig } from '@canopy/execution-engine/lib/codex-speed';
-import { TurnDispatchTiming } from '../lib/turn-dispatch-timing';
+import type { RemoteControlChatScheduledMessages } from '@canopy/protocol/remote-control/shell';
 import { validateId } from '../lib/validation';
 import { isErrnoException } from '../lib/type-guards';
 import { isArchivedContainerExpired } from '@canopy/desktop-shared/lib/archive-retention';
-import {
-  isModelBlockedByStoredPolicy,
-  isOrgModelPolicyActiveForStoredAccount,
-} from '../lib/model-policy-state';
-import { checkModelGatewayRoute } from '../lib/model-gateway-state';
-import { assertTurnModelGatewayRoute } from '../lib/model-gateway-turn';
 import { listCoworkWorkspacesAsChatProjects } from '../lib/cowork-workspace-crud';
 import {
   readAllSidebarItemsSnapshot,
@@ -93,7 +34,6 @@ import {
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import { getCoworkRootDecision } from '../lib/workspace-registry';
 import {
-  createWorkEntry,
   listWorkEntries,
   listWorkEntryChatSummaries,
   listWorkEntryIds,
@@ -101,89 +41,46 @@ import {
   workEntryHoldsChat,
   type WorkEntryChatSummaryListItem,
 } from '../lib/cowork-work-entries';
-import { sidebarItemGroupsService } from './sidebar-item-groups-service';
-import { REMOTE_CONTROL_LABEL } from '@canopy/protocol';
 import { peekRemoteControlProviderAvailability } from '../auth/provider-auth-state';
-import { isCursorRuntimeAvailable } from '../cursor/runtime-availability';
 import { readChatTabsFile } from '../lib/chat-tabs-reader';
 import {
-  GLOBAL_LANE_CREDENTIAL_SCOPE,
-  resolveConcreteModelDispatchability,
-  resolveLaneAwareDefaultSelection,
-  type LaneCredentialScope,
-} from '../lib/default-model-lane-resolver';
-import { noDispatchableModelSendMessage } from '../lib/send-billing-refusal';
-import { writeChatTabsFile } from '../lib/chat-tabs';
-import {
-  chatHasNativeBackgroundWork,
   getActiveChatIds,
   getActiveSessionInfos,
   getSession,
-  getSessionProviderType,
-  getSessionSelectedModel,
-} from '../agents/session-manager';
+} from '@canopy/core-runtime/node/agent/session';
 import { projectRemoteControlQuestionStates } from '../lib/remote-control-question-states';
 import { projectRemoteControlLastTurnEnd } from '../lib/remote-control-turn-end';
-import {
-  adoptPreparingSendSession,
-  cancelChatTurn,
-  captureChatTurnStopsForChat,
-  isChatTurnStopCurrent,
-  type ChatTurnStopContext,
-} from '../lib/chat-turn-cancel';
-import {
-  settleStoppedChatTurn,
-  withChatTurnStopOwner,
-} from '../lib/chat-turn-stop';
-import { resolveAiCreditsScopeOwner } from '../agents/work-owner';
-import {
-  pinInheritingAgentToDestination,
-  resolveSendModelPin,
-} from '../agents/agent-default-model';
-import { sendToWindow } from '../lib/window-send';
 import { requestDesktopSessionSnapshotInvalidation } from './desktop-session-snapshot-invalidation';
-import {
-  limitRemoteControlChatTranscriptForSeedWithMetadata,
-  type RemoteControlChatTranscriptSeed,
-  projectPersistedChatTranscript,
-} from './chat-transcript-projector';
-import { buildAutomationInfoMessage } from './automation-info-message';
-import { notifyCanonicalChatStarted } from '../services/active-chat-input';
-import { readPreferencesFile } from '../lib/preferences-store';
 import { readChatArchivesFile } from '../lib/chat-archives';
 import { listHistoryChatIds } from '../lib/standalone-history-index';
-import { getCoworkWorkspaceRootDir } from '../lib/paths';
-import { scheduleChatSummary } from '../lib/worktree-chat-turn';
-import {
-  cancelTransientRetriesForChatId,
-  cancelTransientRetriesForWorkspaceChat,
-  cancelTransientRetryForChat,
-} from '../lib/transient-error-retry-service';
-import { resolvePersistedApprovalMode } from '../lib/approval-mode-resolution';
-import { enqueueChatTabMutation } from '../lib/chat-tab-mutation-queue';
-import { clampToLiveApprovalMode } from '../approvals/live-approval-modes';
 import { hasPendingApprovalForChat } from '../approvals/pending-approvals';
 import {
   getAutomationsService,
   scheduledMessageChatKey,
 } from '../automations/service';
-import {
-  capturePersistedUsageLimitBannerSnapshot,
-  clearPersistedUsageLimitBanner,
-} from '../lib/chat-usage-limit-cleanup';
-import { clearUsageLimitedChat } from '../lib/usage-limited-chats-registry';
-import { logMainProcessWarn } from '../lib/main-process-logging';
 import { notificationSpaceIdFor } from '../lib/space-notification-gate';
 import { getChatStateService } from './chat-state-service';
 import {
   backgroundTaskCount,
   summaryTurnActive,
-} from '@canopy/desktop-shared/lib/background-work';
+} from '@canopy/agent-transcript/lib/background-work';
+import { CanopyClientError } from '@canopy/core-client';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import {
+  DAEMON_CHAT_LIVE_TURN_PLATFORMS,
+  type ChatLiveTurnRouteOptions,
+} from '../canopy-runtime/daemon-chat-live-turns-route';
+import {
+  daemonChatRouteSession,
+  readerQueueSnapshots,
+  resolveDaemonChatRoute,
+  typedChatDaemonError,
+} from '../canopy-runtime/daemon-chat-session';
+import {
+  daemonUnreachableReason,
+  LATCHING_UNREACHABLE_REASONS,
+} from '../canopy-runtime/electron-daemon-connection';
 import { RemoteControlServiceError } from './remote-control-service-error';
-import type { PipelinePackageCapabilityOverlay } from '@canopy/execution-engine/types/pipeline';
-
-const CURSOR_CONNECT_MESSAGE =
-  'Connect Cursor in Settings to send with Cursor, or choose another model.';
 
 /**
  * A standalone summary's turn fields, from the chat's live session: whether
@@ -209,307 +106,6 @@ function standaloneTurnFields(
   };
 }
 
-/**
- * Cowork runs Cursor on the managed runtime like a worktree chat. Every entry
- * that would persist a Cursor routing decision checks the runtime first so a
- * disconnected runtime never leaves a dead Work Entry or message behind.
- */
-async function assertCursorRuntimeForCowork(): Promise<void> {
-  if (!(await isCursorRuntimeAvailable())) {
-    throw new Error(CURSOR_CONNECT_MESSAGE);
-  }
-}
-
-export interface StandaloneChatServiceOptions {
-  executionContext?: string;
-  getWindow?: () => BrowserWindow | null;
-  /**
-   * Checked right before a send saves or queues its prompt, so a Portal
-   * pairing revoked while the send was being prepared stops it.
-   */
-  canCommitSend?: () => boolean;
-}
-
-function assertCanCommitSend(options: StandaloneChatServiceOptions): void {
-  if (options.canCommitSend?.() === false) {
-    throw new RemoteControlServiceError(
-      'invalid_target',
-      'The paired session is no longer authorized.',
-    );
-  }
-}
-
-type StandaloneChatSendRequest = Omit<
-  RemoteControlStandaloneChatSendPayload,
-  'fileReferences'
-> & {
-  fileReferences?: FileReference[];
-  planMode?: boolean;
-  modelConfig?: AgentModelConfig;
-  thinkingLevel?: ThinkingLevel;
-  providerType?: AgentProviderType;
-  executionHarness?: ModelHarness;
-  pluginSelections?: ChatTabPluginSelections;
-  packageOverlay?: PipelinePackageCapabilityOverlay;
-  deferredToolsAllowed?: boolean;
-  initiationSource?: UsageInitiationSource;
-  automationName?: string;
-  approvalMode?: ApprovalMode;
-  sessionApprovalRules?: ApprovalRule[];
-  /**
-   * Existing Work Entry that receives a brand-new chat, instead of a Work
-   * Entry created for it. Local callers only (automations); not part of the
-   * Portal payload.
-   */
-  workEntryId?: string;
-  /**
-   * Trusted marker from a validated Portal command origin: an external MCP
-   * agent sent this message for the person. Never read from the payload.
-   */
-  agentSent?: AgentSentInfo;
-};
-
-type StandaloneChatSendResult = {
-  ok: true;
-  chatId: string;
-  userMessageId: string;
-  workEntryId?: string;
-  /** Whether the message started its turn or waits behind the running one. */
-  delivery: 'accepted' | 'queued';
-};
-
-const standaloneChatSendInFlight = new Map<
-  string,
-  Promise<StandaloneChatSendResult>
->();
-
-function getNullWindow(): BrowserWindow | null {
-  return null;
-}
-
-function upsertMessage(
-  messages: PersistedChatMessage[],
-  message: PersistedChatMessage,
-): PersistedChatMessage[] {
-  const index = messages.findIndex((candidate) => candidate.id === message.id);
-  if (index === -1) return [...messages, message];
-  return messages.map((candidate, candidateIndex) =>
-    candidateIndex === index ? message : candidate,
-  );
-}
-
-function upsertMessages(
-  messages: PersistedChatMessage[],
-  nextMessages: PersistedChatMessage[],
-): PersistedChatMessage[] {
-  return nextMessages.reduce(upsertMessage, messages);
-}
-
-function firstLineTitle(text: string): string {
-  const first = text
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find(Boolean);
-  return first ? first.slice(0, 60) : `${REMOTE_CONTROL_LABEL} chat`;
-}
-
-function capturedExecutionHarnessForStandaloneTab(
-  tab: PersistedChatTab | undefined,
-  workspaceId: string,
-  entryId: string,
-  allowEmptySelectionChange = false,
-): ModelHarness | undefined {
-  if (!tab) return undefined;
-  const hasCapturedHarness =
-    (!allowEmptySelectionChange && tab.executionHarness !== undefined) ||
-    (tab.transcript?.messageCount ??
-      tab.transcript?.committedMessageCount ??
-      tab.messages.length) > 0 ||
-    hasChatContinuationSession(tab) ||
-    getActiveChatIds(workspaceId, entryId).includes(tab.id);
-  return hasCapturedHarness
-    ? resolvePersistedChatExecutionHarness(tab)
-    : undefined;
-}
-
-async function upsertStandaloneMessages(input: {
-  executionContext?: string;
-  workspaceId: string;
-  entryId: string;
-  chatId: string;
-  messages: PersistedChatMessage[];
-  model?: string;
-  providerType?: AgentProviderType;
-  executionHarness?: ModelHarness;
-  modelConfig?: AgentModelConfig;
-  thinkingLevel?: ThinkingLevel;
-  planMode?: boolean;
-  pluginSelections?: ChatTabPluginSelections;
-  deferredToolsAllowed?: boolean;
-  newChatStartedWatcherFiredAt?: string;
-  approvalMode?: ApprovalMode;
-  sessionApprovalRules?: ApprovalRule[];
-  onTabObserved?: (existed: boolean) => void;
-  /** Checked inside the queued mutation, right before the prompt is written. */
-  canCommitSend?: () => boolean;
-}): Promise<PersistedChatTab> {
-  return enqueueChatTabMutation(input.workspaceId, input.entryId, async () => {
-    const tabsFile = await readChatTabsFile(input.workspaceId, input.entryId, {
-      chatIds: [input.chatId],
-    });
-    const existing = tabsFile.tabs.find((tab) => tab.id === input.chatId);
-    input.onTabObserved?.(existing !== undefined);
-    const selectedModel = input.model ?? existing?.model;
-    const modelHarness = selectedModel
-      ? getExecutionHarnessForModel(selectedModel)
-      : undefined;
-    const capturedHarness = capturedExecutionHarnessForStandaloneTab(
-      existing,
-      input.workspaceId,
-      input.entryId,
-    );
-    if (
-      input.model !== undefined &&
-      existing?.model !== input.model &&
-      capturedHarness !== undefined &&
-      modelHarness !== undefined &&
-      capturedHarness !== modelHarness
-    ) {
-      throw new Error(
-        `Cannot send a started standalone chat through the "${modelHarness}" execution harness because it was captured on "${capturedHarness}".`,
-      );
-    }
-    const executionHarness = capturedHarness ?? modelHarness;
-    const firstMessage = input.messages[0];
-    const nowIso = new Date(
-      firstMessage?.timestamp ?? Date.now(),
-    ).toISOString();
-    const tab: PersistedChatTab = existing
-      ? {
-          ...existing,
-          messages: upsertMessages(existing.messages, input.messages),
-          ...(input.model == null ? {} : { model: input.model }),
-          ...(input.providerType == null
-            ? {}
-            : { providerType: input.providerType }),
-          ...(executionHarness ? { executionHarness } : {}),
-          ...(input.modelConfig == null
-            ? {}
-            : {
-                modelConfig: mergeAgentModelConfig(
-                  existing.modelConfig,
-                  input.modelConfig,
-                ),
-              }),
-          ...(input.thinkingLevel == null
-            ? {}
-            : { thinkingLevel: input.thinkingLevel }),
-          ...(typeof input.planMode === 'boolean'
-            ? { planMode: input.planMode }
-            : {}),
-          ...(input.pluginSelections == null
-            ? {}
-            : { pluginSelections: input.pluginSelections }),
-          ...(input.approvalMode == null
-            ? {}
-            : { approvalMode: input.approvalMode }),
-          ...(input.sessionApprovalRules == null
-            ? {}
-            : { sessionApprovalRules: input.sessionApprovalRules }),
-          ...(typeof input.deferredToolsAllowed === 'boolean'
-            ? { deferredToolsAllowed: input.deferredToolsAllowed }
-            : {}),
-        }
-      : {
-          id: input.chatId,
-          automaticTitleState: 'pending',
-          title: firstLineTitle(
-            input.messages
-              .flatMap((message) => message.blocks)
-              .filter(
-                (block): block is { type: 'text'; text: string } =>
-                  block.type === 'text',
-              )
-              .map((block) => block.text)
-              .join('\n'),
-          ),
-          createdAt: nowIso,
-          messages: input.messages,
-          kind: 'chat',
-          ...newChatPluginDefaultsStamp(input.workspaceId),
-          ...(input.model == null ? {} : { model: input.model }),
-          ...(input.providerType == null
-            ? {}
-            : { providerType: input.providerType }),
-          ...(executionHarness ? { executionHarness } : {}),
-          ...(input.modelConfig == null
-            ? {}
-            : { modelConfig: input.modelConfig }),
-          ...(input.thinkingLevel == null
-            ? {}
-            : { thinkingLevel: input.thinkingLevel }),
-          ...(typeof input.planMode === 'boolean'
-            ? { planMode: input.planMode }
-            : {}),
-          ...(input.pluginSelections == null
-            ? {}
-            : { pluginSelections: input.pluginSelections }),
-          ...(input.approvalMode == null
-            ? {}
-            : { approvalMode: input.approvalMode }),
-          ...(input.sessionApprovalRules == null
-            ? {}
-            : { sessionApprovalRules: input.sessionApprovalRules }),
-          ...(typeof input.deferredToolsAllowed === 'boolean'
-            ? { deferredToolsAllowed: input.deferredToolsAllowed }
-            : {}),
-        };
-    if (input.executionContext !== undefined)
-      tab.executionContext = input.executionContext;
-    if (input.newChatStartedWatcherFiredAt) {
-      delete tab.newChatStartedWatcherPending;
-      tab.newChatStartedWatcherFiredAt = input.newChatStartedWatcherFiredAt;
-    }
-    if (input.canCommitSend?.() === false) {
-      throw new RemoteControlServiceError(
-        'invalid_target',
-        'The paired session is no longer authorized.',
-      );
-    }
-    await writeChatTabsFile(input.workspaceId, input.entryId, {
-      ...tabsFile,
-      tabs: existing
-        ? tabsFile.tabs.map((candidate) =>
-            candidate.id === input.chatId ? tab : candidate,
-          )
-        : [...tabsFile.tabs, tab],
-      activeTabId: input.chatId,
-    });
-    return tab;
-  });
-}
-
-async function persistStandaloneChatDescription(input: {
-  workspaceId: string;
-  entryId: string;
-  chatId: string;
-  description: string;
-}): Promise<void> {
-  await enqueueChatTabMutation(input.workspaceId, input.entryId, async () => {
-    const tabsFile = await readChatTabsFile(input.workspaceId, input.entryId);
-    const existing = tabsFile.tabs.find((tab) => tab.id === input.chatId);
-    if (!existing) return;
-    await writeChatTabsFile(input.workspaceId, input.entryId, {
-      ...tabsFile,
-      tabs: tabsFile.tabs.map((tab) =>
-        tab.id === input.chatId
-          ? { ...tab, description: input.description }
-          : tab,
-      ),
-    });
-  });
-}
-
 function validateStandaloneProjectId(value: string): string {
   validateId(value, 'projectId');
   return value;
@@ -525,186 +121,6 @@ async function readStandaloneProjects(
     if (strict) throw error;
     return [];
   }
-}
-
-export async function createStandaloneChatTab(
-  request: RemoteControlStandaloneChatCreatePayload,
-  options: {
-    commandId: string;
-    dispatchCommand: (
-      request: ChatCommandRequest,
-      options?: ChatCommandExecutionOptions,
-    ) => Promise<ChatCommandResult>;
-    seed: Omit<
-      Extract<ChatCommand, { type: 'chat.create_tab' }>,
-      'type' | 'tabId'
-    >;
-    canCreate: () => boolean;
-  },
-): Promise<RemoteControlStandaloneChatCreateResult> {
-  validateStandaloneProjectId(request.projectLocalId);
-  validateId(request.chatId, 'chatId');
-  if (request.workEntryId !== undefined) {
-    try {
-      validateId(request.workEntryId, 'workEntryId');
-    } catch {
-      throw new RemoteControlServiceError(
-        'invalid_payload',
-        'Invalid standalone chat create payload.',
-      );
-    }
-  }
-  const assertAuthorized = (): void => {
-    if (!options.canCreate()) {
-      throw new RemoteControlServiceError(
-        'invalid_target',
-        'The paired session is no longer authorized.',
-      );
-    }
-  };
-  assertAuthorized();
-  const resolved = await resolveStandaloneChatTarget(request);
-  if (resolved.isArchived) {
-    throw new RemoteControlServiceError(
-      request.workEntryId === undefined ? 'invalid_target' : 'not_found',
-      'Archived chats must be restored before they can be used.',
-    );
-  }
-  const workspaceId = resolved.workspaceId;
-  await assertCoworkWorkspaceRootPresent(workspaceId);
-  const entryId = resolved.entryId ?? request.workEntryId ?? request.chatId;
-  return getChatStateService().runWithScopeActivity(
-    { projectId: workspaceId, worktreeId: entryId },
-    async () => {
-      assertAuthorized();
-      const projects = await readStandaloneProjects();
-      if (!projects.some((project) => project.id === workspaceId)) {
-        throw new RemoteControlServiceError(
-          'not_found',
-          'The selected project is no longer available.',
-        );
-      }
-      const current = await resolveWorkEntryForChat(
-        workspaceId,
-        request.chatId,
-      );
-      const entryIds = await listWorkEntryIds(workspaceId);
-      if (request.workEntryId !== undefined) {
-        if (
-          !entryIds.includes(request.workEntryId) ||
-          current.archivedInEntryId !== null ||
-          (current.entryId !== null && current.entryId !== request.workEntryId)
-        ) {
-          throw new RemoteControlServiceError(
-            'not_found',
-            'The selected Work Entry is no longer available.',
-          );
-        }
-      } else if (
-        current.archivedInEntryId !== null ||
-        (current.entryId !== null && current.entryId !== entryId)
-      ) {
-        throw new RemoteControlServiceError(
-          'invalid_target',
-          'The selected chat target changed.',
-        );
-      }
-      const registered = entryIds.includes(entryId);
-      if (
-        registered &&
-        current.entryId === null &&
-        request.workEntryId === undefined
-      ) {
-        const file = await readChatTabsFile(workspaceId, entryId);
-        if (file.tabs.length > 0) {
-          throw new RemoteControlServiceError(
-            'invalid_target',
-            'This chat identifier belongs to another work entry.',
-          );
-        }
-      }
-      assertAuthorized();
-      let groupError: string | undefined;
-      if (!registered) {
-        await createWorkEntry(workspaceId, {
-          id: entryId,
-          ...(request.sidebarItemGroupName === undefined &&
-          request.sidebarItemGroupId !== undefined
-            ? { sidebarItemGroupId: request.sidebarItemGroupId }
-            : {}),
-          assertCanCommit: assertAuthorized,
-        });
-        if (request.sidebarItemGroupName !== undefined) {
-          assertAuthorized();
-          try {
-            await sidebarItemGroupsService.assignItemToNamedGroup({
-              scope: { workspaceLocalId: workspaceId },
-              itemId: entryId,
-              name: request.sidebarItemGroupName.name,
-              ...(request.sidebarItemGroupName.color === undefined
-                ? {}
-                : { color: request.sidebarItemGroupName.color }),
-            });
-          } catch {
-            groupError = 'Work Entry was created without the requested group.';
-          }
-        }
-      }
-      assertAuthorized();
-      if (request.workEntryId !== undefined) {
-        const latest = await resolveWorkEntryForChat(
-          workspaceId,
-          request.chatId,
-        );
-        if (
-          !(await listWorkEntryIds(workspaceId)).includes(
-            request.workEntryId,
-          ) ||
-          latest.archivedInEntryId !== null ||
-          (latest.entryId !== null && latest.entryId !== request.workEntryId)
-        ) {
-          throw new RemoteControlServiceError(
-            'not_found',
-            'The selected Work Entry is no longer available.',
-          );
-        }
-      }
-      const result = await options.dispatchCommand(
-        {
-          schemaVersion: 1,
-          commandId: options.commandId,
-          projectId: workspaceId,
-          worktreeId: entryId,
-          origin: 'portal',
-          command: {
-            ...options.seed,
-            type: 'chat.create_tab',
-            tabId: request.chatId,
-          },
-        },
-        { canCommitCreate: options.canCreate },
-      );
-      if (
-        result.outcome !== 'applied' &&
-        result.outcome !== 'already_applied'
-      ) {
-        throw new RemoteControlServiceError(
-          result.outcome === 'not_found' ? 'not_found' : 'execution_failed',
-          result.reason ?? 'The new chat could not be created.',
-        );
-      }
-      assertAuthorized();
-      return {
-        ok: true,
-        chatId: request.chatId,
-        projectLocalId: workspaceId,
-        projectId: workspaceId,
-        worktreeId: entryId,
-        workEntryId: entryId,
-        ...(groupError === undefined ? {} : { groupError }),
-      };
-    },
-  );
 }
 
 interface ResolvedStandaloneChatTarget {
@@ -992,12 +408,89 @@ function projectWorkEntryFields(
   };
 }
 
-async function resolveStandaloneDeferredToolsAllowed(
-  persisted: boolean | undefined,
-): Promise<boolean> {
-  if (persisted !== undefined) return persisted;
-  const preferences = await readPreferencesFile().catch(() => null);
-  return preferences?.deferredToolsStandaloneChatsEnabled ?? true;
+/**
+ * CAN-9199 CQ-2c-S: a Work Entry's queue as core-daemon holds it under the
+ * `daemon` route (its rows, and the chats running a queue turn).
+ */
+export interface StandaloneDaemonQueue {
+  readonly snapshots: readonly ChatQueueUpdatedEvent[];
+  readonly runningChatIds: ReadonlySet<string>;
+}
+
+/**
+ * CAN-9199 CQ-2c-S: a session that could not be opened or kept (host
+ * identity, data folder, connect, lost connection), or any untyped failure
+ * while opening it, is a typed `unavailable` with a safe message; the host
+ * error stays only as the cause. It retries unless a new attempt would only
+ * repeat it. A daemon refusal stays typed as it was.
+ */
+function typedDaemonQueueReadError(error: unknown, opening: boolean): unknown {
+  const reason =
+    daemonUnreachableReason(error) ??
+    (opening &&
+    !(error instanceof CanopyClientError) &&
+    !(error instanceof CanopyOperationError)
+      ? 'host_unavailable'
+      : null);
+  if (reason === null) return typedChatDaemonError(error);
+  return new CanopyOperationError(
+    {
+      kind: 'unavailable',
+      message: 'The desktop daemon is not reachable now.',
+      details: { reason },
+      retry: LATCHING_UNREACHABLE_REASONS.has(reason)
+        ? { kind: 'never' }
+        : { kind: 'same_request', delayMs: 1_000 },
+    },
+    error,
+  );
+}
+
+/**
+ * CAN-9199 CQ-2c-S: one cowork Work Entry's daemon queue, read on main's
+ * shared read-only chat session: the queued rows in the reader projection
+ * (no host path, whatever grants the daemon gave the session) and then
+ * the chats running a queue turn. `null` under `in_process`; a
+ * failed read throws typed, with no fallback. A cowork scope needs no
+ * legacy standalone alias mapping.
+ */
+export async function readStandaloneDaemonQueue(
+  scope: { projectId: string; worktreeId: string },
+  options: ChatLiveTurnRouteOptions = {},
+): Promise<StandaloneDaemonQueue | null> {
+  if (
+    resolveDaemonChatRoute(DAEMON_CHAT_LIVE_TURN_PLATFORMS, options)() !==
+    'daemon'
+  )
+    return null;
+  const client = await daemonChatRouteSession(
+    options,
+    'electron-main:chat-live-turns',
+    true,
+  ).catch((error: unknown) => {
+    throw typedDaemonQueueReadError(error, true);
+  });
+  try {
+    const wire = { workspaceId: scope.projectId, worktreeId: scope.worktreeId };
+    // Rows first, then turns, never in parallel: a row that leaves the queue
+    // to start its turn while the rows are read is running by the time the
+    // turns are read. Turns read first (or alongside) could miss it in both
+    // answers and report the chat idle, unlocking its model and harness.
+    const full = await client.query('core.chat.queue.snapshot.get', {
+      scope: wire,
+    });
+    const { runningTurns } = await client.query(
+      'core.chat.queue.snapshot.get',
+      { scope: wire, runningTurnsOnly: true },
+    );
+    return {
+      snapshots: readerQueueSnapshots(full)
+        .snapshots as unknown as ChatQueueUpdatedEvent[],
+      runningChatIds: new Set(runningTurns?.map(({ chatId }) => chatId)),
+    };
+  } catch (error) {
+    throw typedDaemonQueueReadError(error, false);
+  }
 }
 
 /**
@@ -1019,9 +512,12 @@ function buildStandaloneChatSummary(
     workEntry?: WorkEntryChatSummaryListItem;
     /** The Work Entry's file-backed questions; omit for streaming updates. */
     pendingQuestions?: readonly PersistedPendingQuestion[];
+    /** The Work Entry's daemon queue; main's own queue is not read. */
+    daemonQueue?: StandaloneDaemonQueue;
   },
 ): RemoteControlStandaloneChatSummary {
   const workEntryId = options?.workEntry?.entryId;
+  const daemonQueue = options?.daemonQueue;
   // The canonical turn decides, as for worktree chats (turn-state phase 41b).
   const chatState = getChatStateService();
   const canonicalTurn =
@@ -1038,11 +534,13 @@ function buildStandaloneChatSummary(
       : summaryTurnActive(
           options?.hasActiveChat === true ||
             (workEntryId !== undefined &&
-              getChatQueueService().isTurnActive({
-                projectId,
-                worktreeId: workEntryId,
-                chatId: tab.id,
-              })),
+              (daemonQueue
+                ? daemonQueue.runningChatIds.has(tab.id)
+                : getChatQueueService().isTurnActive({
+                    projectId,
+                    worktreeId: workEntryId,
+                    chatId: tab.id,
+                  }))),
           canonicalTurn?.phase,
         );
   const lastTurnEnd = projectRemoteControlLastTurnEnd(tab);
@@ -1059,9 +557,10 @@ function buildStandaloneChatSummary(
     ? getSession(projectId, workEntryId, tab.id)?.getSteeringCapabilities?.()
     : undefined;
   const queueSnapshot = workEntryId
-    ? getChatQueueService()
-        .getWorktreeSnapshots(projectId, workEntryId)
-        .find((snapshot) => snapshot.chatId === tab.id)
+    ? (
+        daemonQueue?.snapshots ??
+        getChatQueueService().getWorktreeSnapshots(projectId, workEntryId)
+      ).find((snapshot) => snapshot.chatId === tab.id)
     : undefined;
   const queuedMessages = queueSnapshot
     ? queueSnapshot.queue.map((message) => ({
@@ -1087,7 +586,9 @@ function buildStandaloneChatSummary(
           ? { steerBlockedByCapabilityChange: true }
           : {}),
         ...queuedMessageWaitingFields(message),
-        ...(message.attachmentPaths?.length ||
+        // A daemon row in the reader projection carries only the flag.
+        ...((message as { hasAttachments?: boolean }).hasAttachments ||
+        message.attachmentPaths?.length ||
         message.fileReferences?.length ||
         message.attachmentPromptContexts?.length
           ? { hasAttachments: true }
@@ -1223,6 +724,7 @@ function buildCompactStandaloneChatSummary(
   scheduledMessagesIndex:
     | ReadonlyMap<string, RemoteControlChatScheduledMessages>
     | undefined,
+  daemonQueue: StandaloneDaemonQueue | undefined,
 ): RemoteControlStandaloneChatSummary {
   const { pluginSelectionsDetail, ...summary } = buildStandaloneChatSummary(
     projectId,
@@ -1243,13 +745,15 @@ function buildCompactStandaloneChatSummary(
       pluginSelections: chat.pluginSelections,
     },
     {
-      hasActiveChat: getActiveChatIds(projectId, entry.entryId).includes(
-        chat.id,
-      ),
+      // CAN-9199 CQ-2c-S: under the `daemon` route the turn runs there.
+      hasActiveChat:
+        getActiveChatIds(projectId, entry.entryId).includes(chat.id) ||
+        daemonQueue?.runningChatIds.has(chat.id) === true,
       lastMessageAt: chat.lastMessageAt,
       workEntry: entry,
       includeDelivery: false,
       scheduledMessagesIndex,
+      ...(daemonQueue ? { daemonQueue } : {}),
     },
   );
   // Compact entries do not retain this policy. Omit the unknown value so a
@@ -1291,6 +795,14 @@ export async function listStandaloneChats(options?: {
       ? await listWorkEntryChatSummaries(project.id, { strict: true })
       : await listWorkEntryChatSummaries(project.id);
     for (const entry of entries) {
+      if (entry.chats.length === 0) continue;
+      // CAN-9199 CQ-2c-S: under the `daemon` route core-daemon owns this
+      // queue. A failed read fails the snapshot, never an empty queue.
+      const daemonQueue =
+        (await readStandaloneDaemonQueue({
+          projectId: project.id,
+          worktreeId: entry.entryId,
+        })) ?? undefined;
       for (const chat of entry.chats) {
         summaries.push(
           await withLiveSessionQuestions(
@@ -1300,6 +812,7 @@ export async function listStandaloneChats(options?: {
               entry,
               chat,
               scheduledMessagesIndex,
+              daemonQueue,
             ),
           ),
         );
@@ -1449,1495 +962,4 @@ export function emitStandaloneWorkspaceWorkEntrySummaries(): void {
 /** Stale the desktop session snapshot after cowork chats are removed. */
 export function emitStandaloneChatRemovals(): void {
   requestDesktopSessionSnapshotInvalidation('standalone-chat.removals');
-}
-
-/**
- * Persist a model on a standalone/cowork chat tab WITHOUT sending a message
- * (`portal.standalone_chat.set_model`, CAN-1219), then re-project the summary so
- * the portal's standalone model picker reconciles. Rejects unknown model ids so
- * the ack never claims success for a model that never persists.
- */
-export async function setStandaloneChatModel(
-  payload: RemoteControlStandaloneChatSetModelPayload,
-  options: StandaloneChatServiceOptions = {},
-): Promise<{ ok: true }> {
-  validateId(payload.chatId, 'chatId');
-  const knownModel = resolveKnownModel(payload.model);
-  if (!knownModel) {
-    throw new Error('model must be a known model id.');
-  }
-  const model = await pinInheritingAgentToDestination(
-    knownModel,
-    (await resolveStandaloneChatTarget(payload)).workspaceId,
-  );
-  const { workspaceId, entryId } = await resolveStandaloneChatTarget(payload);
-  if (!entryId) throw new Error('standalone chat not found.');
-  const workOwner = await resolveAiCreditsScopeOwner({
-    kind: 'work',
-    projectId: workspaceId,
-    worktreeId: entryId,
-    chatId: payload.chatId,
-  });
-  if (await isModelBlockedByStoredPolicy(model, workOwner)) {
-    throw new Error('This model is blocked by your organization policy.');
-  }
-  const gatewayCheck = await checkModelGatewayRoute(model, workOwner);
-  if (!gatewayCheck.ok) {
-    throw new Error(gatewayCheck.message);
-  }
-  await enqueueChatTabMutation(workspaceId, entryId, async () => {
-    const tabsFile = await readChatTabsFile(workspaceId, entryId);
-    const existing = tabsFile.tabs.find((tab) => tab.id === payload.chatId);
-    if (!existing) {
-      throw new Error('standalone chat not found.');
-    }
-    const targetHarness = resolveChatModelChangeHarness(
-      existing,
-      model,
-      payload.executionHarness,
-    );
-    if (targetHarness && !supportsChatHarnessChoice(model, targetHarness)) {
-      throw new Error('This model does not support the selected harness.');
-    }
-    if (!targetHarness) {
-      throw new Error(
-        `No execution harness is available for model "${model}".`,
-      );
-    }
-    await assertAgentModelAdmission(model, {
-      projectId: workspaceId,
-      worktreeId: entryId,
-      chatId: payload.chatId,
-      executionHarness: targetHarness,
-    });
-    const capturedHarness = capturedExecutionHarnessForStandaloneTab(
-      existing,
-      workspaceId,
-      entryId,
-      true,
-    );
-    if (capturedHarness !== undefined && capturedHarness !== targetHarness) {
-      throw new Error(
-        `Cannot change a started standalone chat from the "${capturedHarness}" execution harness to "${targetHarness}".`,
-      );
-    }
-    if (targetHarness === 'copilot' && !(await isCopilotRuntimeAvailable()))
-      throw new Error('Connect Copilot in Settings.');
-    if (targetHarness === 'cursor') await assertCursorRuntimeForCowork();
-    if (targetHarness === 'opencode')
-      await assertOpenCodeSelectionAvailable({
-        model,
-        session: {
-          projectId: workspaceId,
-          worktreeId: entryId,
-          chatId: payload.chatId,
-        },
-      });
-    const providerType = getProviderForChatModel(model, targetHarness);
-    if (providerType === undefined) {
-      throw new Error(`No provider is available for model "${model}".`);
-    }
-    const executionHarness = capturedHarness ?? targetHarness;
-    const result = await getChatStateService().command({
-      schemaVersion: 1,
-      commandId: `standalone-model-${randomUUID()}`,
-      projectId: workspaceId,
-      worktreeId: entryId,
-      command: {
-        type: 'chat.set_model',
-        tabId: payload.chatId,
-        model,
-        providerType,
-        executionHarness,
-      },
-    });
-    if (result.outcome !== 'applied' && result.outcome !== 'already_applied') {
-      throw new Error(
-        `Canonical model change was ${result.outcome}: ${result.reason ?? 'unknown reason'}`,
-      );
-    }
-  });
-  sendToWindow(
-    options.getWindow?.() ?? null,
-    IPC_CHANNELS.standaloneChatMetaUpdated,
-    { projectId: workspaceId, chatId: payload.chatId },
-  );
-  return { ok: true };
-}
-
-/**
- * Narrow a provider to the three `defaultChatModelByProvider` keys, defaulting
- * to `'claude'` — which is also what `dispatchWorktreeChatTurn` falls back to
- * when no provider and no model are supplied.
- */
-/**
- * The model a cowork send would dispatch, plus whether it could be resolved at
- * all. Consumed by the Portal adapter's pre-send policy check
- * (`portal.standalone_chat.send`).
- *
- * This mirrors {@link sendStandaloneChatMessage}'s dispatch precedence exactly,
- * because judging anything else is a defect in one direction or the other:
- *
- *  1. `input.model` — an explicit pick; the tab is overwritten with it and it
- *     is what runs, so nothing else can execute.
- *  2. otherwise the model persisted on the chat tab — what the composer shows,
- *     and (since dispatch now passes `request.model ?? sentTab.model`) what
- *     actually runs. Mobile relies on this: it persists its pick through
- *     `set_model` and then sends neither `model` nor `providerType`.
- *  3. otherwise `defaultChatModelByProvider[provider]`, where the provider is
- *     `input.providerType` when the caller supplies one (the Portal adapter
- *     forwards the payload's field) and `'claude'` otherwise — the same
- *     fallback `dispatchWorktreeChatTurn` applies.
- *
- * A union of all three was tried and is wrong: it refuses a send that would
- * have run a PERMITTED model merely because some model the turn will never
- * reach is blocked. For a chat pinned to a permitted pick under an org that
- * blocks the default, that is a permanent outage with no client-side remedy.
- * "Refuse over substitute" is satisfied by the precedence itself — a chat
- * pinned to a now-blocked model is refused at step 2 rather than quietly
- * falling through to a different default.
- *
- * `readable: false` means the dispatched model is genuinely unknown — either
- * preferences could not be read, or they carried no concrete default for a
- * policed provider. Callers must not treat that as "no model":
- * `isModelBlockedByStoredPolicy(undefined)` answers `false`, so an unknown
- * model would otherwise run with no policy evaluation anywhere in the stack.
- *
- * Read-only and never throws. An unresolvable target contributes no PERSISTED
- * candidate — the provider default at step 3 is still judged, because that is
- * what the send would dispatch if it got that far.
- */
-/** Account harnesses require an explicit model and never use a default lane. */
-function accountHarnessFor(
-  providerType: string | undefined,
-  executionHarness: string | undefined,
-): 'cursor' | 'copilot' | 'antigravity' | 'opencode' | undefined {
-  if (
-    executionHarness === 'cursor' ||
-    executionHarness === 'copilot' ||
-    executionHarness === 'antigravity' ||
-    executionHarness === 'opencode'
-  )
-    return executionHarness;
-  if (
-    providerType === 'cursor' ||
-    providerType === 'copilot' ||
-    providerType === 'antigravity' ||
-    providerType === 'opencode'
-  )
-    return providerType;
-  return undefined;
-}
-
-/**
- * The model the live session for this chat holds, if that session is itself a
- * Cursor session. It is the model a model-less Cowork Cursor send runs on, so
- * it is what the policy preflight judges and what dispatch is handed. A live
- * Claude or Codex session's model is ignored here: pairing it with the Cursor
- * provider would start a Cursor session for another provider's model id.
- */
-function resolveLiveAccountSessionModel(
-  workspaceId: string,
-  entryId: string,
-  chatId: string,
-  harness: 'cursor' | 'copilot' | 'antigravity' | 'opencode',
-): ReturnType<typeof getSessionSelectedModel> {
-  if (getSessionProviderType(workspaceId, entryId, chatId) !== harness)
-    return undefined;
-  return getSessionSelectedModel(workspaceId, entryId, chatId);
-}
-
-export async function resolveStandaloneChatPolicyModels(input: {
-  projectId?: string;
-  projectLocalId?: string;
-  chatId: string;
-  model?: string;
-  providerType?: AgentProviderType;
-}): Promise<{
-  readable: boolean;
-  models: string[];
-  /**
-   * Set when lane resolution found NO dispatchable model at all.
-   *
-   * Distinct from `readable: false`, which means "we could not read what would
-   * dispatch". This one is a definite answer — nothing can run — and the send
-   * must be refused for it REGARDLESS of whether an org policy is active. It
-   * previously collapsed into `readable: false`: without a policy the send
-   * proceeded, minted a durable Work Entry, persisted the user message and then
-   * threw in dispatch (exactly the partial state this preflight exists to
-   * prevent); with a policy it was refused as a policy read failure, which is
-   * the wrong diagnosis.
-   */
-  noDispatchableModel?: {
-    missing: 'billing-lane' | 'policy-allowance' | 'both';
-  };
-  /**
-   * Set when the dispatched provider is Cursor and no concrete model exists.
-   * Cursor bills to its own account and has no default lane, so there is
-   * nothing the lane resolver could judge or run; asking it would substitute
-   * a Claude default the send would never use. Every caller refuses with the
-   * choose-a-Cursor-model message before writing anything.
-   */
-  cursorModelRequired?: true;
-  copilotModelRequired?: true;
-  antigravityModelRequired?: true;
-  opencodeModelRequired?: true;
-}> {
-  const models = new Set<string>();
-  // Step 1. The tab is overwritten with this and dispatch runs it, so
-  // neither the previous tab model nor any default can execute.
-  let concreteModel: string | undefined = input.model;
-  let persistedProvider: AgentProviderType | undefined;
-  let persistedHarness: string | undefined;
-  let liveTarget: { workspaceId: string; entryId: string } | undefined;
-  let credentialWorkspaceId: string | undefined;
-  try {
-    const { workspaceId, entryId } = await resolveStandaloneChatTarget(input);
-    credentialWorkspaceId = workspaceId;
-    if (entryId) {
-      liveTarget = { workspaceId, entryId };
-      const tabsFile = await readChatTabsFile(workspaceId, entryId);
-      const tab = tabsFile.tabs.find((entry) => entry.id === input.chatId);
-      persistedHarness = tab?.executionHarness;
-      // Step 2. Dispatch passes `request.model ?? sentTab.model`, so this is
-      // the model that runs — judging it is judging the dispatched model,
-      // and a chat pinned to a now-blocked model is refused here rather
-      // than silently running a different default.
-      concreteModel ??= tab?.model;
-      // When no model is persisted a default runs. Dispatch passes
-      // `request.providerType ?? sentTab.providerType`, so the tab's provider
-      // selects that default when the caller named none.
-      persistedProvider = tab?.providerType;
-    }
-  } catch {
-    // An unresolvable target contributes no persisted candidate; the send
-    // itself will fail on the same lookup with a real error message.
-  }
-  const credentialScope: LaneCredentialScope =
-    credentialWorkspaceId === undefined
-      ? GLOBAL_LANE_CREDENTIAL_SCOPE
-      : // Mirrors the eventual session spawn, which resolves its Canopy
-        // Environments credentials for this workspace.
-        {
-          workspaceId: credentialWorkspaceId,
-          workOwnerSession: {
-            projectId: STANDALONE_CHAT_PROJECT_ID,
-            worktreeId: credentialWorkspaceId,
-            chatId: input.chatId,
-          },
-        };
-  // The same rule the send path applies: Cursor is the dispatched harness when
-  // the caller's or the tab's provider is Cursor, or the tab's harness is.
-  const accountHarness = accountHarnessFor(
-    input.providerType ?? persistedProvider,
-    persistedHarness,
-  );
-  if (concreteModel === undefined && accountHarness && liveTarget) {
-    // A live Cursor session can hold a model the tab never persisted; it is
-    // the model dispatch runs, so it is the model judged here.
-    concreteModel = resolveLiveAccountSessionModel(
-      liveTarget.workspaceId,
-      liveTarget.entryId,
-      input.chatId,
-      accountHarness,
-    );
-  }
-  if (concreteModel !== undefined) {
-    models.add(concreteModel);
-    // A concrete model is judged by ITS OWN lanes, never by the user's DEFAULT
-    // lane. Running `resolveLaneAwareDefaultSelection` here answered the wrong
-    // question in both directions — see
-    // `resolveConcreteModelDispatchability`'s doc for the Ollama false refusal
-    // and the cross-lane false pass. It is also the expensive question: the
-    // default resolution probes both native providers, the credits context and
-    // the whole policy surface, on every interactive cowork send.
-    //
-    // `readable` asks "do we know what would dispatch?". With a concrete model
-    // we DO, so preferences are not consulted at all here — that file only
-    // decides a default this send will not use. The model itself is still
-    // judged by the caller's policy loop.
-    const dispatchability = await resolveConcreteModelDispatchability(
-      concreteModel,
-      credentialScope,
-    );
-    if (dispatchability === 'no-billing-lane') {
-      return {
-        readable: false,
-        models: Array.from(models),
-        noDispatchableModel: { missing: 'billing-lane' },
-      };
-    }
-    return { readable: true, models: Array.from(models) };
-  }
-  if (accountHarness) {
-    return {
-      readable: true,
-      models: Array.from(models),
-      ...(accountHarness === 'antigravity'
-        ? { antigravityModelRequired: true as const }
-        : accountHarness === 'opencode'
-          ? { opencodeModelRequired: true as const }
-          : accountHarness === 'copilot'
-            ? { copilotModelRequired: true as const }
-            : { cursorModelRequired: true as const }),
-    };
-  }
-  const preferences = await readPreferencesFile().catch(() => null);
-  if (!preferences) {
-    // No concrete model AND no preferences: the dispatched model is genuinely
-    // unknown, which is exactly what `readable: false` means.
-    return { readable: false, models: Array.from(models) };
-  }
-  // Step 3. Which default runs is decided by `dispatchWorktreeChatTurn` as
-  // `options.providerType ?? (options.model ? getProviderForModel(...) :
-  // 'claude')`, and `sendStandaloneChatMessage` now passes
-  // `request.providerType ?? sentTab.providerType`. So the dispatched provider
-  // is the caller's when supplied (the Portal adapter forwards the payload's
-  // field; web sends it on cowork sends), else the tab's, else 'claude' —
-  // and this mirrors that same chain.
-  //
-  // Exactly ONE provider is judged, the one that dispatches. Judging the tab's
-  // provider default *in addition to* the caller's was tried and is wrong:
-  // `ModelDefaultsByProvider.codex` is a required field, so a Codex default
-  // always exists, and an org permitting only Claude blocks it — which
-  // refused every send from any chat that had ever persisted
-  // `providerType: 'codex'`, over a default that send would not run.
-  //
-  // Reached ONLY when no concrete model exists, so the default lane really is
-  // what dispatch runs and asking about it is the right question. The
-  // concrete-model branch above answers a different one — see there.
-  const resolution = await resolveLaneAwareDefaultSelection(
-    preferences,
-    'chat',
-    credentialScope,
-    input.providerType ?? persistedProvider,
-    undefined,
-    // Forced to this chat's provider, so it answers a narrower question than
-    // "what is the user's default model?" and must not stamp the projection.
-    false,
-  );
-  if (resolution.outcome === 'no-dispatchable-model') {
-    return {
-      readable: false,
-      models: Array.from(models),
-      noDispatchableModel: { missing: resolution.missing },
-    };
-  }
-  models.add(resolution.selection.model);
-  return { readable: true, models: Array.from(models) };
-}
-
-export async function sendStandaloneChatMessage(
-  request: StandaloneChatSendRequest,
-  options: StandaloneChatServiceOptions = {},
-): Promise<StandaloneChatSendResult> {
-  if (request.userMessageId === undefined) {
-    return sendStandaloneChatMessageOnce(request, options);
-  }
-  validateId(request.chatId, 'chatId');
-  validateId(request.userMessageId, 'userMessageId');
-  if (request.workEntryId !== undefined) {
-    validateId(request.workEntryId, 'workEntryId');
-  }
-  const requestedWorkspaceId = request.projectLocalId ?? request.projectId;
-  if (requestedWorkspaceId)
-    await assertCoworkWorkspaceRootPresent(requestedWorkspaceId);
-  const resolved = await resolveStandaloneChatTarget(request);
-  if (!requestedWorkspaceId)
-    await assertCoworkWorkspaceRootPresent(resolved.workspaceId);
-  if (resolved.isArchived) {
-    throw new Error(
-      'Archived standalone chats are read-only. Restore the chat before sending a message.',
-    );
-  }
-  if (
-    request.workEntryId !== undefined &&
-    resolved.entryId !== null &&
-    resolved.entryId !== request.workEntryId
-  ) {
-    throw new Error('That chat belongs to a different work entry.');
-  }
-  if (
-    request.workEntryId !== undefined &&
-    resolved.entryId === null &&
-    !(await listWorkEntryIds(resolved.workspaceId)).includes(
-      request.workEntryId,
-    )
-  ) {
-    throw new Error(
-      'The selected work entry is no longer available. Choose another work entry and try again.',
-    );
-  }
-  const key = JSON.stringify([
-    resolved.workspaceId,
-    request.chatId,
-    request.userMessageId,
-  ]);
-  const inFlight = standaloneChatSendInFlight.get(key);
-  if (inFlight) return inFlight;
-  const pending = sendStandaloneChatMessageOnce(request, options, resolved);
-  standaloneChatSendInFlight.set(key, pending);
-  try {
-    return await pending;
-  } finally {
-    if (standaloneChatSendInFlight.get(key) === pending) {
-      standaloneChatSendInFlight.delete(key);
-    }
-  }
-}
-
-async function readExistingStandaloneSendDelivery(input: {
-  workspaceId: string;
-  entryId: string;
-  chatId: string;
-  userMessageId: string;
-}): Promise<'accepted' | 'queued' | undefined> {
-  const target = {
-    projectId: input.workspaceId,
-    worktreeId: input.entryId,
-    chatId: input.chatId,
-  };
-  const [tabsFile, hasTranscriptMessage] = await Promise.all([
-    readChatTabsFile(input.workspaceId, input.entryId, {
-      chatIds: [input.chatId],
-    }),
-    getChatStateService().hasTranscriptMessage(
-      { projectId: input.workspaceId, worktreeId: input.entryId },
-      input.chatId,
-      input.userMessageId,
-    ),
-  ]);
-  const delivery = inputDeliveryViews(
-    tabsFile.tabs.find((tab) => tab.id === input.chatId)?.inputDelivery,
-  ).find((row) => row.id === input.userMessageId);
-  const queue = getChatQueueService();
-  const heldByQueue = queue.holdsUserMessage(target, input.userMessageId);
-  if (!hasTranscriptMessage && delivery === undefined && !heldByQueue) {
-    return undefined;
-  }
-  const isQueued =
-    delivery?.state === 'queued' ||
-    (heldByQueue &&
-      queue.runningTurnUserMessageId(target) !== input.userMessageId &&
-      queue.dispatchingUserMessageId(target) !== input.userMessageId);
-  return isQueued ? 'queued' : 'accepted';
-}
-
-async function sendStandaloneChatMessageOnce(
-  request: StandaloneChatSendRequest,
-  options: StandaloneChatServiceOptions,
-  initialResolved?: ResolvedStandaloneChatTarget,
-): Promise<StandaloneChatSendResult> {
-  const turnDispatchTiming = new TurnDispatchTiming();
-  const requestedWorkspaceId = request.projectLocalId ?? request.projectId;
-  if (requestedWorkspaceId)
-    await assertCoworkWorkspaceRootPresent(requestedWorkspaceId);
-  validateId(request.chatId, 'chatId');
-  if (request.userMessageId !== undefined) {
-    validateId(request.userMessageId, 'userMessageId');
-  }
-  if (request.workEntryId !== undefined) {
-    validateId(request.workEntryId, 'workEntryId');
-  }
-  const resolved =
-    initialResolved ?? (await resolveStandaloneChatTarget(request));
-  if (!requestedWorkspaceId)
-    await assertCoworkWorkspaceRootPresent(resolved.workspaceId);
-  if (request.userMessageId !== undefined) {
-    if (resolved.isArchived) {
-      throw new Error(
-        'Archived standalone chats are read-only. Restore the chat before sending a message.',
-      );
-    }
-    if (
-      request.workEntryId !== undefined &&
-      resolved.entryId !== null &&
-      resolved.entryId !== request.workEntryId
-    ) {
-      throw new Error('That chat belongs to a different work entry.');
-    }
-    const entryId = resolved.entryId ?? request.workEntryId ?? request.chatId;
-    if (
-      request.workEntryId !== undefined &&
-      resolved.entryId === null &&
-      !(await listWorkEntryIds(resolved.workspaceId)).includes(
-        request.workEntryId,
-      )
-    ) {
-      throw new Error(
-        'The selected work entry is no longer available. Choose another work entry and try again.',
-      );
-    }
-    const duplicateDelivery = await readExistingStandaloneSendDelivery({
-      workspaceId: resolved.workspaceId,
-      entryId,
-      chatId: request.chatId,
-      userMessageId: request.userMessageId,
-    });
-    if (duplicateDelivery !== undefined) {
-      return {
-        ok: true,
-        chatId: request.chatId,
-        userMessageId: request.userMessageId,
-        workEntryId: entryId,
-        delivery: duplicateDelivery,
-      };
-    }
-  }
-  if (
-    request.providerType === 'cursor' ||
-    request.executionHarness === 'cursor' ||
-    (request.model && getExecutionHarnessForModel(request.model) === 'cursor')
-  ) {
-    await turnDispatchTiming.measure('auth_preflight', () =>
-      assertCursorRuntimeForCowork(),
-    );
-  }
-
-  if (
-    (request.providerType === 'copilot' ||
-      request.executionHarness === 'copilot' ||
-      (request.model &&
-        getExecutionHarnessForModel(request.model) === 'copilot')) &&
-    !(await turnDispatchTiming.measure('auth_preflight', () =>
-      isCopilotRuntimeAvailable(),
-    ))
-  )
-    throw new Error('Connect Copilot in Settings.');
-  if (
-    (request.providerType === 'opencode' ||
-      request.executionHarness === 'opencode' ||
-      (request.model &&
-        getExecutionHarnessForModel(request.model) === 'opencode')) &&
-    !(await isOpenCodeRuntimeAvailable())
-  )
-    throw new Error('Connect OpenCode in Settings.');
-  const explicitProjectId = request.projectLocalId ?? request.projectId;
-  if (explicitProjectId) {
-    const explicitWorkspaceId = resolveCoworkWorkspaceId(
-      validateStandaloneProjectId(explicitProjectId),
-    );
-    cancelTransientRetriesForWorkspaceChat(
-      explicitWorkspaceId,
-      request.chatId,
-      'manual-send',
-    );
-    cancelTransientRetryForChat(
-      {
-        projectId: STANDALONE_CHAT_PROJECT_ID,
-        worktreeId: explicitWorkspaceId,
-        chatId: request.chatId,
-      },
-      'manual-send',
-    );
-  } else {
-    cancelTransientRetriesForChatId(request.chatId, 'manual-send');
-  }
-  if (resolved.isArchived) {
-    throw new Error(
-      'Archived standalone chats are read-only. Restore the chat before sending a message.',
-    );
-  }
-  const workspaceId = resolved.workspaceId;
-  await assertCoworkWorkspaceRootPresent(workspaceId);
-  if (
-    request.workEntryId !== undefined &&
-    resolved.entryId !== null &&
-    resolved.entryId !== request.workEntryId
-  ) {
-    throw new Error('That chat belongs to a different work entry.');
-  }
-  // A brand-new chat gets its own work entry, reusing the chat id as the
-  // entry id (the same convention migrated entries use), so the desktop
-  // sidebar shows it as a fresh work area — unless the caller targeted an
-  // existing entry for it.
-  let entryId = resolved.entryId ?? request.workEntryId ?? request.chatId;
-  let allocatedEntryCreatedAt: string | undefined;
-  let tabExisted = true;
-  let accepted = false;
-  let ownedMessageIds: string[] = [];
-  return getChatStateService()
-    .runWithScopeActivity(
-      { projectId: workspaceId, worktreeId: entryId },
-      async (): Promise<StandaloneChatSendResult> => {
-        // Target resolution is the address-discovery read needed to identify the
-        // lifecycle scope. Revalidate an existing target after admission so a
-        // deletion that completed during discovery cannot be resurrected.
-        if (resolved.entryId) {
-          const current = await resolveWorkEntryForChat(
-            workspaceId,
-            request.chatId,
-          );
-          if (
-            current.entryId !== resolved.entryId ||
-            current.archivedInEntryId !== null
-          ) {
-            throw new Error(
-              'The selected work entry is no longer available. Choose another work entry and try again.',
-            );
-          }
-        }
-        const { dispatchWorktreeChatTurn } =
-          await import('../lib/worktree-chat-turn');
-        // An explicitly targeted brand-new chat must land in a workspace that
-        // still exists — otherwise a stale remote-control destination would
-        // silently create work-entry data for a deleted workspace (CAN-1989).
-        if (!resolved.entryId && explicitProjectId) {
-          const projects = await readStandaloneProjects();
-          if (!projects.some((project) => project.id === workspaceId)) {
-            throw new Error(
-              'The selected project is no longer available. Choose another project and try again.',
-            );
-          }
-        }
-        if (
-          !resolved.entryId &&
-          request.workEntryId !== undefined &&
-          !(await listWorkEntryIds(workspaceId)).includes(request.workEntryId)
-        ) {
-          throw new Error(
-            'The selected work entry is no longer available. Choose another work entry and try again.',
-          );
-        }
-        const tabsBeforeSend = await readChatTabsFile(workspaceId, entryId);
-        tabExisted = tabsBeforeSend.tabs.some(
-          (tab) => tab.id === request.chatId,
-        );
-        const existingTab = tabsBeforeSend.tabs.find(
-          (tab) => tab.id === request.chatId,
-        );
-        // Settle the model, including one stored on the chat, before the policy
-        // check and before anything is saved or queued.
-        const sendModelPin = await resolveSendModelPin(
-          workspaceId,
-          existingTab?.model,
-          request.model,
-          {
-            worktreeId: entryId,
-            chatId: request.chatId,
-            executionHarness:
-              request.executionHarness ?? existingTab?.executionHarness,
-          },
-        );
-        if (sendModelPin !== undefined) {
-          request = {
-            ...request,
-            model: sendModelPin,
-            providerType:
-              getProviderForModel(sendModelPin) ?? request.providerType,
-            executionHarness: getExecutionHarnessForModel(sendModelPin),
-          };
-        }
-        // A built-in model this account can't pay for (signed out, no AI
-        // Credits) runs as the same model on the user's Personal AI gateway
-        // instead of being refused, as the worktree send does. Before the
-        // policy and billing gates below, so they judge the model that runs.
-        const gatewayRoute = await resolvePersonalGatewaySendRoute(
-          request.model ?? existingTab?.model,
-          {
-            owner: () =>
-              resolveAiCreditsScopeOwner({
-                kind: 'work',
-                projectId: workspaceId,
-                worktreeId: entryId,
-                chatId: request.chatId,
-              }),
-            projectId: workspaceId,
-          },
-        );
-        if (gatewayRoute) {
-          request = {
-            ...request,
-            model: gatewayRoute.model,
-            providerType: gatewayRoute.providerType ?? request.providerType,
-            executionHarness: gatewayRoute.executionHarness,
-          };
-        }
-        const liveSession = existingTab
-          ? getSession(workspaceId, entryId, request.chatId)
-          : undefined;
-        const dispatchedProviderType =
-          request.providerType ?? existingTab?.providerType;
-        const dispatchedExecutionHarness =
-          request.executionHarness ?? existingTab?.executionHarness;
-        const accountHarness = accountHarnessFor(
-          dispatchedProviderType,
-          dispatchedExecutionHarness,
-        );
-        // A live Cursor session can hold a model the tab never persisted. That
-        // is the model the session runs, so when neither the request nor the
-        // tab names one it is what dispatch runs and the policy check judges
-        // (`resolveStandaloneChatPolicyModels` applies the same rule, so the
-        // Portal adapter's preflight agrees with this send). A bare "a session
-        // exists" exemption would instead let dispatch fall to the lane resolver
-        // and replace the live session with a Claude one.
-        const liveSessionModel =
-          accountHarness && liveSession
-            ? resolveLiveAccountSessionModel(
-                workspaceId,
-                entryId,
-                request.chatId,
-                accountHarness,
-              )
-            : undefined;
-        const dispatchableModel =
-          request.model ?? existingTab?.model ?? liveSessionModel;
-        // Cursor has no default lane. A Cursor route with no model to run would
-        // reach the lane resolver, which substitutes Claude on a native lane or
-        // leaves `cursor` beside a gateway model that the session then rejects,
-        // in both cases after the prompt was saved. Refuse before the Work Entry
-        // and prompt are written, as the chat IPC does, and before the policy
-        // check below so the user is told to choose a Cursor model rather than
-        // hearing about a Claude default the send would never run.
-        if (accountHarness && !dispatchableModel) {
-          throw new Error(
-            accountHarness === 'antigravity'
-              ? 'Choose a Google subscription model before sending.'
-              : accountHarness === 'opencode'
-                ? 'Choose an OpenCode model before sending.'
-                : accountHarness === 'copilot'
-                  ? 'Choose a Copilot model to send with Copilot, or choose another model.'
-                  : 'Choose a Cursor model to send with Cursor, or choose another model.',
-          );
-        }
-        if (accountHarness === 'opencode')
-          await assertOpenCodeSelectionAvailable({
-            model: dispatchableModel,
-            session: {
-              projectId: workspaceId,
-              worktreeId: entryId,
-              chatId: request.chatId,
-            },
-          });
-        if (accountHarness === 'copilot')
-          await turnDispatchTiming.measure('auth_preflight', () =>
-            assertCopilotModelAvailable(dispatchableModel),
-          );
-        // Re-check the policy HERE, at the durable-write boundary, not only in
-        // the Portal adapter. Automations call this service directly without an
-        // adapter preflight. Refusal must precede Work Entry creation and user
-        // message persistence so a prompt that cannot run leaves no partial
-        // durable state.
-        const policy = await turnDispatchTiming.measure('auth_preflight', () =>
-          resolveStandaloneChatPolicyModels({
-            ...(request.projectId === undefined
-              ? {}
-              : { projectId: request.projectId }),
-            ...(request.projectLocalId === undefined
-              ? {}
-              : { projectLocalId: request.projectLocalId }),
-            chatId: request.chatId,
-            ...(dispatchableModel === undefined
-              ? {}
-              : { model: dispatchableModel }),
-            ...(request.providerType === undefined
-              ? {}
-              : { providerType: request.providerType }),
-          }),
-        );
-        const workOwner = await turnDispatchTiming.measure(
-          'auth_preflight',
-          () =>
-            resolveAiCreditsScopeOwner({
-              kind: 'work',
-              projectId: workspaceId,
-              worktreeId: entryId,
-              chatId: request.chatId,
-            }),
-        );
-        if (
-          policy.cursorModelRequired ||
-          policy.copilotModelRequired ||
-          policy.antigravityModelRequired ||
-          policy.opencodeModelRequired
-        ) {
-          // Reached only if the tab changed between the read above and the
-          // resolver's own read; same refusal, same message.
-          throw new Error(
-            policy.antigravityModelRequired
-              ? 'Choose a Google subscription model before sending.'
-              : policy.opencodeModelRequired
-                ? 'Choose an OpenCode model before sending.'
-                : policy.copilotModelRequired
-                  ? 'Choose a Copilot model to send with Copilot, or choose another model.'
-                  : 'Choose a Cursor model to send with Cursor, or choose another model.',
-          );
-        }
-        if (policy.noDispatchableModel) {
-          throw new Error(
-            noDispatchableModelSendMessage(policy.noDispatchableModel.missing),
-          );
-        }
-        if (
-          !policy.readable &&
-          (await turnDispatchTiming.measure('auth_preflight', () =>
-            isOrgModelPolicyActiveForStoredAccount(workOwner),
-          ))
-        ) {
-          throw new Error(
-            'Your organization policy could not be applied to this message. Try again.',
-          );
-        }
-        for (const candidate of policy.models) {
-          const modelBlocked = await turnDispatchTiming.measure(
-            'auth_preflight',
-            () => isModelBlockedByStoredPolicy(candidate, workOwner),
-          );
-          if (modelBlocked) {
-            throw new Error(
-              'This model is blocked by your organization policy.',
-            );
-          }
-        }
-        // After every policy verdict, so a model that is both gets the policy
-        // message; before anything is saved (CAN-6701).
-        for (const candidate of policy.models) {
-          await turnDispatchTiming.measure('auth_preflight', () =>
-            assertTurnModelGatewayRoute(
-              candidate,
-              getProviderForModel(candidate),
-              workOwner,
-              'before-save',
-            ),
-          );
-        }
-        if (
-          existingTab?.providerType === 'cursor' ||
-          existingTab?.executionHarness === 'cursor' ||
-          (existingTab?.model &&
-            getExecutionHarnessForModel(existingTab.model) === 'cursor') ||
-          policy.models.some(
-            (model) => getExecutionHarnessForModel(model) === 'cursor',
-          )
-        ) {
-          await turnDispatchTiming.measure('auth_preflight', () =>
-            assertCursorRuntimeForCowork(),
-          );
-        }
-        if (
-          (existingTab?.providerType === 'copilot' ||
-            existingTab?.executionHarness === 'copilot' ||
-            policy.models.some(
-              (model) => getExecutionHarnessForModel(model) === 'copilot',
-            )) &&
-          !(await turnDispatchTiming.measure('auth_preflight', () =>
-            isCopilotRuntimeAvailable(),
-          ))
-        )
-          throw new Error('Connect Copilot in Settings.');
-        if (!resolved.entryId && request.workEntryId === undefined) {
-          const createdEntry = await createWorkEntry(workspaceId, {
-            sidebarItemGroupId: request.sidebarItemGroupId,
-            id: entryId,
-            createdAt: new Date().toISOString(),
-          });
-          // Explicit IDs suppress generic empty-entry reuse; the registry may
-          // still return the same-ID row when this send is retried.
-          entryId = createdEntry.entry.id;
-          if (!createdEntry.reusedExistingEmpty)
-            allocatedEntryCreatedAt = createdEntry.entry.createdAt;
-        }
-        cancelTransientRetryForChat(
-          {
-            projectId: workspaceId,
-            worktreeId: entryId,
-            chatId: request.chatId,
-          },
-          'manual-send',
-        );
-        if (!explicitProjectId) {
-          cancelTransientRetryForChat(
-            {
-              projectId: STANDALONE_CHAT_PROJECT_ID,
-              worktreeId: workspaceId,
-              chatId: request.chatId,
-            },
-            'manual-send',
-          );
-        }
-        const getWindow = options.getWindow ?? getNullWindow;
-        const usageLimitBannerBeforeDispatch =
-          capturePersistedUsageLimitBannerSnapshot(existingTab);
-        const persistedDeferredToolsAllowed =
-          request.deferredToolsAllowed ?? existingTab?.deferredToolsAllowed;
-        const deferredToolsAllowed =
-          await resolveStandaloneDeferredToolsAllowed(
-            persistedDeferredToolsAllowed,
-          );
-        const approvalMode = await resolvePersistedApprovalMode(
-          workspaceId,
-          entryId,
-          clampToLiveApprovalMode(
-            workspaceId,
-            entryId,
-            request.chatId,
-            request.approvalMode ?? existingTab?.approvalMode,
-          ),
-        );
-        const startsNewTrackedChat =
-          !existingTab ||
-          existingTab.newChatStartedWatcherPending === true ||
-          (existingTab.transcript?.messageCount ??
-            existingTab.transcript?.committedMessageCount ??
-            existingTab.messages.length) === 0;
-        const newChatStartedAt = new Date().toISOString();
-        const userMessageId = request.userMessageId ?? randomUUID();
-        const queueTarget = {
-          projectId: workspaceId,
-          worktreeId: entryId,
-          chatId: request.chatId,
-        };
-        const queue = getChatQueueService();
-        const busy =
-          existingTab !== undefined &&
-          (queue.isTurnActive(queueTarget) ||
-            liveSession?.hasPendingSteeringInput?.() === true ||
-            chatHasNativeBackgroundWork(workspaceId, entryId, request.chatId) ||
-            getActiveChatIds(workspaceId, entryId).includes(request.chatId));
-        // An idle send still takes ordinary admission before its prompt effects
-        // (contracts §6); one that canonical ownership blocks is queued instead,
-        // even into a chat a concurrent first send is still creating.
-        const admission = busy
-          ? undefined
-          : await queue.admitDirectDispatch(queueTarget, userMessageId);
-        if (!admission) {
-          assertCanCommitSend(options);
-          // A queued row keeps the sender's pairing check (CAN-7877).
-          const pairingCheckArgs: [
-            beforeImmediateDispatch?: undefined,
-            submitOptions?: ChatQueueSubmitOptions,
-          ] = options.canCommitSend
-            ? [undefined, { canCommit: options.canCommitSend }]
-            : [];
-          await queue.submit(
-            {
-              ...queueTarget,
-              userMessageId,
-              text: request.message,
-              fileReferences: request.fileReferences,
-              inputMode: request.inputMode,
-              model: dispatchableModel,
-              providerType: request.providerType ?? existingTab?.providerType,
-              executionHarness:
-                request.executionHarness ?? existingTab?.executionHarness,
-              modelConfig:
-                request.modelConfig == null
-                  ? existingTab?.modelConfig
-                  : mergeAgentModelConfig(
-                      existingTab?.modelConfig,
-                      request.modelConfig,
-                    ),
-              thinkingLevel:
-                request.thinkingLevel ?? existingTab?.thinkingLevel,
-              pluginSelections:
-                request.pluginSelections ?? existingTab?.pluginSelections,
-              deferredToolsAllowed,
-              planMode: request.planMode === true,
-              approvalMode,
-              sessionApprovalRules:
-                request.sessionApprovalRules ??
-                existingTab?.sessionApprovalRules,
-              sdkSessionId: existingTab?.sdkSessionId,
-              globalInstructionsSnapshot:
-                existingTab?.globalInstructionsSnapshot,
-              initiationSource: resolvePresentationSource(request, 'portal'),
-              automationName: request.automationName,
-              ...(request.sendWhileRunning !== undefined
-                ? { sendWhileRunning: request.sendWhileRunning }
-                : {}),
-              ...(request.steerTurnId !== undefined
-                ? { steerTurnId: request.steerTurnId }
-                : {}),
-              ...(request.agentSent ? { agentSent: request.agentSent } : {}),
-            },
-            'portal',
-            ...pairingCheckArgs,
-          );
-          return {
-            ok: true,
-            chatId: request.chatId,
-            userMessageId,
-            workEntryId: entryId,
-            delivery: 'queued',
-          };
-        }
-        let dispatchStarted = false;
-        try {
-          await assertCoworkWorkspaceRootPresent(workspaceId);
-          // After the guard's wait, and again inside the tab write's queue.
-          assertCanCommitSend(options);
-          const now = Date.now();
-          const userMessage: PersistedChatMessage = {
-            id: userMessageId,
-            role: 'user',
-            timestamp: now,
-            blocks: [
-              ...(request.fileReferences?.length
-                ? [
-                    {
-                      type: 'file_references' as const,
-                      references: request.fileReferences,
-                    },
-                  ]
-                : []),
-              { type: 'text', text: request.message },
-            ],
-            inputMode: request.inputMode ?? 'typed',
-            ...(request.agentSent ? { agentSent: request.agentSent } : {}),
-          };
-          // Explicit message identities were checked against durable delivery
-          // above; ordinary sends mint a fresh identity. This metadata-only tab
-          // does not select transcript messages for another history lookup.
-          const automationInfoMessage = buildAutomationInfoMessage(
-            request,
-            userMessageId,
-          );
-          const sentTab = await turnDispatchTiming.measure(
-            'prompt_commit',
-            () =>
-              upsertStandaloneMessages({
-                executionContext: options.executionContext,
-                onTabObserved: (existed) => {
-                  tabExisted ||= existed;
-                },
-                ...(options.canCommitSend === undefined
-                  ? {}
-                  : { canCommitSend: options.canCommitSend }),
-                workspaceId,
-                entryId,
-                chatId: request.chatId,
-                messages: automationInfoMessage
-                  ? [automationInfoMessage, userMessage]
-                  : [userMessage],
-                model: request.model,
-                providerType: request.providerType,
-                executionHarness: request.executionHarness,
-                modelConfig: request.modelConfig,
-                thinkingLevel: request.thinkingLevel,
-                planMode: request.planMode,
-                pluginSelections: request.pluginSelections,
-                deferredToolsAllowed,
-                approvalMode,
-                sessionApprovalRules:
-                  request.sessionApprovalRules ??
-                  existingTab?.sessionApprovalRules,
-                ...(startsNewTrackedChat
-                  ? { newChatStartedWatcherFiredAt: newChatStartedAt }
-                  : {}),
-              }),
-          );
-          ownedMessageIds = [
-            userMessage.id,
-            ...(automationInfoMessage ? [automationInfoMessage.id] : []),
-          ];
-          // Main-owned sends create their Work Entry and durable tab without going
-          // through the renderer store. Nudge every desktop surface immediately so
-          // the cowork sidebar sees the new entry, even when this workspace/chat is
-          // not currently mounted.
-          sendToWindow(getWindow(), IPC_CHANNELS.standaloneChatMetaUpdated, {
-            projectId: workspaceId,
-            chatId: request.chatId,
-          });
-
-          // Native cowork keying: (workspaceId, workEntryId, chatId).
-          sendToWindow(getWindow(), IPC_CHANNELS.chatEvent, {
-            projectId: workspaceId,
-            worktreeId: entryId,
-            chatId: request.chatId,
-            data: {
-              type: 'canopy_user_prompt',
-              original_text: request.message,
-              canopy_turn_user_message_id: userMessageId,
-              canopy_persisted_messages: automationInfoMessage
-                ? [automationInfoMessage, userMessage]
-                : [userMessage],
-            },
-          });
-          requestDesktopSessionSnapshotInvalidation(
-            'standalone-chat.tab-summary',
-          );
-          if (startsNewTrackedChat) {
-            await notifyCanonicalChatStarted(
-              {
-                projectId: workspaceId,
-                worktreeId: entryId,
-                ...(sentTab.executionContext !== undefined
-                  ? { executionContext: sentTab.executionContext }
-                  : {}),
-                chatId: request.chatId,
-              },
-              userMessageId,
-              newChatStartedAt,
-            ).catch(() => undefined);
-          }
-          const acceptanceCleanupTasks: Promise<void>[] = [];
-          try {
-            const selectedTurnModel =
-              request.model ?? sentTab.model ?? liveSessionModel;
-            const selectedTurnProviderType = request.model
-              ? request.providerType
-              : sentTab.model
-                ? undefined
-                : (request.providerType ?? sentTab.providerType);
-            const runtimeProviderType =
-              selectedTurnProviderType ??
-              (selectedTurnModel
-                ? getProviderForModel(selectedTurnModel)
-                : undefined) ??
-              'claude';
-            await dispatchWorktreeChatTurn({
-              ...(admission.authorization
-                ? { authorization: admission.authorization }
-                : {}),
-              countsTowardSkillUsage:
-                request.initiationSource === 'user' ||
-                request.initiationSource === 'portal',
-              projectId: workspaceId,
-              worktreeId: entryId,
-              ...(sentTab.executionContext !== undefined
-                ? { executionContext: sentTab.executionContext }
-                : {}),
-              chatId: request.chatId,
-              ...(sentTab.executionContext === undefined
-                ? {}
-                : { executionContext: sentTab.executionContext }),
-              userMessageId,
-              text: request.message,
-              fileReferences: request.fileReferences,
-              inputMode: request.inputMode,
-              ...(request.agentSent ? { agentSent: request.agentSent } : {}),
-              // Honor the chat's persisted selection when the caller names none.
-              // `sentTab` is the tab AFTER the upsert, so this is exactly what the
-              // composer shows. Without it, a cowork chat dispatched the provider
-              // DEFAULT even though the user had picked a model — mobile persists its
-              // pick via `set_model` and then sends neither `model` nor
-              // `providerType`, so the picker never affected what actually ran.
-              //
-              // This also makes the policy preflight sound. The preflight judges the
-              // tab's model, and judging something dispatch would not run is the same
-              // over-refusal removed for the tab's provider default: a user who picked
-              // a PERMITTED model would be refused because an unrelated default was
-              // blocked. Now the judged model and the dispatched model are the same
-              // value, resolved by the same precedence.
-              model: selectedTurnModel,
-              // The provider travels with whoever supplied the model, because
-              // `resolveAgentModelRuntime` gives an explicit `providerType` precedence
-              // over the model's own provider — so any mismatched pair starts a
-              // session for one provider running another provider's model id.
-              //   - caller supplied the model  -> caller's provider (its own pair)
-              //   - tab supplied the model     -> none, derive it from that model
-              //   - live Cursor session holds it -> that model, under the tab's
-              //                                     provider (the tab never persisted one)
-              //   - no model at all            -> a provider only selects the default
-              // `setStandaloneChatModel` now keeps the tab's pair in sync, but
-              // deriving here keeps tabs persisted before that fix correct too.
-              providerType: selectedTurnProviderType,
-              executionHarness: sentTab.executionHarness,
-              modelConfig: sentTab.modelConfig,
-              thinkingLevel: request.thinkingLevel,
-              // Like the model above and worktree sends, a send that names no
-              // selections runs on the ones saved for the chat.
-              pluginSelections:
-                request.pluginSelections ?? sentTab.pluginSelections,
-              ...(request.packageOverlay
-                ? { packageOverlay: request.packageOverlay }
-                : {}),
-              // An automation's turn resolves accounts unattended (CAN-6232).
-              ...turnAccountResolution(request),
-              deferredToolsAllowed,
-              planMode: request.planMode === true,
-              approvalMode,
-              sessionApprovalRules:
-                request.sessionApprovalRules ??
-                existingTab?.sessionApprovalRules,
-              initiationSource: resolvePresentationSource(request, 'portal'),
-              getWindow,
-              turnDispatchTiming,
-              onBeforeChatEvent: (event) =>
-                getChatStateService().ingestProviderEventWithResult({
-                  projectId: event.projectId,
-                  worktreeId: event.worktreeId,
-                  chatId: event.chatId,
-                  data: event.data,
-                  mutationId: `${request.chatId}:${userMessageId}:provider:${event.sequenceNamespace}:${event.sequence}`,
-                  // The active session is authoritative after lane selection
-                  // (which may substitute another provider for a default).
-                  providerType:
-                    getSessionProviderType(
-                      event.projectId,
-                      event.worktreeId,
-                      event.chatId,
-                    ) ?? runtimeProviderType,
-                  ...(event.turnUserMessageId
-                    ? { turnUserMessageId: event.turnUserMessageId }
-                    : {}),
-                  ...(event.onCommitQueued
-                    ? { onCommitQueued: event.onCommitQueued }
-                    : {}),
-                }),
-              onTurnAccepted: () => {
-                const acceptedData = {
-                  type: CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE,
-                  canopy_turn_user_message_id: userMessageId,
-                };
-                const acceptedPromptTask = getChatStateService()
-                  .ingestProviderEvent({
-                    projectId: workspaceId,
-                    worktreeId: entryId,
-                    chatId: request.chatId,
-                    data: acceptedData,
-                    mutationId: `${request.chatId}:${userMessageId}:accepted`,
-                    ...(request.providerType
-                      ? { providerType: request.providerType }
-                      : {}),
-                    turnUserMessageId: userMessageId,
-                  })
-                  .then(() => {
-                    sendToWindow(getWindow(), IPC_CHANNELS.chatEvent, {
-                      projectId: workspaceId,
-                      worktreeId: entryId,
-                      chatId: request.chatId,
-                      data: acceptedData,
-                    });
-                  })
-                  .catch((error: unknown) => {
-                    logMainProcessWarn(
-                      '[standalone-chat-service] Failed to commit accepted turn state',
-                      error,
-                    );
-                  });
-                acceptanceCleanupTasks.push(acceptedPromptTask);
-                const cleanupTask = Promise.all([
-                  clearPersistedUsageLimitBanner({
-                    projectId: workspaceId,
-                    worktreeId: entryId,
-                    chatId: request.chatId,
-                    expectedBannerState: usageLimitBannerBeforeDispatch,
-                  }),
-                  clearUsageLimitedChat({
-                    projectId: workspaceId,
-                    worktreeId: entryId,
-                    chatId: request.chatId,
-                  }),
-                ])
-                  .then(() => undefined)
-                  .catch((error: unknown) => {
-                    logMainProcessWarn(
-                      '[standalone-chat-service] Failed to clear accepted turn recovery state',
-                      {
-                        projectId: workspaceId,
-                        worktreeId: entryId,
-                        chatId: request.chatId,
-                        error,
-                      },
-                    );
-                  });
-                acceptanceCleanupTasks.push(cleanupTask);
-              },
-            });
-            dispatchStarted = true;
-            accepted = true;
-            scheduleChatSummary({
-              projectId: workspaceId,
-              worktreeId: entryId,
-              chatId: request.chatId,
-              cwd: getCoworkWorkspaceRootDir(workspaceId),
-              getWindow,
-              standaloneChatProjectId: workspaceId,
-              persistDescription: (description) =>
-                persistStandaloneChatDescription({
-                  workspaceId,
-                  entryId,
-                  chatId: request.chatId,
-                  description,
-                }),
-            });
-            await Promise.all(acceptanceCleanupTasks);
-          } catch (error: unknown) {
-            await Promise.allSettled(acceptanceCleanupTasks);
-            throw error;
-          }
-          return {
-            ok: true,
-            chatId: request.chatId,
-            userMessageId,
-            workEntryId: entryId,
-            delivery: 'accepted',
-          };
-        } finally {
-          if (!dispatchStarted) admission.release();
-        }
-      },
-    )
-    .catch(async (error: unknown) => {
-      if (readCoworkFolderMissing(error) && !accepted) {
-        try {
-          const service = getChatStateService();
-          const scope = { projectId: workspaceId, worktreeId: entryId };
-          // Scope activity has drained before this catch. Fence canonical
-          // writes through the empty-entry check and registry commit.
-          await service.runWithScopeDeletion(scope, async () => {
-            if (!tabExisted)
-              await service.rollbackUnstartedCoworkTab(
-                scope,
-                request.chatId,
-                ownedMessageIds,
-                true,
-              );
-            if (allocatedEntryCreatedAt !== undefined)
-              await removeUnstartedWorkEntry(
-                workspaceId,
-                entryId,
-                allocatedEntryCreatedAt,
-              );
-          });
-        } catch (cleanupError) {
-          const failure = new Error(
-            `${error instanceof Error ? error.message : String(error)} Cleanup failed: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
-          );
-          const recovery = readCoworkFolderMissing(error);
-          if (recovery)
-            Object.assign(failure, {
-              code: recovery.code,
-              workspaceId: recovery.workspaceId,
-              folderName: recovery.folderName,
-            });
-          Object.defineProperty(failure, 'cause', { value: error });
-          throw failure;
-        }
-      }
-      throw error;
-    });
-}
-
-export async function cancelStandaloneChat(
-  request: RemoteControlStandaloneChatCancelPayload,
-): Promise<{ ok: true }> {
-  validateId(request.chatId, 'chatId');
-  // Target resolution is asynchronous for unscoped Cowork chats. Snapshot all
-  // live sessions and preparing sends for this chat before it can yield, then
-  // select only that old candidate after the owning Work Entry is known.
-  const capturedSessionCandidates = captureChatTurnStopsForChat(request.chatId);
-  const explicitProjectId = request.projectLocalId ?? request.projectId;
-  if (explicitProjectId) {
-    const explicitWorkspaceId = resolveCoworkWorkspaceId(
-      validateStandaloneProjectId(explicitProjectId),
-    );
-    cancelTransientRetriesForWorkspaceChat(
-      explicitWorkspaceId,
-      request.chatId,
-      'stop',
-    );
-    cancelTransientRetryForChat(
-      {
-        projectId: STANDALONE_CHAT_PROJECT_ID,
-        worktreeId: explicitWorkspaceId,
-        chatId: request.chatId,
-      },
-      'stop',
-    );
-  } else {
-    cancelTransientRetriesForChatId(request.chatId, 'stop');
-  }
-  const { workspaceId, entryId } = await resolveStandaloneChatTarget(request);
-  const legacyTarget = {
-    projectId: STANDALONE_CHAT_PROJECT_ID,
-    worktreeId: workspaceId,
-    chatId: request.chatId,
-  };
-  const canonicalTarget = entryId
-    ? { projectId: workspaceId, worktreeId: entryId, chatId: request.chatId }
-    : undefined;
-  const candidateFor = (
-    candidateTarget: typeof legacyTarget,
-  ): ChatTurnStopContext | undefined =>
-    capturedSessionCandidates.find(
-      (candidate) =>
-        candidate.target.projectId === candidateTarget.projectId &&
-        candidate.target.worktreeId === candidateTarget.worktreeId &&
-        candidate.target.chatId === candidateTarget.chatId,
-    );
-  const canonicalContext = canonicalTarget
-    ? candidateFor(canonicalTarget)
-    : undefined;
-  const legacyContext = candidateFor(legacyTarget);
-  const target =
-    canonicalTarget &&
-    (canonicalContext !== undefined || legacyContext === undefined)
-      ? canonicalTarget
-      : legacyTarget;
-  // A first send can register its session while the target resolves.
-  const stopContext = adoptPreparingSendSession(
-    candidateFor(target) ??
-      ({
-        target,
-        session: undefined,
-        fence: undefined,
-      } satisfies ChatTurnStopContext),
-  );
-  // Resolution could have overlapped a newer send/wake in the captured
-  // session. Do not cancel its retry or state after that replacement.
-  if (!isChatTurnStopCurrent(stopContext)) return { ok: true };
-  if (entryId) {
-    cancelTransientRetryForChat(
-      { projectId: workspaceId, worktreeId: entryId, chatId: request.chatId },
-      'stop',
-    );
-  }
-  if (!explicitProjectId) {
-    cancelTransientRetryForChat(
-      {
-        projectId: STANDALONE_CHAT_PROJECT_ID,
-        worktreeId: workspaceId,
-        chatId: request.chatId,
-      },
-      'stop',
-    );
-  }
-  await withChatTurnStopOwner(stopContext, async () => {
-    const cancellation = await cancelChatTurn(target, 'stop', stopContext);
-    await settleStoppedChatTurn(stopContext, cancellation);
-  });
-  return { ok: true };
-}
-
-export async function listStandaloneChatTranscript(input?: {
-  chatId?: string;
-  projectId?: string;
-  projectLocalId?: string;
-}): Promise<RemoteControlChatMessage[]> {
-  return (await getStandaloneChatTranscriptSeed(input)).messages;
-}
-
-export async function getStandaloneChatTranscriptSeed(input?: {
-  chatId?: string;
-  projectId?: string;
-  projectLocalId?: string;
-}): Promise<RemoteControlChatTranscriptSeed> {
-  if (!input?.chatId) return { messages: [], truncated: false };
-  validateId(input.chatId, 'chatId');
-  const { workspaceId, entryId } = await resolveStandaloneChatTarget(input);
-  if (!entryId) return { messages: [], truncated: false };
-  const tabsFile = await readChatTabsFile(workspaceId, entryId, {
-    chatIds: [input.chatId],
-    pageOnly: true,
-  });
-  const tab = tabsFile.tabs.find((candidate) => candidate.id === input.chatId);
-  if (!tab) return { messages: [], truncated: false };
-  // Hydrate delivery only when this chat is opened; shell startup uses compact metadata.
-  requestDesktopSessionSnapshotInvalidation('standalone-chat.tab-summary');
-  return limitRemoteControlChatTranscriptForSeedWithMetadata(
-    // Transcript-level projection so each turn's persisted timer row is
-    // re-keyed onto the live wire timer id (`${userMessageId}:turn-timer`);
-    // see `projectPersistedChatTranscript`.
-    projectPersistedChatTranscript({
-      scope: 'standalone',
-      chatId: tab.id,
-      messages: tab.messages,
-      autoRoutedModels: tab.autoRoutedModels,
-      turnEnds: tab.turnEnds,
-      unacceptedTurnEnds: tab.unacceptedTurnEnds,
-      interruptedTurns: tab.interruptedTurns,
-    }),
-  );
 }

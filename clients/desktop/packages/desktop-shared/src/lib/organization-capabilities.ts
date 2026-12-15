@@ -17,6 +17,7 @@
 // ---------------------------------------------------------------------------
 
 import { z } from 'zod';
+import { CAPABILITY_SETUP_SUGGESTED_BOT_LIMIT } from '@canopy/protocol/canopy-core';
 import {
   SelectionRefOwnerSchema,
   sameSelectionRefOwner,
@@ -510,20 +511,35 @@ export interface OrganizationSuggestedBot {
 
 /** The suggested Bots of the signed-in member's selected organization. */
 export interface OrganizationSuggestedBotsView {
+  /** The signed-in account the list was read for; null when signed out. */
+  readonly accountId: string | null;
   /** Null when no organization is selected. */
   readonly organizationId: string | null;
   readonly organizationName: string | null;
   /** The organization defaults revision the list was read at; 0 for none. */
   readonly revision: number;
   readonly bots: readonly OrganizationSuggestedBot[];
+  /** The listed Bots this member hid for themself (CAN-9818). */
+  readonly hiddenBotIds: readonly string[];
 }
 
 export const NO_ORGANIZATION_SUGGESTED_BOTS: OrganizationSuggestedBotsView = {
+  accountId: null,
   organizationId: null,
   organizationName: null,
   revision: 0,
   bots: [],
+  hiddenBotIds: [],
 };
+
+/**
+ * What the Bots list shows (CAN-9818): the member's view, its `bots` already
+ * narrowed by `memberSuggestedBots`, numbered so a reader keeps the newest.
+ */
+export interface MemberSuggestedBotsView extends OrganizationSuggestedBotsView {
+  /** Increases with every view desktop main computes; keep the highest. */
+  readonly sequence: number;
+}
 
 const SuggestedBotEntrySchema = z.object({
   ref: z.object({ kind: z.literal('suggestedBot'), botId: z.string().min(1) }),
@@ -555,4 +571,45 @@ export function parseOrganizationSuggestedBots(
     });
   }
   return bots;
+}
+
+const SuggestedBotIdSchema = z.string().uuid();
+
+/**
+ * The member's hidden suggestion ids in an `organizationDefaults.get` block:
+ * an allow-list of Bot ids, lowercased, without repeats, at most one per
+ * suggestion the server can list. Anything else is left out.
+ */
+export function parseHiddenSuggestedBotIds(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const ids = new Set<string>();
+  for (const entry of value) {
+    const parsed = SuggestedBotIdSchema.safeParse(entry);
+    if (parsed.success) ids.add(parsed.data.toLowerCase());
+    if (ids.size >= CAPABILITY_SETUP_SUGGESTED_BOT_LIMIT) break;
+  }
+  return [...ids];
+}
+
+/**
+ * Rule V (CAN-9818), the one place it is decided: a member sees a suggested
+ * Bot only when it is not among the member's hides and no Bot on this
+ * computer, live or archived, was added from the same cloud Bot (`added`,
+ * lowercased cloud ids, as the Add dialog counts copies). When those copies
+ * could not be read (`added` null) nothing is shown: a missing row is safe, a
+ * duplicate is not.
+ */
+export function memberSuggestedBots(
+  view: OrganizationSuggestedBotsView,
+  added: ReadonlySet<string> | null,
+): OrganizationSuggestedBotsView {
+  if (added === null) return { ...view, bots: [] };
+  const hidden = new Set(view.hiddenBotIds.map((id) => id.toLowerCase()));
+  return {
+    ...view,
+    bots: view.bots.filter((bot) => {
+      const id = bot.botId.toLowerCase();
+      return !hidden.has(id) && !added.has(id);
+    }),
+  };
 }

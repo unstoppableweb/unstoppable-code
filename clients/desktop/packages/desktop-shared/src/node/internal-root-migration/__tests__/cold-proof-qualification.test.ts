@@ -22,7 +22,7 @@ import {
   LinuxColdInspectionError,
   WindowsColdInspectionError,
   type NativeColdProcess,
-} from '@canopy/core-platform';
+} from '@canopy/core-platform/internal-root-cold';
 import { InternalRootMigrationRefused } from '@canopy/core-runtime/node/internal-root-migration';
 import {
   assertInternalRootNativeCold,

@@ -5,16 +5,10 @@ import type {
   CodeGraphFileRecord,
   CodeGraphSymbolRecord,
 } from '../types/code-graph';
-import {
-  edgeRowId,
-  fileQualifiedName,
-  fileRowId,
-  symbolQualifiedName,
-  symbolRowId,
-} from '../ids';
+import { edgeRowId, fileRowId, symbolQualifiedName, symbolRowId } from '../ids';
 import { isRecord } from '../store/database';
 import type { NonCodeExtractorInput } from './extractor-registry';
-import { isTestFilePath } from './tags-extractor';
+import { buildFileSymbol, countNewlinesBefore } from './manifest-extractors';
 
 // GitHub Actions workflow extractor (`.github/workflows/*.yml`/`.yaml`,
 // routed by extract/extractor-registry.ts's `github-workflow` matcher).
@@ -77,16 +71,6 @@ function parseWorkflowYamlOrThrow(
     );
   }
   return parsed;
-}
-
-function countNewlinesBefore(source: string, index: number): number {
-  let count = 0;
-  for (let i = 0; i < index; i += 1) {
-    if (source.charCodeAt(i) === 10) {
-      count += 1;
-    }
-  }
-  return count;
 }
 
 function escapeRegExp(text: string): string {
@@ -193,28 +177,6 @@ function collectJobs(jobsValue: unknown): PendingJob[] {
     jobs.push({ id, steps });
   }
   return jobs;
-}
-
-function buildFileSymbol(input: NonCodeExtractorInput): CodeGraphSymbolRecord {
-  const fileId = fileRowId(input.repoId, input.relativePath);
-  const qualifiedName = fileQualifiedName(input.relativePath);
-  return {
-    id: symbolRowId(input.repoId, qualifiedName),
-    repositoryId: input.repoId,
-    fileId,
-    kind: 'file',
-    name: basenameOf(input.relativePath),
-    qualifiedName,
-    parentSymbolId: null,
-    lineStart: 1,
-    lineEnd: lineCountOf(input.source),
-    byteStart: 0,
-    byteEnd: input.sizeBytes,
-    signature: null,
-    exported: false,
-    isTest: isTestFilePath(input.relativePath),
-    extra: {},
-  };
 }
 
 function buildFileRecord(

@@ -1,0 +1,482 @@
+import {
+  CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS,
+  CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS,
+  CORE_WORKTREE_UPDATE_SCHEMA_REVISIONS,
+  CoreWorktreeCommandResultSchema,
+  type CanopyCallerDescriptor,
+  type CanopyWorkspaceScope,
+  type CoreWorktreeCommandResult,
+} from '@canopy/protocol/canopy-core';
+import {
+  defineRuntimeModule,
+  type RuntimeInstructionGuard,
+  type RuntimeModule,
+} from '../../../kernel/runtime-profile-graph';
+import { CanopyOperationError } from '../../../runtime/errors';
+import { projectCoreWorktree } from '../../workspace/core-workspace-projection';
+import {
+  createCoreWorkspaceGuardedHandlers,
+  type CoreWorkspaceGuardedHandlers,
+  type CoreWorkspaceGuardedHost,
+} from '../../workspace/guarded-commands';
+import type { CanopyHandlerContext } from '../../../runtime/types';
+import type { CoreWorktreeRow } from '../../workspace/core-workspace-projection';
+import { CoreGuardedRefusedError } from '../../workspace/guarded-wire-errors';
+import { CoreWorkspaceAddressRefusedError } from '../../workspace/metadata-wire-errors';
+import {
+  createW5DaemonMetadataBinding,
+  type W5DaemonMetadataBinding,
+  type W5DaemonMetadataBindingOptions,
+} from './daemon-binding';
+import type { W5WorktreeOutcome } from '../worktree-outcome';
+import { W5CoworkSettingsRefusedError } from './cowork-settings';
+import {
+  W5WorktreeSettingsRefusedError,
+  w5WorktreeSettingsOutcomeRow,
+} from './worktree-settings';
+
+/*
+ * `core.worktree.update` (#22), `core.worktree.reorder` (#23) and
+ * `core.workspace.retention.update` (#11) on the daemon's W5 host
+ * (CAN-9912, W5 PR-B). Main sends the local window's own saves here on its
+ * own session; no window, bridge, Portal or CLI connection reaches them.
+ * The two worktree writes need `core.worktree.write`, which only the
+ * launching desktop's proven peer holds (CAN-8885). Retention needs the
+ * peer's marker too, since `core.workspace.write` reaches every same-user
+ * peer (tracked before W15).
+ */
+
+export const W5_HOSTED_WORKTREE_SETTINGS_OPERATIONS: readonly string[] = [
+  'core.worktree.update',
+  'core.worktree.reorder',
+];
+export const W5_HOSTED_RETENTION_OPERATIONS: readonly string[] = [
+  'core.workspace.retention.update',
+];
+export const W5_HOSTED_COWORK_SETTINGS_OPERATIONS: readonly string[] = [
+  'core.workspace.cowork.update',
+];
+export const W5_HOSTED_PLUGIN_DEFAULTS_OPERATIONS: readonly string[] = [
+  'core.workspace.plugins.update',
+];
+export const DAEMON_PLUGIN_DEFAULTS_PEER_GRANT = 'core.workspace.plugins.write';
+export const DAEMON_PLUGIN_DEFAULTS_CALLER_GRANTS: Readonly<
+  CanopyCallerDescriptor['grants']
+> = [DAEMON_PLUGIN_DEFAULTS_PEER_GRANT];
+
+/** The marker only the launching desktop's proven peer holds (CAN-9912). */
+export const DAEMON_RETENTION_PEER_GRANT = 'core.workspace.retention.write';
+export const DAEMON_RETENTION_CALLER_GRANTS: Readonly<
+  CanopyCallerDescriptor['grants']
+> = [DAEMON_RETENTION_PEER_GRANT];
+
+/** The Cowork settings marker only the launching desktop's proven peer holds (CAN-9912). */
+export const DAEMON_COWORK_SETTINGS_PEER_GRANT = 'core.workspace.cowork.write';
+export const DAEMON_COWORK_SETTINGS_CALLER_GRANTS: Readonly<
+  CanopyCallerDescriptor['grants']
+> = [DAEMON_COWORK_SETTINGS_PEER_GRANT];
+
+const UPDATE = 'core.worktree.update';
+const REORDER = 'core.worktree.reorder';
+const RETENTION = 'core.workspace.retention.update';
+const COWORK = 'core.workspace.cowork.update';
+const PLUGINS = 'core.workspace.plugins.update';
+
+const INDEX_UNAVAILABLE_MESSAGE =
+  "Couldn't update this project because the project list couldn't be read. Try again.";
+const SCOPE_UNAVAILABLE_MESSAGE = 'The selected worktree scope is unavailable.';
+const WORKTREE_NOT_FOUND_MESSAGE = 'Worktree not found.';
+
+function unserved(): never {
+  throw new CanopyOperationError({
+    kind: 'capability_unavailable',
+    message: 'This command is unavailable on this host.',
+    retry: { kind: 'never' },
+  });
+}
+
+/**
+ * RR5: the workspace is in the index exactly once, or the call is refused
+ * before any key is reserved.
+ */
+async function admitWorkspace(
+  binding: W5DaemonMetadataBinding,
+  workspaceId: string,
+): Promise<void> {
+  const { entries, authority, unreadableRowIds } = await binding.index.read();
+  if (authority === 'unreadable')
+    throw new CoreWorkspaceAddressRefusedError(
+      'index-unavailable',
+      INDEX_UNAVAILABLE_MESSAGE,
+    );
+  const readable = entries.filter((entry) => entry.id === workspaceId).length;
+  const unreadable = (unreadableRowIds ?? []).filter(
+    (id) => id === workspaceId,
+  ).length;
+  if (readable + unreadable > 1)
+    throw new CoreWorkspaceAddressRefusedError(
+      'duplicate-workspace',
+      `More than one project is stored as ${workspaceId}. Repair the project list and try again.`,
+    );
+  if (readable === 0)
+    throw new CoreWorkspaceAddressRefusedError(
+      'not-found',
+      `Project ${workspaceId} not found.`,
+    );
+}
+
+/**
+ * The workspace a #22 call names. The daemon resolves no unscoped worktree
+ * id and selects no organization, target or other authority, so only a
+ * scope naming the workspace (and, at most, this same worktree) is served.
+ */
+function scopedWorkspace(
+  worktreeId: string,
+  scope: CanopyWorkspaceScope | undefined,
+): string {
+  if (
+    !scope?.workspaceId ||
+    scope.targetId !== undefined ||
+    scope.authorityId !== undefined ||
+    scope.organizationId !== undefined ||
+    scope.chatId !== undefined ||
+    scope.operationId !== undefined ||
+    scope.executionId !== undefined ||
+    scope.repoId !== undefined
+  )
+    throw new CoreGuardedRefusedError(
+      'scope-unavailable',
+      SCOPE_UNAVAILABLE_MESSAGE,
+    );
+  if (scope.worktreeId !== undefined && scope.worktreeId !== worktreeId)
+    throw new CoreGuardedRefusedError('not-found', WORKTREE_NOT_FOUND_MESSAGE);
+  return scope.workspaceId;
+}
+
+/** #22's result, as `core.worktree.get` projects the row, without a revision. */
+function worktreeResult(
+  workspaceId: string,
+  row: CoreWorktreeRow,
+): CoreWorktreeCommandResult {
+  const result = CoreWorktreeCommandResultSchema.safeParse(
+    projectCoreWorktree(workspaceId, row),
+  );
+  if (!result.success)
+    throw new CanopyOperationError({
+      kind: 'capability_unavailable',
+      message:
+        "This worktree's details can't be returned here, so nothing was changed.",
+      details: { reason: 'result-unavailable' },
+      retry: { kind: 'never' },
+    });
+  return result.data;
+}
+
+/**
+ * A saved outcome as the page projects it. The outcome keeps no health
+ * observation, so neither answer carries one.
+ */
+function savedRow(saved: W5WorktreeOutcome): CoreWorktreeRow {
+  return {
+    uuid: saved.id,
+    ...(saved.displayName !== undefined && { displayName: saved.displayName }),
+    branchName: saved.branchName,
+    createdAt: saved.createdAt,
+    ...(saved.label !== undefined && { label: saved.label }),
+    ...(saved.setupPhase !== undefined && { setupPhase: saved.setupPhase }),
+    ...(saved.trackedBaseBranch !== undefined && {
+      trackedBaseBranch: saved.trackedBaseBranch,
+    }),
+  };
+}
+
+/** A command's refusal as the guarded wire maps it. */
+async function wireRefusals<T>(command: () => Promise<T>): Promise<T> {
+  try {
+    return await command();
+  } catch (error) {
+    if (
+      error instanceof W5WorktreeSettingsRefusedError ||
+      error instanceof W5CoworkSettingsRefusedError
+    )
+      throw new CoreGuardedRefusedError(error.reason, error.message, error);
+    throw error;
+  }
+}
+
+function createW5DaemonWorktreeSettingsHost(
+  binding: W5DaemonMetadataBinding,
+  admitNewKey: () => Promise<void>,
+  /** The call's signal: its connection's, aborted when the caller is gone. */
+  signal: AbortSignal,
+): CoreWorkspaceGuardedHost {
+  const forCall = (
+    principalId: string,
+    workspaceId: string,
+  ): ReturnType<W5DaemonMetadataBinding['forCall']> =>
+    binding.forCall(principalId, {
+      admitAddress: async () => {
+        await admitWorkspace(binding, workspaceId);
+        await admitNewKey();
+      },
+    });
+  const commands = (
+    principalId: string,
+    workspaceId: string,
+  ): ReturnType<W5DaemonMetadataBinding['forCall']>['worktreeSettings'] =>
+    forCall(principalId, workspaceId).worktreeSettings;
+  return {
+    updateHooks: unserved,
+    async updatePlugins(input, call) {
+      // Other plugin changes retain their own execution paths. Only this
+      // peer can attest main's legacy-chat normalization precondition.
+      if (input.pluginDefaultsPreimage === undefined) return unserved();
+      const commands = binding.forCall(call.caller.principalId, {
+        admitAddress: async () => {
+          await admitWorkspace(binding, input.workspaceId);
+          await admitNewKey();
+        },
+      });
+      // CAN-9911: a recommended connector's "use here", which main sends as
+      // core.catalog.recommendedConnectors.useHere.
+      if (input.change.kind === 'addMcpAccount')
+        return commands.addPluginMcpAccount({
+          workspaceId: input.workspaceId,
+          ...(input.expectedRevision !== undefined && {
+            expectedRevision: input.expectedRevision,
+          }),
+          idempotencyKey: call.idempotencyKey,
+          ref: input.change.ref,
+          replaceConfigIds: input.change.replaceConfigIds,
+          onlyIfNoneSelected: input.change.onlyIfNoneSelected,
+          ...(input.change.expectedOwner !== undefined && {
+            expectedOwner: input.change.expectedOwner,
+          }),
+          pluginDefaultsPreimage: input.pluginDefaultsPreimage,
+          signal,
+        });
+      if (input.change.kind !== 'setDefaults') return unserved();
+      return commands.updatePluginDefaults({
+        workspaceId: input.workspaceId,
+        expectedRevision: input.expectedRevision,
+        idempotencyKey: call.idempotencyKey,
+        defaultPluginSelections: input.change.defaultPluginSelections,
+        pluginDefaultsPreimage: input.pluginDefaultsPreimage,
+      });
+    },
+    async updateCoworkSettings(input, call) {
+      const outcome = await wireRefusals(() =>
+        forCall(
+          call.caller.principalId,
+          input.workspaceId,
+        ).coworkSettings.updateCoworkSettings({
+          workspaceId: input.workspaceId,
+          ...(input.expectedRevision !== undefined && {
+            expectedRevision: input.expectedRevision,
+          }),
+          settings: input.settings,
+          idempotencyKey: call.idempotencyKey,
+        }),
+      );
+      return { workspaceId: outcome.workspaceId };
+    },
+    setWorktreeHooksPaused: unserved,
+    async updateRetention(input, call) {
+      const outcome = await wireRefusals(() =>
+        commands(call.caller.principalId, input.workspaceId).updateRetention({
+          workspaceId: input.workspaceId,
+          ...(input.expectedRevision !== undefined && {
+            expectedRevision: input.expectedRevision,
+          }),
+          patch: input.patch,
+          idempotencyKey: call.idempotencyKey,
+        }),
+      );
+      return {
+        workspaceId: outcome.workspaceId,
+        activityBaselineRecorded: outcome.activityBaselineRecorded,
+      };
+    },
+    async updateWorktree(input, call) {
+      const workspaceId = scopedWorkspace(input.worktreeId, input.scope);
+      const { outcome } = await wireRefusals(() =>
+        commands(call.caller.principalId, workspaceId).updateWorktree({
+          workspaceId,
+          worktreeId: input.worktreeId,
+          expectedRevision: input.expectedRevision,
+          patch: input.patch,
+          ...(input.expectedCreatedAt !== undefined && {
+            expectedCreatedAt: input.expectedCreatedAt,
+          }),
+          ...(input.worktreeOrder !== undefined && {
+            worktreeOrder: input.worktreeOrder,
+          }),
+          idempotencyKey: call.idempotencyKey,
+          // A row the page cannot carry is refused before the commit.
+          admitRow: (row) => {
+            worktreeResult(
+              workspaceId,
+              savedRow(w5WorktreeSettingsOutcomeRow(row)),
+            );
+          },
+        }),
+      );
+      // The saved outcome's row on the first answer and on a replay alike,
+      // so a same-key retry answers exactly what the first call did (D-2).
+      return worktreeResult(workspaceId, savedRow(outcome.worktree));
+    },
+    async reorderWorktree(input, call) {
+      await wireRefusals(() =>
+        commands(call.caller.principalId, input.workspaceId).moveWorktree({
+          workspaceId: input.workspaceId,
+          activeWorktreeId: input.activeWorktreeId,
+          overWorktreeId: input.overWorktreeId,
+          ...(input.expectedRevision !== undefined && {
+            expectedRevision: input.expectedRevision,
+          }),
+          idempotencyKey: call.idempotencyKey,
+        }),
+      );
+    },
+  };
+}
+
+export interface W5HostedWorktreeSettingsModuleOptions extends W5DaemonMetadataBindingOptions {
+  /**
+   * The daemon's instruction guard (the owner's mutation fence), run when a
+   * new key is admitted (a same-key retry replays first, as CAN-4370
+   * requires) and released once settled.
+   */
+  readonly guard?: RuntimeInstructionGuard;
+}
+
+type GuardedCall = <T>(
+  operation: string,
+  params: unknown,
+  context: CanopyHandlerContext,
+  invoke: (handlers: CoreWorkspaceGuardedHandlers) => Promise<T>,
+) => Promise<T>;
+
+/** Runs one call with the guard admitted per new key and released after. */
+function guardedCalls(
+  binding: W5DaemonMetadataBinding,
+  guard: RuntimeInstructionGuard | undefined,
+): GuardedCall {
+  return async (operation, params, context, invoke) => {
+    const releases: (() => void)[] = [];
+    const admitNewKey = async (): Promise<void> => {
+      const release = await guard?.(operation, params, context);
+      if (release) releases.push(release);
+    };
+    try {
+      return await invoke(
+        createCoreWorkspaceGuardedHandlers(
+          createW5DaemonWorktreeSettingsHost(
+            binding,
+            admitNewKey,
+            context.signal,
+          ),
+        ),
+      );
+    } finally {
+      for (const release of releases) release();
+    }
+  };
+}
+
+type PluginsUpdate = CoreWorkspaceGuardedHandlers[typeof PLUGINS];
+
+/** `core.workspace.plugins.update` for the peer holding the plugins marker. */
+function pluginsUpdate(guarded: GuardedCall): PluginsUpdate {
+  return async (params, context) => {
+    if (!context.caller.grants.includes(DAEMON_PLUGIN_DEFAULTS_PEER_GRANT))
+      throw new CanopyOperationError({
+        kind: 'permission_denied',
+        message:
+          "Couldn't save default plugins with this app connection. Restart the background service and try again.",
+        retry: { kind: 'never' },
+      });
+    return guarded(PLUGINS, params, context, async (handlers) =>
+      handlers[PLUGINS](params, context),
+    );
+  };
+}
+
+/**
+ * The W5 host's `core.workspace.plugins.update` as one call, for another
+ * daemon operation that decides a plugins change (CAN-9911: a recommended
+ * connector's "use here"). Same grant, fence and receipts as the module's.
+ */
+export function createW5HostedPluginsUpdate(
+  options: W5HostedWorktreeSettingsModuleOptions,
+): PluginsUpdate {
+  return pluginsUpdate(
+    guardedCalls(createW5DaemonMetadataBinding(options), options.guard),
+  );
+}
+
+/** The three settings writes on the daemon's W5 host (CAN-9912). */
+export function createW5HostedWorktreeSettingsModule(
+  options: W5HostedWorktreeSettingsModuleOptions,
+): RuntimeModule {
+  const binding = createW5DaemonMetadataBinding(options);
+  const guarded = guardedCalls(binding, options.guard);
+  return defineRuntimeModule({
+    name: 'core.worktree.settings',
+    plane: 'core',
+    definitions: {
+      queries: {},
+      instructions: {
+        [UPDATE]: CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS[UPDATE],
+        [REORDER]: CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[REORDER],
+        [RETENTION]: CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[RETENTION],
+        [COWORK]: CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[COWORK],
+        [PLUGINS]: CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[PLUGINS],
+      },
+      streams: {},
+    },
+    handlers: {
+      queries: {},
+      instructions: {
+        [PLUGINS]: pluginsUpdate(guarded),
+        [UPDATE]: (params, context) =>
+          guarded(UPDATE, params, context, async (handlers) =>
+            handlers[UPDATE](params, context),
+          ),
+        [REORDER]: (params, context) =>
+          guarded(REORDER, params, context, async (handlers) =>
+            handlers[REORDER](params, context),
+          ),
+        [RETENTION]: async (params, context) => {
+          if (!context.caller.grants.includes(DAEMON_RETENTION_PEER_GRANT))
+            throw new CanopyOperationError({
+              kind: 'permission_denied',
+              message: 'This retention change is unavailable on this host.',
+              retry: { kind: 'never' },
+            });
+          return guarded(RETENTION, params, context, async (handlers) =>
+            handlers[RETENTION](params, context),
+          );
+        },
+        [COWORK]: async (params, context) => {
+          if (
+            !context.caller.grants.includes(DAEMON_COWORK_SETTINGS_PEER_GRANT)
+          )
+            throw new CanopyOperationError({
+              kind: 'permission_denied',
+              message:
+                'This Cowork settings change is unavailable on this host.',
+              retry: { kind: 'never' },
+            });
+          return guarded(COWORK, params, context, async (handlers) =>
+            handlers[COWORK](params, context),
+          );
+        },
+      },
+      streams: {},
+    },
+    // Revision 2 of `core.worktree.update`: `expectedCreatedAt` and
+    // `worktreeOrder` (CAN-9912).
+    schemaRevisions: CORE_WORKTREE_UPDATE_SCHEMA_REVISIONS,
+  });
+}

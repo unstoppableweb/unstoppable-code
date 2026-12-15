@@ -1,6 +1,6 @@
 import type { ApprovalMode } from '@canopy/desktop-shared/types';
 import type { WorkerAgentTurnOutcome } from '@canopy/protocol/canopy-core';
-import type { ChatTurnRootAcceptanceResult } from '../agents/session-event-router';
+import type { ChatTurnRootAcceptanceResult } from '@canopy/core-runtime/node/agent/session';
 
 /** What every gate and route call takes: ids only, never a host object. */
 export interface TurnServingRef {
@@ -42,6 +42,12 @@ export interface TurnGatePort {
       readonly chatApprovalMode: ApprovalMode;
     },
   ): TurnGateAnswer;
+  /**
+   * The chat's session still follows the current organization policy and AI
+   * gateway. `stale` when one changed since it was acquired: the worker
+   * acquires a session again (CAN-9961).
+   */
+  sessionRouteCurrent(ref: TurnServingRef): TurnGateAnswer;
   /** The Pipeline Editor chat still runs this turn (Phase 01f3). */
   pipelineEditorTurnCurrent(ref: TurnServingRef): TurnGateAnswer;
 }
@@ -60,6 +66,11 @@ export interface TurnRunRoute {
   readonly drainEventsBeforeRemoval: () => Promise<void>;
   /** The route was removed. */
   readonly onRemoved: () => void;
+  /**
+   * The run moved to a new session before its send: a policy or AI gateway
+   * change retired the first one (CAN-9961).
+   */
+  readonly sessionReplaced: () => void;
   /**
    * The run failed before its provider send. The error goes to the handle
    * that began the run and stays in process (E1).

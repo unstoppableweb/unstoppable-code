@@ -1,12 +1,41 @@
 import { createW5RecordHostPort } from '@canopy/core-runtime/node/w5/record-port';
 import { createW5CommittedReadCache } from '@canopy/core-runtime/node/w5/committed-read-cache';
-import { createCanopyClient } from '@canopy/core-client';
+import { CanopyClientError, createCanopyClient } from '@canopy/core-client';
 import {
+  CanopyOperationError,
+  translateCanopyHandlerError,
+  type CanopyHandlerContext,
+} from '@canopy/core-runtime';
+import {
+  W5FileWriteRefusedError,
+  W5RevisionConflictError,
+  type W5CommitLogHostPort,
+} from '@canopy/core-runtime/node/w5/commit-log-file-store';
+import type { W5FileRead } from '@canopy/core-runtime/node/w5/file-store';
+import { createW5HostedBranchRenameModule } from '@canopy/core-runtime/node/w5/workspace-metadata/branch-rename-module';
+import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
+import {
+  CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS,
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_RECORDS_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_RECORDS_LIMITS,
   CORE_WORKSPACE_RECORDS_QUERY_DEFINITIONS,
+  type CanopyCallerDescriptor,
+  type CanopyErrorPayload,
 } from '@canopy/protocol/canopy-core';
+import {
+  BRANCH_RENAME_DAEMON_UNAVAILABLE_CODE,
+  createDaemonBranchRenameRoute,
+  DAEMON_BRANCH_RENAME_PLATFORMS,
+  routeWorktreeBranchRename,
+  type DaemonBranchRenameClient,
+} from '../daemon-worktree-branch-rename-route';
+import {
+  decodeIpcAppError,
+  formatIpcLegacyError,
+} from '@canopy/protocol/app-errors/ipc-rejection';
+import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import { WorktreeBranchRenameRefusedError } from '../worktree-branch-rename';
 import { WorkspaceConfigUnreadableError } from '@canopy/core-runtime/node/w5/file-store';
 // GB4 (CAN-5542) PR 1: Electron main's daemon-backed W5 store when its
 // record-port connection drops, on a real commit-log worker and real files.
@@ -27,6 +56,7 @@ import fsPromises from 'node:fs/promises';
 import { join } from 'node:path';
 import type * as WorkerThreads from 'node:worker_threads';
 import type * as CoreStorage from '@canopy/core-runtime/storage';
+import type * as AccountCatalog from '../../mcp/account-catalog';
 import type * as TsxWorkerThreads from '../../ledger/__tests__/fixtures/tsx-worker-threads';
 const mockWorkers: WorkerThreads.Worker[] = [];
 jest.mock('node:worker_threads', () => {
@@ -75,6 +105,22 @@ jest.mock('../../observability', () => ({
 jest.mock('../../services/desktop-structure-signal', () => ({
   scheduleDesktopStructureChanged: jest.fn(),
 }));
+// CAN-9911: the real account catalog, unless a case resolves legacy refs.
+let mockResolveAccountMcpRefs: ((selections: unknown) => unknown) | null = null;
+jest.mock('../../mcp/account-catalog', () => {
+  const actual = jest.requireActual<typeof AccountCatalog>(
+    '../../mcp/account-catalog',
+  );
+  return {
+    ...actual,
+    normalizeAccountMcpSelections: (
+      ...args: Parameters<typeof actual.normalizeAccountMcpSelections>
+    ): Promise<unknown> =>
+      mockResolveAccountMcpRefs
+        ? Promise.resolve(mockResolveAccountMcpRefs(args[0]))
+        : actual.normalizeAccountMcpSelections(...args),
+  };
+});
 
 import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
 import type { W5RecordPortTransport } from '@canopy/core-runtime/node/w5/record-port';
@@ -118,7 +164,21 @@ import {
   updateWorkspaceWorktrees,
   writeWorkspaceConfig,
   writeWorkspaceWorktrees,
+  prepareDaemonPluginDefaultsSave,
+  setBeforeProjectPluginDefaultsChangeHandler,
+  PROJECT_PLUGIN_DEFAULTS_NORMALIZATION_FAILED,
 } from '../workspace-persistence';
+import {
+  prepareLegacyMcpAccountAdd,
+  type WorkspacePluginsChange,
+} from '../workspace-plugin-defaults';
+import {
+  createDaemonWorktreeSettingsRoute,
+  registerDaemonWorktreeSettingsRoute,
+  routeWorkspacePluginDefaultsUpdate,
+  type DaemonWorktreeSettingsClient,
+} from '../daemon-worktree-settings-route';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
 import * as nodeCrypto from 'node:crypto';
 import type {
   WorkspaceConfigFile,
@@ -252,6 +312,7 @@ beforeEach(async () => {
   setDaemonOwnedForTest(W5_NAMESPACES);
 });
 afterEach(async () => {
+  setBeforeProjectPluginDefaultsChangeHandler(undefined);
   owner.abort();
   restore();
   setDaemonOwnedForTest([]);
@@ -263,6 +324,186 @@ afterEach(async () => {
   if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
   else process.env.CANOPY_DATA_DIR = originalDataDir;
   rmSync(dir, { recursive: true, force: true });
+});
+
+it('prepares the window default-plugins save against the captured daemon image, keeps failure copy, and replays an uncertain save with its original key and preimage (CAN-9912)', async () => {
+  await installGuardedStore();
+  await writeWorkspaceConfig('a', {
+    version: 1,
+    type: 'multi-repo',
+    repos: [],
+    defaultPluginSelections: {
+      collectionIds: ['old'],
+      skillRefs: [],
+      pluginRefs: [],
+    },
+  });
+  const path = join(root, 'a', 'workspace.json');
+  const original = readFileSync(path, 'utf8');
+  const selections = { collectionIds: ['next'], skillRefs: [], pluginRefs: [] };
+  const normalize = jest.fn((): Promise<void> => Promise.resolve());
+  setBeforeProjectPluginDefaultsChangeHandler(normalize);
+  const fingerprint = await prepareDaemonPluginDefaultsSave('a', selections);
+  expect(fingerprint).toBe(createHash('sha256').update(original).digest('hex'));
+  expect(normalize).toHaveBeenCalledWith(
+    'a',
+    expect.objectContaining({ collectionIds: ['old'] }),
+    undefined,
+  );
+  expect(readFileSync(path, 'utf8')).toBe(original);
+  normalize.mockRejectedValueOnce(new Error('private storage detail'));
+  await expect(
+    prepareDaemonPluginDefaultsSave('a', selections),
+  ).rejects.toThrow(PROJECT_PLUGIN_DEFAULTS_NORMALIZATION_FAILED);
+  expect(readFileSync(path, 'utf8')).toBe(original);
+
+  const instruction = jest
+    .fn()
+    .mockRejectedValueOnce(new Error('reply lost'))
+    .mockResolvedValue({ workspaceId: 'a', written: true });
+  const session = jest.fn(
+    (): Promise<DaemonWorktreeSettingsClient> =>
+      Promise.resolve({
+        instruction,
+        signal: new AbortController().signal,
+        manifest: { has: (): boolean => true },
+      }),
+  );
+  const afterSave = jest.fn((): Promise<void> => Promise.resolve());
+  const clear = registerDaemonWorktreeSettingsRoute(
+    createDaemonWorktreeSettingsRoute({
+      platform: 'win32',
+      session,
+      unreachableReason: () => 'host_unavailable',
+      readWorktreeRevision: () => Promise.resolve(null),
+      afterSave,
+    }),
+  );
+  const request = {
+    workspaceId: 'a',
+    change: { kind: 'setDefaults', defaultPluginSelections: selections },
+  };
+  const caller = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:1',
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop',
+    grants: [],
+  } as const;
+  const prepare = jest.fn(() =>
+    prepareDaemonPluginDefaultsSave('a', selections),
+  );
+  try {
+    await expect(
+      routeWorkspacePluginDefaultsUpdate(
+        request,
+        { ...caller, grants: [] },
+        prepare,
+      ),
+    ).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
+    });
+    await expect(
+      routeWorkspacePluginDefaultsUpdate(
+        request,
+        { ...caller, grants: [] },
+        prepare,
+      ),
+    ).resolves.toMatchObject({ written: true });
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(instruction.mock.calls[0]).toEqual(instruction.mock.calls[1]);
+    expect(afterSave).toHaveBeenCalledTimes(2);
+    const unavailable = createDaemonWorktreeSettingsRoute({
+      platform: 'win32',
+      session: () =>
+        Promise.resolve({
+          instruction,
+          signal: new AbortController().signal,
+          manifest: { has: (): boolean => false },
+        }),
+      unreachableReason: () => null,
+      readWorktreeRevision: () => Promise.resolve(null),
+    });
+    await expect(
+      unavailable.send(
+        { operation: 'core.workspace.plugins.update', workspaceId: 'a' },
+        () => {
+          throw new Error('must not decide in process');
+        },
+        'key',
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+    let finishRefresh = (): void => undefined;
+    const refreshed = new Promise<void>((resolve) => {
+      finishRefresh = resolve;
+    });
+    let refreshStarted = (): void => undefined;
+    const started = new Promise<void>((resolve) => {
+      refreshStarted = resolve;
+    });
+    const settling = createDaemonWorktreeSettingsRoute({
+      platform: 'win32',
+      session,
+      unreachableReason: () => null,
+      readWorktreeRevision: () => Promise.resolve(null),
+      afterSave: async () => {
+        refreshStarted();
+        await refreshed;
+      },
+    });
+    let answered = false;
+    const saving = settling
+      .send(
+        { operation: 'core.workspace.plugins.update', workspaceId: 'a' },
+        () => (): Promise<unknown> => Promise.resolve({ written: true }),
+        'key',
+      )
+      .then(() => {
+        answered = true;
+      });
+    await started;
+    expect(answered).toBe(false);
+    finishRefresh();
+    await saving;
+    expect(answered).toBe(true);
+    const route = createDaemonWorktreeSettingsRoute({
+      platform: 'win32',
+      session: () => Promise.reject(new Error('offline')),
+      unreachableReason: () => 'host_unavailable',
+      readWorktreeRevision: () => Promise.resolve(null),
+    });
+    await expect(
+      route.send(
+        { operation: 'core.workspace.plugins.update', workspaceId: 'a' },
+        () => {
+          throw new Error('must not decide in process');
+        },
+        'original-key',
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        details: { idempotencyKey: 'original-key' },
+      },
+    });
+    instruction.mockRejectedValueOnce(
+      new CanopyOperationError({
+        kind: 'conflict',
+        message: 'changed',
+        retry: { kind: 'after_refresh', resource: 'workspaces' },
+      }),
+    );
+    await expect(
+      routeWorkspacePluginDefaultsUpdate(
+        request,
+        { ...caller, grants: [] },
+        prepare,
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
+    expect(afterSave).toHaveBeenCalledTimes(2);
+  } finally {
+    clear();
+  }
 });
 
 // CAN-6897: a version bump (any own commit) reassembles each served request
@@ -1177,6 +1418,1109 @@ describe('CAN-9200 quarantine writes at every crash point', () => {
       expect(readFileSync(join(quarantine, folder, name), 'utf8')).toBe(
         contents,
       );
+    }
+  });
+});
+
+describe('daemon worktree branch rename route refusal mapping (CAN-3820)', () => {
+  const BRANCH_RENAME_OP = 'core.worktree.branch.rename';
+  const W5_ROOT = '/virtual/w5';
+  const WORKSPACE_ID = 'ws-branch-rename';
+  const WORKTREE_ID = '11111111-1111-4111-8111-111111111111';
+  const INDEX_PATH = join(W5_ROOT, 'index.json');
+  const LIST_PATH = join(W5_ROOT, WORKSPACE_ID, 'worktrees.json');
+  const READABLE_ENTRY = {
+    id: WORKSPACE_ID,
+    name: 'Test Project',
+    type: 'single-repo',
+    color: '#ffffff',
+  };
+
+  interface StatefulMockHost {
+    readonly port: W5CommitLogHostPort;
+    readonly stats: {
+      reserves: number;
+      releases: number;
+      recoveryMarks: number;
+      commits: number;
+    };
+    setRevision(revision: number): void;
+    failNextCommit(error: Error): void;
+  }
+
+  function makeStatefulMockHost(initialRevision = 0): StatefulMockHost {
+    let currentRevision = initialRevision;
+    let nextCommitError: Error | undefined;
+    const stats = { reserves: 0, releases: 0, recoveryMarks: 0, commits: 0 };
+    const reservations = new Map<
+      string,
+      {
+        id: string;
+        fingerprint: string;
+        state: 'in-progress' | 'recovery-required';
+      }
+    >();
+    const receipts = new Map<
+      string,
+      { commitId: number; fingerprint: string; outcome: unknown }
+    >();
+    const keyOf = (caller: string, operation: string, key: string): string =>
+      `${caller}:${operation}:${key}`;
+    const port: W5CommitLogHostPort = {
+      root: W5_ROOT,
+      recoveryReport: () =>
+        Promise.resolve({
+          applied: [],
+          recoveryRequired: [],
+          interruptedReservations: 0,
+        }),
+      commit: (request) => {
+        if (nextCommitError !== undefined) {
+          const failure = nextCommitError;
+          nextCommitError = undefined;
+          return Promise.reject(failure);
+        }
+        for (const expected of request.expectedRevisions ?? []) {
+          if (expected.revision !== currentRevision) {
+            const label =
+              'workspaceId' in expected.resource
+                ? `${expected.resource.kind}:${expected.resource.workspaceId}`
+                : expected.resource.kind;
+            return Promise.reject(
+              new W5RevisionConflictError(
+                label,
+                expected.revision,
+                currentRevision,
+              ),
+            );
+          }
+        }
+        stats.commits += 1;
+        const commitId = stats.commits;
+        if (request.receipt) {
+          const k = keyOf(
+            request.receipt.caller,
+            request.receipt.operation,
+            request.receipt.idempotencyKey,
+          );
+          receipts.set(k, {
+            commitId,
+            fingerprint: request.receipt.fingerprint,
+            outcome: request.outcome,
+          });
+          reservations.delete(k);
+        }
+        return Promise.resolve({
+          status: 'applied',
+          commitId,
+          revisions: {},
+        });
+      },
+      lookupReceipt: (receipt) => {
+        const k = keyOf(
+          receipt.caller,
+          receipt.operation,
+          receipt.idempotencyKey,
+        );
+        const saved = receipts.get(k);
+        if (saved) {
+          return Promise.resolve(
+            saved.fingerprint === receipt.fingerprint
+              ? {
+                  status: 'replay' as const,
+                  commitId: saved.commitId,
+                  outcome: saved.outcome,
+                }
+              : {
+                  status: 'key-reused' as const,
+                },
+          );
+        }
+        const held = reservations.get(k);
+        if (held) {
+          if (held.fingerprint !== receipt.fingerprint) {
+            return Promise.resolve({
+              status: 'key-reused' as const,
+            });
+          }
+          return Promise.resolve(
+            held.state === 'recovery-required'
+              ? {
+                  status: 'recovery-required' as const,
+                  reservationId: held.id,
+                  diagnostics: null,
+                }
+              : {
+                  status: 'in-progress' as const,
+                  reservationId: held.id,
+                },
+          );
+        }
+        return Promise.resolve({ status: 'none' as const });
+      },
+      reserve: (input) => {
+        stats.reserves += 1;
+        if (input.receipt) {
+          reservations.set(
+            keyOf(
+              input.receipt.caller,
+              input.receipt.operation,
+              input.receipt.idempotencyKey,
+            ),
+            {
+              id: input.reservationId,
+              fingerprint: input.receipt.fingerprint,
+              state: 'in-progress',
+            },
+          );
+        }
+        return Promise.resolve();
+      },
+      updateReservationDiagnostics: () => Promise.resolve(),
+      releaseReservation: (reservationId) => {
+        stats.releases += 1;
+        for (const [k, entry] of reservations) {
+          if (entry.id === reservationId) reservations.delete(k);
+        }
+        return Promise.resolve();
+      },
+      markReservationRecoveryRequired: (reservationId) => {
+        stats.recoveryMarks += 1;
+        for (const entry of reservations.values()) {
+          if (entry.id === reservationId) entry.state = 'recovery-required';
+        }
+        return Promise.resolve();
+      },
+      revision: () => Promise.resolve(currentRevision),
+      capture: () => Promise.reject(new Error('capture not needed')),
+    };
+    return {
+      port,
+      stats,
+      setRevision(revision) {
+        currentRevision = revision;
+      },
+      failNextCommit(error) {
+        nextCommitError = error;
+      },
+    };
+  }
+
+  function makeTypedClient(
+    signal: AbortSignal,
+    dispatch: (params: unknown) => Promise<unknown>,
+  ): DaemonBranchRenameClient {
+    const instruction: DaemonBranchRenameClient['instruction'] = ((
+      _name: string,
+      params: unknown,
+    ) => dispatch(params)) as DaemonBranchRenameClient['instruction'];
+    return {
+      signal,
+      manifest: { has: () => true },
+      instruction,
+    };
+  }
+
+  async function runThroughDaemonAndRoute(options: {
+    readFile: (path: string) => Promise<W5FileRead>;
+    gitRename?: () => Promise<void>;
+    guard?: () => Promise<(() => void) | undefined>;
+    workspaceId?: string;
+    worktreeId?: string;
+    expectedRevision?: number;
+    revisionOverride?: number;
+    idempotencyKey?: string;
+    host?: StatefulMockHost;
+  }): Promise<{
+    outcome: unknown;
+    error: unknown;
+    afterWriteCalls: number;
+    stats: StatefulMockHost['stats'];
+  }> {
+    const host = options.host ?? makeStatefulMockHost(options.revisionOverride);
+    const mod = createW5HostedBranchRenameModule({
+      host: host.port,
+      pathFlavor: 'posix',
+      readFile: options.readFile,
+      ...(options.guard && { guard: options.guard }),
+      branchRenameGit: {
+        rename: options.gitRename ?? ((): Promise<void> => Promise.resolve()),
+      },
+    });
+    const definition =
+      CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS[BRANCH_RENAME_OP];
+    const handler = mod.handlers.instructions[BRANCH_RENAME_OP];
+    const controller = new AbortController();
+    let afterWriteCalls = 0;
+    const handlerContext: CanopyHandlerContext = {
+      requestId: 'req-1',
+      caller: {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-main:worktree-branch-rename',
+        authorityId: 'local-desktop',
+        interfaceKind: 'desktop',
+        grants: ['core.worktree.write'],
+      },
+      metadata: {},
+      signal: controller.signal,
+    };
+    const route = createDaemonBranchRenameRoute({
+      platform: 'darwin',
+      reachable: () => true,
+      session: () =>
+        Promise.resolve(
+          makeTypedClient(controller.signal, async (params) => {
+            try {
+              return await handler(params, handlerContext);
+            } catch (error) {
+              const wire = translateCanopyHandlerError(definition, error);
+              throw new CanopyClientError(wire.payload);
+            }
+          }),
+        ),
+      unreachableReason: () => null,
+      afterWrite: () => {
+        afterWriteCalls += 1;
+        return Promise.resolve();
+      },
+    });
+    let outcome: unknown;
+    let thrown: unknown;
+    try {
+      outcome = await route.run({
+        workspaceId: options.workspaceId ?? WORKSPACE_ID,
+        worktreeId: options.worktreeId ?? WORKTREE_ID,
+        branchName: 'next-branch',
+        ...(options.expectedRevision !== undefined && {
+          expectedRevision: options.expectedRevision,
+        }),
+        _meta: { idempotencyKey: options.idempotencyKey ?? randomUUID() },
+      });
+    } catch (error) {
+      thrown = error;
+    }
+    return { outcome, error: thrown, afterWriteCalls, stats: host.stats };
+  }
+
+  function expectRefused(
+    error: unknown,
+    expectedReason: WorktreeBranchRenameRefusedError['reason'],
+  ): void {
+    expect(error).toBeInstanceOf(WorktreeBranchRenameRefusedError);
+    if (error instanceof WorktreeBranchRenameRefusedError) {
+      expect(error.reason).toBe(expectedReason);
+    }
+  }
+
+  function expectOperationPayload(
+    error: unknown,
+    expected: Partial<CanopyErrorPayload>,
+  ): void {
+    expect(error).toBeInstanceOf(CanopyOperationError);
+    if (error instanceof CanopyOperationError) {
+      expect(error.payload).toMatchObject(expected);
+    }
+  }
+
+  function reader(
+    indexWorkspaces: Array<Record<string, unknown>>,
+    worktreeUuids: string[],
+  ): (path: string) => Promise<W5FileRead> {
+    const indexRaw = JSON.stringify({
+      version: 1,
+      workspaces: indexWorkspaces,
+    });
+    const listRaw = JSON.stringify({
+      version: 2,
+      worktrees: worktreeUuids.map((uuid) => ({
+        uuid,
+        displayName: 'task',
+        branchName: 'main',
+        createdAt: '2026-01-01T00:00:00.000Z',
+      })),
+    });
+    return (path) => {
+      if (path === INDEX_PATH)
+        return Promise.resolve({ state: 'present', raw: indexRaw });
+      if (path === LIST_PATH)
+        return Promise.resolve({ state: 'present', raw: listRaw });
+      return Promise.resolve({ state: 'absent' });
+    };
+  }
+
+  it('surfaces distinct WorktreeBranchRenameRefusedError reasons end-to-end across daemon wire and desktop route', async () => {
+    const invalidName = await runThroughDaemonAndRoute({
+      readFile: reader([READABLE_ENTRY], [WORKTREE_ID]),
+      gitRename: () =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'invalid_argument',
+            code: 'worker.git.branch.invalidName',
+            message: 'Invalid branch name: "bad..name"',
+            retry: { kind: 'never' },
+          }),
+        ),
+    });
+    expect(invalidName.afterWriteCalls).toBe(0);
+    expect(invalidName.stats.releases).toBe(1);
+    expect(invalidName.stats.recoveryMarks).toBe(0);
+    expectRefused(invalidName.error, 'invalid-branch-name');
+    expect(readErrorClassification(invalidName.error)?.code).toBe(
+      'input.not_accepted',
+    );
+
+    const branchTaken = await runThroughDaemonAndRoute({
+      readFile: reader([READABLE_ENTRY], [WORKTREE_ID]),
+      gitRename: () =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'conflict',
+            code: 'worker.git.branch.nameUnavailable',
+            message: 'Branch name "main" is already in use',
+            retry: {
+              kind: 'after_refresh',
+              resource: 'worker.git.branch.list',
+            },
+          }),
+        ),
+    });
+    expect(branchTaken.afterWriteCalls).toBe(0);
+    expect(branchTaken.stats.releases).toBe(1);
+    expect(branchTaken.stats.recoveryMarks).toBe(0);
+    expectRefused(branchTaken.error, 'branch-unavailable');
+    expect(readErrorClassification(branchTaken.error)?.code).toBe(
+      'input.not_accepted',
+    );
+
+    const checkoutUnavailable = await runThroughDaemonAndRoute({
+      readFile: reader([READABLE_ENTRY], [WORKTREE_ID]),
+      gitRename: () =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'failed_precondition',
+            code: 'worker.git.branch.scopeUnsupported',
+            message: 'The selected scope cannot be resolved.',
+            retry: { kind: 'never' },
+          }),
+        ),
+    });
+    expect(checkoutUnavailable.afterWriteCalls).toBe(0);
+    expect(checkoutUnavailable.stats.releases).toBe(1);
+    expect(checkoutUnavailable.stats.recoveryMarks).toBe(0);
+    expectRefused(checkoutUnavailable.error, 'checkout-unavailable');
+
+    const missingWorkspace = await runThroughDaemonAndRoute({
+      readFile: reader([], []),
+    });
+    expect(missingWorkspace.afterWriteCalls).toBe(0);
+    expect(missingWorkspace.stats.reserves).toBe(0);
+    expectRefused(missingWorkspace.error, 'not-found');
+
+    const readOnly = await runThroughDaemonAndRoute({
+      readFile: reader([], []),
+      workspaceId: 'shared-container-viewer',
+    });
+    expect(readOnly.afterWriteCalls).toBe(0);
+    expect(readOnly.stats.reserves).toBe(0);
+    expectRefused(readOnly.error, 'read-only-scope');
+
+    // A mid-flight fence refusal during gitRename releases the key cleanly so
+    // the exact same key succeeds once unfenced.
+    const sharedHost = makeStatefulMockHost();
+    const fenceKey = randomUUID();
+    const fenced = await runThroughDaemonAndRoute({
+      host: sharedHost,
+      idempotencyKey: fenceKey,
+      readFile: reader([READABLE_ENTRY], [WORKTREE_ID]),
+      gitRename: () =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'failed_precondition',
+            message: 'This worktree is fenced.',
+            details: { fence: 'held' },
+            retry: { kind: 'never' },
+          }),
+        ),
+    });
+    expect(fenced.afterWriteCalls).toBe(0);
+    expect(sharedHost.stats.releases).toBe(1);
+    expect(sharedHost.stats.recoveryMarks).toBe(0);
+    expectOperationPayload(fenced.error, {
+      kind: 'failed_precondition',
+      details: { fence: 'held' },
+    });
+
+    const retriedAfterUnfence = await runThroughDaemonAndRoute({
+      host: sharedHost,
+      idempotencyKey: fenceKey,
+      readFile: reader([READABLE_ENTRY], [WORKTREE_ID]),
+    });
+    expect(retriedAfterUnfence.error).toBeUndefined();
+    expect(retriedAfterUnfence.afterWriteCalls).toBe(1);
+    expect(sharedHost.stats.commits).toBe(1);
+
+    // Mid-flight cancellation during gitRename may race an already-started
+    // mutation, so the reservation must stay recovery-required (never released)
+    // and the route must refresh and surface same_idempotency_key.
+    const cancelledHost = makeStatefulMockHost();
+    const cancelled = await runThroughDaemonAndRoute({
+      host: cancelledHost,
+      readFile: reader([READABLE_ENTRY], [WORKTREE_ID]),
+      gitRename: () =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'cancelled',
+            message: 'The operation was cancelled.',
+            retry: { kind: 'never' },
+          }),
+        ),
+    });
+    expect(cancelled.afterWriteCalls).toBe(1);
+    expect(cancelledHost.stats.releases).toBe(0);
+    expect(cancelledHost.stats.recoveryMarks).toBe(1);
+    expectOperationPayload(cancelled.error, {
+      kind: 'unavailable',
+      retry: { kind: 'same_idempotency_key' },
+    });
+  });
+
+  it('refreshes on post-git recoveryRequired and uncertain errors while preserving preflight revisionConflict', async () => {
+    const controller = new AbortController();
+    const rawNotFoundRoute = createDaemonBranchRenameRoute({
+      platform: 'darwin',
+      reachable: () => true,
+      session: () =>
+        Promise.resolve(
+          makeTypedClient(controller.signal, () =>
+            Promise.reject(
+              new CanopyClientError({
+                kind: 'not_found',
+                code: 'core.workspace.notFound',
+                message: 'Project missing not found.',
+                retry: { kind: 'never' },
+              }),
+            ),
+          ),
+        ),
+      unreachableReason: () => null,
+      afterWrite: () => Promise.resolve(),
+    });
+    await expect(
+      rawNotFoundRoute.run({
+        workspaceId: WORKSPACE_ID,
+        worktreeId: WORKTREE_ID,
+        branchName: 'next-branch',
+        _meta: { idempotencyKey: randomUUID() },
+      }),
+    ).rejects.toMatchObject({ reason: 'not-found' });
+
+    // Row disappears between pre-reservation admission and post-git commit →
+    // recoveryRequired with afterWrite refresh and recovery-required reservation.
+    let listReads = 0;
+    const disappearingList = (path: string): Promise<W5FileRead> => {
+      if (path === INDEX_PATH)
+        return Promise.resolve({
+          state: 'present',
+          raw: JSON.stringify({ version: 1, workspaces: [READABLE_ENTRY] }),
+        });
+      if (path === LIST_PATH) {
+        listReads += 1;
+        return Promise.resolve({
+          state: 'present',
+          raw: JSON.stringify({
+            version: 2,
+            worktrees:
+              listReads === 1
+                ? [
+                    {
+                      uuid: WORKTREE_ID,
+                      displayName: 'task',
+                      branchName: 'main',
+                      createdAt: '2026-01-01T00:00:00.000Z',
+                    },
+                  ]
+                : [],
+          }),
+        });
+      }
+      return Promise.resolve({ state: 'absent' });
+    };
+    const missingAfterGit = await runThroughDaemonAndRoute({
+      readFile: disappearingList,
+    });
+    expect(missingAfterGit.afterWriteCalls).toBe(1);
+    expect(missingAfterGit.stats.recoveryMarks).toBe(1);
+    expectOperationPayload(missingAfterGit.error, {
+      kind: 'failed_precondition',
+      code: 'core.worktree.recoveryRequired',
+    });
+
+    // Preflight expectedRevision conflict before Git → revisionConflict, no afterWrite, key released.
+    const staleRevision = await runThroughDaemonAndRoute({
+      readFile: reader([READABLE_ENTRY], [WORKTREE_ID]),
+      expectedRevision: 5,
+      revisionOverride: 0,
+    });
+    expect(staleRevision.afterWriteCalls).toBe(0);
+    expect(staleRevision.stats.releases).toBe(1);
+    expect(staleRevision.stats.recoveryMarks).toBe(0);
+    expectOperationPayload(staleRevision.error, {
+      kind: 'conflict',
+      code: 'core.worktree.revisionConflict',
+    });
+
+    // Post-Git expectedRevision race (revision advances while Git runs) →
+    // recoveryRequired, afterWrite runs, reservation marked recovery-required.
+    const raceHost = makeStatefulMockHost(0);
+    const postGitRace = await runThroughDaemonAndRoute({
+      host: raceHost,
+      readFile: reader([READABLE_ENTRY], [WORKTREE_ID]),
+      expectedRevision: 0,
+      gitRename: () => {
+        raceHost.setRevision(1);
+        return Promise.resolve();
+      },
+    });
+    expect(postGitRace.afterWriteCalls).toBe(1);
+    expect(postGitRace.stats.recoveryMarks).toBe(1);
+    expectOperationPayload(postGitRace.error, {
+      kind: 'failed_precondition',
+      code: 'core.worktree.recoveryRequired',
+    });
+
+    // Post-Git concurrent worktrees.json write (W5FileWriteRefusedError) →
+    // recoveryRequired (not pre-effect revisionConflict), afterWrite runs,
+    // reservation marked recovery-required.
+    const fileConflictHost = makeStatefulMockHost(0);
+    const postGitFileConflict = await runThroughDaemonAndRoute({
+      host: fileConflictHost,
+      readFile: reader([READABLE_ENTRY], [WORKTREE_ID]),
+      gitRename: () => {
+        fileConflictHost.failNextCommit(
+          new W5FileWriteRefusedError(
+            `${W5_ROOT}/workspaces/${WORKSPACE_ID}/worktrees.json`,
+          ),
+        );
+        return Promise.resolve();
+      },
+    });
+    expect(postGitFileConflict.afterWriteCalls).toBe(1);
+    expect(postGitFileConflict.stats.recoveryMarks).toBe(1);
+    expectOperationPayload(postGitFileConflict.error, {
+      kind: 'failed_precondition',
+      code: 'core.worktree.recoveryRequired',
+    });
+
+    // Undeclared worker.filesystem.* error from guard (e.g. corrupt workspace.json)
+    // is conformed onto the core wire so it stays a definite pre-effect refusal
+    // instead of degrading into internal / mayHaveCompleted.
+    const corruptWorkspaceGuard = await runThroughDaemonAndRoute({
+      readFile: reader([READABLE_ENTRY], [WORKTREE_ID]),
+      guard: () =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'failed_precondition',
+            code: 'worker.filesystem.root.notFound',
+            message: 'Workspace configuration is invalid.',
+            retry: { kind: 'never' },
+          }),
+        ),
+    });
+    expect(corruptWorkspaceGuard.afterWriteCalls).toBe(0);
+    expect(corruptWorkspaceGuard.stats.reserves).toBe(0);
+    expectOperationPayload(corruptWorkspaceGuard.error, {
+      kind: 'failed_precondition',
+      retry: { kind: 'never' },
+    });
+
+    // Route pre-send in-process answers return undefined (an unselected host
+    // or a missing manifest operation). A latched daemon or one found
+    // unreachable before the send fails closed with `unavailable` and the
+    // request's key (CAN-9913 PR 7.11e). Windows is selected since CAN-9905.
+    expect(DAEMON_BRANCH_RENAME_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+    const sampleParams = {
+      workspaceId: WORKSPACE_ID,
+      worktreeId: WORKTREE_ID,
+      branchName: 'next-branch',
+      _meta: { idempotencyKey: randomUUID() },
+    };
+    let unselectedSessionCalls = 0;
+    const unselectedRoute = createDaemonBranchRenameRoute({
+      platform: null,
+      session: () => {
+        unselectedSessionCalls += 1;
+        return Promise.reject(
+          new Error('should not contact daemon on an unselected host'),
+        );
+      },
+      unreachableReason: () => null,
+      afterWrite: () => Promise.resolve(),
+    });
+    expect(await unselectedRoute.run(sampleParams)).toBeUndefined();
+    expect(unselectedSessionCalls).toBe(0);
+
+    let latchedSessionCalls = 0;
+    let latchedAfterWrite = 0;
+    const latchedRoute = createDaemonBranchRenameRoute({
+      platform: 'darwin',
+      reachable: () => false,
+      session: () => {
+        latchedSessionCalls += 1;
+        return Promise.reject(new Error('should not contact a latched daemon'));
+      },
+      unreachableReason: () => null,
+      afterWrite: () => {
+        latchedAfterWrite += 1;
+        return Promise.resolve();
+      },
+    });
+    let latchedError: unknown;
+    try {
+      await latchedRoute.run(sampleParams);
+    } catch (error) {
+      latchedError = error;
+    }
+    expectOperationPayload(latchedError, {
+      kind: 'unavailable',
+      details: {
+        idempotencyKey: sampleParams._meta.idempotencyKey,
+        reason: 'latched',
+      },
+      retry: { kind: 'same_idempotency_key' },
+    });
+    expect(latchedSessionCalls).toBe(0);
+    expect(latchedAfterWrite).toBe(0);
+
+    const fallbackReasons: string[] = [];
+    let unreachableAfterWrite = 0;
+    const unreachableRoute = createDaemonBranchRenameRoute({
+      platform: 'darwin',
+      reachable: () => true,
+      session: () => Promise.reject(new Error('ENOENT')),
+      unreachableReason: () => 'host_unavailable',
+      onFallback: (reason) => {
+        fallbackReasons.push(reason);
+      },
+      afterWrite: () => {
+        unreachableAfterWrite += 1;
+        return Promise.resolve();
+      },
+    });
+    let unreachableError: unknown;
+    try {
+      await unreachableRoute.run(sampleParams);
+    } catch (error) {
+      unreachableError = error;
+    }
+    expectOperationPayload(unreachableError, {
+      kind: 'unavailable',
+      details: {
+        idempotencyKey: sampleParams._meta.idempotencyKey,
+        reason: 'host_unavailable',
+      },
+      retry: { kind: 'same_idempotency_key' },
+    });
+    expect(fallbackReasons).toEqual(['host_unavailable']);
+    expect(unreachableAfterWrite).toBe(0);
+
+    // A session error that is not a known unreachable daemon propagates as is.
+    const unknownError = new Error('session setup failed');
+    const unknownRoute = createDaemonBranchRenameRoute({
+      platform: 'darwin',
+      reachable: () => true,
+      session: () => Promise.reject(unknownError),
+      unreachableReason: () => null,
+      afterWrite: () => Promise.resolve(),
+    });
+    await expect(unknownRoute.run(sampleParams)).rejects.toBe(unknownError);
+
+    const unadvertisedRoute = createDaemonBranchRenameRoute({
+      platform: 'darwin',
+      reachable: () => true,
+      session: () =>
+        Promise.resolve({
+          signal: controller.signal,
+          manifest: { has: () => false },
+          instruction: makeTypedClient(controller.signal, () =>
+            Promise.reject(new Error('should not dispatch')),
+          ).instruction,
+        }),
+      unreachableReason: () => null,
+      afterWrite: () => Promise.resolve(),
+    });
+    expect(await unadvertisedRoute.run(sampleParams)).toBeUndefined();
+
+    // Uncertain wire errors (internal, cancelled, deadline_exceeded, unavailable)
+    // refresh via afterWrite and surface mayHaveCompleted with same_idempotency_key.
+    for (const kind of [
+      'internal',
+      'cancelled',
+      'deadline_exceeded',
+      'unavailable',
+    ] as const) {
+      let uncertainAfterWrite = 0;
+      const uncertainRoute = createDaemonBranchRenameRoute({
+        platform: 'darwin',
+        reachable: () => true,
+        session: () =>
+          Promise.resolve(
+            makeTypedClient(controller.signal, () =>
+              Promise.reject(
+                new CanopyClientError({
+                  kind,
+                  message: `Simulated ${kind}`,
+                  retry: { kind: 'never' },
+                }),
+              ),
+            ),
+          ),
+        unreachableReason: () => null,
+        afterWrite: () => {
+          uncertainAfterWrite += 1;
+          return Promise.resolve();
+        },
+      });
+      let caught: unknown;
+      try {
+        await uncertainRoute.run({
+          workspaceId: WORKSPACE_ID,
+          worktreeId: WORKTREE_ID,
+          branchName: 'next-branch',
+          _meta: { idempotencyKey: randomUUID() },
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(uncertainAfterWrite).toBe(1);
+      expectOperationPayload(caught, {
+        kind: 'unavailable',
+        retry: { kind: 'same_idempotency_key' },
+      });
+    }
+  });
+});
+
+describe('recommended connector use here with legacy account refs (CAN-9911)', () => {
+  // Main decides a recommended connector's add on its resolved read when
+  // stored legacy account refs resolve, as its own add did: a skip writes
+  // nothing and never reads as unresolved; an add saves the resolved refs.
+  const legacyRef = { serverId: 'account:conn-1', configId: 'default' };
+  const linear = { serverId: 'linear', configId: 'cfg-1' };
+  const add = (
+    serverId: string,
+  ): Extract<WorkspacePluginsChange, { kind: 'addMcpAccount' }> => ({
+    kind: 'addMcpAccount',
+    ref: { serverId, configId: 'cfg-2' },
+    replaceConfigIds: [],
+    onlyIfNoneSelected: true,
+  });
+
+  afterEach(() => {
+    mockResolveAccountMcpRefs = null;
+  });
+
+  it('answers a legacy ref resolving to an account already selected as skipped without writing, and saves the resolved refs only for an add', async () => {
+    await installGuardedStore();
+    await writeWorkspaceConfig('a', {
+      version: 1,
+      type: 'multi-repo',
+      repos: [],
+      defaultPluginSelections: {
+        collectionIds: [],
+        skillRefs: [],
+        pluginRefs: [],
+        mcpServerRefs: [legacyRef],
+      },
+    });
+    const path = join(root, 'a', 'workspace.json');
+    const original = readFileSync(path, 'utf8');
+    // Without the account list the ref stays legacy: the daemon decides.
+    await expect(
+      prepareLegacyMcpAccountAdd('a', add('linear')),
+    ).resolves.toEqual({
+      kind: 'daemon',
+    });
+    mockResolveAccountMcpRefs = (selections): unknown => {
+      const value = selections as { mcpServerRefs?: unknown[] } | undefined;
+      return value === undefined
+        ? value
+        : {
+            ...value,
+            mcpServerRefs: (value.mcpServerRefs ?? []).map((ref) =>
+              (ref as { serverId: string }).serverId === legacyRef.serverId
+                ? linear
+                : ref,
+            ),
+          };
+    };
+    await expect(
+      prepareLegacyMcpAccountAdd('a', add('linear')),
+    ).resolves.toEqual({
+      kind: 'skipped',
+      skipped: 'alreadySelected',
+    });
+    const saved = await prepareLegacyMcpAccountAdd('a', add('github'));
+    expect(saved.kind).toBe('save');
+    expect(saved.kind === 'save' && saved.resolved.mcpServerRefs).toEqual([
+      linear,
+    ]);
+    expect(readFileSync(path, 'utf8')).toBe(original);
+  });
+});
+
+describe('worktree branch rename fails closed on a daemon outage (CAN-9913 PR 7.11e)', () => {
+  // Ruling 17:00 option (b): the local window's own rename, through the
+  // command behind `worktree:rename-branch` and main's production route
+  // registration, refuses as `unavailable` when the daemon is latched or found
+  // unreachable before the send (host setup or connection), and nothing runs
+  // in process: no Git effect, no list write, no list effects. Callers the
+  // route never sends (a Remote Control bridge, an agent action) keep their
+  // in-process rename.
+  const windowCaller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:1',
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop',
+    grants: [],
+  };
+
+  type Outage = 'latched' | 'host_unavailable' | 'connection_lost';
+
+  /**
+   * Runs `body` with main's production route registered while the daemon has
+   * `outage`, counting connection attempts and noted fallbacks.
+   */
+  async function duringOutage<T>(
+    outage: Outage,
+    body: () => Promise<T>,
+  ): Promise<{ result: T; connectionCalls: number; fallbacks: unknown[] }> {
+    const access = await import('../../canopy-runtime/electron-daemon-access');
+    const health = await import('../../canopy-runtime/electron-daemon-health');
+    const { markUnreachable } =
+      await import('../../canopy-runtime/electron-daemon-connection');
+    const { registerDesktopDaemonBranchRenameRoute } =
+      await import('../../canopy-runtime/electron-daemon-branch-rename-access');
+    let connectionCalls = 0;
+    const fallbacks: unknown[] = [];
+    const spies: jest.SpyInstance[] = [
+      jest.spyOn(health, 'getElectronDaemonHealth').mockImplementation(
+        () =>
+          ({
+            isLatched: () => outage === 'latched',
+            setConsumerEnabled: () => undefined,
+            noteFallback: (...args: unknown[]) => {
+              fallbacks.push(args);
+            },
+          }) as unknown as ReturnType<typeof health.getElectronDaemonHealth>,
+      ),
+      jest
+        .spyOn(access, 'getElectronDaemonFilesContext')
+        .mockImplementation(() =>
+          outage === 'host_unavailable'
+            ? Promise.reject(new Error('daemon host setup failed'))
+            : (Promise.resolve({ authorityId: 'daemon-auth' }) as never),
+        ),
+      jest.spyOn(access, 'getElectronDaemonConnections').mockImplementation(
+        () =>
+          ({
+            get: () => {
+              connectionCalls += 1;
+              const refused = new Error('ECONNREFUSED');
+              markUnreachable(refused, 'connection_lost');
+              return Promise.reject(refused);
+            },
+          }) as unknown as ReturnType<
+            typeof access.getElectronDaemonConnections
+          >,
+      ),
+    ];
+    const unregister = registerDesktopDaemonBranchRenameRoute();
+    try {
+      const result = await body();
+      return { result, connectionCalls, fallbacks };
+    } finally {
+      unregister();
+      for (const spy of spies) spy.mockRestore();
+    }
+  }
+
+  async function renameDuringOutage(outage: Outage): Promise<{
+    error: unknown;
+    idempotencyKey: string;
+    gitCalls: number;
+    connectionCalls: number;
+    fallbacks: unknown[];
+  }> {
+    const { renameWorktreeBranch } = await import('../worktree-branch-rename');
+    let gitCalls = 0;
+    const idempotencyKey = randomUUID();
+    const {
+      result: error,
+      connectionCalls,
+      fallbacks,
+    } = await duringOutage(outage, async (): Promise<unknown> => {
+      try {
+        await renameWorktreeBranch(
+          {
+            source: 'desktop',
+            workspaceId: 'a',
+            worktreeId: oneId,
+            newBranchName: 'renamed-during-outage',
+            idempotencyKey,
+          },
+          {
+            renameCheckoutBranch: () => {
+              gitCalls += 1;
+              return Promise.resolve();
+            },
+          },
+          windowCaller,
+        );
+        return undefined;
+      } catch (caught) {
+        return caught;
+      }
+    });
+    return { error, idempotencyKey, gitCalls, connectionCalls, fallbacks };
+  }
+
+  it.each(['latched', 'host_unavailable', 'connection_lost'] as const)(
+    'refuses the window rename as unavailable with its key and renames nothing in process when the daemon is %s',
+    async (outage) => {
+      const before = readFileSync(listPath(), 'utf8');
+      const { error, idempotencyKey, gitCalls, connectionCalls, fallbacks } =
+        await renameDuringOutage(outage);
+      expect(error).toBeInstanceOf(CanopyOperationError);
+      if (!(error instanceof CanopyOperationError)) return;
+      expect(error.payload).toMatchObject({
+        kind: 'unavailable',
+        details: { idempotencyKey, reason: outage },
+        retry: { kind: 'same_idempotency_key' },
+      });
+      // Never a may-have-completed refusal: nothing was sent.
+      expect(error.payload.message).not.toMatch(/may have completed/);
+      expect(gitCalls).toBe(0);
+      expect(readFileSync(listPath(), 'utf8')).toBe(before);
+      // A latched daemon is never asked; an unreachable one is noted once.
+      expect(connectionCalls).toBe(outage === 'connection_lost' ? 1 : 0);
+      expect(fallbacks).toEqual(
+        outage === 'latched' ? [] : [['worktree_branch_renames', outage]],
+      );
+    },
+  );
+
+  it.each(['latched', 'connection_lost'] as const)(
+    'shows the renderer background_service_unavailable through worktree:rename-branch, never app.unexpected, when the daemon is %s',
+    async (outage) => {
+      const electron = await import('electron');
+      const { registerWorktreeHandlers } = await import('../../ipc/worktrees');
+      const lifecycle =
+        await import('../../canopy-runtime/workspace-lifecycle-dispatch');
+      const handlers = new Map<
+        string,
+        (event: unknown, request: unknown) => Promise<unknown>
+      >();
+      const handle = jest
+        .spyOn(electron.ipcMain, 'handle')
+        .mockImplementation(((
+          channel: string,
+          handler: (event: unknown, request: unknown) => Promise<unknown>,
+        ) => {
+          handlers.set(channel, handler);
+        }) as never);
+      const otherInstructions: string[] = [];
+      try {
+        registerWorktreeHandlers(() => null, {
+          // The channel's projection runs its host request, as the registered
+          // operation's handler does.
+          dispatcher: {
+            instruction: async (operation: string) => {
+              const projection = lifecycle.takeWorkspaceLifecycleProjection(
+                operation as 'core.worktree.branch.rename',
+              );
+              if (!projection) {
+                otherInstructions.push(operation);
+                throw new Error(`unexpected instruction ${operation}`);
+              }
+              return lifecycle.answerWorkspaceLifecycleProjection(projection);
+            },
+          } as never,
+          resolveCaller: () => windowCaller,
+        });
+      } finally {
+        handle.mockRestore();
+      }
+      const renameBranch = handlers.get(IPC_CHANNELS.worktreeRenameBranch);
+      if (!renameBranch) throw new Error('worktree:rename-branch missing');
+      const before = readFileSync(listPath(), 'utf8');
+      const { result: rejection } = await duringOutage(outage, () =>
+        renameBranch(
+          { sender: { id: 1, isDestroyed: () => false } },
+          {
+            projectId: 'a',
+            worktreeId: oneId,
+            newBranchName: 'renamed-during-outage',
+          },
+        ).then(
+          () => undefined,
+          (error: unknown) => error,
+        ),
+      );
+      expect(rejection).toBeInstanceOf(Error);
+      if (!(rejection instanceof Error)) return;
+      const decoded = decodeIpcAppError(
+        formatIpcLegacyError(
+          IPC_CHANNELS.worktreeRenameBranch,
+          `${rejection.name}: ${rejection.message}`,
+        ),
+      );
+      expect(decoded?.appError).toMatchObject({
+        code: 'external.background_service_unavailable',
+      });
+      expect(decoded?.operationFailure).toEqual({
+        status: 'unavailable',
+        code: BRANCH_RENAME_DAEMON_UNAVAILABLE_CODE,
+        retry: { kind: 'same_idempotency_key' },
+        effects: 'none',
+      });
+      expect(otherInstructions).toEqual([]);
+      expect(readFileSync(listPath(), 'utf8')).toBe(before);
+    },
+  );
+
+  it('leaves a non-window caller to its in-process rename during an outage without contacting the daemon', async () => {
+    const callers: (CanopyCallerDescriptor | undefined)[] = [
+      undefined,
+      {
+        ...windowCaller,
+        principalId: 'local-desktop-agent',
+        clientInstanceId: 'agent-action:1',
+      },
+    ];
+    for (const outage of ['latched', 'connection_lost'] as const) {
+      for (const caller of callers) {
+        const { result, connectionCalls, fallbacks } = await duringOutage(
+          outage,
+          () =>
+            routeWorktreeBranchRename(
+              {
+                source: 'desktop',
+                workspaceId: 'a',
+                worktreeId: oneId,
+                newBranchName: 'renamed-during-outage',
+              },
+              caller,
+            ),
+        );
+        // Undefined sends the rename to its unchanged in-process path.
+        expect(result).toBeUndefined();
+        expect(connectionCalls).toBe(0);
+        expect(fallbacks).toEqual([]);
+      }
     }
   });
 });

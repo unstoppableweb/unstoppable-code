@@ -1,3 +1,4 @@
+import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import { CodeBlock } from '../primitives/CodeBlock';
 import { Stack } from '../primitives/Stack';
 import type { JSX } from 'react';
@@ -176,9 +177,19 @@ export function AutomationTargetContextsLine({
   return (
     <Stack gap="tight" data-testid="automation-summary-runs-in">
       <p className="text-xs fg-secondary">
-        {contexts.length === 0
-          ? AUTOMATION_TARGET_NONE_LABEL
-          : `Runs in ${formatAutomationTargetContexts(contexts, botName)}`}
+        {contexts.length === 0 ? (
+          AUTOMATION_TARGET_NONE_LABEL
+        ) : (
+          <>
+            Runs in{' '}
+            {/* A Bot's name is user-authored, so session replay masks it. */}
+            <span
+              className={botName === undefined ? undefined : REPLAY_MASK_CLASS}
+            >
+              {formatAutomationTargetContexts(contexts, botName)}
+            </span>
+          </>
+        )}
       </p>
       {!verified && (
         <p

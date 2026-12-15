@@ -15,7 +15,7 @@ import {
   readTextItemForIpc,
 } from '../canopy-runtime/workspace-item-notes-dispatch';
 import { readCollectionIndex } from '../collections/collection-store';
-import { getActiveChatIds } from '../agents/session-manager';
+import { getActiveChatIds } from '@canopy/core-runtime/node/agent/session';
 import {
   locateWorkflowAssistantChat,
   parseWorkflowChatLocator,
@@ -26,7 +26,8 @@ import {
   selectedWorkflowSelectionRevisionNow,
 } from '../pipeline-editor/workflow-scope-access';
 import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
-import { toArchivedChatSummary } from '../lib/chat-archives';
+import { readChatSnapshot } from '../lib/chat-snapshot-reader';
+import { archivedChatSummaryFromSnapshot } from '../canopy-runtime/daemon-chat-view';
 import { serializeChatProjectOperation } from '../lib/chat-project-operation-queue';
 import { listWorkEntries } from '../lib/cowork-work-entries';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
@@ -142,7 +143,7 @@ export async function resolvePipelineAssistantTarget(
  * App Advisor's identity for the core reads its chat reads make, carrying
  * only the read grant each call needs.
  */
-function advisorReadCaller(
+export function advisorReadCaller(
   chatId: string,
   grant: CanopyCallerDescriptor['grants'][number],
 ): CanopyCallerDescriptor {
@@ -274,8 +275,7 @@ export function mainAdvisorChatReadHost(options: {
         mcp,
       };
     },
-    listChatProjects: async () =>
-      (await serializeChatProjectOperation(listChatProjects)).projects,
+    listChatProjects: async () => (await listChatProjects()).projects,
     prepareCoworkProject: (projectId) => initStandaloneChat(projectId),
     locateCoworkChat: async (projectId, chatId) => {
       const located = await getActiveDesktopRuntime().query(
@@ -305,14 +305,10 @@ export function mainAdvisorChatReadHost(options: {
           getActiveChatIds,
         })
       ).map((entry) => entry.id),
-    listArchives: async (projectId, worktreeId) => {
-      const file = await getChatStateService().getCompatibilityArchives({
-        projectId,
-        worktreeId,
-      });
-      const now = Date.now();
-      return file.archived.map((entry) => toArchivedChatSummary(entry, now));
-    },
+    listArchives: async (projectId, worktreeId) =>
+      (
+        await readChatSnapshot({ projectId, worktreeId }, chatCaller)
+      ).archives.map(archivedChatSummaryFromSnapshot),
     listLegacyChats: async (projectId) => (await listChats(projectId)).chats,
     listSidebarGroups: (projectId) =>
       sidebarItemGroupsService.list({ workspaceLocalId: projectId }),

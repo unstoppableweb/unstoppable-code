@@ -22,14 +22,26 @@ export function ModelGatewayCredentialSection({
   readonly personal?: boolean;
 }): JSX.Element {
   const [ready, setReady] = useState(false);
-  const title = /\bgateway$/i.test(gateway.organizationName.trim())
-    ? gateway.organizationName
-    : `${gateway.organizationName} gateway`;
+  // An owner's gateways each go by their own unique name (CAN-10012).
+  const title =
+    gateway.gatewayId !== undefined ||
+    /\bgateway$/i.test(gateway.organizationName.trim())
+      ? gateway.organizationName
+      : `${gateway.organizationName} gateway`;
   const models = `${gateway.modelIds.length} ${gateway.modelIds.length === 1 ? 'model' : 'models'}`;
+  // In a list, say which gateway is the default.
+  const readySubtitle =
+    gateway.gatewayId !== undefined && gateway.isDefault
+      ? `${models} · default`
+      : models;
   return (
     <div
-      data-testid={modelGatewayCredentialTarget(gateway.organizationId)}
+      data-testid={modelGatewayCredentialTarget(
+        gateway.organizationId,
+        gateway.isDefault === false ? gateway.gatewayId : undefined,
+      )}
       data-organization-id={gateway.organizationId}
+      {...(gateway.gatewayId ? { 'data-gateway-id': gateway.gatewayId } : {})}
     >
       <SettingsRow
         label={
@@ -39,7 +51,7 @@ export function ModelGatewayCredentialSection({
             subtitle={
               <span data-testid="model-gateway-key-status">
                 {ready
-                  ? models
+                  ? readySubtitle
                   : personal
                     ? `Add your key to use ${gateway.organizationName} on this computer.`
                     : `${models}. Add your API key to use them.`}
@@ -51,6 +63,7 @@ export function ModelGatewayCredentialSection({
           <DesktopAiGatewayConnectionKey
             organizationId={gateway.organizationId}
             baseUrl={gateway.baseUrl}
+            {...(gateway.gatewayId ? { gatewayId: gateway.gatewayId } : {})}
             revision={0}
             label="API key"
             onReadinessChange={setReady}

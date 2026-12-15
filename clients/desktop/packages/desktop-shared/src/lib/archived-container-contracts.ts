@@ -144,7 +144,17 @@ function hasValidManifestBase(value: UnknownRecord): boolean {
       value.workspaceType === 'multi-repo') &&
     (value.restoreScope === undefined ||
       value.restoreScope === 'workspace-root-only') &&
-    (value.restoredTo === undefined || isRestoredTo(value.restoredTo))
+    (value.restoredTo === undefined || isRestoredTo(value.restoredTo)) &&
+    (value.projectMcpServers === undefined ||
+      (Array.isArray(value.projectMcpServers) &&
+        value.projectMcpServers.every(
+          (ref) =>
+            isRecord(ref) &&
+            isNonEmptyString(ref.serverId) &&
+            isNonEmptyString(ref.configId) &&
+            (ref.connectionId === undefined ||
+              isNonEmptyString(ref.connectionId)),
+        )))
   );
 }
 

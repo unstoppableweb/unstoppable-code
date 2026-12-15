@@ -7,7 +7,15 @@ import type { McpServerStartupState } from './McpServerStartupState';
 export type McpServerStatusUpdatedNotification = {
   threadId: string | null;
   name: string;
+  /**
+   * Registration scope, not necessarily the server's execution environment.
+   */
+  environmentId: string | null;
   status: McpServerStartupState;
+  /**
+   * Elapsed startup time for a measured attempt. Older servers omit this field.
+   */
+  durationMs?: number | null;
   error: string | null;
   failureReason: McpServerStartupFailureReason | null;
 };

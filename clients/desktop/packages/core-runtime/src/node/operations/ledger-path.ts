@@ -9,9 +9,11 @@ export function operationLedgerPath(dataRoot: string): string {
 
 /**
  * Where the daemon holds the operation ledger once its row names the daemon
- * (CAN-6986 L5). Windows spawns have no owner session yet (CAN-5771 D19), so
- * Electron main keeps the ledger there.
+ * (CAN-6986 L5). Every platform: Windows spawns get an owner session
+ * (CAN-5771 D19), and a reopened desktop takes over a daemon whose owner died
+ * over the named pipe (CAN-6986 PR5), so Electron main reaches the ledger
+ * there as it does on macOS and Linux.
  */
 export const DAEMON_OPERATION_LEDGER_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
-> = { darwin: true, linux: true, win32: false };
+> = { darwin: true, linux: true, win32: true };

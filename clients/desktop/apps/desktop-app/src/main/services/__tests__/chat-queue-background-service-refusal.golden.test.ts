@@ -8,6 +8,7 @@ import {
   isBackgroundServiceNotRunning,
 } from '../../agent-runs/background-service-refusal';
 import { TurnWorkerUnavailableError } from '../../agent-runs/turn-runs';
+import { TaskChatSettingsUnservedError } from '@canopy/core-runtime/node/chat/host/turn-edges/discovery-errors';
 import { ChatSendAuthorizationRevokedError } from '../chat-dispatch-authorization';
 import { TurnAuthPreflightBlockedError } from '../../lib/auth-preflight-error';
 import { AutoModelRoutingInProgressError } from '../../model-routing/in-progress-error';
@@ -231,6 +232,32 @@ describe('a send refused while the background service is down (CAN-6986)', () =>
       expect(queuedRowIds(harness)).toEqual([]);
     },
   );
+});
+
+// CAN-10147: under the daemon chat route a served chat's committed plugins are
+// not main's to read. The refusal parks the row once instead of re-draining
+// it every 500 ms, and nothing is sent.
+describe("a queued row whose chat's settings another host serves (CAN-10147)", () => {
+  it('keeps the row, reads once and sends nothing', async () => {
+    let reads = 0;
+    const harness = createQueueHarness({
+      readCommittedPluginSelections: () => {
+        reads += 1;
+        return Promise.reject(new TaskChatSettingsUnservedError());
+      },
+    });
+    harness.service.hydratePersistedInput(
+      queuedRequest(target, 'queued'),
+      'queued',
+      'desktop',
+      1,
+    );
+    harness.service.releaseInputOwnership(target);
+    await harness.flush();
+    expect(reads).toBe(1);
+    expect(harness.dispatches).toEqual([]);
+    expect(queuedRowIds(harness)).toEqual(['queued']);
+  });
 });
 
 describe("a controller's Run now (chat:queue-force) authority over a queued row (CAN-9227)", () => {

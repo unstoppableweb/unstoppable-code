@@ -237,7 +237,6 @@ export async function runCodeGraphPerformanceBuild(options: {
     'refresh',
     'unspecified',
     Date.now(),
-    'in-process',
   );
   return true;
 }
@@ -400,7 +399,6 @@ async function runCodeGraphBuild(
   reason: CodeGraphBuildReason,
   source: CodeGraphRefreshSource,
   requestedAt: number,
-  placement: 'default' | 'in-process' = 'default',
 ): Promise<void> {
   const key = buildKey(projectId, worktreeId);
   const cancellationVersion = cancellationVersions.get(key) ?? 0;
@@ -516,11 +514,6 @@ async function runCodeGraphBuild(
       canceled: () =>
         cancellationVersion !== (cancellationVersions.get(key) ?? 0) ||
         canceled.has(key),
-      // Performance runs keep every scheduler build in Electron main's
-      // hosts, whatever triggered it, as the harness measures them (CAN-5719).
-      placement: isCodeGraphPerformanceSchedulerEnabled()
-        ? 'in-process'
-        : placement,
     });
   } catch {
     // Best-effort: a scheduled code-graph build must never produce an

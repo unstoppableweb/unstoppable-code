@@ -306,10 +306,17 @@ export function measureLabTranscriptSeed() {
   return canonicalTranscriptMeasurement();
 }
 
-async function loadChatStorageV2() {
+async function loadChatStorageV2Runtime() {
   const { require: tsRequire } = await import('tsx/cjs/api');
-  return tsRequire('../../src/main/lib/chat-storage-v2.ts', import.meta.url)
-    .ChatStorageV2;
+  const { ChatStorageV2 } = tsRequire(
+    '../../src/main/lib/chat-storage-v2.ts',
+    import.meta.url,
+  );
+  const { releaseChatScopeWriterLock } = tsRequire(
+    '../../../../packages/core-runtime/src/node/chat/storage/chat-delta-journal/writer-lock.ts',
+    import.meta.url,
+  );
+  return { ChatStorageV2, releaseChatScopeWriterLock };
 }
 
 async function writeChatHistoryMeta(workspaceDir, chatId, title, messageCount) {
@@ -368,7 +375,8 @@ export async function seedLabTranscript(userDataDir) {
     }),
   );
 
-  const ChatStorageV2 = await loadChatStorageV2();
+  const { ChatStorageV2, releaseChatScopeWriterLock } =
+    await loadChatStorageV2Runtime();
   const storage = new ChatStorageV2(workspaceDir, LAB_TRANSCRIPT_ENTRY_ID);
   const digest = createHash('sha256');
   const measurement = {
@@ -403,66 +411,76 @@ export async function seedLabTranscript(userDataDir) {
     }
     digest.update(']');
   };
-  await storage.migrate(async () => ({
-    revision: 1,
-    index: {
-      activeTabId: LAB_TRANSCRIPT_CHAT_ID,
-      runtimeByChatId: {},
-    },
-    recovery: {
-      receipts: [],
-      mutationIds: [],
-      removedTabIds: [],
-      removedArchiveEntryIds: [],
-      removedMessageIds: [],
-    },
-    chats: (async function* () {
-      yield {
-        metadata: {
-          id: LAB_TRANSCRIPT_CHAT_ID,
-          title: '80k-row lab transcript',
-          description: 'Deterministic 80k-row transcript fixture',
-          createdAt: LAB_TRANSCRIPT_CREATED_AT,
-          providerType: 'claude',
-          model: 'claude-sonnet-4-6',
-        },
-        messages: rows(),
-      };
-      yield {
-        metadata: {
-          id: LAB_TRANSCRIPT_LEAN_ID,
-          title: 'Lean sibling chat',
-          description: 'Small sibling for foreground visibility checks',
-          createdAt: LAB_TRANSCRIPT_CREATED_AT,
-          providerType: 'claude',
-          model: 'claude-sonnet-4-6',
-        },
-        messages: (async function* () {
-          yield {
-            id: 'lab-transcript-lean-message',
-            role: 'assistant',
-            timestamp: LAB_TRANSCRIPT_FROZEN_TIMESTAMP,
-            blocks: [{ type: 'text', text: 'Lean sibling remains available.' }],
-          };
-        })(),
-      };
-    })(),
-  }));
-  await writeChatHistoryMeta(
-    workspaceDir,
-    LAB_TRANSCRIPT_CHAT_ID,
-    '80k-row lab transcript',
-    LAB_TRANSCRIPT_MESSAGE_COUNT,
-  );
-  await writeChatHistoryMeta(
-    workspaceDir,
-    LAB_TRANSCRIPT_LEAN_ID,
-    'Lean sibling chat',
-    1,
-  );
+  let indexes;
+  try {
+    await storage.migrate(async () => ({
+      revision: 1,
+      index: {
+        activeTabId: LAB_TRANSCRIPT_CHAT_ID,
+        runtimeByChatId: {},
+      },
+      recovery: {
+        receipts: [],
+        mutationIds: [],
+        removedTabIds: [],
+        removedArchiveEntryIds: [],
+        removedMessageIds: [],
+      },
+      chats: (async function* () {
+        yield {
+          metadata: {
+            id: LAB_TRANSCRIPT_CHAT_ID,
+            title: '80k-row lab transcript',
+            description: 'Deterministic 80k-row transcript fixture',
+            createdAt: LAB_TRANSCRIPT_CREATED_AT,
+            providerType: 'claude',
+            model: 'claude-sonnet-4-6',
+          },
+          messages: rows(),
+        };
+        yield {
+          metadata: {
+            id: LAB_TRANSCRIPT_LEAN_ID,
+            title: 'Lean sibling chat',
+            description: 'Small sibling for foreground visibility checks',
+            createdAt: LAB_TRANSCRIPT_CREATED_AT,
+            providerType: 'claude',
+            model: 'claude-sonnet-4-6',
+          },
+          messages: (async function* () {
+            yield {
+              id: 'lab-transcript-lean-message',
+              role: 'assistant',
+              timestamp: LAB_TRANSCRIPT_FROZEN_TIMESTAMP,
+              blocks: [
+                { type: 'text', text: 'Lean sibling remains available.' },
+              ],
+            };
+          })(),
+        };
+      })(),
+    }));
+    await writeChatHistoryMeta(
+      workspaceDir,
+      LAB_TRANSCRIPT_CHAT_ID,
+      '80k-row lab transcript',
+      LAB_TRANSCRIPT_MESSAGE_COUNT,
+    );
+    await writeChatHistoryMeta(
+      workspaceDir,
+      LAB_TRANSCRIPT_LEAN_ID,
+      'Lean sibling chat',
+      1,
+    );
+    indexes = await storage.indexes();
+  } finally {
+    // The seed takes the scope's cross-process writer lock, which this harness
+    // process would hold until it exits; hand it back so main can write the
+    // scope after launch.
+    await releaseChatScopeWriterLock(storage.directory);
+  }
 
   const fixtureDigest = digest.digest('hex');
-  const indexes = await storage.indexes();
   const persistedDescriptor = indexes.live.tabs.find(
     (tab) => tab.id === LAB_TRANSCRIPT_CHAT_ID,
   )?.transcript;

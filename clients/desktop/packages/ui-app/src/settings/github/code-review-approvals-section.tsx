@@ -101,7 +101,7 @@ export interface CodeReviewApprovalsSectionProps {
   /**
    * `section` (the default) is its own "Code reviews" heading and group.
    * `rows` is just its rows, for a settings group that already holds the
-   * GitHub connection (the account Connections card).
+   * GitHub connection (the account Git page's card).
    */
   readonly layout?: 'section' | 'rows';
 }

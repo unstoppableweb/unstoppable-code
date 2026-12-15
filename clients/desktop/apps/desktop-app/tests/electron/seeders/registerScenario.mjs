@@ -54,7 +54,7 @@ export async function registerScenario(baseUrl, key, scenario) {
         );
       }
 
-      return response.json();
+      return await response.json();
     } catch (error) {
       lastError = error;
       if (attempt === MOCK_CONTROL_PLANE_ATTEMPTS) {

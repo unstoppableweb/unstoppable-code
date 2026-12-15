@@ -1,4 +1,9 @@
 import type { CodeGraphPreferences } from '@canopy/desktop-shared/types';
+import {
+  getDaemonDomainRoute,
+  DAEMON_DOMAIN_IDS,
+} from '../canopy-runtime/electron-daemon-runtime-client';
+import type { CodeGraphDaemonRoute } from '../code-graph/daemon-code-graph-route';
 
 export const CODE_GRAPH_UNAVAILABLE_MESSAGE =
   'Code graph tools are not available for this project.';
@@ -93,24 +98,22 @@ export function reconcileCodeGraphAvailability(): Promise<void> {
     // Defer these heavy lifecycle modules and break their intentional cycle
     // back to this availability cache; Electron main resolves the local chunks
     // through the normal packaged main bundle path.
-    const [
-      { reconcileCodeGraphBuildAvailability },
-      scheduler,
-      baseManager,
-      daemonRoute,
-    ] = await Promise.all([
-      import('../code-graph/build-runner'),
-      import('./code-graph-scheduler'),
-      import('./code-graph-base-manager'),
-      import('../code-graph/daemon-code-graph-route'),
-    ]);
+    const [{ reconcileCodeGraphBuildAvailability }, scheduler, baseManager] =
+      await Promise.all([
+        import('../code-graph/build-runner'),
+        import('./code-graph-scheduler'),
+        import('../code-graph/base-maintenance-runs'),
+      ]);
     await reconcileCodeGraphBuildAvailability(isCodeGraphAvailableForWorkspace);
+    const codeGraphRoute =
+      getDaemonDomainRoute<CodeGraphDaemonRoute>(DAEMON_DOMAIN_IDS.codeGraph) ??
+      (await import('../code-graph/daemon-code-graph-route'));
     await Promise.all([
       scheduler.reconcileCodeGraphSchedulerAvailability(),
-      baseManager.reconcileCodeGraphBaseAvailability(),
+      baseManager.reconcileCodeGraphBaseMaintenance(),
       // The daemon never sees the preference, so its builds stop here
       // (CAN-5840).
-      daemonRoute.cancelUnavailableDaemonCodeGraphBuilds(
+      codeGraphRoute.cancelUnavailableDaemonCodeGraphBuilds(
         isCodeGraphAvailableForWorkspace,
       ),
     ]);

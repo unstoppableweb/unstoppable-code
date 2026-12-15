@@ -146,23 +146,26 @@ export function UsageSectionHeader({
     // The action and chevron sit 4px apart, as the Context and Cost rows'
     // value and chevron do, so their right edges and chevrons line up.
     <div className="relative flex items-center gap-1 text-xs">
-      <DisclosureToggle
-        variant="usage-section"
-        open={expanded}
-        onClick={onToggle}
-        data-testid={testId}
-        // The row's overlay (`after:`) takes clicks anywhere on the row; the
-        // action and chevron that follow light up with it as its peers.
-      >
-        <span className="whitespace-nowrap fg-primary">{label}</span>
-      </DisclosureToggle>
+      {/* Keep hover local to the toggle. A peer hover rule emits :hover ~ *
+          and makes Chromium restyle later siblings even in unrelated lists.
+          The action stays outside the group so it lights up independently. */}
+      <div className="group/usage-toggle contents">
+        <DisclosureToggle
+          variant="usage-section"
+          open={expanded}
+          onClick={onToggle}
+          data-testid={testId}
+        >
+          <span className="whitespace-nowrap fg-primary">{label}</span>
+        </DisclosureToggle>
+        <span
+          aria-hidden="true"
+          className="pointer-events-none order-last flex fg-secondary transition-colors group-hover/usage-toggle:fg-primary"
+        >
+          <DisclosureChevron direction={expanded ? 'up' : 'down'} animated />
+        </span>
+      </div>
       {action && <span className="flex pl-2">{action}</span>}
-      <span
-        aria-hidden="true"
-        className="pointer-events-none flex fg-secondary transition-colors peer-hover:fg-primary"
-      >
-        <DisclosureChevron direction={expanded ? 'up' : 'down'} animated />
-      </span>
     </div>
   );
 }

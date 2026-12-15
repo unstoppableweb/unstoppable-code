@@ -34,6 +34,7 @@ import {
 import {
   validateSharedBotDocument,
   type SharedBotChatRoutineAction,
+  type SharedBotWorkflowRoutineAction,
   type SharedBotDocument,
 } from '../../bots/share';
 import type { ConfiguredPromptReference } from '../../configured-prompt-references';
@@ -4017,6 +4018,21 @@ describe('shared Bot content screening covers every kept text (CAN-9524)', () =>
           plugins: [skill(), codex()],
         },
       },
+      // CAN-9550: a workflow routine carries its text and input names.
+      {
+        id: 'flow',
+        name: 'Digest',
+        schedule,
+        action: {
+          kind: 'workflow',
+          pipeline: {
+            source: 'inline',
+            rawPipeline: 'name: Digest\nscope: global\n',
+            pipelineContentHash: repeat('a', 64),
+          },
+          inputNames: ['topic'],
+        },
+      },
     ],
   });
   const emojiBot = (): SharedBotDocument => ({
@@ -4029,7 +4045,13 @@ describe('shared Bot content screening covers every kept text (CAN-9524)', () =>
   });
   function chat(raw: SharedBotDocument): SharedBotChatRoutineAction {
     const action = raw.routines[0]?.action;
-    if (!action) throw new Error('expected a chat routine');
+    if (action?.kind !== 'chat') throw new Error('expected a chat routine');
+    return action;
+  }
+  function workflow(raw: SharedBotDocument): SharedBotWorkflowRoutineAction {
+    const action = raw.routines[1]?.action;
+    if (action?.kind !== 'workflow')
+      throw new Error('expected a workflow routine');
     return action;
   }
   const edit =
@@ -4056,6 +4078,8 @@ describe('shared Bot content screening covers every kept text (CAN-9524)', () =>
     'routines[].action.promptReferences[].displayText',
     'routines[].action.promptReferences[].plugin.kind',
     'routines[].action.modelConfig.thinkingLevel',
+    'routines[].action.pipeline.source',
+    'routines[].action.pipeline.pipelineContentHash',
   ]);
   // Plugin refs are screened whole, every string they hold.
   const PLUGIN_REFS = [
@@ -4127,6 +4151,18 @@ describe('shared Bot content screening covers every kept text (CAN-9524)', () =>
         chat(raw).modelConfig = { model: NPM };
       }),
       part: { routine: 1, field: 'model' },
+    },
+    'routines[].action.pipeline.rawPipeline': {
+      make: edit((raw) => {
+        workflow(raw).pipeline.rawPipeline += `description: ${NPM}\n`;
+      }),
+      part: { routine: 2, field: 'workflow' },
+    },
+    'routines[].action.inputNames[]': {
+      make: edit((raw) => {
+        workflow(raw).inputNames = [NPM];
+      }),
+      part: { routine: 2, field: 'inputs' },
     },
   };
   const PLUGIN_PLANTS: Record<string, Plant> = {

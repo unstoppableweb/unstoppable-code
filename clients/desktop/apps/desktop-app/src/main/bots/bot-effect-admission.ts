@@ -27,7 +27,7 @@ import { DiscoveryError } from '../project-discovery/errors';
 import type { ProjectDiscoveryCaller } from '../project-discovery';
 import type { BotAccessContext } from '../project-discovery/bots/target';
 import { isBotsExperimentEnabled } from './gate';
-import { getBotRegistryStore } from './registry-store';
+import { getBotRegistryStore } from './store-runtime';
 
 type PrimaryExpectation = { chatId: string | null; revision: number };
 

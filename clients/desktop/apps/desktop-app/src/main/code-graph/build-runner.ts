@@ -1,6 +1,5 @@
 import { totalmem } from 'node:os';
 import type {
-  CodeGraphGenerationQueueSnapshot,
   CodeGraphQueueEntryStatus,
   CodeGraphReorderGenerationQueueRequest,
 } from '@canopy/desktop-shared/types';
@@ -46,7 +45,6 @@ import {
   STORAGE_OWNERSHIP,
   StorageWriteRefusedError,
 } from '@canopy/core-runtime/storage';
-import { isCodeGraphBaseRunnerKey } from './base-runner-key';
 
 // The build host protocol lives with the host in `@canopy/code-graph/host`,
 // and the scheduler beside it. This module composes the scheduler for
@@ -153,8 +151,6 @@ const scheduler = createCodeGraphBuildScheduler({
   },
 });
 
-export const codeGraphBuildRunnerTestExports = scheduler.testHooks;
-
 /**
  * Install (or clear, via `null`) the single build-status listener. Call sites
  * wire this once at app startup; a second call replaces the previous
@@ -170,10 +166,6 @@ export function setCodeGraphGenerationQueueListener(
   listener: CodeGraphGenerationQueueListener | null,
 ): void {
   scheduler.setQueueListener(listener);
-}
-
-export function getCodeGraphGenerationQueueSnapshot(): CodeGraphGenerationQueueSnapshot {
-  return scheduler.queueSnapshot();
 }
 
 /** The queue with each entry's scheduling class, for the worker's queue controls. */
@@ -223,13 +215,10 @@ export function reorderCodeGraphGenerationQueue(
  * Admits a worktree graph write by this scheduler's build utility process
  * (CAN-6985): builds, eager seeds and summary repairs. It admits them while
  * `worktree_code_graph` stays legacy and refuses them once the daemon owns
- * the store. Workspace base graphs share the scheduler but are another store,
- * so their keys are not checked here.
+ * the store. Workspace base graphs build in core-daemon only (CAN-9905), so
+ * every key here names a worktree graph.
  */
-function worktreeGraphWriteRefusal(
-  key: string,
-): StorageWriteRefusedError | null {
-  if (isCodeGraphBaseRunnerKey(key)) return null;
+function worktreeGraphWriteRefusal(): StorageWriteRefusedError | null {
   const decision = evaluateStorageWrite(
     'worktree_code_graph',
     'utility_process',
@@ -257,7 +246,7 @@ export function runCodeGraphWorkerBuild(
   request: CodeGraphWorkerBuildRequest,
   scheduling?: CodeGraphBuildSchedulingOptions,
 ): Promise<CodeGraphWorkerBuildResponse> {
-  const refusal = worktreeGraphWriteRefusal(key);
+  const refusal = worktreeGraphWriteRefusal();
   if (refusal) return Promise.reject(refusedBuild(refusal));
   return scheduler.runBuild(key, request, scheduling);
 }
@@ -267,7 +256,7 @@ export function beginCodeGraphWorkerBuild(
   request: CodeGraphWorkerBuildRequest,
   scheduling?: CodeGraphBuildSchedulingOptions,
 ): CodeGraphWorkerBuildHandle {
-  const refusal = worktreeGraphWriteRefusal(key);
+  const refusal = worktreeGraphWriteRefusal();
   if (refusal)
     return { attemptId: null, promise: Promise.reject(refusedBuild(refusal)) };
   return scheduler.beginBuild(key, request, scheduling);
@@ -278,7 +267,7 @@ export function runCodeGraphWorkerEagerSeed(
   request: CodeGraphWorkerEagerSeedRequest,
   scheduling?: CodeGraphBuildSchedulingOptions,
 ): Promise<CodeGraphWorkerEagerSeedResponse> {
-  const refusal = worktreeGraphWriteRefusal(key);
+  const refusal = worktreeGraphWriteRefusal();
   if (refusal) return Promise.reject(refusedBuild(refusal));
   return scheduler.runEagerSeed(key, request, scheduling);
 }
@@ -313,7 +302,7 @@ export function isCodeGraphSummaryRepairActive(key: string): boolean {
 export function requestCodeGraphSummaryRepair(
   input: CodeGraphSummaryRepairRequest,
 ): Promise<CodeGraphSummaryRepairResult> {
-  const refusal = worktreeGraphWriteRefusal(input.key);
+  const refusal = worktreeGraphWriteRefusal();
   if (refusal)
     return Promise.resolve({
       ok: false,

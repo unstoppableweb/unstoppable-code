@@ -3,7 +3,7 @@
 // same entry point a real caller uses.
 import { EventEmitter } from 'node:events';
 import type { PipelineDefinitionService } from '@canopy/core-runtime/node/pipeline';
-import { windowAgentInterfacePort } from '../../agents/agent-interface-port';
+import { windowAgentInterfacePort } from '../../agent-host-adapters/window-agent-interface-port';
 import type { CanopyInjectedToolRuntime } from '../../canopy-tools/core';
 import type { WorktreeActionRuntime } from '../../canopy-tools/worktree-actions';
 import { GOLDEN_WORKSPACE_ID, GOLDEN_WORKTREE_ID } from './world';

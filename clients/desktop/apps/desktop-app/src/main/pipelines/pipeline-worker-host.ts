@@ -11,7 +11,7 @@ import {
   type PipelineExecutionWorker,
 } from '@canopy/core-runtime/node/pipeline';
 import type { WorkerPipelineControlOutcome } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   cancelPipelineExecution,
   executePipeline,
@@ -32,17 +32,13 @@ import type {
   ExecutionState,
   Pipeline,
 } from '@canopy/execution-engine/types/pipeline';
-import { logMainProcessWarn } from '../lib/main-process-logging';
-import {
-  recoverOrphanedPipelineExecutions,
-  type PipelineRecoveryFailure,
-} from '@canopy/execution-engine/node/pipelines/executor/crash-recovery';
 import {
   projectPipelineExecution,
   projectPipelineExecutionView,
 } from '@canopy/execution-engine/node/pipelines/execution-projection';
 import { listPipelineExecutionPage } from '@canopy/execution-engine/node/pipelines/execution-list';
 import { getDaemonPipelineExecutionHandle } from './daemon-pipeline-execution';
+import { resolvePipelineDaemonRoute } from './daemon-pipeline-route-context';
 import type {
   DaemonPipelineLaunch,
   DaemonPipelineStartResult,
@@ -78,6 +74,8 @@ export interface PipelineLaunch {
 export interface PipelineControlSettlement {
   readonly outcome: WorkerPipelineControlOutcome;
   readonly state: ExecutionState;
+  /** The daemon saved the cancel paused so the app can resume separately. */
+  readonly resumeAfterCancel?: true;
 }
 
 /**
@@ -479,16 +477,13 @@ export function stagePipelineControl(
   };
 }
 
-/** What a startup sweep or shutdown checkpoint left on the host. */
 interface RecoveryCapture {
-  /** The sweep's per-execution failures: codes and names, never messages. */
-  errors?: PipelineRecoveryFailure[];
   /** The checkpoint's own error. */
   error?: unknown;
 }
 const recoveryCaptures = new Map<string, RecoveryCapture>();
 
-/** The host-side outcome of the sweep or checkpoint dispatched as `requestId`. */
+/** The host-side outcome of the checkpoint dispatched as `requestId`. */
 export function takePipelineRecoveryCapture(
   requestId: string,
 ): RecoveryCapture {
@@ -680,7 +675,7 @@ async function cancelExecution(executionId: string): Promise<ExecutionState> {
     return state === null ? [] : nestedPipelineExecutionIds(state);
   });
   if (getDaemonPipelineExecutionHandle(executionId)) {
-    const { cancelPipelineInDaemon } = await import('./daemon-pipeline-route');
+    const { cancelPipelineInDaemon } = await resolvePipelineDaemonRoute();
     await cancelPipelineInDaemon(executionId, 'finalize');
     const stored = await loadExecutionState(executionId, runtime.executionsDir);
     if (!stored) throw new Error(`Execution "${executionId}" not found`);
@@ -704,7 +699,7 @@ export const desktopPipelineWorker: PipelineExecutionWorker = {
       let routed: DaemonPipelineStartResult;
       try {
         routed = await (
-          await import('./daemon-pipeline-route')
+          await resolvePipelineDaemonRoute()
         ).startPipelineInDaemon({
           params,
           launch: launch.daemon,
@@ -789,26 +784,30 @@ export const desktopPipelineWorker: PipelineExecutionWorker = {
       execution: projectPipelineExecution(settlement.state),
     };
   },
-  async sweep({ requestId, executionIds }) {
-    const errors = await recoverOrphanedPipelineExecutions(
-      executionIds,
-      (await monitoredRuntime()).executionsDir,
-      // The native error can name host paths: it goes to the local log only.
-      (executionId, error) =>
-        logMainProcessWarn(`Pipeline ${executionId} recovery failed`, error),
-    );
-    recoveryCaptures.set(requestId, { errors });
-    return { failureCount: errors.length };
+  async sweep(params) {
+    // Defer the owner module until recovery to break its runtime import cycle.
+    return (await import('./daemon-pipeline-owner')).sweepInDaemon(params);
   },
   async checkpoint({ requestId }) {
-    const checkpointedCount = getInProcessPipelineExecutionCount();
-    try {
-      await pauseAllActivePipelineExecutions();
-    } catch (error) {
-      recoveryCaptures.set(requestId, { error });
-      throw pipelineCheckpointFailedError(error);
-    }
-    return { checkpointedCount };
+    const localCount = getInProcessPipelineExecutionCount();
+    // Close admission immediately. Wait for both owners even on failure so
+    // quit cannot tear down the runtime while either is still pausing.
+    const [local, daemon] = await Promise.allSettled([
+      pauseAllActivePipelineExecutions(),
+      import('./daemon-pipeline-owner').then(({ checkpointInDaemon }) =>
+        checkpointInDaemon(requestId),
+      ),
+    ]);
+    if (local.status === 'fulfilled' && daemon.status === 'fulfilled')
+      return { checkpointedCount: localCount + daemon.value.checkpointedCount };
+    const error: unknown =
+      local.status === 'rejected'
+        ? local.reason
+        : daemon.status === 'rejected'
+          ? daemon.reason
+          : undefined;
+    recoveryCaptures.set(requestId, { error });
+    throw pipelineCheckpointFailedError(error);
   },
   async get(executionId) {
     const state = await currentState(
@@ -837,8 +836,7 @@ export const desktopPipelineWorker: PipelineExecutionWorker = {
   async cancel(executionId, mode) {
     if (mode === 'drain') {
       if (getDaemonPipelineExecutionHandle(executionId)) {
-        const { cancelPipelineInDaemon } =
-          await import('./daemon-pipeline-route');
+        const { cancelPipelineInDaemon } = await resolvePipelineDaemonRoute();
         return cancelPipelineInDaemon(executionId, 'drain');
       }
       const drained = await drainPipelineExecution(

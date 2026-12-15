@@ -1,4 +1,4 @@
-import { writeMcpToolsCache } from './tools-cache-disk';
+import { withMcpToolsCacheLock, writeMcpToolsCache } from './tools-cache-disk';
 import { findAccountMcpConnection } from '../canopy-cloud/mcp-connections';
 import { getMcpHttpAuthDefault } from '@canopy/execution-engine/lib/mcp-http-auth';
 import {
@@ -6,8 +6,8 @@ import {
   withAccountMcpProxy,
 } from './account-routing';
 import { getMcpHttpProxyService } from './http-proxy-service';
+import { computeMcpToolsSourceFingerprint } from '@canopy/core-runtime/node/catalog';
 import { readFile } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
 import type { LookupAddress } from 'node:dns';
 import { lookup } from 'node:dns/promises';
 import { BlockList, isIP } from 'node:net';
@@ -180,17 +180,19 @@ export async function writeMcpToolsCacheEntry(
   isCurrent?: () => Promise<boolean>,
   canPublish?: () => boolean,
 ): Promise<void> {
-  const mutation = toolsCacheMutationQueue.then(async () => {
-    const cache = await readMcpToolsCache();
-    cache.entries[cacheKey(serverId, configId)] = {
-      tools: [...entry.tools],
-      discoveredAt: entry.discoveredAt,
-      ...(entry.sourceFingerprint
-        ? { sourceFingerprint: entry.sourceFingerprint }
-        : {}),
-    };
-    await writeMcpToolsCache(cache, isCurrent, canPublish);
-  });
+  const mutation = toolsCacheMutationQueue.then(() =>
+    withMcpToolsCacheLock(async () => {
+      const cache = await readMcpToolsCache();
+      cache.entries[cacheKey(serverId, configId)] = {
+        tools: [...entry.tools],
+        discoveredAt: entry.discoveredAt,
+        ...(entry.sourceFingerprint
+          ? { sourceFingerprint: entry.sourceFingerprint }
+          : {}),
+      };
+      await writeMcpToolsCache(cache, isCurrent, canPublish);
+    }),
+  );
   // A failed write must reject its caller without poisoning later mutations.
   toolsCacheMutationQueue = mutation.catch(() => undefined);
   await mutation;
@@ -245,43 +247,14 @@ export async function mcpToolsSourceFingerprint(
         }).catch((): undefined => undefined)
       : undefined;
 
-  return createHash('sha256')
-    .update(
-      JSON.stringify({
-        definition: {
-          type: definition.type,
-          command: definition.command,
-          args: definition.args,
-          url: definition.url,
-          headers: definition.headers,
-          oauth: definition.oauth,
-          httpAuthHandler: definition.httpAuthHandler,
-        },
-        config: {
-          enabled: config.enabled,
-          envVars: config.envVars,
-          extraArgs: config.extraArgs,
-          extraHeaders: config.extraHeaders,
-          authToken: config.authToken,
-        },
-        oauthRevision,
-        handler,
-        ...(handler === 'account'
-          ? {
-              account: {
-                accountConnectionId: indexEntry?.accountConnectionId,
-                curatedKey: definition.curated?.key,
-                configId: config.id,
-                connectionId: connection?.id,
-                routeId: connection?.routeId,
-                enabledTools: connection?.enabledTools,
-                enabled: connection?.enabled,
-              },
-            }
-          : {}),
-      }),
-    )
-    .digest('hex');
+  return computeMcpToolsSourceFingerprint({
+    definition,
+    config,
+    oauthRevision,
+    handler,
+    accountConnectionId: indexEntry?.accountConnectionId,
+    connection,
+  });
 }
 
 export function mergeConfigIntoDefinition(

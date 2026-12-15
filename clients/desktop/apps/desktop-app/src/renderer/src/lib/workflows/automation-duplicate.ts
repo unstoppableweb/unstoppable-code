@@ -28,10 +28,14 @@ export function canDuplicateAutomation(activity: ScheduledActivity): boolean {
 export function automationDuplicateRequest(
   activity: ScheduledActivity,
 ): AutomationCreateRequest {
+  // A copy is the person's: only main marks a Bot setting's check (CAN-10174).
+  const action = { ...activity.action };
+  if (action.type === 'worktree_session_prompt')
+    delete action.usageResumeArmedBy;
   return {
     name: `${activity.name} (Copy)`,
     schedule: activity.schedule,
-    action: activity.action,
+    action,
     enabled: false,
     ...(activity.ifCommand !== undefined
       ? { ifCommand: activity.ifCommand }

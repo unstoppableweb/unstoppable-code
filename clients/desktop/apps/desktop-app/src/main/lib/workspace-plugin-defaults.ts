@@ -65,6 +65,7 @@ import { WORKSPACE_MANIFEST_STORAGE } from './w5-storage';
 import { WorkspaceConfigUnreadableError } from './workspace-manifest-repository';
 import {
   getWorkspaceManifestRepository,
+  legacyAccountResolvedView,
   readWorkspaceConfigDetailed,
   updateWorkspaceConfig,
   type WorkspaceConfigUpdateRead,
@@ -87,6 +88,8 @@ export type WorkspacePluginsSource =
   | 'recommended_connectors'
   /** `mcp-servers:rewrite-refs`. */
   | 'mcp_server_move'
+  /** An account list read filling projects for "All projects" (CAN-7661). */
+  | 'mcp_scope_accounts'
   /** `plugins:removeMarketplace` and `portal.marketplace.remove`. */
   | 'marketplace_removal'
   /**
@@ -158,6 +161,14 @@ export type WorkspacePluginsChange =
         readonly organizationId: string;
         readonly projectId?: string;
       };
+    }
+  /** Give the project its scope's "All projects" accounts (CAN-7661). */
+  | {
+      kind: 'applyMcpScopeAccounts';
+      apply: (
+        config: WorkspaceConfigFile,
+        read: WorkspaceConfigUpdateRead,
+      ) => Promise<boolean>;
     };
 
 /** The user changes, which take an optional revision and key. */
@@ -473,7 +484,10 @@ function replaceMcpServerRefs(
  */
 function applyChange(
   config: WorkspaceConfigFile,
-  change: Exclude<WorkspacePluginsChange, { kind: 'pruneMarketplace' }>,
+  change: Exclude<
+    WorkspacePluginsChange,
+    { kind: 'pruneMarketplace' | 'applyMcpScopeAccounts' }
+  >,
 ): boolean {
   switch (change.kind) {
     case 'pruneInstalledItem':
@@ -488,8 +502,11 @@ function applyChange(
       return replaceMcpServerRefs(config, change);
     case 'removeSelections':
       return removeSelections(config, change);
-    case 'addMcpAccount':
-      return addMcpAccount(config, change);
+    case 'addMcpAccount': {
+      const next = mcpAccountAddSelections(config, change);
+      if (next !== null) config.defaultPluginSelections = next;
+      return next !== null;
+    }
   }
 }
 
@@ -529,11 +546,51 @@ function skipsAddMcpAccount(
     : null;
 }
 
-function addMcpAccount(
+/**
+ * A recommended connector's add on a project whose stored legacy account refs
+ * main resolves (CAN-9911): decided on main's resolved read, as main's own add
+ * did. A skip or no-op answers here and writes nothing; an add saves the
+ * resolved defaults with the account added, in one daemon decision bound to
+ * this read. `daemon`: no such ref, the daemon decides as it reads.
+ */
+export type LegacyMcpAccountAdd =
+  | { readonly kind: 'daemon' | 'unchanged' }
+  | {
+      readonly kind: 'skipped';
+      readonly skipped: NonNullable<WorkspacePluginsUpdateOutcome['skipped']>;
+    }
+  | {
+      readonly kind: 'save';
+      /** The defaults main's read resolves the stored ones to. */
+      readonly resolved: ChatTabPluginSelections;
+      /** Those defaults with the account added, saved in one decision. */
+      readonly next: ChatTabPluginSelections;
+    };
+
+export async function prepareLegacyMcpAccountAdd(
+  workspaceId: string,
+  change: Extract<WorkspacePluginsChange, { kind: 'addMcpAccount' }>,
+): Promise<LegacyMcpAccountAdd> {
+  const view = await legacyAccountResolvedView(workspaceId);
+  if (view === null) return { kind: 'daemon' };
+  const skipped = skipsAddMcpAccount(view.config, change);
+  if (skipped !== null) return { kind: 'skipped', skipped };
+  const next = mcpAccountAddSelections(view.config, change);
+  return next === null
+    ? { kind: 'unchanged' }
+    : { kind: 'save', resolved: view.resolved, next };
+}
+
+/**
+ * The default selections an `addMcpAccount` would leave, or null when it
+ * writes nothing. Main normalizes the project's chats against it before the
+ * daemon decides the add (CAN-9911).
+ */
+export function mcpAccountAddSelections(
   config: WorkspaceConfigFile,
   change: Extract<WorkspacePluginsChange, { kind: 'addMcpAccount' }>,
-): boolean {
-  if (skipsAddMcpAccount(config, change) !== null) return false;
+): ChatTabPluginSelections | null {
+  if (skipsAddMcpAccount(config, change) !== null) return null;
   // The stored selections, not a rebuilt copy: every other field they hold
   // (unresolved capabilities included) is kept as it is.
   const current =
@@ -544,9 +601,7 @@ function addMcpAccount(
     change.ref,
     change.replaceConfigIds,
   );
-  if (next === current) return false;
-  config.defaultPluginSelections = next;
-  return true;
+  return next === current ? null : next;
 }
 
 function validateChange(change: WorkspacePluginsChange): void {
@@ -571,6 +626,7 @@ function validateChange(change: WorkspacePluginsChange): void {
     case 'selectRecommended':
     case 'replaceMcpServerRefs':
     case 'removeSelections':
+    case 'applyMcpScopeAccounts':
       return;
     case 'addMcpAccount': {
       const ids = [
@@ -679,7 +735,10 @@ async function updatePluginsConfig(
       ): Promise<WorkspacePluginsUpdateOutcome> => {
         if (read.authority === 'absent') throw notFound(workspaceId);
         const skipped = skipsAddMcpAccount(config, change);
-        const written = applyChange(config, change);
+        const written =
+          change.kind === 'applyMcpScopeAccounts'
+            ? await change.apply(config, read)
+            : applyChange(config, change);
         if (written) await validateCurrent?.();
         return {
           workspaceId,
@@ -857,6 +916,7 @@ async function reconcilePluginDefaults(
             defaultPluginSelections: config.defaultPluginSelections,
             disabledGlobalPluginSelections:
               config.disabledGlobalPluginSelections,
+            mcpScopeFills: config.mcpScopeFills,
           },
           cacheable: authority !== 'unreadable',
         };
@@ -880,14 +940,7 @@ async function reconcilePluginDefaults(
   return 'decided';
 }
 
-let inlineReconcileBound = INLINE_PROJECT_PLUGIN_DEFAULTS_RECONCILE_BOUND;
-
-export function __setInlinePluginDefaultsReconcileBoundForTests(
-  bound: ProjectPluginDefaultsReconcileBound | undefined,
-): void {
-  inlineReconcileBound =
-    bound ?? INLINE_PROJECT_PLUGIN_DEFAULTS_RECONCILE_BOUND;
-}
+const inlineReconcileBound = INLINE_PROJECT_PLUGIN_DEFAULTS_RECONCILE_BOUND;
 
 /**
  * The reconcile of a caller that waits for it (CAN-4409 D1): a keyed failure
@@ -928,6 +981,26 @@ export function reconcileManifestPluginDefaults(
     workspaceId,
     replayed ? { replayed: { owed: null } } : {},
   );
+}
+
+/** A daemon save or uncertain reply invalidates the process-local layer too. */
+export async function reconcileDaemonPluginDefaults(
+  workspaceId: string,
+): Promise<void> {
+  markLayerUnsettled(workspaceId);
+  await reconcilePluginDefaultsInline(workspaceId, {});
+}
+
+/** The settings save retains its main-owned telemetry on either route. */
+export async function recordWorkspacePluginDefaultsSave(
+  workspaceId: string,
+): Promise<void> {
+  const { recordWorkspaceCrudTelemetry } = await import('./desktop-telemetry');
+  recordWorkspaceCrudTelemetry({
+    action: 'update',
+    workspaceId,
+    source: 'default_plugins',
+  });
 }
 
 /**
@@ -1151,10 +1224,6 @@ const owedReconciles = new Map<string, OwedReconciles>();
 
 /** Hand-offs of this process so far: each join's sequence. */
 let reconcileJoins = 0;
-
-export function __pluginDefaultsHandOffsForTests(workspaceId: string): number {
-  return owedReconciles.has(workspaceId) ? 1 : 0;
-}
 
 /**
  * The read a reconcile makes, chosen as it loads: a plain read if its reader
@@ -1491,7 +1560,8 @@ export async function updateWorkspacePlugins(
   } else if (
     change.kind === 'replaceMcpServerRefs' ||
     change.kind === 'pruneInstalledItem' ||
-    change.kind === 'removeSelections'
+    change.kind === 'removeSelections' ||
+    change.kind === 'applyMcpScopeAccounts'
   ) {
     run = (): Promise<WorkspacePluginsUpdateOutcome> =>
       updatePluginsConfig(workspaceId, change, request.validateCurrent);
@@ -1511,13 +1581,7 @@ export async function updateWorkspacePlugins(
   if (SETTINGS_SOURCES.has(source)) {
     // Loaded on use: the marketplace prune runs this module inside the
     // plugin service, which need not load the telemetry graph.
-    const { recordWorkspaceCrudTelemetry } =
-      await import('./desktop-telemetry');
-    recordWorkspaceCrudTelemetry({
-      action: 'update',
-      workspaceId,
-      source: 'default_plugins',
-    });
+    await recordWorkspacePluginDefaultsSave(workspaceId);
   }
   return outcome;
 }

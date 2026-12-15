@@ -16,6 +16,10 @@ import type {
 } from '@canopy/protocol/canopy-core/core';
 
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
+import type {
+  RemoteSuggestedBotsReply,
+  RemoteSuggestedBotsRequest,
+} from '@canopy/protocol/remote-control/suggested-bots';
 
 import type { Unsubscribe } from '../events/domain-events';
 import type { OrchestratorSettingsDraftClient } from './orchestrator-settings';
@@ -125,19 +129,34 @@ export type BotsArchiveResult =
   | { readonly ok: true; readonly bot: BotRecord }
   | {
       readonly ok: false;
-      readonly reason: BotsWriteFailureReason;
+      readonly reason: BotsArchiveFailureReason;
       readonly message: string | null;
     };
 
 /**
+ * CAN-9988: beyond a write failure, an archive that stops sharing is
+ * refused when the share couldn't be stopped (`sharing_not_stopped`) or
+ * couldn't be read or confirmed gone (`share_unconfirmed`); the Bot stays
+ * active. Its sentence is the host's own.
+ */
+export type BotsArchiveFailureReason =
+  | BotsWriteFailureReason
+  | 'sharing_not_stopped'
+  | 'share_unconfirmed';
+
+/**
  * BOTS-27: why the person's delete was refused. Beyond a write failure: the
  * Bot has a running chat (nothing changed), or it is archived but some of
- * its Tasks are not archived yet (deleting again finishes the job).
+ * its Tasks are not archived yet (deleting again finishes the job). Or its
+ * share couldn't be stopped (CAN-9594); for `share_unconfirmed` the person may
+ * forget the share and delete anyway.
  */
 export type BotsDeleteFailureReason =
   | BotsWriteFailureReason
   | 'turns_running'
-  | 'tasks_incomplete';
+  | 'tasks_incomplete'
+  | 'sharing_not_stopped'
+  | 'share_unconfirmed';
 
 /** A delete (BOTS-27); a failure may carry the host's own sentence. */
 export type BotsDeleteResult =
@@ -223,6 +242,14 @@ export interface BotsClient {
    * Orchestrator's are (BOTS-26). Absent where the host cannot read them.
    */
   readonly botSettings?: (botId: string) => OrchestratorSettingsDraftClient;
+  /**
+   * Set where the host routes the person's sidebar placement writes
+   * (`updatePlacement`, `setPlacementPins`). Absent where it has no route
+   * (the web over Remote Control, for now): those writes answer
+   * `unavailable` without a send, and shared UI offers no Pin to top, Pin to
+   * project, Hide from sidebar or Hidden Bots.
+   */
+  readonly servesPlacement?: true;
   /** `core.bots.update`: name, description, glyph, `showInSidebar`, `pinnedToTop`. */
   update(params: BotUpdateParams): Promise<BotsWriteResult>;
   /** `core.bots.pins.set`: the ordered project pins of one Bot. */
@@ -278,6 +305,17 @@ export interface BotsClient {
    * nothing.
    */
   openMonitoredTask?(target: BotMonitoredTask): void;
+  /**
+   * The organization's suggested Bots this person hasn't hidden or added on
+   * the paired computer (CAN-9877), for the account and organization named.
+   * Null when the computer can't say: it is older, offline or the read
+   * failed; nothing is suggested then. Never rejects. `subscribe` also
+   * notifies when the list may have changed. Absent where the host reads its
+   * suggestions another way.
+   */
+  suggestedBots?(
+    request: RemoteSuggestedBotsRequest,
+  ): Promise<RemoteSuggestedBotsReply['bots'] | null>;
   /**
    * Notify after the snapshot may have changed: a registry revision, the
    * `bots` experiment turning on or off, or the paired computer's

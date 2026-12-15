@@ -48,7 +48,10 @@ export {
   DEFAULT_MOCK_BASE_URL,
 } from './registerScenario.mjs';
 export { seedPluginsCache } from './seedPluginsCache.mjs';
-export { seedWorkspaceApprovals } from './seedWorkspaceApprovals.mjs';
+export {
+  createApprovalTestDataDir,
+  seedWorkspaceApprovals,
+} from './seedWorkspaceApprovals.mjs';
 export { injectApprovalRequestEvent } from './injectApprovalRequestEvent.mjs';
 export { initializeIsolatedCodexState } from './initializeIsolatedCodexState.mjs';
 export { ORG_CONTEXT_ENV } from './seedOrgContextScoping.mjs';

@@ -2,6 +2,7 @@ import type { AgentModelConfig } from '@canopy/protocol/agent-model-config';
 import type { ApprovalMode } from '@canopy/protocol/approval-policy';
 import type { ChatModel } from '@canopy/protocol/chat-models';
 import type { ConfiguredPromptReference } from '@canopy/protocol/configured-prompt-references';
+import type { McpScopeFillsByAccount } from '@canopy/protocol/canopy-core';
 import type { CloudProjectBinding } from '@canopy/protocol/memory-sync';
 import type { WorkspacePlanDetectionConfig } from '@canopy/protocol/plan-detection';
 import type { ShareablePluginRef } from '@canopy/protocol/plugins';
@@ -250,6 +251,13 @@ export interface WorkspaceConfigFile {
    * runtime flows today. Normalized/persisted for all workspace types.
    */
   externalPath?: string;
+  /**
+   * Code workspaces only: the directory holding every worktree checkout.
+   * Absent means `worktrees/`. Written once, with the first manifest, and
+   * kept by every later write (it is outside `WORKSPACE_MANIFEST_KEYS`); see
+   * `@canopy/core-runtime/node/workspace/worktree-checkout-location`.
+   */
+  worktreeCheckoutRoot?: 'worktrees.noindex';
   /** Cowork only: cowork feature settings. */
   cowork?: CoworkWorkspaceSettings;
   /**
@@ -274,6 +282,11 @@ export interface WorkspaceConfigFile {
    * {@link PluginSelectionTombstones}.
    */
   disabledGlobalPluginSelections?: PluginSelectionTombstones;
+  /**
+   * What "All projects" gave this project (CAN-7661). Only the fill changes
+   * it; ordinary config writes keep what is on disk.
+   */
+  mcpScopeFills?: McpScopeFillsByAccount;
   sourceRepoPath?: string;
   scripts?: ScriptOverrides;
   hooks?: HookOverrides;

@@ -41,6 +41,7 @@ export type WorktreeMenuItemKey =
   | 'group-with-base'
   | 'add-repository'
   | 'move-to-organization'
+  | 'live-share'
   | 'split-workspace'
   | 'toggle-pin'
   | 'toggle-hidden'

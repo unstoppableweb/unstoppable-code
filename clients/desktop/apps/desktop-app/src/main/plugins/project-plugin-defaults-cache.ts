@@ -4,6 +4,10 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import {
+  withoutFilledMcpRefs,
+  type McpScopeFillsByAccount,
+} from '@canopy/protocol/canopy-core';
+import {
   normalizePluginSelectionTombstones,
   pluginSelectionsEqual,
 } from '@canopy/desktop-shared/lib/effective-plugin-selections';
@@ -16,6 +20,8 @@ import {
 export interface ProjectPluginDefaults {
   defaultPluginSelections?: ChatTabPluginSelections;
   disabledGlobalPluginSelections?: PluginSelectionTombstones;
+  /** Which defaults an "All projects" fill put there (CAN-7661). */
+  mcpScopeFills?: McpScopeFillsByAccount;
 }
 
 export interface ProjectPluginDefaultsRead {
@@ -47,6 +53,37 @@ export interface ProjectPluginDefaultsRemoved {
 export interface ProjectPluginLayerSource {
   readonly defaultPluginSelections?: unknown;
   readonly disabledGlobalPluginSelections?: unknown;
+  readonly mcpScopeFills?: unknown;
+}
+
+/**
+ * The project defaults a chat or a run inherits. An automation's turn
+ * (`unattended`) never inherits an account an "All projects" fill put there,
+ * only the ones the project had and the ones the person added (CAN-10104);
+ * a person's chat inherits them all. Every reader of the project layer
+ * chooses here.
+ */
+export function inheritedProjectPluginDefaults(
+  layer: ProjectPluginLayerSource,
+  accountResolution: 'unattended' | undefined,
+): ChatTabPluginSelections | undefined {
+  const defaults =
+    layer.defaultPluginSelections === undefined
+      ? undefined
+      : normalizePluginSelections(layer.defaultPluginSelections);
+  if (
+    accountResolution !== 'unattended' ||
+    defaults?.mcpServerRefs === undefined
+  )
+    return defaults;
+  const fills = layer.mcpScopeFills;
+  const mcpServerRefs = withoutFilledMcpRefs(
+    defaults.mcpServerRefs,
+    typeof fills === 'object' && fills !== null ? Object.values(fills) : [],
+  );
+  return mcpServerRefs === defaults.mcpServerRefs
+    ? defaults
+    : { ...defaults, mcpServerRefs: [...mcpServerRefs] };
 }
 
 /**
@@ -201,10 +238,10 @@ function tombstonesAsSelections(value: unknown): ChatTabPluginSelections {
 }
 
 /**
- * Whether what a workspace's chats inherit differs between two versions of
- * its config: its default plugins or the global defaults it turned off.
- * Order and duplicates don't count, so re-saving the same layer changes
- * nothing.
+ * Whether what a workspace's chats or automations inherit differs between two
+ * versions of its config: its default plugins, the accounts of them a fill
+ * put there, or the global defaults it turned off. Order and duplicates don't
+ * count, so re-saving the same layer changes nothing.
  */
 export function projectPluginLayerChanged(
   before: ProjectPluginLayerSource,
@@ -214,6 +251,14 @@ export function projectPluginLayerChanged(
     !pluginSelectionsEqual(
       normalizePluginSelections(before.defaultPluginSelections),
       normalizePluginSelections(after.defaultPluginSelections),
+    ) ||
+    !pluginSelectionsEqual(
+      normalizePluginSelections(
+        inheritedProjectPluginDefaults(before, 'unattended'),
+      ),
+      normalizePluginSelections(
+        inheritedProjectPluginDefaults(after, 'unattended'),
+      ),
     ) ||
     !pluginSelectionsEqual(
       tombstonesAsSelections(before.disabledGlobalPluginSelections),

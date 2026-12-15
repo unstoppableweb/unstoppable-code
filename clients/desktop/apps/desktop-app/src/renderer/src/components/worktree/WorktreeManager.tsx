@@ -37,12 +37,10 @@ import { WorktreePart } from '../panels/WorktreePart';
 import { isWorktreeSurfaceVisible } from './worktreeSurfaceVisibility';
 import { ArchivedContainerView } from '../archive/ArchivedContainerView';
 import { MoreWorktreesOverviewPage } from '../archive/MoreWorktreesOverviewPage';
-import { SharedContainerWorkspace } from '../shared-containers/SharedContainerWorkspace';
-import { SharedContainerPastSharesPage } from '../shared-containers/SharedContainerPastSharesPage';
 import { useArchivedContainersStore } from '@/stores/archivedContainersStore';
-import { useSharedContainerReplicasStore } from '@/stores/sharedContainerReplicasStore';
 import { getWorktreeChatSelection } from '../chat/useWorktreeChatSurfaceState';
 import { finishWorktreeArchive } from './finishWorktreeArchive';
+import { startWorktreeSummaryHydration } from './worktree-summary-hydration';
 import { useDispatchPipelineModal } from '../activity/useDispatchPipelineModal';
 import { LazyLoadErrorBoundary } from '../shared/LazyLoadErrorBoundary';
 import {
@@ -264,18 +262,6 @@ export function WorktreeManager(): JSX.Element {
       }
       return viewer;
     }),
-  );
-  const sharedContainerViewerOpen = useSharedContainerReplicasStore(
-    (state) => state.viewer !== null,
-  );
-  const sharedContainerPastSharesOpen = useSharedContainerReplicasStore(
-    (state) => state.pastSharesOpen,
-  );
-  const closeSharedContainerPastShares = useSharedContainerReplicasStore(
-    (state) => state.closePastShares,
-  );
-  const closeSharedContainerViewer = useSharedContainerReplicasStore(
-    (state) => state.closeViewer,
   );
   // "Archived and deleted" overview page for a code workspace (same overlay
   // slot as the viewer; the viewer stacks on top of it and its Back returns
@@ -704,75 +690,30 @@ export function WorktreeManager(): JSX.Element {
   // one-IPC-per-worktree renderer update tail. (Eager chat tab hydration for
   // sidebar badges runs independently from App.tsx startup.)
   useEffect(() => {
-    const allWorktrees = useProjectsStore
-      .getState()
-      .projects.flatMap((p) =>
-        p.type === 'cowork'
+    const readCodeWorktrees = (): Array<{
+      projectId: string;
+      worktreeId: string;
+    }> =>
+      useProjectsStore.getState().projects.flatMap((project) =>
+        project.type === 'cowork'
           ? []
-          : p.worktrees.map((wt) => ({ projectId: p.id, worktreeId: wt.uuid })),
+          : project.worktrees.map((worktree) => ({
+              projectId: project.id,
+              worktreeId: worktree.uuid,
+            })),
       );
-    const currentKeys = new Set(
-      allWorktrees.map(
-        (worktree) => `${worktree.projectId}/${worktree.worktreeId}`,
-      ),
-    );
-    for (const key of Array.from(summaryHydratedKeysRef.current)) {
-      if (!currentKeys.has(key)) {
-        summaryHydratedKeysRef.current.delete(key);
-      }
-    }
-    for (const key of Array.from(summaryHydratingKeysRef.current)) {
-      if (!currentKeys.has(key)) {
-        summaryHydratingKeysRef.current.delete(key);
-      }
-    }
-
-    const newlySeenWorktrees = allWorktrees.filter((worktree) => {
-      const key = `${worktree.projectId}/${worktree.worktreeId}`;
-      if (
-        summaryHydratedKeysRef.current.has(key) ||
-        summaryHydratingKeysRef.current.has(key)
-      ) {
-        return false;
-      }
-      summaryHydratingKeysRef.current.add(key);
-      return true;
+    return startWorktreeSummaryHydration({
+      allWorktrees: readCodeWorktrees(),
+      loadWorktreeSummaries,
+      getLiveKeys: () =>
+        new Set(
+          readCodeWorktrees().map(
+            (worktree) => `${worktree.projectId}/${worktree.worktreeId}`,
+          ),
+        ),
+      hydratedKeys: summaryHydratedKeysRef.current,
+      hydratingKeys: summaryHydratingKeysRef.current,
     });
-
-    if (newlySeenWorktrees.length === 0) {
-      return;
-    }
-    void loadWorktreeSummaries(newlySeenWorktrees)
-      .then(() => {
-        const liveKeys = new Set(
-          useProjectsStore
-            .getState()
-            .projects.flatMap((project) =>
-              project.type === 'cowork'
-                ? []
-                : project.worktrees.map(
-                    (worktree) => `${project.id}/${worktree.uuid}`,
-                  ),
-            ),
-        );
-        for (const worktree of newlySeenWorktrees) {
-          const key = `${worktree.projectId}/${worktree.worktreeId}`;
-          if (liveKeys.has(key)) {
-            summaryHydratedKeysRef.current.add(key);
-          }
-        }
-      })
-      .catch((error: unknown) => {
-        // Leave failed keys unhydrated so a later workspace snapshot retries.
-        reportClientAppError(error);
-      })
-      .finally(() => {
-        for (const worktree of newlySeenWorktrees) {
-          summaryHydratingKeysRef.current.delete(
-            `${worktree.projectId}/${worktree.worktreeId}`,
-          );
-        }
-      });
   }, [worktreeRefsSignature, loadWorktreeSummaries]);
 
   useEffect(() => {
@@ -1756,8 +1697,6 @@ export function WorktreeManager(): JSX.Element {
                 splitLocked: selectedWorktreeSplitLocked,
                 archivedViewerOpen: archivedWorktreeViewer !== null,
                 archivedOverviewOpen: archivedOverviewWorkspaceId !== null,
-                sharedContainerPastSharesOpen,
-                sharedContainerViewerOpen,
               })}
               pageShown={activePage === 'main'}
               topBarShown={
@@ -1813,36 +1752,6 @@ export function WorktreeManager(): JSX.Element {
           />
         </Surface>
       ) : null}
-
-      {/* Shared-container recipient surface: same absolute overlay slot as the
-          archived viewer (grid content stays mounted behind it), and the same
-          `electron-no-drag` hole so its header controls receive clicks rather
-          than window-drag. */}
-      {/* Recipient's Past shares page: the "Archived and deleted" overview's
-          slot and wrapper. Opening it closes the archived overlays, and the
-          share viewer mounts after it, so an accepted share opened from the
-          page covers it while the page closes. */}
-      {sharedContainerPastSharesOpen && (
-        <Surface
-          variant="pane"
-          dragRegion={false}
-          className="absolute inset-0 z-30"
-        >
-          <SharedContainerPastSharesPage
-            onClose={closeSharedContainerPastShares}
-          />
-        </Surface>
-      )}
-
-      {sharedContainerViewerOpen && (
-        <Surface
-          variant="pane"
-          dragRegion={false}
-          className="absolute inset-0 z-30"
-        >
-          <SharedContainerWorkspace onClose={closeSharedContainerViewer} />
-        </Surface>
-      )}
 
       {modalLayer}
     </div>

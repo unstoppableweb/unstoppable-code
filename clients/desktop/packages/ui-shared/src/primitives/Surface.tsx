@@ -26,7 +26,7 @@ import {
  * - `outline`: a hairline box with no fill.
  * - `dashed`: a dashed line with no fill, for a drop zone or a placeholder.
  * - `sunken`: the page fill, a well inside another box.
- * - `subtle`: the secondary fill with no edge, a quiet grouped box.
+ * - `subtle`: the secondary fill with a hairline ring, a quiet grouped box.
  * - `base`: the card fill, a standalone box on the page.
  * - `elevated`: the card fill with a deeper shadow, over a busy background.
  * - `floating`: the tertiary fill with the largest shadow, over the page
@@ -277,6 +277,9 @@ const SURFACE_LEGACY_CLASS: Readonly<Record<SurfaceLegacy, string>> = {
     'flex list-disc flex-col gap-1 rounded-lg border border-line-attention/30 bg-warning-subtle px-7 py-2 text-xs fg-secondary',
   'guidance-step':
     'mt-px flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-secondary text-xs font-semibold fg-primary',
+  // Raw white on purpose (colors.md, Never: documented exceptions): the QR
+  // tile stays white in every color mode, because phone cameras misread a QR
+  // that a dark surface inverts.
   'pairing-code': 'rounded-lg bg-white p-2',
   'workflow-icon':
     'flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-accent-subtle text-m',

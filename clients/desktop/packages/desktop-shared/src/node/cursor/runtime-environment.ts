@@ -33,19 +33,40 @@ function missing(error: unknown): boolean {
   );
 }
 
+function readWindowsProgramData(
+  env: NodeJS.ProcessEnv | undefined,
+): string | undefined {
+  if (!env) return undefined;
+  for (const [key, value] of Object.entries(env)) {
+    if (
+      key.toUpperCase() === 'PROGRAMDATA' &&
+      typeof value === 'string' &&
+      value.trim().length > 0
+    ) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The machine's ProgramData, read only from this process's own environment.
+ * The `base` a launch passes may already carry workspace or step variables,
+ * so it never decides where the machine-admin hooks are. ProgramData is not
+ * always on C:, and a redirected root would make the fail-closed check pass
+ * on a missing path.
+ */
+function trustedWindowsProgramData(): string {
+  return readWindowsProgramData(process.env) ?? 'C:\\ProgramData';
+}
+
 /** Fail closed rather than bypass machine-admin hooks outside our private HOME. */
 async function rejectSystemHooks(platform: NodeJS.Platform): Promise<void> {
   const file =
     platform === 'darwin'
       ? '/Library/Application Support/Cursor/hooks.json'
       : platform === 'win32'
-        ? join(
-            // ProgramData is not always on C:, and a redirected root would
-            // make this fail-closed check silently pass on a missing path.
-            process.env.ProgramData ?? 'C:\\ProgramData',
-            'Cursor',
-            'hooks.json',
-          )
+        ? join(trustedWindowsProgramData(), 'Cursor', 'hooks.json')
         : '/etc/cursor/hooks.json';
   try {
     await lstat(file);
@@ -353,13 +374,20 @@ export async function prepareCursorRuntimeEnvironment(
   }
   const env = { ...base };
   for (const key of Object.keys(env)) {
-    if (refusesCursorEnvironmentName(key.toUpperCase(), platform))
+    const name = key.toUpperCase();
+    // On Windows the child sees the same ProgramData the hooks check used,
+    // never a workspace or step override in any letter case.
+    if (
+      refusesCursorEnvironmentName(name, platform) ||
+      (platform === 'win32' && name === 'PROGRAMDATA')
+    )
       delete env[key];
   }
   return {
     ...env,
     ...(platform === 'win32'
       ? {
+          ProgramData: trustedWindowsProgramData(),
           USERPROFILE: overlay ?? home,
           APPDATA: roamingAppData,
           LOCALAPPDATA: localAppData,
@@ -387,6 +415,8 @@ const CANONICAL_HOME_ENVIRONMENT_KEYS: readonly string[] = [
   'HOMEDRIVE',
   'HOMEPATH',
   'HOMESHARE',
+  // A step never redirects where the CLI looks for machine-admin hooks.
+  'PROGRAMDATA',
 ];
 
 /**

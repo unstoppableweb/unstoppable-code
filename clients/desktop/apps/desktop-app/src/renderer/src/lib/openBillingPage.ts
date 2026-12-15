@@ -36,6 +36,7 @@ import {
 import { hostedSettingsOpenable } from '@/components/settings/hosted/hosted-settings-availability';
 import { registeredCreditsHandoffClient } from '@/client/hosted-settings-client-registry';
 import { announceAiCreditsChanged } from '@/lib/aiCreditsChanged';
+import { rereadAiCreditsWhenSettingsCloses } from '@/lib/aiCreditsSettingsCloseReread';
 import { brandText } from '@/lib/brand';
 import { isCanopyCloudConnected } from '@/lib/canopy-cloud';
 import { openAuthenticatedCloudPageReported } from '@/lib/openAuthenticatedCloudPage';
@@ -47,7 +48,6 @@ import {
   useCloudConnectGateStore,
   type CloudConnectGateContext,
 } from '@/stores/cloudConnectGateStore';
-import { useNavigationStore } from '@/stores/navigationStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { resolveCreditsBillingPath } from '@/lib/contextBillingTarget';
 import { refreshWorkModelLibraryAccess } from '@/lib/modelLibraryAccess';
@@ -332,32 +332,6 @@ async function openUnauthenticatedBillingPage(
  * `'failed'`: nothing opened.
  */
 export type BillingPageOpenResult = SettingsOpenResult | 'failed';
-
-let stopSettingsCloseReread: (() => void) | null = null;
-
-/**
- * Re-read AI Credits once Settings closes after an in-app Billing open
- * (CAN-4691). A top-up from there still finishes in the browser, and the
- * surfaces behind Settings stay mounted holding a conclusive answer that
- * nothing re-reads on a timer (the availability TTL applies only when a
- * consumer re-runs its read). Announced through the same
- * `announceAiCreditsChanged` the browser-return probe uses, so usage, account
- * and model-library surfaces refresh too. Unlike that probe it announces on
- * close whether or not anything was bought: there is no prior read to compare
- * against, and one extra refresh per in-app open is cheap. One-shot: a later
- * Settings visit does not re-read again, so a purchase that lands after the
- * close shows up only on a later availability read.
- */
-function rereadAiCreditsWhenSettingsCloses(): void {
-  stopSettingsCloseReread?.();
-  const unsubscribe = useNavigationStore.subscribe((state, previous) => {
-    if (!previous.settingsOpen || state.settingsOpen) return;
-    unsubscribe();
-    stopSettingsCloseReread = null;
-    announceAiCreditsChanged();
-  });
-  stopSettingsCloseReread = unsubscribe;
-}
 
 /**
  * Where a Buy AI Credits click may open billing (CAN-5159). `'auto'`: Settings

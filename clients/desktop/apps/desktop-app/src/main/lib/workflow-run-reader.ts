@@ -17,6 +17,7 @@ import {
   sep,
 } from 'node:path';
 import {
+  WORKFLOW_RUN_ID_RE,
   isWorkflowLaunchReceipt,
   parseWorkflowReceipt,
 } from '@canopy/desktop-shared/lib/workflow-receipt';
@@ -602,8 +603,7 @@ export async function readWorkflowAgentTranscript(
   }
 }
 
-/** A workflow run's id: `wf_` and a bounded token, never a path. */
-export const WORKFLOW_RUN_ID_RE = /^wf_[A-Za-z0-9_-]{1,128}$/;
+export { WORKFLOW_RUN_ID_RE };
 
 /**
  * A search of a chat's rows for `runId`'s launch receipt (CAN-8572): the ids

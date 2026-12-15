@@ -14,11 +14,7 @@ import {
  *
  * Design: docs/planning/2026-11-02-can-4411-secret-replies/README.md
  */
-export type StoredSecretFamily =
-  | 'environment'
-  | 'mcp.server'
-  | 'shared_container.run_env'
-  | 'agent.chat';
+export type StoredSecretFamily = 'environment' | 'mcp.server' | 'agent.chat';
 
 const REF_PREFIX = 'ssr1_';
 const DOMAIN = 'canopy.stored-secret.v1';

@@ -21,7 +21,10 @@ import {
   resolveHomeLink,
   type HomeLinkAction,
 } from './homeLinkTarget';
-import { openIntegrationSettings } from '@/lib/navigation/settings-destinations';
+import {
+  openGitHubSettings,
+  openLinearSettings,
+} from '@/lib/navigation/settings-destinations';
 import { useGitHubConnectOfferStore } from '@/stores/githubConnectOfferStore';
 
 interface HomeLinkTargetChipProps {
@@ -97,8 +100,10 @@ export function HomeLinkTarget({
           store.retryLinkTarget();
         return;
       case 'connect-github':
+        openGitHubSettings();
+        return;
       case 'connect-linear':
-        openIntegrationSettings();
+        openLinearSettings();
         return;
       case 'choose-project':
         onChooseProject();

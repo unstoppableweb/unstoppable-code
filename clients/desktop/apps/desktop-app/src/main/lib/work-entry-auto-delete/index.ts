@@ -35,12 +35,12 @@ import {
   botIdForProjectId,
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
-import { subscribeChatSessionActivity } from '../../agents/session-manager';
+import { subscribeChatSessionActivity } from '@canopy/core-runtime/node/agent/session';
 import {
   LiveDelegationsError,
   subscribeDelegationActivity,
-} from '../../agents/delegation/activity';
-import { subscribeBackgroundWork } from '../../agents/background-work';
+} from '@canopy/core-runtime/node/agent/session';
+import { subscribeBackgroundWork } from '@canopy/core-runtime/node/agent/session';
 import { subscribeToActiveCountChange } from '../../pipelines/pipeline-execution-registry';
 import { workerTerminal } from '../../terminal/worker-terminal';
 import { getAutomationsService } from '../../automations/service';
@@ -48,6 +48,8 @@ import {
   isSplitLocked,
   isSplitDestinationWorktreeClaimed,
 } from '../../services/split-lock-service';
+import { desktopChatReader, readChatTabRow } from '../chat-snapshot-reader';
+import { peekDesktopCanopyRuntime } from '../../canopy-runtime/desktop-runtime-access';
 import { getChatStateService } from '../../services/chat-state-service';
 import { getResumeQueue } from '../../services/resume-queue-host';
 import { loadExecutionState } from '@canopy/execution-engine/node/pipelines/executor';
@@ -57,6 +59,8 @@ import { getAppAdvisorWatcherService } from '../../app-advisor/watchers';
 import { readAllSidebarItems } from '../sidebar-items';
 import { readWorkEntriesFile } from '../cowork-work-entries-file';
 import { readPreferencesFile } from '../preferences-store';
+import { getWorkspaceWorktreeDir } from '../paths';
+import { mergedCheckoutMatches } from './archive-on-merge';
 import { readLocalBranchMergeState } from '../git';
 import {
   autoArchiveBranchesMatch,
@@ -134,9 +138,24 @@ const armedByScope = (
   workspaceId: string,
   arm: WorkEntryAutoDeleteArm,
 ): { projectId: string; worktreeId: string } => ({
-  projectId: arm.armedBy.projectId ?? workspaceId,
-  worktreeId: arm.armedBy.worktreeId ?? arm.targetId,
+  projectId: arm.armedBy?.projectId ?? workspaceId,
+  worktreeId: arm.armedBy?.worktreeId ?? arm.targetId,
 });
+const ARMED_BY_CHAT_READER = desktopChatReader('work-entry-auto-delete');
+/**
+ * The arming chat's tab row through the runtime's snapshot route. Before the
+ * runtime is set, and after quit clears it while a renderer can still list
+ * arms, the in-process chat state answers as it always did.
+ */
+const readArmedByTab = (
+  scope: { projectId: string; worktreeId: string },
+  chatId: string,
+): Promise<{
+  tabs: ReadonlyArray<{ id: string; title: string; readOnly?: boolean }>;
+}> =>
+  peekDesktopCanopyRuntime()
+    ? readChatTabRow(scope, chatId, ARMED_BY_CHAT_READER)
+    : getChatStateService().getCompatibilityTabs(scope, { chatIds: [] });
 const describe = (candidate: AutoArchiveCandidate): string =>
   `${candidate.surface === 'single-repo' || candidate.surface === 'multi-repo' ? 'worktree' : 'work entry'} “${candidate.targetName}”`;
 
@@ -213,7 +232,7 @@ async function buildArm(
     state: 'armed',
     armedAt: new Date().toISOString(),
     forceBranchPins,
-    armedBy,
+    ...(armedBy ? { armedBy } : {}),
     identity: {
       createdAt: candidate.createdAt,
       ...(candidate.worktree
@@ -451,17 +470,17 @@ async function snapshot(
     }
     retained.push(arm);
     armedKeys.add(key);
-    const state = await getChatStateService().getCompatibilityTabs(
-      armedByScope(workspaceId, arm),
-      { chatIds: [] },
-    );
-    const title = state.tabs.find(
-      (tab) => tab.id === arm.armedBy.chatId,
-    )?.title;
+    const { armedBy } = arm;
+    const title = armedBy
+      ? (
+          await readArmedByTab(armedByScope(workspaceId, arm), armedBy.chatId)
+        ).tabs.find((tab) => tab.id === armedBy.chatId)?.title
+      : undefined;
     targets[arm.targetId] = {
       mode: arm.mode,
       state: arm.state,
       ...(title ? { armedByChatTitle: title } : {}),
+      ...(arm.mergedHead ? { origin: 'archive-on-merge' as const } : {}),
       waitingFor: await waitingFor(candidate),
       confirmationId: arm.confirmationId,
       ...(arm.unmergedBranches
@@ -559,17 +578,16 @@ async function report(
   arm: WorkEntryAutoDeleteArm,
   text: string,
 ): Promise<void> {
+  // An "Archive on merge" arm has no chat to tell.
+  const { armedBy } = arm;
+  if (!armedBy) return;
   try {
     const scope = armedByScope(workspaceId, arm);
-    const state = await getChatStateService().getCompatibilityTabs(scope, {
-      chatIds: [],
-    });
-    if (
-      !state.tabs.some((tab) => tab.id === arm.armedBy.chatId && !tab.readOnly)
-    )
+    const state = await readArmedByTab(scope, armedBy.chatId);
+    if (!state.tabs.some((tab) => tab.id === armedBy.chatId && !tab.readOnly))
       return;
     await getAppAdvisorWatcherService().deliverSystemMessage(
-      { ...scope, chatId: arm.armedBy.chatId },
+      { ...scope, chatId: armedBy.chatId },
       text,
     );
   } catch (error) {
@@ -700,15 +718,22 @@ export async function setWorkEntryAutoDeleteFromAgent(
       targetId,
       writeSignal,
     );
-    const state = previous
-      ? await getChatStateService().getCompatibilityTabs(
-          armedByScope(input.workspaceId, previous),
-          { chatIds: [] },
-        )
-      : undefined;
+    const previousChat = previous?.armedBy;
+    const state =
+      previous && previousChat
+        ? await readArmedByTab(
+            armedByScope(input.workspaceId, previous),
+            previousChat.chatId,
+          )
+        : undefined;
     const previousTitle =
-      state?.tabs.find((tab) => tab.id === previous?.armedBy.chatId)?.title ??
-      previous?.armedBy.chatId;
+      state?.tabs.find((tab) => tab.id === previousChat?.chatId)?.title ??
+      previousChat?.chatId;
+    const replaced = previous
+      ? previousChat
+        ? ` Replaced the ${previous.mode} arm from chat “${previousTitle}”.`
+        : ` Replaced the ${previous.mode} arm that Archive on merge set.`
+      : '';
     const noEffect =
       candidate.worktree &&
       input.unmergedLocalBranchDelete !== undefined &&
@@ -720,9 +745,86 @@ export async function setWorkEntryAutoDeleteFromAgent(
     requestEvaluation?.();
     return {
       ok: true,
-      message: `Auto-${arm.mode === 'archive' ? 'archive' : 'delete'} is armed for ${describe(candidate)}. It will ${arm.mode} when no agents, workflows, or background work are active for 15 seconds.${waiting ? ` Waiting for: ${waiting}.` : ''}${busyUnknown ? ' Whether it is busy could not be read, so it was not removed now; it will be checked again.' : ''}${onArm?.note ? ` ${onArm.note}` : ''}${question ? ` It will then wait for the user to answer in the sidebar: ${question}. To decide now, call again with unmergedLocalBranchDelete: "keep" or "force".` : ''}${previous ? ` Replaced the ${previous.mode} arm from chat “${previousTitle}”.` : ''}${noEffect ? ' unmergedLocalBranchDelete has no effect because Delete fully merged branches on archive is off; local branches will be kept.' : ''}`,
+      message: `Auto-${arm.mode === 'archive' ? 'archive' : 'delete'} is armed for ${describe(candidate)}. It will ${arm.mode} when no agents, workflows, or background work are active for 15 seconds.${waiting ? ` Waiting for: ${waiting}.` : ''}${busyUnknown ? ' Whether it is busy could not be read, so it was not removed now; it will be checked again.' : ''}${onArm?.note ? ` ${onArm.note}` : ''}${question ? ` It will then wait for the user to answer in the sidebar: ${question}. To decide now, call again with unmergedLocalBranchDelete: "keep" or "force".` : ''}${replaced}${noEffect ? ' unmergedLocalBranchDelete has no effect because Delete fully merged branches on archive is off; local branches will be kept.' : ''}`,
     };
   });
+}
+
+/**
+ * Settings → Git "Archive on merge" for one worktree: the setting is on, the
+ * worktree has one repository, and its checkout is clean at the merged head.
+ * Arming and removal both ask here; an unreadable answer is false.
+ */
+async function archiveOnMergeApplies(
+  candidate: AutoArchiveCandidate,
+  mergedHead: string,
+): Promise<boolean> {
+  if (candidate.surface !== 'single-repo' || !candidate.worktree) return false;
+  try {
+    if (!(await readPreferencesFile()).archiveOnMerge) return false;
+  } catch (error) {
+    logMainProcessWarn('Could not read Archive on merge', error);
+    return false;
+  }
+  return mergedCheckoutMatches(
+    getWorkspaceWorktreeDir(candidate.workspaceId, candidate.targetId),
+    mergedHead,
+  );
+}
+
+/**
+ * A worktree's pull request merged (the open → merged edge, seen once per
+ * pull request): arm the idle-aware archive when "Archive on merge" applies.
+ * A worktree created after the merge (a restored one), an existing arm, or a
+ * target that cannot be removed now is left alone. Returns whether it armed.
+ */
+export function armArchiveOnMerge(input: {
+  workspaceId: string;
+  worktreeId: string;
+  mergedHead: string;
+  mergedAt: string | null;
+}): Promise<boolean> {
+  // Like the scheduler, never inherit the poller's storage admission.
+  return outsideStorageAdmission(() =>
+    withArmWriter(async () => {
+      if (
+        invalidTargetReason({
+          workspaceId: input.workspaceId,
+          targetId: input.worktreeId,
+        })
+      )
+        return false;
+      const candidate = await candidateFor(input.workspaceId, input.worktreeId);
+      if (
+        !candidate?.worktree ||
+        input.mergedAt === null ||
+        !(Date.parse(input.mergedAt) >= Date.parse(candidate.createdAt)) ||
+        (await readArms(input.workspaceId)).some(
+          (arm) => arm.targetId === candidate.targetId,
+        ) ||
+        (await unavailableReason(candidate)) ||
+        (await recurringAutomation(candidate)) ||
+        !(await archiveOnMergeApplies(candidate, input.mergedHead))
+      )
+        return false;
+      const arm = await buildArm(
+        {
+          workspaceId: input.workspaceId,
+          targetId: candidate.targetId,
+          mode: 'archive',
+        },
+        candidate,
+        undefined,
+      );
+      await replaceArm(
+        input.workspaceId,
+        { ...arm, mergedHead: input.mergedHead },
+        candidate.targetId,
+      );
+      requestEvaluation?.();
+      return true;
+    }),
+  );
 }
 
 /**
@@ -1116,7 +1218,7 @@ async function botArmRefused(
  * that chat's own work entry instead.
  */
 function retryCall(workspaceId: string, arm: WorkEntryAutoDeleteArm): string {
-  return arm.armedBy.projectId === undefined
+  return arm.armedBy?.projectId === undefined
     ? 'SetWorkEntryAutoDelete'
     : `SetProjectWorkEntryAutoDelete with projectId “${workspaceId}” and worktreeId “${arm.targetId}”`;
 }
@@ -1164,10 +1266,14 @@ async function attemptRemoval(
   let confirmedBranches:
     | Awaited<ReturnType<typeof readAutoArchiveBranches>>
     | undefined;
+  // A removal that already started has no checkout left to check.
+  let resumesRemoval = current.recoveryOnly === true;
   if (current.surface === 'single-repo' || current.surface === 'multi-repo') {
     const { recovery, obsolete, recoveringQuarantine } =
       await inspectAutoDeleteRecovery(current, arm.mode);
     if (obsolete) return { kind: 'obsolete' };
+    resumesRemoval ||=
+      recoveringQuarantine || recovery?.actions.finishArchive.eligible === true;
     if (
       recovery &&
       ((!recovery.actions.retry.eligible &&
@@ -1186,6 +1292,14 @@ async function attemptRemoval(
         current.worktree,
       );
   }
+  // Validated again at removal, before any branch question: the setting, HEAD
+  // or the tree may have changed.
+  if (
+    arm.mergedHead !== undefined &&
+    !resumesRemoval &&
+    !(await archiveOnMergeApplies(current, arm.mergedHead))
+  )
+    return { kind: 'obsolete' };
   const branch = await branchPolicy(arm, confirmedBranches ?? []);
   if (branch.kind === 'ask')
     return { kind: 'branch-question', unmerged: branch.unmerged };

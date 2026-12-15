@@ -6,7 +6,6 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
-import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import type { CanopyHandlerContext } from '@canopy/core-runtime';
 import type {
   WorktreeData,
@@ -15,10 +14,8 @@ import type {
   WorktreeHealthIssue,
 } from '@canopy/desktop-shared/types';
 import {
-  GitRepositoryReadError,
-  createRecordedWorkerGitHosts,
+  resolveRecordedDiffCheckout,
   inspectWorktreeHealth,
-  type GitRepositoryReader,
   type WorktreeHealthSources,
   type WorktreeHealthWorkspace,
 } from '@canopy/core-runtime/node/git';
@@ -225,13 +222,6 @@ export async function workspaceManifestReadable(
   );
 }
 
-// The diff resolver runs no Git; if that ever changes, admission fails closed to in process.
-const NO_GIT: GitRepositoryReader = {
-  read: () => Promise.reject(new GitRepositoryReadError('git_unavailable')),
-  selectExecutable: () =>
-    Promise.reject(new GitRepositoryReadError('git_unavailable')),
-};
-
 /**
  * Pre-contact admission for a daemon diff read (CAN-4729): the daemon's own
  * recorded resolver (recorded-worker-git-hosts.ts), over these records, names
@@ -245,14 +235,15 @@ export async function diffScopeAdmitted(
 ): Promise<boolean> {
   if (!(await workspaceManifestReadable(params.scope.workspaceId ?? '')))
     return false;
-  const resolved = await createRecordedWorkerGitHosts({
-    dataRoot: await realpath(getDataDir()),
-    authorityId: context.caller.authorityId,
-    recordsTargetId: CANOPY_IN_PROCESS_WORKER_TARGET_ID,
-    os: hostPlatformOperatingSystem(),
-    arch: process.arch,
-    git: NO_GIT,
-  }).diff.resolveRepository(params, context);
+  const resolved = await resolveRecordedDiffCheckout(
+    {
+      dataRoot: await realpath(getDataDir()),
+      authorityId: context.caller.authorityId,
+      recordsTargetId: CANOPY_IN_PROCESS_WORKER_TARGET_ID,
+    },
+    params.scope,
+    params.repoId,
+  );
   return (
     resolved !== null &&
     (await realpath(resolved)) === (await realpath(repoPath))
@@ -372,20 +363,4 @@ export async function retryWorktreeHealthCheck(
     worktreeId,
     await validateWorktreeHealth(projectId, worktreeId),
   );
-}
-
-/**
- * The legacy response for a scope that has no worktree row to record (a
- * shared-container run directory a code-review entry borrows): the check,
- * then the best-effort row, with no record.
- */
-export async function checkUnrecordedWorktreeHealth(
-  projectId: string,
-  worktreeId: string,
-): Promise<WorktreeHealthCheckResponse> {
-  const issue = await validateWorktreeHealth(projectId, worktreeId);
-  const worktree = await createBestEffortWorktree(projectId, worktreeId, issue);
-  return issue
-    ? { healthy: false, worktree, issue }
-    : { healthy: true, worktree };
 }

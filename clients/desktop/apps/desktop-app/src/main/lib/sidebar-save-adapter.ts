@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { CanopyOperationError } from '@canopy/core-runtime';
 import type {
   SidebarItem,
   SidebarItemsFile,
@@ -15,10 +16,9 @@ import {
 } from './sidebar-items';
 import { IdentifierValidationError, validateId } from './validation';
 import {
-  reorderWorkspaces,
-  updateWorkspaceMetadata,
   WorkspaceMetadataRefusedError,
   type WorkspaceMetadataPatch,
+  type WorkspaceMetadataUpdateRequest,
 } from './workspace-metadata';
 import {
   readWorkspaceConfigDetailed,
@@ -43,18 +43,44 @@ export interface SidebarSaveRequest {
   /** Host-held projection delivered to this window, never a writer option. */
   previousItems?: readonly SidebarItem[];
   /**
-   * Each workspace's metadata update (D10): the IPC projection of the
-   * registered `core.workspace.update`; defaults to the in-process command.
+   * Each workspace's metadata update (D10): `core.workspace.update`, which
+   * only the daemon decides (CAN-9912 C1). The save never reads its outcome.
    */
-  updateWorkspaceMetadata?: typeof updateWorkspaceMetadata;
+  updateWorkspaceMetadata: (
+    request: WorkspaceMetadataUpdateRequest,
+  ) => Promise<unknown>;
+  /**
+   * The whole order of `replaceWorkspaceOrder`: `core.workspace.reorder`
+   * schema revision 2, which only the daemon decides (CAN-9912 C1).
+   */
+  saveWorkspaceOrder: (workspaceOrder: readonly string[]) => Promise<unknown>;
   /**
    * Each worktree's patch: the IPC projection of the registered
    * `core.worktree.update` (W7b-1b); defaults to the in-process command.
+   * The save never reads its outcome.
    */
-  updateWorktree?: typeof updateWorktree;
+  updateWorktree?: (
+    request: Parameters<typeof updateWorktree>[0],
+  ) => Promise<unknown>;
 }
 
 export type SidebarSaveRefusal = 'invalid-request' | 'index-unavailable';
+
+/**
+ * The daemon refused a workspace's update, nothing written, because the
+ * workspace as stored can't be returned (a stored name over 256 characters):
+ * the save keeps that workspace as stored rather than failing the others.
+ */
+function isResultUnavailable(error: unknown): boolean {
+  if (!(error instanceof CanopyOperationError)) return false;
+  const { details } = error.payload;
+  return (
+    details !== null &&
+    typeof details === 'object' &&
+    !Array.isArray(details) &&
+    details.reason === 'result-unavailable'
+  );
+}
 
 export class SidebarSaveRefusedError extends Error {
   constructor(
@@ -283,7 +309,7 @@ export async function saveSidebarItems(
         const before = beforeById.get(incoming.id) ?? current;
         const patch = metadataPatch(incoming, before, current);
         if (Object.keys(patch).length)
-          await (request.updateWorkspaceMetadata ?? updateWorkspaceMetadata)({
+          await request.updateWorkspaceMetadata({
             workspaceId: incoming.id,
             patch,
             source: 'projects_save',
@@ -332,10 +358,16 @@ export async function saveSidebarItems(
       } catch (error) {
         if (
           error instanceof WorktreeRegistryUnreadableError ||
+          // A list the daemon couldn't read (CAN-9912) is preserved as an
+          // unreadable registry is in process.
           (error instanceof WorktreeUpdateRefusedError &&
-            error.reason === 'not-found') ||
+            (error.reason === 'not-found' ||
+              error.reason === 'worktrees-unavailable')) ||
           (error instanceof WorkspaceMetadataRefusedError &&
-            ['not-found', 'configuration-unavailable'].includes(error.reason))
+            ['not-found', 'configuration-unavailable'].includes(
+              error.reason,
+            )) ||
+          isResultUnavailable(error)
         ) {
           preserve.add(incoming.id);
           continue;
@@ -344,12 +376,11 @@ export async function saveSidebarItems(
       }
     }
     if (replaceOrder)
-      await reorderWorkspaces({
-        source: 'projects_save',
-        workspaceOrder: request.items
+      await request.saveWorkspaceOrder(
+        request.items
           .filter((item) => indexedIds.has(item.id) && !preserve.has(item.id))
           .map((item) => item.id),
-      });
+      );
     const committed = await readAllSidebarItemsSnapshot();
     for (const id of committed.indexedWorkspaceIds)
       if (!committed.file.items.some((item) => item.id === id))

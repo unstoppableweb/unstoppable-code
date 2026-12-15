@@ -29,6 +29,10 @@ export interface PrStateHost {
   readPrMergeQueueSnapshot: (
     value: unknown,
   ) => PrMergeQueueSnapshot | undefined;
+  /** Host platform for staged rename retries. */
+  platform: string | null;
+  /** Optional retry backoff delay override for tests. */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 export class PrStateHostUnboundError extends Error {
@@ -59,6 +63,8 @@ export let interpretPrMergeQueueHookSample: PrStateHost['interpretPrMergeQueueHo
   unbound('interpretPrMergeQueueHookSample');
 export let readPrMergeQueueSnapshot: PrStateHost['readPrMergeQueueSnapshot'] =
   unbound('readPrMergeQueueSnapshot');
+export let renamePlatform: PrStateHost['platform'];
+export let renameSleep: PrStateHost['sleep'];
 
 let boundHost: PrStateHost | null = null;
 
@@ -82,5 +88,7 @@ export function bindPrStateHost(host: PrStateHost): void {
     logMainProcessWarn,
     interpretPrMergeQueueHookSample,
     readPrMergeQueueSnapshot,
+    platform: renamePlatform,
+    sleep: renameSleep,
   } = host);
 }

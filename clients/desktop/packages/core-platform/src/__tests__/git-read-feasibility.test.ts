@@ -12,7 +12,7 @@ import {
 import { tmpdir, userInfo } from 'node:os';
 import { join, posix, win32 } from 'node:path';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
-import { GitIgnoreHostError } from '@canopy/core-runtime/node';
+import { GitIgnoreHostError } from '@canopy/core-runtime/node/filesystem/read-only-directory-inputs';
 import { hostOperatingSystem } from '../host-platform';
 import { createChildServices } from '../supervision/child';
 import { createGitReadHostWith } from '../git-read/host';

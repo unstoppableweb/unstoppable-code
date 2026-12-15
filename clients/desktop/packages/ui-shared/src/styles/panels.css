@@ -1201,7 +1201,7 @@
   max-width: var(--canopy-panel-tab-width);
   /* The floor: wide enough that a few letters of every title stay
      readable (pinned tiles keep their own square floor). Past it the strip
-     scrolls rather than squeezing tabs down to bare icons. */
+     scrolls rather than squeezing tabs down to bare numbers. */
   min-width: 96px;
   height: 28px;
   /* The 7px side insets are the line's own padding (see `-main`). On a tile
@@ -1274,6 +1274,14 @@
   height: 24px;
 }
 
+/* A running chat's spinner takes its tab number's place, centered on the
+   number: the digits (13px Inter on the 18px line) center 0.4px above the
+   slot's middle, where the spinner's box centers, so it lifts by the same. */
+.canopy-panel-tab-icon:where([data-tab-style='fill'] *)
+  > [data-panel-tab-busy] {
+  transform: translateY(-0.4px);
+}
+
 .canopy-panel-tab-label:where([data-tab-style='fill'] *) {
   position: relative;
   display: inline-flex;
@@ -1304,12 +1312,14 @@
   .canopy-panel-tab-title:where([data-tab-style='fill'] *),
 .canopy-panel-tab:has(.canopy-panel-tab-close:focus-visible)
   .canopy-panel-tab-title:where([data-tab-style='fill'] *) {
-  /* The title never moves for the ×: its box just ends 2px before the
-   button's (which starts 14px before the title's full width), so text that fits
-   there shows whole, and only text that runs past fades, over its last
-   24px. Only on tabs that draw an ×. */
-  max-width: calc(100% - 16px);
-  --canopy-panel-title-fade: var(--canopy-panel-close-fade, 24px);
+  /* The title never moves for the ×: its box ends 2px before the button's
+   box (the 24px button starts 14px before the label's padding edge), so the
+   fade finishes clear of the button's hover fill. A label with indicators
+   already ends its content 14px short and only needs the 2px (see below).
+   Text that fits there shows whole, and only text that runs past fades,
+   over the same 16px as at rest. Only on tabs that draw an ×. */
+  max-width: calc(100% - var(--canopy-panel-close-title-inset, 16px));
+  --canopy-panel-title-fade: var(--canopy-panel-close-fade, 16px);
 }
 
 /* A narrow tab (down to the 96px floor) fades over 12px, so a few letters
@@ -1331,19 +1341,21 @@
   display: none;
 }
 
-/* State indicators (unread, plan review, approval, unsaved, read-only) float
+/* State indicators (unsaved, read-only, activity) float
    in exactly the close button's box (the same 24px square, placement, and
    centering; see the fill close slot), so the two swap pixel for pixel on
    hover. A label with indicators reserves that room at rest (the 14px the box
    takes past the label's end, starting right where the title ends), which
    also counts toward the tab's content width, so hovering never resizes it.
    Its basis grows by the same 14px, so the indicators show only beside a
-   readable title and wrap away with the label otherwise. */
+   readable title and wrap away with the label otherwise. That padding stays
+   while the × shows, so the title needs only 2px more to clear the button. */
 .canopy-panel-tab-label:has(> .canopy-panel-tab-trailing:not(:empty)):where(
     [data-tab-style='fill'] *
   ) {
   flex-basis: 38px;
   padding-right: 14px;
+  --canopy-panel-close-title-inset: 2px;
 }
 
 .canopy-panel-tab-trailing:where([data-tab-style='fill'] *) {
@@ -2113,7 +2125,9 @@
 }
 
 /* A long list's search field sits above the rows: 4px clear of its rule. */
-.canopy-picker-menu-search + .canopy-panel-tab-list-rows {
+.canopy-picker-menu-search
+  + [data-overlay-scroll-area]
+  .canopy-panel-tab-list-rows {
   padding-top: 4px;
 }
 
@@ -2141,15 +2155,14 @@
 }
 
 /* The end slot only takes room from the title while it shows something: the
-   ✓, a mark, a running spinner, or × under the pointer or the keyboard. An
+   ✓, a mark, or × under the pointer or the keyboard. An
    empty slot gives the title the row's own end inset, so a long title fades
    at the row's edge. Touch keeps the room, since × has no hover to wait on. */
 @media (hover: hover) {
   .canopy-panel-tab-list-row:not(:hover):not(
       :has(
         .canopy-panel-tab-list-check,
-        .canopy-panel-tab-list-trailing:not(:empty),
-        [data-panel-tab-busy]
+        .canopy-panel-tab-list-trailing:not(:empty)
       )
     )
     > [role='option'] {
@@ -2165,9 +2178,10 @@
 }
 
 /* One 24px slot at the row's end, 4px in from its edges (the row's reserved
-   trailing slot). At rest it shows the tab's state dot; while the row is
+   trailing slot). At rest it shows the ✓ or a trailing mark; while the row is
    highlighted (pointer or keyboard) the close button takes the same place.
-   A tab still working keeps its dot and offers no close. */
+   A tab still working offers no close. The tab's states (running, unread,
+   waiting on the user) stay in the leading glyph, as on the strip. */
 .canopy-panel-tab-list-end {
   position: absolute;
   top: 50%;
@@ -2209,7 +2223,7 @@
   pointer-events: auto;
 }
 
-/* The row's status (✓, unread dot, running spinner) gives way to × under
+/* The row's end mark (✓, unsaved, read-only) gives way to × under
    the pointer, or on the keyboard's row once the arrow keys have moved it:
    on opening, the selected row keeps its ✓. Running rows offer no ×. */
 :is(
@@ -2230,8 +2244,7 @@
   visibility: hidden;
 }
 
-/* The current tab's ✓ sits in the status slot. A running row shows its
-   spinner there instead. */
+/* The current tab's ✓ sits in the end slot. */
 .canopy-panel-tab-list-check {
   position: absolute;
   inset: 0;
@@ -2241,41 +2254,16 @@
   color: var(--fg-primary);
 }
 
-.canopy-panel-tab-list-row:has([data-panel-tab-busy])
+/* One mark per slot: a row's own marks (unsaved, read-only) win over the ✓. */
+.canopy-panel-tab-list-row:has(.canopy-panel-tab-list-trailing:not(:empty))
   .canopy-panel-tab-list-check {
   visibility: hidden;
 }
 
-/* One mark per slot: a row's own marks (unsaved, read-only, plan review,
-   approval, question, unread) win over the ✓ and the running spinner. */
-.canopy-panel-tab-list-row:has(.canopy-panel-tab-list-trailing:not(:empty))
-  :is(.canopy-panel-tab-list-check, .canopy-panel-tab-list-busy) {
-  visibility: hidden;
-}
-
-/* A running chat's spinner, handed over by its glyph (which keeps the row's
-   chat icon on the left), centred in the row's status slot: the 24px slot sits
-   4px in from the row's right edge. */
-.canopy-panel-tab-list-busy {
-  position: absolute;
-  top: 50%;
-  right: 4px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  transform: translateY(-50%);
-}
-
-/* The list's scrollbar takes no width, so rows keep one width whether or
-   not the list scrolls. */
-.canopy-panel-tab-list-rows {
-  scrollbar-width: none;
-}
-
-.canopy-panel-tab-list-rows::-webkit-scrollbar {
-  display: none;
+/* A list without a search field takes focus itself to run its keys; the
+   highlighted row shows where they act, so the list draws no ring. */
+.canopy-panel-tab-list [data-overlay-scroll-area] > [role='listbox'] {
+  outline: none;
 }
 
 @media (hover: hover) {
@@ -2295,40 +2283,10 @@
   font-size: 13px;
 }
 
-/* Waiting input must stay reachable even when a fill label wraps away. The
-   host supplies one marker; it is outside the clipped label and stays on the
-   right of a wide tab. A compact tile gives its icon's place to the marker. */
+/* A fill tab is the container its narrow-tab rules (the title's shorter
+   fade) measure. Its states all sit in the icon slot, so a tab shrunk to its
+   icon still shows them. */
 .canopy-panel-tab:where([data-tab-style='fill'] *) {
   container-type: inline-size;
   container-name: panel-tab;
-}
-
-.canopy-panel-tab-attention {
-  position: absolute;
-  top: 50%;
-  right: 7px;
-  display: inline-flex;
-  transform: translateY(-50%);
-}
-
-.canopy-panel-tab-attention:empty {
-  display: none;
-}
-
-.canopy-panel-tab:has(> .canopy-panel-tab-attention:not(:empty))
-  .canopy-panel-tab-label {
-  margin-right: 23px;
-}
-
-@container panel-tab (max-width: 80px) {
-  .canopy-panel-tab-attention:not(:empty)
-    ~ .canopy-panel-tab-main
-    > .canopy-panel-tab-icon {
-    visibility: hidden;
-  }
-
-  .canopy-panel-tab-attention {
-    right: 50%;
-    transform: translate(50%, -50%);
-  }
 }

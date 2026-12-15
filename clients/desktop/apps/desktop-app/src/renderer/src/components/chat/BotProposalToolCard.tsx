@@ -7,7 +7,6 @@ import {
   type JSX,
 } from 'react';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
-import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import {
   BotProposalCard,
   deriveBotProposalCardModel,
@@ -18,8 +17,9 @@ import type {
   BotProposalView,
 } from '@canopy/desktop-shared/lib/bot-proposals';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
-import { readBotProposalCard } from './bot-proposal-rows';
+import { localProposalChat, readBotProposalCard } from './bot-proposal-rows';
 
 const IDLE: BotProposalCardLocal = { pending: null, error: null };
 
@@ -37,14 +37,7 @@ export const BotProposalToolCard = memo(function BotProposalToolCard({
   chatId: string | undefined;
 }): JSX.Element | null {
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
-  // Only the person at this computer answers; a paired computer's chat or a
-  // Remote Control session shows the tool call alone.
-  const localChat =
-    chatId !== undefined &&
-    !isPairedComputerId(chatId) &&
-    window.api.remoteControl.getContext().mode === 'local'
-      ? chatId
-      : undefined;
+  const localChat = localProposalChat(chatId);
   const [view, setView] = useState<BotProposalView | null>(null);
   const [local, setLocal] = useState<BotProposalCardLocal>(IDLE);
   // Blocks a second answer before React re-renders the disabled buttons.
@@ -76,21 +69,20 @@ export const BotProposalToolCard = memo(function BotProposalToolCard({
   }, [botsEnabled, chatId, localChat, proposalId]);
 
   const onAnswer = useCallback(
-    (answer: 'accept' | 'decline'): void => {
+    (answer: 'accept' | 'always_allow' | 'decline' | 'undo'): void => {
       if (localChat === undefined || sending.current) return;
       sending.current = true;
-      setLocal((current) => ({ ...current, pending: answer }));
-      // CAN-8702: the checkbox goes only with Apply; main allows it only for
-      // a change of one standing scope (CAN-8925), never a new Bot.
+      const alwaysAllow = answer === 'always_allow';
+      setLocal((current) => ({
+        ...current,
+        pending: alwaysAllow ? 'accept' : answer,
+      }));
+      // CAN-9953: Always allow goes only with Apply, on a card main offered
+      // it on; main checks again.
       window.api.botProposals
         .answer(
-          answer === 'accept'
-            ? {
-                chatId: localChat,
-                proposalId,
-                answer,
-                dontAskAgain: local.dontAskAgain === true,
-              }
+          alwaysAllow
+            ? { chatId: localChat, proposalId, answer: 'accept', alwaysAllow }
             : { chatId: localChat, proposalId, answer },
         )
         .then((result: BotProposalAnswerResponse) => {
@@ -98,7 +90,11 @@ export const BotProposalToolCard = memo(function BotProposalToolCard({
           setLocal((current) => ({
             ...current,
             pending: null,
-            error: result.error,
+            // A Not now that landed has nothing left to say (CAN-9969).
+            error:
+              answer === 'decline' && result.view?.state === 'declined'
+                ? null
+                : result.error,
           }));
         })
         .catch((error: unknown) => {
@@ -113,19 +109,24 @@ export const BotProposalToolCard = memo(function BotProposalToolCard({
           sending.current = false;
         });
     },
-    [localChat, proposalId, local.dontAskAgain],
+    [localChat, proposalId],
   );
 
-  const onDontAskAgainChange = useCallback((checked: boolean): void => {
-    setLocal((current) => ({ ...current, dontAskAgain: checked }));
-  }, []);
+  const createdBotId = view?.createdBotId;
+  const onUndo = useCallback((): void => {
+    if (createdBotId === undefined) onAnswer('undo');
+    else
+      useAppAdvisorStore
+        .getState()
+        .openBot(createdBotId, { docked: true, openSettings: true });
+  }, [createdBotId, onAnswer]);
 
   if (!botsEnabled || view === null) return null;
   return (
     <BotProposalCard
       model={deriveBotProposalCardModel(view, local, Date.now())}
       onAnswer={onAnswer}
-      onDontAskAgainChange={onDontAskAgainChange}
+      onUndo={onUndo}
     />
   );
 });

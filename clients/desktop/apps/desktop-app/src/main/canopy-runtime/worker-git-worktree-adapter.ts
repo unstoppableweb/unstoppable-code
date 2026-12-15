@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { relative, sep } from 'node:path';
 import { types } from 'node:util';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   capturedWorktreeIdForCheckoutName,
   worktreeCheckoutNameOfRow,
@@ -10,6 +10,7 @@ import {
 import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import {
   createWorkerGitWorktreeWriteHandlers,
+  isRecordedId,
   WorkerGitScopeError,
   type WorkerGitWorktreeAddMode,
   type WorkerGitWorktreeScope,
@@ -36,13 +37,16 @@ import {
 } from '../lib/paths';
 import {
   readWorkspaceConfig,
+  readWorkspaceConfigDetailed,
   readWorkspaceWorktrees,
 } from '../lib/workspace-persistence';
 import { resolveProjectReferenceRepoPath } from '../lib/project-reference-repo';
+import { hasGitAttributeSources } from '../lib/git-attribute-source-scope';
 import { validateId } from '../lib/validation';
 import type { DesktopCanopyDispatcher } from './desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import { activeLocalGitMutationDispatcher } from './worker-git-local-mutations-dispatch';
+import { routeWorktreeCreateAdd } from './worktree-create-add-route';
 
 /** An add's options; a mode dispatches as revision 2 (CAN-4097 L5-1). */
 type WorktreeAddOptions = Pick<
@@ -72,9 +76,28 @@ interface Projection {
   active: boolean;
 }
 const projections = new AsyncLocalStorage<Projection>();
+/**
+ * The checkout folder name `worktreePath` has under the workspace's worktrees
+ * folder (CAN-9221), or undefined when it lies outside it.
+ */
+function checkoutNameOf(
+  workspaceId: string,
+  worktreePath: string | undefined,
+): string | undefined {
+  if (worktreePath === undefined) return undefined;
+  const inside = relative(
+    getWorkspaceWorktreesRootDir(workspaceId),
+    worktreePath,
+  );
+  const [name] = inside.split(sep);
+  return name && name !== '..' && !inside.startsWith(`..${sep}`)
+    ? name
+    : undefined;
+}
 function port(
   repoPath: string,
   worktreePath?: string,
+  checkoutName?: string,
 ): WorkerGitWorktreeWritePort {
   const target = (): string => {
     if (!worktreePath)
@@ -85,6 +108,7 @@ function port(
     return worktreePath;
   };
   return {
+    ...(checkoutName !== undefined && { checkoutName }),
     add: (branch, backgroundPriority, mode) =>
       addWorktree(repoPath, target(), branch, backgroundPriority, mode),
     remove: () => removeWorktree(repoPath, target()),
@@ -158,7 +182,11 @@ export function createDesktopWorktreeGitAdapter(): ReturnType<
         scope.worktreeId === captured.scope.worktreeId &&
         scope.repoId === captured.scope.repoId
       )
-        return port(captured.repoPath, captured.worktreePath);
+        return port(
+          captured.repoPath,
+          captured.worktreePath,
+          checkoutNameOf(scope.workspaceId, captured.worktreePath),
+        );
       validate(() => {
         if (scope.repoId !== undefined && scope.repoId !== '__workspace_root__')
           validateId(scope.repoId, 'repoId');
@@ -206,7 +234,11 @@ export function createDesktopWorktreeGitAdapter(): ReturnType<
                 scope.workspaceId,
                 scope.worktreeId,
               );
-      return port(repoPath, worktreePath);
+      return port(
+        repoPath,
+        worktreePath,
+        checkoutNameOf(scope.workspaceId, worktreePath),
+      );
     },
   });
 }
@@ -253,6 +285,71 @@ async function runProjected<T>(
     captured.active = false;
   }
 }
+/** `worker.git.worktree.add`'s params; a mode is revision 2. */
+function addParams(
+  scope: WorkerGitCheckoutScope,
+  branch: string,
+  add: WorktreeAddOptions,
+): WorkerGitWorktreeAddParams {
+  return {
+    scope,
+    branch,
+    ...add,
+    ...(add.startPoint === undefined &&
+    add.trackingRef === undefined &&
+    add.existingBranch === undefined
+      ? {}
+      : { revision: 2 }),
+  };
+}
+/**
+ * The routed add's params: revision 3 with the checkout name create computed,
+ * which the daemon checks against its own records (CAN-9221).
+ */
+function routedAddParams(
+  checkout: CreatedWorktreeCheckout,
+  branch: string,
+  add: WorktreeAddOptions,
+): WorkerGitWorktreeAddParams {
+  const expectedCheckoutName = checkoutNameOf(
+    checkout.scope.workspaceId,
+    checkout.worktreePath,
+  );
+  return {
+    ...addParams(checkout.scope, branch, add),
+    ...(expectedCheckoutName !== undefined && {
+      revision: WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION,
+      expectedCheckoutName,
+    }),
+  };
+}
+/**
+ * Whether the daemon's record reader resolves this create's workspace: its
+ * manifest reads as present, and the add's member id and every recorded
+ * member id pass its id rule. A workspace with a legacy member id, or a
+ * manifest that is absent or cannot be read (which reads as no members, not
+ * as an error), keeps the in-process add (CAN-9221 compatibility debt).
+ */
+async function daemonResolvesScope(
+  scope: WorkerGitCheckoutScope,
+): Promise<boolean> {
+  if (
+    scope.repoId !== undefined &&
+    scope.repoId !== '__workspace_root__' &&
+    !isRecordedId(scope.repoId)
+  )
+    return false;
+  try {
+    const { authority, config } = await readWorkspaceConfigDetailed(
+      scope.workspaceId,
+    );
+    return (
+      authority === 'ok' && config.repos.every((repo) => isRecordedId(repo.id))
+    );
+  } catch {
+    return false;
+  }
+}
 /** `worker.git.worktree.add`; a mode dispatches as revision 2. */
 async function dispatchAdd(
   runtime: Pick<DesktopCanopyDispatcher, 'instruction'>,
@@ -264,16 +361,7 @@ async function dispatchAdd(
   return (
     await runtime.instruction(
       'worker.git.worktree.add',
-      {
-        scope,
-        branch,
-        ...add,
-        ...(add.startPoint === undefined &&
-        add.trackingRef === undefined &&
-        add.existingBranch === undefined
-          ? {}
-          : { revision: WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION }),
-      },
+      addParams(scope, branch, add),
       { caller: { ...caller, grants: [WORKER_GIT_GRANTS.worktreeWrite] } },
     )
   ).branch;
@@ -321,14 +409,25 @@ export function addCreatedWorktree(
             ...(mode.trackingRef ? { trackingRef: mode.trackingRef } : {}),
           }),
   };
-  return runProjected(checkout, () =>
+  const direct = (): Promise<string> =>
     dispatchAdd(
       activeLocalGitMutationDispatcher(),
       createCaller,
       checkout.scope,
       branch,
       add,
-    ),
+    );
+  // CAN-9221: on the daemon when the route selects it and the daemon resolves
+  // the workspace's records, otherwise in process. An archive restore's add
+  // stays in process: its attribute-source scope never reaches the daemon.
+  return runProjected(checkout, async () =>
+    !hasGitAttributeSources() && (await daemonResolvesScope(checkout.scope))
+      ? routeWorktreeCreateAdd(
+          createCaller,
+          routedAddParams(checkout, branch, add),
+          direct,
+        )
+      : direct(),
   );
 }
 export function sourceChangeGit(

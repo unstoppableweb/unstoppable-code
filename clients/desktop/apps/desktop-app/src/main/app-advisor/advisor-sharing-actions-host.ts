@@ -15,6 +15,11 @@ import { getWorkspaceScopingContext } from '../lib/workspace-context-service';
 import { advisorChatCommandId } from './advisor-chat-command-id';
 import type { AdvisorChatReadHost } from './advisor-chat-reads';
 import type { AdvisorSharingActionHost } from './advisor-sharing-actions';
+import { loadCanopyCloudAccount } from '../lib/canopy-cloud-account-store';
+import {
+  shareTrackedPlanForWindow,
+  unshareTrackedPlanForWindow,
+} from '../ipc/plans';
 
 /** The organization the window's sidebar scopes to, if one. */
 export function selectedOrganizationId(): string | undefined {
@@ -27,8 +32,6 @@ export function selectedOrganizationId(): string | undefined {
  * the organization-projects rollout is off.
  */
 export async function memberOrganizationIds(): Promise<ReadonlySet<string>> {
-  const { loadCanopyCloudAccount } =
-    await import('../lib/canopy-cloud-account-store');
   const account = await loadCanopyCloudAccount();
   return new Set(
     (account?.organizations ?? []).map((organization) => organization.id),
@@ -74,13 +77,16 @@ export function mainAdvisorSharingActionHost(options: {
       );
       const live = stored?.tabs.find((tab) => tab.id === target.chatId);
       if (live) return live;
-      const { getChatStateService } =
-        await import('../services/chat-state-service');
-      const archives = await getChatStateService().getCompatibilityArchives({
-        projectId: target.projectId,
-        worktreeId: target.worktreeId,
-      });
-      return archives.archived.some((entry) => entry.tab.id === target.chatId)
+      const { readChatSnapshot } = await import('../lib/chat-snapshot-reader');
+      const { advisorReadCaller } = await import('./advisor-chat-read-host');
+      const snapshot = await readChatSnapshot(
+        target,
+        advisorReadCaller(options.chatId, 'core.chat.read'),
+        target.chatId,
+      );
+      return snapshot.archives.some(
+        (archive) => archive.chatId === target.chatId,
+      )
         ? { archived: true }
         : null;
     },
@@ -119,7 +125,6 @@ export function mainAdvisorSharingActionHost(options: {
         { confirm: PUBLISH_PUBLIC_LINK, decline: KEEP_PRIVATE },
       ),
     sharePlan: async (request) => {
-      const { shareTrackedPlanForWindow } = await import('../ipc/plans');
       return shareTrackedPlanForWindow(request);
     },
     shareRun: async (request) => {
@@ -127,7 +132,6 @@ export function mainAdvisorSharingActionHost(options: {
       return shareRunForWindow(request);
     },
     unsharePlan: async (request) => {
-      const { unshareTrackedPlanForWindow } = await import('../ipc/plans');
       return unshareTrackedPlanForWindow(request);
     },
     unshareRun: async (target) => {

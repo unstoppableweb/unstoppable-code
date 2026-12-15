@@ -12,7 +12,6 @@ import {
   TurnFileChipView,
   TurnFilesSummaryView,
   formatTurnFilesHeading,
-  useToolApprovalWait,
 } from '@canopy/ui-shared/components';
 import { FileTypeIcon } from '@canopy/ui-shared/icons';
 import { useTranscriptFileLinkInteraction } from './TranscriptFileLinks';
@@ -45,13 +44,9 @@ interface LocatedFile {
 
 function TranscriptFileControl({
   entry,
-  pending = false,
-  waiting = false,
   presentation = 'row',
 }: {
   entry: LocatedFile;
-  pending?: boolean;
-  waiting?: boolean;
   presentation?: 'row' | 'summary';
 }): JSX.Element {
   const interaction = useTranscriptFileLinkInteraction();
@@ -63,11 +58,9 @@ function TranscriptFileControl({
       presentation={presentation}
       filename={file.path.split(/[\\/]/).pop() ?? file.path}
       change={file.change}
-      pending={pending}
-      waiting={waiting}
       opening={opening}
       location={`${file.change === 'updated' ? 'Updated' : 'Saved'} in ${entry.projectName ?? 'project folder'}`}
-      {...(pending ? {} : { status })}
+      status={status}
       onOpen={(): void => {
         setOpening(true);
         setStatus('Opening…');
@@ -89,7 +82,10 @@ function TranscriptFileControl({
   );
 }
 
-/** File evidence is discovered from tools, independently of model prose. */
+/**
+ * File evidence is discovered from tools, independently of model prose. The
+ * summary appears only once the turn is done.
+ */
 export function TurnFiles({
   messages,
   retained,
@@ -104,7 +100,6 @@ export function TurnFiles({
   readonly turnId: string;
 }): JSX.Element | null {
   const interaction = useTranscriptFileLinkInteraction();
-  const approvalWait = useToolApprovalWait();
   const host = interaction?.turnFiles;
   const files = useMemo(
     () =>
@@ -116,7 +111,6 @@ export function TurnFiles({
   const [answer, setAnswer] = useState<{
     files: readonly TurnFileRecord[];
     located: LocatedFile[];
-    unresolvedPending: LocatedFile[];
     unresolvedMutation: boolean;
   }>();
 
@@ -129,7 +123,6 @@ export function TurnFiles({
     let cancelled = false;
     void (async (): Promise<void> => {
       const entries: LocatedFile[] = [];
-      const unresolvedPending: LocatedFile[] = [];
       let unresolvedMutation = false;
       const resolutions = new Map<
         string,
@@ -155,11 +148,7 @@ export function TurnFiles({
         try {
           const result = await resolve(file);
           if (cancelled) return;
-          if (!result) {
-            if (file.state === 'creating')
-              unresolvedPending.push({ file, identity: file.path });
-            continue;
-          }
+          if (!result) continue;
           const sourceIdentities: string[] = [];
           for (const path of file.movedFrom ?? []) {
             const source = await resolve({
@@ -174,15 +163,12 @@ export function TurnFiles({
           /* Transport failure is not existence evidence. Retry on the next projection. */
           if (file.state !== 'ready' || file.saved || file.change)
             unresolvedMutation = true;
-          if (file.state === 'creating')
-            unresolvedPending.push({ file, identity: file.path });
         }
       }
       if (!cancelled)
         setAnswer({
           files,
           located: reconcileTurnFileRecords(entries),
-          unresolvedPending,
           unresolvedMutation,
         });
     })();
@@ -190,7 +176,7 @@ export function TurnFiles({
       cancelled = true;
     };
   }, [host, files, complete]);
-  if (!host || !interaction?.openFileLink) return null;
+  if (!complete || !host || !interaction?.openFileLink) return null;
   const reconciled = answer?.files === files ? answer.located : [];
   const located = reconciled.filter(
     ({ file, exists }) =>
@@ -199,56 +185,20 @@ export function TurnFiles({
       exists !== false &&
       (!answer?.unresolvedMutation || file.saved || file.change),
   );
-  const pending = complete
-    ? []
-    : answer?.files === files
-      ? [
-          ...reconciled.filter((entry) => entry.file.state === 'creating'),
-          ...answer.unresolvedPending,
-        ]
-      : files
-          .filter((file) => file.state === 'creating')
-          .map((file) => ({ file, identity: file.path }));
-  const waiting = new Set(
-    pending
-      .filter(({ file }) => approvalWait.isFileWaiting(file.path))
-      .map(({ identity }) => identity),
-  );
-  const heading = formatTurnFilesHeading([
-    ...located.map((entry) => entry.file),
-    ...pending.map(({ file, identity }) => ({
-      change: file.change,
-      pending: true,
-      waiting: waiting.has(identity),
-    })),
-  ]);
+  const heading = formatTurnFilesHeading(located.map((entry) => entry.file));
   if (!heading) return null;
   const previewScope = interaction.previewScope;
-  const soleFile =
-    located.length + pending.length === 1
-      ? (located[0] ?? pending[0])?.file
-      : undefined;
-  const entries = [
-    ...located.map((entry) => (
-      <TranscriptFileControl
-        key={entry.identity}
-        entry={entry}
-        presentation={located.length + pending.length === 1 ? 'summary' : 'row'}
-      />
-    )),
-    ...pending.map((entry) => (
-      <TranscriptFileControl
-        key={entry.identity}
-        entry={entry}
-        pending
-        waiting={waiting.has(entry.identity)}
-        presentation={located.length + pending.length === 1 ? 'summary' : 'row'}
-      />
-    )),
-  ];
+  const soleFile = located.length === 1 ? located[0]?.file : undefined;
+  const entries = located.map((entry) => (
+    <TranscriptFileControl
+      key={entry.identity}
+      entry={entry}
+      presentation={located.length === 1 ? 'summary' : 'row'}
+    />
+  ));
   return (
     <>
-      {complete && previewScope
+      {previewScope
         ? located
             .filter(({ file }) => isInlineReplyOutput(file))
             .map(({ file, identity }) => (

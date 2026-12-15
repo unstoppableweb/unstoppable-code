@@ -167,7 +167,7 @@ export function installedItemActionCatalog(): readonly AgentActionCatalogEntry[]
       summary:
         type === 'installed_items.set_status'
           ? 'Set Active, Available or Disabled on an installed item.'
-          : 'Uninstall an installed item. Device MCP deletion removes every configuration; account MCP deletion affects the account and removes its sign-in.',
+          : 'Uninstall an installed item. A plugin also removes the copies its Add installed for other harnesses, which the approval lists. Device MCP deletion removes every configuration; account MCP deletion affects the account and removes its sign-in.',
       fields: [
         {
           name: 'target',

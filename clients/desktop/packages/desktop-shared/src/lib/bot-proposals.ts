@@ -1,7 +1,16 @@
+import type {
+  BotAvatarGenerateRequest,
+  BotAvatarGenerateResponse,
+} from '@canopy/protocol/bot-avatar-generation';
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
-import type { BotRecord } from '@canopy/protocol/canopy-core/core';
+import type { BotMode } from '@canopy/protocol/bots/bot-mode';
+import type {
+  BotProposalSavedPart,
+  BotRecord,
+} from '@canopy/protocol/canopy-core/core';
 import type { ChatTabPluginSelections, PersistedChatTab } from '../types';
 import type { BotShareApi } from './bot-share';
+import type { BotDecisionOverrideResult } from './bot-decisions';
 
 /**
  * The Bot proposal card's window route (CAN-8133). An agent proposes a Bot
@@ -41,24 +50,49 @@ export type BotProposalRefusalReason =
   (typeof BOT_PROPOSAL_REFUSAL_REASONS)[number];
 
 /**
- * The kinds of change a person may stop being asked about, per Bot
- * (CAN-8702, CAN-8925): `placement` its pins and sidebar placement,
- * `instructions` its instructions, `details` its name, description and
- * avatar. A new Bot, and a change mixing placement with details, always ask.
+ * CAN-9952: where a new Bot's brief is. `pending` until its Primary chat
+ * holds it (`sent`), refused it (`not_delivered`), or it can't be known
+ * whether it arrived (`unknown`).
  */
-export const BOT_PROPOSAL_STANDING_SCOPES = [
-  'placement',
-  'instructions',
-  'details',
+export const BOT_PROPOSAL_BRIEF_STATES = [
+  'pending',
+  'sent',
+  'not_delivered',
+  'unknown',
 ] as const;
-export type BotProposalStandingScope =
-  (typeof BOT_PROPOSAL_STANDING_SCOPES)[number];
+export type BotProposalBriefState = (typeof BOT_PROPOSAL_BRIEF_STATES)[number];
 
 /** An instructions change as its card shows it (CAN-8696). */
 export type BotProposalInstructionsEdit =
   | { op: 'append'; text: string }
   | { op: 'replace'; find: string; replaceWith: string }
   | { op: 'remove'; find: string };
+
+/**
+ * Why a card doesn't show the check a wake check replaces (CAN-9816):
+ * `secret` it may hold one; `changed` the routine's check is no longer the
+ * one the proposal read (or the routine can't be read).
+ */
+export type BotProposalWakeCheckHidden = 'secret' | 'changed';
+
+/**
+ * A wake check proposal as its card shows it (CAN-9816). `command` is the
+ * proposed check verbatim (null removes the check). `replacesCheck`: the
+ * routine had a check when the proposal read it. `previousCommand` is that
+ * check, only while the proposal is open, the check passes the secret screen
+ * and is still the one the proposal read; otherwise null, with
+ * `previousCommandHidden` saying why. Both null: the routine had no check,
+ * the proposal is closed, or its change already landed (rule V: a change
+ * the person applied is their own, so its card never says it changed).
+ */
+export interface BotProposalWakeCheckView {
+  /** The routine's name now; null when it can't be read. */
+  routineName: string | null;
+  command: string | null;
+  replacesCheck: boolean;
+  previousCommand: string | null;
+  previousCommandHidden: BotProposalWakeCheckHidden | null;
+}
 
 /** A proposal as its card shows it; built by main from the record. */
 export interface BotProposalView {
@@ -78,23 +112,35 @@ export interface BotProposalView {
   pinnedToTop?: boolean;
   /** A create's starting instructions (CAN-8696). */
   instructions?: string;
+  /** CAN-9952: a create's brief, the first message the new Bot gets. */
+  brief?: string;
+  /** CAN-9952: where the brief is, once the create was accepted. */
+  briefState?: BotProposalBriefState;
   /** An instructions change: what it adds, replaces or removes (CAN-8696). */
   instructionsEdit?: BotProposalInstructionsEdit;
+  /** A wake check change (CAN-9816). */
+  wakeCheck?: BotProposalWakeCheckView;
   expiresAt: string;
   /** An accept started and its outcome is not known; Try again finishes it. */
   acceptInterrupted: boolean;
   /** Why the last accept was refused, while it still applies. */
   refusal: BotProposalRefusalReason | null;
   /**
-   * CAN-8702, CAN-8925: applied at once because the person chose not to be
-   * asked again about this kind of change to this Bot.
+   * Applied at once because the person's Always allow covers it (CAN-9953).
    */
   appliedWithoutAsking?: boolean;
   /**
-   * CAN-8702: the changed Bot never takes "Don't ask again" (the default
-   * Bot), so its card shows no checkbox.
+   * CAN-9953: whether that change, or the saved part of one that closed
+   * (CAN-9969), can be undone here, or was. Absent when it can't be: it is
+   * over a day old, or what it replaced wasn't kept.
    */
-  noStandingChoice?: boolean;
+  undo?: 'available' | 'undone';
+  /** CAN-9953: main offers Always allow on this open card. */
+  offersAlwaysAllow?: boolean;
+  /** CAN-9953: the Bot a create made without a card. */
+  createdBotId?: string;
+  /** CAN-9969: what a change that was only partly applied did. */
+  savedPart?: BotProposalSavedPart;
 }
 
 /** Reads one proposal for the card in the chat that made it. */
@@ -105,33 +151,88 @@ export interface BotProposalGetRequest {
 
 /**
  * The person's answer from the card in the chat that made it.
- * `dontAskAgain` (CAN-8702, CAN-8925): the card's checkbox, only with Apply
- * on a change of one standing scope; later proposals of that kind for that
- * Bot apply at once.
+ * `alwaysAllow` (CAN-9953): the card's Always allow, only where main offers
+ * it; it also turns on Settings' Always allow Bot changes.
  */
 export type BotProposalAnswerRequest =
   | {
       chatId: string;
       proposalId: string;
       answer: 'accept';
-      dontAskAgain?: boolean;
+      alwaysAllow?: boolean;
     }
-  | { chatId: string; proposalId: string; answer: 'decline' };
+  | { chatId: string; proposalId: string; answer: 'decline' }
+  /** CAN-9953: only on a change, or a saved part, the view offers it for. */
+  | { chatId: string; proposalId: string; answer: 'undo' };
 
 /**
  * `view` is the proposal after the answer (null when it is gone or Bots are
  * off). `error` is a failure that is not about the proposal: `try_again`
  * nothing changed; `outcome_unknown` the Bot may have been written and Try
  * again finishes it; `unavailable` the proposal can't be answered here.
+ * `undo_changed` and `undo_gone` (CAN-9953): the change was edited since, or
+ * can no longer be undone; nothing was written.
  */
 export interface BotProposalAnswerResponse {
   view: BotProposalView | null;
-  error: 'try_again' | 'outcome_unknown' | 'unavailable' | null;
+  error:
+    | 'try_again'
+    | 'outcome_unknown'
+    | 'unavailable'
+    | 'undo_changed'
+    | 'undo_gone'
+    | null;
+}
+
+/** What a Bot's routine change set, for its line in the chat. */
+export type RoutineChangedField =
+  | 'name'
+  | 'schedule'
+  | 'prompt'
+  | 'settings'
+  | 'enabled';
+
+/**
+ * CAN-9953: on the result of an `automation.create`, `update` or `disable`
+ * that Always allow applied without a card. `undoId` only names what can be
+ * taken back; no agent action accepts it.
+ */
+export interface RoutineChangeApplied {
+  undoId: string;
+  change: 'create' | 'update' | 'pause';
+  changed: RoutineChangedField[];
+}
+
+export interface BotRoutineUndoRequest {
+  chatId: string;
+  undoId: string;
+}
+
+/**
+ * Whether that change can be taken back here: `open` a paused routine the
+ * person turns on in its own settings, null nothing kept (over a day old).
+ * `error` is why the person's click wrote nothing; `try_again` may have.
+ */
+export interface BotRoutineUndoView {
+  state: 'available' | 'open' | 'undone' | null;
+  error: 'try_again' | 'unavailable' | 'undo_changed' | 'undo_gone' | null;
 }
 
 export interface BotProposalsApi {
   get(request: BotProposalGetRequest): Promise<BotProposalView | null>;
   answer(request: BotProposalAnswerRequest): Promise<BotProposalAnswerResponse>;
+  /** CAN-9953: the same two routes, for a Bot's routine change. */
+  readRoutineUndo(request: BotRoutineUndoRequest): Promise<BotRoutineUndoView>;
+  undoRoutineChange(
+    request: BotRoutineUndoRequest,
+  ): Promise<BotRoutineUndoView>;
+  /** CAN-10156: Override on a Bot's Decided row. */
+  overrideDecision(request: {
+    projectId: string;
+    worktreeId: string;
+    chatId: string;
+    toolUseId: string;
+  }): Promise<BotDecisionOverrideResult>;
 }
 
 export interface BotsEventsApi {
@@ -350,6 +451,13 @@ export type BotDeleteFailureReason =
   | 'turns_running'
   /** BOTS-27: the Bot is archived, but some Tasks are not archived yet. */
   | 'tasks_incomplete'
+  /** CAN-9594: its share couldn't be stopped; the Bot is not deleted. */
+  | 'sharing_not_stopped'
+  /**
+   * CAN-9594: its share couldn't be read or confirmed gone, or another
+   * account made it. Nothing changed; the person may forget it and delete.
+   */
+  | 'share_unconfirmed'
   | 'archive_in_progress'
   | 'experiment_off'
   | 'storage_failed'
@@ -361,8 +469,8 @@ export type BotDeleteResponse =
       ok: false;
       reason: BotDeleteFailureReason;
       /**
-       * The host's own sentence for an incomplete archive, a running chat or
-       * Tasks not yet archived.
+       * The host's own sentence for an incomplete archive, a running chat,
+       * Tasks not yet archived or a share it couldn't stop.
        */
       message: string | null;
     };
@@ -373,12 +481,19 @@ export interface BotSettingsView {
   archiveRetentionDays: number | null;
   autoArchiveDays: number | null;
   pluginSelections: ChatTabPluginSelections;
-  /**
-   * CAN-8702, CAN-8925: per kind, whether agents' proposals of that kind for
-   * this Bot apply without asking. Turned on only from a proposal card; Bot
-   * settings turn each off.
-   */
-  proposalAutoApply: Record<BotProposalStandingScope, boolean>;
+  /** CAN-10100: how many tasks the Bot runs at once, 1-3. */
+  workAtOnce: 1 | 2 | 3;
+  /** CAN-10151: the Bot's own mode, or `null` to use the default. */
+  botMode: BotMode | null;
+  /** CAN-10161: when the one-time Autopilot card first showed, or `null`. */
+  botModeIntroSeenAt: string | null;
+  /** CAN-10174: whether the Bot continues on its own after a usage limit. */
+  resumeAfterUsageLimits: boolean;
+}
+
+/** CAN-9953: the person's Always allow Bot changes, for every Bot. */
+export interface BotAlwaysAllowView {
+  enabled: boolean;
 }
 
 /** One part of a custom Bot's settings, saved on its own. */
@@ -395,13 +510,19 @@ export type BotSettingsSaveRequest =
       kind: 'plugins';
       pluginSelections: ChatTabPluginSelections;
     }
-  /** CAN-8702: Ask again. Turning it on is only the proposal card's. */
+  | { botId: string; kind: 'workAtOnce'; workAtOnce: 1 | 2 | 3 }
+  /** CAN-10151: `null` is "use default". */
+  | { botId: string; kind: 'botMode'; botMode: BotMode | null }
+  /** CAN-10161: records that the one-time Autopilot card showed. */
+  | { botId: string; kind: 'botModeIntroSeen' }
+  /** CAN-10174: Resume after usage limits. */
   | {
       botId: string;
-      kind: 'proposal_auto_apply';
-      scope: BotProposalStandingScope;
-      enabled: false;
-    };
+      kind: 'resumeAfterUsageLimits';
+      resumeAfterUsageLimits: boolean;
+    }
+  /** CAN-9953: Settings' Always allow Bot changes, for every Bot. */
+  | { kind: 'always_allow'; enabled: boolean };
 
 export type BotSettingsSaveResponse =
   | { kind: 'instructions'; revision: string }
@@ -411,13 +532,14 @@ export type BotSettingsSaveResponse =
       autoArchiveDays: number | null;
     }
   | { kind: 'plugins'; pluginSelections: ChatTabPluginSelections }
-  | {
-      kind: 'proposal_auto_apply';
-      scope: BotProposalStandingScope;
-      enabled: boolean;
-    }
+  | { kind: 'workAtOnce'; workAtOnce: 1 | 2 | 3 }
+  | { kind: 'botMode'; botMode: BotMode | null }
+  | { kind: 'resumeAfterUsageLimits'; resumeAfterUsageLimits: boolean }
+  /** CAN-10161: `recorded` only when this save stored the first time. */
+  | { kind: 'botModeIntroSeen'; botModeIntroSeenAt: string; recorded: boolean }
+  | { kind: 'always_allow'; enabled: boolean }
   /**
-   * CAN-9525: a retention or plugins save refused because the settings file
+   * CAN-9525: a retention, plugins or Work at once save refused because the settings file
    * couldn't be read (it may hold a share record). Nothing was written.
    */
   | { kind: 'refused'; reason: 'settings_unreadable' };
@@ -444,8 +566,23 @@ export interface BotsApi extends BotsEventsApi, BotShareApi {
   delete(request: BotDeleteRequest): Promise<BotDeleteResponse>;
   /** A custom Bot's instructions, retention and plugins. Rejects on failure. */
   loadSettings(request: { botId: string }): Promise<BotSettingsView>;
-  /** Saves one part of a custom Bot's settings. Rejects on failure. */
+  /** CAN-9953: whether Always allow Bot changes is on. Rejects on failure. */
+  loadAlwaysAllow(): Promise<BotAlwaysAllowView>;
+  /**
+   * Saves one part of a custom Bot's settings, or Always allow Bot changes.
+   * Rejects on failure.
+   */
   saveSettings(
     request: BotSettingsSaveRequest,
   ): Promise<BotSettingsSaveResponse>;
+  /**
+   * CAN-9946: asks this computer's small-tasks model for an avatar SVG for
+   * the description; the window's previous request is cancelled. Never
+   * remote. The SVG is untrusted: sanitize before drawing.
+   */
+  generateAvatar(
+    request: BotAvatarGenerateRequest,
+  ): Promise<BotAvatarGenerateResponse>;
+  /** Cancels the window's generation when its request id matches. */
+  cancelGenerateAvatar(request: { requestId: string }): Promise<void>;
 }

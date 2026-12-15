@@ -3,110 +3,74 @@ import { logMainProcessWarn } from '../lib/main-process-logging';
 import { isDeepStrictEqual } from 'node:util';
 import { normalizeShareablePluginRef } from '@canopy/execution-engine/plugin-refs';
 import { requireProviderForModel } from '@canopy/desktop-shared/types';
-import { isAgentDefaultBaseModel } from '@canopy/protocol/agents';
+import { BRAND } from '@canopy/brand/current';
+import {
+  normalizePinnedShareablePluginRef,
+  publicShareSnapshotApiPath,
+  type PinnedShareablePluginRef,
+  type PublicAgentShareSnapshot,
+} from '@canopy/protocol';
+import {
+  isAgentDefaultBaseModel,
+  serializeSharedAgentForHash,
+  validateSharedAgentDocument,
+} from '@canopy/protocol/agents';
+import {
+  SHARED_AGENT_READER_VERSION,
+  SHARED_AGENT_READER_VERSION_HEADER,
+} from '@canopy/protocol/canopy-core';
 import {
   emptyPluginSelections,
   normalizePluginSelections,
 } from '@canopy/execution-engine/lib/plugin-selections-normalization';
-import {
-  assertAgentContext,
-  assertAgentContextSnapshot,
-  listAgentLanes,
-  agentContextSnapshot,
-  agentResourceContextEnabled,
-} from './resource-lanes';
-import { BRAND } from '@canopy/brand/current';
 import type {
   AgentModelDefinition,
   SharedAgentDocument,
-  CreateSharedAgentRequest,
-  DeleteSharedAgentRequest,
   ListSharedAgentsRequest,
   ListSharedAgentsResponse,
   SharedAgentDetail,
-  SharedAgentPublicShareInfo,
-  UpdateSharedAgentRequest,
 } from '@canopy/execution-engine/types/agent-models';
 import {
   requestCanopyCloudBinary,
-  requestCanopyCloudJson,
-  requestCanopyCloudJsonConditional,
-  requestCanopyCloudNoContent,
   requestCanopyCloudPublicBinary,
   requestCanopyCloudPublicJson,
 } from '../canopy-cloud/client';
+import {
+  getDaemonAgentSharingRoute,
+  unwrapAgentSharingError,
+} from '../canopy-runtime/daemon-agent-sharing-route';
 import {
   withPackageVersionNegotiation,
   type PipelinePackageDownload,
 } from '../pipelines/canopy-server-client';
 
-const API_PREFIX = `/api/v1/${BRAND.web.apiNamespace}`;
 const PACKAGE_API_PREFIX = '/api/v1';
 
+/**
+ * Lists shared Agents via `core-daemon` (`core.agentSharing.list`, CAN-9909).
+ */
 export async function listSharedAgents(
   request: ListSharedAgentsRequest,
 ): Promise<ListSharedAgentsResponse> {
-  if (agentResourceContextEnabled()) {
-    return listAgentLanes(request, (lane, cursor, etag) => {
-      const query = sharedAgentQuery({ ...request, cursor });
-      query.set(
-        'shareScope',
-        lane.kind === 'personal' ? 'private' : 'organization',
-      );
-      if (lane.kind === 'organization')
-        query.set('organizationId', lane.organizationId);
-      return requestCanopyCloudJsonConditional<ListSharedAgentsResponse>(
-        `${API_PREFIX}/agents?${query.toString()}`,
-        { etag },
-      );
-    });
+  try {
+    return await getDaemonAgentSharingRoute().list(request);
+  } catch (error) {
+    unwrapAgentSharingError(error);
   }
-  const query = sharedAgentQuery(request);
-  const suffix = query.size > 0 ? `?${query.toString()}` : '';
-  return requestCanopyCloudJson<ListSharedAgentsResponse>(
-    `${API_PREFIX}/agents${suffix}`,
-  );
 }
 
-function sharedAgentQuery(request: ListSharedAgentsRequest): URLSearchParams {
-  const query = new URLSearchParams();
-  if (request.limit !== undefined) query.set('limit', String(request.limit));
-  if (request.cursor) query.set('cursor', request.cursor);
-  if (request.query) query.set('q', request.query);
-  if (request.createdBy) query.set('createdBy', request.createdBy);
-  return query;
-}
-
+/**
+ * Fetches one shared Agent detail via `core-daemon` (`core.agentSharing.get`, CAN-9909).
+ */
 export async function getSharedAgent(
   agentId: string,
 ): Promise<SharedAgentDetail> {
-  const snapshot = agentResourceContextEnabled()
-    ? await agentContextSnapshot()
-    : undefined;
-  const detail = await withPackageVersionNegotiation((headers) =>
-    requestCanopyCloudJson<SharedAgentDetail>(
-      `${API_PREFIX}/agents/${encodeURIComponent(agentId)}`,
-      { headers },
-    ),
-  );
-  if (snapshot !== undefined) {
-    await assertAgentContext({ owner: detail.owner });
-    await assertAgentContextSnapshot(snapshot);
+  try {
+    const result = await getDaemonAgentSharingRoute().get({ agentId });
+    return result.agent;
+  } catch (error) {
+    unwrapAgentSharingError(error);
   }
-  return detail;
-}
-
-export async function getAgentPackage(
-  agentId: string,
-  expectedPackageDigest: string,
-): Promise<PipelinePackageDownload> {
-  const query = new URLSearchParams({ expectedPackageDigest });
-  return withPackageVersionNegotiation((headers) =>
-    requestCanopyCloudJson<PipelinePackageDownload>(
-      `${PACKAGE_API_PREFIX}/agents/${encodeURIComponent(agentId)}/package?${query.toString()}`,
-      { headers },
-    ),
-  );
 }
 
 export async function getAgentPackageBlob(
@@ -138,6 +102,54 @@ export async function getPublicAgentPackage(
   );
 }
 
+/** The wording the shared-Agent import refuses a changed share with. */
+const PUBLIC_AGENT_CHANGED =
+  'The shared Agent changed. Refresh and review it before importing.';
+
+/** Only a GitHub plugin can carry a pin; skills and built-ins never do. */
+function mayBePinned(ref: SharedAgentDocument['plugins'][number]): boolean {
+  return (
+    (ref.type === 'plugin' || ref.type === 'claude_plugin') &&
+    ref.marketplace.type === 'github'
+  );
+}
+
+/**
+ * CAN-10044 rule P4: the plugin refs a public Agent import installs, with
+ * the pins the link names. The renderer only ever holds the unpinned
+ * document, so the link is read again here as a reader of pins, with no
+ * scoped fallback, and must still be the Agent the person reviewed (same
+ * hash, same unpinned bytes). Agents with no GitHub plugin skip the read.
+ */
+export async function pinnedPublicAgentPlugins(
+  externalId: string,
+  contentHash: string,
+  reviewed: SharedAgentDocument,
+): Promise<PinnedShareablePluginRef[]> {
+  if (!reviewed.plugins.some(mayBePinned)) return reviewed.plugins;
+  const snapshot = await requestCanopyCloudPublicJson<PublicAgentShareSnapshot>(
+    publicShareSnapshotApiPath(BRAND.web.apiNamespace, 'agent', externalId),
+    {
+      headers: {
+        [SHARED_AGENT_READER_VERSION_HEADER]: String(
+          SHARED_AGENT_READER_VERSION,
+        ),
+      },
+    },
+  );
+  const validation = validateSharedAgentDocument(snapshot.agent);
+  if (!validation.ok) throw new Error(validation.error);
+  if (
+    snapshot.contentHash !== contentHash ||
+    serializeSharedAgentForHash(validation.document) !==
+      serializeSharedAgentForHash(reviewed)
+  )
+    throw new Error(PUBLIC_AGENT_CHANGED);
+  return validation.document.plugins.map((ref) =>
+    normalizePinnedShareablePluginRef(ref),
+  );
+}
+
 export async function getPublicAgentPackageBlob(
   externalId: string,
   expectedPackageDigest: string,
@@ -152,43 +164,6 @@ export async function getPublicAgentPackageBlob(
       ),
     ),
   );
-}
-
-async function assertAgentShareDestination(
-  request: CreateSharedAgentRequest,
-): Promise<unknown> {
-  if (!agentResourceContextEnabled()) return;
-  // Defer the pipeline client and its resource-policy graph until sharing is enabled.
-  const { listSharedTeams } = await import('../pipelines/canopy-server-client');
-  const team =
-    request.shareScope === 'team'
-      ? (await listSharedTeams({ id: request.teamId })).data.find(
-          (row) => row.id === request.teamId,
-        )
-      : undefined;
-  const owner =
-    request.shareScope === 'organization'
-      ? { type: 'organization', id: request.organizationId, name: null }
-      : request.shareScope === 'team'
-        ? team
-          ? { ...team, type: 'team' }
-          : undefined
-        : { type: 'user', id: 'local', name: null };
-  await assertAgentContext({ owner });
-  return owner;
-}
-
-async function authorizedAgentSource(
-  id: string,
-  owner: unknown,
-): Promise<AgentModelDefinition> {
-  // Break the cycle: receipt authorization and the store depend on this client.
-  const { assertAgentShareOrigin } = await import('./agent-install-context');
-  const { getAgentModel } = await import('./agent-model-store');
-  const agent = await getAgentModel(id);
-  if (!agent) throw new Error('Agent not found');
-  await assertAgentShareOrigin(id, owner);
-  return agent;
 }
 
 async function authorizedAgentDocument(
@@ -290,113 +265,5 @@ export async function automationAgentPackageMatches(
     receipt.supportingFilesComplete !== false &&
     local.contentHash !== undefined &&
     receipt.localContentHash === local.contentHash
-  );
-}
-
-export async function createSharedAgent(
-  request: CreateSharedAgentRequest,
-): Promise<SharedAgentDetail> {
-  let agent = request.agent;
-  if (agentResourceContextEnabled()) {
-    const owner = await assertAgentShareDestination(request);
-    const source = await authorizedAgentSource(request.agent.id, owner);
-    agent = await authorizedAgentDocument(source, request.agent);
-  }
-  return requestCanopyCloudJson<SharedAgentDetail>(`${API_PREFIX}/agents`, {
-    method: 'POST',
-    body: JSON.stringify({
-      agent,
-      ...(request.shareScope ? { shareScope: request.shareScope } : {}),
-      ...(request.shareScope === 'team' && request.teamId
-        ? { teamId: request.teamId }
-        : {}),
-      ...(request.shareScope === 'organization' && request.organizationId
-        ? { organizationId: request.organizationId }
-        : {}),
-      ...(request.capabilityPackage !== undefined
-        ? { capabilityPackage: request.capabilityPackage }
-        : {}),
-      ...(request.committedPackageUploadId !== undefined
-        ? { committedPackageUploadId: request.committedPackageUploadId }
-        : {}),
-    }),
-  });
-}
-
-export async function updateSharedAgent(
-  request: UpdateSharedAgentRequest,
-): Promise<SharedAgentDetail> {
-  let agent = request.agent;
-  if (agentResourceContextEnabled()) {
-    const current = await getSharedAgent(request.agentId);
-    const owner = request.shareScope
-      ? await assertAgentShareDestination(request)
-      : current.owner;
-    const source = await authorizedAgentSource(request.agent.id, owner);
-    if (request.shareScope) {
-      // Break the cycle: receipt checks use this client for remote authorization.
-      const { assertAgentOwnerDestination } =
-        await import('./agent-install-context');
-      await assertAgentOwnerDestination(current.owner, owner);
-    }
-    agent = await authorizedAgentDocument(source, request.agent);
-  }
-  return requestCanopyCloudJson<SharedAgentDetail>(
-    `${API_PREFIX}/agents/${encodeURIComponent(request.agentId)}`,
-    {
-      method: 'PUT',
-      body: JSON.stringify({
-        agent,
-        ...(request.expectedContentHash
-          ? { expectedContentHash: request.expectedContentHash }
-          : {}),
-        ...(request.shareScope ? { shareScope: request.shareScope } : {}),
-        ...(request.shareScope === 'team' && request.teamId
-          ? { teamId: request.teamId }
-          : {}),
-        ...(request.shareScope === 'organization' && request.organizationId
-          ? { organizationId: request.organizationId }
-          : {}),
-        ...(request.capabilityPackage !== undefined
-          ? { capabilityPackage: request.capabilityPackage }
-          : {}),
-        ...(request.committedPackageUploadId !== undefined
-          ? { committedPackageUploadId: request.committedPackageUploadId }
-          : {}),
-        ...(request.revokePublicShare
-          ? { revokePublicShare: request.revokePublicShare }
-          : {}),
-      }),
-    },
-  );
-}
-
-export async function deleteSharedAgent(
-  request: DeleteSharedAgentRequest,
-): Promise<void> {
-  if (agentResourceContextEnabled()) await getSharedAgent(request.agentId);
-  await requestCanopyCloudNoContent(
-    `${API_PREFIX}/agents/${encodeURIComponent(request.agentId)}`,
-    { method: 'DELETE' },
-  );
-}
-
-export async function publishAgentPublicShare(
-  agentId: string,
-): Promise<SharedAgentPublicShareInfo> {
-  if (agentResourceContextEnabled()) await getSharedAgent(agentId);
-  const response = await requestCanopyCloudJson<{
-    publicShare: SharedAgentPublicShareInfo;
-  }>(`${API_PREFIX}/agents/${encodeURIComponent(agentId)}/public-share`, {
-    method: 'POST',
-  });
-  return response.publicShare;
-}
-
-export async function revokeAgentPublicShare(agentId: string): Promise<void> {
-  if (agentResourceContextEnabled()) await getSharedAgent(agentId);
-  await requestCanopyCloudNoContent(
-    `${API_PREFIX}/agents/${encodeURIComponent(agentId)}/public-share`,
-    { method: 'DELETE' },
   );
 }

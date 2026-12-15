@@ -17,7 +17,6 @@ import {
   useRef,
   useState,
 } from 'react';
-import { ProviderAuthPanel } from '@/components/auth/ProviderAuthPanel';
 import { ProviderSignInRow } from '@canopy/ui-app/harness-setup';
 import { useCloudAccountAvailable } from '@/lib/cloud-account';
 import {
@@ -35,20 +34,23 @@ import {
 import { ProviderDialog, ProviderDialogRow } from './ProviderDialogRow';
 import { useSettingsRowDialog } from './useSettingsRowDialog';
 import {
+  gatewayReadinessId,
   useGatewayKeyReadiness,
   useOfferedProviders,
 } from './useProviderConnections';
+import { useMultipleAiGateways } from '@/hooks/useMultipleAiGateways';
 import { GrokUnifyRow } from './GrokUnifyRow';
 import { ProviderCarryoverNote } from './ProviderCarryoverNote';
 import { CanopyCloudAccountSection } from './CanopyCloudAccountSection';
 import { ModelGatewayCredentialSection } from './ModelGatewayCredentialSection';
 import {
   orderGatewaysForContext,
+  useOrgModelGatewayList,
   useOrgModelGateways,
   usePersonalModelGateway,
+  usePersonalModelGatewayList,
 } from '@/hooks/useOrgModelGateway';
 import { useSidebarScopingContext } from '@/components/sidebar/useSidebarScopingContext';
-import { LinearKeyRow } from './LinearKeyRow';
 import { useHostedSettingsAvailable } from './hosted/hosted-settings-availability';
 import { ClaudeProviderCard } from './ClaudeTab';
 import { CodexProviderCard } from './CodexTab';
@@ -178,57 +180,75 @@ function useGatewayEntries(
   // Org gateways are delivered by the cloud account read, and the key rows
   // sit with the providers: the policy arrives and the field to satisfy it is
   // right there.
-  const orgGateways = useOrgModelGateways();
+  const multiple = useMultipleAiGateways();
+  const orgGatewayDefaults = useOrgModelGateways();
+  const orgGatewayList = useOrgModelGatewayList();
   const personalGateway = usePersonalModelGateway();
+  const personalGatewayList = usePersonalModelGatewayList();
   const scopingContext = useSidebarScopingContext();
   const selectedOrganizationId =
     scopingContext?.kind === 'organization'
       ? scopingContext.organizationId
       : undefined;
+  // With gateway lists (CAN-10012), one row per gateway in settings order,
+  // the default first; otherwise one per owner, as before.
+  const personalGateways = multiple
+    ? personalGatewayList
+    : personalGateway
+      ? [personalGateway]
+      : [];
+  const orgGateways = multiple ? orgGatewayList : orgGatewayDefaults;
   const gateways = useMemo(
     () => [
-      // Your own AI gateway leads: it is the gateway you set up.
-      ...(personalGateway ? [personalGateway] : []),
+      // Your own AI gateways lead: they are the gateways you set up.
+      ...personalGateways,
       ...orderGatewaysForContext(orgGateways ?? [], selectedOrganizationId),
     ],
-    [orgGateways, personalGateway, selectedOrganizationId],
+    [orgGateways, personalGateways, selectedOrganizationId],
   );
   const ready = useGatewayKeyReadiness(gateways);
+  const addRow: ProviderEntry = {
+    id: 'gateway-setup',
+    connected: false,
+    row: (
+      <SettingsButtonRow
+        key="gateway-setup"
+        trailing="add"
+        data-testid="settings-ai-gateway-setup"
+        aria-haspopup="dialog"
+        onClick={onSetUp}
+        label={
+          <SettingsMarkLabel
+            mark={<Network size="md" className="shrink-0 fg-primary" />}
+            title="AI gateway"
+            subtitle={
+              multiple && personalGateways.length > 0
+                ? 'Add another gateway, such as OpenRouter or LiteLLM.'
+                : 'Use models through your own gateway.'
+            }
+          />
+        }
+      />
+    ),
+  };
   if (gateways.length > 0)
-    return gateways.map((gateway) => ({
-      id: `gateway:${gateway.organizationId}`,
-      connected: ready[gateway.organizationId],
-      row: (
-        <ModelGatewayCredentialSection
-          key={gateway.organizationId}
-          gateway={gateway}
-          personal={gateway === personalGateway}
-        />
-      ),
-    }));
+    return [
+      ...gateways.map((gateway) => ({
+        id: `gateway:${gatewayReadinessId(gateway)}`,
+        connected: ready[gatewayReadinessId(gateway)],
+        row: (
+          <ModelGatewayCredentialSection
+            key={gatewayReadinessId(gateway)}
+            gateway={gateway}
+            personal={personalGateways.includes(gateway)}
+          />
+        ),
+      })),
+      // Another gateway can join your own wherever setup is available.
+      ...(multiple && hostedSettingsAvailable ? [addRow] : []),
+    ];
   if (!hostedSettingsAvailable) return [];
-  return [
-    {
-      id: 'gateway-setup',
-      connected: false,
-      row: (
-        <SettingsButtonRow
-          key="gateway-setup"
-          trailing="add"
-          data-testid="settings-ai-gateway-setup"
-          aria-haspopup="dialog"
-          onClick={onSetUp}
-          label={
-            <SettingsMarkLabel
-              mark={<Network size="md" className="shrink-0 fg-primary" />}
-              title="AI gateway"
-              subtitle="Use models through your own gateway."
-            />
-          }
-        />
-      ),
-    },
-  ];
+  return [addRow];
 }
 
 /**
@@ -488,8 +508,8 @@ function ProvidersLoading({ rows }: { readonly rows: number }): JSX.Element {
  * the deadline adds its row later, eased in. A row moves when its own
  * connect or disconnect has finished.
  * Without hosted account settings (a local-only build, the remote window)
- * the cloud account, GitHub and Linear rows follow, since no other page
- * shows them there.
+ * the cloud account row follows, since no other page shows it there. GitHub
+ * is on Git and Linear on its own tab in every layout.
  */
 export function AccountTab(): JSX.Element {
   const hostedSettingsAvailable = useHostedSettingsAvailable();
@@ -567,14 +587,6 @@ export function AccountTab(): JSX.Element {
         <SettingsSection title="Account">
           <SettingsGroup>
             <CanopyCloudAccountSection />
-          </SettingsGroup>
-        </SettingsSection>
-      )}
-      {!hostedSettingsAvailable && (
-        <SettingsSection title="Connections">
-          <SettingsGroup>
-            <ProviderAuthPanel provider="github" layout="row" />
-            <LinearKeyRow />
           </SettingsGroup>
         </SettingsSection>
       )}

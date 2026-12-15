@@ -2,11 +2,9 @@ import {
   CoreWorkspaceRepositorySchema,
   CoreWorkspaceUpdateResultSchema,
   type CanopyCallerDescriptor,
-  type CanopyJsonValue,
   type CoreWorkspaceRepository,
-  type CoreWorkspaceUpdateResult,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type {
   CoreWorkspaceMetadataCall,
   CoreWorkspaceMetadataHost,
@@ -18,23 +16,22 @@ import type {
 } from '@canopy/core-runtime/node/w5/workspace-metadata/ports';
 import type { WorkspaceMetadataPatch as CoreWorkspaceMetadataPatch } from '@canopy/core-runtime/node/w5/workspace-metadata/metadata';
 import type { ScriptHookSettingsSource } from '@canopy/core-runtime/node/w5/workspace-metadata/settings';
-import { isActivitySectionId } from '@canopy/desktop-shared/constants/activity';
-import type { ActivitySectionId } from '@canopy/desktop-shared/types';
-import { readDecidedCoreWorkspace } from '../canopy-runtime/core-workspace-adapter';
 import {
+  forwardedMetadataSave,
   runWorkspaceMetadataProjection,
   takeWorkspaceMetadataProjection,
   WorkspaceMetadataProjectionAnswered,
 } from '../canopy-runtime/workspace-metadata-dispatch';
+import {
+  forwardedIdempotencyKey,
+  sendWorkspaceReorder,
+  sendWorkspaceUpdate,
+} from './daemon-workspace-metadata-route';
+import { recordWorkspaceCrudTelemetry } from './desktop-telemetry';
 import { sanitizeRemoteUrl } from './plan-share-repos';
 import { getWorkspaceIndexRepository } from './sidebar-items';
 import { w5UnreadableMessage } from './w5-file-store';
 import { desktopW5WireCommandHost } from './w5-workspace-command-host';
-import {
-  createDesktopWorkspaceMetadataCommands,
-  WorkspaceMetadataRefusedError,
-  type WorkspaceMetadataPatch,
-} from './workspace-metadata';
 import {
   readWorkspaceConfigDetailed,
   WorkspaceConfigUnreadableError,
@@ -129,69 +126,20 @@ function refuseOrganizationOwned(
     );
 }
 
-function activitySectionOrder(
-  order: readonly string[],
-): readonly ActivitySectionId[] {
-  const sections = order.filter(isActivitySectionId);
-  if (sections.length !== order.length)
-    throw new WorkspaceMetadataRefusedError(
-      'invalid-patch',
-      'Invalid activity section order.',
-    );
-  return sections;
-}
-
-function desktopPatch(
-  patch: CoreWorkspaceMetadataPatch<string>,
-): WorkspaceMetadataPatch {
-  const { activitySectionOrder: order, ...fields } = patch;
-  return order === undefined
-    ? fields
-    : { ...fields, activitySectionOrder: activitySectionOrder(order) };
-}
-
-function resultUnavailable(): CanopyOperationError {
-  return new CanopyOperationError({
-    kind: 'capability_unavailable',
-    message:
-      "This project's details can't be returned here, so nothing was changed.",
-    details: { reason: 'result-unavailable' },
-    retry: { kind: 'never' },
-  });
-}
-
 /**
- * The workspace as the decision leaves it, read inside its scope before the
- * commit. A workspace the result cannot carry (a stored name over 256
- * characters) or a failed read refuses there, so the key is released and no
- * committed change goes unanswered.
+ * The wire form of a typed patch: a stored start page change as the wire
+ * names it (`inherit`, a page, or `null`).
  */
-async function decidedWorkspace(workspaceId: string): Promise<CanopyJsonValue> {
-  try {
-    return await currentWorkspace(workspaceId);
-  } catch (error) {
-    if (error instanceof CanopyOperationError) throw error;
-    throw new CanopyOperationError(
-      {
-        kind: 'unavailable',
-        message:
-          "This project's details couldn't be read, so nothing was changed. Try again.",
-        retry: { kind: 'same_idempotency_key' },
-      },
-      error,
-    );
-  }
-}
-
-/** The workspace's #3 result as stored now. */
-async function currentWorkspace(
-  workspaceId: string,
-): Promise<CoreWorkspaceUpdateResult> {
-  const result = CoreWorkspaceUpdateResultSchema.safeParse(
-    await readDecidedCoreWorkspace(workspaceId),
-  );
-  if (!result.success) throw resultUnavailable();
-  return result.data;
+function wirePatch(
+  patch: CoreWorkspaceMetadataPatch<string>,
+): Record<string, unknown> {
+  const { startPage, ...fields } = patch;
+  if (startPage === undefined) return fields;
+  return {
+    ...fields,
+    startPage:
+      startPage.kind === 'inherit' ? { kind: 'inherit' } : startPage.startPage,
+  };
 }
 
 /** A stored repository without its path; an unsanitizable URL is omitted. */
@@ -226,53 +174,70 @@ function wireHost<Source extends string>(
 }
 
 export const desktopWorkspaceMetadataHost: CoreWorkspaceMetadataHost = {
+  // #3 and #4 are decided only by the daemon (CAN-9912 C1): a wire caller
+  // (the renderer relay, an agent) the dispatcher admitted with
+  // `core.workspace.write` is forwarded on main's session with its own key,
+  // scoped to its principal. Only the Cowork save's projection of its name,
+  // color and Always show still runs its own host request here.
   async update(input, call) {
     const projection = takeWorkspaceMetadataProjection('core.workspace.update');
     if (projection) {
       await runWorkspaceMetadataProjection(projection);
       throw new WorkspaceMetadataProjectionAnswered();
     }
-    const commands = createDesktopWorkspaceMetadataCommands(
-      wireHost(call, () => admitWorkspace(input.workspaceId, 'not-found')),
-      decidedWorkspace,
+    const send = (): Promise<unknown> =>
+      sendWorkspaceUpdate({
+        readResult: true,
+        workspaceId: input.workspaceId,
+        patch: wirePatch(input.patch),
+        ...(input.expectedRevision !== undefined && {
+          expectedRevision: input.expectedRevision,
+        }),
+        idempotencyKey: forwardedIdempotencyKey(
+          call.caller,
+          call.idempotencyKey,
+        ),
+      });
+    const result = await forwardedMetadataSave(
+      [{ kind: 'index' }, { kind: 'manifest', workspaceId: input.workspaceId }],
+      send,
     );
-    const outcome = await commands.update({
-      workspaceId: input.workspaceId,
-      patch: desktopPatch(input.patch),
-      source: 'desktop_canopy_client',
-      ...(input.expectedRevision !== undefined && {
-        expectedRevision: input.expectedRevision,
-      }),
-      idempotencyKey: call.idempotencyKey,
-    });
-    // Version 1 receipts (the qualification port's) saved no workspace.
-    return outcome.workspace === undefined
-      ? currentWorkspace(input.workspaceId)
-      : CoreWorkspaceUpdateResultSchema.parse(outcome.workspace);
+    // The daemon has no desktop telemetry: main records a rename or recolor.
+    if (input.patch.name !== undefined || input.patch.color !== undefined)
+      recordWorkspaceCrudTelemetry({
+        action: 'update',
+        workspaceId: input.workspaceId,
+        source: 'desktop_canopy_client',
+      });
+    // The daemon's decided result, exactly as its receipt stored it, so a
+    // same-key replay answers the original decision (A13). It carries no
+    // canopy.json source overlay; core.workspace.get applies that.
+    return CoreWorkspaceUpdateResultSchema.parse(result);
   },
   async reorder(input, call) {
-    const projection = takeWorkspaceMetadataProjection(
-      'core.workspace.reorder',
-    );
-    if (projection) {
-      await runWorkspaceMetadataProjection(projection);
-      return;
-    }
-    const commands = createDesktopWorkspaceMetadataCommands(
-      wireHost(call, async () => {
-        await admitWorkspace(input.activeWorkspaceId, 'not-found');
-        await admitWorkspace(input.overWorkspaceId, 'not-found');
+    // Main's runtime advertises only revision 1; the whole order is the
+    // daemon's own (revision 2), reached through main's routed IPC save.
+    if ('workspaceOrder' in input)
+      throw new CanopyOperationError({
+        kind: 'capability_unavailable',
+        message: "This host doesn't take a whole workspace order.",
+        details: { unsupported: ['workspaceOrder'] },
+        retry: { kind: 'never' },
+      });
+    await forwardedMetadataSave([{ kind: 'index' }], () =>
+      sendWorkspaceReorder({
+        visibleWorkspaceIds: [...input.visibleWorkspaceIds],
+        activeWorkspaceId: input.activeWorkspaceId,
+        overWorkspaceId: input.overWorkspaceId,
+        ...(input.expectedRevision !== undefined && {
+          expectedRevision: input.expectedRevision,
+        }),
+        idempotencyKey: forwardedIdempotencyKey(
+          call.caller,
+          call.idempotencyKey,
+        ),
       }),
     );
-    await commands.reorder({
-      visibleWorkspaceIds: input.visibleWorkspaceIds,
-      activeWorkspaceId: input.activeWorkspaceId,
-      overWorkspaceId: input.overWorkspaceId,
-      ...(input.expectedRevision !== undefined && {
-        expectedRevision: input.expectedRevision,
-      }),
-      idempotencyKey: call.idempotencyKey,
-    });
   },
   async updateScripts(input, call) {
     await createDesktopWorkspaceSettingsCommands(
@@ -321,7 +286,13 @@ export const desktopWorkspaceMetadataHost: CoreWorkspaceMetadataHost = {
       privateMemory: outcome.privateMemory,
     };
   },
-  async addRepository() {
+  async addRepository(input) {
+    // Only the daemon accepts a host-reserved repository path from main's peer.
+    if (input.repositorySelectionPath !== undefined)
+      throw new WorkspaceRepositoryRefusedError(
+        'invalid-request',
+        'A host path cannot be supplied directly on this host.',
+      );
     const projection = takeWorkspaceMetadataProjection(
       'core.workspace.repository.add',
     );

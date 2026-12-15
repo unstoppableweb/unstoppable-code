@@ -1,7 +1,10 @@
 import type { IpcRendererEvent } from 'electron';
 import { ipcRenderer } from '../ipc-router';
 import { PLUGINS_CHANNELS } from '@canopy/desktop-shared/constants/plugin-channels';
-import type { ItemHarnessInstalls } from '@canopy/protocol/plugins';
+import type {
+  ItemHarnessInstalls,
+  ShareablePluginRef,
+} from '@canopy/protocol/plugins';
 import type {
   InstallBuiltInPluginRequest,
   MarketplaceOperationProgress,
@@ -24,8 +27,12 @@ export function createPluginsAPI(): PluginsAPI {
       ipcRenderer.invoke(PLUGINS_CHANNELS.LOAD_CACHE_ONLY),
     refreshMarketplaces: (providerUpdates?: 'always' | 'if-stale') =>
       ipcRenderer.invoke(PLUGINS_CHANNELS.REFRESH, providerUpdates),
-    addMarketplace: (repo: string) =>
-      ipcRenderer.invoke(PLUGINS_CHANNELS.ADD, repo),
+    addMarketplace: (repo: string, fromShare?: ShareablePluginRef) =>
+      ipcRenderer.invoke(
+        PLUGINS_CHANNELS.ADD,
+        repo,
+        ...(fromShare === undefined ? [] : [fromShare]),
+      ),
     updateMarketplace: (id: string) =>
       ipcRenderer.invoke(PLUGINS_CHANNELS.UPDATE, id),
     removeMarketplace: (id: string, options?: RemoveMarketplaceOptions) =>
@@ -46,24 +53,36 @@ export function createPluginsAPI(): PluginsAPI {
     previewManifest: (
       marketplaceId: string,
       pluginName: string,
-      options?: { readonly retry?: boolean },
+      options?: { readonly retry?: boolean; readonly revision?: string },
     ) =>
       ipcRenderer.invoke(
         PLUGINS_CHANNELS.PREVIEW_MANIFEST,
         marketplaceId,
         pluginName,
-        ...(options?.retry ? [{ retry: true }] : []),
+        ...(options?.retry || options?.revision !== undefined
+          ? [
+              {
+                ...(options.retry ? { retry: true } : {}),
+                ...(options.revision !== undefined
+                  ? { revision: options.revision }
+                  : {}),
+              },
+            ]
+          : []),
       ),
     installPlugin: (
       marketplaceId: string,
       pluginName: string,
       sourceUrl: string,
+      fromShare?: ShareablePluginRef,
     ) =>
       ipcRenderer.invoke(
         PLUGINS_CHANNELS.INSTALL_PLUGIN,
         marketplaceId,
         pluginName,
         sourceUrl,
+        // After the Remote Control refresh token, which a window never sends.
+        ...(fromShare === undefined ? [] : [undefined, fromShare]),
       ),
     prepareCodexCompatibilityPlugin: (
       marketplaceId: string,

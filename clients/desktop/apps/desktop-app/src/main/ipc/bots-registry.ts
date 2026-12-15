@@ -35,12 +35,17 @@
  * step's raw error can name a host path, so the sentence and progress steps
  * carry a fixed reason for it instead (`remoteBotArchiveStep`); the raw error
  * stays in the host log.
+ *
+ * Image avatars (CAN-9943): a deployed controller's Bot record schema knows
+ * no `image` glyph and refuses the whole reply that carries one, so these
+ * channels send an image Bot with the default mark (`remoteBotRecord`).
+ * Showing images over Remote Control needs a controller capability first.
  */
 import type { IpcMainInvokeEvent } from 'electron';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
-import type { BotListResult } from '@canopy/protocol/canopy-core';
+import type { BotListResult, BotRecord } from '@canopy/protocol/canopy-core';
 import {
   BOT_GRANTS,
   BotOperationErrorDetailsSchema,
@@ -57,12 +62,14 @@ import {
 } from '../bots/archive';
 import { captureLocalBotEffectAdmission } from '../bots/bot-effect-admission';
 import { isArchiveRecoveryReviewer } from '../canopy-runtime/archive-recovery-reviewer';
+import { BOT_ARCHIVE_SHARE_REFUSALS } from '../canopy-runtime/core-bots-adapter';
 import { isBotsExperimentEnabled } from '../bots/gate';
 import {
   forwardBotRegistryChanges,
   onBotMonitorsWritten,
+  onBotUpdatesChanged,
 } from '../bots/registry-change-events';
-import { onBotRegistryCommitted } from '../bots/registry-store';
+import { subscribeDaemonBotEvents } from '../lib/daemon-bots-route';
 import { sendToAllWindows } from '../lib/window-send';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
@@ -70,6 +77,16 @@ import type { DesktopIpcCallerResolver } from './file-tree';
 import { registerIpcHandler } from './register';
 
 const BOTS_READ_GRANT = BOT_GRANTS.read;
+
+/**
+ * A Bot record as Remote Control sends it: an image glyph becomes the
+ * default mark, which every deployed controller reads (CAN-9943).
+ */
+function remoteBotRecord(bot: BotRecord): BotRecord {
+  return bot.glyph.kind === 'image'
+    ? { ...bot, glyph: { kind: 'default' } }
+    : bot;
+}
 
 /** The visible Bots, read with the Bots read grant only. */
 export async function readBotRegistryForIpc(
@@ -89,7 +106,7 @@ export async function readBotRegistryForIpc(
     const custom = listed.bots.filter(
       (bot) => bot.kind === 'custom' && bot.archive?.state !== 'archived',
     );
-    if (custom.length === 0) return listed;
+    if (custom.length === 0) return { bots: listed.bots.map(remoteBotRecord) };
     // Break the IPC -> provisioning -> chat-state dependency cycle.
     const { ensureBotPrimaryReady } =
       await import('../bots/primary-provisioning');
@@ -117,12 +134,14 @@ export async function readBotRegistryForIpc(
       ? await list()
       : listed;
     return {
-      bots: current.bots.filter(
-        (bot) =>
-          bot.kind !== 'custom' ||
-          bot.archive?.state === 'archived' ||
-          (bot.primaryChatId !== null && !unready.has(bot.botId)),
-      ),
+      bots: current.bots
+        .filter(
+          (bot) =>
+            bot.kind !== 'custom' ||
+            bot.archive?.state === 'archived' ||
+            (bot.primaryChatId !== null && !unready.has(bot.botId)),
+        )
+        .map(remoteBotRecord),
     };
   } catch (error) {
     // IPC carries a message only; the typed payload stays on this side.
@@ -167,6 +186,20 @@ function botArchiveRefusal(error: unknown): RemoteBotArchiveReply {
     });
     return UNAVAILABLE_REPLY;
   }
+  // CAN-9988: an archive whose share couldn't be stopped, in the same fixed
+  // words this computer shows.
+  const shareReason =
+    error.payload.code === 'core.bots.sharingNotStopped'
+      ? 'sharing_not_stopped'
+      : error.payload.code === 'core.bots.shareUnconfirmed'
+        ? 'share_unconfirmed'
+        : null;
+  if (shareReason !== null)
+    return {
+      ok: false,
+      reason: shareReason,
+      message: BOT_ARCHIVE_SHARE_REFUSALS[shareReason],
+    };
   const details = BotOperationErrorDetailsSchema.safeParse(
     error.payload.details,
   );
@@ -211,7 +244,7 @@ export async function writeBotArchiveForIpc(
       method === 'core.bots.archive'
         ? await dispatcher.instruction(method, params.data, { caller })
         : await dispatcher.instruction(method, params.data, { caller });
-    return { ok: true, bot };
+    return { ok: true, bot: remoteBotRecord(bot) };
   } catch (error) {
     return botArchiveRefusal(error);
   }
@@ -251,11 +284,13 @@ export function registerBotRegistryHandlers(
 ): void {
   stopChangeEvents?.();
   stopChangeEvents = forwardBotRegistryChanges({
-    // Registry commits, and Bot monitor starts and stops (BOTS-21).
+    // Registry commits, Bot monitor starts and stops (BOTS-21), and shared
+    // copies' update states (CAN-9529).
     onCommitted: (listener): (() => void) => {
       const stops = [
-        onBotRegistryCommitted(listener),
+        subscribeDaemonBotEvents(() => listener()),
         onBotMonitorsWritten(listener),
+        onBotUpdatesChanged(listener),
       ];
       return (): void => {
         for (const stop of stops) stop();

@@ -2,6 +2,7 @@ import { installRoutedW5GoldenStore } from '../lib/__tests__/fixtures/w5-routed-
 // CAN-8357: repair adds a recorded row's shared checkout where readers look.
 import { execFileSync } from 'node:child_process';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -33,10 +34,14 @@ jest.mock('../lib/workspace-worktree-runtime', () => ({
   startWorkspaceRepoSetupAndDiscovery: jest.fn(),
   resolveWorkspaceWorktreeBranchName: jest.fn(() => Promise.resolve('task')),
 }));
-jest.mock('../lib/workspace-reference-repo-poller', () => ({
+// CAN-9912: the reference repository owner is the daemon's; main's client
+// sends nothing here.
+jest.mock('../lib/workspace-reference-repo', () => ({
+  ...jest.requireActual<Record<string, unknown>>(
+    '../lib/workspace-reference-repo',
+  ),
   requestRefresh: jest.fn(),
-  startPolling: jest.fn(),
-  stopPolling: jest.fn(),
+  startReferenceRepoStatusEvents: jest.fn(),
 }));
 // Repair starts provider discovery in the background; no assertion reads it.
 jest.mock('../ipc/worktree-discovery', () => ({
@@ -59,6 +64,7 @@ import {
   resetWorkspaceRegistry,
 } from '../lib/workspace-registry';
 import { validateWorktreeHealth } from '../lib/worktree-health';
+import * as decisionPort from '../lib/worktree-record-decision-port';
 import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
 
 // The grants every desktop IPC caller carries (desktop-ipc-caller.ts).
@@ -238,6 +244,10 @@ beforeAll(async () => {
   });
   registerIndex();
   closeW5Store = await installRoutedW5GoldenStore();
+});
+// Repair and add queue detached work (diff stats); drain it so each row starts clean.
+afterEach(async () => {
+  await settleDetachedWork();
 });
 afterAll(async () => {
   await closeW5Store?.();
@@ -457,4 +467,352 @@ it("repairs a row with no record at the member's own folder", async () => {
   expect(memberFolders('no-record')).toEqual(['b']);
   expect(await validateWorktreeHealth('no-record', UUID)).toBeNull();
   expect(await resolved('no-record', 'b')).toEqual([ownFolder, ownFolder]);
+});
+
+describe('repair and add-repository keep the recorded checkout repository true (CAN-9520)', () => {
+  const restores: (() => void)[] = [];
+  afterEach(() => {
+    while (restores.length) restores.pop()?.();
+  });
+
+  interface Recorded {
+    a: string;
+    b: string;
+    member: string;
+    checkout: string;
+  }
+
+  /**
+   * A row whose create recorded member `m` from repository `a`: completed with
+   * its checkout made, or retained at the source-root repair before it.
+   */
+  function seedRecorded(
+    ws: string,
+    state: 'complete' | 'recovery-required',
+    record = true,
+    recordedA?: (a: string) => string,
+  ): Recorded {
+    workspaceIds.push(ws);
+    registerIndex();
+    const source = repo(`${ws}-source`, true);
+    const a = repo(`${ws}-a`, false);
+    const b = repo(`${ws}-b`, false);
+    json(join(data, 'workspaces', ws, 'workspace.json'), {
+      version: 1,
+      type: 'multi-repo',
+      sourceRepoPath: source,
+      repos: [{ id: 'm', name: 'm', repoPath: a }],
+    });
+    const checkout = join(data, 'workspaces', ws, 'worktrees', 'task');
+    const member = join(checkout, 'repos', 'm');
+    const complete = state === 'complete';
+    json(join(data, 'workspaces', ws, 'worktrees.json'), {
+      version: 2,
+      worktrees: [
+        {
+          uuid: UUID,
+          displayName: 'task',
+          branchName: 'task',
+          createdAt: '2026-12-01T00:00:00.000Z',
+          setupPhase: complete ? 'git-ready' : 'git-pending',
+          ...(record
+            ? {
+                creation: {
+                  operationId: 'op-1',
+                  state,
+                  phase: complete ? 'git-ready' : 'source-root-repair',
+                  checkouts: [
+                    { repositoryPath: source, checkoutPath: checkout },
+                    {
+                      repositoryPath: recordedA ? recordedA(a) : a,
+                      checkoutPath: member,
+                    },
+                  ],
+                },
+              }
+            : {}),
+        },
+      ],
+    });
+    git(source, ['worktree', 'add', '-qb', 'task', checkout]);
+    if (complete) git(a, ['worktree', 'add', '-qb', 'task', member]);
+    return { a, b, member, checkout };
+  }
+
+  /** Settings now point member `m` at `repoPath`. */
+  function moveMember(ws: string, repoPath: string): void {
+    const path = join(data, 'workspaces', ws, 'workspace.json');
+    json(path, {
+      ...(JSON.parse(readFileSync(path, 'utf8')) as object),
+      repos: [{ id: 'm', name: 'm', repoPath }],
+    });
+  }
+
+  function deleteMemberFolder({ a, member }: Recorded): void {
+    rmSync(member, { recursive: true, force: true });
+    git(a, ['worktree', 'prune']);
+  }
+
+  function rowOf(ws: string): {
+    creation?: {
+      checkouts: { repositoryPath: string; checkoutPath: string }[];
+    };
+  } {
+    return (
+      (
+        JSON.parse(
+          readFileSync(join(data, 'workspaces', ws, 'worktrees.json'), 'utf8'),
+        ) as {
+          worktrees: {
+            creation?: {
+              checkouts: { repositoryPath: string; checkoutPath: string }[];
+            };
+          }[];
+        }
+      ).worktrees[0] ?? {}
+    );
+  }
+
+  function recordedRepository(
+    ws: string,
+    checkoutPath: string,
+  ): string | undefined {
+    return rowOf(ws).creation?.checkouts.find(
+      (entry) => entry.checkoutPath === checkoutPath,
+    )?.repositoryPath;
+  }
+
+  function commonDir(path: string): string {
+    return realpathSync(
+      git(path, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
+    );
+  }
+
+  function addRepository(ws: string): Promise<unknown> {
+    const handler = mockHandlers.get(IPC_CHANNELS.workspaceAddRepoToWorktree);
+    if (!handler) throw new Error('missing handler');
+    return handler({}, { workspaceId: ws, worktreeId: UUID, repoId: 'm' });
+  }
+
+  /** Record decisions report the row as another incarnation; others apply. */
+  function refuseRecordDecisions(): void {
+    const apply = decisionPort.applyWorktreeRowDecision;
+    const spy = jest
+      .spyOn(decisionPort, 'applyWorktreeRowDecision')
+      .mockImplementation((target, decision) =>
+        decision.kind === 'recovery.record-checkout-repository'
+          ? Promise.resolve({ status: 'not-found', worktree: null })
+          : apply(target, decision),
+      );
+    restores.push(() => spy.mockRestore());
+  }
+
+  const TYPED_NOT_FOUND = {
+    name: 'WorktreeCheckoutRecordError',
+    reason: 'not-found',
+  };
+
+  it('records the repository a repair made the member checkout from after a Settings change', async () => {
+    const seeded = seedRecorded('moved-repair', 'complete');
+    moveMember('moved-repair', seeded.b);
+    deleteMemberFolder(seeded);
+    await repair('moved-repair');
+    expect(recordedRepository('moved-repair', seeded.member)).toBe(seeded.b);
+    expect(commonDir(seeded.member)).toBe(commonDir(seeded.b));
+    expect(recordedRepository('moved-repair', seeded.checkout)).toBe(
+      join(root, 'moved-repair-source'),
+    );
+  });
+
+  it('records the repository add-repository made the checkout from after a Settings change', async () => {
+    const seeded = seedRecorded('moved-add', 'complete');
+    deleteMemberFolder(seeded);
+    moveMember('moved-add', seeded.b);
+    await addRepository('moved-add');
+    expect(recordedRepository('moved-add', seeded.member)).toBe(seeded.b);
+    expect(commonDir(seeded.member)).toBe(commonDir(seeded.b));
+  });
+
+  it('records the new repository before completing a retained source-root repair', async () => {
+    const seeded = seedRecorded('moved-retained', 'recovery-required');
+    moveMember('moved-retained', seeded.b);
+    await repair('moved-retained');
+    expect(recordedRepository('moved-retained', seeded.member)).toBe(seeded.b);
+    expect(savedRow('moved-retained')).toEqual(READY);
+  });
+
+  it('leaves a retained creation incomplete when its record write is refused', async () => {
+    const seeded = seedRecorded('refused-retained', 'recovery-required');
+    moveMember('refused-retained', seeded.b);
+    refuseRecordDecisions();
+    await expect(repair('refused-retained')).rejects.toMatchObject(
+      TYPED_NOT_FOUND,
+    );
+    expect(savedRow('refused-retained')).not.toEqual(READY);
+    expect(recordedRepository('refused-retained', seeded.member)).toBe(
+      seeded.a,
+    );
+  });
+
+  it('writes nothing when the record already names the repository', async () => {
+    const seeded = seedRecorded(
+      'same-repository',
+      'complete',
+      true,
+      (a) => `${a}/`,
+    );
+    deleteMemberFolder(seeded);
+    await repair('same-repository');
+    expect(recordedRepository('same-repository', seeded.member)).toBe(
+      `${seeded.a}/`,
+    );
+  });
+
+  it('adds no record to a row that has none', async () => {
+    const seeded = seedRecorded('unrecorded', 'complete', false);
+    moveMember('unrecorded', seeded.b);
+    deleteMemberFolder(seeded);
+    await repair('unrecorded');
+    expect(rowOf('unrecorded').creation).toBeUndefined();
+  });
+
+  it('refuses, as on develop, an unrepaired checkout from the old repository and keeps its record', async () => {
+    const seeded = seedRecorded('unrepaired', 'complete');
+    moveMember('unrepaired', seeded.b);
+    await expect(repair('unrepaired')).rejects.toThrow(
+      /"m" has an existing directory that is not a registered worktree/,
+    );
+    expect(recordedRepository('unrepaired', seeded.member)).toBe(seeded.a);
+  });
+
+  it('fails a repair whose record write is refused, and a second repair records it', async () => {
+    const seeded = seedRecorded('refused-repair', 'complete');
+    moveMember('refused-repair', seeded.b);
+    deleteMemberFolder(seeded);
+    refuseRecordDecisions();
+    await expect(repair('refused-repair')).rejects.toMatchObject(
+      TYPED_NOT_FOUND,
+    );
+    expect(recordedRepository('refused-repair', seeded.member)).toBe(seeded.a);
+    restores.pop()?.();
+    await repair('refused-repair');
+    expect(recordedRepository('refused-repair', seeded.member)).toBe(seeded.b);
+  });
+
+  it('fails an add-repository whose record write is refused without leaving its checkout, and a repair records it', async () => {
+    const seeded = seedRecorded('refused-add', 'complete');
+    deleteMemberFolder(seeded);
+    moveMember('refused-add', seeded.b);
+    refuseRecordDecisions();
+    await expect(addRepository('refused-add')).rejects.toMatchObject(
+      TYPED_NOT_FOUND,
+    );
+    expect(existsSync(seeded.member)).toBe(false);
+    expect(recordedRepository('refused-add', seeded.member)).toBe(seeded.a);
+    restores.pop()?.();
+    await repair('refused-add');
+    expect(recordedRepository('refused-add', seeded.member)).toBe(seeded.b);
+  });
+
+  it('records nothing for a row replaced after the repair observed it', async () => {
+    const seeded = seedRecorded('replaced-row', 'complete');
+    moveMember('replaced-row', seeded.b);
+    deleteMemberFolder(seeded);
+    const apply = decisionPort.applyWorktreeRowDecision;
+    const spy = jest
+      .spyOn(decisionPort, 'applyWorktreeRowDecision')
+      .mockImplementationOnce(async (target, decision) => {
+        const path = join(data, 'workspaces', 'replaced-row', 'worktrees.json');
+        const list = JSON.parse(readFileSync(path, 'utf8')) as {
+          worktrees: { createdAt: string }[];
+        };
+        for (const row of list.worktrees)
+          row.createdAt = '2026-12-02T00:00:00.000Z';
+        writeFileSync(path, JSON.stringify(list));
+        return apply(target, decision);
+      });
+    restores.push(() => spy.mockRestore());
+    await expect(repair('replaced-row')).rejects.toMatchObject(TYPED_NOT_FOUND);
+    expect(recordedRepository('replaced-row', seeded.member)).toBe(seeded.a);
+  });
+
+  it('removes the checkout an add-repository made when its record write is refused, and a retry adds it', async () => {
+    const seeded = seedRecorded('retried-add', 'complete');
+    deleteMemberFolder(seeded);
+    moveMember('retried-add', seeded.b);
+    refuseRecordDecisions();
+    await expect(addRepository('retried-add')).rejects.toMatchObject(
+      TYPED_NOT_FOUND,
+    );
+    expect(existsSync(seeded.member)).toBe(false);
+    expect(git(seeded.b, ['worktree', 'list', '--porcelain'])).not.toContain(
+      seeded.member,
+    );
+    restores.pop()?.();
+    await addRepository('retried-add');
+    expect(recordedRepository('retried-add', seeded.member)).toBe(seeded.b);
+    expect(commonDir(seeded.member)).toBe(commonDir(seeded.b));
+  });
+
+  it('never removes a folder an add-repository found in place', async () => {
+    const seeded = seedRecorded('occupied-add', 'complete');
+    deleteMemberFolder(seeded);
+    moveMember('occupied-add', seeded.b);
+    mkdirSync(seeded.member, { recursive: true });
+    writeFileSync(join(seeded.member, 'keep.txt'), 'user work');
+    refuseRecordDecisions();
+    await expect(addRepository('occupied-add')).rejects.toThrow(
+      /already exists and is not empty/,
+    );
+    expect(readFileSync(join(seeded.member, 'keep.txt'), 'utf8')).toBe(
+      'user work',
+    );
+  });
+
+  it('removes the checkout a combine made when its record write is refused, and a second combine adds it', async () => {
+    // Combine lists every indexed project; keep only the two this row uses.
+    workspaceIds.length = 0;
+    resetWorkspaceRegistry();
+    const seeded = seedRecorded('combine-src', 'complete');
+    workspaceIds.push('combine-join');
+    registerIndex();
+    const joinSource = repo('combine-join-source', true);
+    const joined = repo('combine-join-j', false);
+    json(join(data, 'workspaces', 'combine-join', 'workspace.json'), {
+      version: 1,
+      type: 'multi-repo',
+      sourceRepoPath: joinSource,
+      repos: [{ id: 'j', name: 'j', repoPath: joined }],
+    });
+    const combine = mockHandlers.get(
+      IPC_CHANNELS.workspaceCombineWorktreeWithWorkspace,
+    );
+    if (!combine) throw new Error('missing handler');
+    const request = {
+      sourceWorkspaceId: 'combine-src',
+      sourceWorktreeId: UUID,
+      joinWorkspaceId: 'combine-join',
+      mode: 'update-source-workspace',
+    };
+    const configuredRepos = (): string[] =>
+      (
+        JSON.parse(
+          readFileSync(
+            join(data, 'workspaces', 'combine-src', 'workspace.json'),
+            'utf8',
+          ),
+        ) as { repos: { repoPath: string }[] }
+      ).repos.map((entry) => entry.repoPath);
+    const members = join(seeded.checkout, 'repos');
+    refuseRecordDecisions();
+    await expect(combine({}, request)).rejects.toMatchObject(TYPED_NOT_FOUND);
+    expect(readdirSync(members)).toEqual(['m']);
+    expect(configuredRepos()).toEqual([seeded.a]);
+    restores.pop()?.();
+    await combine({}, request);
+    expect(configuredRepos()).toContain(joined);
+    const added = readdirSync(members).filter((name) => name !== 'm');
+    expect(added).toHaveLength(1);
+    expect(commonDir(join(members, added[0] ?? ''))).toBe(commonDir(joined));
+  });
 });

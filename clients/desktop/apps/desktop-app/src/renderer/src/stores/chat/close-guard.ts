@@ -78,6 +78,22 @@ export const BACKGROUND_WORK_CHECK_FAILED =
   "Couldn't check for running background agents or workflows. Try again.";
 
 /**
+ * Whether closing this chat archives it rather than discarding it: a chat
+ * (never a file tab) with history. Background transcripts may not be
+ * hydrated, so the durable message count decides.
+ */
+export function chatTabHasArchivableHistory(
+  tab: Pick<ChatTab, 'kind' | 'transcript' | 'messages'>,
+): boolean {
+  return (
+    tab.kind !== 'file' &&
+    (tab.transcript?.messageCount ??
+      tab.transcript?.committedMessageCount ??
+      tab.messages.length) > 0
+  );
+}
+
+/**
  * Why a chat cannot close: `active` for its own turn state, `delegates` when
  * its live delegates hold it open, `background` when only its provider's
  * background agents or workflows do.

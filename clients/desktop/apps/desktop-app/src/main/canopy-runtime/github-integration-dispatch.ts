@@ -9,7 +9,7 @@ import type {
   StarSourceRepositoryFailureReason,
   StarSourceRepositoryResult,
 } from '@canopy/protocol/onboarding';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   queryGitHubCliStatusForLegacyIpc,
   type CoreIntegrationDispatcher,

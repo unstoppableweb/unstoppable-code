@@ -9,7 +9,7 @@ import {
   type BranchReadyWorktree,
   type GitHeadWatchHandle,
 } from '@canopy/core-runtime/node';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import { isRetiredTemporaryWorkspace } from '@canopy/desktop-shared/lib/workspace-visibility';
 import { runWithGitRequestContext } from '@canopy/desktop-shared/node/git-request-context';

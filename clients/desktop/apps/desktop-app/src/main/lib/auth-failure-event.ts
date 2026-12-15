@@ -19,7 +19,7 @@ import {
   readMessageContent,
   readToolResultEntries,
   type ToolResultEntry,
-} from './tool-result-entries';
+} from '@canopy/desktop-shared/node/lib/tool-result-entries';
 
 /**
  * One `canopy_auth_failure` event plus the raw provider tool name of the

@@ -22,8 +22,8 @@ import type {
   UsageLimitedChatEntry,
 } from '@canopy/desktop-shared/types';
 import { resetResolvedCanopyDataDirForTests } from '@canopy/desktop-shared/canopy-paths';
-import type { AgentSession } from '../agents/types';
-import type * as SessionManagerModule from '../agents/session-manager';
+import type { AgentSession } from '@canopy/core-runtime/node/agent/session';
+import type * as SessionManagerModule from '@canopy/desktop-shared/node/agent/session/session-manager';
 import type * as ResumeModule from '../ipc/usage-limited-chats';
 import type * as RegistryModule from '../lib/usage-limited-chats-registry';
 import type * as PathsModule from '../lib/paths';
@@ -211,7 +211,8 @@ async function inProcess<T>(run: (app: App) => Promise<T>): Promise<T> {
     try {
       outcome = {
         value: await run({
-          sessions: await import('../agents/session-manager'),
+          sessions:
+            await import('@canopy/desktop-shared/node/agent/session/session-manager'),
           resume: await import('../ipc/usage-limited-chats'),
           registry: await import('../lib/usage-limited-chats-registry'),
           queue: await import('../services/resume-queue-service'),

@@ -1,9 +1,9 @@
-import { windowAgentInterfacePort } from '../agents/agent-interface-port';
-import { getOrCreateRoutedSession } from '../agents/session-event-router';
+import { windowAgentInterfacePort } from '../agent-host-adapters/window-agent-interface-port';
+import { getOrCreateRoutedSession } from '@canopy/core-runtime/node/agent/session';
 import {
   getProviderTurnUserMessageId,
   restrictSessionApprovalRules,
-} from '../agents/session-manager';
+} from '@canopy/core-runtime/node/agent/session';
 import { readNativeHistoryReplayPrompt } from '../agents/transcript-fork-context';
 import {
   boundingApprovalMode,
@@ -23,8 +23,9 @@ import { forgetNativeConversationId } from '../services/chat-state-service';
 import type { TurnServingHost } from './served-turn';
 import { chatTurnApprovalRevision } from './turn-approval-revision';
 import { desktopTurnRouteLifecycle } from './turn-route-registry';
+import { turnSessionAwaitsNewRoute } from './turn-worker-host';
 import { workerRootPath } from './worker-root-path';
-import { runInAgentWorker } from './agent-worker-context';
+import { runInAgentWorker } from '@canopy/desktop-shared/node/lib/agent-worker-context';
 import {
   sampleRevisionThenRead,
   type TurnGatePort,
@@ -59,6 +60,8 @@ const desktopTurnGates: TurnGatePort = {
       ? { kind: 'pass' }
       : { kind: 'stale' };
   },
+  sessionRouteCurrent: (ref) =>
+    turnSessionAwaitsNewRoute(ref.scope) ? { kind: 'stale' } : { kind: 'pass' },
   pipelineEditorTurnCurrent: (ref) => {
     try {
       assertPipelineEditorTurnCurrent(chatOf(ref), ref.userMessageId);

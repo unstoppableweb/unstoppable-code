@@ -96,6 +96,12 @@ export interface PreferencesRepositoryOptions<T extends object> {
   /** The envelope version saves write; a readable version (T23). */
   readonly writeVersion?: number;
   /**
+   * The envelope version last-good is refreshed at, no newer than
+   * `writeVersion`; defaults to it (CAN-8422). Older builds that can't read the
+   * primary's version still serve a last-good they can read.
+   */
+  readonly lastGoodWriteVersion?: number;
+  /**
    * Persist `lastEnablementAwareGeneration` and `enablementChainSinceGeneration`
    * in the envelope. Defaults to true when `codec.defaults` defines
    * `disabledPipelineIds`.
@@ -111,6 +117,14 @@ export interface PreferencesRepositoryOptions<T extends object> {
    * Defaults to yes.
    */
   readonly readMayRecover?: () => boolean;
+  /**
+   * Optional fence checked before every local preferences write (`update` and
+   * `stampGeneration`). When an external writer (such as a daemon global
+   * approval mutation) has an uncertain in-flight outcome, throwing here
+   * prevents local saves from reading or overwriting `preferences.json` until
+   * that external mutation settles.
+   */
+  readonly assertExternalWritesSettled?: () => void;
 }
 
 /**
@@ -158,6 +172,31 @@ export interface PreferencesRepository<T extends object> {
   stampGeneration(
     isStopped?: () => boolean,
   ): Promise<PreferencesGenerationStamp>;
+  /**
+   * Serializes an external preferences write (such as a daemon-routed global
+   * approval rule mutation) on the repository's own mutation queue and waits
+   * for any in-flight last-good refreshes before running, so background
+   * generation stamps or recovery writes cannot interleave with or overwrite
+   * the external commit. Provides an unqueued authority reader valid inside
+   * the held queue slot.
+   */
+  runSerialized<R>(
+    operation: (
+      readAuthorityDirect: (options?: {
+        includeServed?: boolean;
+      }) => Promise<PreferencesAuthorityRead<T>>,
+      readCurrentDirect?: () => Promise<T>,
+      /**
+       * Where reads serve a cached copy (the daemon client), adopts the
+       * stored document before the slot releases; absent in process, where
+       * every read is from the file. Resolves false while saves queued over
+       * it are served instead. `readOnly`: a re-read after no new commit.
+       */
+      adoptCommittedDirect?: (options?: {
+        readOnly?: boolean;
+      }) => Promise<boolean>,
+    ) => Promise<R>,
+  ): Promise<R>;
   flush(): Promise<void>;
   /** The queue's current tail. */
   idle(): Promise<void>;
@@ -169,14 +208,27 @@ export interface PreferencesRepository<T extends object> {
   resetForTests(): void;
 }
 
+/** The repository itself, as its composing host holds it. */
+export interface PreferencesOwnerRepository<
+  T extends object,
+> extends PreferencesRepository<T> {
+  /**
+   * Rewrites a last-good left at another envelope version, at the generation
+   * record's generation, at `lastGoodWriteVersion` with every other field as
+   * stored (CAN-8422). Resolves whether it scheduled the rewrite.
+   */
+  refreshLastGoodVersion(): Promise<boolean>;
+}
+
 export function createPreferencesRepository<T extends object>(
   options: PreferencesRepositoryOptions<T>,
-): PreferencesRepository<T> {
+): PreferencesOwnerRepository<T> {
   const {
     codec,
     hooks = {},
     log,
     writeVersion = PREFERENCES_ENVELOPE_WRITE_VERSION,
+    lastGoodWriteVersion = writeVersion,
     readMayRecover = (): boolean => true,
   } = options;
   const trackEnablementChain =
@@ -185,6 +237,13 @@ export function createPreferencesRepository<T extends object>(
   if (!isReadablePreferencesEnvelopeVersion(writeVersion))
     throw new RangeError(
       `Preferences cannot write unreadable envelope version ${writeVersion}.`,
+    );
+  if (
+    !isReadablePreferencesEnvelopeVersion(lastGoodWriteVersion) ||
+    lastGoodWriteVersion > writeVersion
+  )
+    throw new RangeError(
+      `Preferences cannot refresh last-good at envelope version ${lastGoodWriteVersion} with saves at ${writeVersion}.`,
     );
   const refresher = createLastGoodRefresher(log);
   let writePreferencesQueue: Promise<void> = Promise.resolve();
@@ -253,6 +312,7 @@ export function createPreferencesRepository<T extends object>(
   function assertPreferencesWritable(document: PreferencesDocument): void {
     const failure = failedPreferencesRecoveries.get(document.key);
     if (failure) throw new PreferencesRecoveryRequiredError(failure.details);
+    options.assertExternalWritesSettled?.();
   }
   function createPreferencesRecoveryError(
     document: PreferencesDocument,
@@ -329,9 +389,10 @@ export function createPreferencesRepository<T extends object>(
       readonly lastEnablementAwareGeneration: number | null;
       readonly enablementChainSinceGeneration: number | null;
     },
+    version = writeVersion,
   ): string {
     const payload: PreferencesEnvelope = {
-      version: writeVersion,
+      version,
       generation,
       ...(enablementChain?.lastEnablementAwareGeneration != null
         ? {
@@ -791,11 +852,9 @@ export function createPreferencesRepository<T extends object>(
    * persisted state. `preferences` is defaults unless authority is `ok`;
    * `includeServed` adds the served fallback for non-authority settings.
    */
-  async function readAuthority(
+  async function readAuthorityUnqueued(
     options: { includeServed?: boolean } = {},
   ): Promise<PreferencesAuthorityRead<T>> {
-    // Main's durability only; last-good is awaited only where it is read.
-    await writePreferencesQueue;
     const document = resolveDocument();
     const unreadable = async (): Promise<PreferencesAuthorityRead<T>> => ({
       preferences: codec.defaults,
@@ -840,6 +899,25 @@ export function createPreferencesRepository<T extends object>(
       // Corrupt preferences cannot authorize destructive cleanup.
     }
     return unreadable();
+  }
+  async function readAuthority(
+    options: { includeServed?: boolean } = {},
+  ): Promise<PreferencesAuthorityRead<T>> {
+    // Main's durability only; last-good is awaited only where it is read.
+    await writePreferencesQueue;
+    return readAuthorityUnqueued(options);
+  }
+  function runSerialized<R>(
+    operation: (
+      readAuthorityDirect: (options?: {
+        includeServed?: boolean;
+      }) => Promise<PreferencesAuthorityRead<T>>,
+    ) => Promise<R>,
+  ): Promise<R> {
+    return enqueuePreferencesOperation(async () => {
+      await Promise.all(refresher.running());
+      return operation(readAuthorityUnqueued);
+    });
   }
   async function readEnablementSnapshot(): Promise<PreferencesEnablementSnapshot> {
     await writePreferencesQueue;
@@ -1012,16 +1090,23 @@ export function createPreferencesRepository<T extends object>(
         : stored.persisted
           ? (stored.enablementChainSinceGeneration ?? generation)
           : 0;
-    const content = serializePreferencesFile(
-      next,
-      generation,
-      trackEnablementChain
-        ? {
-            lastEnablementAwareGeneration: generation,
-            enablementChainSinceGeneration,
-          }
-        : undefined,
-    );
+    const enablementChain = trackEnablementChain
+      ? {
+          lastEnablementAwareGeneration: generation,
+          enablementChainSinceGeneration,
+        }
+      : undefined;
+    const content = serializePreferencesFile(next, generation, enablementChain);
+    // Last-good is the same confirmed envelope, at its own version.
+    const lastGoodContent =
+      lastGoodWriteVersion === writeVersion
+        ? content
+        : serializePreferencesFile(
+            next,
+            generation,
+            enablementChain,
+            lastGoodWriteVersion,
+          );
     const save = (async (): Promise<void> => {
       await writePreferencesGeneration(document, generation);
       try {
@@ -1035,7 +1120,7 @@ export function createPreferencesRepository<T extends object>(
     })();
     await (hooks.trackSave ? hooks.trackSave(save, change) : save);
     await hooks.afterSave?.(change);
-    refresher.schedule(document, content);
+    refresher.schedule(document, lastGoodContent);
     hooks.onCommitted?.(next);
     onCommitted?.(next);
     return change;
@@ -1061,6 +1146,11 @@ export function createPreferencesRepository<T extends object>(
   ): Promise<PreferencesGenerationStamp> {
     const document = resolveDocument();
     if (failedPreferencesRecoveries.has(document.key)) return 'degraded';
+    try {
+      options.assertExternalWritesSettled?.();
+    } catch {
+      return 'degraded';
+    }
     let outcome: PreferencesGenerationStamp = 'present';
     try {
       if (await isPreferencesSaveRecorded(document)) return 'present';
@@ -1085,6 +1175,52 @@ export function createPreferencesRepository<T extends object>(
     return outcome;
   }
   /**
+   * A profile last saved before last-good took its own version keeps a
+   * last-good at the saves' version until the next save; this brings it to
+   * `lastGoodWriteVersion` without one. Queued like a save and after its
+   * refresh lands, so it never rewrites bytes a newer refresh replaces; only a
+   * last-good at the record's own generation is the confirmed state.
+   */
+  async function refreshLastGoodVersion(): Promise<boolean> {
+    if (lastGoodWriteVersion === writeVersion) return false;
+    const document = resolveDocument();
+    return enqueuePreferencesOperation(async () => {
+      if (failedPreferencesRecoveries.has(document.key)) return false;
+      await refresher.wait(document);
+      let lastGood: unknown;
+      try {
+        // As stored: a read overlay, such as journaled denials, is not part
+        // of the confirmed state the rewrite keeps.
+        lastGood = JSON.parse(
+          await (document.readStoredText
+            ? document.readStoredText('lastGood')
+            : document.readText('lastGood')),
+        );
+      } catch {
+        return false;
+      }
+      if (
+        !isRecord(lastGood) ||
+        lastGood.version === lastGoodWriteVersion ||
+        !isReadablePreferencesEnvelopeVersion(lastGood.version)
+      )
+        return false;
+      const generation = documentGeneration(lastGood);
+      const recorded = await readPreferencesGeneration(document);
+      if (
+        generation === null ||
+        recorded.status !== 'ok' ||
+        generation !== recorded.generation
+      )
+        return false;
+      refresher.schedule(
+        document,
+        JSON.stringify({ ...lastGood, version: lastGoodWriteVersion }, null, 2),
+      );
+      return true;
+    });
+  }
+  /**
    * Waits for queued saves and the last-good refreshes they started, again for
    * saves queued meanwhile. Bounded, so a steady writer cannot hold quit open.
    */
@@ -1106,6 +1242,8 @@ export function createPreferencesRepository<T extends object>(
     hasPersistedState,
     update,
     stampGeneration,
+    runSerialized,
+    refreshLastGoodVersion,
     flush,
     idle: (): Promise<void> => writePreferencesQueue,
     isRecoveryLatched: (): boolean =>

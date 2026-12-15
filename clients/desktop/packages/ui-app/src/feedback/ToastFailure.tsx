@@ -3,7 +3,7 @@
 import type { JSX, MouseEvent, PointerEvent } from 'react';
 import type { AppError } from '@canopy/protocol/app-errors';
 import type { FeedbackReportTelemetry } from '@canopy/protocol/feedback-report';
-import { AppErrorDetails, NoticeButton } from '@canopy/ui-shared/components';
+import { AppErrorDetails, Button } from '@canopy/ui-shared/components';
 import { ReportActionBoundary, useCanReportError } from './ReportThisAction';
 
 /** A failure chosen for reporting, kept by the host beyond its toast. */
@@ -75,7 +75,8 @@ function ReportButton({
 }: ToastFailureReportButtonProps): JSX.Element | null {
   if (!useCanReportError(error)) return null;
   return (
-    <NoticeButton
+    <Button
+      size="sm"
       aria-haspopup="dialog"
       data-testid="toast-failure-report"
       onClick={(event): void => {
@@ -84,6 +85,6 @@ function ReportButton({
       }}
     >
       Report this
-    </NoticeButton>
+    </Button>
   );
 }

@@ -14,12 +14,12 @@ import { orderedSettingsHeldChanges } from '@canopy/protocol/remote-control/shel
 import { logMainProcessWarn } from './main-process-logging';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import {
+  agentSessionRuntime,
   buildSessionKey,
   chatHasNativeBackgroundWork,
   canPreserveSessionCapabilitySnapshot,
   canReuseSession,
   getSession,
-  getSessionChangedOptions,
   getSessionDeferredToolsAllowed,
   getSessionExecutionHarness,
   getSessionPluginSelections,
@@ -30,7 +30,7 @@ import {
   updateSessionModel,
   type SessionRecreateReason,
   type SessionTurnSettings,
-} from '../agents/session-manager';
+} from '@canopy/core-runtime/node/agent/session';
 
 /** What starting a turn for a request would do to the chat's live session. */
 export type TurnSessionReuseDecision =
@@ -120,7 +120,8 @@ export async function decideTurnSessionReuse(
   }
   return {
     kind: 'recycle',
-    changedOptions: await getSessionChangedOptions(sessionOptions),
+    changedOptions:
+      await agentSessionRuntime().getSessionChangedOptions(sessionOptions),
     recreateReasons,
   };
 }

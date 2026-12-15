@@ -37,7 +37,7 @@ import {
   stat,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import type { TranscriptDescriptor } from '@canopy/agent-transcript/transcript-storage';
 import type { DelegationChildRow } from '@canopy/agent-transcript';
 import type {
@@ -63,7 +63,6 @@ import {
   chatManifestRecord,
   chatScopeSealingForDirectory,
   decodeChatScopeRecordText,
-  readChatScopeRecordText,
   type ChatActiveSidecarCodec,
 } from '../chat-scope-file-codec';
 import {
@@ -117,6 +116,9 @@ import {
   type DeltaCheckpointMarker,
   type JournalCommit,
 } from './replay';
+import { scopeManifestPath } from './journal-summary';
+
+export * from './journal-summary';
 
 export interface ReplayedChatScopeOptions {
   maxManifestVersion?: 3 | 4;
@@ -155,17 +157,6 @@ export interface ReplayedChatScope extends DelegationRegistryCheckpointReader {
   ): Promise<{ rows: readonly DelegationChildRow[]; nextBefore?: number }>;
   /** Remove the scratch copy. Logs returned earlier stop working. */
   dispose(): Promise<void>;
-}
-
-function scopeManifestPath(scope: {
-  directory: string;
-  scopeId: string;
-}): string {
-  return join(
-    dirname(dirname(scope.directory)),
-    'chat-storage-manifests',
-    `${scope.scopeId}.json`,
-  );
 }
 
 async function publishingStreamRegistrations(
@@ -985,7 +976,7 @@ export async function openReplayedChatScope(
           ) {
             // Only a checkpoint writes the intent; this view predates it.
             if (!checkpointInProgress)
-              return retry(
+              return await retry(
                 new ChatDeltaJournalIntegrityError(
                   'Child append intent outside a checkpoint',
                 ),
@@ -1029,7 +1020,7 @@ export async function openReplayedChatScope(
             if (!descriptor) {
               const catalog = await loadStreamCatalog(canonicalRoot);
               if (catalog.checkpointRevision !== checkpoint.revision)
-                return retry(
+                return await retry(
                   new ChatDeltaJournalIntegrityError(
                     'Child catalog changed during read',
                   ),
@@ -1052,7 +1043,7 @@ export async function openReplayedChatScope(
                   !(error instanceof ChatDeltaJournalIntegrityError)
                 )
                   throw error;
-                return retry(error);
+                return await retry(error);
               }
             }
             committedCount = checkpointInProgress
@@ -1094,7 +1085,7 @@ export async function openReplayedChatScope(
             (await currentGeneration()) !== openGeneration ||
             (await childLogBytes()) !== startBytes
           )
-            return retry(advanced);
+            return await retry(advanced);
           return page;
         } catch (error) {
           // A checkpoint may start, finish or publish an append intent mid-read.
@@ -1108,7 +1099,7 @@ export async function openReplayedChatScope(
                   childActiveCodec,
                 ))))
           )
-            return retry(
+            return await retry(
               error instanceof Error ? error : new Error(String(error)),
             );
           throw error;
@@ -1127,7 +1118,12 @@ export async function openReplayedChatScope(
       await view.dispose();
       if (attempt >= 3)
         throw new Error('Chat journal authority changed during read');
-      return openReplayedChatScope(scope, assertIndexes, options, attempt + 1);
+      return await openReplayedChatScope(
+        scope,
+        assertIndexes,
+        options,
+        attempt + 1,
+      );
     }
     return view;
   } catch (error) {
@@ -1148,50 +1144,4 @@ export async function readReplayedChatIndexes(
   } finally {
     await view.dispose();
   }
-}
-
-export interface DeltaJournalSummary {
-  /** Size of the journal file. */
-  journalBytes: number;
-  /** End of its verified prefix. */
-  validEnd: number;
-  /** Verified commit records in the current segment. */
-  recordCount: number;
-  tornTail?: DeltaJournalTornTail;
-}
-
-/**
- * Size and integrity facts about a scope's journal, for content-free
- * diagnostics. Reads and verifies the journal only; never the transcripts.
- */
-export async function summarizeDeltaJournal(scope: {
-  directory: string;
-  scopeId: string;
-  maxManifestVersion?: 3 | 4;
-}): Promise<DeltaJournalSummary> {
-  const manifest: unknown = JSON.parse(
-    await readChatScopeRecordText(
-      chatManifestRecord(
-        chatScopeSealingForDirectory(scope.directory, scope.scopeId),
-      ),
-      scopeManifestPath(scope),
-    ),
-  );
-  assertNoNewerChatStorageManifest(
-    manifest,
-    scope.scopeId,
-    scope.maxManifestVersion ?? 4,
-  );
-  // A scope that selects no journal summarizes any leftover version 1 file.
-  const journal = await readDeltaJournal(
-    scope.directory,
-    scope.scopeId,
-    journalFileFor(manifest) ? manifest : undefined,
-  );
-  return {
-    journalBytes: journal.fileBytes,
-    validEnd: journal.validEnd,
-    recordCount: journal.records.length,
-    ...(journal.tornTail ? { tornTail: journal.tornTail } : {}),
-  };
 }

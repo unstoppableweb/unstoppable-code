@@ -1,7 +1,11 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { z } from 'zod';
+import { resolveCodexHomeFromEnvironment } from '@canopy/core-platform/codex-home';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import { sharedKeysNameMarketplace } from '../../plugin-refs';
 import { observePluginCopyReferences } from './plugin-copy-references';
 import { isResourceOwner } from '@canopy/protocol/resource-owner';
 import type { ResourceOwner } from '@canopy/protocol/resource-owner';
@@ -40,6 +44,15 @@ export interface PluginCacheIndex {
     }
   >;
   retired?: Array<{ cachePath: string; retiredAt: string }>;
+  /**
+   * CAN-9968: every plugin someone else's share named on this computer, by
+   * `sharedPluginKey`, and whether the strict source check refused it. Only
+   * ever added to. `revision` (CAN-10046): the commit a share pinned the
+   * copy to, until the person installs or updates it from the listing.
+   */
+  shared?: Record<string, { refused?: boolean; revision?: string }>;
+  /** `shared` was damaged, so any plugin may have come from a share. */
+  sharedUnknown?: boolean;
 }
 
 // Validate known fields without discarding provider extensions on republish.
@@ -297,10 +310,19 @@ const indexEntry = z.looseObject({
   provenance: provenance.optional(),
 });
 const retiredEntry = z.looseObject({ cachePath: text, retiredAt: text });
+const sharedPlugins = z.record(
+  text,
+  z.looseObject({
+    refused: z.boolean().optional(),
+    revision: z.string().max(64).optional(),
+  }),
+);
 const index: z.ZodType<PluginCacheIndex> = z.looseObject({
   version: z.literal(1),
   entries: z.record(text, indexEntry),
   retired: z.array(retiredEntry).optional(),
+  shared: sharedPlugins.optional(),
+  sharedUnknown: z.boolean().optional(),
 });
 const versioned = z.looseObject({ version: z.number().int().nonnegative() });
 
@@ -416,6 +438,7 @@ function recoverIndex(
 ): PluginReadHealth<PluginCacheIndex> {
   const record = isRecord(value) ? value : {};
   const entries = isRecord(record.entries) ? record.entries : {};
+  const shared = sharedPlugins.optional().safeParse(record.shared);
   const result = index.safeParse({
     ...record,
     version: 1,
@@ -427,10 +450,17 @@ function recoverIndex(
     retired: Array.isArray(record.retired)
       ? record.retired.filter((entry) => retiredEntry.safeParse(entry).success)
       : undefined,
+    shared: shared.success ? shared.data : undefined,
+    sharedUnknown:
+      !isRecord(value) || !shared.success || Boolean(record.sharedUnknown)
+        ? true
+        : undefined,
   });
   return {
     state: 'valid',
-    data: result.success ? result.data : { version: 1, entries: {} },
+    data: result.success
+      ? result.data
+      : { version: 1, entries: {}, sharedUnknown: true },
     recovered: problem,
   };
 }
@@ -590,4 +620,236 @@ export function readPluginCacheIndexAsync(
   filePath: string,
 ): Promise<ReturnType<typeof readPluginCacheIndex>> {
   return readAsync(filePath, readPluginCacheIndex);
+}
+
+/**
+ * CAN-10040: Codex's app-server re-syncs every `source_type = "git"`
+ * marketplace in its effective config once at startup, with Git LFS on. For
+ * each git marketplace a share named, these `-c` overrides make that process
+ * see it as a local marketplace rooted at the checkout Codex already keeps
+ * (`.tmp/marketplaces/<name>` in the Codex home): it still lists the
+ * marketplace and its plugins and never runs git for it. They live only in that process's
+ * effective config; `config.toml` is never written. Other marketplaces sync
+ * as before. Verified against Codex 0.169.0; re-check on a Codex bump.
+ *
+ * Read at every spawn, never cached. The config reader only knows the table
+ * form Codex itself writes; other config forms get no override. That is the
+ * boundary of a heuristic, not a fail-closed promise.
+ */
+
+export interface ConfiguredGitMarketplace {
+  readonly name: string;
+  /** Undefined when `source` is missing or a string this reader can't decode. */
+  readonly source: string | undefined;
+  /** The table selects a `ref` or `sparse_paths` of its source. */
+  readonly selects?: true;
+}
+
+/**
+ * A marketplace table header. Codex refuses names outside
+ * `[A-Za-z0-9_-]+` before any git call (`validate_plugin_segment`), so other
+ * names never need an override.
+ */
+const MARKETPLACE_HEADER =
+  /^\s*\[\s*marketplaces\.([A-Za-z0-9_-]+)\s*\]\s*(?:#.*)?$/;
+const STRING_KEY =
+  /^\s*(source_type|source)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')\s*(?:#.*)?$/;
+
+function basicString(raw: string): string | undefined {
+  try {
+    const value: unknown = JSON.parse(`"${raw}"`);
+    return typeof value === 'string' ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The `[marketplaces.<name>]` tables of `config.toml` whose `source_type` is `"git"`. */
+export function configuredGitMarketplaces(
+  configText: string,
+): ConfiguredGitMarketplace[] {
+  type Table = { type?: string; source?: string; selects?: true };
+  const tables = new Map<string, Table>();
+  let current: Table | undefined;
+  for (const line of configText.split(/\r?\n/)) {
+    // Any table header, including `[[arrays]]`, ends the current table.
+    if (/^\s*\[/.test(line)) {
+      const name = MARKETPLACE_HEADER.exec(line)?.[1];
+      current = name === undefined ? undefined : (tables.get(name) ?? {});
+      if (name !== undefined && current) tables.set(name, current);
+      continue;
+    }
+    if (!current) continue;
+    if (/^\s*["']?(ref|sparse_paths)["']?\s*=/.test(line))
+      current.selects = true;
+    const entry = STRING_KEY.exec(line);
+    if (!entry) continue;
+    const value = entry[2] !== undefined ? basicString(entry[2]) : entry[3];
+    if (entry[1] === 'source_type') current.type = value;
+    else current.source = value;
+  }
+  return [...tables]
+    .filter(([, table]) => table.type === 'git')
+    .map(([name, { source, selects }]) => ({
+      name,
+      source,
+      ...(selects && { selects }),
+    }));
+}
+
+const LONE_SURROGATE =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+/** A TOML basic string, or undefined for text TOML can't hold (a lone surrogate). */
+export function tomlBasicString(value: string): string | undefined {
+  if (LONE_SURROGATE.test(value)) return undefined;
+  let out = '"';
+  for (const char of value) {
+    const code = char.codePointAt(0) ?? 0;
+    if (char === '"' || char === '\\') out += `\\${char}`;
+    else if (code < 0x20 || code === 0x7f)
+      out += `\\u${code.toString(16).toUpperCase().padStart(4, '0')}`;
+    else out += char;
+  }
+  return `${out}"`;
+}
+
+/**
+ * Whether a share named this marketplace: `'all'` when the record can't say
+ * (no data dir, the host hook throws, or `sharedUnknown`), else the shared
+ * keys.
+ */
+async function sharedRecord(
+  hostDataDir: (() => string | undefined) | undefined,
+): Promise<'all' | readonly string[]> {
+  let dataDir: string | undefined;
+  try {
+    dataDir = hostDataDir?.();
+  } catch {
+    return 'all';
+  }
+  if (dataDir === undefined) return 'all';
+  const index = await readPluginCacheIndexAsync(
+    path.join(dataDir, 'plugin-cache-index.json'),
+  );
+  if (index.state === 'absent') return [];
+  if (index.data.sharedUnknown) return 'all';
+  return Object.keys(index.data.shared ?? {});
+}
+
+/**
+ * A share named it by its repository, its config name or its source. A
+ * source this reader couldn't decode, or an error, counts as named.
+ */
+function namedByShare(
+  sharedKeys: readonly string[],
+  name: string,
+  source: string | undefined,
+): boolean {
+  if (source === undefined) return true;
+  try {
+    return sharedKeysNameMarketplace(sharedKeys, source, [
+      { id: name, sourceUrl: source },
+      ...(source.trim() ? [{ id: source.trim(), sourceUrl: source }] : []),
+    ]);
+  } catch {
+    return true;
+  }
+}
+
+export interface SharedMarketplaceGuardInput {
+  /** The exact environment the app-server is spawned with. */
+  readonly environment: NodeJS.ProcessEnv;
+  readonly os?: NodeJS.Platform;
+  /**
+   * The host's data dir holding the share record (`plugin-cache-index.json`).
+   * Missing, returning undefined or throwing: every git marketplace is
+   * overridden.
+   */
+  readonly dataDir: (() => string | undefined) | undefined;
+  readonly readConfig?: (file: string) => Promise<string>;
+}
+
+interface SharedMarketplaceGuard {
+  readonly name: string;
+  /** Where Codex keeps the checkout (`INSTALLED_MARKETPLACES_DIR`). */
+  readonly root: string;
+}
+
+/** The share-named git marketplaces the guard pins; none on any failure. */
+async function sharedMarketplaceGuards(
+  input: SharedMarketplaceGuardInput,
+): Promise<SharedMarketplaceGuard[]> {
+  try {
+    // An unsupported host resolves the home as core-platform does by default.
+    const os = input.os ?? hostOperatingSystem() ?? undefined;
+    const codexHome = resolveCodexHomeFromEnvironment({
+      environment: input.environment,
+      ...(os === undefined ? {} : { os }),
+    });
+    const pathImpl = os === 'win32' ? path.win32 : path.posix;
+    if (codexHome === null || !pathImpl.isAbsolute(codexHome)) return [];
+    const read =
+      input.readConfig ??
+      ((file: string): Promise<string> => readFile(file, 'utf8'));
+    let configText: string;
+    try {
+      configText = await read(pathImpl.join(codexHome, 'config.toml'));
+    } catch {
+      return [];
+    }
+    const marketplaces = configuredGitMarketplaces(configText);
+    if (marketplaces.length === 0) return [];
+    const shared = await sharedRecord(input.dataDir);
+    return marketplaces
+      .filter(
+        ({ name, source }) =>
+          shared === 'all' || namedByShare(shared, name, source),
+      )
+      .map(({ name }) => ({
+        name,
+        root: pathImpl.join(codexHome, '.tmp', 'marketplaces', name),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Every name this process has pinned a spawn with. A spawned app-server
+ * keeps its flags until it exits, even after the config or share record
+ * changes, so its refusal outlives a fresh read (CAN-10137).
+ */
+const spawnedGuardNames = new Set<string>();
+
+/** The names some app-server this process started may still carry. */
+export function spawnedMarketplaceGuardNames(): ReadonlySet<string> {
+  return spawnedGuardNames;
+}
+
+/** The `-c` arguments that keep Codex from re-syncing share-named marketplaces. */
+export async function sharedMarketplaceGuardArgs(
+  input: SharedMarketplaceGuardInput,
+): Promise<string[]> {
+  const args: string[] = [];
+  for (const { name, root } of await sharedMarketplaceGuards(input)) {
+    spawnedGuardNames.add(name);
+    args.push('-c', `marketplaces.${name}.source_type="local"`);
+    const source = tomlBasicString(root);
+    // Without a root Codex lists nothing for it, and still never fetches it.
+    if (source !== undefined)
+      args.push('-c', `marketplaces.${name}.source=${source}`);
+  }
+  return args;
+}
+
+/**
+ * The Codex marketplace names those arguments would pin now. Codex answers
+ * `marketplace/remove` for them with a session-flags refusal (CAN-10137),
+ * so a host offers no Remove for them, nor for `spawnedMarketplaceGuardNames`.
+ */
+export async function sharedMarketplaceGuardNames(
+  input: SharedMarketplaceGuardInput,
+): Promise<string[]> {
+  return (await sharedMarketplaceGuards(input)).map(({ name }) => name);
 }

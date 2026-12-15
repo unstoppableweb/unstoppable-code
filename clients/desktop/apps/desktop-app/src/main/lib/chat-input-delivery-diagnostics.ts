@@ -6,7 +6,7 @@ import {
   readChatInputRefusal,
   type ChatInputDeliveryFailure,
 } from '@canopy/protocol/remote-control/shell/input-delivery';
-import { buildChatSessionKey } from '../agents/session-key';
+import { buildChatSessionKey } from '@canopy/core-runtime/node/agent/session';
 import type { SessionDiagnosticRecord } from '../observability/service';
 
 export type ChatInputDeliveryOutcome = NonNullable<

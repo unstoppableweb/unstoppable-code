@@ -3,7 +3,13 @@
 // applies them to the composer, so both judge staleness by the same rule.
 
 import { normalizeEpochMs } from '@canopy/agent-transcript';
-import type { AgentProviderAuthStatus, AiCreditsRoutingState } from './types';
+import type {
+  AgentProviderAuthStatus,
+  AgentProviderType,
+  AiCreditsRoutingState,
+  ModelHarness,
+  NativeAccountProvider,
+} from './types';
 
 // Defined once in the transcript package so its reducer and these routing
 // rules share one seconds-or-milliseconds rule; re-exported for importers.
@@ -63,4 +69,22 @@ export function isAiCreditsRoutingInEffect(
     return false;
   }
   return true;
+}
+
+/**
+ * The billed provider whose account change can end a chat's session routing:
+ * the chat's provider when it is Claude or Codex, else its pinned harness when
+ * that is, else unknown (an Auto chat before its first turn).
+ */
+export function billedProviderFor(
+  providerType?: AgentProviderType,
+  executionHarness?: ModelHarness,
+): NativeAccountProvider | undefined {
+  if (providerType === 'claude' || providerType === 'codex') {
+    return providerType;
+  }
+  if (executionHarness === 'claude' || executionHarness === 'codex') {
+    return executionHarness;
+  }
+  return undefined;
 }

@@ -10,7 +10,7 @@ import {
   botIdForProjectId,
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
-import { drainCurrentSessionEvents } from '../agents/session-event-router';
+import { drainCurrentSessionEvents } from '@canopy/desktop-shared/node/agent/session/session-event-router';
 import { resolvePersistedChatExecutionHarness } from '@canopy/desktop-shared/types';
 import {
   sanitizeSystemInstructionText,
@@ -24,6 +24,10 @@ import {
   sendWorktreeChatMessage,
 } from '../services/chat-service';
 import { clonePersistedWorktreeTab } from '../lib/worktree-open-tabs-fork';
+import {
+  readMcpServersBefore,
+  saveReturningChats,
+} from '../lib/inherited-plugin-defaults-normalization';
 import {
   resolveWorktreeCwd,
   resolveWorktreeTargetIds,
@@ -40,7 +44,7 @@ import {
 } from '../lib/worktree-service';
 import { startProjectWorktreePostCreateSetup } from '../lib/project-worktree-runtime';
 import { startWorkspaceWorktreePostCreateSetup } from '../lib/workspace-worktree-runtime';
-import { forkCodexThreadByIdViaOneShot } from '../codex/fork-thread';
+import { forkCodexThreadByIdViaOneShot } from '@canopy/core-runtime/node/agent/providers/codex';
 import {
   forkOpenCodeSessionByIdViaOneShot,
   discardUnpublishedOpenCodeFork,
@@ -48,7 +52,7 @@ import {
 import {
   getSessionInterfaceToolRegistry,
   interfaceToolAudience,
-} from '../agents/interface-tool-binding';
+} from '@canopy/desktop-shared/node/agent/interface-tool-binding';
 import { presentAppAdvisorAction } from '../app-advisor/presentation-tools';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { activeAgentCoreOperations } from './active-agent-core-operations';
@@ -227,6 +231,8 @@ export async function startSplitAgent(
     worktreeId: sourceWorktreeId,
     chatId: sourceChatId,
   });
+  // Before the source: the defaults it ran under (CAN-7661).
+  const before = await readMcpServersBefore(sourceTarget.projectId);
   const tabs = await state.getCompatibilityTabs(
     {
       projectId,
@@ -498,39 +504,50 @@ export async function startSplitAgent(
     // Roll back only this unique destination, through the canonical owner.
     try {
       runtime.signal?.throwIfAborted();
-      if (kind === 'start_branched_agent') {
-        await state.copyStorageChats(
-          sourceScope,
-          destinationScope,
-          {
-            version: 1,
-            tabs: [cloned],
-            activeTabId: chatId,
-          },
-          { version: 1, archived: [] },
-          { [chatId]: sourceChatId },
-          undefined,
-          atMessageId ? { [chatId]: atMessageId } : undefined,
-          undefined,
-          undefined,
-          'fork',
-        );
-      } else {
-        const persisted = await state.command({
-          schemaVersion: 1,
-          commandId: randomUUID(),
-          projectId,
-          worktreeId: sourceWorktreeId,
-          command: {
-            type: 'chat.fork_tab',
-            sourceTabId: sourceChatId,
-            targetTabId: chatId,
-            // The private native transfer above already supplied the context.
-            ...(isOpenCode ? { cloneMode: 'continuation' as const } : {}),
-            ...(atMessageId ? { atMessageId } : {}),
-            destinationTab: cloned,
-          },
-        });
+      // The source was read before the worktree was made: a fill since then
+      // must not reach a choice the source made.
+      const persisted = await saveReturningChats(
+        sourceTarget.projectId,
+        before,
+        async (keep) => {
+          const copy = keep(cloned);
+          if (kind === 'start_branched_agent') {
+            await state.copyStorageChats(
+              sourceScope,
+              destinationScope,
+              {
+                version: 1,
+                tabs: [copy],
+                activeTabId: chatId,
+              },
+              { version: 1, archived: [] },
+              { [chatId]: sourceChatId },
+              undefined,
+              atMessageId ? { [chatId]: atMessageId } : undefined,
+              undefined,
+              undefined,
+              'fork',
+            );
+            return null;
+          }
+          return state.command({
+            schemaVersion: 1,
+            commandId: randomUUID(),
+            projectId,
+            worktreeId: sourceWorktreeId,
+            command: {
+              type: 'chat.fork_tab',
+              sourceTabId: sourceChatId,
+              targetTabId: chatId,
+              // The private native transfer above already supplied the context.
+              ...(isOpenCode ? { cloneMode: 'continuation' as const } : {}),
+              ...(atMessageId ? { atMessageId } : {}),
+              destinationTab: copy,
+            },
+          });
+        },
+      );
+      if (persisted !== null) {
         if (persisted.outcome !== 'applied') {
           throw new Error(
             persisted.reason ?? 'The source chat cannot be forked canonically.',
@@ -668,7 +685,7 @@ export async function startSplitAgent(
       };
     } catch (error) {
       if (turnAccepted) throw error;
-      return closeRejectedSplitAgentStartup(
+      return await closeRejectedSplitAgentStartup(
         { ...destinationScope, chatId },
         error,
         state,

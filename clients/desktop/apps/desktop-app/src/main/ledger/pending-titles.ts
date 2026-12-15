@@ -1,4 +1,4 @@
-import type { LedgerPendingTitleRecord } from '@canopy/desktop-shared/node/ledger';
+import type { LedgerPendingTitleRecord } from '@canopy/core-runtime/node/ledger/store';
 import {
   getExecutionHarnessForModel,
   requireProviderForModel,
@@ -21,6 +21,7 @@ import { notifyLedgerEntryChanged } from './change-events';
 import { ledgerDatabaseMayExist } from './lifecycle';
 import { getLedgerStoreClient } from './storage-client';
 import { ledgerTaskViewScopeForContainer } from './view-scope';
+import { generateChatSummary } from '@canopy/core-runtime/node/agent/session';
 
 export const PENDING_TITLE_MAX_ATTEMPTS = 3;
 export const PENDING_TITLE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -549,7 +550,6 @@ export function startDesktopPendingTitleOrchestrator(options: {
       readonly text: string;
       readonly fallback?: { readonly skipped?: true };
     }> => {
-      const { generateChatSummary } = await import('../agents/utils');
       return generateChatSummary(text, {
         model: invocation.model,
         thinkingLevel: invocation.thinkingLevel,

@@ -5,6 +5,7 @@ import {
   setTimeout as nativeSetTimeout,
 } from 'node:timers';
 import { isBotId, projectIdForBotId } from '@canopy/protocol/chat-targets';
+import type { ChatWaitOperation as CoreRuntimeChatWaitOperation } from '@canopy/core-runtime/node/chat/state/services/chat-state-contracts';
 import type { SessionDiagnosticRecord } from './service';
 
 export interface ChatWaitScope {
@@ -34,6 +35,16 @@ export interface ChatWaitOperation {
   finish(outcome: 'completed' | 'failed' | 'released'): void;
   noteProjectInventoryCall(): void;
 }
+
+type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+
+// The moved chat V2 repository holds this module's operations under the
+// core-runtime restatement; the two copies must stay identical.
+export type ChatWaitOperationMatchesCoreRuntime = Same<
+  ChatWaitOperation,
+  CoreRuntimeChatWaitOperation
+>;
+export const chatWaitOperationMatchesCoreRuntime: ChatWaitOperationMatchesCoreRuntime = true;
 
 interface ChatWaitOptions {
   name: string;

@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path';
 import type * as McpRefRewriteOutcome from '../mcp/server-ref-rewrite-outcome';
 import type * as ToolDiscovery from '../mcp/tool-discovery';
 import type * as BridgeWindow from '../remote-control/host/bridge-window';
+import type * as WindowSend from '../lib/window-send';
 import { JSDOM } from 'jsdom';
 import type * as ReactModule from 'react';
 import type * as ReactDomClient from 'react-dom/client';
@@ -27,6 +28,7 @@ import type * as DesktopInstrumentationClient from '@canopy/desktop-instrumentat
 import type * as UiSharedLib from '@canopy/ui-shared/lib';
 import type * as McpServersTab from '../../renderer/src/components/pages/McpServersTab';
 import type * as IpcAppError from '../../renderer/src/lib/ipc-app-error';
+import type * as UseAccountMcpActions from '../../renderer/src/hooks/useAccountMcpActions';
 
 const logged: unknown[][] = [];
 jest.mock('../observability', () => ({
@@ -59,13 +61,23 @@ jest.mock('../remote-control/host/bridge-window', () => ({
     sender.id === CONTROLLER_SENDER ? 'controller-device' : null,
 }));
 jest.mock('../canopy-runtime/mcp-removal-dispatch', () => ({}));
-jest.mock('../canopy-cloud/mcp-connections', () => ({}));
+// Registering the handlers hands account lists to the "All projects" fill
+// (CAN-7661); this golden reads none.
+jest.mock('../canopy-cloud/mcp-connections', () => ({
+  accountMcpConnectionsChanged: jest.fn(),
+  getAccountMcpConnection: jest.fn(),
+  invalidateAccountMcpConnections: jest.fn(),
+  listAccountMcpConnections: jest.fn(),
+  removeAccountMcpConnection: jest.fn(),
+  subscribeMcpScopeAccounts: (): void => undefined,
+}));
 jest.mock('../mcp/account-catalog', () => ({
   accountMcpConnectionsAvailable: (): boolean => false,
   withAccountMcpInventory: (index: unknown): Promise<unknown> =>
     Promise.resolve(index),
   normalizeAccountMcpSelections: (selections: unknown): Promise<unknown> =>
     Promise.resolve(selections),
+  mergeAccountMcpInventory: (): [] => [],
 }));
 jest.mock('../mcp/account-routing', () => ({
   readMcpAccountIndexEntry: (): Promise<undefined> =>
@@ -73,9 +85,12 @@ jest.mock('../mcp/account-routing', () => ({
 }));
 jest.mock('../lib/canopy-cloud-account-store', () => ({
   peekCanopyCloudAccountIdentity: (): null => null,
+  peekCanopyCloudAccountId: jest.fn((): string | null => 'account-1'),
   subscribeCanopyCloudAccountChanges: jest.fn(),
 }));
-jest.mock('../mcp/server-ref-rewrite', () => ({}));
+jest.mock('../mcp/server-ref-rewrite', () => ({
+  rewriteMcpServerRefs: jest.fn(),
+}));
 jest.mock('../lib/preferences-store', () => ({
   readPreferencesFile: jest.fn().mockResolvedValue({
     mcpHttpAuthDefaultHandler: 'canopy',
@@ -100,7 +115,9 @@ jest.mock('../mcp/oauth-token-store', () => ({
     hasStoredToken: false,
   }),
   getMcpOAuthTokenRevision: jest.fn().mockResolvedValue(0),
+  getMcpOAuthCredentialRevision: jest.fn().mockResolvedValue(0),
   clearMcpOAuthToken: jest.fn().mockResolvedValue(undefined),
+  clearMcpOAuthTokensForServer: jest.fn().mockResolvedValue(undefined),
 }));
 jest.mock('../lib/window-send', () => ({}));
 jest.mock('../plugins/plugin-service', () => ({}));
@@ -115,10 +132,6 @@ jest.mock('../installed-items/installed-item-events', () => ({
 }));
 jest.mock('../mcp/curated-catalog', () => ({}));
 jest.mock('../mcp/curated-plugin-binding', () => ({}));
-jest.mock('../mcp/remote-image-cache', () => ({
-  configureRemoteImageDiskCache: jest.fn(),
-  resolveRemoteImageDataUrl: (): Promise<null> => Promise.resolve(null),
-}));
 jest.mock('../mcp/tool-discovery', () => ({
   mergeConfigIntoDefinition: jest.requireActual<typeof ToolDiscovery>(
     '../mcp/tool-discovery',
@@ -130,8 +143,15 @@ jest.mock('../mcp/connection-status', () => ({
   getMcpServerHealth: jest.fn(),
   getMcpServerHealthGeneration: (): number => 0,
   recordMcpServerHealth: (): boolean => false,
+  listMcpServerStatuses: jest.fn().mockResolvedValue([]),
+  clearMcpServerAuthHealthCache: jest.fn(),
 }));
-jest.mock('../agents/session-manager', () => ({}));
+import type * as AgentSessionModule from '@canopy/core-runtime/node/agent/session';
+jest.mock('@canopy/core-runtime/node/agent/session', () => ({
+  ...jest.requireActual<typeof AgentSessionModule>(
+    '@canopy/core-runtime/node/agent/session',
+  ),
+}));
 jest.mock('../mcp/server-ref-rewrite-outcome', () => ({
   ...jest.requireActual<typeof McpRefRewriteOutcome>(
     '../mcp/server-ref-rewrite-outcome',
@@ -151,11 +171,62 @@ jest.mock('../agents/user-supplied-credential', () => ({
   hasUserSuppliedProviderCredential: (): boolean => false,
 }));
 jest.mock('../ipc/register', () => ({ registerIpcHandler: jest.fn() }));
+jest.mock('../lib/window-send', () => ({
+  ...jest.requireActual<typeof WindowSend>('../lib/window-send'),
+  sendToAllWindows: jest.fn(),
+}));
 
+import { CanopyClientError } from '@canopy/core-client';
+import {
+  CanopyOperationError,
+  DAEMON_LEASE_REQUIRED_MESSAGE,
+} from '@canopy/core-runtime';
+import {
+  CATALOG_GRANTS,
+  CORE_CATALOG_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS,
+  MCP_ACCOUNT_REPLY_LIMITS,
+} from '@canopy/protocol/canopy-core';
+import { ACCOUNT_MCP_TOOLS_REAUTH_REQUIRED } from '@canopy/protocol/mcp-servers';
+import * as corePlatform from '@canopy/core-platform';
 import type { McpServerFile } from '@canopy/execution-engine/types/mcp-servers';
 import { MCP_SERVER_CHANNELS } from '@canopy/desktop-shared/constants/mcp-server-channels';
+import {
+  cleanUpAfterFailedCancelledRemoval,
+  removeCancelledConnection,
+  type CancelledRemovalState,
+  type CancelledRemovalSteps,
+} from '../../shared/account-mcp-cancel-cleanup';
+import * as electronDaemonAccess from '../canopy-runtime/electron-daemon-access';
+import * as electronDaemonHealth from '../canopy-runtime/electron-daemon-health';
+import * as daemonRuntimeClient from '../canopy-runtime/electron-daemon-runtime-client';
+import * as mcpConnections from '../canopy-cloud/mcp-connections';
+import { accountMcpConnectionsChanged } from '../canopy-cloud/mcp-connections';
+import { removeAccountMcpConnectionOnMain } from '../mcp/account-mcp-main-route';
+import { createBackgroundCapabilityResolver } from '../services/background-capability-context';
+import {
+  DAEMON_MCP_ACCOUNT_CALL_DEADLINE_MS,
+  disconnectAccountMcpConnectionOnRoute,
+  getAccountMcpConnectionOnRoute,
+  isMcpAccountRouteUnavailable,
+  listAccountMcpConnectionsOnRoute,
+  listAccountMcpConnectionsSend,
+  listAccountMcpUpstreamToolsOnRoute,
+  mainRouteRead,
+  mainRouteWrite,
+  removeAccountMcpConnectionOnRoute,
+  removeAccountMcpConnectionSend,
+  setAccountMcpConnectionToolsOnRoute,
+} from '../lib/daemon-mcp-account-route';
 import { registerIpcHandler } from '../ipc/register';
 import { registerMcpServerHandlers } from '../ipc/mcp-servers';
+import * as appErrorPolicy from '../ipc/app-error-policy';
+import { toIpcRejection } from '../ipc/app-error-rejection';
+import {
+  decodeIpcAppError,
+  formatIpcLegacyError,
+} from '@canopy/protocol/app-errors/ipc-rejection';
+import * as paths from '../lib/paths';
 import { getMcpServerFilePath } from '../lib/paths';
 import { CONTROLLER_SERVER_URL_CHANGED } from '../mcp/server-secret-view';
 import { controllerCredentialFreeUrl } from '../remote-control/host/controller-remote-urls';
@@ -752,6 +823,9 @@ describe("a saved MCP server's URLs a paired controller sends back (CAN-7082)", 
     const load = handler(MCP_SERVER_CHANNELS.LOAD_SERVER);
     const save = handler(MCP_SERVER_CHANNELS.SAVE_SERVER);
     const local = { sender: { id: 1 } };
+    // CAN-9913 7.11ap: a host the MCP route does not select keeps it in process.
+    const host = jest.spyOn(corePlatform, 'hostPlatformOperatingSystem');
+    spies.push(host.mockReturnValue('unselected' as never));
     const view = await load(local, SERVER_ID);
     const server = record(view, 'server');
     expect(record(server, 'definition')).toMatchObject({
@@ -1076,4 +1150,2798 @@ describe("a failed MCP reference rewrite in the MCP server dialog's move to this
     await settle();
     expect(moveFailureText()).toBe('');
   });
+});
+
+describe('CAN-3166 S12 MCP account ops on the daemon route', () => {
+  const WINDOW_SENDER = 42;
+  const admissionIdentity = jest.fn<Promise<string | undefined>, []>();
+  const noteFallback = jest.fn();
+  const setConsumerEnabled = jest.fn();
+  const manifest = { has: (): boolean => true };
+  const CONNECTION = {
+    id: 'conn-1',
+    serverKey: 'sk',
+    configId: 'cfg',
+    displayName: 'C1',
+    status: 'CONNECTED',
+    routeId: 'r1',
+    enabledTools: null,
+    kind: 'CURATED',
+  } as const;
+
+  function filesContext(): jest.SpyInstance {
+    return jest
+      .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+      .mockResolvedValue({
+        authorityId: 'local-desktop',
+        canonicalDataRoot: '/data/root',
+      });
+  }
+
+  /** Asserts a single daemon call with an `AbortSignal` options object. */
+  function expectDaemonCall(
+    fn: jest.Mock<
+      Promise<unknown>,
+      [string, unknown, { readonly signal?: AbortSignal }?]
+    >,
+    op: string,
+    params: unknown,
+  ): void {
+    expect(fn).toHaveBeenCalledTimes(1);
+    const call = fn.mock.calls[0];
+    expect(call?.[0]).toBe(op);
+    // Every call also carries main's absolute call deadline (CAN-9911 S12).
+    const sent = call?.[1];
+    const meta =
+      typeof sent === 'object' && sent !== null && '_meta' in sent
+        ? sent._meta
+        : undefined;
+    const deadlineAt =
+      typeof meta === 'object' && meta !== null && 'deadlineAt' in meta
+        ? meta.deadlineAt
+        : undefined;
+    expect(typeof deadlineAt).toBe('string');
+    const expected =
+      typeof params === 'object' &&
+      params !== null &&
+      '_meta' in params &&
+      typeof params._meta === 'object' &&
+      params._meta !== null
+        ? { ...params, _meta: { ...params._meta, deadlineAt } }
+        : params;
+    expect(sent).toEqual(expected);
+    expect(call?.[2]?.signal).toBeInstanceOf(AbortSignal);
+  }
+
+  /** A daemon session whose sends are `query` / `instruction`. */
+  function session(
+    sends: { query?: jest.Mock; instruction?: jest.Mock },
+    signal: AbortSignal = new AbortController().signal,
+    has: () => boolean = manifest.has,
+  ): jest.Mock {
+    const get = jest.fn().mockResolvedValue({
+      client: {
+        signal,
+        manifest: { has },
+        query: sends.query ?? jest.fn(),
+        instruction: sends.instruction ?? jest.fn(),
+      },
+    });
+    jest
+      .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
+      .mockReturnValue({ get } as unknown as ReturnType<
+        typeof electronDaemonAccess.getElectronDaemonConnections
+      >);
+    return get;
+  }
+
+  function accountsAvailable(): void {
+    jest
+      .spyOn(
+        jest.requireMock<{ accountMcpConnectionsAvailable: () => boolean }>(
+          '../mcp/account-catalog',
+        ),
+        'accountMcpConnectionsAvailable',
+      )
+      .mockReturnValue(true);
+  }
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.restoreAllMocks();
+    noteFallback.mockReset();
+    setConsumerEnabled.mockReset();
+    admissionIdentity.mockReset().mockResolvedValue('account-generation-1');
+    jest
+      .spyOn(daemonRuntimeClient, 'getDaemonDomainRoute')
+      .mockReturnValue({ admissionIdentity, admissionRefused: () => true });
+    jest
+      .spyOn(corePlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('darwin');
+    jest
+      .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+      .mockReturnValue({
+        isLatched: () => false,
+        noteFallback,
+        setConsumerEnabled,
+      } as unknown as ReturnType<
+        typeof electronDaemonHealth.getElectronDaemonHealth
+      >);
+    jest.spyOn(paths, 'getDataDir').mockReturnValue('/data/root');
+  });
+
+  it('runs every op in process for main or a remote-bridge window without contacting the daemon', async () => {
+    const context = filesContext();
+    const inProcess = jest.fn().mockResolvedValue(CONNECTION);
+    await expect(
+      getAccountMcpConnectionOnRoute('conn-1', undefined, inProcess),
+    ).resolves.toBe(CONNECTION);
+    const removal = jest.fn().mockResolvedValue({ removed: true });
+    await expect(
+      removeAccountMcpConnectionOnRoute('conn-1', {}, undefined, removal),
+    ).resolves.toEqual({ removed: true });
+    expect(context).not.toHaveBeenCalled();
+    expect(inProcess).toHaveBeenCalledTimes(1);
+    expect(removal).toHaveBeenCalledTimes(1);
+  });
+
+  it('routes a local window IPC read to the daemon and a remote-bridge window in process', async () => {
+    accountsAvailable();
+    filesContext();
+    const query = jest
+      .fn<
+        Promise<unknown>,
+        [string, unknown, { readonly signal?: AbortSignal }?]
+      >()
+      .mockResolvedValue(CONNECTION);
+    session({ query });
+    const inProcess = jest.fn().mockResolvedValue({ ...CONNECTION, id: 'own' });
+    jest
+      .requireMock<{
+        getAccountMcpConnection: jest.Mock;
+      }>('../canopy-cloud/mcp-connections')
+      .getAccountMcpConnection.mockImplementation(inProcess);
+    registerMcpServerHandlers(() => null);
+    const getAccount = handler(MCP_SERVER_CHANNELS.GET_ACCOUNT);
+    await expect(
+      getAccount({ sender: { id: WINDOW_SENDER } }, 'conn-1'),
+    ).resolves.toMatchObject({ id: 'conn-1', status: 'CONNECTED' });
+    expectDaemonCall(query, 'core.catalog.mcpAccount.get', {
+      id: 'conn-1',
+      _meta: { expectedCloudAccountId: 'account-1' },
+    });
+    expect(inProcess).not.toHaveBeenCalled();
+    await expect(
+      getAccount({ sender: { id: CONTROLLER_SENDER } }, 'conn-1'),
+    ).resolves.toMatchObject({ id: 'own' });
+    expect(inProcess).toHaveBeenCalledTimes(1);
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+
+  it("renews main's account cache after a list on either path, without a second in-process fetch", async () => {
+    accountsAvailable();
+    filesContext();
+    const cloud = jest.requireMock<{
+      invalidateAccountMcpConnections: jest.Mock;
+      listAccountMcpConnections: jest.Mock;
+    }>('../canopy-cloud/mcp-connections');
+    cloud.listAccountMcpConnections.mockResolvedValue([]);
+    const query = jest.fn().mockResolvedValue({ connections: [] });
+    session({ query });
+    registerMcpServerHandlers(() => null);
+    const list = handler(MCP_SERVER_CHANNELS.LIST_ACCOUNT_CONNECTIONS);
+    await expect(list({ sender: { id: WINDOW_SENDER } })).resolves.toEqual([]);
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(cloud.invalidateAccountMcpConnections).toHaveBeenCalledTimes(1);
+    // Daemon-served: main refreshes its own cache once, as develop did.
+    expect(cloud.listAccountMcpConnections).toHaveBeenCalledTimes(1);
+    await expect(list({ sender: { id: CONTROLLER_SENDER } })).resolves.toEqual(
+      [],
+    );
+    // In process: the list itself is main's one fetch.
+    expect(cloud.invalidateAccountMcpConnections).toHaveBeenCalledTimes(2);
+    expect(cloud.listAccountMcpConnections).toHaveBeenCalledTimes(2);
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a daemon-served list when the account switched while main renewed its cache', async () => {
+    accountsAvailable();
+    filesContext();
+    const store = jest.requireMock<{
+      peekCanopyCloudAccountId: jest.Mock;
+    }>('../lib/canopy-cloud-account-store');
+    const cloud = jest.requireMock<{
+      listAccountMcpConnections: jest.Mock;
+    }>('../canopy-cloud/mcp-connections');
+    cloud.listAccountMcpConnections.mockImplementation(() => {
+      store.peekCanopyCloudAccountId.mockReturnValue('account-2');
+      return Promise.reject(new Error('account-changed'));
+    });
+    session({ query: jest.fn().mockResolvedValue({ connections: [] }) });
+    registerMcpServerHandlers(() => null);
+    try {
+      await expect(
+        handler(MCP_SERVER_CHANNELS.LIST_ACCOUNT_CONNECTIONS)({
+          sender: { id: WINDOW_SENDER },
+        }),
+      ).rejects.toMatchObject({ code: 'account-changed' });
+    } finally {
+      store.peekCanopyCloudAccountId.mockReturnValue('account-1');
+      cloud.listAccountMcpConnections.mockResolvedValue([]);
+    }
+  });
+
+  it('asks for least-privilege grants per op kind', async () => {
+    filesContext();
+    const get = session({
+      query: jest.fn().mockResolvedValue({ connections: [] }),
+      instruction: jest.fn().mockResolvedValue({}),
+    });
+    await expect(
+      listAccountMcpConnectionsOnRoute(WINDOW_SENDER, jest.fn()),
+    ).resolves.toEqual([]);
+    await disconnectAccountMcpConnectionOnRoute(
+      'conn-1',
+      WINDOW_SENDER,
+      jest.fn(),
+    );
+    const requested = get.mock.calls.map(
+      (call: unknown[]) => (call[0] as { grants: readonly string[] }).grants,
+    );
+    expect(requested).toEqual([
+      [CATALOG_GRANTS.mcpAccountRead],
+      [CATALOG_GRANTS.mcpAccountWrite],
+    ]);
+  });
+
+  it('restores the reauthentication sentinel from the daemon protocol outcome', async () => {
+    filesContext();
+    session({
+      query: jest.fn().mockRejectedValue(
+        new CanopyClientError({
+          kind: 'invalid_argument',
+          code: 'core.catalog.mcpAccount.reauthRequired',
+          message: 'MCP connection requires reauthentication.',
+          retry: { kind: 'never' },
+        }),
+      ),
+    });
+    await expect(
+      listAccountMcpUpstreamToolsOnRoute('conn-1', WINDOW_SENDER, jest.fn()),
+    ).rejects.toThrow(ACCOUNT_MCP_TOOLS_REAUTH_REQUIRED);
+  });
+
+  it("keeps main's own upstream-tools errors, including the sentinel, unchanged", async () => {
+    const sentinel = new Error(ACCOUNT_MCP_TOOLS_REAUTH_REQUIRED);
+    await expect(
+      listAccountMcpUpstreamToolsOnRoute('conn-1', undefined, () =>
+        Promise.reject(sentinel),
+      ),
+    ).rejects.toBe(sentinel);
+    const other = new Error('upstream-500');
+    await expect(
+      listAccountMcpUpstreamToolsOnRoute('conn-1', undefined, () =>
+        Promise.reject(other),
+      ),
+    ).rejects.toBe(other);
+  });
+
+  it('refuses unavailable when daemon host context setup rejects', async () => {
+    jest
+      .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+      .mockRejectedValue(new Error('daemon socket dir missing'));
+    const inProcess = jest.fn().mockResolvedValue(CONNECTION);
+    await expect(
+      getAccountMcpConnectionOnRoute('conn-1', WINDOW_SENDER, inProcess),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(inProcess).not.toHaveBeenCalled();
+    expect(noteFallback).toHaveBeenCalledWith(
+      'mcp_account_route',
+      'host_unavailable',
+    );
+    expect(setConsumerEnabled).toHaveBeenCalledWith('mcp_account_route', true);
+  });
+
+  it('presents a latched refusal of every account window op as the service outage through its registered IPC handler (CAN-9913 7.11ap)', async () => {
+    accountsAvailable();
+    const context = filesContext();
+    jest
+      .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+      .mockReturnValue({
+        isLatched: () => true,
+        noteFallback,
+        setConsumerEnabled,
+      } as unknown as ReturnType<
+        typeof electronDaemonHealth.getElectronDaemonHealth
+      >);
+    // Stable desktop: the window reads the catalog copy, not raw text.
+    jest.spyOn(appErrorPolicy, 'ipcShowsRawErrorDetail').mockReturnValue(false);
+    const cloud = jest.requireMock<{ getAccountMcpConnection: jest.Mock }>(
+      '../canopy-cloud/mcp-connections',
+    );
+    registerMcpServerHandlers(() => null);
+    // Census targets: GET_ACCOUNT, LIST_ACCOUNT_CONNECTIONS,
+    // LIST_ACCOUNT_UPSTREAM_TOOLS and SET_ACCOUNT_TOOLS map to
+    // core.catalog.snapshot.get; REMOVE_ACCOUNT to
+    // core.integration.mcpAccount.remove; DISCONNECT_ACCOUNT to
+    // core.integration.mcpAccount.disconnect.
+    const calls: readonly [string, readonly unknown[]][] = [
+      [MCP_SERVER_CHANNELS.GET_ACCOUNT, ['conn-1']],
+      [MCP_SERVER_CHANNELS.LIST_ACCOUNT_CONNECTIONS, []],
+      [MCP_SERVER_CHANNELS.LIST_ACCOUNT_UPSTREAM_TOOLS, ['conn-1']],
+      [MCP_SERVER_CHANNELS.REMOVE_ACCOUNT, ['conn-1', {}]],
+      [MCP_SERVER_CHANNELS.DISCONNECT_ACCOUNT, ['conn-1']],
+      [MCP_SERVER_CHANNELS.SET_ACCOUNT_TOOLS, ['conn-1', null]],
+    ];
+    for (const [channel, args] of calls) {
+      const thrown = await Promise.resolve(
+        handler(channel)({ sender: { id: WINDOW_SENDER } }, ...args),
+      ).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect([channel, thrown === undefined]).toEqual([channel, false]);
+      // As registerIpcHandler rejects it, and the window decodes Electron's
+      // rejection text.
+      const rejection = toIpcRejection(channel, thrown);
+      const decoded = decodeIpcAppError(
+        formatIpcLegacyError(
+          channel,
+          `${rejection.name}: ${rejection.message}`,
+        ),
+      );
+      expect([channel, decoded?.appError]).toMatchObject([
+        channel,
+        {
+          code: 'external.service_unavailable',
+          kind: 'external',
+          detail: { message: 'external.service_unavailable' },
+        },
+      ]);
+      expect(decoded?.operationFailure).toMatchObject({
+        status: 'unavailable',
+        retry: { kind: 'never' },
+      });
+      expect(decoded?.operationFailure).not.toHaveProperty('code');
+      expect(decoded?.legacy).not.toMatch(
+        /reload|restart|something went wrong|sign in/i,
+      );
+    }
+    // Refused before any setup: no host context, no session, no cloud call.
+    expect(context).not.toHaveBeenCalled();
+    expect(cloud.getAccountMcpConnection).not.toHaveBeenCalled();
+  });
+
+  it('presents a write lost after the send with its uncertain-write code and fixed refresh-first copy through its registered IPC handler (CAN-9913 7.11ap)', async () => {
+    accountsAvailable();
+    filesContext();
+    const controller = new AbortController();
+    session(
+      {
+        instruction: jest.fn().mockImplementation(() => {
+          controller.abort();
+          return Promise.reject(new Error('socket closed'));
+        }),
+      },
+      controller.signal,
+    );
+    // Stable desktop: the window reads the copy main chose, not raw text.
+    jest.spyOn(appErrorPolicy, 'ipcShowsRawErrorDetail').mockReturnValue(false);
+    registerMcpServerHandlers(() => null);
+    const calls: readonly [string, readonly unknown[]][] = [
+      [MCP_SERVER_CHANNELS.REMOVE_ACCOUNT, ['conn-1', {}]],
+      [MCP_SERVER_CHANNELS.DISCONNECT_ACCOUNT, ['conn-1']],
+      [MCP_SERVER_CHANNELS.SET_ACCOUNT_TOOLS, ['conn-1', null]],
+    ];
+    for (const [channel, args] of calls) {
+      const thrown = await Promise.resolve(
+        handler(channel)({ sender: { id: WINDOW_SENDER } }, ...args),
+      ).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      const rejection = toIpcRejection(channel, thrown);
+      const decoded = decodeIpcAppError(
+        formatIpcLegacyError(
+          channel,
+          `${rejection.name}: ${rejection.message}`,
+        ),
+      );
+      expect([channel, decoded?.operationFailure]).toMatchObject([
+        channel,
+        {
+          status: 'unavailable',
+          code: 'core.catalog.mcpAccount.daemonUnavailable',
+          retry: { kind: 'never' },
+        },
+      ]);
+      // The change may have completed: refresh first, never a defect's copy.
+      expect([channel, decoded?.appError]).toMatchObject([
+        channel,
+        {
+          copy: {
+            title: 'The change may have completed.',
+            description: 'Refresh to check before you try again.',
+          },
+        },
+      ]);
+      expect(decoded?.legacy).toContain('The change may have completed.');
+      expect(decoded?.legacy).not.toMatch(/something went wrong|reload/i);
+    }
+  });
+
+  it('refuses a write unavailable when daemon session acquisition rejects (nothing was sent)', async () => {
+    filesContext();
+    jest
+      .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
+      .mockReturnValue({
+        get: jest.fn().mockRejectedValue(new Error('connect ECONNREFUSED')),
+      } as unknown as ReturnType<
+        typeof electronDaemonAccess.getElectronDaemonConnections
+      >);
+    const inProcess = jest.fn().mockResolvedValue({ removed: true });
+    await expect(
+      removeAccountMcpConnectionOnRoute('conn-1', {}, WINDOW_SENDER, inProcess),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(inProcess).not.toHaveBeenCalled();
+    expect(noteFallback).toHaveBeenCalledWith(
+      'mcp_account_route',
+      'connection_lost',
+    );
+  });
+
+  it('answers typed unavailable (never replays) when the session closes mid-instruction', async () => {
+    filesContext();
+    const controller = new AbortController();
+    const instruction = jest.fn().mockImplementation(() => {
+      controller.abort();
+      return Promise.reject(new Error('socket closed'));
+    });
+    session({ instruction }, controller.signal);
+    const inProcess = jest.fn();
+    await expect(
+      setAccountMcpConnectionToolsOnRoute(
+        'conn-1',
+        null,
+        WINDOW_SENDER,
+        inProcess,
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: 'core.catalog.mcpAccount.daemonUnavailable',
+        retry: { kind: 'never' },
+      },
+    });
+    expect(instruction).toHaveBeenCalledTimes(1);
+    expect(inProcess).not.toHaveBeenCalled();
+    expect(noteFallback).not.toHaveBeenCalled();
+  });
+
+  it('refuses a read unavailable when the session closes mid-request', async () => {
+    filesContext();
+    const controller = new AbortController();
+    session(
+      {
+        query: jest.fn().mockImplementation(() => {
+          controller.abort();
+          return Promise.reject(new Error('socket closed'));
+        }),
+      },
+      controller.signal,
+    );
+    const inProcess = jest.fn().mockResolvedValue([]);
+    await expect(
+      listAccountMcpConnectionsOnRoute(WINDOW_SENDER, inProcess),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(noteFallback).toHaveBeenCalledWith(
+      'mcp_account_route',
+      'connection_lost',
+    );
+  });
+
+  it('runs a read in process on a bare capability_unavailable decline', async () => {
+    filesContext();
+    const query = jest.fn().mockRejectedValue(
+      new CanopyClientError({
+        kind: 'capability_unavailable',
+        message: 'Declined.',
+        retry: { kind: 'never' },
+      }),
+    );
+    session({ query });
+    const inProcess = jest.fn().mockResolvedValue(CONNECTION);
+    await expect(
+      getAccountMcpConnectionOnRoute('conn-1', WINDOW_SENDER, inProcess),
+    ).resolves.toBe(CONNECTION);
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(inProcess).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['capability_unavailable', 'not_found'] as const)(
+    'surfaces a bare %s on an instruction without replaying it',
+    async (kind) => {
+      filesContext();
+      const instruction = jest.fn().mockRejectedValue(
+        new CanopyClientError({
+          kind,
+          message: 'Declined.',
+          retry: { kind: 'never' },
+        }),
+      );
+      session({ instruction });
+      const inProcess = jest.fn();
+      const answer = disconnectAccountMcpConnectionOnRoute(
+        'conn-1',
+        WINDOW_SENDER,
+        inProcess,
+      );
+      await expect(answer).rejects.toBeInstanceOf(CanopyOperationError);
+      await expect(answer).rejects.toMatchObject({ payload: { kind } });
+      expect(inProcess).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['accountMismatch', 'core.catalog.mcpAccount.accountMismatch'],
+    ['a lapsed lease', null],
+  ] as const)(
+    'runs an instruction in process on the explicit pre-effect decline %s',
+    async (_label, code) => {
+      filesContext();
+      const instruction = jest.fn().mockRejectedValue(
+        new CanopyClientError(
+          code === null
+            ? {
+                kind: 'not_found',
+                message: DAEMON_LEASE_REQUIRED_MESSAGE,
+                retry: { kind: 'never' },
+              }
+            : {
+                kind: 'failed_precondition',
+                code,
+                message: 'Declined before any cloud call.',
+                retry: { kind: 'never' },
+              },
+        ),
+      );
+      session({ instruction });
+      const inProcess = jest.fn().mockResolvedValue({ removed: true });
+      await expect(
+        removeAccountMcpConnectionOnRoute(
+          'conn-1',
+          {},
+          WINDOW_SENDER,
+          inProcess,
+        ),
+      ).resolves.toEqual({ removed: true });
+      expect(instruction).toHaveBeenCalledTimes(1);
+      expect(inProcess).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    'core.catalog.mcpAccount.hostUnattached',
+    'core.catalog.mcpAccount.notProvisioned',
+  ] as const)(
+    'fails a write closed on the capability_unavailable decline %s, never running it in process',
+    async (code) => {
+      filesContext();
+      const declined = new CanopyClientError({
+        kind: 'capability_unavailable',
+        code,
+        message: 'Declined before any cloud call.',
+        retry: { kind: 'never' },
+      });
+      const instruction = jest.fn().mockRejectedValue(declined);
+      const query = jest.fn().mockRejectedValue(declined);
+      session({ instruction, query });
+      for (const write of [
+        (inProcess: jest.Mock): Promise<unknown> =>
+          removeAccountMcpConnectionOnRoute(
+            'conn-1',
+            {},
+            WINDOW_SENDER,
+            inProcess,
+          ),
+        (inProcess: jest.Mock): Promise<unknown> =>
+          disconnectAccountMcpConnectionOnRoute(
+            'conn-1',
+            WINDOW_SENDER,
+            inProcess,
+          ),
+        (inProcess: jest.Mock): Promise<unknown> =>
+          setAccountMcpConnectionToolsOnRoute(
+            'conn-1',
+            ['a'],
+            WINDOW_SENDER,
+            inProcess,
+          ),
+      ]) {
+        const inProcess = jest.fn().mockResolvedValue({ removed: true });
+        await expect(write(inProcess)).rejects.toMatchObject({
+          payload: { kind: 'capability_unavailable', code },
+        });
+        expect(inProcess).not.toHaveBeenCalled();
+      }
+      expect(instruction).toHaveBeenCalledTimes(3);
+      // A read has no effect: it may still be answered in process.
+      const read = jest.fn().mockResolvedValue(CONNECTION);
+      await expect(
+        getAccountMcpConnectionOnRoute('conn-1', WINDOW_SENDER, read),
+      ).resolves.toBe(CONNECTION);
+      expect(read).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    [
+      'a daemon internal error with no code',
+      new CanopyClientError({
+        kind: 'internal',
+        message: 'Internal error.',
+        retry: { kind: 'never' },
+      }),
+    ],
+    [
+      'a missed call deadline',
+      new CanopyClientError({
+        kind: 'deadline_exceeded',
+        message: 'Deadline exceeded.',
+        retry: { kind: 'never' },
+      }),
+    ],
+    [
+      'a cancelled call',
+      new CanopyClientError({
+        kind: 'cancelled',
+        message: 'Cancelled.',
+        retry: { kind: 'never' },
+      }),
+    ],
+    [
+      "the daemon's unknown cloud outcome",
+      new CanopyClientError({
+        kind: 'unavailable',
+        code: 'core.catalog.mcpAccount.outcomeUnknown',
+        message: 'The change may have completed.',
+        retry: { kind: 'never' },
+      }),
+    ],
+    ['a lost reply on a live session', new Error('reply lost')],
+  ] as const)(
+    'reports a sent write as unknown on %s, never failed and never replayed',
+    async (_label, failure) => {
+      filesContext();
+      const instruction = jest.fn().mockRejectedValue(failure);
+      session({ instruction });
+      const inProcess = jest.fn().mockResolvedValue({});
+      const answer = disconnectAccountMcpConnectionOnRoute(
+        'conn-1',
+        WINDOW_SENDER,
+        inProcess,
+      );
+      await expect(answer).rejects.toBeInstanceOf(CanopyOperationError);
+      await expect(answer).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          code: 'core.catalog.mcpAccount.daemonUnavailable',
+          retry: { kind: 'never' },
+        },
+      });
+      expect(instruction).toHaveBeenCalledTimes(1);
+      expect(inProcess).not.toHaveBeenCalled();
+      expect(noteFallback).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps the cloud's definite write answers definite", async () => {
+    filesContext();
+    const failed = new CanopyClientError({
+      kind: 'invalid_argument',
+      code: 'core.catalog.mcpAccount.connectionFailed',
+      message: 'MCP connection request failed.',
+      retry: { kind: 'never' },
+    });
+    session({ instruction: jest.fn().mockRejectedValue(failed) });
+    const inProcess = jest.fn();
+    await expect(
+      disconnectAccountMcpConnectionOnRoute('conn-1', WINDOW_SENDER, inProcess),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.catalog.mcpAccount.connectionFailed' },
+    });
+    expect(inProcess).not.toHaveBeenCalled();
+  });
+
+  it('bounds every daemon call with a deadline and aborts it with the session', async () => {
+    filesContext();
+    const timeout = jest.spyOn(AbortSignal, 'timeout');
+    const controller = new AbortController();
+    const signals: AbortSignal[] = [];
+    const query = jest
+      .fn()
+      .mockImplementation(
+        (_op: string, _params: unknown, options?: { signal?: AbortSignal }) => {
+          if (options?.signal) signals.push(options.signal);
+          return Promise.resolve({ connections: [] });
+        },
+      );
+    const instruction = jest
+      .fn()
+      .mockImplementation(
+        (_op: string, _params: unknown, options?: { signal?: AbortSignal }) => {
+          if (options?.signal) signals.push(options.signal);
+          return Promise.resolve({});
+        },
+      );
+    session({ query, instruction }, controller.signal);
+    await listAccountMcpConnectionsOnRoute(WINDOW_SENDER, jest.fn());
+    await disconnectAccountMcpConnectionOnRoute(
+      'conn-1',
+      WINDOW_SENDER,
+      jest.fn(),
+    );
+    expect(signals).toHaveLength(2);
+    expect(timeout).toHaveBeenCalledWith(DAEMON_MCP_ACCOUNT_CALL_DEADLINE_MS);
+    expect(DAEMON_MCP_ACCOUNT_CALL_DEADLINE_MS).toBeGreaterThan(60_000);
+    expect(signals.some((signal) => signal.aborted)).toBe(false);
+    controller.abort();
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+  });
+
+  it('caps every MCP account reply on the wire', () => {
+    const list =
+      CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS['core.catalog.mcpAccount.list']
+        .result;
+    const upstream =
+      CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS[
+        'core.catalog.mcpAccount.tools.listUpstream'
+      ].result;
+    const get =
+      CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS['core.catalog.mcpAccount.get']
+        .result;
+    const setTools =
+      CORE_CATALOG_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS[
+        'core.catalog.mcpAccount.tools.set'
+      ].result;
+    const summary = {
+      id: CONNECTION.id,
+      serverKey: CONNECTION.serverKey,
+      configId: CONNECTION.configId,
+      displayName: CONNECTION.displayName,
+      status: CONNECTION.status,
+      kind: CONNECTION.kind,
+    };
+    const rows = (n: number): unknown[] =>
+      Array.from({ length: n }, () => summary);
+    const tools = (n: number): unknown[] =>
+      Array.from({ length: n }, (_v, i) => ({ name: `t${i}` }));
+    expect(
+      list.safeParse({
+        connections: rows(MCP_ACCOUNT_REPLY_LIMITS.connections),
+      }).success,
+    ).toBe(true);
+    expect(
+      list.safeParse({
+        connections: rows(MCP_ACCOUNT_REPLY_LIMITS.connections + 1),
+      }).success,
+    ).toBe(false);
+    expect(
+      upstream.safeParse({ tools: tools(MCP_ACCOUNT_REPLY_LIMITS.tools) })
+        .success,
+    ).toBe(true);
+    expect(
+      upstream.safeParse({ tools: tools(MCP_ACCOUNT_REPLY_LIMITS.tools + 1) })
+        .success,
+    ).toBe(false);
+    expect(
+      upstream.safeParse({
+        tools: [
+          {
+            name: 't',
+            description: 'x'.repeat(MCP_ACCOUNT_REPLY_LIMITS.longTextChars + 1),
+          },
+        ],
+      }).success,
+    ).toBe(false);
+    for (const schema of [get, setTools]) {
+      expect(schema.safeParse(CONNECTION).success).toBe(true);
+      expect(
+        schema.safeParse({
+          ...CONNECTION,
+          displayName: 'x'.repeat(MCP_ACCOUNT_REPLY_LIMITS.textChars + 1),
+        }).success,
+      ).toBe(false);
+      expect(
+        schema.safeParse({
+          ...CONNECTION,
+          enabledTools: Array.from(
+            { length: MCP_ACCOUNT_REPLY_LIMITS.tools + 1 },
+            (_v, i) => `t${i}`,
+          ),
+        }).success,
+      ).toBe(false);
+    }
+  });
+
+  it("surfaces the cloud's missing connections API on a write but reads it in process", async () => {
+    filesContext();
+    const declined = new CanopyClientError({
+      kind: 'capability_unavailable',
+      code: 'core.catalog.mcpAccount.capabilityUnavailable',
+      message: 'This cloud does not offer account MCP connections.',
+      retry: { kind: 'never' },
+    });
+    session({
+      query: jest.fn().mockRejectedValue(declined),
+      instruction: jest.fn().mockRejectedValue(declined),
+    });
+    // A write is not replayed: main's cached capability could still send it.
+    const write = jest.fn();
+    await expect(
+      removeAccountMcpConnectionOnRoute('conn-1', {}, WINDOW_SENDER, write),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.catalog.mcpAccount.capabilityUnavailable' },
+    });
+    expect(write).not.toHaveBeenCalled();
+    const read = jest.fn().mockResolvedValue(CONNECTION);
+    await expect(
+      getAccountMcpConnectionOnRoute('conn-1', WINDOW_SENDER, read),
+    ).resolves.toBe(CONNECTION);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('never falls back under an account other than the one the request started with', async () => {
+    filesContext();
+    const accountId = jest.requireMock<{
+      peekCanopyCloudAccountId: jest.Mock;
+    }>('../lib/canopy-cloud-account-store').peekCanopyCloudAccountId;
+    const instruction = jest
+      .fn<
+        Promise<unknown>,
+        [string, unknown, { readonly signal?: AbortSignal }?]
+      >()
+      .mockImplementation(() => {
+        // The user switches accounts while the daemon refuses the old one.
+        accountId.mockReturnValue('account-2');
+        return Promise.reject(
+          new CanopyClientError({
+            kind: 'failed_precondition',
+            code: 'core.catalog.mcpAccount.accountMismatch',
+            message: 'Another account.',
+            retry: { kind: 'never' },
+          }),
+        );
+      });
+    session({ instruction });
+    const inProcess = jest.fn();
+    try {
+      await expect(
+        removeAccountMcpConnectionOnRoute(
+          'conn-1',
+          {},
+          WINDOW_SENDER,
+          inProcess,
+        ),
+      ).rejects.toMatchObject({
+        payload: { code: 'core.catalog.mcpAccount.accountUnavailable' },
+      });
+      expectDaemonCall(instruction, 'core.catalog.mcpAccount.remove', {
+        id: 'conn-1',
+        _meta: { expectedCloudAccountId: 'account-1' },
+      });
+      expect(inProcess).not.toHaveBeenCalled();
+    } finally {
+      accountId.mockReturnValue('account-1');
+    }
+  });
+
+  it('routes a write on win32 when custody and the write capability are admitted', async () => {
+    jest
+      .spyOn(corePlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('win32');
+    filesContext();
+    const instruction = jest
+      .fn<
+        Promise<unknown>,
+        [string, unknown, { readonly signal?: AbortSignal }?]
+      >()
+      .mockResolvedValue({ removed: true });
+    session({ instruction });
+    const inProcess = jest.fn();
+    await expect(
+      removeAccountMcpConnectionOnRoute(
+        'conn-1',
+        { unlessConnected: false },
+        WINDOW_SENDER,
+        inProcess,
+      ),
+    ).resolves.toEqual({ removed: true });
+    expectDaemonCall(instruction, 'core.catalog.mcpAccount.remove', {
+      id: 'conn-1',
+      unlessConnected: false,
+      _meta: { expectedCloudAccountId: 'account-1' },
+    });
+    expect(inProcess).not.toHaveBeenCalled();
+  });
+
+  it('sends nothing to the daemon without a signed-in account to bind', async () => {
+    const accountId = jest.requireMock<{
+      peekCanopyCloudAccountId: jest.Mock;
+    }>('../lib/canopy-cloud-account-store').peekCanopyCloudAccountId;
+    accountId.mockReturnValueOnce(null);
+    filesContext();
+    const instruction = jest.fn();
+    session({ instruction });
+    const inProcess = jest.fn().mockResolvedValue({ removed: true });
+    await expect(
+      removeAccountMcpConnectionOnRoute('conn-1', {}, WINDOW_SENDER, inProcess),
+    ).resolves.toEqual({ removed: true });
+    expect(instruction).not.toHaveBeenCalled();
+    expect(inProcess).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not contact the daemon when cloud custody composition is unselected', async () => {
+    jest
+      .spyOn(daemonRuntimeClient, 'getDaemonDomainRoute')
+      .mockReturnValue(null);
+    const context = filesContext();
+    const inProcess = jest.fn().mockResolvedValue({ removed: true });
+    await expect(
+      removeAccountMcpConnectionOnRoute('conn-1', {}, WINDOW_SENDER, inProcess),
+    ).resolves.toEqual({ removed: true });
+    expect(context).not.toHaveBeenCalled();
+    expect(inProcess).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    'missing custody',
+    'missing Windows peer capability',
+    'changed account',
+  ])('does not replay a write with %s', async (scenario) => {
+    filesContext();
+    const instruction = jest.fn().mockImplementation(() => {
+      if (scenario === 'changed account')
+        admissionIdentity.mockResolvedValue('account-generation-2');
+      return Promise.resolve({ removed: true });
+    });
+    session(
+      { instruction },
+      undefined,
+      (): boolean => scenario !== 'missing Windows peer capability',
+    );
+    if (scenario === 'missing custody')
+      admissionIdentity.mockResolvedValue(undefined);
+    const inProcess = jest.fn().mockResolvedValue({ removed: false });
+    const answer = removeAccountMcpConnectionOnRoute(
+      'conn-1',
+      {},
+      WINDOW_SENDER,
+      inProcess,
+    );
+    if (scenario === 'changed account') {
+      // The write was sent: a changed account makes the outcome uncertain.
+      await expect(answer).rejects.toMatchObject({
+        payload: { code: 'core.catalog.mcpAccount.daemonUnavailable' },
+      });
+      expect(instruction).toHaveBeenCalledTimes(1);
+      expect(inProcess).not.toHaveBeenCalled();
+    } else {
+      await expect(answer).resolves.toEqual({ removed: false });
+      expect(instruction).not.toHaveBeenCalled();
+      expect(inProcess).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('invalidates account state after an uncertain removal without replaying it', async () => {
+    accountsAvailable();
+    filesContext();
+    const failure = new Error('daemon response lost');
+    const instruction = jest.fn().mockRejectedValue(failure);
+    const controller = new AbortController();
+    controller.abort();
+    session({ instruction }, controller.signal);
+    registerMcpServerHandlers(() => null);
+    const removeAccount = handler(MCP_SERVER_CHANNELS.REMOVE_ACCOUNT);
+    await expect(
+      removeAccount({ sender: { id: WINDOW_SENDER } }, 'conn-1', {}),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.catalog.mcpAccount.daemonUnavailable' },
+    });
+    expect(instruction).toHaveBeenCalledTimes(1);
+    expect(accountMcpConnectionsChanged).toHaveBeenCalledTimes(1);
+    await expect(
+      removeAccount({ sender: { id: WINDOW_SENDER } }, 'conn-1', {
+        invalid: true,
+      }),
+    ).rejects.toThrow();
+    expect(instruction).toHaveBeenCalledTimes(1);
+    expect(accountMcpConnectionsChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('invalidates account state after an uncertain disconnect without replaying it', async () => {
+    accountsAvailable();
+    filesContext();
+    const controller = new AbortController();
+    controller.abort();
+    const instruction = jest
+      .fn()
+      .mockRejectedValue(new Error('daemon response lost'));
+    session({ instruction }, controller.signal);
+    registerMcpServerHandlers(() => null);
+    await expect(
+      handler(MCP_SERVER_CHANNELS.DISCONNECT_ACCOUNT)(
+        { sender: { id: WINDOW_SENDER } },
+        'conn-1',
+      ),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.catalog.mcpAccount.daemonUnavailable' },
+    });
+    expect(instruction).toHaveBeenCalledTimes(1);
+    expect(accountMcpConnectionsChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends the call deadline to the daemon as _meta.deadlineAt', async () => {
+    filesContext();
+    const metas: unknown[] = [];
+    const metaOf = (params: unknown): unknown =>
+      typeof params === 'object' && params !== null && '_meta' in params
+        ? params._meta
+        : undefined;
+    const query = jest
+      .fn()
+      .mockImplementation((_op: string, params: unknown) => {
+        metas.push(metaOf(params));
+        return Promise.resolve({ connections: [] });
+      });
+    const instruction = jest
+      .fn()
+      .mockImplementation((_op: string, params: unknown) => {
+        metas.push(metaOf(params));
+        return Promise.resolve({});
+      });
+    session({ query, instruction });
+    const before = Date.now();
+    await listAccountMcpConnectionsOnRoute(WINDOW_SENDER, jest.fn());
+    await disconnectAccountMcpConnectionOnRoute(
+      'conn-1',
+      WINDOW_SENDER,
+      jest.fn(),
+    );
+    const after = Date.now();
+    expect(metas).toHaveLength(2);
+    for (const meta of metas) {
+      expect(meta).toMatchObject({ expectedCloudAccountId: 'account-1' });
+      const deadlineAt =
+        typeof meta === 'object' &&
+        meta !== null &&
+        'deadlineAt' in meta &&
+        typeof meta.deadlineAt === 'string'
+          ? Date.parse(meta.deadlineAt)
+          : Number.NaN;
+      expect(Number.isFinite(deadlineAt)).toBe(true);
+      expect(deadlineAt).toBeGreaterThanOrEqual(
+        before + DAEMON_MCP_ACCOUNT_CALL_DEADLINE_MS,
+      );
+      expect(deadlineAt).toBeLessThanOrEqual(
+        after + DAEMON_MCP_ACCOUNT_CALL_DEADLINE_MS,
+      );
+    }
+  });
+
+  describe("main's own callers on the route (CAN-9913 S12-G)", () => {
+    const LIST = 'core.catalog.mcpAccount.list';
+    const REMOVE = 'core.catalog.mcpAccount.remove';
+    const accountId = (): jest.Mock =>
+      jest.requireMock<{ peekCanopyCloudAccountId: jest.Mock }>(
+        '../lib/canopy-cloud-account-store',
+      ).peekCanopyCloudAccountId;
+    const removeOnMain = (
+      inProcess: () => Promise<{ removed: boolean }>,
+      beforeSend?: () => void,
+    ): Promise<{ removed: boolean }> =>
+      mainRouteWrite(
+        REMOVE,
+        removeAccountMcpConnectionSend('conn-1', {}),
+        inProcess,
+        { beforeSend },
+      );
+    const rejection = (answer: Promise<unknown>): Promise<unknown> =>
+      answer.then(
+        () => {
+          throw new Error('expected a rejection');
+        },
+        (error: unknown) => error,
+      );
+    const declined = (): CanopyClientError =>
+      new CanopyClientError({
+        kind: 'failed_precondition',
+        code: 'core.catalog.mcpAccount.accountMismatch',
+        message: 'Another account.',
+        retry: { kind: 'never' },
+      });
+
+    it('sends a main read to the daemon without a window sender', async () => {
+      filesContext();
+      const query = jest
+        .fn<
+          Promise<unknown>,
+          [string, unknown, { readonly signal?: AbortSignal }?]
+        >()
+        .mockResolvedValue({ connections: [] });
+      session({ query });
+      const inProcess = jest.fn();
+      await expect(
+        mainRouteRead(LIST, listAccountMcpConnectionsSend(), inProcess),
+      ).resolves.toEqual([]);
+      expectDaemonCall(query, LIST, {
+        _meta: { expectedCloudAccountId: 'account-1' },
+      });
+      expect(inProcess).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a latched daemon', 'latched'],
+      ['an unreachable daemon', 'unreachable'],
+      ['an unsettled admission', 'unsettled'],
+    ] as const)(
+      'marks %s as route-unavailable with nothing sent',
+      async (_label, scenario) => {
+        const query = jest.fn();
+        if (scenario === 'unreachable')
+          jest
+            .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+            .mockRejectedValue(new Error('daemon socket dir missing'));
+        else filesContext();
+        session({ query });
+        if (scenario === 'latched')
+          jest
+            .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+            .mockReturnValue({
+              isLatched: () => true,
+              noteFallback,
+              setConsumerEnabled,
+            } as unknown as ReturnType<
+              typeof electronDaemonHealth.getElectronDaemonHealth
+            >);
+        if (scenario === 'unsettled') {
+          admissionIdentity.mockResolvedValue(undefined);
+          jest
+            .spyOn(daemonRuntimeClient, 'getDaemonDomainRoute')
+            .mockReturnValue({
+              admissionIdentity,
+              admissionRefused: () => false,
+            });
+        }
+        const inProcess = jest.fn();
+        const error = await rejection(
+          mainRouteRead(LIST, listAccountMcpConnectionsSend(), inProcess),
+        );
+        expect(error).toMatchObject({ payload: { kind: 'unavailable' } });
+        expect(isMcpAccountRouteUnavailable(error)).toBe(true);
+        expect(query).not.toHaveBeenCalled();
+        expect(inProcess).not.toHaveBeenCalled();
+      },
+    );
+
+    it('marks an account switched mid-request as route-unavailable, never an uncertain write or a look-alike', async () => {
+      filesContext();
+      const switched = jest.fn().mockImplementation(() => {
+        accountId().mockReturnValue('account-2');
+        return Promise.reject(declined());
+      });
+      session({ instruction: switched });
+      const inProcess = jest.fn();
+      try {
+        const error = await rejection(removeOnMain(inProcess));
+        expect(error).toMatchObject({
+          payload: { code: 'core.catalog.mcpAccount.accountUnavailable' },
+        });
+        expect(isMcpAccountRouteUnavailable(error)).toBe(true);
+        expect(inProcess).not.toHaveBeenCalled();
+      } finally {
+        accountId().mockReturnValue('account-1');
+      }
+      const controller = new AbortController();
+      session(
+        {
+          instruction: jest.fn().mockImplementation(() => {
+            controller.abort();
+            return Promise.reject(new Error('socket closed'));
+          }),
+        },
+        controller.signal,
+      );
+      const uncertain = await rejection(removeOnMain(inProcess));
+      expect(uncertain).toMatchObject({
+        payload: { code: 'core.catalog.mcpAccount.daemonUnavailable' },
+      });
+      expect(isMcpAccountRouteUnavailable(uncertain)).toBe(false);
+      const lookAlike = new CanopyOperationError({
+        kind: 'unavailable',
+        message:
+          "The app's background service is unavailable. Try again in a moment.",
+        retry: { kind: 'never' },
+      });
+      expect(isMcpAccountRouteUnavailable(lookAlike)).toBe(false);
+      expect(isMcpAccountRouteUnavailable(new Error('x'))).toBe(false);
+    });
+
+    it('runs beforeSend right before the daemon send and again before the in-process fallback after a pre-effect decline', async () => {
+      filesContext();
+      const steps: string[] = [];
+      session({
+        instruction: jest.fn().mockImplementation(() => {
+          steps.push('daemon');
+          return Promise.reject(declined());
+        }),
+      });
+      await expect(
+        removeOnMain(
+          () => {
+            steps.push('in process');
+            return Promise.resolve({ removed: true });
+          },
+          () => {
+            steps.push('beforeSend');
+          },
+        ),
+      ).resolves.toEqual({ removed: true });
+      expect(steps).toEqual([
+        'beforeSend',
+        'daemon',
+        'beforeSend',
+        'in process',
+      ]);
+    });
+
+    it('runs beforeSend before a direct in-process write when the route is unselected', async () => {
+      jest
+        .spyOn(daemonRuntimeClient, 'getDaemonDomainRoute')
+        .mockReturnValue(null);
+      const steps: string[] = [];
+      await expect(
+        removeOnMain(
+          () => {
+            steps.push('in process');
+            return Promise.resolve({ removed: false });
+          },
+          () => {
+            steps.push('beforeSend');
+          },
+        ),
+      ).resolves.toEqual({ removed: false });
+      expect(steps).toEqual(['beforeSend', 'in process']);
+    });
+
+    it.each(['daemon', 'in process'] as const)(
+      'sends nothing on the %s path when beforeSend throws, and rethrows it unchanged',
+      async (path) => {
+        filesContext();
+        if (path === 'in process')
+          jest
+            .spyOn(daemonRuntimeClient, 'getDaemonDomainRoute')
+            .mockReturnValue(null);
+        const instruction = jest.fn();
+        const get = session({ instruction });
+        const changed = new Error('account-changed');
+        const inProcess = jest.fn();
+        await expect(
+          removeOnMain(inProcess, () => {
+            throw changed;
+          }),
+        ).rejects.toBe(changed);
+        expect(get).not.toHaveBeenCalled();
+        expect(instruction).not.toHaveBeenCalled();
+        expect(inProcess).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  describe("main's MCP account callers on the route (CAN-9911 S12-G)", () => {
+    const LIST = 'core.catalog.mcpAccount.list';
+    const REMOVE = 'core.catalog.mcpAccount.remove';
+    // The daemon's list rows carry no routeId or enabledTools.
+    const SUMMARY = {
+      id: 'conn-1',
+      serverKey: 'sk',
+      configId: 'cfg',
+      displayName: 'C1',
+      status: 'CONNECTED',
+      kind: 'CURATED',
+    } as const;
+    const transientRefusal = {
+      allow: false,
+      reason: 'unknown-provenance',
+      transient: true,
+    };
+    const latch = (): void => {
+      jest
+        .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+        .mockReturnValue({
+          isLatched: () => true,
+          noteFallback,
+          setConsumerEnabled,
+        } as unknown as ReturnType<
+          typeof electronDaemonHealth.getElectronDaemonHealth
+        >);
+    };
+    const connectionFailed = (): CanopyClientError =>
+      new CanopyClientError({
+        kind: 'invalid_argument',
+        code: 'core.catalog.mcpAccount.connectionFailed',
+        message: 'MCP connection request failed.',
+        retry: { kind: 'never' },
+      });
+    const authorizeAccountServer = (): Promise<unknown> =>
+      createBackgroundCapabilityResolver(() =>
+        Promise.resolve({ allow: true }),
+      )({
+        selections: {
+          collectionIds: [],
+          skillRefs: [],
+          pluginRefs: [],
+          mcpServerRefs: [{ serverId: 'account:conn-1', configId: 'cfg' }],
+        },
+      });
+    const inProcessList = (): jest.MockedFunction<
+      typeof mcpConnections.listAccountMcpConnections
+    > => jest.mocked(mcpConnections.listAccountMcpConnections);
+    const inProcessRemove = (): jest.MockedFunction<
+      typeof mcpConnections.removeAccountMcpConnection
+    > => jest.mocked(mcpConnections.removeAccountMcpConnection);
+
+    beforeEach(() => {
+      accountsAvailable();
+      inProcessList().mockReset();
+      inProcessRemove().mockReset();
+    });
+
+    it('background authorization reads the account list from the daemon', async () => {
+      filesContext();
+      const query = jest
+        .fn<
+          Promise<unknown>,
+          [string, unknown, { readonly signal?: AbortSignal }?]
+        >()
+        .mockResolvedValue({ connections: [SUMMARY] });
+      session({ query });
+      await expect(authorizeAccountServer()).resolves.toEqual({ allow: true });
+      expectDaemonCall(query, LIST, {
+        _meta: { expectedCloudAccountId: 'account-1' },
+      });
+      expect(inProcessList()).not.toHaveBeenCalled();
+    });
+
+    it.each(['latched', 'connection failed'] as const)(
+      'background authorization refuses transiently, never missing, when the daemon list is %s',
+      async (scenario) => {
+        filesContext();
+        const query = jest.fn().mockRejectedValue(connectionFailed());
+        session({ query });
+        if (scenario === 'latched') latch();
+        await expect(authorizeAccountServer()).resolves.toEqual(
+          transientRefusal,
+        );
+        expect(query).toHaveBeenCalledTimes(scenario === 'latched' ? 0 : 1);
+        expect(inProcessList()).not.toHaveBeenCalled();
+      },
+    );
+
+    it('removes an installed account connection through the daemon after validateCurrent, then drops main caches', async () => {
+      filesContext();
+      const steps: string[] = [];
+      const instruction = jest
+        .fn<
+          Promise<unknown>,
+          [string, unknown, { readonly signal?: AbortSignal }?]
+        >()
+        .mockImplementation(() => {
+          steps.push('daemon');
+          return Promise.resolve({ removed: true });
+        });
+      session({ instruction });
+      await expect(
+        removeAccountMcpConnectionOnMain('conn-1', () => {
+          steps.push('validateCurrent');
+          return Promise.resolve();
+        }),
+      ).resolves.toEqual({ removed: true });
+      expect(steps).toEqual(['validateCurrent', 'daemon']);
+      expectDaemonCall(instruction, REMOVE, {
+        id: 'conn-1',
+        _meta: { expectedCloudAccountId: 'account-1' },
+      });
+      expect(inProcessRemove()).not.toHaveBeenCalled();
+      expect(accountMcpConnectionsChanged).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      'a definite refusal',
+      'a dropped session',
+      'a latched daemon',
+    ] as const)(
+      'fails an installed account removal closed on %s, never retried in process',
+      async (scenario) => {
+        filesContext();
+        const controller = new AbortController();
+        const instruction = jest.fn().mockImplementation(() => {
+          if (scenario === 'a dropped session') {
+            controller.abort();
+            return Promise.reject(new Error('socket closed'));
+          }
+          return Promise.reject(connectionFailed());
+        });
+        session({ instruction }, controller.signal);
+        if (scenario === 'a latched daemon') latch();
+        await expect(
+          removeAccountMcpConnectionOnMain('conn-1', () => Promise.resolve()),
+        ).rejects.toMatchObject({
+          payload:
+            scenario === 'a definite refusal'
+              ? { code: 'core.catalog.mcpAccount.connectionFailed' }
+              : scenario === 'a dropped session'
+                ? { code: 'core.catalog.mcpAccount.daemonUnavailable' }
+                : { kind: 'unavailable' },
+        });
+        expect(instruction).toHaveBeenCalledTimes(
+          scenario === 'a latched daemon' ? 0 : 1,
+        );
+        expect(inProcessRemove()).not.toHaveBeenCalled();
+        expect(accountMcpConnectionsChanged).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('sends nothing when validateCurrent refuses an installed account removal', async () => {
+      filesContext();
+      const instruction = jest.fn();
+      session({ instruction });
+      const changed = new Error('account-changed');
+      await expect(
+        removeAccountMcpConnectionOnMain('conn-1', () =>
+          Promise.reject(changed),
+        ),
+      ).rejects.toBe(changed);
+      expect(instruction).not.toHaveBeenCalled();
+      expect(inProcessRemove()).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('cancelled sign-in cleanup after a failed removal (CAN-9911 S12)', () => {
+    function cleanupSteps(rows: readonly { id: string }[] | Error): {
+      calls: string[];
+      steps: CancelledRemovalSteps;
+    } {
+      const calls: string[] = [];
+      return {
+        calls,
+        steps: {
+          list: () => {
+            calls.push('list');
+            return rows instanceof Error
+              ? Promise.reject(rows)
+              : Promise.resolve(rows);
+          },
+          disconnect: () => {
+            calls.push('disconnect');
+            return Promise.resolve();
+          },
+        },
+      };
+    }
+    const unknownRemoval = {
+      status: 'unavailable',
+      code: 'core.catalog.mcpAccount.daemonUnavailable',
+    };
+
+    it('refreshes before any further mutation when the removal outcome is unknown', async () => {
+      // The removal took effect: nothing left to sign out.
+      let run = cleanupSteps([{ id: 'other' }]);
+      await expect(
+        cleanUpAfterFailedCancelledRemoval('conn-1', unknownRemoval, run.steps),
+      ).resolves.toBe('settled');
+      expect(run.calls).toEqual(['list']);
+      // Still listed after the refresh: only then sign it out.
+      run = cleanupSteps([{ id: 'conn-1' }]);
+      await expect(
+        cleanUpAfterFailedCancelledRemoval('conn-1', unknownRemoval, run.steps),
+      ).resolves.toBe('settled');
+      expect(run.calls).toEqual(['list', 'disconnect']);
+      // No refresh: no mutation, and the cleanup stays open for a retry.
+      run = cleanupSteps(new Error('offline'));
+      await expect(
+        cleanUpAfterFailedCancelledRemoval('conn-1', unknownRemoval, run.steps),
+      ).resolves.toBe('unresolved');
+      expect(run.calls).toEqual(['list']);
+      // A failure preload could not attribute proves nothing either.
+      run = cleanupSteps([]);
+      await expect(
+        cleanUpAfterFailedCancelledRemoval('conn-1', undefined, run.steps),
+      ).resolves.toBe('settled');
+      expect(run.calls).toEqual(['list']);
+      // A definite answer that admits unknown effects is still unknown.
+      run = cleanupSteps([]);
+      await expect(
+        cleanUpAfterFailedCancelledRemoval(
+          'conn-1',
+          { status: 'failed_precondition', effects: 'unknown' },
+          run.steps,
+        ),
+      ).resolves.toBe('settled');
+      expect(run.calls).toEqual(['list']);
+    });
+
+    it('signs out after a definite refusal without a refresh', async () => {
+      const run = cleanupSteps([]);
+      await expect(
+        cleanUpAfterFailedCancelledRemoval(
+          'conn-1',
+          { status: 'permission_denied' },
+          run.steps,
+        ),
+      ).resolves.toBe('settled');
+      expect(run.calls).toEqual(['disconnect']);
+    });
+
+    it('refreshes after a lease-ending not_found or failed_precondition before settling', async () => {
+      // The control plane answers an in-flight call whose lease expired with
+      // a bare not_found, and one whose lease moved with failed_precondition,
+      // whatever the removal did: the row may still be there.
+      for (const status of ['not_found', 'failed_precondition']) {
+        let run = cleanupSteps([{ id: 'conn-1' }]);
+        await expect(
+          cleanUpAfterFailedCancelledRemoval('conn-1', { status }, run.steps),
+        ).resolves.toBe('settled');
+        expect(run.calls).toEqual(['list', 'disconnect']);
+        run = cleanupSteps([]);
+        await expect(
+          cleanUpAfterFailedCancelledRemoval('conn-1', { status }, run.steps),
+        ).resolves.toBe('settled');
+        expect(run.calls).toEqual(['list']);
+        run = cleanupSteps(new Error('offline'));
+        await expect(
+          cleanUpAfterFailedCancelledRemoval('conn-1', { status }, run.steps),
+        ).resolves.toBe('unresolved');
+        expect(run.calls).toEqual(['list']);
+      }
+    });
+
+    it('resumes an unresolved cleanup with a refresh and never sends the removal twice', async () => {
+      const calls: string[] = [];
+      let listed: readonly { id: string }[] | Error = new Error('offline');
+      const state: CancelledRemovalState = {};
+      const steps = {
+        remove: (): Promise<void> => {
+          calls.push('remove');
+          return Promise.reject(new Error('outcome unknown'));
+        },
+        failure: (): undefined => undefined,
+        list: (): Promise<readonly { id: string }[]> => {
+          calls.push('list');
+          return listed instanceof Error
+            ? Promise.reject(listed)
+            : Promise.resolve(listed);
+        },
+        disconnect: (): Promise<void> => {
+          calls.push('disconnect');
+          return Promise.resolve();
+        },
+      };
+      // First cleanup (Cancel): the removal's outcome is unknown and the
+      // refresh fails, so nothing settles.
+      await expect(
+        removeCancelledConnection('conn-1', state, steps),
+      ).resolves.toBe('unresolved');
+      expect(calls).toEqual(['remove', 'list']);
+      // Second cleanup (the sign-in poll's rollback): still no refresh, so
+      // still no mutation, and above all no second removal.
+      await expect(
+        removeCancelledConnection('conn-1', state, steps),
+      ).resolves.toBe('unresolved');
+      expect(calls).toEqual(['remove', 'list', 'list']);
+      // Third cleanup: the refresh still lists the row, so it is signed out.
+      listed = [{ id: 'conn-1' }];
+      await expect(
+        removeCancelledConnection('conn-1', state, steps),
+      ).resolves.toBe('settled');
+      expect(calls).toEqual(['remove', 'list', 'list', 'list', 'disconnect']);
+      // A different row is a fresh removal, not a resumed one.
+      calls.length = 0;
+      await expect(
+        removeCancelledConnection('conn-2', state, steps),
+      ).resolves.toBe('settled');
+      expect(calls).toEqual(['remove', 'list']);
+    });
+
+    it('settles a cancelled removal that succeeds without a refresh', async () => {
+      const calls: string[] = [];
+      await expect(
+        removeCancelledConnection(
+          'conn-1',
+          {},
+          {
+            remove: () => {
+              calls.push('remove');
+              return Promise.resolve();
+            },
+            failure: () => undefined,
+            list: () => {
+              calls.push('list');
+              return Promise.resolve([]);
+            },
+            disconnect: () => {
+              calls.push('disconnect');
+              return Promise.resolve();
+            },
+          },
+        ),
+      ).resolves.toBe('settled');
+      expect(calls).toEqual(['remove']);
+    });
+
+    it('keeps a removal unresolved when its fallback sign-out fails, and never sends it again', async () => {
+      const calls: string[] = [];
+      let signOutFails = true;
+      const state: CancelledRemovalState = {};
+      const steps = {
+        remove: (): Promise<void> => {
+          calls.push('remove');
+          return Promise.reject(new Error('outcome unknown'));
+        },
+        failure: (): undefined => undefined,
+        list: (): Promise<readonly { id: string }[]> => {
+          calls.push('list');
+          return Promise.resolve([{ id: 'conn-1' }]);
+        },
+        disconnect: (): Promise<void> => {
+          calls.push('disconnect');
+          return signOutFails
+            ? Promise.reject(new Error('Could not disconnect.'))
+            : Promise.resolve();
+        },
+      };
+      // Cancel: the removal's outcome is unknown, the refresh still lists the
+      // row, and signing it out fails, so nothing is settled.
+      await expect(
+        removeCancelledConnection('conn-1', state, steps),
+      ).resolves.toBe('unresolved');
+      expect(calls).toEqual(['remove', 'list', 'disconnect']);
+      expect(state.uncertainRemovalId).toBe('conn-1');
+      // The next cleanup refreshes and signs out; it never removes again.
+      signOutFails = false;
+      await expect(
+        removeCancelledConnection('conn-1', state, steps),
+      ).resolves.toBe('settled');
+      expect(calls).toEqual([
+        'remove',
+        'list',
+        'disconnect',
+        'list',
+        'disconnect',
+      ]);
+      expect(state.uncertainRemovalId).toBeUndefined();
+    });
+
+    describe("through the account MCP hook's sign-in lifecycle", () => {
+      let react: typeof ReactModule;
+      let reactDom: typeof ReactDomClient;
+      let hooks: typeof UseAccountMcpActions;
+      let dom: JSDOM | undefined;
+      const domGlobals: string[] = [];
+
+      beforeAll(async () => {
+        dom = new JSDOM('<!doctype html><html><body></body></html>', {
+          url: 'http://localhost/',
+        });
+        for (const key of Object.getOwnPropertyNames(dom.window)) {
+          if (key in globalThis) continue;
+          Object.defineProperty(globalThis, key, {
+            configurable: true,
+            writable: true,
+            value: Reflect.get(dom.window, key),
+          });
+          domGlobals.push(key);
+        }
+        Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
+        react = await import('react');
+        reactDom = await import('react-dom/client');
+        hooks = await import('../../renderer/src/hooks/useAccountMcpActions');
+      });
+      afterAll(() => {
+        Reflect.deleteProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT');
+        for (const key of domGlobals.splice(0))
+          Reflect.deleteProperty(globalThis, key);
+        dom?.window.close();
+        dom = undefined;
+      });
+
+      type Deferred<T> = {
+        promise: Promise<T>;
+        resolve: (value: T) => void;
+        reject: (error: unknown) => void;
+      };
+      function deferred<T>(): Deferred<T> {
+        let resolve: (value: T) => void = () => undefined;
+        let reject: (error: unknown) => void = () => undefined;
+        const promise = new Promise<T>((done, fail) => {
+          resolve = done;
+          reject = fail;
+        });
+        return { promise, resolve, reject };
+      }
+      const summary = (status: string): Record<string, unknown> => ({
+        id: 'conn-1',
+        serverKey: 'srv',
+        configId: 'default',
+        displayName: 'Lifecycle probe',
+        status,
+        routeId: 'route-1',
+        enabledTools: null,
+        kind: 'CATALOG',
+        hasExtraHeaders: false,
+      });
+      const settle = async (): Promise<void> => {
+        for (let turn = 0; turn < 10; turn += 1)
+          await react.act(async () => {
+            await Promise.resolve();
+          });
+      };
+
+      type Lifecycle = {
+        calls: string[];
+        poll: Deferred<unknown>;
+        abandon: Deferred<void>;
+        rows: { id: string }[];
+        removeFails: boolean;
+        disconnectFailures: number;
+      };
+      function mount(life: Lifecycle): {
+        actions: () => ReturnType<typeof hooks.useAccountMcpActions>;
+        unmount: () => void;
+      } {
+        Reflect.set(window, 'api', {
+          loadCanopyCloudAccount: () =>
+            Promise.resolve({ account: { id: 'acct-1' } }),
+        });
+        Reflect.set(window, 'mcpServers', {
+          startAccountConnection: () => {
+            life.calls.push('start');
+            return Promise.resolve({ connection: summary('PENDING') });
+          },
+          awaitAccountConnection: () => life.poll.promise,
+          listAccountConnections: () => {
+            life.calls.push('list');
+            return Promise.resolve(life.rows);
+          },
+          removeAccountConnection: (
+            _id: string,
+            options?: { unlessConnected?: boolean },
+          ) => {
+            if (options?.unlessConnected) {
+              life.calls.push('abandon');
+              return life.abandon.promise;
+            }
+            life.calls.push('remove');
+            return life.removeFails
+              ? Promise.reject(new Error('outcome unknown'))
+              : Promise.resolve();
+          },
+          disconnectAccountConnection: () => {
+            life.calls.push('disconnect');
+            if (life.disconnectFailures > 0) {
+              life.disconnectFailures -= 1;
+              return Promise.reject(new Error('disconnect failed'));
+            }
+            return Promise.resolve();
+          },
+        });
+        let current: ReturnType<typeof hooks.useAccountMcpActions> | undefined;
+        const Probe = (): null => {
+          current = hooks.useAccountMcpActions(() => Promise.resolve());
+          return null;
+        };
+        const host = document.createElement('div');
+        document.body.append(host);
+        const root = reactDom.createRoot(host);
+        react.act(() => {
+          root.render(react.createElement(Probe));
+        });
+        return {
+          actions: () => {
+            if (!current) throw new Error('hook not mounted');
+            return current;
+          },
+          unmount: () => {
+            react.act(() => root.unmount());
+            host.remove();
+            Reflect.deleteProperty(window, 'mcpServers');
+            Reflect.deleteProperty(window, 'api');
+          },
+        };
+      }
+      const lifecycle = (overrides: Partial<Lifecycle> = {}): Lifecycle => ({
+        calls: [],
+        poll: deferred<unknown>(),
+        abandon: deferred<void>(),
+        rows: [{ id: 'conn-1' }],
+        removeFails: false,
+        disconnectFailures: 0,
+        ...overrides,
+      });
+      const KEY = 'pending-added-account';
+
+      it('Cancel then the poll rollback after a failed sign-out refreshes and never resends the removal', async () => {
+        const life = lifecycle({ removeFails: true, disconnectFailures: 1 });
+        const probe = mount(life);
+        try {
+          let connecting: Promise<unknown> = Promise.resolve();
+          react.act(() => {
+            connecting = probe.actions().connect('srv', 'default', {
+              discardOnAbandon: true,
+              pendingKey: KEY,
+            });
+          });
+          await settle();
+          expect(life.calls).toEqual(['start']);
+          // Cancel: removal outcome unknown, row still listed, sign-out fails.
+          await react.act(async () => {
+            await probe.actions().cancel(KEY);
+          });
+          expect(life.calls).toEqual(['start', 'remove', 'list', 'disconnect']);
+          // The sign-in poll settles and its rollback cleans up again: it
+          // refreshes and signs out, and the removal is never sent twice.
+          life.poll.resolve(summary('PENDING'));
+          await react.act(async () => {
+            await connecting;
+          });
+          await settle();
+          expect(life.calls).toEqual([
+            'start',
+            'remove',
+            'list',
+            'disconnect',
+            'list',
+            'disconnect',
+          ]);
+        } finally {
+          probe.unmount();
+        }
+      });
+
+      async function cancelDuringAbandon(
+        life: Lifecycle,
+        outcome: 'fails' | 'succeeds',
+      ): Promise<void> {
+        const probe = mount(life);
+        try {
+          let connecting: Promise<unknown> = Promise.resolve();
+          react.act(() => {
+            connecting = probe.actions().connect('srv', 'default', {
+              discardOnAbandon: true,
+              pendingKey: KEY,
+            });
+          });
+          await settle();
+          // The sign-in ends without connecting: the added account's row is
+          // abandoned (kept only if it connected meanwhile).
+          life.poll.resolve(summary('NEEDS_ATTENTION'));
+          await settle();
+          expect(life.calls).toEqual(['start', 'abandon']);
+          // Cancel while the abandon is still in flight shares its cleanup.
+          let cancelling: Promise<unknown> = Promise.resolve();
+          react.act(() => {
+            cancelling = probe.actions().cancel(KEY);
+          });
+          await settle();
+          if (outcome === 'fails')
+            life.abandon.reject(new Error('outcome unknown'));
+          else life.abandon.resolve();
+          await react.act(async () => {
+            await cancelling;
+            await connecting;
+          });
+          await settle();
+        } finally {
+          probe.unmount();
+        }
+      }
+
+      it('Cancel during a pending abandon that fails still refreshes, then signs the listed row out', async () => {
+        const life = lifecycle();
+        await cancelDuringAbandon(life, 'fails');
+        // The abandon may have taken effect: refresh first, never remove again.
+        expect(life.calls).toEqual(['start', 'abandon', 'list', 'disconnect']);
+      });
+
+      it('Cancel during a pending abandon that fails settles on the refresh when the row is gone', async () => {
+        const life = lifecycle({ rows: [] });
+        await cancelDuringAbandon(life, 'fails');
+        expect(life.calls).toEqual(['start', 'abandon', 'list']);
+      });
+
+      it('Cancel during a pending abandon that succeeds sends nothing more', async () => {
+        const life = lifecycle();
+        await cancelDuringAbandon(life, 'succeeds');
+        expect(life.calls).toEqual(['start', 'abandon']);
+      });
+    });
+  });
+
+  describe('McpAccount*Params schema id validation (CAN-9911 S12)', () => {
+    const schemasWithId = [
+      {
+        name: 'core.catalog.mcpAccount.get',
+        schema:
+          CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS[
+            'core.catalog.mcpAccount.get'
+          ].params,
+        params: (id: string): Record<string, unknown> => ({ id }),
+      },
+      {
+        name: 'core.catalog.mcpAccount.tools.listUpstream',
+        schema:
+          CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS[
+            'core.catalog.mcpAccount.tools.listUpstream'
+          ].params,
+        params: (id: string): Record<string, unknown> => ({ id }),
+      },
+      {
+        name: 'core.catalog.mcpAccount.remove',
+        schema:
+          CORE_CATALOG_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS[
+            'core.catalog.mcpAccount.remove'
+          ].params,
+        params: (id: string): Record<string, unknown> => ({ id }),
+      },
+      {
+        name: 'core.catalog.mcpAccount.disconnect',
+        schema:
+          CORE_CATALOG_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS[
+            'core.catalog.mcpAccount.disconnect'
+          ].params,
+        params: (id: string): Record<string, unknown> => ({ id }),
+      },
+      {
+        name: 'core.catalog.mcpAccount.tools.set',
+        schema:
+          CORE_CATALOG_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS[
+            'core.catalog.mcpAccount.tools.set'
+          ].params,
+        params: (id: string): Record<string, unknown> => ({ id, tools: null }),
+      },
+    ] as const;
+
+    it.each(schemasWithId)(
+      '$name rejects path-traversal and unsafe ids and accepts normal ids',
+      ({ schema, params }) => {
+        for (const badId of [
+          '.',
+          '..',
+          '../x',
+          'a/b',
+          '%2e%2e',
+          '..%2fx',
+          'a\\b',
+          '',
+          '-leading',
+          'UPPER',
+        ]) {
+          expect(schema.safeParse(params(badId)).success).toBe(false);
+        }
+        for (const validId of [
+          'conn-1',
+          '550e8400-e29b-41d4-a716-446655440000',
+          'a',
+        ]) {
+          expect(schema.safeParse(params(validId)).success).toBe(true);
+        }
+      },
+    );
+  });
+});
+
+describe("the MCP server dialog's account binding banner on an account read outage (CAN-9913 7.11ap)", () => {
+  const WINDOW_SENDER = 42;
+  const CHANNEL = MCP_SERVER_CHANNELS.LIST_ACCOUNT_CONNECTIONS;
+
+  type Stub = (...args: unknown[]) => unknown;
+  type DialogProps = Parameters<typeof McpServersTab.McpServerDialog>[0];
+
+  let react: typeof ReactModule;
+  let reactDom: typeof ReactDomClient;
+  let instrumentation: typeof DesktopInstrumentationClient;
+  let tab: typeof McpServersTab;
+  let ipcAppError: typeof IpcAppError;
+  let dom: JSDOM | undefined;
+  const domGlobals: string[] = [];
+
+  beforeAll(async () => {
+    dom = new JSDOM('<!doctype html><html><body></body></html>', {
+      url: 'http://localhost/',
+    });
+    for (const key of Object.getOwnPropertyNames(dom.window)) {
+      if (key in globalThis) continue;
+      Object.defineProperty(globalThis, key, {
+        configurable: true,
+        writable: true,
+        value: Reflect.get(dom.window, key),
+      });
+      domGlobals.push(key);
+    }
+    Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
+    react = await import('react');
+    reactDom = await import('react-dom/client');
+    instrumentation = await import('@canopy/desktop-instrumentation/client');
+    tab = await import('../../renderer/src/components/pages/McpServersTab');
+    ipcAppError = await import('../../renderer/src/lib/ipc-app-error');
+  });
+  afterAll(() => {
+    Reflect.deleteProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT');
+    for (const key of domGlobals.splice(0))
+      Reflect.deleteProperty(globalThis, key);
+    dom?.window.close();
+    dom = undefined;
+  });
+
+  const curated: NonNullable<DialogProps['initialCurated']> = {
+    key: 'outage-probe',
+    name: 'Outage probe',
+    shortDescription: 'A catalog server.',
+    url: 'https://example.com/mcp',
+    transport: 'http',
+    categories: [],
+    popular: false,
+    sortOrder: 0,
+    updatedAt: '2026-12-14T00:00:00.000Z',
+  };
+  const connection: NonNullable<DialogProps['accountConnection']> = {
+    id: 'conn-1',
+    serverKey: 'outage-probe',
+    configId: 'default',
+    displayName: 'Outage probe',
+    status: 'CONNECTED',
+    routeId: 'route-1',
+    enabledTools: null,
+    kind: 'CURATED',
+  };
+
+  let host: HTMLDivElement;
+  let root: ReactDomClient.Root;
+  let disposeResolver: () => void = () => undefined;
+
+  function stubApi(overrides: Record<string, Stub>): unknown {
+    return new Proxy(
+      {},
+      {
+        get: (_target, prop: string | symbol): unknown => {
+          if (typeof prop !== 'string' || prop === 'then') return undefined;
+          return overrides[prop] ?? ((): Promise<unknown> => Promise.resolve());
+        },
+      },
+    );
+  }
+
+  /** Main's real rejection of the list read while the daemon is latched. */
+  async function latchedListRejection(): Promise<string> {
+    jest
+      .spyOn(daemonRuntimeClient, 'getDaemonDomainRoute')
+      .mockReturnValue({ admissionIdentity: jest.fn() });
+    jest
+      .spyOn(corePlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('darwin');
+    jest
+      .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+      .mockReturnValue({
+        isLatched: () => true,
+        noteFallback: jest.fn(),
+        setConsumerEnabled: jest.fn(),
+      } as unknown as ReturnType<
+        typeof electronDaemonHealth.getElectronDaemonHealth
+      >);
+    jest
+      .spyOn(
+        jest.requireMock<{ accountMcpConnectionsAvailable: () => boolean }>(
+          '../mcp/account-catalog',
+        ),
+        'accountMcpConnectionsAvailable',
+      )
+      .mockReturnValue(true);
+    jest.spyOn(appErrorPolicy, 'ipcShowsRawErrorDetail').mockReturnValue(false);
+    registerMcpServerHandlers(() => null);
+    const thrown = await Promise.resolve(
+      handler(CHANNEL)({ sender: { id: WINDOW_SENDER } }),
+    ).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    const rejection = toIpcRejection(CHANNEL, thrown);
+    return formatIpcLegacyError(
+      CHANNEL,
+      `${rejection.name}: ${rejection.message}`,
+    );
+  }
+
+  /** The window, its account listing rejected with `shown`. */
+  function install(shown: string, typed: boolean): void {
+    const decoded = decodeIpcAppError(shown);
+    Object.defineProperty(window, 'api', {
+      configurable: true,
+      value: stubApi({
+        loadCanopyCloudAccount: () =>
+          Promise.resolve({
+            read: 'ok',
+            hasApiKey: true,
+            authMode: 'oauth',
+            credentialSource: 'oauth',
+            capabilities: [],
+            account: { id: 'acct-1', email: 'a@example.com', name: 'A' },
+          }),
+        loadPreferences: () => Promise.resolve({}),
+      }),
+    });
+    Object.defineProperty(window, 'appErrors', {
+      configurable: true,
+      value: {
+        resolve: (message: string): unknown =>
+          typed && message === shown ? decoded?.appError : undefined,
+        resolveOperationFailure: (message: string): unknown =>
+          typed && message === shown ? decoded?.operationFailure : undefined,
+      },
+    });
+    Object.defineProperty(window, 'mcpServers', {
+      configurable: true,
+      value: stubApi({
+        listAccountConnections: () => Promise.reject(new Error(shown)),
+        loadIndex: () => Promise.resolve({ servers: [] }),
+      }),
+    });
+  }
+
+  async function bindingText(): Promise<string> {
+    react.act(() => {
+      root.render(
+        react.createElement(tab.McpServerDialog, {
+          serverId: null,
+          accountConnection: connection,
+          initialCurated: curated,
+          onClose: (): void => undefined,
+          onSaved: (): Promise<void> => Promise.resolve(),
+        }),
+      );
+    });
+    for (let i = 0; i < 15; i++)
+      await react.act(async () => {
+        await Promise.resolve();
+      });
+    return (
+      document.querySelector('[data-testid="mcp-account-binding"]')
+        ?.textContent ?? ''
+    );
+  }
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.restoreAllMocks();
+    disposeResolver = instrumentation.setClientAppErrorResolver(
+      ipcAppError.resolveIpcAppError,
+    );
+    host = document.createElement('div');
+    document.body.append(host);
+    root = reactDom.createRoot(host);
+  });
+  afterEach(() => {
+    react.act(() => root.unmount());
+    host.remove();
+    disposeResolver();
+    jest.restoreAllMocks();
+  });
+
+  it("shows the service's outage copy, not a cloud login problem", async () => {
+    const shown = await latchedListRejection();
+    expect(decodeIpcAppError(shown)?.appError).toMatchObject({
+      code: 'external.service_unavailable',
+    });
+    install(shown, true);
+    const text = await bindingText();
+    expect(text).toContain("The service didn't respond.");
+    expect(text).not.toContain('cloud login');
+  });
+
+  it('keeps the account listing failure copy for a failure main did not classify', async () => {
+    install(
+      formatIpcLegacyError(CHANNEL, 'Error: cloud request failed'),
+      false,
+    );
+    const text = await bindingText();
+    expect(text).toContain('Could not load account connections.');
+    expect(text).toContain('Check your cloud login');
+  });
+});
+
+describe('a custom URL account connection whose discovery loses the daemon after its OAuth start (CAN-9913 7.11ap)', () => {
+  const WINDOW_SENDER = 42;
+  const CHANNEL = MCP_SERVER_CHANNELS.LIST_ACCOUNT_CONNECTIONS;
+  const CUSTOM_URL = 'https://custom.example.com/mcp';
+
+  let react: typeof ReactModule;
+  let reactDom: typeof ReactDomClient;
+  let hooks: typeof UseAccountMcpActions;
+  let dom: JSDOM | undefined;
+  const domGlobals: string[] = [];
+
+  beforeAll(async () => {
+    dom = new JSDOM('<!doctype html><html><body></body></html>', {
+      url: 'http://localhost/',
+    });
+    for (const key of Object.getOwnPropertyNames(dom.window)) {
+      if (key in globalThis) continue;
+      Object.defineProperty(globalThis, key, {
+        configurable: true,
+        writable: true,
+        value: Reflect.get(dom.window, key),
+      });
+      domGlobals.push(key);
+    }
+    Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
+    react = await import('react');
+    reactDom = await import('react-dom/client');
+    hooks = await import('../../renderer/src/hooks/useAccountMcpActions');
+  });
+  afterAll(() => {
+    Reflect.deleteProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT');
+    for (const key of domGlobals.splice(0))
+      Reflect.deleteProperty(globalThis, key);
+    dom?.window.close();
+    dom = undefined;
+  });
+
+  type Row = {
+    id: string;
+    serverKey: string;
+    configId: string;
+    displayName: string;
+    status: string;
+    routeId: string;
+    enabledTools: null;
+    kind: 'CUSTOM';
+  };
+  const row = (n: number): Row => ({
+    id: `custom-${n}`,
+    serverKey: `custom-key-${n}`,
+    configId: 'default',
+    displayName: 'Custom probe',
+    status: 'PENDING',
+    routeId: `route-${n}`,
+    enabledTools: null,
+    kind: 'CUSTOM',
+  });
+
+  /**
+   * The account's cloud rows, read through main's real registered list
+   * handler and MCP account route on a daemon session the test drops.
+   */
+  type World = {
+    rows: Row[];
+    starts: number;
+    /** Daemon list queries still to be dropped mid-request. */
+    drops: number;
+    latched: boolean;
+    awaited: string[];
+    /** Daemon list answers; each is followed by one cache renewal. */
+    answers: number;
+    noteFallback: jest.Mock;
+    /** Main's own cloud list, run only to renew its cache after an answer. */
+    cloudList: jest.Mock;
+  };
+
+  function world(platform: 'darwin' | 'linux' | 'win32'): World {
+    const w: World = {
+      rows: [],
+      starts: 0,
+      drops: 0,
+      latched: false,
+      awaited: [],
+      answers: 0,
+      noteFallback: jest.fn(),
+      cloudList: jest
+        .requireMock<{
+          listAccountMcpConnections: jest.Mock;
+        }>('../canopy-cloud/mcp-connections')
+        .listAccountMcpConnections.mockReset()
+        .mockResolvedValue([]),
+    };
+    jest.spyOn(daemonRuntimeClient, 'getDaemonDomainRoute').mockReturnValue({
+      admissionIdentity: jest.fn().mockResolvedValue('account-generation-1'),
+    });
+    jest
+      .spyOn(corePlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue(platform);
+    jest
+      .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+      .mockReturnValue({
+        isLatched: () => w.latched,
+        noteFallback: w.noteFallback,
+        setConsumerEnabled: jest.fn(),
+      } as unknown as ReturnType<
+        typeof electronDaemonHealth.getElectronDaemonHealth
+      >);
+    jest.spyOn(paths, 'getDataDir').mockReturnValue('/data/root');
+    jest
+      .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+      .mockResolvedValue({
+        authorityId: 'local-desktop',
+        canonicalDataRoot: '/data/root',
+      });
+    jest
+      .spyOn(
+        jest.requireMock<{ accountMcpConnectionsAvailable: () => boolean }>(
+          '../mcp/account-catalog',
+        ),
+        'accountMcpConnectionsAvailable',
+      )
+      .mockReturnValue(true);
+    jest.spyOn(appErrorPolicy, 'ipcShowsRawErrorDetail').mockReturnValue(false);
+    const get = jest.fn().mockImplementation(() => {
+      const controller = new AbortController();
+      return Promise.resolve({
+        client: {
+          signal: controller.signal,
+          manifest: { has: (): boolean => true },
+          instruction: jest.fn(),
+          query: jest.fn().mockImplementation((op: string) => {
+            if (op !== 'core.catalog.mcpAccount.list')
+              return Promise.reject(new Error(`unexpected ${op}`));
+            if (w.drops > 0) {
+              w.drops -= 1;
+              controller.abort();
+              return Promise.reject(new Error('socket closed'));
+            }
+            w.answers += 1;
+            return Promise.resolve({ connections: w.rows.slice() });
+          }),
+        },
+      });
+    });
+    jest
+      .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
+      .mockReturnValue({ get } as unknown as ReturnType<
+        typeof electronDaemonAccess.getElectronDaemonConnections
+      >);
+    registerMcpServerHandlers(() => null);
+    return w;
+  }
+
+  /** The window's list: main's real handler, its rejection as IPC shows it. */
+  async function windowList(): Promise<unknown> {
+    try {
+      return await handler(CHANNEL)({ sender: { id: WINDOW_SENDER } });
+    } catch (thrown) {
+      const rejection = toIpcRejection(CHANNEL, thrown);
+      throw new Error(
+        formatIpcLegacyError(
+          CHANNEL,
+          `${rejection.name}: ${rejection.message}`,
+        ),
+      );
+    }
+  }
+
+  function mount(w: World): {
+    actions: () => ReturnType<typeof hooks.useAccountMcpActions>;
+    unmount: () => void;
+  } {
+    Reflect.set(window, 'api', {
+      loadCanopyCloudAccount: () =>
+        Promise.resolve({ account: { id: 'acct-1' } }),
+    });
+    Reflect.set(window, 'mcpServers', {
+      listAccountConnections: windowList,
+      // A custom OAuth start: the cloud mints the row, the answer is a URL.
+      startAccountConnection: () => {
+        w.starts += 1;
+        w.rows.push(row(w.starts));
+        return Promise.resolve({
+          authorizationUrl: 'https://auth.example.com/authorize',
+        });
+      },
+      awaitAccountConnection: (id: string) => {
+        w.awaited.push(id);
+        return Promise.resolve({
+          ...(w.rows.find((candidate) => candidate.id === id) ?? row(0)),
+          status: 'CONNECTED',
+        });
+      },
+      loadIndex: () => Promise.resolve({ servers: [] }),
+      removeAccountConnection: () => Promise.resolve(),
+      disconnectAccountConnection: () => Promise.resolve(),
+    });
+    let current: ReturnType<typeof hooks.useAccountMcpActions> | undefined;
+    const Probe = (): null => {
+      current = hooks.useAccountMcpActions(() => Promise.resolve());
+      return null;
+    };
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = reactDom.createRoot(host);
+    react.act(() => {
+      root.render(react.createElement(Probe));
+    });
+    return {
+      actions: () => {
+        if (!current) throw new Error('hook not mounted');
+        return current;
+      },
+      unmount: () => {
+        react.act(() => root.unmount());
+        host.remove();
+        Reflect.deleteProperty(window, 'mcpServers');
+        Reflect.deleteProperty(window, 'api');
+      },
+    };
+  }
+
+  /** The custom URL dialog's Save: binds the device row in `onStarted`. */
+  async function save(
+    probe: ReturnType<typeof mount>,
+    bound: string[],
+  ): Promise<{ outcome: string | undefined }> {
+    let outcome: string | undefined;
+    await react.act(async () => {
+      await probe.actions().connect(undefined, 'default', {
+        customUrl: CUSTOM_URL,
+        displayName: 'Custom probe',
+        expectedAccountId: 'acct-1',
+        oauthClient: { clientId: 'client-1' },
+        onStarted: (connection): Promise<void> => {
+          bound.push(connection.id);
+          return Promise.resolve();
+        },
+        onOutcome: (next): void => {
+          outcome = next.kind;
+        },
+      });
+    });
+    return { outcome };
+  }
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.restoreAllMocks();
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    'on %s, a retry finishes and binds the original connection with no second start',
+    async (platform) => {
+      const w = world(platform);
+      const probe = mount(w);
+      try {
+        const bound: string[] = [];
+        // The session drops under the first list after the start succeeds.
+        const startedRefusals: unknown[] = [];
+        const api = Reflect.get(window, 'mcpServers') as {
+          listAccountConnections: () => Promise<unknown>;
+        };
+        api.listAccountConnections = (): Promise<unknown> => {
+          if (w.starts === 1 && startedRefusals.length === 0) w.drops = 1;
+          return windowList().catch((error: unknown) => {
+            startedRefusals.push(error);
+            throw error;
+          });
+        };
+        const first = await save(probe, bound);
+        expect(first.outcome).toBe('failed');
+        expect(w.starts).toBe(1);
+        expect(bound).toEqual([]);
+        // The drop was the daemon's outage, refused with nothing in process.
+        expect(w.noteFallback).toHaveBeenCalledWith(
+          'mcp_account_route',
+          'connection_lost',
+        );
+        expect(w.cloudList).toHaveBeenCalledTimes(w.answers);
+        expect(startedRefusals).toHaveLength(1);
+        const [refused] = startedRefusals;
+        expect(
+          decodeIpcAppError(refused instanceof Error ? refused.message : '')
+            ?.appError,
+        ).toMatchObject({ code: 'external.service_unavailable' });
+
+        // Recovered: Save again finishes the first attempt.
+        const second = await save(probe, bound);
+        expect(second.outcome).toBe('connected');
+        expect(w.starts).toBe(1);
+        expect(w.rows.map((candidate) => candidate.id)).toEqual(['custom-1']);
+        expect(bound).toEqual(['custom-1']);
+        expect(w.awaited).toEqual(['custom-1']);
+        expect(startedRefusals).toHaveLength(1);
+        expect(w.cloudList).toHaveBeenCalledTimes(w.answers);
+      } finally {
+        probe.unmount();
+      }
+    },
+  );
+
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    'on %s, an outage before the OAuth start fails closed, starts nothing and runs nothing in process',
+    async (platform) => {
+      const w = world(platform);
+      const probe = mount(w);
+      try {
+        const bound: string[] = [];
+        w.latched = true;
+        const first = await save(probe, bound);
+        expect(first.outcome).toBe('failed');
+        expect(w.starts).toBe(0);
+        expect(w.rows).toEqual([]);
+        expect(bound).toEqual([]);
+        expect(w.answers).toBe(0);
+        expect(w.cloudList).not.toHaveBeenCalled();
+        // A dropped session before the start is the same refusal.
+        w.latched = false;
+        w.drops = 1;
+        const dropped = await save(probe, bound);
+        expect(dropped.outcome).toBe('failed');
+        expect(w.starts).toBe(0);
+        expect(w.noteFallback).toHaveBeenCalledWith(
+          'mcp_account_route',
+          'connection_lost',
+        );
+        expect(w.answers).toBe(0);
+        expect(w.cloudList).not.toHaveBeenCalled();
+        // Recovered: one start, its row bound.
+        const recovered = await save(probe, bound);
+        expect(recovered.outcome).toBe('connected');
+        expect(w.starts).toBe(1);
+        expect(bound).toEqual(['custom-1']);
+        expect(w.awaited).toEqual(['custom-1']);
+        expect(w.cloudList).toHaveBeenCalledTimes(w.answers);
+      } finally {
+        probe.unmount();
+      }
+    },
+  );
+});
+
+describe('CAN-9913 7.11ap MCP server window IPC ops refuse daemon outages', () => {
+  const WINDOW = { sender: { id: 1 } };
+  const CONTROLLER = { sender: { id: CONTROLLER_SENDER } };
+  const TOOLS_ID = 'c7082b';
+  const SELECTIONS = { selections: { collectionIds: [], pluginRefs: [] } };
+  const READS: readonly [string, readonly unknown[]][] = [
+    [MCP_SERVER_CHANNELS.LIST_STATUS, []],
+    [MCP_SERVER_CHANNELS.LOAD_INDEX, []],
+    [MCP_SERVER_CHANNELS.LOAD_SERVER, [SERVER_ID]],
+    [MCP_SERVER_CHANNELS.GET_TOOLS, [TOOLS_ID]],
+    [MCP_SERVER_CHANNELS.LIST_DETECTED, [SELECTIONS]],
+  ];
+  let context: jest.SpyInstance;
+
+  beforeAll(() => {
+    // Earlier describes clear the registry mock; register the real handlers again.
+    registerMcpServerHandlers(() => null);
+  });
+  beforeEach(async () => {
+    await writeStored(storedFile(STORED));
+    const tools = storedFile(STORED);
+    tools.server.definition.id = TOOLS_ID;
+    tools.server.configs = [
+      {
+        id: 'cfg-1',
+        name: 'Default',
+        description: '',
+        enabled: true,
+        envVars: {},
+        extraArgs: [],
+        extraHeaders: {},
+        createdAt: TIMESTAMP,
+        updatedAt: TIMESTAMP,
+      },
+    ];
+    await writeFile(getMcpServerFilePath(TOOLS_ID), JSON.stringify(tools));
+    jest
+      .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+      .mockReturnValue({
+        isLatched: () => true,
+        noteFallback: jest.fn(),
+        setConsumerEnabled: jest.fn(),
+      } as unknown as ReturnType<
+        typeof electronDaemonHealth.getElectronDaemonHealth
+      >);
+    context = jest.spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext');
+    // Stable desktop: the window reads the catalog copy, not raw text.
+    jest.spyOn(appErrorPolicy, 'ipcShowsRawErrorDetail').mockReturnValue(false);
+    listMcpServerStatusesMock().mockClear();
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  function listMcpServerStatusesMock(): jest.Mock {
+    return jest.requireMock<{ listMcpServerStatuses: jest.Mock }>(
+      '../mcp/connection-status',
+    ).listMcpServerStatuses;
+  }
+
+  async function settle(run: () => unknown): Promise<unknown> {
+    return Promise.resolve()
+      .then(run)
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+  }
+
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    "presents a latched daemon as the service outage for each of the 9 server ops from this computer's window on %s, with nothing run in process",
+    async (platform) => {
+      jest
+        .spyOn(corePlatform, 'hostPlatformOperatingSystem')
+        .mockReturnValue(platform);
+      const calls: readonly [string, readonly unknown[]][] = [
+        ...READS,
+        [MCP_SERVER_CHANNELS.SAVE_SERVER, [storedFile(STORED).server]],
+        [MCP_SERVER_CHANNELS.DELETE_SERVER, [SERVER_ID]],
+        [MCP_SERVER_CHANNELS.CHECK_HEALTH, [SERVER_ID]],
+        [MCP_SERVER_CHANNELS.TEST_CONNECTION, [SERVER_ID]],
+      ];
+      expect(calls.map(([channel]) => channel)).toEqual([
+        'mcp-servers:list-status',
+        'mcp-servers:load-index',
+        'mcp-servers:load-server',
+        'mcp-servers:get-tools',
+        'mcp-servers:list-detected',
+        'mcp-servers:save-server',
+        'mcp-servers:delete-server',
+        'mcp-servers:check-health',
+        'mcp-servers:test-connection',
+      ]);
+      for (const [channel, args] of calls) {
+        const thrown = await settle(() => handler(channel)(WINDOW, ...args));
+        expect([channel, thrown === undefined]).toEqual([channel, false]);
+        // As registerIpcHandler rejects it, and the window decodes Electron's
+        // rejection text.
+        const rejection = toIpcRejection(channel, thrown);
+        const decoded = decodeIpcAppError(
+          formatIpcLegacyError(
+            channel,
+            `${rejection.name}: ${rejection.message}`,
+          ),
+        );
+        expect([channel, decoded?.appError]).toMatchObject([
+          channel,
+          {
+            code: 'external.service_unavailable',
+            kind: 'external',
+            detail: { message: 'external.service_unavailable' },
+          },
+        ]);
+        expect([channel, decoded?.operationFailure]).toMatchObject([
+          channel,
+          { status: 'unavailable', retry: { kind: 'never' } },
+        ]);
+        expect(decoded?.operationFailure).not.toHaveProperty('code');
+      }
+      // Refused before any setup, and nothing read or written in process.
+      expect(context).not.toHaveBeenCalled();
+      expect(listMcpServerStatusesMock()).not.toHaveBeenCalled();
+      expect(await readStored()).toMatchObject({ url: STORED.url });
+    },
+  );
+
+  it.each([
+    ['a Remote Control bridge window', CONTROLLER],
+    ['main (no sender)', {}],
+  ] as const)(
+    '%s keeps the in-process fallback for the server reads while latched',
+    async (_caller, event) => {
+      for (const [channel, args] of READS) {
+        const thrown = await settle(() => handler(channel)(event, ...args));
+        // Never the outage refusal. This harness mocks the harness-install
+        // records the in-process index read joins, so only the status list
+        // and the server load are checked for a clean answer.
+        const rejection = toIpcRejection(channel, thrown ?? new Error('none'));
+        const decoded = decodeIpcAppError(
+          formatIpcLegacyError(
+            channel,
+            `${rejection.name}: ${rejection.message}`,
+          ),
+        );
+        expect([channel, decoded?.appError]).not.toMatchObject([
+          channel,
+          { code: 'external.service_unavailable' },
+        ]);
+        if (
+          channel === MCP_SERVER_CHANNELS.LIST_STATUS ||
+          channel === MCP_SERVER_CHANNELS.LOAD_SERVER
+        ) {
+          expect([channel, thrown]).toEqual([channel, undefined]);
+        }
+      }
+      expect(listMcpServerStatusesMock()).toHaveBeenCalledTimes(1);
+      expect(context).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['latched health', 'host context rejects'] as const)(
+    "a signed-in server's delete the daemon refuses (%s) keeps its sign-in and the server",
+    async (outage) => {
+      jest
+        .spyOn(corePlatform, 'hostPlatformOperatingSystem')
+        .mockReturnValue('darwin');
+      if (outage === 'host context rejects') {
+        jest
+          .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+          .mockReturnValue({
+            isLatched: () => false,
+            noteFallback: jest.fn(),
+            setConsumerEnabled: jest.fn(),
+          } as unknown as ReturnType<
+            typeof electronDaemonHealth.getElectronDaemonHealth
+          >);
+        context.mockRejectedValue(new Error('daemon socket dir missing'));
+      }
+      const signedIn = storedFile(STORED);
+      signedIn.server.configs = [
+        {
+          id: 'c9913',
+          name: 'Default',
+          description: '',
+          enabled: true,
+          envVars: {},
+          extraArgs: [],
+          extraHeaders: {},
+          createdAt: TIMESTAMP,
+          updatedAt: TIMESTAMP,
+        },
+      ];
+      await writeStored(signedIn);
+      // The index lists the same config, so the strict removal plan holds it.
+      const indexPath = paths.getMcpServersIndexFilePath();
+      const previousIndex = await readFile(indexPath, 'utf8').catch(
+        (): null => null,
+      );
+      await writeFile(
+        indexPath,
+        JSON.stringify({
+          version: 1,
+          servers: [
+            {
+              id: SERVER_ID,
+              name: 'Fixture',
+              description: '',
+              type: 'http',
+              updatedAt: TIMESTAMP,
+              configs: [{ id: 'c9913', name: 'Default', enabled: true }],
+            },
+          ],
+        }),
+      );
+      const tokens = jest.requireMock<{
+        clearMcpOAuthToken: jest.Mock;
+        clearMcpOAuthTokensForServer: jest.Mock;
+      }>('../mcp/oauth-token-store');
+      tokens.clearMcpOAuthToken.mockClear();
+      tokens.clearMcpOAuthTokensForServer.mockClear();
+      const channel = MCP_SERVER_CHANNELS.DELETE_SERVER;
+      const thrown = await settle(() => handler(channel)(WINDOW, SERVER_ID));
+      const rejection = toIpcRejection(channel, thrown);
+      const decoded = decodeIpcAppError(
+        formatIpcLegacyError(
+          channel,
+          `${rejection.name}: ${rejection.message}`,
+        ),
+      );
+      expect(decoded?.appError).toMatchObject({
+        code: 'external.service_unavailable',
+      });
+      // Refused before the daemon confirmed anything: the stored sign-in and
+      // the server file are untouched.
+      expect(tokens.clearMcpOAuthToken).not.toHaveBeenCalled();
+      expect(tokens.clearMcpOAuthTokensForServer).not.toHaveBeenCalled();
+      expect(await readStored()).toMatchObject({ url: STORED.url });
+      if (previousIndex !== null) await writeFile(indexPath, previousIndex);
+    },
+  );
 });

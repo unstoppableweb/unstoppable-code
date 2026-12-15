@@ -100,7 +100,7 @@ export const SEEDED_SHARED_PLAN_SNAPSHOT_HASH =
 /** `CANOPY_CLOUD_SERVER_ID` from desktop-shared constants. */
 export const SHARED_PLAN_SERVER_ID = 'canopy-cloud';
 
-/** Teammates who comment from the web. Ids match sharedContainerInviteFixture. */
+/** Teammates who comment from the web. */
 export const SHARED_PLAN_TEAMMATES = Object.freeze({
   ada: Object.freeze({
     userId: '11111111-1111-4111-8111-111111111111',

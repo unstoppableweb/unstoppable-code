@@ -1,4 +1,7 @@
-import type { AiGatewayModelCatalogResponse } from '@canopy/protocol/ai-gateway-models';
+import type {
+  AiGatewayModelCatalogResponse,
+  AiGatewayThinkingLevel,
+} from '@canopy/protocol/ai-gateway-models';
 import type { ModelGatewayModel } from '@canopy/protocol/canopy-server';
 import type { ClientFeatureFlagValues } from '@canopy/protocol/feature-flags';
 import type { GatewayModelConfig } from '@canopy/protocol/llm-gateway';
@@ -8,7 +11,6 @@ import type {
   ClaudeModelEntry,
   CodexModelEntry,
   GatewayRouteEntry,
-  ThinkingLevel,
 } from './types';
 import {
   orgGatewayModelId,
@@ -20,7 +22,12 @@ import type { AiGatewayKind } from '@canopy/protocol/model-gateway/presets';
 export interface OrgGatewayCatalogInput {
   personal?: boolean;
   organizationId: string;
+  /** The label its models show under: the gateway's unique name. */
   organizationName: string;
+  /** The owner's gateway (CAN-10012); absent where the owner has only one. */
+  gatewayId?: string;
+  /** The owner's default gateway, listed first. */
+  isDefault?: boolean;
   baseUrl: string;
   /** The preset a custom URL belongs to; routing picks its adapter by it. */
   gatewayKind?: AiGatewayKind;
@@ -55,9 +62,9 @@ function packageModelEnabled(
  * "thinking unsupported" and stays empty.
  */
 function materializeGatewayThinkingLevels(
-  levels: readonly ThinkingLevel[],
+  levels: readonly AiGatewayThinkingLevel[],
   exact: boolean,
-): ThinkingLevel[] {
+): AiGatewayThinkingLevel[] {
   if (exact || levels.length === 0 || levels.includes('off')) {
     return [...levels];
   }
@@ -244,6 +251,8 @@ export function mergeAiGatewayModelCatalog(input: {
       | 'baseUrl'
       | 'gatewayKind'
       | 'organizationId'
+      | 'aiGatewayId'
+      | 'defaultAiGateway'
       | 'promptCachePassthrough'
     >;
   }> = [];
@@ -251,6 +260,9 @@ export function mergeAiGatewayModelCatalog(input: {
     for (const orgModel of gateway.models) {
       if (orgModel.id.startsWith('ollama-')) continue;
       const modelId = orgGatewayModelId(orgModel.id, gateway.organizationId);
+      // Model ids are unique across an owner's gateways (CAN-10010); a
+      // repeat would route one id to two gateways, so the first keeps it.
+      if (reservedIds.has(modelId)) continue;
       if (orgIdCounts.get(orgModel.id) === 1 && !reservedIds.has(orgModel.id)) {
         bareGatewayAliases[orgModel.id] = modelId;
       }
@@ -278,6 +290,8 @@ export function mergeAiGatewayModelCatalog(input: {
         baseUrl: gateway.baseUrl,
         ...(gateway.gatewayKind ? { gatewayKind: gateway.gatewayKind } : {}),
         organizationId: gateway.organizationId,
+        ...(gateway.gatewayId ? { aiGatewayId: gateway.gatewayId } : {}),
+        ...(gateway.isDefault === false ? { defaultAiGateway: false } : {}),
         promptCachePassthrough: gateway.promptCachePassthrough,
       };
       orgSources.push({ model, route });
@@ -372,6 +386,12 @@ export function mergeAiGatewayModelCatalog(input: {
                 ? { gatewayKind: orgSource.route.gatewayKind }
                 : {}),
               organizationId: orgSource?.route.organizationId,
+              ...(orgSource?.route.aiGatewayId
+                ? { aiGatewayId: orgSource.route.aiGatewayId }
+                : {}),
+              ...(orgSource?.route.defaultAiGateway === false
+                ? { defaultAiGateway: false }
+                : {}),
               promptCachePassthrough: orgSource?.route.promptCachePassthrough,
             },
           ]

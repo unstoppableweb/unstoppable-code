@@ -10,7 +10,6 @@ import {
   APP_ADVISOR_PROJECT_ID,
   APP_ADVISOR_WORKTREE_ID,
   WORKSPACE_ROOT_REPO_ID,
-  WORKSPACE_ROOT_REPO_NAME,
   type ChatTabPluginSelections,
   type FileIndexResponse,
   type HomeBranchTargetsRequest,
@@ -22,11 +21,9 @@ import {
   type HomeDiscoveryTarget,
   type HomeFileIndexRequest,
   type HomeGetCoworkRootRequest,
-  type RepoFileIndex,
   type WorktreeDiscovery,
 } from '@canopy/desktop-shared/types';
-import type { FileGlobMatcher } from '../lib/file-glob-matcher';
-import { getRemoteHeadBranch, getRemoteUrlStrict, isGitRepo } from '../lib/git';
+import { getRemoteUrlStrict, isGitRepo } from '../lib/git';
 import { resolveHomeBranchRepoPath } from '../lib/home-branch-repo';
 import { buildFileGlobMatcher } from '../lib/file-glob-matcher';
 import { buildFileIndex } from '../lib/file-system-listing';
@@ -34,23 +31,37 @@ import { getCoworkWorkspaceRootDir } from '../lib/paths';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { chatSurfaceUsesGlobalPluginDefaults } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import { getInheritedPluginDefaultsRevision } from '../plugins/plugin-defaults-revision';
-import {
-  ensureRepoShadow,
-  RepoShadowNoDefaultBranchError,
-} from '../lib/repo-shadow';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { ensureAppAdvisorHomeScaffold } from '../lib/app-advisor-workspace';
 import { validateId, validateOptionalRepoId } from '../lib/validation';
-import { readWorkspaceConfig } from '../lib/workspace-persistence';
-import { resolveWorkspaceReferenceRepoPath } from '../lib/workspace-reference-repo';
+import {
+  isWorkspaceNotFoundError,
+  readWorkspaceConfigForIpc,
+  type WorkspaceReadIpcOptions,
+} from './workspace-reads';
+import {
+  ensureRepoShadowInDaemon,
+  readBaselineFileIndexInDaemon,
+  resolveWorkspaceReferenceRepoPath,
+} from '../lib/workspace-reference-repo';
 import { buildFileIndexes } from '../services/files-service';
 import { listHomeBranchTargets } from '../canopy-runtime/worker-git-dispatch';
 import type { DaemonGitRoute } from '../canopy-runtime/daemon-git-route';
 import type { WorkerGitDispatcher } from '../canopy-runtime/worker-git-adapter';
+import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
+import type { DaemonFilesRouteRequest } from '../canopy-runtime/daemon-files-route';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { registerIpcHandler } from './register';
 import { runProviderDiscovery } from './worktree-discovery';
 import { guardBotEntry } from '../bots/bot-entry-guard';
+import { CanopyOperationError } from '@canopy/core-runtime';
+import { remoteBridgeOfCaller } from '../canopy-runtime/desktop-ipc-caller';
+import { isDaemonRoutableWindowSender } from '../canopy-runtime/daemon-routable-caller';
+import { isWritableScope, READ_ONLY_SCOPE_ERROR } from '../lib/read-only-scope';
+import {
+  MUTATION_FENCE_RESERVED_WORKSPACE_IDS,
+  type CanopyCallerDescriptor,
+} from '@canopy/protocol/canopy-core';
 
 const HOME_DISCOVERY_CACHE_TTL_MS = 5 * 60 * 1000;
 const discoveryCache = new Map<
@@ -88,8 +99,19 @@ function isChildRepoScope(repoId: string | undefined): repoId is string {
 async function resolveBaselineChildRepoPath(
   workspaceId: string,
   repoId: string,
+  workspaceRead?: WorkspaceReadIpcOptions,
 ): Promise<string | null> {
-  const config = await readWorkspaceConfig(workspaceId);
+  let config: Awaited<ReturnType<typeof readWorkspaceConfigForIpc>>;
+  try {
+    config = await readWorkspaceConfigForIpc(
+      workspaceId,
+      'ipc-home-surface',
+      workspaceRead,
+    );
+  } catch (error) {
+    if (isWorkspaceNotFoundError(error)) return null;
+    throw error;
+  }
   if (config.type !== 'multi-repo') {
     return null;
   }
@@ -134,6 +156,8 @@ async function resolveLocalOnlyBaselinePath(
 export async function resolveHomeDiscoveryCwd(
   workspaceId: string,
   target: HomeDiscoveryTarget,
+  workspaceRead?: WorkspaceReadIpcOptions,
+  senderId?: number,
 ): Promise<string | null> {
   await guardBotEntry(workspaceId);
   if (target.kind === 'worktree') {
@@ -143,7 +167,11 @@ export async function resolveHomeDiscoveryCwd(
     return getCoworkWorkspaceRootDir(workspaceId);
   }
   const repoPath = isChildRepoScope(target.repoId)
-    ? await resolveBaselineChildRepoPath(workspaceId, target.repoId)
+    ? await resolveBaselineChildRepoPath(
+        workspaceId,
+        target.repoId,
+        workspaceRead,
+      )
     : await resolveHomeBranchRepoPath(workspaceId);
   if (!repoPath) {
     return null;
@@ -152,22 +180,71 @@ export async function resolveHomeDiscoveryCwd(
   if (localOnlyPath) {
     return localOnlyPath;
   }
-  try {
-    return (await ensureRepoShadow(repoPath)).shadowPath;
-  } catch (error) {
-    if (!(error instanceof RepoShadowNoDefaultBranchError)) throw error;
-    // A cached best-effort empty result is not evidence that Git succeeded.
-    // Re-probe only this failure path; healthy shadows retain their fast path.
-    if ((await getRemoteHeadBranch(repoPath)) === null) return null;
-    return (await ensureRepoShadow(repoPath, { bypassFailureCache: true }))
-      .shadowPath;
-  }
+  admitShadowLeg(workspaceRead?.caller, senderId, workspaceId);
+  // The daemon owns the shadow and its discovery policy: a cached missing
+  // default branch is retried once only when the remote answers a HEAD.
+  const shadow = await ensureRepoShadowInDaemon(
+    isChildRepoScope(target.repoId)
+      ? { workspaceId, repoId: target.repoId }
+      : { workspaceId },
+    'discovery',
+  );
+  return shadow.outcome === 'ready' ? shadow.checkoutPath : null;
 }
 
 const HOME_DISCOVERY_WORKTREE_ID = '__home__';
 
+/**
+ * CAN-9912 G2b: who may have main send a Home baseline's shadow on its own
+ * session. Only main's window for this exact IPC sender, or a paired
+ * controller's bridge bound to it, is admitted; read-only and fence-reserved
+ * projects are refused. A refusal sends nothing, and nothing runs in process.
+ */
+function admitShadowLeg(
+  caller: CanopyCallerDescriptor | undefined,
+  senderId: number | undefined,
+  workspaceId: string,
+): void {
+  const bridge = caller && remoteBridgeOfCaller(caller);
+  if (
+    caller === undefined ||
+    senderId === undefined ||
+    !(bridge
+      ? bridge.bridgeId === senderId
+      : isDaemonRoutableWindowSender(caller, senderId))
+  )
+    throw shadowRefusal(
+      'permission_denied',
+      "This baseline can't be read from here.",
+    );
+  if (!isWritableScope(workspaceId))
+    throw shadowRefusal('failed_precondition', READ_ONLY_SCOPE_ERROR, {
+      reason: 'read-only-scope',
+    });
+  if (MUTATION_FENCE_RESERVED_WORKSPACE_IDS.has(workspaceId))
+    throw shadowRefusal(
+      'invalid_argument',
+      `Project ${workspaceId} has no baseline.`,
+    );
+}
+
+function shadowRefusal(
+  kind: 'permission_denied' | 'failed_precondition' | 'invalid_argument',
+  message: string,
+  details?: { reason: string },
+): CanopyOperationError {
+  return new CanopyOperationError({
+    kind,
+    message,
+    ...(details && { details }),
+    retry: { kind: 'never' },
+  });
+}
+
 export async function handleHomeDiscoverEnvironment(
   request: HomeDiscoverEnvironmentRequest,
+  workspaceRead?: WorkspaceReadIpcOptions,
+  senderId?: number,
 ): Promise<HomeDiscoverEnvironmentResponse> {
   if (
     !request?.target ||
@@ -193,6 +270,8 @@ export async function handleHomeDiscoverEnvironment(
   const cwd = await resolveHomeDiscoveryCwd(
     request.workspaceId,
     request.target,
+    workspaceRead,
+    senderId,
   );
   if (!cwd) {
     return { discovery: null };
@@ -283,20 +362,6 @@ function handleGetCoworkRoot(request: HomeGetCoworkRootRequest): string {
   return getCoworkWorkspaceRootDir(request.workspaceId);
 }
 
-const HOME_FILE_INDEX_CACHE_TTL_MS = 60 * 1000;
-/**
- * Per-baseline-checkout file listings, keyed by shadow or canonical local path
- * so an entry is REUSED by every workspace that references the same repo
- * (single-repo workspace, multi-repo child, source root). Entries cache only
- * the `files` array; the
- * `RepoFileIndex` wrapper (repoId/repoName/rootKind) is workspace-relative
- * and rebuilt per request.
- */
-const baselineFileIndexCache = new Map<
-  string,
-  { at: number; files: RepoFileIndex['files'] }
->();
-
 async function buildCoworkFileIndex(
   workspaceId: string,
 ): Promise<FileIndexResponse> {
@@ -318,171 +383,19 @@ async function buildCoworkFileIndex(
 }
 
 /**
- * One repo whose default-branch shadow (or live local-only checkout) should
- * contribute a `RepoFileIndex` entry to a baseline file index. `repoName`
- * defaults to the canonical repo directory basename when unset (the
- * single-repo convention).
+ * `home:file-index` (CAN-9912 G3). A worktree is `file-index:get`'s own
+ * walk, scoped to a child repo before the cap; a baseline is the daemon's
+ * `core.workspace.baselineFileIndex.get`, admitted here first. Neither walks
+ * in main. The cowork folder's single uncapped root stays in main.
  */
-interface BaselineIndexSource {
-  repoId: string;
-  repoName?: string;
-  rootKind: 'git-repo' | 'workspace-root';
-  repoPath: string;
-}
-
-/**
- * Maps a workspace + working-directory scope to the shadow/local-backed index
- * sources the baseline file index is built from:
- *
- * - single-repo: the repo itself (legacy `baseline` repoId).
- * - multi-repo, workspace-root scope: the source repo's shadow as the
- *   `workspace-root` entry (when source-backed) plus EVERY child repo's own
- *   shadow — separate index sources per repo, mirroring the multi-root shape
- *   `getFileBrowserRoots` produces for a real worktree (same repo ids, so
- *   `getCwdFromFileIndex` selection works identically against both).
- * - multi-repo, child scope: just that child repo's shadow.
- */
-async function resolveBaselineIndexSources(
-  workspaceId: string,
-  repoId: string | undefined,
-): Promise<BaselineIndexSource[]> {
-  const config = await readWorkspaceConfig(workspaceId);
-  if (config.type === 'single-repo') {
-    return config.repoPath
-      ? [
-          {
-            repoId: 'baseline',
-            rootKind: 'git-repo',
-            repoPath: config.repoPath,
-          },
-        ]
-      : [];
-  }
-  if (config.type !== 'multi-repo') {
-    return [];
-  }
-  if (isChildRepoScope(repoId)) {
-    const repo = config.repos.find((candidate) => candidate.id === repoId);
-    return repo
-      ? [
-          {
-            repoId: repo.id,
-            repoName: repo.name,
-            rootKind: 'git-repo',
-            repoPath: repo.repoPath,
-          },
-        ]
-      : [];
-  }
-  return [
-    ...(config.sourceRepoPath
-      ? [
-          {
-            repoId: WORKSPACE_ROOT_REPO_ID,
-            repoName: WORKSPACE_ROOT_REPO_NAME,
-            rootKind: 'workspace-root' as const,
-            repoPath: config.sourceRepoPath,
-          },
-        ]
-      : []),
-    ...config.repos.map(
-      (repo): BaselineIndexSource => ({
-        repoId: repo.id,
-        repoName: repo.name,
-        rootKind: 'git-repo',
-        repoPath: repo.repoPath,
-      }),
-    ),
-  ];
-}
-
-/**
- * Builds (or serves from the baseline-path-keyed cache) one source's
- * `RepoFileIndex` entry. A local-only repository without an origin uses its
- * canonical live checkout because there is no remote default branch to mirror.
- * Other shadow failures degrade to a missing entry so one broken remote does
- * not fail the whole multi-root index.
- */
-async function buildShadowRepoIndexEntry(
-  source: BaselineIndexSource,
-  globMatcher: FileGlobMatcher,
-  force: boolean,
-): Promise<RepoFileIndex | null> {
-  let baselinePath: string;
-  let canonicalRepoPath: string;
-  try {
-    const localOnlyPath = await resolveLocalOnlyBaselinePath(source.repoPath);
-    if (localOnlyPath) {
-      baselinePath = localOnlyPath;
-      canonicalRepoPath = localOnlyPath;
-    } else {
-      const shadow = await ensureRepoShadow(source.repoPath);
-      baselinePath = shadow.shadowPath;
-      canonicalRepoPath = shadow.repoPath;
-    }
-  } catch {
-    return null;
-  }
-
-  const cached = force ? undefined : baselineFileIndexCache.get(baselinePath);
-  const files =
-    cached && Date.now() - cached.at < HOME_FILE_INDEX_CACHE_TTL_MS
-      ? cached.files
-      : await buildFileIndex(baselinePath, {
-          gitAware: true,
-          globMatcher,
-        });
-  if (!cached || cached.files !== files) {
-    baselineFileIndexCache.set(baselinePath, { at: Date.now(), files });
-  }
-
-  return {
-    repoId: source.repoId,
-    repoName: source.repoName ?? basename(canonicalRepoPath),
-    absolutePath: baselinePath,
-    rootKind: source.rootKind,
-    files,
-  };
-}
-
-/**
- * Builds the `baseline` target's file index over repo shadow checkouts.
- * Serves BOTH the `new-worktree` and non-checked-out `branch` targets (see
- * `resolveHomeDiscoveryTarget` in `homeComposerStore.ts`) — shadows always
- * mirror the default branch, so a named branch target's actual files may
- * differ from what this index reports. Accepted fallback: nothing has been
- * checked out for that branch yet, so the default-branch shadows are the
- * closest available approximation.
- *
- * Per-baseline-path listings are cached with a short TTL. A shadow's own
- * refresh cadence bounds its staleness; local-only checkouts use the same
- * short cache and `force` bypass convention as
- * `handleHomeDiscoverEnvironment`.
- */
-async function buildBaselineFileIndex(
-  workspaceId: string,
-  repoId: string | undefined,
-  force: boolean,
-): Promise<FileIndexResponse> {
-  const sources = await resolveBaselineIndexSources(workspaceId, repoId);
-  if (sources.length === 0) {
-    return { repos: [] };
-  }
-
-  const preferences = await readPreferencesFile();
-  const globMatcher = buildFileGlobMatcher(preferences.fileIndexing);
-  const entries = await Promise.all(
-    sources.map((source) =>
-      buildShadowRepoIndexEntry(source, globMatcher, force),
-    ),
-  );
-  return {
-    repos: entries.filter((entry): entry is RepoFileIndex => entry !== null),
-  };
-}
-
 export async function handleHomeFileIndex(
   request: HomeFileIndexRequest,
+  route: {
+    dispatcher: Pick<DesktopCanopyDispatcher, 'queryFileIndexForLegacyIpc'>;
+    caller: CanopyCallerDescriptor;
+    sender: DaemonFilesRouteRequest['sender'];
+  },
+  senderId?: number,
 ): Promise<FileIndexResponse> {
   validateId(request.workspaceId, 'workspaceId');
   if (request.target.kind !== 'cowork') {
@@ -490,18 +403,21 @@ export async function handleHomeFileIndex(
   }
   if (request.target.kind === 'worktree') {
     validateId(request.target.worktreeId, 'worktreeId');
-    const indexRequest = {
-      projectId: request.workspaceId,
-      worktreeId: request.target.worktreeId,
-    };
-    return isChildRepoScope(request.target.repoId)
-      ? buildFileIndexes(indexRequest, { repoId: request.target.repoId })
-      : buildFileIndexes(indexRequest);
+    return route.dispatcher.queryFileIndexForLegacyIpc(
+      { projectId: request.workspaceId, worktreeId: request.target.worktreeId },
+      { caller: route.caller },
+      { sender: route.sender },
+      isChildRepoScope(request.target.repoId)
+        ? request.target.repoId
+        : undefined,
+    );
   }
   if (request.target.kind === 'cowork') {
     return buildCoworkFileIndex(request.workspaceId);
   }
-  return buildBaselineFileIndex(
+  await guardBotEntry(request.workspaceId);
+  admitShadowLeg(route.caller, senderId, request.workspaceId);
+  return readBaselineFileIndexInDaemon(
     request.workspaceId,
     request.target.repoId,
     request.force === true,
@@ -556,7 +472,8 @@ export async function handleConfigurationComposerAdvisorEnvironment(
 }
 
 export function registerHomeSurfaceHandlers(runtime: {
-  dispatcher: WorkerGitDispatcher;
+  dispatcher: WorkerGitDispatcher &
+    Pick<DesktopCanopyDispatcher, 'queryFileIndexForLegacyIpc'>;
   resolveCaller: DesktopIpcCallerResolver;
   daemonGitRoute?: () => DaemonGitRoute;
 }): void {
@@ -583,8 +500,12 @@ export function registerHomeSurfaceHandlers(runtime: {
   registerIpcHandler<
     [HomeDiscoverEnvironmentRequest],
     HomeDiscoverEnvironmentResponse
-  >(IPC_CHANNELS.homeDiscoverEnvironment, (_event, request) =>
-    handleHomeDiscoverEnvironment(request),
+  >(IPC_CHANNELS.homeDiscoverEnvironment, (event, request) =>
+    handleHomeDiscoverEnvironment(
+      request,
+      { dispatcher: runtime.dispatcher, caller: runtime.resolveCaller(event) },
+      event.sender.id,
+    ),
   );
   registerIpcHandler<[HomeGetCoworkRootRequest], string>(
     IPC_CHANNELS.homeGetCoworkRoot,
@@ -592,6 +513,15 @@ export function registerHomeSurfaceHandlers(runtime: {
   );
   registerIpcHandler<[HomeFileIndexRequest], FileIndexResponse>(
     IPC_CHANNELS.homeFileIndex,
-    (_event, request) => handleHomeFileIndex(request),
+    (event, request) =>
+      handleHomeFileIndex(
+        request,
+        {
+          dispatcher: runtime.dispatcher,
+          caller: runtime.resolveCaller(event),
+          sender: event.sender,
+        },
+        event.sender.id,
+      ),
   );
 }

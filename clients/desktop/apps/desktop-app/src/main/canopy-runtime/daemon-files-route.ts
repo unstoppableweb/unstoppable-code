@@ -11,8 +11,9 @@ import {
 } from '@canopy/core-client';
 import {
   CanopyOperationError,
-  type CanopyHandlerContext,
-} from '@canopy/core-runtime';
+  DAEMON_LEASE_REQUIRED_MESSAGE,
+} from '@canopy/core-runtime/runtime/errors';
+import { type CanopyHandlerContext } from '@canopy/core-runtime';
 import {
   createFilesystemScopeResolver,
   filesystemScopeError,
@@ -71,7 +72,8 @@ import {
 } from './daemon-read-route-guard';
 import { translateFilesServiceError } from './worker-filesystem-adapter';
 import { daemonUnreachableReason } from './electron-daemon-connection';
-import { carryDaemonError } from './daemon-error-carrier';
+import { markIpcOperationPayload } from '@canopy/desktop-shared/ipc/operation-failure';
+import { carryDaemonError, legacyOperationError } from './daemon-error-carrier';
 import type {
   CallerLifetimeSender,
   ElectronDaemonCallerLifetime,
@@ -83,14 +85,9 @@ import type {
  *
  * Only the Files IPC handlers mark a request as routable; every other caller
  * of the same operations keeps the direct desktop reader. The backend is
- * chosen once, before any daemon contact. A request selected for the daemon
- * falls back to the direct reader only when the daemon can't be reached: its
- * data root can't be prepared, its connection can't be set up (a tagged
- * `get` failure), or the attempt's own connection closed under it (CAN-5541).
- * Every refusal from a reached daemon, and every check before contact, is
- * returned typed with no direct read. Search walks pin their backend before
- * their first page and never fall back mid-walk; a walk selected while the
- * daemon is latched unreachable reads directly from the start (q-6, CAN-5556).
+ * chosen once, before any daemon contact. A selected local read fails closed
+ * on an outage, including a latched host or lost lease (CAN-9913). Search
+ * walks keep their selection across all roots and pages.
  */
 
 /**
@@ -110,8 +107,10 @@ export type FilesRouteObservedOperation = DaemonFilesOperation;
 
 /**
  * Per-platform production selection: reads that may leave with a plan.
- * Windows qualification (CAN-4732) must not enable production routes;
- * Files read enablement requires a separate code change (CAN-4729).
+ * Windows selects every read since CAN-9905: the daemon serves them with the
+ * same core-runtime engines the direct reader runs on Windows, which confine
+ * by real path (junctions and symbolic links resolve before the root check)
+ * and verify the opened file's identity, so no `O_NOFOLLOW` is needed.
  * Listed literally, so a new read never becomes selectable by accident.
  */
 export const DAEMON_FILES_PRODUCTION_SELECTION: Readonly<
@@ -124,7 +123,13 @@ export const DAEMON_FILES_PRODUCTION_SELECTION: Readonly<
     'search',
     'link',
   ]),
-  win32: new Set<DaemonFilesOperation>(['roots', 'directory']),
+  win32: new Set<DaemonFilesOperation>([
+    'roots',
+    'directory',
+    'file',
+    'search',
+    'link',
+  ]),
   linux: new Set<DaemonFilesOperation>([
     'roots',
     'directory',
@@ -143,6 +148,11 @@ export interface DaemonFilesRouteSender extends CallerLifetimeSender {
 /** Set only by the file-tree IPC handlers, from the trusted IPC event. */
 export interface DaemonFilesRouteRequest {
   readonly sender: DaemonFilesRouteSender;
+  /**
+   * A paired controller's bridge only: whether its session may still commit
+   * (remoteBridgeCommitGuard). Its saves and creates need it (CAN-9912).
+   */
+  readonly mayCommit?: () => boolean;
 }
 
 export interface DaemonFilesQueryClient {
@@ -176,6 +186,8 @@ export interface DaemonFilesQueryClient {
 }
 
 export interface DaemonFilesSession {
+  /** The session can end independently of its requesting document. */
+  readonly signal?: AbortSignal;
   /** Throws once the session closed; a new object after the backend reattached. */
   readonly client: DaemonFilesQueryClient;
 }
@@ -189,9 +201,9 @@ export interface DaemonFilesConnections {
 
 /** Main's background service record, as the Files reads consume it. */
 export interface DaemonFilesReachability {
-  /** Selected reads skip the daemon and read in-process. */
+  /** Selected reads fail without opening a session. */
   readonly isLatched: () => boolean;
-  /** Called before the direct reader answers a selected read instead. */
+  /** Report an outage to the shared health latch even when the read fails closed. */
   readonly noteFallback: (reason: BackgroundServiceUnreachableReason) => void;
 }
 
@@ -225,7 +237,7 @@ export interface DaemonFilesRouteOptions {
   readonly createScopeResolver?: (
     context: DaemonFilesHostContext,
   ) => Promise<FilesystemScopeResolver>;
-  /** Omitted: never latched, and fallbacks report to no one. */
+  /** Omitted: never latched, and outages report to no one. */
   readonly reachability?: DaemonFilesReachability;
   /** Failure bound for one daemon query, not a performance budget. */
   readonly queryDeadlineMs?: number;
@@ -412,6 +424,36 @@ function documentClosedError(): CanopyOperationError {
   return routeError('cancelled', 'The requesting window closed or reloaded.');
 }
 
+// A selected read can be requested again once the service recovers. Keep
+// this local retry directive distinct from a reached daemon's refusal.
+class FilesReadUnavailable extends CanopyOperationError {
+  constructor(error?: unknown) {
+    super({
+      kind: 'unavailable',
+      message:
+        "Couldn't read files because the background service is unavailable. Try again in a moment.",
+      retry: { kind: 'same_request' },
+    });
+    carryDaemonError(this, error);
+  }
+}
+
+/**
+ * The legacy IPC rejection for a Files read refused during an outage, or
+ * undefined for any other failure. Only this rejection carries the main-only
+ * code (the read operations' error schemas don't declare it), so the window
+ * shows the background service as unavailable with `same_request` advice.
+ */
+export function legacyFilesReadUnavailable(error: unknown): Error | undefined {
+  return error instanceof FilesReadUnavailable
+    ? markIpcOperationPayload(legacyOperationError(error), {
+        ...error.payload,
+        code: 'worker.filesystem.daemonUnavailable',
+        details: { effects: 'none' },
+      })
+    : undefined;
+}
+
 /**
  * The operation's typed form of a routed failure: kind, message and details
  * are kept, a code only when the operation declares it, and retry becomes
@@ -491,18 +533,12 @@ function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 
 type FilesRouteEvidenceEvent = {
   operation: FilesRouteObservedOperation;
-  /** The backend selected at the start; `fallback` ends a daemon read served directly. */
   backend: 'direct' | 'daemon';
   senderId: number;
   generation: number;
   request: number;
-  phase: 'started' | 'success' | 'fallback' | 'failed';
+  phase: 'started' | 'success' | 'failed';
 };
-
-/** One observed read; set when the direct reader answered a daemon selection. */
-interface ObservedRead {
-  fellBack: boolean;
-}
 
 export interface FilesRouteEvidenceSnapshot extends ReadEvidenceSnapshot<FilesRouteEvidenceEvent> {
   enabled: boolean;
@@ -536,7 +572,7 @@ export function createDaemonFilesRoute(
     operation: FilesRouteObservedOperation,
     backend: 'direct' | 'daemon',
     senderId: number,
-    run: (read: ObservedRead) => Promise<T>,
+    run: () => Promise<T>,
   ): Promise<T> => {
     const event = {
       operation,
@@ -545,14 +581,10 @@ export function createDaemonFilesRoute(
       generation,
       request: ++requestSequence,
     };
-    const read: ObservedRead = { fellBack: false };
     evidence.record({ ...event, phase: 'started' });
     try {
-      const result = await run(read);
-      evidence.record({
-        ...event,
-        phase: read.fellBack ? 'fallback' : 'success',
-      });
+      const result = await run();
+      evidence.record({ ...event, phase: 'success' });
       return result;
     } catch (error) {
       evidence.record({ ...event, phase: 'failed' });
@@ -648,18 +680,16 @@ export function createDaemonFilesRoute(
   const runDirect = async <Result>(
     operation: DaemonFilesOperation,
     direct: () => Promise<Result>,
-    /** A fallback: the request already counted its `daemon` selection. */
-    selected = false,
   ): Promise<Result> => {
-    if (!selected) recordFilesRouteSelected(operation, 'direct');
+    recordFilesRouteSelected(operation, 'direct');
     return direct();
   };
 
   interface SearchWalkPin {
-    /** `owner` is the requesting document at the start; its reload ends the walk. */
-    readonly daemon: { plan: DaemonPlan; owner: AbortSignal } | null;
-    /** Selected while latched: every page reads directly, counted as bypassed. */
-    readonly bypassed: boolean;
+    readonly plan: DaemonPlan;
+    /** Reloading the requesting document ends its walk. */
+    readonly owner: AbortSignal;
+    readonly latched: boolean;
   }
   const searchWalks = new WeakMap<DaemonFilesSearchWalk, SearchWalkPin>();
   const documentLanes = new WeakMap<AbortSignal, number>();
@@ -672,33 +702,10 @@ export function createDaemonFilesRoute(
     return documentLaneSequence;
   };
 
-  /**
-   * Where a selected read goes when the daemon can't be reached. Omitted (a
-   * search page), every failure stays typed.
-   */
-  interface DaemonFallback<Result> {
-    readonly direct: () => Promise<Result>;
-    readonly read: ObservedRead;
+  interface DaemonRead<Canonical, Legacy> {
+    readonly canonical: Canonical;
+    readonly legacy: Legacy;
   }
-  type DaemonAttempt<Canonical, Legacy> =
-    | {
-        readonly kind: 'served';
-        readonly canonical: Canonical;
-        readonly legacy: Legacy;
-      }
-    | {
-        readonly kind: 'unreachable';
-        readonly reason: BackgroundServiceUnreachableReason | 'bypassed';
-        readonly fallback: DaemonFallback<Canonical>;
-      };
-  /** `legacy` only for a daemon result; the direct reader captured its own. */
-  type DaemonRead<Canonical, Legacy> =
-    | {
-        readonly served: true;
-        readonly canonical: Canonical;
-        readonly legacy: Legacy;
-      }
-    | { readonly served: false; readonly canonical: Canonical };
 
   const runDaemon = async <
     Canonical extends { catalogRevision?: string },
@@ -721,13 +728,13 @@ export function createDaemonFilesRoute(
     {
       owner = options.lifetime.ownerFor(plan.sender),
       refreshOnConflict = true,
-      fallback,
+      latched = false,
     }: {
       /** The plan's document; once it retires, the read fails before contact. */
       readonly owner?: AbortSignal;
       /** False for a cursor page: the daemon already consumed its cursor. */
       readonly refreshOnConflict?: boolean;
-      readonly fallback?: DaemonFallback<Canonical>;
+      readonly latched?: boolean;
     } = {},
   ): Promise<DaemonRead<Canonical, Legacy>> => {
     const signal = AbortSignal.any([
@@ -739,41 +746,19 @@ export function createDaemonFilesRoute(
       if (disposed) throw routeChangedError();
       if (owner.aborted) throw documentClosedError();
     };
-    // The current attempt's stage, so only a host, connect or connection
-    // failure reads as an unreachable daemon.
-    let hostFailed = false;
-    let contacted: DaemonFilesQueryClient | null = null;
-    const unreachableReason = (
-      error: unknown,
-    ): BackgroundServiceUnreachableReason | null => {
-      if (hostFailed) return 'host_unavailable';
-      if (contacted === null) return daemonUnreachableReason(error);
-      // Its own connection closed, and not because the request ended (its
-      // document, route disposal were checked before this).
-      return contacted.signal.aborted && !signal.aborted
-        ? 'connection_lost'
-        : null;
-    };
     const attempt = async (
       retrying: boolean,
-    ): Promise<DaemonAttempt<Canonical, Legacy>> => {
+    ): Promise<DaemonRead<Canonical, Legacy>> => {
       throwIfInvalidated();
-      hostFailed = false;
-      contacted = null;
       let host: DaemonFilesHostContext;
       let resolveScope: FilesystemScopeResolver;
       try {
         host = await options.hostContext();
         resolveScope = await scopeResolverFor(host);
       } catch (error) {
-        hostFailed = true;
-        throw error instanceof CanopyOperationError ||
-          error instanceof CanopyClientError
-          ? error
-          : routeError(
-              'unavailable',
-              'The desktop daemon data root could not be prepared.',
-            );
+        throwIfInvalidated();
+        reachability.noteFallback('host_unavailable');
+        throw new FilesReadUnavailable(error);
       }
       // `local-desktop` becomes the verified daemon authority here, and only here.
       const scope: CanopyWorkspaceScope = {
@@ -783,32 +768,55 @@ export function createDaemonFilesRoute(
       // The trusted owner resolves first: a malformed owner fails before contact.
       const dependencies = await resolveScope(scope, operation);
       throwIfInvalidated();
-      if (fallback && reachability.isLatched())
-        return { kind: 'unreachable', reason: 'bypassed', fallback };
-      const session = await raceAbort(
-        options
-          .connections()
-          .get({ ...plan.caller, authorityId: host.authorityId }, owner),
-        signal,
-      );
-      const client = session.client;
-      contacted = client;
-      recordFilesRouteOutcome(operation, 'daemon.queries');
-      const result = await query(client, scope, {
-        signal,
-        metadata: {
-          deadlineAt: new Date(Date.now() + queryDeadlineMs).toISOString(),
-        },
-      });
-      const requireSameBackend = (): void => {
-        if (session.client !== client)
-          throw routeError(
-            'unavailable',
-            'The desktop daemon connection changed. Retry the read.',
+      if (latched || reachability.isLatched()) throw new FilesReadUnavailable();
+      let session: DaemonFilesSession;
+      try {
+        session = await raceAbort(
+          options
+            .connections()
+            .get({ ...plan.caller, authorityId: host.authorityId }, owner),
+          signal,
+        );
+      } catch (error) {
+        throwIfInvalidated();
+        // Only a tagged setup failure means the daemon was unreachable.
+        const reason = daemonUnreachableReason(error);
+        if (!reason) throw error;
+        reachability.noteFallback(reason);
+        throw new FilesReadUnavailable(error);
+      }
+      const currentClient = (): DaemonFilesQueryClient => {
+        throwIfInvalidated();
+        try {
+          const client = session.client;
+          if (!session.signal?.aborted && !client.signal.aborted) return client;
+        } catch (error) {
+          // A closed session's getter throws even if its window is still live.
+          reachability.noteFallback(
+            daemonUnreachableReason(error) ?? 'connection_lost',
           );
+          throw new FilesReadUnavailable(error);
+        }
+        throw new FilesReadUnavailable();
       };
+      const client = currentClient();
+      const requireSameBackend = (): void => {
+        if (currentClient() !== client) throw new FilesReadUnavailable();
+      };
+      recordFilesRouteOutcome(operation, 'daemon.queries');
+      let result: Canonical;
+      try {
+        result = await query(client, scope, {
+          signal,
+          metadata: {
+            deadlineAt: new Date(Date.now() + queryDeadlineMs).toISOString(),
+          },
+        });
+      } catch (error) {
+        if (!signal.aborted) requireSameBackend();
+        throw error;
+      }
       requireSameBackend();
-      throwIfInvalidated();
       const revision = requireFilesystemCatalogRevision(result, operation);
       const canonicalRoot = host.canonicalDataRoot;
       const displayRoot = resolve(options.displayDataRoot());
@@ -829,62 +837,48 @@ export function createDaemonFilesRoute(
             retrying,
             rootVisible: rootVisibilityOf(dependencies),
           }),
-      );
-      requireSameBackend();
-      throwIfInvalidated();
-      return { kind: 'served', canonical: result, legacy };
+      ).finally(requireSameBackend);
+      return { canonical: result, legacy };
     };
-    const attempts = async (): Promise<DaemonAttempt<Canonical, Legacy>> => {
-      try {
-        for (let conflicts = 0; ; conflicts += 1) {
-          try {
-            const outcome = await attempt(conflicts > 0);
-            if (outcome.kind === 'served')
-              recordFilesRouteOutcome(operation, 'daemon.served');
-            return outcome;
-          } catch (error) {
-            throwIfInvalidated();
-            // On the raw error: normalizing drops the connection's tag.
-            const reason = fallback ? unreachableReason(error) : null;
-            if (fallback && reason)
-              return { kind: 'unreachable', reason, fallback };
-            const failure = normalizeDaemonFilesError(operation, error);
-            if (failure.payload.kind !== 'conflict' || !refreshOnConflict)
-              throw failure;
-            // One bounded refresh: re-resolve, re-query and re-project once.
-            if (conflicts >= 1)
-              throw filesystemScopeError(operation, 'revisionConflict');
-            recordFilesRouteOutcome(operation, 'daemon.retries');
-          }
+    try {
+      for (let conflicts = 0; ; conflicts += 1) {
+        try {
+          const outcome = await attempt(conflicts > 0);
+          recordFilesRouteOutcome(operation, 'daemon.served');
+          return outcome;
+        } catch (error) {
+          throwIfInvalidated();
+          const payload =
+            error instanceof CanopyClientError ||
+            error instanceof CanopyOperationError
+              ? error.payload
+              : undefined;
+          // Only the code-free lease refusal is an outage. A missing file
+          // keeps its operation-specific not_found response.
+          if (
+            payload?.kind === 'not_found' &&
+            payload.code === undefined &&
+            payload.message === DAEMON_LEASE_REQUIRED_MESSAGE
+          )
+            throw new FilesReadUnavailable(error);
+          if (payload?.kind !== 'conflict' || !refreshOnConflict) throw error;
+          // One bounded catalog refresh, never a retry for an outage.
+          if (conflicts >= 1)
+            throw filesystemScopeError(operation, 'revisionConflict');
+          recordFilesRouteOutcome(operation, 'daemon.retries');
         }
-      } catch (error) {
-        const failure = normalizeDaemonFilesError(operation, error);
-        recordFilesRouteOutcome(
-          operation,
-          `daemon.failed.${failure.payload.kind}`,
-        );
-        throw failure;
       }
-    };
-    const outcome = await attempts();
-    if (outcome.kind === 'served')
-      return {
-        served: true,
-        canonical: outcome.canonical,
-        legacy: outcome.legacy,
-      };
-    if (outcome.reason === 'bypassed')
-      recordFilesRouteOutcome(operation, 'daemon.bypassed');
-    else {
-      recordFilesRouteOutcome(operation, `daemon.fallback.${outcome.reason}`);
-      // Before the direct reply: one read is enough to warn.
-      reachability.noteFallback(outcome.reason);
+    } catch (error) {
+      const failure =
+        error instanceof FilesReadUnavailable
+          ? error
+          : normalizeDaemonFilesError(operation, error);
+      recordFilesRouteOutcome(
+        operation,
+        `daemon.failed.${failure.payload.kind}`,
+      );
+      throw failure;
     }
-    outcome.fallback.read.fellBack = true;
-    throwIfInvalidated();
-    const canonical = await runDirect(operation, outcome.fallback.direct, true);
-    throwIfInvalidated();
-    return { served: false, canonical };
   };
 
   return {
@@ -899,7 +893,7 @@ export function createDaemonFilesRoute(
         'roots',
         plan ? 'daemon' : 'direct',
         request.sender.id,
-        async (read) => {
+        async () => {
           if (!plan) return runDirect('roots', run.direct);
           recordFilesRouteSelected('roots', 'daemon');
           checkDirectReaderRequest('roots', params.scope);
@@ -917,9 +911,8 @@ export function createDaemonFilesRoute(
                 queryOptions,
               ),
             projectRoots,
-            { fallback: { direct: run.direct, read } },
           );
-          if (served.served) run.capture(served.legacy);
+          run.capture(served.legacy);
           return served.canonical;
         },
       );
@@ -935,7 +928,7 @@ export function createDaemonFilesRoute(
         'directory',
         plan ? 'daemon' : 'direct',
         request.sender.id,
-        async (read) => {
+        async () => {
           if (!plan) return runDirect('directory', run.direct);
           recordFilesRouteSelected('directory', 'daemon');
           const relativePath = checkDirectReaderRequest(
@@ -968,9 +961,8 @@ export function createDaemonFilesRoute(
                 entryNamePlatform,
                 checks,
               ),
-            { fallback: { direct: run.direct, read } },
           );
-          if (served.served) run.capture(served.legacy);
+          run.capture(served.legacy);
           return served.canonical;
         },
       );
@@ -986,7 +978,7 @@ export function createDaemonFilesRoute(
         'file',
         plan ? 'daemon' : 'direct',
         request.sender.id,
-        async (read) => {
+        async () => {
           if (!plan) return runDirect('file', run.direct);
           recordFilesRouteSelected('file', 'daemon');
           checkDirectReaderRequest('file', params.scope);
@@ -1004,32 +996,23 @@ export function createDaemonFilesRoute(
                 queryOptions,
               ),
             (result, catalog) => projectFileRead(params, result, catalog),
-            { fallback: { direct: run.direct, read } },
           );
-          if (served.served) run.capture(served.legacy);
+          run.capture(served.legacy);
           return served.canonical;
         },
       );
     },
     searchWalk(scope, caller, request): DaemonFilesSearchWalk {
       const plan = select('search', scope, caller, request);
-      // Decided once, before contact: a latched walk reads directly (q-6),
-      // and a walk already on the daemon stays there.
-      const bypassed = plan !== null && reachability.isLatched();
-      const daemon =
-        plan && !bypassed
-          ? { plan, owner: options.lifetime.ownerFor(plan.sender) }
-          : null;
-      const walk: DaemonFilesSearchWalk = daemon
-        ? {
-            backend: 'daemon',
-            lane: `daemon:${documentLane(daemon.owner)}`,
-          }
-        : {
-            backend: 'direct',
-            lane: bypassed ? 'direct:unreachable' : null,
-          };
-      searchWalks.set(walk, { daemon, bypassed });
+      if (!plan) return { backend: 'direct', lane: null };
+      const owner = options.lifetime.ownerFor(plan.sender);
+      const latched = reachability.isLatched();
+      // Keep a refused walk out of both the direct and live daemon lanes.
+      const walk: DaemonFilesSearchWalk = {
+        backend: 'daemon',
+        lane: `daemon:${documentLane(owner)}${latched ? ':unavailable' : ''}`,
+      };
+      searchWalks.set(walk, { plan, owner, latched });
       return walk;
     },
     async search(
@@ -1038,21 +1021,13 @@ export function createDaemonFilesRoute(
       request,
       run,
     ): Promise<WorkerFilesystemSearchResult> {
-      const pin = searchWalks.get(run.walk);
-      const daemon = pin?.daemon ?? null;
+      const daemon = searchWalks.get(run.walk);
       return observeRead(
         'search',
-        daemon || pin?.bypassed ? 'daemon' : 'direct',
+        daemon ? 'daemon' : 'direct',
         request.sender.id,
-        async (read) => {
-          if (pin?.bypassed) {
-            recordFilesRouteSelected('search', 'daemon');
-            checkDirectReaderRequest('search', params.scope);
-            recordFilesRouteOutcome('search', 'daemon.bypassed');
-            read.fellBack = true;
-            return runDirect('search', run.direct, true);
-          }
-          if (!pin || !daemon) return runDirect('search', run.direct);
+        async () => {
+          if (!daemon) return runDirect('search', run.direct);
           recordFilesRouteSelected('search', 'daemon');
           checkDirectReaderRequest('search', params.scope);
           const served = await runDaemon<
@@ -1078,10 +1053,11 @@ export function createDaemonFilesRoute(
               ),
             {
               owner: daemon.owner,
+              latched: daemon.latched,
               refreshOnConflict: params.cursor === undefined,
             },
           );
-          if (served.served) run.capture(served.legacy);
+          run.capture(served.legacy);
           return served.canonical;
         },
       );
@@ -1099,7 +1075,7 @@ export function createDaemonFilesRoute(
         'link',
         plan ? 'daemon' : 'direct',
         request.sender.id,
-        async (read) => {
+        async () => {
           if (!plan) return runDirect('link', run.direct);
           recordFilesRouteSelected('link', 'daemon');
           checkDirectReaderRequest('link', params.scope);
@@ -1118,9 +1094,8 @@ export function createDaemonFilesRoute(
               ),
             (result, catalog, projectPath) =>
               projectLink(result, catalog, projectPath, entryNamePlatform),
-            { fallback: { direct: run.direct, read } },
           );
-          if (served.served) run.capture(served.legacy);
+          run.capture(served.legacy);
           return served.canonical;
         },
       );

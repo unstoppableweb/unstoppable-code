@@ -16,20 +16,23 @@ import {
   buildAppErrorPostHogProperties,
 } from '../app-error-telemetry';
 import { loadRequiredNodeModule } from '@canopy/desktop-shared/node/lib/packaged-module-loader';
-import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
-import { readMainCrash } from './crash-dumps/minidump';
+import { readMainCrash } from '../node/crash-dumps/minidump';
 import {
   isMainCrashDumpName,
   type MainCrashCapturePolicy,
 } from './crash-dumps/delivery';
+import {
+  registerNodeInstrumentationDelegate,
+  type DesktopPostHogCapturePolicy,
+} from '../node';
 import type { PostHog } from 'posthog-node';
 import type * as PostHogNodeModule from 'posthog-node';
 import type {
   PostHogInstallLaunch,
   PostHogSessionState,
 } from '@canopy/execution-engine/types/observability';
-import { isPostHogSessionState } from '../posthog-session';
+import { createPostHogSessionStore } from '../posthog-session';
 import { sanitizePostHogEvent } from '../posthog-privacy';
 import { tagMainExceptionFrames } from './main-sourcemaps';
 import {
@@ -64,8 +67,8 @@ import type {
 export {
   createForeignCrashDumpFilter,
   hasWin32ShortNameComponent,
-} from './crash-dumps/foreign-dump-filter';
-export type { CrashDumpClassification } from './crash-dumps/foreign-dump-filter';
+} from '../node/crash-dumps/foreign-dump-filter';
+export type { CrashDumpClassification } from '../node/crash-dumps/foreign-dump-filter';
 export {
   createMainCrashAnnotation,
   createMainCrashDeliveryReceipts,
@@ -76,7 +79,7 @@ export {
 export {
   MAIN_CRASH_ELIGIBLE_ANNOTATION,
   readMinidumpExecutablePath,
-} from './crash-dumps/minidump';
+} from '../node/crash-dumps/minidump';
 
 export async function capturePreviousMainCrash(
   dumpPath: string,
@@ -293,7 +296,7 @@ let posthogInitialization:
   | undefined;
 let posthogShutdown: Promise<void> | undefined;
 let posthogShutdownRequested = false;
-let posthogSession: PostHogSessionState | undefined;
+const posthogSessionStore = createPostHogSessionStore();
 let posthogPlatformProperties: PostHogPlatformProperties = {};
 /** Operations, `$set`, and other LaunchDarkly-gated product events. */
 let posthogEventsCaptureEnabled = false;
@@ -371,6 +374,9 @@ async function sendPostHogRequest(
     // A batch we cannot inspect must fail closed while operation capture is off.
     return new Response('{}', { status: 200 });
   }
+  // Only reading the batch fails closed. The send is returned after the try,
+  // so a network failure rejects and posthog-node retries the batch.
+  let send: Promise<Response>;
   try {
     const payload: unknown = JSON.parse(options.body);
     if (
@@ -434,7 +440,7 @@ async function sendPostHogRequest(
       return [{ ...message, properties }];
     });
     if (allowed.length === 0) return new Response('{}', { status: 200 });
-    return fetch(url, {
+    send = fetch(url, {
       ...options,
       body: JSON.stringify({ ...payload, batch: allowed }),
     }).then((response) => {
@@ -463,19 +469,10 @@ async function sendPostHogRequest(
   } catch {
     return new Response('{}', { status: 200 });
   }
+  return send;
 }
 
-export interface DesktopPostHogCapturePolicy {
-  /** LaunchDarkly capture flag ∧ effective Usage analytics. */
-  events: boolean;
-  /** LaunchDarkly capture flag ∧ effective Error reports. */
-  errors: boolean;
-  /**
-   * Effective Usage analytics alone, for launch events such as
-   * `desktop:app_start` that the LaunchDarkly kill switch does not gate.
-   */
-  launchEvents: boolean;
-}
+export type { DesktopPostHogCapturePolicy };
 
 /**
  * Applies the combined LaunchDarkly flag and usage-data policy to forwarded
@@ -563,17 +560,7 @@ function publishPostHogAccount(): void {
 }
 
 export function getDesktopPostHogSession(): PostHogSessionState {
-  if (!posthogSession) {
-    // UUIDv7's first 48 bits are milliseconds; the remaining random bits and
-    // RFC variant come from Node's cryptographically random UUID.
-    const timestamp = Date.now().toString(16).padStart(12, '0');
-    const random = randomUUID();
-    posthogSession = {
-      sessionId: `${timestamp.slice(0, 8)}-${timestamp.slice(8)}-7${random.slice(15)}`,
-      revision: 0,
-    };
-  }
-  return { ...posthogSession };
+  return posthogSessionStore.get();
 }
 
 /** Synchronous compare-and-swap on main's event loop. Concurrent or delayed
@@ -581,19 +568,15 @@ export function getDesktopPostHogSession(): PostHogSessionState {
 export function adoptDesktopPostHogSession(
   proposal: PostHogSessionState,
 ): PostHogSessionState {
-  if (!isPostHogSessionState(proposal))
-    throw new Error('Invalid PostHog session proposal');
-  const current = getDesktopPostHogSession();
-  if (
-    proposal.revision === current.revision &&
-    proposal.sessionId !== current.sessionId
-  ) {
-    posthogSession = {
-      sessionId: proposal.sessionId,
-      revision: current.revision + 1,
-    };
-  }
-  return getDesktopPostHogSession();
+  return posthogSessionStore.adopt(proposal);
+}
+
+/** Takes over a session the node entry handed out before this module
+ * registered, keeping its id and never lowering a revision readers hold. */
+export function carryDesktopPostHogSession(
+  state: PostHogSessionState,
+): PostHogSessionState {
+  return posthogSessionStore.carry(state);
 }
 
 export function initializePostHogMain(
@@ -1179,3 +1162,18 @@ export function disposeMainAppErrorHandler(): void {
   mainAppErrorHandlerDisposed = true;
   mainAppErrorHandler?.dispose();
 }
+
+registerNodeInstrumentationDelegate({
+  startDesktopOperation,
+  succeedDesktopOperation,
+  failDesktopOperation,
+  captureDesktopInstrumentationError,
+  setDesktopPostHogCapturePolicy,
+  isDesktopPostHogOperationCaptureEnabled,
+  getDesktopPostHogEmailDomain,
+  getDesktopPostHogSession,
+  adoptDesktopPostHogSession,
+  carryDesktopPostHogSession,
+  captureDesktopPostHogEvent,
+  reportMainAppError,
+});

@@ -188,6 +188,8 @@ export const CoreChatMessageSendResultSchema =
     modelRoutingNotice: z.string().optional(),
     /** The capability state the turn was accepted with. */
     capabilities: CoreChatCapabilityStateSchema.optional(),
+    /** Set with `applied` when the send was admitted but its dispatch failed, so no turn runs; `reason` says why (CAN-7735). */
+    turnDispatch: z.literal('failed').optional(),
   });
 
 /** A queued entry's revision as the caller last read it (CAN-4112). */
@@ -203,6 +205,53 @@ export const CoreChatQueueEntryCancelParamsSchema =
     entryRevision: EntryRevisionSchema.optional(),
   });
 
+/** One host path a desktop queued entry names (Windows long paths fit). */
+const HostAttachmentPathSchema = z.string().min(1).max(32_768);
+const HostAttachmentListMax = 1_000;
+
+/**
+ * A queued edit's host attachments (CAN-9199 S29a), as this computer's own
+ * window captured them: `replace` sets the entry's file references,
+ * attachment paths and prompt contexts to exactly these, and `clear` removes
+ * them all. Absent keeps the entry's attachments. Only the desktop's trusted
+ * binding to its own core-daemon sends it; any other core refuses it as
+ * `capability_unavailable` rather than dropping it.
+ */
+export const CoreChatQueueEntryEditAttachmentsSchema = z.discriminatedUnion(
+  'mode',
+  [
+    z.strictObject({
+      mode: z.literal('replace'),
+      fileReferences: z
+        .array(
+          z.strictObject({
+            displayPath: HostAttachmentPathSchema,
+            absolutePath: HostAttachmentPathSchema,
+            repoName: z.string().min(1).max(32_768).optional(),
+            kind: z.string().min(1).max(32_768).optional(),
+            textStart: z.number().int().nonnegative().optional(),
+          }),
+        )
+        .max(HostAttachmentListMax)
+        .optional(),
+      attachmentPaths: z
+        .array(HostAttachmentPathSchema)
+        .max(HostAttachmentListMax)
+        .optional(),
+      attachmentPromptContexts: z
+        .array(
+          z.strictObject({
+            attachmentPath: HostAttachmentPathSchema,
+            promptKind: z.enum(['in-app-browser-resource', 'linear-ticket']),
+          }),
+        )
+        .max(HostAttachmentListMax)
+        .optional(),
+    }),
+    z.strictObject({ mode: z.literal('clear') }),
+  ],
+);
+
 export const CoreChatQueueEntryUpdateParamsSchema =
   ChatCommandBaseSchema.extend({
     entryId: IdentifierSchema,
@@ -214,6 +263,8 @@ export const CoreChatQueueEntryUpdateParamsSchema =
         inputMode: z.enum(['typed', 'voice']).optional(),
         /** The caller's hold on the entry, released with the edit (CAN-6106); a core without cloud holds refuses it. */
         acquisitionId: IdentifierSchema.optional(),
+        /** The edit's host attachments; absent keeps the entry's. See {@link CoreChatQueueEntryEditAttachmentsSchema}. */
+        attachments: CoreChatQueueEntryEditAttachmentsSchema.optional(),
       }),
       z.strictObject({ kind: z.literal('steer') }),
       z.strictObject({
@@ -390,10 +441,15 @@ export const CORE_CHAT_MESSAGE_INSTRUCTION_DEFINITIONS =
       params: CoreChatMessageSendParamsSchema,
       result: CoreChatMessageSendResultSchema,
       error: keyedErrorSchema([
+        'core.chat.scopeReadOnly',
         'core.chat.message.invalidState',
         'core.chat.message.revisionConflict',
         'core.chat.message.notFound',
         'core.chat.message.accountChanged',
+        // CAN-9199 S27a: the daemon chat host refused before admitting the
+        // send, since its scope's storage did not resolve while a deletion
+        // fence was held (kind unavailable, retry never).
+        'core.chat.scope.storageUnresolved',
       ]),
     }),
     'core.chat.queue.entry.cancel': defineCanopyInstruction({
@@ -406,8 +462,13 @@ export const CORE_CHAT_MESSAGE_INSTRUCTION_DEFINITIONS =
       params: CoreChatQueueEntryCancelParamsSchema,
       result: CoreChatCommandReceiptSchema,
       error: keyedErrorSchema([
+        'core.chat.scopeReadOnly',
         'core.chat.entryNotQueued',
         'core.chat.revisionConflict',
+        // CAN-9199 S27a: the daemon chat host refused before admitting the
+        // command, since its scope's storage did not resolve while a deletion
+        // fence was held (kind unavailable, retry never).
+        'core.chat.scope.storageUnresolved',
       ]),
     }),
     'core.chat.queue.entry.update': defineCanopyInstruction({
@@ -420,9 +481,11 @@ export const CORE_CHAT_MESSAGE_INSTRUCTION_DEFINITIONS =
       params: CoreChatQueueEntryUpdateParamsSchema,
       result: CoreChatCommandReceiptSchema,
       error: keyedErrorSchema([
+        'core.chat.scopeReadOnly',
         'core.chat.entryNotQueued',
         'core.chat.revisionConflict',
         'core.chat.busy',
+        'core.chat.scope.storageUnresolved',
       ]),
     }),
     'core.chat.turn.cancel': defineCanopyInstruction({
@@ -455,6 +518,7 @@ export const CORE_CHAT_MESSAGE_INSTRUCTION_DEFINITIONS =
       params: CoreChatQueueEntryForceParamsSchema,
       result: CoreChatCommandReceiptSchema,
       error: keyedErrorSchema([
+        'core.chat.scopeReadOnly',
         'core.chat.entryNotQueued',
         'core.chat.revisionConflict',
         'core.chat.busy',

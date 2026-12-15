@@ -1,10 +1,16 @@
-import { type JSX, useCallback, useEffect, useRef, useState } from 'react';
 import {
-  sharedBotSecretMessage,
+  type JSX,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {
+  applyBotShareFixes,
   type SharedBotSummary,
 } from '@canopy/protocol/bots';
 import type {
-  BotShareInclude,
   BotSharePublishResponse,
   BotShareState,
   BotShareView,
@@ -21,10 +27,13 @@ import {
 } from '@canopy/ui-app/sharing';
 import {
   BOT_SHARE_COPY,
-  BotShareIncludedList,
-  SharedBotPreview,
+  BotShareContents,
+  botShareCanShare,
+  botShareProblems,
+  SHARE_EVERYTHING,
+  type BotShareFixPort,
 } from '@canopy/ui-app/bots';
-import { Button, Notice } from '@canopy/ui-shared/components';
+import { BotGlyph, Button, Notice } from '@canopy/ui-shared/components';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
   DesktopShareResourceDialog,
@@ -173,9 +182,9 @@ function existingShareOf(
 /**
  * Share a Bot (CAN-9525) on the common share dialog. Main builds and screens
  * the shared copy from the Bot's own files; this dialog only shows what it
- * would send, lets the person pick the audience and whether plugins go
- * along, and asks main to share, re-share or stop. Share sends the hash of
- * the preview the person saw; main refuses anything else (rule D).
+ * would send (everything that can be shared, CAN-10029), lets the person pick
+ * the audience, and asks main to share, re-share or stop. Share sends the
+ * hash of the preview the person saw; main refuses anything else (rule D).
  */
 export function ShareBotDialog({
   botId,
@@ -189,13 +198,8 @@ export function ShareBotDialog({
   const [accountId, setAccountId] = useState<string | null | undefined>(
     undefined,
   );
-  const [include, setInclude] = useState<BotShareInclude | null>(null);
-  // Rule T: the person's latest Plugins choice. A refresh after a share or
-  // stop reads with it, never with the choice captured when that began.
-  const latestInclude = useRef<BotShareInclude | null>(null);
   const loaded = useRef(false);
-  // Each read's number: only the latest read's answer is shown, so an older
-  // answer can't put back a Plugins choice the person changed since.
+  // Each read's number: only the latest read's answer is shown.
   const latestRead = useRef(0);
   // Bumped to check the share again (the panel remounts and runs a new
   // preflight) after Forget, or after a stop the cloud couldn't confirm.
@@ -217,39 +221,97 @@ export function ShareBotDialog({
     readonly publicShareId: string | null;
   } | null>(null);
 
-  const load = useCallback(
-    async (next?: BotShareInclude): Promise<BotShareState> => {
-      latestRead.current += 1;
-      const read = latestRead.current;
-      const result = await window.api.bots.shareGetState({
-        botId,
-        ...(next === undefined ? {} : { include: next }),
-      });
-      if (read === latestRead.current) {
-        setState(result);
-        // A read is this computer's record now: a saved share it no longer
-        // holds (rule Q′: a pending create the cloud reports stopped) is
-        // gone, so the Bot shows as not shared.
-        setSavedShare((saved) =>
-          saved !== null && saved.sharedBotId !== result.share?.sharedBotId
-            ? null
-            : saved,
-        );
-        setInclude(result.include);
-        latestInclude.current = result.include;
-      }
-      return result;
-    },
-    [botId],
-  );
+  // CAN-10029 rule R4: every read is of everything that can be shared, so
+  // the preview, its counts and its hash are what Share sends.
+  const load = useCallback(async (): Promise<BotShareState> => {
+    latestRead.current += 1;
+    const read = latestRead.current;
+    const result = await window.api.bots.shareGetState({
+      botId,
+      include: SHARE_EVERYTHING,
+    });
+    if (read === latestRead.current) {
+      setState(result);
+      // A read is this computer's record now: a saved share it no longer
+      // holds (rule Q′: a pending create the cloud reports stopped) is
+      // gone, so the Bot shows as not shared.
+      setSavedShare((saved) =>
+        saved !== null && saved.sharedBotId !== result.share?.sharedBotId
+          ? null
+          : saved,
+      );
+    }
+    return result;
+  }, [botId]);
 
-  // A refresh after a share, retry or stop: the latest Plugins choice; a
-  // failed refresh only leaves the panel's last view.
+  // A refresh after a share, retry or stop; a failed refresh only leaves
+  // the panel's last view.
   const refresh = useCallback(async (): Promise<void> => {
-    await load(latestInclude.current ?? undefined).catch((error: unknown) => {
+    await load().catch((error: unknown) => {
       reportClientAppError(error);
     });
   }, [load]);
+
+  // CAN-10030 rule F3: a fix saves only on Apply, through Bot settings,
+  // against the revision main read, and only lines that still read as the
+  // dialog showed them. Every outcome reads the share again (rule F4).
+  const shownRef = useRef<string | null>(null);
+  shownRef.current = state?.document.instructions ?? null;
+  const fix = useMemo((): BotShareFixPort | undefined => {
+    const bots = window.api?.bots;
+    if (bots === undefined) return undefined;
+    const save = async (
+      revision: string,
+      content: string,
+    ): Promise<'saved' | 'changed' | 'failed'> => {
+      try {
+        await bots.saveSettings({
+          botId,
+          kind: 'instructions',
+          content,
+          revision,
+        });
+        return 'saved';
+      } catch (error) {
+        // Recorded, never shown: the dialog shows fixed copy.
+        reportClientAppError(error);
+        const now = await bots
+          .loadSettings({ botId })
+          .catch((readError: unknown) => {
+            reportClientAppError(readError);
+            return null;
+          });
+        return now !== null && now.instructions.revision !== revision
+          ? 'changed'
+          : 'failed';
+      }
+    };
+    return {
+      request: (lines) =>
+        bots.shareFixLines({
+          requestId: crypto.randomUUID(),
+          botId,
+          lines: [...lines],
+        }),
+      apply: async (revision, proposals) => {
+        const shown = shownRef.current;
+        let outcome: 'saved' | 'changed' | 'failed' = 'changed';
+        try {
+          if (shown !== null && applyBotShareFixes(shown, proposals) !== null) {
+            const current = (await bots.loadSettings({ botId })).instructions;
+            const next =
+              current.revision === revision
+                ? applyBotShareFixes(current.content, proposals)
+                : null;
+            if (next !== null) outcome = await save(revision, next);
+          }
+        } finally {
+          await refresh();
+        }
+        return outcome;
+      },
+    };
+  }, [botId, refresh]);
 
   // Rule N (c): the account the review is under. A change closes an open
   // confirmation (the review revision moves), drops a pinned link retry and
@@ -350,20 +412,6 @@ export function ShareBotDialog({
     [botId, load],
   );
 
-  // Plugins or routines on or off changes what Share sends: check it again.
-  const onIncludeChange = useCallback(
-    (next: BotShareInclude): void => {
-      setInclude(next);
-      latestInclude.current = next;
-      // A failed check keeps the last preview; Share builds and screens the
-      // copy again in main, so nothing unchecked is sent.
-      void load(next).catch((error: unknown) => {
-        reportClientAppError(error);
-      });
-    },
-    [load],
-  );
-
   useEffect(
     () => (): void => {
       loaded.current = false;
@@ -375,7 +423,6 @@ export function ShareBotDialog({
     async (input: ShareResourceShareInput): Promise<ShareResourceOutcome> => {
       if (
         state === null ||
-        include === null ||
         accountId === undefined ||
         input.scope === 'private'
       )
@@ -402,7 +449,8 @@ export function ShareBotDialog({
         ...(input.organizationId === undefined
           ? {}
           : { organizationId: input.organizationId }),
-        include,
+        // What main built the previewed hash with: everything (rule R4).
+        include: state.include,
         ...(reviewed === null
           ? {}
           : {
@@ -413,9 +461,7 @@ export function ShareBotDialog({
             }),
         ...(input.update === true ? { update: true } : {}),
         expectedAccountId: accountId,
-        // The preview the person saw. With Plugins just toggled and its
-        // check still running, this is the older preview's: main refuses it
-        // and the fresh preview is reviewed first.
+        // The preview the person saw: main refuses anything else.
         previewContentHash,
       });
       if (!response.ok) {
@@ -463,7 +509,7 @@ export function ShareBotDialog({
         ...(response.publicLinkFailed ? { publicLinkFailed: true } : {}),
       };
     },
-    [accountId, botId, include, refresh, state],
+    [accountId, botId, refresh, state],
   );
 
   // Rule D: only the link step, for the version the failed share published.
@@ -531,8 +577,12 @@ export function ShareBotDialog({
 
   const summary = remoteSummary(state);
   const existingShare = existingShareOf(state, savedShare);
-  const blocked = state?.screening.blocked ?? [];
-  const firstBlocked = blocked[0];
+  // CAN-10029 rule R1: one list of problems, from main's one screen.
+  const problems = useMemo(
+    () => (state === null ? [] : botShareProblems(state.screening)),
+    [state],
+  );
+  const canShare = botShareCanShare(problems);
   // Only the recorded share's fallback shows (rule Q: a create not yet
   // confirmed, too): no publish or link until a fresh cloud read.
   const savedShareOnly =
@@ -549,40 +599,41 @@ export function ShareBotDialog({
       // no Customize landing, so it opts into Publish update on its own.
       publishesUpdates
       subtitle={botName}
+      {...(state === null
+        ? {}
+        : {
+            titleIcon: <BotGlyph value={state.document.glyph} size="md" />,
+            ...(state.document.description === null
+              ? {}
+              : { titleDescription: state.document.description }),
+          })}
       // Rule T: a share or update counts for the preview it published; a
-      // newer preview (Plugins toggled) offers Publish update again.
+      // newer preview (the Bot edited) offers Publish update again.
       {...(state === null ? {} : { contentRevision: state.currentContentHash })}
-      notes={
-        <>
-          {/* Rule Q″: the read cancelled an earlier Share that didn't
-              finish; the Bot reads as not shared, with Share available. */}
-          {state?.notice === 'earlier_share_cancelled' ? (
-            <Notice
-              intent="attention"
-              data-testid="share-bot-earlier-share-cancelled"
-            >
-              {BOT_SHARE_COPY.earlierShareCancelled}
-            </Notice>
-          ) : null}
-          <p
-            className="text-s fg-secondary"
-            data-testid="share-bot-never-shared"
-          >
-            {BOT_SHARE_COPY.neverShared}
-          </p>
-        </>
-      }
+      // Rule Q″: the read cancelled an earlier Share that didn't finish; the
+      // Bot reads as not shared, with Share available.
+      {...(state?.notice === 'earlier_share_cancelled'
+        ? {
+            notes: (
+              <Notice
+                intent="attention"
+                data-testid="share-bot-earlier-share-cancelled"
+              >
+                {BOT_SHARE_COPY.earlierShareCancelled}
+              </Notice>
+            ),
+          }
+        : {})}
       {...(reviewRevision === undefined ? {} : { reviewRevision })}
       // Rule N (c′): the audience options must be this account's too.
       {...(accountId === undefined ? {} : { accountId })}
-      shareDisabled={
-        state === null || firstBlocked !== undefined || savedShareOnly
-      }
-      {...(firstBlocked !== undefined
+      // CAN-10029 rule R2: no share while any problem remains.
+      shareDisabled={state === null || !canShare || savedShareOnly}
+      {...(!canShare
         ? {
             shareDisabledReason: (
               <span data-testid="share-bot-blocked">
-                {sharedBotSecretMessage(firstBlocked)}
+                {BOT_SHARE_COPY.fixProblemsFirst}
               </span>
             ),
           }
@@ -615,40 +666,18 @@ export function ShareBotDialog({
               ),
             }
           : {})}
-      // A path or email warning shows without expanding Includes, on a first
-      // share and on Publish update alike; it doesn't block either.
-      includesNeedAttention={
-        state !== null &&
-        include !== null &&
-        (state.screening.warnings.length > 0 || blocked.length > 0)
-      }
+      // The Bot's rows sit right under General access: no Includes box.
+      includesPlacement="inline"
+      // CAN-10035: pick, then Share; once shared, Stop sharing.
+      stagedAccess
       extraOptions={
-        state === null || include === null ? null : (
-          <div className="flex flex-col gap-4">
-            {/* What people you share with see (CAN-9526): the same preview
-                as the Bot's web page and the install modal. */}
-            <SharedBotPreview
-              document={state.document}
-              authorUsername={null}
-              variant="share-dialog"
-            />
-            <BotShareIncludedList
-              instructions={state.document.instructions}
-              pluginCount={state.document.plugins.length}
-              includePlugins={include.plugins}
-              onIncludePluginsChange={(plugins): void =>
-                onIncludeChange({ ...include, plugins })
-              }
-              routineCount={state.document.routines.length}
-              includeRoutines={include.routines}
-              onIncludeRoutinesChange={(routines): void =>
-                onIncludeChange({ ...include, routines })
-              }
-              excluded={state.excluded}
-              blocked={blocked}
-              warnings={state.screening.warnings}
-            />
-          </div>
+        state === null ? null : (
+          <BotShareContents
+            document={state.document}
+            excluded={state.excluded}
+            problems={problems}
+            {...(fix === undefined ? {} : { fix })}
+          />
         )
       }
       preflight={preflight}

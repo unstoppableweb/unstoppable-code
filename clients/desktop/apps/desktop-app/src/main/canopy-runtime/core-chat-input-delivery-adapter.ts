@@ -7,8 +7,8 @@ import {
   CanopyOperationError,
   canopyInvalidArgumentError,
   canopyPermissionDeniedError,
-  type CanopyDispatcherInstructionHandlerMap,
-} from '@canopy/core-runtime';
+} from '@canopy/core-runtime/runtime/errors';
+import { type CanopyDispatcherInstructionHandlerMap } from '@canopy/core-runtime';
 import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
 import { CoreChatCommandReceiptSchema } from '@canopy/protocol/canopy-core';
 import { ChatCommandKeyFingerprints } from './chat-command-key-fingerprints';

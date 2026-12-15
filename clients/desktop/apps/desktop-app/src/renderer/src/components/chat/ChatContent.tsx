@@ -143,9 +143,9 @@ interface ChatContentProps {
     expected?: QueuedChatMessage,
   ) => void;
   onClearScheduledMessage?: (automationId: string) => void;
-  onInterruptScheduledMessage?: (automationId: string) => void;
+  onSendScheduledMessageNow?: (automationId: string) => void;
   editingScheduledMessageId?: string | null;
-  runningScheduledMessageId?: string | null;
+  runningScheduledMessageIds?: ReadonlySet<string>;
   scheduledMessageError?: string | null;
   queuedMessageSchedulingEnabled?: boolean;
   /**
@@ -250,9 +250,9 @@ export function ChatContent({
   onCancelEditScheduledMessage,
   onSaveEditScheduledMessage,
   onClearScheduledMessage,
-  onInterruptScheduledMessage,
+  onSendScheduledMessageNow,
   editingScheduledMessageId = null,
-  runningScheduledMessageId = null,
+  runningScheduledMessageIds,
   scheduledMessageError = null,
   queuedMessageSchedulingEnabled = false,
   hideComposer: hideComposerProp = false,
@@ -777,9 +777,9 @@ export function ChatContent({
                     scheduledMessages={scheduledMessages}
                     onEditScheduledMessage={onEditScheduledMessage}
                     onClearScheduledMessage={onClearScheduledMessage}
-                    onInterruptScheduledMessage={onInterruptScheduledMessage}
+                    onSendScheduledMessageNow={onSendScheduledMessageNow}
                     editingScheduledMessageId={editingScheduledMessageId}
-                    runningScheduledMessageId={runningScheduledMessageId}
+                    runningScheduledMessageIds={runningScheduledMessageIds}
                     enableForkedFromLink
                   />
                 </LegacyTranscriptSearchContext.Provider>

@@ -28,6 +28,8 @@ export interface CanopyServerTargetingInfo {
   emails: string[];
   organizationIds: string[];
   teamIds: string[];
+  /** The custody account the probe read (null: none); targeting, not LaunchDarkly. */
+  custodyAccountId?: string | null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -187,7 +189,7 @@ async function readCodexAccount(): Promise<GetAccountResponse | null> {
   // Both Codex modules reach plugin resolution, which reads feature flags.
   // Load them only when probing so flag-service initialization does not cycle.
   const { parseGetAccountResponsePayload } =
-    await import('../codex/app-server-client');
+    await import('@canopy/core-runtime/node/agent/providers/codex');
   const { getCodexRuntimeService } = await import('../codex/runtime-service');
   return withTimeout(
     getCodexRuntimeService()
@@ -278,8 +280,10 @@ export async function readCanopyServerTargetingInfo(): Promise<CanopyServerTarge
       emails: [],
       organizationIds: [],
       teamIds: [],
+      custodyAccountId: null,
     };
   }
+  const custodyAccountId = entry.account?.id ?? null;
 
   try {
     const baseUrl = getCanopyCloudBaseUrl();
@@ -307,6 +311,7 @@ export async function readCanopyServerTargetingInfo(): Promise<CanopyServerTarge
         (organization) => organization.id,
       ),
       teamIds: payload.teams.map((team) => team.id),
+      custodyAccountId,
     };
   } catch (error) {
     warnProbeFailure(`${BRAND.displayName} Cloud`, error);
@@ -319,5 +324,6 @@ export async function readCanopyServerTargetingInfo(): Promise<CanopyServerTarge
       (entry.organizations ?? []).map((organization) => organization.id),
     ),
     teamIds: sortUnique((entry.teams ?? []).map((team) => team.id)),
+    custodyAccountId,
   };
 }

@@ -1,7 +1,15 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { HookQueuePayloadStore } from '@canopy/core-runtime/node/initiated-work';
 import type * as OperationsModule from '@canopy/core-runtime/node/operations';
+import type * as OperationServiceModule from '@canopy/core-runtime/node/operations/service';
 import type { OperationRecord } from '@canopy/protocol/canopy-core';
 import type { PipelineData } from '@canopy/execution-engine/types/pipeline';
 import type * as HookPipelineModule from '../lib/hook-pipeline';
@@ -59,6 +67,13 @@ const mockPipeline: PipelineData = {
 jest.mock('@canopy/core-runtime/node/operations', () =>
   jest.requireActual<typeof OperationsModule>(
     '@canopy/core-runtime/node/operations',
+  ),
+);
+// Keep the service's error constructors shared with the real ledger helper
+// when loadPipeline isolates the concrete imports used by production.
+jest.mock('@canopy/core-runtime/node/operations/service', () =>
+  jest.requireActual<typeof OperationServiceModule>(
+    '@canopy/core-runtime/node/operations/service',
   ),
 );
 jest.mock('../feature-flags', () => ({
@@ -146,7 +161,8 @@ jest.mock('../services/background-execution-context', () => ({
 jest.mock('../services/foreign-activity-sources', () => ({
   publishForeignPipelineQueueActivity: jest.fn(),
 }));
-jest.mock('../lib/window-send', () => ({ sendToWindow: jest.fn() }));
+const mockSendToWindow = jest.fn<void, [unknown, string, { type: string }]>();
+jest.mock('../lib/window-send', () => ({ sendToWindow: mockSendToWindow }));
 jest.mock('../lib/preferences-store', () => ({
   readPreferencesFile: (): Promise<unknown> => Promise.resolve({}),
 }));
@@ -251,6 +267,7 @@ function clearActivity(): void {
   for (const listener of mockListeners) listener(0);
 }
 beforeEach(async () => {
+  mockSendToWindow.mockClear();
   dir = mkdtempSync(join(tmpdir(), 'hook-pipeline-durability-'));
   mockRuntime = createTestInitiatedWork(dir);
   mockActive = true;
@@ -437,6 +454,155 @@ it('ends a recovered hook pipeline invalidated when its hook action changed', as
     },
   });
   expect(mockStarts).toHaveLength(0);
+});
+
+it('refuses a stale queued cancellation once the ledger has admitted the start', async () => {
+  const identity = await runIdentity();
+  await launch(identity);
+  const id = queueId(identity);
+  const operation = await queueOperation(id);
+  await mockRuntime.operations.transition(operation.operationId, 'running');
+  await expect(hookPipeline.cancelQueuedHookPipeline(id)).resolves.toBe(false);
+  expect((await queueOperation(id)).status).toBe('running');
+  expect(
+    hookPipeline.listQueuedHookPipelines().map((entry) => entry.queueId),
+  ).toContain(id);
+});
+
+it('clears the payload and queue card once when the cancellation reply is lost after commit', async () => {
+  const identity = await runIdentity();
+  await launch(identity);
+  const id = queueId(identity);
+  const payload = join(dir, 'hook-queue', `${id}.json`);
+  expect(existsSync(payload)).toBe(true);
+  const { operations } = mockRuntime;
+  const cancel = operations.cancelQueuedPipeline.bind(operations);
+  jest
+    .spyOn(operations, 'cancelQueuedPipeline')
+    .mockImplementationOnce(async (operationId, queueId) => {
+      await cancel(operationId, queueId);
+      throw new Error('Connection closed before the reply');
+    });
+  await expect(hookPipeline.cancelQueuedHookPipeline(id)).resolves.toBe(true);
+  expect((await queueOperation(id)).status).toBe('cancelled');
+  expect(existsSync(payload)).toBe(false);
+  expect(hookPipeline.listQueuedHookPipelines()).toEqual([]);
+  await expect(hookPipeline.cancelQueuedHookPipeline(id)).resolves.toBe(false);
+  expect(
+    mockSendToWindow.mock.calls.filter(
+      ([, , event]) => event.type === 'cancelled',
+    ),
+  ).toEqual([[null, expect.any(String), { type: 'cancelled', queueId: id }]]);
+});
+
+it('reconciles a late cancellation at drain without starting the workflow', async () => {
+  const identity = await runIdentity();
+  await launch(identity);
+  const id = queueId(identity);
+  const operation = await queueOperation(id);
+  const payload = join(dir, 'hook-queue', `${id}.json`);
+  const { operations } = mockRuntime;
+  jest
+    .spyOn(operations, 'cancelQueuedPipeline')
+    .mockRejectedValueOnce(new Error('Timed out'));
+  await expect(hookPipeline.cancelQueuedHookPipeline(id)).rejects.toThrow(
+    'Timed out',
+  );
+  expect(existsSync(payload)).toBe(true);
+  await operations.cancelQueuedPipeline(operation.operationId, id);
+  clearActivity();
+  await until(() => hookPipeline.listQueuedHookPipelines().length === 0);
+  expect(mockStarts).toHaveLength(0);
+  expect(existsSync(payload)).toBe(false);
+  expect(mockSendToWindow).toHaveBeenLastCalledWith(null, expect.any(String), {
+    type: 'cancelled',
+    queueId: id,
+  });
+});
+
+it('drains on cancellation replay after the readback and last activity drain both fail', async () => {
+  const { operations, hookQueue } = mockRuntime;
+  // Hold the committed event until the owner stream reconnects.
+  const register = hookQueue.registerHost.bind(hookQueue);
+  const replay: Array<() => void> = [];
+  jest.spyOn(hookQueue, 'registerHost').mockImplementationOnce((kind, host) =>
+    register(kind, {
+      ...host,
+      cancelled: (ref) => replay.push(() => host.cancelled?.(ref)),
+    }),
+  );
+  hookPipeline.registerHookPipelineQueueHost(() => null);
+  const first = await runIdentity();
+  const next = await runIdentity();
+  await launch(first);
+  await launch(next);
+  const id = queueId(first);
+  const payload = join(dir, 'hook-queue', `${id}.json`);
+  const cancel = operations.cancelQueuedPipeline.bind(operations);
+  const offline = new Error('Owner disconnected');
+  jest
+    .spyOn(operations, 'cancelQueuedPipeline')
+    .mockImplementationOnce(async (...args) => {
+      await cancel(...args);
+      throw offline;
+    });
+  jest.spyOn(operations, 'get').mockRejectedValueOnce(offline);
+  await expect(hookPipeline.cancelQueuedHookPipeline(id)).rejects.toThrow(
+    offline,
+  );
+  const transition = jest
+    .spyOn(operations, 'transition')
+    .mockRejectedValueOnce(offline);
+  clearActivity();
+  await until(
+    () => transition.mock.calls.length > 0 && mockReservations.size === 0,
+  );
+  expect(mockStarts).toHaveLength(0);
+  expect(existsSync(payload)).toBe(true);
+  expect(replay).toHaveLength(1);
+  replay[0]();
+  replay[0]();
+  await until(() => mockStarts.length === 1);
+  expect(mockStarts[0].options.inputs).toEqual({ subject: next.operationId });
+  expect(existsSync(payload)).toBe(false);
+  expect(hookPipeline.listQueuedHookPipelines()).toEqual([]);
+  expect(
+    mockSendToWindow.mock.calls.filter(
+      ([, , event]) => event.type === 'cancelled',
+    ),
+  ).toEqual([[null, expect.any(String), { type: 'cancelled', queueId: id }]]);
+});
+
+it('cleans up only once when a cancellation event precedes the reply', async () => {
+  hookPipeline.registerHookPipelineQueueHost(() => null);
+  const first = await runIdentity();
+  await launch(first);
+  const id = queueId(first);
+  const remove = jest.spyOn(HookQueuePayloadStore.prototype, 'remove');
+  try {
+    const { operations } = mockRuntime;
+    const cancel = operations.cancelQueuedPipeline.bind(operations);
+    const reply = Promise.withResolvers<boolean>();
+    jest
+      .spyOn(operations, 'cancelQueuedPipeline')
+      .mockImplementationOnce(async (...args) => {
+        await cancel(...args);
+        return reply.promise;
+      });
+    const pending = hookPipeline.cancelQueuedHookPipeline(id);
+    await until(() => hookPipeline.listQueuedHookPipelines().length === 0);
+    reply.resolve(true);
+    await expect(pending).resolves.toBe(true);
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(remove).toHaveBeenCalledWith(id);
+    expect(
+      mockSendToWindow.mock.calls.filter(
+        ([, , event]) => event.type === 'cancelled',
+      ),
+    ).toHaveLength(1);
+  } finally {
+    remove.mockRestore();
+  }
 });
 
 it('keeps a cancelled hook pipeline cancelled after a restart', async () => {

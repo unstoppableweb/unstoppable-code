@@ -1,4 +1,4 @@
-import { assertHelperWorkerContext } from '../helper-runs/helper-worker-context';
+import { assertHelperWorkerContext } from '@canopy/desktop-shared/node/lib/helper-worker-context';
 import { query as claudeQuery } from '@anthropic-ai/claude-agent-sdk';
 import { BRAND } from '@canopy/brand/current';
 import {
@@ -20,7 +20,7 @@ import {
   runWithTransientAgentRetry,
 } from '@canopy/execution-engine/agent-failures';
 import type { AccountProxyQuotaWait } from '../account-proxy/quota-wait';
-import { parseStructuredJsonResult } from '@canopy/desktop-shared/lib/claude-structured-output';
+import { parseStructuredJsonResult } from '@canopy/execution-engine/lib/claude-structured-output';
 import {
   claudeNativeMemoryOptions,
   codexNativeMemoryThreadConfig,
@@ -44,7 +44,7 @@ import {
   reportCodexSpeedTurnFailure,
   type CodexSpeedAdmission,
   type CodexSpeedRouteEvidence,
-} from '../codex/speed-policy';
+} from '@canopy/core-runtime/node/agent/providers/codex';
 
 export const PIPELINE_ADVISOR_SYSTEM_PROMPT = [
   `You are ${BRAND.displayName}'s Pipeline Advisor. Your job is to monitor one pipeline execution for health, inefficiencies, ETA estimates, and final improvement recommendations.`,

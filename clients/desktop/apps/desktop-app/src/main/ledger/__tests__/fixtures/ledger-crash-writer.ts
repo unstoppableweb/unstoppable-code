@@ -1,13 +1,13 @@
 import { writeSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { LedgerRepository } from '@canopy/desktop-shared/node/ledger';
+import { LedgerRepository } from '@canopy/core-runtime/node/ledger/store';
 import {
   CONTAINER_CREATED_AT,
   WORKTREE_CONTAINER,
   addInput,
   registerTestActor,
   updateInput,
-} from '@canopy/desktop-shared/node/ledger/__tests__/ledger-test-harness';
+} from '@canopy/core-runtime/node/ledger/store/__tests__/ledger-test-harness';
 
 /*
  * Writes a Ledger database from a separate process, pauses at a chosen SQL

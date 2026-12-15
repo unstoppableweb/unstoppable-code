@@ -9,7 +9,12 @@ import {
   useState,
   type JSX,
 } from 'react';
-import { Stack, Notice, Surface } from '@canopy/ui-shared/components';
+import {
+  ErrorBanner,
+  Stack,
+  Notice,
+  Surface,
+} from '@canopy/ui-shared/components';
 import type {
   ExecutionState,
   ExecutionSummary,
@@ -36,7 +41,11 @@ import { ChevronIcon } from '@canopy/ui-shared/icons';
 import { TerminalModeBanner } from './TerminalModeBanner';
 import { KeyValueTable, TimingSummaryGrid } from './PipelineStepDetailParts';
 import { PipelinePauseResumeContent } from './PipelinePauseResumeContent';
-import { useArchivedStepLog } from './useArchivedStepLog';
+import {
+  archivedStepLogMessage,
+  archivedStepLogFooter,
+  useArchivedStepLog,
+} from './useArchivedStepLog';
 import { usePipelineExecutionDetailData } from './usePipelineExecutionDetailData';
 import type { ArchivedPipelineSource } from './pipelineDetailTypes';
 
@@ -118,6 +127,8 @@ function InlineStepDetail({
 
   if (!resolved) return <></>;
 
+  const logMessage = archivedStepLogMessage(archivedLog);
+  const footer = archivedStepLogFooter(archivedLog);
   const lines = archived ? archivedLog.lines : liveLog.lines;
   const loading = archived ? archivedLog.loading : liveLog.status === 'loading';
   const hasConfig =
@@ -172,9 +183,16 @@ function InlineStepDetail({
             <LoadingSpinner tone="active" />
           )}
         </div>
-        {loading ? (
+        {archivedLog.retry ? (
+          <ErrorBanner
+            error={logMessage}
+            errorSource="archive.stepLog"
+            onRetry={archivedLog.retry}
+            blockMessageFromReplay={false}
+          />
+        ) : logMessage || loading ? (
           <div className="flex min-h-15 items-center justify-center text-2xs fg-secondary">
-            Loading output…
+            {logMessage ?? 'Loading output…'}
           </div>
         ) : lines.length === 0 ? (
           <div className="flex min-h-15 items-center justify-center text-2xs fg-secondary">
@@ -183,6 +201,7 @@ function InlineStepDetail({
         ) : (
           <AnsiOutput lines={lines} className="max-h-62.5" />
         )}
+        {footer && <div className="text-xs fg-secondary">{footer}</div>}
       </div>
     </Surface>
   );

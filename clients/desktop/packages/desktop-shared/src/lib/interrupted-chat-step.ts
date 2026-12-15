@@ -58,7 +58,14 @@ function projectPath(value: string, worktreePath?: string): string | undefined {
   return detail.length > 80 ? `${detail.slice(0, 79)}…` : detail;
 }
 
-function fileDetail(input: unknown, worktreePath?: string): string | undefined {
+/**
+ * The file a tool input names, as a path relative to `worktreePath` or a
+ * bare file name: never an absolute path, a URL or a path outside it.
+ */
+export function toolFileDetail(
+  input: unknown,
+  worktreePath?: string,
+): string | undefined {
   let value: unknown = input;
   if (typeof value === 'string') {
     try {
@@ -148,7 +155,7 @@ export function describeLastAgentStep(
         .replace(/\s+/g, ' ')
         .trim();
       if (!toolName) return undefined;
-      const detail = fileDetail(
+      const detail = toolFileDetail(
         block.display?.input ?? block.input,
         worktreePath,
       );

@@ -96,6 +96,8 @@ export function useCollectionUpdateSummaries(
         const candidate = stableCandidates[cursor++];
         if (!candidate) return;
         const { entry, remoteId, collectionId, key } = candidate;
+        // A public link is not readable as a scoped share: counts only.
+        if (entry.sharedSource?.fromPublicShare) continue;
         const liveKey = JSON.stringify([
           remoteId,
           entry.sharedSource?.latestContentHash,

@@ -15,11 +15,9 @@ import {
 // eslint-disable-next-line react-refresh/only-export-components
 export function useNotesHeaderChrome(
   projectId: string,
-  worktreeId?: string,
 ): ReturnType<typeof useWorkspaceMarkdownItemsHeaderChrome> {
   return useWorkspaceMarkdownItemsHeaderChrome({
     projectId,
-    ...(worktreeId !== undefined ? { worktreeId } : {}),
     kind: 'note',
     noun: 'note',
   });

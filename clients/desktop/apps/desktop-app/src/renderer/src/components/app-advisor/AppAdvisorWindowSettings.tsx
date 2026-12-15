@@ -3,6 +3,7 @@ import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
 import { AppAdvisorSettingsModal } from '@/components/app-advisor/AppAdvisorSettingsModal';
 import { DesktopBotSettingsModal } from '@/components/bots/DesktopBotSettingsModal';
 import { useActiveCustomBot } from '@/components/bots/useBotWorkspace';
+import { DesktopSlackConnectionSlotProvider } from './DesktopSlackConnectionSlot';
 
 /**
  * The Bot page's settings: those of the Bot a request named (`botId`, which
@@ -30,13 +31,17 @@ export function AppAdvisorWindowSettings({
       : botId === APP_ADVISOR_BOT_ID
         ? null
         : botId;
-  if (customBotId !== null)
-    return (
-      <DesktopBotSettingsModal
-        botId={customBotId}
-        onClose={onClose}
-        onDeleted={onClose}
-      />
-    );
-  return <AppAdvisorSettingsModal onClose={onClose} />;
+  return (
+    <DesktopSlackConnectionSlotProvider>
+      {customBotId === null ? (
+        <AppAdvisorSettingsModal onClose={onClose} />
+      ) : (
+        <DesktopBotSettingsModal
+          botId={customBotId}
+          onClose={onClose}
+          onDeleted={onClose}
+        />
+      )}
+    </DesktopSlackConnectionSlotProvider>
+  );
 }

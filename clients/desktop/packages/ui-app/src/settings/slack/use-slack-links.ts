@@ -70,8 +70,8 @@ export interface SlackLinksController {
   /**
    * Connect Slack for `remoteId`, a computer picked on this page. `null` is
    * this computer, where the host connects the computer it runs on; another
-   * computer there continues in the browser, signed in, at Slack's consent
-   * page for that computer.
+   * computer there, or a picked one on a browser hand-off host, continues
+   * in the browser, signed in, at Slack's consent page for that computer.
    */
   readonly connect: (remoteId: string | null) => void;
   readonly connecting: boolean;
@@ -326,44 +326,54 @@ export function useSlackLinks({
     [client, errorCopy, refresh],
   );
 
+  // Another computer: mint its connect intent and open the hand-off page in
+  // the browser, signed in, which goes on to Slack's consent.
+  const connectByIntent = useCallback(
+    (remoteId: string): void => {
+      setConnecting(true);
+      void client
+        .write('account.slack.link.intent', { remoteId })
+        .then(
+          (result) => {
+            if (result.ok) {
+              navigation.openExternal(
+                `${settingsHost.webOrigin()}${slackConnectHandoffPath(result.intent)}`,
+              );
+              handOff();
+              return;
+            }
+            setConnectState({ kind: 'start_refused', reason: result.reason });
+            if (result.reason === 'computer_not_paired')
+              refresh({ quiet: true });
+          },
+          (error: unknown) => {
+            // Logged with its raw reason; the section shows our copy.
+            errorCopy.actionFailure(error, { action: 'connect Slack' });
+            setConnectState({ kind: 'start_refused', reason: 'failed' });
+          },
+        )
+        .finally(() => setConnecting(false));
+    },
+    [client, navigation, settingsHost, refresh, errorCopy, handOff],
+  );
+
   const connect = useCallback(
     (remoteId: string | null): void => {
       setConnectState({ kind: 'idle' });
       switch (host.kind) {
         case 'browser':
+          // A picked computer (an agent's Slack tab names one) goes straight
+          // to Slack's consent for it; otherwise the Connections page picks.
+          if (remoteId !== null) {
+            connectByIntent(remoteId);
+            return;
+          }
           host.continueInBrowser();
           handOff();
           return;
         case 'thisComputer':
           if (remoteId !== null) {
-            // Another computer: mint its connect intent and open the
-            // hand-off page, signed in, which goes on to Slack's consent.
-            setConnecting(true);
-            void client
-              .write('account.slack.link.intent', { remoteId })
-              .then(
-                (result) => {
-                  if (result.ok) {
-                    navigation.openExternal(
-                      `${settingsHost.webOrigin()}${slackConnectHandoffPath(result.intent)}`,
-                    );
-                    handOff();
-                    return;
-                  }
-                  setConnectState({
-                    kind: 'start_refused',
-                    reason: result.reason,
-                  });
-                  if (result.reason === 'computer_not_paired')
-                    refresh({ quiet: true });
-                },
-                (error: unknown) => {
-                  // Logged with its raw reason; the section shows our copy.
-                  errorCopy.actionFailure(error, { action: 'connect Slack' });
-                  setConnectState({ kind: 'start_refused', reason: 'failed' });
-                },
-              )
-              .finally(() => setConnecting(false));
+            connectByIntent(remoteId);
             return;
           }
           setConnecting(true);
@@ -410,7 +420,7 @@ export function useSlackLinks({
           return;
       }
     },
-    [host, client, navigation, settingsHost, refresh, errorCopy, handOff],
+    [host, refresh, errorCopy, handOff, connectByIntent],
   );
 
   const move = useCallback(

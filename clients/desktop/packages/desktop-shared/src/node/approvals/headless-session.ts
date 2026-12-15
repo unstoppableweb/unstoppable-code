@@ -1,5 +1,6 @@
 import { lstat, readFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { WORKTREE_CHECKOUT_ROOT_DIRS } from '@canopy/core-runtime/node/workspace/worktree-checkout-location';
 import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
 import { isRecord } from '@canopy/execution-engine/node/lib/type-guards';
 import { validateId } from '@canopy/execution-engine/node/lib/validation';
@@ -98,7 +99,9 @@ export async function readHeadlessPreferences(): Promise<
 /** The data-root trees Canopy hands agents as working folders. */
 function managedWorkingFolders(root: string): string[] {
   return [
-    join(root, 'workspaces', '*', 'worktrees', '*'),
+    ...WORKTREE_CHECKOUT_ROOT_DIRS.map((checkouts) =>
+      join(root, 'workspaces', '*', checkouts, '*'),
+    ),
     join(root, 'workspaces', '*', 'home'),
     join(root, 'app-workspaces', '*', 'home'),
     join(root, 'repos', '*'),

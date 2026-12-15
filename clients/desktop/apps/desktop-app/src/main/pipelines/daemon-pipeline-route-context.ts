@@ -1,4 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import {
+  DAEMON_DOMAIN_IDS,
+  getDaemonDomainRoute,
+} from '../canopy-runtime/electron-daemon-runtime-client';
+import type {
+  PipelineDaemonRoute,
+  PipelineDaemonRouteGateway,
+} from './daemon-pipeline-route';
 
 /**
  * The daemon route a renderer workflow start opened (CAN-5086). Only the
@@ -54,4 +62,17 @@ export function claimDaemonPipelineRoute(): boolean {
   if (route === undefined || route.claimed) return false;
   route.claimed = true;
   return true;
+}
+
+/**
+ * Resolves the pipeline workflow daemon route gateway through the Lane 7
+ * ElectronDaemonClient seam when registered and gate-eligible, falling back
+ * to a direct dynamic import when the registry is unset (e.g. unit tests) or
+ * the platform gate is off so telemetry and surviving-run recovery stay intact.
+ */
+export async function resolvePipelineDaemonRoute(): Promise<PipelineDaemonRouteGateway> {
+  const registered = await getDaemonDomainRoute<PipelineDaemonRoute>(
+    DAEMON_DOMAIN_IDS.pipelines,
+  )?.load();
+  return registered ?? (await import('./daemon-pipeline-route'));
 }

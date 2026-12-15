@@ -1,13 +1,6 @@
-import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
-import { searchChatsSchema, readChatExcerptSchema } from './definitions';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import { executeShowCapabilities } from './show-capabilities';
-import { setAutoArchiveThroughCore } from './auto-archive-core-client';
 import { randomUUID } from 'node:crypto';
-import {
-  createWatcherReportThroughCore,
-  createWatcherThroughCore,
-  watcherRequestJson,
-} from './watcher-core-client';
 import {
   scheduleWakeupSchema,
   watchCommandSchema,
@@ -19,41 +12,41 @@ import type {
   ShowFilesRendererResult,
 } from '@canopy/desktop-shared/types';
 import type { CanopyInjectedToolKey } from '@canopy/execution-engine/lib/canopy-injected-tools';
-import {
-  ASK_USER_TIMEOUT_ERROR,
-  ASK_USER_TIMEOUT_MESSAGE,
-  isCodeGraphInjectedToolKey,
-} from '@canopy/execution-engine/lib/canopy-injected-tools';
+import { isCodeGraphInjectedToolKey } from '@canopy/execution-engine/lib/canopy-injected-tools';
 import {
   CODE_GRAPH_UNAVAILABLE_MESSAGE,
   isCodeGraphAvailableForWorkspace,
 } from '../lib/code-graph-availability';
-import { formatAskUserAnswers } from '@canopy/desktop-shared/lib/ask-user-answers';
+import { formatAskUserAnswers } from '@canopy/execution-engine/lib/ask-user-answers';
+import {
+  canopyToolUnavailable,
+  executeCanopyToolCall,
+  isResidentCanopyToolKey,
+  type ResidentCanopyToolKey,
+} from '@canopy/execution-engine/node/canopy-tools/execute';
+import type {
+  CanopyToolExecutorPorts,
+  GetGitPreferencesInput,
+  GetScriptOutputInput,
+  ReadLocalMemoryInput,
+  SaveLocalMemoryInput,
+  SearchLocalMemoryInput,
+} from '@canopy/execution-engine/node/canopy-tools/executor-ports';
 import {
   setAutoArchiveSchema,
   setWorkEntryAutoDeleteSchema,
   setBaseBranchSchema,
-  askUserQuestionSchema,
   buildOrUpdateCodeGraphSchema,
   compareChangeImpactSchema,
   detectChangedSymbolsSchema,
   explainCodeSymbolSchema,
   getCodeGraphContextSchema,
-  getGitPreferencesSchema,
-  saveMemorySchema,
-  searchMemorySchema,
-  readMemorySchema,
   getImpactRadiusSchema,
-  getFileCommentsSchema,
   getReviewContextSchema,
-  getScriptOutputSchema,
   queryCodeGraphSchema,
-  readPipelineYamlSchema,
   searchCodeGraphSchema,
-  showFilesSchema,
   showVisualSchema,
   previewVisualSchema,
-  respondToFileCommentSchema,
   watchGitHubItemsSchema,
 } from './definitions';
 import { executePreviewVisual } from './preview-visual-runtime';
@@ -70,9 +63,11 @@ import type {
 import {
   AUTO_ARCHIVE_DEFERRED_FOR_BACKGROUND_WORK,
   AUTO_ARCHIVE_DEFERRED_FOR_DELEGATES,
-} from '../agents/delegation/activity';
+  chatCloseBlockReason,
+} from '@canopy/core-runtime/node/agent/session';
 import type { ScriptOutputSnapshot } from '../mcp/script-output';
 import type { WorktreeActionRuntime } from './worktree-actions';
+import type { ArtifactSourceScope } from './sharing-runtime';
 import type { BrowserWindow } from 'electron';
 import type { SendableBrowserWindow } from '../lib/window-send';
 import {
@@ -89,12 +84,9 @@ import {
 } from './code-graph-runtime';
 import { setCurrentWorktreeBaseBranch } from './set-base-branch-runtime';
 import { executeGetGitHubPullRequestStatus } from './github-pull-request-status';
-import {
-  executeLedgerInjectedTool,
-  type LedgerToolsRuntime,
-} from './ledger-tools-runtime';
+import type { LedgerToolsRuntime } from './ledger-tools-runtime';
 import { classifyGitHubIntegrationAuthFailure } from '@canopy/execution-engine/agent-failures';
-import { buildChatSessionKey } from '../agents/session-key';
+import { buildChatSessionKey } from '@canopy/core-runtime/node/agent/session';
 import { recordPendingInjectedToolAuthFailure } from '../mcp/pending-auth-failures';
 import {
   invalidAgentActionArguments as invalidArguments,
@@ -118,35 +110,16 @@ import { executeShowVisual, type ShowVisualHost } from './show-visual-runtime';
 import { withBackgroundRefusalAsToolError } from '../services/background-execution-refusal';
 
 export { formatAskUserAnswers };
+export type {
+  GetGitPreferencesInput,
+  GetScriptOutputInput,
+  ReadLocalMemoryInput,
+  SaveLocalMemoryInput,
+  SearchLocalMemoryInput,
+};
 
 export interface AskUserQuestionInput {
   questions: McpQuestion[];
-}
-
-export interface GetScriptOutputInput {
-  scriptId: string;
-  repo?: string;
-  maxLines?: number;
-}
-
-export interface GetGitPreferencesInput {
-  type: 'branch-name' | 'pr-generation' | 'commit-message';
-}
-
-export interface SaveLocalMemoryInput {
-  text: string;
-  scope: 'user' | 'workspace';
-  /** The provider's call identity; the save's idempotency key derives from it. */
-  invocationId?: string;
-}
-
-export interface SearchLocalMemoryInput {
-  query: string;
-}
-
-export interface ReadLocalMemoryInput {
-  scope: 'user' | 'workspace';
-  file: string;
 }
 
 export type ReadPipelineYamlInput = Omit<
@@ -159,8 +132,9 @@ export interface CanopyInjectedToolRuntime {
     request: ForceMcpRemovalRequest,
     context?: CanopyInjectedToolContext,
   ) => Promise<boolean>;
+  /** Asks approval for the target and the linked copies it removes. */
   authorizeInstalledItemUninstall?: (
-    request: UninstallInstalledItemRequest,
+    request: InstalledItemUninstallApprovalRequest,
     context?: CanopyInjectedToolContext,
   ) => Promise<boolean>;
   authorizeWatchCommand?: (input: {
@@ -225,6 +199,12 @@ export interface CanopyInjectedToolRuntime {
     store?: 'file' | 'review' | 'plan';
   }>;
   worktreeActionRuntime?: WorktreeActionRuntime;
+  /**
+   * Orchestrator only: where `shared_artifact.publish` resolves its source,
+   * set by main from the turn's own chat or a task the call named, never
+   * from tool input. Worktree chats use their action runtime instead.
+   */
+  sharedArtifactSourceScope?: ArtifactSourceScope;
   /**
    * The main window that opens hosted account and organization settings for
    * a chat without a `worktreeActionRuntime` (App Advisor). Worktree chats use
@@ -339,12 +319,69 @@ export async function executeCanopyInjectedTool(
   context?: CanopyInjectedToolContext,
 ): Promise<CanopyInjectedToolTextResult> {
   return withBackgroundRefusalAsToolError(() =>
-    runCanopyInjectedTool(canonicalKey, rawArgs, runtime, context),
+    executeCanopyToolCall(
+      canonicalKey,
+      rawArgs,
+      desktopCanopyToolPorts(runtime),
+      context,
+    ),
   );
 }
 
+/**
+ * Electron main's binding of the Canopy tool executor ports (CAN-9911 A8):
+ * the resident families run in `@canopy/execution-engine` over this chat's
+ * runtime callbacks, and every family still served only here runs below.
+ */
+function desktopCanopyToolPorts(
+  runtime: CanopyInjectedToolRuntime,
+): CanopyToolExecutorPorts {
+  const watcherDestination = worktreeWatcherDestination(runtime);
+  return {
+    runtime: {
+      // Looked up when the tool runs, as before, so a runtime that omits
+      // one breaks only the tool that needs it.
+      requestUserAnswers: (questions, options) =>
+        runtime.requestUserAnswers(questions, options),
+      loadScriptOutput: (request) => runtime.loadScriptOutput(request),
+      loadGitPreferences: runtime.loadGitPreferences?.bind(runtime),
+      saveLocalMemory: runtime.saveLocalMemory?.bind(runtime),
+      searchLocalMemory: runtime.searchLocalMemory?.bind(runtime),
+      readLocalMemory: runtime.readLocalMemory?.bind(runtime),
+      searchChats: runtime.searchChats?.bind(runtime),
+      readChatExcerpt: runtime.readChatExcerpt?.bind(runtime),
+      loadPipelineYaml: runtime.loadPipelineYaml?.bind(runtime),
+      showFiles: runtime.showFiles?.bind(runtime),
+      getFileComments: runtime.getFileComments?.bind(runtime),
+      respondToFileComment: runtime.respondToFileComment?.bind(runtime),
+      ledgerRuntime: runtime.ledgerRuntime,
+      ...(watcherDestination
+        ? {
+            readWatcherOutput: async (scriptId, maxLines) => {
+              // Deferred: ordinary script-output calls do not need the local
+              // watcher persistence and filesystem module graph.
+              const { readWatcherOutputPreview } =
+                await import('../app-advisor/local-watcher-output');
+              return readWatcherOutputPreview(
+                watcherDestination,
+                scriptId,
+                maxLines,
+              );
+            },
+          }
+        : {}),
+    },
+    hostFamilies: {
+      execute: (key, rawArgs, context) =>
+        isResidentCanopyToolKey(key)
+          ? Promise.resolve(canopyToolUnavailable())
+          : runCanopyInjectedTool(key, rawArgs, runtime, context),
+    },
+  };
+}
+
 async function runCanopyInjectedTool(
-  canonicalKey: CanopyInjectedToolKey,
+  canonicalKey: Exclude<CanopyInjectedToolKey, ResidentCanopyToolKey>,
   rawArgs: unknown,
   runtime: CanopyInjectedToolRuntime,
   context?: CanopyInjectedToolContext,
@@ -403,44 +440,8 @@ async function runCanopyInjectedTool(
         runtime.writeSecretsFile,
         context,
       );
-    case 'ask_user_question':
-      return executeAskUserQuestion(rawArgs, runtime, context);
-    case 'get_script_output':
-      return executeGetScriptOutput(rawArgs, runtime);
-    case 'get_git_preferences':
-      return executeGetGitPreferences(rawArgs, runtime);
-    case 'save_memory':
-      return executeSaveMemory(rawArgs, runtime, context);
-    case 'search_memory':
-      return executeSearchMemory(rawArgs, runtime);
-    case 'search_chats': {
-      const parsed = searchChatsSchema.safeParse(rawArgs);
-      if (!parsed.success) return invalidArguments('SearchChats');
-      if (!runtime.searchChats)
-        return {
-          text: 'Chat search is unavailable in this chat.',
-          isError: true,
-        };
-      return { text: await runtime.searchChats(parsed.data) };
-    }
-    case 'read_chat_excerpt': {
-      const parsed = readChatExcerptSchema.safeParse(rawArgs);
-      if (!parsed.success) return invalidArguments('ReadChatExcerpt');
-      if (!runtime.readChatExcerpt)
-        return {
-          text: 'Chat excerpts are unavailable in this chat.',
-          isError: true,
-        };
-      return { text: await runtime.readChatExcerpt(parsed.data) };
-    }
-    case 'read_memory':
-      return executeReadMemory(rawArgs, runtime);
-    case 'read_pipeline_yaml':
-      return executeReadPipelineYaml(rawArgs, runtime);
     case 'show_capabilities':
       return executeShowCapabilities(rawArgs, runtime.worktreeActionRuntime);
-    case 'show_files':
-      return executeShowFiles(rawArgs, runtime);
     case 'show_visual': {
       if (!runtime.showVisual)
         return {
@@ -480,10 +481,6 @@ async function runCanopyInjectedTool(
         ...(context?.signal ? { signal: context.signal } : {}),
       });
     }
-    case 'get_file_comments':
-      return executeGetFileComments(rawArgs, runtime);
-    case 'respond_to_file_comment':
-      return executeRespondToFileComment(rawArgs, runtime);
     case 'search_actions':
     case 'dispatch_action':
     case 'search_watchers':
@@ -561,72 +558,6 @@ async function runCanopyInjectedTool(
           ...(context?.signal ? { signal: context.signal } : {}),
         },
       );
-    case 'add_ledger_entry':
-    case 'search_ledger_entries':
-    case 'update_ledger_entry':
-      return executeLedgerInjectedTool(
-        canonicalKey,
-        rawArgs,
-        runtime.ledgerRuntime,
-        {
-          ...(context?.invocationId !== undefined
-            ? { invocationId: context.invocationId }
-            : {}),
-          ...(context?.signal ? { signal: context.signal } : {}),
-        },
-      );
-  }
-}
-
-async function executeAskUserQuestion(
-  rawArgs: unknown,
-  runtime: CanopyInjectedToolRuntime,
-  context?: CanopyInjectedToolContext,
-): Promise<CanopyInjectedToolTextResult> {
-  const parsed = askUserQuestionSchema.safeParse(rawArgs);
-  if (!parsed.success) {
-    return invalidArguments('AskUserQuestion');
-  }
-
-  const questions: McpQuestion[] = parsed.data.questions.map((question) => ({
-    question: question.question,
-    options: question.options,
-    multiSelect: question.multiSelect,
-    ...(question.control ? { control: question.control } : {}),
-    ...(question.required !== undefined ? { required: question.required } : {}),
-    ...(question.placeholder !== undefined
-      ? { placeholder: question.placeholder }
-      : {}),
-  }));
-
-  try {
-    const answers = await runtime.requestUserAnswers(
-      questions,
-      context?.toolUseId || context?.signal
-        ? {
-            ...(context.toolUseId ? { toolUseId: context.toolUseId } : {}),
-            ...(context.signal ? { signal: context.signal } : {}),
-          }
-        : undefined,
-    );
-    return { text: formatAskUserAnswers(answers) };
-  } catch (error) {
-    if (error instanceof Error && error.message === 'Window not available') {
-      return {
-        text: 'Window not available',
-        isError: true,
-      };
-    }
-    if (error instanceof Error && error.message === ASK_USER_TIMEOUT_ERROR) {
-      return {
-        text: ASK_USER_TIMEOUT_MESSAGE,
-        isError: true,
-      };
-    }
-    return {
-      text: 'User dismissed the question.',
-      isError: true,
-    };
   }
 }
 
@@ -727,292 +658,6 @@ async function executeSecretUseTool<Input, Result>(
   }
 }
 
-async function executeGetScriptOutput(
-  rawArgs: unknown,
-  runtime: CanopyInjectedToolRuntime,
-): Promise<CanopyInjectedToolTextResult> {
-  const parsed = getScriptOutputSchema.safeParse(rawArgs);
-  if (!parsed.success) {
-    return invalidArguments('GetScriptOutput');
-  }
-
-  const request: GetScriptOutputInput = {
-    scriptId: parsed.data.scriptId,
-    repo: parsed.data.repo,
-    maxLines: parsed.data.maxLines ?? 200,
-  };
-
-  try {
-    if (request.scriptId.startsWith('watcher:')) {
-      const destination = worktreeWatcherDestination(runtime);
-      if (!destination)
-        return {
-          text: 'Watcher output requires this chat’s durable scope.',
-          isError: true,
-        };
-      // Defer the output reader because ordinary script-output calls do not
-      // need the local watcher persistence and filesystem module graph.
-      const { readWatcherOutputPreview } =
-        await import('../app-advisor/local-watcher-output');
-      return {
-        text: await readWatcherOutputPreview(
-          destination,
-          request.scriptId,
-          request.maxLines ?? 200,
-        ),
-      };
-    }
-    const snapshot = await runtime.loadScriptOutput(request);
-    if (!snapshot.found || snapshot.error) {
-      return {
-        text:
-          snapshot.error ??
-          `No persisted output found for script "${parsed.data.scriptId}".`,
-        isError: true,
-      };
-    }
-
-    const header = `[${snapshot.label ?? snapshot.scriptKey ?? 'Script Output'} - ${snapshot.humanStatus ?? 'unknown'}]`;
-    const outputText = [
-      header,
-      `Script ID: ${snapshot.scriptKey ?? parsed.data.scriptId}`,
-      `Invocation: ${snapshot.invocation ?? 'unknown'}`,
-      '---',
-      snapshot.lines.length > 0
-        ? snapshot.lines.join('\n')
-        : 'No output available yet.',
-    ].join('\n');
-
-    return { text: outputText };
-  } catch (error) {
-    return {
-      text: `Failed to load script output: ${error instanceof Error ? error.message : String(error)}`,
-      isError: true,
-    };
-  }
-}
-
-async function executeGetGitPreferences(
-  rawArgs: unknown,
-  runtime: CanopyInjectedToolRuntime,
-): Promise<CanopyInjectedToolTextResult> {
-  const parsed = getGitPreferencesSchema.safeParse(rawArgs);
-  if (!parsed.success) {
-    return invalidArguments('GetGitPreferences');
-  }
-  if (!runtime.loadGitPreferences) {
-    return {
-      text: 'GetGitPreferences is only available for worktree chats.',
-      isError: true,
-    };
-  }
-
-  try {
-    return {
-      text: await runtime.loadGitPreferences({ type: parsed.data.type }),
-    };
-  } catch (error) {
-    return {
-      text: `Failed to load Git preferences: ${error instanceof Error ? error.message : String(error)}`,
-      isError: true,
-    };
-  }
-}
-
-async function executeSaveMemory(
-  rawArgs: unknown,
-  runtime: CanopyInjectedToolRuntime,
-  context?: CanopyInjectedToolContext,
-): Promise<CanopyInjectedToolTextResult> {
-  const parsed = saveMemorySchema.safeParse(rawArgs);
-  if (!parsed.success) {
-    return invalidArguments('SaveMemory');
-  }
-  if (!runtime.saveLocalMemory) {
-    return {
-      text: 'SaveMemory is unavailable in this chat.',
-      isError: true,
-    };
-  }
-
-  try {
-    return {
-      text: await runtime.saveLocalMemory({
-        ...parsed.data,
-        ...(context?.invocationId !== undefined
-          ? { invocationId: context.invocationId }
-          : {}),
-      }),
-    };
-  } catch (error) {
-    return {
-      text: `Failed to save local memory: ${error instanceof Error ? error.message : String(error)}`,
-      isError: true,
-    };
-  }
-}
-
-async function executeSearchMemory(
-  rawArgs: unknown,
-  runtime: CanopyInjectedToolRuntime,
-): Promise<CanopyInjectedToolTextResult> {
-  const parsed = searchMemorySchema.safeParse(rawArgs);
-  if (!parsed.success) {
-    return invalidArguments('SearchMemory');
-  }
-  if (!runtime.searchLocalMemory) {
-    return {
-      text: 'SearchMemory is unavailable in this chat.',
-      isError: true,
-    };
-  }
-
-  try {
-    return {
-      text: await runtime.searchLocalMemory(parsed.data),
-    };
-  } catch (error) {
-    return {
-      text: `Failed to search local memory: ${error instanceof Error ? error.message : String(error)}`,
-      isError: true,
-    };
-  }
-}
-
-async function executeReadMemory(
-  rawArgs: unknown,
-  runtime: CanopyInjectedToolRuntime,
-): Promise<CanopyInjectedToolTextResult> {
-  const parsed = readMemorySchema.safeParse(rawArgs);
-  if (!parsed.success) {
-    return invalidArguments('ReadMemory');
-  }
-  if (!runtime.readLocalMemory) {
-    return {
-      text: 'ReadMemory is unavailable in this chat.',
-      isError: true,
-    };
-  }
-
-  try {
-    return {
-      text: await runtime.readLocalMemory(parsed.data),
-    };
-  } catch (error) {
-    return {
-      text: `Failed to read local memory: ${error instanceof Error ? error.message : String(error)}`,
-      isError: true,
-    };
-  }
-}
-
-async function executeReadPipelineYaml(
-  rawArgs: unknown,
-  runtime: CanopyInjectedToolRuntime,
-): Promise<CanopyInjectedToolTextResult> {
-  const parsed = readPipelineYamlSchema.safeParse(rawArgs);
-  if (!parsed.success) {
-    return invalidArguments('ReadPipelineYaml');
-  }
-  if (!runtime.loadPipelineYaml) {
-    return {
-      text: 'ReadPipelineYaml is only available for worktree chats.',
-      isError: true,
-    };
-  }
-  const result = await runtime.loadPipelineYaml(parsed.data);
-  return {
-    text: result.text ?? result.error ?? 'Failed to read pipeline YAML.',
-    isError: result.ok !== true,
-  };
-}
-
-async function executeShowFiles(
-  rawArgs: unknown,
-  runtime: CanopyInjectedToolRuntime,
-): Promise<CanopyInjectedToolTextResult> {
-  const parsed = showFilesSchema.safeParse(rawArgs);
-  if (!parsed.success) {
-    return invalidArguments('ShowFiles', [
-      'files must contain between 1 and 10 file requests.',
-    ]);
-  }
-  if (!runtime.showFiles) {
-    return {
-      text: 'ShowFiles is unavailable in this chat.',
-      isError: true,
-    };
-  }
-  try {
-    const result = await runtime.showFiles(parsed.data.files);
-    return {
-      text: JSON.stringify(result, null, 2),
-      isError: result.opened === 0 && result.presentation !== 'deferred',
-    };
-  } catch (error) {
-    return {
-      text: `Failed to show files: ${error instanceof Error ? error.message : String(error)}`,
-      isError: true,
-    };
-  }
-}
-
-async function executeGetFileComments(
-  rawArgs: unknown,
-  runtime: CanopyInjectedToolRuntime,
-): Promise<CanopyInjectedToolTextResult> {
-  const parsed = getFileCommentsSchema.safeParse(rawArgs);
-  if (!parsed.success) {
-    return invalidArguments('GetFileComments');
-  }
-  if (!runtime.getFileComments) {
-    return {
-      text: 'GetFileComments is unavailable in this chat.',
-      isError: true,
-    };
-  }
-  const result = await runtime.getFileComments(
-    parsed.data.threadId !== undefined
-      ? { threadId: parsed.data.threadId }
-      : {},
-  );
-  return {
-    text: result.ok
-      ? result.text
-      : `Failed to read file comments: ${result.error ?? 'unknown error'}`,
-    isError: !result.ok,
-  };
-}
-
-async function executeRespondToFileComment(
-  rawArgs: unknown,
-  runtime: CanopyInjectedToolRuntime,
-): Promise<CanopyInjectedToolTextResult> {
-  const parsed = respondToFileCommentSchema.safeParse(rawArgs);
-  if (!parsed.success) {
-    return invalidArguments('RespondToFileComment');
-  }
-  if (!runtime.respondToFileComment) {
-    return {
-      text: 'RespondToFileComment is unavailable in this chat.',
-      isError: true,
-    };
-  }
-  const result = await runtime.respondToFileComment({
-    threadId: parsed.data.threadId,
-    body: parsed.data.body,
-    resolve: parsed.data.resolve ?? false,
-  });
-  const threadKind =
-    result.store === 'plan' ? 'plan comment thread' : 'file thread';
-  return {
-    text: result.ok
-      ? `Reply posted to ${threadKind} ${parsed.data.threadId}${result.resolved ? ' and the thread was resolved' : ''}.`
-      : `Reply failed: ${result.error ?? 'unknown error'}`,
-    isError: !result.ok,
-  };
-}
-
 async function executeLocalWatcher(
   key: 'watch_command' | 'schedule_wakeup',
   rawArgs: unknown,
@@ -1050,6 +695,7 @@ async function executeLocalWatcher(
       !(await runtime.authorizeWatchCommand(input))
     )
       return { text: 'WatchCommand registration was denied.', isError: true };
+    const { createWatcherThroughCore } = await import('./watcher-core-client');
     return await createWatcherThroughCore(
       destination,
       'command' in input
@@ -1165,6 +811,8 @@ async function executeWatchGitHubItems(
     watcherRuntime.githubRepositoryScope === 'explicit-only'
       ? undefined
       : runtime.worktreeActionRuntime?.repoId;
+  const { createWatcherReportThroughCore, watcherRequestJson } =
+    await import('./watcher-core-client');
   const report = await createWatcherReportThroughCore(
     destination,
     {
@@ -1211,6 +859,8 @@ async function executeSetAutoArchive(
   }
 
   try {
+    const { setAutoArchiveThroughCore } =
+      await import('./auto-archive-core-client');
     await setAutoArchiveThroughCore(chat, parsed.data.enabled, {
       ...(context?.invocationId ? { invocationId: context.invocationId } : {}),
     });
@@ -1222,7 +872,6 @@ async function executeSetAutoArchive(
   }
   // The flag stays set; the archive waits until close-blocking work finishes.
   if (parsed.data.enabled) {
-    const { chatCloseBlockReason } = await import('../agents/background-work');
     const reason = chatCloseBlockReason(
       chat.projectId,
       chat.worktreeId,
@@ -1536,4 +1185,4 @@ async function executeGetReviewContext(
     isError: result.status === 'error',
   };
 }
-import type { UninstallInstalledItemRequest } from '@canopy/protocol/installed-items';
+import type { InstalledItemUninstallApprovalRequest } from '../installed-items/installed-item-approval';

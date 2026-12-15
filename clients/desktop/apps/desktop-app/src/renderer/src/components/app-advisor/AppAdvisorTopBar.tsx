@@ -35,6 +35,9 @@ import { shouldReserveSidebarTrafficLightRegion } from '../sidebar-layout';
 import { appAdvisorTitlebarCornerWidthCss } from '@/components/app-advisor/AppAdvisorTitlebarCorner';
 import { localPlatform } from '@/lib/local-platform';
 import { useActiveCustomBot } from '@/components/bots/useBotWorkspace';
+import { DesktopBotModeControl } from '@/components/bots/DesktopBotModeControl';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
+import { useOrchestratorName } from '@canopy/ui-app/orchestrator/OrchestratorName';
 
 export interface AppAdvisorTopBarProps {
   /** Whether the App Advisor nav is collapsed (zero-width). */
@@ -48,6 +51,7 @@ export const AppAdvisorTopBar = memo(function AppAdvisorTopBar({
   const activeWorkEntryId = useStandaloneChatStore((s) => s.activeWorkEntryId);
   // A custom Bot's own glyph and name replace the Orchestrator's (BOTS-09).
   const customBot = useActiveCustomBot();
+  const orchestratorName = useOrchestratorName();
 
   // The workspace surface only mounts this bar once an entry is active;
   // this is a defensive guard for the transition frames around switches.
@@ -75,6 +79,12 @@ export const AppAdvisorTopBar = memo(function AppAdvisorTopBar({
               glyph: <BotGlyph value={customBot.glyph} size="xs" />,
             },
           })}
+      titleAccessory={
+        <DesktopBotModeControl
+          botId={customBot?.botId ?? APP_ADVISOR_BOT_ID}
+          botName={customBot?.name ?? orchestratorName}
+        />
+      }
       actions={
         <>
           <ArchivedChatsControl

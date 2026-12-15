@@ -57,5 +57,6 @@ export function inheritedPluginLayersOf(
     defaultPluginSelections: parsed.defaultPluginSelections,
     disabledGlobalPluginSelections: parsed.disabledGlobalPluginSelections,
     globalPluginSelections: parsed.globalPluginSelections,
+    mcpScopeFills: parsed.mcpScopeFills,
   });
 }

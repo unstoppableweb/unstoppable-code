@@ -2,7 +2,7 @@ import {
   runInAgentWorker,
   runInAgentWorkerSync,
   type AgentWorkerContext,
-} from './agent-worker-context';
+} from '@canopy/desktop-shared/node/lib/agent-worker-context';
 
 export class AgentRunClosedError extends Error {
   constructor() {

@@ -19,6 +19,7 @@ import type {
   NativeAccountProvider,
 } from '@canopy/desktop-shared/types';
 import { useChatTargetAiCreditsScope } from '@/lib/aiCreditsScope';
+import type { AiCreditsDuration } from '@/lib/chatBillingFramework';
 import { formatCredits } from '@/lib/ai-credits-format';
 import { useAiCreditsUsage } from '@/hooks/useAiCreditsUsage';
 import { useComposerWorkIsPersonal } from '@/hooks/useComposerAiCreditsBalance';
@@ -93,17 +94,14 @@ interface AiCreditsRoutingStatusBannerProps {
    */
   continueInterruptedTurn?: ContinueInterruptedTurn;
   /**
-   * Set while "just this chat" routing is in effect (CAN-7484). The card then
-   * states when the chat returns to the subscription: at `resetsAt` (epoch
-   * ms) when known, otherwise only when the user switches back. Omitted for
-   * global routing and a persistent choice, which keep the reset line.
+   * How long this chat stays on AI Credits (CAN-7484, CAN-8724), from
+   * `resolveAiCreditsDuration` in `ChatInput`, which passes the same answer
+   * to the composer picker. Only a switchable card states it: `until-switch`
+   * says the chat stays until the user switches back, `until-reset` names
+   * when "just this chat" routing returns to the subscription, and
+   * `unstated` (or an omitted prop) makes no duration claim at all.
    */
-  sessionRouting?: SessionRoutingEnd;
-}
-
-/** When "just this chat" routing ends (CAN-7484). */
-export interface SessionRoutingEnd {
-  resetsAt?: number;
+  duration?: AiCreditsDuration;
 }
 
 /** The card's Continue action for an interrupted turn (CAN-4756). */
@@ -302,7 +300,7 @@ function AiCreditsRoutingStatusBannerContent({
   accountChangedAt,
   continueInterruptedTurn,
   persistedRefusal,
-  sessionRouting,
+  duration,
 }: AiCreditsRoutingStatusBannerProps): JSX.Element | null {
   const visible = target !== null && active;
   const scope = useChatTargetAiCreditsScope(target);
@@ -340,7 +338,7 @@ function AiCreditsRoutingStatusBannerContent({
   // The plan the chat returns to when session routing ends. Reduced to the
   // label inside the selector so usage refreshes don't re-render the card.
   const subscriptionPlanLabel = useObservabilityStore((s) => {
-    if (!provider || sessionRouting === undefined) return undefined;
+    if (!provider || duration?.kind !== 'until-reset') return undefined;
     const summary = s.usage.providers.find(
       (candidate) => candidate.provider === provider,
     );
@@ -587,16 +585,19 @@ function AiCreditsRoutingStatusBannerContent({
       Switch to subscription
     </NoticeButton>
   ) : null;
-  // The reset time tells the user whether switching back now would hit the
-  // limit again, so it sits beside the button it explains rather than
+  // How long the chat stays on credits (CAN-8724). Only a card that offers a
+  // way back states it: without a switch, "until you switch back" is no
+  // promise, and a bare reset time reads as one.
+  const staysUntilSwitch = switchAvailable && duration?.kind === 'until-switch';
+  // The provider's reset time tells the user whether switching back now would
+  // hit the limit again, so it sits beside the button it explains rather than
   // stacking a second line under the message. It stays beside Continue too,
-  // while the switch is hidden.
-  // Session routing states when billing actually changes instead. Two times on
-  // one card would contradict each other, so the lookup's line stays hidden
-  // there; the lookup still feeds the switch confirmation.
+  // while the switch is hidden. It only accompanies the stay sentence, which
+  // says the reset does not change billing; "just this chat" routing whose
+  // reset is unknown omits it, since its reset is when billing changes.
   const resetNote =
-    sessionRouting === undefined &&
-    switchAvailable &&
+    staysUntilSwitch &&
+    !duration.session &&
     provider !== undefined &&
     resetLabel !== null ? (
       <span
@@ -606,9 +607,12 @@ function AiCreditsRoutingStatusBannerContent({
         {providerLabel} resets {resetLabel}
       </span>
     ) : null;
+  // A known session reset states when billing actually changes, from the
+  // routing's own reset rather than the lookup's. Two times on one card would
+  // contradict each other; the lookup still feeds the switch confirmation.
   const sessionEndLabel =
-    sessionRouting !== undefined && switchAvailable
-      ? formatUsageLimitTimeLabel(sessionRouting.resetsAt)
+    switchAvailable && duration?.kind === 'until-reset'
+      ? formatUsageLimitTimeLabel(duration.resetsAt)
       : null;
   // The subscription plan's own name ("Claude Pro"), since that is what the
   // chat returns to at this time; the provider name when the plan is unknown.
@@ -623,14 +627,9 @@ function AiCreditsRoutingStatusBannerContent({
         Back to {sessionEndPlan} at {sessionEndLabel}
       </span>
     ) : null;
-  // With no reset time, nothing ends this chat's routing but the user, so the
-  // card says so in place of a time (CAN-7484). A future reset known from a
-  // later usage read replaces it with the note above.
-  const staysUntilSwitch =
-    sessionRouting !== undefined &&
-    sessionRouting.resetsAt === undefined &&
-    switchAvailable &&
-    arrivalTitle === null;
+  // Nothing ends this chat's credits but the user, so the card says so in
+  // place of a time (CAN-7484, CAN-8724). A session reset learned from a later
+  // usage read replaces it with the note above.
   const staysUntilSwitchSentence = staysUntilSwitch ? (
     <span data-testid="chat-input-ai-credits-stays-until-switch">
       This chat stays on AI Credits until you switch back.
@@ -682,7 +681,11 @@ function AiCreditsRoutingStatusBannerContent({
       {/* `unknown` is "nothing trustworthy to say" (a blipped balance
           read), so it gets payer-agnostic copy rather than a guess. */}
       {arrivalTitle !== null ? (
-        'Ready to use in this chat.'
+        staysUntilSwitchSentence ? (
+          <>Ready to use. {staysUntilSwitchSentence}</>
+        ) : (
+          'Ready to use in this chat.'
+        )
       ) : funding.kind === 'org-pool' ? (
         <>
           {staysUntilSwitchSentence}

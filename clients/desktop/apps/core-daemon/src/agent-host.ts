@@ -1,6 +1,12 @@
-import type { RuntimeModule, RuntimeService } from '@canopy/core-runtime';
+import type {
+  PlatformProcessInspection,
+  RuntimeModule,
+  RuntimeService,
+} from '@canopy/core-runtime';
+import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
 import type { OperationServicePort } from '@canopy/core-runtime/node/operations';
 import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
+import type { DaemonCanopyToolRoutes } from './canopy-tool-server';
 
 export interface DaemonAgentHostOptions {
   readonly canonicalDataRoot: string;
@@ -11,6 +17,15 @@ export interface DaemonAgentHostOptions {
    * serves. A host is composed only where the daemon holds the ledger.
    */
   readonly operations: OperationServicePort;
+  /** The build brand's tool namespace for delegation host ports. */
+  readonly toolsNamespace?: string;
+  /** Process inspector for the mixed-build peer chat writer guard. */
+  readonly inspectProcess?: (pid: number) => Promise<PlatformProcessInspection>;
+  /**
+   * The daemon's Canopy tool server (CAN-9911 A8 8b-2): the host registers
+   * each daemon-hosted session's MCP route on it, in process.
+   */
+  readonly canopyTools?: DaemonCanopyToolRoutes;
 }
 
 /**
@@ -22,6 +37,13 @@ export interface DaemonAgentHostOptions {
 export interface DaemonAgentHost {
   readonly service: RuntimeService;
   readonly modules?: readonly RuntimeModule[];
+  /** Composed chat repository once the host starts; undefined before start, after stop, or on non-chat hosts. */
+  readonly repository?: () => ChatStateV2Repository | undefined;
+  /**
+   * A client lease ended (CAN-9199 S27a): the chat host aborts the unclaimed
+   * scope deletion fences begun under it.
+   */
+  readonly clientLeaseEnded?: (leaseId: string) => void;
 }
 
 export type CreateDaemonAgentHost = (

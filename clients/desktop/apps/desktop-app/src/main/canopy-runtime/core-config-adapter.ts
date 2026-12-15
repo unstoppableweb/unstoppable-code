@@ -1,38 +1,29 @@
 import { BrowserWindow } from 'electron';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import type { CanopyHandlerContext } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { catalogContentRevision } from '@canopy/core-runtime/node/catalog';
-import { KeyedOutcomes } from '@canopy/core-runtime/node/operations';
+import { KeyedOutcomes } from '@canopy/core-runtime/node/operations/keyed-outcomes';
 import { StorageRowOwnerError } from '@canopy/core-runtime/node/pipeline/store';
 import {
+  configInvalidArgumentError,
+  configNamespaceDocument,
+  isConfigReadOnlyPreferenceNamespace,
+  projectConfigGitNamespace,
+  projectConfigPreferenceNamespace,
+  readConfigNamespaceDocument,
+} from '@canopy/core-runtime/node/preferences';
+import {
   CONFIG_GIT_NAMESPACE,
-  CONFIG_ONBOARDING_TIPS_NAMESPACE,
-  CONFIG_SUGGESTIONS_NAMESPACE,
-  CONFIG_WRITABLE_NAMESPACES,
-  ConfigAccountProxyValueSchema,
-  ConfigAgentValueSchema,
   ConfigAppAdvisorValueSchema,
   ConfigGitValueSchema,
-  ConfigLedgerValueSchema,
-  ConfigMemoryValueSchema,
-  ConfigNavigationValueSchema,
-  ConfigOnboardingTipsValueSchema,
-  ConfigProfileValueSchema,
-  ConfigSuggestionsValueSchema,
+  type CanopyCallerDescriptor,
   type ConfigAppAdvisorValue,
   type ConfigGetResult,
   type ConfigGitValue,
   type ConfigUpdateParams,
-  type ConfigWritableNamespace,
 } from '@canopy/protocol/canopy-core';
-import {
-  MAX_MANAGED_DELEGATION_DEPTH,
-  normalizeManagedDelegationMaxDepth,
-} from '@canopy/protocol/delegation/discovery';
-import { normalizeOnboardingTipDismissals } from '@canopy/protocol/onboarding-tips';
-import { resolvePrContentInstructions } from '@canopy/protocol/pull-requests';
-import { normalizeSuggestionsState } from '@canopy/protocol/suggestions';
+import { MAX_MANAGED_DELEGATION_DEPTH } from '@canopy/protocol/delegation/discovery';
 import { MAX_ARCHIVE_RETENTION_DAYS } from '@canopy/desktop-shared/lib/archive-retention';
-import { resolveCommitMessageInstructions } from '@canopy/desktop-shared/lib/commit-message-generator';
 import {
   getModelPreferenceThinkingLevels,
   thinkingLevelForChosenModel,
@@ -43,8 +34,21 @@ import {
   type PreferencesData,
 } from '@canopy/desktop-shared/types';
 import { preferencesNormalizationEnvironment } from '@canopy/desktop-shared/node/preferences/normalization-environment';
+import {
+  readConfigNamespaceInDaemon,
+  readConfigNamespaceInDaemonFailClosed,
+} from './daemon-config-read-route';
+import {
+  isDaemonRoutableCaller,
+  isDaemonRoutableWindowCaller,
+} from './daemon-routable-caller';
+import { remoteBridgeOfCaller } from './desktop-ipc-caller';
 import type { DesktopDomainAdapter } from './desktop-runtime';
-import type { DomainPreferencesData } from '@canopy/desktop-shared/node/preferences/client-local-preferences';
+import {
+  DESKTOP_MAIN_PREFERENCES_CLIENT_INSTANCE_ID,
+  DESKTOP_MAIN_WINDOW_PREFERENCES_CLIENT_INSTANCE_ID,
+  LOCAL_DESKTOP_AUTHORITY_ID,
+} from './desktop-runtime-identity';
 
 /** The stores behind `core.config.*`, one per served namespace; tests inject them. */
 export interface CoreConfigHost {
@@ -56,6 +60,17 @@ export interface CoreConfigHost {
    * what records the failure.
    */
   preferencesLoadFailed(): Promise<boolean>;
+  /**
+   * Whether Electron main holds queued preference saves in its outbox that
+   * have not yet drained to the daemon. While true, preference-backed reads
+   * stay on main's effective outbox overlay.
+   */
+  hasPendingPreferenceOutbox(): Promise<boolean>;
+  /**
+   * Whether the daemon owns the preferences document (and therefore its
+   * authoritative loadError and recovery latch).
+   */
+  isPreferencesDaemonOwned(): Promise<boolean>;
   /**
    * The window's preferences save. `precondition` runs inside its commit with
    * the stored preferences, projected as reads see them, and throws to refuse
@@ -75,44 +90,12 @@ export interface CoreConfigHost {
   ): Promise<ConfigAppAdvisorValue>;
 }
 
-function sanitizeBranchPrefix(raw: string): string {
-  return raw
-    .trim()
-    .replace(/\/+$/g, '')
-    .replace(/[^A-Za-z0-9._-]/g, '');
-}
-
 /** The `git` namespace over Electron main's preferences and the GitHub CLI login. */
-export async function projectGitPreferences(
+export function projectGitPreferences(
   preferences: PreferencesData,
   githubUsername: () => Promise<string | null>,
 ): Promise<ConfigGitValue> {
-  const prefixMode = preferences.branchNamePrefixMode;
-  const sanitized =
-    prefixMode === 'github'
-      ? sanitizeBranchPrefix((await githubUsername()) ?? '')
-      : prefixMode === 'custom'
-        ? sanitizeBranchPrefix(preferences.branchNameCustomPrefix)
-        : '';
-  return {
-    branchName: {
-      instructions: preferences.branchNamingInstructions.trim(),
-      prefixMode,
-      prefix: sanitized.length > 0 ? `${sanitized}/` : null,
-    },
-    pullRequest: {
-      instructions: resolvePrContentInstructions({
-        instructions: preferences.prInstructions.trim(),
-        instructionMode: preferences.prInstructionMode,
-      }),
-    },
-    commitMessage: {
-      instructions: resolveCommitMessageInstructions({
-        instructions: preferences.commitInstructions.trim(),
-        instructionMode: preferences.commitInstructionMode,
-      }),
-    },
-  };
+  return projectConfigGitNamespace(preferences, githubUsername);
 }
 
 const appAdvisorValue = (settings: {
@@ -144,6 +127,10 @@ const desktopConfigHost: CoreConfigHost = {
       store.arePreferencesUnconfirmed()
     );
   },
+  hasPendingPreferenceOutbox: async () =>
+    (await import('../lib/preferences-store')).hasPendingPreferenceOutbox(),
+  isPreferencesDaemonOwned: async () =>
+    (await import('../lib/preferences-store')).isPreferencesDaemonOwned(),
   savePreferences: async (patch, precondition) => {
     const [{ savePreferencesPatch }, { projectPreferencesForRuntime }] =
       await Promise.all([
@@ -176,20 +163,7 @@ const desktopConfigHost: CoreConfigHost = {
   },
 };
 
-const notServed = (namespace: string): CanopyOperationError =>
-  new CanopyOperationError({
-    kind: 'not_found',
-    message: `The ${namespace} namespace is not served.`,
-    code: 'core.config.notFound',
-    retry: { kind: 'never' },
-  });
-
-const invalid = (message: string): CanopyOperationError =>
-  new CanopyOperationError({
-    kind: 'invalid_argument',
-    message,
-    retry: { kind: 'never' },
-  });
+const invalid = configInvalidArgumentError;
 
 const revisionConflict = (namespace: string): CanopyOperationError =>
   new CanopyOperationError({
@@ -197,14 +171,6 @@ const revisionConflict = (namespace: string): CanopyOperationError =>
     message: `The ${namespace} settings changed since they were read. Read them again first.`,
     code: 'core.config.revisionConflict',
     retry: { kind: 'after_refresh', resource: 'core.config.get' },
-  });
-
-const unavailable = (message: string): CanopyOperationError =>
-  new CanopyOperationError({
-    kind: 'failed_precondition',
-    message,
-    code: 'core.config.invalidState',
-    retry: { kind: 'never' },
   });
 
 const ownedElsewhere = (error: StorageRowOwnerError): CanopyOperationError =>
@@ -217,63 +183,7 @@ const ownedElsewhere = (error: StorageRowOwnerError): CanopyOperationError =>
     error,
   );
 
-function isWritableNamespace(
-  namespace: string,
-): namespace is ConfigWritableNamespace {
-  return CONFIG_WRITABLE_NAMESPACES.some((entry) => entry === namespace);
-}
-
-type PreferenceNamespace = Exclude<ConfigWritableNamespace, 'appAdvisor'>;
 type ConfigValue = ConfigGetResult['value'];
-
-/** A namespace's value as `core.config.get` returns it, from preferences. */
-function preferenceValue(
-  namespace: PreferenceNamespace,
-  // Domain keys only: no namespace may serve a client-local one (CAN-4472).
-  preferences: DomainPreferencesData,
-): ConfigValue {
-  switch (namespace) {
-    case 'agent':
-      return ConfigAgentValueSchema.parse({
-        claudeMaxTurns: preferences.claudeMaxTurns,
-        handoffSummaryModel: preferences.handoffSummaryModel,
-        handoffSummaryThinkingLevel: preferences.handoffSummaryThinkingLevel,
-        managedDelegationMode: preferences.managedDelegationMode ?? 'off',
-        managedDelegationMaxDepth: normalizeManagedDelegationMaxDepth(
-          preferences.managedDelegationMaxDepth,
-        ),
-      });
-    case 'memory':
-      return ConfigMemoryValueSchema.parse({
-        enabled: preferences.localMemoryEnabled,
-        model: preferences.localMemoryModel,
-        thinkingLevel: preferences.localMemoryThinkingLevel,
-        modelSetByUser: preferences.localMemoryModelSetByUser === true,
-      });
-    case 'ledger':
-      return ConfigLedgerValueSchema.parse({
-        agentRecordingEnabled:
-          preferences.ledgerAgentRecordingEnabled !== false,
-      });
-    case 'profile':
-      return ConfigProfileValueSchema.parse({
-        role: preferences.profileRole ?? null,
-        roleDetail: preferences.profileRoleDetail || null,
-        skillSuggestionsEnabled: preferences.skillSuggestionsEnabled !== false,
-      });
-    case 'navigation':
-      return ConfigNavigationValueSchema.parse({
-        mode: preferences.navigationMode,
-      });
-    case 'accountProxy':
-      return ConfigAccountProxyValueSchema.parse({
-        routeClaude: preferences.accountProxyRouteClaude !== false,
-        routeCodex: preferences.accountProxyRouteCodex !== false,
-        keepChatOnOneAccount:
-          preferences.accountProxyKeepChatOnOneAccount !== false,
-      });
-  }
-}
 
 /** A model the Settings row offers, by id or alias; refused otherwise. */
 function offeredModel(model: string, setting: string): string {
@@ -421,14 +331,6 @@ class StaleNamespaceError extends Error {}
 
 type ConfigDocument = ConfigGetResult;
 
-const documentOf = (namespace: string, value: ConfigValue): ConfigDocument => ({
-  namespace,
-  scope: {},
-  revision: catalogContentRevision(value),
-  value,
-  enforcedPaths: [],
-});
-
 const reused = (): CanopyOperationError =>
   new CanopyOperationError({
     kind: 'conflict',
@@ -436,72 +338,106 @@ const reused = (): CanopyOperationError =>
     retry: { kind: 'never' },
   });
 
-type ReadOnlyPreferenceNamespace =
-  | typeof CONFIG_ONBOARDING_TIPS_NAMESPACE
-  | typeof CONFIG_SUGGESTIONS_NAMESPACE;
+async function readNamespace(
+  host: CoreConfigHost,
+  params: {
+    readonly namespace: string;
+    readonly scope?: Record<string, unknown>;
+  },
+): Promise<ConfigDocument> {
+  if (
+    params.scope &&
+    Object.values(params.scope).some((value) => value !== undefined)
+  )
+    throw invalid('Desktop settings have no scope here.');
+  if (params.namespace === CONFIG_GIT_NAMESPACE)
+    return configNamespaceDocument(
+      params.namespace,
+      ConfigGitValueSchema.parse(await host.readGit()),
+    );
+  return readConfigNamespaceDocument(host, params);
+}
 
-function isReadOnlyPreferenceNamespace(
-  namespace: string,
-): namespace is ReadOnlyPreferenceNamespace {
+/**
+ * Namespaces whose runtime projection depends on Electron main's live model
+ * registry (Ollama, Cursor, gateway models, sign-in state). While
+ * `core.config.update` still compares `expectedRevision` in Electron main
+ * against main's live projection, reading these from the pin-based daemon can
+ * produce a `core.config.revisionConflict` mismatch. Keep them in process until
+ * writes and live model-registry facts move to the daemon.
+ */
+const MAIN_LIVE_MODEL_NAMESPACES: ReadonlySet<string> = new Set([
+  'agent',
+  'memory',
+]);
+
+/**
+ * The local App Advisor settings actions (`advisor-settings-actions-host.ts`):
+ * the local desktop user acting through an agent action, with no Remote
+ * Control bridge. Other agent-action hosts share this shape, so routes gate on
+ * the namespace too.
+ */
+function isLocalAgentActionCaller(caller: CanopyCallerDescriptor): boolean {
   return (
-    namespace === CONFIG_ONBOARDING_TIPS_NAMESPACE ||
-    namespace === CONFIG_SUGGESTIONS_NAMESPACE
+    caller.principalId === 'local-desktop-user' &&
+    caller.interfaceKind === 'mcp' &&
+    caller.authorityId === LOCAL_DESKTOP_AUTHORITY_ID &&
+    caller.clientInstanceId.startsWith('agent-action:') &&
+    remoteBridgeOfCaller(caller) === null
+  );
+}
+
+/** Main's own preferences reader, under `clientInstanceId`. */
+function isMainPreferencesCaller(
+  caller: CanopyCallerDescriptor,
+  clientInstanceId: string,
+): boolean {
+  return (
+    caller.interfaceKind === 'desktop' &&
+    caller.authorityId === LOCAL_DESKTOP_AUTHORITY_ID &&
+    remoteBridgeOfCaller(caller) === null &&
+    caller.principalId === 'local-desktop-user' &&
+    caller.clientInstanceId === clientInstanceId
   );
 }
 
 /**
- * The tips or suggestions state (CAN-7434), normalized as the full
- * preferences projection normalizes it, so stored data that projection
- * tolerates (a retired id, a malformed stamp) is dropped rather than refused.
- * A read that served defaults or a recovered copy refuses instead, so a
- * dismissed tip or suggestion never reappears from an unreadable file.
+ * The `ipc/preferences.ts` read-only namespace caller, main's own window and
+ * relay callers, and local agent-action reads of a namespace whose updates
+ * commit in the daemon, so the read revision and the update's
+ * `expectedRevision` come from one authority.
  */
-async function readOnlyPreferenceValue(
-  host: CoreConfigHost,
-  namespace: ReadOnlyPreferenceNamespace,
-): Promise<ConfigValue> {
-  const preferences = await host.readPreferences();
-  if (await host.preferencesLoadFailed())
-    throw unavailable(
-      `The ${namespace} settings are unavailable because preferences could not be loaded.`,
-    );
-  if (namespace === CONFIG_ONBOARDING_TIPS_NAMESPACE)
-    return ConfigOnboardingTipsValueSchema.parse({
-      dismissed: normalizeOnboardingTipDismissals(
-        preferences.onboardingTipsDismissed,
-      ),
-    });
-  return ConfigSuggestionsValueSchema.parse(
-    normalizeSuggestionsState(
-      preferences.suggestions,
-      preferences.repeatTaskAutomationSuggestionsEnabled,
-    ),
-  );
+function isRoutableConfigCaller(
+  caller: CanopyCallerDescriptor | undefined,
+  namespace: string,
+): boolean {
+  if (caller === undefined) return false;
+  if (
+    isMainPreferencesCaller(caller, DESKTOP_MAIN_PREFERENCES_CLIENT_INSTANCE_ID)
+  ) {
+    return true;
+  }
+  if (isLocalAgentActionCaller(caller))
+    return isDaemonRoutableConfigNamespace(namespace);
+  return isFailClosedConfigCaller(caller);
 }
 
-async function readNamespace(
-  host: CoreConfigHost,
-  namespace: string,
-): Promise<ConfigDocument> {
-  if (namespace === CONFIG_GIT_NAMESPACE)
-    return documentOf(
-      namespace,
-      ConfigGitValueSchema.parse(await host.readGit()),
-    );
-  if (isReadOnlyPreferenceNamespace(namespace))
-    return documentOf(
-      namespace,
-      await readOnlyPreferenceValue(host, namespace),
-    );
-  if (!isWritableNamespace(namespace)) throw notServed(namespace);
-  if (namespace === 'appAdvisor')
-    return documentOf(
-      namespace,
-      ConfigAppAdvisorValueSchema.parse(await host.readAppAdvisorSettings()),
-    );
-  return documentOf(
-    namespace,
-    preferenceValue(namespace, await host.readPreferences()),
+/**
+ * A caller only this computer's own windows reach (CAN-9913 PR 7.11n): their
+ * window IPC and relay callers, and main's preferences reads for a window
+ * that is not a Remote Control bridge. Its read fails closed on an outage.
+ * Local agent-action callers (`interfaceKind: 'mcp'`) are never matched here;
+ * they keep the in-process outage fallback (CAN-9905).
+ */
+function isFailClosedConfigCaller(
+  caller: CanopyCallerDescriptor | undefined,
+): boolean {
+  if (caller === undefined) return false;
+  return (
+    isMainPreferencesCaller(
+      caller,
+      DESKTOP_MAIN_WINDOW_PREFERENCES_CLIENT_INSTANCE_ID,
+    ) || isDaemonRoutableCaller(caller)
   );
 }
 
@@ -520,7 +456,7 @@ async function updateNamespace(
         if (typeof days === 'number' && days > MAX_ARCHIVE_RETENTION_DAYS)
           throw invalid(`${key} is at most ${MAX_ARCHIVE_RETENTION_DAYS}.`);
       const saved = await host.saveAppAdvisorSettings(patch, unchanged);
-      return documentOf(
+      return configNamespaceDocument(
         params.namespace,
         ConfigAppAdvisorValueSchema.parse(saved),
       );
@@ -528,9 +464,12 @@ async function updateNamespace(
     const { namespace } = params;
     const patch = preferencePatch(params, await host.readPreferences());
     const saved = await host.savePreferences(patch, (latest) =>
-      unchanged(preferenceValue(namespace, latest)),
+      unchanged(projectConfigPreferenceNamespace(namespace, latest)),
     );
-    const document = documentOf(namespace, preferenceValue(namespace, saved));
+    const document = configNamespaceDocument(
+      namespace,
+      projectConfigPreferenceNamespace(namespace, saved),
+    );
     return namespace === 'agent' &&
       saved.__managedDelegationRevocationIncomplete === true
       ? { ...document, managedDelegationRevocationIncomplete: true }
@@ -544,32 +483,225 @@ async function updateNamespace(
 }
 
 /**
+ * Whether `caller` is a local desktop caller eligible to take the daemon
+ * `core.config.update` route: main's own window IPC callers, or a local
+ * agent-action caller ({@link isLocalAgentActionCaller}); the namespace gate
+ * still applies. Renderer
+ * relay surfaces, Remote Control bridges, and foreign authorities stay off
+ * this route.
+ */
+function isRoutableConfigUpdateCaller(
+  caller: CanopyCallerDescriptor | undefined,
+): boolean {
+  if (caller === undefined) return false;
+  const isStandardRoute: boolean = isDaemonRoutableWindowCaller(caller);
+  if (isStandardRoute) return true;
+  return isLocalAgentActionCaller(caller);
+}
+
+/**
+ * Whether a `core.config.update` call can run directly in the daemon:
+ * - `appAdvisor` writes `app-advisor/settings.json` under Electron main's lock;
+ * - `agent` and `memory` values carry model and thinking-level fields that
+ *   Electron main normalizes with its live model registry (Ollama discovery,
+ *   feature-flagged models, per-model levels). The daemon's static pins can
+ *   project them differently, so even an update that leaves those fields
+ *   alone could meet a revision the daemon never matches. Both namespaces,
+ *   with `agent.managedDelegationMode`'s live delegate revocation, stay here
+ *   until the daemon discovers models itself (CAN-6995).
+ * `ledger`, `profile`, `navigation` and `accountProxy` updates go directly to
+ * `core.config.update` on the daemon. Only local agent actions retain the
+ * outage fallback. Window IPC updates fail closed.
+ */
+export function isDaemonRoutableConfigUpdate(
+  params: ConfigUpdateParams,
+): boolean {
+  return isDaemonRoutableConfigNamespace(params.namespace);
+}
+
+function isDaemonRoutableConfigNamespace(namespace: string): boolean {
+  switch (namespace) {
+    case 'ledger':
+    case 'profile':
+    case 'navigation':
+    case 'accountProxy':
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** How long a daemon update waits for Electron main's preferences cache to apply it. */
+const DAEMON_UPDATE_CATCH_UP_ATTEMPTS = 40;
+const DAEMON_UPDATE_CATCH_UP_INTERVAL_MS = 25;
+
+/**
+ * Waits, bounded, until this process no longer reads the namespace at the
+ * revision the caller read, normally because it reads the one the daemon
+ * committed. Electron main applies the daemon's commit from its
+ * `core.config.committed` event, so without this a `core.config.get` served
+ * in process right after the update could still read the previous revision.
+ */
+async function awaitLocalCatchUp(
+  host: CoreConfigHost,
+  committed: ConfigDocument,
+  readRevision: number,
+): Promise<void> {
+  for (let attempt = 0; attempt < DAEMON_UPDATE_CATCH_UP_ATTEMPTS; attempt++) {
+    try {
+      const local = await readNamespace(host, {
+        namespace: committed.namespace,
+      });
+      // Caught up, or moved past the revision the caller read (a later
+      // commit landed first): either way the previous value is gone.
+      if (
+        local.revision === committed.revision ||
+        local.revision !== readRevision
+      )
+        return;
+    } catch {
+      // The update's own answer stands; the local read is best effort.
+      return;
+    }
+    await new Promise((resolve) =>
+      setTimeout(resolve, DAEMON_UPDATE_CATCH_UP_INTERVAL_MS),
+    );
+  }
+}
+
+/** Sends one update to the daemon, or answers it with `inProcess`. */
+export type DaemonConfigUpdate = (
+  params: ConfigUpdateParams,
+  context: CanopyHandlerContext,
+  inProcess: () => Promise<ConfigDocument>,
+) => Promise<ConfigDocument>;
+
+export interface CoreConfigAdapterOptions {
+  /**
+   * The daemon route for eligible updates; `null` keeps every update in
+   * process. Defaults to the daemon route, or to `null` when a test replaces
+   * stores.
+   */
+  readonly daemonRoute?: DaemonConfigUpdate | null;
+  /** Whether routable local desktop reads go to the core daemon. */
+  readonly routeToDaemon?: boolean;
+}
+
+const updateInDaemon: DaemonConfigUpdate = (params, context, inProcess) =>
+  import('./daemon-config-update-route').then(
+    ({ updateConfigNamespaceInDaemon }) =>
+      updateConfigNamespaceInDaemon(params, context, inProcess),
+  );
+
+/**
  * `core.config.get` and `core.config.update` on the desktop dispatcher, global
  * scope only: the read-only `git` namespace (CAN-5992), the read-only
  * `onboardingTips` and `suggestions` namespaces (CAN-7434), and the writable
- * namespaces (CAN-6004). An update names the revision it read and is checked
- * against the stored settings inside the commit that writes them.
+ * namespaces (CAN-6004). On macOS, Linux, and Windows, routable local desktop
+ * reads go to the core daemon via `daemon-config-read-route.ts` unless a test
+ * injects `overrides` or the namespace depends on main's live model registry
+ * (`agent`, `memory`); local agent-action reads (App Advisor) route only for
+ * the namespaces whose updates commit in the daemon. An update names the revision it read and is checked
+ * against the stored settings inside the commit that writes them. Eligible
+ * preference updates from local desktop callers route to `core.config.update`
+ * on the core daemon (macOS, Linux, and Windows when main is the daemon's
+ * proven peer) unless a test injects `overrides`.
  */
 export function createCoreConfigAdapter(
   overrides: Partial<CoreConfigHost> = {},
+  options: CoreConfigAdapterOptions = {},
 ): DesktopDomainAdapter {
   // A test replaces the stores it exercises; the rest stay the desktop's.
   const host: CoreConfigHost = { ...desktopConfigHost, ...overrides };
-  const updates = new KeyedOutcomes<ConfigDocument>({ reusedError: reused });
+  const routeToDaemon =
+    options.routeToDaemon ?? Object.keys(overrides).length === 0;
+  // Stores a test replaced are not the daemon's, so their updates stay here
+  // unless the test injects a route of its own.
+  const daemonRoute =
+    options.daemonRoute === undefined
+      ? Object.keys(overrides).length === 0
+        ? updateInDaemon
+        : null
+      : options.daemonRoute;
+  const isFinalError = (error: unknown): boolean =>
+    error instanceof CanopyOperationError &&
+    (error.payload.kind === 'conflict' ||
+      error.payload.kind === 'invalid_argument');
+  const updates = new KeyedOutcomes<ConfigDocument>({
+    reusedError: reused,
+    forget: (error: unknown): boolean => !isFinalError(error),
+  });
   return {
     queries: {
-      'core.config.get': async (params) => {
+      'core.config.get': async (params, context) => {
+        const inProcess = (): Promise<ConfigDocument> =>
+          readNamespace(host, params);
         if (
-          params.scope &&
-          Object.values(params.scope).some((value) => value !== undefined)
-        )
-          throw invalid('Desktop settings have no scope here.');
-        return readNamespace(host, params.namespace);
+          !routeToDaemon ||
+          MAIN_LIVE_MODEL_NAMESPACES.has(params.namespace) ||
+          !isRoutableConfigCaller(context?.caller, params.namespace)
+        ) {
+          return inProcess();
+        }
+        // While main owns preferences, main holds the load-error / recovery
+        // latch; keep onboardingTips/suggestions in process if latched so
+        // dismissed items never reappear from a recovered file. Under
+        // daemon-owned preferences, the daemon enforces loadError and recovery
+        // latching on `core.config.get`, whereas main's
+        // `arePreferencesUnconfirmed()` starts true on cold start before
+        // `readPreferencesFile()` runs.
+        if (
+          isConfigReadOnlyPreferenceNamespace(params.namespace) &&
+          !(await host.isPreferencesDaemonOwned()) &&
+          (await host.preferencesLoadFailed())
+        ) {
+          return inProcess();
+        }
+        // When main holds queued preference saves in its outbox (for example
+        // while daemon writes are deferred during activation), keep
+        // preference-backed reads on main's outbox overlay so queued changes
+        // never disappear until they drain.
+        if (
+          params.namespace !== 'appAdvisor' &&
+          (await host.hasPendingPreferenceOutbox())
+        ) {
+          return inProcess();
+        }
+        return isFailClosedConfigCaller(context?.caller)
+          ? readConfigNamespaceInDaemonFailClosed(params, inProcess)
+          : readConfigNamespaceInDaemon(params, inProcess);
       },
     },
     instructions: {
-      'core.config.update': (params, context) =>
-        updates.run(context, params, () => updateNamespace(host, params)),
+      'core.config.update': (params, context) => {
+        const inProcess = (): Promise<ConfigDocument> =>
+          updates.run(
+            context,
+            {
+              namespace: params.namespace,
+              expectedRevision: params.expectedRevision,
+              patch: params.patch,
+            },
+            () => updateNamespace(host, params),
+          );
+        if (
+          daemonRoute === null ||
+          !isRoutableConfigUpdateCaller(context.caller) ||
+          !isDaemonRoutableConfigUpdate(params)
+        ) {
+          return inProcess();
+        }
+        return (async (): Promise<ConfigDocument> => {
+          let servedInProcess = false;
+          const committed = await daemonRoute(params, context, () => {
+            servedInProcess = true;
+            return inProcess();
+          });
+          if (!servedInProcess)
+            await awaitLocalCatchUp(host, committed, params.expectedRevision);
+          return committed;
+        })();
+      },
     },
   };
 }

@@ -7,6 +7,7 @@ export {
   isRebuildAdmissionRefusal,
   isUnknownKeyedWriteOutcome,
   KEYED_WRITE_OUTCOME_SHAPES,
+  NOT_ADMITTED_MARKS,
   NOT_APPLIED_MARKS,
   type KeyedWriteOutcomeShape,
   type NotAppliedMark,

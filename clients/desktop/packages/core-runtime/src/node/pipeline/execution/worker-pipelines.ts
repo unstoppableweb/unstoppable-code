@@ -513,6 +513,21 @@ export function pipelineStartFailedError(
 }
 
 /** A control the executor refused; its message stays in host diagnostics. */
+/**
+ * A control's request ID was already used for a different request: another
+ * operation, run, job, variant, retry mode or pause response (CAN-9910 S3).
+ * The earlier outcome is never replayed for a changed request.
+ */
+export function pipelineControlRequestReusedError(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'conflict',
+    code: 'worker.pipeline.controlFailed',
+    message: 'This request ID was already used for a different request.',
+    details: { receipt: 'key-reused' },
+    retry: { kind: 'never' },
+  });
+}
+
 export function pipelineControlFailedError(
   cause: unknown,
   details?: PipelineHostErrorFacts,

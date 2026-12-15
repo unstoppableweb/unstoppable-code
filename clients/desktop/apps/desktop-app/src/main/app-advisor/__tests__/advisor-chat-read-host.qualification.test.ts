@@ -85,7 +85,11 @@ jest.mock('../../plugins/plugin-service', () => ({
 jest.mock('../../skills/skill-service', () => ({
   loadSkills: (): object => ({ success: true, data: [] }),
 }));
-jest.mock('../../agents/session-manager', () => ({
+import type * as AgentSessionModule from '@canopy/core-runtime/node/agent/session';
+jest.mock('@canopy/core-runtime/node/agent/session', () => ({
+  ...jest.requireActual<typeof AgentSessionModule>(
+    '@canopy/core-runtime/node/agent/session',
+  ),
   getActiveChatIds: (): Set<string> => new Set(),
 }));
 

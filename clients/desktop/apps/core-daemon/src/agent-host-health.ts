@@ -14,15 +14,26 @@ export type DaemonChatSearchComposition =
   | 'refusing_stub'
   | 'composed';
 
-/** This build's composition. The slice that composes the real host sets it. */
+/**
+ * This build's composition. The slice that composes the real host sets it
+ * (CAN-9199 S13 / CAN-7728); the ownership census refuses the agent host row
+ * flip unless this is `composed`.
+ */
 export const DAEMON_CHAT_SEARCH_COMPOSITION: DaemonChatSearchComposition =
-  'not_composed';
+  'composed';
+
+/*
+ * Whether the daemon serves chat state is not a literal here: the ownership
+ * census derives it from `DAEMON_CHAT_HOST_SERVED` (`chat-host.ts`) and
+ * refuses the agent host row flip until that names every chat write
+ * (CAN-9199, `AGENT_HOST_FLIP_CHAT_OPERATIONS`).
+ */
 
 /**
- * Whether ownership rows may hand chats to a daemon whose chat search has
- * this composition. Once the rows say daemon, the index belongs to it and
- * Electron main stops serving search, so anything short of `composed` would
- * leave chat search unavailable (a CAN-7085 prerequisite).
+ * Whether the daemon's chat search is fully operational. Returns false for
+ * `refusing_stub` — a refusing stub gates live search requests but cannot flip
+ * the ownership rows (the census gate requires `composed`). CAN-7085 requires
+ * this to return true before Electron main stops serving the chat search index.
  */
 export function isAgentHostChatSearchReady(
   rows: readonly StorageOwnershipRow[],
@@ -40,6 +51,13 @@ export const DAEMON_AGENT_HOST_UNAVAILABLE_REASONS = [
   'not_composed',
   /** The daemon holds no operation ledger here, and a host's turns run as its operations. */
   'no_operation_ledger',
+  /** Another daemon in this process holds the chat host ports (one chat host per process). */
+  'chat_ports_in_use',
+  /**
+   * A live peer on the data root may still write chats: its presence record
+   * lacks `chatsOwner: 'daemon'` (CAN-6995, `chat-writer-authority.ts`).
+   */
+  'peer_chat_writer',
 ] as const;
 
 export type DaemonAgentHostUnavailableReason =
@@ -50,6 +68,10 @@ const MESSAGES: Record<DaemonAgentHostUnavailableReason, string> = {
     'The ownership rows hand chats to this daemon, but this build composes no agent host, so it serves none.',
   no_operation_ledger:
     'The ownership rows hand chats to this daemon, but it holds no operation ledger here, so it serves no agent host.',
+  chat_ports_in_use:
+    'The ownership rows hand chats to this daemon, but another daemon in this process holds the chat host ports, so it serves no agent host.',
+  peer_chat_writer:
+    'The ownership rows hand chats to this daemon, but another process on this data root may still write chats, so it serves no agent host.',
 };
 
 /**

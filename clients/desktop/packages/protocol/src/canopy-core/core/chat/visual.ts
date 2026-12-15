@@ -183,9 +183,7 @@ export type CoreChatVisualStageResult = z.output<
   typeof CoreChatVisualStageResultSchema
 >;
 
-// Served by the desktop dispatcher over the chat state service (CAN-5996).
-// Not composed into the shared registries: the daemon and the web core do
-// not serve it.
+// Served by the desktop dispatcher and daemon chat host, outside the web registry.
 export const CORE_CHAT_VISUAL_STAGE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.chat.visual.stage': defineCanopyInstruction({
@@ -197,6 +195,9 @@ export const CORE_CHAT_VISUAL_STAGE_INSTRUCTION_DEFINITIONS =
       requiredGrants: [CORE_CHAT_VISUAL_STAGE_GRANTS.write],
       params: CoreChatVisualStageParamsSchema,
       result: CoreChatVisualStageResultSchema,
-      error: keyedOperationErrorSchema(['core.chat.visual.stage.unavailable']),
+      error: keyedOperationErrorSchema([
+        'core.chat.scopeReadOnly',
+        'core.chat.visual.stage.unavailable',
+      ]),
     }),
   });

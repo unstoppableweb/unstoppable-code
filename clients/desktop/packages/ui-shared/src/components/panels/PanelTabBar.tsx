@@ -27,6 +27,7 @@ import { SIDEBAR_INDICATOR_COLORS } from '../../lib/operational-status-colors';
 import { useHorizontalOverflowScroll } from '../../lib/useHorizontalOverflowScroll';
 import type { PanelDropEdge, PanelTabModel } from '../../panels/registry-types';
 import { AgentStateGlyph } from '../AgentStateGlyph';
+import { Dot } from '../../primitives/Badge';
 import { HoverCard } from '../../primitives/HoverCard';
 import { ThinkingSpinner } from '../../primitives/ThinkingSpinner';
 import { Tooltip } from '../../primitives/Tooltip';
@@ -36,7 +37,7 @@ import {
   PanelTabEdgeHints,
   useHiddenBusyTabs,
 } from './PanelTabEdgeHints';
-import { PanelTabListButton, useInPanelTabList } from './PanelTabListButton';
+import { PanelTabListButton } from './PanelTabListButton';
 import { usePanelTabStripState } from './usePanelTabStripState';
 import {
   clearPanelTabDrag,
@@ -186,8 +187,6 @@ export interface PanelTabBarProps {
   renderTabTrailing?: (tab: PanelTabModel) => ReactNode;
   /** Spoken status for icon-only tabs whose explicit title masks descendants. */
   renderTabAccessibleStatus?: (tab: PanelTabModel) => ReactNode;
-  /** Persistent attention remains visible when a fill tab shrinks to its icon. */
-  renderTabAttention?: (tab: PanelTabModel) => ReactNode;
   /**
    * Optional plain-string title resolver used for the native hover tooltip
    * and the close button's accessible name. Apps provide it so those strings
@@ -262,36 +261,83 @@ export function usePanelTabStyle(): PanelTabStyle {
   return useContext(PanelTabStyleContext);
 }
 
+const PanelTabPositionContext = createContext<number | null>(null);
+
+/**
+ * The 1-based place of the tab whose icon is rendering, counted across its
+ * strip (fill tabs, and their rows in the ⌄ list). `null` outside a fill
+ * tab's icon slot.
+ */
+export function usePanelTabPosition(): number | null {
+  return useContext(PanelTabPositionContext);
+}
+
+/**
+ * A tab's place in its strip, drawn in the icon slot in the title's own font
+ * and size, a step quieter (tertiary ink). Centered in a fixed 16px square
+ * that fits two digits at 13px, so the label never moves; the digits keep the
+ * font's own proportional widths.
+ */
+export function PanelTabNumber({
+  position,
+}: {
+  readonly position: number;
+}): JSX.Element {
+  return (
+    <span
+      className="inline-flex size-4 shrink-0 items-center justify-center leading-none fg-tertiary"
+      data-testid="panel-tab-number"
+    >
+      {position}
+    </span>
+  );
+}
+
 /**
  * A chat tab's glyph in a fill tab bar: while the chat works, the accent
  * spinner, marked busy so the bar withholds its close button; otherwise the
- * chat icon. The icon carries no state: fill tabs show unread, plan review and
- * approval on their right. Desktop and web chat tabs both draw it, so a
+ * tab's number. Unread lives here too, on the tab's left: an idle unread tab
+ * swaps its number for the blue dot (a running tab keeps its accent spinner).
+ * Every other chat state (question, plan review, approval) takes this slot as
+ * well, drawn by the host. The ⌄ list draws the same glyph in its rows'
+ * leading slot. Desktop and web chat tabs both draw it, so a
  * crowded row reads the same on each. Extra props (unread hooks, test ids)
  * land on the wrapper.
  */
+/**
+ * A chat tab's needs-input mark in its leading slot: the orange attention dot
+ * the sidebar row uses, for a question, a plan waiting for review or a tool
+ * approval (a fill tab; classic tabs keep their own glyphs).
+ * Desktop and web chat tabs both draw it. Extra props (unread hooks, test ids)
+ * land on the wrapper; the dot centers in the 14px icon slot.
+ */
+export function PanelChatTabAttentionGlyph({
+  label,
+  ...props
+}: {
+  readonly label: string;
+} & HTMLAttributes<HTMLSpanElement>): JSX.Element {
+  return (
+    <span
+      className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center"
+      {...props}
+      // The state's name wins over a host's unread title on the wrapper.
+      title={label}
+    >
+      <Dot tone="attention" label={label} />
+    </span>
+  );
+}
+
 export function PanelFillChatTabGlyph({
   busy,
+  unread = false,
   ...props
 }: {
   readonly busy: boolean;
+  readonly unread?: boolean;
 } & HTMLAttributes<HTMLSpanElement>): JSX.Element {
-  const inList = useInPanelTabList();
-  if (busy && inList) {
-    // In the ⌄ list the row keeps its chat icon; the spinner goes to the
-    // row's right-hand status slot (panels.css places it), still marked busy.
-    return (
-      <span className="inline-flex shrink-0 items-center" {...props}>
-        <ChatIcon size="sm" className="shrink-0" />
-        <span
-          className="canopy-panel-tab-list-busy"
-          {...{ [PANEL_TAB_BUSY_ATTRIBUTE]: 'true' }}
-        >
-          <ThinkingSpinner sizePx={10} tone="accent" className="shrink-0" />
-        </span>
-      </span>
-    );
-  }
+  const position = usePanelTabPosition();
   if (busy) {
     return (
       <span
@@ -306,15 +352,34 @@ export function PanelFillChatTabGlyph({
           sizePx={10}
           // The accent, as the sidebar's running worktree spinner uses: the
           // same "agent working here" signal in the theme's own colour.
+          // Unread waits for the turn to end, when the blue dot takes over.
           tone="accent"
+          // Lifted onto the tab number's center in panels.css.
           className="shrink-0"
         />
       </span>
     );
   }
+  if (unread) {
+    // The dot centers in the 14px icon slot, so the label never moves.
+    return (
+      <span
+        className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center"
+        {...props}
+      >
+        <Dot tone="unread" />
+      </span>
+    );
+  }
   return (
     <span className="inline-flex shrink-0 items-center" {...props}>
-      <ChatIcon size="sm" className="shrink-0" />
+      {position === null ? (
+        // Outside a tab bar (e.g. the Settings window preview) there is no
+        // place in a strip to show, so the chat icon stands in.
+        <ChatIcon size="sm" className="shrink-0" />
+      ) : (
+        <PanelTabNumber position={position} />
+      )}
     </span>
   );
 }
@@ -363,8 +428,8 @@ export function PanelChatTabBackgroundGlyph({
  * sidebar row's question glyph in the same needs-input orange, so the tab
  * that holds the question reads like the row that reported it. Hosts decide
  * whether a question waits (desktop: an unanswered pending question; web: an
- * unanswered summary entry) and place it: a classic tab's leading slot, a
- * fill tab's right side. The glyph takes the compact 14px icon tier, which
+ * unanswered summary entry). Classic tabs draw it in their leading slot; fill
+ * tabs show the orange needs-input dot instead. The glyph takes the compact 14px icon tier, which
  * fills the tab's icon slot and matches the close button it sits beside.
  */
 export function PanelChatTabQuestionMarker({
@@ -548,7 +613,6 @@ function PanelTabBarComponent({
   renderTabLabel,
   renderTabTrailing,
   renderTabAccessibleStatus,
-  renderTabAttention,
   getTabTitle,
   isTabTitlePrivate,
   renderTabTooltip,
@@ -1066,12 +1130,14 @@ function PanelTabBarComponent({
       customTooltip,
       hoverCard,
       tabIsPinned,
+      position,
     }: {
       icon: ReactNode;
       title: string;
       customTooltip: ReactNode;
       hoverCard: ReactNode;
       tabIsPinned: boolean;
+      position: number;
     },
   ): JSX.Element => {
     const trailing = renderTabTrailing ? (
@@ -1087,7 +1153,9 @@ function PanelTabBarComponent({
         <>
           <span className="canopy-panel-tab-main">
             <span className="canopy-panel-tab-icon" aria-hidden="true">
-              {icon ?? <PinGlyph />}
+              <PanelTabPositionContext.Provider value={position}>
+                {icon ?? <PinGlyph />}
+              </PanelTabPositionContext.Provider>
             </span>
           </span>
           {trailing}
@@ -1131,7 +1199,9 @@ function PanelTabBarComponent({
       <span className="canopy-panel-tab-main">
         {icon ? (
           <span className="canopy-panel-tab-icon" aria-hidden="true">
-            {icon}
+            <PanelTabPositionContext.Provider value={position}>
+              {icon}
+            </PanelTabPositionContext.Provider>
           </span>
         ) : null}
         {/* Label, trailing content, and close button share one wrapper: it
@@ -1325,11 +1395,6 @@ function PanelTabBarComponent({
           handleTabDragEnd();
         }}
       >
-        {fill && renderTabAttention ? (
-          <span className="canopy-panel-tab-attention">
-            {renderTabAttention(tab)}
-          </span>
-        ) : null}
         {tabIsPinned && privateTitle ? (
           <span className={`sr-only ${REPLAY_MASK_CLASS}`} id={titleId}>
             {title}
@@ -1347,6 +1412,7 @@ function PanelTabBarComponent({
             customTooltip,
             hoverCard,
             tabIsPinned,
+            position: fullIndex + 1,
           })
         ) : tabIsPinned ? (
           // Compact icon-only pinned tab; falls back to the pin glyph when the
@@ -1627,21 +1693,18 @@ function PanelTabBarComponent({
             }}
             onCloseTab={onCloseTab}
             {...(canCloseTab ? { canCloseTab } : {})}
-            renderIcon={(tab): ReactNode => (
-              // Drawn as the strip draws it, in the same style.
+            renderIcon={(tab, position): ReactNode => (
+              // Drawn as the strip draws it: the same style and number.
               <PanelTabStyleProvider value={tabStyle}>
-                {renderTabIcon?.(tab) ?? null}
+                <PanelTabPositionContext.Provider value={position}>
+                  {renderTabIcon?.(tab) ?? null}
+                </PanelTabPositionContext.Provider>
               </PanelTabStyleProvider>
             )}
             renderLabel={(tab): ReactNode =>
               renderTabLabel ? renderTabLabel(tab) : tab.title
             }
-            renderTrailing={(tab): ReactNode => (
-              <>
-                {fill ? renderTabAttention?.(tab) : null}
-                {renderTabTrailing?.(tab)}
-              </>
-            )}
+            renderTrailing={(tab): ReactNode => renderTabTrailing?.(tab)}
             getTitle={(tab): string => getTabTitle?.(tab) ?? tab.title}
             {...(isTabTitlePrivate
               ? { isTitlePrivate: isTabTitlePrivate }

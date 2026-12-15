@@ -39,11 +39,14 @@ export {
   matchesUsageMetricsRequest,
 } from './usage-metrics';
 export {
+  bucketEntries,
   computeCountsTimeseries,
   computeDistributionTimeseries,
   computeMetricsView,
   computeTabSummary,
   toDelegationStatisticsEvent,
+  type AuditTimeBucketGranularity,
+  type AuditTimeBucketRange,
   type DelegationStatisticsEvent,
   type StatisticsEvent,
 } from './usage-tab-aggregation';

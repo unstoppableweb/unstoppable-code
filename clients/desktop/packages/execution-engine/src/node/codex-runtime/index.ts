@@ -1,7 +1,7 @@
 export * from './canonical-state';
 export * from './approval-thread-id';
 export * from './background-work-registry';
-export * from './capability-types';
+export type * from './capability-types';
 export * from './capability-store';
 export * from './capability-root';
 export * from './capability-fingerprint';
@@ -37,6 +37,9 @@ export {
   isCodexSharedRestartPeerError,
   isCodexThreadClosingError,
   isCodexThreadWriterConflictError,
+  parseAccountUpdateReason,
+  parsePlanType,
+  parseSpendControlUnit,
   type CodexWriterHandoffOutcome,
 } from './connection';
 

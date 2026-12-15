@@ -43,13 +43,13 @@ import {
 import type {
   ChatTabPluginSelections,
   PluginSelectionTombstones,
-} from '../types';
+} from '@canopy/protocol/plugins/selections';
 import {
   CODE_REVIEW_CHAT_PROJECT_ID,
+  isBotProjectId,
   PIPELINE_EDITOR_PROJECT_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
-} from '../types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+} from '@canopy/protocol/chat-targets';
 import type {
   AccountMcpConnection,
   McpHttpAuthPreference,

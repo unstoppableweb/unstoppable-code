@@ -8,8 +8,21 @@ import {
   sep,
 } from 'node:path';
 import { resolveBuildStoragePaths } from '@canopy/core-runtime/node/secure-data-dir';
-import canopyBrand from '../../../../brands/canopy/brand.json';
-import unstoppableCodeBrand from '../../../../brands/unstoppable-code/brand.json';
+// Named imports so bundlers keep only the two keys read below, not the whole
+// brand.json files.
+import {
+  id as canopyBrandId,
+  storage as canopyBrandStorage,
+} from '../../../../brands/canopy/brand.json';
+import {
+  id as unstoppableCodeBrandId,
+  storage as unstoppableCodeBrandStorage,
+} from '../../../../brands/unstoppable-code/brand.json';
+
+const sandboxBrands = [
+  { id: canopyBrandId, storage: canopyBrandStorage },
+  { id: unstoppableCodeBrandId, storage: unstoppableCodeBrandStorage },
+];
 
 export function nativeBrowserPartitionsDir(sessionDataDir: string): string {
   return resolve(sessionDataDir, 'Partitions');
@@ -104,7 +117,7 @@ export function sandboxHomeCredentialLocations(homeDir: string): string[] {
   const builds = ['stable', 'internal', 'rc', 'dev'] as const;
   return [
     ...homeCredentialLocations.map((location) => join(homeDir, location)),
-    ...[canopyBrand, unstoppableCodeBrand].flatMap((brand) => [
+    ...sandboxBrands.flatMap((brand) => [
       ...builds.map(
         (build) =>
           resolveBuildStoragePaths({

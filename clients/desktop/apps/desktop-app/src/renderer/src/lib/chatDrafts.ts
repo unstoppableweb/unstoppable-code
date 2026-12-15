@@ -1,5 +1,6 @@
 import type { Descendant } from 'slate';
 import { useChatStore, type WorktreeChatState } from '@/stores/chatStore';
+import { retireDraftAttachmentsForTab } from './draftAttachmentStaging';
 
 /**
  * Asks the composer showing `detail.tabId` to empty itself, as Discard in an
@@ -9,6 +10,7 @@ export const DISCARD_CHAT_DRAFT_EVENT = 'canopy:discard-chat-draft';
 
 /** Drops a chat tab's unsent draft: the saved copy and the composer's text. */
 export function discardChatDraft(tabId: string): void {
+  retireDraftAttachmentsForTab(tabId);
   useChatStore.getState().clearTabDraft(tabId);
   document.dispatchEvent(
     new CustomEvent(DISCARD_CHAT_DRAFT_EVENT, { detail: { tabId } }),

@@ -1575,7 +1575,7 @@ export async function runCursorTurn(
       await noticeTail;
       abort.signal.throwIfAborted();
       if (pendingHttp() || toolOutcomeUnconfirmed || !toolsSettled()) {
-        return result({
+        return await result({
           sessionId,
           isError: true,
           cancelled: false,
@@ -1602,7 +1602,7 @@ export async function runCursorTurn(
     }
     if (response.stopReason === 'end_turn') admitPrompt();
     if (integrity.failure)
-      return result({
+      return await result({
         sessionId,
         isError: true,
         cancelled: false,
@@ -1633,7 +1633,7 @@ export async function runCursorTurn(
       Boolean(inheritedContext) &&
       (response.stopReason === 'end_turn' || truncated) &&
       !terminalError;
-    return result({
+    return await result({
       sessionId,
       isError:
         response.stopReason === 'refusal' ||
@@ -1659,7 +1659,7 @@ export async function runCursorTurn(
     });
   } catch (error) {
     if (integrity.failure)
-      return result({
+      return await result({
         sessionId,
         isError: true,
         cancelled: false,
@@ -1681,7 +1681,7 @@ export async function runCursorTurn(
       !cancelled && request.resumeInterruptedChat
         ? outcomeWarning(hasOutstandingDispatch())
         : undefined;
-    return result({
+    return await result({
       ...(error instanceof AcpClientError &&
       !cancelled &&
       childFailure === undefined &&

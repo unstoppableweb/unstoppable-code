@@ -16,7 +16,8 @@
 
 import { runHelperThroughWorker } from '../helper-runs/helper-runs';
 import { lstat, readFile, realpath } from 'node:fs/promises';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { createRequire } from 'node:module';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { type ThinkingLevel } from '@canopy/desktop-shared/types';
 import type {
   PrDiffSnapshot,
@@ -62,14 +63,19 @@ import {
 import { resolveWorktreeCwd } from './resolve-worktree';
 import { isMultiRepoWorkspace } from './workspace-registry';
 import { resolveEffectiveBaseBranchForRepo } from './worktree-base-branches';
-import {
-  buildSplitPlannerSystemPrompt,
-  buildSplitPlannerUserPrompt,
-  buildSplitPlanStructuralRetryAddendum,
-  buildSplitPlanValidationRetryAddendum,
-  SPLIT_PLAN_JSON_SCHEMA,
-  type SplitPlannerRepoContext,
-} from './pr-split-planner-prompt';
+import type * as PrSplitPlannerPromptModule from './pr-split-planner-prompt';
+import type { SplitPlannerRepoContext } from './pr-split-planner-prompt';
+
+/**
+ * The planner's prompt text and JSON schema: a stateless leaf with only type
+ * imports, built as its own file (electron.vite.config.ts) and loaded on the
+ * first plan, so it stays out of Electron main's bundle.
+ */
+function plannerPrompt(): typeof PrSplitPlannerPromptModule {
+  return createRequire(__filename)(
+    join(__dirname, 'pr-split-planner-prompt'),
+  ) as typeof PrSplitPlannerPromptModule;
+}
 import { guardBotEntry } from '../bots/bot-entry-guard';
 
 export interface PlanPrSplitOptions {
@@ -325,7 +331,7 @@ async function runPlannerQuery(
         systemPrompt: '',
         userMessage: '',
         combinedPrompt,
-        schema: SPLIT_PLAN_JSON_SCHEMA,
+        schema: plannerPrompt().SPLIT_PLAN_JSON_SCHEMA,
         thinkingLevel: args.thinkingLevel,
         workspaceId: args.projectId,
         localMemoryEnabled: await readLocalMemoryEnabledPreference(),
@@ -353,7 +359,7 @@ async function runPlannerQuery(
       maxTurns: MAX_PLANNER_TURNS,
       systemPrompt: args.systemPrompt,
       userMessage: args.userMessage,
-      schema: SPLIT_PLAN_JSON_SCHEMA,
+      schema: plannerPrompt().SPLIT_PLAN_JSON_SCHEMA,
       thinkingLevel: args.thinkingLevel,
       workspaceId: args.projectId,
       localMemoryEnabled: await readLocalMemoryEnabledPreference(),
@@ -600,6 +606,12 @@ async function runPlanningLoop(
   args: ObservedPlanningLoopArgs,
 ): Promise<{ response: SplitPrPlanResponse; usage: HelperUsage }> {
   const { inputs } = args;
+  const {
+    buildSplitPlannerSystemPrompt,
+    buildSplitPlannerUserPrompt,
+    buildSplitPlanStructuralRetryAddendum,
+    buildSplitPlanValidationRetryAddendum,
+  } = plannerPrompt();
   const systemPrompt = buildSplitPlannerSystemPrompt();
   const baseUserPrompt = buildSplitPlannerUserPrompt({
     pr: {

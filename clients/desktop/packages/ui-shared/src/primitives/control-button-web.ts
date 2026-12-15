@@ -10,7 +10,7 @@ export const WEB_CONTROL_RECIPES = {
   'project-destination': `${projectDestination} hover:bg-subtle`,
   'project-destination-unavailable': projectDestination,
   'cloud-repository-account':
-    'focus-ring flex w-full items-center gap-3 px-3 py-2 text-left transition-colors aria-pressed:bg-accent-subtle aria-[pressed=false]:hover:bg-secondary/30',
+    'focus-ring flex w-full items-center gap-3 px-3 py-2 text-left transition-colors aria-pressed:bg-accent-subtle aria-[pressed=false]:hover:bg-subtle',
   'share-lander-primary': SHARE_LANDER_BUTTON_CLASS_NAME,
   'share-lander-secondary': SHARE_LANDER_SECONDARY_BUTTON_CLASS_NAME,
   'marketing-prompt': 'focus-ring',

@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, type JSX } from 'react';
+import type { VoiceChatTarget } from '@canopy/protocol/canopy-core';
 import { ChatReadAloudAction } from '@canopy/ui-shared/components';
 import { stripOpaqueAgentCitationMarkers } from '@canopy/ui-shared/lib';
 import {
@@ -20,6 +21,7 @@ export function TurnReadAloudAction({
   readKey,
   memberKeys,
   text,
+  chat,
 }: {
   /** Identifies the reply, unique across chats (its turn's user message id). */
   readonly readKey: string;
@@ -34,6 +36,8 @@ export function TurnReadAloudAction({
    * Markdown, each sanitized and read as it would be on its own.
    */
   readonly text: string | readonly string[];
+  /** The reply's chat, whose work owner pays for a paid voice. */
+  readonly chat?: VoiceChatTarget;
 }): JSX.Element | null {
   const voice = useVoiceFeatures();
   const key = useReadAloudMemberKey(voice, memberKeys ?? [], readKey);
@@ -45,8 +49,9 @@ export function TurnReadAloudAction({
       typeof text === 'string'
         ? stripOpaqueAgentCitationMarkers(text)
         : text.map(stripOpaqueAgentCitationMarkers),
+      chat ? { chat } : undefined,
     );
-  }, [voice, key, text]);
+  }, [voice, key, text, chat]);
   const empty =
     typeof text === 'string'
       ? text.trim() === ''

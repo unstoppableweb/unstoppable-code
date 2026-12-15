@@ -1,4 +1,6 @@
 import type { ChatTabPluginSelections } from '@canopy/protocol/plugins/selections';
+import { ownedMcpScopeFills } from '@canopy/protocol/canopy-core';
+import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
 import {
   CloudProjectBindingSchema,
   type CloudProjectBinding,
@@ -27,6 +29,7 @@ import {
 } from './workspace-owner-normalization';
 import { normalizeWorkspaceDetachedOwner } from './workspace-detached-owner';
 import { normalizePluginSelectionTombstones } from './plugin-selection-tombstones';
+import { recordedWorktreeCheckoutRoot } from './worktree-checkout-location';
 import type {
   ChatHookAction,
   CommandHookAction,
@@ -207,6 +210,38 @@ export function normalizeCoworkSettings(
   return settings;
 }
 
+/** The "All projects" scope a workspace is in, from its owner (CAN-7661). */
+export function mcpScopeKeyForOwner(
+  owner: WorkspaceConfigFile['owner'],
+): string {
+  return serializeWorkspaceContext(
+    owner
+      ? { kind: 'organization', organizationId: owner.organizationId }
+      : { kind: 'personal' },
+  );
+}
+
+/**
+ * A config's default selections and "All projects" fills as `scopeKey` allows
+ * them ({@link ownedMcpScopeFills}). The manifest read applies it, and the
+ * write to what it saves, so an owner change counts as a defaults change.
+ */
+export function ownedPluginDefaults(
+  defaultPluginSelections: ChatTabPluginSelections | undefined,
+  storedFills: unknown,
+  scopeKey: string | null,
+): Pick<WorkspaceConfigFile, 'defaultPluginSelections' | 'mcpScopeFills'> {
+  const current = defaultPluginSelections?.mcpServerRefs ?? [];
+  const { refs, fills } = ownedMcpScopeFills(current, storedFills, scopeKey);
+  return {
+    defaultPluginSelections:
+      defaultPluginSelections === undefined || refs === current
+        ? defaultPluginSelections
+        : { ...defaultPluginSelections, mcpServerRefs: [...refs] },
+    mcpScopeFills: fills,
+  };
+}
+
 function isStandaloneProjectPreset(
   value: unknown,
 ): value is StandaloneProjectPreset {
@@ -300,6 +335,8 @@ export function createWorkspaceConfigNormalizer(
       const parsed: RawWorkspaceConfigFile = manifest.document;
       {
         const type = normalizeWorkspaceType(parsed);
+        const owner = normalizeWorkspaceOwner(parsed.owner);
+        const ownerMalformed = parsed.owner !== undefined && !owner;
         const config: WorkspaceConfigFile = {
           ...(typeof parsed.privateMemory === 'boolean'
             ? { privateMemory: parsed.privateMemory }
@@ -334,14 +371,21 @@ export function createWorkspaceConfigNormalizer(
               : typeof parsed.folderPath === 'string'
                 ? parsed.folderPath
                 : undefined,
+          worktreeCheckoutRoot:
+            type === 'cowork'
+              ? undefined
+              : recordedWorktreeCheckoutRoot(manifest.document),
           cowork:
             type === 'cowork'
               ? normalizeCoworkSettings(parsed.cowork)
               : undefined,
-          defaultPluginSelections:
+          ...ownedPluginDefaults(
             parsed.defaultPluginSelections === undefined
               ? undefined
               : normalizePluginSelections(parsed.defaultPluginSelections),
+            parsed.mcpScopeFills,
+            ownerMalformed ? null : mcpScopeKeyForOwner(owner),
+          ),
           sharedTemplatePublicationKey:
             typeof parsed.sharedTemplatePublicationKey === 'string' &&
             /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
@@ -396,7 +440,7 @@ export function createWorkspaceConfigNormalizer(
               : type === 'multi-repo' && parsed.temporary === true
                 ? undefined
                 : true,
-          owner: normalizeWorkspaceOwner(parsed.owner),
+          owner,
           detachedOwner: normalizeWorkspaceDetachedOwner(parsed.detachedOwner),
           ownershipTransfer: normalizeWorkspaceOwnershipTransfer(
             parsed.ownershipTransfer,
@@ -446,8 +490,7 @@ export function createWorkspaceConfigNormalizer(
         return {
           config,
           authority: 'ok',
-          ownerMalformed:
-            parsed.owner !== undefined && config.owner === undefined,
+          ownerMalformed,
           memoryMalformed:
             (parsed.privateMemory !== undefined &&
               typeof parsed.privateMemory !== 'boolean') ||

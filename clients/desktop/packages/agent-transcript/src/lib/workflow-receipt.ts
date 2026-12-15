@@ -1,3 +1,6 @@
+/** A workflow run's id: `wf_` and a bounded token, never a path. */
+export const WORKFLOW_RUN_ID_RE = /^wf_[A-Za-z0-9_-]{1,128}$/;
+
 export interface WorkflowReceipt {
   taskId?: string;
   runId?: string;

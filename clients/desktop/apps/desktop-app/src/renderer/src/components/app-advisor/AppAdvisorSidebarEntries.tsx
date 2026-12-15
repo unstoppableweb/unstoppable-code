@@ -59,6 +59,8 @@ import { WorkEntryRemovalConfirmDialog } from '@/components/standalone-chat/Work
 import { useWorkEntryRemovalConfirmation } from '@/components/sidebar/useWorkEntryRemovalConfirmation';
 import type { LegacyTask } from '@/components/bots/useLegacyTaskMigration';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
+import { useChatStore } from '@/stores/chatStore';
+import { workEntryAwaitsQuestion } from '@/lib/bots/question-waiting';
 import {
   useChatSidebarStore,
   type ChatSidebarWorktree,
@@ -235,8 +237,11 @@ function useEntryStatus(
 ): {
   working: boolean;
   unread: boolean;
+  questionWaiting: boolean;
 } {
   const key = `${entryKeyPrefix(botId)}${entry.id}`;
+  // A question asked from one of its chats (CAN-9517).
+  const questionWaiting = useChatStore((s) => workEntryAwaitsQuestion(s, key));
   const working = useChatSidebarStore(
     (s) =>
       s.worktrees[key]?.tabs.some((tab) => tab.status === 'streaming') === true,
@@ -248,7 +253,7 @@ function useEntryStatus(
       hasUnmirroredUnread(entry, mirror)
     );
   });
-  return { working, unread };
+  return { working, unread, questionWaiting };
 }
 
 const MIGRATE_ACTION = {
@@ -270,7 +275,7 @@ function AppAdvisorSidebarEntryRow({
   archiveOnHover: boolean;
   onMigrate?: (task: LegacyTask) => void;
 }): JSX.Element {
-  const { working, unread } = useEntryStatus(botId, entry);
+  const { working, unread, questionWaiting } = useEntryStatus(botId, entry);
   const rowTestId = `sidebar-app-advisor-entry-${entry.id}`;
   const workspaceId = projectIdForBotId(botId);
   // Archive is offered on the Orchestrator's chats only; a custom Bot's
@@ -327,6 +332,7 @@ function AppAdvisorSidebarEntryRow({
         status={entry.status === 'done' ? 'done' : 'active'}
         selected={selected}
         working={working}
+        hasPendingQuestion={questionWaiting}
         hasUnread={!selected && unread}
         pinnedToTop={entry.pinned === true}
         removing={busy}

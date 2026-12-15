@@ -6,6 +6,16 @@ import {
   type ChatSearchQueryResponse,
   type ChatSearchScopeHint,
 } from '@canopy/desktop-shared/types';
+import { isValidId } from '@canopy/core-runtime/node/identifiers';
+import { CORE_SEARCH_SOURCES } from '@canopy/protocol/canopy-core';
+import {
+  daemonPaletteQuery,
+  daemonSearchCatalog,
+  selectDaemonSearchRoute,
+} from '../canopy-runtime/daemon-search-route';
+import { normalizeQueryRequest } from '../chat-search/query';
+import { readChatWorkspaceType } from '../canopy-runtime/daemon-chat-archive-route';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { getChatSearchService } from '../chat-search/service';
 import { addTrackedPlansWriteListener } from '../lib/plan-persistence';
 import { getWorkspaceScopingContext } from '../lib/workspace-context-service';
@@ -17,7 +27,7 @@ function linkedPersonalWorkspaceIds(
 ): string[] {
   if (!Array.isArray(scope?.linkedPersonalWorkspaceIds)) return [];
   return scope.linkedPersonalWorkspaceIds
-    .filter((id): id is string => typeof id === 'string' && id.length > 0)
+    .filter((id): id is string => isValidId(id) && id.length <= 512)
     .slice(0, 2_000);
 }
 
@@ -28,6 +38,14 @@ function isValidChatId(id: unknown): id is string {
   } catch {
     return false;
   }
+}
+
+function searchScope(context: ReturnType<typeof getWorkspaceScopingContext>): {
+  organizationId?: string;
+} {
+  return context?.kind === 'organization'
+    ? { organizationId: context.organizationId }
+    : {};
 }
 
 /** The chats a catalog request asks for, or undefined for the newest page. */
@@ -58,29 +76,88 @@ export function registerChatSearchHandlers(): void {
     IPC_CHANNELS.chatSearchCatalog,
     async (_event, scope) => {
       const service = getChatSearchService();
-      // Deliberately not awaited: the first palette open returns the current
-      // catalog immediately while the disk walk yields between source files.
       service.ensureInitialScan();
+      const context = getWorkspaceScopingContext();
+      const linked = linkedPersonalWorkspaceIds(scope);
+      const chatIds = requestedChatIds(scope);
+      const entries = await service.getCatalogScoped(
+        context,
+        undefined,
+        linked,
+        chatIds,
+      );
+      // The newest page spans all domains. Keep it on the complete index.
+      // An ID lookup can also include Bot, Cowork, plan and container rows.
+      if (!chatIds?.length || selectDaemonSearchRoute() !== 'daemon')
+        return { entries };
+      const local: ChatSearchCatalogResponse['entries'] = [];
+      const types = new Map<string, unknown>();
+      for (const row of entries) {
+        if (
+          (row.source !== 'live' && row.source !== 'worktree-archive') ||
+          isBotProjectId(row.projectId)
+        ) {
+          local.push(row);
+          continue;
+        }
+        if (!isValidId(row.projectId)) continue;
+        if (!types.has(row.projectId))
+          types.set(row.projectId, await readChatWorkspaceType(row.projectId));
+        if (types.get(row.projectId) === 'cowork') local.push(row);
+      }
+      const result = await daemonSearchCatalog({
+        scope: searchScope(context),
+        linkedPersonalWorkspaceIds: linked,
+        chatIds,
+      });
+      const merged = new Map(
+        [...local, ...result.entries].map((row) => [row.docId, row]),
+      );
       return {
-        entries: await service.getCatalogScoped(
-          getWorkspaceScopingContext(),
-          undefined,
-          linkedPersonalWorkspaceIds(scope),
-          requestedChatIds(scope),
-        ),
+        entries: [...merged.values()]
+          .sort((a, b) => b.updatedAt - a.updatedAt)
+          .slice(0, 2000),
       };
     },
   );
 
   registerIpcHandler<[ChatSearchQueryRequest], ChatSearchQueryResponse>(
     IPC_CHANNELS.chatSearchQuery,
-    async (_event, request) => ({
-      results: await getChatSearchService().queryResponsive(
-        request,
-        getWorkspaceScopingContext(),
-        linkedPersonalWorkspaceIds(request),
-      ),
-    }),
+    async (_event, request) => {
+      const { projectId } = request;
+      const linked = linkedPersonalWorkspaceIds(request);
+      const context = getWorkspaceScopingContext();
+      const selected =
+        projectId !== undefined && selectDaemonSearchRoute() === 'daemon';
+      if (selected) validateId(projectId, 'project ID');
+      const type =
+        selected && !isBotProjectId(projectId)
+          ? await readChatWorkspaceType(projectId)
+          : undefined;
+      if (type === 'single-repo' || type === 'multi-repo') {
+        const normalized = normalizeQueryRequest(request);
+        if (!normalized || request.query.length > 4096) return { results: [] };
+        const reply = await daemonPaletteQuery({
+          query: request.query,
+          limit: normalized.limit,
+          cursor: null,
+          sources: [...CORE_SEARCH_SOURCES],
+          scope: {
+            ...searchScope(context),
+            ...(projectId ? { workspaceId: projectId } : {}),
+          },
+          palette: { linkedPersonalWorkspaceIds: linked },
+        });
+        return { results: reply.results ?? [] };
+      }
+      return {
+        results: await getChatSearchService().queryResponsive(
+          request,
+          context,
+          linked,
+        ),
+      };
+    },
   );
 
   // Tracked plans reach the index through the persistence write hook rather

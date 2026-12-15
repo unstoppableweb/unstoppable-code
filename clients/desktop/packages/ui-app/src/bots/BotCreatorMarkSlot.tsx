@@ -1,7 +1,11 @@
 'use client';
 
 import { useState, type JSX } from 'react';
-import { BotCreatorMark, useBotIdentity } from '@canopy/ui-shared';
+import {
+  BotCreatorMark,
+  useBotIdentity,
+  type BotIdentity,
+} from '@canopy/ui-shared';
 import { BOT_CREATOR_COPY } from './bots-copy';
 import { useBotMonitoring } from './bot-monitors-context';
 
@@ -14,6 +18,20 @@ export interface BotCreatorMarkSlotProps {
   /** Opens the Bot's Primary chat. */
   readonly onOpenBot: (botId: string) => void;
   readonly testIdSuffix?: string;
+}
+
+/**
+ * The Bot a creator mark names, or `null` when the mark renders nothing: no
+ * creator, a Bot the directory cannot name (deleted or unknown), or an
+ * archived Bot, whose monitors ended with the archive. A host that must know
+ * whether the mark will render (a row reserving room for it, CAN-10133)
+ * reads the same rule here.
+ */
+export function useLiveCreatorBot(
+  creatorBotId: string | undefined,
+): BotIdentity | null {
+  const named = useBotIdentity(creatorBotId);
+  return named?.live ? named : null;
 }
 
 /**
@@ -30,9 +48,7 @@ export function BotCreatorMarkSlot({
   onOpenBot,
   testIdSuffix,
 }: BotCreatorMarkSlotProps): JSX.Element | null {
-  const named = useBotIdentity(creatorBotId);
-  // An archived Bot shows no mark: its monitors ended with the archive.
-  const identity = named?.live ? named : null;
+  const identity = useLiveCreatorBot(creatorBotId);
   const { monitoring, store } = useBotMonitoring(
     identity ? { botId: identity.botId, projectId, taskId } : null,
   );

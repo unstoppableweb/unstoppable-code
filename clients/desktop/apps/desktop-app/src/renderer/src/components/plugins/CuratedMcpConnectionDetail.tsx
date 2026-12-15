@@ -43,7 +43,8 @@ import {
   ErrorBanner,
   Notice,
 } from '@canopy/ui-shared/components';
-import { McpWorkspaceDefaultsSection } from '@canopy/ui-app';
+import { McpAccountProjectsSection } from '@canopy/ui-app';
+import { hasMcpServerRef } from '@canopy/ui-app/capability';
 import {
   MCP_SHARED_ACROSS_HARNESSES,
   MCP_WORKSPACE_SETTINGS_HINT,
@@ -99,9 +100,9 @@ import {
   stockCuratedServerData,
 } from './curatedStockServer';
 import {
-  addMcpAccountToWorkspaceDefaults,
-  removeMcpServerFromWorkspaceDefaults,
-  useMcpWorkspaceDefaultChoices,
+  useDesktopMcpAccountProjectsScope,
+  useMcpAccountProjectInputs,
+  useOtherAccountConfigIds,
 } from '@/lib/workspaceDefaultMcp';
 import { PluginHarnessStatus } from './PluginHarnessStatus';
 import {
@@ -215,6 +216,10 @@ interface AccountSetupRequest {
 }
 
 const SIGN_IN_TO_CONNECT = 'Log in to connect account servers.';
+
+const NO_OTHER_ACCOUNTS: readonly string[] = [];
+
+/** Each project saves at the revision it was read at (CAN-8553). */
 const REPLACE_DEVICE_FAILED =
   "Connected to your account, but couldn't remove the copy on this desktop. Try again.";
 
@@ -1470,11 +1475,33 @@ function AppMcpConnectionDetail({
         : null,
     [configId, serverId],
   );
-  const workspaceChoices = useMcpWorkspaceDefaultChoices(selectionRef);
+  const projectInputs = useMcpAccountProjectInputs();
+  const otherAccountConfigIds = useOtherAccountConfigIds(selectionRef);
+  const accountConnectionId = accountConnection?.id ?? null;
+  const projectsTarget = useMemo(
+    () =>
+      selectionRef === null
+        ? null
+        : {
+            ref: selectionRef,
+            connectionId: accountConnectionId,
+            otherAccountConfigIds: otherAccountConfigIds ?? NO_OTHER_ACCOUNTS,
+          },
+    [accountConnectionId, otherAccountConfigIds, selectionRef],
+  );
+  // "All projects" only for a signed-in account connection (CAN-8553).
+  const projectsScope = useDesktopMcpAccountProjectsScope(
+    projectsTarget,
+    projectInputs,
+    accountConnectionId !== null && connected,
+  );
   const usable = !pending && (connected || noAuth);
   const showWorkspaces =
     selectionRef !== null &&
-    (usable || workspaceChoices.some((choice) => choice.enabled === true));
+    (usable ||
+      projectInputs.some((input) =>
+        hasMcpServerRef(input.defaults, selectionRef),
+      ));
   // Beside the provider route, the route heading already says this server
   // works with every supported harness, so the card keeps only what it adds.
   const skillsNote =
@@ -1738,24 +1765,19 @@ function AppMcpConnectionDetail({
                   pluginInstall={pluginInstall}
                 />
                 {showWorkspaces &&
-                  selectionRef &&
-                  (workspaceChoices.length > 0 ? (
-                    <McpWorkspaceDefaultsSection
-                      workspaces={workspaceChoices}
-                      // An account replaces the connector's other accounts
-                      // in the project (CAN-6229).
-                      onAdd={(workspaceId) =>
-                        addMcpAccountToWorkspaceDefaults(
-                          workspaceId,
-                          selectionRef,
-                        )
+                  projectsTarget &&
+                  (projectInputs.length > 0 ? (
+                    <McpAccountProjectsSection
+                      target={projectsTarget}
+                      projects={projectsScope.projects}
+                      scope={projectsScope.scope}
+                      scopeLabel={projectsScope.scopeLabel}
+                      // Adding replaces the other accounts: wait for them.
+                      loading={
+                        otherAccountConfigIds === null || projectsScope.loading
                       }
-                      onRemove={(workspaceId) =>
-                        removeMcpServerFromWorkspaceDefaults(
-                          workspaceId,
-                          selectionRef,
-                        )
-                      }
+                      writer={projectsScope.writer}
+                      onSaved={projectsScope.reload}
                       testId="mcp-browse-detail-projects"
                     />
                   ) : (

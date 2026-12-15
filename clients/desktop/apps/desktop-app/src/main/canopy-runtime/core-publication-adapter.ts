@@ -3,11 +3,13 @@ import {
   CanopyOperationError,
   canopyCancelledError,
   canopyUnavailableError,
+} from '@canopy/core-runtime/runtime/errors';
+import {
   type CanopyDispatcherHandlerMap,
   type CanopyDispatcherInstructionHandlerMap,
   type CanopyHandlerContext,
 } from '@canopy/core-runtime';
-import { KeyedOutcomes } from '@canopy/core-runtime/node/operations';
+import { KeyedOutcomes } from '@canopy/core-runtime/node/operations/keyed-outcomes';
 import {
   PUBLICATION_COMMENT_ERROR_CODES,
   PUBLICATION_SHARE_ERROR_CODES,

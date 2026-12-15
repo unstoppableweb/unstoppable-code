@@ -15,11 +15,14 @@ import { useOptionalCanopyClient } from '../CanopyClientProvider';
  * An agent's Slack tab (CAN-9847), as the settings dialog shows it.
  * `hidden`: no tab, because the host doesn't serve the terms or Slack isn't
  * enabled on the computer (and while the first read runs, so the tab never
- * appears only to vanish). `failed`: the read failed; Try again re-reads.
- * `unreadable`: the computer's block list can't be read.
+ * appears only to vanish). `notListening`: Slack is offered on the computer
+ * but it isn't listening, so the tab shows how to connect and no terms.
+ * `failed`: the read failed; Try again re-reads. `unreadable`: the
+ * computer's block list can't be read.
  */
 export type SlackInterestTermsView =
   | { readonly status: 'hidden' }
+  | { readonly status: 'notListening' }
   | { readonly status: 'failed' }
   | { readonly status: 'unreadable' }
   | {
@@ -100,6 +103,11 @@ export function useSlackInterestTerms(
           return;
         case 'failed':
           setView({ status: 'failed' });
+          return;
+        case 'off':
+          setView(
+            result.offered ? { status: 'notListening' } : { status: 'hidden' },
+          );
           return;
         default:
           setView({ status: 'hidden' });

@@ -27,16 +27,6 @@ const COST_HELPER_KINDS = [
   'pipeline_advisor',
   'other',
 ] as const;
-const COST_VIEW_UNAVAILABLE_REASONS = [
-  'no_scope',
-  'runtime_unavailable',
-] as const;
-const COST_ERROR_REASONS = [
-  'INVALID_INPUT',
-  'NOT_FOUND',
-  'SCOPE_SEALED',
-  'UNKNOWN',
-] as const;
 
 const id = z.string().min(1).max(512);
 const label = z.string().max(16_384);
@@ -346,11 +336,6 @@ export const CostRefreshReceiptSchema = z.strictObject({
   updatedAt: timestamp.nullable(),
   revision: count,
 });
-
-export const CostViewUnavailableReasonSchema = z.enum(
-  COST_VIEW_UNAVAILABLE_REASONS,
-);
-export const CostErrorReasonSchema = z.enum(COST_ERROR_REASONS);
 export const CostScopeGetResultSchema = CostScopeViewSchema;
 export const CostChatGetResultSchema = CostChatViewSchema;
 export const CostPipelineRunGetResultSchema = PipelineRunCostViewSchema;
@@ -359,4 +344,87 @@ export const CostIndexRefreshResultSchema = CostRefreshReceiptSchema;
 export const CostUpdatedEventSchema = z.strictObject({
   scopes: z.array(CostScopeRefSchema).readonly(),
   revision: count,
+});
+
+/*
+ * CAN-9905: the cost index's own operations on core-daemon, its only writer.
+ * Electron main calls them for the archive lifecycle, the audit retention
+ * guard and the panels' watched scopes; nothing here is a renderer call.
+ */
+
+/** One caller's watch of a scope, so the daemon refreshes it on screen. */
+export const CostScopeWatchParamsSchema = z.strictObject({
+  watcherId: id,
+  scope: CostScopeRefSchema,
+});
+export const CostScopeWatchResultSchema = z.strictObject({});
+
+/** Seal a live entry and keep its sealed copy as a container's cost. */
+export const CostScopeArchiveParamsSchema = z.strictObject({
+  projectId: id,
+  worktreeId: id,
+  containerId: id,
+});
+export const CostScopeArchiveResultSchema = z.strictObject({
+  captured: z.boolean(),
+});
+
+/** A live entry after its archive finished or rolled back. */
+export const CostEntryScopeParamsSchema = z.strictObject({
+  projectId: id,
+  worktreeId: id,
+});
+export const CostEntryScopeResultSchema = z.strictObject({});
+
+/** A container's retained cost back under its restored entry. */
+export const CostScopeRestoreParamsSchema = z.strictObject({
+  projectId: id,
+  containerId: id,
+  worktreeId: id,
+  incarnation: z.string().min(1).max(512),
+});
+export const CostScopeRestoreResultSchema = z.strictObject({
+  restored: z.boolean(),
+});
+
+/** Archived containers whose retained cost a list or disk-usage line reads. */
+export const CostRetainedGetParamsSchema = z.strictObject({
+  projectId: id,
+  containers: z
+    .array(
+      z.strictObject({
+        containerId: id,
+        incarnation: z.string().min(1).max(512),
+      }),
+    )
+    .max(4096)
+    .readonly(),
+});
+export const CostRetainedGetResultSchema = z.strictObject({
+  containers: z
+    .array(
+      z.strictObject({
+        containerId: id,
+        /** The sealed total; null when nothing was recorded or nothing is kept. */
+        observedCostUsd: amount.nullable(),
+        /** Bytes of the retained cost files the daemon keeps for it. */
+        bytes: count,
+      }),
+    )
+    .readonly(),
+});
+
+/** An audit day file retention wants to delete. */
+export const CostAuditDaySealParamsSchema = z.strictObject({
+  dayFilename: z.string().regex(/^\d{4}-\d{2}-\d{2}\.jsonl$/),
+});
+export const CostAuditDaySealResultSchema = z.strictObject({
+  /** The identity of the file the index consumed whole, or null. */
+  consumed: z
+    .strictObject({
+      size: count,
+      mtimeMs: z.number().finite().min(0),
+      ino: count.optional(),
+    })
+    .nullable(),
 });

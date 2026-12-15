@@ -41,6 +41,7 @@ import type { UnifiedPluginEntry } from '@canopy/ui-shared/lib/unified-plugin-en
 import { describeFiveFieldCron } from '@canopy/ui-shared/lib/cron-description';
 import type { ScheduledActivity } from '@canopy/desktop-shared/types';
 import { getAutomationTriggerLabel } from '@canopy/desktop-shared/lib/automations';
+import { usageWaitLabel } from '@canopy/desktop-shared/lib/automation-usage-wait';
 import type { SharedAutomationDetail } from '@canopy/protocol/automations';
 import {
   toCuratedAutomationInstallSource,
@@ -410,6 +411,10 @@ export function LocalAutomationLayoutDetail({
     });
   };
   const workflowSource = customizeWorkflowSource(entry);
+  // CAN-9815: the held occurrence's time is past; say why it waits.
+  const nextRun =
+    usageWaitLabel(activity) ??
+    (activity.enabled ? formatNextRun(activity.nextRunAt) : undefined);
   return (
     <>
       <AutomationReadDetail
@@ -454,9 +459,7 @@ export function LocalAutomationLayoutDetail({
             dataTestId="automation-detail-last-run-status"
           />
         }
-        {...(activity.enabled && formatNextRun(activity.nextRunAt)
-          ? { nextRun: formatNextRun(activity.nextRunAt) }
-          : {})}
+        {...(nextRun ? { nextRun } : {})}
         version={
           canUpdate ? (
             <DetailVersionUpdateFact

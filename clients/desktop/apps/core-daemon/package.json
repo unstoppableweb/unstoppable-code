@@ -15,6 +15,7 @@
     "@canopy/execution-engine": "workspace:*",
     "@canopy/memory-store": "workspace:*",
     "@canopy/plugin-interop": "workspace:*",
-    "@canopy/protocol": "workspace:*"
+    "@canopy/protocol": "workspace:*",
+    "launchdarkly-node-client-sdk": "^3.3.1"
   }
 }

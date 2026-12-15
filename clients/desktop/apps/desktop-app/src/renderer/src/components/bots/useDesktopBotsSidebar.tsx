@@ -13,9 +13,17 @@
  * Bot keeps running. Archive (BOTS-56) opens the Bots list to confirm it.
  * The header's **+** opens New Bot (BOTS-26) over the current page and opens
  * the Bot once created. Off, the sidebar is exactly as before.
- * Every row shows its Bot's working spinner and unread dot (CAN-8950).
+ * Every row shows its Bot's working spinner and unread dot (CAN-8950). The
+ * Orchestrator's row also shows a question any of its chats waits on, its
+ * Primary's included (CAN-9517).
  */
-import { useCallback, useMemo, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from 'react';
 import { useShallow } from 'zustand/shallow';
 import { useOptionalCanopyClient } from '@canopy/app-state/CanopyClientProvider';
 import {
@@ -30,7 +38,6 @@ import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import {
   APP_ADVISOR_BOT_ID,
   botIdForProjectId,
-  projectIdForCustomBotId,
 } from '@canopy/protocol/chat-targets';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import {
@@ -56,27 +63,34 @@ import { openBotFromSidebar } from './openBot';
 import { LegacyTaskMigrationPendingEntries } from './LegacyTaskMigrationPendingEntries';
 import { useLegacyTaskMigration } from './useLegacyTaskMigration';
 import { useShownCustomBot } from './useBotWorkspace';
+import { isRemoteWindow } from '@/client/relay-call';
+import { useDesktopSuggestedBots } from './useDesktopSuggestedBots';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useBotOpeningStore } from '@/stores/botOpeningStore';
 import {
   useChatSidebarStore,
   type ChatSidebarState,
 } from '@/stores/chatSidebarStore';
-import { useNavigationStore } from '@/stores/navigationStore';
-import { useMirroredShownCustomBotRead } from '@/lib/bots/shown-bot-read';
+import { useChatStore } from '@/stores/chatStore';
+import { workEntryAwaitsQuestion } from '@/lib/bots/question-waiting';
+import { useSeenBotChatRead } from '@/lib/bots/shown-bot-read';
 import { useBotShareDialogStore } from '@/stores/botShareDialogStore';
+import { useBotUpdatesStore } from '@/stores/botUpdatesStore';
 import { BotShareDialogHost } from './share/BotShareDialogHost';
+import { generateDesktopBotAvatar } from '@/lib/bots/desktop-bots-client';
 
 const NO_STATUS: BotRowStatus = {};
 const WORKING = 1;
 const UNREAD = 2;
+const WAITING = 4;
 
 /**
  * Each custom Bot's activity across its chats in this renderer's read-only
  * mirror, as bit flags by Bot ID: a running turn (`WORKING`) and a reply not
  * yet seen (`UNREAD`). The same tab fields feed the Orchestrator row
  * (App.tsx). The mirror gains a custom Bot's chat when its first chat event
- * arrives (`isReadOnlyAppAdvisorMirrorTarget`). Idle Bots are absent.
+ * arrives, or at load when main names it in a turn (`trackBotScopes`). Idle
+ * Bots are absent.
  */
 function customBotActivity(
   worktrees: ChatSidebarState['worktrees'],
@@ -97,6 +111,24 @@ function customBotActivity(
   return activity;
 }
 
+/**
+ * Custom Bots with a chat blocked on the person (an approval card or a
+ * question), as sorted comma-joined Bot IDs so the selector compares by value.
+ */
+function customBotsWaiting(
+  state: Parameters<typeof workEntryAwaitsQuestion>[0],
+): string {
+  const waiting = new Set<string>();
+  for (const key in state.worktreeChats) {
+    const slash = key.indexOf('/');
+    if (slash < 0) continue;
+    const botId = botIdForProjectId(key.slice(0, slash));
+    if (botId === null || botId === APP_ADVISOR_BOT_ID) continue;
+    if (workEntryAwaitsQuestion(state, key)) waiting.add(botId);
+  }
+  return [...waiting].sort().join(',');
+}
+
 export interface DesktopBotsSidebarInput {
   /** The Orchestrator's listed chats (`useAppAdvisorSidebarEntries`). */
   readonly appAdvisorEntries: readonly CoworkWorkEntryMeta[];
@@ -107,6 +139,11 @@ export interface DesktopBotsSidebarInput {
   readonly appAdvisorOpen: boolean;
   readonly appAdvisorThinking: boolean;
   readonly appAdvisorUnread: boolean;
+  /**
+   * A chat of the Orchestrator's, its Primary's included, waits on a
+   * question (`botAwaitsQuestion`), as for its nav row (CAN-9517).
+   */
+  readonly appAdvisorQuestionWaiting: boolean;
   /** Opens the Orchestrator exactly as its nav row did. */
   readonly onOpenAppAdvisor: () => void;
   /** Opens the Bots list page. */
@@ -191,6 +228,7 @@ export function useDesktopBotsSidebar(
     appAdvisorOpen,
     appAdvisorThinking,
     appAdvisorUnread,
+    appAdvisorQuestionWaiting,
     onOpenAppAdvisor,
   } = input;
 
@@ -198,11 +236,7 @@ export function useDesktopBotsSidebar(
   const shownCustomBot = useShownCustomBot();
   const shownCustomBotId =
     appAdvisorOpen && shownCustomBot !== null ? shownCustomBot.botId : null;
-  const shownCustomBotProjectId =
-    shownCustomBot === null
-      ? null
-      : projectIdForCustomBotId(shownCustomBot.botId);
-  useMirroredShownCustomBotRead(shownCustomBotProjectId);
+  useSeenBotChatRead();
   const [openedFrom, setOpenedFrom] = useState<{
     readonly botId: string;
     readonly pinnedProjectId: string;
@@ -241,38 +275,48 @@ export function useDesktopBotsSidebar(
     (): BotRowStatus => ({
       working: appAdvisorThinking,
       hasUnread: appAdvisorUnread,
+      hasPendingQuestion: appAdvisorQuestionWaiting,
     }),
-    [appAdvisorThinking, appAdvisorUnread],
+    [appAdvisorQuestionWaiting, appAdvisorThinking, appAdvisorUnread],
   );
   const activity = useChatSidebarStore(
     useShallow((s) => customBotActivity(s.worktrees)),
   );
-  const appAdvisorFocused = useNavigationStore((s) => s.appAdvisorFocused);
-  // A custom Bot shown in the focused Bot window has its chats in view, so
-  // a reply there is already seen, as for the Orchestrator row.
-  const inViewBotId = appAdvisorFocused ? shownCustomBotId : null;
+  const waitingBots = useChatStore(customBotsWaiting);
   const customStatuses = useMemo((): ReadonlyMap<string, BotRowStatus> => {
     const statuses = new Map<string, BotRowStatus>();
-    for (const [botId, bits] of Object.entries(activity)) {
+    const waiting = new Set(waitingBots === '' ? [] : waitingBots.split(','));
+    const botIds = new Set([...Object.keys(activity), ...waiting]);
+    for (const botId of botIds) {
+      const bits = (activity[botId] ?? 0) | (waiting.has(botId) ? WAITING : 0);
       statuses.set(botId, {
         working: (bits & WORKING) !== 0,
-        hasUnread: (bits & UNREAD) !== 0 && botId !== inViewBotId,
+        hasUnread: (bits & UNREAD) !== 0,
+        hasPendingQuestion: (bits & WAITING) !== 0,
       });
     }
     return statuses;
-  }, [activity, inViewBotId]);
+  }, [activity, waitingBots]);
   // The row a click is opening shows a spinner until its chat shows
   // (CAN-8917).
   const openingBotId = useBotOpeningStore((s) => s.openingBotId);
+  // CAN-9529: shared Bot copies with a newer version, checked once per
+  // window when the section first shows.
+  const updates = useBotUpdatesStore((s) => s.updates);
+  useEffect(() => {
+    if (visible) useBotUpdatesStore.getState().checkAllOnce();
+  }, [visible]);
   const statusFor = useCallback(
     (botId: string): BotRowStatus => {
-      const status =
+      let status =
         botId === APP_ADVISOR_BOT_ID
           ? defaultStatus
           : (customStatuses.get(botId) ?? NO_STATUS);
+      if (updates[botId]?.status === 'available')
+        status = { ...status, updateAvailable: true };
       return botId === openingBotId ? { ...status, opening: true } : status;
     },
-    [customStatuses, defaultStatus, openingBotId],
+    [customStatuses, defaultStatus, openingBotId, updates],
   );
   const onOpenBot = useCallback(
     (botId: string, origin?: BotOpenOrigin): void => {
@@ -321,6 +365,13 @@ export function useDesktopBotsSidebar(
   });
   const onMigrate = migration.available ? migration.open : undefined;
   const { pending: pendingMigrations, open: resumeMigration } = migration;
+  // CAN-9818: the organization's suggestions the member hasn't added. None in
+  // a window that controls another computer: the Bots here are that
+  // computer's, which serves its suggestions to browsers only (CAN-9877).
+  const suggestions = useDesktopSuggestedBots(
+    visible && !isRemoteWindow(),
+    snapshot,
+  );
   const { open: openNewBot } = newBot;
   const onNewBot = useCallback((): void => openNewBot(), [openNewBot]);
   const onCollapsedChange = useCallback((next: boolean): void => {
@@ -377,8 +428,13 @@ export function useDesktopBotsSidebar(
         writeFailure={writeFailure}
         onDismissWriteFailure={dismissWriteFailure}
         {...(newBot.available ? { onNewBot } : {})}
+        {...(suggestions === undefined ? {} : { suggestions })}
       />
-      <NewBotDialog dialog={newBot} projects={projects} />
+      <NewBotDialog
+        dialog={newBot}
+        projects={projects}
+        generateAvatar={generateDesktopBotAvatar}
+      />
       <BotShareDialogHost />
       <MigrateToBotDialog dialog={migration} projects={projects} />
     </>

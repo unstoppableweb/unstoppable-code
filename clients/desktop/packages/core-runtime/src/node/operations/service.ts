@@ -1,4 +1,5 @@
 import {
+  CORE_INITIATED_WORK_QUEUED_HOOK_PIPELINE_KIND,
   isTerminalOperationStatus,
   type CanopyErrorPayload,
   type CanopyJsonValue,
@@ -185,6 +186,7 @@ export type OperationServicePort = Omit<
   OperationService,
   | 'ready'
   | 'runAsOwner'
+  | 'cancelQueuedPipeline'
   | 'registerOwnerDomains'
   | 'cancelIntent'
   | 'withdrawCancelIntent'
@@ -629,6 +631,26 @@ export class OperationService {
     );
     this.publish(change.change.event);
     return change;
+  }
+
+  /** Only the ledger writer can arbitrate a queued cancellation against
+   * markStarting. Keep the read and finish synchronous on that one writer. */
+  async cancelQueuedPipeline(
+    operationId: string,
+    queueId: string,
+  ): Promise<boolean> {
+    const ledger = await this.ready();
+    const current = ledger.get(operationId);
+    if (
+      current?.kind !== CORE_INITIATED_WORK_QUEUED_HOOK_PIPELINE_KIND ||
+      current.receipt.idempotencyKey !== queueId
+    )
+      return false;
+    if (current.status === 'cancelled') return true;
+    if (current.status !== 'queued') return false;
+    const change = ledger.finish(operationId, { status: 'cancelled' });
+    this.publish(change.event);
+    return true;
   }
 
   async get(operationId: string): Promise<OperationRecord | null> {

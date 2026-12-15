@@ -26,6 +26,7 @@ import {
   initializeIsolatedCodexState,
   registerScenario,
   seedOrphanedStreamingTurn,
+  createApprovalTestDataDir,
   seedWorkspaceApprovals,
   seedWorktreeChat,
 } from './seeders/index.mjs';
@@ -493,8 +494,8 @@ test('an unused draft tab survives tab switching and app relaunch', async () => 
 for (const testCase of CASES) {
   test(`a ${testCase.provider} turn completes durably after its renderer is destroyed`, async () => {
     test.setTimeout(180_000);
-    const userDataDir = mkdtempSync(
-      path.join(os.tmpdir(), `canopy-chat-main-owned-${testCase.provider}-`),
+    const userDataDir = createApprovalTestDataDir(
+      `canopy-chat-main-owned-${testCase.provider}-`,
     );
     seedPreferences(userDataDir, testCase.provider);
     const seed = seedDemoWorkspaces({

@@ -1,3 +1,9 @@
+import { assembleWorkflowHistoryView } from '@canopy/core-runtime/node/pipeline';
+import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import type { WorkflowHistoryView } from '@canopy/protocol/pipelines';
+import type { CommittedScheduleProvenance } from '../automations/service';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+
 /**
  * Reads of the workflow provenance log (BOTS-17 phase 02). Read-only: no
  * function here writes the log, and none takes an actor or event from a
@@ -165,4 +171,84 @@ export async function withReadableMakerChats<
       return { ...row, createdBy: { kind: maker.kind } };
     }),
   );
+}
+
+/** A Bot as the History names it. */
+export interface WindowHistoryBot {
+  readonly name: string;
+  readonly deleted: boolean;
+}
+
+export interface WindowWorkflowHistoryDeps {
+  readonly workflowLog: (
+    pipelineId: string,
+  ) => Promise<WorkflowProvenanceLog | undefined>;
+  readonly scheduleProvenance: () => Promise<CommittedScheduleProvenance>;
+  /** Chat titles by chat ID in one worktree. Throws when unreadable. */
+  readonly chatTitles: (scope: {
+    readonly projectId: string;
+    readonly worktreeId: string;
+  }) => Promise<ReadonlyMap<string, string>>;
+  /** Every Bot the registry keeps, deleted ones included. */
+  readonly bots: () => Promise<ReadonlyMap<string, WindowHistoryBot>>;
+}
+
+const CHAT_LIST_PAGE_SIZE = 200;
+
+const WINDOW_CHAT_READER: CanopyCallerDescriptor = {
+  principalId: 'local-desktop-user',
+  clientInstanceId: 'electron-main-workflow-history',
+  authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+  interfaceKind: 'desktop',
+  grants: ['core.chat.read'],
+};
+
+const DEFAULT_DEPS: WindowWorkflowHistoryDeps = {
+  workflowLog: (pipelineId) =>
+    Promise.resolve(userWorkflowProvenanceLog(pipelineId)),
+  scheduleProvenance: async () => {
+    const { getAutomationsService } = await import('../automations/service');
+    return getAutomationsService().committedScheduleProvenance();
+  },
+  chatTitles: async (scope) => {
+    const { getDesktopCanopyRuntime } =
+      await import('../canopy-runtime/desktop-runtime-access');
+    const titles = new Map<string, string>();
+    let cursor: string | undefined;
+    do {
+      const page = await getDesktopCanopyRuntime().query(
+        'core.chat.list',
+        {
+          scope: { workspaceId: scope.projectId, worktreeId: scope.worktreeId },
+          pageSize: CHAT_LIST_PAGE_SIZE,
+          ...(cursor ? { cursor } : {}),
+        },
+        { caller: WINDOW_CHAT_READER },
+      );
+      for (const item of page.items) titles.set(item.chatId, item.title);
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor);
+    return titles;
+  },
+  bots: async () => {
+    const { getBotRegistryStore } = await import('../bots/store-runtime');
+    const store = getBotRegistryStore();
+    await store.load();
+    return new Map(
+      store
+        .snapshot()
+        .map((bot) => [
+          bot.botId,
+          { name: bot.name, deleted: bot.deletedAt !== null },
+        ]),
+    );
+  },
+};
+
+/** The window can read every local chat; the shared core projection shapes its history. */
+export async function readWindowWorkflowHistory(
+  pipelineId: string,
+  deps: WindowWorkflowHistoryDeps = DEFAULT_DEPS,
+): Promise<WorkflowHistoryView> {
+  return assembleWorkflowHistoryView(pipelineId, deps);
 }

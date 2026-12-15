@@ -9,6 +9,7 @@ import {
 } from '@canopy/ui-app/panel-contexts';
 import { selectBucket, useTerminalStore } from '@canopy/app-state/terminal';
 import { brandText } from '@/lib/brand';
+import { DesktopErrorBanner } from '@/components/shared/DesktopErrorBanner';
 import {
   ensureTerminalPanelVisible,
   findTerminalPanelSource,
@@ -45,6 +46,8 @@ const host: TerminalPanelHost = {
     );
   },
   prepareWorktree: ensureLegacyTerminalPanelsMaterialized,
+  // Restart app beside a terminal the background service refused (CAN-9913).
+  ErrorBanner: DesktopErrorBanner,
 };
 
 /**

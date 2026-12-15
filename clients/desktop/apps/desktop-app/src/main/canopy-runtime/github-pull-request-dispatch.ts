@@ -20,7 +20,7 @@ import {
   type CanopyCallerDescriptor,
   type CoreIntegrationResourceListResult,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   mintPullRequestId,
   mintRepositoryId,

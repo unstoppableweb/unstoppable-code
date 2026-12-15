@@ -1,6 +1,16 @@
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { classifySystemError } from '@canopy/desktop-shared/node/lib/app-error-classification';
 import { safeErrorProperty } from '@canopy/desktop-shared/ipc/app-error-rejection';
+
+/** A failed service read says nothing about a repository's contents. */
+export function rethrowGitReadOutage(error: unknown): undefined {
+  if (
+    error instanceof CanopyOperationError &&
+    error.payload.code === 'worker.git.daemonUnavailable'
+  )
+    throw error;
+}
 
 const MAX_DIAGNOSTIC_LENGTH = 4096;
 

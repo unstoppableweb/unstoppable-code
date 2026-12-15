@@ -538,6 +538,16 @@ function splitModelConfig(
   };
 }
 
+/**
+ * A shared model config as a local prompt action stores it, with no Agent
+ * binding: how a shared Bot's chat routine is added (CAN-9833).
+ */
+export function localPromptModelFields(
+  config: SharedAutomationModelConfig | undefined,
+): { model?: string; modelConfig?: AgentModelConfig } {
+  return splitModelConfig(config, {});
+}
+
 function validateInputs(
   inputs: Record<string, string> | undefined,
   inputKeys: readonly string[],

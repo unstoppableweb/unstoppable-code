@@ -923,9 +923,9 @@ export interface BrowserAutomationResponse {
 // ---------------------------------------------------------------------------
 //
 // {@link BrowserRecordingStep} is one recorded action; {@link
-// BrowserRecordingResult} is what `BrowserApi.stopRecording` / `getRecording`
-// and the `browser.stop_recording` agent action return — accumulated steps
-// plus the rendered Playwright script.
+// BrowserRecordingResult} is what `BrowserApi.stopRecording` and the
+// `browser.stop_recording` agent action return — accumulated steps plus the
+// rendered Playwright script.
 
 export interface BrowserRecordingStep {
   id: string;
@@ -1556,10 +1556,6 @@ export interface BrowserApi {
     browserId: string;
     expectedRuntimeGeneration?: number;
   }): Promise<void>;
-  getRecording(request: {
-    browserId: string;
-    expectedRuntimeGeneration?: number;
-  }): Promise<BrowserRecordingResult>;
   /**
    * Starts or continues a native find in the page (CAN-3048). Resolves with
    * the Electron request id that the matching `find-result` events carry.

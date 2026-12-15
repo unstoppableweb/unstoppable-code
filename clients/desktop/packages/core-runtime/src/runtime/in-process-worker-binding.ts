@@ -72,6 +72,7 @@ export function createInProcessWorkerBinding({
     definitions,
     caller,
     connection: pair.client,
+    queriesSettled: () => server.queriesSettled(),
   });
   const link = (
     from: AbortSignal,

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
+import yaml from 'js-yaml';
+import picomatch from 'picomatch';
 import { buildScenarioMetrics } from './results.mjs';
 import {
   developBaselineRecord,
@@ -529,7 +531,7 @@ describe('retained-worktrees gate (CAN-6969)', () => {
       'request.',
     );
     const reasons = tableValues(
-      '../../src/main/agents/session-manager.ts',
+      '../../../../packages/desktop-shared/src/node/agent/session/session-manager.ts',
       'chat-activity.',
     );
     assert.ok(sources.length >= 20, `found ${sources.length} request sources`);
@@ -1306,6 +1308,113 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
     assert.throws(
       () => record(run(side(cpus(STEADY)), crashed)),
       /Not a clean run: candidate sample 2/,
+    );
+  });
+});
+
+// CAN-9913: when the matched gate runs. The `workspace_state` filter is read
+// as dorny/paths-filter reads it (js-yaml, then picomatch with `dot`), and a
+// PR runs the gate when any changed path matches any entry.
+const REPO = new URL('../../../../', import.meta.url);
+const repoText = (path) => readFileSync(new URL(path, REPO), 'utf8');
+
+function workspaceStateMatcher() {
+  const filters = yaml.load(repoText('.github/filters/workspace-state.yml'));
+  const patterns = filters.workspace_state.flat(Infinity);
+  const matchers = patterns.map((pattern) => picomatch(pattern, { dot: true }));
+  return (path) => matchers.some((match) => match(path));
+}
+
+// The W5 namespaces and their ownership rows, as W5 reads them at runtime
+// (isW5DaemonHostingRequired, cold restore, record-port admission).
+const W5_OWNERSHIP_ROWS = [
+  'workspace_index',
+  'workspace_manifest',
+  'worktree_list',
+].map((id) => ({
+  id,
+  transitionOwner: 'daemon',
+  currentWriters: ['daemon', 'electron_main'],
+  schemaVersion: 1,
+  backupPolicy: 'required_before_flip',
+  workPackage: 'W5',
+  backupShape: 'namespace_backup',
+}));
+
+function storageOwnershipRows() {
+  const text = repoText(
+    'packages/core-runtime/src/storage/storage-ownership.generated.ts',
+  );
+  const start = text.indexOf('export const STORAGE_OWNERSHIP = [');
+  const end = text.indexOf('] as const satisfies', start);
+  assert.ok(start >= 0 && end > start, 'STORAGE_OWNERSHIP literal found');
+  return JSON.parse(text.slice(text.indexOf('[', start), end + 1));
+}
+
+describe('workspace-state filter: when the matched gate runs (CAN-9913)', () => {
+  const matches = workspaceStateMatcher();
+
+  it('runs for the W5 owner, its writers, the idle-path readers, the counters and the gate', () => {
+    const kept = [
+      'packages/core-runtime/src/node/w5/commit-log-file-store.ts',
+      'packages/core-runtime/src/node/w5/storage-binding.ts',
+      'packages/core-runtime/src/node/w5/workspace-metadata/daemon-binding.ts',
+      'packages/core-runtime/src/storage/writer-authority.ts',
+      'apps/core-daemon/src/w5-host.ts',
+      'apps/core-daemon/src/w5-commit-log-worker.ts',
+      'apps/desktop-app/src/main/lib/w5-flip-gate.ts',
+      'apps/desktop-app/src/main/canopy-runtime/w5-read-cache.ts',
+      'apps/desktop-app/src/main/canopy-runtime/electron-w5-record-port.ts',
+      'apps/desktop-app/src/main/lib/workspace-persistence.ts',
+      'apps/desktop-app/src/main/lib/worktree-list-repository.ts',
+      'apps/desktop-app/src/main/lib/workspace-index-repository.ts',
+      'apps/desktop-app/src/main/lib/workspace-manifest-repository.ts',
+      'apps/desktop-app/src/main/lib/workspace-metadata-host.ts',
+      'apps/desktop-app/src/main/ipc/desktop-session-snapshot.ts',
+      'apps/desktop-app/src/main/lib/sidebar-items.ts',
+      'packages/desktop-shared/src/node/work-counters.ts',
+      '.github/filters/workspace-state.yml',
+      '.github/workflows/desktop-perf-retained-worktrees-matched.yml',
+      'apps/desktop-app/tests/performance/retained-worktrees-gate.json',
+      'apps/desktop-app/tests/performance/retained-worktrees-gate.test.mjs',
+    ];
+    for (const path of kept) {
+      assert.ok(matches(path), `${path} runs the gate`);
+      // A renamed path would leave its entry matching nothing.
+      assert.doesNotThrow(() => repoText(path), `${path} exists`);
+    }
+  });
+
+  it('does not run for the generated ownership table, its manifest, W5 tests or daemon, protocol and backend changes', () => {
+    const skipped = [
+      'packages/core-runtime/src/storage/storage-ownership.generated.ts',
+      'docs/planning/2026-07-31-desktop-core-daemon/artifacts/storage-ownership.yaml',
+      'packages/core-runtime/src/node/w5/commit-log-file-store.test.ts',
+      'apps/core-daemon/src/__tests__/daemon-w5.test.ts',
+      'apps/core-daemon/src/bots.ts',
+      'packages/protocol/src/agent-action-errors.ts',
+      'apps/web/src/app/api/health/route.ts',
+    ];
+    for (const path of skipped)
+      assert.ok(!matches(path), `${path} does not run the gate`);
+  });
+
+  it('pins the W5 ownership rows, so changing one edits this gate path', () => {
+    const rows = storageOwnershipRows();
+    // A W5 row that moves changes who commits the index, manifests and
+    // lists (isW5DaemonHostingRequired). Update this pin in the same PR:
+    // this file is a workspace_state path, so that PR runs the matched gate.
+    // W5 code that reads another row is itself a gate path.
+    for (const expected of W5_OWNERSHIP_ROWS)
+      assert.deepEqual(
+        rows.filter((row) => row.id === expected.id),
+        [expected],
+      );
+    assert.ok(
+      matches(
+        'apps/desktop-app/tests/performance/retained-worktrees-gate.test.mjs',
+      ),
+      'this pin is a gate path',
     );
   });
 });

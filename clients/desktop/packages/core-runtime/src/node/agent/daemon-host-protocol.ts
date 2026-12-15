@@ -1,18 +1,266 @@
 /*
- * The private protocol between the daemon and its agent host (CAN-6995 S5b).
- * Structured-clone values on the execution host channel; nothing here is a
- * wire operation. The daemon sends one request; the host answers once and
- * exits. The host composes no `worker.agent.*` handler yet.
+ * The private protocol between the daemon and its agent host (CAN-6995 S5b,
+ * S5c-1). Structured-clone values on the execution host channel; nothing
+ * here is a wire operation.
+ *
+ * Two host lifetimes share it. A reap host gets one `reap` request, answers
+ * once and exits. A serving host (S5c-1) gets `serve` first, answers
+ * `serving`, then runs the turns the daemon sends it until the daemon stops
+ * it. Every message a serving host sends is a reply to a run the daemon
+ * sent: a turn's events and its result, a subagent run's result, or a
+ * helper run's result (CAN-9909). Anything else is a non-reply post,
+ * which the daemon refuses with `refused` and forwards nowhere; no host post
+ * reaches the owner channel in this slice.
  */
+import {
+  CORE_AGENT_PROCESS_PIDS_MAX,
+  CoreAgentClaudeProcessRecordSchema,
+  type CoreAgentClaudeProcessRecord,
+  WorkerAgentSubagentRunParamsSchema,
+  WorkerAgentSubagentRunResultSchema,
+  WorkerAgentTurnEventSchema,
+  WorkerAgentTurnRunParamsSchema,
+  WorkerAgentTurnRunResultSchema,
+  type WorkerAgentSubagentRunParams,
+  type WorkerAgentSubagentRunResult,
+  type WorkerAgentHarness,
+  type WorkerAgentTurnEvent,
+  type WorkerAgentTurnRunParams,
+  type WorkerAgentTurnRunResult,
+} from '@canopy/protocol/canopy-core';
 
 export const DAEMON_AGENT_HOST_PROTOCOL = 'canopy.daemon-agent-host.v1';
 
-export interface DaemonAgentHostRequest {
+/**
+ * The daemon agent host's own previous records (CAN-9909): its slice of each
+ * PID file, which the daemon reads and clears. The host never opens the PID
+ * files, and never sees Electron main's slice, so it cannot reap main's
+ * live CLIs or app-servers.
+ */
+export interface DaemonAgentHostReapRequest {
   readonly protocol: typeof DAEMON_AGENT_HOST_PROTOCOL;
   readonly kind: 'reap';
-  /** The daemon's data root; the host reaps only the PID files under it. */
-  readonly dataRoot: string;
+  readonly cliProcesses: readonly CoreAgentClaudeProcessRecord[];
+  readonly appServers: {
+    readonly pids: readonly number[];
+    /** When the slice was recorded; a PID started after it was reused. */
+    readonly recordedAtMs: number | null;
+  };
 }
+
+/** Reaping requests only; the name predates the serving host. */
+export type DaemonAgentHostRequest = DaemonAgentHostReapRequest;
+
+/** The first message to a serving host. */
+export interface DaemonAgentHostServeRequest {
+  readonly protocol: typeof DAEMON_AGENT_HOST_PROTOCOL;
+  readonly kind: 'serve';
+}
+
+/**
+ * The provider session a turn starts in, as the shared launch resolver read
+ * it from the launch: the id to resume, or null for a new session.
+ */
+export interface DaemonAgentTurnSession {
+  readonly providerSessionId: string | null;
+}
+
+export interface DaemonAgentHostTurnRunRequest {
+  readonly protocol: typeof DAEMON_AGENT_HOST_PROTOCOL;
+  readonly kind: 'turn.run';
+  readonly turnRunId: string;
+  /** The run's params; they always carry the launch. */
+  readonly params: WorkerAgentTurnRunParams;
+  readonly session: DaemonAgentTurnSession;
+}
+
+/**
+ * Only independently resolved non-Claude turns can use the legacy host.
+ * The current launch has neither the routing and Claude admission blocks
+ * nor proof of a workspace-bound child cwd, secret independence or prompt
+ * consumption. Root existence and an admitted approval prove none of these.
+ * Keep this restriction off the portable schema used by local shadows.
+ */
+export function canServeLegacyDaemonTurn(
+  params: WorkerAgentTurnRunParams,
+  resolveHarness: (model: string) => WorkerAgentHarness | undefined,
+): boolean {
+  const { launch, providerId, model } = params;
+  if (!launch || providerId === 'claude') return false;
+
+  // A managed model can override a captured harness. An unknown model or
+  // ambiguous default cannot establish that the Claude path is excluded.
+  const effective = model === null ? undefined : resolveHarness(model);
+  const harness =
+    launch.executionHarness ??
+    effective ??
+    (providerId === 'codex' ? 'codex' : undefined);
+  if (!harness || harness === 'claude') return false;
+  if (
+    providerId !== harness &&
+    !(providerId === 'ollama' && harness === 'codex')
+  )
+    return false;
+  if (model !== null && effective !== harness) return false;
+  const selected = launch.model.selectedModelId;
+  return (
+    selected === null ||
+    selected === model ||
+    resolveHarness(selected) === harness
+  );
+}
+
+export interface DaemonAgentHostTurnCancelRequest {
+  readonly protocol: typeof DAEMON_AGENT_HOST_PROTOCOL;
+  readonly kind: 'turn.cancel';
+  readonly turnRunId: string;
+}
+
+/**
+ * A subagent run (CAN-9909): always from its portable launch, since the
+ * daemon stages none. Its result is the run's only reply.
+ */
+export interface DaemonAgentHostSubagentRunRequest {
+  readonly protocol: typeof DAEMON_AGENT_HOST_PROTOCOL;
+  readonly kind: 'subagent.run';
+  readonly subagentRunId: string;
+  /** The run's params; they always carry the launch. */
+  readonly params: WorkerAgentSubagentRunParams;
+}
+
+export interface DaemonAgentHostSubagentCancelRequest {
+  readonly protocol: typeof DAEMON_AGENT_HOST_PROTOCOL;
+  readonly kind: 'subagent.cancel';
+  readonly subagentRunId: string;
+}
+
+/** The most entries a helper's env override or JSON record may carry. */
+export const DAEMON_AGENT_HELPER_MAX_ENTRIES = 64;
+/** The longest env override value, as the owner channel bounds it. */
+export const DAEMON_AGENT_HELPER_MAX_ENV_VALUE = 4_096;
+/** The longest Codex provider block a helper run carries, as JSON text. */
+const DAEMON_AGENT_HELPER_MAX_CODEX_CONFIG = 65_536;
+/** The longest prompt text a helper run carries. */
+export const DAEMON_AGENT_HELPER_MAX_PROMPT = 1_048_576;
+
+/**
+ * What the agent host needs to run one structured helper (CAN-9909 B2): the
+ * routed model and provider, the prompts and output schema, and the route's
+ * env override. The caller's result predicate stays in the daemon, which
+ * picks the first candidate it accepts. The env override can carry an AI
+ * Credits or account-proxy credential: it goes into the provider's child env
+ * and nowhere else, and no reply carries text the provider produced on
+ * failure. A Codex helper (B2c) carries the route's Codex provider block
+ * instead, which goes into its thread config and nowhere else.
+ */
+export interface DaemonAgentHelperInput {
+  readonly provider: 'claude' | 'ollama' | 'codex';
+  readonly model: string;
+  readonly cwd: string;
+  readonly systemPrompt: string;
+  readonly userMessage: string;
+  readonly schema: Record<string, unknown>;
+  readonly maxTurns: number;
+  readonly localMemoryEnabled: boolean;
+  readonly thinkingLevel?: string;
+  readonly workspaceId?: string;
+  readonly envOverride?: Readonly<Record<string, string>>;
+  /** The Codex provider block of a Codex route (B2c); JSON only. */
+  readonly codexConfig?: Readonly<Record<string, unknown>>;
+}
+
+export interface DaemonAgentHostHelperRunRequest {
+  readonly protocol: typeof DAEMON_AGENT_HOST_PROTOCOL;
+  readonly kind: 'helper.run';
+  readonly helperRunId: string;
+  readonly helper: DaemonAgentHelperInput;
+}
+
+export interface DaemonAgentHostHelperCancelRequest {
+  readonly protocol: typeof DAEMON_AGENT_HOST_PROTOCOL;
+  readonly kind: 'helper.cancel';
+  readonly helperRunId: string;
+}
+
+/** Usage a helper run reports: optional non-negative numbers only. */
+export type DaemonAgentHelperUsage = Readonly<
+  Partial<
+    Record<
+      | 'inputTokens'
+      | 'outputTokens'
+      | 'cacheReadInputTokens'
+      | 'cacheCreationInputTokens'
+      | 'reasoningOutputTokens'
+      | 'totalCostUsd'
+      | 'messageCount'
+      | 'assistantMessageCount',
+      number
+    >
+  >
+>;
+
+const DAEMON_AGENT_HELPER_USAGE_KEYS = [
+  'inputTokens',
+  'outputTokens',
+  'cacheReadInputTokens',
+  'cacheCreationInputTokens',
+  'reasoningOutputTokens',
+  'totalCostUsd',
+  'messageCount',
+  'assistantMessageCount',
+] as const;
+
+export const DAEMON_AGENT_HELPER_FAILURE_REASONS = [
+  /** The provider failed or answered with an error. */
+  'provider_failed',
+  /** This host composes no runner for the helper's provider. */
+  'no_runner',
+] as const;
+
+/**
+ * A helper run's outcome. `candidates` are the JSON values the provider
+ * answered with, in the order the caller's predicate should try them. A
+ * failure carries a fixed reason, never provider or error text.
+ */
+export type DaemonAgentHelperResult =
+  | {
+      readonly status: 'completed';
+      readonly candidates: readonly unknown[];
+      readonly usage: DaemonAgentHelperUsage;
+    }
+  | {
+      readonly status: 'failed';
+      readonly reason: (typeof DAEMON_AGENT_HELPER_FAILURE_REASONS)[number];
+      readonly usage: DaemonAgentHelperUsage;
+    }
+  | {
+      readonly status: 'cancelled';
+      readonly usage: DaemonAgentHelperUsage;
+    };
+
+export const DAEMON_AGENT_HOST_REFUSAL_REASONS = [
+  /** The host posted something that answers no turn the daemon sent. */
+  'not_a_reply',
+] as const;
+
+export type DaemonAgentHostRefusalReason =
+  (typeof DAEMON_AGENT_HOST_REFUSAL_REASONS)[number];
+
+/** The daemon's typed answer to a non-reply post. */
+export interface DaemonAgentHostRefusal {
+  readonly protocol: typeof DAEMON_AGENT_HOST_PROTOCOL;
+  readonly kind: 'refused';
+  readonly reason: DaemonAgentHostRefusalReason;
+}
+
+export type DaemonAgentHostServingMessage =
+  | DaemonAgentHostTurnRunRequest
+  | DaemonAgentHostTurnCancelRequest
+  | DaemonAgentHostSubagentRunRequest
+  | DaemonAgentHostSubagentCancelRequest
+  | DaemonAgentHostHelperRunRequest
+  | DaemonAgentHostHelperCancelRequest
+  | DaemonAgentHostRefusal;
 
 export const DAEMON_AGENT_HOST_FAILURE_REASONS = [
   'invalid_request',
@@ -30,11 +278,29 @@ export type DaemonAgentHostReply =
       readonly reason: (typeof DAEMON_AGENT_HOST_FAILURE_REASONS)[number];
     };
 
-/** The PID files under a data root, named as Electron main names its own. */
-export const DAEMON_AGENT_HOST_PID_FILES = Object.freeze({
-  cliProcesses: 'claude-process-pids.json',
-  appServers: 'codex-app-server-pids.json',
-});
+/** What a serving host sends: each one answers a turn the daemon sent. */
+export type DaemonAgentHostServingReply =
+  | { readonly kind: 'serving' }
+  | {
+      readonly kind: 'turn.event';
+      readonly turnRunId: string;
+      readonly event: WorkerAgentTurnEvent;
+    }
+  | {
+      readonly kind: 'turn.result';
+      readonly turnRunId: string;
+      readonly result: WorkerAgentTurnRunResult;
+    }
+  | {
+      readonly kind: 'subagent.result';
+      readonly subagentRunId: string;
+      readonly result: WorkerAgentSubagentRunResult;
+    }
+  | {
+      readonly kind: 'helper.result';
+      readonly helperRunId: string;
+      readonly result: DaemonAgentHelperResult;
+    };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -47,8 +313,183 @@ function hasOnlyKeys(
   return Object.keys(value).every((key) => keys.includes(key));
 }
 
+/**
+ * A host message arrives by structured clone. Its event is read again as
+ * JSON, so only plain data reaches the turn's sink, whatever realm decoded
+ * the message; undefined when it is not JSON.
+ */
+function asJson(value: unknown): unknown {
+  try {
+    const text = JSON.stringify(value);
+    return text === undefined ? undefined : JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
 function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+function isId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 512;
+}
+
+function isBoundedText(value: unknown, max: number): value is string {
+  return typeof value === 'string' && value.length <= max;
+}
+
+function parseEnvOverride(
+  value: unknown,
+): Readonly<Record<string, string>> | null {
+  if (!isRecord(value)) return null;
+  const entries = Object.entries(value);
+  if (entries.length > DAEMON_AGENT_HELPER_MAX_ENTRIES) return null;
+  const env: Record<string, string> = {};
+  for (const [key, entry] of entries) {
+    if (
+      key.length === 0 ||
+      key.length > 256 ||
+      !isBoundedText(entry, DAEMON_AGENT_HELPER_MAX_ENV_VALUE)
+    )
+      return null;
+    env[key] = entry;
+  }
+  return env;
+}
+
+/** A Codex provider block: a bounded JSON record; null when malformed. */
+function parseCodexConfig(
+  value: unknown,
+): Readonly<Record<string, unknown>> | null {
+  const json = asJson(value);
+  if (!isRecord(json) || !isRecord(value)) return null;
+  const keys = Object.keys(json);
+  if (
+    keys.length !== Object.keys(value).length ||
+    keys.length > DAEMON_AGENT_HELPER_MAX_ENTRIES ||
+    keys.some((key) => key.length === 0 || key.length > 128) ||
+    JSON.stringify(json).length > DAEMON_AGENT_HELPER_MAX_CODEX_CONFIG
+  )
+    return null;
+  return json;
+}
+
+const HELPER_INPUT_KEYS = [
+  'provider',
+  'model',
+  'cwd',
+  'systemPrompt',
+  'userMessage',
+  'schema',
+  'maxTurns',
+  'localMemoryEnabled',
+  'thinkingLevel',
+  'workspaceId',
+  'envOverride',
+  'codexConfig',
+] as const;
+
+/** A helper run's input as the host reads it; null when malformed. */
+function parseHelperInput(value: unknown): DaemonAgentHelperInput | null {
+  if (!isRecord(value) || !hasOnlyKeys(value, HELPER_INPUT_KEYS)) return null;
+  const schema = asJson(value.schema);
+  const env =
+    value.envOverride === undefined
+      ? undefined
+      : parseEnvOverride(value.envOverride);
+  const codexConfig =
+    value.codexConfig === undefined
+      ? undefined
+      : parseCodexConfig(value.codexConfig);
+  if (
+    (value.provider !== 'claude' &&
+      value.provider !== 'ollama' &&
+      value.provider !== 'codex') ||
+    // Only a Codex helper carries a Codex provider block.
+    (codexConfig !== undefined && value.provider !== 'codex') ||
+    codexConfig === null ||
+    !isId(value.model) ||
+    !isBoundedText(value.cwd, 4_096) ||
+    value.cwd.length === 0 ||
+    !isBoundedText(value.systemPrompt, DAEMON_AGENT_HELPER_MAX_PROMPT) ||
+    !isBoundedText(value.userMessage, DAEMON_AGENT_HELPER_MAX_PROMPT) ||
+    !isRecord(schema) ||
+    !isCount(value.maxTurns) ||
+    value.maxTurns === 0 ||
+    value.maxTurns > 100 ||
+    typeof value.localMemoryEnabled !== 'boolean' ||
+    !(
+      value.thinkingLevel === undefined ||
+      isBoundedText(value.thinkingLevel, 64)
+    ) ||
+    !(value.workspaceId === undefined || isId(value.workspaceId)) ||
+    env === null
+  )
+    return null;
+  return {
+    provider: value.provider,
+    model: value.model,
+    cwd: value.cwd,
+    systemPrompt: value.systemPrompt,
+    userMessage: value.userMessage,
+    schema,
+    maxTurns: value.maxTurns,
+    localMemoryEnabled: value.localMemoryEnabled,
+    ...(value.thinkingLevel !== undefined && {
+      thinkingLevel: value.thinkingLevel,
+    }),
+    ...(value.workspaceId !== undefined && { workspaceId: value.workspaceId }),
+    ...(env !== undefined && { envOverride: env }),
+    ...(codexConfig !== undefined && { codexConfig }),
+  };
+}
+
+/** Reads reported usage, keeping only known non-negative finite numbers. */
+export function readDaemonAgentHelperUsage(
+  value: unknown,
+): DaemonAgentHelperUsage {
+  if (!isRecord(value)) return {};
+  const usage: Partial<
+    Record<(typeof DAEMON_AGENT_HELPER_USAGE_KEYS)[number], number>
+  > = {};
+  for (const key of DAEMON_AGENT_HELPER_USAGE_KEYS) {
+    const entry = value[key];
+    if (typeof entry === 'number' && Number.isFinite(entry) && entry >= 0)
+      usage[key] = entry;
+  }
+  return usage;
+}
+
+function parseHelperResult(value: unknown): DaemonAgentHelperResult | null {
+  const json = asJson(value);
+  if (!isRecord(json)) return null;
+  if (
+    json.usage !== undefined &&
+    (!isRecord(json.usage) ||
+      !hasOnlyKeys(json.usage, DAEMON_AGENT_HELPER_USAGE_KEYS))
+  )
+    return null;
+  const usage = readDaemonAgentHelperUsage(json.usage);
+  if (json.status === 'completed')
+    return hasOnlyKeys(json, ['status', 'candidates', 'usage']) &&
+      Array.isArray(json.candidates) &&
+      json.candidates.length <= 4
+      ? { status: 'completed', candidates: json.candidates, usage }
+      : null;
+  if (json.status === 'cancelled')
+    return hasOnlyKeys(json, ['status', 'usage'])
+      ? { status: 'cancelled', usage }
+      : null;
+  if (
+    json.status !== 'failed' ||
+    !hasOnlyKeys(json, ['status', 'reason', 'usage'])
+  )
+    return null;
+  const reason = DAEMON_AGENT_HELPER_FAILURE_REASONS.find(
+    (entry) => entry === json.reason,
+  );
+  return reason ? { status: 'failed', reason, usage } : null;
 }
 
 export function isDaemonAgentHostRequest(
@@ -56,12 +497,136 @@ export function isDaemonAgentHostRequest(
 ): value is DaemonAgentHostRequest {
   return (
     isRecord(value) &&
-    hasOnlyKeys(value, ['protocol', 'kind', 'dataRoot']) &&
+    hasOnlyKeys(value, ['protocol', 'kind', 'cliProcesses', 'appServers']) &&
     value.protocol === DAEMON_AGENT_HOST_PROTOCOL &&
     value.kind === 'reap' &&
-    typeof value.dataRoot === 'string' &&
-    value.dataRoot.length > 0
+    Array.isArray(value.cliProcesses) &&
+    value.cliProcesses.length <= CORE_AGENT_PROCESS_PIDS_MAX &&
+    value.cliProcesses.every(
+      (record) => CoreAgentClaudeProcessRecordSchema.safeParse(record).success,
+    ) &&
+    isRecord(value.appServers) &&
+    hasOnlyKeys(value.appServers, ['pids', 'recordedAtMs']) &&
+    Array.isArray(value.appServers.pids) &&
+    value.appServers.pids.length <= CORE_AGENT_PROCESS_PIDS_MAX &&
+    value.appServers.pids.every(
+      (pid) => typeof pid === 'number' && Number.isInteger(pid) && pid > 0,
+    ) &&
+    (value.appServers.recordedAtMs === null ||
+      (typeof value.appServers.recordedAtMs === 'number' &&
+        Number.isFinite(value.appServers.recordedAtMs)))
   );
+}
+
+export function isDaemonAgentHostServeRequest(
+  value: unknown,
+): value is DaemonAgentHostServeRequest {
+  return (
+    isRecord(value) &&
+    hasOnlyKeys(value, ['protocol', 'kind']) &&
+    value.protocol === DAEMON_AGENT_HOST_PROTOCOL &&
+    value.kind === 'serve'
+  );
+}
+
+/** A serving host's reading of a daemon message; null when it is none. */
+export function parseDaemonAgentHostServingMessage(
+  value: unknown,
+): DaemonAgentHostServingMessage | null {
+  if (!isRecord(value) || value.protocol !== DAEMON_AGENT_HOST_PROTOCOL)
+    return null;
+  if (value.kind === 'turn.cancel')
+    return hasOnlyKeys(value, ['protocol', 'kind', 'turnRunId']) &&
+      isId(value.turnRunId)
+      ? {
+          protocol: DAEMON_AGENT_HOST_PROTOCOL,
+          kind: 'turn.cancel',
+          turnRunId: value.turnRunId,
+        }
+      : null;
+  if (value.kind === 'refused')
+    return hasOnlyKeys(value, ['protocol', 'kind', 'reason']) &&
+      DAEMON_AGENT_HOST_REFUSAL_REASONS.some(
+        (reason) => reason === value.reason,
+      )
+      ? {
+          protocol: DAEMON_AGENT_HOST_PROTOCOL,
+          kind: 'refused',
+          reason: 'not_a_reply',
+        }
+      : null;
+  if (value.kind === 'subagent.cancel')
+    return hasOnlyKeys(value, ['protocol', 'kind', 'subagentRunId']) &&
+      isId(value.subagentRunId)
+      ? {
+          protocol: DAEMON_AGENT_HOST_PROTOCOL,
+          kind: 'subagent.cancel',
+          subagentRunId: value.subagentRunId,
+        }
+      : null;
+  if (value.kind === 'helper.cancel')
+    return hasOnlyKeys(value, ['protocol', 'kind', 'helperRunId']) &&
+      isId(value.helperRunId)
+      ? {
+          protocol: DAEMON_AGENT_HOST_PROTOCOL,
+          kind: 'helper.cancel',
+          helperRunId: value.helperRunId,
+        }
+      : null;
+  if (value.kind === 'helper.run') {
+    if (
+      !hasOnlyKeys(value, ['protocol', 'kind', 'helperRunId', 'helper']) ||
+      !isId(value.helperRunId)
+    )
+      return null;
+    const helper = parseHelperInput(value.helper);
+    return helper
+      ? {
+          protocol: DAEMON_AGENT_HOST_PROTOCOL,
+          kind: 'helper.run',
+          helperRunId: value.helperRunId,
+          helper,
+        }
+      : null;
+  }
+  if (value.kind === 'subagent.run') {
+    if (!hasOnlyKeys(value, ['protocol', 'kind', 'subagentRunId', 'params']))
+      return null;
+    const subagent = WorkerAgentSubagentRunParamsSchema.safeParse(value.params);
+    return subagent.success &&
+      subagent.data.launch &&
+      subagent.data.subagentRunId === value.subagentRunId
+      ? {
+          protocol: DAEMON_AGENT_HOST_PROTOCOL,
+          kind: 'subagent.run',
+          subagentRunId: subagent.data.subagentRunId,
+          params: subagent.data,
+        }
+      : null;
+  }
+  if (
+    value.kind !== 'turn.run' ||
+    !hasOnlyKeys(value, ['protocol', 'kind', 'turnRunId', 'params', 'session'])
+  )
+    return null;
+  const params = WorkerAgentTurnRunParamsSchema.safeParse(value.params);
+  const session = value.session;
+  if (
+    !params.success ||
+    !params.data.launch ||
+    params.data.turnRunId !== value.turnRunId ||
+    !isRecord(session) ||
+    !hasOnlyKeys(session, ['providerSessionId']) ||
+    !(session.providerSessionId === null || isId(session.providerSessionId))
+  )
+    return null;
+  return {
+    protocol: DAEMON_AGENT_HOST_PROTOCOL,
+    kind: 'turn.run',
+    turnRunId: params.data.turnRunId,
+    params: params.data,
+    session: { providerSessionId: session.providerSessionId },
+  };
 }
 
 export function isDaemonAgentHostReply(
@@ -80,3 +645,61 @@ export function isDaemonAgentHostReply(
     DAEMON_AGENT_HOST_FAILURE_REASONS.some((reason) => reason === value.reason)
   );
 }
+
+/**
+ * The daemon's reading of a serving host's message; null when it is not a
+ * well-formed reply. Whether it answers a turn the daemon sent is the
+ * daemon's own check.
+ */
+export function parseDaemonAgentHostServingReply(
+  value: unknown,
+): DaemonAgentHostServingReply | null {
+  if (!isRecord(value)) return null;
+  if (value.kind === 'serving')
+    return hasOnlyKeys(value, ['kind']) ? { kind: 'serving' } : null;
+  if (value.kind === 'subagent.result') {
+    if (
+      !hasOnlyKeys(value, ['kind', 'subagentRunId', 'result']) ||
+      !isId(value.subagentRunId)
+    )
+      return null;
+    const subagentRunId = value.subagentRunId;
+    const result = WorkerAgentSubagentRunResultSchema.safeParse(
+      asJson(value.result),
+    );
+    return result.success && result.data.subagentRunId === subagentRunId
+      ? { kind: 'subagent.result', subagentRunId, result: result.data }
+      : null;
+  }
+  if (value.kind === 'helper.result') {
+    if (
+      !hasOnlyKeys(value, ['kind', 'helperRunId', 'result']) ||
+      !isId(value.helperRunId)
+    )
+      return null;
+    const result = parseHelperResult(value.result);
+    return result
+      ? { kind: 'helper.result', helperRunId: value.helperRunId, result }
+      : null;
+  }
+  if (
+    (value.kind !== 'turn.event' && value.kind !== 'turn.result') ||
+    !isId(value.turnRunId)
+  )
+    return null;
+  const turnRunId = value.turnRunId;
+  if (value.kind === 'turn.event') {
+    if (!hasOnlyKeys(value, ['kind', 'turnRunId', 'event'])) return null;
+    const event = WorkerAgentTurnEventSchema.safeParse(asJson(value.event));
+    return event.success && event.data.turnRunId === turnRunId
+      ? { kind: 'turn.event', turnRunId, event: event.data }
+      : null;
+  }
+  if (!hasOnlyKeys(value, ['kind', 'turnRunId', 'result'])) return null;
+  const result = WorkerAgentTurnRunResultSchema.safeParse(value.result);
+  return result.success && result.data.turnRunId === turnRunId
+    ? { kind: 'turn.result', turnRunId, result: result.data }
+    : null;
+}
+
+export { isPluginFreeClaudeTurn } from './claude-worker-turn';

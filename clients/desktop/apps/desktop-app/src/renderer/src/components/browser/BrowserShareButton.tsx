@@ -54,6 +54,8 @@ export function BrowserShareButton({
         relativePath: source.relativePath,
       }}
       dataTestId="browser-share"
+      // An icon tile like the bar's downloads and ⋯, not a labeled button.
+      placement="toolbar"
       {...(shareHostAvailable
         ? {
             onShare: (shared, title, anchor): void => {

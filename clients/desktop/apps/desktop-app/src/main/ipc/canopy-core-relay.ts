@@ -2,6 +2,9 @@ import { app, ipcMain, webContents } from 'electron';
 import { CANOPY_DEFAULT_MAX_FRAME_BYTES } from '@canopy/core-transport';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import {
+  CONFIG_GRANTS,
+  CORE_AGENT_DEFERRED_TOOLS_GRANTS,
+  CORE_AGENT_PROCESS_PIDS_GRANTS,
   CORE_ARCHIVE_CONTAINER_LIST_SCHEMA_REVISION,
   CORE_ARTIFACT_LIST_VERSION_REVISION,
   CORE_CATALOG_SNAPSHOT_GET_DESKTOP_UPLOADS_REVISION,
@@ -9,6 +12,22 @@ import {
   CORE_CHAT_EVENTS_SCHEMA_REVISION,
   CORE_CHAT_LIVE_EVENTS_SCHEMA_REVISION,
   CORE_CHAT_TRANSCRIPT_PAGE_SCHEMA_REVISION,
+  CORE_CATALOG_PLUGIN_SHARED_READ_GRANT,
+  CORE_CATALOG_PLUGIN_SHARED_WRITE_GRANT,
+  CORE_PIPELINE_SHARED_READ_GRANT,
+  CORE_PIPELINE_SHARED_WRITE_GRANT,
+  CORE_CATALOG_COLLECTION_SHARED_READ_GRANT,
+  CORE_CATALOG_COLLECTION_SHARED_WRITE_GRANT,
+  CORE_PANEL_LAYOUT_GRANTS,
+  MCP_HARNESS_INSTALL_GRANT,
+  MCP_PROVIDER_CONNECTOR_READ_GRANT,
+  CORE_CATALOG_INVOCABLE_INVENTORY_GRANT,
+  CORE_MODEL_HARNESS_OVERRIDES_GRANT,
+  CORE_OLLAMA_GRANT,
+  CORE_CURSOR_CONNECTION_GRANT,
+  CORE_OPENCODE_GRANT,
+  ANTIGRAVITY_RUNTIME_GRANT,
+  WORKER_CATALOG_CACHE_GRANTS,
   WORKER_GIT_COMMAND_ONLY_GRANTS,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
@@ -66,10 +85,41 @@ import {
 
 /**
  * Grants no renderer relay caller holds: the renderer gets only the Bot
- * registry reads it needs, and a Bot registry write needs its own grant.
+ * registry reads it needs, a Bot registry write needs its own grant, and
+ * harness-install records, shared-plugin cloud CRUD (CAN-9911), plugin catalog
+ * publication (CAN-9911 T03) and model harness overrides (CAN-9905) are
+ * Electron main's own caller only.
  */
 const RENDERER_WITHHELD_GRANTS: ReadonlySet<string> = new Set([
   'core.bots.write',
+  // CAN-6004 / CAN-9905: renderer code never holds core.config.write.
+  CONFIG_GRANTS.write,
+  MCP_HARNESS_INSTALL_GRANT,
+  MCP_PROVIDER_CONNECTOR_READ_GRANT,
+  CORE_CATALOG_INVOCABLE_INVENTORY_GRANT,
+  CORE_MODEL_HARNESS_OVERRIDES_GRANT,
+  // The local Ollama server is Electron main's own caller only (CAN-9909 P1).
+  CORE_OLLAMA_GRANT,
+  // The Cursor connection is Electron main's own caller only (CAN-9909).
+  CORE_CURSOR_CONNECTION_GRANT,
+  // The managed OpenCode connection is Electron main's own caller only (CAN-9909).
+  CORE_OPENCODE_GRANT,
+  ANTIGRAVITY_RUNTIME_GRANT,
+  CORE_CATALOG_PLUGIN_SHARED_READ_GRANT.read,
+  CORE_CATALOG_PLUGIN_SHARED_WRITE_GRANT.write,
+  CORE_PANEL_LAYOUT_GRANTS.read,
+  CORE_PANEL_LAYOUT_GRANTS.write,
+  CORE_PIPELINE_SHARED_READ_GRANT.read,
+  CORE_PIPELINE_SHARED_WRITE_GRANT.write,
+  CORE_AGENT_DEFERRED_TOOLS_GRANTS.host,
+  // Electron main's own PID records (CAN-9909): its proven peer only.
+  CORE_AGENT_PROCESS_PIDS_GRANTS.host,
+  // CAN-9911 T03: plugin catalog publication is Electron main's own caller.
+  WORKER_CATALOG_CACHE_GRANTS.scan,
+  WORKER_CATALOG_CACHE_GRANTS.write,
+  // Hosted Collection sharing (CAN-9911 T04): Electron main's own caller only.
+  CORE_CATALOG_COLLECTION_SHARED_READ_GRANT,
+  CORE_CATALOG_COLLECTION_SHARED_WRITE_GRANT,
 ]);
 
 export const RENDERER_RELAY_GRANTS: readonly CanopyCallerDescriptor['grants'][number][] =

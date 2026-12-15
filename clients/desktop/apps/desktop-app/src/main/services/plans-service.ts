@@ -18,9 +18,7 @@ import {
 } from '../lib/plan-persistence';
 import { validateId } from '../lib/validation';
 import { shareTrackedPlan, unshareTrackedPlan } from '../lib/shared-plan-sync';
-import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { assertWritableScope } from '../lib/read-only-scope';
-import { listViewerPlans } from '../lib/shared-container-viewer-plans';
 import { desktopPlanOperations } from '../canopy-runtime/plan-operations';
 import {
   planToRemoteControlEntity,
@@ -53,9 +51,6 @@ export async function listPlans(
   request: TrackedPlanListRequest,
 ): Promise<RemoteControlPlanSummary[]> {
   validateWorktreeIds(request);
-  if (request.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
-    return (await listViewerPlans(request)).map(toPlanSummary);
-  }
   const plans = await listTrackedPlans(request.projectId, request.worktreeId);
   // The summary's worktree is the row's ID, which the controller keys rows by.
   return plans.map((plan) => toPlanSummary(withCurrentPlanOwner(plan)));
@@ -72,13 +67,6 @@ export async function readPlan(
       request.revisionNumber < 1)
   ) {
     throw new Error('revisionNumber must be a positive safe integer.');
-  }
-  if (request.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
-    const plan =
-      (await listViewerPlans(request)).find(
-        (plan) => plan.id === request.planId,
-      ) ?? null;
-    return plan ? toRequestedPlanDetail(plan, request.revisionNumber) : null;
   }
   const plan = await getTrackedPlan(
     request.projectId,

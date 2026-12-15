@@ -1206,13 +1206,6 @@ export function registerBrowserHandlers(
       browserService.clearRecording(request.browserId);
     },
   );
-  registerBrowserIpc<[{ browserId: string }], BrowserRecordingResult>(
-    IPC_CHANNELS.browserGetRecording,
-    (_event, request) => {
-      validateBrowserIdRequest(request);
-      return browserService.getRecording(request.browserId);
-    },
-  );
 
   registerBrowserIpc<[{ url: string; browserId?: string }], Promise<void>>(
     IPC_CHANNELS.browserOpenExternal,

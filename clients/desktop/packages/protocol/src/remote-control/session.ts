@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { CanonicalMacSchema } from './security';
 import { DEVICE_PLATFORMS, DEVICE_KINDS } from '../device-relay/index';
 import { CanopyRetryDirectiveSchema } from '../canopy-core/errors';
+import { BotNameSchema } from '../canopy-core/core/bots/record';
 import {
   AGENT_SECRET_NAME_PATTERN,
   AGENT_SECRET_VALUE_MAX_LENGTH,
@@ -148,7 +149,7 @@ export const REMOTE_EVENTS = {
  * Version 1 is every release before this check. After a bump, run
  * `pnpm run remote-control:contract:write`; see docs/remote-control-protocol.md.
  */
-export const REMOTE_PROTOCOL_VERSION = 32;
+export const REMOTE_PROTOCOL_VERSION = 33;
 
 /**
  * The first protocol a host takes a delivery row's `editToken` at (CAN-8815).
@@ -591,21 +592,6 @@ export const REMOTE_BROWSER_CORE_OPERATIONS = {
 } as const;
 
 /**
- * The core operations a host serves a desktop controller's windows beyond
- * `REMOTE_CORE_OPERATIONS` (CAN-8398 2a, CAN-6501 PR 8): the Share dialog's
- * preview and scope save, and the recipient's accepted list and fork
- * provenance, each with exactly the grants it requires. All of them meet the
- * per-call gate. Run status stays on its channel until `run.get` answers
- * within the core deadline (CAN-9515).
- */
-export const REMOTE_DESKTOP_CORE_OPERATIONS = {
-  'core.publication.preview.get': 1,
-  'core.publication.fileScope.update': 1,
-  'core.sharedContainer.acceptance.list': 1,
-  'core.sharedContainer.forkProvenance.get': 1,
-} as const;
-
-/**
  * The longest a host runs a forwarded gated call: its deadline is the
  * controller's expiry or this, whichever comes first, so a far-off expiry
  * never holds a call longer. The daemon files route's own default.
@@ -653,6 +639,22 @@ export const HelloResultSchema = z.object({
        */
       planApprovalRevision: z.boolean().optional(),
       /**
+       * The host takes a file by its root and a path inside it, without this
+       * computer's path (CAN-8398 R-a): a scoped `file:read-content` naming
+       * only `file`, and a `chat.send_message` mention naming `file` instead of
+       * `absolutePath`. Absent means the controller sends host paths.
+       */
+      rootRelativeFiles: z.boolean().optional(),
+      /**
+       * Beyond rootRelativeFiles (CAN-8398 R-a2): a mention by root and path
+       * is contained by real path, so an in-root link resolves, and one that
+       * can't be resolved is dropped alone instead of failing the send; a
+       * `chat:send-message` mention may name `file`; and a shared container
+       * viewer read may name only `file`. Absent means an R-a host: mention by
+       * path, or expect a whole-send refusal.
+       */
+      rootRelativeReferences: z.boolean().optional(),
+      /**
        * The host serves `secret-request.settle` to this controller. Absent
        * means unsupported.
        */
@@ -678,6 +680,11 @@ export const HelloResultSchema = z.object({
        * archive request.
        */
       botsArchive: z.boolean().optional(),
+      /**
+       * The host serves `organization-suggested-bots:list` and its cue to
+       * this browser (CAN-9877). Absent means unsupported.
+       */
+      suggestedBots: z.boolean().optional(),
       /**
        * The host queues an imported plan's instruction for the chat named by
        * `tracked-plans:import`'s `originChatId`, and serves its
@@ -722,6 +729,17 @@ export const HelloResultSchema = z.object({
   transport: RemoteTransportFeaturesSchema.optional(),
   /** The session clock; missing from hosts that predate CAN-4182. */
   clock: SessionClockReadingSchema.optional(),
+  /**
+   * The name the person gave this computer's Orchestrator (CAN-10102), for
+   * a phone that shows it in place of "Orchestrator". Only the name, never
+   * the Bot record: a phone has no Bot registry read. Per chat, a phone gets
+   * a display-only identity on `chat:get-state` instead
+   * (`RemoteChatBotIdentity`). Sent to an admitted mobile
+   * controller only, and only for a custom name. Absent means
+   * "Orchestrator", including from hosts that predate it. Bounded as a
+   * stored Bot name is.
+   */
+  orchestratorName: BotNameSchema.optional(),
 });
 export type HelloResult = z.infer<typeof HelloResultSchema>;
 

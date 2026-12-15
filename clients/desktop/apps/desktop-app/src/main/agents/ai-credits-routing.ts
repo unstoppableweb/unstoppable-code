@@ -55,13 +55,12 @@ import {
   DEFAULT_CREDITS_CODEX_MODEL,
   getGatewayModelEntries,
   resolveModelAlias,
-  IPC_CHANNELS,
 } from '@canopy/desktop-shared/types';
 import type { CodexConfig } from '@canopy/execution-engine/lib/codex-model-config';
 import { isGuestAccount } from '@canopy/desktop-shared/lib/guest-account';
 import { aiCreditsOutrankAccountProxy } from '@canopy/desktop-shared/lib/account-proxy';
 import { hasUserSuppliedProviderCredential } from './user-supplied-credential';
-import { HelperNoBillingSourceError } from './helper-no-billing-source';
+import { HelperNoBillingSourceError } from '@canopy/desktop-shared/node/agent/helper-no-billing-source';
 import { getCanopyCloudBaseUrl } from '../canopy-cloud/config';
 import {
   isCanopyCloudAccountReadDegraded,
@@ -84,7 +83,7 @@ import {
   billedProviderFor,
   effectiveTabAiCreditsRouting,
 } from './effective-ai-credits-routing';
-import { getCodexGatewayProxyService } from './codex-gateway-proxy-service';
+import { getCodexGatewayProxyService } from '@canopy/core-runtime/node/agent/providers/codex';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   loadModelGatewayCredential,
@@ -105,7 +104,7 @@ import {
 } from '../lib/model-policy-state';
 import { effectivePersonalModelGateway } from '@canopy/desktop-shared/lib/org-model-gateway';
 import { getMockLlmOrigin } from '../lib/e2e-mock-control-plane';
-import { sendToAllWindows } from '../lib/window-send';
+import { agentHostHooks } from '@canopy/core-runtime/node/agent/host-hooks';
 import { logMainProcessError } from '../lib/main-process-logging';
 import {
   resolveBackgroundWorkOwner,
@@ -120,7 +119,7 @@ import {
   CLAUDE_BROKER_FORWARD_HEADERS,
   CODEX_BROKER_ALLOWED_PATHS,
   LOOPBACK_BROKER_AUTH_TOKEN,
-} from './gateway-broker-routes';
+} from '@canopy/desktop-shared/node/agent/gateway-broker-routes';
 import { buildAiCreditsProxyBaseUrl } from '@canopy/core-runtime/node/model-broker/broker-routes';
 import type { GatewayInferenceAdapter } from '@canopy/core-runtime/node/model-broker/gateway-proxy';
 import { gatewayInferenceAdapter } from '@canopy/protocol/model-gateway/presets';
@@ -492,6 +491,8 @@ function orgGatewayClaudeSideModelEnv(
     (candidate) =>
       candidate.origin === 'org-gateway' &&
       candidate.organizationId === entry.organizationId &&
+      // The same gateway only: a Bob chat never borrows a LiteLLM helper.
+      candidate.aiGatewayId === entry.aiGatewayId &&
       candidate.recommendedHarness === 'claude' &&
       !isModelBlockedByCurrentPolicy(candidate.modelId),
   );
@@ -528,6 +529,7 @@ export async function buildBrokeredOrgGatewayClaudeEnv(
   sessionId: string,
   requestBaseUrl: string,
   attribution?: AiCreditsAttribution,
+  trackGatewayTurn = false,
 ): Promise<Record<string, string>> {
   if (
     entry.origin !== 'org-gateway' ||
@@ -537,13 +539,19 @@ export async function buildBrokeredOrgGatewayClaudeEnv(
     throw new Error('The AI gateway route is incomplete.');
   }
   const organizationId = entry.organizationId;
+  const gatewayId = entry.aiGatewayId;
   const route = await getCodexGatewayProxyService().registerRoute({
     sessionId,
     upstreamUrl: requestBaseUrl,
+    trackGatewayTurn,
     allowedPaths: CLAUDE_BROKER_ALLOWED_PATHS,
     allowedQueries: CLAUDE_BROKER_ALLOWED_QUERIES,
     resolveToken: async () => {
-      const refreshed = await loadModelGatewayCredential(organizationId);
+      const refreshed = await loadModelGatewayCredential(
+        organizationId,
+        undefined,
+        gatewayId,
+      );
       return refreshed &&
         refreshed.baseUrlAtSave === entry.baseUrl &&
         !refreshed.lastError
@@ -561,6 +569,8 @@ export async function buildBrokeredOrgGatewayClaudeEnv(
         organizationId,
         status,
         credentialVersion,
+        undefined,
+        gatewayId,
       ),
   });
   return {
@@ -1426,7 +1436,13 @@ export async function resolveOrgGatewayCredential(
   ) {
     throw new Error('This model belongs to another AI gateway.');
   }
-  const credential = await loadModelGatewayCredential(entry.organizationId);
+  // The key of the gateway this model belongs to, never another gateway's
+  // at the same URL.
+  const credential = await loadModelGatewayCredential(
+    entry.organizationId,
+    undefined,
+    entry.aiGatewayId,
+  );
   if (
     !credential ||
     normalizeModelGatewayBaseUrl(credential.baseUrlAtSave) !==
@@ -1456,8 +1472,10 @@ export async function markOrgGatewayCredentialRejected(
   status: 401 | 403,
   credentialVersion?: string,
   expectedAccountId?: string,
+  gatewayId?: string,
 ): Promise<void> {
   if (status !== 401) return;
+  let updated = false;
   try {
     const rejection: Parameters<typeof markModelGatewayCredentialRejected> = [
       organizationId,
@@ -1465,16 +1483,22 @@ export async function markOrgGatewayCredentialRejected(
       credentialVersion,
     ];
     if (expectedAccountId !== undefined) rejection[3] = expectedAccountId;
-    const updated = await markModelGatewayCredentialRejected(...rejection);
-    if (updated) {
-      sendToAllWindows(
-        IPC_CHANNELS.modelGatewayCredentialChanged,
-        organizationId,
-      );
-    }
+    if (gatewayId !== undefined) rejection[4] = gatewayId;
+    updated = await markModelGatewayCredentialRejected(...rejection);
   } catch {
     // Rejection bookkeeping is best-effort and must not replace the provider's
     // actionable HTTP error when secure storage is unavailable or unwritable.
+  }
+  if (!updated) return;
+  // Read only when there is a change to broadcast, outside the best-effort
+  // catches: the bookkeeping never depends on the host, and a missing agent
+  // host (a composition bug) is not swallowed.
+  const hooks = agentHostHooks();
+  try {
+    hooks.publishModelGatewayCredentialChanged(organizationId, gatewayId);
+  } catch {
+    // The banner refresh is best-effort too: a failed push must not replace
+    // the provider's actionable HTTP error either.
   }
 }
 
@@ -1829,6 +1853,8 @@ async function resolveRoutingOverride(
       resolveToken: async () => {
         const refreshed = await loadModelGatewayCredential(
           entry.organizationId ?? '',
+          undefined,
+          entry.aiGatewayId,
         );
         return refreshed &&
           refreshed.baseUrlAtSave === entry.baseUrl &&
@@ -1846,6 +1872,8 @@ async function resolveRoutingOverride(
           entry.organizationId ?? '',
           status,
           credentialVersion,
+          undefined,
+          entry.aiGatewayId,
         ),
     });
     return {

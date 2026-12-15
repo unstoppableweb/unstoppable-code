@@ -23,10 +23,15 @@ import {
   type WorktreeListRepository,
 } from './worktree-list-repository';
 
-export {
+import {
   CoreWorkspaceRecordsWorkspaceIdSchema,
   CoreWorkspaceRecordsWorktreeIdSchema,
 } from '@canopy/protocol/canopy-core/core';
+
+export {
+  CoreWorkspaceRecordsWorkspaceIdSchema,
+  CoreWorkspaceRecordsWorktreeIdSchema,
+};
 
 /** Staged record images only; a direct atomic file writer cannot bind here. */
 export type W5RecordImageStore = W5FileStore &
@@ -69,13 +74,8 @@ function validateRecordRoot(root: string): void {
 }
 
 function validateRecordWorkspace(workspaceId: string): void {
-  if (
-    !workspaceId ||
-    workspaceId === '.' ||
-    workspaceId === '..' ||
-    /[/\\\0]/.test(workspaceId)
-  )
-    throw new Error('W5 record workspace ID must be a single path component');
+  if (!CoreWorkspaceRecordsWorkspaceIdSchema.safeParse(workspaceId).success)
+    throw new Error('W5 record workspace ID is invalid');
 }
 
 function recordPaths(root: () => string): (target: W5CaptureFile) => string {

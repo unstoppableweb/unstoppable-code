@@ -13,11 +13,23 @@ import { inspect } from 'node:util';
 import { join } from 'node:path';
 import log from 'electron-log/main.js';
 import { executionSecretFingerprints } from '@canopy/core-runtime/node/execution-secrets';
-import type { WorkerScriptExecuteParams } from '@canopy/protocol/canopy-core';
-import {
-  SHARED_CONTAINER_VIEWER_PROJECT_ID,
-  type ScriptDescriptor,
-  type UserEnvironmentEntry,
+import type {
+  CanopyCallerDescriptor,
+  WorkerScriptExecuteParams,
+  WorkerScriptExecution,
+} from '@canopy/protocol/canopy-core';
+import type * as ScriptExecution from '@canopy/core-runtime/node/script/execution';
+import type * as DaemonAccess from '../electron-daemon-access';
+import type * as DaemonScriptRoute from '../../lib/daemon-script-route';
+import type * as CorePlatform from '@canopy/core-platform';
+import type * as CoreRuntimeNode from '@canopy/core-runtime/node';
+import type * as Protocol from '@canopy/protocol/canopy-core';
+import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import { getResolvedCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
+import type { PlatformOperatingSystem } from '@canopy/core-runtime';
+import type {
+  ScriptDescriptor,
+  UserEnvironmentEntry,
 } from '@canopy/desktop-shared/types';
 import { createDefaultEnvironmentConfig } from '@canopy/desktop-shared/lib/user-environment';
 import {
@@ -44,33 +56,331 @@ jest.mock('../../lib/github-pat-env', () => ({
   readGitHubPatForExecution: jest.fn(),
 }));
 jest.mock('../../lib/linear-auth', () => ({ resolveLinearToken: jest.fn() }));
-jest.mock('../../shared-containers/run-env-store', () => ({
-  readSharedContainerRunEnvironment: jest.fn(),
-}));
 jest.mock('../../resource-monitor', () => ({
   getResourceMonitorService: (): unknown => ({
     registerProcess: (): unknown => ({ unregister: (): void => undefined }),
   }),
 }));
+// CAN-4737: the host platform a lifecycle run's placement reads; unset reads
+// the real host.
+const mockPlatform: { value?: PlatformOperatingSystem } = {};
+jest.mock('@canopy/core-platform', () => {
+  const actual = jest.requireActual<typeof CorePlatform>(
+    '@canopy/core-platform',
+  );
+  return {
+    ...actual,
+    hostPlatformOperatingSystem: (): PlatformOperatingSystem =>
+      mockPlatform.value ?? actual.hostPlatformOperatingSystem(),
+  };
+});
+// CAN-4737: the daemon's side of a routed run, as the real route reports it:
+// the worker's relay hears the run, then the daemon's result comes back.
+const mockDaemonRoute: {
+  contexts: unknown[];
+  sent: WorkerScriptExecuteParams[];
+  reply: 'served' | 'unreachable';
+  select: boolean;
+} = { contexts: [], sent: [], reply: 'served', select: true };
+// CAN-9913: the run, definition and clear routes reach main's script session
+// through the real route, over the fake session below.
+function mockRealScriptRoute(): typeof DaemonScriptRoute {
+  return jest.requireActual<typeof DaemonScriptRoute>(
+    '../../lib/daemon-script-route',
+  );
+}
+jest.mock('../../lib/daemon-script-route', () => ({
+  onDaemonScriptSession: (
+    ...args: Parameters<typeof DaemonScriptRoute.onDaemonScriptSession>
+  ): unknown => mockRealScriptRoute().onDaemonScriptSession(...args),
+  daemonScriptSession: (): unknown =>
+    mockRealScriptRoute().daemonScriptSession(),
+  noteDaemonScriptFallback: (error: unknown): boolean =>
+    mockRealScriptRoute().noteDaemonScriptFallback(error),
+  isDaemonScriptRunLogPlace: (
+    scope: Parameters<typeof DaemonScriptRoute.isDaemonScriptRunLogPlace>[0],
+  ): boolean => mockRealScriptRoute().isDaemonScriptRunLogPlace(scope),
+  selectDaemonScripts: (context: unknown): boolean => {
+    mockDaemonRoute.contexts.push(context);
+    return mockDaemonRoute.select;
+  },
+  executeScriptInDaemon: (args: {
+    params: WorkerScriptExecuteParams;
+    worker: ScriptExecution.ScriptExecutionWorker;
+  }): Promise<unknown> => {
+    mockDaemonRoute.sent.push(args.params);
+    if (mockDaemonRoute.reply === 'unreachable')
+      return Promise.reject(
+        jest
+          .requireActual<
+            typeof ScriptExecution
+          >('@canopy/core-runtime/node/script/execution')
+          .scriptPlacementUnreachableError(),
+      );
+    const relay = args.worker.relay(args.params.executionId);
+    relay.processStarted();
+    relay.finished({
+      success: true,
+      exitCode: 0,
+      output: 'from-daemon',
+      timedOut: false,
+      durationMs: 1,
+      outputBytes: 11,
+      outputTruncated: false,
+      failure: null,
+    });
+    return Promise.resolve({
+      result: {
+        executionId: args.params.executionId,
+        status: 'success',
+        exitCode: 0,
+        timedOut: false,
+        durationMs: 1,
+        outputBytes: 11,
+        outputTruncated: false,
+        recorded: true,
+      },
+      servedByDaemon: true,
+    });
+  },
+}));
+// CAN-4737: some rows load the real route; while they run, main's daemon
+// session is this fake, which records the cancels the sweep sends and the
+// runs sent, and serves each run's output stream.
+const mockDaemonSession: {
+  active: boolean;
+  cancels: unknown[];
+  answer: (params: unknown) => Promise<unknown>;
+  /** The setup cancels main sent the daemon (CAN-4737), apart from the drains. */
+  setupCancels: unknown[];
+  /** Each setup cancel's call options, which carry its deadline. */
+  setupCancelOptions: unknown[];
+  setupAnswer: (params: unknown) => Promise<unknown>;
+  /** While set, the daemon's filesystem roots put a project run here. */
+  place?: string;
+  sent: unknown[];
+  ends: Map<unknown, () => void>;
+  stream: () => Promise<void>;
+  /** Runs as each send session is handed out. */
+  connect: () => void;
+  /** While set, preparing the daemon's host fails, before any session. */
+  hostFails?: boolean;
+  /** Answers each query the session takes. */
+  query: (operation: string, params: unknown) => Promise<unknown>;
+  /** Set on a query, to abort the session that took it. */
+  dropOnQuery?: boolean;
+  /** Each non-run instruction's call options, as sent. */
+  instructionOptions: unknown[];
+} = {
+  active: false,
+  cancels: [],
+  answer: () => Promise.resolve({}),
+  setupCancels: [],
+  setupCancelOptions: [],
+  setupAnswer: () => Promise.resolve({}),
+  sent: [],
+  ends: new Map(),
+  stream: () => Promise.resolve(),
+  connect: () => undefined,
+  query: () => Promise.resolve({}),
+  instructionOptions: [],
+};
+function mockExecutionIdOf(params: unknown): unknown {
+  if (typeof params !== 'object' || params === null) return undefined;
+  return 'executionId' in params ? params.executionId : undefined;
+}
+jest.mock('../daemon-scope-resolver', () => ({
+  getDaemonScopeResolver: (): Promise<unknown> =>
+    Promise.resolve(() => Promise.resolve({})),
+}));
+jest.mock('@canopy/core-runtime/node', () => {
+  const actual = jest.requireActual<typeof CoreRuntimeNode>(
+    '@canopy/core-runtime/node',
+  );
+  return {
+    ...actual,
+    readFilesystemScope: (
+      ...args: Parameters<typeof actual.readFilesystemScope>
+    ): unknown =>
+      mockDaemonSession.place === undefined
+        ? actual.readFilesystemScope(...args)
+        : Promise.resolve({
+            byId: new Map([
+              [
+                'workspace',
+                { kind: 'repo', absolutePath: mockDaemonSession.place },
+              ],
+            ]),
+          }),
+  };
+});
+jest.mock('../electron-daemon-access', () => {
+  const actual = jest.requireActual<typeof DaemonAccess>(
+    '../electron-daemon-access',
+  );
+  return {
+    ...actual,
+    getElectronDaemonFilesContext: (
+      ...args: Parameters<typeof actual.getElectronDaemonFilesContext>
+    ): ReturnType<typeof actual.getElectronDaemonFilesContext> =>
+      mockDaemonSession.active && mockDaemonSession.hostFails === true
+        ? Promise.reject(new Error('The data root could not be prepared.'))
+        : mockDaemonSession.active
+          ? Promise.resolve({
+              authorityId: 'authority',
+              canonicalDataRoot: 'data-root',
+            })
+          : actual.getElectronDaemonFilesContext(...args),
+    getElectronDaemonConnections: (
+      ...args: Parameters<typeof actual.getElectronDaemonConnections>
+    ): unknown =>
+      mockDaemonSession.active
+        ? {
+            get: (): Promise<unknown> => {
+              mockDaemonSession.connect();
+              const session = new AbortController();
+              return Promise.resolve({
+                client: {
+                  signal: session.signal,
+                  query: (
+                    operation: string,
+                    params: unknown,
+                  ): Promise<unknown> => {
+                    if (mockDaemonSession.dropOnQuery === true) {
+                      session.abort();
+                      return Promise.reject(
+                        new Error('The session closed under the read.'),
+                      );
+                    }
+                    return mockDaemonSession.query(operation, params);
+                  },
+                  instruction: (
+                    operation: string,
+                    params: unknown,
+                    options?: unknown,
+                  ): Promise<unknown> => {
+                    if (operation === 'core.worktree.setup.cancel') {
+                      // As the real client does, check the wire request
+                      // before transport; an invalid one never arrives.
+                      const protocol = jest.requireActual<typeof Protocol>(
+                        '@canopy/protocol/canopy-core',
+                      );
+                      const metadata =
+                        typeof options === 'object' &&
+                        options !== null &&
+                        'metadata' in options
+                          ? options.metadata
+                          : undefined;
+                      const valid = protocol
+                        .composeCanopyOperationEnvelopes(
+                          operation,
+                          protocol.CORE_WORKTREE_SETUP_INSTRUCTIONS[operation],
+                        )
+                        .request.safeParse({
+                          jsonrpc: '2.0',
+                          id: 0,
+                          method: operation,
+                          params: Object.assign(
+                            {},
+                            params,
+                            metadata === undefined ? {} : { _meta: metadata },
+                          ),
+                        }).success;
+                      if (!valid)
+                        return Promise.reject(
+                          new Error('Invalid request metadata.'),
+                        );
+                      mockDaemonSession.setupCancels.push(params);
+                      mockDaemonSession.setupCancelOptions.push(options);
+                      return mockDaemonSession.setupAnswer(params);
+                    }
+                    if (operation !== 'worker.script.execute') {
+                      mockDaemonSession.instructionOptions.push(options);
+                      mockDaemonSession.cancels.push(params);
+                      return mockDaemonSession.answer(params);
+                    }
+                    const executionId = mockExecutionIdOf(params);
+                    mockDaemonSession.sent.push(executionId);
+                    mockDaemonSession.ends.get(executionId)?.();
+                    return Promise.resolve({
+                      executionId,
+                      status: 'success',
+                      exitCode: 0,
+                      timedOut: false,
+                      durationMs: 1,
+                      outputBytes: 0,
+                      outputTruncated: false,
+                      recorded: true,
+                    });
+                  },
+                  openStream: async (
+                    _operation: string,
+                    params: unknown,
+                  ): Promise<unknown> => {
+                    await mockDaemonSession.stream();
+                    return {
+                      onFrame: (
+                        listener: (frame: unknown) => void,
+                      ): (() => void) => {
+                        mockDaemonSession.ends.set(
+                          mockExecutionIdOf(params),
+                          () => listener({ kind: 'end', outcome: 'completed' }),
+                        );
+                        return (): void => undefined;
+                      },
+                      close: (): void => undefined,
+                    };
+                  },
+                },
+              });
+            },
+          }
+        : actual.getElectronDaemonConnections(...args),
+  };
+});
 
-import {
-  createCoreOperationAdapter,
-  type CoreOperationAdapter,
-} from '../core-operation-adapter';
+import type { CoreOperationAdapter } from '../core-operation-adapter';
+import { createCoreOperationAdapter } from '../../../__tests__/local-core-operation-adapter';
 import {
   createDesktopRuntime,
   type DesktopCanopyDispatcher,
 } from '../desktop-runtime';
 import { createWorkerScriptAdapter } from '../worker-script-adapter';
-import { runDesktopScript, cancelScriptRuns } from '../../lib/script-execution';
+import { createCoreScriptDefinitionsAdapter } from '../core-script-definitions-adapter';
+import { snapshotWorkCounters } from '@canopy/desktop-shared/node/work-counters';
+import { readIpcOperationFailure } from '@canopy/desktop-shared/ipc/operation-failure';
+import { operationFailurePresentation } from '@canopy/protocol/app-errors/operation-codes';
+import {
+  cancelWorktreeSetup,
+  loadWorktreeScriptRuns,
+  readScriptRunTail,
+} from '../../services/scripts-service';
+import {
+  runDesktopScript,
+  cancelScriptRuns,
+  type ScriptInvocation,
+} from '../../lib/script-execution';
+import {
+  isDaemonScriptRunEligible,
+  scriptRunHistoryCaller,
+} from '../../lib/daemon-script-route-context';
+import { forwardedClearKey } from '../../lib/daemon-script-write-route';
+import { readScriptSourceInfo } from '../../lib/script-source-info';
+import { DaemonScriptRuns } from '../../lib/daemon-script-runs';
+import {
+  desktopScriptWorker,
+  setExternalScriptRuns,
+  stopAllRunningShellScripts,
+} from '../../lib/script-runner';
 import {
   initializeUserEnvironmentRuntime,
   invalidateUserEnvironmentInjectionCache,
 } from '../../lib/user-environment-runtime';
 import { getDesktopExecutionSecrets } from '../../execution-secrets/owner';
+import { markUnreachable } from '../electron-daemon-connection';
+import { getElectronDaemonHealth } from '../electron-daemon-health';
 import { readEnvironmentConfig } from '../../lib/user-environment-store';
 import { readGitHubPatForExecution } from '../../lib/github-pat-env';
-import { readSharedContainerRunEnvironment } from '../../shared-containers/run-env-store';
 import * as paths from '../../lib/paths';
 
 const canaries = [
@@ -85,7 +395,6 @@ let beforeWorker: () => void;
 let logs: unknown[][];
 let inWorker: boolean;
 let config = createDefaultEnvironmentConfig('2026-11-05T00:00:00.000Z');
-let runValues: UserEnvironmentEntry[];
 const originalEnv = process.env;
 
 function quote(value: string): string {
@@ -123,21 +432,12 @@ function parsedEnv(output: string): Record<string, unknown> {
     throw new Error('Missing environment output');
   return Object.fromEntries(Object.entries(value));
 }
-async function run(
-  key: string,
-  shared = false,
-): Promise<Record<string, unknown>> {
+async function run(key: string): Promise<Record<string, unknown>> {
   inWorker = false;
   const result = await runDesktopScript({
-    projectId: shared ? SHARED_CONTAINER_VIEWER_PROJECT_ID : 'workspace',
+    projectId: 'workspace',
     worktreeId: 'worktree',
-    context: shared
-      ? {
-          kind: 'shared-container',
-          repoId: 'repo',
-          environmentKeys: ['DECLARED', 'EMPTY', 'GH_TOKEN', 'PATH'],
-        }
-      : { kind: 'project' },
+    context: { kind: 'project' },
     script: descriptor(key),
     invocation: 'manual-run',
     command: command(),
@@ -165,6 +465,7 @@ beforeEach(() => {
   captured = [];
   inWorker = false;
   beforeWorker = (): void => undefined;
+  mockPlatform.value = undefined;
   for (const name of ['debug', 'info', 'warn', 'error', 'log'] as const) {
     jest.spyOn(console, name).mockImplementation((...args: unknown[]): void => {
       logs.push(args);
@@ -204,23 +505,8 @@ beforeEach(() => {
       expect(new Error().stack).toContain('/execution-secrets/reader');
     return canaries[1];
   });
-  runValues = [
-    { key: 'DECLARED', value: canaries[2], secret: true },
-    { key: 'EMPTY', value: '', secret: true },
-    { key: 'UNDECLARED', value: 'omit', secret: true },
-    { key: 'GH_TOKEN', value: canaries[1], secret: true },
-    { key: 'PATH', value: '/forbidden', secret: true },
-  ];
-  jest.mocked(readSharedContainerRunEnvironment).mockImplementation(() => {
-    if (inWorker)
-      expect(new Error().stack).toContain('/execution-secrets/reader');
-    return Promise.resolve(runValues);
-  });
   jest
     .spyOn(paths, 'getWorktreeDir')
-    .mockReturnValue(join(mockRoot, 'checkout'));
-  jest
-    .spyOn(paths, 'getSharedContainerRunRepoDir')
     .mockReturnValue(join(mockRoot, 'checkout'));
   jest
     .spyOn(paths, 'getWorktreeDataDir')
@@ -245,7 +531,6 @@ beforeEach(() => {
     inWorker = true;
     jest.mocked(readEnvironmentConfig).mockClear();
     jest.mocked(readGitHubPatForExecution).mockClear();
-    jest.mocked(readSharedContainerRunEnvironment).mockClear();
     return execute(params, context);
   };
   runtime = createDesktopRuntime({
@@ -293,18 +578,6 @@ it('a script run receives its secrets only by redeeming its bindings', async () 
   expect(readEnvironmentConfig).toHaveBeenCalledTimes(1);
   expect(readGitHubPatForExecution).toHaveBeenCalledTimes(1);
 });
-it('a shared-container run gets only its declared values', async () => {
-  const env = await run('shared', true);
-  expect(env.DECLARED).toBe(canaries[2]);
-  expect(env.EMPTY).toBe('');
-  expect(env.UNDECLARED).toBeUndefined();
-  expect(env.GH_TOKEN).toBeUndefined();
-  expect(env.SECRET_KEY).toBeUndefined();
-  expect(env.PATH).not.toBe('/forbidden');
-  expect(readSharedContainerRunEnvironment).toHaveBeenCalledTimes(1);
-  expect(readEnvironmentConfig).not.toHaveBeenCalled();
-  expect(readGitHubPatForExecution).not.toHaveBeenCalled();
-});
 it('a removed value refuses the run before it is logged', async () => {
   beforeWorker = (): void => {
     config.environments = config.environments.filter(
@@ -342,18 +615,6 @@ it('a removed value refuses the run before it is logged', async () => {
 });
 it('no secret value reaches the ledger, run records or logs', async () => {
   await run('scan-project');
-  await run('scan-shared', true);
-  inWorker = false;
-  jest
-    .mocked(readSharedContainerRunEnvironment)
-    .mockRejectedValueOnce(new Error(canaries[2]));
-  const error: unknown = await run('unreadable-shared', true).catch(
-    (error: unknown): unknown => error,
-  );
-  expect(error).toMatchObject({
-    payload: { code: 'worker.executionSecret.unavailable' },
-  });
-  expect(inspect(error, { depth: null })).not.toContain(canaries[2]);
   scan();
 });
 
@@ -414,4 +675,1803 @@ it('stops a launch while binding discovery is pending', async () => {
   expect(stopped.stopped.map((run) => run.executionId)).toContain(
     'pending-discovery',
   );
+});
+
+// CAN-4737: worktree setup and workspace lifecycle runs execute on the
+// daemon, as main's own lifecycle work; Electron main still redeems their
+// secrets. A quit stops them, as on develop; a setup cancel after a relaunch
+// finds, from the run log, a setup run that outlived Electron (a crash).
+describe('lifecycle script runs on the daemon (CAN-4737)', () => {
+  beforeEach(() => {
+    mockDaemonRoute.contexts = [];
+    mockDaemonRoute.sent = [];
+    mockDaemonRoute.reply = 'served';
+    mockDaemonRoute.select = true;
+    // Placement decides as macOS; a run kept here executes on the real host.
+    mockPlatform.value = 'darwin';
+    beforeWorker = (): void => {
+      mockPlatform.value = undefined;
+    };
+  });
+  function lifecycleRun(
+    key: string,
+    invocation: ScriptInvocation,
+  ): ReturnType<typeof runDesktopScript> {
+    inWorker = false;
+    return runDesktopScript({
+      projectId: 'workspace',
+      worktreeId: 'worktree',
+      context: { kind: 'project' },
+      script: descriptor(key),
+      invocation,
+      command: command(),
+      timeoutSeconds: 10,
+      interactive: false,
+      backgroundPriority: true,
+      runId: key,
+    });
+  }
+
+  it('sends a worktree setup run to the daemon at background priority, secrets bound', async () => {
+    const result = await lifecycleRun('setup', 'automatic-setup');
+    expect(mockDaemonRoute.contexts).toEqual([
+      { localWindow: false, lifecycle: true },
+    ]);
+    expect(mockDaemonRoute.sent).toHaveLength(1);
+    const [sent] = mockDaemonRoute.sent;
+    expect(sent?.priority).toBe('background');
+    expect(sent?.record?.invocation).toBe('automatic-setup');
+    expect(sent?.secrets?.length).toBeGreaterThan(0);
+    expect(result.response).toMatchObject({
+      success: true,
+      exitCode: 0,
+      output: 'from-daemon',
+    });
+    // Nothing ran in this process, so this process wrote no run log.
+    expect(readdirSync(join(mockRoot, 'logs'))).toEqual([]);
+  });
+
+  it('sends a workspace lifecycle run to the daemon', async () => {
+    await lifecycleRun('workspace-setup', 'workspace-lifecycle');
+    expect(
+      mockDaemonRoute.sent.map((params) => params.record?.invocation),
+    ).toEqual(['workspace-lifecycle']);
+  });
+
+  it('keeps a lifecycle run that names a shell in process; an empty shell setting still goes to the daemon', async () => {
+    // The daemon resolves a named shell on its own PATH, not Electron's.
+    const run = (
+      key: string,
+      shell: ScriptDescriptor['shell'],
+    ): ReturnType<typeof runDesktopScript> => {
+      inWorker = false;
+      return runDesktopScript({
+        projectId: 'workspace',
+        worktreeId: 'worktree',
+        context: { kind: 'project' },
+        script: { ...descriptor(key), shell },
+        invocation: 'automatic-setup',
+        command: command(),
+        timeoutSeconds: 10,
+        interactive: false,
+        backgroundPriority: true,
+        runId: key,
+      });
+    };
+    const named = await run('named-shell', { mac: 'bash', linux: 'bash' });
+    expect(mockDaemonRoute.contexts).toEqual([]);
+    expect(mockDaemonRoute.sent).toEqual([]);
+    expect(named.response.success).toBe(true);
+    // The in-process run reset placement to the real host; decide as macOS.
+    mockPlatform.value = 'darwin';
+    await run('empty-shell', {});
+    expect(
+      mockDaemonRoute.sent.map((params) => params.record?.script.scriptKey),
+    ).toEqual(['empty-shell']);
+  });
+
+  it('keeps a Windows or Linux lifecycle run with no shell in process; macOS sends it to the daemon', async () => {
+    // Only macOS's default shell comes from the run's own SHELL.
+    for (const platform of ['win32', 'linux'] as const) {
+      mockPlatform.value = platform;
+      const result = await lifecycleRun(platform, 'automatic-setup');
+      expect(result.response.success).toBe(true);
+    }
+    expect(mockDaemonRoute.contexts).toEqual([]);
+    expect(mockDaemonRoute.sent).toEqual([]);
+    expect(captured.map((params) => params.executionId)).toEqual([
+      'win32',
+      'linux',
+    ]);
+    mockPlatform.value = 'darwin';
+    await lifecycleRun('darwin', 'automatic-setup');
+    expect(
+      mockDaemonRoute.sent.map((params) => params.record?.script.scriptKey),
+    ).toEqual(['darwin']);
+  });
+
+  it('keeps a macOS lifecycle run in process when its environment has no absolute SHELL', async () => {
+    // Without one, Electron falls back to bash and the daemon to the account's login shell.
+    const userShell = (entry: UserEnvironmentEntry): void => {
+      config.environments
+        .find((environment) => environment.id === 'secrets')
+        ?.variables.push(entry);
+      writeFileSync(
+        join(mockRoot, 'fixtures', 'environments.json'),
+        JSON.stringify({ version: 2, data: config }),
+      );
+      invalidateUserEnvironmentInjectionCache();
+    };
+    const cases: [string, () => void][] = [
+      [
+        'unset',
+        (): void => {
+          delete process.env.SHELL;
+        },
+      ],
+      [
+        'relative',
+        (): void => {
+          process.env.SHELL = 'zsh';
+        },
+      ],
+      // Electron's SHELL is absolute; the user's value for the run is not.
+      [
+        'override',
+        (): void => {
+          process.env.SHELL = '/bin/bash';
+          userShell({ key: 'SHELL', value: 'zsh' });
+        },
+      ],
+      // A secret's value is not known before the run.
+      [
+        'secret',
+        (): void => {
+          config.environments
+            .find((environment) => environment.id === 'secrets')
+            ?.variables.pop();
+          userShell({ key: 'SHELL', value: '/bin/bash', secret: true });
+        },
+      ],
+    ];
+    for (const [key, arrange] of cases) {
+      arrange();
+      const result = await lifecycleRun(key, 'automatic-setup');
+      expect(result.response.success).toBe(true);
+    }
+    expect(mockDaemonRoute.contexts).toEqual([]);
+    expect(mockDaemonRoute.sent).toEqual([]);
+    expect(captured.map((params) => params.executionId)).toEqual([
+      'unset',
+      'relative',
+      'override',
+      'secret',
+    ]);
+  });
+
+  it('keeps a manual run outside the lifecycle route in process', async () => {
+    const env = await run('manual');
+    expect(env.PUBLIC_KEY).toBe('public');
+    expect(mockDaemonRoute.contexts).toEqual([]);
+    expect(mockDaemonRoute.sent).toEqual([]);
+  });
+
+  it('fails a setup run whose daemon stopped answering after the send, with no rerun here', async () => {
+    mockDaemonRoute.reply = 'unreachable';
+    await expect(lifecycleRun('lost', 'automatic-setup')).rejects.toMatchObject(
+      {
+        payload: { code: 'worker.script.placementUnreachable' },
+      },
+    );
+    expect(mockDaemonRoute.sent).toHaveLength(1);
+    expect(readdirSync(join(mockRoot, 'logs'))).toEqual([]);
+  });
+
+  it('admits a background run on the route and still refuses a terminal-backed one', () => {
+    const params: WorkerScriptExecuteParams = {
+      scope: { workspaceId: 'workspace', worktreeId: 'worktree' },
+      executionId: 'eligibility',
+      context: { kind: 'project' },
+      command: 'true',
+      shellStartup: 'interactive',
+      timeoutMs: 1_000,
+      priority: 'background',
+      record: {
+        script: descriptor('eligibility'),
+        invocation: 'automatic-setup',
+      },
+    };
+    expect(isDaemonScriptRunEligible(params)).toBe(true);
+    expect(isDaemonScriptRunEligible({ ...params, terminal: {} })).toBe(false);
+  });
+
+  it('a quit stops every daemon run, setup and workspace lifecycle included', () => {
+    const runs = new DaemonScriptRuns({
+      sweep: (): Promise<void> => Promise.resolve(),
+    });
+    const begin = (
+      runId: string,
+      invocation: ScriptInvocation,
+    ): ReturnType<DaemonScriptRuns['begin']> =>
+      runs.begin({
+        projectId: 'workspace',
+        worktreeId: 'worktree',
+        scriptKey: runId,
+        runId,
+        invocation,
+      });
+    const setup = begin('setup', 'automatic-setup');
+    const workspace = begin('workspace', 'workspace-lifecycle');
+    const manual = begin('manual', 'manual-run');
+    runs.stopAll();
+    // Survival across a quit waits for create on the daemon (C1/C2): the
+    // runtime's shutdown would cancel a routed run anyway.
+    expect(setup.signal.aborted).toBe(true);
+    expect(workspace.signal.aborted).toBe(true);
+    expect(manual.signal.aborted).toBe(true);
+  });
+
+  it('a quit still stops a setup run Electron main runs itself', async () => {
+    mockDaemonRoute.select = false;
+    const pidFile = join(mockRoot, 'fixtures', 'in-process-setup.pid');
+    const alive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        // ESRCH: the script's own child can't refuse the probe with EPERM.
+        return false;
+      }
+    };
+    const settle = async (done: () => boolean): Promise<void> => {
+      const deadline = Date.now() + 5_000;
+      while (!done()) {
+        if (Date.now() > deadline)
+          throw new Error('The awaited state never came.');
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    };
+    const launch = runDesktopScript({
+      projectId: 'workspace',
+      worktreeId: 'worktree',
+      context: { kind: 'project' },
+      script: descriptor('in-process-setup'),
+      invocation: 'automatic-setup',
+      command: `${quote(process.execPath)} -e 'require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => undefined, 30000)'`,
+      timeoutSeconds: 60,
+      interactive: false,
+      backgroundPriority: true,
+      runId: 'in-process-setup',
+    });
+    // The stop must reach the script itself, not only its starting shell.
+    await settle(() =>
+      readdirSync(join(mockRoot, 'fixtures')).includes('in-process-setup.pid'),
+    );
+    await settle(() => readFileSync(pidFile, 'utf8') !== '');
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    stopAllRunningShellScripts();
+    const result = await launch;
+    expect(mockDaemonRoute.sent).toEqual([]);
+    // Cancelled, as the worker records a run: no exit code and no timeout.
+    expect(result.response).toMatchObject({
+      success: false,
+      exitCode: null,
+      timedOut: false,
+    });
+    await settle(() => !alive(pid));
+    // On Linux, `bash -li` can ignore SIGTERM while it sources the profile, so the stop ends at FORCE_KILL_DELAY_MS (5 s).
+  }, 15_000);
+
+  it('a setup cancel still drains a daemon setup run', async () => {
+    const runs = new DaemonScriptRuns({
+      sweep: (): Promise<void> => Promise.resolve(),
+    });
+    const setup = runs.begin({
+      projectId: 'workspace',
+      worktreeId: 'worktree',
+      scriptKey: 'setup',
+      runId: 'setup',
+      invocation: 'automatic-setup',
+    });
+    setup.markStarted();
+    setup.signal.addEventListener('abort', () => setup.end());
+    const stopped = await runs.drainMatching(
+      { projectId: 'workspace', worktreeId: 'worktree' },
+      (tracking) => tracking.invocation === 'automatic-setup',
+    );
+    expect(setup.signal.aborted).toBe(true);
+    expect(stopped.map((run) => run.tracking?.runId)).toEqual(['setup']);
+  });
+
+  it('a setup cancel drains the daemon before it stops a mirrored setup run', async () => {
+    // A plain stop could settle the run's logged row before the sweep reads
+    // it, and the sweep would then skip the key.
+    const abortedAtSweep: boolean[] = [];
+    const mirror: { signal?: AbortSignal } = {};
+    const runs = new DaemonScriptRuns({
+      sweep: (): Promise<void> => {
+        abortedAtSweep.push(mirror.signal?.aborted ?? true);
+        return Promise.resolve();
+      },
+    });
+    const setup = runs.begin({
+      projectId: 'workspace',
+      worktreeId: 'worktree',
+      scriptKey: 'setup',
+      runId: 'setup',
+      invocation: 'automatic-setup',
+    });
+    mirror.signal = setup.signal;
+    setup.markStarted();
+    setup.signal.addEventListener('abort', () => setup.end());
+    const stopped = await runs.drainMatching(
+      { projectId: 'workspace', worktreeId: 'worktree' },
+      (tracking) => tracking.invocation === 'automatic-setup',
+    );
+    expect(abortedAtSweep).toEqual([false]);
+    expect(stopped.map((run) => run.tracking?.runId)).toEqual(['setup']);
+  });
+
+  // The daemon's run log after a relaunch: the latest row of each key, from
+  // runs an earlier Electron main sent, none of them in this process. Like
+  // the real sweep, the fake drains the keys of the rows `include` admits,
+  // running ones by default.
+  interface LoggedRow {
+    status?: WorkerScriptExecution['status'];
+    lifecycle?: WorkerScriptExecution['script']['lifecycle'];
+    executionId?: string;
+  }
+  function loggedRun(
+    key: string,
+    invocation: ScriptInvocation,
+    row: LoggedRow = {},
+  ): WorkerScriptExecution {
+    return {
+      executionId: row.executionId ?? `earlier-${key}`,
+      script: {
+        ...descriptor(key),
+        ...(row.lifecycle ? { lifecycle: row.lifecycle } : {}),
+      },
+      invocation,
+      status: row.status ?? 'running',
+      startedAt: new Date(0).toISOString(),
+      completedAt: null,
+      exitCode: null,
+      timedOut: false,
+      durationMs: 0,
+    };
+  }
+  async function cancelAgainstRunLog(
+    logged: Array<[string, ScriptInvocation, LoggedRow?]>,
+  ): Promise<string[]> {
+    const log = logged.map(([key, invocation, row]) =>
+      loggedRun(key, invocation, row),
+    );
+    const drained: string[] = [];
+    setExternalScriptRuns(
+      new DaemonScriptRuns({
+        sweep: (
+          _projectId,
+          _worktreeId,
+          include = (execution): boolean => execution.status === 'running',
+        ): Promise<void> => {
+          drained.push(
+            ...log
+              .filter(include)
+              .map((execution) => execution.script.scriptKey),
+          );
+          return Promise.resolve();
+        },
+      }),
+    );
+    try {
+      await cancelWorktreeSetup({
+        projectId: 'workspace',
+        worktreeId: 'worktree',
+      });
+    } finally {
+      setExternalScriptRuns(null);
+    }
+    return drained;
+  }
+
+  it('a setup cancel drains a setup run an earlier process sent, from the run log', async () => {
+    expect(
+      await cancelAgainstRunLog([
+        ['setup', 'automatic-setup'],
+        ['before-setup', 'workspace-lifecycle'],
+      ]),
+    ).toEqual(['setup', 'before-setup']);
+  });
+
+  it('a setup cancel leaves a running manual run of another script', async () => {
+    expect(await cancelAgainstRunLog([['lint', 'manual-run']])).toEqual([]);
+  });
+
+  it('a setup cancel drains a setup key whose logged row is a later, settled manual run', async () => {
+    // The surviving setup run is live in the daemon but hidden behind the row.
+    expect(
+      await cancelAgainstRunLog([
+        ['setup', 'manual-run', { status: 'success', lifecycle: 'setup' }],
+      ]),
+    ).toEqual(['setup']);
+  });
+
+  it('a setup cancel aborts a matching run still being sent, without reporting it', async () => {
+    const runs = new DaemonScriptRuns({
+      sweep: (): Promise<void> => Promise.resolve(),
+    });
+    const sending = runs.begin({
+      projectId: 'workspace',
+      worktreeId: 'worktree',
+      scriptKey: 'setup',
+      runId: 'sending',
+      invocation: 'automatic-setup',
+    });
+    sending.signal.addEventListener('abort', () => sending.end());
+    const stopped = await runs.drainMatching(
+      { projectId: 'workspace', worktreeId: 'worktree' },
+      (tracking) => tracking.invocation === 'automatic-setup',
+    );
+    // Aborted, its send is fenced; never started, it is not reported.
+    expect(sending.signal.aborted).toBe(true);
+    expect(stopped).toEqual([]);
+  });
+
+  it('a setup cancel drains a setup key whose logged row is a run of this process, through the real sweep', async () => {
+    // The route is mocked above; this row loads it for real, with only main's
+    // daemon session faked, so the sweep's own row filter runs.
+    const route = jest.requireActual<typeof DaemonScriptRoute>(
+      '../../lib/daemon-script-route',
+    );
+    const registryList = jest
+      .spyOn(desktopScriptWorker.registry, 'list')
+      .mockReturnValue([
+        {
+          projectId: 'workspace',
+          worktreeId: 'worktree',
+          scriptKey: 'setup',
+          runId: 'local-setup',
+        },
+      ]);
+    const workerList = jest
+      .spyOn(desktopScriptWorker, 'list')
+      .mockResolvedValue({
+        runs: [
+          {
+            execution: loggedRun('setup', 'manual-run', {
+              executionId: 'local-setup',
+              lifecycle: 'setup',
+            }),
+            lines: [],
+          },
+        ],
+      });
+    mockDaemonSession.active = true;
+    mockDaemonSession.cancels = [];
+    setExternalScriptRuns(route.daemonScriptRuns);
+    try {
+      await cancelWorktreeSetup({
+        projectId: 'workspace',
+        worktreeId: 'worktree',
+      });
+    } finally {
+      mockDaemonSession.active = false;
+      setExternalScriptRuns(null);
+      registryList.mockRestore();
+      workerList.mockRestore();
+    }
+    expect(mockDaemonSession.cancels).toEqual([
+      {
+        scope: { workspaceId: 'workspace', worktreeId: 'worktree' },
+        scriptKey: 'setup',
+        drain: true,
+      },
+    ]);
+  });
+
+  it('a setup cancel waits for every key drain through the real sweep, even after one key refuses', async () => {
+    const route = jest.requireActual<typeof DaemonScriptRoute>(
+      '../../lib/daemon-script-route',
+    );
+    const workerList = jest
+      .spyOn(desktopScriptWorker, 'list')
+      .mockResolvedValue({
+        runs: [
+          { execution: loggedRun('setup', 'automatic-setup'), lines: [] },
+          {
+            execution: loggedRun('before-setup', 'workspace-lifecycle'),
+            lines: [],
+          },
+        ],
+      });
+    const release: { drain?: () => void } = {};
+    // `setup` refuses at once; `before-setup` is still exiting.
+    mockDaemonSession.answer = (params): Promise<unknown> =>
+      typeof params === 'object' &&
+      params !== null &&
+      'scriptKey' in params &&
+      params.scriptKey === 'setup'
+        ? Promise.reject(new Error('refused'))
+        : new Promise((resolve) => {
+            release.drain = (): void => resolve({});
+          });
+    mockDaemonSession.active = true;
+    mockDaemonSession.cancels = [];
+    setExternalScriptRuns(route.daemonScriptRuns);
+    try {
+      let returned = false;
+      const cancel = cancelWorktreeSetup({
+        projectId: 'workspace',
+        worktreeId: 'worktree',
+      }).then(() => {
+        returned = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(mockDaemonSession.cancels).toHaveLength(2);
+      expect(returned).toBe(false);
+      release.drain?.();
+      await cancel;
+      expect(returned).toBe(true);
+    } finally {
+      release.drain?.();
+      mockDaemonSession.active = false;
+      mockDaemonSession.answer = (): Promise<unknown> => Promise.resolve({});
+      setExternalScriptRuns(null);
+      workerList.mockRestore();
+    }
+  });
+
+  describe('a setup cancel asks the daemon first on macOS, through the real route (CAN-4737)', () => {
+    const target = { workspaceId: 'workspace', worktreeId: 'worktree' };
+    const drained = [{ scope: target, scriptKey: 'setup', drain: true }];
+    async function cancelOn(platform: PlatformOperatingSystem): Promise<void> {
+      const route = jest.requireActual<typeof DaemonScriptRoute>(
+        '../../lib/daemon-script-route',
+      );
+      const workerList = jest
+        .spyOn(desktopScriptWorker, 'list')
+        .mockResolvedValue({
+          runs: [
+            { execution: loggedRun('setup', 'automatic-setup'), lines: [] },
+          ],
+        });
+      mockPlatform.value = platform;
+      mockDaemonSession.active = true;
+      mockDaemonSession.cancels = [];
+      mockDaemonSession.setupCancels = [];
+      mockDaemonSession.setupCancelOptions = [];
+      setExternalScriptRuns(route.daemonScriptRuns);
+      try {
+        await cancelWorktreeSetup({
+          projectId: 'workspace',
+          worktreeId: 'worktree',
+        });
+      } finally {
+        mockDaemonSession.active = false;
+        setExternalScriptRuns(null);
+        workerList.mockRestore();
+      }
+    }
+    afterEach(() => {
+      mockDaemonSession.setupAnswer = (): Promise<unknown> =>
+        Promise.resolve({});
+    });
+
+    it('sends the worktree to the daemon before the per-key sweep', async () => {
+      const drainsBefore: number[] = [];
+      mockDaemonSession.setupAnswer = (): Promise<unknown> => {
+        drainsBefore.push(mockDaemonSession.cancels.length);
+        return Promise.resolve({});
+      };
+      const sentAfter = Date.now();
+      await cancelOn('darwin');
+      expect(mockDaemonSession.setupCancels).toEqual([target]);
+      // The daemon gets main's deadline, so it never drains after the fence drops.
+      const [options] = mockDaemonSession.setupCancelOptions;
+      const deadlineAt =
+        typeof options === 'object' &&
+        options !== null &&
+        'metadata' in options &&
+        typeof options.metadata === 'object' &&
+        options.metadata !== null &&
+        'deadlineAt' in options.metadata &&
+        typeof options.metadata.deadlineAt === 'string'
+          ? Date.parse(options.metadata.deadlineAt)
+          : Number.NaN;
+      expect(deadlineAt).toBeGreaterThan(sentAfter);
+      expect(deadlineAt).toBeLessThanOrEqual(Date.now() + 10_000);
+      expect(drainsBefore).toEqual([0]);
+      expect(mockDaemonSession.cancels).toEqual(drained);
+    });
+
+    it('still drains the run by key when the daemon refuses the setup cancel', async () => {
+      mockDaemonSession.setupAnswer = (): Promise<unknown> =>
+        Promise.reject(new Error('refused'));
+      await cancelOn('darwin');
+      expect(mockDaemonSession.setupCancels).toEqual([target]);
+      expect(mockDaemonSession.cancels).toEqual(drained);
+    });
+
+    it.each(['linux', 'win32'] as const)(
+      'sends no setup cancel on %s, where lifecycle runs stay in process, and still drains by key',
+      async (platform) => {
+        await cancelOn(platform);
+        expect(mockDaemonSession.setupCancels).toEqual([]);
+        expect(mockDaemonSession.cancels).toEqual(drained);
+      },
+    );
+  });
+
+  describe('a setup cancel fences a send its sweep overlaps, through the real route', () => {
+    const route = (): typeof DaemonScriptRoute =>
+      jest.requireActual<typeof DaemonScriptRoute>(
+        '../../lib/daemon-script-route',
+      );
+    let releaseDrain = (): void => undefined;
+    // Bounded below Jest's timeout, so a failed row's wait cannot resume
+    // against a later row's mocks.
+    async function until(done: () => boolean): Promise<void> {
+      const deadline = Date.now() + 2_000;
+      while (!done()) {
+        if (Date.now() > deadline)
+          throw new Error('The awaited state never came.');
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    }
+    function sendRun(
+      key: string,
+      invocation: ScriptInvocation,
+      worktreeId = 'worktree',
+      signal = new AbortController().signal,
+    ): ReturnType<typeof DaemonScriptRoute.executeScriptInDaemon> {
+      return route().executeScriptInDaemon({
+        params: {
+          scope: { workspaceId: 'workspace', worktreeId },
+          executionId: `${key}-${worktreeId}`,
+          context: { kind: 'project' },
+          command: 'true',
+          shellStartup: 'interactive',
+          timeoutMs: 10_000,
+          priority: 'background',
+          record: { script: descriptor(key), invocation },
+        },
+        signal,
+        worker: desktopScriptWorker,
+      });
+    }
+    function send(
+      key: string,
+      invocation: ScriptInvocation,
+      worktreeId = 'worktree',
+      signal = new AbortController().signal,
+    ): Promise<string> {
+      return sendRun(key, invocation, worktreeId, signal).then(
+        ({ result }) => result.status,
+      );
+    }
+    function cancelSetup(): Promise<void> {
+      return cancelWorktreeSetup({
+        projectId: 'workspace',
+        worktreeId: 'worktree',
+      });
+    }
+    beforeEach(() => {
+      // Paths resolve under this test's root, not the host's data directory.
+      process.env.CANOPY_DATA_DIR = join(mockRoot, 'data');
+      // The run logs and starts where the daemon's would, so it is sent.
+      jest
+        .spyOn(paths, 'resolveScriptRunDir')
+        .mockImplementation((workspaceId, worktreeId) =>
+          join(
+            getResolvedCanopyDataDir().path,
+            'workspaces',
+            workspaceId,
+            'script-runs',
+            worktreeStorageKey(workspaceId, worktreeId),
+          ),
+        );
+      mockDaemonSession.place = join(mockRoot, 'checkout');
+      // A running setup row, whose drain stays pending until released.
+      jest.spyOn(desktopScriptWorker, 'list').mockResolvedValue({
+        runs: [{ execution: loggedRun('setup', 'automatic-setup'), lines: [] }],
+      });
+      mockDaemonSession.answer = (): Promise<unknown> =>
+        new Promise((resolve) => {
+          releaseDrain = (): void => resolve({});
+        });
+      mockDaemonSession.active = true;
+      mockDaemonSession.cancels = [];
+      mockDaemonSession.sent = [];
+      mockDaemonSession.ends = new Map();
+      setExternalScriptRuns(route().daemonScriptRuns);
+    });
+    afterEach(() => {
+      releaseDrain();
+      mockDaemonSession.active = false;
+      mockDaemonSession.place = undefined;
+      mockDaemonSession.answer = (): Promise<unknown> => Promise.resolve({});
+      mockDaemonSession.stream = (): Promise<void> => Promise.resolve();
+      mockDaemonSession.connect = (): void => undefined;
+      setExternalScriptRuns(null);
+    });
+
+    it('a setup run that reaches its send during the sweep is not sent and ends cancelled; the drain still answers', async () => {
+      const gate: { open?: () => void } = {};
+      mockDaemonSession.stream = (): Promise<void> =>
+        new Promise((resolve) => {
+          gate.open = resolve;
+        });
+      // Begun, its output stream opening, but not sent when the cancel starts.
+      const status = send('setup', 'automatic-setup');
+      await until(() => gate.open !== undefined);
+      const cancel = cancelSetup();
+      await until(() => mockDaemonSession.cancels.length > 0);
+      gate.open?.();
+      expect(await status).toBe('cancelled');
+      expect(mockDaemonSession.sent).toEqual([]);
+      releaseDrain();
+      await cancel;
+      expect(mockDaemonSession.cancels).toEqual([
+        {
+          scope: { workspaceId: 'workspace', worktreeId: 'worktree' },
+          scriptKey: 'setup',
+          drain: true,
+        },
+      ]);
+    });
+
+    it('a setup run whose caller aborts while the route gets its send session is not sent and ends cancelled', async () => {
+      const caller = new AbortController();
+      let streamOpened = false;
+      mockDaemonSession.stream = (): Promise<void> => {
+        streamOpened = true;
+        return Promise.resolve();
+      };
+      // The first session handed out after the stream opened is the send's.
+      mockDaemonSession.connect = (): void => {
+        if (streamOpened) caller.abort();
+      };
+      // The abort also sends the run's cancel; it settles here, not in a
+      // later row.
+      mockDaemonSession.answer = (): Promise<unknown> =>
+        Promise.resolve({ stopped: [] });
+      expect(
+        await send('setup', 'automatic-setup', 'worktree', caller.signal),
+      ).toBe('cancelled');
+      expect(mockDaemonSession.sent).toEqual([]);
+    });
+
+    it('a run of another key, or of another worktree, still sends during the sweep; a setup run sends after it', async () => {
+      const cancel = cancelSetup();
+      await until(() => mockDaemonSession.cancels.length > 0);
+      expect(await send('lint', 'manual-run')).toBe('success');
+      expect(await send('setup', 'automatic-setup', 'other')).toBe('success');
+      releaseDrain();
+      await cancel;
+      // Released with the sweep, the fence leaves the next setup run alone.
+      expect(await send('setup', 'automatic-setup')).toBe('success');
+      expect(mockDaemonSession.sent).toEqual([
+        'lint-worktree',
+        'setup-other',
+        'setup-worktree',
+      ]);
+    });
+
+    it('a setup run whose send session is lost is not sent and runs in process at once, as unreachable', async () => {
+      const fallback = jest
+        .spyOn(getElectronDaemonHealth(), 'noteFallback')
+        .mockImplementation(() => undefined);
+      let streamOpened = false;
+      mockDaemonSession.stream = (): Promise<void> => {
+        streamOpened = true;
+        return Promise.resolve();
+      };
+      // The first session asked for after the stream opened is the send's.
+      mockDaemonSession.connect = (): void => {
+        if (streamOpened)
+          throw markUnreachable(
+            new Error('The daemon connection was lost.'),
+            'connection_lost',
+          );
+      };
+      const started = Date.now();
+      const { result, servedByDaemon } = await sendRun(
+        'setup',
+        'automatic-setup',
+      );
+      // The 30 s run-log poll that follows a sent run never ran.
+      expect(Date.now() - started).toBeLessThan(10_000);
+      expect(mockDaemonSession.sent).toEqual([]);
+      expect(servedByDaemon).toBe(false);
+      expect(result.status).toBe('success');
+      expect(fallback).toHaveBeenCalledWith('scripts', 'connection_lost');
+    });
+
+    it('a setup run whose caller aborts while its send session is lost ends cancelled without running here', async () => {
+      jest
+        .spyOn(getElectronDaemonHealth(), 'noteFallback')
+        .mockImplementation(() => undefined);
+      const inProcess = jest.spyOn(desktopScriptWorker, 'execute');
+      const caller = new AbortController();
+      let streamOpened = false;
+      mockDaemonSession.stream = (): Promise<void> => {
+        streamOpened = true;
+        return Promise.resolve();
+      };
+      mockDaemonSession.connect = (): void => {
+        if (!streamOpened) return;
+        caller.abort();
+        throw markUnreachable(
+          new Error('The daemon connection was lost.'),
+          'connection_lost',
+        );
+      };
+      const { result, servedByDaemon } = await sendRun(
+        'setup',
+        'automatic-setup',
+        'worktree',
+        caller.signal,
+      );
+      expect(result.status).toBe('cancelled');
+      expect(servedByDaemon).toBe(false);
+      expect(mockDaemonSession.sent).toEqual([]);
+      // Not handed to this process's worker, so no run log replaces the last.
+      expect(inProcess).not.toHaveBeenCalled();
+    });
+  });
+});
+
+// CAN-9913 (Ruling 17:00 UK Dec 11, option b): a window's or the renderer
+// relay's script run read, clear or definition read on a selected host fails
+// closed as `unavailable` when the daemon is latched or can't be reached, and
+// nothing runs in process. Other callers keep Electron main's own path.
+describe('window script reads and clears fail closed without the daemon (CAN-9913)', () => {
+  const scope = { workspaceId: 'workspace', worktreeId: 'worktree' };
+  const windowCaller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:7',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop',
+    grants: ['worker.script.read', 'core.script.read', 'core.script.write'],
+  };
+  const relayCaller: CanopyCallerDescriptor = {
+    ...windowCaller,
+    principalId: 'local-desktop-renderer:main',
+    clientInstanceId: 'renderer-relay:main',
+  };
+  const agentCaller: CanopyCallerDescriptor = {
+    ...windowCaller,
+    principalId: 'core',
+    clientInstanceId: 'desktop-core',
+  };
+  type Caller = CanopyCallerDescriptor;
+  /** The route counters each operation of {@link reads} records. */
+  const counterOf: Record<string, string> = {
+    'worker.script.execution.list': 'scripts.list',
+    'worker.script.execution.get': 'scripts.get',
+    'worker.script.execution.groupMembers': 'scripts.groupMembers',
+    'worker.script.execution.clear': 'scripts.clear',
+    'core.script.definition.list': 'scriptDefinitions.list',
+    'core.script.definition.get': 'scriptDefinitions.get',
+  };
+  function routeCount(key: string): number {
+    return snapshotWorkCounters().route[key] ?? 0;
+  }
+  /** A handler may answer synchronously; this always settles as a promise. */
+  const settle = (call: () => unknown): Promise<unknown> =>
+    Promise.resolve().then(call);
+  function context(
+    caller: Caller,
+    idempotencyKey?: string,
+  ): Parameters<
+    ReturnType<
+      typeof createWorkerScriptAdapter
+    >['queries']['worker.script.execution.list']
+  >[1] {
+    return {
+      requestId: 'request',
+      caller,
+      metadata: idempotencyKey === undefined ? {} : { idempotencyKey },
+      signal: new AbortController().signal,
+    };
+  }
+  let inProcessLoads: number;
+  let adapter: ReturnType<typeof createWorkerScriptAdapter>;
+  let hostCalls: string[];
+  let definitions: ReturnType<typeof createCoreScriptDefinitionsAdapter>;
+  const sessionLost = (): void => {
+    throw markUnreachable(
+      new Error('The daemon connection was lost.'),
+      'connection_lost',
+    );
+  };
+  beforeEach(() => {
+    process.env.CANOPY_DATA_DIR = join(mockRoot, 'data');
+    // The run logs are where the daemon keeps them, so the reads select it.
+    jest
+      .spyOn(paths, 'resolveScriptRunDir')
+      .mockImplementation((workspaceId, worktreeId) =>
+        join(
+          getResolvedCanopyDataDir().path,
+          'workspaces',
+          workspaceId,
+          'script-runs',
+          worktreeStorageKey(workspaceId, worktreeId),
+        ),
+      );
+    jest
+      .spyOn(getElectronDaemonHealth(), 'noteFallback')
+      .mockImplementation(() => undefined);
+    inProcessLoads = 0;
+    adapter = createWorkerScriptAdapter(() => {
+      inProcessLoads += 1;
+      return Promise.reject(new Error('ran in process'));
+    });
+    hostCalls = [];
+    const inProcess = (name: string) => (): Promise<never> => {
+      hostCalls.push(name);
+      return Promise.reject(new Error('ran in process'));
+    };
+    definitions = createCoreScriptDefinitionsAdapter({
+      resolve: inProcess('resolve'),
+      readLocal: inProcess('readLocal'),
+      localRevision: inProcess('localRevision'),
+      inspect: inProcess('inspect'),
+      change: inProcess('change'),
+      errorCode: () => undefined,
+    });
+    mockDaemonSession.active = true;
+    mockDaemonSession.connect = sessionLost;
+  });
+  afterEach(() => {
+    mockDaemonSession.active = false;
+    mockDaemonSession.connect = (): void => undefined;
+    mockDaemonSession.answer = (): Promise<unknown> => Promise.resolve({});
+  });
+
+  function reads(caller: Caller): Array<[string, () => unknown]> {
+    return [
+      [
+        'worker.script.execution.list',
+        () =>
+          adapter.queries['worker.script.execution.list'](
+            { scope },
+            context(caller),
+          ),
+      ],
+      [
+        'worker.script.execution.get',
+        () =>
+          adapter.queries['worker.script.execution.get'](
+            { scope, scriptKey: 'dev' },
+            context(caller),
+          ),
+      ],
+      [
+        'worker.script.execution.groupMembers',
+        () =>
+          adapter.queries['worker.script.execution.groupMembers'](
+            { scope, scriptKey: 'dev', executionId: 'run' },
+            context(caller),
+          ),
+      ],
+      [
+        'worker.script.execution.clear',
+        () =>
+          adapter.instructions['worker.script.execution.clear'](
+            { scope, scriptKey: 'dev', executionId: 'run' },
+            context(caller, 'clear-key'),
+          ),
+      ],
+      [
+        'core.script.definition.list',
+        () =>
+          definitions.queries['core.script.definition.list'](
+            { target: { kind: 'workspace-root', workspaceId: 'workspace' } },
+            context(caller),
+          ),
+      ],
+      [
+        'core.script.definition.get',
+        () =>
+          definitions.queries['core.script.definition.get'](
+            {
+              target: { kind: 'workspace-root', workspaceId: 'workspace' },
+              name: 'dev',
+            },
+            context(caller),
+          ),
+      ],
+    ];
+  }
+
+  for (const platform of ['darwin', 'linux', 'win32'] as const)
+    for (const [label, caller] of [
+      ['window', windowCaller],
+      ['renderer relay', relayCaller],
+    ] as const)
+      it(`a ${label} call on ${platform} refuses as unavailable when the daemon can't be reached, and runs nothing in process`, async () => {
+        mockPlatform.value = platform;
+        for (const [operation, call] of reads(caller)) {
+          const before = routeCount(
+            `${counterOf[operation]}.daemon.unavailable`,
+          );
+          await expect(settle(call)).rejects.toMatchObject({
+            payload: { kind: 'unavailable' },
+          });
+          expect([
+            operation,
+            inProcessLoads,
+            hostCalls,
+            routeCount(`${counterOf[operation]}.daemon.unavailable`) - before,
+          ]).toEqual([operation, 0, [], 1]);
+        }
+      });
+
+  it.each(
+    (['darwin', 'linux', 'win32'] as const).flatMap((platform) => [
+      [platform, 'window'] as const,
+      [platform, 'renderer relay'] as const,
+    ]),
+  )(
+    'on %s a %s call refuses as unavailable while the daemon is latched, without asking it or running in process',
+    async (platform, label) => {
+      mockPlatform.value = platform;
+      jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(true);
+      let asked = 0;
+      mockDaemonSession.connect = (): void => {
+        asked += 1;
+      };
+      const caller = label === 'window' ? windowCaller : relayCaller;
+      for (const [operation, call] of reads(caller)) {
+        await expect(settle(call)).rejects.toMatchObject({
+          payload: { kind: 'unavailable' },
+        });
+        expect([operation, asked, inProcessLoads, hostCalls]).toEqual([
+          operation,
+          0,
+          0,
+          [],
+        ]);
+      }
+    },
+  );
+
+  it('a non-window caller keeps Electron main path, never asking the daemon', async () => {
+    mockPlatform.value = 'linux';
+    let asked = 0;
+    mockDaemonSession.connect = (): void => {
+      asked += 1;
+    };
+    for (const [operation, call] of reads(agentCaller)) {
+      const error: unknown = await settle(call).then(
+        () => null,
+        (reason: unknown) => reason,
+      );
+      expect(error).not.toMatchObject({ payload: { kind: 'unavailable' } });
+      expect([operation, asked]).toEqual([operation, 0]);
+    }
+    expect(inProcessLoads).toBe(1);
+    expect(hostCalls.length).toBeGreaterThan(0);
+  });
+
+  it('every non-window call is counted direct, each one taking Electron main path', async () => {
+    mockPlatform.value = 'win32';
+    for (const [operation, call] of reads(agentCaller)) {
+      const before = routeCount(`${counterOf[operation]}.direct`);
+      await settle(call).catch(() => undefined);
+      expect([
+        operation,
+        routeCount(`${counterOf[operation]}.direct`) - before,
+      ]).toEqual([operation, 1]);
+    }
+  });
+
+  it('a window clear refused for the outage keeps its key retryable on the daemon', async () => {
+    mockPlatform.value = 'linux';
+    const clear = (): Promise<unknown> =>
+      settle(() =>
+        adapter.instructions['worker.script.execution.clear'](
+          { scope, scriptKey: 'dev', executionId: 'run' },
+          context(windowCaller, 'retry-key'),
+        ),
+      );
+    await expect(clear()).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
+    });
+    mockDaemonSession.connect = (): void => undefined;
+    mockDaemonSession.cancels = [];
+    mockDaemonSession.instructionOptions = [];
+    // The first send's reply is lost: that loss is the answer, with nothing
+    // cleared in process, and the retry sends the same derived key.
+    let replies = 0;
+    mockDaemonSession.answer = (): Promise<unknown> =>
+      replies++ === 0
+        ? Promise.reject(new Error('The reply was lost.'))
+        : Promise.resolve({ cleared: true });
+    await expect(clear()).rejects.toThrow('The reply was lost.');
+    await expect(clear()).resolves.toEqual({ cleared: true });
+    const key = forwardedClearKey(windowCaller.principalId, 'retry-key');
+    expect(mockDaemonSession.instructionOptions).toEqual([
+      { metadata: { idempotencyKey: key } },
+      { metadata: { idempotencyKey: key } },
+    ]);
+    expect(mockDaemonSession.cancels).toEqual([
+      { scope, scriptKey: 'dev', executionId: 'run' },
+      { scope, scriptKey: 'dev', executionId: 'run' },
+    ]);
+    expect(inProcessLoads).toBe(0);
+  });
+
+  it.each([{}, { targetId: 'in_process_worker' }])(
+    'the local authority with target %j fails closed and only the authority is stripped on retry',
+    async (target) => {
+      mockPlatform.value = 'linux';
+      const local = { ...scope, ...target, authorityId: 'local-desktop' };
+      const clear = (): Promise<unknown> =>
+        settle(() =>
+          adapter.instructions['worker.script.execution.clear'](
+            { scope: local, scriptKey: 'dev', executionId: 'run' },
+            context(windowCaller, 'local-key'),
+          ),
+        );
+      await expect(
+        settle(() =>
+          adapter.queries['worker.script.execution.list'](
+            { scope: local },
+            context(windowCaller),
+          ),
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      await expect(clear()).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      expect(inProcessLoads).toBe(0);
+      mockDaemonSession.connect = (): void => undefined;
+      mockDaemonSession.cancels = [];
+      mockDaemonSession.answer = (): Promise<unknown> =>
+        Promise.resolve({ cleared: true });
+      await expect(clear()).resolves.toEqual({ cleared: true });
+      expect(mockDaemonSession.cancels).toEqual([
+        {
+          scope: { ...scope, ...target },
+          scriptKey: 'dev',
+          executionId: 'run',
+        },
+      ]);
+    },
+  );
+
+  it('a host that cannot be prepared fails the first window read and clear closed, as unreachable', async () => {
+    mockPlatform.value = 'win32';
+    mockDaemonSession.hostFails = true;
+    try {
+      for (const [operation, call] of reads(windowCaller)) {
+        await expect(settle(call)).rejects.toMatchObject({
+          payload: { kind: 'unavailable' },
+        });
+        expect([operation, inProcessLoads, hostCalls]).toEqual([
+          operation,
+          0,
+          [],
+        ]);
+      }
+    } finally {
+      mockDaemonSession.hostFails = false;
+    }
+  });
+
+  it.each(
+    (['darwin', 'linux', 'win32'] as const).flatMap((platform) => [
+      [platform, 'window'] as const,
+      [platform, 'renderer relay'] as const,
+    ]),
+  )(
+    'on %s a session that closes under a %s read fails it closed, with nothing read in process',
+    async (platform, label) => {
+      mockPlatform.value = platform;
+      mockDaemonSession.connect = (): void => undefined;
+      mockDaemonSession.dropOnQuery = true;
+      try {
+        for (const [operation, call] of reads(
+          label === 'window' ? windowCaller : relayCaller,
+        )) {
+          if (operation === 'worker.script.execution.clear') continue;
+          await expect(settle(call)).rejects.toMatchObject({
+            payload: { kind: 'unavailable' },
+          });
+          expect([operation, inProcessLoads, hostCalls]).toEqual([
+            operation,
+            0,
+            [],
+          ]);
+        }
+      } finally {
+        mockDaemonSession.dropOnQuery = false;
+      }
+    },
+  );
+
+  it('project targets, the local layer and a Remote Control bridge keep the in-process path during an outage', async () => {
+    mockPlatform.value = 'darwin';
+    let asked = 0;
+    mockDaemonSession.connect = (): void => {
+      asked += 1;
+    };
+    const bridgeCaller: CanopyCallerDescriptor = {
+      ...windowCaller,
+      principalId: 'remote-device:controller',
+      clientInstanceId: 'remote-bridge:3',
+    };
+    const inProcessCalls: Array<() => unknown> = [
+      (): unknown =>
+        definitions.queries['core.script.definition.list'](
+          { target: { kind: 'project', workspaceId: 'workspace' } },
+          context(windowCaller),
+        ),
+      (): unknown =>
+        definitions.queries['core.script.definition.list'](
+          {
+            target: { kind: 'workspace-root', workspaceId: 'workspace' },
+            layer: 'local',
+          },
+          context(windowCaller),
+        ),
+      ...reads(bridgeCaller).map(([, call]) => call),
+    ];
+    for (const call of inProcessCalls) {
+      const error: unknown = await settle(call).then(
+        () => null,
+        (reason: unknown) => reason,
+      );
+      expect(error).not.toMatchObject({ payload: { kind: 'unavailable' } });
+    }
+    expect(asked).toBe(0);
+    expect(inProcessLoads).toBe(1);
+    expect(hostCalls.length).toBeGreaterThan(0);
+  });
+
+  it('a window outage refusal reaches IPC as the background service being unavailable', async () => {
+    mockPlatform.value = 'darwin';
+    for (const [operation, call] of reads(windowCaller)) {
+      if (operation === 'worker.script.execution.clear') continue;
+      const error: unknown = await settle(call).then(
+        () => null,
+        (reason: unknown) => reason,
+      );
+      const failure = readIpcOperationFailure(error);
+      expect([
+        operation,
+        failure && operationFailurePresentation(failure)?.appErrorCode,
+      ]).toEqual([operation, 'external.background_service_unavailable']);
+    }
+  });
+
+  it('the window run-history IPC reads route as that window and fail closed; main reads stay in process', async () => {
+    mockPlatform.value = 'linux';
+    const reader = { ...windowCaller, grants: ['worker.script.read' as const] };
+    await expect(
+      loadWorktreeScriptRuns(
+        { projectId: 'workspace', worktreeId: 'worktree' },
+        reader,
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    await expect(
+      readScriptRunTail(
+        { projectId: 'workspace', worktreeId: 'worktree', scriptKey: 'dev' },
+        reader,
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    let asked = 0;
+    mockDaemonSession.connect = (): void => {
+      asked += 1;
+    };
+    await expect(
+      loadWorktreeScriptRuns({
+        projectId: 'workspace',
+        worktreeId: 'worktree',
+      }),
+    ).resolves.toEqual([]);
+    expect(asked).toBe(0);
+  });
+
+  it('a run-history read acts as the asking window with the read grant only; the bridge keeps main caller', () => {
+    expect(scriptRunHistoryCaller(windowCaller)).toEqual({
+      ...windowCaller,
+      grants: ['worker.script.read'],
+    });
+    expect(
+      scriptRunHistoryCaller({
+        ...windowCaller,
+        principalId: 'remote-device:controller',
+        clientInstanceId: 'remote-bridge:3',
+      }),
+    ).toBeUndefined();
+    expect(scriptRunHistoryCaller(relayCaller)).toBeUndefined();
+  });
+
+  // The window's run history IPC reads: script:load-worktree-runs
+  // (IPC_CHANNELS.scriptLoadWorktreeRuns, worker.script.execution.list) and
+  // script:read-run-log (IPC_CHANNELS.scriptReadRunLog,
+  // worker.script.execution.get), and script:source-info.
+  it('through the desktop dispatcher, a window history or source-info read during an outage presents as the background service unavailable', async () => {
+    mockPlatform.value = 'win32';
+    const reader = scriptRunHistoryCaller(windowCaller);
+    const presented = async (work: Promise<unknown>): Promise<unknown> => {
+      const error: unknown = await work.then(
+        () => null,
+        (reason: unknown) => reason,
+      );
+      const failure = readIpcOperationFailure(error);
+      return failure && operationFailurePresentation(failure)?.appErrorCode;
+    };
+    expect(
+      await presented(
+        loadWorktreeScriptRuns(
+          { projectId: 'workspace', worktreeId: 'worktree' },
+          reader,
+        ),
+      ),
+    ).toBe('external.background_service_unavailable');
+    expect(
+      await presented(
+        readScriptRunTail(
+          { projectId: 'workspace', worktreeId: 'worktree', scriptKey: 'dev' },
+          reader,
+        ),
+      ),
+    ).toBe('external.background_service_unavailable');
+    expect(
+      await presented(
+        readScriptSourceInfo(runtime, windowCaller, {
+          target: 'workspace-root',
+          workspaceId: 'workspace',
+          scriptName: 'dev',
+        }),
+      ),
+    ).toBe('external.background_service_unavailable');
+  });
+
+  it('lease-specific read refusals on an open session fail closed as retryable unavailable, while domain not_found propagates', async () => {
+    mockPlatform.value = 'linux';
+    const { CanopyClientError } = await import('@canopy/core-client');
+    const adapter = createWorkerScriptAdapter();
+    mockDaemonSession.connect = (): void => undefined;
+    mockDaemonSession.query = (): Promise<unknown> =>
+      Promise.reject(
+        new CanopyClientError({
+          kind: 'not_found',
+          message:
+            'This operation requires a live client lease on this connection.',
+          retry: { kind: 'never' },
+        }),
+      );
+    const leaseError: unknown = await settle(() =>
+      adapter.queries['worker.script.execution.list'](
+        { scope: { workspaceId: 'workspace', worktreeId: 'worktree' } },
+        context(windowCaller),
+      ),
+    ).then(
+      () => null,
+      (reason: unknown) => reason,
+    );
+    expect(leaseError).toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+    });
+    const failure = readIpcOperationFailure(leaseError);
+    expect(failure && operationFailurePresentation(failure)?.appErrorCode).toBe(
+      'external.background_service_unavailable',
+    );
+
+    mockDaemonSession.query = (): Promise<unknown> =>
+      Promise.reject(
+        new CanopyClientError({
+          kind: 'not_found',
+          message: 'Run not found.',
+          retry: { kind: 'never' },
+        }),
+      );
+    await expect(
+      adapter.queries['worker.script.execution.list'](
+        { scope: { workspaceId: 'workspace', worktreeId: 'worktree' } },
+        context(windowCaller),
+      ),
+    ).rejects.toMatchObject({
+      payload: { kind: 'not_found', message: 'Run not found.' },
+    });
+  });
+
+  it('Bulk Stop stops live main-only keys during a daemon outage without depending on history, and rejects untrusted/bridge empty-key stops', async () => {
+    mockPlatform.value = 'linux';
+    const { ipcMain } = await import('electron');
+    const { IPC_CHANNELS } = await import('@canopy/desktop-shared/types');
+    const { registerScriptHandlers } = await import('../../ipc/scripts');
+    const { toIpcRejection } = await import('../../ipc/app-error-rejection');
+    const preloadAppErrors = await import('../../../preload/ipc-app-errors');
+    const { useScriptsStore } =
+      await import('../../../renderer/src/stores/scriptsStore');
+    const { stopWorktreeScripts } =
+      await import('../../../renderer/src/components/worktree/worktree-launch');
+
+    const handlers = new Map<
+      string,
+      (event: unknown, ...args: unknown[]) => unknown
+    >();
+    const handleSpy = jest
+      .spyOn(ipcMain, 'handle')
+      .mockImplementation((channel, listener) => {
+        handlers.set(
+          channel,
+          listener as (event: unknown, ...args: unknown[]) => unknown,
+        );
+      });
+    const sender = {
+      id: 42,
+      isDestroyed: (): boolean => false,
+      send: jest.fn(),
+    };
+    const bridgeSender = {
+      id: 99,
+      isDestroyed: (): boolean => false,
+      send: jest.fn(),
+    };
+    const untrustedSender = {
+      id: 100,
+      isDestroyed: (): boolean => false,
+      send: jest.fn(),
+    };
+    registerScriptHandlers({
+      dispatcher: runtime,
+      resolveCaller: (event) => {
+        if (event.sender === (sender as unknown)) return windowCaller;
+        if (event.sender === (bridgeSender as unknown))
+          return {
+            ...windowCaller,
+            principalId: 'remote-device:controller',
+            clientInstanceId: 'remote-bridge:3',
+          };
+        throw new Error('Untrusted IPC sender');
+      },
+    });
+
+    const invokeAs = async (
+      channel: string,
+      eventSender: unknown,
+      request: unknown,
+    ): Promise<unknown> => {
+      const fn = handlers.get(channel);
+      if (!fn) throw new Error(`Missing handler for ${channel}`);
+      try {
+        return await fn({ sender: eventSender }, request);
+      } catch (error) {
+        return preloadAppErrors.restoreIpcAppError(
+          new Error(
+            `Error invoking remote method '${channel}': ${String(toIpcRejection(channel, error))}`,
+          ),
+        );
+      }
+    };
+
+    const stoppedKeys: string[] = [];
+    const otherStoppedKeys: string[] = [];
+    const registerFakeRun = (
+      worktreeId: string,
+      scriptKey: string,
+      bag: string[],
+    ): (() => void) => {
+      let finish!: () => void;
+      const waitForExit = new Promise<{
+        success: boolean;
+        exitCode: number | null;
+        output: string;
+        timedOut: boolean;
+        durationMs: number;
+      }>((resolve) => {
+        finish = (): void =>
+          resolve({
+            success: false,
+            exitCode: null,
+            output: '',
+            timedOut: false,
+            durationMs: 1,
+          });
+      });
+      const activeRun = {
+        tracking: {
+          projectId: 'workspace',
+          worktreeId,
+          scriptKey,
+          runId: `run-${worktreeId}-${scriptKey}`,
+          script: descriptor(scriptKey),
+        },
+        stop: (): void => {
+          bag.push(scriptKey);
+          finish();
+        },
+        drain: (): Promise<void> => {
+          bag.push(scriptKey);
+          finish();
+          return Promise.resolve();
+        },
+        waitForExit,
+      };
+      desktopScriptWorker.registry.add(activeRun);
+      return (): void => {
+        desktopScriptWorker.registry.delete(activeRun);
+      };
+    };
+
+    const unregisterMainOnly = registerFakeRun(
+      'worktree',
+      'main-only',
+      stoppedKeys,
+    );
+    const unregisterOther = registerFakeRun(
+      'other-worktree',
+      'other-wt',
+      otherStoppedKeys,
+    );
+
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    useScriptsStore.setState({ runs: {} });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      writable: true,
+      value: {
+        appErrors: {
+          resolve: preloadAppErrors.resolveIpcAppError,
+          resolveOperationFailure: preloadAppErrors.resolveIpcOperationFailure,
+        },
+        api: {
+          loadWorktreeScriptRuns: (req: unknown) =>
+            invokeAs(IPC_CHANNELS.scriptLoadWorktreeRuns, sender, req),
+          stopScript: (req: unknown) =>
+            invokeAs(IPC_CHANNELS.scriptStop, sender, req),
+        },
+      },
+    });
+
+    try {
+      // Daemon is unreachable (default in this describe block), so history fails closed.
+      await expect(
+        invokeAs(IPC_CHANNELS.scriptLoadWorktreeRuns, sender, {
+          projectId: 'workspace',
+          worktreeId: 'worktree',
+        }),
+      ).rejects.toThrow();
+
+      // Bulk Stop with empty window store must still cancel main-only live runs
+      // in this worktree, while leaving other worktrees untouched.
+      await stopWorktreeScripts('workspace', 'worktree');
+      expect(stoppedKeys).toContain('main-only');
+      expect(otherStoppedKeys).toEqual([]);
+
+      // Untrusted senders and Remote Control bridges cannot invoke bulk stop via empty scriptKey.
+      await expect(
+        invokeAs(IPC_CHANNELS.scriptStop, untrustedSender, {
+          projectId: 'workspace',
+          worktreeId: 'worktree',
+          scriptKey: '',
+        }),
+      ).rejects.toThrow();
+      await expect(
+        invokeAs(IPC_CHANNELS.scriptStop, bridgeSender, {
+          projectId: 'workspace',
+          worktreeId: 'worktree',
+          scriptKey: '',
+        }),
+      ).rejects.toThrow();
+    } finally {
+      unregisterMainOnly();
+      unregisterOther();
+      handleSpy.mockRestore();
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        Object.defineProperty(globalThis, 'window', {
+          configurable: true,
+          writable: true,
+          value: originalWindow,
+        });
+      }
+    }
+  }, 30_000);
+
+  it('scripts hydration surfaces outage errors while preserving cached rows and recovers once the daemon answers', async () => {
+    mockPlatform.value = 'linux';
+    const { IPC_CHANNELS } = await import('@canopy/desktop-shared/types');
+    const { toIpcRejection } = await import('../../ipc/app-error-rejection');
+    const preloadAppErrors = await import('../../../preload/ipc-app-errors');
+    const ipcAppError = await import('../../../renderer/src/lib/ipc-app-error');
+    const instrumentation =
+      await import('@canopy/desktop-instrumentation/client');
+    const { useScriptsStore } =
+      await import('../../../renderer/src/stores/scriptsStore');
+    const disposeResolver = instrumentation.setClientAppErrorResolver(
+      ipcAppError.resolveIpcAppError,
+    );
+
+    const reader = scriptRunHistoryCaller(windowCaller);
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    useScriptsStore.setState({ runs: {} });
+    useScriptsStore
+      .getState()
+      .startRun('workspace', 'worktree', descriptor('cached'));
+    useScriptsStore.getState().completeRun('workspace', 'worktree', 'cached', {
+      success: true,
+      exitCode: 0,
+      output: 'ok',
+      timedOut: false,
+      durationMs: 10,
+    });
+
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      writable: true,
+      value: {
+        appErrors: {
+          resolve: preloadAppErrors.resolveIpcAppError,
+          resolveOperationFailure: preloadAppErrors.resolveIpcOperationFailure,
+        },
+        api: {
+          loadWorktreeScriptRuns: async (req: {
+            projectId: string;
+            worktreeId: string;
+            maxLines?: number;
+          }) => {
+            try {
+              return await loadWorktreeScriptRuns(req, reader);
+            } catch (error) {
+              return preloadAppErrors.restoreIpcAppError(
+                new Error(
+                  `Error invoking remote method '${IPC_CHANNELS.scriptLoadWorktreeRuns}': ${String(toIpcRejection(IPC_CHANNELS.scriptLoadWorktreeRuns, error))}`,
+                ),
+              );
+            }
+          },
+        },
+      },
+    });
+
+    try {
+      await expect(
+        useScriptsStore.getState().loadWorktreeRuns('workspace', 'worktree'),
+      ).rejects.toThrow();
+
+      // Cached run is preserved and unavailable failure is surfaced.
+      expect(
+        useScriptsStore.getState().runs['workspace/worktree']?.['cached'],
+      ).toBeDefined();
+      const storeWithErrors = useScriptsStore.getState() as unknown as {
+        historyErrors?: Record<
+          string,
+          { error: string | { code?: string } } | undefined
+        >;
+      };
+      expect(
+        storeWithErrors.historyErrors?.['workspace/worktree']?.error,
+      ).toMatchObject({
+        code: 'external.background_service_unavailable',
+      });
+
+      // Daemon recovers: re-hydrating loads history and clears the error.
+      mockDaemonSession.connect = (): void => undefined;
+      mockDaemonSession.query = (): Promise<unknown> =>
+        Promise.resolve({
+          runs: [
+            {
+              execution: {
+                executionId: 'run-recovered',
+                script: descriptor('recovered'),
+                invocation: 'manual-run',
+                status: 'success',
+                startedAt: '2026-12-13T15:00:00.000Z',
+                completedAt: '2026-12-13T15:00:01.000Z',
+                exitCode: 0,
+                timedOut: false,
+                durationMs: 1000,
+              },
+              lines: ['recovered-output'],
+            },
+          ],
+        });
+
+      await useScriptsStore
+        .getState()
+        .loadWorktreeRuns('workspace', 'worktree');
+      expect(
+        useScriptsStore.getState().runs['workspace/worktree']?.['recovered'],
+      ).toBeDefined();
+      expect(
+        (
+          useScriptsStore.getState() as unknown as {
+            historyErrors?: Record<string, unknown>;
+          }
+        ).historyErrors?.['workspace/worktree'],
+      ).toBeUndefined();
+
+      // Now exercise startScriptRunsHydration: timed retries + recovery listener
+      // automatically re-hydrate once the daemon comes back, with no app-error
+      // spam for the outage, and cleanup unsubscribes.
+      const { startScriptRunsHydration } =
+        await import('../../../renderer/src/components/activity/script-runs-hydration');
+      const reportSpy = jest.spyOn(
+        instrumentation.getClientAppErrorHandler(),
+        'report',
+      );
+      useScriptsStore.setState({
+        runs: {},
+        historyErrors: {},
+        loadingHistory: {},
+      });
+      useScriptsStore
+        .getState()
+        .startRun('workspace', 'worktree', descriptor('still-cached'));
+      useScriptsStore
+        .getState()
+        .completeRun('workspace', 'worktree', 'still-cached', {
+          success: true,
+          exitCode: 0,
+          output: 'cached',
+          timedOut: false,
+          durationMs: 10,
+        });
+      mockDaemonSession.connect = (): void => {
+        throw markUnreachable(
+          new Error('daemon unavailable'),
+          'connection_lost',
+        );
+      };
+      let onRecovered: (() => void) | undefined;
+      let unsubscribed = false;
+      const stopHydration = startScriptRunsHydration({
+        projectId: 'workspace',
+        worktreeId: 'worktree',
+        loadWorktreeRuns: (pId, wtId) =>
+          useScriptsStore.getState().loadWorktreeRuns(pId, wtId),
+        retryDelaysMs: [],
+        subscribeToRecovery: (listener) => {
+          onRecovered = listener;
+          return (): void => {
+            unsubscribed = true;
+          };
+        },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(
+        useScriptsStore.getState().runs['workspace/worktree']?.['still-cached'],
+      ).toBeDefined();
+      expect(
+        useScriptsStore.getState().historyErrors['workspace/worktree']?.error,
+      ).toMatchObject({ code: 'external.background_service_unavailable' });
+      expect(reportSpy).not.toHaveBeenCalled();
+      expect(onRecovered).toBeDefined();
+
+      // Daemon recovers and signals background-service status ok.
+      mockDaemonSession.connect = (): void => undefined;
+      onRecovered?.();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(
+        useScriptsStore.getState().runs['workspace/worktree']?.['recovered'],
+      ).toBeDefined();
+      expect(
+        useScriptsStore.getState().historyErrors['workspace/worktree'],
+      ).toBeUndefined();
+      expect(unsubscribed).toBe(true);
+      stopHydration();
+      reportSpy.mockRestore();
+    } finally {
+      disposeResolver();
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        Object.defineProperty(globalThis, 'window', {
+          configurable: true,
+          writable: true,
+          value: originalWindow,
+        });
+      }
+    }
+  }, 15_000);
 });

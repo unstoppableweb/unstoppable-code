@@ -574,6 +574,8 @@ posix('git read runner (POSIX only: sh fixtures, process groups)', () => {
         error: {
           code: 'cleanup_unconfirmed',
           failure: { code: 'deadline_exceeded' },
+          // CAN-9912: the expiry survives a failed kill's report too.
+          expired: 'deadline_exceeded',
         },
       });
       expect(kills).toHaveLength(2);

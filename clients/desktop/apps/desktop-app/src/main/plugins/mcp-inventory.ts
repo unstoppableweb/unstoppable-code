@@ -872,6 +872,123 @@ function findMarketplacePlugin(
   return plugin ? { marketplace, plugin } : null;
 }
 
+export async function selectionNeedsMainOnlyDetectedInventory(
+  rawSelections: ChatTabPluginSelections,
+): Promise<boolean> {
+  if (accountMcpConnectionsAvailable()) return true;
+  const normalized = normalizePluginSelections(rawSelections);
+  if (normalized.pluginRefs.length > 0) return true;
+  const isAccountRef = (serverId: string): boolean =>
+    legacyAccountMcpConnectionId(serverId) !== undefined ||
+    isCustomAccountMcpServerKey(serverId);
+  if (
+    (normalized.mcpServerRefs ?? []).some((ref) => isAccountRef(ref.serverId))
+  ) {
+    return true;
+  }
+  for (const collectionId of normalized.collectionIds) {
+    const collection = await readCollectionForInventory(collectionId);
+    if (!collection) continue;
+    if (collection.plugins.length > 0) return true;
+    if (
+      (collection.mcpServers ?? []).some((ref) => isAccountRef(ref.serverId))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function overlayDetectedStandaloneOAuthState(
+  servers: readonly DetectedMcpServerInfo[],
+): Promise<DetectedMcpServerInfo[]> {
+  return Promise.all(
+    servers.map(async (entry): Promise<DetectedMcpServerInfo> => {
+      if (
+        entry.type !== 'http' ||
+        !entry.serverId ||
+        !entry.configId ||
+        entry.httpAuthHandler === 'provider' ||
+        entry.httpAuthHandler === 'account'
+      ) {
+        return entry;
+      }
+      const raw = safeReadJson<unknown>(getMcpServerFilePath(entry.serverId));
+      if (!raw) return entry;
+      let file: McpServerFile;
+      try {
+        file = normalizeMcpServerFile(raw, entry.serverId);
+      } catch {
+        return entry;
+      }
+      const config = file.server.configs.find(
+        (candidate) => candidate.id === entry.configId,
+      );
+      if (!config || config.authToken) return entry;
+      const definition = file.server.definition;
+      const probeInputs = standaloneMcpOAuthProbeInputs(definition, config);
+      const probe = probeInputs
+        ? await probeMcpHttpOAuthRequirementForInventory(
+            probeInputs.url,
+            probeInputs.headers,
+            {
+              source: entry.source,
+              serverId: definition.id,
+              configId: config.id,
+            },
+          )
+        : null;
+      const auth = await getMcpOAuthAuthStatusForDefinition(definition, config);
+      const requiresOAuth =
+        Boolean(definition.oauth) ||
+        probe?.requiresOAuth === true ||
+        auth.hasStoredToken === true;
+      if (requiresOAuth) {
+        const baseEntry: DetectedMcpServerInfo = { ...entry };
+        delete baseEntry.canRefresh;
+        delete baseEntry.expiresAt;
+        delete baseEntry.connectLabel;
+        delete baseEntry.lastError;
+        delete baseEntry.authErrorRevision;
+        const connectLabel = mcpAuthConnectLabel(auth.status, auth.canRefresh);
+        return {
+          ...baseEntry,
+          authStatus: auth.status,
+          ...(auth.canRefresh ? { canRefresh: true } : {}),
+          ...(auth.expiresAt ? { expiresAt: auth.expiresAt } : {}),
+          authStatusLabel: authStatusLabel(
+            auth.status,
+            auth.lastError,
+            auth.canRefresh,
+          ),
+          canConnect: connectLabel !== undefined,
+          ...(connectLabel !== undefined ? { connectLabel } : {}),
+          ...(auth.lastError !== undefined
+            ? { lastError: auth.lastError }
+            : {}),
+          ...(auth.authErrorRevision !== undefined
+            ? { authErrorRevision: auth.authErrorRevision }
+            : {}),
+        };
+      }
+      const baseEntry: DetectedMcpServerInfo = { ...entry };
+      delete baseEntry.connectLabel;
+      return {
+        ...baseEntry,
+        authStatus: 'not_configured',
+        authStatusLabel:
+          probe?.requirement === 'none' ? 'No auth' : 'Not checked',
+        canConnect: Boolean(
+          probeInputs && config.enabled && probe?.requirement !== 'none',
+        ),
+        ...(probeInputs && config.enabled && probe?.requirement !== 'none'
+          ? { connectLabel: 'Connect' as const }
+          : {}),
+      };
+    }),
+  );
+}
+
 export async function listDetectedMcpServersForSelections(
   rawSelections: ChatTabPluginSelections,
 ): Promise<ListDetectedMcpServersResponse> {

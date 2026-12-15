@@ -138,10 +138,6 @@ export async function resolveCatalogAgentDefaultModel(
   return model;
 }
 
-export function resetCatalogAgentDefaultModelsForTests(): void {
-  catalogAgentDefaults.clear();
-}
-
 /** The settings a destination's default model resolves from. */
 const DEFAULT_MODEL_PREFERENCE_KEYS = [
   'defaultChatProvider',

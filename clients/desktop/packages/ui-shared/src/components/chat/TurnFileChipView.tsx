@@ -7,7 +7,6 @@ import {
   REPLAY_BLOCK_CLASS,
   REPLAY_MASK_CLASS,
 } from '../../lib/replay-privacy';
-import { TOOL_APPROVAL_WAITING_LABEL } from './tool-approval-wait';
 import { TURN_FILE_ROW_CLASS_NAME } from './turn-file-styles';
 import {
   InlineShareActionSpace,
@@ -30,12 +29,8 @@ export interface TurnFileChipReveal {
 export interface TurnFileChipViewProps {
   readonly filename: string;
   readonly change?: 'updated';
-  /** The change is still in flight: shown, not openable. */
-  readonly pending?: boolean;
-  /** A pending change held for the person's approval, not yet running. */
-  readonly waiting?: boolean;
   readonly opening?: boolean;
-  /** Host status (opening, an error); a pending chip says its own otherwise. */
+  /** Host status (opening, an error). */
   readonly status?: string;
   readonly location?: string;
   readonly onOpen: () => void;
@@ -121,21 +116,10 @@ function FileLabel({
   );
 }
 
-/** What a pending chip says: "Creating…", "Updating…" or "Waiting for approval". */
-export function turnFilePendingStatus(
-  change: 'updated' | undefined,
-  waiting: boolean,
-): string {
-  if (waiting) return TOOL_APPROVAL_WAITING_LABEL;
-  return change === 'updated' ? 'Updating…' : 'Creating…';
-}
-
 /** Separate preview/reveal controls preserve each host's routing and focus. */
 export const TurnFileChipView = memo(function TurnFileChipView({
   filename,
   change,
-  pending = false,
-  waiting = false,
   opening = false,
   status: hostStatus,
   location,
@@ -150,17 +134,10 @@ export const TurnFileChipView = memo(function TurnFileChipView({
   const shareButtonRef = useRef<HTMLButtonElement>(null);
   const locationId = `${id}-location`;
   const statusId = `${id}-status`;
-  const shownLocation = pending || hostStatus ? undefined : location;
-  const isWaiting = pending && waiting;
-  const status = isWaiting
-    ? TOOL_APPROVAL_WAITING_LABEL
-    : hostStatus || (pending ? turnFilePendingStatus(change, false) : '');
-  // A waiting chip is not working on anything yet, so it is never busy.
-  const busy = !isWaiting && (opening || pending);
-  const disabled = opening || pending;
-  const shareSlotShown =
-    (share !== undefined || shareReserved) && !pending && !hostStatus;
-  const revealShown = reveal !== undefined && !pending;
+  const shownLocation = hostStatus ? undefined : location;
+  const status = hostStatus ?? '';
+  const shareSlotShown = (share !== undefined || shareReserved) && !hostStatus;
+  const revealShown = reveal !== undefined;
   const describedBy = [
     shownLocation ? locationId : undefined,
     status ? statusId : undefined,
@@ -172,7 +149,6 @@ export const TurnFileChipView = memo(function TurnFileChipView({
       ref={elementRef}
       data-testid="turn-file-chip"
       data-file-change={change ?? 'created'}
-      data-file-approval={isWaiting ? 'waiting' : undefined}
       className={
         presentation === 'summary'
           ? '@container/turn-file group/turn-file flex min-w-0 flex-1 cursor-default select-none items-center gap-3 text-s'
@@ -182,16 +158,10 @@ export const TurnFileChipView = memo(function TurnFileChipView({
       <ControlButton
         type="button"
         data-testid="turn-file-chip-open"
-        onClick={disabled ? undefined : onOpen}
-        aria-label={
-          isWaiting
-            ? `${filename}, ${TOOL_APPROVAL_WAITING_LABEL.toLowerCase()}`
-            : pending
-              ? `${change === 'updated' ? 'Updating' : 'Creating'} ${filename}`
-              : `Open ${filename}`
-        }
-        aria-busy={busy}
-        aria-disabled={disabled}
+        onClick={opening ? undefined : onOpen}
+        aria-label={`Open ${filename}`}
+        aria-busy={opening}
+        aria-disabled={opening}
         {...(describedBy ? { 'aria-describedby': describedBy } : {})}
         presentation="turn-file-chip"
         appearance={{

@@ -18,6 +18,7 @@ import {
   NestedMenuFlyout,
   TextInput,
   FieldError,
+  ErrorBanner,
 } from '@canopy/ui-shared/components';
 import {
   BackIcon,
@@ -394,6 +395,21 @@ export function BrowserAddressBar({
         {actions.urlError !== null && (
           <div className="px-3 pb-1.5">
             <FieldError id={errorId}>{actions.urlError}</FieldError>
+          </div>
+        )}
+        {/* A failed Open in external browser, where it was chosen. It sits in
+          the flow like the address error, so the page below moves down
+          rather than the native page covering it (CAN-9156). */}
+        {actions.externalOpenFailure !== null && (
+          <div className="px-3 pb-1.5">
+            <ErrorBanner
+              errorSource="browser-open-external"
+              className=""
+              testId="browser-open-external-error"
+              error={actions.externalOpenFailure.error}
+              details={actions.externalOpenFailure.details}
+              onDismiss={actions.dismissExternalOpenFailure}
+            />
           </div>
         )}
       </div>

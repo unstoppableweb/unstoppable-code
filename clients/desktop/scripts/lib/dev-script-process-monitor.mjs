@@ -556,7 +556,7 @@ export function evaluateDevScriptWatchdog(
   },
   {
     memoryFloorMb = 2048,
-    compressorLimitPercent = 35,
+    compressorLimitPercent = 40,
     maxDescendantProcesses = DEFAULT_MAX_DESCENDANT_PROCESSES,
     skipMemory = false,
   } = {},

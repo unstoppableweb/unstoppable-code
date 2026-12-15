@@ -1,10 +1,14 @@
 import * as path from 'node:path';
-import { Worker } from 'node:worker_threads';
+import { isMainThread, parentPort, Worker } from 'node:worker_threads';
 import {
   EXECUTION_HOST_LIMIT_EXIT_CODES,
   type ExecutionHostBudget,
   type ExecutionHostLimit,
 } from './port';
+import {
+  MAX_RECORDED_PROCESS_GROUP_MEMBERS,
+  ProvenProcessGroups,
+} from './process-group';
 
 /**
  * The execution host shell enforces a host's budget from inside its process,
@@ -16,6 +20,19 @@ import {
  * losing the entry thread tears down its isolate, which closes every SQLite
  * connection it still holds, so a limit, a cancel or a shutdown never leaves
  * a writer open the way a process abort would.
+ *
+ * An entry that owns processes outside the host's process group (a detached
+ * Codex app-server) asks to stop itself: on SIGTERM, SIGINT or SIGHUP the
+ * shell sends it a stop request and waits up to
+ * {@link EXECUTION_HOST_STOP_HANDSHAKE_MS}
+ * for it to exit before terminating the thread. Terminating it at once would
+ * skip that cleanup, and the processes it owns would outlive the host. On
+ * POSIX such an entry also declares the process groups it owns, with the
+ * members it last proved in each; whatever stops the entry (a signal, a
+ * limit, its own exit), the shell kills the groups still declared before it
+ * exits, so none outlives the host. It only kills a group it can still prove
+ * is the declared one (`process-group.ts`): an emptied group's ID can come
+ * back as an unrelated group, which is never signalled.
  */
 
 const ENTRY_ARG = '--canopy-execution-host=';
@@ -24,7 +41,105 @@ const RSS_ARG = '--canopy-execution-host-rss-mb=';
 const MEBIBYTE = 1024 * 1024;
 /** How long a stopping entry may take to unwind before the shell exits. */
 const STOP_GRACE_MS = 1_500;
-const SIGNAL_EXIT_CODES = Object.freeze({ SIGTERM: 143, SIGINT: 130 });
+const SIGNAL_EXIT_CODES = Object.freeze({
+  SIGTERM: 143,
+  SIGINT: 130,
+  SIGHUP: 129,
+});
+const STOP_ARMED = 'canopy-execution-host:stop-armed';
+const STOP_REQUEST = 'canopy-execution-host:stop';
+const OWN_GROUP = 'canopy-execution-host:own-group';
+const RELEASE_GROUP = 'canopy-execution-host:release-group';
+/**
+ * The most process groups one entry may declare. A declaration past it is
+ * refused and logged; an entry refuses to start a process past it.
+ */
+export const EXECUTION_HOST_MAX_OWNED_GROUPS = 64;
+/** The most members one group declaration may carry. */
+const MAX_DECLARED_MEMBERS = MAX_RECORDED_PROCESS_GROUP_MEMBERS;
+/** How long the shell's last kill of the entry's groups may take. */
+const OWNED_GROUP_KILL_BOUND_MS = 500;
+/**
+ * How long a signalled shell waits for an entry that asked to stop itself.
+ * It stays under the supervisor's 2 s TERM-to-KILL grace
+ * (`supervision/execution-process.ts`), so the entry's own cleanup runs
+ * before the host's group is killed; an entry's cleanup bounds itself below
+ * this wait.
+ */
+export const EXECUTION_HOST_STOP_HANDSHAKE_MS = 1_500;
+
+/**
+ * Called from a host entry under the shell: runs `listener` when the shell is
+ * signalled to stop, instead of the shell terminating the entry's thread at
+ * once. The listener cleans up and exits the thread (`process.exit`); the
+ * shell terminates it after {@link EXECUTION_HOST_STOP_HANDSHAKE_MS}
+ * regardless. Returns false, doing nothing, outside a shell's worker. The
+ * request port does not keep the entry alive.
+ */
+export function onExecutionHostStopRequest(listener: () => void): boolean {
+  if (isMainThread || !parentPort) return false;
+  const port = parentPort;
+  port.on('message', (message: unknown) => {
+    if (message === STOP_REQUEST) listener();
+  });
+  port.unref();
+  port.postMessage(STOP_ARMED);
+  return true;
+}
+
+function groupMessage(
+  type: string,
+  pgid: number,
+  members?: ReadonlyArray<readonly [number, string]>,
+): boolean {
+  if (isMainThread || !parentPort || !Number.isSafeInteger(pgid) || pgid <= 1)
+    return false;
+  parentPort.postMessage(
+    members === undefined
+      ? { type, pgid }
+      : { type, pgid, members: members.slice(0, MAX_DECLARED_MEMBERS) },
+  );
+  return true;
+}
+
+/**
+ * Called from a host entry under the shell on POSIX: declares a detached
+ * process group the entry started, which the shell SIGKILLs when the entry
+ * ends unless the entry releases it first. The entry declares the group as
+ * it spawns the leader, with no members (the shell then proves it by its
+ * leader), and again with the members (PID, start time from
+ * `readProcessGroupTable`) each time it proves the group, which replace the
+ * shell's record. Returns false outside a shell's worker.
+ */
+export function ownExecutionHostProcessGroup(
+  pgid: number,
+  members: ReadonlyArray<readonly [number, string]>,
+): boolean {
+  return groupMessage(OWN_GROUP, pgid, members);
+}
+
+/** Withdraws {@link ownExecutionHostProcessGroup} once the group is gone. */
+export function releaseExecutionHostProcessGroup(pgid: number): boolean {
+  return groupMessage(RELEASE_GROUP, pgid);
+}
+
+function declaredMembers(value: unknown): Array<[number, string]> | null {
+  if (!Array.isArray(value) || value.length > MAX_DECLARED_MEMBERS) return null;
+  const members: Array<[number, string]> = [];
+  for (const entry of value as unknown[]) {
+    if (!Array.isArray(entry) || entry.length !== 2) return null;
+    const [pid, start] = entry as unknown[];
+    if (
+      typeof pid !== 'number' ||
+      !Number.isSafeInteger(pid) ||
+      pid <= 0 ||
+      typeof start !== 'string'
+    )
+      return null;
+    members.push([pid, start]);
+  }
+  return members;
+}
 
 export interface ExecutionHostShellRequest {
   /** A bundled entry file name, such as `code-graph-build-host.js`. */
@@ -196,6 +311,51 @@ export function runExecutionHostShell(
   });
   let exitCode: number | undefined;
   let finished = false;
+  // Set once the entry registers a stop listener.
+  let stopArmed = false;
+  // The detached process groups the entry declares it owns.
+  const ownedGroups = new ProvenProcessGroups({
+    max: EXECUTION_HOST_MAX_OWNED_GROUPS,
+    log: (message): void => {
+      process.stderr.write(`${message}\n`);
+    },
+  });
+  worker.on('message', (message: unknown) => {
+    if (message === STOP_ARMED) {
+      stopArmed = true;
+      return;
+    }
+    if (typeof message !== 'object' || message === null) return;
+    const type: unknown = Reflect.get(message, 'type');
+    const pgid: unknown = Reflect.get(message, 'pgid');
+    // Never the shell's own group, which the supervisor already owns.
+    if (
+      typeof pgid !== 'number' ||
+      !Number.isSafeInteger(pgid) ||
+      pgid <= 1 ||
+      pgid === process.pid
+    )
+      return;
+    if (type === OWN_GROUP) {
+      const members = declaredMembers(Reflect.get(message, 'members'));
+      // A bare declaration is proven, and its leader's start time recorded,
+      // by a read at once rather than at the entry's end. Declarations
+      // arriving while a read waits to start share it.
+      if (members && ownedGroups.adopt(pgid, members) && members.length === 0)
+        void ownedGroups.refresh().catch(() => undefined);
+    } else if (type === RELEASE_GROUP) ownedGroups.release(pgid);
+  });
+  // SIGKILLs the groups a fresh bounded read still proves to be the declared
+  // ones. Never memoized: each call reads again, so the last one, run once
+  // the entry is gone and every message it sent has been handled, sees every
+  // group it declared.
+  const killOwnedGroups = async (): Promise<void> => {
+    if (process.platform === 'win32' || ownedGroups.size === 0) return;
+    const { proven } = await ownedGroups
+      .refresh(OWNED_GROUP_KILL_BOUND_MS)
+      .catch(() => ({ proven: [] }));
+    ownedGroups.signal('SIGKILL', proven);
+  };
   let unwinding: NodeJS.Timeout | undefined;
   const outputs = [
     new Promise<void>((resolve) => worker.stdout.once('end', resolve)),
@@ -219,16 +379,19 @@ export function runExecutionHostShell(
   const finish = (code: number): void => {
     if (finished) return;
     finished = true;
+    // The entry's thread is gone (Node delivers every message it posted
+    // before its 'exit'), or the stop grace ran out: the last kill.
+    const killed = killOwnedGroups().finally(() => ownedGroups.clear());
     clearInterval(sampler);
     clearTimeout(heapSampler);
     // Nothing can reach a launcher that is gone.
     if (launcherGone) {
-      process.exit(code);
+      void killed.then(() => process.exit(code));
       return;
     }
     // Every byte the entry wrote reaches the launcher before the exit, so a
     // terminal message is never lost to the shell's own exit.
-    void Promise.all(outputs).then(() =>
+    void Promise.all([...outputs, killed]).then(() =>
       process.stdout.write('', () =>
         process.stderr.write(
           `The execution host peaked at ${Math.ceil(peakHeapBytes / MEBIBYTE)} MiB of heap and ${Math.ceil(peakRssBytes / MEBIBYTE)} MiB resident.\n`,
@@ -237,7 +400,21 @@ export function runExecutionHostShell(
       ),
     );
   };
-  const stop = (code: number, reason?: ExecutionHostLimit): void => {
+  const halt = (code: number): void => {
+    clearTimeout(unwinding);
+    // The supervisor's grace may end before an entry blocked in native code
+    // unwinds, so the groups declared so far are killed now; the entry's
+    // exit (or the grace below) runs a fresh last kill for any declared
+    // after this read.
+    void killOwnedGroups();
+    void worker.terminate();
+    // An entry blocked in native code cannot be interrupted; exiting the
+    // process still ends it, after a last kill on a fresh read.
+    unwinding = setTimeout(() => {
+      void killOwnedGroups().then(() => process.exit(code));
+    }, STOP_GRACE_MS);
+  };
+  const stop = (code: number, reason?: ExecutionHostLimit | 'signal'): void => {
     if (exitCode !== undefined) return;
     exitCode = code;
     if (reason === 'heap')
@@ -248,10 +425,17 @@ export function runExecutionHostShell(
       process.stderr.write(
         `The execution host reached its resident memory limit of ${request.budget.rssMb} MiB.\n`,
       );
-    void worker.terminate();
-    // An entry blocked in native code cannot be interrupted; exiting the
-    // process still ends it.
-    unwinding = setTimeout(() => process.exit(code), STOP_GRACE_MS);
+    // A signalled entry that asked to stop itself gets a bounded chance to;
+    // a limit stops it at once, as the limit may not leave it room to.
+    if (reason === 'signal' && stopArmed) {
+      worker.postMessage(STOP_REQUEST);
+      unwinding = setTimeout(
+        () => halt(code),
+        EXECUTION_HOST_STOP_HANDSHAKE_MS,
+      );
+      return;
+    }
+    halt(code);
   };
 
   // Peaks are sampled, so they are a lower bound; they let a launcher size
@@ -309,8 +493,12 @@ export function runExecutionHostShell(
       intervalMs: sampleIntervalMs,
     }),
   );
-  for (const signal of ['SIGTERM', 'SIGINT'] as const)
-    process.once(signal, () => stop(SIGNAL_EXIT_CODES[signal]));
+  // Listening for every repeat, not once: a second signal during the stop
+  // handshake must not take the default action and cut the teardown short.
+  // A hangup takes the same stop handshake and final sweep: its default
+  // action would end the shell before either ran.
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const)
+    process.on(signal, () => stop(SIGNAL_EXIT_CODES[signal], 'signal'));
 
   worker.on('error', (error: Error) => {
     if (Reflect.get(error, 'code') === 'ERR_WORKER_OUT_OF_MEMORY') {

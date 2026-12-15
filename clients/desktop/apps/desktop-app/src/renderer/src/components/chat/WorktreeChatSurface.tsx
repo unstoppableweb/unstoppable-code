@@ -9,6 +9,7 @@ import {
   useEffect,
   useMemo,
   useRef,
+  useState,
   type JSX,
   type ReactElement,
   type ReactNode,
@@ -56,6 +57,8 @@ import { ClaudeCodeTerminalExperience } from './ClaudeCodeTerminalExperience';
 import { ClaudeTerminalApprovalDock } from './ClaudeTerminalApprovalDock';
 import { ChatContent } from './ChatContent';
 import { ChatInput } from './ChatInput';
+import { VoiceModeViewHost } from '@canopy/ui-app/voice';
+import { BrandLogo } from '@/components/BrandLogo';
 import { TryItSetupPaneHost } from './TryItSetupPaneHost';
 import { extractUserMessageHistory } from './message-history';
 import type { ActiveComposerView, ActiveTranscriptView } from './types';
@@ -141,7 +144,7 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
     scheduledMessages,
     editingScheduledId,
     setEditingScheduledId,
-    runningScheduledId,
+    runningScheduledIds,
     scheduledMessageError,
     handleResetToPoint,
     handleClearQueuedMessage,
@@ -150,9 +153,9 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
     handleSaveQueuedMessage,
     handleSaveScheduledMessage,
     handleClearScheduledMessage,
-    handleInterruptScheduledMessage,
+    handleSendScheduledMessageNow,
   } = useWorktreeChatTabSurfaceState(chatTabId, worktreeSelection);
-  // Read-only scopes (a shared-container recipient) render the same transcript
+  // Read-only scopes render the same transcript
   // with nothing that sends or acts on a turn: no composer, no interface-mode
   // toggle, and no managed Claude Code terminal (mounting one spawns a PTY).
   const readOnly = useWorkspaceIsReadOnly();
@@ -195,6 +198,7 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
   const sendMessage = useChatStore((s) => s.sendMessage);
   const cancelSession = useChatStore((s) => s.cancelSession);
   const cancelShortcutTargetRootRef = useRef<HTMLDivElement | null>(null);
+  const [voiceModeHost, setVoiceModeHost] = useState<HTMLElement | null>(null);
   const cancelShortcutOwnerDocument = usePanelOwnerDocument();
   const userMessageHistory = useMemo(
     () => extractUserMessageHistory(transcript?.messages ?? []),
@@ -376,228 +380,241 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
           in either layout without touching the composer stack. It is also the
           size container the pane measures to cover the column when narrow. */}
       <div
+        ref={setVoiceModeHost}
         className="@container/try-it relative flex min-h-0 min-w-0 flex-1"
         // Scopes a Claude Mod's selection read to this chat, in any layout.
         data-chat-surface=""
       >
-        {terminalMode &&
-        composerTab?.queuedHookPlaceholder !== true &&
-        interfaceContext ? (
-          <div
-            ref={cancelShortcutTargetRootRef}
-            className="relative flex min-h-0 min-w-0 flex-1 flex-col"
-          >
-            {/* The terminal's own box, so the floating toggle stays over the
+        {/* Voice mode's view covers this chat pane, never the sidebar or
+            other panels (CAN-8468). */}
+        <VoiceModeViewHost
+          element={voiceModeHost}
+          title={composerTab?.title ?? null}
+          renderProductMark={renderVoiceModeProductMark}
+        >
+          {terminalMode &&
+          composerTab?.queuedHookPlaceholder !== true &&
+          interfaceContext ? (
+            <div
+              ref={cancelShortcutTargetRootRef}
+              className="relative flex min-h-0 min-w-0 flex-1 flex-col"
+            >
+              {/* The terminal's own box, so the floating toggle stays over the
                 terminal rather than the approval card below it. */}
-            <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-              {/* Floating mode toggle stays pinned to the lower-right corner of
+              <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+                {/* Floating mode toggle stays pinned to the lower-right corner of
                 the terminal surface (the Canopy display surface instead docks it
                 into the composer next to the send button). */}
-              <div className="pointer-events-none absolute right-3 bottom-2 z-20 flex items-center gap-2">
-                {claudeTerminalRuntime?.sdkSessionId ? (
-                  <TerminalChatControls>
-                    {claudeTerminalActiveTurn && (
-                      <ChatWatcherButton
-                        projectId={selectedWorktree.projectId}
-                        worktreeId={selectedWorktree.worktreeId}
-                        chatId={interfaceContext.chatId}
-                      />
-                    )}
-                    {chatTabFork === true && (
-                      <ClaudeTerminalForkButton
-                        projectId={selectedWorktree.projectId}
-                        worktreeId={selectedWorktree.worktreeId}
-                        chatId={interfaceContext.chatId}
-                        sdkSessionId={claudeTerminalRuntime.sdkSessionId}
-                      />
-                    )}
-                  </TerminalChatControls>
-                ) : null}
-                <div className="pointer-events-auto">
-                  <ChatInterfaceModeToggle
-                    mode={interfaceContext.interfaceMode}
-                    onChange={(next): void => {
-                      void setChatInterfaceMode(interfaceContext.chatId, next, {
-                        projectId: selectedWorktree.projectId,
-                        worktreeId: selectedWorktree.worktreeId,
-                      });
-                    }}
-                    providerIsClaude={interfaceContext.providerIsClaude}
-                    canopyNativeBusy={composerTab?.status === 'streaming'}
-                    claudeTerminalTurnState={claudeTerminalTurnState}
-                    claudeTerminalBusy={terminalBusy}
-                    floating
-                  />
+                <div className="pointer-events-none absolute right-3 bottom-2 z-20 flex items-center gap-2">
+                  {claudeTerminalRuntime?.sdkSessionId ? (
+                    <TerminalChatControls>
+                      {claudeTerminalActiveTurn && (
+                        <ChatWatcherButton
+                          projectId={selectedWorktree.projectId}
+                          worktreeId={selectedWorktree.worktreeId}
+                          chatId={interfaceContext.chatId}
+                        />
+                      )}
+                      {chatTabFork === true && (
+                        <ClaudeTerminalForkButton
+                          projectId={selectedWorktree.projectId}
+                          worktreeId={selectedWorktree.worktreeId}
+                          chatId={interfaceContext.chatId}
+                          sdkSessionId={claudeTerminalRuntime.sdkSessionId}
+                        />
+                      )}
+                    </TerminalChatControls>
+                  ) : null}
+                  <div className="pointer-events-auto">
+                    <ChatInterfaceModeToggle
+                      mode={interfaceContext.interfaceMode}
+                      onChange={(next): void => {
+                        void setChatInterfaceMode(
+                          interfaceContext.chatId,
+                          next,
+                          {
+                            projectId: selectedWorktree.projectId,
+                            worktreeId: selectedWorktree.worktreeId,
+                          },
+                        );
+                      }}
+                      providerIsClaude={interfaceContext.providerIsClaude}
+                      canopyNativeBusy={composerTab?.status === 'streaming'}
+                      claudeTerminalTurnState={claudeTerminalTurnState}
+                      claudeTerminalBusy={terminalBusy}
+                      floating
+                    />
+                  </div>
                 </div>
+                {visible ? (
+                  <ClaudeCodeTerminalExperience
+                    projectId={selectedWorktree.projectId}
+                    worktreeId={selectedWorktree.worktreeId}
+                    chatId={interfaceContext.chatId}
+                    isActivePanel={isActivePanel}
+                    cancelShortcutOwnerDocument={cancelShortcutOwnerDocument}
+                    cancelShortcutTargetRootRef={cancelShortcutTargetRootRef}
+                    // App Advisor entry chats keep App Advisor assistant mode in
+                    // the managed-terminal runtime, matching the native send path.
+                    assistantMode={
+                      isBotProjectId(selectedWorktree.projectId)
+                        ? 'app-advisor'
+                        : undefined
+                    }
+                  />
+                ) : null}
               </div>
-              {visible ? (
-                <ClaudeCodeTerminalExperience
-                  projectId={selectedWorktree.projectId}
-                  worktreeId={selectedWorktree.worktreeId}
-                  chatId={interfaceContext.chatId}
-                  isActivePanel={isActivePanel}
-                  cancelShortcutOwnerDocument={cancelShortcutOwnerDocument}
-                  cancelShortcutTargetRootRef={cancelShortcutTargetRootRef}
-                  // App Advisor entry chats keep App Advisor assistant mode in
-                  // the managed-terminal runtime, matching the native send path.
-                  assistantMode={
-                    isBotProjectId(selectedWorktree.projectId)
-                      ? 'app-advisor'
-                      : undefined
-                  }
-                />
-              ) : null}
+              <ClaudeTerminalApprovalDock
+                projectId={selectedWorktree.projectId}
+                worktreeId={selectedWorktree.worktreeId}
+                chatId={interfaceContext.chatId}
+                terminalId={claudeTerminalRuntime?.terminalId}
+                ownerDocument={cancelShortcutOwnerDocument}
+              />
             </div>
-            <ClaudeTerminalApprovalDock
-              projectId={selectedWorktree.projectId}
-              worktreeId={selectedWorktree.worktreeId}
-              chatId={interfaceContext.chatId}
-              terminalId={claudeTerminalRuntime?.terminalId}
-              ownerDocument={cancelShortcutOwnerDocument}
-            />
-          </div>
-        ) : (
-          <div
-            ref={cancelShortcutTargetRootRef}
-            // The whole chat takes dropped files (see ChatDropOverlay).
-            data-chat-drop-zone
-            className="relative flex min-h-0 min-w-0 flex-1 flex-col"
-          >
-            {/* The Claude interface modes live in the composer's + menu (via
+          ) : (
+            <div
+              ref={cancelShortcutTargetRootRef}
+              // The whole chat takes dropped files (see ChatDropOverlay).
+              data-chat-drop-zone
+              className="relative flex min-h-0 min-w-0 flex-1 flex-col"
+            >
+              {/* The Claude interface modes live in the composer's + menu (via
               ChatContent's interfaceModeControl) rather than floating over
               the transcript. */}
-            {/* One composer notice at a time for this chat, across the
+              {/* One composer notice at a time for this chat, across the
                 shared panel's queue list and the composer it renders. */}
-            <ComposerNoticeScope scopeKey={chatTabId}>
-              <ComposerWorkDrawerProvider>
-                <DesktopSharedChatPanelBridge
-                  chatId={chatTabId}
-                  selectedWorktree={selectedWorktree}
-                  transcript={transcript}
-                  composerTab={composerTab}
-                  onSend={(text): void => {
-                    // The press is the intent: a paired chat's send carries
-                    // its fence (CAN-8042).
-                    const pairedFence = mintFenceTokenFor(
-                      targetOverride?.projectId ?? '',
-                    );
-                    void sendMessage(
-                      text,
-                      undefined,
-                      targetOverride,
-                      undefined,
-                      pairedFence ? { pairedFence } : undefined,
-                    );
-                  }}
-                  onStop={(): void => {
-                    void cancelSession(targetOverride);
-                  }}
-                  hostQueuedMessageEditor={queuedMessageEditor}
-                  renderTranscript={() => (
-                    <ChatContent
-                      allowCursor={allowCursor}
-                      transcript={transcript}
-                      composerTab={composerTab}
-                      targetOverride={targetOverride}
-                      nativeSessionComposer
-                      hideComposer
-                      hideBranchActions={readOnly}
-                      searchShortcutActive={isActivePanel}
-                      findSurfaceVisible={isVisiblePanel}
-                      interfaceModeControl={interfaceModeControl}
-                      // A projected published chat carries no queue; the required
-                      // clear handler stays wired, every other turn action is off.
-                      {...(readOnly || chatQueueCancel === false
-                        ? {}
-                        : { onClearQueuedMessage: handleClearQueuedMessage })}
-                      {...(readOnly || chatQueueEdits !== true
-                        ? {}
-                        : { onEditQueuedMessage: handleEditQueuedMessage })}
-                      {...(readOnly ||
-                      !offersQueuedRunNow({ chatQueueEdits, chatQueueRunNow })
-                        ? {}
-                        : { onForceQueuedMessage: handleForceQueuedMessage })}
-                      {...(readOnly || chatResetToPoint !== true
-                        ? {}
-                        : { onResetToPoint: handleResetToPoint })}
-                      scheduledMessages={scheduledMessages}
-                      onEditScheduledMessage={setEditingScheduledId}
-                      onClearScheduledMessage={handleClearScheduledMessage}
-                      onInterruptScheduledMessage={
-                        handleInterruptScheduledMessage
-                      }
-                      editingScheduledMessageId={editingScheduledId}
-                      runningScheduledMessageId={runningScheduledId}
-                      scheduledMessageError={scheduledMessageError}
-                      emptyStateCenter={hostEmptyStateCenter}
-                      emptyStateSuggestions={
-                        suggestionsEnabled && suggestedPrompts.length > 0 ? (
-                          <SuggestedPromptChips
-                            prompts={suggestedPrompts}
-                            surface={
-                              coworkProjectId === null ? 'chat' : 'cowork'
-                            }
-                            onSelect={(prompt): void => {
-                              const detail: InsertChatTextDetail = {
-                                text: prompt.text,
-                                targetTabId: chatTabId,
-                              };
-                              document.dispatchEvent(
-                                new CustomEvent(INSERT_CHAT_TEXT_EVENT, {
-                                  detail,
-                                }),
-                              );
-                              markSuggestedPromptInserted(chatTabId);
-                            }}
-                          />
-                        ) : suggestionsEnabled ? (
-                          // Their room is kept while they are picked, so the
-                          // hint above does not move when they arrive.
-                          <SuggestedPromptsPlaceholder
-                            count={suggestedPromptsReservedCount}
-                            surface={
-                              coworkProjectId === null ? 'chat' : 'cowork'
-                            }
-                          />
-                        ) : undefined
-                      }
-                    />
-                  )}
-                  renderComposer={() =>
-                    readOnly ? null : (
-                      <ChatInput
+              <ComposerNoticeScope scopeKey={chatTabId}>
+                <ComposerWorkDrawerProvider>
+                  <DesktopSharedChatPanelBridge
+                    chatId={chatTabId}
+                    selectedWorktree={selectedWorktree}
+                    transcript={transcript}
+                    composerTab={composerTab}
+                    onSend={(text): void => {
+                      // The press is the intent: a paired chat's send carries
+                      // its fence (CAN-8042).
+                      const pairedFence = mintFenceTokenFor(
+                        targetOverride?.projectId ?? '',
+                      );
+                      void sendMessage(
+                        text,
+                        undefined,
+                        targetOverride,
+                        undefined,
+                        pairedFence ? { pairedFence } : undefined,
+                      );
+                    }}
+                    onStop={(): void => {
+                      void cancelSession(targetOverride);
+                    }}
+                    hostQueuedMessageEditor={queuedMessageEditor}
+                    renderTranscript={() => (
+                      <ChatContent
                         allowCursor={allowCursor}
-                        tab={composerTab}
-                        userMessageHistory={userMessageHistory}
-                        interfaceModeControl={interfaceModeControl}
+                        transcript={transcript}
+                        composerTab={composerTab}
                         targetOverride={targetOverride}
                         nativeSessionComposer
-                        disableTerminalMode={!terminalPty}
-                        composerShortcutsEnabled={isActivePanel}
-                        cancelShortcutOwnerDocument={
-                          cancelShortcutOwnerDocument
+                        hideComposer
+                        hideBranchActions={readOnly}
+                        searchShortcutActive={isActivePanel}
+                        findSurfaceVisible={isVisiblePanel}
+                        interfaceModeControl={interfaceModeControl}
+                        // A projected published chat carries no queue; the required
+                        // clear handler stays wired, every other turn action is off.
+                        {...(readOnly || chatQueueCancel === false
+                          ? {}
+                          : { onClearQueuedMessage: handleClearQueuedMessage })}
+                        {...(readOnly || chatQueueEdits !== true
+                          ? {}
+                          : { onEditQueuedMessage: handleEditQueuedMessage })}
+                        {...(readOnly ||
+                        !offersQueuedRunNow({ chatQueueEdits, chatQueueRunNow })
+                          ? {}
+                          : { onForceQueuedMessage: handleForceQueuedMessage })}
+                        {...(readOnly || chatResetToPoint !== true
+                          ? {}
+                          : { onResetToPoint: handleResetToPoint })}
+                        scheduledMessages={scheduledMessages}
+                        onEditScheduledMessage={setEditingScheduledId}
+                        onClearScheduledMessage={handleClearScheduledMessage}
+                        onSendScheduledMessageNow={
+                          handleSendScheduledMessageNow
                         }
-                        cancelShortcutTargetRootRef={
-                          cancelShortcutTargetRootRef
+                        editingScheduledMessageId={editingScheduledId}
+                        runningScheduledMessageIds={runningScheduledIds}
+                        scheduledMessageError={scheduledMessageError}
+                        emptyStateCenter={hostEmptyStateCenter}
+                        emptyStateSuggestions={
+                          suggestionsEnabled && suggestedPrompts.length > 0 ? (
+                            <SuggestedPromptChips
+                              prompts={suggestedPrompts}
+                              surface={
+                                coworkProjectId === null ? 'chat' : 'cowork'
+                              }
+                              onSelect={(prompt): void => {
+                                const detail: InsertChatTextDetail = {
+                                  text: prompt.text,
+                                  targetTabId: chatTabId,
+                                };
+                                document.dispatchEvent(
+                                  new CustomEvent(INSERT_CHAT_TEXT_EVENT, {
+                                    detail,
+                                  }),
+                                );
+                                markSuggestedPromptInserted(chatTabId);
+                              }}
+                            />
+                          ) : suggestionsEnabled ? (
+                            // Their room is kept while they are picked, so the
+                            // hint above does not move when they arrive.
+                            <SuggestedPromptsPlaceholder
+                              count={suggestedPromptsReservedCount}
+                              surface={
+                                coworkProjectId === null ? 'chat' : 'cowork'
+                              }
+                            />
+                          ) : undefined
                         }
                       />
-                    )
-                  }
-                />
-              </ComposerWorkDrawerProvider>
-            </ComposerNoticeScope>
-          </div>
-        )}
-        {/* Try it sets plugins up on this computer: a paired computer's
+                    )}
+                    renderComposer={() =>
+                      readOnly ? null : (
+                        <ChatInput
+                          allowCursor={allowCursor}
+                          tab={composerTab}
+                          userMessageHistory={userMessageHistory}
+                          interfaceModeControl={interfaceModeControl}
+                          targetOverride={targetOverride}
+                          nativeSessionComposer
+                          disableTerminalMode={!terminalPty}
+                          composerShortcutsEnabled={isActivePanel}
+                          cancelShortcutOwnerDocument={
+                            cancelShortcutOwnerDocument
+                          }
+                          cancelShortcutTargetRootRef={
+                            cancelShortcutTargetRootRef
+                          }
+                        />
+                      )
+                    }
+                  />
+                </ComposerWorkDrawerProvider>
+              </ComposerNoticeScope>
+            </div>
+          )}
+          {/* Try it sets plugins up on this computer: a paired computer's
             chat has none (CAN-8379). */}
-        {isPairedComputerId(selectedWorktree.projectId) ? null : (
-          <TryItSetupPaneHost
-            projectId={selectedWorktree.projectId}
-            worktreeId={selectedWorktree.worktreeId}
-            chatId={chatTabId}
-            visible={visible}
-          />
-        )}
+          {isPairedComputerId(selectedWorktree.projectId) ? null : (
+            <TryItSetupPaneHost
+              projectId={selectedWorktree.projectId}
+              worktreeId={selectedWorktree.worktreeId}
+              chatId={chatTabId}
+              visible={visible}
+            />
+          )}
+        </VoiceModeViewHost>
       </div>
     </>
   );
@@ -721,6 +738,11 @@ export function DesktopSharedChatPanelBridge({
       renderComposer={renderComposer}
     />
   );
+}
+
+/** The product mark in voice mode's view and bar, for a chat with no Bot. */
+function renderVoiceModeProductMark(size: number): ReactNode {
+  return <BrandLogo size={size} aria-hidden />;
 }
 
 /**

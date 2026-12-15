@@ -17,7 +17,10 @@ import {
   markUnreachable,
   type ElectronDaemonSession,
 } from './electron-daemon-connection';
-import { getElectronDaemonHealth } from './electron-daemon-health';
+import {
+  getElectronDaemonHealth,
+  type ElectronDaemonHealth,
+} from './electron-daemon-health';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 import { guardW5RecordPortCalls } from './w5-record-port-guard';
 
@@ -50,6 +53,44 @@ export async function retryElectronW5RecordPorts(): Promise<boolean> {
     (result) => result.status === 'fulfilled' && result.value,
   );
 }
+
+// One caller key per process for the recovery probe; each attempt closes
+// its session, so the next one always runs a new setup.
+const probeClientInstanceId = `electron-main:recovery-probe:${randomUUID()}`;
+
+/**
+ * CAN-10106: main's own retry after a setup timeout, while a W5 record port
+ * is leased. A session another caller still holds proves nothing about the
+ * setups that timed out, so each attempt runs a new setup on its own caller
+ * key and closes it: true only when that setup's first lease is active.
+ */
+async function probeElectronDaemonSetup(): Promise<boolean> {
+  if (retries.size === 0) return false;
+  const owner = new AbortController();
+  try {
+    const { authorityId } = await getElectronDaemonFilesContext();
+    const session = await getElectronDaemonConnections().get(
+      {
+        principalId: 'local-desktop-user',
+        clientInstanceId: probeClientInstanceId,
+        authorityId,
+        interfaceKind: 'desktop',
+        grants: [...W5_RECORD_PORT_GRANTS],
+      },
+      owner.signal,
+      { reprobe: true },
+    );
+    return session.lease.state === 'active';
+  } finally {
+    // Closes the probe's session and releases its lease.
+    owner.abort();
+  }
+}
+
+/** The health record holding the automatic retry, and its unregister. */
+let automaticRetry:
+  | { readonly health: ElectronDaemonHealth; readonly unregister: () => void }
+  | undefined;
 
 export function leaseElectronW5RecordPort(): ElectronW5RecordPortLease {
   const owner = new AbortController();
@@ -88,6 +129,13 @@ export function leaseElectronW5RecordPort(): ElectronW5RecordPortLease {
   const health = getElectronDaemonHealth();
   retries.add(retry);
   health.setConsumerEnabled('workspace_records', true);
+  if (automaticRetry?.health !== health) {
+    automaticRetry?.unregister();
+    automaticRetry = {
+      health,
+      unregister: health.setAutomaticRetry(probeElectronDaemonSetup),
+    };
+  }
   const guarded = guardW5RecordPortCalls({
     connect: client,
     owner: owner.signal,
@@ -116,8 +164,10 @@ export function leaseElectronW5RecordPort(): ElectronW5RecordPortLease {
       if (owner.signal.aborted) return;
       owner.abort();
       retries.delete(retry);
-      if (retries.size === 0)
-        health.setConsumerEnabled('workspace_records', false);
+      if (retries.size > 0) return;
+      health.setConsumerEnabled('workspace_records', false);
+      automaticRetry?.unregister();
+      automaticRetry = undefined;
     },
   };
 }

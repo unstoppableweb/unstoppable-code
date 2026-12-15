@@ -2,8 +2,8 @@ import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
   type PlatformPowerServices,
   type WakeLockHolder,
-  WakeLockPolicy,
 } from '@canopy/core-runtime';
+import { WakeLockPolicy } from '@canopy/core-runtime/power/wake-lock-policy';
 import { isWakeLockSupportedPlatform } from '@canopy/desktop-shared/platform-capabilities';
 import type { WakeLockState } from '@canopy/desktop-shared/types';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
@@ -53,10 +53,6 @@ function defaultRecordDiagnostic(record: AppDiagnosticRecord): void {
       );
     }
   }
-}
-
-export function resetWakeLockDiagWarningForTests(): void {
-  diagWarningEmitted = false;
 }
 
 function getErrorMessage(error: unknown): string {
@@ -132,10 +128,4 @@ export function getWakeLockService(): WakeLockService {
     wakeLockService = new WakeLockService();
   }
   return wakeLockService;
-}
-
-export function resetWakeLockServiceForTests(): void {
-  wakeLockService?.shutdown();
-  wakeLockService = null;
-  resetWakeLockDiagWarningForTests();
 }

@@ -275,7 +275,7 @@
               "enabled": { "type": "boolean" },
               "destination": {
                 "type": "object",
-                "description": "Settings destination for settings.open. Account pages: account, profile, digests, notifications, integrations, plugins, mcp, security, model-providers, ai-gateway, billing, labs, appearance. Organization pages: feed (the Timeline), statistics, digests, members, groups, projects, memory, transcripts (owners only, where available), settings (subtab ai-gateway for the AI gateway).",
+                "description": "Settings destination for settings.open. Account pages: account, profile, digests, notifications, integrations (Connections: messaging apps and webhooks), git (GitHub), plugins, mcp, security, model-providers, ai-gateway, billing, labs, appearance. Organization pages: feed (the Timeline), statistics, digests, members, groups, projects, memory, transcripts (owners only, where available), settings (subtab ai-gateway for the AI gateway).",
                 "properties": {
                   "scope": {
                     "type": "string",
@@ -294,6 +294,7 @@
                       "digests",
                       "notifications",
                       "integrations",
+                      "git",
                       "plugins",
                       "mcp",
                       "delegation",
@@ -371,9 +372,11 @@
                 "additionalProperties": false
               },
               "baseUrl": { "type": "string" },
-              "gatewayKind": { "enum": ["ibm-bob"] },
+              "gatewayKind": { "enum": ["ibm-bob", "litellm"] },
               "expectedRevision": { "type": "string" },
               "discoveryId": { "type": "string" },
+              "gatewayId": { "type": "string" },
+              "newGateway": { "const": true },
               "patch": {
                 "type": "object",
                 "properties": {
@@ -382,7 +385,7 @@
                     "maxLength": 64
                   },
                   "baseUrl": { "type": ["string", "null"] },
-                  "gatewayKind": { "enum": ["ibm-bob", null] },
+                  "gatewayKind": { "enum": ["ibm-bob", "litellm", null] },
                   "models": {
                     "type": "array",
                     "maxItems": 100,
@@ -444,7 +447,8 @@
                   "promptCachePassthrough": { "type": "boolean" },
                   "useInCloudChats": { "type": "boolean" },
                   "useOnThisComputer": { "type": "boolean" },
-                  "addDiscovered": { "const": true }
+                  "addDiscovered": { "const": true },
+                  "makeDefault": { "const": true }
                 },
                 "additionalProperties": false
               },

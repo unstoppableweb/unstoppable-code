@@ -9,9 +9,10 @@ import {
   useState,
   type JSX,
 } from 'react';
-import type {
-  DeepLinkShareOpenEvent,
-  PublicShareSnapshot,
+import {
+  SHARED_WORKSPACE_TEMPLATE_CREATE_DESTINATION,
+  type DeepLinkShareOpenEvent,
+  type PublicShareSnapshot,
 } from '@canopy/desktop-shared/types';
 import {
   SHARE_ATTRIBUTION_SEPARATOR,
@@ -26,11 +27,16 @@ import {
   shareInstallPluginEffectParts,
   shareInstallPluginInstalledStatus,
   shareInstallPluginInstalledStatusParts,
+  shareInstallProjectEffectParts,
+  shareInstallProjectInstalledStatusParts,
   shareInstallSkillEffectParts,
   shareInstallTypeLabel,
+  isShareInstallEntity,
+  SHARE_UPDATE_REQUIRED_TITLE,
   type ShareAttributionPart,
   type ShareInstallCopyPart,
   type ShareInstallEntity,
+  type ShareInstallProjectDestination,
 } from '@canopy/ui-app/sharing/share-install-copy';
 import { useResourceContext } from '@canopy/ui-app/capability';
 import { ConfirmDialog } from '@canopy/ui-shared/primitives/ConfirmDialog';
@@ -67,8 +73,11 @@ import {
 import {
   shareLandingErrorCopy,
   shareLandingRecovery,
+  shareUpdateRequiredCopy,
+  shareUpdateRequiredRecovery,
 } from './shareLandingErrorCopy';
 import { useCloudConnectGateStore } from '@/stores/cloudConnectGateStore';
+import { useOnboardingActiveStore } from '@/components/onboarding/split-steps/onboardingActive';
 import {
   scopedShareAttribution,
   skillShareInstallScope,
@@ -78,7 +87,14 @@ import {
   openInstallReveal,
   openInstalledResult,
 } from './installReveal';
-import { installRevealNotice } from './installRevealNotice';
+import {
+  installRevealNotice,
+  projectInstallDestination,
+} from './installRevealNotice';
+import { useSidebarScopingContext } from '@/components/sidebar/useSidebarScopingContext';
+import { workspaceOwnerContext } from '@/lib/automationContextScope';
+import { useProjectsStore } from '@/stores/projectsStore';
+import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import {
   captureShareChatTarget,
   offerUseInChat,
@@ -100,7 +116,6 @@ import {
 import { renderTurnOnInChatLabel } from './TurnOnInChatLabel';
 import { useChatStore } from '@/stores/chatStore';
 import { worktreeKey } from '@/stores/chat/utils';
-import { SharedContainerLinkLandingModal } from '@/components/shared-containers/SharedContainerLinkLandingModal';
 import { InstallSharedBotModal } from '@/components/bots/share/InstallSharedBotModal';
 
 /**
@@ -183,6 +198,7 @@ function installedStatus(
   installed: PublicShareInstalledTarget,
   installStatus: string,
   marketplaceOrigin: string | null,
+  projectDestination: ShareInstallProjectDestination,
 ): JSX.Element | string {
   // A plugin's status names its marketplace, which can be a personal GitHub
   // login: render the known lines from parts so replay boxes the origin.
@@ -220,7 +236,12 @@ function installedStatus(
     }
   }
   if (installStatus !== '') return installStatus;
-  if (installed.entity === 'workspace') return 'Added to your projects.';
+  if (installed.entity === 'workspace') {
+    // The installed copy's own owner, never the template's audience.
+    return renderCopyParts(
+      shareInstallProjectInstalledStatusParts(projectDestination),
+    );
+  }
   if (
     (installed.entity === 'automation' || installed.entity === 'pipeline') &&
     installed.updateAvailable === true
@@ -472,10 +493,10 @@ function useStepAsideForAccount(): {
 
 function hasTryNow(entity: DeepLinkShareOpenEvent['entity']): boolean {
   return (
+    isShareInstallEntity(entity) &&
     entity !== 'agent' &&
     entity !== 'workspace' &&
-    entity !== 'collection' &&
-    entity !== 'shared-container'
+    entity !== 'collection'
   );
 }
 
@@ -492,6 +513,27 @@ export function ShareInstallModal({
   });
   const { snapshot, installReview } = landing;
   const { personalOrganizationId } = useResourceContext();
+  // CAN-9810: a project copy's context, for the effect and status lines.
+  // Scoping off, or a copy whose owner isn't listed, names no context.
+  const scopingContext = useSidebarScopingContext();
+  const organizations = useWorkspaceContextStore(
+    (state) => state.state.organizations,
+  );
+  const installedProjectId =
+    landing.installed?.entity === 'workspace'
+      ? landing.installed.projectId
+      : null;
+  const installedProject = useProjectsStore((state) =>
+    installedProjectId === null
+      ? undefined
+      : state.projects.find((project) => project.id === installedProjectId),
+  );
+  const installedProjectDestination = projectInstallDestination(
+    scopingContext !== undefined && installedProject !== undefined
+      ? workspaceOwnerContext(installedProject)
+      : null,
+    organizations,
+  );
   // Offer the same in-context projects as the Automations page (CAN-3448).
   const { projectsInContext } = useAutomationScope();
   const installWorkspaces = useMemo(
@@ -750,10 +792,11 @@ export function ShareInstallModal({
     );
   }
 
-  // `shared-container` never reaches this shell (the host routes it to its
-  // own landing), so every entity here installs.
-  const entity: ShareInstallEntity =
-    link.entity === 'shared-container' ? 'workspace' : link.entity;
+  // A link for an entity that doesn't install resolves as a project share,
+  // which reports it unavailable.
+  const entity: ShareInstallEntity = isShareInstallEntity(link.entity)
+    ? link.entity
+    : 'workspace';
   const noun = shareInstallEntityNoun(entity);
   const placeholder = shareInstallPlaceholderTitle(entity);
   const title = snapshotName(snapshot) ?? placeholder;
@@ -766,6 +809,7 @@ export function ShareInstallModal({
     installError,
     installProgress,
     installStatus,
+    installUnavailable,
     detecting,
     agentReadinessLoading,
     agentReviewLoading,
@@ -795,7 +839,18 @@ export function ShareInstallModal({
             snapshot.ref.type !== 'skill' &&
             snapshot.marketplaceOrigin !== ''
           ? shareInstallPluginEffectParts(snapshot.marketplaceOrigin)
-          : null;
+          : snapshot?.entity === 'workspace' &&
+              !detecting &&
+              !landing.needsRefresh
+            ? shareInstallProjectEffectParts(
+                projectInstallDestination(
+                  scopingContext !== undefined
+                    ? SHARED_WORKSPACE_TEMPLATE_CREATE_DESTINATION
+                    : null,
+                  organizations,
+                ),
+              )
+            : null;
   const effect =
     effectParts !== null ? renderCopyParts(effectParts) : undefined;
 
@@ -806,7 +861,11 @@ export function ShareInstallModal({
   let replaceConfirm: JSX.Element | undefined;
 
   if (state.phase === 'error') {
-    blocker = shareLandingErrorCopy(state.reason, entity);
+    blocker = shareLandingErrorCopy(
+      state.reason,
+      entity,
+      state.organization?.name,
+    );
     const recovery = shareLandingRecovery(state.reason, landing, {
       onOpenAccountSurface: stepAside,
     });
@@ -956,7 +1015,20 @@ export function ShareInstallModal({
             snapshot?.entity === 'plugin' && snapshot.marketplaceOrigin !== ''
               ? snapshot.marketplaceOrigin
               : null,
+            installedProjectDestination,
           )}
+          {installed.entity === 'collection' &&
+            installUnavailable.map((item, index) => (
+              // CAN-10026: each item with why, as a plugin link says it.
+              <span
+                key={`${item.name}:${index}`}
+                className="block"
+                data-testid="deep-link-share-unavailable-item"
+              >
+                <span className={POSTHOG_REPLAY_BLOCK_CLASS}>{item.name}</span>
+                {`: ${item.reason}`}
+              </span>
+            ))}
         </span>
       );
       menu = (
@@ -1086,7 +1158,22 @@ function useInstallAndLand(
       navigation.setShareInstallBusy(true);
       let result: Awaited<ReturnType<typeof install>> = null;
       let opensHeld = false;
+      let keepsOpen = false;
       let contextUnchanged = false;
+      const workspaceInstall = link.entity === 'workspace';
+      const contextStore = useWorkspaceContextStore;
+      const initialContext = contextStore.getState();
+      let workspaceContextChanged = false;
+      const stopWatchingContext = workspaceInstall
+        ? contextStore.subscribe((state): void => {
+            if (state.state.revision !== initialContext.state.revision) {
+              workspaceContextChanged = true;
+            }
+          })
+        : undefined;
+      const accountUnchanged = (): boolean =>
+        !workspaceInstall ||
+        contextStore.getState().accountEpoch === initialContext.accountEpoch;
       const request = navigation.pendingShareInstall;
       try {
         result = await install();
@@ -1094,22 +1181,41 @@ function useInstallAndLand(
         // Settling applies a request that arrived during the write. A repeat
         // of this same link is already served, so the review still closes.
         const held = useNavigationStore.getState().heldShareInstall;
-        contextUnchanged = isUnchanged();
+        stopWatchingContext?.();
+        contextUnchanged = isUnchanged() && !workspaceContextChanged;
         useNavigationStore.getState().setShareInstallBusy(false);
         opensHeld =
           useNavigationStore.getState().pendingShareInstall !== request &&
           (held === undefined || !isSameShareLink(held.link, link));
-        if (result !== null && !opensHeld && !stagesTry) {
+        // CAN-10026: a Collection with items unavailable keeps its review
+        // open, where they are named, as a plugin link's refusal is.
+        keepsOpen =
+          result !== null &&
+          result.unavailable.length > 0 &&
+          held === undefined &&
+          !opensHeld &&
+          !stagesTry &&
+          accountUnchanged();
+        if (
+          result !== null &&
+          !keepsOpen &&
+          !opensHeld &&
+          !stagesTry &&
+          accountUnchanged()
+        ) {
           if (held !== undefined && isSameShareLink(held.link, link)) {
             useNavigationStore.getState().consumeShareInstall();
           } else onClose();
         }
       }
-      if (result === null || stagesTry) return;
+      if (result === null || keepsOpen || stagesTry || !accountUnchanged())
+        return;
       const installedTarget = result.target;
       if (
         opensHeld ||
-        (installedTarget.entity === 'skill' && !contextUnchanged)
+        ((installedTarget.entity === 'skill' ||
+          installedTarget.entity === 'workspace') &&
+          !contextUnchanged)
       ) {
         announceInstall({
           target: installedTarget,
@@ -1212,32 +1318,71 @@ function shareLandingInstanceKey(request: PendingShareInstall): number {
 }
 
 /**
+ * CAN-10074: a share link of a kind this build doesn't know. Fixed text and
+ * one Check for updates action: nothing from the link is shown, nothing is
+ * resolved and no share handoff event is reported.
+ */
+function ShareUpdateRequiredNotice({
+  onClose,
+}: {
+  onClose: () => void;
+}): JSX.Element {
+  const recovery = shareUpdateRequiredRecovery();
+  return (
+    <ShareInstallDialog
+      title={SHARE_UPDATE_REQUIRED_TITLE}
+      blocker={shareUpdateRequiredCopy()}
+      primary={{
+        label: recovery.label,
+        testId: recovery.testId,
+        onClick: recovery.onClick,
+      }}
+      onClose={onClose}
+      titleId="deep-link-share-update-title"
+      dataTestId="deep-link-share-update-notice"
+    />
+  );
+}
+
+/**
  * Self-gating App-level host (same pattern as `AddWorkspaceModalHost`):
  * renders the install review while a request is parked in the navigation
  * store and consumes it on close.
+ *
+ * Every share landing mounts here, so this is the one place that keeps them
+ * off onboarding (CAN-10111). Both are modal overlays on the same layer, and
+ * a landing that opened later would sit on top and take onboarding's clicks.
+ * While onboarding is on screen the request waits in the store and shows once
+ * onboarding closes, as `App` holds back toasts and banners; the landing is
+ * unmounted meanwhile, so it resolves the link again when it returns. A
+ * landing already writing stays, since the write finishes through it: a write
+ * starts only from a landing on screen, so onboarding opened after it and is
+ * on top.
  */
 export function ShareInstallModalHost(): JSX.Element | null {
   const pending: PendingShareInstall | undefined = useNavigationStore(
     (s) => s.pendingShareInstall,
   );
+  const busy = useNavigationStore((s) => s.shareInstallBusy);
+  const onboardingActive = useOnboardingActiveStore((s) => s.active);
+  const updateNoticeOpen = useNavigationStore((s) => s.shareUpdateNoticeOpen);
   const handleClose = useCallback((): void => {
     const navigation = useNavigationStore.getState();
     if (navigation.pendingShareInstall === pending)
       navigation.consumeShareInstall();
   }, [pending]);
-  if (!pending) return null;
-  const { link, origin } = pending;
-  // A shared container's link is a capability, not a public share: it has its
-  // own landing (summary, claim, the read-only viewer) and never goes through
-  // the public-share resolve path. The key is deliberately not the token.
-  if (link.entity === 'shared-container') {
-    return (
-      <SharedContainerLinkLandingModal
-        token={link.externalId}
-        onClose={handleClose}
-      />
-    );
+  const closeUpdateNotice = useCallback((): void => {
+    useNavigationStore.getState().closeShareUpdateNotice();
+  }, []);
+  // CAN-10111: nothing from a share link covers onboarding. The update notice
+  // (CAN-10074) waits the same way; its state stays in the store.
+  if (onboardingActive && !busy) return null;
+  if (!pending) {
+    return updateNoticeOpen ? (
+      <ShareUpdateRequiredNotice onClose={closeUpdateNotice} />
+    ) : null;
   }
+  const { link, origin } = pending;
   // CAN-9527: a shared Bot has its own review over main's importer, with
   // the shared Bot preview; it never goes through the public-share resolve.
   if (link.entity === 'bot') {

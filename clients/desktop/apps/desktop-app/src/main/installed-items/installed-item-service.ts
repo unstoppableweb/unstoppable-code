@@ -9,12 +9,16 @@ import { z } from 'zod';
 import { readFile, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { isMissingFileError } from '@canopy/desktop-shared/node/lib/fs-utils';
+import { recordedListingName } from '@canopy/desktop-shared/lib/plugin-listing-name';
 import {
   INSTALLED_ITEM_MARKETPLACE_OWNED_REASON,
   canonicalInstalledItemRef,
   installedItemKey,
   parseInstalledItemKey,
+  InstalledItemUninstallTargetSchema,
   type InstalledItemRef,
+  type InstalledItemTarget,
+  type InstalledItemUninstallTarget,
 } from '@canopy/protocol/installed-items';
 import {
   AccountMcpConnectionError,
@@ -57,6 +61,8 @@ import {
   refreshInstalledPluginCatalog,
 } from '../plugins/plugin-service';
 import {
+  checkCodexPlugins,
+  codexPluginInstallConflict,
   installCodexPlugin,
   listCodexPlugins,
   readCodexMarketplaceInstallMetadata,
@@ -83,9 +89,9 @@ import { accountMcpConnectionsAvailable } from '../mcp/account-catalog';
 import {
   listAccountMcpConnections,
   updateAccountMcpConnection,
-  removeAccountMcpConnection,
   accountMcpConnectionsEditable,
 } from '../canopy-cloud/mcp-connections';
+import { removeAccountMcpConnectionOnMain } from '../mcp/account-mcp-main-route';
 import { CanopyCloudClientError } from '../canopy-cloud/client';
 let canonicalMarketplaces: Awaited<ReturnType<typeof catalog>>['marketplaces'] =
   [];
@@ -257,8 +263,10 @@ async function records(
         !claude.ambiguous &&
         !plugin.builtIn &&
         !isBuiltInPluginMarketplaceId(marketplace.id);
+      const listingName = recordedListingName(plugin);
       result.set(key, {
         ref,
+        ...(listingName ? { listingName } : {}),
         enabled: claude.enabled && (native?.enabled ?? true),
         removable,
         ...(!removable
@@ -385,7 +393,7 @@ async function restoreCodex(
   validateCurrent?: () => Promise<void>,
 ): Promise<void> {
   // Re-read and compare the exact provider identity and version before installing.
-  const listed = await listCodexPlugins();
+  const { listing: listed, codexProcess } = await checkCodexPlugins();
   const marketplace = listed.marketplaces.find((entry) =>
     record.marketplacePath
       ? entry.path === record.marketplacePath
@@ -410,15 +418,18 @@ async function restoreCodex(
     throw new Error(
       'The saved Codex source or version is unavailable. The plugin remains Disabled.',
     );
-  if (!plugin.installed)
-    await installCodexPlugin(
+  if (!plugin.installed) {
+    const outcome = await installCodexPlugin(
       {
         pluginName: record.pluginName,
         marketplacePath: record.marketplacePath,
         remoteMarketplaceName: record.remoteMarketplaceName,
       },
+      codexProcess,
       validateCurrent,
     );
+    if (outcome.kind !== 'answered') throw outcome.error;
+  }
   const actual = await listCodexPlugins();
   if (
     !actual.marketplaces.some((entry) =>
@@ -458,6 +469,22 @@ export async function listInstalledPluginRefs(): Promise<
   ];
 }
 
+/**
+ * The target an agent's uninstall names in its approval and sends
+ * (CAN-9864): a plugin's marketplace alias resolved to its catalog id by the
+ * rule the uninstall itself applies (`canonicalInstalledItemRef`), so the
+ * prompt, the linked-copy lookup and the write all name one item.
+ */
+export async function canonicalUninstallTarget(
+  target: InstalledItemUninstallTarget,
+): Promise<InstalledItemUninstallTarget> {
+  if (target.kind !== 'plugin') return target;
+  const { marketplaces } = await catalog();
+  return InstalledItemUninstallTargetSchema.parse(
+    canonicalInstalledItemRef(target, marketplaces),
+  );
+}
+
 export const installedItemService = createInstalledItemStatusService({
   hostScope: () => getWorkspaceScopingContext() ?? null,
   readPreferences: readPreferencesFile,
@@ -469,6 +496,7 @@ export const installedItemService = createInstalledItemStatusService({
     Promise.resolve(canonicalInstalledItemRef(ref, canonicalMarketplaces)),
   serialize: runSerializedPluginMutation,
   setClaudeEnabled: setClaudeInstalledItemEnabled,
+  codexInstallConflict: codexPluginInstallConflict,
   parkCodex: uninstallCodexPlugin,
   restoreCodex,
   logError: logMainProcessError,
@@ -552,9 +580,8 @@ export const installedItemService = createInstalledItemStatusService({
       case 'account-mcp': {
         if (!(await accountMcpConnectionsEditable()))
           throw new Error('Account connection removal is unavailable.');
-        const outcome = await removeAccountMcpConnection(
+        const outcome = await removeAccountMcpConnectionOnMain(
           ref.connectionId,
-          {},
           validateCurrent,
         );
         if (!outcome.removed)
@@ -651,7 +678,7 @@ export const installedItemService = createInstalledItemStatusService({
         );
     }
   },
-  async prune(refs, target, validateCurrent, context) {
+  async prune(refs, target, validateCurrent, context, companions) {
     const expandedRefs = refs.flatMap<InstalledItemRef>((ref) => {
       if (ref.kind !== 'plugin') return [ref];
       const marketplace = canonicalMarketplaces.find(
@@ -718,13 +745,24 @@ export const installedItemService = createInstalledItemStatusService({
     // is uninstalled for every harness, so its record goes too, retried when
     // the disk refuses it (CAN-6817). A record file a newer app wrote is
     // left as it is.
+    // The linked copies the confirmation listed go with it in this slot
+    // (CAN-9832); the report names each copy that went and each that stayed.
     const { forgetItemHarnessInstalls } =
       await import('../plugins/harness-install-runtime');
+    const removed: InstalledItemTarget[] = [];
+    const kept: InstalledItemTarget[] = [];
     for (const ref of refs)
       if (ref.kind === 'plugin' || ref.kind === 'skill') {
         await validateCurrent?.();
-        await forgetItemHarnessInstalls(ref);
+        const report = await forgetItemHarnessInstalls(ref, {
+          ...(context !== undefined ? { context } : {}),
+          ...(validateCurrent !== undefined ? { validateCurrent } : {}),
+          ...(companions !== undefined ? { companions } : {}),
+        });
+        removed.push(...report.removed);
+        kept.push(...report.failed);
       }
+    return { companionsRemoved: removed, companionsKept: kept };
   },
   async publish(target) {
     try {

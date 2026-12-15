@@ -21,6 +21,11 @@
  *   opened from the Activity list does: the most recently used chat group,
  *   never the group of the control that was clicked, and the panel is then
  *   revealed like any content panel;
+ * - a page for a chat of this window that isn't selected (an agent's page in
+ *   the chat that asked for it), new or already open, stays in that chat out
+ *   of view, never moved to the selected chat: it is remembered as that
+ *   chat's tab in its group, whose side view opens when the chat is selected
+ *   again, and a group added for it stays folded until then;
  * - a worktree whose panel layout is not available yet QUEUES the request
  *   and flushes it as soon as the layout appears;
  * - the activated browser is explicitly made the worktree's active browser,
@@ -51,7 +56,9 @@ import {
   findPanelByInstanceKey,
   getPanelInstanceKey,
   isAuxPanelLayoutKey,
+  isTabScopedOut,
   makeWorktreePanelKey,
+  rememberChatSideViewOpen,
   usePanelLayoutStore,
   type PanelInstanceLocation,
   type WorktreePanelLayout,
@@ -90,6 +97,52 @@ const queuedTargetTimeouts = new Map<
   QueuedActivationTimeout
 >();
 const QUEUED_ACTIVATION_TIMEOUT_MS = 10_000;
+
+/**
+ * Pages kept for a chat that wasn't selected, in a folded group whose open
+ * state doesn't follow the chat (it also holds tabs that don't belong to a
+ * chat), by browser id. The group opens once, when that chat is selected.
+ */
+/**
+ * Groups added for a page of a chat that wasn't selected whose fold another
+ * group's maximize refused, by `${layoutKey}\u0000${groupId}`. Folded once the
+ * maximize ends, unless the group goes away, is folded or shows something
+ * for the selected chat first.
+ */
+const pendingFolds = new Map<
+  string,
+  {
+    readonly layoutKey: string;
+    readonly groupId: string;
+    readonly chatTabId: string;
+  }
+>();
+
+/**
+ * Pages kept for a chat that wasn't selected, by
+ * `${layoutKey}\u0000${groupId}\u0000${chatTabId}`, with what that chat
+ * remembered for the group before the first of them: its tab and, for a side
+ * view, whether it was open. Put back once every one of those pages went away
+ * before the chat was selected (opens that failed and were discarded);
+ * forgotten once the chat is selected.
+ */
+const keptPages = new Map<
+  string,
+  {
+    readonly worktreeKey: string;
+    readonly layoutKey: string;
+    readonly groupId: string;
+    readonly chatTabId: string;
+    readonly browserIds: Set<string>;
+    readonly previousPanelId: string | undefined;
+    readonly restoreSideView: (() => void) | null;
+  }
+>();
+
+const ownerReveals = new Map<
+  string,
+  { readonly worktreeKey: string; readonly chatTabId: string }
+>();
 
 export function isBrowserActivationPending(browserId: string): boolean {
   return (pendingActivations.get(browserId) ?? 0) > 0;
@@ -349,12 +402,92 @@ function activateTarget(
     return 'unavailable'; // Layout not available yet — caller queues.
   }
 
+  const requestedOwner = originChatTabId ?? panelChatScope(opener);
+  const origin =
+    requestedOwner === undefined
+      ? null
+      : findPanelByInstanceKey(worktreeKey, `chat:${requestedOwner}`);
+  const selectedChatTabId =
+    store.layouts[worktreeKey]?.chatScope?.activeChatTabId;
+  // A page a chat of this window opens (its agent's, or a link in it) while
+  // another chat is selected stays in that chat, out of view, and shows when
+  // that chat is selected again. It never moves to the selected chat.
+  const ownerUnselected =
+    opener === null &&
+    origin !== null &&
+    !isAuxPanelLayoutKey(origin.layoutKey) &&
+    selectedChatTabId !== undefined &&
+    requestedOwner !== selectedChatTabId;
+  const forUnselectedChat = shouldFocus && ownerUnselected;
+  /** Shows the page at `location` the next time its owning chat is selected. */
+  const keepForOwnerChat = (location: PanelInstanceLocation): void => {
+    target.onKeptOutOfView?.();
+    if (requestedOwner === undefined) return;
+    const previousPanelId =
+      usePanelLayoutStore.getState().layouts[location.layoutKey]
+        ?.chatScopeMemory[location.groupId]?.[requestedOwner];
+    if (
+      !usePanelLayoutStore
+        .getState()
+        .rememberTabForChat(
+          location.layoutKey,
+          location.groupId,
+          location.panelId,
+          requestedOwner,
+        )
+    ) {
+      return;
+    }
+    const restoreSideView = rememberChatSideViewOpen(
+      location.layoutKey,
+      location.groupId,
+      requestedOwner,
+    );
+    // The first page kept there holds what the chat remembered before.
+    const keptKey = `${location.layoutKey}\u0000${location.groupId}\u0000${requestedOwner}`;
+    const kept = keptPages.get(keptKey);
+    if (kept === undefined) {
+      keptPages.set(keptKey, {
+        worktreeKey,
+        layoutKey: location.layoutKey,
+        groupId: location.groupId,
+        chatTabId: requestedOwner,
+        browserIds: new Set([browserId]),
+        previousPanelId,
+        restoreSideView,
+      });
+    } else {
+      kept.browserIds.add(browserId);
+    }
+    if (restoreSideView !== null) return;
+    // A folded group whose open state doesn't follow the chat opens when the
+    // chat is selected.
+    const group =
+      usePanelLayoutStore.getState().layouts[location.layoutKey]?.groups[
+        location.groupId
+      ];
+    if (group?.collapsed !== undefined) {
+      ownerReveals.set(browserId, { worktreeKey, chatTabId: requestedOwner });
+    }
+  };
+
   const instanceKey = getPanelInstanceKey({
     kind: 'browser',
     instance: { browserId },
   });
   const existing = findPanelByInstanceKey(worktreeKey, instanceKey);
   if (existing !== null) {
+    // Only a page that chat owns stays with it. Revealing a page the selected
+    // chat owns, or no chat owns, doesn't move it.
+    if (forUnselectedChat && panelChatScope(existing) === requestedOwner) {
+      // Revealing it would move it to the selected chat. It still becomes
+      // the active browser, which the agent's next command without a browser
+      // id acts on. A request without focus (an open settling) leaves what
+      // that chat remembers alone: the person may have changed it since.
+      keepForOwnerChat(existing);
+      selectActiveBrowser(projectId, worktreeId, browserId, false);
+      return 'activated';
+    }
     if (shouldFocus) {
       // Never moved: shown where it is, like an already-open pipeline run,
       // out from behind another group's maximize.
@@ -364,24 +497,21 @@ function activateTarget(
     return 'activated';
   }
 
-  const requestedOwner = originChatTabId ?? panelChatScope(opener);
-  const origin =
-    requestedOwner === undefined
-      ? null
-      : findPanelByInstanceKey(worktreeKey, `chat:${requestedOwner}`);
   // A person opening a link for a chat no window shows (an archived chat's
   // transcript) gets it in the selected chat, where they can see it. An
   // agent's page, and a page opened by another page, stays with its chat.
-  const selectedChatTabId =
-    store.layouts[worktreeKey]?.chatScope?.activeChatTabId;
-  // A link the person opens from a chat that isn't selected (popped out
-  // included) opens where they are, as a page of the selected chat, as before
-  // chat ownership.
+  // A link from a chat popped out to its own window, which can't host pages
+  // and which this window can't select, opens where the person is, as a page
+  // of the selected chat.
   const linkForAnotherChat =
+    !forUnselectedChat &&
     shouldFocus &&
     opener === null &&
     origin !== null &&
     requestedOwner !== selectedChatTabId;
+  // A page for an unselected chat goes in without showing, like background
+  // work.
+  const present = shouldFocus && !forUnselectedChat;
   const ownerChatTabId =
     (origin === null && shouldFocus && opener === null) || linkForAnotherChat
       ? undefined
@@ -399,12 +529,12 @@ function activateTarget(
     usePanelLayoutStore.getState().addTab(layoutKey, groupId, 'browser', {
       panelId: browserPanelIdFor(browserId),
       instance: { browserId },
-      ...(shouldFocus ? {} : { activate: false }),
+      ...(present ? {} : { activate: false }),
       ...chatScope,
     }) ??
     usePanelLayoutStore.getState().addTab(layoutKey, groupId, 'browser', {
       instance: { browserId },
-      ...(shouldFocus ? {} : { activate: false }),
+      ...(present ? {} : { activate: false }),
       ...chatScope,
     });
   // Browser pages can't be hosted in a popped-out chat's window, so they
@@ -422,6 +552,8 @@ function activateTarget(
     const panelId = addTo(layoutKey, groupId);
     return panelId === null ? null : { layoutKey, groupId, panelId };
   };
+  /** The group {@link placeInSplitRightOf} added, if it ran. */
+  const createdGroup: { groupId: string | null } = { groupId: null };
   /** Places the tab in a new group right of `anchorGroupId`, keeping focus. */
   const placeInSplitRightOf = (
     layoutKey: string,
@@ -429,15 +561,16 @@ function activateTarget(
   ): PanelInstanceLocation | null => {
     const layout = usePanelLayoutStore.getState().layouts[layoutKey];
     const created = createChatSiblingGroupToRight(layoutKey, anchorGroupId, {
-      activate: shouldFocus,
+      activate: present,
     });
     if (layout === undefined || created === null) return null;
+    createdGroup.groupId = created.groupId;
     const placed = placeIn(layoutKey, created.groupId);
     if (placed === null) {
       rollbackCreatedChatSiblingGroup(layoutKey, created);
       return null;
     }
-    if (!shouldFocus && layout.activeGroupId !== null) {
+    if (!present && layout.activeGroupId !== null) {
       usePanelLayoutStore
         .getState()
         .focusGroup(layoutKey, layout.activeGroupId);
@@ -464,7 +597,7 @@ function activateTarget(
     const sideGroupId = pickReusableChatSiblingGroupId(layout, chat.groupId);
     const reused =
       sideGroupId === null ? null : placeIn(chat.layoutKey, sideGroupId);
-    if (reused !== null || preserveSelection || !shouldFocus) return reused;
+    if (reused !== null || preserveSelection || !present) return reused;
     return placeInSplitRightOf(chat.layoutKey, chat.groupId);
   };
   /**
@@ -520,18 +653,39 @@ function activateTarget(
       ]?.groups[opener.groupId]?.tabs.some((tab) => tab.kind === 'chat') ??
       false);
   let placed =
-    opener === null || (!shouldFocus && openerGroupHoldsChats)
+    opener === null || (!present && openerGroupHoldsChats)
       ? null
       : placeIn(opener.layoutKey, opener.groupId);
   if (placed === null && getWorkspaceLayoutMode(worktreeKey) === 'minimal') {
     placed = placeInMinimalSidePanel();
   }
   if (placed === null && chatHere !== null) placed = placeBesideChat(chatHere);
-  if (placed === null && !shouldFocus) placed = placeAwayFromChats();
+  if (placed === null && !present) placed = placeAwayFromChats();
   placed ??= placeInDefaultGroup();
 
+  if (placed !== null && ownerUnselected) {
+    // A group added for it would show empty in the selected chat: it stays
+    // folded until its chat is selected, which opens it.
+    if (
+      placed.groupId === createdGroup.groupId &&
+      requestedOwner !== undefined &&
+      !usePanelLayoutStore
+        .getState()
+        .collapseGroup(placed.layoutKey, placed.groupId)
+    ) {
+      // Another group's maximize refuses the fold: retried once it ends.
+      pendingFolds.set(`${placed.layoutKey}\u0000${placed.groupId}`, {
+        layoutKey: placed.layoutKey,
+        groupId: placed.groupId,
+        chatTabId: requestedOwner,
+      });
+    }
+    keepForOwnerChat(placed);
+    selectActiveBrowser(projectId, worktreeId, browserId, false);
+    return 'activated';
+  }
   if (placed !== null) {
-    if (shouldFocus && contentPlacement) {
+    if (present && contentPlacement) {
       // A new tab can land behind a maximized sibling or in a collapsed
       // group; surface it the same way a placed pipeline run is.
       revealPanel(placed);
@@ -642,6 +796,123 @@ function flushQueuedTargets(): void {
   }
 }
 
+/**
+ * Settles {@link keptPages}: pages whose chat is selected keep what the chat
+ * now remembers; once every page kept in a group went away before that, the
+ * chat gets back what it remembered there before them.
+ */
+function flushKeptPages(): void {
+  if (keptPages.size === 0) return;
+  for (const [key, kept] of Array.from(keptPages.entries())) {
+    const store = usePanelLayoutStore.getState();
+    const layout = store.layouts[kept.worktreeKey];
+    if (layout === undefined) continue;
+    if (layout.chatScope?.activeChatTabId === kept.chatTabId) {
+      keptPages.delete(key);
+      continue;
+    }
+    let newestRemaining: PanelInstanceLocation | null = null;
+    for (const browserId of Array.from(kept.browserIds)) {
+      const location = findPanelByInstanceKey(
+        kept.worktreeKey,
+        getPanelInstanceKey({ kind: 'browser', instance: { browserId } }),
+      );
+      if (location === null) kept.browserIds.delete(browserId);
+      else newestRemaining = location;
+    }
+    if (newestRemaining !== null) {
+      // A page that went away may have been the tab the chat remembers
+      // there: the newest kept page that remains shows instead.
+      const remembered = layout.chatScopeMemory[kept.groupId]?.[kept.chatTabId];
+      const stillThere =
+        remembered !== undefined &&
+        (layout.groups[kept.groupId]?.tabs.some(
+          (tab) => tab.panelId === remembered,
+        ) ??
+          false);
+      if (!stillThere) {
+        store.rememberTabForChat(
+          newestRemaining.layoutKey,
+          newestRemaining.groupId,
+          newestRemaining.panelId,
+          kept.chatTabId,
+        );
+      }
+      continue;
+    }
+    keptPages.delete(key);
+    kept.restoreSideView?.();
+    if (kept.previousPanelId !== undefined) {
+      store.rememberTabForChat(
+        kept.layoutKey,
+        kept.groupId,
+        kept.previousPanelId,
+        kept.chatTabId,
+      );
+    }
+  }
+}
+
+/** Opens the folded groups of pages kept for a chat that is now selected. */
+function flushOwnerReveals(): void {
+  if (ownerReveals.size === 0) return;
+  for (const [browserId, { worktreeKey, chatTabId }] of Array.from(
+    ownerReveals.entries(),
+  )) {
+    const layout = usePanelLayoutStore.getState().layouts[worktreeKey];
+    if (layout === undefined) continue;
+    const location = findPanelByInstanceKey(
+      worktreeKey,
+      getPanelInstanceKey({ kind: 'browser', instance: { browserId } }),
+    );
+    if (location === null) {
+      ownerReveals.delete(browserId);
+      continue;
+    }
+    if (layout.chatScope?.activeChatTabId !== chatTabId) continue;
+    // Opening it while another group is maximized would end the maximize.
+    if (
+      layout.maximizedGroupId !== null &&
+      layout.maximizedGroupId !== location.groupId
+    ) {
+      continue;
+    }
+    ownerReveals.delete(browserId);
+    // The chat the person selected keeps focus.
+    usePanelLayoutStore
+      .getState()
+      .ensureGroupExpanded(location.layoutKey, location.groupId, {
+        focus: false,
+      });
+  }
+}
+
+/** Folds the groups {@link pendingFolds} holds once nothing refuses it. */
+function flushPendingFolds(): void {
+  if (pendingFolds.size === 0) return;
+  for (const [key, { layoutKey, groupId, chatTabId }] of Array.from(
+    pendingFolds.entries(),
+  )) {
+    const layout = usePanelLayoutStore.getState().layouts[layoutKey];
+    const group = layout?.groups[groupId];
+    const selectedChatTabId = layout?.chatScope?.activeChatTabId;
+    if (
+      layout === undefined ||
+      group === undefined ||
+      group.collapsed !== undefined ||
+      selectedChatTabId === undefined ||
+      selectedChatTabId === chatTabId ||
+      group.tabs.some((tab) => !isTabScopedOut(tab, layout.chatScope))
+    ) {
+      pendingFolds.delete(key);
+      continue;
+    }
+    if (layout.maximizedGroupId !== null) continue;
+    pendingFolds.delete(key);
+    usePanelLayoutStore.getState().collapseGroup(layoutKey, groupId);
+  }
+}
+
 /** Install the activation subscription once (idempotent). */
 export function initBrowserPanelActivation(): void {
   if (installed) {
@@ -656,6 +927,9 @@ export function initBrowserPanelActivation(): void {
     if (state.layouts !== previousLayouts) {
       previousLayouts = state.layouts;
       flushQueuedTargets();
+      flushKeptPages();
+      flushOwnerReveals();
+      flushPendingFolds();
     }
   });
 }
@@ -668,6 +942,9 @@ export function resetBrowserPanelActivationForTests(): void {
   unsubscribeLayouts = null;
   installed = false;
   pendingActivations.clear();
+  keptPages.clear();
+  ownerReveals.clear();
+  pendingFolds.clear();
   shownLayouts.clear();
   queuedTargets.clear();
   releaseByTarget.clear();

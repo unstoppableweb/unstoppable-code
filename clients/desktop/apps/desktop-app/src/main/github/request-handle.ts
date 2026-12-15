@@ -18,9 +18,13 @@ import {
   isGitHubBrokerError,
 } from '../lib/github-broker/errors';
 import {
+  closeGitHubPullRequest,
   createGitHubPullRequest,
   findOpenGitHubPullRequestForBranch,
   readGitHubBranchHead,
+  reopenGitHubPullRequest,
+  replaceGitHubPullRequestLabels,
+  requestGitHubPullRequestReviewers,
   updateGitHubPullRequest,
 } from '../lib/github-pr-writes';
 import {
@@ -427,6 +431,48 @@ const handle: GitHubRequestHandle = {
     }
     if (capture) capture.written = { ...updated, created: false };
     return updated;
+  },
+  closePullRequest: async (ref) => {
+    const capture = writeCapture();
+    if (capture) capture.mutationSent = true;
+    let closed: { number: number; url: string };
+    try {
+      closed = await closeGitHubPullRequest(ref);
+    } catch (error) {
+      throw writeRejection(error, false);
+    }
+    if (capture) capture.written = { ...closed, created: false };
+    return closed;
+  },
+  reopenPullRequest: async (ref) => {
+    const capture = writeCapture();
+    if (capture) capture.mutationSent = true;
+    let reopened: { number: number; url: string };
+    try {
+      reopened = await reopenGitHubPullRequest(ref);
+    } catch (error) {
+      throw writeRejection(error, false);
+    }
+    if (capture) capture.written = { ...reopened, created: false };
+    return reopened;
+  },
+  replacePullRequestLabels: async (ref, labels) => {
+    const capture = writeCapture();
+    if (capture) capture.mutationSent = true;
+    try {
+      await replaceGitHubPullRequestLabels(ref, labels);
+    } catch (error) {
+      throw writeRejection(error, false);
+    }
+  },
+  requestPullRequestReviewers: async (ref, reviewers) => {
+    const capture = writeCapture();
+    if (capture) capture.mutationSent = true;
+    try {
+      await requestGitHubPullRequestReviewers(ref, reviewers);
+    } catch (error) {
+      throw writeRejection(error, false);
+    }
   },
 };
 

@@ -343,18 +343,3 @@ export function isModelBlockedByCurrentPolicy(
 export function isStoredModelPolicyReadDegraded(): boolean {
   return degradedRead;
 }
-
-export function resetModelPolicyStateForTests(): void {
-  currentPolicyIndex = resolveModelPolicyIndex(null);
-  currentMarker = {
-    version: 1,
-    orgEnforced: false,
-    governedOrganizationIds: [],
-    ungovernedOrganizationIds: [],
-  };
-  degradedRead = false;
-  markerCache = null;
-  markerLoad = null;
-  markerWriteQueue = Promise.resolve();
-  unknownOwnerDiagnostics.clear();
-}

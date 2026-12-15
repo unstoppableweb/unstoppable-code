@@ -16,7 +16,9 @@ import type { BigIntStats } from 'node:fs';
 import * as path from 'node:path';
 import {
   inspectClaudePluginHooks,
+  isPathInside,
   parseClaudeJsonFile,
+  sameStat,
 } from './claude-mod-admission';
 
 export interface ClaudePluginProjectionOptions {
@@ -37,29 +39,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isPathInside(root: string, target: string): boolean {
-  const relative = path.relative(root, target);
-  return (
-    relative !== '' &&
-    relative !== '..' &&
-    !relative.startsWith(`..${path.sep}`) &&
-    !path.isAbsolute(relative)
-  );
-}
-
 function compareBytewise(left: string, right: string): number {
   return Buffer.compare(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8'));
-}
-
-function sameStat(left: BigIntStats, right: BigIntStats): boolean {
-  return (
-    left.dev === right.dev &&
-    left.ino === right.ino &&
-    left.mode === right.mode &&
-    left.size === right.size &&
-    left.mtimeNs === right.mtimeNs &&
-    left.ctimeNs === right.ctimeNs
-  );
 }
 
 function collectSnapshot(root: string): ProjectionSnapshotEntry[] | null {

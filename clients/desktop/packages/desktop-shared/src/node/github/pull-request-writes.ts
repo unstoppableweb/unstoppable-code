@@ -17,26 +17,28 @@ export async function updateGitHubPullRequest(
   patch: { title?: string; body?: string; base?: string },
   client: GitHubClient,
 ): Promise<{ number: number; url: string }> {
-  const result = await client.enqueue(
-    (octokit) =>
-      octokit.pulls.update({
-        owner: ref.owner,
-        repo: ref.repo,
-        pull_number: ref.number,
-        ...(patch.title === undefined ? {} : { title: patch.title }),
-        ...(patch.body === undefined ? {} : { body: patch.body }),
-        ...(patch.base === undefined ? {} : { base: patch.base }),
-      }),
-    'high',
-    { operation: 'mutation', idempotency: 'unsafe' },
-  );
-  invalidateGitHubPullRequest({
-    owner: ref.owner,
-    repo: ref.repo,
-    number: ref.number,
-  });
-
-  return { number: ref.number, url: result.data.html_url };
+  try {
+    const result = await client.enqueue(
+      (octokit) =>
+        octokit.pulls.update({
+          owner: ref.owner,
+          repo: ref.repo,
+          pull_number: ref.number,
+          ...(patch.title === undefined ? {} : { title: patch.title }),
+          ...(patch.body === undefined ? {} : { body: patch.body }),
+          ...(patch.base === undefined ? {} : { base: patch.base }),
+        }),
+      'high',
+      { operation: 'mutation', idempotency: 'unsafe' },
+    );
+    return { number: ref.number, url: result.data.html_url };
+  } finally {
+    invalidateGitHubPullRequest({
+      owner: ref.owner,
+      repo: ref.repo,
+      number: ref.number,
+    });
+  }
 }
 
 /**
@@ -94,6 +96,114 @@ export async function findOpenGitHubPullRequestForBranch(
   return pullRequest
     ? { number: pullRequest.number, url: pullRequest.html_url }
     : null;
+}
+
+/** Closes the PR via `state: 'closed'` and invalidates the cached projection. */
+export async function closeGitHubPullRequest(
+  ref: { owner: string; repo: string; number: number },
+  client: GitHubClient,
+): Promise<{ number: number; url: string }> {
+  try {
+    const result = await client.enqueue(
+      (octokit) =>
+        octokit.pulls.update({
+          owner: ref.owner,
+          repo: ref.repo,
+          pull_number: ref.number,
+          state: 'closed',
+        }),
+      'high',
+      { operation: 'mutation', idempotency: 'unsafe' },
+    );
+    return { number: ref.number, url: result.data.html_url };
+  } finally {
+    invalidateGitHubPullRequest({
+      owner: ref.owner,
+      repo: ref.repo,
+      number: ref.number,
+    });
+  }
+}
+
+/** Reopens the PR via `state: 'open'` and invalidates the cached projection. */
+export async function reopenGitHubPullRequest(
+  ref: { owner: string; repo: string; number: number },
+  client: GitHubClient,
+): Promise<{ number: number; url: string }> {
+  try {
+    const result = await client.enqueue(
+      (octokit) =>
+        octokit.pulls.update({
+          owner: ref.owner,
+          repo: ref.repo,
+          pull_number: ref.number,
+          state: 'open',
+        }),
+      'high',
+      { operation: 'mutation', idempotency: 'unsafe' },
+    );
+    return { number: ref.number, url: result.data.html_url };
+  } finally {
+    invalidateGitHubPullRequest({
+      owner: ref.owner,
+      repo: ref.repo,
+      number: ref.number,
+    });
+  }
+}
+
+/** Replaces the full label set and invalidates the cached projection. */
+export async function replaceGitHubPullRequestLabels(
+  ref: { owner: string; repo: string; number: number },
+  labels: readonly string[],
+  client: GitHubClient,
+): Promise<void> {
+  try {
+    await client.enqueue(
+      (octokit) =>
+        octokit.issues.setLabels({
+          owner: ref.owner,
+          repo: ref.repo,
+          issue_number: ref.number,
+          labels: [...labels],
+        }),
+      'high',
+      { operation: 'mutation', idempotency: 'unsafe' },
+    );
+  } finally {
+    invalidateGitHubPullRequest({
+      owner: ref.owner,
+      repo: ref.repo,
+      number: ref.number,
+    });
+  }
+}
+
+/** Requests reviewers and invalidates the cached projection. */
+export async function requestGitHubPullRequestReviewers(
+  ref: { owner: string; repo: string; number: number },
+  reviewers: readonly string[],
+  client: GitHubClient,
+): Promise<void> {
+  try {
+    await client.enqueue(
+      (octokit) =>
+        octokit.pulls.requestReviewers({
+          owner: ref.owner,
+          repo: ref.repo,
+          pull_number: ref.number,
+          reviewers: [...reviewers],
+        }),
+      'high',
+      { operation: 'mutation', idempotency: 'unsafe' },
+    );
+  } finally {
+    invalidateGitHubPullRequest({
+      owner: ref.owner,
+      repo: ref.repo,
+      number: ref.number,
+    });
+  }
 }
 
 function startsWithBranchNotFound(value: unknown): boolean {

@@ -9,6 +9,11 @@ import type {
   TurnOutcomeStep,
 } from '@canopy/agent-transcript/turn-messages';
 import type { TurnOutcomeEvidence } from '@canopy/protocol/remote-control/shell';
+import {
+  emptyChatInstallSlot,
+  installIntoChatSlot,
+  type ChatInstallSlot,
+} from '../install-slot';
 
 export { mergeToolResults } from '@canopy/agent-transcript/lib/message-transforms';
 export type { TurnOutcomeStep } from '@canopy/agent-transcript/turn-messages';
@@ -82,24 +87,23 @@ export class ChatTranscriptProjectionConflictError extends Error {
   }
 }
 
-let installedProjection: ChatTranscriptProjection | undefined;
+const projectionSlot: ChatInstallSlot<ChatTranscriptProjection> =
+  emptyChatInstallSlot<ChatTranscriptProjection>();
 
-/** Installs the host's projection once; the same object again is a no-op. */
+/** Installs the host's projection once, as `installIntoChatSlot` does; returns its uninstall handle. */
 export function installChatTranscriptProjection(
   projection: ChatTranscriptProjection,
-): void {
-  if (installedProjection === undefined) {
-    installedProjection = projection;
-    return;
-  }
-  if (installedProjection !== projection)
-    throw new ChatTranscriptProjectionConflictError();
+): () => void {
+  return installIntoChatSlot(projectionSlot, projection, {
+    conflict: () => new ChatTranscriptProjectionConflictError(),
+  });
 }
 
 function projection(): ChatTranscriptProjection {
-  if (installedProjection === undefined)
+  const installed = projectionSlot.installed;
+  if (installed === undefined)
     throw new ChatTranscriptProjectionUnavailableError();
-  return installedProjection;
+  return installed;
 }
 
 export function isArtifactDispatchTool(toolName: string): boolean {

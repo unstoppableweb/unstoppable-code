@@ -97,6 +97,10 @@ function RenderHostedPage({
       const Page = HOSTED_SETTINGS_PAGES['account.integrations'];
       return <Page route={route} page={page} />;
     }
+    case 'account.git': {
+      const Page = HOSTED_SETTINGS_PAGES['account.git'];
+      return <Page route={route} page={page} />;
+    }
     case 'account.security': {
       const Page = HOSTED_SETTINGS_PAGES['account.security'];
       return <Page route={route} page={page} />;

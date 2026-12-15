@@ -1,11 +1,14 @@
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   type JSX,
   type KeyboardEvent,
   type ReactNode,
+  type RefObject,
 } from 'react';
 import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
+import { Count } from './Badge';
 
 /** One tab of a {@link TabBar}. */
 export interface TabBarItem<T extends string> {
@@ -52,6 +55,11 @@ export interface TabBarProps<T extends string> {
   readonly onChange: (next: T, source: TabBarChangeSource) => void;
   /** Accessible name of the tab list. */
   readonly label: string;
+  /**
+   * Id of the element that names the tab list instead of `label`: a masked one
+   * when the name holds private text, which `aria-label` would record.
+   */
+  readonly labelledBy?: string;
   readonly orientation?: TabBarOrientation;
   readonly density?: TabBarDensity;
   /** Id of the panel the tabs show, set as every tab's `aria-controls`. */
@@ -64,7 +72,8 @@ export interface TabBarProps<T extends string> {
   readonly focusSelectedOnMount?: boolean;
   /**
    * Scroll sideways instead of overflowing when the tabs do not fit, such as
-   * a dialog header that can be narrower than its tabs.
+   * a dialog header that can be narrower than its tabs. An end that hides
+   * tabs fades, so the clipped tabs still show.
    */
   readonly scrollable?: boolean;
   /**
@@ -130,6 +139,49 @@ function listClassName(
   return className ? `${layout} ${className}` : layout;
 }
 
+/** Below this many pixels of hidden tabs an edge counts as reached. */
+const EDGE_TOLERANCE_PX = 1;
+
+/**
+ * Marks which ends of a scrolling tab list hide tabs (`data-fade-start`,
+ * `data-fade-end`); the shared stylesheet fades those edges, so a clipped
+ * tab never vanishes without a cue.
+ */
+function useTabListEdgeFade(
+  listRef: RefObject<HTMLDivElement | null>,
+  enabled: boolean,
+  tabCount: number,
+): void {
+  useLayoutEffect((): (() => void) | undefined => {
+    const list = listRef.current;
+    if (!enabled || !list) return undefined;
+    const update = (): void => {
+      const hiddenEnd = list.scrollWidth - list.clientWidth - list.scrollLeft;
+      list.toggleAttribute(
+        'data-fade-start',
+        list.scrollLeft > EDGE_TOLERANCE_PX,
+      );
+      list.toggleAttribute('data-fade-end', hiddenEnd > EDGE_TOLERANCE_PX);
+    };
+    update();
+    list.addEventListener('scroll', update, { passive: true });
+    const view = list.ownerDocument.defaultView;
+    const resizeObserver =
+      view && typeof view.ResizeObserver === 'function'
+        ? new view.ResizeObserver(update)
+        : null;
+    resizeObserver?.observe(list);
+    for (const tab of list.children) resizeObserver?.observe(tab);
+    return (): void => {
+      list.removeEventListener('scroll', update);
+      resizeObserver?.disconnect();
+      list.removeAttribute('data-fade-start');
+      list.removeAttribute('data-fade-end');
+    };
+    // `tabCount` re-observes the tabs when they change.
+  }, [enabled, listRef, tabCount]);
+}
+
 function inkClassName(selected: boolean, destructive: boolean): string {
   // A destructive tab stays full red whether or not it is selected; the
   // underline marks the selection.
@@ -170,6 +222,7 @@ export function TabBar<T extends string>({
   value,
   onChange,
   label,
+  labelledBy,
   orientation = 'horizontal',
   density = 'default',
   panelId,
@@ -180,7 +233,13 @@ export function TabBar<T extends string>({
   className,
 }: TabBarProps<T>): JSX.Element {
   const tabRefs = useRef(new Map<T, HTMLButtonElement>());
+  const listRef = useRef<HTMLDivElement>(null);
   const initial = useRef({ value, focusSelectedOnMount });
+  useTabListEdgeFade(
+    listRef,
+    scrollable && orientation === 'horizontal',
+    items.length,
+  );
 
   useEffect(() => {
     if (initial.current.focusSelectedOnMount) {
@@ -215,8 +274,10 @@ export function TabBar<T extends string>({
 
   return (
     <div
+      ref={listRef}
       role="tablist"
-      aria-label={label}
+      aria-label={labelledBy === undefined ? label : undefined}
+      aria-labelledby={labelledBy}
       aria-orientation={orientation === 'vertical' ? 'vertical' : undefined}
       data-testid={dataTestId}
       className={listClassName(orientation, scrollable, inset, className)}
@@ -251,12 +312,7 @@ export function TabBar<T extends string>({
             {item.icon}
             <span>{item.label}</span>
             {count !== undefined && count > 0 ? (
-              <span
-                className="text-xs tabular-nums fg-tertiary"
-                data-testid={item.countTestId}
-              >
-                {count}
-              </span>
+              <Count value={count} data-testid={item.countTestId} />
             ) : null}
           </button>
         );

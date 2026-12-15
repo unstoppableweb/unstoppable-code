@@ -28,7 +28,7 @@ import {
 import {
   getCodexGatewayProxyService,
   type CodexGatewayRouteLease,
-} from '../agents/codex-gateway-proxy-service';
+} from '@canopy/core-runtime/node/agent/providers/codex';
 import {
   loadCanopyCloudAccount,
   subscribeCanopyCloudAccountChanges,

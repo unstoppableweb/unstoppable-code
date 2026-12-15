@@ -144,15 +144,21 @@ export class HookQueue {
   private readonly recoveryCleanup = new Map<string, string>();
   private readonly operations: OperationServicePort;
   private readonly payloads: HookQueuePayloadStore;
+  private readonly cancelPipeline: (
+    operationId: string,
+    queueId: string,
+  ) => Promise<boolean>;
   private readonly onError: (error: unknown, context: string) => void;
 
   constructor(options: {
     operations: OperationServicePort;
     payloads: HookQueuePayloadStore;
+    cancelPipeline: (operationId: string, queueId: string) => Promise<boolean>;
     onError?: (error: unknown, context: string) => void;
   }) {
     this.operations = options.operations;
     this.payloads = options.payloads;
+    this.cancelPipeline = options.cancelPipeline;
     this.onError = options.onError ?? ((): void => {});
     this.operations.registerDomain({
       domain: HOOK_QUEUE_DOMAIN,
@@ -324,6 +330,41 @@ export class HookQueue {
     }
     await this.payloads.remove(queueId);
   }
+
+  /** The host joins accepted replies, readbacks and replayed events into
+   * one payload cleanup for the live invocation. */
+  async cancelQueuedPipeline(
+    operationId: string,
+    queueId: string,
+  ): Promise<boolean> {
+    try {
+      return await this.cancelPipeline(operationId, queueId);
+    } catch (error) {
+      // The daemon may have committed before its reply was lost. Keep the
+      // caller's cancellation hold until the ledger confirms the outcome.
+      if (await this.reconcileCancelledPipeline(operationId, queueId))
+        return true;
+      throw error;
+    }
+  }
+
+  /** Also used if the terminal write reaches the ledger after the readback. */
+  async reconcileCancelledPipeline(
+    operationId: string,
+    queueId: string,
+  ): Promise<boolean> {
+    const operation = await this.operations.get(operationId);
+    return (
+      operation?.kind === KINDS.pipeline &&
+      operation.receipt.idempotencyKey === queueId &&
+      operation.status === 'cancelled'
+    );
+  }
+
+  removeCancelledPipelinePayload(queueId: string): Promise<void> {
+    return this.payloads.remove(queueId);
+  }
+
   async finishCancelled(operationId: string, queueId: string): Promise<void> {
     try {
       await this.operations.finish(operationId, { status: 'cancelled' });

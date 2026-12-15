@@ -7,6 +7,7 @@ import {
   PIPELINE_DEFINITION_REMOVED_MESSAGE,
 } from '@canopy/core-runtime/node/pipeline/store';
 import { pipelineMarkerRefusalMessage } from './pipeline-local-metadata-store';
+import { storedReviewHoldRefusal } from '../automations/workflow-schedules';
 import { assertOrganizationPipelineAllowed } from '../organization-capabilities/pipeline-gate';
 import {
   authorizeProjectPipelineRequest,
@@ -66,10 +67,10 @@ import {
 import { reportPipelineEngineError } from './instrumentation';
 import { pipelineRuntimePlanPersistence } from '../canopy-runtime/plan-host-writers';
 import { resolvePipelinePluginCollections } from './plugin-collection-resolver';
-import { resolveClaudeCompatibleInvocation } from '../ollama/claude-compatible';
-import { getCodexGatewayProxyService } from '../agents/codex-gateway-proxy-service';
+import { resolveClaudeCompatibleInvocation } from '@canopy/desktop-shared/node/claude/ollama-claude-compatible';
+import { getCodexGatewayProxyService } from '@canopy/core-runtime/node/agent/providers/codex';
 import { getClaudeWorkerSessionService } from '../integration/claude-worker-session-service';
-import { resolveClaudeModAdmissionContext } from '../agents/claude-mod-admission-launch';
+import { resolveClaudeModAdmissionContext } from '@canopy/desktop-shared/node/claude/claude-mod-admission-launch';
 import { getWorktreeCliRecord } from '../lib/worktree-service';
 import { classifyAgentFailure } from '@canopy/execution-engine/agent-failures';
 import { transcriptHasAgentActivity } from '@canopy/execution-engine/lib/usage-limit-resume-prompt';
@@ -176,6 +177,9 @@ async function resolveReadyUserChild(
     return { ok: true, value: document };
   });
   if (!checked.ok) throw new Error(checked.message);
+  // CAN-9550: asked of the text just read (see `reviewHeldWorkflowRefusal`).
+  const held = await storedReviewHoldRefusal(id);
+  if (held !== undefined) throw new Error(held);
   const { entry, rawContent } = checked.value;
   return {
     pipeline: parsePipelineText(rawContent),

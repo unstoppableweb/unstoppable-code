@@ -22,10 +22,12 @@ import {
   CanopyOperationError,
   canopyInvalidArgumentError,
   canopyPermissionDeniedError,
+} from '@canopy/core-runtime/runtime/errors';
+import {
   type CanopyDispatcherInstructionHandlerMap,
   type CanopyHandlerContext,
 } from '@canopy/core-runtime';
-import { KeyedOutcomes } from '@canopy/core-runtime/node/operations';
+import { KeyedOutcomes } from '@canopy/core-runtime/node/operations/keyed-outcomes';
 import { validateId } from '../lib/validation';
 import type { DesktopInstructionDefinitions } from './desktop-instruction-definitions';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';

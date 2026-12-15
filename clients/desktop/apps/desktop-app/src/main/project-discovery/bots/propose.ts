@@ -10,17 +10,20 @@ import {
   captureBotEffectAdmission,
   type BotEffectAdmission,
 } from '../../bots/bot-effect-admission';
-import { isBotsExperimentEnabled } from '../../bots/gate';
-import { BotInstructionsChangeError } from '../../bots/instructions-change';
-import { isLocalPersonBotChatTurn } from '../../bots/memory-session';
 import {
   BotProposalError,
+  parseBotProposalChange,
   type BotProposalChangeRequest,
   type BotProposalFailure,
   type BotProposer,
-  parseBotProposalChange,
-} from '../../bots/proposal-store';
-import { BotIdSchema } from '@canopy/protocol/canopy-core';
+} from '@canopy/core-runtime/node/bots/proposal-store';
+import { isBotsExperimentEnabled } from '../../bots/gate';
+import { BotInstructionsChangeError } from '@canopy/core-runtime/node/bots/instructions-change';
+import { isLocalPersonBotChatTurn } from '../../bots/memory-session';
+import {
+  BotIdSchema,
+  botProposalSavedSentence,
+} from '@canopy/protocol/canopy-core';
 import { botIdForProjectId, type BotId } from '@canopy/protocol/chat-targets';
 import { BOT_INSTRUCTIONS_MAX_LENGTH } from '@canopy/agent-actions/families/bots/actions';
 import { DiscoveryError } from '../errors';
@@ -65,6 +68,12 @@ const PROPOSE_ERRORS: Partial<
   instructions_too_long: {
     code: 'validation_failed',
     message: `Instructions can be at most ${BOT_INSTRUCTIONS_MAX_LENGTH.toLocaleString('en-US')} characters.`,
+  },
+  // CAN-9960: as a stopped schedule change answers.
+  turn_stopped: {
+    code: 'authorization_conflict',
+    message:
+      'The turn stopped before this Bot change was saved, so nothing changed.',
   },
   // CAN-9816: wake checks.
   unknown_routine: {
@@ -182,6 +191,8 @@ export async function dispatchBotProposeAction(
     chat: { projectId: string; worktreeId: string; chatId: string };
     /** The host's tool call id, so a retried call returns its proposal. */
     requestKey?: string;
+    /** CAN-9960: the turn's Stop; a stopped turn saves no Bot change. */
+    signal?: AbortSignal;
   },
 ): Promise<Response> {
   // A proposal needs a chat to answer it; pipeline runs have none.
@@ -255,22 +266,33 @@ export async function dispatchBotProposeAction(
   }
   if (change === null) return failure('unknown_bot', 'Bot was not found.');
   try {
-    const { getBotProposalService } = await import('../../bots/proposals-host');
+    const { createBotProposalInDaemon } =
+      await import('../../lib/daemon-bots-route');
     const result = await admitBotEffect(admission, (assertCurrent) =>
-      getBotProposalService().propose({
-        proposer,
-        change,
-        assertCurrent,
-        ...(context.requestKey ? { requestKey: context.requestKey } : {}),
-      }),
+      createBotProposalInDaemon(
+        {
+          proposer,
+          change,
+          ...(context.requestKey ? { requestKey: context.requestKey } : {}),
+        },
+        {
+          assertCurrent,
+          ...(context.signal ? { signal: context.signal } : {}),
+        },
+      ),
     );
-    // CAN-8702: applied at once under the person's standing choice for this
-    // Bot's pin and sidebar changes; otherwise the card waits for them.
+    // CAN-9953: applied at once when the person's Always allow covers it;
+    // otherwise the card waits for them.
     return {
       ok: true,
       result:
         result.applied === null
-          ? { proposalId: result.proposalId }
+          ? {
+              proposalId: result.proposalId,
+              ...(result.savedPart
+                ? { savedPart: botProposalSavedSentence(result.savedPart) }
+                : {}),
+            }
           : {
               proposalId: result.proposalId,
               applied: true,
@@ -314,10 +336,11 @@ async function dispatchDirectInstructionsChange(
   context: {
     chat: { projectId: string; worktreeId: string; chatId: string };
     requestKey?: string;
+    signal?: AbortSignal;
   },
 ): Promise<Response> {
   const { getBotInstructionsChatChanges } =
-    await import('../../bots/proposals-host');
+    await import('../../lib/daemon-bots-route');
   const changes = getBotInstructionsChatChanges();
   // The service checks the Bot is still live; this checks the caller.
   const beforeWrite = (): Promise<void> =>
@@ -325,6 +348,8 @@ async function dispatchDirectInstructionsChange(
       assertCurrent();
       if (!isBotsExperimentEnabled())
         throw new BotProposalError('experiment_off');
+      if (context.signal?.aborted === true)
+        throw new BotProposalError('turn_stopped');
       // The person's turn may have ended, or another input steered into it.
       if (!personAskedInOwnChat(request.botId, context.chat))
         throw new DirectChangeWithdrawn();

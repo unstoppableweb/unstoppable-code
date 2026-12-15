@@ -255,6 +255,7 @@ export class ChatSecretStorageBackstop {
    * be resolved is used as given.
    */
   static async forSession(
+    this: void,
     scope: ChatSecretScope,
     cwd: string,
   ): Promise<ChatSecretStorageBackstop> {

@@ -38,6 +38,7 @@ import {
   CANCEL_METHOD,
   capacityError,
   directed,
+  isTransportRefusal,
   MAX_PENDING,
   MAX_STREAMS,
   RECEIPT_METHOD,
@@ -54,7 +55,7 @@ import {
 // to any other target must drop or refuse it.
 type ForwardedContext = Pick<
   CanopyHandlerContext,
-  'metadata' | 'signal' | 'execution' | 'workerSettlement'
+  'metadata' | 'signal' | 'execution' | 'workerSettlement' | 'holdWorkerReply'
 >;
 type ForwardedCall = (
   params: unknown,
@@ -105,12 +106,18 @@ export interface ConnectLocalWorkerBindingOptions {
    * once this resolves; without it, never.
    */
   readonly workerExited?: Promise<unknown>;
+  /**
+   * An in-process worker's in-flight query dispatches (CAN-9912): with no
+   * exit to observe, a drained query counts a stop settled once these have.
+   */
+  readonly queriesSettled?: () => Promise<void>;
 }
 
 type EnvelopeSchema = CanopyOperationEnvelopes['request'];
 interface PendingCall {
   reply(message: CanopyJsonRpcMessage): void;
-  fail(error: CanopyOperationError): void;
+  /** `unsent`: the transport refused the request before writing any of it. */
+  fail(error: CanopyOperationError, unsent?: true): void;
 }
 interface StreamRoute {
   readonly name: string;
@@ -126,6 +133,22 @@ interface CallOptions {
   execution?: CanopyHostExecution;
   /** Handed a promise that resolves once the worker itself settles the call. */
   workerSettlement?: (settled: Promise<void>) => void;
+  /** No deadline or cancel reaches the worker; see the handler context. */
+  holdWorkerReply?: boolean;
+}
+
+/**
+ * How a call's worker answered: a result, an error, never (a stop), or never
+ * because the request was refused before it was sent.
+ */
+type WorkerReply = 'result' | 'error' | 'stopped' | 'unsent';
+
+function withoutDeadline(
+  metadata: CanopyRequestMetadata,
+): CanopyRequestMetadata {
+  const copy = { ...metadata };
+  delete copy.deadlineAt;
+  return copy;
 }
 
 const EndOutcomeSchema = CanopyStreamEndSchema.pick({
@@ -143,6 +166,7 @@ export function connectLocalWorkerBinding({
   caller: callerInput,
   connection,
   workerExited,
+  queriesSettled,
 }: ConnectLocalWorkerBindingOptions): LocalWorkerBindingClient {
   const caller = CanopyCallerDescriptorSchema.parse(callerInput);
   Object.freeze(caller.grants);
@@ -194,7 +218,11 @@ export function connectLocalWorkerBinding({
         const id = String(request.id);
         const call = pending.get(id);
         pending.delete(id);
-        call?.fail(transportStopError(error));
+        // Only the transport's own refusal proves the worker never got it; any
+        // other failure keeps a held call held.
+        if (isTransportRefusal(error))
+          call?.fail(transportStopError(error), true);
+        else call?.fail(transportStopError(error));
       })
       .finally(() => {
         requestSends -= 1;
@@ -204,7 +232,7 @@ export function connectLocalWorkerBinding({
     kind: CallKind,
     name: string,
     params: unknown,
-    { metadata, signal, execution }: CallOptions,
+    { metadata, signal, execution, holdWorkerReply }: CallOptions,
   ): {
     id: string;
     request: CanopyJsonRpcRequest;
@@ -233,7 +261,11 @@ export function connectLocalWorkerBinding({
         method: name,
         params: {
           ...parsed,
-          ...(metadata === undefined ? {} : { _meta: metadata }),
+          ...(metadata === undefined
+            ? {}
+            : {
+                _meta: holdWorkerReply ? withoutDeadline(metadata) : metadata,
+              }),
           // The composed envelope admits it only on opted-in operations.
           ...(execution === undefined
             ? {}
@@ -245,7 +277,9 @@ export function connectLocalWorkerBinding({
       throw canopyInvalidArgumentError('Invalid worker transport request.');
     }
     if (signal?.aborted) throw canopyCancelledError();
-    const deadline = request.params._meta?.deadlineAt;
+    const deadline = holdWorkerReply
+      ? metadata?.deadlineAt
+      : request.params._meta?.deadlineAt;
     const deadlineAt =
       deadline === undefined ? undefined : Date.parse(deadline);
     if (deadlineAt !== undefined && deadlineAt <= Date.now())
@@ -261,16 +295,30 @@ export function connectLocalWorkerBinding({
    * receipt is awaited, which waits while the handler still runs.
    */
   const workerSettled = async (
+    kind: 'query' | 'instruction',
     name: string,
-    { metadata }: CallOptions,
-    workerReplied: Promise<boolean>,
+    { metadata, holdWorkerReply }: CallOptions,
+    workerReplied: Promise<WorkerReply>,
   ): Promise<void> => {
-    const succeeded = await workerReplied;
+    const reply = await workerReplied;
+    // The worker never received it, so no handler runs and no receipt exists.
+    if (reply === 'unsent') return;
     const key =
       metadata && 'idempotencyKey' in metadata
         ? metadata.idempotencyKey
         : undefined;
-    if (succeeded || key === undefined) return;
+    if (reply === 'result') return;
+    if (key === undefined) {
+      // A held call's worker replies only once its handler settles; a stop
+      // proves nothing about that handler, so only the worker's exit does.
+      // A query asks for its settlement only to drain it (CAN-9912); only
+      // a worker whose exit can be observed is waited for.
+      if (reply === 'stopped' && kind === 'query')
+        await (workerExited ?? queriesSettled?.());
+      if (reply === 'stopped' && holdWorkerReply)
+        await (workerExited ?? new Promise<never>(() => undefined));
+      return;
+    }
     // A refused lookup, such as one over capacity, proves nothing: ask again.
     for (let delayMs = 25; ; delayMs = Math.min(delayMs * 2, 1_000)) {
       const answered = await receipt(name, key).then(
@@ -314,22 +362,22 @@ export function connectLocalWorkerBinding({
       const fail = (error: CanopyOperationError): void => {
         if (!finish()) return;
         reject(directed(operation.definition, error));
-        sendCancel(id);
+        if (!options.holdWorkerReply) sendCancel(id);
       };
       const cancel = (): void => fail(canopyCancelledError());
       // The pending ID is consumed once: by the worker's reply, even a late
       // one after a cancel or deadline rejected the call, or by a stop.
-      let replied: (succeeded: boolean) => void = () => undefined;
-      const workerReplied = new Promise<boolean>((resolveReplied) => {
+      let replied: (reply: WorkerReply) => void = () => undefined;
+      const workerReplied = new Promise<WorkerReply>((resolveReplied) => {
         replied = resolveReplied;
       });
       pending.set(id, {
-        fail: (error): void => {
-          replied(false);
+        fail: (error, unsent): void => {
+          replied(unsent ? 'unsent' : 'stopped');
           fail(error);
         },
         reply: (message): void => {
-          replied('result' in message);
+          replied('result' in message ? 'result' : 'error');
           if (!finish()) return;
           try {
             const parsed = CanopyJsonRpcMessageSchema.parse(
@@ -347,7 +395,9 @@ export function connectLocalWorkerBinding({
       // Sent first: a cancel must never reach the worker ahead of its request.
       transmit(request);
       if (options.workerSettlement)
-        options.workerSettlement(workerSettled(name, options, workerReplied));
+        options.workerSettlement(
+          workerSettled(kind, name, options, workerReplied),
+        );
       signal?.addEventListener('abort', cancel, { once: true });
       if (deadlineAt !== undefined) {
         const schedule = (): void => {
@@ -556,19 +606,25 @@ export function connectLocalWorkerBinding({
   for (const name of Object.keys(definitions.queries))
     queries[name] = (
       params,
-      { metadata, signal, execution },
+      { metadata, signal, execution, workerSettlement },
     ): Promise<unknown> =>
-      call('query', name, params, { metadata, signal, execution });
+      call('query', name, params, {
+        metadata,
+        signal,
+        execution,
+        workerSettlement,
+      });
   for (const name of Object.keys(definitions.instructions))
     instructions[name] = (
       params,
-      { metadata, signal, execution, workerSettlement },
+      { metadata, signal, execution, workerSettlement, holdWorkerReply },
     ): Promise<unknown> =>
       call('instruction', name, params, {
         metadata,
         signal,
         execution,
         workerSettlement,
+        ...(holdWorkerReply && { holdWorkerReply }),
       });
   for (const name of Object.keys(definitions.streams))
     streams[name] = async (

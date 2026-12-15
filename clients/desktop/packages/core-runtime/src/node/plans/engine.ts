@@ -123,6 +123,17 @@ export interface PlanEngineHost {
    * (CAN-6666). Writes still refuse the file, so nothing is lost.
    */
   onSkippedRecords?(this: void, scope: PlanScopeIds, skipped: number): void;
+  /**
+   * Admits a write to the scope's plans file before it is made; throws to
+   * refuse it. `creates` reports whether the write creates the file; call it
+   * only once admitted, so the answer holds until the write settles. The
+   * returned release runs once the write settles.
+   */
+  admit?(
+    this: void,
+    scope: PlanScopeIds,
+    write: { creates(this: void): Promise<boolean> },
+  ): (() => void) | Promise<() => void>;
   afterCommit?(
     this: void,
     scope: PlanScopeIds,
@@ -379,13 +390,23 @@ export function createPlanEngine(host: PlanEngineHost): PlanEngine {
     change: PlanCommit,
     input?: CreatePlanInput | UpdatePlanInput,
   ): Promise<void> => {
-    if (plans.length === 0) await removePlanState(path);
-    else
-      await writePlanStateText(
-        path,
-        JSON.stringify({ version: 1, plans }, null, 2),
-      );
-    host.afterCommit?.(scope, plans, change, input);
+    const release = host.admit
+      ? await host.admit(scope, {
+          creates: async () =>
+            plans.length > 0 && (await readPlanStateText(path)) === null,
+        })
+      : undefined;
+    try {
+      if (plans.length === 0) await removePlanState(path);
+      else
+        await writePlanStateText(
+          path,
+          JSON.stringify({ version: 1, plans }, null, 2),
+        );
+      host.afterCommit?.(scope, plans, change, input);
+    } finally {
+      release?.();
+    }
   };
 
   const listWithSkipped = async (

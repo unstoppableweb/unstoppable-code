@@ -1,13 +1,11 @@
 import { sourceChangeGit } from '../canopy-runtime/worker-git-worktree-adapter';
 import {
-  CoreSharedContainerForkResultSchema,
   CoreWorkspaceSourceRepoInitializeResultSchema,
   WORKER_GIT_GRANTS,
   type CoreWorkspaceSourceChangesApplyParams,
   type CoreWorkspaceSourceChangesApplyResult,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '@canopy/core-runtime';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   normalizeShareablePluginRef,
   type ShareablePluginRef,
@@ -35,13 +33,10 @@ import {
   answerWorkspaceLifecycleProjection,
   takeWorkspaceLifecycleProjection,
 } from '../canopy-runtime/workspace-lifecycle-dispatch';
-import { getFeatureFlagService } from '../feature-flags';
 import {
   invalidateWorktreeDiffStats,
   refreshWorktreeDiffStats,
 } from '../services/worktree-diff-stats-cache';
-import { SharedContainerForkError } from '../shared-containers/fork/destination';
-import { forkSharedContainer } from '../shared-containers/fork';
 import { trackDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
 import { promoteTemporaryWorkspace } from './adhoc-multi-repo-workspaces';
 import { getMainWindow } from './main-window-focus';
@@ -55,7 +50,7 @@ import {
   readWorkspaceConfigDetailed,
   readWorkspaceWorktreesDetailed,
 } from './workspace-persistence';
-import { requestRefresh } from './workspace-reference-repo-poller';
+import { requestRefresh } from './workspace-reference-repo';
 import { checkRepoAddsWithoutPaths } from './workspace-source-change-apply';
 import {
   applySourceChanges,
@@ -75,8 +70,8 @@ import {
 } from './worktree-branch-rename';
 
 /*
- * The desktop host behind the registered keyed source, composition, rename
- * and fork lifecycles (W7b-4, CAN-5552). An IPC projection's call runs the
+ * The desktop host behind the registered keyed source, composition and
+ * rename lifecycles (W7b-4, CAN-5552). An IPC projection's call runs the
  * host request its projection carries, unchanged
  * (`source-composition-dispatch.ts`). Any other admitted caller is a wire
  * call: it is addressed before any key is reserved (RR5), its receipts name
@@ -111,9 +106,7 @@ function wireFailure(error: unknown): unknown {
     error instanceof WorkspaceSourceChangesRefusedError ||
     error instanceof OrgMultiRepoSyncRefusedError
       ? error.reason
-      : error instanceof SharedContainerForkError
-        ? error.code
-        : undefined;
+      : undefined;
   return reason !== undefined &&
     error instanceof Error &&
     isCoreLifecycleRefusal(reason)
@@ -349,12 +342,6 @@ async function admitTemporaryWorkspace(workspaceId: string): Promise<void> {
     refuse('not-temporary', `Project ${workspaceId} is not temporary`);
 }
 
-function isSharedContainersEnabled(): boolean {
-  return getFeatureFlagService().isEnabled(
-    CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers.key,
-  );
-}
-
 /** The host, with `dispatcher` running a wire call's own Git effect. */
 export function createDesktopSourceCompositionHost(
   dispatcher: LifecycleEffectDispatcher,
@@ -549,48 +536,6 @@ export function createDesktopSourceCompositionHost(
         ),
       );
       return { workspaceId, worktreeId, branchName: outcome.branchName };
-    },
-    async fork(input, call) {
-      const projection = takeWorkspaceLifecycleProjection(
-        'core.sharedContainer.fork',
-      );
-      if (projection) return answerWorkspaceLifecycleProjection(projection);
-      const { destination } = input;
-      const response = await asWire(() =>
-        forkSharedContainer({
-          containerId: input.containerId,
-          revisionId: input.revisionId,
-          ...(input.organizationId !== undefined && {
-            organizationId: input.organizationId,
-          }),
-          sourceOwnerDisplayName: input.sourceOwnerDisplayName.trim(),
-          // A new workspace takes the host's default location (A5).
-          destination:
-            destination.kind === 'existing-workspace'
-              ? destination
-              : { kind: 'new-workspace', owner: destination.owner },
-          ...(input.expectedPackageDigest !== undefined && {
-            expectedPackageDigest: input.expectedPackageDigest,
-          }),
-          ...(input.expectedRevision !== undefined && {
-            expectedRevision: input.expectedRevision,
-          }),
-          idempotencyKey: call.idempotencyKey,
-          // The fork service resolves and authorizes its source and owner.
-          wireCall: wireCall('shared-container-fork', call, () => {
-            if (!isSharedContainersEnabled())
-              refuse('feature-unavailable', 'Shared containers are disabled.');
-            return Promise.resolve();
-          }),
-        }),
-      );
-      return CoreSharedContainerForkResultSchema.parse({
-        containerType: response.containerType,
-        workspaceId: response.projectId,
-        worktreeId: response.worktreeId,
-        warnings: response.warnings,
-        provenance: response.provenance,
-      });
     },
   };
 }

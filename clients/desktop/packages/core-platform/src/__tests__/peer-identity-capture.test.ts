@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import {
   createPeerIdentityServices,
   daemonRequirement,
@@ -149,4 +150,122 @@ it('uses exactly VA-2 requirement text without changing the standard builder con
       true,
     ).text,
   ).toBe(migrationDaemonRequirement(daemon));
+});
+
+it('reads a static daemon cdhash only under its team and identifier requirement (CAN-9055 B1)', () => {
+  const staticCdhash = jest.fn();
+  const base = {
+    claimLauncherChannel: jest.fn(),
+    channelRead: jest.fn(),
+    channelWrite: jest.fn(),
+    channelClose: jest.fn(),
+    launcherEvidence: jest.fn(),
+    checkGuest: jest.fn(),
+  };
+  let exports: Record<string, unknown> = { ...base, staticCdhash };
+  const load = jest.spyOn(process, 'dlopen').mockImplementation((module) => {
+    Object.assign(module, { exports });
+  });
+  const read = (file = '/app/Contents/Resources/bin/canopyd'): unknown =>
+    createPeerIdentityServices({
+      os: 'darwin',
+      nativePath: '/test/native.node',
+    }).readStaticCdhash(file, {
+      team: 'ABCDE12345',
+      identifier: 'canopyd',
+    });
+  try {
+    staticCdhash.mockReturnValue({
+      state: 'satisfied',
+      cdhash: 'a'.repeat(40),
+    });
+    expect(read()).toEqual({ ok: true, cdhash: 'a'.repeat(40) });
+    expect(staticCdhash).toHaveBeenCalledWith(
+      '/app/Contents/Resources/bin/canopyd',
+      'anchor apple generic and certificate leaf[subject.OU] = "ABCDE12345" and identifier "canopyd"',
+    );
+    for (const [result, reason] of [
+      [{ state: 'refused', reason: 'requirement' }, 'requirement'],
+      [{ state: 'refused', reason: 'unavailable' }, 'unavailable'],
+      [{ state: 'satisfied', cdhash: 'A'.repeat(40) }, 'unavailable'],
+      [{ state: 'satisfied', cdhash: 'a'.repeat(64) }, 'unavailable'],
+      [{ state: 'satisfied' }, 'unavailable'],
+    ] as const) {
+      staticCdhash.mockReturnValue(result);
+      expect(read()).toEqual({ ok: false, reason });
+    }
+    staticCdhash.mockClear();
+    expect(() => read('canopyd')).toThrow('Peer identity request is invalid.');
+    expect(staticCdhash).not.toHaveBeenCalled();
+    // An addon from before B1 has no static read: no expectation.
+    exports = base;
+    expect(read()).toEqual({ ok: false, reason: 'unavailable' });
+  } finally {
+    load.mockRestore();
+  }
+});
+
+it('reads the daemon cdhash only through its app bundle seal, under the team and its name (CAN-9921)', () => {
+  const sealedDaemonCdhash = jest.fn();
+  const base = {
+    claimLauncherChannel: jest.fn(),
+    channelRead: jest.fn(),
+    channelWrite: jest.fn(),
+    channelClose: jest.fn(),
+    launcherEvidence: jest.fn(),
+    checkGuest: jest.fn(),
+  };
+  let exports: Record<string, unknown> = { ...base, sealedDaemonCdhash };
+  const load = jest.spyOn(process, 'dlopen').mockImplementation((module) => {
+    Object.assign(module, { exports });
+  });
+  // Host-normalized, so the Windows run validates it too.
+  const bundle = resolve('Canopy.app');
+  const read = (app = bundle): unknown =>
+    createPeerIdentityServices({
+      os: 'darwin',
+      nativePath: '/test/native.node',
+    }).readSealedDaemonCdhash(app, {
+      team: 'ABCDE12345',
+      identifier: 'canopyd',
+    });
+  try {
+    sealedDaemonCdhash.mockReturnValue({
+      state: 'satisfied',
+      cdhash: 'a'.repeat(40),
+    });
+    expect(read()).toEqual({ ok: true, cdhash: 'a'.repeat(40) });
+    expect(sealedDaemonCdhash).toHaveBeenCalledWith(
+      bundle,
+      'Resources/bin/canopyd',
+      'anchor apple generic and certificate leaf[subject.OU] = "ABCDE12345"',
+      'anchor apple generic and certificate leaf[subject.OU] = "ABCDE12345" and identifier "canopyd"',
+    );
+    for (const [result, reason] of [
+      // A swapped daemon or a broken app seal.
+      [{ state: 'refused', reason: 'seal' }, 'seal'],
+      [{ state: 'refused', reason: 'requirement' }, 'requirement'],
+      [{ state: 'refused', reason: 'unavailable' }, 'unavailable'],
+      [{ state: 'refused', reason: 'other' }, 'unavailable'],
+      [{ state: 'satisfied', cdhash: 'A'.repeat(40) }, 'unavailable'],
+      [{ state: 'satisfied' }, 'unavailable'],
+    ] as const) {
+      sealedDaemonCdhash.mockReturnValue(result);
+      expect(read()).toEqual({ ok: false, reason });
+    }
+    sealedDaemonCdhash.mockClear();
+    for (const app of [
+      'Canopy.app',
+      '/Applications/Canopy',
+      '/Applications/../Canopy.app',
+      '/Applications/Canopy.app/',
+    ])
+      expect(() => read(app)).toThrow('Peer identity request is invalid.');
+    expect(sealedDaemonCdhash).not.toHaveBeenCalled();
+    // An addon from before CAN-9921 has no sealed read: no expectation.
+    exports = base;
+    expect(read()).toEqual({ ok: false, reason: 'unavailable' });
+  } finally {
+    load.mockRestore();
+  }
 });

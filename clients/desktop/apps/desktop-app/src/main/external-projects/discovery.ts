@@ -15,7 +15,6 @@ import {
 } from '@canopy/desktop-shared/types';
 import { getGitCommonDir, getWorktreeTopLevel } from '../lib/git';
 import { readPreferencesFile } from '../lib/preferences-store';
-import { readAllSidebarItems } from '../lib/sidebar-items';
 import { readWorkspaceConfigDetailed } from '../lib/workspace-persistence';
 import { requestChatHistoryProfileRefresh } from '../memory/local/chat-history-profile-refresh';
 import { loadMarketplacesCacheOnly } from '../plugins/plugin-service';
@@ -43,6 +42,7 @@ import {
 } from './provider-paths';
 import { StoreReadRunner } from './store-read-runner';
 import { discoverT3CodeProjects } from './t3code-discovery';
+import { readSidebarItemsViaRuntime } from './workspace-reads';
 import type {
   AdapterResult,
   DiscoveredRoot,
@@ -349,11 +349,13 @@ export async function discoverExternalProjects(
     });
   }
 
-  const [sidebar, ledger] = await Promise.all([
-    readAllSidebarItems(),
+  // A refused workspace read (no accepting runtime) fails the scan: without
+  // the workspace list every folder already imported would be offered again.
+  const [sidebarItems, ledger] = await Promise.all([
+    readSidebarItemsViaRuntime('external-project-discovery'),
     readExternalProjectImportLedger(),
   ]);
-  const existingWorkspaces = await describeExistingWorkspaces(sidebar.items);
+  const existingWorkspaces = await describeExistingWorkspaces(sidebarItems);
   const home = await safeRealpath(homedir());
   // Folder-less Cowork sessions run in per-session scratch folders under
   // this tree; the normalizer names those after the session, not the folder.
@@ -436,7 +438,9 @@ export async function discoverExternalProjects(
   // to be on, where a failure cannot reach this response.
   if (scannedWholeHistory) {
     void requestChatHistoryProfileRefresh(async () => {
-      const currentItems = (await readAllSidebarItems()).items;
+      const currentItems = await readSidebarItemsViaRuntime(
+        'external-project-discovery',
+      );
       const privateRoots = new Set<string>();
       for (const item of currentItems) {
         const read = await readWorkspaceConfigDetailed(item.id);

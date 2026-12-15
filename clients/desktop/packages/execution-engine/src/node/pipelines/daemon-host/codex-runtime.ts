@@ -73,6 +73,7 @@ export function acquireDaemonPipelineCodexRuntime(options: {
     // any chat's Full-access agent secrets under this data root.
     sandboxDeniedReadPaths: () =>
       agentSecretSandboxDeniedReadPaths([options.dataRoot]),
+    sharedPluginDataDir: () => options.dataRoot,
   });
   const service = createCodexRuntimeService({
     capabilityStore: new CodexCapabilityStore(options.dataRoot),

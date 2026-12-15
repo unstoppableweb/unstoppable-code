@@ -32,11 +32,78 @@ export * from './lib/memory-citation';
 export * from './lib/handoff-summary';
 export * from './lib/provider-switch-seed';
 export * from './lib/message-sanitization';
-export * from './lib/hidden-message-content';
+export {
+  isVisiblePartShown,
+  subagentPromptAuthoredText,
+  subordinateSteeringRequest,
+  visibleMessageParts,
+  type VisibleMessagePart,
+} from './lib/hidden-message-content';
 export * from './lib/transcript-fingerprint';
-export * from './lib/subagent-tree';
+export {
+  SUBAGENT_KINDS,
+  autoSubagentLevelCount,
+  buildSubagentTree,
+  countSubagentsByFilter,
+  countsAsSubagent,
+  formatSubagentReference,
+  isLiveSubagentStatus,
+  isNativeSubagentKind,
+  isSubagentChatKind,
+  isSubagentGroupKind,
+  liveSubagentNodes,
+  managedSubagentInputFromBlock,
+  matchesSubagentFilter,
+  nativeSubagentInterruptSupported,
+  parseSubagentReference,
+  parseWorkflowAgentNodeId,
+  projectSubagentSkipEdges,
+  projectSubagentTree,
+  subagentAncestors,
+  subagentDescendants,
+  subagentRecipients,
+  windowSubagentTree,
+  withSubagentReference,
+  workflowAgentNodeId,
+  workflowPhaseNodeId,
+  workflowRunNodeId,
+  type ClaudeNativeSubagentInput,
+  type CodexNativeCallInput,
+  type ManagedSubagentInput,
+  type NativeSubagentKind,
+  type ProjectedSubagentMatch,
+  type ProjectedSubagentNode,
+  type ProjectedSubagentPath,
+  type ProjectedSubagentTree,
+  type SubagentChatKind,
+  type SubagentGroupKind,
+  type SubagentKind,
+  type SubagentLevelsSetting,
+  type SubagentNode,
+  type SubagentRecipient,
+  type SubagentReference,
+  type SubagentRun,
+  type SubagentSkipEdgeNode,
+  type SubagentSkipEdgeProjection,
+  type SubagentStatus,
+  type SubagentStatusFilter,
+  type SubagentTree,
+  type SubagentTreeInput,
+  type SubagentTreeWindow,
+  type SubagentWindowItem,
+  type SubagentWindowNode,
+  type SubagentWindowStub,
+  type SubagentWorkflowInfo,
+  type WorkflowAgentInputState,
+  type WorkflowAgentSubagentInput,
+  type WorkflowRunSubagentInput,
+} from './lib/subagent-tree';
 export * from './lib/visual-ref';
-export * from './lib/subagent-chat-transcript';
+export {
+  buildRemoteControlSubagentChatTranscript,
+  buildSubagentChatTranscript,
+} from './lib/subagent-chat-transcript';
+export type * from './lib/subagent-chat-transcript/types';
 export {
   setTranscriptModelResolver,
   type TranscriptModelResolver,

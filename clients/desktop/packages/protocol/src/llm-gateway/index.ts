@@ -1,10 +1,28 @@
 import type {
   AiGatewayHarness,
   AiGatewayModelFamily,
+  AiGatewayThinkingLevel,
   AiGatewayToolSchemaProfile,
 } from '../ai-gateway-models';
-import type { ThinkingLevel } from '../thinking/index';
 import type { AiGatewayKind } from '../model-gateway/presets';
+
+export const GATEWAY_TURN_FAILED_EVENT_TYPE = 'canopy_gateway_turn_failed';
+
+export type GatewayTurnDelivery =
+  | { stage: 'before-dispatch'; nothingSent: boolean; status?: number }
+  | { stage: 'gateway-response'; nothingSent: false; status: number }
+  | { stage: 'transport' | 'unknown'; nothingSent: false; status?: never };
+
+export type GatewayTurnFailure = GatewayTurnDelivery & {
+  turnUserMessageId: string;
+  gatewayOrganizationId: string;
+  gatewayName: string;
+  providerErrorDetail?: string;
+};
+
+export type GatewayTurnFailedEventData = GatewayTurnFailure & {
+  type: typeof GATEWAY_TURN_FAILED_EVENT_TYPE;
+};
 
 /** Presentation context only; the upstream failure remains an HTTP 400. */
 export const CLAUDE_AI_CREDITS_FALLBACK_ERROR_CODE =
@@ -34,7 +52,7 @@ export interface GatewayModelConfig {
    * always starts at `off` while an empty set still means "thinking
    * unsupported".
    */
-  supportedThinkingLevels: ThinkingLevel[];
+  supportedThinkingLevels: AiGatewayThinkingLevel[];
   toolSchemaProfile: AiGatewayToolSchemaProfile;
   /** Hosted is the backward-compatible default when this field is absent. */
   origin?: 'hosted' | 'org-gateway';
@@ -43,6 +61,15 @@ export interface GatewayModelConfig {
   /** Org-gateway routes only: the preset a custom URL belongs to. */
   gatewayKind?: AiGatewayKind;
   organizationId?: string;
+  /**
+   * Org-gateway routes only: the owner's gateway this model belongs to
+   * (CAN-10012), which picks its key, helpers and session. Not `gatewayId`,
+   * the upstream model id. Absent for the device gateway and on older
+   * servers, where the owner has only its default.
+   */
+  aiGatewayId?: string;
+  /** Org-gateway routes only: the owner's default gateway. */
+  defaultAiGateway?: boolean;
   promptCachePassthrough?: boolean;
 }
 

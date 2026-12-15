@@ -11,6 +11,10 @@ import { BRAND } from '@canopy/brand/current';
 import {
   PIPELINE_PACKAGE_VERSION_HEADER,
   publicShareSnapshotApiPath,
+  SHARED_PLUGIN_READER_VERSION,
+  SHARED_PLUGIN_READER_VERSION_HEADER,
+  SHARED_WORKSPACE_TEMPLATE_READER_VERSION,
+  SHARED_WORKSPACE_TEMPLATE_READER_VERSION_HEADER,
   type PipelineDistributionMode,
   type PublicPipelineShareSnapshot,
   type PublicPluginShareSnapshot,
@@ -24,7 +28,15 @@ import {
   type SharedSkillDetail,
   type ScopedShareProvenance,
 } from '@canopy/protocol';
+import {
+  SHARED_AUTOMATION_READER_VERSION,
+  SHARED_AUTOMATION_READER_VERSION_HEADER,
+} from '@canopy/protocol/automations';
 import { isResourceOwner } from '@canopy/protocol/resource-owner';
+import {
+  SHARED_BOT_READER_VERSION,
+  SHARED_BOT_READER_VERSION_HEADER,
+} from '@canopy/protocol/bots';
 import {
   CanopyCloudClientError,
   requestCanopyCloudJson,
@@ -215,15 +227,33 @@ export async function getPublicPipelineShareSnapshot(
 
 export async function getPublicPluginShareSnapshot(
   externalId: string,
+  signal?: AbortSignal,
 ): Promise<PublicPluginShareSnapshot> {
+  // CAN-10044 rule L6: read as a pin reader, so the link's ref carries the
+  // commit it pins; the install takes that commit or refuses.
   return requestCanopyCloudPublicJson<PublicPluginShareSnapshot>(
     publicShareSnapshotApiPath(BRAND.web.apiNamespace, 'plugin', externalId),
+    {
+      headers: {
+        [SHARED_PLUGIN_READER_VERSION_HEADER]: String(
+          SHARED_PLUGIN_READER_VERSION,
+        ),
+      },
+      ...(signal ? { signal } : {}),
+    },
   );
 }
 
+/**
+ * `readPluginPins` asks for plugin reader 2 (CAN-10044 rule C6): pinned
+ * GitHub plugin members carry `revision`. Only a caller that installs members
+ * through the pin-honouring shared install may ask; every other reader stays
+ * reader 1.
+ */
 export async function getPublicCollectionShareSnapshot(
   externalId: string,
   signal?: AbortSignal,
+  options: { readPluginPins?: boolean } = {},
 ): Promise<PublicCollectionShareSnapshot> {
   const path = publicShareSnapshotApiPath(
     BRAND.web.apiNamespace,
@@ -232,7 +262,16 @@ export async function getPublicCollectionShareSnapshot(
   );
   return withPackageVersionNegotiation((version) =>
     requestCanopyCloudPublicJson<PublicCollectionShareSnapshot>(path, {
-      headers: { [PIPELINE_PACKAGE_VERSION_HEADER]: String(version) },
+      headers: {
+        [PIPELINE_PACKAGE_VERSION_HEADER]: String(version),
+        ...(options.readPluginPins
+          ? {
+              [SHARED_PLUGIN_READER_VERSION_HEADER]: String(
+                SHARED_PLUGIN_READER_VERSION,
+              ),
+            }
+          : {}),
+      },
       ...(signal ? { signal } : {}),
     }),
   );
@@ -264,6 +303,12 @@ export function getPublicBotShareSnapshot(
 ): Promise<PublicBotShareSnapshot> {
   return requestCanopyCloudPublicJson<PublicBotShareSnapshot>(
     publicShareSnapshotApiPath(BRAND.web.apiNamespace, 'bot', externalId),
+    {
+      // CAN-9947: without it, the server serves an image as the default mark.
+      headers: {
+        [SHARED_BOT_READER_VERSION_HEADER]: String(SHARED_BOT_READER_VERSION),
+      },
+    },
   );
 }
 
@@ -290,6 +335,7 @@ export async function getScopedAgentShareSnapshot(
 export async function getPublicAutomationShareSnapshot(
   externalId: string,
   expectedAutomationContentHash?: string,
+  options: { readonly readPluginPins?: boolean } = {},
 ): Promise<PublicAutomationShareSnapshot> {
   const path = publicShareSnapshotApiPath(
     BRAND.web.apiNamespace,
@@ -304,9 +350,21 @@ export async function getPublicAutomationShareSnapshot(
     query.set('expectedAutomationContentHash', expectedAutomationContentHash);
   }
   const url = query.size > 0 ? `${path}?${query.toString()}` : path;
+  // CAN-10044 rule A5: only an install asks for plugin pins.
+  const readerHeaders: Record<string, string> =
+    options.readPluginPins === true
+      ? {
+          [SHARED_AUTOMATION_READER_VERSION_HEADER]: String(
+            SHARED_AUTOMATION_READER_VERSION,
+          ),
+        }
+      : {};
   return withPackageVersionNegotiation((version) =>
     requestCanopyCloudPublicJson<PublicAutomationShareSnapshot>(url, {
-      headers: { [PIPELINE_PACKAGE_VERSION_HEADER]: String(version) },
+      headers: {
+        [PIPELINE_PACKAGE_VERSION_HEADER]: String(version),
+        ...readerHeaders,
+      },
     }),
   );
 }
@@ -314,6 +372,7 @@ export async function getPublicAutomationShareSnapshot(
 export async function getPublicWorkspaceTemplateSnapshot(
   externalId: string,
   expectedWorkspaceTemplateContentHash?: string,
+  options: { readonly readPluginPins?: boolean } = {},
 ): Promise<PublicWorkspaceTemplateShareSnapshot> {
   const path = publicShareSnapshotApiPath(
     BRAND.web.apiNamespace,
@@ -327,6 +386,16 @@ export async function getPublicWorkspaceTemplateSnapshot(
       expectedWorkspaceTemplateContentHash,
     );
   }
+  // CAN-10044 rules W5 and U2: an install and the sharer's own status read
+  // ask for plugin pins; every other read stays reader 1.
+  const readerHeaders: Record<string, string> =
+    options.readPluginPins === true
+      ? {
+          [SHARED_WORKSPACE_TEMPLATE_READER_VERSION_HEADER]: String(
+            SHARED_WORKSPACE_TEMPLATE_READER_VERSION,
+          ),
+        }
+      : {};
   // Negotiated like the other package-bearing snapshots. Without the header
   // the route serves the definition-only projection, so a packaged Blueprint
   // (or its per-skill packages) would never reach the install.
@@ -334,7 +403,12 @@ export async function getPublicWorkspaceTemplateSnapshot(
     return await withPackageVersionNegotiation((version) =>
       requestCanopyCloudPublicJson<PublicWorkspaceTemplateShareSnapshot>(
         query.size > 0 ? `${path}?${query.toString()}` : path,
-        { headers: { [PIPELINE_PACKAGE_VERSION_HEADER]: String(version) } },
+        {
+          headers: {
+            ...readerHeaders,
+            [PIPELINE_PACKAGE_VERSION_HEADER]: String(version),
+          },
+        },
       ),
     );
   } catch (error) {
@@ -342,7 +416,12 @@ export async function getPublicWorkspaceTemplateSnapshot(
     return withPackageVersionNegotiation((version) =>
       requestCanopyCloudJson<PublicWorkspaceTemplateShareSnapshot>(
         `/api/v1/${BRAND.web.apiNamespace}/workspace-template-shares/${encodeURIComponent(externalId)}${query.size > 0 ? `?${query.toString()}` : ''}`,
-        { headers: { [PIPELINE_PACKAGE_VERSION_HEADER]: String(version) } },
+        {
+          headers: {
+            ...readerHeaders,
+            [PIPELINE_PACKAGE_VERSION_HEADER]: String(version),
+          },
+        },
       ),
     );
   }
@@ -352,7 +431,9 @@ export async function getPublicWorkspaceTemplateSnapshot(
 export async function getScopedPluginShareSnapshot(
   externalId: string,
 ): Promise<PublicPluginShareSnapshot> {
-  const detail = await getSharedPlugin(externalId);
+  // CAN-10142 rule S2: read as a pin reader; the ref then names the commit the
+  // sharer reviewed, and the install takes that commit or refuses.
+  const detail = await getSharedPlugin(externalId, { readPluginPins: true });
   const shareScope = detail.shareScope;
   requireScopedShare(shareScope);
   return {

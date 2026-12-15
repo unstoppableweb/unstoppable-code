@@ -1,5 +1,5 @@
 import { DeferredPluginsControl } from '@canopy/ui-shared';
-import { DialogModal, ErrorBanner } from '@canopy/ui-shared/components';
+import { DialogModal, ErrorBanner, Notice } from '@canopy/ui-shared/components';
 import {
   type JSX,
   type RefObject,
@@ -23,13 +23,18 @@ import {
   countPluginSelections,
   normalizePluginSelections,
 } from '@canopy/execution-engine/lib/plugin-selections-normalization';
-import { subtractPluginSelections } from '@canopy/desktop-shared/lib/effective-plugin-selections';
+import {
+  subtractPluginSelections,
+  unionPluginSelections,
+} from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import {
   withSelectionOwnersRestored,
   type OrganizationLayerView,
 } from '@canopy/desktop-shared/lib/organization-capabilities';
 import {
+  PLUGINS_PICKER_CHANGED_NOTICE,
   PLUGINS_PICKER_SAVE_ERROR,
+  PluginsPickerDefaultsChangedError,
   PluginsPickerFooter,
   RecommendedConnectorsCueRow,
 } from '@canopy/ui-app/capability';
@@ -189,6 +194,12 @@ export function ChatPluginsModal({
   const providerScope = mapEffectiveProviderToScope(effectiveProviderType);
   const initialKey = `${providerScope}\u0000${selectionsFingerprint(pickerInitial)}`;
   const previousInitialKeyRef = useRef(initialKey);
+  // What the draft started from, and whether a save ran since: a host that
+  // refuses it shows the chat anew, and the person's edits move onto it
+  // (CAN-9977). A save that lands closes the modal.
+  const baselineRef = useRef(pickerInitial);
+  const rebaseOnChangeRef = useRef(false);
+  const [changedNotice, setChangedNotice] = useState(false);
   const handleSelectionsChange = useCallback(
     (next: ChatTabPluginSelections): void => {
       setSanitizedSelections(null);
@@ -208,9 +219,29 @@ export function ChatPluginsModal({
   useEffect(() => {
     if (previousInitialKeyRef.current === initialKey) return;
     previousInitialKeyRef.current = initialKey;
+    const baseline = baselineRef.current;
+    baselineRef.current = pickerInitial;
     setSanitizedSelections(null);
-    setSelections(pickerInitial);
-  }, [initialKey, pickerInitial]);
+    if (!rebaseOnChangeRef.current) {
+      setSelections(pickerInitial);
+      return;
+    }
+    // What the person checked and unchecked since the draft started, applied
+    // to the selection as it now is.
+    const draft = sanitizedSelections ?? selections;
+    setSelections(
+      unionPluginSelections(
+        subtractPluginSelections(
+          pickerInitial,
+          subtractPluginSelections(baseline, draft),
+        ),
+        subtractPluginSelections(draft, baseline),
+      ),
+    );
+    rebaseOnChangeRef.current = false;
+    setSaveError(null);
+    setChangedNotice(true);
+  }, [initialKey, pickerInitial, sanitizedSelections, selections]);
 
   useEffect(() => {
     setAllowDeferredTools(deferredToolsAllowed);
@@ -222,6 +253,8 @@ export function ChatPluginsModal({
     if (unchanged) return;
     setSaving(true);
     setSaveError(null);
+    setChangedNotice(false);
+    rebaseOnChangeRef.current = true;
     // The picker keys rows by identity, so owners come back from
     // what it showed and the organization layer (CAN-6235).
     const saved = withSelectionOwnersRestored(
@@ -236,7 +269,15 @@ export function ChatPluginsModal({
         ? onSave(saved, allowDeferredTools, appliedProjectDefaults)
         : onSave(saved, allowDeferredTools),
     )
-      .catch(() => {
+      .catch((error: unknown) => {
+        if (error instanceof PluginsPickerDefaultsChangedError) {
+          // The host froze the stored defaults again: the modal shows them,
+          // not the ones a recommendation applied here.
+          setAppliedProjectDefaults(null);
+          setChangedNotice(true);
+          return;
+        }
+        rebaseOnChangeRef.current = false;
         setSaveError(PLUGINS_PICKER_SAVE_ERROR);
       })
       .finally(() => setSaving(false));
@@ -350,6 +391,13 @@ export function ChatPluginsModal({
             error={saveError}
             className=""
           />
+        </div>
+      )}
+      {changedNotice && (
+        <div className="shrink-0 px-6 pb-3">
+          <Notice role="status" data-testid="chat-plugins-modal-changed">
+            {PLUGINS_PICKER_CHANGED_NOTICE}
+          </Notice>
         </div>
       )}
     </DialogModal>

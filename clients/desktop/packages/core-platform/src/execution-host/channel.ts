@@ -8,6 +8,7 @@ import { deserialize, serialize } from 'node:v8';
  */
 export const EXECUTION_HOST_CHANNEL_ENV = 'CANOPY_EXECUTION_HOST_CHANNEL';
 export const EXECUTION_HOST_STDIO_CHANNEL = 'stdio';
+export const EXECUTION_HOST_IPC_CHANNEL = 'ipc';
 
 const FRAME_MARKER = '\u001ecanopy-host:';
 const NEWLINE = 0x0a;
@@ -281,11 +282,138 @@ export function createStdioExecutionHostChannel(
   return channel;
 }
 
+export interface NodeIpcProcessLike {
+  send(message: unknown, callback?: (error: Error | null) => void): boolean;
+  on(event: 'message', listener: (message: unknown) => void): unknown;
+  once(event: 'disconnect', listener: () => void): unknown;
+}
+
+/** Max in-flight IPC sends before a Node-forked host reports congestion. */
+const NODE_IPC_CONGESTION_PENDING = 64;
+
+/** Longest `exit(code)` waits for pending IPC sends before forcing the exit. */
+const NODE_IPC_EXIT_FLUSH_MS = 5000;
+
+/**
+ * The Node `child_process.fork` IPC channel on the child side. Messages
+ * arrive wrapped in `{ data }` to match Electron's `process.parentPort`, and
+ * `exit(code)` waits until every earlier `postMessage` send callback finishes
+ * so the final message is never dropped before exit.
+ */
+export function createNodeIpcExecutionHostChannel(
+  ipc: NodeIpcProcessLike,
+  exitProcess: (code: number) => void,
+): ConnectedExecutionHostChannel {
+  const listeners = new Set<(event: { data: unknown }) => void>();
+  const drained: (() => void)[] = [];
+  let pendingSends = 0;
+  let congestedFlag = false;
+  let failed = false;
+  let exitCode: number | undefined;
+  let exiting = false;
+  let disconnect: (() => void) | undefined;
+  let disconnected = false;
+  let flushTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const isCongested = (): boolean =>
+    !failed && (congestedFlag || pendingSends >= NODE_IPC_CONGESTION_PENDING);
+
+  const settle = (): void => {
+    if (!isCongested()) {
+      for (const listener of drained.splice(0)) listener();
+    }
+    if (exiting || exitCode === undefined) return;
+    if (pendingSends > 0 && !failed) return;
+    exiting = true;
+    clearTimeout(flushTimer);
+    exitProcess(exitCode);
+  };
+
+  const lost = (): void => {
+    if (disconnected) return;
+    disconnected = true;
+    failed = true;
+    if (disconnect) disconnect();
+    else if (!exiting) {
+      exiting = true;
+      // Losing the parent without being asked to exit is not success.
+      exitProcess(exitCode ?? 1);
+    }
+    settle();
+  };
+
+  ipc.on('message', (data: unknown) => {
+    for (const listener of Array.from(listeners)) listener({ data });
+  });
+  ipc.once('disconnect', lost);
+
+  const channel: ConnectedExecutionHostChannel = {
+    postMessage(message: unknown): void {
+      if (failed || exitCode !== undefined) return;
+      pendingSends += 1;
+      try {
+        const belowHighWater = ipc.send(message, (error) => {
+          pendingSends = Math.max(0, pendingSends - 1);
+          if (pendingSends === 0) congestedFlag = false;
+          // A failed send only stops further sends; the process leaves through
+          // exit(code) or a real 'disconnect', never with a code it did not ask for.
+          if (error) failed = true;
+          settle();
+        });
+        if (!belowHighWater) congestedFlag = true;
+      } catch {
+        pendingSends = Math.max(0, pendingSends - 1);
+        failed = true;
+        settle();
+      }
+    },
+    on(_event, listener) {
+      listeners.add(listener);
+      return channel;
+    },
+    once(_event, listener) {
+      const once = (event: { data: unknown }): void => {
+        listeners.delete(once);
+        listener(event);
+      };
+      listeners.add(once);
+      return channel;
+    },
+    exit(code: number): void {
+      exitCode ??= code;
+      if (pendingSends > 0 && !failed && !exiting && !flushTimer) {
+        // A parent that stays connected but stops reading must not hold the
+        // worker open forever.
+        flushTimer = setTimeout(() => {
+          if (exiting) return;
+          exiting = true;
+          exitProcess(exitCode ?? code);
+        }, NODE_IPC_EXIT_FLUSH_MS);
+        flushTimer.unref();
+      }
+      settle();
+    },
+    onDisconnect(handler: () => void): void {
+      disconnect = handler;
+    },
+    congested: isCongested,
+    onceDrained(listener: () => void): void {
+      if (!isCongested()) listener();
+      else drained.push(listener);
+    },
+  };
+  return channel;
+}
+
+/** The Node IPC channel is claimed once; later callers share it. */
+let nodeIpcChannel: ConnectedExecutionHostChannel | undefined;
+
 /**
  * The channel to whichever launcher started this host: Electron's
- * `process.parentPort` for a utility process, or stdio for a host launched
- * over the owned-process primitive. Undefined when the module was imported
- * in process rather than launched as a host.
+ * `process.parentPort` for a utility process, stdio for a host launched over
+ * the owned-process primitive, or Node IPC for a helper forked with
+ * `child_process.fork`. Undefined when the module was imported in process
+ * rather than launched as a host.
  */
 export function connectExecutionHostChannel():
   | ConnectedExecutionHostChannel
@@ -304,11 +432,40 @@ export function connectExecutionHostChannel():
       onceDrained: (listener) => listener(),
     };
   }
-  if (process.env[EXECUTION_HOST_CHANNEL_ENV] === EXECUTION_HOST_STDIO_CHANNEL)
+  if (nodeIpcChannel) return nodeIpcChannel;
+  const channelMode = process.env[EXECUTION_HOST_CHANNEL_ENV];
+  if (channelMode === EXECUTION_HOST_STDIO_CHANNEL)
     return createStdioExecutionHostChannel(
       process.stdin,
       process.stdout,
       (code) => process.exit(code),
     );
+  if (
+    channelMode === EXECUTION_HOST_IPC_CHANNEL &&
+    typeof process.send === 'function'
+  ) {
+    // Clear before child work starts so grandchildren never claim the parent's channel.
+    delete process.env[EXECUTION_HOST_CHANNEL_ENV];
+    const ipc: NodeIpcProcessLike = {
+      send(
+        message: unknown,
+        callback?: (error: Error | null) => void,
+      ): boolean {
+        return (
+          process.send?.(message, undefined, undefined, callback) !== false
+        );
+      },
+      on(event, listener): unknown {
+        return process.on(event, listener);
+      },
+      once(event, listener): unknown {
+        return process.once(event, listener);
+      },
+    };
+    nodeIpcChannel = createNodeIpcExecutionHostChannel(ipc, (code) =>
+      process.exit(code),
+    );
+    return nodeIpcChannel;
+  }
   return undefined;
 }

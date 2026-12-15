@@ -3,7 +3,6 @@ import {
   mergeUnresolvedMemoryLinks,
 } from '@canopy/memory-consolidation/link-health';
 import { reportBackgroundFailure } from '../../observability/background-failure-reporter';
-import type { MemoryConsolidationMeasurement } from '@canopy/protocol/local-memory/metrics';
 import { measureMemoryConsolidation } from '@canopy/memory-consolidation/metrics';
 import { readConsolidationState } from './consolidation-state';
 import {
@@ -25,7 +24,6 @@ import {
   IMPORTS_INPUT_BUDGET_BYTES,
   INBOX_INPUT_BUDGET_BYTES,
   MAX_INBOX_FILES_PER_RUN,
-  MAX_UNUSED_DAYS,
   TOPICS_INPUT_BUDGET_BYTES,
 } from '@canopy/memory-consolidation/limits';
 import {
@@ -42,7 +40,6 @@ import type {
   ConsolidationOutput,
   ConsolidationUsageStats,
 } from '@canopy/memory-consolidation/input';
-import { normalizeMemoryDocumentContent } from '@canopy/memory-consolidation/document-merge';
 import { memoryConsolidationInputHashParts } from '@canopy/memory-consolidation/input-hash';
 import { isMemoryIndexWithinLimits } from '@canopy/memory-consolidation/memory-index';
 import {
@@ -52,15 +49,12 @@ import {
 import { redactMemoryContent } from '@canopy/memory-consolidation/redaction';
 import {
   runMemoryConsolidation,
-  type MemoryConsolidationApplyPlan,
   type MemoryConsolidationModelRequest,
-  type MemoryConsolidationModelResponse,
   type MemoryConsolidationPorts,
   type MemoryConsolidationResult,
 } from '@canopy/memory-consolidation/run';
 import {
   isListedTopicName,
-  memoryFileIdentity,
   topicIdentity,
   type ScopeTopicInventory,
 } from '@canopy/memory-consolidation/topic-identity';
@@ -69,14 +63,6 @@ import {
   startObservedHelperTask,
 } from '../../lib/helper-observed-task';
 import {
-  LOCAL_MEMORY_SYNCED_REFUSED_MESSAGE,
-  LOCAL_MEMORY_SYNCED_SECRET_MESSAGE,
-} from '@canopy/protocol/local-memory';
-import type {
-  MemoryDocumentChange,
-  MemoryUsageAggregate,
-} from '@canopy/protocol/memory-sync';
-import {
   BOT_MEMORY_MODEL_UNAVAILABLE_REASON,
   assertOnDeviceBotMemoryModel,
   runLocalMemoryStructuredHelper,
@@ -84,14 +70,11 @@ import {
 import {
   isHelperNoBillingSourceError,
   type HelperNoBillingSourceError,
-} from '../../agents/helper-no-billing-source';
+} from '@canopy/desktop-shared/node/agent/helper-no-billing-source';
 import {
   isSyncedMemoryReplica,
   localMemoryReplicaHooks,
-  type LocalMemorySyncedConsolidation,
-  type LocalMemorySyncedNote,
 } from './replica-hooks';
-import { memoryNoteId } from '@canopy/memory-store/note-identity';
 import {
   assertBotMemoryScopePathContained,
   assertMemoryPathContained,
@@ -100,6 +83,7 @@ import {
   ensureOwnerOnlyMemoryDir,
   isBotMemoryScopeDir,
   isMemoryMarkdownFileName,
+  moveWithoutReplacing,
   readMemoryFileBytes,
   readMemoryText,
   renameMemoryEntry,
@@ -113,13 +97,12 @@ import {
 import { listPendingSources, type PendingSources } from './pending-sources';
 import {
   LocalMemoryScopeChangedError,
-  localMemoryScopeHoldsState,
   readLocalMemoryState,
   runVerifiedLocalMemoryWrite,
   saveLocalMemorySnapshot,
   type LocalMemoryWriteGuard,
   type StagedLocalMemoryFile,
-} from './snapshots';
+} from '@canopy/memory-store/snapshot-restore';
 import type { LocalMemoryState } from '@canopy/memory-store/memory-snapshots';
 import {
   flushPendingMemoryUsageForScope,
@@ -381,7 +364,6 @@ async function selectFilesWithinBudget(options: {
   maxFiles: number;
   onOverBudget: 'stop' | 'skip';
   /** False for a file read as something other than it was listed as: left out. */
-  accepts?: (file: ConsolidationInputFile) => boolean;
 }): Promise<ConsolidationInputBatch> {
   const files: ConsolidationInputFile[] = [];
   const omitted: ConsolidationInputOmission = {
@@ -423,7 +405,7 @@ async function selectFilesWithinBudget(options: {
       candidate,
       options.usage,
     );
-    if (file === null || options.accepts?.(file) === false) {
+    if (file === null) {
       continue;
     }
     const costBytes = promptEntryCostBytes(file);
@@ -449,7 +431,6 @@ async function readInboxFiles(
   scopeDir: string,
   usage: Map<string, MemoryUsageEntry>,
   names: string[],
-  accepts: ((file: ConsolidationInputFile) => boolean) | undefined,
 ): Promise<ConsolidationInputBatch> {
   const candidates = await inspectInputFiles(
     scopeDir,
@@ -463,7 +444,6 @@ async function readInboxFiles(
     budgetBytes: INBOX_INPUT_BUDGET_BYTES,
     maxFiles: MAX_INBOX_FILES_PER_RUN,
     onOverBudget: 'stop',
-    ...(accepts ? { accepts } : {}),
   });
 }
 
@@ -546,7 +526,6 @@ async function readImportFiles(
   scopeDir: string,
   usage: Map<string, MemoryUsageEntry>,
   pending: PendingSources,
-  accepts: ((file: ConsolidationInputFile) => boolean) | undefined,
 ): Promise<ConsolidationImportInputBatch> {
   warnAboutUnusableImports(pending);
   const entries = pending.imports.map((pendingImport) => ({
@@ -581,7 +560,6 @@ async function readImportFiles(
     budgetBytes: IMPORTS_INPUT_BUDGET_BYTES,
     maxFiles: Number.POSITIVE_INFINITY,
     onOverBudget: 'stop',
-    ...(accepts ? { accepts } : {}),
   });
   return { ...selected, hashMaterials };
 }
@@ -613,51 +591,8 @@ function hashInput(input: {
   return hash.digest('hex');
 }
 
-function sha256Hex(content: string): string {
-  return createHash('sha256').update(content, 'utf8').digest('hex');
-}
-
-/**
- * A synced run may consume only the notes the cloud holds as pending: a note
- * still queued for sync, kept on this device, or an import never sent stays
- * for a later run.
- */
-function consumablePending(
-  pending: PendingSources,
-  consumable: ReadonlyMap<string, LocalMemorySyncedNote> | undefined,
-): PendingSources {
-  if (consumable === undefined) return pending;
-  return {
-    ...pending,
-    inboxFiles: pending.inboxFiles.filter((name) =>
-      consumable.has(`inbox/${name}`),
-    ),
-    imports: pending.imports.filter((pendingImport) =>
-      consumable.has(pendingImport.fileKey),
-    ),
-  };
-}
-
-/**
- * Whether a file holds the note the cloud holds pending under its key: an
- * inbox note by the ID in its content, an import by the hash of its body. A
- * file replaced after the listing was read is left for a later run.
- */
-function holdsConsumableNote(
-  consumable: ReadonlyMap<string, LocalMemorySyncedNote>,
-): (file: ConsolidationInputFile) => boolean {
-  return (file) => {
-    const note = consumable.get(file.fileKey);
-    if (note === undefined) return false;
-    return note.contentHash === null
-      ? memoryNoteId(file.content) === note.noteId
-      : sha256Hex(file.content) === note.contentHash;
-  };
-}
-
 export async function collectConsolidationInput(
   scopeDir: string,
-  options: { consumable?: ReadonlyMap<string, LocalMemorySyncedNote> } = {},
 ): Promise<ConsolidationInput> {
   if (isBotMemoryScopeDir(scopeDir)) {
     await assertBotMemoryScopePathContained(scopeDir);
@@ -679,22 +614,10 @@ export async function collectConsolidationInput(
   const { trackingSince, entries: usage } = await readUsage(scopeDir, {
     flush: false,
   });
-  const pending = consumablePending(
-    await listPendingSources(scopeDir),
-    options.consumable,
-  );
-  const accepts =
-    options.consumable === undefined
-      ? undefined
-      : holdsConsumableNote(options.consumable);
-  const inbox = await readInboxFiles(
-    scopeDir,
-    usage,
-    pending.inboxFiles,
-    accepts,
-  );
+  const pending = await listPendingSources(scopeDir);
+  const inbox = await readInboxFiles(scopeDir, usage, pending.inboxFiles);
   const inboxFiles = inbox.files;
-  const imports = await readImportFiles(scopeDir, usage, pending, accepts);
+  const imports = await readImportFiles(scopeDir, usage, pending);
   const importFiles = imports.files;
   const indexWithinLimits = isMemoryIndexWithinLimits(memoryMd);
   if (
@@ -766,10 +689,21 @@ const OBSERVED_TASK_LABELS: Record<
  * helper task. A failed call records its failure here; otherwise the shared
  * run settles the task once it knows whether the answer was used.
  */
-async function generateStructuredOutput(
-  request: MemoryConsolidationModelRequest,
-  options: RunConsolidationOptions,
-): Promise<MemoryConsolidationModelResponse> {
+export async function generateStructuredOutput<T = unknown>(
+  request: {
+    purpose: MemoryConsolidationModelRequest['purpose'];
+    systemPrompt: string;
+    userMessage: string;
+    schema: Record<string, unknown>;
+    resultValidationSchema?: Record<string, unknown>;
+    isResult: (value: unknown) => value is T;
+    onResultRejected?: (payload: unknown) => void;
+  },
+  options: RunConsolidationOptions & { signal?: AbortSignal },
+): Promise<{
+  value: T | null;
+  settle?: (outcome: 'success' | 'failure', reason?: string) => void;
+}> {
   const model = options.model;
   const taskKey = `helper:local-memory-consolidation:${options.scopeDir}:${Date.now()}`;
   startObservedHelperTask({
@@ -782,6 +716,7 @@ async function generateStructuredOutput(
   try {
     const result = await runLocalMemoryStructuredHelper({
       taskKey,
+      ...(options.signal ? { signal: options.signal } : {}),
       kind: 'local-memory-consolidation',
       label: 'Local Memory Consolidation',
       scopeDir: options.scopeDir,
@@ -923,10 +858,49 @@ async function moveFileToConsolidated(
     try {
       if (guard) await guard.move(source, destination);
       else {
-        await assertMemoryPathContained(scopeDir, consolidatedDir);
-        await assertMemoryScopeLockHeld();
-        await assertMemoryWriteAdmitted();
-        await renameMemoryEntry(scopeDir, source, destination);
+        const expectedBytes = Buffer.from(file.content, 'utf8');
+        await renameMemoryEntry(scopeDir, source, destination, {
+          beforeAttempt: async (attempt) => {
+            await assertMemoryPathContained(scopeDir, consolidatedDir);
+            await assertMemoryScopeLockHeld();
+            await assertMemoryWriteAdmitted();
+            await assertMemoryAccessContained(scopeDir, source);
+            await assertMemoryAccessContained(scopeDir, destination);
+            const currentBytes = await readMemoryFileBytes(source, scopeDir);
+            if (currentBytes === null) {
+              const missingError: NodeJS.ErrnoException = new Error(
+                `${source} no longer exists`,
+              );
+              missingError.code = 'ENOENT';
+              throw missingError;
+            }
+            if (!currentBytes.equals(expectedBytes)) {
+              const changedError: NodeJS.ErrnoException = new Error(
+                `${source} changed before archival`,
+              );
+              changedError.code = 'ECHANGED';
+              throw changedError;
+            }
+            if (attempt > 0) {
+              let destinationExists = false;
+              try {
+                await access(destination);
+                destinationExists = true;
+              } catch (error) {
+                if (!isNodeError(error, 'ENOENT')) {
+                  throw error;
+                }
+              }
+              if (destinationExists) {
+                const existsError: NodeJS.ErrnoException = new Error(
+                  `${destination} already exists`,
+                );
+                existsError.code = 'EEXIST';
+                throw existsError;
+              }
+            }
+          },
+        });
       }
       return destination;
     } catch (error) {
@@ -983,7 +957,11 @@ async function rollbackAppliedConsolidation(
       // Both names of a restored move stay inside the scope.
       await assertMemoryAccessContained(scopeDir, move.destinationPath);
       await assertMemoryAccessContained(scopeDir, move.sourcePath);
-      await renameMemoryEntry(scopeDir, move.destinationPath, move.sourcePath);
+      await moveWithoutReplacing(
+        scopeDir,
+        move.destinationPath,
+        move.sourcePath,
+      );
     } catch (error) {
       emitRollbackWarning(error);
     }
@@ -1245,155 +1223,6 @@ async function writableEditRevision(
   }
 }
 
-/**
- * The document changes a complete commit of `output` over `prior` makes: a
- * put for every new or changed document and a delete for every topic the
- * output dropped or pruned (design §12.1 step 5). Documents are compared and
- * sent as the cloud holds them, with LF line endings: what a run keeps from
- * the replica may have been saved with CRLF.
- */
-function consolidationChanges(
-  prior: LocalMemoryState,
-  output: ConsolidationOutput,
-  prunedTopics: ConsolidationInputFile[],
-): MemoryDocumentChange[] {
-  const target = consolidationTargetState(prior, output, prunedTopics);
-  const put = (path: string, content: string): MemoryDocumentChange => ({
-    op: 'put',
-    path,
-    content,
-    contentHash: sha256Hex(content),
-  });
-  const changes: MemoryDocumentChange[] = [];
-  const memoryMd = normalizeMemoryDocumentContent(output.memoryMd);
-  if (
-    prior.memoryMd === null ||
-    memoryMd !== normalizeMemoryDocumentContent(prior.memoryMd)
-  ) {
-    changes.push(put('MEMORY.md', memoryMd));
-  }
-  const priorTopics = new Map(
-    prior.topicFiles.map((topic) => [topicIdentity(topic.filename), topic]),
-  );
-  const targetIdentities = new Set<string>();
-  for (const topic of target.topicFiles) {
-    const identity = topicIdentity(topic.filename);
-    targetIdentities.add(identity);
-    // A topic keeps its identity across a change of case; the cloud
-    // replaces the version of that identity, so one put is the change.
-    const before = priorTopics.get(identity);
-    const content = normalizeMemoryDocumentContent(topic.content);
-    if (
-      before === undefined ||
-      normalizeMemoryDocumentContent(before.content) !== content ||
-      before.filename !== topic.filename
-    ) {
-      changes.push(put(`topics/${topic.filename}`, content));
-    }
-  }
-  for (const [identity, topic] of priorTopics) {
-    if (!targetIdentities.has(identity)) {
-      changes.push({ op: 'delete', path: `topics/${topic.filename}` });
-    }
-  }
-  return changes;
-}
-
-/** Whether the cloud would refuse a change as holding a secret (design §10.5). */
-function holdsSecret(change: MemoryDocumentChange): boolean {
-  return (
-    change.op === 'put' &&
-    redactMemoryContent(change.content) !== change.content
-  );
-}
-
-/** A note a synced run read, as it read it: by file key, its ID and content hash. */
-type PinnedInputs = ReadonlyMap<
-  string,
-  { noteId: string; contentHash: string }
->;
-
-/**
- * The identity of every note and import in a synced run's input, taken
- * before generation from what the prompt holds, so the commit consumes
- * exactly those notes whatever their files hold by then.
- */
-function pinInputs(
-  input: ConsolidationInput,
-  consumable: ReadonlyMap<string, LocalMemorySyncedNote>,
-): PinnedInputs {
-  const pinned = new Map<string, { noteId: string; contentHash: string }>();
-  for (const file of [...input.inboxFiles, ...input.importFiles]) {
-    const note = consumable.get(file.fileKey);
-    if (note !== undefined) {
-      pinned.set(file.fileKey, {
-        noteId: note.noteId,
-        contentHash: sha256Hex(file.content),
-      });
-    }
-  }
-  return pinned;
-}
-
-function consumedNoteIds(
-  plan: MemoryConsolidationApplyPlan,
-  pinned: PinnedInputs,
-): string[] {
-  return [...plan.consumedInboxFiles, ...plan.consumedImportFiles].flatMap(
-    (file) => {
-      const note = pinned.get(file.fileKey);
-      return note === undefined ? [] : [note.noteId];
-    },
-  );
-}
-
-/**
- * Whether a pinned input is still the note it was, pending in the cloud as
- * far as this replica knows, with the bytes the run read.
- */
-async function pinnedInputCurrent(
-  scopeDir: string,
-  fileKey: string,
-  read: { noteId: string; contentHash: string },
-  live: ReadonlyMap<string, LocalMemorySyncedNote>,
-): Promise<boolean> {
-  const note = live.get(fileKey);
-  if (note?.noteId !== read.noteId) return false;
-  if (note.contentHash !== null && note.contentHash !== read.contentHash) {
-    return false;
-  }
-  const bytes = await readMemoryFileBytes(join(scopeDir, fileKey), scopeDir);
-  return (
-    bytes !== null &&
-    createHash('sha256').update(bytes).digest('hex') === read.contentHash
-  );
-}
-
-/**
- * Prune candidates the cloud's usage also shows unused (design §15), under
- * the local rule: the cloud must have tracked uses for the whole unused
- * window, and a use on any device keeps a topic.
- */
-function unusedAcrossDevices(
-  usage: MemoryUsageAggregate,
-  candidates: ConsolidationInputFile[],
-  now: Date,
-): ConsolidationInputFile[] {
-  const trackedMs =
-    usage.trackingSince === null
-      ? 0
-      : now.getTime() - Date.parse(usage.trackingSince);
-  if (!(trackedMs >= MAX_UNUSED_DAYS * 24 * 60 * 60 * 1_000)) return [];
-  const used = new Set(
-    usage.entries
-      .filter((entry) => entry.usageCount > 0)
-      .map((entry) => memoryFileIdentity(entry.fileKey)),
-  );
-  return candidates.filter(
-    (file) => !used.has(memoryFileIdentity(file.fileKey)),
-  );
-}
-
 export async function runLocalMemoryConsolidation(
   options: RunConsolidationOptions,
 ): Promise<RunConsolidationResult> {
@@ -1416,7 +1245,7 @@ export async function runLocalMemoryConsolidation(
       }
       throw error;
     }
-    const result = await runConsolidation(options, null);
+    const result = await runConsolidation(options);
     return result.reason === BOT_MEMORY_MODEL_UNAVAILABLE_REASON
       ? { ...result, status: 'skipped' }
       : result;
@@ -1431,22 +1260,21 @@ export async function runLocalMemoryConsolidation(
     return hooks.runSyncedConsolidation(
       options.scopeDir,
       options.leaseReason ?? 'scheduled',
-      (synced) => runConsolidation(options, synced),
+      options.shouldContinue,
     );
   }
-  return runConsolidation(options, null);
+  return runConsolidation(options);
 }
 
 async function runConsolidation(
   options: RunConsolidationOptions,
-  synced: LocalMemorySyncedConsolidation | null,
 ): Promise<MemoryConsolidationResult> {
   const writeAdmission = isBotMemoryScopeDir(options.scopeDir)
     ? options.shouldContinue
     : undefined;
   const editRevision = await writableEditRevision(
     options.scopeDir,
-    synced === null,
+    true,
     writeAdmission,
   );
   if (editRevision === undefined) {
@@ -1461,72 +1289,8 @@ async function runConsolidation(
   // saves it, and a failed commit's rollback accepts only this state or the
   // one the commit was writing.
   const priorState = await readLocalMemoryState(options.scopeDir);
-  const input = await collectConsolidationInput(
-    options.scopeDir,
-    synced === null ? {} : { consumable: synced.consumable },
-  );
-  const pinned = pinInputs(
-    input,
-    synced?.consumable ?? new Map<string, LocalMemorySyncedNote>(),
-  );
-  // The local path's checks, for a commit the cloud cannot make stale: no
-  // edit through the app, no other change to the index or a topic, and every
-  // note the run read still pending here with the bytes it read.
-  const inputsCurrent =
-    (consolidation: LocalMemorySyncedConsolidation) => (): Promise<boolean> =>
-      withMemoryWriteLock(options.scopeDir, async () => {
-        if ((await memoryEditRevision(options.scopeDir)) !== editRevision) {
-          return false;
-        }
-        if (!(await localMemoryScopeHoldsState(options.scopeDir, priorState))) {
-          return false;
-        }
-        const live = await consolidation.listConsumable();
-        for (const [fileKey, read] of pinned) {
-          if (
-            !(await pinnedInputCurrent(options.scopeDir, fileKey, read, live))
-          ) {
-            return false;
-          }
-        }
-        return true;
-      });
-  const commitSynced = async (
-    consolidation: LocalMemorySyncedConsolidation,
-    plan: MemoryConsolidationApplyPlan,
-  ): Promise<boolean> => {
-    const changes = plan.writesDocuments
-      ? consolidationChanges(priorState, plan.output, plan.prunedTopics)
-      : [];
-    const consumed = consumedNoteIds(plan, pinned);
-    if (changes.length === 0 && consumed.length === 0) return true;
-    // The output is redacted, but the index line and sources a run keeps
-    // come from the replica as it is, which may hold a local edit never
-    // committed for its secret: nothing with a secret leaves the device.
-    if (changes.some(holdsSecret)) {
-      throw new Error(LOCAL_MEMORY_SYNCED_SECRET_MESSAGE);
-    }
-    const outcome = await consolidation.commit({
-      consolidation: plan.consolidation,
-      changes,
-      consumedNoteIds: consumed,
-      prunedTopicPaths: plan.writesDocuments
-        ? plan.prunedTopics.map((topic) => topic.fileKey)
-        : [],
-      model: { modelId: options.model, thinkingLevel: options.thinkingLevel },
-      inputHash: input.inputHash ?? null,
-      inputsCurrent: inputsCurrent(consolidation),
-    });
-    if (outcome === 'refused') {
-      throw new Error(LOCAL_MEMORY_SYNCED_REFUSED_MESSAGE);
-    }
-    if (outcome !== 'committed') return false;
-    const usage = await readUsage(options.scopeDir);
-    await deleteStaleUsageRows(options.scopeDir, usage.entries.keys());
-    return true;
-  };
+  const input = await collectConsolidationInput(options.scopeDir);
   const apply: MemoryConsolidationPorts['apply'] = async (plan) => {
-    if (synced !== null) return commitSynced(synced, plan);
     const applyUnderLock = async (): Promise<
       Awaited<ReturnType<MemoryConsolidationPorts['apply']>>
     > => {
@@ -1599,13 +1363,7 @@ async function runConsolidation(
     }
     return applied ?? false;
   };
-  const shouldContinue =
-    synced === null
-      ? options.shouldContinue
-      : async (): Promise<boolean> =>
-          synced.shouldContinue() &&
-          (options.shouldContinue === undefined ||
-            (await options.shouldContinue()));
+  const shouldContinue = options.shouldContinue;
   // The engine turns a model error into a `failed` result. A helper refused
   // before any spawn because its provider is signed out with no billing
   // source (CAN-7062) is rethrown after the engine returns instead, so the
@@ -1633,9 +1391,7 @@ async function runConsolidation(
         input.usageTrackingSince,
         candidates,
       );
-      return synced === null
-        ? local
-        : unusedAcrossDevices(synced.usage, local, options.now ?? new Date());
+      return local;
     },
     apply,
     warn: reportConsolidationWarning,
@@ -1651,78 +1407,5 @@ async function runConsolidation(
     ...result,
     metrics: measureMemoryConsolidation(before, before, 0),
     linkHealth: input.linkHealth,
-  };
-}
-
-/** What a merge consolidation would write, from {@link previewMemoryMerge}. */
-export interface MemoryMergePreviewResult {
-  consolidation?: MemoryConsolidationMeasurement;
-  output: ConsolidationOutput | null;
-  /** Inbox and import file keys the output consumed. */
-  consumedFileKeys: string[];
-  model: { modelId: string; thinkingLevel?: string } | null;
-  reason?: string;
-}
-
-/**
- * Runs consolidation over an input built elsewhere (the first-enable merge,
- * design §17) and returns the plan instead of applying it. Nothing is
- * written and nothing is pruned.
- *
- * `scopeTopics` is the whole document set the merge runs against, which the
- * input's own topics are only the budgeted part of: a topic left out of the
- * prompt exists without being replaceable, and the index may still link it.
- */
-export async function previewMemoryMerge(
-  input: ConsolidationInput,
-  scopeTopics: ScopeTopicInventory,
-  options: RunConsolidationOptions,
-): Promise<MemoryMergePreviewResult> {
-  const captured: { plan: MemoryConsolidationApplyPlan | null } = {
-    plan: null,
-  };
-  const result = await runMemoryConsolidation(input, {
-    model: consolidationModel(options),
-    ...(options.shouldContinue
-      ? { shouldContinue: options.shouldContinue }
-      : {}),
-    listScopeTopics: () => Promise.resolve(scopeTopics),
-    confirmPrunable: () => Promise.resolve([]),
-    apply: (next) => {
-      captured.plan = next;
-      return Promise.resolve(true);
-    },
-    warn: reportConsolidationWarning,
-    now: () => options.now ?? new Date(),
-  });
-  const applied = captured.plan;
-  if (applied === null || !applied.writesDocuments) {
-    return {
-      output: null,
-      consumedFileKeys: [],
-      model: null,
-      reason: result.reason ?? result.status,
-    };
-  }
-  return {
-    output: applied.output,
-    ...(result.metrics
-      ? {
-          consolidation: {
-            result: result.status,
-            metrics: result.metrics,
-          },
-        }
-      : {}),
-    consumedFileKeys: [
-      ...applied.consumedInboxFiles,
-      ...applied.consumedImportFiles,
-    ].map((file) => file.fileKey),
-    model: {
-      modelId: options.model,
-      ...(options.thinkingLevel === undefined
-        ? {}
-        : { thinkingLevel: options.thinkingLevel }),
-    },
   };
 }

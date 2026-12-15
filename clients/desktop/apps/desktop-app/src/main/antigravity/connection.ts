@@ -1,6 +1,19 @@
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { verifyAntigravityExecutable } from '@canopy/desktop-shared/node/antigravity/runtime-integrity';
-import { lstat } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import type { PlatformOperatingSystem } from '@canopy/core-runtime';
+import {
+  ANTIGRAVITY_RUNTIME_GRANT,
+  type WorkerAntigravityRuntimeStatus,
+} from '@canopy/protocol/canopy-core';
+import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
+import {
+  getElectronDaemonConnections,
+  getElectronDaemonFilesContext,
+} from '../canopy-runtime/electron-daemon-access';
+import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
+import { allowsAutomaticCall } from '../local-only/policy';
+import { getDataDir, isSameDataRoot } from '../lib/paths';
 import type { AntigravityRuntimeStatus } from '@canopy/desktop-shared/types/antigravity-runtime';
 import {
   getAntigravityRuntimeArtifact,
@@ -10,9 +23,7 @@ import { ANTIGRAVITY_RUNTIME_VERSION } from '@canopy/desktop-shared/node/antigra
 import { resolveAntigravityExecutable } from '@canopy/desktop-shared/node/antigravity/runtime-resolution';
 import { verifyManagedExecutable } from '@canopy/desktop-shared/node/managed-runtime/verification';
 import { getAntigravityRuntimeRootDir } from '@canopy/execution-engine/pipelines/config-paths';
-import { getAntigravityRuntimeInstaller } from './runtime-installer';
 import { readPreferencesFileDetailed } from '../lib/preferences-store';
-import { logMainProcessWarn } from '../lib/main-process-logging';
 
 /** Undefined when the local connection preference could not be read. */
 export async function readAntigravityConnectionEnabled(): Promise<
@@ -28,158 +39,163 @@ export async function isAntigravityConnectionEnabled(): Promise<boolean> {
   return (await readAntigravityConnectionEnabled()) === true;
 }
 
-const INSTALL_TIMEOUT_MS = 30 * 60_000;
 const VERIFY_TIMEOUT_MS = 60_000;
-
 type Progress = (status: AntigravityRuntimeStatus) => void;
+export const DAEMON_ANTIGRAVITY_RUNTIME_PLATFORMS: Readonly<
+  Record<PlatformOperatingSystem, boolean>
+> = {
+  darwin: true,
+  linux: true,
+  win32: true,
+};
+const lifetime = new AbortController();
 
-/** The initiating window's WebContents or the sign-in run's abort signal. */
-type OperationOwner = object;
-
-interface RunningInstall {
-  controller: AbortController;
-  /** The operation that started this install; its window owns it. */
-  origin: string;
-  /**
-   * Each operation waiting on this install, with the window that registered
-   * it. Only that window may cancel or release its operation, so another
-   * window that learns an ID can't stop the download with it.
-   */
-  operations: Map<string, OperationOwner>;
-  /** Ends a joined operation's wait without stopping the install. */
-  detachers: Map<string, (status: AntigravityRuntimeStatus) => void>;
-  listeners: Set<Progress>;
-  phase: AntigravityRuntimeStatus['phase'];
-  done: Promise<AntigravityRuntimeStatus>;
+function unavailable(): Error {
+  return new Error(
+    "The background service couldn't confirm Antigravity setup. Try again.",
+  );
 }
 
-let running: RunningInstall | undefined;
-// The file identity last verified, so repeated status reads do not rehash an
-// unchanged binary on POSIX. Windows uses the launch verifier instead.
-let verifiedStamp: string | undefined;
-
-function managedFailure(): string {
-  return `The managed Antigravity CLI ${ANTIGRAVITY_RUNTIME_VERSION} did not match its pinned sha256, so it is not used. Install it again.`;
-}
-
-/** `true` when the managed copy verifies, a reason when it fails, undefined when absent. */
-async function verifyManagedCopy(
-  executable: string,
-  executableSha256: string,
-): Promise<true | string | undefined> {
-  let stamp: string;
-  try {
-    const info = await lstat(executable);
-    if (!info.isFile()) return managedFailure();
-    stamp = JSON.stringify([
-      executable,
-      executableSha256,
-      info.ino,
-      info.size,
-      info.mtimeMs,
-      info.ctimeMs,
-    ]);
-  } catch {
-    return undefined;
-  }
-  if (hostPlatformOperatingSystem() === 'win32') {
-    try {
-      await verifyAntigravityExecutable(executable);
-      return true;
-    } catch (error) {
-      return error instanceof Error ? error.message : managedFailure();
-    }
-  }
-  if (stamp === verifiedStamp) return true;
-  try {
-    await verifyManagedExecutable(
-      executable,
-      executableSha256,
-      AbortSignal.timeout(VERIFY_TIMEOUT_MS),
-      'Antigravity',
+// The connection belongs to main. Abandon only this request's wait when
+// its window or sign-in goes away, leaving other sessions undisturbed.
+async function waitForSetup<T>(
+  task: Promise<T>,
+  signal: AbortSignal,
+  release?: (value: T) => void,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(unavailable());
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    void task.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        if (signal.aborted) release?.(value);
+        else resolve(value);
+      },
+      () => {
+        signal.removeEventListener('abort', onAbort);
+        reject(unavailable());
+      },
     );
-  } catch {
-    return managedFailure();
-  }
-  verifiedStamp = stamp;
-  return true;
+  });
 }
 
-async function readStatus(): Promise<AntigravityRuntimeStatus> {
+async function connect(): Promise<ElectronDaemonClient> {
+  try {
+    const health = getElectronDaemonHealth();
+    if (
+      !DAEMON_ANTIGRAVITY_RUNTIME_PLATFORMS[hostPlatformOperatingSystem()] ||
+      health.isLatched()
+    )
+      throw unavailable();
+    health.setConsumerEnabled('antigravity_runtime', true);
+    const context = await getElectronDaemonFilesContext();
+    if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir())))
+      throw unavailable();
+    return (
+      await getElectronDaemonConnections().get(
+        {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'electron-main:antigravity-runtime',
+          interfaceKind: 'desktop',
+          authorityId: context.authorityId,
+          grants: [ANTIGRAVITY_RUNTIME_GRANT],
+        },
+        lifetime.signal,
+      )
+    ).client;
+  } catch {
+    throw unavailable();
+  }
+}
+
+function describeFailure(
+  problem: WorkerAntigravityRuntimeStatus['problem'],
+): string | undefined {
+  switch (problem) {
+    case 'integrity':
+      return `The managed Antigravity CLI ${ANTIGRAVITY_RUNTIME_VERSION} could not be verified. Install it again.`;
+    case 'unsupported':
+      return 'The managed Antigravity CLI is available on macOS and Linux (x64 and arm64) and Windows x64.';
+    case 'disabled':
+      return "The Antigravity CLI isn't installed, and this build doesn't download it.";
+    case 'install':
+      return 'Antigravity CLI install failed. Try again.';
+    case undefined:
+      return undefined;
+  }
+}
+
+// Only desktop knows the launch environment and the local spelling of the
+// root. PATH and overrides still need the launch verifier before sign-in.
+async function project({
+  problem,
+  ...status
+}: WorkerAntigravityRuntimeStatus): Promise<AntigravityRuntimeStatus> {
+  const error = describeFailure(problem);
+  const base = {
+    ...status,
+    installed: status.managed,
+    ...(error ? { error } : {}),
+  };
+  if (status.detached || !status.supported) return base;
   const artifact = getAntigravityRuntimeArtifact();
-  const base = { supported: !!artifact, version: ANTIGRAVITY_RUNTIME_VERSION };
-  let error: string | undefined;
-  if (artifact) {
-    const executable = managedAntigravityExecutable(
-      getAntigravityRuntimeRootDir(),
-      artifact,
-    );
-    const verified = await verifyManagedCopy(
-      executable,
-      artifact.executableSha256,
-    );
-    if (verified === true)
-      return {
-        ...base,
-        installed: true,
-        managed: true,
-        executable,
-        phase: 'installed',
-      };
-    error = verified;
-  }
+  if (!artifact || artifact.version !== status.version) throw unavailable();
+  if (status.managed)
+    return {
+      ...base,
+      executable: managedAntigravityExecutable(
+        getAntigravityRuntimeRootDir(),
+        artifact,
+      ),
+    };
   try {
     const executable = await resolveAntigravityExecutable();
     if (hostPlatformOperatingSystem() === 'win32') {
       try {
         await verifyAntigravityExecutable(executable);
-      } catch (reason) {
+      } catch {
         return {
           ...base,
-          installed: false,
-          managed: false,
           phase: 'failed',
-          error: reason instanceof Error ? reason.message : managedFailure(),
+          error:
+            "Couldn't verify this Antigravity CLI. Install it again from Settings.",
         };
       }
     }
     return {
       ...base,
       installed: true,
-      managed: false,
       executable,
-      phase: 'installed',
-      ...(error ? { error } : {}),
+      phase:
+        status.phase === 'idle' || problem === 'integrity'
+          ? 'installed'
+          : status.phase,
     };
   } catch {
-    return {
-      ...base,
-      installed: false,
-      managed: false,
-      phase: error ? 'failed' : 'idle',
-      ...(error ? { error } : {}),
-    };
+    return base;
   }
 }
 
-/**
- * Which Antigravity CLI a launch would find: the managed copy when it exists
- * and its sha256 verifies, else a user copy. A managed copy that fails
- * verification is reported with the reason and never counted as installed.
- */
-export async function antigravityRuntimeStatus(): Promise<AntigravityRuntimeStatus> {
-  const pending = running;
-  const status = await readStatus();
-  if (!pending || running !== pending) return status;
-  // Mid-install, the copy being replaced says nothing about the result.
-  return {
-    supported: status.supported,
-    installed: status.installed,
-    managed: status.managed,
-    version: status.version,
-    ...(status.executable ? { executable: status.executable } : {}),
-    phase: pending.phase,
-  };
+export async function antigravityRuntimeStatus(
+  signal: AbortSignal = lifetime.signal,
+): Promise<AntigravityRuntimeStatus> {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(90_000)]);
+  const client = await waitForSetup(connect(), deadline);
+  try {
+    const status = await waitForSetup(
+      client.query(
+        'worker.agent.provider.antigravityRuntime.status',
+        {},
+        { signal: deadline },
+      ),
+      deadline,
+    );
+    return await waitForSetup(project(status), deadline);
+  } catch {
+    throw unavailable();
+  }
 }
 
 /** An explicit sign-in can repair the CLI on the computer running the login. */
@@ -189,18 +205,27 @@ export async function prepareAntigravitySignInRuntime(
   onInstall: () => void,
   onProgress: Progress = () => {},
 ): Promise<void> {
-  const status = await readStatus();
   signal.throwIfAborted();
-  if (status.managed) return;
+  const status = await antigravityRuntimeStatus(signal).catch(() => undefined);
+  signal.throwIfAborted();
+  if (status?.managed) return;
   const artifact = getAntigravityRuntimeArtifact();
   if (!artifact)
     throw new Error('Antigravity sign-in is unavailable on this computer.');
-  if (status.executable) {
+  // A failed status read must not prevent login with an existing verified
+  // launch candidate. Only the worker may repair a missing or invalid one.
+  const executable = status
+    ? status.executable
+    : await resolveAntigravityExecutable({ signal }).catch(() => undefined);
+  signal.throwIfAborted();
+  if (executable) {
     // Status reports PATH and overrides by presence. Check their bytes before
     // deciding to use one, including when this build cannot download a CLI.
     try {
+      if (!status && hostPlatformOperatingSystem() === 'win32')
+        await verifyAntigravityExecutable(executable, signal);
       await verifyManagedExecutable(
-        status.executable,
+        executable,
         artifact.executableSha256,
         AbortSignal.any([signal, AbortSignal.timeout(VERIFY_TIMEOUT_MS)]),
         'Antigravity',
@@ -210,6 +235,7 @@ export async function prepareAntigravitySignInRuntime(
       signal.throwIfAborted();
     }
   }
+  if (!status) throw unavailable();
   onInstall();
   signal.throwIfAborted();
   const cancel = (): void => {
@@ -217,13 +243,6 @@ export async function prepareAntigravitySignInRuntime(
   };
   signal.addEventListener('abort', cancel, { once: true });
   try {
-    // A replacement can arrive while the previous install is rolling back.
-    // Its settled status includes a fresh read of the managed executable.
-    while (running?.controller.signal.aborted) {
-      const settled = await running.done;
-      signal.throwIfAborted();
-      if (settled.managed) return;
-    }
     const installed = await installAntigravityRuntime(
       sessionId,
       signal,
@@ -240,201 +259,119 @@ export async function prepareAntigravitySignInRuntime(
   }
 }
 
-function emit(install: RunningInstall, status: AntigravityRuntimeStatus): void {
-  for (const listener of install.listeners) {
-    try {
-      listener(status);
-    } catch {
-      // One window's listener cannot stop another's progress.
-    }
-  }
+// Keep window identity out of the protocol. A fresh worker id prevents a late
+// cancel from reaching a subsequent install that reused a renderer id.
+interface Request {
+  owner: object;
+  setup: AbortController;
+  cancel?: () => Promise<void>;
 }
+const requests = new Map<string, Request>();
 
-async function join(
-  install: RunningInstall,
-  operationId: string,
-  owner: OperationOwner,
-  progress: Progress,
-): Promise<AntigravityRuntimeStatus> {
-  // One waiting call per operation ID: a repeat, even from the same window,
-  // would replace the first call's detach and leave it waiting after Cancel.
-  if (install.operations.has(operationId))
-    throw new Error('Antigravity operation id is already in use.');
-  install.operations.set(operationId, owner);
-  install.listeners.add(progress);
-  const detached = new Promise<AntigravityRuntimeStatus>((resolve) => {
-    install.detachers.set(operationId, resolve);
-  });
-  try {
-    return await Promise.race([install.done, detached]);
-  } finally {
-    install.listeners.delete(progress);
-    install.detachers.delete(operationId);
-  }
-}
-
-/**
- * A window that joined another window's install stops waiting on it: its
- * own call answers at once, marked `detached`, with the install's current
- * phase, and the download goes on for the window that started it.
- */
-async function detach(
-  install: RunningInstall,
-  operationId: string,
-): Promise<void> {
-  install.operations.delete(operationId);
-  const resolve = install.detachers.get(operationId);
-  if (!resolve) return;
-  resolve({
-    supported: true,
-    installed: false,
-    managed: false,
-    version: ANTIGRAVITY_RUNTIME_VERSION,
-    phase: install.phase,
-    detached: true,
-  });
-  await Promise.resolve();
-}
-
-/**
- * Downloads, verifies and installs the pinned Antigravity CLI. A second call
- * while one runs joins it: one download, one result. Resolves with the final
- * status: `installed`, `failed` with the reason, or the status before the
- * install when it was cancelled.
- */
 export async function installAntigravityRuntime(
   operationId: string,
-  owner: OperationOwner,
+  owner: object,
   progress: Progress,
 ): Promise<AntigravityRuntimeStatus> {
-  if (running) return join(running, operationId, owner, progress);
-  const installer = getAntigravityRuntimeInstaller();
-  if (!installer) {
-    const status = await readStatus();
-    return {
-      ...status,
-      phase: 'failed',
-      error:
-        'The managed Antigravity CLI is available on macOS and Linux (x64 and arm64) and Windows x64.',
-    };
-  }
-  if (running) return join(running, operationId, owner, progress);
-  const controller = new AbortController();
-  const install: RunningInstall = {
-    controller,
-    origin: operationId,
-    operations: new Map(),
-    detachers: new Map(),
-    listeners: new Set(),
-    phase: 'downloading',
-    done: runInstall(installer, controller, () => install),
-  };
-  running = install;
-  return join(install, operationId, owner, progress);
-}
-
-async function runInstall(
-  installer: NonNullable<ReturnType<typeof getAntigravityRuntimeInstaller>>,
-  controller: AbortController,
-  current: () => RunningInstall,
-): Promise<AntigravityRuntimeStatus> {
-  // Let the caller record and join this install before any progress.
-  await Promise.resolve();
-  const install = current();
-  const update = (phase: AntigravityRuntimeStatus['phase']): void => {
-    install.phase = phase;
-    emit(install, {
-      supported: true,
-      installed: false,
-      managed: false,
-      version: ANTIGRAVITY_RUNTIME_VERSION,
-      phase,
-    });
-  };
-  let final: AntigravityRuntimeStatus;
-  try {
-    update('downloading');
-    await installer.install(
-      AbortSignal.any([
-        controller.signal,
-        AbortSignal.timeout(INSTALL_TIMEOUT_MS),
-      ]),
-      (phase) => {
-        const next = phase === 'downloading' ? 'downloading' : 'verifying';
-        if (next !== install.phase) update(next);
-      },
-    );
-    final = await readStatus();
-  } catch (error) {
-    // A browser gets a fixed sentence for a raw install error (CAN-6718
-    // review S3); the raw text stays in this computer's log.
-    if (!controller.signal.aborted) {
-      logMainProcessWarn('[Antigravity] CLI install failed', {
-        error: error instanceof Error ? error.message : String(error),
-      });
+  if (requests.has(operationId))
+    throw new Error('Antigravity operation id is already in use.');
+  const request: Request = { owner, setup: new AbortController() };
+  requests.set(operationId, request);
+  const wire = { operationId: randomUUID() };
+  const emit = (status: AntigravityRuntimeStatus): void => {
+    try {
+      progress(status);
+    } catch {
+      // A closing window cannot turn a completed install into a failure.
     }
-    const status = await readStatus();
-    final = controller.signal.aborted
-      ? status
-      : {
-          ...status,
-          phase: 'failed',
-          error:
-            error instanceof Error && error.message
-              ? error.message
-              : 'Antigravity CLI install failed. Try again.',
-        };
+  };
+  try {
+    const { signal } = request.setup;
+    // A daemon left running by another build can have a different profile.
+    // Restricted desktops only query the worker, even for sign-in repair.
+    if (!allowsAutomaticCall('runtime.npm-download')) {
+      const current = await antigravityRuntimeStatus(signal);
+      return current.managed
+        ? current
+        : { ...current, phase: 'failed', error: describeFailure('disabled') };
+    }
+    const client = await waitForSetup(connect(), signal);
+    signal.throwIfAborted();
+    const stream = await waitForSetup(
+      client.openStream(
+        'worker.agent.provider.antigravityRuntime.progress',
+        wire,
+        { signal },
+      ),
+      signal,
+      (late) => late.close(),
+    );
+    const off = stream.onFrame((frame) => {
+      if (
+        !signal.aborted &&
+        frame.kind === 'item' &&
+        frame.item.operationId === wire.operationId
+      ) {
+        emit({
+          version: ANTIGRAVITY_RUNTIME_VERSION,
+          supported: true,
+          managed: false,
+          installed: false,
+          phase: frame.item.phase,
+        });
+      }
+    });
+    try {
+      signal.throwIfAborted();
+      const installing = client.instruction(
+        'worker.agent.provider.antigravityRuntime.install',
+        wire,
+      );
+      request.cancel = async (): Promise<void> => {
+        await client.instruction(
+          'worker.agent.provider.antigravityRuntime.cancel',
+          wire,
+        );
+      };
+      const result = await project(await installing);
+      if (!result.detached) emit(result);
+      return result;
+    } finally {
+      off();
+      stream.close();
+    }
+  } catch {
+    if (request.setup.signal.aborted && !request.cancel)
+      return {
+        supported: !!getAntigravityRuntimeArtifact(),
+        version: ANTIGRAVITY_RUNTIME_VERSION,
+        installed: false,
+        managed: false,
+        phase: 'idle',
+      };
+    throw unavailable();
   } finally {
-    if (running === install) running = undefined;
+    requests.delete(operationId);
   }
-  emit(install, final);
-  return final;
 }
 
-/**
- * Stops the install the given operation started, or detaches one it joined.
- * Only the window that registered the operation may.
- */
 export async function cancelAntigravityRuntimeInstall(
   operationId: string,
-  owner: OperationOwner,
+  owner: object,
 ): Promise<void> {
-  const install = running;
-  if (!install || install.operations.get(operationId) !== owner) return;
-  // Only the window that started the install stops the download; a window
-  // that joined it (a controller, under Remote Control) only detaches.
-  if (install.origin !== operationId) {
-    await detach(install, operationId);
-    return;
-  }
-  install.controller.abort();
-  await install.done.catch(() => undefined);
+  const request = requests.get(operationId);
+  if (!request || request.owner !== owner) return;
+  request.setup.abort();
+  await request.cancel?.().catch(() => undefined);
 }
 
-/**
- * A window that started or joined an install went away. Only the window that
- * started it stops the download; a window that merely joined detaches.
- */
-export async function releaseAntigravityRuntimeInstall(
-  operationId: string,
-  owner: OperationOwner,
-): Promise<void> {
-  const install = running;
-  if (!install || install.operations.get(operationId) !== owner) return;
-  // A joined window's call and progress end now, as its Cancel ends them;
-  // the download goes on for the window that started it.
-  if (install.origin !== operationId) {
-    await detach(install, operationId);
-    return;
-  }
-  install.controller.abort();
-  await install.done.catch(() => undefined);
-}
+export const releaseAntigravityRuntimeInstall = cancelAntigravityRuntimeInstall;
 
-/** App quit: stop any download in flight. */
 export async function shutdownAntigravityRuntimeInstall(): Promise<void> {
-  const install = running;
-  if (!install) return;
-  install.controller.abort();
-  await install.done.catch(() => undefined);
+  await Promise.all(
+    [...requests].map(([id, { owner }]) =>
+      cancelAntigravityRuntimeInstall(id, owner),
+    ),
+  );
+  lifetime.abort();
 }

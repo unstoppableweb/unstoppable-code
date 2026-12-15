@@ -15,11 +15,47 @@ export const RENDERER_RELAY_SURFACES: readonly RendererRelaySurface[] = [
 const ADMIN_METHODS: ReadonlySet<string> = new Set([
   'core.runtime.initialize',
   'worker.runtime.initialize',
+  // Electron main's own provider-connector read (CAN-3166 S14).
+  'core.catalog.providerConnector.list',
 ]);
 const ADMIN_PREFIXES: readonly string[] = [
   'core.client.lease.',
   // The trusted W5 record port is Electron main's own store (W6g, CAN-5498).
   'core.workspaceRecords.',
+  // Electron main's own MCP harness-install record writer and read (CAN-3166 S14).
+  'core.catalog.mcpServer.harnessInstall.',
+  // Electron main's own MCP account reads and writes under the daemon's cloud credential (CAN-9913).
+  'core.catalog.mcpAccount.',
+  // Electron main's own desktop invocable inventory cache and resolver (CAN-9911).
+  'core.catalog.invocableInventory.',
+  // Electron main's own model harness overrides writer and read (CAN-9905).
+  'core.model.harnessOverrides.',
+  // Electron main's own harness assignments and catalog facts (CAN-5092).
+  'core.model.harnessAssignments.',
+  'core.model.catalog.',
+  // Electron main's own local Ollama server (CAN-9909 P1).
+  'core.ollama.',
+  // Electron main's own Cursor connection (CAN-9909).
+  'core.cursor.connection.',
+  // Electron main's own managed OpenCode connection (CAN-9909).
+  'core.opencode.',
+  // Chat scope lifecycle serves Electron main only (CAN-9176).
+  'core.chat.scope.',
+  // Default panel layout templates and layout modes serve Electron main only (CAN-9905).
+  'core.panelLayout.',
+  // Deferred tools serve desktop agent tools through Electron main only (CAN-9909).
+  'core.agent.deferredTools.',
+  // Electron main's own Claude CLI and Codex app-server PID records (CAN-9909).
+  'core.agent.processPids.',
+  // Electron main's own plugin catalog and cache publication (CAN-9911 T03).
+  'worker.catalog.cache.',
+  // Only the desktop adapter can bind a request to its initiating window.
+  'worker.agent.provider.antigravityRuntime.',
+  // The live-share host's grant list and a viewer's reads serve Electron
+  // main's relay transport adapter only: a renderer must never name a
+  // viewer attestation (CAN-10120).
+  'core.liveShareHost.',
+  'core.liveShareTranscript.',
 ];
 
 export function isAdminMethod(method: string): boolean {
@@ -42,24 +78,37 @@ const SURFACE_NARROWING: Readonly<
     // A Bot's chats and its Workflows panel list that Bot's active monitors
     // and the person's Stop monitoring (BOTS-21, CAN-8332). A Bot's activity
     // Memory section asks which Bots main lists (CAN-8681); main refuses that
-    // read to agents and lists no Bot with Bots off in Labs.
+    // read to agents and lists no Bot with Bots off in Labs. A shared Bot's
+    // copy shows Update available, Review update, Not now and Update
+    // (CAN-9529). The flags core owns or shares are read from core, as in the
+    // main window (CAN-4181).
     query: [
       'core.bots.get',
       'core.bots.list',
       'core.bots.monitors.list',
+      'core.bots.sharedUpdates.check',
+      'core.bots.sharedUpdates.review',
+      'core.featureFlag.snapshot.get',
       'core.memory.scopes.list',
       'core.runtime.health.get',
     ],
     instruction: [
       'core.bots.monitors.stop',
+      'core.bots.sharedUpdates.apply',
+      'core.bots.sharedUpdates.dismiss',
       'core.client.capabilities.register',
       'core.client.tools.register',
       'core.client.tools.unregister',
     ],
-    stream: ['core.runtime.events'],
+    stream: ['core.featureFlag.events', 'core.runtime.events'],
   },
 };
 
+// The generated set also admits trusted main's core.config.document.update
+// (CAN-8422, q-3); it does not install a renderer handler or grant. Neither
+// RELAY_DEFINITIONS nor WEB_CORE_RELAY_DEFINITIONS exposes document operations.
+// Before adding one, review the CAN-8422 inventory and its relay grants:
+// doing so could open renderer writes to the whole preferences document.
 /** Whether `surface` may call `method` as `kind` in `mode`: generated set, minus admin, narrowed per surface. */
 export function relayAllows(
   surface: RendererRelaySurface,

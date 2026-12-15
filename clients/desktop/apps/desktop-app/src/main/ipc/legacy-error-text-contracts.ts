@@ -92,9 +92,11 @@ const plainContracts: readonly { channel: RegExp; text: RegExp }[] = [
     text: /^ScriptActionsError: .*(?:stale|definition changed)/i,
   },
   // ui-app/local-memory/MemoryPanel.tsx: size and stale-edit recovery copy.
+  // MemoryRevisionConflictError (in-process) and CanopyOperationError (daemon path)
+  // must pass through so MemoryPanel can show the stale-edit recovery UI.
   {
     channel: /^local-memory:(?:update|delete)-(?:item|file)$/,
-    text: /^(?:LocalMemory[A-Za-z]*Error: .*(?:too large to sync|conflict|changed|revision)|Error: Memory changed since you opened it\.)/i,
+    text: /^(?:LocalMemory[A-Za-z]*Error: .*(?:too large to sync|conflict|changed|revision)|(?:MemoryRevisionConflictError|CanopyOperationError|Error): Memory changed since you opened it\.)/i,
   },
   // protocol/remote-control/shell/repository-clone.ts: fixed saved-decision recovery copy.
   {

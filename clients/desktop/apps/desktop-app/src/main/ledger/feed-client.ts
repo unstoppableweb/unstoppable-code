@@ -8,7 +8,6 @@ import {
   LedgerMirrorSearchRequestV2Schema,
   LedgerMirrorSearchResponseV2Schema,
   type LedgerMirrorEntryResponseV2,
-  type LedgerMirrorSearchRequestV2,
   type LedgerMirrorSearchResponseV2,
 } from '@canopy/protocol/ledger-sync';
 import {
@@ -18,6 +17,17 @@ import {
   type CanopyCloudAuthenticatedRequestInit,
   type CanopyCloudCredentialContext,
 } from '../canopy-cloud/client';
+import type {
+  LedgerMirrorReader,
+  LedgerMirrorReadFailure,
+  LedgerMirrorReadResult,
+} from '@canopy/core-runtime/node/ledger/mirror-contracts';
+
+export type {
+  LedgerMirrorReader,
+  LedgerMirrorReadFailure,
+  LedgerMirrorReadResult,
+};
 
 /*
  * The mirror's read API as the Feed calls it (phase 14, LD03), through the
@@ -41,36 +51,6 @@ const MIRROR_READ_HEADERS: Readonly<Record<string, string>> = {
   // them ignores the header.
   [LEDGER_MIRROR_CAPABILITIES_HEADER]: LEDGER_MIRROR_OPERATIONS_CAPABILITY,
 };
-
-/** Why a read did not succeed, as what the Feed does about it. */
-export type LedgerMirrorReadFailure =
-  /** The cloud could not be reached, or failed: show this device's work. */
-  | 'unavailable'
-  /** The search's cursor expired or its snapshot changed: search again. */
-  | 'expired'
-  /** The entry is not in the mirror, or the account may not read it. */
-  | 'not_found'
-  /** The read's account is no longer the one signed in: nothing was sent. */
-  | 'account_changed';
-
-export type LedgerMirrorReadResult<Value> =
-  | { readonly ok: true; readonly value: Value }
-  | { readonly ok: false; readonly failure: LedgerMirrorReadFailure };
-
-/** Each call reads as `accountId`, and can be cancelled with `signal`. */
-export interface LedgerMirrorReader {
-  search(
-    request: LedgerMirrorSearchRequestV2,
-    accountId: string,
-    signal?: AbortSignal,
-  ): Promise<LedgerMirrorReadResult<LedgerMirrorSearchResponseV2>>;
-  getEntry(
-    entryId: string,
-    options: { readonly beforeRevision?: number },
-    accountId: string,
-    signal?: AbortSignal,
-  ): Promise<LedgerMirrorReadResult<LedgerMirrorEntryResponseV2>>;
-}
 
 /** A search is a page the person waits for. */
 const SEARCH_TIMEOUT_MS = 15_000;

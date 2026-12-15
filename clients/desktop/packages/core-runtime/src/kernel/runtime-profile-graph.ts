@@ -163,6 +163,17 @@ export interface CreateRuntimeProfileGraphOptions {
    * instruction.
    */
   instructionGuard?: RuntimeInstructionGuard;
+  /** Narrow validated query inputs using the interface caller before the
+   * worker binding replaces that caller with the owning core. */
+  prepareWorkerQuery?: Readonly<
+    Record<string, (params: unknown, context: CanopyHandlerContext) => unknown>
+  >;
+  /**
+   * Queries whose cancel or deadline is answered only once their handler has
+   * settled (CAN-9912), on the core and worker dispatchers alike. The core's
+   * forwarder of each waits for the worker's own reply before rejecting.
+   */
+  drainedQueries?: ReadonlySet<string>;
   /**
    * Runs on the core before every forwarded worker stream opens on a bundled
    * or supervised worker, as `instructionGuard` does for instructions
@@ -295,6 +306,8 @@ function withExecutorReceipts(
 export interface SupervisedWorkerModule {
   readonly name: string;
   readonly definitions: RuntimeModuleDefinitions;
+  /** The revisions the worker serves above version 1, for the core's manifest. */
+  readonly schemaRevisions?: Readonly<Record<string, number>>;
 }
 
 interface ComposedModules {
@@ -425,6 +438,7 @@ function createWorkerRuntime(
       instructions: withExecutorReceipts(receipts, handlers.instructions),
     },
     shutdownTimeoutMs,
+    ...(options.drainedQueries && { drainOnAbort: options.drainedQueries }),
   });
   const phase = (
     id: ShutdownPhase['id'],
@@ -463,13 +477,34 @@ function createWorkerRuntime(
  * admitted instruction may return a release, called once the worker itself
  * has settled it, so the guard knows which admitted instructions are still
  * running. A cancel or deadline that rejects the call early does not release
- * it; the worker's own settlement, or the binding's stop, does.
+ * it; the worker's own settlement, or the binding's stop, does. A release
+ * may carry `within`, which the instruction is then forwarded inside, so the
+ * guard can see a nested request it admitted.
  */
+export type RuntimeInstructionGuardRelease = (() => void) & {
+  readonly within?: <T>(run: () => T) => T;
+  /**
+   * Release only once the worker's handler settles: the forwarded call
+   * carries no deadline or cancel to the worker (CAN-9221).
+   */
+  readonly awaitHandler?: boolean;
+  /**
+   * Optional core-side result resolver run once the worker accepts the call
+   * (CAN-9912: lets `worker.git.action.cancel` resolve against the core's
+   * repository-chain cancellation registry using the interface caller's
+   * principal after the worker validates caller and scope selection).
+   */
+  readonly resolveResult?: (workerResult: unknown) => unknown;
+};
+
 export type RuntimeInstructionGuard = (
   operation: string,
   params: unknown,
   context: CanopyHandlerContext,
-) => void | (() => void) | Promise<void | (() => void)>;
+) =>
+  | void
+  | RuntimeInstructionGuardRelease
+  | Promise<void | RuntimeInstructionGuardRelease>;
 
 function guardedInstructions(
   instructions: RuntimeModuleHandlers['instructions'],
@@ -483,13 +518,19 @@ function guardedInstructions(
         const release = await guard(operation, params, context);
         if (!release) return forward(params, context);
         const worker: { settled?: Promise<void> } = {};
+        const within: <T>(run: () => T) => T =
+          release.within ?? ((run) => run());
         try {
-          return await forward(params, {
-            ...context,
-            workerSettlement: (settled) => {
-              worker.settled = settled;
-            },
-          });
+          const result = await within(() =>
+            forward(params, {
+              ...context,
+              workerSettlement: (settled) => {
+                worker.settled = settled;
+              },
+              ...(release.awaitHandler && { holdWorkerReply: true }),
+            }),
+          );
+          return release.resolveResult ? release.resolveResult(result) : result;
         } finally {
           // Never sent, so nothing runs: release now.
           if (worker.settled) void worker.settled.then(release);
@@ -563,11 +604,41 @@ function scopedForwarders(
     peerScopedIdempotency,
   );
   const streams = guardedStreams(forwarders.streams, options.streamGuard);
+  const queries = { ...forwarders.queries };
+  for (const [name, prepare] of Object.entries(
+    options.prepareWorkerQuery ?? {},
+  )) {
+    const forward = queries[name];
+    if (!forward) throw new Error(`Missing worker query ${name}`);
+    queries[name] = (params, context): unknown =>
+      forward(prepare(params, context), context);
+  }
+  for (const name of options.drainedQueries ?? []) {
+    const forward = queries[name];
+    if (!forward) continue;
+    // A cancel or deadline rejects the forward at once; the worker's reply,
+    // sent only after its handler settles, or the binding's stop ends it.
+    queries[name] = async (params, context): Promise<unknown> => {
+      let settled: Promise<void> | undefined;
+      try {
+        return await forward(params, {
+          ...context,
+          workerSettlement: (worker) => {
+            settled = worker;
+          },
+        });
+      } catch (error) {
+        await settled;
+        throw error;
+      }
+    };
+  }
   // Dispatch tags are scoped on every forward, whether or not this graph
   // answers receipt lookups: the worker refuses a tag the core did not scope.
   if (!options.operationReceipts)
     return {
       ...forwarders,
+      queries,
       instructions: guardedInstructions(
         scopeForwardedDispatchTags(instructions),
         options.instructionGuard,
@@ -577,7 +648,7 @@ function scopedForwarders(
   return {
     ...forwarders,
     streams,
-    queries: routeOperationReceiptLookups(forwarders.queries, {
+    queries: routeOperationReceiptLookups(queries, {
       instructions: receipts.instructions,
       peerScopedIdempotency,
       state: receipts.state,
@@ -654,6 +725,7 @@ function bindBundledWorker(
       instructions: withExecutorReceipts(receipts, handlers.instructions),
     },
     shutdownTimeoutMs: options.shutdownTimeoutMs,
+    ...(options.drainedQueries && { drainOnAbort: options.drainedQueries }),
   });
   const binding = createInProcessWorkerBinding({
     dispatcher: worker,
@@ -704,16 +776,19 @@ function supervisedModules(
         return [name, route];
       }),
     );
-  return supervisedWorker.modules.map(({ name, definitions }) => ({
-    name,
-    plane: 'worker',
-    definitions,
-    handlers: {
-      queries: routes(forwarders.queries, definitions.queries),
-      instructions: routes(forwarders.instructions, definitions.instructions),
-      streams: routes(forwarders.streams, definitions.streams),
-    },
-  }));
+  return supervisedWorker.modules.map(
+    ({ name, definitions, schemaRevisions }) => ({
+      name,
+      plane: 'worker',
+      definitions,
+      ...(schemaRevisions && { schemaRevisions }),
+      handlers: {
+        queries: routes(forwarders.queries, definitions.queries),
+        instructions: routes(forwarders.instructions, definitions.instructions),
+        streams: routes(forwarders.streams, definitions.streams),
+      },
+    }),
+  );
 }
 
 /** What a core needs to serve a worker graph's dispatcher across a binding. */
@@ -789,6 +864,7 @@ export function createRuntimeProfileGraph(
           streams: { ...core.streams, ...bound.streams, ...runtime.streams },
         },
         shutdownTimeoutMs,
+        ...(options.drainedQueries && { drainOnAbort: options.drainedQueries }),
       });
       if (worker === null) return bundle;
       const drain = bundle.drainInstructions.bind(bundle);

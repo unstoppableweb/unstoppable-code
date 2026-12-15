@@ -194,6 +194,11 @@ export interface IpcCanopyClientPorts {
    */
   readonly botsArchiveSupport?: () => 'supported' | 'unsupported' | 'unknown';
   /**
+   * Whether the computer's open session lists the organization's suggested
+   * Bots (`features.suggestedBots`, CAN-9877), read at call time.
+   */
+  readonly suggestedBotsSupported?: () => boolean;
+  /**
    * Whether the computer's open session announced the archive schedule
    * impact read (`features.archiveScheduleImpact`), read at call time. With
    * the port, the client serves `archiveScheduleImpact`; without it, the
@@ -224,6 +229,11 @@ export interface IpcCanopyClientPorts {
    * guard (`features.planApprovalRevision`, CAN-9483), read at call time.
    */
   readonly planApprovalRevisionSupported?: () => boolean;
+  /**
+   * Whether the computer's open session reads a file by its root and path
+   * alone (`features.rootRelativeFiles`, CAN-8398), read at call time.
+   */
+  readonly rootRelativeFilesSupported?: () => boolean;
   /**
    * Whether the computer's open session announced voice calls
    * (`features.voiceCall`, CAN-8620), read at call time. With the port and

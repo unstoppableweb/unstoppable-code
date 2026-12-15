@@ -10,6 +10,7 @@ import type {
   AgentSecretToolHost,
 } from './secret-tool-host';
 import { writeSecretsFile } from './write-secrets-file';
+import { agentSessionRuntime } from '@canopy/core-runtime/node/agent/session';
 
 /**
  * The RunWithSecrets and WriteSecretsFile members of a chat's injected-tool
@@ -31,11 +32,9 @@ export function agentSecretUseTools(host: AgentSecretToolHost): {
     stopTurn:
       host.stopTurn ??
       ((): void => {
-        // Loaded on use: the session manager imports the provider sessions,
-        // which import this module.
-        void import('../agents/session-manager')
-          .then(({ cancelCurrentChatTurn }) =>
-            cancelCurrentChatTurn(
+        void Promise.resolve()
+          .then(() =>
+            agentSessionRuntime().cancelCurrentChatTurn(
               host.scope.projectId,
               host.scope.worktreeId,
               host.scope.chatId,

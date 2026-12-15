@@ -13,9 +13,12 @@ import {
   W5_RECORD_PORT_GRANTS,
   W5_RECORD_PORT_OPERATIONS,
 } from '@canopy/core-runtime/node/w5/record-port';
+import { createW5HostedMetadataModule } from '@canopy/core-runtime/node/w5/workspace-metadata/module';
+import { CORE_WORKSPACE_METADATA_COMMAND_DEFINITIONS } from '@canopy/core-runtime/node/workspace/metadata-commands';
 import { createCanopyFramedConnection } from '@canopy/core-transport';
 import type { CanopyFramedConnection } from '@canopy/core-transport/types';
 import {
+  CORE_WORKSPACE_METADATA_GRANTS,
   CORE_WORKSPACE_RECORDS_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_RECORDS_QUERY_DEFINITIONS,
   type CanopyCallerDescriptor,
@@ -37,6 +40,16 @@ export const W5_RECORD_TEST_AUTH = {
 export type W5RecordPortClient = CanopyClient<
   typeof CORE_WORKSPACE_RECORDS_QUERY_DEFINITIONS,
   typeof CORE_WORKSPACE_RECORDS_INSTRUCTION_DEFINITIONS,
+  Record<never, never>
+>;
+
+/**
+ * The daemon's hosted `core.workspace.*` metadata client (CAN-9912 C1), as
+ * main's own session reaches it.
+ */
+export type W5HostedMetadataClient = CanopyClient<
+  Record<never, never>,
+  typeof CORE_WORKSPACE_METADATA_COMMAND_DEFINITIONS,
   Record<never, never>
 >;
 
@@ -70,6 +83,11 @@ export interface W5DaemonRecordHarness {
   /** A new routed client, as another peer of the same daemon. */
   connect(clientInstanceId?: string): Promise<W5RecordPortClient>;
   /**
+   * Main's session on the hosted metadata module; only when the harness
+   * was started with `hostedMetadata` (CAN-9912 C1).
+   */
+  connectMetadata(): Promise<W5HostedMetadataClient>;
+  /**
    * A framed connection served as the daemon serves an interface peer: it may
    * take a client lease, and the record port answers only while it holds one.
    */
@@ -93,22 +111,36 @@ export async function startW5DaemonRecordHarness(options: {
   readonly portFor?: (caller: CanopyCallerDescriptor) => W5CommitLogHostPort;
   /** False: a reached daemon that serves no W5 records (CAN-5542 Q2). */
   readonly serveRecordPort?: boolean;
+  /**
+   * Also host the daemon's `core.workspace.*` metadata commands over `host`,
+   * the only decider of `core.workspace.update` and `.reorder` (CAN-9912 C1).
+   */
+  readonly hostedMetadata?: boolean;
 }): Promise<W5DaemonRecordHarness> {
   const { host, portFor } = options;
   const runtime = createRuntimeProfileGraph({
     profile: 'core',
     identity: { runtimeId: 'w6g-test', hostId: 'local', authorityId: 'w6g' },
-    modules:
-      host && options.serveRecordPort !== false
+    modules: [
+      ...(host && options.serveRecordPort !== false
         ? [createW5RecordPortModule({ host, ...(portFor && { portFor }) })]
-        : [],
+        : []),
+      ...(host && options.hostedMetadata === true
+        ? [
+            createW5HostedMetadataModule({
+              host,
+              pathFlavor: process.platform === 'win32' ? 'win32' : 'posix',
+            }),
+          ]
+        : []),
+    ],
     // As the daemon resolves every control-plane connection.
     principalFor: () => 'interface',
     phaseDeadlineMs: 5_000,
   });
   await runtime.start();
   const sessions: { close(): Promise<void> }[] = [];
-  const clients: W5RecordPortClient[] = [];
+  const clients: { close(): Promise<void> }[] = [];
   const servers: Server[] = [];
   const open = async (
     caller: CanopyCallerDescriptor,
@@ -151,6 +183,27 @@ export async function startW5DaemonRecordHarness(options: {
         definitions: {
           queries: CORE_WORKSPACE_RECORDS_QUERY_DEFINITIONS,
           instructions: CORE_WORKSPACE_RECORDS_INSTRUCTION_DEFINITIONS,
+          streams: {},
+        },
+      });
+      clients.push(client);
+      return client;
+    },
+    async connectMetadata(): Promise<W5HostedMetadataClient> {
+      const connection = await open({
+        principalId: 'local-user',
+        clientInstanceId: 'electron-main',
+        authorityId: 'w6g',
+        interfaceKind: 'desktop',
+        grants: ['core.runtime.read', CORE_WORKSPACE_METADATA_GRANTS.write],
+      });
+      const client = await createCanopyClient({
+        connection,
+        clientName: 'w6g-test',
+        clientVersion: '1',
+        definitions: {
+          queries: {},
+          instructions: CORE_WORKSPACE_METADATA_COMMAND_DEFINITIONS,
           streams: {},
         },
       });

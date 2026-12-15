@@ -1,11 +1,10 @@
 import { readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
-import { normalizeScriptInputMap } from '@canopy/desktop-shared/scripts';
+import { toScriptOverrides as coreToScriptOverrides } from '@canopy/core-runtime/node/worktree/worktree-effective';
 import { BRAND } from '@canopy/brand/current';
 import type {
   ScriptDefinition,
   ScriptOverrides,
-  ScriptValue,
 } from '@canopy/desktop-shared/scripts';
 import type {
   CanopyJsonFile,
@@ -41,7 +40,7 @@ import {
   readWorkspaceRepoLayerContext,
 } from './source-layer-resolution';
 import { isMissingFileError } from './fs-utils';
-import { getBaselineReadPath } from './repo-shadow';
+import { getBaselineReadPath } from './workspace-reference-repo';
 import { readWorkspaceConfig } from './workspace-persistence';
 
 /*
@@ -150,24 +149,7 @@ export function getResolvedScriptTimeoutSeconds(
 export function toScriptOverrides(
   resolved: ResolvedScriptMap,
 ): ScriptOverrides | undefined {
-  const overrides: Record<string, ScriptValue | undefined> = {};
-
-  for (const [name, field] of Object.entries(resolved)) {
-    if (!field) {
-      continue;
-    }
-    if (field.definition) {
-      overrides[name] = field.definition;
-    } else if (
-      field.source === 'local-disabled' ||
-      field.source === 'workspace-manifest-disabled' ||
-      field.source === 'workspace-hook-disabled'
-    ) {
-      overrides[name] = null;
-    }
-  }
-
-  return normalizeScriptInputMap(overrides);
+  return coreToScriptOverrides(resolved);
 }
 
 // ---------------------------------------------------------------------------

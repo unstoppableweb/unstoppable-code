@@ -10,7 +10,7 @@ import {
   BackgroundServiceNotice,
   type BackgroundServiceNoticeProps,
 } from './BackgroundServiceNotice';
-import { NoticeButton } from '../primitives/Notice';
+import { Button } from '../primitives/Button';
 import { ToastCardNotice } from '../primitives/ToastNotice';
 
 export interface W5RecoveryNoticeProps {
@@ -108,24 +108,28 @@ function BlockedChangesNotice({
         archiveRecovery || (canRecover && cold?.canRecover && onRecover) ? (
           <>
             {archiveRecovery ? (
-              <NoticeButton
+              <Button
+                size="sm"
                 onClick={archiveRecovery.onReview}
                 data-testid="worktree-live-recovery-notice"
               >
                 {archiveRecovery.cleanupOnly && !archiveRecovery.readOnly
                   ? 'Open archive cleanup'
                   : 'Review archive recovery'}
-              </NoticeButton>
+              </Button>
             ) : null}
             {canRecover && cold?.canRecover && onRecover ? (
-              <NoticeButton
-                busy={busy}
-                busyLabel="Preparing recovery…"
+              <Button
+                size="sm"
+                loading={busy}
+                loadingLabel="Preparing recovery…"
+                loadingSpinnerOnly
+                busyAppearance="preserved"
                 onClick={onRecover}
                 data-testid="w5-recovery-start"
               >
                 Restart for recovery
-              </NoticeButton>
+              </Button>
             ) : null}
           </>
         ) : undefined

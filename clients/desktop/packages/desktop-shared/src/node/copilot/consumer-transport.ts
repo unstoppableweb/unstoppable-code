@@ -452,6 +452,9 @@ export function createCopilotConsumerHandle(options: {
           return { kind: 'notice', accepted: true };
       }
     }
+    // The fresh-create retry runs after the finally below, so this attempt's
+    // channel, renewal and policy projection are torn down before it starts.
+    let retry: CopilotTurnRequest | undefined;
     try {
       if (request || options.launch)
         policyKey = await options.port.projectPolicy(request, options.launch);
@@ -595,15 +598,17 @@ export function createCopilotConsumerHandle(options: {
         request?.onSessionUnavailable &&
         request.sessionId &&
         open
-      )
-        return run('turn', signal, {
+      ) {
+        retry = {
           ...request,
           sessionId: undefined,
           onSessionUnavailable: undefined,
-        });
-      signal.throwIfAborted();
-      options.signal.throwIfAborted();
-      throw failed(refusal);
+        };
+      } else {
+        signal.throwIfAborted();
+        options.signal.throwIfAborted();
+        throw failed(refusal);
+      }
     } finally {
       open = false;
       clearTimeout(renewalTimer);
@@ -614,6 +619,8 @@ export function createCopilotConsumerHandle(options: {
       if (channel) channels.delete(channel);
       if (policyKey) options.port.releasePolicy(policyKey);
     }
+    if (!retry) throw failed(refusal);
+    return run('turn', signal, retry);
   }
   const handle: CopilotRecipientHandle = {
     account: options.account,

@@ -1,5 +1,14 @@
+import { mkdtempSync, realpathSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { writeJson } from './fsHelpers.mjs';
+
+// The approval route checks the launch data directory against the daemon's
+// canonical root. On macOS CI, /tmp aliases /private/tmp. Use the physical
+// path for both seeding and launch so Ask tests also exercise a real lookup.
+export function createApprovalTestDataDir(prefix) {
+  return realpathSync(mkdtempSync(path.join(os.tmpdir(), prefix)));
+}
 
 /**
  * Harness primitive — seed a workspace's persisted tool-approval rules file.

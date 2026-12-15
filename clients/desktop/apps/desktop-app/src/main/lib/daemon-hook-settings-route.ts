@@ -1,10 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { CanopyClientError } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import {
-  CanopyOperationError,
-  type PlatformOperatingSystem,
-} from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { type PlatformOperatingSystem } from '@canopy/core-runtime';
 import {
   ScriptHookSettingsRefusedError,
   type ScriptHookSettingsRefusal,
@@ -39,16 +37,20 @@ import { isWritableScope } from './read-only-scope';
  * admission-to-queue gap.
  */
 
-/** Which hosts send hook saves to the daemon. Windows stays in process. */
+/** Which hosts send hook saves to the daemon. */
 export const DAEMON_HOOK_SETTINGS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
   darwin: true,
   linux: true,
-  win32: false,
+  // CAN-9905: Windows main is the proven peer of the daemon it spawned
+  // (CAN-5771 D19, #13001); an attached desktop is no peer and falls back pre-send.
+  win32: true,
 };
 
 const HOOKS_UPDATE = 'core.workspace.hooks.update';
+/** Offered only to the launching desktop's proven peer (core.worktree.write). */
+const PEER_ONLY_OPERATION = 'core.worktree.hooks.setPaused';
 
 /** The settings refusals a routed save answers as the in-process boundary does. */
 const SETTINGS_REFUSALS: readonly ScriptHookSettingsRefusal[] = [
@@ -124,9 +126,9 @@ function mayHaveCompleted(idempotencyKey: string): CanopyOperationError {
 /**
  * A settings refusal, typed as the in-process boundary types it. The command
  * raises these before its decision, so nothing was written, whatever retry
- * the wire suggests.
+ * the wire suggests. The script settings route shares it.
  */
-function settingsRefusal(
+export function settingsRefusal(
   payload: CanopyErrorPayload,
 ): ScriptHookSettingsRefusedError | undefined {
   const details = payload.details;
@@ -169,8 +171,15 @@ export function createDaemonHookSettingsRoute(
         options.onFallback?.(reason);
         return false;
       }
-      // A daemon that grants this peer no hook save advertises none.
-      if (!client.manifest.has('operations', HOOKS_UPDATE)) return false;
+      // The hook save is offered to any workspace writer; its peer marker is
+      // checked only after the send. The hook pause, from the same W5 host,
+      // is offered to the proven peer alone, so without it this session is
+      // no peer (an attached desktop, as on a Windows reopen): keep it here.
+      if (
+        !client.manifest.has('operations', HOOKS_UPDATE) ||
+        !client.manifest.has('operations', PEER_ONLY_OPERATION)
+      )
+        return false;
       const sent: CoreWorkspaceHooksUpdateParams = setsHooks(params)
         ? {
             ...params,

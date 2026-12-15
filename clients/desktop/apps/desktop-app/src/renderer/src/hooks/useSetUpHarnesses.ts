@@ -1,8 +1,10 @@
-import { useCallback, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import type { HarnessCompatibilityHarness } from '@canopy/protocol/plugins';
 import { MCP_INSTALL_HARNESSES } from '@canopy/protocol/mcp-servers';
 import { useProviderAvailability } from './useProviderAvailability';
 import { useCursorChatAvailable } from './useCursorChatAvailable';
+import { invalidateClaudeAuthStatusCache } from './useClaudeAuthStatus';
+import { invalidateCodexAuthStatusCache } from './useCodexAuthStatus';
 import {
   useAccountProxyStatus,
   useAccountProxyStore,
@@ -85,6 +87,68 @@ const DISCOVERY_PENDING_HARNESSES: readonly ('claude' | 'codex')[] = [
   'claude',
   'codex',
 ];
+
+/**
+ * The harnesses the renderer reads as definitely not set up (CAN-9849):
+ * Claude Code or Codex whose sign-in, credits and proxy reads answered and
+ * found none. Cursor, Copilot and OpenCode read not set up while loading or
+ * after a failed probe, and main confirms them itself, so they never count.
+ */
+export function conclusivelyNotSetUp(
+  harnesses: readonly HarnessCompatibilityHarness[],
+  pending: readonly HarnessCompatibilityHarness[],
+): HarnessCompatibilityHarness[] {
+  return DISCOVERY_PENDING_HARNESSES.filter(
+    (harness) => !harnesses.includes(harness) && !pending.includes(harness),
+  );
+}
+
+/** The shortest gap between two focus re-checks of the sign-ins. */
+const FOCUS_RECHECK_INTERVAL_MS = 10_000;
+
+/**
+ * {@link conclusivelyNotSetUp} for a page that hides Add on it (CAN-9849).
+ * The window regaining focus re-checks the Claude Code and Codex sign-ins
+ * read not set up, through the same cache invalidation a sign-in uses, so a
+ * sign-in made outside the app brings Add back. While that re-check runs, a
+ * harness keeps its last answer instead of flashing Add.
+ */
+export function useHarnessesNotSetUp(
+  enabled: boolean,
+): readonly HarnessCompatibilityHarness[] {
+  const setUp = useSetUpHarnesses(enabled);
+  const previous = useRef<readonly HarnessCompatibilityHarness[]>([]);
+  const notSetUp = useMemo(
+    (): readonly HarnessCompatibilityHarness[] =>
+      // Off reads nothing, so nothing is known not set up.
+      enabled
+        ? DISCOVERY_PENDING_HARNESSES.filter(
+            (harness) =>
+              !setUp.harnesses.includes(harness) &&
+              (!setUp.pending.includes(harness) ||
+                previous.current.includes(harness)),
+          )
+        : [],
+    [enabled, setUp],
+  );
+  previous.current = notSetUp;
+  useEffect(() => {
+    if (!enabled) return undefined;
+    let lastCheckMs = -Infinity;
+    const onFocus = (): void => {
+      // Each re-check runs the sign-in probe; switching windows quickly
+      // asks for one at most every few seconds.
+      if (Date.now() - lastCheckMs < FOCUS_RECHECK_INTERVAL_MS) return;
+      lastCheckMs = Date.now();
+      if (previous.current.includes('claude'))
+        invalidateClaudeAuthStatusCache();
+      if (previous.current.includes('codex')) invalidateCodexAuthStatusCache();
+    };
+    window.addEventListener('focus', onFocus);
+    return (): void => window.removeEventListener('focus', onFocus);
+  }, [enabled]);
+  return notSetUp;
+}
 
 export interface SettledSetUpHarnesses {
   readonly harnesses: HarnessCompatibilityHarness[];

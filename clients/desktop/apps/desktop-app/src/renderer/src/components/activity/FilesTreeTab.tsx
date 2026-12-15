@@ -1175,7 +1175,7 @@ export function FilesTreeTab({
 }: FilesTreeTabProps): JSX.Element {
   const panelHostVisible = usePanelHostState().visible !== false;
   const effectiveVisible = isVisible && panelHostVisible;
-  // Read-only scopes (a shared-container recipient) browse and open files but
+  // Read-only scopes browse and open files but
   // never rename, delete, move, paste, or open the mutate context menu.
   const readOnly = useWorkspaceIsReadOnly();
   // A cloud chat's sandbox files can't be handed to the OS, watched, copied

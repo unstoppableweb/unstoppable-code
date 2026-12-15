@@ -1,6 +1,6 @@
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { utilityProcess, type UtilityProcess } from 'electron';
+import { forkHelperProcess, type HelperProcess } from '../lib/helper-process';
 import type {
   CodexPluginMaterializationPlugin,
   CodexPluginMaterializationRequest,
@@ -15,7 +15,7 @@ export const DEFAULT_CODEX_PLUGIN_MATERIALIZATION_TIMEOUT_MS = 20_000;
 const SHUTDOWN_WAIT_MS = 2_000;
 
 interface PendingMaterialization {
-  child: UtilityProcess;
+  child: HelperProcess;
   timeout: ReturnType<typeof setTimeout>;
   resolve: (result: CodexPluginMaterializationResult) => void;
   reject: (error: Error) => void;
@@ -30,7 +30,7 @@ export class CodexPluginMaterializationTimeoutError extends Error {
   }
 }
 
-let worker: UtilityProcess | null = null;
+let worker: HelperProcess | null = null;
 let terminatingWorker: Promise<void> | null = null;
 let shuttingDown = false;
 const pending = new Map<string, PendingMaterialization>();
@@ -50,7 +50,7 @@ function isResponse(
   );
 }
 
-function rejectWorkerPending(child: UtilityProcess, error: Error): void {
+function rejectWorkerPending(child: HelperProcess, error: Error): void {
   for (const [requestId, request] of Array.from(pending.entries())) {
     if (request.child !== child) continue;
     pending.delete(requestId);
@@ -59,7 +59,7 @@ function rejectWorkerPending(child: UtilityProcess, error: Error): void {
   }
 }
 
-function handleMessage(source: UtilityProcess, message: unknown): void {
+function handleMessage(source: HelperProcess, message: unknown): void {
   const payload = isResponse(message)
     ? message
     : isRecord(message) && 'data' in message
@@ -77,7 +77,7 @@ function handleMessage(source: UtilityProcess, message: unknown): void {
   }
 }
 
-function terminateWorker(child: UtilityProcess): Promise<void> {
+function terminateWorker(child: HelperProcess): Promise<void> {
   if (terminatingWorker) {
     return terminatingWorker;
   }
@@ -94,7 +94,7 @@ function terminateWorker(child: UtilityProcess): Promise<void> {
   return termination;
 }
 
-async function ensureWorker(): Promise<UtilityProcess> {
+async function ensureWorker(): Promise<HelperProcess> {
   if (shuttingDown) {
     throw new Error('Codex plugin materialization worker is shutting down.');
   }
@@ -105,7 +105,7 @@ async function ensureWorker(): Promise<UtilityProcess> {
     throw new Error('Codex plugin materialization worker is shutting down.');
   }
   if (worker) return worker;
-  const child = utilityProcess.fork(
+  const child = forkHelperProcess(
     path.join(__dirname, WORKER_ENTRY_FILENAME),
     [],
     { serviceName: WORKER_SERVICE_NAME },

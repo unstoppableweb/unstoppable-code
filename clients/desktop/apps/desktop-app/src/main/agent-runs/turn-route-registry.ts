@@ -1,4 +1,4 @@
-import type { ChatTurnRootAcceptanceResult } from '../agents/session-event-router';
+import type { ChatTurnRootAcceptanceResult } from '@canopy/core-runtime/node/agent/session';
 import type { WorkerAgentTurnOutcome } from '@canopy/protocol/canopy-core';
 import type { TurnRouteLifecyclePort } from './turn-serving-ports';
 
@@ -9,6 +9,8 @@ export interface ServedRunRouteState {
   ): Promise<ChatTurnRootAcceptanceResult>;
   drainEventsBeforeRemoval(): Promise<void>;
   onRemoved(): void;
+  /** The run moved to a new session before its send (CAN-9961). */
+  sessionReplaced?(): void;
   /** The run failed before its provider send; only the beginning handle reads it. */
   failedBeforeSend?(error: unknown): void;
   /** The worker's settle for the run; only the beginning handle calls it. */
@@ -83,6 +85,7 @@ export const desktopTurnRouteLifecycle: TurnRouteLifecyclePort = {
         state.acceptTurnRoot(turnUserMessageId),
       drainEventsBeforeRemoval: () => state.drainEventsBeforeRemoval(),
       onRemoved: () => state.onRemoved(),
+      sessionReplaced: () => state.sessionReplaced?.(),
       failedBeforeSend: (error) => state.failedBeforeSend?.(error),
       adoptSettle: (settle) => state.adoptSettle?.(settle),
     };

@@ -1,7 +1,11 @@
 import {
+  closeGitHubPullRequest as closeWithClient,
   createGitHubPullRequest as createWithClient,
   findOpenGitHubPullRequestForBranch as findOpenWithClient,
   readGitHubBranchHead as readBranchHeadWithClient,
+  reopenGitHubPullRequest as reopenWithClient,
+  replaceGitHubPullRequestLabels as replaceLabelsWithClient,
+  requestGitHubPullRequestReviewers as requestReviewersWithClient,
   updateGitHubPullRequest as updateWithClient,
 } from '@canopy/desktop-shared/node/github/pull-request-writes';
 import { getGitHubClient } from './github-client';
@@ -52,4 +56,38 @@ export function readGitHubBranchHead(
     getGitHubClient(),
     signal,
   );
+}
+
+/** Closes the PR via `state: 'closed'`; the shared read model forgets it. */
+export function closeGitHubPullRequest(ref: {
+  owner: string;
+  repo: string;
+  number: number;
+}): Promise<{ number: number; url: string }> {
+  return closeWithClient(ref, getGitHubClient());
+}
+
+/** Reopens the PR via `state: 'open'`; the shared read model forgets it. */
+export function reopenGitHubPullRequest(ref: {
+  owner: string;
+  repo: string;
+  number: number;
+}): Promise<{ number: number; url: string }> {
+  return reopenWithClient(ref, getGitHubClient());
+}
+
+/** Replaces the full label set; the shared read model forgets the PR. */
+export function replaceGitHubPullRequestLabels(
+  ref: { owner: string; repo: string; number: number },
+  labels: readonly string[],
+): Promise<void> {
+  return replaceLabelsWithClient(ref, labels, getGitHubClient());
+}
+
+/** Requests reviewers; the shared read model forgets the PR. */
+export function requestGitHubPullRequestReviewers(
+  ref: { owner: string; repo: string; number: number },
+  reviewers: readonly string[],
+): Promise<void> {
+  return requestReviewersWithClient(ref, reviewers, getGitHubClient());
 }

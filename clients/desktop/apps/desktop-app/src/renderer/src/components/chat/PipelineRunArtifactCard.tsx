@@ -1,6 +1,7 @@
 import {
   memo,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -32,8 +33,12 @@ import { useChatStore } from '@/stores/chatStore';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { useScopeCapabilities } from '@/hooks/useScopeCapabilities';
 import { useGitHubStore } from '@/stores/githubStore';
-import { usePipelineRunsStore } from '@/stores/pipelineRunsStore';
+import {
+  isExecutionRecordMissing,
+  usePipelineRunsStore,
+} from '@/stores/pipelineRunsStore';
 import { usePipelineExecutionSummaryInterest } from '@/stores/pipelineDetailCoordinator';
+import { DelegationTranscriptSourceContext } from './delegated-agent-transcript';
 import { dispatchAppAction } from '@/lib/app-actions/dispatcher';
 import { openPipelineExecutionFromUi } from '@/lib/panels/open-pipeline-execution';
 import { extractIpcErrorMessage } from '@/lib/errors';
@@ -108,6 +113,19 @@ export const PipelineRunArtifactCard = memo(function PipelineRunArtifactCard({
       advisorSnapshots: state.advisorSnapshotsByExecutionId,
     })),
   );
+  // Main has no record of this run (deleted with its worktree, say): the
+  // card says so instead of the receipt's stale status (CAN-9866). The
+  // marker is live-only: an archived transcript's runs live in its archive,
+  // which the live store never reads, so they never show as "not found".
+  // Archived containers and archived standalone chats both count.
+  const transcriptSource = useContext(DelegationTranscriptSourceContext);
+  const inArchivedTranscript =
+    transcriptSource?.archivedContainerId !== undefined ||
+    transcriptSource?.standaloneHistory === true;
+  const recordMissingLive = usePipelineRunsStore((state) =>
+    isExecutionRecordMissing(state, receipt.executionId),
+  );
+  const recordMissing = !inArchivedTranscript && recordMissingLive;
   const watchers = useAppAdvisorWatchersStore(
     useShallow((state) => state.watchers),
   );
@@ -168,15 +186,23 @@ export const PipelineRunArtifactCard = memo(function PipelineRunArtifactCard({
   // the selected worktree. Cards never take detail or log interest.
   usePipelineExecutionSummaryInterest(visibleExecutionIds);
 
+  // Runs this card has read. A run main has no record of is read again only
+  // when a card mounts anew (its record may be back), not each time another
+  // run's row loads.
+  const readExecutionIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
+    const { missingExecutionIds } = usePipelineRunsStore.getState();
     for (const visibleNode of visibleNodes) {
       const executionId = visibleNode.summary.id;
       if (
         rowStatesById[executionId] ||
-        requestedExecutionRows.has(executionId)
+        requestedExecutionRows.has(executionId) ||
+        (missingExecutionIds[executionId] !== undefined &&
+          readExecutionIdsRef.current.has(executionId))
       ) {
         continue;
       }
+      readExecutionIdsRef.current.add(executionId);
       requestedExecutionRows.add(executionId);
       void loadRowState(executionId).finally(() => {
         requestedExecutionRows.delete(executionId);
@@ -618,6 +644,7 @@ export const PipelineRunArtifactCard = memo(function PipelineRunArtifactCard({
           summaries={summaries}
           statesById={rowStatesById}
           liveOverride={liveOverride}
+          recordMissing={recordMissing}
           expandedIds={expandedIds}
           onToggleExpand={handleToggleExpand}
           actions={actions}

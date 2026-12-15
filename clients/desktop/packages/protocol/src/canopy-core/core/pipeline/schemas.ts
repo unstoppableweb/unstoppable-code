@@ -182,6 +182,22 @@ export const PipelineDefinitionValidateResultSchema = z.looseObject({
 export const PipelineDefinitionKeyedRequestMetadataSchema =
   CanopyRequestMetadataSchema.required({ idempotencyKey: true });
 
+/** A replay key or request fingerprint: a 64-hex SHA-256 digest. */
+const PipelineDefinitionReplayDigestSchema = z.string().regex(/^[0-9a-f]{64}$/);
+
+/**
+ * Owner only (CAN-8244 with CAN-7524): the receipt the owner keeps for this
+ * keyed write. Core stores this write's replay receipt under `key`, the
+ * digest the owner computed with pipelineDefinitionReplayKey for its own
+ * caller. When `pinUntilPromoted` is set, the receipt is kept from FIFO
+ * eviction until the owner unpins it. Core refuses the field from any other
+ * caller.
+ */
+export const PipelineDefinitionOwnerReceiptSchema = z.strictObject({
+  key: PipelineDefinitionReplayDigestSchema,
+  pinUntilPromoted: z.literal(true).optional(),
+});
+
 /** The only source a definition write reaches today. */
 export const PIPELINE_DEFINITION_WRITABLE_SOURCES = ['user'] as const;
 
@@ -209,6 +225,8 @@ export const PipelineDefinitionUpsertParamsSchema = z.strictObject({
   enabled: z.boolean().optional(),
   format: PipelineDefinitionFormatSchema,
   document: PipelineDefinitionDocumentSchema,
+  /** Owner only (revision 3): see PipelineDefinitionOwnerReceiptSchema. */
+  ownerReceipt: PipelineDefinitionOwnerReceiptSchema.optional(),
   _meta: PipelineDefinitionKeyedRequestMetadataSchema,
 });
 
@@ -273,6 +291,8 @@ export const PipelineDefinitionImportParamsSchema = z.strictObject({
   nameOverride: z.string().nullable(),
   /** A user definition the install replaces; omitted creates one. */
   definitionId: id.optional(),
+  /** Owner only (revision 2): see PipelineDefinitionOwnerReceiptSchema. */
+  ownerReceipt: PipelineDefinitionOwnerReceiptSchema.optional(),
   _meta: PipelineDefinitionKeyedRequestMetadataSchema,
 });
 
@@ -282,6 +302,84 @@ export const PipelineDefinitionImportResultSchema = z.looseObject({
   /** The remote content hash installed. */
   remoteVersion: z.string().max(256),
 });
+
+/** The keyed definition writes whose receipts the owner reads and unpins. */
+export const PIPELINE_DEFINITION_RECEIPT_OPERATIONS = [
+  'core.pipeline.definition.upsert',
+  'core.pipeline.definition.delete',
+  'core.pipeline.definition.duplicate',
+  'core.pipeline.definition.setEnabled',
+  'core.pipeline.definition.import',
+  'core.pipeline.definition.remote.set',
+  'core.pipeline.definition.remote.clear',
+] as const;
+
+/** A committed definition write's receipt, as the owner recovers it. */
+const PipelineDefinitionReceiptDefinitionSchema = z.strictObject({
+  kind: z.literal('definition'),
+  definitionId: z.string().min(1).max(512),
+  revision: z.number().int().min(0),
+  checksum: z.string().min(1).max(512),
+  enabled: z.boolean(),
+  sourceDefinitionId: z.string().min(1).max(512).optional(),
+  remoteVersion: z.string().max(256).optional(),
+});
+
+/** Owner only (CAN-8244 with CAN-7524): a keyed write's replay state. */
+export const PipelineDefinitionReceiptGetParamsSchema = z.strictObject({
+  operation: z.enum(PIPELINE_DEFINITION_RECEIPT_OPERATIONS),
+  key: PipelineDefinitionReplayDigestSchema,
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+
+export const PipelineDefinitionReceiptGetResultSchema = z.discriminatedUnion(
+  'status',
+  [
+    z.strictObject({
+      status: z.literal('found'),
+      fingerprint: PipelineDefinitionReplayDigestSchema,
+      /** A definition receipt, or another kind as core keeps it. */
+      receipt: z.looseObject({
+        kind: z.enum(['definition', 'enablement', 'result', 'superseded']),
+      }),
+    }),
+    z.strictObject({
+      status: z.literal('in_flight'),
+      fingerprint: PipelineDefinitionReplayDigestSchema,
+    }),
+    z.strictObject({ status: z.literal('expired') }),
+    z.strictObject({ status: z.literal('missing') }),
+  ],
+);
+
+/** Owner only: lets a pinned receipt age out again once its draft is promoted. */
+export const PipelineDefinitionReceiptUnpinParamsSchema = z.strictObject({
+  operation: z.enum(PIPELINE_DEFINITION_RECEIPT_OPERATIONS),
+  key: PipelineDefinitionReplayDigestSchema,
+  _meta: PipelineDefinitionKeyedRequestMetadataSchema,
+});
+
+export const PipelineDefinitionReceiptUnpinResultSchema = z.looseObject({
+  /** False when the key has no receipt or its receipt is not pinned. */
+  unpinned: z.boolean(),
+});
+
+/** Owner only: stores a recovered upsert or import receipt for its key. */
+export const PipelineDefinitionReceiptRecordRecoveredParamsSchema =
+  z.strictObject({
+    operation: z.enum([
+      'core.pipeline.definition.upsert',
+      'core.pipeline.definition.import',
+    ]),
+    key: PipelineDefinitionReplayDigestSchema,
+    fingerprint: PipelineDefinitionReplayDigestSchema,
+    receipt: PipelineDefinitionReceiptDefinitionSchema,
+    pinnedUntilPromoted: z.literal(true).optional(),
+    _meta: PipelineDefinitionKeyedRequestMetadataSchema,
+  });
+
+export const PipelineDefinitionReceiptRecordRecoveredResultSchema =
+  z.looseObject({});
 
 /** Records whether a definition of any source, read-only ones included, is enabled. */
 export const PipelineDefinitionSetEnabledParamsSchema = z.strictObject({
@@ -396,6 +494,12 @@ export type PipelineDefinitionImportParams = z.output<
 >;
 export type PipelineDefinitionImportResult = z.output<
   typeof PipelineDefinitionImportResultSchema
+>;
+export type PipelineDefinitionOwnerReceipt = z.output<
+  typeof PipelineDefinitionOwnerReceiptSchema
+>;
+export type PipelineDefinitionReceiptGetResult = z.output<
+  typeof PipelineDefinitionReceiptGetResultSchema
 >;
 export type PipelineDefinitionSetEnabledParams = z.output<
   typeof PipelineDefinitionSetEnabledParamsSchema

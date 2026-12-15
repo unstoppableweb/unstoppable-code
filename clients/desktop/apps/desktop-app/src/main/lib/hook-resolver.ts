@@ -13,7 +13,6 @@ import type {
 import type { CoreHookSourceLayerKey } from '@canopy/protocol/canopy-core';
 import {
   collectHookSourceLayers,
-  isDisabledHookSource,
   resolveLayeredHookSources,
   type HookSourceField,
   type HookSourceLayerRead,
@@ -32,6 +31,7 @@ import {
 } from './source-layer-resolution';
 import { readWorkspaceConfig } from './workspace-persistence';
 import { recordOrganizationHookBindings } from './workspace-ownership';
+import { toHookOverridesWith } from '@canopy/core-runtime/node/worktree/worktree-effective';
 
 /*
  * Host side of hook source resolution. The layering policy lives in
@@ -180,17 +180,7 @@ export function getResolvedHookActions(
 export function toHookOverrides(
   resolved: ResolvedHookMap,
 ): HookOverrides | undefined {
-  const overrides: Record<string, HookAction[] | null | undefined> = {};
-
-  for (const [triggerName, field] of Object.entries(resolved)) {
-    if (Array.isArray(field.actions)) {
-      overrides[triggerName] = field.actions;
-    } else if (isDisabledHookSource(field.source)) {
-      overrides[triggerName] = null;
-    }
-  }
-
-  return normalizeHookInputMap(overrides);
+  return toHookOverridesWith(resolved, normalizeHookInputMap);
 }
 
 const HOOK_SOURCE_LAYER_LABELS: Record<CoreHookSourceLayerKey, string> = {

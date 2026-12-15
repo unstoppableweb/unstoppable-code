@@ -159,6 +159,20 @@ export function subscriptionOf(result: unknown): string | undefined {
     : undefined;
 }
 
+/**
+ * Whether a send failure is the transport's own refusal before it wrote any
+ * of the message: core-transport's `CanopyTransportError`, known by its name
+ * and typed payload because this package may not import the transport.
+ */
+export function isTransportRefusal(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    error.name === 'CanopyTransportError' &&
+    'payload' in error &&
+    CanopyErrorPayloadSchema.safeParse(error.payload).success
+  );
+}
+
 /** A send or read failure's typed payload, or `unavailable`. */
 export function transportStopError(error: unknown): CanopyOperationError {
   const payload = CanopyErrorPayloadSchema.safeParse(

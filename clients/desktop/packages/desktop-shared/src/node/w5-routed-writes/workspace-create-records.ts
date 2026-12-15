@@ -3,6 +3,9 @@ import type { WorkspaceManifestRepository } from '@canopy/core-runtime/node/w5/w
 import type { WorktreeListRepository } from '@canopy/core-runtime/node/w5/worktree-list-repository';
 import type { W5FileStore } from '@canopy/core-runtime/node/w5/file-store';
 import { isSafeWorkspaceId } from '@canopy/core-runtime/node/identifiers';
+import { initialWorktreeCheckoutRootIn } from '@canopy/core-runtime/node/workspace/worktree-checkout-location';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import { rememberWorkspaceWorktreeCheckoutRoot } from '../lib/worktree-checkout-roots';
 import { isReservedProjectId } from '@canopy/protocol/chat-targets';
 import { realpath } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -609,7 +612,22 @@ export function publishRoutedWorkspace(options: {
             throw new Error(
               'The reserved project manifest is occupied or unreadable.',
             );
-          await repo.manifest.replace(added.id, configFor(added), manifest);
+          const config = configFor(added);
+          // A new code project records where its checkouts live (macOS:
+          // `worktrees.noindex/`, which Spotlight does not index).
+          const worktreeCheckoutRoot =
+            added.type === 'cowork'
+              ? undefined
+              : await initialWorktreeCheckoutRootIn(
+                  join(getWorkspacesRootDir(), added.id),
+                  hostOperatingSystem(),
+                );
+          await repo.manifest.replace(
+            added.id,
+            worktreeCheckoutRoot ? { ...config, worktreeCheckoutRoot } : config,
+            manifest,
+          );
+          rememberWorkspaceWorktreeCheckoutRoot(added.id, worktreeCheckoutRoot);
           if (added.type !== 'cowork') {
             const list = await repo.list.read(added.id);
             if (list.authority !== 'absent')

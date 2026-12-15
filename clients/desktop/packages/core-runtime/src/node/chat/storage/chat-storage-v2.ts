@@ -13,6 +13,7 @@ import {
   mkdir,
   open,
   readdir,
+  readFile,
   realpath,
   rename,
   rm,
@@ -28,19 +29,15 @@ import {
   resolve,
   sep,
 } from 'node:path';
-import type {
-  ArchivedChatEntry,
-  ChatTabsFile,
-  PersistedChatTab,
-  ChatRuntimeState,
-  PersistedCommandReceipt,
-} from './documents';
+import type { ArchivedChatEntry, PersistedChatTab } from './documents';
 import type {
   PersistedChatMessage,
   PersistedToolOutputReference,
 } from '@canopy/agent-transcript/types';
 import { PersistedToolOutputReferenceSchema } from '@canopy/protocol/canopy-core';
-import type { VisualOwnerFence } from './chat-visual-contracts';
+import type { StorageOwnershipRow } from '../../../storage';
+import type { ChatStorageWriterPrincipal } from '../../agent/hosting';
+import { admitChatStorageWriter } from './chat-delta-journal/writer-lock';
 import {
   artifactRelativePath,
   storedArtifactDirectories,
@@ -81,10 +78,13 @@ import {
   summarizeDeltaJournal,
 } from './chat-delta-journal/reader';
 import {
+  LIVE_INDEX_SEGMENTS_DIRECTORY,
+  readLiveIndexFromDisk,
+} from './chat-delta-journal/live-index-segments';
+import {
   ChatTranscriptLog,
   TranscriptStreamStore,
   readCompleteTranscriptMessages,
-  type TranscriptDescriptor,
 } from './chat-transcript-log';
 import { ChatTranscriptArtifacts } from './chat-transcript-artifacts';
 import { chatChildDeleteFence } from './chat-child-delete-fence';
@@ -107,164 +107,18 @@ import {
 } from './chat-scope-file-codec';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { isErrnoException, isRecord } from '../../type-guards';
+import {
+  assertChatStorageIndexes,
+  ChatStorageIndexRevisionMismatchError,
+  INDEX_FILE_NAMES,
+  type ChatArchiveIndex,
+  type ChatIndexEntry,
+  type ChatIndexSummary,
+  type ChatLiveIndex,
+  type ChatRecoveryIndex,
+} from './chat-storage-indexes';
 
-export interface ChatIndexEntry extends Omit<
-  PersistedChatTab,
-  'messages' | 'transcriptLoaded' | 'transcriptWindow'
-> {
-  transcript: TranscriptDescriptor;
-}
-
-export interface ChatLiveIndex extends Omit<ChatTabsFile, 'version' | 'tabs'> {
-  version: 2;
-  revision: number;
-  tabs: ChatIndexEntry[];
-  runtimeByChatId: Record<string, ChatRuntimeState>;
-}
-
-export interface ChatArchiveIndex {
-  version: 2;
-  revision: number;
-  archived: Array<Omit<ArchivedChatEntry, 'tab'> & { tab: ChatIndexEntry }>;
-}
-
-/** Retained command/replay fences are metadata; never carry v1 message rows. */
-export interface ChatRecoveryIndex {
-  version: 2;
-  /** Revision of the last committed active-tab choice in a workflow scope. */
-  activeTabRevision?: number;
-  receipts: PersistedCommandReceipt[];
-  mutationIds: string[];
-  removedTabIds: string[];
-  removedArchiveEntryIds: string[];
-  removedMessageIds: string[];
-  /** JSON [chatId, messageId] tuples; scoped fences for new recovery writes. */
-  removedMessageKeys?: string[];
-  /** First-block ownership fences for staged visuals; absent when empty. */
-  visualOwnersByChatId?: Record<string, Record<string, VisualOwnerFence>>;
-  /**
-   * Legacy files retained as evidence: unreadable sources, and family files
-   * migration read but did not use or never reads (a superseded snapshot, the
-   * journal backup), so legacy cleanup may remove the originals.
-   */
-  legacyEvidence?: Array<{
-    relativePath: string;
-    byteLength: number;
-    sha256: string;
-  }>;
-}
-
-function isChatLiveIndex(value: unknown): value is ChatLiveIndex {
-  return (
-    isRecord(value) &&
-    value.version === 2 &&
-    Number.isSafeInteger(value.revision) &&
-    typeof value.activeTabId === 'string' &&
-    Array.isArray(value.tabs) &&
-    value.tabs.every(isRecord) &&
-    isRecord(value.runtimeByChatId)
-  );
-}
-
-function isChatArchiveIndex(value: unknown): value is ChatArchiveIndex {
-  return (
-    isRecord(value) &&
-    value.version === 2 &&
-    Number.isSafeInteger(value.revision) &&
-    Array.isArray(value.archived) &&
-    value.archived.every((entry) => isRecord(entry) && isRecord(entry.tab))
-  );
-}
-
-function isChatRecoveryIndex(value: unknown): value is ChatRecoveryIndex {
-  return (
-    isRecord(value) &&
-    value.version === 2 &&
-    Array.isArray(value.receipts) &&
-    (value.activeTabRevision === undefined ||
-      (typeof value.activeTabRevision === 'number' &&
-        Number.isSafeInteger(value.activeTabRevision) &&
-        value.activeTabRevision >= 0)) &&
-    (value.removedMessageKeys === undefined ||
-      (Array.isArray(value.removedMessageKeys) &&
-        value.removedMessageKeys.every((key) => typeof key === 'string'))) &&
-    [
-      value.mutationIds,
-      value.removedTabIds,
-      value.removedArchiveEntryIds,
-      value.removedMessageIds,
-    ].every(
-      (ids) => Array.isArray(ids) && ids.every((id) => typeof id === 'string'),
-    )
-  );
-}
-
-/**
- * The live and archive indexes are each valid but carry different
- * revisions. A lease-free reader of a version 3 scope meets this when a
- * checkpoint publishes the two files between its reads, so it retries; every
- * other caller fails closed on it exactly as on any invalid index. The
- * message and name stay those of the plain error it replaces.
- */
-export class ChatStorageIndexRevisionMismatchError extends Error {}
-
-/** Validate the same canonical index contract for disk reads and commits. */
-export function assertChatStorageIndexes(
-  indexes: unknown,
-  options: {
-    allowPendingTranscriptDescriptors?: boolean;
-    pendingTranscriptChatIds?: ReadonlySet<string>;
-  } = {},
-): asserts indexes is {
-  live: ChatLiveIndex;
-  archive: ChatArchiveIndex;
-  recovery: ChatRecoveryIndex;
-} {
-  if (
-    !isRecord(indexes) ||
-    !isChatLiveIndex(indexes.live) ||
-    !isChatArchiveIndex(indexes.archive)
-  )
-    throw new Error('Invalid v2 chat indexes');
-  if (indexes.live.revision !== indexes.archive.revision)
-    throw new ChatStorageIndexRevisionMismatchError('Invalid v2 chat indexes');
-  if (!isChatRecoveryIndex(indexes.recovery))
-    throw new Error('Invalid v2 recovery metadata');
-  const ids = new Set<string>();
-  for (const tab of [
-    ...indexes.live.tabs,
-    ...indexes.archive.archived.map((entry) => entry.tab),
-  ]) {
-    if (typeof tab.id !== 'string')
-      throw new Error('Invalid or duplicate chat index entry');
-    assertTranscriptIdentity(tab.id);
-    if (
-      (tab.transcript?.lastMessageRole !== undefined &&
-        tab.transcript.lastMessageRole !== 'user' &&
-        tab.transcript.lastMessageRole !== 'assistant') ||
-      'messages' in tab ||
-      ids.has(tab.id) ||
-      (!options.allowPendingTranscriptDescriptors &&
-        !options.pendingTranscriptChatIds?.has(tab.id) &&
-        tab.transcript?.format !== 'complete-message-jsonl-v1')
-    )
-      throw new Error('Invalid or duplicate chat index entry');
-    ids.add(tab.id);
-  }
-}
-
-/** What a scope transaction needs to know about the committed indexes. */
-export interface ChatIndexSummary {
-  revision: number;
-  /** Every indexed chat, live and archived. */
-  chatIds: ReadonlySet<string>;
-}
-
-const INDEX_FILE_NAMES = [
-  'live-index.json',
-  'archive-index.json',
-  'recovery-index.json',
-] as const;
+export * from './chat-storage-indexes';
 
 /** Identifies one file version; any replacement or rewrite changes it. */
 function fileIdentity(info: BigIntStats): string {
@@ -1007,14 +861,25 @@ export class ChatStorageV2 {
         identity = undefined;
       }
       identities.push(identity);
-      parsed.push(
-        JSON.parse(
-          await readChatScopeRecordText(
-            chatIndexRecord(this.sealing, name),
-            path,
+      if (name === 'live-index.json') {
+        const loaded = await readLiveIndexFromDisk(
+          directory,
+          this.sealing,
+          await readFile(path),
+          name,
+          () => readFile(path),
+        );
+        parsed.push(loaded.live);
+      } else {
+        parsed.push(
+          JSON.parse(
+            await readChatScopeRecordText(
+              chatIndexRecord(this.sealing, name),
+              path,
+            ),
           ),
-        ),
-      );
+        );
+      }
     }
     const [live, archive, recovery] = parsed;
     recordChatStorageIndexParses(3);
@@ -1033,12 +898,24 @@ export class ChatStorageV2 {
     sourceFactory: () => Promise<ChatMigrationSource>,
     checkpoint: (point: ChatMigrationCheckpoint) => Promise<void> = () =>
       Promise.resolve(),
-    options: { retainLegacy?: boolean } = {},
+    options: {
+      retainLegacy?: boolean;
+      writerPrincipal?: ChatStorageWriterPrincipal;
+      ownershipRows?: readonly StorageOwnershipRow[];
+    } = {},
   ): Promise<void> {
     const retainLegacy = options.retainLegacy ?? false;
+    const admission = {
+      writerPrincipal: options.writerPrincipal ?? 'electron_main',
+      ...(options.ownershipRows
+        ? { ownershipRows: options.ownershipRows }
+        : {}),
+    };
     const tail = (migrationTails.get(this.directory) ?? Promise.resolve())
       .catch(() => undefined)
-      .then(() => this.migrateLocked(sourceFactory, checkpoint, retainLegacy));
+      .then(() =>
+        this.migrateLocked(sourceFactory, checkpoint, retainLegacy, admission),
+      );
     migrationTails.set(this.directory, tail);
     try {
       await tail;
@@ -1058,14 +935,26 @@ export class ChatStorageV2 {
     sourceFactory: () => Promise<ChatMigrationSource>,
     checkpoint: (point: ChatMigrationCheckpoint) => Promise<void>,
     retainLegacy: boolean,
+    admission: {
+      readonly writerPrincipal: ChatStorageWriterPrincipal;
+      readonly ownershipRows?: readonly StorageOwnershipRow[];
+    },
   ): Promise<void> {
-    const prior = await this.manifest();
-    if (prior) {
-      if (selectJournal(prior)) throw ChatStorageV2.newerFormat();
+    const initialPrior = await this.manifest();
+    if (initialPrior) {
+      if (selectJournal(initialPrior)) throw ChatStorageV2.newerFormat();
       // Validation is a one-time migration operation. Afterwards each chat
       // owns its validation, and writes may legitimately advance beyond this
       // digest. `cleanupComplete` records that validation; a retained legacy
       // copy stays until the scope's format 4 copy reads back.
+      if (initialPrior.cleanupComplete) return;
+    }
+    await admitChatStorageWriter(this.directory, admission);
+    // Re-read the manifest under the cross-process writer lock: another writer
+    // may have published or completed migration while we waited for admission.
+    const prior = await this.manifest();
+    if (prior) {
+      if (selectJournal(prior)) throw ChatStorageV2.newerFormat();
       if (prior.cleanupComplete) return;
       await this.prepareStorageRoots();
       await this.validate(this.directory, prior.sourceDigest);
@@ -1447,6 +1336,10 @@ export class ChatStorageV2 {
                 join(staging, 'live-index.json'),
                 indexes.live,
               );
+              await rm(join(staging, LIVE_INDEX_SEGMENTS_DIRECTORY), {
+                recursive: true,
+                force: true,
+              });
               await writeJson(
                 chatIndexRecord(destination.sealing, 'archive-index.json'),
                 join(staging, 'archive-index.json'),

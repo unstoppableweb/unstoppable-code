@@ -94,7 +94,7 @@ import { carriedDaemonError } from '../../canopy-runtime/daemon-error-carrier';
 import { normalizeDaemonFilesError } from '../../canopy-runtime/daemon-files-route';
 import { readIpcOperationFailure } from '@canopy/desktop-shared/ipc/operation-failure';
 import type * as BridgeWindowModule from '../host/bridge-window';
-import * as appErrorRecording from '@canopy/desktop-instrumentation/electron/main';
+import * as appErrorRecording from '@canopy/desktop-instrumentation/node';
 import { AppErrorSchema, classifyError } from '@canopy/protocol/app-errors';
 import { ipcResultCorpus } from './helpers/ipc-result-corpus';
 import { CanopyClientError } from '@canopy/core-client';
@@ -2835,6 +2835,7 @@ describe("a paired host's failure reference on the controlling desktop (CAN-8606
       );
       const bridge = await createBridgeWindow({
         controllerDeviceId: 'controller',
+        controllerKind: 'desktop',
         exactWorktreeBaseBranch: true,
         preloadPath: 'remote-bridge.js',
         isAuthorized: () => true,
@@ -3030,6 +3031,7 @@ it("carries a bridged failure's app error code over remote-bridge:result", async
     );
     const bridge = await createBridgeWindow({
       controllerDeviceId: 'controller',
+      controllerKind: 'desktop',
       exactWorktreeBaseBranch: true,
       preloadPath: 'remote-bridge.js',
       isAuthorized: () => true,

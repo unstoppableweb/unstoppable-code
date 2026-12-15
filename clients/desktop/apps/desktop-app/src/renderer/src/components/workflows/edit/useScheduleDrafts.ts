@@ -1,10 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type { ScheduledActivity } from '@canopy/desktop-shared/types';
-import {
-  SHARED_ARTIFACT_AUTO_UPDATE_FAILURE_CODES,
-  SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED,
-} from '@canopy/protocol/shared-artifacts';
+import { SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED } from '@canopy/protocol/shared-artifacts';
 import {
   cancelFieldRequests,
   type UnsavedChangesSaveResult,
@@ -39,11 +36,10 @@ export interface ScheduleDraftError {
   /** Set by a failed menu toggle, so a later successful one clears it. */
   readonly fromToggle?: true;
   /**
-   * CAN-8019: the schedule saved, but its artifact grant was refused because
-   * an agent made the last change to the workflow. The workflow editor
-   * offers the person's takeover beside it.
+   * Set by a refused or failed Run now (CAN-8295), so the next Run now
+   * clears it without touching a save's error.
    */
-  readonly artifactWorkflowAgentWritten?: true;
+  readonly fromRun?: true;
 }
 
 /** One schedule the editor holds a draft for. */
@@ -594,14 +590,7 @@ export function useScheduleDrafts(
             binding.artifactId === choice?.artifactId &&
             (binding.refusedAt !== undefined || choice.reselected === true),
         );
-        setError(key, {
-          message,
-          section: 'definition',
-          ...(grantFailure.code ===
-          SHARED_ARTIFACT_AUTO_UPDATE_FAILURE_CODES.workflowAgentWritten
-            ? { artifactWorkflowAgentWritten: true as const }
-            : {}),
-        });
+        setError(key, { message, section: 'definition' });
         if (built.mode === 'update') return { ok: false, message };
       }
       if (built.mode === 'create' && saved) {
@@ -613,22 +602,10 @@ export function useScheduleDrafts(
         // the reply): transfer edits and refusals to the saved draft now.
         // Otherwise its source carries them when it arrives.
         const listed = read(saved.id);
-        // CAN-8019: an agent-written workflow's refusal follows the record
-        // too, so its takeover is offered there. The unbound choice already
-        // follows it as an edit (the baseline holds no binding).
         const createRefusal: ScheduleDraftError | undefined =
-          message === undefined
-            ? undefined
-            : superseded
-              ? { message, section: 'trigger' }
-              : grantFailure?.code ===
-                  SHARED_ARTIFACT_AUTO_UPDATE_FAILURE_CODES.workflowAgentWritten
-                ? {
-                    message,
-                    section: 'trigger',
-                    artifactWorkflowAgentWritten: true,
-                  }
-                : undefined;
+          message !== undefined && superseded
+            ? { message, section: 'trigger' }
+            : undefined;
         if (
           listed !== undefined &&
           (isDirty(listed) ||

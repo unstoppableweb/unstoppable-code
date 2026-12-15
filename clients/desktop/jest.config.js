@@ -11,7 +11,9 @@ const config = {
   // A worker keeps the heap of every suite it ran. Each CI leg runs its root
   // Jest shard as one Jest process, without per-file worker recycling, so a
   // worker that grows past this between suites is replaced instead of running
-  // out of the process's heap.
+  // out of the process's heap. `--runInBand` runs every suite in the Jest
+  // process itself, where this limit never applies, so serial runs such as
+  // `test:platform-services` use `--maxWorkers=1` instead.
   workerIdleMemoryLimit: '1GB',
   roots: [
     '<rootDir>/apps/desktop-app/src',
@@ -43,6 +45,7 @@ const config = {
     '<rootDir>/apps/desktop-app/src/__tests__/jestCodeGraphResourcesSetup.ts',
     '<rootDir>/apps/desktop-app/src/__tests__/jestWorktreeRowSourceSetup.ts',
     '<rootDir>/apps/desktop-app/src/__tests__/jestOperationLedgerSetup.ts',
+    '<rootDir>/apps/desktop-app/src/__tests__/jestAgentSessionSetup.ts',
   ],
   setupFilesAfterEnv: [  ],
   moduleNameMapper: {

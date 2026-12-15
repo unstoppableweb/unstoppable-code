@@ -94,8 +94,13 @@ export async function revokeWorkspaceTemplateShare(
 export async function getWorkspaceTemplateShareSnapshot(
   externalId: string,
   expectedContentHash?: string,
+  options: { readonly readPluginPins?: boolean } = {},
 ): Promise<PublicWorkspaceTemplateShareSnapshot> {
-  return getPublicWorkspaceTemplateSnapshot(externalId, expectedContentHash);
+  return getPublicWorkspaceTemplateSnapshot(
+    externalId,
+    expectedContentHash,
+    options,
+  );
 }
 
 function publicBlueprintPackagePath(

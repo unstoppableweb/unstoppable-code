@@ -32,6 +32,16 @@ export interface WorktreeHooksSetPausedRequest extends W5BoundaryOptions {
   worktreeId: string;
   change: WorktreeHookPauseChange;
   source: ScriptHookSettingsSource;
+  /**
+   * Stable wire parameters fingerprinted for keyed replay when the concrete
+   * `change` is resolved lazily from current state (`core.hookConfig.pause.change`).
+   */
+  fingerprintParameters?: unknown;
+  /**
+   * Lazily resolves the concrete `WorktreeHookPauseChange` inside `admit`, only
+   * for newly admitted attempts (never on same-key receipt replay).
+   */
+  resolveChange?: () => Promise<WorktreeHookPauseChange>;
 }
 
 /** The list row fields a pause change reads and writes. */
@@ -171,7 +181,9 @@ export function createWorktreeHookPauseCommand<
       refuse('read-only-scope', host.readOnlyScopeMessage);
     }
     host.validateId(worktreeId, 'worktreeId');
-    const change = admitPauseChange(request.change);
+    const initialChange = request.resolveChange
+      ? undefined
+      : admitPauseChange(request.change);
     const resource: W5Resource = { kind: 'worktree', workspaceId, worktreeId };
 
     let live: Row | undefined;
@@ -180,11 +192,19 @@ export function createWorktreeHookPauseCommand<
         operation: 'core.worktree.hooks.setPaused',
         source: request.source,
         idempotencyKey: request.idempotencyKey,
-        parameters: () => ({ workspaceId, worktreeId, change }),
+        parameters: () =>
+          request.fingerprintParameters ?? {
+            workspaceId,
+            worktreeId,
+            change: initialChange,
+          },
       },
-      () => Promise.resolve(),
+      async () =>
+        request.resolveChange
+          ? admitPauseChange(await request.resolveChange())
+          : (initialChange ?? admitPauseChange(request.change)),
       host.decode,
-      (_admitted, options, save) =>
+      (change, options, save) =>
         host.withCommit(
           {
             ...options,

@@ -14,8 +14,29 @@
  */
 import { appendFile, mkdir } from 'node:fs/promises';
 import { basename, dirname } from 'node:path';
-import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getLocalOnlyEgressLogPath } from '../lib/paths';
+
+/** Warning sink for blocked-egress diagnostics. */
+export type EgressWarnLogger = (message: string) => void;
+
+const defaultWarnLogger: EgressWarnLogger = (message) => {
+  try {
+    process.stderr.write(`${message}\n`);
+  } catch {
+    // Logging must never break the egress guard.
+  }
+};
+
+let warnLogger: EgressWarnLogger = defaultWarnLogger;
+
+/**
+ * Sets the warning logger used for blocked-egress diagnostics. Electron main
+ * wires `logMainProcessWarn`; plain Node hosts default to `stderr` so
+ * `egress-log.ts` and `egress-guard-node.ts` carry no Electron imports.
+ */
+export function setEgressLogWarn(logger: EgressWarnLogger): void {
+  warnLogger = logger;
+}
 
 /** `node`, `renderer`, or a session label such as `session:visual-preview`. */
 export type EgressSource = string;
@@ -86,7 +107,7 @@ export function recordBlockedEgress(
   }
   if (!warnedHosts.has(host)) {
     warnedHosts.add(host);
-    logMainProcessWarn(
+    warnLogger(
       `[local-only] Blocked an outbound request to ${host} (${source}). See local-only-egress.jsonl.`,
     );
   }
@@ -102,7 +123,7 @@ export function recordBlockedEgress(
     });
   } else if (!warnedPendingFull) {
     warnedPendingFull = true;
-    logMainProcessWarn(
+    warnLogger(
       `[local-only] local-only-egress.jsonl is unwritable and ${MAX_PENDING} lines are waiting; later blocked attempts aren't recorded there until it can be written.`,
     );
   }
@@ -152,7 +173,7 @@ async function appendHeld(count: number): Promise<void> {
     lastWriteFailureAt = Date.now();
     if (warnedWriteFailure) return;
     warnedWriteFailure = true;
-    logMainProcessWarn(
+    warnLogger(
       `[local-only] Could not record a blocked request: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
@@ -200,4 +221,5 @@ export function resetEgressLogForTests(): void {
   warnedWriteFailure = false;
   warnedPendingFull = false;
   writing = null;
+  warnLogger = defaultWarnLogger;
 }

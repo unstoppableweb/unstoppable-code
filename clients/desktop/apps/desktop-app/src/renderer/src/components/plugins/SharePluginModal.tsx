@@ -63,6 +63,12 @@ function hasRequestedOwner(
 
 interface SharePluginModalProps {
   pluginRef: ShareablePluginRef;
+  /**
+   * Every key an earlier share of this plugin may carry, `pluginRef`'s
+   * included (CAN-10032): an older share named it by its own name, and a
+   * re-share updates that one rather than making a second.
+   */
+  refKeys?: readonly string[];
   name: string;
   description?: string | null;
   onClose: () => void;
@@ -78,6 +84,7 @@ interface SharePluginModalProps {
 /** Plugin-reference binding around the common three-audience share dialog. */
 export function SharePluginModal({
   pluginRef,
+  refKeys,
   name,
   description,
   onClose,
@@ -151,10 +158,12 @@ export function SharePluginModal({
       }
       const accountId = accountResult.account?.id;
       const refKey = getShareablePluginRefKey(pluginRef);
-      const existing = listResult.data.data.find(
-        (candidate) =>
-          candidate.refKey === refKey && candidate.createdBy.id === accountId,
+      const own = listResult.data.data.filter(
+        (candidate) => candidate.createdBy.id === accountId,
       );
+      const existing =
+        own.find((candidate) => candidate.refKey === refKey) ??
+        own.find((candidate) => refKeys?.includes(candidate.refKey) === true);
       const pending = reconciliationTarget.current;
       const remoteId =
         pending?.refKey === refKey && pending.accountId === accountId
@@ -178,7 +187,7 @@ export function SharePluginModal({
       setRemoteLink(refreshedLink);
       return { status: 'ready' } as const;
     },
-    [linkFromDetail, pluginRef, reconciliationRevision],
+    [linkFromDetail, pluginRef, reconciliationRevision, refKeys],
   );
 
   const share = useCallback(
@@ -446,7 +455,10 @@ export function SharePluginModal({
     ? deriveExistingShare({
         ...remoteDetail,
         link: remoteLink,
-        ...pluginUnpublishedChanges({ name, description }, remoteDetail),
+        ...pluginUnpublishedChanges(
+          { name, description, refKey: getShareablePluginRefKey(pluginRef) },
+          remoteDetail,
+        ),
       })
     : undefined;
 

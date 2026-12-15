@@ -71,6 +71,26 @@ export class ManagedDelegationLifetimeStatusService {
     return pending;
   }
 
+  /**
+   * Registers a scope whose status is read elsewhere (core-daemon), so a
+   * settings change (`changedAll`) still notifies its viewers to read again.
+   */
+  track(scope: LifetimeScope): void {
+    this.scopes.set(this.key(scope), {
+      projectId: scope.projectId,
+      worktreeId: scope.worktreeId,
+    });
+  }
+
+  /**
+   * Whether capacity refusals recorded in this process are pending for the
+   * scope. Only this service holds them, so a status read elsewhere would
+   * report none and hide the chat's limit notice.
+   */
+  hasRefusals(scope: LifetimeScope): boolean {
+    return (this.refusals.get(this.key(scope))?.size ?? 0) > 0;
+  }
+
   refuse(
     scope: LifetimeScope & { readonly chatId: string },
     reason: 'capacity' | 'policy_unavailable',

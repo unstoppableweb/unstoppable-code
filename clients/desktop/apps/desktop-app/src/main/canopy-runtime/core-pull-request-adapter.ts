@@ -1,9 +1,13 @@
 import type {
   CorePullRequest,
+  CorePullRequestCloseParams,
   CorePullRequestCreateParams,
   CorePullRequestGetParams,
+  CorePullRequestLabelsReplaceParams,
   CorePullRequestListParams,
   CorePullRequestListResult,
+  CorePullRequestReopenParams,
+  CorePullRequestReviewersRequestParams,
   CorePullRequestUpdateParams,
   CorePullRequestMergeParams,
   CorePullRequestMergeQueueGetParams,
@@ -15,7 +19,7 @@ import type {
   CanopyInstructionOptions,
   CanopyQueryOptions,
 } from '@canopy/core-runtime';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   createCorePullRequestHandlers,
   createCorePullRequestInstructionHandlers,
@@ -74,6 +78,26 @@ export interface CorePullRequestDispatcher {
   instruction(
     name: 'core.pullRequest.update',
     params: CorePullRequestUpdateParams,
+    options: CanopyInstructionOptions,
+  ): Promise<CorePullRequest>;
+  instruction(
+    name: 'core.pullRequest.close',
+    params: CorePullRequestCloseParams,
+    options: CanopyInstructionOptions,
+  ): Promise<CorePullRequest>;
+  instruction(
+    name: 'core.pullRequest.reopen',
+    params: CorePullRequestReopenParams,
+    options: CanopyInstructionOptions,
+  ): Promise<CorePullRequest>;
+  instruction(
+    name: 'core.pullRequest.labels.replace',
+    params: CorePullRequestLabelsReplaceParams,
+    options: CanopyInstructionOptions,
+  ): Promise<CorePullRequest>;
+  instruction(
+    name: 'core.pullRequest.reviewers.request',
+    params: CorePullRequestReviewersRequestParams,
     options: CanopyInstructionOptions,
   ): Promise<CorePullRequest>;
 }

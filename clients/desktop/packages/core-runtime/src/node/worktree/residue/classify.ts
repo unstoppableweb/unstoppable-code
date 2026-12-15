@@ -6,6 +6,7 @@ import {
   worktreeStorageKeyOfRow,
   worktreeSavedReferencesOfRow,
 } from '../../w5/worktree-storage-keys';
+import { samePersistedResiduePath, type ResiduePlatform } from './contained-fs';
 import { sourceComplete } from './types';
 import type { OwnerSnapshot, ScannedEntry } from './types';
 export type Classification = Pick<
@@ -31,6 +32,7 @@ export function classifyResidue(
   entry: ScannedEntry,
   owners: OwnerSnapshot,
   scanStart: number,
+  platform: ResiduePlatform = 'linux',
 ): Classification {
   const { parsed, disk, root } = entry;
   if (parsed.reason)
@@ -96,7 +98,9 @@ export function classifyResidue(
       continue;
     if (
       !journal.worktreeId ||
-      journal.ownedPaths.some((path) => path.path === disk.path) ||
+      journal.ownedPaths.some((path) =>
+        samePersistedResiduePath(path.path, disk.path, platform),
+      ) ||
       (slot
         ? journal.worktreeId === slot.worktreeId
         : savedId
@@ -175,7 +179,9 @@ export function classifyResidue(
     entry.empty !== false
   )
     return unclassified('possible-reservation');
-  if (disk.stat.mtimeMs >= scanStart - 10 * 60 * 1000)
+  // Without a modification time (Windows confined listings) an entry is
+  // never shown old enough to be an orphan.
+  if (disk.mtimeMs === undefined || disk.mtimeMs >= scanStart - 10 * 60 * 1000)
     return unclassified('recent');
   return {
     class: checkout
@@ -195,9 +201,10 @@ export function revalidateResidue(
   a: OwnerSnapshot,
   b: OwnerSnapshot,
   scanStart: number,
+  platform: ResiduePlatform = 'linux',
 ): Classification {
-  const before = classifyResidue(entry, a, scanStart);
-  const after = classifyResidue(entry, b, scanStart);
+  const before = classifyResidue(entry, a, scanStart, platform);
+  const after = classifyResidue(entry, b, scanStart, platform);
   const tentative =
     before.class.startsWith('orphan-') ||
     before.class === 'restore-residue' ||

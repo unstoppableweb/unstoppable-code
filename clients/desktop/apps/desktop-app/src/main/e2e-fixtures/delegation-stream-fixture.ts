@@ -20,7 +20,7 @@ import {
 } from '@canopy/protocol/delegation';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { DelegationLiveFrames } from '../agents/delegation/item-changes';
+import { DelegationLiveFrames } from '@canopy/desktop-shared/node/agent/delegation/item-changes';
 import { getWorktreeDataDir } from '../lib/paths';
 import { sendToAllWindows } from '../lib/window-send';
 

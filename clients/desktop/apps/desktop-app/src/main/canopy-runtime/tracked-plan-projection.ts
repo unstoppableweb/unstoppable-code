@@ -1,7 +1,7 @@
 import { isAbsolute, normalize, sep } from 'node:path';
 import { types } from 'node:util';
 import type { z } from 'zod';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   PLAN_ERROR_CODES,
   PLAN_SOURCES,

@@ -1,10 +1,7 @@
-import {
-  CanopyOperationError,
-  type CanopyHandlerContext,
-} from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { type CanopyHandlerContext } from '@canopy/core-runtime';
 import {
   filesystemSearchError,
-  type FileSystemReadBoundary,
   type FilesystemSearchEngine,
   type FilesystemSearchPage,
 } from '@canopy/core-runtime/node';
@@ -29,7 +26,6 @@ import {
 import { listIgnoredPathEntries } from '../lib/git';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { validateId } from '../lib/validation';
-import { readBoundaryForRoot } from '../services/files-service';
 import { REMOTE_DEVICE_PRINCIPAL_PREFIX } from './desktop-ipc-caller';
 import { RENDERER_RELAY_LIMITS } from './renderer-relay/relay';
 import {
@@ -45,9 +41,6 @@ export interface WorkerFilesystemSearchServices {
   readFileIndexingPreferences(): Promise<FileIndexingPreferences>;
   /** Desktop Git's `ls-files --others --ignored` listing, as today's index. */
   listIgnoredPathEntries(root: string, signal?: AbortSignal): Promise<string[]>;
-  readBoundaryForRoot(
-    root: FileBrowserRoot,
-  ): FileSystemReadBoundary | undefined;
 }
 
 /** Paused search walks one paired controller keeps; its oldest goes first. */
@@ -69,7 +62,6 @@ export const DEFAULT_FILE_SEARCH_SERVICES: WorkerFilesystemSearchServices = {
   readFileIndexingPreferences: async () =>
     (await readPreferencesFile()).fileIndexing,
   listIgnoredPathEntries,
-  readBoundaryForRoot,
 };
 
 /** Per-request hooks the legacy `file-index:get` projection installs. */
@@ -175,7 +167,6 @@ export function createWorkerFilesystemSearchAdapter(
             const fileIndexing =
               projected?.fileIndexing ??
               (await services.readFileIndexingPreferences());
-            const readBoundary = services.readBoundaryForRoot(root);
             return {
               root: {
                 id: root.repoId,
@@ -189,7 +180,6 @@ export function createWorkerFilesystemSearchAdapter(
                     ? buildFileExplorerGlobMatcher()
                     : buildFileGlobMatcher(fileIndexing),
                 policy,
-                ...(readBoundary && { readBoundary }),
                 listIgnoredPathEntries: (path): Promise<string[]> =>
                   services.listIgnoredPathEntries(path, context.signal),
               },

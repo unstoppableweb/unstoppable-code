@@ -4,6 +4,7 @@ import {
   normalizeGitHubStarPromptRecord,
   normalizePlanModeHintRecord,
 } from '@canopy/protocol/onboarding';
+import { hasInvalidDefaultBotMode } from '@canopy/protocol/bots/bot-mode';
 import {
   compareReleaseVersions,
   parseReleaseVersion,
@@ -114,6 +115,10 @@ export function mergePreferenceUpdate(
       'GitHub star prompt preferences could not be read; preferences were not changed.',
     );
   }
+  // CAN-10151: the default Bot mode is one of the modes. A save carrying
+  // anything else is refused whole on every route (main and the daemon), so
+  // it never clears a stored default.
+  if (hasInvalidDefaultBotMode(patch)) throw new Error('Invalid Bot mode.');
   const merged = { ...existing, ...patch };
   // Keep downgrade data frozen. Only legacy-only patches affect the new gate.
   if (typeof existing.repeatTaskAutomationSuggestionsEnabled === 'boolean') {

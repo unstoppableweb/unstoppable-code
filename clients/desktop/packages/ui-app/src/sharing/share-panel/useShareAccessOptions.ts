@@ -66,6 +66,8 @@ interface Loaded {
   readonly account: ShareResourceAccount | null;
   readonly teams: readonly ShareTarget[];
   readonly organizations: readonly ShareTarget[];
+  /** Loaded in Personal, which lists no team or organization. */
+  readonly personal: boolean;
 }
 
 function accountGate(
@@ -82,7 +84,11 @@ function accountGate(
   return null;
 }
 
-/** Account and context reasons; a resource's own reasons win. */
+/**
+ * Account and context reasons; a resource's own reasons win. In Personal, or
+ * without an organization, only a resource's current team or organization
+ * audience still shows (`shownAudiences`), and it carries this reason.
+ */
 function accountUnavailable(
   account: ShareResourceAccount | null,
   context: WorkspaceContext | undefined,
@@ -106,21 +112,81 @@ function accountUnavailable(
   return reasons;
 }
 
+/**
+ * Whether a team or organization belongs to the selected context. Personal
+ * holds none of them, so its panel lists no organization's names.
+ */
 function inContext(
   organizationId: string | undefined,
   context: WorkspaceContext | undefined,
 ): boolean {
-  if (context?.kind !== 'organization' || organizationId === undefined)
-    return true;
+  if (context?.kind === 'personal') return false;
+  if (context === undefined || organizationId === undefined) return true;
   return organizationId.toLowerCase() === context.organizationId.toLowerCase();
+}
+
+function isPersonalOrganization(
+  organizationId: string | null,
+  personalOrganizationId: string | null | undefined,
+): boolean {
+  return (
+    organizationId !== null &&
+    typeof personalOrganizationId === 'string' &&
+    organizationId.toLowerCase() === personalOrganizationId.toLowerCase()
+  );
+}
+
+/**
+ * The context, with the account's own personal organization read as
+ * Personal, as `isOwnerInContext` and `sharedArtifactWorkOrganizationId` do:
+ * work that organization owns is Personal work.
+ */
+export function personalWorkContext(
+  context: WorkspaceContext | undefined,
+  personalOrganizationId: string | null | undefined,
+): WorkspaceContext | undefined {
+  return context?.kind === 'organization' &&
+    isPersonalOrganization(context.organizationId, personalOrganizationId)
+    ? { kind: 'personal' }
+    : context;
+}
+
+/** Personal, or an account with no organization: no team or organization to use. */
+function withoutOrganization(
+  personal: boolean,
+  account: ShareResourceAccount | null,
+): boolean {
+  return personal || account?.hasOrganization === false;
+}
+
+/**
+ * The audiences a panel lists. Without an organization, team and organization
+ * sharing isn't something the person can use, so those rows don't show at
+ * all, not even greyed out. A resource already shared with a team or
+ * organization keeps that kind, and `buildShareAccessOptions` lists its current
+ * target, so the panel still says who has access.
+ */
+function shownAudiences(
+  offered: readonly ShareAccessKind[],
+  current: ShareAccess,
+  reasons: ShareAccessUnavailable,
+  hideOrganizationAudiences: boolean,
+): readonly ShareAccessKind[] {
+  if (!hideOrganizationAudiences) return offered;
+  const shown = offered.filter(
+    (kind) => kind === 'public' || kind === current.kind,
+  );
+  // With nothing left to pick (a plan or a run, or a resource whose public
+  // link is off), every row stays greyed with its reason, so the menu says why.
+  return shown.some((kind) => reasons[kind] === undefined) ? shown : offered;
 }
 
 /**
  * The General access rows for a share panel: the account's teams and
- * organizations, filtered to the selected organization context, with a
- * greyed-out reason for each audience the account can't use. A guest, a
- * disconnected account, or one without the resource's capability gets a
- * gate instead.
+ * organizations, filtered to the selected context, with a greyed-out reason
+ * for each audience the account can't use in an organization. A guest, a
+ * disconnected account, or one without the resource's capability gets a gate
+ * instead.
  */
 export function useShareAccessOptions({
   enabled,
@@ -141,6 +207,9 @@ export function useShareAccessOptions({
   const [attempt, setAttempt] = useState(0);
   const offersTeam = offered.includes('team');
   const offersOrganization = offered.includes('organization');
+  const personal = context?.kind === 'personal';
+  const contextOrganizationId =
+    context?.kind === 'organization' ? context.organizationId : null;
 
   useEffect(() => {
     if (!enabled) return undefined;
@@ -154,20 +223,35 @@ export function useShareAccessOptions({
       setFailed(false);
       try {
         const account = await loadAccount();
-        const ready = accountGate(account, requiredCapability) === null;
+        const loadedPersonal =
+          personal ||
+          isPersonalOrganization(
+            contextOrganizationId,
+            account?.personalOrganizationId,
+          );
+        // Without an organization nothing is listed, so nothing is fetched.
+        const lists =
+          !withoutOrganization(loadedPersonal, account) &&
+          accountGate(account, requiredCapability) === null;
         const [teams, organizations] = await Promise.all([
-          ready &&
+          lists &&
           offersTeam &&
           account?.capabilities.includes(TEAMS_CAPABILITY) === true
             ? listTeams('')
             : Promise.resolve([]),
-          ready &&
+          lists &&
           offersOrganization &&
           account?.capabilities.includes(ORGANIZATIONS_CAPABILITY) === true
             ? listOrganizations('')
             : Promise.resolve([]),
         ]);
-        if (current()) setLoaded({ account, teams, organizations });
+        if (current())
+          setLoaded({
+            account,
+            teams,
+            organizations,
+            personal: loadedPersonal,
+          });
       } catch {
         if (current()) setFailed(true);
       }
@@ -187,8 +271,10 @@ export function useShareAccessOptions({
     listOrganizations,
     listTeams,
     loadAccount,
+    contextOrganizationId,
     offersOrganization,
     offersTeam,
+    personal,
     requiredCapability,
     subscribeAccountChanged,
   ]);
@@ -198,27 +284,40 @@ export function useShareAccessOptions({
   return useMemo((): ShareAccessOptionsState => {
     if (failed) return { status: 'failed', retry };
     if (loaded === null) return { status: 'loading' };
+    const workContext = personalWorkContext(
+      context,
+      loaded.account?.personalOrganizationId,
+    );
+    const personalHere = workContext?.kind === 'personal';
+    // Leaving Personal waits for the teams and organizations it skipped.
+    if (loaded.personal && !personalHere) return { status: 'loading' };
     const gate = accountGate(loaded.account, requiredCapability);
     if (gate !== null) return { status: 'gate', gate, account: loaded.account };
     const personalId = loaded.account?.personalOrganizationId;
+    const reasons: ShareAccessUnavailable = {
+      ...accountUnavailable(loaded.account, workContext),
+      ...unavailable,
+    };
     return {
       status: 'ready',
       account: loaded.account,
       options: buildShareAccessOptions({
-        offered,
+        offered: shownAudiences(
+          offered,
+          current,
+          reasons,
+          withoutOrganization(personalHere, loaded.account),
+        ),
         current,
         teams: loaded.teams.filter((team) =>
-          inContext(team.organizationId, context),
+          inContext(team.organizationId, workContext),
         ),
         organizations: loaded.organizations.filter(
           (organization) =>
             organization.id !== personalId &&
-            inContext(organization.id, context),
+            inContext(organization.id, workContext),
         ),
-        unavailable: {
-          ...accountUnavailable(loaded.account, context),
-          ...unavailable,
-        },
+        unavailable: reasons,
         ...(describe === undefined ? {} : { describe }),
       }),
     };

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import type * as NodeFs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -10,16 +11,18 @@ import { CanopyOperationError } from '../../../runtime/errors';
 import type { CanopyHandlerContext } from '../../../runtime/types';
 import { createCoreOperationHandlers, OperationService } from '..';
 import {
-  backupOperationLedger,
   OPERATION_LEDGER_COMPACTION_BATCH_SIZE,
   OPERATION_LEDGER_COMPACTION_INTERVAL,
   OPERATION_LEDGER_SCHEMA_VERSION,
   OperationLedger,
-  restoreOperationLedgerBackup,
-  returnOperationLedger,
   type OperationAcceptRequest,
   type OperationLedgerRetentionResult,
 } from '../ledger';
+import {
+  backupOperationLedger,
+  restoreOperationLedgerBackup,
+  returnOperationLedger,
+} from '../ledger/backup';
 import { DatabaseSync } from 'node:sqlite';
 import {
   CoreOperationLedgerSettleDispatchResultSchema,
@@ -967,6 +970,39 @@ describe('Operation ledger qualification: keyed admission attempts (CAN-8006)', 
     expect(OPERATION_LEDGER_SCHEMA_VERSION).toBe(3);
     expect(storedToken(operation.operationId)).toBe('attempt-a');
     ledger = open();
+  });
+
+  it('flushes the backup copy through a read-write handle only when the host needs one (Windows, CAN-9905)', async () => {
+    const fs = jest.requireActual<typeof NodeFs>('node:fs');
+    const opened = jest.spyOn(fs, 'openSync');
+    const flags = (copy: string): unknown[] =>
+      opened.mock.calls
+        .filter(([path]) => String(path).endsWith(copy))
+        .map(([, flag]) => flag);
+    try {
+      ledger.accept(request({ receipt: own }));
+      await backup('backups/operation-ledger/read-only.sqlite');
+      // The flush, and the digest's read, open the copy read-only.
+      expect(flags('read-only.sqlite')).toContain('r');
+      expect(flags('read-only.sqlite')).not.toContain('r+');
+      const record = await backupOperationLedger(ledger, {
+        dataRoot: dir,
+        backupPath: 'backups/operation-ledger/write-handle.sqlite',
+        isOutsideCheckouts: outside,
+        clock: () => now,
+        syncDirectory: (): Promise<'flushed'> => Promise.resolve('flushed'),
+        flushRequiresWriteHandle: true,
+      });
+      // Only the flush takes the read-write handle.
+      expect(
+        flags('write-handle.sqlite').filter((flag) => flag === 'r+'),
+      ).toHaveLength(1);
+      expect(record.backupPath).toBe(
+        'backups/operation-ledger/write-handle.sqlite',
+      );
+    } finally {
+      opened.mockRestore();
+    }
   });
 
   it('reports an unfinished keyed row as its own attempt only to the token that made it', () => {

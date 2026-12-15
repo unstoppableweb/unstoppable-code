@@ -1,14 +1,30 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { join, resolve, sep } from 'node:path';
 import { registeredCanopyDataRootResolver } from '@canopy/execution-engine/node/lib/canopy-data-root-registration';
 import { isBotId, type BotId } from '@canopy/protocol/chat-targets';
 
+const scopedMemoryDataDir = new AsyncLocalStorage<string>();
+
 /**
- * The data root the host registered, or null before it registered one. The
- * Electron host registers it when it loads its data paths, before any memory
- * operation runs.
+ * Binds `dataDir` for memory path containment checks within `fn` without
+ * mutating the process-global data root resolver (CAN-9910 M1b).
+ */
+export function runWithMemoryDataDir<T>(dataDir: string, fn: () => T): T {
+  return scopedMemoryDataDir.run(dataDir, fn);
+}
+
+/**
+ * The data root for the active async context or registered host, or null when
+ * neither is bound. The Electron host registers a resolver when it loads its
+ * data paths; core-daemon scopes each module's data root via
+ * {@link runWithMemoryDataDir}.
  */
 export function registeredMemoryDataDir(): string | null {
-  return registeredCanopyDataRootResolver()?.() ?? null;
+  return (
+    scopedMemoryDataDir.getStore() ??
+    registeredCanopyDataRootResolver()?.() ??
+    null
+  );
 }
 
 /** Parent directory for every Bot's local memory scope under `dataDir`. */

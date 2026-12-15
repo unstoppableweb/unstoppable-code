@@ -8,7 +8,12 @@ import {
   type ShareablePluginRef,
 } from '@canopy/protocol/plugins';
 import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
-import type { ScheduledActivity } from '@canopy/desktop-shared/types';
+import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
+import type { SharedAgentDetail } from '@canopy/execution-engine/types/agent-models';
+import type {
+  ChatTabPluginSelections,
+  ScheduledActivity,
+} from '@canopy/desktop-shared/types';
 import type { SharedCollectionConversionResult } from '@canopy/desktop-shared/collections/shared-collection-payload';
 import { sha256Hex } from './content-hash';
 
@@ -48,18 +53,68 @@ export function unpublishedWhenDifferent(
  * unknown and the panel's stale-link state decides.
  */
 export function pluginUnpublishedChanges(
-  local: { readonly name: string; readonly description?: string | null },
+  local: {
+    readonly name: string;
+    readonly description?: string | null;
+    readonly refKey?: string;
+  },
   shared: {
     readonly name: string;
     readonly description: string | null;
+    readonly refKey?: string;
     readonly publicShare?: { readonly upToDate: boolean } | null;
   },
 ): UnpublishedChangesFact {
   if (
     local.name.trim() !== shared.name ||
-    (local.description ?? null) !== shared.description
+    (local.description ?? null) !== shared.description ||
+    // An older share named the plugin otherwise (CAN-10032).
+    (local.refKey !== undefined &&
+      shared.refKey !== undefined &&
+      local.refKey !== shared.refKey)
   )
     return { unpublishedChanges: true };
+  return shared.publicShare?.upToDate === false
+    ? {}
+    : { unpublishedChanges: false };
+}
+
+/**
+ * A model preset's shared version is its document (`serializeSharedAgentForHash`,
+ * the bytes the cloud hashes) plus any package it ships. The hash leaves out
+ * plugin pins and package files, so a match vouches for the whole version only
+ * when there is neither: the preset selects no plugins, skills or collections,
+ * and the share has no package (CAN-10117). Then a match is `false`, and the
+ * dialog offers no Publish update. Any other match stays unknown.
+ *
+ * Accepted gap: the package analysis also scans the instructions, so a local
+ * skill made after a package-free share and invoked by unchanged instructions
+ * would make a package that a match reports as published.
+ */
+export function agentUnpublishedChanges(
+  local: {
+    readonly contentHash: string | null;
+    readonly pluginSelections: ChatTabPluginSelections;
+  },
+  shared: Pick<
+    SharedAgentDetail,
+    'contentHash' | 'package' | 'distributionMode' | 'publicShare'
+  >,
+): UnpublishedChangesFact {
+  const fact = unpublishedWhenDifferent(local.contentHash, shared.contentHash);
+  if (fact.unpublishedChanges === true || local.contentHash === null)
+    return fact;
+  const selections = normalizePluginSelections(local.pluginSelections);
+  const selectsNothing =
+    selections.collectionIds.length === 0 &&
+    selections.skillRefs.length === 0 &&
+    selections.pluginRefs.length === 0 &&
+    (selections.mcpServerRefs?.length ?? 0) === 0 &&
+    (selections.mcpHttpAuthPreferences?.length ?? 0) === 0;
+  const sharesNoPackage =
+    shared.package === undefined && shared.distributionMode !== 'package';
+  if (!selectsNothing || !sharesNoPackage) return {};
+  // A stale public link still has its own copy to publish.
   return shared.publicShare?.upToDate === false
     ? {}
     : { unpublishedChanges: false };

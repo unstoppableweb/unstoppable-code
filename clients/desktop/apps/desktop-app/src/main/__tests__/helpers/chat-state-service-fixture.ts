@@ -12,6 +12,7 @@ import {
   type ChatRuntimeStatus,
 } from '@canopy/desktop-shared/types';
 import { getChatQueueService } from '../../services/chat-queue-service';
+import type { ChatScopeRoute } from '../../canopy-runtime/daemon-chat-scope-route';
 import type { ChatScopeKey } from '../../services/chat-state-contracts';
 import { ChatStateService } from '../../services/chat-state-service';
 import { ChatStateV2Repository } from '../../services/chat-state-v2-repository';
@@ -33,7 +34,9 @@ export interface ChatStateServiceFixture {
 }
 
 export function createChatStateServiceFixture(options?: {
-  canonicalPaths: true;
+  canonicalPaths?: true;
+  /** The scope route the service fences through (default: its own). */
+  scopeRoute?: ChatScopeRoute;
 }): ChatStateServiceFixture {
   const tempDir = mkdtempSync(join(tmpdir(), 'canopy-chat-state-fixture-'));
   const repository = new ChatStateV2Repository(
@@ -74,6 +77,7 @@ export function createChatStateServiceFixture(options?: {
     cleanupSession: (): Promise<void> => Promise.resolve(),
     // Fixture commands must not start the host's observability disk writer.
     recordDiagnostic: (): void => undefined,
+    ...(options?.scopeRoute && { scopeRoute: options.scopeRoute }),
   });
 
   return {

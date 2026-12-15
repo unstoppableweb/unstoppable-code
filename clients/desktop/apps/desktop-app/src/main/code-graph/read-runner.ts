@@ -97,7 +97,3 @@ export function cancelCodeGraphReadsForWorkspace(
 export function shutdownCodeGraphReadWorkers(): Promise<void> {
   return scheduler.shutdown();
 }
-
-export function resetCodeGraphReadRunnerForTests(): void {
-  scheduler.resetForTests();
-}

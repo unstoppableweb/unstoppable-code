@@ -13,7 +13,7 @@ import { getDataDir } from '../lib/paths';
 import {
   hasActiveChatWork,
   subscribeChatSessionActivity,
-} from '../agents/session-manager';
+} from '@canopy/core-runtime/node/agent/session';
 import { getCanopyReleaseFlavor } from '../lib/app-identity';
 import {
   getInternalReleaseIndicatorForDisplay,

@@ -116,7 +116,7 @@ const REVIEWED_RELEASE_OVERLAYS = Object.freeze({
   'apps/desktop-app/tests/electron/workflowRunsSection.mjs': Object.freeze({
     original: null,
     installed:
-      'a86090169e151f287adc4c9ea2346cfc96f9427ab5ed6969fcef1efd9106d694',
+      '1dd9ad114a717390bf4812db8467b3e8d1cdd466eb38dfbb9294d237f9bed3df',
   }),
   'apps/desktop-app/tests/performance/monitor.mjs':
     '5d644bd000078fce4776cc0f8d09072cfc3ec719cf98da331dd1e27db53de02c',

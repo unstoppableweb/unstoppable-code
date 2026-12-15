@@ -5,7 +5,7 @@ import {
 } from './workflow-install-provenance';
 import type { WorkflowProvenanceVia } from '@canopy/protocol/pipelines';
 import { createHash, randomUUID } from 'node:crypto';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type { PipelineDefinitionRemote } from '@canopy/core-runtime/node/pipeline';
 import {
   mkdir,
@@ -688,13 +688,16 @@ async function publishManagedRevision(
   await mkdir(dirname(file), { recursive: true });
   const temporary = `${file}.${randomUUID()}.tmp`;
   try {
+    // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes the curated catalog's managed cache under managed/<identity>/<key>/<hash>/pipeline.yaml, never pipeline-package-installs.json (that goes through upsertPipelinePackageInstall); remove when the installs row drops its resolver from this file.
     await writeFile(temporary, detail.rawPipeline, {
       encoding: 'utf8',
       flag: 'wx',
     });
     await assertCurrentCredentials(context);
+    // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes the curated catalog's managed cache under managed/<identity>/<key>/<hash>/pipeline.yaml, never pipeline-package-installs.json (that goes through upsertPipelinePackageInstall); remove when the installs row drops its resolver from this file.
     await rename(temporary, file);
   } finally {
+    // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes the curated catalog's managed cache under managed/<identity>/<key>/<hash>/pipeline.yaml, never pipeline-package-installs.json (that goes through upsertPipelinePackageInstall); remove when the installs row drops its resolver from this file.
     await rm(temporary, { force: true }).catch(() => undefined);
   }
   return file;
@@ -774,6 +777,7 @@ async function rememberManagedSummary(
       await mkdir(dirname(file), { recursive: true });
       const temporary = `${file}.${randomUUID()}.tmp`;
       try {
+        // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes the curated catalog's managed cache under managed/<identity>/<key>/metadata.json, never pipeline-package-installs.json (that goes through upsertPipelinePackageInstall); remove when the installs row drops its resolver from this file.
         await writeFile(
           temporary,
           JSON.stringify({
@@ -785,8 +789,10 @@ async function rememberManagedSummary(
           'utf8',
         );
         await assertCurrentCredentials(context);
+        // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes the curated catalog's managed cache under managed/<identity>/<key>/metadata.json, never pipeline-package-installs.json (that goes through upsertPipelinePackageInstall); remove when the installs row drops its resolver from this file.
         await rename(temporary, file);
       } finally {
+        // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes the curated catalog's managed cache under managed/<identity>/<key>/metadata.json, never pipeline-package-installs.json (that goes through upsertPipelinePackageInstall); remove when the installs row drops its resolver from this file.
         await rm(temporary, { force: true }).catch(() => undefined);
       }
     });

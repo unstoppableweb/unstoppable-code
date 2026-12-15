@@ -3,8 +3,8 @@ import type {
   McpAccountConnectParams,
   McpAccountConnectResult,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '@canopy/core-runtime';
-import { KeyedOutcomes } from '@canopy/core-runtime/node/operations';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { KeyedOutcomes } from '@canopy/core-runtime/node/operations/keyed-outcomes';
 import { connectMcpAccount, type CopyToCloudDeps } from '../mcp/copy-to-cloud';
 import type { DesktopDomainAdapter } from './desktop-runtime';
 

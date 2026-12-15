@@ -10,14 +10,14 @@ import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import { resolveGatewayModelEntry } from '@canopy/execution-engine/lib/gateway-model-availability';
 import { isOllamaModel } from '@canopy/desktop-shared/types';
 import type { CodexConfig } from '@canopy/execution-engine/lib/codex-model-config';
-import { getCodexGatewayProxyService } from '../agents/codex-gateway-proxy-service';
+import { getCodexGatewayProxyService } from '@canopy/core-runtime/node/agent/providers/codex';
 import {
   CLAUDE_BROKER_ALLOWED_PATHS,
   CLAUDE_BROKER_ALLOWED_QUERIES,
   CLAUDE_BROKER_FORWARD_HEADERS,
   CODEX_BROKER_ALLOWED_PATHS,
   LOOPBACK_BROKER_AUTH_TOKEN,
-} from '../agents/gateway-broker-routes';
+} from '@canopy/desktop-shared/node/agent/gateway-broker-routes';
 import { getModelGatewayRequirementForOwner } from '../lib/model-gateway-state';
 import { recordAccountProxyResponse } from './attribution';
 import { ACCOUNT_PROXY_CODEX_PROVIDER_ID } from './codex-provider';

@@ -7,35 +7,20 @@
 // `ai-credits-routing.ts` so those callers stay light to load.
 
 import type {
-  AgentProviderType,
   AiCreditsRoutingState,
   ChatSendMessageRequest,
-  ModelHarness,
   NativeAccountProvider,
 } from '@canopy/desktop-shared/types';
-import { isAiCreditsRoutingInEffect } from '@canopy/desktop-shared/ai-credits-routing-state';
+import {
+  billedProviderFor,
+  isAiCreditsRoutingInEffect,
+} from '@canopy/desktop-shared/ai-credits-routing-state';
 import {
   getNativeAccountChangedAt,
   getNativeSubscriptionRestoredAt,
 } from './native-account-change';
 
-/**
- * The billed provider whose account change can end a chat's session routing:
- * the chat's provider when it is Claude or Codex, else its pinned harness when
- * that is, else unknown (an Auto chat before its first turn).
- */
-export function billedProviderFor(
-  providerType?: AgentProviderType,
-  executionHarness?: ModelHarness,
-): NativeAccountProvider | undefined {
-  if (providerType === 'claude' || providerType === 'codex') {
-    return providerType;
-  }
-  if (executionHarness === 'claude' || executionHarness === 'codex') {
-    return executionHarness;
-  }
-  return undefined;
-}
+export { billedProviderFor };
 
 /**
  * A chat's stored routing, or `undefined` when it no longer applies: session

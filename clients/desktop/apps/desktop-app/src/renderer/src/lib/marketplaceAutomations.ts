@@ -1,3 +1,4 @@
+import { automationIdsShownRunning } from '@canopy/desktop-shared/lib/automation-run-phase';
 import type {
   ScheduledActivity,
   ScheduledActivityRun,
@@ -24,13 +25,8 @@ function automationLastRun(
   activity: ScheduledActivity,
   recentRuns: readonly ScheduledActivityRun[],
 ): WorkflowLastRun | null {
-  if (
-    recentRuns.some(
-      (run) => run.activityId === activity.id && run.status === 'running',
-    )
-  ) {
+  if (automationIdsShownRunning(recentRuns).has(activity.id))
     return { state: 'running' };
-  }
   for (const run of recentRuns) {
     if (run.activityId !== activity.id) continue;
     const { status } = run;

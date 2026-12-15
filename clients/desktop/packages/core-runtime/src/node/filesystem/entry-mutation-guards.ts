@@ -179,7 +179,7 @@ export async function assertCreatableEntryInsideRoot(
   }
 }
 
-async function resolveThroughExistingAncestor(
+export async function resolveThroughExistingAncestor(
   pathValue: string,
 ): Promise<string> {
   const missingSegments: string[] = [];

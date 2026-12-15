@@ -9,7 +9,7 @@ import { listWorkEntryIds } from '../lib/cowork-work-entries';
 import { assertBotTurnHomeAvailable } from './bot-home';
 import { isBotsExperimentEnabled } from './gate';
 import { readBotPrimary } from './primary-chat';
-import { getBotRegistryStore } from './registry-store';
+import { getBotRegistryStore } from './store-runtime';
 
 /**
  * Which chat a Bot scope check admits (CAN-7400 F1/F2):

@@ -5,9 +5,10 @@ import {
   CodexNotInstalledError,
   withInstalledCodex,
 } from '../codex/codex-executable-availability';
-import { resolveCodexHomeWithoutSpawn } from '../codex/resolve-codex-home';
+import { resolveCodexHomeWithoutSpawn } from '@canopy/core-runtime/node/agent/providers/codex';
 import {
   CodexAppServerJsonRpcError,
+  isCodexAppServerRequestTimeoutError,
   type CodexRuntimeAdmin,
 } from '@canopy/execution-engine/node/codex-runtime';
 import { isPathInside } from '../lib/path-safety';
@@ -22,11 +23,10 @@ import type { PluginInstalledResponse } from '@canopy/execution-engine/node/code
 import type { PluginListParams } from '@canopy/execution-engine/node/codex-runtime/generated/v2/PluginListParams';
 import type { PluginListResponse } from '@canopy/execution-engine/node/codex-runtime/generated/v2/PluginListResponse';
 import type { PluginMarketplaceEntry } from '@canopy/execution-engine/node/codex-runtime/generated/v2/PluginMarketplaceEntry';
-import type { PluginReadParams } from '@canopy/execution-engine/node/codex-runtime/generated/v2/PluginReadParams';
-import type { PluginReadResponse } from '@canopy/execution-engine/node/codex-runtime/generated/v2/PluginReadResponse';
 import type { PluginSource } from '@canopy/execution-engine/node/codex-runtime/generated/v2/PluginSource';
 import type { PluginSummary } from '@canopy/execution-engine/node/codex-runtime/generated/v2/PluginSummary';
 import { curatedCodexRefreshHash } from './curated-plugin-display';
+import { notePluginCatalogEffects } from './plugin-catalog-store';
 import { isCuratedCatalogKey } from '@canopy/protocol/plugin-catalog';
 import {
   readPluginCopyProviderEvidence,
@@ -41,6 +41,8 @@ export interface CodexMarketplaceOperationResult {
   marketplaceName?: string;
   installedRoot?: string;
   alreadySatisfied?: boolean;
+  /** The Codex process that answered an accepted `marketplace/add`. */
+  codexProcess?: number;
   error?: string;
   structurallyInvalidAtRevision?: string;
   structuralRevisionFallback?: string;
@@ -96,6 +98,21 @@ async function withConnection<T>(
       MARKETPLACE_OPERATION_TIMEOUT_MS,
       'Codex marketplace operation',
     ),
+  );
+}
+
+/** `withConnection`, running `onSend` at the last point before the write; a
+ * throw there sends nothing. Only the process it names can answer. */
+function withConnectionOnSend<T>(
+  onSend: (processNumber: number) => void,
+  action: (admin: CodexRuntimeAdmin) => Promise<T>,
+): Promise<T> {
+  return withConnection((admin) =>
+    action({
+      ...admin,
+      request: (method, params, profile) =>
+        admin.request(method, params, profile, { beforeSend: onSend }),
+    }),
   );
 }
 
@@ -225,14 +242,19 @@ export async function addCodexMarketplace(
     repairEquivalentSourceConflict: true,
   },
 ): Promise<CodexMarketplaceOperationResult> {
+  let codexProcess: number | undefined;
+  const recordProcess = (processNumber: number): void => {
+    codexProcess = processNumber;
+  };
   try {
-    const response = await withConnection((connection) =>
+    const response = await withConnectionOnSend(recordProcess, (connection) =>
       connection.request('marketplace/add', {
         source,
       } satisfies MarketplaceAddParams),
     );
     return {
       accepted: true,
+      codexProcess,
       marketplaceName: response.marketplaceName,
       installedRoot: response.installedRoot,
       alreadySatisfied: response.alreadyAdded,
@@ -282,6 +304,7 @@ export async function addCodexMarketplace(
     }
     return {
       accepted: alreadySatisfied,
+      codexProcess,
       marketplaceName,
       alreadySatisfied: alreadySatisfied ? true : undefined,
       error: message,
@@ -348,8 +371,19 @@ export async function removeCodexMarketplace(
 export async function listCodexPlugins(
   cwds?: string[],
 ): Promise<PluginListResponse> {
-  return readPluginCopyProviderEvidence('plugin/list', () =>
-    withConnection((connection) =>
+  return (await checkCodexPlugins(cwds)).listing;
+}
+
+/** The list, and the Codex process that answered it. */
+export async function checkCodexPlugins(
+  cwds?: string[],
+): Promise<{ listing: PluginListResponse; codexProcess: number | undefined }> {
+  let codexProcess: number | undefined;
+  const recordProcess = (processNumber: number): void => {
+    codexProcess = processNumber;
+  };
+  const listing = await readPluginCopyProviderEvidence('plugin/list', () =>
+    withConnectionOnSend(recordProcess, (connection) =>
       connection.request('plugin/list', {
         cwds: cwds ?? null,
         // Explicit kinds, never null/omitted: non-explicit kinds add the
@@ -362,23 +396,106 @@ export async function listCodexPlugins(
       } satisfies PluginListParams),
     ),
   );
+  return { listing, codexProcess };
 }
 
-export async function readCodexPlugin(
-  params: PluginReadParams,
-): Promise<PluginReadResponse> {
-  return withConnection((connection) =>
-    connection.request('plugin/read', params),
-  );
+export type CodexPluginInstallOutcome =
+  /** Never sent, and never will be. */
+  | { kind: 'dropped'; error: Error }
+  | { kind: 'answered'; response: PluginInstallResponse }
+  /** Codex's own error, in time. */
+  | { kind: 'failed'; error: CodexAppServerJsonRpcError }
+  /** Sent, and Codex may still finish it. */
+  | { kind: 'unknown'; error: Error };
+
+const INSTALL_ANSWER_LIMIT_MS = 30_000;
+
+/** Names (lowercase) of plugins whose install was sent and isn't over. */
+const installsInFlight = new Set<string>();
+
+export const codexInstallOpen = (): boolean => installsInFlight.size > 0;
+
+/** Why the plugin can't be installed or uninstalled in Codex right now. */
+export function codexPluginInstallConflict(pluginName: string): Error | null {
+  return installsInFlight.has(pluginName.toLowerCase())
+    ? new Error('Codex is still adding this plugin. Try again in a moment.')
+    : null;
 }
 
-export async function installCodexPlugin(
+async function announceLateInstallEnd(): Promise<void> {
+  notePluginCatalogEffects();
+  const { notifyInstalledItemsChanged } =
+    await import('../installed-items/installed-item-events');
+  notifyInstalledItemsChanged();
+}
+
+/**
+ * Owns one `plugin/install` until it is over (CAN-7546). It is sent only while
+ * the caller still waits for it, and only to `checkedProcess`, the process that
+ * answered the caller's own check. Once sent it isn't over until Codex answers,
+ * its process ends or the connection stops waiting, even after the caller was
+ * told `unknown`.
+ */
+export function installCodexPlugin(
   params: PluginInstallParams,
+  checkedProcess: number | undefined,
   validateCurrent?: () => Promise<void>,
-): Promise<PluginInstallResponse> {
-  return withConnection(async (connection) => {
-    await validateCurrent?.();
-    return connection.request('plugin/install', params);
+): Promise<CodexPluginInstallOutcome> {
+  const name = params.pluginName.toLowerCase();
+  const conflict = codexPluginInstallConflict(name);
+  if (conflict) return Promise.resolve({ kind: 'dropped', error: conflict });
+  return new Promise((resolve) => {
+    let state: 'waiting' | 'sent' | 'unanswered' | 'over' = 'waiting';
+    const unanswered: CodexPluginInstallOutcome = {
+      kind: 'unknown',
+      error: new Error('Codex may still be adding this plugin.'),
+    };
+    const finish = (outcome: CodexPluginInstallOutcome): void => {
+      if (state === 'over') return;
+      const late = state === 'unanswered';
+      if (state !== 'waiting') installsInFlight.delete(name);
+      state = 'over';
+      clearTimeout(timer);
+      resolve(outcome);
+      if (late) void announceLateInstallEnd().catch(() => undefined);
+    };
+    let timer = setTimeout(() => {
+      fail(new Error("Codex wasn't ready, so this wasn't added. Try again."));
+    }, MARKETPLACE_OPERATION_TIMEOUT_MS);
+    const beforeSend = (processNumber: number): void => {
+      if (state !== 'waiting') throw new Error('The install is over.');
+      const sendConflict = codexPluginInstallConflict(name);
+      if (sendConflict) throw sendConflict;
+      if (processNumber !== checkedProcess)
+        throw new Error("Codex restarted, so this wasn't added. Try again.");
+      state = 'sent';
+      installsInFlight.add(name);
+      clearTimeout(timer);
+      // Its own clock: the connection's stops while Codex's output is paused.
+      timer = setTimeout(() => {
+        state = 'unanswered';
+        resolve(unanswered);
+      }, INSTALL_ANSWER_LIMIT_MS);
+    };
+    const fail = (error: unknown): void => {
+      // The connection keeps a request it timed out: `onLateResponse` ends it.
+      if (state !== 'waiting' && isCodexAppServerRequestTimeoutError(error))
+        return;
+      const cause = error instanceof Error ? error : new Error(String(error));
+      if (state === 'waiting') finish({ kind: 'dropped', error: cause });
+      else if (error instanceof CodexAppServerJsonRpcError)
+        finish({ kind: 'failed', error });
+      else finish({ kind: 'unknown', error: cause });
+    };
+    withInstalledCodex(async () => {
+      await validateCurrent?.();
+      return getCodexRuntimeService()
+        .admin()
+        .request('plugin/install', params, undefined, {
+          beforeSend,
+          onLateResponse: () => finish(unanswered),
+        });
+    }).then((response) => finish({ kind: 'answered', response }), fail);
   });
 }
 
@@ -470,10 +587,10 @@ export async function refreshCuratedCodexPlugins(
   let refreshed = false;
   const state = await readCuratedCodexState(async (codexHome) => ({
     codexHome,
-    listing: await listCodexPlugins(),
+    ...(await checkCodexPlugins()),
   }));
   if (!state) return false;
-  const { codexHome, listing } = state;
+  const { codexHome, listing, codexProcess } = state;
   if (listing.marketplaceLoadErrors.length) return false;
   const marketplaces = listing.marketplaces.filter(
     (row) => row.name === marketplaceName,
@@ -515,18 +632,23 @@ export async function refreshCuratedCodexPlugins(
     )
       continue;
     curatedRefreshAttempts.set(attemptKey, hash);
-    try {
-      await installCodexPlugin({
+    const outcome = await installCodexPlugin(
+      {
         marketplacePath: codexMarketplaceManifestPath(expectedRoot),
         remoteMarketplaceName: null,
         pluginName: plugin.name,
-      });
+      },
+      codexProcess,
+    );
+    if (outcome.kind === 'answered') {
       refreshed = true;
-    } catch (error) {
-      process.stderr.write(
-        `[plugins] Curated Codex refresh failed for ${plugin.name}: ${errorMessage(error)}\n`,
-      );
+      continue;
     }
+    // Nothing was sent, so the next sync may try this revision again.
+    if (outcome.kind === 'dropped') curatedRefreshAttempts.delete(attemptKey);
+    process.stderr.write(
+      `[plugins] Curated Codex refresh failed for ${plugin.name}: ${outcome.error.message}\n`,
+    );
   }
   return refreshed;
 }

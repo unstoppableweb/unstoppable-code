@@ -28,7 +28,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { LegacyChatInput } from './legacy-chat-input';
-import { loadLegacyChatMigrationSource } from './legacy-chat-migration';
+import { loadLegacyChatMigrationSource } from '../services/chat-state-v2-repository';
 import { dirname, join } from 'node:path';
 import { CHAT_UNIT_LABEL } from '@canopy/protocol';
 import {
@@ -1085,6 +1085,38 @@ export async function createWorkEntry(
   projectId: string,
   options?: CreateWorkEntryOptions & { firstTask?: true },
 ): Promise<CreatedWorkEntry | AlreadyProvisionedWorkEntry> {
+  const createdBy = options?.createdBy;
+  if (createdBy === undefined) return createWorkEntryNow(projectId, options);
+  // CAN-10092: a Bot's new entry is admitted against its work limit; a
+  // replay of an entry it already made (a planned id) is not refused.
+  // CAN-10110: the read here is only a hint. The replay holds only if the
+  // entry is still there in the transaction that would create it; when it
+  // is gone, nothing was written and the start is admitted like a new one.
+  const id = options?.id;
+  if (id !== undefined) {
+    const file = await workEntryRepository.readIfPresent(
+      resolveWorkEntryWorkspaceId(projectId),
+    );
+    if (file?.entries.some((entry) => entry.id === id)) {
+      try {
+        return await createWorkEntryNow(projectId, options, 'replay-only');
+      } catch (error) {
+        if (!(error instanceof ReplayedEntryGoneError)) throw error;
+      }
+    }
+  }
+  const { admitBotStart } = await import('../bots/bot-work-limit');
+  return admitBotStart(createdBy, () => createWorkEntryNow(projectId, options));
+}
+
+/** The planned entry a replay expected was removed before its transaction. */
+class ReplayedEntryGoneError extends Error {}
+
+async function createWorkEntryNow(
+  projectId: string,
+  options?: CreateWorkEntryOptions & { firstTask?: true },
+  replay: 'create' | 'replay-only' = 'create',
+): Promise<CreatedWorkEntry | AlreadyProvisionedWorkEntry> {
   const effectTarget = resolveBotEffectTarget({ projectId });
   if (effectTarget.kind === 'unresolved')
     throw new DiscoveryError('not_found', 'Task was not found.');
@@ -1230,6 +1262,11 @@ export async function createWorkEntry(
       throw new IdentifierValidationError(
         `Invalid work entry id: must be at most ${String(NEW_ID_MAX_LENGTH)} characters`,
       );
+    if (
+      replay === 'replay-only' &&
+      !file.entries.some((entry) => entry.id === id)
+    )
+      throw new ReplayedEntryGoneError('The planned work entry was removed.');
     if (file.entries.some((entry) => entry.id === id)) {
       const row = file.entries.find((entry) => entry.id === id) ?? {
         id,

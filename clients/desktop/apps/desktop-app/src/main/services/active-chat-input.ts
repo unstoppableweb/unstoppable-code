@@ -34,6 +34,10 @@ import {
 } from '../bots/primary-chat';
 import { DiscoveryError } from '../project-discovery/errors';
 import type { BotChatAddress } from '@canopy/desktop-shared/lib/bot-discovery';
+import {
+  getActiveChatIds,
+  getSession,
+} from '@canopy/core-runtime/node/agent/session';
 
 async function resolveBotInputAddress(
   address: BotChatAddress,
@@ -56,7 +60,7 @@ export interface ChatLifecycleTarget {
 export async function resolveCanonicalChatAddress(
   target: ChatLifecycleTarget,
 ): Promise<CanonicalChatAddress | null> {
-  const { resolveAuthorizedChat } =
+  const { resolveAuthorizedChatTarget } =
     await import('../project-discovery/chat-target');
   const { readBotEntries } = await import('../project-discovery/bots/target');
   const projectId = resolveCoworkWorkspaceId(
@@ -104,7 +108,9 @@ export async function resolveCanonicalChatAddress(
     requireBotWorkspace(botId);
     return address;
   }
-  const context = await resolveAuthorizedChat(
+  // CAN-10128: the route-following target read; only the address is used, so
+  // an archived chat still resolves as a watcher source.
+  const context = await resolveAuthorizedChatTarget(
     { projectId, taskId, chatId: target.chatId },
     { kind: 'app_advisor', chatId: target.chatId },
   );
@@ -206,7 +212,7 @@ export async function checkWatcherDeliveryIngress(
     );
     const { getAppAdvisorWatcherService } =
       await import('../app-advisor/watchers');
-    return getAppAdvisorWatcherService().checkDeliveryIngress(
+    return await getAppAdvisorWatcherService().checkDeliveryIngress(
       request.watcherDeliveryId,
       address,
     );
@@ -328,8 +334,6 @@ export function getActiveChatInputProvider(): ActiveChatInputProvider {
         const queued = runtime?.queuedMessages?.[0];
         if (queued)
           return { state: 'pending', inputId: queued.request.userMessageId };
-        const { getActiveChatIds, getSession } =
-          await import('../agents/session-manager');
         if (
           getActiveChatIds(target.projectId, target.worktreeId).includes(
             target.chatId,

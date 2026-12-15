@@ -11,7 +11,12 @@
  * The same rule decides which interrupted sessions Home and the resume dialog
  * offer for an immediate resume; the descriptive helpers below only add the
  * blocking window's label and reset around it.
+ *
+ * Only subscription windows count: `subscriptionUsageLimits` drops Claude's
+ * `extra_usage` spend cap, which is neither evidence of exhaustion nor of
+ * headroom. No model or surface is passed, so every scoped window stays.
  */
+import { subscriptionUsageLimits } from '@canopy/desktop-shared/lib/subscription-usage';
 import type {
   AgentProviderType,
   AgentUsageOverview,
@@ -56,11 +61,12 @@ interface BlockingWindow {
 
 /** Every window confirmed at its limit, in snapshot order (primary first). */
 function blockingWindows(
-  rateLimits: ProviderRateLimitSnapshot[] | undefined,
+  provider: AgentProviderType,
+  rateLimits: readonly ProviderRateLimitSnapshot[] | undefined,
   nowMs: number,
 ): BlockingWindow[] {
   const blocking: BlockingWindow[] = [];
-  for (const limit of rateLimits ?? []) {
+  for (const limit of subscriptionUsageLimits({ provider, rateLimits })) {
     for (const window of [limit.primary, limit.secondary]) {
       if (window && windowBlocks(window, nowMs)) {
         const parsedResetMs = resetsAtMs(window.resetsAt);
@@ -87,10 +93,11 @@ function blockingWindows(
  * pointless right now.
  */
 export function hasBlockingRateLimit(
-  rateLimits: ProviderRateLimitSnapshot[] | undefined,
+  provider: AgentProviderType,
+  rateLimits: readonly ProviderRateLimitSnapshot[] | undefined,
   nowMs: number,
 ): boolean {
-  return blockingWindows(rateLimits, nowMs).length > 0;
+  return blockingWindows(provider, rateLimits, nowMs).length > 0;
 }
 
 function windowDurationMins(
@@ -145,10 +152,11 @@ export interface BlockingRateLimitDetail {
  * false. Ties keep the first window in snapshot order.
  */
 export function describeBlockingRateLimit(
-  rateLimits: ProviderRateLimitSnapshot[] | undefined,
+  provider: AgentProviderType,
+  rateLimits: readonly ProviderRateLimitSnapshot[] | undefined,
   nowMs: number,
 ): BlockingRateLimitDetail | null {
-  const blocking = blockingWindows(rateLimits, nowMs);
+  const blocking = blockingWindows(provider, rateLimits, nowMs);
   const first = blocking[0];
   if (!first) return null;
   const unknown = blocking.find((candidate) => candidate.resetMs === undefined);
@@ -213,7 +221,11 @@ export function sessionResumeReadiness(
   const summary = usage?.providers.find(
     (candidate) => candidate.provider === provider,
   );
-  const detail = describeBlockingRateLimit(summary?.rateLimits, nowMs);
+  const detail = describeBlockingRateLimit(
+    provider,
+    summary?.rateLimits,
+    nowMs,
+  );
   if (!detail) return READY;
   const fallbackMs =
     session.resetsAt !== undefined &&
@@ -320,11 +332,12 @@ export function summarizeResumeReadiness(
  * while another exhausted window has no reported reset.
  */
 export function selectBlockingResetAtMs(
-  rateLimits: ProviderRateLimitSnapshot[] | undefined,
+  provider: AgentProviderType,
+  rateLimits: readonly ProviderRateLimitSnapshot[] | undefined,
   nowMs: number,
 ): number | null {
   let latest: number | null = null;
-  for (const limit of rateLimits ?? []) {
+  for (const limit of subscriptionUsageLimits({ provider, rateLimits })) {
     for (const window of [limit.primary, limit.secondary]) {
       if (!windowBlocks(window, nowMs)) {
         continue;

@@ -53,6 +53,8 @@ export interface OwnedProcessHostPortOptions {
   readonly cwd: string;
   /** The environment hosts inherit before a launch's overrides. */
   readonly environment: () => Readonly<Record<string, string | undefined>>;
+  /** Windows agent hosts reject ambiguous keys after case-insensitive overrides. */
+  readonly refuseCaseAmbiguousKeys?: boolean;
   /** Host output that is not a channel frame, and host stderr; dropped without it. */
   readonly diagnostics?: (
     stream: 'stdout' | 'stderr',
@@ -60,14 +62,34 @@ export interface OwnedProcessHostPortOptions {
   ) => void;
 }
 
+export class ExecutionHostEnvironmentAmbiguousError extends Error {
+  constructor() {
+    super('Ambiguous execution host environment.');
+  }
+}
+
 function completeEnvironment(
+  refuseCaseAmbiguousKeys: boolean,
   ...sources: readonly (
     | Readonly<Record<string, string | undefined>>
     | undefined
   )[]
 ): Record<string, string> {
   const merged: Record<string, string | undefined> = {};
-  for (const source of sources) if (source) Object.assign(merged, source);
+  for (const source of sources) {
+    if (!source) continue;
+    if (refuseCaseAmbiguousKeys) {
+      // Remove variants in earlier layers only. Duplicates within one
+      // source must survive the merge so the final check can reject them.
+      const overrides = new Set(
+        Object.keys(source).map((key) => key.toUpperCase()),
+      );
+      for (const key of Object.keys(merged))
+        if (overrides.has(key.toUpperCase())) delete merged[key];
+    }
+    Object.assign(merged, source);
+  }
+  const seen = new Set<string>();
   const environment: Record<string, string> = {};
   for (const [key, value] of Object.entries(merged)) {
     // The primitive refuses a request with any such entry.
@@ -79,6 +101,11 @@ function completeEnvironment(
       value.includes('\0')
     )
       continue;
+    if (refuseCaseAmbiguousKeys) {
+      const folded = key.toUpperCase();
+      if (seen.has(folded)) throw new ExecutionHostEnvironmentAmbiguousError();
+      seen.add(folded);
+    }
     environment[key] = value;
   }
   return environment;
@@ -229,7 +256,7 @@ export async function runExecutionProbe(
       executable: request.executable,
       args: request.args,
       cwd,
-      environment: completeEnvironment(request.environment),
+      environment: completeEnvironment(false, request.environment),
       stdin: 'ignore',
       stderr: 'discard',
     });
@@ -324,6 +351,7 @@ export function createOwnedProcessHostPort(
         ...command,
         cwd: options.cwd,
         environment: completeEnvironment(
+          options.refuseCaseAmbiguousKeys === true,
           options.environment(),
           request.env,
           {

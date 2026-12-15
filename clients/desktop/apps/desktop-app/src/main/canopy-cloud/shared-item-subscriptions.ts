@@ -25,7 +25,9 @@
  * The ledger is device-local and best effort. A missing, unreadable or
  * unparseable file reads as empty and is rewritten on the next change. Every
  * exported entry point resolves or returns without throwing, because callers
- * fire and forget after their own local write already succeeded.
+ * fire and forget after their own local write already succeeded, except
+ * recordSharedItemLocalUninstallDurably, whose caller keeps a recovery record
+ * until it resolves.
  */
 
 import {
@@ -196,6 +198,9 @@ function parseLedgerAccount(
   };
 }
 
+/** Ledgers read as empty because their file couldn't be parsed. */
+const unparsedLedgers = new WeakSet<SharedItemSubscriptionLedger>();
+
 /** Normalize a parsed file, dropping malformed entries instead of failing. */
 function normalizeLedger(value: unknown): SharedItemSubscriptionLedger {
   if (
@@ -204,7 +209,9 @@ function normalizeLedger(value: unknown): SharedItemSubscriptionLedger {
     !Array.isArray(value.installs) ||
     !isRecord(value.byAccount)
   ) {
-    return emptyLedger();
+    const empty = emptyLedger();
+    unparsedLedgers.add(empty);
+    return empty;
   }
   const ledger = emptyLedger();
   for (const entry of value.installs) {
@@ -231,18 +238,23 @@ function normalizeLedger(value: unknown): SharedItemSubscriptionLedger {
   return ledger;
 }
 
-async function readLedgerFile(): Promise<SharedItemSubscriptionLedger> {
+async function readLedgerFile(
+  strict = false,
+): Promise<SharedItemSubscriptionLedger> {
   let raw: string;
   try {
     raw = await readFile(getSharedItemUpdateSubscriptionsFilePath(), 'utf8');
-  } catch {
+  } catch (error) {
+    // A strict read fails on anything but a missing file, which a retry may
+    // then read in full.
+    if (strict && !(isRecord(error) && error.code === 'ENOENT')) throw error;
     // Missing or unreadable: start empty, rewritten on the next change.
     return emptyLedger();
   }
   try {
     return normalizeLedger(JSON.parse(raw));
   } catch {
-    return emptyLedger();
+    return normalizeLedger(null);
   }
 }
 
@@ -280,11 +292,15 @@ function updateLedger<T>(
     changed: boolean;
     result: T;
   },
+  durable = false,
 ): Promise<T> {
   return serializeLedger(async () => {
-    const ledger = await readLedgerFile();
+    const ledger = await readLedgerFile(durable);
     const { changed, result } = mutate(ledger);
-    if (changed) await writeLedgerFile(ledger);
+    // A durable update rewrites an unchanged ledger too: a write whose flush
+    // failed may not be on disk yet. One that can't be parsed stays as found.
+    if (changed || (durable && !unparsedLedgers.has(ledger)))
+      await writeLedgerFile(ledger, durable);
     return result;
   });
 }
@@ -621,33 +637,50 @@ export function recordSharedItemUninstall(
 export function recordSharedItemLocalUninstall(
   input: SharedItemLocalUninstallRecord,
 ): void {
-  try {
-    if (
-      parseSharedItemKind(input.kind) === null ||
-      !isNonEmptyString(input.localId)
-    ) {
-      logMainProcessWarn(`${LOG_PREFIX} Ignored an invalid uninstall record.`);
-      return;
-    }
-    const record: SharedItemLocalUninstallRecord = {
-      kind: input.kind,
-      localId: input.localId,
-    };
-    void updateLedger((ledger) => ({
+  void recordLocalUninstall(input, false).catch(logUninstallRecordFailure);
+}
+
+/**
+ * recordSharedItemLocalUninstall, but resolves once the ledger change is on
+ * disk and rejects when it can't be written. The upload stays in the
+ * background.
+ */
+export function recordSharedItemLocalUninstallDurably(
+  input: SharedItemLocalUninstallRecord,
+): Promise<void> {
+  // A ledger that can't be read must not pass as one with nothing to remove.
+  return recordLocalUninstall(input, true);
+}
+
+async function recordLocalUninstall(
+  input: SharedItemLocalUninstallRecord,
+  durable: boolean,
+): Promise<void> {
+  if (
+    parseSharedItemKind(input.kind) === null ||
+    !isNonEmptyString(input.localId)
+  ) {
+    logMainProcessWarn(`${LOG_PREFIX} Ignored an invalid uninstall record.`);
+    return;
+  }
+  const record: SharedItemLocalUninstallRecord = {
+    kind: input.kind,
+    localId: input.localId,
+  };
+  await updateLedger(
+    (ledger) => ({
       changed: applyLocalUninstall(ledger, record),
       result: undefined,
-    }))
-      .then(() => flushSharedItemSubscriptions())
-      .catch((error: unknown) => {
-        logMainProcessWarn(`${LOG_PREFIX} Failed to record an uninstall.`, {
-          reason: describeError(error),
-        });
-      });
-  } catch (error) {
-    logMainProcessWarn(`${LOG_PREFIX} Failed to record an uninstall.`, {
-      reason: describeError(error),
-    });
-  }
+    }),
+    durable,
+  );
+  void flushSharedItemSubscriptions().catch(logUninstallRecordFailure);
+}
+
+function logUninstallRecordFailure(error: unknown): void {
+  logMainProcessWarn(`${LOG_PREFIX} Failed to record an uninstall.`, {
+    reason: describeError(error),
+  });
 }
 
 /**

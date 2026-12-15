@@ -40,6 +40,10 @@ interface CloudSyncModalProps {
    * API key path, which can't keep guest work.
    */
   guestBenefits?: boolean;
+  /** Logging in as another account: an already-connected account stays open. */
+  reauthenticate?: boolean;
+  /** Told when a real account signs in here, before the dialog closes. */
+  onSignedIn?: () => void;
 }
 
 const DEFAULT_TITLE = `${brandText.appName} Cloud`;
@@ -65,6 +69,8 @@ export function CloudSyncModal({
   description,
   toastMessage,
   guestBenefits = false,
+  reauthenticate = false,
+  onSignedIn,
 }: CloudSyncModalProps): JSX.Element {
   const oauthCtaRef = useRef<HTMLButtonElement | null>(null);
   const connectHandledRef = useRef(false);
@@ -76,6 +82,7 @@ export function CloudSyncModal({
       // need a real account, so nothing is announced or closed for a guest.
       if (!isConnectedNonGuest(result.account)) return;
       connectHandledRef.current = true;
+      onSignedIn?.();
       const mergeFailed = didGuestMergeFail(result, guestBenefits);
       const baseMessage = toastMessage ?? DEFAULT_TOAST_MESSAGE;
       const message = mergeFailed
@@ -95,15 +102,16 @@ export function CloudSyncModal({
         });
       onClose();
     },
-    [guestBenefits, onClose, toastMessage],
+    [guestBenefits, onClose, onSignedIn, toastMessage],
   );
 
   const handleReadyToContinue = useCallback((): void => {
     // A user-initiated connection is already closed by the success callback.
     // This path recovers only the race where a later account read discovers
     // that another surface connected after the gate's first read.
+    if (reauthenticate) return;
     if (!connectHandledRef.current) onClose();
-  }, [onClose]);
+  }, [onClose, reauthenticate]);
 
   return (
     <DialogModal

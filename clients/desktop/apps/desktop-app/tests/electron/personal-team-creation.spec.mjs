@@ -18,6 +18,61 @@ import {
 } from './seeders/seedOrgContextScoping.mjs';
 
 const prefix = 'invite-to-organization';
+const REFRESH_ENFORCED_SETTINGS_CHANNEL =
+  'settings:refresh-canopy-cloud-enforced-settings';
+const RESTORE_TEAM_RESTART_READ_KEY = '__canopyE2eRestoreTeamRestartRead';
+
+async function installDeferredTeamRestartReadOverride(electronApp) {
+  await electronApp.evaluate(
+    ({ ipcMain }, { channel, restoreKey }) => {
+      if (typeof globalThis[restoreKey] === 'function') {
+        globalThis[restoreKey]();
+      }
+      delete globalThis.finishTeamRestartRead;
+
+      const deferredRead = () =>
+        new Promise((resolve) => {
+          globalThis.finishTeamRestartRead = resolve;
+        });
+
+      const original = ipcMain._invokeHandlers?.get(channel);
+      if (typeof original !== 'function') {
+        throw new Error(`Missing IPC handler for '${channel}'`);
+      }
+      ipcMain.removeHandler(channel);
+      ipcMain.handle(channel, deferredRead);
+      let restored = false;
+      globalThis[restoreKey] = () => {
+        if (restored) return;
+        restored = true;
+        try {
+          ipcMain.removeHandler(channel);
+          ipcMain.handle(channel, original);
+        } finally {
+          delete globalThis.finishTeamRestartRead;
+          delete globalThis[restoreKey];
+        }
+      };
+    },
+    {
+      channel: REFRESH_ENFORCED_SETTINGS_CHANNEL,
+      restoreKey: RESTORE_TEAM_RESTART_READ_KEY,
+    },
+  );
+
+  return async () => {
+    await electronApp.evaluate((_electron, restoreKey) => {
+      const restore = globalThis[restoreKey];
+      if (typeof restore === 'function') {
+        restore();
+      } else {
+        delete globalThis.finishTeamRestartRead;
+        delete globalThis[restoreKey];
+      }
+    }, RESTORE_TEAM_RESTART_READ_KEY);
+  };
+}
+
 async function openCreateTeam(page) {
   await page.getByTestId('sidebar-context-row').click();
   await page.getByTestId('account-create-team-row').click();
@@ -106,58 +161,64 @@ test('a retired team checklist offers only restart and dismissal', async () => {
       window.api.refreshCanopyCloudEnforcedSettings(),
     );
     expect(account.accountProbeApplied).toBe(true);
-    await electronApp.evaluate(({ ipcMain }) => {
-      const channel = 'settings:refresh-canopy-cloud-enforced-settings';
-      ipcMain.removeHandler(channel);
-      ipcMain.handle(
-        channel,
-        () =>
-          new Promise((resolve) => {
-            globalThis.finishTeamRestartRead = resolve;
-          }),
+    const restoreOverride =
+      await installDeferredTeamRestartReadOverride(electronApp);
+
+    let testError;
+    let cleanupError;
+    try {
+      const dialog = page.getByTestId(`${prefix}-modal`);
+      const restart = dialog.getByTestId(`${prefix}-create-another`);
+      const invite = dialog.getByTestId(`${prefix}-invite-more-email`);
+      const manage = dialog.getByTestId(`${prefix}-manage`);
+      const done = dialog.getByTestId(`${prefix}-done`);
+      const waitForRestartRead = async () => {
+        await expect
+          .poll(() =>
+            electronApp.evaluate(() => typeof globalThis.finishTeamRestartRead),
+          )
+          .toBe('function');
+      };
+      await expect(invite).toBeVisible();
+      await expect(manage).toBeEnabled();
+      await restart.click();
+      await waitForRestartRead();
+      await expect(invite).toHaveCount(0);
+      await expect(manage).toHaveCount(0);
+      await expect(done).toBeEnabled();
+
+      await electronApp.evaluate((_electron, account) => {
+        const resolve = globalThis.finishTeamRestartRead;
+        delete globalThis.finishTeamRestartRead;
+        resolve({ ...account, accountProbeApplied: false });
+      }, account);
+      await expect(restart).toBeEnabled();
+      await expect(invite).toHaveCount(0);
+      await expect(manage).toHaveCount(0);
+      await restart.click();
+      await waitForRestartRead();
+      await done.click({ timeout: 3_000 });
+      await expect(dialog).toBeHidden();
+      await electronApp.evaluate((_electron, account) => {
+        const resolve = globalThis.finishTeamRestartRead;
+        delete globalThis.finishTeamRestartRead;
+        resolve(account);
+      }, account);
+      await expect(page.getByTestId('sidebar-context-row')).toContainText(
+        'First team',
       );
-    });
-
-    const dialog = page.getByTestId(`${prefix}-modal`);
-    const restart = dialog.getByTestId(`${prefix}-create-another`);
-    const invite = dialog.getByTestId(`${prefix}-invite-more-email`);
-    const manage = dialog.getByTestId(`${prefix}-manage`);
-    const done = dialog.getByTestId(`${prefix}-done`);
-    const waitForRestartRead = async () => {
-      await expect
-        .poll(() =>
-          electronApp.evaluate(() => typeof globalThis.finishTeamRestartRead),
-        )
-        .toBe('function');
-    };
-    await expect(invite).toBeVisible();
-    await expect(manage).toBeEnabled();
-    await restart.click();
-    await waitForRestartRead();
-    await expect(invite).toHaveCount(0);
-    await expect(manage).toHaveCount(0);
-    await expect(done).toBeEnabled();
-
-    await electronApp.evaluate((_electron, account) => {
-      const resolve = globalThis.finishTeamRestartRead;
-      delete globalThis.finishTeamRestartRead;
-      resolve({ ...account, accountProbeApplied: false });
-    }, account);
-    await expect(restart).toBeEnabled();
-    await expect(invite).toHaveCount(0);
-    await expect(manage).toHaveCount(0);
-    await restart.click();
-    await waitForRestartRead();
-    await done.click({ timeout: 3_000 });
-    await expect(dialog).toBeHidden();
-    await electronApp.evaluate(
-      (_electron, account) => globalThis.finishTeamRestartRead(account),
-      account,
-    );
-    await expect(page.getByTestId('sidebar-context-row')).toContainText(
-      'First team',
-    );
-    await expect(dialog).toBeHidden();
+      await expect(dialog).toBeHidden();
+    } catch (error) {
+      testError = error;
+    } finally {
+      try {
+        await restoreOverride();
+      } catch (error) {
+        cleanupError = error;
+      }
+    }
+    if (testError) throw testError;
+    if (cleanupError) throw cleanupError;
   });
 });
 

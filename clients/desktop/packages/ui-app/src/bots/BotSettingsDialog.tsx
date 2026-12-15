@@ -21,6 +21,7 @@ import {
   SettingsRowsRow,
   SettingsRowsSection,
   Stack,
+  type BotAvatarGenerator,
 } from '@canopy/ui-shared/components';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { OrchestratorSettingsModal } from '../orchestrator/OrchestratorSettingsModal';
@@ -92,16 +93,12 @@ export interface BotSettingsDialogProps {
   /** The host's plugin picker for this Bot, under the identity fields. */
   readonly plugins?: ReactNode;
   /**
-   * The host's "Don't ask again" choices for agents' proposals, per kind
-   * (CAN-8702, CAN-8925), in Advanced before Delete. Absent where the host
-   * can't answer proposals.
-   */
-  readonly proposalAutoApply?: ReactNode;
-  /**
-   * CAN-9525: the host stops the Bot's share before Delete runs. Absent
+   * CAN-9525: the host stops the Bot's share as part of Delete. Absent
    * where the host can't share Bots.
    */
   readonly deleteStopSharing?: BotDeleteStopSharing;
+  /** The host's avatar generation (CAN-9946); absent, no Generate tab. */
+  readonly generateAvatar?: BotAvatarGenerator;
   readonly onClose: () => void;
 }
 
@@ -118,7 +115,7 @@ export interface BotDeleteStopSharing {
    * failed, so it says Delete also stops any sharing.
    */
   readonly offer: 'shared' | 'unknown' | null;
-  /** The share is being stopped, before the delete itself starts. */
+  /** The host is getting ready, before the delete itself starts. */
   readonly stopping: boolean;
   readonly error: string | null;
   /**
@@ -141,10 +138,12 @@ function IdentityFields({
   dialog,
   projects,
   disabled,
+  generateAvatar,
 }: {
   readonly dialog: BotSettingsDialogControls;
   readonly projects: readonly BotIdentityProject[];
   readonly disabled: boolean;
+  readonly generateAvatar?: BotAvatarGenerator;
 }): JSX.Element | null {
   const { draft } = dialog;
   if (draft === null) return null;
@@ -161,9 +160,15 @@ function IdentityFields({
       onNameChange={dialog.setName}
       onDescriptionChange={dialog.setDescription}
       onGlyphChange={dialog.setGlyph}
-      onPinsChange={dialog.setPins}
+      onPinsChange={(picked) =>
+        dialog.setPins(
+          picked,
+          projects.map((project) => project.id),
+        )
+      }
       projects={projects}
       testIdPrefix={PREFIX}
+      generateAvatar={generateAvatar}
     />
   );
 }
@@ -179,10 +184,9 @@ function DeleteSection({
   if (bot === null || !dialog.deletable) return null;
   const deleting =
     dialog.deletePhase === 'deleting' || stopSharing?.stopping === true;
-  // The latest attempt's result only: every Delete stops the share first
-  // and clears its earlier stop error, so a stop error is this attempt's
-  // (Delete never ran, and an earlier Delete failure is out of date). As in
-  // the Archive confirmation.
+  // The latest attempt's result only: every Delete clears the earlier share
+  // error, so one shown is this attempt's, in the share dialog's words. As
+  // in the Archive confirmation.
   const failure =
     stopSharing?.error ??
     (dialog.deleteFailure === null
@@ -285,8 +289,8 @@ function EditableBotSettings({
   settingsClient,
   projects,
   plugins,
-  proposalAutoApply,
   deleteStopSharing,
+  generateAvatar,
   onClose,
   title,
 }: BotSettingsDialogProps & {
@@ -314,7 +318,12 @@ function EditableBotSettings({
       formLayout="stack"
       defaults={
         <Stack gap="item">
-          <IdentityFields dialog={dialog} projects={projects} disabled={busy} />
+          <IdentityFields
+            dialog={dialog}
+            projects={projects}
+            disabled={busy}
+            generateAvatar={generateAvatar}
+          />
           {plugins}
         </Stack>
       }
@@ -342,7 +351,6 @@ function EditableBotSettings({
       onAutoArchiveDaysChange={draft.setAutoArchiveDays}
       advancedExtra={
         <>
-          {proposalAutoApply}
           <DeleteSection dialog={dialog} stopSharing={deleteStopSharing} />
         </>
       }

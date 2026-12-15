@@ -32,7 +32,8 @@ import { useNavigationStore } from '@/stores/navigationStore';
 // load with hosted pages rather than with the overlay.
 import { AccountDeviceSettings } from './AccountDeviceSettings';
 import { DesktopAccountDeviceSlotsProvider } from './DesktopAccountDeviceSlots';
-import { DesktopIntegrationsDeviceSlotsProvider } from './DesktopIntegrationsDeviceSlots';
+import { GitHubDeviceSection } from '../GitHubDeviceSection';
+import { DesktopGitDeviceSlotsProvider } from './DesktopGitDeviceSlots';
 import { DesktopNotificationsDeviceSlotsProvider } from './DesktopNotificationsDeviceSlots';
 import { DeviceAiGatewayPage } from './DeviceAiGatewayPage';
 import { HostedSettingsHostFailureNotice } from './HostedSettingsHostFailureNotice';
@@ -84,6 +85,7 @@ const SIGNED_OUT_MESSAGES: Partial<
   Readonly<Record<AccountSettingsPage, string>>
 > = {
   profile: 'Log in to set up your public profile.',
+  integrations: 'Log in to connect your messaging apps and add webhooks.',
   billing: 'Log in to see your credits, payment methods and invoices.',
   digests: 'Log in to choose the digests you get.',
 };
@@ -91,8 +93,8 @@ const SIGNED_OUT_MESSAGES: Partial<
 /**
  * Account pages whose device sections always render, so signed out they show
  * only those sections: the Account page is then the sign-in itself, and
- * Notifications and Connections keep this computer's own rows. The rest keep
- * the signed-out state and nothing under it.
+ * Notifications and Git keep this computer's own rows. The rest keep the
+ * signed-out state and nothing under it.
  */
 const SIGNED_OUT_DEVICE_PAGES: ReadonlySet<AccountSettingsPage> =
   new Set<AccountSettingsPage>([
@@ -100,7 +102,7 @@ const SIGNED_OUT_DEVICE_PAGES: ReadonlySet<AccountSettingsPage> =
     // The Account page opened at Sign-in: the same sign-in row leads it.
     'security',
     'notifications',
-    'integrations',
+    'git',
   ]);
 
 type AccountScopeShellState =
@@ -152,8 +154,8 @@ function AccountScopeShell({
           Personal projects, the usage limit choice); the region after the
           page shows them while the page does not. */}
       <DesktopAccountDeviceSlotsProvider>
-        {/* Connections: this computer's GitHub rows in the GitHub card. */}
-        <DesktopIntegrationsDeviceSlotsProvider>
+        {/* Git: GitHub on this computer, above GitHub in the cloud. */}
+        <DesktopGitDeviceSlotsProvider>
           {/* Notifications: this computer's places and sounds in the
               shared page's rows. */}
           <DesktopNotificationsDeviceSlotsProvider>
@@ -166,8 +168,27 @@ function AccountScopeShell({
               {children}
             </AccountSettingsFrame>
           </DesktopNotificationsDeviceSlotsProvider>
-        </DesktopIntegrationsDeviceSlotsProvider>
+        </DesktopGitDeviceSlotsProvider>
       </DesktopAccountDeviceSlotsProvider>
+    </div>
+  );
+}
+
+/**
+ * An account page's loading body. Git leads with GitHub on this computer,
+ * which needs no account, in the place the loaded page gives it (through
+ * `DesktopGitDeviceSlots`), so nothing moves when the page arrives.
+ */
+function AccountRouteLoading({
+  route,
+}: {
+  readonly route: AccountSettingsRoute;
+}): JSX.Element {
+  if (route.page !== 'git') return <HostedSettingsRouteLoading route={route} />;
+  return (
+    <div className="flex flex-col gap-10">
+      <GitHubDeviceSection />
+      <HostedSettingsRouteLoading route={route} />
     </div>
   );
 }
@@ -317,13 +338,14 @@ function SignedInHostedSettingsContent({
   }, [organizationId, organizationTabs]);
 
   if (accountRoute !== null) {
-    // Integrations is always in the desktop rail for this computer's GitHub
-    // and Linear rows. With the server's Integrations off, the shared page
-    // would report lost access, so only the device sections show.
+    // Git is always in the desktop rail for this computer's GitHub sign-in
+    // and Git settings. Where the server doesn't offer GitHub for cloud work
+    // (or predates the Git page), the shared page would report lost access,
+    // so only the device sections show.
     const unavailable =
       bootstrap.data !== null &&
-      accountRoute.page === 'integrations' &&
-      !bootstrap.data.account.integrationsEnabled;
+      accountRoute.page === 'git' &&
+      bootstrap.data.account.gitEnabled !== true;
     // The server refused this computer's sign-in: the Account page's
     // sign-in row is then the one Sign in, the same as signed out, instead
     // of a second prompt above it.
@@ -345,7 +367,7 @@ function SignedInHostedSettingsContent({
           {state === 'error' ? (
             errorState
           ) : state === 'loading' ? (
-            <HostedSettingsRouteLoading route={accountRoute} />
+            <AccountRouteLoading route={accountRoute} />
           ) : state === 'ready' ? (
             <HostedSettingsPageContent
               route={route}
@@ -402,7 +424,7 @@ export function HostedSettingsContent({
     if (route.scope !== 'account') return <HostedRouteLoading route={route} />;
     return (
       <AccountScopeShell route={route} state="loading">
-        <HostedSettingsRouteLoading route={route} />
+        <AccountRouteLoading route={route} />
       </AccountScopeShell>
     );
   }

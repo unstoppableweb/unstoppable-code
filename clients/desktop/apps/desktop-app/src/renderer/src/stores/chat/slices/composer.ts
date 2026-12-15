@@ -2,6 +2,7 @@ import { type Descendant } from 'slate';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { appendSelectionToList } from '@/lib/editorSelectionContext';
+import { draftHasContent } from '@/lib/chat-draft-content';
 import {
   getWorktreeChatContext,
   updateActiveTabInWorktree,
@@ -132,6 +133,19 @@ export const createComposerSlice: StateCreator<
 
   scheduleTabDraftWrite: (tabId, content): void => {
     if (isReleasedPairedTab(get(), tabId)) return;
+    if (!draftHasContent(content)) {
+      // An edit that empties the composer removes the stored draft now (so a
+      // snapshot install can't restore it) and the in-memory copy a restore
+      // or tab switch kept, which would still count as unsent (CAN-10028).
+      removeChatDraft(tabId);
+      set((state) => {
+        if (!(tabId in state.tabDrafts)) return state;
+        const next = { ...state.tabDrafts };
+        delete next[tabId];
+        return { tabDrafts: next };
+      });
+      return;
+    }
     scheduleChatDraftWrite(tabId, content, () =>
       reportDraftSaveFailure(set, tabId),
     );

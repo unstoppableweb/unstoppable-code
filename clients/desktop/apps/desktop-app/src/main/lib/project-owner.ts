@@ -21,6 +21,10 @@ import { getCodeReviewTarget } from './code-review-registry';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
 import { logMainProcessWarn } from './main-process-logging';
 import { getPlanExploreTarget } from './plan-explore-registry';
+import {
+  isWorkflowChatScope,
+  workflowScopePinnedOwner,
+} from '../pipeline-editor/workflow-scope-access';
 
 /**
  * A project's saved owner as policy sees it. `none` is a Bot, which
@@ -85,8 +89,6 @@ export async function resolveProjectSavedOwner(
     if (target.projectId === PIPELINE_EDITOR_PROJECT_ID) {
       // CAN-8244 phase 01f1: a workflow assistant scope's owner is the one
       // pinned in the registry, never the selected navigation context.
-      const { isWorkflowChatScope, workflowScopePinnedOwner } =
-        await import('../pipeline-editor/workflow-scope-access');
       if (isWorkflowChatScope(target.projectId, target.worktreeId)) {
         const pinned = await workflowScopePinnedOwner(target.worktreeId);
         if (!pinned) return { kind: 'unknown' };

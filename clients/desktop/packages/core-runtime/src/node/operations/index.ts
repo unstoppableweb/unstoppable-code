@@ -22,6 +22,8 @@ export {
   type CoreOperationLedgerHandlers,
 } from './ledger-handlers';
 export {
+  REMOTE_OPERATION_QUIT_BUDGET_MS,
+  REMOTE_OPERATION_QUIT_CALL_WITHIN_MS,
   REMOTE_OPERATION_ADMIT_WITHIN_MS,
   RemoteOperationService,
   isOwnerConnectionLate,

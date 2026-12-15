@@ -1,7 +1,7 @@
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import type { GitHubAuthFailureCode } from '@canopy/desktop-shared/types/github';
 import { CanopyClientError } from '@canopy/core-client';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { isGitHubBrokerError } from './github-broker/errors';
 
 /**
@@ -63,6 +63,14 @@ export function githubAuthFailureCode(
   ) {
     return 'github_not_authenticated';
   }
+  // CAN-9827: a pull request write the daemon sent, refused by GitHub,
+  // arrives as its typed code, without the host error's shape.
+  if (
+    (error instanceof CanopyClientError ||
+      error instanceof CanopyOperationError) &&
+    error.payload.code === 'core.pullRequest.notAuthenticated'
+  )
+    return 'github_not_authenticated';
   return undefined;
 }
 

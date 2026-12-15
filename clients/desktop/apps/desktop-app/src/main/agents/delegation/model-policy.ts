@@ -28,7 +28,7 @@ import { getModelFamilyMetadata } from '@canopy/desktop-shared/model-config';
 import { resolveGatewayModelEntry } from '@canopy/execution-engine/lib/gateway-model-availability';
 import { getRawOpenCodeModelId } from '@canopy/execution-engine/lib/opencode-models';
 import { peekAntigravitySignIn } from '../../antigravity/account';
-import { antigravityChildAdmission } from '../../antigravity/delegation-admission';
+import { antigravityChildAdmission } from '@canopy/core-runtime/node/agent/providers/antigravity';
 import { peekCursorAccount } from '../../cursor/connection';
 import { peekFreshProviderNativeAuthAvailability } from '../../auth/provider-auth-state';
 import { readPreferencesFileDetailed } from '../../lib/preferences-store';

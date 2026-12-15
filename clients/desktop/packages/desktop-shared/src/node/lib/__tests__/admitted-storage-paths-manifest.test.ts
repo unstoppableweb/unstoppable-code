@@ -13,7 +13,12 @@ import {
   AGENT_HOST_NAMESPACES,
   isAgentDaemonHostingRequired,
 } from '@canopy/core-runtime/node/agent/hosting';
-import { STORAGE_OWNERSHIP } from '@canopy/core-runtime/storage';
+import {
+  STORAGE_OWNERSHIP,
+  StorageWriteRefusedError,
+  assertStorageWriteAllowed,
+  evaluateStorageWrite,
+} from '@canopy/core-runtime/storage';
 import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
 import {
   admittedStorageRowForPath,
@@ -272,6 +277,51 @@ it('guards plugin catalog files and payload trees without claiming the compatibi
   ).toBeUndefined();
 });
 
+// CAN-9905 LG-2a: the daemon's Ledger store custody alone writes these.
+it('guards the Ledger store and journals under <data>/ledger only, admitting only the daemon custody', () => {
+  const CUSTODY = 'packages/core-runtime/src/node/ledger/store-custody.ts';
+  for (const [tail, row] of [
+    ['ledger/ledger.sqlite', 'ledger_database'],
+    ['ledger/guest-rebind-intents.json', 'ledger_guest_rebind_intents'],
+    ['ledger/lifecycle-intents.json', 'ledger_lifecycle_intents'],
+  ] as const) {
+    const target = join(ROOT, tail);
+    expect(isAdmittedStorageCandidate(target)).toBe(true);
+    expect(admittedStorageRowForPath(target, ROOT)).toBe(row);
+    expect(admittedStorageRowForPath(target, null)).toBe(row);
+    expect(
+      admittedStorageRowForPath(target, join(ROOT, 'another-root')),
+    ).toBeUndefined();
+    expect(() => writeFileAtomicallySync(target, '{}')).toThrow(
+      new RegExp(`${row}.*unadmitted_writer`),
+    );
+    expect(() =>
+      writeFileAtomicallySync(target, '{}', {
+        admittedWriter: {
+          namespace: row,
+          writer: 'electron_main',
+          module: CUSTODY,
+        },
+      }),
+    ).toThrow(/daemon_owned/);
+    expect(evaluateStorageWrite(row, 'daemon', STORAGE_OWNERSHIP)).toEqual({
+      allowed: true,
+    });
+  }
+  for (const tail of [
+    'ledger.sqlite',
+    'lifecycle-intents.json',
+    'ledger/session-end-intents.json',
+    'ledger/ledger.sqlite-wal',
+    'ledger/lifecycle-intents.json.corrupt-2026-12-14',
+    'ledger/.lifecycle-intents.json.1.id-1.tmp',
+    'ledger/nested/ledger.sqlite',
+    'other/ledger/ledger.sqlite',
+    'operations/operation-ledger.sqlite',
+  ])
+    expect(admittedStorageRowForPath(join(ROOT, tail), ROOT)).toBeUndefined();
+});
+
 describe('Bot memory folders (CAN-7379)', () => {
   const STORE = {
     namespace: 'bot_memory',
@@ -391,6 +441,140 @@ describe('Bot memory folders (CAN-7379)', () => {
   });
 });
 
+describe('Collection store paths (CAN-9911)', () => {
+  const ADMITTED_STORE_MODULE =
+    'packages/core-runtime/src/node/catalog/collection-store.ts';
+  let base = '';
+  let data = '';
+  const saved = {
+    data: process.env.CANOPY_DATA_DIR,
+    secure: process.env.CANOPY_SECURE_DATA_DIR,
+  };
+
+  beforeAll(() => {
+    base = realpathSync(mkdtempSync(join(tmpdir(), 'collections-admission-')));
+    data = join(base, 'data');
+    mkdirSync(join(data, 'collections'), { recursive: true });
+    process.env.CANOPY_DATA_DIR = data;
+    process.env.CANOPY_SECURE_DATA_DIR = join(base, 'secure');
+    registerCanopyDataRootResolver(() => data);
+    registerCanopySecureRootResolver(() => join(base, 'secure'));
+  });
+  afterAll(() => {
+    if (saved.data === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = saved.data;
+    if (saved.secure === undefined) delete process.env.CANOPY_SECURE_DATA_DIR;
+    else process.env.CANOPY_SECURE_DATA_DIR = saved.secure;
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('does not refuse checkout collections files outside the registered data root', async () => {
+    const checkoutCollections = join(base, 'checkout', 'collections');
+    mkdirSync(checkoutCollections, { recursive: true });
+    const checkoutIndex = join(checkoutCollections, 'index.json');
+    const checkoutConfig = join(checkoutCollections, 'collection-astro.json');
+
+    expect(admittedStorageRowForSyncWrite(checkoutCollections)).toBeUndefined();
+    expect(admittedStorageRowForSyncWrite(checkoutIndex)).toBeUndefined();
+    expect(admittedStorageRowForSyncWrite(checkoutConfig)).toBeUndefined();
+
+    writeFileAtomicallySync(checkoutIndex, '{"astro":true}');
+    expect(readFileSync(checkoutIndex, 'utf8')).toBe('{"astro":true}');
+    writeFileAtomicallySync(checkoutConfig, '{"items":[]}');
+    expect(readFileSync(checkoutConfig, 'utf8')).toBe('{"items":[]}');
+
+    await writeFileAtomically(checkoutIndex, '{"astro":"async"}');
+    expect(readFileSync(checkoutIndex, 'utf8')).toBe('{"astro":"async"}');
+    await writeFileAtomically(checkoutConfig, '{"items":["async"]}');
+    expect(readFileSync(checkoutConfig, 'utf8')).toBe('{"items":["async"]}');
+
+    // Nested `collections` paths under the data root are not store paths.
+    for (const nested of [
+      join(data, 'other', 'collections', 'index.json'),
+      join(data, 'other', 'collections', 'collection-id-1.json'),
+      join(data, 'collections', 'nested', 'index.json'),
+      join(data, 'collections', 'nested', 'collection-id-1.json'),
+    ]) {
+      expect(admittedStorageRowForPath(nested, data)).toBeUndefined();
+      expect(admittedStorageRowForSyncWrite(nested)).toBeUndefined();
+    }
+  });
+
+  it('binds registered data root collections paths and refuses non-admitted writers', async () => {
+    const dataRootDir = join(data, 'collections');
+    const dataIndex = join(dataRootDir, 'index.json');
+    const dataConfig = join(dataRootDir, 'collection-id-1.json');
+
+    expect(admittedStorageRowForSyncWrite(dataRootDir)).toBe(
+      'collections_root',
+    );
+    expect(admittedStorageRowForSyncWrite(dataIndex)).toBe('collections_index');
+    expect(admittedStorageRowForSyncWrite(dataConfig)).toBe(
+      'collection_configs',
+    );
+
+    expect(() => writeFileAtomicallySync(dataRootDir, '{}')).toThrow(
+      /collections_root.*unadmitted_writer/,
+    );
+    expect(() => writeFileAtomicallySync(dataIndex, '{}')).toThrow(
+      /collections_index.*unadmitted_writer/,
+    );
+    expect(() => writeFileAtomicallySync(dataConfig, '{}')).toThrow(
+      /collection_configs.*unadmitted_writer/,
+    );
+    await expect(writeFileAtomically(dataIndex, '{}')).rejects.toThrow(
+      /collections_index.*unadmitted_writer/,
+    );
+    await expect(writeFileAtomically(dataConfig, '{}')).rejects.toThrow(
+      /collection_configs.*unadmitted_writer/,
+    );
+
+    const nonAdmittedIndex = {
+      namespace: 'collections_index',
+      writer: 'daemon',
+      module: 'main/collections/not-admitted',
+    } as const;
+    const nonAdmittedConfig = {
+      namespace: 'collection_configs',
+      writer: 'electron_main',
+      module: ADMITTED_STORE_MODULE,
+    } as const;
+    expect(() =>
+      writeFileAtomicallySync(dataIndex, '{}', {
+        admittedWriter: nonAdmittedIndex,
+      }),
+    ).toThrow(/collections_index.*unlisted_writer/);
+    await expect(
+      writeFileAtomically(dataIndex, '{}', {
+        admittedWriter: nonAdmittedIndex,
+      }),
+    ).rejects.toThrow(/collections_index.*unlisted_writer/);
+    expect(() =>
+      writeFileAtomicallySync(dataConfig, '{}', {
+        admittedWriter: nonAdmittedConfig,
+      }),
+    ).toThrow(/collection_configs.*unlisted_writer/);
+    await expect(
+      writeFileAtomically(dataConfig, '{}', {
+        admittedWriter: nonAdmittedConfig,
+      }),
+    ).rejects.toThrow(/collection_configs.*unlisted_writer/);
+
+    expect(existsSync(dataIndex)).toBe(false);
+    expect(existsSync(dataConfig)).toBe(false);
+
+    // Before canopy-paths registers a root, the sync writer stays unfenced.
+    jest.isolateModules(() => {
+      const fresh = jest.requireActual<{
+        admittedStorageRowForSyncWrite: typeof admittedStorageRowForSyncWrite;
+      }>('@canopy/execution-engine/node/lib/admitted-storage-paths');
+      expect(fresh.admittedStorageRowForSyncWrite(dataRootDir)).toBeUndefined();
+      expect(fresh.admittedStorageRowForSyncWrite(dataIndex)).toBeUndefined();
+      expect(fresh.admittedStorageRowForSyncWrite(dataConfig)).toBeUndefined();
+    });
+  });
+});
+
 /*
  * CAN-6995 S7a: clients route chat commands to the daemon only when the daemon
  * composes the chat host, from the same compiled rows. A client that routed
@@ -411,8 +595,14 @@ describe('agent host route selector (CAN-9129)', () => {
     };
   }
 
+  // The compiled rows without any agent host row, so each fixture names
+  // every agent host row exactly once, before and after the flip.
+  const OTHER_ROWS: readonly StorageOwnershipRow[] = STORAGE_OWNERSHIP.filter(
+    (entry) => !(AGENT_HOST_NAMESPACES as readonly string[]).includes(entry.id),
+  );
+
   const ALL_DAEMON: readonly StorageOwnershipRow[] = [
-    ...STORAGE_OWNERSHIP,
+    ...OTHER_ROWS,
     ...AGENT_HOST_NAMESPACES.map((namespace) => row(namespace, 'daemon')),
   ];
 
@@ -421,7 +611,7 @@ describe('agent host route selector (CAN-9129)', () => {
       [
         `${namespace} legacy`,
         [
-          ...STORAGE_OWNERSHIP,
+          ...OTHER_ROWS,
           ...AGENT_HOST_NAMESPACES.map((other) =>
             row(other, other === namespace ? 'legacy' : 'daemon'),
           ),
@@ -430,7 +620,7 @@ describe('agent host route selector (CAN-9129)', () => {
       [
         `${namespace} missing`,
         [
-          ...STORAGE_OWNERSHIP,
+          ...OTHER_ROWS,
           ...AGENT_HOST_NAMESPACES.filter((other) => other !== namespace).map(
             (other) => row(other, 'daemon'),
           ),
@@ -463,5 +653,192 @@ describe('agent host route selector (CAN-9129)', () => {
         );
       },
     );
+  });
+
+  /*
+   * CAN-7085: the rows the census admits for the flip, and the shapes it
+   * refuses. Any row that is offline, duplicated or legacy (even one that
+   * lists the daemon) keeps every chat in process on both sides.
+   */
+  describe('hosting', () => {
+    const [first] = AGENT_HOST_NAMESPACES;
+    const flipped = (
+      change: (row: StorageOwnershipRow) => StorageOwnershipRow,
+    ): readonly StorageOwnershipRow[] => [
+      ...OTHER_ROWS,
+      ...AGENT_HOST_NAMESPACES.map((namespace) =>
+        namespace === first
+          ? change(row(namespace, 'daemon'))
+          : row(namespace, 'daemon'),
+      ),
+    ];
+    const DAEMON_WRITER = flipped((entry) => entry).map((entry) =>
+      (AGENT_HOST_NAMESPACES as readonly string[]).includes(entry.id)
+        ? { ...entry, currentWriters: ['daemon'] as const }
+        : entry,
+    );
+
+    // CAN-9909 Proposal S: only the PID rows flip ahead of the others, with
+    // the daemon their only writer; hosting still needs every row.
+    it('keeps compiled agent host rows unflipped except the early-flipped PID rows (chat_search_index is runtime-admitted as legacy)', () => {
+      const pidRow = (id: string): StorageOwnershipRow => ({
+        id,
+        transitionOwner: 'daemon',
+        currentWriters: ['daemon'],
+        schemaVersion: 2,
+        backupPolicy: 'none',
+        admittedWriters: [
+          'packages/core-runtime/src/node/agent/process-pid-files.ts',
+        ],
+      });
+      expect(
+        STORAGE_OWNERSHIP.filter((entry) =>
+          (AGENT_HOST_NAMESPACES as readonly string[]).includes(entry.id),
+        ),
+      ).toEqual([
+        {
+          id: 'chat_search_index',
+          transitionOwner: 'legacy',
+          currentWriters: ['daemon', 'electron_main'],
+          schemaVersion: 12,
+          backupPolicy: 'none',
+        },
+        pidRow('claude_process_pids'),
+        pidRow('codex_app_server_pids'),
+      ]);
+      expect(isAgentDaemonHostingRequired()).toBe(false);
+    });
+
+    it('hosts in the daemon when every row names it as the writer', () => {
+      expect(isAgentDaemonHostingRequired(DAEMON_WRITER)).toBe(true);
+      expect(selectAgentHostRoute(DAEMON_WRITER)).toBe('daemon');
+    });
+
+    it.each([
+      [
+        'offline',
+        (entry: StorageOwnershipRow): StorageOwnershipRow => ({
+          ...entry,
+          transitionOwner: 'offline' as const,
+        }),
+      ],
+      [
+        'legacy listing the daemon',
+        (entry: StorageOwnershipRow): StorageOwnershipRow => ({
+          ...entry,
+          transitionOwner: 'legacy' as const,
+          currentWriters: ['electron_main', 'daemon'] as const,
+        }),
+      ],
+    ] as const)('stays in process when one row is %s', (_name, change) => {
+      const rows = flipped(change);
+      expect(isAgentDaemonHostingRequired(rows)).toBe(false);
+      expect(selectAgentHostRoute(rows)).toBe('in_process');
+    });
+
+    it('stays in process when one row is duplicated', () => {
+      const rows = [...ALL_DAEMON, row(first, 'daemon')];
+      expect(isAgentDaemonHostingRequired(rows)).toBe(false);
+      expect(selectAgentHostRoute(rows)).toBe('in_process');
+    });
+  });
+
+  describe('writer authority', () => {
+    const LEGACY_PRINCIPALS = [
+      'electron_main',
+      'desktop_cli',
+      'renderer',
+      'utility_process',
+      'provider_native',
+    ] as const;
+
+    it.each(AGENT_HOST_NAMESPACES)(
+      'enforces compiled pre-flip write admission on %s',
+      (namespace) => {
+        const rows: readonly StorageOwnershipRow[] = STORAGE_OWNERSHIP;
+        if (namespace === 'chat_search_index') {
+          expect(
+            evaluateStorageWrite(namespace, 'electron_main', rows),
+          ).toEqual({ allowed: true });
+          expect(evaluateStorageWrite(namespace, 'daemon', rows)).toEqual({
+            allowed: false,
+            reason: 'unlisted_writer',
+          });
+          return;
+        }
+        // CAN-9909 Proposal S: the daemon alone writes the PID rows.
+        if (
+          namespace === 'claude_process_pids' ||
+          namespace === 'codex_app_server_pids'
+        ) {
+          expect(evaluateStorageWrite(namespace, 'daemon', rows)).toEqual({
+            allowed: true,
+          });
+          for (const writer of LEGACY_PRINCIPALS)
+            expect(evaluateStorageWrite(namespace, writer, rows)).toEqual({
+              allowed: false,
+              reason: 'daemon_owned',
+            });
+          return;
+        }
+        for (const writer of ['electron_main', 'daemon'] as const)
+          expect(evaluateStorageWrite(namespace, writer, rows)).toEqual({
+            allowed: false,
+            reason: 'unknown_namespace',
+          });
+      },
+    );
+
+    it.each(AGENT_HOST_NAMESPACES)(
+      'admits only the daemon to a flipped %s',
+      (namespace) => {
+        expect(evaluateStorageWrite(namespace, 'daemon', ALL_DAEMON)).toEqual({
+          allowed: true,
+        });
+        for (const writer of LEGACY_PRINCIPALS)
+          expect(evaluateStorageWrite(namespace, writer, ALL_DAEMON)).toEqual({
+            allowed: false,
+            reason: 'daemon_owned',
+          });
+      },
+    );
+
+    it('refuses Electron main with a typed error before it writes a flipped row', () => {
+      const [namespace] = AGENT_HOST_NAMESPACES;
+      expect(() =>
+        assertStorageWriteAllowed(namespace, 'electron_main', ALL_DAEMON),
+      ).toThrow(StorageWriteRefusedError);
+      expect(() =>
+        assertStorageWriteAllowed(namespace, 'electron_main', ALL_DAEMON),
+      ).toThrow(
+        `Storage write to ${namespace} by electron_main refused: daemon_owned`,
+      );
+    });
+
+    it.each(MIXED)('decides each row on its own when %s', (_name, rows) => {
+      for (const namespace of AGENT_HOST_NAMESPACES) {
+        const owner = rows.find(
+          (entry) => entry.id === namespace,
+        )?.transitionOwner;
+        const daemon = evaluateStorageWrite(namespace, 'daemon', rows);
+        const electron = evaluateStorageWrite(namespace, 'electron_main', rows);
+        if (owner === 'daemon') {
+          expect(daemon).toEqual({ allowed: true });
+          expect(electron).toEqual({ allowed: false, reason: 'daemon_owned' });
+        } else if (owner === 'legacy') {
+          expect(daemon).toEqual({ allowed: false, reason: 'unlisted_writer' });
+          expect(electron).toEqual({ allowed: true });
+        } else {
+          expect(daemon).toEqual({
+            allowed: false,
+            reason: 'unknown_namespace',
+          });
+          expect(electron).toEqual({
+            allowed: false,
+            reason: 'unknown_namespace',
+          });
+        }
+      }
+    });
   });
 });

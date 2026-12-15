@@ -1,0 +1,340 @@
+import type {
+  DeviceRelayDeviceInfo,
+  DeviceRelayTokenResponse,
+} from '@canopy/protocol/device-relay';
+import type { LiveShareSharedWithMe } from '@canopy/protocol/canopy-core';
+import type {
+  LiveShareSharedWithMeRow,
+  LiveShareViewerEvent,
+  LiveShareViewerRequest,
+  LiveShareViewerResult,
+} from '@canopy/protocol/live-share';
+import { RpcRemoteError } from '../remote-control/transport/rpc-peer';
+import type { DeviceKeyPair } from '../remote-control/crypto/device-key';
+import { LiveShareViewerConnection } from '../remote-control/live-share/viewer-connection';
+import type {
+  RelayClientOptions,
+  RemoteRelay,
+} from '../remote-control/transport/relay-client';
+import type { LiveShareWebCore } from './web-core-calls';
+
+/*
+ * The viewer side of live share on this desktop (CAN-10120, D9, D17, D22):
+ * the "Shared with you" list from the web core, polled on focus and on a
+ * timer, an OS notification for each new share, and one connection per
+ * listed share that tracks the owner's online dot and carries the view when
+ * it is open. Viewer surfaces depend only on a live grant, never on this
+ * person's own `canopy-live-share` (D27).
+ */
+
+/** How often the list is read while something is shared with this person. */
+export const LIVE_SHARE_SHARED_WITH_ME_POLL_MS = 60_000;
+/** How often while nothing is shared, or the list can't be read. */
+export const LIVE_SHARE_SHARED_WITH_ME_IDLE_POLL_MS = 10 * 60_000;
+/** A window focus reads the list again at most this often. */
+const FOCUS_REFRESH_MIN_MS = 60_000;
+/** Shares watched for the owner's online dot at once. */
+const MAX_PRESENCE_CONNECTIONS = 10;
+
+export interface LiveShareViewerServiceOptions {
+  readonly web: LiveShareWebCore;
+  readonly identity: () => Promise<{
+    identity: DeviceKeyPair;
+    deviceInfo: () => DeviceRelayDeviceInfo;
+  }>;
+  readonly fetchToken: (
+    deviceId: string,
+    grantId: string,
+  ) => Promise<DeviceRelayTokenResponse>;
+  readonly isRemoval: (error: unknown) => boolean;
+  readonly createRelay: (options: RelayClientOptions) => RemoteRelay;
+  readonly emit: (event: LiveShareViewerEvent) => void;
+  readonly notify: (share: LiveShareSharedWithMe) => void;
+  readonly signedIn: () => boolean;
+  readonly log?: (message: string, details?: unknown) => void;
+}
+
+export class LiveShareViewerService {
+  private shares: LiveShareSharedWithMe[] = [];
+  private readonly online = new Map<string, boolean>();
+  private readonly connections = new Map<string, LiveShareViewerConnection>();
+  private readonly known = new Set<string>();
+  /** Shares whose view is open, connected whatever their place in the list. */
+  private readonly open = new Set<string>();
+  private loadedOnce = false;
+  private started = false;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private refreshing: Promise<void> | null = null;
+  /** Bumped by stop(): a read from before belongs to another session. */
+  private generation = 0;
+  private lastLoadAt = 0;
+  /** Whether the last read found shares; the poll slows down when not. */
+  private active = false;
+
+  constructor(private readonly options: LiveShareViewerServiceOptions) {}
+
+  start(): void {
+    if (this.started) return;
+    this.started = true;
+    void this.refresh();
+  }
+
+  stop(): void {
+    // Nothing of the previous account stays on screen, and a read it
+    // started lands nowhere.
+    this.generation += 1;
+    this.refreshing = null;
+    this.options.emit({ type: 'reset' });
+    this.started = false;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    for (const connection of this.connections.values()) connection.dispose();
+    this.connections.clear();
+    this.open.clear();
+    this.shares = [];
+    this.known.clear();
+    this.loadedOnce = false;
+    this.active = false;
+  }
+
+  refresh(): Promise<void> {
+    if (this.refreshing) return this.refreshing;
+    const generation = this.generation;
+    const run = this.load(generation).finally(() => {
+      if (this.refreshing === run) this.refreshing = null;
+      if (generation !== this.generation) return;
+      this.lastLoadAt = Date.now();
+      this.schedule();
+    });
+    this.refreshing = run;
+    return run;
+  }
+
+  /** A window focus: read the list again unless it was read just now. */
+  refreshOnFocus(): void {
+    if (Date.now() - this.lastLoadAt < FOCUS_REFRESH_MIN_MS) return;
+    void this.refresh();
+  }
+
+  /** The next poll: every minute while shares exist, rarely when none do. */
+  private schedule(): void {
+    if (!this.started) return;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = setTimeout(
+      () => void this.refresh(),
+      this.active
+        ? LIVE_SHARE_SHARED_WITH_ME_POLL_MS
+        : LIVE_SHARE_SHARED_WITH_ME_IDLE_POLL_MS,
+    );
+    this.timer.unref?.();
+  }
+
+  rows(): LiveShareSharedWithMeRow[] {
+    return this.shares.map((share) => ({
+      grantId: share.grantId,
+      shareId: share.shareId,
+      kind: share.kind,
+      title: share.title,
+      ownerName: share.owner.name,
+      ownerImage: share.owner.image ?? null,
+      sharedAt: share.sharedAt,
+      ownerOnline: this.online.get(share.grantId) ?? null,
+    }));
+  }
+
+  async handle(
+    request: LiveShareViewerRequest,
+  ): Promise<LiveShareViewerResult> {
+    if (request.type === 'list') {
+      await this.refresh();
+      return { ok: true, value: this.rows() };
+    }
+    // Any listed share can be opened, wherever it sits in the list.
+    const listed = this.shares.find(
+      (share) => share.grantId === request.grantId,
+    );
+    if (request.type === 'open' && listed) this.open.add(request.grantId);
+    const connection =
+      this.connections.get(request.grantId) ??
+      (listed && request.type === 'open'
+        ? await this.connect(listed)
+        : undefined);
+    if (!connection)
+      return listed
+        ? {
+            ok: false,
+            reason: 'offline',
+            message: "The owner's computer is offline.",
+          }
+        : {
+            ok: false,
+            reason: 'removed',
+            message: 'You no longer have access to this share.',
+          };
+    try {
+      switch (request.type) {
+        case 'open':
+          connection.open();
+          return { ok: true, value: null };
+        case 'close':
+          connection.close();
+          this.open.delete(request.grantId);
+          await this.syncConnections();
+          return { ok: true, value: null };
+        case 'call':
+          return {
+            ok: true,
+            value: await connection.call(request.operation, request.params),
+          };
+        case 'subscribe':
+          await connection.subscribe(
+            request.subscriptionId,
+            request.operation,
+            request.params,
+          );
+          return { ok: true, value: null };
+        case 'unsubscribe':
+          await connection.unsubscribe(request.subscriptionId);
+          return { ok: true, value: null };
+      }
+    } catch (error) {
+      if (error instanceof RpcRemoteError)
+        return {
+          ok: false,
+          reason: 'failed',
+          message: error.message,
+          ...(error.code !== undefined && { code: error.code }),
+        };
+      return {
+        ok: false,
+        reason: 'offline',
+        message: "The owner's computer is offline.",
+      };
+    }
+  }
+
+  private async load(generation: number): Promise<void> {
+    if (!this.options.signedIn()) {
+      this.stopConnections();
+      return;
+    }
+    const shares: LiveShareSharedWithMe[] = [];
+    try {
+      let cursor: string | undefined;
+      do {
+        const page = await this.options.web.sharedWithMe(cursor);
+        shares.push(...page.shares);
+        cursor = page.nextCursor ?? undefined;
+      } while (cursor !== undefined && shares.length < 200);
+    } catch (error) {
+      if (generation !== this.generation) return;
+      this.active = false;
+      this.options.log?.('Shared with you list unavailable', {
+        errorName: error instanceof Error ? error.name : typeof error,
+      });
+      return;
+    }
+    // Read for an account that has since signed out or changed.
+    if (generation !== this.generation || !this.options.signedIn()) return;
+    this.active = shares.length > 0;
+    const fresh = shares.filter((share) => !this.known.has(share.grantId));
+    for (const share of shares) this.known.add(share.grantId);
+    // The first read after start is what was already shared: no banners.
+    if (this.loadedOnce) for (const share of fresh) this.options.notify(share);
+    this.loadedOnce = true;
+    this.shares = shares;
+    await this.syncConnections();
+    if (generation !== this.generation) return;
+    this.options.emit({ type: 'sharedWithMe', shares: this.rows() });
+  }
+
+  private stopConnections(): void {
+    for (const connection of this.connections.values()) connection.dispose();
+    this.connections.clear();
+  }
+
+  /**
+   * One connection per share in the first ten (for the owner's online dot)
+   * and per open view. A share gone from the whole list was removed; one
+   * that only dropped out of the first ten closes quietly.
+   */
+  private async syncConnections(): Promise<void> {
+    const listed = new Map(this.shares.map((share) => [share.grantId, share]));
+    const wanted = new Set([
+      ...this.shares
+        .slice(0, MAX_PRESENCE_CONNECTIONS)
+        .map((share) => share.grantId),
+      ...[...this.open].filter((grantId) => listed.has(grantId)),
+    ]);
+    for (const [grantId, connection] of this.connections) {
+      // Refused a token while still listed: the owner paused live share.
+      // Start over now that the list says the share stands.
+      if (wanted.has(grantId) && connection.tokenRefused()) {
+        connection.dispose();
+        this.connections.delete(grantId);
+        this.online.delete(grantId);
+        continue;
+      }
+      if (wanted.has(grantId)) continue;
+      if (!listed.has(grantId)) {
+        this.options.emit({ type: 'status', grantId, status: 'removed' });
+        this.open.delete(grantId);
+      }
+      connection.dispose();
+      this.connections.delete(grantId);
+      this.online.delete(grantId);
+    }
+    const generation = this.generation;
+    for (const grantId of wanted) {
+      if (generation !== this.generation) return;
+      const share = listed.get(grantId);
+      if (share && !this.connections.has(grantId)) await this.connect(share);
+    }
+  }
+
+  private async connect(
+    share: LiveShareSharedWithMe,
+  ): Promise<LiveShareViewerConnection | undefined> {
+    const { grantId } = share;
+    const existing = this.connections.get(grantId);
+    if (existing) return existing;
+    const generation = this.generation;
+    const { identity, deviceInfo } = await this.options.identity();
+    // Signed out or switched accounts meanwhile: connect nothing.
+    if (generation !== this.generation) return undefined;
+    const raced = this.connections.get(grantId);
+    if (raced) return raced;
+    const connection = new LiveShareViewerConnection({
+      grantId,
+      hostDeviceId: share.hostDeviceId,
+      identity,
+      deviceInfo,
+      fetchToken: (): Promise<DeviceRelayTokenResponse> =>
+        this.options.fetchToken(identity.deviceId, grantId),
+      isRemoval: this.options.isRemoval,
+      createRelay: this.options.createRelay,
+      onStatus: (status, hello): void =>
+        this.options.emit({
+          type: 'status',
+          grantId,
+          status,
+          ...(hello && {
+            title: hello.title,
+            viewing: hello.viewing,
+          }),
+        }),
+      onOwnerOnline: (online): void => {
+        if (this.online.get(grantId) === online) return;
+        this.online.set(grantId, online);
+        this.options.emit({ type: 'sharedWithMe', shares: this.rows() });
+      },
+      onFrame: (subscriptionId, frame): void =>
+        this.options.emit({ type: 'frame', grantId, subscriptionId, frame }),
+    });
+    this.connections.set(grantId, connection);
+    connection.start();
+    // A connection made again for an open view keeps the view open.
+    if (this.open.has(grantId)) connection.open();
+    return connection;
+  }
+}

@@ -11,12 +11,11 @@
 import { create } from 'zustand';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { isWebCoreScope } from '@/lib/chat-authority';
-import {
-  SHARED_CONTAINER_VIEWER_PROJECT_ID,
-  type ClipboardAttachmentData,
-  type WorkspaceAttachmentItem,
-  type WorkspaceNoteItem,
-  type WorkspacePromptItem,
+import type {
+  ClipboardAttachmentData,
+  WorkspaceAttachmentItem,
+  WorkspaceNoteItem,
+  WorkspacePromptItem,
 } from '@canopy/desktop-shared/types';
 
 /**
@@ -34,38 +33,12 @@ function attachmentsKey(projectId: string, worktreeId: string): string {
   return `${projectId}/${worktreeId}`;
 }
 
-/**
- * Notes and prompts are workspace-global, so they key by `projectId`. The
- * shared-container recipient scope is the exception: every share lives under
- * the one reserved viewer project id, so its items key by the container too.
- */
-export function workspaceItemsKey(
-  projectId: string,
-  worktreeId?: string,
-): string {
-  return projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID &&
-    worktreeId !== undefined
-    ? `${projectId}/${worktreeId}`
-    : projectId;
-}
-
-/** Request scope: the viewer's read adapter needs the container id. */
-function itemsScope(
-  projectId: string,
-  worktreeId?: string,
-): { projectId: string; worktreeId?: string } {
-  return projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID &&
-    worktreeId !== undefined
-    ? { projectId, worktreeId }
-    : { projectId };
-}
-
 interface WorkspaceItemsState {
   notes: Record<string, WorkspaceNoteItem[]>;
   prompts: Record<string, WorkspacePromptItem[]>;
   attachments: Record<string, WorkspaceAttachmentItem[]>;
 
-  loadNotes: (projectId: string, worktreeId?: string) => Promise<void>;
+  loadNotes: (projectId: string) => Promise<void>;
   saveNote: (params: {
     projectId: string;
     noteId?: string;
@@ -77,10 +50,9 @@ interface WorkspaceItemsState {
   readNote: (
     projectId: string,
     noteId: string,
-    worktreeId?: string,
   ) => Promise<{ meta: WorkspaceNoteItem; content: string } | null>;
 
-  loadPrompts: (projectId: string, worktreeId?: string) => Promise<void>;
+  loadPrompts: (projectId: string) => Promise<void>;
   savePrompt: (params: {
     projectId: string;
     promptId?: string;
@@ -92,7 +64,6 @@ interface WorkspaceItemsState {
   readPrompt: (
     projectId: string,
     promptId: string,
-    worktreeId?: string,
   ) => Promise<{ meta: WorkspacePromptItem; content: string } | null>;
 
   loadAttachments: (
@@ -139,20 +110,17 @@ export const useWorkspaceItemsStore = create<WorkspaceItemsState>(
     prompts: {},
     attachments: {},
 
-    loadNotes: async (projectId, worktreeId): Promise<void> => {
+    loadNotes: async (projectId): Promise<void> => {
       try {
         // Notes live in a local workspace; a cloud project has none here.
         const items =
           isWebCoreScope(projectId) || isPairedComputerId(projectId)
             ? []
-            : await window.api.workspaceItems.listNotes(
-                itemsScope(projectId, worktreeId),
-              );
-        const key = workspaceItemsKey(projectId, worktreeId);
+            : await window.api.workspaceItems.listNotes({ projectId });
         set((state) =>
-          isSameListing(state.notes[key], items)
+          isSameListing(state.notes[projectId], items)
             ? state
-            : { notes: { ...state.notes, [key]: items } },
+            : { notes: { ...state.notes, [projectId]: items } },
         );
       } catch {
         // Listing is best-effort; the card shows its empty state.
@@ -180,32 +148,25 @@ export const useWorkspaceItemsStore = create<WorkspaceItemsState>(
     readNote: async (
       projectId,
       noteId,
-      worktreeId,
     ): Promise<{ meta: WorkspaceNoteItem; content: string } | null> => {
       try {
-        return await window.api.workspaceItems.readNote({
-          ...itemsScope(projectId, worktreeId),
-          noteId,
-        });
+        return await window.api.workspaceItems.readNote({ projectId, noteId });
       } catch {
         return null;
       }
     },
 
-    loadPrompts: async (projectId, worktreeId): Promise<void> => {
+    loadPrompts: async (projectId): Promise<void> => {
       try {
         // Prompts live in a local workspace; a cloud project has none here.
         const items =
           isWebCoreScope(projectId) || isPairedComputerId(projectId)
             ? []
-            : await window.api.workspaceItems.listPrompts(
-                itemsScope(projectId, worktreeId),
-              );
-        const key = workspaceItemsKey(projectId, worktreeId);
+            : await window.api.workspaceItems.listPrompts({ projectId });
         set((state) =>
-          isSameListing(state.prompts[key], items)
+          isSameListing(state.prompts[projectId], items)
             ? state
-            : { prompts: { ...state.prompts, [key]: items } },
+            : { prompts: { ...state.prompts, [projectId]: items } },
         );
       } catch {
         // Listing is best-effort; the card shows its empty state.
@@ -233,11 +194,10 @@ export const useWorkspaceItemsStore = create<WorkspaceItemsState>(
     readPrompt: async (
       projectId,
       promptId,
-      worktreeId,
     ): Promise<{ meta: WorkspacePromptItem; content: string } | null> => {
       try {
         return await window.api.workspaceItems.readPrompt({
-          ...itemsScope(projectId, worktreeId),
+          projectId,
           promptId,
         });
       } catch {

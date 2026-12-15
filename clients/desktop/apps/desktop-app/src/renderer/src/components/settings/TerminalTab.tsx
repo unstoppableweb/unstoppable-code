@@ -188,6 +188,7 @@ export function TerminalTab(): JSX.Element {
   const [presets, setPresets] = useState<TerminalPreset[]>([]);
   const [draft, setDraft] = useState<TerminalPreset | null>(null);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [loaded, setLoaded] = useState(false);
   const [revision, setRevision] = useState<number | null>(null);
   const [loadError, setLoadError] = useState(false);
@@ -237,10 +238,11 @@ export function TerminalTab(): JSX.Element {
     nextPresets: TerminalPreset[],
     section: 'shells' | 'presets' = 'presets',
   ): Promise<boolean> => {
-    if (revision === null) return false;
-    setSaving(true);
-    setError(null);
+    if (revision === null || savingRef.current) return false;
+    savingRef.current = true;
     try {
+      setSaving(true);
+      setError(null);
       const result = await window.api.terminal.updateSettings({
         expectedRevision: revision,
         disabledTerminalShellProfileIds: nextDisabledShells,
@@ -272,6 +274,7 @@ export function TerminalTab(): JSX.Element {
         });
       return false;
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -283,7 +286,6 @@ export function TerminalTab(): JSX.Element {
     const next = enabled
       ? disabledShells.filter((id) => id !== profileId)
       : Array.from(new Set([...disabledShells, profileId]));
-    setDisabledShells(next);
     void persist(next, presets, 'shells');
   };
 
@@ -528,7 +530,6 @@ export function TerminalTab(): JSX.Element {
                       const next = presets.map((entry) =>
                         entry.id === preset.id ? { ...entry, enabled } : entry,
                       );
-                      setPresets(next);
                       void persist(disabledShells, next);
                     }}
                   />
@@ -536,7 +537,6 @@ export function TerminalTab(): JSX.Element {
               }
               onRemove={() => {
                 const next = presets.filter((entry) => entry.id !== preset.id);
-                setPresets(next);
                 void persist(disabledShells, next);
               }}
               removeLabel={`Remove ${preset.name}`}

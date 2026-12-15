@@ -45,7 +45,7 @@ import {
   type LedgerViewSource,
 } from '@canopy/protocol/ledger-view';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';

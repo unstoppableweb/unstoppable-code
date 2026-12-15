@@ -198,6 +198,8 @@ export function ChangeDiagramPanel({
             }),
           discussAnnotation: () => undefined,
           dismissAnnotation: () => undefined,
+          refusal: null,
+          clearRefusal: () => undefined,
           addReply: comments.addReply,
           editStagedComment: comments.editStagedComment,
           deleteStagedComment: comments.deleteStagedComment,

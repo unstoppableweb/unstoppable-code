@@ -10,10 +10,18 @@
  * and an older reader refusing a promoted scope without changing a byte.
  * test:platform-services runs it on Linux, macOS and Windows.
  */
-import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import {
+  cp,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type { DelegationChildRow } from '@canopy/agent-transcript';
 import { resetResolvedCanopyDataDirForTests } from '@canopy/desktop-shared/canopy-paths';
 import { ChatStorageV2 } from '../lib/chat-storage-v2';
@@ -23,6 +31,10 @@ import {
   promoteToFormat4Journal,
 } from '../lib/chat-delta-journal/writer';
 import type { DeltaJournalBoundary } from '../lib/chat-delta-journal/writer';
+import {
+  CHAT_SCOPE_WRITER_LOCKS_DIRECTORY,
+  releaseChatScopeWriterLock,
+} from '../lib/chat-delta-journal/writer-lock';
 import * as writerModule from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/writer';
 import * as journalReader from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/replay';
 import {
@@ -31,6 +43,13 @@ import {
   streamRegistryPaths,
 } from '../lib/chat-delta-journal/stream-registry';
 import { delegationStreamKey } from '../lib/transcript-stream-paths';
+import {
+  ChatStorageBackupError,
+  backupChatStorage,
+  restoreChatStorageBackup,
+  type ChatStorageRestoreOptions,
+} from '@canopy/core-runtime/node/chat/storage/chat-storage-backup';
+import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
 import { ChatStateV2Backend } from '../services/chat-state-v2-backend';
 import { ChatStateV2Repository } from '../services/chat-state-v2-repository';
 import type { ChatStateV2RepositoryOptions } from '../services/chat-state-v2-repository';
@@ -75,11 +94,41 @@ afterEach(async () => {
   jest.useRealTimers();
   jest.restoreAllMocks();
   await drainOpenRepositories();
-  if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
-  else process.env.CANOPY_DATA_DIR = previousDataDir;
-  resetResolvedCanopyDataDirForTests();
-  await rm(root, { recursive: true, force: true });
+  try {
+    await releaseWriterLocksUnder(root);
+  } finally {
+    if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = previousDataDir;
+    resetResolvedCanopyDataDirForTests();
+    await rm(root, { recursive: true, force: true });
+  }
 });
+
+/**
+ * CAN-6995: a scope's writer lock stays open until the process exits, and on
+ * Windows an open lock file makes removing the test root fail EBUSY. Every
+ * writer is drained by now, so release each lock taken under `dir`
+ * (`<anchor>/chat-storage-writer-locks/<scope>.lock` guards
+ * `<anchor>/chat-storage-v2/<scope>`).
+ */
+async function releaseWriterLocksUnder(dir: string): Promise<void> {
+  const entries = await readdir(dir, { recursive: true, withFileTypes: true });
+  for (const entry of entries) {
+    if (
+      !entry.isFile() ||
+      !entry.name.endsWith('.lock') ||
+      basename(entry.parentPath) !== CHAT_SCOPE_WRITER_LOCKS_DIRECTORY
+    )
+      continue;
+    await releaseChatScopeWriterLock(
+      join(
+        dirname(entry.parentPath),
+        'chat-storage-v2',
+        basename(entry.name, '.lock'),
+      ),
+    );
+  }
+}
 
 function repository(
   options: ChatStateV2RepositoryOptions,
@@ -909,4 +958,965 @@ describe('an older reader refuses a promoted scope', () => {
     await reader.disposeArtifactMaintenance();
     expect(await snapshotFormat4Files(root)).toEqual(before);
   });
+});
+
+describe('CAN-7167 chat storage backup and restore', () => {
+  const rows: StorageOwnershipRow[] = [
+    {
+      id: 'chat_storage_v2',
+      transitionOwner: 'legacy',
+      currentWriters: ['electron_main'],
+      schemaVersion: 2,
+      backupPolicy: 'required_before_flip',
+      backupShape: 'namespace_backup',
+    },
+    {
+      id: 'chat_storage_manifests',
+      transitionOwner: 'legacy',
+      currentWriters: ['electron_main'],
+      schemaVersion: 1,
+      backupPolicy: 'required_before_flip',
+      backupShape: 'namespace_backup',
+    },
+  ];
+  const plenty = (): Promise<number> =>
+    Promise.resolve(Number.MAX_SAFE_INTEGER);
+  const host = (
+    dataRoot: string,
+  ): Omit<ChatStorageRestoreOptions, 'acceptNewerLoss'> => ({
+    dataRoot,
+    isOutsideCheckouts: (): boolean => true,
+    syncDirectory: (): Promise<'flushed'> => Promise.resolve('flushed'),
+    flushRequiresWriteHandle: process.platform === 'win32',
+    quiesce: <T>(operation: () => Promise<T>): Promise<T> => operation(),
+    freeBytes: plenty,
+    ownership: rows,
+  });
+  const person = { confirmedBy: 'person' as const, log: (): void => undefined };
+
+  /** The chat store's files under `at`, by content only. */
+  async function chatBytes(
+    at: string,
+  ): Promise<Array<{ path: string; size: number; sha256: string }>> {
+    const files: Array<{ path: string; size: number; sha256: string }> = [];
+    for (const folder of ['chat-storage-v2', 'chat-storage-manifests'])
+      for (const { path, size, sha256 } of await snapshotFormat4Files(
+        join(at, folder),
+      ).catch(() => []))
+        files.push({ path: `${folder}/${path}`, size, sha256 });
+    return files;
+  }
+
+  /** A promoted format 4 scope with one delegation stream, settled on disk. */
+  async function promotedScope(at: string): Promise<void> {
+    const { backend } = await seed(at);
+    backend.releaseJournal();
+    const promoting = repository(PROMOTING, at);
+    await promoting.getState(scope);
+    await promoting.openChildStream(scope, delegate('kept', 1));
+    await promoting.commitChildStream(scope, delegate('kept', 1), 'kept-0', [
+      childRow('kept', 0, 'Kept by the backup'),
+    ]);
+    await promoting.flushScope(scope);
+    await promoting.drainAll();
+  }
+
+  it('a restore at the original path brings back every row, byte for byte', async () => {
+    await promotedScope(root);
+    const before = await chatBytes(root);
+    const records = await backupChatStorage({
+      ...host(root),
+      name: 'before-flip',
+      freeBytes: plenty,
+    });
+    expect(records.map((record) => record.namespaceId)).toEqual([
+      'chat_storage_v2',
+      'chat_storage_manifests',
+    ]);
+    await rm(join(root, 'chat-storage-manifests'), {
+      recursive: true,
+      force: true,
+    });
+    await writeFile(
+      join(root, 'chat-storage-v2', 'scope', 'live-index.json'),
+      'damaged',
+    );
+    const result = await restoreChatStorageBackup(records, {
+      ...host(root),
+      acceptNewerLoss: person,
+    });
+    expect(result.restored).toEqual([
+      'chat-storage-v2',
+      'chat-storage-manifests',
+    ]);
+    expect(await chatBytes(root)).toEqual(before);
+    const reopened = repository(PROMOTING);
+    const state = await reopened.getState(scope, {
+      chatIds: ['chat'],
+      fullTranscript: true,
+    });
+    expect(reopened.getLifecycle(scope)).toBe('ready');
+    expect(state.tabsFile.tabs[0]?.messages.map((row) => row.id)).toEqual([
+      'initial',
+    ]);
+    const descriptor = await reopened.openChildStream(
+      scope,
+      delegate('kept', 1),
+    );
+    expect(
+      await reopened.getChildStreamMessage(
+        scope,
+        delegate('kept', 1),
+        'kept-item-0',
+        descriptor.streamRevision,
+      ),
+    ).toEqual(childRow('kept', 0, 'Kept by the backup'));
+  });
+
+  it('a scope moved with a pending format 4 marker fails closed, and a restore into another data root refuses', async () => {
+    const live = join(root, 'live');
+    const moved = join(root, 'moved');
+    await promotedScope(live);
+    let taken = false;
+    const crashing = repository(
+      {
+        ...PROMOTING,
+        deltaJournalOnBoundary: async (point) => {
+          if (!taken && point === 'checkpoint-publishing-marked') {
+            taken = true;
+            await cp(live, moved, {
+              recursive: true,
+              filter: (src) =>
+                basename(src) !== CHAT_SCOPE_WRITER_LOCKS_DIRECTORY,
+            });
+            throw new Error('fault:checkpoint-publishing-marked');
+          }
+        },
+      },
+      live,
+    );
+    await crashing.getState(scope);
+    await crashing.commitChildStream(scope, delegate('kept', 1), 'kept-1', [
+      childRow('kept', 1, 'Staged when the scope moved'),
+    ]);
+    await crashing.flushScope(scope).catch(() => undefined);
+    await drainOpenRepositories();
+    expect(taken).toBe(true);
+    const image = await chatBytes(moved);
+    const reopened = repository(PROMOTING, moved);
+    await expect(reopened.getState(scope)).rejects.toThrow(
+      'Invalid checkpoint metadata path or digest',
+    );
+    expect(reopened.getLifecycle(scope)).toBe('recovery_error');
+    await drainOpenRepositories();
+    expect(await chatBytes(moved)).toEqual(image);
+
+    const original = join(root, 'original');
+    const elsewhere = join(root, 'elsewhere');
+    await promotedScope(original);
+    const records = await backupChatStorage({
+      ...host(original),
+      name: 'before-flip',
+      freeBytes: plenty,
+    });
+    await cp(original, elsewhere, {
+      recursive: true,
+      filter: (src) => basename(src) !== CHAT_SCOPE_WRITER_LOCKS_DIRECTORY,
+    });
+    await rm(join(elsewhere, 'chat-storage-manifests'), {
+      recursive: true,
+      force: true,
+    });
+    const untouched = await chatBytes(elsewhere);
+    await expect(
+      restoreChatStorageBackup(records, {
+        ...host(elsewhere),
+        acceptNewerLoss: person,
+      }),
+    ).rejects.toMatchObject({
+      name: 'ChatStorageBackupError',
+      code: 'DATA_ROOT_MOVED',
+    });
+    expect(await chatBytes(elsewhere)).toEqual(untouched);
+  });
+
+  it('a restore over newer chats refuses unless a person confirms, then moves them aside', async () => {
+    await promotedScope(root);
+    const backedUp = await chatBytes(root);
+    const records = await backupChatStorage({
+      ...host(root),
+      name: 'before-flip',
+      freeBytes: plenty,
+    });
+    const newer = repository(PROMOTING);
+    await newer.transact(
+      scope,
+      [
+        {
+          type: 'message.upserted',
+          chatId: 'chat',
+          message: message('after-backup', 'Written after the backup', 'user'),
+        },
+      ],
+      { source: 'provider', mutationId: 'after-backup' },
+    );
+    await newer.flushScope(scope);
+    await drainOpenRepositories();
+    const changed = await chatBytes(root);
+    expect(changed).not.toEqual(backedUp);
+    await expect(
+      restoreChatStorageBackup(records, host(root)),
+    ).rejects.toMatchObject({ code: 'NEWER_STATE' });
+    expect(await chatBytes(root)).toEqual(changed);
+
+    const logged: string[][] = [];
+    const result = await restoreChatStorageBackup(records, {
+      ...host(root),
+      acceptNewerLoss: {
+        confirmedBy: 'person',
+        log: (loss) => logged.push([...loss.folders]),
+      },
+    });
+    expect(logged).toEqual([['chat-storage-v2']]);
+    expect(await chatBytes(root)).toEqual(backedUp);
+    if (result.setAside === undefined) throw new Error('Nothing was set aside');
+    expect(
+      await chatBytes(
+        join(root, ...result.setAside.split('/'), 'chat_storage_v2'),
+      ),
+    ).toEqual(
+      changed.filter(({ path }) => path.startsWith('chat-storage-v2/')),
+    );
+  });
+
+  it('production ownership rows refuse a chat storage backup', async () => {
+    await promotedScope(root);
+    const { ownership, ...production } = host(root);
+    expect(ownership).toHaveLength(2);
+    await expect(
+      backupChatStorage({
+        ...production,
+        name: 'before-flip',
+        freeBytes: plenty,
+      }),
+    ).rejects.toMatchObject({ code: 'NOT_REQUIRED_BEFORE_FLIP' });
+    expect(await fs.readdir(root)).not.toContain('backups');
+  });
+
+  it('a volume without room for the copy and its restore test refuses before writing', async () => {
+    await promotedScope(root);
+    const total = (await chatBytes(root)).reduce(
+      (sum, { size }) => sum + size,
+      0,
+    );
+    await expect(
+      backupChatStorage({
+        ...host(root),
+        name: 'before-flip',
+        freeBytes: (): Promise<number> => Promise.resolve(total * 2 - 1),
+      }),
+    ).rejects.toBeInstanceOf(ChatStorageBackupError);
+    expect(await fs.readdir(root)).not.toContain('backups');
+    const records = await backupChatStorage({
+      ...host(root),
+      name: 'before-flip',
+      freeBytes: (): Promise<number> => Promise.resolve(total * 2),
+    });
+    expect(records).toHaveLength(2);
+    await rm(join(root, 'chat-storage-v2'), { recursive: true, force: true });
+    const damaged = await chatBytes(root);
+    const staged =
+      total - (await chatBytes(root)).reduce((sum, { size }) => sum + size, 0);
+    await expect(
+      restoreChatStorageBackup(records, {
+        ...host(root),
+        acceptNewerLoss: person,
+        freeBytes: (): Promise<number> => Promise.resolve(staged - 1),
+      }),
+    ).rejects.toMatchObject({ code: 'INSUFFICIENT_SPACE' });
+    expect(await chatBytes(root)).toEqual(damaged);
+    await expect(
+      restoreChatStorageBackup(records, {
+        ...host(root),
+        acceptNewerLoss: person,
+        freeBytes: (): Promise<number> => Promise.resolve(staged),
+      }),
+    ).resolves.toMatchObject({ restored: ['chat-storage-v2'] });
+  });
+
+  it('a backup that never wrote its records is not restorable and the next backup removes it', async () => {
+    await promotedScope(root);
+    const records = await backupChatStorage({
+      ...host(root),
+      name: 'interrupted',
+      freeBytes: plenty,
+    });
+    const interrupted = join(root, 'backups', 'chat-storage', 'interrupted');
+    await rm(join(interrupted, 'records.json'));
+    await expect(
+      restoreChatStorageBackup(records, {
+        ...host(root),
+        acceptNewerLoss: person,
+      }),
+    ).rejects.toMatchObject({ code: 'NO_RECORDS' });
+    await backupChatStorage({ ...host(root), name: 'next', freeBytes: plenty });
+    expect(
+      (await fs.readdir(join(root, 'backups', 'chat-storage'))).sort(),
+    ).toEqual(['next']);
+  });
+
+  /** Every folder at or below `top`. */
+  async function foldersFrom(top: string): Promise<string[]> {
+    const found = [top];
+    for (const entry of await fs.readdir(top, { withFileTypes: true }))
+      if (entry.isDirectory())
+        found.push(...(await foldersFrom(join(top, entry.name))));
+    return found;
+  }
+
+  it('every folder a backup or a restore creates is flushed into its parent', async () => {
+    await promotedScope(root);
+    await cp(
+      join(root, 'chat-storage-v2'),
+      join(root, 'workspaces', 'ws', 'chat-storage-v2'),
+      { recursive: true },
+    );
+    // The backup names its folders from the real data root; a temp folder
+    // behind a link (macOS /var) or a short name (Windows) must match it.
+    const at = await fs.realpath(root);
+    const flushed = new Set<string>();
+    const recording = {
+      ...host(at),
+      syncDirectory: (folder: string): Promise<'flushed'> => {
+        flushed.add(folder);
+        return Promise.resolve('flushed');
+      },
+      clock: (): number => 1,
+    };
+    const records = await backupChatStorage({
+      ...recording,
+      name: 'before-flip',
+    });
+    await writeFile(
+      join(root, 'workspaces', 'ws', 'chat-storage-v2', 'newer.json'),
+      'newer',
+    );
+    const result = await restoreChatStorageBackup(records, {
+      ...recording,
+      acceptNewerLoss: person,
+    });
+    expect(result.setAside).toBe(
+      'backups/chat-storage/before-flip.pre-restore-1',
+    );
+    const aside = join(
+      at,
+      'backups',
+      'chat-storage',
+      'before-flip.pre-restore-1',
+    );
+    const created = [
+      ...(await foldersFrom(
+        join(at, 'backups', 'chat-storage', 'before-flip'),
+      )),
+      aside,
+      join(aside, 'chat_storage_v2'),
+      join(aside, 'chat_storage_v2', 'workspaces'),
+      join(aside, 'chat_storage_v2', 'workspaces', 'ws'),
+      join(aside, 'chat_storage_v2', 'workspaces', 'ws', 'chat-storage-v2'),
+    ];
+    const unflushed = created.filter(
+      (folder) => !flushed.has(join(folder, '..')),
+    );
+    expect(unflushed).toEqual([]);
+  });
+
+  it('a restore stopped after it moved a folder aside resumes without asking again', async () => {
+    await promotedScope(root);
+    const backedUp = await chatBytes(root);
+    const records = await backupChatStorage({
+      ...host(root),
+      name: 'before-flip',
+    });
+    await writeFile(join(root, 'chat-storage-v2', 'newer.json'), 'newer');
+    const changed = await chatBytes(root);
+    const kept = join(
+      root,
+      'backups',
+      'chat-storage',
+      'before-flip.pre-restore-1',
+      'chat_storage_v2',
+      'chat-storage-v2',
+    );
+    let stopped = false;
+    await expect(
+      restoreChatStorageBackup(records, {
+        ...host(root),
+        clock: (): number => 1,
+        acceptNewerLoss: person,
+        syncDirectory: async (
+          folder: string,
+        ): Promise<'flushed' | 'unsupported'> => {
+          if (!stopped && folder === root && (await isFolder(kept))) {
+            stopped = true;
+            return 'unsupported';
+          }
+          return 'flushed';
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'BACKUP_UNVERIFIED' });
+    expect(stopped).toBe(true);
+    expect(await fs.readdir(root)).not.toContain('chat-storage-v2');
+
+    const result = await restoreChatStorageBackup(records, {
+      ...host(root),
+      clock: (): number => 2,
+    });
+    expect(await chatBytes(root)).toEqual(backedUp);
+    expect(result.setAside).toBe(
+      'backups/chat-storage/before-flip.pre-restore-1',
+    );
+    expect(await chatBytes(join(kept, '..'))).toEqual(
+      changed.filter(({ path }) => path.startsWith('chat-storage-v2/')),
+    );
+  });
+
+  /** The staging folders restores left beside the backups. */
+  async function stagingFolders(): Promise<string[]> {
+    const folder = join(root, 'backups', 'chat-storage');
+    return (await fs.readdir(folder))
+      .filter((name) => name.includes('.restore-'))
+      .map((name) => join(folder, name));
+  }
+
+  async function bytesBelow(path: string): Promise<number> {
+    let total = 0;
+    for (const entry of await fs.readdir(path, { withFileTypes: true }))
+      total += entry.isDirectory()
+        ? await bytesBelow(join(path, entry.name))
+        : (await fs.stat(join(path, entry.name))).size;
+    return total;
+  }
+
+  it('a stopped restore reclaims its staged copies before it checks for room', async () => {
+    await promotedScope(root);
+    const backedUp = await chatBytes(root);
+    const records = await backupChatStorage({
+      ...host(root),
+      name: 'before-flip',
+    });
+    await writeFile(join(root, 'chat-storage-v2', 'newer.json'), 'newer');
+    const need = backedUp
+      .filter(({ path }) => path.startsWith('chat-storage-v2/'))
+      .reduce((sum, { size }) => sum + size, 0);
+    await expect(
+      restoreChatStorageBackup(records, {
+        ...host(root),
+        clock: (): number => 1,
+        acceptNewerLoss: person,
+        syncDirectory: (folder: string): Promise<'flushed' | 'unsupported'> =>
+          Promise.resolve(
+            folder.includes('.restore-') ? 'unsupported' : 'flushed',
+          ),
+      }),
+    ).rejects.toMatchObject({ code: 'BACKUP_UNVERIFIED' });
+    const [leftover] = await stagingFolders();
+    if (leftover === undefined) throw new Error('Nothing was staged');
+    expect(await bytesBelow(leftover)).toBe(need);
+
+    const result = await restoreChatStorageBackup(records, {
+      ...host(root),
+      clock: (): number => 2,
+      freeBytes: async (): Promise<number> => {
+        let used = 0;
+        for (const folder of await stagingFolders())
+          used += await bytesBelow(folder);
+        return need - used;
+      },
+    });
+    expect(await chatBytes(root)).toEqual(backedUp);
+    expect(result.setAside).toBe(
+      'backups/chat-storage/before-flip.pre-restore-1',
+    );
+  });
+
+  it('a restore stopped before its install was flushed flushes it on the rerun', async () => {
+    await promotedScope(root);
+    const backedUp = await chatBytes(root);
+    const records = await backupChatStorage({
+      ...host(root),
+      name: 'before-flip',
+    });
+    await writeFile(join(root, 'chat-storage-v2', 'newer.json'), 'newer');
+    const kept = join(
+      root,
+      'backups',
+      'chat-storage',
+      'before-flip.pre-restore-1',
+      'chat_storage_v2',
+      'chat-storage-v2',
+    );
+    let stopped = false;
+    await expect(
+      restoreChatStorageBackup(records, {
+        ...host(root),
+        clock: (): number => 1,
+        acceptNewerLoss: person,
+        syncDirectory: async (
+          folder: string,
+        ): Promise<'flushed' | 'unsupported'> => {
+          const staged = await stagingFolders();
+          if (
+            !stopped &&
+            folder === root &&
+            (await isFolder(kept)) &&
+            staged.length > 0 &&
+            !(await isFolder(
+              join(staged[0] ?? '', 'chat_storage_v2', 'chat-storage-v2'),
+            ))
+          ) {
+            stopped = true;
+            return 'unsupported';
+          }
+          return 'flushed';
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'BACKUP_UNVERIFIED' });
+    expect(stopped).toBe(true);
+    expect(await chatBytes(root)).toEqual(backedUp);
+
+    const flushed = new Set<string>();
+    const result = await restoreChatStorageBackup(records, {
+      ...host(root),
+      clock: (): number => 2,
+      syncDirectory: (folder: string): Promise<'flushed'> => {
+        flushed.add(folder);
+        return Promise.resolve('flushed');
+      },
+    });
+    expect(result).toEqual({
+      restored: [],
+      setAside: 'backups/chat-storage/before-flip.pre-restore-1',
+    });
+    expect(flushed.has(root)).toBe(true);
+    expect(flushed.has(join(kept, '..'))).toBe(true);
+    expect(
+      await fs.readdir(join(root, 'backups', 'chat-storage', 'before-flip')),
+    ).not.toContain('restore-journal.json');
+  });
+
+  it('a rerun flushes the set-aside path a stopped run made before moving chats into it', async () => {
+    await promotedScope(root);
+    const backedUp = await chatBytes(root);
+    const records = await backupChatStorage({
+      ...host(root),
+      name: 'before-flip',
+    });
+    await writeFile(join(root, 'chat-storage-v2', 'newer.json'), 'newer');
+    const changed = await chatBytes(root);
+    const aside = join(
+      root,
+      'backups',
+      'chat-storage',
+      'before-flip.pre-restore-1',
+    );
+    await expect(
+      restoreChatStorageBackup(records, {
+        ...host(root),
+        clock: (): number => 1,
+        acceptNewerLoss: person,
+        syncDirectory: (folder: string): Promise<'flushed' | 'unsupported'> =>
+          Promise.resolve(folder === aside ? 'unsupported' : 'flushed'),
+      }),
+    ).rejects.toMatchObject({ code: 'BACKUP_UNVERIFIED' });
+    expect(await isFolder(join(aside, 'chat_storage_v2'))).toBe(true);
+    expect(await chatBytes(root)).toEqual(changed);
+
+    const liveWhenAsideFlushed: boolean[] = [];
+    const result = await restoreChatStorageBackup(records, {
+      ...host(root),
+      clock: (): number => 2,
+      syncDirectory: async (folder: string): Promise<'flushed'> => {
+        if (folder === aside)
+          liveWhenAsideFlushed.push(
+            await isFolder(join(root, 'chat-storage-v2')),
+          );
+        return 'flushed';
+      },
+    });
+    expect(liveWhenAsideFlushed[0]).toBe(true);
+    expect(await chatBytes(root)).toEqual(backedUp);
+    expect(result.setAside).toBe(
+      'backups/chat-storage/before-flip.pre-restore-1',
+    );
+  });
+
+  it('a rerun flushes a move aside a stopped run left unflushed before installing', async () => {
+    await promotedScope(root);
+    const backedUp = await chatBytes(root);
+    const records = await backupChatStorage({
+      ...host(root),
+      name: 'before-flip',
+    });
+    await writeFile(join(root, 'chat-storage-v2', 'newer.json'), 'newer');
+    const asideRow = join(
+      root,
+      'backups',
+      'chat-storage',
+      'before-flip.pre-restore-1',
+      'chat_storage_v2',
+    );
+    await expect(
+      restoreChatStorageBackup(records, {
+        ...host(root),
+        clock: (): number => 1,
+        acceptNewerLoss: person,
+        syncDirectory: (folder: string): Promise<'flushed' | 'unsupported'> =>
+          Promise.resolve(folder === asideRow ? 'unsupported' : 'flushed'),
+      }),
+    ).rejects.toMatchObject({ code: 'BACKUP_UNVERIFIED' });
+    expect(await isFolder(join(asideRow, 'chat-storage-v2'))).toBe(true);
+    expect(await isFolder(join(root, 'chat-storage-v2'))).toBe(false);
+
+    const liveWhenMoveFlushed: boolean[] = [];
+    await restoreChatStorageBackup(records, {
+      ...host(root),
+      clock: (): number => 2,
+      syncDirectory: async (folder: string): Promise<'flushed'> => {
+        if (folder === asideRow)
+          liveWhenMoveFlushed.push(
+            await isFolder(join(root, 'chat-storage-v2')),
+          );
+        return 'flushed';
+      },
+    });
+    expect(liveWhenMoveFlushed[0]).toBe(false);
+    expect(await chatBytes(root)).toEqual(backedUp);
+  });
+
+  it('a rerun after a stopped restore asks again when the chats changed since, then sets them aside separately', async () => {
+    await promotedScope(root);
+    const backedUp = await chatBytes(root);
+    const records = await backupChatStorage({
+      ...host(root),
+      name: 'before-flip',
+    });
+    await writeFile(join(root, 'chat-storage-v2', 'newer.json'), 'newer');
+    const changed = await chatBytes(root);
+    const chatStorage = join(root, 'backups', 'chat-storage');
+    const kept = join(
+      chatStorage,
+      'before-flip.pre-restore-1',
+      'chat_storage_v2',
+      'chat-storage-v2',
+    );
+    let stopped = false;
+    await expect(
+      restoreChatStorageBackup(records, {
+        ...host(root),
+        clock: (): number => 1,
+        acceptNewerLoss: person,
+        syncDirectory: async (
+          folder: string,
+        ): Promise<'flushed' | 'unsupported'> => {
+          if (!stopped && folder === root && (await isFolder(kept))) {
+            stopped = true;
+            return 'unsupported';
+          }
+          return 'flushed';
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'BACKUP_UNVERIFIED' });
+    expect(stopped).toBe(true);
+
+    await fs.mkdir(join(root, 'chat-storage-v2'));
+    await writeFile(join(root, 'chat-storage-v2', 'fresh.json'), 'fresh');
+    const workspace = join(root, 'workspaces', 'ws', 'chat-storage-v2');
+    await fs.mkdir(workspace, { recursive: true });
+    await writeFile(join(workspace, 'fresh.json'), 'fresh');
+    const fresh = await chatBytes(root);
+    await expect(
+      restoreChatStorageBackup(records, {
+        ...host(root),
+        clock: (): number => 2,
+      }),
+    ).rejects.toMatchObject({ code: 'NEWER_STATE' });
+    expect(await chatBytes(root)).toEqual(fresh);
+    expect(await readFile(join(workspace, 'fresh.json'), 'utf8')).toBe('fresh');
+
+    const logged: string[][] = [];
+    const result = await restoreChatStorageBackup(records, {
+      ...host(root),
+      clock: (): number => 2,
+      acceptNewerLoss: {
+        confirmedBy: 'person',
+        log: (loss) => logged.push([...loss.folders]),
+      },
+    });
+    expect(logged).toEqual([
+      ['chat-storage-v2', 'workspaces/ws/chat-storage-v2'],
+    ]);
+    expect(await chatBytes(root)).toEqual(backedUp);
+    expect(await isFolder(workspace)).toBe(false);
+    expect(result.setAside).toBe(
+      'backups/chat-storage/before-flip.pre-restore-2',
+    );
+    const second = join(
+      chatStorage,
+      'before-flip.pre-restore-2',
+      'chat_storage_v2',
+    );
+    expect(await chatBytes(second)).toEqual(
+      fresh.filter(({ path }) => path.startsWith('chat-storage-v2/')),
+    );
+    expect(
+      await readFile(
+        join(second, 'workspaces', 'ws', 'chat-storage-v2', 'fresh.json'),
+        'utf8',
+      ),
+    ).toBe('fresh');
+    expect(await chatBytes(join(kept, '..'))).toEqual(
+      changed.filter(({ path }) => path.startsWith('chat-storage-v2/')),
+    );
+  });
+
+  it('a restore refuses a backup copy changed or added to after it was taken', async () => {
+    await promotedScope(root);
+    const records = await backupChatStorage({
+      ...host(root),
+      name: 'before-flip',
+    });
+    await writeFile(join(root, 'chat-storage-v2', 'newer.json'), 'newer');
+    const changed = await chatBytes(root);
+    const copy = join(
+      root,
+      'backups',
+      'chat-storage',
+      'before-flip',
+      'chat_storage_v2',
+      'chat-storage-v2',
+    );
+    const index = join(copy, 'scope', 'live-index.json');
+    const original = await readFile(index);
+    const refused = {
+      code: 'BACKUP_UNVERIFIED',
+      message: 'The backup does not match its records.',
+    };
+    await writeFile(index, 'changed');
+    await expect(
+      restoreChatStorageBackup(records, {
+        ...host(root),
+        acceptNewerLoss: person,
+      }),
+    ).rejects.toMatchObject(refused);
+    await writeFile(index, original);
+    await writeFile(join(copy, 'planted.json'), 'planted');
+    await expect(
+      restoreChatStorageBackup(records, {
+        ...host(root),
+        acceptNewerLoss: person,
+      }),
+    ).rejects.toMatchObject(refused);
+    expect(await chatBytes(root)).toEqual(changed);
+  });
+
+  it('a restore refuses records that are not the ones the backup wrote', async () => {
+    await promotedScope(root);
+    const records = await backupChatStorage({
+      ...host(root),
+      name: 'before-flip',
+    });
+    await writeFile(join(root, 'chat-storage-v2', 'newer.json'), 'newer');
+    const changed = await chatBytes(root);
+    await writeFile(
+      join(root, 'backups', 'chat-storage', 'before-flip', 'records.json'),
+      JSON.stringify([records[1], records[0]]),
+    );
+    await expect(
+      restoreChatStorageBackup(records, {
+        ...host(root),
+        acceptNewerLoss: person,
+      }),
+    ).rejects.toMatchObject({
+      code: 'BACKUP_UNVERIFIED',
+      message: 'The backup’s records are not these records.',
+    });
+    expect(await chatBytes(root)).toEqual(changed);
+  });
+
+  it('a restore stops on a folder that changes while it runs and leaves that folder as it is', async () => {
+    await promotedScope(root);
+    const records = await backupChatStorage({
+      ...host(root),
+      name: 'before-flip',
+    });
+    await writeFile(join(root, 'chat-storage-v2', 'newer.json'), 'newer');
+    const journal = join(
+      root,
+      'backups',
+      'chat-storage',
+      'before-flip',
+      'restore-journal.json',
+    );
+    const late = join(root, 'chat-storage-manifests', 'late.json');
+    let changedLate = false;
+    await expect(
+      restoreChatStorageBackup(records, {
+        ...host(root),
+        acceptNewerLoss: person,
+        syncDirectory: async (): Promise<'flushed'> => {
+          if (
+            !changedLate &&
+            (await fs.stat(journal).catch(() => undefined)) !== undefined
+          ) {
+            changedLate = true;
+            await writeFile(late, 'late');
+          }
+          return 'flushed';
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: 'BACKUP_UNVERIFIED',
+      message: 'chat-storage-manifests changed while it was being restored.',
+    });
+    expect(changedLate).toBe(true);
+    expect(await readFile(late, 'utf8')).toBe('late');
+  });
+
+  it('a restore refuses symbolic links in the live chats and in the backup copy', async () => {
+    await promotedScope(root);
+    const records = await backupChatStorage({
+      ...host(root),
+      name: 'before-flip',
+    });
+    await writeFile(join(root, 'chat-storage-v2', 'newer.json'), 'newer');
+    const changed = await chatBytes(root);
+    const outside = await mkdtemp(join(tmpdir(), 'format4-outside-'));
+    const type = process.platform === 'win32' ? 'junction' : 'dir';
+    try {
+      const linked = join(root, 'workspaces', 'linked');
+      await fs.mkdir(join(root, 'workspaces'));
+      await fs.symlink(outside, linked, type);
+      await expect(
+        restoreChatStorageBackup(records, {
+          ...host(root),
+          acceptNewerLoss: person,
+        }),
+      ).rejects.toMatchObject({
+        code: 'BACKUP_UNVERIFIED',
+        message: 'workspaces/linked is a symbolic link.',
+      });
+      await rm(linked, { recursive: true, force: true });
+      await fs.symlink(
+        outside,
+        join(
+          root,
+          'backups',
+          'chat-storage',
+          'before-flip',
+          'chat_storage_v2',
+          'chat-storage-v2',
+          'linked',
+        ),
+        type,
+      );
+      await expect(
+        restoreChatStorageBackup(records, {
+          ...host(root),
+          acceptNewerLoss: person,
+        }),
+      ).rejects.toMatchObject({ code: 'BACKUP_UNVERIFIED' });
+      await expect(
+        restoreChatStorageBackup(records, {
+          ...host(root),
+          acceptNewerLoss: person,
+        }),
+      ).rejects.toThrow(/linked is neither a regular file nor a folder\.$/);
+      expect(await chatBytes(root)).toEqual(changed);
+      expect(await fs.readdir(outside)).toEqual([]);
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('production ownership rows refuse a chat storage restore', async () => {
+    await promotedScope(root);
+    const records = await backupChatStorage({
+      ...host(root),
+      name: 'before-flip',
+    });
+    await writeFile(join(root, 'chat-storage-v2', 'newer.json'), 'newer');
+    const changed = await chatBytes(root);
+    const { ownership, ...production } = host(root);
+    expect(ownership).toHaveLength(2);
+    await expect(
+      restoreChatStorageBackup(records, {
+        ...production,
+        acceptNewerLoss: person,
+      }),
+    ).rejects.toMatchObject({ name: 'NamespaceBackupRecordError' });
+    expect(await chatBytes(root)).toEqual(changed);
+  });
+
+  it('a restore journal naming a folder outside the chat store layout is refused', async () => {
+    await promotedScope(root);
+    const records = await backupChatStorage({
+      ...host(root),
+      name: 'before-flip',
+    });
+    await writeFile(join(root, 'chat-storage-v2', 'newer.json'), 'newer');
+    const changed = await chatBytes(root);
+    await writeFile(
+      join(
+        root,
+        'backups',
+        'chat-storage',
+        'before-flip',
+        'restore-journal.json',
+      ),
+      JSON.stringify({
+        version: 1,
+        before: {
+          chat_storage_v2: { '../../outside/chat-storage-v2': 'digest' },
+          chat_storage_manifests: {},
+        },
+        aside: 'backups/chat-storage/before-flip.pre-restore-1',
+        staging: `backups/chat-storage/before-flip.restore-${randomUUID()}`,
+      }),
+    );
+    await expect(
+      restoreChatStorageBackup(records, {
+        ...host(root),
+        acceptNewerLoss: person,
+      }),
+    ).rejects.toMatchObject({
+      code: 'BACKUP_UNVERIFIED',
+      message: 'Another restore from this backup is unfinished.',
+    });
+    expect(await chatBytes(root)).toEqual(changed);
+  });
+
+  it('the next backup removes a restore test copy a crashed backup left, and keeps restore folders', async () => {
+    await promotedScope(root);
+    await backupChatStorage({ ...host(root), name: 'first' });
+    const chatStorage = join(root, 'backups', 'chat-storage');
+    const leftBehind = [
+      `first.restore-test-${randomUUID()}`,
+      `first.restore-${randomUUID()}`,
+      'first.pre-restore-1',
+    ];
+    for (const name of leftBehind)
+      await cp(
+        join(chatStorage, 'first', 'chat_storage_v2'),
+        join(chatStorage, name),
+        { recursive: true },
+      );
+    await backupChatStorage({ ...host(root), name: 'second' });
+    expect((await fs.readdir(chatStorage)).sort()).toEqual(
+      ['first', 'second', ...leftBehind.slice(1)].sort(),
+    );
+  });
+
+  async function isFolder(path: string): Promise<boolean> {
+    return (await fs.stat(path).catch(() => undefined))?.isDirectory() ?? false;
+  }
 });

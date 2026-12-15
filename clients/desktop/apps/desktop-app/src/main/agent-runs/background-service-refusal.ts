@@ -1,4 +1,4 @@
-import { isOwnerConnectionLate } from '@canopy/core-runtime/node/operations';
+import { isOwnerConnectionLate } from '@canopy/core-runtime/node/operations/remote';
 
 /** The composer's sentence for a send no background service could admit. */
 export const BACKGROUND_SERVICE_NOT_RUNNING_MESSAGE =

@@ -12,7 +12,10 @@ import type {
   PublicShareSnapshot,
   ScheduledActivity,
 } from '@canopy/desktop-shared/types';
-import type { CollectionConfig } from '@canopy/desktop-shared/types/collections';
+import type {
+  CollectionConfig,
+  InstallCollectionCapabilityPackageResult,
+} from '@canopy/desktop-shared/types/collections';
 import type { PipelinePackageReadiness } from '@canopy/execution-engine/types/pipeline';
 import {
   linkRecordedError,
@@ -35,6 +38,7 @@ import {
 } from '@/lib/sharedSkillImport';
 import { extractIpcErrorMessage } from '@/lib/errors';
 import { modelPresetErrorMessage } from '@/lib/modelPresetErrors';
+import { shareInstallRefusalMessage } from '@canopy/ui-app/sharing';
 import { findInstalledPipelineByContent } from '@/lib/publicShareInstallState';
 import { findInstalledAutomationByOrigin } from '@/lib/publicAutomationInstallState';
 import { buildSkillStarterPrompt } from '@/lib/publicShareExamplePrompt';
@@ -62,6 +66,7 @@ import { openCloudAccountSettings } from '@/lib/navigation/settings-destinations
 import { readCanopyCloudAccountChangeReason } from '@/lib/canopyCloudAccountChange';
 import { useChatStore } from '@/stores/chatStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
+import { openInstalledResult } from './installReveal';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import {
@@ -69,10 +74,16 @@ import {
   installSharedPluginRefWithOutcome,
 } from '@/lib/publicSharePluginInstall';
 import {
+  isShareInstallEntity,
   shareInstallPluginAlreadyAvailableStatus,
   shareInstallPluginInstalledStatus,
 } from '@canopy/ui-app/sharing/share-install-copy';
 import { resolveSharedCollectionImport } from '@/lib/sharedCollectionImport';
+import {
+  summarizeSharedCollectionInstall,
+  type SharedCollectionMemberFailure,
+  type SharedCollectionUnavailableItem,
+} from '@canopy/desktop-shared/lib/shared-import/shared-collection-import';
 import { shareLandingErrorCopy } from './shareLandingErrorCopy';
 
 /**
@@ -136,7 +147,12 @@ function accountIdentity(
 
 export type PublicShareLandingPhase =
   | { phase: 'loading' }
-  | { phase: 'error'; reason: ResolveFailure }
+  | {
+      phase: 'error';
+      reason: ResolveFailure;
+      /** The reader's own organization that owns the share (CAN-10112). */
+      organization?: { id: string; name: string };
+    }
   | { phase: 'ready'; snapshot: PublicShareSnapshot };
 
 /** What an in-place skill update must prove it is replacing (CAN-5307). */
@@ -189,6 +205,8 @@ export interface PublicShareInstallResult {
   status: string;
   /** Something the share carries did not land; the notice warns. */
   partial: boolean;
+  /** A Collection's members and requirements that didn't land (CAN-10026). */
+  unavailable: SharedCollectionUnavailableItem[];
 }
 
 export interface PublicShareLanding {
@@ -239,6 +257,8 @@ export interface PublicShareLanding {
   installProgress: string;
   /** Terminal status after an install, e.g. `Installed with 5 dependencies.` */
   installStatus: string;
+  /** What the last Collection install left unavailable, each with why. */
+  installUnavailable: SharedCollectionUnavailableItem[];
   /** Machine-specific setup state for a packaged public Agent. */
   agentReadiness: PipelinePackageReadiness | null;
   agentReadinessLoading: boolean;
@@ -329,6 +349,13 @@ export interface PublicShareLanding {
    * out and sign in with another account. Nothing is signed out for them.
    */
   switchAccount: () => void;
+  /**
+   * Recovers `context-mismatch`: switches the workspace context to the
+   * reader's organization that owns the share (CAN-10112). The applied switch
+   * re-resolves the landing; a refused or no-op switch resolves it again, so
+   * main re-checks the offer against the current organization list.
+   */
+  switchOrganization: () => void;
 }
 
 const SKILL_COPY_MISSING_MESSAGE =
@@ -534,7 +561,14 @@ async function detectInstalled(
     return findInstalledSharedPluginTarget(snapshot.ref);
   }
   if (snapshot.entity === 'workspace') {
-    const projects = await window.api.chatProject.list();
+    const projects = await window.api.chatProject
+      .list()
+      .catch((error: unknown) => {
+        reportClientAppError(error);
+        throw new InstalledStateUnverifiedError(
+          'Could not check for an installed copy of this project. Try again.',
+        );
+      });
     const found = projects.projects.find(
       (project) =>
         project.installedFromTemplateExternalId === snapshot.externalId &&
@@ -758,6 +792,9 @@ export function usePublicShareLanding(
   const uninstallInFlightRef = useRef(false);
   const [installProgress, setInstallProgress] = useState('');
   const [installStatus, setInstallStatus] = useState('');
+  const [installUnavailable, setInstallUnavailable] = useState<
+    SharedCollectionUnavailableItem[]
+  >([]);
   const [agentReadiness, setAgentReadiness] =
     useState<PipelinePackageReadiness | null>(null);
   const [agentReadinessLoading, setAgentReadinessLoading] = useState(false);
@@ -928,6 +965,7 @@ export function usePublicShareLanding(
     setUninstallErrorRecorded(false);
     setInstallProgress('');
     setInstallStatus('');
+    setInstallUnavailable([]);
     setAgentReadiness(null);
     setAgentReadinessLoading(false);
     reviewedSharedAgentRef.current = null;
@@ -940,7 +978,15 @@ export function usePublicShareLanding(
         if (!isCurrent()) return;
         resolvingRef.current = false;
         if (!result.ok) {
-          setState({ phase: 'error', reason: result.reason });
+          setState(
+            result.reason === 'context-mismatch'
+              ? {
+                  phase: 'error',
+                  reason: result.reason,
+                  organization: result.organization,
+                }
+              : { phase: 'error', reason: result.reason },
+          );
           recovery.watching = recoversWithAccount(result.reason);
           setWatchingAccount(recovery.watching);
           return;
@@ -1062,8 +1108,6 @@ export function usePublicShareLanding(
             setMayHaveOtherCopy(found.mayHaveOtherCopy);
           }
         } catch (error) {
-          // A receipted copy that cannot be verified must block installation
-          // so that recovery cannot create a duplicate installed skill.
           if (
             isCurrentDetection() &&
             error instanceof InstalledStateUnverifiedError
@@ -1134,6 +1178,7 @@ export function usePublicShareLanding(
     if (!deferred) {
       setInstallError('');
       setRecordedInstallError('');
+      setInstallUnavailable([]);
     }
     setDetecting(true);
     void detectInstalledState(
@@ -1227,8 +1272,9 @@ export function usePublicShareLanding(
     };
   }, [watchingAccount, recovery, reresolveIfAccountChanged]);
 
-  const landingEntity =
-    link.entity === 'shared-container' ? 'workspace' : link.entity;
+  const landingEntity = isShareInstallEntity(link.entity)
+    ? link.entity
+    : 'workspace';
   const signIn = useCallback((): void => {
     void window.api
       .loadCanopyCloudAccount()
@@ -1254,6 +1300,46 @@ export function usePublicShareLanding(
     if (recovery.active) openCloudAccountSettings();
   }, [recovery]);
 
+  // Per link: a switch that never settled must not block the next link.
+  const switchingOrganizationRef = useRef(false);
+  useEffect(() => {
+    switchingOrganizationRef.current = false;
+  }, [recovery]);
+  const offeredOrganizationId =
+    state.phase === 'error' ? state.organization?.id : undefined;
+  const switchOrganization = useCallback((): void => {
+    if (
+      !recovery.active ||
+      offeredOrganizationId === undefined ||
+      switchingOrganizationRef.current
+    )
+      return;
+    switchingOrganizationRef.current = true;
+    const store = useWorkspaceContextStore.getState();
+    const generation = store.appliedGeneration;
+    void store
+      .setContext({
+        kind: 'organization',
+        organizationId: offeredOrganizationId,
+      })
+      .catch((error: unknown): void => {
+        // Main refused or the switch went stale: recorded, and the resolve
+        // below re-checks the offer against main's current list.
+        reportClientAppError(error);
+      })
+      .finally((): void => {
+        switchingOrganizationRef.current = false;
+        // Main broadcasts an applied switch before it answers, and the
+        // context effect re-resolves a failed landing on that broadcast. Only
+        // a switch that applied nothing needs this read.
+        if (
+          recovery.active &&
+          useWorkspaceContextStore.getState().appliedGeneration === generation
+        )
+          retryResolve();
+      });
+  }, [offeredOrganizationId, recovery, retryResolve]);
+
   // Packaged installs stream per-dependency transfer progress; the label is
   // cleared the moment the operation settles.
   useEffect(() => {
@@ -1273,6 +1359,10 @@ export function usePublicShareLanding(
     useCallback(async (): Promise<PublicShareInstallResult | null> => {
       if (!snapshot || detecting || installInFlightRef.current) return null;
       const reviewGeneration = reviewGenerationRef.current;
+      const accountEpoch = useWorkspaceContextStore.getState().accountEpoch;
+      const installAccountChanged = (): boolean =>
+        snapshot.entity === 'workspace' &&
+        useWorkspaceContextStore.getState().accountEpoch !== accountEpoch;
       if (verificationError !== '' || needsRefresh) return null;
       if (snapshot.entity === 'bot') {
         // Adding a shared Bot lands with CAN-9527.
@@ -1321,6 +1411,7 @@ export function usePublicShareLanding(
       let landed: PublicShareInstalledTarget | null = null;
       let landedStatus = '';
       let landedPartial = false;
+      let landedUnavailable: SharedCollectionUnavailableItem[] = [];
       const succeed = (target: PublicShareInstalledTarget): void => {
         landed = target;
         setInstalled(target);
@@ -1332,6 +1423,7 @@ export function usePublicShareLanding(
       };
       setInstallError('');
       setRecordedInstallError('');
+      setInstallUnavailable([]);
       const reconcileFailedPackageValidation = async (): Promise<void> => {
         // Exact-package validation can detach a stale ledger record before a
         // later download fails. Preserve a republished share's older target only
@@ -1426,10 +1518,11 @@ export function usePublicShareLanding(
               : {}),
           };
           let saved: CollectionConfig;
-          let unavailable = 0;
-          // Packaged resources that failed and environment requirements left
-          // unmet count as unavailable, as the Collections tab's import did.
-          let packageUnavailable = 0;
+          // Unmet environment requirements are unavailable too. Packaged
+          // plugin parts are not: their plugins install as members below.
+          let packageInstall:
+            | InstallCollectionCapabilityPackageResult
+            | undefined;
           if (verified.package) {
             const installedPackage =
               await window.collections.installCapabilityPackage({
@@ -1446,9 +1539,7 @@ export function usePublicShareLanding(
                 fromPublicShare,
               });
             saved = installedPackage.collection;
-            packageUnavailable =
-              installedPackage.uninstalledResourceLabels.length +
-              installedPackage.unmetRequirements.length;
+            packageInstall = installedPackage;
           } else {
             // Commit the authorized definition before any independent member writes.
             saved = await window.collections.saveCollection({
@@ -1462,6 +1553,7 @@ export function usePublicShareLanding(
           }
           // The collection is committed. Members retain the existing best-effort
           // semantics; a linking failure does not undo an installed collection.
+          let failures: SharedCollectionMemberFailure[] | undefined;
           try {
             const resolved = await resolveSharedCollectionImport({
               collection: verified.collection,
@@ -1493,6 +1585,9 @@ export function usePublicShareLanding(
               skills: Array.from(skills.values()),
               plugins: resolved.plugins,
             });
+            // Only a Collection that links its members lists their failures;
+            // a failed re-save lists every member.
+            failures = resolved.failures;
             // A member main already recorded is linked to this session, not
             // recorded again.
             for (const failure of resolved.failures) {
@@ -1507,19 +1602,20 @@ export function usePublicShareLanding(
                   error: failure.error,
                 });
             }
-            unavailable = packageUnavailable + resolved.failures.length;
           } catch {
-            unavailable =
-              packageUnavailable +
-              Math.max(1, verified.collection.items.length);
+            // Every member is listed below.
           }
+          const summary = summarizeSharedCollectionInstall({
+            items: verified.collection.items,
+            ...(failures ? { failures } : {}),
+            ...(packageInstall ? { packageInstall } : {}),
+          });
           succeed({ entity: 'collection', collectionId: saved.id });
-          reportStatus(
-            unavailable === 0
-              ? 'Collection installed.'
-              : `Collection installed with ${unavailable} item${unavailable === 1 ? '' : 's'} unavailable.`,
-            unavailable > 0,
-          );
+          if (reviewGeneration === reviewGenerationRef.current) {
+            landedUnavailable = summary.unavailable;
+            setInstallUnavailable(summary.unavailable);
+          }
+          reportStatus(summary.status, summary.unavailable.length > 0);
           reportHandoff({
             entity: 'collection',
             externalId: link.externalId,
@@ -1538,10 +1634,12 @@ export function usePublicShareLanding(
                 : {}),
             },
           });
+          if (installAccountChanged()) return null;
           await Promise.all([
             useStandaloneChatStore.getState().loadChatProjects(),
             useProjectsStore.getState().loadProjects({ silent: true }),
           ]);
+          if (installAccountChanged()) return null;
           succeed({
             entity: 'workspace',
             projectId: created.project.id,
@@ -1852,7 +1950,11 @@ export function usePublicShareLanding(
           }
         }
       } catch (error) {
-        if (reviewGeneration !== reviewGenerationRef.current) return null;
+        if (
+          reviewGeneration !== reviewGenerationRef.current ||
+          installAccountChanged()
+        )
+          return null;
         if (isPackageSnapshot(snapshot)) {
           await reconcileFailedPackageValidation();
         }
@@ -1870,8 +1972,13 @@ export function usePublicShareLanding(
             error instanceof Error
               ? error.message
               : 'Failed to install this share.';
+          // A refusal main sent with its code reads as its own sentence,
+          // without the transport text (CAN-10090). The preload API's
+          // rejection crosses the bridge without main's shape, so look it up;
+          // a failed lookup keeps the caught value.
           const message =
-            snapshot.entity === 'agent' ? modelPresetErrorMessage(raw) : raw;
+            shareInstallRefusalMessage(resolveClientAppError(error)) ??
+            (snapshot.entity === 'agent' ? modelPresetErrorMessage(raw) : raw);
           // Main recorded it; the banner records nothing but links it to this
           // session.
           linkRecordedError(error, 'public-share-install');
@@ -1886,7 +1993,12 @@ export function usePublicShareLanding(
         setInstallProgress('');
       }
       if (landed === null) return null;
-      return { target: landed, status: landedStatus, partial: landedPartial };
+      return {
+        target: landed,
+        status: landedStatus,
+        partial: landedPartial,
+        unavailable: landedUnavailable,
+      };
     }, [
       snapshot,
       detecting,
@@ -1973,11 +2085,8 @@ export function usePublicShareLanding(
           .openAgentReveal({ agentId: installed.agentId, mode: 'edit' });
       } else if (installed.entity === 'workspace') {
         // A workspace has no example task to stage, so `try` degrades to
-        // opening the workspace the install just created.
-        void useStandaloneChatStore
-          .getState()
-          .switchChatProject(installed.projectId);
-        useNavigationStore.getState().navigate('chat');
+        // opening the copy, in the context that owns it (CAN-9810).
+        openInstalledResult(installed);
       } else if (installed.entity === 'collection') {
         useNavigationStore.getState().navigate('plugins');
       } else if (installed.entity === 'skill') {
@@ -2201,10 +2310,9 @@ export function usePublicShareLanding(
           mode: 'highlight',
         });
       } else if (installed.entity === 'workspace') {
-        void useStandaloneChatStore
-          .getState()
-          .switchChatProject(installed.projectId);
-        navigation.navigate('chat');
+        // Opens in the copy's owning context (CAN-9810). The reveal runs on
+        // its own; the review below still dismisses synchronously.
+        openInstalledResult(installed);
       } else if (installed.entity === 'collection') {
         navigation.navigate('plugins');
       } else if (installed.entity === 'skill') {
@@ -2325,6 +2433,7 @@ export function usePublicShareLanding(
       } else {
         setInstalled(null);
       }
+      setInstallUnavailable([]);
       return true;
     } catch (error) {
       if (reviewGeneration !== reviewGenerationRef.current) return false;
@@ -2395,6 +2504,7 @@ export function usePublicShareLanding(
     uninstallErrorRecorded,
     installProgress,
     installStatus,
+    installUnavailable,
     agentReadiness,
     agentReadinessLoading,
     agentReviewLoading,
@@ -2413,5 +2523,6 @@ export function usePublicShareLanding(
     retryResolve,
     signIn,
     switchAccount,
+    switchOrganization,
   };
 }

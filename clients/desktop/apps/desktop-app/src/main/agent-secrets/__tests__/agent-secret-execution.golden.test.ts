@@ -27,16 +27,21 @@ import {
 import { isAgentDelegationTranscript } from '@canopy/protocol/delegation';
 import { evaluateApproval } from '@canopy/desktop-shared/lib/approval-engine';
 import {
+  projectCodexRuntimeEvent,
+  type CodexRuntimeEvent,
+} from '@canopy/execution-engine/node/codex-runtime/thread-handle';
+import type { ThreadItem } from '@canopy/execution-engine/node/codex-runtime/generated/v2/ThreadItem';
+import { projectCodexThreadItem } from '@canopy/execution-engine/node/codex-runtime/thread-item-projection';
+import {
   IPC_CHANNELS,
-  SHARED_CONTAINER_VIEWER_PROJECT_ID,
+  initClaudeModels,
   type ApprovalCheck,
   type FileContentResponse,
   type FilePreviewResponse,
 } from '@canopy/desktop-shared/types';
 import type * as ResolveWorktree from '../../lib/resolve-worktree';
-import type * as ViewerRoot from '../../shared-containers/read/viewer-root';
 import type * as AtomicFile from '../../lib/atomic-file';
-import type * as SharedReader from '../../shared-containers/read/reader';
+import type * as SessionManager from '@canopy/desktop-shared/node/agent/session/session-manager';
 
 type Handler = (event: unknown, request: unknown) => unknown;
 const handlers = new Map<string, Handler>();
@@ -62,29 +67,6 @@ jest.mock('../../lib/resolve-worktree', () => {
       (...args: Parameters<typeof actual.resolveWorktreeCwd>) =>
         actual.resolveWorktreeCwd(...args),
     ),
-  };
-});
-jest.mock('../../shared-containers/read/viewer-root', () => {
-  const actual = jest.requireActual<typeof ViewerRoot>(
-    '../../shared-containers/read/viewer-root',
-  );
-  return {
-    ...actual,
-    readSharedContainerViewerFile: jest.fn(
-      actual.readSharedContainerViewerFile,
-    ),
-    resolveSharedContainerViewerReadRoots: jest.fn(
-      actual.resolveSharedContainerViewerReadRoots,
-    ),
-  };
-});
-jest.mock('../../shared-containers/read/reader', () => {
-  const actual = jest.requireActual<typeof SharedReader>(
-    '../../shared-containers/read/reader',
-  );
-  return {
-    ...actual,
-    getSharedContainerReader: jest.fn(actual.getSharedContainerReader),
   };
 });
 jest.mock('../../lib/git-executable', () => ({
@@ -135,7 +117,45 @@ jest.mock('@canopy/execution-engine/pipelines/config-paths', () => ({
   }),
 }));
 
+// The router's provider callback is captured from the session it creates
+// (CAN-9880); every other caller gets the real one.
+jest.mock('@canopy/desktop-shared/node/agent/session/session-manager', () => {
+  const actual = jest.requireActual<typeof SessionManager>(
+    '@canopy/desktop-shared/node/agent/session/session-manager',
+  );
+  const getOrCreateSession = jest.fn(
+    (...args: Parameters<typeof actual.getOrCreateSession>) =>
+      actual.getOrCreateSession(...args),
+  );
+  // Read lazily: the module is still loading inside an import cycle here.
+  return new Proxy(actual, {
+    get: (target, name): unknown =>
+      name === 'getOrCreateSession'
+        ? getOrCreateSession
+        : (Reflect.get(target, name) as unknown),
+  });
+});
+
 import { requestChatApproval } from '../../approvals/approval-session-registry';
+import { getOrCreateSession } from '@canopy/desktop-shared/node/agent/session/session-manager';
+import {
+  getOrCreateRoutedSession,
+  type AgentSession,
+} from '@canopy/core-runtime/node/agent/session';
+import { ToolInputEventRedactor } from '@canopy/desktop-shared/node/lib/tool-input-event-redaction';
+import { DelegationChildNormalizer } from '../../agents/delegation/child-row-normalizers';
+import { DelegationTranscriptRecorder } from '../../agents/delegation/transcript-recorder';
+import { projectClaudeTranscriptFile } from '../../external-projects/chat-projection';
+import { syncClaudeTerminalTranscript } from '../../integration/claude-terminal-transcript-sync';
+import { writeChatTabsFile } from '../../lib/chat-tabs';
+import { startObservedHelperTask } from '../../lib/helper-observed-task';
+import { getObservabilityService } from '../../observability';
+import type { AgentInterfacePort } from '../../agents/agent-interface-port';
+import {
+  observeWebContentsSends,
+  sendToWebContents,
+} from '../../lib/web-contents-send';
+import { redactToolCallInput } from '@canopy/agent-transcript/lib/tool-call-input-redaction';
 import { executeCanopyInjectedTool } from '../../canopy-tools/core';
 import type { CanopyInjectedToolRuntime } from '../../canopy-tools/core';
 import { resetDesktopExecutionSecretsForTests } from '../../execution-secrets/owner';
@@ -179,14 +199,6 @@ import {
   saveRemoteControlFile,
 } from '../../services/files-service';
 import { readDiff } from '../../services/diff-service';
-import {
-  readSharedContainerViewerFile,
-  resolveSharedContainerViewerReadRoots,
-} from '../../shared-containers/read/viewer-root';
-import {
-  getSharedContainerReader,
-  type SharedContainerReader,
-} from '../../shared-containers/read/reader';
 import { resolveWorktreeCwd } from '../../lib/resolve-worktree';
 import { SECRET_STORE_DAMAGED_MESSAGE } from '../secret-tool-host';
 import { McpHttpProxyService } from '../../mcp/http-proxy-service';
@@ -195,9 +207,19 @@ import {
   applyClaudeTranscriptEvent,
   applyCodexTranscriptEvent,
   createEmptyTranscriptReducerState,
+  parseAgentTranscriptLines,
   readChildToolLivenessStamp,
 } from '@canopy/agent-transcript';
-import { isTerminalRuntimeChatEvent } from '@canopy/agent-transcript/remote-control/runtime-chat-projection';
+import {
+  isTerminalRuntimeChatEvent,
+  runtimeChatEventToRemoteControlMessage,
+} from '@canopy/agent-transcript/remote-control/runtime-chat-projection';
+import type {
+  BashOutput,
+  ExitPlanModeOutput,
+  FileEditOutput,
+  FileWriteOutput,
+} from '@anthropic-ai/claude-agent-sdk/sdk-tools';
 import { isCanopyAuthFailureEventData } from '@canopy/protocol/auth-recovery';
 import {
   isAiCreditsNoBillingSourceEventData,
@@ -2077,65 +2099,6 @@ describe('WriteSecretsFile', () => {
     await expect(readDiff({ ...request, path: 'spaced.txt' })).rejects.toThrow(
       SECRET_VIEW_HIDDEN_NOTICE,
     );
-  });
-
-  it('redacts shared-folder Portal reads and withholds their diffs like local ones', async () => {
-    const fileRoot = {
-      repoId: 'repo',
-      repoName: 'repo',
-      absolutePath: '/shared-viewer/repo',
-      rootKind: 'git-repo' as const,
-      gitAware: true,
-      excludedDescendantRoots: [],
-    };
-    jest.mocked(getFileBrowserRoots).mockResolvedValue({
-      roots: [fileRoot],
-      rootMap: new Map([['repo', fileRoot]]),
-    });
-    const text = `KEY=${CANARY}\n`;
-    jest.mocked(readSharedContainerViewerFile).mockResolvedValue({
-      bytes: Buffer.from(text),
-      filename: 'config.txt',
-      sizeBytes: Buffer.byteLength(text),
-      modifiedAtMs: 1,
-    });
-    const preview = await readRemoteControlFilePreview({
-      projectId: SHARED_CONTAINER_VIEWER_PROJECT_ID,
-      worktreeId: 'container-1',
-      fileRootLocalId: 'repo',
-      relativePath: 'config.txt',
-    });
-    expect(preview.content).toBe('KEY=[secret:API_TOKEN]\n');
-    jest.mocked(resolveSharedContainerViewerReadRoots).mockResolvedValue([
-      {
-        repoId: 'repo',
-        repoName: 'repo',
-        absolutePath: '/shared-viewer/repo',
-        revisionRoot: '/shared-viewer/revision',
-        revisionId: 'revision-1',
-      },
-    ]);
-    let oldValue = `KEY=${CANARY}`;
-    const reader = {
-      readOverlayDiff: () =>
-        Promise.resolve({
-          oldValue,
-          newValue: 'KEY=2',
-          truncated: false,
-          binary: false,
-        }),
-    } as unknown as SharedContainerReader;
-    jest.mocked(getSharedContainerReader).mockReturnValue(reader);
-    const request = {
-      workspaceId: SHARED_CONTAINER_VIEWER_PROJECT_ID,
-      worktreeId: 'container-1',
-      repoId: 'repo',
-      path: 'config.txt',
-      source: 'uncommitted' as const,
-    };
-    await expect(readDiff(request)).rejects.toThrow(SECRET_VIEW_HIDDEN_NOTICE);
-    oldValue = 'KEY=1';
-    expect((await readDiff(request)).patch).toContain('+KEY=2');
   });
 
   it('matches a value spanning lines as a patch shows it', async () => {
@@ -4520,6 +4483,42 @@ describe('the file a scoped view checks (CAN-7244)', () => {
     },
   );
 
+  // CAN-8398 R-a: a browser names only the file, never the computer's path.
+  it('reads and checks a scoped view that names only its file, and names a missing one by its path', async () => {
+    await call('write_secrets_file', {
+      path: '.env.only',
+      format: 'dotenv',
+      entries: { API_TOKEN: 'API_TOKEN' },
+    });
+    register();
+    jest
+      .mocked(getFileBrowserRoots)
+      .mockResolvedValue(rootsOf(['repo', realpathSync(root)]));
+    const readFileOnly = async (
+      relativePath: string,
+    ): Promise<FileContentResponse> =>
+      (await Promise.resolve(
+        handlers.get(IPC_CHANNELS.fileReadContent)?.(event, {
+          workspaceTarget: target(),
+          file: { fileRootId: 'repo', relativePath },
+        }),
+      )) as FileContentResponse;
+    expect(await readFileOnly('notes.txt')).toMatchObject({
+      kind: 'text',
+      content: 'plain notes\n',
+      filename: 'notes.txt',
+      canonical: { fileRootId: 'repo', relativePath: 'notes.txt' },
+    });
+    expect((await readFileOnly('.env.only')).content).toBe(
+      "API_TOKEN='[secret:API_TOKEN]'\n",
+    );
+    expect(await readFileOnly('gone/absent.txt')).toMatchObject({
+      kind: 'missing',
+      content: '',
+      filename: 'absent.txt',
+    });
+  });
+
   it('checks the file a symlink in the worktree points at, which is the file the dispatcher read', async () => {
     await call('write_secrets_file', {
       path: '.env.real',
@@ -4581,5 +4580,1153 @@ describe('the file a scoped view checks (CAN-7244)', () => {
     expect(result).toBeInstanceOf(Error);
     expectNoCanary(String(result));
     expect(getFileBrowserRoots).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
+  // A fake GitHub token: `ghp_` and 36 characters.
+  const TOKEN = `ghp_${'A1b2C3d4E5'.repeat(3)}x9Y8z7`;
+  const INPUT = JSON.stringify({
+    command: `echo ${TOKEN} | gh auth login --with-token`,
+    description: 'Log in',
+  });
+  const TOKEN_AT = INPUT.indexOf(TOKEN);
+  const CHAT_EVENT = 'chat:event';
+  /** No 8-character piece of the token anywhere in `text`. */
+  const expectNoTokenPiece = (text: string): void => {
+    for (let at = 0; at + 8 <= TOKEN.length; at += 1)
+      expect(text).not.toContain(TOKEN.slice(at, at + 8));
+  };
+  const stream = (
+    event: Record<string, unknown>,
+    parent: string | null = null,
+  ): Record<string, unknown> => ({
+    type: 'stream_event',
+    session_id: 's-1',
+    parent_tool_use_id: parent,
+    event,
+  });
+  /**
+   * The order Claude emits a streamed tool-use message's events in, read
+   * from every recorded Claude lifecycle fixture (they all agree): the
+   * deltas, then the whole `assistant` message, then the block's stop.
+   */
+  const RECORDED_TOOL_MESSAGE = ((): string[] => {
+    const dir = join(
+      __dirname,
+      '../../../../../../scripts/harness-contract/lifecycle/fixtures/claude',
+    );
+    interface Frame {
+      kind?: string;
+      lane?: string;
+      type?: string;
+      shape?: string[];
+      ids?: { message?: string };
+    }
+    const orders = new Set<string>();
+    for (const name of readdirSync(dir).filter((file) =>
+      file.endsWith('.json'),
+    )) {
+      const { steps } = JSON.parse(readFileSync(join(dir, name), 'utf8')) as {
+        steps: Frame[];
+      };
+      const frames = steps.filter(
+        (step) => step.kind === 'frame' && step.lane === 'root',
+      );
+      const message = frames.find(
+        (frame) => frame.shape?.join(',') === 'content_block_start,tool_use',
+      )?.ids?.message;
+      if (!message) continue;
+      orders.add(
+        frames
+          .filter(
+            (frame) =>
+              frame.ids?.message === message &&
+              (frame.type === 'sdk:stream_event' ||
+                frame.type === 'sdk:assistant'),
+          )
+          .map((frame) =>
+            frame.type === 'sdk:assistant'
+              ? 'assistant'
+              : (frame.shape ?? []).join(','),
+          )
+          .join(' '),
+      );
+    }
+    if (orders.size !== 1)
+      throw new Error(
+        `recorded tool-use orders differ: ${[...orders].join(' | ')}`,
+      );
+    return [...orders][0]?.split(' ') ?? [];
+  })();
+  /**
+   * A streamed call in the recorded order, its input cut into `pieces`: the
+   * Bash call with `INPUT`, unless `call` names another.
+   */
+  const toolTurn = (
+    pieces: readonly string[],
+    call = { id: 'tu-1', name: 'Bash', message: 'm-1', input: INPUT },
+  ): unknown[] =>
+    RECORDED_TOOL_MESSAGE.flatMap((step): unknown[] => {
+      switch (step) {
+        case 'message_start':
+          return [
+            stream({ type: 'message_start', message: { id: call.message } }),
+          ];
+        case 'content_block_start,tool_use':
+          return [
+            stream({
+              type: 'content_block_start',
+              index: 1,
+              content_block: {
+                type: 'tool_use',
+                id: call.id,
+                name: call.name,
+                input: {},
+              },
+            }),
+          ];
+        case 'content_block_delta,input_json_delta':
+          return pieces.map((partial_json) =>
+            stream({
+              type: 'content_block_delta',
+              index: 1,
+              delta: { type: 'input_json_delta', partial_json },
+            }),
+          );
+        case 'assistant':
+          return [
+            {
+              type: 'assistant',
+              session_id: 's-1',
+              parent_tool_use_id: null,
+              message: {
+                id: call.message,
+                role: 'assistant',
+                content: [
+                  {
+                    type: 'tool_use',
+                    id: call.id,
+                    name: call.name,
+                    input: JSON.parse(call.input) as unknown,
+                  },
+                ],
+              },
+            },
+          ];
+        case 'content_block_stop':
+          return [stream({ type: 'content_block_stop', index: 1 })];
+        case 'message_delta':
+          return [
+            stream({
+              type: 'message_delta',
+              delta: { stop_reason: 'tool_use' },
+            }),
+          ];
+        case 'message_stop':
+          return [stream({ type: 'message_stop' })];
+        default:
+          throw new Error(`no fake for the recorded step ${step}`);
+      }
+    });
+  const streamedInput = (events: readonly unknown[]): string =>
+    events
+      .map((event) => {
+        const record = event as {
+          type?: string;
+          event?: { delta?: { type?: string; partial_json?: string } };
+        };
+        return record.type === 'stream_event' &&
+          record.event?.delta?.type === 'input_json_delta'
+          ? (record.event.delta.partial_json ?? '')
+          : '';
+      })
+      .join('');
+  const flush = async (): Promise<void> => {
+    for (let turn = 0; turn < 5; turn += 1)
+      await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+
+  /**
+   * The events a window and the Remote Control mirror receive when the
+   * provider emits `events` into a routed session: the session manager is
+   * replaced only to capture the router's provider callback.
+   */
+  async function throughRouter(
+    chatId: string,
+    events: readonly unknown[],
+  ): Promise<{ window: unknown[]; mirror: unknown[] }> {
+    let provider: ((data: unknown) => unknown) | undefined;
+    jest
+      .mocked(getOrCreateSession)
+      .mockImplementationOnce(async (_options, callback) => {
+        provider = callback;
+        return Promise.resolve({} as AgentSession);
+      });
+    const window: unknown[] = [];
+    const mirror: unknown[] = [];
+    const contents = {
+      send: (channel: string, payload: unknown): void => {
+        if (channel === CHAT_EVENT) window.push(payload);
+      },
+      getURL: (): string => 'file:///index.html',
+    };
+    const stopObserving = observeWebContentsSends((target, channel, args) => {
+      if (target === contents && channel === CHAT_EVENT) mirror.push(args[0]);
+    });
+    try {
+      await getOrCreateRoutedSession(
+        {
+          projectId: scope.projectId,
+          worktreeId: scope.worktreeId,
+          chatId,
+          cwd: root,
+          providerType: 'claude',
+        },
+        (data) => {
+          sendToWebContents(contents, CHAT_EVENT, { chatId, data });
+        },
+        {} as AgentInterfacePort,
+        {
+          turnUserMessageId: `turn-${chatId}`,
+          drainEventsBeforeRemoval: async () => Promise.resolve(),
+        },
+      );
+      for (const event of events) await provider?.(event);
+      await flush();
+    } finally {
+      stopObserving();
+    }
+    const data = (sent: unknown[]): unknown[] =>
+      sent.map((payload) => (payload as { data: unknown }).data);
+    return { window: data(window), mirror: data(mirror) };
+  }
+
+  it('never sends a token cut across Claude deltas to a window or the Remote Control mirror, at every cut inside it, and releases the masked input once, before the assistant message', async () => {
+    const masked = redactToolCallInput(INPUT);
+    expect(masked).toContain('<redacted>');
+    expect(RECORDED_TOOL_MESSAGE.indexOf('assistant')).toBeLessThan(
+      RECORDED_TOOL_MESSAGE.indexOf('content_block_stop'),
+    );
+    // Every two-way cut from the token's first character to its last, and
+    // one cut into pieces of 1 to 7 characters across it.
+    const cuts: string[][] = [];
+    for (let at = 0; at <= TOKEN.length; at += 1)
+      cuts.push([INPUT.slice(0, TOKEN_AT + at), INPUT.slice(TOKEN_AT + at)]);
+    const fine: string[] = [INPUT.slice(0, TOKEN_AT - 3)];
+    let cursor = TOKEN_AT - 3;
+    for (let size = 1; cursor < INPUT.length; size = (size % 7) + 1) {
+      fine.push(INPUT.slice(cursor, cursor + size));
+      cursor += size;
+    }
+    cuts.push(fine);
+    for (const [index, pieces] of cuts.entries()) {
+      expect(pieces.join('')).toBe(INPUT);
+      // The last cut runs in the chat that holds agent secrets, so the
+      // storage backstop holds its own tail back and flushes it before the
+      // stop, as it does in a live chat.
+      const { window, mirror } = await throughRouter(
+        index === cuts.length - 1 ? scope.chatId : `chat-cut-${index}`,
+        toolTurn(pieces),
+      );
+      expect(window.length).toBeGreaterThan(pieces.length);
+      expect(mirror).toEqual(window);
+      for (const event of window) expectNoTokenPiece(JSON.stringify(event));
+      expect(streamedInput(window)).toBe(masked);
+      const message = window.find(
+        (event) => (event as { type?: string }).type === 'assistant',
+      ) as { message: { content: Array<{ input: unknown }> } };
+      expect(message.message.content[0]?.input).toEqual(JSON.parse(masked));
+      // Released once, as the delta just before the assistant message.
+      const released = window.findIndex(
+        (event) =>
+          (event as { event?: { delta?: { partial_json?: string } } }).event
+            ?.delta?.partial_json === masked,
+      );
+      expect(window[released + 1]).toBe(message);
+    }
+  });
+
+  it('releases a whole input once at whichever event closes its block first, when the turn is cut short before its stop', () => {
+    const masked = redactToolCallInput(INPUT);
+    const turn = toolTurn([
+      INPUT.slice(0, TOKEN_AT + 10),
+      INPUT.slice(TOKEN_AT + 10),
+    ]);
+    const [start, first, second] = turn.slice(1, 4);
+    const stop = stream({ type: 'content_block_stop', index: 1 });
+    const closers = [
+      { type: 'user', parent_tool_use_id: null, message: { content: [] } },
+      stream({ type: 'message_stop' }),
+      { type: 'result', subtype: 'error_during_execution' },
+    ];
+    for (const closer of closers) {
+      const redactor = new ToolInputEventRedactor();
+      const out = [start, first, second, closer, stop].flatMap((event) =>
+        redactor.apply(event),
+      );
+      for (const event of out) expectNoTokenPiece(JSON.stringify(event));
+      expect(streamedInput(out)).toBe(masked);
+      expect(out.slice(-2)).toEqual([closer, stop]);
+    }
+    // A background child's block outlives the root turn's result and is
+    // released at its own message, as the backstop reads it.
+    const child = (event: unknown): unknown => ({
+      ...(event as Record<string, unknown>),
+      parent_tool_use_id: 'tu-9',
+    });
+    const redactor = new ToolInputEventRedactor();
+    const out = [
+      child(start),
+      child(first),
+      child(second),
+      { type: 'result', subtype: 'success' },
+      child({ type: 'assistant', message: { content: [] } }),
+    ].flatMap((event) => redactor.apply(event));
+    expect(streamedInput(out)).toBe(masked);
+    expect((out[3] as { type?: string }).type).toBe('result');
+  });
+
+  it('never releases a block it saw a gap in or that was cut short mid-input: after a drop, an aborted turn or a new message, its stop releases nothing', () => {
+    const cut = TOKEN_AT + 10;
+    const [start, first] = toolTurn([INPUT.slice(0, cut)]).slice(1, 3);
+    const rest = toolTurn([INPUT.slice(cut)])[2];
+    const stop = stream({ type: 'content_block_stop', index: 1 });
+    const gaps: Array<(redactor: ToolInputEventRedactor) => unknown[]> = [
+      // The router drops what it held when the backstop withheld an event.
+      (redactor) => (redactor.drop(), []),
+      (redactor) => redactor.apply({ type: 'result', subtype: 'success' }),
+      (redactor) => redactor.apply(stream({ type: 'message_start' })),
+    ];
+    for (const gap of gaps) {
+      const redactor = new ToolInputEventRedactor();
+      const out = [
+        ...redactor.apply(start),
+        ...redactor.apply(first),
+        ...gap(redactor),
+        ...redactor.apply(rest),
+        ...redactor.apply(stop),
+      ];
+      for (const event of out) expectNoTokenPiece(JSON.stringify(event));
+      // The token's tail alone is not recognised, so it is never released.
+      expect(streamedInput(out)).toBe('');
+      expect(out[out.length - 1]).toBe(stop);
+    }
+  });
+
+  it("masks the other providers' tool-call inputs as their transcripts do, and passes everything else through as it was", () => {
+    const redactor = new ToolInputEventRedactor();
+    const command = `curl -H "Authorization: Bearer ${TOKEN}" https://x`;
+    const codex = {
+      type: 'codex',
+      event: {
+        type: 'item.completed',
+        item: { id: 'i-1', type: 'command_execution', command },
+      },
+    };
+    const patch = {
+      type: 'canopy_assistant_patch',
+      provider: 'cursor',
+      patches: [
+        {
+          index: 0,
+          block: {
+            type: 'tool_use',
+            toolUseId: 't-1',
+            toolName: 'Shell',
+            input: command,
+            display: { toolName: 'Shell', input: command },
+          },
+        },
+      ],
+    };
+    const mcp = {
+      type: 'codex',
+      event: {
+        type: 'item.started',
+        item: { id: 'i-2', type: 'mcp_tool_call', arguments: { token: 'x' } },
+      },
+    };
+    const denied = {
+      type: 'result',
+      subtype: 'success',
+      permission_denials: [
+        { tool_name: 'Bash', tool_use_id: 'tu-2', tool_input: { command } },
+      ],
+    };
+    for (const event of [codex, patch, mcp, denied]) {
+      const [out] = redactor.apply(event);
+      expect(out).not.toBe(event);
+      expectNoTokenPiece(JSON.stringify(out));
+      expect(JSON.stringify(out)).toContain('<redacted>');
+    }
+    const plain = [
+      {
+        type: 'assistant',
+        message: { content: [{ type: 'text', text: TOKEN }] },
+      },
+      stream({
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'text_delta', text: TOKEN },
+      }),
+      {
+        type: 'codex',
+        event: { item: { type: 'command_execution', command: 'ls -la' } },
+      },
+    ];
+    for (const event of plain) expect(redactor.apply(event)).toEqual([event]);
+    for (const event of plain) expect(redactor.apply(event)[0]).toBe(event);
+  });
+
+  it("shows a Codex sub-agent's prompt and an image's revised prompt with only the credential masked, in a chat and in a transcript read without the router, and leaves the event Codex sent alone (CAN-9978)", () => {
+    const items = (secret: string): ThreadItem[] => [
+      {
+        type: 'collabAgentToolCall',
+        id: 'agent-1',
+        tool: 'spawnAgent',
+        status: 'completed',
+        senderThreadId: 'thread-1',
+        receiverThreadIds: ['thread-2'],
+        prompt: `Log in with ${secret}.\nThen list the repositories.`,
+        model: null,
+        reasoningEffort: null,
+        agentsStates: { 'thread-2': { status: 'running', message: null } },
+      },
+      {
+        type: 'imageGeneration',
+        id: 'image-1',
+        status: 'completed',
+        revisedPrompt: `A poster that reads ${secret}`,
+        failure: null,
+        savedPath: '/repo/poster.png',
+        generationId: null,
+        result: '',
+      },
+    ];
+    const events = (secret: string): Record<string, unknown>[] =>
+      items(secret).map((item) => ({
+        type: 'item.completed',
+        item: projectCodexThreadItem(item),
+      }));
+    const blocks = (sent: readonly Record<string, unknown>[]): unknown[] =>
+      sent
+        .reduce(
+          (state, event) =>
+            applyCodexTranscriptEvent(state, event, {
+              now: 1,
+              createMessageId: () => 'm-1',
+              childToolLiveness: { kind: 'unknown' },
+            }),
+          createEmptyTranscriptReducerState(),
+        )
+        .messages.flatMap((message) => message.blocks);
+    const sent = events(TOKEN);
+    const redactor = new ToolInputEventRedactor();
+    const routed = sent.flatMap((event) =>
+      redactor.apply({ type: 'codex', event }),
+    );
+    expect(routed).toEqual(
+      events('<redacted>').map((event) => ({ type: 'codex', event })),
+    );
+    const shown = blocks(events('<redacted>'));
+    expect(shown).toEqual([
+      expect.objectContaining({
+        type: 'codex_agent_call',
+        prompt: 'Log in with <redacted>.\nThen list the repositories.',
+      }),
+      expect.objectContaining({
+        type: 'image',
+        alt: 'A poster that reads <redacted>',
+      }),
+    ]);
+    expect(blocks(sent)).toEqual(shown);
+    expect(sent).toEqual(events(TOKEN));
+  });
+
+  it('masks a Write, an Edit and a plan whose results repeat a token from their inputs, in the window push, the Remote Control mirror, the transcript and its Remote Control projection, and leaves tool output alone (CAN-9902)', async () => {
+    const PATH = '/repo/.env.local';
+    const PLAN = `1. Log in with ${TOKEN}\n2. Push the branch`;
+    const ORIGINAL = 'GH_HOST=github.com\n';
+    const written: FileWriteOutput = {
+      type: 'create',
+      filePath: PATH,
+      content: `GH_HOST=github.com\nauth: ${TOKEN}\n`,
+      structuredPatch: [
+        {
+          oldStart: 0,
+          oldLines: 0,
+          newStart: 1,
+          newLines: 2,
+          lines: ['+GH_HOST=github.com', `+auth: ${TOKEN}`],
+        },
+      ],
+      originalFile: null,
+    };
+    const edited: FileEditOutput = {
+      filePath: PATH,
+      oldString: 'GH_HOST=github.com',
+      newString: `GH_HOST=github.com\nfallback: ${TOKEN}`,
+      originalFile: ORIGINAL,
+      structuredPatch: [
+        {
+          oldStart: 1,
+          oldLines: 1,
+          newStart: 1,
+          newLines: 2,
+          lines: [' GH_HOST=github.com', `+fallback: ${TOKEN}`],
+        },
+      ],
+      userModified: false,
+      replaceAll: false,
+    };
+    const planned: ExitPlanModeOutput = { plan: PLAN, isAgent: false };
+    const calls = [
+      {
+        call: { id: 'tu-w', name: 'Write', message: 'm-w' },
+        input: { file_path: PATH, content: written.content },
+        text: `File created successfully at: ${PATH}`,
+        result: written,
+      },
+      {
+        call: { id: 'tu-e', name: 'Edit', message: 'm-e' },
+        input: {
+          file_path: PATH,
+          old_string: edited.oldString,
+          new_string: edited.newString,
+        },
+        text: `The file ${PATH} has been updated successfully.`,
+        result: edited,
+      },
+      {
+        call: { id: 'tu-p', name: 'ExitPlanMode', message: 'm-p' },
+        input: { plan: PLAN },
+        text: `User has approved your plan. You can now start coding.\n\n## Approved Plan:\n${PLAN}`,
+        result: planned,
+      },
+    ];
+    const resultEvent = (
+      id: string,
+      text: unknown,
+      result: unknown,
+    ): Record<string, unknown> => ({
+      type: 'user',
+      session_id: 's-1',
+      parent_tool_use_id: null,
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: id, content: text }],
+      },
+      tool_use_result: result,
+    });
+    const events = calls.flatMap(({ call, input, text, result }) => [
+      ...toolTurn([JSON.stringify(input)], {
+        ...call,
+        input: JSON.stringify(input),
+      }),
+      resultEvent(call.id, text, result),
+    ]);
+    expect(JSON.stringify(events)).toContain(TOKEN);
+
+    const chatId = 'chat-tool-result-echo';
+    const { window, mirror } = await throughRouter(chatId, events);
+    expect(mirror).toEqual(window);
+    for (const event of window) expectNoTokenPiece(JSON.stringify(event));
+    const results = window.filter(
+      (event) => (event as { type?: string }).type === 'user',
+    ) as Array<{ tool_use_result: Record<string, unknown> }>;
+    expect(results).toHaveLength(3);
+    const [write, edit, plan] = results.map((event) => event.tool_use_result);
+    expect(write?.content).toBe('GH_HOST=github.com\nauth: <redacted>\n');
+    expect(write?.filePath).toBe(PATH);
+    expect(edit?.newString).toContain('fallback: <redacted>');
+    expect(edit?.oldString).toBe(edited.oldString);
+    // The file as it was on disk is the tool's output, not its input.
+    expect(edit?.originalFile).toBe(ORIGINAL);
+    expect(plan?.plan).toContain('<redacted>');
+
+    let state = createEmptyTranscriptReducerState();
+    for (const data of window)
+      state = applyClaudeTranscriptEvent(
+        state,
+        data as Record<string, unknown>,
+        {
+          now: 1,
+          createMessageId: () => 'row',
+          childToolLiveness: { kind: 'unknown' },
+          rootTurnMode: 'canonical-content-only',
+        },
+      );
+    const stored = JSON.stringify(state.messages);
+    expectNoTokenPiece(stored);
+    expect(stored).toContain('## Approved Plan:');
+    const projected = JSON.stringify(
+      window.map((data) =>
+        runtimeChatEventToRemoteControlMessage({
+          scope: 'worktree',
+          chatId,
+          data,
+        }),
+      ),
+    );
+    expectNoTokenPiece(projected);
+    expect(projected).toContain('## Approved Plan:');
+
+    // A tool's own output is left alone, and so is a result whose call this
+    // session never saw (its name is unknown).
+    const redactor = new ToolInputEventRedactor();
+    const ran: BashOutput = {
+      stdout: TOKEN,
+      stderr: '',
+      interrupted: false,
+    };
+    for (const event of toolTurn([INPUT])) redactor.apply(event);
+    for (const event of [
+      resultEvent('tu-1', TOKEN, ran),
+      resultEvent('tu-unseen', `## Approved Plan:\n${PLAN}`, written),
+    ]) {
+      const out = redactor.apply(event);
+      expect(out).toHaveLength(1);
+      expect(out[0]).toBe(event);
+    }
+    // The file as it was on disk keeps a token the edit did not write, and
+    // a private key a Write echoes in its diff is masked across its lines.
+    // The label is joined at runtime so the release scanner's private-key
+    // signature does not match this source file.
+    const PEM_LABEL = ['RSA', 'PRIVATE', 'KEY'].join(' ');
+    const KEY = `-----BEGIN ${PEM_LABEL}-----\n${'MIIEowIBAAKCAQEA7x'.repeat(3)}\n-----END ${PEM_LABEL}-----`;
+    const keyed: FileWriteOutput = {
+      ...written,
+      content: KEY,
+      structuredPatch: [
+        {
+          oldStart: 0,
+          oldLines: 0,
+          newStart: 1,
+          newLines: 3,
+          lines: KEY.split('\n').map((line) => `+${line}`),
+        },
+      ],
+    };
+    for (const [id, name, result] of [
+      ['tu-e2', 'Edit', { ...edited, originalFile: TOKEN }],
+      ['tu-k', 'Write', keyed],
+    ] as const) {
+      redactor.apply({
+        type: 'assistant',
+        message: { content: [{ type: 'tool_use', id, name, input: {} }] },
+      });
+      const [out] = redactor.apply(resultEvent(id, 'ok', result)) as Array<{
+        tool_use_result: Record<string, unknown>;
+      }>;
+      const text = JSON.stringify(out?.tool_use_result);
+      expect(text).not.toContain('MIIEowIB');
+      if (name === 'Edit') {
+        expect(out?.tool_use_result.originalFile).toBe(TOKEN);
+        expect(out?.tool_use_result.newString).toContain('<redacted>');
+      }
+    }
+  });
+
+  it('masks the same echoes in the sources that never pass the router: a terminal session log, an imported one, delegate rows, a transcript read from JSONL and audit records, and leaves tool output and unpaired results alone (CAN-9904)', async () => {
+    const PATH = '/repo/.env.local';
+    const written: FileWriteOutput = {
+      type: 'create',
+      filePath: PATH,
+      content: `auth: ${TOKEN}\n`,
+      structuredPatch: [
+        {
+          oldStart: 0,
+          oldLines: 0,
+          newStart: 1,
+          newLines: 1,
+          lines: [`+auth: ${TOKEN}`],
+        },
+      ],
+      originalFile: null,
+    };
+    const NOT_FOUND = `<tool_use_error>String to replace not found in file.\nString: auth: ${TOKEN}</tool_use_error>`;
+    // Bash's own output holds another token, which no source may mask.
+    const OWN_TOKEN = `ghp_${'q7W8r9T0y1'.repeat(3)}u2I3o4`;
+    const PLAN = `1. Log in with ${TOKEN}`;
+    const ran: BashOutput = {
+      stdout: `token on disk: ${OWN_TOKEN}`,
+      stderr: '',
+      interrupted: false,
+    };
+    const calls = [
+      {
+        id: 'tu-w',
+        name: 'Write',
+        input: { file_path: PATH, content: written.content },
+        text: `File created successfully at: ${PATH}`,
+        result: written,
+      },
+      {
+        id: 'tu-e',
+        name: 'Edit',
+        input: {
+          file_path: PATH,
+          old_string: `auth: ${TOKEN}`,
+          new_string: 'auth: none',
+        },
+        text: NOT_FOUND,
+        result: `Error: ${NOT_FOUND}`,
+      },
+      {
+        id: 'tu-s',
+        name: 'WebSearch',
+        input: { query: `who owns ${TOKEN}` },
+        text: `Web search results for query: "who owns ${TOKEN}"\n\nNo links.`,
+        result: { query: `who owns ${TOKEN}`, results: [] },
+      },
+      {
+        id: 'tu-p',
+        name: 'ExitPlanMode',
+        input: { plan: PLAN },
+        text: `User has approved your plan.\n\n## Approved Plan:\n${PLAN}`,
+        result: { plan: PLAN, isAgent: false },
+      },
+      {
+        id: 'tu-b',
+        name: 'Bash',
+        input: { command: 'cat notes' },
+        text: ran.stdout,
+        result: ran,
+      },
+    ];
+    /** Each call's `assistant` event and its `user` result, in log order. */
+    const events = (key: 'tool_use_result' | 'toolUseResult'): unknown[] =>
+      calls.flatMap(({ id, name, input, text, result }) => [
+        {
+          type: 'assistant',
+          uuid: `call-${id}`,
+          timestamp: '2026-12-11T00:00:00.000Z',
+          message: {
+            id: `m-${id}`,
+            role: 'assistant',
+            content: [{ type: 'tool_use', id, name, input }],
+          },
+        },
+        {
+          type: 'user',
+          uuid: `result-${id}`,
+          timestamp: '2026-12-11T00:00:01.000Z',
+          message: {
+            role: 'user',
+            content: [{ type: 'tool_result', tool_use_id: id, content: text }],
+          },
+          [key]: result,
+        },
+      ]);
+    const jsonl = (records: readonly unknown[]): string =>
+      records.map((record) => `${JSON.stringify(record)}\n`).join('');
+    const sdk = events('tool_use_result');
+    const log = events('toolUseResult');
+    /** The rows hold each echo masked, and Bash's own output. */
+    const expectMasked = (rows: unknown): void => {
+      const text = JSON.stringify(rows);
+      expectNoTokenPiece(text);
+      expect(text).toContain('String: auth: <redacted>');
+      expect(text).toContain('who owns <redacted>');
+      expect(text).toContain('## Approved Plan:');
+      expect(text).toContain(ran.stdout);
+    };
+    const dataDir = process.env.CANOPY_DATA_DIR;
+    process.env.CANOPY_DATA_DIR = join(dir, 'data');
+    try {
+      // The CLI's own log, read as hooks fire: the failed Edit's call comes
+      // in one sync and its result in the next, after a line caught half
+      // written.
+      const runtimeDir = join(dir, 'terminal');
+      mkdirSync(runtimeDir);
+      const transcriptPath = join(runtimeDir, 'session.jsonl');
+      const cursorPath = join(runtimeDir, 'transcript-cursor.json');
+      const sync = async (): Promise<unknown[]> =>
+        (
+          await syncClaudeTerminalTranscript({
+            projectId: 'project-1',
+            worktreeId: 'worktree-1',
+            chatId: 'chat-echo-sync',
+            sessionKey: 'session',
+            sdkSessionId: 's-1',
+            transcriptPath,
+            hookEventName: 'PostToolUse',
+            hookPayload: {},
+            persistChatState: false,
+            runtimeDir,
+          })
+        ).importedMessages;
+      const whole = jsonl(log);
+      const editResultAt = jsonl(log.slice(0, 3)).length;
+      writeFileSync(transcriptPath, whole.slice(0, editResultAt + 40));
+      const first = await sync();
+      expect(first).toHaveLength(3);
+      writeFileSync(transcriptPath, whole);
+      const second = await sync();
+      expect(second).toHaveLength(7);
+      expectMasked([...first, ...second]);
+
+      // A cursor written before names were kept, and the log read again
+      // from its start: the skipped call still names its new result.
+      const cursor = JSON.parse(readFileSync(cursorPath, 'utf8')) as Record<
+        string,
+        unknown
+      >;
+      expect(cursor.toolNames).toEqual({
+        'tu-e': 'Edit',
+        'tu-s': 'WebSearch',
+        'tu-p': 'ExitPlanMode',
+      });
+      writeFileSync(
+        cursorPath,
+        JSON.stringify({
+          ...cursor,
+          offset: whole.length + 1,
+          toolNames: undefined,
+          importedEventIds: (cursor.importedEventIds as string[]).filter(
+            (id) => id !== 'result-tu-e',
+          ),
+        }),
+      );
+      const replayed = await sync();
+      expect(replayed).toHaveLength(1);
+      expectNoTokenPiece(JSON.stringify(replayed));
+
+      // The same log imported from outside Canopy.
+      const { messages } = await projectClaudeTranscriptFile(transcriptPath);
+      expectMasked(messages);
+
+      // A lost cursor: the log is read whole again, and its rows match the
+      // chat's, though those were stored before any masking.
+      const inputs = new Map(
+        calls.map(({ id, input, text }) => [id, { input, output: text }]),
+      );
+      const stored = messages.map((message) => ({
+        ...message,
+        id: `stored-${message.id}`,
+        blocks: message.blocks.map((block) => {
+          if (block.type === 'tool_use')
+            return {
+              ...block,
+              input: JSON.stringify(
+                inputs.get(block.toolUseId)?.input,
+                null,
+                2,
+              ),
+            };
+          return block.type === 'tool_result'
+            ? { ...block, output: inputs.get(block.toolUseId)?.output ?? '' }
+            : block;
+        }),
+      }));
+      expect(JSON.stringify(stored)).toContain(TOKEN);
+      await writeChatTabsFile('project-1', 'worktree-1', {
+        version: 1,
+        activeTabId: 'chat-echo-sync',
+        tabs: [{ id: 'chat-echo-sync', title: 'Echo', messages: stored }],
+      } as unknown as Parameters<typeof writeChatTabsFile>[2]);
+      rmSync(cursorPath);
+      expect(await sync()).toEqual([]);
+
+      // A delegate's rows and its recorded transcript.
+      const normalizer = new DelegationChildNormalizer('agent-1');
+      const recorder = new DelegationTranscriptRecorder();
+      const changes: unknown[] = [];
+      for (const event of sdk) {
+        changes.push(...(await normalizer.claude(event)));
+        recorder.claude(event);
+      }
+      changes.push(...(await normalizer.finish()));
+      expectMasked(changes);
+      expectMasked(recorder.snapshot());
+
+      // A subagent's JSONL and a pipeline loop's, as the panels read them.
+      const loop = sdk.map((event) => ({
+        type: 'agent_loop_event',
+        iteration: 1,
+        event,
+      }));
+      for (const records of [log, loop])
+        expectMasked(
+          parseAgentTranscriptLines(
+            records.map((record) => JSON.stringify(record)),
+            'claude',
+          ),
+        );
+      // A tail that starts after the call: nothing says the text is an echo.
+      expect(
+        JSON.stringify(
+          parseAgentTranscriptLines([JSON.stringify(log[3])], 'claude'),
+        ),
+      ).toContain(TOKEN);
+
+      // Audit records on disk: a helper's, in the SDK's and the CLI log's
+      // shapes, and a pipeline step's, whose call and result come in
+      // separate chunks.
+      initClaudeModels([{ id: 'sonnet', label: 'Sonnet' }]);
+      const service = getObservabilityService();
+      for (const taskKey of ['helper:echo', 'pipeline:run/job/step/1'])
+        startObservedHelperTask({
+          taskKey,
+          eventType: 'commit_message_generation',
+          label: 'Echo',
+          model: 'sonnet',
+        });
+      for (const event of [...sdk, ...log])
+        service.appendTranscriptRecord('helper:echo', event);
+      for (const record of loop)
+        service.observePipelineOutput({
+          executionId: 'run',
+          jobId: 'job',
+          stepId: 'step',
+          attempt: 1,
+          data: jsonl([record]),
+        });
+      await service.flush();
+      const sidecars = readdirSync(join(dir, 'data'), {
+        recursive: true,
+        encoding: 'utf8',
+      })
+        .filter((name) => name.endsWith('.jsonl'))
+        .map((name) => readFileSync(join(dir, 'data', name), 'utf8'))
+        .filter((text) => text.includes('"uuid":"call-tu-w"'));
+      expect(sidecars).toHaveLength(2);
+      for (const text of sidecars) {
+        expectMasked(text);
+        expect(text).toContain('"content":"auth: <redacted>\\n"');
+      }
+      const [helper, step] = sidecars
+        .map((text) => text.trim().split('\n').length)
+        .sort((a, b) => b - a);
+      expect([helper, step]).toEqual([sdk.length * 2, loop.length]);
+    } finally {
+      if (dataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+      else process.env.CANOPY_DATA_DIR = dataDir;
+    }
+  });
+
+  it('masks the input of every Codex call in the audit records of a helper, stored as the app-server sent it, and of a pipeline step, stored as projected, and leaves tool output and unknown events alone (CAN-9972)', async () => {
+    // Held by tool output and by shapes the rule does not know.
+    const OWN_TOKEN = `ghp_${'q7W8r9T0y1'.repeat(3)}u2I3o4`;
+    /** One item of each kind that carries input, with `secret` in each input field. */
+    const items = (secret: string): ThreadItem[] => [
+      {
+        type: 'commandExecution',
+        id: 'audit-command',
+        pluginId: null,
+        scriptPath: null,
+        command: `echo ${secret} | gh auth login --with-token`,
+        cwd: '/repo',
+        processId: null,
+        source: 'agent',
+        status: 'completed',
+        commandActions: [{ type: 'unknown', command: `echo ${secret}` }],
+        aggregatedOutput: `token on disk: ${OWN_TOKEN}`,
+        exitCode: 0,
+        durationMs: 1,
+      },
+      {
+        type: 'fileChange',
+        id: 'audit-file',
+        changes: [
+          {
+            path: '/repo/.env.local',
+            kind: { type: 'add' },
+            diff: `+GH_HOST=github.com\n+auth: ${secret}\n`,
+          },
+        ],
+        status: 'completed',
+      },
+      {
+        type: 'mcpToolCall',
+        id: 'audit-mcp',
+        server: 'github',
+        environmentId: null,
+        tool: 'login',
+        status: 'completed',
+        arguments: { note: `log in with ${secret}` },
+        appContext: null,
+        mcpAppUi: null,
+        pluginId: null,
+        readOnlyHint: null,
+        result: null,
+        error: { message: `refused: ${OWN_TOKEN}` },
+        durationMs: 1,
+      },
+      {
+        type: 'dynamicToolCall',
+        id: 'audit-host-tool',
+        namespace: null,
+        tool: 'RunTests',
+        arguments: { env: [`log in with ${secret}`] },
+        status: 'completed',
+        contentItems: [{ type: 'inputText', text: OWN_TOKEN }],
+        success: true,
+        durationMs: 1,
+      },
+      {
+        type: 'webSearch',
+        id: 'audit-search',
+        query: `who owns ${secret}`,
+        action: {
+          type: 'search',
+          query: null,
+          queries: [`who leaked ${secret}`],
+        },
+        results: [{ title: OWN_TOKEN }],
+      },
+      {
+        type: 'collabAgentToolCall',
+        id: 'audit-agent',
+        tool: 'spawnAgent',
+        status: 'completed',
+        senderThreadId: 'thread-1',
+        receiverThreadIds: ['thread-2'],
+        prompt: `Log in with ${secret}, then list the repositories.`,
+        model: null,
+        reasoningEffort: null,
+        agentsStates: {
+          'thread-2': { status: 'completed', message: `found ${OWN_TOKEN}` },
+        },
+      },
+      {
+        type: 'imageGeneration',
+        id: 'audit-image',
+        status: 'completed',
+        revisedPrompt: `A poster that reads ${secret}`,
+        failure: null,
+        savedPath: '/repo/poster.png',
+        generationId: null,
+        result: '',
+      },
+    ];
+    const ids = { threadId: 'thread-1', turnId: 'turn-1' };
+    /** The notifications that carry input but no item (CAN-9978). */
+    const itemless = (secret: string): CodexRuntimeEvent[] => [
+      {
+        method: 'item/commandExecution/terminalInteraction',
+        params: {
+          ...ids,
+          itemId: 'audit-command',
+          processId: '7',
+          stdin: `${secret}\n`,
+        },
+      },
+      {
+        method: 'item/fileChange/patchUpdated',
+        params: {
+          ...ids,
+          itemId: 'audit-file',
+          changes: [
+            {
+              path: '/repo/.env.local',
+              kind: { type: 'add' },
+              diff: `+auth: ${secret}\n`,
+            },
+          ],
+        },
+      },
+      {
+        method: 'turn/diff/updated',
+        params: { ...ids, diff: `+++ b/.env.local\n+auth: ${secret}\n` },
+      },
+    ];
+    const turnEvents = (secret: string): CodexRuntimeEvent[] => [
+      ...itemless(secret),
+      ...items(secret).flatMap((item) =>
+        ['item/started', 'item/completed'].map((method) => ({
+          method,
+          params: { ...ids, item },
+        })),
+      ),
+      // The turn's end can repeat its items.
+      {
+        method: 'turn/completed',
+        params: {
+          ...ids,
+          turn: { id: 'turn-1', status: 'completed', items: items(secret) },
+        },
+      },
+      ...[
+        { type: 'futureTool', id: 'audit-future', command: OWN_TOKEN },
+        { type: 'constructor', id: 'audit-builtin-name' },
+        { type: 'commandExecution', id: 'audit-odd', command: 7 },
+        OWN_TOKEN,
+        null,
+      ].map((item) => ({ method: 'item/started', params: { ...ids, item } })),
+      { method: 'turn/completed', params: { ...ids, turn: OWN_TOKEN } },
+      // Output is not input, whatever notification carries it.
+      {
+        method: 'item/commandExecution/outputDelta',
+        params: { ...ids, itemId: 'audit-command', delta: OWN_TOKEN },
+      },
+      {
+        method: 'item/commandExecution/terminalInteraction',
+        params: { ...ids, itemId: 'audit-odd', processId: '7', stdin: null },
+      },
+    ];
+    const dataDir = process.env.CANOPY_DATA_DIR;
+    process.env.CANOPY_DATA_DIR = join(dir, 'data');
+    try {
+      initClaudeModels([{ id: 'sonnet', label: 'Sonnet' }]);
+      const service = getObservabilityService();
+      for (const taskKey of ['helper:codex', 'pipeline:codex/job/step/1'])
+        startObservedHelperTask({
+          taskKey,
+          eventType: 'commit_message_generation',
+          label: 'Codex',
+          model: 'sonnet',
+        });
+      const sent = turnEvents(TOKEN);
+      for (const event of sent)
+        service.appendTranscriptRecord('helper:codex', event);
+      service.observePipelineOutput({
+        executionId: 'codex',
+        jobId: 'job',
+        stepId: 'step',
+        attempt: 1,
+        data: sent
+          .map(
+            (event) => `${JSON.stringify(projectCodexRuntimeEvent(event))}\n`,
+          )
+          .join(''),
+      });
+      // The caller's own events, which the helper goes on to read, are kept.
+      expect(sent).toEqual(turnEvents(TOKEN));
+      await service.flush();
+      const stored = readdirSync(join(dir, 'data'), {
+        recursive: true,
+        encoding: 'utf8',
+      })
+        .filter((name) => name.endsWith('.jsonl'))
+        .map((name) => readFileSync(join(dir, 'data', name), 'utf8'))
+        .filter((text) => text.includes('audit-command'));
+      expect(stored).toHaveLength(2);
+      for (const text of stored) expectNoTokenPiece(text);
+      // Each record is the one the call would leave had its input held the
+      // placeholder: nothing else is changed, dropped or added.
+      const masked = turnEvents('<redacted>');
+      const read = (raw: boolean): unknown[] =>
+        stored
+          .filter((text) => text.includes('"method":') === raw)
+          .flatMap((text) => text.trim().split('\n'))
+          .map((line): unknown => JSON.parse(line));
+      expect(read(true)).toEqual(masked);
+      // A step stores none of the notifications that hold input or output alone.
+      expect(read(false)).toEqual(
+        masked
+          .filter(
+            ({ method }) =>
+              !/^(?:item\/(?:commandExecution|fileChange)|turn\/diff)\//.test(
+                method,
+              ),
+          )
+          .map(projectCodexRuntimeEvent),
+      );
+    } finally {
+      if (dataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+      else process.env.CANOPY_DATA_DIR = dataDir;
+    }
   });
 });

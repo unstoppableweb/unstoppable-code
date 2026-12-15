@@ -79,6 +79,19 @@ function accountReplicaDir(
   return replicaLocator?.replicaDir(accountId, scope) || null;
 }
 
+/**
+ * Whether the signed-in account's replica holds the scope, so its memory is
+ * not this device's own folder (CAN-9905). Resolves no folder.
+ */
+export function isAccountReplicaScope(
+  scope: LocalMemoryReplicaScopeRequest,
+): boolean {
+  return (
+    accountReplicaDir(replicaLocator?.signedInAccountId() ?? null, scope) !==
+    null
+  );
+}
+
 /** The account-aware folder for user or workspace memory. */
 export function replicaAwareLocalMemoryScopeDir(
   scope: LocalMemoryReplicaScopeRequest,

@@ -43,7 +43,8 @@
 //     twoFactorUser: false,        // consume also sets the proof cookie
 //     bootstrap: 'ok' | 'unsupported' | 'viewer-mismatch',
 //     integrationsEnabled: true,   // false: bootstrap reports Integrations
-//                                  // off and its page data answers 404
+//                                  // and Git off and their page data
+//                                  // answers 404
 //     delegationEnabled: false,    // true: bootstrap lists Delegation and
 //                                  // /api/v1/settings/delegation answers
 //     delegation: { maxDepth, maxConcurrent }, // saved limits; default 3, 5
@@ -405,6 +406,11 @@ function initialState(config, scenario) {
       maxConcurrent: config.delegation?.maxConcurrent ?? 5,
     },
     personalGateway: clone(config.personalGateway ?? null),
+    // CAN-10012: an owner's list of gateways, served at
+    // /api/v1/settings/ai-gateways when set; `null` keeps a server that
+    // predates lists (404 there).
+    personalGateways: clone(config.personalGateways ?? null),
+    personalOnlyThisGateway: config.personalOnlyThisGateway === true,
     personalUseInCloudChats: config.personalUseInCloudChats !== false,
     cloudGatewayKeys: clone(config.cloudGatewayKeys ?? null),
     gatewayRevision: 0,
@@ -858,6 +864,280 @@ function lastOwner(ctx) {
   });
 }
 
+/**
+ * Gateway lists (CAN-10012), as the hosted service answers them: the default
+ * first, switching the default off or removing it makes the next switched-on
+ * gateway the default, and Make default moves one to the top.
+ */
+function promoteDefaultGateway(gateways) {
+  const first = gateways[0];
+  if (first === undefined || first.enabled) return gateways;
+  const next = gateways.findIndex((gateway) => gateway.enabled);
+  if (next < 0) return gateways;
+  return [
+    gateways[next],
+    ...gateways.slice(0, next),
+    ...gateways.slice(next + 1),
+  ];
+}
+
+function gatewayListBody(state, organizationId, gateways, owner) {
+  return {
+    organizationId,
+    gateways: gateways.map((gateway, position) => ({
+      ...clone(gateway),
+      isDefault: position === 0,
+    })),
+    revision: `list-${state.gatewayRevision}`,
+    canAddGateway: true,
+    promptCachePassthrough: true,
+    ...owner,
+  };
+}
+
+function personalListBody(ctx) {
+  const id = getScenario(ctx.key).cloud?.personalOrganizationId;
+  return gatewayListBody(ctx.state, id, ctx.state.personalGateways, {
+    onlyThisGateway: ctx.state.personalOnlyThisGateway,
+    useInCloudChats: ctx.state.personalUseInCloudChats !== false,
+  });
+}
+
+/** Mirror the Personal list into the account the desktop reads. */
+function mirrorPersonalGateways(ctx) {
+  const cloud = getScenario(ctx.key).cloud;
+  const routes = ctx.state.personalGateways
+    .filter((gateway) => gateway.enabled)
+    .map((gateway) => ({
+      kind: 'model-gateway',
+      organizationId: cloud.personalOrganizationId,
+      gatewayId: gateway.gatewayId,
+      baseUrl: gateway.baseUrl,
+      models: clone(gateway.models),
+      enforced: ctx.state.personalOnlyThisGateway,
+      promptCachePassthrough: true,
+      ...(gateway.kind ? { gatewayKind: gateway.kind } : {}),
+      ...(gateway.displayName ? { displayName: gateway.displayName } : {}),
+    }));
+  cloud.personalModelGateways = routes;
+  if (routes[0]) cloud.personalModelGateway = routes[0];
+  else delete cloud.personalModelGateway;
+  const first = ctx.state.personalGateways[0];
+  cloud.personalModelGatewayConfig = {
+    organizationId: cloud.personalOrganizationId,
+    enabled: first?.enabled === true,
+    baseUrl: first?.baseUrl ?? null,
+  };
+}
+
+function writePersonalGateways(ctx, next) {
+  ctx.state.gatewayRevision += 1;
+  ctx.state.personalGateways = promoteDefaultGateway(next);
+  mirrorPersonalGateways(ctx);
+  respond(ctx, 200, personalListBody(ctx));
+}
+
+function orgGatewayOrg(ctx, match) {
+  const org = ctx.state.organizations[decodeURIComponent(match[1])];
+  if (!org || org.isPersonal || !Array.isArray(org.aiGateways)) {
+    respond(ctx, 404, { error: 'Not found' });
+    return null;
+  }
+  return org;
+}
+
+function orgListBody(ctx, org) {
+  return gatewayListBody(ctx.state, org.id, org.aiGateways, {
+    onlyThisGateway: org.config?.modelGatewayEnforced === true,
+    offeredToMembers: org.config?.enforceMemberModelGateway === true,
+  });
+}
+
+function writeOrgGateways(ctx, org, next) {
+  ctx.state.gatewayRevision += 1;
+  org.aiGateways = promoteDefaultGateway(next);
+  respond(ctx, 200, orgListBody(ctx, org));
+}
+
+function updatedGateway(gateway, body) {
+  const next = { ...gateway };
+  for (const field of ['displayName', 'baseUrl', 'kind', 'models', 'enabled'])
+    if (body?.[field] !== undefined) next[field] = clone(body[field]);
+  next.revision = `${gateway.gatewayId}-${randomUUID().slice(0, 8)}`;
+  return next;
+}
+
+function createdGateway(body) {
+  return {
+    gatewayId: randomUUID(),
+    displayName: body?.displayName ?? null,
+    baseUrl: body?.baseUrl,
+    kind: body?.kind ?? null,
+    models: clone(body?.models ?? []),
+    enabled: body?.enabled ?? true,
+    revision: `new-${randomUUID().slice(0, 8)}`,
+  };
+}
+
+const PERSONAL_GATEWAYS_PATH = /^\/api\/v1\/settings\/ai-gateways$/;
+const PERSONAL_GATEWAY_PATH = /^\/api\/v1\/settings\/ai-gateways\/([^/]+)$/;
+const PERSONAL_GATEWAY_DEFAULT_PATH =
+  /^\/api\/v1\/settings\/ai-gateways\/([^/]+)\/default$/;
+const ORG_GATEWAYS_PATH =
+  /^\/api\/v1\/settings\/ai-gateways\/organization\/([^/]+)$/;
+const ORG_GATEWAY_PATH =
+  /^\/api\/v1\/settings\/ai-gateways\/organization\/([^/]+)\/([^/]+)$/;
+const ORG_GATEWAY_DEFAULT_PATH =
+  /^\/api\/v1\/settings\/ai-gateways\/organization\/([^/]+)\/([^/]+)\/default$/;
+
+const GATEWAY_LIST_ROUTES = [
+  {
+    operation: 'account.settings.ai-gateways.list',
+    method: 'GET',
+    path: PERSONAL_GATEWAYS_PATH,
+    handle(ctx) {
+      if (!ctx.state.aiGatewayEnabled || !ctx.state.personalGateways)
+        return respond(ctx, 404, { error: 'Not found' });
+      respond(ctx, 200, personalListBody(ctx));
+    },
+  },
+  {
+    operation: 'account.settings.ai-gateways.create',
+    method: 'POST',
+    path: PERSONAL_GATEWAYS_PATH,
+    handle(ctx) {
+      if (!ctx.state.personalGateways)
+        return respond(ctx, 404, { error: 'Not found' });
+      writePersonalGateways(ctx, [
+        ...ctx.state.personalGateways,
+        createdGateway(ctx.body),
+      ]);
+    },
+  },
+  {
+    operation: 'account.settings.ai-gateways.make-default',
+    method: 'POST',
+    path: PERSONAL_GATEWAY_DEFAULT_PATH,
+    handle(ctx, match) {
+      const id = decodeURIComponent(match[1]);
+      const gateway = ctx.state.personalGateways?.find(
+        (candidate) => candidate.gatewayId === id,
+      );
+      if (!gateway) return respond(ctx, 404, { error: 'Not found' });
+      writePersonalGateways(ctx, [
+        gateway,
+        ...ctx.state.personalGateways.filter((other) => other !== gateway),
+      ]);
+    },
+  },
+  {
+    operation: 'account.settings.ai-gateways.update',
+    method: 'PATCH',
+    path: PERSONAL_GATEWAY_PATH,
+    handle(ctx, match) {
+      const id = decodeURIComponent(match[1]);
+      if (!ctx.state.personalGateways?.some((g) => g.gatewayId === id))
+        return respond(ctx, 404, { error: 'Not found' });
+      writePersonalGateways(
+        ctx,
+        ctx.state.personalGateways.map((gateway) =>
+          gateway.gatewayId === id
+            ? updatedGateway(gateway, ctx.body)
+            : gateway,
+        ),
+      );
+    },
+  },
+  {
+    operation: 'account.settings.ai-gateways.remove',
+    method: 'DELETE',
+    path: PERSONAL_GATEWAY_PATH,
+    handle(ctx, match) {
+      const id = decodeURIComponent(match[1]);
+      if (!ctx.state.personalGateways)
+        return respond(ctx, 404, { error: 'Not found' });
+      writePersonalGateways(
+        ctx,
+        ctx.state.personalGateways.filter(
+          (gateway) => gateway.gatewayId !== id,
+        ),
+      );
+    },
+  },
+  {
+    operation: 'organization.settings.ai-gateways.list',
+    method: 'GET',
+    path: ORG_GATEWAYS_PATH,
+    handle(ctx, match) {
+      const org = orgGatewayOrg(ctx, match);
+      if (org) respond(ctx, 200, orgListBody(ctx, org));
+    },
+  },
+  {
+    operation: 'organization.settings.ai-gateways.create',
+    method: 'POST',
+    path: ORG_GATEWAYS_PATH,
+    handle(ctx, match) {
+      const org = orgGatewayOrg(ctx, match);
+      if (org)
+        writeOrgGateways(ctx, org, [
+          ...org.aiGateways,
+          createdGateway(ctx.body),
+        ]);
+    },
+  },
+  {
+    operation: 'organization.settings.ai-gateways.make-default',
+    method: 'POST',
+    path: ORG_GATEWAY_DEFAULT_PATH,
+    handle(ctx, match) {
+      const org = orgGatewayOrg(ctx, match);
+      if (!org) return;
+      const id = decodeURIComponent(match[2]);
+      const gateway = org.aiGateways.find((g) => g.gatewayId === id);
+      if (!gateway) return respond(ctx, 404, { error: 'Not found' });
+      writeOrgGateways(ctx, org, [
+        gateway,
+        ...org.aiGateways.filter((other) => other !== gateway),
+      ]);
+    },
+  },
+  {
+    operation: 'organization.settings.ai-gateways.update',
+    method: 'PATCH',
+    path: ORG_GATEWAY_PATH,
+    handle(ctx, match) {
+      const org = orgGatewayOrg(ctx, match);
+      if (!org) return;
+      const id = decodeURIComponent(match[2]);
+      writeOrgGateways(
+        ctx,
+        org,
+        org.aiGateways.map((gateway) =>
+          gateway.gatewayId === id
+            ? updatedGateway(gateway, ctx.body)
+            : gateway,
+        ),
+      );
+    },
+  },
+  {
+    operation: 'organization.settings.ai-gateways.remove',
+    method: 'DELETE',
+    path: ORG_GATEWAY_PATH,
+    handle(ctx, match) {
+      const org = orgGatewayOrg(ctx, match);
+      if (!org) return;
+      const id = decodeURIComponent(match[2]);
+      writeOrgGateways(
+        ctx,
+        org,
+        org.aiGateways.filter((gateway) => gateway.gatewayId !== id),
+      );
+    },
+  },
+];
+
 const CLOUD_GATEWAY_KEY_PATH =
   /^\/api\/v1\/settings\/ai-gateway\/organization\/([^/]+)\/cloud-key$/;
 
@@ -867,6 +1147,7 @@ const CLOUD_GATEWAY_KEY_PATH =
  * `operationErrors` speak the same vocabulary as the desktop.
  */
 const OPERATION_ROUTES = [
+  ...GATEWAY_LIST_ROUTES,
   {
     operation: 'account.settings.ai-gateway.read',
     method: 'GET',
@@ -874,8 +1155,24 @@ const OPERATION_ROUTES = [
     handle(ctx) {
       if (!ctx.state.aiGatewayEnabled)
         return respond(ctx, 404, { error: 'Not found' });
+      const first = ctx.state.personalGateways?.[0];
       respond(ctx, 200, {
-        gateway: clone(ctx.state.personalGateway),
+        // With a list, the single-gateway read describes the default.
+        gateway: ctx.state.personalGateways
+          ? first
+            ? {
+                organizationId: getScenario(ctx.key).cloud
+                  ?.personalOrganizationId,
+                displayName: first.displayName,
+                baseUrl: first.baseUrl,
+                models: clone(first.models),
+                enabled: first.enabled,
+                onlyThisGateway: ctx.state.personalOnlyThisGateway,
+                promptCachePassthrough: true,
+                revision: first.revision,
+              }
+            : null
+          : clone(ctx.state.personalGateway),
         useInCloudChats: ctx.state.personalUseInCloudChats !== false,
       });
     },
@@ -2423,21 +2720,6 @@ const OPERATION_ROUTES = [
           endIso: query.get('end') ?? HOSTED_SETTINGS_TIME,
         }),
       );
-    },
-  },
-  {
-    operation: 'organization.statistics.routingBacktest.lookup',
-    method: 'GET',
-    path: new RegExp(`^${ORG}/model-routing-backtests$`),
-    handle(ctx, match) {
-      const org = orgFor(ctx, match);
-      if (org === null) return;
-      // No eligible turns: the card renders its settled unavailable state.
-      respond(ctx, 200, {
-        backtest: null,
-        estimate: null,
-        unavailableReason: 'no_eligible_turns',
-      });
     },
   },
   {

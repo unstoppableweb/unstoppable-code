@@ -22,7 +22,11 @@ import {
 } from '../mcp/account-catalog';
 import { readPersistedChatPluginInheritance } from '../lib/chat-tabs-reader';
 import { pluginDefaultsWorkspaceId } from './plugin-defaults-revision';
-import type { ProjectPluginDefaults } from './project-plugin-defaults-cache';
+import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
+import {
+  inheritedProjectPluginDefaults,
+  type ProjectPluginDefaults,
+} from './project-plugin-defaults-cache';
 import type { ConnectorScope } from '@canopy/desktop-shared/lib/connector-scope';
 import {
   resolveCachedConnectorScope,
@@ -38,6 +42,12 @@ export interface ChatPluginOverlayTarget {
   projectId: string;
   worktreeId: string;
   chatId: string;
+  /**
+   * An automation's turn: it inherits none of the accounts an "All projects"
+   * fill put in the project (CAN-10104). A session passes its own options,
+   * which carry it.
+   */
+  accountResolution?: 'unattended';
 }
 
 /**
@@ -142,7 +152,10 @@ export async function resolveEffectiveChatPluginContext(
     pluginDefaultsWorkspaceId(target),
   ).catch(() => undefined);
   const projectDefaults = await normalizeAccountMcpSelections(
-    normalizePluginSelections(projectLayer?.defaultPluginSelections),
+    normalizePluginSelections(
+      projectLayer &&
+        inheritedProjectPluginDefaults(projectLayer, target.accountResolution),
+    ),
   );
   // The organization's shared set for this workspace (CAN-6237), and the
   // organization refs a chat here may use (CAN-6240); none outside one.
@@ -284,7 +297,8 @@ export async function resolveBackgroundChatPluginSelections(
     projectLayer = undefined;
   }
   const projectDefaults = normalizePluginSelections(
-    projectLayer?.defaultPluginSelections,
+    projectLayer &&
+      inheritedProjectPluginDefaults(projectLayer, target.accountResolution),
   );
   // The organization's shared set and what organization refs a run here may
   // use (CAN-6237, CAN-6240), as a chat's turn resolves them.
@@ -309,6 +323,22 @@ export async function resolveBackgroundChatPluginSelections(
     ...(organization && inherits ? { organization: organization.layer } : {}),
     ...(organization ? { allowedOrganizationItems: organization.allowed } : {}),
   });
+}
+
+/**
+ * The defaults an automation's chat inherits from the project `projectId` (a
+ * legacy Chat project id maps to its workspace): none of the accounts an "All
+ * projects" fill put there (CAN-10104). Its checks read them here, as its
+ * session does; undefined when there are none.
+ */
+export async function readAutomationProjectDefaults(
+  projectId: string,
+): Promise<ChatTabPluginSelections | undefined> {
+  const defaults = inheritedProjectPluginDefaults(
+    await readProjectPluginDefaults(resolveCoworkWorkspaceId(projectId)),
+    'unattended',
+  );
+  return defaults && hasAnySelections(defaults) ? defaults : undefined;
 }
 
 /**

@@ -2,7 +2,8 @@
 
 /**
  * The bundled host entries the daemon serves, staged by `build:core-daemon`
- * beside the executable in `execution-hosts/`. The daemon runs them only
+ * beside the executable in `execution-hosts/`. The agent host is not one:
+ * the daemon serves it in process (CAN-9909 8a-H). The daemon runs them only
  * through its execution host shell, so every host it launches has a budget.
  * The standalone CLI release and the Linux CLI installer require every one
  * on macOS and Linux (CAN-5631, CAN-5672).
@@ -13,16 +14,12 @@ export const DAEMON_TERMINAL_HOST_ENTRY = 'terminal-host.js';
 /** The pipeline host (CAN-5086), bundled from desktop-shared's executor. */
 export const DAEMON_PIPELINE_HOST_ENTRY = 'pipeline-host.js';
 
-/** The agent host (CAN-6995 S5): the worker plane's provider runtimes. */
-export const DAEMON_AGENT_HOST_ENTRY = 'agent-host.js';
-
 export const DAEMON_EXECUTION_HOST_ENTRIES = Object.freeze([
   'code-graph-build-host.js',
   'code-graph-read-host.js',
   'code-graph-fingerprint-host.js',
   DAEMON_TERMINAL_HOST_ENTRY,
   DAEMON_PIPELINE_HOST_ENTRY,
-  DAEMON_AGENT_HOST_ENTRY,
 ]);
 
 /**

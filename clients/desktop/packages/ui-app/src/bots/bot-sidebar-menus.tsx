@@ -77,6 +77,9 @@ export interface BotRowMenuInput {
  * the Bots section row; Hide from sidebar and the header's Hidden Bots are
  * its only controls. No row offers Delete (BOTS-27), so the default Bot
  * never does. Every row is disabled while the Bot has a write in flight.
+ * Where the host serves no placement writes (`placementWritable` false), the
+ * placement items are left out rather than disabled, so the menu holds only
+ * what the host can do; it may then be empty.
  */
 export function botRowMenuItems({
   bot,
@@ -113,6 +116,21 @@ export function botRowMenuItems({
       testId: testIdFor('-share'),
       onSelect: onShare,
     });
+  const archiveItems: ActionMenuItem<BotRowMenuKey>[] =
+    archive !== null && actions.writable && canArchiveBot(bot)
+      ? [
+          {
+            key: 'archive',
+            label: BOTS_COPY.archive,
+            icon: <ArchiveIcon />,
+            disabled,
+            tooltip,
+            testId: testIdFor('-archive'),
+            onSelect: (): void => archive(bot),
+          },
+        ]
+      : [];
+  if (!actions.placementWritable) return [...settingsItems, ...archiveItems];
   if (pinnedProjectId !== undefined) {
     return [
       ...settingsItems,
@@ -178,19 +196,7 @@ export function botRowMenuItems({
       testId: testIdFor('-hide'),
       onSelect: (): void => actions.hideFromSidebar(bot),
     },
-    ...(archive !== null && canArchiveBot(bot)
-      ? [
-          {
-            key: 'archive' as const,
-            label: BOTS_COPY.archive,
-            icon: <ArchiveIcon />,
-            disabled,
-            tooltip,
-            testId: testIdFor('-archive'),
-            onSelect: (): void => archive(bot),
-          },
-        ]
-      : []),
+    ...archiveItems,
   ];
 }
 
@@ -221,7 +227,7 @@ export function botsProjectUnpinMenuItems({
       userAuthoredLabel: true,
       icon: <PinIcon />,
       separatorBefore: index === 0,
-      disabled: pending || !actions.writable,
+      disabled: pending || !actions.placementWritable,
       tooltip: pending ? BOTS_COPY.writePending : undefined,
       testId: `workspace-unpin-bot-${bot.botId}-menu-item`,
       onSelect: (): void => actions.unpinFromProject(bot, projectId),

@@ -59,7 +59,6 @@ import { hasPendingQuestionForChat } from '@/stores/chat/pending-questions';
 import {
   antigravityDefaultScope,
   canDiscoverAntigravityDefault,
-  resolveFallbackModelForDeletedOllama,
   resolvePersistedDefaultChatInterfaceMode,
   resolveProviderDefaults,
   resolveTabDefaults,
@@ -1171,10 +1170,11 @@ export const createModelsSlice: StateCreator<
               .map((route) => route.modelId),
           )
         : null;
-    const availableOllamaModels = snapshot.ollama
-      .filter((entry) => isSupportedOllamaModelEntry(entry))
-      .map((entry) => entry.id);
-    const availableOllamaModelSet = new Set(availableOllamaModels);
+    const availableOllamaModelSet = new Set(
+      snapshot.ollama
+        .filter((entry) => isSupportedOllamaModelEntry(entry))
+        .map((entry) => entry.id),
+    );
     /**
      * The first model the org still allows, in catalog order — the same
      * `allowed[0]` rule the picker sorts to the top, so a chat that falls back
@@ -1256,12 +1256,22 @@ export const createModelsSlice: StateCreator<
             tab.providerType === 'opencode'
           )
             return tab;
+          const hasConversationContent = chatTabHasConversationContent(tab);
+          // A local Ollama conversation, or a chat where the member picked
+          // its local model, keeps that model (CAN-8293). A registry snapshot
+          // that lacks it, or a policy that blocks it, is a runtime fact, not
+          // consent to send the transcript, draft or queue to another model.
+          // The send fails locally and explains itself instead.
+          const protectedLocalSelection =
+            tab.model !== undefined &&
+            isOllamaModel(tab.model) &&
+            (hasConversationContent || tab.modelExplicitlyChosen === true);
           const inOwnerScope =
             ownerScope === undefined ||
             ownerScope.isTabInOwnerScope(
               projectId,
               tab.executionContext,
-              chatTabHasConversationContent(tab),
+              hasConversationContent,
             );
           // Gateway rows are always `<id>@<orgId>`. A chat saved on a bare id
           // (before that rule) moves once to the owner's own row, and a chat
@@ -1289,6 +1299,7 @@ export const createModelsSlice: StateCreator<
               ? resolveOwnerScopedModelId(scopedSource, owner)
               : tab.model;
           if (
+            !protectedLocalSelection &&
             tab.status !== 'streaming' &&
             scopedModel &&
             scopedModel !== tab.model &&
@@ -1340,6 +1351,7 @@ export const createModelsSlice: StateCreator<
            * chat they cannot send from and cannot obviously fix.
            */
           if (
+            !protectedLocalSelection &&
             inOwnerScope &&
             firstAllowedModel &&
             policy &&
@@ -1439,56 +1451,7 @@ export const createModelsSlice: StateCreator<
             }
             return tab;
           }
-
-          const nextModel = resolveFallbackModelForDeletedOllama(
-            projectId,
-            state.modelDefaults,
-            availableOllamaModels,
-          );
-          const nextProviderType =
-            getProviderForModel(nextModel) ??
-            resolveTabDefaults(projectId, state.modelDefaults).providerType;
-          if (!nextProviderType) {
-            worktreeChanged = true;
-            const unresolvedTab: ChatTab = {
-              ...tab,
-              status: 'error',
-              error: unresolvedProviderError(nextModel),
-            };
-            return unresolvedTab;
-          }
-          worktreeChanged = true;
-          pendingDiscovery.push({
-            projectId,
-            worktreeId,
-            chatId: tab.id,
-            pluginSelections: tab.pluginSelections,
-            providerType: nextProviderType,
-            model: nextModel,
-          });
-          return {
-            ...tab,
-            // The fallback resolved a provider; drop any stale synthetic
-            // selection-failure banner along with the dead model.
-            ...clearedUnresolvedProviderError(tab),
-            model: nextModel,
-            providerType: nextProviderType,
-            executionHarness: resolveSnapshotHarness(
-              nextModel,
-              nextProviderType,
-            ),
-            thinkingLevel: normalizeThinkingForProvider(
-              tab.thinkingLevel,
-              nextProviderType,
-            ),
-            sdkSessionId: undefined,
-            claudeForkSessionOnNextSend: undefined,
-            usage: resolveTabUsageForModel(
-              tab.usage,
-              nextModel,
-              isTabAiCreditsRouted({ ...tab, model: nextModel }),
-            ),
-          };
+          return tab;
         });
 
         if (worktreeChanged) {

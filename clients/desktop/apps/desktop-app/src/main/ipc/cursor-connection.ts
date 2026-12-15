@@ -23,6 +23,7 @@ import {
   refreshCursorRuntimeAvailability,
 } from '../cursor/runtime-availability';
 import { sendToWebContents } from '../lib/web-contents-send';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import {
   assertCursorSignInReachable,
@@ -143,6 +144,26 @@ function assertOwner(
   )
     throw new Error('Cursor setup window unavailable.');
 }
+/**
+ * After any Cursor state change: Cursor's own cached availability (awaited:
+ * it is the only status read Cursor's result depends on), then, when a
+ * remote session watches, Cursor's own Remote Control setup facts, refreshed
+ * and published on their own (CAN-9909): never through the full provider
+ * scan, so another provider's stalled read can't hold the correction back,
+ * and an older overlapping Cursor read can't publish over a newer one. That
+ * refresh is started, never awaited: no Cursor Connect, Disconnect, cancel
+ * or retry waits on it.
+ */
+async function refreshCursorReadiness(): Promise<void> {
+  await refreshCursorRuntimeAvailability();
+  const setup = await import('../remote-projection/provider-setup-status');
+  if (setup.isProviderSetupWatched())
+    void setup.refreshCursorSetupFacts().catch((error: unknown) => {
+      logMainProcessWarn('[cursor] Remote Control setup refresh failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+}
 async function cancel(senderId: number): Promise<void> {
   const operation = active.get(senderId);
   operation?.controller.abort();
@@ -205,7 +226,23 @@ export function registerCursorConnectionHandlers(): void {
     // Connect/Disconnect and `isCursorRuntimeAvailable()`, so a slow status
     // check and a fast concurrent Disconnect refresh cannot race each other
     // into a stale cached answer.
-    () => probeCursorRuntimeStatus(),
+    async () => {
+      try {
+        return await probeCursorRuntimeStatus();
+      } finally {
+        // The read, a rejected one included (it caches unavailable), may have
+        // moved Cursor's readiness: Remote Control hears it now, without
+        // waiting for its next scan. The publish reads nothing, so it never
+        // waits on another provider; the probe's own error still propagates.
+        try {
+          const setup =
+            await import('../remote-projection/provider-setup-status');
+          setup.publishCursorReadinessIfChanged();
+        } catch {
+          // Publishing is best effort.
+        }
+      }
+    },
   );
   // A remote bridge window carries another computer's calls: its sign-in
   // link goes to that computer with the progress status, when that
@@ -292,8 +329,12 @@ export function registerCursorConnectionHandlers(): void {
       !status.enabled ||
       !status.supported ||
       !status.installed
-    )
+    ) {
+      // Connect still changed state (a cancel after its enable was confirmed
+      // keeps it connected); readiness follows without discovery.
+      await refreshCursorReadiness();
       return;
+    }
     // Setup already loaded the ACP/installer graph. Publish the supported
     // destinations before returning, so fresh defaults work immediately.
     const { listCursorModels, invalidateCursorModels } =
@@ -312,7 +353,7 @@ export function registerCursorConnectionHandlers(): void {
     // Remote Control projects Cursor rows and the `cursor` availability key
     // from this cache; refresh it before the registry broadcast so the
     // re-projection that follows sees the connected runtime.
-    await refreshCursorRuntimeAvailability();
+    await refreshCursorReadiness();
     broadcastModelRegistryUpdated();
   };
   registerIpcHandler<[CursorSignInClient?], CursorConnectionStatus>(
@@ -332,7 +373,14 @@ export function registerCursorConnectionHandlers(): void {
         const { connectCursor } = await import('../cursor/connection');
         // Re-check after the awaits: the flag can flip while the runtime graph
         // loads, and this is the last point before a download or a sign-in.
-        const status = await connectCursor(signal, progress, signInOptions);
+        let status: CursorConnectionStatus;
+        try {
+          status = await connectCursor(signal, progress, signInOptions);
+        } catch (error) {
+          // A failed setup still changed state (reserve turned Cursor off).
+          await refreshCursorReadiness().catch(() => undefined);
+          throw error;
+        }
         await republishCursorModels(signal, status);
         return status;
       });
@@ -420,7 +468,7 @@ export function registerCursorConnectionHandlers(): void {
       await disconnectCursor();
       await stopModelDiscovery();
       initCursorModels([]);
-      await refreshCursorRuntimeAvailability();
+      await refreshCursorReadiness();
       broadcastModelRegistryUpdated();
     },
   );

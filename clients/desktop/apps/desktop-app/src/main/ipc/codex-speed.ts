@@ -12,7 +12,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import type { CodexSpeedRouteFacts } from '@canopy/execution-engine/lib/codex-speed-availability';
 import { isCodexSpeedReadRouteRequest } from '@canopy/desktop-shared/lib/codex-speed-route';
-import { readCodexSpeedRouteFacts } from '../codex/speed-route-context';
+import { readCodexSpeedRouteFacts } from '@canopy/core-runtime/node/agent/providers/codex';
 import { registerAccountProxyCodexSpeedCatalog } from '../account-proxy/codex-speed-catalog';
 import { validateId } from '../lib/validation';
 import {

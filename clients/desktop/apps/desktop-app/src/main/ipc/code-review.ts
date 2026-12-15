@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { BrowserWindow, WebContents } from 'electron';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   REVIEW_GRANTS,
   ReviewCommentThreadSchema,
@@ -35,6 +35,11 @@ import {
 } from '../canopy-runtime/core-review-scheduler';
 import { registerCodeReviewTarget } from '../lib/code-review-registry';
 import { CodeReviewStateAdmissionError } from '../lib/code-review-persistence';
+import {
+  getReviewInDaemon,
+  type DaemonReviewGetResult,
+  type DaemonReviewRouteSender,
+} from '../lib/daemon-review-route';
 
 type ReviewDispatcher = Pick<DesktopCanopyDispatcher, 'query' | 'instruction'>;
 
@@ -123,18 +128,24 @@ function savableThreads(threads: readonly unknown[]): ReviewThreadRecord[] {
   });
 }
 
+/**
+ * `sender`, the IPC event's sender, lets a window's read take the daemon
+ * route (CAN-8939). A selected read fails closed on a daemon outage
+ * (CAN-9913 PR 7.11aa); every caller the route never selects, a Remote
+ * Control bridge among them, reads in process.
+ */
 export async function getCodeReviewForIpc(
   dispatcher: ReviewDispatcher,
   caller: CanopyCallerDescriptor,
   request: CodeReviewGetRequest,
+  sender: DaemonReviewRouteSender,
 ): Promise<CodeReviewGetResponse> {
   const scope = validateScope(request);
+  const readCaller = reviewCaller(caller, 'read');
+  const inProcess = (): Promise<DaemonReviewGetResult> =>
+    dispatcher.query('core.review.get', { scope }, { caller: readCaller });
   const result = await projected(() =>
-    dispatcher.query(
-      'core.review.get',
-      { scope },
-      { caller: reviewCaller(caller, 'read') },
-    ),
+    getReviewInDaemon(scope, readCaller, sender, inProcess),
   );
   return {
     review: desktopReview(result.review),
@@ -205,7 +216,12 @@ export function registerCodeReviewHandlers(
   registerIpcHandler<[CodeReviewGetRequest], CodeReviewGetResponse>(
     IPC_CHANNELS.codeReviewGet,
     (event, request) =>
-      getCodeReviewForIpc(dispatcher, resolveCaller(event), request),
+      getCodeReviewForIpc(
+        dispatcher,
+        resolveCaller(event),
+        request,
+        event.sender,
+      ),
   );
 
   // Arming runs the review's generation and answers its status; the

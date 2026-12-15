@@ -5,7 +5,7 @@
 // Each test drives one write from the UI a user touches and checks what main
 // saved and what the window shows:
 //   1. a chat's pending plan, opened, creates its tracked plan
-//      (core.plan.create), and Hide in Activity → Plans hides a plan
+//      (core.plan.create), and Hide in the Plans list hides a plan
 //      (core.plan.update);
 //   2. the plan detection banner's Track plan imports the detected file
 //      (core.plan.import) and marks the detection imported
@@ -24,6 +24,7 @@ import {
   buildPanelPlan,
   PLAN_PANEL_WORKSPACE_ID,
   PLAN_PANEL_WORKTREE_ID,
+  openPlansListTab,
   planGroupOf,
   seedPlanPanelWorktree,
 } from './planPanelHarness.mjs';
@@ -140,13 +141,13 @@ test.describe('Main-window plan writes (CAN-4165)', () => {
       },
     });
     try {
-      // Hide first: the Plan panel the pending plan opens takes the activity
-      // rail's place.
-      const primaryList = window.getByTestId('plans-primary-list');
+      // Hide first, from the Plans list opened as its own tab.
+      const plansTab = await openPlansListTab(window);
+      const primaryList = plansTab.getByTestId('plans-primary-list');
       await expect(
         primaryList.getByTestId(`activity-plan-row-${hiddenPlanId}`),
       ).toBeVisible();
-      await window
+      await plansTab
         .getByTestId(`activity-plan-toggle-hidden-${hiddenPlanId}`)
         .click();
       await expect
@@ -159,7 +160,7 @@ test.describe('Main-window plan writes (CAN-4165)', () => {
       await expect(
         primaryList.getByTestId(`activity-plan-row-${hiddenPlanId}`),
       ).toHaveCount(0);
-      await expect(window.getByTestId('activity-plans-hidden')).toContainText(
+      await expect(plansTab.getByTestId('activity-plans-hidden')).toContainText(
         '1 hidden',
       );
 

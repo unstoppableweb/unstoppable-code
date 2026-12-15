@@ -4,95 +4,114 @@ import type {
   CostPipelineRunRequest,
   CostRefreshReceipt,
   CostRefreshRequest,
+  CostScopeRef,
   CostScopeRequest,
   CostScopeView,
-  CostViewResult,
-  CostErrorReason,
   PipelineRunCostView,
 } from '@canopy/protocol/cost-view';
-import { CostServiceError } from './errors';
-import type { CostServiceErrorReason } from './errors';
-import { getDesktopCostIndexHost } from './host';
-import { CostIndexStore } from './store';
+import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import {
+  chatViewNamesProxyAccounts,
+  labelChatView,
+  labelPipelineRunView,
+  labelScopeView,
+  pipelineRunViewNamesProxyAccounts,
+  scopeViewNamesProxyAccounts,
+} from '@canopy/desktop-shared/lib/cost-read/proxy-account-labels';
+import {
+  createDaemonCostService,
+  type CostReadRouteHost,
+} from '../lib/daemon-cost-read-route';
 
 export { CostServiceError } from './errors';
 export type { CostServiceErrorReason } from './errors';
 
-/** Service methods return immutable DTOs directly; callers never handle wrappers. */
+/**
+ * The cost views main serves (CAN-9905). The cost index runs on core-daemon,
+ * its only writer; this is main's client of it. `caller` is the dispatcher's
+ * caller.
+ */
 export interface CostService {
-  getScope(request: CostScopeRequest): Promise<CostScopeView>;
-  getChat(request: CostChatRequest): Promise<CostChatView>;
-  getPipelineRun(request: CostPipelineRunRequest): Promise<PipelineRunCostView>;
+  getScope(
+    request: CostScopeRequest,
+    caller?: CanopyCallerDescriptor,
+  ): Promise<CostScopeView>;
+  getChat(
+    request: CostChatRequest,
+    caller?: CanopyCallerDescriptor,
+  ): Promise<CostChatView>;
+  getPipelineRun(
+    request: CostPipelineRunRequest,
+    caller?: CanopyCallerDescriptor,
+  ): Promise<PipelineRunCostView>;
   refresh(request: CostRefreshRequest): Promise<CostRefreshReceipt>;
 }
 
-function unwrap<Value>(result: CostViewResult<Value>): Value {
-  switch (result.status) {
-    case 'ok':
-      return result.value;
-    case 'unavailable':
-      throw new CostServiceError(
-        result.reason === 'not_served' ? 'UNKNOWN' : result.reason,
+const RUNTIME_RUNNING = new Set([
+  'starting',
+  'streaming',
+  'awaiting_input',
+  'completing',
+]);
+
+async function proxyAccountLabels(): Promise<ReadonlyMap<string, string>> {
+  try {
+    const { getAccountProxyAccountLabels } =
+      await import('../account-proxy/service');
+    return getAccountProxyAccountLabels();
+  } catch {
+    // Labels never block a view: one that cannot be read leaves them empty.
+    return new Map();
+  }
+}
+
+/** Electron main's facts for the daemon's cost views, from main's own state. */
+export function createDesktopCostReadRouteHost(): CostReadRouteHost {
+  return {
+    // Only a chat main's runtime runs now is added: the daemon already marks
+    // one whose persisted turn is running.
+    runningByChatId: async (
+      scope: CostScopeRef,
+    ): Promise<ReadonlyMap<string, boolean>> => {
+      if (scope.kind !== 'entry') return new Map();
+      const { getChatStateService } =
+        await import('../services/chat-state-service');
+      const snapshot = await getChatStateService().getState({
+        projectId: scope.projectId,
+        worktreeId: scope.worktreeId,
+      });
+      return new Map(
+        Object.entries(snapshot.runtimeByChatId).flatMap(([chatId, runtime]) =>
+          RUNTIME_RUNNING.has(runtime?.status ?? 'idle')
+            ? [[chatId, true] as const]
+            : [],
+        ),
       );
-    case 'error':
-      throw new CostServiceError(mapErrorReason(result.reason), result.message);
-  }
+    },
+    labelScope: async (view: CostScopeView): Promise<CostScopeView> =>
+      scopeViewNamesProxyAccounts(view)
+        ? labelScopeView(view, await proxyAccountLabels())
+        : view,
+    labelChat: async (view: CostChatView): Promise<CostChatView> =>
+      chatViewNamesProxyAccounts(view)
+        ? labelChatView(view, await proxyAccountLabels())
+        : view,
+    labelPipelineRun: async (
+      view: PipelineRunCostView,
+    ): Promise<PipelineRunCostView> =>
+      pipelineRunViewNamesProxyAccounts(view)
+        ? labelPipelineRunView(view, await proxyAccountLabels())
+        : view,
+    flush: async (): Promise<void> => {
+      const { getObservabilityService } = await import('../observability');
+      await getObservabilityService().flush();
+    },
+  };
 }
 
-function mapErrorReason(reason: CostErrorReason): CostServiceErrorReason {
-  if (reason === 'NOT_FOUND' || reason === 'SCOPE_SEALED') return reason;
-  return 'UNKNOWN';
-}
-
-class DesktopCostService implements CostService {
-  public constructor(private readonly store: CostIndexStore) {}
-
-  public async getScope(request: CostScopeRequest): Promise<CostScopeView> {
-    return unwrap(await this.store.getScope(request));
-  }
-
-  public async getChat(request: CostChatRequest): Promise<CostChatView> {
-    return unwrap(await this.store.getChat(request));
-  }
-
-  public async getPipelineRun(
-    request: CostPipelineRunRequest,
-  ): Promise<PipelineRunCostView> {
-    return unwrap(await this.store.getPipelineRun(request));
-  }
-
-  public async refresh(
-    request: CostRefreshRequest,
-  ): Promise<CostRefreshReceipt> {
-    return unwrap(await this.store.refresh(request));
-  }
-}
-
-let desktopStore: CostIndexStore | null = null;
 let desktopService: CostService | null = null;
 
-/** The host and index are initialized only when the first caller needs them. */
-export function getDesktopCostIndexStore(): CostIndexStore {
-  if (desktopStore !== null) return desktopStore;
-  try {
-    desktopStore = new CostIndexStore(getDesktopCostIndexHost());
-    return desktopStore;
-  } catch (error) {
-    throw new CostServiceError(
-      'runtime_unavailable',
-      error instanceof Error ? error.message : 'Cost index runtime unavailable',
-    );
-  }
-}
-
 export function getDesktopCostService(): CostService {
-  if (desktopService !== null) return desktopService;
-  desktopService = new DesktopCostService(getDesktopCostIndexStore());
+  desktopService ??= createDaemonCostService(createDesktopCostReadRouteHost);
   return desktopService;
-}
-
-/** Tests reset only the lazy in-memory facade, never durable index files. */
-export function resetDesktopCostServiceForTest(): void {
-  desktopStore = null;
-  desktopService = null;
 }

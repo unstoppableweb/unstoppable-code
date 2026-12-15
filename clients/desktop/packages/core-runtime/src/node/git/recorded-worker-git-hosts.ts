@@ -6,8 +6,26 @@ import type { WorkerGitWorktreeWriteHost } from './worker-git-worktree-writes';
 import type { WorkerGitFactsHost } from './worker-git-facts';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import {
+  lstat,
+  readdir,
+  readFile,
+  realpath,
+  stat,
+  unlink,
+} from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { isValidId } from '../identifiers';
+import type { ConfinedWindowReader } from '../bounded-file-reader';
+import { addGitWorktreeWithMode } from './worktree-add-modes';
+import { CanopyOperationError } from '../../runtime/errors';
+import {
+  isSafeActivityRelativePath,
+  readWorkerActivityFileDiff,
+  readWorkerActivityTurnFileDiff,
+  type RecordedActivityFileDiffHost,
+} from './worker-activity-file-diff';
+import { gitCommonDirKey } from './git-common-dir-key';
 import { isUnreadablePathError } from '../filesystem/unreadable-path-error';
 import type {
   CanopyWorkspaceScope,
@@ -16,6 +34,7 @@ import type {
   WorkerGitRecordedRepositoryScope,
 } from '@canopy/protocol/canopy-core';
 import {
+  LINUX_SYSTEM_GIT_PATH,
   getGitExecutableDetectionMode,
   getGitExecutableRequirement,
 } from '@canopy/protocol/git-executable';
@@ -35,6 +54,7 @@ import {
   type WorkspaceWorktreeReadRow,
 } from '../workspace/read-formats';
 import { parseGitWorktreeListPorcelain } from './branch-list';
+import { worktreeCheckoutRootOfManifest } from '../workspace/worktree-checkout-location';
 import {
   GitBranchWriteInterrupted,
   parseGitCheckedOutBranches,
@@ -53,6 +73,8 @@ import type { CanopyHandlerContext } from '../../runtime/types';
 import {
   GitRepositoryWriteError,
   gitWriteExitError,
+  gitWriteOperationError,
+  requestsGitCredentialSignIn,
   type GitRepositoryWrite,
   type GitRepositoryWriteFailureCode,
   type GitRepositoryWriteOutput,
@@ -66,6 +88,21 @@ import type { WorkerGitBranchWriteHost } from './worker-git-branch-writes';
 import { createRecordedWorkerGitCommitPushHost } from './recorded-worker-git-commit-push-host';
 import type { WorkerGitCommitPushHost } from './worker-git-commit-push';
 import type { WorkerGitMergeHost } from './worker-git-merge';
+import {
+  GitCheckoutWriteRefusal,
+  type WorkerGitCheckoutWriteHost,
+} from './worker-git-checkout-writes';
+import type {
+  createRepoShadowManager,
+  RepoShadowManagerOptions,
+} from './repo-shadow/repo-shadow-manager';
+import type { WorkerGitRepoShadowHost } from './repo-shadow/worker-git-repo-shadow';
+import { createRecordedRepoShadowHost } from './repo-shadow/recorded-worker-git-repo-shadow-host';
+import {
+  createDaemonGitActionCancellationRegistry,
+  type DaemonGitActionCancellationRegistry,
+} from './git-action-cancellation';
+import { parseGitBranchName } from './ref-name';
 import { createRecordedWorkerGitSyncHost } from './recorded-worker-git-sync-host';
 import type { WorkerGitSyncWriteHost } from './worker-git-sync-writes';
 import type {
@@ -76,7 +113,10 @@ import { estimateGitUntrackedChanges } from './untracked-estimate';
 import {
   worktreeCheckoutName,
   worktreeCheckoutNameOfRow,
+  worktreeStorageKeyOfRow,
 } from '../w5/worktree-storage-keys';
+import { daemonReviewFingerprintReader } from '../review/daemon-fingerprint-reader';
+import type { ReviewFingerprintReader } from '../review/fingerprint';
 import type { WorkerGitDiffHost } from './worker-git-diff';
 import {
   presentMemberCheckoutDirName,
@@ -102,6 +142,7 @@ export interface WorkerGitRecordFiles {
     absolutePath: string,
   ): Promise<readonly { name: string; isDirectory(): boolean }[]>;
   realpath(this: void, absolutePath: string): Promise<string>;
+  unlink(this: void, absolutePath: string): Promise<void>;
 }
 
 export interface RecordedWorkerGitHostsOptions {
@@ -123,6 +164,28 @@ export interface RecordedWorkerGitHostsOptions {
   readonly writes?: GitRepositoryWritePort;
   readonly files?: Partial<WorkerGitRecordFiles>;
   readonly now?: () => Date;
+  /** CAN-9912: the daemon's one writer of a branch list's remote default. */
+  readonly remoteDefaultEffect?: WorkerGitBranchListHost<RecordedGitRepository>['remoteDefaultEffect'];
+  /** Shared Git action cancellation registry wired into the daemon write chain. */
+  readonly actionCancellation?: DaemonGitActionCancellationRegistry;
+  /**
+   * CAN-9912: the repository shadow single writer, which only core-daemon
+   * composes. Without it the shadow operations are capability_unavailable,
+   * and a host that never serves them never loads the manager.
+   */
+  readonly repoShadowManager?: typeof createRepoShadowManager;
+  /** Tests only: repository shadow pin clocks and limits. */
+  readonly repoShadowPinTiming?: Pick<
+    RepoShadowManagerOptions,
+    | 'now'
+    | 'monotonic'
+    | 'pinTtlMs'
+    | 'pinMaxMs'
+    | 'pinQueueWaitMs'
+    | 'pinPrepareMs'
+  >;
+  /** Windows handle-anchored confined file reader for working-tree diff reads. */
+  readonly windowsFs?: () => ConfinedWindowReader;
 }
 
 /** A repository location and the recorded roots its Git output may name. */
@@ -140,6 +203,14 @@ export interface RecordedGitWorktree {
 }
 
 export interface RecordedWorkerGitHosts {
+  /**
+   * The resolved Git common directory of the repository the scope's records
+   * name (CAN-9221): the key the daemon serializes that repository's Git
+   * writes under. Reads records and the repository's `.git` only.
+   */
+  readonly repositoryKey: (
+    scope: WorkerGitRecordedRepositoryScope,
+  ) => Promise<string>;
   readonly worktreeWrite: WorkerGitWorktreeWriteHost;
   readonly branchList: WorkerGitBranchListHost<RecordedGitRepository>;
   readonly branchWrite: WorkerGitBranchWriteHost<
@@ -150,6 +221,13 @@ export interface RecordedWorkerGitHosts {
   readonly syncWrite: WorkerGitSyncWriteHost<RecordedGitRepository>;
   readonly commitPush: WorkerGitCommitPushHost<RecordedGitRepository>;
   readonly mergeWrite: WorkerGitMergeHost<RecordedGitRepository>;
+  readonly checkoutWrite: WorkerGitCheckoutWriteHost<
+    RecordedGitCheckoutTarget,
+    RecordedGitRepository
+  >;
+  readonly actionCancellation: DaemonGitActionCancellationRegistry;
+  /** The repository shadow single writer (CAN-9912). */
+  readonly repoShadow: WorkerGitRepoShadowHost;
   readonly remote: WorkerGitRemoteHost<string>;
   readonly worktreeHealth: WorkerGitWorktreeHealthHost<RecordedGitWorktree>;
   readonly executable: WorkerGitExecutableHost;
@@ -157,6 +235,49 @@ export interface RecordedWorkerGitHosts {
   readonly diff: WorkerGitDiffHost<string>;
   /** The CAN-6803 merge-base and publication facts. */
   readonly facts: WorkerGitFactsHost<RecordedGitRepository>;
+  /** The repositories and reads `core.review.get` serves from (CAN-8939). */
+  readonly review: RecordedReviewHost;
+  /** The worker-side file diff reads `core.worktree.activity*Diff.get` serve from (CAN-9912). */
+  readonly activityFileDiff: RecordedActivityFileDiffHost;
+}
+
+/** One repository a review covers, with the base branch its row tracks. */
+export interface RecordedReviewRepository {
+  readonly repoId: string;
+  readonly repoPath: string;
+  /** Null when the worktree row tracks no base for it. */
+  readonly trackedBaseBranch: string | null;
+}
+
+/** A listed worktree's review state file and repositories, from its records. */
+export interface RecordedReviewWorktree {
+  /** `<workspace>/worktree-data/<row's storage key>/code-review.json`. */
+  readonly statePath: string;
+  readonly repos: readonly RecordedReviewRepository[];
+}
+
+/**
+ * The daemon's review host (CAN-8939). The state file and every repository
+ * come from the data root's own records, by the worktree row, never from a
+ * request path. The repositories are Electron main's `listReviewRepos`:
+ * a single-repo worktree's checkout as `default`, else the worktree health
+ * check's listing, which is main's.
+ */
+export interface RecordedReviewHost {
+  resolve(
+    scope: { readonly workspaceId: string; readonly worktreeId: string },
+    context: CanopyHandlerContext,
+  ): Promise<RecordedReviewWorktree>;
+  /** The fingerprint's reads, with this request's signal and environment. */
+  fingerprintReader(context: CanopyHandlerContext): ReviewFingerprintReader;
+}
+
+/** Electron main's repository id for a single-repo worktree's review. */
+const SINGLE_REPO_REVIEW_ID = 'default';
+
+/** A tracked base branch, as main reads it: an empty one is none. */
+function trackedBase(value: unknown): string | null {
+  return typeof value === 'string' && value !== '' ? value : null;
 }
 
 /** A repository a workspace record names. */
@@ -167,6 +288,12 @@ export interface RecordedGitRepo {
 }
 
 /** One tracked workspace's record, as these hosts read it. */
+/** A recorded checkout plus its workspace/worktree storage key for turn-diff refs. */
+export interface RecordedGitCheckoutTarget extends RecordedGitRepository {
+  readonly workspaceId: string;
+  readonly storageKey: string;
+}
+
 /** A recorded repository a branch delete runs in, with its workspace record. */
 export interface RecordedBranchRepository {
   readonly path: string;
@@ -177,6 +304,8 @@ export interface RecordedGitWorkspace {
   readonly workspaceId: string;
   readonly type: 'single-repo' | 'multi-repo' | 'cowork';
   readonly base: string;
+  /** The directory the manifest records for every worktree checkout. */
+  readonly checkoutsRoot: string;
   readonly repoPath: string | null;
   readonly sourceRepoPath: string | null;
   readonly repos: readonly RecordedGitRepo[];
@@ -207,20 +336,23 @@ const NODE_FILES: WorkerGitRecordFiles = {
   readDirectory: (absolutePath) =>
     readdir(absolutePath, { withFileTypes: true }),
   realpath: (absolutePath) => realpath(absolutePath),
+  // eslint-disable-next-line admitted-writers/no-unadmitted-write -- only unlinks confined untracked worktree checkout files, never code_review_state under worktree-data; remove when review host moves out of recorded-worker-git-hosts.
+  unlink: (absolutePath) => unlink(absolutePath),
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-// The scope reader's workspace and worktree id rule.
-function safeId(value: unknown): value is string {
-  return (
-    typeof value === 'string' &&
-    value.length <= 512 &&
-    /^[a-z0-9][a-z0-9-]*$/.test(value)
-  );
+/**
+ * The scope reader's workspace, worktree and repository id rule: the id
+ * charset, at most 512 characters. Worktree create keeps an add in process
+ * for a workspace whose recorded ids fail it (CAN-9221).
+ */
+export function isRecordedId(value: unknown): value is string {
+  return isValidId(value) && value.length <= 512;
 }
+const safeId = isRecordedId;
 
 const invalid = (message: string): WorkerGitScopeError =>
   new WorkerGitScopeError('invalid', message);
@@ -241,6 +373,20 @@ function usablePath(value: unknown): string | null {
 }
 
 const firstLine = (output: string): string => output.trim();
+
+/** A `refs/heads/<b>` or `refs/remotes/origin/<b>` ref as the catalog read names it; else null. */
+function catalogBranchOf(
+  ref: string,
+): { readonly branch: string; readonly remote: boolean } | null {
+  if (ref.startsWith('refs/heads/') && ref.length > 'refs/heads/'.length)
+    return { branch: ref.slice('refs/heads/'.length), remote: false };
+  if (
+    ref.startsWith('refs/remotes/origin/') &&
+    ref.length > 'refs/remotes/origin/'.length
+  )
+    return { branch: ref.slice('refs/remotes/origin/'.length), remote: true };
+  return null;
+}
 
 /** The request's signal and forwarded environment, for each Git read it makes. */
 function invocationOf({
@@ -273,23 +419,38 @@ const BEST_EFFORT_READ_CODES: ReadonlySet<GitRepositoryReadError['code']> =
     'output_limit',
   ]);
 
-/**
- * `worker.git.*` hosts over canonical workspace records and a read-only Git
- * host: every repository location comes from a tracked record, and a root
- * derived from Git output is used only when the records name it. Reads only:
- * no Canopy store, ref or preference is written.
- */
-export function createRecordedWorkerGitHosts(
-  options: RecordedWorkerGitHostsOptions,
-): RecordedWorkerGitHosts {
-  const { dataRoot, authorityId, recordsTargetId, git } = options;
+type RecordOptions = Pick<
+  RecordedWorkerGitHostsOptions,
+  'dataRoot' | 'authorityId' | 'recordsTargetId' | 'files'
+>;
+
+interface RecordedGitScopes {
+  readIndex(this: void): Promise<ReturnType<typeof readWorkspaceIndex>>;
+  files: WorkerGitRecordFiles;
+  readWorkspace(
+    this: void,
+    scope: CanopyWorkspaceScope,
+  ): Promise<RecordedGitWorkspace>;
+  readWorktree(
+    this: void,
+    record: RecordedGitWorkspace,
+    worktreeId: string,
+  ): Promise<{ home: string; row: WorkspaceWorktreeReadRow }>;
+  readCheckoutPath(
+    this: void,
+    scope: CanopyWorkspaceScope,
+    repoId: string,
+  ): Promise<string | null>;
+}
+
+/** The records-only part of the worker. Diff admission in main needs no Git hosts. */
+function createRecordedGitScopes(options: RecordOptions): RecordedGitScopes {
+  const { dataRoot, authorityId, recordsTargetId } = options;
   if (!isAbsolute(dataRoot) || resolve(dataRoot) !== dataRoot)
     throw new Error('Recorded Git hosts require a canonical data root.');
   if (authorityId.trim() === '' || recordsTargetId.trim() === '')
     throw new Error('Recorded Git hosts require an authority and a target.');
   const files: WorkerGitRecordFiles = { ...NODE_FILES, ...options.files };
-  const now = options.now ?? ((): Date => new Date());
-
   /** Validates every selector before the first read; returns the owner selector. */
   function checkSelectors(scope: CanopyWorkspaceScope): string | undefined {
     if (!safeId(scope.workspaceId))
@@ -308,14 +469,18 @@ export function createRecordedWorkerGitHosts(
     return selector;
   }
 
+  async function readIndex(): Promise<ReturnType<typeof readWorkspaceIndex>> {
+    return readWorkspaceIndex(
+      await files.readRecord(join(dataRoot, 'workspaces', 'index.json')),
+      () => undefined,
+    );
+  }
+
   /** The one readable index entry for `workspaceId`. */
   async function indexEntry(
     workspaceId: string,
   ): Promise<RecordedGitWorkspace['type']> {
-    const index = readWorkspaceIndex(
-      await files.readRecord(join(dataRoot, 'workspaces', 'index.json')),
-      () => undefined,
-    );
+    const index = await readIndex();
     if (index.authority === 'unreadable' || index.authority === 'absent')
       throw unresolved();
     if (
@@ -395,11 +560,83 @@ export function createRecordedWorkerGitHosts(
       workspaceId,
       type,
       base,
+      checkoutsRoot: join(base, worktreeCheckoutRootOfManifest(config)),
       repoPath: type === 'single-repo' ? usablePath(config.repoPath) : null,
       sourceRepoPath: usablePath(config.sourceRepoPath),
       repos: recordedRepos(config),
     };
   }
+
+  /** A worktree a tracked code workspace lists: its checkout and its row. */
+  async function readWorktree(
+    record: RecordedGitWorkspace,
+    worktreeId: string,
+  ): Promise<{ home: string; row: WorkspaceWorktreeReadRow }> {
+    if (record.type === 'cowork') throw unresolved();
+    const list = readWorktreeList(
+      await files.readRecord(join(record.base, 'worktrees.json')),
+      record.workspaceId,
+    );
+    if (list.authority !== 'ok' || list.unreadableRowIds.includes(worktreeId))
+      throw unresolved();
+    const rows = list.worktrees.filter((row) => row.uuid === worktreeId);
+    const [row] = rows;
+    if (
+      rows.length !== 1 ||
+      !row ||
+      (row.workspaceId !== undefined && row.workspaceId !== record.workspaceId)
+    )
+      throw unresolved();
+    // The row read from this record's base names the checkout.
+    return {
+      home: join(record.checkoutsRoot, worktreeCheckoutNameOfRow(row)),
+      row,
+    };
+  }
+
+  // desktop `resolveDiffRepository`, over the records: the worktree must be
+  // listed, and a member is a directory under its `repos/`. The checkout the
+  // read-only diff and fact reads share (CAN-6803).
+  async function readCheckoutPath(
+    scope: CanopyWorkspaceScope,
+    repoId: string,
+  ): Promise<string | null> {
+    if (scope.worktreeId === undefined)
+      throw invalid('The worktree id is invalid.');
+    const record = await readWorkspace(scope);
+    const { home } = await readWorktree(record, scope.worktreeId);
+    if (repoId === WORKSPACE_ROOT_REPO_ID) return home;
+    if (record.type !== 'multi-repo' || !safeId(repoId)) return null;
+    const path = join(home, 'repos', repoId);
+    const entry = await files.lstat(path).catch(() => null);
+    return entry?.isDirectory() === true ? path : null;
+  }
+
+  return { files, readIndex, readWorkspace, readWorktree, readCheckoutPath };
+}
+
+export function resolveRecordedDiffCheckout(
+  options: RecordOptions,
+  scope: CanopyWorkspaceScope,
+  repoId: string,
+): Promise<string | null> {
+  return createRecordedGitScopes(options).readCheckoutPath(scope, repoId);
+}
+
+/**
+ * `worker.git.*` hosts over canonical workspace records and a read-only Git
+ * host: every repository location comes from a tracked record, and a root
+ * derived from Git output is used only when the records name it. Reads only:
+ * no Canopy store, ref or preference is written, except by a supplied
+ * `remoteDefaultEffect` (CAN-9912).
+ */
+export function createRecordedWorkerGitHosts(
+  options: RecordedWorkerGitHostsOptions,
+): RecordedWorkerGitHosts {
+  const { authorityId, git } = options;
+  const { files, readIndex, readWorkspace, readWorktree, readCheckoutPath } =
+    createRecordedGitScopes(options);
+  const now = options.now ?? ((): Date => new Date());
 
   /** Every repository location the workspace records. */
   function recordedLocations(record: RecordedGitWorkspace): string[] {
@@ -420,6 +657,23 @@ export function createRecordedWorkerGitHosts(
   }
 
   /**
+   * CAN-9912: the main root Git names for `location`, exactly as the
+   * desktop's `getRepoRootFromWorktree` derives a shadow's key.
+   */
+  async function linkedMainRoot(
+    location: string,
+    invocation: GitRepositoryReadInvocation,
+  ): Promise<string> {
+    const commonDir = firstLine(
+      await git.read({ kind: 'common-dir' }, location, invocation),
+    );
+    const resolved = isAbsolute(commonDir)
+      ? commonDir
+      : join(location, commonDir);
+    return dirname(resolved.replace(/[/\\]worktrees[/\\][^/\\]+$/, ''));
+  }
+
+  /**
    * The main repository root Git names for `checkout` (desktop's
    * `getRepoRootFromWorktree`), as the recorded location it matches; `null`
    * when no recorded location, or `checkout` itself, is that root.
@@ -429,13 +683,7 @@ export function createRecordedWorkerGitHosts(
     recorded: readonly string[],
     invocation: GitRepositoryReadInvocation,
   ): Promise<string | null> {
-    const commonDir = firstLine(
-      await git.read({ kind: 'common-dir' }, checkout, invocation),
-    );
-    const resolved = isAbsolute(commonDir)
-      ? commonDir
-      : join(checkout, commonDir);
-    const root = dirname(resolved.replace(/[/\\]worktrees[/\\][^/\\]+$/, ''));
+    const root = await linkedMainRoot(checkout, invocation);
     for (const candidate of [checkout, ...recorded])
       if (await sameLocation(root, candidate)) return candidate;
     return null;
@@ -461,35 +709,54 @@ export function createRecordedWorkerGitHosts(
     }
   }
 
-  /** A worktree a tracked code workspace lists: its checkout and its row. */
-  async function readWorktree(
+  /**
+   * CAN-9221: where a reference add's Git runs. As `referenceRoot`, except
+   * that a location whose main root is unrecorded (a linked checkout, say)
+   * runs at the main root Git names for it, as the desktop's add does
+   * (`getRepoRootFromWorktree`), so an add with no start point branches from
+   * the same HEAD. That root is used only when it exists, Git names it as
+   * its own work tree's top level, and it keys to the common directory the
+   * write is fenced by (the guard holds that key while this runs); otherwise
+   * Git runs at the configured location, as before.
+   */
+  async function addReferenceRoot(
+    configured: string,
     record: RecordedGitWorkspace,
-    worktreeId: string,
-  ): Promise<{ home: string; row: WorkspaceWorktreeReadRow }> {
-    if (record.type === 'cowork') throw unresolved();
-    const list = readWorktreeList(
-      await files.readRecord(join(record.base, 'worktrees.json')),
-      record.workspaceId,
-    );
-    if (list.authority !== 'ok' || list.unreadableRowIds.includes(worktreeId))
-      throw unresolved();
-    const rows = list.worktrees.filter((row) => row.uuid === worktreeId);
-    const [row] = rows;
-    if (
-      rows.length !== 1 ||
-      !row ||
-      (row.workspaceId !== undefined && row.workspaceId !== record.workspaceId)
-    )
-      throw unresolved();
-    // The row read from this record's base names the checkout.
-    return {
-      home: join(record.base, 'worktrees', worktreeCheckoutNameOfRow(row)),
-      row,
-    };
+    invocation: GitRepositoryReadInvocation,
+  ): Promise<string> {
+    try {
+      const recorded = await recordedRoot(
+        configured,
+        recordedLocations(record),
+        invocation,
+      );
+      if (recorded !== null) return recorded;
+      const commonDir = firstLine(
+        await git.read({ kind: 'common-dir' }, configured, invocation),
+      );
+      const resolved = isAbsolute(commonDir)
+        ? commonDir
+        : join(configured, commonDir);
+      const root = await files.realpath(
+        dirname(resolved.replace(/[/\\]worktrees[/\\][^/\\]+$/, '')),
+      );
+      const topLevel = firstLine(
+        await git.read({ kind: 'toplevel' }, root, invocation),
+      );
+      if ((await files.realpath(topLevel)) !== root) return configured;
+      const [rootKey, fenceKey] = await Promise.all([
+        gitCommonDirKey(root, files),
+        gitCommonDirKey(configured, files),
+      ]);
+      return rootKey === fenceKey ? root : configured;
+    } catch {
+      invocation.signal.throwIfAborted();
+      return configured;
+    }
   }
 
   const read = (
-    kind: 'origin-url' | 'remote-names' | 'git-dir' | 'remote-head',
+    kind: 'origin-url' | 'remote-names' | 'git-dir',
     cwd: string,
     invocation: GitRepositoryReadInvocation,
   ): Promise<string> => git.read({ kind }, cwd, invocation);
@@ -497,6 +764,7 @@ export function createRecordedWorkerGitHosts(
   function defaultBranchFacts(
     path: string,
     invocation: GitRepositoryReadInvocation,
+    silent = false,
   ): GitDefaultBranchFacts {
     const { signal } = invocation;
     return {
@@ -504,9 +772,13 @@ export function createRecordedWorkerGitHosts(
       // no Canopy store.
       readHint: () => Promise.resolve(null),
       readRemoteHead: async () =>
-        (await read('remote-head', path, invocation)).match(
-          /^ref: refs\/heads\/([^\t\r\n]+)\tHEAD\r?$/m,
-        )?.[1] ?? null,
+        (
+          await git.read(
+            { kind: 'remote-head', ...(silent && { silent: true }) },
+            path,
+            invocation,
+          )
+        ).match(/^ref: refs\/heads\/([^\t\r\n]+)\tHEAD\r?$/m)?.[1] ?? null,
       readLocalOriginHead: async (): Promise<string | null> => {
         try {
           const ref = await git.read({ kind: 'origin-head' }, path, invocation);
@@ -663,7 +935,11 @@ export function createRecordedWorkerGitHosts(
         readBranchRefs: () =>
           git.read({ kind: 'branch-refs' }, checkout.path, invocation),
         readWorktreeList: () => readRecordedWorktreeList(checkout, invocation),
-        defaultBranchFacts: defaultBranchFacts(checkout.path, invocation),
+        defaultBranchFacts: defaultBranchFacts(
+          checkout.path,
+          invocation,
+          options.os === 'win32',
+        ),
         readHeadUnborn: async () =>
           (
             await readGitHeadState(checkout.path, {
@@ -675,6 +951,7 @@ export function createRecordedWorkerGitHosts(
       };
     },
     now: () => now().getTime(),
+    remoteDefaultEffect: options.remoteDefaultEffect,
   };
 
   const writes = options.writes ?? UNAVAILABLE_WRITES;
@@ -1000,10 +1277,19 @@ export function createRecordedWorkerGitHosts(
 
   const worktreeWrite: WorkerGitWorktreeWriteHost = {
     authorityId,
+    // CAN-9221: worktree create's revision 2 modes.
+    servesAddRevision: true,
     resolve: async (scope, context, operation) => {
       const record = await readWorkspace(scope);
       if (operation === 'remove' && scope.worktreeId !== undefined)
         await readWorktree(record, scope.worktreeId);
+      // CAN-9221: an add's checkout is named by its recorded (reserved) row,
+      // never by the bare worktree id; with no row it is refused before Git.
+      const added =
+        operation === 'add' && scope.worktreeId !== undefined
+          ? await readWorktree(record, scope.worktreeId)
+          : undefined;
+      const addHome = added?.home;
       const configured = recordedRepository(record, scope);
       const invocation = invocationOf(context);
       // Mutations (including their prerequisite reads) finish once admitted.
@@ -1011,19 +1297,30 @@ export function createRecordedWorkerGitHosts(
         ...invocation,
         signal: new AbortController().signal,
       };
-      const repository = await referenceRoot(
-        configured,
-        record,
-        mutationInvocation,
-      );
+      // CAN-9221: a reference add runs where the desktop's does.
+      const member =
+        scope.repoId !== undefined && scope.repoId !== WORKSPACE_ROOT_REPO_ID;
+      const repository = await (
+        operation === 'add' && !member ? addReferenceRoot : referenceRoot
+      )(configured, record, mutationInvocation);
       const commands = writeCommands(repository, mutationInvocation);
       const target =
         scope.worktreeId === undefined
           ? undefined
           : join(
-              record.base,
-              'worktrees',
+              record.checkoutsRoot,
               worktreeCheckoutName(record.workspaceId, scope.worktreeId),
+              ...(scope.repoId !== undefined &&
+              scope.repoId !== WORKSPACE_ROOT_REPO_ID
+                ? ['repos', scope.repoId]
+                : []),
+            );
+      // CAN-9221: an add's checkout lies under its recorded row's folder.
+      const addTarget =
+        addHome === undefined
+          ? undefined
+          : join(
+              addHome,
               ...(scope.repoId !== undefined &&
               scope.repoId !== WORKSPACE_ROOT_REPO_ID
                 ? ['repos', scope.repoId]
@@ -1033,49 +1330,168 @@ export function createRecordedWorkerGitHosts(
         if (!target) throw unresolved();
         return target;
       };
+      const requireAddTarget = (): string => {
+        if (!addTarget) throw unresolved();
+        return addTarget;
+      };
+      const fetch = async (): Promise<void> => {
+        try {
+          await commands.succeeded({
+            kind: 'fetch-origin',
+            prune: false,
+          });
+        } catch (error) {
+          if (error instanceof GitBranchWriteInterrupted) throw error;
+          // CAN-9905: a sign-in the user was asked for and that failed (or
+          // was declined) fails the add with its typed `authFailed` details,
+          // instead of adding from a stale base.
+          if (
+            requestsGitCredentialSignIn(mutationInvocation.environment) &&
+            error instanceof GitRepositoryWriteError &&
+            error.details?.gitFailure === 'authFailed'
+          )
+            throw gitWriteOperationError(error);
+        }
+      };
+      const localBranchExists = (branch: string): Promise<boolean> =>
+        commands.probe({ kind: 'local-branch', branch });
+      const availableBranchName = (name: string): Promise<string> =>
+        selectAvailableGitBranchName(
+          branchWritePort(
+            { path: repository, recorded: [repository] },
+            mutationInvocation,
+          ),
+          name,
+        );
+      const worktreeAdd = async (
+        branch: string,
+        startPoint: string | null,
+        create: boolean,
+        options: {
+          readonly track?: boolean;
+          readonly noGuessRemote?: boolean;
+        } = {},
+      ): Promise<void> => {
+        await commands.succeeded({
+          kind: 'worktree-add',
+          path: requireAddTarget(),
+          branch,
+          startPoint,
+          create,
+          ...options,
+        });
+      };
+      const refTip = async (ref: string): Promise<string | undefined> => {
+        const branch = catalogBranchOf(ref);
+        if (branch === null) throw invalid('The tracking ref is not a branch.');
+        const { exitCode, stdout } = await commands.run({
+          kind: 'catalog-branch-tip',
+          ...branch,
+        });
+        if (exitCode === 0) return firstLine(stdout);
+        if (exitCode !== 128) throw new GitRepositoryWriteError('exit_status');
+        return undefined;
+      };
       return {
-        add: (branch) =>
-          addGitWorktree(
-            {
-              fetch: async () => {
-                try {
-                  await commands.succeeded({
-                    kind: 'fetch-origin',
-                    prune: false,
-                  });
-                } catch (error) {
-                  if (error instanceof GitBranchWriteInterrupted) throw error;
-                }
+        ...(added !== undefined && {
+          checkoutName: worktreeCheckoutNameOfRow(added.row),
+        }),
+        add: (branch, _backgroundPriority, mode) => {
+          if (mode === undefined)
+            return addGitWorktree(
+              {
+                fetch,
+                defaultBranch: async () =>
+                  (
+                    await selectGitDefaultBranch(
+                      defaultBranchFacts(repository, mutationInvocation),
+                      { now: now().getTime() },
+                    )
+                  ).defaultBranch,
+                localBranchExists,
+                availableBranchName,
+                add: (name, startPoint, create) =>
+                  worktreeAdd(name, startPoint, create),
               },
-              defaultBranch: async () =>
-                (
-                  await selectGitDefaultBranch(
-                    defaultBranchFacts(repository, mutationInvocation),
-                    { now: now().getTime() },
-                  )
-                ).defaultBranch,
-              localBranchExists: (branch) =>
-                commands.probe({ kind: 'local-branch', branch }),
-              availableBranchName: (name) =>
-                selectAvailableGitBranchName(
-                  branchWritePort(
-                    { path: repository, recorded: [repository] },
+              branch,
+            );
+          if (
+            mode.kind === 'startPoint' &&
+            mode.trackingRef !== undefined &&
+            catalogBranchOf(mode.trackingRef) === null
+          )
+            throw invalid('The tracking ref is not a branch.');
+          return addGitWorktreeWithMode(
+            {
+              fetch,
+              localBranchExists,
+              remoteBranchExists: (name) =>
+                commands.probe({ kind: 'remote-branch', branch: name }),
+              availableBranchName,
+              refTip,
+              readTargetHeadRef: async () => {
+                const { exitCode, stdout } = await writeCommands(
+                  requireAddTarget(),
+                  mutationInvocation,
+                ).run({ kind: 'symbolic-head' });
+                if (exitCode === 1) return null;
+                if (exitCode !== 0)
+                  throw new GitRepositoryWriteError('exit_status');
+                return stdout.replace(/\r?\n$/, '');
+              },
+              readTrackingConfig: async () => {
+                const { exitCode, stdout } = await commands.run({
+                  kind: 'branch-tracking-config',
+                });
+                if (exitCode === 1) return '';
+                if (exitCode !== 0)
+                  throw new GitRepositoryWriteError('exit_status');
+                return stdout;
+              },
+              targetExists: async () => {
+                const path = requireAddTarget();
+                const listed = parseGitWorktreeListPorcelain(
+                  await git.read(
+                    { kind: 'worktree-list' },
+                    repository,
                     mutationInvocation,
                   ),
-                  name,
-                ),
-              add: async (branch, startPoint, create) => {
+                );
+                const real = await files.realpath(path).catch(() => path);
+                let registered = false;
+                for (const entry of listed)
+                  if (
+                    (await files
+                      .realpath(entry.worktreePath)
+                      .catch(() => entry.worktreePath)) === real
+                  )
+                    registered = true;
+                if (!registered) return false;
+                try {
+                  await files.stat(join(path, '.git'));
+                  return true;
+                } catch (error) {
+                  if (
+                    typeof error === 'object' &&
+                    error !== null &&
+                    Reflect.get(error, 'code') === 'ENOENT'
+                  )
+                    return false;
+                  throw error;
+                }
+              },
+              add: worktreeAdd,
+              removeTarget: async () => {
                 await commands.succeeded({
-                  kind: 'worktree-add',
-                  path: requireTarget(),
-                  branch,
-                  startPoint,
-                  create,
+                  kind: 'worktree-remove',
+                  path: requireAddTarget(),
                 });
               },
             },
             branch,
-          ),
+            mode,
+          );
+        },
         remove: async () => {
           await commands.succeeded({
             kind: 'worktree-remove',
@@ -1207,8 +1623,7 @@ export function createRecordedWorkerGitHosts(
         record,
         worktreeId: scope.worktreeId,
         worktreePath: join(
-          record.base,
-          'worktrees',
+          record.checkoutsRoot,
           worktreeCheckoutName(record.workspaceId, scope.worktreeId),
         ),
       };
@@ -1218,6 +1633,22 @@ export function createRecordedWorkerGitHosts(
   };
 
   const mode = getGitExecutableDetectionMode(options.os, options.arch);
+  /**
+   * The status message for an issue (CAN-9905): the daemon keeps no
+   * per-candidate failure text. The Linux not-found text is the desktop's own.
+   */
+  function describeIssue(issue: WorkerGitExecutableIssue): string {
+    switch (issue) {
+      case 'selected-unusable':
+        return 'Selected Git executable cannot be used. Choose another Git executable or fix this one, then recheck.';
+      case 'candidate-unusable':
+        return 'Git was found but cannot be used. Fix or reinstall Git, then recheck.';
+      case 'not-found':
+        return mode === 'linux'
+          ? `Git was not found on the login PATH or at ${LINUX_SYSTEM_GIT_PATH}. Install Git with your package manager, then recheck.`
+          : 'Git was not found. Install Git, then recheck.';
+    }
+  }
   function sourceOf(
     facts: Extract<GitExecutableSelectionFacts, { ready: true }>,
   ): WorkerGitExecutableSource {
@@ -1266,6 +1697,7 @@ export function createRecordedWorkerGitHosts(
             ready: true,
             version: facts.version,
             source: sourceOf(facts),
+            path: facts.path ?? null,
           },
           issue: null,
         };
@@ -1276,30 +1708,20 @@ export function createRecordedWorkerGitHosts(
         facts.code !== 'selection_rejected'
       )
         throw new GitRepositoryReadError(facts.code);
+      const issue = issueOf(facts);
       return {
-        status: { ...status, ready: false, version: null, source: 'not-found' },
-        issue: issueOf(facts),
+        status: {
+          ...status,
+          ready: false,
+          version: null,
+          source: 'not-found',
+          path: null,
+          error: describeIssue(issue),
+        },
+        issue,
       };
     },
   };
-
-  // desktop `resolveDiffRepository`, over the records: the worktree must be
-  // listed, and a member is a directory under its `repos/`. The checkout the
-  // read-only diff and fact reads share (CAN-6803).
-  async function readCheckoutPath(
-    scope: CanopyWorkspaceScope,
-    repoId: string,
-  ): Promise<string | null> {
-    if (scope.worktreeId === undefined)
-      throw invalid('The worktree id is invalid.');
-    const record = await readWorkspace(scope);
-    const { home } = await readWorktree(record, scope.worktreeId);
-    if (repoId === WORKSPACE_ROOT_REPO_ID) return home;
-    if (record.type !== 'multi-repo' || !safeId(repoId)) return null;
-    const path = join(home, 'repos', repoId);
-    const entry = await files.lstat(path).catch(() => null);
-    return entry?.isDirectory() === true ? path : null;
-  }
 
   const diff: WorkerGitDiffHost<string> = {
     authorityId,
@@ -1381,6 +1803,17 @@ export function createRecordedWorkerGitHosts(
     },
   };
 
+  async function repositoryKey(
+    scope: WorkerGitRecordedRepositoryScope,
+  ): Promise<string> {
+    const location = recordedRepository(await readWorkspace(scope), scope);
+    try {
+      return await gitCommonDirKey(location, files);
+    } catch {
+      throw unresolved();
+    }
+  }
+
   const syncWrite = createRecordedWorkerGitSyncHost({
     authorityId,
     resolveCheckout: (scope, context) => writeCheckout(scope, context, 'own'),
@@ -1390,7 +1823,10 @@ export function createRecordedWorkerGitHosts(
 
   const facts: WorkerGitFactsHost<RecordedGitRepository> = {
     authorityId,
-    servesFacts: options.os === 'darwin' || options.os === 'linux',
+    servesFacts:
+      options.os === 'darwin' ||
+      options.os === 'linux' ||
+      options.os === 'win32',
     resolveRepository: async (scope, context) => {
       if (scope.worktreeId !== undefined) {
         const path = await readCheckoutPath(
@@ -1414,8 +1850,599 @@ export function createRecordedWorkerGitHosts(
       git.read(command, checkout.path, invocationOf(context)),
   };
 
+  const actionCancellation =
+    options.actionCancellation ?? createDaemonGitActionCancellationRegistry();
+
+  function parseLsRemoteHeadBranch(stdout: string): string | null {
+    for (const line of stdout.split(/\r?\n/)) {
+      const match = /^ref:\s+refs\/heads\/([^\t\r\n]+)\tHEAD$/.exec(
+        line.trim(),
+      );
+      if (match?.[1]) {
+        const parsed = parseGitBranchName(match[1]);
+        if (parsed !== null) return parsed;
+      }
+    }
+    return null;
+  }
+
+  async function unlinkConfinedUntrackedFile(
+    checkoutPath: string,
+    filePath: string,
+  ): Promise<void> {
+    // Windows: `C:name` is drive-relative and `name:stream` an NTFS stream.
+    if (sep === '\\' && filePath.includes(':')) {
+      throw new GitCheckoutWriteRefusal(
+        'invalid_argument',
+        'worker.git.checkoutWrite.invalidPath',
+        'File path is not a plain checkout path.',
+      );
+    }
+    const rootReal = await files.realpath(checkoutPath);
+    const rootPrefix = rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`;
+    const candidate = resolve(checkoutPath, filePath);
+    const parentReal = await files
+      .realpath(dirname(candidate))
+      .catch(() => null);
+    if (
+      parentReal === null ||
+      (parentReal !== rootReal && !parentReal.startsWith(rootPrefix))
+    ) {
+      throw new GitCheckoutWriteRefusal(
+        'invalid_argument',
+        'worker.git.checkoutWrite.invalidPath',
+        'File path escapes the checkout root.',
+      );
+    }
+    const targetName = basename(candidate);
+    const relativeParentSegments =
+      parentReal === rootReal
+        ? []
+        : parentReal.slice(rootPrefix.length).split(sep);
+    const isGitMetadataSegment = (segment: string): boolean =>
+      /^\.git[.\s]*$/i.test(segment) || /^git~\d+$/i.test(segment);
+    if (
+      isGitMetadataSegment(targetName) ||
+      relativeParentSegments.some(isGitMetadataSegment)
+    ) {
+      throw new GitCheckoutWriteRefusal(
+        'invalid_argument',
+        'worker.git.checkoutWrite.invalidPath',
+        'File path resolves inside .git metadata.',
+      );
+    }
+    const target = join(parentReal, targetName);
+    const info = await files.lstat(target).catch(() => null);
+    if (info === null) return;
+    if (info.isDirectory()) {
+      throw new GitCheckoutWriteRefusal(
+        'failed_precondition',
+        'worker.git.checkoutWrite.invalidPath',
+        'Cannot revert a directory as an untracked file.',
+      );
+    }
+    const parentConfirm = await files
+      .realpath(dirname(candidate))
+      .catch(() => null);
+    if (parentConfirm !== parentReal) {
+      throw new GitCheckoutWriteRefusal(
+        'invalid_argument',
+        'worker.git.checkoutWrite.invalidPath',
+        'File path changed while resolving confinement.',
+      );
+    }
+    // eslint-disable-next-line admitted-writers/no-unadmitted-write -- target is confined inside the worktree checkout root (never worktree-data/code-review.json); remove when review host moves out of recorded-worker-git-hosts.
+    await files.unlink(target);
+  }
+
+  const checkoutWrite: WorkerGitCheckoutWriteHost<
+    RecordedGitCheckoutTarget,
+    RecordedGitRepository
+  > = {
+    authorityId,
+    resolveCheckout: async (scope, context) => {
+      const record = await readWorkspace(scope);
+      const { row } = await readWorktree(record, scope.worktreeId);
+      const checkout = await recordedCheckout(record, scope, 'own');
+      if (
+        checkout.member === true &&
+        (await isInsideAnotherCheckout(checkout.path, invocationOf(context)))
+      )
+        throw unresolved();
+      return {
+        ...checkout,
+        workspaceId: scope.workspaceId,
+        storageKey: worktreeStorageKeyOfRow(row),
+      };
+    },
+    checkoutPort: (checkout, context) => {
+      const invocation = invocationOf(context);
+      const commands = writeCommands(checkout.path, invocation);
+      return {
+        revertFile: async ({ filePath, status, previousPath }) => {
+          if (invocation.signal.aborted)
+            throw new GitBranchWriteInterrupted('cancelled', CANCELLED_MESSAGE);
+          switch (status) {
+            case 'untracked':
+              await unlinkConfinedUntrackedFile(checkout.path, filePath);
+              return;
+            case 'added':
+            case 'copied':
+              await commands.unlessCancelled({
+                kind: 'remove-paths',
+                paths: [filePath],
+              });
+              return;
+            case 'renamed': {
+              if (!previousPath) {
+                throw new GitCheckoutWriteRefusal(
+                  'invalid_argument',
+                  'worker.git.checkoutWrite.invalidPath',
+                  'previousPath is required for renamed files.',
+                );
+              }
+              await commands.unlessCancelled({
+                kind: 'restore-from-head',
+                paths: [filePath, previousPath],
+              });
+              return;
+            }
+            case 'modified':
+            case 'deleted':
+            case 'type-changed':
+            case 'unmerged':
+              await commands.unlessCancelled({
+                kind: 'restore-from-head',
+                paths: [filePath],
+              });
+              return;
+          }
+        },
+        restoreSnapshot: async ({ treeSha, headCommitSha }) => {
+          if (invocation.signal.aborted)
+            throw new GitBranchWriteInterrupted('cancelled', CANCELLED_MESSAGE);
+          // Once the first destructive step begins, run the remaining steps
+          // uninterrupted so a late cancel never leaves HEAD deleted or the
+          // checkout half-restored.
+          if (headCommitSha !== undefined) {
+            await commands.succeeded({
+              kind: 'reset-hard',
+              ref: headCommitSha,
+              disableHooks: true,
+            });
+          } else {
+            const headExists = await commands.probe({ kind: 'head-sha' });
+            if (headExists) {
+              await commands.succeeded({
+                kind: 'delete-head-ref',
+                disableHooks: true,
+              });
+            }
+            await commands.succeeded({
+              kind: 'read-tree-empty',
+              disableHooks: true,
+            });
+          }
+          await commands.succeeded({
+            kind: 'read-tree-reset',
+            treeSha,
+            disableHooks: true,
+          });
+          await commands.succeeded({
+            kind: 'clean-fd',
+            disableHooks: true,
+          });
+        },
+        persistTurnRef: async ({ treeSha, pairStartTrees }) => {
+          await commands.unlessCancelled({
+            kind: 'update-turn-ref',
+            namespace: 'trees',
+            workspaceId: checkout.workspaceId,
+            storageKey: checkout.storageKey,
+            refSuffix: treeSha,
+            treeSha,
+          });
+          for (const startTree of pairStartTrees ?? []) {
+            if (invocation.signal.aborted)
+              throw new GitBranchWriteInterrupted(
+                'cancelled',
+                CANCELLED_MESSAGE,
+              );
+            await commands
+              .run({
+                kind: 'update-turn-ref',
+                namespace: 'pairs',
+                workspaceId: checkout.workspaceId,
+                storageKey: checkout.storageKey,
+                refSuffix: `${startTree}-${treeSha}`,
+                treeSha,
+              })
+              .catch(() => undefined);
+          }
+        },
+        reset: async ({ ref, disableHooks }) => {
+          await commands.unlessCancelled({
+            kind: 'reset-hard',
+            ref,
+            ...(disableHooks !== undefined ? { disableHooks } : {}),
+          });
+        },
+        clean: async ({ disableHooks }) => {
+          await commands.unlessCancelled({
+            kind: 'clean-fd',
+            ...(disableHooks !== undefined ? { disableHooks } : {}),
+          });
+        },
+        restorePaths: async ({ ref, paths }) => {
+          await commands.unlessCancelled({
+            kind: 'checkout-paths-from-ref',
+            ref,
+            paths,
+          });
+        },
+        removePaths: async ({ paths }) => {
+          await commands.unlessCancelled({
+            kind: 'remove-paths',
+            paths,
+          });
+        },
+        applyPatch: async ({ patch, mode, unidiffZero }) => {
+          if (invocation.signal.aborted)
+            throw new GitBranchWriteInterrupted('cancelled', CANCELLED_MESSAGE);
+          const output = await commands.run({
+            kind: 'apply-patch',
+            patch,
+            mode,
+            ...(unidiffZero !== undefined ? { unidiffZero } : {}),
+          });
+          if (output.exitCode === 0) {
+            return { appliedWithConflicts: false };
+          }
+          if (mode === 'three-way') {
+            const unmerged = await commands.run({ kind: 'unmerged-files' });
+            if (unmerged.exitCode === 0 && unmerged.stdout.trim().length > 0) {
+              return { appliedWithConflicts: true };
+            }
+          }
+          throw new GitCheckoutWriteRefusal(
+            'failed_precondition',
+            'worker.git.checkoutWrite.patchRejected',
+            mode === 'index'
+              ? 'The patch could not be applied to the index.'
+              : 'The patch could not be applied.',
+            gitWriteExitError(output),
+          );
+        },
+      };
+    },
+    resolveReferenceRepository: async (scope, context) => {
+      const record = await readWorkspace(scope);
+      const location = recordedRepository(record, scope);
+      const path = await referenceRoot(location, record, invocationOf(context));
+      return { path, recorded: [path] };
+    },
+    remoteAttachPort: (repository, context) => {
+      const invocation = invocationOf(context);
+      const commands = writeCommands(repository.path, invocation);
+      return {
+        attachRemote: async (remoteUrl) => {
+          if (invocation.signal.aborted)
+            throw new GitBranchWriteInterrupted('cancelled', CANCELLED_MESSAGE);
+          const hasOrigin = await commands.probe({
+            kind: 'remote-get-origin-url',
+          });
+          if (hasOrigin) {
+            throw new GitCheckoutWriteRefusal(
+              'failed_precondition',
+              'worker.git.checkoutWrite.remoteAlreadyExists',
+              'Repository already has an origin remote.',
+            );
+          }
+          await commands.unlessCancelled({
+            kind: 'remote-add-origin',
+            remoteUrl,
+          });
+          let pullCompleted = false;
+          try {
+            await commands.unlessCancelled({
+              kind: 'fetch-origin',
+              prune: false,
+            });
+            let defaultBranch: string | null = null;
+            const symbolic = await commands.run({
+              kind: 'remote-symbolic-head',
+            });
+            if (symbolic.exitCode === 0) {
+              const stripped = symbolic.stdout
+                .trim()
+                .replace(/^refs\/remotes\/origin\//, '');
+              defaultBranch = parseGitBranchName(stripped);
+            }
+            if (defaultBranch === null) {
+              const lsRemote = await commands.run({
+                kind: 'ls-remote-symref-head',
+              });
+              if (lsRemote.exitCode === 0) {
+                defaultBranch = parseLsRemoteHeadBranch(lsRemote.stdout);
+              }
+            }
+            if (defaultBranch === null) {
+              for (const name of ['main', 'master', 'develop']) {
+                const candidate = parseGitBranchName(name);
+                if (!candidate) continue;
+                const exists = await commands.probe({
+                  kind: 'remote-branch',
+                  branch: candidate,
+                });
+                if (exists) {
+                  defaultBranch = candidate;
+                  break;
+                }
+              }
+            }
+            const currentBranchOut = await commands.run({
+              kind: 'current-branch',
+            });
+            const currentBranch =
+              currentBranchOut.exitCode === 0
+                ? currentBranchOut.stdout.trim()
+                : '';
+            const countOut = await commands.run({
+              kind: 'rev-list-head-count',
+            });
+            const commitCount =
+              countOut.exitCode === 0
+                ? Number.parseInt(countOut.stdout.trim(), 10) || 0
+                : 0;
+            if (defaultBranch !== null) {
+              const strategy = commitCount <= 1 ? 'theirs' : 'ours';
+              await commands.unlessCancelled({
+                kind: 'pull-origin-allow-unrelated',
+                branch: defaultBranch,
+                strategy,
+              });
+              pullCompleted = true;
+              await commands
+                .run({
+                  kind: 'push-origin-upstream',
+                  ...(currentBranch === defaultBranch
+                    ? {}
+                    : { targetBranch: defaultBranch }),
+                })
+                .catch(() => undefined);
+              return;
+            }
+            pullCompleted = true;
+            await commands
+              .run({ kind: 'push-origin-upstream' })
+              .catch(() => undefined);
+          } catch (error) {
+            if (!pullCompleted) {
+              await commands
+                .run({ kind: 'merge-abort' })
+                .catch(() => undefined);
+              await commands
+                .run({ kind: 'remote-remove-origin' })
+                .catch(() => undefined);
+            }
+            throw error;
+          }
+        },
+      };
+    },
+    cancelAction: ({ scope, operationId }, context) =>
+      Promise.resolve(
+        actionCancellation.cancel({
+          workspaceId: scope.workspaceId,
+          worktreeId: scope.worktreeId,
+          operationId,
+          principal:
+            context.caller.dispatchTagPrincipal ?? context.caller.principalId,
+        }),
+      ),
+  };
+
+  const review: RecordedReviewHost = {
+    resolve: async (scope, context) => {
+      const record = await readWorkspace(scope);
+      // A cowork workspace and an unlisted worktree are refused here.
+      const { home, row } = await readWorktree(record, scope.worktreeId);
+      const storageKey = worktreeStorageKeyOfRow(row);
+      if (!isValidId(storageKey)) throw unresolved();
+      const statePath = join(
+        record.base,
+        'worktree-data',
+        storageKey,
+        'code-review.json',
+      );
+      if (record.type !== 'multi-repo')
+        return {
+          statePath,
+          repos: [
+            {
+              repoId: SINGLE_REPO_REVIEW_ID,
+              repoPath: home,
+              trackedBaseBranch: trackedBase(row.trackedBaseBranch),
+            },
+          ],
+        };
+      const perRepo: unknown = row.trackedRepoBaseBranches;
+      const entries = await healthSources(
+        { record, worktreeId: scope.worktreeId, worktreePath: home },
+        invocationOf(context),
+      ).listRepositoryEntries();
+      return {
+        statePath,
+        repos: entries.map(({ repoId, repoPath }) => ({
+          repoId,
+          repoPath,
+          // Own entries only, as main's Object.entries read.
+          trackedBaseBranch: trackedBase(
+            typeof perRepo === 'object' &&
+              perRepo !== null &&
+              Object.prototype.hasOwnProperty.call(perRepo, repoId)
+              ? Reflect.get(perRepo, repoId)
+              : undefined,
+          ),
+        })),
+      };
+    },
+    fingerprintReader: (context) =>
+      daemonReviewFingerprintReader(git, invocationOf(context)),
+  };
+
+  async function resolveActivityDiffRepoPath(
+    workspaceId: string,
+    worktreeId: string,
+    repoId: string | undefined,
+  ): Promise<string> {
+    let record: RecordedGitWorkspace;
+    let loaded: Awaited<ReturnType<typeof readWorktree>>;
+    try {
+      record = await readWorkspace({ workspaceId, worktreeId });
+      loaded = await readWorktree(record, worktreeId);
+    } catch (error) {
+      if (error instanceof WorkerGitScopeError) {
+        throw new CanopyOperationError(
+          {
+            kind: 'capability_unavailable',
+            message:
+              'Worktree checkout root is unavailable for daemon diff read.',
+            retry: { kind: 'never' },
+          },
+          error,
+        );
+      }
+      throw error;
+    }
+    const { home } = loaded;
+    const rootReal = await files.realpath(home).catch(() => null);
+    if (!rootReal) {
+      throw new CanopyOperationError({
+        kind: 'capability_unavailable',
+        message: 'Worktree checkout root does not exist on disk.',
+        retry: { kind: 'never' },
+      });
+    }
+    if (repoId === undefined || repoId === WORKSPACE_ROOT_REPO_ID) {
+      return rootReal;
+    }
+    if (record.type !== 'multi-repo' || !safeId(repoId)) {
+      throw new CanopyOperationError({
+        kind: 'invalid_argument',
+        message: 'Invalid repoId',
+        retry: { kind: 'never' },
+      });
+    }
+    const member = record.repos.find(({ id }) => id === repoId);
+    if (!member) {
+      throw new CanopyOperationError({
+        kind: 'invalid_argument',
+        message: 'Invalid repoId',
+        retry: { kind: 'never' },
+      });
+    }
+    // Electron's `resolveContainedRepoPath` reads `repos/<repoId>`, and its
+    // secret check names that folder: never a recorded or shared folder of
+    // another member, so the bytes returned are the bytes it checks.
+    const candidate = join(rootReal, 'repos', member.id);
+    const repoReal = await files.realpath(candidate).catch(() => null);
+    if (!repoReal) {
+      throw new CanopyOperationError({
+        kind: 'invalid_argument',
+        message: 'Invalid repoId',
+        retry: { kind: 'never' },
+      });
+    }
+    const normRoot = options.os === 'win32' ? rootReal.toLowerCase() : rootReal;
+    const normRepo = options.os === 'win32' ? repoReal.toLowerCase() : repoReal;
+    const prefix = normRoot.endsWith(sep) ? normRoot : `${normRoot}${sep}`;
+    if (!normRepo.startsWith(prefix)) {
+      throw new CanopyOperationError({
+        kind: 'invalid_argument',
+        message: 'Invalid repoId',
+        retry: { kind: 'never' },
+      });
+    }
+    return repoReal;
+  }
+
+  // The activity handler imports nothing from this package: unsafe paths
+  // are refused here, before the checkout resolves (CAN-9912).
+  const checkActivityPath = (filePath: string): void => {
+    if (!isSafeActivityRelativePath(filePath))
+      throw new CanopyOperationError({
+        kind: 'invalid_argument',
+        message: 'Invalid filePath',
+        retry: { kind: 'never' },
+      });
+  };
+  const activityFileDiff: RecordedActivityFileDiffHost = {
+    getFileDiff: async (
+      { workspaceId, worktreeId, repoId, filePath, source, baseBranch },
+      context,
+    ) => {
+      checkActivityPath(filePath);
+      const repoPath = await resolveActivityDiffRepoPath(
+        workspaceId,
+        worktreeId,
+        repoId,
+      );
+      return readWorkerActivityFileDiff({
+        repoPath,
+        filePath,
+        source,
+        ...(baseBranch !== undefined ? { baseBranch } : {}),
+        host: {
+          git,
+          invocation: invocationOf(context),
+          os: options.os,
+          ...(options.windowsFs ? { windowsFs: options.windowsFs } : {}),
+        },
+      });
+    },
+    getTurnFileDiff: async (
+      { workspaceId, worktreeId, repoId, filePath, startTree, endTree },
+      context,
+    ) => {
+      checkActivityPath(filePath);
+      const repoPath = await resolveActivityDiffRepoPath(
+        workspaceId,
+        worktreeId,
+        repoId,
+      );
+      return readWorkerActivityTurnFileDiff({
+        repoPath,
+        filePath,
+        startTree,
+        endTree,
+        host: {
+          git,
+          invocation: invocationOf(context),
+          os: options.os,
+          ...(options.windowsFs ? { windowsFs: options.windowsFs } : {}),
+        },
+      });
+    },
+  };
+
   return {
     facts,
+    review,
+    repoShadow: createRecordedRepoShadowHost(options, {
+      files,
+      writes,
+      now,
+      readWorkspace,
+      readIndex,
+      recordedLocations,
+      recordedRepository,
+      linkedMainRoot,
+      defaultBranchFacts,
+      invocationOf,
+      unresolved,
+    }),
+    activityFileDiff,
     branchList,
     branchWrite,
     worktreeWrite,
@@ -1426,9 +2453,12 @@ export function createRecordedWorkerGitHosts(
       resolveCheckout: (scope, context) => writeCheckout(scope, context, 'own'),
     }),
     mergeWrite,
+    checkoutWrite,
+    actionCancellation,
     remote,
     worktreeHealth,
     executable,
     diff,
+    repositoryKey,
   };
 }

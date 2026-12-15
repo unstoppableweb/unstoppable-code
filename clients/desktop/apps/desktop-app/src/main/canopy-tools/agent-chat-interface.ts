@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { BRAND } from '@canopy/brand/current';
 import type { AppAdvisorAction } from '@canopy/desktop-shared/types';
-import { getSessionInterfaceToolRegistry } from '../agents/interface-tool-binding';
+import { getSessionInterfaceToolRegistry } from '@canopy/desktop-shared/node/agent/interface-tool-binding';
 import { routeRendererToolRequest } from '../ipc/app-advisor';
 
 /** The model-visible texts of the CAN-5830 interface guard (tests import them). */

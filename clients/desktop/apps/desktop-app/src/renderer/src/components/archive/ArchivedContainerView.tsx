@@ -45,7 +45,10 @@ import type {
   WorkspaceAttachmentItem,
 } from '@canopy/desktop-shared/types';
 import type { ExecutionSummary } from '@canopy/execution-engine/types/pipeline';
-import { toPipelineRunRowState } from '@/lib/pipelineRunRowState';
+import {
+  archivedRootRuns,
+  toPipelineRunRowState,
+} from '@/lib/pipelineRunRowState';
 import type { PipelineRunRowState } from '@/lib/pipelineRunRowState';
 import type { ChatTab } from '@/stores/chatStore';
 import type { CostScopeRef } from '@canopy/protocol/cost-view';
@@ -106,6 +109,7 @@ import { formatByteSize } from '@canopy/ui-shared/lib';
 import { formatDateOrEmpty } from '@/lib/format';
 import {
   HeaderActionButton,
+  ErrorBanner,
   Notice,
   PrBadgeTooltipContent,
   HoverCard,
@@ -484,6 +488,9 @@ export function ArchivedContainerView({
 
   // ----- Pipelines -----
   const [executions, setExecutions] = useState<ExecutionSummary[] | null>(null);
+  const [executionFailed, setExecutionFailed] = useState(false);
+  const [executionRetry, setExecutionRetry] = useState(0);
+  const [partialExecutions, setPartialExecutions] = useState(false);
   const [executionRowsById, setExecutionRowsById] = useState<
     Record<string, PipelineRunRowState>
   >({});
@@ -492,10 +499,15 @@ export function ArchivedContainerView({
       return;
     }
     let cancelled = false;
+    setExecutionFailed(false);
+    setPartialExecutions(false);
+    setExecutions(null);
+    setExecutionRowsById({});
     void window.api.archivedContainers
       .listExecutions({ projectId: workspaceId, containerId })
       .then((response) => {
         if (!cancelled) {
+          setPartialExecutions(Boolean(response.omitted?.length));
           setExecutions(response.executions);
           const rowsById: Record<string, PipelineRunRowState> = {};
           for (const [executionId, state] of Object.entries(
@@ -508,19 +520,15 @@ export function ArchivedContainerView({
       })
       .catch(() => {
         if (!cancelled) {
-          setExecutions([]);
-          setExecutionRowsById({});
+          setExecutionFailed(true);
         }
       });
     return (): void => {
       cancelled = true;
     };
-  }, [workspaceId, containerId, kind]);
+  }, [workspaceId, containerId, kind, executionRetry]);
   const topLevelExecutions = useMemo(
-    () =>
-      (executions ?? []).filter(
-        (execution) => execution.parent_execution_id === undefined,
-      ),
+    () => archivedRootRuns(executions ?? []),
     [executions],
   );
 
@@ -1321,11 +1329,20 @@ export function ArchivedContainerView({
         )
       ) : effectiveTab === 'pipelines' ? (
         <div className="min-h-0 flex-1 overflow-y-auto p-4">
-          {executions === null ? (
+          {partialExecutions && (
+            <Notice intent="attention">Some entries couldn't be loaded.</Notice>
+          )}
+          {executionFailed ? (
+            <ErrorBanner
+              error="Archived workflow runs are unavailable."
+              errorSource="archive.executions"
+              onRetry={() => setExecutionRetry((value) => value + 1)}
+            />
+          ) : executions === null ? (
             <DelayedLoadingPlaceholder slowNote="Still loading workflow runs…">
               <ArchivedExecutionListSkeleton />
             </DelayedLoadingPlaceholder>
-          ) : topLevelExecutions.length === 0 ? (
+          ) : topLevelExecutions.length === 0 && !partialExecutions ? (
             <div className="flex min-h-30 items-center justify-center text-s fg-secondary">
               No workflow runs were retained with this archive.
             </div>

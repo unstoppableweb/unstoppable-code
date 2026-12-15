@@ -28,12 +28,20 @@ export type GitHubWriteOperation = Extract<
   | 'core.pullRequest.create'
   | 'core.pullRequest.update'
   | 'core.pullRequest.merge'
+  | 'core.pullRequest.close'
+  | 'core.pullRequest.reopen'
+  | 'core.pullRequest.labels.replace'
+  | 'core.pullRequest.reviewers.request'
 >;
 
 const WRITE_OPERATIONS: ReadonlySet<string> = new Set<GitHubWriteOperation>([
   'core.pullRequest.create',
   'core.pullRequest.update',
   'core.pullRequest.merge',
+  'core.pullRequest.close',
+  'core.pullRequest.reopen',
+  'core.pullRequest.labels.replace',
+  'core.pullRequest.reviewers.request',
 ]);
 
 export function isGitHubWriteOperation(
@@ -84,6 +92,8 @@ export type DaemonGitHubReadBroker = GitHubBroker<GitHubDaemonClient>;
  */
 export type GitHubReadTransport = (request: {
   readonly audience: GitHubCredentialAudience;
+  /** Process-local credential identity to recheck at delivery. */
+  readonly githubCliScope?: string;
   /** With `path`, a write's call; both absent for a GraphQL query. */
   readonly method?: GitHubSendRequest['method'];
   readonly path?: string;
@@ -95,11 +105,15 @@ export interface DaemonGitHubBroker {
   /**
    * Runs one pull request read dispatch. Every GitHub request it starts is
    * authorized by its own `github-api` lease, whose audience names this
-   * operation and a key for this dispatch.
+   * operation and a key for this dispatch. `githubCliScope` identifies a
+   * dispatch only the `gh` sign-in serves (CAN-9912): it runs on its own
+   * broker, so its rate-limit pauses, quota and shared requests are never the
+   * stored token's, as each credential's are apart in Electron main.
    */
   dispatch<T>(
     operation: GitHubReadOperation,
     read: () => Promise<T>,
+    scope?: { readonly githubCliScope?: string },
   ): Promise<T>;
   /** The broker for the dispatch the caller runs in; throws outside one. */
   current(): DaemonGitHubReadBroker;
@@ -152,6 +166,22 @@ const SEND_ROUTES: Readonly<
     sendRoute('GET', `${REPOSITORY_PATH}/pulls/${NUMBER}`),
     sendRoute('PUT', `${REPOSITORY_PATH}/pulls/${NUMBER}/merge`),
     sendRoute('POST', '/graphql'),
+  ],
+  'core.pullRequest.close': [
+    sendRoute('GET', `${REPOSITORY_PATH}/pulls/${NUMBER}`),
+    sendRoute('PATCH', `${REPOSITORY_PATH}/pulls/${NUMBER}`),
+  ],
+  'core.pullRequest.reopen': [
+    sendRoute('GET', `${REPOSITORY_PATH}/pulls/${NUMBER}`),
+    sendRoute('PATCH', `${REPOSITORY_PATH}/pulls/${NUMBER}`),
+  ],
+  'core.pullRequest.labels.replace': [
+    sendRoute('GET', `${REPOSITORY_PATH}/pulls/${NUMBER}`),
+    sendRoute('PUT', `${REPOSITORY_PATH}/issues/${NUMBER}/labels`),
+  ],
+  'core.pullRequest.reviewers.request': [
+    sendRoute('GET', `${REPOSITORY_PATH}/pulls/${NUMBER}`),
+    sendRoute('POST', `${REPOSITORY_PATH}/pulls/${NUMBER}/requested_reviewers`),
   ],
 };
 
@@ -281,7 +311,11 @@ export function createDaemonGitHubBroker(options: {
 }): DaemonGitHubBroker {
   const audiences = new WeakMap<
     object,
-    { readonly operation: GitHubReadOperation; readonly key: string }
+    {
+      readonly operation: GitHubReadOperation;
+      readonly key: string;
+      readonly githubCliFallback?: true;
+    }
   >();
   // A dispatch's audience lives while the dispatch runs and while any read it
   // started is in flight: the read models share one in-flight read between
@@ -291,6 +325,7 @@ export function createDaemonGitHubBroker(options: {
   const release = (lease: object): void => {
     if (!running.has(lease) && !inFlight.get(lease)) audiences.delete(lease);
   };
+  const cliScopes = new WeakMap<object, string>();
   const dispatches = new AsyncLocalStorage<object>();
   const outside = (): GitHubBrokerError =>
     new GitHubBrokerError(
@@ -323,6 +358,7 @@ export function createDaemonGitHubBroker(options: {
       throw new GitHubBrokerCredentialResetError('credential_reset');
     const response = await options.transport({
       audience,
+      githubCliScope: cliScopes.get(attempt.lease),
       body: JSON.stringify({
         query: parameters.query,
         variables: parameters.variables ?? {},
@@ -376,25 +412,57 @@ export function createDaemonGitHubBroker(options: {
     return read;
   }
 
-  const broker = createGitHubBroker<GitHubDaemonClient>({
-    credentials: {
-      defaultLease,
-      verify: (lease) =>
-        audiences.has(lease) ? Promise.resolve() : Promise.reject(outside()),
-      scopeId: () => 'github-api',
-      isDefault: (lease) => lease === defaultLease,
-    },
-    client: {
-      create: (hooks): GitHubDaemonClient => ({
-        request: (route, parameters) => request(hooks, route, parameters),
-        send: (call) => send(hooks, call),
-      }),
-    },
-    invalidateTokenCache: () => undefined,
-    logMainProcessInfo: options.log,
-  });
+  // The scheduler pauses by resource. Give each gh credential its own
+  // scheduler, quota ledger and in-flight requests, separate from the PAT.
+  const brokerFor = (scope?: string): GitHubBroker<GitHubDaemonClient> =>
+    createGitHubBroker<GitHubDaemonClient>({
+      credentials: {
+        defaultLease,
+        verify: (lease) =>
+          audiences.has(lease) && cliScopes.get(lease) === scope
+            ? Promise.resolve()
+            : Promise.reject(outside()),
+        scopeId: () => (scope === undefined ? 'github-api' : 'github-cli'),
+        isDefault: (lease) => lease === defaultLease,
+      },
+      client: {
+        create: (hooks): GitHubDaemonClient => ({
+          request: (route, parameters) => request(hooks, route, parameters),
+          send: (call) => send(hooks, call),
+        }),
+      },
+      invalidateTokenCache: () => undefined,
+      logMainProcessInfo: options.log,
+    });
+  const storedBroker = brokerFor();
+  const cliBrokers = new Map<string, DaemonGitHubReadBroker>();
+  let stopped = false;
+  function shutdown(): void {
+    stopped = true;
+    storedBroker.shutdown();
+    for (const broker of cliBrokers.values()) broker.shutdown();
+    cliBrokers.clear();
+  }
+
+  function brokerForLease(lease: object): DaemonGitHubReadBroker {
+    const scope = cliScopes.get(lease);
+    if (scope === undefined || stopped) return storedBroker;
+    const broker = cliBrokers.get(scope) ?? brokerFor(scope);
+    cliBrokers.delete(scope);
+    cliBrokers.set(scope, broker);
+    // Retain pauses on switching back, but bound state across token rotations.
+    if (cliBrokers.size > 8) {
+      const oldest = cliBrokers.keys().next();
+      if (!oldest.done) {
+        cliBrokers.get(oldest.value)?.shutdown();
+        cliBrokers.delete(oldest.value);
+      }
+    }
+    return broker;
+  }
 
   function bound(lease: object): DaemonGitHubReadBroker {
+    const broker = brokerForLease(lease);
     return {
       getCredentialGeneration: () => broker.getCredentialGeneration(),
       execute<T>(
@@ -417,15 +485,29 @@ export function createDaemonGitHubBroker(options: {
       getQuotaDiagnostics: () => broker.getQuotaDiagnostics(),
       currentQuota: (resource?: GitHubRateLimitResource) =>
         broker.currentQuota(resource, lease),
-      resetCredentials: () => broker.resetCredentials(),
-      shutdown: () => broker.shutdown(),
+      resetCredentials: () => {
+        storedBroker.resetCredentials();
+        for (const cli of cliBrokers.values()) cli.resetCredentials();
+      },
+      shutdown,
     };
   }
 
   return {
-    async dispatch(operation, read) {
+    async dispatch(operation, read, scope) {
       const lease = Object.freeze({});
-      audiences.set(lease, Object.freeze({ operation, key: randomUUID() }));
+      if (scope?.githubCliScope !== undefined)
+        cliScopes.set(lease, scope.githubCliScope);
+      audiences.set(
+        lease,
+        Object.freeze({
+          operation,
+          key: randomUUID(),
+          ...(scope?.githubCliScope !== undefined && {
+            githubCliFallback: true as const,
+          }),
+        }),
+      );
       running.add(lease);
       try {
         return await dispatches.run(lease, read);
@@ -439,6 +521,6 @@ export function createDaemonGitHubBroker(options: {
       if (!lease || !running.has(lease)) throw outside();
       return bound(lease);
     },
-    shutdown: () => broker.shutdown(),
+    shutdown,
   };
 }

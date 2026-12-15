@@ -152,7 +152,7 @@ async function selectWorktree(electronApp) {
   const app = new CanopyAppDriver(window);
   await app.waitForShell({ timeout: 30_000 });
   await app.openMainPage();
-  await app.selectWorktree(WORKTREE_ID, { expandDefaultActivityRail: false });
+  await app.selectWorktree(WORKTREE_ID);
   await expect(window.getByTestId('panel-grid-root')).toBeVisible();
   return window;
 }

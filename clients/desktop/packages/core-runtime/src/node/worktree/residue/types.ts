@@ -42,6 +42,8 @@ export interface OwnerSnapshot {
   indexHasWorkspace: boolean;
   cowork: boolean;
   ignoredSlots: string[];
+  /** The directory, inside the workspace directory, its manifest names for checkouts. */
+  checkoutRoot: string;
 }
 export interface ScannedEntry {
   disk: DiskEntry;

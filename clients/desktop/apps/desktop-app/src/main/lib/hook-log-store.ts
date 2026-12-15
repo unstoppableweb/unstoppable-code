@@ -22,6 +22,22 @@ export { MAX_RETAINED_HOOK_RUNS_PER_HOOK } from '@canopy/core-runtime/node/initi
 export type PersistedHookRunFile = PersistedHookInvocation<HookDescriptor>;
 export type HookRunLogRef = HookInvocationRef<HookDescriptor>;
 
+const externalLiveRunCheckers = new Set<(runId: string) => boolean>();
+
+/**
+ * Registers a cross-host liveness predicate (for example daemon-hosted hook
+ * runs) so Electron's shared invocation history reader does not classify a
+ * run live in the daemon as cancelled.
+ */
+export function registerExternalLiveHookRunChecker(
+  checker: (runId: string) => boolean,
+): () => void {
+  externalLiveRunCheckers.add(checker);
+  return (): void => {
+    externalLiveRunCheckers.delete(checker);
+  };
+}
+
 const store = new HookInvocationStore<HookDescriptor>({
   invocationsDir: getHookInvocationsDir,
   files: {
@@ -29,7 +45,18 @@ const store = new HookInvocationStore<HookDescriptor>({
       writeFileAtomically(path, text, { encoding: 'utf8' }),
   },
   warn: (message, details): void => logMainProcessWarn(message, details),
+  isExternallyLive: (runId): boolean => {
+    for (const check of externalLiveRunCheckers) {
+      if (check(runId)) return true;
+    }
+    return false;
+  },
 });
+
+/** Run IDs currently executing inside Electron main's hook runner. */
+export function getLiveHookRunIds(): string[] {
+  return store.listLiveRunIds();
+}
 
 export function startHookRunLog(args: {
   projectId: string;

@@ -13,7 +13,7 @@ import { validateId } from '../lib/validation';
 import { sendToWebContents } from '../lib/web-contents-send';
 
 /**
- * The one owner of the managed Antigravity CLI install: status, install,
+ * The window adapter for the daemon's managed CLI install: status, install,
  * cancel and the progress event. All of them, with host support, are tunneled
  * under remote control, so a controller installs on this computer. The remote
  * bridge is a real hidden window whose main frame makes the calls, so it
@@ -52,6 +52,7 @@ async function install(
   const owner = event.sender;
   const { installAntigravityRuntime, releaseAntigravityRuntimeInstall } =
     await import('../antigravity/connection');
+  assertOwner(event);
   // A window that goes away cancels the install it started; one that only
   // joined it detaches, leaving the download to the window that started it.
   const stop = (): void => {

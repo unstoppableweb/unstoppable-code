@@ -57,6 +57,11 @@ import { CreditsNoticesSpecimen } from './componentsLabCredits';
 import { BotProposalCardSpecimen } from './componentsLabBotProposalCard';
 import { WorkCardSpecimen } from './componentsLabWorkCard';
 import { BotCreatorMarkSpecimen } from './componentsLabBotCreatorMark';
+import { BotDecisionLineSpecimen } from './componentsLabBotDecisionLine';
+import {
+  AccountSignInSpecimen,
+  AuthProviderButtonSpecimen,
+} from './componentsLabAccountSignIn';
 import { BotSilentTurnNoteSpecimen } from './componentsLabBotSilentTurnNote';
 import {
   BotContextProjectChipSpecimen,
@@ -471,6 +476,33 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     source: 'packages/ui-shared/src/components/bots/WorkCard.tsx',
     prs: [],
     View: WorkCardSpecimen,
+  },
+  {
+    id: 'bot-decision-line',
+    name: 'Bot Decided row',
+    group: 'Unified',
+    note: "The row for a decision a Bot made on its own: Override offered, overriding, overridden (undo and don't repeat), each problem line, no Override when the host cannot answer, and long text.",
+    source: 'packages/ui-shared/src/components/bots/BotDecisionLine.tsx',
+    prs: [13755],
+    View: BotDecisionLineSpecimen,
+  },
+  {
+    id: 'auth-provider-button',
+    name: 'Identity provider button',
+    group: 'Unified',
+    note: 'Google, GitHub and single sign-on buttons shared by the web login page, the invite lander and the desktop account screen, leading and centered, enabled and disabled.',
+    source: 'packages/ui-shared/src/components/AuthProviderButton.tsx',
+    prs: [],
+    View: AuthProviderButtonSpecimen,
+  },
+  {
+    id: 'account-sign-in',
+    name: 'Account screen',
+    group: 'Unified',
+    note: 'The in-app account screen: every server method, email only with sign-up closed, single sign-on only, no method, and disabled; its steps (browser wait, sign-up, reset, second factor) open from the controls.',
+    source: 'packages/ui-app/src/account-sign-in/AccountSignInPanel.tsx',
+    prs: [],
+    View: AccountSignInSpecimen,
   },
   {
     id: 'bot-creator-mark',

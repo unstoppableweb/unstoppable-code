@@ -1,5 +1,5 @@
+import { canopyCapabilityUnavailableError } from '@canopy/core-runtime/runtime/errors';
 import {
-  canopyCapabilityUnavailableError,
   type CanopyDispatcherHandlerMap,
   type CanopyDispatcherInstructionHandlerMap,
   type PlatformOperatingSystem,

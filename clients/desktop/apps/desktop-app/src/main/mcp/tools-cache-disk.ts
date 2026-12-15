@@ -1,8 +1,25 @@
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
+import { withW5ProcessFileLocks } from '@canopy/core-platform/w5-process-file-lock';
 import type { McpServerToolsCacheFile } from '@canopy/execution-engine/types/mcp-servers';
-import { getMcpServerToolsCacheFilePath } from '../lib/paths';
+import { getDataDir, getMcpServerToolsCacheFilePath } from '../lib/paths';
+
+/**
+ * Coordinates whole-file `tools-cache.json` read-modify-write publication
+ * across Electron and `apps/core-daemon` via the shared OS file lock.
+ */
+export async function withMcpToolsCacheLock<T>(
+  work: () => Promise<T>,
+): Promise<T> {
+  const dataRoot = getDataDir();
+  await mkdir(dataRoot, { recursive: true });
+  return withW5ProcessFileLocks(
+    [getMcpServerToolsCacheFilePath()],
+    { dataRoot, timeoutMs: 15_000 },
+    work,
+  );
+}
 
 /** Cache publication never writes server configs, the index, or removal evidence. */
 export async function writeMcpToolsCache(

@@ -27,6 +27,49 @@ const reservationContext = new AsyncLocalStorage<ReadonlyMap<string, Lease>>();
 const tails = new Map<string, Promise<void>>();
 const ranks = { index: 0, manifest: 1, list: 2 };
 
+/** A step that holds a manifest lock and must take no lock that orders before or with it. */
+interface LockFreeStep {
+  active: boolean;
+  readonly name: string;
+}
+const lockFreeStepContext = new AsyncLocalStorage<LockFreeStep>();
+
+/**
+ * Runs `work`, which its caller awaits while holding a manifest lock, so
+ * that taking the index or any manifest lock inside it, or any other lock
+ * that calls {@link assertNoW5LockFreeStep}, throws at once instead of
+ * waiting on the caller (CAN-7661). `name` says which step, for the error.
+ */
+export async function withinW5LockFreeStep<T>(
+  name: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  const step: LockFreeStep = { active: true, name };
+  try {
+    return await lockFreeStepContext.run(step, work);
+  } finally {
+    step.active = false;
+  }
+}
+
+/** Throws when called inside {@link withinW5LockFreeStep}. */
+export function assertNoW5LockFreeStep(lock: string): void {
+  const step = lockFreeStepContext.getStore();
+  if (step?.active)
+    throw new Error(`${lock} can't be taken while ${step.name}`);
+}
+
+/** A lock the caller doesn't hold yet: one that orders before lists may not wait in a lock-free step. */
+function assertMayWait(lock: W5RepositoryLock): void {
+  if (lock.kind !== 'list')
+    assertNoW5LockFreeStep(`The ${lock.kind} lock ${lock.path}`);
+}
+
+/** Work started now that its caller does not await: it may wait for locks. */
+export function outsideW5LockFreeStep<T>(work: () => T): T {
+  return lockFreeStepContext.exit(work);
+}
+
 function compare(a: W5RepositoryLock, b: W5RepositoryLock): number {
   return (
     ranks[a.kind] - ranks[b.kind] ||
@@ -164,6 +207,7 @@ export async function withW5RepositoryLock<T>(
             'W5 commit lock order must be index, manifests, then lists (paths sorted within each kind)',
           );
         scope.last = lock;
+        assertMayWait(lock);
         pending = acquire(lock);
         scope.pending.set(lock.path, pending);
       }
@@ -208,6 +252,7 @@ export async function withW5RepositoryLock<T>(
     );
     return run;
   }
+  assertMayWait(lock);
   const lease = await acquire(lock, options?.readOnly);
   const owned = new Map<string, Lease>(inherited);
   owned.set(lock.path, lease);
@@ -253,6 +298,7 @@ export async function withW5RepositoryLocks<T>(
         'W5 commit lock order must be index, manifests, then lists (paths sorted within each kind)',
       );
     }
+    assertMayWait(lock);
     const lease = await acquire(lock);
     const owned = new Map<string, Lease>(inherited);
     owned.set(lock.path, lease);

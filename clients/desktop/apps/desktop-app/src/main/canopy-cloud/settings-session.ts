@@ -987,12 +987,3 @@ export function installSettingsBridgeLifecycle(): () => void {
   lifecycleTeardown = teardown;
   return teardown;
 }
-
-/** Test seam: forget module state between cases. */
-export function resetSettingsBridgeForTests(): void {
-  lifecycleTeardown?.();
-  currentSession = null;
-  generationCounter = 0;
-  bridgePartitionSession = null;
-  partitionTeardown = Promise.resolve();
-}

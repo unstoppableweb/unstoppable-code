@@ -2,10 +2,12 @@ import { z } from 'zod';
 import {
   BOT_INSTRUCTIONS_MAX_LENGTH,
   BOT_PLACEMENT_MAX_PINS,
+  BOT_THEME_COLORS,
   BotDescriptionSchema,
-  BotGlyphSchema,
+  BotAgentGlyphSchema,
   BotNameSchema,
 } from '@canopy/protocol/canopy-core';
+import { BOT_ICON_NAMES, isWritableBotGlyph } from '@canopy/protocol/bot-glyph';
 import {
   projectsGetLastAgentResponseActionSchema,
   projectsGetLastUserMessageActionSchema,
@@ -141,6 +143,9 @@ const proposalProjectIdsSchema = z
 
 export { BOT_INSTRUCTIONS_MAX_LENGTH };
 
+/** CAN-9952: the most characters a new Bot's brief may hold. */
+export const BOT_PROPOSAL_BRIEF_MAX_LENGTH = 20_000;
+
 const instructionsTextSchema = z
   .string()
   .max(BOT_INSTRUCTIONS_MAX_LENGTH)
@@ -153,12 +158,23 @@ const instructionsTextSchema = z
 export const botProposalDraftSchema = z.strictObject({
   name: BotNameSchema,
   description: BotDescriptionSchema.nullable().optional(),
-  glyph: BotGlyphSchema.optional(),
+  glyph: BotAgentGlyphSchema.optional(),
   pins: proposalProjectIdsSchema.optional(),
   showInSidebar: z.boolean().optional(),
   pinnedToTop: z.boolean().optional(),
   /** Starting instructions, as the New Bot dialog's instructions field. */
   instructions: z.string().max(BOT_INSTRUCTIONS_MAX_LENGTH).optional(),
+  /**
+   * CAN-9952: the handoff prompt for the new Bot's first job. The card shows
+   * it, and once the person accepts it is sent as a message from the
+   * proposing chat to the Bot's Primary chat. Optional so proposals stored
+   * before it still parse; agents are told to always include it.
+   */
+  brief: z
+    .string()
+    .max(BOT_PROPOSAL_BRIEF_MAX_LENGTH)
+    .refine((text) => text.trim().length > 0, 'Text must not be blank.')
+    .optional(),
 });
 
 /**
@@ -202,20 +218,23 @@ const botProposalPinChangeSchema = z
     'A project is either added or removed, not both.',
   );
 
+const patchFieldsSchema = z.strictObject({
+  name: BotNameSchema.optional(),
+  description: BotDescriptionSchema.nullable().optional(),
+  glyph: BotAgentGlyphSchema.optional(),
+  pins: botProposalPinChangeSchema.optional(),
+  showInSidebar: z.boolean().optional(),
+  pinnedToTop: z.boolean().optional(),
+});
+const patchHasField = (patch: object): boolean =>
+  Object.values(patch).some((value) => value !== undefined);
+const PATCH_IS_EMPTY = 'A Bot patch names at least one field.';
+
 /** A proposed change to an existing Bot: at least one field. */
-export const botProposalPatchSchema = z
-  .strictObject({
-    name: BotNameSchema.optional(),
-    description: BotDescriptionSchema.nullable().optional(),
-    glyph: BotGlyphSchema.optional(),
-    pins: botProposalPinChangeSchema.optional(),
-    showInSidebar: z.boolean().optional(),
-    pinnedToTop: z.boolean().optional(),
-  })
-  .refine(
-    (patch) => Object.values(patch).some((value) => value !== undefined),
-    'A Bot patch names at least one field.',
-  );
+export const botProposalPatchSchema = patchFieldsSchema.refine(
+  patchHasField,
+  PATCH_IS_EMPTY,
+);
 
 /**
  * CAN-9816: a routine's wake check (its If Command) is at most this long,
@@ -235,18 +254,95 @@ export const botWakeCheckCommandSchema = z
 /** A routine ID as automation.list returns it. */
 export const botWakeCheckAutomationIdSchema = z.string().min(1).max(200);
 
+/**
+ * CAN-9971: how an agent writes an avatar. The action's notes and every
+ * refusal below say it in these words, built from the lists the schema
+ * checks; a refusal is fixed text, so it never repeats what was sent.
+ */
+export const BOT_GLYPH_FORMAT = {
+  glyph:
+    'glyph must be { kind: icon, name, color }, { kind: emoji, emoji, color } or { kind: default }, with no other fields.',
+  name: `glyph.name must be one of the icon names, such as ${BOT_ICON_NAMES.slice(0, 3).join(', ')}. SearchActions for bots.propose lists them all in its notes.`,
+  emoji: 'glyph.emoji must be a single emoji, such as \u{1F680}.',
+  color: `glyph.color must be { kind: theme, key } with key one of ${BOT_THEME_COLORS.join(', ')}, or { kind: custom, hex } with hex as # and six lowercase hex digits, such as #3366cc.`,
+} as const;
+const colorError = { error: BOT_GLYPH_FORMAT.color };
+const glyphError = { error: BOT_GLYPH_FORMAT.glyph };
+
+const newGlyphColorSchema = z.discriminatedUnion(
+  'kind',
+  [
+    z.strictObject(
+      {
+        kind: z.literal('theme'),
+        key: z.enum(BOT_THEME_COLORS, colorError),
+      },
+      colorError,
+    ),
+    z.strictObject(
+      {
+        kind: z.literal('custom'),
+        hex: z.string(colorError).regex(/^#[0-9a-f]{6}$/, colorError),
+      },
+      colorError,
+    ),
+  ],
+  colorError,
+);
+
+/**
+ * The avatar of a new proposal. The stored draft and patch schemas keep the
+ * lenient `BotAgentGlyphSchema`: the proposals file holds proposals made
+ * before these rules, and one refused record would set the file aside.
+ */
+const newGlyphSchema = z.discriminatedUnion(
+  'kind',
+  [
+    z.strictObject({ kind: z.literal('default') }, glyphError),
+    z.strictObject(
+      {
+        kind: z.literal('icon'),
+        name: z.enum(BOT_ICON_NAMES, { error: BOT_GLYPH_FORMAT.name }),
+        color: newGlyphColorSchema,
+      },
+      glyphError,
+    ),
+    z.strictObject(
+      {
+        kind: z.literal('emoji'),
+        emoji: z.string({ error: BOT_GLYPH_FORMAT.emoji }).refine(
+          (emoji) =>
+            isWritableBotGlyph({
+              kind: 'emoji',
+              emoji,
+              color: { kind: 'theme', key: 'neutral' },
+            }),
+          { error: BOT_GLYPH_FORMAT.emoji },
+        ),
+        color: newGlyphColorSchema,
+      },
+      glyphError,
+    ),
+  ],
+  glyphError,
+);
+
+const newPatchSchema = patchFieldsSchema
+  .extend({ glyph: newGlyphSchema.optional() })
+  .refine(patchHasField, PATCH_IS_EMPTY);
+
 export const botsProposeActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     type: z.literal('bots.propose'),
     kind: z.literal('create'),
-    draft: botProposalDraftSchema,
+    draft: botProposalDraftSchema.extend({ glyph: newGlyphSchema.optional() }),
   }),
   z.strictObject({
     type: z.literal('bots.propose'),
     kind: z.literal('update'),
     botId: botIdSchema,
     expectedRevision: z.number().int().nonnegative(),
-    patch: botProposalPatchSchema,
+    patch: newPatchSchema,
   }),
   z.strictObject({
     type: z.literal('bots.propose'),

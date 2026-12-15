@@ -1,10 +1,14 @@
 import { ArchiveScheduleWarningHost } from '@/components/chat/ArchiveScheduleWarningHost';
-import { AppLoadingScreen } from '@/components/onboarding/AppLoadingScreen';
+import { DesktopLiveShareViewerOverlay } from '@/live-share/DesktopLiveShare';
+import { HomeLoading } from '@/components/home/HomeLoading';
+import {
+  AppLoadingScreen,
+  StartupReady,
+} from '@/components/onboarding/AppLoadingScreen';
 import { WindowsGitRequiredScreen } from '@/components/startup/WindowsGitRequiredScreen';
 import { DesktopProviderSignInHost } from '@/components/auth/DesktopProviderSignInHost';
 import { ResumeQueueModal } from '@/components/usage-limit/ResumeQueueModal';
 import { CloneProgressModal } from '@/components/worktree/CloneProgressModal';
-import { useCanopyDesktopSharedContainersEnabled } from '@/hooks/useCanopyDesktopSharedContainersEnabled';
 import {
   resolveStartupGateView,
   useWindowsGitRequirement,
@@ -21,13 +25,11 @@ import {
 import { bridgeMainSkillsChanged } from '@/lib/skillsChanged';
 import {
   openCloudAccountSettings,
-  openIntegrationSettings,
+  openGitHubSettings,
   openSettingsDeepLink,
 } from '@/lib/navigation/settings-destinations';
 import { initializeDelegationActivityStore } from '@/stores/delegationActivityStore';
 import { initializeLiveBackgroundTaskStore } from '@/stores/liveBackgroundTaskStore';
-import { initializeSharedContainerReplicasStore } from '@/stores/sharedContainerReplicasStore';
-import { initializeSharedContainersStore } from '@/stores/sharedContainersStore';
 import {
   NAVIGATION_PAGE_REPLAY_PRIVACY,
   replayBlockClassFor,
@@ -49,6 +51,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import { REMOTE_CONTROL_LABEL } from '@canopy/protocol';
 import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
+import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { SurfaceFindHost } from '@canopy/ui-app/find';
 import {
@@ -112,6 +115,7 @@ import {
   Surface,
   CenteredLoadingSpinner,
   DelayedLoadingPlaceholder,
+  LoadingHandoff,
 } from '@canopy/ui-shared/components';
 import { ToastContainer } from './components/shared/ToastContainer';
 import { ScriptFailureOutputModal } from './components/activity/ScriptFailureOutputModal';
@@ -218,6 +222,11 @@ import {
   type StaleChatCatchUpHost,
 } from './stores/chat/stale-catch-up';
 import { useChatSidebarStore } from './stores/chatSidebarStore';
+import { useLabsExperimentKnownOff } from './stores/labsExperimentsStore';
+import {
+  orchestratorHasUnread,
+  trackBotScopes,
+} from './lib/bots/bot-chats-tracked';
 import {
   initializeClaudeTerminalChatSync,
   acknowledgeWorktreeChatPageEntry,
@@ -293,6 +302,11 @@ const PluginsPage = lazy(() =>
   })),
 );
 
+const DesktopReadAloudNotices = lazy(() =>
+  import('./components/voice/DesktopReadAloudNotices').then((m) => ({
+    default: m.DesktopReadAloudNotices,
+  })),
+);
 const DesktopStandingConditions = lazy(() =>
   import('./components/standing-conditions/DesktopStandingConditions').then(
     (m) => ({
@@ -630,8 +644,6 @@ function App(): JSX.Element {
   const [legalConsentAccepted, setLegalConsentAccepted] = useState<
     boolean | null
   >(null);
-  const desktopSharedContainersEnabled =
-    useCanopyDesktopSharedContainersEnabled();
   // First-run identity establishment:
   //   - guest mode on (wherever a cloud account is available) → silently mint
   //     an anonymous guest (the anon-usage path), independent of
@@ -683,7 +695,6 @@ function App(): JSX.Element {
     enabled: cloudGateSatisfied || onboardingHoldsTerms,
   });
   const appAdvisorOpen = useNavigationStore((s) => s.appAdvisorOpen);
-  const appAdvisorFocused = useNavigationStore((s) => s.appAdvisorFocused);
   // The Orchestrator as a page in this window's content area (docked): its
   // own page draws the panel grid in the slot `AppAdvisorDockPage` reports.
   const appAdvisorDocked = useAppAdvisorStore(
@@ -719,15 +730,13 @@ function App(): JSX.Element {
     }
     return false;
   });
-  const appAdvisorHasUnread = useChatSidebarStore((s) => {
-    for (const [key, wc] of Object.entries(s.worktrees)) {
-      // Default Bot only: the floating bubble reports Orchestrator activity.
-      if (!key.startsWith(`${APP_ADVISOR_PROJECT_ID}/`)) continue;
-      if (wc.tabs.some((tab) => tab.unread === true)) return true;
-    }
-    return false;
-  });
-  const appAdvisorUnread = !appAdvisorFocused && appAdvisorHasUnread;
+  // Default Bot only: the floating bubble reports Orchestrator activity. Its
+  // Primary, which the sidebar reads for a waiting question (CAN-9517), is
+  // left out while the page can't show it (Bots off, BOTS-20).
+  const botsKnownOff = useLabsExperimentKnownOff(BOTS_EXPERIMENT_ID);
+  const appAdvisorHasUnread = useChatSidebarStore((s) =>
+    orchestratorHasUnread(s.worktrees, !botsKnownOff),
+  );
   const workersActive = useWorkersStore((s) =>
     Array.from(s.workers.values()).some((worker) =>
       isWorkerUnsettled(worker.status),
@@ -887,10 +896,6 @@ function App(): JSX.Element {
     }
   }, [activePage, activePageAvailable, navigate]);
 
-  // Hydrates the shared-container org snapshot once (so sidebar rows can answer
-  // "can this user share?" synchronously) and subscribes to main's publication
-  // broadcast. Both are account-scoped, not page-scoped, so they live here.
-  useEffect(() => initializeSharedContainersStore(), []);
   // Per-chat managed delegation activity keeps a chat with live delegates
   // open and shown as working. The live provider background-task mirror keeps the
   // background-process cards current. App-lifetime, like the other
@@ -903,11 +908,6 @@ function App(): JSX.Element {
       disposeActivity();
     };
   }, []);
-  useEffect(() => {
-    if (!desktopSharedContainersEnabled) return;
-    return initializeSharedContainerReplicasStore();
-  }, [desktopSharedContainersEnabled]);
-
   useEffect(() => {
     void loadModelDefaults().catch(() => {
       // Defaults degrade gracefully to null
@@ -1011,6 +1011,7 @@ function App(): JSX.Element {
   useEffect(() => {
     void window.api.appAdvisor.getWindowState().then((state) => {
       useAppAdvisorStore.getState().syncWindowState(state);
+      trackBotScopes(state.workingBotScopes ?? []);
     });
     return window.api.appAdvisor.onWindowStateChanged((state) => {
       useAppAdvisorStore.getState().syncWindowState(state);
@@ -1516,6 +1517,11 @@ function App(): JSX.Element {
 
   useEffect(() => {
     return window.api.onDeepLinkShareOpen((event) => {
+      // CAN-10074: the closed notice for a share kind newer than this build.
+      if ('destination' in event) {
+        useNavigationStore.getState().openShareUpdateNotice();
+        return;
+      }
       useNavigationStore.getState().openShareInstall(event, 'deep-link');
     });
   }, []);
@@ -1577,7 +1583,8 @@ function App(): JSX.Element {
           if (event.destination.section !== 'account') {
             navigation.openSettings(event.destination.section);
           } else if (event.destination.target === 'integrations') {
-            openIntegrationSettings();
+            // GitHub and Linear left Connections: GitHub is on Git.
+            openGitHubSettings();
           } else {
             openCloudAccountSettings();
           }
@@ -1595,6 +1602,15 @@ function App(): JSX.Element {
     });
   }, []);
 
+  const [startupPhase, setStartupPhase] = useState<
+    'waiting' | 'leaving' | 'revealing' | 'revealed'
+  >('waiting');
+  const shellInteractive =
+    startupPhase === 'revealing' || startupPhase === 'revealed';
+  const revealShell = useCallback((): void => {
+    setStartupPhase((phase) => (phase === 'waiting' ? 'leaving' : phase));
+  }, []);
+
   // CAN-2415 follow-up: running the pointer into the window's left edge
   // reveals the hidden sidebar, the same overlay the titlebar toggle's hover
   // opens. It is the edge-slam gesture rather than an aimed one, so the
@@ -1605,9 +1621,10 @@ function App(): JSX.Element {
   // live preview), so the listener does not exist in the states where it could
   // only no-op.
   useEffect((): (() => void) | undefined => {
-    if (sidebarPageOpen || !sidebarHidden) return undefined;
+    if (!shellInteractive || sidebarPageOpen || !sidebarHidden)
+      return undefined;
     return startSidebarEdgeHoverWatch();
-  }, [sidebarPageOpen, sidebarHidden]);
+  }, [shellInteractive, sidebarPageOpen, sidebarHidden]);
 
   usePipelineCompletionToasts();
   useTerminalActivitySubscription();
@@ -1699,7 +1716,7 @@ function App(): JSX.Element {
       </>
     );
   }
-  if (startupView === 'git-gate') {
+  if (startupView === 'git-gate' || startupView === 'service-unavailable') {
     return (
       <>
         <WindowsGitRequiredScreen
@@ -1797,9 +1814,33 @@ function App(): JSX.Element {
       </>
     );
 
+  // Signal from the first committed route or its visible fallback. The shell
+  // can mount behind the cover only after all blocking gates above pass.
+  const readySignal = startupPhase === 'waiting' && (
+    <StartupReady onReady={revealShell} />
+  );
+  const showHome = !appAdvisorDocked && visiblePage === 'home';
+  // A shortcut may replace the page during either part of the fade. Its
+  // fallback takes over immediately, even if the previous page was ready.
+  const pagePlaceholder = (
+    <LoadingHandoff
+      active={startupPhase === 'leaving' || startupPhase === 'revealing'}
+    >
+      <DelayedLoadingPlaceholder className="flex-1">
+        {showHome ? <HomeLoading /> : <CenteredLoadingSpinner />}
+        {readySignal}
+      </DelayedLoadingPlaceholder>
+    </LoadingHandoff>
+  );
+
   return (
     <>
+      <AppLoadingScreen
+        handoff={startupPhase === 'waiting' ? 'waiting' : 'leaving'}
+        onReveal={setStartupPhase}
+      />
       <div
+        inert={!shellInteractive}
         className="app-window-material relative flex h-screen w-[calc(100vw-var(--remote-preview-dock-width,0px))] overflow-hidden fg-primary"
         data-window-layout={'inset'}
         // With the sidebar hidden the cards' left edge is the window's: the
@@ -1846,7 +1887,7 @@ function App(): JSX.Element {
             }}
             appAdvisorOpen={appAdvisorOpen}
             appAdvisorThinking={appAdvisorThinking}
-            appAdvisorUnread={appAdvisorUnread}
+            appAdvisorUnread={appAdvisorHasUnread}
             workersActive={workersActive}
           />
         </div>
@@ -1881,9 +1922,7 @@ function App(): JSX.Element {
                 data-main-frame={mainFrame}
                 data-testid="app-main-loading"
               >
-                <DelayedLoadingPlaceholder className="flex-1">
-                  <CenteredLoadingSpinner />
-                </DelayedLoadingPlaceholder>
+                {pagePlaceholder}
               </main>
             }
           >
@@ -1907,6 +1946,7 @@ function App(): JSX.Element {
                 from the sidebar can fail while another page shows: the
                 failure is a card in the window's toast stack. */}
               <WorktreeErrorNotice />
+              <DesktopLiveShareViewerOverlay />
               <div
                 className={
                   !appAdvisorDocked && visiblePage === 'main'
@@ -1936,58 +1976,80 @@ function App(): JSX.Element {
                 // skip what a hidden page holds (styles/globals.css).
                 data-main-page-hidden={appAdvisorDocked ? 'true' : undefined}
               >
-                <Fragment key={sectionRootRequest}>
-                  {visiblePage === 'home' && <HomePage />}
-                  {visiblePage === 'chat' && <StandaloneChatPage />}
-                  {visiblePage !== null && isWorkflowsTabId(visiblePage) && (
-                    <WorkflowsPage tab={visiblePage} />
-                  )}
-                  {visiblePage === 'plugins' && (
-                    <PluginsPage
-                      onOpenAccountSettings={
-                        openAccountSettingsFromRemoteControl
-                      }
-                    />
-                  )}
-                  {visiblePage === 'audit' && <AuditTrailPage />}
-                  {visiblePage !== null && isDevPage(visiblePage) && (
-                    <DevPagesShell
-                      page={visiblePage}
-                      onNavigate={(page) =>
-                        dispatchUiAction({
-                          type: 'navigation.go_to_page',
-                          page,
-                        })
-                      }
+                <Suspense
+                  fallback={
+                    // Home has a known layout. The other lazy routes do not.
+                    <div
+                      className="absolute inset-0 flex"
+                      data-main-route-loading=""
+                      data-testid="app-main-loading"
                     >
-                      {visiblePage === 'notice-states' && (
-                        <NoticeStateGalleryPage />
-                      )}
-                      {visiblePage === 'header-states' && (
-                        <HeaderStateGalleryPage />
-                      )}
-                      {visiblePage === 'worktree-states' && (
-                        <WorktreeStateGalleryPage />
-                      )}
-                      {visiblePage === 'activity-states' && (
-                        <ActivityStateGalleryPage />
-                      )}
-                      {visiblePage === 'message-bubble-states' && (
-                        <MessageBubbleStateGalleryPage />
-                      )}
-                      {visiblePage === 'change-review' && <ChangeReviewPage />}
-                    </DevPagesShell>
-                  )}
-                  {visiblePage === 'statistics' && <StatisticsPage />}
-                  {visiblePage === 'usage' && <UsagePage />}
-                  {visiblePage === 'workers' && <WorkersPage />}
-                  {visiblePage === 'feed' && <FeedPage />}
-                  {visiblePage === 'hosted-page' && <HostedPage />}
-                  {visiblePage === 'shared-artifacts' && (
-                    <SharedArtifactsPage />
-                  )}
-                  {visiblePage === 'bots' && <BotsPage />}
-                </Fragment>
+                      {pagePlaceholder}
+                    </div>
+                  }
+                >
+                  {!showHome && readySignal}
+                  <Fragment key={sectionRootRequest}>
+                    {visiblePage === 'home' && (
+                      <HomePage
+                        fallback={pagePlaceholder}
+                        interactive={shellInteractive}
+                        readySignal={showHome && readySignal}
+                      />
+                    )}
+                    {visiblePage === 'chat' && <StandaloneChatPage />}
+                    {visiblePage !== null && isWorkflowsTabId(visiblePage) && (
+                      <WorkflowsPage tab={visiblePage} />
+                    )}
+                    {visiblePage === 'plugins' && (
+                      <PluginsPage
+                        onOpenAccountSettings={
+                          openAccountSettingsFromRemoteControl
+                        }
+                      />
+                    )}
+                    {visiblePage === 'audit' && <AuditTrailPage />}
+                    {visiblePage !== null && isDevPage(visiblePage) && (
+                      <DevPagesShell
+                        page={visiblePage}
+                        onNavigate={(page) =>
+                          dispatchUiAction({
+                            type: 'navigation.go_to_page',
+                            page,
+                          })
+                        }
+                      >
+                        {visiblePage === 'notice-states' && (
+                          <NoticeStateGalleryPage />
+                        )}
+                        {visiblePage === 'header-states' && (
+                          <HeaderStateGalleryPage />
+                        )}
+                        {visiblePage === 'worktree-states' && (
+                          <WorktreeStateGalleryPage />
+                        )}
+                        {visiblePage === 'activity-states' && (
+                          <ActivityStateGalleryPage />
+                        )}
+                        {visiblePage === 'message-bubble-states' && (
+                          <MessageBubbleStateGalleryPage />
+                        )}
+                        {visiblePage === 'change-review' && (
+                          <ChangeReviewPage />
+                        )}
+                      </DevPagesShell>
+                    )}
+                    {visiblePage === 'statistics' && <StatisticsPage />}
+                    {visiblePage === 'usage' && <UsagePage />}
+                    {visiblePage === 'workers' && <WorkersPage />}
+                    {visiblePage === 'feed' && <FeedPage />}
+                    {visiblePage === 'hosted-page' && <HostedPage />}
+                    {visiblePage === 'shared-artifacts' && (
+                      <SharedArtifactsPage />
+                    )}
+                    {visiblePage === 'bots' && <BotsPage />}
+                  </Fragment>
+                </Suspense>
               </div>
             </main>
           </Suspense>
@@ -2207,6 +2269,11 @@ function App(): JSX.Element {
               stack until it recovers or is closed; renders nothing here. */}
             <Suspense fallback={null}>
               <DesktopStandingConditions />
+            </Suspense>
+            {/* Read aloud's switch to the Standard voice, as a toast;
+              renders nothing here. */}
+            <Suspense fallback={null}>
+              <DesktopReadAloudNotices />
             </Suspense>
             <WorkspaceRecoveryNotice />
             <GuestUpgradeNudge />

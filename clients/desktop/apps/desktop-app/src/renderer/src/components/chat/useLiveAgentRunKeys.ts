@@ -3,7 +3,11 @@ import { useShallow } from 'zustand/react/shallow';
 import type { PipelineRunArtifactReceiptV1 } from '@canopy/desktop-shared/types';
 import { normalizePipelineRunStatus } from '@canopy/ui-app/agent-activity';
 import { useAppAdvisorWatchersStore } from '@/stores/appAdvisorWatchersStore';
-import { usePipelineRunsStore } from '@/stores/pipelineRunsStore';
+import { useChatBackgroundWorkStore } from '@/stores/chatBackgroundWorkStore';
+import {
+  isExecutionRecordMissing,
+  usePipelineRunsStore,
+} from '@/stores/pipelineRunsStore';
 import { selectWatchedCarryReceipts } from './agent-artifact-projection';
 
 const NO_KEYS: ReadonlySet<string> = new Set();
@@ -21,6 +25,10 @@ const LIVE_STATUSES: ReadonlySet<string> = new Set([
  * receipt), is still pending, running or paused. The pinned section owns
  * these runs, so completed turns leave them to it. A chat with no pinned
  * section (no `chatTarget`) has no live keys.
+ *
+ * A pipeline run main has no record of (its execution file is gone, say
+ * deleted with its worktree) is never live (CAN-9866): its receipt only says
+ * how it started, so its card stays in its home turn and reads "not found".
  *
  * A GitHub workflow run is live only while a watcher follows it
  * (`isFollowingWatcher`, delivering an update included). Its watcher
@@ -51,6 +59,8 @@ export function useLiveAgentRunKeys(
   const chatId = chatTarget?.chatId;
   const joinedKeys = usePipelineRunsStore((state) => {
     if (!projectId || !worktreeId || !chatId) return '';
+    const isRecordMissing = (executionId: string): boolean =>
+      isExecutionRecordMissing(state, executionId);
     const keys = new Set(
       selectWatchedCarryReceipts(
         knownPipelineRuns,
@@ -63,15 +73,17 @@ export function useLiveAgentRunKeys(
         },
         completedWatchers,
       )
-        // A separately fetched fire history can finish a run before the
-        // active watcher list catches up. Its record then belongs in chat.
-        .filter(
-          (receipt) =>
-            receipt.kind !== 'github_workflow_run' ||
-            (receipt.state.kind !== 'terminal' &&
-              !(
-                receipt.state.kind === 'unsupported' && receipt.state.terminal
-              )),
+        // A pipeline run main has no record of is not live, pinned or not.
+        // A separately fetched fire history can finish a GitHub run before
+        // the active watcher list catches up. Its record then belongs in chat.
+        .filter((receipt) =>
+          receipt.kind === 'pipeline_run'
+            ? !isRecordMissing(receipt.executionId)
+            : receipt.kind !== 'github_workflow_run' ||
+              (receipt.state.kind !== 'terminal' &&
+                !(
+                  receipt.state.kind === 'unsupported' && receipt.state.terminal
+                )),
         )
         .map((receipt) => receipt.dedupeKey),
     );
@@ -81,6 +93,7 @@ export function useLiveAgentRunKeys(
         state.summaries.map((summary) => [summary.id, summary.status]),
       );
       for (const receipt of runs) {
+        if (isRecordMissing(receipt.executionId)) continue;
         const status = normalizePipelineRunStatus(
           state.statesById[receipt.executionId]?.status ??
             state.rowStatesById[receipt.executionId]?.status ??
@@ -95,5 +108,34 @@ export function useLiveAgentRunKeys(
   return useMemo(
     () => (joinedKeys ? new Set(joinedKeys.split('\n')) : NO_KEYS),
     [joinedKeys],
+  );
+}
+
+/**
+ * The chat's drawer run keys whose pipeline run main has no record of
+ * (CAN-9866). The drawer holds a run it once saw live until it is dismissed;
+ * such a run is held no longer, so its card goes back to its home turn.
+ */
+export function useMissingPipelineRunKeys(
+  chatKey: string | null,
+): ReadonlySet<string> {
+  const runs = useChatBackgroundWorkStore((state) =>
+    chatKey === null ? undefined : state.byChat[chatKey],
+  );
+  const joined = usePipelineRunsStore((state) => {
+    if (runs === undefined) return '';
+    return Object.entries(runs)
+      .filter(
+        ([, receipt]) =>
+          receipt.kind === 'pipeline_run' &&
+          isExecutionRecordMissing(state, receipt.executionId),
+      )
+      .map(([runKey]) => runKey)
+      .sort()
+      .join('\n');
+  });
+  return useMemo(
+    () => (joined === '' ? NO_KEYS : new Set(joined.split('\n'))),
+    [joined],
   );
 }

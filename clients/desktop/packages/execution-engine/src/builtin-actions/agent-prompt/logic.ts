@@ -19,7 +19,7 @@ import {
   stripOllamaModelPrefix,
   type OllamaModelEntry,
 } from '@canopy/execution-engine/model-catalog';
-import type { ThinkingLevel } from '@canopy/execution-engine/types/thinking';
+import type { StandardThinkingLevel } from '@canopy/protocol/thinking';
 import { buildRtkClaudeHooks } from '@canopy/execution-engine/node/rtk/claude-hooks';
 import {
   mapThinkingToReasoningEffort,
@@ -133,7 +133,7 @@ export interface QueryOptionInput {
   settingSources?: SettingSource[];
   systemPrompt?: string;
   schema?: Record<string, unknown>;
-  thinkingLevel?: ThinkingLevel;
+  thinkingLevel?: StandardThinkingLevel;
   plugins?: SdkPluginConfig[];
   /**
    * The step's Agent Ledger tools. Absent leaves the options exactly as they
@@ -347,7 +347,7 @@ export function validateStructuredOutputInputs(
 
 export function parseThinkingEffort(
   raw: string | undefined,
-): ThinkingLevel | undefined {
+): StandardThinkingLevel | undefined {
   return parseThinkingLevelInput(raw, { field: 'thinking_effort' });
 }
 
@@ -1422,7 +1422,7 @@ export interface CodexThreadOptionInput {
   model: string;
   permissionPreset: PermissionPreset;
   systemPrompt?: string;
-  thinkingLevel?: ThinkingLevel;
+  thinkingLevel?: StandardThinkingLevel;
 }
 export function getModelProviderInput(
   model: string | undefined,

@@ -1,10 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import { getAutomationsFilePath } from '../lib/paths';
 import { hasMigrationRun, markMigrationRun } from '../lib/migrations';
-import {
-  getAutomationRunArchive,
-  isAutomationRunArchiveRecord,
-} from './run-archive';
+import { isAutomationRunArchiveRecord } from '@canopy/core-runtime/node/automation/run-archive-writer';
+import { getAutomationRunArchive } from './service';
 
 const MIGRATION_KEY = 'automation_run_archive';
 

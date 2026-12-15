@@ -13,6 +13,12 @@ import {
   composerRecoveryStore,
 } from '@/stores/composerRecoveryStore';
 import { useTransientRetryBannerStore } from '@/stores/transientRetryBannerStore';
+import {
+  latestGatewayTurnId,
+  useGatewayTurnFailureStore,
+} from '@/stores/gatewayTurnFailureStore';
+import { decodeGatewayTurnFailure } from '@canopy/ipc-canopy-client';
+import { GATEWAY_TURN_FAILED_EVENT_TYPE } from '@canopy/desktop-shared/types';
 import { useIngestionLagStore } from '@/stores/ingestionLagStore';
 import { usePromptSuggestionStore } from '@/stores/promptSuggestionStore';
 import { invalidateAiCreditsAvailabilityCache } from '@/hooks/useAiCreditsAvailability';
@@ -244,6 +250,10 @@ export function useChatEventSubscriptions(): void {
     // routing off before the terminal event; retain that turn's charge flag.
     const chargedTurns = new Set<string>();
     const retryTargetsUpdatedAfterSnapshotRequest = new Set<string>();
+    const syntheticGatewayErrorCandidates = new Map<
+      string,
+      { turnId: string; uuid: string }
+    >();
     const unsubscribe = subscribeToChatEvents((event: ChatEvent) => {
       if (hasIngestionLagEventType(event.data)) {
         if (isChatIngestionLagEventData(event.data)) {
@@ -278,6 +288,46 @@ export function useChatEventSubscriptions(): void {
         }
         return;
       }
+      if (
+        isRecord(event.data) &&
+        event.data.type === GATEWAY_TURN_FAILED_EVENT_TYPE
+      ) {
+        // Composer state, never a transcript row (CAN-9268). A malformed or
+        // contradictory payload is dropped: it must never make a delivery
+        // claim.
+        const failure = decodeGatewayTurnFailure(event.data);
+        if (failure) {
+          const target = {
+            projectId: event.projectId,
+            worktreeId: event.worktreeId,
+            chatId: event.chatId,
+          };
+          const key = chatBannerKey(target);
+          const syntheticError = syntheticGatewayErrorCandidates.get(key);
+          const syntheticErrorUuid =
+            syntheticError?.turnId === failure.turnUserMessageId
+              ? syntheticError.uuid
+              : undefined;
+          if (syntheticErrorUuid !== undefined) {
+            syntheticGatewayErrorCandidates.delete(key);
+          }
+          const tab = useChatStore
+            .getState()
+            .worktreeChats[
+              `${event.projectId}/${event.worktreeId}`
+            ]?.tabs.find((candidate) => candidate.id === event.chatId);
+          useGatewayTurnFailureStore
+            .getState()
+            .setFailure(
+              target,
+              syntheticErrorUuid === undefined
+                ? failure
+                : { ...failure, syntheticErrorUuid },
+              latestGatewayTurnId(tab?.messages),
+            );
+        }
+        return;
+      }
       const startedAt = performance.now();
       handleChatEvent(event);
       recordChatEventApplied(event, startedAt);
@@ -296,8 +346,36 @@ export function useChatEventSubscriptions(): void {
       ]);
       const data = event.data;
       if (isRecord(data)) {
+        if (
+          data.type === 'assistant' &&
+          data.parent_tool_use_id == null &&
+          typeof data.error === 'string' &&
+          typeof data.uuid === 'string' &&
+          typeof data.canopy_turn_user_message_id === 'string' &&
+          isRecord(data.message) &&
+          data.message.model === '<synthetic>'
+        ) {
+          syntheticGatewayErrorCandidates.set(chatBannerKey(target), {
+            turnId: data.canopy_turn_user_message_id,
+            uuid: data.uuid,
+          });
+        } else if (
+          data.type === 'canopy_user_prompt' ||
+          (data.type === 'result' &&
+            data.parent_tool_use_id == null &&
+            data.is_error !== true)
+        ) {
+          syntheticGatewayErrorCandidates.delete(chatBannerKey(target));
+        }
         if (data.type === 'canopy_user_prompt') {
           chargedTurns.delete(turnKey);
+          // A new turn, including Try again, supersedes the failed one; its
+          // own failure, if any, brings its own evidence.
+          if (typeof data.canopy_turn_user_message_id === 'string') {
+            useGatewayTurnFailureStore
+              .getState()
+              .clearForChat(target, data.canopy_turn_user_message_id);
+          }
           // Persistent sessions emit routing at spawn. A later turn inherits
           // that authoritative route until main reports a route change.
           if (

@@ -17,7 +17,7 @@ import {
 } from '@canopy/desktop-shared/node/w5-destructive-journal';
 import { WorkspaceTargetAutoArchiveExcludedError } from './workspace-target-exclusion';
 import type { DesktopInstrumentationContext } from '@canopy/desktop-instrumentation';
-import { captureDesktopInstrumentationError } from '@canopy/desktop-instrumentation/electron/main';
+import { captureDesktopInstrumentationError } from '@canopy/desktop-instrumentation/node';
 import { W5CommitRefusedError } from '@canopy/desktop-shared/node/w5-commit-log/errors';
 import { W5RevisionConflictError } from '@canopy/core-runtime/node/w5/commit-log-file-store';
 import {

@@ -72,6 +72,8 @@ export interface OpenApprovalRequest<TPresentation> {
   timeoutMs: number | null;
   /** Re-runs policy for this request under the current revision. */
   revalidate(): Promise<ApprovalRevalidation>;
+  /** If supplied, used as the request ID instead of generating one. */
+  requestId?: string;
 }
 
 export type ApprovalSettlement =
@@ -232,7 +234,7 @@ export class CoreApprovalRequests<TPresentation> {
         reason: 'broker_disposed',
       });
     }
-    const requestId = this.newId();
+    const requestId = request.requestId ?? this.newId();
     let presentation: TPresentation;
     try {
       presentation = request.presentation(requestId);

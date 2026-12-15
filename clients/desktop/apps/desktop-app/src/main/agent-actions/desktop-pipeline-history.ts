@@ -39,7 +39,10 @@ import type { PipelineData } from '@canopy/execution-engine/types/pipeline';
 import type { CanopyInjectedToolRuntime } from '../canopy-tools/core';
 import type { AgentResourceActionRuntime } from '../canopy-tools/resource-actions';
 import type { CommittedScheduleProvenance } from '../automations/service';
-import type { RemovedScheduleHistory } from '../automations/schedule-provenance';
+import {
+  removedScheduleStandIn,
+  type RemovedScheduleHistory,
+} from '../automations/schedule-provenance';
 import type { ProvenanceChatReadDecider } from '../pipelines/workflow-provenance-reads';
 import { worktreeWatcherDestination } from './desktop-watcher-port';
 
@@ -156,8 +159,6 @@ const DEFAULT_DEPS: DesktopPipelineHistoryDeps = {
     return agentListedScheduleIds(runtime);
   },
   listedRemovedScheduleIds: async (call, removed) => {
-    const { removedScheduleStandIn } =
-      await import('../automations/schedule-provenance');
     const standIns = removed.flatMap((entry) => {
       const standIn = removedScheduleStandIn(entry);
       return standIn ? [standIn] : [];

@@ -15,6 +15,7 @@ import {
 import {
   deferredToolsUnavailable,
   executeLoadDeferredTools,
+  executeSearchDeferredTools,
   type DeferredToolsExecutionResult,
   type DeferredToolsExecutorRuntime,
 } from '../deferred-tools/executor';
@@ -80,6 +81,10 @@ export async function searchDeferredToolsThroughCore(
   runtime: DeferredToolsExecutorRuntime,
   call: { signal?: AbortSignal } = {},
 ): Promise<DeferredToolsExecutionResult> {
+  // A managed delegate searches and loads in process against its run's own
+  // reload controller, so the refs it is issued and the refs its load accepts
+  // live in one place (main's issued-ref registry), never a copy.
+  if (runtime.reloadSink) return executeSearchDeferredTools(rawArgs, runtime);
   if (runtime.allowed === false) return deferredToolsUnavailable();
   const parsed = searchDeferredToolsSchema.safeParse(rawArgs);
   if (!parsed.success)

@@ -12,8 +12,12 @@ import type {
 import { BOT_PRIMARY_SCOPE_ID } from '@canopy/protocol/chat-targets';
 import { isBotPrimaryScopeTask, readBotPrimary } from '../../bots/primary-chat';
 import { matchesChatFilters, projectChatRow } from '../chats-list';
-import { workEntryBase, matchesTaskFilters } from '../tasks-list';
-import { hasRunningChats, readTaskRuntimeSnapshot } from '../runtime-state';
+import {
+  workEntryBase,
+  matchesTaskFilters,
+  withRunningChats,
+} from '../tasks-list';
+import { readTaskRuntimeSnapshot } from '../runtime-state';
 import { DiscoveryError } from '../errors';
 import { requireBot } from './registry';
 import { readBotEntries } from './target';
@@ -68,27 +72,23 @@ export async function listBotTaskRows(
   const bot = requireBot(action.botId);
   assertRetained(action.retentionStates);
   const entries = await readBotEntries(bot.botId);
-  const items: BotTaskRow[] = [];
-  for (const entry of entries) {
-    const base = workEntryBase(bot.projectId, entry);
-    if (!matchesTaskFilters(action, base, 'cowork', entry.id)) continue;
-    const snapshot = await readTaskRuntimeSnapshot(bot.projectId, entry.id);
-    const chatIds = snapshot.tabsFile.tabs
-      .filter((tab) => tab.kind !== 'file')
-      .map((tab) => tab.id);
-    const running = hasRunningChats(snapshot, chatIds);
-    if (
-      action.hasRunningChats !== undefined &&
-      action.hasRunningChats !== running
-    )
-      continue;
-    items.push({
-      ...botTaskRow(bot.botId, entry),
-      chatCount: chatIds.length,
-      hasRunningChats: running,
-    });
-  }
-  return items;
+  return withRunningChats(
+    action,
+    bot.projectId,
+    entries
+      .filter((entry) =>
+        matchesTaskFilters(
+          action,
+          workEntryBase(bot.projectId, entry),
+          'cowork',
+          entry.id,
+        ),
+      )
+      .map((entry) => ({
+        taskId: entry.id,
+        row: botTaskRow(bot.botId, entry),
+      })),
+  );
 }
 
 export async function listBotChatRows(

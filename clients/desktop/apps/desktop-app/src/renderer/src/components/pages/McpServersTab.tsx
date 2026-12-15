@@ -1,6 +1,10 @@
 import { McpScopeControlFrame } from '@canopy/ui-shared/components';
 import { Badge } from '@canopy/ui-shared/primitives/Badge';
-import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import {
+  reportClientAppError,
+  resolveClientAppError,
+} from '@canopy/desktop-instrumentation/client';
+import { toAppError, type AppError } from '@canopy/protocol/app-errors';
 import {
   deleteDesktopMcpTarget,
   moveDesktopMcpTarget,
@@ -953,7 +957,14 @@ function McpServerDialogOpening({
   >([]);
   const [accountConnectionsLoading, setAccountConnectionsLoading] =
     useState(false);
-  const [accountConnectionsError, setAccountConnectionsError] = useState('');
+  const [accountConnectionsError, setAccountConnectionsError] = useState<
+    string | AppError
+  >('');
+  // Where the failure is a line of text (a save refusal, the scope reason).
+  const accountConnectionsErrorText =
+    typeof accountConnectionsError === 'string'
+      ? accountConnectionsError
+      : accountConnectionsError.copy.title;
   const [accountConnectionsRetry, setAccountConnectionsRetry] = useState(0);
   // Non-secret curated metadata carried through save (create-from-catalog or
   // an already-curated server being edited).
@@ -1329,9 +1340,14 @@ function McpServerDialogOpening({
       })
       .catch((error: unknown): void => {
         reportClientAppError(error);
+        // Main's service outage (CAN-9913 7.11ap) presents as itself, never
+        // as a cloud login problem.
+        const appError = toAppError(resolveClientAppError(error));
         if (!cancelled)
           setAccountConnectionsError(
-            'Could not load account connections. Check your cloud login and try again.',
+            appError?.code === 'external.service_unavailable'
+              ? appError
+              : 'Could not load account connections. Check your cloud login and try again.',
           );
       })
       .finally((): void => {
@@ -1476,7 +1492,7 @@ function McpServerDialogOpening({
       (accountConnectionsLoading || accountConnectionsError)
     ) {
       setError(
-        accountConnectionsError || 'Account connections are still loading.',
+        accountConnectionsErrorText || 'Account connections are still loading.',
       );
       return;
     }
@@ -2044,7 +2060,7 @@ function McpServerDialogOpening({
           effectiveScope !== 'cloud' &&
           !accountConnectionsLoading &&
           !matchedAccountConnection
-        ? accountConnectionsError ||
+        ? accountConnectionsErrorText ||
           (cloudAccountId === null
             ? `${CLOUD_SIGN_IN_REQUIRED} It stays on this device for now.`
             : 'Connect this catalog server in your cloud account first.')

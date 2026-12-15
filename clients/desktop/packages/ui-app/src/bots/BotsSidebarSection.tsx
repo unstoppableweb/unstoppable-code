@@ -25,9 +25,30 @@ import {
   botsWriteFailureCopy,
   type BotsMenuProject,
 } from './bot-sidebar-menus';
-import { BOTS_COPY, NEW_BOT_COPY } from './bots-copy';
+import { Dot } from '@canopy/ui-shared/primitives/Badge';
+import { BOT_SHARE_COPY, BOTS_COPY, NEW_BOT_COPY } from './bots-copy';
+import {
+  SuggestedBotRow,
+  type SuggestedBotHideState,
+  type SuggestedBotRowItem,
+} from './SuggestedBotRow';
 
 const NO_PROJECTS: readonly BotsMenuProject[] = [];
+
+/**
+ * The selected organization's suggested Bots the member has not added
+ * (CAN-9818), listed after the member's own Bots. The host decides which show.
+ */
+export interface BotsSidebarSuggestions {
+  readonly organizationName: string | null;
+  readonly bots: readonly SuggestedBotRowItem[];
+  /** Each row's Hide in flight or failed, by Bot id. */
+  readonly hideStateFor?: (botId: string) => SuggestedBotHideState | undefined;
+  /** Opens the normal Add dialog for the suggested Bot. */
+  readonly onTurnOn: (botId: string) => void;
+  /** Hides the suggestion for this member; omitted, rows offer no Hide. */
+  readonly onHide?: (botId: string) => void;
+}
 
 /** A Bot row's live state, as on a Work Entry row. */
 export interface BotRowStatus {
@@ -39,6 +60,8 @@ export interface BotRowStatus {
    * for its glyph until the chat shows (CAN-8917).
    */
   readonly opening?: boolean;
+  /** A newer version of the share this Bot was added from (CAN-9529). */
+  readonly updateAvailable?: boolean;
 }
 
 /**
@@ -71,6 +94,12 @@ export interface BotsSidebarSectionProps {
    */
   readonly onOpenBotSettings?: (botId: string) => void;
   /**
+   * Which Bots have a settings view here. Passed, it alone decides the
+   * Settings cog and item (a host may show settings read-only, without
+   * placement writes); omitted, every writable row offers them.
+   */
+  readonly canOpenBotSettings?: (bot: BotRecord) => boolean;
+  /**
    * CAN-9525: opens Share for a custom Bot. Omitted where the host can't
    * share Bots; the default Bot never offers it.
    */
@@ -93,6 +122,8 @@ export interface BotsSidebarSectionProps {
   readonly writeFailure?: BotsWriteFailureReason | null;
   readonly onDismissWriteFailure?: () => void;
   readonly touch?: boolean;
+  /** CAN-9818: the organization's suggestions, after the member's Bots. */
+  readonly suggestions?: BotsSidebarSuggestions;
 }
 
 export interface BotSidebarRowProps {
@@ -108,6 +139,8 @@ export interface BotSidebarRowProps {
   readonly pinnedProjectId?: string;
   /** Opens this Bot's settings (`BotsSidebarSectionProps.onOpenBotSettings`). */
   readonly onOpenBotSettings?: (botId: string) => void;
+  /** `BotsSidebarSectionProps.canOpenBotSettings`. */
+  readonly canOpenBotSettings?: (bot: BotRecord) => boolean;
   /** Opens Share for this Bot (`BotsSidebarSectionProps.onShareBot`). */
   readonly onShareBot?: (botId: string) => void;
 }
@@ -128,6 +161,7 @@ export const BotSidebarRow = memo(function BotSidebarRow({
   projects = NO_PROJECTS,
   pinnedProjectId,
   onOpenBotSettings,
+  canOpenBotSettings,
   onShareBot,
 }: BotSidebarRowProps): JSX.Element {
   const open = useCallback(
@@ -139,9 +173,12 @@ export const BotSidebarRow = memo(function BotSidebarRow({
   );
   const writable = actions?.writable === true;
   // A row the person can edit opens its Bot's settings from its hover cog
-  // and the top of its menu, as the Bot page header's gear does.
+  // and the top of its menu, as the Bot page header's gear does. A host
+  // that names which Bots have a settings view decides alone.
+  const settingsShown =
+    canOpenBotSettings === undefined ? writable : canOpenBotSettings(bot);
   const openSettings =
-    writable && onOpenBotSettings !== undefined
+    settingsShown && onOpenBotSettings !== undefined
       ? (): void => onOpenBotSettings(bot.botId)
       : undefined;
   const share =
@@ -150,30 +187,38 @@ export const BotSidebarRow = memo(function BotSidebarRow({
       : undefined;
   // A section row's hover shows the Settings cog and Pin to top; Hide from
   // sidebar (hides the row only; the Bot keeps running) and Archive are in
-  // its menu. A pinned copy under a project keeps only its menu.
-  const sectionRow = writable && pinnedProjectId === undefined;
-  const renderMenuItems =
-    writable && actions !== undefined
-      ? (menu: WorkEntryRowMenuContext): ReactNode => (
-          <ActionMenuItems
-            items={botRowMenuItems({
-              bot,
-              actions,
-              projects,
-              pinnedProjectId,
-              testIdFor: menu.testIdFor,
-              ...(openSettings === undefined
-                ? {}
-                : { onOpenSettings: openSettings }),
-              ...(share === undefined ? {} : { onShare: share }),
-            })}
-            onSelect={(item): void => {
-              menu.close();
-              item.onSelect?.();
-            }}
-          />
-        )
-      : undefined;
+  // its menu. A pinned copy under a project keeps only its menu. Pin to top
+  // needs the host's placement writes.
+  const sectionRow = pinnedProjectId === undefined;
+  const menuItemsFor = (
+    testIdFor: (suffix: string) => string,
+  ): ReturnType<typeof botRowMenuItems> =>
+    actions === undefined
+      ? []
+      : botRowMenuItems({
+          bot,
+          actions,
+          projects,
+          pinnedProjectId,
+          testIdFor,
+          ...(openSettings === undefined
+            ? {}
+            : { onOpenSettings: openSettings }),
+          ...(share === undefined ? {} : { onShare: share }),
+        });
+  // The same items the menu renders, so a row never shows an empty ••• .
+  const hasMenuItems = menuItemsFor(() => '').length > 0;
+  const renderMenuItems = hasMenuItems
+    ? (menu: WorkEntryRowMenuContext): ReactNode => (
+        <ActionMenuItems
+          items={menuItemsFor(menu.testIdFor)}
+          onSelect={(item): void => {
+            menu.close();
+            item.onSelect?.();
+          }}
+        />
+      )
+    : undefined;
   return (
     <WorkEntryRow
       title={bot.name}
@@ -191,6 +236,17 @@ export const BotSidebarRow = memo(function BotSidebarRow({
           <BotGlyph value={bot.glyph} size="xs" emojiTile={false} />
         )
       }
+      {...(status?.updateAvailable === true
+        ? {
+            creatorSlot: (
+              <Dot
+                tone="unread"
+                label={BOT_SHARE_COPY.updateAvailable}
+                data-testid={`${testIdPrefix}${bot.botId}-update`}
+              />
+            ),
+          }
+        : {})}
       selected={selected}
       working={status?.working === true}
       hasUnread={!selected && status?.hasUnread === true}
@@ -199,16 +255,16 @@ export const BotSidebarRow = memo(function BotSidebarRow({
       hoverActions="compact"
       onOpen={open}
       touchTarget={touch}
-      {...(sectionRow && actions !== undefined
+      {...(sectionRow && actions?.placementWritable === true
         ? {
             onTogglePin: (next: boolean): void =>
               actions.setPinnedToTop(bot, next),
-            ...(openSettings === undefined
-              ? {}
-              : {
-                  onOpenSettings: openSettings,
-                  openSettingsLabel: BOTS_COPY.openSettings,
-                }),
+          }
+        : {})}
+      {...(sectionRow && openSettings !== undefined
+        ? {
+            onOpenSettings: openSettings,
+            openSettingsLabel: BOTS_COPY.openSettings,
           }
         : {})}
       {...(renderMenuItems === undefined
@@ -237,6 +293,7 @@ export function BotsSidebarSection({
   onOpenBotsList,
   onNewBot,
   onOpenBotSettings,
+  canOpenBotSettings,
   onShareBot,
   statusFor,
   renderBotChildren,
@@ -245,25 +302,29 @@ export function BotsSidebarSection({
   writeFailure = null,
   onDismissWriteFailure,
   touch = false,
+  suggestions,
 }: BotsSidebarSectionProps): JSX.Element | null {
   const model = deriveBotsSection(snapshot);
-  const writable = actions?.writable === true;
+  // Hidden Bots shows a Bot again: a placement write.
+  const placementWritable = actions?.placementWritable === true;
   const toggle = useCallback(
     (): void => onCollapsedChange(!collapsed),
     [collapsed, onCollapsedChange],
   );
   if (model === null) return null;
   return (
-    <div
-      className="flex min-w-0 flex-col gap-px"
-      data-testid="sidebar-bots-section"
-    >
+    // Boxless, as the Chats section is (CAN-10098): a sticky header only
+    // sticks inside its parent box, so a wrapper ending with the Bots rows
+    // carried the header away as soon as the last row passed. As a flat
+    // sibling it stays seated until the next section's header covers it.
+    <div className="contents" data-testid="sidebar-bots-section">
       <RailSectionHeader
         kind="projects"
         label={BOTS_COPY.sectionLabel}
         expanded={!collapsed}
         touchTargets={touch}
         data-testid="sidebar-bots-header"
+        data-sidebar-bots-header=""
         toggleProps={{
           'aria-label': collapsed
             ? BOTS_COPY.expandSection
@@ -272,9 +333,9 @@ export function BotsSidebarSection({
           onClick: toggle,
         }}
         actions={
-          onOpenBotsList || writable || onNewBot ? (
+          onOpenBotsList || placementWritable || onNewBot ? (
             <span className="-mr-0.5 ml-auto flex shrink-0 items-center">
-              {writable && actions !== undefined && (
+              {placementWritable && actions !== undefined && (
                 <BotsSectionMenu
                   hidden={deriveBotsHidden(snapshot)}
                   actions={actions}
@@ -310,42 +371,69 @@ export function BotsSidebarSection({
           ) : undefined
         }
       />
-      {writeFailure !== null && (
-        <Notice
-          intent="attention"
-          announcement="assertive"
-          title={BOTS_COPY.writeFailedTitle}
-          data-testid="sidebar-bots-write-failure"
-          {...(onDismissWriteFailure
-            ? {
-                onDismiss: onDismissWriteFailure,
-                dismissLabel: BOTS_COPY.dismissWriteFailure,
-                dismissTestId: 'sidebar-bots-write-failure-dismiss',
-              }
-            : {})}
-        >
-          {botsWriteFailureCopy(writeFailure)}
-        </Notice>
-      )}
-      {!collapsed && (
-        <div className="flex flex-col gap-px" data-testid="sidebar-bots-rows">
-          {model.rows.map((bot) => (
-            <div key={bot.botId} className="flex flex-col gap-px">
-              <BotSidebarRow
-                bot={bot}
-                selected={selectedBotId === bot.botId}
-                status={statusFor?.(bot.botId)}
-                onOpenBot={onOpenBot}
-                testIdPrefix="sidebar-bot-"
-                touch={touch}
-                actions={actions}
-                projects={projects}
-                onOpenBotSettings={onOpenBotSettings}
-                {...(onShareBot === undefined ? {} : { onShareBot })}
-              />
-              {renderBotChildren?.(bot.botId)}
+      {(writeFailure !== null || !collapsed) && (
+        // The 1px gaps the old wrapper's `gap-px` gave, header included.
+        <div className="flex min-w-0 flex-col gap-px pt-px">
+          {writeFailure !== null && (
+            <Notice
+              intent="attention"
+              announcement="assertive"
+              title={BOTS_COPY.writeFailedTitle}
+              data-testid="sidebar-bots-write-failure"
+              {...(onDismissWriteFailure
+                ? {
+                    onDismiss: onDismissWriteFailure,
+                    dismissLabel: BOTS_COPY.dismissWriteFailure,
+                    dismissTestId: 'sidebar-bots-write-failure-dismiss',
+                  }
+                : {})}
+            >
+              {botsWriteFailureCopy(writeFailure)}
+            </Notice>
+          )}
+          {!collapsed && (
+            <div
+              className="flex flex-col gap-px"
+              data-testid="sidebar-bots-rows"
+            >
+              {model.rows.map((bot) => (
+                <div key={bot.botId} className="flex flex-col gap-px">
+                  <BotSidebarRow
+                    bot={bot}
+                    selected={selectedBotId === bot.botId}
+                    status={statusFor?.(bot.botId)}
+                    onOpenBot={onOpenBot}
+                    testIdPrefix="sidebar-bot-"
+                    touch={touch}
+                    actions={actions}
+                    projects={projects}
+                    onOpenBotSettings={onOpenBotSettings}
+                    {...(canOpenBotSettings === undefined
+                      ? {}
+                      : { canOpenBotSettings })}
+                    {...(onShareBot === undefined ? {} : { onShareBot })}
+                  />
+                  {renderBotChildren?.(bot.botId)}
+                </div>
+              ))}
+              {suggestions?.bots.map((bot) => {
+                const hideState = suggestions.hideStateFor?.(bot.botId);
+                return (
+                  <SuggestedBotRow
+                    key={`suggested-${bot.botId}`}
+                    bot={bot}
+                    organizationName={suggestions.organizationName}
+                    onTurnOn={suggestions.onTurnOn}
+                    touch={touch}
+                    {...(suggestions.onHide === undefined
+                      ? {}
+                      : { onHide: suggestions.onHide })}
+                    {...(hideState === undefined ? {} : { hideState })}
+                  />
+                );
+              })}
             </div>
-          ))}
+          )}
         </div>
       )}
     </div>

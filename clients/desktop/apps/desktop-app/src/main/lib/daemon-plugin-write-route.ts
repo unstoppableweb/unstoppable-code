@@ -1,0 +1,445 @@
+import { randomUUID } from 'node:crypto';
+import { CanopyClientError } from '@canopy/core-client';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import {
+  CanopyOperationError,
+  DAEMON_LEASE_REQUIRED_MESSAGE,
+} from '@canopy/core-runtime/runtime/errors';
+import { type PlatformOperatingSystem } from '@canopy/core-runtime';
+import { createHostlessOperationLedger } from '@canopy/core-runtime/node/catalog/plugin-write-hostless';
+import {
+  CORE_CATALOG_PLUGIN_WRITE_CODES,
+  CORE_CATALOG_PLUGIN_WRITE_GRANTS,
+  CORE_CATALOG_PLUGIN_WRITE_REQUIRED_REVISIONS,
+  withPluginMarketplaceRowRevision,
+  type CORE_CATALOG_PLUGIN_WRITE_INSTRUCTION_DEFINITIONS,
+  type CanopyCallerDescriptor,
+  type CanopyErrorPayload,
+  type CanopySchemaInput,
+  type CanopySchemaOutput,
+} from '@canopy/protocol/canopy-core';
+import type { BackgroundServiceUnreachableReason } from '@canopy/desktop-shared/lib/background-service-status';
+import {
+  getElectronDaemonConnections,
+  getElectronDaemonFilesContext,
+} from '../canopy-runtime/electron-daemon-access';
+import {
+  daemonUnreachableReason,
+  markUnreachable,
+} from '../canopy-runtime/electron-daemon-connection';
+import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
+import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
+import {
+  logMainProcessDebug,
+  logMainProcessWarn,
+} from './main-process-logging';
+import { getDataDir } from './paths';
+import { syncDaemonCatalogToken } from '../plugins/plugin-catalog-store';
+
+/**
+ * Electron main's `core.catalog.*` plugin/marketplace write route (CAN-3166 S9).
+ * Routes all 11 write instructions on macOS, Linux, and Windows over main's proven
+ * peer (`core.catalog.pluginWrite.local`). Validation/security refusals never fall
+ * back; only pre-send unreachable/data-root mismatch, unadvertised ops on an
+ * attached non-proven peer, `hostUnattached`, or a lapsed lease falls back in
+ * process. Post-send lost connections throw `same_idempotency_key` unless the
+ * session already declined `hostUnattached` for that same operation (CAN-9911
+ * T06 D2: the daemon attaches hosts per operation).
+ */
+
+/** Which hosts send plugin/marketplace writes to the daemon. macOS, Linux, and Windows. */
+export const DAEMON_PLUGIN_WRITE_PLATFORMS: Readonly<
+  Record<PlatformOperatingSystem, boolean>
+> = { darwin: true, linux: true, win32: true };
+
+export type PluginWriteFallbackCode =
+  | 'data_root_mismatch'
+  | 'daemon_unreachable'
+  | 'daemon_declined';
+
+export interface DaemonPluginWriteClient {
+  readonly instruction: ElectronDaemonClient['instruction'];
+  readonly signal: AbortSignal;
+  readonly manifest: Pick<
+    ElectronDaemonClient['manifest'],
+    'has' | 'schemaRevisions'
+  >;
+}
+
+export interface DaemonPluginWriteRouteOptions {
+  readonly platform?: PlatformOperatingSystem | null;
+  readonly reachable?: () => boolean;
+  readonly session?: () => Promise<DaemonPluginWriteClient | typeof IN_PROCESS>;
+  readonly unreachableReason?: (
+    error: unknown,
+  ) => BackgroundServiceUnreachableReason | null;
+  readonly onFallback?: (
+    code: PluginWriteFallbackCode,
+    reason: string,
+    unreachable?: BackgroundServiceUnreachableReason,
+  ) => void;
+  /**
+   * Runs once a send reached the daemon, whatever it answered, before the
+   * caller sees the outcome (never after a pre-effect decline). The daemon
+   * may have published the catalog, so main learns its token (CAN-9911).
+   */
+  readonly afterSend?: () => Promise<void>;
+}
+
+type PluginWriteDefs = typeof CORE_CATALOG_PLUGIN_WRITE_INSTRUCTION_DEFINITIONS;
+type PluginWriteOp = keyof PluginWriteDefs;
+type OpParams<K extends PluginWriteOp> = CanopySchemaInput<
+  PluginWriteDefs[K]['params']
+>;
+type OpResult<K extends PluginWriteOp> = CanopySchemaOutput<
+  PluginWriteDefs[K]['result']
+>;
+type StripMeta<T> = Omit<T, '_meta'> & { readonly idempotencyKey?: string };
+
+/**
+ * Why a write runs in process. `daemonDeclined`: the daemon has no host for
+ * the write (`hostUnattached`), so no send of this key ran it (CAN-9911 S1).
+ * An admission or per-request decline speaks only for its own send.
+ */
+export interface InProcessFallback {
+  readonly daemonDeclined: boolean;
+}
+
+const NOT_DECLINED: InProcessFallback = { daemonDeclined: false };
+const DAEMON_DECLINED: InProcessFallback = { daemonDeclined: true };
+
+export type RoutedOutcome<TDaemon, TInProcess> =
+  | { readonly routed: true; readonly result: TDaemon }
+  | { readonly routed: false; readonly result: TInProcess };
+
+type OpMethod<K extends PluginWriteOp> = <TInProcess>(
+  input: StripMeta<OpParams<K>>,
+  inProcess: (fallback?: InProcessFallback) => Promise<TInProcess>,
+) => Promise<RoutedOutcome<OpResult<K>, TInProcess>>;
+
+export interface DaemonPluginWriteRoute {
+  addMarketplace: OpMethod<'core.catalog.pluginMarketplace.add'>;
+  removeMarketplace: OpMethod<'core.catalog.pluginMarketplace.remove'>;
+  updateMarketplace: OpMethod<'core.catalog.pluginMarketplace.update'>;
+  refreshMarketplaces: OpMethod<'core.catalog.pluginMarketplace.refresh'>;
+  installExternal: OpMethod<'core.catalog.plugin.installExternal'>;
+  installBuiltIn: OpMethod<'core.catalog.plugin.installBuiltIn'>;
+  installForHarnesses: OpMethod<'core.catalog.plugin.installForHarnesses'>;
+  retryHarnessInstall: OpMethod<'core.catalog.plugin.retryHarnessInstall'>;
+  setCodexCompatDisabled: OpMethod<'core.catalog.plugin.codexCompat.setDisabled'>;
+  prepareCodexCompatibility: OpMethod<'core.catalog.plugin.codexCompat.prepare'>;
+  applyRecommendedPlugins: OpMethod<'core.catalog.recommendedPlugins.apply'>;
+}
+
+const owner = new AbortController();
+const IN_PROCESS = Symbol('in process');
+const UNKNOWN_OUTCOME_KINDS: ReadonlySet<string> = new Set([
+  'cancelled',
+  'deadline_exceeded',
+  'unavailable',
+  'internal',
+]);
+
+function hostPlatform(): PlatformOperatingSystem | null {
+  try {
+    return hostPlatformOperatingSystem();
+  } catch {
+    return null;
+  }
+}
+
+/** Reads only local state: a selected host and the daemon not latched unreachable. */
+export function selectDaemonPluginWrites(): boolean {
+  const platform = hostPlatform();
+  return (
+    platform !== null &&
+    DAEMON_PLUGIN_WRITE_PLATFORMS[platform] === true &&
+    !getElectronDaemonHealth().isLatched()
+  );
+}
+
+function defaultNoteFallback(
+  code: PluginWriteFallbackCode,
+  reason: string,
+  unreachable?: BackgroundServiceUnreachableReason,
+): void {
+  if (unreachable !== undefined) {
+    getElectronDaemonHealth().noteFallback(
+      'catalog_plugin_writes',
+      unreachable,
+    );
+  }
+  const log =
+    reason === CORE_CATALOG_PLUGIN_WRITE_CODES.hostUnattached
+      ? logMainProcessDebug
+      : logMainProcessWarn;
+  log('Catalog plugin write ran in process', { code, reason });
+}
+
+async function defaultAskSession(): Promise<
+  DaemonPluginWriteClient | typeof IN_PROCESS
+> {
+  getElectronDaemonHealth().setConsumerEnabled('catalog_plugin_writes', true);
+  let context: { authorityId: string; canonicalDataRoot: string };
+  try {
+    context = await getElectronDaemonFilesContext();
+  } catch (error) {
+    throw markUnreachable(error, 'host_unavailable');
+  }
+  if (context.canonicalDataRoot !== getDataDir()) {
+    defaultNoteFallback('data_root_mismatch', 'another data root spelling');
+    return IN_PROCESS;
+  }
+  const caller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-main:catalog-plugin-writes',
+    authorityId: context.authorityId,
+    interfaceKind: 'desktop',
+    grants: [CORE_CATALOG_PLUGIN_WRITE_GRANTS.local],
+  };
+  return (await getElectronDaemonConnections().get(caller, owner.signal))
+    .client;
+}
+
+function payloadOf(error: unknown): CanopyErrorPayload | null {
+  return error instanceof CanopyClientError ||
+    error instanceof CanopyOperationError
+    ? error.payload
+    : null;
+}
+
+function mayHaveCompleted(idempotencyKey: string): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    message:
+      'The plugin change may have completed. Refresh your plugins before trying again.',
+    details: { idempotencyKey },
+    retry: { kind: 'same_idempotency_key' },
+  });
+}
+
+function preEffectDeclinedReason(payload: CanopyErrorPayload): string | null {
+  // hostDeclined is one request's decline; only hostUnattached marks the
+  // session hostless for the operation (CAN-9911 S1).
+  if (
+    payload.kind === 'capability_unavailable' &&
+    (payload.code === CORE_CATALOG_PLUGIN_WRITE_CODES.hostUnattached ||
+      payload.code === CORE_CATALOG_PLUGIN_WRITE_CODES.hostDeclined)
+  ) {
+    return payload.code;
+  }
+  // Only the admission refusal is pre-effect: the lease fence's code-less
+  // `not_found` can come after the handler ran, so it stays unknown.
+  if (
+    payload.kind === 'not_found' &&
+    payload.code === undefined &&
+    payload.message === DAEMON_LEASE_REQUIRED_MESSAGE
+  ) {
+    return payload.kind;
+  }
+  return null;
+}
+
+function ipcFailure(payload: CanopyErrorPayload): {
+  success: false;
+  error: string;
+} {
+  return { success: false, error: payload.message };
+}
+
+function withMeta<T extends { readonly idempotencyKey?: string }>(
+  input: T,
+): {
+  readonly idempotencyKey: string;
+  readonly params: Omit<T, 'idempotencyKey'> & {
+    readonly _meta: { readonly idempotencyKey: string };
+  };
+} {
+  const { idempotencyKey: provided, ...body } = input;
+  const idempotencyKey = provided ?? randomUUID();
+  return { idempotencyKey, params: { ...body, _meta: { idempotencyKey } } };
+}
+
+export function createDaemonPluginWriteRoute(
+  options: DaemonPluginWriteRouteOptions = {},
+): DaemonPluginWriteRoute {
+  const resolvePlatform = (): PlatformOperatingSystem | null =>
+    options.platform === undefined ? hostPlatform() : options.platform;
+  const isReachable = (): boolean =>
+    options.reachable
+      ? options.reachable()
+      : !getElectronDaemonHealth().isLatched();
+  const getSession = options.session ?? defaultAskSession;
+  const getUnreachableReason =
+    options.unreachableReason ?? daemonUnreachableReason;
+  const noteFallback = options.onFallback ?? defaultNoteFallback;
+  const afterSend =
+    options.afterSend ?? ((): Promise<void> => Promise.resolve());
+  const hostless = createHostlessOperationLedger<DaemonPluginWriteClient>();
+
+  const outcomeUnknown = (
+    client: DaemonPluginWriteClient,
+    payload: CanopyErrorPayload | null,
+    error: unknown,
+  ): boolean => {
+    if (client.signal.aborted && !owner.signal.aborted) return true;
+    if (payload === null) return getUnreachableReason(error) !== null;
+    return (
+      payload.retry.kind === 'same_idempotency_key' ||
+      UNKNOWN_OUTCOME_KINDS.has(payload.kind) ||
+      // A code-less lease fence (expired or moved) can follow the effect.
+      ((payload.kind === 'not_found' ||
+        payload.kind === 'failed_precondition') &&
+        payload.code === undefined)
+    );
+  };
+
+  async function acquireSession(
+    operation: string,
+  ): Promise<DaemonPluginWriteClient | null> {
+    const platform = resolvePlatform();
+    if (
+      platform === null ||
+      DAEMON_PLUGIN_WRITE_PLATFORMS[platform] !== true ||
+      !isReachable()
+    ) {
+      return null;
+    }
+    let client: DaemonPluginWriteClient | typeof IN_PROCESS;
+    try {
+      client = await getSession();
+    } catch (error) {
+      const reason = getUnreachableReason(error);
+      if (reason === null) throw error;
+      noteFallback('daemon_unreachable', reason, reason);
+      return null;
+    }
+    if (client === IN_PROCESS) return null;
+    // A daemon before CAN-9911 refuses `origin`: those stay in process.
+    if (
+      !client.manifest.has('operations', operation) ||
+      (client.manifest.schemaRevisions?.get(operation) ?? 1) <
+        (CORE_CATALOG_PLUGIN_WRITE_REQUIRED_REVISIONS[operation] ?? 1)
+    ) {
+      noteFallback('daemon_declined', 'not_advertised');
+      return null;
+    }
+    return client;
+  }
+
+  async function send<K extends PluginWriteOp, TInProcess>(
+    operation: K,
+    prepared: { readonly idempotencyKey: string; readonly params: OpParams<K> },
+    inProcess: (fallback?: InProcessFallback) => Promise<TInProcess>,
+    onRefusal?: (payload: CanopyErrorPayload) => OpResult<K>,
+  ): Promise<RoutedOutcome<OpResult<K>, TInProcess>> {
+    const client = await acquireSession(operation);
+    if (client === null)
+      return { routed: false, result: await inProcess(NOT_DECLINED) };
+    // CAN-9911 T07: rows past 32 KiB only from a daemon that advertises them.
+    const params = withPluginMarketplaceRowRevision(
+      operation,
+      prepared.params,
+      client.manifest.schemaRevisions?.get(operation),
+    );
+    let result: OpResult<K>;
+    try {
+      result = await client.instruction(operation, params, {
+        signal: client.signal,
+      });
+    } catch (error) {
+      const payload = payloadOf(error);
+      const declined =
+        payload === null ? null : preEffectDeclinedReason(payload);
+      if (declined === null) await afterSend();
+      if (payload !== null) {
+        if (declined !== null) {
+          const unattached =
+            declined === CORE_CATALOG_PLUGIN_WRITE_CODES.hostUnattached;
+          if (unattached) hostless.declined(client, operation);
+          noteFallback('daemon_declined', declined);
+          return {
+            routed: false,
+            result: await inProcess(
+              unattached ? DAEMON_DECLINED : NOT_DECLINED,
+            ),
+          };
+        }
+      }
+      if (outcomeUnknown(client, payload, error)) {
+        if (hostless.isHostless(client, operation)) {
+          noteFallback('daemon_declined', 'hostless_session_lost');
+          return { routed: false, result: await inProcess(NOT_DECLINED) };
+        }
+        throw mayHaveCompleted(prepared.idempotencyKey);
+      }
+      if (payload !== null) {
+        if (onRefusal !== undefined) {
+          return { routed: true, result: onRefusal(payload) };
+        }
+        throw new CanopyOperationError(payload, error);
+      }
+      throw error;
+    }
+    await afterSend();
+    return { routed: true, result };
+  }
+
+  return {
+    addMarketplace: (req, fb) =>
+      send('core.catalog.pluginMarketplace.add', withMeta(req), fb, ipcFailure),
+    removeMarketplace: (req, fb) =>
+      send(
+        'core.catalog.pluginMarketplace.remove',
+        withMeta(req),
+        fb,
+        ipcFailure,
+      ),
+    updateMarketplace: (req, fb) =>
+      send(
+        'core.catalog.pluginMarketplace.update',
+        withMeta(req),
+        fb,
+        ipcFailure,
+      ),
+    refreshMarketplaces: (req, fb) =>
+      send(
+        'core.catalog.pluginMarketplace.refresh',
+        withMeta(req),
+        fb,
+        ipcFailure,
+      ),
+    installExternal: (req, fb) =>
+      send(
+        'core.catalog.plugin.installExternal',
+        withMeta(req),
+        fb,
+        ipcFailure,
+      ),
+    installBuiltIn: (req, fb) =>
+      send('core.catalog.plugin.installBuiltIn', withMeta(req), fb, ipcFailure),
+    installForHarnesses: (req, fb) =>
+      send('core.catalog.plugin.installForHarnesses', withMeta(req), fb),
+    retryHarnessInstall: (req, fb) =>
+      send('core.catalog.plugin.retryHarnessInstall', withMeta(req), fb),
+    setCodexCompatDisabled: (req, fb) =>
+      send(
+        'core.catalog.plugin.codexCompat.setDisabled',
+        withMeta(req),
+        fb,
+        ipcFailure,
+      ),
+    prepareCodexCompatibility: (req, fb) =>
+      send(
+        'core.catalog.plugin.codexCompat.prepare',
+        withMeta(req),
+        fb,
+        ipcFailure,
+      ),
+    applyRecommendedPlugins: (req, fb) =>
+      send('core.catalog.recommendedPlugins.apply', withMeta(req), fb),
+  };
+}
+
+export const daemonPluginWriteRoute: DaemonPluginWriteRoute =
+  createDaemonPluginWriteRoute({ afterSend: syncDaemonCatalogToken });

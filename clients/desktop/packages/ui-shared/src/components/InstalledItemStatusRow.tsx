@@ -7,6 +7,7 @@ import type {
   InstalledItemStatus,
   InstalledItemTarget,
   InstalledItemUninstallTarget,
+  UninstallInstalledItemRequest,
 } from '@canopy/protocol/installed-items';
 import { INSTALLED_ITEM_MARKETPLACE_OWNED_REASON } from '@canopy/protocol/installed-items';
 import {
@@ -48,9 +49,9 @@ import { IconCircleQuestionmark } from '../icons/AppGlyphs.generated';
 import { ArrowUpRightIcon } from '../icons/AppIcons';
 import { ErrorBanner } from '../primitives/StatusBlocks';
 import { Tooltip } from '../primitives/Tooltip';
-import { DataTable } from '../primitives/DataTable';
 import { UninstallConfirmDialog } from './UninstallConfirmDialog';
-import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
+import { InstalledItemRemovalScope } from './InstalledItemRemovalScope';
+import type { InstalledItemRemovalScopeRow } from '../lib/installed-entry-batch';
 
 /**
  * Installed-item status surfaces (CAN-4255).
@@ -71,8 +72,13 @@ export type InstalledItemSetStatus = (
   status: InstalledItemStatus,
 ) => Promise<InstalledItemMutationOutcome>;
 
+/**
+ * Uninstalls `target`; `companions` are the linked copies its confirmation
+ * listed (`batchRemovalPlan`), and main removes only those (CAN-9832).
+ */
 export type InstalledItemUninstall = (
   target: InstalledItemUninstallTarget,
+  companions?: UninstallInstalledItemRequest['companions'],
 ) => Promise<InstalledItemMutationOutcome>;
 
 export interface InstalledItemStatusControlProps {
@@ -345,18 +351,6 @@ function ManageSourceMoreMenu({
   );
 }
 
-/** One installed copy an uninstall removes, for the confirmation's list. */
-export interface InstalledItemRemovalScopeRow {
-  readonly id: string;
-  /** The copy's plugin name. */
-  readonly name: string;
-  /** The copy's publisher, shown after the name and hidden from replay. */
-  readonly publisher?: string;
-  readonly harness?: string;
-  /** The marketplace the copy comes from. */
-  readonly source?: string;
-}
-
 export interface InstalledItemStatusRowProps {
   /**
    * The installed copies one Uninstall removes together. With more than one,
@@ -618,48 +612,11 @@ export function InstalledItemStatusRow({
           title={`${confirming} ${itemName}?`}
           message={
             removalScope && removalScope.length > 1 ? (
-              <span className="flex flex-col gap-3 text-left">
-                <span>{`This removes ${itemName} from all of these:`}</span>
-                <DataTable
-                  testId={`${testId}-uninstall-scope`}
-                  caption={`Copies of ${itemName} that Uninstall removes`}
-                  layout="fixed"
-                  rows={removalScope}
-                  rowKey={(row) => row.id}
-                  columns={[
-                    {
-                      key: 'plugin',
-                      header: 'Plugin',
-                      rowHeader: true,
-                      overflow: 'wrap',
-                      render: (row) =>
-                        row.publisher ? (
-                          <>
-                            {`${row.name} (`}
-                            <span className={REPLAY_BLOCK_CLASS}>
-                              {row.publisher}
-                            </span>
-                            )
-                          </>
-                        ) : (
-                          row.name
-                        ),
-                    },
-                    {
-                      key: 'harness',
-                      header: 'Harness',
-                      overflow: 'wrap',
-                      render: (row) => row.harness ?? '',
-                    },
-                    {
-                      key: 'marketplace',
-                      header: 'Marketplace',
-                      overflow: 'wrap',
-                      render: (row) => row.source ?? '',
-                    },
-                  ]}
-                />
-              </span>
+              <InstalledItemRemovalScope
+                itemName={itemName}
+                rows={removalScope}
+                testId={`${testId}-uninstall-scope`}
+              />
             ) : (
               (ready.item.uninstallDescription ?? `This removes ${itemName}.`)
             )

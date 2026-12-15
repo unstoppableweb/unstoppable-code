@@ -15,6 +15,7 @@ import type {
   AdvisorRecordsActionHost,
   PersonConfirmation,
 } from './advisor-records-actions';
+import { addLedgerEntryAsChat, searchLedgerEntriesAsChat } from '../ipc/ledger';
 
 /** `core.initiatedWork.watcher.delete`'s per-watcher outcomes, inside its report. */
 const DeleteReportSchema = z.object({
@@ -103,14 +104,9 @@ export function mainAdvisorRecordsActionHost(options: {
     chatId: destination.chatId,
     callKey,
     searchFeed: async (scope, params) =>
-      (await import('../ipc/ledger')).searchLedgerEntriesAsChat(
-        getActiveDesktopRuntime(),
-        chat,
-        scope,
-        params,
-      ),
+      searchLedgerEntriesAsChat(getActiveDesktopRuntime(), chat, scope, params),
     addFeedEntry: async (scope, requestKey, params) =>
-      (await import('../ipc/ledger')).addLedgerEntryAsChat(
+      addLedgerEntryAsChat(
         getActiveDesktopRuntime(),
         chat,
         scope,

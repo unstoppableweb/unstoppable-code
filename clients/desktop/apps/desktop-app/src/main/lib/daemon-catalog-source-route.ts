@@ -1,7 +1,6 @@
 import { CanopyClientError } from '@canopy/core-client';
-import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
-  CanopyOperationError,
   type CanopyDispatcherHandlerMap,
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
@@ -21,19 +20,27 @@ import {
 } from '../canopy-runtime/electron-daemon-access';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { isDaemonRoutableCaller } from '../canopy-runtime/daemon-routable-caller';
+import {
+  daemonHostPlatform,
+  daemonNotOfferedError,
+  daemonUnavailableError,
+  declinedKind,
+  selectDaemonMcpCurated,
+} from './daemon-mcp-curated-route';
 import { logMainProcessWarn } from './main-process-logging';
-import { getDataDir } from './paths';
+import { getDataDir, isSameDataRoot } from './paths';
 
 /**
  * Electron main's `core.catalog.source.list` on the daemon (CAN-9057). On a
  * selected host main's own callers read the plugin cache's sources from the
  * daemon, which reads the same cache file without a reader lease. Only main
  * knows which refreshes run, so a read while one runs, or one that a refresh
- * starts or ends under, reads in process. So do a host that isn't selected, a
- * daemon latched or found unreachable, a data root main spells differently,
- * a session that closes under the read, a lapsed lease and an older daemon
- * without the operation. Any other refusal is the answer. Each in-process
- * fallback is logged with its code and reason only.
+ * starts or ends under, reads in process. A host that isn't selected, a
+ * daemon latched or found unreachable, another data root (compared as real
+ * paths, then by device and inode; case is never folded by name), a session that closes under the read and a lapsed lease throw retryable
+ * `unavailable`; a daemon without the operation throws `capability_unavailable`
+ * with `retry: never`. Any other refusal is the answer. Each is logged with
+ * its code and reason only.
  */
 
 type SourceListHandler = CanopyDispatcherHandlerMap<
@@ -42,34 +49,21 @@ type SourceListHandler = CanopyDispatcherHandlerMap<
 type CatalogSourceListParams = Parameters<SourceListHandler>[0];
 type CatalogSourceListResult = Awaited<ReturnType<SourceListHandler>>;
 
-/** Which hosts read catalog sources from the daemon. Windows stays in process. */
+/** Which hosts read catalog sources from the daemon. macOS, Linux and Windows. */
 export const DAEMON_CATALOG_SOURCE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
   darwin: true,
   linux: true,
-  win32: false,
+  win32: true,
 };
-
-function hostPlatform(): PlatformOperatingSystem | null {
-  try {
-    return hostPlatformOperatingSystem();
-  } catch {
-    return null;
-  }
-}
 
 /** Reads only local state: a selected host and the daemon not latched unreachable. */
 export function selectDaemonCatalogSourceList(): boolean {
-  const platform = hostPlatform();
-  return (
-    platform !== null &&
-    DAEMON_CATALOG_SOURCE_PLATFORMS[platform] === true &&
-    !getElectronDaemonHealth().isLatched()
-  );
+  return selectDaemonMcpCurated(DAEMON_CATALOG_SOURCE_PLATFORMS);
 }
 
-/** Why a selected read ran in process; logged with nothing else. */
+/** Why the catalog source read logged a fallback or threw unavailable. */
 export type CatalogSourceFallbackCode =
   | 'refresh_running'
   | 'refresh_changed'
@@ -78,15 +72,18 @@ export type CatalogSourceFallbackCode =
   | 'daemon_declined';
 
 function noteFallback(code: CatalogSourceFallbackCode, reason: string): void {
-  logMainProcessWarn('Catalog source list read in process', { code, reason });
+  logMainProcessWarn('Catalog source list unavailable', { code, reason });
+}
+
+function unavailableSourceError(): CanopyOperationError {
+  return daemonUnavailableError();
 }
 
 const owner = new AbortController();
-const IN_PROCESS = Symbol('in process');
 
 async function askDaemon(
   params: CatalogSourceListParams,
-): Promise<CatalogSourceListResult | typeof IN_PROCESS> {
+): Promise<CatalogSourceListResult> {
   getElectronDaemonHealth().setConsumerEnabled('catalog_source_list', true);
   let context: { authorityId: string; canonicalDataRoot: string };
   try {
@@ -94,9 +91,9 @@ async function askDaemon(
   } catch (error) {
     throw markUnreachable(error, 'host_unavailable');
   }
-  if (context.canonicalDataRoot !== getDataDir()) {
+  if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir()))) {
     noteFallback('data_root_mismatch', 'another data root spelling');
-    return IN_PROCESS;
+    throw unavailableSourceError();
   }
   const caller: CanopyCallerDescriptor = {
     principalId: 'local-desktop-user',
@@ -117,30 +114,18 @@ async function askDaemon(
   }
 }
 
-/** A lapsed lease, or an older daemon without the operation. */
-function declinedKind(error: unknown): string | null {
-  const payload =
-    error instanceof CanopyClientError || error instanceof CanopyOperationError
-      ? error.payload
-      : undefined;
-  return payload?.kind === 'not_found' ||
-    payload?.kind === 'capability_unavailable'
-    ? payload.kind
-    : null;
-}
-
-/** The source list: the daemon's answer where selected, else `inProcess`. */
+/** The source list: the daemon's answer where selected, else `inProcess` for refresh gates. */
 export async function readCatalogSourcesInDaemon(
   params: CatalogSourceListParams,
   inProcess: () => Promise<CatalogSourceListResult>,
 ): Promise<CatalogSourceListResult> {
-  if (!selectDaemonCatalogSourceList()) return inProcess();
+  if (!selectDaemonCatalogSourceList()) throw unavailableSourceError();
   const before = catalogRefreshState();
   if (before.running) {
     noteFallback('refresh_running', 'a catalog refresh is running');
     return inProcess();
   }
-  let answer: CatalogSourceListResult | typeof IN_PROCESS;
+  let answer: CatalogSourceListResult;
   try {
     answer = await askDaemon(params);
   } catch (error) {
@@ -148,18 +133,19 @@ export async function readCatalogSourcesInDaemon(
     if (reason !== null) {
       getElectronDaemonHealth().noteFallback('catalog_source_list', reason);
       noteFallback('daemon_unreachable', reason);
-      return inProcess();
+      throw unavailableSourceError();
     }
     const declined = declinedKind(error);
     if (declined !== null) {
       noteFallback('daemon_declined', declined);
-      return inProcess();
+      throw declined === 'capability_unavailable'
+        ? daemonNotOfferedError()
+        : unavailableSourceError();
     }
     throw error instanceof CanopyClientError
       ? new CanopyOperationError(error.payload, error)
       : error;
   }
-  if (answer === IN_PROCESS) return inProcess();
   if (catalogRefreshState().generation !== before.generation) {
     noteFallback('refresh_changed', 'a catalog refresh started or ended');
     return inProcess();
@@ -177,4 +163,32 @@ export function withDaemonCatalogSourceList(
           inProcess(params, context),
         )
       : inProcess(params, context);
+}
+
+/**
+ * The catalog source daemon route gateway returned by the Lane 7 seam
+ * (CAN-9913). Each field is a function already owned by this module; callers
+ * resolving the gateway through `DAEMON_DOMAIN_IDS.catalog` get the same
+ * route helpers without coupling directly to this module.
+ */
+export interface CatalogSourceDaemonRoute {
+  selectDaemonCatalogSourceList: typeof selectDaemonCatalogSourceList;
+  readCatalogSourcesInDaemon: typeof readCatalogSourcesInDaemon;
+  withDaemonCatalogSourceList: typeof withDaemonCatalogSourceList;
+}
+
+/**
+ * Returns the catalog source daemon route gateway when this platform routes
+ * `core.catalog.source.list` through the daemon, or `null` on ineligible
+ * platforms (CAN-9913). Gate is `DAEMON_CATALOG_SOURCE_PLATFORMS`.
+ */
+export function createCatalogSourceDaemonRoute(): CatalogSourceDaemonRoute | null {
+  const platform = daemonHostPlatform();
+  if (platform === null || !DAEMON_CATALOG_SOURCE_PLATFORMS[platform])
+    return null;
+  return {
+    selectDaemonCatalogSourceList,
+    readCatalogSourcesInDaemon,
+    withDaemonCatalogSourceList,
+  };
 }

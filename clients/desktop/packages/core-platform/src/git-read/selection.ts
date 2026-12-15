@@ -1,10 +1,9 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { constants } from 'node:fs';
 import { access, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import {
-  GitIgnoreHostError,
-  type GitIgnoreHostFailureCode,
   getGitExecutableDetectionMode,
   getGitExecutableProbeOrder,
   getLinuxGitCandidates,
@@ -15,6 +14,10 @@ import {
   parseWhereExeOutput,
   shouldJoinGitExecutableDetection,
 } from '@canopy/core-runtime/node';
+import {
+  GitIgnoreHostError,
+  type GitIgnoreHostFailureCode,
+} from '@canopy/core-runtime/node/filesystem/read-only-directory-inputs';
 import type {
   GitExecutableSelectionFacts,
   GitExecutableSelectionOrigin,
@@ -90,6 +93,29 @@ export interface SelectionOptions {
   readonly uid: () => number | undefined;
 }
 
+/**
+ * Why validation refused a chosen Git (CAN-9912): the protocol's
+ * `CONFIG_GIT_EXECUTABLE_REJECTIONS`, one per check `validate` makes.
+ */
+export type GitCandidateRejection =
+  | 'not-absolute'
+  | 'not-git-exe'
+  | 'shim'
+  | 'missing'
+  | 'not-a-file'
+  | 'not-executable'
+  | 'inaccessible'
+  | 'no-version'
+  | 'smoke-failed';
+
+export type GitCandidateVerdict =
+  | {
+      readonly accepted: true;
+      readonly path: string;
+      readonly version: string;
+    }
+  | { readonly accepted: false; readonly reason: GitCandidateRejection };
+
 export interface GitSelection {
   /**
    * The executable for one chunk; reads the saved value only when needed.
@@ -102,9 +128,11 @@ export interface GitSelection {
     signal: AbortSignal,
   ): Promise<SelectedGit>;
   /**
-   * The selection `select` would make, as facts without its path. `recheck`
-   * skips the fast path that keeps an unchanged earlier selection. Windows
-   * observations always validate anew; forced Windows rechecks do not join
+   * The selection `select` would make, as facts with its path. `recheck`
+   * skips the fast path that keeps an unchanged earlier selection and the
+   * remembered rejection of an unchanged explicit value; on Linux it also
+   * awaits a fresh login PATH before discovery. Windows observations
+   * always validate anew; forced Windows and Linux rechecks do not join
    * in-flight detection. A selection failure is a result; an abort or a
    * failed saved-value read rejects.
    */
@@ -114,6 +142,17 @@ export interface GitSelection {
     signal: AbortSignal,
     recheck: boolean,
   ): Promise<GitExecutableSelectionFacts>;
+  /**
+   * Validates one chosen file as `select` validates an explicit value, for
+   * Settings' Browse (CAN-9912). It keeps and forgets nothing: the next
+   * selection reads the saved value as before. A stop, the detection
+   * deadline or `signal` rejects.
+   */
+  validateCandidate(
+    this: void,
+    candidate: string,
+    signal: AbortSignal,
+  ): Promise<GitCandidateVerdict>;
   /** Starts a stale login-PATH refresh where discovery uses one. */
   prewarm(this: void): void;
   /** `idle` once no detection or login-PATH refresh runs. */
@@ -126,7 +165,7 @@ const LINUX_DEFAULT_PATH =
   '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
 const LINUX_PATH_MARKER = '__CANOPY_LOGIN_PATH__';
 
-/** Ends a whole detection: the host stopped or the detection's deadline passed. */
+/** Ends a whole detection: host stop, no Windows waiters, or deadline. */
 class DetectionEnded extends Error {
   constructor(readonly code: 'stopped' | 'deadline_exceeded') {
     super(code);
@@ -140,6 +179,34 @@ class DetectionEnded extends Error {
 interface Scope {
   readonly deadlineAt: number;
   readonly signal: AbortSignal;
+}
+
+// A caller that reserves filesystem capacity needs the actual completion of
+// selection and its lookups, even when cancellation wins the reply race.
+const selectionWork = new AsyncLocalStorage<Set<Promise<unknown>>>();
+
+export async function withGitSelectionSettlement<T>(
+  run: () => Promise<T>,
+): Promise<T> {
+  const pending = new Set<Promise<unknown>>();
+  try {
+    return await selectionWork.run(pending, run);
+  } finally {
+    // An in-flight selection can start a lookup while we wait for it.
+    while (pending.size) await Promise.allSettled([...pending]);
+  }
+}
+
+export function trackSelection<T>(work: Promise<T>): Promise<T> {
+  const pending = selectionWork.getStore();
+  if (pending) {
+    pending.add(work);
+    const settled = (): void => {
+      pending.delete(work);
+    };
+    void work.then(settled, settled);
+  }
+  return work;
 }
 
 /** `work()`, or the first signal's abort reason; `work` itself runs on. */
@@ -172,7 +239,7 @@ async function within<T>(
     );
     let pending: Promise<T>;
     try {
-      pending = work();
+      pending = trackSelection(work());
     } catch (error) {
       return finish({ error });
     }
@@ -208,6 +275,7 @@ type Verdict =
       readonly rejected: true;
       readonly identity: string | undefined;
       readonly unusable: boolean;
+      readonly reason: GitCandidateRejection;
     };
 
 type Detected = (
@@ -297,7 +365,8 @@ function createWork(): {
  * Desktop's `detectGitExecutableInternal` and `getResolvedGitExecutableForSpawn`
  * (apps/desktop-app git-executable.ts), read-only: nothing is installed,
  * saved, cleared or published. Outside Windows, a failed explicit value is
- * remembered for `revalidateMs` while its file is unchanged instead of cleared.
+ * remembered for `revalidateMs` while its file is unchanged instead of cleared;
+ * a forced recheck validates it anew.
  */
 export function createGitSelection(options: SelectionOptions): GitSelection {
   const { os, environment, probeDirectory, runner, io, now, timing } = options;
@@ -357,7 +426,12 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
   // ----------------------------------------------------------------- probes
 
   /** A scope from now; `close` once its work settles. */
-  function openScope(): Scope & { close(this: void): void } {
+  function openScope(): Scope & {
+    stop(this: void): void;
+    /** Ends the scope with the caller's own reason (CAN-9912 Browse). */
+    cancel(this: void, reason: unknown): void;
+    close(this: void): void;
+  } {
     const deadlineAt = performance.now() + timing.detectionDeadlineMs;
     const ending = new AbortController();
     const host = options.hostSignal;
@@ -372,6 +446,8 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
     return {
       deadlineAt,
       signal: ending.signal,
+      stop,
+      cancel: (reason): void => ending.abort(reason),
       close: (): void => {
         clearTimeout(timer);
         host.removeEventListener('abort', stop);
@@ -398,11 +474,19 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
           cwd: probeDirectory,
           environment,
           deadlineAt: scope.deadlineAt,
+          signal: scope.signal,
         }),
       );
     } catch (error) {
       if (error instanceof DetectionEnded) throw error;
       if (options.hostSignal.aborted) throw new DetectionEnded('stopped');
+      // A scope its caller cancelled ends here, never as a failed probe; a
+      // stop or deadline keeps the handling below.
+      if (
+        scope.signal.aborted &&
+        !(scope.signal.reason instanceof DetectionEnded)
+      )
+        throw scope.signal.reason;
       const cause =
         error instanceof GitReadError && error.code === 'cleanup_unconfirmed'
           ? error.failure
@@ -530,9 +614,15 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
     return loginPath ?? loginPathFallback();
   }
 
-  /** Linux: desktop awaits `prewarmLoginShellPath` before discovery. */
-  async function awaitedLoginPath(scope: Scope): Promise<string> {
-    if (!loginPathFresh()) await scoped(scope, refreshLoginPath);
+  /**
+   * Linux: desktop awaits `prewarmLoginShellPath` before discovery; a forced
+   * recheck refreshes even a fresh login PATH, sharing an in-flight probe.
+   */
+  async function awaitedLoginPath(
+    scope: Scope,
+    force: boolean,
+  ): Promise<string> {
+    if (force || !loginPathFresh()) await scoped(scope, refreshLoginPath);
     return loginPath ?? loginPathFallback();
   }
 
@@ -543,28 +633,42 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
     const value = candidate.trim();
     let identity: string | undefined;
     let unusable = true;
-    const reject = (): Verdict => ({ rejected: true, identity, unusable });
-    if (!value || !isHostAbsolute(os, value)) return reject();
-    if (os === 'darwin' && isMacGitShim(value)) return reject();
-    if (os === 'win32' && path.win32.basename(value).toLowerCase() !== 'git.exe') return reject(); // prettier-ignore
+    const reject = (reason: GitCandidateRejection): Verdict => ({
+      rejected: true,
+      identity,
+      unusable,
+      reason,
+    });
+    if (!value || !isHostAbsolute(os, value)) return reject('not-absolute');
+    if (os === 'darwin' && isMacGitShim(value)) return reject('shim');
+    if (os === 'win32' && path.win32.basename(value).toLowerCase() !== 'git.exe') return reject('not-git-exe'); // prettier-ignore
 
     let target = value;
     let validated: string;
+    let step: 'lookup' | 'access' = 'lookup';
     try {
       if (os === 'darwin') {
         target = await scoped(scope, () => io.realpath(value));
-        if (isMacGitShim(target)) return reject();
+        if (isMacGitShim(target)) return reject('shim');
       }
       const found = await scoped(scope, () => io.stat(target));
       validated = identity = executableIdentity(found);
-      if (!found.isFile()) return reject();
+      if (!found.isFile()) return reject('not-a-file');
+      step = 'access';
       if (os === 'linux') await scoped(scope, () => io.access(target));
     } catch (error) {
       scope.signal.throwIfAborted();
       identity ??= identityOfError(error);
       // Desktop Windows detection treats every failed stat as a missing file.
-      unusable = os !== 'win32' && !missing(errnoCode(error));
-      return reject();
+      const absent = os === 'win32' || missing(errnoCode(error));
+      unusable = !absent;
+      return reject(
+        absent
+          ? 'missing'
+          : step === 'access'
+            ? 'not-executable'
+            : 'inaccessible',
+      );
     }
 
     const probed = await probe({ kind: 'git-version', executable: target }, scope); // prettier-ignore
@@ -573,7 +677,7 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
           numeric: os === 'linux',
         })
       : null;
-    if (!version) return reject();
+    if (!version) return reject('no-version');
     if (os === 'darwin') {
       const smoke = await probe(
         {
@@ -583,7 +687,7 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
         },
         scope,
       );
-      if (!exitedZero(smoke)) return reject();
+      if (!exitedZero(smoke)) return reject('smoke-failed');
     }
     return { path: target, version, identity: validated };
   }
@@ -644,11 +748,37 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
   // ------------------------------------------------------- shared selection
 
   let accepted: Accepted | null = null;
-  /** Pending detections by key; each settles by its own deadline. */
-  const inFlight = new Map<
-    string,
-    { readonly token: symbol; readonly work: Promise<Detected> }
-  >();
+  interface Detection {
+    readonly token: symbol;
+    readonly work: Promise<Detected>;
+    readonly stop: () => void;
+    waiters: number;
+  }
+  const inFlight = new Map<string, Detection>();
+
+  // Stop Windows PATH discovery before the next filesystem probe,
+  // synchronously on the last abort, even if the current stat
+  // settles in the same turn. Its raw promise remains in selectionWork.
+  function waitForDetection(
+    key: string,
+    detection: Detection,
+    signal: AbortSignal,
+  ): Promise<Detected> {
+    if (os !== 'win32') return detection.work;
+    detection.waiters++;
+    const leave = (): void => {
+      if (--detection.waiters > 0) return;
+      if (inFlight.get(key) === detection) inFlight.delete(key);
+      if (current === detection.token) current = null;
+      detection.stop();
+    };
+    if (signal.aborted) leave();
+    else signal.addEventListener('abort', leave, { once: true });
+    return detection.work.finally(() =>
+      signal.removeEventListener('abort', leave),
+    );
+  }
+
   /**
    * The detection serving the latest request: the only one that records.
    * `null` while that request needs none.
@@ -685,19 +815,26 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
 
   /**
    * An explicit value (saved or override): skipped while rejected for an
-   * unchanged file, else validated. Windows always retries during detection.
-   * Only the current detection records.
+   * unchanged file, else validated. Windows and forced rechecks always
+   * retry, so a repaired Git is seen at once. Only the current detection
+   * records.
    */
   async function tryExplicit(
     value: string,
     knownIdentity: string | undefined,
     scope: Scope,
     isCurrent: () => boolean,
+    force: boolean,
   ): Promise<
     Validated | { readonly rejectedAt: number; readonly unusable: boolean }
   > {
     const prior = rejections.get(value);
-    if (os !== 'win32' && prior && now() - prior.at < timing.revalidateMs) {
+    if (
+      os !== 'win32' &&
+      !force &&
+      prior &&
+      now() - prior.at < timing.revalidateMs
+    ) {
       const identity =
         knownIdentity ?? (await identityOf(value, [scope.signal]));
       if (identity === prior.identity)
@@ -726,6 +863,7 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
     savedIdentity: string,
     scope: Scope,
     isCurrent: () => boolean,
+    force: boolean,
   ): Promise<Detected> {
     let revalidateAt = Number.POSITIVE_INFINITY;
     let foundUnusable = false;
@@ -733,7 +871,13 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
     if (saved) explicit.push([saved, savedIdentity]);
     if (override && override !== saved) explicit.push([override, undefined]);
     for (const [value, identity] of explicit) {
-      const outcome = await tryExplicit(value, identity, scope, isCurrent);
+      const outcome = await tryExplicit(
+        value,
+        identity,
+        scope,
+        isCurrent,
+        force,
+      );
       if ('path' in outcome)
         return {
           ...outcome,
@@ -778,6 +922,7 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
     savedIdentity: string,
     scope: Scope,
     isCurrent: () => boolean,
+    force: boolean,
   ): Promise<Detected> {
     const explicit = saved || override;
     if (explicit) {
@@ -786,6 +931,7 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
         saved ? savedIdentity : undefined,
         scope,
         isCurrent,
+        force,
       );
       if ('path' in outcome)
         return {
@@ -810,7 +956,7 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
       if (isCurrent() && linuxDiscovered === cached) linuxDiscovered = null;
     }
     for (const { path: candidate, source } of getLinuxGitCandidates(
-      await awaitedLoginPath(scope),
+      await awaitedLoginPath(scope, force),
     )) {
       const verdict = await validate(candidate, scope);
       if ('path' in verdict) return accept(verdict, source);
@@ -826,8 +972,9 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
     saved: string,
     savedIdentity: string,
     isServing: () => boolean,
+    scope: ReturnType<typeof openScope>,
+    force: boolean,
   ): Promise<Detected> {
-    const scope = openScope();
     const isCurrent = (): boolean => isServing() && !scope.signal.aborted;
     let wingetAvailable = false;
     const windowsFacts = (): { wingetAvailable?: boolean } =>
@@ -844,8 +991,14 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
       }
       const detected =
         os === 'linux'
-          ? await detectLinux(saved, savedIdentity, scope, isCurrent)
-          : await detectMacOrWindows(saved, savedIdentity, scope, isCurrent);
+          ? await detectLinux(saved, savedIdentity, scope, isCurrent, force)
+          : await detectMacOrWindows(
+              saved,
+              savedIdentity,
+              scope,
+              isCurrent,
+              force,
+            );
       return { ...detected, ...windowsFacts() };
     } catch (error) {
       return {
@@ -859,8 +1012,9 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
   }
 
   /**
-   * Single-flight per key unless a Windows recheck is forced. The latest
-   * request's detection, started or joined, is current.
+   * Single-flight per key unless a Windows or Linux recheck is forced (as
+   * desktop: a forced Linux recheck must not reuse a login PATH read before
+   * it). The latest request's detection, started or joined, is current.
    */
   function detect(
     key: string,
@@ -868,14 +1022,12 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
     savedIdentity: string,
     isLatest: () => boolean,
     force: boolean,
+    signal: AbortSignal,
   ): Promise<Detected> {
     const pending = inFlight.get(key);
-    if (
-      pending &&
-      (os !== 'win32' || shouldJoinGitExecutableDetection(os, force))
-    ) {
+    if (pending && shouldJoinGitExecutableDetection(os, force)) {
       if (isLatest()) current = pending.token;
-      return pending.work;
+      return waitForDetection(key, pending, signal);
     }
     if (options.hostSignal.aborted)
       return Promise.resolve({ failure: 'stopped' });
@@ -883,18 +1035,21 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
     if (isLatest()) current = token;
     const isServing = (): boolean =>
       current === token && !options.hostSignal.aborted;
+    const scope = openScope();
     const detection = work.track(
-      runDetection(saved, savedIdentity, isServing).then((detected) => {
-        if (inFlight.get(key)?.token === token) inFlight.delete(key);
-        if (isServing())
-          accepted = 'path' in detected ? { ...detected, key, saved } : null;
-        return detected;
-      }),
+      runDetection(saved, savedIdentity, isServing, scope, force).then(
+        (detected) => {
+          if (inFlight.get(key)?.token === token) inFlight.delete(key);
+          if (isServing())
+            accepted = 'path' in detected ? { ...detected, key, saved } : null;
+          return detected;
+        },
+      ),
     );
+    const flight = { token, work: detection, stop: scope.stop, waiters: 0 };
     // A Windows recheck delayed in stat must not replace newer joinable work.
-    if (os !== 'win32' || isLatest())
-      inFlight.set(key, { token, work: detection });
-    return detection;
+    if (os !== 'win32' || isLatest()) inFlight.set(key, flight);
+    return waitForDetection(key, flight, signal);
   }
 
   /**
@@ -1013,7 +1168,14 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
       throw new GitIgnoreHostError('selection_rejected');
     }
     throwIfEnded(requested);
-    const detected = await detect(key, saved, savedIdentity, isLatest, recheck);
+    const detected = await detect(
+      key,
+      saved,
+      savedIdentity,
+      isLatest,
+      recheck,
+      signal,
+    );
     if ('failure' in detected)
       throw os === 'win32'
         ? new SelectionFailed(detected)
@@ -1035,9 +1197,15 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
     if (os === 'linux' && !linuxDiscovery)
       return { executable: override || 'git', version: undefined };
     try {
-      const { executable, version, identity } = await selectOnce(
-        readSaved,
-        signal,
+      // One shared read may run eight Git commands, but only one of its
+      // preference reads or executable lookups may use a worker at a time.
+      // Recheck after waking alongside other waiters. Register the winner
+      // before yielding, and let the subprocess run outside this queue.
+      const pending = selectionWork.getStore();
+      while (pending?.size) await Promise.allSettled([...pending]);
+      signal.throwIfAborted();
+      const { executable, version, identity } = await trackSelection(
+        selectOnce(readSaved, signal),
       );
       return identity === undefined
         ? { executable, version }
@@ -1054,7 +1222,7 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
     recheck: boolean,
   ): Promise<GitExecutableSelectionFacts> {
     if (os === 'linux' && !linuxDiscovery)
-      return { ready: true, version: null, origin: 'unvalidated', override: Boolean(override) }; // prettier-ignore
+      return { ready: true, version: null, path: override || null, origin: 'unvalidated', override: Boolean(override) }; // prettier-ignore
     let saved = '';
     const reading = async (readSignal: AbortSignal): Promise<unknown> => {
       const raw = await readSaved(readSignal);
@@ -1066,6 +1234,7 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
       return {
         ready: true,
         version: chosen.version ?? null,
+        path: chosen.executable,
         origin: chosen.origin,
         override: Boolean(override),
         ...(os === 'win32'
@@ -1101,6 +1270,36 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
     }
   }
 
+  async function validateCandidate(
+    candidate: string,
+    signal: AbortSignal,
+  ): Promise<GitCandidateVerdict> {
+    signal.throwIfAborted();
+    if (options.hostSignal.aborted) throw new GitIgnoreHostError('stopped');
+    const scope = openScope();
+    // The caller's abort ends the probes too: none starts after it, and a
+    // running one is killed. The scope stays open, and the work tracked for
+    // idle, until the validation itself settles.
+    const cancel = (): void => scope.cancel(signal.reason);
+    signal.addEventListener('abort', cancel, { once: true });
+    const validating = work.track(
+      validate(candidate, scope).finally(() => {
+        signal.removeEventListener('abort', cancel);
+        scope.close();
+      }),
+    );
+    try {
+      const verdict = await within(() => validating, [signal, scope.signal]);
+      return 'rejected' in verdict
+        ? { accepted: false, reason: verdict.reason }
+        : { accepted: true, path: verdict.path, version: verdict.version };
+    } catch (error) {
+      if (error instanceof DetectionEnded)
+        throw new GitIgnoreHostError(error.code);
+      throw error;
+    }
+  }
+
   function prewarm(): void {
     if (os === 'darwin' || linuxDiscovery)
       if (!loginPathFresh()) void refreshLoginPath();
@@ -1109,6 +1308,7 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
   return Object.freeze({
     select,
     observe,
+    validateCandidate,
     prewarm,
     whenIdle: (signal: AbortSignal) => work.whenIdle(signal),
   });

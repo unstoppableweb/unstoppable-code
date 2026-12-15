@@ -17,6 +17,7 @@ import {
 } from '@canopy/ui-shared/icons/AppIcons';
 import { ClaudeLogo } from '@canopy/ui-shared/icons';
 import { ARTIFACTS_PAGE_TITLE } from '../../shared-artifacts/page-labels';
+import { OrchestratorGlyph } from '../../orchestrator/OrchestratorGlyph';
 
 /**
  * Re-exported so hosts get the key union from one import alongside the
@@ -56,7 +57,13 @@ export function getSidebarNavItemDefs(
     'app-advisor': {
       key: 'app-advisor',
       label: ORCHESTRATOR_LABEL,
-      icon: <AppAdvisorIcon size={iconSize} />,
+      // CAN-10020: the avatar picked in its settings, else its mark.
+      icon: (
+        <OrchestratorGlyph
+          size="xs"
+          fallback={<AppAdvisorIcon size={iconSize} />}
+        />
+      ),
     },
     // One row for the Automations, Pipelines and Watchers panels (CAN-3980).
     workflows: {

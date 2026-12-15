@@ -4,6 +4,8 @@ import type {
   CoreWorkEntryDeleteResult,
   CoreWorkEntryReorderParams,
   CoreWorkEntryReorderResult,
+  CoreWorkEntryUpdateParams,
+  CoreWorkEntryUpdateResult,
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
@@ -51,6 +53,25 @@ export class WorkEntryRemovalRefusedError extends Error {
   }
 }
 
+/**
+ * The host refused an update before writing anything: the entry is being
+ * archived or automatically deleted.
+ */
+export class WorkEntryUpdateRefusedError extends Error {
+  public constructor(
+    public readonly refusal: 'removalInProgress',
+    public readonly hostError: Error,
+  ) {
+    super(hostError.message);
+  }
+}
+
+export interface WorkEntryUpdatePatch {
+  title?: string | null;
+  status?: 'active' | 'done';
+  pinned?: boolean;
+}
+
 export interface WorkEntryLifecycleHost {
   /**
    * The registry workspace a call addresses; throws
@@ -81,6 +102,16 @@ export interface WorkEntryLifecycleHost {
     entryId: string,
     options: { lockAfterArchive: boolean; onArchiveCommitted: () => void },
   ): Promise<CoreWorkEntryDeleteResult>;
+  /**
+   * Applies the patch in one registry write and answers whether it wrote the
+   * row; throws {@link WorkEntryUpdateRefusedError} for a refusal raised
+   * before that write.
+   */
+  update(
+    workspaceId: string,
+    entryId: string,
+    patch: WorkEntryUpdatePatch,
+  ): Promise<boolean>;
   /** True once the workspace was deleted and its registry retired. */
   isRetired(workspaceId: string): Promise<boolean>;
   /** Signals the list after a write; a failure never fails the write. */
@@ -213,6 +244,22 @@ function typedDeleteError(error: unknown, retired: boolean): unknown {
   return error;
 }
 
+function typedUpdateError(error: unknown, retired: boolean): unknown {
+  if (retired || error instanceof WorkEntryWorkspaceRefusedError)
+    return typedReorderError(error, retired);
+  if (error instanceof WorkEntryUpdateRefusedError)
+    return workEntryError(
+      {
+        kind: 'unavailable',
+        code: 'core.workEntry.removalInProgress',
+        message: error.message,
+        retry: { kind: 'same_idempotency_key' },
+      },
+      error.hostError,
+    );
+  return error;
+}
+
 export function createWorkEntryLifecycleHandlers(
   host: WorkEntryLifecycleHost,
 ): {
@@ -224,9 +271,14 @@ export function createWorkEntryLifecycleHandlers(
     params: CoreWorkEntryDeleteParams,
     context: CanopyHandlerContext,
   ) => Promise<CoreWorkEntryDeleteResult>;
+  'core.workEntry.update': (
+    params: CoreWorkEntryUpdateParams,
+    context: CanopyHandlerContext,
+  ) => Promise<CoreWorkEntryUpdateResult>;
 } {
   const reorderReplay = new WorkEntryKeyedReplay<CoreWorkEntryReorderResult>();
   const deleteReplay = new WorkEntryKeyedReplay<CoreWorkEntryDeleteResult>();
+  const updateReplay = new WorkEntryKeyedReplay<CoreWorkEntryUpdateResult>();
   return {
     'core.workEntry.reorder': (params, context) =>
       reorderReplay.run(context, params, async (markPersisted) => {
@@ -263,6 +315,29 @@ export function createWorkEntryLifecycleHandlers(
           });
         } catch (error) {
           throw typedDeleteError(error, await host.isRetired(workspaceId));
+        }
+      }),
+    // The host can't see the update's one registry install, so only the
+    // refusals raised before it free the key; any other failure is the key's
+    // recorded outcome.
+    'core.workEntry.update': (params, context) =>
+      updateReplay.run(context, params, async (markPersisted) => {
+        let workspaceId = params.workspaceId;
+        try {
+          workspaceId = await host.resolveWorkspace(params.workspaceId);
+          const updated = await host.update(workspaceId, params.entryId, {
+            ...(params.title !== undefined ? { title: params.title } : {}),
+            ...(params.status !== undefined ? { status: params.status } : {}),
+            ...(params.pinned !== undefined ? { pinned: params.pinned } : {}),
+          });
+          return { updated };
+        } catch (error) {
+          if (
+            !(error instanceof WorkEntryWorkspaceRefusedError) &&
+            !(error instanceof WorkEntryUpdateRefusedError)
+          )
+            markPersisted();
+          throw typedUpdateError(error, await host.isRetired(workspaceId));
         }
       }),
   };

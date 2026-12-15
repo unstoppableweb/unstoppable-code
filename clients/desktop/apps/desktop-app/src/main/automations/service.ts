@@ -35,6 +35,10 @@ import {
   BOT_SCHEDULE_LIMIT,
   BOT_SCHEDULE_LIMIT_ERROR,
 } from './schedule-mutation-policy';
+import {
+  automationRunAwaitsWorkflow,
+  automationRunHoldsActivity,
+} from '@canopy/desktop-shared/lib/automation-run-phase';
 import { nativeAutomationTarget } from '@canopy/desktop-shared/lib/workflow-target';
 import { withoutAccountsPickedOver } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import {
@@ -77,6 +81,7 @@ import {
   readStoredPipelineContext,
 } from '../pipelines/pipeline-install-context';
 import { readChatTabsFile } from '../lib/chat-tabs-reader';
+import { DiscoveryError } from '../project-discovery/errors';
 import {
   loadExecutionState,
   resolvePipelineInputs,
@@ -88,6 +93,7 @@ import {
   backgroundExecutionUnavailableMessage,
   pipelineContextResources,
   localPipelineContextResources,
+  savingOffIgnoresRefusal,
 } from '@canopy/desktop-shared/node/background-execution-context';
 import type { ResourceContextDecision } from '@canopy/execution-engine/lib/resource-context-policy';
 import {
@@ -112,16 +118,25 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
 import {
+  definedKeys,
+  plainBotRoutine,
+} from '@canopy/desktop-shared/lib/bot-always-allow';
+import {
+  keptRoutineSettings,
+  projectOwnedChatAutomation,
+} from './owned-chat-projection';
+import {
   wakeCheckWriteOutcome,
   type BotWakeCheckIo,
   type BotWakeCheckRoutine,
   type BotWakeCheckWriteOutcome,
-} from '../bots/wake-check';
+} from '@canopy/core-runtime/node/bots/wake-check';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { BrowserWindow } from 'electron';
 import { BRAND } from '@canopy/brand/current';
 import {
+  AUTOMATION_RUN_HISTORY_MAX_PAGE_SIZE,
   getExecutionHarnessForModel,
   getModelSource,
   isInheritingAgentModel,
@@ -166,7 +181,6 @@ import {
   type AutomationSkipReason,
   type AutomationUpdateRequest,
   type AutomationsListResponse,
-  type ChatProjectData,
   type ChatModel,
   type ModelDefaultsByProvider,
   type PreferencesData,
@@ -175,6 +189,7 @@ import {
   type ScheduledActivity,
   type ScheduledActivityRun,
   type SidebarItem,
+  type UsageLimitedChatTarget,
   type WorktreeGitFailedEvent,
 } from '@canopy/desktop-shared/types';
 import type { PipelineShareInstallPin } from '@canopy/protocol/pipelines';
@@ -271,8 +286,11 @@ import {
 } from '@canopy/desktop-shared/lib/automations';
 import {
   nextUsageLimitResumeCheckAt,
+  RESUME_START_SPACING_MS,
   USAGE_RESUME_EXPIRY_MS,
   USAGE_RESUME_NOT_PENDING,
+  USAGE_RESUME_REFUSAL_MESSAGES,
+  type UsageResumeRefusal,
 } from '@canopy/desktop-shared/lib/usage-limit-resume-outlook';
 import {
   desktopUsageResumeGate,
@@ -341,13 +359,15 @@ import {
   isContextOwnedInstall,
   publicInstallOwner,
 } from './activity-owner';
-import { getAutomationRunArchive } from './run-archive';
+import { AutomationRunArchiveWriter } from '@canopy/core-runtime/node/automation/run-archive-writer';
+import { listAutomationRunsInDaemon } from '../lib/daemon-automation-run-route';
 import {
   getDataDir,
   getAutomationsFilePath,
+  getAutomationRunArchiveFilePath,
   getChatProjectsFilePath,
 } from '../lib/paths';
-import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import {
   logMainProcessError,
   logMainProcessWarn,
@@ -384,6 +404,7 @@ import {
   subscribeProviderClear,
   whenProviderUsageLockStarted,
 } from '../agents/provider-usage-lock';
+import { subscribeNativeAccountChange } from '../agents/native-account-change';
 import { resolveAiCreditsRoutingActivation } from '../agents/ai-credits-routing';
 import {
   resolveAutomationPrimaryTab,
@@ -406,6 +427,7 @@ import {
   assertTerminalChatAcceptsSettings,
   buildExistingTabDispatchOptions,
   ExistingTabDispatchTargetNotFoundError,
+  TARGET_CHAT_READONLY_MESSAGE,
   sendWorktreeChatMessage,
 } from '../services/chat-service';
 import {
@@ -436,7 +458,7 @@ import {
   readProjectPipelineWithinBounds,
   readProjectPipelinesWithinBounds,
   UNATTENDED_PROJECT_DISCOVERY_LIMITS,
-  loadProjectPipelineFromDisk,
+  loadProjectPipelineWithinBounds,
 } from '../pipelines/project-pipeline-discovery';
 import { startPipelineExecutionFromMain } from '../pipelines/pipeline-handlers';
 import {
@@ -460,6 +482,7 @@ import * as pipelineStore from '../pipelines/pipeline-service';
 import { pipelineDefinitionRecoveryRefusal } from '../pipelines/pipeline-install-intents';
 import type {
   ExecutionEvent,
+  ExecutionState,
   Pipeline,
   PipelineAgentAuthor,
   PipelineAgentChatAddress,
@@ -473,6 +496,10 @@ import type {
 import { readPreferencesFile } from '../lib/preferences-store';
 import { lastChatSendRunResult } from './pipeline-run-chat-sends';
 import {
+  workflowRunOutcome,
+  type WorkflowRunOutcome,
+} from './workflow-run-outcome';
+import {
   deleteOwnedPipeline,
   ownedChatPipelineState,
   ownedPipelineId,
@@ -484,6 +511,7 @@ import {
   WORKFLOW_RELEASE_FAILED,
   INSTALLED_OWNER_RETARGET_REFUSED,
   addedScheduleRefusal,
+  heldWorkflowDelete,
   bundledPackageHolder,
   claimInstalledPipeline,
   handOffInstall,
@@ -517,14 +545,25 @@ import {
 import type { OwnedPipelineReplacement } from './chat-automation-conversion';
 import { refusesNativeChatDispatch } from './native-chat-dispatch';
 import {
+  isReviewHeld,
+  REVIEW_HOLD_DELETE_MESSAGE,
+  REVIEW_HOLD_MOVE_MESSAGE,
+  reviewHoldRunMessage,
+  reviewHoldUpdateRefusal,
+  SHARED_BOT_REVIEW_HOLD,
+  sharedBotUpdateAction,
+} from './review-hold';
+import {
   assertAgentRouteModel,
   formatInheritedAgentRoute,
 } from '../agents/agent-default-model';
 import { mergePluginSelections } from '../lib/plugin-selection-utils';
-import { resolveBackgroundChatPluginSelections } from '../plugins/global-plugin-overlay';
+import {
+  readAutomationProjectDefaults,
+  resolveBackgroundChatPluginSelections,
+} from '../plugins/global-plugin-overlay';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { resolveConfiguredPrompt } from '../lib/configured-prompt-resolution';
-import { loadStandaloneProject } from '../lib/standalone-project-state';
 import { isRecord } from '../lib/type-guards';
 import { interpolateKnownInputs } from '@canopy/execution-engine/node/pipelines/executor/expression-evaluator';
 import { isE2eBuild } from '../lib/e2e-gate';
@@ -535,7 +574,7 @@ import {
 import {
   getActiveSessionInfos,
   subscribeChatSessionActivity,
-} from '../agents/session-manager';
+} from '@canopy/core-runtime/node/agent/session';
 import {
   removeAutomationCapabilityPackageInstall,
   resolveInstalledAutomationPackageOverlay,
@@ -602,12 +641,17 @@ const ARTIFACT_REPUBLISH_SUPERSEDED = {
   code: SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED,
 } satisfies AutomationArtifactRepublishFailure;
 
-/** A11: only a person's editor may set or clear the republish binding. */
-export const ARTIFACT_REPUBLISH_EDITOR_ONLY =
-  'Keeping an artifact updated can only be set up in the automation editor.';
+/** Only the editor and agents may set or clear the republish binding. */
+export const ARTIFACT_REPUBLISH_BINDER_ONLY =
+  'Keeping an artifact updated can only be set up in the automation editor or by an agent.';
 
 /** How long after startup, and between sweeps, pending revocations retry. */
 const GRANT_REVOCATION_RETRY_MS = 60_000;
+/** A session prompt's chat is gone (also CAN-10128's daemon presence check). */
+const SESSION_CHAT_UNAVAILABLE_MESSAGE =
+  'That chat is no longer available. Edit this automation and pick another destination.';
+const SESSION_CHAT_ARCHIVED_MESSAGE =
+  'That chat is archived and cannot receive automation messages. Edit this automation and pick another destination.';
 
 const SHARED_PIPELINE_REVIEW_MESSAGE =
   'This workflow was updated, so take a look before it runs again.';
@@ -634,6 +678,17 @@ class UsageResumeTargetBusyError extends Error {
         : 'The chat was busy, so nothing was sent. The resume will try again.',
     );
     this.name = 'UsageResumeTargetBusyError';
+  }
+}
+
+/**
+ * CAN-9878 R5: a scheduled Bot or Orchestrator resume refused at dispatch.
+ * Its message is a fixed one per reason, which the chat's notice maps.
+ */
+class UsageResumeRefusedError extends Error {
+  constructor(readonly refusal: UsageResumeRefusal) {
+    super(USAGE_RESUME_REFUSAL_MESSAGES[refusal]);
+    this.name = 'UsageResumeRefusedError';
   }
 }
 
@@ -966,12 +1021,18 @@ export interface AutomationTrustedWrite {
    */
   restoresImpliedTargetRequirement?: true;
   /**
-   * CAN-8019 (A11): the write comes from a person in the automation editor,
-   * the only caller that may set `artifactRepublish`. Set by the renderer's
-   * `automations:create` / `update` handlers only; Remote Control is refused
-   * before it reaches them.
+   * The write comes from a person in the automation editor. Set by the
+   * renderer's `automations:create` / `update` handlers only; Remote Control
+   * is refused before it reaches them.
    */
   personEditor?: true;
+  /**
+   * CAN-8019 (A11, amended 2026-12-11): the caller may set or clear
+   * `artifactRepublish` and manage its grant: the automation editor and an
+   * agent's `automation.create` / `automation.update`. The CLI, installs and
+   * Remote Control never set it, so they are refused.
+   */
+  artifactBinder?: true;
   /**
    * CAN-8174: an agent's write, which may not leave a Bot with more than
    * {@link BOT_SCHEDULE_LIMIT} counted schedules while Bots is on. Set by
@@ -1008,6 +1069,23 @@ export interface AutomationTrustedUpdate extends AutomationTrustedWrite {
    * marker back when the write fails.
    */
   releasesOwnedPipeline?: OwnedPipelineRelease;
+  /**
+   * CAN-9529 S7b: a shared Bot update rewrites a routine it added. It must
+   * turn it off; the request's projected fields go over the stored action,
+   * keeping the person's own, and the routine is held for review again, all
+   * in this one write.
+   */
+  sharedBotUpdate?: true;
+  /**
+   * CAN-9550 (W3): with `sharedBotUpdate`, writes the text of the workflow
+   * the routine runs. It runs inside the queued mutation, past every
+   * refusal, and reads the stored schedules itself, so none is turned on or
+   * starts between its check and its write. False refuses the update.
+   */
+  writesHeldWorkflow?: (
+    activities: readonly ScheduledActivity[],
+    isRunning: (activityId: string) => boolean,
+  ) => Promise<boolean>;
 }
 
 type AutomationScheduleCommit = AutomationMutationResponse & {
@@ -1034,8 +1112,26 @@ type ArtifactRepublishTarget = {
 /** A trusted create:the write's facts, an agent sender and its guard. */
 export interface AutomationTrustedCreate extends AutomationTrustedWrite {
   agentScheduledSend?: AgentScheduledSend;
+  /**
+   * CAN-9833: a routine a shared Bot's Add writes. It is saved off, held
+   * for review and carrying this key, in one write; a key already on a
+   * record returns that record and writes nothing. CAN-9819: `turnOn` (the
+   * person's consent, checked by the Add's routine step) saves it on and
+   * not held instead, in the same one write.
+   */
+  sharedBotImport?: {
+    importKey: string;
+    sharedRoutineId: string;
+    turnOn?: true;
+  };
   /** Rechecked inside the queue, so an owner change while waiting is seen. */
   authorize?: () => Promise<boolean>;
+  /**
+   * CAN-10174: a usage check a Bot's "Resume after usage limits" setting
+   * arms. It is marked as such, and any check already made for the same
+   * interruption, enabled or not, is returned instead of a new one.
+   */
+  usageResumeArmedBySetting?: true;
 }
 
 /**
@@ -1770,6 +1866,18 @@ function isPersistedActivity(value: unknown): value is ScheduledActivity {
   if (!isRecord(value)) return false;
   // CAN-6183: an unknown location is kept and never fired here.
   normalizePersistedLocation(value);
+  // CAN-9833: any stored review hold stays a hold (fails closed); a key this
+  // version can't read is dropped, the routine itself stays.
+  if (value.reviewHold !== undefined) value.reviewHold = SHARED_BOT_REVIEW_HOLD;
+  if (
+    value.sharedBotImport !== undefined &&
+    !(
+      isRecord(value.sharedBotImport) &&
+      typeof value.sharedBotImport.importKey === 'string' &&
+      typeof value.sharedBotImport.sharedRoutineId === 'string'
+    )
+  )
+    delete value.sharedBotImport;
   // A malformed agent marker is dropped; the automation itself stays valid.
   if (
     value.agentAuthor !== undefined &&
@@ -1985,6 +2093,53 @@ function isPersistedRun(value: unknown): value is ScheduledActivityRun {
   return true;
 }
 
+/** A scheduled usage check's resume run that a restart interrupted. */
+interface InterruptedUsageResume {
+  runId: string;
+  activityId: string;
+  scheduledFor: string;
+  /** The check's `updatedAt` after startup recovered the run. */
+  recoveredUpdatedAt: string;
+}
+
+/**
+ * CAN-8505 slice 3: the scheduled usage-check runs of Orchestrator and Bot
+ * chats that `normalizeFile` recovered from `before` into `after`, whose
+ * check nobody changed during the run: before recovery, it still had the
+ * version the run recorded. Only these chats' resume uses one prompt id per
+ * interruption, so a run after an unknown outcome only clears the record.
+ */
+function interruptedUsageResumeRuns(
+  before: AutomationsFile,
+  after: AutomationsFile,
+): InterruptedUsageResume[] {
+  const interrupted: InterruptedUsageResume[] = [];
+  for (const run of before.recentRuns) {
+    if (
+      run.status !== 'running' ||
+      run.manual ||
+      typeof run.usageResumeRevision !== 'string'
+    )
+      continue;
+    const stored = before.activities.find(({ id }) => id === run.activityId);
+    const recovered = after.activities.find(({ id }) => id === run.activityId);
+    if (
+      !recovered ||
+      stored?.updatedAt !== run.usageResumeRevision ||
+      stored.action.type !== 'worktree_session_prompt' ||
+      !isBotProjectId(stored.action.workspaceId)
+    )
+      continue;
+    interrupted.push({
+      runId: run.id,
+      activityId: run.activityId,
+      scheduledFor: run.scheduledFor,
+      recoveredUpdatedAt: recovered.updatedAt,
+    });
+  }
+  return interrupted;
+}
+
 function trimRecentRuns(runs: ScheduledActivityRun[]): ScheduledActivityRun[] {
   const running = runs.filter((run) => run.status === 'running');
   const terminal = runs
@@ -1995,6 +2150,23 @@ function trimRecentRuns(runs: ScheduledActivityRun[]): ScheduledActivityRun[] {
     right.startedAt.localeCompare(left.startedAt),
   );
 }
+
+/** Where a run worked: its target, narrowed by what it dispatched. */
+function runTargetOf(
+  run: ScheduledActivityRun,
+  result: NonNullable<ScheduledActivityRun['result']>,
+): NonNullable<ScheduledActivityRun['target']> {
+  const chatId =
+    result.chatId ?? result.standaloneChatId ?? result.appAdvisorChatId;
+  return {
+    ...(run.target ?? {}),
+    ...(result.projectId ? { workspaceId: result.projectId } : {}),
+    ...(result.worktreeId ? { worktreeId: result.worktreeId } : {}),
+    ...(chatId ? { chatId } : {}),
+  };
+}
+
+const EARLY_WORKFLOW_ENDS_MAX = 64;
 
 function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -2009,7 +2181,12 @@ function isIdempotencyScopeMatch(
   candidate: ScheduledActivityRun,
 ): boolean {
   if (candidate.idempotencyKey !== current.key) return false;
-  if (candidate.status !== 'running' && candidate.status !== 'success') {
+  // A run that started a workflow used its key, however that workflow ended.
+  if (
+    candidate.status !== 'running' &&
+    candidate.status !== 'success' &&
+    candidate.result?.pipelineExecutionId === undefined
+  ) {
     return false;
   }
   if (current.scope === 'global' || candidate.idempotencyScope === 'global') {
@@ -2063,7 +2240,7 @@ async function rollBackOwnedPipeline(
 
 function isActivityRunning(file: AutomationsFile, activityId: string): boolean {
   return file.recentRuns.some(
-    (run) => run.activityId === activityId && run.status === 'running',
+    (run) => run.activityId === activityId && automationRunHoldsActivity(run),
   );
 }
 
@@ -2208,29 +2385,15 @@ function defaultPluginSelections(
   return selections && hasAnySelections(selections) ? selections : undefined;
 }
 
-async function resolveWorkspaceDefaultPluginSelections(
-  workspaceId: string,
+/**
+ * The defaults a run's chat in a project or Chat project inherits, as its
+ * session reads them: none of the accounts an "All projects" fill put there
+ * (CAN-10104).
+ */
+function resolveProjectDefaultPluginSelections(
+  projectId: string,
 ): Promise<ChatTabPluginSelections | undefined> {
-  const { items } = await readAllSidebarItems();
-  const workspace = items.find((item) => item.id === workspaceId);
-  return defaultPluginSelections(workspace?.defaultPluginSelections);
-}
-
-async function resolveStandaloneDefaultPluginSelections(
-  chatProjectId: string,
-): Promise<ChatTabPluginSelections | undefined> {
-  try {
-    const raw = await readFile(getChatProjectsFilePath(), 'utf8');
-    const parsed = JSON.parse(raw) as { projects?: ChatProjectData[] };
-    const indexProject = Array.isArray(parsed.projects)
-      ? parsed.projects.find((project) => project.id === chatProjectId)
-      : undefined;
-    if (!indexProject) return undefined;
-    const { mergedProject } = await loadStandaloneProject(indexProject);
-    return defaultPluginSelections(mergedProject.defaultPluginSelections);
-  } catch {
-    return undefined;
-  }
+  return readAutomationProjectDefaults(projectId).catch(() => undefined);
 }
 
 /**
@@ -2715,7 +2878,17 @@ export class AutomationsService {
   private interval: ReturnType<typeof setInterval> | null = null;
   private sessionActivityUnsubscribe: (() => void) | null = null;
   private providerClearUnsubscribe: (() => void) | null = null;
-  private usageLockStartAwaited = false;
+  private usageLimitRecordedUnsubscribe: (() => void) | null = null;
+  /**
+   * CAN-10174: the chat of the last scheduled Bot usage check to start, so
+   * another chat's starts at least 10 s after it. Process-local; a restart
+   * starts afresh.
+   */
+  private lastBotUsageResumeStart: { chat: string; at: number } | null = null;
+  /** CAN-10174 rule D: a Bot usage-check arm to run again. */
+  private botUsageArmRetry = false;
+  private nativeAccountChangeUnsubscribe: (() => void) | null = null;
+  private usageLockStart: Promise<void> | undefined;
   private dueCheckRunning = false;
   // Local-only dedupe key for the last reported due-check failure; never sent.
   private lastDueCheckFailureKey: string | null = null;
@@ -2743,6 +2916,13 @@ export class AutomationsService {
    * running run.
    */
   private usageResumeEnabledChanged = new Set<string>();
+  /**
+   * Workflows that ended before their run recorded them (CAN-9951), the
+   * oldest dropped first; the run takes its own when it records it.
+   */
+  private readonly earlyWorkflowEnds = new Map<string, ExecutionState>();
+  /** Whether `start()` loaded the runs {@link reconcileWorkflowRuns} reads. */
+  private startupRunsLoaded = false;
   private readonly archive = getAutomationRunArchive();
   private pendingArchiveWrites: Promise<void>[] = [];
   private archiveMaintenance: Promise<void> = Promise.resolve();
@@ -2785,22 +2965,58 @@ export class AutomationsService {
       );
     const reconciledFile = await this.reconcileArchivedTerminalRuns(file);
     const normalizedFile = this.normalizeFile(reconciledFile);
+    const interruptedUsageResumes = interruptedUsageResumeRuns(
+      reconciledFile,
+      normalizedFile,
+    );
     await this.flushPendingArchiveWrites();
     this.file = normalizedFile;
     if (JSON.stringify(file) !== JSON.stringify(normalizedFile)) {
       await this.writeFile(normalizedFile);
     }
+    this.startupRunsLoaded = true;
+    await this.reconcileWorkflowRuns({ missingEnds: true });
+    await this.rearmInterruptedUsageResumes(interruptedUsageResumes).catch(
+      (error: unknown) =>
+        logMainProcessError(
+          'Failed to turn a usage check back on after a restart',
+          error,
+        ),
+    );
+    // CAN-9815 rule D: routines waiting for a usage reset run at the release;
+    // the tick is the fallback for a missed event.
+    // CAN-9878 R4: a release or a native account switch also wakes a Bot
+    // chat's usage check waiting on that provider, so the gate looks now.
+    // `release` emits nothing while the lock is not held, so a switch has
+    // its own trigger. CAN-10174 rule C: subscribed before the arm below, so
+    // a release during startup is never missed.
+    const wake = (provider: string): void => {
+      void this.wakeUsageResumeChecks(provider)
+        .catch(() => undefined)
+        .then(() => this.runDueCheck())
+        .catch(() => undefined);
+    };
+    this.providerClearUnsubscribe?.();
+    this.providerClearUnsubscribe = subscribeProviderClear((event) =>
+      wake(event.provider),
+    );
+    this.nativeAccountChangeUnsubscribe?.();
+    this.nativeAccountChangeUnsubscribe = subscribeNativeAccountChange(wake);
+    // CAN-10174: a Bot chat's usage-limit stop arms its usage check, as it
+    // is recorded and, for stops recorded before, now.
+    const { subscribeUsageLimitRecorded } =
+      await import('../lib/usage-limited-chats-registry');
+    this.usageLimitRecordedUnsubscribe?.();
+    this.usageLimitRecordedUnsubscribe = subscribeUsageLimitRecorded(
+      (target) => void this.armBotUsageChecks(target),
+    );
+    await this.armBotUsageChecks();
     await this.runDueCheck();
     this.interval = setInterval(() => {
       void this.runDueCheck().catch(() => undefined);
     }, TICK_INTERVAL_MS);
     this.interval.unref?.();
     this.sessionActivityUnsubscribe = subscribeChatSessionActivity(() => {
-      void this.runDueCheck().catch(() => undefined);
-    });
-    // CAN-9815 rule D: routines waiting for a usage reset run at the release;
-    // the tick is the fallback for a missed event.
-    this.providerClearUnsubscribe = subscribeProviderClear(() => {
       void this.runDueCheck().catch(() => undefined);
     });
     // CAN-8019 (A6): owed grant revocations retry after startup, never on
@@ -2845,6 +3061,7 @@ export class AutomationsService {
   }
 
   stop(): void {
+    this.startupRunsLoaded = false;
     if (this.interval !== null) {
       clearInterval(this.interval);
       this.interval = null;
@@ -2853,6 +3070,10 @@ export class AutomationsService {
     this.sessionActivityUnsubscribe = null;
     this.providerClearUnsubscribe?.();
     this.providerClearUnsubscribe = null;
+    this.usageLimitRecordedUnsubscribe?.();
+    this.usageLimitRecordedUnsubscribe = null;
+    this.nativeAccountChangeUnsubscribe?.();
+    this.nativeAccountChangeUnsubscribe = null;
     if (this.grantRevocationTimer !== null) {
       clearTimeout(this.grantRevocationTimer);
       this.grantRevocationTimer = null;
@@ -2905,6 +3126,27 @@ export class AutomationsService {
     return activity === undefined
       ? null
       : this.botWakeCheckRoutineOf(activity, botId);
+  }
+
+  /**
+   * CAN-10055: the project of the Bot whose routine this schedule is, by the
+   * CAN-8174 rule (its workflow's maker, else the Bot it targets), or null
+   * when it is no Bot's routine or no longer exists. Unfiltered like the
+   * background read.
+   */
+  async readRoutineBotProjectId(id: string): Promise<string | null> {
+    const activity = (await this.ensureFile()).activities.find(
+      (entry) => entry.id === id,
+    );
+    if (activity === undefined) return null;
+    const maker = workflowProvenanceMaker(activity.workflowProvenance);
+    const target =
+      maker?.kind === 'bot'
+        ? maker
+        : await this.readWorkflowTarget(activity, activity.executionContext);
+    return target?.kind === 'bot' && isBotId(target.botId)
+      ? projectIdForBotId(target.botId)
+      : null;
   }
 
   private async botWakeCheckRoutineOf(
@@ -3222,8 +3464,9 @@ export class AutomationsService {
     for (const activity of activities) {
       if (!activity.enabled || !firesLocally(activity)) continue;
       // A scheduled message sent from the chat (its saved sender) or into
-      // it: archiving the chat leaves it no sender or nowhere to send. An
-      // automatic usage-limit resume is moot once its chat is gone.
+      // it: archiving the chat leaves it nowhere to send, or a sender that
+      // delivery may refuse (`resolveAcceptedSender`). An automatic
+      // usage-limit resume is moot once its chat is gone.
       const sentFrom = scheduledSendSenderChat(activity);
       // The workflow the fire runs decides: a project workflow it finds
       // in place of the stored one is the only one read.
@@ -3666,9 +3909,34 @@ export class AutomationsService {
     return undefined;
   }
 
+  /**
+   * CAN-9550: the workflow target read Share uses. The stored text comes from
+   * the same read that authorized it, and only when that read named a Bot;
+   * no other caller of the target read sees the text.
+   */
+  async readShareWorkflow(
+    activity: ScheduledActivity,
+    callerContext: string | undefined,
+  ): Promise<{ target?: WorkflowTarget; storedText?: string }> {
+    let storedText: string | undefined;
+    const target = await this.readWorkflowTarget(
+      activity,
+      callerContext,
+      (text) => {
+        storedText = text;
+      },
+    );
+    if (target === undefined) return {};
+    return target.kind === 'bot' && storedText !== undefined
+      ? { target, storedText }
+      : { target };
+  }
+
   private async readWorkflowTarget(
     activity: ScheduledActivity,
     callerContext: string | undefined,
+    /** The stored definition's text, when the read used one. */
+    onStoredText?: (text: string) => void,
   ): Promise<WorkflowTarget | undefined> {
     // A cloud schedule may run a pinned snapshot of the local definition.
     if (!firesLocally(activity)) return undefined;
@@ -3790,6 +4058,7 @@ export class AutomationsService {
           definition = { owner: { type: 'system' } };
         }
         pipeline = parsePipelineText(stored.rawContent);
+        onStoredText?.(stored.rawContent);
       }
       const trigger = scheduleRunEvent(getTriggerTypes(pipeline.on));
       if (trigger === 'unsupported') return undefined;
@@ -4101,14 +4370,29 @@ export class AutomationsService {
         (await readPreferencesFile()).appAdvisorPluginSelections,
       );
     else if (action.type === 'standalone_prompt')
-      inheritedPlugins = await resolveStandaloneDefaultPluginSelections(
+      inheritedPlugins = await resolveProjectDefaultPluginSelections(
         action.chatProjectId,
       );
     else if (action.type === 'worktree_prompt')
-      inheritedPlugins = await resolveWorkspaceDefaultPluginSelections(
+      inheritedPlugins = await resolveProjectDefaultPluginSelections(
         action.workspaceId,
       );
     else if (action.type === 'worktree_session_prompt') {
+      // CAN-10128: a daemon-served chat's plugins are not main's to read, so
+      // the run is never authorized without them: every answer refuses.
+      const { routeTaskChatSettingsRead, TaskChatSettingsUnservedError } =
+        await import('../project-discovery/runtime-state');
+      const route = await routeTaskChatSettingsRead(
+        action.workspaceId,
+        action.worktreeId,
+        action.chatId,
+      );
+      if (route.kind === 'missing')
+        throw new Error(SESSION_CHAT_UNAVAILABLE_MESSAGE);
+      if (route.kind === 'read_only')
+        throw new Error(SESSION_CHAT_ARCHIVED_MESSAGE);
+      if (route.kind === 'settings_unserved')
+        throw new TaskChatSettingsUnservedError();
       const tab = (
         await readChatTabsFile(action.workspaceId, action.worktreeId)
       ).tabs.find((candidate) => candidate.id === action.chatId);
@@ -4119,6 +4403,7 @@ export class AutomationsService {
             projectId: action.workspaceId,
             worktreeId: action.worktreeId,
             chatId: action.chatId,
+            accountResolution: 'unattended',
           },
         );
     }
@@ -4307,8 +4592,11 @@ export class AutomationsService {
     }
     const chatId = inputs.chat_id;
     if (!chatId || workspace.type === 'cowork') return null;
-    const tabs = await readChatTabsFile(projectId, taskId);
-    return tabs.tabs.some((tab) => tab.id === chatId)
+    // CAN-10128: route-following, so the daemon's chats count; unreadable
+    // throws and is never a missing chat.
+    const { readTaskTabs } = await import('../project-discovery/runtime-state');
+    const tabs = await readTaskTabs(projectId, taskId);
+    return tabs.some((tab) => tab.chatId === chatId)
       ? null
       : 'Choose an existing chat in the automation editor.';
   }
@@ -4664,11 +4952,11 @@ export class AutomationsService {
     if (!implied.contexts.includes(context))
       throw new Error(automationTargetMismatchMessage(implied.contexts));
     if (action.type === 'worktree_session_prompt') {
-      const tabs = await readChatTabsFile(
-        action.workspaceId,
-        action.worktreeId,
-      );
-      if (!tabs.tabs.some((tab) => tab.id === action.chatId)) {
+      // CAN-10128: route-following; unreadable throws, never a missing chat.
+      const { readTaskTabs } =
+        await import('../project-discovery/runtime-state');
+      const tabs = await readTaskTabs(action.workspaceId, action.worktreeId);
+      if (!tabs.some((tab) => tab.chatId === action.chatId)) {
         throw new Error('Choose an existing chat in the automation editor.');
       }
     }
@@ -4713,7 +5001,9 @@ export class AutomationsService {
                 action,
                 fromContext,
               );
-              refusal = await this.backgroundRefusalMessage(
+              refusal = await this.saveRefusalMessage(
+                activity,
+                running,
                 action,
                 bindingContext,
                 await authorizeBackgroundExecution(
@@ -4876,7 +5166,9 @@ export class AutomationsService {
       if (!running && backgroundExecutionContextEnabled()) {
         let refusal: string | null = null;
         try {
-          refusal = await this.backgroundRefusalMessage(
+          refusal = await this.saveRefusalMessage(
+            activity,
+            running,
             action,
             owner.context,
             await authorizeBackgroundExecution(
@@ -4978,6 +5270,24 @@ export class AutomationsService {
       executionContext,
       decision,
     );
+  }
+
+  /**
+   * CAN-10131: the refusal a save of `activity` reports for `decision`, the
+   * one rule for every save check. A schedule saved off that isn't being run
+   * now is saved when the check's first refusal is a missing dependency: it
+   * never runs off, and turning it on or running it checks again.
+   */
+  private async saveRefusalMessage(
+    activity: ScheduledActivity,
+    running: boolean,
+    action: AutomationAction,
+    executionContext: string | undefined,
+    decision: ResourceContextDecision,
+  ): Promise<string | null> {
+    if (!running && !activity.enabled && savingOffIgnoresRefusal(decision))
+      return null;
+    return this.backgroundRefusalMessage(action, executionContext, decision);
   }
 
   /**
@@ -5100,7 +5410,9 @@ export class AutomationsService {
           callerContext,
         );
     }
-    return this.archive.readRuns(request.activityId, {
+    await this.archive.waitForPendingWrites(request.activityId);
+    return listAutomationRunsInDaemon({
+      activityId: request.activityId,
       ...(request.cursor ? { cursor: request.cursor } : {}),
       ...(request.limit !== undefined ? { limit: request.limit } : {}),
       ...(request.statuses ? { statuses: request.statuses } : {}),
@@ -5121,8 +5433,8 @@ export class AutomationsService {
    * so the order can't cycle.
    */
   /**
-   * Creates an automation. CAN-8019: a person's editor may also ask it to
-   * keep an artifact updated; the automation is saved first, then main
+   * Creates an automation. CAN-8019: the editor or an agent may also ask it
+   * to keep an artifact updated; the automation is saved first, then main
    * creates the grant and stores the binding. A failed grant call leaves the
    * automation saved without it and answers `artifactRepublishFailure`.
    */
@@ -5133,8 +5445,8 @@ export class AutomationsService {
     const artifactRequest = isRecord(request)
       ? request.artifactRepublish
       : undefined;
-    if (artifactRequest !== undefined && trusted.personEditor !== true)
-      return { ok: false, error: ARTIFACT_REPUBLISH_EDITOR_ONLY };
+    if (artifactRequest !== undefined && trusted.artifactBinder !== true)
+      return { ok: false, error: ARTIFACT_REPUBLISH_BINDER_ONLY };
     const { grantContext, ...created } = await this.createUnbound(
       withoutArtifactRepublish(request),
       trusted,
@@ -5222,6 +5534,24 @@ export class AutomationsService {
                 };
               }
             }
+            // CAN-9833: one record per shared routine of an Add, found by
+            // its key alone, whatever it has been edited to since.
+            const importKey = trusted.sharedBotImport;
+            const imported =
+              importKey &&
+              file.activities.find(
+                (candidate) =>
+                  candidate.sharedBotImport?.importKey ===
+                    importKey.importKey &&
+                  candidate.sharedBotImport.sharedRoutineId ===
+                    importKey.sharedRoutineId,
+              );
+            if (imported)
+              return {
+                ok: true,
+                activity: cloneActivity(imported),
+                created: false,
+              };
             let action = normalizeAutomationAction(request.action);
             // An Orchestrator or Bot chat resumes only through the usage
             // check bound to its interruption (CAN-8505); the trusted resume
@@ -5234,6 +5564,8 @@ export class AutomationsService {
             )
               return { ok: false, error: USAGE_RESUME_INELIGIBLE };
             const gated = isUsageResumeAction(action);
+            if (trusted.usageResumeArmedBySetting && !gated)
+              return { ok: false, error: USAGE_RESUME_INELIGIBLE };
             if (isUsageResumeAction(action)) {
               if (trusted.agentScheduledSend)
                 return { ok: false, error: USAGE_RESUME_INELIGIBLE };
@@ -5271,13 +5603,37 @@ export class AutomationsService {
                       )
                     : binding.detectedAt <= Date.parse(candidate.createdAt)),
               );
-              if (existing)
+              // CAN-10174: a setting arms an interruption once; a check made
+              // for it before, even one since turned off, is its answer.
+              const handled =
+                existing ??
+                (trusted.usageResumeArmedBySetting
+                  ? file.activities.find(
+                      (candidate) =>
+                        isUsageResumeAction(candidate.action) &&
+                        isDeepStrictEqual(
+                          usageResumeTarget(candidate.action),
+                          target,
+                        ) &&
+                        matchesUsageResumeBinding(
+                          candidate.action.usageResumeInterruption,
+                          binding,
+                        ),
+                    )
+                  : undefined);
+              if (handled)
                 return {
                   ok: true,
-                  activity: cloneActivity(existing),
+                  activity: cloneActivity(handled),
                   created: false,
                 };
-              action = { ...action, usageResumeInterruption: binding };
+              action = {
+                ...action,
+                usageResumeInterruption: binding,
+                ...(trusted.usageResumeArmedBySetting
+                  ? { usageResumeArmedBy: 'bot_setting' as const }
+                  : {}),
+              };
             }
             const now = new Date();
             const timestamp = now.toISOString();
@@ -5288,7 +5644,10 @@ export class AutomationsService {
               version: 1,
               id: randomUUID(),
               name: request.name.trim(),
-              enabled: request.enabled !== false,
+              // CAN-9819: a keyed routine is on only with the consent.
+              enabled: importKey
+                ? importKey.turnOn === true
+                : request.enabled !== false,
               schedule: gated
                 ? capUsageResumeSchedule(request.schedule, now.getTime())
                 : request.schedule,
@@ -5316,6 +5675,17 @@ export class AutomationsService {
                     ),
                   }
                 : {}),
+              ...(importKey
+                ? {
+                    sharedBotImport: {
+                      importKey: importKey.importKey,
+                      sharedRoutineId: importKey.sharedRoutineId,
+                    },
+                    ...(importKey.turnOn === true
+                      ? {}
+                      : { reviewHold: SHARED_BOT_REVIEW_HOLD }),
+                  }
+                : {}),
             };
             // A pipeline with no project runs as an explicit owner, resolved before
             // its target is checked and never rebound to a destination.
@@ -5333,8 +5703,11 @@ export class AutomationsService {
             }
             // CAN-6065: an agent's schedule only joins a workflow it may run as.
             const scheduledPipeline = scheduledUserPipelineId(activity);
+            // CAN-9550: a shared Bot's own routine arrives held, so it may
+            // join the workflow it holds.
             const addedRefusal =
-              scheduledPipeline === undefined
+              scheduledPipeline === undefined ||
+              (importKey !== undefined && isReviewHeld(activity))
                 ? undefined
                 : addedScheduleRefusal(
                     file.activities,
@@ -5474,8 +5847,8 @@ export class AutomationsService {
       ? request.artifactRepublish
       : undefined;
     if (artifactRequest !== undefined) {
-      if (trusted.personEditor !== true)
-        return { ok: false, error: ARTIFACT_REPUBLISH_EDITOR_ONLY };
+      if (trusted.artifactBinder !== true)
+        return { ok: false, error: ARTIFACT_REPUBLISH_BINDER_ONLY };
       const error = validateAutomationArtifactRepublishRequest(artifactRequest);
       if (error) return { ok: false, error };
     }
@@ -5489,12 +5862,12 @@ export class AutomationsService {
     );
     if (!updated.ok || !updated.activity) return updated;
     trusted.onScheduleCommitted?.(updated.activity);
-    // A11: only a person's editor manages the grant. A write from anyone
-    // else (an agent, the CLI, Remote Control) never reissues it; one that
-    // changes what a bound automation does already dropped the binding in
-    // its own write (see `updateUnguarded`). Name, enabled and schedule
-    // changes keep it.
-    if (trusted.personEditor !== true || artifactRequest === null)
+    // A11: only the editor and agents manage the grant. A write from anyone
+    // else (the CLI, Remote Control) never reissues it; one that changes
+    // what a bound automation does already dropped the binding in its own
+    // write (see `updateUnguarded`). Name, enabled and schedule changes keep
+    // it.
+    if (trusted.artifactBinder !== true || artifactRequest === null)
       return updated;
     return this.applyArtifactRepublishRequest(
       updated,
@@ -5506,7 +5879,7 @@ export class AutomationsService {
   }
 
   /**
-   * CAN-8019: the grant writes a person's editor save asks for, after the
+   * CAN-8019: the grant writes an editor or agent save asks for, after the
    * automation itself is saved. The hosted calls run outside the mutation
    * queue; each binding change is one queued file write, and a binding it
    * drops is owed a revocation in that same write (see `writeFile`).
@@ -5661,24 +6034,6 @@ export class AutomationsService {
           valid,
         };
       });
-    // A workflow an agent last wrote, or one whose authorship can't be
-    // read, isn't known to be the person's setup, so it gets no grant until
-    // the person saves it themselves. A rename alone chose nothing: the
-    // binding keeps its grant and label, unmarked, and the port still
-    // refuses its runs.
-    const refusal = await this.grantDeps.workflowAuthorshipRefusal(current);
-    if (refusal !== null) {
-      const { activity, valid } = await readTarget('receipt');
-      if (reissue && valid) return { ...response, activity };
-      return {
-        ...response,
-        activity,
-        artifactRepublishFailure: {
-          kind: 'failed_precondition',
-          code: valid ? refusal : ARTIFACT_REPUBLISH_SUPERSEDED.code,
-        },
-      };
-    }
     const issuance = await readTarget('issue');
     if (!issuance.valid || !issuance.activity)
       return {
@@ -6122,6 +6477,8 @@ export class AutomationsService {
     if (request.enabled !== undefined && typeof request.enabled !== 'boolean') {
       return { ok: false, error: 'Automation enabled must be a boolean.' };
     }
+    if (trusted.sharedBotUpdate === true && request.enabled !== false)
+      return { ok: false, error: 'A shared Bot update turns a routine off.' };
     if (request.schedule !== undefined) {
       const scheduleError = validateAutomationTrigger(request.schedule);
       if (scheduleError) return { ok: false, error: scheduleError };
@@ -6157,6 +6514,9 @@ export class AutomationsService {
         return { ok: false, error: 'Activity not found.' };
       if ('refusal' in cloudEdit)
         return { ok: false, error: cloudEdit.refusal };
+      // CAN-9550: its record can't hold it for review.
+      if (trusted.sharedBotUpdate === true)
+        return { ok: false, error: WORKFLOW_RELEASE_FAILED };
       return this.updateCloudSchedule(
         request.id,
         cloudEdit.change,
@@ -6181,13 +6541,24 @@ export class AutomationsService {
       // CAN-8147: a shared install never writes over a newer save.
       const installRefusal = scheduleInstallWriteRefusal(activity);
       if (installRefusal) return { ok: false, error: installRefusal };
+      // CAN-9833: a held routine stays a chat routine, and only the person's
+      // own editor turns it on. Refused before anything below writes.
+      const holdRefusal = reviewHoldUpdateRefusal(
+        activity,
+        request,
+        trusted.personEditor === true,
+      );
+      if (holdRefusal) return { ok: false, error: holdRefusal };
       // CAN-6183: the server record is authoritative for a cloud schedule,
       // and a location this version doesn't know is never rewritten here.
       if (!firesLocally(activity)) return locationRefusal(activity);
       const usageResumeAction = isUsageResumeAction(activity.action)
         ? activity.action
         : undefined;
-      const requestedAction = request.action;
+      const requestedAction =
+        trusted.sharedBotUpdate === true && request.action !== undefined
+          ? sharedBotUpdateAction(activity.action, request.action)
+          : request.action;
       if (usageResumeAction) {
         if (
           (request.schedule && request.schedule.kind !== 'one_time') ||
@@ -6510,6 +6881,13 @@ export class AutomationsService {
           );
           if (limitRefusal) return { ok: false, error: limitRefusal };
         }
+        if (
+          trusted.writesHeldWorkflow &&
+          !(await trusted.writesHeldWorkflow(file.activities, (id) =>
+            isActivityRunning(file, id),
+          ))
+        )
+          return { ok: false, error: WORKFLOW_RELEASE_FAILED };
         // CAN-5782: nothing can refuse the update past here.
         if (
           trusted.releasesOwnedPipeline &&
@@ -6543,6 +6921,12 @@ export class AutomationsService {
           // BOTS-27: a schedule the person turns on again drops the reason
           // main turned it off for.
           if (effectiveEnabled) delete activity.disabledReason;
+          // CAN-9833: the person's own turn-on (the only one the hold check
+          // above lets through) clears the review hold in this same write.
+          if (effectiveEnabled && request.enabled === true)
+            delete activity.reviewHold;
+          if (trusted.sharedBotUpdate === true)
+            activity.reviewHold = SHARED_BOT_REVIEW_HOLD;
           this.enabledIntentRevisions.set(
             activity.id,
             (this.enabledIntentRevisions.get(activity.id) ?? 0) + 1,
@@ -6572,13 +6956,14 @@ export class AutomationsService {
             activity.action,
             normalizedRequestedAction,
           );
-          // CAN-8019 (A11): only a person's editor may change what a bound
-          // automation does and keep its standing grant. Anyone else's change
-          // drops the binding in this same write, which owes its revocation.
-          // Both sides resolve saved worktree references: agent writes arrive
-          // canonicalized to the UUID a stored legacy name resolves to.
+          // CAN-8019 (A11): only the editor or an agent may change what a
+          // bound automation does and keep its standing grant. Anyone else's
+          // change drops the binding in this same write, which owes its
+          // revocation. Both sides resolve saved worktree references: agent
+          // writes arrive canonicalized to the UUID a stored legacy name
+          // resolves to.
           if (
-            trusted.personEditor !== true &&
+            trusted.artifactBinder !== true &&
             activity.artifactRepublish !== undefined &&
             grantActionChanged
           )
@@ -6800,6 +7185,26 @@ export class AutomationsService {
           file,
           requested,
           workflowPipelineId,
+          authorize,
+          callerContext,
+          provenance,
+        );
+      // CAN-9550: a workflow held for review never stays with no schedule.
+      const held =
+        requested === undefined
+          ? undefined
+          : heldWorkflowDelete(
+              file.activities,
+              requested,
+              request.keepPipeline === true,
+            );
+      if (held?.way === 'refuse')
+        return { ok: false, error: REVIEW_HOLD_DELETE_MESSAGE };
+      if (requested !== undefined && held !== undefined)
+        return await this.deleteWorkflowPage(
+          file,
+          requested,
+          held.pipelineId,
           authorize,
           callerContext,
           provenance,
@@ -7134,21 +7539,44 @@ export class AutomationsService {
     });
   }
 
+  async getActivityRemoteMetadata(
+    activityId: string,
+  ): Promise<Readonly<AutomationRemoteMetadata> | undefined> {
+    return this.enqueueMutation(async () => {
+      const file = await this.ensureFile();
+      return file.activities.find((entry) => entry.id === activityId)?.remote;
+    });
+  }
+
   /**
-   * Write the author-side Canopy Cloud share link onto an activity after a
-   * successful shared-Automation create/update (CAN-1581). Returns false when
-   * the activity no longer exists (deleted while the share round trip was in
-   * flight) — the share itself stays valid server-side.
+   * Write the author-side share link after a successful cloud write. A kept
+   * audience change supplies the pre-request link so it can only refresh that
+   * link, never replace or recreate it after a concurrent local mutation.
    */
   async setActivityRemoteMetadata(
     activityId: string,
     remote: AutomationRemoteMetadata,
+    expectedRemote?: Readonly<AutomationRemoteMetadata>,
   ): Promise<boolean> {
     return this.enqueueMutation(async () => {
       const file = await this.ensureFile();
       const activity = file.activities.find((entry) => entry.id === activityId);
       if (!activity) return false;
-      activity.remote = { ...remote };
+      const nextRemote = { ...remote };
+      if (expectedRemote !== undefined) {
+        const current = activity.remote;
+        if (current !== expectedRemote || current.remoteId !== remote.remoteId)
+          return false;
+        if (
+          current.contentHash === remote.contentHash &&
+          current.localContentHash !== undefined
+        ) {
+          nextRemote.localContentHash = current.localContentHash;
+        } else {
+          delete nextRemote.localContentHash;
+        }
+      }
+      activity.remote = nextRemote;
       await this.persistAndNotify(file);
       return true;
     });
@@ -7371,6 +7799,9 @@ export class AutomationsService {
           error: SHARED_PIPELINE_REVIEW_MESSAGE,
         };
       }
+      // CAN-9833: the native dispatch check below refuses it too; this says why.
+      if (isReviewHeld(activity))
+        return { ok: false as const, error: reviewHoldRunMessage(activity) };
       if (isActivityRunning(file, activity.id)) {
         return {
           ok: false as const,
@@ -7583,6 +8014,58 @@ export class AutomationsService {
   }
 
   /**
+   * CAN-9953: whether one of `botId`'s schedules (the CAN-8174 rule) runs an
+   * action Always allow would not let an agent set: its own approval mode,
+   * plugins, connector writes, another Bot or another kind of run, or keeps
+   * such settings for its next update to restore. Editing such a Bot's
+   * instructions steers those runs, so it always asks.
+   */
+  async botRunsElevatedRoutine(botId: string): Promise<boolean> {
+    return this.enqueueMutation(() => this.findsElevatedRoutine(botId));
+  }
+
+  /**
+   * CAN-9960: runs `save` in this queue, only while `botId` has no such
+   * routine, so no schedule change lands until `save` has ended. `save` must
+   * not wait for this queue or for the Bot proposal store, whose holder
+   * calls this. A save of a routine's workflow file doesn't wait here.
+   */
+  async whileNoElevatedRoutine<T>(
+    botId: string,
+    save: () => Promise<T>,
+  ): Promise<{ saved: true; value: T } | { saved: false }> {
+    const turn = await this.enqueueMutation(
+      async (): Promise<
+        { saved: true; value: T } | { saved: false } | { failure: unknown }
+      > => {
+        if (await this.findsElevatedRoutine(botId)) return { saved: false };
+        try {
+          return { saved: true, value: await save() };
+        } catch (failure) {
+          // Returned, not thrown: a failed save is not a failed mutation.
+          return { failure };
+        }
+      },
+    );
+    if ('failure' in turn) throw turn.failure;
+    return turn;
+  }
+
+  /** Runs inside the write queue. */
+  private async findsElevatedRoutine(botId: string): Promise<boolean> {
+    for (const activity of (await this.ensureFile()).activities) {
+      if (!(await this.belongsToBot(activity, botId))) continue;
+      const shown = projectOwnedChatAutomation(activity);
+      const settings = {
+        action: shown.ownedPipeline?.chatAction ?? shown.action,
+        keptKeys: definedKeys(keptRoutineSettings(shown) ?? {}),
+      };
+      if (!plainBotRoutine(settings, botId)) return true;
+    }
+    return false;
+  }
+
+  /**
    * BOTS-56: turn off each of `botId`'s enabled schedules, as a person's
    * turn-off would, and cancel its runs that have not dispatched yet.
    * Records what it turned off in `attempt`, for {@link restoreBotSchedules};
@@ -7742,6 +8225,10 @@ export class AutomationsService {
     }
     this.dueCheckRunning = true;
     this.dueCheckRequested = false;
+    if (this.botUsageArmRetry) {
+      this.botUsageArmRetry = false;
+      void this.armBotUsageChecks(undefined, true);
+    }
     try {
       await this.awaitUsageLockStartOnce();
       const now = new Date();
@@ -7941,9 +8428,9 @@ export class AutomationsService {
    * reads two local files and always settles (its failure is caught).
    */
   private async awaitUsageLockStartOnce(): Promise<void> {
-    if (this.usageLockStartAwaited) return;
-    this.usageLockStartAwaited = true;
-    await whenProviderUsageLockStarted();
+    // CAN-10174: one promise, so a second caller waits for it too.
+    this.usageLockStart ??= whenProviderUsageLockStarted();
+    await this.usageLockStart;
   }
 
   /**
@@ -8029,6 +8516,109 @@ export class AutomationsService {
     }
   }
 
+  /**
+   * CAN-9878 R4: every Bot or Orchestrator chat's usage check waiting on
+   * `provider` becomes due now, so the gate decides again on the current
+   * account and usage. Only the schedule moves, in place, and its version is
+   * bumped even when it is already due: a pass in flight sees the changed
+   * snapshot and leaves its result, read before the wake, to the next pass.
+   */
+  /**
+   * CAN-10174: arms Bot chats' usage-limit stops (or only `only`'s). A pass
+   * that failed before its claim runs again, whole, at the next due check
+   * (rule D); a retry that fails again logs nothing more.
+   */
+  private async armBotUsageChecks(
+    only?: UsageLimitedChatTarget,
+    retrying = false,
+  ): Promise<void> {
+    try {
+      const { reconcileBotUsageAutoResume } =
+        await import('../bots/bot-usage-auto-resume');
+      if (await reconcileBotUsageAutoResume(this, only, retrying))
+        this.botUsageArmRetry = true;
+    } catch (error) {
+      this.botUsageArmRetry = true;
+      if (!retrying)
+        logMainProcessError('Failed to arm Bot chats’ usage checks', error);
+    }
+  }
+
+  /**
+   * CAN-10174 R2: a Bot's Resume after usage limits turned on runs the arm
+   * pass, or, before the service has started, leaves it to the first due
+   * check (the E2E build, which never starts, arms nothing).
+   */
+  async armBotUsageChecksForSetting(): Promise<void> {
+    if (this.interval === null) {
+      this.botUsageArmRetry = true;
+      return;
+    }
+    await this.armBotUsageChecks();
+  }
+
+  /** CAN-10174 R2: every usage check a Bot's setting armed, as stored. */
+  async listUsageChecksArmedBySetting(): Promise<ScheduledActivity[]> {
+    const file = await this.ensureFile();
+    return file.activities
+      .filter(
+        (activity) =>
+          activity.action.type === 'worktree_session_prompt' &&
+          activity.action.usageResumeArmedBy === 'bot_setting',
+      )
+      .map(cloneActivity);
+  }
+
+  /**
+   * CAN-10174 rule C: a check armed while its provider's lock reads clear
+   * (restored first) is due now, through the usual gate; a held lock wakes
+   * it at its release. Reads no usage.
+   */
+  async wakeUsageResumeChecksIfClear(provider: string): Promise<void> {
+    await this.awaitUsageLockStartOnce();
+    if (
+      (provider === 'claude' || provider === 'codex') &&
+      !getProviderUsageLockState(provider).locked
+    )
+      await this.wakeUsageResumeChecks(provider);
+  }
+
+  private async wakeUsageResumeChecks(provider: string): Promise<void> {
+    await this.enqueueMutation(async () => {
+      const file = await this.ensureFile();
+      const now = Date.now();
+      let changed = false;
+      for (const activity of file.activities) {
+        const action = activity.action;
+        if (
+          !activity.enabled ||
+          activity.disabledReason !== undefined ||
+          !firesLocally(activity) ||
+          activity.schedule.kind !== 'one_time' ||
+          !isUsageResumeAction(action) ||
+          !isBotProjectId(action.workspaceId) ||
+          action.usageResumeInterruption?.provider !== provider ||
+          isActivityRunning(file, activity.id) ||
+          usageResumeExpired(Date.parse(activity.createdAt), now)
+        )
+          continue;
+        // A slot at or before the last one passed is spent.
+        const passed = Date.parse(activity.lastScheduledFor ?? '');
+        const runAtMs = Number.isFinite(passed)
+          ? Math.max(now, passed + 1)
+          : now;
+        if (Date.parse(activity.schedule.runAt) > runAtMs) {
+          const runAt = new Date(runAtMs).toISOString();
+          activity.schedule = { ...activity.schedule, runAt };
+          activity.nextRunAt = runAt;
+        }
+        activity.updatedAt = nextActivityUpdateTime(activity.updatedAt);
+        changed = true;
+      }
+      if (changed) await this.persistAndNotify(file);
+    });
+  }
+
   private async applyUsageResumeChecks(
     checks: DueUsageResumeCheck[],
     qualifications: UsageResumeQualification[],
@@ -8052,8 +8642,15 @@ export class AutomationsService {
       const replacements = new Map<number, ScheduledActivity>();
       const newRuns: ScheduledActivityRun[] = [];
       const due: DueAutomationRun[] = [];
+      // CAN-10174: different Bot chats' checks that clear together start
+      // oldest stop first, at least RESUME_START_SPACING_MS apart.
+      let spacedBotStarts = 0;
+      const detectedAt = (check: DueUsageResumeCheck): number =>
+        check.action.usageResumeInterruption?.detectedAt ?? 0;
       try {
-        for (const check of checks) {
+        for (const check of [...checks].sort(
+          (a, b) => detectedAt(a) - detectedAt(b),
+        )) {
           const qualification = decisions.get(check);
           if (!qualification) continue;
           const index = file.activities.indexOf(check.activity);
@@ -8072,9 +8669,26 @@ export class AutomationsService {
           )
             continue;
           const expired = usageResumeExpired(check.createdAt, now.getTime());
-          const decision: UsageResumeDecision = expired
+          let decision: UsageResumeDecision = expired
             ? { kind: 'stop', reason: USAGE_RESUME_EXPIRED }
             : qualification.decision;
+          const spacedBot =
+            decision.kind === 'dispatch' &&
+            isBotProjectId(activity.action.workspaceId);
+          const lastStart = this.lastBotUsageResumeStart;
+          const chat = JSON.stringify(usageResumeTarget(activity.action));
+          if (
+            spacedBot &&
+            lastStart &&
+            lastStart.chat !== chat &&
+            now.getTime() < lastStart.at + RESUME_START_SPACING_MS
+          )
+            decision = {
+              kind: 'defer',
+              runAt: new Date(
+                lastStart.at + ++spacedBotStarts * RESUME_START_SPACING_MS,
+              ).toISOString(),
+            };
           if (
             !expired &&
             (isActivityRunning(file, activity.id) ||
@@ -8119,6 +8733,11 @@ export class AutomationsService {
                 continue;
               }
               this.usageResumeEnabledChanged.delete(activity.id);
+              if (decision.kind === 'dispatch' && spacedBot)
+                this.lastBotUsageResumeStart = { chat, at: now.getTime() };
+              // CAN-8505 slice 3: the check's stored version at dispatch, so
+              // a restart can tell whether anyone changed it during the run.
+              run.usageResumeRevision = candidate.updatedAt;
               due.push({
                 activityId: activity.id,
                 runId: run.id,
@@ -8462,6 +9081,16 @@ export class AutomationsService {
         !manual,
         runId,
       );
+      if (
+        activity.action.type === 'worktree_pipeline' &&
+        result.pipelineExecutionId !== undefined
+      )
+        return await this.markRunAwaitingWorkflow(
+          activityId,
+          runId,
+          result.pipelineExecutionId,
+          { result, ifCommandOutput, ifCommandError },
+        );
       return await this.completeRun(activityId, runId, {
         status: 'success',
         result,
@@ -8487,7 +9116,13 @@ export class AutomationsService {
       // A known refusal is the app working as set up, not a defect to report.
       if (
         !(error instanceof SharedPipelineReviewRequiredError) &&
-        !(error instanceof AutomationRunFailure)
+        !(error instanceof AutomationRunFailure) &&
+        !(error instanceof UsageResumeRefusedError) &&
+        // CAN-10128: a capability this host does not serve yet, such as a
+        // daemon-served chat's settings.
+        !(
+          error instanceof DiscoveryError && error.code === 'missing_capability'
+        )
       ) {
         reportMainAppError(error, { source: 'automation.run' });
       }
@@ -8567,20 +9202,7 @@ export class AutomationsService {
         archived.ifCommandError = outcome.ifCommandError;
         if (outcome.status === 'success') {
           archived.result = outcome.result;
-          const resolvedChatId =
-            outcome.result.chatId ??
-            outcome.result.standaloneChatId ??
-            outcome.result.appAdvisorChatId;
-          archived.target = {
-            ...(archived.target ?? {}),
-            ...(outcome.result.projectId
-              ? { workspaceId: outcome.result.projectId }
-              : {}),
-            ...(outcome.result.worktreeId
-              ? { worktreeId: outcome.result.worktreeId }
-              : {}),
-            ...(resolvedChatId ? { chatId: resolvedChatId } : {}),
-          };
+          archived.target = runTargetOf(archived, outcome.result);
           delete archived.error;
           delete archived.failureReason;
           delete archived.skipReason;
@@ -8642,20 +9264,7 @@ export class AutomationsService {
       run.ifCommandError = outcome.ifCommandError;
       if (outcome.status === 'success') {
         run.result = outcome.result;
-        const resolvedChatId =
-          outcome.result.chatId ??
-          outcome.result.standaloneChatId ??
-          outcome.result.appAdvisorChatId;
-        run.target = {
-          ...(run.target ?? {}),
-          ...(outcome.result.projectId
-            ? { workspaceId: outcome.result.projectId }
-            : {}),
-          ...(outcome.result.worktreeId
-            ? { worktreeId: outcome.result.worktreeId }
-            : {}),
-          ...(resolvedChatId ? { chatId: resolvedChatId } : {}),
-        };
+        run.target = runTargetOf(run, outcome.result);
         delete run.error;
         delete run.failureReason;
         delete run.skipReason;
@@ -8704,6 +9313,210 @@ export class AutomationsService {
       this.notifyRunWatchers(run);
       return cloneRun(run);
     });
+  }
+
+  /**
+   * Record the workflow a run started (CAN-9951). The run stays `running`
+   * until {@link settleWorkflowRun} ends it. It never throws: the workflow
+   * already runs, so a failed write must not record the run as failed. The
+   * next write of the file saves it.
+   */
+  private async markRunAwaitingWorkflow(
+    activityId: string,
+    runId: string,
+    executionId: string,
+    dispatched: {
+      result: NonNullable<ScheduledActivityRun['result']>;
+      ifCommandOutput?: string;
+      ifCommandError?: string;
+    },
+  ): Promise<ScheduledActivityRun | null> {
+    return this.enqueueMutation(async () => {
+      const early = this.earlyWorkflowEnds.get(executionId);
+      this.earlyWorkflowEnds.delete(executionId);
+      const file = await this.ensureFile();
+      const run = file.recentRuns.find(
+        (entry) => entry.id === runId && entry.activityId === activityId,
+      );
+      if (!run) return null;
+      if (run.status !== 'running') return cloneRun(run);
+      run.cancellable = false;
+      run.result = dispatched.result;
+      run.target = runTargetOf(run, dispatched.result);
+      run.ifCommandOutput = dispatched.ifCommandOutput;
+      run.ifCommandError = dispatched.ifCommandError;
+      try {
+        await this.archive.appendRun(run);
+        await this.persistAndNotify(file);
+      } catch (error) {
+        logMainProcessError(
+          'Failed to record the workflow a run started',
+          error,
+        );
+      }
+      this.notifyRunWatchers(run);
+      const outcome = early ? workflowRunOutcome(early.status) : null;
+      if (!early || !outcome) return cloneRun(run);
+      return await this.settleAwaitingRun(file, run, outcome, early).catch(
+        (error: unknown) => {
+          logMainProcessError('Failed to record how a workflow ended', error);
+          return cloneRun(run);
+        },
+      );
+    });
+  }
+
+  /**
+   * End the run that waits for this execution with its outcome (CAN-9951):
+   * the one place such a run ends. Only its first terminal state counts, so
+   * a repeated event changes nothing.
+   */
+  async settleWorkflowRun(
+    executionId: string,
+    end: ExecutionState | 'missing' | 'discarded',
+  ): Promise<void> {
+    const state = typeof end === 'string' ? null : end;
+    const outcome = workflowRunOutcome(
+      typeof end === 'string' ? end : end.status,
+    );
+    if (!outcome) return;
+    await this.enqueueMutation(async (): Promise<void> => {
+      const file = await this.ensureFile();
+      const run = file.recentRuns.find(
+        (entry) =>
+          automationRunAwaitsWorkflow(entry) &&
+          entry.result?.pipelineExecutionId === executionId,
+      );
+      if (run) {
+        await this.settleAwaitingRun(file, run, outcome, state);
+        return;
+      }
+      const initiator = state?.initiator;
+      if (
+        !state ||
+        initiator?.kind !== 'automation' ||
+        !isActivityRunning(file, initiator.automationId)
+      )
+        return;
+      this.earlyWorkflowEnds.set(executionId, state);
+      for (const id of Array.from(this.earlyWorkflowEnds.keys())) {
+        if (this.earlyWorkflowEnds.size <= EARLY_WORKFLOW_ENDS_MAX) break;
+        this.earlyWorkflowEnds.delete(id);
+      }
+    });
+  }
+
+  /**
+   * Settles on a copy, so a failed write leaves the run waiting. Runs inside
+   * the mutation queue.
+   */
+  private async settleAwaitingRun(
+    file: AutomationsFile,
+    run: ScheduledActivityRun,
+    outcome: WorkflowRunOutcome,
+    state: ExecutionState | null,
+  ): Promise<ScheduledActivityRun> {
+    const endedAt = Date.parse(state?.completed_at ?? '');
+    const completedAt = new Date(
+      Number.isFinite(endedAt) ? endedAt : Date.now(),
+    ).toISOString();
+    const sent = state ? lastChatSendRunResult(state) : undefined;
+    const settled: ScheduledActivityRun = {
+      ...cloneRun(run),
+      status: outcome.status,
+      completedAt,
+      durationMs: Math.max(
+        0,
+        Date.parse(completedAt) - Date.parse(run.startedAt),
+      ),
+      ...(outcome.error === undefined ? {} : { error: outcome.error }),
+      ...(sent
+        ? {
+            result: {
+              ...sent,
+              pipelineExecutionId: run.result?.pipelineExecutionId,
+            },
+          }
+        : {}),
+    };
+    // The archive is written first, as for every terminal run.
+    await this.archive.appendRun(settled);
+    const { recentRuns } = file;
+    const index = file.activities.findIndex(
+      (entry) => entry.id === run.activityId,
+    );
+    const activity = file.activities[index];
+    const before = activity && cloneStoredActivity(activity);
+    file.recentRuns = trimRecentRuns(
+      recentRuns.map((entry) => (entry === run ? settled : entry)),
+    );
+    try {
+      if (activity) await this.applySettledRunResult(activity, settled);
+      await this.persistAndNotify(file);
+    } catch (error) {
+      file.recentRuns = recentRuns;
+      if (before) file.activities[index] = before;
+      throw error;
+    }
+    return cloneRun(settled);
+  }
+
+  /**
+   * A routine can run again while an earlier run's workflow goes on, so runs
+   * can end out of order. The last result stays that of the run that started
+   * last, and the failure count follows the order they started in. The
+   * history has every run, while the recent runs are shared by all routines.
+   */
+  private async applySettledRunResult(
+    activity: ScheduledActivity,
+    run: ScheduledActivityRun,
+  ): Promise<void> {
+    const runs = await this.archive.readRunRecords(run.activityId, {
+      statuses: ['success', 'failure', 'skipped', 'canceled'],
+      limit: AUTOMATION_RUN_HISTORY_MAX_PAGE_SIZE,
+    });
+    const startedAt = Date.parse(run.startedAt);
+    if (!runs.some((entry) => Date.parse(entry.startedAt) > startedAt)) {
+      this.applyRunResult(activity, run);
+      return;
+    }
+    if (run.status !== 'success' && run.status !== 'failure') return;
+    let failures = 0;
+    // Newest first, back to the last success.
+    for (const { status } of runs) {
+      if (status === 'success') break;
+      if (status === 'failure') failures += 1;
+    }
+    activity.failureCount = failures;
+  }
+
+  /**
+   * End the runs whose workflow ended while nothing told this service: the
+   * app was closed, or the startup sweep finished an interrupted execution,
+   * which reports no event. Does nothing until `start()` has loaded the
+   * runs, which then reads them itself. A deleted record ends its run only
+   * at startup, when no workflow is starting.
+   */
+  async reconcileWorkflowRuns(
+    options: { missingEnds?: boolean } = {},
+  ): Promise<void> {
+    if (!this.startupRunsLoaded) return;
+    const executionIds = (this.file?.recentRuns ?? [])
+      .filter(automationRunAwaitsWorkflow)
+      .map((run) => run.result?.pipelineExecutionId);
+    for (const executionId of executionIds) {
+      if (executionId === undefined) continue;
+      try {
+        const state = await loadExecutionState(
+          executionId,
+          join(getDataDir(), 'pipeline-executions'),
+        );
+        if (state || options.missingEnds)
+          await this.settleWorkflowRun(executionId, state ?? 'missing');
+      } catch (error) {
+        logMainProcessError('Failed to read how a workflow ended', error);
+      }
+    }
   }
 
   /**
@@ -8772,6 +9585,96 @@ export class AutomationsService {
   }
 
   /**
+   * CAN-8505 slice 3: turn back on, once, a usage check whose resume run
+   * this startup recovered as interrupted
+   * ({@link interruptedUsageResumeRuns}), while nothing changed it since and
+   * its chat's record still holds the same interruption. The run-time gate
+   * and Bot admission still decide the send.
+   */
+  private async rearmInterruptedUsageResumes(
+    interrupted: InterruptedUsageResume[],
+  ): Promise<void> {
+    if (interrupted.length === 0) return;
+    await this.enqueueMutation(async () => {
+      const file = await this.ensureFile();
+      const entries = await desktopUsageResumeGate.readRegistry();
+      const rearmed = new Map<number, ScheduledActivity>();
+      for (const run of interrupted) {
+        const index = file.activities.findIndex(
+          (entry) => entry.id === run.activityId,
+        );
+        const activity = file.activities[index];
+        if (
+          !activity ||
+          activity.updatedAt !== run.recoveredUpdatedAt ||
+          activity.enabled ||
+          activity.disabledReason !== undefined ||
+          activity.usageResumeRestartRearmedRunId !== undefined ||
+          !firesLocally(activity) ||
+          activity.schedule.kind !== 'one_time' ||
+          !isUsageResumeAction(activity.action)
+        )
+          continue;
+        const target = usageResumeTarget(activity.action);
+        const binding = activity.action.usageResumeInterruption;
+        if (
+          !matchesUsageResumeBinding(
+            binding,
+            usageResumeBinding(findUsageResumeEntry(entries, target)),
+          ) ||
+          file.activities.some(
+            (other) =>
+              other.id !== activity.id &&
+              other.enabled &&
+              isUsageResumeAction(other.action) &&
+              isDeepStrictEqual(usageResumeTarget(other.action), target) &&
+              matchesUsageResumeBinding(
+                binding,
+                other.action.usageResumeInterruption,
+              ),
+          )
+        )
+          continue;
+        // A new occurrence, before the expiry cap could pull it back onto
+        // the interrupted one.
+        const runAtMs = Math.max(Date.now(), Date.parse(run.scheduledFor) + 1);
+        if (
+          !(runAtMs < Date.parse(activity.createdAt) + USAGE_RESUME_EXPIRY_MS)
+        )
+          continue;
+        try {
+          const { assertBotChatScope } = await import('../bots/bot-chat-scope');
+          await assertBotChatScope(target, 'send');
+        } catch {
+          continue;
+        }
+        const runAt = new Date(runAtMs).toISOString();
+        const candidate = cloneStoredActivity(activity);
+        candidate.schedule = { ...activity.schedule, runAt };
+        candidate.nextRunAt = runAt;
+        candidate.enabled = true;
+        candidate.usageResumeRestartRearmedRunId = run.runId;
+        candidate.updatedAt = nextActivityUpdateTime(activity.updatedAt);
+        rearmed.set(index, candidate);
+      }
+      if (rearmed.size === 0) return;
+      const stored = new Map<number, ScheduledActivity>();
+      for (const [index, candidate] of rearmed) {
+        const activity = file.activities[index];
+        if (activity) stored.set(index, activity);
+        file.activities[index] = candidate;
+      }
+      try {
+        await this.persistAndNotify(file);
+      } catch (error) {
+        for (const [index, activity] of stored)
+          file.activities[index] = activity;
+        throw error;
+      }
+    });
+  }
+
+  /**
    * Close the only window in which an automation run can be canceled. This
    * transition is archived and broadcast before action dispatch so the UI
    * never advertises Cancel for an agent turn or pipeline that already began.
@@ -8814,17 +9717,21 @@ export class AutomationsService {
    * automation runs never fail (or block) on watcher delivery. Occurrences
    * skipped because the previous run is still active are deliberately not
    * notified — the in-flight run's own completion fires the watcher.
+   *
+   * A run that started a workflow is reported once, when it starts it: the
+   * watcher keeps the execution and fires with its outcome when it ends, so
+   * settling the run reports nothing more (CAN-9951).
    */
   private notifyRunWatchers(run: ScheduledActivityRun): void {
+    const status = automationRunAwaitsWorkflow(run) ? 'success' : run.status;
     if (
-      run.status !== 'success' &&
-      run.status !== 'failure' &&
-      run.status !== 'skipped' &&
-      run.status !== 'canceled'
+      status !== 'success' &&
+      status !== 'failure' &&
+      status !== 'skipped' &&
+      status !== 'canceled'
     ) {
       return;
     }
-    const status = run.status;
     void import('../app-advisor/watchers')
       .then(({ getAppAdvisorWatcherService }) =>
         getAppAdvisorWatcherService().handleAutomationRunEvent({
@@ -9283,9 +10190,7 @@ export class AutomationsService {
           activity,
           { projectId: coworkWorkspaceId, worktreeId: COWORK_HOME_WORKTREE_ID },
           withInheritedDefaults(
-            await resolveStandaloneDefaultPluginSelections(
-              action.chatProjectId,
-            ),
+            await resolveProjectDefaultPluginSelections(action.chatProjectId),
             dispatchPluginSelections,
           ),
           model,
@@ -9461,7 +10366,7 @@ export class AutomationsService {
             activity,
             { projectId: action.workspaceId, worktreeId: worktreeId },
             withInheritedDefaults(
-              await resolveWorkspaceDefaultPluginSelections(action.workspaceId),
+              await resolveProjectDefaultPluginSelections(action.workspaceId),
               dispatchPluginSelections,
             ),
             model,
@@ -9783,6 +10688,17 @@ export class AutomationsService {
                       // usage too (CAN-8505).
                       requireClearUsage:
                         background || isBotProjectId(target.projectId),
+                      // CAN-9878: a background Bot check follows a switch.
+                      followAccount:
+                        background && isBotProjectId(target.projectId),
+                      // CAN-10174: a check the Bot's setting armed sends only
+                      // while that setting is on; a person's Run now is theirs.
+                      armedBySetting:
+                        background &&
+                        action.usageResumeArmedBy === 'bot_setting',
+                      // CAN-10174 rule A: nobody asked for it, so it only
+                      // ever sends the Continue, Run now included.
+                      continueOnly: action.usageResumeArmedBy === 'bot_setting',
                     },
                   }
                 : {}),
@@ -9790,6 +10706,7 @@ export class AutomationsService {
           );
           if (result.busyTargets?.length)
             throw new UsageResumeTargetBusyError(gate, !background);
+          if (result.refusal) throw new UsageResumeRefusedError(result.refusal);
           if (result.resumedCount !== 1)
             throw new Error('The scheduled resume could not be dispatched.');
           // A Bot resume sends one prompt per interruption, not per run.
@@ -9810,17 +10727,13 @@ export class AutomationsService {
           );
         } catch (error) {
           if (error instanceof ExistingTabDispatchTargetNotFoundError) {
-            throw new Error(
-              'That chat is no longer available. Edit this automation and pick another destination.',
-            );
+            throw new Error(SESSION_CHAT_UNAVAILABLE_MESSAGE);
           }
           if (
             error instanceof Error &&
-            error.message === 'Target chat is readonly.'
+            error.message === TARGET_CHAT_READONLY_MESSAGE
           ) {
-            throw new Error(
-              'That chat is archived and cannot receive automation messages. Edit this automation and pick another destination.',
-            );
+            throw new Error(SESSION_CHAT_ARCHIVED_MESSAGE);
           }
           throw error;
         }
@@ -9900,6 +10813,7 @@ export class AutomationsService {
               projectId: action.workspaceId,
               worktreeId: action.worktreeId,
               chatId: action.chatId,
+              accountResolution: 'unattended',
             },
           ),
           turnOverride.model ?? tabOptions.model,
@@ -10900,7 +11814,10 @@ export class AutomationsService {
     if (projectEvent === 'workflow')
       throw new ScheduledWorkflowRefusal(SCHEDULE_PROJECT_WORKFLOW_MESSAGE);
     return {
-      pipeline: await loadProjectPipelineFromDisk(pipelineInfo.filePath),
+      pipeline: await loadProjectPipelineWithinBounds(
+        cwd,
+        pipelineInfo.filePath,
+      ),
       pipelineFilePath: pipelineInfo.filePath,
     };
   }
@@ -11186,7 +12103,9 @@ export class AutomationsService {
     const restartedAt = now.toISOString();
     const recovered: ScheduledActivityRun[] = [];
     for (const run of normalized.recentRuns) {
-      if (run.status !== 'running') continue;
+      // A workflow outlives the app that started it: `start()` reads how
+      // those ended.
+      if (!automationRunHoldsActivity(run)) continue;
       run.status = 'failure';
       run.recovered = true;
       run.cancellable = false;
@@ -11283,7 +12202,8 @@ export class AutomationsService {
   /**
    * The terminal archive append intentionally precedes the hot-window write.
    * After a crash in that gap, the archive is authoritative and the stale hot
-   * `running` row must not be recovered as a later failure.
+   * `running` row must not be recovered as a later failure. The same holds
+   * for the workflow a run started (CAN-9951).
    */
   private async reconcileArchivedTerminalRuns(
     file: AutomationsFile,
@@ -11300,12 +12220,21 @@ export class AutomationsService {
       const hotRun = reconciled.recentRuns[index];
       if (!hotRun || hotRun.status !== 'running') continue;
       const archived = await this.archive.findRun(hotRun.activityId, hotRun.id);
-      if (!archived || archived.status === 'running') continue;
+      if (!archived) continue;
+      const started =
+        automationRunAwaitsWorkflow(archived) &&
+        !automationRunAwaitsWorkflow(hotRun);
+      if (archived.status === 'running' && !started) continue;
       const terminalRun = cloneRun(archived);
       reconciled.recentRuns[index] = terminalRun;
       const activity = reconciled.activities.find(
         (entry) => entry.id === terminalRun.activityId,
       );
+      // Its watchers were told when it started its workflow.
+      if (automationRunAwaitsWorkflow(hotRun)) {
+        if (activity) await this.applySettledRunResult(activity, terminalRun);
+        continue;
+      }
       if (activity) this.applyRunResult(activity, terminalRun);
       // The crash happened before the normal post-persist notification.
       this.notifyRunWatchers(terminalRun);
@@ -11869,10 +12798,28 @@ export class AutomationsService {
     let preflight: CloudModelPreflightResult;
     let record: PipelineSchedule | null;
     let changed = false;
+    const refused = (
+      error: unknown,
+    ):
+      | AutomationScheduleMoveResponse
+      | Promise<AutomationScheduleMoveResponse> =>
+      error instanceof CloudScheduleRemoteError && error.definite
+        ? this.undoCloudMove(
+            file,
+            activity,
+            stub,
+            error.payload?.message ?? CLOUD_SCHEDULE_MESSAGES.unreachable,
+          )
+        : { ok: false, error: CLOUD_SCHEDULE_MESSAGES.modelsUnreachable };
     try {
       record = await this.cloudRemote.get(scheduleId);
-      if (record === null)
-        return this.undoCloudMove(file, activity, stub, null);
+    } catch (error) {
+      return refused(error);
+    }
+    // Undone outside the try, so a local failure undoing the move rejects
+    // instead of reading as the cloud being unreachable.
+    if (record === null) return this.undoCloudMove(file, activity, stub, null);
+    try {
       const definitionId =
         record.runDefinitionId ??
         (record.workflow.kind === 'definition'
@@ -11918,14 +12865,7 @@ export class AutomationsService {
         }
       }
     } catch (error) {
-      if (error instanceof CloudScheduleRemoteError && error.definite)
-        return this.undoCloudMove(
-          file,
-          activity,
-          stub,
-          error.payload?.message ?? CLOUD_SCHEDULE_MESSAGES.unreachable,
-        );
-      return { ok: false, error: CLOUD_SCHEDULE_MESSAGES.modelsUnreachable };
+      return refused(error);
     }
     if (preflight.items.length > 0 && preflight.saved !== 'current')
       return {
@@ -12327,6 +13267,8 @@ export class AutomationsService {
     if (activity.action.type !== 'worktree_pipeline')
       return CLOUD_SCHEDULE_MESSAGES.notPipeline;
     if (activity.sharedPipelineReview) return CLOUD_SCHEDULE_MESSAGES.review;
+    // CAN-9550: the cloud's record can't hold it.
+    if (isReviewHeld(activity)) return REVIEW_HOLD_MOVE_MESSAGE;
     if (isActivityRunning(file, activity.id))
       return CLOUD_SCHEDULE_MESSAGES.running;
     if (activity.installedFrom?.capabilityPackage)
@@ -12736,6 +13678,16 @@ function withScheduleGuards<T>(
     (inner, id) => () => withPipelineScheduleGuard(id, inner),
     fn,
   )();
+}
+
+let archiveSingleton: AutomationRunArchiveWriter | null = null;
+
+/** Main's write-side archive handle until automation execution moves to core. */
+export function getAutomationRunArchive(): AutomationRunArchiveWriter {
+  archiveSingleton ??= new AutomationRunArchiveWriter(
+    getAutomationRunArchiveFilePath,
+  );
+  return archiveSingleton;
 }
 
 let singleton: AutomationsService | null = null;

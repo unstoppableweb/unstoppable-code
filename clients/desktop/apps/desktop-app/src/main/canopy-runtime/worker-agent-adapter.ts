@@ -16,9 +16,11 @@ import {
 } from '@canopy/core-runtime/node/agent/providers';
 import {
   type SubagentExecutionWorker,
+  type TurnControlWorker,
   type TurnEventSink,
   type TurnExecutionWorker,
   type WorkerAgentRunHandlers,
+  type WorkerAgentTurnControlHandlers,
 } from '@canopy/core-runtime/node/agent/turns';
 import { createWorkerAgentHandlers } from '@canopy/core-runtime/node/agent/worker-handlers';
 import { createDesktopProviderHost } from '../agent-providers/desktop-provider-host';
@@ -29,6 +31,7 @@ export type WorkerAgentAdapter = {
     WorkerAgentUsageLimitsHandlers['queries'];
   instructions: WorkerAgentHelperHandlers['instructions'] &
     WorkerAgentRunHandlers['instructions'] &
+    WorkerAgentTurnControlHandlers['instructions'] &
     WorkerAgentSignInHandlers['instructions'];
 };
 
@@ -40,6 +43,7 @@ export function createWorkerAgentAdapter(options: {
   loadRuns?: () => Promise<{
     turns: TurnExecutionWorker;
     subagents: SubagentExecutionWorker;
+    controls: TurnControlWorker;
   }>;
   sinkFor: (turnRunId: string) => TurnEventSink | null;
   /** The provider list host (CAN-4121); defaults to the desktop host. */
@@ -61,11 +65,16 @@ export function createWorkerAgentAdapter(options: {
     (async (): Promise<{
       turns: TurnExecutionWorker;
       subagents: SubagentExecutionWorker;
+      controls: TurnControlWorker;
     }> => {
-      const host = await import('../agent-runs/turn-worker-host');
+      const [host, control] = await Promise.all([
+        import('../agent-runs/turn-worker-host'),
+        import('../agent-runs/turn-control-worker'),
+      ]);
       return {
         turns: host.desktopTurnWorker,
         subagents: host.desktopSubagentWorker,
+        controls: control.desktopTurnControlWorker,
       };
     });
   return {

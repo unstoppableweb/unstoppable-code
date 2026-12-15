@@ -24,6 +24,7 @@ import {
   resourceContextRefusalMessage,
   shareFailureCopy,
 } from '@canopy/ui-app/sharing';
+import { useMemo } from 'react';
 import { brandText } from '@/lib/brand';
 import { extractIpcErrorMessage } from '@/lib/errors';
 
@@ -73,6 +74,77 @@ export async function missingRemoteShareCanBeRecreated(
   } catch {
     return false;
   }
+}
+
+/** The cloud share a share dialog reads and updates. */
+export interface ShareDialogRemoteLink {
+  readonly remoteId: string;
+  /** The account the 404-recreate check compares with the connected one. */
+  readonly accountId?: string;
+  readonly contentHash: string;
+}
+
+/**
+ * The link a share dialog opened with, keyed on its values: a parent that
+ * rebuilds the resource object on a refresh must not change its identity, or
+ * the dialog would re-run its preflight mid-dialog.
+ */
+export function useOpenedShareLink(
+  remote: ShareDialogRemoteLink | undefined,
+): ShareDialogRemoteLink | undefined {
+  const remoteId = remote?.remoteId;
+  const accountId = remote?.accountId;
+  const contentHash = remote?.contentHash;
+  return useMemo(
+    () =>
+      remoteId === undefined || contentHash === undefined
+        ? undefined
+        : {
+            remoteId,
+            contentHash,
+            ...(accountId !== undefined ? { accountId } : {}),
+          },
+    [accountId, contentHash, remoteId],
+  );
+}
+
+/** A share the open dialog wrote, for the resource it showed then. */
+export interface WrittenShareLink extends ShareDialogRemoteLink {
+  readonly resourceKey: string;
+}
+
+/**
+ * CAN-10116: the link a share dialog records right after a create or update
+ * succeeds, naming the account main links the local resource with before it
+ * replies.
+ */
+export function writtenShareLinkOf(
+  resourceKey: string,
+  detail: { readonly id: string; readonly contentHash: string },
+  accountId: string | undefined,
+): WrittenShareLink {
+  return {
+    resourceKey,
+    remoteId: detail.id,
+    ...(accountId !== undefined ? { accountId } : {}),
+    contentHash: detail.contentHash,
+  };
+}
+
+/**
+ * CAN-10116: the share a dialog reads and updates is the last share it wrote
+ * for the resource it shows, else the link the dialog opened with. The open
+ * dialog's resource prop keeps its opening link, so choosing create or update
+ * from it makes a second share on the next change. A link written for another
+ * resource the same dialog showed earlier never applies.
+ */
+export function currentShareLink(
+  written: WrittenShareLink | null,
+  resourceKey: string,
+  openedWith: ShareDialogRemoteLink | undefined,
+): ShareDialogRemoteLink | undefined {
+  if (written !== null && written.resourceKey === resourceKey) return written;
+  return openedWith;
 }
 
 /**

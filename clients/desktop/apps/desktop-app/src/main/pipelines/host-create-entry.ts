@@ -304,6 +304,9 @@ function mapRefusal(
         'target_not_ready',
         'An earlier attempt of this step is still running.',
       );
+    // CAN-10101: a Bot's work limit (CAN-10092); a fixed sentence.
+    case 'quota_exceeded':
+      return failure(target, 'target_not_ready', error.message);
     case 'unsupported_action':
       return failure(target, 'unsupported_action', error.message);
     case 'authorization_conflict':

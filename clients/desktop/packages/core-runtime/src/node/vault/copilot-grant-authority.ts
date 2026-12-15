@@ -779,7 +779,7 @@ export function createCopilotVaultGrantAuthority(
       );
       if (effect && result.kind === 'outcome_unknown')
         effect.outcome = 'unknown';
-      if (result.kind === 'committed') return commit(m, result.pin);
+      if (result.kind === 'committed') return await commit(m, result.pin);
       if (result.kind === 'blocked') return blocked(result.reason);
       return mutationFailure(result);
     } finally {
@@ -1127,9 +1127,9 @@ export function createCopilotVaultGrantAuthority(
         before.head.epoch !== head.epoch ||
         !samePin(before.head.pin, head.pin)
       )
-        return noResult(blocked('changed'));
+        return await noResult(blocked('changed'));
       if (!(await save(before, { mutation: attempt.mutation })))
-        return noResult(blocked('unconfirmed'));
+        return await noResult(blocked('unconfirmed'));
       const admitted = await read();
       if (
         family.closed ||
@@ -1143,10 +1143,10 @@ export function createCopilotVaultGrantAuthority(
         !attempt.submissionOpen ||
         !options.recipient.admitted(handle, head, attempt.generation)
       )
-        return noResult(blocked('changed'));
+        return await noResult(blocked('changed'));
       const admission = repository.admit(head.pin);
       if (admission.kind !== 'admitted')
-        return noResult(
+        return await noResult(
           blocked(
             admission.kind === 'blocked' ? admission.reason : 'unconfirmed',
           ),
@@ -1160,9 +1160,10 @@ export function createCopilotVaultGrantAuthority(
       } catch {
         result = { kind: 'thrown' };
       }
-      if (!currentAttempt(attempt)) return noResult(blocked('changed'));
-      if (result.kind === 'lost') return noResult(blocked('network'));
-      if (result.kind === 'thrown') return noResult(blocked('refresh_failed'));
+      if (!currentAttempt(attempt)) return await noResult(blocked('changed'));
+      if (result.kind === 'lost') return await noResult(blocked('network'));
+      if (result.kind === 'thrown')
+        return await noResult(blocked('refresh_failed'));
       if (result.kind === 'success') {
         const next = CopilotVaultGrantSchema.safeParse(result.grant);
         if (
@@ -1170,12 +1171,12 @@ export function createCopilotVaultGrantAuthority(
           !sameAccount(next.data, head.account) ||
           next.data.clientId !== grant.clientId
         )
-          return noResult(blocked('changed'));
+          return await noResult(blocked('changed'));
         transition(attempt, { kind: 'success', grant: next.data });
       } else {
         transition(attempt, { kind: 'rejected' });
       }
-      return progressAttempt(attempt);
+      return await progressAttempt(attempt);
     } catch {
       // Fence submission uncertainty never permits provider execution in this cohort.
       if (!attempt.result) {

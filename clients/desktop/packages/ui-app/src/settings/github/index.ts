@@ -1,3 +1,4 @@
+export { AccountGitPage } from './AccountGitPage';
 export { AccountIntegrationsPage } from './AccountIntegrationsPage';
 export {
   GitHubCloudHostProvider,
@@ -27,9 +28,8 @@ export {
 export { GitHubCloudConnectionCard } from './GitHubCloudConnectionCard';
 export { GitHubCloudReauthNotice } from './GitHubCloudReauthNotice';
 export {
-  IntegrationsSettingsSlotsProvider,
-  useIntegrationsSettingsSlots,
-  type GitHubConnectionFrameProps,
-  type IntegrationsSettingsSlots,
-  type IntegrationsSettingsSlotsProviderProps,
-} from './integrations-settings-slots';
+  GitSettingsSlotsProvider,
+  useGitSettingsSlots,
+  type GitSettingsSlots,
+  type GitSettingsSlotsProviderProps,
+} from './git-settings-slots';

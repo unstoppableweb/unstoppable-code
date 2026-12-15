@@ -1,9 +1,10 @@
 'use client';
 
-import { useEffect, useState, type JSX } from 'react';
+import { useState, type JSX } from 'react';
 import type { SlackInterestTermsControls } from '@canopy/app-state';
 import type {
   SlackInterestAgent,
+  SlackInterestListedTerm,
   SlackInterestTermOrigin,
 } from '@canopy/protocol/remote-control/slack-interest-terms';
 import {
@@ -18,6 +19,7 @@ import {
 } from '@canopy/ui-shared/components';
 import { MessageIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import { useSlackConnectionSlot } from './slack-connection-slot';
 
 /** The Orchestrator's Slack tab lists the terms it contributes. */
 export const ORCHESTRATOR_SLACK_AGENT: SlackInterestAgent = {
@@ -29,8 +31,11 @@ export const SLACK_INTEREST_COPY = {
   tab: 'Slack',
   // Topic posts are answered by the person's Orchestrator, even when a Bot's
   // terms matched (CAN-9803 review decisions), so this says "your agent".
-  intro:
-    "Untagged Slack posts that mention these terms can reach your agent. They come from your connected work. A term you remove isn't shared again.",
+  intro: 'Your agent gets notified about Slack posts that mention these terms.',
+  // Slack is offered on the computer but doesn't reach it yet; the row above
+  // says what to do (Connect, Turn on or Resume).
+  notListeningIntro:
+    'Once Slack is on, your agent gets notified about posts that mention its terms.',
   sectionTitle: 'Terms',
   emptyTitle: 'No terms yet',
   emptyOrchestrator:
@@ -63,10 +68,12 @@ export interface SlackInterestTermsPanelProps {
 }
 
 /**
- * An agent's Slack tab (CAN-9847): the terms it contributes to the Slack
- * interest profile of the computer it runs on, each with where it came from,
- * and Remove. Nothing adds a term. Shown only while the host serves the terms
- * and Slack is enabled there; the settings dialog hides the tab otherwise.
+ * An agent's Slack tab (CAN-9847): whether Slack reaches the computer the
+ * agent runs on, with Connect (the host's slot), then the terms it
+ * contributes to that computer's Slack interest profile, each with where it
+ * came from, and Remove. Nothing adds a term. Shown only while the host
+ * serves the terms and Slack is offered there; the settings dialog hides the
+ * tab otherwise. Until the computer listens for Slack, only the connection.
  */
 export function SlackInterestTermsPanel({
   agent,
@@ -74,12 +81,8 @@ export function SlackInterestTermsPanel({
   testIdPrefix,
 }: SlackInterestTermsPanelProps): JSX.Element | null {
   const prefix = `${testIdPrefix}-slack`;
-  const [confirming, setConfirming] = useState<string | null>(null);
   const { view } = controls;
-  // A confirmation belongs to the list it was asked from.
-  useEffect(() => {
-    if (view.status !== 'terms') setConfirming(null);
-  }, [view.status]);
+  const connectionSlot = useSlackConnectionSlot();
   if (view.status === 'hidden') return null;
   if (view.status === 'failed' || view.status === 'unreadable')
     return (
@@ -96,6 +99,44 @@ export function SlackInterestTermsPanel({
         retryTestId={`${prefix}-retry`}
       />
     );
+  return (
+    <Stack gap="section" data-testid={`${prefix}-panel`}>
+      {connectionSlot?.({
+        listening: view.status === 'terms',
+        onChanged: controls.retry,
+        testIdPrefix,
+      })}
+      <p className="text-s text-pretty fg-secondary">
+        {view.status === 'terms'
+          ? SLACK_INTEREST_COPY.intro
+          : SLACK_INTEREST_COPY.notListeningIntro}
+      </p>
+      {view.status === 'terms' ? (
+        <SlackInterestTerms
+          agent={agent}
+          controls={controls}
+          terms={view.terms}
+          prefix={prefix}
+        />
+      ) : null}
+    </Stack>
+  );
+}
+
+function SlackInterestTerms({
+  agent,
+  controls,
+  terms,
+  prefix,
+}: {
+  readonly agent: SlackInterestAgent;
+  readonly controls: SlackInterestTermsControls;
+  readonly terms: readonly SlackInterestListedTerm[];
+  readonly prefix: string;
+}): JSX.Element {
+  // A confirmation belongs to the list it was asked from: this unmounts
+  // when the tab stops listing terms.
+  const [confirming, setConfirming] = useState<string | null>(null);
   const removeFailure =
     controls.removeFailure === null
       ? null
@@ -103,10 +144,7 @@ export function SlackInterestTermsPanel({
         ? SLACK_INTEREST_COPY.removeRefused
         : SLACK_INTEREST_COPY.removeFailed;
   return (
-    <Stack gap="section" data-testid={`${prefix}-panel`}>
-      <p className="text-s text-pretty fg-secondary">
-        {SLACK_INTEREST_COPY.intro}
-      </p>
+    <>
       {removeFailure === null ? null : (
         <Notice
           intent="attention"
@@ -116,7 +154,7 @@ export function SlackInterestTermsPanel({
           {removeFailure}
         </Notice>
       )}
-      {view.terms.length === 0 ? (
+      {terms.length === 0 ? (
         <EmptyState
           testId={`${prefix}-empty`}
           art={MessageIcon}
@@ -132,7 +170,7 @@ export function SlackInterestTermsPanel({
           title={SLACK_INTEREST_COPY.sectionTitle}
           dataTestId={`${prefix}-terms`}
         >
-          {view.terms.map((term) => (
+          {terms.map((term) => (
             <SettingsRowsRow
               key={`${term.origin}:${term.text}`}
               label={<span className={REPLAY_MASK_CLASS}>{term.text}</span>}
@@ -174,6 +212,6 @@ export function SlackInterestTermsPanel({
           cancelTestId={`${prefix}-remove-cancel`}
         />
       )}
-    </Stack>
+    </>
   );
 }

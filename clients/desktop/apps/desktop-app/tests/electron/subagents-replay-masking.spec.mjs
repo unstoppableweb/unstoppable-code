@@ -273,7 +273,7 @@ test('Subagents keeps chat, workflow, phase and agent titles out of session repl
     const app = new CanopyAppDriver(window);
     await app.waitForShell({ timeout: 30_000 });
     await app.openMainPage();
-    await app.selectWorktree(WORKTREE_ID, { expandDefaultActivityRail: false });
+    await app.selectWorktree(WORKTREE_ID);
     await expect(window.getByTestId('panel-grid-root')).toBeVisible();
     // The seeded chat takes the active tab when it finishes restoring, so
     // let it render before adding Subagents beside it.

@@ -1,6 +1,9 @@
 import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
-import type { WorkerGitCheckoutScope } from '@canopy/protocol/canopy-core';
+import type {
+  CanopyCallerDescriptor,
+  WorkerGitCheckoutScope,
+} from '@canopy/protocol/canopy-core';
 import {
   GitRepositoryWriteError,
   gitWriteDetailsOf,
@@ -13,6 +16,30 @@ import type {
   GitCommitPushPort,
   WorkerGitCommitPushHost,
 } from './worker-git-commit-push';
+
+/**
+ * Callers permitted to receive bounded `details.commitOutput` from a failed
+ * local `commit-message` command (CAN-4731).
+ *
+ * This recorded host is used by the daemon's bundled worker (desktop's
+ * in-process path uses `desktopWorkerGitCommitPushHost`), where every worker
+ * dispatch arrives as `daemonWorkerCaller` (`interfaceKind: 'daemon'`,
+ * `principalId: 'core'`). Accordingly, `daemon.ts`'s `worker.git.write` grant
+ * (`peer && window === null`, launching desktop peer only) is the sole
+ * daemon-level access boundary for `commitOutput`; direct non-daemon callers
+ * (such as `remote-device:*`) and foreign authorities stay strictly value-free,
+ * and revision 1 calls are stripped in `worker-git-commit-push.ts`.
+ */
+function mayReceiveCommitOutput(
+  caller: CanopyCallerDescriptor,
+  authorityId: string,
+): boolean {
+  return (
+    caller.authorityId === authorityId &&
+    caller.interfaceKind === 'daemon' &&
+    caller.principalId === 'core'
+  );
+}
 
 export function createRecordedWorkerGitCommitPushHost<
   Checkout extends { readonly path: string },
@@ -49,7 +76,18 @@ export function createRecordedWorkerGitCommitPushHost<
               message: 'There are no changes to commit.',
               retry: { kind: 'never' },
             });
-          const failure = gitWriteExitError(result);
+          const outputForError =
+            write.kind === 'commit-message' &&
+            mayReceiveCommitOutput(context.caller, options.authorityId)
+              ? result
+              : {
+                  exitCode: result.exitCode,
+                  stdout: result.stdout,
+                  ...(result.failure !== undefined && {
+                    failure: result.failure,
+                  }),
+                };
+          const failure = gitWriteExitError(outputForError);
           if (write.kind === 'push-head')
             throw new CanopyOperationError({
               kind: 'failed_precondition',
@@ -69,16 +107,60 @@ export function createRecordedWorkerGitCommitPushHost<
         if (result.exitCode === 128 || result.exitCode === 1) return null;
         throw new GitRepositoryWriteError('exit_status');
       };
+      const tagPhase = async <T>(
+        phase: 'precondition' | 'stage' | 'commit',
+        runPhase: () => Promise<T>,
+      ): Promise<T> => {
+        try {
+          return await runPhase();
+        } catch (error) {
+          // Tag Git write failures with the commit phase (`precondition`,
+          // `stage`, or `commit`), preserving `stage: 'spawn'` on spawn
+          // errors, so the desktop runs the pre-commit failure hook only for
+          // failures of `commit-message` itself (CAN-4731).
+          if (error instanceof GitRepositoryWriteError) {
+            throw new GitRepositoryWriteError(
+              error.code,
+              {
+                ...error.details,
+                phase,
+              },
+              error,
+            );
+          }
+          throw error;
+        }
+      };
       return {
-        currentBranch: () => succeeded({ kind: 'current-branch' }),
-        head: () => sha({ kind: 'head-sha' }),
+        currentBranch: () =>
+          tagPhase('precondition', () => succeeded({ kind: 'current-branch' })),
+        head: () => tagPhase('precondition', () => sha({ kind: 'head-sha' })),
         trackingHead: (branch) => sha({ kind: 'tracking-head-sha', branch }),
-        stageAll: async () => {
-          await succeeded({ kind: 'stage-all' });
-        },
+        stageAll: () =>
+          tagPhase('stage', async () => {
+            await succeeded({ kind: 'stage-all' });
+          }),
         commit: async (message) => {
-          await succeeded({ kind: 'commit-message', message });
-          return succeeded({ kind: 'head-sha' });
+          await tagPhase('commit', () =>
+            succeeded({ kind: 'commit-message', message }),
+          );
+          try {
+            return await succeeded({ kind: 'head-sha' });
+          } catch (error) {
+            // The commit already landed: mark outcomeUnknown with retry: never
+            // (the daemon keeps no keyed commit receipts until CAN-4733, so a
+            // replay would commit again) while preserving the underlying cause.
+            throw new CanopyOperationError(
+              {
+                kind: 'unavailable',
+                message:
+                  'The commit completed, but its new commit hash could not be read. Check the repository before trying again.',
+                details: { outcomeUnknown: true },
+                retry: { kind: 'never' },
+              },
+              error,
+            );
+          }
         },
         push: async ({ branch, headSha }) => {
           const key = context.metadata.idempotencyKey;

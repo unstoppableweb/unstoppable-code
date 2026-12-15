@@ -1,7 +1,13 @@
-import type {
-  CanopySchemaOutput,
-  CoreClientLeaseAcquireParamsSchema,
+import {
+  CORE_APPROVAL_PENDING_INSTRUCTION_DEFINITIONS,
+  CORE_APPROVAL_PENDING_QUERY_DEFINITIONS,
+  type CanopySchemaOutput,
+  type CoreApprovalPendingEventItem,
+  type CoreApprovalPendingOpenResult,
+  type CoreClientLeaseAcquireParamsSchema,
 } from '@canopy/protocol/canopy-core';
+import { CanopyOperationError } from '../../../../runtime/errors';
+import type { CanopyHandlerContext } from '../../../../runtime/types';
 import {
   createCanopyLeaseRegistry,
   type CanopyDaemonClock,
@@ -23,6 +29,7 @@ import {
   type DeliveredApprovalRequest,
   type LeaseApprovalSink,
   type OpenApprovalRequest,
+  createDaemonApprovalPendingModule,
 } from '..';
 
 const SCOPE: ChatWaitScope = {
@@ -1057,5 +1064,568 @@ describe('approvals served through an interface lease (ADR 22a rule 4)', () => {
     });
     expect(broker.respond(answer('conn-2'))).toEqual({ status: 'accepted' });
     await expect(handle.settled).resolves.toMatchObject({ state: 'allowed' });
+  });
+});
+
+// The daemon's pending approval module (CAN-9909), called as the host would:
+// main opens, revises with its verdicts, answers and releases.
+describe('core-daemon pending approval module', () => {
+  const PRESENTATION = {
+    provider: 'claude',
+    title: 'Run ls',
+    details: { kind: 'tool' as const, toolName: 'Bash' },
+    projectId: SCOPE.workspaceId,
+    worktreeId: SCOPE.worktreeId,
+    chatId: SCOPE.chatId,
+  };
+  const IDS = {
+    projectId: SCOPE.workspaceId,
+    worktreeId: SCOPE.worktreeId,
+    chatId: SCOPE.chatId,
+  };
+
+  function harness(): {
+    instruction: (op: string, params: unknown, signal?: AbortSignal) => unknown;
+    open: (
+      requestId: string,
+      presentation?: object,
+    ) => Promise<CoreApprovalPendingOpenResult>;
+    events: CoreApprovalPendingEventItem[];
+    closeStream: () => Promise<void>;
+    pendingIds: () => string[];
+  } {
+    const module = createDaemonApprovalPendingModule();
+    const definitions: Readonly<
+      Record<string, { params: { parse(value: unknown): unknown } }>
+    > = CORE_APPROVAL_PENDING_INSTRUCTION_DEFINITIONS;
+    const context = (
+      signal: AbortSignal = new AbortController().signal,
+    ): CanopyHandlerContext => ({
+      requestId: 'call',
+      caller: {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-main:approval-host',
+        authorityId: 'authority',
+        interfaceKind: 'desktop',
+        grants: [],
+      },
+      metadata: {},
+      signal,
+    });
+    const instruction = (
+      op: string,
+      params: unknown,
+      signal?: AbortSignal,
+    ): unknown => {
+      const handler = module.handlers.instructions[op];
+      const definition = definitions[op];
+      if (!handler || !definition) throw new Error(op);
+      return handler(definition.params.parse(params), context(signal));
+    };
+    const pendingIds = (): string[] => {
+      const list = module.handlers.queries['core.approval.pending.list'];
+      if (!list) throw new Error('no list query');
+      const result = CORE_APPROVAL_PENDING_QUERY_DEFINITIONS[
+        'core.approval.pending.list'
+      ].result.parse(list({ ...IDS, chatId: null }, context()));
+      return result.pending.map(({ requestId }) => requestId);
+    };
+    const events: CoreApprovalPendingEventItem[] = [];
+    const stream = module.handlers.streams['core.approval.pending.events'];
+    if (!stream) throw new Error('no events stream');
+    const cleanup = stream({ ...IDS, cursor: null }, context(), {
+      emit: (item) => {
+        events.push(item as CoreApprovalPendingEventItem);
+        return null;
+      },
+      emitAt: () => null,
+      end: () => undefined,
+      endAt: () => undefined,
+    });
+    return {
+      instruction,
+      events,
+      closeStream: async () => {
+        (await cleanup)?.();
+      },
+      pendingIds,
+      open: (requestId, presentation = PRESENTATION) =>
+        instruction('core.approval.pending.open', {
+          requestId,
+          presentation,
+          sessionKey: OWNER,
+          timeoutMs: null,
+        }) as Promise<CoreApprovalPendingOpenResult>,
+    };
+  }
+
+  const flush = async (): Promise<void> => {
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+  };
+  const delivered = (
+    events: CoreApprovalPendingEventItem[],
+    requestId: string,
+  ): number[] =>
+    events.flatMap((event) =>
+      event.kind === 'deliver' && event.requestId === requestId
+        ? [event.policyRevision]
+        : [],
+    );
+
+  it('settles a deny verdict from revise as policy_denied and refuses a later allow', async () => {
+    const { instruction, open, events } = harness();
+    const settled = open('req-deny');
+    await flush();
+    const [revision] = delivered(events, 'req-deny');
+    instruction('core.approval.pending.revise', {
+      verdicts: [{ requestId: 'req-deny', result: 'deny' }],
+    });
+    await expect(settled).resolves.toEqual({
+      state: 'denied',
+      by: 'policy',
+      reason: 'policy_denied',
+    });
+    expect(
+      instruction('core.approval.pending.respond', {
+        requestId: 'req-deny',
+        ...IDS,
+        decision: ALLOW_ONCE,
+        policyRevision: revision,
+        _meta: { idempotencyKey: 'late' },
+      }),
+    ).toEqual({ settled: false });
+  });
+
+  it('settles a failed verdict as revalidation_failed and re-delivers a request with none', async () => {
+    const { instruction, open, events } = harness();
+    const failed = open('req-failed');
+    const kept = open('req-kept');
+    await flush();
+    instruction('core.approval.pending.revise', {
+      verdicts: [{ requestId: 'req-failed', result: 'failed' }],
+    });
+    await expect(failed).resolves.toEqual({
+      state: 'denied',
+      by: 'policy',
+      reason: 'revalidation_failed',
+    });
+    await flush();
+    const revisions = delivered(events, 'req-kept');
+    expect(revisions).toEqual([0, 1]);
+    expect(
+      instruction('core.approval.pending.respond', {
+        requestId: 'req-kept',
+        ...IDS,
+        decision: ALLOW_ONCE,
+        policyRevision: 0,
+        _meta: { idempotencyKey: 'stale' },
+      }),
+    ).toEqual({ settled: false });
+    expect(
+      instruction('core.approval.pending.respond', {
+        requestId: 'req-kept',
+        ...IDS,
+        decision: {
+          ...ALLOW_ONCE,
+          scope: 'session',
+          target: { kind: 'command', pattern: 'ls' },
+        },
+        policyRevision: 1,
+        _meta: { idempotencyKey: 'current' },
+      }),
+    ).toEqual({ settled: true });
+    // The answer's protocol rule target comes back with the settlement.
+    await expect(kept).resolves.toEqual({
+      state: 'allowed',
+      by: 'client',
+      secret: null,
+      decision: {
+        behavior: 'allow',
+        scope: 'session',
+        target: { kind: 'command', pattern: 'ls' },
+      },
+    });
+  });
+
+  it('refuses a host release decided under an older host authority revision', async () => {
+    const { instruction, open } = harness();
+    const settled = open('req-release');
+    await flush();
+    instruction('core.approval.pending.revise', { authorityRevision: 7 });
+    await flush();
+    expect(
+      instruction('core.approval.pending.hostRelease', {
+        requestId: 'req-release',
+        sessionKey: OWNER,
+        decision: ALLOW_ONCE,
+        authorityRevision: 6,
+      }),
+    ).toEqual({ settled: false });
+    expect(
+      instruction('core.approval.pending.hostRelease', {
+        requestId: 'req-release',
+        sessionKey: 'another-session',
+        decision: ALLOW_ONCE,
+        authorityRevision: 7,
+      }),
+    ).toEqual({ settled: false });
+    expect(
+      instruction('core.approval.pending.hostRelease', {
+        requestId: 'req-release',
+        sessionKey: OWNER,
+        decision: ALLOW_ONCE,
+        authorityRevision: 7,
+      }),
+    ).toEqual({ settled: true });
+    await expect(settled).resolves.toMatchObject({
+      state: 'allowed',
+      by: 'host',
+    });
+  });
+
+  it('events delivery returns at once, reports the settlement on the stream, and is cancelled once no subscription covers it', async () => {
+    const { instruction, events, closeStream, pendingIds } = harness();
+    const opened = await (instruction('core.approval.pending.open', {
+      requestId: 'req-events',
+      presentation: PRESENTATION,
+      sessionKey: OWNER,
+      timeoutMs: null,
+      delivery: 'events',
+    }) as Promise<CoreApprovalPendingOpenResult>);
+    expect(opened).toEqual({ state: 'open' });
+    await flush();
+    expect(delivered(events, 'req-events')).toEqual([0]);
+    expect(
+      instruction('core.approval.pending.respond', {
+        requestId: 'req-events',
+        ...IDS,
+        decision: ALLOW_ONCE,
+        policyRevision: 0,
+        _meta: { idempotencyKey: 'events-allow' },
+      }),
+    ).toEqual({ settled: true });
+    await flush();
+    expect(
+      events.find(
+        (event) => event.kind === 'settled' && event.requestId === 'req-events',
+      ),
+    ).toMatchObject({ settlement: { state: 'allowed', by: 'client' } });
+
+    await instruction('core.approval.pending.open', {
+      requestId: 'req-orphan',
+      presentation: PRESENTATION,
+      sessionKey: OWNER,
+      timeoutMs: null,
+      delivery: 'events',
+    });
+    await flush();
+    expect(pendingIds()).toEqual(['req-orphan']);
+    await closeStream();
+    await flush();
+    expect(pendingIds()).toEqual([]);
+  });
+
+  it('replays a keyed respond and refuses the same key with other params', async () => {
+    const { instruction, open } = harness();
+    const settled = open('req-keyed');
+    await flush();
+    const respond = (decision: object, key: string): unknown =>
+      instruction('core.approval.pending.respond', {
+        requestId: 'req-keyed',
+        ...IDS,
+        decision,
+        policyRevision: 0,
+        _meta: { idempotencyKey: key },
+      });
+    expect(respond(ALLOW_ONCE, 'key-1')).toEqual({ settled: true });
+    // The same answer again replays its first outcome.
+    expect(respond(ALLOW_ONCE, 'key-1')).toEqual({ settled: true });
+    // The same key with a different answer is a conflict, never a settle.
+    let conflict: unknown;
+    try {
+      respond(DENY_ONCE, 'key-1');
+    } catch (error) {
+      conflict = error;
+    }
+    expect(conflict).toBeInstanceOf(CanopyOperationError);
+    expect(
+      conflict instanceof CanopyOperationError ? conflict.payload.kind : null,
+    ).toBe('conflict');
+    // A new key for a settled request refuses.
+    expect(respond(DENY_ONCE, 'key-2')).toEqual({ settled: false });
+    await expect(settled).resolves.toMatchObject({ state: 'allowed' });
+  });
+
+  it("takes a secret only through secretInput, at the card's own revision", async () => {
+    const { instruction, open, events } = harness();
+    const bindingId = 'binding-1';
+    const settled = open('req-secret', {
+      ...PRESENTATION,
+      secretInput: { kind: 'secret-input', bindingId, label: 'API key' },
+    });
+    await flush();
+    const secret = (policyRevision: number | null): unknown =>
+      instruction('core.approval.pending.secretInput', {
+        requestId: 'req-secret',
+        bindingId,
+        ...IDS,
+        secret: 'sk-test',
+        policyRevision,
+      });
+    expect(
+      instruction('core.approval.pending.hostRelease', {
+        requestId: 'req-secret',
+        sessionKey: OWNER,
+        decision: ALLOW_ONCE,
+      }),
+    ).toEqual({ settled: false });
+    expect(
+      instruction('core.approval.pending.respond', {
+        requestId: 'req-secret',
+        ...IDS,
+        decision: ALLOW_ONCE,
+        policyRevision: 0,
+        _meta: { idempotencyKey: 'plain-allow' },
+      }),
+    ).toEqual({ settled: false });
+    instruction('core.approval.pending.revise', {});
+    await flush();
+    expect(delivered(events, 'req-secret')).toEqual([0, 1]);
+    expect(secret(0)).toEqual({ settled: false });
+    expect(secret(null)).toEqual({ settled: false });
+    expect(secret(1)).toEqual({ settled: true });
+    await expect(settled).resolves.toMatchObject({
+      state: 'allowed',
+      by: 'client',
+      secret: 'sk-test',
+    });
+  });
+
+  it('applies a revise deny or failed verdict that arrives before open, preventing a later allow', async () => {
+    const { instruction, events, pendingIds } = harness();
+    instruction('core.approval.pending.revise', {
+      verdicts: [
+        { requestId: 'req-early-deny', result: 'deny' },
+        { requestId: 'req-early-failed', result: 'failed' },
+      ],
+      authorityRevision: 2,
+    });
+
+    const denied = await (instruction('core.approval.pending.open', {
+      requestId: 'req-early-deny',
+      presentation: PRESENTATION,
+      sessionKey: OWNER,
+      timeoutMs: null,
+      delivery: 'events',
+    }) as Promise<CoreApprovalPendingOpenResult>);
+    expect(denied).toEqual({
+      state: 'denied',
+      by: 'policy',
+      reason: 'policy_denied',
+    });
+
+    const failed = await (instruction('core.approval.pending.open', {
+      requestId: 'req-early-failed',
+      presentation: PRESENTATION,
+      sessionKey: OWNER,
+      timeoutMs: null,
+      delivery: 'wait',
+    }) as Promise<CoreApprovalPendingOpenResult>);
+    expect(failed).toEqual({
+      state: 'denied',
+      by: 'policy',
+      reason: 'revalidation_failed',
+    });
+
+    expect(pendingIds()).toEqual([]);
+    expect(delivered(events, 'req-early-deny')).toEqual([]);
+    expect(delivered(events, 'req-early-failed')).toEqual([]);
+    expect(
+      instruction('core.approval.pending.respond', {
+        requestId: 'req-early-deny',
+        ...IDS,
+        decision: ALLOW_ONCE,
+        policyRevision: 1,
+        _meta: { idempotencyKey: 'late-allow' },
+      }),
+    ).toEqual({ settled: false });
+  });
+
+  it('remembers a cancel that arrives before an events-mode open and leaves no orphan', async () => {
+    const { instruction, events, pendingIds } = harness();
+    // A sibling approval keeps the worktree subscription alive.
+    await instruction('core.approval.pending.open', {
+      requestId: 'req-sibling',
+      presentation: PRESENTATION,
+      sessionKey: OWNER,
+      timeoutMs: null,
+      delivery: 'events',
+    });
+    expect(
+      instruction('core.approval.pending.cancel', {
+        requestId: 'req-early-cancel',
+        reason: 'turn_cancelled',
+      }),
+    ).toEqual({ cancelled: false });
+
+    const opened = await (instruction('core.approval.pending.open', {
+      requestId: 'req-early-cancel',
+      presentation: PRESENTATION,
+      sessionKey: OWNER,
+      timeoutMs: null,
+      delivery: 'events',
+    }) as Promise<CoreApprovalPendingOpenResult>);
+    expect(opened).toEqual({ state: 'cancelled', reason: 'turn_cancelled' });
+    expect(delivered(events, 'req-early-cancel')).toEqual([]);
+    expect(pendingIds()).toEqual(['req-sibling']);
+
+    // An events-mode open whose signal is already aborted also leaves no orphan.
+    const aborted = new AbortController();
+    aborted.abort('cancelled');
+    const abortedOpen = await (instruction(
+      'core.approval.pending.open',
+      {
+        requestId: 'req-aborted-open',
+        presentation: PRESENTATION,
+        sessionKey: OWNER,
+        timeoutMs: null,
+        delivery: 'events',
+      },
+      aborted.signal,
+    ) as Promise<CoreApprovalPendingOpenResult>);
+    expect(abortedOpen).toEqual({
+      state: 'cancelled',
+      reason: 'host_disconnected',
+    });
+    expect(pendingIds()).toEqual(['req-sibling']);
+  });
+
+  it('rejects host filesystem paths in the pending presentation schema', () => {
+    const schema =
+      CORE_APPROVAL_PENDING_INSTRUCTION_DEFINITIONS[
+        'core.approval.pending.open'
+      ].params;
+    const withDetails = (details: object): boolean =>
+      schema.safeParse({
+        requestId: 'req-paths',
+        sessionKey: OWNER,
+        timeoutMs: null,
+        presentation: { ...PRESENTATION, details },
+      }).success;
+
+    expect(withDetails({ kind: 'command', command: 'ls', cwd: '/tmp' })).toBe(
+      false,
+    );
+    expect(
+      withDetails({ kind: 'file-write', path: '/tmp/a.ts', displayPath: 'a' }),
+    ).toBe(false);
+    expect(
+      withDetails({ kind: 'tool', toolName: 'Read', path: '/tmp/a.ts' }),
+    ).toBe(false);
+    expect(
+      withDetails({
+        kind: 'agent-secret-use',
+        tool: 'RunWithSecrets',
+        cwd: '/tmp',
+        secretNames: ['API_KEY'],
+      }),
+    ).toBe(false);
+    expect(
+      withDetails({
+        kind: 'agent-secret-use',
+        tool: 'WriteSecretsFile',
+        path: '/tmp/.env',
+        secretNames: ['API_KEY'],
+      }),
+    ).toBe(false);
+    expect(
+      withDetails({
+        kind: 'agent-secret-use',
+        tool: 'RunWithSecrets',
+        command: 'echo ok',
+        secretNames: ['API_KEY'],
+      }),
+    ).toBe(true);
+  });
+
+  it('keeps early policy denies across unknown cancel floods, ignores late cancels after settle, and expires stale entries', async () => {
+    jest.useFakeTimers();
+    try {
+      const { instruction, pendingIds } = harness();
+
+      // Open and settle a request, then verify a late cancel for it does not
+      // poison a subsequent entry or occupy early-settlement capacity.
+      await instruction('core.approval.pending.open', {
+        requestId: 'req-done',
+        presentation: PRESENTATION,
+        sessionKey: OWNER,
+        timeoutMs: null,
+        delivery: 'events',
+      });
+      expect(
+        instruction('core.approval.pending.respond', {
+          requestId: 'req-done',
+          ...IDS,
+          decision: ALLOW_ONCE,
+          policyRevision: 0,
+          _meta: { idempotencyKey: 'done-allow' },
+        }),
+      ).toEqual({ settled: true });
+      await flush();
+      expect(
+        instruction('core.approval.pending.cancel', {
+          requestId: 'req-done',
+          reason: 'late_cancel',
+        }),
+      ).toEqual({ cancelled: false });
+
+      // Record an early deny, then flood >1024 unknown cancels: cancels must be
+      // evicted before the pending policy deny.
+      instruction('core.approval.pending.revise', {
+        verdicts: [{ requestId: 'req-protected-deny', result: 'deny' }],
+        authorityRevision: 3,
+      });
+      for (let i = 0; i < 1100; i += 1) {
+        instruction('core.approval.pending.cancel', {
+          requestId: `req-noise-${i}`,
+          reason: 'noise',
+        });
+      }
+      const denied = await (instruction('core.approval.pending.open', {
+        requestId: 'req-protected-deny',
+        presentation: PRESENTATION,
+        sessionKey: OWNER,
+        timeoutMs: null,
+        delivery: 'events',
+      }) as Promise<CoreApprovalPendingOpenResult>);
+      expect(denied).toEqual({
+        state: 'denied',
+        by: 'policy',
+        reason: 'policy_denied',
+      });
+
+      // An unconsumed early settlement expires after the TTL so a reused ID
+      // later is not affected by stale state.
+      instruction('core.approval.pending.cancel', {
+        requestId: 'req-ttl',
+        reason: 'stale_cancel',
+      });
+      jest.advanceTimersByTime(61_000);
+      const openedAfterTtl = await (instruction('core.approval.pending.open', {
+        requestId: 'req-ttl',
+        presentation: PRESENTATION,
+        sessionKey: OWNER,
+        timeoutMs: null,
+        delivery: 'events',
+      }) as Promise<CoreApprovalPendingOpenResult>);
+      expect(openedAfterTtl).toEqual({ state: 'open' });
+      expect(pendingIds()).toEqual(['req-ttl']);
+      instruction('core.approval.pending.cancel', {
+        requestId: 'req-ttl',
+        reason: 'cleanup',
+      });
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

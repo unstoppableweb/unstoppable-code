@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import type { query as claudeQuery } from '@anthropic-ai/claude-agent-sdk';
+import type { WorkerAgentTurnRunParams } from '@canopy/protocol/canopy-core';
 import type { ChatTabsFile } from '@canopy/desktop-shared/types';
 import type * as DesktopSharedTypesModule from '@canopy/desktop-shared/types';
 import type { ChildToolLiveness } from '@canopy/agent-transcript';
@@ -13,7 +14,8 @@ import {
   managedAiCreditsChildValues,
   managedAiCreditsAttributionHeaders,
 } from '@canopy/core-runtime/node/pipeline/host';
-import type * as ClaudeModAdmissionLaunchModule from '../agents/claude-mod-admission-launch';
+import type * as ClaudeModAdmissionLaunchModule from '@canopy/desktop-shared/node/claude/claude-mod-admission-launch';
+import type * as SessionManagerModule from '@canopy/desktop-shared/node/agent/session/session-manager';
 import type * as LedgerToolsRuntimeModule from '../canopy-tools/ledger-tools-runtime';
 import type * as PreferencesStoreModule from '../lib/preferences-store';
 import { subscribeCommittedPreferences } from '../lib/preferences-committed';
@@ -28,14 +30,14 @@ import * as modelPolicyState from '../lib/model-policy-state';
 import * as modelGatewayState from '../lib/model-gateway-state';
 import * as cloudAccountStore from '../lib/canopy-cloud-account-store';
 import * as gatewayAvailability from '@canopy/execution-engine/lib/gateway-model-availability';
-import { getCodexGatewayProxyService } from '../agents/codex-gateway-proxy-service';
+import { getCodexGatewayProxyService } from '@canopy/core-runtime/node/agent/providers/codex';
 import type { AccountProxySessionRoute } from '../account-proxy/routing';
 import type { CanopyWorktreeSessionRoute } from '../mcp/http-proxy-service';
 import type {
   AgentProvider,
   AgentSession,
   AgentSessionOptions,
-} from '../agents/types';
+} from '@canopy/core-runtime/node/agent/session';
 
 // Retained Claude and Ollama (Claude harness) turn behavior on the local
 // worker (CAN-4116): sessions are constructed only through the worker-owned
@@ -130,6 +132,17 @@ jest.mock('../pipelines/config-paths', () => ({
   getEnhancedEnv: jest.fn(() => ({ ...process.env })),
   getRtkManagedEnv: jest.fn(() => ({ RTK_TELEMETRY_DISABLED: '1' })),
 }));
+// The moved Claude session imports these from the execution engine directly.
+jest.mock('@canopy/execution-engine/pipelines/config-paths', () => ({
+  ...jest.requireActual<Record<string, unknown>>(
+    '@canopy/execution-engine/pipelines/config-paths',
+  ),
+  getBundledClaudeBinaryPath: jest.fn(() => '/mock/claude'),
+  getBundledRtkBinaryPath: jest.fn(() => '/mock/rtk'),
+  getBundledRgBinaryPath: jest.fn(() => '/mock/rg'),
+  getEnhancedEnv: jest.fn(() => ({ ...process.env })),
+  getRtkManagedEnv: jest.fn(() => ({ RTK_TELEMETRY_DISABLED: '1' })),
+}));
 jest.mock('../plugins/plugin-resolver', () => ({
   cleanupWorktreeChatPluginDirs: jest.fn(),
   resolvePlugins: jest.fn().mockResolvedValue({
@@ -144,15 +157,18 @@ jest.mock('../plugins/plugin-resolver', () => ({
 }));
 // Mod admission reads the real Claude config before each launch; this golden
 // runs with it off, and the admission goldens cover it.
-jest.mock('../agents/claude-mod-admission-launch', () => ({
-  ...jest.requireActual<typeof ClaudeModAdmissionLaunchModule>(
-    '../agents/claude-mod-admission-launch',
-  ),
-  resolveClaudeModAdmissionContext: (): Promise<undefined> =>
-    Promise.resolve(undefined),
-  resolveClaudeModAdmissionLaunch: (): Promise<undefined> =>
-    Promise.resolve(undefined),
-}));
+jest.mock(
+  '@canopy/desktop-shared/node/claude/claude-mod-admission-launch',
+  () => ({
+    ...jest.requireActual<typeof ClaudeModAdmissionLaunchModule>(
+      '@canopy/desktop-shared/node/claude/claude-mod-admission-launch',
+    ),
+    resolveClaudeModAdmissionContext: (): Promise<undefined> =>
+      Promise.resolve(undefined),
+    resolveClaudeModAdmissionLaunch: (): Promise<undefined> =>
+      Promise.resolve(undefined),
+  }),
+);
 jest.mock('../plugins/invocable-inventory-service', () => ({
   get loadCachedInventory(): typeof mockLoadCachedInventory {
     return mockLoadCachedInventory;
@@ -191,13 +207,24 @@ jest.mock('../mcp/http-proxy-service', () => ({
     ),
   })),
 }));
-jest.mock('../agents/codex-gateway-proxy-service', () => ({
+// AI credits routing and the moved Claude session read the gateway proxy from
+// core-runtime; main's re-export answers with the same spy.
+jest.mock('@canopy/core-runtime/node/agent/providers/codex', () => ({
+  ...jest.requireActual<Record<string, unknown>>(
+    '@canopy/core-runtime/node/agent/providers/codex',
+  ),
   getCodexGatewayProxyService: jest.fn(() => ({
     registerRoute: jest.fn(() =>
       Promise.resolve({ routeId: 'route-id', baseUrl: 'http://127.0.0.1' }),
     ),
     unregisterRoutesForSession: jest.fn(),
   })),
+}));
+jest.mock('../agents/codex-gateway-proxy-service', () => ({
+  getCodexGatewayProxyService: jest.requireMock<{
+    getCodexGatewayProxyService: unknown;
+  }>('@canopy/core-runtime/node/agent/providers/codex')
+    .getCodexGatewayProxyService,
 }));
 jest.mock('../mcp/script-output', () => ({
   loadScriptOutputSnapshot: jest.fn(),
@@ -217,7 +244,11 @@ jest.mock('../mcp/plan-pending-requests', () => ({
   createPendingPlanExit: jest.fn(),
   rejectAllPlanExitsForSession: jest.fn(),
 }));
-jest.mock('../agents/session-manager', () => ({
+import type * as AgentSessionModule from '@canopy/core-runtime/node/agent/session';
+jest.mock('@canopy/core-runtime/node/agent/session', () => ({
+  ...jest.requireActual<typeof AgentSessionModule>(
+    '@canopy/core-runtime/node/agent/session',
+  ),
   registerSession: jest.fn(),
   unregisterSession: jest.fn(),
   getSessionKeyOwnership: jest.fn(() => 'registered'),
@@ -243,6 +274,11 @@ jest.mock('../agents/session-manager', () => ({
   subscribeLiveBackgroundTasks: jest.fn(() => (): void => undefined),
   SessionUnavailableForTaskStopError: class SessionUnavailableForTaskStopError extends Error {},
 }));
+jest.mock('@canopy/desktop-shared/node/agent/session/session-manager', () =>
+  jest.requireMock<typeof AgentSessionModule>(
+    '@canopy/core-runtime/node/agent/session',
+  ),
+);
 jest.mock('../services/attention-tracker', () => ({
   getAttentionTracker: (): { mark: jest.Mock; clear: jest.Mock } => ({
     mark: jest.fn(),
@@ -263,11 +299,14 @@ jest.mock('../services/chat-state-service', () => ({
     },
   }),
 }));
-jest.mock('../ollama/claude-compatible', () => ({
-  get resolveClaudeCompatibleInvocation(): typeof mockResolveClaudeCompatibleInvocation {
-    return mockResolveClaudeCompatibleInvocation;
-  },
-}));
+jest.mock(
+  '@canopy/desktop-shared/node/claude/ollama-claude-compatible',
+  () => ({
+    get resolveClaudeCompatibleInvocation(): typeof mockResolveClaudeCompatibleInvocation {
+      return mockResolveClaudeCompatibleInvocation;
+    },
+  }),
+);
 jest.mock('../lib/resolve-workspace-display-name', () => ({
   resolveWorkspaceRecordingSnapshot: jest.fn().mockResolvedValue({
     name: 'Workspace',
@@ -279,6 +318,9 @@ jest.mock('../auth/provider-auth-state', () => {
   return {
     isProviderNativelyAuthenticated,
     isProviderNativelyAuthenticatedForRouting: isProviderNativelyAuthenticated,
+    // Native auth is available unless a sign-in proved otherwise (CAN-9909
+    // routing reads it while projecting a Claude worktree launch).
+    peekProviderNativeAuthAvailability: (): Record<string, boolean> => ({}),
   };
 });
 jest.mock('../agents/ai-credits-routing', () => ({
@@ -303,6 +345,7 @@ jest.mock('../lib/plan-persistence', () => ({
 }));
 jest.mock('../lib/window-send', () => ({
   sendToWindow: jest.fn(),
+  sendToAllWindows: jest.fn(),
   sendToWindowDetailed: jest.fn(() => ({
     delivered: false,
     reason: 'no_window',
@@ -331,7 +374,6 @@ jest.mock('@canopy/desktop-shared/types', () => ({
   ...jest.requireActual<typeof DesktopSharedTypesModule>(
     '@canopy/desktop-shared/types',
   ),
-  isSelectableOllamaModel: jest.fn(() => true),
 }));
 
 import {
@@ -344,13 +386,20 @@ import {
 import {
   getClaudeWorkerRuntime,
   type ClaudeHarnessProviderType,
-} from '../agent-runs/claude-worker-runtime';
+} from '@canopy/desktop-shared/node/agent/providers/claude/claude-worker-runtime';
 import { chatTurnOutcomeOf } from '../agent-runs/turn-runs';
-import { interruptClaudeSessionForStop } from '../agents/claude-session';
+import { interruptClaudeSessionForStop } from '@canopy/desktop-shared/node/agent/providers/claude/claude-session';
 import { isRootTerminalChatEventData } from '../lib/chat-turn-audit';
-import { windowAgentInterfacePort } from '../agents/agent-interface-port';
-import { sendToWindow } from '../lib/window-send';
+import { windowAgentInterfacePort } from '../agent-host-adapters/window-agent-interface-port';
+import { sendToAllWindows, sendToWindow } from '../lib/window-send';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import {
+  agentHostHooks,
+  AgentHostHooksAlreadyConfiguredError,
+  configureAgentHostHooks,
+} from '@canopy/core-runtime/node/agent/host-hooks';
+import { installElectronAgentHostHooks } from '../agent-host-adapters/electron-agent-host';
+import * as wakeLockServiceModule from '../power/wake-lock-service';
 import type { AgentDelegationTranscript } from '@canopy/protocol/delegation';
 import { createApprovalSession } from '../approvals/approval-service';
 import * as sessionRuntime from '../canopy-tools/session-runtime';
@@ -364,7 +413,7 @@ import type {
 const TURN: AgentWorkerContext = { kind: 'turn', runId: 'turn-1' };
 const CHAIN_UUID = '11111111-2222-4333-8444-555555555555';
 const STEER_ATTEMPT = '22222222-3333-4444-8555-666666666666';
-const OLLAMA_MODEL = 'ollama:llama3';
+const OLLAMA_MODEL = 'ollama-llama3';
 const OLLAMA_INVOCATION = {
   providerType: 'ollama',
   sdkModel: 'llama3',
@@ -1642,6 +1691,59 @@ describe('CAN-9134 delegate detached update on the agent interface port', () => 
   });
 });
 
+describe('CAN-9909 Electron agent host hooks', () => {
+  it('publishes each renderer push on its own static channel with the payload its send site sent', () => {
+    installElectronAgentHostHooks();
+    const send = jest.mocked(sendToAllWindows);
+    send.mockClear();
+    const push = { kind: 'toast', text: 'done' };
+    const surface = {
+      projectId: 'ws',
+      worktreeId: 'wt',
+      chatId: 'chat',
+      push,
+    };
+    agentHostHooks().publishClaudeModSurfacePush(surface);
+    agentHostHooks().publishModelGatewayCredentialChanged('org-1');
+    expect(send.mock.calls).toEqual([
+      [IPC_CHANNELS.claudeModSurfacePush, surface],
+      [IPC_CHANNELS.modelGatewayCredentialChanged, 'org-1'],
+    ]);
+  });
+
+  it('holds and releases the wake lock through the power service', () => {
+    installElectronAgentHostHooks();
+    const acquire = jest.fn();
+    const release = jest.fn();
+    const spy = jest
+      .spyOn(wakeLockServiceModule, 'getWakeLockService')
+      .mockReturnValue({
+        acquire,
+        release,
+      } as unknown as wakeLockServiceModule.WakeLockService);
+    try {
+      agentHostHooks().wakeLock.acquire('chat:ws:wt:chat', 'chat running');
+      agentHostHooks().wakeLock.release('chat:ws:wt:chat');
+    } finally {
+      spy.mockRestore();
+    }
+    expect(acquire.mock.calls).toEqual([['chat:ws:wt:chat', 'chat running']]);
+    expect(release.mock.calls).toEqual([['chat:ws:wt:chat']]);
+  });
+
+  it('installs idempotently and refuses a second host', () => {
+    installElectronAgentHostHooks();
+    expect(() => installElectronAgentHostHooks()).not.toThrow();
+    expect(() =>
+      configureAgentHostHooks({
+        wakeLock: { acquire: jest.fn(), release: jest.fn() },
+        publishClaudeModSurfacePush: jest.fn(),
+        publishModelGatewayCredentialChanged: jest.fn(),
+      }),
+    ).toThrow(AgentHostHooksAlreadyConfiguredError);
+  });
+});
+
 describe('CAN-9135 approvals, questions and secrets on the agent broker port', () => {
   const spies: jest.SpyInstance[] = [];
   afterEach(() => {
@@ -1761,5 +1863,873 @@ describe('CAN-9135 approvals, questions and secrets on the agent broker port', (
     expect(runtime).toEqual({ ...fields, getWindow, interfacePort: port });
     expect(runtime.getWindow).toBe(getWindow);
     expect(runtime.interfacePort).toBe(port);
+  });
+});
+
+describe('AgentSessionHostPort & ChatTurnFrameSink contract (CAN-9909 PR 3)', () => {
+  // Note: the attach test below loads the real `session-manager` via
+  // `jest.requireActual`, whose `onAgentSessionHostPortConfigured` listener
+  // stays registered for the rest of this file. Every host fake configured in
+  // this file must therefore keep the flat subscription members below so the
+  // deferred `attachHostSubscriptions` microtask succeeds cleanly.
+  const createMinimalHostPort = (
+    ingestProviderEventWithResult: jest.Mock,
+  ): Parameters<typeof AgentSessionModule.configureAgentSessionHostPort>[0] =>
+    ({
+      turnFrames: { ingestProviderEventWithResult },
+      logging: { warn: jest.fn(), error: jest.fn() },
+      // The session core attaches these flat members when a host configures.
+      setAppliedApprovalReader: jest.fn(),
+      subscribePluginDefaultsRevision: jest.fn(() => (): void => undefined),
+      subscribeAiCreditsRoutingModeChanges: jest.fn(
+        () => (): void => undefined,
+      ),
+    }) as unknown as Parameters<
+      typeof AgentSessionModule.configureAgentSessionHostPort
+    >[0];
+
+  it('enforces single-host configuration for AgentSessionHostPort and AgentSessionRuntimePort', async () => {
+    const sessionPort = await import('@canopy/core-runtime/node/agent/session');
+    sessionPort.resetAgentSessionHostPortForTests();
+    sessionPort.resetAgentSessionRuntimeForTests();
+    try {
+      expect(() => sessionPort.agentSessionHostPort()).toThrow(
+        sessionPort.AgentSessionHostPortNotConfiguredError,
+      );
+      expect(() => sessionPort.agentSessionRuntime()).toThrow(
+        sessionPort.AgentSessionRuntimeNotConfiguredError,
+      );
+
+      const ingestProviderEventWithResult = jest.fn(() =>
+        Promise.resolve({ committed: true }),
+      );
+      const fakeHost = createMinimalHostPort(ingestProviderEventWithResult);
+      sessionPort.configureAgentSessionHostPort(fakeHost);
+      // Configuring the same host again is idempotent.
+      sessionPort.configureAgentSessionHostPort(fakeHost);
+      expect(sessionPort.agentSessionHostPort()).toBe(fakeHost);
+      // A second host port is refused.
+      expect(() =>
+        sessionPort.configureAgentSessionHostPort(
+          createMinimalHostPort(ingestProviderEventWithResult),
+        ),
+      ).toThrow(sessionPort.AgentSessionHostPortAlreadyConfiguredError);
+
+      const { createAgentSessionRuntime } =
+        await import('@canopy/desktop-shared/node/agent/session/runtime');
+      const runtime = createAgentSessionRuntime();
+      sessionPort.configureAgentSessionRuntime(runtime);
+      sessionPort.configureAgentSessionRuntime(runtime);
+      expect(sessionPort.agentSessionRuntime()).toBe(runtime);
+      expect(() =>
+        sessionPort.configureAgentSessionRuntime(createAgentSessionRuntime()),
+      ).toThrow(sessionPort.AgentSessionRuntimeAlreadyConfiguredError);
+    } finally {
+      sessionPort.resetAgentSessionHostPortForTests();
+      sessionPort.resetAgentSessionRuntimeForTests();
+    }
+  });
+
+  it('attaches the session core to getChatTurnOwnership().subscribe and its host subscriptions one microtask after the host port configures', async () => {
+    const sessionPort = await import('@canopy/core-runtime/node/agent/session');
+    const { getChatTurnOwnership } =
+      await import('@canopy/core-runtime/node/chat/queue/chat-turn-ownership');
+    // This file mocks the session manager; load the real one for its attach.
+    // Its `onAgentSessionHostPortConfigured` listener stays registered for the
+    // rest of the file (see `createMinimalHostPort` above).
+    jest.requireActual(
+      '@canopy/desktop-shared/node/agent/session/session-manager',
+    );
+    const ownershipSubscribe = jest.spyOn(getChatTurnOwnership(), 'subscribe');
+    const subscribePluginDefaultsRevision = jest.fn(
+      () => (): void => undefined,
+    );
+    const fakeHost = {
+      ...(createMinimalHostPort(jest.fn()) as object),
+      subscribePluginDefaultsRevision,
+    } as unknown as Parameters<
+      typeof sessionPort.configureAgentSessionHostPort
+    >[0];
+    sessionPort.resetAgentSessionHostPortForTests();
+    try {
+      sessionPort.configureAgentSessionHostPort(fakeHost);
+      // Startup-cycle modules finish their declarations before it attaches.
+      expect(subscribePluginDefaultsRevision).not.toHaveBeenCalled();
+      expect(ownershipSubscribe).not.toHaveBeenCalled();
+      await Promise.resolve();
+      expect(subscribePluginDefaultsRevision).toHaveBeenCalledTimes(1);
+      expect(subscribePluginDefaultsRevision).toHaveBeenCalledWith(
+        expect.any(Function),
+      );
+      // The chat-level wake lock follows canonical ownership (phase 35c).
+      expect(ownershipSubscribe).toHaveBeenCalledTimes(1);
+      expect(ownershipSubscribe).toHaveBeenCalledWith(expect.any(Function));
+    } finally {
+      sessionPort.resetAgentSessionHostPortForTests();
+      ownershipSubscribe.mockRestore();
+    }
+  });
+
+  it('routes child-tool settlement turn frames through ChatTurnFrameSink via AgentSessionHostPort after draining session events', async () => {
+    const sessionPort = await import('@canopy/core-runtime/node/agent/session');
+    const order: string[] = [];
+    const receivedFrames: Array<{
+      projectId: string;
+      worktreeId: string;
+      chatId: string;
+      mutationId?: string;
+      data: unknown;
+    }> = [];
+    const ingestProviderEventWithResult = jest.fn(
+      (frame: {
+        projectId: string;
+        worktreeId: string;
+        chatId: string;
+        mutationId?: string;
+        data: unknown;
+      }) => {
+        order.push(`ingest:${frame.chatId}`);
+        receivedFrames.push(frame);
+        return Promise.resolve({ outcome: 'applied' as const });
+      },
+    );
+    const fakeHost = createMinimalHostPort(ingestProviderEventWithResult);
+    sessionPort.resetAgentSessionHostPortForTests();
+    sessionPort.configureAgentSessionHostPort(fakeHost);
+    try {
+      const { startChildToolsSettlement } =
+        await import('@canopy/desktop-shared/node/agent/session/child-tools-settlement');
+      const { CHILD_TOOLS_ENDED_EVENT_TYPE } =
+        await import('@canopy/agent-transcript');
+      let notifyLiveTasks: ((sessionKey: string) => void) | undefined;
+      let owners = [
+        {
+          sessionKey: 'proj-1:wt-1:chat-1',
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          chatId: 'chat-1',
+          liveTasks: [
+            {
+              taskId: 'bg-task-1',
+              toolUseId: 'tool-use-1',
+              taskType: 'local_agent' as const,
+            },
+          ],
+        },
+      ];
+      const handle = startChildToolsSettlement({
+        listLiveBackgroundTaskOwners: () => owners,
+        subscribeLiveBackgroundTasks: (listener) => {
+          notifyLiveTasks = listener;
+          return (): void => {
+            notifyLiveTasks = undefined;
+          };
+        },
+        drainCurrentSessionEvents: (target): Promise<void> => {
+          order.push(`drain:${target.chatId}`);
+          return Promise.resolve();
+        },
+      });
+      try {
+        // Task disappears from the live background task list.
+        owners = [];
+        notifyLiveTasks?.('proj-1:wt-1:chat-1');
+        await handle.drain();
+        expect(order).toEqual(['drain:chat-1', 'ingest:chat-1']);
+        expect(ingestProviderEventWithResult).toHaveBeenCalledTimes(1);
+        expect(receivedFrames).toHaveLength(1);
+        const [frame] = receivedFrames;
+        expect(frame?.projectId).toBe('proj-1');
+        expect(frame?.worktreeId).toBe('wt-1');
+        expect(frame?.chatId).toBe('chat-1');
+        expect(typeof frame?.mutationId).toBe('string');
+        expect(frame?.mutationId?.length).toBeGreaterThan(0);
+        expect(frame?.data).toEqual({
+          type: CHILD_TOOLS_ENDED_EVENT_TYPE,
+          parent_tool_use_ids: ['tool-use-1'],
+        });
+      } finally {
+        handle.stop();
+      }
+    } finally {
+      sessionPort.resetAgentSessionHostPortForTests();
+    }
+  });
+
+  it('arms and clears the moved session manager phase timer on slow startup phases', async () => {
+    const sessionPort = await import('@canopy/core-runtime/node/agent/session');
+    const actualSessionManager = jest.requireActual<
+      typeof SessionManagerModule
+    >('@canopy/desktop-shared/node/agent/session/session-manager');
+    const recordSessionDiagnostic = jest.fn();
+    const fakeHost = {
+      ...(createMinimalHostPort(jest.fn()) as object),
+      getExecutionObservabilityIngest: (): {
+        recordSessionDiagnostic: jest.Mock;
+      } => ({ recordSessionDiagnostic }),
+      getChatStateService: (): { isChatOwnedByActiveTurn: () => boolean } => ({
+        isChatOwnedByActiveTurn: (): boolean => false,
+      }),
+      backgroundAndQueue: {
+        flushAndStopOutputPollingForSession: jest.fn(() => Promise.resolve()),
+      },
+    } as unknown as Parameters<
+      typeof sessionPort.configureAgentSessionHostPort
+    >[0];
+    const key = actualSessionManager.buildSessionKey(
+      'proj-phase',
+      'wt-phase',
+      'chat-phase',
+    );
+    const fakeSession = {
+      destroy: jest.fn(() => Promise.resolve()),
+    } as unknown as Parameters<typeof actualSessionManager.registerSession>[1];
+    const warnSpy = jest
+      .spyOn(console, 'warn')
+      .mockImplementation(() => undefined);
+    jest.useFakeTimers();
+    sessionPort.resetAgentSessionHostPortForTests();
+    try {
+      sessionPort.configureAgentSessionHostPort(fakeHost);
+      actualSessionManager.registerSession(
+        key,
+        fakeSession,
+        new AbortController(),
+        'claude',
+      );
+      recordSessionDiagnostic.mockClear();
+
+      const stopCancelled = actualSessionManager.createSessionPhaseTimer(
+        key,
+        'prepare',
+      );
+      stopCancelled();
+      jest.advanceTimersByTime(10_000);
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(recordSessionDiagnostic).not.toHaveBeenCalled();
+
+      const stopSlow = actualSessionManager.createSessionPhaseTimer(
+        key,
+        'prepare',
+      );
+      jest.advanceTimersByTime(10_000);
+      stopSlow();
+      expect(warnSpy).toHaveBeenCalledWith(
+        '[agent-session] Session startup phase still pending',
+        expect.objectContaining({ sessionKey: key, phase: 'prepare' }),
+      );
+      expect(recordSessionDiagnostic).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'phase_slow', phase: 'prepare' }),
+      );
+    } finally {
+      actualSessionManager.unregisterSession(key);
+      sessionPort.resetAgentSessionHostPortForTests();
+      warnSpy.mockRestore();
+      jest.useRealTimers();
+    }
+  });
+
+  it('drives the moved session manager idle-release and archived-session release timers', async () => {
+    const sessionPort = await import('@canopy/core-runtime/node/agent/session');
+    const actualSessionManager = jest.requireActual<
+      typeof SessionManagerModule
+    >('@canopy/desktop-shared/node/agent/session/session-manager');
+    const fakeHost = {
+      ...(createMinimalHostPort(jest.fn()) as object),
+      getExecutionObservabilityIngest: (): {
+        recordSessionDiagnostic: jest.Mock;
+        interruptMatchingEntries: jest.Mock;
+      } => ({
+        recordSessionDiagnostic: jest.fn(),
+        interruptMatchingEntries: jest.fn(),
+      }),
+      getChatStateService: (): { isChatOwnedByActiveTurn: () => boolean } => ({
+        isChatOwnedByActiveTurn: (): boolean => false,
+      }),
+      hasPendingApprovalsForSession: (): boolean => false,
+      hasPendingRequestsForSession: (): boolean => false,
+      rejectAllForSession: jest.fn(),
+      cleanupChatSkillPluginDir: jest.fn(),
+      deferredToolsReloadCoordinator: (): {
+        hasActiveReload: () => boolean;
+      } => ({
+        hasActiveReload: (): boolean => false,
+      }),
+      backgroundAndQueue: {
+        flushAndStopOutputPollingForSession: jest.fn(() => Promise.resolve()),
+      },
+    } as unknown as Parameters<
+      typeof sessionPort.configureAgentSessionHostPort
+    >[0];
+    const archivedTarget = {
+      projectId: 'proj-idle',
+      worktreeId: 'wt-idle',
+      chatId: 'chat-archived',
+    };
+    const archivedKey = actualSessionManager.buildSessionKey(
+      archivedTarget.projectId,
+      archivedTarget.worktreeId,
+      archivedTarget.chatId,
+    );
+    const idleKey = actualSessionManager.buildSessionKey(
+      'proj-idle',
+      'wt-idle',
+      'chat-idle',
+    );
+    const archivedDestroy = jest.fn(() => Promise.resolve());
+    const idleDestroy = jest.fn(() => Promise.resolve());
+    const archivedSession = {
+      destroy: archivedDestroy,
+    } as unknown as Parameters<typeof actualSessionManager.registerSession>[1];
+    const idleSession = {
+      destroy: idleDestroy,
+    } as unknown as Parameters<typeof actualSessionManager.registerSession>[1];
+    const confirmArchived = jest.fn(() => Promise.resolve('release' as const));
+
+    jest.useFakeTimers({
+      doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'],
+    });
+    const setTimeoutSpy = jest.spyOn(globalThis, 'setTimeout');
+    sessionPort.resetAgentSessionHostPortForTests();
+    try {
+      sessionPort.configureAgentSessionHostPort(fakeHost);
+
+      // Archived-session release timer (armIdleSessionReleaseTimer, 5 s settle).
+      actualSessionManager.registerSession(
+        archivedKey,
+        archivedSession,
+        new AbortController(),
+        'claude',
+      );
+      actualSessionManager.releaseChatSessionWhenIdle(
+        archivedTarget,
+        confirmArchived,
+      );
+      expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), 5_000);
+      await jest.advanceTimersByTimeAsync(4_999);
+      expect(confirmArchived).not.toHaveBeenCalled();
+      expect(archivedDestroy).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      expect(confirmArchived).toHaveBeenCalledTimes(1);
+      expect(archivedDestroy).toHaveBeenCalledTimes(1);
+
+      // Claude idle-timeout timer (claudeIdleTimer, default 10 min -> 5 s settle).
+      actualSessionManager.registerSession(
+        idleKey,
+        idleSession,
+        new AbortController(),
+        'claude',
+      );
+      expect(setTimeoutSpy).toHaveBeenCalledWith(
+        expect.any(Function),
+        10 * 60_000,
+      );
+      await jest.advanceTimersByTimeAsync(10 * 60_000);
+      expect(idleDestroy).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(5_000);
+      expect(idleDestroy).toHaveBeenCalledTimes(1);
+    } finally {
+      actualSessionManager.unregisterSession(archivedKey);
+      actualSessionManager.unregisterSession(idleKey);
+      sessionPort.resetAgentSessionHostPortForTests();
+      setTimeoutSpy.mockRestore();
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe('Claude runtime ports (CAN-9909 PR 4a)', () => {
+  // Puts back the lazy resolvers the Jest setup installed, so later cases
+  // reach the same ports as before these ran.
+  const restoreClaudePortResolvers = async (): Promise<void> => {
+    const claudePorts =
+      await import('@canopy/core-runtime/node/agent/providers/claude');
+    const { createClaudeRuntime } =
+      await import('@canopy/desktop-shared/node/agent/providers/claude/runtime');
+    const { createDesktopClaudeRuntimeHostPort } =
+      await import('../agent-host-adapters/desktop-claude-runtime-host');
+    claudePorts.resetClaudeRuntimeHostPortForTests();
+    claudePorts.resetClaudeRuntimeForTests();
+    claudePorts.setClaudeRuntimeHostPortTestResolver(() =>
+      createDesktopClaudeRuntimeHostPort(),
+    );
+    claudePorts.setClaudeRuntimeTestResolver(() => createClaudeRuntime());
+  };
+
+  it('enforces single-host configuration for the Claude runtime host port and runtime', async () => {
+    const claudePorts =
+      await import('@canopy/core-runtime/node/agent/providers/claude');
+    const { createClaudeRuntime } =
+      await import('@canopy/desktop-shared/node/agent/providers/claude/runtime');
+    const { createDesktopClaudeRuntimeHostPort } =
+      await import('../agent-host-adapters/desktop-claude-runtime-host');
+    claudePorts.resetClaudeRuntimeHostPortForTests();
+    claudePorts.resetClaudeRuntimeForTests();
+    try {
+      expect(() => claudePorts.claudeRuntimeHostPort()).toThrow(
+        claudePorts.ClaudeRuntimePortNotConfiguredError,
+      );
+      expect(() => claudePorts.claudeRuntime()).toThrow(
+        claudePorts.ClaudeRuntimePortNotConfiguredError,
+      );
+
+      const host = createDesktopClaudeRuntimeHostPort();
+      claudePorts.configureClaudeRuntimeHostPort(host);
+      claudePorts.configureClaudeRuntimeHostPort(host);
+      expect(claudePorts.claudeRuntimeHostPort()).toBe(host);
+      expect(() =>
+        claudePorts.configureClaudeRuntimeHostPort(
+          createDesktopClaudeRuntimeHostPort(),
+        ),
+      ).toThrow(claudePorts.ClaudeRuntimePortAlreadyConfiguredError);
+
+      const runtime = createClaudeRuntime();
+      claudePorts.configureClaudeRuntime(runtime);
+      claudePorts.configureClaudeRuntime(runtime);
+      expect(claudePorts.claudeRuntime()).toBe(runtime);
+      expect(() =>
+        claudePorts.configureClaudeRuntime(createClaudeRuntime()),
+      ).toThrow(claudePorts.ClaudeRuntimePortAlreadyConfiguredError);
+    } finally {
+      await restoreClaudePortResolvers();
+    }
+  });
+
+  it('serves the moved runtime and reads Claude Code project folders only through the host port', async () => {
+    const claudePorts =
+      await import('@canopy/core-runtime/node/agent/providers/claude');
+    const { createClaudeRuntime } =
+      await import('@canopy/desktop-shared/node/agent/providers/claude/runtime');
+    const deliveryHistory =
+      await import('@canopy/desktop-shared/node/agent/providers/claude/claude-delivery-history');
+    const { createDesktopClaudeRuntimeHostPort } =
+      await import('../agent-host-adapters/desktop-claude-runtime-host');
+    const desktopHost = createDesktopClaudeRuntimeHostPort();
+    const findClaudeCodeSessionTranscriptCandidates = jest.fn(() =>
+      Promise.resolve({ paths: [], scanExhausted: false }),
+    );
+    const getClaudeCodeProjectsDir = jest.fn(() => '/claude/projects');
+    const claudeProjectDirCandidates = jest.fn(() => Promise.resolve([]));
+    claudePorts.resetClaudeRuntimeHostPortForTests();
+    claudePorts.resetClaudeRuntimeForTests();
+    try {
+      claudePorts.configureClaudeRuntimeHostPort({
+        ...desktopHost,
+        findClaudeCodeSessionTranscriptCandidates,
+        getClaudeCodeProjectsDir,
+        claudeProjectDirCandidates,
+      });
+      claudePorts.configureClaudeRuntime(createClaudeRuntime());
+      // Main reaches the moved implementation itself, not a copy.
+      expect(claudePorts.claudeRuntime().readClaudeDeliveryHistory).toBe(
+        deliveryHistory.readClaudeDeliveryHistory,
+      );
+      await expect(
+        claudePorts.claudeRuntime().readClaudeDeliveryHistory({
+          sessionId: 'session-1',
+          cwd: '/repo',
+          attemptId: 'attempt-1',
+          rowId: 'row-1',
+          rowAttemptCount: 1,
+          previousRun: false,
+          configDir: '/claude',
+        }),
+      ).resolves.toBe('unreadable');
+      expect(findClaudeCodeSessionTranscriptCandidates).toHaveBeenCalledWith(
+        'session-1',
+        '/repo',
+        '/claude',
+      );
+      expect(getClaudeCodeProjectsDir).toHaveBeenCalledWith('/claude', '/repo');
+      expect(claudeProjectDirCandidates).toHaveBeenCalledWith('/repo');
+    } finally {
+      await restoreClaudePortResolvers();
+    }
+  });
+});
+
+describe('Claude turn launch routing (CAN-9909)', () => {
+  const account = {
+    email: 'turn-owner@example.invalid',
+    name: 'Turn Owner',
+    apiKey: 'fixture-only',
+    accountId: 'account-routing-fixture',
+    organizationId: '55555555-4444-4333-8222-111111111111',
+    organizationName: 'Turn Routing Organization',
+    gatewayHost: 'turn-gateway.example.invalid',
+  };
+  const gatewayModel = gatewayAvailability.orgGatewayModelId(
+    'org-sonnet',
+    account.organizationId,
+  );
+
+  const session: AgentSessionOptions = {
+    cwd: __dirname,
+    projectId: 'project',
+    worktreeId: 'worktree',
+    chatId: 'chat',
+    providerType: 'claude',
+    executionHarness: 'claude',
+    selectedModel: 'claude-sonnet-4-6',
+    approvalMode: 'ask',
+    sessionApprovalRules: [],
+    accountProxyRouting: 'off',
+  };
+  // Exercise the real desktop begin path up to the core boundary. Only
+  // the root catalog and the receiving runtime are fixtures.
+  async function send(
+    options: Partial<AgentSessionOptions> = {},
+  ): Promise<WorkerAgentTurnRunParams> {
+    const { WorkerAgentTurnRunParamsSchema } =
+      await import('@canopy/protocol/canopy-core');
+    const { beginChatTurnRun, TurnWorkerUnavailableError } =
+      await import('../agent-runs/turn-runs');
+    const runtime = await import('../canopy-runtime/desktop-runtime');
+    const resolver = await import('../canopy-runtime/daemon-scope-resolver');
+    const catalog = await import('@canopy/core-runtime/node');
+    jest
+      .spyOn(resolver, 'getDaemonScopeResolver')
+      .mockResolvedValue(() => Promise.resolve({} as never));
+    jest.spyOn(catalog, 'readFilesystemScope').mockResolvedValue({
+      roots: [{ id: 'root', kind: 'worktree', absolutePath: __dirname }],
+    } as never);
+    // Stop after the real desktop sender has handed off its run.
+    const begin = jest
+      .fn<Promise<never>, [{ params: unknown }]>()
+      .mockRejectedValue(new Error('Captured core turn'));
+    jest
+      .spyOn(runtime, 'getActiveDesktopRuntimeIfAccepting')
+      .mockReturnValue({ chatTurnRuns: { begin } } as never);
+    await expect(
+      beginChatTurnRun({
+        scope: {
+          workspaceId: 'project',
+          worktreeId: 'worktree',
+          chatId: 'chat',
+        },
+        turnId: 'turn',
+        eventNamespace: 'initial',
+        providerId: 'claude',
+        model: options.model ?? 'claude-sonnet-4-6',
+        initiationSource: 'user',
+        launch: {
+          options: {
+            ...session,
+            subscriptionBillingOverride: true,
+            ...options,
+          },
+          surface: 'worktree',
+          approvalRevision: 1,
+          prompt: 'Hello',
+        },
+      }),
+    ).rejects.toBeInstanceOf(TurnWorkerUnavailableError);
+    expect(begin).toHaveBeenCalledTimes(1);
+    return WorkerAgentTurnRunParamsSchema.parse(
+      begin.mock.calls[0]?.[0].params,
+    );
+  }
+
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    const quota = await import('../agents/ai-credits-quota-state');
+    quota.clearAllProviderQuotaReached();
+  });
+
+  it.each<[string, Partial<AgentSessionOptions>]>([
+    [
+      'AI Credits',
+      {
+        aiCreditsRouting: { active: true, scope: 'persistent', activatedAt: 1 },
+      },
+    ],
+    ['account proxy', { accountProxyRouting: 'proxy' }],
+    [
+      'organization gateway',
+      { model: gatewayModel, selectedModel: gatewayModel },
+    ],
+  ])(
+    'stages the %s turn without a portable launch',
+    async (_route, options) => {
+      expect((await send(options)).launch).toBeUndefined();
+    },
+  );
+
+  it('admits a native send after quota reset and samples the current Mod decisions', async () => {
+    const { CLIENT_FEATURE_FLAGS } =
+      await import('@canopy/protocol/feature-flags');
+    const keys = [
+      CLIENT_FEATURE_FLAGS.canopyDesktopClaudeModAdmission.key,
+      CLIENT_FEATURE_FLAGS.canopyDesktopClaudeModSurface.key,
+    ] as const;
+    const { getFeatureFlagService } = await import('../feature-flags');
+    const flags = jest.spyOn(getFeatureFlagService(), 'isEnabled');
+    const quota = await import('../agents/ai-credits-quota-state');
+    const { resolveTurnLaunchReferences } =
+      await import('@canopy/core-runtime/node/agent/turns');
+    const credential = jest.spyOn(
+      await import('../agents/user-supplied-credential'),
+      'hasUserSuppliedProviderCredential',
+    );
+    const changed = jest.spyOn(
+      await import('../agents/native-account-change'),
+      'getNativeAccountChangedAt',
+    );
+    for (const [index, enabled] of keys.entries()) {
+      flags.mockImplementation((key) => key === enabled);
+      quota.markProviderQuotaReached(
+        'claude',
+        index === 0 ? undefined : Date.now() - 1,
+        quota.startQuotaObservation(),
+      );
+      expect(quota.peekProviderQuotaReached('claude')).toBeDefined();
+      credential.mockReturnValue(index === 0);
+      changed.mockReturnValue(index === 0 ? 123.9 : undefined);
+      const params = await send();
+      const port = {
+        hasRoot: (id: string): boolean => id === 'root',
+        hasAdmission: (): boolean => true,
+        servesRoute: (): boolean => false,
+      };
+      const resolved = resolveTurnLaunchReferences(
+        params,
+        port,
+        (model) => model === 'claude-sonnet-4-6',
+      );
+      // R3-Val (8a-2 hosted Claude refusal, Ruling 19:38): the reset send is
+      // a Claude turn with no launch.claude projection. Root, admission, the
+      // native catalog and the quota all pass, so only the missing projection
+      // (the resolver's last check) refuses it.
+      expect(params.providerId).toBe('claude');
+      expect(params.launch?.executionHarness).toBe('claude');
+      expect(params.launch?.claude).toBeUndefined();
+      expect(resolved).toEqual(
+        index === 0
+          ? { ok: false, refusal: 'quota_reached' }
+          : { ok: false, refusal: 'capability_unavailable' },
+      );
+      if (index === 1) {
+        // The same send with an unknown model is refused by the catalog
+        // check instead, so the answer above is not a blanket refusal.
+        expect(resolveTurnLaunchReferences(params, port, () => false)).toEqual({
+          ok: false,
+          refusal: 'route_unserved',
+        });
+        expect(
+          resolveTurnLaunchReferences(
+            params,
+            { ...port, hasRoot: (): boolean => false },
+            (model) => model === 'claude-sonnet-4-6',
+          ),
+        ).toEqual({ ok: false, refusal: 'root_unknown' });
+      }
+      expect(params.launch?.routing).toEqual({
+        route: 'native_subscription',
+        quota: index === 0 ? 'reached' : 'clear',
+        userCredential: index === 0,
+        nativeAccountChangedAtMs: index === 0 ? 123 : null,
+        modAdmission: enabled === keys[0],
+        modSurface: enabled === keys[1],
+      });
+      expect(credential).toHaveBeenCalledWith('claude', session.projectId);
+    }
+  });
+
+  it('carries native subscription routing without account or gateway data', async () => {
+    const { resolveModelGatewayIndex } =
+      await import('@canopy/desktop-shared/lib/org-model-gateway');
+    const entry: cloudAccountStore.CanopyCloudAccountEntry = {
+      apiKey: account.apiKey,
+      capabilities: [],
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+      account: {
+        id: account.accountId,
+        name: account.name,
+        email: account.email,
+        role: 'DEVELOPER',
+      },
+      enforcedSettings: [
+        {
+          organizationId: account.organizationId,
+          organizationName: account.organizationName,
+          policies: [
+            {
+              kind: 'model-gateway',
+              baseUrl: `https://${account.gatewayHost}`,
+              enforced: false,
+              promptCachePassthrough: true,
+              models: [],
+            },
+          ],
+        },
+      ],
+    };
+    jest
+      .spyOn(cloudAccountStore, 'peekCanopyCloudAccount')
+      .mockReturnValue(entry);
+    jest
+      .spyOn(modelGatewayState, 'getCurrentModelGatewayIndex')
+      .mockReturnValue(resolveModelGatewayIndex(entry));
+
+    const { launch } = await send();
+    const routing = launch?.routing;
+    expect(routing).toBeDefined();
+    expect(routing).toMatchObject({ route: 'native_subscription' });
+    expect(launch?.billing).toMatchObject({
+      routes: [],
+      accountProxy: 'off',
+      requiredAccountProxyConnectionId: null,
+    });
+    const json = JSON.stringify(routing);
+    const forbidden = ['@', '://', '/', '\\', ...Object.values(account)];
+    for (const value of forbidden) expect(json).not.toContain(value);
+  });
+});
+
+describe('CAN-9909 8a-6 credential-free launch', () => {
+  const clean = {
+    preferencesRevision: 7,
+    pluginDefaultsRevision: 3,
+    plugins: [],
+    skills: [],
+    mcpServers: [],
+    mods: [],
+    inMemoryAttachments: false,
+    ambient: 'none' as const,
+  };
+  async function build(
+    patch: Record<string, unknown> | null,
+    overrides: Record<string, unknown> = {},
+    contextOverrides: Record<string, unknown> = {},
+  ): Promise<unknown> {
+    const { toPortableTurnLaunch } = await import('../agent-runs/turn-launch');
+    const { deriveClaudeTurnRouting } =
+      await import('../agent-runs/turn-launch-routing');
+    const context = {
+      claudeRouting: deriveClaudeTurnRouting,
+      cwdRootId: 'root',
+      approval: { admissionId: 'approval', policyRevision: 1 },
+      surface: 'worktree' as const,
+      prompt: {
+        messageId: 'message',
+        blocks: [{ type: 'text' as const, text: 'Hi' }],
+      },
+      claude: jest.fn(() => (patch === null ? null : { ...clean, ...patch })),
+      ...contextOverrides,
+    };
+    const result = toPortableTurnLaunch(
+      {
+        cwd: '/unused',
+        projectId: 'ws',
+        worktreeId: 'wt',
+        chatId: 'chat',
+        providerType: 'claude',
+        executionHarness: 'claude',
+        approvalMode: 'ask',
+        accountProxyRouting: 'off',
+        applyGlobalPluginDefaults: false,
+        ...overrides,
+      },
+      context,
+    );
+    if (result.ok)
+      expect(context.claude).toHaveBeenCalledWith(
+        expect.objectContaining({ chatId: 'chat' }),
+        { installExternalPlugins: false, enableHttpMcpProxy: false },
+      );
+    return result;
+  }
+
+  it.each([
+    ['standalone', { env: { KEY: 'seed-private' } }],
+    ['plugin', { args: ['--key=seed-private'] }],
+    ['HTTP', { url: 'https://example.invalid/seed-private' }],
+    ['account', { headers: { Authorization: 'seed-private' } }],
+  ])(
+    'keeps %s MCP in process without serializing server data',
+    async (_, server) => {
+      const result = await build({ mcpServers: [server] });
+      expect(JSON.stringify(result)).not.toContain('seed-private');
+      expect(result).toEqual({ ok: false, reason: 'mcp' });
+    },
+  );
+
+  it.each([
+    ['plugins', { plugins: ['p'] }, {}, {}],
+    ['skills', { skills: ['s'] }, {}, {}],
+    ['mods', { mods: ['m'] }, {}, {}],
+    ['ambient', { ambient: 'unknown' }, {}, {}],
+    ['ambient', { ambient: 'present' }, {}, {}],
+    ['ambient', null, {}, {}],
+    ['mcp', { mcpServers: undefined }, {}, {}],
+    ['attachment', { inMemoryAttachments: true }, {}, {}],
+    ['harness', {}, { executionHarness: 'codex' }, {}],
+    ['surface', {}, {}, { surface: 'cowork' }],
+    ['route', {}, { accountProxyRouting: 'proxy' }, {}],
+    ['route', {}, {}, { aiCreditsRouteId: 'route-1' }],
+    [
+      'plugins',
+      {},
+      {
+        pluginSelections: {
+          skillRefs: [],
+          pluginRefs: [],
+          collectionIds: ['c'],
+        },
+      },
+      {},
+    ],
+    ['plugins', {}, { applyGlobalPluginDefaults: true }, {}],
+  ] as const)(
+    'keeps unsupported %s in process (case %#)',
+    async (reason, patch, options, ctx) => {
+      // Native routing's billing check refuses proxy and AI Credits routes
+      // before the projection is built; either way the turn stays in process.
+      expect(await build(patch, options, ctx)).toEqual({
+        ok: false,
+        reason:
+          reason === 'route' ? 'the turn requires in-process billing' : reason,
+      });
+    },
+  );
+
+  it('projects only daemon versions and the empty selection digest, allowing canonical prompt attachment IDs while refusing in-memory attachments', async () => {
+    const promptWithAttachment = {
+      messageId: 'message',
+      blocks: [
+        { type: 'text' as const, text: 'Hi' },
+        {
+          type: 'attachment' as const,
+          attachmentId: 'att-1',
+          name: 'note.txt',
+          mimeType: 'text/plain',
+        },
+      ],
+    };
+    expect(await build({}, {}, { prompt: promptWithAttachment })).toMatchObject(
+      {
+        ok: true,
+        launch: {
+          claude: {
+            preferencesRevision: 7,
+            pluginDefaultsRevision: 3,
+            modAdmissionRevision: null,
+            pluginSelection: null,
+            mcp: 'none',
+            fingerprint:
+              '4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945',
+          },
+          prompt: promptWithAttachment,
+        },
+      },
+    );
+    expect(
+      await build(
+        { inMemoryAttachments: true },
+        {},
+        { prompt: promptWithAttachment },
+      ),
+    ).toEqual({ ok: false, reason: 'attachment' });
   });
 });

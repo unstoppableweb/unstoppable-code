@@ -17,6 +17,7 @@ interface ReportEntry {
 interface ReportLoadState {
   loading: boolean;
   content?: string;
+  truncated?: boolean;
   error?: string;
 }
 
@@ -74,16 +75,16 @@ export function PipelineReportView({
       ),
     );
     for (const entry of entries) {
-      const readContent: Promise<{ content: string } | { error: string }> =
+      const readContent: Promise<
+        { content: string; truncated?: boolean } | { error: string }
+      > =
         archivedSource !== undefined
-          ? window.api.archivedContainers
-              .readExecutionReport({
-                projectId: archivedSource.projectId,
-                containerId: archivedSource.containerId,
-                executionId,
-                kind: entry.kind,
-              })
-              .then((response) => ({ content: response.content }))
+          ? window.api.archivedContainers.readExecutionReport({
+              projectId: archivedSource.projectId,
+              containerId: archivedSource.containerId,
+              executionId,
+              kind: entry.kind,
+            })
           : window.pipelines
               .readReportFile(executionId, entry.kind)
               .then((result) =>
@@ -100,6 +101,7 @@ export function PipelineReportView({
               'content' in result
                 ? {
                     loading: false,
+                    truncated: result.truncated,
                     content: formatPipelineReportContent(
                       entry.kind,
                       result.content,
@@ -182,6 +184,11 @@ export function PipelineReportView({
                 >
                   {reportState.content ?? ''}
                 </CodeBlock>
+              )}
+              {reportState.truncated && (
+                <div className="text-xs fg-secondary">
+                  Report truncated. Only the end of the report is shown.
+                </div>
               )}
             </div>
           );

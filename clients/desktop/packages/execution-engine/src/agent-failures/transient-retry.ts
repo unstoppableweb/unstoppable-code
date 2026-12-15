@@ -16,6 +16,10 @@ export type {
   TransientAgentRetryOptions,
 } from '../types/agent-failures';
 
+/**
+ * Matched by its `name` and `originalError` in lib/helper-error-usage.ts,
+ * which must not import this module; keep both when renaming.
+ */
 export class TransientAgentRetryExhaustedError extends Error {
   readonly classification: AgentFailureClassification;
   readonly originalError: unknown;

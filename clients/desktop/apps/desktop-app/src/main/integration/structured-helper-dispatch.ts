@@ -1,4 +1,4 @@
-import { assertHelperWorkerContext } from '../helper-runs/helper-worker-context';
+import { assertHelperWorkerContext } from '@canopy/desktop-shared/node/lib/helper-worker-context';
 import { BRAND } from '@canopy/brand/current';
 import {
   getExecutionHarnessForModel,
@@ -16,7 +16,7 @@ import {
   runClaudeStructuredHelperQuery,
   StructuredHelperQueryError,
 } from '@canopy/desktop-shared/lib/structured-helper-query';
-import { parseStructuredJsonResult } from '@canopy/desktop-shared/lib/claude-structured-output';
+import { parseStructuredJsonResult } from '@canopy/execution-engine/lib/claude-structured-output';
 import {
   makeCodexStrictJsonSchema,
   normalizeCodexStructuredOutput,
@@ -66,7 +66,7 @@ import {
   reportCodexSpeedTurnFailure,
   type CodexSpeedAdmission,
   type CodexSpeedRouteEvidence,
-} from '../codex/speed-policy';
+} from '@canopy/core-runtime/node/agent/providers/codex';
 
 export interface StructuredHelperDispatchOptions<
   T,

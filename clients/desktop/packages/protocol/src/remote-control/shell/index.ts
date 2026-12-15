@@ -156,6 +156,7 @@ import type {
 import type {
   ChatTurnPhase,
   QueuedMessageRetryBlockedReason,
+  QueuedMessageSteerRefusal,
   QueuedMessageWaitingReason,
   SettingsHeldChange,
 } from './turn-phase';
@@ -172,10 +173,13 @@ export type * from './input-delivery';
 export type {
   ChatTurnPhase,
   QueuedMessageRetryBlockedReason,
+  QueuedMessageSteerRefusal,
   QueuedMessageWaitingReason,
   SettingsHeldChange,
 } from './turn-phase';
 export {
+  QUEUED_MESSAGE_STEER_REFUSALS,
+  isQueuedMessageSteerRefusal,
   SETTINGS_HELD_CHANGES,
   orderedSettingsHeldChanges,
 } from './turn-phase';
@@ -193,13 +197,18 @@ export {
   parseChatAgentSentInfo,
   parseSteeringCapabilities,
   isDeliveryEditToken,
+  chatInputReasonText,
 } from './input-delivery';
 import {
   parseChatWatcherFiredInfo,
   type ChatWatcherFiredInfo,
 } from './input-delivery';
 import type { AgentExecutionHarness } from '../../models';
-import type { ThinkingLevel, ThinkingSetting } from '../../thinking/index';
+import type {
+  StandardThinkingLevel,
+  ThinkingLevel,
+  ThinkingSetting,
+} from '../../thinking/index';
 import type { CodexSpeed } from '../../automations';
 import {
   CLOUD_ATTACHMENT_FILENAME_MAX_BYTES,
@@ -2500,6 +2509,11 @@ export interface RemoteControlChatSetPluginSelectionsPayload extends RemoteContr
   selections: RemoteControlChatTabPluginSelections;
   /** Committed atomically with selections when the host advertises support. */
   deferredToolsAllowed?: boolean;
+  /**
+   * The stamp of the project defaults the picker showed; a cloud chat's save
+   * is refused when they changed meanwhile (CAN-9977). Cloud chats only.
+   */
+  basedOnDefaultsRevision?: string;
 }
 
 export { validateQuestionControlAnswers } from './question-controls';
@@ -2812,7 +2826,7 @@ export interface OrchestratorInstructionsDraft {
  */
 export interface RemoteControlAppAdvisorSettings {
   model: string;
-  thinkingLevel: ThinkingLevel;
+  thinkingLevel: StandardThinkingLevel;
   pluginSelections: RemoteControlChatTabPluginSelections;
   instructions: string;
   /** Absent on hosts that do not support revision-checked instruction saves. */
@@ -2859,7 +2873,7 @@ export interface RemoteControlAppAdvisorModelFallback {
  */
 export interface RemoteControlAppAdvisorSettingsSavePayload {
   model?: string;
-  thinkingLevel?: ThinkingLevel;
+  thinkingLevel?: StandardThinkingLevel;
   pluginSelections?: RemoteControlChatTabPluginSelections;
   instructions?: OrchestratorInstructionsDraft;
   archiveRetentionDays?: number | null;
@@ -8473,13 +8487,25 @@ export interface TurnRecoveryStep {
 export function countRecoveredTurnFailures(
   steps: Iterable<TurnRecoveryStep>,
 ): number {
-  const pending = new Map<string, number>();
-  let recovered = 0;
+  return findRecoveredTurnFailures(steps).size;
+}
+
+/**
+ * The errored steps {@link countRecoveredTurnFailures} counts as recovered,
+ * by identity, so a host can mark each one in the outcome tooltip.
+ */
+export function findRecoveredTurnFailures<T extends TurnRecoveryStep>(
+  steps: Iterable<T>,
+): Set<T> {
+  const pending = new Map<string, T[]>();
+  const recovered = new Set<T>();
   for (const step of steps) {
     if (step.outcome === 'failed') {
-      pending.set(step.kind, (pending.get(step.kind) ?? 0) + 1);
+      const waiting = pending.get(step.kind);
+      if (waiting) waiting.push(step);
+      else pending.set(step.kind, [step]);
     } else if (step.outcome === undefined && step.answered) {
-      recovered += pending.get(step.kind) ?? 0;
+      for (const failed of pending.get(step.kind) ?? []) recovered.add(failed);
       pending.delete(step.kind);
     }
   }
@@ -8520,6 +8546,8 @@ export interface TurnOutcomeStepDetail {
   input: string;
   output?: string;
   interruption?: ToolInterruption;
+  /** An errored step a later call of the same kind succeeded after. */
+  recovered?: boolean;
 }
 
 /** How one turn ended, keyed by the user message that opened it. */
@@ -9858,6 +9886,11 @@ export interface RemoteControlQueuedMessage {
    * the held row, from the host's pairing record. Display only (CAN-7947).
    */
   heldRemoteSenderLabel?: string;
+  /**
+   * With `waitingReason: 'steer_unavailable'`: why the steer this row asked
+   * for was refused, while the turn that refused it runs (CAN-9857).
+   */
+  steerRefusal?: QueuedMessageSteerRefusal;
   /**
    * Transient: sending this row now would wait for background work, because
    * these settings differ from the ones it runs with; empty when the host

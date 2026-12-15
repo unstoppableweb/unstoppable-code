@@ -1,7 +1,7 @@
 import type { PreferencesDocument, PreferencesLog } from './document';
 
 export interface LastGoodRefresher {
-  /** Queues confirmed (bytes main has made durable) for the document's last-good; at most one install runs per document, always of the newest pending bytes. */
+  /** Queues confirmed, a serialization at lastGoodWriteVersion of the envelope the save made durable, for the document's last-good; at most one install runs per document, always of the newest pending bytes. */
   schedule(document: PreferencesDocument, confirmed: string): void;
   /** Resolves when the document's pending refresh has landed or failed. */
   wait(document: PreferencesDocument): Promise<void>;
@@ -13,7 +13,7 @@ export function createLastGoodRefresher(
   log: PreferencesLog,
 ): LastGoodRefresher {
   interface LastGoodRefresh {
-    /** The newest bytes main confirmed durable that are not written yet. */
+    /** The newest confirmed bytes not written yet. */
     pending: string | null;
     running: Promise<void>;
   }
@@ -23,8 +23,9 @@ export function createLastGoodRefresher(
 
   /**
    * Refreshes last-good outside the write queue, so a save's acknowledgement
-   * waits only for main. Call only with bytes main has confirmed durable, in
-   * commit order: one write per file at a time, each of the newest pending
+   * waits only for main. Call only with a serialization, at
+   * lastGoodWriteVersion, of the envelope the save made durable, in commit
+   * order: one write per file at a time, each of the newest pending
    * bytes, so an older state never lands after a newer one. Bytes, not the
    * state object: readers share that object. Best-effort: a failure is logged,
    * and a lost refresh leaves the previous confirmed copy. Never waits on the

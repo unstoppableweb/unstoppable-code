@@ -1,3 +1,5 @@
+import { join } from 'node:path';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type { OpenCodeCapabilitySnapshot } from '@canopy/desktop-shared/node/opencode/capability-snapshot';
 import { resolveOpenCodeMcpSnapshotTool } from '@canopy/desktop-shared/node/opencode/mcp-tool-identity';
 import {
@@ -46,6 +48,13 @@ export function buildOpenCodeMcpServers(input: {
   authToken?: string;
   definitions: Record<string, unknown>;
   cwd: string;
+  /**
+   * Host facts from Electron main (CAN-9911 T14): the login-shell executable
+   * search path and the bundled binary directory. When absent, this process's
+   * enhanced environment and bundle lookup are used, as a session launch does.
+   */
+  hostPath?: string;
+  bundledBinDir?: string;
 }): OpenCodeMcpLaunch[] {
   const names = cursorCanopyMcpServerNames(input.mode ?? 'default');
   const reserved = new Set([
@@ -107,11 +116,14 @@ export function buildOpenCodeMcpServers(input: {
       const configuredEnv = strings(raw.env);
       // Resolve launches in the host before handing configuration to ACP. The
       // provider may have a deliberately restricted environment of its own.
-      const enhanced = getOpenCodeMcpBaseEnv();
+      const hostPath =
+        input.hostPath !== undefined
+          ? input.hostPath
+          : getOpenCodeMcpBaseEnv().PATH;
       // ACP receives this configuration inside the provider. Forward only the
       // executable search path and the selected server's explicit credentials.
       const launchEnv: Record<string, string | undefined> = {
-        PATH: enhanced.PATH,
+        PATH: hostPath,
       };
       for (const entry of configuredEnv) launchEnv[entry.name] = entry.value;
       const env = Object.entries(launchEnv).flatMap(([name, value]) =>
@@ -119,7 +131,12 @@ export function buildOpenCodeMcpServers(input: {
       );
       const bundled = getBundledBinaryMember(raw.command);
       const command = bundled
-        ? resolveBundledBinary(bundled).path
+        ? input.bundledBinDir !== undefined
+          ? join(
+              input.bundledBinDir,
+              hostOperatingSystem() === 'win32' ? `${bundled}.exe` : bundled,
+            )
+          : resolveBundledBinary(bundled).path
         : raw.command;
       if (
         raw.cwd !== undefined &&

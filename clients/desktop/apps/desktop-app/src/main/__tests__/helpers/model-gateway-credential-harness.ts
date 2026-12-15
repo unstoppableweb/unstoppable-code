@@ -1,5 +1,6 @@
 import { safeStorage } from 'electron';
 import { gatewayAuthorizationSchema } from '@canopy/protocol/model-gateway';
+import { AI_GATEWAY_LIST_CAPABILITY } from '@canopy/protocol/canopy-server';
 import type { SettingsBridgeSession } from '../../canopy-cloud/settings-session';
 import {
   clearCanopyCloudAccount,
@@ -7,8 +8,8 @@ import {
   saveCanopyCloudAccount,
   type CanopyCloudAccountEntry,
 } from '../../lib/canopy-cloud-account-store';
-import { mkdir, rename, rm } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { mkdir, readdir, rename, rm } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 import {
   getLocalModelGatewayOrganizationId,
   readLocalModelGateway,
@@ -48,6 +49,13 @@ export const ORGANIZATION_ID = '11111111-1111-4111-8111-111111111111';
 export const PERSONAL_ORGANIZATION_ID = '33333333-3333-4333-8333-333333333333';
 /** An organization the signed-in account has no gateway policy for. */
 export const REFUSED_ORGANIZATION_ID = '22222222-2222-4222-8222-222222222222';
+/**
+ * One organization's three gateways (CAN-10012): a self-hosted IBM Bob, a
+ * LiteLLM at `GATEWAY_URL`, and a second LiteLLM at the same URL.
+ */
+export const BOB_GATEWAY_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+export const LITELLM_GATEWAY_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+export const LITELLM_2_GATEWAY_ID = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
 
 export interface RecordedRequest {
   /** The full URL, query and fragment included. */
@@ -269,6 +277,12 @@ export interface ModelGatewayHarness {
       readonly entitled?: boolean;
     },
   ): void;
+  /**
+   * Signs a member in whose organization lists three gateways from a server
+   * that keeps lists (CAN-10012), in `order` (the default first): IBM Bob at
+   * `SELF_HOSTED_BOB_URL` and two LiteLLMs at `GATEWAY_URL`.
+   */
+  useGatewayList(order: readonly string[]): Promise<string>;
   /** Saves a device gateway at `GATEWAY_URL`, which offers its settings. */
   enableDeviceGatewaySettings(): Promise<void>;
   /**
@@ -313,7 +327,26 @@ export interface ModelGatewayHarness {
     calls(): number;
     restore(): void;
   }>;
-  restore(): void;
+  /**
+   * Restores the stand-ins and deletes the gateway stores (and their backups)
+   * this file wrote: the data root is the Jest worker's, so a later test file
+   * in the same worker would otherwise read this file's records.
+   */
+  restore(): Promise<void>;
+}
+
+/** Deletes `path` and every sibling named after it (its backups). */
+async function removeStoreFiles(path: string): Promise<void> {
+  const directory = dirname(path);
+  const name = basename(path);
+  const siblings = await readdir(directory).catch(() => []);
+  await Promise.all(
+    siblings
+      .filter((sibling) => sibling.startsWith(name))
+      .map((sibling) =>
+        rm(join(directory, sibling), { recursive: true, force: true }),
+      ),
+  );
 }
 
 /**
@@ -517,6 +550,92 @@ export function installModelGatewayHarness(
       );
       return ORGANIZATION_ID;
     },
+    useGatewayList: async (order) => {
+      const gateways: Record<
+        string,
+        {
+          baseUrl: string;
+          gatewayKind: 'ibm-bob' | 'litellm';
+          name: string;
+          model: { id: string; gatewayId: string; harness: 'claude' | 'codex' };
+        }
+      > = {
+        [BOB_GATEWAY_ID]: {
+          baseUrl: SELF_HOSTED_BOB_URL,
+          gatewayKind: 'ibm-bob',
+          name: 'IBM Bob',
+          model: { id: 'org-bob-fast', gatewayId: 'fast', harness: 'codex' },
+        },
+        [LITELLM_GATEWAY_ID]: {
+          baseUrl: GATEWAY_URL,
+          gatewayKind: 'litellm',
+          name: 'LiteLLM',
+          model: {
+            id: 'org-litellm-opus',
+            gatewayId: 'anthropic/claude-opus-5.5',
+            harness: 'claude',
+          },
+        },
+        // The same upstream model at the same URL, under its own id.
+        [LITELLM_2_GATEWAY_ID]: {
+          baseUrl: GATEWAY_URL,
+          gatewayKind: 'litellm',
+          name: 'LiteLLM 2',
+          model: {
+            id: 'org-litellm2-opus',
+            gatewayId: 'anthropic/claude-opus-5.5',
+            harness: 'claude',
+          },
+        },
+      };
+      grantHostedRole(HARNESS_ACCOUNT_ID, ORGANIZATION_ID, {
+        role: 'MEMBER',
+        entitled: true,
+      });
+      await saveCanopyCloudAccount(
+        accountEntry({
+          capabilities: [AI_GATEWAY_LIST_CAPABILITY],
+          organizations: [
+            {
+              id: ORGANIZATION_ID,
+              name: 'Gateway org',
+              role: 'MEMBER',
+              createdAt: '2026-12-01T00:00:00.000Z',
+              updatedAt: '2026-12-01T00:00:00.000Z',
+            },
+          ],
+          enforcedSettings: [
+            {
+              organizationId: ORGANIZATION_ID,
+              organizationName: 'Gateway org',
+              policies: order.map((gatewayId) => {
+                const gateway = gateways[gatewayId];
+                if (!gateway) throw new Error(`Unknown gateway ${gatewayId}`);
+                return {
+                  kind: 'model-gateway' as const,
+                  gatewayId,
+                  displayName: gateway.name,
+                  baseUrl: gateway.baseUrl,
+                  gatewayKind: gateway.gatewayKind,
+                  models: [
+                    {
+                      ...gateway.model,
+                      label: `${gateway.name} model`,
+                      contextWindow: 200000,
+                      supportedThinkingLevels: ['off' as const],
+                      toolSchemaProfile: 'standard' as const,
+                    },
+                  ],
+                  enforced: false,
+                  promptCachePassthrough: true,
+                };
+              }),
+            },
+          ],
+        }),
+      );
+      return ORGANIZATION_ID;
+    },
     grantHostedRole: (
       organizationId,
       { accountId = HARNESS_ACCOUNT_ID, role, entitled = true },
@@ -607,7 +726,7 @@ export function installModelGatewayHarness(
       };
     },
     failSessionInvalidation: async () => {
-      const sessions = await import('../../agents/session-manager');
+      const sessions = await import('@canopy/core-runtime/node/agent/session');
       const invalidate = jest
         .spyOn(sessions, 'invalidateModelGatewaySessions')
         .mockRejectedValue(new Error('Session invalidation failed'));
@@ -616,11 +735,14 @@ export function installModelGatewayHarness(
         restore: () => invalidate.mockRestore(),
       };
     },
-    restore: () => {
+    restore: async () => {
       fetchSpy.mockRestore();
       writeSpy.mockRestore();
       encrypt.mockRestore();
       decrypt.mockRestore();
+      await removeStoreFiles(getModelGatewayCredentialStorePath());
+      await removeStoreFiles(getLocalModelGatewayStorePath());
+      resetLocalModelGatewayStoreForTests();
     },
   };
 }

@@ -1,4 +1,4 @@
-import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import { classifySystemError } from '@canopy/desktop-shared/node/lib/app-error-classification';
 
 /** Static app-error sources for plugin failures a chat launch skips past. */

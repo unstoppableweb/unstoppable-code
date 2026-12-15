@@ -168,7 +168,9 @@ export function SidebarProjectsViewMenuItems({
             </MenuItemIcon>
             <span className="min-w-0 flex-1 truncate">{option.label}</span>
             {option.view === 'hidden' && (
-              <MenuItemTrailing>{hiddenCount}</MenuItemTrailing>
+              <MenuItemTrailing tone="quaternary">
+                {hiddenCount}
+              </MenuItemTrailing>
             )}
           </MenuItem>
         ))}
@@ -236,6 +238,7 @@ export function SidebarProjectVisibilityMenuItems({
                 {option.name}
               </span>
               <MenuItemTrailing
+                tone="quaternary"
                 data-testid={`sidebar-projects-show-count-${option.id}`}
               >
                 {option.worktreeCount}

@@ -65,7 +65,6 @@ import type { PanelHostState } from '@/lib/panels/panel-host-context';
 import { PanelGridLoadingCard } from '@canopy/ui-shared/components/panels';
 import { isCoworkChatTarget } from '@/lib/cowork';
 import type { WorktreeSelection } from '@canopy/desktop-shared/types';
-import { ForkedContainerNotice } from '@/components/shared-containers/ForkedContainerNotice';
 import {
   CopyDetailsButton,
   Notice,
@@ -83,12 +82,6 @@ import { draftHasContent } from '@/lib/chat-draft-content';
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
-
-/** Where a forked Work Entry's focus request lands (CAN-4782). */
-const COWORK_FORK_FOCUS_TARGET = {
-  page: 'chat',
-  headerTestId: 'cowork-top-bar',
-} as const;
 
 /** Minimum spacing between chat-event-driven work-entry meta refreshes. */
 const CHAT_EVENT_REFRESH_THROTTLE_MS = 1000;
@@ -524,11 +517,6 @@ export function StandaloneChatPage(): JSX.Element {
           <WorktreeGitActionError
             projectId={activeChatProjectId}
             worktreeId={activeWorkEntryId}
-          />
-          <ForkedContainerNotice
-            projectId={activeChatProjectId}
-            worktreeId={activeWorkEntryId}
-            focusTarget={COWORK_FORK_FOCUS_TARGET}
           />
         </>
       )}

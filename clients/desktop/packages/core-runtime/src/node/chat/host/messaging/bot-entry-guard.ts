@@ -1,0 +1,1 @@
+export { guardBotEntry } from './port';

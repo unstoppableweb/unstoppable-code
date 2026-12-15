@@ -7,8 +7,12 @@ import {
   ChatCopyAction,
   ChatReadAloudAction,
   ChatVoiceTurn,
+  VoiceModeBar,
   VoiceModeButton,
-  VoiceModeComposerRow,
+  VoiceModeFocal,
+  VoiceModeView,
+  type VoiceModeIdentity,
+  type VoiceModeRowPhase,
   ComposerIconButton,
   MessageEditBadge,
   MessageEditCancelSave,
@@ -289,21 +293,99 @@ function VoiceModeToggleSpecimen(): JSX.Element {
   );
 }
 
+/** The voice view's specimens draw the product mark's stand-in. */
+const VOICE_MODE_LAB_IDENTITY: VoiceModeIdentity = { kind: 'product' };
+
 export function VoiceModeControlsSheet(): JSX.Element {
   const noop = (): void => undefined;
   const level = (): number => 0.5;
-  const row = (
-    phase: Parameters<typeof VoiceModeComposerRow>[0]['phase'],
-    liveText = '',
-    percent: number | null = null,
+  const bar = (
+    phase: VoiceModeRowPhase,
+    {
+      liveText = '',
+      agentText = '',
+      percent = null,
+      startedAt = null,
+      proposal = false,
+      handoffWorking = false,
+    }: {
+      readonly liveText?: string;
+      readonly agentText?: string;
+      readonly percent?: number | null;
+      readonly startedAt?: number | null;
+      readonly proposal?: boolean;
+      readonly handoffWorking?: boolean;
+    } = {},
   ): JSX.Element => (
-    <VoiceModeComposerRow
+    <VoiceModeBar
       phase={phase}
       percent={percent}
       liveText={liveText}
+      agentText={agentText}
+      startedAt={startedAt}
+      proposal={proposal}
+      handoffWorking={handoffWorking}
+      identity={VOICE_MODE_LAB_IDENTITY}
       readLevel={level}
       onMutedChange={noop}
       onStop={noop}
+      onExpand={noop}
+    />
+  );
+  const view = (
+    phase: VoiceModeRowPhase,
+    {
+      agentText = '',
+      liveText = '',
+      proposal = null,
+    }: {
+      readonly agentText?: string;
+      readonly liveText?: string;
+      readonly proposal?: {
+        readonly title: string;
+        readonly request?: string;
+      } | null;
+    } = {},
+  ): JSX.Element => (
+    // The view covers its host; the cell stands in for a phone's chat.
+    <div className="relative h-160 w-full overflow-hidden">
+      <VoiceModeView
+        phase={phase}
+        percent={phase === 'preparing' ? 40 : null}
+        agentText={agentText}
+        liveText={liveText}
+        startedAt={null}
+        title="Settings dark mode"
+        identity={VOICE_MODE_LAB_IDENTITY}
+        proposal={proposal}
+        answering={false}
+        handoffWorking={false}
+        readLevel={level}
+        readOutputLevel={level}
+        onMutedChange={noop}
+        onEnd={noop}
+        onMinimize={noop}
+        onAnswerProposal={noop}
+      />
+    </div>
+  );
+  const focal = (
+    phase: VoiceModeRowPhase,
+    {
+      percent = null,
+      handoffWorking = false,
+    }: {
+      readonly percent?: number | null;
+      readonly handoffWorking?: boolean;
+    } = {},
+  ): JSX.Element => (
+    <VoiceModeFocal
+      phase={phase}
+      percent={percent}
+      readLevel={level}
+      readOutputLevel={level}
+      handoffWorking={handoffWorking}
+      identity={VOICE_MODE_LAB_IDENTITY}
     />
   );
   return (
@@ -315,38 +397,85 @@ export function VoiceModeControlsSheet(): JSX.Element {
         <SpecimenCell label="Button, on">
           <VoiceModeButton active onToggle={noop} />
         </SpecimenCell>
-        <SpecimenCell label="Button, ended early (tip says why)">
-          <VoiceModeButton
-            active={false}
-            failure="Microphone access is off for this app. Turn it on in System Settings, then try again."
-            onToggle={noop}
-          />
-        </SpecimenCell>
         <SpecimenCell label="Button, disabled">
           <VoiceModeButton active={false} disabled onToggle={noop} />
         </SpecimenCell>
       </SpecimenGrid>
       <SpecimenGrid min={520}>
-        <SpecimenCell label="Row, getting ready">
-          {row('preparing')}
+        <SpecimenCell label="Bar, getting ready">
+          {bar('preparing')}
         </SpecimenCell>
-        <SpecimenCell label="Row, downloading 40%">
-          {row('preparing', '', 40)}
+        <SpecimenCell label="Bar, downloading 40%">
+          {bar('preparing', { percent: 40 })}
         </SpecimenCell>
-        <SpecimenCell label="Row, connecting">{row('starting')}</SpecimenCell>
-        <SpecimenCell label="Row, listening">{row('listening')}</SpecimenCell>
-        <SpecimenCell label="Row, live words">
-          {row('listening', "Wow, that's really, really amazing.")}
+        <SpecimenCell label="Bar, connecting">{bar('starting')}</SpecimenCell>
+        <SpecimenCell label="Bar, listening">
+          {bar('listening', { startedAt: Date.now() - 83_000 })}
         </SpecimenCell>
-        <SpecimenCell label="Row, long live words">
-          {row(
-            'listening',
-            'Can you look at the settings page and add a dark mode toggle next to the theme picker, then make sure it remembers the choice after a restart?',
-          )}
+        <SpecimenCell label="Bar, live words">
+          {bar('listening', {
+            liveText: "Wow, that's really, really amazing.",
+          })}
         </SpecimenCell>
-        <SpecimenCell label="Row, thinking">{row('thinking')}</SpecimenCell>
-        <SpecimenCell label="Row, speaking">{row('speaking')}</SpecimenCell>
-        <SpecimenCell label="Row, muted">{row('muted')}</SpecimenCell>
+        <SpecimenCell label="Bar, long live words">
+          {bar('listening', {
+            liveText:
+              'Can you look at the settings page and add a dark mode toggle next to the theme picker, then make sure it remembers the choice after a restart?',
+          })}
+        </SpecimenCell>
+        <SpecimenCell label="Bar, thinking">{bar('thinking')}</SpecimenCell>
+        <SpecimenCell label="Bar, speaking">
+          {bar('speaking', {
+            agentText: "Sure. I'll hand that to the chat's agent.",
+          })}
+        </SpecimenCell>
+        <SpecimenCell label="Bar, proposal waiting">
+          {bar('listening', { proposal: true })}
+        </SpecimenCell>
+        <SpecimenCell label="Bar, handed-off work running">
+          {bar('listening', { handoffWorking: true })}
+        </SpecimenCell>
+        <SpecimenCell label="Bar, muted">{bar('muted')}</SpecimenCell>
+      </SpecimenGrid>
+      <SpecimenGrid min={360}>
+        <SpecimenCell label="View, downloading 40%">
+          {view('preparing')}
+        </SpecimenCell>
+        <SpecimenCell label="View, listening">
+          {view('listening', { liveText: 'Add a dark mode toggle' })}
+        </SpecimenCell>
+        <SpecimenCell label="View, speaking">
+          {view('speaking', {
+            agentText: "Sure. Do you want me to hand that to the chat's agent?",
+          })}
+        </SpecimenCell>
+        <SpecimenCell label="View, proposal">
+          {view('listening', {
+            proposal: {
+              title: 'Add a dark mode toggle',
+              request:
+                'Add a dark mode toggle next to the theme picker on the settings page, and remember the choice after a restart.',
+            },
+          })}
+        </SpecimenCell>
+        <SpecimenCell label="View, muted">{view('muted')}</SpecimenCell>
+      </SpecimenGrid>
+      <SpecimenGrid min={180}>
+        <SpecimenCell label="Focal, downloading 40%">
+          {focal('preparing', { percent: 40 })}
+        </SpecimenCell>
+        <SpecimenCell label="Focal, connecting">
+          {focal('starting')}
+        </SpecimenCell>
+        <SpecimenCell label="Focal, listening">
+          {focal('listening')}
+        </SpecimenCell>
+        <SpecimenCell label="Focal, thinking">{focal('thinking')}</SpecimenCell>
+        <SpecimenCell label="Focal, speaking">{focal('speaking')}</SpecimenCell>
+        <SpecimenCell label="Focal, handed-off work running">
+          {focal('listening', { handoffWorking: true })}
+        </SpecimenCell>
+        <SpecimenCell label="Focal, muted">{focal('muted')}</SpecimenCell>
       </SpecimenGrid>
     </SpecimenPanel>
   );

@@ -19,6 +19,14 @@ const entries = new Map<string, LookupEntry>();
 const MAX_ENTRIES = 128;
 const TTL_MS = 60_000;
 
+/**
+ * Archived chat reads (CAN-9199 S39) can fail with the same stable copy and
+ * different machine semantics at once. Each such rejection gets its own
+ * preload-local correlation token, so its directive stays attributable.
+ */
+const CORRELATED_CHANNELS = new Set(['chat:read-archive']);
+let correlation = 0;
+
 function liveEntry(message: unknown): LookupEntry | undefined {
   if (
     typeof message !== 'string' ||
@@ -84,7 +92,14 @@ export function restoreIpcAppError(error: unknown): never {
       missingFolder.data,
     );
   }
-  const message = formatIpcLegacyError(decoded.channel, decoded.legacy);
+  let message = formatIpcLegacyError(decoded.channel, decoded.legacy);
+  if (
+    CORRELATED_CHANNELS.has(decoded.channel) &&
+    isRecord(decoded.operationFailure)
+  ) {
+    correlation = (correlation % 1_000_000) + 1;
+    message = `${message} (ref ${correlation})`;
+  }
   try {
     const previous = liveEntry(message);
     entries.delete(message);

@@ -23,7 +23,7 @@ import {
   type PersistedChatMessage,
 } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
-import { armTurnLifecycleContinuation } from '../agents/provider-turn-lifecycle';
+import { armTurnLifecycleContinuation } from '@canopy/core-runtime/node/agent/session';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
   buildDeferredToolsCatalog,

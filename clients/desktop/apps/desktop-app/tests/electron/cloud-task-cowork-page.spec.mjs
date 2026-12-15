@@ -2,7 +2,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import { CanopyAppDriver, expandDefaultActivityRail } from './canopyApp.mjs';
+import { CanopyAppDriver } from './canopyApp.mjs';
+import { stubSaveDialog } from './helpers/nativeStubBridge.mjs';
 import { startCloudChatsWebCore } from './fixtures/cloudChatsWebCore.mjs';
 import {
   agentTaskRow,
@@ -136,10 +137,9 @@ test('a seeded cloud task on the cowork page shows both chats, answers its quest
     // question's call, yet the call shows the question with its answer, not
     // an interruption, and the chat leaves running (CAN-6394).
     await expect(window.getByText('Studio B it is.')).toBeVisible();
-    await expect(window.getByText('Answers', { exact: true })).toBeVisible();
-    await expect(
-      window.getByText('Studio B', { exact: true }).first(),
-    ).toBeVisible();
+    const answered = window.getByTestId('answered-question');
+    await expect(answered).toBeVisible();
+    await expect(answered.getByText('Studio B', { exact: true })).toBeVisible();
     await expect(window.getByText(/Interrupted/)).toHaveCount(0);
     await expect(window.getByTestId('chat-stop-generation')).toHaveCount(0);
 
@@ -795,14 +795,15 @@ test("a cloud task's Activity lists its project's workspace files, adds and remo
     await openSeededTask(window);
     await expectBothChats(window);
 
-    // A task with files but no todos or background work shows the files in
-    // its Activity, never "No activity yet".
-    await expandDefaultActivityRail(window);
-    const activity = window.getByTestId('panel-group-group-activity');
+    // A task with files but no todos or background work shows its files in
+    // the Activity card, never "No activity yet".
+    await window.getByTestId('worktree-activity-card-toggle').click();
+    const activity = window.locator('[data-testid="activity-card"]:visible');
     await expect(
-      activity.getByText('ericeira_weather_next_5_days.csv'),
+      activity.getByTestId('activity-card-item-workspace-files'),
     ).toBeVisible({ timeout: 15_000 });
-    await expect(activity.getByTestId('activity-list-empty')).toHaveCount(0);
+    await expect(activity.getByTestId('activity-card-empty')).toHaveCount(0);
+    await window.getByTestId('worktree-activity-card-toggle').click();
     await window.locator('[data-testid^="panel-add-tab-"]').first().click();
     await expect(
       window.getByTestId('panel-add-menu-item-activity-card-summary'),
@@ -883,7 +884,6 @@ test('a cloud task with no workspace files adds its first one from Add, and agai
   await withSeededCoworkPage(async (window, cloud) => {
     await openSeededTask(window);
     await expectBothChats(window);
-    await expandDefaultActivityRail(window);
     await window.locator('[data-testid^="panel-add-tab-"]').first().click();
     await window
       .getByTestId('panel-add-menu-item-activity-card-workspace-files')
@@ -1078,38 +1078,40 @@ test("a cloud chat's deliverable saves through main's save dialog, and opens fro
     // writes there what it read over its own web core connection.
     const saveDir = mkdtempSync(path.join(os.tmpdir(), 'cloud-download-'));
     const chosen = path.join(saveDir, 'forecast.csv');
-    await electronApp.evaluate(({ dialog }, filePath) => {
-      const original = dialog.showSaveDialog;
-      dialog.showSaveDialog = async (...args) => {
-        dialog.showSaveDialog = original;
-        const options = args.length > 1 ? args[1] : args[0];
-        globalThis.__can6587SuggestedPath = options?.defaultPath;
-        return { canceled: false, filePath };
-      };
-    }, chosen);
-    // Download sits behind the file viewer header's ⋯ (CAN-8480).
-    await window.getByTestId('file-viewer-more').first().click();
-    await window
-      .getByTestId('file-viewer-more-menu')
-      .getByTestId('file-viewer-cloud-download')
-      .click();
-    await expect
-      .poll(() => (existsSync(chosen) ? readFileSync(chosen, 'utf8') : null), {
-        timeout: 15_000,
-      })
-      .toBe('day,swell\nMonday,surfable\n');
-    expect(
-      path.basename(
-        await electronApp.evaluate(() => globalThis.__can6587SuggestedPath),
-      ),
-    ).toBe('weather.csv');
-    expect(cloud.world.state.artifactReads).toContainEqual(
-      expect.objectContaining({
-        artifactId: `deliverable:${deliverableId}`,
-        scope: { chatId },
-      }),
-    );
-    rmSync(saveDir, { recursive: true, force: true });
+    let saveDialog;
+    try {
+      saveDialog = await stubSaveDialog(electronApp, {
+        filePath: chosen,
+      });
+      // Download sits behind the file viewer header's ⋯ (CAN-8480).
+      await window.getByTestId('file-viewer-more').first().click();
+      await window
+        .getByTestId('file-viewer-more-menu')
+        .getByTestId('file-viewer-cloud-download')
+        .click();
+      await expect
+        .poll(
+          () => (existsSync(chosen) ? readFileSync(chosen, 'utf8') : null),
+          {
+            timeout: 15_000,
+          },
+        )
+        .toBe('day,swell\nMonday,surfable\n');
+      const saveCalls = await saveDialog.calls();
+      expect(saveCalls).toHaveLength(1);
+      expect(path.basename(saveCalls[0]?.defaultPath ?? '')).toBe(
+        'weather.csv',
+      );
+      expect(cloud.world.state.artifactReads).toContainEqual(
+        expect.objectContaining({
+          artifactId: `deliverable:${deliverableId}`,
+          scope: { chatId },
+        }),
+      );
+    } finally {
+      await saveDialog?.restore().catch(() => undefined);
+      rmSync(saveDir, { recursive: true, force: true });
+    }
 
     // Asleep, the sandbox serves no file, but a link to a deliverable the
     // viewer never opened reads its saved copy.

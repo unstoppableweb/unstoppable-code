@@ -28,16 +28,14 @@ import {
   parseWorkflowReceipt,
   extractWorkflowNameFromScript,
 } from '@/components/chat/workflow-receipt';
+import { resolveIpcOperationFailure } from '@/lib/ipc-operation-failure';
 import { useProjectsStore } from './projectsStore';
 import {
   registerLoadedChangedFilesRefresh,
   invalidateChangedFilesRefresh,
   registerWorktreeActivityCleanup,
 } from './changedFilesRefreshRuntime';
-import {
-  SHARED_CONTAINER_VIEWER_PROJECT_ID,
-  WORKTREE_SUMMARY_BATCH_SIZE_LIMIT,
-} from '@canopy/desktop-shared/types';
+import { WORKTREE_SUMMARY_BATCH_SIZE_LIMIT } from '@canopy/desktop-shared/types';
 import {
   backgroundProcessKindForTaskType,
   backgroundProcessKindForTool,
@@ -214,6 +212,8 @@ interface SplitPreflightTarget {
 interface ActivityState {
   panelExpanded: boolean;
   changedFiles: Record<string, ActivityChangedFilesResponse>;
+  /** A failed first Git read is neither a pending read nor an empty sample. */
+  changedFilesUnavailable: Record<string, boolean>;
   bgProcesses: Record<string, BackgroundProcess[]>;
   toolUses: Record<string, Record<string, ToolUseMeta>>;
   worktreeSummaries: Record<string, WorktreeSummaryData>;
@@ -287,6 +287,12 @@ interface ActivityState {
     entries: DetectedPlanEntry[],
   ) => void;
   loadDetectedPlans: (projectId: string, worktreeId: string) => Promise<void>;
+  /**
+   * Reads a worktree's detected plans when the store holds no list for it
+   * and no read is running, for a surface that shows them without the Plans
+   * section (the chat's plan banner).
+   */
+  ensureDetectedPlans: (projectId: string, worktreeId: string) => Promise<void>;
   scanDetectedPlans: (
     projectId: string,
     worktreeId: string,
@@ -514,6 +520,9 @@ const trackedPlanListsApplied = new Map<string, number>();
 function holdsDetectedPlans(key: string): boolean {
   return key in useActivityStore.getState().detectedPlans;
 }
+
+/** Worktrees whose detected plans {@link ActivityState.ensureDetectedPlans} is reading. */
+const detectedPlanReadsInFlight = new Set<string>();
 
 /*
  * A write's answer, kept only when the store held no list for the worktree
@@ -2671,6 +2680,7 @@ async function readPaired<T>(
 export const useActivityStore = create<ActivityState>((set, get) => ({
   panelExpanded: false,
   changedFiles: {},
+  changedFilesUnavailable: {},
   bgProcesses: {},
   toolUses: {},
   worktreeSummaries: {},
@@ -2741,6 +2751,12 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
     }
     set((state) => ({
       changedFiles: { ...state.changedFiles, [key]: files },
+      ...(state.changedFilesUnavailable[key] && {
+        changedFilesUnavailable: {
+          ...state.changedFilesUnavailable,
+          [key]: false,
+        },
+      }),
     }));
   },
 
@@ -2791,6 +2807,20 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
     set((state) => ({
       detectedPlans: { ...state.detectedPlans, [key]: entries },
     }));
+  },
+
+  // Fills only a list the store still holds none of, as a write's answer
+  // does: a push that lands during the read is newer and wins.
+  ensureDetectedPlans: async (projectId, worktreeId): Promise<void> => {
+    const key = worktreeKey(projectId, worktreeId);
+    if (holdsDetectedPlans(key) || detectedPlanReadsInFlight.has(key)) return;
+    detectedPlanReadsInFlight.add(key);
+    try {
+      const entries = await listDetectedPlans({ projectId, worktreeId });
+      fillDetectedPlans(key, false, entries);
+    } finally {
+      detectedPlanReadsInFlight.delete(key);
+    }
   },
 
   // A detected list carries no timestamp, so an answer may be older than a
@@ -4071,6 +4101,7 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
 
     set((state) => {
       const changedFiles = { ...state.changedFiles };
+      const changedFilesUnavailable = { ...state.changedFilesUnavailable };
       const bgProcesses = { ...state.bgProcesses };
       const toolUses = { ...state.toolUses };
       const worktreeSummaries = { ...state.worktreeSummaries };
@@ -4082,6 +4113,7 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
       const summaryGenerating = { ...state.summaryGenerating };
 
       delete changedFiles[key];
+      delete changedFilesUnavailable[key];
       delete bgProcesses[key];
       delete toolUses[key];
       delete worktreeSummaries[key];
@@ -4092,6 +4124,7 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
 
       return {
         changedFiles,
+        changedFilesUnavailable,
         bgProcesses,
         toolUses,
         worktreeSummaries,
@@ -4134,7 +4167,6 @@ registerLoadedChangedFilesRefresh(async (projectId, worktreeId, options) => {
       : initialProject?.worktrees.find((row) => row.uuid === worktreeId)
           ?.createdAt;
   const listed = (): boolean => {
-    if (projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) return true;
     const state = useProjectsStore.getState();
     const project = state.projects.find((item) => item.id === projectId);
     return (
@@ -4149,16 +4181,34 @@ registerLoadedChangedFilesRefresh(async (projectId, worktreeId, options) => {
   if (!listed()) return undefined;
   if (
     options.onlyIfLoaded &&
-    useActivityStore.getState().changedFiles[key] === undefined
+    useActivityStore.getState().changedFiles[key] === undefined &&
+    !useActivityStore.getState().changedFilesUnavailable[key]
   ) {
     return undefined;
   }
 
-  const changedFiles = await window.api.activity.getChangedFiles({
-    projectId,
-    worktreeId,
-  });
   const canPublish = (): boolean => options.canPublish() && listed();
+  let changedFiles: ActivityChangedFilesResponse;
+  try {
+    changedFiles = await window.api.activity.getChangedFiles({
+      projectId,
+      worktreeId,
+    });
+  } catch (error) {
+    if (
+      canPublish() &&
+      useActivityStore.getState().changedFiles[key] === undefined &&
+      resolveIpcOperationFailure(error)?.code === 'worker.git.daemonUnavailable'
+    ) {
+      useActivityStore.setState((state) => ({
+        changedFilesUnavailable: {
+          ...state.changedFilesUnavailable,
+          [key]: true,
+        },
+      }));
+    }
+    throw error;
+  }
   if (!canPublish()) return undefined;
   useActivityStore
     .getState()

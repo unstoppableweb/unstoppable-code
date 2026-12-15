@@ -162,6 +162,9 @@ const TerminalTab = lazySettingsPage(() =>
 const GitTab = lazySettingsPage(() =>
   import('./GitTab').then((module) => module.GitTab),
 );
+const LinearTab = lazySettingsPage(() =>
+  import('./LinearTab').then((module) => module.LinearTab),
+);
 const ApprovalsTab = lazySettingsPage(() =>
   import('./ApprovalsTab').then((module) => module.ApprovalsTab),
 );
@@ -209,6 +212,7 @@ const SettingsSectionPage = memo(function SettingsSectionPage({
       {section === 'browser' && <BrowserTab />}
       {section === 'terminal' && <TerminalTab />}
       {section === 'git' && <GitTab />}
+      {section === 'linear' && <LinearTab />}
       {section === 'approvals' && <ApprovalsTab />}
       {section === 'experiments' && <ExperimentsTab />}
       {section === 'legal' && <AboutTab />}
@@ -409,16 +413,20 @@ function SettingsOverlayImpl({
     if (!open) {
       return;
     }
-    // With hosted settings, Notifications is the hosted account page: every
-    // `openSettings('notifications')` (palette, App Advisor, campaigns, deep
-    // links) lands there. The hosted location and the local section beneath
-    // it (General) update in this one effect, so General never flashes. Any
-    // scroll target `openSettings` stored is left for the hosted page.
-    if (hostedSettingsAvailable && initialSection === 'notifications') {
+    // With hosted settings, Notifications and Git are hosted account pages:
+    // every `openSettings('notifications')` or `openSettings('git')`
+    // (palette, App Advisor, campaigns, deep links) lands there. The hosted
+    // location and the local section beneath it update in this one effect,
+    // so the local page never flashes. Any scroll target `openSettings`
+    // stored is left for the hosted page.
+    if (
+      hostedSettingsAvailable &&
+      (initialSection === 'notifications' || initialSection === 'git')
+    ) {
       useNavigationStore
         .getState()
         .openAccountOrganizationSettings(
-          { scope: 'account', page: 'notifications' },
+          { scope: 'account', page: initialSection },
           { replace: true },
         );
     }

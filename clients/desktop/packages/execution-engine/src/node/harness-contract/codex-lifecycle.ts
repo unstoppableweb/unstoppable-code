@@ -61,6 +61,8 @@ export const CODEX_LIFECYCLE = {
     'turn/diff/updated': 'informational',
     'turn/plan/updated': 'informational',
     'thread/prediction/updated': 'informational',
+    'thread/sample/textDelta': 'informational',
+    'thread/search/partial': 'informational',
     'item/started': 'informational',
     'item/completed': 'informational',
     'rawResponseItem/completed': 'informational',
@@ -116,7 +118,6 @@ export const CODEX_LIFECYCLE = {
     // These client capability calls do not define turn or session boundaries.
     'item/tool/call': 'informational',
     'attestation/generate': 'informational',
-    'currentTime/read': 'informational',
   } satisfies Record<ServerRequest['method'], LifecycleRole>,
 
   itemTypes: {

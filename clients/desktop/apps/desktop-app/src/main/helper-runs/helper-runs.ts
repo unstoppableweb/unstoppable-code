@@ -5,7 +5,12 @@ import {
   type WorkerAgentHelperKind,
 } from '@canopy/protocol/canopy-core';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
-import type { CoreHelperRunResult } from '@canopy/core-runtime/node/agent/helpers';
+import {
+  HelperWorkerUnavailableError,
+  type CoreHelperRunResult,
+  type StructuredHelperOutcome,
+  type StructuredHelperRequest,
+} from '@canopy/core-runtime/node/agent/helpers';
 import type { HelperUsage } from '@canopy/execution-engine/lib/helper-usage';
 import { getActiveDesktopRuntimeIfAccepting } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
@@ -33,15 +38,7 @@ export interface HelperRunRequest<T> {
   usageOf: (value: T) => HelperUsage | undefined;
 }
 
-export class HelperWorkerUnavailableError extends Error {
-  declare readonly cause?: unknown;
-
-  constructor(options?: { cause?: unknown }) {
-    super('The helper could not start on the local worker.');
-    this.name = 'HelperWorkerUnavailableError';
-    if (options && 'cause' in options) this.cause = options.cause;
-  }
-}
+export { HelperWorkerUnavailableError };
 
 export function linkHelperAbort(
   workerSignal: AbortSignal,
@@ -139,4 +136,27 @@ export async function runHelperThroughWorker<T>(
         ? result.error
         : undefined,
   });
+}
+
+/**
+ * Runs a structured helper through the runtime's structured helper host
+ * (CAN-9909): policy pre-flight, routing and audit, then a `core.helper.run`
+ * whose `worker.agent.helper.run` dispatch runs the staged request.
+ */
+export async function runStructuredHelperThroughWorker<T>(
+  request: StructuredHelperRequest<T>,
+): Promise<StructuredHelperOutcome<T>> {
+  const runtime = getActiveDesktopRuntimeIfAccepting();
+  if (!runtime) throw new HelperWorkerUnavailableError();
+  return runtime.structuredHelpers.run(request);
+}
+
+/** Refuses unless `model` resolves to an on-device helper route. */
+export async function assertOnDeviceHelperModel(
+  model: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const runtime = getActiveDesktopRuntimeIfAccepting();
+  if (!runtime) throw new HelperWorkerUnavailableError();
+  await runtime.structuredHelpers.assertOnDeviceModel(model, signal);
 }

@@ -11,8 +11,10 @@ import {
   type LabsExperimentChoiceRequest,
 } from '@canopy/protocol/experiments';
 import type { CanopyInjectedToolRuntime } from '../canopy-tools/core';
-import { getLabsExperimentsService } from '../services/labs-experiments-runtime';
-import { LabsExperimentError } from '../services/labs-experiments-service';
+import {
+  LabsExperimentError,
+  getLabsExperimentsService,
+} from '../services/labs-experiments-runtime';
 import { getDataDir } from '../lib/paths';
 import { requestApprovalDecision } from '../approvals/prompt-bridge';
 import { cancelApproval } from '../approvals/pending-approvals';

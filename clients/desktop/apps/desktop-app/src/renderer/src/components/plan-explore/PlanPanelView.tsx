@@ -62,7 +62,7 @@ export interface PlanPanelViewProps {
   /** The latest tracked plan. */
   readonly plan: TrackedPlanData;
   /**
-   * Read-only scopes (shared-container recipients) show the document and its
+   * Read-only scopes show the document and its
    * comments only: no Diagram tab, Split, follow-up actions, new comments, or
    * submitting comments to chat.
    */

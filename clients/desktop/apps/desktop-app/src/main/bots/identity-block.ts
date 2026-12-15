@@ -1,9 +1,13 @@
 import type { BotRecord } from '@canopy/protocol/canopy-core';
 import type { BotId } from '@canopy/protocol/chat-targets';
 import { BOT_SILENCE_TOKEN } from '@canopy/agent-transcript/lib/bot-silence';
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { botNamesFor, ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { isBotsExperimentEnabled } from './gate';
+import { botModeBlockLines } from './bot-mode-instructions';
+import { isBotModesEnabled } from './bot-modes-rollout';
+import type { BotMode } from '@canopy/protocol/bots/bot-mode';
+import { PERSONAL_WORKSPACE_CONTEXT } from '@canopy/protocol/workspace-context';
 
 /**
  * The Bot identity layer of a Bot's turn (BOTS-05, decision N2).
@@ -48,6 +52,11 @@ export interface BotIdentityInput {
    * `contextProjectId`). It wins over pins for "this project".
    */
   contextProjectId?: string;
+  /**
+   * The Bot mode lines (CAN-10153), last in the block. Absent with the Bot
+   * modes switch off, so the block is exactly as before.
+   */
+  modeLines?: readonly string[];
 }
 
 /**
@@ -118,24 +127,37 @@ function projectReferenceLines(
   ];
 }
 
-function unreadableBlock(botId: BotId, contextProjectId?: string): string {
+function unreadableBlock(
+  botId: BotId,
+  contextProjectId?: string,
+  modeLines: readonly string[] = [],
+): string {
   return [
     '<bot_identity>',
     `Your botId: ${quote(botId)}.`,
     'Your name, pins and the other Bots could not be read for this message.',
     ...projectReferenceLines([], null, contextProjectId ?? null),
+    ...modeLines,
     '</bot_identity>',
   ].join('\n');
 }
 
 export function buildBotIdentityTurnBlock(input: BotIdentityInput): string {
   const self = input.bots.find((record) => record.botId === input.botId);
-  if (!self) return unreadableBlock(input.botId, input.contextProjectId);
+  if (!self)
+    return unreadableBlock(
+      input.botId,
+      input.contextProjectId,
+      input.modeLines,
+    );
   const pins = self.pins.map((entry) => entry.projectId);
   const others = input.bots.filter((record) => record.botId !== input.botId);
+  const [selfName = self.name, ...selfAliases] = botNamesFor(self);
   const lines = [
     '<bot_identity>',
-    `You are ${quote(self.name)}, botId ${quote(self.botId)}.`,
+    `You are ${quote(selfName)}, botId ${quote(self.botId)}.`,
+    // CAN-10062: the renamed Orchestrator still answers to "Orchestrator".
+    ...selfAliases.map((alias) => `You are also called ${quote(alias)}.`),
   ];
   if (self.description !== null && self.description.length > 0) {
     lines.push(`Role description: ${quote(self.description)}`);
@@ -156,10 +178,15 @@ export function buildBotIdentityTurnBlock(input: BotIdentityInput): string {
   );
   if (others.length > 0) {
     lines.push('Other Bots:');
-    for (const other of others)
-      lines.push(`- ${quote(other.name)} (botId ${quote(other.botId)})`);
+    for (const other of others) {
+      const [name = other.name, ...aliases] = botNamesFor(other);
+      const also = aliases
+        .map((alias) => ` (also called ${quote(alias)})`)
+        .join('');
+      lines.push(`- ${quote(name)}${also} (botId ${quote(other.botId)})`);
+    }
   }
-  lines.push('</bot_identity>');
+  lines.push(...(input.modeLines ?? []), '</bot_identity>');
   return lines.join('\n');
 }
 
@@ -174,6 +201,10 @@ export interface BotTurnIdentityDependencies {
   isEnabled: () => boolean;
   readVisibleBots: () => Promise<readonly BotRecord[]>;
   readSavedProjects: () => Promise<readonly BotIdentityProject[] | null>;
+  /** The Bot modes rollout switch (CAN-10153). */
+  isModesEnabled: () => boolean;
+  /** The Bot's effective mode now, read fresh on every call. */
+  readEffectiveMode: (botId: BotId) => Promise<BotMode>;
 }
 
 function warn(message: string): void {
@@ -219,7 +250,38 @@ function hostDependencies(): BotTurnIdentityDependencies {
       return readVisibleBots();
     },
     readSavedProjects,
+    isModesEnabled: isBotModesEnabled,
+    readEffectiveMode: async (botId) => {
+      const [{ getEffectiveBotMode }, { getWorkspaceScopingContext }] =
+        await Promise.all([
+          import('./bot-mode'),
+          import('../lib/workspace-context-service'),
+        ]);
+      // The context selected now; without organization projects, Personal.
+      const context =
+        getWorkspaceScopingContext() ?? PERSONAL_WORKSPACE_CONTEXT;
+      return (await getEffectiveBotMode(botId, context)).mode;
+    },
   };
+}
+
+/**
+ * The mode lines for this turn (CAN-10153), or none: with the switch off, on
+ * an ambient Slack turn (its own read-only guidance decides), or when the
+ * mode cannot be resolved (the turn goes on as before Bot modes).
+ */
+async function turnModeLines(
+  botId: BotId,
+  ambientTurn: boolean,
+  dependencies: BotTurnIdentityDependencies,
+): Promise<readonly string[]> {
+  if (ambientTurn || !dependencies.isModesEnabled()) return [];
+  try {
+    return botModeBlockLines(await dependencies.readEffectiveMode(botId));
+  } catch {
+    warn("The Bot's mode could not be resolved for the identity block.");
+    return [];
+  }
 }
 
 /**
@@ -229,10 +291,17 @@ function hostDependencies(): BotTurnIdentityDependencies {
  */
 export async function resolveBotTurnIdentity(
   botId: BotId,
-  turn: { contextProjectId?: string } = {},
+  turn: { contextProjectId?: string; ambientTurn?: boolean } = {},
   dependencies: BotTurnIdentityDependencies = hostDependencies(),
 ): Promise<BotTurnIdentity | null> {
   if (!dependencies.isEnabled()) return null;
+  // Read at the start of every turn, so a mode changed between turns is in
+  // the next turn's block.
+  const modeLines = await turnModeLines(
+    botId,
+    turn.ambientTurn === true,
+    dependencies,
+  );
   let bots: readonly BotRecord[];
   try {
     bots = await dependencies.readVisibleBots();
@@ -240,7 +309,7 @@ export async function resolveBotTurnIdentity(
     warn('The Bot registry could not be read for the identity block.');
     return {
       systemPrompt: BOT_IDENTITY_SYSTEM_PROMPT,
-      turnBlock: unreadableBlock(botId, turn.contextProjectId),
+      turnBlock: unreadableBlock(botId, turn.contextProjectId, modeLines),
     };
   }
   let projects: readonly BotIdentityProject[] | null;
@@ -259,6 +328,7 @@ export async function resolveBotTurnIdentity(
       ...(turn.contextProjectId === undefined
         ? {}
         : { contextProjectId: turn.contextProjectId }),
+      ...(modeLines.length === 0 ? {} : { modeLines }),
     }),
   };
 }

@@ -1,89 +1,70 @@
 /**
- * Bot renderer: a focused window has its shown Bot's chats in view, so they
- * are read (CAN-8640). Focus itself reads them (`syncWindowState`); this hook
- * also reads the chats that arrive after the focus: a Bot the window switches
- * to, and a chat slice of the shown Bot that loads later, as a custom Bot's
- * do when its page opens. A chat left unread there would count every later
- * reply as already unread and raise no alert for it.
+ * The seen Bot chat is read (CAN-9868, `bot-chat-seen.ts`). The window state
+ * reads it when it changes (`syncWindowState`); this hook also reads it when
+ * the selection, the page's being on screen or the report changes, and when its
+ * chat slice loads or a hydration brings an unread later. A chat left unread
+ * there would count every later reply as already unread and raise no alert
+ * for it (CAN-8640). In the main renderer it clears the mirror in memory, so
+ * a Bot row's unread dot drops at once (CAN-8950).
  */
 import { useEffect } from 'react';
-import { useActiveBotProjectId } from '@/lib/bots/active-bot';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
-  markMirroredCustomBotReadIfFocused,
-  markShownBotReadIfFocused,
-} from '@/stores/appAdvisorStore';
-import {
-  useChatSidebarStore,
-  type ChatSidebarState,
-} from '@/stores/chatSidebarStore';
+  seenBotChat,
+  setBotRendererShownEntrySource,
+  type SeenBotChat,
+} from '@/lib/bots/bot-chat-seen';
+import { markSeenBotChatRead } from '@/stores/appAdvisorStore';
+import { useChatSidebarStore } from '@/stores/chatSidebarStore';
+import { useCurrentUiStateStore } from '@/stores/currentUiStateStore';
 import { useNavigationStore } from '@/stores/navigationStore';
+import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
+import { readShownCustomBotId } from '@/lib/bots/bot-workspace';
 
-/**
- * How many chat slices of `botProjectId` this renderer has loaded. Read from
- * the sidebar store's worktree keys, which mirror `worktreeChats` but publish
- * only when a sidebar field changes, not on every streamed chat commit.
- */
-function loadedSliceCount(
-  worktrees: Readonly<Record<string, unknown>>,
-  botProjectId: string,
-): number {
-  const prefix = `${botProjectId}/`;
-  let count = 0;
-  for (const key in worktrees) {
-    if (key.startsWith(prefix)) count += 1;
-  }
-  return count;
+/** The reported Bot and entry as one string, so a report re-renders only on them. */
+function readShownWorkEntry(slice: unknown): string {
+  if (typeof slice !== 'object' || slice === null) return '';
+  const entry: unknown = Reflect.get(slice, 'shownWorkEntryId');
+  return `${readShownCustomBotId(slice) ?? ''}/${typeof entry === 'string' ? entry : ''}`;
 }
 
-/** Whether any loaded chat slice of `botProjectId` has an unread tab. */
-function hasUnreadSlice(
-  worktrees: ChatSidebarState['worktrees'],
-  botProjectId: string,
-): boolean {
-  const prefix = `${botProjectId}/`;
-  for (const [key, worktree] of Object.entries(worktrees)) {
-    if (!key.startsWith(prefix)) continue;
-    if (worktree.tabs.some((tab) => tab.unread === true)) return true;
-  }
-  return false;
+// The Bot renderer's selection, read when a decision is made.
+setBotRendererShownEntrySource(() => {
+  const { scopedWorkspaceId, activeWorkEntryId } =
+    useStandaloneChatStore.getState();
+  return scopedWorkspaceId !== null &&
+    activeWorkEntryId !== null &&
+    isBotProjectId(scopedWorkspaceId)
+    ? { projectId: scopedWorkspaceId, worktreeId: activeWorkEntryId }
+    : null;
+});
+
+/** The seen Bot chat, re-rendering when any input of the rule changes. */
+function useSeenBotChat(): SeenBotChat | null {
+  // Subscribed for their changes; the rule reads them itself.
+  useNavigationStore((state) => state.appAdvisorOpen);
+  useNavigationStore((state) => state.appAdvisorOnScreen);
+  useStandaloneChatStore((state) => state.activeWorkEntryId);
+  useStandaloneChatStore((state) => state.scopedWorkspaceId);
+  useCurrentUiStateStore((state) =>
+    readShownWorkEntry(state.slices['appAdvisor.window']),
+  );
+  return seenBotChat();
 }
 
-export function useShownBotReadWhileFocused(): void {
-  const shownBot = useActiveBotProjectId();
-  const focused = useNavigationStore(
-    (state) => state.appAdvisorOpen && state.appAdvisorFocused,
-  );
-  const loadedSlices = useChatSidebarStore((state) =>
-    loadedSliceCount(state.worktrees, shownBot),
-  );
-  useEffect(() => {
-    if (focused) markShownBotReadIfFocused();
-  }, [focused, shownBot, loadedSlices]);
-}
-
-/**
- * Main renderer: reads the mirror's chats of the custom Bot the Bot renderer
- * shows while that window is focused, when the Bot or its focus changes and
- * when a slice of it loads later, so its sidebar row's unread dot clears as
- * the Orchestrator's does (CAN-8950). `null` while no custom Bot shows.
- */
-export function useMirroredShownCustomBotRead(
-  botProjectId: string | null,
-): void {
-  const focused = useNavigationStore(
-    (state) => state.appAdvisorOpen && state.appAdvisorFocused,
-  );
-  const loadedSlices = useChatSidebarStore((state) =>
-    botProjectId === null ? 0 : loadedSliceCount(state.worktrees, botProjectId),
+export function useSeenBotChatRead(): void {
+  const seen = useSeenBotChat();
+  const key = seen === null ? null : `${seen.projectId}/${seen.worktreeId}`;
+  const loaded = useChatSidebarStore((state) =>
+    key === null ? false : key in state.worktrees,
   );
   // A hydration that lands after the slice exists can still bring an unread.
   const anyUnread = useChatSidebarStore(
     (state) =>
-      botProjectId !== null && hasUnreadSlice(state.worktrees, botProjectId),
+      key !== null &&
+      (state.worktrees[key]?.tabs.some((tab) => tab.unread === true) ?? false),
   );
   useEffect(() => {
-    if (focused && botProjectId !== null) {
-      markMirroredCustomBotReadIfFocused(botProjectId);
-    }
-  }, [focused, botProjectId, loadedSlices, anyUnread]);
+    if (key !== null) markSeenBotChatRead();
+  }, [key, loaded, anyUnread]);
 }

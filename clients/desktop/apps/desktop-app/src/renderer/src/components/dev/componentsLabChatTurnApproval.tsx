@@ -194,6 +194,55 @@ const REQUESTS: readonly {
     },
   },
   {
+    label: 'Create a schedule',
+    request: {
+      requestId: 'app-action-schedule',
+      title: 'Create schedule “Audit Bot daily audit (deep on Mondays)”?',
+      description: 'Audit Bot runs every weekday at 09:00.',
+      details: {
+        kind: 'tool',
+        toolName: 'automation.create',
+        inputSummary:
+          '{"name":"Audit Bot daily audit (deep on Mondays)","schedule":{"kind":"cron","expression":"0 9 * * 1-5","timezone":"local"},"action":{"type":"app_advisor_prompt","botId":"bot_01m9gxkrm45etjmyjcqrqgswfd","workEntryId":"home","prompt":"Run the daily audit (deep on Mondays)"}}',
+        presentation: 'app-action',
+        facts: [
+          { label: 'When', value: 'Every weekday at 09:00, your time' },
+          { label: 'Runs', value: 'Audit Bot' },
+          { label: 'Message', value: 'Run the daily audit (deep on Mondays)' },
+        ],
+      },
+    },
+  },
+  {
+    label: 'Turn off a schedule',
+    request: {
+      requestId: 'app-action-schedule-off',
+      title: 'Turn off schedule “Weekly digest”?',
+      description: 'It stops running until you turn it back on.',
+      details: {
+        kind: 'tool',
+        toolName: 'automation.disable',
+        inputSummary: '{"id":"sched_8f2a","current":{"name":"Weekly digest"}}',
+        presentation: 'app-action',
+      },
+    },
+  },
+  {
+    label: "Bot's own routine: offers Always allow Bot changes",
+    request: {
+      requestId: 'bot-routine',
+      title: 'Create schedule “Morning digest”?',
+      description: 'Release Bot runs every day at 9:00 AM.',
+      details: {
+        kind: 'tool',
+        toolName: 'automation.create',
+        inputSummary: '{"name":"Morning digest"}',
+        presentation: 'app-action',
+      },
+      offersBotAlwaysAllow: true,
+    },
+  },
+  {
     label: 'Other tool',
     request: {
       requestId: 'tool',
@@ -256,6 +305,7 @@ export function ToolApprovalCardSpecimen(): JSX.Element {
                 pending={request}
                 onRespond={respond}
                 ruleScopes
+                botAlwaysAllow
                 denyReason
                 denyAndStop
               />

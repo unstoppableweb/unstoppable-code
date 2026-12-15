@@ -39,6 +39,7 @@ export const ANNOTATION_ERROR_REASONS = [
   'DAMAGED_STATE',
   'OUTCOME_UNKNOWN',
   'DAEMON_OWNED',
+  'HOST_FILE',
 ] as const;
 export type AnnotationErrorReason = (typeof ANNOTATION_ERROR_REASONS)[number];
 
@@ -62,6 +63,12 @@ export const ANNOTATION_ERROR_CODES = {
    * it, so nothing was written (CAN-4735). No build sends it before the flip.
    */
   DAEMON_OWNED: 'core.annotation.daemonOwned',
+  /**
+   * The daemon owns this scope's annotation store, and the write names a file
+   * outside the project's folders, which only the issuing host resolves; so
+   * nothing was written (CAN-9927). Retired when such files can be changed.
+   */
+  HOST_FILE: 'core.annotation.hostFile',
 } as const satisfies Record<AnnotationErrorReason, string>;
 
 export const AnnotationOperationErrorDetailsSchema = z.strictObject({
@@ -84,6 +91,7 @@ export const AnnotationOperationErrorSchema = CanopyErrorPayloadSchema.extend({
       ANNOTATION_ERROR_CODES.DAMAGED_STATE,
       ANNOTATION_ERROR_CODES.OUTCOME_UNKNOWN,
       ANNOTATION_ERROR_CODES.DAEMON_OWNED,
+      ANNOTATION_ERROR_CODES.HOST_FILE,
     ])
     .optional(),
   details: AnnotationOperationErrorDetailsSchema.optional(),

@@ -9,6 +9,7 @@ import {
   startRemotePairingTelemetry,
 } from '../lib/desktop-telemetry';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
@@ -31,6 +32,7 @@ import {
   DeviceRelayTokenResponseSchema,
   isDeviceId,
   type DevicePlatform,
+  type DeviceRelayTokenRequest,
 } from '@canopy/protocol/device-relay';
 import { isGuestAccount } from '@canopy/desktop-shared/lib/guest-account';
 import type { RemoteSurface } from '@canopy/desktop-shared/remote-control/surfaces';
@@ -86,7 +88,7 @@ import {
   notifyRemoteUpdatePolicyChanged,
   setRemoteUpdatePolicy,
 } from './remote-update-policy';
-import { setInterfaceToolAudienceResolver } from '../agents/interface-tool-binding';
+import { setInterfaceToolAudienceResolver } from '@canopy/desktop-shared/node/agent/interface-tool-binding';
 import {
   requestDeviceRelayToken,
   type CanopyCloudCredentialContext,
@@ -210,6 +212,7 @@ import {
 import {
   RemoteControlService,
   type RemoteInventorySyncChange,
+  type RemoteLiveShareHosting,
   type RemoteRelay,
   type RemoteRelayFactoryOptions,
 } from './remote-control-service';
@@ -218,6 +221,11 @@ import {
   REMOTE_FILE_OPEN_TOO_LARGE_MESSAGE,
 } from './remote-protocol';
 import { RelayClient } from './transport/relay-client';
+import {
+  ensureBotRegistryLoaded,
+  orchestratorCustomName,
+  remoteChatBotIdentity,
+} from '../project-discovery/bots/registry';
 
 function devicePlatform(): DevicePlatform {
   return hostPlatformOperatingSystem();
@@ -284,6 +292,23 @@ async function fetchRelayToken(
   // reach the relay origin this server handed out. A no-op in other builds;
   // a rejected address throws before the token is used.
   noteRelayEgressOrigin(parsed.relayUrl, caller);
+  return parsed;
+}
+
+/**
+ * Mints a live-share viewer token for one grant (CAN-10120): this desktop's
+ * device, `liveShare: { grantId }`. The caller checks the minted claims
+ * before connecting; a web that predates live share mints an ordinary one.
+ */
+export async function fetchLiveShareRelayToken(
+  deviceId: string,
+  grantId: string,
+): Promise<ReturnType<typeof DeviceRelayTokenResponseSchema.parse>> {
+  const request: DeviceRelayTokenRequest = { deviceId, liveShare: { grantId } };
+  const parsed = DeviceRelayTokenResponseSchema.parse(
+    await requestDeviceRelayToken(JSON.stringify(request)),
+  );
+  noteRelayEgressOrigin(parsed.relayUrl, 'relay-client');
   return parsed;
 }
 
@@ -421,6 +446,8 @@ export function getRemoteControlRuntime(): RemoteControlRuntime | null {
  * turns it on or pairs a computer.
  */
 export function initializeRemoteControl(options: {
+  /** Live share hosting over the same relay (CAN-10120). */
+  liveShare?: RemoteLiveShareHosting;
   getMainWindow: () => BrowserWindow | null;
   /** Shows the main window, recreating it when it was closed. */
   showMainWindow: () => void;
@@ -542,6 +569,7 @@ export function initializeRemoteControl(options: {
   const oneWindowPolicy = createOneWindowSessionPolicy(version);
 
   service = new RemoteControlService({
+    ...(options.liveShare && { liveShare: options.liveShare }),
     recordPairing: startRemotePairingTelemetry,
     recordTelemetry: recordRemoteControlTelemetry,
     store,
@@ -549,6 +577,7 @@ export function initializeRemoteControl(options: {
       new RelayClient({
         fetchToken: relayOptions.fetchToken,
         deviceInfo: relayOptions.deviceInfo,
+        features: relayOptions.features,
         onStatusChange: relayOptions.onStatusChange,
         onPeersChange: (): void => relayOptions.onPeersChange(),
         onDiagnostic: relayOptions.onDiagnostic,
@@ -568,6 +597,17 @@ export function initializeRemoteControl(options: {
     recordDiagnostic: recordRemoteControlDiagnostic,
     signedInAccount,
     deviceName,
+    orchestratorName: {
+      read: orchestratorCustomName,
+      refresh: (): void => void ensureBotRegistryLoaded(),
+    },
+    chatBotIdentity: remoteChatBotIdentity,
+    // The same Primary a phone's send into it is admitted to (BOTS-20).
+    orchestratorPrimaryChatId: async (): Promise<string | null> => {
+      const { readPersonSendPrimaryChatId } =
+        await import('../bots/bot-chat-scope');
+      return readPersonSendPrimaryChatId(APP_ADVISOR_BOT_ID);
+    },
     platform: devicePlatform(),
     onRemoteUpdatesAllowedChange: notifyRemoteUpdatePolicyChanged,
     webPreview: {
@@ -622,6 +662,7 @@ export function initializeRemoteControl(options: {
       readsSendRefusal,
       holdOwner,
       fullControl,
+      controllerKind,
     ): Promise<HostBridge> => {
       // The first session's projections already know which providers this
       // computer can't run (CAN-6718). Waits only for the pinned-runtime
@@ -638,6 +679,7 @@ export function initializeRemoteControl(options: {
         readsSendRefusal,
         holdOwner,
         fullControl,
+        controllerKind,
       });
     },
     releaseRemoteHolds: async (holdOwner): Promise<void> => {

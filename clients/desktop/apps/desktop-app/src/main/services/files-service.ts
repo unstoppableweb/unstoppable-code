@@ -19,7 +19,6 @@ import type {
   RemoteControlFileSavePayload,
   RemoteControlFileSnapshotPayload,
 } from '@canopy/desktop-shared/types';
-import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
 import {
   getFileBrowserRoots,
   type FileBrowserRoot,
@@ -31,7 +30,6 @@ import {
 import {
   buildFileIndexResult,
   listDirectory as listFilesystemDirectory,
-  type FileSystemReadBoundary,
 } from '../lib/file-system-listing';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { validateId, validateOptionalRepoId } from '../lib/validation';
@@ -44,12 +42,7 @@ import {
   secretViewFileHoldsSecrets,
   SecretViewUnavailableError,
 } from '../agent-secrets/view-redaction';
-import {
-  readSharedContainerViewerFile,
-  resolveSharedContainerViewerFileForRead,
-} from '../shared-containers/read/viewer-root';
-import { getSharedContainerReader } from '../shared-containers/read/reader';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   decodeTranscriptLink,
   resolveFilesystemLink,
@@ -57,23 +50,6 @@ import {
 
 const MAX_PREVIEW_BYTES = 256 * 1024;
 const MAX_SAVE_BYTES = 5 * 1024 * 1024;
-
-/** The sealed-replica no-follow reads for a shared-container viewer root. */
-export function readBoundaryForRoot(
-  root: FileBrowserRoot,
-): FileSystemReadBoundary | undefined {
-  if (!root.readBoundaryRoot) return undefined;
-  const store = getSharedContainerReader().store;
-  const revisionRoot = root.readBoundaryRoot;
-  return {
-    assertDirectory: (_listingRoot, target) =>
-      store.assertRealDirectoryForRead(revisionRoot, target),
-    readDirectory: (_listingRoot, target) =>
-      store.readDirectoryForRead(revisionRoot, target),
-    lstatEntry: (_listingRoot, target) =>
-      store.lstatEntryForRead(revisionRoot, target),
-  };
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -91,9 +67,9 @@ function isPathInsideRoot(pathValue: string, rootPath: string): boolean {
 
 /**
  * Resolve an agent transcript link without exposing an unbounded file path.
- * The Portal keeps this direct path (CAN-5038 records it); outside the
- * sealed viewer it calls the `worker.filesystem.link.resolve` engine as a
- * library, in `transcript` mode, and answers every link failure as `null`.
+ * The Portal keeps this direct path (CAN-5038 records it); it calls the
+ * `worker.filesystem.link.resolve` engine as a library, in `transcript`
+ * mode, and answers every link failure as `null`.
  */
 export async function resolveRemoteControlFileLink(
   request: RemoteControlFileLinkResolvePayload,
@@ -106,36 +82,6 @@ export async function resolveRemoteControlFileLink(
     request.projectId,
     request.worktreeId,
   );
-
-  if (request.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
-    const matches: RemoteControlFileLinkResolution[] = [];
-    for (const root of roots) {
-      if (link.absolute && !isPathInsideRoot(link.path, root.absolutePath)) {
-        continue;
-      }
-      const candidatePath = link.absolute
-        ? link.path
-        : join(root.absolutePath, ...link.path.split('/'));
-      try {
-        const resolved = await resolveSharedContainerViewerFileForRead(
-          request.worktreeId,
-          candidatePath,
-        );
-        const info = await getSharedContainerReader().store.lstatEntryForRead(
-          resolved.root.revisionRoot,
-          resolved.target,
-        );
-        if (!info.isFile() || info.isSymbolicLink()) continue;
-        matches.push({
-          fileRootLocalId: resolved.root.repoId,
-          relativePath: resolved.relativePath,
-        });
-      } catch {
-        // Continue looking for one unambiguous declared replica path.
-      }
-    }
-    return matches.length === 1 ? matches[0] : null;
-  }
 
   try {
     const { result } = await resolveFilesystemLink({
@@ -522,14 +468,12 @@ async function walkFileIndexes(
   return {
     repos: await Promise.all(
       roots.map(async (root) => {
-        const readBoundary = readBoundaryForRoot(root);
         const index = await buildFileIndexResult(
           root.absolutePath,
           {
             gitAware: root.gitAware,
             globMatcher,
             excludedDescendantRoots: root.excludedDescendantRoots,
-            ...(readBoundary ? { readBoundary } : {}),
           },
           maxEntriesPerRoot,
         );
@@ -557,7 +501,6 @@ export async function listDirectory(
   const relativeDir = normalizeRelativePath(request.relativeDir);
   const preferences = await readPreferencesFile();
   const globMatcher = buildFileGlobMatcher(preferences.fileIndexing);
-  const readBoundary = readBoundaryForRoot(root);
   const entries = await listFilesystemDirectory(
     root.absolutePath,
     relativeDir,
@@ -565,7 +508,6 @@ export async function listDirectory(
       gitAware: root.gitAware,
       globMatcher,
       excludedDescendantRoots: root.excludedDescendantRoots,
-      ...(readBoundary ? { readBoundary } : {}),
     },
   );
   return {
@@ -604,12 +546,10 @@ export async function listFileTreeDirectory(
   const relativeDir = normalizeRelativePath(request.relativeDir);
   const preferences = await readPreferencesFile();
   const globMatcher = buildFileGlobMatcher(preferences.fileIndexing);
-  const readBoundary = readBoundaryForRoot(root);
   const ignore = { unknown: false };
   const entries = await listFilesystemDirectory(root, relativeDir, {
     gitAware: root.gitAware,
     globMatcher,
-    ...(readBoundary ? { readBoundary } : {}),
     ...(signal && { signal }),
     onIgnoreStateUnknown: () => {
       ignore.unknown = true;
@@ -641,45 +581,6 @@ async function remoteControlSafeText(
 export async function readRemoteControlFilePreview(
   request: RemoteControlFileReadPayload,
 ): Promise<RemoteControlFilePreview> {
-  if (request.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
-    const root = await resolveRoot(
-      request.projectId,
-      request.worktreeId,
-      request.fileRootLocalId,
-      request.repoId,
-    );
-    const relativePath = normalizeRelativePath(request.relativePath);
-    rejectUnsupportedText(relativePath);
-    const opened = await readSharedContainerViewerFile(
-      request.worktreeId,
-      join(root.absolutePath, ...relativePath.split('/')),
-    );
-    const slice = opened.bytes.subarray(0, MAX_PREVIEW_BYTES);
-    if (slice.includes(0)) {
-      throw new RemoteControlServiceError(
-        'invalid_target',
-        'Binary files cannot be read.',
-      );
-    }
-    // A shared folder's file reads redacted like a local one.
-    const content = await remoteControlSafeText(
-      slice.toString('utf8'),
-      opened.sizeBytes > MAX_PREVIEW_BYTES,
-      join(root.absolutePath, ...relativePath.split('/')),
-    );
-    return {
-      workspaceLocalId: request.projectId,
-      worktreeLocalId: request.worktreeId,
-      fileRootLocalId: root.repoId,
-      path: relativePath,
-      content,
-      language: languageForPath(relativePath),
-      size: opened.sizeBytes,
-      version: `${opened.sizeBytes}:${Math.round(opened.modifiedAtMs)}`,
-      truncated: opened.sizeBytes > MAX_PREVIEW_BYTES,
-      modifiedAt: new Date(opened.modifiedAtMs).toISOString(),
-    };
-  }
   const { root, rootReal, relativePath, joinedAbsolutePath } =
     await resolveRemoteControlFileTarget(request);
   rejectUnsupportedText(relativePath);

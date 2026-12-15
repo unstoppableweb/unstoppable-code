@@ -16,7 +16,7 @@ import {
   removeAbsentWorktreeRegistrations,
   hasWorktreeRegistration,
 } from './worktree-registration-removal';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { isAbsolute, relative } from 'node:path';
 import type {
   WorkspaceConfigFile,
   WorkspaceReadinessIssue,
@@ -36,160 +36,43 @@ import {
 import { resolveProjectReferenceRepoPath } from './project-reference-repo';
 import { resolveWorkspaceReferenceRepoPath } from './workspace-reference-repo';
 import { canonicalizePossiblyMissingPath } from './worktree-registration-removal';
-import { memberCheckoutSweep } from '@canopy/core-runtime/node/workspace/member-checkouts';
+import {
+  inspectWorktreeCreationRecoveryWith,
+  type CreationRecoveryInspectPorts,
+} from '@canopy/core-runtime/node/worktree/creation-recovery-inspect';
 
-function issue(
-  recovery: NonNullable<WorkspaceReadinessIssue['recovery']>,
-): WorkspaceReadinessIssue {
-  return {
-    code: 'recovery-required',
-    title: 'Recover interrupted worktree creation',
-    message:
-      recovery.phase === 'reserved'
-        ? `${recovery.branchName}: ${recovery.checkoutPath}. Creation stopped before Git ran, so this checkout may not exist. Review this path before creating another worktree. Any files there have been kept.`
-        : `${recovery.branchName}: ${recovery.checkoutPath}. Review this checkout before creating another worktree. Its files and Git registration have been kept.`,
-    repoName: recovery.repositoryPath,
-    // This issue reports evidence only; recovery requires an explicit decision.
-    fixPrompt: null,
-    recovery,
-  };
-}
+// Tests swap these two after load, so they call through; the rest bind
+// directly at load, so a later jest.spyOn on them never reaches the
+// inspection: replace them with jest.mock before this module loads.
+const inspectPorts: CreationRecoveryInspectPorts<WorktreeData> = {
+  readWorktrees: (workspaceId) =>
+    readWorkspaceWorktreesDetailed(workspaceId, {
+      persistRemovalCleanup: false,
+    }),
+  worktreeDir: (workspaceId, worktreeId) =>
+    getWorktreeDir(workspaceId, worktreeId),
+  rootRepoDir: getWorkspaceWorktreeRootRepoDir,
+  repoDir: getWorkspaceWorktreeRepoDir,
+  worktreesRootDir: getWorkspaceWorktreesRootDir,
+  projectReferenceRepoPath: resolveProjectReferenceRepoPath,
+  workspaceReferenceRepoPath: resolveWorkspaceReferenceRepoPath,
+  canonicalizePossiblyMissingPath,
+  listRegisteredWorktreePaths,
+  listCheckedOutBranches,
+};
 
 /** Read-only D3/B4 diagnostics. Never adopts, resumes or removes a checkout. */
-export async function inspectWorktreeCreationRecovery(
+export function inspectWorktreeCreationRecovery(
   workspaceId: string,
   config: WorkspaceConfigFile,
   rows?: readonly WorktreeData[],
 ): Promise<WorkspaceReadinessIssue[]> {
-  if (config.type === 'cowork') return [];
-  let registryComplete = true;
-  if (!rows) {
-    const read = await readWorkspaceWorktreesDetailed(workspaceId, {
-      persistRemovalCleanup: false,
-    });
-    // Partial rows still contain authoritative recovery metadata. They only
-    // cannot prove that an unlisted checkout is orphaned.
-    registryComplete = read.authority === 'ok' || read.authority === 'absent';
-    rows = read.worktrees;
-  }
-  const issues = rows.flatMap((row) =>
-    row.creation?.state === 'recovery-required'
-      ? (row.creation.checkouts.length
-          ? row.creation.checkouts
-          : [
-              {
-                repositoryPath:
-                  config.sourceRepoPath ??
-                  getWorkspaceWorktreeRootRepoDir(workspaceId, row.uuid),
-                checkoutPath: getWorkspaceWorktreeRootRepoDir(
-                  workspaceId,
-                  row.uuid,
-                ),
-              },
-            ]
-        ).map((checkout) =>
-          issue({
-            workspaceId,
-            worktreeId: row.uuid,
-            operationId: row.creation?.operationId,
-            phase: row.creation?.phase ?? 'reserved',
-            branchName: row.branchName,
-            ...checkout,
-          }),
-        )
-      : [],
+  return inspectWorktreeCreationRecoveryWith(
+    inspectPorts,
+    workspaceId,
+    config,
+    rows,
   );
-  if (!registryComplete) return issues;
-  const canonicalPaths = new Map<string, Promise<string | null>>();
-  function canonicalPath(path: string): Promise<string | null> {
-    const absolute = resolve(path);
-    let result = canonicalPaths.get(absolute);
-    if (!result) {
-      result = canonicalizePossiblyMissingPath(absolute).catch(() => null);
-      canonicalPaths.set(absolute, result);
-    }
-    return result;
-  }
-  const repositories =
-    config.type === 'single-repo'
-      ? config.repoPath
-        ? [await resolveProjectReferenceRepoPath(config.repoPath)]
-        : []
-      : [
-          ...(config.sourceRepoPath
-            ? [await resolveWorkspaceReferenceRepoPath(config.sourceRepoPath)]
-            : []),
-          ...config.repos.map((repo) => repo.repoPath),
-        ];
-  const ownedPaths = new Set(
-    await Promise.all(
-      rows
-        .flatMap((row) => [
-          getWorktreeDir(workspaceId, row.uuid),
-          getWorkspaceWorktreeRootRepoDir(workspaceId, row.uuid),
-          // Creation only checks out the selected child repositories; a missing
-          // scope means every configured repository, and [] is root-only. A
-          // shared repository's checkout may sit at its owner's or a member's folder.
-          ...memberCheckoutSweep(
-            config.repos,
-            row.includedRepoIds ?? config.repos.map((repo) => repo.id),
-          ).map((repo) =>
-            getWorkspaceWorktreeRepoDir(workspaceId, row.uuid, repo.id),
-          ),
-          ...(row.creation?.checkouts.map(
-            (checkout) => checkout.checkoutPath,
-          ) ?? []),
-        ])
-        .map(canonicalPath),
-    ),
-  );
-  const root = await canonicalPath(getWorkspaceWorktreesRootDir(workspaceId));
-  // Unresolved ownership cannot prove an orphan. Missing paths still resolve
-  // through their existing ancestors, including macOS /var aliases.
-  if (root === null || ownedPaths.has(null)) return issues;
-  for (const repositoryPath of Array.from(new Set(repositories))) {
-    // An unreadable repository cannot prove a checkout is orphaned. Keep the
-    // persisted diagnostics and continue scanning the other repositories.
-    const listing = await Promise.all([
-      listRegisteredWorktreePaths(repositoryPath),
-      listCheckedOutBranches(repositoryPath),
-    ]).catch(() => null);
-    if (!listing) continue;
-    const [registered, branches] = listing;
-    const branchByPath = new Map(
-      await Promise.all(
-        Array.from(
-          branches,
-          async ([branch, path]) =>
-            [await canonicalPath(path), branch] as const,
-        ),
-      ),
-    );
-    for (const checkoutPath of Array.from(registered)) {
-      const canonicalCheckout = await canonicalPath(checkoutPath);
-      if (canonicalCheckout === null) continue;
-      const child = relative(root, canonicalCheckout);
-      if (
-        !child ||
-        child === '..' ||
-        child.startsWith('../') ||
-        child.startsWith('..\\') ||
-        isAbsolute(child) ||
-        ownedPaths.has(canonicalCheckout)
-      )
-        continue;
-      issues.push(
-        issue({
-          workspaceId,
-          phase: 'orphan-checkout',
-          repositoryPath,
-          checkoutPath,
-          branchName: branchByPath.get(canonicalCheckout) ?? 'HEAD',
-        }),
-      );
-    }
-  }
-  return issues;
 }
 
 /** Startup only repairs an unlisted, absent checkout; it never removes files or branches. */

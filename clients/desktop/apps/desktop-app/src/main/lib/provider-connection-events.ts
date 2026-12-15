@@ -1,3 +1,5 @@
+import { classifyConnectionFailure as classifyProviderConnectionFailure } from '@canopy/core-runtime/node/ollama/model-entries';
+
 /** Content-free observations shared by the existing provider lifecycles. */
 export const CONNECTION_PROVIDERS = [
   'claude',
@@ -104,51 +106,14 @@ export function recordProviderConnectionFailure(
   });
 }
 
-export function classifyConnectionFailure(
+/**
+ * One classification for every provider; the core daemon's Ollama service
+ * records its failures with it too (CAN-9909 P1).
+ */
+export const classifyConnectionFailure: (
   error: unknown,
   signal?: AbortSignal,
-): ConnectionFailureReason {
-  const value: unknown = signal?.aborted ? signal.reason : error;
-  const name: unknown =
-    typeof value === 'object' && value !== null && 'name' in value
-      ? value.name
-      : undefined;
-  const code: unknown =
-    typeof value === 'object' && value !== null && 'code' in value
-      ? value.code
-      : undefined;
-  if (name === 'TimeoutError' || code === 'ETIMEDOUT') return 'timeout';
-  if (signal?.aborted || name === 'AbortError') return 'cancelled';
-  if (name === 'SignInWorkerUnavailableError') return 'runtime_unavailable';
-  if (code === 'ENOENT') return 'runtime_unavailable';
-  if (code === 'EACCES' || code === 'EPERM' || code === 'ENOSPC')
-    return 'storage';
-  if (code === 'ECONNREFUSED' || code === 'ECONNRESET' || code === 'ENOTFOUND')
-    return 'network';
-  // Provider adapters often wrap typed failures in their bounded user copy.
-  // Only the category leaves this process, never the original message.
-  const message = error instanceof Error ? error.message : '';
-  if (/timed? out|expired/i.test(message)) return 'timeout';
-  if (/cancelled|canceled|aborted/i.test(message)) return 'cancelled';
-  if (/store|storage|credential.*sav/i.test(message)) return 'storage';
-  if (
-    /network|check your connection|reach the|fetch failed|couldn't connect/i.test(
-      message,
-    )
-  )
-    return 'network';
-  if (/runtime|install|download|unavailable|not supported/i.test(message))
-    return 'runtime_unavailable';
-  // `log.in` too: the copy says "Log in" since 2026-12-02, and the category
-  // must not move with the wording.
-  if (
-    /sign.in|log.?in|authenticat|declined|access|credential|401|403/i.test(
-      message,
-    )
-  )
-    return 'authentication';
-  return 'other';
-}
+) => ConnectionFailureReason = classifyProviderConnectionFailure;
 
 /** Only failures are automatic; the producer confirms success after commit. */
 export async function withProviderConnectionAttempt<T>(

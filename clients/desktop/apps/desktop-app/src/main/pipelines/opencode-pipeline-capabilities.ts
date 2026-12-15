@@ -20,11 +20,11 @@ import {
   type McpHttpProxyServiceForResolver,
 } from '../plugins/plugin-resolver';
 import { getMcpHttpProxyService } from '../mcp/http-proxy-service';
+import { buildOpenCodeMcpServers } from '@canopy/desktop-shared/node/opencode/mcp-servers';
 import {
-  buildOpenCodeMcpServers,
   openOpenCodeMcpRoutes,
-} from '../opencode/mcp-servers';
-import { snapshotOpenCodeMcpTools } from '../opencode/capability-snapshot';
+  snapshotOpenCodeMcpTools,
+} from '@canopy/core-runtime/node/agent/providers/opencode';
 import { validateOpenCodeMcpSchema } from '../opencode/schema-validation';
 import {
   openPipelineLedgerOpenCodeTools,

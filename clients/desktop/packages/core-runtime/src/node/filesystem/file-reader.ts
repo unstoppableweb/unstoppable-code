@@ -271,6 +271,26 @@ async function readContentPart(
 }
 
 /**
+ * The path a root identity and a path inside it name, spelled under the root:
+ * a safe root-relative path, then the root by id, then the join. Lexical
+ * only; callers check real-path containment before reading.
+ */
+export function resolveFilesystemRootRelativePath(
+  roots: readonly Pick<FilesystemRoot, 'id' | 'absolutePath'>[],
+  fileRootId: string,
+  relativePath: string,
+): string {
+  if (
+    !isSafeFilesystemRelativePath(relativePath) ||
+    relativePath.includes('\0')
+  )
+    throw filesystemFileReadError('outsideRoots');
+  const root = roots.find((entry) => entry.id === fileRootId);
+  if (!root) throw filesystemFileReadError('notFound');
+  return join(root.absolutePath, ...relativePath.split('/'));
+}
+
+/**
  * Reads one contained regular file as `worker.filesystem.file.read`
  * specifies: classification by the resolved name, bounded content, size,
  * truncation, timestamp and version.
@@ -280,20 +300,14 @@ export async function readFilesystemFile(
 ): Promise<FilesystemFileRead> {
   const io = input.io ?? NODE_IO;
   const { relativePath, maxBytes } = input;
-  if (
-    !isSafeFilesystemRelativePath(relativePath) ||
-    relativePath.includes('\0')
-  )
-    throw filesystemFileReadError('outsideRoots');
-  const root = input.roots.find((entry) => entry.id === input.fileRootId);
-  if (!root) throw filesystemFileReadError('notFound');
+  const candidate = resolveFilesystemRootRelativePath(
+    input.roots,
+    input.fileRootId,
+    relativePath,
+  );
   let opened: Awaited<ReturnType<typeof openContainedRegularFile>>;
   try {
-    opened = await openContainedRegularFile(
-      join(root.absolutePath, ...relativePath.split('/')),
-      input.roots,
-      io,
-    );
+    opened = await openContainedRegularFile(candidate, input.roots, io);
   } catch (error) {
     throw readFailure(error);
   }

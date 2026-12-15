@@ -1,4 +1,8 @@
 import type { ScheduleTriggerStop } from '@canopy/desktop-shared/lib/schedule-run-event';
+import { SCHEDULE_TRIGGER_REQUIRED_MESSAGE } from '@canopy/pipeline-interop/schedule-run-event';
+
+/** No schedule runs a definition with neither trigger (CAN-8150). */
+export { SCHEDULE_TRIGGER_REQUIRED_MESSAGE };
 
 /**
  * Why a schedule won't run a definition whose only trigger is `workflow`, or
@@ -24,9 +28,6 @@ export const SCHEDULED_WORKFLOW_REFUSAL_CODE = 'schedule_refused';
  */
 export const SCHEDULE_DISPATCH_REQUIRED_MESSAGE =
   "This workflow has no Manual trigger, which an agent's schedules and runs need.";
-/** No schedule runs a definition with neither trigger (CAN-8150). */
-export const SCHEDULE_TRIGGER_REQUIRED_MESSAGE =
-  "This workflow has no Manual or Workflow trigger, so it can't run on a schedule.";
 
 /** The refusal for a `scheduleTriggerStop` answer (CAN-8150). */
 export function scheduleTriggerStopMessage(stop: ScheduleTriggerStop): string {

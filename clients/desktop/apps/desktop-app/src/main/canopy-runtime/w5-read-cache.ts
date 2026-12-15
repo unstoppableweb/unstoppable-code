@@ -496,6 +496,17 @@ export function revokeDesktopW5ReadCache(): void {
 }
 
 /**
+ * A daemon-decided save main sent (CAN-9912): stops serving those files at
+ * once and schedules their refill, so a read after the IPC answer never sees
+ * the image from before it. Never creates a cache just to mark it.
+ */
+export function markDesktopW5ReadCacheDirty(
+  files: readonly W5CaptureFile[],
+): void {
+  instance?.markDirty(files);
+}
+
+/**
  * The process's cache; created on first use, never captures until activated.
  * Creating it makes it the dispatcher reads' server.
  */

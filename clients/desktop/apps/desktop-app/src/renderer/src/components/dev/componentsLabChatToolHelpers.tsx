@@ -70,12 +70,10 @@ const SAMPLE_CALLS: readonly SampleCall[] = [
 ];
 
 const WAITING_IDS: ReadonlySet<string> = new Set(['bash-1', 'edit-1']);
-const WAITING_FILES: ReadonlySet<string> = new Set(['/repo/src/retry.ts']);
 
 const HOLDING: ToolApprovalWait = {
   isCallWaiting: (call) =>
     call.toolUseId !== undefined && WAITING_IDS.has(call.toolUseId),
-  isFileWaiting: (path) => WAITING_FILES.has(path),
 };
 
 /** What a host's rows say for one call: the wait label, or running. */
@@ -97,14 +95,6 @@ function WaitReadout(): JSX.Element {
           </li>
         );
       })}
-      <li className="flex items-center gap-2">
-        <span className="min-w-0 flex-1 truncate">/repo/src/retry.ts</span>
-        <span className="fg-tertiary">
-          {wait.isFileWaiting('/repo/src/retry.ts')
-            ? TOOL_APPROVAL_WAITING_LABEL
-            : 'Pending'}
-        </span>
-      </li>
     </ul>
   );
 }
@@ -112,10 +102,7 @@ function WaitReadout(): JSX.Element {
 export function ToolApprovalWaitSpecimen(): JSX.Element {
   return (
     <SpecimenPanel title="What waits for approval" hint={MODULE_TAGS}>
-      <SpecimenCell
-        label="Bash and Edit are held for approval; the file chip waits too"
-        wide
-      >
+      <SpecimenCell label="Bash and Edit are held for approval" wide>
         <ToolApprovalWaitProvider value={HOLDING}>
           <WaitReadout />
         </ToolApprovalWaitProvider>

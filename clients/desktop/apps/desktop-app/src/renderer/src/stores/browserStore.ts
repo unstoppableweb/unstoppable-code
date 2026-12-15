@@ -319,9 +319,8 @@ interface BrowserState {
   /**
    * Forgets everything held for a worktree, WITHOUT calling the backend, so
    * its next mount hydrates from persisted state again. Used when main may
-   * replace that state while the worktree is unmounted (a shared container
-   * viewer reset): sessions kept here would otherwise be rebound into the
-   * restored layout.
+   * replace that state while the worktree is unmounted: sessions kept here
+   * would otherwise be rebound into the restored layout.
    */
   forgetWorktree: (projectId: string, worktreeId: string) => void;
   /**

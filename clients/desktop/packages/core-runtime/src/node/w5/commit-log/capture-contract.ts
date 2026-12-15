@@ -1,5 +1,5 @@
 import { isRecord } from './is-record';
-import { isSafeWorkspaceId } from '../../identifiers';
+import { isSafeWorkspaceId, isWindowsDeviceName } from '../../identifiers';
 
 // Historical desktop slugs are ASCII; 255 bytes is the filesystem segment cap.
 export const W5_CAPTURE_WORKSPACE_ID_MAX = 255;
@@ -134,12 +134,14 @@ export function w5CaptureFileComponents(
   }
 }
 
+/** Matches the protocol's `CoreWorkspaceRecordsWorkspaceIdSchema`. */
 export function isW5CaptureWorkspaceId(value: unknown): value is string {
   return (
     isSafeWorkspaceId(value) ||
     (typeof value === 'string' &&
       value.length <= W5_CAPTURE_WORKSPACE_ID_MAX &&
-      /^[a-z0-9][a-z0-9-]*$/.test(value))
+      /^[a-z0-9][a-z0-9-]*$/.test(value) &&
+      !isWindowsDeviceName(value))
   );
 }
 

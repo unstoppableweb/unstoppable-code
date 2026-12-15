@@ -24,6 +24,7 @@ import {
   SHARED_CONTAINER_VIEWER_PROJECT_ID,
 } from '../../types';
 import { abandonedArchivePaths } from './abandoned-paths';
+import { WORKTREE_CHECKOUT_ROOT_DIRS } from '@canopy/core-runtime/node/workspace/worktree-checkout-location';
 import { isSavedReferenceOfWorktreeRow } from '../../lib/worktree-saved-references';
 import { inspectDestructiveJournals } from '../w5-destructive-journal';
 import {
@@ -575,10 +576,17 @@ export async function collectInternalRootCleanupCandidates(
                     if (await statIfPresent(path)) present = true;
                   if (present) continue;
                 }
-                if (
-                  await statIfPresent(join(workspace, 'worktrees', item.name))
-                )
-                  continue;
+                let checkoutPresent = false;
+                for (const checkoutRoot of WORKTREE_CHECKOUT_ROOT_DIRS)
+                  if (
+                    await statIfPresent(
+                      join(workspace, checkoutRoot, item.name),
+                    )
+                  ) {
+                    checkoutPresent = true;
+                    break;
+                  }
+                if (checkoutPresent) continue;
                 await add(
                   join(sidecars, item.name),
                   'orphaned-worktree-data',

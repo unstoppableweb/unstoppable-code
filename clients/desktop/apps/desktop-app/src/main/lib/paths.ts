@@ -12,7 +12,8 @@ import {
 import { createHash } from 'node:crypto';
 import { agentSecretAmbientEnvDirUnder } from '@canopy/execution-engine/node/codex-runtime/confined-sandbox';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { join } from 'path';
+import { realpath, stat } from 'node:fs/promises';
+import { join, resolve } from 'path';
 import { scriptRunFileStem } from '@canopy/core-runtime/node/script/run-log-stem';
 import {
   installWorktreeRowSource,
@@ -64,11 +65,13 @@ export {
   getCursorRuntimeRootDir,
   getCursorRuntimeStateDir,
 } from '@canopy/execution-engine/pipelines/config-paths';
+import { workspaceWorktreeCheckoutRootName } from '@canopy/desktop-shared/node/lib/worktree-checkout-roots';
 import {
   getWorkspaceExternalPath,
   getWorkspaceType,
 } from './workspace-registry';
 import { validateId } from './validation';
+import { encodeChatDraftAttachmentScope } from '@canopy/desktop-shared/lib/chat-draft-attachment-scope';
 
 const codeReviewStorageIdentity = new AsyncLocalStorage<{
   active: boolean;
@@ -100,16 +103,63 @@ export function getDataDir(): string {
 }
 
 /**
+ * Whether the daemon's canonical data root and main's data dir name the same
+ * folder. Both resolve to absolute real paths first, so a symlink or a
+ * trailing separator matches. Two existing folders also match when they are
+ * one directory on disk (same device and inode), which covers a different
+ * case spelling on a case-insensitive volume. Case is never folded by name: on
+ * a case-sensitive volume (APFS case-sensitive, a Windows case-sensitive
+ * folder) `Data` and `data` are two folders and don't match. A path that
+ * doesn't resolve, or a volume without file ids, matches only an identical
+ * absolute real path.
+ */
+export async function isSameDataRoot(
+  daemonRoot: string,
+  dataDir: string,
+): Promise<boolean> {
+  if (daemonRoot === dataDir) return true;
+  const [daemon, main] = await Promise.all(
+    [daemonRoot, dataDir].map((path) =>
+      realpath(resolve(path)).catch(() => resolve(path)),
+    ),
+  );
+  if (daemon === main) return true;
+  try {
+    const [a, b] = await Promise.all([
+      stat(daemon, { bigint: true }),
+      stat(main, { bigint: true }),
+    ]);
+    // A volume without file ids (some FAT and network shares) reports 0.
+    return a.ino !== BigInt(0) && a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false;
+  }
+}
+
+export function getChatDraftAttachmentsRoot(): string {
+  return join(getDataDir(), 'chat-draft-attachments');
+}
+
+export function getChatDraftAttachmentsDir(
+  workspaceId: string,
+  chatId: string,
+): string {
+  validateId(workspaceId, 'projectId');
+  if (
+    !encodeChatDraftAttachmentScope(workspaceId) ||
+    !encodeChatDraftAttachmentScope(chatId)
+  ) {
+    throw new Error('Invalid chat draft attachment scope');
+  }
+  return join(getChatDraftAttachmentsRoot(), workspaceId, chatId);
+}
+
+/**
  * Speech models the Linux dictation helper loads, one directory per model id
  * (CAN-7231). Per user and per build, beside the app's other downloads.
  */
 export function getDictationModelsDir(): string {
   return join(getDataDir(), 'dictation', 'models');
-}
-
-/** Logos and site icons resolved for Customize tiles, kept across launches. */
-export function getRemoteImageCacheDir(): string {
-  return join(getDataDir(), 'remote-image-cache');
 }
 
 export function getRootMigrationChatNoticesDir(): string {
@@ -204,21 +254,14 @@ export function getPipelinePackageDismissalStorePath(): string {
   return join(getDataDir(), 'pipeline-package-dismissals.json');
 }
 
+/**
+ * The retired whole-workspace sharing feature's app data (CAN-10121). Only
+ * `shared-container-leftover-cleanup.ts` reads these paths, to remove them.
+ */
 export function getSharedContainersRootDir(): string {
   return join(getDataDir(), 'shared-containers');
 }
 
-export function getSharedContainersIndexPath(): string {
-  return join(getSharedContainersRootDir(), 'index.json');
-}
-
-/**
- * Recipient consent to materialize shared containers on this device.
- *
- * Deliberately a sibling of the replica root rather than a file inside it: the
- * replica index refuses any entry it does not account for, and consent has to
- * outlive (and precede) the existence of a replica.
- */
 export function getSharedContainerAcceptanceFilePath(): string {
   return join(getDataDir(), 'shared-container-acceptance.json');
 }
@@ -249,11 +292,6 @@ export function getAgentSecretAuditFilePath(): string {
   return join(getDataDir(), 'agent-secrets', 'audit.jsonl');
 }
 
-/**
- * Attempt journals for installing a fork's capability package: what each
- * attempt created, so a crashed attempt can be finished or compensated. App
- * metadata beside the install ledger; never inside a checkout.
- */
 export function getSharedContainerCapabilityInstallJournalDir(): string {
   return join(getDataDir(), 'shared-container-capability-installs');
 }
@@ -319,6 +357,14 @@ export function getClientPreferencesFilePath(): string {
 }
 
 /**
+ * Worktrees whose data Electron main deleted while the daemon could not hold
+ * it (CAN-4167), removed again under a hold on the next owner session.
+ */
+export function getWorktreeDataPurgesFilePath(): string {
+  return join(getDataDir(), 'worktree-data-purges.json');
+}
+
+/**
  * Read and protection paths of the preferences family, for code other than
  * its writer; they confer no write admission (CAN-7924).
  */
@@ -354,6 +400,16 @@ export function getBotsRegistryFilePath(): string {
 /** Agent-proposed Bot changes awaiting the person (CAN-8128). */
 export function getBotProposalsFilePath(): string {
   return join(getDataDir(), 'bot-proposals.json');
+}
+
+/** Bot-mode calls held for the person's answer, and their grants (CAN-10157). */
+export function getBotApprovalsFilePath(): string {
+  return join(getDataDir(), 'bot-approvals.json');
+}
+
+/** Bot mode exceptions saved by Always allow answers (CAN-10157 S6d). */
+export function getBotModeExceptionsFilePath(): string {
+  return join(getDataDir(), 'bot-mode-exceptions.json');
 }
 
 /** Shared Bot imports that started a create and have not finished (CAN-9527). */
@@ -718,10 +774,6 @@ export function getDefaultPanelLayoutFilePath(
 
 export { getUserEnvironmentFilePath } from '@canopy/execution-engine/canopy-paths';
 
-export function getOllamaModelCacheFilePath(): string {
-  return join(getDataDir(), 'ollama-model-cache.json');
-}
-
 export function getAgentModelsFilePath(): string {
   return join(getDataDir(), 'agent-models.json');
 }
@@ -1004,24 +1056,6 @@ export function getWorktreeDataDir(
   );
 }
 
-export function getSharedContainerRunRootDir(containerId: string): string {
-  validateId(containerId, 'containerId');
-  return join(
-    getWorktreeDataDir(SHARED_CONTAINER_VIEWER_PROJECT_ID, containerId),
-    'run',
-  );
-}
-
-export function getSharedContainerRunRepoDir(
-  containerId: string,
-  repoId: string,
-): string {
-  if (!/^[A-Za-z0-9_-]+$/.test(repoId)) {
-    throw new Error('Invalid repoId');
-  }
-  return join(getSharedContainerRunRootDir(containerId), repoId);
-}
-
 export function getBrowserTaskFilesDir(
   projectId: string,
   worktreeId: string,
@@ -1111,43 +1145,9 @@ export function getWorktreeTerminalReplayWitnessFilePath(
   );
 }
 
-export function getWorktreeShareFileScopePath(
-  workspaceId: string,
-  worktreeId: string,
-): string {
-  return join(
-    getWorktreeDataDir(workspaceId, worktreeId),
-    'share-file-scope.json',
-  );
-}
-
-export function getWorktreeSharePublicationStatePath(
-  workspaceId: string,
-  worktreeId: string,
-): string {
-  return join(
-    getWorktreeDataDir(workspaceId, worktreeId),
-    'share-publication-state.json',
-  );
-}
-
 /** Ephemeral delegation transcript spools live outside user checkouts. */
 export function getDelegationTranscriptSpoolRootDir(): string {
   return join(getDataDir(), 'delegation-transcript-spools');
-}
-
-/**
- * Disposable cache of normalized per-transcript capability usage, kept beside
- * the share publication state. App metadata; never inside a checkout.
- */
-export function getWorktreeShareCapabilityUsageCachePath(
-  workspaceId: string,
-  worktreeId: string,
-): string {
-  return join(
-    getWorktreeDataDir(workspaceId, worktreeId),
-    'share-capability-usage-cache.json',
-  );
 }
 
 /**
@@ -1165,7 +1165,6 @@ export function getWorktreeSharedArtifactSourcesPath(
   );
 }
 
-/** Ciphertext staging is app-owned and never placed in a user checkout. */
 export function getSharedContainerPublishStagingRootDir(): string {
   return join(getDataDir(), 'shared-container-publish-staging');
 }
@@ -1579,6 +1578,11 @@ export function getDefaultReposDir(): string {
 
 export function getPluginCacheDir(): string {
   return join(getDataDir(), 'plugin-cache');
+}
+
+/** CAN-10103: Canopy's LFS-free checkouts of shared marketplaces for Codex. */
+export function getCodexSharedMarketplacesDir(): string {
+  return join(getDataDir(), 'codex-shared-marketplaces');
 }
 
 /** One Add for every harness: plugin and skill install records (CAN-6816). */
@@ -2090,8 +2094,17 @@ export function getSidebarItemGroupsFilePath(workspaceId: string): string {
   );
 }
 
+/**
+ * The directory holding every worktree checkout of a code workspace: the
+ * root its manifest records (`worktrees.noindex/` for code workspaces created
+ * on macOS), else `worktrees/`. See
+ * `@canopy/core-runtime/node/workspace/worktree-checkout-location`.
+ */
 export function getWorkspaceWorktreesRootDir(workspaceId: string): string {
-  return join(getWorkspaceDir(workspaceId), 'worktrees');
+  return join(
+    getWorkspaceDir(workspaceId),
+    workspaceWorktreeCheckoutRootName(workspaceId),
+  );
 }
 
 export function getWorkspaceWorktreeDir(
@@ -2394,11 +2407,6 @@ export function getProjectSetupsDir(): string {
   return join(getDataDir(), 'project-setups');
 }
 
-/** Journals of legacy Orchestrator task migrations into a Bot (CAN-9553). */
-export function getLegacyTaskMigrationsDir(): string {
-  return join(getDataDir(), 'legacy-task-migrations');
-}
-
 export function getOrgSharedMultiRepoCreationsDir(): string {
   return join(getDataDir(), 'org-shared-multi-repo-creations');
 }
@@ -2434,12 +2442,6 @@ export function getPersonalOrganizationUpgradeFilePath(): string {
   return join(getDataDir(), 'personal-organization-upgrade.json');
 }
 
-export function getLabsExperimentChoicesPath(): string {
-  return join(getDataDir(), 'labs-experiments', 'choices.json');
-}
-export function getLabsExperimentPendingSyncPath(): string {
-  return join(getDataDir(), 'labs-experiments', 'pending-sync.json');
-}
 /**
  * The organization skills and plugins each organization workspace on this
  * computer last read from the web core, and what was installed for them
@@ -2447,10 +2449,6 @@ export function getLabsExperimentPendingSyncPath(): string {
  */
 export function getOrganizationCapabilitiesCachePath(): string {
   return join(getDataDir(), 'organization-capabilities', 'cache.json');
-}
-
-export function getLabsExperimentAvailabilityCachePath(): string {
-  return join(getDataDir(), 'feature-flags', 'labs-experiments-cache.json');
 }
 
 /** Review metadata lives beside the workspace manifest, never in a checkout. */

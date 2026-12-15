@@ -3,7 +3,6 @@ import type { CodeGraphRepositoryInput } from '../types/code-graph';
 import type {
   CodeGraphBuildState,
   CodeGraphReadFailure,
-  CodeGraphSnapshotEnvelope,
 } from '../types/code-graph-tools';
 import type { ReadCodeGraphSummaryProjectionResult } from '../summary-projection';
 import {
@@ -13,10 +12,6 @@ import {
   readBoundedCodeGraphCustomLanguageFile,
   validateCustomLanguageEntries,
 } from '../languages/custom-config';
-import {
-  parseCodeGraphSnapshotEnvelope,
-  type CodeGraphSnapshotImportResult,
-} from '../snapshot/import';
 import type {
   CodeGraphLanguagesValidation,
   CodeGraphReadCall,
@@ -33,7 +28,7 @@ import {
 } from './read-scheduler';
 
 /*
- * The worker-owned code-graph read service: every read, snapshot transfer and
+ * The worker-owned code-graph read service: every read and
  * language validation a caller asks of one worktree's graph. It resolves the
  * worktree to its database, repositories and resources through the host, runs
  * graph work on the read scheduler's hosts, and reports the graph's presence
@@ -77,6 +72,11 @@ export type CodeGraphWorkspaceBaseRepositorySummary =
   | {
       repoId: string;
       state: 'read';
+      /**
+       * The base's source build key, when it resolved: a host that builds no
+       * bases answers `idle`, and its client overlays its own build state.
+       */
+      buildKey?: string;
       /** Null when the workspace has not prepared its bases. */
       buildState: CodeGraphBuildState | null;
       /** Whether a compatible base is published; if not, it reads as `missing`. */
@@ -87,6 +87,8 @@ export type CodeGraphWorkspaceBaseRepositorySummary =
   | {
       repoId: string;
       state: 'failed';
+      /** The base's source build key, when it resolved before the failure. */
+      buildKey?: string;
       /** Null when the failure came before the base was resolved. */
       buildState: CodeGraphBuildState | null;
       failure: CodeGraphReadFailure;
@@ -171,18 +173,6 @@ export interface CodeGraphReadService {
     read: CodeGraphServiceRead;
     signal?: AbortSignal;
   }): Promise<CodeGraphServiceQueryResult>;
-  exportSnapshot(input: {
-    scope: CodeGraphWorktreeScope;
-    repoId?: string;
-    signal?: AbortSignal;
-  }): Promise<CodeGraphSnapshotEnvelope>;
-  /** A writer: replaces one repository's graph. Refused while a build is queued or running. */
-  importSnapshot(input: {
-    scope: CodeGraphWorktreeScope;
-    repoId?: string;
-    snapshot: unknown;
-    signal?: AbortSignal;
-  }): Promise<CodeGraphSnapshotImportResult>;
   /**
    * `static` (the default) reads the config without loading anything; `load`
    * also loads each grammar and compiles its tags queries in a read host.
@@ -197,7 +187,7 @@ export interface CodeGraphReadService {
  * Workspace and worktree IDs name directories on the host, so one that could
  * act as a path segment is refused before any host path is built.
  */
-function assertScope(scope: CodeGraphWorktreeScope): void {
+export function assertScope(scope: CodeGraphWorktreeScope): void {
   for (const id of [scope.workspaceId, scope.worktreeId])
     if (id.length === 0 || id === '.' || id === '..' || /[\\/\0]/.test(id))
       throw new CodeGraphReadServiceError(
@@ -210,7 +200,7 @@ function readKey(scope: CodeGraphWorktreeScope): string {
   return `${scope.workspaceId}/${scope.worktreeId}`;
 }
 
-async function targetRepository(
+export async function targetRepository(
   host: CodeGraphReadServiceHost,
   scope: CodeGraphWorktreeScope,
   repoId: string | undefined,
@@ -241,6 +231,30 @@ async function targetRepository(
   return only;
 }
 
+export async function runCodeGraphReadTask(
+  host: CodeGraphReadServiceHost,
+  scope: CodeGraphWorktreeScope,
+  queryKind: CodeGraphQueryKind,
+  task: CodeGraphWorkerReadTask,
+  signal: AbortSignal | undefined,
+): Promise<CodeGraphWorkerReadResult> {
+  let response;
+  try {
+    response = await host.scheduler.run({
+      key: readKey(scope),
+      kind: queryKind,
+      request: { dbPath: host.dbPath(scope), task },
+      ...(signal === undefined ? {} : { signal }),
+    });
+  } catch (error) {
+    throw new CodeGraphReadFailureError(codeGraphReadFailure(error));
+  }
+  if (!response.ok) throw new CodeGraphReadFailureError(response.code);
+  if (response.result.kind !== task.kind)
+    throw new CodeGraphReadFailureError('invalid-response');
+  return response.result;
+}
+
 export function createCodeGraphReadService(
   host: CodeGraphReadServiceHost,
 ): CodeGraphReadService {
@@ -251,29 +265,6 @@ export function createCodeGraphReadService(
       buildState: host.buildState(scope),
     };
   };
-
-  async function runTask(
-    scope: CodeGraphWorktreeScope,
-    queryKind: CodeGraphQueryKind,
-    task: CodeGraphWorkerReadTask,
-    signal: AbortSignal | undefined,
-  ): Promise<CodeGraphWorkerReadResult> {
-    let response;
-    try {
-      response = await host.scheduler.run({
-        key: readKey(scope),
-        kind: queryKind,
-        request: { dbPath: host.dbPath(scope), task },
-        ...(signal === undefined ? {} : { signal }),
-      });
-    } catch (error) {
-      throw new CodeGraphReadFailureError(codeGraphReadFailure(error));
-    }
-    if (!response.ok) throw new CodeGraphReadFailureError(response.code);
-    if (response.result.kind !== task.kind)
-      throw new CodeGraphReadFailureError('invalid-response');
-    return response.result;
-  }
 
   async function taskFor(
     scope: CodeGraphWorktreeScope,
@@ -323,6 +314,7 @@ export function createCodeGraphReadService(
         return {
           repoId,
           state: 'read',
+          buildKey: graph.key,
           buildState: graph.buildState,
           published: false,
           behindCheckout: false,
@@ -345,6 +337,7 @@ export function createCodeGraphReadService(
       return {
         repoId,
         state: 'read',
+        buildKey: graph.key,
         buildState: graph.buildState,
         published: true,
         behindCheckout:
@@ -355,6 +348,7 @@ export function createCodeGraphReadService(
       return {
         repoId,
         state: 'failed',
+        ...(graph && { buildKey: graph.key }),
         buildState: graph?.buildState ?? null,
         failure: codeGraphReadFailure(error),
       };
@@ -423,69 +417,14 @@ export function createCodeGraphReadService(
       // The read host answers a missing graph itself, exactly as before.
       const state = status(scope);
       const task = await taskFor(scope, read);
-      const result = await runTask(scope, queryKind, task, signal);
+      const result = await runCodeGraphReadTask(
+        host,
+        scope,
+        queryKind,
+        task,
+        signal,
+      );
       return { ...state, result };
-    },
-    async exportSnapshot({ scope, repoId, signal }) {
-      assertScope(scope);
-      const repository = await targetRepository(host, scope, repoId);
-      if (!host.hasGraph(scope))
-        throw new CodeGraphReadServiceError(
-          'failed-precondition',
-          'This worktree has no code graph yet.',
-        );
-      const result = await runTask(
-        scope,
-        'snapshot-export',
-        {
-          kind: 'snapshot-export',
-          repoId: repository.repoId,
-          generatedAt: host.now().toISOString(),
-        },
-        signal,
-      );
-      if (result.kind !== 'snapshot-export')
-        throw new CodeGraphReadFailureError('invalid-response');
-      if (result.value === null)
-        throw new CodeGraphReadServiceError(
-          'failed-precondition',
-          'This repository has no code graph yet.',
-        );
-      return result.value;
-    },
-    async importSnapshot({ scope, repoId, snapshot, signal }) {
-      assertScope(scope);
-      let envelope: CodeGraphSnapshotEnvelope;
-      try {
-        envelope = parseCodeGraphSnapshotEnvelope(snapshot);
-      } catch (error) {
-        throw new CodeGraphReadServiceError(
-          'invalid-argument',
-          error instanceof Error
-            ? error.message
-            : 'The snapshot is not a code graph snapshot.',
-        );
-      }
-      const repository = await targetRepository(host, scope, repoId);
-      if (host.buildState(scope) !== 'idle')
-        throw new CodeGraphReadServiceError(
-          'failed-precondition',
-          'A code graph build is queued or running for this worktree.',
-        );
-      const result = await runTask(
-        scope,
-        'snapshot-import',
-        {
-          kind: 'snapshot-import',
-          repoId: repository.repoId,
-          rootPath: repository.rootPath,
-          envelope,
-        },
-        signal,
-      );
-      if (result.kind !== 'snapshot-import')
-        throw new CodeGraphReadFailureError('invalid-response');
-      return result.value;
     },
     async validateLanguages(scope, options) {
       assertScope(scope);
@@ -498,7 +437,8 @@ export function createCodeGraphReadService(
       }
       if (options?.check !== 'load')
         return validateCodeGraphCustomLanguages(worktreeRoot);
-      const result = await runTask(
+      const result = await runCodeGraphReadTask(
+        host,
         scope,
         'languages-validate',
         {

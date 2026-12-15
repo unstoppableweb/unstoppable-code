@@ -1,5 +1,5 @@
-import { CanopyOperationError } from '@canopy/core-runtime';
-import { KeyedOutcomes } from '@canopy/core-runtime/node/operations';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { KeyedOutcomes } from '@canopy/core-runtime/node/operations/keyed-outcomes';
 import type { AgentActionToolResult } from '@canopy/agent-actions';
 import type {
   WatcherCreateRequest,
@@ -205,7 +205,8 @@ const desktopWatcherHost: CoreWatcherHost = {
   delete: async (watcherIds, destination) => {
     const { deleteWatchersFor } =
       await import('../agent-actions/desktop-watcher-port');
-    const { deleteWatchersInputSchema } = await import('@canopy/agent-actions');
+    const { deleteWatchersInputSchema } =
+      await import('@canopy/agent-actions/tools/watchers');
     return deleteWatchersFor(
       parsed(deleteWatchersInputSchema, { watcherIds }),
       destination,

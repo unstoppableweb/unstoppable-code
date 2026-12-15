@@ -297,10 +297,6 @@ export class ExecutionAccounting<TMetadata extends { type: string }> {
     };
   }
 
-  getRegistration(id: string): ExecutionRegistration<TMetadata> | undefined {
-    return this.registrations.get(id);
-  }
-
   subscribe(listener: ExecutionAccountingListener<TMetadata>): () => void {
     this.listeners.add(listener);
     return (): void => {

@@ -82,9 +82,10 @@ export function useChatDetail(): ChatDetail {
 }
 
 /**
- * Completed turns open folded. Detailed work also folds when it finishes
- * on screen; Compact and Recent keep their between-reply groups in place.
- * Collapse only on that transition so a reader can reopen a completed turn.
+ * Completed turns open folded. Detailed and Compact work also folds when it
+ * finishes on screen, leaving the answer under "Worked for …"; Recent keeps
+ * its between-reply groups in place. Collapse only on that transition so a
+ * reader can reopen a completed turn.
  */
 export function useTurnCollapse(
   complete: boolean,
@@ -93,7 +94,7 @@ export function useTurnCollapse(
   const [collapsed, setCollapsed] = useState(complete);
   const wasComplete = useRef(complete);
   useEffect(() => {
-    if (!wasComplete.current && complete && detail === 'detailed') {
+    if (!wasComplete.current && complete && detail !== 'recent') {
       setCollapsed(true);
     }
     wasComplete.current = complete;

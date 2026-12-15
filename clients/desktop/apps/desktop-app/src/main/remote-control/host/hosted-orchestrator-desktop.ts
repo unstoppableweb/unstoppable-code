@@ -10,6 +10,11 @@ import {
   type BotId,
 } from '@canopy/protocol/chat-targets';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
+import type { BotGlyph } from '@canopy/protocol/bot-glyph';
+import {
+  ORCHESTRATOR_LABEL,
+  orchestratorDisplayName,
+} from '@canopy/protocol/ui-labels';
 import {
   MESSAGING_CHANNEL_IDS,
   MESSAGING_CHANNELS,
@@ -1957,24 +1962,82 @@ async function slackHomesHolding(
  */
 const lastBotNames = new Map<BotId, string>();
 
-/** A custom Bot's name, for a turn status; null when it was never read. */
-async function readBotName(botId: BotId): Promise<string | null> {
+/** What a turn status says about a custom Bot, or the Orchestrator. */
+interface SlackTurnBot {
+  /**
+   * The name the reply's line uses; null for the Orchestrator without a name
+   * of its own, whose line stays "<owner>'s agent".
+   */
+  readonly name: string | null;
+  /** Its avatar; absent when the registry read failed. */
+  readonly glyph?: BotGlyph;
+}
+
+/**
+ * A Bot's name and avatar, for a turn status; null when never read, and for
+ * the Orchestrator with Bots off, or with neither a name of its own nor an
+ * image avatar.
+ */
+async function readSlackTurnBot(botId: BotId): Promise<SlackTurnBot | null> {
+  // CAN-10062: the Orchestrator replies under the person's name for it only
+  // with Bots on; off, it replies as it always has, with nothing read.
+  if (botId === APP_ADVISOR_BOT_ID) {
+    const { isBotsExperimentEnabled } = await import('../../bots/gate');
+    if (!isBotsExperimentEnabled()) {
+      lastBotNames.delete(botId);
+      return null;
+    }
+  }
   try {
-    const { getBotRegistryStore } = await import('../../bots/registry-store');
+    const { getBotRegistryStore } = await import('../../bots/store-runtime');
     const store = getBotRegistryStore();
     await store.loadForRead();
-    const name = store
-      .snapshot()
-      .find((record) => record.botId === botId)
-      ?.name.trim();
-    if (name === undefined || name === '') return null;
+    const record = store.snapshot().find((entry) => entry.botId === botId);
+    if (record === undefined) return null;
+    // Without a name of its own it replies as it always has, but with its
+    // avatar when that is a picture.
+    if (
+      botId === APP_ADVISOR_BOT_ID &&
+      orchestratorDisplayName(record.name) === ORCHESTRATOR_LABEL
+    ) {
+      lastBotNames.delete(botId);
+      return record.glyph?.kind === 'image'
+        ? { name: null, glyph: record.glyph }
+        : null;
+    }
+    const name = record.name.trim();
+    if (name === '') return null;
     lastBotNames.set(botId, name);
-    return name;
+    return record.glyph === undefined
+      ? { name }
+      : { name, glyph: record.glyph };
   } catch (error) {
     logMainProcessWarn('Bot name unreadable for a Slack turn status', {
       error: error instanceof Error ? error.name : 'unknown',
     });
-    return lastBotNames.get(botId) ?? null;
+    const name = lastBotNames.get(botId);
+    return name === undefined ? null : { name };
+  }
+}
+
+/**
+ * The Bot avatar's URL in the signed-in person's cloud account, for the
+ * reply's line; null when signed out, without an image avatar, before its
+ * upload (which this starts) has stored it, or when the uploader can't load.
+ * A missing picture never fails the turn status.
+ */
+async function slackTurnBotImageUrl(
+  glyph: BotGlyph | undefined,
+): Promise<string | null> {
+  if (glyph?.kind !== 'image') return null;
+  try {
+    const { botAvatarCloud } = await import('../../bots/bot-avatar-cloud');
+    return await botAvatarCloud().imageUrlFor(glyph);
+  } catch (error) {
+    logMainProcessWarn('Bot picture unavailable for a Slack turn status', {
+      error: error instanceof Error ? error.name : 'unknown',
+    });
+    return null;
   }
 }
 
@@ -1982,6 +2045,8 @@ async function readBotName(botId: BotId): Promise<string | null> {
  * Where the turn a Slack message started stands (CAN-7604), in whichever
  * home's Slack conversations hold it: the Orchestrator's, or a custom Bot's,
  * whose name it then carries for the reply's attribution line (CAN-9804).
+ * The status also carries the agent's uploaded picture, the Orchestrator's
+ * included, for that line.
  */
 export async function readSlackTurnStatus(
   port: HostedOrchestratorChatReads,
@@ -1998,11 +2063,14 @@ export async function readSlackTurnStatus(
       withWatchers,
     );
     if (status.state !== 'not_found') {
-      if (home.botId === APP_ADVISOR_BOT_ID) return status;
-      const name = await readBotName(home.botId);
-      if (name === null) return status;
-      const agent: HostedSlackTurnAgent = { kind: 'bot', name };
-      return { ...status, agent };
+      const bot = await readSlackTurnBot(home.botId);
+      if (bot === null) return status;
+      const agentImageUrl = await slackTurnBotImageUrl(bot.glyph);
+      const named: { readonly agent?: HostedSlackTurnAgent } =
+        bot.name === null ? {} : { agent: { kind: 'bot', name: bot.name } };
+      return agentImageUrl === null
+        ? { ...status, ...named }
+        : { ...status, ...named, agentImageUrl };
     }
     if (status.worktreeId !== undefined) missing ??= status;
   }

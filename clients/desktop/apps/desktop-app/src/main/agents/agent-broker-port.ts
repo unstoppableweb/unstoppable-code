@@ -1,12 +1,10 @@
-import type { BrowserWindow } from 'electron';
 import type { McpQuestionAnswer } from '@canopy/desktop-shared/types';
-import { requestSecrets } from '../agent-secrets/request-secrets';
-import {
-  createApprovalSession,
-  type ApprovalSessionContext,
-  type ApprovalSessionHandle,
+import type { requestSecrets } from '../agent-secrets/request-secrets';
+import type {
+  ApprovalSessionContext,
+  ApprovalSessionHandle,
 } from '../approvals/approval-service';
-import { requestAnswersFromRenderer } from '../canopy-tools/session-runtime';
+import type { requestAnswersFromRenderer } from '../canopy-tools/session-runtime';
 
 export type BrokerApprovalSessionInput = Omit<
   ApprovalSessionContext,
@@ -37,18 +35,4 @@ export interface AgentBrokerPort {
     input: RequestSecretsArgs[1],
     options?: RequestSecretsArgs[2],
   ) => ReturnType<typeof requestSecrets>;
-}
-
-/** The broker over Electron main's window accessor. */
-export function windowAgentBrokerPort(
-  getWindow: () => BrowserWindow | null,
-): AgentBrokerPort {
-  return {
-    createApprovalSession: (input) =>
-      createApprovalSession({ ...input, getWindow }),
-    requestUserAnswers: (request) =>
-      requestAnswersFromRenderer({ ...request, getWindow }),
-    requestSecrets: (host, input, options) =>
-      requestSecrets({ ...host, getWindow }, input, options),
-  };
 }

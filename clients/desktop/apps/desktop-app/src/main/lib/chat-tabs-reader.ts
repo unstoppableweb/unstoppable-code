@@ -1,4 +1,4 @@
-import { TrackedPlanImplementationSchema } from '@canopy/protocol/remote-control/shell';
+import './chat-storage-host-ports';
 import type {
   ChatReadSelection,
   TranscriptConsumeOptions,
@@ -19,7 +19,7 @@ import {
 import { chatInheritsProjectDefaults } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import { isRecord } from './type-guards';
 import { validateWorktreeChatScope } from './validation';
-import { isPersistedChatMessage } from './persisted-chat-message-validation';
+import { isPersistedChatTab } from '@canopy/core-runtime/node/chat/storage/persisted-chat-tab-validation';
 import {
   chatLastMessageRole,
   type ChatLastMessageRole,
@@ -246,35 +246,7 @@ export async function readSharedRunMetadata(
   return tab?.sharedRun ?? null;
 }
 
-export function isPersistedChatTab(value: unknown): value is PersistedChatTab {
-  if (!isRecord(value)) {
-    return false;
-  }
-
-  const id = value.id;
-  const title = value.title;
-  const messages = value.messages;
-  const createdAt = value.createdAt;
-
-  return (
-    typeof id === 'string' &&
-    typeof title === 'string' &&
-    Array.isArray(messages) &&
-    messages.every(isPersistedChatMessage) &&
-    typeof createdAt === 'string' &&
-    (value.trackedPlanImplementation === undefined ||
-      value.trackedPlanImplementation === null ||
-      TrackedPlanImplementationSchema.safeParse(value.trackedPlanImplementation)
-        .success) &&
-    (value.executionHarness === undefined ||
-      value.executionHarness === 'cursor' ||
-      value.executionHarness === 'copilot' ||
-      value.executionHarness === 'antigravity' ||
-      value.executionHarness === 'opencode' ||
-      value.executionHarness === 'claude' ||
-      value.executionHarness === 'codex')
-  );
-}
+export { isPersistedChatTab };
 
 export function isChatTabsFile(value: unknown): value is ChatTabsFile {
   if (!isRecord(value)) {

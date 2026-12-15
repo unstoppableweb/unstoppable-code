@@ -89,6 +89,33 @@ export interface AiGatewaySetupProps {
   readonly onPendingSaveChange?: (
     save: (() => Promise<boolean>) | null,
   ) => void;
+  /**
+   * The names of the owner's other gateways (CAN-10012). Names are unique
+   * per owner, so a preset already added prefills the next free one
+   * ("LiteLLM 2") and says why.
+   */
+  readonly otherGatewayNames?: readonly string[];
+  /** Presets the owner already has, marked Added in the chooser. */
+  readonly addedPresetIds?: ReadonlySet<AiGatewayPresetId>;
+  /**
+   * The server knows every gateway kind (it keeps gateway lists), so a
+   * preset with a kind sends it at any URL: a LiteLLM keeps its name and
+   * icon. Otherwise only a preset away from its default URL sends one.
+   */
+  readonly sendsPresetKind?: boolean;
+}
+
+/** `name`, or the first of "name 2", "name 3"… no other gateway uses. */
+export function uniqueGatewayName(
+  name: string,
+  taken: readonly string[],
+): string {
+  const used = new Set(taken.map((value) => value.trim().toLowerCase()));
+  if (!used.has(name.toLowerCase())) return name;
+  for (let suffix = 2; ; suffix++) {
+    const candidate = `${name} ${suffix}`;
+    if (!used.has(candidate.toLowerCase())) return candidate;
+  }
 }
 
 /** Shown once the gateway holds as many enabled models as it can. */
@@ -119,8 +146,11 @@ type SetupStep =
 function presetKindField(
   preset: AiGatewayPreset | null,
   baseUrl: string,
+  sendsPresetKind = false,
 ): { kind?: AiGatewayKind } {
-  return preset?.kind && isCustomPresetUrl(preset, baseUrl)
+  return preset?.kind &&
+    (isCustomPresetUrl(preset, baseUrl) ||
+      (sendsPresetKind && preset.baseUrl === null))
     ? { kind: preset.kind }
     : {};
 }
@@ -183,6 +213,9 @@ export function AiGatewaySetup({
   layout = 'page',
   initialPresetId,
   onPendingSaveChange,
+  otherGatewayNames = [],
+  addedPresetIds,
+  sendsPresetKind = false,
 }: AiGatewaySetupProps): JSX.Element {
   const errorCopy = useSettingsErrorCopy(AI_GATEWAY_ERROR_SCOPE);
   const { maskClassName } = useSettingsPrivacy();
@@ -203,6 +236,9 @@ export function AiGatewaySetup({
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<SettingsFailure | null>(null);
   const [name, setName] = useState(current?.displayName ?? '');
+  // The preset name another gateway already uses, when Name was prefilled
+  // with the next free one.
+  const [takenName, setTakenName] = useState<string | null>(null);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [manualModels, setManualModels] = useState<ModelGatewayModel[]>([]);
   const [manualOpen, setManualOpen] = useState(false);
@@ -262,7 +298,7 @@ export function AiGatewaySetup({
     try {
       result = await adapter.connect({
         baseUrl: baseUrl.trim(),
-        ...presetKindField(preset, baseUrl.trim()),
+        ...presetKindField(preset, baseUrl.trim(), sendsPresetKind),
         ...(typedKey ? { apiKey: typedKey } : {}),
       });
     } catch (err) {
@@ -303,6 +339,7 @@ export function AiGatewaySetup({
       adapter.organizationId,
       result.baseUrl,
       preset?.kind,
+      adapter.reservedModelIds,
     );
     setSelected(
       new Set(
@@ -320,8 +357,14 @@ export function AiGatewaySetup({
     const storedNameIsPrefill =
       !current?.displayName ||
       current.displayName === storedPreset(current)?.name;
-    if (!nameTouchedRef.current && storedNameIsPrefill)
-      setName(resolved?.name ?? '');
+    if (!nameTouchedRef.current && storedNameIsPrefill) {
+      const prefill = resolved?.name ?? '';
+      const unique = prefill
+        ? uniqueGatewayName(prefill, otherGatewayNames)
+        : prefill;
+      setName(unique);
+      setTakenName(unique === prefill ? null : prefill);
+    }
     setManualModels([]);
     setManualGatewayId('');
     setManualOpen(existing.length + suggestions.length === 0);
@@ -378,6 +421,7 @@ export function AiGatewaySetup({
           layout={layout}
           onChoose={openConnect}
           onCustom={() => openConnect(null)}
+          {...(addedPresetIds ? { addedPresetIds } : {})}
         />
       </div>
     );
@@ -586,7 +630,7 @@ export function AiGatewaySetup({
       const saved = await adapter.save(
         {
           baseUrl: step.baseUrl,
-          ...presetKindField(preset, step.baseUrl),
+          ...presetKindField(preset, step.baseUrl, sendsPresetKind),
           // A cleared name on a preset falls back to the preset's name; a
           // custom URL falls back to its hostname wherever it shows.
           displayName: name.trim() || preset?.name || null,
@@ -596,12 +640,14 @@ export function AiGatewaySetup({
         current?.revision ?? ABSENT_GATEWAY_REVISION,
       );
       // Before `onSaved`, so Cloud chats reads the key as saved when it mounts.
-      if (cloudKeyRef.current && saved.baseUrl)
+      // Cloud chats use only the default gateway, so another one keeps none.
+      if (cloudKeyRef.current && saved.baseUrl && saved.isDefault !== false)
         await keepKeyForCloudChats(
           client,
           adapter.organizationId,
           cloudKeyRef.current,
           saved.baseUrl,
+          saved.gatewayId,
         );
       if (attempt !== attemptRef.current) return false;
       onSaved(saved);
@@ -674,7 +720,15 @@ export function AiGatewaySetup({
           Change
         </Button>
       </div>
-      <FormField label="Name">
+      <FormField
+        label="Name"
+        description={
+          takenName !== null &&
+          name === uniqueGatewayName(takenName, otherGatewayNames)
+            ? `You already have a gateway named ${takenName}.`
+            : undefined
+        }
+      >
         {(control) => (
           <div className={maskClassName}>
             <TextInput
@@ -781,8 +835,11 @@ export function suggestModels(
   ownerId: string,
   baseUrl?: string | null,
   kind?: AiGatewayKind | null,
+  /** The owner's other gateways' model IDs, which must stay unique. */
+  reservedIds?: readonly string[],
 ): ModelGatewayModel[] {
   return suggestNewGatewayModels(discovered, existing, ownerId, {
+    ...(reservedIds ? { reservedIds } : {}),
     baseUrl,
     kind,
   });

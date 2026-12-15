@@ -45,6 +45,15 @@ export function uniqueId(baseId: string, existingIds: Set<string>): string {
 
 const SAFE_WORKSPACE_ID_MAX = 128;
 const RESERVED_WORKSPACE_ID = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i;
+// Windows opens the device for its name with any extension, and ignores
+// trailing dots and spaces (`NUL.json`, `con.`, `aux `).
+const WINDOWS_DEVICE_NAME =
+  /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:[. ].*)?$/i;
+
+/** Whether a path segment names a Windows device, with or without an extension. */
+export function isWindowsDeviceName(segment: string): boolean {
+  return WINDOWS_DEVICE_NAME.test(segment);
+}
 
 /** Portable new identities, distinct from accepted historical record keys. */
 export function isSafeWorkspaceId(value: unknown): value is string {
@@ -52,6 +61,26 @@ export function isSafeWorkspaceId(value: unknown): value is string {
     typeof value === 'string' &&
     /^[A-Za-z0-9_-]{1,128}$/.test(value) &&
     !RESERVED_WORKSPACE_ID.test(value)
+  );
+}
+
+// Historical desktop slugs are ASCII; 255 bytes is the filesystem segment cap.
+const WORKSPACE_ID_MAX = 255;
+
+/**
+ * Whether `value` matches the full W5 workspace-id charset (both alternatives
+ * of `CoreWorkspaceRecordsWorkspaceIdSchema`): the portable form
+ * `[A-Za-z0-9_-]{1,128}` or the historical lowercase form
+ * `[a-z0-9][a-z0-9-]{0,254}`, in either case without Windows device names.
+ */
+export function isWorkspaceId(value: unknown): value is string {
+  if (typeof value !== 'string' || value === '') return false;
+  if (/^[A-Za-z0-9_-]{1,128}$/.test(value))
+    return !RESERVED_WORKSPACE_ID.test(value);
+  return (
+    value.length <= WORKSPACE_ID_MAX &&
+    /^[a-z0-9][a-z0-9-]*$/.test(value) &&
+    !isWindowsDeviceName(value)
   );
 }
 

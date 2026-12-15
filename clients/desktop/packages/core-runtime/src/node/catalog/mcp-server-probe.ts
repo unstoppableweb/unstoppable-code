@@ -1,0 +1,2455 @@
+// eslint-disable-next-line admitted-writers/no-unadmitted-write -- spawns stdio MCP servers for probes and PATH lookups, never writes collections; remove when readCollectionMcpRefs moves to collection-store.
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import type { LookupAddress } from 'node:dns';
+import { lookup } from 'node:dns/promises';
+import * as fs from 'node:fs/promises';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { BlockList, isIP, type LookupFunction } from 'node:net';
+import { dirname, join, resolve } from 'node:path';
+import {
+  mcpHttpAuthTargetKey,
+  type McpHttpAuthHandler,
+  type McpHttpAuthTarget,
+  type McpServerConfigData,
+  type McpServerData,
+  type McpServerDefinitionData,
+  type McpServerIndexEntry,
+} from '@canopy/protocol/mcp-servers';
+import type {
+  CatalogDetectedMcpServerInfo,
+  CatalogMcpServerDetectedListResult,
+  CatalogMcpServerDetectedSelections,
+  CatalogMcpServerHealthCheckResult,
+  CatalogMcpServerStatusEntry,
+  CatalogMcpServerTestConnectionResult,
+  CatalogMcpServerToolsCacheEntry,
+} from '@canopy/protocol/canopy-core';
+import type { PlatformOperatingSystem } from '../../platform/platform-services';
+import {
+  computeMcpToolsSourceFingerprint,
+  type FindMcpAccountConnection,
+} from './mcp-server-fingerprint';
+import {
+  getMcpHttpAuthDefault,
+  McpConfigNotFoundError,
+  type McpProcessFileLock,
+  type McpServerDiskRepository,
+} from './mcp-server-repository';
+import {
+  areMcpServerArgsSafe,
+  isMcpServerCommandSafe,
+  mcpServerCommandRefusalMessage,
+  SAFE_MCP_SERVER_ID_RE,
+  sanitizeMcpServerEnvVars,
+} from './mcp-server-security';
+
+export const MCP_ACCEPT_HEADER = 'application/json, text/event-stream';
+export const MCP_PROTOCOL_VERSION = '2025-06-18';
+const MCP_SUPPORTED_PROTOCOL_VERSIONS = new Set([
+  MCP_PROTOCOL_VERSION,
+  '2025-03-26',
+  '2024-11-05',
+]);
+export const MCP_DISCOVERY_MAX_RESPONSE_BYTES = 1024 * 1024;
+export const MCP_DISCOVERY_MAX_TOOLS = 10_000;
+export const MCP_DISCOVERY_MAX_TOOL_NAME_BYTES = 1024;
+export const MCP_DISCOVERY_MAX_TOOL_PAGES = 100;
+export const MCP_DISCOVERY_MAX_TOOLS_DURATION_MS = 60_000;
+const MCP_MAX_REDIRECTS = 5;
+const MCP_SESSION_CLOSE_TIMEOUT_MS = 1_000;
+
+const PRIVATE_NETWORKS = new BlockList();
+const LOOPBACK_NETWORKS = new BlockList();
+LOOPBACK_NETWORKS.addSubnet('127.0.0.0', 8, 'ipv4');
+LOOPBACK_NETWORKS.addAddress('::1', 'ipv6');
+PRIVATE_NETWORKS.addSubnet('0.0.0.0', 8, 'ipv4');
+PRIVATE_NETWORKS.addSubnet('10.0.0.0', 8, 'ipv4');
+PRIVATE_NETWORKS.addSubnet('100.64.0.0', 10, 'ipv4');
+PRIVATE_NETWORKS.addSubnet('127.0.0.0', 8, 'ipv4');
+PRIVATE_NETWORKS.addSubnet('169.254.0.0', 16, 'ipv4');
+PRIVATE_NETWORKS.addSubnet('172.16.0.0', 12, 'ipv4');
+PRIVATE_NETWORKS.addSubnet('192.0.0.0', 24, 'ipv4');
+PRIVATE_NETWORKS.addSubnet('192.0.2.0', 24, 'ipv4');
+PRIVATE_NETWORKS.addSubnet('192.88.99.0', 24, 'ipv4');
+PRIVATE_NETWORKS.addSubnet('192.168.0.0', 16, 'ipv4');
+PRIVATE_NETWORKS.addSubnet('198.18.0.0', 15, 'ipv4');
+PRIVATE_NETWORKS.addSubnet('198.51.100.0', 24, 'ipv4');
+PRIVATE_NETWORKS.addSubnet('203.0.113.0', 24, 'ipv4');
+PRIVATE_NETWORKS.addSubnet('224.0.0.0', 4, 'ipv4');
+PRIVATE_NETWORKS.addSubnet('240.0.0.0', 4, 'ipv4');
+PRIVATE_NETWORKS.addAddress('::', 'ipv6');
+PRIVATE_NETWORKS.addAddress('::1', 'ipv6');
+PRIVATE_NETWORKS.addSubnet('64:ff9b:1::', 48, 'ipv6');
+PRIVATE_NETWORKS.addSubnet('100::', 64, 'ipv6');
+PRIVATE_NETWORKS.addSubnet('2001::', 23, 'ipv6');
+PRIVATE_NETWORKS.addSubnet('fc00::', 7, 'ipv6');
+PRIVATE_NETWORKS.addSubnet('fe80::', 10, 'ipv6');
+PRIVATE_NETWORKS.addSubnet('ff00::', 8, 'ipv6');
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export class McpProbeDiscoveryError extends Error {
+  constructor(
+    message: string,
+    readonly kind:
+      | 'invalid'
+      | 'timeout'
+      | 'network'
+      | 'auth'
+      | 'http'
+      | 'rpc'
+      | 'tools-http',
+    readonly phase: 'initialize' | 'tools',
+    readonly statusCode?: number,
+  ) {
+    super(message);
+    this.name = 'McpToolDiscoveryError';
+  }
+}
+
+interface PinnedHttpAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+interface SafeHttpTarget {
+  url: URL;
+  addresses: PinnedHttpAddress[];
+}
+
+function isPrivateAddress(address: string): boolean {
+  const family = isIP(address);
+  return (
+    (family === 4 && PRIVATE_NETWORKS.check(address, 'ipv4')) ||
+    (family === 6 && PRIVATE_NETWORKS.check(address, 'ipv6'))
+  );
+}
+
+function isLoopbackAddress(address: string): boolean {
+  const family = isIP(address);
+  return (
+    (family === 4 && LOOPBACK_NETWORKS.check(address, 'ipv4')) ||
+    (family === 6 && LOOPBACK_NETWORKS.check(address, 'ipv6'))
+  );
+}
+
+function isExplicitLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  return normalized === 'localhost' || isLoopbackAddress(normalized);
+}
+
+function normalizeError(error: unknown, fallbackMessage: string): Error {
+  if (error instanceof Error) return error;
+  const normalized = new Error(
+    isRecord(error) && typeof error.message === 'string'
+      ? error.message
+      : fallbackMessage,
+  );
+  if (isRecord(error) && typeof error.name === 'string') {
+    normalized.name = error.name;
+  }
+  return normalized;
+}
+
+function isAbortLikeError(error: unknown): boolean {
+  const name =
+    error instanceof Error || isRecord(error) ? error.name : undefined;
+  const message =
+    error instanceof Error || isRecord(error) ? error.message : undefined;
+  return (
+    name === 'AbortError' ||
+    (typeof message === 'string' && /abort|timeout/i.test(message))
+  );
+}
+
+function requestDeadline(
+  timeoutMs: number,
+  caller?: AbortSignal,
+): { signal: AbortSignal; clear: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return {
+    signal: caller
+      ? AbortSignal.any([caller, controller.signal])
+      : controller.signal,
+    clear: () => clearTimeout(timer),
+  };
+}
+
+export async function resolveSafeMcpHttpTarget(
+  rawUrl: string,
+  phase: 'initialize' | 'tools',
+  signal: AbortSignal,
+): Promise<SafeHttpTarget> {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    throw new McpProbeDiscoveryError(
+      'MCP endpoint URL is invalid',
+      'invalid',
+      phase,
+    );
+  }
+  if (
+    (url.protocol !== 'http:' && url.protocol !== 'https:') ||
+    url.username !== '' ||
+    url.password !== ''
+  ) {
+    throw new McpProbeDiscoveryError(
+      'MCP endpoint must use HTTP(S) without embedded credentials',
+      'invalid',
+      phase,
+    );
+  }
+  const lookupHostname = url.hostname.replace(/^\[|\]$/g, '');
+  const addresses = await new Promise<LookupAddress[]>((resolveDns, reject) => {
+    const onAbort = (): void => {
+      reject(normalizeError(signal.reason, 'MCP DNS lookup aborted'));
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    void lookup(lookupHostname, { all: true, verbatim: true }).then(
+      (result) => {
+        signal.removeEventListener('abort', onAbort);
+        resolveDns(result);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(normalizeError(error, 'MCP DNS lookup failed'));
+      },
+    );
+  });
+  const explicitlyConfiguredLoopback = isExplicitLoopbackHostname(url.hostname);
+  if (
+    addresses.length === 0 ||
+    addresses.some(
+      ({ address }) =>
+        isPrivateAddress(address) &&
+        !(explicitlyConfiguredLoopback && isLoopbackAddress(address)),
+    )
+  ) {
+    throw new McpProbeDiscoveryError(
+      'MCP endpoint resolves to a private or reserved network address',
+      'invalid',
+      phase,
+    );
+  }
+  return {
+    url,
+    addresses: addresses.map(({ address, family }) => ({
+      address,
+      family: family === 6 ? 6 : 4,
+    })),
+  };
+}
+
+interface PinnedRequestOptions {
+  method: string;
+  headers: Record<string, string>;
+  signal: AbortSignal;
+  lookup: LookupFunction;
+  autoSelectFamily: boolean;
+}
+
+function requestPinnedHttpResponse(
+  url: URL,
+  addresses: PinnedHttpAddress[],
+  method: 'POST' | 'DELETE',
+  headers: Record<string, string>,
+  body: string | undefined,
+  signal: AbortSignal,
+): Promise<Response> {
+  return new Promise((resolveResponse, reject) => {
+    if (addresses.length === 0) {
+      reject(new Error('HTTP endpoint has no validated network address'));
+      return;
+    }
+    const pinnedLookup: LookupFunction = (
+      _hostname,
+      options,
+      callback,
+    ): void => {
+      if (options.all) {
+        callback(null, addresses);
+        return;
+      }
+      const address =
+        addresses.find((candidate) => candidate.family === options.family) ??
+        addresses[0];
+      callback(null, address.address, address.family);
+    };
+    const requestOptions: PinnedRequestOptions = {
+      method,
+      headers,
+      signal,
+      lookup: pinnedLookup,
+      autoSelectFamily: true,
+    };
+    const req = (url.protocol === 'https:' ? httpsRequest : httpRequest)(
+      url,
+      requestOptions,
+      (incoming) => {
+        const responseHeaders = new Headers();
+        for (const [name, value] of Object.entries(incoming.headers)) {
+          if (Array.isArray(value)) {
+            for (const item of value) responseHeaders.append(name, item);
+          } else if (value !== undefined) {
+            responseHeaders.set(name, value);
+          }
+        }
+        const status = incoming.statusCode ?? 500;
+        const bodyless = status === 204 || status === 205 || status === 304;
+        if (bodyless) incoming.on('error', reject).resume();
+        let streamClosed = false;
+        let onAbort: (() => void) | undefined;
+        const cleanupAbort = (): void => {
+          if (onAbort) {
+            signal.removeEventListener('abort', onAbort);
+            onAbort = undefined;
+          }
+        };
+        const responseBody = bodyless
+          ? null
+          : new ReadableStream<Uint8Array>({
+              start(controller): void {
+                onAbort = (): void => {
+                  if (streamClosed) return;
+                  streamClosed = true;
+                  cleanupAbort();
+                  const reason = normalizeError(
+                    signal.reason,
+                    'Request aborted',
+                  );
+                  if (reason.name === 'Error') reason.name = 'AbortError';
+                  incoming.destroy();
+                  req.destroy();
+                  controller.error(reason);
+                };
+                if (signal.aborted) {
+                  onAbort();
+                  return;
+                }
+                signal.addEventListener('abort', onAbort, { once: true });
+                incoming.on('data', (chunk: Buffer): void => {
+                  if (streamClosed) return;
+                  controller.enqueue(chunk);
+                });
+                incoming.on('end', (): void => {
+                  if (streamClosed) return;
+                  streamClosed = true;
+                  cleanupAbort();
+                  controller.close();
+                });
+                incoming.on('error', (error): void => {
+                  if (streamClosed) return;
+                  streamClosed = true;
+                  cleanupAbort();
+                  controller.error(error);
+                });
+                incoming.on('close', (): void => {
+                  if (streamClosed) return;
+                  streamClosed = true;
+                  cleanupAbort();
+                  controller.close();
+                });
+              },
+              cancel(): void {
+                streamClosed = true;
+                cleanupAbort();
+                incoming.destroy();
+                req.destroy();
+              },
+            });
+        resolveResponse(
+          new Response(responseBody, {
+            status,
+            statusText: incoming.statusMessage,
+            headers: responseHeaders,
+          }),
+        );
+      },
+    );
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+function isRedirectStatus(status: number): boolean {
+  return (
+    status === 301 ||
+    status === 302 ||
+    status === 303 ||
+    status === 307 ||
+    status === 308
+  );
+}
+
+async function fetchWithSafeRedirects(
+  url: string,
+  headers: Record<string, string>,
+  body: Record<string, unknown>,
+  signal: AbortSignal,
+  phase: 'initialize' | 'tools',
+  safeTarget?: SafeHttpTarget,
+): Promise<{ response: Response; endpoint: URL; target: SafeHttpTarget }> {
+  const target =
+    safeTarget ?? (await resolveSafeMcpHttpTarget(url, phase, signal));
+  let requestUrl = target.url;
+  let redirects = 0;
+  const encodedBody = JSON.stringify(body);
+  while (true) {
+    signal.throwIfAborted();
+    const response = await requestPinnedHttpResponse(
+      requestUrl,
+      target.addresses,
+      'POST',
+      headers,
+      encodedBody,
+      signal,
+    );
+    if (!isRedirectStatus(response.status)) {
+      return { response, endpoint: requestUrl, target };
+    }
+    const location = response.headers.get('location');
+    await response.body?.cancel().catch(() => undefined);
+    if (!location) return { response, endpoint: requestUrl, target };
+    if (redirects >= MCP_MAX_REDIRECTS) {
+      throw new McpProbeDiscoveryError(
+        `MCP redirect limit of ${String(MCP_MAX_REDIRECTS)} exceeded`,
+        'invalid',
+        phase,
+      );
+    }
+    let redirectUrl: URL;
+    try {
+      redirectUrl = new URL(location, requestUrl);
+    } catch {
+      throw new McpProbeDiscoveryError(
+        'MCP redirect has an invalid Location header',
+        'invalid',
+        phase,
+      );
+    }
+    if (
+      redirectUrl.origin !== target.url.origin ||
+      redirectUrl.username !== '' ||
+      redirectUrl.password !== ''
+    ) {
+      throw new McpProbeDiscoveryError(
+        'MCP redirect must remain on the configured HTTP(S) origin',
+        'invalid',
+        phase,
+      );
+    }
+    requestUrl = redirectUrl;
+    redirects += 1;
+  }
+}
+
+function assertBoundedContentLength(
+  response: Response,
+  maxBytes: number,
+): void {
+  const contentLengthHeader = response.headers.get('content-length');
+  if (contentLengthHeader) {
+    const contentLength = Number(contentLengthHeader);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      throw new Error(`MCP response exceeds ${String(maxBytes)} bytes`);
+    }
+  }
+}
+
+async function readBoundedText(
+  response: Response,
+  maxBytes: number,
+): Promise<{ text: string; bytesRead: number }> {
+  assertBoundedContentLength(response, maxBytes);
+  const reader = response.body?.getReader();
+  if (!reader) return { text: '', bytesRead: 0 };
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          throw new Error(`MCP response exceeds ${String(maxBytes)} bytes`);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  const combined = Buffer.concat(chunks);
+  return { text: combined.toString('utf8'), bytesRead: totalBytes };
+}
+
+function isMatchingJsonRpcResponse(
+  value: unknown,
+  expectedId: number | string | undefined,
+): value is Record<string, unknown> {
+  if (!isRecord(value)) return false;
+  if (!('result' in value) && !('error' in value)) return false;
+  if (typeof value.method === 'string') return false;
+  if (expectedId !== undefined && value.id !== expectedId) return false;
+  return true;
+}
+
+function extractMatchingSseJsonRpc(
+  dataLines: readonly string[],
+  expectedId: number | string | undefined,
+): Record<string, unknown> | null {
+  if (dataLines.length === 0) return null;
+  const payload = dataLines.join('\n').trim();
+  if (!payload) return null;
+  try {
+    const parsed: unknown = JSON.parse(payload);
+    if (isMatchingJsonRpcResponse(parsed, expectedId)) {
+      return parsed;
+    }
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        if (isMatchingJsonRpcResponse(item, expectedId)) {
+          return item;
+        }
+      }
+    }
+  } catch {
+    // Ignore non-JSON SSE events.
+  }
+  return null;
+}
+
+async function readSseJsonRpcResponse(
+  response: Response,
+  maxBytes: number,
+  expectedId: number | string | undefined,
+): Promise<{ message: Record<string, unknown> | null; bytesRead: number }> {
+  assertBoundedContentLength(response, maxBytes);
+  const reader = response.body?.getReader();
+  if (!reader) return { message: null, bytesRead: 0 };
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let dataLines: string[] = [];
+  let totalBytes = 0;
+
+  const processLine = (line: string): Record<string, unknown> | null => {
+    if (line.length === 0) {
+      const matched = extractMatchingSseJsonRpc(dataLines, expectedId);
+      dataLines = [];
+      return matched;
+    }
+    if (line.startsWith('data:')) {
+      const rest = line.slice(5);
+      dataLines.push(rest.startsWith(' ') ? rest.slice(1) : rest);
+    }
+    return null;
+  };
+
+  const drainLines = (final: boolean): Record<string, unknown> | null => {
+    let cursor = 0;
+    while (cursor < buffer.length) {
+      const lf = buffer.indexOf('\n', cursor);
+      const cr = buffer.indexOf('\r', cursor);
+      let lineEnd: number;
+      let nextCursor: number;
+      if (cr !== -1 && (lf === -1 || cr < lf)) {
+        if (cr === buffer.length - 1 && !final) {
+          // Wait for the next chunk to tell CR apart from CRLF.
+          break;
+        }
+        lineEnd = cr;
+        nextCursor =
+          cr + 1 < buffer.length && buffer[cr + 1] === '\n' ? cr + 2 : cr + 1;
+      } else if (lf !== -1) {
+        lineEnd = lf;
+        nextCursor = lf + 1;
+      } else {
+        break;
+      }
+      const line = buffer.slice(cursor, lineEnd);
+      cursor = nextCursor;
+      const matched = processLine(line);
+      if (matched) return matched;
+    }
+    buffer = buffer.slice(cursor);
+    if (final) {
+      if (buffer.length > 0) {
+        const matched = processLine(buffer);
+        buffer = '';
+        if (matched) return matched;
+      }
+      const matched = extractMatchingSseJsonRpc(dataLines, expectedId);
+      dataLines = [];
+      return matched;
+    }
+    return null;
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          throw new Error(`MCP response exceeds ${String(maxBytes)} bytes`);
+        }
+        buffer += decoder.decode(value, { stream: true });
+      }
+      if (done) {
+        buffer += decoder.decode();
+      }
+      const matched = drainLines(done);
+      if (matched) {
+        return { message: matched, bytesRead: totalBytes };
+      }
+      if (done) {
+        return { message: null, bytesRead: totalBytes };
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+}
+
+async function readMcpJsonRpcResponse(
+  response: Response,
+  phase: 'initialize' | 'tools',
+  expectedId?: number | string,
+): Promise<{ message: Record<string, unknown> | null; bytesRead: number }> {
+  try {
+    const contentType = (
+      response.headers.get('content-type') ?? ''
+    ).toLowerCase();
+    if (contentType.includes('text/event-stream')) {
+      return await readSseJsonRpcResponse(
+        response,
+        MCP_DISCOVERY_MAX_RESPONSE_BYTES,
+        expectedId,
+      );
+    }
+    const { text, bytesRead } = await readBoundedText(
+      response,
+      MCP_DISCOVERY_MAX_RESPONSE_BYTES,
+    );
+    const trimmed = text.trim();
+    if (!trimmed) return { message: null, bytesRead };
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!isRecord(parsed)) {
+      throw new Error('MCP response is not a JSON object');
+    }
+    return { message: parsed, bytesRead };
+  } catch (error) {
+    if (error instanceof McpProbeDiscoveryError) throw error;
+    const message = error instanceof Error ? error.message : 'Unknown error';
+    throw new McpProbeDiscoveryError(
+      isAbortLikeError(error)
+        ? message
+        : `Invalid MCP response body: ${message}`,
+      isAbortLikeError(error) ? 'timeout' : 'invalid',
+      phase,
+    );
+  }
+}
+
+interface McpToolsPage {
+  readonly message: Readonly<Record<string, unknown>> | null;
+  readonly responseBytes: number;
+}
+
+type McpToolsPageRequest = (
+  request: { jsonrpc: '2.0'; id: number; method: 'tools/list'; params: object },
+  timeoutMs: number,
+) => Promise<McpToolsPage>;
+
+async function listMcpToolNames(
+  requestPage: McpToolsPageRequest,
+  maxResponseBytes: number,
+): Promise<string[]> {
+  const toolNames: string[] = [];
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+  let requestId = 2;
+  let totalResponseBytes = 0;
+  let pageCount = 0;
+  const toolsDeadline = Date.now() + MCP_DISCOVERY_MAX_TOOLS_DURATION_MS;
+  do {
+    if (
+      pageCount >= MCP_DISCOVERY_MAX_TOOL_PAGES ||
+      Date.now() >= toolsDeadline
+    ) {
+      throw new McpProbeDiscoveryError(
+        'MCP tools pagination exceeded its request or duration limit',
+        'timeout',
+        'tools',
+      );
+    }
+    pageCount += 1;
+    const page = await requestPage(
+      {
+        jsonrpc: '2.0',
+        id: requestId,
+        method: 'tools/list',
+        params: cursor ? { cursor } : {},
+      },
+      Math.min(10_000, Math.max(1, toolsDeadline - Date.now())),
+    );
+    requestId += 1;
+    totalResponseBytes += page.responseBytes;
+    if (totalResponseBytes > maxResponseBytes) {
+      throw new McpProbeDiscoveryError(
+        `MCP tools responses exceed ${String(maxResponseBytes)} bytes`,
+        'invalid',
+        'tools',
+      );
+    }
+    const toolsData = page.message ?? {};
+    if (toolsData.error) {
+      const rpcError = toolsData.error;
+      throw new McpProbeDiscoveryError(
+        isRecord(rpcError) && typeof rpcError.message === 'string'
+          ? rpcError.message
+          : JSON.stringify(rpcError),
+        'rpc',
+        'tools',
+      );
+    }
+    if (!('result' in toolsData)) {
+      throw new McpProbeDiscoveryError(
+        'Invalid MCP tools response — missing result or error field',
+        'invalid',
+        'tools',
+      );
+    }
+    const result = toolsData.result;
+    if (!isRecord(result) || !Array.isArray(result.tools)) {
+      throw new McpProbeDiscoveryError(
+        'Invalid MCP tools response — missing tools array',
+        'invalid',
+        'tools',
+      );
+    }
+    const tools = result.tools;
+    if (toolNames.length + tools.length > MCP_DISCOVERY_MAX_TOOLS) {
+      throw new McpProbeDiscoveryError(
+        `MCP tools response exceeds ${String(MCP_DISCOVERY_MAX_TOOLS)} tools`,
+        'invalid',
+        'tools',
+      );
+    }
+    toolNames.push(
+      ...tools.map((tool) => {
+        const name =
+          isRecord(tool) && typeof tool.name === 'string' ? tool.name : '';
+        if (Buffer.byteLength(name) > MCP_DISCOVERY_MAX_TOOL_NAME_BYTES) {
+          throw new McpProbeDiscoveryError(
+            `MCP tool name exceeds ${String(MCP_DISCOVERY_MAX_TOOL_NAME_BYTES)} bytes`,
+            'invalid',
+            'tools',
+          );
+        }
+        return name;
+      }),
+    );
+    const nextCursor = result.nextCursor;
+    if (nextCursor === undefined || nextCursor === null) {
+      cursor = undefined;
+    } else if (typeof nextCursor !== 'string' || nextCursor.length === 0) {
+      throw new McpProbeDiscoveryError(
+        'Invalid MCP tools response — nextCursor must be a non-empty string',
+        'invalid',
+        'tools',
+      );
+    } else if (seenCursors.has(nextCursor)) {
+      throw new McpProbeDiscoveryError(
+        'Invalid MCP tools response — repeated nextCursor',
+        'invalid',
+        'tools',
+      );
+    } else {
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
+    }
+  } while (cursor);
+  return toolNames.filter((name) => name.length > 0);
+}
+
+function mergeConfigIntoDefinition(
+  definition: McpServerDefinitionData,
+  config: McpServerConfigData,
+): McpServerDefinitionData {
+  const merged: McpServerDefinitionData = { ...definition };
+  if (config.extraArgs.length > 0) {
+    merged.args = [...(definition.args ?? []), ...config.extraArgs];
+  }
+  if (Object.keys(config.extraHeaders).length > 0 || config.authToken) {
+    const headers: Record<string, string> = {
+      ...(definition.headers ?? {}),
+      ...config.extraHeaders,
+    };
+    if (config.authToken) headers.Authorization = `Bearer ${config.authToken}`;
+    merged.headers = headers;
+  }
+  return merged;
+}
+
+function encodeMcpMessage(message: Record<string, unknown>): string {
+  return `${JSON.stringify(message)}\n`;
+}
+
+function parseMcpMessages(buffer: Buffer): {
+  messages: { message: Record<string, unknown>; bytes: number }[];
+  remaining: Buffer;
+} {
+  const messages: { message: Record<string, unknown>; bytes: number }[] = [];
+  let remaining = buffer;
+  for (
+    let end = remaining.indexOf(0x0a);
+    end !== -1;
+    end = remaining.indexOf(0x0a)
+  ) {
+    const line = remaining.subarray(0, end).toString('utf8').trim();
+    remaining = remaining.subarray(end + 1);
+    if (line.length === 0) continue;
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (isRecord(parsed)) {
+        messages.push({ message: parsed, bytes: end + 1 });
+      }
+    } catch {
+      // Skip non-JSON-RPC log lines on stdout.
+    }
+  }
+  return { messages, remaining };
+}
+
+function healthFromConnectionTest(
+  result: CatalogMcpServerTestConnectionResult,
+  probeStartedAt?: string,
+): CatalogMcpServerHealthCheckResult {
+  const authFailure =
+    result.message === 'Authentication failed' ||
+    (result.message === 'MCP tools/list failed' &&
+      (result.error?.startsWith('HTTP 401') === true ||
+        result.error?.startsWith('HTTP 403') === true));
+  return {
+    serverId: result.serverId,
+    ...(result.configId ? { configId: result.configId } : {}),
+    status: result.success
+      ? 'healthy'
+      : authFailure
+        ? 'needs_auth'
+        : result.endpointReachable
+          ? 'healthy'
+          : 'unhealthy',
+    message: result.message,
+    ...(result.responseTime !== undefined
+      ? { responseTime: result.responseTime }
+      : {}),
+    checkedAt: new Date().toISOString(),
+    ...(probeStartedAt !== undefined ? { probeStartedAt } : {}),
+  };
+}
+
+interface ToolsCacheFile {
+  version: 1;
+  entries: Record<string, CatalogMcpServerToolsCacheEntry>;
+}
+
+function normalizeToolsCache(value: unknown): ToolsCacheFile {
+  if (!isRecord(value) || value.version !== 1 || !isRecord(value.entries)) {
+    return { version: 1, entries: {} };
+  }
+  const entries: Record<string, CatalogMcpServerToolsCacheEntry> = {};
+  for (const [key, raw] of Object.entries(value.entries)) {
+    if (
+      isRecord(raw) &&
+      Array.isArray(raw.tools) &&
+      raw.tools.every((tool) => typeof tool === 'string') &&
+      typeof raw.discoveredAt === 'string'
+    ) {
+      entries[key] = {
+        tools: [...raw.tools],
+        discoveredAt: raw.discoveredAt,
+        ...(typeof raw.sourceFingerprint === 'string'
+          ? { sourceFingerprint: raw.sourceFingerprint }
+          : {}),
+      };
+    }
+  }
+  return { version: 1, entries };
+}
+
+function resolveHttpAuthHandlerForSelection(
+  selections: CatalogMcpServerDetectedSelections,
+  target: McpHttpAuthTarget,
+  defaultHandler: McpHttpAuthHandler,
+): { handler: McpHttpAuthHandler; source: 'default' | 'override' } {
+  const preferences = selections.mcpHttpAuthPreferences;
+  if (!preferences || preferences.length === 0) {
+    return { handler: defaultHandler, source: 'default' };
+  }
+  const key = mcpHttpAuthTargetKey(target);
+  for (let index = preferences.length - 1; index >= 0; index -= 1) {
+    const preference = preferences[index];
+    if (mcpHttpAuthTargetKey(preference.target) !== key) continue;
+    return { handler: preference.handler, source: 'override' };
+  }
+  return { handler: defaultHandler, source: 'default' };
+}
+
+/**
+ * CAN-9905 (CAN-5920 q-27): the host's resolved user environment for stdio
+ * probes. Core-daemon's own PATH is system-only, so it looks the command up
+ * on the user's PATH and builds the server env from an allowlist instead of
+ * spreading its process env. Absent (Electron main), probes keep using the
+ * process env.
+ */
+export interface McpProbeUserEnvironment {
+  findCommand(
+    command: string,
+  ): Promise<{ readonly found: boolean; readonly hint?: string }>;
+  serverEnvironment(
+    serverEnv: Readonly<Record<string, string>>,
+  ): Promise<Record<string, string>>;
+}
+
+export interface McpServerProbeServiceOptions {
+  readonly platform?: PlatformOperatingSystem;
+  readonly withProcessFileLock?: McpProcessFileLock;
+  readonly findAccountConnection?: FindMcpAccountConnection;
+  readonly userEnvironment?: McpProbeUserEnvironment;
+}
+
+export class McpServerProbeService {
+  private readonly endpointHealth = new Map<
+    string,
+    CatalogMcpServerHealthCheckResult
+  >();
+  private readonly endpointHealthGenerations = new Map<string, number>();
+  private toolsCacheQueue: Promise<void> = Promise.resolve();
+  private readonly platform: PlatformOperatingSystem;
+  private readonly withProcessFileLock: McpProcessFileLock | undefined;
+  private readonly findAccountConnection: FindMcpAccountConnection | undefined;
+  private readonly userEnvironment: McpProbeUserEnvironment | undefined;
+
+  constructor(
+    private readonly repository: McpServerDiskRepository,
+    options?: McpServerProbeServiceOptions,
+  ) {
+    this.platform = options?.platform ?? 'darwin';
+    this.withProcessFileLock = options?.withProcessFileLock;
+    this.findAccountConnection = options?.findAccountConnection;
+    this.userEnvironment = options?.userEnvironment;
+  }
+
+  getHealthGeneration(serverId: string): number {
+    return this.endpointHealthGenerations.get(serverId) ?? 0;
+  }
+
+  recordHealth(
+    result: CatalogMcpServerHealthCheckResult,
+    expectedGeneration?: number,
+  ): boolean {
+    if (
+      expectedGeneration !== undefined &&
+      this.getHealthGeneration(result.serverId) !== expectedGeneration
+    ) {
+      return false;
+    }
+    this.endpointHealth.set(result.serverId, result);
+    return true;
+  }
+
+  clearHealthForServer(serverId: string): void {
+    this.endpointHealth.delete(serverId);
+    this.endpointHealthGenerations.set(
+      serverId,
+      this.getHealthGeneration(serverId) + 1,
+    );
+  }
+
+  private async resolveDefinitionForTest(
+    serverId: string,
+    configId?: string,
+  ): Promise<{
+    baseDefinition: McpServerDefinitionData;
+    definition: McpServerDefinitionData;
+    envVars: Record<string, string>;
+    config?: McpServerConfigData;
+  }> {
+    const file = await this.repository.readServerRaw(serverId);
+    const { definition, configs } = file.server;
+    const config = configId
+      ? configs.find((candidate) => candidate.id === configId)
+      : (configs.find((candidate) => candidate.enabled) ?? configs[0]);
+    if (!config) {
+      if (configId) {
+        throw new McpConfigNotFoundError('config');
+      }
+      return { baseDefinition: definition, definition, envVars: {} };
+    }
+    return {
+      baseDefinition: definition,
+      definition: mergeConfigIntoDefinition(definition, config),
+      envVars: config.envVars,
+      config,
+    };
+  }
+
+  private async computeToolsSourceFingerprint(
+    definition: McpServerDefinitionData,
+    config: McpServerConfigData,
+    oauthRevision = 'missing',
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const [indexEntry, defaultHandler] = await Promise.all([
+      this.repository.readAccountIndexEntry(definition.id),
+      this.repository.readDefaultHttpAuthHandler(),
+    ]);
+    const handler = getMcpHttpAuthDefault(
+      definition,
+      indexEntry,
+      defaultHandler,
+    );
+    const connection =
+      handler === 'account' &&
+      this.findAccountConnection &&
+      (indexEntry?.accountConnectionId !== undefined ||
+        definition.curated?.key !== undefined)
+        ? await this.findAccountConnection(
+            {
+              ...(definition.curated?.key !== undefined
+                ? { curatedKey: definition.curated.key }
+                : {}),
+              ...(indexEntry?.accountConnectionId !== undefined
+                ? { accountConnectionId: indexEntry.accountConnectionId }
+                : {}),
+              configId: config.id,
+            },
+            signal,
+          ).catch((): undefined => undefined)
+        : undefined;
+    return computeMcpToolsSourceFingerprint({
+      definition,
+      config,
+      oauthRevision,
+      handler,
+      accountConnectionId: indexEntry?.accountConnectionId,
+      connection,
+    });
+  }
+
+  private async readToolsCache(): Promise<ToolsCacheFile> {
+    try {
+      const text = await fs.readFile(this.repository.toolsCachePath(), 'utf8');
+      return normalizeToolsCache(JSON.parse(text));
+    } catch {
+      return { version: 1, entries: {} };
+    }
+  }
+
+  private async writeToolsCacheEntry(
+    serverId: string,
+    configId: string,
+    entry: CatalogMcpServerToolsCacheEntry,
+  ): Promise<void> {
+    const filePath = this.repository.toolsCachePath();
+    const runLocked = async (): Promise<void> => {
+      const cache = await this.readToolsCache();
+      cache.entries[`${serverId}:${configId}`] = {
+        tools: [...entry.tools],
+        discoveredAt: entry.discoveredAt,
+        ...(entry.sourceFingerprint
+          ? { sourceFingerprint: entry.sourceFingerprint }
+          : {}),
+      };
+      const tmp = `${filePath}.${String(process.pid)}.${randomUUID()}.tmp`;
+      await fs.mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
+      try {
+        // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes MCP tools cache temp file (repository.toolsCachePath()), never collections; remove when readCollectionMcpRefs moves to collection-store.
+        await fs.writeFile(tmp, JSON.stringify(cache, null, 2), {
+          encoding: 'utf8',
+          mode: 0o600,
+        });
+        // eslint-disable-next-line admitted-writers/no-unadmitted-write -- commits MCP tools cache file (repository.toolsCachePath()), never collections; remove when readCollectionMcpRefs moves to collection-store.
+        await fs.rename(tmp, filePath);
+      } catch (error) {
+        // eslint-disable-next-line admitted-writers/no-unadmitted-write -- removes failed MCP tools cache temp file, never collections; remove when readCollectionMcpRefs moves to collection-store.
+        await fs.unlink(tmp).catch((): void => undefined);
+        throw error;
+      }
+    };
+    const mutation = this.toolsCacheQueue.then(() =>
+      this.withProcessFileLock
+        ? this.withProcessFileLock([filePath], runLocked)
+        : runLocked(),
+    );
+    this.toolsCacheQueue = mutation.catch(() => undefined);
+    await mutation;
+  }
+
+  async getTools(
+    serverId: string,
+    configId?: string,
+    oauthRevision?: string,
+    signal?: AbortSignal,
+  ): Promise<CatalogMcpServerToolsCacheEntry | null> {
+    if (!serverId || !SAFE_MCP_SERVER_ID_RE.test(serverId)) {
+      throw new Error(`Invalid MCP server id: ${serverId}`);
+    }
+    if (configId && !SAFE_MCP_SERVER_ID_RE.test(configId)) {
+      throw new Error(`Invalid MCP server config id: ${configId}`);
+    }
+    const file = await this.repository.readServerRaw(serverId);
+    const config = configId
+      ? file.server.configs.find((entry) => entry.id === configId)
+      : (file.server.configs.find((entry) => entry.enabled) ??
+        file.server.configs[0]);
+    if (configId && !config) {
+      throw new McpConfigNotFoundError('config');
+    }
+    if (!config) return null;
+    const expectedFingerprint = await this.computeToolsSourceFingerprint(
+      file.server.definition,
+      config,
+      oauthRevision ?? 'missing',
+      signal,
+    );
+    const cache = await this.readToolsCache();
+    const entry = cache.entries[`${serverId}:${config.id}`];
+    if (!entry || entry.sourceFingerprint !== expectedFingerprint) {
+      return null;
+    }
+    return {
+      tools: [...entry.tools],
+      discoveredAt: entry.discoveredAt,
+      ...(entry.sourceFingerprint
+        ? { sourceFingerprint: entry.sourceFingerprint }
+        : {}),
+    };
+  }
+
+  private async checkHttpHealth(
+    serverId: string,
+    configId: string | undefined,
+    def: McpServerDefinitionData,
+    startTime: number,
+    signal?: AbortSignal,
+  ): Promise<CatalogMcpServerHealthCheckResult> {
+    if (!def.url) {
+      return {
+        serverId,
+        ...(configId ? { configId } : {}),
+        status: 'unhealthy',
+        message: 'No URL configured',
+        checkedAt: new Date().toISOString(),
+      };
+    }
+    const deadline = requestDeadline(10_000, signal);
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Accept: MCP_ACCEPT_HEADER,
+        ...(def.headers ?? {}),
+      };
+      const { response } = await fetchWithSafeRedirects(
+        def.url,
+        headers,
+        {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2024-11-05',
+            capabilities: {},
+            clientInfo: { name: 'canopy-health-check', version: '1.0.0' },
+          },
+        },
+        deadline.signal,
+        'initialize',
+      );
+      await response.body?.cancel().catch(() => undefined);
+      const responseTime = Date.now() - startTime;
+      let status: 'healthy' | 'unhealthy' | 'needs_auth';
+      let message: string;
+      if (response.ok) {
+        status = 'healthy';
+        message = 'Server is responding';
+      } else if (response.status === 401 || response.status === 403) {
+        status = 'needs_auth';
+        message =
+          response.status === 401
+            ? 'Authentication required'
+            : 'Access forbidden';
+      } else {
+        status = 'unhealthy';
+        message = `HTTP ${String(response.status)}: ${response.statusText}`;
+      }
+      return {
+        serverId,
+        ...(configId ? { configId } : {}),
+        status,
+        statusCode: response.status,
+        message,
+        responseTime,
+        checkedAt: new Date().toISOString(),
+      };
+    } catch (error: unknown) {
+      const responseTime = Date.now() - startTime;
+      const errorMessage =
+        error instanceof Error ? error.message : 'Unknown error';
+      let message = errorMessage;
+      if (errorMessage.includes('abort') || errorMessage.includes('timeout')) {
+        message = 'Connection timed out';
+      } else if (errorMessage.includes('ECONNREFUSED')) {
+        message = 'Connection refused - server may be down';
+      } else if (errorMessage.includes('ENOTFOUND')) {
+        message = 'Server not found - check URL';
+      }
+      return {
+        serverId,
+        ...(configId ? { configId } : {}),
+        status: 'unhealthy',
+        message,
+        responseTime,
+        checkedAt: new Date().toISOString(),
+      };
+    } finally {
+      deadline.clear();
+    }
+  }
+
+  private async checkCommandHealth(
+    serverId: string,
+    configId: string | undefined,
+    def: McpServerDefinitionData,
+    startTime: number,
+  ): Promise<CatalogMcpServerHealthCheckResult> {
+    if (!def.command) {
+      return {
+        serverId,
+        ...(configId ? { configId } : {}),
+        status: 'unhealthy',
+        message: 'No command configured',
+        checkedAt: new Date().toISOString(),
+      };
+    }
+    if (!isMcpServerCommandSafe(def.command)) {
+      return {
+        serverId,
+        ...(configId ? { configId } : {}),
+        status: 'unhealthy',
+        message: mcpServerCommandRefusalMessage(def.command),
+        checkedAt: new Date().toISOString(),
+      };
+    }
+    if (!areMcpServerArgsSafe(def.args)) {
+      return {
+        serverId,
+        ...(configId ? { configId } : {}),
+        status: 'unhealthy',
+        message: 'Args contain dangerous flags or shell metacharacters',
+        checkedAt: new Date().toISOString(),
+      };
+    }
+    const command = def.command;
+    if (this.userEnvironment) {
+      let lookup: { readonly found: boolean; readonly hint?: string } | null;
+      try {
+        lookup = await this.userEnvironment.findCommand(command);
+      } catch {
+        lookup = null;
+      }
+      return {
+        serverId,
+        ...(configId ? { configId } : {}),
+        status: lookup?.found ? 'healthy' : 'unhealthy',
+        message:
+          lookup === null
+            ? `Failed to check command '${command}'`
+            : lookup.found
+              ? `Command '${command}' found`
+              : `Command '${command}' not found in PATH${lookup.hint ? `. ${lookup.hint}` : ''}`,
+        responseTime: Date.now() - startTime,
+        checkedAt: new Date().toISOString(),
+      };
+    }
+    return new Promise<CatalogMcpServerHealthCheckResult>((resolveResult) => {
+      const lookupCmd = this.platform === 'win32' ? 'where' : 'which';
+      const proc = spawn(lookupCmd, [command], {
+        timeout: 5000,
+        windowsHide: true,
+        shell: false,
+      });
+      let found = false;
+      proc.stdout.on('data', () => {
+        found = true;
+      });
+      proc.on('error', (error: NodeJS.ErrnoException) => {
+        const responseTime = Date.now() - startTime;
+        const errCode = error.code;
+        let message = `Failed to check command '${command}'`;
+        if (errCode === 'ENOENT') {
+          message = `System utility '${lookupCmd}' not found. Check system PATH configuration.`;
+        } else if (errCode === 'EACCES') {
+          message = `Permission denied checking command '${command}'`;
+        }
+        resolveResult({
+          serverId,
+          ...(configId ? { configId } : {}),
+          status: 'unhealthy',
+          message,
+          responseTime,
+          checkedAt: new Date().toISOString(),
+        });
+      });
+      proc.on('close', (code) => {
+        const responseTime = Date.now() - startTime;
+        resolveResult({
+          serverId,
+          ...(configId ? { configId } : {}),
+          status: code === 0 || found ? 'healthy' : 'unhealthy',
+          message:
+            code === 0 || found
+              ? `Command '${command}' found`
+              : `Command '${command}' not found in PATH`,
+          responseTime,
+          checkedAt: new Date().toISOString(),
+        });
+      });
+    });
+  }
+
+  async checkHealth(
+    serverId: string,
+    configId?: string,
+    signal?: AbortSignal,
+  ): Promise<CatalogMcpServerHealthCheckResult> {
+    if (!serverId || !SAFE_MCP_SERVER_ID_RE.test(serverId)) {
+      throw new Error(`Invalid MCP server id: ${serverId}`);
+    }
+    if (configId && !SAFE_MCP_SERVER_ID_RE.test(configId)) {
+      throw new Error(`Invalid MCP server config id: ${configId}`);
+    }
+    const startTime = Date.now();
+    const probeStartedAt = new Date(startTime).toISOString();
+    const { definition: def, config } = await this.resolveDefinitionForTest(
+      serverId,
+      configId,
+    );
+    const healthGeneration = this.getHealthGeneration(serverId);
+    const result =
+      def.type === 'http'
+        ? await this.checkHttpHealth(
+            serverId,
+            config?.id ?? configId,
+            def,
+            startTime,
+            signal,
+          )
+        : await this.checkCommandHealth(serverId, configId, def, startTime);
+    const resultWithStart: CatalogMcpServerHealthCheckResult = {
+      ...result,
+      probeStartedAt,
+    };
+    this.recordHealth(resultWithStart, healthGeneration);
+    return resultWithStart;
+  }
+
+  private async discoverHttpTools(
+    definition: McpServerDefinitionData,
+    signal?: AbortSignal,
+  ): Promise<string[]> {
+    if (!definition.url) {
+      throw new McpProbeDiscoveryError(
+        'No URL configured',
+        'invalid',
+        'initialize',
+      );
+    }
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: MCP_ACCEPT_HEADER,
+      ...(definition.headers ?? {}),
+    };
+    const url = definition.url;
+    const negotiatedHeaders = new Headers(headers);
+    negotiatedHeaders.delete('MCP-Protocol-Version');
+    let closeSession: (() => Promise<void>) | undefined;
+
+    const requestJsonRpc = async (
+      reqHeaders: Record<string, string>,
+      body: Record<string, unknown>,
+      timeoutMs: number,
+      phase: 'initialize' | 'tools',
+      safeTarget?: SafeHttpTarget,
+      onSession?: (target: SafeHttpTarget, endpoint: URL, id: string) => void,
+    ): Promise<{
+      ok: boolean;
+      status: number;
+      statusText: string;
+      message: Record<string, unknown> | null;
+      responseBytes: number;
+      safeTarget: SafeHttpTarget;
+    }> => {
+      const deadline = requestDeadline(timeoutMs, signal);
+      try {
+        let response: Response;
+        let endpoint: URL;
+        let target: SafeHttpTarget;
+        try {
+          ({ response, endpoint, target } = await fetchWithSafeRedirects(
+            url,
+            reqHeaders,
+            body,
+            deadline.signal,
+            phase,
+            safeTarget,
+          ));
+        } catch (error) {
+          if (error instanceof McpProbeDiscoveryError) throw error;
+          const message =
+            error instanceof Error ? error.message : 'Unknown error';
+          throw new McpProbeDiscoveryError(
+            message,
+            isAbortLikeError(error) ? 'timeout' : 'network',
+            phase,
+          );
+        }
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => undefined);
+          return {
+            ok: false,
+            status: response.status,
+            statusText: response.statusText,
+            message: null,
+            responseBytes: 0,
+            safeTarget: target,
+          };
+        }
+        const sessionId = response.headers.get('mcp-session-id');
+        try {
+          if (sessionId) onSession?.(target, endpoint, sessionId);
+          const expectedId =
+            typeof body.id === 'number' || typeof body.id === 'string'
+              ? body.id
+              : undefined;
+          const rpcMessage = await readMcpJsonRpcResponse(
+            response,
+            phase,
+            expectedId,
+          );
+          return {
+            ok: true,
+            status: response.status,
+            statusText: response.statusText,
+            message: rpcMessage.message,
+            responseBytes: rpcMessage.bytesRead,
+            safeTarget: target,
+          };
+        } catch (error) {
+          await response.body?.cancel().catch(() => undefined);
+          throw error;
+        }
+      } finally {
+        deadline.clear();
+      }
+    };
+
+    try {
+      const init = await requestJsonRpc(
+        headers,
+        {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: MCP_PROTOCOL_VERSION,
+            capabilities: {},
+            clientInfo: { name: 'canopy-health-check', version: '1.0.0' },
+          },
+        },
+        30_000,
+        'initialize',
+        undefined,
+        (target, endpoint, id) => {
+          negotiatedHeaders.set('mcp-session-id', id);
+          closeSession = async (): Promise<void> => {
+            const closeDeadline = requestDeadline(MCP_SESSION_CLOSE_TIMEOUT_MS);
+            try {
+              const cleanupHeaders = new Headers(negotiatedHeaders);
+              cleanupHeaders.delete('content-length');
+              cleanupHeaders.delete('transfer-encoding');
+              const resp = await requestPinnedHttpResponse(
+                endpoint,
+                target.addresses,
+                'DELETE',
+                Object.fromEntries(cleanupHeaders),
+                undefined,
+                closeDeadline.signal,
+              );
+              await resp.body?.cancel().catch(() => undefined);
+            } catch {
+              // Session close is best-effort.
+            } finally {
+              closeDeadline.clear();
+            }
+          };
+        },
+      );
+      const safeTarget = init.safeTarget;
+      if (!init.ok) {
+        throw new McpProbeDiscoveryError(
+          `HTTP ${String(init.status)}: ${init.statusText}`,
+          init.status === 401 || init.status === 403 ? 'auth' : 'http',
+          'initialize',
+          init.status,
+        );
+      }
+      const initData = init.message ?? {};
+      if (initData.error) {
+        const rpcError = initData.error;
+        throw new McpProbeDiscoveryError(
+          isRecord(rpcError) && typeof rpcError.message === 'string'
+            ? rpcError.message
+            : JSON.stringify(rpcError),
+          'rpc',
+          'initialize',
+        );
+      }
+      if (!isRecord(initData.result)) {
+        throw new McpProbeDiscoveryError(
+          'Invalid MCP initialize response — missing result field',
+          'invalid',
+          'initialize',
+        );
+      }
+      const negotiatedProtocolVersion = initData.result.protocolVersion;
+      if (
+        typeof negotiatedProtocolVersion !== 'string' ||
+        !MCP_SUPPORTED_PROTOCOL_VERSIONS.has(negotiatedProtocolVersion)
+      ) {
+        throw new McpProbeDiscoveryError(
+          'MCP server returned an unsupported protocol version',
+          'invalid',
+          'initialize',
+        );
+      }
+      negotiatedHeaders.set('MCP-Protocol-Version', negotiatedProtocolVersion);
+      const sessionHeaders = Object.fromEntries(negotiatedHeaders);
+      const notifyDeadline = requestDeadline(10_000, signal);
+      try {
+        const { response } = await fetchWithSafeRedirects(
+          url,
+          sessionHeaders,
+          {
+            jsonrpc: '2.0',
+            method: 'notifications/initialized',
+            params: {},
+          },
+          notifyDeadline.signal,
+          'tools',
+          safeTarget,
+        );
+        await response.body?.cancel().catch(() => undefined);
+        if (!response.ok) {
+          throw new McpProbeDiscoveryError(
+            `HTTP ${String(response.status)}: ${response.statusText}`,
+            'tools-http',
+            'tools',
+            response.status,
+          );
+        }
+      } catch (error) {
+        if (error instanceof McpProbeDiscoveryError) throw error;
+        const message =
+          error instanceof Error ? error.message : 'Unknown error';
+        throw new McpProbeDiscoveryError(
+          message,
+          isAbortLikeError(error) ? 'timeout' : 'network',
+          'tools',
+        );
+      } finally {
+        notifyDeadline.clear();
+      }
+      return await listMcpToolNames(async (request, timeoutMs) => {
+        const toolsResult = await requestJsonRpc(
+          sessionHeaders,
+          request,
+          timeoutMs,
+          'tools',
+          safeTarget,
+        );
+        if (!toolsResult.ok) {
+          throw new McpProbeDiscoveryError(
+            `HTTP ${String(toolsResult.status)}`,
+            'tools-http',
+            'tools',
+            toolsResult.status,
+          );
+        }
+        return {
+          message: toolsResult.message,
+          responseBytes: toolsResult.responseBytes,
+        };
+      }, MCP_DISCOVERY_MAX_RESPONSE_BYTES);
+    } finally {
+      await closeSession?.();
+    }
+  }
+
+  private async testHttpConnection(
+    serverId: string,
+    configId: string | undefined,
+    def: McpServerDefinitionData,
+    startTime: number,
+    signal?: AbortSignal,
+  ): Promise<CatalogMcpServerTestConnectionResult> {
+    if (!def.url) {
+      return {
+        serverId,
+        ...(configId ? { configId } : {}),
+        success: false,
+        message: 'No URL configured',
+      };
+    }
+    try {
+      const tools = await this.discoverHttpTools(def, signal);
+      const responseTime = Date.now() - startTime;
+      return {
+        serverId,
+        ...(configId ? { configId } : {}),
+        success: true,
+        message:
+          tools.length > 0
+            ? `Connected successfully, ${String(tools.length)} tools available`
+            : 'Connected successfully',
+        tools,
+        responseTime,
+      };
+    } catch (error: unknown) {
+      const responseTime = Date.now() - startTime;
+      const errorMessage =
+        error instanceof Error ? error.message : 'Unknown error';
+      if (error instanceof McpProbeDiscoveryError) {
+        const endpointReachable = error.phase === 'tools';
+        if (error.kind === 'auth') {
+          return {
+            serverId,
+            ...(configId ? { configId } : {}),
+            success: false,
+            message: 'Authentication failed',
+            error: error.message,
+            endpointReachable,
+            responseTime,
+          };
+        }
+        if (error.kind === 'http') {
+          return {
+            serverId,
+            ...(configId ? { configId } : {}),
+            success: false,
+            message: 'Server returned error',
+            error: error.message,
+            endpointReachable,
+            responseTime,
+          };
+        }
+        if (error.kind === 'rpc') {
+          return {
+            serverId,
+            ...(configId ? { configId } : {}),
+            success: false,
+            message: 'MCP error',
+            error: error.message,
+            endpointReachable,
+            responseTime,
+          };
+        }
+        if (error.kind === 'tools-http') {
+          return {
+            serverId,
+            ...(configId ? { configId } : {}),
+            success: false,
+            message: 'MCP tools/list failed',
+            error: error.message,
+            endpointReachable,
+            responseTime,
+          };
+        }
+        if (error.kind === 'invalid') {
+          return {
+            serverId,
+            ...(configId ? { configId } : {}),
+            success: false,
+            message: error.message,
+            endpointReachable,
+            responseTime,
+          };
+        }
+      }
+      let message = 'Connection failed';
+      if (
+        (error instanceof McpProbeDiscoveryError && error.kind === 'timeout') ||
+        errorMessage.includes('abort') ||
+        errorMessage.includes('timeout')
+      ) {
+        message = 'Connection timed out';
+      } else if (errorMessage.includes('ECONNREFUSED')) {
+        message = 'Connection refused - server may be down';
+      } else if (errorMessage.includes('ENOTFOUND')) {
+        message = 'Server not found - check URL';
+      }
+      return {
+        serverId,
+        ...(configId ? { configId } : {}),
+        success: false,
+        message,
+        error: errorMessage,
+        ...(error instanceof McpProbeDiscoveryError
+          ? { endpointReachable: error.phase === 'tools' }
+          : {}),
+        responseTime,
+      };
+    }
+  }
+
+  private async testCommandConnection(
+    serverId: string,
+    configId: string | undefined,
+    def: McpServerDefinitionData,
+    startTime: number,
+    envVars: Record<string, string>,
+  ): Promise<CatalogMcpServerTestConnectionResult> {
+    if (!def.command) {
+      return {
+        serverId,
+        ...(configId ? { configId } : {}),
+        success: false,
+        message: 'No command configured',
+      };
+    }
+    if (!isMcpServerCommandSafe(def.command)) {
+      return {
+        serverId,
+        ...(configId ? { configId } : {}),
+        success: false,
+        message: mcpServerCommandRefusalMessage(def.command),
+      };
+    }
+    if (!areMcpServerArgsSafe(def.args)) {
+      return {
+        serverId,
+        ...(configId ? { configId } : {}),
+        success: false,
+        message: 'Args contain dangerous flags or shell metacharacters',
+      };
+    }
+    const command = def.command;
+    const args = def.args ?? [];
+    const serverEnv = sanitizeMcpServerEnvVars(envVars);
+    let env: NodeJS.ProcessEnv;
+    if (this.userEnvironment) {
+      try {
+        env = await this.userEnvironment.serverEnvironment(serverEnv);
+      } catch {
+        return {
+          serverId,
+          ...(configId ? { configId } : {}),
+          success: false,
+          message: 'Failed to prepare the server environment',
+        };
+      }
+    } else {
+      env = { ...process.env, ...serverEnv };
+    }
+    return new Promise<CatalogMcpServerTestConnectionResult>(
+      (resolveResult) => {
+        const proc = spawn(command, args, {
+          timeout: 15_000,
+          env,
+          windowsHide: true,
+          shell: false,
+        });
+        let stdoutBuffer: Buffer = Buffer.alloc(0);
+        let stderr = '';
+        let resolved = false;
+        let initialized = false;
+        const afterInitialize = (): { endpointReachable?: true } =>
+          initialized ? { endpointReachable: true } : {};
+
+        const timeoutId = setTimeout(() => {
+          if (!resolved) {
+            resolved = true;
+            proc.kill();
+            resolveResult({
+              serverId,
+              ...(configId ? { configId } : {}),
+              success: false,
+              message: initialized
+                ? 'MCP tools/list failed'
+                : 'Connection timed out',
+              ...(initialized ? { error: 'tools/list timed out' } : {}),
+              ...afterInitialize(),
+              responseTime: Date.now() - startTime,
+            });
+          }
+        }, 15_000);
+
+        const pending = new Map<
+          number,
+          { answer: (page: McpToolsPage) => void; fail: (error: Error) => void }
+        >();
+        const failPending = (error: Error): void => {
+          for (const { fail } of pending.values()) fail(error);
+          pending.clear();
+        };
+        const send = (message: Record<string, unknown>): void => {
+          proc.stdin.write(encodeMcpMessage(message));
+        };
+        const request = (
+          message: { id: number } & Record<string, unknown>,
+        ): Promise<McpToolsPage> =>
+          new Promise<McpToolsPage>((answer, fail) => {
+            pending.set(message.id, { answer, fail });
+            send(message);
+          });
+
+        const finish = (result: CatalogMcpServerTestConnectionResult): void => {
+          if (resolved) return;
+          resolved = true;
+          clearTimeout(timeoutId);
+          proc.kill();
+          resolveResult(result);
+        };
+
+        const failConnection = (error: Error, message: string): void => {
+          if (!resolved) {
+            resolved = true;
+            clearTimeout(timeoutId);
+            resolveResult({
+              serverId,
+              ...(configId ? { configId } : {}),
+              success: false,
+              message,
+              error: error.message,
+              ...afterInitialize(),
+              responseTime: Date.now() - startTime,
+            });
+            proc.kill();
+          }
+          failPending(error);
+        };
+
+        proc.stdout.on('data', (data: Buffer) => {
+          stdoutBuffer = Buffer.concat([stdoutBuffer, data]);
+          const parsed = parseMcpMessages(stdoutBuffer);
+          stdoutBuffer = parsed.remaining;
+          if (stdoutBuffer.length > MCP_DISCOVERY_MAX_RESPONSE_BYTES) {
+            failConnection(
+              new Error(
+                `MCP server output exceeds ${String(MCP_DISCOVERY_MAX_RESPONSE_BYTES)} bytes without a newline`,
+              ),
+              'MCP server sent an invalid response',
+            );
+            return;
+          }
+          for (const { message, bytes } of parsed.messages) {
+            const id = message['id'];
+            if (typeof message['method'] === 'string') {
+              if (typeof id === 'number' || typeof id === 'string') {
+                send(
+                  message['method'] === 'ping'
+                    ? { jsonrpc: '2.0', id, result: {} }
+                    : {
+                        jsonrpc: '2.0',
+                        id,
+                        error: { code: -32601, message: 'Method not found' },
+                      },
+                );
+              }
+              continue;
+            }
+            if (!('result' in message) && !('error' in message)) continue;
+            const entry = typeof id === 'number' ? pending.get(id) : undefined;
+            if (!entry || typeof id !== 'number') continue;
+            pending.delete(id);
+            entry.answer({ message, responseBytes: bytes });
+          }
+        });
+
+        proc.stderr.on('data', (data: Buffer) => {
+          stderr += data.toString('utf8');
+        });
+
+        proc.on('error', (error: Error) =>
+          failConnection(error, 'Failed to start server'),
+        );
+        proc.stdin.on('error', (error: Error) =>
+          failConnection(error, 'MCP server input pipe failed'),
+        );
+        proc.on('close', (code) => {
+          failPending(new Error(`Server exited with code ${String(code)}`));
+          if (!resolved) {
+            resolved = true;
+            clearTimeout(timeoutId);
+            resolveResult({
+              serverId,
+              ...(configId ? { configId } : {}),
+              success: false,
+              message: initialized
+                ? 'MCP tools/list failed'
+                : code === 0
+                  ? 'Server exited before completing MCP initialization'
+                  : `Server exited with code ${String(code)}`,
+              ...(stderr ? { error: stderr } : {}),
+              ...afterInitialize(),
+              responseTime: Date.now() - startTime,
+            });
+          }
+        });
+
+        const exchange = async (): Promise<void> => {
+          const init = (
+            await request({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'initialize',
+              params: {
+                protocolVersion: '2024-11-05',
+                capabilities: {},
+                clientInfo: { name: 'canopy-health-check', version: '1.0.0' },
+              },
+            })
+          ).message;
+          const initResult = init?.['result'];
+          if (!isRecord(initResult)) {
+            const rpcError = init?.['error'];
+            finish({
+              serverId,
+              ...(configId ? { configId } : {}),
+              success: false,
+              message: 'MCP error',
+              error:
+                isRecord(rpcError) && typeof rpcError['message'] === 'string'
+                  ? rpcError['message']
+                  : 'The server did not complete MCP initialization',
+              responseTime: Date.now() - startTime,
+            });
+            return;
+          }
+          initialized = true;
+          send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+          const capabilities = initResult['capabilities'];
+          let tools: string[] = [];
+          if (isRecord(capabilities) && capabilities['tools'] !== undefined) {
+            try {
+              tools = await listMcpToolNames(
+                (page) => request(page),
+                MCP_DISCOVERY_MAX_RESPONSE_BYTES,
+              );
+            } catch (error) {
+              finish({
+                serverId,
+                ...(configId ? { configId } : {}),
+                success: false,
+                message: 'MCP tools/list failed',
+                error: error instanceof Error ? error.message : String(error),
+                endpointReachable: true,
+                responseTime: Date.now() - startTime,
+              });
+              return;
+            }
+          }
+          finish({
+            serverId,
+            ...(configId ? { configId } : {}),
+            success: true,
+            message:
+              tools.length > 0
+                ? `Connected successfully, ${String(tools.length)} tools available`
+                : 'Connected successfully',
+            tools,
+            responseTime: Date.now() - startTime,
+          });
+        };
+
+        exchange().catch((error: unknown) => {
+          failConnection(
+            error instanceof Error ? error : new Error(String(error)),
+            'MCP server input pipe failed',
+          );
+        });
+      },
+    );
+  }
+
+  async testConnection(
+    serverId: string,
+    configId?: string,
+    signal?: AbortSignal,
+  ): Promise<CatalogMcpServerTestConnectionResult> {
+    if (!serverId || !SAFE_MCP_SERVER_ID_RE.test(serverId)) {
+      throw new Error(`Invalid MCP server id: ${serverId}`);
+    }
+    if (configId && !SAFE_MCP_SERVER_ID_RE.test(configId)) {
+      throw new Error(`Invalid MCP server config id: ${configId}`);
+    }
+    const startTime = Date.now();
+    const probeStartedAt = new Date(startTime).toISOString();
+    const {
+      definition: def,
+      baseDefinition,
+      config,
+      envVars,
+    } = await this.resolveDefinitionForTest(serverId, configId);
+    const healthGeneration = this.getHealthGeneration(serverId);
+    const result =
+      def.type === 'http'
+        ? await this.testHttpConnection(
+            serverId,
+            config?.id ?? configId,
+            def,
+            startTime,
+            signal,
+          )
+        : await this.testCommandConnection(
+            serverId,
+            configId,
+            def,
+            startTime,
+            envVars,
+          );
+    this.recordHealth(
+      healthFromConnectionTest(result, probeStartedAt),
+      healthGeneration,
+    );
+    if (result.success && config && result.tools) {
+      try {
+        await this.writeToolsCacheEntry(serverId, config.id, {
+          tools: result.tools,
+          discoveredAt: new Date().toISOString(),
+          sourceFingerprint: await this.computeToolsSourceFingerprint(
+            baseDefinition,
+            config,
+            'missing',
+            signal,
+          ),
+        });
+      } catch {
+        // Opportunistic cache write must not fail a valid connection probe.
+      }
+    }
+    return result;
+  }
+
+  private buildStatusForDeviceServer(
+    entry: McpServerIndexEntry,
+    server: McpServerData,
+    globalHandler: McpHttpAuthHandler,
+  ): CatalogMcpServerStatusEntry {
+    const health = this.endpointHealth.get(entry.id);
+    const reachability: 'reachable' | 'unreachable' | 'unknown' = !health
+      ? 'unknown'
+      : health.status === 'unhealthy'
+        ? 'unreachable'
+        : 'reachable';
+
+    if (server.definition.type === 'command') {
+      return {
+        serverId: entry.id,
+        transport: 'command',
+        connectionStatus:
+          reachability === 'reachable'
+            ? 'connected'
+            : reachability === 'unreachable'
+              ? 'unreachable'
+              : 'unknown',
+        reachability,
+        configs: server.configs.map((config) => ({
+          configId: config.id,
+          authStatus: 'unsupported',
+        })),
+        ...(health
+          ? {
+              lastCheckedAt: health.checkedAt,
+              ...(typeof health['probeStartedAt'] === 'string'
+                ? { probeStartedAt: health['probeStartedAt'] }
+                : {}),
+            }
+          : {}),
+      };
+    }
+
+    const handler = getMcpHttpAuthDefault(
+      server.definition,
+      entry,
+      globalHandler,
+    );
+    const handlerSource = server.definition.httpAuthHandler
+      ? 'server'
+      : 'default';
+    const configs: CatalogMcpServerStatusEntry['configs'] = server.configs.map(
+      (config) => {
+        if (!config.enabled || handler === 'provider') {
+          return { configId: config.id, authStatus: 'not_configured' };
+        }
+        if (handler === 'account') {
+          return { configId: config.id, authStatus: 'not_connected' };
+        }
+        if (config.authToken) {
+          return { configId: config.id, authStatus: 'connected' };
+        }
+        return {
+          configId: config.id,
+          authStatus: server.definition.oauth
+            ? 'not_connected'
+            : 'not_configured',
+        };
+      },
+    );
+    const enabledIds = new Set(
+      server.configs.filter((c) => c.enabled).map((c) => c.id),
+    );
+    const enabledAuth = configs.filter((c) => enabledIds.has(c.configId));
+
+    let connectionStatus: CatalogMcpServerStatusEntry['connectionStatus'];
+    if (handler === 'account') {
+      connectionStatus =
+        enabledAuth.length === 0
+          ? 'unknown'
+          : enabledAuth.every((c) => c.authStatus === 'connected')
+            ? 'connected'
+            : 'auth_required';
+    } else if (reachability === 'unreachable') {
+      connectionStatus = 'unreachable';
+    } else if (reachability === 'unknown') {
+      connectionStatus = 'unknown';
+    } else if (handler !== 'provider' && health?.status === 'needs_auth') {
+      connectionStatus = 'auth_required';
+    } else if (handler === 'provider') {
+      connectionStatus = 'connected';
+    } else if (enabledAuth.length === 0) {
+      connectionStatus = 'unknown';
+    } else if (
+      enabledAuth.every((c) => c.authStatus === 'connected') ||
+      (!server.definition.oauth &&
+        health?.status === 'healthy' &&
+        enabledAuth.every(
+          (c) =>
+            c.authStatus === 'not_configured' || c.authStatus === 'connected',
+        ))
+    ) {
+      connectionStatus = 'connected';
+    } else {
+      connectionStatus = 'auth_required';
+    }
+
+    return {
+      serverId: entry.id,
+      transport: 'http',
+      connectionStatus,
+      reachability,
+      handler,
+      handlerSource,
+      configs,
+      ...(health
+        ? {
+            lastCheckedAt: health.checkedAt,
+            ...(typeof health['probeStartedAt'] === 'string'
+              ? { probeStartedAt: health['probeStartedAt'] }
+              : {}),
+          }
+        : {}),
+    };
+  }
+
+  async listStatuses(): Promise<CatalogMcpServerStatusEntry[]> {
+    const [index, defaultHandler] = await Promise.all([
+      this.repository.readIndexRaw(),
+      this.repository.readDefaultHttpAuthHandler(),
+    ]);
+    const statuses: CatalogMcpServerStatusEntry[] = [];
+    for (const entry of index.servers) {
+      let server: McpServerData | null = null;
+      try {
+        server = (await this.repository.readServerRaw(entry.id)).server;
+      } catch {
+        server = null;
+      }
+      if (!server) {
+        const health = this.endpointHealth.get(entry.id);
+        statuses.push({
+          serverId: entry.id,
+          transport: entry.type,
+          connectionStatus:
+            health?.status === 'unhealthy' ? 'unreachable' : 'unknown',
+          reachability: !health
+            ? 'unknown'
+            : health.status === 'unhealthy'
+              ? 'unreachable'
+              : 'reachable',
+          configs: entry.configs.map((config) => ({
+            configId: config.id,
+            authStatus:
+              entry.type === 'command' ? 'unsupported' : 'not_configured',
+          })),
+          ...(health
+            ? {
+                lastCheckedAt: health.checkedAt,
+                ...(typeof health['probeStartedAt'] === 'string'
+                  ? { probeStartedAt: health['probeStartedAt'] }
+                  : {}),
+              }
+            : {}),
+        });
+        continue;
+      }
+      statuses.push(
+        this.buildStatusForDeviceServer(entry, server, defaultHandler),
+      );
+    }
+    return statuses;
+  }
+
+  private async readCollectionMcpRefs(collectionId: string): Promise<{
+    mcpServers: Array<{
+      serverId: string;
+      configId: string;
+      owner?: { type: 'organization'; organizationId: string };
+    }>;
+  } | null> {
+    if (!SAFE_MCP_SERVER_ID_RE.test(collectionId)) return null;
+    const collectionsDir = resolve(this.repository.dataRoot, 'collections');
+    const collectionPath = resolve(
+      collectionsDir,
+      `collection-${collectionId}.json`,
+    );
+    if (dirname(collectionPath) !== collectionsDir) return null;
+    const parseRefs = (
+      raw: unknown,
+    ): Array<{
+      serverId: string;
+      configId: string;
+    }> => {
+      if (!Array.isArray(raw)) return [];
+      const refs: Array<{ serverId: string; configId: string }> = [];
+      for (const item of raw) {
+        if (
+          isRecord(item) &&
+          typeof item.serverId === 'string' &&
+          typeof item.configId === 'string'
+        ) {
+          refs.push({ serverId: item.serverId, configId: item.configId });
+        }
+      }
+      return refs;
+    };
+    try {
+      const parsed: unknown = JSON.parse(
+        await fs.readFile(collectionPath, 'utf8'),
+      );
+      if (isRecord(parsed) && isRecord(parsed.collection)) {
+        return { mcpServers: parseRefs(parsed.collection.mcpServers) };
+      }
+    } catch {
+      // Fall through to legacy bundle check only if collections index is absent.
+    }
+    const collectionsIndexExists = await fs
+      .access(join(collectionsDir, 'index.json'))
+      .then(
+        () => true,
+        () => false,
+      );
+    if (collectionsIndexExists) return null;
+    const bundlesDir = resolve(this.repository.dataRoot, 'bundles');
+    const bundlePath = resolve(bundlesDir, `bundle-${collectionId}.json`);
+    if (dirname(bundlePath) !== bundlesDir) return null;
+    try {
+      const parsed: unknown = JSON.parse(await fs.readFile(bundlePath, 'utf8'));
+      if (isRecord(parsed) && isRecord(parsed.bundle)) {
+        return { mcpServers: parseRefs(parsed.bundle.mcpServers) };
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  async listDetected(
+    selections: CatalogMcpServerDetectedSelections,
+  ): Promise<CatalogMcpServerDetectedListResult> {
+    const warnings: string[] = [];
+    const defaultHandler = await this.repository.readDefaultHttpAuthHandler();
+
+    const standaloneRefs = new Map<
+      string,
+      {
+        serverId: string;
+        configId: string;
+        source: 'standalone' | 'collection';
+        collectionId?: string;
+        bundleId?: string;
+      }
+    >();
+
+    for (const ref of selections.mcpServerRefs ?? []) {
+      if (ref.owner?.type === 'organization') continue;
+      standaloneRefs.set(`${ref.serverId}:${ref.configId}`, {
+        serverId: ref.serverId,
+        configId: ref.configId,
+        source: 'standalone',
+      });
+    }
+
+    const collectionIds = Array.from(
+      new Set([...selections.collectionIds, ...(selections.bundleIds ?? [])]),
+    );
+    for (const collectionId of collectionIds) {
+      const collection = await this.readCollectionMcpRefs(collectionId);
+      if (!collection) {
+        warnings.push(`Collection "${collectionId}" could not be loaded.`);
+        continue;
+      }
+      for (const ref of collection.mcpServers) {
+        const key = `${ref.serverId}:${ref.configId}`;
+        if (!standaloneRefs.has(key)) {
+          standaloneRefs.set(key, {
+            serverId: ref.serverId,
+            configId: ref.configId,
+            source: 'collection',
+            collectionId,
+            bundleId: collectionId,
+          });
+        }
+      }
+    }
+
+    const servers: CatalogDetectedMcpServerInfo[] = [];
+    for (const ref of standaloneRefs.values()) {
+      let file;
+      try {
+        file = await this.repository.readServerRaw(ref.serverId);
+      } catch {
+        warnings.push(`MCP server "${ref.serverId}" could not be loaded.`);
+        continue;
+      }
+      const config = file.server.configs.find(
+        (entry) => entry.id === ref.configId,
+      );
+      if (!config) {
+        warnings.push(`MCP server "${ref.serverId}" could not be loaded.`);
+        continue;
+      }
+      const definition = file.server.definition;
+      const indexEntry = await this.repository.readAccountIndexEntry(
+        definition.id,
+      );
+      const base: CatalogDetectedMcpServerInfo = {
+        key: `${ref.source}:${definition.id}:${config.id}`,
+        source: ref.source,
+        serverName: definition.name,
+        displayName: definition.name,
+        description: definition.description.slice(0, 16_384),
+        type: definition.type,
+        ...(definition.url !== undefined ? { url: definition.url } : {}),
+        serverId: definition.id,
+        configId: config.id,
+        configName: config.name,
+        ...(ref.collectionId !== undefined
+          ? { collectionId: ref.collectionId }
+          : {}),
+        ...(ref.bundleId !== undefined ? { bundleId: ref.bundleId } : {}),
+        ...(definition.curated?.key !== undefined
+          ? { curatedKey: definition.curated.key }
+          : {}),
+        ...(indexEntry?.scope !== undefined ? { scope: indexEntry.scope } : {}),
+        ...(indexEntry?.authHandler !== undefined
+          ? { authHandler: indexEntry.authHandler }
+          : {}),
+        ...(indexEntry?.accountConnectionId !== undefined
+          ? { accountConnectionId: indexEntry.accountConnectionId }
+          : {}),
+        enabled: config.enabled,
+        authStatus: 'not_configured',
+        authStatusLabel: 'No auth',
+        canConnect: false,
+      };
+      if (definition.type === 'command') {
+        servers.push({
+          ...base,
+          authStatus: 'unsupported',
+          authStatusLabel: 'Command server',
+          canToggleCanopyProxy: false,
+          canopyProxyEnabled: false,
+        });
+        continue;
+      }
+      const resolvedHandler = resolveHttpAuthHandlerForSelection(
+        selections,
+        { kind: 'standalone', serverId: definition.id, configId: config.id },
+        getMcpHttpAuthDefault(definition, indexEntry, defaultHandler),
+      );
+      const handler = resolvedHandler.handler;
+      const source: 'default' | 'server' | 'override' =
+        resolvedHandler.source === 'override'
+          ? 'override'
+          : definition.httpAuthHandler !== undefined
+            ? 'server'
+            : 'default';
+      const withHandler: CatalogDetectedMcpServerInfo = {
+        ...base,
+        canToggleCanopyProxy:
+          handler !== 'account' && indexEntry?.scope !== 'account',
+        authHandler: handler,
+        canopyProxyEnabled: handler === 'canopy',
+        httpAuthHandler: handler,
+        httpAuthHandlerSource: source,
+      };
+      if (handler === 'provider') {
+        servers.push({
+          ...withHandler,
+          authStatus: 'not_configured',
+          authStatusLabel: 'Agent provider',
+          canConnect: false,
+        });
+      } else if (config.authToken) {
+        servers.push({
+          ...withHandler,
+          authStatus: 'connected',
+          authStatusLabel: 'Bearer token',
+        });
+      } else if (definition.oauth) {
+        servers.push({
+          ...withHandler,
+          authStatus: 'not_connected',
+          authStatusLabel: 'Not connected',
+          canConnect: true,
+          connectLabel: 'Connect',
+        });
+      } else {
+        servers.push({
+          ...withHandler,
+          authStatusLabel: 'Not checked',
+          ...(config.enabled && definition.url
+            ? { canConnect: true, connectLabel: 'Connect' }
+            : {}),
+        });
+      }
+    }
+
+    return { servers, warnings };
+  }
+}

@@ -46,7 +46,6 @@ import {
 import {
   getArchivedContainerGitStateStagedPath,
   getArchivedContainerRecoveryEvidenceDir,
-  getWorkspaceWorktreeDir,
   getWorkspaceWorktreesRootDir,
   getArchivedContainersRootDir,
   getArchivedContainerWorkspaceRootDir,
@@ -58,6 +57,7 @@ import {
   readWorkspaceConfig,
   readWorkspaceConfigDetailed,
   readWorkspaceWorktrees,
+  resolveWorkspaceWorktreeDir,
 } from './workspace-persistence';
 import { archiveGitEnv } from './git-tree-snapshot';
 import { getResolvedGitExecutableForSpawn } from './git-executable';
@@ -195,29 +195,56 @@ function isRecoveryJournal(value: unknown): value is RecoveryJournal {
   );
 }
 
-function paths(
+function defaultCapture(
   projectId: string,
   worktreeId: string,
-  captured: CapturedWorktreeKeys = {
+): CapturedWorktreeKeys {
+  return {
     workspaceId: projectId,
     worktreeId,
     storageKey: worktreeId,
     checkoutName: worktreeId,
-  },
-): {
-  root: string;
-  journal: string;
-  canonical: string;
-  quarantine: string;
-} {
+  };
+}
+
+/**
+ * Where a container's recovery files live. They don't depend on the checkout
+ * root, so reading them never needs the project's manifest.
+ */
+function recoveryFilePaths(
+  projectId: string,
+  worktreeId: string,
+  captured: CapturedWorktreeKeys = defaultCapture(projectId, worktreeId),
+): { root: string; journal: string } {
   return runWithCapturedWorktreeKeys(captured, () => {
     const root = dirname(
       getArchivedContainerGitStateStagedPath(projectId, worktreeId),
     );
-    const canonical = resolve(getWorkspaceWorktreeDir(projectId, worktreeId));
+    return { root, journal: join(root, 'recovery.staged.json') };
+  });
+}
+
+/**
+ * Where a container's recovery files and checkout live. Recovery can run
+ * before anything read the project's manifest, which names the checkout root.
+ */
+async function paths(
+  projectId: string,
+  worktreeId: string,
+  captured: CapturedWorktreeKeys = defaultCapture(projectId, worktreeId),
+): Promise<{
+  root: string;
+  journal: string;
+  canonical: string;
+  quarantine: string;
+}> {
+  const files = recoveryFilePaths(projectId, worktreeId, captured);
+  return runWithCapturedWorktreeKeys(captured, async () => {
+    const canonical = resolve(
+      await resolveWorkspaceWorktreeDir(projectId, worktreeId),
+    );
     return {
-      root,
-      journal: join(root, 'recovery.staged.json'),
+      ...files,
       canonical,
       quarantine: join(
         dirname(canonical),
@@ -379,7 +406,7 @@ export async function readArchivedContainerRecovery(
   worktree: WorktreeData,
 ): Promise<Recovery | null> {
   const captured = captureForWorktree(projectId, worktreeId, worktree);
-  const location = paths(projectId, worktreeId, captured);
+  const location = await paths(projectId, worktreeId, captured);
   const journal = await readJournal(location.journal);
   if (!journal) {
     const git = await runWithCapturedWorktreeKeys(captured, () =>
@@ -412,7 +439,10 @@ export async function readArchivedContainerRecoveryEvidence(
   projectId: string,
   worktreeId: string,
 ): Promise<boolean> {
-  return (await readJournal(paths(projectId, worktreeId).journal)) !== null;
+  return (
+    (await readJournal(recoveryFilePaths(projectId, worktreeId).journal)) !==
+    null
+  );
 }
 
 /**
@@ -434,7 +464,9 @@ export async function readArchivedContainerRecoveryJournal(
     repositoryStatIdentity: string | null;
   }[];
 } | null> {
-  const journal = await readJournal(paths(projectId, worktreeId).journal);
+  const journal = await readJournal(
+    recoveryFilePaths(projectId, worktreeId).journal,
+  );
   if (!journal) return null;
   return {
     createdAt: journal.createdAt,
@@ -467,7 +499,7 @@ export async function readArchivedContainerRecoveryState(
   quarantinePath: string;
   repositories: { referenceRepoPath: string; relativePath: string }[];
 } | null> {
-  const location = paths(
+  const location = await paths(
     manifest.projectId,
     manifest.id,
     captureForManifest(manifest),
@@ -604,7 +636,7 @@ async function readArchiveSourceRepositories(
   const stagedPaths = (staged?.repositories ?? []).map(
     (repository) => repository.referenceRepoPath,
   );
-  const checkout = paths(projectId, worktree.uuid, captured).canonical;
+  const checkout = (await paths(projectId, worktree.uuid, captured)).canonical;
   const capturesGit = staged
     ? staged.status === 'ready' ||
       staged.teardown !== undefined ||
@@ -717,7 +749,7 @@ async function captureRecoveryRepositories(args: {
   worktree: WorktreeData;
   staged: Awaited<ReturnType<typeof readArchivedGitStagedDescriptor>>;
 }): Promise<RecoveryRepository[] | null> {
-  const location = paths(
+  const location = await paths(
     args.projectId,
     args.worktreeId,
     captureForWorktree(args.projectId, args.worktreeId, args.worktree),
@@ -812,7 +844,7 @@ async function cleanupGitRegistrations(
   journal: RecoveryJournal,
   mode: 'remove' | 'inspect' = 'remove',
 ): Promise<boolean> {
-  const location = paths(
+  const location = await paths(
     manifest.projectId,
     manifest.id,
     captureForManifest(manifest),
@@ -1030,7 +1062,7 @@ async function readDiscardedRecoveryRegistrations(
 async function removeDiscardedRecoveryRegistrations(
   left: DiscardedRecoveryRegistrations,
 ): Promise<void> {
-  const location = paths(left.projectId, left.containerId, left.captured);
+  const location = await paths(left.projectId, left.containerId, left.captured);
   const warn = (error: unknown): void =>
     logMainProcessWarn(
       'A discarded archive Git registration could not be removed.',
@@ -1192,7 +1224,7 @@ export async function prepareArchivedContainerRecovery(args: {
     args.worktreeId,
     args.worktree,
   );
-  const location = paths(args.projectId, args.worktreeId, captured);
+  const location = await paths(args.projectId, args.worktreeId, captured);
   const existing = await readJournal(location.journal);
   if (existing) {
     if (existing.createdAt !== args.worktree.createdAt)
@@ -1521,7 +1553,7 @@ async function verifyRecoveryBeforeFinish(
   source: Awaited<ReturnType<typeof statOrAbsent>>;
   quarantine: Awaited<ReturnType<typeof statOrAbsent>>;
 }> {
-  const location = paths(
+  const location = await paths(
     manifest.projectId,
     manifest.id,
     captureForManifest(manifest),
@@ -1618,7 +1650,7 @@ export async function finishArchivedContainerRecovery(
   manifest: ArchivedContainerRecoveryManifest,
   options?: ArchivedRecoveryFinishOptions,
 ): Promise<string[]> {
-  const location = paths(
+  const location = await paths(
     manifest.projectId,
     manifest.id,
     captureForManifest(manifest),
@@ -1713,8 +1745,13 @@ export async function verifyArchivedContainerRecoveryFinish(
   const { journal } = await verifyRecoveryBeforeFinish(manifest, options);
   if (journal?.phase === 'verified')
     await assertRecoveryQuarantineOwned(
-      paths(manifest.projectId, manifest.id, captureForManifest(manifest))
-        .quarantine,
+      (
+        await paths(
+          manifest.projectId,
+          manifest.id,
+          captureForManifest(manifest),
+        )
+      ).quarantine,
       journal,
     );
 }
@@ -1732,8 +1769,11 @@ export async function isArchivedContainerGitCleanupBlocked(
 ): Promise<boolean> {
   try {
     const journal = await readJournal(
-      paths(manifest.projectId, manifest.id, captureForManifest(manifest))
-        .journal,
+      recoveryFilePaths(
+        manifest.projectId,
+        manifest.id,
+        captureForManifest(manifest),
+      ).journal,
     );
     if (
       !journal ||
@@ -1759,8 +1799,11 @@ export async function readArchivedContainerGitCleanupBlockedRepositories(
   let journal: RecoveryJournal | null;
   try {
     journal = await readJournal(
-      paths(manifest.projectId, manifest.id, captureForManifest(manifest))
-        .journal,
+      recoveryFilePaths(
+        manifest.projectId,
+        manifest.id,
+        captureForManifest(manifest),
+      ).journal,
     );
   } catch {
     return [];
@@ -1802,7 +1845,9 @@ export async function recoverArchivedFileTeardownsForWorkspace(
     try {
       validateId(entry.name, 'containerId');
       await assertNoDestructiveRecovery(projectId, entry.name, true);
-      const journal = await readJournal(paths(projectId, entry.name).journal);
+      const journal = await readJournal(
+        recoveryFilePaths(projectId, entry.name).journal,
+      );
       if (!journal) continue;
       await refuseInterruptedArchiveJournal(
         projectId,
@@ -1887,7 +1932,7 @@ export async function restoreArchivedRecoveryFiles(
   manifest: ArchivedContainerRecoveryManifest,
   destination: string,
 ): Promise<void> {
-  const location = paths(
+  const location = recoveryFilePaths(
     manifest.projectId,
     manifest.id,
     captureForManifest(manifest),
@@ -1974,7 +2019,7 @@ export async function restoreArchivedRecoveryWorkspaceRootFiles(
   manifest: ArchivedContainerRecoveryManifest,
   destination: string,
 ): Promise<ArchivedWorkspaceRepositoryRelocation[]> {
-  const location = paths(
+  const location = recoveryFilePaths(
     manifest.projectId,
     manifest.id,
     captureForManifest(manifest),

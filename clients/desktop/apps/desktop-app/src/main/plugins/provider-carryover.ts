@@ -12,7 +12,7 @@ import { resolveInheritedCursorRoots } from '../cursor/inherited-roots';
 import {
   readClaudeEnabledPlugins,
   readClaudeMissingPluginInstalls,
-} from './claude-enabled-plugins';
+} from '@canopy/execution-engine/node/claude/claude-enabled-plugins';
 import {
   inheritedClaudePluginRefs,
   type InheritedPluginMarketplace,

@@ -7,8 +7,8 @@ import {
   type LedgerPublishSummaryParams,
 } from '@canopy/protocol/canopy-core';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { CanopyOperationError } from '@canopy/core-runtime';
-import { LEDGER_COMMAND_OPERATIONS } from '@canopy/desktop-shared/node/ledger';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { LEDGER_COMMAND_OPERATIONS } from '@canopy/core-runtime/node/ledger/store/requests';
 import type {
   WorktreeSummaryProvenance,
   WorktreeSummarySnapshot,

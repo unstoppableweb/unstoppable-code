@@ -28,8 +28,8 @@ import { pluginNeedsInstall } from '@canopy/ui-shared/lib/plugin-install-status'
  * Whether one Add also installs native copies for the harnesses the item
  * can't serve (CAN-9832), only from verified official marketplaces
  * (`isCompanionSource`), and leaves those harnesses to the copy instead of
- * converting the item for them. The item's uninstall leaves the copies
- * installed while `UNINSTALL_REMOVES_COMPANIONS` is off.
+ * converting the item for them. The item's uninstall removes them again
+ * (`UNINSTALL_REMOVES_COMPANIONS`), except a copy another item links.
  */
 export const AUTOMATIC_COMPANION_INSTALLS: boolean = true;
 

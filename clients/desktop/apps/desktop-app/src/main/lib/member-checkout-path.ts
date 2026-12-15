@@ -2,15 +2,16 @@ import { lstat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { isValidId } from '@canopy/core-runtime/node/identifiers';
 import {
-  memberCheckoutDirName,
   type ConfiguredMember,
-  presentMemberCheckoutDirName,
+  memberCheckoutFolder,
+  memberFolderExists,
   readRecordedCheckouts,
   type RecordedCheckout,
   recordedMemberCheckoutDirName,
-  sharedMemberCheckouts,
   type MemberCheckoutRepo,
 } from '@canopy/core-runtime/node/workspace/member-checkouts';
+
+export { memberFolderExists };
 import type { WorktreeData } from '@canopy/desktop-shared/types';
 import { getWorkspaceWorktreeReposDir } from './paths';
 import { isErrnoException } from './type-guards';
@@ -115,28 +116,6 @@ export async function resolveMemberCheckoutPath(
       memberFolderExists(() => reposDir),
     ),
   );
-}
-
-/**
- * The folder under `repos/` that `resolveMemberCheckoutPath` gives
- * `repoId`, from reads its caller supplies: the readers' lenient ones, or
- * `staleCheckoutUse`'s strict ones. `readRecorded` runs only for a
- * configured member.
- */
-async function memberCheckoutFolder(
-  configured: readonly MemberCheckoutRepo[],
-  repoId: string,
-  readRecorded: () => Promise<readonly RecordedCheckout[] | undefined>,
-  exists: (dirName: string) => Promise<boolean>,
-): Promise<string> {
-  if (!configured.some(({ id }) => id === repoId)) return repoId;
-  const recorded = await readRecorded();
-  if (recorded !== undefined)
-    return presentMemberCheckoutDirName(configured, repoId, recorded, exists);
-  if (!sharedMemberCheckouts(configured).has(repoId)) return repoId;
-  // No usable record: develop's rule, own folder else the raw-order owner.
-  const owner = memberCheckoutDirName(configured, repoId);
-  return (await exists(repoId)) || !isValidId(owner) ? repoId : owner;
 }
 
 export type StaleCheckoutUse =
@@ -257,29 +236,4 @@ async function readRecordedStrictly(
       "the worktree's creation record is unreadable",
     );
   return recorded;
-}
-
-/**
- * Whether a folder under one worktree's `repos/` exists, for
- * `presentMemberCheckoutDirName`: each folder is looked up once, `reposDir`
- * only when one is, and a failure to compute or look up reads as missing.
- */
-export function memberFolderExists(
-  reposDir: () => string,
-): (dirName: string) => Promise<boolean> {
-  let dir: string | undefined;
-  const found = new Map<string, Promise<boolean>>();
-  return (dirName) => {
-    let exists = found.get(dirName);
-    if (exists === undefined) {
-      exists = Promise.resolve()
-        .then(() => lstat(join((dir ??= reposDir()), dirName)))
-        .then(
-          () => true,
-          () => false,
-        );
-      found.set(dirName, exists);
-    }
-    return exists;
-  };
 }

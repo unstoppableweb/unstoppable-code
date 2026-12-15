@@ -76,6 +76,8 @@ export interface DaemonOperationServiceOptions {
   readonly openBusyTimeoutMs?: number;
   readonly retryAfterMs?: number;
   readonly syncDirectory?: SyncDirectory;
+  /** Flush the first-open backup through a read-write handle (Windows). */
+  readonly flushRequiresWriteHandle?: boolean;
   readonly clock?: () => number;
   readonly freeSpace?: (path: string) => number;
   readonly firstOpenCheckpoint?: (
@@ -98,6 +100,7 @@ interface OwnershipContext {
   readonly dataRoot: string;
   readonly ownership: readonly StorageOwnershipRow[] | undefined;
   readonly syncDirectory: SyncDirectory | undefined;
+  readonly flushRequiresWriteHandle: boolean;
   readonly clock: () => number;
   readonly freeSpace: (path: string) => number;
   readonly checkpoint: (point: FirstOpenCheckpoint) => Promise<void>;
@@ -214,6 +217,7 @@ async function backUpAndTakeOwnership(
       backupPath,
       isOutsideCheckouts,
       syncDirectory: context.syncDirectory,
+      flushRequiresWriteHandle: context.flushRequiresWriteHandle,
       clock,
     });
     // The copy's folders may be new; flush them before a record cites it.
@@ -321,6 +325,7 @@ export function createDaemonOperationService(
     dataRoot: options.dataRoot,
     ownership: options.ownership,
     syncDirectory: guardedFlush(options.syncDirectory),
+    flushRequiresWriteHandle: options.flushRequiresWriteHandle === true,
     clock: options.clock ?? Date.now,
     freeSpace: options.freeSpace ?? freeBytes,
     checkpoint: async (point: FirstOpenCheckpoint): Promise<void> => {
@@ -373,13 +378,20 @@ export function createDaemonOperationService(
             );
         }
         const ledgerModule = await import('./ledger');
-        if (read.kind === 'absent')
+        if (read.kind === 'absent') {
+          const backupModule = await import('./ledger/backup');
           return await firstOpen(
-            ledgerModule,
+            {
+              OperationLedger: ledgerModule.OperationLedger,
+              backupOperationLedger: backupModule.backupOperationLedger,
+              discardUncitedOperationLedgerCopy:
+                backupModule.discardUncitedOperationLedgerCopy,
+            },
             context,
             openBusyTimeoutMs,
             options.onDiagnostic,
           );
+        }
         const ledger = ledgerModule.OperationLedger.open(
           operationLedgerPath(options.dataRoot),
           {
@@ -406,6 +418,8 @@ export function createDaemonOperationService(
 export interface ReclaimDaemonOperationLedgerOptions {
   readonly dataRoot: string;
   readonly syncDirectory: SyncDirectory;
+  /** Flush the backup through a read-write handle (Windows). */
+  readonly flushRequiresWriteHandle?: boolean;
   readonly ownership?: readonly StorageOwnershipRow[];
   readonly clock?: () => number;
   readonly freeSpace?: (path: string) => number;
@@ -420,7 +434,10 @@ export async function reclaimDaemonOperationLedger(
       'STORAGE_UNAVAILABLE',
       'Only an operation ledger a rollback returned to the app is reclaimed this way.',
     );
-  const ledgerModule = await import('./ledger');
+  const [ledgerModule, backupModule] = await Promise.all([
+    import('./ledger'),
+    import('./ledger/backup'),
+  ]);
   const ledger = ledgerModule.OperationLedger.open(
     operationLedgerPath(options.dataRoot),
   );
@@ -428,13 +445,14 @@ export async function reclaimDaemonOperationLedger(
     await backUpAndTakeOwnership(
       ledger,
       {
-        backup: ledgerModule.backupOperationLedger,
-        discard: ledgerModule.discardUncitedOperationLedgerCopy,
+        backup: backupModule.backupOperationLedger,
+        discard: backupModule.discardUncitedOperationLedgerCopy,
       },
       {
         dataRoot: options.dataRoot,
         ownership: options.ownership,
         syncDirectory: guardedFlush(options.syncDirectory),
+        flushRequiresWriteHandle: options.flushRequiresWriteHandle === true,
         clock: options.clock ?? Date.now,
         freeSpace: options.freeSpace ?? freeBytes,
         checkpoint: (): Promise<void> => Promise.resolve(),

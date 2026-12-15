@@ -643,6 +643,7 @@ export function ChatShareHost({
         ) : (
           <SharePluginModal
             pluginRef={resolved.pluginRef}
+            refKeys={resolved.refKeys}
             name={resolved.displayName}
             description={resolved.description}
             onClose={close}

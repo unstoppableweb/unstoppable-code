@@ -68,6 +68,12 @@ export interface BalanceSurfaceMenuRowProps {
    * the purchase in place of the pill. Defaults to `false`.
    */
   readonly canPurchase?: boolean;
+  /**
+   * The host is re-reading the balance after a payment may have changed it:
+   * a zero or unknown balance says it is checking instead of offering the
+   * purchase. Defaults to `false`.
+   */
+  readonly checking?: boolean;
   readonly 'data-testid'?: string;
 }
 
@@ -158,6 +164,7 @@ export function BalanceSurface(props: BalanceSurfaceProps): JSX.Element | null {
           selected={props.selected}
           otherBillingSourceReady={props.otherBillingSourceReady}
           canPurchase={props.canPurchase}
+          checking={props.checking}
           data-testid={props['data-testid']}
         />
       );

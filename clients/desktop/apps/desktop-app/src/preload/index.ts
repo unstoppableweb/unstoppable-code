@@ -84,6 +84,7 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
+import type { LiveShareViewerEvent } from '@canopy/protocol/live-share';
 import { contextBridge, webFrame, webUtils } from 'electron';
 import {
   createLocalIpcRenderer,
@@ -165,12 +166,11 @@ import {
   type GitExecutableInstallProgress,
   type ModelRegistrySnapshot,
   type RunCommentsUpdatedEvent,
-  type SharedContainerReplicaState,
   type ModelHarnessAssignmentSnapshot,
   type TelemetrySyncStatus,
   type UpdateEvent,
   type SplitTemporaryWorkspaceCompleteEvent,
-  type DeepLinkShareOpenEvent,
+  type DeepLinkShareChannelEvent,
   type RemoteControlDialogRequest,
   type WorktreeDiscoveryEvent,
   type WorktreeGitReadyEvent,
@@ -253,6 +253,7 @@ import {
   type AppAdvisorWindowBatchRemovalDialog,
   type AppAdvisorWindowState,
   type AppAdvisorWindowUiState,
+  type AppAdvisorWindowUiStateFields,
   type AutomationCronGenerateRequest,
   type AutomationIfCommandGenerateRequest,
   type AutomationCreateRequest,
@@ -282,9 +283,6 @@ import {
   type ExternalProjectDiscoverRequest,
   type ExternalProjectImportProgressEvent,
   type ExternalProjectImportRequest,
-  type SlowActionEvent,
-  type SlowActionKind,
-  type SlowActionRecord,
   type WorkerStartedEvent,
   type WorkerUpdatedEvent,
   type WorkerExitedEvent,
@@ -329,6 +327,10 @@ import type {
   MergePrProgressEvent,
   SplitPrProgressEvent,
   SplitLockChangeEventPayload,
+  ClosePrRequest,
+  ReopenPrRequest,
+  ReplacePrLabelsRequest,
+  RequestPrReviewersRequest,
 } from '@canopy/desktop-shared/types/github';
 import { createBundlesAPI } from './api/bundles-api';
 import { createCollectionsAPI } from './api/collections-api';
@@ -342,41 +344,6 @@ import { createInstalledItemsAPI } from './api/installed-items-api';
 import { isResourceMonitorSnapshot } from './resource-monitor-validation';
 import { createClaudeTerminalBridge } from './claude-terminal-bridge';
 import { isChatSessionImportedEvent } from './session-transfer-validation';
-import {
-  isDismissSharedContainerOwnerDepartureResult,
-  isListDismissedSharedContainersResult,
-  isListSharedContainerOwnerDeparturesResult,
-  isRestoreSharedContainerResult,
-  isSharedContainerInboxChangedEvent,
-  isSharedContainerPublicationState,
-  isSharedContainerReplicaBroadcast,
-  isSharedContainerReplicaState,
-  isSharedContainerReplicaStateOrNull,
-  isSharedContainerSyncPhaseEvent,
-} from './shared-container-validation';
-
-async function invokeSharedContainerReplicaState(
-  channel: string,
-  request: unknown,
-): Promise<SharedContainerReplicaState> {
-  const response: unknown = await ipcRenderer.invoke(channel, request);
-  if (!isSharedContainerReplicaState(response)) {
-    throw new Error('Main returned an invalid shared-container replica state');
-  }
-  return response;
-}
-
-async function invokeOptionalSharedContainerReplicaState(
-  channel: string,
-  request: unknown,
-): Promise<SharedContainerReplicaState | null> {
-  const response: unknown = await ipcRenderer.invoke(channel, request);
-  if (!isSharedContainerReplicaStateOrNull(response)) {
-    throw new Error('Main returned an invalid shared-container replica state');
-  }
-  return response;
-}
-
 function serializeAppAdvisorSettingsSaveRequest(
   settings: AppAdvisorSettingsSaveRequest,
 ): AppAdvisorSettingsSaveRequest {
@@ -473,6 +440,11 @@ function serializeAppAdvisorWindowUiState(
     ) ||
     !(state.activeChatId === null || typeof state.activeChatId === 'string') ||
     !(
+      state.shownWorkEntryId === undefined ||
+      state.shownWorkEntryId === null ||
+      typeof state.shownWorkEntryId === 'string'
+    ) ||
+    !(
       state.groupEditorId === undefined ||
       state.groupEditorId === null ||
       isSidebarItemGroupId(state.groupEditorId)
@@ -498,22 +470,25 @@ function serializeAppAdvisorWindowUiState(
     !(
       state.lastArchivedOverviewConfirmationOpened === null ||
       typeof state.lastArchivedOverviewConfirmationOpened === 'boolean'
+    ) ||
+    !(
+      state.hasUnsentDraft === undefined ||
+      typeof state.hasUnsentDraft === 'boolean'
     )
   ) {
     throw new TypeError('Invalid App Advisor window UI state');
   }
-  const batchRemovalDialog = serializeAppAdvisorBatchRemovalDialog(
-    state.batchRemovalDialog,
-  );
-  return {
+  // Every field, so none is dropped between main and the renderer
+  // (CAN-10021): a field added to the type and left out here fails to compile.
+  const fields: AppAdvisorWindowUiStateFields = {
     activeWorkEntryId: state.activeWorkEntryId,
     activeChatId: state.activeChatId,
+    // The Bot page's selected entry, for the mirror's seen rule (CAN-9868).
+    shownWorkEntryId: state.shownWorkEntryId,
     navCollapsed: state.navCollapsed,
-    ...(state.groupEditorId === undefined
-      ? {}
-      : { groupEditorId: state.groupEditorId }),
+    groupEditorId: state.groupEditorId,
     // The custom Bot the Bot renderer shows (BOTS-09); main checks its format.
-    ...(state.botId === undefined ? {} : { botId: state.botId }),
+    botId: state.botId,
     settingsModalOpen: state.settingsModalOpen,
     archivedOverviewOpen: state.archivedOverviewOpen,
     archivedOverviewWorkspaceId: state.archivedOverviewWorkspaceId,
@@ -522,8 +497,22 @@ function serializeAppAdvisorWindowUiState(
     lastArchivedOverviewRequestId: state.lastArchivedOverviewRequestId,
     lastArchivedOverviewConfirmationOpened:
       state.lastArchivedOverviewConfirmationOpened,
-    ...(batchRemovalDialog === undefined ? {} : { batchRemovalDialog }),
+    // Keeps the page while it holds unsent text or unsaved file edits.
+    hasUnsentDraft: state.hasUnsentDraft,
+    batchRemovalDialog: serializeAppAdvisorBatchRemovalDialog(
+      state.batchRemovalDialog,
+    ),
   };
+  return withoutUndefinedFields(fields);
+}
+
+/** A copy without the keys whose value is `undefined`: an absent field stays absent. */
+function withoutUndefinedFields<T extends object>(fields: T): T {
+  const copy = { ...fields };
+  for (const [key, value] of Object.entries(copy)) {
+    if (value === undefined) Reflect.deleteProperty(copy, key);
+  }
+  return copy;
 }
 
 /** Cursor Connect and Change account: this app shows a remote sign-in's link. */
@@ -1277,75 +1266,6 @@ function isWorkspaceWorktreesUpdatedEvent(
   );
 }
 
-const SLOW_ACTION_KINDS: ReadonlyArray<SlowActionKind> = [
-  'ipc',
-  'chat',
-  'pipeline',
-  'terminal',
-  'resource-monitor',
-  'portal',
-  'unknown',
-];
-
-function isSlowActionKind(value: unknown): value is SlowActionKind {
-  return (
-    typeof value === 'string' &&
-    SLOW_ACTION_KINDS.some((kind) => kind === value)
-  );
-}
-
-function isSlowActionContext(
-  value: unknown,
-): value is NonNullable<SlowActionRecord['context']> {
-  if (!isRecord(value)) {
-    return false;
-  }
-  const keys: ReadonlyArray<keyof NonNullable<SlowActionRecord['context']>> = [
-    'channel',
-    'projectId',
-    'worktreeId',
-    'chatId',
-    'pipelineExecutionId',
-    'terminalId',
-  ];
-  return keys.every((key) => {
-    const entry = value[key];
-    return entry === undefined || typeof entry === 'string';
-  });
-}
-
-function isSlowActionRecord(value: unknown): value is SlowActionRecord {
-  return (
-    isRecord(value) &&
-    typeof value.id === 'string' &&
-    isSlowActionKind(value.kind) &&
-    typeof value.label === 'string' &&
-    typeof value.startedAt === 'string' &&
-    typeof value.startedAtMs === 'number' &&
-    Number.isFinite(value.startedAtMs) &&
-    typeof value.thresholdMs === 'number' &&
-    Number.isFinite(value.thresholdMs) &&
-    (value.context === undefined || isSlowActionContext(value.context))
-  );
-}
-
-function isSlowActionEvent(value: unknown): value is SlowActionEvent {
-  if (!isRecord(value)) {
-    return false;
-  }
-  switch (value.type) {
-    case 'added':
-      return isSlowActionRecord(value.record);
-    case 'resolved':
-    case 'evicted':
-      return typeof value.id === 'string';
-    case 'cleared':
-      return true;
-    default:
-      return false;
-  }
-}
-
 function isOllamaModelDetails(
   value: unknown,
 ): value is NonNullable<OllamaModelEntry['details']> {
@@ -1667,6 +1587,9 @@ function isOllamaConnectionTestResult(
     typeof value.checkedAt === 'string' &&
     typeof value.latencyMs === 'number' &&
     (value.version === undefined || typeof value.version === 'string') &&
+    (value.installedModelIds === undefined ||
+      (Array.isArray(value.installedModelIds) &&
+        value.installedModelIds.every((model) => typeof model === 'string'))) &&
     (value.error === undefined || typeof value.error === 'string')
   );
 }
@@ -2062,6 +1985,7 @@ const platformOllamaApi: OllamaApiSurface = isOllamaSupportedOnPlatform()
           .invoke(IPC_CHANNELS.ollamaTestConnection, {
             port,
             background: options?.background,
+            includeInstalledModels: options?.includeInstalledModels,
           })
           .then((result) =>
             assertPayload(result, isOllamaConnectionTestResult),
@@ -2388,7 +2312,7 @@ const canopyApi: CanopyApi = {
   onDeepLinkShareOpen: (cb) => {
     const handler = (
       _event: Electron.IpcRendererEvent,
-      data: DeepLinkShareOpenEvent,
+      data: DeepLinkShareChannelEvent,
     ): void => {
       cb(data);
     };
@@ -3290,24 +3214,6 @@ const canopyApi: CanopyApi = {
     revealReport: (reportId) =>
       ipcRenderer.invoke(IPC_CHANNELS.memoryDiagnosticsRevealReport, reportId),
   },
-  slowActions: {
-    loadSnapshot: () => ipcRenderer.invoke(IPC_CHANNELS.slowActionSnapshot),
-    clear: () => ipcRenderer.invoke(IPC_CHANNELS.slowActionClear),
-    onEvent: (listener) => {
-      const handler = (
-        _event: Electron.IpcRendererEvent,
-        event: unknown,
-      ): void => {
-        if (isSlowActionEvent(event)) {
-          listener(event);
-        }
-      };
-      ipcRenderer.on(IPC_CHANNELS.slowActionEvent, handler);
-      return () => {
-        ipcRenderer.removeListener(IPC_CHANNELS.slowActionEvent, handler);
-      };
-    },
-  },
   getWakeLockState: () => ipcRenderer.invoke(IPC_CHANNELS.wakeLockGetState),
   onWakeLockStateChanged: (listener) => {
     const handler = (
@@ -3380,12 +3286,19 @@ const canopyApi: CanopyApi = {
     ipcRenderer.invoke(IPC_CHANNELS.settingsSaveLinearToken, token),
   validateLinearToken: (token) =>
     ipcRenderer.invoke(IPC_CHANNELS.settingsValidateLinearToken, token),
-  loadModelGatewayCredential: (organizationId, expectedBaseUrl) =>
-    ipcRenderer.invoke(
-      IPC_CHANNELS.modelGatewayLoadCredential,
-      organizationId,
-      expectedBaseUrl,
-    ),
+  loadModelGatewayCredential: (organizationId, expectedBaseUrl, gatewayId) =>
+    gatewayId === undefined
+      ? ipcRenderer.invoke(
+          IPC_CHANNELS.modelGatewayLoadCredential,
+          organizationId,
+          expectedBaseUrl,
+        )
+      : ipcRenderer.invoke(
+          IPC_CHANNELS.modelGatewayLoadCredential,
+          organizationId,
+          expectedBaseUrl,
+          gatewayId,
+        ),
   saveModelGatewayCredential: (input) =>
     ipcRenderer.invoke(IPC_CHANNELS.modelGatewaySaveCredential, input),
   validateModelGatewayCredential: (input) =>
@@ -3394,8 +3307,11 @@ const canopyApi: CanopyApi = {
     const handler = (
       _event: Electron.IpcRendererEvent,
       organizationId: unknown,
+      gatewayId?: unknown,
     ): void => {
-      if (typeof organizationId === 'string') callback(organizationId);
+      if (typeof organizationId !== 'string') return;
+      if (typeof gatewayId === 'string') callback(organizationId, gatewayId);
+      else callback(organizationId);
     };
     ipcRenderer.on(IPC_CHANNELS.modelGatewayCredentialChanged, handler);
     return () => {
@@ -3556,6 +3472,10 @@ const canopyApi: CanopyApi = {
     ipcRenderer.invoke(IPC_CHANNELS.settingsStartCanopyCloudOAuthLogin),
   cancelCanopyCloudOAuthLogin: () =>
     ipcRenderer.invoke(IPC_CHANNELS.settingsCancelCanopyCloudOAuthLogin),
+  getCanopyCloudSignInMethods: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.settingsCanopyCloudSignInMethods),
+  canopyCloudSignInStep: (request) =>
+    ipcRenderer.invoke(IPC_CHANNELS.settingsCanopyCloudSignInStep, request),
   disconnectCanopyCloudAccount: () =>
     ipcRenderer.invoke(IPC_CHANNELS.settingsDisconnectCanopyCloudAccount),
   resetUnreadableCanopyCloudAccount: () =>
@@ -4662,6 +4582,14 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.githubSplitLockState),
     getMergeQueue: (req) =>
       ipcRenderer.invoke(IPC_CHANNELS.githubGetMergeQueue, req),
+    closePr: (req: ClosePrRequest) =>
+      ipcRenderer.invoke(IPC_CHANNELS.githubClosePr, req),
+    reopenPr: (req: ReopenPrRequest) =>
+      ipcRenderer.invoke(IPC_CHANNELS.githubReopenPr, req),
+    replacePrLabels: (req: ReplacePrLabelsRequest) =>
+      ipcRenderer.invoke(IPC_CHANNELS.githubReplacePrLabels, req),
+    requestPrReviewers: (req: RequestPrReviewersRequest) =>
+      ipcRenderer.invoke(IPC_CHANNELS.githubRequestPrReviewers, req),
   },
   update: {
     checkForUpdates: () => ipcRenderer.invoke(IPC_CHANNELS.updateCheck),
@@ -4912,6 +4840,24 @@ const canopyApi: CanopyApi = {
   },
   backgroundService: createBackgroundServiceApi(ipcRenderer),
   w5Recovery: createW5RecoveryApi(ipcRenderer),
+  // Live share (CAN-10120): exactly main's channels; main validates every
+  // request.
+  liveShare: {
+    owner: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.liveShareOwner, request),
+    viewer: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.liveShareViewer, request),
+    onEvent: (listener) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        payload: LiveShareViewerEvent,
+      ): void => listener(payload);
+      ipcRenderer.on(IPC_CHANNELS.liveShareEvent, handler);
+      return () => {
+        ipcRenderer.removeListener(IPC_CHANNELS.liveShareEvent, handler);
+      };
+    },
+  },
   // Shared artifacts (CAN-8018): exactly main's channels. Main validates
   // every input and answers `SharedArtifactIpcResult`.
   sharedArtifacts: {
@@ -5116,242 +5062,6 @@ const canopyApi: CanopyApi = {
       };
     },
   },
-  sharedContainers: {
-    checkEligibility: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersEligibility, request),
-    prepareGithub: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersPrepareGithub, request),
-    preview: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersPreview, request),
-    saveFileScope: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersSaveFileScope, request),
-    invite: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersInvite, request),
-    getLink: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersGetLink, request),
-    setLink: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersSetLink, request),
-    resetLink: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersResetLink, request),
-    resolveLink: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersResolveLink, request),
-    claimLink: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersClaimLink, request),
-    searchMembers: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersSearchMembers, request),
-    listRecipients: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersListRecipients, request),
-    revokeRecipient: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersRevokeRecipient, request),
-    listSharedByMe: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersListByMe, request),
-    listOwnedTargets: (request) =>
-      ipcRenderer.invoke(
-        IPC_CHANNELS.sharedContainersListOwnedTargets,
-        request,
-      ),
-    listSharedWithMe: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersListWithMe, request),
-    listAccepted: () =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersListAccepted),
-    accept: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersAccept, request),
-    open: (request) =>
-      invokeSharedContainerReplicaState(
-        IPC_CHANNELS.sharedContainersOpen,
-        request,
-      ),
-    getReplicaState: (request) =>
-      invokeOptionalSharedContainerReplicaState(
-        IPC_CHANNELS.sharedContainersReplicaState,
-        request,
-      ),
-    dismiss: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersDismiss, request),
-    listDismissed: async (request) => {
-      const response: unknown = await ipcRenderer.invoke(
-        IPC_CHANNELS.sharedContainersListDismissed,
-        request,
-      );
-      if (!isListDismissedSharedContainersResult(response)) {
-        throw new Error('Main returned an invalid removed-share listing');
-      }
-      return response;
-    },
-    listOwnerDepartures: async () => {
-      const response: unknown = await ipcRenderer.invoke(
-        IPC_CHANNELS.sharedContainersListOwnerDepartures,
-        true, // This preload accepts the optional retryAfterMs in the reply.
-      );
-      if (!isListSharedContainerOwnerDeparturesResult(response)) {
-        throw new Error('Main returned an invalid owner departure listing');
-      }
-      return response;
-    },
-    dismissOwnerDeparture: async (request) => {
-      const response: unknown = await ipcRenderer.invoke(
-        IPC_CHANNELS.sharedContainersDismissOwnerDeparture,
-        request,
-      );
-      if (!isDismissSharedContainerOwnerDepartureResult(response)) {
-        throw new Error('Main returned an invalid owner departure dismissal');
-      }
-      return response;
-    },
-    restore: async (request) => {
-      const response: unknown = await ipcRenderer.invoke(
-        IPC_CHANNELS.sharedContainersRestore,
-        request,
-      );
-      if (!isRestoreSharedContainerResult(response)) {
-        throw new Error('Main returned an invalid restore result');
-      }
-      return response;
-    },
-    retry: (request) =>
-      invokeSharedContainerReplicaState(
-        IPC_CHANNELS.sharedContainersRetry,
-        request,
-      ),
-    close: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersClose, request),
-    runStatus: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersRunStatus, request),
-    allowRun: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersAllowRun, request),
-    revokeRun: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersRevokeRun, request),
-    saveRunEnvironment: (request) =>
-      ipcRenderer.invoke(
-        IPC_CHANNELS.sharedContainersSaveRunEnvironment,
-        request,
-      ),
-    refreshRunCopy: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersRefreshRunCopy, request),
-    fork: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersFork, request),
-    readForkProvenance: (request) =>
-      ipcRenderer.invoke(
-        IPC_CHANNELS.sharedContainersReadForkProvenance,
-        request,
-      ),
-    readRevisionMetadata: (request) =>
-      ipcRenderer.invoke(
-        IPC_CHANNELS.sharedContainersReadRevisionMetadata,
-        request,
-      ),
-    listChats: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersListChats, request),
-    readChat: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersReadChat, request),
-    listPlans: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersListPlans, request),
-    readPlan: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersReadPlan, request),
-    listNotes: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersListNotes, request),
-    readNote: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersReadNote, request),
-    listPrompts: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersListPrompts, request),
-    readPrompt: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersReadPrompt, request),
-    listAttachments: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersListAttachments, request),
-    readAttachment: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersReadAttachment, request),
-    listRepositories: (request) =>
-      ipcRenderer.invoke(
-        IPC_CHANNELS.sharedContainersListRepositories,
-        request,
-      ),
-    listRepositoryTree: (request) =>
-      ipcRenderer.invoke(
-        IPC_CHANNELS.sharedContainersListRepositoryTree,
-        request,
-      ),
-    readOverlayDiff: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sharedContainersReadOverlayDiff, request),
-    onReplicaChanged: (callback) => {
-      const handler = (
-        _event: Electron.IpcRendererEvent,
-        data: unknown,
-      ): void => {
-        // Validate before dispatch, consistent with every other IPC event
-        // subscription in this file. The guard also rejects any undeclared
-        // field, so transport internals cannot reach the renderer.
-        if (!isSharedContainerReplicaBroadcast(data)) {
-          return;
-        }
-        callback(data);
-      };
-      ipcRenderer.on(IPC_CHANNELS.sharedContainersReplicaChanged, handler);
-      return () => {
-        ipcRenderer.removeListener(
-          IPC_CHANNELS.sharedContainersReplicaChanged,
-          handler,
-        );
-      };
-    },
-    onSyncPhase: (callback) => {
-      const handler = (
-        _event: Electron.IpcRendererEvent,
-        data: unknown,
-      ): void => {
-        if (!isSharedContainerSyncPhaseEvent(data)) {
-          return;
-        }
-        callback(data);
-      };
-      ipcRenderer.on(IPC_CHANNELS.sharedContainersSyncPhase, handler);
-      return () => {
-        ipcRenderer.removeListener(
-          IPC_CHANNELS.sharedContainersSyncPhase,
-          handler,
-        );
-      };
-    },
-    onPublicationChanged: (callback) => {
-      const handler = (
-        _event: Electron.IpcRendererEvent,
-        data: unknown,
-      ): void => {
-        // Validate before dispatch, consistent with every other IPC event
-        // subscription in this file.
-        if (!isSharedContainerPublicationState(data)) {
-          return;
-        }
-        callback(data);
-      };
-      ipcRenderer.on(IPC_CHANNELS.sharedContainersPublicationChanged, handler);
-      return () => {
-        ipcRenderer.removeListener(
-          IPC_CHANNELS.sharedContainersPublicationChanged,
-          handler,
-        );
-      };
-    },
-    onInboxChanged: (callback) => {
-      const handler = (
-        _event: Electron.IpcRendererEvent,
-        data: unknown,
-      ): void => {
-        // Validate before dispatch, consistent with every other IPC event
-        // subscription in this file.
-        if (!isSharedContainerInboxChangedEvent(data)) {
-          return;
-        }
-        callback(data);
-      };
-      ipcRenderer.on(IPC_CHANNELS.sharedContainersInboxChanged, handler);
-      return () => {
-        ipcRenderer.removeListener(
-          IPC_CHANNELS.sharedContainersInboxChanged,
-          handler,
-        );
-      };
-    },
-  },
   panelLayout: createPanelLayoutApi(ipcRenderer),
   remoteControl: createRemoteControlApi(ipcRenderer, remoteWindowContext),
   // This computer's own windows only: a window showing another computer
@@ -5392,6 +5102,16 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.workspaceAttachmentsImport, request),
     deleteAttachment: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.workspaceAttachmentsDelete, request),
+    discardDraftAttachments: (request) =>
+      ipcRenderer.invoke(
+        IPC_CHANNELS.workspaceAttachmentsDiscardDraft,
+        request,
+      ),
+    rollbackPromotedAttachments: (request) =>
+      ipcRenderer.invoke(
+        IPC_CHANNELS.workspaceAttachmentsRollbackPromoted,
+        request,
+      ),
   },
   archivedContainers: {
     list: (request) =>
@@ -5589,8 +5309,6 @@ const canopyApi: CanopyApi = {
       invokeBrowserWithEpoch(IPC_CHANNELS.browserStopRecording, request),
     clearRecording: (request) =>
       invokeBrowserWithEpoch(IPC_CHANNELS.browserClearRecording, request),
-    getRecording: (request) =>
-      invokeBrowserWithEpoch(IPC_CHANNELS.browserGetRecording, request),
     openExternal: (request) =>
       invokeBrowserWithEpoch(IPC_CHANNELS.browserOpenExternal, request),
     openLink: (request) =>
@@ -6592,8 +6310,17 @@ const canopyApi: CanopyApi = {
     delete: (request) => ipcRenderer.invoke(IPC_CHANNELS.botsDelete, request),
     loadSettings: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsSettingsLoad, request),
+    loadAlwaysAllow: () =>
+      ipcRenderer.invoke(IPC_CHANNELS.botsSettingsLoad, {
+        kind: 'always_allow',
+      }),
     saveSettings: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsSettingsSave, request),
+    // CAN-9946: main admits only this computer's own windows.
+    generateAvatar: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botsGenerateAvatar, request),
+    cancelGenerateAvatar: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botsGenerateAvatarCancel, request),
     // CAN-9525: Share a Bot; main admits only this computer's own windows.
     shareGetState: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsShareGetState, request),
@@ -6603,6 +6330,9 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.botsSharePublish, request),
     shareStop: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsShareStop, request),
+    // CAN-10030: main admits only this computer's own windows.
+    shareFixLines: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botsShareFixLines, request),
     // CAN-9527: Add a shared Bot; main admits only this computer's own windows.
     shareInspectImport: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsShareInspectImport, request),
@@ -6614,6 +6344,16 @@ const canopyApi: CanopyApi = {
     get: (request) => ipcRenderer.invoke(IPC_CHANNELS.botProposalGet, request),
     answer: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botProposalAnswer, request),
+    readRoutineUndo: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botProposalGet, request),
+    undoRoutineChange: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botProposalAnswer, {
+        ...request,
+        answer: 'undo',
+      }),
+    // CAN-10156: main admits only this computer's own app windows.
+    overrideDecision: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botDecisionOverride, request),
   },
   experiments: {
     getSnapshot: async (): Promise<LabsExperimentsSnapshot> =>
@@ -6705,10 +6445,12 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.automationsSharedDelete, request),
     publishPublicShare: (
       automationId: string,
+      expectedContentHash?: string,
     ): ReturnType<CanopyApi['automations']['publishPublicShare']> =>
       ipcRenderer.invoke(
         IPC_CHANNELS.automationsPublicSharePublish,
         automationId,
+        ...(expectedContentHash === undefined ? [] : [expectedContentHash]),
       ),
     revokePublicShare: (automationId: string): Promise<void> =>
       ipcRenderer.invoke(

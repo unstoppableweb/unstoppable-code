@@ -6,9 +6,10 @@ import {
 } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { constants as osConstants, tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { PassThrough } from 'node:stream';
+import { forkHelperProcess, type HelperProcess } from '../lib/helper-process';
 import type { ConnectedExecutionHostChannel } from '@canopy/desktop-shared/node/execution-host/channel';
 import {
   ReportedExecutionHost,
@@ -1325,5 +1326,100 @@ describe('provider process host secrecy', () => {
     expect(frames.length).toBeGreaterThan(0);
     for (const text of collected) expect(text).not.toContain(canary);
     await harness.dispose();
+  });
+});
+
+// Plain-Node (non-Electron) path: forkHelperProcess uses child_process.fork
+// where Electron would use utilityProcess.fork.
+const HELPER_WORKER_SOURCE = `
+process.on('message', (message) => {
+  if (message && message.kind === 'echo') {
+    process.send({ echoed: message.payload, channel: process.env.CANOPY_EXECUTION_HOST_CHANNEL });
+  } else if (message && message.kind === 'exit') {
+    process.send({ bye: true }, () => process.exit(message.code));
+  }
+});
+`;
+
+function waitForHelperMessage(child: HelperProcess): Promise<unknown> {
+  return new Promise((resolve) => child.once('message', resolve));
+}
+
+function waitForHelperExit(child: HelperProcess): Promise<number> {
+  return new Promise((resolve) => child.once('exit', resolve));
+}
+
+describe('forkHelperProcess (child_process.fork under plain Node)', () => {
+  let dir: string;
+  let workerPath: string;
+  const children: HelperProcess[] = [];
+
+  beforeAll(() => {
+    dir = mkdtempSync(path.join(tmpdir(), 'helper-process-'));
+    workerPath = path.join(dir, 'worker.js');
+    writeFileSync(workerPath, HELPER_WORKER_SOURCE);
+  });
+
+  afterEach(() => {
+    for (const child of children.splice(0)) child.kill();
+  });
+
+  afterAll(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function launch(): HelperProcess {
+    const child = forkHelperProcess(workerPath, [], {
+      serviceName: 'helper-process-test',
+    });
+    children.push(child);
+    return child;
+  }
+
+  it('round-trips structured-clone payloads and flags the IPC channel', async () => {
+    const child = launch();
+    const reply = waitForHelperMessage(child);
+    child.postMessage({
+      kind: 'echo',
+      payload: { when: new Date(0), ids: new Set([1, 2]) },
+    });
+    const message = (await reply) as {
+      echoed: { when: Date; ids: Set<number> };
+      channel: string;
+    };
+    expect(message.echoed.when).toEqual(new Date(0));
+    expect([...message.echoed.ids]).toEqual([1, 2]);
+    expect(message.channel).toBe('ipc');
+  });
+
+  it('delivers the last message before reporting the numeric exit code', async () => {
+    const child = launch();
+    const order: string[] = [];
+    child.on('message', () => order.push('message'));
+    const exited = waitForHelperExit(child);
+    child.postMessage({ kind: 'exit', code: 3 });
+    const code = await exited;
+    order.push('exit');
+    expect(order).toEqual(['message', 'exit']);
+    expect(code).toBe(3);
+  });
+
+  it('maps a kill signal to 128 + signal and ignores postMessage afterwards', async () => {
+    const child = launch();
+    const exited = waitForHelperExit(child);
+    await new Promise<void>((resolve) => child.once('spawn', resolve));
+    expect(child.kill()).toBe(true);
+    expect(await exited).toBe(128 + osConstants.signals.SIGTERM);
+    expect(child.kill()).toBe(false);
+    expect(() => child.postMessage({ kind: 'echo' })).not.toThrow();
+  });
+
+  it('settles with exit code 1 when the worker cannot be spawned', async () => {
+    const child = forkHelperProcess(workerPath, [], {
+      cwd: path.join(dir, 'missing-cwd'),
+    });
+    children.push(child);
+    child.on('error', () => undefined);
+    expect(await waitForHelperExit(child)).toBe(1);
   });
 });

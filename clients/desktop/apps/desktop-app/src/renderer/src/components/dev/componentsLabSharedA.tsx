@@ -9,6 +9,7 @@ import {
   ArchivedChatsCard,
   ArchivedChatsList,
   AutomationPipelineTargetFields,
+  InterruptedCreditRefusalsProvider,
   UnifiedTable,
   type AppAdvisorProjectAgentAccessValue,
   type ArchivedChatsListItem,
@@ -192,6 +193,8 @@ export function AgentStateSheet(): JSX.Element {
   );
 }
 
+const LAB_INTERRUPTED_REFUSAL: ReadonlySet<string> = new Set(['lab-refusal']);
+
 export function AiCreditsSheet(): JSX.Element {
   return (
     <SpecimenPanel title="AiCreditsCheckFeedback and AiCreditsStopLine">
@@ -233,6 +236,14 @@ export function AiCreditsSheet(): JSX.Element {
         </SpecimenCell>
         <SpecimenCell label="Transcript stop line">
           <AiCreditsStopLine dataTestId="lab-credits-stop-line" />
+        </SpecimenCell>
+        <SpecimenCell label="Transcript stop line, stopped partway">
+          <InterruptedCreditRefusalsProvider ids={LAB_INTERRUPTED_REFUSAL}>
+            <AiCreditsStopLine
+              dataTestId="lab-credits-stop-line-interrupted"
+              refusalMessageId="lab-refusal"
+            />
+          </InterruptedCreditRefusalsProvider>
         </SpecimenCell>
       </SpecimenGrid>
     </SpecimenPanel>

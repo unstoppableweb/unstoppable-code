@@ -1,5 +1,5 @@
-import { CanopyOperationError } from '@canopy/core-runtime';
-import { KeyedOutcomes } from '@canopy/core-runtime/node/operations';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { KeyedOutcomes } from '@canopy/core-runtime/node/operations/keyed-outcomes';
 import type {
   CoreChatVisualStageParams,
   CoreChatVisualStageResult,
@@ -8,6 +8,9 @@ import type {
   StageVisualDocument,
   VisualStagingSidecar,
 } from '../lib/chat-visual-contracts';
+import { stageChatVisualOnDaemon } from './daemon-chat-lifecycle-route';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
+import { routesRepositoryChatToDaemon } from './daemon-chat-archive-route';
 import type { DesktopDomainAdapter } from './desktop-runtime';
 
 /** The staging writer behind `core.chat.visual.stage`; the chat state service by default, tests inject one. */
@@ -54,6 +57,11 @@ export function createCoreChatVisualStageAdapter(
   host: CoreChatVisualStageHost = desktopVisualStageHost,
 ): DesktopDomainAdapter {
   const stages = new KeyedOutcomes<CoreChatVisualStageResult>({
+    forget: (error): boolean =>
+      error instanceof CanopyOperationError &&
+      (error.payload.kind === 'unavailable' ||
+        error.payload.retry.kind === 'same_idempotency_key'),
+
     reusedError: (): CanopyOperationError =>
       new CanopyOperationError({
         kind: 'conflict',
@@ -65,6 +73,16 @@ export function createCoreChatVisualStageAdapter(
     instructions: {
       'core.chat.visual.stage': (params, context) =>
         stages.run(context, params, async () => {
+          const { workspaceId, worktreeId } = params.recipient;
+          if (
+            host === desktopVisualStageHost &&
+            context.caller.principalId === 'desktop-agent-visuals' &&
+            context.caller.clientInstanceId === 'desktop-main' &&
+            context.caller.interfaceKind === 'mcp' &&
+            context.caller.authorityId === LOCAL_DESKTOP_AUTHORITY_ID &&
+            (await routesRepositoryChatToDaemon(workspaceId, worktreeId))
+          )
+            return stageChatVisualOnDaemon(params, context);
           let sidecar: VisualStagingSidecar;
           try {
             sidecar = await host.stage(

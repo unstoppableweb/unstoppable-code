@@ -365,7 +365,8 @@ export function classifyChatStorageFile(
   if (area.startsWith('delta-journal.log')) return 'deltaJournal';
   if (area.startsWith('delta-journal-v2.log')) return 'deltaJournal';
   if (area.startsWith('delta-checkpoint.json')) return 'checkpointMarker';
-  if (area.startsWith('live-index.json')) return 'liveIndex';
+  if (area.startsWith('live-index.json') || area === 'live-index-segments')
+    return 'liveIndex';
   if (area.startsWith('archive-index.json')) return 'archiveIndex';
   if (area.startsWith('recovery-index.json')) return 'recoveryIndex';
   if (area === 'pending-transcripts') return 'payload';
@@ -469,6 +470,20 @@ export function recordChatStorageCommit(
 ): void {
   chatStorageWorkCounters.add('commits', 1);
   recordChatStorageScopeCommit(timing);
+}
+
+/** Canonical mutations carried by one commit, in `scopeDirectory` if known. */
+export function recordChatStorageMutations(
+  count: number,
+  scopeDirectory?: string,
+): void {
+  chatStorageWorkCounters.add('mutations', count);
+  recordChatStorageScopeMutations(count, scopeDirectory);
+}
+
+/** One `structuredClone` of a whole index or index set. */
+export function recordChatStorageIndexClone(): void {
+  chatStorageWorkCounters.add('indexClones', 1);
 }
 
 /** Whole live, archive, or recovery indexes serialized to disk. */

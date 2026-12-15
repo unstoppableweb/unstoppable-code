@@ -70,13 +70,13 @@ function withCoreFlags(
  *
  * Electron main's feature-flag service is the source of truth. Every flag
  * arrives through `window.api.featureFlags.getSnapshot()` and
- * `onSnapshotChanged()`; the main window's `follow()` also reads the flags
- * core owns or shares through `core.featureFlag.*` on the renderer relay
- * (CAN-4181 F5), which win over the IPC copy only while they are fresh: after
- * any relay or stream failure, and from each IPC snapshot on, every flag and
- * the status read IPC until core reads again.
- * Interface-only flags never cross core, and a Remote Control window and App
- * Advisor stay on the IPC copy alone.
+ * `onSnapshotChanged()`; `follow()`, in the main window and App Advisor, also
+ * reads the flags core owns or shares through `core.featureFlag.*` on the
+ * renderer relay (CAN-4181 F5, F6), which win over the IPC copy only while
+ * they are fresh: after any relay or stream failure, and from each IPC
+ * snapshot on, every flag and the status read IPC until core reads again.
+ * Interface-only flags never cross core, and a Remote Control window stays on
+ * the IPC copy alone.
  *
  * Renderer reads are UX state only: real gating happens server-side. If
  * LaunchDarkly is unconfigured or `hydrate()` fails, the store starts from

@@ -127,6 +127,10 @@ export function w5RootEvidenceId(scope: W5RootEvidenceScope): string {
     .digest('hex');
 }
 
+function sameFileIdentity(a: BigIntStats, b: BigIntStats): boolean {
+  return a.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
+}
+
 /** Missing is distinct from invalid/unreadable, and never proves pre-service history. */
 export async function readW5RootEvidence(path: string): Promise<unknown> {
   let inspected: BigIntStats;
@@ -136,19 +140,27 @@ export async function readW5RootEvidence(path: string): Promise<unknown> {
     if (errno(error) === 'ENOENT') return undefined;
     throw new W5ServiceHistoryError('invalid-evidence');
   }
-  if (!inspected.isFile() || inspected.size > 64n * 1024n)
+  if (
+    inspected.isSymbolicLink() ||
+    !inspected.isFile() ||
+    inspected.ino === 0n ||
+    inspected.size > 64n * 1024n
+  )
     throw new W5ServiceHistoryError('invalid-evidence');
   const unchanged = (stat: BigIntStats): boolean =>
+    !stat.isSymbolicLink() &&
     stat.isFile() &&
-    stat.dev === inspected.dev &&
-    stat.ino === inspected.ino &&
+    sameFileIdentity(stat, inspected) &&
     stat.size === inspected.size &&
     stat.mtimeNs === inspected.mtimeNs &&
     stat.ctimeNs === inspected.ctimeNs;
   try {
-    const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const noFollow = constants.O_NOFOLLOW ?? 0;
+    const handle = await open(path, constants.O_RDONLY | noFollow);
     try {
       if (!unchanged(await handle.stat({ bigint: true })))
+        throw new W5ServiceHistoryError('invalid-evidence');
+      if (noFollow === 0 && !unchanged(await lstat(path, { bigint: true })))
         throw new W5ServiceHistoryError('invalid-evidence');
       const bytes = Buffer.alloc(Number(inspected.size) + 1);
       let bytesRead = 0;
@@ -208,8 +220,28 @@ export async function publishW5RootEvidence(
     }
     const evidence = await readW5RootEvidence(path);
     validate(evidence);
-    const published = await open(path, constants.O_RDWR | constants.O_NOFOLLOW);
+    const noFollow = constants.O_NOFOLLOW ?? 0;
+    const beforeSync = await lstat(path, { bigint: true });
+    if (
+      beforeSync.isSymbolicLink() ||
+      !beforeSync.isFile() ||
+      beforeSync.ino === 0n
+    )
+      throw new W5ServiceHistoryError('invalid-evidence');
+    const published = await open(path, constants.O_RDWR | noFollow);
     try {
+      const opened = await published.stat({ bigint: true });
+      if (!opened.isFile() || !sameFileIdentity(opened, beforeSync))
+        throw new W5ServiceHistoryError('invalid-evidence');
+      if (noFollow === 0) {
+        const currentPath = await lstat(path, { bigint: true });
+        if (
+          currentPath.isSymbolicLink() ||
+          !currentPath.isFile() ||
+          !sameFileIdentity(currentPath, opened)
+        )
+          throw new W5ServiceHistoryError('invalid-evidence');
+      }
       await published.sync();
     } finally {
       await published.close();

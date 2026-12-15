@@ -1,3 +1,4 @@
+import { pluginHarnessCompatibility } from '@canopy/plugin-interop/harness-compatibility';
 import {
   companionKeysLinkedElsewhere,
   harnessInstallItemKey,
@@ -9,6 +10,7 @@ import {
   type PluginInfo,
   UNINSTALL_REMOVES_COMPANIONS,
 } from '@canopy/protocol/plugins';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import { confirmSetUpHarnesses } from '../lib/confirm-set-up-harnesses';
 import {
   forgetHarnessCopyFingerprints,
@@ -18,7 +20,6 @@ import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
   createItemHarnessInstallStore,
   createItemHarnessStagers,
-  pluginHarnessCompatibility,
   pluginSessionFacts,
   noteItemUninstalled,
   resyncItemHarnessInstalls,
@@ -62,6 +63,8 @@ import { enqueueDetachedPluginMutation } from './plugin-mutation-queue';
 // (CAN-6816): reads an installed item the way each harness's session reads
 // it. Nothing here installs, downloads or writes anything but the record.
 // ---------------------------------------------------------------------------
+
+export { withPluginHarnessInstalls };
 
 /** Shared by the IPC handlers and the Claude session resolver. */
 export const itemHarnessInstallStore: ItemHarnessInstallStore =
@@ -402,36 +405,319 @@ export async function resyncHarnessInstallsAfterUpdate(target: {
   }
 }
 
+/** What one item's uninstall did with the copies its Add linked (CAN-9832). */
+export interface CompanionRemovalReport {
+  /** Copies uninstalled with the item, or found already gone. */
+  readonly removed: readonly ItemHarnessCompanion['item'][];
+  /** Copies still installed; their links stay on the item's record. */
+  readonly failed: readonly ItemHarnessCompanion['item'][];
+}
+
+/** The parent uninstall's authority, carried into each copy's uninstall. */
+export interface CompanionRemovalAdmission {
+  readonly context?: WorkspaceContext;
+  readonly validateCurrent?: () => Promise<void>;
+  /**
+   * The copies the uninstall confirmation listed. Only these may go; every
+   * other copy stays installed as its own item. Never carried into a copy's
+   * own uninstall.
+   */
+  readonly companions?: readonly ItemHarnessCompanion['item'][];
+}
+
+const NO_COMPANION_REMOVALS: CompanionRemovalReport = {
+  removed: [],
+  failed: [],
+};
+
+// Items whose forget is running, by record key. The serialized slot runs one
+// uninstall chain at a time, so a copy that links its own parent back (P→X→P)
+// finds that parent here and leaves it to the uninstall already removing it.
+const forgettingItems = new Set<string>();
+
 /**
  * An uninstalled plugin or skill is uninstalled for every harness, so its
  * record goes too (CAN-6817). Checks still running for it discard their
  * results; a removal the disk refuses is retried, and until it lands every
- * read in this process leaves the record out. Never throws: the uninstall
- * itself already happened.
+ * read in this process leaves the record out. With
+ * `UNINSTALL_REMOVES_COMPANIONS` on, the linked copies the confirmation
+ * listed (`admission.companions`) are removed in this same serialized slot
+ * (CAN-9832) and the report says which ones went and which stayed. Never
+ * throws: the uninstall itself already happened.
  */
 export async function forgetItemHarnessInstalls(
   item: HarnessInstallItemRef,
-): Promise<void> {
+  admission: CompanionRemovalAdmission = {},
+): Promise<CompanionRemovalReport> {
   const key = harnessInstallItemKey(item);
   // Taken before the record is read: a copy the user adds on its own, or an
   // Add claims again, after this point keeps its install when the copies
   // are removed.
   const ownership = snapshotCompanionOwnership();
-  // Companion copies one Add installed with this plugin go with it, only
-  // while `UNINSTALL_REMOVES_COMPANIONS` is on (off until CAN-9832).
-  const companions =
-    UNINSTALL_REMOVES_COMPANIONS && item.kind === 'plugin'
-      ? ((
-          await itemHarnessInstallStore
-            .read()
-            .catch((): Readonly<Record<string, ItemHarnessInstalls>> => ({}))
-        )[key]?.companions ?? [])
-      : [];
+  const records = await itemHarnessInstallStore
+    .read()
+    .catch((): undefined => undefined);
+  const cascades = UNINSTALL_REMOVES_COMPANIONS && item.kind === 'plugin';
+  const confirmed = new Set(
+    (cascades ? (admission.companions ?? []) : []).map(harnessInstallItemKey),
+  );
+  const links = (records?.[key]?.companions ?? []).filter((entry) =>
+    confirmed.has(harnessInstallItemKey(entry.item)),
+  );
   noteItemUninstalled(key);
   // Only an MCP server the plugin added for its ChatGPT app goes with it.
   if (item.kind === 'plugin') await forgetPluginStandIn(key);
-  if (companions.length > 0)
-    uninstallItemCompanions(companions, ownership, key);
+  let report = NO_COMPANION_REMOVALS;
+  if (records === undefined) {
+    logMainProcessWarn(
+      '[harness-installs]',
+      'Could not read install records; linked copies stay installed.',
+    );
+    // Unknown links: every confirmed copy stays and is reported, and the
+    // record keeps all its links.
+    if (cascades) {
+      report = { removed: [], failed: admission.companions ?? [] };
+      await settleCompanionRemovals(key, 'all');
+      return report;
+    }
+  }
+  forgettingItems.add(key);
+  try {
+    if (links.length > 0)
+      report = await removeItemCompanions(key, links, ownership, admission);
+  } finally {
+    forgettingItems.delete(key);
+  }
+  // A plugin that was another item's copy is gone, so no item links it.
+  if (item.kind === 'plugin')
+    for (const [recordKey, record] of Object.entries(records ?? {}))
+      if (
+        recordKey !== key &&
+        (record.companions ?? []).some(
+          (entry) => harnessInstallItemKey(entry.item) === key,
+        )
+      )
+        await settleCompanionLinks(recordKey, (link) => link !== key);
+  await settleCompanionRemovals(
+    key,
+    new Set(report.failed.map(harnessInstallItemKey)),
+  );
+  return report;
+}
+
+/**
+ * The linked copies an uninstall of `item` would send as its `companions`,
+ * for an agent's approval prompt (CAN-9864): the copies its saved links name
+ * that no other item links, with no Add of their own in flight, installed by
+ * a provider or by their own record, in key order. The same reads
+ * `removeItemCompanions` repeats inside the slot, so main never removes a
+ * copy outside this list; it may still keep one (claimed since). `undefined`
+ * when the records or installed plugins can't be read: the caller cannot say
+ * what the uninstall removes. Empty for anything but a plugin, or with
+ * `UNINSTALL_REMOVES_COMPANIONS` off.
+ */
+export async function linkedCopiesForUninstall(
+  item: HarnessInstallItemRef,
+): Promise<ItemHarnessCompanion[] | undefined> {
+  if (!UNINSTALL_REMOVES_COMPANIONS || item.kind !== 'plugin') return [];
+  const key = harnessInstallItemKey(item);
+  const records = await itemHarnessInstallStore
+    .read()
+    .catch((): undefined => undefined);
+  if (records === undefined) return undefined;
+  const links = records[key]?.companions ?? [];
+  if (links.length === 0) return [];
+  const { listInstalledPluginRefs } =
+    await import('../installed-items/installed-item-service');
+  const installed = await listInstalledPluginRefs().catch(
+    (): undefined => undefined,
+  );
+  if (installed === undefined) return undefined;
+  const installedKeys = new Set(installed.map(harnessInstallItemKey));
+  const linkedElsewhere = companionKeysLinkedElsewhere(
+    key,
+    companionLinksOf(records),
+  );
+  const copies = new Map<string, ItemHarnessCompanion>();
+  for (const link of links) {
+    const copyKey = harnessInstallItemKey(link.item);
+    if (
+      copyKey === key ||
+      copies.has(copyKey) ||
+      linkedElsewhere.has(copyKey) ||
+      companionInstallInFlight(copyKey) ||
+      !(
+        installedKeys.has(copyKey) ||
+        Object.keys(records[copyKey]?.harnesses ?? {}).length > 0
+      )
+    )
+      continue;
+    copies.set(copyKey, link);
+  }
+  return [...copies]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([, link]) => link);
+}
+
+/**
+ * Removes an uninstalled item's linked copies, one at a time in key order,
+ * inline in the item's serialized slot: never through
+ * `enqueueDetachedPluginMutation`, which the slot would wait on forever.
+ * Right before each copy it re-reads who links it and whether it is still
+ * installed. A copy the item no longer links, another item links, or one
+ * claimed since `ownership` (the user's own Add, or an Add adopting it), is
+ * kept and its link is let go. Each copy's uninstall carries the parent's
+ * scope and authority, never its confirmed copies.
+ */
+async function removeItemCompanions(
+  parentKey: string,
+  links: readonly ItemHarnessCompanion[],
+  ownership: CompanionOwnershipSnapshot,
+  admission: CompanionRemovalAdmission,
+): Promise<CompanionRemovalReport> {
+  const { installedItemService, listInstalledPluginRefs } =
+    await import('../installed-items/installed-item-service');
+  const own: CompanionRemovalAdmission = {
+    ...(admission.context !== undefined ? { context: admission.context } : {}),
+    ...(admission.validateCurrent !== undefined
+      ? { validateCurrent: admission.validateCurrent }
+      : {}),
+  };
+  const copies = new Map(
+    links.map((entry) => [harnessInstallItemKey(entry.item), entry.item]),
+  );
+  const removed: ItemHarnessCompanion['item'][] = [];
+  const failed: ItemHarnessCompanion['item'][] = [];
+  for (const [key, copy] of [...copies].sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  )) {
+    if (forgettingItems.has(key)) continue;
+    const records = await itemHarnessInstallStore
+      .read()
+      .catch((): undefined => undefined);
+    const installed = await listInstalledPluginRefs().catch(
+      (): undefined => undefined,
+    );
+    // Unreadable state keeps the copy and its link.
+    if (records === undefined || installed === undefined) {
+      failed.push(copy);
+      continue;
+    }
+    if (
+      !(records[parentKey]?.companions ?? []).some(
+        (entry) => harnessInstallItemKey(entry.item) === key,
+      ) ||
+      claimedSince(key, ownership) ||
+      companionInstallInFlight(key) ||
+      companionKeysLinkedElsewhere(parentKey, companionLinksOf(records)).has(
+        key,
+      )
+    )
+      continue;
+    if (!installed.some((ref) => harnessInstallItemKey(ref) === key)) {
+      // Installed only through its own record (an inline marketplace listing
+      // no provider installed): the record is the install, so forgetting it
+      // is the uninstall, the same forget an item's uninstall ends with.
+      if (Object.keys(records[key]?.harnesses ?? {}).length > 0) {
+        // Admission is re-checked right before the forget, as the provider
+        // path's uninstall does: a scope change mid-uninstall keeps the copy.
+        try {
+          await admission.validateCurrent?.();
+        } catch {
+          failed.push(copy);
+          continue;
+        }
+        await forgetItemHarnessInstalls(copy, own);
+        const after = await itemHarnessInstallStore
+          .read()
+          .catch((): undefined => undefined);
+        (after !== undefined && after[key] === undefined
+          ? removed
+          : failed
+        ).push(copy);
+        continue;
+      }
+      // Already gone: nothing to uninstall (a scoped uninstall refuses an
+      // absent target).
+      removed.push(copy);
+      continue;
+    }
+    try {
+      const result = await installedItemService.uninstall(
+        {
+          target: {
+            kind: 'plugin',
+            marketplaceId: copy.marketplaceId,
+            pluginName: copy.pluginName,
+          },
+          ...(admission.context !== undefined
+            ? { context: admission.context }
+            : {}),
+        },
+        admission.validateCurrent
+          ? {
+              requestedScope: admission.context ?? null,
+              validateCurrent: admission.validateCurrent,
+            }
+          : undefined,
+      );
+      // Its own target, not any copy its own uninstall removed in turn.
+      (result.removed.some(
+        (target) =>
+          target.kind === 'plugin' && harnessInstallItemKey(target) === key,
+      )
+        ? removed
+        : failed
+      ).push(copy);
+    } catch {
+      failed.push(copy);
+    }
+  }
+  if (failed.length > 0)
+    logMainProcessWarn(
+      '[harness-installs]',
+      `${failed.length} linked copies of an uninstalled item stay installed.`,
+    );
+  return { removed, failed };
+}
+
+/** Every record's links, by record key, for `companionKeysLinkedElsewhere`. */
+function companionLinksOf(
+  records: Readonly<Record<string, ItemHarnessInstalls>>,
+): ItemCompanionLinks[] {
+  return Object.entries(records).map(
+    ([recordKey, record]): ItemCompanionLinks => [
+      recordKey,
+      (record.companions ?? []).map((entry) =>
+        harnessInstallItemKey(entry.item),
+      ),
+    ],
+  );
+}
+
+/**
+ * The one write that ends an item's uninstall: its record goes, unless it
+ * must keep links (`kept`: copies that could not be removed, or `'all'`
+ * when the records could not be read). Then the record keeps only those
+ * links, and no harness (the item serves nothing now), so each copy's own
+ * uninstall or a new Add of the item can still settle it.
+ */
+async function settleCompanionRemovals(
+  key: string,
+  kept: ReadonlySet<string> | 'all',
+): Promise<void> {
+  // A refused write would leave the item's harnesses readable, so the item
+  // would read as installed: drop the record then (the copies stay as their
+  // own items), with `remove`'s retry and in-process mask.
+  if (
+    (kept === 'all' || kept.size > 0) &&
+    (await settleCompanionLinks(
+      key,
+      (link) => kept === 'all' || kept.has(link),
+      true,
+    ))
+  )
+    return;
   const removed = await itemHarnessInstallStore
     .remove(key)
     .catch((): boolean => false);
@@ -439,6 +725,45 @@ export async function forgetItemHarnessInstalls(
     logMainProcessWarn(
       '[harness-installs]',
       'Could not remove an install record from disk; it is ignored until a later write removes it.',
+    );
+}
+
+/**
+ * The one writer that lets go of companion links: keeps the record's links
+ * `keep` accepts. A record that then has no harness and no link says
+ * nothing, so it goes. Recomputed from the current record, so a repeat is
+ * harmless. Never throws: resolves whether the write landed; a refused write
+ * leaves the links (the safe side).
+ */
+async function settleCompanionLinks(
+  recordKey: string,
+  keep: (companionKey: string) => boolean,
+  itemUninstalled = false,
+): Promise<boolean> {
+  return itemHarnessInstallStore
+    .update(recordKey, (existing) => {
+      if (existing === undefined) return undefined;
+      const companions = (existing.companions ?? []).filter((entry) =>
+        keep(harnessInstallItemKey(entry.item)),
+      );
+      const harnesses = itemUninstalled ? {} : existing.harnesses;
+      if (companions.length === 0 && Object.keys(harnesses).length === 0)
+        return undefined;
+      return {
+        ...existing,
+        harnesses,
+        companions: companions.length > 0 ? companions : undefined,
+      };
+    })
+    .then(
+      (): boolean => true,
+      (): boolean => {
+        logMainProcessWarn(
+          '[harness-installs]',
+          'Could not update the links of an install record.',
+        );
+        return false;
+      },
     );
 }
 
@@ -519,18 +844,16 @@ function claimedSince(key: string, since: CompanionOwnershipSnapshot): boolean {
 }
 
 /**
- * Uninstalls companion copies through the installed-item service, queued
- * behind the uninstall that removed their plugin (and any mutation already
- * waiting), never inside its slot. Inside the queued slot, a copy the user
- * has since added on its own, or an Add has claimed again, is left as it
- * is. Never throws; a companion that stays shows as installed.
+ * Uninstalls copies an Add fetched but could not link (its rollback), through
+ * the installed-item service, queued behind that Add (and any mutation
+ * already waiting), never inside its slot. Inside the queued slot, a copy the
+ * user has since added on its own, an Add has claimed again, or any item
+ * links is left as it is. Never throws; a copy that stays shows as installed.
  */
 export function uninstallItemCompanions(
   companions: readonly ItemHarnessCompanion[],
   /** Taken when the caller read the companion list. */
   since: CompanionOwnershipSnapshot,
-  /** The item whose copies these are, when it is being uninstalled. */
-  ownerKey?: string,
 ): void {
   const keys = companions.map((companion) =>
     harnessInstallItemKey(companion.item),
@@ -552,15 +875,8 @@ export function uninstallItemCompanions(
         .catch((): undefined => undefined);
       if (records === undefined) return;
       const stillLinked = companionKeysLinkedElsewhere(
-        ownerKey,
-        Object.entries(records).map(
-          ([recordKey, record]): ItemCompanionLinks => [
-            recordKey,
-            (record.companions ?? []).map((entry) =>
-              harnessInstallItemKey(entry.item),
-            ),
-          ],
-        ),
+        undefined,
+        companionLinksOf(records),
       );
       for (const companion of companions) {
         const key = harnessInstallItemKey(companion.item);
@@ -612,25 +928,12 @@ export async function releasePluginCompanionLinks(
   const records = await itemHarnessInstallStore
     .read()
     .catch((): Readonly<Record<string, ItemHarnessInstalls>> => ({}));
-  for (const [parentKey, record] of Object.entries(records)) {
+  for (const [parentKey, record] of Object.entries(records))
     if (
-      parentKey === key ||
-      !(record.companions ?? []).some(
+      parentKey !== key &&
+      (record.companions ?? []).some(
         (entry) => harnessInstallItemKey(entry.item) === key,
       )
     )
-      continue;
-    await itemHarnessInstallStore
-      .update(parentKey, (existing) => {
-        if (existing === undefined) return existing;
-        const kept = (existing.companions ?? []).filter(
-          (entry) => harnessInstallItemKey(entry.item) !== key,
-        );
-        return {
-          ...existing,
-          companions: kept.length > 0 ? kept : undefined,
-        };
-      })
-      .catch((): undefined => undefined);
-  }
+      await settleCompanionLinks(parentKey, (link) => link !== key);
 }

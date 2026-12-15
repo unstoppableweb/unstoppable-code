@@ -11,10 +11,13 @@ import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import {
   botEditRequest,
   botIdentityDraft,
+  botPinsAfter,
+  editBotPins,
   isBotIdentityValid,
   validateBotIdentity,
   type BotIdentityDraft,
   type BotIdentityValidation,
+  type BotPinEdit,
 } from './bot-settings-form';
 import { findActiveCustomBot } from './bots-model';
 
@@ -25,6 +28,14 @@ export interface BotDeleteFailure {
   /** The host's own sentence for a refused delete, when it sent one. */
   readonly message: string | null;
 }
+
+/** The person's edits: field values, and pin changes over the Bot's pins. */
+interface EditedBotIdentity {
+  readonly fields: BotIdentityDraft;
+  readonly pins: BotPinEdit;
+}
+
+const NO_PIN_EDIT: BotPinEdit = new Map();
 
 /**
  * Bot settings for one custom Bot (BOTS-26): its identity draft, Save and
@@ -55,7 +66,11 @@ export interface BotSettingsDialogControls {
   readonly setName: (name: string) => void;
   readonly setDescription: (description: string) => void;
   readonly setGlyph: (glyph: BotIdentityDraft['glyph']) => void;
-  readonly setPins: (pins: readonly string[]) => void;
+  /** `picked` of the project ids the picker `offered`. Other pins stay. */
+  readonly setPins: (
+    picked: readonly string[],
+    offered: readonly string[],
+  ) => void;
   /**
    * Saves the identity changes. Resolves true when nothing was left to save
    * or the save landed, false when it was invalid or refused.
@@ -92,7 +107,7 @@ export function useBotSettingsDialog(
   const editBot = bots?.editBot;
   const deleteBot = bots?.deleteBot;
   const listed = snapshot.status === 'ready' ? snapshot.bots : null;
-  const [edited, setEdited] = useState<BotIdentityDraft | null>(null);
+  const [edited, setEdited] = useState<EditedBotIdentity | null>(null);
   const [showValidation, setShowValidation] = useState(false);
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState<BotsWriteFailureReason | null>(null);
@@ -127,12 +142,13 @@ export function useBotSettingsDialog(
     };
   }, []);
 
-  // Until the person edits, the draft follows the Bot as it is now.
-  const draft = useMemo(
-    (): BotIdentityDraft | null =>
-      bot === null ? null : (edited ?? botIdentityDraft(bot)),
-    [bot, edited],
-  );
+  // Until the person edits, the draft follows the Bot as it is now. Its pins
+  // always do, with the person's own pin changes on top.
+  const draft = useMemo((): BotIdentityDraft | null => {
+    if (bot === null) return null;
+    if (edited === null) return botIdentityDraft(bot);
+    return { ...edited.fields, pins: botPinsAfter(bot, edited.pins) };
+  }, [bot, edited]);
   const validation = useMemo(
     (): BotIdentityValidation =>
       bot === null || draft === null
@@ -145,13 +161,13 @@ export function useBotSettingsDialog(
 
   // Edits and saves apply only to the live Bot, never to the held one.
   const edit = useCallback(
-    (change: (current: BotIdentityDraft) => BotIdentityDraft): void => {
+    (change: (current: EditedBotIdentity) => EditedBotIdentity): void => {
       if (activeBot === null || !editable || busy.current || draft === null)
         return;
-      setEdited(change(draft));
+      setEdited(change({ fields: draft, pins: edited?.pins ?? NO_PIN_EDIT }));
       setFailure(null);
     },
-    [activeBot, draft, editable],
+    [activeBot, draft, editable, edited],
   );
 
   const save = useCallback(async (): Promise<boolean> => {
@@ -214,11 +230,22 @@ export function useBotSettingsDialog(
     dirty,
     saving,
     failure,
-    setName: (name) => edit((current) => ({ ...current, name })),
+    setName: (name) =>
+      edit(({ fields, pins }) => ({ fields: { ...fields, name }, pins })),
     setDescription: (description) =>
-      edit((current) => ({ ...current, description })),
-    setGlyph: (glyph) => edit((current) => ({ ...current, glyph })),
-    setPins: (pins) => edit((current) => ({ ...current, pins: [...pins] })),
+      edit(({ fields, pins }) => ({
+        fields: { ...fields, description },
+        pins,
+      })),
+    setGlyph: (glyph) =>
+      edit(({ fields, pins }) => ({ fields: { ...fields, glyph }, pins })),
+    setPins: (picked, offered) => {
+      if (bot === null) return;
+      edit(({ fields, pins }) => ({
+        fields,
+        pins: editBotPins(bot, pins, picked, offered),
+      }));
+    },
     save,
     deletePhase,
     deleteFailure,

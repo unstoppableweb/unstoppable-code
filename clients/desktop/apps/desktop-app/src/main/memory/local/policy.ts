@@ -43,7 +43,7 @@ async function botMemoryPolicy(projectId: string): Promise<LocalMemoryPolicy> {
       return isDefault ? { kind: 'unscoped' } : blocked;
     }
     const { getBotRegistryStore, readBotRegistryLoadState } =
-      await import('../../bots/registry-store');
+      await import('../../bots/store-runtime');
     const { status, record } = await readBotRegistryLoadState(
       getBotRegistryStore(),
       botId,

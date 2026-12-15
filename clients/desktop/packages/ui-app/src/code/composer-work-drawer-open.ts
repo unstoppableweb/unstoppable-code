@@ -4,11 +4,12 @@ import { useSyncExternalStore } from 'react';
 
 /**
  * The composer work drawer's open card, shared by every composer in the
- * window. The drawer stays as the user left it: opened, it stays open across
- * sent messages, chat, tab and worktree switches, and the moments its work
- * runs out, until the user closes it (its pill, its minus button or Esc).
- * The value is the kind of work last opened (`running`, `queued`, …), or
- * null once closed.
+ * window. The drawer keeps the user's choice: the kind they opened stays
+ * chosen across sent messages, chat, tab and worktree switches, and the
+ * moments its work runs out, until they close it (its pill, its minus button
+ * or Esc). A composer shows the card only while the chosen kind has work
+ * there; it never opens another kind in its place. The value is the kind of
+ * work last opened (`running`, `queued`, …), or null once closed.
  */
 let openKind: string | null = null;
 const listeners = new Set<() => void>();

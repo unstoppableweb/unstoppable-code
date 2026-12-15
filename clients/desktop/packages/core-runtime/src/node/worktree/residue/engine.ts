@@ -1,4 +1,3 @@
-import { join } from 'node:path';
 import {
   CORE_WORKTREE_RESIDUE_ERROR_KINDS,
   CORE_WORKTREE_RESIDUE_LIMITS,
@@ -9,7 +8,12 @@ import {
   type CoreWorktreeResidueWarning,
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '../../../runtime/errors';
-import { ContainedResidueFs, ioError, type ReadBudget } from './contained-fs';
+import {
+  ContainedResidueFs,
+  ioError,
+  type ReadBudget,
+  type ResidueConfinedFs,
+} from './contained-fs';
 import { captureOwners, sourceComplete } from './owners';
 import { residueRoots } from './layout';
 import { scanResidue } from './scan';
@@ -47,8 +51,23 @@ export async function getWorktreeResidue(
   deadlineAt?: string,
 ): Promise<CoreWorktreeResidueResult> {
   const { workspaceId } = CoreWorktreeResidueParamsSchema.parse(input);
-  if (options.platform !== 'darwin' && options.platform !== 'linux')
+  const platform = options.platform;
+  if (platform !== 'darwin' && platform !== 'linux' && platform !== 'win32')
     refuse('core.worktree.residue.confinementUnavailable');
+  // Windows reads only through the host's asynchronous handle-confined
+  // calls; without them the report refuses instead of reading by path.
+  let confined: ResidueConfinedFs | undefined;
+  if (platform === 'win32') {
+    let loaded: ResidueConfinedFs | null = null;
+    try {
+      loaded = options.confinedFs?.() ?? null;
+    } catch {
+      loaded = null;
+    }
+    if (!loaded?.available)
+      refuse('core.worktree.residue.confinementUnavailable');
+    confined = loaded;
+  }
   if (sentinels.has(workspaceId))
     refuse('core.worktree.residue.unsupportedWorkspace');
   const start = Date.now();
@@ -65,8 +84,8 @@ export async function getWorktreeResidue(
     start + 30000,
     deadline - Math.min(2000, duration / 10),
   );
-  const fs = new ContainedResidueFs(options.dataRoot, options.platform);
-  const workspace = join(options.dataRoot, 'workspaces', workspaceId);
+  const fs = new ContainedResidueFs(options.dataRoot, platform, confined);
+  const workspace = fs.join(options.dataRoot, 'workspaces', workspaceId);
   let directoryExists = true;
   try {
     await fs.anchor(options.dataRoot);
@@ -89,7 +108,7 @@ export async function getWorktreeResidue(
   if (directoryExists) {
     let workEntries = false;
     try {
-      workEntries = await fs.presence(join(workspace, 'work-entries.json'));
+      workEntries = await fs.presence(fs.join(workspace, 'work-entries.json'));
     } catch (error) {
       if (ioError(error).state !== 'absent')
         refuse('core.worktree.residue.unsafeRoot');
@@ -109,7 +128,7 @@ export async function getWorktreeResidue(
   budget.deadline = start + duration * 0.75;
   const scan = await scanResidue(
     fs,
-    residueRoots(options.dataRoot, workspaceId),
+    residueRoots(options.dataRoot, workspaceId, a.checkoutRoot, platform),
     budget,
     new Set(a.ignoredSlots),
   );
@@ -140,7 +159,7 @@ export async function getWorktreeResidue(
   const classified = named.map((entry) => {
     // The classification supplies the reason; match is internal to parsing.
     const { key, keyKind, sidecar, note } = entry.parsed;
-    const classification = revalidateResidue(entry, a, b, start);
+    const classification = revalidateResidue(entry, a, b, start, platform);
     if (classification.alsoClaimedBy?.length)
       warnings.push({ code: 'ambiguous-owner', root: entry.root.id });
     if (classification.reason === 'unsafe-entry')

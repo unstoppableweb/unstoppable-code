@@ -39,6 +39,20 @@ export interface CanopyHandlerContext {
    * or the binding's stop.
    */
   workerSettlement?: (settled: Promise<void>) => void;
+  /**
+   * With {@link workerSettlement} (CAN-9221): the worker request carries no
+   * caller deadline and is never cancelled, so the worker replies, and the
+   * call settles, only once its handler has. The caller is still rejected at
+   * its own deadline or cancel.
+   */
+  holdWorkerReply?: boolean;
+  /**
+   * Keyed instructions only (CAN-9199 S28): the handler calls it once the
+   * write has left this process. A cancel, deadline or shutdown after that is
+   * answered as outcome unknown (`unavailable`, retry `never`) rather than
+   * `cancelled` or `deadline_exceeded`, because the write may still commit.
+   */
+  markDispatched?: () => void;
 }
 
 /** A client lease the host transport admitted a call under. */
@@ -319,6 +333,12 @@ export interface CreateCanopyDispatcherOptions<
   definitions: CanopyRuntimeDefinitionMaps<Q, I, S> | Q;
   handlers: CanopyRuntimeHandlerMaps<Q, I, S> | CanopyDispatcherHandlerMap<Q>;
   shutdownTimeoutMs?: number;
+  /**
+   * Queries whose cancel or deadline rejects only once the handler itself
+   * has settled (CAN-9912), so the caller's answer proves nothing it started
+   * is still running. Every other operation still answers at the abort.
+   */
+  drainOnAbort?: ReadonlySet<string>;
 }
 export interface CreateCanopyDispatcherKindOptions<
   Q extends CanopyQueryDefinitionMap,
@@ -329,6 +349,12 @@ export interface CreateCanopyDispatcherKindOptions<
   definitions: CanopyRuntimeDefinitionMaps<Q, I, S>;
   handlers: CanopyRuntimeHandlerMaps<Q, I, S>;
   shutdownTimeoutMs?: number;
+  /**
+   * Queries whose cancel or deadline rejects only once the handler itself
+   * has settled (CAN-9912), so the caller's answer proves nothing it started
+   * is still running. Every other operation still answers at the abort.
+   */
+  drainOnAbort?: ReadonlySet<string>;
 }
 export interface CreateCanopyDispatcherLegacyOptions<
   Q extends CanopyQueryDefinitionMap,

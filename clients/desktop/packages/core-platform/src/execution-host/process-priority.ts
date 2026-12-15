@@ -93,3 +93,34 @@ export function lowerSpawnedProcessPriority(
     if (!(await runDarwinTaskpolicy(pid, '-b'))) lowerCpuPriority(pid);
   });
 }
+
+export interface BackgroundProcessLaunch {
+  command: string;
+  args: string[];
+  lowerPriorityAfterSpawn: boolean;
+}
+
+/**
+ * Build a launch that places automatic background work below the app before
+ * it can spawn descendants. On macOS, utility QoS keeps interactive renderer
+ * work ahead of long-running Git/install activity without applying Darwin's
+ * background disk throttle, which can stretch a large package install by
+ * minutes. Other platforms adjust the spawned process best-effort.
+ */
+export function prepareBackgroundProcessLaunch(
+  command: string,
+  args: readonly string[],
+  backgroundPriority: boolean,
+): BackgroundProcessLaunch {
+  if (!backgroundPriority) {
+    return { command, args: [...args], lowerPriorityAfterSpawn: false };
+  }
+  if (process.platform === 'darwin') {
+    return {
+      command: DARWIN_TASKPOLICY_PATH,
+      args: ['-c', 'utility', command, ...args],
+      lowerPriorityAfterSpawn: false,
+    };
+  }
+  return { command, args: [...args], lowerPriorityAfterSpawn: true };
+}

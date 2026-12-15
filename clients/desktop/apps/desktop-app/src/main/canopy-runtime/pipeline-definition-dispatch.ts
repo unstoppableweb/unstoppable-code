@@ -10,7 +10,7 @@ import {
   CANOPY_OUTCOME_UNKNOWN_MESSAGE,
   CanopyOutcomeUnknownError,
 } from '@canopy/core-client/outcome';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   pipelineDefinitionError,
   pipelineDefinitionOwnerKey,
@@ -102,6 +102,7 @@ import {
 import { buildSharedPipelineInfo } from '../pipelines/shared-pipeline-info';
 import { getDesktopCanopyRuntime } from './desktop-runtime-access';
 import { withPipelineScheduleGuard } from '../pipelines/pipeline-schedule-guard';
+import { isSharedBotWorkflowId } from '../automations/review-hold';
 import { withAgentPlace, type AgentPlace } from './agent-place';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 
@@ -1151,16 +1152,37 @@ export async function getPipelineDefinition(
  */
 export async function duplicatePipelineDefinition(
   sourceDefinitionId: string,
-  options: {
-    scope?: CanopyWorkspaceScope;
-    name?: string;
-    /** The source checksum the caller checked; a changed source is refused. */
-    expectedChecksum?: string;
-    /** Who owns the copy, recorded before a routed copy commits. */
-    owner?: PendingDefinitionOwnerSource;
-  },
+  options: DuplicatePipelineDefinitionOptions,
   caller: CanopyCallerDescriptor = PIPELINE_DEFINITION_DESKTOP_CALLER,
   marker?: RequiredUserPipelineMarker,
+): Promise<UserPipelineWriteResult> {
+  const copy = (): Promise<UserPipelineWriteResult> =>
+    copyPipelineDefinition(sourceDefinitionId, options, caller, marker);
+  if (!isSharedBotWorkflowId(sourceDefinitionId)) return copy();
+  // CAN-9550: a copy of a workflow held for review would run unreviewed. An
+  // Update writes the text under this guard, so none lands in between.
+  return withPipelineScheduleGuard(sourceDefinitionId, async () => {
+    const { storedReviewHoldRefusal } =
+      await import('../automations/workflow-schedules');
+    const held = await storedReviewHoldRefusal(sourceDefinitionId);
+    return held === undefined ? copy() : { success: false, error: held };
+  });
+}
+
+interface DuplicatePipelineDefinitionOptions {
+  scope?: CanopyWorkspaceScope;
+  name?: string;
+  /** The source checksum the caller checked; a changed source is refused. */
+  expectedChecksum?: string;
+  /** Who owns the copy, recorded before a routed copy commits. */
+  owner?: PendingDefinitionOwnerSource;
+}
+
+async function copyPipelineDefinition(
+  sourceDefinitionId: string,
+  options: DuplicatePipelineDefinitionOptions,
+  caller: CanopyCallerDescriptor,
+  marker: RequiredUserPipelineMarker | undefined,
 ): Promise<UserPipelineWriteResult> {
   const idempotencyKey = randomUUID();
   const params: PipelineDefinitionDuplicateParams = {

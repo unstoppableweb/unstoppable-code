@@ -13,7 +13,10 @@ import {
   type ScriptProcessHost,
 } from '@canopy/core-runtime/node/script/execution';
 import { createExecutionProcessServices } from '@canopy/core-platform';
-import { lowerSpawnedProcessPriority } from '@canopy/core-platform/execution-host/process-priority';
+import {
+  lowerSpawnedProcessPriority,
+  prepareBackgroundProcessLaunch,
+} from '@canopy/core-platform/execution-host/process-priority';
 import type { DaemonExecutionAccounting } from './execution';
 
 export interface DaemonScriptProcessOptions {
@@ -115,9 +118,12 @@ export function createDaemonScriptProcessHost(
   };
 
   return {
+    // Electron main's launch (CAN-4737): utility QoS on macOS, so a setup run
+    // keeps its children below the app without the background disk throttle.
     prepareLaunch: (command, args, background) => {
-      nextBackground = background;
-      return { command, args };
+      const launch = prepareBackgroundProcessLaunch(command, args, background);
+      nextBackground = launch.lowerPriorityAfterSpawn;
+      return { command: launch.command, args: launch.args };
     },
     lowerPriority: (pid) => lowerSpawnedProcessPriority(pid),
     // The primitive never reports a PID at spawn; spawn accounts instead.

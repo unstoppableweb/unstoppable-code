@@ -1,9 +1,7 @@
-import type {
-  DesktopShareDeepLinkAudience,
-  DesktopShareDeepLinkEntity,
-} from '@canopy/protocol/share-deep-link';
+import type { DesktopShareDeepLinkAudience } from '@canopy/protocol/share-deep-link';
 import type { UnifiedEntryRef } from '@canopy/protocol/unified-entry';
 import type { DeepLinkShareOpenEvent } from '@canopy/desktop-shared/types';
+import type { ShareInstallEntity } from '@canopy/ui-app/sharing/share-install-copy';
 
 /**
  * Builds the install-review link for a shared resource listed inside the app
@@ -25,7 +23,7 @@ export function shareScopeAudience(
 }
 
 export function sharedResourceInstallLink(input: {
-  entity: Exclude<DesktopShareDeepLinkEntity, 'shared-container'>;
+  entity: ShareInstallEntity;
   externalId: string;
   scope: SharedResourceScope | undefined;
 }): DeepLinkShareOpenEvent | null {
@@ -42,7 +40,7 @@ export function sharedResourceInstallLink(input: {
 const PUBLIC_SHARE_ENTITY: Readonly<
   Record<
     Extract<UnifiedEntryRef, { type: 'public-share' }>['shareKind'],
-    Exclude<DesktopShareDeepLinkEntity, 'shared-container'>
+    ShareInstallEntity
   >
 > = {
   skill: 'skill',

@@ -52,8 +52,64 @@ export interface CollectionMutationPorts {
     skills: CollectionSkillRef[];
     mcpServers: CollectionMcpRef[];
     uninstalledResourceLabels?: string[];
+    /** CAN-10146 R4: the labels a plugin's own resources carry. */
+    pluginResources?: CollectionPluginResource[];
     keptLocalFiles?: string[];
   }>;
+  /**
+   * CAN-10146 R4: of `resources`, the labels every one of whose resources a
+   * Collection member plugin, as installed now, lists.
+   */
+  pluginsProvide?(
+    plugins: readonly CollectionPluginRef[],
+    resources: readonly CollectionPluginResource[],
+  ): Promise<ReadonlySet<string>>;
+}
+
+/**
+ * A package resource that belongs to a plugin (CAN-10146 R4). A package never
+ * installs one: its plugin does, when the plugin is a Collection member.
+ */
+export interface CollectionPluginResource {
+  /** The resource's `displayName`, as the skipped-resources notice shows it. */
+  label: string;
+  kind: 'skills' | 'commands';
+  /** The publisher's name for the plugin (`installedItemRef.pluginName`). */
+  pluginName: string;
+}
+
+/**
+ * CAN-10146 R4: the package labels to show as not installed after a
+ * successful Apply. A label is dropped only when the host confirms an
+ * installed member plugin lists it; when that can't be read, all stay.
+ */
+async function labelsNotInstalled(
+  host: CollectionMutationPorts,
+  labels: readonly string[],
+  resources: readonly CollectionPluginResource[],
+  plugins: readonly CollectionPluginRef[],
+): Promise<string[]> {
+  if (!labels.length || !resources.length || !host.pluginsProvide)
+    return [...labels];
+  let provided: ReadonlySet<string>;
+  try {
+    provided = await host.pluginsProvide(plugins, resources);
+  } catch {
+    return [...labels];
+  }
+  return labels.filter((label) => !provided.has(label));
+}
+
+/**
+ * CAN-10141 rule P3: each member's pinned commit, in document order. The
+ * content hash fixes the members, so this tells a pin-only republish apart.
+ */
+function pinFingerprint(collection: SharedCollectionDocument): string {
+  return JSON.stringify(
+    collection.items.map((item) =>
+      item.type === 'claude_plugin' ? (item.revision ?? null) : null,
+    ),
+  );
 }
 
 export class CollectionUpdateError extends Error {
@@ -241,7 +297,8 @@ async function update(
     const latest = await host.live(source);
     if (
       latest.contentHash !== snapshot.contentHash ||
-      latest.package?.digest !== snapshot.package?.digest
+      latest.package?.digest !== snapshot.package?.digest ||
+      pinFingerprint(latest.collection) !== pinFingerprint(snapshot.collection)
     )
       throw new CollectionUpdateError(
         'conflict',
@@ -310,12 +367,20 @@ async function update(
         validatePrepared: authorization?.validatePrepared,
       },
     );
+    // Every member resolved before the save, so each member plugin is
+    // installed: what it lists isn't a skipped resource.
+    const uninstalledResourceLabels = await labelsNotInstalled(
+      host,
+      packaged?.uninstalledResourceLabels ?? [],
+      packaged?.pluginResources ?? [],
+      Array.from(plugins.values()),
+    );
     return {
       collection,
       preservedLegacyMcpRefs:
         !snapshot.package && initial.mcpServers.length > 0,
-      ...(packaged?.uninstalledResourceLabels?.length
-        ? { uninstalledResourceLabels: packaged.uninstalledResourceLabels }
+      ...(uninstalledResourceLabels.length
+        ? { uninstalledResourceLabels }
         : {}),
       ...(packaged?.keptLocalFiles?.length
         ? { keptLocalFiles: packaged.keptLocalFiles }

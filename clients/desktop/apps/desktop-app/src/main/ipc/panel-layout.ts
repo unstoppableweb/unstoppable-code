@@ -27,7 +27,10 @@ import {
 import { isWorkEntryWorkspace } from '../lib/workspace-registry';
 import { validateId } from '../lib/validation';
 import { canonicalizePanelAuxWindowBounds } from '../panels/aux-window-service';
-import { defaultPanelLayoutStore } from '../panels/default-layout-persistence';
+import {
+  loadDefaultPanelLayoutInDaemon,
+  saveDefaultPanelLayoutInDaemon,
+} from '../panels/daemon-panel-layout-route';
 import { panelLayoutPersistenceStore } from '../panels/persistence';
 import { registerIpcHandler } from './register';
 
@@ -154,12 +157,11 @@ export function registerPanelLayoutHandlers(
 
   registerIpcHandler<[SaveDefaultPanelLayoutRequest], void>(
     IPC_CHANNELS.panelLayoutSaveDefault,
-    (_event, request): void => {
-      defaultPanelLayoutStore.saveDefaultLayout(
+    (_event, request): Promise<void> =>
+      saveDefaultPanelLayoutInDaemon(
         validatePanelLayoutSurface(request.surface),
         request.layout,
-      );
-    },
+      ),
   );
 
   registerIpcHandler<
@@ -167,8 +169,8 @@ export function registerPanelLayoutHandlers(
     LoadDefaultPanelLayoutResponse
   >(
     IPC_CHANNELS.panelLayoutLoadDefault,
-    (_event, request): LoadDefaultPanelLayoutResponse => ({
-      layout: defaultPanelLayoutStore.loadDefaultLayout(
+    async (_event, request): Promise<LoadDefaultPanelLayoutResponse> => ({
+      layout: await loadDefaultPanelLayoutInDaemon(
         validatePanelLayoutSurface(request.surface),
       ),
     }),

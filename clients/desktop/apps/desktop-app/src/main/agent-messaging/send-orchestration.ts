@@ -25,6 +25,7 @@ import {
   buildPipelineSenderRequest,
   changesAuthority,
   revalidateAgentSenderRequest,
+  revalidatePipelineAgentOrigin,
   revalidatePipelineAuthorTarget,
   isAgentSenderContextError,
   type PipelineSenderSource,
@@ -32,12 +33,12 @@ import {
 import { isAutomationRunSource } from './automation-run-source';
 import {
   AuthorizedChatNotFoundError,
-  resolveAuthorizedChat,
+  resolveAuthorizedChatTarget,
 } from '../project-discovery/chat-target';
+import { acceptsAgentInput } from '../project-discovery/runtime-state';
 import type { BotChatAddress } from '@canopy/desktop-shared/lib/bot-discovery';
 import { mergeAgentModelConfig } from '@canopy/execution-engine/lib/codex-speed';
 import type { ChatReadScope } from '../project-discovery/chat-target';
-import type { PersistedChatTab } from '@canopy/desktop-shared/types';
 import type { ProjectDiscoveryCaller } from '../project-discovery';
 import { DiscoveryError } from '../project-discovery/errors';
 import {
@@ -86,12 +87,23 @@ import type { AppAdvisorToolRuntimeSurfaces } from '../app-advisor/runtime';
 import type { AgentSenderRuntimeSource } from './sender-context';
 import { BackgroundExecutionRefusedError } from '../services/background-execution-refusal';
 import { WatcherRegistrationRollbackError } from '../app-advisor/watcher-registration-errors';
+import { NO_BOT_MODE_ORIGINS } from '@canopy/protocol/bots/bot-mode-origins';
 import {
   isBotPrimaryScopeTask,
   NO_PRIMARY_CHAT_MESSAGE,
   resolveBotPrimaryAddress,
   type BotPrimary,
 } from '../bots/primary-chat';
+
+type ChatCommandPort = NonNullable<ReturnType<typeof getChatStateCommandPort>>;
+
+/**
+ * This module's one access to the chat command port: the dispatch target of
+ * a send and the lookup of its acceptance.
+ */
+function chatCommandPort(): ChatCommandPort | null {
+  return getChatStateCommandPort() ?? null;
+}
 
 /** The calling session, resolved only from a trusted main-process runtime. */
 export type TrustedSendCaller =
@@ -124,25 +136,44 @@ export async function authorizeAgentChatBots(
   // Preferences can change while the registry loads (CAN-7375).
   const { requireBotAccess } = await import('../project-discovery/bots/target');
   await requireBotAccess(caller);
-  return admitBotEffect(capture, () => {
-    if (targetBotId) {
-      try {
-        requireBot(targetBotId);
-      } catch (error) {
-        // An explicit send reports an unavailable Bot as such (CAN-7375);
-        // source lookups keep their hidden not_found mapping.
-        if (
-          unknownTargetBot === 'typed' &&
-          error instanceof DiscoveryError &&
-          error.code === 'unknown_bot'
-        )
-          throw new AgentChatSendError(error.code, error.message);
-        throw error;
+  try {
+    return await admitBotEffect(capture, () => {
+      if (targetBotId) {
+        try {
+          requireBot(targetBotId);
+        } catch (error) {
+          // An explicit send reports an unavailable Bot as such (CAN-7375);
+          // source lookups keep their hidden not_found mapping.
+          if (
+            unknownTargetBot === 'typed' &&
+            error instanceof DiscoveryError &&
+            error.code === 'unknown_bot'
+          )
+            throw new AgentChatSendError(error.code, error.message);
+          throw error;
+        }
       }
-    }
-    if (sourceBotId) requireBot(sourceBotId);
-    return capture.withBot(targetBotId ?? sourceBotId ?? undefined);
-  });
+      if (sourceBotId) requireBot(sourceBotId);
+      return capture.withBot(targetBotId ?? sourceBotId ?? undefined);
+    });
+  } catch (error) {
+    // A workflow whose own Bot is gone says so, instead of blaming the Bot it
+    // targets (CAN-9950). The author rule decides the reason; when the author
+    // is fine, the original refusal stands.
+    if (
+      sourceBotId &&
+      trusted.kind === 'pipeline' &&
+      trusted.source.agentOrigin &&
+      error instanceof DiscoveryError &&
+      error.code === 'unknown_bot'
+    )
+      await revalidatePipelineAgentOrigin(
+        trusted.source.agentOrigin,
+        trusted.source.owner,
+        trusted.source.agentOrigin.projectId,
+      );
+    throw error;
+  }
 }
 
 export async function requireReadyBotForAgent(
@@ -490,7 +521,7 @@ async function send(
     );
   const target = await (
     action.type === 'projects.send_message'
-      ? resolveAuthorizedChat(
+      ? resolveAuthorizedChatTarget(
           {
             projectId: action.projectId,
             taskId: action.taskId,
@@ -511,11 +542,7 @@ async function send(
       ? botAdmission?.withBot(target.address.botId, target.primary)
       : botAdmission;
   // Matches discovery: an expired session is read-only (canSend: false).
-  if (
-    target.tab.readOnly ||
-    target.tab.staleSessionDetected !== undefined ||
-    target.tab.kind === 'file'
-  )
+  if (!target.acceptsInput)
     throw new AgentChatSendError(
       'not_found',
       'The target chat is not available.',
@@ -546,7 +573,7 @@ async function send(
     );
   const userMessageId = context.fixedIds?.userMessageId ?? randomUUID();
   const commandId = context.fixedIds?.commandId ?? randomUUID();
-  const port = getChatStateCommandPort();
+  const port = chatCommandPort();
   if (!port)
     throw new AgentChatSendError(
       'target_not_ready',
@@ -594,6 +621,8 @@ async function send(
           source,
           userMessageId,
           target.scope.workspaceId,
+          // CAN-10162 C1b reads the sending turn's own set here (D0 R2).
+          NO_BOT_MODE_ORIGINS,
         )
       : {});
   const composition = {
@@ -862,12 +891,46 @@ async function send(
 }
 
 /**
+ * Whether a fixed-ID send already reached its target (CAN-9952): the
+ * command receipt in the target scope, else the message in the chat's queue
+ * or anywhere in its saved transcript. Receipts are capped and the chat state
+ * holds only recent messages, so neither alone can say it never arrived.
+ * Throws when the chat state can't be read.
+ */
+export async function agentSendHeld(
+  target: { projectId: string; worktreeId: string; chatId: string | null },
+  ids: { commandId: string; userMessageId: string },
+): Promise<boolean> {
+  const port = chatCommandPort();
+  if (!port) throw new Error('Chat command dispatch is unavailable.');
+  const receipt = (
+    await port.getCommandReceipt?.({
+      projectId: target.projectId,
+      worktreeId: target.worktreeId,
+      commandId: ids.commandId,
+    })
+  )?.agentSendAcceptance;
+  if (receipt) return receipt.acceptedInputId === ids.userMessageId;
+  if (target.chatId === null) return false;
+  const request = {
+    projectId: target.projectId,
+    worktreeId: target.worktreeId,
+    chatId: target.chatId,
+    userMessageId: ids.userMessageId,
+  };
+  if ((await acceptanceFromChatState(port, request)) !== undefined) return true;
+  const { isWorktreeChatMessageCommitted } =
+    await import('../services/chat-service');
+  return isWorktreeChatMessageCommitted(request, ids.userMessageId);
+}
+
+/**
  * This input as the target chat holds it: a queued row carrying its message
  * id, or the message itself in the chat's transcript. Undefined when neither
  * is there, which leaves the outcome unknown.
  */
 async function acceptanceFromChatState(
-  port: NonNullable<ReturnType<typeof getChatStateCommandPort>>,
+  port: ChatCommandPort,
   request: Pick<
     ChatSendMessageRequest,
     'projectId' | 'worktreeId' | 'chatId' | 'userMessageId'
@@ -931,7 +994,7 @@ function acceptedReceipt(
  * is logged with IDs and never fails the send.
  */
 async function activateAutomationTarget(
-  port: NonNullable<ReturnType<typeof getChatStateCommandPort>>,
+  port: ChatCommandPort,
   request: Pick<ChatSendMessageRequest, 'projectId' | 'worktreeId' | 'chatId'>,
 ): Promise<void> {
   try {
@@ -1057,7 +1120,7 @@ async function resolveBotTarget(
   address: BotChatAddress;
   projectType: 'cowork';
   scope: ChatReadScope;
-  tab: PersistedChatTab;
+  acceptsInput: boolean;
   primary?: BotPrimary;
 }> {
   const { readBotEntries } = await import('../project-discovery/bots/target');
@@ -1102,7 +1165,11 @@ async function resolveBotTarget(
       worktreeId: address.taskId,
       chatId: tab.id,
     },
-    tab,
+    acceptsInput: acceptsAgentInput({
+      kind: tab.kind,
+      readOnly: tab.readOnly,
+      stale: tab.staleSessionDetected !== undefined,
+    }),
     ...(resolved.kind === 'primary' ? { primary: resolved.primary } : {}),
   }));
 }

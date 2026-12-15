@@ -27,6 +27,7 @@ import {
   type RemoteControlChatVisualReference,
 } from '@canopy/protocol/remote-control/shell';
 import {
+  GATEWAY_TURN_FAILED_EVENT_TYPE,
   isClaudeAiCreditsFallbackErrorCode,
   parseCanopyProxyError,
 } from '@canopy/protocol/llm-gateway';
@@ -56,6 +57,7 @@ import {
 import { previewCodexDynamicToolContent } from '../lib/codex-dynamic-tool-results';
 import { stripMemoryCitationTags } from '../lib/memory-citation';
 import { applyAssistantPatches } from '../lib/assistant-snapshot';
+import { redactToolCallInput } from '../lib/tool-call-input-redaction';
 import { isProviderUsageLimitFrame } from './provider-usage-limit';
 import {
   REMOTE_CONTROL_CHAT_PART_TEXT_MAX_CHARS,
@@ -99,6 +101,7 @@ function readString(value: unknown, key: string): string | undefined {
 }
 
 const NON_MESSAGE_RUNTIME_CHAT_EVENT_TYPES = new Set([
+  GATEWAY_TURN_FAILED_EVENT_TYPE,
   CLAUDE_CONNECTOR_AVAILABILITY_EVENT,
   'canopy_ai_credits_routing',
   // Historical one-way archive request retained for persisted transcript
@@ -388,8 +391,10 @@ function runtimeParts(
             data: {
               toolUseId: readString(block, 'id') ?? '',
               toolName,
+              // Masked before the bound, so a cut never leaves part of a
+              // credential unrecognised (CAN-9834).
               input: truncateToolInput(
-                input,
+                redactToolCallInput(input),
                 REMOTE_CONTROL_CHAT_PART_TEXT_MAX_CHARS,
               ),
             },
@@ -523,7 +528,7 @@ function runtimeCodexMessage(input: {
           toolUseId,
           toolName,
           input: truncateText(
-            JSON.stringify(item.arguments ?? {}),
+            redactToolCallInput(JSON.stringify(item.arguments ?? {})),
             REMOTE_CONTROL_CHAT_PART_TEXT_MAX_CHARS,
           ),
         },
@@ -635,7 +640,7 @@ function runtimeCodexMessage(input: {
             toolUseId,
             toolName,
             input: truncateText(
-              readString(item, 'command') ?? '',
+              redactToolCallInput(readString(item, 'command') ?? ''),
               REMOTE_CONTROL_CHAT_PART_TEXT_MAX_CHARS,
             ),
           },

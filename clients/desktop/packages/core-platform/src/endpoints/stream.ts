@@ -1,5 +1,8 @@
 import type { Socket } from 'node:net';
-import type { PlatformByteStream } from '@canopy/core-runtime';
+import type {
+  PlatformByteStream,
+  PlatformPipePeer,
+} from '@canopy/core-runtime';
 
 export const MAX_BYTES = 64 * 1024;
 
@@ -14,8 +17,14 @@ function socketDescriptor(socket: Socket): number | undefined {
     : undefined;
 }
 
-/** One outstanding read/write per stream; no application-side unbounded queue. */
-export function byteStream(socket: Socket): PlatformByteStream {
+/**
+ * One outstanding read/write per stream; no application-side unbounded queue.
+ * `pipePeer` is the Windows pipe client's identity read after first input (CAN-6986).
+ */
+export function byteStream(
+  socket: Socket,
+  pipePeer?: () => PlatformPipePeer,
+): PlatformByteStream {
   const controller = new AbortController();
   let reading = false;
   let writing = false;
@@ -57,6 +66,7 @@ export function byteStream(socket: Socket): PlatformByteStream {
   return {
     signal: controller.signal,
     descriptor: (): number | undefined => socketDescriptor(socket),
+    ...(pipePeer && { pipePeer }),
     read: async (options): Promise<Uint8Array | null> => {
       if (reading) throw new Error('Concurrent read.');
       reading = true;
@@ -66,7 +76,16 @@ export function byteStream(socket: Socket): PlatformByteStream {
           const bytes: unknown = socket.read(
             Math.min(socket.readableLength, MAX_BYTES),
           );
-          if (bytes instanceof Uint8Array) return bytes;
+          if (bytes instanceof Uint8Array) {
+            const trust = pipePeer?.().trust;
+            if (
+              trust !== undefined &&
+              trust !== 'same-user' &&
+              trust !== 'unidentified'
+            )
+              return null;
+            return bytes;
+          }
           if (socket.destroyed || socket.readableEnded) return null;
           await waitReadable(options?.signal);
         }

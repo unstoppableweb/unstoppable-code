@@ -32,7 +32,7 @@ import { isCursorModel } from '@canopy/execution-engine/lib/cursor-models';
 import {
   antigravityChildAdmission,
   antigravityDelegateRawModel,
-} from '../antigravity/delegation-admission';
+} from '@canopy/core-runtime/node/agent/providers/antigravity';
 
 type ParsedModelConfig = ReturnType<typeof parseModelPackageConfig>;
 

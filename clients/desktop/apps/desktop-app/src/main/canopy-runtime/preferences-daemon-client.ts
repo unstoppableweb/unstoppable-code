@@ -31,11 +31,14 @@ import {
   type CoreConfigInvalidatedPayload,
 } from '@canopy/protocol/canopy-core/core';
 import { stableStringify } from '@canopy/protocol/plans';
+import { bumpClaudeModConsentEpoch } from '@canopy/desktop-shared/node/claude/claude-mod-consent-epoch';
 import type { LegacyClientLocalRead } from '../lib/client-preferences-store';
-import type {
-  DomainPreferencesUpdateOptions,
-  PortPreferencesChange,
-  PreferencesPort,
+import {
+  PreferencesEnablementChainBrokenError,
+  type DomainPreferencesUpdateOptions,
+  type ObservedClaudeModForeignEffect,
+  type PortPreferencesChange,
+  type PreferencesPort,
 } from '../lib/preferences-domain-port';
 
 /*
@@ -102,9 +105,10 @@ export interface DaemonForeignCommit<T> {
   readonly revision: number;
   readonly changedKeys: ReadonlySet<string>;
   /**
-   * False while saves are queued over it: approval authority stays
-   * unconfirmed. Asked when the commit applies, since a save may queue
-   * between hand-over and apply.
+   * False while saves are queued over it, or while the document served was
+   * read before a commit made outside this client (a global approval rule
+   * write): approval authority stays unconfirmed. Asked when the commit
+   * applies, since a save may queue between hand-over and apply.
    */
   readonly confirmsAuthority?: () => boolean;
   /**
@@ -112,6 +116,11 @@ export interface DaemonForeignCommit<T> {
    * process's own saves, so `next` may predate them.
    */
   readonly latest?: () => T;
+  /**
+   * Claude Mod host effects observed on the foreign transition(s) in this
+   * batch, preserved independently of any subsequent own write's merged state.
+   */
+  readonly claudeModEffect?: ObservedClaudeModForeignEffect;
 }
 
 /** The repository hooks an own save runs, in the repository's order. */
@@ -130,7 +139,11 @@ export type DaemonPreferencesHooks<T> = Pick<
    * daemon runs that part itself (its consent journal). A rejection fails the
    * save with nothing sent.
    */
-  readonly beforeSave?: (change: PreferencesChange<T>) => Promise<void>;
+  readonly beforeSave?: (
+    change: PreferencesChange<T>,
+    /** The exact outbound patch, excluding unchanged snapshot fields. */
+    sent?: Readonly<Record<string, unknown>>,
+  ) => Promise<void>;
 };
 
 export interface DaemonPreferencesClientOptions<T extends object> {
@@ -174,6 +187,27 @@ export interface DaemonPreferencesClient<
   T extends object,
 > extends PreferencesPort<T> {
   /**
+   * As the port's, plus the stored record read unqueued: valid only inside
+   * the held slot, where `read` would wait for that slot (CAN-9909).
+   */
+  runSerialized<R>(
+    operation: (
+      readAuthorityDirect: (options?: {
+        includeServed?: boolean;
+      }) => Promise<PreferencesAuthorityRead<T>>,
+      readPersistedDirect: () => Promise<T>,
+      /**
+       * Re-reads the document and adopts it before the slot releases, for a
+       * commit the operation made on the daemon outside this client (a global
+       * approval rule write), so no read serves the replaced copy. Resolves
+       * true. `readOnly`: a retried re-read, after no new commit.
+       */
+      adoptCommittedDirect: (options?: {
+        readOnly?: boolean;
+      }) => Promise<boolean>,
+    ) => Promise<R>,
+  ): Promise<R>;
+  /**
    * Reads are unproven, as under a latched recovery, but a save is sent and
    * the daemon holds it instead of it being refused (CAN-8593): a last-good
    * restore served before saves open (`restoreHeld`).
@@ -183,6 +217,8 @@ export interface DaemonPreferencesClient<
   isLive(): boolean;
   /** The stored record the daemon last answered; null before any read. */
   acknowledged(): T | null;
+  /** Re-read the daemon's current snapshot, dropping stale cache on error. */
+  refresh(): Promise<void>;
   /** Stops following the daemon's events. */
   dispose(): void;
 }
@@ -206,6 +242,84 @@ const CLIENT_LOCAL_KEYS: ReadonlySet<string> = new Set(
   CLIENT_LOCAL_PREFERENCE_KEYS,
 );
 
+/**
+ * Keys whose foreign transitions carry host side effects (such as reloading
+ * active Claude sessions on a revoked Mod or kill-switch change) that an own
+ * write to the same key does not settle. Keeping them in `discovered` across
+ * `adopt(..., 'own')` ensures a concurrent own write (e.g. turn-end session
+ * admission) cannot suppress a discovered revocation effect.
+ */
+const PRESERVED_FOREIGN_EFFECT_KEYS: ReadonlySet<string> = new Set([
+  'claudeModAdmissions',
+  'claudeModsDisabled',
+]);
+
+interface AdmissionSummary {
+  readonly pluginId: string;
+  readonly contentDigest: string;
+}
+
+function readAdmissionSummaries(record: object): AdmissionSummary[] {
+  const raw: unknown = Reflect.get(record, 'claudeModAdmissions');
+  if (!Array.isArray(raw)) return [];
+  const entries: AdmissionSummary[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null) continue;
+    const pluginId: unknown = Reflect.get(item, 'pluginId');
+    const contentDigest: unknown = Reflect.get(item, 'contentDigest');
+    if (typeof pluginId === 'string' && typeof contentDigest === 'string') {
+      entries.push({ pluginId, contentDigest });
+    }
+  }
+  return entries;
+}
+
+function observeClaudeModForeignTransition(
+  previous: object,
+  next: object,
+  keys: readonly string[],
+): ObservedClaudeModForeignEffect | null {
+  const admissionsChanged = keys.includes('claudeModAdmissions');
+  const disabledChanged = keys.includes('claudeModsDisabled');
+  if (!admissionsChanged && !disabledChanged) return null;
+
+  const prevAdmissions = readAdmissionSummaries(previous);
+  const nextAdmissions = readAdmissionSummaries(next);
+  const nextByPlugin = new Map(
+    nextAdmissions.map((entry) => [entry.pluginId, entry.contentDigest]),
+  );
+  const anyRemovedOrChanged = prevAdmissions.some(
+    (entry) => nextByPlugin.get(entry.pluginId) !== entry.contentDigest,
+  );
+  const sessionModRemoved = prevAdmissions.some(
+    (entry) =>
+      entry.pluginId.endsWith('@claude-session') &&
+      !nextByPlugin.has(entry.pluginId),
+  );
+  const killSwitchEnabled =
+    disabledChanged && Reflect.get(next, 'claudeModsDisabled') === true;
+
+  return {
+    reload: disabledChanged || anyRemovedOrChanged ? 'all' : 'skipped',
+    bumpConsentEpoch: sessionModRemoved || killSwitchEnabled,
+  };
+}
+
+function mergeClaudeModForeignEffect(
+  existing: ObservedClaudeModForeignEffect | undefined,
+  added: ObservedClaudeModForeignEffect,
+): ObservedClaudeModForeignEffect {
+  return {
+    reload:
+      existing?.reload === 'all' || added.reload === 'all' ? 'all' : 'skipped',
+    bumpConsentEpoch:
+      (existing?.bumpConsentEpoch ?? false) || added.bumpConsentEpoch,
+    consentEpochAlreadyBumped:
+      (existing?.consentEpochAlreadyBumped ?? false) ||
+      added.consentEpochAlreadyBumped === true,
+  };
+}
+
 const LOAD_ERROR_MESSAGES: Record<PreferencesLoadError['reason'], string> = {
   read: 'Preferences could not be read.',
   parse: 'Preferences could not be parsed.',
@@ -228,6 +342,8 @@ interface Snapshot<T> {
   readonly savesHeld: boolean;
   /** The session the read went over; null when none was open. */
   readonly session: object | null;
+  /** When the read that answered `stored` was sent, in this client's order. */
+  readonly readMark: number;
 }
 
 /**
@@ -330,6 +446,9 @@ const errorPayload = (error: unknown): CanopyClientError['payload'] | null =>
 const isRevisionConflict = (error: unknown): boolean =>
   errorPayload(error)?.code === 'core.config.revisionConflict';
 
+const isEnablementChainBroken = (error: unknown): boolean =>
+  errorPayload(error)?.code === 'core.config.enablementChainBroken';
+
 const isDaemonRecoveryRefusal = (error: unknown): boolean => {
   const payload = errorPayload(error);
   return (
@@ -358,16 +477,34 @@ export function createDaemonPreferencesClient<T extends object>(
   const noop = (): void => undefined;
 
   let snapshot: Snapshot<T> | null = null;
+  /**
+   * Last readable snapshot preserved across a failed `refresh()` so commit
+   * events, resyncs, and recovery reads still diff against the pre-drop
+   * baseline and emit foreign-commit effects while readable cache queries
+   * treat `snapshot` as null.
+   */
+  let invalidatedBaseline: Snapshot<T> | null = null;
   let loading: Promise<Snapshot<T>> | null = null;
   let migrationTimestamp: string | undefined;
   /** Revisions of own commits whose `committed` event has not arrived. */
   let pendingEchoes: string[] = [];
   /** Another client's change found since the last emission, and what it changed. */
-  let discovered: { previous: T; keys: Set<string> } | null = null;
+  let discovered: {
+    previous: T;
+    keys: Set<string>;
+    claudeModEffect?: ObservedClaudeModForeignEffect;
+  } | null = null;
   /** The daemon may have opened writes since the last serial task ended. */
   let writesOpened = false;
   /** The snapshot `onSnapshotChanged` last announced. */
   let announced: Snapshot<T> | null = null;
+  /** Counts reads as they are sent; each snapshot keeps its read's mark. */
+  let readSequence = 0;
+  /**
+   * The last mark sent before a commit made outside this client: only a
+   * snapshot read after it can confirm approval authority (CAN-9909).
+   */
+  let externalCommitMark = 0;
 
   // Own writes, event handling and the first load, in one order: a commit
   // event is only handled once the own write before it has adopted its reply.
@@ -393,6 +530,8 @@ export function createDaemonPreferencesClient<T extends object>(
   async function fetchSnapshot(): Promise<Snapshot<T>> {
     // Taken before the read: a session that ends during it is re-read next.
     const session = route.session();
+    readSequence += 1;
+    const readMark = readSequence;
     const document = await route.get();
     const legacy = verdictOf(document);
     return {
@@ -403,6 +542,7 @@ export function createDaemonPreferencesClient<T extends object>(
       persisted: legacy.kind !== 'missing',
       savesHeld: document.restoreHeld === true,
       session,
+      readMark,
     };
   }
 
@@ -418,19 +558,46 @@ export function createDaemonPreferencesClient<T extends object>(
 
   function adopt(next: Snapshot<T>, origin: 'own' | 'discovered'): void {
     const before = snapshot;
-    if (before !== null && origin === 'discovered')
+    const keys = before === null ? [] : changedKeys(before.stored, next.stored);
+    let modTransition: ObservedClaudeModForeignEffect | null = null;
+    if (before !== null && origin === 'discovered') {
+      modTransition = observeClaudeModForeignTransition(
+        before.stored,
+        next.stored,
+        keys,
+      );
+      // Invalidate outstanding session-Mod consent synchronously before any
+      // CAS retry updater can observe the foreign state and re-admit a revoked
+      // Mod under a stale consent epoch.
+      if (modTransition?.bumpConsentEpoch === true) {
+        bumpClaudeModConsentEpoch();
+      }
       options.beforeDiscoveredServed?.(before.stored, next.stored);
+    }
     snapshot = next;
     if (before === null) return;
-    const keys = changedKeys(before.stored, next.stored);
     if (origin === 'own') {
-      // The own save's hooks settle these keys; the foreign commit must not.
-      for (const key of keys) discovered?.keys.delete(key);
+      // The own save's hooks settle these keys; the foreign commit must not,
+      // except keys whose foreign transitions carry independent host effects.
+      for (const key of keys) {
+        if (!PRESERVED_FOREIGN_EFFECT_KEYS.has(key)) {
+          discovered?.keys.delete(key);
+        }
+      }
       return;
     }
     if (keys.length === 0) return;
     discovered ??= { previous: before.stored, keys: new Set() };
     for (const key of keys) discovered.keys.add(key);
+    if (modTransition !== null) {
+      discovered.claudeModEffect = mergeClaudeModForeignEffect(
+        discovered.claudeModEffect,
+        {
+          ...modTransition,
+          consentEpochAlreadyBumped: modTransition.bumpConsentEpoch,
+        },
+      );
+    }
   }
 
   /**
@@ -447,7 +614,11 @@ export function createDaemonPreferencesClient<T extends object>(
     const found = discovered;
     discovered = null;
     const apply = options.applyForeignCommit;
-    if (found === null || found.keys.size === 0) return;
+    if (
+      found === null ||
+      (found.keys.size === 0 && found.claudeModEffect === undefined)
+    )
+      return;
     if (snapshot === null || apply === undefined) return;
     const next = snapshot.stored;
     const previous: T = { ...next };
@@ -462,7 +633,15 @@ export function createDaemonPreferencesClient<T extends object>(
       next,
       revision: foreignCommitSequence,
       changedKeys: found.keys,
+      // The document served when it applies must come from a read sent after
+      // any commit made outside this client since: an older read may still
+      // hold what that commit removed, such as a revoked global allow.
+      confirmsAuthority: () =>
+        snapshot !== null && snapshot.readMark > externalCommitMark,
       latest: () => snapshot?.stored ?? next,
+      ...(found.claudeModEffect !== undefined
+        ? { claudeModEffect: found.claudeModEffect }
+        : {}),
     };
     apply(commit).catch((error: unknown) =>
       log.error(
@@ -488,13 +667,26 @@ export function createDaemonPreferencesClient<T extends object>(
     }
   }
 
+  function adoptDiscovered(next: Snapshot<T>): void {
+    const baseline = snapshot ?? invalidatedBaseline;
+    invalidatedBaseline = null;
+    if (baseline === null) {
+      snapshot = next;
+      return;
+    }
+    // Synchronous inside a serial task: restore the pre-drop baseline only for
+    // `adopt`'s diff calculation (never insert an `await` before `adopt`).
+    snapshot = baseline;
+    adopt(next, 'discovered');
+  }
+
   /** Inside a serial task only. */
   async function current(): Promise<Snapshot<T>> {
     if (live(snapshot)) return snapshot;
     const next = await fetchSnapshot();
-    // A re-read on a new session finds what changed while it was away.
-    if (snapshot === null) snapshot = next;
-    else adopt(next, 'discovered');
+    // A re-read on a new session or after a failed refresh finds what changed
+    // while it was away.
+    adoptDiscovered(next);
     return next;
   }
 
@@ -514,7 +706,9 @@ export function createDaemonPreferencesClient<T extends object>(
   function queueResync(opened = false): void {
     runSerial(async () => {
       if (opened) writesOpened = true;
-      if (snapshot !== null) adopt(await fetchSnapshot(), 'discovered');
+      if (snapshot !== null || invalidatedBaseline !== null) {
+        adoptDiscovered(await fetchSnapshot());
+      }
     }).catch((error: unknown) =>
       log.error('Preferences could not be re-read from the daemon.', error),
     );
@@ -524,7 +718,7 @@ export function createDaemonPreferencesClient<T extends object>(
     if (event.name === 'core.config.committed') {
       const { revision, publishedBy } = event.payload;
       runSerial(async () => {
-        if (snapshot === null) return;
+        if (snapshot === null && invalidatedBaseline === null) return;
         if (
           publishedBy === route.clientInstanceId ||
           (publishedBy !== undefined &&
@@ -536,9 +730,9 @@ export function createDaemonPreferencesClient<T extends object>(
             return;
           }
         }
-        if (revision === snapshot.revision) return;
+        if (snapshot !== null && revision === snapshot.revision) return;
         // Values are re-read, never sent.
-        adopt(await fetchSnapshot(), 'discovered');
+        adoptDiscovered(await fetchSnapshot());
       }).catch((error: unknown) =>
         log.error('Preferences could not be re-read from the daemon.', error),
       );
@@ -560,11 +754,15 @@ export function createDaemonPreferencesClient<T extends object>(
     patch: Partial<T>,
     sent: Record<string, unknown>,
     writeRoute: DomainPreferencesUpdateOptions['route'],
+    expectedEnablement: DomainPreferencesUpdateOptions['expectedEnablement'],
   ): Promise<SaveOutcome<T>> {
     const idempotencyKey = randomUUID();
+    // The enablement precondition travels with every attempt, so the daemon
+    // judges it in the commit that writes, never on this cached read.
     const params = {
       patch: sent,
       expectedRevision: base.revision,
+      ...(expectedEnablement !== undefined && { expectedEnablement }),
       _meta: { idempotencyKey },
     };
     // The exact patch sent is classified; caller patches never are. Parsed
@@ -589,7 +787,7 @@ export function createDaemonPreferencesClient<T extends object>(
       previous: base.stored,
       next: predictNext(base.stored, patch),
     };
-    await hooks.beforeSave?.(predicted);
+    await hooks.beforeSave?.(predicted, sent);
     let uncertain = false;
     let inFlight = false;
     const markUncertain = (): void => {
@@ -597,6 +795,8 @@ export function createDaemonPreferencesClient<T extends object>(
       uncertain = true;
       hooks.onSaveOutcomeUnknown?.(predicted);
     };
+    readSequence += 1;
+    const readMark = readSequence;
     const saved = (async (): Promise<PreferencesChange<T>> => {
       let document: ConfigDocumentGetResult;
       try {
@@ -643,6 +843,7 @@ export function createDaemonPreferencesClient<T extends object>(
           persisted: true,
           savesHeld: base.savesHeld,
           session: base.session,
+          readMark,
         },
         'own',
       );
@@ -656,6 +857,10 @@ export function createDaemonPreferencesClient<T extends object>(
     } catch (error) {
       if (error instanceof CanopyOutcomeUnknownError) queueResync();
       if (isRevisionConflict(error)) return { kind: 'conflict', error };
+      if (isEnablementChainBroken(error)) {
+        queueResync();
+        throw new PreferencesEnablementChainBrokenError();
+      }
       if (isDaemonRecoveryRefusal(error)) {
         queueResync();
         throw new DaemonPreferencesRecoveryRequiredError();
@@ -703,7 +908,13 @@ export function createDaemonPreferencesClient<T extends object>(
           ? {}
           : patchToSend(previous, patch, base.legacy.kind === 'pending');
       if (Object.keys(sent).length > 0 && patch !== null) {
-        const outcome = await send(base, patch, sent, updateOptions.route);
+        const outcome = await send(
+          base,
+          patch,
+          sent,
+          updateOptions.route,
+          updateOptions.expectedEnablement,
+        );
         if (outcome.kind === 'committed') {
           const { change } = outcome;
           await hooks.afterSave?.(change);
@@ -758,9 +969,55 @@ export function createDaemonPreferencesClient<T extends object>(
     };
   }
 
+  // Inside the held serial slot, `load` is `current`: `loaded` would queue a
+  // re-read behind that same slot (CAN-9909).
+  const readAuthorityUnqueued = async (
+    readOptions: { includeServed?: boolean } = {},
+    load: () => Promise<Snapshot<T>> = loaded,
+  ): Promise<PreferencesAuthorityRead<T>> => {
+    const unreadable = (served: T): PreferencesAuthorityRead<T> => ({
+      preferences: codec.defaults,
+      authority: 'unreadable',
+      ...(readOptions.includeServed === true ? { served } : {}),
+    });
+    let state: Snapshot<T>;
+    try {
+      state = await load();
+    } catch {
+      // An unreachable daemon proves nothing.
+      return unreadable(codec.defaults);
+    }
+    if (state.legacy.kind === 'pending')
+      return unreadable(codec.project(state.stored));
+    if (!state.persisted)
+      return { preferences: codec.defaults, authority: 'absent' };
+    return { preferences: codec.project(state.stored), authority: 'ok' };
+  };
+
   return {
     update: (updater, onCommitted, updateOptions) => {
       const run = runSerial(() => write(updater, onCommitted, updateOptions));
+      writesTail = run.then(noop, noop);
+      return run;
+    },
+    // `read` waits for `writesTail` and `loaded` queues behind it, this slot
+    // included: the operation reads through `current` instead (CAN-9909).
+    runSerialized: (operation) => {
+      const run = runSerial(() =>
+        operation(
+          (readOptions) => readAuthorityUnqueued(readOptions, current),
+          async () => (await current()).stored,
+          async (adoptOptions) => {
+            // After a commit, every read sent so far may predate it, whether
+            // or not this re-read lands. A read-only retry commits nothing,
+            // so a read already sent since the commit keeps its proof.
+            if (adoptOptions?.readOnly !== true)
+              externalCommitMark = readSequence;
+            if (snapshot !== null) adopt(await fetchSnapshot(), 'discovered');
+            return true;
+          },
+        ),
+      );
       writesTail = run.then(noop, noop);
       return run;
     },
@@ -773,23 +1030,7 @@ export function createDaemonPreferencesClient<T extends object>(
     },
     readAuthority: async (readOptions = {}) => {
       await writesTail;
-      const unreadable = (served: T): PreferencesAuthorityRead<T> => ({
-        preferences: codec.defaults,
-        authority: 'unreadable',
-        ...(readOptions.includeServed === true ? { served } : {}),
-      });
-      let state: Snapshot<T>;
-      try {
-        state = await loaded();
-      } catch {
-        // An unreachable daemon proves nothing.
-        return unreadable(codec.defaults);
-      }
-      if (state.legacy.kind === 'pending')
-        return unreadable(codec.project(state.stored));
-      if (!state.persisted)
-        return { preferences: codec.defaults, authority: 'absent' };
-      return { preferences: codec.project(state.stored), authority: 'ok' };
+      return readAuthorityUnqueued(readOptions);
     },
     hasPersistedState: async () => (await loaded()).persisted,
     // Raw stored bytes never cross the protocol: a persisted document reads
@@ -807,6 +1048,26 @@ export function createDaemonPreferencesClient<T extends object>(
     stampGeneration: () => Promise.resolve('present'),
     flush: () => writesTail,
     idle: () => writesTail,
+    refresh: async () => {
+      await writesTail;
+      await runSerial(async () => {
+        try {
+          adoptDiscovered(await fetchSnapshot());
+        } catch (error: unknown) {
+          // Drop the readable snapshot so callers cannot read a stale
+          // pre-mutation preference while the daemon is unreachable, while
+          // preserving the comparison baseline so delayed commits and
+          // recovery reads still fire foreign-commit reload effects.
+          log.error(
+            'Preferences cache could not be refreshed from the daemon; dropping cached snapshot.',
+            error,
+          );
+          if (snapshot !== null) invalidatedBaseline = snapshot;
+          snapshot = null;
+          loading = null;
+        }
+      });
+    },
     // Unknown until the first read: unproven, so treated as latched.
     isRecoveryLatched: () =>
       snapshot === null || snapshot.legacy.kind === 'pending',
@@ -825,15 +1086,20 @@ export function createDaemonPreferencesClient<T extends object>(
           log.error('The preferences notice could not be cleared.', error),
         );
     },
+    hasPendingOverlay: () => Promise.resolve(false),
+    isDaemonOwned: () => true,
     migrationTimestamp: () => (migrationTimestamp ??= new Date().toISOString()),
     resetForTests: () => {
       snapshot = null;
+      invalidatedBaseline = null;
       loading = null;
       migrationTimestamp = undefined;
       pendingEchoes = [];
       discovered = null;
       writesOpened = false;
       announced = null;
+      readSequence = 0;
+      externalCommitMark = 0;
     },
     readLegacyClientLocal: async (): Promise<LegacyClientLocalRead> => {
       let state: Snapshot<T>;

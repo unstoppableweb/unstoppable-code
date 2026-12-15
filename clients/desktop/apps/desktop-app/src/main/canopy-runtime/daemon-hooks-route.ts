@@ -1,0 +1,1220 @@
+import { randomUUID } from 'node:crypto';
+import { access } from 'node:fs/promises';
+import { CanopyClientError } from '@canopy/core-client';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { type PlatformOperatingSystem } from '@canopy/core-runtime';
+import type { HookAction } from '@canopy/desktop-shared/hooks';
+import type {
+  HookDescriptor,
+  HookRunRequest,
+  HookRunResponse,
+  HookRunSnapshot,
+  HookStopRequest,
+  InspectHookChatPluginDependenciesRequest,
+  InspectHookChatPluginDependenciesResponse,
+  LoadWorktreeHookRunsRequest,
+} from '@canopy/desktop-shared/types';
+import {
+  CanopyHostExecutionSchema,
+  CORE_HOOK_RUN_GRANTS,
+  type CanopyCallerDescriptor,
+  type CanopyHostExecution,
+  type CoreHookDescriptor,
+  type CoreHookInstalledCatalogSummary,
+  type CoreHookRunEvent,
+  type CoreHookRunStartResult,
+  type CoreHookRunTarget,
+} from '@canopy/protocol/canopy-core';
+import {
+  getLiveHookRunIds,
+  registerExternalLiveHookRunChecker,
+} from '../lib/hook-log-store';
+import {
+  isHooksHeldForShutdown,
+  notifyExternalActiveHookRunsChanged,
+  registerDaemonHookTeardown,
+  registerExternalActiveHookRunProvider,
+  serializeHookTargetExecution,
+} from '../lib/hook-runner';
+import { logMainProcessWarn } from '../lib/main-process-logging';
+import { readPreferencesFile } from '../lib/preferences-store';
+import { assertWritableScope } from '../lib/read-only-scope';
+import { validateId } from '../lib/validation';
+import { isStoredHookAction } from '../lib/workspace-persistence';
+import { assertWorkspaceTargetRuntimeStartAllowed } from '../lib/workspace-target-exclusion';
+import { buildWorktreeDataEnv } from '../lib/worktree-data-env';
+import {
+  listedPluginName,
+  samePluginName,
+} from '../plugins/shared-plugin-identity';
+import { loadShareablePluginCatalog } from '../plugins/shareable-plugin-resolution';
+import { RemoteControlServiceError } from '../services/remote-control-service-error';
+import { assertNotSplitLocked } from '../services/split-lock-service';
+import { isDaemonRoutableWindowCaller } from './daemon-routable-caller';
+import {
+  getElectronDaemonConnections,
+  getElectronDaemonFilesContext,
+} from './electron-daemon-access';
+import {
+  daemonUnreachableReason,
+  markUnreachable,
+} from './electron-daemon-connection';
+import { getElectronDaemonHealth } from './electron-daemon-health';
+import type { ElectronDaemonClient } from './electron-daemon-host';
+
+/**
+ * Electron main's daemon route for hook runs (`core.initiatedWork.hookRun.*`,
+ * CAN-3166). On selected hosts, local desktop window requests for `hook:run`,
+ * `hook:stop`, `hook:load-worktree-runs` and
+ * `hook:inspect-chat-plugin-dependencies` route to `core-daemon`, which runs
+ * hook command processes and streams live `started`, `output` and `complete`
+ * frames over `core.initiatedWork.hookRun.events`.
+ *
+ * Safety invariants:
+ * - Only local desktop window callers route to the daemon; remote bridges and
+ *   internal callers stay in process.
+ * - `hook:run` falls back to in-process execution ONLY before the start
+ *   instruction is sent when the daemon doesn't offer hook runs to this
+ *   desktop (older daemon manifest, attached unproven peer), or on an explicit
+ *   pre-start `hostActionRequired` refusal (hooks containing chat, workflow or
+ *   interactive terminal actions). Once `hookRun.start` is in flight, a
+ *   dropped connection never retries in process.
+ * - On a selected host a latched or unreachable daemon, or a lapsed lease,
+ *   fails `hook:run`, `hook:load-worktree-runs` and
+ *   `hook:inspect-chat-plugin-dependencies` closed as `unavailable`, before
+ *   anything is sent, and nothing runs in process (CAN-9913 PR 7.11d).
+ *   `hook:stop` still stops in-process runs then: they exist for callers that
+ *   never route here.
+ */
+
+/** Which hosts route hook runs to the daemon. */
+export const DAEMON_HOOK_RUNS_PLATFORMS: Readonly<
+  Record<PlatformOperatingSystem, boolean>
+> = {
+  darwin: true,
+  linux: true,
+  // CAN-9905: Windows main is the proven peer of the daemon it spawned
+  // (CAN-5771 D19, #13001); an attached desktop is no peer and falls back pre-send.
+  win32: true,
+};
+
+export interface DaemonHookRunCallbacks {
+  readonly onStarted?: (hook: HookDescriptor, runId: string) => void;
+  readonly onOutput?: (
+    hook: HookDescriptor,
+    lines: string[],
+    runId: string,
+    activeActionIndex?: number,
+  ) => void;
+  readonly onComplete?: (
+    hook: HookDescriptor,
+    result: HookRunResponse,
+    runId: string,
+  ) => void;
+}
+
+interface TrackedDaemonHookRun {
+  readonly runId: string;
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly repoId?: string;
+  readonly hookKey: string;
+  readonly abortQueued: () => void;
+}
+
+interface UncertainDaemonHookScope {
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly repoId?: string;
+}
+
+const activeDaemonHookRuns = new Map<string, TrackedDaemonHookRun>();
+/**
+ * Scopes whose `hookRun.start` lost its transport connection after send so the
+ * daemon may still be executing; retained until daemon teardown confirms stop.
+ */
+const uncertainDaemonHookScopes = new Map<string, UncertainDaemonHookScope>();
+
+function uncertainScopeKey(scope: UncertainDaemonHookScope): string {
+  return `${scope.projectId}\0${scope.worktreeId}\0${scope.repoId ?? ''}`;
+}
+
+const MAX_UNCERTAIN_DAEMON_HOOK_SCOPES = 128;
+
+function recordUncertainDaemonHookScope(scope: UncertainDaemonHookScope): void {
+  const key = uncertainScopeKey(scope);
+  if (uncertainDaemonHookScopes.has(key)) {
+    uncertainDaemonHookScopes.delete(key);
+  } else if (
+    uncertainDaemonHookScopes.size >= MAX_UNCERTAIN_DAEMON_HOOK_SCOPES
+  ) {
+    const oldest = uncertainDaemonHookScopes.keys().next().value;
+    if (oldest !== undefined) {
+      uncertainDaemonHookScopes.delete(oldest);
+    }
+  }
+  uncertainDaemonHookScopes.set(key, scope);
+}
+
+function hasUncertainDaemonHookScope(args: {
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly repoId?: string;
+}): boolean {
+  for (const scope of uncertainDaemonHookScopes.values()) {
+    if (
+      scope.projectId === args.projectId &&
+      scope.worktreeId === args.worktreeId &&
+      (args.repoId === undefined || scope.repoId === args.repoId)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function clearUncertainDaemonHookScopes(args: {
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly repoId?: string;
+}): void {
+  for (const [key, scope] of uncertainDaemonHookScopes.entries()) {
+    if (
+      scope.projectId === args.projectId &&
+      scope.worktreeId === args.worktreeId &&
+      (args.repoId === undefined || scope.repoId === args.repoId)
+    ) {
+      uncertainDaemonHookScopes.delete(key);
+    }
+  }
+}
+
+/** Returns whether `runId` is currently live on `core-daemon` from this desktop host. */
+export function isDaemonHookRunActive(runId: string): boolean {
+  return activeDaemonHookRuns.has(runId);
+}
+
+function buildHookKeyForTarget(
+  target: CoreHookRunTarget,
+  triggerName: string,
+): string {
+  return target.kind === 'workspace-repo'
+    ? `${target.kind}:${target.repoId}:${triggerName}`
+    : `${target.kind}:${triggerName}`;
+}
+
+function abortQueuedDaemonRuns(
+  predicate: (run: TrackedDaemonHookRun) => boolean,
+): boolean {
+  let matched = false;
+  for (const run of activeDaemonHookRuns.values()) {
+    if (predicate(run)) {
+      matched = true;
+      run.abortQueued();
+    }
+  }
+  return matched;
+}
+
+let hookRunBindingsRegistered = false;
+
+/**
+ * Registers daemon hook liveness, active-target, and teardown bindings lazily
+ * after module initialization to avoid circular-import TDZ with `hook-runner`.
+ */
+export function ensureDaemonHookRunBindings(): void {
+  if (hookRunBindingsRegistered) return;
+  hookRunBindingsRegistered = true;
+  registerExternalLiveHookRunChecker(isDaemonHookRunActive);
+  registerExternalActiveHookRunProvider(() =>
+    Array.from(activeDaemonHookRuns.values(), (run) => ({
+      projectId: run.projectId,
+      worktreeId: run.worktreeId,
+    })),
+  );
+  registerDaemonHookTeardown({
+    stopForRepoTarget: (args) => stopWorktreeHooksInDaemon(args),
+    stopForWorktree: (args) => stopWorktreeHooksInDaemon(args),
+    stopAll: () => stopAllDaemonHooks(),
+  });
+}
+
+export interface DaemonHookRunsClient {
+  readonly query: ElectronDaemonClient['query'];
+  readonly instruction: ElectronDaemonClient['instruction'];
+  readonly openStream: ElectronDaemonClient['openStream'];
+  readonly signal: AbortSignal;
+  readonly manifest: Pick<ElectronDaemonClient['manifest'], 'has'>;
+}
+
+function hostPlatform(): PlatformOperatingSystem | null {
+  try {
+    return hostPlatformOperatingSystem();
+  } catch {
+    return null;
+  }
+}
+
+/** Reads only local state: whether this host is selected. */
+export function selectDaemonHookRuns(
+  platform: PlatformOperatingSystem | null = hostPlatform(),
+): boolean {
+  return platform !== null && DAEMON_HOOK_RUNS_PLATFORMS[platform] === true;
+}
+
+function isDaemonLatched(): boolean {
+  return getElectronDaemonHealth().isLatched();
+}
+
+/** A selected hook route the daemon can't serve now; nothing was sent or run. */
+function hookRunsUnavailable(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    message:
+      "The app's background service is unavailable. Try again in a moment.",
+    retry: { kind: 'same_request' },
+  });
+}
+
+const owner = new AbortController();
+
+async function hookRunsSession(): Promise<DaemonHookRunsClient> {
+  getElectronDaemonHealth().setConsumerEnabled('hook_runs', true);
+  let authorityId: string;
+  try {
+    ({ authorityId } = await getElectronDaemonFilesContext());
+  } catch (error) {
+    throw markUnreachable(error, 'host_unavailable');
+  }
+  const caller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-main:hook-runs',
+    authorityId,
+    interfaceKind: 'desktop',
+    grants: [CORE_HOOK_RUN_GRANTS.read, CORE_HOOK_RUN_GRANTS.execute],
+  };
+  return (await getElectronDaemonConnections().get(caller, owner.signal))
+    .client;
+}
+
+function toHostHookDescriptor(
+  descriptor: CoreHookDescriptor,
+): HookDescriptor | null {
+  const actions: HookAction[] = [];
+  for (const action of descriptor.actions) {
+    if (!isStoredHookAction(action)) return null;
+    actions.push(action);
+  }
+  return {
+    hookKey: descriptor.hookKey,
+    triggerName: descriptor.triggerName,
+    label: descriptor.label,
+    actions,
+    target: descriptor.target,
+    ...(descriptor.repoId !== undefined ? { repoId: descriptor.repoId } : {}),
+    ...(descriptor.repoName !== undefined
+      ? { repoName: descriptor.repoName }
+      : {}),
+  };
+}
+
+function hostExecutionFromEnv(
+  env: NodeJS.ProcessEnv,
+): CanopyHostExecution | undefined {
+  const childEnvironment: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value !== 'string') continue;
+    if (key === '' || key.includes('=') || key.includes('\0')) continue;
+    if (value.includes('\0')) continue;
+    childEnvironment[key] = value;
+  }
+  const parsed = CanopyHostExecutionSchema.safeParse({ childEnvironment });
+  return parsed.success ? parsed.data : undefined;
+}
+
+function toCoreHookRunTarget(request: HookRunRequest): CoreHookRunTarget {
+  if (request.target === 'project') {
+    validateId(request.projectId, 'projectId');
+    validateId(request.worktreeId, 'worktreeId');
+    return {
+      kind: 'project',
+      workspaceId: request.projectId,
+      worktreeId: request.worktreeId,
+    };
+  }
+  validateId(request.workspaceId, 'workspaceId');
+  validateId(request.worktreeId, 'worktreeId');
+  if (request.target === 'workspace-root') {
+    return {
+      kind: 'workspace-root',
+      workspaceId: request.workspaceId,
+      worktreeId: request.worktreeId,
+    };
+  }
+  validateId(request.repoId, 'repoId');
+  return {
+    kind: 'workspace-repo',
+    workspaceId: request.workspaceId,
+    worktreeId: request.worktreeId,
+    repoId: request.repoId,
+  };
+}
+
+function errorPayloadOf(error: unknown): {
+  readonly kind: string;
+  readonly code?: string;
+  readonly message: string;
+} | null {
+  if (
+    error instanceof CanopyClientError ||
+    error instanceof CanopyOperationError
+  ) {
+    return error.payload;
+  }
+  return null;
+}
+
+function logFallback(operation: string, reason: string, code?: string): void {
+  logMainProcessWarn(
+    `[hook-runs] ${operation} fell back to in-process`,
+    code === undefined ? { reason } : { reason, code },
+  );
+}
+
+function logUnavailable(
+  operation: string,
+  reason: string,
+  code?: string,
+): void {
+  logMainProcessWarn(
+    `[hook-runs] ${operation} unavailable`,
+    code === undefined ? { reason } : { reason, code },
+  );
+}
+
+/**
+ * Opens main's hook-runs session for a selected route that fails closed: a
+ * latched or unreachable daemon throws `unavailable` (CAN-9913 PR 7.11d).
+ */
+async function openFailClosedSession(
+  operation: string,
+  deps: DaemonHookRouteDependencies,
+): Promise<DaemonHookRunsClient> {
+  if ((deps.latched ?? isDaemonLatched)()) {
+    logUnavailable(operation, 'latched');
+    throw hookRunsUnavailable();
+  }
+  try {
+    return await (deps.session ?? hookRunsSession)();
+  } catch (error) {
+    const reason = daemonUnreachableReason(error);
+    if (reason !== null) {
+      getElectronDaemonHealth().noteFallback('hook_runs', reason);
+      logUnavailable(operation, reason);
+      throw hookRunsUnavailable();
+    }
+    throw error;
+  }
+}
+
+async function cachePathExists(path: string): Promise<boolean> {
+  try {
+    await access(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * `rows` (one per plugin, in order), then the same rows again under a
+ * differing listed name, which a share names a plugin by (CAN-10032); the
+ * extra rows come last so the summary's cap drops them first.
+ */
+function withListedNameRows<Row extends { readonly name: string }>(
+  plugins: readonly {
+    readonly name: string;
+    readonly provenance?: unknown;
+    readonly facets?: unknown;
+  }[],
+  rows: readonly Row[],
+): Row[] {
+  const listed = rows.flatMap((row, index) => {
+    const plugin = plugins[index];
+    const name = plugin === undefined ? '' : listedPluginName(plugin).trim();
+    return name.length > 0 && !samePluginName(name, row.name)
+      ? [{ ...row, name }]
+      : [];
+  });
+  return [...rows, ...listed].slice(0, 500);
+}
+
+async function buildPortableCatalogSummary(
+  catalog: Awaited<ReturnType<typeof loadShareablePluginCatalog>>,
+): Promise<CoreHookInstalledCatalogSummary> {
+  const marketplaces = await Promise.all(
+    catalog.marketplaces.slice(0, 200).map(async (marketplace) => ({
+      id: marketplace.id,
+      ...(marketplace.builtIn === true ? { builtIn: true } : {}),
+      sourceUrl: marketplace.sourceUrl,
+      plugins: withListedNameRows(
+        marketplace.plugins.slice(0, 500),
+        await Promise.all(
+          marketplace.plugins.slice(0, 500).map(async (plugin) => ({
+            name: plugin.name,
+            ...(plugin.externalSource !== undefined
+              ? { externalSource: Boolean(plugin.externalSource) }
+              : {}),
+            ...(plugin.cachePath !== undefined
+              ? { cacheExists: await cachePathExists(plugin.cachePath) }
+              : {}),
+            ...(plugin.facets?.codex !== undefined
+              ? { hasCodexFacet: true }
+              : {}),
+            ...(plugin.facets?.codex?.provider === 'codex' &&
+            plugin.facets.codex.mode === 'native'
+              ? { hasNativeCodexFacet: true }
+              : {}),
+          })),
+        ),
+      ),
+    })),
+  );
+  return {
+    skills: catalog.skills.slice(0, 1_000).map((skill) => ({
+      name: skill.name,
+      sourceId: skill.sourceId,
+      ...(skill.shareableSource
+        ? { shareableSource: skill.shareableSource }
+        : {}),
+    })),
+    marketplaces,
+  };
+}
+
+function forwardStreamEvent(
+  event: CoreHookRunEvent,
+  callbacks: DaemonHookRunCallbacks,
+): void {
+  const hook = toHostHookDescriptor(event.hook);
+  if (!hook) return;
+  if (event.kind === 'started') {
+    callbacks.onStarted?.(hook, event.runId);
+    return;
+  }
+  if (event.kind === 'output') {
+    callbacks.onOutput?.(
+      hook,
+      event.lines,
+      event.runId,
+      event.activeActionIndex,
+    );
+    return;
+  }
+  // Matches `createHookCompleteEvent`, which intentionally strips `output` on
+  // successful runs while keeping a bounded failure summary on failed runs.
+  callbacks.onComplete?.(hook, event.result, event.runId);
+}
+
+export interface DaemonHookRouteDependencies {
+  readonly select?: () => boolean;
+  /** Whether the daemon is latched unreachable; defaults to main's daemon health. */
+  readonly latched?: () => boolean;
+  readonly session?: () => Promise<DaemonHookRunsClient>;
+  readonly readTimeoutSeconds?: () => Promise<number | null>;
+  readonly buildEnv?: (
+    projectId: string,
+    worktreeId: string,
+  ) => NodeJS.ProcessEnv;
+  readonly assertGates?: (projectId: string, worktreeId: string) => void;
+  readonly loadCatalogSummary?: () => Promise<CoreHookInstalledCatalogSummary>;
+  readonly liveRunIds?: () => string[];
+}
+
+/**
+ * `hook:run` routed to `core-daemon` (`core.initiatedWork.hookRun.start` +
+ * `core.initiatedWork.hookRun.events`). Falls back to `inProcess` only before
+ * execution starts or when the daemon refuses with `hostActionRequired`.
+ */
+export async function runHookInDaemon(
+  request: HookRunRequest,
+  caller: CanopyCallerDescriptor,
+  callbacks: DaemonHookRunCallbacks,
+  inProcess: () => Promise<HookRunResponse>,
+  deps: DaemonHookRouteDependencies = {},
+): Promise<HookRunResponse> {
+  ensureDaemonHookRunBindings();
+  const select = deps.select ?? selectDaemonHookRuns;
+  if (!isDaemonRoutableWindowCaller(caller) || !select()) {
+    return inProcess();
+  }
+  if (isHooksHeldForShutdown()) {
+    return {
+      success: false,
+      stopped: true,
+      exitCode: null,
+      output: 'The app is shutting down.',
+      timedOut: false,
+      durationMs: 0,
+    };
+  }
+
+  const target = toCoreHookRunTarget(request);
+  const projectId = target.workspaceId;
+  assertWritableScope(projectId);
+  if (deps.assertGates) {
+    deps.assertGates(projectId, target.worktreeId);
+  } else {
+    assertNotSplitLocked(projectId, target.worktreeId, 'running a hook');
+    assertWorkspaceTargetRuntimeStartAllowed(projectId, target.worktreeId);
+  }
+
+  const session = await openFailClosedSession('hookRun', deps);
+
+  if (
+    !session.manifest.has('operations', 'core.initiatedWork.hookRun.start') ||
+    !session.manifest.has('streams', 'core.initiatedWork.hookRun.events')
+  ) {
+    logFallback('hookRun', 'capability_unavailable');
+    return inProcess();
+  }
+
+  const runId = randomUUID();
+  const hookKey = buildHookKeyForTarget(target, request.triggerName);
+  const queueController = new AbortController();
+  const trackedRun: TrackedDaemonHookRun = {
+    runId,
+    projectId,
+    worktreeId: target.worktreeId,
+    ...(target.kind === 'workspace-repo' ? { repoId: target.repoId } : {}),
+    hookKey,
+    abortQueued: (): void => queueController.abort(),
+  };
+  activeDaemonHookRuns.set(runId, trackedRun);
+  notifyExternalActiveHookRunsChanged();
+
+  type SerializedOutcome =
+    | { readonly kind: 'done'; readonly response: HookRunResponse }
+    | { readonly kind: 'fallback' };
+
+  let outcome: SerializedOutcome;
+  try {
+    outcome = await serializeHookTargetExecution(
+      {
+        projectId,
+        worktreeId: target.worktreeId,
+        target: target.kind,
+        ...(target.kind === 'workspace-repo' ? { repoId: target.repoId } : {}),
+      },
+      async (): Promise<SerializedOutcome> => {
+        if (queueController.signal.aborted) {
+          return {
+            kind: 'done',
+            response: {
+              success: false,
+              stopped: true,
+              exitCode: null,
+              output: 'Hook run cancelled before start.',
+              timedOut: false,
+              durationMs: 0,
+            },
+          };
+        }
+
+        let closeHandle: (() => void) | null = null;
+        let unsubscribe: (() => void) | null = null;
+        let streamClosed: Promise<void> = Promise.resolve();
+        let resolveStreamClosed: (() => void) | null = null;
+
+        try {
+          const streamHandle = await session.openStream(
+            'core.initiatedWork.hookRun.events',
+            {
+              workspaceId: projectId,
+              worktreeId: target.worktreeId,
+              runId,
+            },
+          );
+          closeHandle = (): void => streamHandle.close();
+          streamClosed = new Promise<void>((resolve) => {
+            resolveStreamClosed = resolve;
+          });
+          let lateStopDispatched = false;
+          const dispatchLateStop = (): void => {
+            if (lateStopDispatched || session.signal.aborted) return;
+            lateStopDispatched = true;
+            void session
+              .instruction(
+                'core.initiatedWork.hookRun.stop',
+                {
+                  workspaceId: projectId,
+                  worktreeId: target.worktreeId,
+                  hookKey,
+                  _meta: { idempotencyKey: randomUUID() },
+                },
+                { signal: session.signal },
+              )
+              .catch(() => undefined);
+          };
+          unsubscribe = streamHandle.onFrame((frame) => {
+            if (frame.kind === 'end') {
+              resolveStreamClosed?.();
+              return;
+            }
+            if (
+              frame.item.kind === 'started' &&
+              queueController.signal.aborted
+            ) {
+              dispatchLateStop();
+            }
+            forwardStreamEvent(frame.item, callbacks);
+            if (frame.item.kind === 'complete') {
+              resolveStreamClosed?.();
+            }
+          });
+        } catch (error) {
+          // Nothing has been sent yet: an unreachable daemon or a lapsed
+          // lease fails closed, and the same request can be retried.
+          const reason = daemonUnreachableReason(error);
+          if (reason !== null) {
+            getElectronDaemonHealth().noteFallback('hook_runs', reason);
+            logUnavailable('hookRun', reason);
+            throw hookRunsUnavailable();
+          }
+          const payload = errorPayloadOf(error);
+          if (payload?.kind === 'not_found') {
+            logUnavailable('hookRun', payload.kind, payload.code);
+            throw hookRunsUnavailable();
+          }
+          if (payload?.kind === 'capability_unavailable') {
+            logFallback('hookRun', payload.kind, payload.code);
+            return { kind: 'fallback' };
+          }
+          throw error instanceof CanopyClientError
+            ? new CanopyOperationError(error.payload, error)
+            : error;
+        }
+
+        const closeStream = (): void => {
+          unsubscribe?.();
+          unsubscribe = null;
+          closeHandle?.();
+          closeHandle = null;
+          resolveStreamClosed?.();
+        };
+
+        try {
+          const timeoutSeconds = deps.readTimeoutSeconds
+            ? await deps.readTimeoutSeconds()
+            : (await readPreferencesFile()).scriptTimeoutMinutes * 60;
+          const baseEnv = deps.buildEnv
+            ? deps.buildEnv(projectId, target.worktreeId)
+            : buildWorktreeDataEnv(projectId, target.worktreeId, undefined, {
+                runtime: 'canopy',
+              });
+          const execution = hostExecutionFromEnv(baseEnv);
+
+          if (queueController.signal.aborted || isHooksHeldForShutdown()) {
+            return {
+              kind: 'done',
+              response: {
+                success: false,
+                stopped: true,
+                exitCode: null,
+                output: isHooksHeldForShutdown()
+                  ? 'The app is shutting down.'
+                  : 'Hook run cancelled before start.',
+                timedOut: false,
+                durationMs: 0,
+              },
+            };
+          }
+
+          let inFlightStopDispatched = false;
+          const sendInFlightStop = (): void => {
+            if (inFlightStopDispatched || session.signal.aborted) return;
+            inFlightStopDispatched = true;
+            void session
+              .instruction(
+                'core.initiatedWork.hookRun.stop',
+                {
+                  workspaceId: projectId,
+                  worktreeId: target.worktreeId,
+                  hookKey,
+                  _meta: { idempotencyKey: randomUUID() },
+                },
+                { signal: session.signal },
+              )
+              .catch(() => undefined);
+          };
+          queueController.signal.addEventListener('abort', sendInFlightStop, {
+            once: true,
+          });
+          let response: CoreHookRunStartResult;
+          try {
+            response = await session.instruction(
+              'core.initiatedWork.hookRun.start',
+              {
+                runId,
+                target,
+                triggerName: request.triggerName,
+                timeoutSeconds,
+                _meta: { idempotencyKey: randomUUID() },
+              },
+              {
+                signal: session.signal,
+                ...(execution ? { execution } : {}),
+              },
+            );
+          } finally {
+            queueController.signal.removeEventListener(
+              'abort',
+              sendInFlightStop,
+            );
+          }
+
+          // Give the event stream a brief window to deliver its final `complete` frame
+          // when a run executed (runId !== null) before closing the stream handle.
+          if (response.runId !== null) {
+            const deadline = AbortSignal.timeout(250);
+            await Promise.race([
+              streamClosed,
+              new Promise<void>((resolve) => {
+                if (deadline.aborted) {
+                  resolve();
+                  return;
+                }
+                deadline.addEventListener('abort', () => resolve(), {
+                  once: true,
+                });
+              }),
+            ]);
+          }
+          return { kind: 'done', response: response.result };
+        } catch (error) {
+          const payload = errorPayloadOf(error);
+          if (
+            payload?.code === 'core.initiatedWork.hookRun.hostActionRequired'
+          ) {
+            closeStream();
+            logFallback('hookRun', 'host_action_required', payload.code);
+            return { kind: 'fallback' };
+          }
+          if (payload?.code === 'core.initiatedWork.hookRun.noActivePr') {
+            throw new RemoteControlServiceError(
+              'execution_failed',
+              payload.message,
+            );
+          }
+          if (payload?.code === 'core.initiatedWork.hookRun.notFound') {
+            throw new RemoteControlServiceError('not_found', payload.message);
+          }
+          if (session.signal.aborted && !owner.signal.aborted) {
+            recordUncertainDaemonHookScope({
+              projectId,
+              worktreeId: target.worktreeId,
+              ...(target.kind === 'workspace-repo'
+                ? { repoId: target.repoId }
+                : {}),
+            });
+            throw new CanopyOperationError({
+              kind: 'unavailable',
+              message:
+                'The background service disconnected while the hook was running. Check the hook log before trying again.',
+              retry: { kind: 'never' },
+            });
+          }
+          if (daemonUnreachableReason(error) !== null) {
+            recordUncertainDaemonHookScope({
+              projectId,
+              worktreeId: target.worktreeId,
+              ...(target.kind === 'workspace-repo'
+                ? { repoId: target.repoId }
+                : {}),
+            });
+          }
+          throw error instanceof CanopyClientError
+            ? new CanopyOperationError(error.payload, error)
+            : error;
+        } finally {
+          closeStream();
+        }
+      },
+    );
+  } finally {
+    activeDaemonHookRuns.delete(runId);
+    notifyExternalActiveHookRunsChanged();
+  }
+
+  if (outcome.kind === 'fallback') {
+    return inProcess();
+  }
+  return outcome.response;
+}
+
+/**
+ * Cancels and awaits any daemon-hosted hook runs for a worktree or repository
+ * target during worktree close, Split PR, or repository removal.
+ */
+export async function stopWorktreeHooksInDaemon(
+  args: {
+    readonly projectId: string;
+    readonly worktreeId: string;
+    readonly repoId?: string;
+  },
+  deps: DaemonHookRouteDependencies = {},
+): Promise<void> {
+  ensureDaemonHookRunBindings();
+  const matched = abortQueuedDaemonRuns(
+    (run) =>
+      run.projectId === args.projectId &&
+      run.worktreeId === args.worktreeId &&
+      (args.repoId === undefined || run.repoId === args.repoId),
+  );
+  const hasUncertain = hasUncertainDaemonHookScope(args);
+  const select = deps.select ?? selectDaemonHookRuns;
+  if (
+    !select() ||
+    (deps.latched ?? isDaemonLatched)() ||
+    (!matched && !hasUncertain && !deps.session)
+  ) {
+    return;
+  }
+  let session: DaemonHookRunsClient;
+  try {
+    session = await (deps.session ?? hookRunsSession)();
+  } catch (error) {
+    const reason = daemonUnreachableReason(error);
+    if (reason !== null) {
+      logFallback('hookTeardownStop', reason);
+      return;
+    }
+    logMainProcessWarn('[hook-runs] hookTeardownStop failed to connect', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return;
+  }
+  if (!session.manifest.has('operations', 'core.initiatedWork.hookRun.stop')) {
+    return;
+  }
+  try {
+    await session.instruction(
+      'core.initiatedWork.hookRun.stop',
+      {
+        workspaceId: args.projectId,
+        worktreeId: args.worktreeId,
+        ...(args.repoId !== undefined ? { repoId: args.repoId } : {}),
+        _meta: { idempotencyKey: randomUUID() },
+      },
+      { signal: session.signal },
+    );
+    clearUncertainDaemonHookScopes(args);
+  } catch (error) {
+    logMainProcessWarn('[hook-runs] hookTeardownStop failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/** Cancels all active daemon-hosted hook runs tracked by this main process. */
+export async function stopAllDaemonHooks(
+  deps: DaemonHookRouteDependencies = {},
+): Promise<void> {
+  ensureDaemonHookRunBindings();
+  const scopes = new Map<string, { projectId: string; worktreeId: string }>();
+  for (const run of activeDaemonHookRuns.values()) {
+    run.abortQueued();
+    scopes.set(`${run.projectId}\0${run.worktreeId}`, {
+      projectId: run.projectId,
+      worktreeId: run.worktreeId,
+    });
+  }
+  for (const scope of uncertainDaemonHookScopes.values()) {
+    scopes.set(`${scope.projectId}\0${scope.worktreeId}`, {
+      projectId: scope.projectId,
+      worktreeId: scope.worktreeId,
+    });
+  }
+  if (scopes.size === 0) return;
+  await Promise.all(
+    Array.from(scopes.values(), (scope) =>
+      stopWorktreeHooksInDaemon(scope, deps),
+    ),
+  );
+}
+
+/**
+ * `hook:stop` routed to `core-daemon` (`core.initiatedWork.hookRun.stop`).
+ * Cancels both daemon-hosted and in-process Electron runs concurrently so a
+ * queued automatic hook cannot start after Stop releases the shared queue.
+ */
+export async function stopHookInDaemon(
+  request: HookStopRequest,
+  caller: CanopyCallerDescriptor,
+  inProcess: () => Promise<HookRunResponse | null>,
+  deps: DaemonHookRouteDependencies = {},
+): Promise<HookRunResponse | null> {
+  ensureDaemonHookRunBindings();
+  validateId(request.projectId, 'projectId');
+  validateId(request.worktreeId, 'worktreeId');
+
+  abortQueuedDaemonRuns(
+    (run) =>
+      run.projectId === request.projectId &&
+      run.worktreeId === request.worktreeId &&
+      run.hookKey === request.hookKey,
+  );
+
+  const select = deps.select ?? selectDaemonHookRuns;
+  // A latched or unreachable daemon still stops in-process runs (KEEP): runs
+  // from callers that never route here live only in this process.
+  if (
+    !isDaemonRoutableWindowCaller(caller) ||
+    !select() ||
+    (deps.latched ?? isDaemonLatched)()
+  ) {
+    return inProcess();
+  }
+
+  let session: DaemonHookRunsClient;
+  try {
+    session = await (deps.session ?? hookRunsSession)();
+  } catch (error) {
+    const reason = daemonUnreachableReason(error);
+    if (reason !== null) {
+      getElectronDaemonHealth().noteFallback('hook_runs', reason);
+      logFallback('hookStop', reason);
+      return inProcess();
+    }
+    throw error;
+  }
+
+  if (!session.manifest.has('operations', 'core.initiatedWork.hookRun.stop')) {
+    logFallback('hookStop', 'capability_unavailable');
+    return inProcess();
+  }
+
+  // Request cancellation on BOTH hosts before awaiting either so stopping a
+  // daemon run cannot release the shared target queue to a queued Electron run.
+  const [daemonSettled, inProcessSettled] = await Promise.allSettled([
+    session.instruction(
+      'core.initiatedWork.hookRun.stop',
+      {
+        workspaceId: request.projectId,
+        worktreeId: request.worktreeId,
+        hookKey: request.hookKey,
+        _meta: { idempotencyKey: randomUUID() },
+      },
+      { signal: session.signal },
+    ),
+    inProcess(),
+  ]);
+
+  let daemonResult: HookRunResponse | null = null;
+  let daemonError: Error | null = null;
+  if (daemonSettled.status === 'fulfilled') {
+    daemonResult = daemonSettled.value.result;
+  } else {
+    const error: unknown = daemonSettled.reason;
+    const reason = daemonUnreachableReason(error);
+    if (reason !== null) {
+      getElectronDaemonHealth().noteFallback('hook_runs', reason);
+      logFallback('hookStop', reason);
+    } else {
+      const payload = errorPayloadOf(error);
+      if (
+        payload?.kind === 'capability_unavailable' ||
+        payload?.kind === 'not_found'
+      ) {
+        logFallback('hookStop', payload.kind, payload.code);
+      } else {
+        daemonError =
+          error instanceof CanopyClientError
+            ? new CanopyOperationError(error.payload, error)
+            : error instanceof Error
+              ? error
+              : new Error(String(error));
+      }
+    }
+  }
+
+  if (daemonError !== null) {
+    throw daemonError;
+  }
+  if (inProcessSettled.status === 'rejected') {
+    const reason: unknown = inProcessSettled.reason;
+    throw reason instanceof Error ? reason : new Error(String(reason));
+  }
+  return daemonResult ?? inProcessSettled.value;
+}
+
+/**
+ * `hook:load-worktree-runs` routed to `core-daemon`
+ * (`core.initiatedWork.hookRun.list`). Pure read: falls back to `inProcess` on
+ * an unreachable or incompatible daemon.
+ */
+export async function loadWorktreeHookRunsInDaemon(
+  request: LoadWorktreeHookRunsRequest,
+  caller: CanopyCallerDescriptor,
+  inProcess: () => Promise<HookRunSnapshot[]>,
+  deps: DaemonHookRouteDependencies = {},
+): Promise<HookRunSnapshot[]> {
+  ensureDaemonHookRunBindings();
+  validateId(request.projectId, 'projectId');
+  validateId(request.worktreeId, 'worktreeId');
+
+  const select = deps.select ?? selectDaemonHookRuns;
+  if (!isDaemonRoutableWindowCaller(caller) || !select()) {
+    return inProcess();
+  }
+
+  const session = await openFailClosedSession('hookLoadWorktreeRuns', deps);
+
+  if (!session.manifest.has('operations', 'core.initiatedWork.hookRun.list')) {
+    logFallback('hookLoadWorktreeRuns', 'capability_unavailable');
+    return inProcess();
+  }
+
+  // A normalizer mismatch falls back after the try, so an in-process failure
+  // is never classified as a daemon error.
+  let daemonSnapshots: HookRunSnapshot[] | null;
+  try {
+    const liveRunIds = (deps.liveRunIds ?? getLiveHookRunIds)().slice(0, 200);
+    const answer = await session.query('core.initiatedWork.hookRun.list', {
+      workspaceId: request.projectId,
+      worktreeId: request.worktreeId,
+      ...(request.maxLines !== undefined ? { maxLines: request.maxLines } : {}),
+      liveRunIds,
+    });
+    const snapshots: HookRunSnapshot[] = [];
+    let mismatch = false;
+    for (const run of answer.runs) {
+      const hook = toHostHookDescriptor(run.hook);
+      if (!hook) {
+        logFallback('hookLoadWorktreeRuns', 'normalizer_mismatch');
+        mismatch = true;
+        break;
+      }
+      snapshots.push({
+        projectId: run.projectId,
+        worktreeId: run.worktreeId,
+        hook,
+        status: run.status,
+        outputLines: run.outputLines,
+        exitCode: run.exitCode,
+        timedOut: run.timedOut,
+        durationMs: run.durationMs,
+        startedAt: run.startedAt,
+        ...(run.completedAt !== undefined
+          ? { completedAt: run.completedAt }
+          : {}),
+        ...(run.activeActionIndex !== undefined
+          ? { activeActionIndex: run.activeActionIndex }
+          : {}),
+      });
+    }
+    daemonSnapshots = mismatch ? null : snapshots;
+  } catch (error) {
+    const reason = daemonUnreachableReason(error);
+    if (reason !== null) {
+      getElectronDaemonHealth().noteFallback('hook_runs', reason);
+      logUnavailable('hookLoadWorktreeRuns', reason);
+      throw hookRunsUnavailable();
+    }
+    const payload = errorPayloadOf(error);
+    if (payload?.kind === 'not_found') {
+      logUnavailable('hookLoadWorktreeRuns', payload.kind, payload.code);
+      throw hookRunsUnavailable();
+    }
+    if (
+      payload?.kind === 'capability_unavailable' ||
+      payload?.kind === 'internal'
+    ) {
+      logFallback('hookLoadWorktreeRuns', payload.kind, payload.code);
+      return inProcess();
+    }
+    throw error instanceof CanopyClientError
+      ? new CanopyOperationError(error.payload, error)
+      : error;
+  }
+  return daemonSnapshots ?? inProcess();
+}
+
+/**
+ * `hook:inspect-chat-plugin-dependencies` routed to `core-daemon`
+ * (`core.initiatedWork.hookRun.inspectChatPluginDependencies`).
+ */
+export async function inspectHookChatPluginDependenciesInDaemon(
+  request: InspectHookChatPluginDependenciesRequest,
+  caller: CanopyCallerDescriptor,
+  inProcess: () => Promise<InspectHookChatPluginDependenciesResponse>,
+  deps: DaemonHookRouteDependencies = {},
+): Promise<InspectHookChatPluginDependenciesResponse> {
+  validateId(request.projectId, 'projectId');
+  validateId(request.worktreeId, 'worktreeId');
+
+  const select = deps.select ?? selectDaemonHookRuns;
+  if (!isDaemonRoutableWindowCaller(caller) || !select()) {
+    return inProcess();
+  }
+
+  const session = await openFailClosedSession(
+    'hookChatPluginDependenciesInspect',
+    deps,
+  );
+
+  if (
+    !session.manifest.has(
+      'operations',
+      'core.initiatedWork.hookRun.inspectChatPluginDependencies',
+    )
+  ) {
+    logFallback('hookChatPluginDependenciesInspect', 'capability_unavailable');
+    return inProcess();
+  }
+
+  try {
+    const installedCatalog = deps.loadCatalogSummary
+      ? await deps.loadCatalogSummary()
+      : await buildPortableCatalogSummary(await loadShareablePluginCatalog());
+    return await session.query(
+      'core.initiatedWork.hookRun.inspectChatPluginDependencies',
+      {
+        workspaceId: request.projectId,
+        worktreeId: request.worktreeId,
+        installedCatalog,
+      },
+    );
+  } catch (error) {
+    const reason = daemonUnreachableReason(error);
+    if (reason !== null) {
+      getElectronDaemonHealth().noteFallback('hook_runs', reason);
+      logUnavailable('hookChatPluginDependenciesInspect', reason);
+      throw hookRunsUnavailable();
+    }
+    const payload = errorPayloadOf(error);
+    if (payload?.kind === 'not_found') {
+      logUnavailable(
+        'hookChatPluginDependenciesInspect',
+        payload.kind,
+        payload.code,
+      );
+      throw hookRunsUnavailable();
+    }
+    if (
+      payload?.kind === 'capability_unavailable' ||
+      payload?.kind === 'internal'
+    ) {
+      logFallback(
+        'hookChatPluginDependenciesInspect',
+        payload.kind,
+        payload.code,
+      );
+      return inProcess();
+    }
+    throw error instanceof CanopyClientError
+      ? new CanopyOperationError(error.payload, error)
+      : error;
+  }
+}

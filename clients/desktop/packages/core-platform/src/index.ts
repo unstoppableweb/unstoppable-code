@@ -12,10 +12,12 @@ export {
 } from './local-authority';
 export {
   createOwnedChildServices,
+  loadConfinedAtomicWrite,
   loadFolderEntryCommit,
   loadSocketPeer,
   OWNED_CHILD_FILE,
   OwnedChildError,
+  type ConfinedAtomicWrite,
   type FolderCommitEntry,
   type FolderEntryCommit,
   type OwnedChildChannel,
@@ -55,21 +57,15 @@ export {
   type PeerRefusalReason,
 } from './peer-identity';
 export { createFileIndexingMatchPolicy } from './file-indexing';
-export { createNativeTrashServices, type NativeTrashOptions } from './trash';
-export {
-  createGitReadHost,
-  GIT_READ_SELECTION_LIMITS,
-  type GitReadHost,
-  type GitReadHostCleanupReport,
-  type GitReadHostOptions,
-  type GitReadSelected,
-  type GitReadSelections,
+export type { NativeTrashOptions } from './trash';
+export type {
+  GitReadHost,
+  GitReadHostCleanupReport,
+  GitReadHostOptions,
+  GitReadSelected,
+  GitReadSelections,
 } from './git-read/host';
-export {
-  createGitWriteHost,
-  type GitWriteHost,
-  type GitWriteHostOptions,
-} from './git-write/host';
+export type { GitWriteHost, GitWriteHostOptions } from './git-write/host';
 export {
   captureWindowsClosureContext,
   createWindowsClosureWitness,
@@ -78,48 +74,33 @@ export {
 
 export {
   WINDOWS_PROCESS_FILE,
+  WindowsColdInspectionError,
   windowsPrincipalObserver,
   windowsPrincipalSid,
 } from './supervision/windows-process';
-export {
-  createSecretProtectionServices,
-  SECRET_PROTECTION_FILE,
-  type SecretProtectionOptions,
-} from './secret-protection';
-export {
-  createNativeSecretProtectionOwner,
-  type NativeSecretProtectionOwner,
-} from './secret-protection/owner';
-
-export {
-  createNativeArtifactAuthorizer,
-  nativeArtifactSnapshotRoot,
-  type PreparedNativeArtifact,
-  type NativeArtifactAuthorizer,
-  type NativeArtifactPreparationOptions,
+// Native secret-protection runtime is daemon-only and exported on the
+// `@canopy/core-platform/secret-protection/owner` subpath so it stays out of
+// the Electron main bundle. The types stay here for existing callers.
+export type { SecretProtectionOptions } from './secret-protection';
+export type { NativeSecretProtectionOwner } from './secret-protection/owner';
+export type {
+  PreparedNativeArtifact,
+  NativeArtifactAuthorizer,
+  NativeArtifactPreparationOptions,
 } from './secret-protection/authorization';
-export {
-  compiledNativeArtifactCatalog,
-  type NativeArtifactCatalog,
-} from './secret-protection/catalog';
+export type { NativeArtifactCatalog } from './secret-protection/catalog';
 export {
   createHostTrustGeneration,
   type HostLocalCapability,
   type HostTrustGeneration,
   type PreparedTrustScope,
 } from './prepared-trust';
-export {
-  observeLinuxColdProcess,
-  observeLinuxColdProcesses,
+// Cold-process observation runtime is only on the
+// `@canopy/core-platform/internal-root-cold` subpath, which keeps it out of
+// the Electron main bundle. The types stay here for existing callers.
+export type {
+  LinuxColdIO,
   LinuxColdInspectionError,
-  type LinuxColdIO,
 } from './internal-root-cold/linux';
-export {
-  WindowsColdInspectionError,
-  observeWindowsColdProcess,
-  observeWindowsColdProcesses,
-  parseWindowsColdObservation,
-} from './internal-root-cold/windows';
 export type { LinuxColdCensusOptions } from './internal-root-cold/linux-membership';
-export { createLinuxColdPathMapper } from './internal-root-cold/linux-mounts';
 export type { NativeColdProcess } from './internal-root-cold/types';

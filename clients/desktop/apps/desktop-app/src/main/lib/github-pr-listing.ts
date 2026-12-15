@@ -111,6 +111,15 @@ export function invalidatePullRequestListingCache(): void {
   pendingLookups.clear();
 }
 
+/**
+ * Drops stored listing and search results only, for heap pressure. Unlike a
+ * credential reset it keeps the generation and reads in flight.
+ */
+export function dropPullRequestListingCache(): void {
+  cache.clear();
+  searchCache.clear();
+}
+
 /** Read the credential-aware generation used to invalidate related caches. */
 export function getPullRequestListingCacheGeneration(): number {
   return cacheGeneration;

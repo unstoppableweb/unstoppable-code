@@ -1,6 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { constants } from 'node:fs';
+import {
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  stat,
+  unlink,
+} from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
 import {
   type ConfirmedFolders,
   ensureFolderChainDurable,
@@ -93,6 +102,44 @@ export async function keepDamagedAnnotationStateCopy(
   }
   await pruneDamagedCopies(statePath);
   return true;
+}
+
+/**
+ * Keeps a version 1 state file's bytes beside it (`<file>.v1-<ms>`) before
+ * the daemon's first write turns it into version 2: the file is one the owner
+ * flip didn't back up. Durable before it resolves; any failure rejects. The
+ * damaged-copy cleanup never matches the name.
+ */
+export async function keepVersionOneAnnotationStateCopy(
+  statePath: string,
+  content: Uint8Array,
+  dataRoot: string,
+  flush?: AnnotationFolderFlush,
+): Promise<void> {
+  // A retry after a failed upgrade keeps the copy it already made.
+  const folder = dirname(statePath);
+  const prefix = `${basename(statePath)}.v1-`;
+  for (const name of await readdir(folder)) {
+    if (!name.startsWith(prefix)) continue;
+    // A link is never taken for a copy, and a named pipe never blocks.
+    const kept = await readFile(join(folder, name), {
+      flag:
+        constants.O_RDONLY |
+        (constants.O_NOFOLLOW ?? 0) |
+        (constants.O_NONBLOCK ?? 0),
+    }).catch(() => undefined);
+    if (kept !== undefined && Buffer.compare(kept, content) === 0) {
+      // Its bytes were synced before its rename; its folder entry may not be.
+      await (flush ?? syncDirectory)(folder);
+      return;
+    }
+  }
+  await writeAnnotationStateText(
+    `${statePath}.v1-${Date.now()}`,
+    content,
+    dataRoot,
+    flush,
+  );
 }
 
 /** A host's folder flush: rejects when the folder's entries may not persist. */

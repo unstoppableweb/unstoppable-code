@@ -31,6 +31,7 @@ import {
   CodexIcon,
   InfoIcon,
   ExperimentIcon,
+  LinearIcon,
   FileIcon,
   Globe,
   GlobeIcon,
@@ -292,6 +293,12 @@ const ALL_NAV_ITEMS: NavItem[] = [
     icon: <BranchIcon size="sm" />,
   },
   {
+    key: 'linear',
+    label: 'Linear',
+    // A logo has no size tiers: the 16px rail glyph size.
+    icon: <LinearIcon size={16} />,
+  },
+  {
     key: 'applications',
     label: 'Applications',
     icon: <SkillIcon size="sm" />,
@@ -337,6 +344,7 @@ const NAV_GROUPS: readonly NavGroup[] = [
     label: 'Integrations',
     keys: [
       'git',
+      'linear',
       'files',
       'browser',
       'terminal',
@@ -358,11 +366,12 @@ const NAV_GROUPS: readonly NavGroup[] = [
 
 /**
  * The local groups when hosted account settings are available. The app
- * group, labeled "App" (Daniil, 2026-11-26), leads the rail; the hosted Account
- * and Organizations groups sit between it and Agents. Cloud account, GitHub and Linear moved to hosted Account
- * and Integrations, so `account` keeps only the LLM providers and joins
- * Agents as "Providers". `notifications` is omitted on purpose: hosted
- * Notifications carries its rows, and the overlay aliases requests for it.
+ * group, labeled "App" (Daniil, 2026-11-26), leads the rail; the hosted
+ * Account and Organizations groups sit between it and Agents. The cloud
+ * account moved to hosted Account, GitHub to hosted Git and Linear to its
+ * own tab, so `account` keeps only the LLM providers and joins Agents as
+ * "Providers". `notifications` is omitted on purpose: hosted Notifications
+ * carries its rows, and the overlay aliases requests for it.
  */
 const HOSTED_APP_NAV_GROUP: NavGroup = {
   id: 'personal',
@@ -393,6 +402,7 @@ const HOSTED_TRAILING_NAV_GROUPS: readonly NavGroup[] = [
     label: 'Tools',
     keys: [
       'git',
+      'linear',
       'files',
       'browser',
       'terminal',
@@ -522,7 +532,9 @@ interface RailGroup {
 /**
  * The rail: the organization the host draws, then groups by task: You,
  * Agents, Tools, App, and System last for the pages people rarely open.
- * Groups mix hosted and local rows (Connections sits with Tools). Sections
+ * Groups mix hosted and local rows: Connections (messaging apps and
+ * webhooks, the account's own) sits under You, and Git, the hosted GitHub
+ * account with this computer's Git settings, under Tools. Sections
  * left out of the rail stay addressable (deep links, App Advisor, the
  * palette) and their rows live on the tab `SETTINGS_SECTION_RAIL_TAB` names.
  */
@@ -553,6 +565,16 @@ const RAIL_GROUPS: readonly RailGroup[] = [
         label: 'Notifications',
         icon: Bell2Icon,
         fallback: 'notifications',
+      },
+      {
+        // How people reach this computer from their other apps: messaging
+        // apps and webhooks. Your account's, so under You, not Tools.
+        id: 'connections',
+        kind: 'hosted',
+        page: 'integrations',
+        label: 'Connections',
+        keywords: 'messaging apps slack telegram discord webhooks',
+        icon: Link,
       },
       {
         // Your own API keys and delegation limits for cloud chats, shown while
@@ -618,13 +640,18 @@ const RAIL_GROUPS: readonly RailGroup[] = [
     label: 'Tools',
     entries: [
       {
-        id: 'connections',
+        // The GitHub account (hosted) with this computer's Git settings
+        // under it; the local tab, with this computer's GitHub sign-in,
+        // where hosted settings aren't offered.
+        id: 'git',
         kind: 'hosted',
-        page: 'integrations',
-        label: 'Connections',
-        icon: Link,
+        page: 'git',
+        label: 'Git',
+        keywords: 'github account sign in login token branches commits',
+        icon: BranchIcon,
+        fallback: 'git',
       },
-      { id: 'git', kind: 'local', section: 'git' },
+      { id: 'linear', kind: 'local', section: 'linear' },
       { id: 'terminal', kind: 'local', section: 'terminal' },
       { id: 'files', kind: 'local', section: 'files' },
       { id: 'browser', kind: 'local', section: 'browser' },

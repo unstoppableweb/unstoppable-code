@@ -1,9 +1,27 @@
 import { COLLECTIONS_CHANNELS } from '@canopy/desktop-shared/constants/collection-channels';
 import {
   ShareOperationError,
+  ShareStageError,
   toShareOperationResult,
   withShareStage,
 } from '../sharing/share-operation-result';
+import { isRemoteBridgeSender } from '../remote-control/host/bridge-window';
+import type {
+  CatalogCollectionSharedListResult,
+  CatalogCollectionSharedWriteResult,
+} from '@canopy/protocol/canopy-core';
+import type {
+  SharedCollectionDetail,
+  SharedCollectionPublicShareInfo,
+  SharedCollectionSummary,
+} from '@canopy/protocol/collections';
+import type { PinnedShareablePluginRef } from '@canopy/protocol/plugins';
+import {
+  CollectionSharedDaemonError,
+  CollectionSharedOutageError,
+  daemonCollectionShared,
+} from '../lib/daemon-collection-shared-route';
+import { notifyDesktopInventoryChanged } from '../services/desktop-inventory-sync-signals';
 import type {
   ApplyCollectionUpdateRequest,
   DuplicateLocalCollectionRequest,
@@ -34,17 +52,24 @@ import {
   writeCollectionRemoteMetadata,
 } from './collection-store';
 import {
+  assertSharedCollectionAccess,
+  assertSharedCollectionCreate,
+  assertSharedCollectionUpdate,
   createSharedCollection,
   deleteSharedCollection,
+  fetchSharedCollectionPage,
   getCollectionPackage,
   getCollectionPackageBlob,
   getSharedCollection,
   getPublicCollectionPackage,
   getPublicCollectionPackageBlob,
   publishCollectionPublicShare,
+  readSharedCollection,
   revokeCollectionPublicShare,
   listSharedCollections,
   updateSharedCollection,
+  type SharedCollectionDetailRead,
+  type SharedCollectionPageFetch,
 } from './canopy-server-client';
 import {
   analyzeSubjectCapabilityPackage,
@@ -199,86 +224,413 @@ export async function saveCollectionForCaller(
   }
 }
 
+/*
+ * Hosted sharing (CAN-9911 T04): each call goes to core-daemon, which makes
+ * the hosted call under its own cloud account and changes the source
+ * Collection's share link in its store in the same call. Main keeps every
+ * authorization decision and runs it before the call is sent; it runs a call
+ * in process only when the daemon could not take it before anything was
+ * sent (see daemon-collection-shared-route), and then stores links through the
+ * daemon's store as before.
+ */
+
+const LINK_FAILED = 'Failed to store Collection share link.';
+const LINK_FAILED_CODE = 'core.catalog.collection.shared.linkFailed';
+const SAVED_UNREADABLE =
+  'The shared Collection was saved, but it is too large to load. Reload to see it.';
+
+/**
+ * The daemon's typed failures, as main's share classifier and callers know
+ * them; an in-process failure passes unchanged.
+ */
+function sharedError(error: unknown): unknown {
+  if (!(error instanceof CollectionSharedDaemonError)) return error;
+  const { kind, message, details } = error.payload;
+  const detail =
+    typeof details === 'object' && details !== null && !Array.isArray(details)
+      ? details
+      : undefined;
+  const text = (key: string): string | undefined => {
+    const value = detail?.[key];
+    return typeof value === 'string' ? value : undefined;
+  };
+  const status = detail?.['httpStatus'];
+  const retryAfterMs = detail?.['retryAfterMs'];
+  if (typeof status === 'number')
+    return new CanopyCloudClientError(
+      'http-error',
+      message,
+      status,
+      text('serverCode'),
+      undefined,
+      detail?.['validatedServerError'] === true,
+      typeof retryAfterMs === 'number' ? retryAfterMs : undefined,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      text('serverReason'),
+      text('requestId'),
+      text('serverOrganizationId'),
+    );
+  if (kind === 'unauthenticated')
+    return new CanopyCloudClientError('missing-api-key', message);
+  if (kind === 'capability_unavailable')
+    return new CanopyCloudClientError('unsupported-capability', message);
+  if (kind === 'permission_denied')
+    return new ShareOperationError('permission', message);
+  if (kind === 'invalid_argument')
+    return new ShareOperationError('unknown', message);
+  return new CanopyCloudClientError('network-error', message);
+}
+
+const isLinkFailure = (error: unknown): boolean =>
+  error instanceof CollectionSharedDaemonError &&
+  error.payload.code === LINK_FAILED_CODE;
+
+async function shared<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    throw sharedError(error);
+  }
+}
+
+/** A share link the daemon changed: main's subscribers re-read Collections. */
+function noteLinks(inventoryChanged: boolean): void {
+  if (inventoryChanged) notifyDesktopInventoryChanged(['collections']);
+}
+
+/**
+ * One share's detail, through the daemon when it takes the read; with
+ * `failClosed` (a window's call), a daemon outage refuses (CAN-9913 7.11be).
+ */
+const readViaDaemon =
+  (failClosed?: boolean): SharedCollectionDetailRead =>
+  (collectionId, signal) =>
+    shared(async () => {
+      const routed = await daemonCollectionShared.get(
+        { collectionId },
+        () => readSharedCollection(collectionId, signal),
+        undefined,
+        failClosed,
+      );
+      return routed.routed
+        ? (routed.result as SharedCollectionDetail)
+        : routed.result;
+    });
+
+/**
+ * A routed create/update's detail. A receipt (`detailOmitted`: the write
+ * landed, but its reply was too large to keep the Collection document) is
+ * never handed on as a detail: the share is read again, and when that read
+ * fails too, or carries no Collection document either, the write is reported
+ * landed (`finish`), not as a detail callers would hydrate from.
+ */
+async function writtenDetail(
+  result: CatalogCollectionSharedWriteResult,
+  failClosed?: boolean,
+): Promise<SharedCollectionDetail> {
+  noteLinks(result.inventoryChanged);
+  if (result.detailOmitted !== true)
+    return result.collection as unknown as SharedCollectionDetail;
+  let detail: SharedCollectionDetail;
+  try {
+    detail = await readViaDaemon(failClosed)(result.collection.id);
+  } catch {
+    throw new ShareOperationError('unknown', SAVED_UNREADABLE, 'finish');
+  }
+  const document: unknown = (detail as { collection?: unknown }).collection;
+  if (
+    typeof document !== 'object' ||
+    document === null ||
+    !Array.isArray((document as { items?: unknown }).items)
+  )
+    throw new ShareOperationError('unknown', SAVED_UNREADABLE, 'finish');
+  return detail;
+}
+
+/** One list page, through the daemon when it takes the read. */
+const pageViaDaemon =
+  (failClosed?: boolean): SharedCollectionPageFetch =>
+  (query, etag) =>
+    shared(async () => {
+      const routed = await daemonCollectionShared.list(
+        { ...query, ...(etag ? { ifNoneMatch: etag } : {}) },
+        () => fetchSharedCollectionPage(query, etag),
+        undefined,
+        failClosed,
+      );
+      if (!routed.routed) return routed.result;
+      const page = routed.result as CatalogCollectionSharedListResult;
+      if ('notModified' in page) return { status: 'not-modified' as const };
+      return {
+        status: 'fresh' as const,
+        body: {
+          collections: page.collections as unknown as SharedCollectionSummary[],
+          ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+        },
+        etag: page.etag,
+      };
+    });
+
+/**
+ * A window's share call (CAN-9913 7.11be): this computer's own windows fail
+ * closed on a daemon outage; Remote Control bridge senders keep the
+ * in-process fallback, as App Advisor's direct calls do.
+ */
+const windowCall = (event: { sender: { id: number } }): boolean =>
+  !isRemoteBridgeSender(event.sender);
+
+/**
+ * A window's create/update the daemon couldn't take before anything was sent:
+ * a retryable failure that published nothing, never the in-process write.
+ */
+function outageFailure(error: unknown): unknown {
+  const cause = error instanceof ShareStageError ? error.failureCause : error;
+  return cause instanceof CollectionSharedOutageError
+    ? new ShareOperationError('connection', cause.message, 'access')
+    : error;
+}
+
 export async function listSharedCollectionsForCaller(
   request: ListSharedCollectionsRequest,
+  failClosed?: boolean,
 ): Promise<Awaited<ReturnType<CollectionsAPI['listShared']>>> {
   await assertCollectionsSupported();
-  return listSharedCollections(request);
+  // Each policy keeps its own lane inventory, so a window's read never joins
+  // a fallback read in flight, nor the reverse.
+  return listSharedCollections(request, pageViaDaemon(failClosed), failClosed);
 }
 
 export async function getSharedCollectionForCaller(
   collectionId: string,
+  failClosed?: boolean,
 ): Promise<Awaited<ReturnType<CollectionsAPI['getShared']>>> {
   await assertCollectionsSupported();
-  return getSharedCollection(collectionId);
+  return getSharedCollection(
+    collectionId,
+    undefined,
+    readViaDaemon(failClosed),
+  );
+}
+
+/** A share write as main sends it: the request plus main's own pins. */
+type ReviewedShareWrite<T extends CreateSharedCollectionRequest> = T & {
+  pluginPins?: PinnedShareablePluginRef[];
+};
+
+/**
+ * CAN-10044 rule C1: the pins come from main's catalog for this write's own
+ * document, and replace any `pluginPins` a renderer request carried.
+ */
+async function withReviewedPins<T extends CreateSharedCollectionRequest>(
+  request: T,
+): Promise<ReviewedShareWrite<T>> {
+  const { reviewedCollectionPluginPins } =
+    await import('../plugins/workspace-template-authoring');
+  return {
+    ...request,
+    pluginPins: await reviewedCollectionPluginPins(request.rawCollection),
+  };
+}
+
+/** The write's params as the daemon takes them; nothing main-local but the source id. */
+function shareWriteParams(
+  request: ReviewedShareWrite<CreateSharedCollectionRequest>,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries({
+      sourceCollectionId: request.sourceCollectionId,
+      rawCollection: request.rawCollection,
+      customSkills: request.customSkills,
+      shareScope: request.shareScope,
+      teamId: request.teamId,
+      organizationId: request.organizationId,
+      capabilityPackage: request.capabilityPackage,
+      committedPackageUploadId: request.committedPackageUploadId,
+      pluginPins: request.pluginPins,
+    }).filter(([, value]) => value !== undefined),
+  );
+}
+
+/** Stores a share's link on its source Collection, or throws. */
+async function storeShareLink(
+  sourceCollectionId: string,
+  detail: SharedCollectionDetail,
+): Promise<void> {
+  if (
+    !(await writeCollectionRemoteMetadata(sourceCollectionId, {
+      accountId: detail.createdBy.id,
+      remoteId: detail.id,
+      contentHash: detail.contentHash,
+      shareScope: detail.shareScope,
+      sharedAt: detail.updatedAt,
+    }))
+  )
+    throw new Error(LINK_FAILED);
+}
+
+/** The in-process create: main's cloud client, links through the daemon's store. */
+async function createSharedCollectionInProcess(
+  request: ReviewedShareWrite<CreateSharedCollectionRequest>,
+): Promise<SharedCollectionDetail> {
+  const detail = await createSharedCollection(request);
+  if (request.sourceCollectionId) {
+    try {
+      await storeShareLink(request.sourceCollectionId, detail);
+    } catch {
+      await deleteSharedCollection({ collectionId: detail.id });
+      // The share was removed again, so nothing stayed published.
+      throw new ShareOperationError('unknown', LINK_FAILED);
+    }
+  }
+  return detail;
 }
 
 export function createSharedCollectionForCaller(
-  request: CreateSharedCollectionRequest,
+  unreviewed: CreateSharedCollectionRequest,
+  failClosed?: boolean,
 ): ReturnType<CollectionsAPI['createShared']> {
   return toShareOperationResult(async () => {
     await withShareStage('access', assertCollectionsSupported);
-    const detail = await createSharedCollection(request);
-    if (request.sourceCollectionId) {
-      try {
-        const persisted = await writeCollectionRemoteMetadata(
-          request.sourceCollectionId,
-          {
-            accountId: detail.createdBy.id,
-            remoteId: detail.id,
-            contentHash: detail.contentHash,
-            shareScope: detail.shareScope,
-            sharedAt: detail.updatedAt,
-          },
-        );
-        if (!persisted) {
-          throw new Error('Failed to store Collection share link.');
-        }
-      } catch {
-        await deleteSharedCollection({ collectionId: detail.id });
-        // The share was removed again, so nothing stayed published.
-        throw new ShareOperationError(
-          'unknown',
-          'Failed to store Collection share link.',
-        );
-      }
+    const request = await withReviewedPins(unreviewed);
+    try {
+      const routed = await daemonCollectionShared.create(
+        shareWriteParams(request),
+        () => createSharedCollectionInProcess(request),
+        () =>
+          withShareStage('access', () =>
+            assertSharedCollectionCreate(request, readViaDaemon(failClosed)),
+          ),
+        failClosed,
+      );
+      if (!routed.routed) return routed.result;
+      return await writtenDetail(
+        routed.result as CatalogCollectionSharedWriteResult,
+        failClosed,
+      );
+    } catch (error) {
+      // The daemon removed the share again, so nothing stayed published.
+      if (isLinkFailure(error))
+        throw new ShareOperationError('unknown', LINK_FAILED);
+      throw outageFailure(sharedError(error));
     }
-    return detail;
   });
 }
 
+async function updateSharedCollectionInProcess(
+  request: ReviewedShareWrite<UpdateSharedCollectionRequest>,
+): Promise<SharedCollectionDetail> {
+  const detail = await updateSharedCollection(request);
+  const { sourceCollectionId } = request;
+  if (sourceCollectionId) {
+    // The update has landed; only storing its local link can fail here.
+    await withShareStage('finish', () =>
+      storeShareLink(sourceCollectionId, detail),
+    );
+  }
+  return detail;
+}
+
 export function updateSharedCollectionForCaller(
-  request: UpdateSharedCollectionRequest,
+  unreviewed: UpdateSharedCollectionRequest,
+  failClosed?: boolean,
 ): ReturnType<CollectionsAPI['updateShared']> {
   return toShareOperationResult(async () => {
     await withShareStage('access', assertCollectionsSupported);
-    const detail = await updateSharedCollection(request);
-    const { sourceCollectionId } = request;
-    if (sourceCollectionId) {
-      // The update has landed; only storing its local link can fail here.
-      await withShareStage('finish', async () => {
-        const stored = await writeCollectionRemoteMetadata(sourceCollectionId, {
-          accountId: detail.createdBy.id,
-          remoteId: detail.id,
-          contentHash: detail.contentHash,
-          shareScope: detail.shareScope,
-          sharedAt: detail.updatedAt,
-        });
-        if (!stored) {
-          throw new Error('Failed to store Collection share link.');
-        }
-      });
+    const request = await withReviewedPins(unreviewed);
+    try {
+      const routed = await daemonCollectionShared.update(
+        {
+          ...shareWriteParams(request),
+          collectionId: request.collectionId,
+          ...(request.expectedContentHash
+            ? { expectedContentHash: request.expectedContentHash }
+            : {}),
+        },
+        () => updateSharedCollectionInProcess(request),
+        () =>
+          withShareStage('access', () =>
+            assertSharedCollectionUpdate(request, readViaDaemon(failClosed)),
+          ),
+        failClosed,
+      );
+      if (!routed.routed) return routed.result;
+      return await writtenDetail(
+        routed.result as CatalogCollectionSharedWriteResult,
+        failClosed,
+      );
+    } catch (error) {
+      // The update has landed; only storing its local link failed.
+      if (isLinkFailure(error))
+        throw new ShareStageError('finish', new Error(LINK_FAILED));
+      throw outageFailure(sharedError(error));
     }
-    return detail;
   });
 }
 
 export async function deleteSharedCollectionForCaller(
   request: DeleteSharedCollectionRequest,
+  failClosed?: boolean,
 ): Promise<Awaited<ReturnType<CollectionsAPI['deleteShared']>>> {
   await assertCollectionsSupported();
-  await deleteSharedCollection(request);
-  await clearCollectionRemoteMetadataByRemoteId(request.collectionId);
+  const routed = await shared(() =>
+    daemonCollectionShared.delete(
+      { collectionId: request.collectionId },
+      async () => {
+        await deleteSharedCollection(request);
+        await clearCollectionRemoteMetadataByRemoteId(request.collectionId);
+      },
+      () =>
+        assertSharedCollectionAccess(
+          request.collectionId,
+          readViaDaemon(failClosed),
+        ),
+      failClosed,
+    ),
+  );
+  if (routed.routed)
+    noteLinks(
+      (routed.result as { inventoryChanged: boolean }).inventoryChanged,
+    );
+}
+
+export async function publishCollectionPublicShareForCaller(
+  collectionId: string,
+  failClosed?: boolean,
+): Promise<SharedCollectionPublicShareInfo> {
+  await assertCollectionsSupported();
+  const routed = await shared(() =>
+    daemonCollectionShared.publishToPublic(
+      { collectionId },
+      () => publishCollectionPublicShare(collectionId),
+      () =>
+        assertSharedCollectionAccess(collectionId, readViaDaemon(failClosed)),
+      failClosed,
+    ),
+  );
+  return routed.routed
+    ? (routed.result as { publicShare: SharedCollectionPublicShareInfo })
+        .publicShare
+    : routed.result;
+}
+
+export async function revokeCollectionPublicShareForCaller(
+  collectionId: string,
+  failClosed?: boolean,
+): Promise<void> {
+  await assertCollectionsSupported();
+  await shared(() =>
+    daemonCollectionShared.revokePublic(
+      { collectionId },
+      () => revokeCollectionPublicShare(collectionId),
+      () =>
+        assertSharedCollectionAccess(collectionId, readViaDaemon(failClosed)),
+      failClosed,
+    ),
+  );
 }
 
 /** Why a guarded install stopped before it wrote anything it keeps (CAN-4170 PR 4d). */
@@ -719,48 +1071,44 @@ export function registerCollectionHandlers(): void {
 
   registerIpcHandler(
     COLLECTIONS_CHANNELS.SHARED_LIST,
-    (_event, request: ListSharedCollectionsRequest) =>
-      listSharedCollectionsForCaller(request),
+    (event, request: ListSharedCollectionsRequest) =>
+      listSharedCollectionsForCaller(request, windowCall(event)),
   );
 
   registerIpcHandler(
     COLLECTIONS_CHANNELS.SHARED_GET,
-    (_event, collectionId: string) =>
-      getSharedCollectionForCaller(collectionId),
+    (event, collectionId: string) =>
+      getSharedCollectionForCaller(collectionId, windowCall(event)),
   );
 
   registerIpcHandler(
     COLLECTIONS_CHANNELS.SHARED_CREATE,
-    (_event, request: CreateSharedCollectionRequest) =>
-      createSharedCollectionForCaller(request),
+    (event, request: CreateSharedCollectionRequest) =>
+      createSharedCollectionForCaller(request, windowCall(event)),
   );
 
   registerIpcHandler(
     COLLECTIONS_CHANNELS.SHARED_UPDATE,
-    (_event, request: UpdateSharedCollectionRequest) =>
-      updateSharedCollectionForCaller(request),
+    (event, request: UpdateSharedCollectionRequest) =>
+      updateSharedCollectionForCaller(request, windowCall(event)),
   );
 
   registerIpcHandler(
     COLLECTIONS_CHANNELS.SHARED_DELETE,
-    (_event, request: DeleteSharedCollectionRequest) =>
-      deleteSharedCollectionForCaller(request),
+    (event, request: DeleteSharedCollectionRequest) =>
+      deleteSharedCollectionForCaller(request, windowCall(event)),
   );
 
   registerIpcHandler(
     COLLECTIONS_CHANNELS.SHARED_PUBLIC_PUBLISH,
-    async (_event, collectionId: string) => {
-      await assertCollectionsSupported();
-      return publishCollectionPublicShare(collectionId);
-    },
+    (event, collectionId: string) =>
+      publishCollectionPublicShareForCaller(collectionId, windowCall(event)),
   );
 
   registerIpcHandler(
     COLLECTIONS_CHANNELS.SHARED_PUBLIC_REVOKE,
-    async (_event, collectionId: string) => {
-      await assertCollectionsSupported();
-      await revokeCollectionPublicShare(collectionId);
-    },
+    (event, collectionId: string) =>
+      revokeCollectionPublicShareForCaller(collectionId, windowCall(event)),
   );
 
   registerIpcHandler(

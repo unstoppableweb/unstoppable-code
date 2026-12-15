@@ -1,3 +1,4 @@
+import { installIntoChatSlot } from '../install-slot';
 import {
   chatStorageDirectorySyncState,
   type ChatStorageDirectorySync,
@@ -28,16 +29,13 @@ export class ChatStorageDirectorySyncConflictError extends Error {
   }
 }
 
-/** Installs the host's flush once; installing the same function again is a no-op. */
+/** Installs the host's flush once, as `installIntoChatSlot` does; returns its uninstall handle. */
 export function installChatStorageDirectorySync(
   sync: ChatStorageDirectorySync,
-): void {
-  const installed = chatStorageDirectorySyncState.installed;
-  if (installed === undefined) {
-    chatStorageDirectorySyncState.installed = sync;
-    return;
-  }
-  if (installed !== sync) throw new ChatStorageDirectorySyncConflictError();
+): () => void {
+  return installIntoChatSlot(chatStorageDirectorySyncState, sync, {
+    conflict: () => new ChatStorageDirectorySyncConflictError(),
+  });
 }
 
 export async function fsyncDirectory(directoryPath: string): Promise<void> {

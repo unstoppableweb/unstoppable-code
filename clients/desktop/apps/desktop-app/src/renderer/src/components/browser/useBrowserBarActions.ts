@@ -6,11 +6,12 @@ import {
   type KeyboardEvent,
   type RefObject,
 } from 'react';
-import {
-  SHARED_CONTAINER_VIEWER_PROJECT_ID,
-  type BrowserSessionSnapshot,
-  type BrowserThemeMode,
+import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
+import type {
+  BrowserSessionSnapshot,
+  BrowserThemeMode,
 } from '@canopy/desktop-shared/types';
+import { toAppError } from '@canopy/protocol/app-errors';
 import {
   pendingBrowserNavigationUrl,
   selectActiveSearchEngine,
@@ -26,6 +27,10 @@ import {
   consumePendingBrowserUrlFocus,
   subscribeBrowserUrlFocus,
 } from '@/lib/browserUrlFocus';
+import {
+  inlineFailureWithMainSentence,
+  type InlineFailure,
+} from '@/lib/inline-app-error';
 
 export interface BrowserBarActions {
   readonly urlDraft: string;
@@ -46,9 +51,13 @@ export interface BrowserBarActions {
   readonly openExternally: () => void;
   /**
    * `file:` pages open in the default web browser through the session-bound
-   * main path; blank tabs and the shared-container viewer scope stay disabled.
+   * main path; blank tabs stay disabled.
    */
   readonly canOpenExternally: boolean;
+  /** Why the current local page's latest external open failed, if it did. */
+  readonly externalOpenFailure: InlineFailure | null;
+  /** Clears {@link externalOpenFailure}. */
+  readonly dismissExternalOpenFailure: () => void;
   readonly isLoading: boolean;
 }
 
@@ -73,12 +82,41 @@ export function useBrowserBarActions(
   const [urlDraft, setUrlDraft] = useState(snapshot.url);
   const [urlError, setUrlError] = useState<string | null>(null);
   const urlInputRef = useRef<HTMLInputElement | null>(null);
+  const [externalOpenFailure, setExternalOpenFailure] =
+    useState<InlineFailure | null>(null);
+  // Bumped by each external open, navigation, reload, browser or runtime
+  // change and unmount, so a rejection that arrives after any of them is
+  // dropped.
+  const externalOpenAttemptRef = useRef(0);
+  const runtimeGeneration = snapshot.profile?.runtimeGeneration;
+  const documentLoading = snapshot.loading;
 
   // Keep the input in sync with committed navigation (back/forward/redirects).
   useEffect(() => {
     setUrlDraft(snapshot.url);
     setUrlError(null);
+    externalOpenAttemptRef.current += 1;
+    setExternalOpenFailure(null);
   }, [snapshot.url]);
+
+  // A reused bar can switch browsers, and a profile switch replaces the
+  // runtime under the same tab and URL; a closed bar must not take a late
+  // result either.
+  useEffect(() => {
+    externalOpenAttemptRef.current += 1;
+    setExternalOpenFailure(null);
+    return (): void => {
+      externalOpenAttemptRef.current += 1;
+    };
+  }, [browserId, runtimeGeneration]);
+
+  // Main marks every new document load as loading, a same-URL reload
+  // included; title and favicon updates leave it unchanged.
+  useEffect(() => {
+    if (!documentLoading) return;
+    externalOpenAttemptRef.current += 1;
+    setExternalOpenFailure(null);
+  }, [documentLoading]);
 
   // Address-bar focus requests (ECW-7984): ⌘/Ctrl+T creates a browser tab
   // whose bar should come up focused, and ⌘/Ctrl+L focuses the active tab's
@@ -130,6 +168,10 @@ export function useBrowserBarActions(
       return;
     }
     setUrlError(null);
+    // A submit replaces the document, even for the same URL and before main
+    // reports the load.
+    externalOpenAttemptRef.current += 1;
+    setExternalOpenFailure(null);
     const url = verdict.url;
     void (async (): Promise<void> => {
       const store = useBrowserStore.getState();
@@ -186,6 +228,9 @@ export function useBrowserBarActions(
 
   const refresh = useCallback((): void => {
     setUrlError(null);
+    // Reload replaces the document, even before main reports the load.
+    externalOpenAttemptRef.current += 1;
+    setExternalOpenFailure(null);
     void (async (): Promise<void> => {
       await useBrowserStore
         .getState()
@@ -269,21 +314,42 @@ export function useBrowserBarActions(
   const hasUrl = snapshot.url.length > 0;
   // `file:` pages open in the default web browser: main checks that the URL is
   // this tab's current page and never hands it to the file type's handler.
-  // The shared-container viewer scope is read-only and stays in the app.
-  const canOpenExternally =
-    hasUrl &&
-    !(
-      isFileBrowserUrl(snapshot.url) &&
-      projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID
-    );
+  const canOpenExternally = hasUrl;
 
   const openExternally = useCallback((): void => {
-    if (canOpenExternally) {
-      void window.api.browser
-        .openExternal({ url: snapshot.url, browserId })
-        .catch(() => undefined);
-    }
+    if (!canOpenExternally) return;
+    externalOpenAttemptRef.current += 1;
+    const attempt = externalOpenAttemptRef.current;
+    const url = snapshot.url;
+    setExternalOpenFailure(null);
+    void window.api.browser
+      .openExternal({ url, browserId })
+      .catch((caught: unknown) => {
+        // HTTP(S) failures keep showing nothing (CAN-9156 scope), and a newer
+        // attempt, navigation or browser change makes this one obsolete. Main
+        // already recorded every rejection.
+        if (
+          !isFileBrowserUrl(url) ||
+          attempt !== externalOpenAttemptRef.current
+        )
+          return;
+        const appError = toAppError(resolveClientAppError(caught));
+        if (appError)
+          setExternalOpenFailure(
+            inlineFailureWithMainSentence(
+              appError,
+              // Only for a local file: page failing to open from the
+              // built-in browser: "this page" is the one in this tab, and
+              // "your web browser" is the default one it was handed to.
+              "Couldn't open this page in your web browser.",
+            ),
+          );
+      });
   }, [browserId, canOpenExternally, snapshot.url]);
+
+  const dismissExternalOpenFailure = useCallback((): void => {
+    setExternalOpenFailure(null);
+  }, []);
 
   return {
     urlDraft,
@@ -302,6 +368,8 @@ export function useBrowserBarActions(
     screenshot,
     openExternally,
     canOpenExternally,
+    externalOpenFailure,
+    dismissExternalOpenFailure,
     isLoading: snapshot.loading === true,
   };
 }

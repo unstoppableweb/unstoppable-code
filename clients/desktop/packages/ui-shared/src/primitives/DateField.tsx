@@ -280,12 +280,8 @@ function MonthCalendar({
               }}
               onClick={() => onPick(day)}
             >
-              {/* Today reads in the accent ink until it is the chosen day. */}
-              {isToday && !isSelected ? (
-                <span className="fg-accent">{index + 1}</span>
-              ) : (
-                index + 1
-              )}
+              {/* Not chosen, today takes the ghost `aria-current` fill. */}
+              {index + 1}
             </Button>
           );
         })}

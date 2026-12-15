@@ -42,6 +42,7 @@ import {
   getLayout,
   seedPanelWorktree,
   spawnPanelTerminal,
+  splitViaApi,
 } from './panelHarness.mjs';
 
 /** All panel ids present anywhere in the main worktree layout. */
@@ -92,6 +93,21 @@ function normalizeTerminalText(text) {
   return text.replace(/\s+/g, '');
 }
 
+async function restoreMainOverrides(electronApp, key) {
+  try {
+    await electronApp.evaluate((_electron, restoreKey) => {
+      const registry = globalThis.__canopyPanelsPullOutRestores;
+      const restore = registry?.[restoreKey];
+      if (typeof restore === 'function') {
+        delete registry[restoreKey];
+        restore();
+      }
+    }, key);
+  } catch {
+    // Electron may already be closing or exited after a test failure.
+  }
+}
+
 test('history recovery exposes saved sessions without reloading or reopening closed tabs', async () => {
   test.setTimeout(120_000);
   const { electronApp, userDataDir, window } = await seedPanelWorktree();
@@ -108,17 +124,40 @@ test('history recovery exposes saved sessions without reloading or reopening clo
     await electronApp.evaluate(({ ipcMain }, worktreeId) => {
       const loadChannel = 'terminal:load-worktree-state';
       const attachChannel = 'terminal:attach';
-      const load = ipcMain._invokeHandlers.get(loadChannel);
-      const attach = ipcMain._invokeHandlers.get(attachChannel);
-      if (typeof load !== 'function' || typeof attach !== 'function')
-        throw new Error('Expected the terminal history handlers');
+      const b2Override = globalThis.__CANOPY_E2E_B2_OVERRIDE__;
+      const useB2 =
+        b2Override && typeof b2Override.overrideInvoke === 'function';
+      const restores = [];
+      const overrideInvoke = (channel, wrapper) => {
+        if (useB2) {
+          return b2Override.overrideInvoke(channel, wrapper);
+        }
+        const original = ipcMain._invokeHandlers?.get(channel);
+        if (typeof original !== 'function') {
+          throw new Error('Expected the terminal history handlers');
+        }
+        const wrapped = (event, ...args) => wrapper(original, event, ...args);
+        ipcMain.removeHandler(channel);
+        ipcMain.handle(channel, wrapped);
+        const installed = ipcMain._invokeHandlers?.get(channel);
+        let restored = false;
+        return () => {
+          if (restored) return;
+          restored = true;
+          if (ipcMain._invokeHandlers?.get(channel) === installed) {
+            ipcMain.removeHandler(channel);
+            ipcMain.handle(channel, original);
+          }
+        };
+      };
+      const registry = (globalThis.__canopyPanelsPullOutRestores ??= {});
+      registry.historyRecovery?.();
       const fixture = {
         available: false,
         ids: ['recovered-first', 'recovered-second'],
         unavailableLoads: 0,
         recoveredLoads: 0,
       };
-      globalThis.__terminalHistoryRecovery = fixture;
       const session = (id) => ({
         id,
         projectId: 'demo-ts-pnpm-vite',
@@ -129,55 +168,80 @@ test('history recovery exposes saved sessions without reloading or reopening clo
         createdAt: 1,
         title: id,
       });
-      ipcMain.removeHandler(loadChannel);
-      ipcMain.handle(loadChannel, async (event, request) => {
-        const original = await load(event, request);
-        if (
-          request.projectId !== 'demo-ts-pnpm-vite' ||
-          request.worktreeId !== worktreeId
-        )
-          return original;
-        const history = fixture.available
-          ? { status: 'available' }
-          : { status: 'unavailable', reason: 'background_service' };
-        if (request.historyStatusOnly)
-          return { ...original, history, historyRefreshSupported: true };
-        if (!fixture.available) {
-          fixture.unavailableLoads += 1;
-          return { ...original, history };
-        }
-        fixture.recoveredLoads += 1;
-        return {
-          ...original,
-          history,
-          groups: fixture.ids.map((id) => ({
-            id: `legacy-${id}`,
-            terminalIds: [id],
-            focusedTerminalId: id,
-            splitSizes: [1],
-          })),
-          terminals: fixture.ids.map((id) => ({
-            session: session(id),
-            scrollbackLines: [`saved-${id}`],
-            exitCode: 0,
-            signal: null,
-          })),
-          liveTerminalIds: [],
-        };
-      });
-      ipcMain.removeHandler(attachChannel);
-      ipcMain.handle(attachChannel, (event, request) => {
-        if (!fixture.ids.includes(request.terminalId))
-          return attach(event, request);
-        const replay = new TextEncoder().encode(
-          `saved-${request.terminalId}\r\n`,
+      try {
+        restores.push(
+          overrideInvoke(loadChannel, async (forward, event, request) => {
+            const original = await forward(event, request);
+            if (
+              request.projectId !== 'demo-ts-pnpm-vite' ||
+              request.worktreeId !== worktreeId
+            )
+              return original;
+            const history = fixture.available
+              ? { status: 'available' }
+              : { status: 'unavailable', reason: 'background_service' };
+            if (request.historyStatusOnly)
+              return { ...original, history, historyRefreshSupported: true };
+            if (!fixture.available) {
+              fixture.unavailableLoads += 1;
+              return { ...original, history };
+            }
+            fixture.recoveredLoads += 1;
+            return {
+              ...original,
+              history,
+              groups: fixture.ids.map((id) => ({
+                id: `legacy-${id}`,
+                terminalIds: [id],
+                focusedTerminalId: id,
+                splitSizes: [1],
+              })),
+              terminals: fixture.ids.map((id) => ({
+                session: session(id),
+                scrollbackLines: [`saved-${id}`],
+                exitCode: 0,
+                signal: null,
+              })),
+              liveTerminalIds: [],
+            };
+          }),
         );
-        return {
-          session: session(request.terminalId),
-          replay,
-          seq: replay.length,
-        };
-      });
+        restores.push(
+          overrideInvoke(attachChannel, (forward, event, request) => {
+            if (!fixture.ids.includes(request.terminalId))
+              return forward(event, request);
+            const replay = new TextEncoder().encode(
+              `saved-${request.terminalId}\r\n`,
+            );
+            return {
+              session: session(request.terminalId),
+              replay,
+              seq: replay.length,
+            };
+          }),
+        );
+      } catch (error) {
+        for (const restore of restores.reverse()) {
+          try {
+            restore();
+          } catch {
+            // Best-effort rollback on partial install failure.
+          }
+        }
+        throw error;
+      }
+      globalThis.__terminalHistoryRecovery = fixture;
+      let restoredAll = false;
+      registry.historyRecovery = () => {
+        if (restoredAll) return;
+        restoredAll = true;
+        for (const restore of [...restores].reverse()) {
+          restore();
+        }
+        if (globalThis.__terminalHistoryRecovery === fixture) {
+          delete globalThis.__terminalHistoryRecovery;
+        }
+      };
     }, worktreeId);
     // Passive expansion must leave the empty placeholder empty, not spawn.
     await window.evaluate(() => {
@@ -286,6 +350,7 @@ test('history recovery exposes saved sessions without reloading or reopening clo
       )
       .toContain('saved-recovered-third');
   } finally {
+    await restoreMainOverrides(electronApp, 'historyRecovery');
     await closeCanopy(electronApp, userDataDir);
   }
 });
@@ -309,12 +374,35 @@ test('history recovery repaints a shown terminal in place (CAN-8024)', async () 
     await electronApp.evaluate(({ ipcMain }, worktreeId) => {
       const loadChannel = 'terminal:load-worktree-state';
       const attachChannel = 'terminal:attach';
-      const load = ipcMain._invokeHandlers.get(loadChannel);
-      const attach = ipcMain._invokeHandlers.get(attachChannel);
-      if (typeof load !== 'function' || typeof attach !== 'function')
-        throw new Error('Expected the terminal history handlers');
+      const b2Override = globalThis.__CANOPY_E2E_B2_OVERRIDE__;
+      const useB2 =
+        b2Override && typeof b2Override.overrideInvoke === 'function';
+      const restores = [];
+      const overrideInvoke = (channel, wrapper) => {
+        if (useB2) {
+          return b2Override.overrideInvoke(channel, wrapper);
+        }
+        const original = ipcMain._invokeHandlers?.get(channel);
+        if (typeof original !== 'function') {
+          throw new Error('Expected the terminal history handlers');
+        }
+        const wrapped = (event, ...args) => wrapper(original, event, ...args);
+        ipcMain.removeHandler(channel);
+        ipcMain.handle(channel, wrapped);
+        const installed = ipcMain._invokeHandlers?.get(channel);
+        let restored = false;
+        return () => {
+          if (restored) return;
+          restored = true;
+          if (ipcMain._invokeHandlers?.get(channel) === installed) {
+            ipcMain.removeHandler(channel);
+            ipcMain.handle(channel, original);
+          }
+        };
+      };
+      const registry = (globalThis.__canopyPanelsPullOutRestores ??= {});
+      registry.historyRepaint?.();
       const fixture = { phase: 'down', confirmations: 0, attaches: [] };
-      globalThis.__terminalHistoryRepaint = fixture;
       const id = 'repainted';
       const session = {
         id,
@@ -331,68 +419,93 @@ test('history recovery repaints a shown terminal in place (CAN-8024)', async () 
         status: 'unavailable',
         reason: 'background_service',
       };
-      ipcMain.removeHandler(loadChannel);
-      ipcMain.handle(loadChannel, async (event, request) => {
-        const original = await load(event, request);
-        if (
-          request.projectId !== 'demo-ts-pnpm-vite' ||
-          request.worktreeId !== worktreeId
-        )
-          return original;
-        if (request.historyStatusOnly)
-          return {
-            ...original,
-            history: fixture.phase === 'down' ? UNAVAILABLE : AVAILABLE,
-            historyRefreshSupported: true,
-          };
-        const history = fixture.phase === 'up' ? AVAILABLE : UNAVAILABLE;
-        if (request.historyConfirmationOnly) {
-          fixture.confirmations += 1;
-          return { ...original, history, historyRefreshSupported: true };
-        }
-        return {
-          ...original,
-          history,
-          historyRefreshSupported: true,
-          groups: [
-            {
-              id: `legacy-${id}`,
-              terminalIds: [id],
-              focusedTerminalId: id,
-              splitSizes: [1],
-            },
-          ],
-          terminals: [
-            {
-              session,
-              scrollbackLines:
-                fixture.phase === 'up'
-                  ? ['saved-history-line', 'held-tail-line']
-                  : ['held-tail-line'],
-              exitCode: 0,
-              signal: null,
-            },
-          ],
-          liveTerminalIds: [],
-        };
-      });
-      ipcMain.removeHandler(attachChannel);
-      ipcMain.handle(attachChannel, (event, request) => {
-        if (request.terminalId !== id) return attach(event, request);
-        const up = fixture.phase === 'up';
-        fixture.attaches.push(up ? 'available' : 'unavailable');
-        const replay = new TextEncoder().encode(
-          up
-            ? 'saved-history-line\r\nheld-tail-line\r\n'
-            : 'held-tail-line\r\n',
+      try {
+        restores.push(
+          overrideInvoke(loadChannel, async (forward, event, request) => {
+            const original = await forward(event, request);
+            if (
+              request.projectId !== 'demo-ts-pnpm-vite' ||
+              request.worktreeId !== worktreeId
+            )
+              return original;
+            if (request.historyStatusOnly)
+              return {
+                ...original,
+                history: fixture.phase === 'down' ? UNAVAILABLE : AVAILABLE,
+                historyRefreshSupported: true,
+              };
+            const history = fixture.phase === 'up' ? AVAILABLE : UNAVAILABLE;
+            if (request.historyConfirmationOnly) {
+              fixture.confirmations += 1;
+              return { ...original, history, historyRefreshSupported: true };
+            }
+            return {
+              ...original,
+              history,
+              historyRefreshSupported: true,
+              groups: [
+                {
+                  id: `legacy-${id}`,
+                  terminalIds: [id],
+                  focusedTerminalId: id,
+                  splitSizes: [1],
+                },
+              ],
+              terminals: [
+                {
+                  session,
+                  scrollbackLines:
+                    fixture.phase === 'up'
+                      ? ['saved-history-line', 'held-tail-line']
+                      : ['held-tail-line'],
+                  exitCode: 0,
+                  signal: null,
+                },
+              ],
+              liveTerminalIds: [],
+            };
+          }),
         );
-        return {
-          session,
-          replay,
-          seq: replay.length,
-          history: up ? AVAILABLE : UNAVAILABLE,
-        };
-      });
+        restores.push(
+          overrideInvoke(attachChannel, (forward, event, request) => {
+            if (request.terminalId !== id) return forward(event, request);
+            const up = fixture.phase === 'up';
+            fixture.attaches.push(up ? 'available' : 'unavailable');
+            const replay = new TextEncoder().encode(
+              up
+                ? 'saved-history-line\r\nheld-tail-line\r\n'
+                : 'held-tail-line\r\n',
+            );
+            return {
+              session,
+              replay,
+              seq: replay.length,
+              history: up ? AVAILABLE : UNAVAILABLE,
+            };
+          }),
+        );
+      } catch (error) {
+        for (const restore of restores.reverse()) {
+          try {
+            restore();
+          } catch {
+            // Best-effort rollback on partial install failure.
+          }
+        }
+        throw error;
+      }
+      globalThis.__terminalHistoryRepaint = fixture;
+      let restoredAll = false;
+      registry.historyRepaint = () => {
+        if (restoredAll) return;
+        restoredAll = true;
+        for (const restore of [...restores].reverse()) {
+          restore();
+        }
+        if (globalThis.__terminalHistoryRepaint === fixture) {
+          delete globalThis.__terminalHistoryRepaint;
+        }
+      };
     }, worktreeId);
     await window.evaluate(() => {
       window.__canopyPanelTestApi.collapseGroup('group-terminal', false);
@@ -446,6 +559,7 @@ test('history recovery repaints a shown terminal in place (CAN-8024)', async () 
       ),
     ).toContain('available');
   } finally {
+    await restoreMainOverrides(electronApp, 'historyRepaint');
     await closeCanopy(electronApp, userDataDir);
   }
 });
@@ -467,19 +581,38 @@ test('history recovery repaints a live shell restored without its history (CAN-8
       'demo-ts-pnpm-vite',
       'demo-main',
     );
-    await electronApp.evaluate(({ ipcMain }, worktreeId) => {
+    await electronApp.evaluate(({ ipcMain, webContents }, worktreeId) => {
       const loadChannel = 'terminal:load-worktree-state';
       const spawnChannel = 'terminal:spawn';
       const attachChannel = 'terminal:attach';
-      const load = ipcMain._invokeHandlers.get(loadChannel);
-      const spawn = ipcMain._invokeHandlers.get(spawnChannel);
-      const attach = ipcMain._invokeHandlers.get(attachChannel);
-      if (
-        typeof load !== 'function' ||
-        typeof spawn !== 'function' ||
-        typeof attach !== 'function'
-      )
-        throw new Error('Expected the terminal history handlers');
+      const b2Override = globalThis.__CANOPY_E2E_B2_OVERRIDE__;
+      const useB2 =
+        b2Override && typeof b2Override.overrideInvoke === 'function';
+      const restores = [];
+      const overrideInvoke = (channel, wrapper) => {
+        if (useB2) {
+          return b2Override.overrideInvoke(channel, wrapper);
+        }
+        const original = ipcMain._invokeHandlers?.get(channel);
+        if (typeof original !== 'function') {
+          throw new Error('Expected the terminal history handlers');
+        }
+        const wrapped = (event, ...args) => wrapper(original, event, ...args);
+        ipcMain.removeHandler(channel);
+        ipcMain.handle(channel, wrapped);
+        const installed = ipcMain._invokeHandlers?.get(channel);
+        let restored = false;
+        return () => {
+          if (restored) return;
+          restored = true;
+          if (ipcMain._invokeHandlers?.get(channel) === installed) {
+            ipcMain.removeHandler(channel);
+            ipcMain.handle(channel, original);
+          }
+        };
+      };
+      const registry = (globalThis.__canopyPanelsPullOutRestores ??= {});
+      registry.liveRepaint?.();
       const fixture = {
         available: false,
         shellId: null,
@@ -487,7 +620,6 @@ test('history recovery repaints a live shell restored without its history (CAN-8
         unavailableLoads: 0,
         attaches: [],
       };
-      globalThis.__terminalLiveRepaint = fixture;
       const inScope = (request) =>
         request.projectId === 'demo-ts-pnpm-vite' &&
         request.worktreeId === worktreeId;
@@ -496,46 +628,82 @@ test('history recovery repaints a live shell restored without its history (CAN-8
         status: 'unavailable',
         reason: 'background_service',
       };
-      ipcMain.removeHandler(loadChannel);
-      ipcMain.handle(loadChannel, async (event, request) => {
-        const original = await load(event, request);
-        if (!inScope(request)) return original;
-        const history = fixture.available ? AVAILABLE : UNAVAILABLE;
-        if (request.historyStatusOnly)
-          return { ...original, history, historyRefreshSupported: true };
-        if (!fixture.available) fixture.unavailableLoads += 1;
-        return { ...original, history };
-      });
-      ipcMain.removeHandler(spawnChannel);
-      ipcMain.handle(spawnChannel, async (event, request) => {
-        const first = inScope(request) && fixture.shellId === null;
-        // Not a window's own call, so main keeps the shell in process.
-        const session = await spawn(
-          first ? { sender: { id: -1 } } : event,
-          request,
+      try {
+        restores.push(
+          overrideInvoke(loadChannel, async (forward, event, request) => {
+            const original = await forward(event, request);
+            if (!inScope(request)) return original;
+            const history = fixture.available ? AVAILABLE : UNAVAILABLE;
+            if (request.historyStatusOnly)
+              return { ...original, history, historyRefreshSupported: true };
+            if (!fixture.available) fixture.unavailableLoads += 1;
+            return { ...original, history };
+          }),
         );
-        if (first) fixture.shellId = session.id;
-        return session;
-      });
-      ipcMain.removeHandler(attachChannel);
-      ipcMain.handle(attachChannel, async (event, request) => {
-        const reply = await attach(event, request);
-        if (request.terminalId !== fixture.shellId) return reply;
-        // Main's own window of an in-process shell is never empty.
-        if (reply.seq > 0 && reply.replay.length === 0)
-          throw new Error('Expected an in-process shell');
-        if (!fixture.available || fixture.laggingReplies > 0) {
-          if (fixture.available) fixture.laggingReplies -= 1;
-          fixture.attaches.push(fixture.available ? 'lagging' : 'unavailable');
-          return { ...reply, history: UNAVAILABLE };
+        restores.push(
+          overrideInvoke(spawnChannel, async (forward, event, request) => {
+            const first = inScope(request) && fixture.shellId === null;
+            // Not a window's own call, so main keeps the shell in process.
+            // Use a synthetic positive safe integer wcId not owned by any live
+            // WebContents so B2's frame validator (`wcId >= 1`) accepts the
+            // forwarded invoke while `routeContext(event)` still sees a
+            // non-localWindow sender.
+            const nonWindowId =
+              webContents
+                .getAllWebContents()
+                .reduce((max, wc) => Math.max(max, wc.id), 999_998) + 1;
+            const session = await forward(
+              first ? { sender: { id: nonWindowId } } : event,
+              request,
+            );
+            if (first) fixture.shellId = session.id;
+            return session;
+          }),
+        );
+        restores.push(
+          overrideInvoke(attachChannel, async (forward, event, request) => {
+            const reply = await forward(event, request);
+            if (request.terminalId !== fixture.shellId) return reply;
+            // Main's own window of an in-process shell is never empty.
+            if (reply.seq > 0 && reply.replay.length === 0)
+              throw new Error('Expected an in-process shell');
+            if (!fixture.available || fixture.laggingReplies > 0) {
+              if (fixture.available) fixture.laggingReplies -= 1;
+              fixture.attaches.push(
+                fixture.available ? 'lagging' : 'unavailable',
+              );
+              return { ...reply, history: UNAVAILABLE };
+            }
+            fixture.attaches.push('available');
+            const history = new TextEncoder().encode('saved-history-line\r\n');
+            const replay = new Uint8Array(history.length + reply.replay.length);
+            replay.set(history);
+            replay.set(reply.replay, history.length);
+            return { ...reply, replay, history: AVAILABLE };
+          }),
+        );
+      } catch (error) {
+        for (const restore of restores.reverse()) {
+          try {
+            restore();
+          } catch {
+            // Best-effort rollback on partial install failure.
+          }
         }
-        fixture.attaches.push('available');
-        const history = new TextEncoder().encode('saved-history-line\r\n');
-        const replay = new Uint8Array(history.length + reply.replay.length);
-        replay.set(history);
-        replay.set(reply.replay, history.length);
-        return { ...reply, replay, history: AVAILABLE };
-      });
+        throw error;
+      }
+      globalThis.__terminalLiveRepaint = fixture;
+      let restoredAll = false;
+      registry.liveRepaint = () => {
+        if (restoredAll) return;
+        restoredAll = true;
+        for (const restore of [...restores].reverse()) {
+          restore();
+        }
+        if (globalThis.__terminalLiveRepaint === fixture) {
+          delete globalThis.__terminalLiveRepaint;
+        }
+      };
     }, worktreeId);
     const pane = await spawnPanelTerminal(window);
     await expect
@@ -610,7 +778,7 @@ test('history recovery repaints a live shell restored without its history (CAN-8
     await window.reload();
     const app = new CanopyAppDriver(window);
     await app.waitForShell({ timeout: 30_000 });
-    await app.selectWorktree('demo-main', { expandDefaultActivityRail: false });
+    await app.selectWorktree('demo-main');
     const reopened = window.locator(
       '[data-panel-content-host="panel-terminal"] [data-testid="terminal-pane"]',
     );
@@ -626,6 +794,7 @@ test('history recovery repaints a live shell restored without its history (CAN-8
       shownAgain.indexOf('before-repaint'),
     );
   } finally {
+    await restoreMainOverrides(electronApp, 'liveRepaint');
     await closeCanopy(electronApp, userDataDir);
   }
 });
@@ -641,15 +810,33 @@ async function installSpawnRecoveryRace(electronApp, worktreeId) {
     const loadChannel = 'terminal:load-worktree-state';
     const spawnChannel = 'terminal:spawn';
     const killChannel = 'terminal:kill';
-    const load = ipcMain._invokeHandlers.get(loadChannel);
-    const spawn = ipcMain._invokeHandlers.get(spawnChannel);
-    const kill = ipcMain._invokeHandlers.get(killChannel);
-    if (
-      typeof load !== 'function' ||
-      typeof spawn !== 'function' ||
-      typeof kill !== 'function'
-    )
-      throw new Error('Expected the terminal spawn and history handlers');
+    const b2Override = globalThis.__CANOPY_E2E_B2_OVERRIDE__;
+    const useB2 = b2Override && typeof b2Override.overrideInvoke === 'function';
+    const restores = [];
+    const overrideInvoke = (channel, wrapper) => {
+      if (useB2) {
+        return b2Override.overrideInvoke(channel, wrapper);
+      }
+      const original = ipcMain._invokeHandlers?.get(channel);
+      if (typeof original !== 'function') {
+        throw new Error('Expected the terminal spawn and history handlers');
+      }
+      const wrapped = (event, ...args) => wrapper(original, event, ...args);
+      ipcMain.removeHandler(channel);
+      ipcMain.handle(channel, wrapped);
+      const installed = ipcMain._invokeHandlers?.get(channel);
+      let restored = false;
+      return () => {
+        if (restored) return;
+        restored = true;
+        if (ipcMain._invokeHandlers?.get(channel) === installed) {
+          ipcMain.removeHandler(channel);
+          ipcMain.handle(channel, original);
+        }
+      };
+    };
+    const registry = (globalThis.__canopyPanelsPullOutRestores ??= {});
+    registry.spawnRecoveryRace?.();
     const fixture = {
       available: false,
       spawned: null,
@@ -658,79 +845,105 @@ async function installSpawnRecoveryRace(electronApp, worktreeId) {
       releasedByTest: false,
       killed: [],
     };
-    globalThis.__terminalAddRecoveryRace = fixture;
     const inScope = (request) =>
       request.projectId === 'demo-ts-pnpm-vite' &&
       request.worktreeId === worktreeId;
-    ipcMain.removeHandler(loadChannel);
-    ipcMain.handle(loadChannel, async (event, request) => {
-      const original = await load(event, request);
-      if (!inScope(request)) return original;
-      const history = fixture.available
-        ? { status: 'available' }
-        : { status: 'unavailable', reason: 'background_service' };
-      if (request.historyStatusOnly)
-        return { ...original, history, historyRefreshSupported: true };
-      if (!fixture.available) {
-        fixture.unavailableLoads += 1;
-        return { ...original, history };
+    try {
+      restores.push(
+        overrideInvoke(loadChannel, async (forward, event, request) => {
+          const original = await forward(event, request);
+          if (!inScope(request)) return original;
+          const history = fixture.available
+            ? { status: 'available' }
+            : { status: 'unavailable', reason: 'background_service' };
+          if (request.historyStatusOnly)
+            return { ...original, history, historyRefreshSupported: true };
+          if (!fixture.available) {
+            fixture.unavailableLoads += 1;
+            return { ...original, history };
+          }
+          const shell = fixture.spawned;
+          if (shell === null) return { ...original, history };
+          const listed = original.terminals.some(
+            (terminal) => terminal.session.id === shell.id,
+          );
+          const grouped = original.groups.some((group) =>
+            group.terminalIds.includes(shell.id),
+          );
+          return {
+            ...original,
+            history,
+            groups: grouped
+              ? original.groups
+              : [
+                  ...original.groups,
+                  {
+                    id: 'recovery-race-group',
+                    terminalIds: [shell.id],
+                    focusedTerminalId: shell.id,
+                    splitSizes: [1],
+                  },
+                ],
+            terminals: listed
+              ? original.terminals
+              : [
+                  ...original.terminals,
+                  {
+                    session: shell,
+                    scrollbackLines: [],
+                    exitCode: null,
+                    signal: null,
+                  },
+                ],
+            liveTerminalIds: [
+              ...original.liveTerminalIds.filter((id) => id !== shell.id),
+              shell.id,
+            ],
+          };
+        }),
+      );
+      restores.push(
+        overrideInvoke(spawnChannel, async (forward, event, request) => {
+          const session = await forward(event, request);
+          if (!inScope(request) || fixture.spawned !== null) return session;
+          fixture.spawned = session;
+          fixture.available = true;
+          const deadline = Date.now() + 30_000;
+          while (!fixture.releaseSpawn && Date.now() < deadline)
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          fixture.releasedByTest = fixture.releaseSpawn;
+          return session;
+        }),
+      );
+      restores.push(
+        overrideInvoke(killChannel, (forward, event, request) => {
+          fixture.killed.push(request.terminalId);
+          return forward(event, request);
+        }),
+      );
+    } catch (error) {
+      for (const restore of restores.reverse()) {
+        try {
+          restore();
+        } catch {
+          // Best-effort rollback on partial install failure.
+        }
       }
-      const shell = fixture.spawned;
-      if (shell === null) return { ...original, history };
-      const listed = original.terminals.some(
-        (terminal) => terminal.session.id === shell.id,
-      );
-      const grouped = original.groups.some((group) =>
-        group.terminalIds.includes(shell.id),
-      );
-      return {
-        ...original,
-        history,
-        groups: grouped
-          ? original.groups
-          : [
-              ...original.groups,
-              {
-                id: 'recovery-race-group',
-                terminalIds: [shell.id],
-                focusedTerminalId: shell.id,
-                splitSizes: [1],
-              },
-            ],
-        terminals: listed
-          ? original.terminals
-          : [
-              ...original.terminals,
-              {
-                session: shell,
-                scrollbackLines: [],
-                exitCode: null,
-                signal: null,
-              },
-            ],
-        liveTerminalIds: [
-          ...original.liveTerminalIds.filter((id) => id !== shell.id),
-          shell.id,
-        ],
-      };
-    });
-    ipcMain.removeHandler(spawnChannel);
-    ipcMain.handle(spawnChannel, async (event, request) => {
-      const session = await spawn(event, request);
-      if (!inScope(request) || fixture.spawned !== null) return session;
-      fixture.spawned = session;
-      fixture.available = true;
-      const deadline = Date.now() + 30_000;
-      while (!fixture.releaseSpawn && Date.now() < deadline)
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      fixture.releasedByTest = fixture.releaseSpawn;
-      return session;
-    });
-    ipcMain.removeHandler(killChannel);
-    ipcMain.handle(killChannel, (event, request) => {
-      fixture.killed.push(request.terminalId);
-      return kill(event, request);
-    });
+      throw error;
+    }
+    globalThis.__terminalAddRecoveryRace = fixture;
+    let restoredAll = false;
+    registry.spawnRecoveryRace = () => {
+      if (restoredAll) return;
+      restoredAll = true;
+      fixture.releaseSpawn = true;
+      for (const restore of [...restores].reverse()) {
+        restore();
+      }
+      if (globalThis.__terminalAddRecoveryRace === fixture) {
+        delete globalThis.__terminalAddRecoveryRace;
+      }
+    };
   }, worktreeId);
 }
 
@@ -863,6 +1076,7 @@ test('Add Terminal keeps its shell when history recovery publishes it first', as
       })
       .toContain('canopy-add-terminal-survived');
   } finally {
+    await restoreMainOverrides(electronApp, 'spawnRecoveryRace');
     await closeCanopy(electronApp, userDataDir);
   }
 });
@@ -923,6 +1137,7 @@ test('composer command stays in the source layout when history recovery publishe
       seededWorktreeIdentity(userDataDir, 'demo-ts-pnpm-vite', 'demo-main').id,
     );
   } finally {
+    await restoreMainOverrides(electronApp, 'spawnRecoveryRace');
     await closeCanopy(electronApp, userDataDir);
   }
 });
@@ -1048,7 +1263,7 @@ test('pull out the terminal group, split inside the aux window, merge back', asy
   const { electronApp, userDataDir, window } = await seedPanelWorktree();
 
   try {
-    expect(await countLeaves(window)).toBe(3);
+    expect(await countLeaves(window)).toBe(2);
 
     // ---- 0. Spawn a live terminal and mark the content DOM. ---------------
     // A real shell + echoed sentinel makes the no-remount contract
@@ -1169,12 +1384,11 @@ test('pull out the terminal group, split inside the aux window, merge back', asy
       )
       .toMatch(/^(tab|panel-aux-window-merge-back)$/);
 
-    // The main layout lost the terminal group (2 leaves, no group-terminal).
-    await expect.poll(() => countLeaves(window)).toBe(2);
+    // The main layout lost the terminal group (1 leaf, no group-terminal).
+    await expect.poll(() => countLeaves(window)).toBe(1);
     const mainLayout = await getLayout(window);
     expect(collectLeaves(mainLayout.root).map((leaf) => leaf.groupId)).toEqual([
       DEFAULT_GROUP_IDS.chat,
-      DEFAULT_GROUP_IDS.activity,
     ]);
 
     // ---- 2b. No-remount proof in the AUX window. ---------------------------
@@ -1233,19 +1447,15 @@ test('pull out the terminal group, split inside the aux window, merge back', asy
     await expect.poll(() => aux.isClosed()).toBe(true);
 
     // The terminal tab returns to its original group and placement, restoring
-    // the main grid to 3 leaves. (The aux split created an EMPTY group — no
+    // the main grid to 2 leaves. (The aux split created an EMPTY group — no
     // clone — so exactly one terminal tab makes the round trip home.)
     await expect
       .poll(() => mainLayoutPanelIds(window))
       .toContain(DEFAULT_PANEL_IDS.terminal);
-    expect(await countLeaves(window)).toBe(3);
+    expect(await countLeaves(window)).toBe(2);
     const layoutAfter = await getLayout(window);
     expect(collectLeaves(layoutAfter.root).map((leaf) => leaf.groupId)).toEqual(
-      [
-        DEFAULT_GROUP_IDS.chat,
-        DEFAULT_GROUP_IDS.terminal,
-        DEFAULT_GROUP_IDS.activity,
-      ],
+      [DEFAULT_GROUP_IDS.chat, DEFAULT_GROUP_IDS.terminal],
     );
     const terminalTabs = collectLeaves(layoutAfter.root)
       .flatMap((leaf) => leaf.panels)
@@ -1291,34 +1501,30 @@ test('pop-out is rejected for a group containing a window-bound browser tab', as
   const { electronApp, userDataDir, window } = await seedPanelWorktree();
 
   try {
-    // Add a browser tab (window-bound native content) to the activity group
-    // through the graduated tab-strip Add menu.
-    await window
-      .getByTestId(`panel-add-tab-${DEFAULT_GROUP_IDS.activity}`)
-      .click();
+    // Add a browser tab (window-bound native content) to a group beside the
+    // chat through the graduated tab-strip Add menu.
+    const browserGroupId = await splitViaApi(
+      window,
+      DEFAULT_GROUP_IDS.chat,
+      'right',
+    );
+    await window.getByTestId(`panel-add-tab-${browserGroupId}`).click();
     await expect(window.getByTestId('panel-add-menu')).toBeVisible();
     await window.getByTestId('panel-add-menu-item-browser').click();
     await expect
       .poll(async () => {
         const layout = await getLayout(window);
-        const activityLeaf = collectLeaves(layout.root).find(
-          (leaf) => leaf.groupId === DEFAULT_GROUP_IDS.activity,
+        const browserLeaf = collectLeaves(layout.root).find(
+          (leaf) => leaf.groupId === browserGroupId,
         );
-        return activityLeaf?.panels.map((panel) => panel.kind) ?? [];
+        return browserLeaf?.panels.map((panel) => panel.kind) ?? [];
       })
       .toContain('browser');
-    const layout = await getLayout(window);
-    const activityLeaf = collectLeaves(layout.root).find(
-      (leaf) => leaf.groupId === DEFAULT_GROUP_IDS.activity,
-    );
-    expect(activityLeaf.panels.map((panel) => panel.kind)).toContain('browser');
 
     // The pop-out item is not offered in the browser group's overflow menu…
-    await window
-      .getByTestId(`panel-group-menu-${DEFAULT_GROUP_IDS.activity}`)
-      .click();
+    await window.getByTestId(`panel-group-menu-${browserGroupId}`).click();
     await expect(
-      window.getByTestId(`panel-group-pop-out-${DEFAULT_GROUP_IDS.activity}`),
+      window.getByTestId(`panel-group-pop-out-${browserGroupId}`),
     ).toHaveCount(0);
     await window.keyboard.press('Escape');
     // …while poppable groups still offer it.
@@ -1339,7 +1545,7 @@ test('pop-out is rejected for a group containing a window-bound browser tab', as
       } catch (error) {
         return error instanceof Error ? error.message : String(error);
       }
-    }, DEFAULT_GROUP_IDS.activity);
+    }, browserGroupId);
     expect(rejection).toContain('rejected');
     expect(electronApp.windows().length).toBe(windowsBefore);
     expect(await countLeaves(window)).toBe(3);
@@ -1361,7 +1567,7 @@ test('closing the aux OS window directly merges the tabs back', async () => {
     expect(auxWindowId).toBeTruthy();
     const aux = await auxWindowPromise;
     await expect(aux.getByTestId('panel-aux-window-root')).toBeVisible();
-    await expect.poll(() => countLeaves(window)).toBe(2);
+    await expect.poll(() => countLeaves(window)).toBe(1);
 
     // Close the OS window directly from the main process (the equivalent of
     // the user hitting the window's close button, NOT the merge-back

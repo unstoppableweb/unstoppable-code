@@ -1,6 +1,6 @@
 'use client';
 
-import { ControlButton } from '../primitives/Button';
+import { Button, ControlButton } from '../primitives/Button';
 import { Toast } from '@base-ui/react/toast';
 import {
   useEffect,
@@ -14,7 +14,7 @@ import {
 } from 'react';
 import type { InAppNotificationPlacement } from '../lib/notification-placement';
 import { isPromiseLike } from '../lib/promise-like';
-import { NoticeButton, type NoticeIntent } from '../primitives/Notice';
+import type { NoticeIntent } from '../primitives/Notice';
 import { attachToastSwipe, type ToastSwipe } from './toast-swipe';
 
 /**
@@ -114,10 +114,13 @@ export function ToastActionButton({
     };
   }, []);
   return (
-    <NoticeButton
+    <Button
+      size="sm"
       data-testid={dataTestId}
-      busy={busy}
-      busyLabel={busyLabel}
+      loading={busy}
+      loadingLabel={busyLabel}
+      loadingSpinnerOnly
+      busyAppearance="preserved"
       onClick={(event: MouseEvent<HTMLButtonElement>): void => {
         event.stopPropagation();
         if (busy) return;
@@ -137,7 +140,7 @@ export function ToastActionButton({
       }}
     >
       {label}
-    </NoticeButton>
+    </Button>
   );
 }
 

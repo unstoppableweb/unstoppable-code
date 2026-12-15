@@ -4,6 +4,7 @@ import type { JSX, ReactNode } from 'react';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import { BotGlyph, Button, Tooltip } from '@canopy/ui-shared/components';
 import { SettingsIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { OrchestratorOverlay } from '../orchestrator/OrchestratorOverlay';
 import { OrchestratorTopBar } from '../orchestrator/OrchestratorTopBar';
 
@@ -43,18 +44,22 @@ export function BotWorkspaceFrame({
           onClose={onClose}
           actions={
             onOpenSettings === undefined ? undefined : (
-              <Tooltip label="Settings">
-                <Button
-                  variant="ghost"
-                  size="compact"
-                  iconOnly
-                  onClick={onOpenSettings}
-                  aria-label={`${bot.name} settings`}
-                  data-testid={`${testIdPrefix}-settings`}
-                >
-                  <SettingsIcon size={16} aria-hidden="true" />
-                </Button>
-              </Tooltip>
+              // The button shows only an icon; the mask hides its accessible
+              // name, which holds the Bot's name.
+              <span className={`contents ${REPLAY_MASK_CLASS}`}>
+                <Tooltip label="Settings">
+                  <Button
+                    variant="ghost"
+                    size="compact"
+                    iconOnly
+                    onClick={onOpenSettings}
+                    aria-label={`${bot.name} settings`}
+                    data-testid={`${testIdPrefix}-settings`}
+                  >
+                    <SettingsIcon size={16} aria-hidden="true" />
+                  </Button>
+                </Tooltip>
+              </span>
             )
           }
           identity={{

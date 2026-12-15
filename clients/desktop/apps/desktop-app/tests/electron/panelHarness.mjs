@@ -1,11 +1,11 @@
 // Panel-grid test harness (Phase 3 panel cutover).
 //
 // The worktree content area is a VS Code-style panel grid: `worktree-part`
-// hosts `panel-grid-root`, whose default layout is three groups with stable
+// hosts `panel-grid-root`, whose default layout is two groups with stable
 // group ids — `group-chat` (the worktree's chat tabs as per-tab bound
-// panels), `group-terminal` (panel `panel-terminal`, kind `terminal`) split
-// below the chat, and `group-activity` (panel `panel-activity`, kind
-// `activity-section`) on the right. Chat/file panels are instance-bound with
+// panels) and `group-terminal` (panel `panel-terminal`, kind `terminal`)
+// split below the chat. Activity is the card in the chat, not a panel.
+// Chat/file panels are instance-bound with
 // DERIVED panel ids (`panel-chat-<chatTabId>` / `panel-file-<fileTabId>`);
 // this harness seeds one chat tab with a fixed id so the default chat panel
 // id is deterministic (`DEFAULT_PANEL_IDS.chat`). Group roots carry
@@ -22,7 +22,7 @@ import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { expect } from '@playwright/test';
-import { CanopyAppDriver, expandDefaultActivityRail } from './canopyApp.mjs';
+import { CanopyAppDriver } from './canopyApp.mjs';
 import {
   captureFixtureCatalog,
   createBoundaryRecorder,
@@ -36,7 +36,6 @@ import { closeCanopy, getMainWindow, launchCanopy } from './launchCanopy.mjs';
 export const DEFAULT_GROUP_IDS = {
   chat: 'group-chat',
   terminal: 'group-terminal',
-  activity: 'group-activity',
 };
 
 /** Chat tab id seeded by {@link seedPanelWorktree} — fixed so the bound
@@ -47,7 +46,6 @@ export const SEEDED_CHAT_TAB_ID = 'seed-chat';
 export const DEFAULT_PANEL_IDS = {
   chat: `panel-chat-${SEEDED_CHAT_TAB_ID}`,
   terminal: 'panel-terminal',
-  activity: 'panel-activity',
 };
 
 function createDefaultPanelSetupBoundary(launchOptions, ownsFreshSetup) {
@@ -359,7 +357,7 @@ export async function seedPanelWorktree(options = {}) {
     await app.waitForShell({ timeout: 30_000 });
     await app.openMainPage();
     try {
-      await app.selectWorktree(branch, { expandDefaultActivityRail: false });
+      await app.selectWorktree(branch);
     } catch (error) {
       if (typeof onSelectWorktreeFailure === 'function') {
         try {
@@ -440,8 +438,6 @@ export async function seedPanelWorktree(options = {}) {
     throw error;
   }
 }
-
-export { expandDefaultActivityRail };
 
 /**
  * The VISIBLE chat panel content frame. Every open chat tab keeps its

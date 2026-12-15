@@ -12,10 +12,7 @@ import type {
 import { isProviderSignInLink } from '@canopy/desktop-shared/lib/provider-sign-in-links';
 import type { CodexAuthenticationSession } from '@canopy/execution-engine/node/codex-runtime';
 import { getCodexRuntimeService } from '../codex/runtime-service';
-import {
-  getCodexAuthenticationActiveWorkCount,
-  pauseCodexSessionsForAuthentication,
-} from '../agents/session-manager';
+import { agentSessionRuntime } from '@canopy/core-runtime/node/agent/session';
 import { getActivePipelineExecutionHandles } from '../pipelines/pipeline-execution-registry';
 import {
   commitVerifiedCodexAccount,
@@ -195,7 +192,8 @@ export class CodexLoginManager {
     const pipelines = affectedPipelines();
     const runtime = getCodexRuntimeService();
     const activeWorkCount = Math.max(
-      getCodexAuthenticationActiveWorkCount() + pipelines.length,
+      agentSessionRuntime().getCodexAuthenticationActiveWorkCount() +
+        pipelines.length,
       runtime
         .admin()
         .getResourceSnapshots()
@@ -208,9 +206,14 @@ export class CodexLoginManager {
     // No await between the final preflight and admission reservation.
     const session = runtime.beginAuthentication();
     const attemptId = randomUUID();
-    let pause: ReturnType<typeof pauseCodexSessionsForAuthentication>;
+    let pause: ReturnType<
+      ReturnType<
+        typeof agentSessionRuntime
+      >['pauseCodexSessionsForAuthentication']
+    >;
     try {
-      pause = pauseCodexSessionsForAuthentication(attemptId);
+      pause =
+        agentSessionRuntime().pauseCodexSessionsForAuthentication(attemptId);
     } catch (error) {
       void session.close().catch(() => undefined);
       throw error;

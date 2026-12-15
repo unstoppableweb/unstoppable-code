@@ -1,3 +1,4 @@
+import { VoiceSpeechAvailabilitySchema } from '@canopy/protocol/canopy-core';
 import { archiveImpactReadable } from '@/lib/archive-schedule-warning';
 import type {
   ArchiveScheduleTarget,
@@ -89,6 +90,7 @@ import {
   createDesktopVoiceFeatures,
   createDesktopVoiceModeClient,
 } from '@/lib/voice/desktop-voice-features';
+import { subscribeAiCreditsAvailabilityInvalidation } from '@/lib/ai-credits-availability-events';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { createDesktopBotsClient } from '@/lib/bots/desktop-bots-client';
@@ -226,6 +228,9 @@ function createNormalDesktopCapabilities(
       typeof window !== 'undefined' &&
       window.api?.remoteControl?.getContext().mode !== 'remote',
     mcpRemovalForce:
+      typeof window !== 'undefined' &&
+      window.api?.remoteControl?.getContext().mode !== 'remote',
+    officialCodexPluginAdd:
       typeof window !== 'undefined' &&
       window.api?.remoteControl?.getContext().mode !== 'remote',
     // The Bot registry (BOTS-08) is this computer's: a window controlling
@@ -519,8 +524,9 @@ function createHostedSettings(
 /**
  * Review approval readiness and the "Link GitHub" handoff (CAN-7162).
  * Readiness reads through the hosted settings client. Desktop can't run the
- * GitHub sign-in in place, so `startLink` opens Settings > Integrations in
- * the browser (the card's "Link GitHub" links there) and resolves `handoff`;
+ * GitHub sign-in in place, so `startLink` opens Settings > Git in the
+ * browser (the card's "Link GitHub" links there), or Connections on a server
+ * that predates the Git page, and resolves `handoff`;
  * no callback ever lands here, so `resumeLink` resolves `none`.
  */
 function createDesktopReviewApprovals(
@@ -530,17 +536,25 @@ function createDesktopReviewApprovals(
     readiness: (input) =>
       settings.read('account.github.reviewApprovals.readiness', input),
     startLink: async () => {
-      const [base, cloudAccount, hosted, routes] = await Promise.all([
-        window.api.getCanopyCloudBaseUrl(),
-        window.api.loadCanopyCloudAccount(),
-        import('@/components/settings/hosted/desktop-settings-host-context'),
-        import('@canopy/protocol/settings/route-paths'),
-      ]);
+      const [base, cloudAccount, hosted, routes, bootstrap] = await Promise.all(
+        [
+          window.api.getCanopyCloudBaseUrl(),
+          window.api.loadCanopyCloudAccount(),
+          import('@/components/settings/hosted/desktop-settings-host-context'),
+          import('@canopy/protocol/settings/route-paths'),
+          // Only to pick the page: a failed read opens Connections, which
+          // works on every server (it links to Git where Git exists).
+          settings.read('settings.bootstrap', {}).catch((error: unknown) => {
+            reportClientAppError(error);
+            return null;
+          }),
+        ],
+      );
       const webOrigin = base ? base.replace(/\/+$/, '') : '';
       if (webOrigin === '') throw new Error('No configured web origin');
       const path = routes.settingsRouteToPath({
         scope: 'account',
-        page: 'integrations',
+        page: bootstrap?.account.gitEnabled === true ? 'git' : 'integrations',
       });
       const opened = await hosted.openHostedSettingsExternalUrl(
         `${webOrigin}${path}`,
@@ -1083,6 +1097,23 @@ function desktopVoiceClients(
 ): Pick<CanopyClient, 'voiceFeatures' | 'voiceMode'> {
   const voiceFeatures = createDesktopVoiceFeatures({
     api: window.api.voice,
+    // The paid cloud voice: its availability from main, and an owner-less
+    // AI Credits read the Voice tab makes only while a paid voice is chosen.
+    cloudSpeech: {
+      api: {
+        status: async () => {
+          const reply = await window.canopyCore.invoke({
+            kind: 'request',
+            method: 'core.voice.speech.availability.get',
+            params: {},
+          });
+          if (!reply.ok) throw new Error(reply.error.message);
+          return VoiceSpeechAvailabilitySchema.parse(reply.value);
+        },
+      },
+      loadCredits: () => window.api.loadNativeAiCreditsAvailability(),
+      subscribe: subscribeAiCreditsAvailabilityInvalidation,
+    },
     voiceCall,
     loadPreferences: () => window.api.loadPreferences(),
     savePreferences: (patch) => window.api.savePreferences(patch),

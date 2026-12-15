@@ -4,24 +4,35 @@
  * `@canopy/protocol/bots`; transport, sign-in and errors are the cloud
  * client's, as for shared Agents (`main/agents/canopy-server-client.ts`).
  */
-import type {
-  KeyedCreateSharedBotBody,
-  PublishSharedBotPublicShareResponse,
-  ReviewedSharedBotVersion,
-  ReviewedUpdateSharedBotBody,
-  SharedBotDetail,
-  SharedBotPublicShareInfo,
+import {
+  SHARED_BOT_READER_VERSION,
+  SHARED_BOT_READER_VERSION_HEADER,
+  type PublishSharedBotPublicShareResponse,
+  type ReviewedSharedBotVersion,
+  type SharedBotDetail,
 } from '@canopy/protocol/bots';
 import {
   CanopyCloudClientError,
   requestCanopyCloudJson,
   requestCanopyCloudNoContent,
   resolveCanopyCloudCredentialContext,
+  withDialogReadBound,
   type CanopyCloudCredentialContext,
 } from '../../canopy-cloud/client';
 import { getCanopyCloudBaseUrl } from '../../canopy-cloud/config';
+import type {
+  BotShareClient as CoreBotShareClient,
+  PublishedPublicLink,
+} from '@canopy/core-runtime/node/bots/share/handlers';
 
 const BOTS_API = '/api/v1/bots';
+/**
+ * CAN-9947: every reply that carries a Bot document is served at this
+ * version; without it, the server serves an image as the default mark.
+ */
+const READER_HEADERS = {
+  [SHARED_BOT_READER_VERSION_HEADER]: String(SHARED_BOT_READER_VERSION),
+};
 
 function botPath(sharedBotId: string): string {
   return `${BOTS_API}/${encodeURIComponent(sharedBotId)}`;
@@ -37,83 +48,30 @@ function reviewedPath(path: string): string {
   return `${path}/reviewed`;
 }
 
-/**
- * Every call takes the one credential its share operation resolved at its
- * start (CAN-9525 R2), so a sign-in change mid-operation can't send part of
- * it, or its rollback, as another account.
- */
-export interface BotShareClient {
-  get: (
-    sharedBotId: string,
-    credential: CanopyCloudCredentialContext,
-  ) => Promise<SharedBotDetail>;
-  /**
-   * Rule Q: creates through the keyed route, idempotent on the account and
-   * `body.createKey`; a repeat returns the shared Bot the first one made. A
-   * server before it answers 405 and writes nothing.
-   */
-  create: (
-    body: KeyedCreateSharedBotBody,
-    credential: CanopyCloudCredentialContext,
-  ) => Promise<SharedBotDetail>;
-  /** Updates only the reviewed version (rule R4); 409 for another one. */
-  update: (
-    sharedBotId: string,
-    body: ReviewedUpdateSharedBotBody,
-    credential: CanopyCloudCredentialContext,
-  ) => Promise<SharedBotDetail>;
-  /**
-   * Publishes the public link of the cloud copy at the `reviewed` content
-   * hash, revision and public link (null for none); the cloud refuses
-   * another version with a 409.
-   */
-  publishPublic: (
-    sharedBotId: string,
-    reviewed: {
-      readonly contentHash: string;
-      readonly updatedAt: string;
-      readonly publicShareId: string | null;
-    },
-    credential: CanopyCloudCredentialContext,
-  ) => Promise<PublishedPublicLink>;
-  remove: (
-    sharedBotId: string,
-    credential: CanopyCloudCredentialContext,
-  ) => Promise<void>;
-  /**
-   * Rule Q′: Stop sharing for a keyed create whose outcome is unknown. The
-   * cloud claims the key as stopped and deletes the shared Bot it made, if
-   * any; the same key never creates a share after it. Idempotent.
-   */
-  fence: (
-    createKey: string,
-    credential: CanopyCloudCredentialContext,
-  ) => Promise<void>;
-}
+/** The share state machine's cloud calls (core-runtime), on main's client. */
+export type BotShareClient = CoreBotShareClient<CanopyCloudCredentialContext>;
 
-/**
- * A published public link, and the shared Bot's revision after it: a link
- * is a new revision of the cloud row (CAN-9525 rule R1).
- */
-export interface PublishedPublicLink {
-  readonly publicShare: SharedBotPublicShareInfo;
-  /**
-   * Null when the reply carries no revision (`botUpdatedAt`): a server
-   * before CAN-9525 ignores the reviewed version and publishes whatever row
-   * it holds, so the link isn't confirmed to be the reviewed one (rule R2).
-   */
-  readonly revision: string | null;
-}
+export type { PublishedPublicLink };
 
 export const botShareClient: BotShareClient = {
   get: (sharedBotId, credentialContext) =>
     requestCanopyCloudJson<SharedBotDetail>(botPath(sharedBotId), {
+      headers: READER_HEADERS,
       credentialContext,
     }),
+  readState: (sharedBotId, credentialContext) =>
+    withDialogReadBound((bound) =>
+      requestCanopyCloudJson<SharedBotDetail>(botPath(sharedBotId), {
+        ...bound,
+        headers: READER_HEADERS,
+        credentialContext,
+      }),
+    ),
   create: (body, credentialContext) =>
     requestCanopyCloudJson<SharedBotDetail>(`${BOTS_API}/keyed`, {
       method: 'POST',
       body: JSON.stringify(body),
+      headers: READER_HEADERS,
       credentialContext,
     }),
   update: (sharedBotId, body, credentialContext) =>
@@ -122,6 +80,7 @@ export const botShareClient: BotShareClient = {
       {
         method: 'PUT',
         body: JSON.stringify(body),
+        headers: READER_HEADERS,
         credentialContext,
       },
     ),

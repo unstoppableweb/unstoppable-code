@@ -4,12 +4,17 @@ import {
   type AgentProviderType,
 } from '@canopy/desktop-shared/types';
 import { readChatTranscript } from './chat-tabs-reader';
+import { logMainProcessWarn } from './main-process-logging';
 
 /** A seed a turn owes, and its receipt once the provider accepts the turn. */
 export interface ProviderSwitchSeed {
   /** Undefined when there is nothing to carry; the debt is still settled. */
   text: string | undefined;
-  /** Clears the chat's pending flag; call only after the turn is accepted. */
+  /**
+   * Clears the chat's pending flag; call only after the turn is accepted.
+   * Never rejects: the turn already runs, and a flag left set only carries
+   * the conversation again on the next turn (CAN-9964).
+   */
   delivered: (expectedProvider?: AgentProviderType) => Promise<void>;
 }
 
@@ -60,14 +65,21 @@ export async function loadProviderSwitchSeed(options: {
   return {
     text: seed.text || undefined,
     delivered: async (expectedProvider): Promise<void> => {
-      // Lazy import breaks the chat state and turn dispatch import cycle.
-      const { getChatStateService } =
-        await import('../services/chat-state-service');
-      await getChatStateService().consumeProviderSwitchSeed(
-        { projectId: options.projectId, worktreeId: options.worktreeId },
-        options.chatId,
-        expectedProvider,
-      );
+      try {
+        // Lazy import breaks the chat state and turn dispatch import cycle.
+        const { getChatStateService } =
+          await import('../services/chat-state-service');
+        await getChatStateService().consumeProviderSwitchSeed(
+          { projectId: options.projectId, worktreeId: options.worktreeId },
+          options.chatId,
+          expectedProvider,
+        );
+      } catch (error) {
+        logMainProcessWarn(
+          '[provider-switch-seed] Failed to clear a delivered seed',
+          error,
+        );
+      }
     },
   };
 }

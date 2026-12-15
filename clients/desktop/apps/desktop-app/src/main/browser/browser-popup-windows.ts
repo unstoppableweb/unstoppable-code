@@ -1,9 +1,9 @@
 import {
   BaseWindow,
+  BrowserWindow,
   WebContentsView,
   screen,
   type BaseWindowConstructorOptions,
-  type BrowserWindow,
   type BrowserWindowConstructorOptions,
   type Input,
   type Rectangle,
@@ -13,7 +13,12 @@ import {
 import { BRAND } from '@canopy/brand/current';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { isElectronWebContents } from '../lib/electron-web-contents';
-import { mayTakeForeground } from '../lib/main-window-focus';
+import {
+  cancelDeferredPresentation,
+  hasRecentUserActivation,
+  presentWhenForegroundAllowed,
+  runDeferredPresentations,
+} from '../lib/main-window-focus';
 import { shouldShowUiAutomationWindow } from '../lib/ui-automation-window';
 import { registerIpcSurface } from '../lib/web-contents-send';
 import { isFileBrowserUrl } from './browser-url-policy';
@@ -335,16 +340,31 @@ export class BrowserPopupWindows {
 
   private showWindow(window: BaseWindow, guest: WebContents): void {
     if (!shouldShowUiAutomationWindow()) return;
-    // A page in the background cannot take the foreground from another app.
-    if (mayTakeForeground()) {
+    // A page in the background cannot take the foreground from another app,
+    // or cover it: its popup waits until the person comes back.
+    presentWhenForegroundAllowed(window, (): void => {
+      // Focus only goes to it from one of the app's own windows, or right
+      // after the person asked for the app; a popup focused alone (a
+      // sign-in) keeps its focus against one a page opens.
+      if (
+        BrowserWindow.getFocusedWindow() === null &&
+        !hasRecentUserActivation()
+      ) {
+        window.showInactive();
+        return;
+      }
       window.show();
       // A BaseWindow does not focus its view's page, which typing needs.
-      guest.focus();
-    } else window.showInactive();
+      if (!guest.isDestroyed()) guest.focus();
+    });
   }
 
   private watchWindow(record: PopupRecord, window: BaseWindow): void {
+    // A BaseWindow's focus never reaches `browser-window-focus`, so a person
+    // who comes back through a popup shows what was waiting for them here.
+    window.on('focus', runDeferredPresentations);
     window.on('closed', () => {
+      cancelDeferredPresentation(window);
       record.window = null;
       if (!record.guest.isDestroyed())
         record.guest.close({ waitForBeforeUnload: false });

@@ -7,13 +7,16 @@
 // display only: nothing here writes the Bots registry, starts a run or
 // installs anything; a member adds the Bot through the shared-Bot Add dialog.
 // When the organization turns a suggestion off or stops sharing the Bot, the
-// next read leaves it out and listeners are told.
+// next read leaves it out and listeners are told. The read also carries the
+// member's own hides (CAN-9818); `suggested-bots-host.ts` narrows the list
+// for the Bots list.
 // ---------------------------------------------------------------------------
 
 import { CanopyClientError } from '@canopy/core-client';
 import { CanopyTransportError } from '@canopy/core-transport';
 import {
   NO_ORGANIZATION_SUGGESTED_BOTS,
+  parseHiddenSuggestedBotIds,
   parseOrganizationSuggestedBots,
   type OrganizationSuggestedBotsView,
 } from '@canopy/desktop-shared/lib/organization-capabilities';
@@ -180,6 +183,7 @@ export function createOrganizationSuggestedBotsService(deps: {
       throw outcome.error;
     }
     const view: OrganizationSuggestedBotsView = {
+      accountId: context.accountId,
       organizationId: context.organizationId,
       organizationName: context.organizationName,
       revision: outcome.kind === 'ok' ? outcome.value.revision : 0,
@@ -188,6 +192,14 @@ export function createOrganizationSuggestedBotsService(deps: {
       bots:
         outcome.kind === 'ok'
           ? parseOrganizationSuggestedBots(outcome.value.suggestedBots?.items)
+          : [],
+      // The reader's own hides (CAN-9818); the Bots list applies them
+      // through `memberSuggestedBots`.
+      hiddenBotIds:
+        outcome.kind === 'ok'
+          ? parseHiddenSuggestedBotIds(
+              outcome.value.suggestedBots?.hiddenBotIds,
+            )
           : [],
     };
     const current = keyOf(await deps.context()) === key;

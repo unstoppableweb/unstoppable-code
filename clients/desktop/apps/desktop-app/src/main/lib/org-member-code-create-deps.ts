@@ -34,7 +34,3 @@ export function getOrgMemberCodeCreator(): OrgMemberCodeCreator {
   });
   return creator;
 }
-
-export function resetOrgMemberCodeCreatorForTests(): void {
-  creator = undefined;
-}

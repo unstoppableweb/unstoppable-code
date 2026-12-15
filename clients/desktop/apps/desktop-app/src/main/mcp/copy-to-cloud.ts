@@ -12,7 +12,7 @@ import {
   type StartAccountMcpConnectionRequest,
   type StartAccountMcpConnectionResponse,
 } from '@canopy/execution-engine/types/mcp-servers';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type {
   SecretsLeaveApproval,
   SecretsLeaveRequest,

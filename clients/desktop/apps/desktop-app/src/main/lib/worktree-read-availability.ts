@@ -4,11 +4,11 @@ import {
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { relative, sep } from 'node:path';
+import { isWorktreeCheckoutRootDir } from '@canopy/core-runtime/node/workspace/worktree-checkout-location';
 import {
   assertWorkingDirectoryAvailable,
   withWorkingDirectoryReadCheck,
 } from '@canopy/desktop-shared/node/lib/working-directory';
-import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   readThroughDesktopW5Cache,
@@ -62,7 +62,6 @@ export async function isWorktreeObservationTarget(
   try {
     if (
       !isBotProjectId(target.projectId) &&
-      target.projectId !== SHARED_CONTAINER_VIEWER_PROJECT_ID &&
       !isCoworkWorkspace(target.projectId) &&
       !(await readThroughDesktopW5Cache(
         w5WorkspaceFileRequest('worktrees', target.projectId),
@@ -150,7 +149,8 @@ export async function withGitReadPath<T>(
   const parts = relative(getDataDir(), cwd).split(sep);
   if (
     parts[0] === 'workspaces' &&
-    parts[2] === 'worktrees' &&
+    // Either checkout root: admission applies wherever the checkout lives.
+    isWorktreeCheckoutRootDir(parts[2]) &&
     parts[1] &&
     parts[3]
   ) {

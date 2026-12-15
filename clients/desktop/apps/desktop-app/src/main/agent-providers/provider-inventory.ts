@@ -20,7 +20,10 @@ import type {
   RemoteControlProviderUsageProjection,
   RemoteControlProviderUsageWindow,
 } from '@canopy/protocol/remote-control/shell';
-import { THINKING_LEVELS, type ThinkingLevel } from '@canopy/protocol/thinking';
+import {
+  THINKING_LEVELS,
+  type StandardThinkingLevel,
+} from '@canopy/protocol/thinking';
 import type {
   AgentProviderAuthStatus,
   ModelRegistrySnapshot,
@@ -70,7 +73,7 @@ const USAGE_LIMIT_PROVIDERS: ReadonlySet<WorkerAgentProviderId> = new Set([
   'copilot',
 ]);
 
-function isThinkingLevel(value: unknown): value is ThinkingLevel {
+function isThinkingLevel(value: unknown): value is StandardThinkingLevel {
   return THINKING_LEVELS.some((level) => level === value);
 }
 
@@ -118,9 +121,9 @@ export function projectModelBilling(
 function projectThinkingLevels(
   levels: readonly string[] | undefined,
   source: ModelSource,
-): ThinkingLevel[] | null {
+): StandardThinkingLevel[] | null {
   if (source === 'ollama' || !Array.isArray(levels)) return null;
-  const kept: ThinkingLevel[] = [];
+  const kept: StandardThinkingLevel[] = [];
   for (const level of levels)
     if (isThinkingLevel(level) && !kept.includes(level)) kept.push(level);
   return kept;

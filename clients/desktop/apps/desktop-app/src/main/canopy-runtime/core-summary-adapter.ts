@@ -1,13 +1,16 @@
 import { createHash } from 'node:crypto';
-import {
-  CanopyOperationError,
-  type CanopyHandlerContext,
-} from '@canopy/core-runtime';
-import { OperationLedgerRefusedError } from '@canopy/core-runtime/node/operations';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { type CanopyHandlerContext } from '@canopy/core-runtime';
+import { OperationLedgerRefusedError } from '@canopy/core-runtime/node/operations/ledger/errors';
 import type {
   CoreSummarySchedule,
   SummaryScope,
 } from '@canopy/core-runtime/node/summary';
+import {
+  projectCoreSummaryGetResult,
+  SUMMARY_NONE,
+  summarySourceRevision,
+} from '@canopy/core-runtime/node/worktree/summary-read';
 import type {
   CanopyWorkspaceScope,
   CoreSummaryGetResult,
@@ -36,9 +39,7 @@ export interface CoreSummaryAdapterOptions {
   captureLegacy?(summary: WorktreeSummaryData | null): void;
 }
 
-export const SUMMARY_NONE = 'none';
-
-const CONTENT_MAX = 2_000_000;
+export { SUMMARY_NONE, summarySourceRevision };
 
 /** CAN-4114: the default host reads the summary file the IPC reads. */
 export const DESKTOP_SUMMARY_ADAPTER_HOST: CoreSummaryAdapterHost = {
@@ -48,62 +49,14 @@ export const DESKTOP_SUMMARY_ADAPTER_HOST: CoreSummaryAdapterHost = {
     ).readWorktreeSummaryFile(workspaceId, worktreeId),
 };
 
-export function summarySourceRevision(
-  file: WorktreeSummaryFile | null,
-): string {
-  return file ? `turns:${file.summary.turnCountAtGeneration}` : SUMMARY_NONE;
-}
-
-function summaryContent(summary: WorktreeSummaryData): string {
-  return stableStringify({
-    title: summary.title,
-    description: summary.description,
-    highlights: summary.highlights,
-    ...(summary.repos ? { repos: summary.repos } : {}),
-  });
-}
-
-function summaryRevision(generatedAt: string | undefined): number {
-  const parsed = generatedAt === undefined ? NaN : Date.parse(generatedAt);
-  return Number.isFinite(parsed) ? Math.max(0, Math.trunc(parsed)) : 0;
-}
-
 export function projectWorktreeSummary(
   scope: SummaryScope,
   file: WorktreeSummaryFile | null,
   pending: boolean,
 ): CoreSummaryGetResult {
-  const resultScope = {
-    workspaceId: scope.workspaceId,
-    worktreeId: scope.worktreeId,
-  };
-  if (!file)
-    return {
-      summaryId: SUMMARY_NONE,
-      scope: resultScope,
-      sourceRevision: SUMMARY_NONE,
-      content: '',
-      state: 'missing',
-      revision: 0,
-      generatedAt: null,
-    };
-  const content = summaryContent(file.summary);
-  if (content.length > CONTENT_MAX)
-    throw new CanopyOperationError({
-      kind: 'internal',
-      message: 'The summary is too large to serve.',
-      retry: { kind: 'never' },
-    });
-  return {
-    summaryId:
-      file.history[file.history.length - 1]?.snapshotId ?? SUMMARY_NONE,
-    scope: resultScope,
-    sourceRevision: summarySourceRevision(file),
-    content,
-    state: pending ? 'stale' : 'ready',
-    revision: summaryRevision(file.summary.generatedAt),
-    generatedAt: file.summary.generatedAt,
-  };
+  return projectCoreSummaryGetResult(scope, file, pending, {
+    oversizeErrorKind: 'internal',
+  });
 }
 
 function summaryScope(scope: CanopyWorkspaceScope): SummaryScope {

@@ -83,8 +83,6 @@ export interface PanelGridHostProps {
   getTabTitle?: (tab: PanelTabModel) => string;
   isTabTitlePrivate?: (tab: PanelTabModel) => boolean;
   renderTabAccessibleStatus?: (tab: PanelTabModel) => ReactNode;
-  /** Persistent attention remains visible when a fill tab shrinks to its icon. */
-  renderTabAttention?: (tab: PanelTabModel) => ReactNode;
   /**
    * Optional per-tab RICH tooltip renderer, forwarded to every group's tab
    * bar and collapsed icon bar. A non-null result replaces the plain/native
@@ -200,7 +198,6 @@ export function PanelGridHost({
   getTabTitle,
   isTabTitlePrivate,
   renderTabAccessibleStatus,
-  renderTabAttention,
   renderTabTooltip,
   renderTabHoverCard,
   renderTabTrailing,
@@ -595,7 +592,6 @@ export function PanelGridHost({
               renderTabTooltip={renderTabTooltip}
               renderTabHoverCard={renderTabHoverCard}
               renderTabTrailing={renderTabTrailing}
-              renderTabAttention={renderTabAttention}
               canCloseTab={canCloseTab}
               canDragTab={canDragTab}
               tabStyle={tabStyle}

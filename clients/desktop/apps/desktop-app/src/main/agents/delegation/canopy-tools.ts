@@ -5,10 +5,10 @@ import {
 } from '@canopy/protocol/delegation';
 import {
   CANOPY_INJECTED_TOOL_REGISTRY,
-  CANOPY_INJECTED_TOOL_SURFACE_ALLOWLISTS,
   isCodeGraphInjectedToolKey,
   type CanopyInjectedToolKey,
 } from '@canopy/execution-engine/lib/canopy-injected-tools';
+import { CANOPY_INJECTED_TOOL_SURFACE_ALLOWLISTS } from '@canopy/execution-engine/lib/canopy-injected-tool-surfaces';
 import type { JsonValue } from '@canopy/execution-engine/node/codex-runtime/generated/serde_json/JsonValue';
 import {
   executeCanopyInjectedTool,

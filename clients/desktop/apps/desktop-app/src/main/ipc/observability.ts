@@ -4,7 +4,7 @@ import {
   adoptDesktopPostHogSession,
   getDesktopPostHogSession,
   getDesktopPostHogEmailDomain,
-} from '@canopy/desktop-instrumentation/electron/main';
+} from '@canopy/desktop-instrumentation/node';
 import {
   DESKTOP_INSTRUMENTATION_INIT_FAILURE_REASONS,
   type PostHogSessionState,
@@ -17,7 +17,7 @@ import {
   type CanopyQueryParams,
   type CanopyQueryResult,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   IPC_CHANNELS,
   SINGLE_REPO_USAGE_REPO_ID,

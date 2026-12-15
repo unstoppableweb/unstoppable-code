@@ -4,7 +4,7 @@ import {
   CanopyRequestMetadataSchema,
   CanopyWorkspaceScopeSchema,
 } from '../../common';
-import { CanopyJsonValueSchema } from '../../errors';
+import { CANOPY_NOT_ADMITTED_CODE, CanopyJsonValueSchema } from '../../errors';
 import {
   defineCanopyInstruction,
   defineCanopyInstructionRegistry,
@@ -53,10 +53,12 @@ export const ConfigGetResultSchema = z
 
 export type ConfigGetResult = z.output<typeof ConfigGetResultSchema>;
 
+// A stopping daemon refuses with `core.runtime.notAdmitted`: nothing was read.
 export const ConfigGetErrorSchema = inherentOperationErrorSchema([
   'core.config.invalidState',
   'core.config.revisionConflict',
   'core.config.notFound',
+  CANOPY_NOT_ADMITTED_CODE,
 ]);
 
 /** The read-only Git preferences namespace a desktop core serves (CAN-5992). */

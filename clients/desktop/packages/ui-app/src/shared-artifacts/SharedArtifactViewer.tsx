@@ -382,8 +382,9 @@ function ReadyArtifact({
   });
   const site = useSharedArtifactSiteBundle(artifact.kind, content);
 
-  // The page takes the artifact's title once it has loaded; the server's
-  // metadata, which link unfurls read, stays generic.
+  // The page takes the artifact's title once it has loaded, also covering
+  // a read the server left to the client. Link unfurls read the server's
+  // metadata, which names the artifact only while its link is public.
   const setDocumentTitle = host.chrome?.setDocumentTitle;
   useEffect(() => {
     if (setDocumentTitle === undefined) return undefined;

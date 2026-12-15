@@ -57,11 +57,12 @@ import {
 } from './curated-pipeline-catalog';
 import { registerCuratedPipelineHandlers } from './curated-pipeline-handlers';
 import { randomUUID } from 'node:crypto';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { LocalSandboxStateError } from '@canopy/core-platform/local-sandbox/store';
 import {
   pipelineSandboxErrorCodeFromWorker,
   type PipelineSandboxErrorCode,
+  type CorePipelineAdvisorSnapshot,
 } from '@canopy/protocol/canopy-core';
 import {
   access,
@@ -82,6 +83,7 @@ import {
 import {
   CanopyCloudClientError,
   isTransientCanopyCloudFailure,
+  withDialogReadBound,
 } from '../canopy-cloud/client';
 import { PIPELINE_CHANNELS } from '@canopy/desktop-shared/constants/ipc-channels';
 import { registerIpcHandler } from '../ipc/register';
@@ -89,6 +91,7 @@ import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window'
 import { isDaemonPipelineExecutionHandle } from './daemon-pipeline-execution';
 import {
   isOwnRendererSender,
+  resolvePipelineDaemonRoute,
   withDaemonPipelineRoute,
   type DaemonPipelineRouteContext,
 } from './daemon-pipeline-route-context';
@@ -152,11 +155,11 @@ import type {
   PipelinePackageAnalyzeRequest,
   PipelinePackageCancelAnalysisRequest,
   PipelinePackageCreateSharedRequest,
-  PipelinePackageInstallRecordV1,
   PipelinePackageInstallRequest,
   PipelinePackageInstallResult,
-  PipelinePackageReadiness,
   PipelinePackageReadinessRequest,
+  PipelinePackageReadiness,
+  PipelinePackageInstallRecordV1,
   PipelineSaveInput,
   ProjectPipelineRequest,
   ResolvePluginCollectionsRequest,
@@ -248,17 +251,36 @@ import {
   type StepLogLocator,
   type StepLogReadOptions,
 } from '@canopy/execution-engine/node/pipelines/executor';
-import { readStepLogFile } from '@canopy/execution-engine/node/pipelines/executor/step-log-positions';
+import {
+  getStepLogGeneration,
+  readStepLogFile,
+} from '@canopy/execution-engine/node/pipelines/executor/step-log-positions';
+import { relativeToExecutionsDir } from '@canopy/execution-engine/node/pipelines/executor/execution-state';
+import {
+  getPipelineAdvisorInDaemon,
+  listPipelineAdvisorsInDaemon,
+  getPipelineExecutionInDaemon,
+  getWorktreePipelineInDaemon,
+  listPipelineExecutionSummariesInDaemon,
+  readPipelineReportFileInDaemon,
+  readPipelineStepLogInDaemon,
+  setPipelineExecutionHiddenInDaemon,
+  reconcilePendingPipelineExecutionVisibilityInDaemon,
+  withPipelineExecutionVisibilityWrite,
+} from '../lib/daemon-pipeline-execution-route';
 import { createElectronExecutionRuntime } from './execution-runtime';
 import {
   discoverProjectPipelines,
   getCreatedAt,
   getProjectPipelineId,
-  loadProjectPipelineFromDisk,
+  loadProjectPipelineWithinBounds,
 } from './project-pipeline-discovery';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
-import { validateId } from '../lib/validation';
+import {
+  validateId,
+  validatePipelineDefinitionLocator,
+} from '../lib/validation';
 import { enqueueKnownPrFastRefresh } from '../lib/github-poller';
 import { buildPipelinePreferenceEnv } from './preference-env';
 import { getObservabilityService } from '../observability';
@@ -267,7 +289,10 @@ import { readTrackedPlanData } from '../services/plans-service';
 import { approvePlanForPipelineRun } from '../canopy-runtime/plan-host-writers';
 import { CURSOR_PLAN_EXECUTION_UNAVAILABLE } from '@canopy/desktop-shared/plan-review';
 import { isCursorPlanExecutionUnavailable } from '@canopy/app-core/client';
-import { assertNotSplitLocked } from '../services/split-lock-service';
+import {
+  assertNotSplitLocked,
+  holdSplitStartsForWorkflowControl,
+} from '../services/split-lock-service';
 import { buildPipelineBaseBranchEnv } from './worktree-base-branch-env';
 import { readEnvironmentConfig } from '../lib/user-environment-store';
 import { resolveEnvironmentForRuntime } from '@canopy/desktop-shared/lib/user-environment';
@@ -301,6 +326,7 @@ import {
   copyWorkflowNameToSchedules,
   copyWorkflowPageFacts,
   scheduledUserPipelineId,
+  storedReviewHoldRefusal,
   withWorkflowPageInfo,
   workflowPageDuplicateRefusal,
   workflowPageInfo,
@@ -342,13 +368,12 @@ import {
   ResourceGuardError,
 } from '../resource-monitor';
 import { getPipelineAdvisorService } from './pipeline-advisor';
-import {
-  listPipelineAdvisorSnapshots,
-  readPipelineAdvisorSnapshot,
-} from './pipeline-advisor-store';
 import { withPipelineCrudTelemetry } from './instrumentation';
 import { getAppAdvisorWatcherService } from '../app-advisor/watchers';
-import { noteAutomationPipelineEvent } from '../automations/pipeline-run-chat-sends';
+import {
+  noteAutomationPipelineEvent,
+  settleAutomationPipelineRun,
+} from '../automations/pipeline-run-chat-sends';
 import { getCachedClaudeAuthStatusObserved } from '../auth/provider-auth-state';
 import { resumePipelineExecutionFromMain } from './pipeline-resume-service';
 import { getEffectiveClaudeWorkerModePreferences } from '../lib/claude-tui-workers';
@@ -408,16 +433,16 @@ import {
 import {
   analyzePackageRequest,
   cancelPackageAnalysis,
-  createPackagedSharedPipeline,
   getPackageReadiness,
+  createPackagedSharedPipeline,
   installPublicPackageShare,
-  listPackageInstalls,
   resolveInstalledPipelinePackageForExecution,
   downloadSharedPipelinePackageForExecution,
   assertSharedPipelineMatchesAutomationInstallPin,
   SharedPipelinePinMismatchError,
   updateSharedPipelinePreservingPackage,
 } from './pipeline-package-service';
+import { listPipelinePackageInstallsInDaemon } from '../lib/daemon-pipeline-package-route';
 import { getSharedPipelineSaveImpact } from './shared-pipeline-save-impact';
 import {
   resolvePipelineAssetExecutionOptions,
@@ -485,25 +510,24 @@ async function resolvePipelineRuntimeEnv(workspaceId?: string): Promise<{
   }
 }
 
-async function hydrateAdvisorSnapshotPipelineStartedAt(
-  snapshot: PipelineAdvisorSnapshot | null,
-  executionId: string,
+function projectAdvisorSnapshot(
+  { startedAtFromState, ...snapshot }: CorePipelineAdvisorSnapshot,
   executionsDir: string,
-): Promise<PipelineAdvisorSnapshot | null> {
-  if (!snapshot || snapshot.executionId !== executionId) {
-    return null;
-  }
-  if (snapshot.pipelineStartedAt) {
-    return snapshot;
-  }
-
-  const active = getActiveExecutionHandle(executionId);
-  const state =
-    active?.getState() ??
-    (await loadExecutionState(executionId, executionsDir));
-  return state?.started_at
-    ? { ...snapshot, pipelineStartedAt: state.started_at }
-    : snapshot;
+): PipelineAdvisorSnapshot {
+  const { executionId } = snapshot;
+  validateId(executionId, 'executionId');
+  // Explicit advisor timestamps win. For legacy snapshots the active handle
+  // still takes precedence over the daemon's persisted state.
+  const activeStart =
+    !snapshot.pipelineStartedAt || startedAtFromState
+      ? getActiveExecutionHandle(executionId)?.getState().started_at
+      : undefined;
+  return {
+    ...snapshot,
+    ...(activeStart && { pipelineStartedAt: activeStart }),
+    executionDataDir: path.join(executionsDir, executionId),
+    stateFilePath: path.join(executionsDir, `${executionId}.json`),
+  };
 }
 
 function createMonitoredElectronExecutionRuntime(
@@ -804,6 +828,38 @@ function withLocalRunOwner<
       ...result,
       data: { ...result.data, localRunOwnerUnreadable: true },
     };
+  }
+}
+
+/**
+ * IPC handler bodies for `pipelines:package-installs-list` and
+ * `pipelines:package-readiness` (CAN-9910 S6). Both route through core-daemon
+ * (`core.pipeline.package.installs.list` and `core.pipeline.package.readiness.get`).
+ */
+async function handlePackageInstallsList(): Promise<
+  | { success: true; data: PipelinePackageInstallRecordV1[] }
+  | { success: false; error: string }
+> {
+  try {
+    return {
+      success: true,
+      data: await listPipelinePackageInstallsInDaemon(),
+    };
+  } catch (error) {
+    return { success: false, error: toErrorMessage(error) };
+  }
+}
+
+async function handlePackageReadiness(
+  request: PipelinePackageReadinessRequest,
+): Promise<
+  | { success: true; data: PipelinePackageReadiness }
+  | { success: false; error: string }
+> {
+  try {
+    return { success: true, data: await getPackageReadiness(request) };
+  } catch (error) {
+    return { success: false, error: toErrorMessage(error) };
   }
 }
 
@@ -1208,7 +1264,7 @@ async function loadProjectPipelineData(
 
   try {
     const [content, fileStats] = await Promise.all([
-      loadProjectPipelineFromDisk(validated.data.filePath),
+      loadProjectPipelineWithinBounds(request.cwd, validated.data.filePath),
       stat(validated.data.filePath),
     ]);
     const relativeFilePath = path
@@ -1797,9 +1853,23 @@ export async function getPipelineForCaller(
       }
 
       // A project file named by host path is read where it was found;
-      // core reads project definitions by worktree scope.
-      if (isProjectPipelineRequest(request))
-        return loadProjectPipelineData(request);
+      // core reads project definitions by worktree scope. The document
+      // carries main's recorded share link, so Share updates the existing
+      // share instead of creating another (CAN-10127).
+      if (isProjectPipelineRequest(request)) {
+        const loaded = await loadProjectPipelineData(request);
+        if (!loaded.success || !loaded.data.info.filePath) return loaded;
+        const remote = service.readProjectPipelineRemoteMetadata(
+          loaded.data.info.filePath,
+          request.cwd,
+        );
+        return remote
+          ? {
+              ...loaded,
+              data: { ...loaded.data, info: { ...loaded.data.info, remote } },
+            }
+          : loaded;
+      }
       const lookup = pipelineLookupDefinition(request);
       if (!lookup)
         return { success: false, error: 'Invalid pipeline lookup request' };
@@ -1949,9 +2019,12 @@ export function registerPipelineHandlers(): void {
         found.data.info.id !== pipelineId
       )
         return { success: true, data: null };
-      const { readWindowWorkflowHistory } =
-        await import('./workflow-history-window');
       try {
+        // The daemon's readChatTitles parameter is a test seam until Lane 2
+        // wires the production reader into the daemon closure. Until then,
+        // always read history in-process so chat titles are not null.
+        const { readWindowWorkflowHistory } =
+          await import('./workflow-history-window');
         return {
           success: true,
           data: await readWindowWorkflowHistory(pipelineId),
@@ -2322,16 +2395,7 @@ export function registerPipelineHandlers(): void {
   );
   registerIpcHandler(
     PIPELINE_CHANNELS.PACKAGE_INSTALLS_LIST,
-    async (): Promise<
-      | { success: true; data: PipelinePackageInstallRecordV1[] }
-      | { success: false; error: string }
-    > => {
-      try {
-        return { success: true, data: await listPackageInstalls() };
-      } catch (error) {
-        return { success: false, error: toErrorMessage(error) };
-      }
-    },
+    handlePackageInstallsList,
   );
   registerIpcHandler(
     PIPELINE_CHANNELS.INSTALL_PACKAGE_SHARE,
@@ -2356,19 +2420,8 @@ export function registerPipelineHandlers(): void {
   );
   registerIpcHandler(
     PIPELINE_CHANNELS.PACKAGE_READINESS,
-    async (
-      _event,
-      request: PipelinePackageReadinessRequest,
-    ): Promise<
-      | { success: true; data: PipelinePackageReadiness }
-      | { success: false; error: string }
-    > => {
-      try {
-        return { success: true, data: await getPackageReadiness(request) };
-      } catch (error) {
-        return { success: false, error: toErrorMessage(error) };
-      }
-    },
+    (_event, request: PipelinePackageReadinessRequest) =>
+      handlePackageReadiness(request),
   );
   registerIpcHandler(
     PIPELINE_CHANNELS.SHARED_UPDATE_IMPACT,
@@ -2479,10 +2532,13 @@ export function registerPipelineHandlers(): void {
       | { success: false; error: string }
     > => {
       try {
-        const response = await listSharedOrganizations({
-          q: request.q,
-          limit: request.limit,
-        });
+        // The share dialogs' pickers wait on this read (CAN-9628).
+        const response = await withDialogReadBound((bound) =>
+          listSharedOrganizations(
+            { q: request.q, limit: request.limit },
+            bound,
+          ),
+        );
         return {
           success: true,
           data: {
@@ -2508,10 +2564,10 @@ export function registerPipelineHandlers(): void {
       | { success: false; error: string }
     > => {
       try {
-        const response = await listSharedTeams({
-          q: request.q,
-          limit: request.limit,
-        });
+        // The share dialogs' pickers wait on this read (CAN-9628).
+        const response = await withDialogReadBound((bound) =>
+          listSharedTeams({ q: request.q, limit: request.limit }, bound),
+        );
         return {
           success: true,
           data: {
@@ -3095,6 +3151,7 @@ function pipelineExecutionFanOut(
     onEvent: (event) => fanOutExecutionEvent(getWindow, event),
     onStepOutput: (event) => emitStepOutputEvent(getWindow, event),
     onSettled: (event) => {
+      settleAutomationPipelineRun(event);
       void Promise.resolve(
         getAppAdvisorWatcherService().handlePipelineTerminalEvent(event),
       ).catch(() => undefined);
@@ -3467,6 +3524,8 @@ function replayRefusal(error: unknown): ReplayRefusal {
 async function replayThroughLocalWorker(
   control: PipelineControlRequest,
   replay: (secrets: RedeemedExecutionSecrets) => Promise<ReplayResult>,
+  /** Stays in the app for a run the daemon has (CAN-9910 S3). */
+  appOnly = false,
 ): Promise<ReplayResult> {
   try {
     const stored = await readStoredPipelineExecution(
@@ -3499,6 +3558,7 @@ async function replayThroughLocalWorker(
       },
       'client',
       secretBindings,
+      appOnly,
     );
     return { success: true, data: state };
   } catch (error) {
@@ -3525,7 +3585,29 @@ export async function retryPipelineExecutionFromMain(
       },
     },
     (secrets) => retryOnLocalWorker(args, secrets),
+    // A Remote Control command keeps its receipt and event forwarding.
+    Boolean(args.portalCommandId || args.onEvent || args.onStepOutput),
   );
+}
+
+/**
+ * Split PR lockdown for an app replay (retry, matrix job retry, rerun):
+ * these re-execute through the executor directly, bypassing the guarded
+ * `startPipelineExecutionFromMain` chokepoint, so the worktree check is
+ * applied here. Refuses while a split holds the run's worktree and, when it
+ * does not, keeps a Split PR from locking it until the returned release
+ * runs, which the caller does once the run has started (CAN-9910 S3, as the
+ * daemon path holds it). A run stored without a scope is a worktree run when
+ * it names one, as the executor infers it.
+ */
+function holdReplaySplitStarts(
+  state: ExecutionState,
+  operation: string,
+): () => void {
+  const { project_id: projectId, worktree_id: worktreeId } = state;
+  if ((state.scope ?? 'worktree') !== 'worktree' || !projectId || !worktreeId)
+    return () => undefined;
+  return holdSplitStartsForWorkflowControl(projectId, worktreeId, operation);
 }
 
 async function retryOnLocalWorker(
@@ -3535,6 +3617,7 @@ async function retryOnLocalWorker(
   const { executionId, getWindow } = args;
   let releaseResourceGuard: (() => void) | null = null;
   let ownsExecutionReservation = false;
+  let releaseSplitStarts: (() => void) | undefined;
   try {
     const resourceGuard =
       getResourceMonitorService().reservePipelineExecutionStart();
@@ -3554,17 +3637,11 @@ async function retryOnLocalWorker(
       createMonitoredElectronExecutionRuntime(getWindow),
     );
     return await withReplayTargetRuntimeStartReservation(state, async () => {
-      // Split PR lockdown: `retryPipelineExecution` re-executes directly via
-      // the executor's internal `executeState`, bypassing the guarded
-      // `startPipelineExecutionFromMain` chokepoint entirely, so the
-      // worktree-scoped check must be re-applied at this seam.
-      if (state.scope === 'worktree' && state.project_id && state.worktree_id) {
-        assertNotSplitLocked(
-          state.project_id,
-          state.worktree_id,
-          'retrying a workflow execution',
-        );
-      }
+      // Held until the retried run has started.
+      releaseSplitStarts = holdReplaySplitStarts(
+        state,
+        'retrying a workflow execution',
+      );
       const preferences = await readPreferencesFile();
       const cwd = await resolveStoredExecutionCwd(state);
       const baseBranchEnv = await buildReplayBaseBranchEnv(cwd, state);
@@ -3611,6 +3688,8 @@ async function retryOnLocalWorker(
       releaseExecutionReservation(executionId);
     }
     return replayRefusal(error);
+  } finally {
+    releaseSplitStarts?.();
   }
 }
 
@@ -3675,6 +3754,7 @@ async function retryMatrixJobOnLocalWorker(
   activeMatrixRetryJobs.add(retryKey);
   let ownsReservation = false;
   let releaseResourceGuard: (() => void) | null = null;
+  let releaseSplitStarts: (() => void) | undefined;
   try {
     const resourceGuard =
       getResourceMonitorService().reservePipelineExecutionStart();
@@ -3688,13 +3768,11 @@ async function retryMatrixJobOnLocalWorker(
       createMonitoredElectronExecutionRuntime(getWindow),
     );
     return await withReplayTargetRuntimeStartReservation(state, async () => {
-      if (state.scope === 'worktree' && state.project_id && state.worktree_id) {
-        assertNotSplitLocked(
-          state.project_id,
-          state.worktree_id,
-          'retrying a workflow matrix job',
-        );
-      }
+      // Held until the retried job has started.
+      releaseSplitStarts = holdReplaySplitStarts(
+        state,
+        'retrying a workflow matrix job',
+      );
       prepareMatrixJobRetryState(structuredClone(state), request);
       const preferences = await readPreferencesFile();
       const cwd = await resolveStoredExecutionCwd(state);
@@ -3729,6 +3807,8 @@ async function retryMatrixJobOnLocalWorker(
     activeMatrixRetryJobs.delete(retryKey);
     if (ownsReservation) releaseExecutionReservation(request.executionId);
     throw error;
+  } finally {
+    releaseSplitStarts?.();
   }
 }
 
@@ -3745,7 +3825,7 @@ export async function cancelMatrixVariantFromMain(args: {
   validatePipelineRuntimeIdentifier(request.jobId, 'jobId');
   validatePipelineRuntimeIdentifier(request.variantJobId, 'variantJobId');
   let storedRun = false;
-  const { outcome, state: cancelled } = await controlPipelineThroughLocalWorker(
+  const settlement = await controlPipelineThroughLocalWorker(
     {
       operation: 'worker.pipeline.matrixVariant.cancel',
       params: {
@@ -3763,7 +3843,11 @@ export async function cancelMatrixVariantFromMain(args: {
     'client',
     [],
   );
-  if (!storedRun || outcome !== 'updated' || cancelled.status !== 'pending')
+  const { outcome, state: cancelled, resumeAfterCancel } = settlement;
+  if (
+    !resumeAfterCancel &&
+    (!storedRun || outcome !== 'updated' || cancelled.status !== 'pending')
+  )
     return cancelled;
 
   const runtime = createMonitoredElectronExecutionRuntime(getWindow);
@@ -3775,6 +3859,9 @@ export async function cancelMatrixVariantFromMain(args: {
     });
     return resumed.state;
   } catch (error) {
+    // The daemon already saved the pause. A refused Resume leaves that
+    // record and its owner intact, with no second write from this process.
+    if (resumeAfterCancel) throw error;
     const resumable = structuredClone(cancelled);
     resumable.status = 'paused';
     resumable.completed_at = undefined;
@@ -4597,6 +4684,12 @@ async function startPipelineExecutionFromMainInternal(args: {
         throw new PipelineDefinitionRemovedError();
       }
     }
+    // CAN-9550: asked of the text just admitted, before the run binds an
+    // owner or records anything (see `reviewHeldWorkflowRefusal`).
+    if (userPipelineId !== undefined) {
+      const held = await storedReviewHoldRefusal(userPipelineId);
+      if (held !== undefined) return { success: false, error: held };
+    }
     // A run chosen at a revision runs only that revision: a project file was
     // checked as it was read; a stored run is checked on the document core
     // admitted, and an inline one has nothing to check (CAN-7513).
@@ -4956,6 +5049,8 @@ export async function rerunPipelineExecutionFromMain(
       },
     },
     (secrets) => rerunOnLocalWorker({ ...args, rerunExecutionId }, secrets),
+    // A rerun starts a run of its own, in the app.
+    true,
   );
 }
 
@@ -4975,6 +5070,7 @@ async function rerunOnLocalWorker(
   activeRerunSources.add(executionId);
   let releaseResourceGuard: (() => void) | null = null;
   let rerunExecutionId: string | undefined;
+  let releaseSplitStarts: (() => void) | undefined;
   try {
     const resourceGuard =
       getResourceMonitorService().reservePipelineExecutionStart();
@@ -4985,17 +5081,11 @@ async function rerunOnLocalWorker(
       createMonitoredElectronExecutionRuntime(getWindow),
     );
     return await withReplayTargetRuntimeStartReservation(state, async () => {
-      // Split PR lockdown: `rerunPipelineExecution` re-executes directly via
-      // the executor's internal `executeState`, bypassing the guarded
-      // `startPipelineExecutionFromMain` chokepoint entirely, so the
-      // worktree-scoped check must be re-applied at this seam.
-      if (state.scope === 'worktree' && state.project_id && state.worktree_id) {
-        assertNotSplitLocked(
-          state.project_id,
-          state.worktree_id,
-          'starting over a workflow execution',
-        );
-      }
+      // Held until the rerun has started.
+      releaseSplitStarts = holdReplaySplitStarts(
+        state,
+        'starting over a workflow execution',
+      );
       const preferences = await readPreferencesFile();
       const cwd = await resolveStoredExecutionCwd(state);
       const baseBranchEnv = await buildReplayBaseBranchEnv(cwd, state);
@@ -5048,6 +5138,7 @@ async function rerunOnLocalWorker(
     return replayRefusal(error);
   } finally {
     releaseResourceGuard?.();
+    releaseSplitStarts?.();
   }
 }
 
@@ -5082,7 +5173,7 @@ export function registerExecutionHandlers(
             getAppAdvisorSurface(),
           ]),
       };
-      const { selectDaemonPipeline } = await import('./daemon-pipeline-route');
+      const { selectDaemonPipeline } = await resolvePipelineDaemonRoute();
       return withDaemonPipelineRoute(selectDaemonPipeline(context), () =>
         startPipelineExecutionFromMain({
           pipeline,
@@ -5206,6 +5297,10 @@ export function registerExecutionHandlers(
     },
   );
 
+  // Queued executions are owned by Electron main's hook pipeline manager, which
+  // is authoritative. The daemon reads the same queue files Electron writes, so
+  // merging daemon entries can surface phantom entries whose files haven't been
+  // cleaned up yet. Return only the in-process live list.
   registerIpcHandler(PIPELINE_CHANNELS.LIST_QUEUED_EXECUTIONS, async () => {
     try {
       const { listQueuedHookPipelines } = await import('../lib/hook-pipeline');
@@ -5227,13 +5322,35 @@ export function registerExecutionHandlers(
           };
         }
 
-        const state = await loadExecutionState(
+        const daemon = await getPipelineExecutionInDaemon(executionId);
+        if (!daemon.served) {
+          const state = await loadExecutionState(
+            executionId,
+            createElectronExecutionRuntime().executionsDir,
+          );
+          return {
+            success: true,
+            data: state ? withPipelineTransientRetryState(state) : null,
+          };
+        }
+        const state = daemon.data.execution;
+        if (state !== null) {
+          return {
+            success: true,
+            data: withPipelineTransientRetryState(state),
+          };
+        }
+        // daemon doesn't hold this run; fall back in-process so a run main
+        // started before the daemon is never invisible.
+        const inProcessState = await loadExecutionState(
           executionId,
           createElectronExecutionRuntime().executionsDir,
         );
         return {
           success: true,
-          data: state ? withPipelineTransientRetryState(state) : state,
+          data: inProcessState
+            ? withPipelineTransientRetryState(inProcessState)
+            : null,
         };
       } catch (error) {
         return { success: false, error: String(error) };
@@ -5252,6 +5369,9 @@ export function registerExecutionHandlers(
       request: { projectId: string; worktreeId?: string },
     ): Promise<{ pipelines: RemoteControlPipelineSummary[] }> => {
       const scope = worktreePipelineScope(request, { optionalWorktree: true });
+      // Always use in-process: daemon discovery is narrower (no symlinks, no
+      // extension pipelines), so the daemon list diverges from in-process on a
+      // valid worktree. Consistent with LIST_WORKTREE_EXECUTIONS.
       const { listPipelines } = await import('../services/pipelines-service');
       return {
         pipelines: await listPipelines({
@@ -5273,6 +5393,63 @@ export function registerExecutionHandlers(
       request: { projectId: string; worktreeId?: string; pipelineId: string },
     ): Promise<RemoteControlPipelineGetResult> => {
       const scope = worktreePipelineScope(request, { optionalWorktree: true });
+      if (
+        typeof request.pipelineId === 'string' &&
+        request.pipelineId.length > 0 &&
+        !isSharedPipelineLocalId(request.pipelineId)
+      ) {
+        // Validate locator before the daemon call so invalid ids fall through to
+        // getPipeline, which throws RemoteControlServiceError('invalid_payload')
+        // — the same error the in-process path gives.
+        let locatorValid = true;
+        try {
+          validatePipelineDefinitionLocator(request.pipelineId, 'pipelineId');
+        } catch {
+          locatorValid = false;
+        }
+        if (locatorValid) {
+          // Ownership gate: skip the daemon for a foreign project or worktreeId
+          // that in-process getPipeline would also reject. This keeps parity
+          // with the in-process path's resolvePipelineDefinitionTarget check.
+          const { resolveWorktreeScope } =
+            await import('../services/pipelines-service');
+          if (await resolveWorktreeScope(scope.projectId, scope.worktreeId)) {
+            try {
+              const daemon = await getWorktreePipelineInDaemon({
+                pipelineId: request.pipelineId,
+                projectId: scope.projectId,
+                ...(scope.worktreeId === undefined
+                  ? {}
+                  : { worktreeId: scope.worktreeId }),
+              });
+              if (daemon.served && daemon.found) {
+                // Apply the same context gate the in-process path applies:
+                // filterStoredPipelineContexts throws contextMismatch for a user
+                // pipeline installed for a different project.
+                const allowed = await filterStoredPipelineContexts(
+                  [{ id: request.pipelineId }],
+                  scope.projectId,
+                );
+                if (allowed.length > 0) {
+                  const { projectWorktreePipelineGetResult } =
+                    await import('../services/pipelines-service');
+                  return projectWorktreePipelineGetResult(
+                    parsePipelineText(daemon.data.document),
+                  );
+                }
+                // Filtered out: fall through to getPipeline which throws
+                // contextMismatch via assertStoredPipelineContext.
+              }
+              // !daemon.found: fall through to in-process discovery (may apply
+              // different rules: extensions, symlinks, path normalization).
+              // !daemon.served: fall back in-process on all platforms.
+            } catch {
+              // Unexpected daemon error; fall through to in-process getPipeline.
+            }
+          }
+          // Unknown project/worktree: fall through — getPipeline returns not_found.
+        }
+      }
       // The service validates the locator and reports a missing pipeline.
       const { getPipeline } = await import('../services/pipelines-service');
       return getPipeline({
@@ -5289,12 +5466,25 @@ export function registerExecutionHandlers(
     PIPELINE_CHANNELS.LIST_WORKTREE_EXECUTIONS,
     async (
       _event,
-      request: WorktreePipelineScope,
+      request: WorktreePipelineScope & { limit?: number },
     ): Promise<RemoteControlPipelineExecutionListResult> => {
       const scope = worktreePipelineScope(request);
+      // Always use in-process: same reasoning as GET_WORKTREE_EXECUTION.
+      // The daemon reads the same files but its strict project+worktree filter
+      // misses global-scope and directory-scope runs; re-merging both while
+      // preserving order and the limit bound adds complexity for minimal gain.
+      const limit =
+        typeof request.limit === 'number' &&
+        Number.isInteger(request.limit) &&
+        request.limit > 0
+          ? Math.min(request.limit, 500)
+          : undefined;
       const { listPipelineExecutions } =
         await import('../services/pipelines-service');
-      return listPipelineExecutions(scope);
+      return listPipelineExecutions({
+        ...scope,
+        ...(limit !== undefined ? { limit } : {}),
+      });
     },
   );
 
@@ -5306,6 +5496,10 @@ export function registerExecutionHandlers(
     ): Promise<RemoteControlPipelineRun | null> => {
       const scope = worktreePipelineScope(request);
       validateId(request.executionId, 'executionId');
+      // Always use in-process: getPipelineExecution runs under the serialized
+      // projection queue and calls notifyPipelineRunUpdate. The daemon reads the
+      // same files but skips both, so daemon-only results can miss in-flight
+      // state updates and suppress run-update events.
       const { getPipelineExecution } =
         await import('../services/pipelines-service');
       return getPipelineExecution({
@@ -5317,6 +5511,15 @@ export function registerExecutionHandlers(
 
   registerIpcHandler(PIPELINE_CHANNELS.LIST_EXECUTIONS, async () => {
     try {
+      // Daemon and Electron main read the same pipeline-executions directory.
+      // Use the daemon result when served; fall back to in-process otherwise.
+      const daemon = await listPipelineExecutionSummariesInDaemon();
+      if (daemon.served) {
+        return {
+          success: true,
+          data: daemon.data.executions,
+        };
+      }
       return {
         success: true,
         data: await listExecutionSummaries(
@@ -5358,18 +5561,16 @@ export function registerExecutionHandlers(
       }
       try {
         validateId(executionId, 'executionId');
-        const runtime = createElectronExecutionRuntime();
-        const snapshot = await readPipelineAdvisorSnapshot(
-          runtime.executionsDir,
-          executionId,
-        );
+        const { snapshot } = await getPipelineAdvisorInDaemon(executionId);
         return {
           success: true,
-          data: await hydrateAdvisorSnapshotPipelineStartedAt(
-            snapshot,
-            executionId,
-            runtime.executionsDir,
-          ),
+          data:
+            snapshot?.executionId === executionId
+              ? projectAdvisorSnapshot(
+                  snapshot,
+                  createElectronExecutionRuntime().executionsDir,
+                )
+              : null,
         };
       } catch (error) {
         return { success: false, error: toErrorMessage(error) };
@@ -5394,26 +5595,12 @@ export function registerExecutionHandlers(
         for (const executionId of executionIds ?? []) {
           validateId(executionId, 'executionId');
         }
-        const runtime = createElectronExecutionRuntime();
-        const snapshots = await listPipelineAdvisorSnapshots(
-          runtime.executionsDir,
-          executionIds,
-        );
+        const { snapshots } = await listPipelineAdvisorsInDaemon(executionIds);
+        const { executionsDir } = createElectronExecutionRuntime();
         return {
           success: true,
-          data: (
-            await Promise.all(
-              snapshots.map((snapshot) =>
-                hydrateAdvisorSnapshotPipelineStartedAt(
-                  snapshot,
-                  snapshot.executionId,
-                  runtime.executionsDir,
-                ),
-              ),
-            )
-          ).filter(
-            (snapshot): snapshot is PipelineAdvisorSnapshot =>
-              snapshot !== null,
+          data: snapshots.map((snapshot) =>
+            projectAdvisorSnapshot(snapshot, executionsDir),
           ),
         };
       } catch (error) {
@@ -5431,22 +5618,57 @@ export function registerExecutionHandlers(
       if (typeof hidden !== 'boolean') {
         return { success: false, error: 'hidden must be a boolean' };
       }
-      try {
-        const state = await setExecutionHidden(
-          executionId,
-          hidden,
-          createElectronExecutionRuntime().executionsDir,
-        );
-        if (!state) {
-          return {
-            success: false,
-            error: `Execution "${executionId}" not found`,
-          };
+      return withPipelineExecutionVisibilityWrite(executionId, async () => {
+        try {
+          // Main writes active or reserved runs: the daemon's owner fence
+          // refuses a fresh write on them. Settle any older daemon request
+          // before main's local write so it cannot overwrite a newer choice.
+          if (hasActiveExecution(executionId)) {
+            await reconcilePendingPipelineExecutionVisibilityInDaemon(
+              executionId,
+            );
+          } else {
+            const daemon = await setPipelineExecutionHiddenInDaemon(
+              executionId,
+              hidden,
+            );
+            if (daemon.served && daemon.found) {
+              return {
+                success: true,
+                data: daemon.data.execution,
+              };
+            }
+            // The daemon settled the key without writing. Main writes only a
+            // run it now holds (reserved or started since the check above);
+            // the store's owner fence admits that write under the
+            // cross-process lock. Any other run is not main's to write.
+            if (daemon.served && !hasActiveExecution(executionId)) {
+              return {
+                success: false,
+                error:
+                  daemon.reason === 'owned_elsewhere'
+                    ? `Execution "${executionId}" is running in another process`
+                    : `Execution "${executionId}" not found`,
+              };
+            }
+            // !daemon.served: fall back in-process before dispatch.
+          }
+          const state = await setExecutionHidden(
+            executionId,
+            hidden,
+            createElectronExecutionRuntime().executionsDir,
+          );
+          if (!state) {
+            return {
+              success: false,
+              error: `Execution "${executionId}" not found`,
+            };
+          }
+          return { success: true, data: state };
+        } catch (error) {
+          return { success: false, error: String(error) };
         }
-        return { success: true, data: state };
-      } catch (error) {
-        return { success: false, error: String(error) };
-      }
+      });
     },
   );
 
@@ -5470,6 +5692,39 @@ export function registerExecutionHandlers(
       try {
         const runtime = createMonitoredElectronExecutionRuntime();
         const active = getActiveExecutionHandle(executionId);
+        if (!active) {
+          const daemon = await readPipelineReportFileInDaemon(
+            executionId,
+            kind,
+          );
+          if (daemon.served) {
+            if ('error' in daemon) {
+              // If the execution wasn't found by the daemon, fall through to
+              // the in-process read to cover runs main started before the daemon.
+              if (daemon.code !== 'core.pipeline.executionNotFound') {
+                return { success: false, error: daemon.error };
+              }
+            } else {
+              const projectedPath = path.resolve(
+                runtime.executionsDir,
+                daemon.data.relativePath,
+              );
+              if (
+                !isPathInsideExecutionsDir(runtime.executionsDir, projectedPath)
+              ) {
+                return { success: false, error: 'Invalid report file path' };
+              }
+              return {
+                success: true,
+                data: {
+                  content: daemon.data.content,
+                  filePath: projectedPath,
+                },
+              };
+            }
+          }
+          // !daemon.served or executionNotFound: fall back in-process.
+        }
         const state =
           active?.getState() ??
           (await loadExecutionState(executionId, runtime.executionsDir));
@@ -5544,16 +5799,30 @@ export function registerExecutionHandlers(
                 undefined,
               );
 
-      if (!isPathInsideExecutionsDir(runtime.executionsDir, resolvedPath)) {
+      const relativePath = relativeToExecutionsDir(
+        runtime.executionsDir,
+        resolvedPath,
+      );
+      if (relativePath === null) {
         return { success: false, error: 'Invalid log file path' };
       }
 
       try {
+        const format = options?.format === 'text' ? 'text' : 'lines';
+        // Preserve process-local generation for active positioned writers in Electron main.
+        if (getStepLogGeneration(resolvedPath) === undefined) {
+          const daemon = await readPipelineStepLogInDaemon(
+            { kind: 'relativePath' as const, relativePath },
+            format,
+          );
+          if (daemon.served) {
+            return { success: true, data: daemon.data };
+          }
+          // !daemon.served: fall back in-process on all platforms.
+        }
         // `lines` stays the default for every existing reader; `text` adds the
         // byte-exact snapshot the log catch-up reconciliation joins against.
-        const data = await readStepLogFile(resolvedPath, {
-          format: options?.format === 'text' ? 'text' : 'lines',
-        });
+        const data = await readStepLogFile(resolvedPath, { format });
         return { success: true, data };
       } catch (error) {
         return { success: false, error: String(error) };

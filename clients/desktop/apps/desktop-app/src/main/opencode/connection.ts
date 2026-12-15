@@ -19,6 +19,7 @@ import {
   beginOpenCodeAvailabilityProbe,
   invalidateOpenCodeRuntimeAvailability,
 } from './runtime-availability';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -45,17 +46,24 @@ import { readOpenCodeProviderConfig } from '@canopy/desktop-shared/node/opencode
 import {
   readPreferencesFile,
   readPreferencesFileDetailed,
-  updatePreferencesFile,
+  syncPreferencesFromAuthority,
   getOpenCodeEnabledRevision,
 } from '../lib/preferences-store';
 import { getEnhancedEnv } from '../pipelines/config-paths';
 import { OpenCodeRuntimeInstaller } from './runtime-installer';
+import {
+  connectOpenCodeOnDaemon,
+  instructOpenCodeOnDaemon,
+  OpenCodeDaemonRefusal,
+  OpenCodeDaemonUnavailableError,
+  readOpenCodeStatusOnDaemon,
+} from './daemon-opencode-route';
 import type { ProviderProcessSpawner } from '@canopy/desktop-shared/node/provider-process/spawn';
 import {
   openCodeProcessOwner,
   spawnOpenCodeProcessForWorkerRun,
   type OpenCodeProcessOwner,
-} from '../agent-runs/opencode-worker-runtime';
+} from '@canopy/core-runtime/node/agent/providers/opencode';
 
 let generation = 0;
 let cached:
@@ -73,6 +81,13 @@ interface Discovery {
 let discovery: Discovery | undefined;
 let connecting = false;
 let setupAbort: AbortController | undefined;
+/**
+ * The `opencodeEnabled` value main's own last setup settled (CAN-9909). The
+ * daemon writes the preference; its commit reaches main as a foreign commit
+ * after the setup already revoked and published, so that echo revokes
+ * nothing.
+ */
+let settledEnabled: boolean | undefined;
 const live = new Set<{ abort: AbortController; done: Promise<void> }>();
 
 function artifact(): ReturnType<typeof getOpenCodeRuntimeArtifact> {
@@ -111,6 +126,10 @@ function artifact(): ReturnType<typeof getOpenCodeRuntimeArtifact> {
   };
 }
 
+/**
+ * Electron main keeps runtime install and verification until a production
+ * split agent worker exists (CAN-9909, RC-10 / CAN-3745).
+ */
 function installer(): OpenCodeRuntimeInstaller {
   const selected = artifact();
   if (!selected) throw new Error('OpenCode is not available on this device.');
@@ -122,8 +141,14 @@ function installer(): OpenCodeRuntimeInstaller {
   });
 }
 
+/**
+ * The connection's status. Settings reads it from the daemon (`fromDaemon`,
+ * CAN-9909); main's own availability checks read the installed runtime and
+ * the preference here, without a daemon round trip.
+ */
 export async function opencodeConnectionStatus(options?: {
   allowPreferenceRecovery?: boolean;
+  fromDaemon?: boolean;
 }): Promise<OpenCodeConnectionStatus> {
   const publish = beginOpenCodeAvailabilityProbe();
   const epoch = generation;
@@ -132,13 +157,26 @@ export async function opencodeConnectionStatus(options?: {
   const selected = artifact();
   const installed = !!selected && (await installer().isInstalled());
   let opencodeEnabled: boolean;
-  if (options?.allowPreferenceRecovery === false) {
-    const read = await readPreferencesFileDetailed();
-    opencodeEnabled =
-      read.authority !== 'unreadable' &&
-      read.preferences.opencodeEnabled === true;
+  // A daemon that can't take the read (nothing sent) falls back to the same
+  // read-only preference read main's own leases use.
+  const fromDaemon =
+    options?.fromDaemon === true
+      ? await readOpenCodeStatusOnDaemon().catch((error: unknown) => {
+          if (error instanceof OpenCodeDaemonUnavailableError) return null;
+          throw error;
+        })
+      : null;
+  if (fromDaemon !== null) {
+    opencodeEnabled = fromDaemon.enabled && !fromDaemon.setupRunning;
   } else {
-    opencodeEnabled = (await readPreferencesFile()).opencodeEnabled === true;
+    if (options?.allowPreferenceRecovery === false) {
+      const read = await readPreferencesFileDetailed();
+      opencodeEnabled =
+        read.authority !== 'unreadable' &&
+        read.preferences.opencodeEnabled === true;
+    } else {
+      opencodeEnabled = (await readPreferencesFile()).opencodeEnabled === true;
+    }
   }
   const enabled = !connecting && opencodeEnabled;
   // Setup commits without revoking its model-discovery generation. Reads begun
@@ -538,6 +576,31 @@ function observeOpenCodeConnection(
  */
 export interface OpenCodeRevokeOptions {
   beforeRevoke?: () => void;
+  /** The daemon's id for this setup: its progress, cancel and enable. */
+  operationId?: string;
+}
+
+/**
+ * Brings main's preferences view up to the daemon's committed value before a
+ * setup settles, so the commit's echo finds `settledEnabled` already set.
+ */
+async function syncAfterSetup(): Promise<void> {
+  await syncPreferencesFromAuthority().catch(() => undefined);
+}
+
+/**
+ * A committed `opencodeEnabled` change reached main (CAN-9909: only the
+ * daemon writes it). Main's own setup already revoked and published, so its
+ * echo, and any commit while a setup runs, revokes nothing; any other change
+ * revokes every live runtime, as before. Resolves whether it revoked.
+ */
+export async function handleOpenCodeEnabledCommitted(
+  enabled: boolean,
+): Promise<boolean> {
+  if (connecting || settledEnabled === enabled) return false;
+  settledEnabled = enabled;
+  await revokeOpenCodeRuntimes();
+  return true;
 }
 
 export async function connectOpenCode(
@@ -563,76 +626,122 @@ export async function connectOpenCode(
   );
 }
 
+/** Aborts any in-flight setup in this process (used on app quit). */
+export function abortOpenCodeSetup(): void {
+  setupAbort?.abort();
+}
+
+/**
+ * One Settings setup (CAN-9909, RC-10 / CAN-3745). The daemon admits and
+ * reserves the setup and saves `opencodeEnabled: false` (`connect`); only
+ * once that succeeds does main revoke its live runtimes, install (or verify)
+ * the pinned runtime and discover models and accounts; then the daemon saves
+ * `opencodeEnabled: true` for that same setup (`enable`). A refusal before
+ * admission touches nothing. A failure after admission and before `enable`
+ * ends the daemon's setup with nothing enabled; one after `enable` puts
+ * `false` back through the daemon.
+ */
 async function connectOpenCodeImpl(
   signal: AbortSignal,
   progress: (status: OpenCodeConnectionStatus) => void,
   options: OpenCodeRevokeOptions,
 ): Promise<OpenCodeConnectionStatus> {
   if (connecting) throw new Error('OpenCode setup is already running.');
+  signal.throwIfAborted();
+  const selected = artifact();
+  const runtimeInstaller = installer();
+  options.beforeRevoke?.();
   connecting = true;
   const controller = new AbortController();
   setupAbort = controller;
   signal = AbortSignal.any([signal, controller.signal]);
-  let epoch = generation;
-  let enabledRevision: number | undefined;
+  const operationId = options.operationId ?? randomUUID();
+  let started = false;
+  let enabled = false;
   try {
+    try {
+      await connectOpenCodeOnDaemon(operationId, signal);
+      started = true;
+    } catch (error) {
+      if (
+        !(error instanceof OpenCodeDaemonUnavailableError) &&
+        !(error instanceof OpenCodeDaemonRefusal)
+      ) {
+        started = true;
+      }
+      throw error;
+    }
+    signal.throwIfAborted();
     options.beforeRevoke?.();
+    settledEnabled = false;
     await revokeOpenCodeRuntimes();
-    epoch = generation;
-    await updatePreferencesFile((preferences) => ({
-      ...preferences,
-      opencodeEnabled: false,
-    }));
-    broadcastPreferencesChanged();
-    const base = await opencodeConnectionStatus();
-    await installer().install(signal, (phase, percent) =>
-      progress({ ...base, phase, percent }),
-    );
+    const epoch = generation;
+    signal.throwIfAborted();
+    const base: OpenCodeConnectionStatus = {
+      supported: true,
+      installed: await runtimeInstaller.isInstalled(),
+      enabled: false,
+      version: OPENCODE_RUNTIME_VERSION,
+      phase: 'idle',
+      archiveBytes: selected?.archiveBytes,
+    };
+    await runtimeInstaller.install(signal, (phase, percent) => {
+      if (!signal.aborted)
+        progress({
+          ...base,
+          phase,
+          ...(percent === undefined ? {} : { percent }),
+        });
+    });
+    signal.throwIfAborted();
     progress({ ...base, installed: true, phase: 'discovering' });
     const { models, accounts } = await discover(signal, false);
     signal.throwIfAborted();
-    await updatePreferencesFile(
-      (preferences) => {
-        signal.throwIfAborted();
-        assertOpenCodeConnectionGeneration(epoch);
-        return { ...preferences, opencodeEnabled: true };
-      },
-      () => {
-        enabledRevision = getOpenCodeEnabledRevision();
-      },
-    );
+    assertOpenCodeConnectionGeneration(epoch);
+    await instructOpenCodeOnDaemon('core.opencode.connection.enable', {
+      operationId,
+    });
+    enabled = true;
+    await syncAfterSetup();
     signal.throwIfAborted();
     assertOpenCodeConnectionGeneration(epoch);
-    // Keep the final asynchronous status read inside our rollback boundary.
-    const status = await opencodeConnectionStatus();
-    signal.throwIfAborted();
-    assertOpenCodeConnectionGeneration(epoch);
+    settledEnabled = true;
     cached = { generation: epoch, expires: Date.now() + 60_000, models };
     initOpenCodeModels(models);
     publishOpenCodeAccounts(accounts);
+    const status: OpenCodeConnectionStatus = {
+      supported: true,
+      installed: true,
+      enabled: true,
+      version: OPENCODE_RUNTIME_VERSION,
+      phase: 'connected',
+      archiveBytes: selected?.archiveBytes,
+    };
     // Public status suppresses availability while setup is pending. This reply
     // describes the committed result after the final cancellation check.
     // Publish that same result for Portal snapshots without another status IPC.
-    // `status.enabled` is false while `connecting` is set, so it is left out.
     // Keep no await between here and the `finally` that clears `connecting`:
     // a status read started in between would publish false again.
     beginOpenCodeAvailabilityProbe()(status.supported && status.installed);
-    return {
-      ...status,
-      enabled: true,
-      phase: status.installed ? 'connected' : 'idle',
-    };
+    return status;
   } catch (error) {
-    // Revocation can change the runtime generation during the durable write.
-    // Roll back our own committed enablement, preserving later user changes.
-    if (enabledRevision !== undefined) {
-      await updatePreferencesFile((preferences) =>
-        getOpenCodeEnabledRevision() === enabledRevision
-          ? { ...preferences, opencodeEnabled: false }
-          : null,
-      );
+    if (enabled) {
+      // Roll back this setup's own enablement through its one writer.
+      await instructOpenCodeOnDaemon('core.opencode.connection.disconnect', {})
+        .then(() => {
+          settledEnabled = false;
+        })
+        .catch(() => undefined);
+    } else if (started) {
+      // End the daemon's setup with nothing enabled.
+      await instructOpenCodeOnDaemon('core.opencode.connection.cancel', {
+        operationId,
+      }).catch(() => undefined);
     }
-    throw error;
+    await syncAfterSetup();
+    // A Stop or the setup's bound reads as the caller's own abort, as it did
+    // when main installed, never as a refusal.
+    throw signal.aborted ? signal.reason : error;
   } finally {
     if (setupAbort === controller) setupAbort = undefined;
     connecting = false;
@@ -640,33 +749,31 @@ async function connectOpenCodeImpl(
   }
 }
 
+/**
+ * The daemon saves `opencodeEnabled: false` (CAN-9909), and only once it has
+ * main revokes its live runtimes: a daemon that can't take or refuses the
+ * save leaves every runtime running. New runtimes are held off meanwhile.
+ * `beforeRevoke` runs before the save and again right before the revoke,
+ * with nothing awaited in between; a refusal there revokes nothing.
+ */
 export async function disconnectOpenCode(
   options: OpenCodeRevokeOptions = {},
 ): Promise<void> {
-  // Checked before the preference changes too; the check right before the
-  // revoke is the one that holds, and a refusal there puts the preference
-  // back, so a refused disconnect changes nothing.
+  if (connecting) throw new Error('OpenCode setup is already running.');
   options.beforeRevoke?.();
-  let wasEnabled: unknown;
-  await updatePreferencesFile((preferences) => {
-    wasEnabled = preferences.opencodeEnabled;
-    return { ...preferences, opencodeEnabled: false };
-  });
+  connecting = true;
   try {
+    await instructOpenCodeOnDaemon('core.opencode.connection.disconnect', {});
+    // Saved: its echo revokes nothing; the revoke below is this setup's.
+    settledEnabled = false;
     options.beforeRevoke?.();
-  } catch (error) {
-    await updatePreferencesFile((preferences) => ({
-      ...preferences,
-      opencodeEnabled: wasEnabled === true,
-    }));
-    broadcastPreferencesChanged();
-    throw error;
-  }
-  observeOpenCodeRuntime(false, 'in_app');
-  resetOpenCodeAccountConnection();
-  try {
-    await revokeOpenCodeRuntimes();
+    const revoked = revokeOpenCodeRuntimes();
+    observeOpenCodeRuntime(false, 'in_app');
+    resetOpenCodeAccountConnection();
+    await revoked;
+    await syncAfterSetup();
   } finally {
+    connecting = false;
     broadcastPreferencesChanged();
   }
 }

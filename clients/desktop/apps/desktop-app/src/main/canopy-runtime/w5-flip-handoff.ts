@@ -32,7 +32,7 @@ import {
   noteElectronW5Handoff,
 } from './electron-daemon-access';
 import type { W5FlipHandoffInput } from './w5-flip-handoff-sequence';
-import type { W5BackupRefusal } from '../lib/w5-backup';
+import type { W5BackupRefusal } from '@canopy/core-runtime/node/w5/backup';
 
 /*
  * TRANSITIONAL (CAN-5543, GB12): the flip launch's W5 startup. Installs the

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { sanitizeEnvVars } from '@canopy/execution-engine/lib/mcp-security';
@@ -6,18 +7,24 @@ import {
   GIT_BRANCH_LIST_REF_ARGS,
   GIT_CONVENTIONAL_DEFAULT_BRANCHES,
   gitChangeSetReadArgs,
+  type GitReviewFingerprintRead,
 } from '@canopy/core-runtime/node/git';
 import {
   AUDITED_GIT_FOR_WINDOWS,
   bareInitEnvironment,
   dischargesFsmonitor,
+  isRepositoryCommand,
+  lazyFetchRefused,
   readsWorkingTree,
+  REPOSITORY_CLOSURE,
   fsmonitorDischargeAudited,
   gitRepositoryCommandFor,
   type GitReadCommand,
+  type GitReadPlan,
   linuxProbeEnvironment,
   nonInteractiveEnvironment,
   planGitReadCommand,
+  requiresWindowsContainment,
   windowsChildEnvironment,
 } from '../git-read/commands';
 import {
@@ -96,6 +103,8 @@ const input = new Uint8Array([0x61, 0, 0xff, 0]);
 /** The supplied environment plus Git's non-interactive switches (D8). */
 const NON_INTERACTIVE = { ...ENV, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }; // prettier-ignore
 const CHANGE_SET_PREFIX = ['--no-optional-locks', '-c', 'core.fsmonitor='];
+/** CAN-9912 activity object reads: no askpass helper and no transport. */
+const ACTIVITY_OBJECT_PREFIX = [...CHANGE_SET_PREFIX, '-c', 'core.askPass=', '-c', 'protocol.allow=never', '-c', 'fetch.recurseSubmodules=canopy-activity-read-no-fetch']; // prettier-ignore
 /** Change-set reads never fetch a partial clone's missing objects. */
 const CHANGE_SET_ENV = { ...NON_INTERACTIVE, GIT_NO_LAZY_FETCH: '1' };
 const OID = 'a'.repeat(40);
@@ -114,6 +123,7 @@ const REPOSITORY_ROWS: Row<
   [{ kind: 'git-origin-url', executable: git }, git, ['remote', 'get-url', 'origin'], 8 * MiB, undefined, 'graceful', NON_INTERACTIVE], // prettier-ignore
   [{ kind: 'git-remote-names', executable: git }, git, ['remote'], 8 * MiB, undefined, 'graceful', NON_INTERACTIVE], // prettier-ignore
   [{ kind: 'git-dir', executable: git }, git, ['rev-parse', '--git-dir'], 8 * MiB, undefined, 'graceful', NON_INTERACTIVE], // prettier-ignore
+  [{ kind: 'git-toplevel', executable: git }, git, ['rev-parse', '--show-toplevel'], 8 * MiB, undefined, 'graceful', NON_INTERACTIVE], // prettier-ignore
   [{ kind: 'git-remote-head', executable: git }, git, ['ls-remote', '--symref', 'origin', 'HEAD'], 8 * MiB, 30_000, 'force', NON_INTERACTIVE], // prettier-ignore
   [{ kind: 'git-origin-head', executable: git }, git, ['symbolic-ref', 'refs/remotes/origin/HEAD'], 8 * MiB, 30_000, 'force', NON_INTERACTIVE], // prettier-ignore
   [{ kind: 'git-origin-branch', executable: git, branch: 'develop' }, git, ['rev-parse', '--verify', 'refs/remotes/origin/develop'], 8 * MiB, 30_000, 'graceful', NON_INTERACTIVE], // prettier-ignore
@@ -127,7 +137,7 @@ const REPOSITORY_ROWS: Row<
   [{ kind: 'git-unmerged-files', executable: git }, git, [...CHANGE_SET_PREFIX, 'ls-files', '--unmerged', '-z'], 32 * MiB, undefined, 'graceful', CHANGE_SET_ENV], // prettier-ignore
   [{ kind: 'git-object-exists', executable: git, object: OID }, git, [...CHANGE_SET_PREFIX, 'rev-parse', '--verify', '--quiet', `${OID}^{object}`], 32 * MiB, undefined, 'graceful', CHANGE_SET_ENV], // prettier-ignore
 ];
-/** The CAN-6803 fact reads: POSIX only, outside the Windows manifest. */
+/** The CAN-6803 fact reads and head-commit: admitted in the Windows manifest too (CAN-9905). */
 const FACT_ROWS: Row<
   Extract<GitReadCommand, { readonly executable: string }>
 >[] = [
@@ -135,6 +145,7 @@ const FACT_ROWS: Row<
   [{ kind: 'git-ref-object', executable: git, ref: 'refs/heads/topic' }, git, ['rev-parse', '--verify', '--quiet', '--end-of-options', 'refs/heads/topic^{object}'], 8 * MiB, 5000, 'graceful', NON_INTERACTIVE], // prettier-ignore
   [{ kind: 'git-merge-base', executable: git, ref: 'origin/topic' }, git, ['merge-base', '--', 'origin/topic', 'HEAD'], 8 * MiB, 5000, 'graceful', NON_INTERACTIVE], // prettier-ignore
   [{ kind: 'git-origin-ref-object', executable: git, ref: `refs/remotes/origin/${'t'.repeat(280)}` }, git, ['rev-parse', '--verify', '--quiet', '--end-of-options', `refs/remotes/origin/${'t'.repeat(280)}^{object}`], 8 * MiB, 5000, 'graceful', NON_INTERACTIVE], // prettier-ignore
+  [{ kind: 'git-head-commit', executable: git }, git, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], 4096, 2000, 'graceful', NON_INTERACTIVE], // prettier-ignore
 ];
 
 const TABLE: Record<'darwin' | 'linux' | 'win32', Row[]> = {
@@ -157,7 +168,7 @@ const TABLE: Record<'darwin' | 'linux' | 'win32', Row[]> = {
     ...FACT_ROWS,
   ],
   win32: [
-    ...REPOSITORY_ROWS.map(
+    ...[...REPOSITORY_ROWS, ...FACT_ROWS].map(
       ([command, , args, maxBuffer, timeoutMs, killMode, env]): Row => [
         { ...command, executable: 'git.exe' },
         'git.exe',
@@ -358,6 +369,7 @@ describe('repository reads', () => {
     { kind: 'origin-url' },
     { kind: 'remote-names' },
     { kind: 'git-dir' },
+    { kind: 'toplevel' },
     { kind: 'remote-head' },
     { kind: 'origin-head' },
     ...GIT_CONVENTIONAL_DEFAULT_BRANCHES.map((branch) => ({
@@ -386,6 +398,7 @@ describe('repository reads', () => {
       'remote get-url origin',
       'remote',
       'rev-parse --git-dir',
+      'rev-parse --show-toplevel',
       'ls-remote --symref origin HEAD',
       'symbolic-ref refs/remotes/origin/HEAD',
       'rev-parse --verify refs/remotes/origin/main',
@@ -425,11 +438,22 @@ describe('repository reads', () => {
   });
 
   it('admits the exact repository manifest on win32 with unchanged argv and limits', () => {
-    for (const read of READS)
+    for (const read of [
+      ...READS,
+      { kind: 'symbolic-head' },
+      { kind: 'ref-object', ref: 'refs/heads/topic' },
+      { kind: 'origin-ref-object', branchRef: 'refs/heads/topic' },
+      { kind: 'merge-base', ref: 'origin/topic' },
+      { kind: 'head-commit' },
+    ])
       expect(gitRepositoryCommandFor('win32', read)('git.exe').kind).toBe(
         gitRepositoryCommandFor('linux', read)('git').kind,
       );
-    for (const [command, , args, maxBuffer, timeoutMs] of REPOSITORY_ROWS)
+    for (const [command, , args, maxBuffer, timeoutMs] of [
+      ...REPOSITORY_ROWS,
+      ...FACT_ROWS,
+    ]) {
+      expect(isRepositoryCommand(command.kind)).toBe(true);
       expect(
         planGitReadCommand(
           'win32',
@@ -437,6 +461,117 @@ describe('repository reads', () => {
           WIN_ENV,
         ),
       ).toMatchObject({ args, maxBuffer, timeoutMs });
+    }
+    expect(REPOSITORY_CLOSURE['git-symbolic-head']).toEqual({
+      workingTree: false,
+      helpers: 'none',
+    });
+    for (const kind of [
+      'git-ref-object',
+      'git-origin-ref-object',
+      'git-merge-base',
+      'git-head-commit',
+    ] as const) {
+      expect(REPOSITORY_CLOSURE[kind]).toEqual({
+        workingTree: false,
+        helpers: 'lazy-fetch',
+      });
+      expect(readsWorkingTree(kind)).toBe(false);
+    }
+    expect(readsWorkingTree('git-symbolic-head')).toBe(false);
+    expect(isRepositoryCommand('git-review-read')).toBe(false);
+    expect(
+      thrown(() => gitRepositoryCommandFor('win32', { kind: 'review-head' })),
+    ).toMatchObject({ code: 'unsupported_command' });
+
+    // CAN-9912: blob-size and blob-content are admitted in the Windows manifest,
+    // never touch the working tree, disable fsmonitor & lazy fetch, and strip ASKPASS.
+    expect(isRepositoryCommand('git-blob-size')).toBe(true);
+    expect(isRepositoryCommand('git-blob-content')).toBe(true);
+    expect(REPOSITORY_CLOSURE['git-blob-size']).toEqual({
+      workingTree: false,
+      helpers: 'lazy-fetch',
+    });
+    expect(REPOSITORY_CLOSURE['git-blob-content']).toEqual({
+      workingTree: false,
+      helpers: 'lazy-fetch',
+    });
+    expect(readsWorkingTree('git-blob-size')).toBe(false);
+    expect(readsWorkingTree('git-blob-content')).toBe(false);
+
+    const blobSizeCmd = gitRepositoryCommandFor('win32', {
+      kind: 'blob-size',
+      revision: 'HEAD',
+      filePath: 'src\\a.ts',
+    })('git.exe');
+    const blobSizePlan = planGitReadCommand('win32', blobSizeCmd, {
+      ...WIN_ENV,
+      GIT_ASKPASS: '/bin/false',
+      SSH_ASKPASS: '/bin/false',
+    });
+    expect(blobSizePlan.args).toEqual([
+      ...ACTIVITY_OBJECT_PREFIX,
+      'cat-file',
+      '-s',
+      '--end-of-options',
+      'HEAD:src/a.ts',
+    ]);
+    expect(blobSizePlan.env['GIT_NO_LAZY_FETCH']).toBe('1');
+    expect(blobSizePlan.env['GIT_TERMINAL_PROMPT']).toBe('0');
+    expect(blobSizePlan.env['GIT_ASKPASS']).toBeUndefined();
+    expect(blobSizePlan.env['SSH_ASKPASS']).toBeUndefined();
+    expect(blobSizePlan.killMode).toBe('force');
+
+    const blobContentCmd = gitRepositoryCommandFor('linux', {
+      kind: 'blob-content',
+      revision: OID,
+      filePath: 'assets/pixel.png',
+      maxBytes: 4096,
+      truncateAtMaxBytes: true,
+    })('git');
+    const blobContentPlan = planGitReadCommand('linux', blobContentCmd, {
+      PATH: '/usr/bin',
+      GIT_ASKPASS: '/bin/false',
+    });
+    expect(blobContentPlan).toMatchObject({
+      args: [
+        ...ACTIVITY_OBJECT_PREFIX,
+        'cat-file',
+        'blob',
+        '--end-of-options',
+        `${OID}:assets/pixel.png`,
+      ],
+      maxBuffer: 4096,
+      binary: true,
+      truncateOnMaxBuffer: true,
+      killMode: 'force',
+    });
+    expect(blobContentPlan.env['GIT_NO_LAZY_FETCH']).toBe('1');
+    expect(blobContentPlan.env['GIT_ASKPASS']).toBeUndefined();
+
+    for (const badBlob of [
+      { kind: 'blob-size', revision: 'HEAD', filePath: '../secret.txt' },
+      { kind: 'blob-size', revision: 'HEAD', filePath: '/etc/passwd' },
+      { kind: 'blob-size', revision: 'main', filePath: 'a.ts' },
+      {
+        kind: 'blob-content',
+        revision: 'HEAD',
+        filePath: 'a.ts',
+        maxBytes: 0,
+        truncateAtMaxBytes: false,
+      },
+      {
+        kind: 'blob-content',
+        revision: 'HEAD',
+        filePath: 'a.ts',
+        maxBytes: 100 * 1024 * 1024,
+        truncateAtMaxBytes: false,
+      },
+    ]) {
+      expect(
+        thrown(() => gitRepositoryCommandFor('linux', badBlob)),
+      ).toMatchObject({ code: 'invalid_request' });
+    }
   });
 
   it.each<[string, unknown]>([
@@ -485,6 +620,69 @@ describe('repository reads', () => {
     const command: GitReadCommand = { kind: 'git-origin-branch', executable: git, branch: 'main' }; // prettier-ignore
     Reflect.set(command, 'branch', 'x');
     expect(thrown(() => planGitReadCommand('darwin', command, ENV))).toMatchObject({ code: 'invalid_request' }); // prettier-ignore
+  });
+
+  // CAN-9912: the folder check starts Git in a trusted local folder and lets
+  // Git enter the picked one with -C, so a stalled network folder stalls the
+  // supervised child, never the host's synchronous process launch.
+  it.each([
+    ['darwin', '/opt/git', ENV, '/Users/me/work/widget'],
+    ['linux', '/opt/git', ENV, '/home/me/work/widget'],
+    ['win32', 'git.exe', WIN_ENV, '\\\\server\\share\\widget'],
+    ['win32', 'git.exe', WIN_ENV, 'C:\\work\\widget'],
+  ] as const)(
+    'enters a %s folder with -C for git-dir and toplevel',
+    (os, executable, env, directory) => {
+      for (const [kind, flag] of [
+        ['git-dir', '--git-dir'],
+        ['toplevel', '--show-toplevel'],
+      ] as const) {
+        const command = gitRepositoryCommandFor(os, { kind, directory })(executable); // prettier-ignore
+        expect(planGitReadCommand(os, command, env).args).toEqual(['-C', directory, 'rev-parse', flag]); // prettier-ignore
+      }
+    },
+  );
+
+  // CAN-9912: the host tells Git's "cannot change to" apart from "not a git
+  // repository" by its text, so a -C read runs with untranslated messages:
+  // LC_ALL=C, and no other spelling of LC_ALL or LANGUAGE.
+  it.each([
+    ['darwin', '/opt/git', ENV, '/Users/me/work/widget'],
+    ['win32', 'git.exe', WIN_ENV, '\\\\server\\share\\widget'],
+  ] as const)(
+    'runs a %s -C read with untranslated Git messages',
+    (os, executable, env, directory) => {
+      const localized = { ...env, LANGUAGE: 'de', lc_all: 'de_DE.UTF-8', LANG: 'de_DE.UTF-8' }; // prettier-ignore
+      for (const kind of ['git-dir', 'toplevel'] as const) {
+        const entered = planGitReadCommand(os, gitRepositoryCommandFor(os, { kind, directory })(executable), localized).env; // prettier-ignore
+        expect(Object.keys(entered).filter((key) => ['LC_ALL', 'LANGUAGE'].includes(key.toUpperCase()))).toEqual(['LC_ALL']); // prettier-ignore
+        expect(entered).toMatchObject({ LC_ALL: 'C', LANG: 'de_DE.UTF-8', GIT_TERMINAL_PROMPT: '0' }); // prettier-ignore
+        // A read in its own cwd keeps the caller's locale.
+        const own = planGitReadCommand(os, gitRepositoryCommandFor(os, { kind })(executable), localized).env; // prettier-ignore
+        expect(own).toMatchObject({ LANGUAGE: 'de', lc_all: 'de_DE.UTF-8' });
+        expect(own).not.toHaveProperty('LC_ALL');
+      }
+    },
+  );
+
+  it.each([
+    ['a relative folder', 'darwin', 'work/widget'],
+    ['an empty folder', 'linux', ''],
+    ['a non-string folder', 'linux', 42],
+    ['a NUL in the folder', 'linux', '/work/wid\0get'],
+    ['a folder rooted on the current drive', 'win32', '\\work\\widget'],
+    ['a verbatim folder', 'win32', '\\\\?\\C:\\work\\widget'],
+    ['a device folder', 'win32', '\\\\.\\C:\\work\\widget'],
+    ['a drive-relative folder', 'win32', 'C:work\\widget'],
+  ] as const)('rejects %s to enter', (_, os, directory) => {
+    for (const kind of ['git-dir', 'toplevel'])
+      expect(thrown(() => gitRepositoryCommandFor(os, { kind, directory }))).toMatchObject({ code: 'invalid_request' }); // prettier-ignore
+  });
+
+  it('rejects a folder to enter that changed after validation, at planning', () => {
+    const command = gitRepositoryCommandFor('linux', { kind: 'git-dir', directory: '/work' })(git); // prettier-ignore
+    Reflect.set(command, 'directory', 'work');
+    expect(thrown(() => planGitReadCommand('linux', command, ENV))).toMatchObject({ code: 'invalid_request' }); // prettier-ignore
   });
 
   it('rejects a change-set revision outside HEAD and object ids at planning too', () => {
@@ -780,18 +978,19 @@ describe('CAN-6803 bounded fact commands', () => {
     },
   );
 
-  it('maps fact reads through the POSIX-only repository boundary', () => {
+  it('maps fact reads through the repository boundary on POSIX and Windows', () => {
     for (const read of [
       { kind: 'symbolic-head' },
       { kind: 'ref-object', ref: 'refs/heads/main' },
       { kind: 'merge-base', ref: 'origin/main' },
+      { kind: 'head-commit' },
     ]) {
       expect(gitRepositoryCommandFor('linux', read)(git).kind).toBe(
         `git-${read.kind}`,
       );
-      expect(
-        thrown(() => gitRepositoryCommandFor('win32', read)),
-      ).toMatchObject({ code: 'unsupported_command' });
+      expect(gitRepositoryCommandFor('win32', read)('git.exe').kind).toBe(
+        `git-${read.kind}`,
+      );
     }
   });
 
@@ -803,27 +1002,32 @@ describe('CAN-6803 bounded fact commands', () => {
     expect(isWorkerGitFactRefShape('a'.repeat(257))).toBe(true);
   });
 
-  it('reads the origin ref of a branch HEAD names past the caller cap', () => {
+  it('reads the origin ref of a branch HEAD names past the caller cap on POSIX and Windows', () => {
     const branchRef = `refs/heads/${'b'.repeat(250)}`;
+    const expected = {
+      kind: 'git-origin-ref-object',
+      ref: `refs/remotes/origin/${'b'.repeat(250)}`,
+    };
     const command = gitRepositoryCommandFor('linux', {
       kind: 'origin-ref-object',
       branchRef,
     })(git);
-    expect(command).toMatchObject({
-      kind: 'git-origin-ref-object',
-      ref: `refs/remotes/origin/${'b'.repeat(250)}`,
-    });
+    expect(command).toMatchObject(expected);
     expect(isWorkerGitFactRef(`refs/remotes/origin/${'b'.repeat(250)}`)).toBe(
       false,
     );
-    expect(
-      thrown(() =>
-        gitRepositoryCommandFor('win32', {
-          kind: 'origin-ref-object',
-          branchRef,
-        }),
-      ),
-    ).toMatchObject({ code: 'unsupported_command' });
+    const winCommand = gitRepositoryCommandFor('win32', {
+      kind: 'origin-ref-object',
+      branchRef,
+    })('git.exe');
+    expect(winCommand).toMatchObject(expected);
+    expect(planGitReadCommand('win32', winCommand, WIN_ENV).args).toEqual([
+      'rev-parse',
+      '--verify',
+      '--quiet',
+      '--end-of-options',
+      `refs/remotes/origin/${'b'.repeat(250)}^{object}`,
+    ]);
   });
 
   it.each([
@@ -865,4 +1069,623 @@ describe('CAN-6803 bounded fact commands', () => {
       ),
     ).toMatchObject({ code: 'invalid_request' });
   });
+});
+
+describe('review fingerprint reads (CAN-8939)', () => {
+  const REVIEW_PREFIX = ['--no-optional-locks', '-c', 'core.fsmonitor='];
+  const ASKPASS_ENV = Object.freeze({
+    ...ENV,
+    GIT_ASKPASS: '/x/askpass',
+    SSH_ASKPASS: '/x/ssh-askpass',
+    SSH_ASKPASS_REQUIRE: 'force',
+    git_askpass: '/x/lower',
+    GIT_ALLOW_PROTOCOL: 'ext',
+  });
+  const review = (read: GitReviewFingerprintRead): GitReadPlan =>
+    planGitReadCommand('linux', { kind: 'git-review-read', executable: git, read }, ASKPASS_ENV); // prettier-ignore
+
+  it('fetches a patch over the allowed transports only, without askpass', () => {
+    const plan = review({ kind: 'review-patch', base: OID });
+    expect(plan.args).toEqual([
+      ...REVIEW_PREFIX,
+      '-c', 'protocol.allow=never',
+      '-c', 'protocol.file.allow=always',
+      '-c', 'protocol.git.allow=always',
+      '-c', 'protocol.http.allow=always',
+      '-c', 'protocol.https.allow=always',
+      '-c', 'protocol.ssh.allow=always',
+      '-c', 'core.askPass=',
+      'diff', '--no-ext-diff', '--no-textconv', '--end-of-options', OID,
+    ]); // prettier-ignore
+    // An inherited GIT_ALLOW_PROTOCOL is replaced, so no config admits ext.
+    expect(plan.env).toEqual({ ...ENV, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_ALLOW_PROTOCOL: 'file:git:http:https:ssh' }); // prettier-ignore
+    expect(Object.keys(plan.env).filter((key) => /askpass/i.test(key))).toEqual([]); // prettier-ignore
+    expect(Object.isFrozen(plan.env)).toBe(true);
+    expect(plan).toMatchObject({ maxBuffer: 8 * MiB, killMode: 'force' });
+  });
+
+  it('leaves every other review read as it was', () => {
+    const lazyFetchOff = { ...ASKPASS_ENV, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_NO_LAZY_FETCH: '1' }; // prettier-ignore
+    const rows: [GitReviewFingerprintRead, string[]][] = [
+      [{ kind: 'review-head' }, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']], // prettier-ignore
+      [{ kind: 'review-ref-exists', ref: 'refs/heads/main' }, ['show-ref', '--verify', '--quiet', '--end-of-options', 'refs/heads/main']], // prettier-ignore
+      [{ kind: 'review-merge-base', ref: 'refs/heads/main' }, ['-c', 'core.warnAmbiguousRefs=false', 'merge-base', '--end-of-options', 'refs/heads/main', 'HEAD']], // prettier-ignore
+      [{ kind: 'review-untracked' }, ['ls-files', '--others', '--exclude-standard', '-z']], // prettier-ignore
+    ];
+    for (const [read, args] of rows)
+      expect(review(read)).toMatchObject({
+        args: [...REVIEW_PREFIX, ...args],
+        env: lazyFetchOff,
+        killMode: 'graceful',
+      });
+  });
+});
+
+// CAN-9912 Lane 6, Windows hazard 4 (Ruling 18:45 UK Dec 12):
+// Red-first platform command sanitization for silent credential lookup on win32.
+describe('CAN-9912 silent Windows remote-head environment sanitization', () => {
+  it('normalizes mixed-case prompt overrides in nonInteractiveEnvironment without leaving duplicate keys', () => {
+    expect(
+      nonInteractiveEnvironment({
+        PATH: '/bin',
+        gcm_interactive: 'always',
+        Gcm_Interactive: 'auto',
+        git_terminal_prompt: '1',
+        Git_Terminal_Prompt: '1',
+      }),
+    ).toEqual({
+      PATH: '/bin',
+      GIT_TERMINAL_PROMPT: '0',
+      GCM_INTERACTIVE: 'never',
+    });
+  });
+
+  it('CAN-9912 disables configured askpass only for silent Windows branch lookups', () => {
+    const command = gitRepositoryCommandFor('win32', {
+      kind: 'remote-head',
+      silent: true,
+    })('git.exe');
+    const { args } = planGitReadCommand('win32', command, WIN_ENV);
+    const prefix = args.slice(0, args.indexOf('ls-remote'));
+    // Ask Git itself which helper would be selected on a credential miss.
+    expect(
+      execFileSync(
+        'git',
+        [
+          '-c',
+          'core.askPass=prompt-sentinel',
+          ...prefix,
+          'config',
+          '--get',
+          'core.askPass',
+        ],
+        { encoding: 'utf8' },
+      ).trim(),
+    ).toBe('');
+    expect(args.slice(prefix.length)).toEqual([
+      'ls-remote',
+      '--symref',
+      'origin',
+      'HEAD',
+    ]);
+    expect(prefix).toEqual(['-c', 'core.askPass=']);
+  });
+
+  it('strips askpass overrides and normalizes mixed-case prompt switches on Windows git-remote-head', () => {
+    const plan = planGitReadCommand(
+      'win32',
+      gitRepositoryCommandFor('win32', { kind: 'remote-head', silent: true })(
+        'git.exe',
+      ),
+      {
+        ...WIN_ENV,
+        gcm_interactive: 'always',
+        Git_Terminal_Prompt: '1',
+        GIT_ASKPASS: 'C:\\askpass.exe',
+        ssh_askpass: 'C:\\ssh-askpass.exe',
+        SSH_ASKPASS_REQUIRE: 'force',
+      },
+    );
+    expect(plan.env.GCM_INTERACTIVE).toBe('never');
+    expect(plan.env.GIT_TERMINAL_PROMPT).toBe('0');
+    const keys = Object.keys(plan.env);
+    expect(keys.filter((k) => k.toUpperCase() === 'GCM_INTERACTIVE')).toEqual([
+      'GCM_INTERACTIVE',
+    ]);
+    expect(
+      keys.filter((k) => k.toUpperCase() === 'GIT_TERMINAL_PROMPT'),
+    ).toEqual(['GIT_TERMINAL_PROMPT']);
+    expect(keys.filter((k) => /askpass/i.test(k))).toEqual([]);
+    expect(plan.env.PATH).toBe(WIN_ENV.PATH);
+    expect(plan.env.SystemRoot).toBe(WIN_ENV.SystemRoot);
+  });
+});
+
+describe('CAN-9912 isolated activity ref reads', () => {
+  const POSIX_ENV = {
+    PATH: '/usr/bin',
+    GIT_ASKPASS: '/bin/askpass',
+    SSH_ASKPASS: '/bin/ssh-askpass',
+  };
+  const reads = [
+    {
+      read: { kind: 'ref-object', ref: 'refs/heads/main' },
+      tail: [
+        'rev-parse',
+        '--verify',
+        '--quiet',
+        '--end-of-options',
+        'refs/heads/main^{object}',
+      ],
+    },
+    {
+      read: { kind: 'merge-base', ref: 'refs/remotes/origin/main' },
+      tail: ['merge-base', '--', 'refs/remotes/origin/main', 'HEAD'],
+    },
+    {
+      read: { kind: 'origin-head' },
+      tail: ['symbolic-ref', 'refs/remotes/origin/HEAD'],
+    },
+    {
+      read: { kind: 'origin-branch', branch: 'main' },
+      tail: ['rev-parse', '--verify', 'refs/remotes/origin/main'],
+    },
+  ] as const;
+
+  it.each(['linux', 'darwin', 'win32'] as const)(
+    'runs isolated ref reads with fsmonitor off, lazy fetch off and no askpass on %s',
+    (os) => {
+      const env =
+        os === 'win32'
+          ? { ...WIN_ENV, GIT_ASKPASS: 'C:\\a.exe', SSH_ASKPASS: 'C:\\s.exe' }
+          : POSIX_ENV;
+      for (const { read, tail } of reads) {
+        const command = gitRepositoryCommandFor(os, {
+          ...read,
+          isolated: true,
+        })(os === 'win32' ? 'git.exe' : 'git');
+        expect(requiresWindowsContainment(command)).toBe(true);
+        const plan = planGitReadCommand(os, command, env);
+        expect(plan.args).toEqual([...ACTIVITY_OBJECT_PREFIX, ...tail]);
+        expect(plan.env.GIT_NO_LAZY_FETCH).toBe('1');
+        expect(plan.env.GIT_TERMINAL_PROMPT).toBe('0');
+        expect(Object.keys(plan.env).filter((k) => /askpass/i.test(k))).toEqual(
+          [],
+        );
+        // Without the flag, every other caller's read is unchanged.
+        const plain = gitRepositoryCommandFor(
+          os,
+          read,
+        )(os === 'win32' ? 'git.exe' : 'git');
+        expect(requiresWindowsContainment(plain)).toBe(false);
+        expect(planGitReadCommand(os, plain, env).args).toEqual(tail);
+      }
+    },
+  );
+
+  it.each(['linux', 'darwin', 'win32'] as const)(
+    'runs an isolated remote-head silent, with no askpass helper, on %s',
+    (os) => {
+      const command = gitRepositoryCommandFor(os, {
+        kind: 'remote-head',
+        isolated: true,
+      })(os === 'win32' ? 'git.exe' : 'git');
+      expect(requiresWindowsContainment(command)).toBe(true);
+      const plan = planGitReadCommand(
+        os,
+        command,
+        os === 'win32' ? { ...WIN_ENV, GIT_ASKPASS: 'C:\\a.exe' } : POSIX_ENV,
+      );
+      expect(plan.args).toEqual([
+        '--no-optional-locks',
+        '-c',
+        'core.fsmonitor=',
+        '-c',
+        'core.askPass=',
+        'ls-remote',
+        '--symref',
+        'origin',
+        'HEAD',
+      ]);
+      expect(plan.killMode).toBe('force');
+      expect(Object.keys(plan.env).filter((k) => /askpass/i.test(k))).toEqual(
+        [],
+      );
+      // A plain POSIX remote-head keeps develop's argv and askpass.
+      if (os !== 'win32') {
+        const plain = planGitReadCommand(
+          os,
+          gitRepositoryCommandFor(os, { kind: 'remote-head' })('git'),
+          POSIX_ENV,
+        );
+        expect(plain.args).toEqual(['ls-remote', '--symref', 'origin', 'HEAD']);
+        expect(plain.env.GIT_ASKPASS).toBe('/bin/askpass');
+      }
+    },
+  );
+
+  it('requires Windows containment for blob reads only among unflagged reads', () => {
+    expect(
+      requiresWindowsContainment(
+        gitRepositoryCommandFor('win32', {
+          kind: 'blob-size',
+          revision: 'HEAD',
+          filePath: 'a.txt',
+        })('git.exe'),
+      ),
+    ).toBe(true);
+    expect(
+      requiresWindowsContainment(
+        gitRepositoryCommandFor('win32', { kind: 'branch-refs' })('git.exe'),
+      ),
+    ).toBe(false);
+  });
+});
+
+describe('CAN-9912 R4 activity binary probe and blob paths', () => {
+  const POSIX_ENV = { PATH: '/usr/bin', GIT_ASKPASS: '/bin/askpass' };
+  const probe = (filePath: string): Record<string, unknown> => ({
+    kind: 'path-numstat',
+    range: { kind: 'objects', base: OID, head: 'HEAD' },
+    filePath,
+  });
+
+  it.each(['linux', 'darwin', 'win32'] as const)(
+    'scopes the binary probe to one literal path, isolated and contained-only on %s',
+    (os) => {
+      const command = gitRepositoryCommandFor(
+        os,
+        probe('assets/a.dat'),
+      )(os === 'win32' ? 'git.exe' : 'git');
+      expect(command).toMatchObject({
+        kind: 'git-diff-numstat',
+        filePath: 'assets/a.dat',
+        isolated: true,
+      });
+      expect(requiresWindowsContainment(command)).toBe(true);
+      const plan = planGitReadCommand(
+        os,
+        command,
+        os === 'win32' ? { ...WIN_ENV, GIT_ASKPASS: 'x' } : POSIX_ENV,
+      );
+      expect(plan.args).toEqual([
+        ...ACTIVITY_OBJECT_PREFIX,
+        '--literal-pathspecs',
+        'diff',
+        `${OID}..HEAD`,
+        '--numstat',
+        '-z',
+        '--no-renames',
+        '--no-ext-diff',
+        '--no-textconv',
+        '--',
+        'assets/a.dat',
+      ]);
+      expect(plan.env['GIT_NO_LAZY_FETCH']).toBe('1');
+      expect(plan.env['GIT_ASKPASS']).toBeUndefined();
+      expect(plan.killMode).toBe('force');
+    },
+  );
+
+  it('keeps the engine numstat unscoped and uncontained', () => {
+    const command = gitRepositoryCommandFor('win32', {
+      kind: 'diff-numstat',
+      range: { kind: 'worktree', base: 'HEAD' },
+      filePath: 'ignored.dat',
+    })('git.exe');
+    expect(command).not.toHaveProperty('filePath');
+    expect(requiresWindowsContainment(command)).toBe(false);
+  });
+
+  it.each([
+    ['linux', 'dir\\name.txt', 'dir\\name.txt'],
+    ['darwin', 'dir\\name.txt', 'dir\\name.txt'],
+    ['win32', 'dir\\name.txt', 'dir/name.txt'],
+  ] as const)(
+    'names a backslash path on %s as that host does (POSIX: one file name)',
+    (os, filePath, expected) => {
+      const blob = planGitReadCommand(
+        os,
+        gitRepositoryCommandFor(os, {
+          kind: 'blob-size',
+          revision: 'HEAD',
+          filePath,
+        })('git'),
+        os === 'win32' ? WIN_ENV : POSIX_ENV,
+      );
+      expect(blob.args.at(-1)).toBe(`HEAD:${expected}`);
+      const numstat = planGitReadCommand(
+        os,
+        gitRepositoryCommandFor(os, probe(filePath))('git'),
+        os === 'win32' ? WIN_ENV : POSIX_ENV,
+      );
+      expect(numstat.args.at(-1)).toBe(expected);
+    },
+  );
+
+  it.each([
+    '../outside.txt',
+    '/etc/passwd',
+    'C:\\Windows\\win.ini',
+    'C:notes.txt',
+    '\\\\server\\share\\notes.txt',
+    'a\\..\\b',
+    '',
+  ])('refuses %o before any probe runs', (filePath) => {
+    for (const os of ['linux', 'win32'] as const)
+      expect(
+        thrown(() => gitRepositoryCommandFor(os, probe(filePath))),
+      ).toMatchObject({ code: 'invalid_request' });
+  });
+
+  const posixHost = process.platform === 'win32' ? it.skip : it;
+  posixHost(
+    'matches Electron isFileBinary for both names of a renamed -diff file in a real repository',
+    () => {
+      const repo = execFileSync('mktemp', ['-d'], { encoding: 'utf8' }).trim();
+      const git = (...args: string[]): string =>
+        execFileSync('git', args, {
+          cwd: repo,
+          encoding: 'utf8',
+          env: {
+            PATH: process.env.PATH ?? '/usr/bin',
+            HOME: repo,
+            GIT_CONFIG_NOSYSTEM: '1',
+            GIT_AUTHOR_NAME: 't',
+            GIT_AUTHOR_EMAIL: 't@example.invalid',
+            GIT_COMMITTER_NAME: 't',
+            GIT_COMMITTER_EMAIL: 't@example.invalid',
+          },
+        });
+      try {
+        git('init', '-q');
+        execFileSync('sh', [
+          '-c',
+          `printf '*.dat -diff\\n' > ${repo}/.gitattributes; printf 'plain text\\n' > ${repo}/old.dat; printf 'x\\n' > ${repo}/other.txt`,
+        ]);
+        git('add', '.');
+        git('commit', '-qm', 'base');
+        const base = git('rev-parse', 'HEAD').trim();
+        git('mv', 'old.dat', 'new.dat');
+        git('commit', '-qm', 'rename');
+        for (const name of ['old.dat', 'new.dat']) {
+          const plan = planGitReadCommand(
+            'linux',
+            gitRepositoryCommandFor('linux', {
+              kind: 'path-numstat',
+              range: { kind: 'objects', base, head: 'HEAD' },
+              filePath: name,
+            })('git'),
+            POSIX_ENV,
+          );
+          const daemon = git(...plan.args);
+          const electron = git(
+            'diff',
+            '--numstat',
+            '--end-of-options',
+            base,
+            'HEAD',
+            '--',
+            name,
+          );
+          expect(daemon.startsWith('-\t-\t')).toBe(true);
+          expect(electron.startsWith('-\t-\t')).toBe(true);
+        }
+        // A plain text file stays text.
+        const text = planGitReadCommand(
+          'linux',
+          gitRepositoryCommandFor('linux', {
+            kind: 'path-numstat',
+            range: { kind: 'worktree', base: 'HEAD' },
+            filePath: 'other.txt',
+          })('git'),
+          POSIX_ENV,
+        );
+        execFileSync('sh', ['-c', `printf 'y\\n' >> ${repo}/other.txt`]);
+        expect(git(...text.args).startsWith('-\t-\t')).toBe(false);
+      } finally {
+        execFileSync('rm', ['-rf', repo]);
+      }
+    },
+  );
+});
+
+describe('CAN-9912 R5 activity reads refuse every transport, on any Git', () => {
+  const POSIX_ENV = {
+    PATH: '/usr/bin',
+    GIT_ASKPASS: '/bin/askpass',
+    SSH_ASKPASS: '/bin/ssh-askpass',
+    GIT_ALLOW_PROTOCOL: 'https:ssh:file',
+    GIT_TERMINAL_PROMPT: '1',
+  };
+  const WIN_INHERITED = {
+    ...WIN_ENV,
+    git_askpass: 'C:\\a.exe',
+    Git_Allow_Protocol: 'https',
+    git_terminal_prompt: '1',
+  };
+  const activityReads: readonly Record<string, unknown>[] = [
+    { kind: 'blob-size', revision: OID, filePath: 'a.txt' },
+    {
+      kind: 'blob-content',
+      revision: OID,
+      filePath: 'a.txt',
+      maxBytes: 4096,
+      truncateAtMaxBytes: false,
+    },
+    {
+      kind: 'path-numstat',
+      range: { kind: 'objects', base: OID, head: 'HEAD' },
+      filePath: 'a.txt',
+    },
+    { kind: 'ref-object', ref: 'refs/heads/main', isolated: true },
+    { kind: 'merge-base', ref: 'refs/remotes/origin/main', isolated: true },
+    { kind: 'origin-head', isolated: true },
+    { kind: 'origin-branch', branch: 'main', isolated: true },
+  ];
+  const hasPair = (
+    args: readonly string[],
+    key: string,
+    value: string,
+  ): boolean =>
+    args.some((arg, index) => arg === key && args[index + 1] === value);
+
+  it.each(['linux', 'darwin', 'win32'] as const)(
+    'neutralises askpass, prompts and every transport for each activity object read on %s',
+    (os) => {
+      for (const read of activityReads) {
+        const plan = planGitReadCommand(
+          os,
+          gitRepositoryCommandFor(os, read)(os === 'win32' ? 'git.exe' : 'git'),
+          os === 'win32' ? WIN_INHERITED : POSIX_ENV,
+        );
+        // Config askpass is cleared on the command line, before the subcommand.
+        expect(hasPair(plan.args, '-c', 'core.askPass=')).toBe(true);
+        // No transport may run, so a Git that ignores GIT_NO_LAZY_FETCH
+        // (before 2.44) still cannot fetch a promisor object.
+        expect(hasPair(plan.args, '-c', 'protocol.allow=never')).toBe(true);
+        // A lazy-fetch `git fetch` child dies reading config, before any write.
+        expect(
+          hasPair(
+            plan.args,
+            '-c',
+            'fetch.recurseSubmodules=canopy-activity-read-no-fetch',
+          ),
+        ).toBe(true);
+        const keys = Object.keys(plan.env);
+        expect(keys.filter((key) => /askpass/i.test(key))).toEqual([]);
+        expect(
+          keys.filter((key) => key.toUpperCase() === 'GIT_ALLOW_PROTOCOL'),
+        ).toEqual(['GIT_ALLOW_PROTOCOL']);
+        expect(plan.env.GIT_ALLOW_PROTOCOL).toBe('');
+        expect(
+          keys.filter((key) => key.toUpperCase() === 'GIT_TERMINAL_PROMPT'),
+        ).toEqual(['GIT_TERMINAL_PROMPT']);
+        expect(plan.env.GIT_TERMINAL_PROMPT).toBe('0');
+        expect(plan.env.GIT_NO_LAZY_FETCH).toBe('1');
+      }
+    },
+  );
+
+  it('keeps the isolated ls-remote able to reach origin', () => {
+    const plan = planGitReadCommand(
+      'linux',
+      gitRepositoryCommandFor('linux', { kind: 'remote-head', isolated: true })(
+        'git',
+      ),
+      POSIX_ENV,
+    );
+    expect(plan.args).not.toContain('protocol.allow=never');
+    expect(plan.env.GIT_ALLOW_PROTOCOL).toBe('https:ssh:file');
+  });
+
+  it('reads a refused transport as a blocked lazy fetch', () => {
+    expect(
+      lazyFetchRefused(
+        'warning: lazy fetching disabled; some objects may not be available\n',
+      ),
+    ).toBe(true);
+    expect(
+      lazyFetchRefused(
+        "fatal: transport 'https' not allowed\nfatal: could not fetch 1 from promisor remote\n",
+      ),
+    ).toBe(true);
+    expect(
+      lazyFetchRefused(
+        'fatal: bad fetch.recursesubmodules argument: canopy-activity-read-no-fetch\n',
+      ),
+    ).toBe(true);
+    expect(lazyFetchRefused('fatal: path a.txt does not exist\n')).toBe(false);
+  });
+
+  const posixHost = process.platform === 'win32' ? it.skip : it;
+  posixHost(
+    'cannot fetch, or write config for, a partial clone missing blob even when Git ignores GIT_NO_LAZY_FETCH, in a real repository',
+    () => {
+      const root = execFileSync('mktemp', ['-d'], { encoding: 'utf8' }).trim();
+      const baseEnv = {
+        PATH: process.env.PATH ?? '/usr/bin',
+        HOME: root,
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_AUTHOR_NAME: 't',
+        GIT_AUTHOR_EMAIL: 't@example.invalid',
+        GIT_COMMITTER_NAME: 't',
+        GIT_COMMITTER_EMAIL: 't@example.invalid',
+      };
+      const run = (cwd: string, ...args: string[]): string =>
+        execFileSync('git', args, { cwd, encoding: 'utf8', env: baseEnv });
+      try {
+        const origin = join(root, 'origin');
+        const clone = join(root, 'clone');
+        execFileSync('mkdir', [origin]);
+        run(origin, 'init', '-q');
+        execFileSync('sh', ['-c', `printf 'hello\\n' > "${origin}/a.txt"`]);
+        run(origin, 'add', '.');
+        run(origin, 'commit', '-qm', 'base');
+        run(origin, 'config', 'uploadpack.allowFilter', 'true');
+        run(origin, 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+        run(
+          root,
+          'clone',
+          '-q',
+          '--filter=blob:none',
+          '--no-checkout',
+          `file://${origin}`,
+          clone,
+        );
+        const blob = run(clone, 'rev-parse', 'HEAD:a.txt').trim();
+        const configBefore = readFileSync(join(clone, '.git', 'config'));
+        for (const read of [
+          { kind: 'blob-size', revision: 'HEAD', filePath: 'a.txt' },
+          {
+            kind: 'blob-content',
+            revision: 'HEAD',
+            filePath: 'a.txt',
+            maxBytes: 4096,
+            truncateAtMaxBytes: false,
+          },
+        ]) {
+          const plan = planGitReadCommand(
+            'linux',
+            gitRepositoryCommandFor('linux', read)('git'),
+            baseEnv,
+          );
+          // A Git older than 2.44 ignores this variable: drop it.
+          const oldGitEnv = Object.fromEntries(
+            Object.entries(plan.env).filter(
+              ([key]) => key !== 'GIT_NO_LAZY_FETCH',
+            ),
+          );
+          let stderr = '';
+          let fetched = true;
+          try {
+            execFileSync('git', [...plan.args], {
+              cwd: clone,
+              env: oldGitEnv,
+              stdio: ['ignore', 'pipe', 'pipe'],
+            });
+          } catch (error) {
+            fetched = false;
+            stderr = String(Reflect.get(Object(error), 'stderr') ?? '');
+          }
+          expect(fetched).toBe(false);
+          expect(lazyFetchRefused(stderr)).toBe(true);
+          // The lazy-fetch child refused before writing the repository config.
+          expect(readFileSync(join(clone, '.git', 'config'))).toEqual(
+            configBefore,
+          );
+          // The object is still missing: nothing was fetched.
+          expect(() =>
+            execFileSync('git', ['cat-file', '-e', blob], {
+              cwd: clone,
+              env: { ...baseEnv, GIT_NO_LAZY_FETCH: '1' },
+              stdio: 'ignore',
+            }),
+          ).toThrow();
+        }
+      } finally {
+        execFileSync('rm', ['-rf', root]);
+      }
+    },
+  );
 });

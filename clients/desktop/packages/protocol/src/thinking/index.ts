@@ -15,7 +15,9 @@ export const THINKING_LEVELS = [
   'ultra',
 ] as const;
 
-export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
+// Defaults, workflows, delegation and gateways use the ordinary effort ladder.
+export type StandardThinkingLevel = (typeof THINKING_LEVELS)[number];
+export type ThinkingLevel = StandardThinkingLevel;
 export type ThinkingUiLevel = Exclude<ThinkingLevel, 'low'>;
 /** UI state for a concrete override or the model/provider default. */
 export type ThinkingSetting = 'default' | ThinkingLevel;
@@ -50,7 +52,7 @@ export function isThinkingLevel(value: unknown): value is ThinkingLevel {
  * The concrete thinking levels Core accepts. `null` is the separate reset
  * operation and omission means preserve, so neither is a capability value.
  */
-export type CoreThinkingLevel = Exclude<ThinkingLevel, 'ultra'>;
+export type CoreThinkingLevel = Exclude<StandardThinkingLevel, 'ultra'>;
 
 const CORE_THINKING_LEVELS: readonly CoreThinkingLevel[] =
   THINKING_LEVELS.filter(

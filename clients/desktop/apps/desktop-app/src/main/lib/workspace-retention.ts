@@ -159,6 +159,33 @@ function autoArchiveEnabled(config: WorkspaceConfigFile): boolean {
 }
 
 /**
+ * Runs `work` holding what the in-process decision holds around its commit:
+ * the retention lease, which a split or deletion of this workspace refuses
+ * (and is refused by), then the archived-workspace operation lock. A save the
+ * daemon decides (CAN-9912) runs under it, since splits, deletions and
+ * archive operations still run in this process. A busy lease is refused as
+ * the in-process boundary refuses it.
+ */
+export async function withWorkspaceRetentionHold<T>(
+  workspaceId: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  validateId(workspaceId, 'workspaceId');
+  let releaseRetentionLease: () => void;
+  try {
+    releaseRetentionLease = acquireWorkspaceArchiveRetentionLease(workspaceId);
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    throw new WorkspaceRetentionRefusedError('retention-busy', error.message);
+  }
+  try {
+    return await withArchivedWorkspaceOperationLock(workspaceId, work);
+  } finally {
+    releaseRetentionLease();
+  }
+}
+
+/**
  * The typed in-process `core.workspace.retention.update` boundary
  * (CAN-3817): the archive retention and Auto Delete settings of one code
  * workspace, from `workspace:set-archive-retention`. Cowork retention is a

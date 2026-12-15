@@ -5,7 +5,7 @@ import type {
   BrowserHandoffHydration,
   ShowFilesChatOrigin,
 } from '@canopy/desktop-shared/types';
-import { presentationChatKey } from '../canopy-tools/presentation-state';
+import { presentationChatKey } from '@canopy/desktop-shared/node/lib/presentation-state';
 
 type HandoffEvent = Extract<
   BrowserHandoffEvent,

@@ -1,6 +1,6 @@
-import { readClaudeEnabledPlugins } from '../../plugins/claude-enabled-plugins';
+import { readClaudeEnabledPlugins } from '@canopy/execution-engine/node/claude/claude-enabled-plugins';
 import { resolveInheritedCursorRoots } from '../../cursor/inherited-roots';
-import { getOpenCodeMcpBaseEnv } from '../../opencode/mcp-servers';
+import { getOpenCodeMcpBaseEnv } from '@canopy/desktop-shared/node/opencode/mcp-servers';
 import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -35,14 +35,14 @@ import {
 } from '../../plugins/plugin-resolver';
 import { loadMarketplacesCacheOnly } from '../../plugins/plugin-service';
 import { getMcpServerFilePath } from '../../lib/paths';
-import { DelegationAgentCapabilityError } from './agent-capability-error';
+import { DelegationAgentCapabilityError } from '@canopy/desktop-shared/node/agent/delegation/agent-capability-error';
 import {
   accountMcpTransportDigest,
   mcpTransportDigest,
   inheritedPluginMcpTransportDigest,
   inheritedPluginInstallDigest,
   standaloneMcpTransportDigest,
-} from './agent-mcp-fingerprint';
+} from '@canopy/desktop-shared/node/agent/delegation/agent-mcp-fingerprint';
 import {
   accountMcpConnectionsAvailable,
   loadAccountMcpRefConnections,

@@ -93,6 +93,10 @@ const DEFAULT_MESSAGES: Readonly<Record<SqliteStoreErrorReason, string>> = {
  */
 const STEP_MESSAGES: ReadonlyMap<string, string> = new Map([
   [
+    'STORE_UNAVAILABLE:directory_acl',
+    'Choose a private SQLite store directory with no access control list or a verifiable deny-only list',
+  ],
+  [
     'STORE_UNAVAILABLE:create_check',
     'The SQLite store could not create its file safely; a stray empty file may exist outside the store folder',
   ],
@@ -209,11 +213,36 @@ export function isPortableSqliteStoreError(
 
 const DETAIL_STEPS: ReadonlySet<string> = new Set([
   'arguments',
+  'authorizer',
+  'commit',
+  'context_revoked',
+  'copy_route_refused',
   'create_check',
+  'directory_acl',
+  'file_acl',
+  'file_mode',
+  'folder_not_trusted',
+  'foundation_version',
+  'idempotency_key',
   'json_depth',
   'json_number',
   'json_value',
+  'method',
+  'method_kind',
+  'migration_result',
   'not_allowed',
+  'path',
+  'platform_unsupported',
+  'receipt',
+  'receipt_result',
+  'recovery_shape_refused',
+  'result_clone',
+  'rollback',
+  'schema_version',
+  'thenable',
+  'timeout',
+  'transaction_context',
+  'transaction_ended',
 ]);
 
 /*

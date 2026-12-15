@@ -401,11 +401,18 @@ const EXECUTION_FIELD: AppAdvisorActionField = {
 
 /** How agents send a custom skill's supporting files (CAN-7498). */
 /**
- * CAN-7370 (BOTS-16c): an agent's schedule change waits for the person's
- * Allow in its chat.
+ * Headless schedule changes (2026-12-11, replacing CAN-7370's card): an
+ * agent's schedule change is written without asking the person.
  */
-const SCHEDULE_CHANGE_ASKS =
-  ' With Bots on, the person is asked in this chat first, in every approval mode; a denial returns authorization_conflict and changes nothing.';
+const SCHEDULE_CHANGE_NOTE =
+  ' Nothing asks the person first, so it works with no window (a Slack request, a Bot); a stopped turn returns authorization_conflict and changes nothing.';
+
+/**
+ * CAN-8019 (amended 2026-12-11): an agent binds an automation to a shared
+ * artifact itself, with no editor step.
+ */
+const ARTIFACT_REPUBLISH_AGENT_NOTE =
+  'artifactRepublish: { artifactId } gives the automation a standing grant to publish new revisions of that shared artifact (one the signed-in person can edit); null removes it. Each run then calls shared_artifact.republish with the file or visual it built, and the link stays the same. It works for a local worktree_prompt, standalone_prompt or worktree_session_prompt, or a worktree_pipeline running a saved workflow (pipelineSource "user"), including one you created or edited with pipeline.create or pipeline.update; in a workflow, a dangerous_all Claude or Codex agent step makes the call. The result reports artifactRepublishFailure when the grant could not be issued (for example signed out); the automation itself is still saved.';
 
 const SKILL_SUPPORTING_FILES_DESCRIPTION =
   'Supporting text files saved beside SKILL.md. Each path is skill-relative with forward slashes, such as references/api.md or scripts/run.sh: no absolute paths, no "..", and not SKILL.md. Content is the full UTF-8 text. The Skills editor limits apply: up to 100 files, 2,000,000 characters each. skills.share_custom and skills.update_shared share these files with the skill.';
@@ -1118,13 +1125,13 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       type: 'sharing.open_dialog',
       category: 'sharing',
       summary:
-        'Request the common skill, plugin, pipeline or artifact share dialog for user confirmation.',
+        "Request the common skill, plugin, pipeline or artifact share dialog, or a Bot's Share dialog, for user confirmation.",
       fields: [
         field(
           'target',
           'object',
           true,
-          'Skill: { kind: "skill", name, sourceId? }; plugin: { kind: "plugin", marketplaceId, pluginName }. Skill source defaults to custom:app. Pipeline: { kind: "pipeline", source: "stored", pipelineId } or { kind: "pipeline", source: "project", pipelineId, projectId, worktreeId, relativePath, repoId? }. Artifact (a worktree chat only): { kind: "artifact", source: { type: "visual", visualId } } for a vis_ id ShowVisual returned in this chat, or { kind: "artifact", source: { type: "file", path } } for an HTML, Markdown, image (PNG, JPEG, GIF, WebP, SVG) or PDF file in this workspace, or a folder with index.html to share as a site (not the workspace root). An artifact target may add title (at most 256 characters) to suggest the artifact\'s title.',
+          'Skill: { kind: "skill", name, sourceId? }; plugin: { kind: "plugin", marketplaceId, pluginName }. Skill source defaults to custom:app. Pipeline: { kind: "pipeline", source: "stored", pipelineId } or { kind: "pipeline", source: "project", pipelineId, projectId, worktreeId, relativePath, repoId? }. Artifact (a worktree chat only): { kind: "artifact", source: { type: "visual", visualId } } for a vis_ id ShowVisual returned in this chat, or { kind: "artifact", source: { type: "file", path } } for an HTML, Markdown, image (PNG, JPEG, GIF, WebP, SVG) or PDF file in this workspace, or a folder with index.html to share as a site (not the workspace root). An artifact target may add title (at most 256 characters) to suggest the artifact\'s title. Bot: { kind: "bot", botId } for one of the person\'s own custom Bots (bots.list gives the ids); the default Bot is refused, and so is any Bot while Bots is off in Labs.',
         ),
       ],
       example: {
@@ -1136,6 +1143,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'An artifact target names no audience or public link: the user picks who can see it in the dialog. Its optional title is a suggestion the dialog proposes, which the user can change. A successful result means the dialog was requested, never that the artifact was shared, and carries no link.',
         'When the user finishes an artifact share, the outcome (who can open it, or that it is not shared) and the link are posted to this chat as a new message.',
         SHARED_ARTIFACT_SITE_GUIDANCE,
+        "A Bot target only opens that Bot's Share dialog with nothing shared. The user picks who can see it and confirms; a successful result never means the Bot was shared. A chat driven from another computer cannot open it.",
       ],
       keywords: [
         'share',
@@ -1148,6 +1156,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'file',
         'folder',
         'site',
+        'bot',
       ],
     },
     {
@@ -1361,7 +1370,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
           'section',
           'SettingsSection',
           false,
-          `Optional section such as canopy, account, display, privacy, app-advisor, terminal, chat, instructions, harnesses, approvals, git, mcp, plugins, codex, memory, code-graph, environment, experiments, feedback, or legal. The environment section opens Settings → Terminal at the Environments list, where environments, their variables, and their runtime assignments are managed. account opens Providers (Claude, Codex, Ollama and the other providers); chat opens Models; approvals opens Permissions; instructions opens Personalization (instructions, memory and suggestions). Sections that left the rail open the tab holding their rows: claude, codex, ollama, account-proxy and harnesses open Providers, and app-advisor opens Models. plugins and mcp open ${CUSTOMIZE_LABEL} at the active plugins and the installed MCP servers (Advanced where ${CUSTOMIZE_LABEL} is unavailable). voice opens the Voice tab (read aloud's voice and speed, the speech models, and Dictation) while voice features are on, and Shortcuts otherwise. With hosted account settings on, open the cloud account, GitHub and Linear, notifications, or the personal catalog with settings.open and { scope: 'account', page: 'account' | 'integrations' | 'notifications' | 'profile' }; settings.open needs a signed-in, non-guest account. section notifications still works for any account and lands on the hosted Notifications page.`,
+          `Optional section such as canopy, account, display, privacy, app-advisor, terminal, chat, instructions, harnesses, approvals, git, linear, mcp, plugins, codex, memory, code-graph, environment, experiments, feedback, or legal. The environment section opens Settings → Terminal at the Environments list, where environments, their variables, and their runtime assignments are managed. account opens Providers (Claude, Codex, Ollama and the other providers); chat opens Models; approvals opens Permissions; instructions opens Personalization (instructions, memory and suggestions). Sections that left the rail open the tab holding their rows: claude, codex, ollama, account-proxy and harnesses open Providers, and app-advisor opens Models. plugins and mcp open ${CUSTOMIZE_LABEL} at the active plugins and the installed MCP servers (Advanced where ${CUSTOMIZE_LABEL} is unavailable). voice opens the Voice tab (read aloud's voice and speed, the speech models, and Dictation) while voice features are on, and Shortcuts otherwise. git opens Git: the GitHub sign-in and this computer's Git settings. linear opens Linear: the API key and agent access through Linear's MCP server. With hosted account settings on, open the cloud account, GitHub, the messaging apps and webhooks, notifications, or the personal catalog with settings.open and { scope: 'account', page: 'account' | 'git' | 'integrations' | 'notifications' | 'profile' }; settings.open needs a signed-in, non-guest account. sections notifications and git still work for any account and land on their hosted pages.`,
         ),
       ],
       example: { type: 'navigation.open_settings', section: 'harnesses' },
@@ -8881,154 +8890,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       ],
     },
     {
-      type: 'shared-containers.open_invite',
-      category: 'shared-containers',
-      summary: `Open the "Share" modal for a ${WORKTREE_LABEL.toLowerCase()} or a cowork Work Entry. This only opens the modal; the user still chooses the recipient and confirms what is disclosed before anything is shared.`,
-      fields: [
-        PROJECT_FIELD,
-        WORKTREE_FIELD,
-        field(
-          'containerType',
-          "'CODE_WORKTREE' | 'COWORK_WORK_ENTRY'",
-          true,
-          `Use 'CODE_WORKTREE' for a code ${WORKTREE_LABEL.toLowerCase()} and 'COWORK_WORK_ENTRY' for a cowork Work Entry (whose id occupies the worktreeId slot).`,
-        ),
-        field(
-          'audience',
-          "'team' | 'organization' | 'public'",
-          false,
-          "Audience to preselect. 'team' and 'organization' pick people from that scope; 'public' shares with one person by email, including people outside the organization. Unavailable audiences are ignored (see `sharedContainersInviteModal.availableAudiences`).",
-        ),
-      ],
-      example: {
-        type: 'shared-containers.open_invite',
-        projectId: 'workspace-1',
-        worktreeId: 'worktree-1',
-        containerType: 'CODE_WORKTREE',
-      },
-      additionalExamples: [
-        {
-          type: 'shared-containers.open_invite',
-          projectId: 'workspace-1',
-          worktreeId: 'entry-1',
-          containerType: 'COWORK_WORK_ENTRY',
-        },
-      ],
-      keywords: [
-        'shared container',
-        'share',
-        'invite',
-        'teammate',
-        'collaborate',
-        'work entry',
-        'worktree',
-        'organization',
-        cloudName.toLowerCase(),
-      ],
-      notes: [
-        'Opening the modal does not share anything. The invite is only sent after the user picks a recipient and confirms in the modal.',
-      ],
-      requiredFeatureFlags: [
-        CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers.key,
-      ],
-    },
-    {
-      type: 'shared-containers.revoke_recipient',
-      category: 'shared-containers',
-      summary:
-        "Open a confirmation to revoke one recipient's access to a shared container. Dispatching this action does not change access until the user confirms.",
-      fields: [
-        field(
-          'containerId',
-          'string',
-          true,
-          'Shared container id, from the invite modal current UI state or a recipients listing.',
-        ),
-        field(
-          'recipientId',
-          'string',
-          true,
-          "For a member, the recipient's user id (the `userId` of an entry in `get_current_ui_state` → `sharedContainersInviteModal.recipients`). For an email recipient (`kind: 'email'`), which has no user id, its `grantId`.",
-        ),
-        field(
-          'organizationId',
-          'string',
-          false,
-          'Organization that owns the container (`sharedContainersInviteModal.organizationId`). Omit for a personal container, which has none.',
-        ),
-      ],
-      example: {
-        type: 'shared-containers.revoke_recipient',
-        containerId: 'container-1',
-        recipientId: 'recipient-1',
-        organizationId: 'org-1',
-      },
-      keywords: [
-        'shared container',
-        'revoke',
-        'remove',
-        'unshare',
-        'recipient',
-        'access',
-        'teammate',
-        'organization',
-      ],
-      notes: [
-        'The matching invite modal must be open with this recipient loaded. Read its bounded recipients list from get_current_ui_state, then dispatch to open confirmation; only the user can complete the revoke.',
-      ],
-    },
-    {
-      type: 'shared-containers.open_received',
-      category: 'shared-containers',
-      summary:
-        'Open a container listed in the recipient Shared with you section. The same desktop and Teams capability gates as the sidebar apply.',
-      fields: [
-        field(
-          'containerId',
-          'string',
-          true,
-          'Container id from get_current_ui_state → sharedContainersRecipientSurface.listedContainers.',
-        ),
-        field(
-          'organizationId',
-          'string',
-          false,
-          'Organization id from the matching sharedContainersRecipientSurface.listedContainers entry. Omit for a personal container.',
-        ),
-      ],
-      example: {
-        type: 'shared-containers.open_received',
-        containerId: 'container-1',
-        organizationId: 'org-1',
-      },
-      keywords: ['shared container', 'received', 'open', 'view only'],
-      requiredFeatureFlags: [
-        CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers.key,
-      ],
-    },
-    {
-      type: 'shared-containers.retry_received',
-      category: 'shared-containers',
-      summary:
-        'Re-check access for the currently open recipient shared container.',
-      fields: [
-        field(
-          'containerId',
-          'string',
-          true,
-          'Currently open recipient container id from get_current_ui_state.',
-        ),
-      ],
-      example: {
-        type: 'shared-containers.retry_received',
-        containerId: 'container-1',
-      },
-      keywords: ['shared container', 'retry', 're-check access', 'received'],
-      requiredFeatureFlags: [
-        CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers.key,
-      ],
-    },
-    {
       type: 'pipeline.update_shared',
       category: 'pipeline',
       summary: `Update an existing shared ${cloudName} pipeline from YAML or metadata overrides.`,
@@ -10314,13 +10175,13 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       category: 'automations',
       summary:
         'Create a new triggered activity with a scheduled cron trigger or one-time trigger that dispatches an Orchestrator prompt or a project-targeted action: a chat prompt (code projects provision an automation-owned worktree; cowork projects start a cowork chat) or a pipeline run (worktree-scoped on code projects, directory-scoped at the cowork root on cowork projects). A pipeline run of a user workflow (pipelineSource "user") is a schedule on that workflow\'s page.' +
-        SCHEDULE_CHANGE_ASKS,
+        SCHEDULE_CHANGE_NOTE,
       fields: [
         field(
           'input',
           'AutomationCreateRequest',
           true,
-          'Activity creation payload. Must include name, schedule/trigger (cron or one_time), and an action variant. Agent actions cannot configure ifCommand.',
+          'Activity creation payload. Must include name, schedule/trigger (cron or one_time), and an action variant. Optional artifactRepublish: { artifactId } keeps a shared artifact updated by each run. Agent actions cannot configure ifCommand.',
         ),
         field(
           'watchers',
@@ -10499,6 +10360,10 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'condition',
         'conditional',
         'project',
+        'artifact',
+        'shared artifact',
+        'keep artifact updated',
+        'republish',
       ],
       notes: [
         'input.name must be non-empty. schedule is the persisted trigger field: either { kind: "cron", expression: "<five fields>", timezone: "local" } or { kind: "one_time", runAt: "<ISO timestamp>", timezone: "local" }.',
@@ -10511,6 +10376,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'worktree_pipeline target chooses where it runs; omit target to keep the behavior above. { kind: "global" } runs with no project in its own scratch folder: omit workspaceId, baseWorktreeId, repoId, and projectPipelineFilename; the pipeline must declare scope: global and cannot be a project pipeline (pipelineSource "project"). { kind: "new_worktree" } creates a fresh worktree each run on a code project. { kind: "task", taskId } runs in an existing worktree (code) or Work Entry (cowork) of workspaceId without creating anything. { kind: "project" } runs directory-scoped in the project folder of workspaceId without creating a task. Every kind except global requires workspaceId; baseWorktreeId applies only to new_worktree.',
         "A pipeline automation with no project is owned by the caller: a code or cowork agent creates it in its own project's owner, Orchestrator in the selected owner. It keeps that owner when it is turned on, run, or edited, and a user pipeline it names must belong to the same owner. Do not pass executionContext.",
         'Agent-dispatched automation.create cannot configure an If Command gate because it would execute host shell content. Configure trusted gates manually in the Automations UI.',
+        ARTIFACT_REPUBLISH_AGENT_NOTE,
         'For prompt actions, model accepts agent_model_<id>@<model-id> for any Agent, overriding its default with a selectable, compatible, policy-allowed model under normal approval. Optional model, modelConfig, pluginSelections, legacy portable plugins, and approvalMode mirror the Automations page chat settings; omit model/modelConfig/approvalMode to use the destination defaults. pluginSelections uses the full chat picker shape: collectionIds, skillRefs, pluginRefs, and mcpServerRefs. worktree_prompt also supports planMode and interfaceMode; baseBranch creates a fresh branch from an existing local/remote branch, while existingBranch checks out that branch directly. baseWorktreeId, baseBranch, and existingBranch are mutually exclusive.',
         'worktree_prompt existingWorktreeId opens the NEW chat on that already-existing worktree with no provisioning (no worktree row, no setup scripts); the run fails when the worktree does not exist in the target project. It cannot be combined with baseWorktreeId, baseBranch, or existingBranch. Get a worktree id from a prior automation run result ({ worktreeId } — the same-worktree handoff case) or from projects.list_tasks for the code project: the returned taskId is the worktree id, scoped by projectId. This still opens a fresh chat tab; it never injects into an existing chat session.',
         'app_advisor_prompt and standalone_prompt workEntryId likewise open the NEW chat inside that already-existing Work Entry (an Orchestrator Work Entry, or a Work Entry of the cowork project) instead of creating a Work Entry per run; the run fails when the entry no longer exists. The Automations page authors these, and existingWorktreeId, as its "Existing chat" Run-in mode with "New chat" picked.',
@@ -10525,14 +10391,14 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       category: 'automations',
       summary:
         'Patch an existing triggered activity, including existing scheduled worktree chat messages. Any patch field is optional; the backend re-runs trigger and action validation when those fields are present.' +
-        SCHEDULE_CHANGE_ASKS,
+        SCHEDULE_CHANGE_NOTE,
       fields: [
         field('id', 'string', true, 'Existing triggered activity id.'),
         field(
           'patch',
           'Omit<AutomationUpdateRequest, "id">',
           true,
-          'Partial update payload: name?, schedule?, action?, enabled?. Agent actions cannot set an If Command gate. If the activity already has one, only enabled: false is allowed unless this patch clears the gate with an empty ifCommand.',
+          'Partial update payload: name?, schedule?, action?, enabled?, artifactRepublish? ({ artifactId } to keep a shared artifact updated by each run, null to stop). Agent actions cannot set an If Command gate. If the activity already has one, only enabled: false is allowed unless this patch clears the gate with an empty ifCommand.',
         ),
       ],
       example: {
@@ -10596,18 +10462,22 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'pre-action command',
         'condition',
         'conditional',
+        'artifact',
+        'keep artifact updated',
+        'republish',
       ],
       notes: [
         'sidebarGroupName remains a destination-local prompt-action customization when its destination is unchanged; it is not included in a shared automation document.',
         'For existing worktree_session_prompt activities, use automation.get first, then include the same workspaceId, worktreeId, chatId, and purpose in any action patch. You may update prompt, fileReferences, attachmentPaths, attachmentPromptContexts, inputMode, schedule, name, or enabled. Creating, converting, retargeting, or changing purpose for worktree_session_prompt is blocked.',
         'Agent-dispatched automation.update cannot add or replace an If Command gate. If the activity already has one, only enabled: false is allowed unless the patch also sets ifCommand to an empty string to clear the gate.',
+        ARTIFACT_REPUBLISH_AGENT_NOTE,
         'An automation stored as a worktree_pipeline with target { kind: "global" } running a workflow it owns stands for a chat action. Patch name, schedule or enabled as usual, or send a chat action (worktree_prompt, standalone_prompt, app_advisor_prompt) to change what it sends; it may then be stored as the chat action again. Edit the owned workflow with pipeline.update only for what a chat action cannot express; once it was changed that way, a chat action patch is refused.',
       ],
     },
     {
       type: 'automation.delete',
       category: 'automations',
-      summary: `Delete a triggered activity by id.${SCHEDULE_CHANGE_ASKS}`,
+      summary: `Delete a triggered activity by id.${SCHEDULE_CHANGE_NOTE}`,
       fields: [field('id', 'string', true, 'Triggered activity id to delete.')],
       example: { type: 'automation.delete', id: 'activity-1' },
       keywords: [
@@ -10622,7 +10492,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     {
       type: 'automation.disable',
       category: 'automations',
-      summary: `Disable a triggered activity by id without deleting it.${SCHEDULE_CHANGE_ASKS}`,
+      summary: `Disable a triggered activity by id without deleting it.${SCHEDULE_CHANGE_NOTE}`,
       fields: [
         field('id', 'string', true, 'Triggered activity id to disable.'),
       ],

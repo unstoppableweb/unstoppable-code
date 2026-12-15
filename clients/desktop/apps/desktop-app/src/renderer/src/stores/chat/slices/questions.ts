@@ -1,9 +1,7 @@
 import { activeChatSelection } from '../active-chat-selection';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
-import {
-  canReceiveWorktreeChatActivity,
-  isAppAdvisorWindowFocused,
-} from '../surface';
+import { isBotChatSeen } from '@/lib/bots/bot-chat-seen';
+import { canReceiveWorktreeChatActivity } from '../surface';
 import {
   ensureHydratedAndReplayPendingEvents,
   pruneUnreadWorktreeKey,
@@ -136,7 +134,8 @@ export const createQuestionsSlice: StateCreator<
 > = (set, get) => {
   // Shared answer implementation: performs the provider IPC, applies the
   // desktop accepted/stale-fallback state transitions, and (for stale answers)
-  // dispatches the fallback message. Returns the worktree owning the answered
+  // dispatches the fallback message. A `sentAsMessage` reply means main already
+  // sent the answer, so it never falls back. Returns the worktree owning the answered
   // question so awaited callers can flush persistence before acknowledging.
   // Both the fire-and-forget (`answerMcpQuestion`) and awaited
   // (`answerMcpQuestionAndWait`) variants reuse it so their behavior stays
@@ -216,6 +215,12 @@ export const createQuestionsSlice: StateCreator<
       const pq = state.pendingQuestions[requestId];
       if (!pq) return state;
       target = { projectId: pq.projectId, worktreeId: pq.worktreeId };
+      const canonicalScope = isScopeRevisionedLive(
+        state,
+        pq.projectId,
+        pq.worktreeId,
+      );
+      const canonicalAnswer = canonicalScope && pq.answeredAt !== undefined;
       const answeredAt = Date.now();
       const displayAnswers = redactMcpAnswersForDisplay(pq.questions, answers);
       const fallbackMessageText = formatAskUserAnswers(displayAnswers);
@@ -223,15 +228,36 @@ export const createQuestionsSlice: StateCreator<
       const wc = state.worktreeChats[key];
       let nextWorktreeChats = state.worktreeChats;
       let nextPendingQuestions = state.pendingQuestions;
-      if (wc) {
-        if (response.accepted) {
+      // Main already admitted this restored question's answer as an ordinary
+      // message in the same commit that marked it answered (CAN-8564): there
+      // is no provider waiting to resume and nothing left to send from here.
+      const sentAsMessage =
+        response.accepted && response.sentAsMessage === true;
+      if (wc && !canonicalAnswer) {
+        if (sentAsMessage) {
+          // Canonical scopes project the admitted message and the turn from
+          // main's revisions; only a legacy scope closes its stale timers.
+          if (!canonicalScope) {
+            let tabsChanged = false;
+            const tabs = wc.tabs.map((tab) => {
+              if (tab.id !== pq.chatId) return tab;
+              const messages = closeOpenTurnTimers(tab.messages, {
+                closePaused: true,
+              });
+              if (messages === tab.messages) return tab;
+              tabsChanged = true;
+              return { ...tab, messages, lastEventAt: answeredAt };
+            });
+            if (tabsChanged) {
+              nextWorktreeChats = {
+                ...state.worktreeChats,
+                [key]: { ...wc, tabs },
+              };
+            }
+          }
+        } else if (response.accepted) {
           // Canonical runtime projects `awaiting_input` as streaming and
           // settles the turn itself; only legacy scopes resume locally.
-          const canonicalOwnsStatus = isScopeRevisionedLive(
-            state,
-            pq.projectId,
-            pq.worktreeId,
-          );
           let tabsChanged = false;
           const tabs = wc.tabs.map((tab) => {
             if (tab.id !== pq.chatId) {
@@ -243,7 +269,7 @@ export const createQuestionsSlice: StateCreator<
               `question:${requestId}`,
             );
             const shouldStream =
-              !canonicalOwnsStatus &&
+              !canonicalScope &&
               resumedMessages !== tab.messages &&
               tab.status !== 'streaming';
             if (shouldStream) tagStatusWrite(tab.id, 'question-answer');
@@ -298,7 +324,7 @@ export const createQuestionsSlice: StateCreator<
           }
         }
       }
-      if (!response.accepted) {
+      if (!response.accepted && !canonicalAnswer) {
         nextPendingQuestions = { ...state.pendingQuestions };
         delete nextPendingQuestions[requestId];
         fallbackDispatch = {
@@ -309,7 +335,7 @@ export const createQuestionsSlice: StateCreator<
             chatId: pq.chatId,
           },
         };
-      } else {
+      } else if (!canonicalAnswer) {
         nextPendingQuestions = {
           ...state.pendingQuestions,
           [requestId]: {
@@ -395,12 +421,15 @@ export const createQuestionsSlice: StateCreator<
     let target: WorktreeTarget | undefined;
     set((state) => {
       const pq = state.pendingQuestions[requestId];
+      if (!pq) return state;
+      target = { projectId: pq.projectId, worktreeId: pq.worktreeId };
+      if (
+        pq.answeredAt !== undefined &&
+        isScopeRevisionedLive(state, pq.projectId, pq.worktreeId)
+      )
+        return state;
       const next = { ...state.pendingQuestions };
       delete next[requestId];
-      if (!pq) {
-        return { pendingQuestions: next };
-      }
-      target = { projectId: pq.projectId, worktreeId: pq.worktreeId };
       const settled = settleQuestionRaisedUnread(
         state.worktreeChats,
         state.unreadWorktreeKeys,
@@ -435,7 +464,7 @@ export const createQuestionsSlice: StateCreator<
         const visibleKey = getVisibleWorktreeKey(activeChatSelection(state));
         const isBotTarget = isBotProjectId(event.projectId);
         const shouldMarkUnread = isBotTarget
-          ? !isAppAdvisorWindowFocused()
+          ? !isBotChatSeen(event.projectId, event.worktreeId)
           : currentWc === undefined ||
             currentWc.activeTabId !== event.chatId ||
             // A collapsed chat panel is not on screen even as the active tab.

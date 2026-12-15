@@ -1,3 +1,4 @@
+import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useArchivedContainersStore } from '@/stores/archivedContainersStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
@@ -24,9 +25,20 @@ export function useMorePageOpen(): boolean {
 }
 
 /**
+ * Whether the docked Orchestrator or Bot page is the page in front. Its own
+ * row is then the sidebar's selection, so no project, worktree or chat row
+ * is, even though the page under it keeps its selection for when it closes
+ * (CAN-9935). Every sidebar selection reads this one answer.
+ */
+export function useAppAdvisorDockedPageOpen(): boolean {
+  return useAppAdvisorStore((s) => s.open && s.layout === 'docked');
+}
+
+/**
  * The Work Entry a cowork workspace's sidebar row shows as selected: the
  * active entry of the active project, on the chat page, once it is in the
- * project's live entry list. Null otherwise.
+ * project's live entry list. Null otherwise, and null while the docked
+ * Orchestrator or Bot page is in front.
  *
  * One definition for the row that draws the selection and for the Chats
  * section, which keeps its rows block mounted through a collapse only while
@@ -44,11 +56,13 @@ export function useSelectedCoworkEntryId(
     (s) => isActiveWorkspace && s.activePage === 'chat',
   );
   const morePageOpen = useMorePageOpen();
+  const dockedPageOpen = useAppAdvisorDockedPageOpen();
   return useStandaloneChatStore((s) => {
     const entryId = s.activeWorkEntryId;
     if (
       !onChatPage ||
       morePageOpen ||
+      dockedPageOpen ||
       workspaceId === undefined ||
       s.activeChatProjectId !== workspaceId ||
       entryId === null

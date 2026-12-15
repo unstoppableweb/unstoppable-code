@@ -10,7 +10,7 @@ import type {
 import {
   approvalCheckForClaudeTool,
   guardMappedReadPath,
-} from '../agents/claude-approval-adapter';
+} from '@canopy/desktop-shared/node/claude/claude-approval-adapter';
 
 /**
  * The raw path argument behind operation `index`, read the way

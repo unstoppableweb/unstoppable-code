@@ -5,7 +5,7 @@ import {
   type SaveEnvironmentConfigResponse,
   type SaveEnvironmentConfigSuccessResponse,
 } from '@canopy/desktop-shared/types';
-import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import {
   EnvironmentConfigValidationError,
   readEnvironmentConfigView,
@@ -16,11 +16,11 @@ import {
   initializeUserEnvironmentRuntime,
   invalidateUserEnvironmentInjectionCache,
 } from '../lib/user-environment-runtime';
-import { destroySessionsByProvider } from '../agents/session-manager';
+import { destroySessionsByProvider } from '@canopy/core-runtime/node/agent/session';
 import {
   hasDelegationLifecycle,
   revokeDelegationLifecycle,
-} from '../agents/delegation/lifecycle';
+} from '@canopy/core-runtime/node/agent/session';
 import { getOllamaService } from '../ollama';
 import { getSecureStorageFailure } from '../lib/secure-storage-policy';
 import { registerIpcHandler } from './register';

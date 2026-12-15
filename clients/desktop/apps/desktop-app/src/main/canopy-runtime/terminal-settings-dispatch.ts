@@ -1,4 +1,4 @@
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   CORE_TERMINAL_SETTINGS_GRANTS,
   type CanopyCallerDescriptor,
@@ -85,7 +85,11 @@ export async function readTerminalSettingsThroughCore(
       ),
     ),
   );
-  return toWindow(result, images);
+  // The daemon includes the full image map in the result (CAN-9905).
+  const finalImages = result.presetImages
+    ? new Map(Object.entries(result.presetImages))
+    : images;
+  return toWindow(result, finalImages);
 }
 
 export async function updateTerminalSettingsThroughCore(
@@ -149,11 +153,18 @@ export async function updateTerminalSettingsThroughCore(
             },
     }),
   );
+  const presetImages: Record<string, string> | undefined =
+    dataUrls.length > 0
+      ? Object.fromEntries(
+          dataUrls.map((url) => [terminalPresetImageArtifactId(url), url]),
+        )
+      : undefined;
   const params = {
     scope: {},
     expectedRevision: request.expectedRevision,
     disabledProfileIds: request.disabledTerminalShellProfileIds,
     presets,
+    ...(presetImages && { presetImages }),
     _meta: { idempotencyKey: request.idempotencyKey },
   };
   try {
@@ -173,10 +184,16 @@ export async function updateTerminalSettingsThroughCore(
           }),
         ),
     );
-    const available = new Map(
-      dataUrls.map((url) => [terminalPresetImageArtifactId(url), url]),
-    );
-    for (const [id, url] of images) available.set(id, url);
+    // The daemon includes the full image map in the result (CAN-9905).
+    let available: Map<string, string>;
+    if (result.presetImages) {
+      available = new Map(Object.entries(result.presetImages));
+    } else {
+      available = new Map(
+        dataUrls.map((url) => [terminalPresetImageArtifactId(url), url]),
+      );
+      for (const [id, url] of images) available.set(id, url);
+    }
     try {
       return { ok: true, settings: toWindow(result, available) };
     } catch (error) {

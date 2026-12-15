@@ -6,7 +6,9 @@ import type {
 } from '@canopy/desktop-shared/types';
 import {
   holdsStoredPreferences,
+  standInRowLoad,
   type PreferenceMarkers,
+  type UnconfirmedRowLoad,
 } from './stored-preference-reads';
 import {
   BUILTIN_INDEX_GLOBS,
@@ -59,6 +61,8 @@ export interface FilesTabLoadingState {
 
 export interface FilesTabErrorState {
   status: 'error';
+  /** Why the load failed: empty on a thrown read, so Try again is offered. */
+  load: UnconfirmedRowLoad;
 }
 
 export interface FilesTabReadyState {
@@ -133,7 +137,9 @@ export async function loadFilesTabState(
     // Stand-ins are no answer: the index globs and the labels are each
     // written whole, and a save built on a stand-in would erase the stored
     // ones.
-    if (!holdsStoredPreferences(prefs)) return { status: 'error' };
+    if (!holdsStoredPreferences(prefs)) {
+      return { status: 'error', load: standInRowLoad(prefs) };
+    }
     const fileIndexing = normalizeFileIndexing(prefs.fileIndexing);
     return {
       status: 'ready',
@@ -146,7 +152,7 @@ export async function loadFilesTabState(
       labelsSaveStatus: 'idle',
     };
   } catch {
-    return { status: 'error' };
+    return { status: 'error', load: {} };
   }
 }
 

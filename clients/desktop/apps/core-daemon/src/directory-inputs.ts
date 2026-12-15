@@ -1,12 +1,12 @@
 import { isAbsolute, join } from 'node:path';
 import {
   createFileIndexingMatchPolicy,
-  createGitReadHost,
-  createGitWriteHost,
   type GitReadHost,
   type GitReadSelections,
   type GitWriteHost,
 } from '@canopy/core-platform';
+import { createGitReadHost } from '@canopy/core-platform/git-read/host';
+import { createGitWriteHost } from '@canopy/core-platform/git-write/host';
 import type {
   PlatformOperatingSystem,
   RuntimeHealthCheck,
@@ -14,11 +14,13 @@ import type {
 } from '@canopy/core-runtime';
 import {
   createDirectoryReadPreferenceSource,
-  createReadOnlyDirectoryInputs,
   type DirectoryReadPreferenceSource,
+} from '@canopy/core-runtime/node/filesystem/directory-read-preferences';
+import {
+  createReadOnlyDirectoryInputs,
   type GitIgnoreHostPort,
   type ReadOnlyDirectoryInputs,
-} from '@canopy/core-runtime/node';
+} from '@canopy/core-runtime/node/filesystem/read-only-directory-inputs';
 import {
   GitRepositoryReadError,
   GitRepositoryWriteError,
@@ -81,6 +83,11 @@ export interface DaemonDirectoryInputs {
    * (CAN-5089); `git` on the PATH with a test port.
    */
   readonly selectGitExecutable: (signal: AbortSignal) => Promise<string>;
+  /**
+   * Settings' Browse (CAN-9912): one chosen file, validated by the read
+   * host's selection rules; `git_unavailable` with a test port.
+   */
+  readonly validateGitExecutable: GitReadHost['validateExecutable'];
 }
 
 const NO_SELECTIONS: GitReadSelections = Object.freeze({
@@ -107,6 +114,7 @@ function repositoryReader(
     signal: AbortSignal,
   ): Promise<string> =>
     (await preferences.read(signal)).preferences.gitExecutablePath;
+  const readRepositoryBytes = port.readRepositoryBytes;
   const reader: GitRepositoryReader = {
     read: (read, cwd, { signal, environment }) =>
       port.readRepository({
@@ -116,6 +124,18 @@ function repositoryReader(
         signal,
         ...(environment === undefined ? {} : { environment }),
       }),
+    ...(readRepositoryBytes
+      ? {
+          readBlob: (read, cwd, { signal, environment }) =>
+            readRepositoryBytes({
+              cwd,
+              read,
+              readSavedExecutablePath,
+              signal,
+              ...(environment === undefined ? {} : { environment }),
+            }),
+        }
+      : {}),
     selectExecutable: ({ recheck, signal }) =>
       port.selectExecutable({ readSavedExecutablePath, recheck, signal }),
   };
@@ -183,6 +203,8 @@ export function createDaemonDirectoryInputs(
       close: () => Promise.resolve('stopped'),
       gitSelections: () => NO_SELECTIONS,
       selectGitExecutable: () => Promise.resolve('git'),
+      validateGitExecutable: () =>
+        Promise.reject(new GitRepositoryReadError('git_unavailable')),
     };
   let unconfirmed = false;
   const host = (options.createGitHost ?? createGitReadHost)({
@@ -232,5 +254,7 @@ export function createDaemonDirectoryInputs(
     gitSelections: () => host.selections(),
     selectGitExecutable: (signal) =>
       host.selectWriteExecutable(readSavedExecutablePath, signal),
+    validateGitExecutable: (candidate, signal) =>
+      host.validateExecutable(candidate, signal),
   };
 }

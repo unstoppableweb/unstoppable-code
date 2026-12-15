@@ -1,6 +1,5 @@
-import type { TurnDiffData } from './activity-panel';
 import {
-  isDiffSource,
+  isFileDiffContextShape,
   type CodeReviewFile,
   type CodeReviewStateMutationFailure,
   type ReviewCommentAnchor,
@@ -45,69 +44,8 @@ export type ReviewDiffSourceMatchesFileDiffContext = Assert<
   Equals<ReviewDiffIdentity['source'], FileDiffContext['source']>
 >;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 export function isFileDiffContext(value: unknown): value is FileDiffContext {
-  return (
-    isRecord(value) &&
-    typeof value.path === 'string' &&
-    value.path.length > 0 &&
-    isDiffSource(value.source) &&
-    (value.turnDiff === undefined || isStoredTurnDiff(value.turnDiff)) &&
-    ['repoId', 'previousPath', 'startTree', 'endTree'].every(
-      (key) => value[key] === undefined || typeof value[key] === 'string',
-    ) &&
-    (value.source !== 'turn' ||
-      (typeof value.startTree === 'string' &&
-        value.startTree.length > 0 &&
-        typeof value.endTree === 'string' &&
-        value.endTree.length > 0))
-  );
-}
-
-function isStoredTurnDiff(value: unknown): value is TurnDiffData {
-  if (
-    !isRecord(value) ||
-    !Array.isArray(value.files) ||
-    !Array.isArray(value.treeRefs)
-  )
-    return false;
-  return (
-    ['totalInsertions', 'totalDeletions', 'capturedAt'].every(
-      (key) => typeof value[key] === 'number' && Number.isFinite(value[key]),
-    ) &&
-    value.files.every(
-      (file) =>
-        isRecord(file) &&
-        typeof file.path === 'string' &&
-        file.path.length > 0 &&
-        [
-          'added',
-          'modified',
-          'deleted',
-          'renamed',
-          'copied',
-          'unmerged',
-          'type-changed',
-          'untracked',
-          'unknown',
-        ].includes(String(file.status)) &&
-        typeof file.insertions === 'number' &&
-        typeof file.deletions === 'number' &&
-        ['repoId', 'repoName', 'previousPath'].every(
-          (key) => file[key] === undefined || typeof file[key] === 'string',
-        ),
-    ) &&
-    value.treeRefs.every(
-      (ref) =>
-        isRecord(ref) &&
-        typeof ref.startTree === 'string' &&
-        typeof ref.endTree === 'string' &&
-        (ref.repoId === undefined || typeof ref.repoId === 'string'),
-    )
-  );
+  return isFileDiffContextShape(value);
 }
 
 /** Shared by submitted prompts and agent tool output. Never treat diff lines as disk lines. */

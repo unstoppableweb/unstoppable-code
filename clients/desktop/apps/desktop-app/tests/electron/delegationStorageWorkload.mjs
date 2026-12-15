@@ -204,6 +204,10 @@ export async function seedDelegationStorageWorkload({
     '../../src/main/lib/chat-storage-v2.ts',
     import.meta.url,
   );
+  const { releaseChatScopeWriterLock } = tsRequire(
+    '../../../../packages/core-runtime/src/node/chat/storage/chat-delta-journal/writer-lock.ts',
+    import.meta.url,
+  );
   const storage = new ChatStorageV2(
     path.join(userDataDir, 'workspaces', WORKLOAD.workspaceId),
     WORKLOAD.worktreeId,
@@ -213,29 +217,37 @@ export async function seedDelegationStorageWorkload({
     batches: stressBatches,
     finalBytes: stressFinalBytes,
   });
-  await storage.migrate(async () => ({
-    revision: 1,
-    index: { activeTabId: WORKLOAD.chatId, runtimeByChatId: {} },
-    recovery: {
-      receipts: [],
-      mutationIds: [],
-      removedTabIds: [],
-      removedArchiveEntryIds: [],
-      removedMessageIds: [],
-    },
-    chats: (async function* () {
-      const { messages: _messages, ...metadata } = tab;
-      yield {
-        metadata,
-        messages: (async function* () {
-          yield* messages;
-        })(),
-      };
-    })(),
-  }));
+  let indexes;
+  try {
+    await storage.migrate(async () => ({
+      revision: 1,
+      index: { activeTabId: WORKLOAD.chatId, runtimeByChatId: {} },
+      recovery: {
+        receipts: [],
+        mutationIds: [],
+        removedTabIds: [],
+        removedArchiveEntryIds: [],
+        removedMessageIds: [],
+      },
+      chats: (async function* () {
+        const { messages: _messages, ...metadata } = tab;
+        yield {
+          metadata,
+          messages: (async function* () {
+            yield* messages;
+          })(),
+        };
+      })(),
+    }));
+    indexes = await storage.indexes();
+  } finally {
+    // The seed takes the scope's cross-process writer lock, which this harness
+    // process would hold until it exits; hand it back so main can write the
+    // scope after launch.
+    await releaseChatScopeWriterLock(storage.directory);
+  }
 
   const paths = workloadPaths(userDataDir);
-  const indexes = await storage.indexes();
   const descriptor = indexes.live.tabs.find(
     (entry) => entry.id === WORKLOAD.chatId,
   )?.transcript;
@@ -1092,9 +1104,6 @@ export async function installTranscriptPageGate(electronApp, { chatId }) {
   return electronApp.evaluate(
     ({ ipcMain }, { gateKey, chatId: targetChatId }) => {
       const channel = 'chat:get-transcript-page';
-      const original = ipcMain._invokeHandlers.get(channel);
-      if (typeof original !== 'function')
-        throw new Error(`Missing ${channel} IPC handler`);
       if (globalThis[gateKey])
         throw new Error('Transcript page gate is already installed');
       const gate = {
@@ -1108,15 +1117,16 @@ export async function installTranscriptPageGate(electronApp, { chatId }) {
         heldRequestKind: null,
         heldGeneration: null,
         release: null,
+        restore: null,
         pages: [],
       };
       gate.chatId = targetChatId;
-      globalThis[gateKey] = gate;
-      ipcMain.removeHandler(channel);
-      ipcMain.handle(channel, async (event, request) => {
+
+      const handlePage = async (invoke, event, ...args) => {
+        const request = args[0];
         const requestNumber = ++gate.requests;
         const requestKind = request?.before !== undefined ? 'older' : 'newest';
-        const page = await original(event, request);
+        const page = await invoke(event, ...args);
         gate.returned += 1;
         gate.pages.push({
           requestNumber,
@@ -1161,11 +1171,70 @@ export async function installTranscriptPageGate(electronApp, { chatId }) {
           gate.release = null;
         }
         return page;
-      });
+      };
+
+      const b2Override = globalThis.__CANOPY_E2E_B2_OVERRIDE__;
+      if (b2Override && typeof b2Override.overrideInvoke === 'function') {
+        const restoreOverride = b2Override.overrideInvoke(
+          channel,
+          (forward, event, ...args) => handlePage(forward, event, ...args),
+        );
+        let restored = false;
+        gate.restore = () => {
+          if (restored) return;
+          restored = true;
+          try {
+            if (typeof gate.release === 'function') gate.release();
+          } finally {
+            try {
+              restoreOverride();
+            } finally {
+              if (globalThis[gateKey] === gate) delete globalThis[gateKey];
+            }
+          }
+        };
+        globalThis[gateKey] = gate;
+        return true;
+      }
+
+      const original = ipcMain._invokeHandlers.get(channel);
+      if (typeof original !== 'function')
+        throw new Error(`Missing ${channel} IPC handler`);
+      const wrapped = (event, ...args) => handlePage(original, event, ...args);
+      ipcMain.removeHandler(channel);
+      ipcMain.handle(channel, wrapped);
+      const installed = ipcMain._invokeHandlers.get(channel);
+      let restored = false;
+      gate.restore = () => {
+        if (restored) return;
+        restored = true;
+        try {
+          if (typeof gate.release === 'function') gate.release();
+        } finally {
+          try {
+            if (ipcMain._invokeHandlers.get(channel) === installed) {
+              ipcMain.removeHandler(channel);
+              ipcMain.handle(channel, original);
+            }
+          } finally {
+            if (globalThis[gateKey] === gate) delete globalThis[gateKey];
+          }
+        }
+      };
+      globalThis[gateKey] = gate;
       return true;
     },
     { gateKey: TRANSCRIPT_PAGE_GATE_KEY, chatId },
   );
+}
+
+export async function restoreTranscriptPageGate(electronApp) {
+  return electronApp.evaluate((_electronModules, gateKey) => {
+    const gate = globalThis[gateKey];
+    if (!gate) return false;
+    gate.restore?.();
+    return true;
+  }, TRANSCRIPT_PAGE_GATE_KEY);
 }
 
 export async function readTranscriptPageGate(electronApp) {

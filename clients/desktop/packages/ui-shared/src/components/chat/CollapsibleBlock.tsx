@@ -41,10 +41,9 @@ export function thinkingHeadline(content: string): string | undefined {
 }
 
 /**
- * An opened block's text: quiet prose that scrolls. Also what Compact's
- * status line opens to, so the thought a turn is on can be read while it
- * runs. Blank lines at either end are dropped: kept, they draw an empty line
- * under the text before the next row.
+ * An opened block's text: quiet prose that scrolls. Blank lines at either
+ * end are dropped: kept, they draw an empty line under the text before the
+ * next row.
  */
 export function CollapsibleBlockBody({
   content,

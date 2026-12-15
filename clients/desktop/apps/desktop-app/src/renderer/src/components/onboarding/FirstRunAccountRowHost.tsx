@@ -1,3 +1,4 @@
+import { openAccountScreen } from '@/lib/account-screen';
 import { useEffect, useState, type JSX } from 'react';
 import {
   aiCreditsHandoffSentence,
@@ -67,7 +68,7 @@ function ChangeAccountButton({
   return (
     <Button
       size="compact"
-      onClick={(): void => void auth.handleStartOAuthLogin()}
+      onClick={(): void => openAccountScreen({ title: 'Change account' })}
       disabled={auth.busy || auth.oauthPending || !auth.storageAvailable}
       data-testid="first-run-account-action"
     >

@@ -6,7 +6,7 @@ import {
   reportMainAppError,
   startDesktopOperation,
   succeedDesktopOperation,
-} from '@canopy/desktop-instrumentation/electron/main';
+} from '@canopy/desktop-instrumentation/node';
 import { createAppError } from '@canopy/protocol/app-errors';
 import type {
   DesktopInstrumentationContext,

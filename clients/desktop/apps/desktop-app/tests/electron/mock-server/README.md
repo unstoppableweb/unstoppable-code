@@ -128,11 +128,10 @@ compares remote keys only.
 }
 ```
 
-### Shared-container / billing knobs (CAN-2551)
+### Billing knob (CAN-2551)
 
-Two overrides exist specifically so a spec can reproduce a billing-lapsed
-account and a genuine listing failure. Both are inert when unset, so existing
-specs are unaffected.
+An override exists so a spec can reproduce a billing-lapsed account. It is
+inert when unset, so existing specs are unaffected.
 
 ```jsonc
 {
@@ -150,56 +149,8 @@ specs are unaffected.
       },
     ],
   },
-  "sharedContainers": {
-    // Scripts a failure for GET /api/v1/shared-containers/shared-with-me only
-    // (`shared-by-me` always 200s). Either the shorthand string, which sends
-    // the real 403 + `code: "blocked-by-org-billing"` body the server returns
-    // for a lapsed org, or an explicit `{ status, body }` for a transport
-    // failure such as `{ "status": 500 }`.
-    "sharedWithMeError": "blocked-by-org-billing",
-  },
 }
 ```
-
-### Recoverable share removal (CAN-4052)
-
-`DELETE /api/v1/shared-containers/:id/dismiss` moves the share and its grants
-into `sharedContainersState.dismissed` instead of dropping them:
-
-- `GET /api/v1/shared-containers/dismissed` lists them newest first, scoped by
-  `organizationId` like `shared-with-me` and paged by `limit` / `cursor`. Each
-  container carries `dismissedAt`. Activity: `sharedContainersListDismissed`.
-- `POST /api/v1/shared-containers/:id/restore` puts the share back and answers
-  `{ container }`; restoring a share that is already live is a no-op `200`.
-  Activity: `sharedContainersRestore` (successes only).
-- Anything else answers `404` with
-  `code: "shared-container-dismissal-not-found"`: an unknown id, a mismatched
-  `organizationId`, or a share the owner revoked after it was removed.
-- To model "the owner revoked me", call the owner revoke route for the removed
-  share: `DELETE …/:id/grants/:grantId` when the share has a grant row, or the
-  by-user `DELETE …/:id/recipients/:userId` for a seeded share that has none.
-- The owner's `GET …/:id/recipients` keeps listing a removed recipient, with
-  `dismissedAt`.
-
-```jsonc
-{
-  "cloud": {
-    // Drops `shared-container-dismissals-v1` from `/.well-known/*` and the
-    // account payload, modelling a Canopy Cloud deployed before this change.
-    // The routes above still exist; the desktop must not call them.
-    "withholdSharedContainerDismissalsCapability": true,
-  },
-}
-```
-
-Owner departure notices (CAN-5120) are `GET /api/v1/shared-containers/owner-departures`
-and `DELETE …/owner-departures/:id`, seeded through
-`sharedContainersState.ownerDepartures`. A spec ends a share with
-`POST /api/v1/shared-containers/:id/owner-departure` (`noticeId`, `ownerName`,
-`reason`), a test control the real server does not have: it removes the share
-and its grants and adds the notice, leaving the rest of the scenario alone.
-`cloud.withholdSharedContainerOwnerDeparturesCapability: true` models a Cloud
-deployed before this change.
 
 ### Shared plans (`routes/shared-plans.mjs`)
 

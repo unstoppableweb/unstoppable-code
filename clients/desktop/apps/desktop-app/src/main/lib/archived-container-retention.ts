@@ -305,7 +305,7 @@ async function listDeletedBotProjectIds(): Promise<string[]> {
   const [{ isBotsExperimentEnabled }, { getBotRegistryStore }] =
     await Promise.all([
       import('../bots/gate'),
-      import('../bots/registry-store'),
+      import('../bots/store-runtime'),
     ]);
   if (!isBotsExperimentEnabled()) return [];
   const store = getBotRegistryStore();

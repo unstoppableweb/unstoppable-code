@@ -6,11 +6,15 @@ import type {
   PlatformExecutionProcessServices,
 } from '@canopy/core-runtime';
 import {
+  createNodeIpcExecutionHostChannel,
   createStdioExecutionHostChannel,
   encodeExecutionHostFrame,
   ExecutionHostFrameReader,
+  type NodeIpcProcessLike,
 } from '../execution-host/channel';
 import { runExecutionProbe } from '../execution-host/owned-process-host';
+import type { ConnectedExecutionHostChannel } from '../execution-host/channel';
+import type { InProcessExecutionHostLauncher } from '../execution-host/in-process-channel';
 
 function reader(maxFrameBytes = 1024): {
   push: (text: string | Buffer) => void;
@@ -249,5 +253,227 @@ describe('execution probes', () => {
     expect(settled).toBe(false);
     releaseStop();
     await expect(result).resolves.toEqual({ ok: false, reason: 'timeout' });
+  });
+});
+
+type SendCallback = (error: Error | null) => void;
+
+class FakeIpc extends EventEmitter implements NodeIpcProcessLike {
+  readonly sent: unknown[] = [];
+  readonly callbacks: SendCallback[] = [];
+  belowHighWater = true;
+  throwOnSend = false;
+
+  send(message: unknown, callback?: SendCallback): boolean {
+    if (this.throwOnSend) throw new Error('channel closed');
+    this.sent.push(message);
+    if (callback) this.callbacks.push(callback);
+    return this.belowHighWater;
+  }
+}
+
+function setup(): {
+  ipc: FakeIpc;
+  exits: number[];
+  channel: ReturnType<typeof createNodeIpcExecutionHostChannel>;
+} {
+  const ipc = new FakeIpc();
+  const exits: number[] = [];
+  const channel = createNodeIpcExecutionHostChannel(ipc, (code) =>
+    exits.push(code),
+  );
+  return { ipc, exits, channel };
+}
+
+describe('createNodeIpcExecutionHostChannel', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('wraps incoming messages in { data }', () => {
+    const { ipc, channel } = setup();
+    const seen: unknown[] = [];
+    channel.on('message', (event) => seen.push(event));
+    ipc.emit('message', { hello: 'world' });
+    expect(seen).toEqual([{ data: { hello: 'world' } }]);
+  });
+
+  it('exits immediately when nothing is pending', () => {
+    const { channel, exits } = setup();
+    channel.exit(3);
+    expect(exits).toEqual([3]);
+  });
+
+  it('holds exit until every pending send callback completes', () => {
+    const { ipc, channel, exits } = setup();
+    channel.postMessage('a');
+    channel.postMessage('b');
+    channel.exit(0);
+    expect(exits).toEqual([]);
+    ipc.callbacks[0]?.(null);
+    expect(exits).toEqual([]);
+    ipc.callbacks[1]?.(null);
+    expect(exits).toEqual([0]);
+  });
+
+  it('forces the exit after the flush timeout when a send never completes', () => {
+    jest.useFakeTimers();
+    const { channel, exits } = setup();
+    channel.postMessage('stuck');
+    channel.exit(1);
+    expect(exits).toEqual([]);
+    jest.advanceTimersByTime(5000);
+    expect(exits).toEqual([1]);
+  });
+
+  it('drops sends after a failed send and still exits with the requested code', () => {
+    const { ipc, channel, exits } = setup();
+    channel.postMessage('a');
+    ipc.callbacks[0]?.(new Error('EPIPE'));
+    channel.postMessage('b');
+    expect(ipc.sent).toEqual(['a']);
+    channel.exit(2);
+    expect(exits).toEqual([2]);
+  });
+
+  it('treats a synchronous send throw as a failed send', () => {
+    const { ipc, channel, exits } = setup();
+    ipc.throwOnSend = true;
+    channel.postMessage('a');
+    channel.exit(4);
+    expect(exits).toEqual([4]);
+  });
+
+  it('calls onDisconnect instead of exiting when the parent disconnects', () => {
+    const { ipc, channel, exits } = setup();
+    const onDisconnect = jest.fn();
+    channel.onDisconnect(onDisconnect);
+    ipc.emit('disconnect');
+    expect(onDisconnect).toHaveBeenCalledTimes(1);
+    expect(exits).toEqual([]);
+  });
+
+  it('exits non-zero when the parent disconnects with no handler and no exit requested', () => {
+    const { ipc, exits } = setup();
+    ipc.emit('disconnect');
+    expect(exits).toEqual([1]);
+  });
+
+  it('keeps the requested code when the parent disconnects after exit()', () => {
+    const { ipc, channel, exits } = setup();
+    channel.postMessage('a');
+    channel.exit(0);
+    ipc.emit('disconnect');
+    expect(exits).toEqual([0]);
+  });
+
+  it('reports congestion from send backpressure and clears it on drain', () => {
+    const { ipc, channel } = setup();
+    ipc.belowHighWater = false;
+    channel.postMessage('a');
+    expect(channel.congested()).toBe(true);
+    const drained = jest.fn();
+    channel.onceDrained(drained);
+    expect(drained).not.toHaveBeenCalled();
+    ipc.callbacks[0]?.(null);
+    expect(channel.congested()).toBe(false);
+    expect(drained).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs onceDrained immediately when not congested', () => {
+    const { channel } = setup();
+    const drained = jest.fn();
+    channel.onceDrained(drained);
+    expect(drained).toHaveBeenCalledTimes(1);
+  });
+});
+
+/*
+ * CAN-9909 8a-H: the core daemon serves its agent host in process, over a
+ * channel pair shaped like the stdio channel. Each side gets the other's
+ * messages in order, as copies, and the launcher sees `exit` only after
+ * every message the host posted before it.
+ */
+describe('in-process execution host channel (CAN-9909 8a-H)', () => {
+  const pair = async (): Promise<{
+    host: ConnectedExecutionHostChannel;
+    launcher: InProcessExecutionHostLauncher;
+  }> => {
+    const { createInProcessExecutionHostChannelPair } =
+      await import('../execution-host/in-process-channel');
+    return createInProcessExecutionHostChannelPair();
+  };
+  const settle = (): Promise<void> =>
+    new Promise((resolve) => setImmediate(resolve));
+
+  it('delivers posts in order as {data} and clones payloads', async () => {
+    const { host, launcher } = await pair();
+    const atHost: unknown[] = [];
+    const atLauncher: unknown[] = [];
+    host.on('message', (event) => atHost.push(event));
+    launcher.onMessage((message) => atLauncher.push(message));
+    const sent = { kind: 'serve', nested: { value: 1 } };
+    launcher.postMessage(sent);
+    launcher.postMessage({ kind: 'second' });
+    const reply = { kind: 'serving', nested: { value: 2 } };
+    host.postMessage(reply);
+    host.postMessage({ kind: 'after' });
+    // Delivery is never synchronous, as over a pipe.
+    expect(atHost).toEqual([]);
+    expect(atLauncher).toEqual([]);
+    sent.nested.value = 99;
+    reply.nested.value = 99;
+    await settle();
+    expect(atHost).toEqual([
+      { data: { kind: 'serve', nested: { value: 1 } } },
+      { data: { kind: 'second' } },
+    ]);
+    expect(atLauncher).toEqual([
+      { kind: 'serving', nested: { value: 2 } },
+      { kind: 'after' },
+    ]);
+    expect(host.congested()).toBe(false);
+    const drained = jest.fn();
+    host.onceDrained(drained);
+    await settle();
+    expect(drained).toHaveBeenCalledTimes(1);
+  });
+
+  it('host exit drains queued posts, then emits launcher exit with the code', async () => {
+    const { host, launcher } = await pair();
+    const seen: unknown[] = [];
+    launcher.onMessage((message) => seen.push(message));
+    launcher.onExit((code) => seen.push(`exit ${code}`));
+    host.postMessage({ kind: 'reaped' });
+    host.exit(3);
+    host.exit(4);
+    await settle();
+    expect(seen).toEqual([{ kind: 'reaped' }, 'exit 3']);
+  });
+
+  it('launcher kill fires host onDisconnect once', async () => {
+    const { host, launcher } = await pair();
+    const lost = jest.fn();
+    host.onDisconnect(lost);
+    launcher.disconnect();
+    launcher.disconnect();
+    await settle();
+    expect(lost).toHaveBeenCalledTimes(1);
+    // The host can no longer be reached.
+    expect(() => launcher.postMessage({ kind: 'serve' })).toThrow();
+  });
+
+  it('posts after exit are dropped', async () => {
+    const { host, launcher } = await pair();
+    const atHost: unknown[] = [];
+    const atLauncher: unknown[] = [];
+    host.on('message', (event) => atHost.push(event));
+    launcher.onMessage((message) => atLauncher.push(message));
+    host.exit(0);
+    host.postMessage({ kind: 'late' });
+    await settle();
+    expect(atLauncher).toEqual([]);
+    expect(() => launcher.postMessage({ kind: 'late' })).toThrow();
+    expect(atHost).toEqual([]);
   });
 });

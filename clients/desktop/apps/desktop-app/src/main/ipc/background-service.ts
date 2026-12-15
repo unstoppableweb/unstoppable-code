@@ -6,9 +6,13 @@ import {
 } from '@canopy/desktop-shared/types';
 import type { BackgroundServiceStatus } from '@canopy/desktop-shared/lib/background-service-status';
 import { projectRemoteBackgroundService } from '@canopy/protocol/remote-control/shell/background-service';
+import { onDaemonMutationFenceReady } from '../canopy-runtime/daemon-split-lock-fences';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { retryDesktopDaemonFilesConnection } from '../canopy-runtime/electron-daemon-files-access';
 import { sendToAllWindows } from '../lib/window-send';
+import { onDaemonPanelLayoutOwnerAdopted } from '../panels/daemon-panel-layout-route';
+import { panelLayoutModePersistenceStore } from '../panels/layout-mode-persistence';
+import { scheduleDesktopStructureChanged } from '../services/desktop-structure-signal';
 import { registerIpcHandler } from './register';
 
 /**
@@ -32,23 +36,57 @@ export function registerBackgroundServiceHandlers(
       retryDesktopDaemonFilesConnection(event.sender, resolveCaller(event)),
   );
   let previous = health.getStatus();
-  return health.onStatusChanged((status) => {
-    const recovered = previous.state !== 'ok' && status.state === 'ok';
+  let pending: ReturnType<typeof setTimeout> | undefined;
+  const stopHealth = health.onStatusChanged((status) => {
+    const wasHealthy = previous.state === 'ok';
     // Remote Control carries outages and the independent backup advisory.
     const remoteChanged =
-      projectRemoteBackgroundService(previous) !== undefined ||
-      projectRemoteBackgroundService(status) !== undefined;
+      projectRemoteBackgroundService(previous) ||
+      projectRemoteBackgroundService(status);
     previous = status;
     sendToAllWindows(IPC_CHANNELS.backgroundServiceStatusChanged, status);
     if (remoteChanged)
-      void import('../services/desktop-structure-signal')
-        .then(({ scheduleDesktopStructureChanged }) =>
-          scheduleDesktopStructureChanged('structural.background-service'),
-        )
-        .catch(() => undefined);
-    if (recovered) {
-      const event: WorktreesFileChangedEvent = { scope: 'all' };
-      sendToAllWindows(IPC_CHANNELS.worktreesFileChanged, event);
+      scheduleDesktopStructureChanged('structural.background-service');
+
+    // A snapshot can report host_unavailable between the Files reach and
+    // preferences reattaching. If settings are held, give that session its
+    // failed-get reuse window and cancel the pending refresh on a new loss.
+    if (status.state !== 'ok') clearTimeout(pending);
+    else if (!wasHealthy) {
+      const invalidate = (): void =>
+        sendToAllWindows(IPC_CHANNELS.worktreesFileChanged, {
+          scope: 'all',
+        } satisfies WorktreesFileChangedEvent);
+      if (status.settingsHeld) pending = setTimeout(invalidate, 1_000);
+      else invalidate();
     }
   });
+  // When a late panel-layout owner handover, late-settling offered session,
+  // same-connection lease reacquisition, mutation-fence readiness, or queued
+  // mode seed replay completes while background-service health is already
+  // `ok`, notify mounted renderers so failed layout-mode and default-template
+  // reads retry.
+  const notifyMountedRenderersIfOk = (): void => {
+    const current = health.getStatus();
+    if (current.state === 'ok') {
+      sendToAllWindows(IPC_CHANNELS.backgroundServiceStatusChanged, current);
+    }
+  };
+  const stopPanelLayoutOwnerAdopted = onDaemonPanelLayoutOwnerAdopted(
+    notifyMountedRenderersIfOk,
+  );
+  const stopMutationFenceReady = onDaemonMutationFenceReady(
+    notifyMountedRenderersIfOk,
+  );
+  const stopPanelLayoutReplaySucceeded =
+    panelLayoutModePersistenceStore.onPendingReplaySucceeded(
+      notifyMountedRenderersIfOk,
+    );
+  return (): void => {
+    stopPanelLayoutReplaySucceeded();
+    stopMutationFenceReady();
+    stopPanelLayoutOwnerAdopted();
+    stopHealth();
+    clearTimeout(pending);
+  };
 }

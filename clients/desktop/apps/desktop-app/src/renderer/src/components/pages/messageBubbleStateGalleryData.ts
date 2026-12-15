@@ -30,6 +30,8 @@ export interface QueuedGalleryState {
   scheduled?: boolean;
   /** A scheduled message other schedules' shared workflow makes read-only. */
   scheduledWorkflow?: boolean;
+  /** A scheduled message whose Send now is already in flight. */
+  scheduledSending?: boolean;
   /** The row offers Steer as well as Interrupt. */
   steerable?: boolean;
 }
@@ -235,7 +237,7 @@ export const QUEUED_BUBBLE_STATES: QueuedGalleryState[] = [
     id: 'scheduled',
     title: 'Scheduled message',
     description:
-      'One-time automation-backed send: a single "Sends …" row, the prompt clamped to three rows, and automation actions.',
+      'One-time automation-backed send: a single "Sends …" row, the prompt clamped to three rows, and Change time, Cancel schedule and Send now at rest. Send now confirms first while the chat is idle.',
     message: {
       text: [
         'Post the nightly summary of merged PRs to the team channel.',
@@ -251,13 +253,25 @@ export const QUEUED_BUBBLE_STATES: QueuedGalleryState[] = [
     id: 'scheduled-shared-workflow',
     title: 'Scheduled message, shared workflow',
     description:
-      'Other schedules run the same workflow, so the message is edited on its Workflow page: no Edit, and an "Open workflow" link.',
+      'Other schedules run the same workflow, so the message is edited on its Workflow page: no Change time, and an "Open workflow" link.',
     message: {
       text: 'Post the nightly summary of merged PRs to the team channel.',
       enqueuedAtMs: NOW,
     },
     scheduled: true,
     scheduledWorkflow: true,
+  },
+  {
+    id: 'scheduled-sending',
+    title: 'Scheduled message, sending now',
+    description:
+      'Send now is in flight: it is disabled until the send finishes, while Change time and Cancel schedule stay available.',
+    message: {
+      text: 'Post the nightly summary of merged PRs to the team channel.',
+      enqueuedAtMs: NOW,
+    },
+    scheduled: true,
+    scheduledSending: true,
   },
 ];
 

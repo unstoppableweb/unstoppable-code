@@ -37,7 +37,12 @@ export type W5CommitRefusal =
   /** The commit names a reservation that is not held. */
   | 'unknown-reservation'
   /** The commit or reservation is not in the state this action needs. */
-  | 'invalid-state';
+  | 'invalid-state'
+  /**
+   * Maintenance settled the key's create without a worktree; its files were
+   * kept. The key replays this refusal for good (CAN-7263).
+   */
+  | 'create-abandoned';
 
 export class W5CommitRefusedError extends Error {
   constructor(

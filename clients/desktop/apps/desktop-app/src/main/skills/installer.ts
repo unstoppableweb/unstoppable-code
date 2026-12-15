@@ -92,7 +92,8 @@ export async function installSkill(
   treeEntries: TreeEntry[],
   sourceDir: string,
   token: string | null,
-): Promise<void> {
+  { keepExisting = false }: { readonly keepExisting?: boolean } = {},
+): Promise<'installed' | 'kept'> {
   const sanitized = sanitizeName(skill.name);
   const skillDir = path.join(sourceDir, sanitized);
 
@@ -153,7 +154,13 @@ export async function installSkill(
       const content = await httpsGetBuffer(rawUrl, { headers });
       fs.writeFileSync(targetPath, content);
     }
-    const hadExisting = fs.existsSync(skillDir);
+    // Rule K1 (CAN-9774): in keep-existing mode the check and the rename
+    // below run in one synchronous block, with no await between them, so no
+    // in-app writer on this thread can publish in between. Anything already
+    // at the folder, even a dangling link, is kept and never moved aside.
+    const hadExisting =
+      fs.lstatSync(skillDir, { throwIfNoEntry: false }) !== undefined;
+    if (keepExisting && hadExisting) return 'kept';
     if (hadExisting) fs.renameSync(skillDir, backupDir);
     try {
       fs.renameSync(stagedSkillDir, skillDir);
@@ -166,7 +173,25 @@ export async function installSkill(
       }
       throw error;
     }
+    return 'installed';
   } finally {
     if (!retainBackup) fs.rmSync(stagingRoot, { recursive: true, force: true });
   }
+}
+
+/**
+ * Rule N1 (CAN-9774): the one discovery entry a requested name means: the
+ * single entry whose folder name (`sanitizeName`) is the requested one's,
+ * so a shared `release_notes` finds frontmatter `Release_Notes`. Two
+ * entries that share a folder are ambiguous even if one matches exactly;
+ * none is not found. Either is reported, never skipped.
+ */
+export function resolveDiscoveredSkill<T extends { readonly name: string }>(
+  skills: readonly T[],
+  requested: string,
+): T | 'not_found' | 'ambiguous' {
+  const folder = sanitizeName(requested);
+  const matches = skills.filter((skill) => sanitizeName(skill.name) === folder);
+  if (matches.length > 1) return 'ambiguous';
+  return matches[0] ?? 'not_found';
 }

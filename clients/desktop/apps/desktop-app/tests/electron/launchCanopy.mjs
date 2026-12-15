@@ -183,11 +183,6 @@ const DEFAULT_E2E_CLIENT_FEATURE_FLAGS = {
   // screen and first-run page they drive; a spec of the split-step flow
   // turns it on through CANOPY_E2E_CLIENT_FEATURE_FLAGS.
   'canopy-desktop-split-step-onboarding': false,
-  // MUST stay pinned: this flag's LaunchDarkly-enabled-unavailable default is
-  // `false` (deployed environments fail closed until a revision producer
-  // exists), and this launcher always seeds from THAT map. Without the pin the
-  // shared-container entry points silently vanish from every spec.
-  'canopy-desktop-shared-containers': true,
 };
 
 export const DAEMON_FILES_DRY_RUN_ENV = 'CANOPY_E2E_DAEMON_FILES_DRY_RUN';

@@ -36,6 +36,7 @@ import type {
 import type { PrState } from '@canopy/desktop-shared/types/github';
 import type { ProjectStartPage } from '@canopy/protocol/start-page';
 import type {
+  MarketplaceFocusSection,
   MarketplaceTypeTabId,
   PipelineFilterValues,
 } from '@canopy/ui-shared/lib';
@@ -111,7 +112,7 @@ export interface CapabilityMarketplaceReturnTarget {
   query: string;
   tab: CapabilityMarketplaceTabId;
   category?: string;
-  focusSection?: 'installed' | 'shared-by-me';
+  focusSection?: MarketplaceFocusSection;
   installedStatusFilter?: InstalledStatusFilterValue;
   installedExpanded?: boolean;
   pipelineFilters?: PipelineFilterValues;
@@ -300,24 +301,6 @@ export interface ChatTurnFocusDeepLink {
   chatId: string;
   userMessageId: string;
   /** Distinguishes repeat requests for the same turn. */
-  nonce: number;
-}
-
-/**
- * Request to focus a freshly forked container once it is in the foreground
- * (CAN-4782). Keyed to the destination and the page that renders it, and
- * consumed by that destination's provenance notice only after focus lands.
- *
- * `nonce` comes from a counter that never resets, so a repeat request for the
- * same copy stays distinguishable after an earlier one was consumed, and an
- * old consumer cannot clear a newer request. `accountEpoch` drops a request
- * that outlived an account change.
- */
-export interface ForkedContainerFocusRequest {
-  projectId: string;
-  worktreeId: string;
-  page: 'main' | 'chat';
-  accountEpoch: number;
   nonce: number;
 }
 
@@ -576,6 +559,11 @@ interface NavigationState {
   appAdvisorOpen: boolean;
   appAdvisorFocused: boolean;
   /**
+   * Mirror of the App Advisor page being drawn on screen in a shown window,
+   * from the window state (CAN-9868). Its chats are seen by this, not focus.
+   */
+  appAdvisorOnScreen: boolean;
+  /**
    * Mirror of a main window existing, from the App Advisor window state.
    * Without one, App Advisor raises its own chat notifications.
    */
@@ -655,13 +643,6 @@ interface NavigationState {
    * owns `chatId` (see {@link ChatTurnFocusDeepLink}).
    */
   pendingChatTurnFocus?: ChatTurnFocusDeepLink;
-  /** See {@link ForkedContainerFocusRequest}. */
-  pendingForkedContainerFocus?: ForkedContainerFocusRequest;
-  /**
-   * Open fork dialogs. A pending fork focus request waits while any is open,
-   * so the dialog's own dismissal cannot take focus back from the copy.
-   */
-  forkedContainerFocusHolds: number;
   /**
    * Transient deep-link target for a skill's detail viewer on the Plugins
    * page's Skills tab. Window CustomEvents cannot reach that surface reliably —
@@ -697,6 +678,13 @@ interface NavigationState {
   heldShareInstall?: PendingShareInstall;
   /** True while the install review is writing. */
   shareInstallBusy: boolean;
+  /**
+   * True while the notice for a share link of a kind this build doesn't know
+   * is open (CAN-10074). It shows only when no install review is pending,
+   * and the newest link wins: a share link clears it, and it replaces a held
+   * one. Never persisted.
+   */
+  shareUpdateNoticeOpen: boolean;
   /** Transient request to mark one pipeline on Workflows → Library. */
   pendingPipelineReveal?: PipelineRevealDeepLink;
   /**
@@ -904,13 +892,6 @@ interface NavigationState {
   consumeAutomationSharedPipelineReview: () => void;
   openChatTurn: (link: Omit<ChatTurnFocusDeepLink, 'nonce'>) => void;
   consumeChatTurnFocus: () => void;
-  requestForkedContainerFocus: (
-    request: Omit<ForkedContainerFocusRequest, 'nonce'>,
-  ) => void;
-  /** Clears the request only while `nonce` is still the pending one. */
-  consumeForkedContainerFocus: (nonce: number) => void;
-  /** Hold pending fork focus while a fork dialog is open; returns the release. */
-  holdForkedContainerFocus: () => () => void;
   openSkillViewer: (link: SkillViewerDeepLink) => void;
   consumeSkillViewer: () => void;
   openPluginsTab: (tab: PluginsTabDeepLink) => void;
@@ -927,6 +908,13 @@ interface NavigationState {
   ) => void;
   /** Marks the review as writing, or settled; settling applies a held request. */
   setShareInstallBusy: (busy: boolean) => void;
+  /**
+   * Opens the update notice for a share link of an unknown kind. An idle
+   * review is replaced; while a review writes, a held request is dropped and
+   * the notice shows once that review closes.
+   */
+  openShareUpdateNotice: () => void;
+  closeShareUpdateNotice: () => void;
   /** Opens a local agent in the Marketplace Agents tab. */
   openAgentReveal: (reveal: AgentRevealDeepLink) => void;
   openPipelineReveal: (reveal: PipelineRevealDeepLink) => void;
@@ -1216,8 +1204,6 @@ function isAgentNavigation(
     : intent?.kind === 'marketplace-browse' && intent.tab === 'agent';
 }
 
-let forkedContainerFocusNonce = 0;
-
 export const useNavigationStore = create<NavigationState>(
   withWorkflowEditClearing((set, get) => ({
     // Overview is a Labs page experiment, off by default (CAN-3678).
@@ -1246,6 +1232,7 @@ export const useNavigationStore = create<NavigationState>(
     remoteControlDialogOpen: false,
     appAdvisorOpen: false,
     appAdvisorFocused: false,
+    appAdvisorOnScreen: false,
     appAdvisorMainWindowOpen: true,
     appAdvisorLayout: 'full',
     appAdvisorMainWindowDownCount: 0,
@@ -1254,7 +1241,6 @@ export const useNavigationStore = create<NavigationState>(
     addWorkspaceInitialRepoUrl: null,
     addWorkspaceInitialProjectType: null,
     customizeSidebarRequested: false,
-    forkedContainerFocusHolds: 0,
     navigate: (requestedPage): void => {
       if (requestedPage === 'agents') {
         if (!isPageAvailable('plugins')) {
@@ -1333,12 +1319,6 @@ export const useNavigationStore = create<NavigationState>(
           pendingAutomationReveal:
             page === 'workflows-library'
               ? state.pendingAutomationReveal
-              : undefined,
-          // Leaving the copy's page cancels its focus request, so a later
-          // visit does not take focus unexpectedly.
-          pendingForkedContainerFocus:
-            state.pendingForkedContainerFocus?.page === page
-              ? state.pendingForkedContainerFocus
               : undefined,
           pluginsBrowseSectionId:
             page === 'plugins' ? state.pluginsBrowseSectionId : null,
@@ -1722,13 +1702,18 @@ export const useNavigationStore = create<NavigationState>(
       });
     },
     closeAppAdvisor: (): void => {
-      set({ appAdvisorOpen: false, appAdvisorFocused: false });
+      set({
+        appAdvisorOpen: false,
+        appAdvisorFocused: false,
+        appAdvisorOnScreen: false,
+      });
     },
     toggleAppAdvisor: (): void => {
       const nextOpen = !get().appAdvisorOpen;
       set({
         appAdvisorOpen: nextOpen,
         appAdvisorFocused: nextOpen ? get().appAdvisorFocused : false,
+        appAdvisorOnScreen: nextOpen ? get().appAdvisorOnScreen : false,
       });
     },
     openWorkers: (workerId): void => {
@@ -1912,35 +1897,6 @@ export const useNavigationStore = create<NavigationState>(
     consumeChatTurnFocus: (): void => {
       set({ pendingChatTurnFocus: undefined });
     },
-    requestForkedContainerFocus: (request): void => {
-      forkedContainerFocusNonce += 1;
-      set({
-        pendingForkedContainerFocus: {
-          ...request,
-          nonce: forkedContainerFocusNonce,
-        },
-      });
-    },
-    consumeForkedContainerFocus: (nonce): void => {
-      if (get().pendingForkedContainerFocus?.nonce !== nonce) return;
-      set({ pendingForkedContainerFocus: undefined });
-    },
-    holdForkedContainerFocus: (): (() => void) => {
-      set((state) => ({
-        forkedContainerFocusHolds: state.forkedContainerFocusHolds + 1,
-      }));
-      let released = false;
-      return (): void => {
-        if (released) return;
-        released = true;
-        set((state) => ({
-          forkedContainerFocusHolds: Math.max(
-            0,
-            state.forkedContainerFocusHolds - 1,
-          ),
-        }));
-      };
-    },
     openSkillViewer: (link): void => {
       runGuardedNavigation('plugins', (): void => {
         set({
@@ -1981,6 +1937,7 @@ export const useNavigationStore = create<NavigationState>(
       set({ pendingPluginsNavigation: undefined });
     },
     shareInstallBusy: false,
+    shareUpdateNoticeOpen: false,
     openShareInstall: (link, origin, skillTarget): void => {
       const request: PendingShareInstall = {
         link,
@@ -1990,10 +1947,28 @@ export const useNavigationStore = create<NavigationState>(
           : {}),
       };
       if (get().shareInstallBusy) {
-        set({ heldShareInstall: request });
+        set({ heldShareInstall: request, shareUpdateNoticeOpen: false });
         return;
       }
-      set({ pendingShareInstall: request, heldShareInstall: undefined });
+      set({
+        pendingShareInstall: request,
+        heldShareInstall: undefined,
+        shareUpdateNoticeOpen: false,
+      });
+    },
+    openShareUpdateNotice: (): void => {
+      set(
+        get().shareInstallBusy
+          ? { heldShareInstall: undefined, shareUpdateNoticeOpen: true }
+          : {
+              pendingShareInstall: undefined,
+              heldShareInstall: undefined,
+              shareUpdateNoticeOpen: true,
+            },
+      );
+    },
+    closeShareUpdateNotice: (): void => {
+      set({ shareUpdateNoticeOpen: false });
     },
     setShareInstallBusy: (busy): void => {
       if (busy) {

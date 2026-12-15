@@ -1,15 +1,15 @@
 import { createHash } from 'node:crypto';
 import { CanopyClientError } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import {
-  CanopyOperationError,
-  type PlatformOperatingSystem,
-} from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { type PlatformOperatingSystem } from '@canopy/core-runtime';
 import type {
   CanopyCallerDescriptor,
   CanopyQueryHandlerMap,
   CanopyQueryParams,
   CanopyQueryResult,
+  CoreWorkspaceDriftSummaryGetParams,
+  CoreWorkspaceDriftSummaryGetResult,
 } from '@canopy/protocol/canopy-core';
 import {
   daemonUnreachableReason,
@@ -20,6 +20,8 @@ import {
   getElectronDaemonFilesContext,
 } from '../canopy-runtime/electron-daemon-access';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
+// The shared `unavailable` (retry same_request) refusal of a fail-closed read.
+import { daemonWorktreeReadUnavailable } from '../canopy-runtime/electron-daemon-worktree-access';
 import { isDaemonRoutableCaller } from '../canopy-runtime/daemon-routable-caller';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { isW5DaemonFlipCompiled } from './w5-flip-gate';
@@ -30,12 +32,11 @@ import { isW5DaemonFlipCompiled } from './w5-flip-gate';
  * reads (CAN-8350), so on a selected host main asks it on its own workspace
  * read session. A call made inside a legacy projection reads in process: the
  * sidebar and workspace config IPC channels rebuild their answers from
- * captures only main's adapter makes. A listing stays on the host that
- * opened it: a cursor the daemon issued resumes on the daemon, any other in
- * process. A host that isn't selected, a daemon latched or found unreachable
- * (its host setup included), a session that closes under the read, or a read
- * refused for a lapsed lease, reads in process; a daemon cursor that can no
- * longer resume answers the expired-cursor refusal. Any other refusal is the
+ * captures only main's adapter makes. Selection is fixed for the life of
+ * the process, so a listing never changes host: a window's cursor always
+ * resumes on the daemon, which refuses one it did not issue as expired,
+ * exactly as main's own snapshot store does. A host that isn't selected
+ * reads in process; a daemon outage refuses (below). Any other refusal is the
  * answer. Each of main's callers reads under its own daemon identity, so the
  * daemon keeps listings, their quota and their cursors per caller, as main's
  * own snapshot store does. A scope naming main's authority reaches the daemon
@@ -43,19 +44,25 @@ import { isW5DaemonFlipCompiled } from './w5-flip-gate';
  * main refuses it as before. Only main's own renderer window caller reads on
  * the daemon: a remote device's bridge, an agent action or any other caller
  * reads in process under main's own scoping, cursor resumes included.
+ *
+ * Only this computer's own windows reach the daemon here, so on a daemon
+ * outage they fail closed (CAN-9913 PR 7.11n, Ruling 17:00 option b): a
+ * latched daemon, one found unreachable (its host setup included), a session
+ * that closes under the read and a lapsed lease refuse as `unavailable`
+ * (retry `same_request`), and nothing is read in process. A cursor the daemon
+ * issued stays valid through that refusal. A host that isn't selected (no
+ * selected platform, or W5 not compiled for the daemon) still reads in
+ * process, as does every caller the route never sends.
  */
 
-/** Which hosts read workspaces from the daemon. Windows stays in process. */
+/** Which hosts read workspaces from the daemon. macOS, Linux and Windows. */
 export const DAEMON_WORKSPACE_READ_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
   darwin: true,
   linux: true,
-  win32: false,
+  win32: true,
 };
-
-/** The most daemon-issued cursors remembered; older ones resume in process. */
-const DAEMON_CURSOR_LIMIT = 256;
 
 /** The most per-caller daemon read sessions kept open; the oldest closes. */
 const DAEMON_CALLER_SESSION_LIMIT = 16;
@@ -71,30 +78,18 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-/** Reads only local state: a selected host, W5 on the daemon, the daemon not latched. */
+/** Reads only local state: a selected host and W5 on the daemon. */
 export function selectDaemonWorkspaceRead(): boolean {
   const platform = hostPlatform();
   return (
     platform !== null &&
     DAEMON_WORKSPACE_READ_PLATFORMS[platform] === true &&
-    isW5DaemonFlipCompiled() &&
-    !getElectronDaemonHealth().isLatched()
+    isW5DaemonFlipCompiled()
   );
 }
 
 const owner = new AbortController();
-const daemonCursors = new Set<string>();
 const callerOwners = new Map<string, AbortController>();
-
-/** Remembers a daemon cursor, or refreshes one: a cursor can be replayed. */
-function rememberCursor(cursor: string | null | undefined): void {
-  if (!cursor) return;
-  daemonCursors.delete(cursor);
-  daemonCursors.add(cursor);
-  if (daemonCursors.size <= DAEMON_CURSOR_LIMIT) return;
-  const oldest = daemonCursors.values().next().value;
-  if (oldest !== undefined) daemonCursors.delete(oldest);
-}
 
 type WorkspaceReadOperation = 'core.workspace.list' | 'core.workspace.get';
 
@@ -199,15 +194,6 @@ function isLeaseRefusal(error: unknown): boolean {
   );
 }
 
-function expiredCursor(): CanopyOperationError {
-  return new CanopyOperationError({
-    kind: 'failed_precondition',
-    message:
-      'This list cursor has expired. Restart the listing without a cursor.',
-    retry: { kind: 'never' },
-  });
-}
-
 /**
  * Main checks a scope against its own authority and the daemon against its
  * own, so a scope naming main's authority is sent naming the daemon's.
@@ -236,75 +222,45 @@ function namesOtherAuthority(
   );
 }
 
-/** One read on the daemon; `null` when it must read in process instead. */
+/**
+ * One read on the daemon. A latched daemon, an unreachable one, a session
+ * lost under the read and a lapsed lease refuse as `unavailable`.
+ */
 async function onDaemon<Result>(
   caller: CanopyCallerDescriptor | undefined,
   send: DaemonSend<Result>,
-): Promise<Result | null> {
+): Promise<Result> {
+  if (getElectronDaemonHealth().isLatched())
+    throw daemonWorktreeReadUnavailable();
   try {
     return await queryOnSession(caller, send);
   } catch (error) {
     const reason = daemonUnreachableReason(error);
     if (reason !== null) {
       getElectronDaemonHealth().noteFallback('workspace_reads', reason);
-      return null;
+      throw daemonWorktreeReadUnavailable();
     }
-    if (isLeaseRefusal(error)) return null;
+    if (isLeaseRefusal(error)) throw daemonWorktreeReadUnavailable();
     throw error instanceof CanopyClientError
       ? new CanopyOperationError(error.payload, error)
       : error;
   }
 }
 
-/** A workspace list: the daemon's answer where selected, else `inProcess`. */
-export async function readWorkspaceListInDaemon(
-  params: CanopyQueryParams<'core.workspace.list'>,
+/**
+ * A workspace read: the daemon's answer where selected, else `inProcess`. A
+ * selected read refuses as `unavailable` on a daemon outage.
+ */
+function readInDaemon<Result>(
+  operation: WorkspaceReadOperation,
+  params:
+    | CanopyQueryParams<'core.workspace.list'>
+    | CanopyQueryParams<'core.workspace.get'>,
   caller: CanopyCallerDescriptor | undefined,
   inLegacyProjection: boolean,
-  inProcess: () => Promise<CanopyQueryResult<'core.workspace.list'>>,
-): Promise<CanopyQueryResult<'core.workspace.list'>> {
+  inProcess: () => Promise<Result>,
+): Promise<Result> {
   // Another authority's scope is refused by main exactly as it always was.
-  if (
-    inLegacyProjection ||
-    namesOtherAuthority(params) ||
-    !isDaemonRoutableCaller(caller)
-  )
-    return inProcess();
-  if (params.cursor !== undefined) {
-    if (!daemonCursors.has(params.cursor)) return inProcess();
-    // Kept, not consumed: a page can be requested again, as in process.
-    rememberCursor(params.cursor);
-    // The daemon pinned this listing; main has no page to resume.
-    if (!selectDaemonWorkspaceRead()) throw expiredCursor();
-    const page = await onDaemon(caller, (session, authorityId) =>
-      session.query(
-        'core.workspace.list',
-        withDaemonAuthority(params, authorityId),
-      ),
-    );
-    if (page === null) throw expiredCursor();
-    rememberCursor(page.nextCursor);
-    return page;
-  }
-  if (!selectDaemonWorkspaceRead()) return inProcess();
-  const page = await onDaemon(caller, (session, authorityId) =>
-    session.query(
-      'core.workspace.list',
-      withDaemonAuthority(params, authorityId),
-    ),
-  );
-  if (page === null) return inProcess();
-  rememberCursor(page.nextCursor);
-  return page;
-}
-
-/** A workspace get: the daemon's answer where selected, else `inProcess`. */
-export async function readWorkspaceGetInDaemon(
-  params: CanopyQueryParams<'core.workspace.get'>,
-  caller: CanopyCallerDescriptor | undefined,
-  inLegacyProjection: boolean,
-  inProcess: () => Promise<CanopyQueryResult<'core.workspace.get'>>,
-): Promise<CanopyQueryResult<'core.workspace.get'>> {
   if (
     inLegacyProjection ||
     namesOtherAuthority(params) ||
@@ -312,13 +268,46 @@ export async function readWorkspaceGetInDaemon(
     !selectDaemonWorkspaceRead()
   )
     return inProcess();
-  return (
-    (await onDaemon(caller, (session, authorityId) =>
+  return onDaemon(
+    caller,
+    (session, authorityId) =>
+      // Each operation is sent with its own params and answers its own result.
       session.query(
-        'core.workspace.get',
-        withDaemonAuthority(params, authorityId),
-      ),
-    )) ?? inProcess()
+        operation,
+        withDaemonAuthority(params, authorityId) as never,
+      ) as Promise<never>,
+  );
+}
+
+/** A workspace list: the daemon's answer where selected, else `inProcess`. */
+export function readWorkspaceListInDaemon(
+  params: CanopyQueryParams<'core.workspace.list'>,
+  caller: CanopyCallerDescriptor | undefined,
+  inLegacyProjection: boolean,
+  inProcess: () => Promise<CanopyQueryResult<'core.workspace.list'>>,
+): Promise<CanopyQueryResult<'core.workspace.list'>> {
+  return readInDaemon(
+    'core.workspace.list',
+    params,
+    caller,
+    inLegacyProjection,
+    inProcess,
+  );
+}
+
+/** A workspace get: the daemon's answer where selected, else `inProcess`. */
+export function readWorkspaceGetInDaemon(
+  params: CanopyQueryParams<'core.workspace.get'>,
+  caller: CanopyCallerDescriptor | undefined,
+  inLegacyProjection: boolean,
+  inProcess: () => Promise<CanopyQueryResult<'core.workspace.get'>>,
+): Promise<CanopyQueryResult<'core.workspace.get'>> {
+  return readInDaemon(
+    'core.workspace.get',
+    params,
+    caller,
+    inLegacyProjection,
+    inProcess,
   );
 }
 
@@ -358,9 +347,38 @@ export function daemonWorkspaceReads<
   };
 }
 
-/** Tests only: forget every daemon-issued cursor and per-caller session. */
+/** Tests only: close every per-caller daemon session. */
 export function resetDaemonWorkspaceCursorsForTests(): void {
-  daemonCursors.clear();
   for (const controller of callerOwners.values()) controller.abort();
   callerOwners.clear();
+}
+
+/** Drift reads main keeps outstanding at once; the rest queue in order. */
+export const DAEMON_DRIFT_READ_CONCURRENCY = 4;
+let driftReads = 0;
+const driftWaiters: Array<() => void> = [];
+
+/**
+ * A worktree's drift counts (CAN-9910), served by the daemon only: there is
+ * no in-process read, so on every host a daemon outage refuses as
+ * `unavailable` (retry `same_request`), as the reads above do, and any other
+ * refusal is the answer. A sidebar refresh asks for every worktree at once,
+ * so reads past the bound wait here rather than overrun the daemon.
+ */
+export async function readWorkspaceDriftSummaryInDaemon(
+  params: CoreWorkspaceDriftSummaryGetParams,
+  caller: CanopyCallerDescriptor | undefined,
+): Promise<CoreWorkspaceDriftSummaryGetResult> {
+  if (driftReads < DAEMON_DRIFT_READ_CONCURRENCY) driftReads += 1;
+  else await new Promise<void>((resolve) => driftWaiters.push(resolve));
+  try {
+    return await onDaemon(caller, (session) =>
+      session.query('core.workspace.drift.summary.get', params),
+    );
+  } finally {
+    // The slot passes straight to the next waiter, if any.
+    const next = driftWaiters.shift();
+    if (next) next();
+    else driftReads -= 1;
+  }
 }

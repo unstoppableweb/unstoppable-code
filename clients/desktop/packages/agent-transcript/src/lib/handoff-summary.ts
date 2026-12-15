@@ -20,8 +20,13 @@ function conversationTurns(
         .flatMap((block) => (block.type === 'text' ? [block.text] : []))
         .join('\n')
         .trim();
+      // A pathless stand-in (a daemon archive keeps paths home) is no file.
       const fileReferences = message.blocks.flatMap((block) =>
-        block.type === 'file_references' ? block.references : [],
+        block.type === 'file_references'
+          ? block.references.filter((reference) =>
+              reference.absolutePath.trim(),
+            )
+          : [],
       );
       return { message, text, fileReferences };
     })

@@ -3,6 +3,7 @@ import { realpath } from 'node:fs/promises';
 import { posix, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { app, shell, type HandlerDetails } from 'electron';
 import {
   getEnhancedEnv,
@@ -209,8 +210,20 @@ const SNAP_PAGE_TOO_LARGE_MESSAGE =
 const DEFAULT_WEB_BROWSER_PROBE_URL = 'https://canopy-default-check.invalid';
 const EDGE_PROTOCOL_PROBE_URL = 'microsoft-edge://canopy-default-check.invalid';
 
+// Classified so stable builds carry this copy to the renderer instead of the
+// generic catalog copy; the message (and the logs) stay unchanged (CAN-9156).
 function noDefaultWebBrowserError(): Error {
-  return new Error(NO_DEFAULT_WEB_BROWSER_MESSAGE);
+  return classifyError(
+    new Error(NO_DEFAULT_WEB_BROWSER_MESSAGE),
+    'external.local_page_browser_unavailable',
+  );
+}
+
+function snapPageTooLargeError(): Error {
+  return classifyError(
+    new Error(SNAP_PAGE_TOO_LARGE_MESSAGE),
+    'external.local_page_folder_too_large',
+  );
 }
 
 async function resolveApplicationPath(probeUrl: string): Promise<string> {
@@ -441,15 +454,10 @@ export async function openFileInLinuxWebBrowser(
  * under their own snap data directory. Fails closed: no `file:` URL is ever handed
  * to `shell.openExternal` or `shell.openPath`. Callers must already have bound
  * the URL to a page the user loaded; this only re-checks the scheme. On Linux
- * the page is bound to its canonical source after the E2E capture check, and
- * `authorizeSourcePath` re-checks that canonical path. Its errors are rethrown
- * unchanged so a denial stays distinct from a launch failure.
+ * the page is bound to its canonical source after the E2E capture check.
  */
 export async function openFileInDefaultWebBrowser(
   fileUrl: string,
-  options: {
-    readonly authorizeSourcePath?: (canonicalPath: string) => Promise<void>;
-  } = {},
 ): Promise<void> {
   let parsed: URL;
   try {
@@ -470,7 +478,6 @@ export async function openFileInDefaultWebBrowser(
     } catch (error) {
       throw fileBrowserLaunchError(error);
     }
-    await options.authorizeSourcePath?.(source.page);
   }
   try {
     if (os === 'darwin') {
@@ -488,6 +495,6 @@ export async function openFileInDefaultWebBrowser(
 function fileBrowserLaunchError(error: unknown): Error {
   logMainProcessError('Failed to open a local file in the web browser', error);
   return error instanceof SnapPageTooLargeError
-    ? new Error(SNAP_PAGE_TOO_LARGE_MESSAGE)
+    ? snapPageTooLargeError()
     : noDefaultWebBrowserError();
 }

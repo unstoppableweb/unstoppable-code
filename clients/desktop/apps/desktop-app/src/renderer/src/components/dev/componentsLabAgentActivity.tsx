@@ -181,7 +181,6 @@ function AgentActivitySheet(): JSX.Element {
       >
         <div className="w-full max-w-180">
           <AgentActivitySection
-            variant="completed"
             artifactItems={[
               <CapabilityTile
                 key="skill"
@@ -199,10 +198,7 @@ function AgentActivitySheet(): JSX.Element {
         wide
       >
         <div className="w-80">
-          <AgentActivitySection
-            variant="completed"
-            githubRunItems={runRows(false)}
-          />
+          <AgentActivitySection githubRunItems={runRows(false)} />
         </div>
       </SpecimenCell>
     </SpecimenPanel>

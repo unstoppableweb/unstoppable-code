@@ -14,6 +14,7 @@ import {
   readLocalOnlyBuildEnv,
   readSelfHostBuildEnv,
 } from './local-only-build-env.mjs';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
@@ -76,6 +77,19 @@ export function daemonSecureDirectoryDefines({ brand, env = process.env }) {
   };
 }
 
+/**
+ * The Ollama build gate baked into the daemon bundle (CAN-9909): on unless
+ * CANOPY_OLLAMA_ENABLED is set to something other than 1/true/yes/on. Keep in
+ * step with the `__CANOPY_OLLAMA_ENABLED__` define in build-core-daemon.mjs.
+ */
+function readDaemonOllamaEnabled(env = process.env) {
+  return env.CANOPY_OLLAMA_ENABLED === undefined
+    ? true
+    : ['1', 'true', 'yes', 'on'].includes(
+        env.CANOPY_OLLAMA_ENABLED.trim().toLowerCase(),
+      );
+}
+
 /** What a daemon build is for, beyond its inputs. */
 export function coreDaemonFacts({
   identity,
@@ -84,6 +98,7 @@ export function coreDaemonFacts({
   platform = process.platform,
   arch = process.arch,
 }) {
+  const cloud = readCloudBaseUrlForBundle(env);
   return {
     node,
     platform,
@@ -91,14 +106,17 @@ export function coreDaemonFacts({
     identity: { ...identity },
     releaseFlavor: daemonReleaseFlavor(env),
     secureStorageLayout: 'nested-v1',
-    // The pipeline host bundle inlines the local-only and self-host
-    // profiles (and a self-host build's server origin), so switching profile
-    // or server must rebuild the daemon. Recorded only when on, so
-    // normal-build facts (and their up-to-date daemons) are unchanged.
+    // Every profile bakes in its Cloud endpoint. In ordinary development
+    // builds fingerprint the input without recording a raw environment URL.
     ...(readLocalOnlyBuildEnv(env) ? { localOnlyBuild: true } : {}),
     ...(readSelfHostBuildEnv(env)
-      ? { selfHostBuild: true, cloudOrigin: readCloudBaseUrlForBundle(env) }
-      : {}),
+      ? { selfHostBuild: true, cloudOrigin: cloud }
+      : cloud
+        ? { cloudBaseUrlHash: createHash('sha256').update(cloud).digest('hex') }
+        : {}),
+    // CAN-9909: the bundle bakes the Ollama gate into provider platform
+    // support, so turning it off must rebuild. Recorded only when off.
+    ...(readDaemonOllamaEnabled(env) ? {} : { ollamaEnabled: false }),
   };
 }
 

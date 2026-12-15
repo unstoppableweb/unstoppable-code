@@ -4,7 +4,7 @@ import { isBotId, projectIdForBotId } from '@canopy/protocol/chat-targets';
 /**
  * Task results a Bot chat shows (CAN-8875): main posts a Bot-started task's
  * reply into the Bot chat as a row with this id prefix
- * (`main/bots/task-result-delivery.ts`, which owns the same constant).
+ * (`@canopy/core-runtime/node/bots/task-result-delivery`, which owns the same constant).
  */
 const BOT_TASK_RESULT_MESSAGE_PREFIX = 'bot-task-result-';
 

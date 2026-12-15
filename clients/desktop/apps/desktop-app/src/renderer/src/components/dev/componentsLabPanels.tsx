@@ -9,7 +9,9 @@ import {
 import type {
   AntigravityAccountSnapshot,
   OpenCodeAccountSnapshot,
+  SendWhileRunning,
 } from '@canopy/protocol/remote-control/shell';
+import { SteerByDefaultTipView } from '@canopy/ui-app/onboarding-tips';
 import {
   MenuSurface,
   Button,
@@ -32,6 +34,7 @@ import {
   PickerSearchResults,
   PipelineDispatchedTime,
   SearchField,
+  SendWhileRunningControl,
   Surface,
   pickerSearchOptionId,
   resolvePickerSearchActiveKey,
@@ -494,7 +497,45 @@ export function OnboardingTipSpecimen(): JSX.Element {
           </div>
         </SpecimenCell>
       </SpecimenPanel>
+      <SpecimenPanel
+        title="Steer by default heads-up"
+        hint="The first send while a turn runs; the picker is the Settings one"
+      >
+        <SpecimenCell label="Drawer section" wide>
+          <div className="w-full max-w-2xl">
+            <ComposerDrawer edge="top">
+              <SteerTipSpecimen appearance="drawer" />
+            </ComposerDrawer>
+          </div>
+        </SpecimenCell>
+        <SpecimenCell label="Notice appearance" wide>
+          <div className="w-full max-w-2xl">
+            <SteerTipSpecimen appearance="notice" />
+          </div>
+        </SpecimenCell>
+      </SpecimenPanel>
     </div>
+  );
+}
+
+function SteerTipSpecimen({
+  appearance,
+}: {
+  readonly appearance: 'drawer' | 'notice';
+}): JSX.Element {
+  const [choice, setChoice] = useState<SendWhileRunning | null>(null);
+  return (
+    <SteerByDefaultTipView
+      appearance={appearance}
+      onDismiss={noop}
+      toggle={
+        <SendWhileRunningControl
+          value={choice}
+          fallback="steer"
+          onChange={setChoice}
+        />
+      }
+    />
   );
 }
 

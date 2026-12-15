@@ -23,6 +23,8 @@ export {
   listExecutionSummariesWithStates,
   loadExecutionState,
   logicalJobIdForPhysicalJob,
+  parseExecutionStateText,
+  summarizeExecutionStates,
   prepareActiveExecutionResume,
   prepareExecutionResume,
   prepareMatrixJobRetryState,

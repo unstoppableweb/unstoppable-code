@@ -1,7 +1,14 @@
 import { readW5RootEvidence } from '@canopy/core-runtime/node/w5/service-history';
 import { isDaemonPreferencesWriter } from '@canopy/core-runtime/node/preferences/daemon-writer-row';
 import { isDaemonAnnotationsWriter } from '@canopy/core-runtime/node/annotations/daemon-writer-row';
-import { STORAGE_OWNERSHIP } from '@canopy/core-runtime/storage';
+import {
+  STORAGE_OWNERSHIP,
+  type StorageOwnershipRow,
+} from '@canopy/core-runtime/storage';
+import {
+  assertChatStorageWriteAllowed,
+  isAgentDaemonHostingRequired,
+} from '@canopy/core-runtime/node/agent/hosting';
 import { randomUUID } from 'node:crypto';
 import type { PlatformProcessInspection } from '@canopy/core-runtime';
 import { lstat, realpath, readdir, unlink, writeFile } from 'node:fs/promises';
@@ -31,6 +38,29 @@ export const W5_PRESENCE_DAEMON_PREFERENCES_OWNER = 'daemon';
  * the daemon file_annotations' writer (CAN-4735). Earlier builds omit it.
  */
 export const W5_PRESENCE_DAEMON_ANNOTATIONS_OWNER = 'daemon';
+
+/**
+ * A host peer file's `chatsOwner` in a build whose compiled rows make the
+ * daemon the chat writer (CAN-6995, chat host design §2.3 item 2): the
+ * agent host namespaces admit the daemon and the chat writer gate refuses
+ * Electron main, so this build's chat writers refuse to open. Earlier builds omit it;
+ * the daemon chat writer check refuses while a live peer lacks it.
+ */
+export const W5_PRESENCE_DAEMON_CHATS_OWNER = 'daemon';
+
+/** The daemon is the chat writer and Electron main is not, under this build's rows. */
+function isChatsFlipBuild(): boolean {
+  // Widened: no chat row is compiled yet, so the generated id union lacks it.
+  const rows: readonly StorageOwnershipRow[] = STORAGE_OWNERSHIP;
+  if (!isAgentDaemonHostingRequired(rows)) return false;
+  // The same gate Electron main's chat writers apply when they open.
+  try {
+    assertChatStorageWriteAllowed('electron_main', rows);
+    return false;
+  } catch {
+    return true;
+  }
+}
 
 export class W5RootPresenceBusyError extends Error {
   constructor(
@@ -165,6 +195,9 @@ export async function acquireW5RootPresence(
           ) && {
             annotationsOwner: W5_PRESENCE_DAEMON_ANNOTATIONS_OWNER,
           }),
+          ...(isChatsFlipBuild() && {
+            chatsOwner: W5_PRESENCE_DAEMON_CHATS_OWNER,
+          }),
         }),
         { flag: 'wx', mode: 0o600 },
       );
@@ -231,12 +264,18 @@ export interface W5RootPresencePeerRecord {
    * earlier build, and for every peer read as `unknown`.
    */
   readonly daemonAnnotationsOwner: boolean;
+  /**
+   * The record carries `chatsOwner: 'daemon'` (CAN-6995). False for an
+   * earlier build, and for every peer read as `unknown`.
+   */
+  readonly daemonChatsOwner: boolean;
 }
 
 const UNKNOWN_PEER: W5RootPresencePeerRecord = {
   hostKind: 'unknown',
   daemonPreferencesOwner: false,
   daemonAnnotationsOwner: false,
+  daemonChatsOwner: false,
 };
 
 /**
@@ -323,6 +362,8 @@ export async function listW5RootPresencePeerRecords(options: {
           daemonAnnotationsOwner:
             Reflect.get(value, 'annotationsOwner') ===
             W5_PRESENCE_DAEMON_ANNOTATIONS_OWNER,
+          daemonChatsOwner:
+            Reflect.get(value, 'chatsOwner') === W5_PRESENCE_DAEMON_CHATS_OWNER,
         });
     } catch (error) {
       if (

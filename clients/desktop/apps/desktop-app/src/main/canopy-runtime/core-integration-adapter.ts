@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import type {
   CanopyServerStatus,
   GitHubCliStatus,
@@ -8,6 +9,9 @@ import type {
 import {
   GITHUB_CLI_INTEGRATION_ID,
   type CoreIntegration,
+  type CoreIntegrationCredentialClearParams,
+  type CoreIntegrationCredentialResult,
+  type CoreIntegrationCredentialSetParams,
   type CoreIntegrationCredentialValidateParams,
   type CoreIntegrationCredentialValidateResult,
   type CoreIntegrationGetParams,
@@ -26,6 +30,7 @@ import type {
 } from '@canopy/protocol/reference-previews';
 import { parseGitHubRepositoryUrl } from '@canopy/protocol/settings/github-repository-url';
 import type {
+  CanopyHandlerContext,
   CanopyInstructionOptions,
   CanopyQueryOptions,
 } from '@canopy/core-runtime';
@@ -40,12 +45,18 @@ import {
   type LinearIntegrationPort,
   type ModelGatewayCredentialPort,
 } from '@canopy/core-runtime/node/github';
+import { CanopyOperationError } from '@canopy/core-runtime';
 import { BRAND } from '@canopy/brand/current';
 import type { DesktopBrandRuntime } from '@canopy/protocol/brand';
 import { desktopGitHubRequestHandle } from '../github/request-handle';
 import { legacyGitHubCliStatus, observeGitHubCli } from '../lib/github-auth';
-import { starGitHubRepositoryWithCli } from '../lib/github-cli-star';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
+import {
+  getDaemonDomainRoute,
+  DAEMON_DOMAIN_IDS,
+} from './electron-daemon-runtime-client';
+import { starSourceRepositoryOnDaemon } from './daemon-source-repository-star-route';
+import type { IntegrationCredentialDaemonRoute } from '../lib/daemon-integration-credential-seam-route';
 
 /** The dispatcher surface the `core.integration.*` projections use. */
 export interface CoreIntegrationDispatcher {
@@ -201,11 +212,19 @@ const desktopCloudAccountCredentialPort: CloudAccountCredentialPort = {
 };
 
 const desktopModelGatewayCredentialPort: ModelGatewayCredentialPort = {
-  validate: async ({ organizationId, baseUrl, secret }, { signal }) => {
+  validate: async (
+    { organizationId, baseUrl, secret, gatewayId },
+    { signal },
+  ) => {
     const { probeModelGatewayCredentialOutcome } =
       await import('../ipc/settings');
     const { legacy, outcome } = await probeModelGatewayCredentialOutcome(
-      { organizationId, baseUrl, apiKey: secret },
+      {
+        organizationId,
+        baseUrl,
+        apiKey: secret,
+        ...(gatewayId ? { gatewayId } : {}),
+      },
       signal,
     );
     signal.throwIfAborted();
@@ -233,7 +252,8 @@ export function resolveBrandSourceRepository(
 
 /**
  * The desktop host for `core.integration.*`: Canopy's credential through the
- * results-only request handle, and the bundled GitHub CLI's own status.
+ * results-only request handle, the bundled GitHub CLI's own status, and the
+ * source repository star, which the core daemon runs.
  * Inside the `settings:github-cli-status` projection it also captures the
  * legacy status computed from the same observation.
  */
@@ -250,7 +270,8 @@ export const desktopCoreIntegrationHost: CoreIntegrationHost = {
   sourceRepository: resolveBrandSourceRepository(
     brand.web.marketing?.sourceRepository?.url,
   ),
-  starRepository: starGitHubRepositoryWithCli,
+  // CAN-9907: the daemon runs `gh`; main never does for the star.
+  starRepository: starSourceRepositoryOnDaemon,
   linear: desktopLinearIntegrationPort,
   cloudAccount: desktopCloudAccountCredentialPort,
   modelGateway: desktopModelGatewayCredentialPort,
@@ -261,11 +282,55 @@ export function createCoreIntegrationAdapter(
   host: CoreIntegrationHost = desktopCoreIntegrationHost,
 ): {
   queries: CoreIntegrationHandlers;
-  instructions: CoreIntegrationInstructionHandlers;
+  instructions: CoreIntegrationInstructionHandlers & {
+    'core.integration.credential.set'(
+      params: CoreIntegrationCredentialSetParams,
+      context: CanopyHandlerContext,
+    ): Promise<CoreIntegrationCredentialResult>;
+    'core.integration.credential.clear'(
+      params: CoreIntegrationCredentialClearParams,
+      context: CanopyHandlerContext,
+    ): Promise<CoreIntegrationCredentialResult>;
+  };
 } {
   return {
     queries: createCoreIntegrationHandlers(host),
-    instructions: createCoreIntegrationInstructionHandlers(host),
+    instructions: {
+      ...createCoreIntegrationInstructionHandlers(host),
+      'core.integration.credential.set': async (params, context) => {
+        const route = getDaemonDomainRoute<IntegrationCredentialDaemonRoute>(
+          DAEMON_DOMAIN_IDS.integrationCredential,
+        );
+        if (!route)
+          throw new CanopyOperationError({
+            kind: 'unavailable',
+            code: 'core.integration.credential.writeFailed',
+            message:
+              'Credential write requires a daemon session on this platform.',
+            retry: { kind: 'never' },
+          });
+        return route.set(params, {
+          idempotencyKey: context.metadata.idempotencyKey ?? randomUUID(),
+          signal: context.signal,
+        });
+      },
+      'core.integration.credential.clear': async (params, context) => {
+        const route = getDaemonDomainRoute<IntegrationCredentialDaemonRoute>(
+          DAEMON_DOMAIN_IDS.integrationCredential,
+        );
+        if (!route)
+          throw new CanopyOperationError({
+            kind: 'unavailable',
+            code: 'core.integration.credential.removeFailed',
+            message:
+              'Credential write requires a daemon session on this platform.',
+            retry: { kind: 'never' },
+          });
+        return route.clear(params, {
+          signal: context.signal,
+        });
+      },
+    },
   };
 }
 

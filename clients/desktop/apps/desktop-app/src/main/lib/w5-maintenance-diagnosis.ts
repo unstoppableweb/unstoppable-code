@@ -14,7 +14,10 @@ import {
   W5_COMMIT_LOG_SCHEMA_VERSION,
   openW5CommitLogDatabase,
 } from '@canopy/desktop-shared/node/w5-commit-log';
-import { readW5FileBytes, validateW5Document } from './w5-backup';
+import {
+  readW5FileBytes,
+  validateW5Document,
+} from '@canopy/core-runtime/node/w5/backup';
 import { isErrnoException, isRecord } from './type-guards';
 import { validateId } from './validation';
 

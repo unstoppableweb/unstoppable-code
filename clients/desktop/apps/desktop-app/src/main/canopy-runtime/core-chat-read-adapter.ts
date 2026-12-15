@@ -1,4 +1,8 @@
 import {
+  portableTranscriptRows,
+  withoutTurnFiles,
+} from '@canopy/core-runtime/node/chat/state/services/chat-event-projection';
+import {
   CORE_CHAT_ATTACHMENT_PREVIEW_MAX_BYTES,
   CoreChatContentReadResultSchema,
   CoreChatTranscriptPageResultSchema,
@@ -11,15 +15,14 @@ import {
   type CoreChatTranscriptSearchResult,
   type CoreChatToolOutputReadResult,
   type CoreChatVisualReadResult,
-  type CoreChatAttachmentPreviewErrorCode,
   type CoreChatAttachmentPreviewReadResult,
   type CanopyQueryHandlerMap,
   type CanopyWorkspaceScope,
 } from '@canopy/protocol/canopy-core';
-import {
-  CanopyOperationError,
-  type CanopyHandlerContext,
-} from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+// CAN-9199: one limit shared with the daemon-bytes preview route.
+import { acquireAttachmentPreviewRead } from '@canopy/core-runtime/node/chat/attachment-preview';
+import { type CanopyHandlerContext } from '@canopy/core-runtime';
 import type {
   ChatStateCommandPort,
   ChatStateLoadError,
@@ -43,7 +46,6 @@ import {
 import { ChatVisualReadError } from '../lib/chat-visual-read-errors';
 import type {
   AttachmentPreviewRootCandidate,
-  ChatAttachmentPreviewFailureReason,
   ChatAttachmentPreviewSources,
 } from '../lib/chat-attachment-preview';
 
@@ -189,69 +191,20 @@ function translateVisualError(error: unknown, chatId: string): never {
   );
 }
 
-const ATTACHMENT_PREVIEW_ERRORS: Readonly<
-  Record<
-    ChatAttachmentPreviewFailureReason,
-    {
-      kind:
-        | 'not_found'
-        | 'failed_precondition'
-        | 'resource_exhausted'
-        | 'cancelled'
-        | 'unavailable';
-      code?: CoreChatAttachmentPreviewErrorCode;
-    }
-  >
-> = {
-  'not-attachment': {
-    kind: 'not_found',
-    code: 'core.chat.attachmentPreview.read.notAttachment',
-  },
-  missing: {
-    kind: 'not_found',
-    code: 'core.chat.attachmentPreview.read.missing',
-  },
-  refused: {
-    kind: 'failed_precondition',
-    code: 'core.chat.attachmentPreview.read.refused',
-  },
-  'unsupported-type': {
-    kind: 'failed_precondition',
-    code: 'core.chat.attachmentPreview.read.unsupportedType',
-  },
-  'too-large': {
-    kind: 'resource_exhausted',
-    code: 'core.chat.attachmentPreview.read.tooLarge',
-  },
-  cancelled: { kind: 'cancelled' },
-  // A cold or draining scope: its record is not loaded for a phone's read.
-  unavailable: { kind: 'unavailable' },
-};
-
 /**
  * Attachment preview reads use fixed messages and codes: a filesystem
  * message can carry a host path, which must not cross the portable boundary.
  */
 async function translateAttachmentPreviewError(error: unknown): Promise<never> {
   if (error instanceof CanopyOperationError) throw error;
-  const { ChatAttachmentPreviewError } =
+  const { ChatAttachmentPreviewError, attachmentPreviewRefusal } =
     await import('../lib/chat-attachment-preview');
   const previewError =
     error instanceof WorkflowChatScopeAccessError
       ? new ChatAttachmentPreviewError('refused')
       : error;
-  if (previewError instanceof ChatAttachmentPreviewError) {
-    const mapped = ATTACHMENT_PREVIEW_ERRORS[previewError.reason];
-    throw new CanopyOperationError(
-      {
-        kind: mapped.kind,
-        ...(mapped.code === undefined ? {} : { code: mapped.code }),
-        message: previewError.message,
-        retry: { kind: 'never' },
-      },
-      error,
-    );
-  }
+  if (previewError instanceof ChatAttachmentPreviewError)
+    throw attachmentPreviewRefusal(previewError, error);
   if (isChatStateLoadError(error))
     throw new CanopyOperationError(
       {
@@ -270,26 +223,6 @@ async function translateAttachmentPreviewError(error: unknown): Promise<never> {
     },
     error,
   );
-}
-
-/**
- * Attachment preview reads in flight in this process, across every caller:
- * each holds at most one picture of up to 5 MiB and its base64 copy, so the
- * memory they hold together stays bounded. A read over the limit is answered
- * retryable unavailable at once, before it allocates anything.
- */
-const ATTACHMENT_PREVIEW_READ_LIMIT = 4;
-let attachmentPreviewReads = 0;
-
-function acquireAttachmentPreviewRead(): (() => void) | undefined {
-  if (attachmentPreviewReads >= ATTACHMENT_PREVIEW_READ_LIMIT) return undefined;
-  attachmentPreviewReads += 1;
-  let released = false;
-  return (): void => {
-    if (released) return;
-    released = true;
-    attachmentPreviewReads -= 1;
-  };
 }
 
 /** Host diagnostics carry the stage and the errno code only, never a path. */
@@ -323,7 +256,7 @@ async function desktopAttachmentRoots(scope: {
  * `file:read-content` applies it to an image it shows (`withSecretSafeView`
  * in `ipc/file-preview.ts`).
  */
-async function desktopScreenAttachmentPreview(
+export async function desktopScreenAttachmentPreview(
   bytes: Uint8Array,
   paths: readonly string[],
 ): Promise<'shown' | 'hidden' | 'unavailable'> {
@@ -401,51 +334,44 @@ function isChatStateLoadError(
 
 function translateError(error: unknown, chatId?: string): never {
   if (error instanceof CanopyOperationError) throw error;
-  const message =
-    error instanceof Error && error.message
-      ? error.message.slice(0, 4096)
-      : 'Chat read failed.';
+  const detail = error instanceof Error ? error.message : '';
+  const message = detail ? detail.slice(0, 4096) : 'Chat read failed.';
   const kind =
-    error instanceof IdentifierValidationError
+    error instanceof IdentifierValidationError ||
+    [
+      'Invalid transcript page cursor',
+      'Unknown transcript turn',
+      'Invalid turn page cursor',
+      'Invalid transcript block range',
+      'Invalid tool output range',
+      'Tool output offset splits a UTF-8 character',
+      'Tool output offset splits a UTF-16 code unit',
+    ].includes(detail)
       ? 'invalid_argument'
-      : error instanceof Error &&
-          (error.message === 'Invalid transcript page cursor' ||
-            error.message === 'Unknown transcript turn' ||
-            error.message === 'Invalid turn page cursor' ||
-            error.message === 'Invalid transcript block range' ||
-            error.message === 'Invalid tool output range' ||
-            error.message === 'Tool output offset splits a UTF-8 character' ||
-            error.message === 'Tool output offset splits a UTF-16 code unit')
-        ? 'invalid_argument'
-        : error instanceof Error &&
-            (error.message === 'Unknown child stream' ||
-              error.message === 'Transcript message not found' ||
-              error.message ===
-                'Transcript field has no stored body for this row')
-          ? 'not_found'
-          : error instanceof Error &&
-              (error.message === 'Stale transcript stream cursor' ||
-                error.message === 'Stale transcript blocks cursor')
-            ? 'failed_precondition'
-            : error instanceof Error &&
-                (error.message === 'Standalone archive not found' ||
-                  (chatId !== undefined &&
-                    error.message === `Unknown chat: ${chatId}`))
-              ? 'not_found'
-              : isChatStateLoadError(error)
-                ? error.code === 'invalid_request'
-                  ? 'invalid_argument'
-                  : error.code === 'unavailable'
-                    ? 'unavailable'
-                    : 'failed_precondition'
-                : error instanceof Error && error.name === 'AbortError'
-                  ? 'cancelled'
-                  : 'internal';
+      : [
+            'Unknown child stream',
+            'Transcript message not found',
+            'Transcript field has no stored body for this row',
+            'Standalone archive not found',
+          ].includes(detail) ||
+          (chatId !== undefined && detail === `Unknown chat: ${chatId}`)
+        ? 'not_found'
+        : detail === 'Stale transcript stream cursor' ||
+            detail === 'Stale transcript blocks cursor'
+          ? 'failed_precondition'
+          : isChatStateLoadError(error)
+            ? error.code === 'invalid_request'
+              ? 'invalid_argument'
+              : error.code === 'unavailable'
+                ? 'unavailable'
+                : 'failed_precondition'
+            : error instanceof Error && error.name === 'AbortError'
+              ? 'cancelled'
+              : 'internal';
   throw new CanopyOperationError(
     {
       kind,
-      ...(error instanceof Error &&
-      error.message === 'Stale transcript blocks cursor'
+      ...(detail === 'Stale transcript blocks cursor'
         ? { code: 'core.chat.transcript.blocks.page.staleCursor' }
         : {}),
       message,
@@ -457,7 +383,9 @@ function translateError(error: unknown, chatId?: string): never {
 
 function portablePage(
   page: TranscriptPage,
+  primaryRaw: boolean,
 ): ReturnType<typeof CoreChatTranscriptPageResultSchema.parse> {
+  const rows = portableTranscriptRows(page, primaryRaw);
   const projectMessage = (
     message: TranscriptPage['messages'][number],
   ): Record<string, unknown> => ({
@@ -467,34 +395,18 @@ function portablePage(
   const serialized = JSON.stringify(
     {
       ...page,
-      // Tile paths belong to the host-local compatibility result captured
-      // above. Portable consumers need worker file handles before receiving
-      // these deliverables, just as attachments need host projection today.
-      turns: page.turns?.map((turn) =>
-        turn.files
-          ? Object.fromEntries(
-              Object.entries(turn).filter(([key]) => key !== 'files'),
-            )
-          : turn,
-      ),
-      messages: page.messages
-        .filter((message) => !message.hidden)
-        .map(projectMessage),
+      turns: page.turns?.map(withoutTurnFiles),
+      messages: rows.messages.map(projectMessage),
+      ...(rows.messageOrdinals
+        ? { messageOrdinals: rows.messageOrdinals }
+        : {}),
       latestHumanMessage:
         page.latestHumanMessage && !page.latestHumanMessage.hidden
           ? projectMessage(page.latestHumanMessage)
           : undefined,
     },
-    (key: string, value: unknown): unknown => {
-      if (
-        key === 'absolutePath' ||
-        key === 'attachmentPath' ||
-        key === 'attachmentPaths' ||
-        key === 'attachmentPromptContexts'
-      )
-        return undefined;
-      return value;
-    },
+    (key: string, value: unknown): unknown =>
+      HOST_PATH_FIELDS.includes(key) ? undefined : value,
   );
   return CoreChatTranscriptPageResultSchema.parse(JSON.parse(serialized));
 }
@@ -598,34 +510,28 @@ export function createCoreChatReadAdapter(
         return translateError(error, params.scope.chatId);
       }
     },
-    'core.chat.transcript.page': async (
-      params,
-    ): Promise<CoreChatTranscriptPageResult> => {
+    // The dispatcher enforces strict read schemas. Remove wire-only fields
+    // and supply the trusted local scope and request id at the port boundary.
+    'core.chat.transcript.page': async ({
+      scope,
+      revision,
+      ...request
+    }): Promise<CoreChatTranscriptPageResult> => {
       // A cloud chat's meters (CAN-6509); desktop advertises no revision.
-      if (params.revision !== undefined) throw unservedRevision();
+      if (revision !== undefined) throw unservedRevision();
       try {
-        const chatScope = requireScope(params.scope);
+        const chatScope = requireScope(scope);
         const result = await requirePort(services).getTranscriptPage({
+          ...request,
           ...chatScope,
-          ...(params.archivedContainerId === undefined
-            ? {}
-            : { archivedContainerId: params.archivedContainerId }),
-          ...(params.standaloneHistory === undefined
-            ? {}
-            : { standaloneHistory: params.standaloneHistory }),
-          ...(params.target === undefined ? {} : { target: params.target }),
-          ...(params.cursor === undefined ? {} : { cursor: params.cursor }),
-          ...(params.before === undefined ? {} : { before: params.before }),
-          ...(params.view === undefined ? {} : { view: params.view }),
-          ...(params.turnId === undefined ? {} : { turnId: params.turnId }),
-          ...(params.transcriptRevision === undefined
-            ? {}
-            : { transcriptRevision: params.transcriptRevision }),
         });
         capture?.page(result);
-        const page = portablePage(result);
+        const page = portablePage(
+          result,
+          request.view === undefined && request.target?.kind !== 'delegation',
+        );
         if (
-          params.target?.kind === 'delegation' &&
+          request.target?.kind === 'delegation' &&
           Buffer.byteLength(JSON.stringify(page), 'utf8') >
             CHILD_PAGE_RESULT_BYTES
         )
@@ -649,20 +555,19 @@ export function createCoreChatReadAdapter(
             },
             error,
           );
-        return translateError(error, params.scope.chatId);
+        return translateError(error, scope.chatId);
       }
     },
     'core.chat.transcript.search': async (
-      params,
+      { scope, ...request },
       context,
     ): Promise<CoreChatTranscriptSearchResult> => {
       try {
-        const chatScope = requireScope(params.scope);
+        const chatScope = requireScope(scope);
         const result = await requirePort(services).searchTranscript(
           {
+            ...request,
             ...chatScope,
-            ...(params.target === undefined ? {} : { target: params.target }),
-            query: params.query,
             requestId: capture?.requestId() ?? context.requestId,
           },
           context.signal,
@@ -670,30 +575,19 @@ export function createCoreChatReadAdapter(
         capture?.search(result);
         return result;
       } catch (error) {
-        return translateError(error, params.scope.chatId);
+        return translateError(error, scope.chatId);
       }
     },
     'core.chat.toolOutput.read': async (
-      params,
+      { scope, ...request },
       context,
     ): Promise<CoreChatToolOutputReadResult> => {
       try {
-        const chatScope = requireScope(params.scope);
+        const chatScope = requireScope(scope);
         const read = requirePort(services).readToolOutput(
           {
+            ...request,
             ...chatScope,
-            ...(params.archivedContainerId === undefined
-              ? {}
-              : { archivedContainerId: params.archivedContainerId }),
-            ...(params.standaloneHistory === undefined
-              ? {}
-              : { standaloneHistory: params.standaloneHistory }),
-            ...(params.target === undefined ? {} : { target: params.target }),
-            messageId: params.messageId,
-            toolUseId: params.toolUseId,
-            reference: params.reference,
-            offset: params.offset,
-            limit: params.limit,
             requestId: capture?.requestId() ?? context.requestId,
           },
           context.signal,
@@ -703,15 +597,15 @@ export function createCoreChatReadAdapter(
         capture?.toolOutput(result);
         return result;
       } catch (error) {
-        return translateError(error, params.scope.chatId);
+        return translateError(error, scope.chatId);
       }
     },
     'core.chat.content.read': async (
-      params,
+      { scope, ...request },
       context,
     ): Promise<CoreChatContentReadResult> => {
       try {
-        const chatScope = requireScope(params.scope);
+        const chatScope = requireScope(scope);
         const port = requirePort(services);
         if (!port.readTranscriptContent) {
           throw new CanopyOperationError({
@@ -722,37 +616,23 @@ export function createCoreChatReadAdapter(
         }
         const result = await port.readTranscriptContent(
           {
+            ...request,
             ...chatScope,
-            ...(params.archivedContainerId === undefined
-              ? {}
-              : { archivedContainerId: params.archivedContainerId }),
-            ...(params.standaloneHistory === undefined
-              ? {}
-              : { standaloneHistory: params.standaloneHistory }),
-            ...(params.target === undefined ? {} : { target: params.target }),
-            messageId: params.messageId,
-            blockOrdinal: params.blockOrdinal,
-            field: params.field,
-            ...(params.fieldSource === undefined
-              ? {}
-              : { fieldSource: params.fieldSource }),
             requestId: capture?.requestId() ?? context.requestId,
-            offset: params.offset,
-            limit: params.limit,
           },
           context.signal,
         );
         return CoreChatContentReadResultSchema.parse(result);
       } catch (error) {
-        return translateError(error, params.scope.chatId);
+        return translateError(error, scope.chatId);
       }
     },
     'core.chat.transcript.blocks.page': async (
-      params,
+      { scope, projection, ...request },
       context,
     ): Promise<CoreChatTranscriptBlocksPageResult> => {
       try {
-        const chatScope = requireScope(params.scope);
+        const chatScope = requireScope(scope);
         const port = requirePort(services);
         if (!port.getTranscriptBlocks) {
           throw new CanopyOperationError({
@@ -761,34 +641,19 @@ export function createCoreChatReadAdapter(
             retry: { kind: 'never' },
           });
         }
-        const request = {
-          ...chatScope,
-          ...(params.archivedContainerId === undefined
-            ? {}
-            : { archivedContainerId: params.archivedContainerId }),
-          ...(params.standaloneHistory === undefined
-            ? {}
-            : { standaloneHistory: params.standaloneHistory }),
-          ...(params.target === undefined ? {} : { target: params.target }),
-          messageId: params.messageId,
-          ...(params.firstBlockOrdinal === undefined
-            ? {}
-            : { firstBlockOrdinal: params.firstBlockOrdinal }),
-          ...(params.cursor === undefined ? {} : { cursor: params.cursor }),
-          limit: params.limit,
-        };
+        const storedRequest = { ...request, ...chatScope };
         const read = port.getTranscriptBlocks.bind(port);
-        if (params.projection === 'bounded-v1') {
-          return await fitBoundedBlockPage(request, read, context.signal);
+        if (projection === 'bounded-v1') {
+          return await fitBoundedBlockPage(storedRequest, read, context.signal);
         }
-        const result = await read(request, context.signal);
+        const result = await read(storedRequest, context.signal);
         capture?.blocks?.(result);
         return CoreChatTranscriptBlocksPageResultSchema.parse({
           ...result,
           blocks: portableBlocks(result.blocks),
         });
       } catch (error) {
-        return translateError(error, params.scope.chatId);
+        return translateError(error, scope.chatId);
       }
     },
     'core.chat.attachmentPreview.read': async (
@@ -940,7 +805,7 @@ export function createCoreChatReadAdapter(
           byteLength: bytes.byteLength,
         };
       } catch (error) {
-        return translateAttachmentPreviewError(error);
+        return await translateAttachmentPreviewError(error);
       } finally {
         release?.();
       }

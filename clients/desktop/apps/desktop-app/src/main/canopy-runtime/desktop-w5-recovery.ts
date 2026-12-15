@@ -234,8 +234,15 @@ export function getDesktopW5RecoveryController(): DesktopW5RecoveryController {
       getElectronDaemonHealth().beginRecovery();
       cancelPendingW5FlipHandoff();
       lease?.close();
-      // Stops W5e's recheck and owed-recovery timers, every poller and lease reconnect.
-      await disposeElectronDaemonConnections();
+      try {
+        // The owner session has its own service. As at quit, its subscription
+        // closes and its lease is released before the shared sessions (CAN-9912).
+        const owner = await import('../pipelines/daemon-pipeline-owner');
+        await owner.disposeDaemonPipelineOwnerSettlement();
+      } finally {
+        // Stops W5e's recheck and owed-recovery timers, every poller and lease reconnect.
+        await disposeElectronDaemonConnections();
+      }
     },
     request: () => writeW5RecoveryRequest(getCanopyDataDir()),
   });

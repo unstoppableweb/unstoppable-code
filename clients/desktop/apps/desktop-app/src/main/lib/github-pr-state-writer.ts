@@ -1,6 +1,7 @@
 // The Electron-main binding of the github_pr_state write gateway (CAN-4176
 // PR 4). The state directory is recognised only through the main-process path
 // resolver; no caller can choose a root.
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import {
   createGitHubPrStateWriter,
   type GitHubPrStateWrite,
@@ -29,6 +30,7 @@ function isGitHubPrStateDir(directory: string): boolean {
 }
 
 const writer = createGitHubPrStateWriter({
+  platform: hostOperatingSystem(),
   isStateDir: isGitHubPrStateDir,
   onWrite: (write) => {
     for (const observer of [...observers]) observer(write);

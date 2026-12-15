@@ -85,7 +85,6 @@ import { hasMultipleWorkspaces } from '@/lib/workspaceChoice';
 import { usePendingWorktreeScroll } from './usePendingWorktreeScroll';
 import { SidebarCoworkWorkspaceRow } from './SidebarCoworkWorkspaceRow';
 import { SidebarChatsSection } from './SidebarChatsSection';
-import { SharedContainerSidebarSection } from '../shared-containers/SharedContainerSidebarSection';
 import { useCloudConnectGateStore } from '@/stores/cloudConnectGateStore';
 import { openImportSessionModal } from '@/stores/importSessionModalStore';
 import { openNewCoworkTaskFromSidebar } from '@/lib/openNewCoworkTaskFromSidebar';
@@ -399,7 +398,6 @@ export function SidebarWorkspacesSection({
   const [workspaceDropIndicator, setWorkspaceDropIndicator] =
     useState<WorkspaceDropIndicator | null>(null);
   const [hiddenExpanded, setHiddenExpanded] = useState(false);
-  const [sharedWithMeExpanded, setSharedWithMeExpanded] = useState(true);
 
   // The onboarding sidebar tour's "Chat" stop (`sidebar-chat` anchor) must
   // resolve to exactly one element: the default Cowork workspace rendered in
@@ -995,11 +993,6 @@ export function SidebarWorkspacesSection({
             </SidebarSection>
           </div>
         )}
-
-        <SharedContainerSidebarSection
-          expanded={sharedWithMeExpanded}
-          onExpandedChange={setSharedWithMeExpanded}
-        />
       </div>
     </div>
   );

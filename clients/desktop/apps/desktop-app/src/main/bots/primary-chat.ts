@@ -9,8 +9,12 @@ import {
   type PrimaryChatProtectedOperation,
   type PrimaryChatRefusal,
 } from '@canopy/protocol/chat-targets';
-import { getBotRegistryStore } from './registry-store';
+import { getBotRegistryStore } from './store-runtime';
 import { isBotsExperimentEnabled } from './gate';
+import {
+  PrimaryChatProtectedError,
+  primaryChatProtectedMessage,
+} from '@canopy/core-runtime/node/chat/host/messaging/primary-chat-protected-error';
 
 /**
  * A Bot's current Primary chat (BOTS-04, owner decision D15): one tab in the
@@ -27,41 +31,7 @@ export interface BotPrimary {
   readonly revision: number;
 }
 
-/**
- * Thrown by chat paths outside `ChatStateService.command()` (copies, moves,
- * compatibility writes, Work Entry archive) when they would remove, archive,
- * fork, close, move or auto-archive a Primary chat. Commands answer with
- * `outcome: 'rejected'` and the same `refusal` instead.
- */
-export class PrimaryChatProtectedError extends Error {
-  readonly code = PRIMARY_CHAT_PROTECTED_CODE;
-  readonly refusal: PrimaryChatRefusal;
-
-  constructor(
-    readonly operation: PrimaryChatProtectedOperation,
-    message: string = primaryChatProtectedMessage(operation),
-  ) {
-    super(message);
-    this.name = 'PrimaryChatProtectedError';
-    this.refusal = { code: PRIMARY_CHAT_PROTECTED_CODE, operation };
-  }
-}
-
-const OPERATION_LABEL: Record<PrimaryChatProtectedOperation, string> = {
-  delete: 'deleted',
-  archive: 'archived',
-  fork: 'forked',
-  close: 'closed',
-  move: 'moved',
-  auto_archive: 'auto-archived',
-};
-
-/** One sentence for the free-text `reason` beside the typed refusal. */
-export function primaryChatProtectedMessage(
-  operation: PrimaryChatProtectedOperation,
-): string {
-  return `A Bot's Primary chat cannot be ${OPERATION_LABEL[operation]}.`;
-}
+export { PrimaryChatProtectedError, primaryChatProtectedMessage };
 
 export function primaryChatRefusal(
   operation: PrimaryChatProtectedOperation,
@@ -182,9 +152,7 @@ export function resolveBotPrimaryAddress(address: {
   return { kind: 'concrete', address };
 }
 
-/** The agent-facing message when the alias names a Bot with no Primary. */
-export const NO_PRIMARY_CHAT_MESSAGE =
-  'This Bot has no Primary chat. Use a concrete chat ID from bots.list_task_chats.';
+export { NO_PRIMARY_CHAT_MESSAGE } from '@canopy/core-runtime/node/chat/host/messaging/messages';
 
 /**
  * Protection predicate, NOT gated by the Bots experiment: whether the loaded

@@ -10,7 +10,7 @@ import {
 import {
   ASK_USER_TIMEOUT_ERROR,
   ASK_USER_TIMEOUT_MS,
-} from '@canopy/execution-engine/lib/canopy-injected-tools';
+} from '@canopy/execution-engine/lib/canopy-injected-tool-surfaces';
 import type {
   AgentProviderType,
   ApprovalMode,

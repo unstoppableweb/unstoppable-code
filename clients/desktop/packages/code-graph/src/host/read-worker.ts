@@ -47,13 +47,6 @@ export interface CodeGraphReadWorkerAnswer extends CodeGraphGraphState {
   result: { kind: CodeGraphReadWorkerResultKind; value: unknown };
 }
 
-export interface CodeGraphSnapshotImportCounts {
-  filesImported: number;
-  symbolsImported: number;
-  edgesImported: number;
-  warnings: string[];
-}
-
 export interface CodeGraphReadServiceWorker {
   status(
     scope: CodeGraphWorktreeScope,
@@ -66,25 +59,13 @@ export interface CodeGraphReadServiceWorker {
     },
     signal: AbortSignal,
   ): Promise<CodeGraphReadWorkerOutcome<CodeGraphReadWorkerAnswer>>;
-  exportSnapshot(
-    params: { scope: CodeGraphWorktreeScope; repoId?: string },
-    signal: AbortSignal,
-  ): Promise<CodeGraphReadWorkerOutcome<{ snapshot: unknown }>>;
-  importSnapshot(
-    params: {
-      scope: CodeGraphWorktreeScope;
-      repoId?: string;
-      snapshot: unknown;
-    },
-    signal: AbortSignal,
-  ): Promise<CodeGraphReadWorkerOutcome<CodeGraphSnapshotImportCounts>>;
   validateLanguages(
     params: { scope: CodeGraphWorktreeScope; check?: 'static' | 'load' },
     signal: AbortSignal,
   ): Promise<CodeGraphReadWorkerOutcome<CodeGraphLanguagesValidation>>;
 }
 
-async function outcomeOf<Value>(
+export async function outcomeOf<Value>(
   operation: () => Promise<Value>,
 ): Promise<CodeGraphReadWorkerOutcome<Value>> {
   try {
@@ -132,23 +113,6 @@ export function createCodeGraphReadServiceWorker(
             throw new CodeGraphReadFailureError('invalid-response');
         }
       }),
-    exportSnapshot: (params, signal) =>
-      outcomeOf(async () => ({
-        snapshot: await service.exportSnapshot({
-          scope: params.scope,
-          ...(params.repoId === undefined ? {} : { repoId: params.repoId }),
-          signal,
-        }),
-      })),
-    importSnapshot: (params, signal) =>
-      outcomeOf(() =>
-        service.importSnapshot({
-          scope: params.scope,
-          ...(params.repoId === undefined ? {} : { repoId: params.repoId }),
-          snapshot: params.snapshot,
-          signal,
-        }),
-      ),
     validateLanguages: ({ scope, check }, signal) =>
       outcomeOf(() =>
         service.validateLanguages(scope, {

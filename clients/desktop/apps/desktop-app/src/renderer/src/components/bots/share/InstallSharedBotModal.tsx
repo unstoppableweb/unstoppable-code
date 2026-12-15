@@ -2,26 +2,33 @@ import { type JSX, useCallback, useEffect, useRef, useState } from 'react';
 import {
   sharedBotAddChoice,
   type BotShareImportInspection,
+  type SharedBotPluginOutcome,
   type BotShareInspectImportResponse,
   type SharedBotSource,
 } from '@canopy/desktop-shared/lib/bot-share';
 import type { DeepLinkShareOpenEvent } from '@canopy/desktop-shared/types';
+import type { BotId } from '@canopy/protocol/chat-targets';
+import { getShareablePluginRefKey } from '@canopy/protocol/plugins';
 import {
-  getShareablePluginRefKey,
-  type ShareablePluginRef,
-} from '@canopy/protocol/plugins';
-import {
+  isSharedWorkflowRoutine,
   SHARED_BOT_DOCUMENT_VERSION,
   type SharedBotDocument,
 } from '@canopy/protocol/bots';
-import { SHARED_BOT_PREVIEW_COPY, SharedBotPreview } from '@canopy/ui-app/bots';
+import {
+  namesGitHubRepository,
+  SHARED_BOT_PREVIEW_COPY,
+  SharedBotPluginList,
+  sharedPluginName,
+  SharedBotPreview,
+  SharedBotTurnOnRoutines,
+} from '@canopy/ui-app/bots';
 import {
   Button,
+  ChoiceField,
   DelayedLoadingPlaceholder,
   DialogModal,
   Skeleton,
 } from '@canopy/ui-shared/components';
-import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
 import { startHostedSettingsSignIn } from '@/components/settings/hosted/hosted-settings-sign-in';
@@ -35,6 +42,7 @@ import { openCloudAccountSettings } from '@/lib/navigation/settings-destinations
 import { brandText } from '@/lib/brand';
 import { GUEST_WORK_PRESERVED } from '@/lib/guest-cta-copy';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
+import { addToast } from '@/stores/toastStore';
 import { useCloudConnectGateStore } from '@/stores/cloudConnectGateStore';
 import {
   useNavigationStore,
@@ -63,21 +71,39 @@ const COPY = {
   finishEarlierFirst: 'Finish adding your earlier copy first.',
   earlierFinished: 'Your earlier copy is finished. No new copy was added.',
   openExisting: 'Open it',
+  // CAN-10048: "Open it" with Install missing plugins ticked.
+  installing: 'Installing plugins…',
   alreadyAdded: 'You already have this Bot.',
   // Rule A: the Bots list's own words for where an archived Bot comes back.
   alreadyArchived:
     'You already have this Bot, but it’s archived. Unarchive it in the Bots list to use it.',
-  // Rule M (CAN-9527): Add neither matches nor sets up the shared plugins;
-  // matching and install are CAN-9774.
+  // Shown when this computer's plugins can't be read: nothing installs.
   pluginGuidance:
     'Adding this Bot doesn’t set these up. It works without them. To use them, install them from Plugins or Skills, then pick them in Bot settings › Plugins.',
+  // CAN-9774: what Add does with the shared plugins this computer has.
+  pluginsPresent: 'These are on this computer. The Bot uses them.',
+  pluginMissing: 'Not on this computer',
+  // CAN-9966: a missing plugin this computer already knows Add can't install.
+  pluginUninstallable: 'Can’t be installed automatically',
+  pluginsUninstallable:
+    'The Bot works without the plugins that can’t be installed automatically. To use them, look for them in Plugins or Skills.',
+  installMissing: 'Install missing plugins',
+  installMissingOn:
+    'Adds the plugins and skills marked as not on this computer, from the sources shown. A plugin’s source is also added to Plugins.',
+  // Every missing one is marked as not installable: their marketplace may have
+  // changed since.
+  installMissingAgain:
+    'Tries again to install them, in case their marketplace changed.',
+  installMissingOff:
+    'Adds none of them. The Bot works without them. You can install them later from Plugins or Skills.',
+  pluginsChanged:
+    'The plugins missing on this computer changed. Review them, then add the Bot again.',
   labsOff:
     'Bots is a Labs feature. Turn it on in Settings, then open this link again.',
   openLabs: 'Open Labs settings',
   changed: 'This Bot changed since you opened it. Review the new version.',
   accountChanged:
     'Your account changed. Review this Bot again before adding it.',
-  builtIn: 'Built in',
   loginRequired: 'Log in to add shared Bots.',
   guestLoginRequired: `Create an account to add shared Bots. ${GUEST_WORK_PRESERVED}`,
   logIn: 'Log in',
@@ -116,10 +142,42 @@ const SAMPLE_DOCUMENT: SharedBotDocument = {
   routines: [],
 };
 
-/** Where a shared plugin comes from, so the person can find it. */
-function pluginSource(ref: ShareablePluginRef): string {
-  const source = ref.type === 'skill' ? ref.source : ref.marketplace;
-  return source.type === 'github' ? `github.com/${source.repo}` : COPY.builtIn;
+/**
+ * Whether Add has anything to install: it installs from GitHub only. One it
+ * couldn't install before is still offered, as its marketplace may have
+ * changed.
+ */
+function offersInstall(inspection: BotShareImportInspection): boolean {
+  return inspection.document.plugins.some(
+    (ref) =>
+      namesGitHubRepository(ref) &&
+      inspection.missingRefs?.includes(getShareablePluginRefKey(ref)),
+  );
+}
+
+/**
+ * The names of the reviewed plugins this Add couldn't install, and of those
+ * whose pinned commit couldn't be downloaded (CAN-10045).
+ */
+function failedPluginNames(
+  inspection: BotShareImportInspection,
+  outcomes: readonly SharedBotPluginOutcome[],
+): { readonly names: string[]; readonly reviewedUnavailable: string[] } {
+  const failed = new Map(
+    outcomes.flatMap((entry) =>
+      entry.outcome === 'failed' ? [[entry.key, entry.reason] as const] : [],
+    ),
+  );
+  const names: string[] = [];
+  const reviewedUnavailable: string[] = [];
+  for (const ref of inspection.document.plugins) {
+    const reason = failed.get(getShareablePluginRefKey(ref));
+    if (reason === undefined) continue;
+    names.push(sharedPluginName(ref));
+    if (reason === 'revision_unavailable')
+      reviewedUnavailable.push(sharedPluginName(ref));
+  }
+  return { names, reviewedUnavailable };
 }
 
 function phaseOf(response: BotShareInspectImportResponse): Phase {
@@ -150,7 +208,12 @@ export function InstallSharedBotModal({
 }: InstallSharedBotModalProps): JSX.Element {
   const [phase, setPhase] = useState<Phase>({ kind: 'loading' });
   const [importing, setImporting] = useState(false);
+  // CAN-10048: the running import is "Open it" installing first.
+  const [opening, setOpening] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  // CAN-9819: "Turn on routines", ticked by default.
+  const [turnOnRoutines, setTurnOnRoutines] = useState(true);
+  const [installMissing, setInstallMissing] = useState(true);
   // Rule I: each read and Add belongs to one generation; a later read (an
   // account change, Log in, Try again) makes every earlier reply stale.
   const generation = useRef(0);
@@ -244,6 +307,7 @@ export function InstallSharedBotModal({
   const add = async (
     inspection: BotShareImportInspection,
     addAnotherCopy: boolean,
+    openBotId?: BotId,
   ): Promise<void> => {
     // Rule R: while Add runs, a newer share link waits (the shared busy
     // gate), so this modal is not replaced halfway.
@@ -261,8 +325,13 @@ export function InstallSharedBotModal({
       }
       return noNewerLink;
     };
+    // CAN-9819 and CAN-9550: the checkbox covers chat routines only.
+    const chatRoutineIds = inspection.document.routines.flatMap((routine) =>
+      isSharedWorkflowRoutine(routine) ? [] : [routine.id],
+    );
     const current = generation.current;
     setImporting(true);
+    setOpening(openBotId !== undefined);
     setMessage(null);
     try {
       const result = await window.api.bots.shareImport({
@@ -273,6 +342,18 @@ export function InstallSharedBotModal({
         // Rule S: while an Add is unfinished, main finishes that Bot under
         // its pending import's own key, whatever this click asked for.
         idempotencyKey: crypto.randomUUID(),
+        // CAN-9652 Rule I: the account this review was read as.
+        reviewerDigest: inspection.reviewerDigest,
+        // CAN-9819: the person's consent, for the routines this dialog
+        // listed from this version; main checks both at the write.
+        ...(turnOnRoutines && chatRoutineIds.length > 0
+          ? {
+              routinesConsent: {
+                contentHash: inspection.contentHash,
+                routineIds: chatRoutineIds,
+              },
+            }
+          : {}),
         // Rule O: main counts the install, as the account the Add started
         // as; only an Add from a share link counts.
         ...(origin === 'deep-link'
@@ -283,15 +364,29 @@ export function InstallSharedBotModal({
                   : 'PUBLIC',
             }
           : {}),
+        // CAN-9774 Rule C: the missing set this dialog listed, and the box.
+        ...(inspection.missingRefs !== null
+          ? {
+              installMissing: {
+                reviewedMissingRefs: inspection.missingRefs,
+                // Only a listed, ticked set installs: none listed, none offered.
+                install: installMissing && offersInstall(inspection),
+              },
+            }
+          : {}),
+        // CAN-10048: "Open it": main installs, then answers this Bot.
+        ...(openBotId !== undefined ? { openBotId } : {}),
       });
       // Rule R: a link that arrived during Add opens in place of this one.
       // That link, a read started since (account change, Log in) or an
       // unmount owns the screen now, so this reply navigates nowhere.
       const noNewerLink = settleGate();
       if (!noNewerLink || generation.current !== current) return;
-      if (result.status === 'changed') {
+      if (result.status === 'changed' || result.status === 'plugins_changed') {
         setPhase({ kind: 'ready', inspection: result });
-        setMessage(COPY.changed);
+        setMessage(
+          result.status === 'changed' ? COPY.changed : COPY.pluginsChanged,
+        );
         return;
       }
       if (result.status === 'refused') {
@@ -329,6 +424,22 @@ export function InstallSharedBotModal({
         setMessage(result.message);
         return;
       }
+      const notInstalled = failedPluginNames(inspection, result.pluginOutcomes);
+      if (notInstalled.names.length > 0)
+        addToast(
+          SHARED_BOT_PREVIEW_COPY.notInstalled(
+            notInstalled.names,
+            notInstalled.reviewedUnavailable,
+          ),
+          'warning',
+          undefined,
+          {
+            forceInApp: true,
+            suppressOsNotification: true,
+            // The publisher's plugin and skill names.
+            blockMessageFromReplay: true,
+          },
+        );
       // Rule S: "Add another copy" finished an earlier Add's Bot instead,
       // and made no new copy: the re-read offers the choices again.
       if (addAnotherCopy && result.finishedEarlierAdd) {
@@ -344,10 +455,20 @@ export function InstallSharedBotModal({
       // Every path lowers the gate; a link held meanwhile opens now.
       settleGate();
       setImporting(false);
+      setOpening(false);
     }
   };
 
-  const openExisting = (botId: string): void => {
+  const openExisting = (
+    inspection: BotShareImportInspection,
+    botId: BotId,
+  ): void => {
+    // CAN-10048: with the box ticked, main installs the reviewed plugins
+    // still missing, as Add does; the outcome shows as Add's, then it opens.
+    if (installMissing && offersInstall(inspection)) {
+      void add(inspection, false, botId);
+      return;
+    }
     onClose();
     useAppAdvisorStore.getState().openBot(botId, { docked: true });
   };
@@ -437,7 +558,9 @@ export function InstallSharedBotModal({
           variant="primary"
           data-testid="install-shared-bot-open-existing"
           disabled={importing}
-          onClick={() => openExisting(choice.botId)}
+          loading={opening}
+          loadingLabel={COPY.installing}
+          onClick={() => openExisting(inspection, choice.botId)}
         >
           {COPY.openExisting}
         </Button>
@@ -446,7 +569,7 @@ export function InstallSharedBotModal({
           variant="secondary"
           data-testid="install-shared-bot-add-copy"
           disabled={importing}
-          loading={importing}
+          loading={importing && !opening}
           loadingLabel={COPY.adding}
           onClick={() => void add(inspection, true)}
         >
@@ -500,45 +623,68 @@ export function InstallSharedBotModal({
             )}
             {inspection.document.plugins.length > 0 && (
               <>
-                <ul
-                  className="flex flex-col gap-1 text-s"
-                  data-testid="install-shared-bot-plugins"
-                >
-                  {inspection.document.plugins.map((ref) => (
-                    // A shared Bot's plugin names and the publisher's
-                    // source repository: the whole row is blocked in replay.
-                    <li
-                      key={getShareablePluginRefKey(ref)}
-                      className={`${REPLAY_BLOCK_CLASS} flex min-w-0 items-baseline gap-2`}
-                      data-testid="install-shared-bot-plugin"
-                    >
-                      <span className="truncate fg-primary">
-                        {ref.type === 'skill'
-                          ? ref.skill_name
-                          : ref.plugin_name}
-                      </span>
-                      <span className="text-xs fg-tertiary">
-                        {ref.type === 'skill'
-                          ? SHARED_BOT_PREVIEW_COPY.needKind.skill
-                          : SHARED_BOT_PREVIEW_COPY.needKind.plugin}
-                      </span>
-                      <span
-                        className="truncate text-xs fg-tertiary"
-                        data-testid="install-shared-bot-plugin-source"
-                      >
-                        {pluginSource(ref)}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-                <p
-                  className="text-s fg-secondary"
-                  data-testid="install-shared-bot-plugin-guidance"
-                >
-                  {COPY.pluginGuidance}
-                </p>
+                <SharedBotPluginList
+                  plugins={inspection.document.plugins}
+                  dataTestId="install-shared-bot-plugins"
+                  rowTestId="install-shared-bot-plugin"
+                  markOf={(key): string | undefined =>
+                    inspection.uninstallableRefs.includes(key)
+                      ? COPY.pluginUninstallable
+                      : inspection.missingRefs?.includes(key)
+                        ? COPY.pluginMissing
+                        : undefined
+                  }
+                />
+                {inspection.uninstallableRefs.length > 0 && (
+                  <p
+                    className="text-s fg-secondary"
+                    data-testid="install-shared-bot-plugins-uninstallable"
+                  >
+                    {COPY.pluginsUninstallable}
+                  </p>
+                )}
+                {inspection.missingRefs === null ? (
+                  <p
+                    className="text-s fg-secondary"
+                    data-testid="install-shared-bot-plugin-guidance"
+                  >
+                    {COPY.pluginGuidance}
+                  </p>
+                ) : inspection.missingRefs.length === 0 ? (
+                  <p
+                    className="text-s fg-secondary"
+                    data-testid="install-shared-bot-plugins-present"
+                  >
+                    {COPY.pluginsPresent}
+                  </p>
+                ) : offersInstall(inspection) ? (
+                  <ChoiceField
+                    checked={installMissing}
+                    disabled={importing}
+                    onChange={(event): void =>
+                      setInstallMissing(event.currentTarget.checked)
+                    }
+                    data-testid="install-shared-bot-install-missing"
+                    label={COPY.installMissing}
+                    description={
+                      !installMissing
+                        ? COPY.installMissingOff
+                        : inspection.missingRefs.every((key) =>
+                              inspection.uninstallableRefs.includes(key),
+                            )
+                          ? COPY.installMissingAgain
+                          : COPY.installMissingOn
+                    }
+                  />
+                ) : null}
               </>
             )}
+            <SharedBotTurnOnRoutines
+              routines={inspection.document.routines}
+              checked={turnOnRoutines}
+              onCheckedChange={setTurnOnRoutines}
+              disabled={importing}
+            />
           </>
         )}
         <div className="flex items-center justify-end gap-2 pt-1">

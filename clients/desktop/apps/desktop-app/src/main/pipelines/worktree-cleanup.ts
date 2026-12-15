@@ -12,6 +12,7 @@ import type {
   ExecutionRuntime,
   ExecutionSummary,
 } from '@canopy/execution-engine/node/pipelines/executor/types';
+import { settleDiscardedPipelineRun } from '../automations/pipeline-run-chat-sends';
 import type { ArchiveIoOperationRequest } from '../archive/archive-io-protocol';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { relocateExecutionStateArtifactPaths } from './execution-state-relocation';
@@ -266,6 +267,9 @@ export async function cleanupWorktreePipelines(
       }
       await deleteExecutionState(summary.id, runtime.executionsDir);
       deletedStateIds.push(summary.id);
+      // Deleting one that had not ended reports no event (CAN-9951).
+      if (summary.status === 'paused' || summary.status === 'pending')
+        settleDiscardedPipelineRun(summary.id);
       await fs.rm(path.join(runtime.executionsDir, summary.id), {
         recursive: true,
         force: true,

@@ -1,5 +1,4 @@
 import { publishForeignScriptActivity } from './foreign-activity-sources';
-import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { lstat } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import type {
@@ -64,7 +63,6 @@ import {
   getWorktreeDir,
   getWorkspaceWorktreeRepoDir,
   getWorkspaceWorktreeRootRepoDir,
-  getSharedContainerRunRepoDir,
 } from '../lib/paths';
 import {
   type StoppedTrackedShellScript,
@@ -90,6 +88,7 @@ import {
 } from '@canopy/protocol/canopy-core';
 import {
   cancelScriptRuns,
+  listPendingScriptKeysForWorktree,
   listScriptRuns as listWorkerScriptRuns,
   readScriptRun,
   runDesktopScript,
@@ -104,18 +103,6 @@ import {
   type ScriptInvocation,
 } from '../lib/script-events';
 import { readWorkspaceRepoOrThrow } from '../lib/workspace-script-config';
-import {
-  acquireSharedContainerRunLifecycle,
-  isSharedContainerAccepted,
-  isSharedContainerRunAllowed,
-} from '../shared-containers/acceptance-store';
-import { getSharedContainerReader } from '../shared-containers/read/reader';
-import {
-  ensureSharedContainerRunCopy,
-  getSharedContainerRunCopyState,
-} from '../shared-containers/run/run-copy';
-import { getFeatureFlagService } from '../feature-flags';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
   settleAll,
   settleEach,
@@ -187,6 +174,14 @@ export interface StopScriptOptions {
   onRendererComplete?: (event: ScriptCompleteEvent) => void;
 }
 
+function validateWorktree(target: {
+  projectId: string;
+  worktreeId: string;
+}): void {
+  validateId(target.projectId, 'projectId');
+  validateId(target.worktreeId, 'worktreeId');
+}
+
 function emitScriptRun(run: RemoteControlScriptRun): void {
   publishForeignScriptActivity(run);
 }
@@ -209,105 +204,6 @@ async function resolveScriptExecution(
       'invalid_payload',
       'scriptName is required.',
     );
-  }
-
-  if (request.target === 'shared-container') {
-    validateId(request.containerId, 'containerId');
-    if (
-      process.platform !== 'darwin' ||
-      !getFeatureFlagService().isEnabled(
-        CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers.key,
-      ) ||
-      !(await isSharedContainerAccepted(request.containerId)) ||
-      !(await isSharedContainerRunAllowed(request.containerId))
-    ) {
-      throw new RemoteControlServiceError(
-        'invalid_target',
-        'Shared-container run is not allowed.',
-      );
-    }
-    const reader = getSharedContainerReader();
-    // Every refusal below rejects rather than resolving `null`. A `null`
-    // execution is the "nothing to run, and that is fine" answer, which
-    // `runScript` reports as a successful no-op — indistinguishable in the
-    // renderer from a command that actually started. A recipient who asks for
-    // a command the publisher did not publish has to see that refusal.
-    const state = await reader.store.get(request.containerId);
-    if (state?.status !== 'available' && state?.status !== 'pinned') {
-      throw new RemoteControlServiceError(
-        'invalid_target',
-        'Shared-container revision is not available.',
-      );
-    }
-    const run = await reader.readRunConfig({
-      containerId: request.containerId,
-      revisionId: state.revisionId,
-    });
-    if (!run) {
-      throw new RemoteControlServiceError(
-        'invalid_target',
-        'This share did not publish run configuration.',
-      );
-    }
-    const published = run.commands.find(
-      (command) => command.name === scriptName,
-    );
-    if (!published) {
-      throw new RemoteControlServiceError(
-        'invalid_target',
-        'This share did not publish that command.',
-      );
-    }
-    const runCopy = await getSharedContainerRunCopyState(request.containerId);
-    if (
-      runCopy.state === 'committed' &&
-      runCopy.revisionId !== state.revisionId
-    ) {
-      throw new RemoteControlServiceError(
-        'invalid_target',
-        'Update the shared-container run copy before running this command.',
-      );
-    }
-    await ensureSharedContainerRunCopy(
-      request.containerId,
-      reader.store,
-      state.revisionId,
-    );
-    const cwd = getSharedContainerRunRepoDir(
-      request.containerId,
-      published.repoId,
-    );
-    const cwdInfo = await lstat(cwd).catch(() => null);
-    if (!cwdInfo || !cwdInfo.isDirectory() || cwdInfo.isSymbolicLink()) {
-      throw new RemoteControlServiceError(
-        'invalid_target',
-        'The shared-container run-copy repository is unavailable.',
-      );
-    }
-    // Published commands are interactive, so they run on a host terminal
-    // (CAN-5082) with exactly the declared variables the recipient assigned,
-    // which the shared context projection reads.
-    const declared = new Set(run.requiredEnv);
-    return {
-      projectId: SHARED_CONTAINER_VIEWER_PROJECT_ID,
-      worktreeId: request.containerId,
-      script: createProjectScriptDescriptor(
-        scriptName,
-        published.command,
-        undefined,
-        undefined,
-        true,
-      ),
-      invocation: 'manual-run',
-      cwd,
-      context: {
-        kind: 'shared-container',
-        repoId: published.repoId,
-        environmentKeys: Array.from(declared),
-      },
-      command: published.command,
-      timeoutSeconds: defaultTimeoutSeconds,
-    };
   }
 
   if (request.target === 'project') {
@@ -429,10 +325,9 @@ async function resolveScriptExecution(
   };
 }
 
-async function runScriptWithLifecycle(
+export async function runScript(
   request: ScriptRunRequest,
   options: RunScriptOptions = {},
-  releaseLifecycle?: () => void,
 ): Promise<ScriptRunResponse> {
   const scriptName = normalizeScriptName(request.scriptName);
   if (!scriptName) {
@@ -442,16 +337,12 @@ async function runScriptWithLifecycle(
     );
   }
   const scriptWorkspaceId =
-    request.target === 'shared-container'
-      ? SHARED_CONTAINER_VIEWER_PROJECT_ID
-      : request.target === 'project'
-        ? request.projectId
-        : request.workspaceId;
-  const scriptWorktreeId =
-    request.target === 'shared-container'
-      ? request.containerId
-      : request.worktreeId;
-  assertNotSplitLocked(scriptWorkspaceId, scriptWorktreeId, 'running a script');
+    request.target === 'project' ? request.projectId : request.workspaceId;
+  assertNotSplitLocked(
+    scriptWorkspaceId,
+    request.worktreeId,
+    'running a script',
+  );
   const prefs = await readPreferencesFile();
   const execution = await resolveScriptExecution(
     request,
@@ -522,10 +413,6 @@ async function runScriptWithLifecycle(
       scriptName: execution.script.scriptName,
       configuredInteractive: execution.script.interactive,
     });
-    let markProcessStarted!: () => void;
-    const processStarted = new Promise<void>((resolve) => {
-      markProcessStarted = resolve;
-    });
     const completion = runDesktopScript(
       {
         projectId: execution.projectId,
@@ -572,22 +459,11 @@ async function runScriptWithLifecycle(
           // Execution starts once the process spawns; a launch failure
           // resolves the run without signalling a start.
           onProcessStarted: (): void => {
-            markProcessStarted();
             options.onExecutionStarted?.();
           },
         },
       },
     ).then((outcome) => outcome.response);
-    if (releaseLifecycle) {
-      await Promise.race([
-        processStarted,
-        completion.then(
-          () => undefined,
-          () => undefined,
-        ),
-      ]);
-      releaseLifecycle();
-    }
     response = await completion;
   } catch (error) {
     executionError = error;
@@ -627,53 +503,53 @@ async function runScriptWithLifecycle(
   return response;
 }
 
-export async function runScript(
-  request: ScriptRunRequest,
-  options: RunScriptOptions = {},
-): Promise<ScriptRunResponse> {
-  if (request.target !== 'shared-container') {
-    return runScriptWithLifecycle(request, options);
-  }
-  const release = await acquireSharedContainerRunLifecycle(request.containerId);
-  try {
-    return await runScriptWithLifecycle(request, options, release);
-  } finally {
-    release();
-  }
-}
-
 /**
  * Stop every tracked running script for a worktree. Used by the Split PR start
  * handler to terminate the worktree's running scripts before acquiring the
  * lock. Best-effort: individual stop failures are swallowed so one stuck run
  * does not block termination of the rest.
  */
-export async function stopWorktreeScripts(request: {
-  projectId: string;
-  worktreeId: string;
-}): Promise<void> {
-  validateId(request.projectId, 'projectId');
-  validateId(request.worktreeId, 'worktreeId');
-  const tracked = listTrackedShellScriptsForWorktree({
-    projectId: request.projectId,
-    worktreeId: request.worktreeId,
-  });
+export async function stopWorktreeScripts(
+  request: {
+    projectId: string;
+    worktreeId: string;
+  },
+  options: StopScriptOptions = {},
+): Promise<void> {
+  validateWorktree(request);
+  const keys = new Set(
+    listTrackedShellScriptsForWorktree(request).map(
+      (tracking) => tracking.scriptKey,
+    ),
+  );
+  for (const scriptKey of listPendingScriptKeysForWorktree(request)) {
+    keys.add(scriptKey);
+  }
   await settleAll(
-    tracked.map((tracking) =>
+    Array.from(keys, (scriptKey) =>
       // Deliberately swallow per-script stop failures: this is a best-effort
       // bulk teardown (e.g. before a split workflow acquires its lock), and one
       // script failing to stop must not abort stopping the rest or reject the
       // whole call. This module has no logger/observability seam, so the
       // failure is intentionally dropped rather than surfaced. If a diagnostic
       // sink is added to this file later, log the error here.
-      stopScript({
-        projectId: request.projectId,
-        worktreeId: request.worktreeId,
-        scriptKey: tracking.scriptKey,
-      }).catch(() => null),
+      stopScript(
+        {
+          projectId: request.projectId,
+          worktreeId: request.worktreeId,
+          scriptKey,
+        },
+        options,
+      ).catch(() => null),
     ),
   );
 }
+
+const SETUP_SCRIPT_ROLES: ReadonlySet<string> = new Set([
+  'before-setup',
+  'setup',
+  'after-setup',
+]);
 
 /**
  * Cancel a worktree's automatic setup so its removal can start at once: setup
@@ -688,8 +564,7 @@ export async function cancelWorktreeSetup(
   request: { projectId: string; worktreeId: string },
   options: StopScriptOptions = {},
 ): Promise<void> {
-  validateId(request.projectId, 'projectId');
-  validateId(request.worktreeId, 'worktreeId');
+  validateWorktree(request);
   cancelWorkspaceTargetRuntimePreparation(
     request.projectId,
     request.worktreeId,
@@ -711,11 +586,18 @@ export async function cancelWorktreeSetup(
   // script's runs as one row, so once the setup run completes that row the
   // removal can no longer see the manual run to stop it before teardown.
   // Draining rather than stopping leaves no setup child behind its shell.
-  // Best effort, as in stopWorktreeScripts: the removal drains whatever is
-  // still running.
+  // The invocation and the setup role also find a daemon setup run an
+  // earlier Electron main sent, which its quit left running and only the run
+  // log holds, even when a later manual run of its key is the logged row
+  // (CAN-4737). Best effort, as in stopWorktreeScripts: the removal drains
+  // whatever is still running.
   const stopped = await drainTrackedShellScriptRunsForWorktree(
     request,
-    ({ scriptKey }) => setupScriptKeys.has(scriptKey),
+    ({ scriptKey, invocation, script }) =>
+      setupScriptKeys.has(scriptKey) ||
+      invocation === 'automatic-setup' ||
+      invocation === 'workspace-lifecycle' ||
+      (script !== undefined && SETUP_SCRIPT_ROLES.has(script.lifecycle)),
   ).catch(() => []);
   await settleEach(
     stopped.map(async (run) => {
@@ -739,8 +621,7 @@ export async function stopScript(
   request: ScriptStopRequest,
   options: StopScriptOptions = {},
 ): Promise<ScriptRunResponse | null> {
-  validateId(request.projectId, 'projectId');
-  validateId(request.worktreeId, 'worktreeId');
+  validateWorktree(request);
   const tracked = listTrackedShellScripts().filter(
     (tracking) =>
       tracking.projectId === request.projectId &&
@@ -853,20 +734,26 @@ function resolveScriptRunLogStatus(args: {
   };
 }
 
-export async function readScriptRunTail(request: {
-  projectId: string;
-  worktreeId: string;
-  scriptKey: string;
-  maxLines?: number;
-}): Promise<{ lines: string[]; run?: RemoteControlScriptRun }> {
-  validateId(request.projectId, 'projectId');
-  validateId(request.worktreeId, 'worktreeId');
-  const { run } = await readScriptRun({
-    projectId: request.projectId,
-    worktreeId: request.worktreeId,
-    scriptKey: request.scriptKey,
-    tailLines: request.maxLines ?? 500,
-  });
+/** `caller` is a window's own when it asked; main's reads act as core. */
+export async function readScriptRunTail(
+  request: {
+    projectId: string;
+    worktreeId: string;
+    scriptKey: string;
+    maxLines?: number;
+  },
+  caller?: CanopyCallerDescriptor,
+): Promise<{ lines: string[]; run?: RemoteControlScriptRun }> {
+  validateWorktree(request);
+  const { run } = await readScriptRun(
+    {
+      projectId: request.projectId,
+      worktreeId: request.worktreeId,
+      scriptKey: request.scriptKey,
+      tailLines: request.maxLines ?? 500,
+    },
+    caller,
+  );
   if (!run) return { lines: [] };
   const { execution: meta, lines } = run;
   const { remoteControlRunStatus, completedAt } = resolveScriptRunLogStatus({
@@ -912,18 +799,24 @@ export async function readAndEmitScriptRunTail(request: {
   return result;
 }
 
-export async function loadWorktreeScriptRuns(request: {
-  projectId: string;
-  worktreeId: string;
-  maxLines?: number;
-}): Promise<ScriptRunSnapshot[]> {
-  validateId(request.projectId, 'projectId');
-  validateId(request.worktreeId, 'worktreeId');
-  const { runs } = await listWorkerScriptRuns({
-    projectId: request.projectId,
-    worktreeId: request.worktreeId,
-    tailLines: request.maxLines ?? 1000,
-  });
+/** `caller` as for {@link readScriptRunTail}. */
+export async function loadWorktreeScriptRuns(
+  request: {
+    projectId: string;
+    worktreeId: string;
+    maxLines?: number;
+  },
+  caller?: CanopyCallerDescriptor,
+): Promise<ScriptRunSnapshot[]> {
+  validateWorktree(request);
+  const { runs } = await listWorkerScriptRuns(
+    {
+      projectId: request.projectId,
+      worktreeId: request.worktreeId,
+      tailLines: request.maxLines ?? 1000,
+    },
+    caller,
+  );
 
   return runs
     .map(({ execution: meta, lines }): ScriptRunSnapshot => {
@@ -1173,20 +1066,11 @@ export async function listScripts(input?: {
   return [...rootRows, ...repoRows.flat()];
 }
 
-/**
- * A worktree script run request. Shared-container runs are excluded because
- * resolving one materializes a run copy, which enumeration must never do.
- */
-export type WorktreeScriptRunRequest = Exclude<
-  ScriptRunRequest,
-  { target: 'shared-container' }
->;
-
 /** A configured worktree script and the request that runs it. */
 export interface WorktreeScriptEntry {
   /** Resolved descriptor, including the command; callers decide what to expose. */
   descriptor: ScriptDescriptor;
-  request: WorktreeScriptRunRequest;
+  request: ScriptRunRequest;
 }
 
 function toScriptEntries(

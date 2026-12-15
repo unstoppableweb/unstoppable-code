@@ -143,6 +143,13 @@ export const DESKTOP_SIDEBAR_GROUP_HOST: SidebarGroupLifecycleHost = {
         commitOptions(),
       ),
     ),
+  moveGroup: ({ scope, ...rest }) =>
+    typed(async () =>
+      (await loadService()).sidebarItemGroupsService.moveGroup(
+        { scope: serviceScope(scope), ...rest },
+        commitOptions(),
+      ),
+    ),
 };
 
 export function createCoreSidebarGroupAdapter(
@@ -155,6 +162,7 @@ export function createCoreSidebarGroupAdapter(
       'core.sidebar.group.update': handlers['core.sidebar.group.update'],
       'core.sidebar.group.ungroup': handlers['core.sidebar.group.ungroup'],
       'core.sidebar.group.item.move': handlers['core.sidebar.group.item.move'],
+      'core.sidebar.group.move': handlers['core.sidebar.group.move'],
     },
   };
 }

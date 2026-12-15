@@ -10,7 +10,7 @@ import {
   CodexNotInstalledError,
   probeCodexExecutableInstalled,
 } from '../codex/codex-executable-availability';
-import { installPathOf } from './claude-enabled-plugins';
+import { installPathOf } from '@canopy/execution-engine/node/claude/claude-enabled-plugins';
 import { getPluginCacheDir } from '../lib/paths';
 import { safeReadJsonAsync } from '../lib/fs-utils';
 
@@ -195,20 +195,6 @@ export async function readPluginCopyJsonWithRecovery<T>(
   const evidence = await readPluginCopyJson(file, accepts);
   if (evidence.state === 'present') return evidence.value;
   return evidence.state === 'unknown' ? safeReadJsonAsync<T>(file) : null;
-}
-
-/** A file a registry names must exist: its absence is a disagreement, not an empty inventory. */
-export async function readRegistryNamedJsonWithRecovery<T>(
-  file: string,
-  accepts: (value: unknown) => value is T,
-): Promise<T | null> {
-  const evidence = await readPluginCopyJson(file, accepts);
-  if (evidence.state === 'present') return evidence.value;
-  if (evidence.state === 'absent') {
-    taintPluginCopyEvidence();
-    return null;
-  }
-  return safeReadJsonAsync<T>(file);
 }
 
 export function isPluginCopyManifest(

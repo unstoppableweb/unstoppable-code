@@ -3,25 +3,40 @@ import {
   type AuditDayFileIdentity,
 } from '../observability/audit-stream-hooks';
 
+/*
+ * CAN-9905: the cost index runs on core-daemon. Audit retention asks it to
+ * consume a day file before deleting it; a daemon that can't answer keeps the
+ * file (the guard's refusal), as a cost reader that never caught up did.
+ */
+
 /** Registration only: no files, timers' callbacks, or services run on startup. */
 export function registerCostRetentionGuard(): void {
   setAuditDayPruneGuard(
     async (dayFilename): Promise<AuditDayFileIdentity | null> => {
-      const { getDesktopCostIndexStore } = await import('./service');
-      return getDesktopCostIndexStore().catchUpAndSealDay(dayFilename);
+      try {
+        const { onCostDaemon } = await import('../lib/daemon-cost-read-route');
+        const { consumed } = await onCostDaemon(
+          'core.cost.auditDay.seal',
+          (session) =>
+            session.instruction('core.cost.auditDay.seal', { dayFilename }),
+        );
+        return consumed;
+      } catch {
+        return null;
+      }
     },
   );
 }
 
-/** Loading the projection graph is deferred too, not just its first scan. */
+/** Start the index after startup if no panel has already opened the stream. */
 export function scheduleCostIndexStartup(): void {
   const timer = setTimeout((): void => {
-    void import('./scheduler')
-      .then(({ startCostIndexScheduler }): void => {
-        startCostIndexScheduler();
+    void import('./events')
+      .then(({ startCostUpdates }): void => {
+        startCostUpdates();
       })
       .catch((): void => {
-        /* Retention remains guarded; a later read retries. */
+        /* Retention remains guarded; a later read starts the index. */
       });
   }, 60_000);
   timer.unref();

@@ -25,7 +25,7 @@ import {
   closeCanopy,
   launchCanopy,
 } from '../launchCanopy.mjs';
-import { writeJson } from '../seeders/fsHelpers.mjs';
+import { worktreeCheckoutRootName, writeJson } from '../seeders/fsHelpers.mjs';
 
 const repoRoot = fileURLToPath(new URL('../../../../../', import.meta.url));
 
@@ -430,7 +430,7 @@ export function checkoutPath(userDataDir, workspaceId, worktreeId) {
     userDataDir,
     'workspaces',
     workspaceId,
-    'worktrees',
+    worktreeCheckoutRootName(userDataDir, workspaceId),
     worktreeId,
   );
 }

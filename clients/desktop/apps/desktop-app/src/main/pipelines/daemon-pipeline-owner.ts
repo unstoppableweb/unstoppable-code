@@ -11,6 +11,9 @@ import {
   type WorkerPipelineHostRequestsItem,
   type WorkerPipelineHostResult,
   type WorkerPipelineOwnerScope,
+  type WorkerPipelineRecoverySweepParams,
+  type WorkerPipelineRecoverySweepResult,
+  type WorkerPipelineRecoveryCheckpointResult,
 } from '@canopy/protocol/canopy-core';
 import {
   applyPortableHostRequest,
@@ -37,6 +40,79 @@ import {
  * only owner subscription in main; CAN-5095's owner requests route through
  * it too, because the daemon keeps one and a second would replace the first.
  */
+
+export async function cancelQueuedPipelineInDaemon(
+  operationId: string,
+  queueId: string,
+): Promise<boolean> {
+  const client = await getDaemonPipelineOwnerClient();
+  const result = await client.instruction(
+    'core.pipeline.execution.queued.cancel',
+    {
+      operationId,
+      queueId,
+    },
+  );
+  return result.cancelled;
+}
+
+export async function sweepInDaemon(
+  params: WorkerPipelineRecoverySweepParams,
+): Promise<WorkerPipelineRecoverySweepResult> {
+  const client = await getDaemonPipelineOwnerClient();
+  return client.instruction('worker.pipeline.recovery.sweep', params, {
+    metadata: { idempotencyKey: params.requestId },
+  });
+}
+
+/**
+ * Desktop quit's one total budget for the daemon checkpoint: reaching the
+ * owner session, the daemon's admission join and its pause together. The
+ * ledger settlement after it keeps its own bounded window.
+ */
+export const DAEMON_PIPELINE_CHECKPOINT_BUDGET_MS = 10_000;
+
+/**
+ * Fails once the budget passes without a reply, so quit records no clean-quit
+ * window and never waits on the daemon. The call keeps its idempotency key
+ * and is abandoned at the same deadline, so a late reply is harmless.
+ */
+export async function checkpointInDaemon(
+  requestId: string,
+): Promise<WorkerPipelineRecoveryCheckpointResult> {
+  const deadlineAt = Date.now() + DAEMON_PIPELINE_CHECKPOINT_BUDGET_MS;
+  const call = (async (): Promise<WorkerPipelineRecoveryCheckpointResult> => {
+    const client = await getDaemonPipelineOwnerClient();
+    return client.instruction(
+      'worker.pipeline.recovery.checkpoint',
+      { requestId },
+      {
+        metadata: {
+          idempotencyKey: requestId,
+          deadlineAt: new Date(deadlineAt).toISOString(),
+        },
+      },
+    );
+  })();
+  call.catch(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () =>
+        reject(
+          new Error(
+            'The background service did not pause workflow runs in time.',
+          ),
+        ),
+      DAEMON_PIPELINE_CHECKPOINT_BUDGET_MS,
+    );
+  });
+  try {
+    return await Promise.race([call, expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export const DAEMON_PIPELINE_NOT_STARTED_HERE_MESSAGE =
   'This app did not start this workflow run.';
@@ -226,18 +302,31 @@ async function open(): Promise<void> {
   if (client.signal.aborted) closed(opened);
 }
 
+const closedListeners = new Set<() => void>();
+
+/**
+ * Called each time the owner subscription ends or its connection drops, so
+ * main can settle work a request left open (CAN-9910 B3b). Returns the
+ * unsubscribe.
+ */
+export function onDaemonPipelineOwnerClosed(listener: () => void): () => void {
+  closedListeners.add(listener);
+  return () => closedListeners.delete(listener);
+}
+
 /** The stream ended or its connection dropped. */
 function closed(ended: OwnerSubscription): void {
   if (subscription !== ended) return;
   subscription = null;
   ended.stream?.close();
+  for (const listener of closedListeners) listener();
   retryLater();
 }
 
 /** The daemon pauses owner-bound runs 10 s after the owner goes (D17). */
 function retryLater(): void {
   if (disposed || retries >= RETRY_ATTEMPTS) return;
-  if (!hasOwnerBoundDaemonPipelineRuns()) return;
+  if (!hasOwnerBoundDaemonPipelineRuns() && ownerHandlers.size === 0) return;
   retries += 1;
   setTimeout(() => {
     if (disposed || subscription) return;
@@ -318,6 +407,18 @@ function isRedactedFailure(result: WorkerPipelineHostResult): boolean {
 function resendableAnswer(
   answer: DaemonPipelineOwnerAnswer,
 ): DaemonPipelineOwnerAnswer {
+  // An admission is a live observation, not a completed host effect. A
+  // reconnect can precede the daemon noticing the old stream has ended.
+  if (
+    answer.result.status === 'owner' &&
+    answer.result.value.kind === 'bots.memory.checkAdmission'
+  )
+    return {
+      result: {
+        status: 'owner',
+        value: { kind: 'bots.memory.checkAdmission', admitted: false },
+      },
+    };
   if (answer.execution?.pipelineOwnerValues?.mcpAuthorization === undefined)
     return answer;
   return {

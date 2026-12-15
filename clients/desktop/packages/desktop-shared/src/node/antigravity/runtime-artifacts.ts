@@ -73,7 +73,9 @@ function config(): AntigravityRuntimeConfig {
   return entry;
 }
 
-const metadata = config();
+// A source-mode host can load provider modules without resolving a CLI.
+// Read the manifest only on first use, as a bundled host does with its pin.
+let metadata: AntigravityRuntimeConfig | undefined;
 
 /**
  * The pinned artifact for a host, or undefined where none is qualified. Linux
@@ -89,6 +91,7 @@ export function getAntigravityRuntimeArtifact(
     !['arm64', 'x64'].includes(arch)
   )
     return undefined;
+  metadata ??= config();
   const artifact = metadata.artifacts[`${platform}-${arch}`];
   return artifact ? { version: metadata.version, ...artifact } : undefined;
 }

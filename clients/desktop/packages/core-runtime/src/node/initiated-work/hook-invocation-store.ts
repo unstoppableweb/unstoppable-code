@@ -40,6 +40,8 @@ export interface PersistedHookInvocation<
 > {
   version: 1;
   runId: string;
+  /** OS process ID of the host that started this run, used for cross-host liveness checks. */
+  ownerPid?: number;
   /** The `core.initiatedWork.run` operation; absent on runs before CAN-4144. */
   operationId?: string;
   hook: THook;
@@ -77,6 +79,23 @@ export interface HookInvocationStoreHost {
   invocationsDir(projectId: string, worktreeId: string): string;
   files: RunLogFiles;
   warn?(message: string, details: Record<string, unknown>): void;
+  /** Optional cross-host liveness check so a run owned by a peer host is not marked cancelled. */
+  isExternallyLive?(runId: string): boolean;
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      error.code === 'EPERM'
+    );
+  }
 }
 
 interface HookInvocationEntry<THook extends HookInvocationDescriptor> {
@@ -115,6 +134,11 @@ export class HookInvocationStore<THook extends HookInvocationDescriptor> {
 
   constructor(private readonly host: HookInvocationStoreHost) {
     this.runLogs = createRunLogCoordinator(host.files);
+  }
+
+  /** Run IDs currently executing inside this host instance. */
+  listLiveRunIds(): string[] {
+    return Array.from(this.liveRunIds);
   }
 
   private paths(
@@ -158,7 +182,11 @@ export class HookInvocationStore<THook extends HookInvocationDescriptor> {
       (value.activeActionIndex === undefined ||
         (typeof value.activeActionIndex === 'number' &&
           Number.isInteger(value.activeActionIndex) &&
-          value.activeActionIndex >= 0))
+          value.activeActionIndex >= 0)) &&
+      (value.ownerPid === undefined ||
+        (typeof value.ownerPid === 'number' &&
+          Number.isInteger(value.ownerPid) &&
+          value.ownerPid > 0))
     );
   }
 
@@ -182,10 +210,23 @@ export class HookInvocationStore<THook extends HookInvocationDescriptor> {
   private async readResolvedMeta(
     metaPath: string,
     runId: string,
+    externallyLiveRunIds?: ReadonlySet<string>,
   ): Promise<PersistedHookInvocation<THook> | null> {
-    const live = this.liveRunIds.has(runId);
+    const live =
+      this.liveRunIds.has(runId) ||
+      (externallyLiveRunIds?.has(runId) ?? false) ||
+      (this.host.isExternallyLive?.(runId) ?? false);
     const meta = await this.readMeta(metaPath);
     if (!meta || meta.status !== 'running' || live) return meta;
+    if (
+      externallyLiveRunIds === undefined &&
+      this.host.isExternallyLive === undefined &&
+      meta.ownerPid !== undefined &&
+      meta.ownerPid !== process.pid &&
+      isProcessAlive(meta.ownerPid)
+    ) {
+      return meta;
+    }
     return {
       ...meta,
       status: 'cancelled',
@@ -256,6 +297,7 @@ export class HookInvocationStore<THook extends HookInvocationDescriptor> {
     worktreeId: string,
     entry: HookInvocationEntry<THook>,
     maxLines: number,
+    externallyLiveRunIds?: ReadonlySet<string>,
   ): Promise<{ meta: PersistedHookInvocation<THook>; lines: string[] }> {
     await this.runLogs.awaitPendingWrite(
       projectId,
@@ -265,7 +307,11 @@ export class HookInvocationStore<THook extends HookInvocationDescriptor> {
     const lines = await readRunLogTailLines(entry.logPath, maxLines);
     const { metaPath } = this.paths(projectId, worktreeId, entry.dirName);
     const meta =
-      (await this.readResolvedMeta(metaPath, entry.meta.runId)) ?? entry.meta;
+      (await this.readResolvedMeta(
+        metaPath,
+        entry.meta.runId,
+        externallyLiveRunIds,
+      )) ?? entry.meta;
     return { meta, lines };
   }
 
@@ -275,13 +321,16 @@ export class HookInvocationStore<THook extends HookInvocationDescriptor> {
     hook: THook;
     invocation: 'automatic' | 'manual';
     operationId?: string;
+    /** Optional caller-chosen run id (validated by caller); defaults to a fresh UUID. */
+    runId?: string;
   }): Promise<HookInvocationRef<THook>> {
-    const runId = randomUUID();
+    const runId = args.runId ?? randomUUID();
     const paths = this.paths(args.projectId, args.worktreeId, runId);
     const now = new Date().toISOString();
     const payload: PersistedHookInvocation<THook> = {
       version: 1,
       runId,
+      ownerPid: process.pid,
       ...(args.operationId !== undefined
         ? { operationId: args.operationId }
         : {}),
@@ -430,6 +479,7 @@ export class HookInvocationStore<THook extends HookInvocationDescriptor> {
     worktreeId: string;
     runId: string;
     maxLines: number;
+    externallyLiveRunIds?: ReadonlySet<string>;
   }): Promise<{
     meta: PersistedHookInvocation<THook> | null;
     lines: string[];
@@ -441,13 +491,21 @@ export class HookInvocationStore<THook extends HookInvocationDescriptor> {
     );
     if (!(await this.readMeta(metaPath))) return { meta: null, lines: [] };
     const lines = await readRunLogTailLines(logPath, args.maxLines);
-    return { meta: await this.readResolvedMeta(metaPath, args.runId), lines };
+    return {
+      meta: await this.readResolvedMeta(
+        metaPath,
+        args.runId,
+        args.externallyLiveRunIds,
+      ),
+      lines,
+    };
   }
 
   async listTails(args: {
     projectId: string;
     worktreeId: string;
     maxLines: number;
+    externallyLiveRunIds?: ReadonlySet<string>;
   }): Promise<
     Array<{ meta: PersistedHookInvocation<THook>; lines: string[] }>
   > {
@@ -459,6 +517,7 @@ export class HookInvocationStore<THook extends HookInvocationDescriptor> {
           args.worktreeId,
           entry,
           args.maxLines,
+          args.externallyLiveRunIds,
         ),
       ),
     );
@@ -468,6 +527,7 @@ export class HookInvocationStore<THook extends HookInvocationDescriptor> {
     projectId: string;
     worktreeId: string;
     maxLines: number;
+    externallyLiveRunIds?: ReadonlySet<string>;
   }): Promise<
     Array<{ meta: PersistedHookInvocation<THook>; lines: string[] }>
   > {
@@ -485,6 +545,7 @@ export class HookInvocationStore<THook extends HookInvocationDescriptor> {
           args.worktreeId,
           entry,
           args.maxLines,
+          args.externallyLiveRunIds,
         ),
       ),
     );

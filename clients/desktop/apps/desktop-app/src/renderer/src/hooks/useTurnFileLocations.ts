@@ -2,10 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { expandTurnFileRecords } from '@canopy/protocol/turn-files';
 import type { TranscriptTurnFile } from '@canopy/agent-transcript/transcript-storage';
 import type { TurnFileLocation } from '@canopy/desktop-shared/lib/turn-files';
-import {
-  resolveTurnFileLocations,
-  type TurnFileLocationsResolution,
-} from '@/lib/turn-file-locations';
+import { resolveTurnFileLocations } from '@/lib/turn-file-locations';
 
 export interface TurnFileLocationsTarget {
   projectId: string;
@@ -13,27 +10,11 @@ export interface TurnFileLocationsTarget {
 }
 
 export interface TurnFileLocationsResult {
-  /**
-   * Chips to show before a host answer: creations still in flight while the
-   * turn runs, plus files whose check has not answered yet so the summary
-   * does not unmount between a creation finishing and its check resolving.
-   */
-  pending: TranscriptTurnFile[];
-  /** Transient source-to-summary paths; never retained after settlement. */
-  pendingPathAliases: TurnFileLocationsResolution['pendingPathAliases'];
   /** Files confirmed to exist inside a root of their workspace. */
   located: TurnFileLocation[];
-  /**
-   * False only while a turn that was already complete when it mounted waits
-   * for its first host answer; a live turn is always settled so its summary
-   * never collapses while the agent works.
-   */
-  settled: boolean;
 }
 
 const NONE: TurnFileLocation[] = [];
-const NO_PENDING_ALIASES: TurnFileLocationsResolution['pendingPathAliases'] =
-  [];
 const RETRY_DELAY_MS = 2_000;
 
 function candidateKey(file: TranscriptTurnFile): string {
@@ -84,14 +65,7 @@ export function useTurnFileLocations(
   const [result, setResult] = useState<{
     key: string;
     located: TurnFileLocation[];
-    pending: TranscriptTurnFile[];
-    pendingPathAliases: TurnFileLocationsResolution['pendingPathAliases'];
-  }>({
-    key: '',
-    located: NONE,
-    pending: [],
-    pendingPathAliases: NO_PENDING_ALIASES,
-  });
+  }>({ key: '', located: NONE });
 
   useEffect(() => {
     const fresh = complete && !previousCompleteRef.current;
@@ -107,12 +81,7 @@ export function useTurnFileLocations(
         { fresh },
       ).then((resolution) => {
         if (cancelled) return;
-        setResult({
-          key,
-          located: resolution.located,
-          pending: resolution.pending,
-          pendingPathAliases: resolution.pendingPathAliases,
-        });
+        setResult({ key, located: resolution.located });
         // A check that could not complete is not an answer for that file:
         // show what is known now and look once more shortly after.
         if (resolution.failed && attempt === 0)
@@ -139,73 +108,9 @@ export function useTurnFileLocations(
       return NONE;
     // Keep entries that are still candidates while a newer check runs.
     const keys = new Set(candidates.map(candidateKey));
-    const kept = result.located.filter((file) =>
-      keys.has(
-        `${file.target?.projectId ?? ''}/${file.target?.worktreeId ?? ''}:${file.path}`,
-      ),
-    );
+    const kept = result.located.filter((file) => keys.has(locationKey(file)));
     return kept.length === result.located.length ? result.located : kept;
   }, [candidates, key, projectId, result, worktreeId]);
 
-  const answered = result.key === key;
-  const mountedCompleteRef = useRef(complete);
-  const settled =
-    !mountedCompleteRef.current ||
-    !projectId ||
-    !worktreeId ||
-    candidates.length === 0 ||
-    result.key !== '';
-
-  // Chips shown before the host answers. A ready file whose check is still
-  // running stays visible as pending rather than vanishing for a frame; a
-  // turn that just completed keeps the chips it was showing until the
-  // completion recheck answers. A turn that mounted already complete shows
-  // nothing until its files are confirmed.
-  const lastPendingRef = useRef<TranscriptTurnFile[]>([]);
-  const pending = useMemo(() => {
-    // Without a chat target nothing can be checked or opened, so a viewer
-    // that renders turns without one (pipeline detail, audit trail) shows no
-    // files at all rather than an empty disclosure.
-    if (!projectId || !worktreeId) return [];
-    if (!complete) {
-      const creating = evidence.filter((file) => file.state === 'creating');
-      if (answered) return result.pending;
-      if (
-        candidates.some(
-          (file) =>
-            file.state !== 'ready' || file.removed || file.movedFrom?.length,
-        )
-      )
-        return creating;
-      const known = new Set(located.map(locationKey));
-      return [
-        ...creating,
-        ...candidates.filter((file) => !known.has(candidateKey(file))),
-      ];
-    }
-    if (answered || mountedCompleteRef.current) return [];
-    const stillCandidates = new Set(
-      candidates.filter((file) => file.state !== 'failed').map(candidateKey),
-    );
-    return lastPendingRef.current.filter((file) =>
-      stillCandidates.has(candidateKey(file)),
-    );
-  }, [
-    answered,
-    candidates,
-    complete,
-    evidence,
-    located,
-    projectId,
-    worktreeId,
-    result.pending,
-  ]);
-  lastPendingRef.current = pending;
-  const pendingPathAliases =
-    answered && !complete ? result.pendingPathAliases : NO_PENDING_ALIASES;
-
-  return useMemo(
-    () => ({ pending, pendingPathAliases, located, settled }),
-    [pending, pendingPathAliases, located, settled],
-  );
+  return useMemo(() => ({ located }), [located]);
 }

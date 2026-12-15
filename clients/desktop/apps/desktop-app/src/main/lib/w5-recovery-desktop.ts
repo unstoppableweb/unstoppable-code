@@ -106,7 +106,9 @@ async function choose(
   }
   for (const commit of diagnosis.commits) {
     const actions = allowed.filter(
-      (d) => d.kind !== 'resolve-reservation' && d.commitId === commit.commitId,
+      (d) =>
+        (d.kind === 'retry-commit' || d.kind === 'abandon-commit') &&
+        d.commitId === commit.commitId,
     );
     if (!actions.length) continue;
     const abandon = actions.find((d) => d.kind === 'abandon-commit');

@@ -1,11 +1,14 @@
 // Persistence contract: real registry, state writer, service lifecycle and V2
 // repository; only producer teardown and derived/host sidecars are replaced.
+import { execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -76,6 +79,7 @@ import {
   getCodeReviewStateFilePath,
   getWorktreeAttachmentsDir,
   getWorktreeDataDir,
+  getWorktreeDir,
   w5RecordReadPaths,
 } from '../lib/paths';
 import { cleanupPersistedWorktreeData } from '../lib/worktree-data-cleanup';
@@ -95,6 +99,14 @@ import {
   commitArchivedContainer,
   purgeArchivedContainer,
 } from '../lib/archived-containers';
+import { CanopyOperationError } from '@canopy/core-runtime';
+import { createGitReadHost } from '@canopy/core-platform/git-read/host';
+import { createRecordedWorkerGitHosts } from '@canopy/core-runtime/node/git';
+import { createCoreReviewReadModule } from '@canopy/core-runtime/node/review/daemon-review-reads';
+import { CANOPY_IN_PROCESS_WORKER_TARGET_ID } from '@canopy/protocol/canopy-core';
+import { createCoreReviewAdapter } from '../canopy-runtime/core-review-adapter';
+import { daemonGitRequestExecution } from '../canopy-runtime/daemon-git-environment';
+import type { DaemonChatScopeWrite } from '../canopy-runtime/daemon-chat-scope-route';
 
 function gate(): { promise: Promise<void>; release: () => void } {
   let release = (): void => undefined;
@@ -3300,4 +3312,484 @@ it('refuses unadmitted and daemon writers before creating or deleting review fil
       ),
     ).toBe('code_review_state');
   }
+});
+
+/**
+ * CAN-8939: Electron main's in-process core.review.get and the daemon's read
+ * answer the same bytes for one data root, one worktree row and one real Git
+ * checkout. Both shape the answer through core-runtime's reviewGetResult and
+ * read state through the same projection; main runs Git through runGit, the
+ * daemon through the core-platform read host, on the paths each derives from
+ * its own records. Neither runs an external diff or textconv program.
+ */
+describe('core.review.get equivalence, Electron main and the daemon (CAN-8939)', () => {
+  const workspace = 'review-equivalence';
+  const worktreeId = '0b6ad6b6-5d1e-4b8e-9d0f-5a1f0f4e2b11';
+  let gitHost: ReturnType<typeof createGitReadHost> | undefined;
+
+  afterEach(async () => {
+    await gitHost?.stop(new AbortController().signal);
+    gitHost = undefined;
+  });
+
+  function git(cwd: string, ...args: string[]): string {
+    return execFileSync('git', ['-C', cwd, ...args], {
+      encoding: 'utf8',
+      env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' },
+    });
+  }
+
+  /** The records both hosts read, and the checkout their paths name. */
+  function seed(options: { commit: boolean }): string {
+    const base = join(root, 'workspaces', workspace);
+    const checkout = join(base, 'worktrees', 'task');
+    mkdirSync(checkout, { recursive: true });
+    writeFileSync(
+      join(root, 'workspaces', 'index.json'),
+      JSON.stringify({
+        version: 1,
+        workspaces: [
+          {
+            id: workspace,
+            name: workspace,
+            type: 'single-repo',
+            color: '#fff',
+          },
+        ],
+      }),
+    );
+    writeFileSync(
+      join(base, 'workspace.json'),
+      JSON.stringify({
+        version: 1,
+        type: 'single-repo',
+        repoPath: checkout,
+        repos: [],
+      }),
+    );
+    writeFileSync(
+      join(base, 'worktrees.json'),
+      JSON.stringify({
+        version: 2,
+        worktrees: [
+          {
+            uuid: worktreeId,
+            displayName: 'task',
+            branchName: 'topic',
+            createdAt: 'now',
+            trackedBaseBranch: 'main',
+          },
+        ],
+      }),
+    );
+    registerWorkspaceTypes(new Map([[workspace, 'single-repo']]));
+    git(checkout, 'init', '--quiet', '-b', 'main');
+    git(checkout, 'config', 'user.email', 'golden@example.com');
+    git(checkout, 'config', 'user.name', 'Golden');
+    if (options.commit) {
+      writeFileSync(join(checkout, 'kept.txt'), 'kept\n');
+      writeFileSync(join(checkout, 'moved.txt'), 'moved\n');
+      writeFileSync(join(checkout, 'gone.txt'), 'gone\n');
+      git(checkout, 'add', '.');
+      git(checkout, 'commit', '--quiet', '-m', 'base');
+      git(checkout, 'switch', '--quiet', '-c', 'topic');
+    }
+    return checkout;
+  }
+
+  function writeState(content: string): void {
+    const path = getCodeReviewStateFilePath(workspace, worktreeId);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, content);
+  }
+
+  async function answers(): Promise<[unknown, unknown]> {
+    const params = { scope: { projectId: workspace, worktreeId } };
+    const inMain = await createCoreReviewAdapter().queries['core.review.get'](
+      params,
+      { signal: new AbortController().signal } as Parameters<
+        ReturnType<typeof createCoreReviewAdapter>['queries']['core.review.get']
+      >[1],
+    );
+    gitHost = createGitReadHost({
+      os: process.platform === 'linux' ? 'linux' : 'darwin',
+      environment: process.env,
+      probeDirectory: root,
+    });
+    const host = gitHost;
+    const hosts = createRecordedWorkerGitHosts({
+      dataRoot: realpathSync(root),
+      authorityId: 'local',
+      recordsTargetId: CANOPY_IN_PROCESS_WORKER_TARGET_ID,
+      os: process.platform,
+      arch: process.arch,
+      git: {
+        read: (read, cwd, invocation) =>
+          host.repository.readRepository({
+            read,
+            cwd,
+            signal: invocation.signal,
+            readSavedExecutablePath: () => Promise.resolve(''),
+            ...(invocation.environment && {
+              environment: invocation.environment,
+            }),
+          }),
+        selectExecutable: (request) =>
+          host.repository.selectExecutable({
+            ...request,
+            readSavedExecutablePath: () => Promise.resolve(''),
+          }),
+      },
+    });
+    const module = createCoreReviewReadModule(hosts.review);
+    const onDaemon: unknown = await module.handlers.queries['core.review.get'](
+      params,
+      {
+        signal: new AbortController().signal,
+        execution: daemonGitRequestExecution('repository-read'),
+      } as Parameters<(typeof module.handlers.queries)['core.review.get']>[1],
+    );
+    return [inMain, onDaemon];
+  }
+
+  it('reads the state file and the checkout both hosts name from their own records', () => {
+    seed({ commit: false });
+    const real = realpathSync(root);
+    expect(realpathSync(getWorktreeDir(workspace, worktreeId))).toBe(
+      join(real, 'workspaces', workspace, 'worktrees', 'task'),
+    );
+    expect(getCodeReviewStateFilePath(workspace, worktreeId)).toBe(
+      join(
+        root,
+        'workspaces',
+        workspace,
+        'worktree-data',
+        worktreeId,
+        'code-review.json',
+      ),
+    );
+  });
+
+  it.each<[string, (checkout: string) => void]>([
+    ['a clean worktree with no stored review', (): void => undefined],
+    [
+      'an armed review over modified, untracked, renamed, deleted and binary changes',
+      (checkout): void => {
+        writeFileSync(join(checkout, 'kept.txt'), 'changed\n');
+        writeFileSync(join(checkout, 'new.txt'), 'new\n');
+        git(checkout, 'mv', 'moved.txt', 'renamed.txt');
+        git(checkout, 'rm', '--quiet', 'gone.txt');
+        writeFileSync(join(checkout, 'blob.bin'), Buffer.from([0, 1, 2, 255]));
+        writeState(
+          JSON.stringify({
+            version: 1,
+            armed: true,
+            armedAt: '2026-12-01T00:00:00.000Z',
+            commentThreads: [],
+            diagrams: {},
+          }),
+        );
+      },
+    ],
+    [
+      'a stored thread this version cannot read',
+      (checkout): void => {
+        writeFileSync(join(checkout, 'kept.txt'), 'changed\n');
+        writeState(
+          JSON.stringify({
+            version: 1,
+            armed: false,
+            commentThreads: [{ unreadable: true }],
+            diagrams: {},
+          }),
+        );
+      },
+    ],
+    [
+      'a review file that is not JSON',
+      (): void => {
+        writeState('{ not json');
+      },
+    ],
+  ])('answers the same bytes for %s', async (_label, change) => {
+    change(seed({ commit: true }));
+    const [inMain, onDaemon] = await answers();
+    expect(JSON.stringify(onDaemon)).toBe(JSON.stringify(inMain));
+  });
+
+  it('answers the same bytes for a repository with no commit yet', async () => {
+    const checkout = seed({ commit: false });
+    writeFileSync(join(checkout, 'first.txt'), 'first\n');
+    const [inMain, onDaemon] = await answers();
+    expect(JSON.stringify(onDaemon)).toBe(JSON.stringify(inMain));
+  });
+
+  it('runs neither a configured external diff nor a textconv program on either host', async () => {
+    const checkout = seed({ commit: true });
+    const marker = join(root, 'ran');
+    const script = join(root, 'driver.sh');
+    writeFileSync(script, `#!/bin/sh\necho ran >> '${marker}'\ncat "$1"\n`, {
+      mode: 0o755,
+    });
+    git(checkout, 'config', 'diff.external', script);
+    git(checkout, 'config', 'diff.golden.textconv', script);
+    writeFileSync(join(checkout, '.gitattributes'), '*.txt diff=golden\n');
+    writeFileSync(join(checkout, 'kept.txt'), 'changed\n');
+    const [inMain, onDaemon] = await answers();
+    expect(JSON.stringify(onDaemon)).toBe(JSON.stringify(inMain));
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  describe('a blobless partial clone', () => {
+    /**
+     * An origin whose base commit's kept.txt differs from the topic's, and
+     * the worktree as a blobless clone of its topic: the review patch needs
+     * that one base blob, which the clone lacks until a lazy fetch.
+     */
+    function seedPartialClone(): string {
+      const origin = join(root, 'origin');
+      mkdirSync(origin);
+      git(origin, 'init', '--quiet', '-b', 'main');
+      git(origin, 'config', 'user.email', 'golden@example.com');
+      git(origin, 'config', 'user.name', 'Golden');
+      git(origin, 'config', 'uploadpack.allowFilter', 'true');
+      writeFileSync(join(origin, 'kept.txt'), 'base\n');
+      writeFileSync(join(origin, 'other.txt'), 'same\n');
+      git(origin, 'add', '.');
+      git(origin, 'commit', '--quiet', '-m', 'base');
+      git(origin, 'switch', '--quiet', '-c', 'topic');
+      writeFileSync(join(origin, 'kept.txt'), 'topic\n');
+      git(origin, 'commit', '--quiet', '-am', 'topic');
+      const checkout = seed({ commit: false });
+      rmSync(join(checkout, '.git'), { recursive: true });
+      git(
+        root,
+        'clone',
+        '--quiet',
+        '--filter=blob:none',
+        '--branch',
+        'topic',
+        `file://${origin}`,
+        checkout,
+      );
+      writeFileSync(join(checkout, 'kept.txt'), 'changed\n');
+      return checkout;
+    }
+
+    function missingObjects(checkout: string): number {
+      return git(checkout, 'rev-list', '--objects', '--missing=print', '--all')
+        .split('\n')
+        .filter((line) => line.startsWith('?')).length;
+    }
+
+    /** Each host's answer or typed refusal, so a refusal on one still runs the other. */
+    async function outcomes(between: () => void): Promise<[unknown, unknown]> {
+      const params = { scope: { projectId: workspace, worktreeId } };
+      const outcome = (answer: Promise<unknown>): Promise<unknown> =>
+        answer.then(
+          (result) => ({ result }),
+          (error: unknown) => ({
+            refusal:
+              error instanceof CanopyOperationError ? error.payload : error,
+          }),
+        );
+      const inMain = await outcome(
+        Promise.resolve(
+          createCoreReviewAdapter().queries['core.review.get'](params, {
+            signal: new AbortController().signal,
+          } as Parameters<
+            ReturnType<
+              typeof createCoreReviewAdapter
+            >['queries']['core.review.get']
+          >[1]),
+        ),
+      );
+      between();
+      gitHost = createGitReadHost({
+        os: process.platform === 'linux' ? 'linux' : 'darwin',
+        environment: process.env,
+        probeDirectory: root,
+      });
+      const host = gitHost;
+      const hosts = createRecordedWorkerGitHosts({
+        dataRoot: realpathSync(root),
+        authorityId: 'local',
+        recordsTargetId: CANOPY_IN_PROCESS_WORKER_TARGET_ID,
+        os: process.platform,
+        arch: process.arch,
+        git: {
+          read: (read, cwd, invocation) =>
+            host.repository.readRepository({
+              read,
+              cwd,
+              signal: invocation.signal,
+              readSavedExecutablePath: () => Promise.resolve(''),
+              ...(invocation.environment && {
+                environment: invocation.environment,
+              }),
+            }),
+          selectExecutable: (request) =>
+            host.repository.selectExecutable({
+              ...request,
+              readSavedExecutablePath: () => Promise.resolve(''),
+            }),
+        },
+      });
+      const module = createCoreReviewReadModule(hosts.review);
+      const onDaemon = await outcome(
+        Promise.resolve(
+          module.handlers.queries['core.review.get'](params, {
+            signal: new AbortController().signal,
+            execution: daemonGitRequestExecution('repository-read'),
+          } as Parameters<
+            (typeof module.handlers.queries)['core.review.get']
+          >[1]),
+        ),
+      );
+      return [inMain, onDaemon];
+    }
+
+    it('lazily fetches the missing base blob over file:// and answers the same bytes on both hosts', async () => {
+      const checkout = seedPartialClone();
+      expect(missingObjects(checkout)).toBe(1);
+      const [inMain, onDaemon] = await outcomes(() => undefined);
+      expect(inMain).toHaveProperty('result.fingerprint');
+      expect(JSON.stringify(onDaemon)).toBe(JSON.stringify(inMain));
+      expect(missingObjects(checkout)).toBe(0);
+    });
+
+    it('answers an unreachable promisor with the same typed refusal on both hosts, and no prompt or askpass runs', async () => {
+      const checkout = seedPartialClone();
+      const ran = join(root, 'askpass-ran');
+      const askpass = (name: string): string => {
+        const script = join(root, `${name}.sh`);
+        writeFileSync(
+          script,
+          `#!/bin/sh\necho ${name} >> '${ran}'\necho secret\n`,
+          { mode: 0o755 },
+        );
+        return script;
+      };
+      git(checkout, 'config', 'core.askPass', askpass('config'));
+      // The promisor answers 401 Basic, so a fetch asks for credentials.
+      let requests = 0;
+      const server = createServer((_request, response) => {
+        requests += 1;
+        response.writeHead(401, { 'WWW-Authenticate': 'Basic realm="golden"' });
+        response.end();
+      });
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      );
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      git(
+        checkout,
+        'remote',
+        'set-url',
+        'origin',
+        `http://127.0.0.1:${port}/repo.git`,
+      );
+      const globalConfig = join(root, 'empty-global-gitconfig');
+      writeFileSync(globalConfig, '');
+      const inherited = {
+        GIT_ASKPASS: askpass('git'),
+        SSH_ASKPASS: askpass('ssh'),
+        SSH_ASKPASS_REQUIRE: 'force',
+        GIT_CONFIG_GLOBAL: globalConfig,
+        GIT_CONFIG_NOSYSTEM: '1',
+      };
+      const saved = Object.fromEntries(
+        Object.keys(inherited).map((name) => [name, process.env[name]]),
+      );
+      Object.assign(process.env, inherited);
+      let inMainRequests = 0;
+      try {
+        const [inMain, onDaemon] = await outcomes(() => {
+          inMainRequests = requests;
+        });
+        expect(inMain).toMatchObject({
+          refusal: {
+            kind: 'unavailable',
+            retry: { kind: 'same_request' },
+          },
+        });
+        expect(JSON.stringify(onDaemon)).toBe(JSON.stringify(inMain));
+      } finally {
+        for (const [name, value] of Object.entries(saved)) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+      // Each host tried the promisor, and neither got past its 401.
+      expect(inMainRequests).toBeGreaterThan(0);
+      expect(requests).toBeGreaterThan(inMainRequests);
+      expect(existsSync(ran)).toBe(false);
+      expect(missingObjects(checkout)).toBe(1);
+    });
+  });
+});
+
+describe('review retirement under the daemon route (CAN-9909 8a-H SC-5a)', () => {
+  it('wipes a registered review scope through the daemon fence, then removes its registry row, on win32 too', async () => {
+    const { createChatScopeRoute } =
+      await import('../canopy-runtime/daemon-chat-scope-route');
+    const calls: [string, unknown][] = [];
+    const write = ((operation, params, attempt) => {
+      attempt.markReached();
+      attempt.markDispatched();
+      calls.push([operation, params]);
+      if (operation === 'core.chat.scope.deletion.begin')
+        return Promise.resolve({
+          fenceId: `fence-${calls.length}`,
+          expiresAt: 'x',
+        });
+      const { wipe } = params as { wipe?: boolean };
+      return Promise.resolve({
+        outcome: 'applied',
+        removedChatIds: wipe ? ['chat-1'] : [],
+      });
+    }) as DaemonChatScopeWrite;
+    const routed = new chatService.ChatStateService({
+      repository: fixture.repository,
+      scopeRoute: createChatScopeRoute({
+        route: () => 'daemon',
+        platform: () => 'win32',
+        daemon: write,
+        workspaceType: () => null,
+      }),
+      revokeScopeSecrets: (): Promise<void> => Promise.resolve(),
+    });
+    jest.spyOn(chatService, 'getChatStateService').mockReturnValue(routed);
+    const current = buildCodeReviewScopeKey(owner.projectId, owner.worktreeId);
+    await registerCodeReviewTarget(current, owner);
+    expect(
+      await removeCodeReviewChatsForWorktree(owner.projectId, owner.worktreeId),
+    ).toEqual([]);
+    expect(await listCodeReviewTargets()).toEqual({});
+    const reviewScope = {
+      projectId: CODE_REVIEW_CHAT_PROJECT_ID,
+      worktreeId: current,
+    };
+    // The outer lifecycle fence, then deleteScope's own service and storage
+    // fences, the wipe, and every fence ended.
+    expect(calls.map(([name]) => name)).toEqual([
+      'core.chat.scope.deletion.begin',
+      'core.chat.scope.deletion.begin',
+      'core.chat.scope.deletion.begin',
+      'core.chat.scope.deletion.complete',
+      'core.chat.scope.deletion.complete',
+      'core.chat.scope.deletion.complete',
+    ]);
+    expect(calls[2]).toEqual([
+      'core.chat.scope.deletion.begin',
+      expect.objectContaining({ scope: reviewScope, fence: 'storage' }),
+    ]);
+    expect(calls[3]).toEqual([
+      'core.chat.scope.deletion.complete',
+      expect.objectContaining({ wipe: true }),
+    ]);
+    routed.disposeTurnHandoff();
+  });
 });

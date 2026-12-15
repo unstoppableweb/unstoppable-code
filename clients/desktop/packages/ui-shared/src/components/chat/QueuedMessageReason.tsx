@@ -1,7 +1,10 @@
 import { memo, type JSX, type ReactNode } from 'react';
 import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
 import { Stack } from '../../primitives/Stack';
-import type { QueuedMessageWaitingReason } from '@canopy/protocol/remote-control/shell';
+import type {
+  QueuedMessageSteerRefusal,
+  QueuedMessageWaitingReason,
+} from '@canopy/protocol/remote-control/shell';
 import { Tooltip } from '../../primitives/Tooltip';
 import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
@@ -20,6 +23,22 @@ export const QUEUED_MESSAGE_WAITING_REASON_COPY: Readonly<
     'Sends after the current reply so your new settings can apply.',
   remote_held:
     'Sent from a paired computer before a restart. Send it from here, or delete it.',
+};
+
+/**
+ * Why a typed steer went back to the queue, one fixed phrase per code: never
+ * provider text or the message itself (CAN-9857).
+ */
+const QUEUED_MESSAGE_STEER_REFUSAL_COPY: Readonly<
+  Record<QueuedMessageSteerRefusal, string>
+> = {
+  'steering-unavailable': 'this session doesn’t take messages mid-reply',
+  'session-not-steerable': 'this session stopped taking messages mid-reply',
+  'not-steerable': 'this reply stopped taking new messages',
+  'compact-turn': 'the agent is compacting the conversation',
+  'review-turn': 'the agent is running a review',
+  'delivery-backlog': 'too many messages are waiting to be delivered',
+  'handoff-interrupted': 'the send was interrupted before the agent got it',
 };
 
 /**
@@ -66,10 +85,14 @@ export function queuedMessageWaitingReasonCopy(
   waitingReason: QueuedMessageWaitingReason,
   senderLabel?: string,
   heldOn?: QueuedMessageHeldOn,
+  steerRefusal?: QueuedMessageSteerRefusal,
 ): string {
-  return waitingReason === 'remote_held'
-    ? `Sent from ${senderLabel ?? 'a paired computer'} before a restart. ${queuedMessageHeldAction(heldOn)}`
-    : QUEUED_MESSAGE_WAITING_REASON_COPY[waitingReason];
+  if (waitingReason === 'remote_held')
+    return `Sent from ${senderLabel ?? 'a paired computer'} before a restart. ${queuedMessageHeldAction(heldOn)}`;
+  // A refused steer waits for this reply to end (CAN-9857).
+  if (waitingReason === 'steer_unavailable' && steerRefusal)
+    return `Couldn’t steer: ${QUEUED_MESSAGE_STEER_REFUSAL_COPY[steerRefusal]}. Sends after this reply.`;
+  return QUEUED_MESSAGE_WAITING_REASON_COPY[waitingReason];
 }
 
 export type QueuedMessageReasonProps = {
@@ -88,6 +111,8 @@ export type QueuedMessageReasonProps = {
       readonly senderLabel?: string;
       /** The viewer controls the computer holding the row. */
       readonly heldOn?: QueuedMessageHeldOn;
+      /** Why a typed steer was refused, with `steer_unavailable` (CAN-9857). */
+      readonly steerRefusal?: QueuedMessageSteerRefusal;
       /** Compact queue rows keep the full explanation in their tooltip. */
       readonly layout?: 'stack' | 'inline';
       readonly reason?: never;
@@ -111,6 +136,7 @@ export const QueuedMessageReason = memo(function QueuedMessageReason(
       props.waitingReason,
       props.senderLabel,
       props.heldOn,
+      props.steerRefusal,
     );
     if (props.waitingReason === 'remote_held') {
       // Computer names can identify people, so session replay never records
@@ -164,7 +190,7 @@ export const QueuedMessageReason = memo(function QueuedMessageReason(
     }
     if (props.layout === 'inline') {
       return (
-        <Tooltip label={text} allowShrink>
+        <Tooltip whenClipped label={text} allowShrink>
           <span
             className={`min-w-0 truncate ${CHAT_META_TEXT_CLASS}`}
             data-testid="queued-message-waiting-reason"
@@ -196,6 +222,7 @@ export function QueuedMessageContent({
   waitingReason,
   senderLabel,
   heldOn,
+  steerRefusal,
   children,
 }: {
   readonly label?: ReactNode;
@@ -207,6 +234,8 @@ export function QueuedMessageContent({
   readonly senderLabel?: string;
   /** The viewer controls the computer holding the row (CAN-7947). */
   readonly heldOn?: QueuedMessageHeldOn;
+  /** Why a typed steer was refused (CAN-9857). */
+  readonly steerRefusal?: QueuedMessageSteerRefusal;
   readonly children?: ReactNode;
 }): JSX.Element {
   return (
@@ -224,6 +253,7 @@ export function QueuedMessageContent({
               waitingReason={waitingReason}
               {...(senderLabel ? { senderLabel } : {})}
               {...(heldOn ? { heldOn } : {})}
+              {...(steerRefusal ? { steerRefusal } : {})}
               spacing="parent"
             />
           ) : null}

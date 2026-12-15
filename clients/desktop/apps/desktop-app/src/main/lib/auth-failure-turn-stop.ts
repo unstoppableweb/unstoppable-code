@@ -294,20 +294,6 @@ if (typeof __CANOPY_E2E__ !== 'undefined' && __CANOPY_E2E__) {
   });
 }
 
-/** Read the stopped turn recorded for a chat, if it is still resumable. */
-export function readPendingAuthResume(
-  target: AuthFailureChatTarget,
-  now: number = Date.now(),
-): PendingAuthResume | null {
-  const entry = pendingByChat.get(chatKey(target));
-  if (!entry) return null;
-  if (now - entry.recordedAt > PENDING_AUTH_RESUME_TTL_MS) {
-    pendingByChat.delete(chatKey(target));
-    return null;
-  }
-  return entry;
-}
-
 /** Forget the stopped turn recorded for a chat. */
 export function clearPendingAuthResume(target: AuthFailureChatTarget): void {
   pendingByChat.delete(chatKey(target));

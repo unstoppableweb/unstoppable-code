@@ -5,10 +5,12 @@ import {
   CorePullRequestCreateParamsSchema,
   CorePullRequestPatchSchema,
   GITHUB_INTEGRATION_ID,
+  type CanopyCallerDescriptor,
   type CorePullRequest,
   type CorePullRequestCreateParams,
+  type CorePullRequestPatch,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   mintPullRequestId,
   mintRepositoryId,
@@ -23,13 +25,24 @@ import {
 } from '../github/projection-capture';
 import { getRemoteUrl, resolveRefSha } from '../lib/git';
 import {
+  closePrForRepo,
   createPrForRepo,
   mergePrForRepo,
   type MergePrForRepoResult,
   parseGitHubRemote,
+  postPrCommentForRepo,
   updatePrBaseBranchForRepo,
 } from '../lib/github-pr';
 import { isMultiRepoWorkspace } from '../lib/workspace-registry';
+import { readPullRequestsOnDaemon } from '../lib/daemon-pull-request-route';
+import {
+  isDaemonPullRequestOutage,
+  preflightPullRequestLifecycleWrite,
+  routePullRequestBaseUpdate,
+  routePullRequestCreate,
+  routePullRequestMerge,
+  writeUnavailable,
+} from '../lib/daemon-pull-request-write-route';
 import {
   desktopCorePullRequestHost,
   type CorePullRequestDispatcher,
@@ -121,11 +134,12 @@ function refusedCaller(error: unknown): boolean {
  * names the GitHub repository the record's `origin` names; `null` otherwise
  * (no record, an unreadable record, a read-only workspace, another remote).
  */
-async function recordedCheckout(
-  projectId: string,
-  repoId: string | undefined,
-  repoPath: string,
-): Promise<RecordedCheckout | null> {
+async function recordedCheckout(input: {
+  readonly projectId: string;
+  readonly repoId?: string | undefined;
+  readonly repoPath: string;
+}): Promise<RecordedCheckout | null> {
+  const { projectId, repoId, repoPath } = input;
   const member =
     isMultiRepoWorkspace(projectId) &&
     repoId !== undefined &&
@@ -148,6 +162,72 @@ async function recordedCheckout(
     return null;
   return { repository, repositoryId, github: recorded };
 }
+
+function prIdOf(
+  binding: RecordedCheckout | null,
+  number: number,
+): string | null {
+  return (
+    binding &&
+    mintPullRequestId({
+      repository: binding.repository,
+      github: binding.github,
+      number,
+    })
+  );
+}
+
+function readPullRequest(
+  dispatcher: CorePullRequestDispatcher,
+  caller: CanopyCallerDescriptor,
+  pullRequestId: string,
+): Promise<CorePullRequest> {
+  return dispatcher.query(
+    'core.pullRequest.get',
+    { pullRequestId, refresh: true },
+    { caller: withGrant(caller, CORE_PULL_REQUEST_GRANTS.read) },
+  );
+}
+
+function rethrowCreateHeadChanged(error: unknown): void {
+  if (
+    hasCode(
+      error,
+      'core.pullRequest.create.headMissing',
+      'core.pullRequest.create.headMismatch',
+    )
+  )
+    throw new Error(STATE_CHANGED);
+}
+
+function handleMergeError(
+  error: unknown,
+  direct: () => Promise<MergePrForRepoResult>,
+): Promise<MergePrForRepoResult> | null {
+  if (refusedCaller(error)) throw hostError(error);
+  if (hasCode(error, 'core.pullRequest.merge.headMismatch'))
+    throw new Error(
+      'Cannot retry the pull request merge because the PR head commit changed.',
+    );
+  if (
+    hasCode(
+      error,
+      'core.pullRequest.merge.revisionConflict',
+      'core.pullRequest.repositoryUnavailable',
+    )
+  )
+    throw new Error(STATE_CHANGED);
+  // Typed, before any merge was sent: the legacy enqueue (CAN-5886).
+  if (hasCode(error, 'core.pullRequest.merge.mergeQueueRequired'))
+    return direct();
+  return null;
+}
+
+/**
+ * Closing comments already posted on a PR whose subsequent daemon close was
+ * refused by a pre-send outage, so a Split PR resume skips reposting (CAN-9913).
+ */
+const postedCloseComments = new Set<string>();
 
 /** The commit `origin`'s remote-tracking branch names, after the push or fetch. */
 async function originHead(
@@ -173,6 +253,65 @@ function capturedCreate(
   };
 }
 
+/*
+ * A window's create or base update on the daemon (CAN-9827). Each answers
+ * null only when the route sent nothing, so the in-process projection below
+ * it runs; otherwise it returns the daemon's answer or throws, and the
+ * function that called it returns or throws with it, never reaching a direct
+ * write or the in-process dispatch. Nothing here reads a projection capture.
+ * Merge is not routed.
+ */
+
+async function routedCreate(
+  caller: CanopyCallerDescriptor,
+  params: CorePullRequestCreateParams,
+): Promise<PullRequestCreateStepResult | null> {
+  let answer: CorePullRequest | null;
+  try {
+    answer = await routePullRequestCreate(caller, params);
+  } catch (error) {
+    rethrowCreateHeadChanged(error);
+    // A base GitHub refused keeps its message, which the flow's base
+    // fallback reads; nothing was created.
+    throw error;
+  }
+  if (answer === null) return null;
+  // The daemon says created only when it sent the create; otherwise it
+  // adopted the head branch's open pull request, as created: false says.
+  return {
+    prNumber: answer.number,
+    prUrl: answer.url,
+    created: answer.created === true,
+  };
+}
+
+async function routedBaseUpdate(
+  caller: CanopyCallerDescriptor,
+  pullRequestId: string,
+  expectedRevision: number,
+  patch: CorePullRequestPatch,
+): Promise<{ prUrl: string } | null> {
+  let answer: CorePullRequest | null;
+  try {
+    answer = await routePullRequestBaseUpdate(caller, {
+      pullRequestId,
+      expectedRevision,
+      patch,
+    });
+  } catch (error) {
+    if (
+      hasCode(
+        error,
+        'core.pullRequest.update.revisionConflict',
+        'core.pullRequest.repositoryUnavailable',
+      )
+    )
+      throw new Error(STATE_CHANGED);
+    throw error;
+  }
+  return answer === null ? null : { prUrl: answer.url };
+}
+
 /**
  * The create step for `github:create-pr`: `core.pullRequest.create` with the
  * pushed head as `expectedHeadSha`. It returns what GitHub created or
@@ -185,11 +324,7 @@ export function dispatchedPullRequestCreate(
   resolveCaller: LazyCaller,
 ): PullRequestCreateStep {
   return async (input) => {
-    const binding = await recordedCheckout(
-      input.projectId,
-      input.repoId,
-      input.repoPath,
-    );
+    const binding = await recordedCheckout(input);
     const expectedHeadSha =
       binding === null
         ? null
@@ -212,6 +347,8 @@ export function dispatchedPullRequestCreate(
       !CorePullRequestCreateParamsSchema.safeParse(params).success
     )
       return createPullRequestDirectly(input, binding?.github);
+    const routed = await routedCreate(resolveCaller(), params);
+    if (routed !== null) return routed;
     const caller = withGrant(
       resolveCaller(),
       CORE_PULL_REQUEST_GRANTS.lifecycleWrite,
@@ -226,14 +363,7 @@ export function dispatchedPullRequestCreate(
       );
     } catch (error) {
       if (capture.written) return capturedCreate(capture.written);
-      if (
-        hasCode(
-          error,
-          'core.pullRequest.create.headMissing',
-          'core.pullRequest.create.headMismatch',
-        )
-      )
-        throw new Error(STATE_CHANGED);
+      rethrowCreateHeadChanged(error);
       // The record changed after the binding was read; nothing was sent.
       if (
         !capture.mutationSent &&
@@ -272,11 +402,7 @@ export async function updatePullRequestBaseForIpc(
 ): Promise<{ prUrl: string }> {
   // First, so an untracked sender is refused on the direct path too.
   const caller = resolveCaller();
-  const binding = await recordedCheckout(
-    input.projectId,
-    input.repoId,
-    input.repoPath,
-  );
+  const binding = await recordedCheckout(input);
   const direct = (): Promise<{ prUrl: string }> =>
     updatePrBaseBranchForRepo(
       input.repoPath,
@@ -284,14 +410,7 @@ export async function updatePullRequestBaseForIpc(
       input.newBaseBranch,
       binding?.github,
     );
-  const pullRequestId =
-    binding === null
-      ? null
-      : mintPullRequestId({
-          repository: binding.repository,
-          github: binding.github,
-          number: input.prNumber,
-        });
+  const pullRequestId = prIdOf(binding, input.prNumber);
   const patch = {
     title: null,
     body: null,
@@ -305,15 +424,19 @@ export async function updatePullRequestBaseForIpc(
     return direct();
   let current: CorePullRequest;
   try {
-    current = await dispatcher.query(
-      'core.pullRequest.get',
-      { pullRequestId, refresh: true },
-      { caller: withGrant(caller, CORE_PULL_REQUEST_GRANTS.read) },
-    );
+    current = await readPullRequest(dispatcher, caller, pullRequestId);
   } catch (error) {
     if (refusedCaller(error)) throw error;
+    if (isDaemonPullRequestOutage(error)) throw writeUnavailable();
     return direct();
   }
+  const routed = await routedBaseUpdate(
+    caller,
+    pullRequestId,
+    current.revision,
+    patch,
+  );
+  if (routed !== null) return routed;
   const capture: PullRequestWriteCapture = { kind: 'write' };
   try {
     await runInGitHubProjection(capture, () =>
@@ -359,6 +482,74 @@ function mergePullRequestDirectly(
 }
 
 /**
+ * A window's merge on the daemon (CAN-9912), or null when nothing was sent and
+ * the in-process projection below runs. The revision is read on the daemon
+ * itself, with no in-process read: a daemon that cannot read the pull request
+ * (no credential in its vault, unreachable, any refusal) is sent nothing. A
+ * pull request the core's precondition would refuse (draft, closed, unknown
+ * mergeability, review or checks pending) keeps the in-process path and its
+ * legacy writer, as today. The daemon picks the repository's preferred
+ * strategy itself, and its answer carries neither method nor merge commit.
+ */
+async function routedMerge(
+  caller: CanopyCallerDescriptor,
+  pullRequestId: string,
+  input: PullRequestMergeStepInput,
+  direct: () => Promise<MergePrForRepoResult>,
+): Promise<MergePrForRepoResult | null> {
+  let wasMerged = false;
+  let answer: CorePullRequest | null;
+  try {
+    answer = await routePullRequestMerge(caller, async () => {
+      let current: CorePullRequest;
+      try {
+        current = await readPullRequestsOnDaemon((session) =>
+          session.query('core.pullRequest.get', {
+            pullRequestId,
+            refresh: true,
+            // A read-only gh sign-in cannot authorize the subsequent merge.
+            forMerge: true,
+          }),
+        );
+      } catch {
+        return null;
+      }
+      wasMerged = current.state === 'merged';
+      const ready =
+        current.state === 'open' &&
+        !current.draft &&
+        current.mergeable === 'mergeable' &&
+        current.reviewDecision !== 'changes_requested' &&
+        current.reviewDecision !== 'review_required' &&
+        current.checks.every(
+          (check) =>
+            check.status === 'completed' &&
+            (check.conclusion === 'success' ||
+              check.conclusion === 'neutral' ||
+              check.conclusion === 'skipped'),
+        );
+      if (!wasMerged && !ready) return null;
+      return {
+        pullRequestId,
+        expectedRevision: current.revision,
+        expectedHeadSha: input.expectedHeadSha,
+      };
+    });
+  } catch (error) {
+    const handled = handleMergeError(error, direct);
+    if (handled) return handled;
+    throw hostError(error);
+  }
+  if (answer === null) return null;
+  return {
+    outcome: 'merged',
+    newlyMerged: !wasMerged,
+    mergeMethod: 'merge',
+    mergeCommitSha: null,
+  };
+}
+
+/**
  * The IPC payload has neither revision nor strategy. Read both in the host's
  * projection context; a pre-send contract gap retains legacy behavior (CAN-5886).
  * Once the writer starts it is never invoked again by this projection.
@@ -369,28 +560,20 @@ export function dispatchedPullRequestMerge(
 ): PullRequestMergeStep {
   return async (input) => {
     const caller = resolveCaller();
-    const binding = await recordedCheckout(
-      input.projectId,
-      input.repoId,
-      input.repoPath,
-    );
-    const pullRequestId =
-      binding === null
-        ? null
-        : mintPullRequestId({
-            repository: binding.repository,
-            github: binding.github,
-            number: input.prNumber,
-          });
-    if (pullRequestId === null)
-      return mergePullRequestDirectly(input, binding?.github);
+    const binding = await recordedCheckout(input);
+    const pullRequestId = prIdOf(binding, input.prNumber);
+    const direct = (): Promise<MergePrForRepoResult> =>
+      mergePullRequestDirectly(input, binding?.github);
+    if (pullRequestId === null) return direct();
+    const routed = await routedMerge(caller, pullRequestId, input, direct);
+    if (routed !== null) return routed;
     const capture: PullRequestMergeCapture = { kind: 'merge' };
     try {
       await runInGitHubProjection(capture, async () => {
-        const current = await dispatcher.query(
-          'core.pullRequest.get',
-          { pullRequestId, refresh: true },
-          { caller: withGrant(caller, CORE_PULL_REQUEST_GRANTS.read) },
+        const current = await readPullRequest(
+          dispatcher,
+          caller,
+          pullRequestId,
         );
         if (capture.policy === undefined)
           throw new Error('Merge policy projection was not captured.');
@@ -410,25 +593,10 @@ export function dispatchedPullRequestMerge(
       });
     } catch (error) {
       if (capture.result) return capture.result;
-      if (refusedCaller(error)) throw hostError(error);
-      if (hasCode(error, 'core.pullRequest.merge.headMismatch'))
-        throw new Error(
-          'Cannot retry the pull request merge because the PR head commit changed.',
-        );
-      if (
-        hasCode(
-          error,
-          'core.pullRequest.merge.revisionConflict',
-          'core.pullRequest.repositoryUnavailable',
-        )
-      )
-        throw new Error(STATE_CHANGED);
-      // A typed queue-required refusal proves no direct merge landed, even
-      // when a ruleset changed after preflight. Legacy enqueue stays CAN-5886.
-      if (hasCode(error, 'core.pullRequest.merge.mergeQueueRequired'))
-        return mergePullRequestDirectly(input, binding?.github);
+      const handled = handleMergeError(error, direct);
+      if (handled) return handled;
       if (capture.mutationSent) throw hostError(error);
-      return mergePullRequestDirectly(input, binding?.github);
+      return direct();
     }
     if (capture.result) return capture.result;
     // A canonical already-merged replay does not run the writer again.
@@ -439,4 +607,170 @@ export function dispatchedPullRequestMerge(
       mergeCommitSha: null,
     };
   };
+}
+
+export interface PullRequestCloseInput {
+  readonly projectId: string;
+  /** The requested member repository, or `undefined` for the root. */
+  readonly repoId?: string | undefined;
+  readonly repoPath: string;
+  readonly prNumber: number;
+  readonly comment?: string | undefined;
+}
+
+/**
+ * Closes a pull request for an IPC-initiated workflow (such as the PR
+ * splitter) through `core.pullRequest.close`, which routes window callers to
+ * `core-daemon` via `routePullRequestLifecycleWritesToDaemon` on every
+ * platform `DAEMON_PULL_REQUEST_WRITE_PLATFORMS` selects (macOS, Linux and
+ * Windows).
+ *
+ * Reads `core.pullRequest.get` (`refresh: true`) before any mutation: if the
+ * PR is already closed (for example on split resume after a prior close
+ * succeeded before map persistence), returns without reposting the closing
+ * comment or issuing a redundant close. Otherwise posts the optional closing
+ * comment first (no daemon comment operation exists yet), refreshes
+ * `expectedRevision`, and dispatches `core.pullRequest.close`. On a
+ * pre-mutation `revisionConflict` (for example GitHub updating `updatedAt`
+ * right after the comment), refreshes and retries `core.pullRequest.close`
+ * once with a fresh idempotency key.
+ *
+ * Unrepresentable checkouts and pre-send `core.pullRequest.get` gaps retain
+ * the direct `closePrForRepo` fallback without duplicating an already-posted
+ * comment. Once `core.pullRequest.close` is dispatched, it never falls back to
+ * `closePrForRepo` (pre-send daemon refusals already fall back inside
+ * `routePullRequestLifecycleWritesToDaemon`).
+ */
+export async function closePullRequestForIpc(
+  dispatcher: CorePullRequestDispatcher,
+  resolveCaller: LazyCaller,
+  input: PullRequestCloseInput,
+): Promise<void> {
+  // First, so an untracked sender neither comments nor closes.
+  const caller = resolveCaller();
+  const binding = await recordedCheckout(input);
+  const pullRequestId = prIdOf(binding, input.prNumber);
+  const closeDirect = (comment?: string): Promise<void> =>
+    closePrForRepo(input.repoPath, input.prNumber, comment, binding?.github);
+  if (binding === null || pullRequestId === null) {
+    await closeDirect(input.comment);
+    return;
+  }
+
+  const readCurrent = (): Promise<CorePullRequest> =>
+    readPullRequest(dispatcher, caller, pullRequestId);
+
+  let current: CorePullRequest;
+  try {
+    current = await readCurrent();
+  } catch (error) {
+    if (refusedCaller(error)) throw error;
+    if (isDaemonPullRequestOutage(error)) throw writeUnavailable();
+    await closeDirect(input.comment);
+    return;
+  }
+
+  const commentKey = input.comment ? `${pullRequestId}\0${input.comment}` : '';
+  const clearComment = (): void => {
+    if (commentKey) postedCloseComments.delete(commentKey);
+  };
+  // Idempotent on resume when a prior run already closed the PR before map write.
+  if (current.state === 'closed') {
+    clearComment();
+    return;
+  }
+
+  let expectedRevision = current.revision;
+  if (input.comment && !postedCloseComments.has(commentKey)) {
+    // Refuse a daemon outage before posting the closing comment (CAN-9913).
+    await preflightPullRequestLifecycleWrite(caller);
+    await postPrCommentForRepo(
+      input.repoPath,
+      input.prNumber,
+      input.comment,
+      binding.github,
+    );
+    if (postedCloseComments.size >= 64) postedCloseComments.clear();
+    postedCloseComments.add(commentKey);
+    try {
+      expectedRevision = (await readCurrent()).revision;
+    } catch (error) {
+      if (isDaemonPullRequestOutage(error)) throw writeUnavailable();
+      clearComment();
+      if (refusedCaller(error)) throw error;
+      await closeDirect();
+      return;
+    }
+  }
+
+  const dispatchClose = (revision: number): Promise<CorePullRequest> =>
+    dispatcher.instruction(
+      'core.pullRequest.close',
+      { pullRequestId, expectedRevision: revision },
+      {
+        caller: withGrant(caller, CORE_PULL_REQUEST_GRANTS.lifecycleWrite),
+        metadata: { idempotencyKey: randomUUID() },
+      },
+    );
+
+  try {
+    await dispatchClose(expectedRevision);
+    clearComment();
+  } catch (error) {
+    if (hasCode(error, 'core.pullRequest.close.revisionConflict')) {
+      // No close PATCH was sent; GitHub's updatedAt may have just ticked
+      // after the closing comment. Refresh once and retry through core.
+      let refreshed: CorePullRequest;
+      try {
+        refreshed = await readCurrent();
+      } catch (readError) {
+        if (isDaemonPullRequestOutage(readError)) throw writeUnavailable();
+        clearComment();
+        if (refusedCaller(readError)) throw readError;
+        if (hasCode(readError, 'core.pullRequest.repositoryUnavailable'))
+          throw new Error(STATE_CHANGED);
+        throw readError;
+      }
+      if (refreshed.state === 'closed') {
+        clearComment();
+        return;
+      }
+      try {
+        await dispatchClose(refreshed.revision);
+        clearComment();
+        return;
+      } catch (retryError) {
+        if (!isDaemonPullRequestOutage(retryError)) clearComment();
+        if (
+          hasCode(
+            retryError,
+            'core.pullRequest.close.revisionConflict',
+            'core.pullRequest.repositoryUnavailable',
+          )
+        )
+          throw new Error(STATE_CHANGED);
+        throw retryError;
+      }
+    }
+    if (!isDaemonPullRequestOutage(error)) clearComment();
+    if (hasCode(error, 'core.pullRequest.repositoryUnavailable'))
+      throw new Error(STATE_CHANGED);
+    throw error;
+  }
+}
+
+/** The close step for the PR splitter, routed through `core.pullRequest.close`. */
+export function dispatchedPullRequestClose(
+  dispatcher: CorePullRequestDispatcher,
+  resolveCaller: LazyCaller,
+  projectId: string,
+): (repoPath: string, prNumber: number, comment?: string) => Promise<void> {
+  return (repoPath, prNumber, comment) =>
+    closePullRequestForIpc(dispatcher, resolveCaller, {
+      projectId,
+      repoId: undefined,
+      repoPath,
+      prNumber,
+      comment,
+    });
 }

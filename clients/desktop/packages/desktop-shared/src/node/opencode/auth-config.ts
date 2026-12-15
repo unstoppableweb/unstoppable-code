@@ -1,5 +1,5 @@
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import { allowlistedErrnoOrOther } from '@canopy/core-runtime';
+import { allowlistedErrnoOrOther } from '@canopy/core-runtime/runtime/errors';
 import { open, stat } from 'node:fs/promises';
 import { homedir, userInfo } from 'node:os';
 import { join, resolve } from 'node:path';

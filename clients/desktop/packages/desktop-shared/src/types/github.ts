@@ -1492,6 +1492,50 @@ export interface MergePrProgressEvent {
 }
 
 // ---------------------------------------------------------------------------
+// PR lifecycle and metadata writes (CAN-9912)
+// ---------------------------------------------------------------------------
+
+export interface ClosePrRequest {
+  projectId: string;
+  pullRequestId: string;
+  expectedRevision: number;
+}
+
+export interface ClosePrResponse {
+  pullRequestId: string;
+}
+
+export interface ReopenPrRequest {
+  projectId: string;
+  pullRequestId: string;
+  expectedRevision: number;
+}
+
+export interface ReopenPrResponse {
+  pullRequestId: string;
+}
+
+export interface ReplacePrLabelsRequest {
+  projectId: string;
+  pullRequestId: string;
+  labels: readonly string[];
+}
+
+export interface ReplacePrLabelsResponse {
+  pullRequestId: string;
+}
+
+export interface RequestPrReviewersRequest {
+  projectId: string;
+  pullRequestId: string;
+  reviewers: readonly string[];
+}
+
+export interface RequestPrReviewersResponse {
+  pullRequestId: string;
+}
+
+// ---------------------------------------------------------------------------
 // Merge conflict resolution chat
 // ---------------------------------------------------------------------------
 
@@ -1713,4 +1757,12 @@ export interface GitHubApi {
   getMergeQueue(
     request: GitHubMergeQueueRequest,
   ): Promise<GitHubMergeQueueResponse>;
+  closePr(req: ClosePrRequest): Promise<ClosePrResponse>;
+  reopenPr(req: ReopenPrRequest): Promise<ReopenPrResponse>;
+  replacePrLabels(
+    req: ReplacePrLabelsRequest,
+  ): Promise<ReplacePrLabelsResponse>;
+  requestPrReviewers(
+    req: RequestPrReviewersRequest,
+  ): Promise<RequestPrReviewersResponse>;
 }

@@ -268,4 +268,22 @@ export interface GitHubRequestHandle {
     ref: GitHubPullRequestRef,
     input: GitHubPullRequestUpdateInput,
   ): Promise<GitHubPullRequestLocator>;
+  /** Closes the pull request and discards the host's cached projection. */
+  closePullRequest(
+    ref: GitHubPullRequestRef,
+  ): Promise<GitHubPullRequestLocator>;
+  /** Reopens the pull request and discards the host's cached projection. */
+  reopenPullRequest(
+    ref: GitHubPullRequestRef,
+  ): Promise<GitHubPullRequestLocator>;
+  /** Replaces the full label set and discards the host's cached projection. */
+  replacePullRequestLabels(
+    ref: GitHubPullRequestRef,
+    labels: readonly string[],
+  ): Promise<void>;
+  /** Requests reviewers and discards the host's cached projection. */
+  requestPullRequestReviewers(
+    ref: GitHubPullRequestRef,
+    reviewers: readonly string[],
+  ): Promise<void>;
 }

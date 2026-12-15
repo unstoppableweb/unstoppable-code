@@ -6,7 +6,7 @@ import {
   type PersistedChatTab,
 } from '@canopy/desktop-shared/types';
 import { isTabWithinRestoreWindow } from './chat-archives';
-import { resolveClaudeCodeSessionTranscriptPath } from './claude-project-paths';
+import { resolveClaudeCodeSessionTranscriptPath } from '@canopy/execution-engine/node/claude/claude-project-paths';
 import {
   findCodexRolloutFiles,
   resolveCodexHomeForTab,

@@ -17,6 +17,8 @@ import {
   CANOPY_JSON_RPC_PROTOCOL_ERROR_CODES,
   CORE_ERROR_REFERENCE_CAPABILITY,
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
+  CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL,
+  WORKER_GIT_BRANCH_LIST_CANCEL,
   CoreRuntimeHealthGetResultSchema,
   CoreRuntimeInitializeParamsSchema,
   CoreRuntimeManifestGetResultSchema,
@@ -35,9 +37,11 @@ import {
 import type { RuntimeOperation } from '../../kernel/operation-registry';
 import {
   CanopyOperationError,
+  DAEMON_LEASE_REQUIRED_MESSAGE,
   canopyDeadlineExceededError,
   canopyInternalError,
   canopyInvalidArgumentError,
+  canopyNotAdmittedError,
   canopyPermissionDeniedError,
 } from '../../runtime/errors';
 import { hostExecutionOption } from '../../runtime/host-execution';
@@ -46,6 +50,7 @@ import type { CanopyDispatcher } from '../../runtime/types';
 import type {
   PlatformByteStream,
   PlatformEndpointListener,
+  PlatformPipePeer,
 } from '../../platform/platform-services';
 import {
   CANOPY_SYSTEM_CLOCK,
@@ -61,7 +66,10 @@ import {
   type CanopyObligationRegistry,
 } from './leases';
 import type { CanopyOwnerProofVerifier } from './owner-proof';
-import type { CanopyOwnerHandover } from './owner-handover';
+import type {
+  CanopyOwnerClaimPeer,
+  CanopyOwnerHandover,
+} from './owner-handover';
 import { createCanopyLeaseRegistrations } from './registrations';
 import {
   CANOPY_DEFAULT_MAX_CHANNELS_PER_LEASE,
@@ -90,8 +98,35 @@ type LeaseOperation = (typeof LEASE_OPERATIONS)[number];
  * W5 events and under a split worker (CAN-8067).
  */
 const UNSUBSCRIBE = 'core.events.unsubscribe';
+/**
+ * CAN-10106: requests that keep or end a connection's own lease and streams
+ * stay served when ordinary requests fill the in-flight limit, within a
+ * small headroom: open streams hold their slots, so a socket at the limit
+ * would otherwise lose its lease to a refused renew.
+ */
+const LIMIT_EXEMPT_METHODS: ReadonlySet<string> = new Set([
+  'core.client.lease.acquire',
+  'core.client.lease.renew',
+  'core.client.lease.release',
+  UNSUBSCRIBE,
+  'core.events.ack',
+]);
+const LIMIT_EXEMPT_HEADROOM = 16;
 // Platform streams accept bounded writes; larger frames are written in slices.
 const MAX_STREAM_WRITE_BYTES = 64 * 1024;
+
+/**
+ * Queries that take a connection-local cancel notification, by operation
+ * (CAN-9912 branch list, CAN-9199 transcript search). Each request gets its
+ * own abort joined into its handler's signal.
+ */
+const CANCELLABLE_QUERIES: ReadonlyMap<string, string> = new Map([
+  ['worker.git.branch.list', WORKER_GIT_BRANCH_LIST_CANCEL],
+  ['core.chat.transcript.search', CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL],
+]);
+const CANCEL_NOTIFICATIONS: ReadonlySet<string> = new Set(
+  CANCELLABLE_QUERIES.values(),
+);
 
 /** Per-connection identity handed to the host's caller policy. */
 export interface CanopyControlConnectionIdentity {
@@ -140,10 +175,11 @@ export interface CanopyDaemonControlPlaneOptions {
    * `declaresMeta` operations get `_meta` in params as well as in metadata,
    * as their params schema requires; the rest get it split off.
    */
-  readonly operations: readonly Pick<
+  readonly operations: readonly (Pick<
     RuntimeOperation,
     'name' | 'kind' | 'declaresMeta'
-  >[];
+  > &
+    Partial<Pick<RuntimeOperation, 'declaresNotAdmitted'>>)[];
   /** Trusted host policy: principal and grants for an authenticated connection. */
   readonly callerFor: (
     connection: CanopyControlConnectionIdentity,
@@ -154,6 +190,11 @@ export interface CanopyDaemonControlPlaneOptions {
   readonly ownerHandover?: CanopyOwnerHandover;
   /** Reads an accepted local socket's kernel peer credentials (CAN-6986). */
   readonly socketPeer?: (fd: number) => CanopyConnectionPeer | null;
+  /**
+   * Windows: reads an accepted named-pipe stream's client identity, which the
+   * pipe addon records after first input, so it is read at claim time.
+   */
+  readonly pipePeer?: (stream: PlatformByteStream) => PlatformPipePeer | null;
   /** The dispatch tag principal of a connection's calls; undefined keeps the caller's own. */
   readonly dispatchTagPrincipalFor?: (
     connection: CanopyControlConnectionIdentity,
@@ -370,19 +411,43 @@ function streamPeer(
 }
 
 /**
+ * A pipe stream's client identity when asked, never earlier: the addon records
+ * it only after the client's first input. A throwing read is no peer.
+ */
+function streamPipePeer(
+  stream: PlatformByteStream,
+  read: (stream: PlatformByteStream) => PlatformPipePeer | null,
+): () => CanopyOwnerClaimPeer | null {
+  return () => {
+    try {
+      const pipe = read(stream);
+      return pipe ? { pipe } : null;
+    } catch {
+      return null;
+    }
+  };
+}
+
+/**
  * Accepts every stream from `listener` and runs the D3 server handshake on
  * it. Only authenticated connections reach `onConnection`; a failed
- * handshake has already closed its stream.
+ * handshake has already closed its stream. With `pipePeer`, each connection
+ * also gets its stream's deferred client identity read (CAN-6986).
  */
 export function acceptCanopyFramedConnections(options: {
   readonly listener: PlatformEndpointListener<unknown>;
   readonly auth: CanopyFramedAuthOptions;
   readonly connection?: CanopyControlPlaneConnectionOptions;
-  readonly onConnection: (connection: CanopyFramedConnection) => void;
+  readonly onConnection: (
+    connection: CanopyFramedConnection,
+    claimPeer?: () => CanopyOwnerClaimPeer | null,
+  ) => void;
   readonly socketPeer?: (fd: number) => CanopyConnectionPeer | null;
+  readonly pipePeer?: (stream: PlatformByteStream) => PlatformPipePeer | null;
 }): { readonly done: Promise<void> } {
   const accept = async (stream: PlatformByteStream): Promise<void> => {
     const duplex = platformStreamDuplex(stream);
+    const { pipePeer } = options;
     try {
       options.onConnection(
         await createCanopyFramedConnection(duplex, {
@@ -394,6 +459,7 @@ export function acceptCanopyFramedConnections(options: {
             peer: streamPeer(stream, options.socketPeer),
           }),
         }),
+        ...(pipePeer ? [streamPipePeer(stream, pipePeer)] : []),
       );
     } catch {
       duplex.destroy();
@@ -448,10 +514,11 @@ function errorPayload(error: unknown): CanopyOperationError['payload'] {
     : canopyInternalError().payload;
 }
 
-// Code-free: lease codes are outside the leased operations' error schemas.
+// Lease codes are outside the leased operations' error schemas; an operation
+// declaring `core.runtime.notAdmitted` gets that code (`canopyNotAdmittedError`).
 const LEASE_REQUIRED: CanopyErrorPayload = {
   kind: 'not_found',
-  message: 'This operation requires a live client lease on this connection.',
+  message: DAEMON_LEASE_REQUIRED_MESSAGE,
   retry: { kind: 'never' },
 };
 const OWNER_REFUSED: CanopyErrorPayload = {
@@ -492,6 +559,7 @@ function fenceLeasedCall(
   leases: CanopyLeaseRegistry,
   connectionId: string,
   retry: CanopyErrorPayload['retry'],
+  declaresNotAdmitted: boolean,
 ): {
   /** The lease this call was admitted under. */
   readonly leaseId: string;
@@ -500,7 +568,7 @@ function fenceLeasedCall(
   dispose(): void;
 } {
   const lease = leases.lease(connectionId);
-  if (!lease) throw new CanopyOperationError(LEASE_REQUIRED);
+  if (!lease) throw canopyNotAdmittedError(LEASE_REQUIRED, declaresNotAdmitted);
   const { leaseId } = lease;
   const controller = new AbortController();
   let ended: CanopyLeaseEnd | 'moved' | null = null;
@@ -586,10 +654,16 @@ function serveControlConnection(
   channels: CanopyChannelRegistry,
   registrations: ReturnType<typeof createCanopyLeaseRegistrations>,
   planeSignal: AbortSignal,
+  claimPeer?: () => CanopyOwnerClaimPeer | null,
 ): void {
   const kinds = new Map(options.operations.map((op) => [op.name, op.kind]));
   const declaringMeta: ReadonlySet<string> = new Set(
     options.operations.filter((op) => op.declaresMeta).map((op) => op.name),
+  );
+  const declaringNotAdmitted: ReadonlySet<string> = new Set(
+    options.operations
+      .filter((op) => op.declaresNotAdmitted === true)
+      .map((op) => op.name),
   );
   const paramsFor = (request: CanopyJsonRpcRequest): Record<string, unknown> =>
     declaringMeta.has(request.method)
@@ -637,6 +711,13 @@ function serveControlConnection(
    * the lease's stream registrations, since each stream holds one.
    */
   const subscriptions = new Map<string, () => void>();
+  // Request ids are local to this connection. Bound by maxActive (plus the
+  // lease and unsubscribe headroom) and
+  // populated synchronously before dispatch yields to the receive loop.
+  const cancellable = new Map<
+    CanopyJsonRpcId,
+    { readonly cancel: string; readonly controller: AbortController }
+  >();
   let active = 0;
   const maxActive = options.maxActiveRequests ?? DEFAULT_MAX_ACTIVE_REQUESTS;
   const send = (message: CanopyJsonRpcMessage): Promise<void> =>
@@ -1043,6 +1124,10 @@ function serveControlConnection(
     const { id, method } = request;
     const { [CANOPY_HOST_EXECUTION_MEMBER]: execution, ...params } =
       paramsFor(request);
+    const cancel = query ? CANCELLABLE_QUERIES.get(method) : undefined;
+    const cancellation = cancel === undefined ? null : new AbortController();
+    if (cancellation && cancellable.has(id))
+      throw canopyInvalidArgumentError('Duplicate cancellable request id.');
     const fence = leaseBound.has(method)
       ? fenceLeasedCall(
           leases,
@@ -1050,15 +1135,20 @@ function serveControlConnection(
           sameKeyFenced.has(method)
             ? { kind: 'same_idempotency_key' }
             : { kind: 'never' },
+          declaringNotAdmitted.has(method),
         )
       : null;
+    if (cancel !== undefined && cancellation)
+      cancellable.set(id, { cancel, controller: cancellation });
     try {
+      const signals = [connection.signal];
+      if (fence) signals.push(fence.signal);
+      if (cancellation) signals.push(cancellation.signal);
       const call = {
         caller,
         metadata: request.params._meta,
-        signal: fence
-          ? AbortSignal.any([connection.signal, fence.signal])
-          : connection.signal,
+        signal:
+          signals.length === 1 ? connection.signal : AbortSignal.any(signals),
         // The admitting lease, for handlers that bind state to it (E2-G).
         ...(fence && { lease: { leaseId: fence.leaseId } }),
         ...(options.dispatchTagPrincipalFor && {
@@ -1100,6 +1190,7 @@ function serveControlConnection(
           : result,
       });
     } finally {
+      if (cancellation) cancellable.delete(id);
       fence?.dispose();
     }
   };
@@ -1205,7 +1296,9 @@ function serveControlConnection(
           jsonrpc: '2.0',
           id,
           result: await options.ownerHandover.claim({
-            peer: connection.peer,
+            // Windows reads the pipe client now, after its input; POSIX
+            // read the kernel's credentials at accept.
+            peer: claimPeer ? claimPeer() : connection.peer,
             secret: request.params.secret,
           }),
         });
@@ -1220,7 +1313,10 @@ function serveControlConnection(
       if (kind !== 'stream')
         return await dispatch(request, kind === 'query', caller);
       if (leaseBound.has(method) && !leases.lease(connection.connectionId))
-        throw new CanopyOperationError(LEASE_REQUIRED);
+        throw canopyNotAdmittedError(
+          LEASE_REQUIRED,
+          declaringNotAdmitted.has(method),
+        );
       return await stream(request, caller);
     } catch (error) {
       return fail(id, error);
@@ -1231,9 +1327,26 @@ function serveControlConnection(
     for (;;) {
       const message = await connection.receive().catch(() => null);
       if (!message || planeSignal.aborted) break;
-      // Reverse RPC and client notifications are not served yet.
-      if (!('method' in message) || !('id' in message)) continue;
-      if (active >= maxActive) {
+      if (!('method' in message)) continue;
+      if (!('id' in message)) {
+        // Accept cancellation even at the in-flight limit. No tombstones:
+        // a late notification cannot affect a future request.
+        // A cancel aborts only a request of its own operation, so a search
+        // cancel never stops a branch list and the other way around.
+        if (CANCEL_NOTIFICATIONS.has(message.method)) {
+          const { requestId } = message.params;
+          if (typeof requestId === 'number' || typeof requestId === 'string') {
+            const pending = cancellable.get(requestId);
+            if (pending?.cancel === message.method) pending.controller.abort();
+          }
+        }
+        continue;
+      }
+      if (
+        active >=
+        maxActive +
+          (LIMIT_EXEMPT_METHODS.has(message.method) ? LIMIT_EXEMPT_HEADROOM : 0)
+      ) {
         // Awaited, so a peer that stops reading stops being read.
         await fail(
           message.id,
@@ -1263,7 +1376,10 @@ function serveControlConnection(
  */
 function createControlServing(options: CanopyControlServingOptions): {
   readonly leases: CanopyLeaseRegistry;
-  readonly serve: (connection: CanopyFramedConnection) => void;
+  readonly serve: (
+    connection: CanopyFramedConnection,
+    claimPeer?: () => CanopyOwnerClaimPeer | null,
+  ) => void;
   readonly close: () => void;
 } {
   const clock = options.clock ?? CANOPY_SYSTEM_CLOCK;
@@ -1287,7 +1403,7 @@ function createControlServing(options: CanopyControlServingOptions): {
   const closing = new AbortController();
   return {
     leases,
-    serve: (connection): void => {
+    serve: (connection, claimPeer): void => {
       if (closing.signal.aborted) return connection.close();
       connections.add(connection);
       connection.signal.addEventListener(
@@ -1302,6 +1418,7 @@ function createControlServing(options: CanopyControlServingOptions): {
         channels,
         registrations,
         closing.signal,
+        claimPeer,
       );
     },
     close: (): void => {
@@ -1339,6 +1456,7 @@ export function serveCanopyDaemonControlPlane(
     connection: options.connection,
     onConnection: serving.serve,
     ...(options.socketPeer && { socketPeer: options.socketPeer }),
+    ...(options.pipePeer && { pipePeer: options.pipePeer }),
   }).done.catch(() => {
     if (!closed) options.onAcceptFailed?.();
   });

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { encodeWorkspaceItemId } from '@canopy/core-runtime/node/workspace/workspace-item-ids';
 import {
   createWorkspaceItemStoreLocks,
@@ -12,19 +12,12 @@ import {
   type CoreWorkspaceItem,
   type CoreWorkspaceItemListResult,
 } from '@canopy/protocol/canopy-core';
-import {
-  SHARED_CONTAINER_VIEWER_PROJECT_ID,
-  type WorkspaceNoteItem,
-  type WorkspaceNoteReadResponse,
+import type {
+  WorkspaceNoteItem,
+  WorkspaceNoteReadResponse,
 } from '@canopy/desktop-shared/types';
 import { assertWritableScope } from '../lib/read-only-scope';
 import { validateId } from '../lib/validation';
-import {
-  listNotesForProject,
-  listPromptsForProject,
-  readNoteForProject,
-  readPromptForProject,
-} from '../services/workspace-items-service';
 import {
   admitTextItemWrite,
   runTextItemsCall,
@@ -111,23 +104,15 @@ function writeCaller(caller: CanopyCallerDescriptor): CanopyCallerDescriptor {
 
 /**
  * `workspace-items:list-notes`/`list-prompts` and the Portal lists through
- * `core.workspace.item.list`. Notes and prompts belong to the workspace, so
- * the channels' `worktreeId` only selects a read-only viewer replica.
+ * `core.workspace.item.list`. Notes and prompts belong to the workspace.
  */
 export async function listTextItemsForIpc(
   dispatcher: WorkspaceItemsDispatcher,
   caller: CanopyCallerDescriptor,
   kind: CoreWorkspaceTextItemKind,
   projectId: unknown,
-  worktreeId?: string,
 ): Promise<WorkspaceNoteItem[]> {
   validateId(projectId, 'projectId');
-  // shortcut: the viewer replica has no creation times for the item schema,
-  // so it keeps its direct reader (CAN-4095 inventory debt).
-  if (projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID)
-    return kind === 'note'
-      ? listNotesForProject(projectId, worktreeId)
-      : listPromptsForProject(projectId, worktreeId);
   const call: TextItemsCall = {};
   try {
     await runTextItemsCall(call, () =>
@@ -161,15 +146,9 @@ export async function readTextItemForIpc(
   kind: CoreWorkspaceTextItemKind,
   projectId: unknown,
   name: unknown,
-  worktreeId?: string,
 ): Promise<WorkspaceNoteReadResponse> {
   validateId(projectId, 'projectId');
   validateId(name, ID_LABEL[kind]);
-  // shortcut: viewer reads keep their direct reader (CAN-4095 inventory debt).
-  if (projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID)
-    return kind === 'note'
-      ? readNoteForProject(projectId, name, worktreeId)
-      : readPromptForProject(projectId, name, worktreeId);
   const itemId = workspaceTextItemId(kind, projectId, name);
   const call: TextItemsCall = {};
   try {

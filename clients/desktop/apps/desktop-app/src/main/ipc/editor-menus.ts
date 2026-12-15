@@ -40,6 +40,8 @@ import { RemoteControlServiceError } from '../services/remote-control-service-er
 import { resolveStandaloneChatTarget } from '../services/standalone-chat-service';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { registerIpcHandler } from './register';
+import { listPluginCatalogInDaemon } from '../lib/daemon-plugin-read-route';
+import { failClosedReadFallback } from '../lib/daemon-mcp-curated-route';
 
 /** One invocable resolved for a chat; nothing is written. */
 export interface EditorResolveInvocableResult {
@@ -237,12 +239,19 @@ export function registerEditorMenuHandlers(runtime: EditorMenuRuntime): void {
 
   registerIpcHandler<[{ projectId: unknown }], RemoteControlPluginCatalog>(
     IPC_CHANNELS.pluginCatalogList,
-    async (_event, payload) => {
+    async (event, payload) => {
       if (!isRecord(payload)) invalid('Invalid plugin catalog payload.');
       validateId(payload.projectId, 'projectId');
-      const { buildPluginCatalog } =
-        await import('../services/plugin-catalog-service');
-      return buildPluginCatalog();
+      // This computer's own windows fail closed on a daemon outage; Remote
+      // Control keeps its path (CAN-9913 PR 7.11v).
+      return listPluginCatalogInDaemon(
+        payload.projectId,
+        failClosedReadFallback(event.sender, async () => {
+          const { buildPluginCatalog } =
+            await import('../services/plugin-catalog-service');
+          return buildPluginCatalog();
+        }),
+      );
     },
   );
 }

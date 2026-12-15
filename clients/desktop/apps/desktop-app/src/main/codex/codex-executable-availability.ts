@@ -125,10 +125,6 @@ export async function probeCodexExecutableInstalled(): Promise<boolean> {
   return (await probeExecutable(executableLookup().searchPath)).installed;
 }
 
-export async function assertCodexExecutableInstalled(): Promise<void> {
-  await requireExecutable();
-}
-
 export async function withOptionalCodex<T>(
   read: () => Promise<T>,
 ): Promise<T | null> {

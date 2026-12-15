@@ -13,9 +13,13 @@ import {
   createHarnessInstallRecordStore,
   type HarnessInstallRecordStore,
   type HarnessInstallStoreDisk,
-} from '../lib/harness-install-store';
+} from '@canopy/core-runtime/node/catalog/harness-install-record-store';
 import { getPluginStandInsFilePath } from '../lib/paths';
-import { harnessCopy, type StagedPlugin } from './harness-installs';
+import {
+  harnessCopy,
+  productionHarnessInstallDisk,
+  type StagedPlugin,
+} from './harness-installs';
 
 // ---------------------------------------------------------------------------
 // The publisher's MCP server standing in for a plugin's ChatGPT app (CAN-6818;
@@ -43,14 +47,14 @@ export type PluginStandInStore = HarnessInstallRecordStore<PluginStandInLink>;
 
 export function createPluginStandInStore(
   filePath: () => string = getPluginStandInsFilePath,
-  disk?: HarnessInstallStoreDisk,
+  disk: HarnessInstallStoreDisk = productionHarnessInstallDisk,
 ): PluginStandInStore {
   return createHarnessInstallRecordStore({
     path: filePath,
     collection: 'items',
     parse: parsePluginStandInLink,
     newerError: () => new PluginStandInsNewerError(),
-    ...(disk !== undefined ? { disk } : {}),
+    disk,
   });
 }
 

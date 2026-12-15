@@ -1,4 +1,22 @@
 import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  assertPreparedCollection,
+  CollectionStoreRefusal,
+  createCollectionStore,
+  type CollectionStoreOptions,
+} from '../../node/catalog/collection-store';
+import { createCoreCollectionStoreHandlers } from '../../node/catalog/collection-store-handlers';
+import { createCoreVoiceHandlers } from '../../voice/handlers';
+import {
   CanopyJsonRpcMessageSchema,
   CANOPY_QUERY_DEFINITIONS,
   CANOPY_INSTRUCTION_DEFINITIONS,
@@ -864,6 +882,66 @@ describe('createCanopyDispatcher', () => {
       payload: { kind: 'cancelled', retry: { kind: 'never' } },
     });
   });
+
+  // CAN-9912: a client branches on kind and code, never on the message, so
+  // the refusal of a call the runtime never admitted says so in a code, for
+  // the operations whose error schema declares it.
+  it('codes the refusal of an instruction it never admitted only where the error schema declares it', async () => {
+    // Apply's error schema declares the code; the base payload schema
+    // admits any operation code, which is not a declaration.
+    const declared =
+      CANOPY_INSTRUCTION_DEFINITIONS['core.workspace.repoRules.apply'];
+    const undeclared: typeof declared = {
+      ...declared,
+      error: CanopyErrorPayloadSchema,
+    };
+    const handler = jest.fn();
+    const dispatcher = createCanopyDispatcher({
+      profile: 'core',
+      definitions: {
+        queries: {},
+        instructions: {
+          'core.example.declared': declared,
+          'core.example.undeclared': undeclared,
+        },
+        streams: {},
+      },
+      handlers: {
+        queries: {},
+        instructions: {
+          'core.example.declared': handler,
+          'core.example.undeclared': handler,
+        },
+        streams: {},
+      },
+    });
+    dispatcher.drainInstructions();
+    const refusal = (
+      name: 'core.example.declared' | 'core.example.undeclared',
+    ): Promise<unknown> =>
+      Promise.resolve()
+        .then(() =>
+          // Refused before the params are read.
+          dispatcher.instruction(name, {} as never, { caller }),
+        )
+        .then(
+          () => null,
+          (error: unknown) => (error as CanopyOperationError).payload,
+        );
+    expect(await refusal('core.example.declared')).toEqual({
+      kind: 'unavailable',
+      code: 'core.runtime.notAdmitted',
+      message: 'The runtime is unavailable.',
+      retry: { kind: 'never' },
+    });
+    expect(await refusal('core.example.undeclared')).toEqual({
+      kind: 'unavailable',
+      message: 'The runtime is unavailable.',
+      retry: { kind: 'never' },
+    });
+    expect(handler).not.toHaveBeenCalled();
+    await dispatcher.shutdown();
+  });
 });
 
 describe('array bounds before the params schema runs (CAN-9223)', () => {
@@ -1501,5 +1579,823 @@ describe('array bounds before the params schema runs (CAN-9223)', () => {
     expect(Reflect.get(snapshot, CODE_GRAPH_SNAPSHOT_MAX_BYTES_MARKER)).toBe(
       WORKER_CODE_GRAPH_SNAPSHOT_MAX_BYTES,
     );
+  });
+});
+
+describe('cloud speech availability through the core boundary (CAN-9879)', () => {
+  it('requires the voice read grant before asking the host, without touching local speech files', async () => {
+    const available = jest.fn(() => Promise.resolve(true));
+    const unexpectedModelAccess = (): never => {
+      throw new Error('Availability must not access the local model store');
+    };
+    const voice = createCoreVoiceHandlers(
+      {
+        supported: unexpectedModelAccess,
+        sourceConfigured: unexpectedModelAccess,
+        isInstalled: unexpectedModelAccess,
+        installedModelIds: unexpectedModelAccess,
+        storedModelIds: unexpectedModelAccess,
+        install: unexpectedModelAccess,
+        remove: unexpectedModelAccess,
+      },
+      { cloudSpeechAvailable: available },
+    );
+    const dispatcher = createCanopyDispatcher({
+      profile: 'core',
+      definitions: {
+        queries: canopyCore.VOICE_QUERY_DEFINITIONS,
+        instructions: {},
+        streams: {},
+      },
+      handlers: { queries: voice.queries, instructions: {}, streams: {} },
+    });
+    const method = 'core.voice.speech.availability.get';
+    await expect(
+      dispatcher.query(method, {}, { caller }),
+    ).rejects.toMatchObject({
+      payload: { kind: 'permission_denied' },
+    });
+    expect(available).not.toHaveBeenCalled();
+    await expect(
+      dispatcher.query(
+        method,
+        {},
+        {
+          caller: { ...caller, grants: ['core.voice.read'] },
+        },
+      ),
+    ).resolves.toEqual({ available: true });
+    expect(available).toHaveBeenCalledTimes(1);
+    await dispatcher.shutdown();
+  });
+});
+
+describe('local Collection store access checks (CAN-9911 T02)', () => {
+  const storeCaller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-main:collection-store',
+    authorityId: 'local',
+    interfaceKind: 'desktop',
+    grants: [canopyCore.CATALOG_COLLECTION_STORE_GRANT],
+  };
+
+  const storeDefinitions = {
+    queries: canopyCore.CORE_CATALOG_COLLECTION_STORE_QUERY_DEFINITIONS,
+    instructions:
+      canopyCore.CORE_CATALOG_COLLECTION_STORE_INSTRUCTION_DEFINITIONS,
+    streams: {},
+  } as const;
+
+  const ID_A = '0f8fad5b-d9cb-469f-a165-70867728950e';
+  const ID_B = '1b4e28ba-2fa1-11d2-883f-0016d3cca427';
+  const ID_C = '6ba7b810-9dad-11d1-80b4-00c04fd430c8';
+
+  function prepared(
+    id: string,
+    revision: string | undefined,
+    extra: Partial<canopyCore.CatalogCollectionStoreConfig> = {},
+  ): canopyCore.CatalogCollectionStoreConfig {
+    return {
+      ...(revision === undefined ? {} : { revision }),
+      id,
+      name: 'Team kit',
+      description: '',
+      skills: [{ sourceId: 'builtin:app', skillName: 'review' }],
+      plugins: [],
+      mcpServers: [],
+      updatedAt: '2026-12-11T10:00:00.000Z',
+      ...extra,
+    };
+  }
+
+  function makeStoreHarness(
+    dataRoot: string,
+    overrides: Partial<Omit<CollectionStoreOptions, 'dataRoot'>> = {},
+  ): {
+    store: ReturnType<typeof createCollectionStore>;
+    handlers: ReturnType<typeof createCoreCollectionStoreHandlers>;
+    dispatcher: CanopyDispatcher<
+      typeof canopyCore.CORE_CATALOG_COLLECTION_STORE_QUERY_DEFINITIONS,
+      typeof canopyCore.CORE_CATALOG_COLLECTION_STORE_INSTRUCTION_DEFINITIONS,
+      Record<never, never>
+    >;
+  } {
+    const store = createCollectionStore({
+      dataRoot,
+      platform: overrides.platform ?? {
+        flushDirectory: (): Promise<undefined> => Promise.resolve(undefined),
+      },
+      ...(overrides.warn ? { warn: overrides.warn } : {}),
+      ...(overrides.now ? { now: overrides.now } : {}),
+    });
+    const handlers = createCoreCollectionStoreHandlers(store);
+    const dispatcher = createCanopyDispatcher({
+      profile: 'core',
+      definitions: storeDefinitions,
+      handlers: {
+        queries: handlers.queries,
+        instructions: handlers.instructions,
+        streams: {},
+      },
+    });
+    return { store, handlers, dispatcher };
+  }
+
+  async function snapshotDir(
+    directory: string,
+  ): Promise<Array<[string, string]>> {
+    const names = (await readdir(directory).catch((): string[] => [])).sort();
+    const entries: Array<[string, string]> = [];
+    for (const name of names) {
+      const content = await readFile(join(directory, name), 'utf8').catch(
+        () => '<non-file>',
+      );
+      entries.push([name, content]);
+    }
+    return entries;
+  }
+
+  it('refuses callers without core.catalog.collection.store across all four operations without writing', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'core-collection-store-'));
+    const { dispatcher } = makeStoreHarness(root);
+    try {
+      await dispatcher.instruction(
+        'core.catalog.collection.save',
+        {
+          kind: 'write',
+          collection: prepared(ID_A, 'rev-1'),
+          expected: { kind: 'absent' },
+        },
+        { caller: storeCaller },
+      );
+      const collectionsDir = join(root, 'collections');
+      const before = await snapshotDir(collectionsDir);
+
+      const remote = {
+        remoteId: 'share-1',
+        contentHash: 'h',
+        shareScope: 'private' as const,
+        sharedAt: '2026-12-11T10:00:00.000Z',
+      };
+
+      const unauthorizedCallers: readonly CanopyCallerDescriptor[] = [
+        { ...storeCaller, grants: [] },
+        { ...storeCaller, grants: ['worker.filesystem.read'] },
+      ];
+      for (const unauthorized of unauthorizedCallers) {
+        await expect(
+          dispatcher.query(
+            'core.catalog.collection.index.get',
+            { view: 'listed' },
+            { caller: unauthorized },
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+        await expect(
+          dispatcher.query(
+            'core.catalog.collection.get',
+            { id: ID_A, read: 'config' },
+            { caller: unauthorized },
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+        await expect(
+          dispatcher.instruction(
+            'core.catalog.collection.save',
+            {
+              kind: 'write',
+              collection: prepared(ID_B, 'rev-1'),
+              expected: { kind: 'absent' },
+            },
+            { caller: unauthorized },
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+        await expect(
+          dispatcher.instruction(
+            'core.catalog.collection.save',
+            { kind: 'remoteSet', id: ID_A, remote },
+            { caller: unauthorized },
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+        await expect(
+          dispatcher.instruction(
+            'core.catalog.collection.save',
+            { kind: 'remoteClear', remoteId: 'share-1' },
+            { caller: unauthorized },
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+        await expect(
+          dispatcher.instruction(
+            'core.catalog.collection.delete',
+            { kind: 'delete', id: ID_A, expected: { kind: 'any' } },
+            { caller: unauthorized },
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+        await expect(
+          dispatcher.instruction(
+            'core.catalog.collection.delete',
+            { kind: 'corrupt', id: ID_A, storedBytesHash: '0'.repeat(64) },
+            { caller: unauthorized },
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+        await expect(
+          dispatcher.instruction(
+            'core.catalog.collection.delete',
+            { kind: 'rollback', id: ID_A, acceptedRevisions: ['rev-1'] },
+            { caller: unauthorized },
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+      }
+
+      expect(await snapshotDir(collectionsDir)).toEqual(before);
+    } finally {
+      await dispatcher.shutdown();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses path-like and unsafe collection ids across dispatcher, handlers, and store without writing', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'core-collection-store-'));
+    const { store, handlers, dispatcher } = makeStoreHarness(root);
+    try {
+      const sentinelPath = join(root, 'outside.json');
+      await writeFile(sentinelPath, '{"sentinel":true}');
+      const badIds = ['../outside', 'foo/bar', 'UPPER-CASE', ''];
+      const remote = {
+        remoteId: 'share-1',
+        contentHash: 'h',
+        shareScope: 'private' as const,
+        sharedAt: '2026-12-11T10:00:00.000Z',
+      };
+
+      for (const badId of badIds) {
+        await expect(
+          dispatcher.query(
+            'core.catalog.collection.get',
+            { id: badId, read: 'config' },
+            { caller: storeCaller },
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+        await expect(
+          dispatcher.query(
+            'core.catalog.collection.get',
+            { id: badId, read: 'bytesState' },
+            { caller: storeCaller },
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+        await expect(
+          dispatcher.instruction(
+            'core.catalog.collection.save',
+            {
+              kind: 'write',
+              collection: prepared(badId, 'rev-1'),
+              expected: { kind: 'absent' },
+            },
+            { caller: storeCaller },
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+        await expect(
+          dispatcher.instruction(
+            'core.catalog.collection.save',
+            { kind: 'remoteSet', id: badId, remote },
+            { caller: storeCaller },
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+        await expect(
+          dispatcher.instruction(
+            'core.catalog.collection.delete',
+            { kind: 'delete', id: badId, expected: { kind: 'any' } },
+            { caller: storeCaller },
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+        await expect(
+          dispatcher.instruction(
+            'core.catalog.collection.delete',
+            { kind: 'corrupt', id: badId, storedBytesHash: '0'.repeat(64) },
+            { caller: storeCaller },
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+        await expect(
+          dispatcher.instruction(
+            'core.catalog.collection.delete',
+            { kind: 'rollback', id: badId, acceptedRevisions: ['rev-1'] },
+            { caller: storeCaller },
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+      }
+
+      // Direct store & handler calls prove defense-in-depth assertSafeId and
+      // CollectionStoreRefusal('invalid') -> core.catalog.collectionStore.invalid mapping.
+      const handlerContext: CanopyHandlerContext = {
+        requestId: 'req-unsafe-id',
+        caller: storeCaller,
+        metadata: {},
+        signal: new AbortController().signal,
+      };
+      const directInvocations: ReadonlyArray<() => Promise<unknown>> = [
+        () => store.readConfig('../outside', true),
+        () => store.readBytesState('../outside'),
+        () => store.write(prepared('../outside', 'rev-1'), { kind: 'absent' }),
+        () => store.setRemote('../outside', remote),
+        () => store.delete('../outside', { kind: 'any' }),
+        () => store.deleteCorrupt('../outside', '0'.repeat(64)),
+        () => store.rollback('../outside', ['rev-1']),
+      ];
+      for (const invoke of directInvocations) {
+        const directErr = await invoke().catch((error: unknown) => error);
+        expect(directErr).toBeInstanceOf(CollectionStoreRefusal);
+        expect(directErr).toMatchObject({
+          code: 'invalid',
+          message: 'Invalid Collection id: ../outside',
+        });
+      }
+
+      await expect(
+        handlers.queries['core.catalog.collection.get'](
+          { id: '../outside', read: 'config' },
+          handlerContext,
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'invalid_argument',
+          code: 'core.catalog.collectionStore.invalid',
+          message: 'Invalid Collection id: ../outside',
+          retry: { kind: 'never' },
+        },
+      });
+      await expect(
+        handlers.instructions['core.catalog.collection.save'](
+          {
+            kind: 'write',
+            collection: prepared('../outside', 'rev-1'),
+            expected: { kind: 'absent' },
+          },
+          handlerContext,
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'invalid_argument',
+          code: 'core.catalog.collectionStore.invalid',
+          retry: { kind: 'never' },
+        },
+      });
+      await expect(
+        handlers.instructions['core.catalog.collection.delete'](
+          { kind: 'delete', id: '../outside', expected: { kind: 'any' } },
+          handlerContext,
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'invalid_argument',
+          code: 'core.catalog.collectionStore.invalid',
+          retry: { kind: 'never' },
+        },
+      });
+
+      expect(await snapshotDir(join(root, 'collections'))).toEqual([]);
+      expect(await readFile(sentinelPath, 'utf8')).toBe('{"sentinel":true}');
+    } finally {
+      await dispatcher.shutdown();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses invalid collection payloads, unsafe MCP server refs, and same-revision reuse without writing', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'core-collection-store-'));
+    const { dispatcher } = makeStoreHarness(root);
+    try {
+      const collectionsDir = join(root, 'collections');
+      // Blank / whitespace-only names pass protocol TextSchema and must be refused by the store.
+      for (const badName of ['', '   \t\n  ']) {
+        await expect(
+          dispatcher.instruction(
+            'core.catalog.collection.save',
+            {
+              kind: 'write',
+              collection: prepared(ID_A, 'rev-1', { name: badName }),
+              expected: { kind: 'absent' },
+            },
+            { caller: storeCaller },
+          ),
+        ).rejects.toMatchObject({
+          payload: {
+            kind: 'invalid_argument',
+            code: 'core.catalog.collectionStore.invalid',
+            message: 'Collection name is required',
+            retry: { kind: 'never' },
+          },
+        });
+      }
+
+      // Missing revision passes optional protocol field and must be refused by assertPreparedCollection.
+      await expect(
+        dispatcher.instruction(
+          'core.catalog.collection.save',
+          {
+            kind: 'write',
+            collection: prepared(ID_A, undefined),
+            expected: { kind: 'absent' },
+          },
+          { caller: storeCaller },
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'invalid_argument',
+          code: 'core.catalog.collectionStore.invalid',
+          message: 'Invalid Collection config',
+          retry: { kind: 'never' },
+        },
+      });
+
+      // Path-like MCP serverId / configId pass protocol RefFieldSchema and must be refused by SAFE_ID_RE.
+      for (const badMcp of [
+        { serverId: '../evil', configId: 'a1' },
+        { serverId: 'a1', configId: 'bad/id' },
+        { serverId: 'UPPER', configId: 'a1' },
+      ]) {
+        await expect(
+          dispatcher.instruction(
+            'core.catalog.collection.save',
+            {
+              kind: 'write',
+              collection: prepared(ID_A, 'rev-1', { mcpServers: [badMcp] }),
+              expected: { kind: 'absent' },
+            },
+            { caller: storeCaller },
+          ),
+        ).rejects.toMatchObject({
+          payload: {
+            kind: 'invalid_argument',
+            code: 'core.catalog.collectionStore.invalid',
+            message: 'Invalid MCP server reference in Collection',
+            retry: { kind: 'never' },
+          },
+        });
+      }
+
+      // Direct assertPreparedCollection defense-in-depth for malformed skill and plugin refs.
+      expect(() => {
+        Reflect.apply(assertPreparedCollection, undefined, [
+          { ...prepared(ID_A, 'rev-1'), skills: [{ sourceId: 123 }] },
+        ]);
+      }).toThrow('Invalid skill reference in Collection');
+      expect(() => {
+        Reflect.apply(assertPreparedCollection, undefined, [
+          { ...prepared(ID_A, 'rev-1'), plugins: [{ marketplaceId: null }] },
+        ]);
+      }).toThrow('Invalid plugin reference in Collection');
+
+      expect(await snapshotDir(collectionsDir)).toEqual([]);
+
+      // Seed a valid collection, then verify same-revision reuse is refused without modifying disk.
+      await dispatcher.instruction(
+        'core.catalog.collection.save',
+        {
+          kind: 'write',
+          collection: prepared(ID_A, 'rev-1'),
+          expected: { kind: 'absent' },
+        },
+        { caller: storeCaller },
+      );
+      const before = await snapshotDir(collectionsDir);
+
+      await expect(
+        dispatcher.instruction(
+          'core.catalog.collection.save',
+          {
+            kind: 'write',
+            collection: prepared(ID_A, 'rev-1', { name: 'Reused revision' }),
+            expected: { kind: 'revision', revision: 'rev-1' },
+          },
+          { caller: storeCaller },
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'invalid_argument',
+          code: 'core.catalog.collectionStore.invalid',
+          message: 'A save must carry a new revision.',
+          retry: { kind: 'never' },
+        },
+      });
+      expect(await snapshotDir(collectionsDir)).toEqual(before);
+    } finally {
+      await dispatcher.shutdown();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a revision-guarded delete of a missing collection with notFound without writing', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'core-collection-store-'));
+    const { dispatcher } = makeStoreHarness(root);
+    try {
+      await dispatcher.instruction(
+        'core.catalog.collection.save',
+        {
+          kind: 'write',
+          collection: prepared(ID_A, 'rev-1'),
+          expected: { kind: 'absent' },
+        },
+        { caller: storeCaller },
+      );
+      const collectionsDir = join(root, 'collections');
+      const before = await snapshotDir(collectionsDir);
+
+      await expect(
+        dispatcher.instruction(
+          'core.catalog.collection.delete',
+          {
+            kind: 'delete',
+            id: ID_B,
+            expected: { kind: 'revision', revision: 'rev-1' },
+          },
+          { caller: storeCaller },
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'not_found',
+          code: 'core.catalog.collectionStore.notFound',
+          message: 'Collection not found.',
+          retry: { kind: 'never' },
+        },
+      });
+      expect(await snapshotDir(collectionsDir)).toEqual(before);
+    } finally {
+      await dispatcher.shutdown();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('skips out-of-root and mismatched-id legacy bundles during migration without writing them', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'core-collection-store-'));
+    const warnings: string[] = [];
+    const { dispatcher } = makeStoreHarness(root, {
+      warn: (message) => warnings.push(message),
+    });
+    try {
+      const bundlesDir = join(root, 'bundles');
+      await mkdir(bundlesDir, { recursive: true });
+      const bundlesIndex = JSON.stringify({
+        version: 1,
+        bundles: [{ id: '../outside' }, { id: ID_B }, { id: ID_A }],
+      });
+      const mismatchedBundle = JSON.stringify({
+        version: 1,
+        bundle: {
+          id: ID_C,
+          name: 'Foreign id bundle',
+          skills: [],
+          plugins: [],
+          updatedAt: '2026-01-02T00:00:00.000Z',
+        },
+      });
+      const validBundle = JSON.stringify({
+        version: 1,
+        bundle: {
+          id: ID_A,
+          name: 'Valid bundle',
+          skills: [{ sourceId: 's', skillName: 'k' }],
+          plugins: [],
+          updatedAt: '2026-01-02T00:00:00.000Z',
+        },
+      });
+      await writeFile(join(bundlesDir, 'index.json'), bundlesIndex);
+      await writeFile(
+        join(bundlesDir, `bundle-${ID_B}.json`),
+        mismatchedBundle,
+      );
+      await writeFile(join(bundlesDir, `bundle-${ID_A}.json`), validBundle);
+
+      const listed = await dispatcher.query(
+        'core.catalog.collection.index.get',
+        { view: 'listed' },
+        { caller: storeCaller },
+      );
+      expect(listed.index.collections.map((row) => row.id)).toEqual([ID_A]);
+      expect((await readdir(join(root, 'collections'))).sort()).toEqual([
+        `collection-${ID_A}.json`,
+        'index.json',
+      ]);
+      expect(warnings.some((w) => w.includes('Invalid bundle id'))).toBe(true);
+      expect(
+        warnings.some((w) => w.includes(`Invalid bundle config for ${ID_B}`)),
+      ).toBe(true);
+      // Legacy bundles stay byte-for-byte untouched.
+      expect(await readFile(join(bundlesDir, 'index.json'), 'utf8')).toBe(
+        bundlesIndex,
+      );
+      expect(
+        await readFile(join(bundlesDir, `bundle-${ID_B}.json`), 'utf8'),
+      ).toBe(mismatchedBundle);
+    } finally {
+      await dispatcher.shutdown();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores non-matching filenames and configs whose internal id mismatches the filename during reconcile', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'core-collection-store-'));
+    const { dispatcher } = makeStoreHarness(root);
+    try {
+      const collectionsDir = join(root, 'collections');
+      await mkdir(collectionsDir, { recursive: true });
+      await writeFile(
+        join(collectionsDir, `collection-${ID_A}.json`),
+        JSON.stringify({ version: 2, collection: prepared(ID_A, 'rev-1') }),
+      );
+      // Spoofed file whose stored collection.id belongs to another id (ID_C).
+      const spoofedBytes = JSON.stringify({
+        version: 2,
+        collection: prepared(ID_C, 'rev-foreign'),
+      });
+      await writeFile(
+        join(collectionsDir, `collection-${ID_B}.json`),
+        spoofedBytes,
+      );
+      // Stray non-matching filenames under collections/.
+      await writeFile(
+        join(collectionsDir, 'collection-UPPERCASE.json'),
+        JSON.stringify({ version: 2, collection: prepared(ID_A, 'rev-2') }),
+      );
+      await writeFile(join(collectionsDir, 'notes.json'), '{"ignored":true}');
+
+      const listed = await dispatcher.query(
+        'core.catalog.collection.index.get',
+        { view: 'listed' },
+        { caller: storeCaller },
+      );
+      expect(listed.index.collections.map((row) => row.id)).toEqual([ID_A]);
+      expect(
+        await readFile(join(collectionsDir, `collection-${ID_B}.json`), 'utf8'),
+      ).toBe(spoofedBytes);
+    } finally {
+      await dispatcher.shutdown();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses listed index reads with indexRebuilding while a rebuild is incomplete while allowing view=all', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'core-collection-store-'));
+    const { dispatcher } = makeStoreHarness(root);
+    try {
+      const collectionsDir = join(root, 'collections');
+      await mkdir(collectionsDir, { recursive: true });
+      await writeFile(
+        join(collectionsDir, `collection-${ID_A}.json`),
+        JSON.stringify({ version: 2, collection: prepared(ID_A, 'rev-1') }),
+      );
+      // A directory at a config path produces EISDIR deterministically across OSes and privileges.
+      const unreadablePath = join(collectionsDir, `collection-${ID_B}.json`);
+      await mkdir(unreadablePath);
+      await writeFile(join(collectionsDir, 'index.json'), '{ not json');
+
+      // First listed read sets the damaged index aside and fails with unavailable (scrubbed).
+      const firstErr = await dispatcher
+        .query(
+          'core.catalog.collection.index.get',
+          { view: 'listed' },
+          { caller: storeCaller },
+        )
+        .catch((error: unknown) => error);
+      expect(firstErr).toBeInstanceOf(CanopyOperationError);
+      expect(firstErr).toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          message: 'The collection store could not be read. Try again.',
+          retry: { kind: 'same_request' },
+        },
+      });
+      expect(firstErr instanceof Error ? firstErr.message : '').not.toContain(
+        root,
+      );
+
+      // Subsequent listed read refuses with failed_precondition / indexRebuilding.
+      await expect(
+        dispatcher.query(
+          'core.catalog.collection.index.get',
+          { view: 'listed' },
+          { caller: storeCaller },
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'failed_precondition',
+          code: 'core.catalog.collectionStore.indexRebuilding',
+          retry: { kind: 'never' },
+        },
+      });
+
+      // Provenance reads (view: 'all') continue to answer the readable rows.
+      const allView = await dispatcher.query(
+        'core.catalog.collection.index.get',
+        { view: 'all' },
+        { caller: storeCaller },
+      );
+      expect(allView.index.collections.map((row) => row.id)).toEqual([ID_A]);
+
+      // Corrupt delete refuses to remove an unreadable (EISDIR) entry.
+      expect(
+        await dispatcher.instruction(
+          'core.catalog.collection.delete',
+          { kind: 'corrupt', id: ID_B, storedBytesHash: '0'.repeat(64) },
+          { caller: storeCaller },
+        ),
+      ).toMatchObject({
+        kind: 'corrupt',
+        outcome: 'unreadable',
+        sharedSource: null,
+      });
+
+      // Removing the unreadable entry lets the next listed read finish rebuilding.
+      await rm(unreadablePath, { recursive: true, force: true });
+      const recovered = await dispatcher.query(
+        'core.catalog.collection.index.get',
+        { view: 'listed' },
+        { caller: storeCaller },
+      );
+      expect(recovered.index.collections.map((row) => row.id)).toEqual([ID_A]);
+    } finally {
+      await dispatcher.shutdown();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('scrubs host paths from non-refusal I/O failures on queries and instructions and rolls back failed writes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'core-collection-store-'));
+    let failNextFlush = false;
+    const { dispatcher } = makeStoreHarness(root, {
+      platform: {
+        flushDirectory: () => {
+          if (failNextFlush) {
+            failNextFlush = false;
+            return Promise.reject(
+              new Error(`EIO flushing ${join(root, 'collections')}`),
+            );
+          }
+          return Promise.resolve(undefined);
+        },
+      },
+    });
+    try {
+      const collectionsDir = join(root, 'collections');
+      // Seed one valid collection, then trigger an I/O failure on a write.
+      await dispatcher.instruction(
+        'core.catalog.collection.save',
+        {
+          kind: 'write',
+          collection: prepared(ID_A, 'rev-1'),
+          expected: { kind: 'absent' },
+        },
+        { caller: storeCaller },
+      );
+      const before = await snapshotDir(collectionsDir);
+
+      failNextFlush = true;
+      const writeErr = await dispatcher
+        .instruction(
+          'core.catalog.collection.save',
+          {
+            kind: 'write',
+            collection: prepared(ID_B, 'rev-1'),
+            expected: { kind: 'absent' },
+          },
+          { caller: storeCaller },
+        )
+        .catch((error: unknown) => error);
+      expect(writeErr).toBeInstanceOf(CanopyOperationError);
+      expect(writeErr).toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          message: 'The collection store could not be written.',
+          retry: { kind: 'never' },
+        },
+      });
+      expect(writeErr instanceof Error ? writeErr.message : '').not.toContain(
+        root,
+      );
+      // Rollback removed the unindexed config and restored index.json.
+      expect(await snapshotDir(collectionsDir)).toEqual(before);
+
+      // Query I/O failure (index.json replaced with a directory -> EISDIR containing host path).
+      await rm(join(collectionsDir, 'index.json'));
+      await mkdir(join(collectionsDir, 'index.json'));
+      const readErr = await dispatcher
+        .query(
+          'core.catalog.collection.index.get',
+          { view: 'listed' },
+          { caller: storeCaller },
+        )
+        .catch((error: unknown) => error);
+      expect(readErr).toBeInstanceOf(CanopyOperationError);
+      expect(readErr).toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          message: 'The collection store could not be read. Try again.',
+          retry: { kind: 'same_request' },
+        },
+      });
+      expect(readErr instanceof Error ? readErr.message : '').not.toContain(
+        root,
+      );
+    } finally {
+      await dispatcher.shutdown();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

@@ -32,6 +32,14 @@ import { formatCredits } from '../lib/billing-format';
 export const AI_CREDITS_PURCHASE_LABEL = 'Buy credits';
 
 /**
+ * CAN-9362 — the account menu's balance after a payment hand-off, until the
+ * re-read that follows Settings closing settles. It stands in for
+ * {@link AI_CREDITS_PURCHASE_LABEL} so the menu doesn't offer a second
+ * purchase while the first may be landing.
+ */
+export const AI_CREDITS_BALANCE_CHECKING_LABEL = 'Checking…';
+
+/**
  * CAN-4766 — the purchase action a guest sees. A guest can't buy before
  * signing in, so no guest action carries the bare purchase label.
  */
@@ -86,6 +94,29 @@ export const AI_CREDITS_PROCESSING_COPY = `${AI_CREDITS_PROCESSING_TITLE}. ${AI_
  */
 export const AI_CREDITS_STOP_COPY =
   'Message not sent. This chat needs a provider.';
+
+/**
+ * CAN-8894 — the same record where the turn had already used a tool when the
+ * refusal stopped it. A read or a failed call counts as tool use, so it
+ * claims no particular change, only that none was undone.
+ */
+export const AI_CREDITS_INTERRUPTED_STOP_COPY =
+  'Stopped partway: out of credits. Any changes made so far are kept.';
+
+/** The sentence every interrupted-turn recovery opens with. */
+export const INTERRUPTED_TURN_KEPT_COPY = 'Any changes made so far are kept.';
+
+/**
+ * An interrupted turn's recovery line. `step` is the control's own action
+ * ("Choose a provider", a ready source's Continue, "Buy credits"); the agent
+ * continues only when asked, so the line never says the control resumes it.
+ */
+export function interruptedTurnMessage(step: string): string {
+  return `${INTERRUPTED_TURN_KEPT_COPY} ${step}, then ask the agent to continue.`;
+}
+
+/** Credits arrived for an interrupted turn: the next step is the person's. */
+export const INTERRUPTED_TURN_CONTINUE_COPY = 'Ask the agent to continue.';
 
 // ---------------------------------------------------------------------------
 // Recovery (CAN-4764): out of credits, held messages, dead ends
@@ -219,14 +250,28 @@ export const FAILED_TURN_COPY: CreditsRecoveryCopy = {
 };
 
 /**
+ * CAN-8894 — a turn that used tools before nothing could pay for the rest.
+ * The prompt isn't restored, so there's nothing to send again: the work so
+ * far stays, and the agent picks up when asked.
+ */
+export const INTERRUPTED_TURN_COPY: CreditsRecoveryCopy = {
+  title: OUT_OF_CREDITS_TITLE,
+  message: interruptedTurnMessage('Choose a provider'),
+};
+
+/**
  * The message for {@link NO_PROVIDER_COPY} or {@link FAILED_TURN_COPY} when
  * exactly one source is ready. `continueLabel` is that source's button text
  * (`continueWithLabel`), so credits read "credits".
  */
 export function readyProviderMessage(
   continueLabel: string,
-  { failedTurn }: { readonly failedTurn: boolean },
+  {
+    failedTurn,
+    interrupted = false,
+  }: { readonly failedTurn: boolean; readonly interrupted?: boolean },
 ): string {
+  if (interrupted) return interruptedTurnMessage(continueLabel);
   return failedTurn
     ? `${continueLabel}, then send it again.`
     : `${continueLabel}, or choose another.`;
@@ -483,7 +528,23 @@ export function creditsPromptCopy(
 export function outOfAiCreditsCopy(
   canConnectClaude: boolean,
   orgPoolUnavailable = false,
+  { interrupted = false }: { readonly interrupted?: boolean } = {},
 ): { title: string; message: string } {
+  if (interrupted) {
+    // CAN-8894: the turn stopped partway. Say what stayed, then the step.
+    return {
+      title: OUT_OF_CREDITS_TITLE,
+      message: orgPoolUnavailable
+        ? `${INTERRUPTED_TURN_KEPT_COPY} Your organization's credits aren't available. ${
+            canConnectClaude
+              ? 'Buy your own, connect Claude, or ask an org admin'
+              : 'Buy your own or ask an org admin'
+          }, then ask the agent to continue.`
+        : interruptedTurnMessage(
+            canConnectClaude ? 'Buy more or connect Claude' : 'Buy credits',
+          ),
+    };
+  }
   return {
     title: APP_ERROR_CATALOG['external.ai_credits_required'].copy.title,
     message: orgPoolUnavailable

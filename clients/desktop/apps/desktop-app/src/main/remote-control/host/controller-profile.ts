@@ -29,7 +29,6 @@ import {
   HOSTED_DELEGATION_MAX_MS,
   PAIR_PROOF_LABEL,
   type REMOTE_BROWSER_CORE_OPERATIONS,
-  type REMOTE_DESKTOP_CORE_OPERATIONS,
   VOICE_CALL_EVENT_CHANNEL,
   VOICE_CALL_SIGNAL_CHANNEL,
   decodeCanonicalBase64url,
@@ -71,38 +70,27 @@ export const HOST_FEATURES: NonNullable<HelloResult['features']> = {
  * the controller's device as microphone and speaker, so only phones and
  * browsers place calls (CAN-8620), through their own lists. Desktop
  * controllers, which otherwise keep every `tunnel` channel, are refused
- * them; hosted controllers never list them.
+ * them; hosted controllers never list them. The organization's suggested
+ * Bots are for web Remote Control's Bots list only (CAN-9877): a desktop
+ * window reads its own computer's, with the full view.
  */
-const CALL_CLIENT_CHANNELS: ReadonlySet<string> = new Set([
+const NON_DESKTOP_CHANNELS: ReadonlySet<string> = new Set([
   VOICE_CALL_SIGNAL_CHANNEL,
   VOICE_CALL_EVENT_CHANNEL,
+  REMOTE_IPC_CHANNELS.organizationSuggestedBotsList,
+  REMOTE_IPC_CHANNELS.organizationSuggestedBotsChanged,
 ]);
 
 /**
  * Channels a controller reaches as core operations, by the operation that
- * replaces each: a paired window's `SHARED_CONTAINER_CORE_ROUTES` (CAN-8398
- * 2b), and a browser's directory listing (4b-1). file-tree:roots stays a
- * channel until the web stops needing a root's host path.
+ * replaces each: a browser's directory listing (4b-1). file-tree:roots stays
+ * a channel until the web stops needing a root's host path.
  */
 const CORE_ROUTED_CHANNELS: ReadonlyMap<
   string,
-  | keyof typeof REMOTE_DESKTOP_CORE_OPERATIONS
-  | keyof typeof REMOTE_BROWSER_CORE_OPERATIONS
+  keyof typeof REMOTE_BROWSER_CORE_OPERATIONS
 > = new Map([
   [IPC_CHANNELS.fileTreeDirectory, 'worker.filesystem.directory.list'],
-  [IPC_CHANNELS.sharedContainersPreview, 'core.publication.preview.get'],
-  [
-    IPC_CHANNELS.sharedContainersSaveFileScope,
-    'core.publication.fileScope.update',
-  ],
-  [
-    IPC_CHANNELS.sharedContainersListAccepted,
-    'core.sharedContainer.acceptance.list',
-  ],
-  [
-    IPC_CHANNELS.sharedContainersReadForkProvenance,
-    'core.sharedContainer.forkProvenance.get',
-  ],
 ]);
 
 /**
@@ -139,7 +127,7 @@ export function controllerMayUseChannel(
   disposition: (channel: string) => RemoteChannelDisposition,
 ): boolean {
   if (disposition(channel) !== 'tunnel') return false;
-  if (kind === 'desktop') return !CALL_CLIENT_CHANNELS.has(channel);
+  if (kind === 'desktop') return !NON_DESKTOP_CHANNELS.has(channel);
   return RESTRICTED_CHANNELS[kind].has(channel);
 }
 
@@ -186,6 +174,7 @@ const ARGUMENT_CHECKED_INVOKES: ReadonlySet<string> = new Set([
   REMOTE_IPC_CHANNELS.automationsListArchiveImpact,
   REMOTE_IPC_CHANNELS.activityReadChatWorkflowRun,
   REMOTE_IPC_CHANNELS.activityReadChatWorkflowAgentTranscript,
+  REMOTE_IPC_CHANNELS.organizationSuggestedBotsList,
   REMOTE_IPC_CHANNELS.slackInterestListTerms,
   REMOTE_IPC_CHANNELS.slackInterestRemoveTerm,
   REMOTE_IPC_CHANNELS.chatCommand,

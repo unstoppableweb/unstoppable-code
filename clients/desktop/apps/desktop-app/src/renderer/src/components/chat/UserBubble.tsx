@@ -13,24 +13,16 @@ import {
   AutoResumeMarker,
   readMessageAutoResume,
   SubagentReferenceAttachment,
-  TranscriptEventRow,
   useChatMessageContextMenu,
   WakeTurnBoundary,
   watcherFiredPresentation,
-  AgentSentStampLine,
-  useIsPhone,
 } from '@canopy/ui-shared/components';
 import {
-  AgentSentFromLine,
-  agentSentReadAloudEligible,
   isInTurnSteering,
-  useAgentSentContinuation,
-  useAgentSentContinued,
-  useAgentSentRun,
   useAgentSentReceivingContext,
   type AgentSentReceivingContext,
 } from '@canopy/ui-shared';
-import { TurnReadAloudAction } from '@canopy/ui-app/voice';
+import { AgentSentRunFrame } from '@canopy/ui-app';
 import {
   memo,
   useCallback,
@@ -38,6 +30,7 @@ import {
   useMemo,
   useState,
   type JSX,
+  type ReactNode,
 } from 'react';
 import { isBotTaskResultMessageId } from '@/lib/bot-task-results';
 import { ChatBlockRenderer } from './ChatBlockRenderer';
@@ -53,14 +46,9 @@ import { hasCloudAttachments } from '@/cloud-chats/cloud-message-attachments';
 import { MutedUserBubblesContext } from './muted-user-bubbles-context';
 import { ResetToPointDialog } from './ResetToPointDialog';
 import type { DisplayMessage } from './types';
-import { SparkleIcon } from '@canopy/ui-shared/icons/AppIcons';
-import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { WatcherFiredTitle } from './WatcherFiredTitle';
 import { LegacyTranscriptSearchContext } from './transcript-search-reveal';
-import {
-  agentSentReadKey,
-  userMessagePresentation,
-} from './user-message-presentation';
+import { userMessagePresentation } from './user-message-presentation';
 
 interface UserBubbleProps {
   receivingContext?: AgentSentReceivingContext;
@@ -97,10 +85,6 @@ export const UserBubble = memo(function UserBubble({
   onJumpToMessage,
 }: UserBubbleProps): JSX.Element {
   const receivingContext = useAgentSentReceivingContext(explicitContext);
-  const agentSentContinuation = useAgentSentContinuation(message.id);
-  const agentSentContinued = useAgentSentContinued(message.id);
-  const agentSentRun = useAgentSentRun(message.id);
-  const isPhone = useIsPhone();
   const [resetDialogOpen, setResetDialogOpen] = useState(false);
   const mutedBubble = useContext(MutedUserBubblesContext);
   const legacySearch = useContext(LegacyTranscriptSearchContext);
@@ -108,6 +92,18 @@ export const UserBubble = memo(function UserBubble({
   // chat's attachments are the shared message media's (CAN-6775).
   const cloudAttachments = hasCloudAttachments(message.attachmentPaths);
   const fileTarget = useContext(ChatMarkdownFileTargetContext);
+  // The chat a paid read aloud voice bills; without one it bills personal.
+  const readAloudChat = useMemo(
+    () =>
+      fileTarget && originChatTabId
+        ? {
+            projectId: fileTarget.projectId,
+            worktreeId: fileTarget.worktreeId,
+            chatId: originChatTabId,
+          }
+        : undefined,
+    [fileTarget, originChatTabId],
+  );
   // A legacy workflow archive's attachments stay on MessageImages, which
   // downloads them through the archived message reference.
   const isWorkflow =
@@ -146,17 +142,6 @@ export const UserBubble = memo(function UserBubble({
   const { steeringRequest, attachedSubagentReference, copyText } = useMemo(
     () => userMessagePresentation({ agentSent, blocks: message.blocks }),
     [agentSent, message.blocks],
-  );
-  // Agent-sent text is always read as parts, so its size limit applies to a
-  // lone message too; a run reads each message's own text, each sanitized
-  // and parsed on its own when playback starts.
-  const readAloudText = useMemo(
-    () => agentSentRun?.texts ?? [copyText],
-    [agentSentRun, copyText],
-  );
-  const readAloudMemberKeys = useMemo(
-    () => agentSentRun?.messageIds.map(agentSentReadKey),
-    [agentSentRun],
   );
   // The message menu (CAN-4277) copies a selection inside the bubble; the
   // corner Copy badge copies `copyText`.
@@ -220,7 +205,8 @@ export const UserBubble = memo(function UserBubble({
     <SteeringTitle />
   ) : undefined;
   const watcher = message.agentSent ? undefined : message.watcherFired;
-  const bubble = (
+  // An agent-sent message's title row is its run's (`AgentSentRunFrame`).
+  const bubble = (agentSentHeader?: ReactNode): JSX.Element => (
     <SharedUserBubble
       copyText={copyText}
       onRevert={handleRevertClick}
@@ -246,16 +232,9 @@ export const UserBubble = memo(function UserBubble({
       }
       header={
         // Plain messages keep an undefined header so the bubble can skip.
-        // An agent-sent message has no text-derived presentation; its
-        // sender shows on the line above, so the bubble's title row only
-        // carries the steering state.
-        watcher ? undefined : message.agentSent ? (
-          isSteering ? (
-            <SteeringTitle />
-          ) : undefined
-        ) : (
-          statusHeader
-        )
+        // An agent-sent message has no text-derived presentation; its run
+        // decides its title row.
+        watcher ? undefined : message.agentSent ? agentSentHeader : statusHeader
       }
       media={
         cloudAttachments && message.attachmentPaths !== undefined ? (
@@ -328,68 +307,19 @@ export const UserBubble = memo(function UserBubble({
       {attachedSubagentReference ? (
         <SubagentReferenceAttachment title={attachedSubagentReference.title} />
       ) : null}
-      {appliedMemory && appliedMemory.facts.length > 0 ? (
-        <TranscriptEventRow
-          icon={<SparkleIcon size="sm" aria-hidden="true" />}
-          label={`Used ${appliedMemory.facts.length} ${appliedMemory.facts.length === 1 ? 'memory' : 'memories'}`}
-        >
-          <div className="flex flex-col gap-2">
-            <ul
-              className={`flex list-none flex-col gap-1 ${REPLAY_BLOCK_CLASS}`}
-            >
-              {appliedMemory.facts.map((fact, index) => (
-                <li
-                  key={`${fact.factId ?? 'memory'}-${index}`}
-                  className="whitespace-pre-wrap wrap-anywhere"
-                >
-                  {fact.factText}
-                </li>
-              ))}
-            </ul>
-            <MemoryUsedButton memory={appliedMemory} />
-          </div>
-        </TranscriptEventRow>
-      ) : null}
       {agentSent ? (
-        // Back-to-back messages from one sender form a run (built from the
-        // rows drawn now, after every fold): the "Message from" line sits
-        // above its first message and one footer, Read aloud and the time,
-        // under its last. A message alone is a run of one. The rows share
-        // one box so they move as one object: on the phone tier the box
-        // right-aligns them together with the bubble's own fit-content
-        // wrapper. Its 8px gap is the turn column's, which the footer
-        // already relies on.
-        <div
-          data-testid="agent-sent-message"
-          className={`flex min-w-0 flex-col gap-2${isPhone ? ' items-end' : ''}`}
-        >
-          {agentSentContinuation ? null : (
-            <AgentSentFromLine
-              agentSent={agentSent}
-              receivingContext={receivingContext}
-            />
-          )}
-          {bubble}
-          {agentSentContinued ? null : (
-            <AgentSentStampLine
-              timestamp={message.timestamp}
-              actions={
-                // Playback keeps the key of the message whose footer started
-                // it; a later footer of a run that holds that message shows
-                // and stops it. A watcher message keeps its old look.
-                agentSentReadAloudEligible(message) ? (
-                  <TurnReadAloudAction
-                    readKey={agentSentReadKey(message.id)}
-                    memberKeys={readAloudMemberKeys}
-                    text={readAloudText}
-                  />
-                ) : undefined
-              }
-            />
-          )}
-        </div>
+        <AgentSentRunFrame
+          message={message}
+          agentSent={agentSent}
+          receivingContext={receivingContext}
+          timestamp={message.timestamp}
+          steering={isSteering}
+          text={copyText}
+          readAloudChat={readAloudChat}
+          bubble={bubble}
+        />
       ) : (
-        bubble
+        bubble()
       )}
       {contextMenu}
       {resetDialogOpen && (

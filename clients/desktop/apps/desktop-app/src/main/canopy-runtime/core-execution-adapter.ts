@@ -1,7 +1,6 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { BRAND } from '@canopy/brand/current';
+import { createCoreExecutionHandlers } from '@canopy/core-runtime/execution/handlers';
 import {
-  createCoreExecutionHandlers,
   type CoreExecutionHandlers,
   type ExecutionAccountingSnapshot,
   type ExecutionStatusView,
@@ -18,9 +17,7 @@ import {
  * Registers `core.execution.*` (CAN-5080) over the in-process execution
  * accounting that Electron main hosts (CAN-4135), so every client reads the
  * same accounting. The accounting loads on the first call, never when the
- * runtime is built. A compatibility projection can capture the host snapshot
- * behind a read, to keep desktop metadata the portable status leaves with the
- * host.
+ * runtime is built.
  *
  * Clients read one execution status: Electron main's accounting with the
  * daemon's status folded in by the resource monitor's merge (CAN-5693), so
@@ -30,20 +27,6 @@ import {
  * Family counts stay Electron main's; the memory guard counts the merged
  * memory, as admission does (CAN-5695).
  */
-
-export interface ExecutionStatusProjection {
-  snapshot?: ExecutionAccountingSnapshot<ResourceMetadata>;
-}
-
-const projectionContext = new AsyncLocalStorage<ExecutionStatusProjection>();
-
-export async function captureExecutionStatusProjection<Result>(
-  dispatch: () => Promise<Result>,
-): Promise<{ result: Result; projection: ExecutionStatusProjection }> {
-  const projection: ExecutionStatusProjection = {};
-  const result = await projectionContext.run(projection, dispatch);
-  return { result, projection };
-}
 
 async function loadExecutionAccounting(): Promise<DesktopExecutionAccounting> {
   const { getExecutionAccounting } = await import('../execution-accounting');
@@ -78,10 +61,6 @@ export function createCoreExecutionAdapter(
   const resolve = (): Promise<CoreExecutionHandlers> => {
     handlers ??= accounting().then((source) =>
       createCoreExecutionHandlers(source, {
-        observeRead: (snapshot): void => {
-          const projection = projectionContext.getStore();
-          if (projection) projection.snapshot = snapshot;
-        },
         view: daemonExecutionStatusView(daemon()),
       }),
     );

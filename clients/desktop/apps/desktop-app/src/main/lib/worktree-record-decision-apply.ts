@@ -6,6 +6,10 @@ import {
 } from '@canopy/desktop-shared/hooks';
 import { canGenerateWorktreeLabel } from '@canopy/protocol/worktree-display-labels';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
+import {
+  readRecordedCheckouts,
+  withRecordedCheckoutRepository,
+} from '@canopy/core-runtime/node/workspace/member-checkouts';
 import type {
   CoworkSidebarItem,
   CoworkWorkspaceSettings,
@@ -140,6 +144,7 @@ export function applyWorktreeRowDecisionTo(
     case 'recovery.complete-source-root-repair':
     case 'recovery.expose-create-reservation':
     case 'recovery.expose-split-reservation':
+    case 'recovery.record-checkout-repository':
       return current.createdAt === decision.createdAt
         ? applyRecovery(current, decision, context)
         : null;
@@ -666,6 +671,18 @@ function applyRecovery(
           gitError: 'Split transaction did not reach background completion.',
         },
       };
+    }
+    case 'recovery.record-checkout-repository': {
+      if (!current.creation || !readRecordedCheckouts(current.creation))
+        return current;
+      const checkouts = withRecordedCheckoutRepository(
+        current.creation.checkouts,
+        decision.checkoutPath,
+        decision.repositoryPath,
+      );
+      return checkouts === current.creation.checkouts
+        ? current
+        : { ...current, creation: { ...current.creation, checkouts } };
     }
   }
 }

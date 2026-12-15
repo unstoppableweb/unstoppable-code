@@ -1,9 +1,10 @@
 import { BRAND } from '@canopy/brand/current';
 import { parseGitHubPullRequestReference } from '@canopy/protocol/portable-tasks/pull-request-reference';
 import { GitHubBrokerError } from '../lib/github-broker/errors';
-import type {
-  GitHubPullRequestRef,
-  GitHubPullRequestStatusView,
+import {
+  getGitHubPullRequestStatus,
+  type GitHubPullRequestRef,
+  type GitHubPullRequestStatusView,
 } from '../lib/github-pr-read-model';
 import { getGitHubPullRequestStatusSchema } from './definitions';
 
@@ -141,10 +142,6 @@ export async function executeGetGitHubPullRequestStatus(
   const label = `${reference.value.repository}#${ref.number}`;
   const now = options.now ?? Date.now;
   try {
-    // Loaded on first use so chats that never read pull request status do not
-    // initialize the read model's cache and sweep state.
-    const { getGitHubPullRequestStatus } =
-      await import('../lib/github-pr-read-model');
     const view = await getGitHubPullRequestStatus(ref, {
       priority: 'interactive',
       caller: 'agent-pr-status',

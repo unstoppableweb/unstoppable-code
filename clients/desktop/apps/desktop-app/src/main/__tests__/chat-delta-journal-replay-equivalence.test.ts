@@ -13,7 +13,16 @@
  * flat. Longer randomized runs are on demand only: set
  * `DELTA_JOURNAL_PROPERTY_SEEDS` to a comma-separated list of seeds.
  */
-import fs, { appendFile, mkdtemp, rm, stat } from 'node:fs/promises';
+import fs, {
+  appendFile,
+  mkdtemp,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type {
@@ -22,15 +31,31 @@ import type {
   PersistedChatTab,
 } from '@canopy/desktop-shared/types';
 import {
+  ChatDeltaJournalIntegrityError,
+  DELTA_CHECKPOINT_MARKER_NAME,
+  DELTA_CHECKPOINT_STAGED_SUFFIX,
   DELTA_JOURNAL_FILE_NAME,
   encodeDeltaJournalFrame,
 } from '../lib/chat-delta-journal/format';
-import { readDeltaJournal } from '../lib/chat-delta-journal/replay';
+import {
+  LIVE_INDEX_SEGMENTS_DIRECTORY,
+  LIVE_INDEX_SEGMENT_FORMAT,
+  openLiveIndexSegmentLoader,
+  readDeltaJournal,
+} from '../lib/chat-delta-journal/replay';
+import { CheckpointWorkerSession } from '../lib/chat-delta-journal/checkpoint-worker';
 import {
   ChatDeltaJournalWriter,
+  demoteFromDeltaJournal,
   promoteToDeltaJournal,
+  type DeltaJournalBoundary,
+  type LiveIndexSegmentationOptions,
 } from '../lib/chat-delta-journal/writer';
-import type { ChatStorageV2 } from '../lib/chat-storage-v2';
+import {
+  type ChatStorageV2,
+  assertChatStorageIndexes,
+} from '../lib/chat-storage-v2';
+import { openReplayedChatScope } from '../lib/chat-delta-journal/reader';
 import {
   ChatStateV2Backend,
   type V2MutationOptions,
@@ -593,4 +618,806 @@ describe('delta journal replay equivalence', () => {
     },
     240_000,
   );
+});
+
+async function createMonolithicScopeWithTabs(
+  root: string,
+  scopeId: string,
+  tabCount: number,
+  extraTitleBytes = 0,
+): Promise<ChatStorageV2> {
+  const padding = extraTitleBytes > 0 ? 'x'.repeat(extraTitleBytes) : '';
+  const chats = Array.from({ length: tabCount }, (_, index) => ({
+    id: `chat-${String(index).padStart(4, '0')}`,
+    messages: [message(`m-${index}`, `hello ${index}`, 'user', index + 1)],
+  }));
+  const store = await createV2Scope(root, scopeId, chats);
+  if (extraTitleBytes > 0) {
+    const livePath = join(store.directory, 'live-index.json');
+    const parsed: unknown = JSON.parse(await readFile(livePath, 'utf8'));
+    if (
+      typeof parsed !== 'object' ||
+      parsed === null ||
+      !('tabs' in parsed) ||
+      !Array.isArray(parsed.tabs) ||
+      !('runtimeByChatId' in parsed) ||
+      typeof parsed.runtimeByChatId !== 'object' ||
+      parsed.runtimeByChatId === null
+    ) {
+      throw new Error('Expected live index shape');
+    }
+    const runtimeByChatId: Record<string, unknown> = {};
+    for (let i = 0; i < parsed.tabs.length; i += 1) {
+      const tab: unknown = parsed.tabs[i];
+      if (typeof tab === 'object' && tab !== null && 'id' in tab) {
+        const id = String(tab.id);
+        Object.assign(tab, { title: `${id}-${padding}` });
+        runtimeByChatId[id] = {
+          status: 'idle',
+          queuedMessageIds: [],
+        };
+      }
+    }
+    Object.assign(parsed, { runtimeByChatId });
+    await writeFile(livePath, JSON.stringify(parsed));
+  }
+  return store;
+}
+
+describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
+  let root: string;
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'chat-delta-journal-segmented-'));
+  });
+
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it('loads old monolithic format lazily and migrates into immutable segments on checkpoint', async () => {
+    const store = await createMonolithicScopeWithTabs(
+      join(root, 'old'),
+      'scope',
+      16,
+    );
+    await promoteToDeltaJournal(store);
+
+    // Pre-checkpoint: plain old monolithic live-index.json, no segments dir.
+    const rawBefore: unknown = JSON.parse(
+      await readFile(join(store.directory, 'live-index.json'), 'utf8'),
+    );
+    expect(rawBefore).not.toHaveProperty('liveIndexSegments');
+    await expect(
+      stat(join(store.directory, LIVE_INDEX_SEGMENTS_DIRECTORY)),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+
+    const segmentation: LiveIndexSegmentationOptions = {
+      maxActiveTabs: 4,
+      maxActiveBytes: 64 * 1024,
+      maxArchivedSegmentTabs: 4,
+      maxArchivedSegmentBytes: 64 * 1024,
+    };
+    const writer = await ChatDeltaJournalWriter.open(store, {
+      liveIndexSegmentation: segmentation,
+    });
+    expect(writer.indexes().live.tabs).toHaveLength(16);
+
+    const beforeIndexes = writer.indexes();
+    const nextIndexes = structuredClone(beforeIndexes);
+    nextIndexes.live.revision += 1;
+    nextIndexes.archive.revision = nextIndexes.live.revision;
+    nextIndexes.live.tabs[0].title = 'updated-hot-tab';
+    nextIndexes.recovery.mutationIds = [
+      ...nextIndexes.recovery.mutationIds,
+      'm-migrate-1',
+    ];
+    expect(
+      (
+        await writer.commit({
+          expectedRevision: beforeIndexes.live.revision,
+          next: nextIndexes,
+          writes: [],
+          mutationIds: ['m-migrate-1'],
+        })
+      ).applied,
+    ).toBe(true);
+    const checkpointed = await writer.checkpoint();
+    expect(checkpointed.live.tabs).toHaveLength(16);
+    expect(checkpointed.live.tabs[0].title).toBe('updated-hot-tab');
+
+    // On disk: live-index.json is now segmented and bounded, with archived
+    // segment files under live-index-segments/.
+    const rawAfter: unknown = JSON.parse(
+      await readFile(join(store.directory, 'live-index.json'), 'utf8'),
+    );
+    expect(rawAfter).toMatchObject({
+      version: 3,
+      revision: nextIndexes.live.revision,
+      liveIndexSegments: {
+        format: LIVE_INDEX_SEGMENT_FORMAT,
+      },
+    });
+    if (
+      typeof rawAfter === 'object' &&
+      rawAfter !== null &&
+      'tabs' in rawAfter &&
+      Array.isArray(rawAfter.tabs)
+    ) {
+      expect(rawAfter.tabs.length).toBeLessThanOrEqual(4);
+    }
+
+    // Lazy loader reads zero archived segments until a cold tab is requested,
+    // and then loads only the single segment owning that tab.
+    const loader = await openLiveIndexSegmentLoader(store.directory, 'scope');
+    expect(loader.isSegmented).toBe(true);
+    expect(loader.segmentDescriptors.length).toBeGreaterThanOrEqual(3);
+    expect(loader.loadedSegmentIds()).toEqual([]);
+
+    const coldSegment = loader.segmentDescriptors[0];
+    const coldTabId = coldSegment.tabIds[0];
+    const loadedColdTab = await loader.getTab(coldTabId);
+    expect(loadedColdTab?.id).toBe(coldTabId);
+    expect(loader.loadedSegmentIds()).toEqual([coldSegment.id]);
+
+    // Fresh writer, replay helper, and ChatStorageV2.indexes() all reconstruct
+    // the exact canonical indexes in original tab order.
+    const reopened = await ChatDeltaJournalWriter.open(store, {
+      liveIndexSegmentation: segmentation,
+    });
+    expect(JSON.stringify(reopened.indexes())).toBe(
+      JSON.stringify(checkpointed),
+    );
+    const replayed = await openReplayedChatScope(
+      { directory: store.directory, scopeId: 'scope' },
+      assertChatStorageIndexes,
+    );
+    try {
+      expect(JSON.stringify(replayed.indexes)).toBe(
+        JSON.stringify(checkpointed),
+      );
+    } finally {
+      await replayed.dispose();
+    }
+    expect(JSON.stringify(await store.indexes())).toBe(
+      JSON.stringify(checkpointed),
+    );
+  });
+
+  it('rolls over segments, preserves immutability on hot writes, compacts dead segments, and demotes cleanly', async () => {
+    const store = await createMonolithicScopeWithTabs(
+      join(root, 'rollover'),
+      'scope',
+      12,
+    );
+    await promoteToDeltaJournal(store);
+    const segmentation: LiveIndexSegmentationOptions = {
+      maxActiveTabs: 3,
+      maxActiveBytes: 64 * 1024,
+      maxArchivedSegmentTabs: 3,
+      maxArchivedSegmentBytes: 64 * 1024,
+    };
+    const writer = await ChatDeltaJournalWriter.open(store, {
+      liveIndexSegmentation: segmentation,
+    });
+
+    const commitLiveMutation = async (
+      mutationId: string,
+      mutate: (next: ReturnType<ChatDeltaJournalWriter['indexes']>) => void,
+    ): Promise<void> => {
+      const current = writer.indexes();
+      const next = structuredClone(current);
+      next.live.revision += 1;
+      next.archive.revision = next.live.revision;
+      next.recovery.mutationIds = [...next.recovery.mutationIds, mutationId];
+      mutate(next);
+      expect(
+        (
+          await writer.commit({
+            expectedRevision: current.live.revision,
+            next,
+            writes: [],
+            mutationIds: [mutationId],
+          })
+        ).applied,
+      ).toBe(true);
+    };
+
+    // Checkpoint 1: triggers initial segment rollover.
+    await commitLiveMutation('r-1', (next) => {
+      next.live.tabs[0].title = 'active-v1';
+    });
+    await writer.checkpoint();
+
+    const segmentsDir = join(store.directory, LIVE_INDEX_SEGMENTS_DIRECTORY);
+    const segFilesAfter1 = (await readdir(segmentsDir)).sort();
+    expect(segFilesAfter1.length).toBeGreaterThanOrEqual(3);
+    const segStatsBefore = new Map(
+      await Promise.all(
+        segFilesAfter1.map(async (name) => {
+          const info = await stat(join(segmentsDir, name), { bigint: true });
+          return [name, `${info.ino}:${info.mtimeNs}:${info.size}`] as const;
+        }),
+      ),
+    );
+
+    // Checkpoint 2: update ONLY the hot active tab; immutable archived segments
+    // must NOT be rewritten on disk.
+    await commitLiveMutation('r-2', (next) => {
+      next.live.tabs[0].title = 'active-v2';
+    });
+    await writer.checkpoint();
+
+    const segFilesAfter2 = (await readdir(segmentsDir)).sort();
+    expect(segFilesAfter2).toEqual(segFilesAfter1);
+    for (const name of segFilesAfter2) {
+      const info = await stat(join(segmentsDir, name), { bigint: true });
+      expect(`${info.ino}:${info.mtimeNs}:${info.size}`).toBe(
+        segStatsBefore.get(name),
+      );
+    }
+
+    // Checkpoint 3: mutate every tab in the first archived segment so that
+    // segment becomes 100% superseded and is pruned after publication.
+    const loader = await openLiveIndexSegmentLoader(store.directory, 'scope');
+    const doomedSegment = loader.segmentDescriptors[0];
+    const doomedIds = new Set(doomedSegment.tabIds);
+    await commitLiveMutation('r-3', (next) => {
+      for (const tab of next.live.tabs) {
+        if (doomedIds.has(tab.id)) tab.title = `promoted-${tab.id}`;
+      }
+    });
+    const afterCompaction = await writer.checkpoint();
+    const segFilesAfter3 = await readdir(segmentsDir);
+    expect(segFilesAfter3).not.toContain(`${doomedSegment.id}.json`);
+    for (const tab of afterCompaction.live.tabs) {
+      if (doomedIds.has(tab.id)) expect(tab.title).toBe(`promoted-${tab.id}`);
+    }
+
+    // Demotion back to v2 restores plain monolithic live-index.json and removes
+    // live-index-segments/.
+    expect(await demoteFromDeltaJournal(store, { writer })).toBe(true);
+    const demotedLive: unknown = JSON.parse(
+      await readFile(join(store.directory, 'live-index.json'), 'utf8'),
+    );
+    expect(demotedLive).not.toHaveProperty('liveIndexSegments');
+    await expect(stat(segmentsDir)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(JSON.stringify(await store.indexes())).toBe(
+      JSON.stringify(afterCompaction),
+    );
+  });
+
+  it.each<DeltaJournalBoundary>([
+    'checkpoint-transcripts-applied',
+    'checkpoint-live-segments-written',
+    'checkpoint-metadata-staged',
+    'checkpoint-publishing-marked',
+    'checkpoint-indexes-published',
+    'checkpoint-journal-rotated',
+  ])(
+    'recovers cleanly from a crash at %s during a segmented checkpoint',
+    async (crashBoundary) => {
+      const store = await createMonolithicScopeWithTabs(
+        join(root, `crash-${crashBoundary}`),
+        'scope',
+        12,
+      );
+      await promoteToDeltaJournal(store);
+      const segmentation: LiveIndexSegmentationOptions = {
+        maxActiveTabs: 3,
+        maxArchivedSegmentTabs: 3,
+      };
+      const crashingWriter = await ChatDeltaJournalWriter.open(store, {
+        liveIndexSegmentation: segmentation,
+        onBoundary: (point) =>
+          point === crashBoundary
+            ? Promise.reject(new Error(`Simulated crash at ${point}`))
+            : Promise.resolve(),
+      });
+
+      const current = crashingWriter.indexes();
+      const expected = structuredClone(current);
+      expected.live.revision += 1;
+      expected.archive.revision = expected.live.revision;
+      expected.live.tabs[0].title = `survived-${crashBoundary}`;
+      expected.live.tabs[5].title = `archived-survived-${crashBoundary}`;
+      expected.recovery.mutationIds = [
+        ...expected.recovery.mutationIds,
+        `mut-${crashBoundary}`,
+      ];
+      expect(
+        (
+          await crashingWriter.commit({
+            expectedRevision: current.live.revision,
+            next: expected,
+            writes: [],
+            mutationIds: [`mut-${crashBoundary}`],
+          })
+        ).applied,
+      ).toBe(true);
+
+      await expect(crashingWriter.checkpoint()).rejects.toThrow(
+        `Simulated crash at ${crashBoundary}`,
+      );
+      expect(crashingWriter.isOpen()).toBe(false);
+
+      // Reopen recovers either by resuming the publishing checkpoint or
+      // replaying the journal from the prior checkpoint.
+      const recovered = await ChatDeltaJournalWriter.open(store, {
+        liveIndexSegmentation: segmentation,
+      });
+      expect(recovered.revision).toBe(expected.live.revision);
+      expect(recovered.indexes().live.tabs[0].title).toBe(
+        `survived-${crashBoundary}`,
+      );
+      expect(recovered.indexes().live.tabs[5].title).toBe(
+        `archived-survived-${crashBoundary}`,
+      );
+      expect(JSON.stringify(recovered.indexes())).toBe(
+        JSON.stringify(expected),
+      );
+      await recovered.checkpoint();
+
+      // No leftover marker or staged checkpoint files remain.
+      await expect(
+        stat(join(store.directory, DELTA_CHECKPOINT_MARKER_NAME)),
+      ).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(
+        stat(
+          join(
+            store.directory,
+            `live-index.json${DELTA_CHECKPOINT_STAGED_SUFFIX}`,
+          ),
+        ),
+      ).rejects.toMatchObject({ code: 'ENOENT' });
+    },
+  );
+
+  it('recovers from missing marker / partial staged checkpoint files by journal replay and fails closed on corrupt segments', async () => {
+    const store = await createMonolithicScopeWithTabs(
+      join(root, 'partial-recovery'),
+      'scope',
+      10,
+    );
+    await promoteToDeltaJournal(store);
+    const segmentation: LiveIndexSegmentationOptions = {
+      maxActiveTabs: 3,
+      maxArchivedSegmentTabs: 3,
+    };
+
+    // Establish an initial segmented checkpoint.
+    let writer = await ChatDeltaJournalWriter.open(store, {
+      liveIndexSegmentation: segmentation,
+    });
+    const commitStep = async (
+      w: ChatDeltaJournalWriter,
+      mutationId: string,
+      title: string,
+    ): Promise<ReturnType<ChatDeltaJournalWriter['indexes']>> => {
+      const current = w.indexes();
+      const next = structuredClone(current);
+      next.live.revision += 1;
+      next.archive.revision = next.live.revision;
+      next.live.tabs[0].title = title;
+      next.recovery.mutationIds = [...next.recovery.mutationIds, mutationId];
+      expect(
+        (
+          await w.commit({
+            expectedRevision: current.live.revision,
+            next,
+            writes: [],
+            mutationIds: [mutationId],
+          })
+        ).applied,
+      ).toBe(true);
+      return next;
+    };
+
+    await commitStep(writer, 'p-1', 'step-1');
+    await writer.checkpoint();
+
+    // Commit step 2 (durable in delta-journal.log) without checkpointing, then
+    // plant truncated staged checkpoint files and a stale segment `.tmp` file
+    // with no checkpoint marker (simulating crash mid-staging).
+    const expectedAfter2 = await commitStep(writer, 'p-2', 'step-2-replayed');
+    await writeFile(
+      join(store.directory, `live-index.json${DELTA_CHECKPOINT_STAGED_SUFFIX}`),
+      '{"version":2,"truncated',
+    );
+    const staleTempSegment = join(
+      store.directory,
+      LIVE_INDEX_SEGMENTS_DIRECTORY,
+      'seg-000099-0123456789abcdef.json.11111111-2222-3333-4444-555555555555.tmp',
+    );
+    await writeFile(staleTempSegment, '{"partial');
+
+    writer = await ChatDeltaJournalWriter.open(store, {
+      liveIndexSegmentation: segmentation,
+    });
+    expect(JSON.stringify(writer.indexes())).toBe(
+      JSON.stringify(expectedAfter2),
+    );
+    await expect(stat(staleTempSegment)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    await expect(
+      stat(
+        join(
+          store.directory,
+          `live-index.json${DELTA_CHECKPOINT_STAGED_SUFFIX}`,
+        ),
+      ),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // Also simulate a mid-rename crash: stage publishing checkpoint, crash at
+    // `checkpoint-publishing-marked`, manually rename ONLY `live-index.json`,
+    // and verify recovery finishes renaming archive + recovery indexes.
+    const midRenameWriter = await ChatDeltaJournalWriter.open(store, {
+      liveIndexSegmentation: segmentation,
+      onBoundary: (point) =>
+        point === 'checkpoint-publishing-marked'
+          ? Promise.reject(new Error('Crash mid-publish'))
+          : Promise.resolve(),
+    });
+    const expectedAfter3 = await commitStep(
+      midRenameWriter,
+      'p-3',
+      'step-3-mid-rename',
+    );
+    await expect(midRenameWriter.checkpoint()).rejects.toThrow(
+      'Crash mid-publish',
+    );
+    await rename(
+      join(store.directory, `live-index.json${DELTA_CHECKPOINT_STAGED_SUFFIX}`),
+      join(store.directory, 'live-index.json'),
+    );
+    const recoveredMidRename = await ChatDeltaJournalWriter.open(store, {
+      liveIndexSegmentation: segmentation,
+    });
+    expect(JSON.stringify(recoveredMidRename.indexes())).toBe(
+      JSON.stringify(expectedAfter3),
+    );
+
+    // Corrupt a referenced archived segment on disk -> must fail closed with
+    // ChatDeltaJournalIntegrityError (never silently drop tabs).
+    const loader = await openLiveIndexSegmentLoader(store.directory, 'scope');
+    const firstSeg = loader.segmentDescriptors[0];
+    await writeFile(
+      join(
+        store.directory,
+        LIVE_INDEX_SEGMENTS_DIRECTORY,
+        `${firstSeg.id}.json`,
+      ),
+      'corrupted-segment-bytes',
+    );
+    await expect(ChatDeltaJournalWriter.open(store)).rejects.toBeInstanceOf(
+      ChatDeltaJournalIntegrityError,
+    );
+  });
+
+  it('maintains replay equivalence under randomized commands with aggressive segment rollover', async () => {
+    const random = seededRandom(9870);
+    const model: Model = {
+      random,
+      ordinal: 0,
+      streaming: new Map(),
+      deleted: [],
+      mutationIds: [],
+    };
+    const initialChats = Array.from({ length: 6 }, (_, i) => ({
+      id: `c${i}`,
+      messages: [message(`init-m${i}`, `hello ${i}`, 'user', i + 1)],
+    }));
+    const v2 = await createV2Scope(
+      join(root, 'prop-v2'),
+      'scope',
+      initialChats,
+    );
+    const journal = await cloneScope(v2, join(root, 'prop-journal'), 'scope');
+    await promoteToDeltaJournal(journal);
+    const segmentation: LiveIndexSegmentationOptions = {
+      maxActiveTabs: 3,
+      maxArchivedSegmentTabs: 3,
+    };
+    let writer = await ChatDeltaJournalWriter.open(journal, {
+      liveIndexSegmentation: segmentation,
+    });
+    const backend = new ChatStateV2Backend(v2);
+    await backend.load();
+    const recorder = recordV2Commits(backend.storage, []);
+    try {
+      for (let step = 0; step < 20; step += 1) {
+        const command = chooseCommand(model, await backend.state());
+        const mutationId = next(model, 'seg-mut-');
+        try {
+          await backend.transact(command.build, {
+            ...command.options,
+            source: 'automation',
+            mutationId,
+          });
+        } catch {
+          // Rejected mutations are valid in the property sequence.
+        }
+        for (const commit of recorder.commits.splice(0)) {
+          if (writer.checkpointRequiredFor(commit.writes.map((w) => w.chatId)))
+            await writer.checkpoint();
+          await publishArtifacts(v2, journal);
+          expect((await writer.commit(commit)).applied).toBe(true);
+        }
+        if (step % 4 === 0) await writer.checkpoint();
+        if (step % 7 === 0)
+          writer = await ChatDeltaJournalWriter.open(journal, {
+            liveIndexSegmentation: segmentation,
+          });
+        expect(await replayedScopeState(journal)).toEqual(
+          await v2ScopeState(v2),
+        );
+      }
+      await writer.checkpoint();
+      expect(await replayedScopeState(journal)).toEqual(await v2ScopeState(v2));
+    } finally {
+      recorder.stop();
+    }
+  }, 120_000);
+
+  it('preserves a large index across off-thread migration, hot checkpoints and restart', async () => {
+    // Synthesize a ~10 MB monolithic live-index.json (500 tabs * ~20 KiB each).
+    const store = await createMonolithicScopeWithTabs(
+      join(root, 'large-index'),
+      'scope',
+      500,
+      20_000,
+    );
+    await promoteToDeltaJournal(store);
+
+    const originalSize = (await stat(join(store.directory, 'live-index.json')))
+      .size;
+    expect(originalSize).toBeGreaterThan(9 * 1024 * 1024);
+
+    const writer = await ChatDeltaJournalWriter.open(store);
+
+    // Commit 1: lazy migration of the ~10 MB monolithic index into immutable
+    // segments off-thread.
+    const current1 = writer.indexes();
+    const next1 = structuredClone(current1);
+    next1.live.revision += 1;
+    next1.archive.revision = next1.live.revision;
+    next1.live.tabs[0].title = 'hot-tab-after-migration';
+    next1.recovery.mutationIds = [...next1.recovery.mutationIds, 'large-1'];
+    expect(
+      (
+        await writer.commit({
+          expectedRevision: current1.live.revision,
+          next: next1,
+          writes: [],
+          mutationIds: ['large-1'],
+        })
+      ).applied,
+    ).toBe(true);
+
+    // The migration must really run on the worker: a silent in-process
+    // fallback would still produce identical files.
+    const segmentSpy = jest.spyOn(
+      CheckpointWorkerSession.prototype,
+      'writeArchivedSegment',
+    );
+    const indexSpy = jest.spyOn(
+      CheckpointWorkerSession.prototype,
+      'writeStagedIndex',
+    );
+    const migration = await writer.checkpoint();
+    expect(segmentSpy).toHaveBeenCalled();
+    expect(indexSpy).toHaveBeenCalledTimes(3);
+    for (const result of [
+      ...segmentSpy.mock.results,
+      ...indexSpy.mock.results,
+    ]) {
+      expect(result.type).toBe('return');
+      await expect(result.value).resolves.toBeDefined();
+    }
+    expect(migration.live.tabs).toHaveLength(500);
+    // Active live-index.json shrank dramatically (< 2 MiB vs > 9 MiB).
+    const migratedLiveSize = (
+      await stat(join(store.directory, 'live-index.json'))
+    ).size;
+    expect(migratedLiveSize).toBeLessThan(2 * 1024 * 1024);
+
+    // Record archived segment file stats before the hot-path checkpoint.
+    const segmentsDir = join(store.directory, LIVE_INDEX_SEGMENTS_DIRECTORY);
+    const segmentFiles = (await readdir(segmentsDir)).sort();
+    expect(segmentFiles.length).toBeGreaterThanOrEqual(5);
+    const beforeMtimes = new Map(
+      await Promise.all(
+        segmentFiles.map(
+          async (name): Promise<readonly [string, bigint]> => [
+            name,
+            (await stat(join(segmentsDir, name), { bigint: true })).mtimeNs,
+          ],
+        ),
+      ),
+    );
+
+    // Commit 2: hot-path update of 1 active tab; checkpoint must rewrite only
+    // the bounded active segment off-thread without blocking the event loop.
+    const current2 = writer.indexes();
+    const next2 = {
+      live: {
+        ...current2.live,
+        revision: current2.live.revision + 1,
+        tabs: current2.live.tabs.map((tab, i) =>
+          i === 0 ? { ...tab, title: 'hot-tab-steady-state' } : tab,
+        ),
+      },
+      archive: { ...current2.archive, revision: current2.live.revision + 1 },
+      recovery: {
+        ...current2.recovery,
+        mutationIds: [...current2.recovery.mutationIds, 'large-2'],
+      },
+    };
+    expect(
+      (
+        await writer.commit({
+          expectedRevision: current2.live.revision,
+          next: next2,
+          writes: [],
+          mutationIds: ['large-2'],
+        })
+      ).applied,
+    ).toBe(true);
+
+    await writer.checkpoint();
+
+    // No archived segment file was rewritten during the hot-path checkpoint.
+    expect((await readdir(segmentsDir)).sort()).toEqual(segmentFiles);
+    for (const name of segmentFiles) {
+      const mtime = (await stat(join(segmentsDir, name), { bigint: true }))
+        .mtimeNs;
+      expect(mtime).toBe(beforeMtimes.get(name));
+    }
+
+    // Reopen verifies full durability and exact state.
+    const reopened = await ChatDeltaJournalWriter.open(store);
+    expect(reopened.indexes().live.tabs).toHaveLength(500);
+    expect(reopened.indexes().live.tabs[0].title).toBe('hot-tab-steady-state');
+  }, 60_000);
+
+  it('falls back to in-process staging when the checkpoint worker fails', async () => {
+    const store = await createMonolithicScopeWithTabs(
+      join(root, 'worker-fallback'),
+      'scope',
+      40,
+      2_000,
+    );
+    await promoteToDeltaJournal(store);
+    const writer = await ChatDeltaJournalWriter.open(store, {
+      liveIndexSegmentation: { maxActiveTabs: 4, maxArchivedSegmentTabs: 4 },
+    });
+    jest
+      .spyOn(CheckpointWorkerSession.prototype, 'writeArchivedSegment')
+      .mockRejectedValue(new Error('worker heap limit'));
+    jest
+      .spyOn(CheckpointWorkerSession.prototype, 'writeStagedIndex')
+      .mockRejectedValue(new Error('worker heap limit'));
+
+    const current = writer.indexes();
+    const next = structuredClone(current);
+    next.live.revision += 1;
+    next.archive.revision = next.live.revision;
+    next.live.tabs[0].title = 'after-worker-failure';
+    next.recovery.mutationIds = [...next.recovery.mutationIds, 'fallback-1'];
+    expect(
+      (
+        await writer.commit({
+          expectedRevision: current.live.revision,
+          next,
+          writes: [],
+          mutationIds: ['fallback-1'],
+        })
+      ).applied,
+    ).toBe(true);
+
+    // The checkpoint succeeds and the writer is not poisoned.
+    await expect(writer.checkpoint()).resolves.toBeDefined();
+    expect(
+      (await readdir(join(store.directory, LIVE_INDEX_SEGMENTS_DIRECTORY)))
+        .length,
+    ).toBeGreaterThan(0);
+    const reopened = await ChatDeltaJournalWriter.open(store);
+    expect(reopened.indexes().live.tabs).toHaveLength(40);
+    expect(reopened.indexes().live.tabs[0].title).toBe('after-worker-failure');
+  }, 60_000);
+
+  it('rolls a runtime-only change on an archived tab out of the active segment', async () => {
+    const store = await createMonolithicScopeWithTabs(
+      join(root, 'runtime-only'),
+      'scope',
+      12,
+      1_000,
+    );
+    await promoteToDeltaJournal(store);
+    const segmentation: LiveIndexSegmentationOptions = {
+      maxActiveTabs: 3,
+      maxArchivedSegmentTabs: 3,
+      maxActiveBytes: 8 * 1024,
+    };
+    const writer = await ChatDeltaJournalWriter.open(store, {
+      liveIndexSegmentation: segmentation,
+      offThreadCheckpoint: false,
+    });
+    // A checkpoint with no journal records is a no-op, so commit a change to
+    // the newest tab first; the migration then archives the older tabs.
+    const seed = writer.indexes();
+    const seeded = structuredClone(seed);
+    seeded.live.revision += 1;
+    seeded.archive.revision = seeded.live.revision;
+    seeded.live.tabs[seeded.live.tabs.length - 1].title = 'newest-tab';
+    seeded.recovery.mutationIds = [...seeded.recovery.mutationIds, 'seed-1'];
+    expect(
+      (
+        await writer.commit({
+          expectedRevision: seed.live.revision,
+          next: seeded,
+          writes: [],
+          mutationIds: ['seed-1'],
+        })
+      ).applied,
+    ).toBe(true);
+    await writer.checkpoint();
+
+    const current = writer.indexes();
+    const hotId = current.live.tabs[current.live.tabs.length - 1].id;
+    const activeIds = async (): Promise<string[]> => {
+      const raw: unknown = JSON.parse(
+        await readFile(join(store.directory, 'live-index.json'), 'utf8'),
+      );
+      if (
+        typeof raw !== 'object' ||
+        raw === null ||
+        !('tabs' in raw) ||
+        !Array.isArray(raw.tabs)
+      )
+        throw new Error('Expected live index shape');
+      return raw.tabs.map((tab: { id: string }) => tab.id);
+    };
+    // The precondition: the tab is archived, so the next change is runtime-only.
+    const activeBefore = await activeIds();
+    const coldId = current.live.tabs.find(
+      (tab) => !activeBefore.includes(tab.id),
+    )?.id;
+    if (coldId === undefined) throw new Error('Expected an archived tab');
+    expect(Object.keys(current.live.runtimeByChatId)).toContain(coldId);
+    const next = structuredClone(current);
+    next.live.revision += 1;
+    next.archive.revision = next.live.revision;
+    next.live.runtimeByChatId[coldId] = {
+      ...next.live.runtimeByChatId[coldId],
+      queuedMessageIds: Array.from({ length: 2_000 }, (_, i) => `q-${i}`),
+    };
+    next.recovery.mutationIds = [...next.recovery.mutationIds, 'runtime-1'];
+    expect(
+      (
+        await writer.commit({
+          expectedRevision: current.live.revision,
+          next,
+          writes: [],
+          mutationIds: ['runtime-1'],
+        })
+      ).applied,
+    ).toBe(true);
+    await writer.checkpoint();
+
+    // The ~20 KiB runtime entry is archived, not kept in live-index.json.
+    const activeSize = (await stat(join(store.directory, 'live-index.json')))
+      .size;
+    expect(activeSize).toBeLessThan(16 * 1024);
+    const reopened = await ChatDeltaJournalWriter.open(store, {
+      liveIndexSegmentation: segmentation,
+    });
+    expect(reopened.indexes().live.runtimeByChatId[coldId]).toEqual(
+      next.live.runtimeByChatId[coldId],
+    );
+    expect(reopened.indexes().live.tabs.map((tab) => tab.id)).toContain(hotId);
+    expect(await activeIds()).not.toContain(coldId);
+  }, 60_000);
 });

@@ -50,7 +50,7 @@ import {
   WordBoundaryTruncatedText,
 } from '@canopy/ui-shared/components';
 import { WorkspaceDropdown } from '../shared/WorkspaceDropdown';
-import { useSettingsLocationLabel } from '@/lib/navigation/settings-destinations';
+import { LINEAR_SETTINGS_LOCATION } from '@/lib/navigation/settings-destinations';
 
 interface CreateTaskModalProps {
   initialWorkspaceId?: string;
@@ -85,7 +85,6 @@ function CreateFromControl({
   linearAvailable,
   onChange,
 }: CreateFromControlProps): JSX.Element {
-  const linearSettingsLocation = useSettingsLocationLabel('integrations');
   const options: readonly SegmentedControlOption<CreateFromMode>[] = [
     { value: 'new', label: 'New', dataTestId: 'create-task-mode-new' },
     { value: 'branch', label: 'Branch', dataTestId: 'create-task-mode-branch' },
@@ -97,7 +96,7 @@ function CreateFromControl({
       unavailable: !linearAvailable,
       tooltip: linearAvailable
         ? undefined
-        : `Linear tasks require an API key. Add one in ${linearSettingsLocation}.`,
+        : `Linear tasks require an API key. Add one in ${LINEAR_SETTINGS_LOCATION}.`,
     },
   ];
 

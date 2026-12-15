@@ -5,7 +5,9 @@
  * fails only on contradictory or unreadable evidence: a staged daemon carrying
  * the main app's library-validation-off or dyld entitlement, a team-signed app
  * carrying either (CAN-9055 B0), or a daemon whose recorded flavor or build ID
- * differs from the bundle's. Anything merely
+ * differs from the bundle's, or a team-compiled daemon without its
+ * team-signed peer-identity addon beside it (CAN-9055 B1), or one whose app
+ * seal that addon does not find vouching for it (CAN-9921). Anything merely
  * missing (no staged daemon, no bundle build ID, an unclosed fuse) disables
  * the role and is reported. macOS packages stage a development-build daemon
  * (CAN-4950), so the role stays disabled until CAN-4507 adds the build ID.
@@ -15,8 +17,13 @@
 import { isMigrationRolePackageEligible } from '../../packages/core-platform/src/migration-package-eligibility.ts';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import {
+  sealedDaemonResource,
+  teamIdentifierRequirement,
+  teamRequirement,
+} from '../../packages/core-platform/src/peer-identity/static-requirements.ts';
 import { MIGRATION_SIGNING_PATTERNS } from '../../packages/core-runtime/src/node/vault/migration-evidence.ts';
 import {
   brandBuildIdentity,
@@ -24,6 +31,10 @@ import {
   daemonName,
 } from '../../packages/protocol/src/brand.ts';
 import { listBrandIds, loadBrand } from '../brand/load-brand.mjs';
+import { PEER_IDENTITY_FILE } from '../build-peer-identity.mjs';
+import { compiledSigningTeamId } from './signing-team.mjs';
+
+export { compiledSigningTeamId };
 
 // Mirrors generate-electron-builder-config.mjs and canopy-paths.ts (W6).
 const RELEASE_FLAVORS = Object.freeze({
@@ -85,11 +96,7 @@ export function daemonBuildIdentity({ brand, version, env = process.env }) {
   if (env.CANOPY_RELEASE_FLAVOR === undefined)
     throw new Error('CANOPY_BUILD_ID needs an explicit CANOPY_RELEASE_FLAVOR.');
   // CAN-9055 Q2: the launcher's signing team. Unset, the daemon has no migration facts.
-  const teamId = env.CANOPY_SIGNING_TEAM_ID ?? '';
-  if (teamId !== '' && !MIGRATION_SIGNING_PATTERNS.teamId.test(teamId))
-    throw new Error(
-      `CANOPY_SIGNING_TEAM_ID must match ${MIGRATION_SIGNING_PATTERNS.teamId}; found ${JSON.stringify(teamId)}.`,
-    );
+  const teamId = compiledSigningTeamId(env);
   // CAN-9055 Q9a: the release workflow's counter orders builds. Unset, no cross-build resume.
   const buildNumber = env.CANOPY_BUILD_NUMBER ?? '';
   if (buildNumber !== '' && !BUILD_NUMBER_PATTERN.test(buildNumber))
@@ -287,11 +294,12 @@ function readDaemonIdentity(path, violations) {
 function inspectDaemon(
   path,
   bundle,
-  { readEntitlements, appTeamId },
+  { readEntitlements, readTeamId, appTeamId, signingTeamId, readSealed },
   disabled,
   violations,
 ) {
   let entitlements;
+  let seal = null;
   try {
     entitlements = readEntitlements(path);
   } catch (error) {
@@ -304,6 +312,14 @@ function inspectDaemon(
       violations.push(`daemon carries the main-app entitlement ${key}`);
 
   const identity = readDaemonIdentity(daemonIdentityPath(path), violations);
+  // CAN-9921: a build with a signing team ships a release daemon, whose seal is read below.
+  if (
+    signingTeamId !== '' &&
+    (identity === null || identity?.flavor === DEVELOPMENT_FLAVOR)
+  )
+    violations.push(
+      "this build's signing team needs a release daemon identity",
+    );
   if (identity === null) disabled.push('daemon:identity-missing');
   else if (identity === undefined) {
     // Present but unusable: already a violation.
@@ -319,20 +335,85 @@ function inspectDaemon(
       violations.push(
         `daemon build ${identity.buildId} differs from bundle build ${bundle.buildId}`,
       );
-    // CAN-9055: a daemon compiled for one signing team must ship in its app.
-    if (
-      typeof identity.teamId === 'string' &&
-      identity.teamId !== '' &&
-      appTeamId() !== identity.teamId
-    )
-      violations.push(
-        "daemon's compiled signing team is not the team that signed the app",
-      );
+    const claimed = identity.teamId ?? '';
+    if (typeof claimed !== 'string')
+      violations.push('daemon identity teamId is not a string');
+    // CAN-9921: a team on either side needs the seal; neither is unsigned packaging.
+    else if (claimed !== '' || signingTeamId !== '') {
+      // CAN-9055: a daemon compiled for one signing team must ship in its app.
+      if (appTeamId() !== claimed)
+        violations.push(
+          "daemon's compiled signing team is not the team that signed the app",
+        );
+      // CAN-9055 B1: main reads the daemon's cdhash through this addon.
+      const addon = join(dirname(path), PEER_IDENTITY_FILE);
+      // CAN-9921: the addon is loaded only under this build's own signing
+      // team, never a team the inspected bundle claims.
+      if (signingTeamId === '')
+        violations.push(
+          'trusted signing team not configured (set CANOPY_SIGNING_TEAM_ID with CANOPY_BUILD_ID)',
+        );
+      else if (claimed !== signingTeamId)
+        violations.push(
+          "daemon's compiled signing team is not this build's signing team",
+        );
+      else if (!existsSync(addon))
+        violations.push('peer-identity addon is missing beside the daemon');
+      else if (readTeamId(addon) !== signingTeamId)
+        violations.push(
+          "peer-identity addon is not signed by the daemon's team",
+        );
+      else {
+        // CAN-9921: main takes that cdhash only through the app's seal.
+        try {
+          seal = readSealed(addon, signingTeamId, basename(path));
+        } catch (error) {
+          seal = { state: 'refused', reason: error.message };
+        }
+        if (seal.state !== 'satisfied')
+          violations.push(
+            `the app's seal does not vouch for the staged daemon: ${seal.reason}`,
+          );
+      }
+    }
   }
   return {
     path,
     entitlements: Object.keys(entitlements).sort(),
     identity: identity ?? null,
+    seal,
+  };
+}
+
+/**
+ * The bundled addon's sealed read of the app's daemon (CAN-9921), as main
+ * does it, with its duration in ms. The addon is loaded only once its own
+ * signature verifies under the team: it comes from the app being inspected.
+ */
+export function readSealedDaemonCdhash({ appPath, addon, team, identifier }) {
+  // codesign via PATH: the packaging env is trusted; a shadowed PATH is already game over.
+  const verified = spawnSync('codesign', [
+    '--verify',
+    '--strict',
+    '-R',
+    `=${teamRequirement(team)}`,
+    addon,
+  ]);
+  if (verified.status !== 0)
+    return { state: 'refused', reason: 'addon signature', ms: 0 };
+  const module = { exports: {} };
+  process.dlopen(module, addon);
+  const started = performance.now();
+  const result = module.exports.sealedDaemonCdhash?.(
+    appPath,
+    sealedDaemonResource(identifier),
+    teamRequirement(team),
+    teamIdentifierRequirement(team, identifier),
+  ) ?? { state: 'refused', reason: 'unavailable' };
+  return {
+    state: result.state,
+    reason: result.reason,
+    ms: Math.round(performance.now() - started),
   };
 }
 
@@ -344,6 +425,8 @@ export function inspectMigrationRolePackage({
   readInfoPlist = readPlist,
   readEntitlements = readCodeSignEntitlements,
   readTeamId = readCodeSignTeamId,
+  readSealedCdhash = readSealedDaemonCdhash,
+  signingTeamId = compiledSigningTeamId(),
 }) {
   const info = readInfoPlist(join(appPath, 'Contents', 'Info.plist'));
   const identifier = String(info.CFBundleIdentifier ?? '');
@@ -383,7 +466,14 @@ export function inspectMigrationRolePackage({
       : inspectDaemon(
           staged[0],
           bundle,
-          { readEntitlements, appTeamId: () => readTeamId(appPath) },
+          {
+            readEntitlements,
+            readTeamId,
+            appTeamId: () => readTeamId(appPath),
+            signingTeamId,
+            readSealed: (addon, team, identifier) =>
+              readSealedCdhash({ appPath, addon, team, identifier }),
+          },
           disabled,
           violations,
         );
@@ -426,6 +516,11 @@ export function formatMigrationRoleReport(report) {
     `  bundle: ${bundle.identifier} (${flavor}), build ${bundle.buildId ?? 'none'}`,
     `  fuses (${fuses.source}): ${ELECTRON_FUSES.map((name) => `${name}=${fuses.states[name]}`).join(' ')}`,
     `  daemon: ${daemon ? `${daemon.path}; entitlements [${daemon.entitlements.join(', ')}]` : 'not staged'}`,
+    ...(daemon?.seal
+      ? [
+          `  daemon seal: ${daemon.seal.state}${daemon.seal.reason ? ` (${daemon.seal.reason})` : ''}${daemon.seal.ms === undefined ? '' : ` in ${daemon.seal.ms} ms`}`,
+        ]
+      : []),
     ...report.disabledReasons.map((reason) => `  disabled: ${reason}`),
     ...report.violations.map((violation) => `  violation: ${violation}`),
   ].join('\n');

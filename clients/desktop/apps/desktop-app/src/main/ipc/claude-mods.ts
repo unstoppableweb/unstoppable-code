@@ -7,12 +7,11 @@ import {
 } from '@canopy/protocol/claude-mods';
 import { parseClaudeModSurfaceCommandArgs } from '@canopy/protocol/extension-ui';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
-import { runClaudeModSurfaceCommand } from '../agents/claude-mod-surface-bridge';
+import { claudeRuntime } from '@canopy/core-runtime/node/agent/providers/claude';
 import {
-  getClaudeModsState,
-  updateClaudeModsState,
-} from '../lib/claude-mod-admission-service';
-import { broadcastCommittedPreferences } from './preferences';
+  getClaudeModsInDaemon,
+  updateClaudeModsInDaemon,
+} from '../lib/daemon-claude-mods-route';
 import { registerIpcHandler } from './register';
 
 export function registerClaudeModsHandlers(): void {
@@ -23,7 +22,7 @@ export function registerClaudeModsHandlers(): void {
       if (parsedArgs === null) {
         throw new Error('Invalid Claude Mod get arguments.');
       }
-      return await getClaudeModsState(parsedArgs);
+      return await getClaudeModsInDaemon(parsedArgs);
     },
   );
 
@@ -32,7 +31,7 @@ export function registerClaudeModsHandlers(): void {
     async (_event, request: unknown): Promise<ClaudeModsUpdateResult> => {
       const update = parseClaudeModsUpdate(request);
       if (update === null) return { ok: false, code: 'invalid-input' };
-      return await updateClaudeModsState(update, broadcastCommittedPreferences);
+      return await updateClaudeModsInDaemon(update);
     },
   );
 
@@ -43,7 +42,7 @@ export function registerClaudeModsHandlers(): void {
       if (parsed === null) {
         throw new Error('Invalid Claude Mod surface command.');
       }
-      await runClaudeModSurfaceCommand(parsed);
+      await claudeRuntime().runClaudeModSurfaceCommand(parsed);
     },
   );
 }

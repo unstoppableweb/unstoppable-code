@@ -2,7 +2,12 @@ import type { ComponentType, JSX, ReactNode, SVGProps } from 'react';
 import type { AgentExecutionHarness } from '@canopy/protocol/models';
 import { Button } from '../primitives/Button';
 import { ComponentSection } from './ComponentSection';
-import { CheckIcon, GitHubIcon, RefreshIcon } from '../icons/AppIcons';
+import {
+  CheckIcon,
+  GitHubIcon,
+  InfoIcon,
+  RefreshIcon,
+} from '../icons/AppIcons';
 import { ClaudeLogo } from '../icons/ClaudeLogo';
 import { CodexLogo } from '../icons/CodexLogo';
 import { CursorLogo } from '../icons/CursorLogo';
@@ -10,6 +15,11 @@ import { OpenCodeLogo } from '../icons/OpenCodeLogo';
 import { AntigravityLogo } from '../icons/AntigravityLogo';
 import { DataTable } from '../primitives/DataTable';
 import { Tooltip } from '../primitives/Tooltip';
+import type {
+  CustomizeHarnessSupportLabel,
+  WorksWithMarketplace,
+} from '../lib/customize-harness-rows';
+import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import { useItemStateMarks } from './ItemStateMark';
 import { DetailFactError } from './CapabilityDetailLayout';
 
@@ -159,9 +169,81 @@ interface PluginHarnessConnectionsProps {
     readonly control?: ReactNode;
     /** That setting's failure, said on its row instead of a page banner. */
     readonly error?: string;
+    /** How the harness runs the plugin, beside its status (CAN-7546). */
+    readonly supportLabel?: CustomizeHarnessSupportLabel;
+    /**
+     * Where the version serving this harness comes from (CAN-7546). One row
+     * with it gives the table its Marketplace column and lists the harnesses
+     * the plugin runs on first; an MCP server's rows never carry it.
+     */
+    readonly marketplace?: WorksWithMarketplace;
   })[];
   /** The table's accessible caption; it names the kind of item. */
   caption?: string;
+}
+
+/** Installed, then not installed, then not known yet, then not supported. */
+function installationRank({
+  installation,
+}: PluginHarnessConnectionRow): number {
+  switch (installation) {
+    case 'Installed':
+      return 0;
+    case 'Not installed':
+      return 1;
+    case 'Not supported':
+      return 3;
+    default:
+      return 2;
+  }
+}
+
+/** The marketplace's own name: user-authored, so session replay masks it. */
+function MarketplaceCell({
+  marketplace,
+  testId,
+}: {
+  marketplace: WorksWithMarketplace | undefined;
+  testId: string;
+}): JSX.Element {
+  const name = <span className={REPLAY_MASK_CLASS}>{marketplace?.name}</span>;
+  return (
+    <span data-testid={testId}>
+      {marketplace?.onOpen ? (
+        <Button variant="link" onClick={marketplace.onOpen}>
+          {name}
+        </Button>
+      ) : (
+        name
+      )}
+    </span>
+  );
+}
+
+/** "Partial" with what that means, on hover, keyboard focus or a press. */
+function HarnessSupportLabel({
+  support,
+  testId,
+}: {
+  support: CustomizeHarnessSupportLabel;
+  testId: string;
+}): JSX.Element {
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1 fg-secondary">
+      <span data-testid={testId}>{support.label}</span>
+      <Tooltip label={support.tip} showOnPress>
+        <span
+          tabIndex={0}
+          role="img"
+          aria-label={`${support.label}: ${support.tip}`}
+          data-testid={`${testId}-info`}
+          className="focus-ring relative inline-flex rounded-sm fg-tertiary before:absolute before:-inset-0.5 before:content-[''] pointer-coarse:before:-inset-y-4"
+        >
+          <InfoIcon size={14} aria-hidden="true" />
+        </span>
+      </Tooltip>
+    </span>
+  );
 }
 
 /** One Works with row, with its optional actions, note and setting. */
@@ -174,19 +256,24 @@ export function PluginHarnessConnections({
   // New Customize: the check carries the color; "Installed" stays plain.
   const neutralText = useItemStateMarks();
   if (rows.length === 0) return null;
+  const marketplaceColumn = rows.some((row) => row.marketplace !== undefined);
+  // A stable sort, so each group keeps the harness order.
+  const shownRows = marketplaceColumn
+    ? [...rows].sort((a, b) => installationRank(a) - installationRank(b))
+    : rows;
   return (
     <DataTable
       testId="plugin-harness-connections"
       caption={caption}
       layout="fixed"
-      rows={rows}
+      rows={shownRows}
       rowKey={(row) => row.id}
       rowAttributes={(row) => ({ 'data-testid': `plugin-harness-${row.id}` })}
       columns={[
         {
           key: 'harness',
           header: 'Harness',
-          width: '50%',
+          width: marketplaceColumn ? '24%' : '50%',
           rowHeader: true,
           overflow: 'wrap',
           render: (row) => {
@@ -206,10 +293,28 @@ export function PluginHarnessConnections({
             );
           },
         },
+        ...(marketplaceColumn
+          ? [
+              {
+                key: 'marketplace',
+                header: 'Marketplace',
+                width: '28%',
+                overflow: 'wrap' as const,
+                render: (row: PluginWorksWithRow): JSX.Element => (
+                  <MarketplaceCell
+                    marketplace={row.marketplace}
+                    testId={`plugin-harness-${row.id}-marketplace`}
+                  />
+                ),
+              },
+            ]
+          : []),
         {
           key: 'installation',
           header: 'Installation',
           align: 'right',
+          // Three columns leave less room: a long note or label wraps.
+          overflow: marketplaceColumn ? 'wrap' : 'nowrap',
           tone: (row) =>
             neutralText
               ? row.installation === 'Installed'
@@ -221,12 +326,15 @@ export function PluginHarnessConnections({
           render: (row) => (
             <span
               className={
-                row.via
-                  ? 'flex min-w-0 items-center justify-end gap-3'
-                  : 'inline-flex items-center justify-end gap-3'
+                marketplaceColumn
+                  ? 'inline-flex flex-wrap items-center justify-end gap-x-3 gap-y-1'
+                  : row.via
+                    ? 'flex min-w-0 items-center justify-end gap-3'
+                    : 'inline-flex items-center justify-end gap-3'
               }
             >
-              {row.via && (
+              {/* The Marketplace cell names the copy instead. */}
+              {row.via && !marketplaceColumn && (
                 <PluginHarnessVia
                   via={row.via}
                   testId={`plugin-harness-${row.id}-via`}
@@ -273,8 +381,17 @@ export function PluginHarnessConnections({
                   </Button>
                 )
               )}
+              {row.supportLabel && (
+                <HarnessSupportLabel
+                  support={row.supportLabel}
+                  testId={`plugin-harness-${row.id}-support`}
+                />
+              )}
               {/* Last, so every row's status lines up at the table's edge. */}
-              <span className="inline-flex shrink-0 items-center gap-1.5">
+              <span
+                className="inline-flex shrink-0 items-center gap-1.5"
+                data-testid={`plugin-harness-${row.id}-installation`}
+              >
                 {row.installation === 'Installed' && (
                   <CheckIcon
                     size={16}

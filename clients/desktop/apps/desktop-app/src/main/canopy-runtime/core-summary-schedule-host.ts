@@ -1,8 +1,11 @@
 import type { CoreSummaryScheduleHost } from '@canopy/core-runtime/node/summary';
-import { hasActiveChatTurnsForWorktree } from '../agents/session-manager';
 import { DESKTOP_SUMMARY_PUBLICATION_HOST } from '../ledger/summary-publication';
 import { isE2eBuild } from '../lib/e2e-gate';
 import { logMainProcessWarn } from '../lib/main-process-logging';
+import {
+  hasActiveChatTurnsForWorktree,
+  hasAgentSessionRuntime,
+} from '@canopy/core-runtime/node/agent/session';
 
 /** The desktop host facts and generation for the core summary schedule (CAN-4114). */
 export function createDesktopSummaryScheduleHost(): CoreSummaryScheduleHost {
@@ -14,7 +17,10 @@ export function createDesktopSummaryScheduleHost(): CoreSummaryScheduleHost {
     isAutomaticSchedulingEnabled: () => !isE2eBuild(),
     cadence: () =>
       DESKTOP_SUMMARY_PUBLICATION_HOST.isEnabled() ? 'ledger' : 'debounce',
+    // The session barrel is a light port (CAN-9873): before the session
+    // runtime is installed no chat turn can be active.
     hasActiveTurns: (scope) =>
+      hasAgentSessionRuntime() &&
       hasActiveChatTurnsForWorktree(scope.workspaceId, scope.worktreeId),
     now: () => Date.now(),
     setTimer: (callback, delayMs) => {

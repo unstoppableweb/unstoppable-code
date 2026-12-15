@@ -33,7 +33,9 @@ import type { PublicShareVersion } from '../sharing';
 
 import {
   getShareablePluginRefKey,
+  normalizePinnedShareablePluginRef,
   normalizeShareablePluginRef,
+  type PinnedShareablePluginRef,
   type ShareablePluginRef,
 } from '../plugins';
 import {
@@ -49,7 +51,7 @@ import {
   type PipelinePackageRef,
   type PipelineShareInstallPin,
 } from '../pipelines/package';
-import { THINKING_LEVELS, type ThinkingLevel } from '../thinking';
+import { THINKING_LEVELS, type StandardThinkingLevel } from '../thinking';
 import {
   isValidatedConfiguredPromptReferences,
   validateConfiguredPromptReferences,
@@ -144,6 +146,43 @@ export const MAX_SHARED_AUTOMATION_RUN_CONDITION_CHARS = 20_000;
  * accept everything version 5 does.
  */
 export const SHARED_AUTOMATION_PIPELINE_TARGET_API_VERSION = 6;
+
+/** CAN-10044: the automation reader version a pin-reading client asks for. */
+export const SHARED_AUTOMATION_READER_VERSION = 2;
+export const SHARED_AUTOMATION_READER_VERSION_HEADER =
+  'X-Shared-Automation-Reader-Version';
+
+/**
+ * CAN-10044 rules A2 and A4: an automation as a reader of `readerVersion`
+ * may read it. A reader before version 2 doesn't read plugin pins, so it
+ * gets the document without them; the content hash covers that projection.
+ * Only the `revision` key is removed, so every other key keeps its order,
+ * and a document without a pin comes back as the same object.
+ */
+export function automationForReader(
+  document: SharedAutomationDocument,
+  readerVersion: number,
+): SharedAutomationDocument {
+  if (readerVersion >= SHARED_AUTOMATION_READER_VERSION) return document;
+  const { action } = document;
+  if (
+    action.type === 'worktree_pipeline' ||
+    !action.plugins.some((ref) => 'revision' in ref)
+  )
+    return document;
+  return {
+    ...document,
+    action: {
+      ...action,
+      plugins: action.plugins.map((ref) => {
+        if (ref.type !== 'plugin' && ref.type !== 'claude_plugin') return ref;
+        const unpinned = { ...ref };
+        delete unpinned.revision;
+        return unpinned;
+      }),
+    },
+  };
+}
 export const SHARED_AUTOMATION_PIPELINE_TARGET_CAPABILITY =
   'automations-pipeline-targets-v6';
 
@@ -323,7 +362,7 @@ export function isSharedAutomationContentHash(value: unknown): value is string {
 /** Canonical protocol thinking levels accepted by shared automations. */
 export const SHARED_AUTOMATION_THINKING_LEVELS = THINKING_LEVELS;
 
-export type SharedAutomationThinkingLevel = ThinkingLevel;
+export type SharedAutomationThinkingLevel = StandardThinkingLevel;
 
 /**
  * Canonical Codex inference speeds. `standard` is the product's "Regular"
@@ -499,7 +538,8 @@ export type SharedAutomationAction =
       /** Version 5 only. */
       pipelineDependencies?: SharedAutomationPipelineDependency[];
       modelConfig?: SharedAutomationModelConfig;
-      plugins: ShareablePluginRef[];
+      /** CAN-10044: a GitHub ref may carry `revision` for reader 2 only. */
+      plugins: PinnedShareablePluginRef[];
     }
   | {
       type: 'standalone_prompt';
@@ -509,7 +549,8 @@ export type SharedAutomationAction =
       /** Version 5 only. */
       pipelineDependencies?: SharedAutomationPipelineDependency[];
       modelConfig?: SharedAutomationModelConfig;
-      plugins: ShareablePluginRef[];
+      /** CAN-10044: a GitHub ref may carry `revision` for reader 2 only. */
+      plugins: PinnedShareablePluginRef[];
     }
   | {
       type: 'worktree_prompt';
@@ -525,7 +566,8 @@ export type SharedAutomationAction =
       /** Version 5 only. */
       pipelineDependencies?: SharedAutomationPipelineDependency[];
       modelConfig?: SharedAutomationModelConfig;
-      plugins: ShareablePluginRef[];
+      /** CAN-10044: a GitHub ref may carry `revision` for reader 2 only. */
+      plugins: PinnedShareablePluginRef[];
       planMode?: boolean;
       interfaceMode?: SharedAutomationInterfaceMode;
     }
@@ -622,6 +664,11 @@ export interface SharedAutomationSummary {
 export interface SharedAutomationDetail extends SharedAutomationSummary {
   /** The full portable automation document. Installs consume this verbatim. */
   automation: SharedAutomationDocument;
+  /**
+   * CAN-10044 rule B1: a workflow share's plugin pins, kept beside the
+   * document. Sent to a pin-reading reader (2) only.
+   */
+  pipelinePluginPins?: PinnedShareablePluginRef[];
 }
 
 export type SharedAutomationInstallSource = Pick<
@@ -1073,7 +1120,10 @@ function validatePrompt(value: unknown): PartResult<string> {
   return { ok: true, value };
 }
 
-function validatePlugins(value: unknown): PartResult<ShareablePluginRef[]> {
+function validatePlugins(
+  value: unknown,
+  keepPluginPins = false,
+): PartResult<PinnedShareablePluginRef[]> {
   if (!Array.isArray(value)) {
     return {
       ok: false,
@@ -1084,10 +1134,16 @@ function validatePlugins(value: unknown): PartResult<ShareablePluginRef[]> {
   // structurally valid ref (tokens, local paths, machine ids) are stripped
   // instead of riding along into the stored document.
   const rawRefs: unknown[] = value;
-  const plugins: ShareablePluginRef[] = [];
+  const plugins: PinnedShareablePluginRef[] = [];
   for (const ref of rawRefs) {
     try {
-      plugins.push(normalizeShareablePluginRef(ref));
+      // CAN-10044 rule A1: a pin-reading parse keeps a valid GitHub pin and
+      // refuses an invalid one; every other parse drops it, as before.
+      plugins.push(
+        keepPluginPins
+          ? normalizePinnedShareablePluginRef(ref)
+          : normalizeShareablePluginRef(ref),
+      );
     } catch {
       return {
         ok: false,
@@ -1102,6 +1158,7 @@ function validatePlugins(value: unknown): PartResult<ShareablePluginRef[]> {
 interface SharedAutomationValidationContext {
   version: SharedAutomationDocument['version'];
   hasCapabilityPackage: boolean;
+  keepPluginPins?: boolean;
 }
 
 function validatePipelineRef(
@@ -1729,7 +1786,10 @@ function validateAction(
     if (!modelConfig.ok) {
       return modelConfig;
     }
-    const plugins = validatePlugins(action.plugins);
+    const plugins = validatePlugins(
+      action.plugins,
+      context.keepPluginPins === true,
+    );
     if (!plugins.ok) {
       return plugins;
     }
@@ -1789,7 +1849,10 @@ function validateAction(
     if (!modelConfig.ok) {
       return modelConfig;
     }
-    const plugins = validatePlugins(action.plugins);
+    const plugins = validatePlugins(
+      action.plugins,
+      context.keepPluginPins === true,
+    );
     if (!plugins.ok) {
       return plugins;
     }
@@ -1863,7 +1926,10 @@ function validateAction(
     if (!modelConfig.ok) {
       return modelConfig;
     }
-    const plugins = validatePlugins(action.plugins);
+    const plugins = validatePlugins(
+      action.plugins,
+      context.keepPluginPins === true,
+    );
     if (!plugins.ok) {
       return plugins;
     }
@@ -1976,6 +2042,57 @@ function validateAction(
   return { ok: false, error: 'Unknown automation action type.' };
 }
 
+/** CAN-10044 rule B1: at most this many workflow plugin pins per share. */
+export const MAX_SHARED_AUTOMATION_PIPELINE_PLUGIN_PINS = 50;
+
+const PIPELINE_PLUGIN_PINS_ERROR =
+  'Workflow plugin pins must all be GitHub plugin refs with a reviewed commit.';
+
+/**
+ * CAN-10044 rule B1: a workflow share's plugin pins. They travel and are
+ * stored beside the document, never inside it, so every reader of the
+ * document (and its content hash) is unchanged. Each is a GitHub `plugin`
+ * or `claude_plugin` ref with its reviewed commit, unique by key; the list
+ * comes back sorted by key. Anything else is refused without echoing it.
+ */
+export function validatePipelinePluginPins(
+  value: unknown,
+): PartResult<PinnedShareablePluginRef[]> {
+  if (
+    !Array.isArray(value) ||
+    value.length > MAX_SHARED_AUTOMATION_PIPELINE_PLUGIN_PINS
+  )
+    return { ok: false, error: PIPELINE_PLUGIN_PINS_ERROR };
+  const entries: unknown[] = value;
+  const byKey = new Map<string, PinnedShareablePluginRef>();
+  for (const entry of entries) {
+    let ref: PinnedShareablePluginRef;
+    try {
+      ref = normalizePinnedShareablePluginRef(entry);
+    } catch {
+      return { ok: false, error: PIPELINE_PLUGIN_PINS_ERROR };
+    }
+    const key = getShareablePluginRefKey(ref);
+    if (
+      (ref.type !== 'plugin' && ref.type !== 'claude_plugin') ||
+      ref.marketplace.type !== 'github' ||
+      ref.revision === undefined ||
+      byKey.has(key)
+    )
+      return { ok: false, error: PIPELINE_PLUGIN_PINS_ERROR };
+    byKey.set(key, ref);
+  }
+  return {
+    ok: true,
+    value: Array.from(byKey.keys())
+      .sort()
+      .flatMap((key) => {
+        const ref = byKey.get(key);
+        return ref === undefined ? [] : [ref];
+      }),
+  };
+}
+
 /** Validation result for one part of a shared automation. */
 export type SharedAutomationPartResult<T> = PartResult<T>;
 
@@ -2060,6 +2177,7 @@ export function validateEmbeddedSharedAutomationPromptFields(fields: {
  */
 export function validateSharedAutomationDocument(
   value: unknown,
+  options: { readonly keepPluginPins?: boolean } = {},
 ): SharedAutomationValidationResult {
   const doc = asRecord(value);
   if (!doc) {
@@ -2127,6 +2245,7 @@ export function validateSharedAutomationDocument(
   const action = validateAction(doc.action, {
     version: doc.version,
     hasCapabilityPackage: doc.capabilityPackage !== undefined,
+    keepPluginPins: options.keepPluginPins === true,
   });
   if (!action.ok) {
     return action;

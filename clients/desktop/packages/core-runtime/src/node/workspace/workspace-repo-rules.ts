@@ -1,9 +1,13 @@
-import type {
-  CanopyCallerDescriptor,
-  CanopyErrorKind,
-  CanopyInstructionHandler,
-  CanopyQueryHandler,
-  CoreWorkspaceRepoRulesErrorCode,
+import {
+  CORE_WORKSPACE_REPO_RULES_GRANTS,
+  type CanopyCallerDescriptor,
+  type CanopyErrorKind,
+  type CanopyInstructionHandler,
+  type CanopyQueryHandler,
+  type CoreWorkspaceRepoRulesComposeParams,
+  type CoreWorkspaceRepoRulesErrorCode,
+  type CoreWorkspaceRepoRulesPresenceParams,
+  type CoreWorkspaceRepoRulesPresenceResult,
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '../../runtime/errors';
 import {
@@ -12,6 +16,24 @@ import {
 } from '../../storage';
 import type { CanopyHandlerContext } from '../../runtime/types';
 import { repoRulesPolicyErrorCode, type RepoRulesPolicy } from './repo-rules';
+
+/** The grants main's repo-rules session asks for on core-daemon (CAN-9912). */
+export const DAEMON_WORKSPACE_REPO_RULES_CALLER_GRANTS = [
+  CORE_WORKSPACE_REPO_RULES_GRANTS.read,
+  CORE_WORKSPACE_REPO_RULES_GRANTS.write,
+] as const;
+
+/**
+ * The marker only the launching desktop's proven peer holds (CAN-9912).
+ * `core.workspace.read` and `write` reach every same-user peer, but rules
+ * read checkouts under the local account's consent, so the module also
+ * requires this marker: windows, the CLI, the bridge and Portal never get it.
+ */
+export const DAEMON_WORKSPACE_REPO_RULES_PEER_GRANT =
+  'core.workspace.repoRules.local';
+export const DAEMON_WORKSPACE_REPO_RULES_PEER_GRANTS: Readonly<
+  CanopyCallerDescriptor['grants']
+> = [DAEMON_WORKSPACE_REPO_RULES_PEER_GRANT];
 
 /** The message the local-only refusal carries, unchanged from the IPC gate. */
 export const REPO_RULES_LOCAL_ONLY_MESSAGE =
@@ -43,6 +65,18 @@ export interface CoreWorkspaceRepoRulesBinding {
   policy: RepoRulesPolicy;
   /** Codes for host failures the policy does not raise, such as a store write. */
   errorCode?: (error: unknown) => CoreWorkspaceRepoRulesErrorCode | undefined;
+  /**
+   * A new chat's session block (CAN-9912): the host resolves the chat's
+   * checkout, which only it can place, and composes under `policy`.
+   */
+  compose(params: CoreWorkspaceRepoRulesComposeParams): Promise<string>;
+  /**
+   * Settings' editor setup hint (CAN-9912): the host resolves the checkouts
+   * a scan would read and lists rule files' metadata only.
+   */
+  presence(
+    params: CoreWorkspaceRepoRulesPresenceParams,
+  ): Promise<CoreWorkspaceRepoRulesPresenceResult>;
 }
 
 /** Host port for `core.workspace.repoRules.*`, loaded on the first call. */
@@ -66,6 +100,14 @@ export interface CoreWorkspaceRepoRulesHandlers {
     >;
     'core.workspace.repoRules.check': CanopyQueryHandler<
       'core.workspace.repoRules.check',
+      CanopyHandlerContext
+    >;
+    'core.workspace.repoRules.compose': CanopyQueryHandler<
+      'core.workspace.repoRules.compose',
+      CanopyHandlerContext
+    >;
+    'core.workspace.repoRules.presence': CanopyQueryHandler<
+      'core.workspace.repoRules.presence',
       CanopyHandlerContext
     >;
   };
@@ -138,8 +180,20 @@ function typedError(
   );
 }
 
-function localSession(context: CanopyHandlerContext): string {
-  if (!isRepoRulesLocalCaller(context.caller))
+export interface CoreWorkspaceRepoRulesHandlerOptions {
+  /**
+   * Who may use the reviews: the local desktop user on the desktop interface
+   * by default. The daemon, whose callers are `local-user`, admits the
+   * launching desktop's proven peer instead (CAN-9912).
+   */
+  isLocalCaller?: (caller: CanopyCallerDescriptor) => boolean;
+}
+
+function localSession(
+  context: CanopyHandlerContext,
+  isLocalCaller: (caller: CanopyCallerDescriptor) => boolean,
+): string {
+  if (!isLocalCaller(context.caller))
     throw new CanopyOperationError(
       {
         kind: 'permission_denied',
@@ -159,15 +213,21 @@ function localSession(context: CanopyHandlerContext): string {
  */
 export function createCoreWorkspaceRepoRulesHandlers(
   host: CoreWorkspaceRepoRulesHost,
+  options: CoreWorkspaceRepoRulesHandlerOptions = {},
 ): CoreWorkspaceRepoRulesHandlers {
+  const isLocalCaller = options.isLocalCaller ?? isRepoRulesLocalCaller;
   const run = async <Result>(
     context: CanopyHandlerContext,
-    operation: (policy: RepoRulesPolicy, session: string) => Promise<Result>,
+    operation: (
+      policy: RepoRulesPolicy,
+      session: string,
+      binding: CoreWorkspaceRepoRulesBinding,
+    ) => Promise<Result>,
   ): Promise<Result> => {
-    const session = localSession(context);
+    const session = localSession(context, isLocalCaller);
     const binding = await host.load();
     try {
-      return await operation(binding.policy, session);
+      return await operation(binding.policy, session, binding);
     } catch (error) {
       throw typedError(error, binding);
     }
@@ -188,6 +248,16 @@ export function createCoreWorkspaceRepoRulesHandlers(
       // (CAN-6368); like status, it is not bound to a review.
       'core.workspace.repoRules.check': ({ workspaceId }, context) =>
         run(context, (policy) => policy.check(workspaceId)),
+      // Compose runs a new chat's session read (CAN-9912); like check, it is
+      // read-only and not bound to a review.
+      'core.workspace.repoRules.compose': (params, context) =>
+        run(context, async (_policy, _session, binding) => ({
+          block: await binding.compose(params),
+        })),
+      // Presence lists file metadata only (CAN-9912); like check, it is
+      // read-only and not bound to a review.
+      'core.workspace.repoRules.presence': (params, context) =>
+        run(context, (_policy, _session, binding) => binding.presence(params)),
     },
     instructions: {
       'core.workspace.repoRules.apply': (params, context) =>

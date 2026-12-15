@@ -10,6 +10,7 @@ import {
   readNavigationScopeKey,
   useStableAiCreditsScope,
 } from '@/lib/aiCreditsScope';
+import { mayChangeCanopyCloudIdentity } from '@/lib/canopyCloudAccountChange';
 
 /**
  * Full AI Credits usage snapshot shared by the sidebar alert coloring and the
@@ -31,10 +32,22 @@ export interface AiCreditsUsage {
   refreshing: boolean;
   /** Force a fresh read of both the cloud state and the routing preference. */
   refresh: () => void;
+  /**
+   * The {@link currentAiCreditsUsageRequestVersion} the shown snapshot's read
+   * started at, or null with no snapshot. A value at or above a version taken
+   * right after an invalidation proves the snapshot came from a read that
+   * started after it, which neither `loading` nor `refreshing` can: both can
+   * be false before the new read has even begun.
+   */
+  readVersion: number | null;
+  /** Prior positive balance hidden by a pending same-account refresh. */
+  pendingPositiveCredits: number | null;
 }
 
 interface Snapshot {
   accountGeneration: number;
+  identityGeneration: number;
+  requestVersion: number;
   state: CanopyCloudAiCreditsState | null;
   routingMode: AiCreditsRoutingMode | null;
   lastUpdatedAt: number | null;
@@ -60,6 +73,15 @@ interface ScopeEntry {
 const entries = new Map<string, ScopeEntry>();
 let requestVersion = 0;
 let accountGeneration = 0;
+let identityGeneration = 0;
+
+/**
+ * The current read version. Each invalidation advances it, so a read stamped
+ * with this value or later started after every invalidation before the call.
+ */
+export function currentAiCreditsUsageRequestVersion(): number {
+  return requestVersion;
+}
 
 function entryFor(key: string): ScopeEntry {
   let entry = entries.get(key);
@@ -143,12 +165,13 @@ export function refreshAiCreditsAfterChargedTurn(): void {
   );
 }
 
-// Drop the cache whenever the cloud account connection changes (connect,
-// disconnect, or API-key change all dispatch this event). Registered once at
-// module load so usage re-reads no matter which surface mounts the hook.
+// Drop the displayed snapshot and cache on account events. A separate identity
+// marker lets the Settings-close check keep a prior positive balance while a
+// same-account read is pending, without retaining it across a possible switch.
 if (typeof window !== 'undefined') {
-  window.addEventListener(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT, () => {
+  window.addEventListener(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT, (event) => {
     accountGeneration += 1;
+    if (mayChangeCanopyCloudIdentity(event)) identityGeneration += 1;
     entries.clear();
     settlementTimers.forEach(clearTimeout);
     settlementTimers = [];
@@ -178,8 +201,10 @@ function preserveBalanceAfterFailedRefresh(
 async function readSnapshot(
   previousState: CanopyCloudAiCreditsState | null,
   scope: AiCreditsScopeRequest | undefined,
+  versionAtRead: number,
 ): Promise<Snapshot> {
   const generationAtRead = accountGeneration;
+  const identityAtRead = identityGeneration;
   const loadCredits = window.api?.loadCanopyCloudAiCredits;
   const loadPreferences = window.api?.loadPreferences;
 
@@ -202,6 +227,8 @@ async function readSnapshot(
 
   return {
     accountGeneration: generationAtRead,
+    identityGeneration: identityAtRead,
+    requestVersion: versionAtRead,
     state: preserveBalanceAfterFailedRefresh(previousState, state),
     routingMode,
     lastUpdatedAt: state?.balance && state.error === null ? Date.now() : null,
@@ -244,6 +271,12 @@ export function useAiCreditsUsage(
     keyedSnapshot.value.accountGeneration === accountGeneration
       ? keyedSnapshot.value
       : null;
+  const pendingCredits =
+    snapshot === null &&
+    keyedSnapshot?.key === key &&
+    keyedSnapshot.value.identityGeneration === identityGeneration
+      ? (keyedSnapshot.value.state?.balance?.credits ?? 0)
+      : 0;
   const setSnapshot = useCallback(
     (value: Snapshot | null): void =>
       // The held snapshot when it is already this one, so re-reading a cached
@@ -295,7 +328,11 @@ export function useAiCreditsUsage(
     setRefreshing(true);
     if (!entry.pending) {
       const activeRequestVersion = requestVersion;
-      const promise = readSnapshot(previousState, stableScope)
+      const promise = readSnapshot(
+        previousState,
+        stableScope,
+        activeRequestVersion,
+      )
         .then((result) => {
           if (activeRequestVersion === requestVersion) {
             entry.cache = result;
@@ -333,6 +370,8 @@ export function useAiCreditsUsage(
       loading: false,
       refreshing: false,
       refresh,
+      readVersion: null,
+      pendingPositiveCredits: null,
     };
   }
   return {
@@ -342,5 +381,7 @@ export function useAiCreditsUsage(
     loading: snapshot === null,
     refreshing,
     refresh,
+    readVersion: snapshot?.requestVersion ?? null,
+    pendingPositiveCredits: pendingCredits > 0 ? pendingCredits : null,
   };
 }

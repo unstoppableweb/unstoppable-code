@@ -1,3 +1,4 @@
+import type { UsageResumeRefusal } from '@canopy/desktop-shared/lib/usage-limit-resume-outlook';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, randomUUID } from 'node:crypto';
@@ -30,6 +31,8 @@ import { claudeTerminalTurnStates } from '../lib/terminal-driven-chat';
 import { isInputLedger } from '@canopy/desktop-shared/chat-input-delivery';
 import {
   matchesUsageResumeBinding,
+  restartResumeCurrent,
+  type RestartResumeInterruption,
   USAGE_RESUME_INELIGIBLE,
   usageResumeBinding,
   findUsageResumeEntry,
@@ -77,7 +80,10 @@ import {
   claimTrustedChatResume,
 } from '../lib/trusted-auto-resume';
 import { isRootUserTurnBoundary } from '@canopy/agent-transcript/lib/turn-boundary';
-import { describeUsageLimitResumePromptKind } from '@canopy/execution-engine/lib/usage-limit-resume-prompt';
+import {
+  describeUsageLimitResumePromptKind,
+  USAGE_LIMIT_RESUME_CONTINUE_PROMPT,
+} from '@canopy/execution-engine/lib/usage-limit-resume-prompt';
 import { describeLastAgentStep } from '@canopy/desktop-shared/lib/interrupted-chat-step';
 import {
   buildUsageLimitedChatGroups,
@@ -94,7 +100,7 @@ import {
   clearPersistedUsageLimitBanner,
   type PersistedUsageLimitBannerSnapshot,
 } from '../lib/chat-usage-limit-cleanup';
-import { getAllActiveSessionInfos } from '../agents/session-manager';
+import { getAllActiveSessionInfos } from '@canopy/core-runtime/node/agent/session';
 import { isRecord } from '../lib/type-guards';
 import { readWorkspaceIndexEntry } from '../lib/sidebar-items';
 import { readWorkspaceWorktrees } from '../lib/workspace-persistence';
@@ -119,7 +125,7 @@ import {
 } from '@canopy/execution-engine/node/pipelines/executor';
 import { createElectronExecutionRuntime } from '../pipelines/execution-runtime';
 import { resumePipelineExecutionFromMain } from '../pipelines/pipeline-resume-service';
-import { isRealWorkspaceTarget } from '../lib/chat-targets';
+import { isRealWorkspaceTarget } from '@canopy/desktop-shared/node/lib/chat-targets';
 import { getCodeReviewTarget } from '../lib/code-review-registry';
 import type { ChatReadSelection } from '../services/chat-state-v2-backend';
 import {
@@ -127,7 +133,7 @@ import {
   worktreeSavedReferences,
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 
-export { isRealWorkspaceTarget } from '../lib/chat-targets';
+export { isRealWorkspaceTarget } from '@canopy/desktop-shared/node/lib/chat-targets';
 
 const NON_WORKTREE_CHAT_PROJECT_IDS = new Set<string>([
   APP_ADVISOR_PROJECT_ID,
@@ -441,6 +447,11 @@ function withoutSavedOwnResume(
   return { ...unlinked, messages: tab.messages.slice(0, index) };
 }
 
+/** A Bot Resume's send that the chat did not admit (CAN-9878 R5 maps it). */
+const BOT_RESUME_NOT_ACCEPTED =
+  'The resume was stopped before the chat accepted it.';
+const BOT_RESUME_TURNED_OFF = 'Resume after usage limits is off.';
+
 /**
  * CAN-8555: an Orchestrator or Bot notice Resume clicked on this computer is
  * the message a person would send. It takes the composer's send for these
@@ -479,7 +490,7 @@ async function dispatchBotUsageResume(
   // Stop during its preparation, or a send the queue let go, keeps the record
   // and notice.
   if (!(await botResumeAdmitted(request, request.userMessageId)))
-    throw new Error('The resume was stopped before the chat accepted it.');
+    throw new Error(BOT_RESUME_NOT_ACCEPTED);
 }
 
 /** What the chat held when its Resume was clicked (CAN-8555 rule B). */
@@ -506,8 +517,9 @@ function botResumeAdmitted(
 
 /**
  * Whether a Bot or Orchestrator Resume sends, checked right before its send:
- * - `admitted`: the chat already has it (`botResumeAdmitted`), so nothing is
- *   sent again and only the record's clear is left;
+ * - `admitted`: the chat already has it (`botResumeAdmitted`), or a restart
+ *   interrupted it, so nothing is sent again and only the record's clear is
+ *   left;
  * - `fresh`: it still acts on the chat's current interruption (I3): the saved
  *   binding is the one it was built from, the chat's effective interface
  *   mode is the one it was clicked in (never the terminal), and no user input
@@ -527,7 +539,11 @@ function botResumeAdmitted(
 async function botResumeAdmission(
   target: UsageLimitedChatTarget,
   dispatchTarget: UsageLimitedChatTarget,
-  interruption: UsageLimitResumeInterruption,
+  /** The usage or restart binding still names this interruption (CAN-10059). */
+  current: (
+    registry: UsageLimitedChatEntry[],
+    tab: PersistedChatTab | undefined,
+  ) => boolean,
   userMessageId: string,
   atClick: BotResumeClickSnapshot,
   scheduled: boolean,
@@ -563,10 +579,14 @@ async function botResumeAdmission(
   const [registryAgain, { interfaceMode: interfaceModeAgain }] =
     await readBindingAndMode();
   const tab = tabsFile.tabs.find((candidate) => candidate.id === target.chatId);
-  const binding = usageResumeBinding(findUsageResumeEntry(registry, target));
-  const bindingAgain = usageResumeBinding(
-    findUsageResumeEntry(registryAgain, target),
-  );
+  // A restart interrupted this same send, with no receipt: the provider may
+  // have had it, so it is never sent again (CAN-9964). A send the chat knows
+  // failed before its hand-off is.
+  if (
+    tab?.interruptedTurns?.[userMessageId] !== undefined &&
+    tab.unacceptedTurnEnds?.[userMessageId] === undefined
+  )
+    return 'admitted';
   const admittedSinceClick = [
     ...getChatQueueService().admittedUserMessageIds(dispatchTarget),
   ].some((id) => !atClick.admittedUserMessageIds.has(id));
@@ -582,8 +602,8 @@ async function botResumeAdmission(
     throw new ChatTurnBusyError();
   if (
     admittedSinceClick ||
-    !matchesUsageResumeBinding(interruption, binding) ||
-    !matchesUsageResumeBinding(interruption, bindingAgain) ||
+    !current(registry, tab) ||
+    !current(registryAgain, tab) ||
     tab?.lastAcceptedUserMessageId !== atClick.lastAcceptedUserMessageId ||
     interfaceMode !== atClick.interfaceMode ||
     interfaceModeAgain !== atClick.interfaceMode ||
@@ -1052,12 +1072,20 @@ export interface ResumeDeps {
   ) => Promise<void>;
   /** Another resume of the chat in flight makes it busy, not failed (CAN-8505). */
   contentionIsBusy?: boolean;
+  /**
+   * CAN-9878 R5: why a scheduled Bot resume's dispatch refused, from a closed
+   * set, or undefined for any other failure. Only a throw before the send
+   * completes counts, never the clear's.
+   */
+  refusalOf?: (error: unknown) => UsageResumeRefusal | undefined;
 }
 
 /** Main-only additions to a resume's result (CAN-8505). */
 export interface ResumeUsageLimitedChatsResult extends ResumeUsageLimitedChatsResponse {
   /** Chats a start-now-only resume found busy: nothing was sent or queued. */
   busyTargets?: UsageLimitedChatTarget[];
+  /** Why a scheduled Bot resume was refused (CAN-9878 R5). */
+  refusal?: UsageResumeRefusal;
   /** The resume prompt a scheduled Bot resume sent or found admitted. */
   resumeMessageId?: string;
 }
@@ -1075,24 +1103,28 @@ export async function resumeUsageLimitedChatsWith(
   const failedTargets: UsageLimitedChatTarget[] = [];
   const busyTargets: UsageLimitedChatTarget[] = [];
   let resumedCount = 0;
+  let refusal: UsageResumeRefusal | undefined;
   for (const target of req.targets) {
     const release = claimTrustedChatResume(target);
     if (!release) {
       (deps.contentionIsBusy ? busyTargets : failedTargets).push(target);
       continue;
     }
+    let dispatched = false;
     try {
       // Captured before the dispatch: every usage-limit record the resumed
       // turn writes is necessarily at or after this instant, which is what
       // lets the clear leave it alone.
       const resumeStartedAt = Date.now();
       await deps.dispatchContinue(target);
+      dispatched = true;
       await deps.clearRegistryAndBanner(target, resumeStartedAt);
       resumedCount += 1;
     } catch (error) {
-      (error instanceof ChatTurnBusyError ? busyTargets : failedTargets).push(
-        target,
-      );
+      const busy = error instanceof ChatTurnBusyError;
+      (busy ? busyTargets : failedTargets).push(target);
+      if (!busy && !dispatched && deps.refusalOf)
+        refusal ??= deps.refusalOf(error);
     } finally {
       release();
     }
@@ -1101,6 +1133,7 @@ export async function resumeUsageLimitedChatsWith(
     resumedCount,
     failedTargets,
     ...(busyTargets.length > 0 ? { busyTargets } : {}),
+    ...(refusal ? { refusal } : {}),
   };
 }
 
@@ -1130,14 +1163,30 @@ export async function handleResumeUsageLimitedChats(
         gate?: {
           interruption: UsageLimitResumeInterruption;
           requireClearUsage: boolean;
+          /**
+           * A background Bot or Orchestrator check (CAN-9878): it follows an
+           * account switch, waits when usage is not clear at dispatch, and
+           * says why a refused dispatch ended.
+           */
+          followAccount?: boolean;
+          /** CAN-10174: armed by the Bot's setting, so it needs it on. */
+          armedBySetting?: boolean;
+          /** CAN-10174 rule A: sends only the Continue, never the prompt. */
+          continueOnly?: boolean;
         };
-      },
+      }
+    /** CAN-10059: a clean quit's Bot chat, from main's restart pass only. */
+    | { restart: RestartResumeInterruption },
   /** The notice click's sender; set only by the Resume IPC handler. */
   sender?: UsageResumeSender,
 ): Promise<ResumeUsageLimitedChatsResult> {
   const scheduled =
     typeof resumeContext === 'object' && 'scheduledInputId' in resumeContext
       ? resumeContext
+      : undefined;
+  const restart =
+    typeof resumeContext === 'object' && 'restart' in resumeContext
+      ? resumeContext.restart
       : undefined;
   const requestedInterruption = req.requireClearUsageFor;
   if (
@@ -1164,8 +1213,27 @@ export async function handleResumeUsageLimitedChats(
   const targetKey = (target: UsageLimitedChatTarget): string =>
     `${target.projectId}\0${target.worktreeId}\0${target.chatId}`;
   let resumeMessageId: string | undefined;
+  const followAccount =
+    scheduled?.gate?.followAccount === true &&
+    req.targets.every((target) => isBotProjectId(target.projectId));
   // Returned directly so its delay keeps its census row.
   return resumeUsageLimitedChatsWith(req, {
+    ...(followAccount
+      ? {
+          // Only the two refusal points, each after a confirmed check: any
+          // other throw may follow an admitted send, so it is not labelled.
+          refusalOf: (error: unknown): UsageResumeRefusal | undefined =>
+            !(error instanceof Error)
+              ? undefined
+              : error.message === USAGE_RESUME_INELIGIBLE
+                ? 'ineligible'
+                : error.message === BOT_RESUME_NOT_ACCEPTED
+                  ? 'not_accepted'
+                  : error.message === BOT_RESUME_TURNED_OFF
+                    ? 'turned_off'
+                    : undefined,
+        }
+      : {}),
     // Only an Orchestrator or Bot chat's usage check retries; a worktree
     // chat's scheduled resume keeps failing on contention.
     contentionIsBusy:
@@ -1182,10 +1250,14 @@ export async function handleResumeUsageLimitedChats(
       // resume is refused before any read, and the notice keeps asking for
       // a message.
       const botResume = isBotProjectId(dispatchTarget.projectId);
-      const scheduledBotResume = botResume && scheduled?.gate !== undefined;
+      // A restart's Continue starts now or is dropped, as a usage check's.
+      const scheduledBotResume =
+        botResume && (scheduled?.gate !== undefined || restart !== undefined);
       // One resume prompt per interruption, never one per run (CAN-8505).
       const ownUserMessageId = botResume ? undefined : userMessageId;
       let admittedAtClick: ReadonlySet<string> | undefined;
+      // CAN-10059 C2: a restart's Continue is only ever a Bot chat's.
+      if (restart && !botResume) throw new Error(USAGE_RESUME_INELIGIBLE);
       if (botResume) {
         if (
           (requestedInterruption === undefined && !scheduledBotResume) ||
@@ -1227,10 +1299,24 @@ export async function handleResumeUsageLimitedChats(
         targetKey(target),
         capturePersistedUsageLimitBannerSnapshot(tab),
       );
-      const interrupted = findUsageResumeEntry(
-        await readUsageLimitedChats(gatedResume !== undefined),
-        target,
-      );
+      // A restart's interruption is its quit's record, never the registry.
+      const interrupted: UsageLimitedChatEntry | undefined = restart
+        ? {
+            ...target,
+            // Its recorded provider: `restartResumeCurrent` requires it.
+            provider: tab?.providerType ?? 'claude',
+            detectedAt: restart.detectedAt,
+            resumeReason: 'app_shutdown',
+            interruptedUserMessageId: restart.userMessageId,
+            workspaceName: '',
+            chatTitle: '',
+          }
+        : findUsageResumeEntry(
+            await readUsageLimitedChats(gatedResume !== undefined),
+            target,
+          );
+      if (restart && !restartResumeCurrent(restart, tab))
+        throw new Error(USAGE_RESUME_INELIGIBLE);
       if (
         gatedResume &&
         (!matchesUsageResumeBinding(
@@ -1242,8 +1328,14 @@ export async function handleResumeUsageLimitedChats(
         throw new Error(USAGE_RESUME_INELIGIBLE);
       if (
         gatedResume?.requireClearUsage &&
-        !(await usageStillClear(gatedResume.interruption))
+        !(await usageStillClear(
+          gatedResume.interruption,
+          undefined,
+          followAccount,
+        ))
       ) {
+        // CAN-9878 R3: a background check waits and tries again instead.
+        if (followAccount) throw new ChatTurnBusyError();
         throw new Error(
           'The interrupted provider account’s usage is no longer confirmed clear.',
         );
@@ -1322,7 +1414,7 @@ export async function handleResumeUsageLimitedChats(
         botResume && interrupted
           ? withoutSavedOwnResume(tab, resumeIdFor)
           : tab;
-      const resumePrompt = buildTrustedAutoResume(
+      const trusted = buildTrustedAutoResume(
         {
           ...resumeTab,
           providerType: interrupted?.provider ?? tab.providerType,
@@ -1332,18 +1424,48 @@ export async function handleResumeUsageLimitedChats(
         interrupted?.detectedAt ?? legacyBanner?.detectedAt,
         interrupted?.interruptedUserMessageId,
       );
+      // CAN-10059 C7: a restart never re-sends a prompt the provider may
+      // have had (CAN-9964): always the Continue, and nothing else. Neither
+      // does a check a Bot's setting armed (CAN-10174 rule A).
+      const resumePrompt: typeof trusted =
+        restart || scheduled?.gate?.continueOnly === true
+          ? {
+              text: USAGE_LIMIT_RESUME_CONTINUE_PROMPT,
+              resendsUserMessage: false,
+              autoResume: { ...trusted.autoResume, resendsUserMessage: false },
+            }
+          : trusted;
       const durableResumeMessageId =
         authentication?.userMessageId ??
         ownUserMessageId ??
         resumeIdFor(resumePrompt.autoResume.resumesUserMessageId);
       try {
         if (botResume) {
-          if (!gatedResume || !durableResumeMessageId || !admittedAtClick)
+          if (
+            !(gatedResume || restart) ||
+            !durableResumeMessageId ||
+            !admittedAtClick
+          )
             throw new Error(USAGE_RESUME_INELIGIBLE);
+          // CAN-10174: the switch is read last before the admission, after
+          // the already-admitted returns, so a retry still only clears.
+          if (
+            scheduled?.gate?.armedBySetting === true &&
+            !(await (
+              await import('../bots/bot-usage-auto-resume')
+            ).botUsageAutoResumeOn(target.projectId))
+          )
+            throw new Error(BOT_RESUME_TURNED_OFF);
           const admission = await botResumeAdmission(
             target,
             dispatchTarget,
-            gatedResume.interruption,
+            (registry, current) =>
+              restart
+                ? restartResumeCurrent(restart, current)
+                : matchesUsageResumeBinding(
+                    gatedResume?.interruption,
+                    usageResumeBinding(findUsageResumeEntry(registry, target)),
+                  ),
             durableResumeMessageId,
             {
               lastAcceptedUserMessageId: tab.lastAcceptedUserMessageId,
@@ -1375,7 +1497,7 @@ export async function handleResumeUsageLimitedChats(
               // One identity per interruption: a repeat adds no prompt.
               userMessageId: durableResumeMessageId,
               // The usage check's turn is its automation run's (CAN-8505).
-              ...(scheduledBotResume
+              ...(scheduled?.gate
                 ? { nativeAutomationRunInputId: durableResumeMessageId }
                 : {}),
               resumesInterruptedTurn: true,
@@ -1474,6 +1596,8 @@ export async function handleResumeUsageLimitedChats(
       }
     },
     clearRegistryAndBanner: async (target, resumeStartedAt) => {
+      // A restart leaves a usage record or banner on the chat alone.
+      if (restart) return;
       // A successful `Continue` dispatch must always count as resumed, even
       // if this best-effort cleanup fails (e.g. a readChatTabsFile/
       // writeChatTabsFile I/O error). Letting a cleanup failure propagate
@@ -2241,6 +2365,22 @@ function configureUsageLimitResumeQueue(
         if (nextWaitingChat.accountProxyConnectionId) {
           const resolved = await resolveResumeChatTarget(target);
           if (!resolved) return false;
+          // CAN-10128: this preview polls under the resume-queue lock. A
+          // daemon-served chat's settings are refused anyway, so its entry
+          // waits without a snapshot read (or the read's 30 s deadline). Only
+          // a route switch between this check and the gate's own can read.
+          const { taskChatSettingsReadByMain } =
+            await import('../project-discovery/runtime-state');
+          let readByMain = false;
+          try {
+            readByMain = taskChatSettingsReadByMain(
+              resolved.projectId,
+              resolved.worktreeId,
+            );
+          } catch {
+            // An undecided scope waits like an unreadable one.
+          }
+          if (!readByMain) return false;
           const options = await buildExistingTabDispatchOptions(
             resolved.projectId,
             resolved.worktreeId,

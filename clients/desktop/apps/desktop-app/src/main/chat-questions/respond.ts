@@ -25,7 +25,11 @@ import {
   OTHER_QUESTION_OWNER_MESSAGE,
   questionOwnerRejection,
 } from './question-owner';
-import { getChatStateCommandPort } from '../ipc/chat-state';
+import {
+  getChatStateCommandPort,
+  getStoredChatQuestionScope,
+} from '../ipc/chat-state';
+import type { TrustedChatCommandExecutionOptions } from '../services/chat-state-service';
 import {
   isPersonOnlyChatQuestion,
   isRemoteQuestionAnswerRefusal,
@@ -110,7 +114,7 @@ export type ChatQuestionRespondOutcome =
   | { status: 'already_settled'; result: ChatCommandResult }
   | { status: 'not_found' }
   | { status: 'cancelled' }
-  | { status: 'invalid'; message: string }
+  | { status: 'invalid'; message: string; knownRendererQuestion?: true }
   | { status: 'conflict' }
   | { status: 'unavailable' };
 
@@ -145,6 +149,13 @@ function answerValidationError(
 export async function respondToChatQuestion(
   request: RespondToChatQuestionRequest,
 ): Promise<ChatQuestionRespondOutcome> {
+  return settleChatQuestion(request);
+}
+
+async function settleChatQuestion(
+  request: RespondToChatQuestionRequest,
+  renderer?: { storedScopeFound: boolean; staleQuestionSettlement?: true },
+): Promise<ChatQuestionRespondOutcome> {
   if (
     isPersonOnlyChatQuestion(request.questionId) &&
     // Fails closed: a caller that does not vouch for a person (an MCP, CLI,
@@ -163,11 +174,14 @@ export async function respondToChatQuestion(
     request.port === undefined ? getChatStateCommandPort() : request.port;
   if (!port) return { status: 'unavailable' };
   const { scope, chatId, questionId, response } = request;
+  const staleQuestionSettlement = renderer?.staleQuestionSettlement === true;
 
   let record: PersistedPendingQuestion | undefined;
   let secretRequestPending = false;
+  let stateRevision: number;
   try {
     const state = await port.getState(scope);
+    stateRevision = state.revision;
     record = state.tabsFile.pendingQuestions?.find(
       (question) =>
         question.requestId === questionId && question.chatId === chatId,
@@ -195,6 +209,25 @@ export async function respondToChatQuestion(
   } catch {
     return { status: 'unavailable' };
   }
+  const knownRendererQuestion =
+    renderer !== undefined &&
+    (renderer.storedScopeFound || record !== undefined);
+  const invalid = (message: string): ChatQuestionRespondOutcome => ({
+    status: 'invalid',
+    message,
+    ...(knownRendererQuestion ? { knownRendererQuestion: true } : {}),
+  });
+  if (knownRendererQuestion && !record) {
+    if (response.kind === 'answer') return { status: 'unavailable' };
+    return {
+      status: 'already_settled',
+      result: {
+        commandId: request.commandId,
+        outcome: 'already_applied',
+        revision: stateRevision,
+      },
+    };
+  }
   // A secret request settles only through its own form's channel, which
   // stores the values first; any other caller would resume the agent without
   // them, or with an answer it made up.
@@ -202,27 +235,25 @@ export async function respondToChatQuestion(
     secretRequestPending &&
     request.executionOptions?.secretRequestSettlement !== true
   )
-    return {
-      status: 'invalid',
-      message: 'Answer this secret request in its form on this computer.',
-    };
+    return invalid('Answer this secret request in its form on this computer.');
   // Phase 01f3b: a Pipeline Editor turn's question settles only while the
   // owner it was asked for is selected, so another owner's answer or
   // dismissal never reaches that turn.
   if (isQuestionForOtherOwner(record))
-    return { status: 'invalid', message: OTHER_QUESTION_OWNER_MESSAGE };
+    return invalid(OTHER_QUESTION_OWNER_MESSAGE);
   // An answer must never commit for a provider that stopped listening (D7).
   if (
     response.kind === 'answer' &&
     record &&
     record.answeredAt === undefined &&
     record.delivery !== 'async' &&
+    !staleQuestionSettlement &&
     !getDesktopChatWaits().isOpen(questionId)
   )
     return { status: 'cancelled' };
   if (response.kind === 'answer' && record && record.answeredAt === undefined) {
-    const invalid = answerValidationError(record, response.answers);
-    if (invalid !== undefined) return { status: 'invalid', message: invalid };
+    const error = answerValidationError(record, response.answers);
+    if (error !== undefined) return invalid(error);
   }
 
   const command: ChatCommandRequest = {
@@ -245,15 +276,48 @@ export async function respondToChatQuestion(
     request.dispatch ??
     ((
       next: ChatCommandRequest,
-      options?: QuestionCommandExecutionOptions,
+      options?: TrustedChatCommandExecutionOptions,
     ): Promise<ChatCommandResult> =>
       options ? port.command(next, options) : port.command(next));
   let result: ChatCommandResult;
   try {
-    result = request.executionOptions
-      ? await dispatch(command, request.executionOptions)
+    const executionOptions = staleQuestionSettlement
+      ? { ...request.executionOptions, staleQuestionSettlement: true as const }
+      : request.executionOptions;
+    result = executionOptions
+      ? await dispatch(command, executionOptions)
       : await dispatch(command);
   } catch {
+    return { status: 'unavailable' };
+  }
+
+  if (
+    knownRendererQuestion &&
+    (result.outcome === 'not_found' || result.outcome === 'conflict')
+  ) {
+    try {
+      const current = await port.getState(scope);
+      const pending = current.tabsFile.pendingQuestions?.find(
+        (question) =>
+          question.requestId === questionId && question.chatId === chatId,
+      );
+      if (isQuestionForOtherOwner(pending))
+        return invalid(OTHER_QUESTION_OWNER_MESSAGE);
+      if (
+        pending?.answeredAt !== undefined ||
+        (response.kind === 'dismiss' && !pending)
+      )
+        return {
+          status: 'already_settled',
+          result: {
+            commandId: request.commandId,
+            outcome: 'already_applied',
+            revision: current.revision,
+          },
+        };
+    } catch {
+      return { status: 'unavailable' };
+    }
     return { status: 'unavailable' };
   }
 
@@ -279,9 +343,10 @@ export async function respondToChatQuestion(
         result.reason === LEGACY_PIPELINE_EDITOR_READ_ONLY_MESSAGE ||
         result.reason === RETIRED_PLAN_CHAT_MESSAGE
       )
-        return { status: 'invalid', message: result.reason };
+        return invalid(result.reason);
       // Its provider stopped waiting before the answer committed, as the
       // check above finds when it comes first (CAN-8168).
+      if (knownRendererQuestion) return { status: 'unavailable' };
       if (result.reason === CHAT_ANSWER_WAIT_CLOSED_MESSAGE)
         return { status: 'cancelled' };
       // Answers were validated above, so a reasoned rejection failed to commit.
@@ -306,19 +371,42 @@ export function respondToLiveChatQuestion(
   response: ChatQuestionResponse,
   executionOptions?: QuestionCommandExecutionOptions,
 ): Promise<ChatQuestionRespondOutcome> {
-  const live =
-    questionWaits().scopeOf(requestId) ??
-    settledQuestionScopes.get(requestId) ??
-    null;
-  if (!live) return Promise.resolve({ status: 'not_found' });
-  return respondToChatQuestion({
-    scope: { projectId: live.workspaceId, worktreeId: live.worktreeId },
-    chatId: live.chatId,
-    questionId: requestId,
-    response,
-    commandId: randomUUID(),
-    ...(executionOptions ? { executionOptions } : {}),
-  });
+  return respondToQuestionByRequestId(requestId, response, executionOptions);
+}
+
+function respondToQuestionByRequestId(
+  requestId: string,
+  response: ChatQuestionResponse,
+  executionOptions: QuestionCommandExecutionOptions | undefined,
+  renderer?: { staleQuestionSettlement?: true },
+): Promise<ChatQuestionRespondOutcome> {
+  const live = chatQuestionScope(requestId);
+  const local =
+    renderer !== undefined &&
+    executionOptions?.remoteController !== true &&
+    executionOptions?.remoteInput !== true &&
+    executionOptions?.canCommitSend === undefined;
+  const stored =
+    local && !live ? getStoredChatQuestionScope(requestId) : undefined;
+  const target = live
+    ? {
+        projectId: live.workspaceId,
+        worktreeId: live.worktreeId,
+        chatId: live.chatId,
+      }
+    : stored;
+  if (!target) return Promise.resolve({ status: 'not_found' });
+  return settleChatQuestion(
+    {
+      scope: { projectId: target.projectId, worktreeId: target.worktreeId },
+      chatId: target.chatId,
+      questionId: requestId,
+      response,
+      commandId: randomUUID(),
+      ...(executionOptions ? { executionOptions } : {}),
+    },
+    local ? { ...renderer, storedScopeFound: stored !== undefined } : undefined,
+  );
 }
 
 /**
@@ -337,15 +425,20 @@ export async function dismissChatQuestionFromRenderer(
   } = {},
 ): Promise<void> {
   const remote = options.remoteController === true;
-  const outcome = await respondToLiveChatQuestion(
+  const outcome = await respondToQuestionByRequestId(
     requestId,
     { kind: 'dismiss' },
-    remote || options.canCommitSend ? options : undefined,
+    options,
+    {},
   );
   if (outcome.status === 'applied' || outcome.status === 'already_settled')
     return;
   // The card stays for the question's owner; its wait stays open.
   if (isQuestionOwnerRefusal(outcome)) throw questionOwnerRejection();
+  if (outcome.status === 'invalid' && outcome.knownRendererQuestion)
+    throw new Error(outcome.message);
+  if (outcome.status === 'unavailable' && !remote)
+    throw new Error('The chat state service is temporarily unavailable.');
   if (remote) {
     if (isRemoteQuestionAnswerRefusal(outcome))
       throw remoteQuestionAnswerRejection();
@@ -375,10 +468,11 @@ export async function answerChatQuestionFromRenderer(
 ): Promise<McpAnswerUserResponse> {
   // Only a question card sends this, so a person answered; a remote
   // controller's card is still refused a secret or person-only question.
-  const outcome = await respondToLiveChatQuestion(
+  const outcome = await respondToQuestionByRequestId(
     requestId,
     { kind: 'answer', answers },
     { answeredByPerson: true, ...options },
+    { staleQuestionSettlement: true },
   );
   if (outcome.status === 'unavailable')
     throw new Error('The chat state service is temporarily unavailable.');
@@ -391,6 +485,14 @@ export async function answerChatQuestionFromRenderer(
     isRemoteQuestionAnswerRefusal(outcome)
   )
     throw remoteQuestionAnswerRejection();
+  if (outcome.status === 'invalid' && outcome.knownRendererQuestion)
+    throw new Error(outcome.message);
+  if (
+    outcome.status === 'applied' &&
+    'sentAsMessage' in outcome.result &&
+    outcome.result.sentAsMessage === true
+  )
+    return { accepted: true, sentAsMessage: true };
   return {
     accepted:
       outcome.status === 'applied' || outcome.status === 'already_settled',

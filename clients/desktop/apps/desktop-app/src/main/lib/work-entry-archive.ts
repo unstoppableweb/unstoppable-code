@@ -7,16 +7,16 @@ import {
   botIdForProjectId,
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
-import { assertWorktreeCanBeRemoved } from '../agents/background-work';
+import { assertWorktreeCanBeRemoved } from '@canopy/core-runtime/node/agent/session';
 import {
   buildSessionKey,
   destroyWorktreeSessions,
   getActiveSessionInfos,
   markSessionTeardownCause,
-} from '../agents/session-manager';
+} from '@canopy/core-runtime/node/agent/session';
 import { notifyLedgerContainerArchived } from '../ledger/lifecycle';
 import { workEntryLedgerIncarnation } from '../ledger/lifecycle-containers';
-import { getChatQueueService } from '../services/chat-queue-service';
+import { beginChatQueueScopeDeletion } from '../canopy-runtime/daemon-chat-scope-queue-deletion';
 import { getChatStateService } from '../services/chat-state-service';
 import { getTelemetrySyncService } from '../services/telemetry-sync-service';
 import { captureWorkEntryArchivedContainer } from './archived-container-capture';
@@ -185,10 +185,7 @@ async function archiveWorkEntryWithoutOperationLock({
   const chatStateService = getChatStateService();
   const scope = { projectId: workspaceId, worktreeId: entryId };
   await chatStateService.runWithScopeDeletionLifecycle(scope, async () => {
-    const queueDeletion = getChatQueueService().beginWorktreeDeletion(
-      workspaceId,
-      entryId,
-    );
+    const queueDeletion = beginChatQueueScopeDeletion(scope);
     let queueDeletionCommitted = false;
     let sessionsDestroyed = false;
     let entryRowRemoved = false;
@@ -215,45 +212,76 @@ async function archiveWorkEntryWithoutOperationLock({
       await destroyWorktreeSessions(workspaceId, entryId);
       sessionsDestroyed = true;
       await chatStateService.runWithScopeDeletion(scope, async () => {
-        // The session teardown awaited and stopped only ephemeral sessions;
-        // admission is re-checked here, before the capture, so a refusal
-        // leaves the legacy task as it was.
-        // Accepted window (CAN-9553 Rule B): a caller's state can still change
-        // between this check and the manifest publication inside the capture;
-        // closing it needs a lock that caller's writers share with this one.
-        await admit?.();
-        if (retentionDays !== null) {
-          // Rule X (CAN-9618): until the row is removed, a failure leaves the
-          // entry's row, chats and archive as they were, so this archive
-          // starts no telemetry flush or drain before the capture succeeds.
-          // The capture reads no telemetry state, so it needs no flush first,
-          // as in deleteWorkEntry(). The session teardown above starts the
-          // same best-effort flush as an ordinary session end, as on develop;
-          // that is accepted window 10 in legacy-task-migration.ts (CAN-9653).
-          await captureWorkEntryArchivedContainer({
+        // Suspend local layout-mode writes BEFORE final admission and archive
+        // capture (failing closed on outbox read error without committing an
+        // archive, while preserving queued seeds if admission or archive
+        // capture fails and leaves the row live). Once capture succeeds,
+        // discard queued seeds and hold both local exclusion and the daemon's
+        // dataCleanup fence through directory purge and registry row removal.
+        const { panelLayoutModePersistenceStore } =
+          await import('../panels/layout-mode-persistence');
+        const modeHold =
+          await panelLayoutModePersistenceStore.suspendForCleanup(
             workspaceId,
             entryId,
-            entryTitle: entry.title,
-            entryCreatedAt: entry.createdAt,
-            retentionDays,
-            lockAfterArchive,
-          });
-          retained = true;
+          );
+        let releaseWorktreeDataHold: () => void = () => undefined;
+        try {
+          // The session teardown and suspension drain awaited only ephemeral
+          // sessions and in-flight writes; admission is re-checked here,
+          // immediately before capture, so a refusal releases the suspension,
+          // preserves any queued layout-mode seed, and leaves the legacy task
+          // as it was.
+          // Accepted window (CAN-9553 Rule B): a caller's state can still
+          // change between this check and the manifest publication inside the
+          // capture; closing it needs a lock that caller's writers share with
+          // this one.
+          await admit?.();
+          if (retentionDays !== null) {
+            // Rule X (CAN-9618): until the row is removed, a failure leaves the
+            // entry's row, chats and archive as they were, so this archive
+            // starts no telemetry flush or drain before the capture succeeds.
+            // The capture reads no telemetry state, so it needs no flush first,
+            // as in deleteWorkEntry(). The session teardown above starts the
+            // same best-effort flush as an ordinary session end, as on develop;
+            // that is accepted window 10 in legacy-task-migration.ts (CAN-9653).
+            await captureWorkEntryArchivedContainer({
+              workspaceId,
+              entryId,
+              entryTitle: entry.title,
+              entryCreatedAt: entry.createdAt,
+              retentionDays,
+              lockAfterArchive,
+            });
+            retained = true;
+          }
+          await modeHold.commitDiscard();
+          await getTelemetrySyncService()
+            .drainWorktreeForDeletion(workspaceId, entryId)
+            .catch(() => undefined);
+          const { holdWorktreeDataForCleanup } =
+            await import('./worktree-data-purge-queue');
+          releaseWorktreeDataHold = await holdWorktreeDataForCleanup(
+            workspaceId,
+            entryId,
+          );
+          const cleanup = await cleanupPersistedWorktreeData(
+            workspaceId,
+            entryId,
+            {
+              chatSearchDisposition: retained ? 'container-archived' : 'delete',
+              deferLocalWatcherCancellationCommit: true,
+              worktreeDataHoldHeld: true,
+              modeWriteHoldHeld: true,
+            },
+          );
+          warnings.push(...(cleanup ?? []));
+          await removeWorkEntryRow(workspaceId, entryId);
+          entryRowRemoved = true;
+        } finally {
+          releaseWorktreeDataHold();
+          modeHold.release();
         }
-        await getTelemetrySyncService()
-          .drainWorktreeForDeletion(workspaceId, entryId)
-          .catch(() => undefined);
-        const cleanup = await cleanupPersistedWorktreeData(
-          workspaceId,
-          entryId,
-          {
-            chatSearchDisposition: retained ? 'container-archived' : 'delete',
-            deferLocalWatcherCancellationCommit: true,
-          },
-        );
-        warnings.push(...(cleanup ?? []));
-        await removeWorkEntryRow(workspaceId, entryId);
-        entryRowRemoved = true;
         notifyLedgerOfWorkEntryArchive(workspaceId, entry, retained);
         // Commit scheduler-backed watcher cancellation only after deletion
         // reaches its irreversible row-removal point.

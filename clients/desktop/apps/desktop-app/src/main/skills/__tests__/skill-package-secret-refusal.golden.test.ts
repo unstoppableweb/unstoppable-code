@@ -14,6 +14,9 @@
  * a SKILL.md or plugin.json that does, since leaving either out would ship a
  * broken copy: the real analyzer, over real folders.
  */
+import type * as PipelinePackageService from '../../pipelines/pipeline-package-service';
+import type * as ResourceLanes from '../../pipelines/resource-lanes';
+import type * as InvocableInventoryDaemonHelper from '../../__tests__/helpers/invocable-inventory-daemon';
 import { createHash } from 'node:crypto';
 import {
   mkdirSync,
@@ -26,8 +29,14 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
-import { analyzeCapabilityPackage } from '@canopy/desktop-shared/node';
-import type { InvocableInventoryEntry } from '@canopy/execution-engine/types/invocable-inventory';
+import {
+  analyzeCapabilityPackage,
+  subjectCapabilityRequests,
+} from '@canopy/desktop-shared/node';
+import type {
+  InvocableInventoryCache,
+  InvocableInventoryEntry,
+} from '@canopy/execution-engine/types/invocable-inventory';
 import { COLLECTIONS_CHANNELS } from '@canopy/desktop-shared/constants/collection-channels';
 import {
   CAPABILITY_PACKAGE_SUBJECT_BINDING_KEY,
@@ -61,6 +70,23 @@ import {
   openControlSession,
 } from '../../remote-control/__tests__/session-pair';
 
+import type * as InProcessCollectionStore from '../../collections/__tests__/in-process-collection-store';
+import type * as CollectionStorePaths from '../../lib/paths';
+
+// CAN-9911 T02: the collection store is the core daemon's; without a daemon
+// socket here, its exports run the daemon's own store in process.
+jest.mock('../../collections/collection-store', () =>
+  jest
+    .requireActual<
+      typeof InProcessCollectionStore
+    >('../../collections/__tests__/in-process-collection-store')
+    .inProcessCollectionStoreModule(() =>
+      jest
+        .requireActual<typeof CollectionStorePaths>('../../lib/paths')
+        .getDataDir(),
+    ),
+);
+
 type IpcHandler = (event: unknown, ...args: unknown[]) => Promise<unknown>;
 const mockIpcHandlers = new Map<string, IpcHandler>();
 jest.mock('../../ipc/register', () => ({
@@ -74,6 +100,15 @@ jest.mock('electron', () => ({
     fromWebContents: (): null => null,
   },
 }));
+// Electron main routes the invocable inventory to core-daemon (CAN-9911);
+// jest has no daemon, so the daemon's own module serves it in process.
+jest.mock('../../lib/daemon-invocable-inventory-route', () =>
+  jest
+    .requireActual<
+      typeof InvocableInventoryDaemonHelper
+    >('../../__tests__/helpers/invocable-inventory-daemon')
+    .inProcessInvocableInventoryRoute(),
+);
 jest.mock('../../canopy-cloud/client', () => ({
   ...jest.requireActual<object>('../../canopy-cloud/client'),
   assertCanopyCloudCapability: (): Promise<void> => Promise.resolve(),
@@ -648,7 +683,6 @@ describe('every package upload refuses a custom skill whose SKILL.md looks like 
     ]);
     expect(callers(/(?<!function )\bcommitCapabilityPackageUpload\(/)).toEqual([
       'pipelines/pipeline-package-service.ts',
-      'shared-containers/capability-package/prepare.ts',
     ]);
     const service = readFileSync(
       join(root, 'pipelines', 'pipeline-package-service.ts'),
@@ -3232,5 +3266,627 @@ describe('a result the final check blocked can never be uploaded or committed (C
       message: REFUSAL,
     });
     expect(requests).toEqual([]);
+  });
+});
+
+// CAN-9910 S6+S8: desktop daemon routes for pipeline package installs/readiness/dismissals
+// and automation run archive reads.
+import * as s6s8Crypto from 'node:crypto';
+import * as s6s8FsPromises from 'node:fs/promises';
+import * as s6s8Os from 'node:os';
+import * as s6s8Path from 'node:path';
+import {
+  AUTOMATION_GRANTS,
+  PIPELINE_PACKAGE_GRANTS,
+  PipelinePackageDismissalScopeSchema,
+  type CanopyCallerDescriptor,
+  type PipelinePackageDismissalScope,
+} from '@canopy/protocol/canopy-core';
+import { CanopyOperationError } from '@canopy/core-runtime';
+import type { CanopyHandlerContext } from '@canopy/core-runtime/runtime/types';
+import { createCorePipelinePackageDismissalHandlers } from '@canopy/core-runtime/node/pipeline/package-dismissals/commands';
+import { pipelinePackageDismissalScopeKey } from '@canopy/core-runtime/node/pipeline/package-dismissals/scope-key';
+import { createCorePipelinePackageInstallHandlers } from '@canopy/core-runtime/node/pipeline/package-installs/read';
+import { createCorePipelinePackageReadinessHandlers } from '@canopy/core-runtime/node/pipeline/package-readiness/read';
+import { createCoreAutomationRunListHandlers } from '@canopy/core-runtime/node/automation/run-list';
+import * as electronDaemonAccess from '../../canopy-runtime/electron-daemon-access';
+import {
+  getPipelinePackageReadinessInDaemon,
+  listPipelinePackageDismissalsInDaemon,
+  listPipelinePackageInstallsInDaemon,
+  setPipelinePackageDismissalsInDaemon,
+} from '../../lib/daemon-pipeline-package-route';
+import { listAutomationRunsInDaemon } from '../../lib/daemon-automation-run-route';
+
+describe('desktop daemon routes for pipeline packages and automation run archive (CAN-9910 S6+S8)', () => {
+  let routeDataRoot: string;
+
+  beforeEach(async () => {
+    routeDataRoot = await s6s8FsPromises.mkdtemp(
+      s6s8Path.join(s6s8Os.tmpdir(), 's6s8-route-'),
+    );
+  });
+
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    await s6s8FsPromises.rm(routeDataRoot, { recursive: true, force: true });
+  });
+
+  function mockDaemonSession(): void {
+    const dismissalHandlers = createCorePipelinePackageDismissalHandlers({
+      dataRoot: routeDataRoot,
+    });
+    const installHandlers = createCorePipelinePackageInstallHandlers({
+      dataRoot: routeDataRoot,
+    });
+    const readinessHandlers = createCorePipelinePackageReadinessHandlers({
+      dataRoot: routeDataRoot,
+      readStoredPipelineText: () => null,
+      probeRequirement: () =>
+        Promise.resolve({ status: 'unknown', detail: 'unprobed' }),
+    });
+    const automationRunHandlers = createCoreAutomationRunListHandlers({
+      dataRoot: routeDataRoot,
+    });
+
+    const contextFor = (
+      caller: CanopyCallerDescriptor,
+    ): CanopyHandlerContext => ({
+      requestId: 'req-s6s8',
+      caller,
+      metadata: { idempotencyKey: 'idem-s6s8' },
+      signal: new AbortController().signal,
+    });
+
+    jest
+      .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+      .mockResolvedValue({
+        authorityId: 'test-authority',
+        canonicalDataRoot: routeDataRoot,
+      });
+
+    jest
+      .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
+      .mockReturnValue({
+        get: (caller: CanopyCallerDescriptor) => {
+          const ctx = contextFor(caller);
+          const sessionSignal = new AbortController().signal;
+          return Promise.resolve({
+            client: {
+              signal: sessionSignal,
+              query: (name: string, params: unknown) => {
+                if (name === 'core.pipeline.package.dismissal.list') {
+                  return dismissalHandlers[
+                    'core.pipeline.package.dismissal.list'
+                  ](params as never, ctx);
+                }
+                if (name === 'core.pipeline.package.installs.list') {
+                  return installHandlers['core.pipeline.package.installs.list'](
+                    params as never,
+                    ctx,
+                  );
+                }
+                if (name === 'core.pipeline.package.readiness.get') {
+                  return readinessHandlers[
+                    'core.pipeline.package.readiness.get'
+                  ](params as never, ctx);
+                }
+                if (name === 'core.automation.run.list') {
+                  return automationRunHandlers['core.automation.run.list'](
+                    params as never,
+                    ctx,
+                  );
+                }
+                throw new Error(`Unexpected query: ${name}`);
+              },
+              instruction: (name: string, params: unknown) => {
+                if (name === 'core.pipeline.package.dismissal.set') {
+                  return dismissalHandlers[
+                    'core.pipeline.package.dismissal.set'
+                  ](params as never, ctx);
+                }
+                throw new Error(`Unexpected instruction: ${name}`);
+              },
+            },
+          });
+        },
+      } as unknown as ReturnType<
+        typeof electronDaemonAccess.getElectronDaemonConnections
+      >);
+  }
+
+  it('round-trips core.pipeline.package.dismissal.set -> core.pipeline.package.dismissal.list over the desktop daemon route for pipelines:package-readiness', async () => {
+    mockDaemonSession();
+    const scope: PipelinePackageDismissalScope = {
+      worktree: { projectId: 'proj-1', worktreeId: 'wt-1', repoId: 'repo-1' },
+      pipeline: { pipelineId: 'pipe-route' },
+    };
+    expect(await listPipelinePackageDismissalsInDaemon(scope)).toEqual({
+      status: 'missing',
+      dismissals: [],
+    });
+    expect(
+      await setPipelinePackageDismissalsInDaemon(scope, [
+        { provider: 'claude', token: '/review' },
+        { provider: 'codex', token: '$skill:lint' },
+      ]),
+    ).toEqual({ outcome: 'replaced' });
+    const listed = await listPipelinePackageDismissalsInDaemon(scope);
+    expect(listed.status).toBe('ok');
+    expect(
+      listed.dismissals.map(({ provider, token }) => ({ provider, token })),
+    ).toEqual([
+      { provider: 'claude', token: '/review' },
+      { provider: 'codex', token: '$skill:lint' },
+    ]);
+  });
+
+  it('routes core.pipeline.package.installs.list (pipelines:package-installs-list) and core.pipeline.package.readiness.get (pipelines:package-readiness) through the desktop daemon route', async () => {
+    mockDaemonSession();
+    const hash = s6s8Crypto
+      .createHash('sha256')
+      .update('name: demo\n')
+      .digest('hex');
+    await s6s8FsPromises.writeFile(
+      s6s8Path.join(routeDataRoot, 'pipeline-package-installs.json'),
+      JSON.stringify({
+        version: 1,
+        records: [
+          {
+            owner: { kind: 'pipeline', localPipelineId: 'pipe-1' },
+            pipelineContentHash: hash,
+            distributionMode: 'definition_only',
+            installedAt: '2026-12-09T00:00:00.000Z',
+          },
+        ],
+      }),
+      'utf8',
+    );
+    expect(await listPipelinePackageInstallsInDaemon()).toEqual([
+      {
+        localPipelineId: 'pipe-1',
+        pipelineContentHash: hash,
+        distributionMode: 'definition_only',
+        installedAt: '2026-12-09T00:00:00.000Z',
+      },
+    ]);
+    expect(await getPipelinePackageReadinessInDaemon('pipe-unknown')).toEqual({
+      status: 'ready',
+      requirements: [],
+    });
+  });
+
+  it('routes core.automation.run.list (automations:list-runs) over the desktop daemon route against a fixture archive', async () => {
+    mockDaemonSession();
+    const runsDir = s6s8Path.join(routeDataRoot, 'automation-runs');
+    await s6s8FsPromises.mkdir(runsDir, { recursive: true });
+    const activityId = 'route_fixture_auto';
+    await s6s8FsPromises.writeFile(
+      s6s8Path.join(runsDir, `${activityId}.jsonl`),
+      [
+        JSON.stringify({
+          id: 'r-old',
+          activityId,
+          activityName: 'Daily Sync',
+          scheduledFor: '2026-12-08T08:00:00.000Z',
+          manual: false,
+          trigger: 'scheduled',
+          status: 'success',
+          startedAt: '2026-12-08T08:00:01.000Z',
+        }),
+        JSON.stringify({
+          id: 'r-new',
+          activityId,
+          activityName: 'Daily Sync',
+          scheduledFor: '2026-12-09T08:00:00.000Z',
+          manual: true,
+          trigger: 'manual',
+          status: 'failure',
+          startedAt: '2026-12-09T08:00:01.000Z',
+          error: 'failed',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const firstPage = await listAutomationRunsInDaemon({
+      activityId,
+      limit: 1,
+    });
+    expect(firstPage.totalCount).toBe(2);
+    expect(firstPage.runs.map((run) => run.id)).toEqual(['r-new']);
+    expect(firstPage.nextCursor).not.toBeNull();
+    const firstPageCursor = firstPage.nextCursor;
+    if (firstPageCursor === null) throw new Error('expected nextCursor');
+
+    const secondPage = await listAutomationRunsInDaemon({
+      activityId,
+      limit: 1,
+      cursor: firstPageCursor,
+    });
+    expect(secondPage.runs.map((run) => run.id)).toEqual(['r-old']);
+    expect(secondPage.nextCursor).toBeNull();
+  });
+
+  it('rebuilds scope keys byte-for-byte and refuses unauthorized callers', async () => {
+    const draftHash = s6s8Crypto
+      .createHash('sha256')
+      .update('name: draft\n')
+      .digest('hex');
+    const pairs: Array<[PipelinePackageDismissalScope, string]> = [
+      [{ pipelineId: 'shared:srv:abc' }, 'shared:srv:abc'],
+      [{ draftHash }, draftHash],
+      [
+        {
+          worktree: { projectId: 'p-1', worktreeId: 'w-1', repoId: 'r-1' },
+          pipeline: { pipelineId: 'pipe' },
+        },
+        'worktree:p-1:w-1:r-1:pipe',
+      ],
+      [{ automationId: 'auto_1' }, 'automation:auto_1'],
+      [
+        { skill: { sourceId: 'custom:app', skillName: 'deploy' } },
+        'skill:custom:app:deploy',
+      ],
+      [{ subject: { kind: 'agent', id: 'agent-1' } }, 'agent:agent-1'],
+    ];
+    for (const [scope, expected] of pairs) {
+      expect(PipelinePackageDismissalScopeSchema.parse(scope)).toEqual(scope);
+      expect(pipelinePackageDismissalScopeKey(scope)).toBe(expected);
+    }
+
+    const handlers = createCorePipelinePackageDismissalHandlers({
+      dataRoot: routeDataRoot,
+    });
+    const refusedCaller: CanopyCallerDescriptor = {
+      principalId: 'remote-device:phone',
+      clientInstanceId: 'portal-session:1',
+      authorityId: 'local-desktop',
+      interfaceKind: 'desktop',
+      grants: [
+        PIPELINE_PACKAGE_GRANTS.read,
+        PIPELINE_PACKAGE_GRANTS.write,
+        AUTOMATION_GRANTS.read,
+      ],
+    };
+    await expect(
+      handlers['core.pipeline.package.dismissal.list'](
+        { scope: { pipelineId: 'pipe' } },
+        {
+          requestId: 'req-refused',
+          caller: refusedCaller,
+          metadata: {},
+          signal: new AbortController().signal,
+        },
+      ),
+    ).rejects.toBeInstanceOf(CanopyOperationError);
+  });
+});
+
+describe('a workflow share whose analysis is gone asks for a new review, not for an owner it cannot confirm (CAN-10122)', () => {
+  it('refuses a used, evicted or pre-restart analysis as missing, before any request, with the resource context on', async () => {
+    let create:
+      | typeof PipelinePackageService.createPackagedSharedPipeline
+      | undefined;
+    await jest.isolateModulesAsync(async () => {
+      jest.doMock('../../pipelines/resource-lanes', () => ({
+        ...jest.requireActual<typeof ResourceLanes>(
+          '../../pipelines/resource-lanes',
+        ),
+        pipelineResourceContextEnabled: (): boolean => true,
+      }));
+      ({ createPackagedSharedPipeline: create } =
+        await import('../../pipelines/pipeline-package-service'));
+    });
+    if (!create) throw new Error('service not loaded');
+    const refusal = await create({
+      sourcePipelineId: 'pipeline-local',
+      rawPipeline: 'name: deploy\non: dispatch\njobs: {}\n',
+      distributionMode: 'package',
+      analysisId: 'analysis-already-used',
+      selectedOptionalResourceIds: [],
+    }).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+    expect(refusal).toMatchObject({ name: 'PackageAnalysisMissingError' });
+    expect(requests).toEqual([]);
+  });
+});
+
+describe('a model preset share needs no prepared Codex copy of an installed Claude plugin: its Claude copy carries the Codex dependency (CAN-10038)', () => {
+  const KEY = 'plugin:local-tools:notes';
+  const roots: string[] = [];
+  afterEach(() => {
+    for (const root of roots.splice(0))
+      rmSync(root, { recursive: true, force: true });
+  });
+  function pluginFolder(manifestDir: string): string {
+    const root = mkdtempSync(join(tmpdir(), 'codex-beside-claude-'));
+    roots.push(root);
+    for (const [path, text] of Object.entries({
+      [`${manifestDir}/plugin.json`]: '{"name":"notes"}\n',
+      'skills/notes/SKILL.md':
+        '---\nname: notes\ndescription: Takes notes.\n---\nTake notes.\n',
+    })) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), text);
+    }
+    return root;
+  }
+  // `unprepared`: an unprepared compatibility row; `noSource`: files gone.
+  type Row = {
+    provider: 'claude' | 'codex';
+    unprepared?: true;
+    noSource?: true;
+    /** Another plugin under the same name (CAN-10051). */
+    marketplace?: string;
+  };
+  const row = ({
+    provider,
+    unprepared,
+    marketplace = 'local-tools',
+  }: Row): InvocableInventoryEntry => {
+    const invocation = provider === 'codex' ? '$notes:notes' : '/notes:notes';
+    return {
+      id: `${provider}-notes`,
+      provider,
+      kind: 'plugin_skill',
+      name: 'notes',
+      displayName: invocation,
+      description: '',
+      insertText: `${invocation} `,
+      invocationKey: invocation,
+      enableRef: {
+        kind: 'plugin',
+        marketplaceId: marketplace,
+        pluginName: 'notes',
+      },
+      ...(unprepared ? { requiresCodexCompatPrepare: true } : {}),
+    };
+  };
+  /**
+   * The preset share's analysis input, with its requests from the real
+   * builder. Rows are as the inventory lists them: a Claude row, or a native
+   * or prepared Codex row, has files; an unprepared compatibility row has no
+   * source, as `loadPipelinePackageInventorySources` records none for it.
+   */
+  type Input = Parameters<typeof analyzeCapabilityPackage>[0];
+  function inventoryFor(
+    rows: Row[],
+  ): Pick<Input, 'invocableInventory' | 'sourceByInventoryEntryId'> {
+    const sources: Parameters<
+      typeof analyzeCapabilityPackage
+    >[0]['sourceByInventoryEntryId'] = {};
+    for (const item of rows) {
+      if (item.unprepared || item.noSource) continue;
+      sources[`${item.provider}-notes`] = {
+        sourceRoot: pluginFolder(
+          item.provider === 'codex' ? '.codex-plugin' : '.claude-plugin',
+        ),
+        memberPath: 'skills/notes',
+        sourceVisibility: 'private',
+        runtimeKind: 'plugin_fragment',
+        rootName: 'notes',
+      };
+    }
+    const invocableInventory: InvocableInventoryCache = {
+      version: 6,
+      builtAt: '2026-12-12T00:00:00.000Z',
+      entries: rows.map(row),
+    };
+    return { invocableInventory, sourceByInventoryEntryId: sources };
+  }
+  function analyse(rows: Row[]): ReturnType<typeof analyzeCapabilityPackage> {
+    const { invocableInventory, sourceByInventoryEntryId } = inventoryFor(rows);
+    const capabilityInventoryEntryIdsByKey = {
+      [KEY]: rows.map((item) => `${item.provider}-notes`),
+    };
+    return analyzeUnchanged({
+      rawContent: KEY,
+      invocableInventory,
+      capabilityInventoryEntryIdsByKey,
+      sourceByInventoryEntryId,
+      requests: subjectCapabilityRequests(
+        [KEY],
+        invocableInventory,
+        capabilityInventoryEntryIdsByKey,
+      ),
+    });
+  }
+  type Analysis = Awaited<ReturnType<typeof analyse>>;
+  const missing = (analysis: Analysis): string[] =>
+    analysis.summary.blockers
+      .filter((blocker) => blocker.code === 'MISSING_DEPENDENCY_SOURCE')
+      .map((blocker) => blocker.message);
+  const treeProviders = (analysis: Analysis): string[] =>
+    (analysis.summary.manifest?.resources ?? [])
+      .filter((resource) => resource.kind.startsWith('plugin_'))
+      .flatMap((resource) => resource.trees.map((tree) => tree.provider))
+      .sort();
+  // One blocker per subject: the Claude request's, as before.
+  const claudeMissing = `Required claude structured dependency ${KEY} could not be resolved.`;
+
+  it('shares a preset whose Claude plugin has no prepared Codex copy, carrying the Claude copy', async () => {
+    const analysis = await analyse([
+      { provider: 'claude' },
+      { provider: 'codex', unprepared: true },
+    ]);
+    expect(analysis.summary.blockers).toEqual([]);
+    expect(treeProviders(analysis)).toEqual(['claude']);
+  });
+
+  it('shares a preset whose Claude plugin has Codex compatibility off (no Codex rows)', async () => {
+    const analysis = await analyse([{ provider: 'claude' }]);
+    expect(analysis.summary.blockers).toEqual([]);
+    expect(treeProviders(analysis)).toEqual(['claude']);
+  });
+
+  it('still packages a prepared Codex copy beside the Claude copy', async () => {
+    const analysis = await analyse([
+      { provider: 'claude' },
+      { provider: 'codex' },
+    ]);
+    expect(analysis.summary.blockers).toEqual([]);
+    expect(treeProviders(analysis)).toEqual(['claude', 'codex']);
+  });
+
+  it('still refuses when the Claude copy itself is gone, whatever the Codex side', async () => {
+    const analysis = await analyse([
+      { provider: 'claude', noSource: true },
+      { provider: 'codex', unprepared: true },
+    ]);
+    expect(missing(analysis)).toEqual([
+      'The source for /notes:notes is unavailable.',
+    ]);
+  });
+
+  it('still refuses a plugin that is not on this machine, with the same text', async () => {
+    expect(missing(await analyse([]))).toEqual([claudeMissing]);
+  });
+
+  it('leaves a Codex-only plugin unchanged: Codex stays required, its copy ships and the Claude request still blocks', async () => {
+    const codexOnly: InvocableInventoryCache = {
+      version: 6,
+      builtAt: '',
+      entries: [row({ provider: 'codex' })],
+    };
+    expect(
+      subjectCapabilityRequests([KEY], codexOnly, { [KEY]: ['codex-notes'] }),
+    ).toMatchObject([
+      { provider: 'claude', unconfirmed: false },
+      { provider: 'codex', unconfirmed: false },
+    ]);
+    const analysis = await analyse([{ provider: 'codex' }]);
+    expect(missing(analysis)).toEqual([claudeMissing]);
+    expect(treeProviders(analysis)).toEqual(['codex']);
+  });
+
+  // CAN-10051: an Agent inside a code worktree or Cowork share is an
+  // `agent_definition` resource with the requests `selectionRequests` builds.
+  // The container leaves a unit out exactly when its own run blocks.
+  type Definition = NonNullable<
+    Parameters<typeof analyzeCapabilityPackage>[0]['definitionResources']
+  >[number];
+  const encoded = (value: unknown): Uint8Array => {
+    const validated = validateSharedContainerDefinitionDocument(value);
+    if (!validated.ok) throw new Error(validated.errors.join('; '));
+    return encodeSharedContainerDefinitionDocument(validated.value);
+  };
+  const both = (['claude', 'codex'] as const).map((provider) => ({
+    key: KEY,
+    provider,
+    required: true,
+  }));
+  const agent: Definition = {
+    kind: 'agent_definition',
+    displayName: 'Notes',
+    identity: 'agent:agent_model_notes',
+    bindingKey: CAPABILITY_PACKAGE_SUBJECT_BINDING_KEY,
+    document: encoded({
+      version: 1,
+      kind: 'agent_definition',
+      references: [],
+      agent: {
+        version: 1,
+        id: 'agent_model_notes',
+        name: 'Notes',
+        baseModel: 'default',
+        instructions: 'Take notes.',
+        plugins: [],
+      },
+    }),
+    requestKeys: both,
+  };
+  const pipeline = (overrides: Partial<Definition>): Definition => ({
+    kind: 'pipeline_definition',
+    displayName: 'deploy',
+    identity: 'pipeline:deploy',
+    bindingKey: CAPABILITY_PACKAGE_SUBJECT_BINDING_KEY,
+    document: encoded({
+      version: 1,
+      kind: 'pipeline_definition',
+      references: [],
+      name: 'deploy',
+      yaml: 'steps:\n  - run: deploy\n',
+    }),
+    ...overrides,
+  });
+  function container(
+    rows: Row[],
+    definitionResources: Definition[],
+  ): ReturnType<typeof analyzeCapabilityPackage> {
+    return analyzeUnchanged({
+      rawContent: 'Container.',
+      ...inventoryFor(rows),
+      capabilityInventoryEntryIdsByKey: {},
+      requests: [],
+      definitionResources,
+    });
+  }
+  const kinds = (analysis: Analysis): string[] =>
+    (analysis.summary.manifest?.resources ?? [])
+      .map((resource) => resource.kind)
+      .filter((kind) => kind.endsWith('_definition'))
+      .sort();
+  const unprepared: Row[] = [
+    { provider: 'claude' },
+    { provider: 'codex', unprepared: true },
+  ];
+
+  it.each([
+    ['no prepared Codex copy', unprepared],
+    ['Codex compatibility off', [{ provider: 'claude' } satisfies Row]],
+  ])(
+    'packages an Agent in a container share whose Claude plugin has %s, and what depends on it',
+    async (_case, rows) => {
+      const alone = await container(rows, [agent]);
+      expect(alone.summary.blockers).toEqual([]);
+      expect(treeProviders(alone)).toEqual(['claude']);
+      const withDependent = await container(rows, [
+        agent,
+        pipeline({ dependsOnIdentities: [agent.identity] }),
+      ]);
+      expect(withDependent.summary.blockers).toEqual([]);
+      expect(kinds(withDependent)).toEqual([
+        'agent_definition',
+        'pipeline_definition',
+      ]);
+    },
+  );
+
+  it("still packages an Agent plugin's prepared or native Codex copy", async () => {
+    const analysis = await container(
+      [{ provider: 'claude' }, { provider: 'codex' }],
+      [agent],
+    );
+    expect(analysis.summary.blockers).toEqual([]);
+    expect(treeProviders(analysis)).toEqual(['claude', 'codex']);
+  });
+
+  it('still blocks a pipeline whose Codex step needs the unprepared plugin', async () => {
+    const analysis = await container(unprepared, [
+      pipeline({
+        requestKeys: [{ key: KEY, provider: 'codex', required: true }],
+      }),
+    ]);
+    expect(missing(analysis)).toEqual([
+      'The source for $notes:notes is unavailable.',
+    ]);
+  });
+
+  // A guard: the Agent's own Claude request blocks on its own, so a copy of
+  // another plugin under the same name can never let it through.
+  it('still blocks an Agent whose plugin is not on this machine, even beside another plugin under the same name', async () => {
+    // One blocker per subject: the Claude request's, as before.
+    const neither = [
+      `Required claude dependency ${KEY} of Notes could not be resolved.`,
+    ];
+    const other = await container(
+      [{ provider: 'claude', marketplace: 'other-tools' }],
+      [agent],
+    );
+    expect(missing(other)).toEqual(neither);
+    expect(missing(await container([], [agent]))).toEqual(neither);
   });
 });

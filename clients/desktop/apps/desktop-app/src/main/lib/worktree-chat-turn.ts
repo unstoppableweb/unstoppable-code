@@ -1,6 +1,6 @@
 import { isDirectChatTurn } from '@canopy/desktop-shared/lib/input-request-kind';
 import { agentProcessIdleTimeoutMinutes } from '@canopy/desktop-shared/lib/agent-idle-timeout';
-import { turnAccountResolution } from '../agents/turn-account-resolution';
+import { turnAccountResolution } from '@canopy/core-runtime/node/agent/session';
 import { prepareRootMigrationChatNotice } from './root-migration-chat-notice';
 import { assertCoworkChatRootPresent } from './cowork-folder-guard';
 import { loadProviderSwitchSeed } from './provider-switch-seed';
@@ -10,7 +10,7 @@ import {
   capturePresentationTurn,
   clearPresentationTurn,
   presentationChatKey,
-} from '../canopy-tools/presentation-state';
+} from '@canopy/desktop-shared/node/lib/presentation-state';
 import { browserHandoffs } from '../browser/browser-handoffs';
 import { chatVisualsPromptEligible } from './chat-visuals-feature-flag';
 import { assertOpenCodeSelectionAvailable } from '../opencode/selection';
@@ -25,19 +25,18 @@ import {
   getOrCreateRoutedSession,
   parkBehindWake,
   getTurnRootAcceptance,
-  sessionEventRouterTestExports,
-} from '../agents/session-event-router';
-import { windowAgentInterfacePort } from '../agents/agent-interface-port';
+} from '@canopy/core-runtime/node/agent/session';
+import { windowAgentInterfacePort } from '../agent-host-adapters/window-agent-interface-port';
 import {
   classifyProviderRunEvent,
   copyProviderRunProvenance,
   getProviderRunDescriptor,
-} from './provider-run-reconciliation';
+} from '@canopy/desktop-shared/node/lib/provider-run-reconciliation';
 import {
   claimDelegationDelivery,
   releaseDelegationDelivery,
   retireDelegationDelivery,
-} from '../agents/delegation/lifecycle';
+} from '@canopy/core-runtime/node/agent/session';
 import { resolveManagedDelegationMode } from '../agents/delegation/gate';
 import {
   logMainProcessError,
@@ -54,6 +53,7 @@ import { clampId } from '@canopy/desktop-shared/lib/telemetry-mapping';
 import {
   CANOPY_AUTH_FAILURE_EVENT_TYPE,
   CODE_REVIEW_CHAT_PROJECT_ID,
+  GATEWAY_TURN_FAILED_EVENT_TYPE,
   GLOBAL_INSTRUCTIONS_SNAPSHOT_EVENT_TYPE,
   IPC_CHANNELS,
   ORG_MEMORY_USED_EVENT_TYPE,
@@ -106,6 +106,8 @@ import type {
 } from '../services/chat-queue-service';
 import {
   assertChatPairingAuthorized,
+  assertCurrentDispatch,
+  ChatDispatchOutcomeError,
   ChatSendAuthorizationRevokedError,
   consumeDispatchAuthorization,
   type ChatPairingCheck,
@@ -116,8 +118,6 @@ import { reservePromptBindingSlot } from '../services/chat-turn-binding-slots';
 import type { ProviderEventIngestOutcome } from '../services/chat-state-service';
 import type { PersistedChatDispatchMetadata } from './chat-tabs-reader';
 import {
-  beginSessionTurnPreparation,
-  releaseSessionTurnPreparationOnActivation,
   buildSessionKey,
   getActiveSessionInfos,
   canReuseSession,
@@ -126,21 +126,25 @@ import {
   shouldRecreateSessionOnNextTurn,
   isSessionAccountProxyRouted,
   isSessionAiCreditsRouted,
-  getSessionCodeGraphToolsAdvertised,
   getSessionGlobalInstructionsSnapshot,
   getSessionRecreateReasons,
-  getSessionSystemPromptAppend,
   chatHasNativeBackgroundWork,
-  setSessionTurnSettings,
   getSessionProviderType,
   type SessionTurnSettings,
   restrictSessionApprovalRules,
-} from '../agents/session-manager';
+  agentSessionRuntime,
+  type AgentSession,
+} from '@canopy/core-runtime/node/agent/session';
+import {
+  getSessionCodeGraphToolsAdvertised,
+  getSessionSystemPromptAppend,
+  setSessionTurnSettings,
+} from '@canopy/desktop-shared/node/agent/session/session-manager';
 import {
   isHelperNoBillingSourceRefusalCached,
   isNoBillingSourceRefusalCached,
 } from '../agents/no-billing-source-refusal';
-import { isHelperNoBillingSourceError } from '../agents/helper-no-billing-source';
+import { isHelperNoBillingSourceError } from '@canopy/desktop-shared/node/agent/helper-no-billing-source';
 import {
   isRecreateDeferrable,
   liveSessionSettingsOverlay,
@@ -169,7 +173,7 @@ import {
   isRootTerminalChatEventData,
   isTerminalChatEventData,
   readCodexRootThreadId,
-} from './chat-turn-audit';
+} from '@canopy/desktop-shared/node/lib/chat-turn-audit';
 import {
   beginChatTurnRun,
   chatTurnOutcomeOf,
@@ -189,6 +193,7 @@ import {
   resolveWorktreeCwd,
   resolveWorktreeTargetIds,
 } from './resolve-worktree';
+import { quickTurnModelConfig } from './quick-turn-model-config';
 import { recordWorktreeDiscovery } from './worktree-repair';
 import { composeWorktreeRepoRules } from '../repo-rules/host';
 import { selectSessionInstructions } from '../repo-rules/session';
@@ -231,7 +236,7 @@ import {
   buildCoworkDispatchSystemPromptAppend,
   buildLocalMemoryPromptNudge,
 } from './cowork-chat-system-prompt';
-import { describeChatEventData } from './chat-event-description';
+import { describeChatEventData } from '@canopy/desktop-shared/node/lib/chat-event-description';
 import { buildPlanModeWorkspaceScopePrompt } from './plan-mode-workspace-scope';
 import {
   getPlanFileSyncService,
@@ -250,7 +255,7 @@ import {
 } from '../services/active-chat-input';
 import { readWorkspaceConfig } from './workspace-persistence';
 import { generateChatSummaryForProject } from '../ipc/standalone-chat';
-import { armTurnLifecycleContinuation } from '../agents/provider-turn-lifecycle';
+import { armTurnLifecycleContinuation } from '@canopy/core-runtime/node/agent/session';
 import { deferredToolsReloadCoordinator } from '../deferred-tools/reload-coordinator';
 import {
   BACKGROUND_HELPER_PRIORITIES,
@@ -277,7 +282,7 @@ import {
   withDeliveredToolVisuals,
   type ProviderEventIngestResult,
 } from '../services/provider-event-admission';
-import { getStoppedTurnResumeService } from '../services/stopped-turn-resume-service';
+import { getStoppedTurnResumeService } from '@canopy/core-runtime/node/chat/state/services/stopped-turn-resume-service';
 import {
   MEMORY_QUERY_MAX_CHARS,
   buildMemoryQuery,
@@ -1128,6 +1133,7 @@ export interface DispatchWorktreeChatTurnOptions<
   codexProposalMode?: 'optional' | 'required';
   /** @deprecated Use modelConfig.fastMode. */
   codexFastModeEnabled?: boolean;
+  quickTurn?: ChatSendMessageRequest['quickTurn'];
   fileReferences?: FileReference[];
   attachmentPaths?: string[];
   attachmentPromptContexts?: ChatSendMessageRequest['attachmentPromptContexts'];
@@ -1520,6 +1526,11 @@ export interface PreparedWorktreeTurnSessionConfiguration {
   runtimeProviderType: AgentProviderType;
   runtimeModel: ChatModel | undefined;
   effectiveModelConfig: ReturnType<typeof resolveProviderModelConfig>;
+  /**
+   * The chat's own settings the live session records: the turn's, or for a
+   * quick turn the ones it set aside, so later turns don't inherit it.
+   */
+  liveModelConfig: ReturnType<typeof resolveProviderModelConfig>;
   managedDelegationMode: PreferencesData['managedDelegationMode'];
   managedDelegationMaxConcurrent: PreferencesData['managedDelegationMaxConcurrent'];
   managedDelegationMaxDepth: PreferencesData['managedDelegationMaxDepth'];
@@ -1842,7 +1853,7 @@ export async function prepareWorktreeTurnSession<
         repoRulesBlockPromise ??= composeWorktreeRepoRules(
           options.projectId,
           options.worktreeId,
-          cwd,
+          options.selectedRepoId,
         );
         return repoRulesBlockPromise;
       },
@@ -1857,7 +1868,7 @@ export async function prepareWorktreeTurnSession<
         runtime?.systemPromptAppend ?? systemPromptAppend,
         globalInstructionsBlock,
       ) ?? systemPromptAppend;
-    const effectiveModelConfig = resolveProviderModelConfig(
+    const chatModelConfig = resolveProviderModelConfig(
       effectiveExecutionHarness,
       {
         thinkingLevel: options.thinkingLevel ?? laneDefault?.thinkingLevel,
@@ -1871,6 +1882,13 @@ export async function prepareWorktreeTurnSession<
       },
       preferences?.providerModelConfigDefaults,
     );
+    // A quick turn (voice mode's lookups) caps the chat's resolved settings,
+    // defaults and Auto routing included; the live session records the
+    // chat's own, so later turns don't inherit it.
+    const effectiveModelConfig = options.quickTurn
+      ? quickTurnModelConfig(chatModelConfig, effectiveExecutionHarness)
+      : chatModelConfig;
+    const liveModelConfig = chatModelConfig;
     // A live-settings turn keeps the live session's instructions while its
     // native background work runs: an app-side change (such as a code graph
     // finishing) must not restart it. The new ones apply to the next session.
@@ -1897,6 +1915,7 @@ export async function prepareWorktreeTurnSession<
       runtimeProviderType,
       runtimeModel,
       effectiveModelConfig,
+      liveModelConfig,
       managedDelegationMode: preferences?.managedDelegationMode,
       managedDelegationMaxConcurrent:
         preferences?.managedDelegationMaxConcurrent,
@@ -2111,6 +2130,15 @@ export function worktreeTurnLaunchPrompt(
     : options.text;
 }
 
+/** A pre-send refusal of this attempt's authority: lost pairing or superseded. */
+function isPreSendRefusal(error: unknown): boolean {
+  return (
+    error instanceof ChatSendAuthorizationRevokedError ||
+    (error instanceof ChatDispatchOutcomeError &&
+      error.outcome.kind === 'refused')
+  );
+}
+
 export async function dispatchWorktreeChatTurn<
   TBeforeResult extends boolean | void | ProviderEventIngestResult =
     | boolean
@@ -2242,7 +2270,6 @@ async function dispatchHeldWorktreeChatTurn<
     clientChatId: clampId(options.chatId, MAX_TELEMETRY_CLIENT_ID_LENGTH),
   });
   let resourceGuard: ResourceGuardReservation | undefined;
-  let releaseSessionTurnPreparation: (() => void) | undefined;
   let activeTurnRun: ChatTurnRunHandle | undefined;
   let activeTurnAccepted = false;
   let dispatchFailure: { error: unknown } | undefined;
@@ -2435,7 +2462,12 @@ async function dispatchHeldWorktreeChatTurn<
     }
 
     await assertCoworkChatRootPresent(options.projectId, options.worktreeId);
+    // Set when this send keeps a session that is due for recreation, for its
+    // running background work; a policy change after this read voids it.
+    let keepsRetiredSessionAtRevision: number | undefined;
     await turnDispatchTiming.measure('session_reuse', async () => {
+      const policyRevision =
+        agentSessionRuntime().currentSessionPolicyRevision();
       const recreate = shouldRecreateSessionOnNextTurn(
         options.projectId,
         options.worktreeId,
@@ -2460,6 +2492,7 @@ async function dispatchHeldWorktreeChatTurn<
           options.chatId,
         );
       if (deferApprovalRecreation) {
+        keepsRetiredSessionAtRevision = policyRevision;
         // Record only field and recreation-reason names; request values stay
         // out of session diagnostics.
         void observabilityServicePromise
@@ -2546,6 +2579,7 @@ async function dispatchHeldWorktreeChatTurn<
     // same-turn revival so canonical state and the host queue both reopen the
     // original turn instead of dropping tagged Claude/Cursor events as late.
     let turnSettled = resumesStoppedTurn;
+    let pendingGatewayNoticeTurnId: string | undefined;
     let resumedTransportSettled = false;
     const resumeOwnsTerminalSettlement = (): boolean =>
       !resumesStoppedTurn &&
@@ -2772,6 +2806,14 @@ async function dispatchHeldWorktreeChatTurn<
       });
 
       if (eventData && isTerminalEvent) {
+        pendingGatewayNoticeTurnId =
+          eventData.type === 'result' &&
+          eventData.is_error === true &&
+          runtimeProviderType === 'claude' &&
+          eventTurnUserMessageId !== null &&
+          getChatTurnAuditStatus(eventData) === 'failure'
+            ? eventTurnUserMessageId
+            : undefined;
         if (
           memoryMeasurement &&
           memoryMeasurement.turnId === executionUserMessageId &&
@@ -3103,6 +3145,33 @@ async function dispatchHeldWorktreeChatTurn<
               'resume_owns_terminal_settlement',
               executionUserMessageId,
             );
+            markPersistenceSettled?.();
+            return;
+          }
+          if (
+            isRecord(attributedData) &&
+            attributedData.type === GATEWAY_TURN_FAILED_EVENT_TYPE
+          ) {
+            const activeTurnId = activeTurnUserMessageIds.get(sessionKey);
+            if (
+              turnSettled &&
+              pendingGatewayNoticeTurnId !== undefined &&
+              pendingGatewayNoticeTurnId === executionUserMessageId &&
+              attributedData.turnUserMessageId === pendingGatewayNoticeTurnId &&
+              attributedData.canopy_turn_user_message_id ===
+                pendingGatewayNoticeTurnId &&
+              (activeTurnId === undefined ||
+                activeTurnId === pendingGatewayNoticeTurnId)
+            ) {
+              pendingGatewayNoticeTurnId = undefined;
+              sendWorktreeChatEvent(
+                options.getWindow,
+                options.projectId,
+                options.worktreeId,
+                options.chatId,
+                attributedData,
+              );
+            }
             markPersistenceSettled?.();
             return;
           }
@@ -3568,17 +3637,9 @@ async function dispatchHeldWorktreeChatTurn<
         members: approvalMembersMoved,
       });
     if (preparation.cancelled) return;
-    // Until the provider accepts the prompt, the session reads as idle. Hold
-    // it from before creation so a passive auth transition observed meanwhile
-    // (startChatTurn warms the account cache) recycles it after this turn
-    // instead of dropping the prompt.
-    releaseSessionTurnPreparation = turnDispatchTiming.measureSync(
-      'scope_lease',
-      () => beginSessionTurnPreparation(sessionKey),
-    );
     const pendingRouteOwner = options.authorization;
     const sessionBeforeDispatch = getLiveRoutedSession(options);
-    const session = await turnDispatchTiming.measure('session_create', () =>
+    const acquireSession = (): Promise<AgentSession> =>
       turnRun.execute(() =>
         getOrCreateRoutedSession(
           {
@@ -3590,6 +3651,7 @@ async function dispatchHeldWorktreeChatTurn<
           windowAgentInterfacePort(options.getWindow),
           {
             turnUserMessageId: executionUserMessageId,
+            keepsRetiredSessionAtRevision,
             // An admitted dispatch is a pending destination, so a wake already
             // running keeps its output. Codex activates it on its own start;
             // other providers at the send.
@@ -3696,16 +3758,24 @@ async function dispatchHeldWorktreeChatTurn<
             },
           },
         ),
-      ),
+      );
+    let session = await turnDispatchTiming.measure(
+      'session_create',
+      acquireSession,
     );
     // A wake needs an earlier turn on this session. A Claude session this
     // dispatch created can open a turn at its startup init, before any input,
     // and parking behind that would wait on the prompt itself.
-    const parkingOwner =
-      runtimeProviderType === 'codex' || session === sessionBeforeDispatch
+    const parkingOwnerFor = (
+      acquired: AgentSession,
+    ): AuthorizedChatDispatch | undefined =>
+      runtimeProviderType === 'codex' || acquired === sessionBeforeDispatch
         ? pendingRouteOwner
         : undefined;
-    if (!options.hiddenDeferredContinuation) {
+    let parkingOwner = parkingOwnerFor(session);
+    // Kept on the session's own entry, so a new session needs them again.
+    const saveTurnSettings = (): void => {
+      if (options.hiddenDeferredContinuation) return;
       const sessionTurnSettings: SessionTurnSettings = {
         // Keep the selected Agent identity, not its expanded base model, so
         // overlaying a later request resolves the same Agent configuration.
@@ -3715,8 +3785,8 @@ async function dispatchHeldWorktreeChatTurn<
         executionHarness: effectiveExecutionHarness,
         pluginSelections: options.pluginSelections,
         planMode: options.planMode,
-        modelConfig: sessionConfiguration.effectiveModelConfig,
-        thinkingLevel: sessionConfiguration.effectiveModelConfig.thinkingLevel,
+        modelConfig: sessionConfiguration.liveModelConfig,
+        thinkingLevel: sessionConfiguration.liveModelConfig.thinkingLevel,
         approvalMode:
           preparedSession.persistedDispatchMetadata.approvalMode ??
           options.approvalMode,
@@ -3732,7 +3802,8 @@ async function dispatchHeldWorktreeChatTurn<
         options.chatId,
         sessionTurnSettings,
       );
-    }
+    };
+    saveTurnSettings();
     if (preparation.cancelled) return;
     const authoritativeGlobalInstructionsSnapshot =
       getSessionGlobalInstructionsSnapshot(
@@ -3801,7 +3872,8 @@ async function dispatchHeldWorktreeChatTurn<
           throw new Error('The reload could not continue this chat.');
         // The first send claimed and retired this turn's delegate delivery.
         // The continuation is the same accepted turn, so it carries no
-        // delivery id: a second claim of the retired id always fails.
+        // delivery id: a second claim of the retired id always fails. A quick
+        // turn's marker carries over, so the continuation stays quick.
         const {
           authorization: _consumedAuthorization,
           managedDelegationDeliveryId: _retiredDeliveryId,
@@ -3849,6 +3921,7 @@ async function dispatchHeldWorktreeChatTurn<
           admission.release();
           throw error;
         }
+        admission.handedOff();
         if (request.signal.aborted) {
           await destroySession(
             options.projectId,
@@ -3951,17 +4024,20 @@ async function dispatchHeldWorktreeChatTurn<
     // turn-diff baseline.
     const pairingGuard =
       options.canCommit ?? options.authorization?.canDispatch;
-    // A pairing rejection before handoff drops this attempt's prepared
-    // destination. The discard matches owner and epoch, so another attempt's
-    // pending route and an activated wake route stay registered.
+    // The consumed authority, read again after preparation's awaits (R2-5):
+    // a newer owner, operation or service epoch, a Stop or a lost pairing
+    // ends this attempt before either exit, even with a wake to park behind.
+    const assertAuthorityCurrent = (): void => {
+      if (options.authorization) assertCurrentDispatch(options.authorization);
+      assertChatPairingAuthorized(pairingGuard);
+    };
+    // A refusal before handoff drops this attempt's prepared destination.
+    // The discard matches owner and epoch, so another attempt's pending
+    // route, a replacement's and an activated wake route stay registered.
     const discardRevokedPendingRoute = async (
       error: unknown,
     ): Promise<void> => {
-      if (
-        !pendingRouteOwner ||
-        !(error instanceof ChatSendAuthorizationRevokedError)
-      )
-        return;
+      if (!pendingRouteOwner || !isPreSendRefusal(error)) return;
       await discardPendingTurnRoute(
         options,
         pendingRouteOwner.dispatchOwner,
@@ -3990,11 +4066,17 @@ async function dispatchHeldWorktreeChatTurn<
         throw error;
       }
     };
+    try {
+      if (options.authorization) assertCurrentDispatch(options.authorization);
+    } catch (error) {
+      await discardRevokedPendingRoute(error);
+      throw error;
+    }
     const parkedEarly = parkingOwner && wakeParkingOutcome(parkingOwner);
     if (parkedEarly) await parkBehindWakeIfAuthorized(parkedEarly);
     let startedAuditTurn = false;
     let capturedTurnStart = false;
-    turnDispatchTiming.measureSync('observability', () => {
+    const startAuditTurn = (): void => {
       if (
         options.hiddenDeferredContinuation &&
         options.hiddenContinuationKind !== 'stopped_turn_resume'
@@ -4086,55 +4168,98 @@ async function dispatchHeldWorktreeChatTurn<
             !options.hiddenContext,
         });
       }
-    });
+    };
+    turnDispatchTiming.measureSync('observability', startAuditTurn);
 
-    await turnDispatchTiming.measure('live_setters', async () => {
-      await session.setPlanMode(options.planMode);
-      if (effectiveModelConfig.thinkingLevel !== undefined) {
-        await session.setThinkingLevel(effectiveModelConfig.thinkingLevel);
-      }
-    });
-    // Authority narrowed while the session was created, or held by a reused
-    // session, still applies.
-    const liveApprovalAuthority = await turnDispatchTiming.measure(
-      'dispatch_metadata',
-      () =>
-        resolveChatTurnApprovalAuthority(options, { checkAdmission: false }),
-    );
-    await turnDispatchTiming.measure('live_setters', async () => {
-      restrictSessionApprovalRules(
-        options.projectId,
-        options.worktreeId,
-        options.chatId,
-        liveApprovalAuthority.sessionApprovalRules,
+    const applyLiveSettings = async (): Promise<void> => {
+      await turnDispatchTiming.measure('live_setters', async () => {
+        await session.setPlanMode(options.planMode);
+        if (effectiveModelConfig.thinkingLevel !== undefined) {
+          await session.setThinkingLevel(effectiveModelConfig.thinkingLevel);
+        }
+      });
+      // Authority narrowed while the session was created, or held by a reused
+      // session, still applies.
+      const liveApprovalAuthority = await turnDispatchTiming.measure(
+        'dispatch_metadata',
+        () =>
+          resolveChatTurnApprovalAuthority(options, { checkAdmission: false }),
       );
-      await session.setApprovalMode(liveApprovalAuthority.approvalMode);
-      if (
-        (runtimeProviderType === 'claude' ||
-          runtimeProviderType === 'cursor' ||
-          runtimeProviderType === 'copilot' ||
-          runtimeProviderType === 'opencode') &&
-        session.setRtkEnabled
-      ) {
-        await session.setRtkEnabled(rtkEnabled);
-      }
-      if (options.codexProposalMode && session.setCodexProposalMode) {
-        await session.setCodexProposalMode(options.codexProposalMode);
-      }
-      if (codexPreferences && session.setCodexAppServerIdleTimeoutMinutes) {
-        await session.setCodexAppServerIdleTimeoutMinutes(
-          agentProcessIdleTimeoutMinutes(codexPreferences),
+      await turnDispatchTiming.measure('live_setters', async () => {
+        restrictSessionApprovalRules(
+          options.projectId,
+          options.worktreeId,
+          options.chatId,
+          liveApprovalAuthority.sessionApprovalRules,
         );
-      }
-      await applyAgentSessionCodexSpeed(session, effectiveModelConfig.speed);
-      await session.setContextWindow?.(effectiveModelConfig.contextWindow);
-    });
+        await session.setApprovalMode(liveApprovalAuthority.approvalMode);
+        if (
+          (runtimeProviderType === 'claude' ||
+            runtimeProviderType === 'cursor' ||
+            runtimeProviderType === 'copilot' ||
+            runtimeProviderType === 'opencode') &&
+          session.setRtkEnabled
+        ) {
+          await session.setRtkEnabled(rtkEnabled);
+        }
+        if (options.codexProposalMode && session.setCodexProposalMode) {
+          await session.setCodexProposalMode(options.codexProposalMode);
+        }
+        if (codexPreferences && session.setCodexAppServerIdleTimeoutMinutes) {
+          await session.setCodexAppServerIdleTimeoutMinutes(
+            agentProcessIdleTimeoutMinutes(codexPreferences),
+          );
+        }
+        await applyAgentSessionCodexSpeed(session, effectiveModelConfig.speed);
+        await session.setContextWindow?.(effectiveModelConfig.contextWindow);
+      });
+    };
+    await applyLiveSettings();
 
     if (!isCoworkChat && !options.hiddenDeferredContinuation) {
       await turnDispatchTiming.measure('turn_capture', () =>
         captureTurnStart(sessionKey, options.projectId, options.worktreeId),
       );
       capturedTurnStart = true;
+    }
+    if (!preparation.cancelled)
+      await assertCoworkChatRootPresent(options.projectId, options.worktreeId);
+    // The last awaits before the send: a policy or AI gateway change since the
+    // session was acquired prepares it again (CAN-9961). A wake on the old
+    // session is not cut off; the prompt parks behind it below.
+    while (
+      !preparation.cancelled &&
+      turnRun.awaitsNewSession() &&
+      !(parkingOwner && wakeParkingOutcome(parkingOwner))
+    ) {
+      const replaced = session;
+      try {
+        await turnRun.prepareAgain(async () => {
+          // One may have started while the change was being applied.
+          if (parkingOwner && wakeParkingOutcome(parkingOwner)) return;
+          session = await acquireSession();
+          saveTurnSettings();
+          await applyLiveSettings();
+        });
+      } catch (error) {
+        // A Stop ends the turn just below, as one before this point does.
+        if (!preparation.cancelled) {
+          if (startedAuditTurn)
+            observabilityService.completeChatTurn(
+              options.projectId,
+              options.worktreeId,
+              options.chatId,
+              'failure',
+              error instanceof Error ? error.message : String(error),
+              { setupFailure: true },
+            );
+          if (capturedTurnStart) discardTurnStart(sessionKey);
+          throw error;
+        }
+      }
+      parkingOwner = parkingOwnerFor(session);
+      // Its billing and route labels come from the session.
+      if (session !== replaced && startedAuditTurn) startAuditTurn();
     }
     if (preparation.cancelled) {
       if (!options.hiddenDeferredContinuation) {
@@ -4147,22 +4272,6 @@ async function dispatchHeldWorktreeChatTurn<
         );
       }
       return;
-    }
-    // The last pre-send verdict, with no await between it and the send below.
-    const parked = parkingOwner && wakeParkingOutcome(parkingOwner);
-    if (parked) {
-      // The wake started after the early check: undo this attempt's audit
-      // turn and diff baseline, as a cancelled preparation does.
-      startedAuditTurn = false;
-      capturedTurnStart = false;
-      observabilityService.completeChatTurn(
-        options.projectId,
-        options.worktreeId,
-        options.chatId,
-        'interrupted',
-      );
-      discardTurnStart(sessionKey);
-      await parkBehindWakeIfAuthorized(parked);
     }
     const abortPreAcceptancePairing = (): void => {
       if (startedAuditTurn) {
@@ -4179,12 +4288,29 @@ async function dispatchHeldWorktreeChatTurn<
         discardTurnStart(sessionKey);
       }
     };
+    // Authority before the wake: a superseded attempt never parks.
     try {
-      assertChatPairingAuthorized(pairingGuard);
+      assertAuthorityCurrent();
     } catch (error) {
       abortPreAcceptancePairing();
       await discardRevokedPendingRoute(error);
       throw error;
+    }
+    // The last pre-send verdict, with no await between it and the send below.
+    const parked = parkingOwner && wakeParkingOutcome(parkingOwner);
+    if (parked) {
+      // The wake started after the early check: undo this attempt's audit
+      // turn and diff baseline, as a cancelled preparation does.
+      startedAuditTurn = false;
+      capturedTurnStart = false;
+      observabilityService.completeChatTurn(
+        options.projectId,
+        options.worktreeId,
+        options.chatId,
+        'interrupted',
+      );
+      discardTurnStart(sessionKey);
+      await parkBehindWakeIfAuthorized(parked);
     }
     // A prompt's send disarms a reload continuation that never started, so
     // its cause can't head this turn.
@@ -4206,7 +4332,6 @@ async function dispatchHeldWorktreeChatTurn<
       // `noteCodeReviewTurnEnd` runs in the terminal chat-event handler above.
       noteCodeReviewTurnStart(options.worktreeId);
     }
-    await assertCoworkChatRootPresent(options.projectId, options.worktreeId);
     // Take the plan-file turn lease with no await before the send, so a
     // cancelled preparation never takes one. Every exit below ends it: the
     // root terminal event, a rejected send, a session disposed at send, or
@@ -4228,7 +4353,7 @@ async function dispatchHeldWorktreeChatTurn<
       delegationDeliveryClaimed = Boolean(options.managedDelegationDeliveryId);
       // No await between this fence and queue acceptance. Parent Stop after
       // acceptance must not cancel an independent child's lifetime.
-      assertChatPairingAuthorized(pairingGuard);
+      assertAuthorityCurrent();
       options.admissionSignal?.throwIfAborted();
       turnRun.signal.throwIfAborted();
       // A Claude start carries no binding receipt (its prompt binds at its
@@ -4282,15 +4407,8 @@ async function dispatchHeldWorktreeChatTurn<
       // stays bounded.
       if (delegationDeliveryClaimed && options.managedDelegationDeliveryId)
         retireDelegationDelivery(options, options.managedDelegationDeliveryId);
-      // A waiting provider loop dequeues the prompt at once but may still
-      // await work before marking the turn active; hold until it does.
-      releaseSessionTurnPreparationOnActivation(
-        sessionKey,
-        releaseSessionTurnPreparation,
-      );
-      releaseSessionTurnPreparation = undefined;
     } catch (error) {
-      if (error instanceof ChatSendAuthorizationRevokedError) {
+      if (isPreSendRefusal(error)) {
         if (
           activeTurnUserMessageIds.get(sessionKey) === options.userMessageId
         ) {
@@ -4417,7 +4535,6 @@ async function dispatchHeldWorktreeChatTurn<
     throw error;
   } finally {
     activeTurnRun?.abandon(dispatchFailure?.error);
-    releaseSessionTurnPreparation?.();
     preparation.finish();
     resourceGuard?.release();
     // Every exit path settles the delivery tracker: if this dispatch ended
@@ -4427,23 +4544,3 @@ async function dispatchHeldWorktreeChatTurn<
     memoryDeliveryTracker.noteDispatchExit();
   }
 }
-
-export const worktreeChatTurnTestExports = {
-  currentSessionEventHandlerCount:
-    sessionEventRouterTestExports.currentRouteCount,
-  resetCurrentSessionEventHandlers: sessionEventRouterTestExports.reset,
-  /**
-   * Read the active-turn marker. Test-only: production code either sets it
-   * during dispatch or clears it through
-   * {@link clearActiveTurnUserMessageId}, and a public getter would invite
-   * reads that race the turn it describes.
-   */
-  activeTurnUserMessageId: (
-    projectId: string,
-    worktreeId: string,
-    chatId: string,
-  ): string | undefined =>
-    activeTurnUserMessageIds.get(
-      buildSessionKey(projectId, worktreeId, chatId),
-    ),
-};

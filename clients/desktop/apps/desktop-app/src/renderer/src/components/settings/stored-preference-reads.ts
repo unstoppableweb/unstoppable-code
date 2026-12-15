@@ -10,13 +10,24 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { toAppError } from '@canopy/protocol/app-errors';
 import type { SettingsRowFailure } from '@canopy/ui-shared/components';
+import { brandText } from '@/lib/brand';
 import { inlineFailureReason } from '@/lib/inline-app-error';
+import { readRemoteControlContext } from '@/stores/remoteControlStore';
 
 // The sentence the hosted settings rows show for a setting that could not be
 // read (`SETTINGS_ROW_LOAD_ERROR_COPY` in `@canopy/ui-app/settings`). These
 // pages are not hosted pages, so they keep their own copy of the words; the
 // row failure draws "Try again" as its action and trims it from the sentence.
 const ROW_LOAD_FAILED = "Couldn't load this setting. Try again.";
+// While a failed recovery is latched every read answers with stand-ins until
+// the app restarts (`PreferencesLoadResult.__preferencesUnconfirmed`), so the
+// row says so instead of offering a Try again that cannot work. A window that
+// shows a paired computer reads that computer's preferences and its latch, so
+// it names that computer as the one to restart.
+const ROW_LOAD_NEEDS_RESTART = {
+  local: `Couldn't load your settings. Restart ${brandText.appName} to try again.`,
+  connected: `Couldn't load your settings. Restart ${brandText.appName} on the connected computer to try again.`,
+} as const;
 
 /** The marks main puts on a reply or broadcast that holds stand-ins. */
 export type PreferenceMarkers = Pick<
@@ -49,6 +60,11 @@ export function holdsStoredPreferences(
  */
 export interface UnconfirmedRowLoad {
   readonly details?: string;
+  /**
+   * The preferences are latched unconfirmed: only a restart of the app on
+   * this computer, or on the connected one, reads them.
+   */
+  readonly needsRestart?: keyof typeof ROW_LOAD_NEEDS_RESTART;
 }
 
 /** A read that was refused or never answered. */
@@ -62,23 +78,67 @@ export function unconfirmedRowLoad(error: unknown): UnconfirmedRowLoad {
 
 /** A read the host answered with stand-ins: it failed, with main's reason. */
 export function standInRowLoad(reply: PreferenceMarkers): UnconfirmedRowLoad {
-  return reply.__error === undefined ? {} : { details: reply.__error.message };
+  return {
+    ...(reply.__error === undefined ? {} : { details: reply.__error.message }),
+    ...(reply.__preferencesUnconfirmed === true
+      ? {
+          needsRestart:
+            readRemoteControlContext().mode === 'remote'
+              ? 'connected'
+              : 'local',
+        }
+      : {}),
+  };
 }
 
-/** The row's failure for a load that left it with no value from the host. */
+/**
+ * What a failed load says when only a restart can read the preferences, and
+ * so offers no Try again; undefined when trying again can work.
+ */
+function restartMessage(load: UnconfirmedRowLoad): string | undefined {
+  return load.needsRestart === undefined
+    ? undefined
+    : ROW_LOAD_NEEDS_RESTART[load.needsRestart];
+}
+
+/**
+ * The row's failure for a load that left it with no value from the host. It
+ * offers Try again unless only a restart can read the preferences.
+ */
 export function rowLoadFailure(
   load: UnconfirmedRowLoad,
   retry: { readonly run: () => void; readonly running: boolean },
   errorSource: string,
 ): SettingsRowFailure {
+  const needsRestart = restartMessage(load);
   return {
-    message: ROW_LOAD_FAILED,
     errorSource,
     testId: `${errorSource}-error`,
-    onRetry: retry.run,
-    retrying: retry.running,
+    ...(needsRestart !== undefined
+      ? { message: needsRestart }
+      : {
+          message: ROW_LOAD_FAILED,
+          onRetry: retry.run,
+          retrying: retry.running,
+        }),
     ...(load.details === undefined ? {} : { details: load.details }),
   };
+}
+
+/**
+ * A whole settings page's failed load, for its `ErrorState`: the page's own
+ * `message` with Try again, or, while only a restart can read the
+ * preferences, the rows' restart sentence and no Try again.
+ */
+export function pageLoadFailure(
+  load: UnconfirmedRowLoad,
+  message: string,
+  retry: () => void,
+): { readonly message: string; readonly onRetry?: () => void } {
+  const needsRestart = restartMessage(load);
+  return needsRestart !== undefined
+    ? { message: needsRestart }
+    : { message, onRetry: retry };
 }
 
 /**

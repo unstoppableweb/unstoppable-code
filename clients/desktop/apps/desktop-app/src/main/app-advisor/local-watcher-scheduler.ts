@@ -35,6 +35,12 @@ interface Dependencies {
    * command does not run.
    */
   admitLaunch?: (watcher: AppAdvisorWatcher) => Promise<boolean>;
+  /**
+   * Bot modes (CAN-10155): the refusal that ends a Bot's row right before
+   * its command would start, or null to run. Read on every attempt, so a
+   * lowered mode stops scheduled commands.
+   */
+  modeRefusal?: (watcher: AppAdvisorWatcher) => Promise<string | null>;
 }
 
 export class LocalWatcherAggregateError extends Error {
@@ -277,6 +283,21 @@ export class LocalWatcherScheduler {
           try {
             const outputPath = await guardedOutputPath(state.attempts);
             if (!live()) return;
+            const modeRefusal =
+              recovered || !this.deps.modeRefusal
+                ? null
+                : await this.deps.modeRefusal(started);
+            if (!live()) return;
+            if (modeRefusal !== null) {
+              await this.commitEvent(row.id, {
+                type: 'local_watcher_resolved',
+                outcome: 'failure',
+                reason: `bot_mode_refused: ${modeRefusal}`,
+                attempts: state.attempts,
+                completedAt: new Date().toISOString(),
+              });
+              return;
+            }
             if (
               !recovered &&
               this.deps.admitLaunch &&

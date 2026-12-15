@@ -16,11 +16,11 @@ import type {
   ListWorktreeRepoEntriesRequest,
   WorktreeRepoEntryData,
 } from '@canopy/desktop-shared/types';
-import {
-  detectInstalledApps,
-  getDetectedAppLaunchSpec,
-  refreshDetectedApps,
-} from '../lib/app-detection';
+import { createRequire } from 'node:module';
+import { listWorktreeRepoEntriesInDaemon } from '../canopy-runtime/daemon-worktree-repo-entries-route';
+import { isRemoteBridgeSender } from '../remote-control/host/bridge-window';
+import { join } from 'node:path';
+import type * as AppDetectionModule from '../lib/app-detection';
 import { assertWritableScope } from '../lib/read-only-scope';
 import {
   resolveWorkspaceMemberCheckoutDir,
@@ -116,18 +116,39 @@ export function getWorktreePathForCaller(
   return resolveWorktreeCwd(request.projectId, request.worktreeId);
 }
 
+async function listWorktreeRepoEntriesInProcess(
+  request: ListWorktreeRepoEntriesRequest,
+): Promise<WorktreeRepoEntryData[]> {
+  validateId(request.projectId, 'projectId');
+  validateId(request.worktreeId, 'worktreeId');
+  const worktreePath = resolveWorktreeCwd(
+    request.projectId,
+    request.worktreeId,
+  );
+  return listWorkspaceWorktreeRepoEntries(request.projectId, worktreePath);
+}
+
 export function registerOpenInHandlers(): void {
   registerIpcHandler(IPC_CHANNELS.worktreeDetectApps, async () => {
+    const { detectInstalledApps } = createRequire(__filename)(
+      join(__dirname, 'app-detection'),
+    ) as typeof AppDetectionModule;
     return detectInstalledApps();
   });
 
   registerIpcHandler(IPC_CHANNELS.worktreeRefreshDetectedApps, async () => {
+    const { refreshDetectedApps } = createRequire(__filename)(
+      join(__dirname, 'app-detection'),
+    ) as typeof AppDetectionModule;
     return refreshDetectedApps();
   });
 
   registerIpcHandler(
     IPC_CHANNELS.worktreeOpenIn,
     async (_event, request: OpenInAppRequest) => {
+      const { detectInstalledApps, getDetectedAppLaunchSpec } = createRequire(
+        __filename,
+      )(join(__dirname, 'app-detection')) as typeof AppDetectionModule;
       validateId(request.projectId, 'projectId');
       validateId(request.worktreeId, 'worktreeId');
       assertWritableScope(request.projectId);
@@ -167,16 +188,19 @@ export function registerOpenInHandlers(): void {
   registerIpcHandler(
     IPC_CHANNELS.worktreeListRepoEntries,
     async (
-      _event,
+      event,
       request: ListWorktreeRepoEntriesRequest,
     ): Promise<WorktreeRepoEntryData[]> => {
-      validateId(request.projectId, 'projectId');
-      validateId(request.worktreeId, 'worktreeId');
-      const worktreePath = resolveWorktreeCwd(
-        request.projectId,
-        request.worktreeId,
-      );
-      return listWorkspaceWorktreeRepoEntries(request.projectId, worktreePath);
+      // CAN-9912: this computer's own windows list on the daemon only, unless
+      // main knows the daemon does not hold the workspace (a residual: remove
+      // when these kinds move to the daemon). Remote Control keeps the
+      // in-process listing (CAN-8398).
+      if (!isRemoteBridgeSender(event.sender)) {
+        return listWorktreeRepoEntriesInDaemon(request, () =>
+          listWorktreeRepoEntriesInProcess(request),
+        );
+      }
+      return listWorktreeRepoEntriesInProcess(request);
     },
   );
 }

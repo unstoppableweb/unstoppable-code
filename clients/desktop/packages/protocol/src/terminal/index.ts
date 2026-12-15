@@ -280,6 +280,12 @@ export interface TerminalAttachRequest {
    * which callers trim by `seq` as before.
    */
   fromSeq?: number;
+  /**
+   * The caller reads this terminal on its own connection (CAN-7051): main
+   * answers with its replay but does not relay the terminal to it for this
+   * ask. A host that ignores it relays as before.
+   */
+  takeover?: true;
 }
 
 export interface TerminalAttachResponse {

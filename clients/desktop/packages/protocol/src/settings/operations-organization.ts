@@ -3,7 +3,14 @@ import {
   gatewayKindSchema,
   gatewayModelSchema,
   aiGatewayConnectSchema,
+  aiGatewayCreateFields,
+  aiGatewayIdField,
+  aiGatewayListRevisionField,
+  aiGatewayListSchema,
+  aiGatewayPatchFields,
+  aiGatewayRevisionField,
 } from '../model-gateway';
+import { BOT_MODES } from '../bots/bot-mode';
 import { aiGatewayConnectionResultSchema } from '../model-gateway/discovery';
 import { z } from 'zod';
 import {
@@ -24,13 +31,6 @@ import {
   type WorktreeSummaryHistoryResponse,
 } from '../feed';
 import type { AiCreditsLedgerPage } from '../llm-gateway';
-import {
-  MODEL_ROUTING_BACKTEST_MODES,
-  MODEL_ROUTING_BACKTEST_STATUSES,
-  type ModelRoutingBacktestCreateResponseV1,
-  type ModelRoutingBacktestLookupResponseV1,
-  type ModelRoutingBacktestV1,
-} from '../model-routing';
 import {
   ORG_PROJECT_LIMITS,
   ORG_PROJECT_PREFERENCES,
@@ -95,14 +95,12 @@ import {
   organizationConfigDetailSchema,
   organizationCreatedInviteShape,
   organizationDetailSchema,
-  organizationExternalShareListShape,
   organizationInviteListShape,
   organizationRoleSchema,
   organizationSummaryShape,
   orgModelCatalogEntryShape,
   type IncomingTeamInvitation,
   type OrganizationCreatedInvite,
-  type OrganizationExternalShareListResponse,
   type OrganizationInviteListResponse,
   type OrganizationSummary,
   type OrgModelCatalogEntry,
@@ -180,7 +178,7 @@ import {
 /**
  * The organization half of the hosted settings operation table: one entry per
  * non-financial call the organization pages make today (`team-api.ts`, the
- * member-profile, routing-backtest, memory-explorer and digest clients, the
+ * member-profile, memory-explorer and digest clients, the
  * invite routes, and the Personal-to-team promotion route).
  *
  * Paths are relative to the backend origin and include `/api`; web executes
@@ -309,6 +307,18 @@ const idempotencyKeyField = {
   idempotencyKey: z.string().min(1).max(512),
 };
 
+/** An organization's AI gateway list (CAN-10011). */
+function organizationAiGatewaysPath(
+  organizationId: string,
+  gatewayId?: string,
+  suffix = '',
+): string {
+  const base = `/api/v1/settings/ai-gateways/organization/${settingsPathSegment(organizationId)}`;
+  return gatewayId === undefined
+    ? base
+    : `${base}/${settingsPathSegment(gatewayId)}${suffix}`;
+}
+
 function cloudGatewayKeyPath(organizationId: string): string {
   return `/api/v1/settings/ai-gateway/organization/${settingsPathSegment(organizationId)}/cloud-key`;
 }
@@ -434,6 +444,8 @@ const enforcedSyncScopesInputSchema = z.strictObject({
   summaries: z.boolean().nullable(),
 });
 
+const botModeSchema = z.enum(BOT_MODES);
+
 const modelIdListSchema = z.array(z.string().min(1).max(256)).max(2000);
 
 /**
@@ -445,6 +457,8 @@ const modelIdListSchema = z.array(z.string().min(1).max(256)).max(2000);
  */
 const policiesUpdateFields = {
   allowExternalContainerSharing: z.boolean().optional(),
+  /** Live share outside the organization (CAN-10166). */
+  allowExternalLiveSharing: z.boolean().optional(),
   /** Public shared artifact links for this organization (CAN-8016). */
   allowPublicArtifactSharing: z.boolean().optional(),
   enforceMemberDataSharing: z.boolean().optional(),
@@ -465,6 +479,9 @@ const policiesUpdateFields = {
   prohibitMemberSessionReplay: z.boolean().optional(),
   prohibitMemberActiveUseSignal: z.boolean().optional(),
   prohibitMemberFeatureFlagIdentity: z.boolean().optional(),
+  /** Bot modes (CAN-10152): a known id sets it, `null` clears it. */
+  botDefaultMode: botModeSchema.nullable().optional(),
+  botMaxMode: botModeSchema.nullable().optional(),
 };
 
 const POLICY_FIELD_NAMES = Object.keys(policiesUpdateFields);
@@ -543,34 +560,6 @@ const subscriptionPricingSchema =
 const modelCatalogSchema = settingsDtoSchema<{
   models: OrgModelCatalogEntry[];
 }>(z.looseObject({ models: z.array(orgModelCatalogEntryShape) }));
-
-const routingBacktestShape = z.looseObject({
-  id: z.string(),
-  status: z.enum(MODEL_ROUTING_BACKTEST_STATUSES),
-  mode: z.enum(MODEL_ROUTING_BACKTEST_MODES),
-  rangeStartIso: z.string(),
-  rangeEndIso: z.string(),
-  progress: z.looseObject({}),
-  result: z.looseObject({}).nullable(),
-});
-
-const routingBacktestLookupSchema =
-  settingsDtoSchema<ModelRoutingBacktestLookupResponseV1>(
-    z.looseObject({
-      backtest: routingBacktestShape.nullable(),
-      estimate: z.looseObject({}).nullable(),
-      unavailableReason: nullableString,
-    }),
-  );
-
-const routingBacktestCreateSchema =
-  settingsDtoSchema<ModelRoutingBacktestCreateResponseV1>(
-    z.looseObject({ backtest: routingBacktestShape, cached: z.boolean() }),
-  );
-
-const routingBacktestGetSchema = settingsDtoSchema<{
-  backtest: ModelRoutingBacktestV1;
-}>(z.looseObject({ backtest: routingBacktestShape }));
 
 /** Lenient feed-item frame check, mirroring `isFeedItem` in `team-api.ts`. */
 const feedItemShape = z.looseObject({
@@ -786,6 +775,76 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       body: input,
     }),
   }),
+  // An organization's gateway list (CAN-10011), for an owner or admin. The
+  // flat `modelGateway*` policy fields keep reading and writing the default
+  // gateway, the list's first.
+  'organization.settings.ai-gateways.list': defineSettingsRead({
+    transport: 'backend',
+    input: organizationInputSchema,
+    result: aiGatewayListSchema,
+    request: (input) => get(organizationAiGatewaysPath(input.organizationId)),
+  }),
+  'organization.settings.ai-gateways.create': defineSettingsWrite({
+    maxInputBytes: 512 * 1024,
+    transport: 'backend',
+    input: z.strictObject({
+      ...organizationIdField,
+      ...aiGatewayListRevisionField,
+      ...aiGatewayCreateFields,
+    }),
+    result: aiGatewayListSchema,
+    request: ({ organizationId, ...body }) => ({
+      method: 'POST',
+      path: organizationAiGatewaysPath(organizationId),
+      body,
+    }),
+  }),
+  'organization.settings.ai-gateways.update': defineSettingsWrite({
+    maxInputBytes: 512 * 1024,
+    transport: 'backend',
+    input: z.strictObject({
+      ...organizationIdField,
+      ...aiGatewayIdField,
+      ...aiGatewayRevisionField,
+      ...aiGatewayPatchFields,
+    }),
+    result: aiGatewayListSchema,
+    request: ({ organizationId, gatewayId, ...body }) => ({
+      method: 'PATCH',
+      path: organizationAiGatewaysPath(organizationId, gatewayId),
+      body,
+    }),
+  }),
+  'organization.settings.ai-gateways.remove': defineSettingsWrite({
+    transport: 'backend',
+    input: z.strictObject({
+      ...organizationIdField,
+      ...aiGatewayIdField,
+      ...aiGatewayRevisionField,
+    }),
+    result: aiGatewayListSchema,
+    request: (input) => ({
+      method: 'DELETE',
+      path: settingsPathWithQuery(
+        organizationAiGatewaysPath(input.organizationId, input.gatewayId),
+        { expectedRevision: input.expectedRevision },
+      ),
+    }),
+  }),
+  'organization.settings.ai-gateways.make-default': defineSettingsWrite({
+    transport: 'backend',
+    input: z.strictObject({
+      ...organizationIdField,
+      ...aiGatewayIdField,
+      ...aiGatewayListRevisionField,
+    }),
+    result: aiGatewayListSchema,
+    request: ({ organizationId, gatewayId, ...body }) => ({
+      method: 'POST',
+      path: organizationAiGatewaysPath(organizationId, gatewayId, '/default'),
+      body,
+    }),
+  }),
   // The member's own key for cloud chats (CAN-5809). Personal uses these too,
   // with the Personal organization's id, so a key is never saved into a
   // Personal promoted since the page loaded. Responses carry status only.
@@ -805,6 +864,12 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
         .string()
         .max(MODEL_GATEWAY_MAX_BASE_URL_LENGTH)
         .optional(),
+      /**
+       * The gateway in the owner's list the key was entered for (CAN-10012).
+       * Cloud chats use the default; a key entered for another gateway, even
+       * one at the same URL, refuses before the probe.
+       */
+      expectedGatewayId: z.uuid().optional(),
     }),
     result: cloudGatewayKeyStatusSchema,
     request: (input) => ({
@@ -815,6 +880,9 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
         ...(input.expectedBaseUrl === undefined
           ? {}
           : { expectedBaseUrl: input.expectedBaseUrl }),
+        ...(input.expectedGatewayId === undefined
+          ? {}
+          : { expectedGatewayId: input.expectedGatewayId }),
       },
     }),
   }),
@@ -1016,40 +1084,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
     request: (input) => ({
       method: 'DELETE',
       path: `${organizationPath(input.organizationId)}/invites/${settingsPathSegment(input.inviteId)}`,
-    }),
-  }),
-  /**
-   * Owners and Admins: every external share of the organization's worktrees
-   * and Work Entries (CAN-3420). The server refuses Members.
-   */
-  'organization.externalShares.list': defineSettingsRead({
-    transport: 'backend',
-    input: z.strictObject({
-      ...organizationIdField,
-      cursor: cursorSchema.optional(),
-    }),
-    result: settingsDtoSchema<OrganizationExternalShareListResponse>(
-      organizationExternalShareListShape,
-    ),
-    request: (input) =>
-      get(
-        settingsPathWithQuery(
-          `${organizationPath(input.organizationId)}/external-shares`,
-          { cursor: input.cursor },
-        ),
-      ),
-  }),
-  /** Owners and Admins: remove one external share right away (CAN-3420). */
-  'organization.externalShares.remove': defineSettingsWrite({
-    transport: 'backend',
-    input: z.strictObject({
-      ...organizationIdField,
-      shareId: settingsRouteIdSchema,
-    }),
-    result: settingsAcknowledgementSchema,
-    request: (input) => ({
-      method: 'DELETE',
-      path: `${organizationPath(input.organizationId)}/external-shares/${settingsPathSegment(input.shareId)}`,
     }),
   }),
   /** Invitations addressed to the viewer (Organizations list). */
@@ -1405,72 +1439,6 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
             teamId: input.teamId,
             userId: input.userId,
           },
-        ),
-      ),
-  }),
-  /** Cached automatic model routing estimate for a range and filter. */
-  'organization.statistics.routingBacktest.lookup': defineSettingsRead({
-    transport: 'backend',
-    input: z.strictObject({
-      ...organizationIdField,
-      scope: statisticsScopeSchema,
-      teamId: settingsRouteIdSchema.optional(),
-      userId: settingsRouteIdSchema.optional(),
-      startIso: isoInstantSchema,
-      endIso: isoInstantSchema,
-    }),
-    result: routingBacktestLookupSchema,
-    request: (input) =>
-      get(
-        settingsPathWithQuery(
-          organizationPath(input.organizationId, '/model-routing-backtests'),
-          {
-            start: input.startIso,
-            end: input.endIso,
-            scope: input.scope,
-            teamId: input.teamId,
-            userId: input.userId,
-          },
-        ),
-      ),
-  }),
-  'organization.statistics.routingBacktest.create': defineSettingsWrite({
-    transport: 'backend',
-    input: z.strictObject({
-      ...organizationIdField,
-      scope: statisticsScopeSchema,
-      teamId: settingsRouteIdSchema.optional(),
-      userId: settingsRouteIdSchema.optional(),
-      startIso: isoInstantSchema,
-      endIso: isoInstantSchema,
-      mode: z.enum(MODEL_ROUTING_BACKTEST_MODES),
-    }),
-    result: routingBacktestCreateSchema,
-    request: (input) => ({
-      method: 'POST',
-      path: organizationPath(input.organizationId, '/model-routing-backtests'),
-      body: {
-        startIso: input.startIso,
-        endIso: input.endIso,
-        mode: input.mode,
-        scope: input.scope,
-        ...(input.teamId === undefined ? {} : { teamId: input.teamId }),
-        ...(input.userId === undefined ? {} : { userId: input.userId }),
-      },
-    }),
-  }),
-  'organization.statistics.routingBacktest.get': defineSettingsRead({
-    transport: 'backend',
-    input: z.strictObject({
-      ...organizationIdField,
-      backtestId: settingsRouteIdSchema,
-    }),
-    result: routingBacktestGetSchema,
-    request: (input) =>
-      get(
-        organizationPath(
-          input.organizationId,
-          `/model-routing-backtests/${settingsPathSegment(input.backtestId)}`,
         ),
       ),
   }),

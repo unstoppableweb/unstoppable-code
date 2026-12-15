@@ -82,10 +82,6 @@ import {
   recordChatStorageIndexSerializations,
 } from '../../chat-storage-activity';
 import {
-  artifactRelativePath,
-  storedArtifactRefsOf,
-} from '../chat-artifact-references';
-import {
   assertChatStorageIndexes,
   type ChatStorageV2,
 } from '../chat-storage-v2';
@@ -116,6 +112,20 @@ import { mapWithConcurrency } from '../../../concurrency';
 import { fsyncDirectory } from '../directory-sync';
 import { isPathInside } from '../../../path-safety';
 import { isErrnoException, isRecord } from '../../../type-guards';
+import type { StorageOwnershipRow } from '../../../../storage';
+import type { ChatStorageWriterPrincipal } from '../../../agent/hosting';
+import {
+  admitChatStorageWriter,
+  type ChatStorageWriterAdmission,
+} from './writer-lock';
+
+// Desktop callers reach the lock through this module (CAN-6995).
+export {
+  admitChatStorageWriter,
+  CHAT_SCOPE_WRITER_LOCKS_DIRECTORY,
+  releaseChatScopeWriterLock,
+  removeChatScopeWriterLock,
+} from './writer-lock';
 import {
   chatIndexRecord,
   chatDelegationFileRecord,
@@ -247,6 +257,7 @@ import {
   readDeltaJournal,
   recordsAfter,
   replayIndexMetadata,
+  replayIndexMetadataCooperative,
   verifyRecordArtifacts,
   primaryEffects,
   type JournalCommit,
@@ -254,6 +265,23 @@ import {
   type DeltaCheckpointState,
   type DeltaJournalContents,
 } from './replay';
+import {
+  buildSegmentedLiveIndexObject,
+  liveIndexSegmentsDirectory,
+  planSegmentedLiveIndex,
+  pruneUnreferencedLiveIndexSegments,
+  removeLiveIndexSegmentTemporaries,
+  writeArchivedSegmentInProcess,
+  type LiveIndexSegmentDescriptor,
+  type LiveIndexSegmentationOptions,
+  type LiveIndexSegmentTracking,
+} from './live-index-segments';
+import {
+  openCheckpointWorkerSession,
+  type CheckpointWorkerSession,
+} from './checkpoint-worker';
+
+export { type LiveIndexSegmentationOptions };
 import {
   ChatTranscriptOverlay,
   messageDigest,
@@ -364,7 +392,7 @@ function isQuarantineTemporary(name: string): boolean {
  * its atomic rename never happened, so nothing selects it.
  */
 function isJournalTemporary(name: string): boolean {
-  return /^(?:delta-journal(?:-v2)?\.log|delta-checkpoint\.json)\.[0-9a-f-]{36}\.tmp$/i.test(
+  return /^(?:delta-journal(?:-v2)?\.log|delta-checkpoint\.json|(?:live|archive|recovery)-index\.json\.checkpoint)\.[0-9a-f-]{36}\.tmp$/i.test(
     name,
   );
 }
@@ -389,6 +417,28 @@ async function removeJournalTemporaries(directory: string): Promise<boolean> {
 
 /** Retained mutation identities, as in version 2 recovery indexes. */
 export const DELTA_JOURNAL_MUTATION_ID_WINDOW = 4096;
+
+/** Who opens a scope's writer, for the entry points that write without one. */
+export type ChatScopeWriterAdmission = ChatStorageWriterAdmission;
+
+/** The admission fields of writer options, for the entry points they reach. */
+function admissionOf(
+  options: ChatScopeWriterAdmission,
+): ChatScopeWriterAdmission {
+  return {
+    ...(options.writerPrincipal
+      ? { writerPrincipal: options.writerPrincipal }
+      : {}),
+    ...(options.ownershipRows ? { ownershipRows: options.ownershipRows } : {}),
+  };
+}
+
+function admitChatScopeWriter(
+  store: ChatStorageV2,
+  options: ChatScopeWriterAdmission,
+): Promise<void> {
+  return admitChatStorageWriter(store.directory, options);
+}
 
 /** A transcript effect, in the shape a scope transaction receives. */
 export type DeltaJournalWrite =
@@ -523,6 +573,7 @@ export type DeltaJournalBoundary =
   | 'writer-reopened'
   | 'checkpoint-transcripts-applied'
   | 'checkpoint-child-append-prepared'
+  | 'checkpoint-live-segments-written'
   | 'checkpoint-metadata-staged'
   | 'checkpoint-publishing-marked'
   | 'checkpoint-descriptors-published'
@@ -546,6 +597,16 @@ export type DeltaJournalBoundary =
   | 'receipt-effect';
 
 export interface ChatDeltaJournalWriterOptions {
+  /**
+   * The process opening the writer, checked against the chat storage rows
+   * before anything is read or written (CAN-6995). Electron main is every
+   * production caller today; the daemon chat host passes `daemon`. A wrong
+   * default can't widen authority: once a row names the daemon, Electron
+   * main is refused.
+   */
+  writerPrincipal?: ChatStorageWriterPrincipal;
+  /** Test seam: the ownership rows to check; the compiled rows otherwise. */
+  ownershipRows?: readonly StorageOwnershipRow[];
   /** Test seam: runs after each write/sync step the counters do not cover. */
   onBoundary?: (boundary: DeltaJournalBoundary) => Promise<void>;
   onDiagnostic?: (diagnostic: DeltaJournalDiagnostic) => void;
@@ -574,6 +635,17 @@ export interface ChatDeltaJournalWriterOptions {
    * materializes or recovers.
    */
   log?: ChatTranscriptLog;
+  /**
+   * Optional bounds for segmented/archived live-index checkpoints. Scopes
+   * below the active budget stay monolithic `live-index.json`.
+   */
+  liveIndexSegmentation?: LiveIndexSegmentationOptions;
+  /**
+   * Stage unsealed checkpoint index files and archived live-index segments in
+   * a background `worker_threads` worker so checkpoint serialization never
+   * blocks the event loop. Defaults to `true`.
+   */
+  offThreadCheckpoint?: boolean;
 }
 
 /** A chat's open run of active-projection updates during a checkpoint. */
@@ -613,16 +685,93 @@ interface WriterState {
   mutationIds: Set<string>;
   registeredTargets: TranscriptTarget[];
   primaryRecordCount: number;
+  /** Archived live-index segment tracking for incremental checkpoints. */
+  liveIndexTracking?: LiveIndexSegmentTracking;
 }
 
-function nonRevisionIndexState(indexes: ChatStorageIndexes): string {
-  const { revision: _liveRevision, ...live } = indexes.live;
-  const { revision: _archiveRevision, ...archive } = indexes.archive;
-  const { mutationIds: _mutationIds, ...recovery } = indexes.recovery;
-  void _liveRevision;
-  void _archiveRevision;
-  void _mutationIds;
-  return JSON.stringify({ live, archive, recovery });
+function jsonKeysOf(value: object, ignoreKey?: string): string[] {
+  const keys: string[] = [];
+  for (const key of Object.keys(value)) {
+    if (key === ignoreKey) continue;
+    const entry: unknown = Reflect.get(value, key);
+    if (
+      entry === undefined ||
+      typeof entry === 'function' ||
+      typeof entry === 'symbol'
+    )
+      continue;
+    keys.push(key);
+  }
+  return keys;
+}
+
+function sameJsonValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (
+    typeof a !== 'object' ||
+    typeof b !== 'object' ||
+    a === null ||
+    b === null
+  )
+    return JSON.stringify(a) === JSON.stringify(b);
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length)
+      return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] === b[i]) continue;
+      if (!sameJsonValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const keysA = jsonKeysOf(a);
+  const keysB = jsonKeysOf(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const key = keysA[i];
+    if (key !== keysB[i]) return false;
+    const valA: unknown = Reflect.get(a, key);
+    const valB: unknown = Reflect.get(b, key);
+    if (valA === valB) continue;
+    if (!sameJsonValue(valA, valB)) return false;
+  }
+  return true;
+}
+
+function sameObjectIgnoringKey(
+  a: object,
+  b: object,
+  ignoreKey: string,
+): boolean {
+  if (a === b) return true;
+  const keysA = jsonKeysOf(a, ignoreKey);
+  const keysB = jsonKeysOf(b, ignoreKey);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const key = keysA[i];
+    if (key !== keysB[i]) return false;
+    const valA: unknown = Reflect.get(a, key);
+    const valB: unknown = Reflect.get(b, key);
+    if (valA === valB) continue;
+    if (!sameJsonValue(valA, valB)) return false;
+  }
+  return true;
+}
+
+function sameNonRevisionIndexState(
+  a: ChatStorageIndexes,
+  b: ChatStorageIndexes,
+): boolean {
+  return (
+    sameObjectIgnoringKey(a.live, b.live, 'revision') &&
+    sameObjectIgnoringKey(a.archive, b.archive, 'revision') &&
+    sameObjectIgnoringKey(a.recovery, b.recovery, 'mutationIds')
+  );
+}
+
+function referencedSegmentIds(
+  tracking: LiveIndexSegmentTracking | undefined,
+): Set<string> {
+  return new Set(tracking?.segments.map((segment) => segment.id) ?? []);
 }
 
 /**
@@ -1332,15 +1481,20 @@ export class ChatDeltaJournalWriter {
         'invalid_request',
         'The parent chat revision is exhausted.',
       );
-    const next = structuredClone(state.indexes);
-    next.live.revision += 1;
-    next.archive.revision = next.live.revision;
-    const retained = next.recovery.mutationIds.filter(
+    const nextRevision = state.indexes.live.revision + 1;
+    const retained = state.indexes.recovery.mutationIds.filter(
       (candidate) => candidate !== mutationId,
     );
-    next.recovery.mutationIds = [...retained, mutationId].slice(
-      -DELTA_JOURNAL_MUTATION_ID_WINDOW,
-    );
+    const next: ChatStorageIndexes = {
+      live: { ...state.indexes.live, revision: nextRevision },
+      archive: { ...state.indexes.archive, revision: nextRevision },
+      recovery: {
+        ...state.indexes.recovery,
+        mutationIds: [...retained, mutationId].slice(
+          -DELTA_JOURNAL_MUTATION_ID_WINDOW,
+        ),
+      },
+    };
     return { expectedRevision: state.indexes.live.revision, next };
   }
 
@@ -1901,6 +2055,8 @@ export class ChatDeltaJournalWriter {
     store: ChatStorageV2,
     options: ChatDeltaJournalWriterOptions = {},
   ): Promise<ChatDeltaJournalWriter> {
+    // Before any read: recovery itself writes (torn tails, checkpoints).
+    await admitChatScopeWriter(store, options);
     const manifest: unknown = JSON.parse(
       await readChatScopeRecordText(
         chatManifestRecord(store.sealing),
@@ -2161,76 +2317,6 @@ export class ChatDeltaJournalWriter {
     return this.journalVersion === 2 ? 'format4-verify' : 'legacy';
   }
 
-  /** Child-only artifact references awaiting checkpoint publication. */
-  public async *pendingChildArtifactRefs(): AsyncGenerator<{
-    parentChatId: string;
-    path: string;
-  }> {
-    for (const overlay of Array.from(this.current().childOverlays.values()))
-      for (const row of overlay.pendingRows) {
-        const parentChatId = overlay.target.chatId;
-        for await (const reference of this.log.artifacts.referenceClosure(
-          parentChatId,
-          row,
-        ))
-          yield {
-            parentChatId,
-            path: artifactRelativePath(parentChatId, {
-              family: 'tool-output',
-              reference,
-            }),
-          };
-        // The closure covers tool output; visuals live on the logical blocks.
-        const logical = await this.log.artifacts.expandBlocks(
-          parentChatId,
-          row,
-        );
-        for (const block of logical.blocks)
-          for (const ref of storedArtifactRefsOf(block))
-            if (ref.family === 'visual')
-              yield {
-                parentChatId,
-                path: artifactRelativePath(parentChatId, ref),
-              };
-      }
-    const state = this.current();
-    const answerRefs = new Set<string>();
-    for (const record of state.records) {
-      if (record.v !== 2) continue;
-      for (const effect of record.registryEffects ?? []) {
-        if (
-          effect.kind !== 'delegation-result' ||
-          effect.entry.answer.kind !== 'body'
-        )
-          continue;
-        const reference = effect.entry.answer.ref;
-        const path = join(
-          'transcripts',
-          'tool-output',
-          effect.target.chatId,
-          `${reference.artifactId}.txt`,
-        );
-        const key = `${effect.target.chatId}\0${path}`;
-        if (answerRefs.has(key)) continue;
-        answerRefs.add(key);
-        yield { parentChatId: effect.target.chatId, path };
-      }
-    }
-    for (const chatId of Array.from(chatIds(state.indexes)))
-      for await (const reference of this.registry.answerReferences(chatId)) {
-        const path = join(
-          'transcripts',
-          'tool-output',
-          chatId,
-          `${reference.artifactId}.txt`,
-        );
-        const key = `${chatId}\0${path}`;
-        if (answerRefs.has(key)) continue;
-        answerRefs.add(key);
-        yield { parentChatId: chatId, path };
-      }
-  }
-
   /**
    * The size trigger (P1 §A). While a turn's active rows are journaled, the
    * journal may grow to a multiple of them first (`active-turn.ts`).
@@ -2356,6 +2442,7 @@ export class ChatDeltaJournalWriter {
   private async recover(): Promise<void> {
     await this.removeQuarantineTemporaries();
     await removeJournalTemporaries(this.directory);
+    await removeLiveIndexSegmentTemporaries(this.directory);
     let journal = await readDeltaJournal(
       this.directory,
       this.scopeId,
@@ -2411,11 +2498,28 @@ export class ChatDeltaJournalWriter {
       );
       assertJournalCovers(journal, checkpoint);
     }
-    if (!checkpoint.marker)
+    if (!checkpoint.marker) {
       await rm(join(this.directory, DELTA_CHECKPOINT_WORK_DIRECTORY), {
         recursive: true,
         force: true,
       });
+      let removedStaged = false;
+      for (const name of DELTA_INDEX_FILE_NAMES) {
+        const stagedPath = join(
+          this.directory,
+          `${name}${DELTA_CHECKPOINT_STAGED_SUFFIX}`,
+        );
+        if (await exists(stagedPath)) {
+          await rm(stagedPath, { force: true });
+          removedStaged = true;
+        }
+      }
+      if (removedStaged) await fsyncDirectory(this.directory);
+      await pruneUnreferencedLiveIndexSegments(
+        this.directory,
+        referencedSegmentIds(checkpoint.liveIndexTracking),
+      );
+    }
     const checkpointedTargets: TranscriptTarget[] = [];
     if (this.journalVersion === 2) {
       if (
@@ -2470,8 +2574,7 @@ export class ChatDeltaJournalWriter {
       if (
         record.v === 1 ||
         primaryEffects(record).length ||
-        nonRevisionIndexState(priorIndexes) !==
-          nonRevisionIndexState(nextIndexes)
+        !sameNonRevisionIndexState(priorIndexes, nextIndexes)
       )
         primaryRecordCount += 1;
       priorIndexes = nextIndexes;
@@ -2571,6 +2674,9 @@ export class ChatDeltaJournalWriter {
       mutationIds: new Set(metadata.indexes.recovery.mutationIds),
       registeredTargets,
       primaryRecordCount,
+      ...(checkpoint.liveIndexTracking
+        ? { liveIndexTracking: checkpoint.liveIndexTracking }
+        : {}),
     };
   }
 
@@ -3461,8 +3567,7 @@ export class ChatDeltaJournalWriter {
         identical &&
         input.writes.length === 0 &&
         (input.streamRegistrations?.length ?? 0) === 0 &&
-        nonRevisionIndexState(state.indexes) ===
-          nonRevisionIndexState(input.next),
+        sameNonRevisionIndexState(state.indexes, input.next),
     };
   }
 
@@ -3880,7 +3985,7 @@ export class ChatDeltaJournalWriter {
       primaryRecord:
         record.v === 1 ||
         primaryEffects(record).length > 0 ||
-        nonRevisionIndexState(state.indexes) !== nonRevisionIndexState(indexes),
+        !sameNonRevisionIndexState(state.indexes, indexes),
     };
   }
 
@@ -4199,6 +4304,7 @@ export class ChatDeltaJournalWriter {
         state.checkpointIndexes.live.revision,
         state.lastDigest,
         false,
+        state.liveIndexTracking,
       );
       const presentChats = chatIds(result.indexes);
       this.state = {
@@ -4215,6 +4321,9 @@ export class ChatDeltaJournalWriter {
           presentChats.has(target.chatId),
         ),
         primaryRecordCount: 0,
+        ...(result.liveIndexTracking
+          ? { liveIndexTracking: result.liveIndexTracking }
+          : {}),
       };
       return result.indexes;
     } catch (error) {
@@ -4857,10 +4966,12 @@ export class ChatDeltaJournalWriter {
     appliedThrough: number,
     lastDigest: string,
     markerOnDisk: boolean,
+    previousLiveIndexTracking?: LiveIndexSegmentTracking,
   ): Promise<{
     indexes: ChatStorageIndexes;
     digest: string;
     journalBytes: number;
+    liveIndexTracking?: LiveIndexSegmentTracking;
   }> {
     const fromRevision = base.live.revision;
     const targetRevision =
@@ -4884,7 +4995,7 @@ export class ChatDeltaJournalWriter {
     )
       await this.boundary('finalize-checkpoint');
     await this.boundary('checkpoint-transcripts-applied');
-    const metadata = replayIndexMetadata(
+    const metadata = await replayIndexMetadataCooperative(
       base,
       records,
       assertChatStorageIndexes,
@@ -4898,19 +5009,128 @@ export class ChatDeltaJournalWriter {
       metadata.turnCountFromDescriptor,
     );
     assertChatStorageIndexes(indexes);
-    const values: Record<(typeof DELTA_INDEX_FILE_NAMES)[number], unknown> = {
-      'live-index.json': indexes.live,
-      'archive-index.json': indexes.archive,
-      'recovery-index.json': indexes.recovery,
+
+    const useOffThread =
+      !this.sealing.sealed && this.options.offThreadCheckpoint !== false;
+    const livePlan = await planSegmentedLiveIndex(
+      indexes.live,
+      previousLiveIndexTracking,
+      metadata.touched,
+      this.options.liveIndexSegmentation,
+    );
+
+    let liveIndexValue: unknown = indexes.live;
+    let nextLiveIndexTracking: LiveIndexSegmentTracking | undefined;
+    const stage = async (
+      workerSession: CheckpointWorkerSession | undefined,
+    ): Promise<void> => {
+      if (livePlan.kind === 'segmented') {
+        const writtenSegments: Array<{
+          descriptor: LiveIndexSegmentDescriptor;
+          tabs: readonly (typeof livePlan.newSegments)[number]['tabs'][number][];
+          runtimeEntries: readonly (typeof livePlan.newSegments)[number]['runtimeEntries'][number][];
+        }> = [];
+        for (const planned of livePlan.newSegments) {
+          if (workerSession) {
+            const written = await workerSession.writeArchivedSegment(
+              this.directory,
+              planned,
+            );
+            recordChatStorageFileWrite(
+              written.finalPath,
+              written.descriptor.byteLength,
+              true,
+            );
+            recordChatStorageFileSync(written.finalPath);
+            recordChatStorageAtomicReplacement(written.finalPath);
+            writtenSegments.push({
+              descriptor: written.descriptor,
+              tabs: planned.tabs,
+              runtimeEntries: planned.runtimeEntries,
+            });
+          } else {
+            const descriptor = await writeArchivedSegmentInProcess(
+              this.directory,
+              this.sealing,
+              planned,
+            );
+            writtenSegments.push({
+              descriptor,
+              tabs: planned.tabs,
+              runtimeEntries: planned.runtimeEntries,
+            });
+          }
+        }
+        if (writtenSegments.length > 0) {
+          await fsyncDirectory(liveIndexSegmentsDirectory(this.directory));
+          // The segments directory entry itself must be durable before any
+          // staged index can reference files inside it.
+          await fsyncDirectory(this.directory);
+          await this.boundary('checkpoint-live-segments-written');
+        }
+        liveIndexValue = buildSegmentedLiveIndexObject(
+          livePlan,
+          writtenSegments.map((item) => item.descriptor),
+        );
+        nextLiveIndexTracking = livePlan.buildTracking(writtenSegments);
+      }
+
+      const values: Record<(typeof DELTA_INDEX_FILE_NAMES)[number], unknown> = {
+        'live-index.json': liveIndexValue,
+        'archive-index.json': indexes.archive,
+        'recovery-index.json': indexes.recovery,
+      };
+      for (const name of DELTA_INDEX_FILE_NAMES) {
+        const stagedPath = join(
+          this.directory,
+          `${name}${DELTA_CHECKPOINT_STAGED_SUFFIX}`,
+        );
+        if (workerSession) {
+          const staged = await workerSession.writeStagedIndex(
+            stagedPath,
+            values[name],
+          );
+          recordChatStorageFileWrite(staged.path, staged.bytesWritten, true);
+          recordChatStorageFileSync(staged.path);
+        } else {
+          await writeChatScopeRecordValues(
+            chatIndexRecord(this.sealing, name),
+            stagedPath,
+            [values[name]],
+            { pretty: false },
+          );
+        }
+        recordChatStorageIndexSerializations(1);
+      }
     };
-    for (const name of DELTA_INDEX_FILE_NAMES) {
-      await writeChatScopeRecordValues(
-        chatIndexRecord(this.sealing, name),
-        join(this.directory, `${name}${DELTA_CHECKPOINT_STAGED_SUFFIX}`),
-        [values[name]],
-        { pretty: false },
-      );
-      recordChatStorageIndexSerializations(1);
+    // A thread is only worth its start-up cost for a large index or a
+    // segment rollover; small scopes stage in-process as before.
+    const worthAThread =
+      livePlan.kind === 'segmented'
+        ? livePlan.newSegments.length > 0 || indexes.live.tabs.length > 64
+        : indexes.live.tabs.length > 64;
+    let session: CheckpointWorkerSession | undefined;
+    try {
+      if (useOffThread && worthAThread) {
+        try {
+          session = openCheckpointWorkerSession();
+        } catch {
+          session = undefined;
+        }
+      }
+      await stage(session);
+    } catch (error) {
+      // A worker failure (spawn, heap limit, timeout, exit) is an
+      // infrastructure fault, not an integrity fault: stage again in-process
+      // rather than failing the checkpoint and poisoning the writer. Segment
+      // ids are content-addressed and every write is temp + rename, so the
+      // retry is idempotent over whatever the worker left behind.
+      if (!session) throw error;
+      await session.close();
+      session = undefined;
+      await stage(undefined);
+    } finally {
+      await session?.close();
     }
     const streamMetadata =
       this.journalVersion === 2
@@ -4932,10 +5152,17 @@ export class ChatDeltaJournalWriter {
       lastDigest,
       false,
       streamMetadata,
+      referencedSegmentIds(nextLiveIndexTracking),
     );
     recordChatStorageDeltaJournalCheckpoint();
     await rm(workDirectory, { recursive: true, force: true });
-    return { indexes, ...rotated };
+    return {
+      indexes,
+      ...rotated,
+      ...(nextLiveIndexTracking
+        ? { liveIndexTracking: nextLiveIndexTracking }
+        : {}),
+    };
   }
 
   private async checkpointRegistryRecords(
@@ -5034,6 +5261,7 @@ export class ChatDeltaJournalWriter {
     lastDigest: string,
     alreadyRotated: boolean,
     metadata?: DeltaCheckpointMarker['metadata'],
+    retainedLiveSegmentIds: ReadonlySet<string> = new Set(),
   ): Promise<{ digest: string; journalBytes: number }> {
     const publish = (item: { path: string; sha256: string }): Promise<void> =>
       this.publishStagedStreamItem(item);
@@ -5093,6 +5321,10 @@ export class ChatDeltaJournalWriter {
     });
     await fsyncDirectory(this.directory);
     await this.boundary('marker-removed');
+    await pruneUnreferencedLiveIndexSegments(
+      this.directory,
+      retainedLiveSegmentIds,
+    );
     if (rotated) return { digest: rotated.digest, journalBytes: rotated.bytes };
     const journal = await readDeltaJournal(
       this.directory,
@@ -5121,6 +5353,7 @@ export class ChatDeltaJournalWriter {
         journal.lastDigest,
         rotated,
         marker.metadata,
+        referencedSegmentIds(checkpoint.liveIndexTracking),
       );
       await rm(join(this.directory, DELTA_CHECKPOINT_WORK_DIRECTORY), {
         recursive: true,
@@ -5141,6 +5374,7 @@ export class ChatDeltaJournalWriter {
       checkpoint.transcriptProgress,
       journal.lastDigest,
       true,
+      checkpoint.liveIndexTracking,
     );
   }
 }
@@ -5182,6 +5416,7 @@ async function clearCheckpointLeftovers(directory: string): Promise<void> {
     await rm(join(directory, `${name}${DELTA_CHECKPOINT_STAGED_SUFFIX}`), {
       force: true,
     });
+  await removeLiveIndexSegmentTemporaries(directory);
   await fsyncDirectory(directory);
 }
 
@@ -5195,7 +5430,9 @@ function metadataJournalClear(store: ChatStorageV2): Promise<boolean> {
 
 export async function promoteToDeltaJournal(
   store: ChatStorageV2,
+  options: ChatScopeWriterAdmission = {},
 ): Promise<void> {
+  await admitChatScopeWriter(store, options);
   const { scopeId } = store.descriptor();
   const manifest: unknown = JSON.parse(
     await readChatScopeRecordText(
@@ -5446,6 +5683,7 @@ async function exists(path: string): Promise<boolean> {
  */
 export async function removeStrayDeltaJournal(
   store: ChatStorageV2,
+  options: ChatScopeWriterAdmission = {},
 ): Promise<StrayDeltaJournalOutcome> {
   const { scopeId } = store.descriptor();
   let manifest: unknown;
@@ -5466,6 +5704,8 @@ export async function removeStrayDeltaJournal(
     (manifest.version !== 2 && manifest.version !== 3 && manifest.version !== 4)
   )
     return 'absent';
+  // Before the temporaries go: another process's writer may own them.
+  await admitChatScopeWriter(store, options);
   const selected = journalFileFor(manifest);
   const candidates = [
     DELTA_JOURNAL_FILE_NAME,
@@ -5569,7 +5809,7 @@ export async function demoteFromDeltaJournal(
     !isDeltaJournalStorageManifest(manifest) ||
     manifest.scopeId !== scopeId
   ) {
-    await removeStrayDeltaJournal(store);
+    await removeStrayDeltaJournal(store, admissionOf(options));
     return false;
   }
   const { writer: provided, ...writerOptions } = options;
@@ -5584,13 +5824,28 @@ export async function demoteFromDeltaJournal(
     store.directory,
     manifestGeneration(store.directory) + 1,
   );
+  // Materialize a monolithic live-index.json if the scope used segmented
+  // live-index archives, so pure version 2 readers never need segment files.
+  const materializedIndexes = await readCheckpointState(
+    store.directory,
+    scopeId,
+    assertChatStorageIndexes,
+  );
+  if (materializedIndexes.liveIndexTracking) {
+    await writeAtomicJson(
+      chatIndexRecord(store.sealing, 'live-index.json'),
+      join(store.directory, 'live-index.json'),
+      materializedIndexes.indexes.live,
+    );
+    await pruneUnreferencedLiveIndexSegments(store.directory, new Set());
+  }
   await writeAtomicJson(
     chatManifestRecord(store.sealing),
     store.manifestPath,
     demotedManifest(manifest),
   );
   try {
-    await removeStrayDeltaJournal(store);
+    await removeStrayDeltaJournal(store, admissionOf(options));
   } catch {
     // The scope is version 2 and never reads the leftover journal; the next
     // load of the scope removes it.

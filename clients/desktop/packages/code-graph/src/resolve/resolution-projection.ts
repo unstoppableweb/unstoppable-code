@@ -3,27 +3,25 @@ import {
   sqliteResolutionResetSqlPredicates,
 } from './sqlite-reset-source-scope';
 import { Buffer } from 'node:buffer';
-import {
-  CODE_GRAPH_CONFIDENCE_TIERS,
-  CODE_GRAPH_EDGE_KINDS,
-  type CodeGraphConfidenceTier,
-  type CodeGraphEdgeKind,
-  type CodeGraphEdgeRecord,
-  type CodeGraphFileRecord,
-  type CodeGraphSymbolKind,
-  type CodeGraphSymbolRecord,
+import type {
+  CodeGraphConfidenceTier,
+  CodeGraphEdgeKind,
+  CodeGraphEdgeRecord,
+  CodeGraphFileRecord,
+  CodeGraphSymbolKind,
+  CodeGraphSymbolRecord,
 } from '../types/code-graph';
 import { repositoryRowId } from '../ids';
 import {
   hasActiveCodeGraphWriteTransaction,
   isRecord,
-  optionalNumber,
   optionalString,
   requireNumber,
   requireRow,
   requireString,
   type CodeGraphDatabase,
 } from '../store/database';
+import { edgeFromRow } from '../store/graph-store';
 
 const EDGE_COLUMNS =
   'id, repository_id, kind, source_symbol_id, target_symbol_id, source_file_id, target_ref, line, confidence_tier, confidence_score, resolver_id, evidence_json';
@@ -219,54 +217,6 @@ export interface ResolutionProjectionCounters {
   tempIoBytesMeasured: null;
   /** Identifies tempIoBytes as a logical serialized payload counter. */
   tempIoKind: 'logical-payload';
-}
-
-function parseJsonObject(raw: string): Record<string, unknown> {
-  try {
-    const value: unknown = JSON.parse(raw);
-    return isRecord(value) ? value : {};
-  } catch {
-    return {};
-  }
-}
-
-function narrowEnum<T extends string>(
-  value: string,
-  allowed: readonly T[],
-  label: string,
-): T {
-  for (const candidate of allowed) {
-    if (candidate === value) {
-      return candidate;
-    }
-  }
-  throw new Error('Unexpected ' + label + ': ' + value);
-}
-
-function edgeFromRow(value: unknown): CodeGraphEdgeRecord {
-  const row = requireRow(value);
-  return {
-    id: requireString(row, 'id'),
-    repositoryId: requireString(row, 'repository_id'),
-    kind: narrowEnum(
-      requireString(row, 'kind'),
-      CODE_GRAPH_EDGE_KINDS,
-      'edge kind',
-    ),
-    sourceSymbolId: optionalString(row, 'source_symbol_id'),
-    targetSymbolId: optionalString(row, 'target_symbol_id'),
-    sourceFileId: requireString(row, 'source_file_id'),
-    targetRef: optionalString(row, 'target_ref'),
-    line: optionalNumber(row, 'line'),
-    confidenceTier: narrowEnum(
-      requireString(row, 'confidence_tier'),
-      CODE_GRAPH_CONFIDENCE_TIERS,
-      'confidence tier',
-    ),
-    confidenceScore: requireNumber(row, 'confidence_score'),
-    resolverId: optionalString(row, 'resolver_id'),
-    evidence: parseJsonObject(requireString(row, 'evidence_json')),
-  };
 }
 
 function normalizedJsonValue(value: unknown): unknown {

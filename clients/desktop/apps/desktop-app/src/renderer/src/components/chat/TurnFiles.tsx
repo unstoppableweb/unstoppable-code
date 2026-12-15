@@ -37,8 +37,8 @@ export interface TurnFileChipProps {
   /** Transcript path; the host resolves and authorizes it when opening. */
   path: string;
   /**
-   * Normalized absolute path of a completed file, used to reveal it in the
-   * platform file manager. Absent for pending entries.
+   * Normalized absolute path of the file, used to reveal it in the platform
+   * file manager.
    */
   absolutePath?: string;
   /** Explicit workspace selected by an App Advisor ShowFiles call. */
@@ -46,10 +46,6 @@ export interface TurnFileChipProps {
   /** Edit of an existing file; omitted for saved files. */
   change?: 'updated';
   presentation?: 'row' | 'summary';
-  /** Change still in flight: shown, not openable. */
-  pending?: boolean;
-  /** The pending change waits for approval rather than running. */
-  waiting?: boolean;
   projectId: string;
   worktreeId: string;
   chatId: string;
@@ -71,8 +67,6 @@ export const TurnFileControl = memo(function TurnFileControl({
   target: explicitTarget,
   change,
   presentation = 'row',
-  pending = false,
-  waiting = false,
   projectId,
   worktreeId,
   chatId,
@@ -107,7 +101,6 @@ export const TurnFileControl = memo(function TurnFileControl({
   const shareable =
     shareControl.state === 'enabled' &&
     presentation === 'summary' &&
-    !pending &&
     !chatReadOnly;
   const [chip, setChip] = useState<HTMLDivElement | null>(null);
   // Nothing is observed where the chip can't show a share state.
@@ -135,15 +128,14 @@ export const TurnFileControl = memo(function TurnFileControl({
     absolutePath !== undefined &&
     mayShareWorkspaceFile(ownerProjectId, shareWorktreeId, absolutePath) &&
     (shareSource !== null || !resolvedShareSource.settled);
-  const revealRequest =
-    pending || !isLocalFileActionAvailable('showInFinder')
-      ? undefined
-      : resolveLocalFileActionRequest({
-          absolutePath,
-          target: explicitTarget,
-          surfaceScope: { projectId, worktreeId },
-          surfaceReadOnly: chatReadOnly,
-        });
+  const revealRequest = !isLocalFileActionAvailable('showInFinder')
+    ? undefined
+    : resolveLocalFileActionRequest({
+        absolutePath,
+        target: explicitTarget,
+        surfaceScope: { projectId, worktreeId },
+        surfaceReadOnly: chatReadOnly,
+      });
 
   const reveal = (): void => {
     if (!revealRequest) return;
@@ -268,15 +260,12 @@ export const TurnFileControl = memo(function TurnFileControl({
     }
   };
 
-  // A pending chip says its own status ("Creating…", "Waiting for approval").
   const status = error ?? (opening ? 'Opening…' : '');
   return (
     <TurnFileChipView
       filename={filename}
       presentation={presentation}
       {...(change ? { change } : {})}
-      pending={pending}
-      waiting={waiting}
       opening={opening}
       status={status}
       location={location}

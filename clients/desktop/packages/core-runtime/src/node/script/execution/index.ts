@@ -83,12 +83,9 @@ export {
   type WorkerScriptHandlerOptions,
   type WorkerScriptHandlers,
 } from './worker-scripts';
-export {
-  createWorkerScriptStreamHandlers,
-  WORKER_SCRIPT_OUTPUT_AWAIT_START_MS,
-  WORKER_SCRIPT_OUTPUT_BACKLOG,
-  type WorkerScriptStreamHandlers,
-} from './output-stream';
+// The worker's output stream handlers are `./output-stream`, so Electron
+// main, which never serves them, does not load them through this entry.
+export type { WorkerScriptStreamHandlers } from './output-stream';
 export {
   runScriptRemotely,
   scriptPlacementUnreachableError,
@@ -104,6 +101,8 @@ export {
   forceStopScriptRunGroup,
   identifyScriptRunChild,
   isScriptRunChildIdentified,
+  isScriptRunChildProven,
+  isScriptRunChildWindowsIdentified,
   listScriptRunGroup,
   reapScriptRunChild,
   SCRIPT_RUN_MARKER_ENV,

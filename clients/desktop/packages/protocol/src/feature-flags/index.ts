@@ -373,32 +373,6 @@ export const CLIENT_FEATURE_FLAGS = {
     description:
       'Controls whether MCP-aware suggested prompts render on the desktop New Task and blank chat empty states.',
   },
-  canopyDesktopSharedContainers: {
-    key: 'canopy-desktop-shared-containers',
-    // On when LaunchDarkly is not configured so local development and the E2E
-    // harness can exercise the invite/manage surfaces without an LD setup.
-    // Deployed environments fail CLOSED and stay closed until a revision
-    // producer exists (CAN-2547/2548): CAN-2544 shipped grants but no content
-    // sink, so an invite today grants access to a container with no content.
-    // The asymmetry is the release sequencing, not an oversight.
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    // Hosted (shared containers are hosted): off in a local-only build.
-    localOnlyDefaultValue: false,
-    ownership: 'both',
-    description:
-      'Controls whether desktop shared-container invite, manage, and revoke entry points are visible and usable on code worktrees and Cowork Work Entries.',
-  },
-  canopySharedContainerExternalSharing: {
-    key: 'canopy-shared-container-external-sharing',
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    // Hosted (shared containers are hosted): off in a local-only build.
-    localOnlyDefaultValue: false,
-    ownership: 'both',
-    description:
-      'Controls direct shared-container grants and email invitations outside an organization.',
-  },
   canopySharedAutoModelRouting: {
     key: 'canopy-shared-auto-model-routing',
     launchDarklyDisabledDefaultValue: true,
@@ -407,7 +381,7 @@ export const CLIENT_FEATURE_FLAGS = {
     localOnlyDefaultValue: false,
     ownership: 'both',
     description:
-      'Controls Jev-powered per-turn Auto model routing, its organization Statistics attribution, and the automatic model routing backtest (Statistics and profile).',
+      'Controls Jev-powered per-turn Auto model routing and its organization Statistics attribution.',
   },
   canopyDesktopCloudChats: {
     key: 'canopy-desktop-cloud-chats',
@@ -516,6 +490,51 @@ export const CLIENT_FEATURE_FLAGS = {
     description:
       'Phone voice calls: a paired phone talks with the voice agent on this computer (CAN-8781).',
   },
+  // Bot modes (CAN-10150): the one rollout switch for every Bot modes slice
+  // (instructions CAN-10153, enforcement, the mode picker). Off in every
+  // state until the release slice turns it on.
+  canopyDesktopBotModes: {
+    key: 'canopy-desktop-bot-modes',
+    launchDarklyDisabledDefaultValue: false,
+    launchDarklyEnabledUnavailableValue: false,
+    localOnlyDefaultValue: false,
+    // Main reads it for instructions and enforcement; the renderer reads it
+    // for the mode picker, settings, the chat-header badge (CAN-10158) and
+    // the Decided rows (CAN-10156).
+    ownership: 'both',
+    description:
+      "Bot modes: each Bot's turn carries the instructions for its effective mode (read-only, asks first, decides small things or autopilot), with its enforcement, the Bot mode dialog, the chat-header badge and the mode settings.",
+  },
+  // Bot modes shell enforcement (CAN-10155): with canopyDesktopBotModes also
+  // on, a Bot's shell and native tool calls, scheduled commands and turns on
+  // harnesses without a per-call check follow its mode. A separate release
+  // gate: on only after builds and tests have their own tool (CAN-10170).
+  canopyDesktopBotModesShell: {
+    key: 'canopy-desktop-bot-modes-shell',
+    launchDarklyDisabledDefaultValue: false,
+    launchDarklyEnabledUnavailableValue: false,
+    localOnlyDefaultValue: false,
+    ownership: 'core',
+    description:
+      "Bot modes shell enforcement: below Autopilot a Bot's shell commands and unknown tools are refused, and its file writes stay in its folder and the temp folder.",
+  },
+  // Live share (CAN-10118, D27): owners invite people by email to watch a
+  // worktree or Cowork entry on their computer. On without LaunchDarkly, off
+  // when it is configured but unavailable (Aaron Quirk, 2026-12-13). The web
+  // core evaluates it for the owner: it gates `core.liveShare.*` owner
+  // operations and the live-share relay token mint. A viewer with a live
+  // grant is never blocked by their own value.
+  canopyLiveShare: {
+    key: 'canopy-live-share',
+    launchDarklyDisabledDefaultValue: true,
+    launchDarklyEnabledUnavailableValue: false,
+    // Hosted: grants live on the web server and viewers reach the owner's
+    // computer through the device relay.
+    localOnlyDefaultValue: false,
+    ownership: 'core',
+    description:
+      'Live share: owners invite people by email to watch a worktree or Cowork entry on their computer, and the web server mints live-share relay tokens for those grants (CAN-10166).',
+  },
 } as const satisfies Record<string, ClientFeatureFlagDefinition>;
 
 /**
@@ -595,8 +614,6 @@ export type ClientFeatureFlagValues = {
   [CLIENT_FEATURE_FLAGS.canopyDesktopChatVisuals.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyBillingEnabled.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopSuggestedPrompts.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopySharedContainerExternalSharing.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopySharedAutoModelRouting.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopCloudChats.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopCloudCopyInstalledSkills.key]: boolean;
@@ -606,6 +623,9 @@ export type ClientFeatureFlagValues = {
   [CLIENT_FEATURE_FLAGS.canopyDesktopWebhookWorkflows.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopMemoryLearnFromChats.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls.key]: boolean;
+  [CLIENT_FEATURE_FLAGS.canopyDesktopBotModes.key]: boolean;
+  [CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.key]: boolean;
+  [CLIENT_FEATURE_FLAGS.canopyLiveShare.key]: boolean;
 };
 
 /**
@@ -716,12 +736,6 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ClientFeatureFl
     [CLIENT_FEATURE_FLAGS.canopyDesktopSuggestedPrompts.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopSuggestedPrompts
         .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedContainerExternalSharing.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedContainerExternalSharing
-        .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopySharedAutoModelRouting.key]:
       CLIENT_FEATURE_FLAGS.canopySharedAutoModelRouting
         .launchDarklyDisabledDefaultValue,
@@ -749,6 +763,14 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ClientFeatureFl
     [CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls.key]:
       CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls
         .launchDarklyDisabledDefaultValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopBotModes.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopBotModes
+        .launchDarklyDisabledDefaultValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell
+        .launchDarklyDisabledDefaultValue,
+    [CLIENT_FEATURE_FLAGS.canopyLiveShare.key]:
+      CLIENT_FEATURE_FLAGS.canopyLiveShare.launchDarklyDisabledDefaultValue,
   };
 
 /**
@@ -844,12 +866,6 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS: Clie
     [CLIENT_FEATURE_FLAGS.canopyDesktopSuggestedPrompts.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopSuggestedPrompts
         .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedContainerExternalSharing.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedContainerExternalSharing
-        .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopySharedAutoModelRouting.key]:
       CLIENT_FEATURE_FLAGS.canopySharedAutoModelRouting
         .launchDarklyEnabledUnavailableValue,
@@ -877,6 +893,14 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS: Clie
     [CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls.key]:
       CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls
         .launchDarklyEnabledUnavailableValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopBotModes.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopBotModes
+        .launchDarklyEnabledUnavailableValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell
+        .launchDarklyEnabledUnavailableValue,
+    [CLIENT_FEATURE_FLAGS.canopyLiveShare.key]:
+      CLIENT_FEATURE_FLAGS.canopyLiveShare.launchDarklyEnabledUnavailableValue,
   };
 
 /**
@@ -954,11 +978,6 @@ export const CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS: ClientFeatureFlagValues =
       CLIENT_FEATURE_FLAGS.canopyBillingEnabled.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopSuggestedPrompts.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopSuggestedPrompts.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopSharedContainers.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedContainerExternalSharing.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedContainerExternalSharing
-        .localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopySharedAutoModelRouting.key]:
       CLIENT_FEATURE_FLAGS.canopySharedAutoModelRouting.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopCloudChats.key]:
@@ -981,6 +1000,12 @@ export const CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS: ClientFeatureFlagValues =
       CLIENT_FEATURE_FLAGS.canopyDesktopWebhookWorkflows.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls.key]:
       CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls.localOnlyDefaultValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopBotModes.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopBotModes.localOnlyDefaultValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.localOnlyDefaultValue,
+    [CLIENT_FEATURE_FLAGS.canopyLiveShare.key]:
+      CLIENT_FEATURE_FLAGS.canopyLiveShare.localOnlyDefaultValue,
   };
 
 /** A fresh copy of {@link CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS}. */

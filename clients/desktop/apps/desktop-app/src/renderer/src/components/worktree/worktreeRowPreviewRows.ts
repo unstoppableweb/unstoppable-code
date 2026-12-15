@@ -1,6 +1,7 @@
 import { PLAN_EXPLORE_CHAT_PROJECT_ID } from '@canopy/desktop-shared/types';
 import type { ApprovalRequestEvent } from '@canopy/desktop-shared/types';
 import type { ChatPreviewRow, RunBadgeRow } from '@canopy/ui-shared/components';
+import { appActionApprovalWords } from '@canopy/ui-shared/components/chat';
 import { OPERATIONAL_STATUS_COLORS } from '@canopy/ui-shared/lib';
 import type { ScriptRunState } from '@/stores/scriptsStore';
 import type { HookRunState } from '@/stores/hooksStore';
@@ -34,6 +35,8 @@ export type ChatPreviewKind = 'unread' | 'approval';
  * worth opening rather than just clicking through to the chat.
  */
 function summarizeApprovalRequest(event: ApprovalRequestEvent): string {
+  const words = appActionApprovalWords(event);
+  if (words !== null) return words;
   const details = event.details;
   switch (details.kind) {
     case 'command':

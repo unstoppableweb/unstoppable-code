@@ -1,4 +1,4 @@
-import { accountProxyAccountKey } from '../account-proxy';
+import { accountProxyAccountKey } from '../account-proxy-key';
 import {
   COST_BILLING_BASES,
   costTokenCount,
@@ -13,6 +13,7 @@ import {
   type CostContextView,
   type CostModelRow,
   type CostPipelineRunRow,
+  type CostPipelineRunStatus,
   type CostProxyAccountRow,
   type CostScopeRef,
   type CostScopeView,
@@ -26,8 +27,10 @@ import {
   type PipelineRunStepCost,
   type SessionBreakdownView,
 } from '@canopy/protocol/cost-view';
+import type { ExecutionState } from '@canopy/execution-engine/types/pipeline';
 import type {
   CostChatAggregate,
+  CostIndexHost,
   CostChatFile,
   CostChatIdentity,
   CostScopeLocation,
@@ -2164,6 +2167,109 @@ export function buildPipelineRunViews(
       right.run.startedAt.localeCompare(left.run.startedAt) ||
       left.run.executionId.localeCompare(right.run.executionId),
   );
+}
+
+/** A run's execution status as the cost views name it. */
+export function costPipelineRunStatus(
+  status: ExecutionState['status'],
+): CostPipelineRunStatus {
+  switch (status) {
+    case 'success':
+      return 'succeeded';
+    case 'failure':
+      return 'failed';
+    case 'cancelled':
+      return 'cancelled';
+    default:
+      return 'running';
+  }
+}
+
+const AGENT_ACTIONS = new Set([
+  'builtin/agent-loop',
+  'builtin/agent-prompt',
+  'builtin/agent-resume',
+  'builtin/coder',
+  'builtin/complexity-assessor',
+  'builtin/context-discovery',
+  'builtin/discovery',
+  'builtin/greenfield-detection',
+  'builtin/historical-context',
+  'builtin/parallel-agents',
+  'builtin/plan-validation',
+  'builtin/plan-with-review',
+  'builtin/planner',
+  'builtin/qa-fixer',
+  'builtin/qa-reviewer',
+  'builtin/quality-gate',
+  'builtin/requirements-from-task',
+  'builtin/requirements-interactive',
+  'builtin/router',
+  'builtin/spec-critic',
+  'builtin/spec-gatherer',
+  'builtin/spec-quick',
+  'builtin/spec-researcher',
+  'builtin/spec-validation',
+  'builtin/spec-writer',
+]);
+
+/**
+ * A run's execution-state facts for its cost view: root status and name, step
+ * names and the count of steps that ran no agent, child runs included. `load`
+ * reads one execution state from the scope's executions directory, null when
+ * it is missing. Electron main and the daemon read the same facts with it.
+ */
+export async function readPipelineRunFacts(
+  scope: CostScopeRef,
+  executionId: string,
+  load: (executionId: string) => Promise<ExecutionState | null>,
+): Promise<Awaited<ReturnType<CostIndexHost['readPipelineRun']>>> {
+  const root = await load(executionId);
+  if (root === null) return null;
+  const scopeId = scope.kind === 'entry' ? scope.worktreeId : scope.containerId;
+  if (root.project_id !== scope.projectId || root.worktree_id !== scopeId)
+    return null;
+  const visited = new Set<string>();
+  const stepNames: Record<string, string> = {};
+  let count = 0;
+  let complete = true;
+  const visit = async (state: ExecutionState): Promise<void> => {
+    if (visited.has(state.id)) return;
+    visited.add(state.id);
+    for (const [jobId, job] of Object.entries(state.jobs)) {
+      const definition = state.job_definitions[jobId];
+      for (const [stepId, step] of Object.entries(job.steps)) {
+        const stepDefinition = definition?.steps.find(
+          (item) => item.id === stepId,
+        );
+        const stepName = stepDefinition?.name?.trim();
+        if (stepName) {
+          stepNames[`${state.id}/${jobId}/${stepId}`] = stepName.slice(0, 160);
+        }
+        if (stepDefinition === undefined && step.agent_provider === undefined)
+          complete = false;
+        if (
+          step.agent_provider === undefined &&
+          stepDefinition !== undefined &&
+          stepDefinition.log_format_hint !== 'agent' &&
+          !AGENT_ACTIONS.has(stepDefinition.uses ?? '')
+        )
+          count += 1;
+        if (step.child_execution_id !== undefined) {
+          const child = await load(step.child_execution_id);
+          if (child === null) complete = false;
+          else await visit(child);
+        }
+      }
+    }
+  };
+  await visit(root);
+  return {
+    ...(complete ? { nonAgentStepCount: count } : {}),
+    ...(Object.keys(stepNames).length > 0 ? { stepNames } : {}),
+    status: costPipelineRunStatus(root.status),
+    pipelineName: root.pipeline_snapshot.name,
+  };
 }
 
 /** Project the cached cost run and attach execution-state facts read on demand. */

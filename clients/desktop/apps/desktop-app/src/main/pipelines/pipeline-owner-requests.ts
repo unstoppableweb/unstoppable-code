@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import * as path from 'node:path';
 import type { PipelineOwnerSettlement } from '@canopy/core-runtime/node/pipeline';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   WorkerPipelineOwnerResultSchema,
   canopyJsonValueSchemaWithin,
@@ -35,13 +35,13 @@ import type {
   PipelineLedgerAttempt,
   PipelineLedgerAttemptOutcome,
 } from '@canopy/execution-engine/node/pipelines/executor/types';
-import { getCodexGatewayProxyService } from '../agents/codex-gateway-proxy-service';
+import { getCodexGatewayProxyService } from '@canopy/core-runtime/node/agent/providers/codex';
 import type { ExecutionPlanPersistenceHooks } from '@canopy/execution-engine/node/pipelines/executor/types';
 import { pipelineOwnerPlanWriter } from '../canopy-runtime/plan-host-writers';
 import {
   resolveClaudeModAdmissionContext,
   resolveClaudeModConfigDirectory,
-} from '../agents/claude-mod-admission-launch';
+} from '@canopy/desktop-shared/node/claude/claude-mod-admission-launch';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getMcpOAuthCredentials } from '../mcp/oauth-credentials';
 import {

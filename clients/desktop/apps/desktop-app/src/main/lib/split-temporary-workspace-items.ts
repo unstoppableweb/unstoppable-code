@@ -81,20 +81,6 @@ export interface SplitWorktreeItemsAnalysis {
   root: SplitWorktreeRepoItems;
 }
 
-/** Whether a partition bucket contains anything that needs disposition. */
-export function hasSplitWorktreeItems(
-  items: SplitWorktreeRepoItems & { attachmentNames?: string[] },
-): boolean {
-  return (
-    items.chatTabs.length > 0 ||
-    items.fileTabs.length > 0 ||
-    items.archivedChats.length > 0 ||
-    items.executions.length > 0 ||
-    items.plans.length > 0 ||
-    (items.attachmentNames?.length ?? 0) > 0
-  );
-}
-
 function emptyRepoItems(): SplitWorktreeRepoItems {
   return {
     chatTabs: [],

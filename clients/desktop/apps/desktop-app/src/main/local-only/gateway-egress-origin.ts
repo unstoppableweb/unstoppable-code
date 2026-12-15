@@ -59,7 +59,3 @@ export function setModelGatewayEgressOrigins(
 export function getModelGatewayEgressOrigins(): readonly EgressAllowedOrigin[] {
   return gatewayOrigins;
 }
-
-export function resetModelGatewayEgressOriginsForTests(): void {
-  gatewayOrigins = [];
-}

@@ -225,7 +225,91 @@ function isMember(
   );
 }
 
-export function createWorkspaceContextService(): WorkspaceContextService {
+export interface WorkspaceContextDaemonReconcile {
+  reloadPersisted?: boolean;
+  selection?: {
+    context: WorkspaceContext;
+    revision: number;
+  };
+  revisionFloor?: number;
+  hasPriorAccount?: boolean;
+}
+
+export interface WorkspaceContextDaemonSyncParams {
+  accountId: string | null;
+  personalOrganizationId: string | null;
+  organizations: WorkspaceContextOrganization[];
+  organizationProjectsAvailable: boolean;
+  reconcile?: WorkspaceContextDaemonReconcile;
+}
+
+export interface WorkspaceContextDaemonSnapshot {
+  context: WorkspaceContext;
+  revision: number;
+  organizations: WorkspaceContextOrganization[];
+  accountEpoch: number;
+}
+
+export interface WorkspaceContextDaemonEvent extends WorkspaceContextDaemonSnapshot {
+  readonly reason: WorkspaceContextChangeReason;
+}
+
+export interface WorkspaceContextDaemonSyncProvider {
+  getSyncParams(): WorkspaceContextDaemonSyncParams;
+  getFallbackGeneration(): number;
+  /**
+   * Main's current revision, which equals the daemon's once a sync has
+   * applied: the revision a set without one is checked against (CAN-10139).
+   */
+  getRevision(): number;
+  onDaemonSynced(
+    snapshot: WorkspaceContextDaemonSnapshot,
+    syncedFallbackGeneration: number,
+  ): void;
+  runSerialized<T>(task: () => Promise<T>): Promise<T>;
+  onEvent(event: WorkspaceContextDaemonEvent): void;
+}
+
+export interface WorkspaceContextDaemonBridge {
+  setContext(
+    params: {
+      readonly context: WorkspaceContext;
+      readonly expectedRevision?: number;
+    },
+    inProcess: () => Promise<WorkspaceContextDaemonSnapshot>,
+  ): Promise<WorkspaceContextDaemonSnapshot>;
+  syncAccount(
+    params: WorkspaceContextDaemonSyncParams,
+    inProcess: () => Promise<WorkspaceContextDaemonSnapshot>,
+  ): Promise<WorkspaceContextDaemonSnapshot>;
+  registerSyncProvider(
+    provider: WorkspaceContextDaemonSyncProvider,
+  ): () => void;
+  classifyError(error: unknown): WorkspaceContextErrorCode | null;
+}
+
+export interface WorkspaceContextServiceOptions {
+  readonly daemonBridge?: WorkspaceContextDaemonBridge;
+}
+
+let defaultDaemonBridge: Promise<WorkspaceContextDaemonBridge> | null = null;
+
+/**
+ * Lazy-load the daemon route only when the service initializes or mutates
+ * context, keeping `canopy-runtime` and `@canopy/core-runtime` out of the
+ * static import graph of main-process modules that only read context state.
+ */
+function loadDefaultDaemonBridge(): Promise<WorkspaceContextDaemonBridge> {
+  defaultDaemonBridge ??=
+    import('../canopy-runtime/daemon-workspace-items-route').then(
+      (route) => route.workspaceContextDaemonBridge,
+    );
+  return defaultDaemonBridge;
+}
+
+export function createWorkspaceContextService(
+  options: WorkspaceContextServiceOptions = {},
+): WorkspaceContextService {
   let accountId: string | null = null;
   /** Highest revision this process has handed out, across accounts. */
   let revisionFloor = 0;
@@ -242,11 +326,25 @@ export function createWorkspaceContextService(): WorkspaceContextService {
    * stale account state.
    */
   let accountGeneration = 0;
+  /** Highest daemon-side account epoch already applied to this mirror. */
+  let lastDaemonAccountEpoch = 0;
+  /** True while an explicit syncAccount RPC from this service is in flight. */
+  let syncingAccount = false;
+  /**
+   * Monotonic counter bumped whenever an in-process fallback commits a context
+   * change or revision-fenced fallback while the daemon is unavailable. Stays
+   * ahead of `reconciledFallbackGeneration` until a daemon `syncAccount`
+   * reconciles the acknowledged state and revision floor.
+   */
+  let localFallbackGeneration = 0;
+  let reconciledFallbackGeneration = 0;
   let state: WorkspaceContextState = {
     context: PERSONAL_WORKSPACE_CONTEXT,
     revision: 0,
     organizations: [],
   };
+  /** Latest account memberships for daemon reconnect sync before state settles. */
+  let syncedOrganizations: WorkspaceContextOrganization[] = [];
   let persistedFile: PersistedWorkspaceContextFile | null = null;
   const listeners = new Set<(state: WorkspaceContextBroadcast) => void>();
   // Every mutation (switch, account transition) runs on this chain so a
@@ -254,7 +352,14 @@ export function createWorkspaceContextService(): WorkspaceContextService {
   let chain: Promise<unknown> = Promise.resolve();
   let initialized: Promise<void> | null = null;
   let unsubscribeAccount: (() => void) | null = null;
+  let unsubscribeDaemonSync: (() => void) | null = null;
   let personalOrganizationId: string | null = null;
+
+  function resolveDaemonBridge(): Promise<WorkspaceContextDaemonBridge> {
+    return options.daemonBridge !== undefined
+      ? Promise.resolve(options.daemonBridge)
+      : loadDefaultDaemonBridge();
+  }
 
   /**
    * CAN-2960: a build without organization projects (local-only) projects
@@ -292,6 +397,146 @@ export function createWorkspaceContextService(): WorkspaceContextService {
     });
   }
 
+  function snapshot(): WorkspaceContextDaemonSnapshot {
+    const current = projected();
+    return {
+      context: current.context,
+      revision: current.revision,
+      organizations: [...current.organizations],
+      accountEpoch: accountGeneration,
+    };
+  }
+
+  function hasPendingFallbackSync(): boolean {
+    return localFallbackGeneration > reconciledFallbackGeneration;
+  }
+
+  function buildSyncParams(
+    organizations: readonly WorkspaceContextOrganization[],
+    options: {
+      readonly includeSelection?: boolean;
+      readonly hadPriorAccount?: boolean;
+    } = {},
+  ): WorkspaceContextDaemonSyncParams {
+    const base: WorkspaceContextDaemonSyncParams = {
+      accountId,
+      personalOrganizationId,
+      organizations: organizations.map((organization) => ({
+        id: organization.id,
+        name: organization.name,
+        ...(organization.logoUrl !== undefined
+          ? { logoUrl: organization.logoUrl }
+          : {}),
+        role: organization.role,
+      })),
+      organizationProjectsAvailable: organizationProjectsAvailable(),
+    };
+    const pendingFallback = hasPendingFallbackSync();
+    const hasPriorAccount =
+      options.hadPriorAccount ?? (accountId === null && adoptedAccounts > 0);
+    if (!pendingFallback && !hasPriorAccount && revisionFloor === 0) {
+      return base;
+    }
+    return {
+      ...base,
+      reconcile: {
+        ...(pendingFallback ? { reloadPersisted: true } : {}),
+        revisionFloor,
+        ...(hasPriorAccount ? { hasPriorAccount: true } : {}),
+        ...(pendingFallback &&
+        options.includeSelection !== false &&
+        accountId !== null
+          ? {
+              selection: {
+                context: state.context,
+                revision: state.revision,
+              },
+            }
+          : {}),
+      },
+    };
+  }
+
+  function applyDaemonSnapshot(
+    daemonSnapshot: WorkspaceContextDaemonSnapshot,
+    organizations: readonly WorkspaceContextOrganization[],
+  ): void {
+    state = {
+      context: daemonSnapshot.context,
+      revision: daemonSnapshot.revision,
+      organizations: [...organizations],
+    };
+    revisionFloor = Math.max(revisionFloor, daemonSnapshot.revision);
+    lastDaemonAccountEpoch = Math.max(
+      lastDaemonAccountEpoch,
+      daemonSnapshot.accountEpoch,
+    );
+    // The daemon owns workspace-context.json while reachable; drop any local
+    // cached copy so a later in-process fallback reads the daemon's latest
+    // persisted file from disk instead of restoring stale state.
+    persistedFile = null;
+  }
+
+  function ensureDaemonSyncProvider(
+    bridge: WorkspaceContextDaemonBridge,
+  ): void {
+    if (disposed || unsubscribeDaemonSync !== null) return;
+    unsubscribeDaemonSync = bridge.registerSyncProvider({
+      getSyncParams: () =>
+        buildSyncParams(syncedOrganizations, { includeSelection: true }),
+      getFallbackGeneration: () => localFallbackGeneration,
+      getRevision: () => state.revision,
+      onDaemonSynced: (daemonSnapshot, syncedFallbackGeneration) => {
+        if (disposed) return;
+        // Never rewind an acknowledged revision or overwrite a newer local
+        // fallback that committed while this sync was in flight.
+        if (
+          syncedFallbackGeneration < localFallbackGeneration ||
+          (accountId !== null && daemonSnapshot.revision < state.revision)
+        ) {
+          return;
+        }
+        reconciledFallbackGeneration = Math.max(
+          reconciledFallbackGeneration,
+          syncedFallbackGeneration,
+        );
+        const changed =
+          daemonSnapshot.revision !== state.revision ||
+          !isSameWorkspaceContext(daemonSnapshot.context, state.context);
+        applyDaemonSnapshot(daemonSnapshot, state.organizations);
+        if (changed) {
+          broadcast('account-change');
+        }
+      },
+      runSerialized: (task) => enqueue(task),
+      onEvent: (event) => {
+        // Single-writer invariant: Electron main is the only caller granted
+        // workspace-context write/sync on the daemon (`peer && window === null`),
+        // so dropping stream frames during an in-flight syncAccount or pending
+        // local fallback cannot miss an external writer's update.
+        if (disposed || syncingAccount || hasPendingFallbackSync()) return;
+        const differs =
+          event.revision !== state.revision ||
+          !isSameWorkspaceContext(event.context, state.context);
+        const newerDaemonEpoch = event.accountEpoch > lastDaemonAccountEpoch;
+        if (
+          event.revision > state.revision ||
+          (event.revision === state.revision &&
+            (newerDaemonEpoch ||
+              (event.accountEpoch >= lastDaemonAccountEpoch && differs)))
+        ) {
+          const nextOrganizations = organizationProjectsAvailable()
+            ? [...event.organizations]
+            : state.organizations;
+          applyDaemonSnapshot(event, nextOrganizations);
+          if (differs || event.reason !== 'account-change') {
+            broadcast(event.reason);
+          }
+        }
+      },
+    });
+  }
+
   async function persist(): Promise<void> {
     if (!accountId) {
       return;
@@ -325,53 +570,102 @@ export function createWorkspaceContextService(): WorkspaceContextService {
   async function adoptAccount(
     entry: CanopyCloudAccountEntry | null,
   ): Promise<void> {
+    const hadAdoptedAccount = adoptedAccounts > 0;
     accountId = accountKey(entry);
     personalOrganizationId = entry?.personalOrganizationId ?? null;
     const organizations = organizationsOf(entry);
-    persistedFile ??= await readPersistedFile();
-    const persisted = accountId
-      ? persistedFile.byAccount[accountId]
-      : undefined;
-    const restored = persisted
-      ? parseWorkspaceContext(persisted.context)
-      : null;
-    const restoredIsCurrent =
-      restored !== null && isMember(restored, organizations);
-    // Revisions are fenced across accounts within this process: an account
-    // switch always moves past every revision handed out so far, so a switch
-    // request minted under the previous account can never match by
-    // coincidence and land on the new one.
-    // Signed out has no revision space to fence: nothing persists and every
-    // organization switch is rejected as an unknown membership. Every
-    // account-to-account transition advances the fence, even from revision 0,
-    // so a delayed request from the previous account can never match.
-    const fencedRevision = accountId
-      ? Math.max(
-          persisted?.revision ?? 0,
-          adoptedAccounts > 0 ? revisionFloor + 1 : 0,
-        )
-      : 0;
     if (accountId) {
       adoptedAccounts += 1;
     }
+    // Expose the incoming memberships to reconnect sync before awaiting the
+    // daemon without exposing the previous account's context under the new
+    // account's memberships.
+    syncedOrganizations = organizations;
     state = {
-      context: restoredIsCurrent ? restored : PERSONAL_WORKSPACE_CONTEXT,
-      revision: fencedRevision,
+      context: PERSONAL_WORKSPACE_CONTEXT,
+      revision: state.revision,
       organizations,
     };
-    revisionFloor = Math.max(revisionFloor, state.revision);
-    if (
-      restored !== null &&
-      restored.kind === 'organization' &&
-      !restoredIsCurrent
-    ) {
-      // The persisted selection names an organization the account no longer
-      // belongs to. Record the fallback like the live departure path does, so
-      // a membership that returns before the next restart cannot resurrect
-      // the stale selection.
-      state = { ...state, revision: state.revision + 1 };
-      revisionFloor = Math.max(revisionFloor, state.revision);
-      await persist();
+
+    let ranInProcess = false;
+    const adoptInProcess =
+      async (): Promise<WorkspaceContextDaemonSnapshot> => {
+        ranInProcess = true;
+        persistedFile ??= await readPersistedFile();
+        const persisted = accountId
+          ? persistedFile.byAccount[accountId]
+          : undefined;
+        const restored = persisted
+          ? parseWorkspaceContext(persisted.context)
+          : null;
+        const restoredIsCurrent =
+          restored !== null && isMember(restored, organizations);
+        // Revisions are fenced across accounts within this process: an account
+        // switch always moves past every revision handed out so far, so a switch
+        // request minted under the previous account can never match by
+        // coincidence and land on the new one.
+        // Signed out has no revision space to fence: nothing persists and every
+        // organization switch is rejected as an unknown membership. Every
+        // account-to-account transition advances the fence, even from revision 0,
+        // so a delayed request from the previous account can never match.
+        const fencedRevision = accountId
+          ? Math.max(
+              persisted?.revision ?? 0,
+              hadAdoptedAccount ? revisionFloor + 1 : 0,
+            )
+          : 0;
+        state = {
+          context: restoredIsCurrent ? restored : PERSONAL_WORKSPACE_CONTEXT,
+          revision: fencedRevision,
+          organizations,
+        };
+        revisionFloor = Math.max(revisionFloor, state.revision);
+        if (
+          restored !== null &&
+          restored.kind === 'organization' &&
+          !restoredIsCurrent
+        ) {
+          // The persisted selection names an organization the account no longer
+          // belongs to. Record the fallback like the live departure path does, so
+          // a membership that returns before the next restart cannot resurrect
+          // the stale selection.
+          state = { ...state, revision: state.revision + 1 };
+          revisionFloor = Math.max(revisionFloor, state.revision);
+          await persist();
+        }
+        // Any in-process account adoption leaves a live daemon client out of
+        // date until the next syncAccount reconciles account state.
+        localFallbackGeneration += 1;
+        return snapshot();
+      };
+
+    syncingAccount = true;
+    try {
+      const bridge = await resolveDaemonBridge();
+      ensureDaemonSyncProvider(bridge);
+      const syncFallbackGeneration = localFallbackGeneration;
+      const daemonSnapshot = await bridge.syncAccount(
+        buildSyncParams(organizations, {
+          includeSelection: false,
+          hadPriorAccount: hadAdoptedAccount,
+        }),
+        adoptInProcess,
+      );
+      if (!ranInProcess) {
+        reconciledFallbackGeneration = Math.max(
+          reconciledFallbackGeneration,
+          syncFallbackGeneration,
+        );
+        // Unconditionally adopt the daemon's settled snapshot for this account
+        // transition, even when its revision equals a local counter.
+        applyDaemonSnapshot(daemonSnapshot, organizations);
+      }
+    } catch {
+      if (!ranInProcess) {
+        await adoptInProcess();
+      }
+    } finally {
+      syncingAccount = false;
     }
   }
 
@@ -392,38 +686,60 @@ export function createWorkspaceContextService(): WorkspaceContextService {
     }
     personalOrganizationId = entry?.personalOrganizationId ?? null;
     const organizations = organizationsOf(entry);
-    if (!isMember(state.context, organizations)) {
-      state = {
-        context: PERSONAL_WORKSPACE_CONTEXT,
-        revision: state.revision + 1,
-        organizations,
+    syncedOrganizations = organizations;
+    const previousContext = state.context;
+    const departed = !isMember(previousContext, organizations);
+    let ranInProcess = false;
+    const updateInProcess =
+      async (): Promise<WorkspaceContextDaemonSnapshot> => {
+        ranInProcess = true;
+        if (departed) {
+          state = {
+            context: PERSONAL_WORKSPACE_CONTEXT,
+            revision: state.revision + 1,
+            organizations,
+          };
+          revisionFloor = Math.max(revisionFloor, state.revision);
+          await persist();
+          localFallbackGeneration += 1;
+          return snapshot();
+        }
+        state = { ...state, organizations };
+        localFallbackGeneration += 1;
+        return snapshot();
       };
-      revisionFloor = Math.max(revisionFloor, state.revision);
-      await persist();
+
+    syncingAccount = true;
+    try {
+      const bridge = await resolveDaemonBridge();
+      ensureDaemonSyncProvider(bridge);
+      const syncFallbackGeneration = localFallbackGeneration;
+      const daemonSnapshot = await bridge.syncAccount(
+        buildSyncParams(organizations, { includeSelection: true }),
+        updateInProcess,
+      );
+      if (!ranInProcess) {
+        reconciledFallbackGeneration = Math.max(
+          reconciledFallbackGeneration,
+          syncFallbackGeneration,
+        );
+        applyDaemonSnapshot(daemonSnapshot, organizations);
+      }
+    } catch {
+      if (!ranInProcess) {
+        await updateInProcess();
+      }
+    } finally {
+      syncingAccount = false;
+    }
+
+    if (departed) {
       broadcast('departed');
       return;
     }
-    const unchanged =
-      organizations.length === state.organizations.length &&
-      organizations.every((organization, index) => {
-        const previous = state.organizations[index];
-        return (
-          previous !== undefined &&
-          previous.id === organization.id &&
-          previous.name === organization.name &&
-          previous.role === organization.role &&
-          // A logo can arrive after an account cached without one.
-          (previous.logoUrl ?? null) === (organization.logoUrl ?? null)
-        );
-      });
-    if (unchanged) {
-      // The account event still advances accountGeneration. Publish it even
-      // when the projected memberships are unchanged so renderers cannot keep
-      // issuing requests from the preceding authority generation.
-      broadcast('organizations');
-      return;
-    }
-    state = { ...state, organizations };
+    // The account event still advances accountGeneration. Publish it even
+    // when the projected memberships are unchanged so renderers cannot keep
+    // issuing requests from the preceding authority generation.
     broadcast('organizations');
   }
 
@@ -480,35 +796,69 @@ export function createWorkspaceContextService(): WorkspaceContextService {
     },
     setContext(context, expectedRevision): Promise<WorkspaceContextState> {
       return enqueue(async () => {
-        if (!organizationProjectsAvailable()) {
-          if (context.kind === 'personal') return projected();
-          throw new WorkspaceContextError(
-            'unknown-organization',
-            'Organization projects are not available for this account yet.',
+        let ranInProcess = false;
+        const inProcess = async (): Promise<WorkspaceContextDaemonSnapshot> => {
+          ranInProcess = true;
+          if (!organizationProjectsAvailable()) {
+            if (context.kind === 'personal') return snapshot();
+            throw new WorkspaceContextError(
+              'unknown-organization',
+              'Organization projects are not available for this account yet.',
+            );
+          }
+          if (
+            expectedRevision !== undefined &&
+            expectedRevision !== state.revision
+          ) {
+            throw new WorkspaceContextError(
+              'stale-revision',
+              `Workspace context changed elsewhere (expected revision ${expectedRevision}, current ${state.revision}).`,
+            );
+          }
+          if (!isMember(context, state.organizations)) {
+            throw new WorkspaceContextError(
+              'unknown-organization',
+              'That organization is not one of your current memberships.',
+            );
+          }
+          if (isSameWorkspaceContext(context, state.context)) {
+            return snapshot();
+          }
+          state = { ...state, context, revision: state.revision + 1 };
+          revisionFloor = Math.max(revisionFloor, state.revision);
+          await persist();
+          localFallbackGeneration += 1;
+          broadcast('switch');
+          return snapshot();
+        };
+        const bridge = await resolveDaemonBridge();
+        ensureDaemonSyncProvider(bridge);
+        let next: WorkspaceContextDaemonSnapshot;
+        try {
+          next = await bridge.setContext(
+            {
+              context,
+              ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+            },
+            inProcess,
           );
+        } catch (error) {
+          const code = bridge.classifyError(error);
+          if (code !== null) {
+            throw new WorkspaceContextError(
+              code,
+              error instanceof Error ? error.message : String(error),
+            );
+          }
+          throw error;
         }
-        if (
-          expectedRevision !== undefined &&
-          expectedRevision !== state.revision
-        ) {
-          throw new WorkspaceContextError(
-            'stale-revision',
-            `Workspace context changed elsewhere (expected revision ${expectedRevision}, current ${state.revision}).`,
-          );
+        if (!ranInProcess) {
+          const changed =
+            next.revision !== state.revision ||
+            !isSameWorkspaceContext(next.context, state.context);
+          applyDaemonSnapshot(next, state.organizations);
+          if (changed) broadcast('switch');
         }
-        if (!isMember(context, state.organizations)) {
-          throw new WorkspaceContextError(
-            'unknown-organization',
-            'That organization is not one of your current memberships.',
-          );
-        }
-        if (isSameWorkspaceContext(context, state.context)) {
-          return projected();
-        }
-        state = { ...state, context, revision: state.revision + 1 };
-        revisionFloor = Math.max(revisionFloor, state.revision);
-        await persist();
-        broadcast('switch');
         return projected();
       });
     },
@@ -533,11 +883,13 @@ export function createWorkspaceContextService(): WorkspaceContextService {
     dispose(): void {
       disposed = true;
       unsubscribeAccount?.();
+      unsubscribeDaemonSync?.();
       if (startupRetry) {
         clearTimeout(startupRetry);
         startupRetry = null;
       }
       unsubscribeAccount = null;
+      unsubscribeDaemonSync = null;
       listeners.clear();
     },
   };

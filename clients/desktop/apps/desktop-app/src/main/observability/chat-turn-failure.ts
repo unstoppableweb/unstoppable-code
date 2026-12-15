@@ -22,8 +22,11 @@ import {
   isCanopyAuthFailureEventData,
 } from '@canopy/protocol/auth-recovery';
 import { isTerminalChatEventData } from '../lib/chat-turn-audit';
-import { readFailureSourceScope } from '../agents/failure-source-scope';
-import { isTurnEndState, TURN_END_STATE_KEY } from '../agents/turn-end-state';
+import { readFailureSourceScope } from '@canopy/desktop-shared/node/agent/failure-source-scope';
+import {
+  isTurnEndState,
+  TURN_END_STATE_KEY,
+} from '@canopy/desktop-shared/node/agent/turn-end-state';
 
 /**
  * Why a chat turn failed, as sent on `chat:turn_end` (CAN-4629). Values are a

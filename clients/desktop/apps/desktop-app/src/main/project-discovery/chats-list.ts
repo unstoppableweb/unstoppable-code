@@ -11,13 +11,22 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { COWORK_HOME_WORKTREE_ID } from '@canopy/desktop-shared/types';
 import type { BotChatRow } from '@canopy/desktop-shared/lib/bot-discovery';
+import type { CoreChatTabFacts } from '@canopy/protocol/canopy-core';
+import type { AgentProviderType } from '@canopy/protocol/agent-providers';
+import {
+  isModelHarness,
+  type ModelHarness,
+} from '@canopy/execution-engine/model-harnesses';
+import { projectChatTabFacts } from '@canopy/core-runtime/node/chat/state/services/chat-event-projection';
 import type { ProjectDiscoveryCaller } from './index';
 import { DiscoveryError } from './errors';
 import { requireAuthorizedProject } from './owner-policy';
 import { readProjectEntries, readProjectWorktrees } from './sources';
 import {
   projectRuntimeEvidence,
-  readTaskRuntimeSnapshot,
+  readTasksChatRows,
+  type ProjectedRuntimeEvidence,
+  type TaskChatRowSource,
 } from './runtime-state';
 
 export async function listChatRows(
@@ -39,19 +48,54 @@ export async function listChatRows(
     : taskIds;
   if (action.taskId && selectedTaskIds.length === 0)
     throw new DiscoveryError('not_found', 'Task was not found.');
-  const rows: ProjectChatRow[] = [];
-
-  for (const taskId of selectedTaskIds) {
-    const snapshot = await readTaskRuntimeSnapshot(project.projectId, taskId);
-    for (const tab of snapshot.tabsFile.tabs) {
-      if (tab.kind === 'file') continue;
-      const row = projectChatRow(project.projectId, taskId, tab, snapshot);
-      if (matchesChatFilters(action, row)) rows.push(row);
-    }
-  }
-
-  return rows;
+  // CAN-10126: read through the dispatcher's route, so the listing works
+  // where the daemon agent host serves chat state.
+  const tasks = await readTasksChatRows(project.projectId, selectedTaskIds);
+  return selectedTaskIds.flatMap((taskId, index) =>
+    (tasks[index] ?? [])
+      .map((source) =>
+        chatRow(
+          project.projectId,
+          taskId,
+          coreRowFacts(source),
+          source.runtime,
+        ),
+      )
+      .filter((row) => matchesChatFilters(action, row)),
+  );
 }
+
+/**
+ * CAN-10128: one chat's public row and turn outcomes, through the same
+ * route-following read, deadline and row builder as {@link listChatRows}.
+ * `undefined` when the task has no such chat tab. A chat tab without turn
+ * outcomes comes from a host older than this read and is unreadable.
+ */
+export async function readTaskChatRow(
+  projectId: string,
+  taskId: string,
+  chatId: string,
+): Promise<ChatRowRead | undefined> {
+  const [sources] = await readTasksChatRows(projectId, [taskId]);
+  const source = sources?.find(({ tab }) => tab.chatId === chatId);
+  if (!source) return undefined;
+  const { turnOutcomes } = source.tab.facts;
+  if (!turnOutcomes)
+    throw new DiscoveryError(
+      'execution_failed',
+      'Chat state could not be read.',
+    );
+  return {
+    row: chatRow(projectId, taskId, coreRowFacts(source), source.runtime),
+    turnOutcomes,
+  };
+}
+
+/** CAN-10128: what a transcript read needs from a chat's stored state. */
+export type ChatRowRead = {
+  row: ProjectChatRow;
+  turnOutcomes: NonNullable<CoreChatTabFacts['turnOutcomes']>;
+};
 
 function assertSupportedFilters(action: ProjectsListTaskChatsAction): void {
   if (action.retentionStates.includes('archived'))
@@ -75,27 +119,100 @@ export async function listDiscoverableTaskIds(
         .map((worktree) => worktree.uuid);
 }
 
-/** The public row for one chat tab in a task snapshot. */
+/**
+ * CAN-10126: what a chat row reads about one chat tab, from either the core
+ * snapshot or the legacy tab, through the same fact projection the hosts use.
+ */
+type ChatRowFacts = {
+  chatId: string;
+  title: string;
+  createdAt: string | undefined;
+  providerType: AgentProviderType | null | undefined;
+  executionHarness: ModelHarness | null | undefined;
+  model: string | null | undefined;
+  readOnly: boolean;
+  facts: CoreChatTabFacts;
+};
+
+function coreRowFacts({ tab }: TaskChatRowSource): ChatRowFacts {
+  return {
+    chatId: tab.chatId,
+    title: tab.settings.customTitle ?? tab.storedTitle,
+    createdAt: tab.createdAt,
+    providerType: agentProvider(tab.settings.providerId),
+    executionHarness: isModelHarness(tab.settings.executionHarness)
+      ? tab.settings.executionHarness
+      : undefined,
+    model: tab.settings.model,
+    readOnly: tab.readOnly === true,
+    facts: tab.facts,
+  };
+}
+
+/** Every provider a chat tab can name; the record keeps the list exhaustive. */
+const AGENT_PROVIDERS: Record<AgentProviderType, true> = {
+  claude: true,
+  codex: true,
+  ollama: true,
+  cursor: true,
+  opencode: true,
+  copilot: true,
+  antigravity: true,
+};
+
+function isAgentProvider(value: string): value is AgentProviderType {
+  return Object.prototype.hasOwnProperty.call(AGENT_PROVIDERS, value);
+}
+
+function agentProvider(value: string | null): AgentProviderType | undefined {
+  return value !== null && isAgentProvider(value) ? value : undefined;
+}
+
+/** The public row for one chat tab in a legacy task snapshot (chat targets). */
 export function projectChatRow(
   projectId: string,
   taskId: string,
   tab: PersistedChatTab,
   snapshot: ChatStateSnapshot,
 ): ProjectChatRow {
-  const runtime = projectRuntimeEvidence(snapshot, tab.id);
-  const expired = tab.staleSessionDetected !== undefined;
-  const readOnly = tab.readOnly === true || expired;
+  return chatRow(
+    projectId,
+    taskId,
+    {
+      chatId: tab.id,
+      title: tab.customTitle ?? tab.title,
+      createdAt: tab.createdAt,
+      providerType: tab.providerType,
+      executionHarness: tab.executionHarness,
+      model: tab.model,
+      readOnly: tab.readOnly === true,
+      facts: projectChatTabFacts(tab),
+    },
+    projectRuntimeEvidence(snapshot, tab.id),
+  );
+}
+
+/** The one builder of a public chat row. */
+function chatRow(
+  projectId: string,
+  taskId: string,
+  tab: ChatRowFacts,
+  runtime: ProjectedRuntimeEvidence,
+): ProjectChatRow {
+  const { description, hasPluginSelections, staleSession } = tab.facts;
+  const expired = staleSession !== undefined;
+  const readOnly = tab.readOnly || expired;
   const canSteerQueuedMessage =
     runtime.queuedMessageCount > 0 && runtime.canSteerQueuedMessage;
-  const droppedText = tab.staleSessionDetected?.droppedMessageText ?? '';
+  const droppedTextLength = staleSession?.droppedMessageLength ?? 0;
   const droppedFileReferenceCount =
-    tab.staleSessionDetected?.droppedFileReferences?.length ?? 0;
+    staleSession?.droppedFileReferenceCount ?? 0;
   return {
     projectId,
     taskId,
-    chatId: tab.id,
-    title: tab.customTitle ?? tab.title,
-    ...(tab.description ? { description: tab.description } : {}),
+    chatId: tab.chatId,
+    title: tab.title,
+    ...(description ? { description } : {}),
     ...(tab.createdAt ? { createdAt: tab.createdAt } : {}),
     ...(runtime.lastActivityAt
       ? { lastActivityAt: runtime.lastActivityAt }
@@ -107,15 +224,7 @@ export function projectChatRow(
     ...(tab.providerType ? { providerType: tab.providerType } : {}),
     ...(tab.executionHarness ? { executionHarness: tab.executionHarness } : {}),
     ...(tab.model ? { model: tab.model } : {}),
-    ...(tab.pluginSelections
-      ? {
-          hasPluginSelections:
-            tab.pluginSelections.collectionIds.length > 0 ||
-            tab.pluginSelections.skillRefs.length > 0 ||
-            tab.pluginSelections.pluginRefs.length > 0 ||
-            (tab.pluginSelections.mcpServerRefs?.length ?? 0) > 0,
-        }
-      : {}),
+    ...(hasPluginSelections === undefined ? {} : { hasPluginSelections }),
     session: {
       state: expired
         ? 'expired'
@@ -130,11 +239,11 @@ export function projectChatRow(
       // The hand-off action accepts expired sessions, as the dispatcher reports.
       canHandOff: expired,
       undeliveredMessagePresent:
-        droppedText.length > 0 || droppedFileReferenceCount > 0,
-      undeliveredMessageLength: droppedText.length,
+        droppedTextLength > 0 || droppedFileReferenceCount > 0,
+      undeliveredMessageLength: droppedTextLength,
       undeliveredFileReferenceCount: droppedFileReferenceCount,
-      ...(tab.staleSessionDetected?.droppedInputMode
-        ? { undeliveredInputMode: tab.staleSessionDetected.droppedInputMode }
+      ...(staleSession?.droppedInputMode
+        ? { undeliveredInputMode: staleSession.droppedInputMode }
         : {}),
     },
     capabilities: {

@@ -1,5 +1,5 @@
 import { basename, dirname } from 'node:path';
-import { operationLedgerPath } from '@canopy/core-runtime/node/operations';
+import { operationLedgerPath } from '@canopy/core-runtime/node/operations/ledger-path';
 import { getDataDir } from './paths';
 
 export interface ProtectedPathEntry {

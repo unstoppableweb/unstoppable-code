@@ -60,8 +60,11 @@
  *   / `beforeunload` listeners (installed once with the save subscription)
  *   now fire every pending save immediately.
  */
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
   migratePanelLayout,
+  type ISerializedPanelEntry,
+  type ISerializedPanelNode,
   type SerializablePanelLayoutFile,
   type SerializedPoppedPanelWindow,
 } from '@canopy/protocol';
@@ -75,6 +78,7 @@ import {
   isAuxPanelLayoutKey,
   pruneInvalidBoundPanelEntries,
   sanitizeRawPlanPanelBindings,
+  setPanelLayoutFixedTopology,
   usePanelLayoutStore,
   type WorktreePanelLayout,
 } from '@/stores/panelLayoutStore';
@@ -92,6 +96,7 @@ import {
   prepareBrowserPanelMigration,
   readBrowserStateAhead,
 } from './browser-panel-migration';
+import { resolveIpcOperationFailure } from '@/lib/ipc-operation-failure';
 import {
   dropWorktreeLayoutReadAhead,
   readWorktreeLayoutAhead,
@@ -112,6 +117,10 @@ import {
   usesSimplifiedMinimalDefaults,
 } from './minimal-layout-defaults';
 import { withoutEphemeralPanels } from './ephemeral-panels';
+import {
+  closeRetiredActivityPanels,
+  withoutActivityOnlyPopOuts,
+} from './retired-activity-panel';
 import { useChatStore } from '@/stores/chatStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { useBrowserStore } from '@/stores/browserStore';
@@ -167,6 +176,158 @@ const layoutDimensions = new Map<string, { width: number; height: number }>();
 const inFlightSaves = new Map<string, Promise<void>>();
 const failedSaves = new Set<string>();
 const automaticSaveKeys = new Map<string, number>();
+// Worktrees whose first-visit default-template read hit a transient daemon/IPC
+// error and fell back to the built-in Advanced layout. Retried on bounded
+// backoff timers, background service recovery, or revisit while the fallback
+// layout remains untouched.
+interface PendingDefaultTemplateFallback {
+  readonly baselinePanelIds: ReadonlySet<string>;
+  readonly signature: string;
+}
+
+const DEFAULT_TEMPLATE_RETRY_DELAYS_MS = [250, 1_000, 3_000] as const;
+// Maps worktreeKey -> untouched fallback layout signature (topology + ordered
+// baseline panel order/pinning + non-start-page panels) so user edits during
+// async automatic start-page activation are detected and never overwritten.
+const pendingDefaultTemplateRetries = new Map<
+  string,
+  PendingDefaultTemplateFallback | null
+>();
+const inFlightDefaultTemplateRetries = new Set<string>();
+const defaultTemplateRetryTimers = new Map<
+  string,
+  ReturnType<typeof setTimeout>
+>();
+const defaultTemplateRetryAttempts = new Map<string, number>();
+let defaultTemplateRecoveryOkGeneration = 0;
+let stopDefaultTemplateRetryListener: (() => void) | null = null;
+
+function collectPanelIds(node: ISerializedPanelNode, out: Set<string>): void {
+  if (node.type === 'leaf') {
+    for (const panel of node.panels) {
+      out.add(panel.panelId);
+    }
+    return;
+  }
+  for (const child of node.children) {
+    collectPanelIds(child, out);
+  }
+}
+
+function serializeGridTopologyNode(
+  node: ISerializedPanelNode,
+  baselinePanelIds: ReadonlySet<string>,
+): unknown {
+  if (node.type === 'leaf') {
+    return {
+      t: 'l',
+      g: node.groupId,
+      v: node.visible ?? true,
+      m: node.maximized ?? false,
+      c: node.collapsed?.edge ?? null,
+      // Track exact order and pinning of all baseline panels plus any
+      // user-opened non-start-page panels, while allowing automatic start-page
+      // (`browser` / `file-diff`) activation without false-positiving.
+      ps: node.panels
+        .filter(
+          (panel) =>
+            baselinePanelIds.has(panel.panelId) ||
+            (panel.kind !== 'browser' && panel.kind !== 'file-diff'),
+        )
+        .map((panel) => ({
+          id: panel.panelId,
+          k: panel.kind,
+          p: panel.pinned === true,
+        })),
+    };
+  }
+  return {
+    t: 'b',
+    v: node.visible ?? true,
+    ch: node.children.map((child) =>
+      serializeGridTopologyNode(child, baselinePanelIds),
+    ),
+  };
+}
+
+function fallbackGridTopologySignature(
+  worktreeKey: string,
+  baselinePanelIds: ReadonlySet<string>,
+): string | null {
+  const serialized = usePanelLayoutStore
+    .getState()
+    .serializeLayout(worktreeKey);
+  if (serialized === null) return null;
+  const auxKeys = Object.keys(usePanelLayoutStore.getState().layouts)
+    .filter(
+      (key) =>
+        isAuxPanelLayoutKey(key) &&
+        getAuxPanelLayoutOwnerKey(key) === worktreeKey,
+    )
+    .sort();
+  return JSON.stringify({
+    root: serializeGridTopologyNode(serialized.grid.root, baselinePanelIds),
+    aux: auxKeys,
+  });
+}
+
+function captureFallbackLayoutBaseline(
+  worktreeKey: string,
+): PendingDefaultTemplateFallback | null {
+  const serialized = usePanelLayoutStore
+    .getState()
+    .serializeLayout(worktreeKey);
+  if (serialized === null) return null;
+  const baselinePanelIds = new Set<string>();
+  collectPanelIds(serialized.grid.root, baselinePanelIds);
+  const signature = fallbackGridTopologySignature(
+    worktreeKey,
+    baselinePanelIds,
+  );
+  if (signature === null) return null;
+  return { baselinePanelIds, signature };
+}
+
+function cancelDefaultTemplateRetryTimer(worktreeKey: string): void {
+  const timer = defaultTemplateRetryTimers.get(worktreeKey);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    defaultTemplateRetryTimers.delete(worktreeKey);
+  }
+}
+
+function clearPendingDefaultTemplateRetry(worktreeKey: string): void {
+  cancelDefaultTemplateRetryTimer(worktreeKey);
+  defaultTemplateRetryAttempts.delete(worktreeKey);
+  pendingDefaultTemplateRetries.delete(worktreeKey);
+}
+
+function scheduleDefaultTemplateRetry(
+  worktreeKey: string,
+  resetAttempts = false,
+): void {
+  if (!pendingDefaultTemplateRetries.has(worktreeKey)) return;
+  cancelDefaultTemplateRetryTimer(worktreeKey);
+  if (resetAttempts) {
+    defaultTemplateRetryAttempts.set(worktreeKey, 0);
+  }
+  const attempt = defaultTemplateRetryAttempts.get(worktreeKey) ?? 0;
+  const delayMs = DEFAULT_TEMPLATE_RETRY_DELAYS_MS[attempt];
+  if (delayMs === undefined) return;
+  const timer = setTimeout((): void => {
+    if (defaultTemplateRetryTimers.get(worktreeKey) !== timer) return;
+    defaultTemplateRetryTimers.delete(worktreeKey);
+    if (!pendingDefaultTemplateRetries.has(worktreeKey)) return;
+    defaultTemplateRetryAttempts.set(worktreeKey, attempt + 1);
+    void retrySavedDefaultTemplate(worktreeKey);
+  }, delayMs);
+  defaultTemplateRetryTimers.set(worktreeKey, timer);
+}
+
+function markWorktreeCustomized(worktreeKey: string): void {
+  customizedKeys.add(worktreeKey);
+  clearPendingDefaultTemplateRetry(worktreeKey);
+}
 
 async function withAutomaticLayoutChanges<T>(
   worktreeKey: string,
@@ -437,6 +598,166 @@ function repairMinimalLayoutOnRevisit(worktreeKey: string): boolean {
   return true;
 }
 
+export type MountedMinimalRecoveryOutcome =
+  | 'repaired'
+  | 'not-mounted'
+  | 'aborted'
+  | 'failed';
+
+/**
+ * Repairs an already-mounted layout back to Minimal's fixed topology when a
+ * worktree adopts Minimal after an Advanced fallback (for example, when the
+ * background service recovers after a mode-load outage). Hydrates terminals
+ * when the scope serves them, rechecks `canCommit` after the await, folds any
+ * auxiliary windows opened during Advanced fallback into the main grid,
+ * preserves live tabs, and rolls back cleanly if adoption or restore fails.
+ */
+export async function prepareAndRepairMountedMinimalLayout(
+  worktreeKey: string,
+  canCommit: () => boolean,
+): Promise<MountedMinimalRecoveryOutcome> {
+  const generation = panelHydrationGeneration(worktreeKey);
+  if (layoutScopeServesPanelKind(worktreeKey, 'terminal')) {
+    const { projectId, worktreeId } = splitWorktreeKey(worktreeKey);
+    ensureTerminalDrawerExitSubscription();
+    await ensureTerminalWorktreeHydrated(projectId, worktreeId).catch(
+      (error) => {
+        reportClientAppError(error);
+      },
+    );
+  }
+  if (
+    !canCommit() ||
+    !isPanelHydrationGenerationCurrent(worktreeKey, generation)
+  ) {
+    return 'aborted';
+  }
+
+  const store = usePanelLayoutStore.getState();
+  const current = store.serializeLayout(worktreeKey);
+  if (current === null) return 'not-mounted';
+
+  const auxiliarySnapshots = Object.values(
+    usePanelWindowsStore.getState().auxWindows,
+  )
+    .filter((record) => record.worktreeKey === worktreeKey)
+    .map((record) => ({
+      record,
+      layout: store.serializeLayout(record.layoutKey),
+    }))
+    .filter(
+      (
+        entry,
+      ): entry is typeof entry & {
+        layout: NonNullable<typeof entry.layout>;
+      } => entry.layout !== null,
+    );
+
+  const currentWithAux: SerializablePanelLayoutFile =
+    auxiliarySnapshots.length === 0
+      ? current
+      : {
+          ...current,
+          poppedOut: [
+            ...(current.poppedOut ?? []),
+            ...auxiliarySnapshots.map(({ record, layout }) => ({
+              windowId: record.auxWindowId,
+              grid: layout.grid,
+              activeGroupId: layout.activeGroupId,
+              mostRecentActiveGroupIds: layout.mostRecentActiveGroupIds,
+              sourceGroupId: record.sourceGroupId,
+              ...(record.returnTarget !== undefined
+                ? { returnTarget: record.returnTarget }
+                : {}),
+              bounds: { ...AUX_BOUNDS_FALLBACK },
+            })),
+          ],
+        };
+
+  const repaired = minimalLayoutOnLoad(worktreeKey, currentWithAux);
+  const file = JSON.stringify(repaired);
+  return withAutomaticLayoutChanges(
+    worktreeKey,
+    (): Promise<MountedMinimalRecoveryOutcome> => {
+      if (auxiliarySnapshots.length === 0) {
+        const known = minimalRevisitRepairs.get(worktreeKey);
+        if (
+          known !== undefined &&
+          known.file === file &&
+          known.result === JSON.stringify(current) &&
+          layoutServesEveryPanelKind(worktreeKey, repaired) &&
+          isMinimalLayoutShape(current)
+        ) {
+          setPanelLayoutFixedTopology(worktreeKey, true);
+          clearPendingDefaultTemplateRetry(worktreeKey);
+          return Promise.resolve('repaired');
+        }
+      }
+
+      let savedPendingDefaultRetryBaseline:
+        | PendingDefaultTemplateFallback
+        | null
+        | undefined;
+      const rollback = (): void => {
+        if (savedPendingDefaultRetryBaseline !== undefined) {
+          pendingDefaultTemplateRetries.set(
+            worktreeKey,
+            savedPendingDefaultRetryBaseline,
+          );
+          scheduleDefaultTemplateRetry(worktreeKey, true);
+        }
+        setPanelLayoutFixedTopology(worktreeKey, false);
+        store.restoreLayout(worktreeKey, current);
+        for (const { record, layout } of auxiliarySnapshots) {
+          store.restoreLayout(record.layoutKey, layout);
+        }
+      };
+      setPanelLayoutFixedTopology(worktreeKey, true);
+      try {
+        for (const { record } of auxiliarySnapshots) {
+          if (
+            !store.adoptLayoutTabs(record.layoutKey, worktreeKey, {
+              preferredGroupId: record.sourceGroupId,
+              fallbackAnchorGroupId: record.returnTarget?.anchorGroupId,
+              fallbackDirection: record.returnTarget?.direction,
+              fallbackSize: record.returnTarget?.size,
+            })
+          ) {
+            rollback();
+            return Promise.resolve('failed');
+          }
+        }
+        minimalRevisitRepairs.delete(worktreeKey);
+        savedPendingDefaultRetryBaseline =
+          pendingDefaultTemplateRetries.get(worktreeKey);
+        clearPendingDefaultTemplateRetry(worktreeKey);
+        if (!store.restoreLayout(worktreeKey, repaired)) {
+          rollback();
+          return Promise.resolve('failed');
+        }
+        if (auxiliarySnapshots.length > 0) {
+          usePanelWindowsStore
+            .getState()
+            .disposeWorktreeAuxWindows(worktreeKey);
+        }
+        const result = usePanelLayoutStore
+          .getState()
+          .serializeLayout(worktreeKey);
+        if (result !== null) {
+          minimalRevisitRepairs.set(worktreeKey, {
+            file,
+            result: JSON.stringify(result),
+          });
+        }
+        return Promise.resolve('repaired');
+      } catch (error) {
+        rollback();
+        throw error;
+      }
+    },
+  );
+}
+
 // A paired computer's layouts name its chats, and a popped-out window keeps
 // showing one: both go with its access, unsaved (CAN-8042).
 registerPairedTeardown('panel layouts and popped-out windows', (drops) => {
@@ -446,6 +767,7 @@ registerPairedTeardown('panel layouts and popped-out windows', (drops) => {
     cancelPendingSave(key);
     hydratedKeys.delete(key);
     customizedKeys.delete(key);
+    clearPendingDefaultTemplateRetry(key);
     usePanelWindowsStore.getState().disposeWorktreeAuxWindows(key);
     layouts.disposeLayout(key);
   }
@@ -682,7 +1004,11 @@ function scheduleSave(worktreeKey: string): void {
   if (isAuxPanelLayoutKey(worktreeKey)) {
     return;
   }
-  if (suspendedKeys.has(worktreeKey)) {
+  if (
+    suspendedKeys.has(worktreeKey) ||
+    (pendingDefaultTemplateRetries.has(worktreeKey) &&
+      !customizedKeys.has(worktreeKey))
+  ) {
     return;
   }
   cancelPendingSave(worktreeKey);
@@ -710,7 +1036,7 @@ export function schedulePanelLayoutSave(
   if (!hydratedKeys.has(worktreeKey)) {
     return;
   }
-  if (options.userInitiated !== false) customizedKeys.add(worktreeKey);
+  if (options.userInitiated !== false) markWorktreeCustomized(worktreeKey);
   scheduleSave(worktreeKey);
 }
 
@@ -949,6 +1275,7 @@ function handleLayoutsChanged(
     if (record === undefined) {
       hydratedKeys.delete(worktreeKey);
       customizedKeys.delete(worktreeKey);
+      clearPendingDefaultTemplateRetry(worktreeKey);
       failedSaves.delete(worktreeKey);
       layoutDimensions.delete(worktreeKey);
       inFlightSaves.delete(worktreeKey);
@@ -958,7 +1285,18 @@ function handleLayoutsChanged(
     }
     if (record !== previous[worktreeKey]) {
       const before = previous[worktreeKey];
-      if (
+      const expectedFallback = pendingDefaultTemplateRetries.get(worktreeKey);
+      const fallbackChanged =
+        expectedFallback !== undefined &&
+        expectedFallback !== null &&
+        !suspendedKeys.has(worktreeKey) &&
+        fallbackGridTopologySignature(
+          worktreeKey,
+          expectedFallback.baselinePanelIds,
+        ) !== expectedFallback.signature;
+      if (fallbackChanged) {
+        markWorktreeCustomized(worktreeKey);
+      } else if (
         before &&
         (record.revision !== before.revision ||
           groupContent(record) !== groupContent(before))
@@ -967,7 +1305,7 @@ function handleLayoutsChanged(
           !automaticSaveKeys.has(worktreeKey) &&
           !suspendedKeys.has(worktreeKey)
         )
-          customizedKeys.add(worktreeKey);
+          markWorktreeCustomized(worktreeKey);
       }
       keysToSave.add(worktreeKey);
     }
@@ -985,8 +1323,12 @@ function handleLayoutsChanged(
     }
     const ownerKey = getAuxPanelLayoutOwnerKey(layoutKey);
     if (ownerKey !== null && hydratedKeys.has(ownerKey)) {
-      if (!automaticSaveKeys.has(ownerKey) && !suspendedKeys.has(ownerKey))
-        customizedKeys.add(ownerKey);
+      if (
+        !suspendedKeys.has(ownerKey) &&
+        (!automaticSaveKeys.has(ownerKey) ||
+          pendingDefaultTemplateRetries.has(ownerKey))
+      )
+        markWorktreeCustomized(ownerKey);
       keysToSave.add(ownerKey);
     }
   }
@@ -1014,10 +1356,11 @@ function handleLayoutSizeRevisionsChanged(
       const grid = layouts[worktreeKey].grid;
       if (before?.width === grid.width && before.height === grid.height) {
         if (
-          !automaticSaveKeys.has(worktreeKey) &&
-          !suspendedKeys.has(worktreeKey)
+          !suspendedKeys.has(worktreeKey) &&
+          (!automaticSaveKeys.has(worktreeKey) ||
+            pendingDefaultTemplateRetries.has(worktreeKey))
         )
-          customizedKeys.add(worktreeKey);
+          markWorktreeCustomized(worktreeKey);
       }
       rememberLayoutDimensions(worktreeKey);
       keysToSave.add(worktreeKey);
@@ -1037,7 +1380,7 @@ function handleLayoutSizeRevisionsChanged(
     const ownerKey = getAuxPanelLayoutOwnerKey(layoutKey);
     if (ownerKey !== null && hydratedKeys.has(ownerKey)) {
       if (!automaticSaveKeys.has(ownerKey) && !suspendedKeys.has(ownerKey))
-        customizedKeys.add(ownerKey);
+        markWorktreeCustomized(ownerKey);
       keysToSave.add(ownerKey);
     }
   }
@@ -1069,41 +1412,417 @@ function installSaveSubscription(): void {
 }
 
 /**
- * Applies the saved per-surface default layout to a worktree that has no
- * persisted layout of its own, retargeting the chat host to the worktree's
- * active chat. Returns `false` when no valid default is saved for the key's
- * surface or it has no chat host — the caller then builds the hardcoded
- * default.
+ * Fetches and validates the saved per-surface default layout template.
+ * Propagates IPC/daemon read failures so destructive callers such as
+ * {@link resetLayoutToDefault} can abort before tearing down the live layout;
+ * returns `null` only when the read succeeds and confirms no usable template.
  */
-async function applySavedDefaultLayout(worktreeKey: string): Promise<boolean> {
-  let template: SerializablePanelLayoutFile | null = null;
-  try {
-    const response = await window.api.panelLayout.loadDefaultLayout({
-      surface: panelSurfaceForWorktreeKey(worktreeKey),
-    });
-    // A hand-edited default may carry a shape-invalid plan entry (e.g. a
-    // non-string `planId`), which the protocol validator below would reject
-    // as the WHOLE file. Sanitize plan-only raw entries first so one bad
-    // entry never discards the rest of the saved default.
-    const sanitized = sanitizeRawPlanPanelBindings(response.layout);
-    const migrated = migratePanelLayout(sanitized);
-    // A hand-edited default may also carry a shape-valid but semantically
-    // invalid or duplicate plan entry; prune those post-migration rather than
-    // discarding the whole saved default.
-    template =
-      migrated === null ? null : pruneInvalidBoundPanelEntries(migrated);
-  } catch {
-    template = null;
+async function loadSavedDefaultTemplate(
+  worktreeKey: string,
+): Promise<SerializablePanelLayoutFile | null> {
+  const response = await window.api.panelLayout.loadDefaultLayout({
+    surface: panelSurfaceForWorktreeKey(worktreeKey),
+  });
+  // A hand-edited default may carry a shape-invalid plan entry (e.g. a
+  // non-string `planId`), which the protocol validator below would reject
+  // as the WHOLE file. Sanitize plan-only raw entries first so one bad
+  // entry never discards the rest of the saved default.
+  const sanitized = sanitizeRawPlanPanelBindings(response.layout);
+  const migrated = migratePanelLayout(sanitized);
+  // A hand-edited default may also carry a shape-valid but semantically
+  // invalid or duplicate plan entry; prune those post-migration rather than
+  // discarding the whole saved default.
+  return migrated === null ? null : pruneInvalidBoundPanelEntries(migrated);
+}
+
+function collectSerializedLiveResourcePanels(
+  node: ISerializedPanelNode,
+  out: ISerializedPanelEntry[],
+): void {
+  if (node.type === 'leaf') {
+    for (const panel of node.panels) {
+      if (
+        (panel.kind === 'browser' &&
+          typeof panel.instance?.browserId === 'string' &&
+          panel.instance.browserId.length > 0) ||
+        (panel.kind === 'terminal' &&
+          typeof panel.instance?.terminalId === 'string' &&
+          panel.instance.terminalId.length > 0) ||
+        (panel.kind === 'file-diff' &&
+          typeof panel.instance?.fileTabId === 'string' &&
+          panel.instance.fileTabId.length > 0)
+      ) {
+        out.push(panel);
+      }
+    }
+    return;
   }
+  for (const child of node.children) {
+    collectSerializedLiveResourcePanels(child, out);
+  }
+}
+
+function collectTemplatePanelIdsAndBindings(
+  node: ISerializedPanelNode,
+  panelIds: Set<string>,
+  browserIds: Set<string>,
+  terminalIds: Set<string>,
+  fileTabIds: Set<string>,
+): void {
+  if (node.type === 'leaf') {
+    for (const panel of node.panels) {
+      panelIds.add(panel.panelId);
+      if (
+        panel.kind === 'browser' &&
+        typeof panel.instance?.browserId === 'string'
+      ) {
+        browserIds.add(panel.instance.browserId);
+      }
+      if (
+        panel.kind === 'terminal' &&
+        typeof panel.instance?.terminalId === 'string'
+      ) {
+        terminalIds.add(panel.instance.terminalId);
+      }
+      if (
+        panel.kind === 'file-diff' &&
+        typeof panel.instance?.fileTabId === 'string'
+      ) {
+        fileTabIds.add(panel.instance.fileTabId);
+      }
+    }
+    return;
+  }
+  for (const child of node.children) {
+    collectTemplatePanelIdsAndBindings(
+      child,
+      panelIds,
+      browserIds,
+      terminalIds,
+      fileTabIds,
+    );
+  }
+}
+
+function preserveLiveResourcePanelsInTemplate(
+  liveLayout: SerializablePanelLayoutFile | null,
+  retargeted: SerializablePanelLayoutFile,
+): SerializablePanelLayoutFile {
+  if (liveLayout === null) {
+    return retargeted;
+  }
+  const livePanels: ISerializedPanelEntry[] = [];
+  collectSerializedLiveResourcePanels(liveLayout.grid.root, livePanels);
+  if (livePanels.length === 0) {
+    return retargeted;
+  }
+  const existingPanelIds = new Set<string>();
+  const existingBrowserIds = new Set<string>();
+  const existingTerminalIds = new Set<string>();
+  const existingFileTabIds = new Set<string>();
+  collectTemplatePanelIdsAndBindings(
+    retargeted.grid.root,
+    existingPanelIds,
+    existingBrowserIds,
+    existingTerminalIds,
+    existingFileTabIds,
+  );
+  const missingPanels: ISerializedPanelEntry[] = [];
+  for (const panel of livePanels) {
+    if (panel.kind === 'browser') {
+      const browserId = panel.instance?.browserId;
+      if (typeof browserId !== 'string' || existingBrowserIds.has(browserId)) {
+        continue;
+      }
+      existingBrowserIds.add(browserId);
+    } else if (panel.kind === 'terminal') {
+      const terminalId = panel.instance?.terminalId;
+      if (
+        typeof terminalId !== 'string' ||
+        existingTerminalIds.has(terminalId)
+      ) {
+        continue;
+      }
+      existingTerminalIds.add(terminalId);
+    } else if (panel.kind === 'file-diff') {
+      const fileTabId = panel.instance?.fileTabId;
+      if (typeof fileTabId !== 'string' || existingFileTabIds.has(fileTabId)) {
+        continue;
+      }
+      existingFileTabIds.add(fileTabId);
+    }
+    let panelId = panel.panelId;
+    let suffix = 1;
+    while (existingPanelIds.has(panelId)) {
+      panelId = `${panel.panelId}-${suffix}`;
+      suffix += 1;
+    }
+    existingPanelIds.add(panelId);
+    missingPanels.push(
+      panelId === panel.panelId ? panel : { ...panel, panelId },
+    );
+  }
+  if (missingPanels.length === 0) {
+    return retargeted;
+  }
+  // Attach preserved live browser/terminal panels into the active leaf (or
+  // first leaf when activeGroupId is absent) so applying a recovered default
+  // template never omits an already-hydrated session and triggers destructive
+  // close sweeps.
+  let inserted = false;
+  const attachToLeaf = (
+    node: ISerializedPanelNode,
+    targetGroupId: string | null,
+  ): ISerializedPanelNode => {
+    if (node.type === 'leaf') {
+      if (
+        !inserted &&
+        (targetGroupId === null || node.groupId === targetGroupId)
+      ) {
+        inserted = true;
+        const panels = [...node.panels, ...missingPanels];
+        return {
+          ...node,
+          panels,
+          activePanelId: node.activePanelId ?? panels[0]?.panelId ?? null,
+        };
+      }
+      return node;
+    }
+    return {
+      ...node,
+      children: node.children.map((child) =>
+        attachToLeaf(child, targetGroupId),
+      ),
+    };
+  };
+  let nextRoot = attachToLeaf(retargeted.grid.root, retargeted.activeGroupId);
+  if (!inserted) {
+    nextRoot = attachToLeaf(retargeted.grid.root, null);
+  }
+  return {
+    ...retargeted,
+    grid: {
+      ...retargeted.grid,
+      root: nextRoot,
+    },
+  };
+}
+
+function applyLoadedDefaultTemplate(
+  worktreeKey: string,
+  template: SerializablePanelLayoutFile | null,
+  options: { readonly preserveLiveResources?: boolean } = {},
+): boolean {
   if (template === null) {
     return false;
   }
   const chatSeed = activeChatTabSeed(worktreeKey);
-  const file = retargetTemplateForWorktree(template, chatSeed);
-  if (file === null) {
+  const retargeted = retargetTemplateForWorktree(template, chatSeed);
+  if (retargeted === null) {
     return false;
   }
-  return usePanelLayoutStore.getState().restoreLayout(worktreeKey, file);
+  const store = usePanelLayoutStore.getState();
+  const file = options.preserveLiveResources
+    ? preserveLiveResourcePanelsInTemplate(
+        store.serializeLayout(worktreeKey),
+        retargeted,
+      )
+    : retargeted;
+  return store.restoreLayout(worktreeKey, file);
+}
+
+type FirstVisitDefaultTemplateResult =
+  | {
+      readonly status: 'ok';
+      readonly template: SerializablePanelLayoutFile | null;
+    }
+  | { readonly status: 'failed' };
+
+function isRetryableDefaultTemplateLoadError(error: unknown): boolean {
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.appErrors?.resolveOperationFailure === 'function'
+  ) {
+    const failure = resolveIpcOperationFailure(error);
+    return (
+      failure !== undefined &&
+      failure.retry.kind !== 'never' &&
+      (failure.status === 'unavailable' ||
+        failure.status === 'deadline_exceeded')
+    );
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return !(
+    message.includes('does not support panel layout storage') ||
+    message.includes('exceeds the supported') ||
+    message.includes('incompatible with the wire schema limits')
+  );
+}
+
+/**
+ * Fetches the saved per-surface default layout for non-destructive first-visit
+ * hydration, distinguishing a transient read failure from a confirmed absent or
+ * unusable template so untouched fallbacks retry after daemon recovery.
+ */
+async function loadSavedDefaultTemplateForFirstVisit(
+  worktreeKey: string,
+): Promise<FirstVisitDefaultTemplateResult> {
+  try {
+    return {
+      status: 'ok',
+      template: await loadSavedDefaultTemplate(worktreeKey),
+    };
+  } catch (error) {
+    if (!isRetryableDefaultTemplateLoadError(error)) {
+      return { status: 'ok', template: null };
+    }
+    return { status: 'failed' };
+  }
+}
+
+function ensureDefaultTemplateRetryListener(): void {
+  if (stopDefaultTemplateRetryListener !== null) return;
+  if (
+    typeof window === 'undefined' ||
+    typeof window.api?.backgroundService?.onStatusChanged !== 'function'
+  ) {
+    return;
+  }
+  stopDefaultTemplateRetryListener =
+    window.api.backgroundService.onStatusChanged((status) => {
+      if (status.state !== 'ok') return;
+      defaultTemplateRecoveryOkGeneration += 1;
+      for (const key of Array.from(pendingDefaultTemplateRetries.keys())) {
+        cancelDefaultTemplateRetryTimer(key);
+        defaultTemplateRetryAttempts.set(key, 0);
+        void retrySavedDefaultTemplate(key);
+      }
+    });
+}
+
+async function retrySavedDefaultTemplate(worktreeKey: string): Promise<void> {
+  if (
+    !pendingDefaultTemplateRetries.has(worktreeKey) ||
+    inFlightDefaultTemplateRetries.has(worktreeKey)
+  ) {
+    return;
+  }
+  cancelDefaultTemplateRetryTimer(worktreeKey);
+  if (
+    customizedKeys.has(worktreeKey) ||
+    suspendedKeys.has(worktreeKey) ||
+    usePanelLayoutStore.getState().layouts[worktreeKey] === undefined
+  ) {
+    clearPendingDefaultTemplateRetry(worktreeKey);
+    return;
+  }
+  if (getWorkspaceLayoutMode(worktreeKey) !== 'advanced') {
+    return;
+  }
+  inFlightDefaultTemplateRetries.add(worktreeKey);
+  const generation = panelHydrationGeneration(worktreeKey);
+  const okGenAtStart = defaultTemplateRecoveryOkGeneration;
+  let retryFailed = false;
+  let staleGeneration = false;
+  try {
+    const result = await loadSavedDefaultTemplateForFirstVisit(worktreeKey);
+    if (result.status === 'failed') {
+      retryFailed = true;
+      return;
+    }
+    if (!isPanelHydrationGenerationCurrent(worktreeKey, generation)) {
+      staleGeneration = true;
+      return;
+    }
+    if (
+      customizedKeys.has(worktreeKey) ||
+      suspendedKeys.has(worktreeKey) ||
+      getWorkspaceLayoutMode(worktreeKey) !== 'advanced' ||
+      usePanelLayoutStore.getState().layouts[worktreeKey] === undefined ||
+      result.template === null
+    ) {
+      clearPendingDefaultTemplateRetry(worktreeKey);
+      return;
+    }
+    // Re-confirm the worktree still has no persisted panel-layout.json before
+    // applying the recovered default template so autosave can never overwrite
+    // an existing custom worktree layout.
+    const persistedCheck = await readSavedWorktreeLayout(worktreeKey).then(
+      (response) => ({ ok: true as const, layout: response.layout }),
+      (error: unknown) => {
+        reportClientAppError(error);
+        return { ok: false as const };
+      },
+    );
+    if (!persistedCheck.ok) {
+      retryFailed = true;
+      return;
+    }
+    if (!isPanelHydrationGenerationCurrent(worktreeKey, generation)) {
+      staleGeneration = true;
+      return;
+    }
+    const expectedFallback = pendingDefaultTemplateRetries.get(worktreeKey);
+    clearPendingDefaultTemplateRetry(worktreeKey);
+    if (
+      persistedCheck.layout !== null ||
+      customizedKeys.has(worktreeKey) ||
+      suspendedKeys.has(worktreeKey) ||
+      getWorkspaceLayoutMode(worktreeKey) !== 'advanced' ||
+      usePanelLayoutStore.getState().layouts[worktreeKey] === undefined ||
+      expectedFallback === undefined ||
+      expectedFallback === null ||
+      fallbackGridTopologySignature(
+        worktreeKey,
+        expectedFallback.baselinePanelIds,
+      ) !== expectedFallback.signature
+    ) {
+      return;
+    }
+    // Suspend autosave while applying the recovered default template in memory
+    // (mirroring initial first-visit hydration before `hydratedKeys.add`), so
+    // automatic template recovery never schedules a `panel-layout.json` write
+    // that could overwrite an existing or concurrently written worktree layout.
+    suspendedKeys.add(worktreeKey);
+    try {
+      await withAutomaticLayoutChanges(worktreeKey, () => {
+        if (
+          applyLoadedDefaultTemplate(worktreeKey, result.template, {
+            preserveLiveResources: true,
+          })
+        ) {
+          closeRetiredActivityPanels(worktreeKey);
+          removeScopeUnavailablePanels(worktreeKey);
+          rememberLayoutDimensions(worktreeKey);
+        }
+        return Promise.resolve();
+      });
+    } finally {
+      suspendedKeys.delete(worktreeKey);
+    }
+  } finally {
+    inFlightDefaultTemplateRetries.delete(worktreeKey);
+    const pendingEntry = pendingDefaultTemplateRetries.get(worktreeKey);
+    if (
+      (retryFailed || staleGeneration) &&
+      pendingEntry !== undefined &&
+      pendingEntry !== null
+    ) {
+      if (
+        staleGeneration ||
+        defaultTemplateRecoveryOkGeneration !== okGenAtStart
+      ) {
+        defaultTemplateRetryAttempts.set(worktreeKey, 0);
+        void retrySavedDefaultTemplate(worktreeKey);
+      } else {
+        scheduleDefaultTemplateRetry(
+          worktreeKey,
+          !isPanelHydrationGenerationCurrent(worktreeKey, generation),
+        );
+      }
+    }
+  }
 }
 
 /**
@@ -1154,12 +1873,26 @@ export function ensureWorktreePanelLayout(worktreeKey: string): Promise<void> {
       firstVisit ? readBrowserStateAhead(worktreeKey) : null,
     ]);
     if (modeRead.status === 'rejected') throw modeRead.reason;
-    const mode = modeRead.value;
+    // Always consult the live mode store after async boundaries: if the initial
+    // mode read fell back to Advanced during an outage and background-service
+    // recovery committed Minimal before this first-visit layout was installed,
+    // hydration must adopt Minimal directly instead of restoring Advanced
+    // topology and popped-out windows under Minimal controls.
+    const resolveCurrentMode = (): 'minimal' | 'advanced' =>
+      useWorkspaceLayoutModeStore.getState().entries[worktreeKey]?.mode ??
+      modeRead.value;
+    let mode = resolveCurrentMode();
     if (!isPanelHydrationGenerationCurrent(worktreeKey, generation)) return;
-    if (
-      mode === 'minimal' &&
-      layoutScopeServesPanelKind(worktreeKey, 'terminal')
-    ) {
+    let terminalsHydratedForMinimal = false;
+    const ensureTerminalsHydratedIfMinimal = async (): Promise<boolean> => {
+      if (
+        mode !== 'minimal' ||
+        terminalsHydratedForMinimal ||
+        !layoutScopeServesPanelKind(worktreeKey, 'terminal')
+      ) {
+        return true;
+      }
+      terminalsHydratedForMinimal = true;
       const { projectId, worktreeId } = splitWorktreeKey(worktreeKey);
       // Hydration can reattach a cloud shell before any pane mounts; its
       // exit must still reach the store (CAN-6939).
@@ -1167,11 +1900,23 @@ export function ensureWorktreePanelLayout(worktreeKey: string): Promise<void> {
       await ensureTerminalWorktreeHydrated(projectId, worktreeId).catch(
         () => undefined,
       );
-      if (!isPanelHydrationGenerationCurrent(worktreeKey, generation)) return;
-    }
+      if (!isPanelHydrationGenerationCurrent(worktreeKey, generation)) {
+        return false;
+      }
+      mode = resolveCurrentMode();
+      return true;
+    };
+    if (!(await ensureTerminalsHydratedIfMinimal())) return;
     if (usePanelLayoutStore.getState().layouts[worktreeKey] !== undefined) {
       if (mode === 'minimal') {
         if (!repairMinimalLayoutOnRevisit(worktreeKey)) return;
+      } else if (
+        pendingDefaultTemplateRetries.has(worktreeKey) &&
+        !customizedKeys.has(worktreeKey) &&
+        !suspendedKeys.has(worktreeKey)
+      ) {
+        await retrySavedDefaultTemplate(worktreeKey);
+        if (!isPanelHydrationGenerationCurrent(worktreeKey, generation)) return;
       }
       hydratedKeys.add(worktreeKey);
       rememberLayoutDimensions(worktreeKey);
@@ -1179,6 +1924,7 @@ export function ensureWorktreePanelLayout(worktreeKey: string): Promise<void> {
       return;
     }
     let restored = false;
+    let savedWorktreeLayoutConfirmedAbsent = false;
     let poppedOutMergedBack = false;
     let browserMigration: Awaited<
       ReturnType<typeof prepareBrowserPanelMigration>
@@ -1190,6 +1936,7 @@ export function ensureWorktreePanelLayout(worktreeKey: string): Promise<void> {
       const response =
         savedLayoutRead.value ?? (await readSavedWorktreeLayout(worktreeKey));
       if (!isPanelHydrationGenerationCurrent(worktreeKey, generation)) return;
+      savedWorktreeLayoutConfirmedAbsent = response.layout === null;
       if (
         response.layout !== null &&
         (typeof response.layout !== 'object' ||
@@ -1206,6 +1953,9 @@ export function ensureWorktreePanelLayout(worktreeKey: string): Promise<void> {
         worktreeKey,
         response.layout,
       );
+      if (!isPanelHydrationGenerationCurrent(worktreeKey, generation)) return;
+      mode = resolveCurrentMode();
+      if (!(await ensureTerminalsHydratedIfMinimal())) return;
       // A shape-invalid raw plan entry (e.g. a non-string `planId`, an
       // over-length string, or a non-object `instance`) would otherwise make
       // the protocol validator below reject the WHOLE file. Sanitize
@@ -1222,6 +1972,8 @@ export function ensureWorktreePanelLayout(worktreeKey: string): Promise<void> {
         migrated = pruneInvalidBoundPanelEntries(migrated);
         if (mode === 'minimal') {
           migrated = minimalLayoutOnLoad(worktreeKey, migrated);
+        } else {
+          migrated = withoutActivityOnlyPopOuts(migrated);
         }
         restored = usePanelLayoutStore
           .getState()
@@ -1250,11 +2002,37 @@ export function ensureWorktreePanelLayout(worktreeKey: string): Promise<void> {
     } catch {
       restored = false;
     }
+    let okGenAtTemplateStart = defaultTemplateRecoveryOkGeneration;
     if (!restored) {
+      if (!isPanelHydrationGenerationCurrent(worktreeKey, generation)) return;
+      mode = resolveCurrentMode();
+      ensureDefaultTemplateRetryListener();
+      okGenAtTemplateStart = defaultTemplateRecoveryOkGeneration;
+      const savedDefaultResult: FirstVisitDefaultTemplateResult =
+        mode === 'advanced'
+          ? await loadSavedDefaultTemplateForFirstVisit(worktreeKey)
+          : { status: 'ok', template: null };
+      if (!isPanelHydrationGenerationCurrent(worktreeKey, generation)) return;
+      mode = resolveCurrentMode();
+      if (!(await ensureTerminalsHydratedIfMinimal())) return;
       const appliedSavedDefault =
-        mode === 'advanced' && (await applySavedDefaultLayout(worktreeKey));
+        mode === 'advanced' &&
+        savedDefaultResult.status === 'ok' &&
+        applyLoadedDefaultTemplate(worktreeKey, savedDefaultResult.template);
       if (!appliedSavedDefault) {
         ensureDefaultWorktreeLayout(worktreeKey);
+      }
+      if (
+        mode === 'advanced' &&
+        savedWorktreeLayoutConfirmedAbsent &&
+        savedDefaultResult.status === 'failed'
+      ) {
+        // Defer capturing the fallback layout baseline until retired Activity
+        // and scope-unavailable panels are stripped below.
+        pendingDefaultTemplateRetries.set(worktreeKey, null);
+        cancelPendingSave(worktreeKey);
+      } else {
+        clearPendingDefaultTemplateRetry(worktreeKey);
       }
       if (mode === 'minimal') {
         const current = usePanelLayoutStore
@@ -1277,7 +2055,24 @@ export function ensureWorktreePanelLayout(worktreeKey: string): Promise<void> {
         }
       }
     }
+    // Activity is the card in the chat: a layout an older build saved, or a
+    // saved default, drops its Activity panel.
+    closeRetiredActivityPanels(worktreeKey);
     removeScopeUnavailablePanels(worktreeKey);
+    if (pendingDefaultTemplateRetries.get(worktreeKey) === null) {
+      const baseline = captureFallbackLayoutBaseline(worktreeKey);
+      if (baseline !== null) {
+        pendingDefaultTemplateRetries.set(worktreeKey, baseline);
+        if (defaultTemplateRecoveryOkGeneration !== okGenAtTemplateStart) {
+          defaultTemplateRetryAttempts.set(worktreeKey, 0);
+          void retrySavedDefaultTemplate(worktreeKey);
+        } else {
+          scheduleDefaultTemplateRetry(worktreeKey, true);
+        }
+      } else {
+        clearPendingDefaultTemplateRetry(worktreeKey);
+      }
+    }
     hydratedKeys.add(worktreeKey);
     rememberLayoutDimensions(worktreeKey);
     // The layout is in memory from here on, and is what gets saved.
@@ -1442,18 +2237,60 @@ function collectFamilyResourceBindings(worktreeKey: string): {
   return { terminals, browsers };
 }
 
+function snapshotFamilyLayoutState(worktreeKey: string): string {
+  const { layouts, layoutSizeRevisions } = usePanelLayoutStore.getState();
+  const familyKeys = Object.keys(layouts)
+    .filter(
+      (key) =>
+        key === worktreeKey || getAuxPanelLayoutOwnerKey(key) === worktreeKey,
+    )
+    .sort();
+  return JSON.stringify(
+    familyKeys.map((key) => {
+      const record = layouts[key];
+      return [
+        key,
+        record?.revision ?? null,
+        layoutSizeRevisions[key] ?? null,
+        record ? groupContent(record) : null,
+      ];
+    }),
+  );
+}
+
 export async function resetLayoutToDefault(
   worktreeKey: string,
 ): Promise<boolean> {
   if (getWorkspaceLayoutMode(worktreeKey) === 'minimal') return false;
-  const store = usePanelLayoutStore.getState();
-  if (store.layouts[worktreeKey] === undefined) {
+  if (usePanelLayoutStore.getState().layouts[worktreeKey] === undefined) {
     return false;
   }
   // Suspended persistence (failed browser-state migration recovery) refuses
   // the reset outright: the rebuild would discard the recovery panel for the
   // session while `scheduleSave` silently skips suspended keys — reporting a
   // success that never reaches disk and returns undone on restart.
+  if (suspendedKeys.has(worktreeKey)) {
+    return false;
+  }
+  // Resolve the saved default template BEFORE tearing down the live layout or
+  // auxiliary windows. A transient daemon/IPC failure rejects here so the
+  // caller keeps the current layout and sessions intact and receives a
+  // retryable failure instead of overwriting the layout with the built-in
+  // default. Only a confirmed missing or unusable template falls back.
+  const generation = panelHydrationGeneration(worktreeKey);
+  const familyStateBefore = snapshotFamilyLayoutState(worktreeKey);
+  const savedDefaultTemplate = await loadSavedDefaultTemplate(worktreeKey);
+  if (
+    !isPanelHydrationGenerationCurrent(worktreeKey, generation) ||
+    snapshotFamilyLayoutState(worktreeKey) !== familyStateBefore
+  ) {
+    return false;
+  }
+  if (getWorkspaceLayoutMode(worktreeKey) === 'minimal') return false;
+  const store = usePanelLayoutStore.getState();
+  if (store.layouts[worktreeKey] === undefined) {
+    return false;
+  }
   if (suspendedKeys.has(worktreeKey)) {
     return false;
   }
@@ -1469,10 +2306,15 @@ export async function resetLayoutToDefault(
   usePanelWindowsStore.getState().disposeWorktreeAuxWindows(worktreeKey);
   store.disposeLayout(worktreeKey);
   hydratedKeys.delete(worktreeKey);
-  const appliedSavedDefault = await applySavedDefaultLayout(worktreeKey);
+  clearPendingDefaultTemplateRetry(worktreeKey);
+  const appliedSavedDefault = applyLoadedDefaultTemplate(
+    worktreeKey,
+    savedDefaultTemplate,
+  );
   if (!appliedSavedDefault) {
     ensureDefaultWorktreeLayout(worktreeKey);
   }
+  closeRetiredActivityPanels(worktreeKey);
   hydratedKeys.add(worktreeKey);
   // Terminal PTYs and browser sessions whose panels the rebuilt default does
   // not host would otherwise keep running with no UI to manage them.

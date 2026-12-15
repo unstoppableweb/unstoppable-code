@@ -1,4 +1,4 @@
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { ORCHESTRATOR_LABEL, orchestratorDisplayName } from '@canopy/protocol';
 import type { BotKind } from '@canopy/protocol/canopy-core';
 import {
   APP_ADVISOR_BOT_ID,
@@ -7,12 +7,13 @@ import {
   type BotId,
 } from '@canopy/protocol/chat-targets';
 import type { BotRow } from '@canopy/desktop-shared/lib/bot-discovery';
+import type { RemoteChatBotIdentity } from '@canopy/protocol/remote-control';
 import {
   admitBotEffect,
   type BotEffectAdmission,
 } from '../../bots/bot-effect-admission';
 import { readBotPrimary } from '../../bots/primary-chat';
-import { getBotRegistryStore } from '../../bots/registry-store';
+import { getBotRegistryStore } from '../../bots/store-runtime';
 import { isBotsExperimentEnabled } from '../../bots/visibility';
 import { logMainProcessWarn } from '../../lib/main-process-logging';
 import { DiscoveryError } from '../errors';
@@ -131,11 +132,52 @@ export async function requireBotWorkspaceReady(
 
 export function registeredBots(): readonly RegisteredBot[] {
   if (!isBotsExperimentEnabled()) return [advisor];
-  const customBots = getBotRegistryStore()
+  const records = getBotRegistryStore().snapshot();
+  const customBots = records.flatMap((record) => {
+    const bot = customBot(record);
+    return bot ? [bot] : [];
+  });
+  // CAN-10062: with Bots on, the Orchestrator lists under the person's name
+  // for it; it still answers to "Orchestrator" (botNamesFor).
+  const stored = records.find((record) => record.botId === APP_ADVISOR_BOT_ID);
+  return [
+    { ...advisor, name: orchestratorDisplayName(stored?.name) },
+    ...customBots,
+  ];
+}
+
+/**
+ * The Orchestrator's custom name as the registry last read it (CAN-10102),
+ * for a phone's hello: undefined with Bots off or without a custom name.
+ */
+export function orchestratorCustomName(): string | undefined {
+  const name = registeredBots().find(
+    (bot) => bot.botId === APP_ADVISOR_BOT_ID,
+  )?.name;
+  return name === undefined || name === ORCHESTRATOR_LABEL ? undefined : name;
+}
+
+/**
+ * A chat's Bot as the registry last read it, for a phone's `chat:get-state`
+ * (display only): undefined with Bots off or for an unknown, deleted or
+ * archived Bot. An image avatar goes out as the default glyph, never its
+ * bytes (`RemoteChatBotIdentity`).
+ */
+export function remoteChatBotIdentity(
+  botId: BotId,
+): RemoteChatBotIdentity | undefined {
+  if (!isBotsExperimentEnabled()) return undefined;
+  const bot = registeredBots().find((candidate) => candidate.botId === botId);
+  if (!bot) return undefined;
+  const glyph = getBotRegistryStore()
     .snapshot()
-    .flatMap((record) => {
-      const bot = customBot(record);
-      return bot ? [bot] : [];
-    });
-  return [advisor, ...customBots];
+    .find((record) => record.botId === botId)?.glyph;
+  return {
+    botId: bot.botId,
+    name: bot.name,
+    glyph:
+      glyph === undefined || glyph.kind === 'image'
+        ? { kind: 'default' }
+        : glyph,
+  };
 }

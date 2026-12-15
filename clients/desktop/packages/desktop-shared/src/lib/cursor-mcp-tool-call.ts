@@ -25,9 +25,9 @@ import {
 } from './app-advisor-tools';
 import {
   CANOPY_INJECTED_TOOL_REGISTRY,
-  CANOPY_INJECTED_TOOL_SURFACE_ALLOWLISTS,
   type CanopyInjectedToolKey,
 } from '@canopy/execution-engine/lib/canopy-injected-tools';
+import { CANOPY_INJECTED_TOOL_SURFACE_ALLOWLISTS } from '@canopy/execution-engine/lib/canopy-injected-tool-surfaces';
 
 export interface CursorMcpToolCall {
   server: string;

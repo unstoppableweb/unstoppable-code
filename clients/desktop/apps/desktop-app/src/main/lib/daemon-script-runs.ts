@@ -2,7 +2,10 @@ import type {
   ScriptRunTracking,
   StoppedScriptRun,
 } from '@canopy/core-runtime/node/script/execution';
-import type { WorkerScriptExecuteResult } from '@canopy/protocol/canopy-core';
+import type {
+  WorkerScriptExecuteResult,
+  WorkerScriptExecution,
+} from '@canopy/protocol/canopy-core';
 import type { ExternalScriptRuns } from './script-runner';
 
 export interface DaemonScriptRunEntry {
@@ -46,10 +49,28 @@ export class DaemonScriptRuns implements ExternalScriptRuns {
   private readonly entries = new Set<Entry>();
   private readonly listeners = new Set<() => void>();
   private readonly draining = new Map<string, number>();
+  /** A setup cancel's runs, fenced from sending while its sweep is under way (CAN-4737). */
+  private readonly drainingMatching = new Set<{
+    readonly worktree: string;
+    readonly admits: (tracking: ScriptRunTracking) => boolean;
+  }>();
 
   constructor(
     private readonly options: {
-      readonly sweep: (projectId: string, worktreeId: string) => Promise<void>;
+      /** Drains the script keys of the worktree's logged runs that `include` admits (by default, running ones this process does not run itself). */
+      readonly sweep: (
+        projectId: string,
+        worktreeId: string,
+        include?: (execution: WorkerScriptExecution) => boolean,
+      ) => Promise<void>;
+      /**
+       * The daemon's own setup cancel, run inside the setup cancel's fence
+       * before its sweep (CAN-4737); never rejects.
+       */
+      readonly cancelSetup?: (
+        projectId: string,
+        worktreeId: string,
+      ) => Promise<void>;
     },
   ) {}
 
@@ -68,9 +89,16 @@ export class DaemonScriptRuns implements ExternalScriptRuns {
     this.entries.add(entry);
     return {
       signal: entry.abort.signal,
-      fenced: (): boolean =>
-        entry.abort.signal.aborted ||
-        this.draining.has(worktreeKey(tracking.projectId, tracking.worktreeId)),
+      fenced: (): boolean => {
+        const worktree = worktreeKey(tracking.projectId, tracking.worktreeId);
+        return (
+          entry.abort.signal.aborted ||
+          this.draining.has(worktree) ||
+          Array.from(this.drainingMatching).some(
+            (fence) => fence.worktree === worktree && fence.admits(tracking),
+          )
+        );
+      },
       markStarted: (): void => {
         if (entry.started || !this.entries.has(entry)) return;
         entry.started = true;
@@ -117,15 +145,47 @@ export class DaemonScriptRuns implements ExternalScriptRuns {
     return stopped ?? null;
   }
 
-  drainMatching(
+  /**
+   * Also drains the keys of the matching rows the run log holds, settled or
+   * not, so a setup run an earlier Electron main sent, which its quit left
+   * running, is found even behind a later run of its key; a key with no live
+   * run drains nothing (CAN-4737). The confirmed drain goes first, as in
+   * drainWorktree: a mirror's plain stop could settle its row before the
+   * sweep reads it. Matching runs not started yet are aborted too, so their
+   * send is fenced, but only started runs are reported stopped.
+   */
+  async drainMatching(
     target: { projectId: string; worktreeId: string },
     shouldDrain: (tracking: ScriptRunTracking) => boolean,
   ): Promise<StoppedScriptRun[]> {
-    return this.stopEntries(
-      this.inWorktree(target.projectId, target.worktreeId).filter(
-        (entry) => entry.started && shouldDrain(entry.tracking),
-      ),
-    );
+    const { projectId, worktreeId } = target;
+    // A matching run not sent yet must not reach the daemon after the sweep
+    // read its run log: the route checks this fence right before the send.
+    const fence = {
+      worktree: worktreeKey(projectId, worktreeId),
+      admits: shouldDrain,
+    };
+    this.drainingMatching.add(fence);
+    try {
+      await this.options.cancelSetup?.(projectId, worktreeId);
+      await this.options.sweep(projectId, worktreeId, (execution) =>
+        shouldDrain({
+          projectId,
+          worktreeId,
+          scriptKey: execution.script.scriptKey,
+          runId: execution.executionId,
+          script: execution.script,
+          invocation: execution.invocation,
+        }),
+      );
+      const matching = this.inWorktree(projectId, worktreeId).filter((entry) =>
+        shouldDrain(entry.tracking),
+      );
+      const stopped = await this.stopEntries(matching);
+      return stopped.filter((_run, index) => matching[index]?.started === true);
+    } finally {
+      this.drainingMatching.delete(fence);
+    }
   }
 
   /**

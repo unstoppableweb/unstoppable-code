@@ -1,7 +1,10 @@
-import type {
-  CanopyInstructionDefinitionMap,
-  CanopyQueryDefinitionMap,
-  CanopyStreamDefinitionMap,
+import {
+  CANOPY_NOT_ADMITTED_CODE,
+  canopyErrorSchemaDeclaresCode,
+  type CanopyInstructionDefinition,
+  type CanopyInstructionDefinitionMap,
+  type CanopyQueryDefinitionMap,
+  type CanopyStreamDefinitionMap,
 } from '@canopy/protocol/canopy-core';
 import { paramsDeclareMeta } from '../runtime/request-metadata';
 import type { CanopyRuntimeProfile } from '../runtime/types';
@@ -19,6 +22,11 @@ export interface RuntimeOperation {
   owner: string;
   /** The params schema declares `_meta`, so a framed host keeps it in params. */
   declaresMeta: boolean;
+  /**
+   * The error schema declares `core.runtime.notAdmitted`, so a refusal
+   * before admission carries it.
+   */
+  declaresNotAdmitted: boolean;
 }
 
 export interface OperationRegistryOptions {
@@ -64,7 +72,14 @@ export function createOperationRegistry(
   const groups: readonly [
     RuntimeOperation['kind'],
     Readonly<
-      Record<string, { plane: RuntimeOperation['plane']; params: unknown }>
+      Record<
+        string,
+        {
+          plane: RuntimeOperation['plane'];
+          params: unknown;
+          error: CanopyInstructionDefinition['error'];
+        }
+      >
     >,
   ][] = [
     ['query', definitions.queries],
@@ -96,6 +111,10 @@ export function createOperationRegistry(
           plane: definition.plane,
           owner,
           declaresMeta: paramsDeclareMeta(definition.params),
+          declaresNotAdmitted: canopyErrorSchemaDeclaresCode(
+            definition.error,
+            CANOPY_NOT_ADMITTED_CODE,
+          ),
         }),
       );
     }

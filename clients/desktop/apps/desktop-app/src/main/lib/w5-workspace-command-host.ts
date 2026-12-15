@@ -8,7 +8,7 @@ import type {
   W5WorkspaceManifestEditor,
   W5WorkspaceManifestView,
 } from '@canopy/core-runtime/node/w5/workspace-metadata/ports';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { w5DaemonReceiptCaller } from '@canopy/core-runtime/node/w5/workspace-metadata/receipt-caller';
 import type { WorkspaceConfigFile } from '@canopy/desktop-shared/types';
 import { w5RecordReadPaths } from './paths';
@@ -135,6 +135,23 @@ const MANIFEST_CHANGE_FIELDS: {
   },
   repos: (config, change) => {
     if (change.repos) config.repos = change.repos;
+  },
+  // Retention (CAN-9912): only the daemon's retention decision names these.
+  archiveRetentionDays: (config, change) => {
+    config.archiveRetentionDays = change.archiveRetentionDays;
+  },
+  autoArchiveDays: (config, change) => {
+    config.autoArchiveDays = change.autoArchiveDays;
+  },
+  autoArchiveDeleteBranch: (config, change) => {
+    config.autoArchiveDeleteBranch = change.autoArchiveDeleteBranch;
+  },
+  // Cowork settings (CAN-9912): only the daemon's Cowork decision names these.
+  cowork: (config, change) => {
+    config.cowork = change.cowork;
+  },
+  defaultPluginSelections: (config, change) => {
+    config.defaultPluginSelections = change.defaultPluginSelections;
   },
 };
 

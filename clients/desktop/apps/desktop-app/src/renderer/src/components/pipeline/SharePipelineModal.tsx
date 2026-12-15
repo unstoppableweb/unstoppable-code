@@ -42,8 +42,12 @@ import {
   resolveSharedPipelineUrl,
 } from '@/lib/share-links';
 import {
+  currentShareLink,
+  useOpenedShareLink,
   missingRemoteShareCanBeRecreated,
   readSharedResourceErrorStatus,
+  writtenShareLinkOf,
+  type WrittenShareLink,
 } from '@/lib/sharedResourceErrors';
 import { canManagePublicLink } from '@/components/shared/share/canManagePublicLink';
 import { unpublishedWhenDifferent } from '@/lib/sharing/unpublished-changes';
@@ -99,6 +103,10 @@ export function SharePipelineModal({
   );
   const [remoteLink, setRemoteLink] = useState<ShareDialogLink | null>(null);
   const pendingShared = useRef<{ detail: SharedPipelineDetail } | null>(null);
+  // The last share this dialog wrote (CAN-10116); `localPipelineInfo.remote`
+  // keeps the link the dialog opened with.
+  const writtenLink = useRef<WrittenShareLink | null>(null);
+  const openedLink = useOpenedShareLink(localPipelineInfo.remote);
   // The hash of the bytes the last analysis read, which a share sends as is;
   // the cloud's contentHash hashes the same bytes (CAN-8242).
   const [analyzedContentHash, setAnalyzedContentHash] = useState<string | null>(
@@ -162,12 +170,17 @@ export function SharePipelineModal({
       setRemoteDetail(null);
       assertCurrent?.();
       setRemoteLink(null);
-      if (!localPipelineInfo.remote?.remoteId) {
+      const link = currentShareLink(
+        writtenLink.current,
+        localPipelineInfo.id,
+        openedLink,
+      );
+      if (!link?.remoteId) {
         return { status: 'ready' } as const;
       }
       try {
         const result = await window.pipelines.getShared({
-          remoteId: localPipelineInfo.remote.remoteId,
+          remoteId: link.remoteId,
         });
         if (result.success && result.data) {
           assertCurrent?.();
@@ -180,16 +193,14 @@ export function SharePipelineModal({
           return { status: 'ready' } as const;
         }
         return readSharedResourceErrorStatus(result.error) === 404 &&
-          (await missingRemoteShareCanBeRecreated(
-            localPipelineInfo.remote.accountId,
-          ))
+          (await missingRemoteShareCanBeRecreated(link.accountId))
           ? ({ status: 'ready' } as const)
           : existingShareLoadFailure('workflow', result.error);
       } catch (error: unknown) {
         return existingShareLoadFailure('workflow', error);
       }
     },
-    [localPipelineInfo.remote?.accountId, localPipelineInfo.remote?.remoteId],
+    [localPipelineInfo.id, openedLink],
   );
 
   const packagePort = useMemo(
@@ -228,6 +239,8 @@ export function SharePipelineModal({
       },
       // Even a pipeline without dependencies uses the packaged share path.
       hasContent: () => true,
+      // Main deletes the analysis a share used (CAN-10122).
+      singleUseAnalyses: true,
       cancel: async (analysisId): Promise<void> => {
         await window.pipelines.cancelPackageAnalysis({ analysisId });
       },
@@ -312,6 +325,11 @@ export function SharePipelineModal({
         ...shareOwnerFields(input, remoteDetail),
       };
 
+      const link = currentShareLink(
+        writtenLink.current,
+        localPipelineInfo.id,
+        openedLink,
+      );
       const runWrite = async (
         update: boolean,
       ): Promise<IPCResult<SharedPipelineDetail>> => {
@@ -323,12 +341,11 @@ export function SharePipelineModal({
           selectedOptionalResourceIds: [
             ...selection.selectedOptionalResourceIds,
           ],
-          ...(update && localPipelineInfo.remote
+          ...(update && link
             ? {
-                remoteId: localPipelineInfo.remote.remoteId,
+                remoteId: link.remoteId,
                 expectedContentHash:
-                  remoteDetail?.contentHash ??
-                  localPipelineInfo.remote.contentHash,
+                  remoteDetail?.contentHash ?? link.contentHash,
                 ...(revokePublicShare ? { revokePublicShare } : {}),
               }
             : {}),
@@ -336,17 +353,15 @@ export function SharePipelineModal({
       };
 
       let result: IPCResult<SharedPipelineDetail>;
-      result = await runWrite(localPipelineInfo.remote !== undefined);
-      if (!result.success && localPipelineInfo.remote) {
+      result = await runWrite(link !== undefined);
+      if (!result.success && link) {
         const status =
           result.failure?.httpStatus ??
           readSharedResourceErrorStatus(result.error);
         if (status === 409) throw new ShareConflictError();
         if (
           status === 404 &&
-          (await missingRemoteShareCanBeRecreated(
-            localPipelineInfo.remote.accountId,
-          ))
+          (await missingRemoteShareCanBeRecreated(link.accountId))
         )
           result = await runWrite(false);
       }
@@ -359,6 +374,14 @@ export function SharePipelineModal({
       }
 
       let detail = result.data;
+      // Main links the pipeline it can to the share it wrote, naming the
+      // share's creator, before it replies. A bundled pipeline has no link in
+      // main, so only this dialog remembers it.
+      writtenLink.current = writtenShareLinkOf(
+        localPipelineInfo.id,
+        detail,
+        detail.createdBy.id,
+      );
       input.assertAllowed?.();
       let shareUrl: string | undefined;
       let publicLinkFailed = false;
@@ -405,6 +428,7 @@ export function SharePipelineModal({
     },
     [
       localPipelineInfo,
+      openedLink,
       projectSourceUnavailable,
       rawPipeline,
       remoteDetail,

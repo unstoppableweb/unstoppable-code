@@ -6,14 +6,14 @@ import {
   createFileIndexingMatchPolicy,
   hostPlatformOperatingSystem,
 } from '@canopy/core-platform';
+import { createDirectoryReadPreferenceSource } from '@canopy/core-runtime/node/filesystem/directory-read-preferences';
 import {
-  createDirectoryReadPreferenceSource,
   createReadOnlyDirectoryInputs,
   type GitIgnoreCheckRequest,
   type GitIgnoredListingRequest,
   type GitIgnoreHostPort,
   type ReadOnlyDirectoryInputs,
-} from '@canopy/core-runtime/node';
+} from '@canopy/core-runtime/node/filesystem/read-only-directory-inputs';
 import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import {
   createRecordedWorkerGitHosts,

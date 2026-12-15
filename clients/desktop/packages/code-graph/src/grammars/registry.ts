@@ -1,4 +1,9 @@
 import { CANOPY_TS_SUPPLEMENTAL_QUERY } from '../extract/supplemental-queries';
+import {
+  CODE_GRAPH_BUILTIN_GRAMMAR_WASM,
+  CODE_GRAPH_BUILTIN_TAGS_QUERIES,
+  CODE_GRAPH_MARKDOWN_GRAMMARS,
+} from './builtin-assets';
 
 export interface CodeGraphGrammarDefinition {
   id: string;
@@ -12,37 +17,37 @@ export interface CodeGraphGrammarDefinition {
 // @reference.call and no arrow-function definitions; the JS tags query
 // compiles against the TS grammars and must come first.
 const TS_TAGS_FILES: readonly string[] = [
-  'queries/javascript.tags.scm',
-  'queries/typescript.tags.scm',
+  CODE_GRAPH_BUILTIN_TAGS_QUERIES.javascript,
+  CODE_GRAPH_BUILTIN_TAGS_QUERIES.typescript,
 ];
 
 export const CODE_GRAPH_GRAMMARS: readonly CodeGraphGrammarDefinition[] = [
   {
     id: 'swift',
     extensions: ['.swift'],
-    wasmFile: 'grammars/tree-sitter-swift.wasm',
-    tagsFiles: ['queries/swift.tags.scm'],
+    wasmFile: CODE_GRAPH_BUILTIN_GRAMMAR_WASM.swift,
+    tagsFiles: [CODE_GRAPH_BUILTIN_TAGS_QUERIES.swift],
     inlineQuerySuffix: '',
   },
   {
     id: 'typescript',
     extensions: ['.ts', '.mts', '.cts'],
-    wasmFile: 'grammars/tree-sitter-typescript.wasm',
+    wasmFile: CODE_GRAPH_BUILTIN_GRAMMAR_WASM.typescript,
     tagsFiles: TS_TAGS_FILES,
     inlineQuerySuffix: CANOPY_TS_SUPPLEMENTAL_QUERY,
   },
   {
     id: 'tsx',
     extensions: ['.tsx'],
-    wasmFile: 'grammars/tree-sitter-tsx.wasm',
+    wasmFile: CODE_GRAPH_BUILTIN_GRAMMAR_WASM.tsx,
     tagsFiles: TS_TAGS_FILES,
     inlineQuerySuffix: CANOPY_TS_SUPPLEMENTAL_QUERY,
   },
   {
     id: 'javascript',
     extensions: ['.js', '.jsx', '.mjs', '.cjs'],
-    wasmFile: 'grammars/tree-sitter-javascript.wasm',
-    tagsFiles: ['queries/javascript.tags.scm'],
+    wasmFile: CODE_GRAPH_BUILTIN_GRAMMAR_WASM.javascript,
+    tagsFiles: [CODE_GRAPH_BUILTIN_TAGS_QUERIES.javascript],
     inlineQuerySuffix: '',
   },
 ];
@@ -57,10 +62,7 @@ export const CODE_GRAPH_SOURCE_EXTENSIONS: readonly string[] =
 // separate, explicitly-shaped constant instead of overloading the tags-scm
 // registry with an entry whose `tagsFiles`/`inlineQuerySuffix` fields would be
 // meaningless.
-export const CODE_GRAPH_MARKDOWN_GRAMMARS = {
-  block: 'grammars/tree-sitter-markdown.wasm',
-  inline: 'grammars/tree-sitter-markdown-inline.wasm',
-} as const;
+export { CODE_GRAPH_MARKDOWN_GRAMMARS };
 
 export function grammarForPath(
   relativePath: string,

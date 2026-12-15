@@ -1,12 +1,53 @@
+import { subscribeDaemonSessionEvents } from './daemon-agent-session-events';
+import { randomUUID } from 'node:crypto';
+import type { CanopyClientStreamHandle } from '@canopy/core-client';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import type { PlatformOperatingSystem } from '@canopy/core-runtime';
+import {
+  isWorkerAgentHostWithdrawal,
+  workerAgentHelperRouteUnavailableReason,
+  type WorkerAgentHostRequest,
+  type WorkerAgentHostRequestsItem,
+  type WorkerAgentHelperRouteLease,
+  type WorkerAgentHostResult,
+} from '@canopy/protocol/canopy-core';
+import type { HelperRouteLease } from '@canopy/core-runtime/node/agent/helpers';
+import { isAgentDaemonHostingRequired } from '@canopy/core-runtime/node/agent/hosting';
+import { getModelSource } from '@canopy/desktop-shared/types';
+import type {
+  AiCreditsRoutingOverride,
+  ResolveAiCreditsRoutingOverrideOptions,
+} from '../agents/ai-credits-routing';
+import { createDesktopStructuredHelperPorts } from '../helper-runs/structured-helper-ports';
+import type { WakeLockService } from '../power/wake-lock-service';
+
 import { setTimeout as sleep } from 'node:timers/promises';
 import { app } from 'electron';
 import { CanopyClientError, type CanopyClient } from '@canopy/core-client';
 import { probeCanopyDaemon } from '@canopy/core-client/node';
 import type { OperationLedgerTransport } from '@canopy/core-runtime/node/operations';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
+  BOT_APPROVAL_INSTRUCTION_DEFINITIONS,
+  BOT_APPROVAL_QUERY_DEFINITIONS,
+  BOT_GRANTS,
+  BOT_INSTRUCTION_DEFINITIONS,
+  BOT_LEGACY_MIGRATION_INSTRUCTION_DEFINITIONS,
+  BOT_LEGACY_MIGRATION_QUERY_DEFINITIONS,
+  BOT_PRIMARY_INSTRUCTION_DEFINITIONS,
+  BOT_QUERY_DEFINITIONS,
+  BOT_STREAM_DEFINITIONS,
   CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS,
+  CORE_MANAGED_DELEGATION_HOST_INSTRUCTION_DEFINITIONS,
+  CORE_MANAGED_DELEGATION_HOST_STREAM_DEFINITIONS,
+  CORE_MEMORY_INSTRUCTION_DEFINITIONS,
+  MANAGED_DELEGATION_GRANTS,
+  MEMORY_GRANTS,
+  CORE_REPO_SHADOW_PIN_INSTRUCTION_DEFINITIONS,
+  REPO_SHADOW_PIN_GRANTS,
   CORE_MUTATION_FENCE_INSTRUCTION_DEFINITIONS,
   CORE_MUTATION_FENCE_STREAM_DEFINITIONS,
+  CORE_PIPELINE_QUEUE_INSTRUCTION_DEFINITIONS,
   CORE_OPERATION_LEDGER_INSTRUCTION_DEFINITIONS,
   CORE_OPERATION_LEDGER_QUERY_DEFINITIONS,
   CORE_OPERATION_LEDGER_STREAM_DEFINITIONS,
@@ -16,6 +57,11 @@ import {
   MUTATION_FENCE_GRANTS,
   OPERATION_LEDGER_GRANTS,
   PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
+  SESSION_EVENTS_OWNER,
+  WORKER_AGENT_GRANTS,
+  WORKER_AGENT_HOST_REQUEST_INSTRUCTION_DEFINITIONS,
+  WORKER_AGENT_HOST_REQUEST_STREAM_DEFINITIONS,
+  WORKER_AGENT_SESSION_EVENT_STREAM_DEFINITIONS,
   WORKER_PIPELINE_GRANTS,
   WORKER_PIPELINE_INSTRUCTION_DEFINITIONS,
   WORKER_PIPELINE_STREAM_DEFINITIONS,
@@ -27,9 +73,11 @@ import {
 import {
   createElectronDaemonConnectionService,
   type ElectronDaemonConnectionService,
+  type ElectronDaemonGetOptions,
   type ElectronDaemonSession,
 } from './electron-daemon-connection';
 import { DAEMON_PIPELINE_OWNER_CLIENT_INSTANCE_ID } from './daemon-owner-identity';
+import { getElectronDaemonHealth } from './electron-daemon-health';
 
 /*
  * Electron main's daemon owner session (CAN-5771, CAN-5095): a leased
@@ -51,15 +99,39 @@ export const ELECTRON_DAEMON_OWNER_DEFINITIONS = {
     // Only over the owner connection (CAN-6986 L3): the ledger's internal
     // reads and writes, where the daemon holds it, until E1 (CAN-4729).
     ...CORE_OPERATION_LEDGER_QUERY_DEFINITIONS,
+    // CAN-9910: Bot home settings, proposal, and legacy migration reads over the proven owner connection.
+    'core.bots.settings.get': BOT_QUERY_DEFINITIONS['core.bots.settings.get'],
+    'core.bots.proposals.get': BOT_QUERY_DEFINITIONS['core.bots.proposals.get'],
+    // CAN-9910 B4b: a shared Bot copy's update check and Review, read
+    // through main.
+    'core.bots.sharedUpdates.check':
+      BOT_QUERY_DEFINITIONS['core.bots.sharedUpdates.check'],
+    'core.bots.sharedUpdates.review':
+      BOT_QUERY_DEFINITIONS['core.bots.sharedUpdates.review'],
+    'core.bots.legacyMigration.get':
+      BOT_LEGACY_MIGRATION_QUERY_DEFINITIONS['core.bots.legacyMigration.get'],
+    'core.bots.legacyMigration.list':
+      BOT_LEGACY_MIGRATION_QUERY_DEFINITIONS['core.bots.legacyMigration.list'],
+    // CAN-10157: Bot-mode approvals, owner only (the daemon serves them).
+    ...BOT_APPROVAL_QUERY_DEFINITIONS,
   },
   instructions: {
     ...CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
     ...CORE_MUTATION_FENCE_INSTRUCTION_DEFINITIONS,
+    ...CORE_PIPELINE_QUEUE_INSTRUCTION_DEFINITIONS,
     ...CORE_OPERATION_LEDGER_INSTRUCTION_DEFINITIONS,
+    'worker.pipeline.recovery.sweep':
+      WORKER_PIPELINE_INSTRUCTION_DEFINITIONS['worker.pipeline.recovery.sweep'],
+    'worker.pipeline.recovery.checkpoint':
+      WORKER_PIPELINE_INSTRUCTION_DEFINITIONS[
+        'worker.pipeline.recovery.checkpoint'
+      ],
     'worker.pipeline.hostRequest.respond':
       WORKER_PIPELINE_INSTRUCTION_DEFINITIONS[
         'worker.pipeline.hostRequest.respond'
       ],
+    // CAN-9909 B1: the agent worker's helper requests, owner only.
+    ...WORKER_AGENT_HOST_REQUEST_INSTRUCTION_DEFINITIONS,
     // Only over the owner connection (CAN-7523): the daemon serves the
     // import to its proven owner alone, until E1 (CAN-4729).
     'core.pipeline.definition.import':
@@ -77,12 +149,64 @@ export const ELECTRON_DAEMON_OWNER_DEFINITIONS = {
       CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS[
         'core.config.loadError.acknowledge'
       ],
+    // CAN-9909: proven owner settles daemon managed delegation control host requests.
+    ...CORE_MANAGED_DELEGATION_HOST_INSTRUCTION_DEFINITIONS,
+    // CAN-9910: Bot registry, settings, monitor, and proposal mutations over the proven owner connection.
+    'core.bots.create': BOT_INSTRUCTION_DEFINITIONS['core.bots.create'],
+    'core.bots.update': BOT_INSTRUCTION_DEFINITIONS['core.bots.update'],
+    'core.bots.pins.set': BOT_INSTRUCTION_DEFINITIONS['core.bots.pins.set'],
+    // CAN-9910: the Bot Primary write, owner only; main never writes the registry.
+    'core.bots.primary.set':
+      BOT_PRIMARY_INSTRUCTION_DEFINITIONS['core.bots.primary.set'],
+    'core.bots.settings.save':
+      BOT_INSTRUCTION_DEFINITIONS['core.bots.settings.save'],
+    'core.bots.monitors.start':
+      BOT_INSTRUCTION_DEFINITIONS['core.bots.monitors.start'],
+    'core.bots.monitors.notify':
+      BOT_INSTRUCTION_DEFINITIONS['core.bots.monitors.notify'],
+    'core.bots.proposals.create':
+      BOT_INSTRUCTION_DEFINITIONS['core.bots.proposals.create'],
+    'core.bots.proposals.answer':
+      BOT_INSTRUCTION_DEFINITIONS['core.bots.proposals.answer'],
+    // CAN-9910 B3b: archive, unarchive and delete over the proven owner
+    // connection, which settles their `owner.bots.archive.*` and
+    // `owner.bots.delete.*` callbacks.
+    'core.bots.archive': BOT_INSTRUCTION_DEFINITIONS['core.bots.archive'],
+    'core.bots.unarchive': BOT_INSTRUCTION_DEFINITIONS['core.bots.unarchive'],
+    'core.bots.delete': BOT_INSTRUCTION_DEFINITIONS['core.bots.delete'],
+    'core.bots.legacyMigration.run':
+      BOT_LEGACY_MIGRATION_INSTRUCTION_DEFINITIONS[
+        'core.bots.legacyMigration.run'
+      ],
+    ...BOT_APPROVAL_INSTRUCTION_DEFINITIONS,
+    // CAN-9910 B4a: Not now on a shared Bot's update.
+    'core.bots.sharedUpdates.dismiss':
+      BOT_INSTRUCTION_DEFINITIONS['core.bots.sharedUpdates.dismiss'],
+    // CAN-9910: Bot sharing, owner only (the daemon is its one writer).
+    'core.bots.share.state':
+      BOT_INSTRUCTION_DEFINITIONS['core.bots.share.state'],
+    'core.bots.share.publish':
+      BOT_INSTRUCTION_DEFINITIONS['core.bots.share.publish'],
+    'core.bots.share.stop': BOT_INSTRUCTION_DEFINITIONS['core.bots.share.stop'],
+    'core.bots.share.deletion':
+      BOT_INSTRUCTION_DEFINITIONS['core.bots.share.deletion'],
+    // CAN-9910 M2c: chat transcript learning over the proven owner connection.
+    'core.memory.chats.learn':
+      CORE_MEMORY_INSTRUCTION_DEFINITIONS['core.memory.chats.learn'],
+    // CAN-9912: repository shadow pins for Code Graph builds, owner only.
+    ...CORE_REPO_SHADOW_PIN_INSTRUCTION_DEFINITIONS,
   },
   streams: {
     'worker.pipeline.hostRequests':
       WORKER_PIPELINE_STREAM_DEFINITIONS['worker.pipeline.hostRequests'],
+    ...CORE_MANAGED_DELEGATION_HOST_STREAM_DEFINITIONS,
+    ...WORKER_AGENT_HOST_REQUEST_STREAM_DEFINITIONS,
+    // Owner connection only. Never include these in window/peer definitions.
+    ...WORKER_AGENT_SESSION_EVENT_STREAM_DEFINITIONS,
     ...CORE_MUTATION_FENCE_STREAM_DEFINITIONS,
     ...CORE_OPERATION_LEDGER_STREAM_DEFINITIONS,
+    // CAN-9910: Bot change notifications streamed from core-daemon.
+    'core.bots.events': BOT_STREAM_DEFINITIONS['core.bots.events'],
   },
 };
 type D = typeof ELECTRON_DAEMON_OWNER_DEFINITIONS;
@@ -93,6 +217,12 @@ export type ElectronDaemonOwnerClient = CanopyClient<
 >;
 
 const ownerUnavailableErrors = new WeakSet<object>();
+const unsupportedClaims = new WeakSet<CanopyClientError>();
+
+/** Only a live peer's missing takeover operation, never a rejected claim. */
+export function isDaemonOwnerClaimUnsupported(error: unknown): boolean {
+  return error instanceof CanopyClientError && unsupportedClaims.has(error);
+}
 
 function ownerUnavailable(): CanopyClientError {
   const error = new CanopyClientError({
@@ -102,6 +232,23 @@ function ownerUnavailable(): CanopyClientError {
   });
   ownerUnavailableErrors.add(error);
   return error;
+}
+
+/**
+ * CAN-6997: a refusal that holds until something outside this app changes:
+ * the daemon refused this app's owner proof. Claim refusals stay retryable:
+ * `peerRefused` also answers a claimant whose peer could not be read, and
+ * `invalidState` a claimant whose process state was unknown or a daemon that
+ * is shutting down (owner-handover.ts), so neither is conclusive. Another
+ * owner still running, a quit in progress and transport failures are not
+ * final either.
+ */
+export function isDaemonOwnerRefusedForGood(error: unknown): boolean {
+  return (
+    isDaemonOwnerUnavailable(error) &&
+    error instanceof CanopyClientError &&
+    error.payload.kind === 'unauthenticated'
+  );
 }
 
 /** Whether `error` means this app may not be the running daemon's owner. */
@@ -174,13 +321,25 @@ async function claimOwnership(
   if (found.kind !== 'live') throw ownerUnavailable();
   const client = found.value;
   try {
-    if (!client.manifest.has('operations', 'core.runtime.claimOwner'))
-      throw ownerUnavailable();
+    if (!client.manifest.has('operations', 'core.runtime.claimOwner')) {
+      const error = ownerUnavailable();
+      if (!client.signal?.aborted && !signal.aborted && !quitting)
+        unsupportedClaims.add(error);
+      throw error;
+    }
     const attempts = claimExhausted ? 1 : OWNER_CLAIM_RETRY.attempts;
     const deadline = Date.now() + OWNER_CLAIM_RETRY.budgetMs;
     for (let attempt = 1; ; attempt += 1) {
+      // A quit makes no claim, even one a takeover already scheduled; nor
+      // does W5 recovery, which aborts the attach signal.
+      if (isDaemonOwnerQuitting()) throw ownerUnavailable();
+      signal.throwIfAborted();
       try {
         await claim(signal, async (secret) => {
+          // A quit or recovery that began while the claim read its
+          // descriptor sends none.
+          if (isDaemonOwnerQuitting()) throw ownerUnavailable();
+          signal.throwIfAborted();
           await client.instruction('core.runtime.claimOwner', { secret });
         });
         claimExhausted = false;
@@ -214,6 +373,38 @@ async function claimOwnership(
   if (!(await trusted.owner.isSpawnedDaemon(signal))) throw ownerUnavailable();
 }
 
+/**
+ * CAN-6986, the quit hang: once a quit begins, a ledger call must not wait
+ * on a takeover, so the owner session only attaches to a daemon this app
+ * spawned. Hooks run once, when the quit begins.
+ */
+let quitting = false;
+const quitHooks: (() => void)[] = [];
+
+/** Whether the quit has begun; once true, no reconnect or claim may start. */
+export function isDaemonOwnerQuitting(): boolean {
+  return quitting;
+}
+
+/** Runs `hook` once, when the quit begins, or now if it has begun. */
+export function onDaemonOwnerQuit(hook: () => void): void {
+  if (quitting) hook();
+  else quitHooks.push(hook);
+}
+
+/** Begins the quit for the owner session and every hook. */
+export function beginDaemonOwnerQuit(): void {
+  if (quitting) return;
+  quitting = true;
+  for (const hook of quitHooks.splice(0)) {
+    try {
+      hook();
+    } catch {
+      // A hook must never stop the quit.
+    }
+  }
+}
+
 let service:
   | ElectronDaemonConnectionService<ElectronDaemonOwnerClient>
   | undefined;
@@ -227,7 +418,10 @@ function ownerService(): ElectronDaemonConnectionService<ElectronDaemonOwnerClie
     enabled: !disposed,
     authorityId: async () => (await getElectronDaemonHost()).authorityId,
     // An owner failure is no background-service warning, so the session
-    // reports no reachability and rides no shared observers.
+    // reports no reachability and rides no shared observers. W5 recovery
+    // still fences it like every main daemon session (CAN-9912).
+    hold: () => getElectronDaemonHealth().getHold(),
+    recovery: getElectronDaemonHealth().recovery,
     lease: {
       label: 'Workflow host steps',
       interactive: false,
@@ -235,8 +429,11 @@ function ownerService(): ElectronDaemonConnectionService<ElectronDaemonOwnerClie
     },
     attach: async (signal): Promise<ElectronDaemonOwnerClient> => {
       const trusted = await getElectronDaemonHost();
-      if (!(await trusted.owner.isSpawnedDaemon(signal)))
+      if (!(await trusted.owner.isSpawnedDaemon(signal))) {
+        // A takeover can wait 30 s; a quit makes no ledger call wait on it.
+        if (quitting) throw ownerUnavailable();
         await claimOwnership(trusted, signal);
+      }
       try {
         // Attach only, as W5's attach-only path: the owner session never
         // spawns a daemon.
@@ -294,11 +491,11 @@ export async function replaceDaemonOwnerConnection(
 }
 
 /** The owner session itself, for observers of its lease (split-lock fences). */
-export async function getDaemonOwnerSession(): Promise<
-  ElectronDaemonSession<ElectronDaemonOwnerClient>
-> {
+export async function getDaemonOwnerSession(
+  options?: ElectronDaemonGetOptions,
+): Promise<ElectronDaemonSession<ElectronDaemonOwnerClient>> {
   const { authorityId } = await getElectronDaemonHost();
-  return await ownerService().get(
+  const session = await ownerService().get(
     {
       principalId: 'electron-main',
       clientInstanceId: DAEMON_PIPELINE_OWNER_CLIENT_INSTANCE_ID,
@@ -306,12 +503,38 @@ export async function getDaemonOwnerSession(): Promise<
       interfaceKind: 'desktop',
       grants: [
         WORKER_PIPELINE_GRANTS.host,
+        MANAGED_DELEGATION_GRANTS.host,
+        WORKER_AGENT_GRANTS.host,
+        SESSION_EVENTS_OWNER,
         MUTATION_FENCE_GRANTS.publish,
         OPERATION_LEDGER_GRANTS.owner,
+        BOT_GRANTS.read,
+        BOT_GRANTS.write,
+        BOT_GRANTS.placementWrite,
+        BOT_GRANTS.monitorsWrite,
+        BOT_GRANTS.sharedUpdatesRead,
+        BOT_GRANTS.sharedUpdatesWrite,
+        MEMORY_GRANTS.learn,
+        REPO_SHADOW_PIN_GRANTS.pin,
       ],
     },
     owner.signal,
+    options,
   );
+  // CAN-9909 B1: whoever opens the owner session also opens the agent
+  // worker's helper owner channel, so the daemon always has an owner to ask.
+  const warn = (error: unknown): void => {
+    const payload =
+      error instanceof CanopyClientError ? error.payload : undefined;
+    logMainProcessWarn('[agent-owner] The helper owner channel did not open', {
+      error: error instanceof Error ? error.name : 'unknown',
+      ...(payload ? { kind: payload.kind, code: payload.code ?? null } : {}),
+    });
+  };
+  void ensureDaemonAgentOwnerSettlement().catch(warn);
+  if (isAgentDaemonHostingRequired())
+    void subscribeDaemonSessionEvents(session.client, owner.signal).catch(warn);
+  return session;
 }
 
 /**
@@ -326,7 +549,519 @@ export function daemonOwnerLifetime(): AbortSignal {
 export async function disposeDaemonPipelineOwner(): Promise<void> {
   disposed = true;
   owner.abort();
+  releaseAllLeases();
+  releaseAllWakeLocks();
   const current = service;
   service = undefined;
   await current?.dispose();
+}
+
+/*
+ * Electron main's side of the agent worker's owner channel (CAN-9909 B1,
+ * PR 7a). It subscribes to the daemon's `worker.agent.hostRequests` over the
+ * owner session and answers each request with main's own in-process adapters:
+ * - `helper.policy.check`: the stored organization model policy;
+ * - `helper.route.resolve`: `resolveHelperInvocation`. Only the SDK model,
+ *   harness, Codex provider block and Ollama or E2E-mock env go back; the
+ *   invocation's gateway routes stay held here under a lease id until the
+ *   daemon releases them, its subscription ends, or the app quits. An
+ *   account-proxy, model-gateway or AI Credits route is released at once and
+ *   answered `unavailable` with no env: its loopback proxy env never leaves
+ *   main (CAN-9909 QR-4);
+ * - `helper.route.release`: drop a lease's routes;
+ * - `owner.app.isPackaged`: `app.isPackaged`;
+ * - `owner.wakeLock.acquire` / `owner.wakeLock.release`: scoped holders on
+ *   `WakeLockService`, released automatically when the subscription ends;
+ * - `owner.model.routing` / `owner.model.invocation`: flag-only model routing
+ *   and invocation probes via `resolveAiCreditsRoutingOverride`; the
+ *   ephemeral gateway proxy session is unregistered immediately in `finally`
+ *   so no proxy route leaks and no credentials/URLs cross the channel.
+ *   (Leased proxy routes for real daemon turns arrive with provider spawn.)
+ * It starts with the owner session's settlement and stops with the owner's
+ * lifetime, so it needs no quit stage of its own.
+ */
+
+/** Where the owner answers the daemon's agent host requests: every platform. */
+export const DAEMON_AGENT_HELPER_PLATFORMS: Readonly<
+  Record<PlatformOperatingSystem, boolean>
+> = {
+  darwin: true,
+  linux: true,
+  win32: true,
+};
+
+const RETRY_ATTEMPTS = 3;
+const RETRY_DELAY_MS = 1_000;
+const MESSAGE_MAX = 1_024;
+const DAEMON_AGENT_WAKE_LOCK_PREFIX = 'daemon-agent:';
+const WAKE_LOCK_HOLDERS_MAX = 256;
+const MODEL_ROUTING_IN_FLIGHT_MAX = 32;
+const MODEL_ROUTING_REDACTED_ERROR =
+  'The desktop could not resolve model routing for this turn.';
+
+interface Subscription {
+  readonly client: ElectronDaemonOwnerClient;
+  stream?: CanopyClientStreamHandle<WorkerAgentHostRequestsItem, object>;
+  /** Removes this subscription's abort listeners once it closes. */
+  detach?: () => void;
+}
+
+let subscription: Subscription | null = null;
+let opening: Promise<void> | undefined;
+let retries = 0;
+let ports: ReturnType<typeof createDesktopStructuredHelperPorts> | undefined;
+const inFlight = new Map<string, AbortController>();
+const leases = new Map<string, HelperRouteLease>();
+/** Daemon wake locks keyed by scoped key (applied flag + in-flight request ids). */
+const wakeLocks = new Map<string, { applied: boolean; pending: Set<string> }>();
+let wakeLockServiceLoader: Promise<() => WakeLockService> | undefined;
+let wakeLockServiceGetter: (() => WakeLockService) | undefined;
+let modelRoutingInFlight = 0;
+
+async function loadWakeLockService(): Promise<WakeLockService> {
+  if (wakeLockServiceGetter) return wakeLockServiceGetter();
+  const getter = await (wakeLockServiceLoader ??=
+    import('../power/wake-lock-service').then(
+      (loaded) => {
+        wakeLockServiceGetter = loaded.getWakeLockService;
+        return loaded.getWakeLockService;
+      },
+      (error: unknown) => {
+        wakeLockServiceLoader = undefined;
+        throw error;
+      },
+    ));
+  return getter();
+}
+
+function helperPorts(): ReturnType<typeof createDesktopStructuredHelperPorts> {
+  ports ??= createDesktopStructuredHelperPorts();
+  return ports;
+}
+
+function releaseAllLeases(): void {
+  for (const lease of leases.values()) lease.release();
+  leases.clear();
+}
+
+function releaseAllWakeLocks(): void {
+  if (wakeLocks.size === 0) return;
+  const keys = [...wakeLocks.keys()];
+  wakeLocks.clear();
+  const wakeLockService = wakeLockServiceGetter?.();
+  if (!wakeLockService) return;
+  for (const key of keys) wakeLockService.release(key);
+}
+
+function refusal(error: unknown): WorkerAgentHostResult {
+  const message =
+    error instanceof Error && error.message.trim() !== ''
+      ? error.message
+      : 'The desktop could not answer this agent host request.';
+  return { status: 'failure', message: message.slice(0, MESSAGE_MAX) };
+}
+
+/**
+ * Opens the agent owner subscription once; resolves when it is open. A
+ * no-op once the owner's lifetime has ended, and while the daemon does not
+ * host agents: it composes the channel only behind the agent host gate, the
+ * same compiled rows this reads.
+ */
+export function ensureDaemonAgentOwnerSettlement(
+  daemonHostsAgents: () => boolean = isAgentDaemonHostingRequired,
+): Promise<void> {
+  const lifetime = daemonOwnerLifetime();
+  if (lifetime.aborted || !daemonHostsAgents()) return Promise.resolve();
+  if (DAEMON_AGENT_HELPER_PLATFORMS[hostPlatformOperatingSystem()] !== true)
+    return Promise.resolve();
+  if (subscription?.stream) return Promise.resolve();
+  opening ??= open(lifetime).finally(() => {
+    opening = undefined;
+  });
+  return opening;
+}
+
+async function open(lifetime: AbortSignal): Promise<void> {
+  const client = await getDaemonPipelineOwnerClient();
+  if (lifetime.aborted) return;
+  const opened: Subscription = { client };
+  // Set before the stream opens: its first frames can precede the open result.
+  subscription = opened;
+  try {
+    opened.stream = await client.openStream(
+      'worker.agent.hostRequests',
+      // This owner answers proxy routes `unavailable` (QR-4); say so only to
+      // a worker whose schema admits it.
+      (client.manifest.schemaRevisions?.get('worker.agent.hostRequests') ??
+        1) >= 2
+        ? { proxyFreeHelperRoutes: true }
+        : {},
+      {
+        onFrame: (frame) => {
+          if (subscription !== opened) return;
+          if (frame.kind === 'end') closed(opened);
+          else receive(opened.client, frame.item);
+        },
+      },
+    );
+  } catch (error) {
+    if (subscription === opened) subscription = null;
+    throw error;
+  }
+  if (subscription !== opened) {
+    opened.stream.close();
+    return;
+  }
+  retries = 0;
+  const stop = (): void => closed(opened);
+  client.signal.addEventListener('abort', stop, { once: true });
+  lifetime.addEventListener('abort', stop, { once: true });
+  opened.detach = (): void => {
+    client.signal.removeEventListener('abort', stop);
+    lifetime.removeEventListener('abort', stop);
+  };
+  if (client.signal.aborted || lifetime.aborted) stop();
+}
+
+/** The stream ended, its connection dropped, or the owner was disposed. */
+function closed(ended: Subscription): void {
+  if (subscription !== ended) return;
+  subscription = null;
+  ended.detach?.();
+  ended.stream?.close();
+  for (const work of inFlight.values()) work.abort();
+  inFlight.clear();
+  // The daemon that held these leases and wake locks is gone or replaced its subscription.
+  releaseAllLeases();
+  releaseAllWakeLocks();
+  retryLater();
+}
+
+function retryLater(): void {
+  if (daemonOwnerLifetime().aborted || retries >= RETRY_ATTEMPTS) return;
+  retries += 1;
+  setTimeout(() => {
+    if (daemonOwnerLifetime().aborted || subscription) return;
+    ensureDaemonAgentOwnerSettlement().catch(() => retryLater());
+  }, RETRY_DELAY_MS).unref?.();
+}
+
+function receive(
+  client: ElectronDaemonOwnerClient,
+  item: WorkerAgentHostRequestsItem,
+): void {
+  if (isWorkerAgentHostWithdrawal(item)) {
+    inFlight.get(item.requestId)?.abort();
+    return;
+  }
+  // A replay of a request in flight joins it.
+  if (inFlight.has(item.requestId)) return;
+  const work = new AbortController();
+  inFlight.set(item.requestId, work);
+  void settle(client, item, work.signal)
+    .catch((error: unknown) => {
+      logMainProcessWarn('[agent-owner] A helper request was not answered', {
+        kind: item.request.kind,
+        error: error instanceof Error ? error.name : 'unknown',
+      });
+    })
+    .finally(() => {
+      if (inFlight.get(item.requestId) === work)
+        inFlight.delete(item.requestId);
+    });
+}
+
+async function runModelRoutingProbe(
+  request: Extract<
+    WorkerAgentHostRequest['request'],
+    { kind: 'owner.model.routing' | 'owner.model.invocation' }
+  >,
+  harness: 'claude' | 'codex',
+  signal: AbortSignal,
+): Promise<AiCreditsRoutingOverride | null> {
+  if (modelRoutingInFlight >= MODEL_ROUTING_IN_FLIGHT_MAX) {
+    throw new Error(MODEL_ROUTING_REDACTED_ERROR);
+  }
+  modelRoutingInFlight += 1;
+  const scopedRouteSessionId = `daemon-agent-owner:${randomUUID()}`;
+  try {
+    const [
+      { resolveAiCreditsRoutingOverride },
+      { getCodexGatewayProxyService },
+    ] = await Promise.all([
+      import('../agents/ai-credits-routing'),
+      import('../agents/codex-gateway-proxy-service'),
+    ]);
+    const routingOptions: ResolveAiCreditsRoutingOverrideOptions = {
+      environmentRuntime: 'agent',
+      checkpointProxyQuota: true,
+      signal,
+      workspaceId: request.workspaceId,
+      worktreeId: request.worktreeId,
+    };
+    if (request.workOwner !== undefined) {
+      routingOptions.workOwner = request.workOwner;
+    }
+    try {
+      return await resolveAiCreditsRoutingOverride(
+        request.model,
+        harness,
+        undefined,
+        scopedRouteSessionId,
+        routingOptions,
+      );
+    } catch (error) {
+      logMainProcessWarn('[agent-owner] Model routing probe failed', {
+        kind: request.kind,
+        error: error instanceof Error ? error.name : 'unknown',
+      });
+      throw new Error(MODEL_ROUTING_REDACTED_ERROR);
+    } finally {
+      getCodexGatewayProxyService().unregisterRoutesForSession(
+        scopedRouteSessionId,
+      );
+    }
+  } finally {
+    modelRoutingInFlight -= 1;
+  }
+}
+
+async function answer(
+  requestId: string,
+  request: WorkerAgentHostRequest['request'],
+  signal: AbortSignal,
+): Promise<{
+  result: WorkerAgentHostResult;
+  lease?: [string, HelperRouteLease];
+  wakeLockKey?: string;
+}> {
+  switch (request.kind) {
+    case 'helper.policy.check': {
+      const { policy } = helperPorts();
+      const blocked = await policy.isBlocked({
+        model: request.model,
+        ...(request.workspaceId !== undefined
+          ? { workspaceId: request.workspaceId }
+          : {}),
+        ...(request.workOwner !== undefined
+          ? { workOwner: request.workOwner }
+          : {}),
+      });
+      return { result: { status: 'policy', blocked } };
+    }
+    case 'helper.route.resolve': {
+      const { routes } = helperPorts();
+      const lease = await routes.resolve(
+        {
+          model: request.model,
+          ...(request.workspaceId !== undefined
+            ? { workspaceId: request.workspaceId }
+            : {}),
+          ...(request.workOwner !== undefined
+            ? { workOwner: request.workOwner }
+            : {}),
+          routing: request.routing,
+        },
+        signal,
+      );
+      // Fail closed: these routes run on main's loopback proxy env, which a
+      // daemon-hosted helper must never hold. Nothing is leased.
+      const reason = workerAgentHelperRouteUnavailableReason(lease);
+      if (reason !== null) {
+        lease.release();
+        return { result: { status: 'unavailable', reason } };
+      }
+      const leaseId = randomUUID();
+      // Exactly these fields cross to the daemon. The release and the
+      // quota-wait callback stay here, with the gateway routes they hold.
+      const route: WorkerAgentHelperRouteLease = {
+        leaseId,
+        harness: lease.harness,
+        providerType: lease.providerType,
+        source: lease.source,
+        aiCreditsRouted: lease.aiCreditsRouted,
+        ...(lease.sdkModel !== undefined ? { sdkModel: lease.sdkModel } : {}),
+        ...(lease.resolvedModel !== undefined
+          ? { resolvedModel: lease.resolvedModel }
+          : {}),
+        ...(lease.envOverride ? { envOverride: lease.envOverride } : {}),
+        // Plain config data; the round trip keeps it to JSON.
+        ...(lease.codexConfig !== undefined
+          ? {
+              codexConfig: JSON.parse(
+                JSON.stringify(lease.codexConfig),
+              ) as WorkerAgentHelperRouteLease['codexConfig'],
+            }
+          : {}),
+      };
+      return {
+        result: { status: 'route', route },
+        lease: [leaseId, lease],
+      };
+    }
+    case 'helper.route.release': {
+      const lease = leases.get(request.leaseId);
+      leases.delete(request.leaseId);
+      lease?.release();
+      return { result: { status: 'released' } };
+    }
+    case 'owner.app.isPackaged': {
+      return {
+        result: { status: 'packaged', isPackaged: Boolean(app.isPackaged) },
+      };
+    }
+    case 'owner.wakeLock.acquire': {
+      const scopedKey = `${DAEMON_AGENT_WAKE_LOCK_PREFIX}${request.key}`;
+      if (
+        !wakeLocks.has(scopedKey) &&
+        wakeLocks.size >= WAKE_LOCK_HOLDERS_MAX
+      ) {
+        throw new Error('Too many wake locks are held by the agent worker.');
+      }
+      // Load dynamically so electron-daemon-owner does not statically pull
+      // observability -> provider-auth-state -> desktop-runtime into a cycle.
+      const wakeLockService = await loadWakeLockService();
+      if (signal.aborted) {
+        return { result: { status: 'wakeLock.acquired' } };
+      }
+      const existing = wakeLocks.get(scopedKey);
+      if (!existing && wakeLocks.size >= WAKE_LOCK_HOLDERS_MAX) {
+        throw new Error('Too many wake locks are held by the agent worker.');
+      }
+      wakeLockService.acquire(scopedKey, request.reason);
+      if (existing) existing.pending.add(requestId);
+      else
+        wakeLocks.set(scopedKey, {
+          applied: false,
+          pending: new Set([requestId]),
+        });
+      return {
+        result: { status: 'wakeLock.acquired' },
+        wakeLockKey: scopedKey,
+      };
+    }
+    case 'owner.wakeLock.release': {
+      const scopedKey = `${DAEMON_AGENT_WAKE_LOCK_PREFIX}${request.key}`;
+      if (wakeLocks.delete(scopedKey)) {
+        wakeLockServiceGetter?.().release(scopedKey);
+      }
+      return { result: { status: 'wakeLock.released' } };
+    }
+    case 'owner.model.routing': {
+      const override = await runModelRoutingProbe(
+        request,
+        request.provider,
+        signal,
+      );
+      if (
+        override &&
+        override.provider !== 'claude' &&
+        override.provider !== 'codex'
+      ) {
+        throw new Error(MODEL_ROUTING_REDACTED_ERROR);
+      }
+      return {
+        result: {
+          status: 'model.routing',
+          override: override && {
+            provider: override.provider,
+            model: override.model,
+            modelGatewayRouted: override.modelGatewayRouted === true,
+            accountProxyRouted: override.accountProxyRouted === true,
+          },
+        },
+      };
+    }
+    case 'owner.model.invocation': {
+      const routed = await runModelRoutingProbe(
+        request,
+        request.harness,
+        signal,
+      );
+      return {
+        result: {
+          status: 'model.invocation',
+          invocation: {
+            source:
+              (request.model ? getModelSource(request.model) : undefined) ??
+              `${request.harness}-managed`,
+            harness: request.harness,
+            runtimeModel: routed?.model ?? request.model ?? '',
+            aiCreditsRouted: routed !== null && !routed.accountProxyRouted,
+            modelGatewayRouted: routed?.modelGatewayRouted === true,
+            accountProxyRouted: routed?.accountProxyRouted === true,
+          },
+        },
+      };
+    }
+  }
+}
+
+async function settle(
+  client: ElectronDaemonOwnerClient,
+  item: WorkerAgentHostRequest,
+  signal: AbortSignal,
+): Promise<void> {
+  let settled: Awaited<ReturnType<typeof answer>>;
+  try {
+    settled = await answer(item.requestId, item.request, signal);
+  } catch (error) {
+    if (signal.aborted) return;
+    settled = { result: refusal(error) };
+  }
+  const forget = (): void => {
+    if (settled.lease) {
+      leases.delete(settled.lease[0]);
+      settled.lease[1].release();
+    }
+    if (settled.wakeLockKey) {
+      const entry = wakeLocks.get(settled.wakeLockKey);
+      if (entry) {
+        entry.pending.delete(item.requestId);
+        if (!entry.applied && entry.pending.size === 0) {
+          wakeLocks.delete(settled.wakeLockKey);
+          wakeLockServiceGetter?.().release(settled.wakeLockKey);
+        }
+      }
+    }
+  };
+  if (signal.aborted) {
+    // Withdrawn or closed: the daemon will never release this lease or wake lock.
+    forget();
+    return;
+  }
+  if (settled.lease) leases.set(settled.lease[0], settled.lease[1]);
+  // An answer the daemon did not apply (it withdrew the request first, or
+  // the call failed) leaves no lease or wake lock behind.
+  let outcome: string;
+  try {
+    ({ outcome } = await client.instruction(
+      'worker.agent.hostRequest.respond',
+      { requestId: item.requestId, result: settled.result },
+      { metadata: {} },
+    ));
+  } catch (error) {
+    forget();
+    // A refused answer (for example one over the schema's bounds) fails
+    // the daemon's request at once instead of leaving it to its deadline.
+    if (settled.result.status !== 'failure' && !signal.aborted)
+      await client
+        .instruction(
+          'worker.agent.hostRequest.respond',
+          { requestId: item.requestId, result: refusal(undefined) },
+          { metadata: {} },
+        )
+        .catch(() => undefined);
+    throw error;
+  }
+  // Closed while the answer was in flight: every lease and wake lock was
+  // released then, so this one is not kept for a later release.
+  if (signal.aborted || outcome !== 'applied') {
+    forget();
+    return;
+  }
+  if (settled.wakeLockKey) {
+    const entry = wakeLocks.get(settled.wakeLockKey);
+    if (entry?.pending.delete(item.requestId)) entry.applied = true;
+  }
 }

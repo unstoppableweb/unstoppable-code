@@ -371,7 +371,7 @@ export function createOrgMemberFolderInspector(
               remoteUrl: await deps.git.remoteUrl(repo.repoPath),
               root: false,
             });
-          return multiRepoInspection(
+          return await multiRepoInspection(
             organizationId,
             [
               {
@@ -399,7 +399,7 @@ export function createOrgMemberFolderInspector(
         await deps.manifest.rejectUnsafe(path);
         if (await deps.manifest.hasMultipleRepos(path)) {
           const repositories = await deps.manifest.repositories(path);
-          return multiRepoInspection(
+          return await multiRepoInspection(
             organizationId,
             [
               {

@@ -3,7 +3,7 @@ import {
   MCP_OAUTH_CALLBACK_TTL_MS,
   type McpOAuthAttempt,
 } from './oauth-attempts';
-import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import { classifyFetchFailure } from '@canopy/desktop-shared/node/lib/app-error-classification';
 import {
   classifyError,

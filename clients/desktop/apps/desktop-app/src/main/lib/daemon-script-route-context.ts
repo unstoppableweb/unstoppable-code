@@ -1,11 +1,16 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
-import type { WorkerScriptExecuteParams } from '@canopy/protocol/canopy-core';
+import {
+  WORKER_SCRIPT_GRANTS,
+  type CanopyCallerDescriptor,
+  type WorkerScriptExecuteParams,
+} from '@canopy/protocol/canopy-core';
+import { isDaemonRoutableWindowCaller } from '../canopy-runtime/daemon-routable-caller';
 
 /**
- * A one-operation route the `script:run` handler opens; the dispatcher's
- * worker.script.execute handler claims it (CAN-5087). Only that handler opens
- * one, so every other script caller keeps Electron main's worker. Work the
+ * A one-operation route the `script:run` handler and main's lifecycle runs
+ * open; the dispatcher's worker.script.execute handler claims it (CAN-5087,
+ * CAN-4737). Every other script caller keeps Electron main's worker. Work the
  * run schedules later inherits the async context, never the route.
  */
 export interface DaemonScriptRoute {
@@ -46,14 +51,17 @@ export function currentDaemonScriptRoute(): DaemonScriptRoute | undefined {
   return routes.getStore();
 }
 
-/** D2's per-run conditions, as code: recorded, not terminal-backed, normal priority, a worktree context with ids. */
+/**
+ * D2's per-run conditions, as code: recorded, not terminal-backed, a worktree
+ * context with ids. Either priority: lifecycle runs go at background priority
+ * (CAN-4737), which the daemon's process host applies.
+ */
 export function isDaemonScriptRunEligible(
   params: WorkerScriptExecuteParams,
 ): boolean {
   return (
     params.record !== undefined &&
     params.terminal === undefined &&
-    params.priority === 'normal' &&
     (params.context.kind === 'project' ||
       params.context.kind === 'workspace-root' ||
       params.context.kind === 'workspace-repo') &&
@@ -62,17 +70,34 @@ export function isDaemonScriptRunEligible(
   );
 }
 
-// Not the run route's gate: a Windows record is never identified, so Stop stays in process.
+// Not the run route's gate. The daemon's fence refuses an unidentified Stop
+// (refusesUnidentifiedStop, CAN-7520); a Windows record is identified by its
+// PID and creation time, proven on the handle the daemon would end (CAN-9905).
 export const DAEMON_SCRIPT_STOP_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
   darwin: true,
   linux: true,
-  win32: false,
+  win32: true,
 };
 
 export function isDaemonScriptStopPlatform(
   platform: PlatformOperatingSystem | null,
 ): boolean {
   return platform !== null && DAEMON_SCRIPT_STOP_PLATFORMS[platform] === true;
+}
+
+/**
+ * The caller a run-history read acts as (CAN-9913): a window of main's own
+ * renderer as itself, with the script read grant only, so the daemon route
+ * applies and an outage fails it closed; the Remote Control bridge, the only
+ * other sender the resolver admits, as main's core caller, as before (no
+ * caller). An untrusted sender's resolver failure is the answer.
+ */
+export function scriptRunHistoryCaller(
+  caller: CanopyCallerDescriptor,
+): CanopyCallerDescriptor | undefined {
+  return isDaemonRoutableWindowCaller(caller)
+    ? { ...caller, grants: [WORKER_SCRIPT_GRANTS.read] }
+    : undefined;
 }

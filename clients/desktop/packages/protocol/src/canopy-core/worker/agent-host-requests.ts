@@ -1,0 +1,386 @@
+import { z } from 'zod';
+import { boundedRecord } from '../bounded-record';
+import { CanopyQueryRequestMetadataSchema } from '../common';
+import {
+  CanopyStreamEndSchema,
+  defineCanopyInstruction,
+  defineCanopyInstructionRegistry,
+  defineCanopyStream,
+  defineCanopyStreamRegistry,
+} from '../definitions';
+import {
+  CanopyErrorPayloadSchema,
+  CanopyJsonValueSchema,
+  CanopyQueryRetryDirectiveSchema,
+} from '../errors';
+import { WORKER_AGENT_GRANTS } from './agent-helpers';
+
+/*
+ * `worker.agent.hostRequests` and `worker.agent.hostRequest.respond`
+ * (CAN-9909): the agent worker raises a request its owner settles, in the
+ * shape of `worker.pipeline.hostRequests` (CAN-5771). The owner is Electron
+ * main, which keeps the lookups and OS capabilities that stay in the desktop
+ * shell (signed-in account, credentials, billing state, app packaging flag,
+ * and power-save wake lock). Admitted kinds:
+ * - `helper.policy.check`: whether the stored organization model policy
+ *   blocks a helper's model;
+ * - `helper.route.resolve`: the route a helper runs on. The answer carries
+ *   the SDK model, harness, Codex provider block and Ollama or E2E-mock env,
+ *   never an encryption key. An account-proxy, model-gateway or AI Credits
+ *   route is answered `unavailable` with its reason and no env: its loopback
+ *   proxy env stays with the owner (CAN-9909 QR-4);
+ * - `helper.route.release`: release the gateway routes a resolved route
+ *   holds;
+ * - `owner.app.isPackaged`: whether the owning desktop app is a packaged build;
+ * - `owner.wakeLock.acquire` / `owner.wakeLock.release`: acquire or release a
+ *   scoped system sleep blocker held on the owning desktop app;
+ * - `owner.model.routing` / `owner.model.invocation`: flag-only model routing
+ *   and harness invocation probes for a running agent turn. The owner
+ *   unregisters any ephemeral proxy session before responding and returns
+ *   non-secret route flags only—never keys, tokens, headers, URLs,
+ *   environment values, or account-proxy connection ids. (Leased proxy routes
+ *   for real daemon turns arrive with provider spawn.)
+ * Only the owner holds `worker.agent.host`; interface callers never reach
+ * these operations.
+ */
+
+export const WORKER_AGENT_HOST_REQUEST_KINDS = [
+  'helper.policy.check',
+  'helper.route.resolve',
+  'helper.route.release',
+  'owner.app.isPackaged',
+  'owner.wakeLock.acquire',
+  'owner.wakeLock.release',
+  'owner.model.routing',
+  'owner.model.invocation',
+] as const;
+export type WorkerAgentHostRequestKind =
+  (typeof WORKER_AGENT_HOST_REQUEST_KINDS)[number];
+
+export const WORKER_AGENT_HOST_REQUEST_ERROR_CODES = [
+  'worker.agent.hostRequestNotFound',
+] as const;
+
+/** At most this many host requests wait for the owner at once. */
+export const WORKER_AGENT_HOST_REQUESTS_PENDING_MAX = 256;
+
+const id = z.string().min(1).max(512);
+const optId = id.optional();
+const model = z.string().min(1).max(256);
+const timestamp = z.iso.datetime({ offset: true });
+const message = z.string().min(1).max(1_024);
+const flag = z.boolean();
+
+export const WorkerAgentHostWorkOwnerSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('personal') }),
+  z.strictObject({
+    kind: z.literal('organization'),
+    organizationId: z.string().min(1).max(128),
+  }),
+]);
+
+/**
+ * The owner a helper is bound to. Absent keeps the owner the host resolves
+ * from the workspace; `null` is an explicit override to none.
+ */
+const boundOwner = WorkerAgentHostWorkOwnerSchema.nullable().optional();
+
+export const WorkerAgentHelperRoutingSchema = z.strictObject({
+  onDeviceOnly: flag,
+  preserveModelSelection: flag.optional(),
+  personalGatewaySwap: flag.optional(),
+  allowNoNativeAuthFallback: flag.optional(),
+});
+
+export const WorkerAgentHelperPolicyCheckRequestSchema = z.strictObject({
+  kind: z.literal('helper.policy.check'),
+  model,
+  workspaceId: optId,
+  workOwner: boundOwner,
+});
+
+export const WorkerAgentHelperRouteResolveRequestSchema = z.strictObject({
+  kind: z.literal('helper.route.resolve'),
+  model,
+  workspaceId: optId,
+  workOwner: boundOwner,
+  routing: WorkerAgentHelperRoutingSchema,
+});
+
+export const WorkerAgentHelperRouteReleaseRequestSchema = z.strictObject({
+  kind: z.literal('helper.route.release'),
+  leaseId: id,
+});
+
+const ownerModelHarness = z.enum(['claude', 'codex']);
+export type WorkerAgentOwnerModelHarness = z.output<typeof ownerModelHarness>;
+
+const ownerModelReqBase = {
+  turnRunId: id,
+  model: model.optional(),
+  routeSessionId: id,
+  workspaceId: optId,
+  worktreeId: optId,
+  workOwner: boundOwner,
+};
+
+export const WorkerAgentHostActionRequestSchema = z.discriminatedUnion('kind', [
+  WorkerAgentHelperPolicyCheckRequestSchema,
+  WorkerAgentHelperRouteResolveRequestSchema,
+  WorkerAgentHelperRouteReleaseRequestSchema,
+  z.strictObject({ kind: z.literal('owner.app.isPackaged') }),
+  z.strictObject({
+    kind: z.literal('owner.wakeLock.acquire'),
+    key: id,
+    reason: z.string().min(1).max(256),
+  }),
+  z.strictObject({ kind: z.literal('owner.wakeLock.release'), key: id }),
+  z.strictObject({
+    kind: z.literal('owner.model.routing'),
+    provider: ownerModelHarness,
+    ...ownerModelReqBase,
+  }),
+  z.strictObject({
+    kind: z.literal('owner.model.invocation'),
+    harness: ownerModelHarness,
+    ...ownerModelReqBase,
+  }),
+]);
+export type WorkerAgentHostActionRequest = z.output<
+  typeof WorkerAgentHostActionRequestSchema
+>;
+
+/** One request the agent worker raises for its owner to settle. */
+export const WorkerAgentHostRequestSchema = z.strictObject({
+  requestId: id,
+  /** When the worker withdraws the request. */
+  deadlineAt: timestamp,
+  request: WorkerAgentHostActionRequestSchema,
+});
+export type WorkerAgentHostRequest = z.output<
+  typeof WorkerAgentHostRequestSchema
+>;
+
+/** A request the worker withdrew before the owner settled it. */
+export const WorkerAgentHostWithdrawalSchema = z.strictObject({
+  withdrawn: z.literal(true),
+  requestId: id,
+});
+export type WorkerAgentHostWithdrawal = z.output<
+  typeof WorkerAgentHostWithdrawalSchema
+>;
+
+/** One `worker.agent.hostRequests` item: a request, or its withdrawal. */
+export const WorkerAgentHostRequestsItemSchema = z.union([
+  WorkerAgentHostRequestSchema,
+  WorkerAgentHostWithdrawalSchema,
+]);
+export type WorkerAgentHostRequestsItem = z.output<
+  typeof WorkerAgentHostRequestsItemSchema
+>;
+
+export function isWorkerAgentHostWithdrawal(
+  item: WorkerAgentHostRequestsItem,
+): item is WorkerAgentHostWithdrawal {
+  return 'withdrawn' in item;
+}
+
+const ENV_ENTRIES_MAX = 64;
+
+/**
+ * Why the owner will not hand a helper route to the agent worker: each of
+ * these routes runs on the owner's loopback proxy env.
+ */
+export const WORKER_AGENT_HELPER_ROUTE_UNAVAILABLE_REASONS = [
+  'accountProxyRouted',
+  'modelGatewayRouted',
+  'aiCreditsRouted',
+] as const;
+export type WorkerAgentHelperRouteUnavailableReason =
+  (typeof WORKER_AGENT_HELPER_ROUTE_UNAVAILABLE_REASONS)[number];
+
+/**
+ * The reason a resolved helper route may not cross to the agent worker, or
+ * `null` for a route that may (native subscription, Ollama, E2E mock).
+ */
+export function workerAgentHelperRouteUnavailableReason(route: {
+  aiCreditsRouted: boolean;
+  modelGatewayRouted?: boolean;
+  accountProxyRouted?: boolean;
+}): WorkerAgentHelperRouteUnavailableReason | null {
+  if (route.accountProxyRouted === true) return 'accountProxyRouted';
+  if (route.modelGatewayRouted === true) return 'modelGatewayRouted';
+  if (route.aiCreditsRouted) return 'aiCreditsRouted';
+  return null;
+}
+
+/** A resolved helper route; the lease holds its gateway routes. */
+export const WorkerAgentHelperRouteLeaseSchema = z.strictObject({
+  leaseId: id,
+  harness: z.enum(['claude', 'codex']),
+  providerType: z.enum(['claude', 'ollama', 'codex']),
+  source: z.string().min(1).max(64),
+  sdkModel: model.optional(),
+  resolvedModel: model.optional(),
+  /** Ollama or E2E-mock env for the helper's SDK; never proxy env. */
+  envOverride: boundedRecord(
+    z.record(z.string().min(1).max(128), z.string().max(4_096)),
+    ENV_ENTRIES_MAX,
+  ).optional(),
+  /** The Codex provider block for a routed or local Codex helper. */
+  codexConfig: boundedRecord(
+    z.record(z.string().min(1).max(128), CanopyJsonValueSchema),
+    ENV_ENTRIES_MAX,
+  ).optional(),
+  aiCreditsRouted: flag,
+  modelGatewayRouted: flag.optional(),
+  accountProxyRouted: flag.optional(),
+});
+export type WorkerAgentHelperRouteLease = z.output<
+  typeof WorkerAgentHelperRouteLeaseSchema
+>;
+
+const ownerModelRoutingOverride = z.strictObject({
+  provider: ownerModelHarness,
+  model,
+  modelGatewayRouted: flag,
+  accountProxyRouted: flag,
+});
+export type WorkerAgentOwnerModelRoutingOverride = z.output<
+  typeof ownerModelRoutingOverride
+>;
+
+const ownerModelInvocation = z.strictObject({
+  source: z.string().min(1).max(64),
+  harness: ownerModelHarness,
+  runtimeModel: z.string().max(512),
+  aiCreditsRouted: flag,
+  modelGatewayRouted: flag,
+  accountProxyRouted: flag,
+});
+export type WorkerAgentOwnerModelInvocation = z.output<
+  typeof ownerModelInvocation
+>;
+
+export const WorkerAgentHostResultSchema = z.discriminatedUnion('status', [
+  z.strictObject({
+    status: z.literal('policy'),
+    blocked: flag,
+  }),
+  z.strictObject({
+    status: z.literal('route'),
+    route: WorkerAgentHelperRouteLeaseSchema,
+  }),
+  z.strictObject({
+    /** `helper.route.resolve` only: the route stays with the owner. */
+    status: z.literal('unavailable'),
+    reason: z.enum(WORKER_AGENT_HELPER_ROUTE_UNAVAILABLE_REASONS),
+  }),
+  z.strictObject({ status: z.literal('released') }),
+  z.strictObject({
+    status: z.literal('packaged'),
+    isPackaged: flag,
+  }),
+  z.strictObject({ status: z.literal('wakeLock.acquired') }),
+  z.strictObject({ status: z.literal('wakeLock.released') }),
+  z.strictObject({
+    status: z.literal('model.routing'),
+    override: ownerModelRoutingOverride.nullable(),
+  }),
+  z.strictObject({
+    status: z.literal('model.invocation'),
+    invocation: ownerModelInvocation,
+  }),
+  z.strictObject({
+    status: z.literal('failure'),
+    /** The owner's refusal, such as a model no billing source pays for. */
+    message,
+  }),
+]);
+export type WorkerAgentHostResult = z.output<
+  typeof WorkerAgentHostResultSchema
+>;
+
+/**
+ * Minor schema revisions the agent worker advertises. Revision 2 of
+ * `worker.agent.hostRequests` admits `proxyFreeHelperRoutes`, so an owner
+ * sends it only to a worker that advertises 2 (CAN-9909 QR-4).
+ */
+export const WORKER_AGENT_HOST_REQUEST_SCHEMA_REVISIONS = {
+  'worker.agent.hostRequests': 2,
+} as const;
+
+export const WorkerAgentHostRequestsParamsSchema = z.strictObject({
+  /** The stream doesn't resume; a new subscriber gets every pending request. */
+  cursor: z.null().optional(),
+  /**
+   * Revision 2: this owner never hands over a proxy, gateway or AI Credits
+   * route (it answers `unavailable`). The worker raises
+   * `helper.route.resolve` only to an owner that says so, and refuses the
+   * request itself for any other owner.
+   */
+  proxyFreeHelperRoutes: z.literal(true).optional(),
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+
+export const WorkerAgentHostRequestsOpenResultSchema = z.strictObject({
+  subscriptionId: id,
+  acceptedCursor: z.null(),
+});
+
+export const WorkerAgentHostRequestRespondParamsSchema = z.strictObject({
+  requestId: id,
+  result: WorkerAgentHostResultSchema,
+});
+
+export const WorkerAgentHostRequestRespondResultSchema = z.strictObject({
+  requestId: id,
+  /** `already_settled` when the request settled first, or was withdrawn. */
+  outcome: z.enum(['applied', 'already_settled']),
+  settledAt: timestamp,
+});
+export type WorkerAgentHostRequestRespondResult = z.output<
+  typeof WorkerAgentHostRequestRespondResultSchema
+>;
+
+export const WorkerAgentHostRequestErrorSchema =
+  CanopyErrorPayloadSchema.extend({
+    code: z.enum(WORKER_AGENT_HOST_REQUEST_ERROR_CODES).optional(),
+    retry: CanopyQueryRetryDirectiveSchema,
+  });
+
+export const WorkerAgentHostRequestsEndSchema = CanopyStreamEndSchema.extend({
+  error: WorkerAgentHostRequestErrorSchema.nullable(),
+});
+
+export const WORKER_AGENT_HOST_REQUEST_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('worker', {
+    'worker.agent.hostRequest.respond': defineCanopyInstruction({
+      plane: 'worker',
+      domain: 'agent',
+      version: 1,
+      placement: 'target-selectable',
+      idempotency: 'inherent',
+      requiredGrants: [WORKER_AGENT_GRANTS.host],
+      params: WorkerAgentHostRequestRespondParamsSchema,
+      result: WorkerAgentHostRequestRespondResultSchema,
+      error: WorkerAgentHostRequestErrorSchema,
+    }),
+  });
+
+export const WORKER_AGENT_HOST_REQUEST_STREAM_DEFINITIONS =
+  defineCanopyStreamRegistry('worker', {
+    'worker.agent.hostRequests': defineCanopyStream({
+      plane: 'worker',
+      domain: 'agent',
+      version: 2,
+      placement: 'target-selectable',
+      idempotency: 'inherent',
+      requiredGrants: [WORKER_AGENT_GRANTS.host],
+      params: WorkerAgentHostRequestsParamsSchema,
+      openResult: WorkerAgentHostRequestsOpenResultSchema,
+      item: WorkerAgentHostRequestsItemSchema,
+      end: WorkerAgentHostRequestsEndSchema,
+      error: WorkerAgentHostRequestErrorSchema,
+    }),
+  });

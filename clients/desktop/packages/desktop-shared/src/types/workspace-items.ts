@@ -184,6 +184,34 @@ export interface WorkspaceAttachmentDeleteRequest {
   filename: string;
 }
 
+export interface DiscardDraftAttachmentsRequest {
+  projectId: string;
+  chatId: string;
+  filenames?: string[];
+}
+
+export interface DiscardDraftAttachmentsResponse {
+  discarded: string[];
+  failed: string[];
+}
+
+export type PromotedAttachmentReceipt = Pick<
+  WorkspaceAttachmentItem,
+  'filename' | 'sizeBytes' | 'createdAt'
+>;
+
+export interface RollbackPromotedAttachmentsRequest {
+  projectId: string;
+  receipts: PromotedAttachmentReceipt[];
+  reconcileOnly?: true;
+}
+
+export interface RollbackPromotedAttachmentsResponse {
+  removed: string[];
+  kept: string[];
+  verified?: string[];
+}
+
 /** Renderer-facing API exposed on `window.api.workspaceItems`. */
 export interface WorkspaceItemsApi {
   listNotes(request: WorkspaceNotesListRequest): Promise<WorkspaceNoteItem[]>;
@@ -210,4 +238,10 @@ export interface WorkspaceItemsApi {
     request: WorkspaceAttachmentsImportRequest,
   ): Promise<WorkspaceAttachmentsImportResponse>;
   deleteAttachment(request: WorkspaceAttachmentDeleteRequest): Promise<void>;
+  discardDraftAttachments(
+    request: DiscardDraftAttachmentsRequest,
+  ): Promise<DiscardDraftAttachmentsResponse>;
+  rollbackPromotedAttachments(
+    request: RollbackPromotedAttachmentsRequest,
+  ): Promise<RollbackPromotedAttachmentsResponse>;
 }

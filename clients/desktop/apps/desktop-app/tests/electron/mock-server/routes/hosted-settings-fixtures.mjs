@@ -338,6 +338,8 @@ export function bootstrapPayload(state, organizationId) {
         state.integrationsEnabled !== false ||
         Boolean(state.slack) ||
         Boolean(state.webhook),
+      // GitHub for cloud work has its own page, Git, behind the same flag.
+      gitEnabled: state.integrationsEnabled !== false,
       delegationEnabled: state.delegationEnabled === true,
       providerApiKeys: state.providerKeysEnabled === true,
       freeAccess: true,
@@ -897,6 +899,7 @@ const ACCOUNT_PAGES = new Set([
   'digests',
   'notifications',
   'integrations',
+  'git',
   'plugins',
   'mcp',
   'delegation',
@@ -981,6 +984,7 @@ export const HOSTED_SETTINGS_PAGE_DATA_ROUTES = Object.freeze([
   { scope: 'account', page: 'digests', digestId: HOSTED_SETTINGS_DIGEST_ID },
   { scope: 'account', page: 'notifications' },
   { scope: 'account', page: 'integrations' },
+  { scope: 'account', page: 'git' },
   { scope: 'account', page: 'plugins' },
   { scope: 'account', page: 'mcp' },
   { scope: 'account', page: 'delegation' },
@@ -1127,6 +1131,10 @@ function accountPageData(state, kind, route) {
           delegation: state.delegationEnabled === true,
         },
       };
+    case 'account.git':
+      // The web page guard 404s while the server's Cloud Git flag is off.
+      if (state.integrationsEnabled === false) return null;
+      return { data: { userId: state.viewer.id } };
     case 'account.integrations':
       // The web page guard 404s while the server's Integrations flag is off.
       // CAN-7606: GitHub is on unless the flag is off; Slack follows the
@@ -1143,6 +1151,7 @@ function accountPageData(state, kind, route) {
         data: {
           userId: state.viewer.id,
           githubCloud: state.integrationsEnabled !== false,
+          gitPage: true,
           slack: Boolean(state.slack),
           // CAN-9005, CAN-9006 and CAN-9007: Telegram, the webhook and Discord
           // are offered only with the scenario's slice.

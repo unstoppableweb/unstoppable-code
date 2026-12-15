@@ -485,6 +485,101 @@ function definitionRequestCandidates(
 }
 
 /**
+ * The CAN-10038 rule, shared by the preset share and an Agent inside a
+ * container share (CAN-10051): Codex reaches a Claude plugin through a
+ * compatibility copy generated from the Claude copy, so the Claude copy
+ * carries the plugin's Codex dependency. `rows` are the inventory rows bound
+ * to the request's key; one Claude row among them is that copy.
+ */
+function claudeCopyCarriesCodex(
+  key: string,
+  rows: readonly InvocableInventoryEntry[],
+): boolean {
+  return (
+    key.startsWith('plugin:') &&
+    rows.some((entry) => entry.provider === 'claude')
+  );
+}
+
+/**
+ * An Agent definition (CAN-10051) needs no Codex copy of a plugin whose
+ * Claude copy its own confirmed Claude request selects, while this machine
+ * has no prepared Codex copy. That Codex request is dropped, not marked
+ * unconfirmed, so the all-or-nothing fallback never strips other best-effort
+ * finds. A prepared or native Codex copy stays required and ships. Pipeline,
+ * automation and hook definitions are left alone: a Codex step reads Codex
+ * trees only.
+ */
+function agentCodexRequestsBesideClaudeCopy(
+  input: AnalyzeCapabilityPackageInput,
+): AnalyzeCapabilityPackageInput {
+  if (!input.definitionResources) return input;
+  return {
+    ...input,
+    definitionResources: input.definitionResources.map((definition) => {
+      const requests = definition.requestKeys ?? [];
+      return definition.kind !== 'agent_definition'
+        ? definition
+        : {
+            ...definition,
+            requestKeys: requests.filter(
+              (request) =>
+                request.provider !== 'codex' ||
+                definitionRequestCandidates(input, request).some(
+                  (entry) => !entry.requiresCodexCompatPrepare,
+                ) ||
+                !requests.some(
+                  (claude) =>
+                    claude.key === request.key &&
+                    claude.provider === 'claude' &&
+                    claude.required &&
+                    !claude.unconfirmed &&
+                    claudeCopyCarriesCodex(
+                      claude.key,
+                      definitionRequestCandidates(input, claude),
+                    ),
+                ),
+            ),
+          };
+    }),
+  };
+}
+
+/**
+ * The structured requests of a step-less subject's skill and plugin keys,
+ * each required under both providers, with one exception (CAN-10038): the
+ * Codex request of a plugin whose Claude copy is installed is unconfirmed.
+ * Codex reaches such a plugin through a compatibility copy generated from
+ * the Claude copy, and a recipient derives its own from the Claude tree the
+ * share carries. So a prepared Codex copy is packaged, but its absence, or
+ * Codex compatibility turned off, never blocks the share (see
+ * `analyzeCapabilityPackage`). The Claude request stays required. A plugin
+ * that isn't on this machine, or a Codex-only plugin, has no Claude rows, so
+ * nothing changes for it.
+ */
+export function subjectCapabilityRequests(
+  keys: readonly string[],
+  inventory: InvocableInventoryCache,
+  entryIdsByKey: Readonly<Record<string, string[]>>,
+): CapabilityPackageRequest[] {
+  return keys.flatMap((key) => {
+    const claudeCopy = claudeCopyCarriesCodex(
+      key,
+      inventory.entries.filter((entry) =>
+        entryIdsByKey[key]?.includes(entry.id),
+      ),
+    );
+    return (['claude', 'codex'] as const).map((provider) => ({
+      key,
+      provider,
+      required: true,
+      bindingKey: CAPABILITY_PACKAGE_SUBJECT_BINDING_KEY,
+      unconfirmed: provider === 'codex' && claudeCopy,
+    }));
+  });
+}
+
+/**
  * The analysis of any shareable subject. A pipeline is one subject among
  * several; its analysis carries no pipeline-specific state.
  */
@@ -2391,8 +2486,9 @@ function blockerIdentity(blocker: PipelinePackageAnalysisBlocker): string {
  * again, but only when unconfirmed input is present and blockers exist.
  */
 export async function analyzeCapabilityPackage(
-  input: AnalyzeCapabilityPackageInput,
+  original: AnalyzeCapabilityPackageInput,
 ): Promise<CapabilityPackageAnalysisInternal> {
+  const input = agentCodexRequestsBesideClaudeCopy(original);
   const promptSources = input.promptSources ?? [];
   const hasUnconfirmed =
     input.requests.some((request) => request.unconfirmed) ||

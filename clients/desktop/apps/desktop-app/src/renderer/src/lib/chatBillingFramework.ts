@@ -24,6 +24,7 @@ import {
   hasHydratedGatewayCatalog,
   type AgentProviderType,
   type AiCreditsRoutingMode,
+  type AiCreditsRoutingState,
   type ChatBillingFramework,
   type ChatModel,
 } from '@canopy/desktop-shared/types';
@@ -327,4 +328,61 @@ export function resolveChatBillingFramework(
     toggleVisible: true,
     toggleDisabled: false,
   });
+}
+
+/**
+ * How long a chat that bills to AI Credits stays there (CAN-8724). The card
+ * and the composer picker state it from this one answer.
+ *
+ * - `until-switch`: nothing but the user ends it. `session` keeps "just this
+ *   chat" routing whose reset time is not yet known apart from a durable
+ *   choice; only a durable choice may carry the provider's reset time as an
+ *   aside, since a session's reset is when billing itself changes.
+ * - `until-reset`: "just this chat" routing returns to the subscription at
+ *   `resetsAt` (epoch ms).
+ * - `unstated`: credits apply, but nothing says how long (account mode
+ *   `on-quota`, `off`, or not yet known). Permits the switch, not a claim.
+ */
+export type AiCreditsDuration =
+  | { kind: 'until-switch'; session: boolean }
+  | { kind: 'until-reset'; resetsAt: number }
+  | { kind: 'unstated' };
+
+export interface ResolveAiCreditsDurationInput {
+  /** The resolved framework from {@link resolveChatBillingFramework}. */
+  framework: BillingFramework | null;
+  /** Whether the chat's own routing applies (`useEffectiveAiCreditsRouting`). */
+  routingInEffect: boolean;
+  /** The stored per-chat routing scope, read only while `routingInEffect`. */
+  routingScope: AiCreditsRoutingState['scope'] | undefined;
+  /** The stored routing's normalized reset time (epoch ms), if any. */
+  routingResetsAt: number | undefined;
+  /** Account-wide routing mode; `null` / `undefined` while unknown. */
+  aiCreditsRoutingMode: AiCreditsRoutingMode | null | undefined;
+}
+
+/**
+ * Resolve how long AI Credits stay selected for a chat, or `undefined` when
+ * the chat does not bill to AI Credits. The resolved framework wins over any
+ * stored routing, so a subscription override never shows a credits duration;
+ * effective per-chat routing then wins over the account mode. A stored scope
+ * or a provider reset alone is not evidence of a billing choice.
+ */
+export function resolveAiCreditsDuration(
+  input: ResolveAiCreditsDurationInput,
+): AiCreditsDuration | undefined {
+  if (input.framework !== 'ai-credits') return undefined;
+  if (input.routingInEffect && input.routingScope === 'persistent') {
+    return { kind: 'until-switch', session: false };
+  }
+  if (input.routingInEffect && input.routingScope === 'session') {
+    const resetsAt = input.routingResetsAt;
+    return resetsAt !== undefined && Number.isFinite(resetsAt) && resetsAt > 0
+      ? { kind: 'until-reset', resetsAt }
+      : { kind: 'until-switch', session: true };
+  }
+  if (input.aiCreditsRoutingMode === 'on') {
+    return { kind: 'until-switch', session: false };
+  }
+  return { kind: 'unstated' };
 }

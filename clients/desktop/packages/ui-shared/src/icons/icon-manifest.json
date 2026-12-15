@@ -51,6 +51,15 @@
       "integrity": "sha512-IHzIw98WUf+APnzjryvS1MT9MDlqmHqn5JG1Mi/SlrGScXofERS3lS/hatVgReCoDYvHbeh2E5S/1MGWldmtoQ==",
       "fileUrl": "https://cdn.jsdelivr.net/npm/@primer/octicons@{version}/build/svg/{file}",
       "licenseUrl": "https://cdn.jsdelivr.net/npm/@primer/octicons@{version}/LICENSE"
+    },
+    "lucide-next": {
+      "package": "lucide-static",
+      "version": "1.91.0",
+      "license": "ISC",
+      "tarball": "https://registry.npmjs.org/lucide-static/-/lucide-static-1.91.0.tgz",
+      "integrity": "sha512-yAqxh8H5ZiXzJunysLy+DlCrzblmbtZEd/B2dGhgE//LKKpv1DO7FmyOdypiDYoNQjlqao1fY781tFzZsiBIzg==",
+      "fileUrl": "https://cdn.jsdelivr.net/npm/lucide-static@{version}/icons/{file}",
+      "licenseUrl": "https://cdn.jsdelivr.net/npm/lucide-static@{version}/LICENSE"
     }
   },
   "glyphs": {
@@ -2112,6 +2121,34 @@
       "fill": 0,
       "class": "direct",
       "note": "Approved Watching glyph: radio broadcast; paired with scan-eye for Being watched."
+    },
+    "botModeReadOnly": {
+      "source": "lucide",
+      "name": "book-search",
+      "fill": 0,
+      "class": "direct",
+      "note": "Bot mode Read-only (CAN-10158): Lucide `book-search`, unmodified. Picked by Sergii in the CAN-10149 prototype."
+    },
+    "botModeAsksFirst": {
+      "source": "lucide-next",
+      "name": "person-walking-stick",
+      "fill": 0,
+      "class": "direct",
+      "note": "Bot mode Asks first (CAN-10158): Lucide `person-walking-stick` (lucide-static 1.91.0), unmodified. Picked by Sergii in the CAN-10149 prototype."
+    },
+    "botModeDecides": {
+      "source": "lucide-next",
+      "name": "person-walking",
+      "fill": 0,
+      "class": "direct",
+      "note": "Bot mode Decides small things (CAN-10158): Lucide `person-walking` (lucide-static 1.91.0), unmodified. Picked by Sergii in the CAN-10149 prototype."
+    },
+    "botModeAutopilot": {
+      "source": "lucide",
+      "name": "cpu-ai",
+      "fill": 0,
+      "class": "direct",
+      "note": "Bot mode Autopilot (CAN-10158), drawn in the danger tone: Lucide `cpu-ai`, unmodified. Picked by Sergii in the CAN-10149 prototype."
     }
   }
 }

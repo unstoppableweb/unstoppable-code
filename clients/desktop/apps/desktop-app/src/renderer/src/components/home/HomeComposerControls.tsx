@@ -112,7 +112,7 @@ import { VoiceInputButton } from '@/components/shared/VoiceInputButton';
 import { VoiceDictationErrorModal } from '@/components/shared/VoiceDictationErrorModal';
 import {
   ComposerVoiceModeButton,
-  ComposerVoiceModeRow,
+  ComposerVoiceModeSurface,
   useComposerVoiceMode,
 } from '@canopy/ui-app/voice';
 import { ComposerPlusMenu } from '@/components/shared/ComposerPlusMenu';
@@ -1167,7 +1167,7 @@ export function HomeComposerControls({
       {/* Dictation's controls replace the toolbar, as in the chat composer;
           its words show at the caret in the text above. */}
       {voiceModeActive && voiceMode !== null ? (
-        <ComposerVoiceModeRow voiceMode={voiceMode} />
+        <ComposerVoiceModeSurface voiceMode={voiceMode} />
       ) : dictationRowShown ? (
         <DictationComposerRow
           phase={
@@ -1412,10 +1412,8 @@ export function HomeComposerControls({
             )}
             {/* As in the chat composer: with an empty box voice mode is the
                 primary action, in Send's slot and Send's look, and typing
-                swaps only that slot to Send. The microphone stays quiet in
-                place. No gap inside the quiet pair: the buttons carry their
-                own padding, so the icons sit as far apart as the second is
-                from the filled button. */}
+                swaps that slot to Send, so voice mode leaves the row. The
+                microphone stays quiet in place. */}
             <div className="flex shrink-0 items-center empty:hidden">
               {voiceSupported && voiceEnabledPref && (
                 <VoiceInputButton
@@ -1431,12 +1429,6 @@ export function HomeComposerControls({
                   preparing={speechModelPrompt.preparing}
                 />
               )}
-              {voiceMode !== null && !voiceModePrimary ? (
-                <ComposerVoiceModeButton
-                  voiceMode={voiceMode}
-                  disabled={disabled}
-                />
-              ) : null}
             </div>
             {voiceMode !== null && voiceModePrimary ? (
               <ComposerVoiceModeButton

@@ -469,7 +469,7 @@ function createDownloadAbortController(timeoutMs, externalSignal) {
 function downloadRequestToFile(
   url,
   filePath,
-  { headers, signal, timeoutMs, maxRedirects },
+  { headers, signal, timeoutMs, maxRedirects, validateRedirect },
   redirectCount = 0,
 ) {
   const requestUrl = new URL(url);
@@ -526,6 +526,7 @@ function downloadRequestToFile(
         let redirectHeaders;
         try {
           redirectUrl = new URL(location, requestUrl).toString();
+          validateRedirect?.(redirectUrl);
           redirectHeaders = getRedirectHeaders(headers, url, redirectUrl);
         } catch (error) {
           rejectOnce(error);
@@ -541,6 +542,7 @@ function downloadRequestToFile(
               signal,
               timeoutMs,
               maxRedirects,
+              validateRedirect,
             },
             redirectCount + 1,
           ),
@@ -583,6 +585,7 @@ export async function downloadToFile(
     downloadOptions.maxRetryDelayMs ?? DEFAULT_DOWNLOAD_MAX_RETRY_DELAY_MS;
   const maxRedirects =
     downloadOptions.maxRedirects ?? DEFAULT_DOWNLOAD_MAX_REDIRECTS;
+  const logWarning = downloadOptions.logWarning ?? console.warn;
   const headers = normalizeDownloadHeaders(requestOptions.headers);
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
@@ -597,6 +600,7 @@ export async function downloadToFile(
         signal,
         timeoutMs,
         maxRedirects,
+        validateRedirect: downloadOptions.validateRedirect,
       });
       return;
     } catch (error) {
@@ -610,7 +614,7 @@ export async function downloadToFile(
         maxRetryDelayMs,
       );
       const message = error instanceof Error ? error.message : String(error);
-      console.warn(
+      logWarning(
         `Download attempt ${attempt} failed for ${url}: ${message}. Retrying in ${delay}ms...`,
       );
       await sleep(delay);

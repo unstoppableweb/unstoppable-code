@@ -1,5 +1,6 @@
-import { ListRowFrame } from '../primitives/ListRow';
 import { ControlButton } from '../primitives/Button';
+import { ListRowFrame } from '../primitives/ListRow';
+import type { UnifiedEntryKind } from '@canopy/protocol/unified-entry';
 import type { ComponentType, JSX, MouseEvent, ReactNode } from 'react';
 import {
   sourceLabelProvider,
@@ -52,6 +53,252 @@ import {
   type CustomizeRowSplitAction,
 } from './CustomizeRowSplitButton';
 import { CustomizeWorksWithChips } from './CustomizeWorksWithChips';
+
+export interface CustomizeRowNameProps {
+  readonly entryId: string;
+  readonly name: string;
+  readonly description?: string;
+  /** The small kind label after the name. */
+  readonly type?: { readonly kind: UnifiedEntryKind; readonly label: string };
+  /** Marks between the name and its kind. */
+  readonly badge?: ReactNode;
+  /** Marks after the kind. */
+  readonly children?: ReactNode;
+}
+
+/** Line 1 of a Customize grid card: the name, then its kind and marks. */
+export function CustomizeRowName({
+  entryId,
+  name,
+  description,
+  type,
+  badge,
+  children,
+}: CustomizeRowNameProps): JSX.Element {
+  return (
+    <span
+      data-testid={`customize-row-name-line-${entryId}`}
+      className="@container/customize-row-name relative z-10 flex min-w-0 items-center gap-x-1.5 overflow-hidden"
+    >
+      {/* The line clips rather than spilling into the row's controls.
+              The name truncates as space runs out;
+              the kind and surface icon stay whole. Below 9rem the kind
+              gives up its room: with the recommendation mark and both
+              placement icons it would otherwise leave the name no width
+              (CAN-7856). */}
+      <Tooltip
+        label={description ? `${name} · ${description}` : name}
+        clamp={Boolean(description)}
+        delay="long"
+        allowShrink
+        replayBlock
+      >
+        <span className="min-w-0 truncate text-s font-medium fg-primary">
+          {name}
+        </span>
+      </Tooltip>
+      {badge}
+      {type !== undefined && (
+        <span className="flex shrink-0 @max-[9rem]/customize-row-name:hidden">
+          <MarketplaceTypeLabel
+            kind={type.kind}
+            label={type.label}
+            dataTestId={`customize-row-type-${entryId}`}
+          />
+        </span>
+      )}
+      {children}
+    </span>
+  );
+}
+
+/** Line 2 of a Customize grid card: who publishes or recommends it. */
+export function CustomizeRowSubtitle({
+  entryId,
+  container = false,
+  replay = 'record',
+  children,
+}: {
+  readonly entryId: string;
+  /** Lets the line's contents size to it, as the harness logos do. */
+  readonly container?: boolean;
+  /** For a line that can name a person or a team. */
+  readonly replay?: CustomizePublisherReplay;
+  readonly children: ReactNode;
+}): JSX.Element {
+  return (
+    <span
+      data-testid={`customize-row-subtitle-${entryId}`}
+      className={`pointer-events-none relative z-10 mt-0.5 flex min-h-4 min-w-0 items-center gap-2 overflow-hidden whitespace-nowrap text-xs fg-tertiary ${container ? '@container/customize-row-subtitle ' : ''}${PUBLISHER_REPLAY_CLASSES[replay]}`}
+    >
+      {children}
+    </span>
+  );
+}
+
+/** Line 3 of a Customize grid card: what needs action. */
+export function CustomizeRowStatusLine({
+  entryId,
+  children,
+}: {
+  readonly entryId: string;
+  readonly children: ReactNode;
+}): JSX.Element {
+  return (
+    <span
+      data-testid={`customize-row-status-${entryId}`}
+      className="pointer-events-none relative z-10 flex min-h-4 min-w-0 items-center gap-3 overflow-hidden whitespace-nowrap text-xs fg-tertiary"
+    >
+      {children}
+    </span>
+  );
+}
+
+export interface CustomizeRowFrameProps {
+  readonly entryId: string;
+  /** Unique per section, since one entry may appear in several. */
+  readonly domId: string;
+  /** The list item's test id. */
+  readonly testId: string;
+  readonly primaryTestId: string;
+  /** The 28px tile and its badges. */
+  readonly logo: ReactNode;
+  /** Line 1, inside the primary control. */
+  readonly title: ReactNode;
+  /** Lines 2 and 3, beside the primary control. */
+  readonly lines: ReactNode;
+  /** Opens the card. Omitted, the name still takes focus and opens nothing. */
+  readonly onSelect?: () => void;
+  /** Semantic link target; plain clicks still route through `onSelect`. */
+  readonly href?: string;
+  readonly selected?: boolean;
+  readonly dimmed?: boolean;
+  /** Keeps the controls on the name's line. */
+  readonly compact?: boolean;
+  /** Read with the primary control. */
+  readonly description: ReactNode;
+  /** The trailing controls. */
+  readonly controls: ReactNode;
+}
+
+/**
+ * The card every Customize grid band draws: the tile, the text lines and the
+ * trailing controls. The primary control and the trailing controls are
+ * siblings, so a secondary action never opens details. Render it in a
+ * `CustomizeInstalledList`.
+ */
+export function CustomizeRowFrame({
+  entryId,
+  domId,
+  testId,
+  primaryTestId,
+  logo,
+  title,
+  lines,
+  onSelect,
+  href,
+  selected = false,
+  dimmed = false,
+  compact = false,
+  description,
+  controls,
+}: CustomizeRowFrameProps): JSX.Element {
+  const primaryProps = {
+    id: domId,
+    'aria-describedby': `${domId}-description`,
+    'data-marketplace-entry': 'true',
+    'data-testid': primaryTestId,
+    'data-selected': selected ? 'true' : 'false',
+  };
+  const onLinkClick = (event: MouseEvent<HTMLAnchorElement>): void => {
+    if (
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey ||
+      event.button !== 0
+    )
+      return;
+    event.preventDefault();
+    onSelect?.();
+  };
+  function onMetadataClick(event: MouseEvent<HTMLSpanElement>): void {
+    const target = event.target;
+    if (
+      target instanceof Element &&
+      !target.closest('a, button, [tabindex="0"], [role="tooltip"]') &&
+      !event.defaultPrevented &&
+      event.button === 0 &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey
+    ) {
+      onSelect?.();
+    }
+  }
+  return (
+    <ListRowFrame
+      layout="customize-installed"
+      as="li"
+      state={compact ? 'compact-control' : 'wrapping-control'}
+      data-testid={testId}
+      data-dimmed={dimmed ? 'true' : undefined}
+    >
+      {/* Opacity on the control itself would dim its focus ring, so the
+          content wrapper carries it. */}
+      <span
+        role="presentation"
+        data-testid={`customize-row-content-${entryId}`}
+        className={`relative isolate flex flex-1 items-center gap-3 rounded-xl py-2.5 outline-offset-2 has-[[data-marketplace-entry]:focus-visible]:outline-2 has-[[data-marketplace-entry]:focus-visible]:outline-line-focus pointer-coarse:min-h-11 ${compact ? 'min-w-0 pl-4 pr-0' : 'min-w-32 px-4'} ${selected ? 'bg-selected' : ''}`}
+        onClick={onMetadataClick}
+      >
+        <span
+          className={`pointer-events-none relative inline-flex shrink-0 overflow-visible${dimmed ? ' opacity-60' : ''}`}
+        >
+          {logo}
+        </span>
+        <span className={`min-w-0 flex-1${dimmed ? ' opacity-60' : ''}`}>
+          {/* The native action stretches across the row while focusable
+              controls in the lines below remain its siblings. */}
+          {href !== undefined ? (
+            <a
+              {...primaryProps}
+              className="block min-w-0 text-left outline-none after:absolute after:inset-0"
+              href={href}
+              onClick={onLinkClick}
+            >
+              {title}
+            </a>
+          ) : (
+            <ControlButton
+              presentation="customize-installed-primary"
+              {...primaryProps}
+              type="button"
+              aria-disabled={onSelect === undefined || undefined}
+              onClick={onSelect}
+            >
+              {title}
+            </ControlButton>
+          )}
+          {lines}
+        </span>
+      </span>
+      <span
+        id={`${domId}-description`}
+        className={`sr-only ${REPLAY_BLOCK_CLASS}`}
+      >
+        {description}
+      </span>
+      <div
+        data-testid={`customize-row-controls-${entryId}`}
+        className={`ml-auto flex min-w-min max-w-full items-center justify-end empty:hidden ${compact ? 'shrink-0 flex-nowrap gap-2' : 'flex-wrap gap-2'}`}
+      >
+        {controls}
+      </div>
+    </ListRowFrame>
+  );
+}
 
 /** Corporate suffixes a publisher name drops before matching a brand key. */
 const PUBLISHER_SUFFIX = /-(inc|llc|ltd|corp|corporation|co|hq)$/;
@@ -149,14 +396,27 @@ export function customizePublisherText(entry: UnifiedPluginEntry): string {
 export function customizePublisherReplayClass(
   entry: UnifiedPluginEntry,
 ): string {
+  return PUBLISHER_REPLAY_CLASSES[customizePublisherReplay(entry)];
+}
+
+/** How session replay treats a card's publisher line. */
+type CustomizePublisherReplay = 'record' | 'mask' | 'block';
+
+const PUBLISHER_REPLAY_CLASSES: Readonly<
+  Record<CustomizePublisherReplay, string>
+> = { record: '', mask: REPLAY_MASK_CLASS, block: REPLAY_BLOCK_CLASS };
+
+function customizePublisherReplay(
+  entry: UnifiedPluginEntry,
+): CustomizePublisherReplay {
   return entry.origin === 'shared' ||
     entry.installedFrom ||
     entry.sharedSource ||
     entry.collectionProvenanceUnknown
-    ? REPLAY_BLOCK_CLASS
+    ? 'block'
     : entry.workflow?.sourceIsPerson
-      ? REPLAY_MASK_CLASS
-      : '';
+      ? 'mask'
+      : 'record';
 }
 
 /** A detail page's publisher line: the tile's text, with its replay class. */
@@ -655,20 +915,18 @@ function CompactMetadata({
   if (part === 'status') {
     if (!statusShown && statusExtra === undefined) return null;
     return (
-      <span
-        data-testid={`customize-row-status-${entry.id}`}
-        className="pointer-events-none relative z-10 flex min-h-4 min-w-0 items-center gap-3 overflow-hidden whitespace-nowrap text-xs fg-tertiary"
-      >
+      <CustomizeRowStatusLine entryId={entry.id}>
         {statusNodes}
         {statusExtra}
-      </span>
+      </CustomizeRowStatusLine>
     );
   }
   if (!hasSubtitle && (part === 'meta' || !statusShown)) return null;
   return (
-    <span
-      data-testid={`customize-row-subtitle-${entry.id}`}
-      className={`pointer-events-none relative z-10 mt-0.5 flex min-h-4 min-w-0 items-center gap-2 overflow-hidden whitespace-nowrap text-xs fg-tertiary ${worksWith ? '@container/customize-row-subtitle ' : ''}${customizePublisherReplayClass(entry)}`}
+    <CustomizeRowSubtitle
+      entryId={entry.id}
+      container={worksWith}
+      replay={customizePublisherReplay(entry)}
     >
       {part === 'all' && statusNodes}
       {providerBadges?.map((provider) => (
@@ -788,7 +1046,7 @@ function CompactMetadata({
           visibleCounts.length > 0 ||
           triggerSummary) && <span aria-hidden>·</span>}
       {hasWorksWith && <CustomizeWorksWithChips entry={entry} />}
-    </span>
+    </CustomizeRowSubtitle>
   );
 }
 
@@ -1137,86 +1395,28 @@ export function CustomizeInstalledRow({
           ),
         ]
       : connectMenuItems;
-  const primaryProps = {
-    id: domId,
-    'aria-describedby': `${domId}-description`,
-    'data-marketplace-entry': 'true',
-    'data-testid': primaryTestId ?? `customize-row-${entry.id}`,
-    'data-selected': selected ? 'true' : 'false',
-  };
-  const onLinkClick = (event: MouseEvent<HTMLAnchorElement>): void => {
-    if (
-      event.metaKey ||
-      event.ctrlKey ||
-      event.shiftKey ||
-      event.altKey ||
-      event.button !== 0
-    )
-      return;
-    event.preventDefault();
-    onSelect(entry);
-  };
-  function onMetadataClick(event: MouseEvent<HTMLSpanElement>): void {
-    const target = event.target;
-    if (
-      target instanceof Element &&
-      !target.closest('a, button, [tabindex="0"], [role="tooltip"]') &&
-      !event.defaultPrevented &&
-      event.button === 0 &&
-      !event.metaKey &&
-      !event.ctrlKey &&
-      !event.shiftKey &&
-      !event.altKey
-    ) {
-      onSelect(entry);
-    }
-  }
-  // The native action stretches across the row while focusable warning
-  // controls in the subtitle remain its siblings.
   const title = (
-    <span
-      data-testid={`customize-row-name-line-${entry.id}`}
-      className="@container/customize-row-name relative z-10 flex min-w-0 items-center gap-x-1.5 overflow-hidden"
+    <CustomizeRowName
+      entryId={entry.id}
+      name={entry.name}
+      description={entry.description}
+      type={
+        showEntryType && entry.typeLabel
+          ? { kind: entry.kind, label: customizeRowTypeLabel(entry) }
+          : undefined
+      }
+      badge={
+        updateBadge ? (
+          <Badge
+            tone="info"
+            className="shrink-0"
+            data-testid={`customize-row-update-badge-${entry.id}`}
+          >
+            Update
+          </Badge>
+        ) : undefined
+      }
     >
-      {/* The line clips rather than spilling into the row's controls.
-              The name truncates as space runs out;
-              the kind and surface icon stay whole. Below 9rem the kind
-              gives up its room: with the recommendation mark and both
-              placement icons it would otherwise leave the name no width
-              (CAN-7856). */}
-      <Tooltip
-        label={
-          entry.description
-            ? `${entry.name} · ${entry.description}`
-            : entry.name
-        }
-        clamp={Boolean(entry.description)}
-        delay="long"
-        allowShrink
-        replayBlock
-      >
-        <span className="min-w-0 truncate text-s font-medium fg-primary">
-          {entry.name}
-        </span>
-      </Tooltip>
-      {updateBadge && (
-        <Badge
-          tone="info"
-          className="shrink-0"
-          data-testid={`customize-row-update-badge-${entry.id}`}
-        >
-          Update
-        </Badge>
-      )}
-      {showEntryType && entry.typeLabel && (
-        <span className="flex shrink-0 @max-[9rem]/customize-row-name:hidden">
-          <MarketplaceTypeLabel
-            kind={entry.kind}
-            label={customizeRowTypeLabel(entry)}
-            dataTestId={`customize-row-type-${entry.id}`}
-          />
-        </span>
-      )}
       {recommended && <CustomizeRecommendedMark entryId={entry.id} />}
       {placement !== undefined && placement !== 'account' && (
         <EntrySurfaceIcon
@@ -1238,7 +1438,7 @@ export function CustomizeInstalledRow({
           testId={`plugins-surface-${entry.id}`}
         />
       )}
-    </span>
+    </CustomizeRowName>
   );
   const metadataProps = {
     entry,
@@ -1283,161 +1483,129 @@ export function CustomizeInstalledRow({
   const logoKey = discoveryLogo
     ? discoveryLogo.curatedKey
     : curatedLogoKey(entry);
-  // Opacity on the control itself would dim its focus ring, so the content
-  // wrapper carries it.
-  const content = (
-    <span
-      role="presentation"
-      data-testid={`customize-row-content-${entry.id}`}
-      className={`relative isolate flex flex-1 items-center gap-3 rounded-xl py-2.5 outline-offset-2 has-[[data-marketplace-entry]:focus-visible]:outline-2 has-[[data-marketplace-entry]:focus-visible]:outline-line-focus pointer-coarse:min-h-11 ${compactMcp ? 'min-w-0 pl-4 pr-0' : 'min-w-32 px-4'} ${selected ? 'bg-selected' : ''}`}
-      onClick={onMetadataClick}
-    >
-      <span
-        className={`pointer-events-none relative inline-flex shrink-0 overflow-visible${dimmed ? ' opacity-60' : ''}`}
-      >
-        <McpServerLogoComponent
-          curatedKey={logoKey}
-          logoUrl={entry.logoUrl}
-          bundledLogo={discoveryLogo?.bundledLogo ?? entry.bundledLogo}
-          brandMark={entry.brandMark}
-          size={28}
-          fallback="monogram"
-          name={entry.name}
-          // New Customize: every item is a rounded square; people stay round.
-          shape={discovery ? 'tile' : 'circle'}
-          plate={discovery}
-          fit="contain"
-        />
-        {createdByViewer(entry) && !entry.installedFrom && (
-          <CustomItemBadge entry={entry} selected={selected} />
-        )}
-        {discovery &&
-          entry.ref.type === 'curated-mcp' &&
-          entry.curatedManagedConnection === true && (
-            <span className="pointer-events-auto absolute -bottom-1 -right-1 z-20 inline-flex rounded-full bg-base">
-              <Tooltip
-                label={`We recommend ${brandName}'s curated connectors because ${brandName} manages the connection and makes it available across supported harnesses. Connect ${entry.name} once and use it with ${curatedHarnessNames || 'its supported agents'}. Plugins from other catalogs may require separate setup or have compatibility limitations.`}
-                showOnPress
+  const logo = (
+    <>
+      <McpServerLogoComponent
+        curatedKey={logoKey}
+        logoUrl={entry.logoUrl}
+        bundledLogo={discoveryLogo?.bundledLogo ?? entry.bundledLogo}
+        brandMark={entry.brandMark}
+        size={28}
+        fallback="monogram"
+        name={entry.name}
+        // New Customize: every item is a rounded square; people stay round.
+        shape={discovery ? 'tile' : 'circle'}
+        plate={discovery}
+        fit="contain"
+      />
+      {createdByViewer(entry) && !entry.installedFrom && (
+        <CustomItemBadge entry={entry} selected={selected} />
+      )}
+      {discovery &&
+        entry.ref.type === 'curated-mcp' &&
+        entry.curatedManagedConnection === true && (
+          <span className="pointer-events-auto absolute -bottom-1 -right-1 z-20 inline-flex rounded-full bg-base">
+            <Tooltip
+              label={`We recommend ${brandName}'s curated connectors because ${brandName} manages the connection and makes it available across supported harnesses. Connect ${entry.name} once and use it with ${curatedHarnessNames || 'its supported agents'}. Plugins from other catalogs may require separate setup or have compatibility limitations.`}
+              showOnPress
+            >
+              <span
+                tabIndex={0}
+                role="img"
+                aria-label={`${brandName}-curated connector`}
+                data-testid={`customize-row-curated-connector-${entry.id}`}
+                className="inline-flex size-5 items-center justify-center rounded-full bg-base"
               >
-                <span
-                  tabIndex={0}
-                  role="img"
-                  aria-label={`${brandName}-curated connector`}
-                  data-testid={`customize-row-curated-connector-${entry.id}`}
-                  className="inline-flex size-5 items-center justify-center rounded-full bg-base"
-                >
-                  <McpServerLogoComponent
-                    brandMark
-                    name={brandName}
-                    size={20}
-                    shape="circle"
-                    chrome="transparent"
-                    fallback="icon"
-                  />
-                </span>
-              </Tooltip>
-            </span>
-          )}
-      </span>
-      <span className={`min-w-0 flex-1${dimmed ? ' opacity-60' : ''}`}>
-        {href !== undefined ? (
-          <a
-            {...primaryProps}
-            className="block min-w-0 text-left outline-none after:absolute after:inset-0"
-            href={href}
-            onClick={onLinkClick}
-          >
-            {title}
-          </a>
-        ) : (
-          <ControlButton
-            presentation="customize-installed-primary"
-            {...primaryProps}
-            type="button"
-            onClick={() => onSelect(entry)}
-          >
-            {title}
-          </ControlButton>
-        )}
-        {skillMatch ||
-        statusLine != null ||
-        (installedLine !== undefined && entry.integrationCopies?.installed) ? (
-          <span
-            className={`flex min-w-0 flex-col ${discovery ? 'gap-0.5' : 'gap-1'}`}
-          >
-            {metadataLine}
-            {/* Line 3 holds what needs action; it wins over the search hint. */}
-            {skillMatch && (!discovery || update === undefined) && (
-              <SkillMatchLine entryId={entry.id} match={skillMatch} />
-            )}
-            {installedLine}
-            {statusLine}
+                <McpServerLogoComponent
+                  brandMark
+                  name={brandName}
+                  size={20}
+                  shape="circle"
+                  chrome="transparent"
+                  fallback="icon"
+                />
+              </span>
+            </Tooltip>
           </span>
-        ) : (
-          metadataLine
         )}
-      </span>
-    </span>
+    </>
   );
-  return (
-    <ListRowFrame
-      layout="customize-installed"
-      as="li"
-      state={compactMcp ? 'compact-control' : 'wrapping-control'}
-      data-testid={`customize-${sectionId}-row-${entry.id}`}
-      data-dimmed={dimmed ? 'true' : undefined}
-    >
-      {content}
+  const lines =
+    skillMatch ||
+    statusLine != null ||
+    (installedLine !== undefined && entry.integrationCopies?.installed) ? (
       <span
-        id={`${domId}-description`}
-        className={`sr-only ${REPLAY_BLOCK_CLASS}`}
+        className={`flex min-w-0 flex-col ${discovery ? 'gap-0.5' : 'gap-1'}`}
       >
-        {[
-          entry.description,
-          metadata.tooltip,
-          recommended ? RECOMMENDED_HINT : undefined,
-        ]
-          .filter(Boolean)
-          .join(' · ')}
+        {metadataLine}
+        {/* Line 3 holds what needs action; it wins over the search hint. */}
+        {skillMatch && (!discovery || update === undefined) && (
+          <SkillMatchLine entryId={entry.id} match={skillMatch} />
+        )}
+        {installedLine}
+        {statusLine}
       </span>
-      <div
-        data-testid={`customize-row-controls-${entry.id}`}
-        className={`ml-auto flex min-w-min max-w-full items-center justify-end empty:hidden ${compactMcp ? 'shrink-0 flex-nowrap gap-2' : 'flex-wrap gap-2'}`}
-      >
-        {/* Health shows only once a check has a result; a server that was
+    ) : (
+      metadataLine
+    );
+  return (
+    <CustomizeRowFrame
+      entryId={entry.id}
+      domId={domId}
+      testId={`customize-${sectionId}-row-${entry.id}`}
+      primaryTestId={primaryTestId ?? `customize-row-${entry.id}`}
+      logo={logo}
+      title={title}
+      lines={lines}
+      onSelect={() => onSelect(entry)}
+      href={href}
+      selected={selected}
+      dimmed={dimmed}
+      compact={compactMcp}
+      description={[
+        entry.description,
+        metadata.tooltip,
+        recommended ? RECOMMENDED_HINT : undefined,
+      ]
+        .filter(Boolean)
+        .join(' · ')}
+      controls={
+        <>
+          {/* Health shows only once a check has a result; a server that was
           never checked shows nothing rather than a "Not checked" chip. An
           attention marker already says a sign-in is missing, so Auth
           required is not repeated beside it. */}
-        {inlineAction}
-        {values}
-        {splitAction !== undefined && (
-          <CustomizeRowSplitButton
-            entryName={entry.name}
-            idPrefix={domId}
-            action={splitAction}
-            items={rowMenuItems.filter(
-              (item) => !splitAction.omitItemIds?.includes(item.id),
-            )}
-            testId={menuTestId ?? `customize-row-menu-${entry.id}`}
-          />
-        )}
-        {splitAction === undefined && status}
-        {splitAction === undefined && actions && (
-          <span className="flex shrink-0 items-center justify-end">
-            {actions}
-          </span>
-        )}
-        {splitAction === undefined && rowMenuItems.length > 0 && (
-          <span className="flex w-7 shrink-0 justify-end pointer-coarse:w-11">
-            <CustomizeRowMenu
+          {inlineAction}
+          {values}
+          {splitAction !== undefined && (
+            <CustomizeRowSplitButton
               entryName={entry.name}
               idPrefix={domId}
-              items={rowMenuItems}
+              action={splitAction}
+              items={rowMenuItems.filter(
+                (item) => !splitAction.omitItemIds?.includes(item.id),
+              )}
               testId={menuTestId ?? `customize-row-menu-${entry.id}`}
             />
-          </span>
-        )}
-      </div>
-    </ListRowFrame>
+          )}
+          {splitAction === undefined && status}
+          {splitAction === undefined && actions && (
+            <span className="flex shrink-0 items-center justify-end">
+              {actions}
+            </span>
+          )}
+          {splitAction === undefined && rowMenuItems.length > 0 && (
+            <span className="flex w-7 shrink-0 justify-end pointer-coarse:w-11">
+              <CustomizeRowMenu
+                entryName={entry.name}
+                idPrefix={domId}
+                items={rowMenuItems}
+                testId={menuTestId ?? `customize-row-menu-${entry.id}`}
+              />
+            </span>
+          )}
+        </>
+      }
+    />
   );
 }

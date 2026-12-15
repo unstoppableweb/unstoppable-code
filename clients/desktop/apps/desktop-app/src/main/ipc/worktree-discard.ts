@@ -1,4 +1,4 @@
-import { canopyPermissionDeniedError } from '@canopy/core-runtime';
+import { canopyPermissionDeniedError } from '@canopy/core-runtime/runtime/errors';
 import { isArchiveRecoveryReviewer } from '../canopy-runtime/archive-recovery-reviewer';
 import {
   type CanopyCallerDescriptor,

@@ -8,12 +8,23 @@ import {
   scheduleWakeupJsonSchema,
   watchCommandJsonSchema,
 } from '../canopy-tools/local-watcher-definitions';
+import { isBotModesEnabled } from '../bots/bot-modes-rollout';
+import {
+  RUN_CHECK_DESCRIPTION,
+  runCheckJsonSchema,
+} from './run-check-definitions';
 import {
   APP_ADVISOR_TOOL_ENTRIES,
   getCanonicalAppAdvisorToolKey,
   isAppAdvisorLedgerToolKey,
+  isAppAdvisorBotChatToolKey,
+  isAppAdvisorDecisionToolKey,
   isAppAdvisorMemoryToolKey,
 } from '@canopy/desktop-shared/lib/app-advisor-tools';
+import {
+  RECORD_DECISION_DESCRIPTION,
+  RECORD_DECISION_JSON_SCHEMA,
+} from '../bots/decision-tool';
 import {
   READ_BOT_CHAT_MEMORY_DESCRIPTION,
   READ_BOT_CHAT_MEMORY_JSON_SCHEMA,
@@ -26,7 +37,7 @@ import type { DynamicToolCallParams } from '@canopy/execution-engine/node/codex-
 import type { DynamicToolCallResponse } from '@canopy/execution-engine/node/codex-runtime/generated/v2/DynamicToolCallResponse';
 import type { DynamicToolSpec } from '@canopy/execution-engine/node/codex-runtime/generated/v2/DynamicToolSpec';
 import { VISUAL_PREVIEW_BUDGETS } from '../browser/visual-preview-types';
-import { defineCodexFunctionToolSpec } from '../codex/dynamic-tool-spec';
+import { defineCodexFunctionToolSpec } from '@canopy/core-runtime/node/agent/providers/codex';
 import {
   APP_ADVISOR_ADD_LEDGER_ENTRY_DESCRIPTION,
   APP_ADVISOR_GET_SCRIPT_OUTPUT_DESCRIPTION,
@@ -60,6 +71,8 @@ import {
   setupWatchersJsonSchema,
   watchGitHubItemsJsonSchema,
   getGitHubPullRequestStatusJsonSchema,
+  RUN_APPROVED_ACTION_DESCRIPTION,
+  runApprovedActionJsonSchema,
 } from './definitions';
 import {
   SET_AUTO_ARCHIVE_DESCRIPTION,
@@ -116,6 +129,9 @@ const descriptions = {
   save_memory: SAVE_BOT_CHAT_MEMORY_DESCRIPTION,
   search_memory: SEARCH_BOT_CHAT_MEMORY_DESCRIPTION,
   read_memory: READ_BOT_CHAT_MEMORY_DESCRIPTION,
+  run_approved_action: RUN_APPROVED_ACTION_DESCRIPTION,
+  run_check: RUN_CHECK_DESCRIPTION,
+  record_decision: RECORD_DECISION_DESCRIPTION,
 } as const;
 
 const schemas = {
@@ -149,6 +165,9 @@ const schemas = {
   save_memory: SAVE_BOT_CHAT_MEMORY_JSON_SCHEMA,
   search_memory: SEARCH_MEMORY_JSON_SCHEMA,
   read_memory: READ_BOT_CHAT_MEMORY_JSON_SCHEMA,
+  run_approved_action: runApprovedActionJsonSchema,
+  run_check: runCheckJsonSchema,
+  record_decision: RECORD_DECISION_JSON_SCHEMA,
 } as const;
 
 export function buildAppAdvisorDynamicToolSpecs(
@@ -168,6 +187,12 @@ export function buildAppAdvisorDynamicToolSpecs(
      */
     includeMemory?: boolean;
     /**
+     * Adds RecordDecision. Set only for a Bot chat session that started with
+     * the Bot modes switch on (CAN-10156); the tool re-reads the switch on
+     * every call. Defaults to false.
+     */
+    includeDecision?: boolean;
+    /**
      * GetCurrentUiState is advertised only while the main window's interface
      * lease serves it (CAN-4131). Defaults to true.
      */
@@ -179,12 +204,18 @@ export function buildAppAdvisorDynamicToolSpecs(
     includeShowFiles?: boolean;
   } = {},
 ): DynamicToolSpec[] {
+  // RunCheck only while the Bot modes switch is on (CAN-10170); every call
+  // checks the switch again.
+  const includeRunCheck = isBotModesEnabled();
   return APP_ADVISOR_TOOL_ENTRIES.filter(
     (entry) =>
+      (includeRunCheck || entry.canonicalKey !== 'run_check') &&
       (options.includeLedger === true ||
         !isAppAdvisorLedgerToolKey(entry.canonicalKey)) &&
       (options.includeMemory === true ||
-        !isAppAdvisorMemoryToolKey(entry.canonicalKey)) &&
+        !isAppAdvisorBotChatToolKey(entry.canonicalKey)) &&
+      (options.includeDecision === true ||
+        !isAppAdvisorDecisionToolKey(entry.canonicalKey)) &&
       (options.includeUiState !== false ||
         entry.canonicalKey !== 'get_current_ui_state') &&
       (options.includeShowFiles !== false ||
@@ -212,7 +243,11 @@ export async function handleAppAdvisorDynamicToolCall(
   runtime: AppAdvisorToolRuntime,
   context?: Pick<
     AppAdvisorToolContext,
-    'signal' | 'ledgerRuntime' | 'interfaceTools' | 'memoryTools'
+    | 'signal'
+    | 'ledgerRuntime'
+    | 'interfaceTools'
+    | 'memoryTools'
+    | 'decisionTool'
   >,
 ): Promise<DynamicToolCallResponse> {
   const canonicalKey = getCanonicalAppAdvisorToolKey(params.tool);
@@ -244,6 +279,9 @@ export async function handleAppAdvisorDynamicToolCall(
       ...(context?.interfaceTools
         ? { interfaceTools: context.interfaceTools }
         : {}),
+      ...(isAppAdvisorDecisionToolKey(canonicalKey) && context?.decisionTool
+        ? { decisionTool: true }
+        : {}),
       // Codex resends the same thread, turn and call IDs for one call, so a
       // Ledger key derived from them dedupes its retries and replays.
       ...(isAppAdvisorLedgerToolKey(canonicalKey)
@@ -262,11 +300,24 @@ export async function handleAppAdvisorDynamicToolCall(
                 ? { memoryTools: context.memoryTools }
                 : {}),
             }
-          : canonicalKey === 'set_auto_archive'
+          : canonicalKey === 'run_approved_action'
             ? {
+                // The approved call runs in this call's context (CAN-10157),
+                // so it gets the session tools its own call would.
                 invocationId: `codex:${params.threadId}:${params.turnId}:${params.callId}`,
+                imageBudgetBytes: CODEX_DISPATCH_IMAGE_BUDGET_BYTES,
+                ...(context?.ledgerRuntime
+                  ? { ledgerRuntime: context.ledgerRuntime }
+                  : {}),
+                ...(context?.memoryTools
+                  ? { memoryTools: context.memoryTools }
+                  : {}),
               }
-            : {}),
+            : canonicalKey === 'set_auto_archive'
+              ? {
+                  invocationId: `codex:${params.threadId}:${params.turnId}:${params.callId}`,
+                }
+              : {}),
     },
   );
 

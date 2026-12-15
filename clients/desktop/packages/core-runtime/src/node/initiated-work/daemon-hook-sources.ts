@@ -16,6 +16,7 @@ import type {
 import { readNodeW5File } from '../w5/file-store';
 import { createW5RecordImageReaders } from '../w5/record-image-repositories';
 import { worktreeCheckoutName } from '../w5/worktree-storage-keys';
+import { worktreeCheckoutRootOfManifest } from '../workspace/worktree-checkout-location';
 import {
   referenceRepoRoot,
   shadowBaselineReadPath,
@@ -92,12 +93,17 @@ export function createDaemonHookSourceHost(
     ).config;
   }
 
-  function worktreeDir(workspaceId: string, worktreeId: string): string {
+  /** A checkout under the root the workspace's manifest records. */
+  function worktreeDir(
+    config: WorkspaceConfigFile,
+    workspaceId: string,
+    worktreeId: string,
+  ): string {
     return join(
       dataRoot,
       'workspaces',
       workspaceId,
-      'worktrees',
+      worktreeCheckoutRootOfManifest(config),
       worktreeCheckoutName(workspaceId, worktreeId),
     );
   }
@@ -134,7 +140,7 @@ export function createDaemonHookSourceHost(
   ): Promise<HookSourceLayerRead<HookAction>> {
     const config = await readConfig(workspaceId);
     const checkout = worktreeId
-      ? worktreeDir(workspaceId, worktreeId)
+      ? worktreeDir(config, workspaceId, worktreeId)
       : undefined;
     const repoManifest = await readCanopyJson(
       checkout ?? config.repoPath ?? '',
@@ -156,7 +162,7 @@ export function createDaemonHookSourceHost(
     const config = await readConfig(workspaceId);
     const workspaceManifest = await workspaceRootManifest(
       config,
-      worktreeId ? worktreeDir(workspaceId, worktreeId) : undefined,
+      worktreeId ? worktreeDir(config, workspaceId, worktreeId) : undefined,
     );
     return read(
       {
@@ -177,7 +183,7 @@ export function createDaemonHookSourceHost(
     const repo = config.repos.find((candidate) => candidate.id === repoId);
     if (!repo) throw new DaemonHookSourceRepoNotFoundError(workspaceId, repoId);
     const workspaceRootPath = worktreeId
-      ? worktreeDir(workspaceId, worktreeId)
+      ? worktreeDir(config, workspaceId, worktreeId)
       : undefined;
     const repoPath = workspaceRootPath
       ? join(workspaceRootPath, 'repos', repoId)

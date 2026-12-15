@@ -10,8 +10,8 @@ import type {
 import {
   CanopyOperationError,
   canopyCapabilityUnavailableError,
-  type CanopyHandlerContext,
-} from '@canopy/core-runtime';
+} from '@canopy/core-runtime/runtime/errors';
+import { type CanopyHandlerContext } from '@canopy/core-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 
 /** Where a scope's chats are read; defaults to Electron main's chat state. */

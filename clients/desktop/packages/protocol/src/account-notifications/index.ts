@@ -12,10 +12,6 @@ export interface InstallUpdateEmailPreference {
   enabled: boolean;
 }
 
-/** On by default, including for users who existed before the preference. */
-export const DEFAULT_INSTALL_UPDATE_EMAIL_PREFERENCE: InstallUpdateEmailPreference =
-  Object.freeze({ enabled: true });
-
 /**
  * Account notification preferences served by
  * `/api/account/notification-preferences` and

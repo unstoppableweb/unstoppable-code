@@ -59,6 +59,13 @@ function reason(error: unknown): string {
 export async function runDaemonW5Recovery(
   options: DaemonW5RecoveryOptions,
 ): Promise<void> {
+  // Genuinely POSIX-only on win32 by design (not missing named-pipe transport
+  // wiring): W5 maintenance (packages/core-runtime/src/node/w5/maintenance.ts:233-237),
+  // W5 maintenance exclusion (packages/core-platform/src/w5-maintenance-exclusion.ts:301),
+  // the in-process path (apps/desktop-app/src/main/lib/w5-maintenance.ts:236), and
+  // startup-claim coordination (daemon.ts:2501 / electron-daemon-host.ts:1533)
+  // deliberately refuse or omit win32 outside the offline-migration reopen guard.
+  // Windows W5 cold recovery is an open gap for the W5 activation slice (Mike / CAN-5786).
   if (options.os === 'win32')
     throw new W5MaintenanceRefusedError('platform-unsupported');
   const { dataRoot, auth } = options;
@@ -87,6 +94,9 @@ export async function runDaemonW5Recovery(
       throw new W5MaintenanceRefusedError('runtime-unavailable');
   }
   const endpoints = platform.endpoints;
+  // Cold W5 recovery is genuinely POSIX-only (see win32 refusal above); this
+  // guard reflects those deeper W5 maintenance/exclusion/claim invariants, not
+  // pending named-pipe wiring.
   if (endpoints.semantics !== 'filesystem-socket')
     throw new W5MaintenanceRefusedError('platform-unsupported');
   const self = await platform.supervision.inspectProcess({ pid: process.pid });

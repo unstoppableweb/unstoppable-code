@@ -293,6 +293,7 @@ function refusalWireError(
         NEVER,
         error,
       );
+    case 'create-abandoned':
     case 'invalid-state':
       if (typeof details.capture === 'string')
         return wireError(

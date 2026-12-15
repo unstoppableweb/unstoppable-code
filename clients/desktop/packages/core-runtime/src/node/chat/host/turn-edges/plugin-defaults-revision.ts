@@ -1,0 +1,1 @@
+export { getInheritedPluginDefaultsRevision } from './port';

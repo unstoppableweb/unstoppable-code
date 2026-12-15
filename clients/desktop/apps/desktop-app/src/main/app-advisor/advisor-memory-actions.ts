@@ -1,5 +1,5 @@
 import { BRAND } from '@canopy/brand/current';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type {
   MemoryImportSourcesListResult,
   MemorySnapshotListResult,

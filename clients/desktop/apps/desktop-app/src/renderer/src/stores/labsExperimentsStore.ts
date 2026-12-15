@@ -213,6 +213,23 @@ export function useLabsExperimentEnabled(experimentId: string): boolean {
 }
 
 /**
+ * True once a ready snapshot reports the experiment off. One still loading
+ * says nothing, where {@link useLabsExperimentEnabled} reads false: the Bot
+ * renderer leaves the Orchestrator's Primary only on this (BOTS-20).
+ */
+export function useLabsExperimentKnownOff(experimentId: string): boolean {
+  const knownOff = useLabsExperimentsStore(
+    (state) =>
+      state.snapshot?.ready === true &&
+      !isLabsExperimentEnabled(state.snapshot, experimentId),
+  );
+  useEffect(() => {
+    ensureLabsExperimentsSubscription();
+  }, []);
+  return knownOff;
+}
+
+/**
  * Sidebar nav keys owned by experiments that are off, including E2E fixture
  * entries only main's snapshot carries. Every registered key is hidden until
  * a ready snapshot arrives. Stable between changes.

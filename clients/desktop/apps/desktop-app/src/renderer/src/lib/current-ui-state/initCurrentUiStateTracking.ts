@@ -176,6 +176,9 @@ export function initCurrentUiStateTracking(): () => void {
       useCurrentUiStateStore.getState().updateSlice('appAdvisor.window', {
         activeWorkEntryId: state.activeWorkEntryId,
         activeChatId: state.activeChatId,
+        // The Bot page's selected entry; the mirror reads it as seen while
+        // the page is on screen (CAN-9868).
+        shownWorkEntryId: state.shownWorkEntryId ?? null,
         navCollapsed: state.navCollapsed,
         groupEditorId: state.groupEditorId ?? null,
         // The custom Bot the Bot renderer shows; `useShownCustomBot` reads it

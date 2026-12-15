@@ -17,10 +17,12 @@ export function isPathInside(parentDir: string, childPath: string): boolean {
   );
 }
 
-// Windows has no O_NOFOLLOW; there the component walk and the identity check
-// below still refuse links and swaps.
+// Windows has no O_NOFOLLOW or O_NONBLOCK; there the component walk and the
+// identity check below still refuse links and swaps.
 const NO_FOLLOW_FLAG: number =
   'O_NOFOLLOW' in fsConstants ? fsConstants.O_NOFOLLOW : 0;
+const NON_BLOCK_FLAG: number =
+  'O_NONBLOCK' in fsConstants ? fsConstants.O_NONBLOCK : 0;
 
 export type ContainedPathRefusal =
   | 'outside-root'
@@ -79,6 +81,37 @@ export async function resolveContainedRealPath(
 }
 
 /**
+ * Resolves `candidate` inside `root` by real path alone: a link anywhere
+ * below the root is followed, and the candidate passes only when its real
+ * path is the root's or inside it. Returns the candidate as given, not its
+ * target. A missing root or candidate rejects with its ENOENT error.
+ */
+export async function resolveRealPathInside(
+  root: string,
+  candidate: string,
+): Promise<string> {
+  const resolvedCandidate = path.resolve(candidate);
+  if (!isEntryInside(path.resolve(root), resolvedCandidate)) {
+    throw new ContainedPathRefusedError('outside-root');
+  }
+  if (!isEntryInside(await realpath(root), await realpath(resolvedCandidate))) {
+    throw new ContainedPathRefusedError('outside-root');
+  }
+  return resolvedCandidate;
+}
+
+/** Inside or equal, where an entry whose name starts with `..` is inside. */
+function isEntryInside(parentDir: string, childPath: string): boolean {
+  const relative = path.relative(parentDir, childPath);
+  return (
+    relative === '' ||
+    (relative !== '..' &&
+      !relative.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relative))
+  );
+}
+
+/**
  * Opens a regular file inside `root` through {@link resolveContainedRealPath}.
  * The open refuses a final symbolic link where the platform supports it.
  * Containment is then checked again with the file held open: the walk must
@@ -97,7 +130,10 @@ export async function withContainedFile<T>(
   }
   let handle;
   try {
-    handle = await open(filePath, fsConstants.O_RDONLY | NO_FOLLOW_FLAG);
+    handle = await open(
+      filePath,
+      fsConstants.O_RDONLY | NO_FOLLOW_FLAG | NON_BLOCK_FLAG,
+    );
   } catch (error) {
     if (isLinkLoopError(error)) {
       throw new ContainedPathRefusedError('symbolic-link');

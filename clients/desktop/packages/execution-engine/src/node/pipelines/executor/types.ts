@@ -60,7 +60,7 @@ import type {
 import type { ApprovalMode } from '@canopy/execution-engine/types/approvals';
 import type { ChatModel } from '@canopy/execution-engine/types/chat-models';
 import type { PersistedChatMessage } from '@canopy/agent-transcript';
-import type { ThinkingLevel } from '@canopy/execution-engine/types/thinking';
+import type { StandardThinkingLevel } from '@canopy/protocol/thinking';
 import type {
   ModelHarness,
   ModelHarnessInvocation,
@@ -938,7 +938,7 @@ export interface AgentPromptWorkerRequest {
    */
   resumeSessionId?: string;
   model?: ChatModel;
-  thinkingLevel?: ThinkingLevel;
+  thinkingLevel?: StandardThinkingLevel;
   permission?: AgentPromptWorkerPermission;
   /** Explicit Canopy policy for the unattended worker's approval hook. */
   approvalMode?: ApprovalMode;
@@ -1004,7 +1004,7 @@ export interface CodexPromptRunnerRequest {
   resumeSessionId?: string;
   model?: ChatModel;
   harnessInvocation?: ModelHarnessInvocation;
-  thinkingLevel?: ThinkingLevel;
+  thinkingLevel?: StandardThinkingLevel;
   fastMode: boolean;
   totalTimeoutMs: number;
   permissionPreset: PermissionPreset;
@@ -1133,7 +1133,7 @@ export interface CursorPromptRunner {
 }
 
 export interface CopilotPromptRunnerRequest extends CursorPromptRunnerRequest {
-  thinkingLevel?: ThinkingLevel;
+  thinkingLevel?: StandardThinkingLevel;
 }
 export type CopilotPromptRunnerResult = CodexPromptRunnerResult;
 export interface CopilotPromptRunner {
@@ -1143,7 +1143,7 @@ export interface CopilotPromptRunner {
 }
 
 export interface OpenCodePromptRunnerRequest extends CursorPromptRunnerRequest {
-  thinkingLevel?: ThinkingLevel;
+  thinkingLevel?: StandardThinkingLevel;
   /** Captured pipeline scope, never the current navigation selection. */
   worktreeId?: string;
   executionContext?: string;
@@ -1504,7 +1504,7 @@ export interface ExecutionHandle {
 export type PipelineLike = Pipeline | NormalizedPipeline;
 
 export interface AntigravityPromptRunnerRequest extends CursorPromptRunnerRequest {
-  thinkingLevel?: ThinkingLevel;
+  thinkingLevel?: StandardThinkingLevel;
 }
 export type AntigravityPromptRunnerResult = CodexPromptRunnerResult;
 export interface AntigravityPromptRunner {

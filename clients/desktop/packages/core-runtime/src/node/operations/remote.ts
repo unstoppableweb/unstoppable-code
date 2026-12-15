@@ -117,6 +117,11 @@ export interface RemoteOperationServiceOptions {
   /** As `OperationServiceOptions.onError`. */
   readonly onError?: (error: unknown, context: string) => void;
   /**
+   * How long one call waits during a quit, in ms;
+   * {@link REMOTE_OPERATION_QUIT_CALL_WITHIN_MS} by default.
+   */
+  readonly quitCallWithinMs?: number;
+  /**
    * How long an admission's session must answer when the background service
    * might not be running, in ms; {@link REMOTE_OPERATION_ADMIT_WITHIN_MS} by
    * default.
@@ -176,6 +181,21 @@ export function isOwnerConnectionLate(error: unknown): boolean {
     error.underlying === OWNER_CONNECTION_LATE
   );
 }
+
+/**
+ * How long one ledger call waits during a quit (CAN-6986): quit must not
+ * wait on a background service that isn't answering. Unfinished work stays
+ * recorded, and the next launch reconciles it.
+ */
+export const REMOTE_OPERATION_QUIT_CALL_WITHIN_MS = 1_500;
+
+/** Total quit budget, excluding the two bounded checkpoint settlement writes. */
+export const REMOTE_OPERATION_QUIT_BUDGET_MS = 5_000;
+
+/** What a call a quit cut off carries (CAN-6986, the quit hang). */
+const OWNER_CONNECTION_QUITTING = Object.freeze({
+  ownerConnection: 'quitting',
+});
 
 const AWAITING_PAGE = 500;
 const LIST_PAGE = 500;
@@ -287,6 +307,30 @@ function closedError(): OperationLedgerError {
   );
 }
 
+/** A call a quit cut off before it sent anything. */
+function quittingError(): OperationLedgerError {
+  return new OperationLedgerError(
+    'WRITER_UNAVAILABLE',
+    "The background service didn't answer before quit.",
+    OWNER_CONNECTION_QUITTING,
+  );
+}
+
+/** A call waiting on the owner session, which a quit can end. */
+interface QuitBoundCall {
+  readonly arm: (ms: number) => void;
+  readonly cut: () => void;
+  readonly clock?: QuitCallClock;
+}
+
+/**
+ * One call's share of a quit: its session opening and its reply share one
+ * per-call bound, counted from the first moment the quit bounds the call.
+ */
+interface QuitCallClock {
+  startedAt?: number;
+}
+
 function claimOf(domain: OperationDomain): {
   domain: string;
   kinds: string[];
@@ -374,10 +418,14 @@ function notRunningRefusal(): OperationLedgerError {
  * `work`'s answer, or the ledger's unavailable error once `ms` pass without
  * it. The work itself is left to finish for later calls.
  */
-function settleWithin<T>(work: Promise<T>, ms: number): Promise<T> {
+function settleWithin<T>(
+  work: Promise<T>,
+  ms: number,
+  timeout: () => Error = notRunningRefusal,
+): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(notRunningRefusal()), ms);
+    timer = setTimeout(() => reject(timeout()), ms);
     timer.unref?.();
   });
   work.catch(() => undefined);
@@ -445,6 +493,14 @@ export class RemoteOperationService implements OperationServicePort {
   private eventRecovery: EventRecoveryEpisode | null = null;
   private readonly waits = new Set<TerminalWait>();
   private closed = false;
+  private quit: {
+    readonly endsAt: number;
+    checkpoint?: {
+      delegationId?: string;
+      parentOperationId?: string;
+    };
+  } | null = null;
+  private readonly quitBound = new Set<QuitBoundCall>();
   private readonly ownerRun: string;
   /**
    * The ledger's run, as `ledgerId:claimId`, and the kinds whose awaiting
@@ -496,6 +552,21 @@ export class RemoteOperationService implements OperationServicePort {
     );
   }
 
+  /**
+   * Starts a quit (CAN-6986): from now on every call, including one already
+   * waiting, ends within its bound. Only an admitted shutdown checkpoint
+   * can settle after `budgetMs`, on the already registered connection.
+   */
+  beginShutdown(budgetMs = REMOTE_OPERATION_QUIT_BUDGET_MS): void {
+    if (this.quit) return;
+    this.quit = { endsAt: Date.now() + budgetMs };
+    for (const call of this.quitBound) call.arm(this.quitWithin(call.clock));
+    const end = setTimeout(() => {
+      for (const call of [...this.quitBound]) call.cut();
+    }, budgetMs);
+    end.unref?.();
+  }
+
   /** The owner session's ledger run started and its domains are claimed. */
   async ready(): Promise<void> {
     await this.connected();
@@ -511,24 +582,26 @@ export class RemoteOperationService implements OperationServicePort {
    * check it before saving anything.
    */
   async admitting(options?: { readonly live?: boolean }): Promise<void> {
+    const clock: QuitCallClock = {};
     if (!options?.live) {
-      await this.session(this.admitWithin());
+      await this.session(this.admitWithin(), clock);
       return;
     }
-    const liveness = await this.liveness();
+    const liveness = await this.quitLiveness(clock);
     if (liveness === 'not-running') throw notRunningRefusal();
     if (liveness === 'running') {
       const { transport } = await settleWithin(
-        this.unlessStopped(this.openSession()),
+        this.unlessStopped(this.openSession(clock)),
         this.options.liveSessionCeilingMs ??
           REMOTE_OPERATION_LIVE_SESSION_CEILING_MS,
       );
-      await ownerSessionAnswering(transport, this.admitWithin());
+      await this.quitProbe(transport, this.admitWithin(), clock);
       return;
     }
-    await ownerSessionAnswering(
-      this.session().then(({ transport }) => transport),
+    await this.quitProbe(
+      this.session(undefined, clock).then(({ transport }) => transport),
       this.admitWithin(),
+      clock,
     );
   }
 
@@ -707,14 +780,28 @@ export class RemoteOperationService implements OperationServicePort {
     ).lease;
   }
 
-  acceptDispatch(
+  async acceptDispatch(
     request: Parameters<OperationService['acceptDispatch']>[0],
     dispatch: Parameters<OperationService['acceptDispatch']>[1],
   ): ReturnType<OperationService['acceptDispatch']> {
-    return this.instruct('core.operationLedger.acceptDispatch', {
-      request,
-      dispatch,
-    });
+    const accepted = await this.instruct(
+      'core.operationLedger.acceptDispatch',
+      {
+        request,
+        dispatch,
+      },
+    );
+    if (
+      this.quit &&
+      request.kind === 'worker.pipeline.recovery.checkpoint' &&
+      accepted.result.status === 'accepted'
+    ) {
+      this.quit.checkpoint ??= {
+        delegationId: accepted.delegation.delegationId,
+        parentOperationId: request.parentOperationId,
+      };
+    }
+    return accepted;
   }
 
   markDispatched(
@@ -741,10 +828,12 @@ export class RemoteOperationService implements OperationServicePort {
     delegationId: string,
     settlement: Parameters<OperationService['settleDispatch']>[1],
   ): ReturnType<OperationService['settleDispatch']> {
-    return this.instruct('core.operationLedger.settleDispatch', {
+    return this.settleInstruction(
+      'core.operationLedger.settleDispatch',
+      { delegationId, settlement: forLedger(settlement) },
+      'delegationId',
       delegationId,
-      settlement: forLedger(settlement),
-    });
+    );
   }
 
   async get(operationId: string): Promise<OperationRecord | null> {
@@ -888,10 +977,12 @@ export class RemoteOperationService implements OperationServicePort {
     return this.orRecord('finish', async () => {
       const send = async (): Promise<OperationRecord | null> =>
         (
-          await this.instruct('core.operationLedger.finishOrRecord', {
+          await this.settleInstruction(
+            'core.operationLedger.finishOrRecord',
+            { operationId, terminal: forLedger(terminal) },
+            'parentOperationId',
             operationId,
-            terminal: forLedger(terminal),
-          })
+          )
         ).operation;
       try {
         return await send();
@@ -1074,8 +1165,11 @@ export class RemoteOperationService implements OperationServicePort {
    * new client is a new owner session: its domains are claimed again and
    * the ledger starts a new run.
    */
-  private async connected(within?: number): Promise<OperationLedgerTransport> {
-    return (await this.session(within)).transport;
+  private async connected(
+    within?: number,
+    clock?: QuitCallClock,
+  ): Promise<OperationLedgerTransport> {
+    return (await this.session(within, clock)).transport;
   }
 
   private admitWithin(): number {
@@ -1091,17 +1185,45 @@ export class RemoteOperationService implements OperationServicePort {
    */
   private async session(
     within?: number,
+    clock?: QuitCallClock,
   ): Promise<SessionRun & { transport: OperationLedgerTransport }> {
-    if (within === undefined) return this.openSession();
-    const liveness = await this.liveness();
+    if (within === undefined) return this.openSession(clock);
+    const liveness = await this.quitLiveness(clock);
     if (liveness === 'not-running') throw notRunningRefusal();
-    const opening = this.openSession();
+    const opening = this.openSession(clock);
     if (liveness === 'running') return this.unlessStopped(opening);
-    await ownerSessionAnswering(
+    await this.quitProbe(
       opening.then(({ transport }) => transport),
       within,
+      clock,
     );
     return opening;
+  }
+
+  /**
+   * The owner-session probe before an admission, which a quit bounds
+   * (CAN-6986): once the quit's budget is spent it sends nothing.
+   */
+  private quitProbe(
+    transport: Promise<OperationLedgerTransport> | OperationLedgerTransport,
+    within: number,
+    clock?: QuitCallClock,
+  ): Promise<void> {
+    if (this.quitSpent()) {
+      void Promise.resolve(transport).catch(() => undefined);
+      return Promise.reject(quittingError());
+    }
+    return this.quitBounded(
+      ownerSessionAnswering(transport, within),
+      quittingError,
+      clock,
+    );
+  }
+
+  /** The liveness read before an admission, which a quit bounds (CAN-6986). */
+  private quitLiveness(clock?: QuitCallClock): Promise<OwnerLiveness> {
+    if (this.quitSpent()) return Promise.reject(quittingError());
+    return this.quitBounded(this.liveness(), quittingError, clock);
   }
 
   private async liveness(): Promise<OwnerLiveness> {
@@ -1133,7 +1255,16 @@ export class RemoteOperationService implements OperationServicePort {
     return Promise.race([work, stopped]).finally(() => stop());
   }
 
-  private async openSession(): Promise<
+  /** The session's opening, which a quit bounds (CAN-6986). */
+  private openSession(
+    clock?: QuitCallClock,
+  ): Promise<SessionRun & { transport: OperationLedgerTransport }> {
+    // Once a quit's budget is spent, no new connection or registration starts.
+    if (this.quitSpent()) return Promise.reject(quittingError());
+    return this.quitBounded(this.connectSession(), quittingError, clock);
+  }
+
+  private async connectSession(): Promise<
     SessionRun & { transport: OperationLedgerTransport }
   > {
     if (this.closed) throw closedError();
@@ -1157,6 +1288,7 @@ export class RemoteOperationService implements OperationServicePort {
       throw this.eventsLost ?? fromRemote(error);
     }
     if (this.closed) throw closedError();
+    if (this.quitSpent()) throw quittingError();
     const current = this.registration;
     if (current && (current.transport === transport || current !== observed))
       return this.awaitRegistration(current);
@@ -1566,6 +1698,7 @@ export class RemoteOperationService implements OperationServicePort {
   }
 
   private scheduleEventRecovery(episode: EventRecoveryEpisode): void {
+    if (this.quit) return;
     if (
       this.eventRecovery !== episode ||
       episode.retry ||
@@ -1596,6 +1729,7 @@ export class RemoteOperationService implements OperationServicePort {
   private async attemptEventRecovery(
     episode: EventRecoveryEpisode,
   ): Promise<void> {
+    if (this.quit) return;
     if (this.eventRecovery !== episode || this.registration || episode.attempt)
       return;
     const attempt = new AbortController();
@@ -1959,6 +2093,8 @@ export class RemoteOperationService implements OperationServicePort {
     send: () => Promise<T>,
     unknown: OperationLedgerOutcomeUnknownError,
   ): Promise<T | OperationRecord> {
+    // During a quit the outcome stays unknown for the next launch to reconcile.
+    if (this.quit) throw unknown;
     const current = await this.recover(() => this.get(operationId), unknown);
     if (!current || !isTerminalOperationStatus(current.status)) return send();
     if (current.status === terminal.status) return current;
@@ -2028,8 +2164,43 @@ export class RemoteOperationService implements OperationServicePort {
     name: N,
     params: CanopySchemaOutput<Queries[N]['params']>,
   ): Promise<CanopySchemaOutput<Queries[N]['result']>> {
-    const transport = await this.connected();
-    return this.request(() => transport.query(name, params));
+    const clock: QuitCallClock = {};
+    const transport = await this.connected(undefined, clock);
+    return this.request(() => transport.query(name, params), undefined, clock);
+  }
+
+  // Draining starts and pausing workflows can outlast the ordinary quit
+  // budget. Reserve one per-call bound each for this dispatch and its
+  // parent. Never reopen a session or extend the deadline for other work.
+  private async settleInstruction<
+    N extends
+      | 'core.operationLedger.settleDispatch'
+      | 'core.operationLedger.finishOrRecord',
+  >(
+    name: N,
+    params: CanopySchemaInput<Instructions[N]['params']>,
+    key: 'delegationId' | 'parentOperationId',
+    id: string,
+  ): Promise<CanopySchemaOutput<Instructions[N]['result']>> {
+    const checkpoint = this.quit?.checkpoint;
+    if (!checkpoint || checkpoint[key] !== id)
+      return this.instruct(name, params);
+    delete checkpoint[key];
+    if (!this.registration?.registered || this.eventsLost)
+      throw quittingError();
+    try {
+      return await settleWithin(
+        this.registration.transport.instruction(name, params),
+        this.options.quitCallWithinMs ?? REMOTE_OPERATION_QUIT_CALL_WITHIN_MS,
+        () =>
+          new OperationLedgerOutcomeUnknownError(
+            name,
+            OWNER_CONNECTION_QUITTING,
+          ),
+      );
+    } catch (error) {
+      throw fromRemote(error, name);
+    }
   }
 
   private async instruct<N extends InstructionName>(
@@ -2037,15 +2208,88 @@ export class RemoteOperationService implements OperationServicePort {
     params: CanopySchemaInput<Instructions[N]['params']>,
     within?: number,
   ): Promise<CanopySchemaOutput<Instructions[N]['result']>> {
-    const transport = await this.connected(within);
-    return this.request(() => transport.instruction(name, params), name);
+    const clock: QuitCallClock = {};
+    const transport = await this.connected(within, clock);
+    return this.request(() => transport.instruction(name, params), name, clock);
   }
 
-  private async request<T>(call: () => Promise<T>, sent?: string): Promise<T> {
+  private async request<T>(
+    call: () => Promise<T>,
+    sent?: string,
+    clock?: QuitCallClock,
+  ): Promise<T> {
+    // Past a quit's budget nothing more is sent.
+    if (this.quitSpent()) throw quittingError();
     try {
-      return await call();
+      return await this.quitBounded(
+        call(),
+        () =>
+          // A write already sent may have landed.
+          sent === undefined
+            ? quittingError()
+            : new OperationLedgerOutcomeUnknownError(
+                sent,
+                OWNER_CONNECTION_QUITTING,
+              ),
+        clock,
+      );
     } catch (error) {
       throw fromRemote(error, sent);
     }
+  }
+
+  /** Whether a quit began and its budget is spent. */
+  private quitSpent(): boolean {
+    return this.quit !== null && this.quit.endsAt <= Date.now();
+  }
+
+  /**
+   * How long a call may still wait in the quit, if one began. With `clock`,
+   * the call's phases share one per-call bound from its first bounded moment.
+   */
+  private quitWithin(clock?: QuitCallClock): number {
+    if (!this.quit) return Infinity;
+    const now = Date.now();
+    let perCall =
+      this.options.quitCallWithinMs ?? REMOTE_OPERATION_QUIT_CALL_WITHIN_MS;
+    if (clock) {
+      clock.startedAt ??= now;
+      perCall -= now - clock.startedAt;
+    }
+    return Math.max(0, Math.min(perCall, this.quit.endsAt - now));
+  }
+
+  /**
+   * `work`, which a quit ends with `cutOff()`'s error once its bound passes,
+   * including a call that was already waiting when the quit began. The work
+   * itself is left to finish; nothing waits on it.
+   */
+  private quitBounded<T>(
+    work: Promise<T>,
+    cutOff: () => Error,
+    clock?: QuitCallClock,
+  ): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let end: (error: Error) => void = () => undefined;
+    const cut = new Promise<never>((_, reject) => {
+      end = reject;
+    });
+    cut.catch(() => undefined);
+    work.catch(() => undefined);
+    const call: QuitBoundCall = {
+      arm: (ms) => {
+        clearTimeout(timer);
+        timer = setTimeout(call.cut, ms);
+        timer.unref?.();
+      },
+      cut: () => end(cutOff()),
+      clock,
+    };
+    this.quitBound.add(call);
+    if (this.quit) call.arm(this.quitWithin(clock));
+    return Promise.race([work, cut]).finally(() => {
+      clearTimeout(timer);
+      this.quitBound.delete(call);
+    });
   }
 }

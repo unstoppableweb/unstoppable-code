@@ -136,3 +136,28 @@ export function buildAppAdvisorUserPromptEvent<Message>(
     canopy_persisted_messages: [persistedMessage],
   };
 }
+
+/**
+ * A handed-off prompt's `:accepted` write, retried on demand (CAN-9964). A
+ * landed write is never repeated, a call after a failed one writes again, and
+ * a call that joins a write still running writes once more if it fails. The
+ * dispatcher calls it right after the hand-off and before each provider event,
+ * so it lands before the turn's output, and logs a failure: the provider has
+ * the prompt, so nothing here fails the send.
+ */
+export function retryableAcceptance(
+  write: () => Promise<void>,
+): () => Promise<void> {
+  let landed: Promise<void> | undefined;
+  const attempt = (): Promise<void> => {
+    if (!landed) {
+      const running = write();
+      landed = running;
+      void running.catch(() => {
+        if (landed === running) landed = undefined;
+      });
+    }
+    return landed;
+  };
+  return () => landed?.catch(attempt) ?? attempt();
+}

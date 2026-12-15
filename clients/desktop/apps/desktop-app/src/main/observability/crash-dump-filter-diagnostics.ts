@@ -1,4 +1,4 @@
-import type { CrashDumpClassification } from '@canopy/desktop-instrumentation/electron/main';
+import type { CrashDumpClassification } from '@canopy/desktop-instrumentation/node';
 import type { AppDiagnosticRecord } from './service';
 
 /**

@@ -5,7 +5,7 @@ import type {
   WorkspaceRepoData,
 } from '@canopy/desktop-shared/types';
 import { getManifestRepoById, readCanopyJson } from './canopy-json';
-import { getBaselineReadPath } from './repo-shadow';
+import { getBaselineReadPath } from './workspace-reference-repo';
 import { readWorkspaceConfig } from './workspace-persistence';
 
 /** The workspace has no repository with this id. */

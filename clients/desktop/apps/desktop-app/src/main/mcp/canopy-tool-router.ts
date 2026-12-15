@@ -1,12 +1,5 @@
-import {
-  requestSecrets,
-  secretToolAgentName,
-} from '../agent-secrets/request-secrets';
+import { secretToolAgentName } from '../agent-secrets/request-secrets';
 import { agentSecretUseTools } from '../agent-secrets/secret-tool-runtime';
-import {
-  windowAgentInterfacePort,
-  type AgentInterfacePort,
-} from '../agents/agent-interface-port';
 import { isRunWithSecretsSupported } from '../agent-secrets/feature-gate';
 import { isWatchDelegatesCompatibilityName } from '@canopy/desktop-shared/node/delegation/watch-delegates-tombstone';
 import { randomUUID } from 'node:crypto';
@@ -15,19 +8,22 @@ import { BRAND } from '@canopy/brand/current';
 import type { ClaudeTerminalHookCallbackBody } from '@canopy/desktop-shared/lib/desktop-integration-transport';
 import {
   isAgentSecretInjectedToolKey,
-  ASK_USER_TIMEOUT_MS,
   CANOPY_INJECTED_TOOL_REGISTRY,
-  CANOPY_INJECTED_TOOL_SURFACE_ALLOWLISTS,
   isCodeGraphInjectedToolKey,
   isInvocationKeyedInjectedToolKey,
   isLedgerInjectedToolKey,
   type CanopyInjectedToolKey,
-  type CanopyInjectedToolSurface,
 } from '@canopy/execution-engine/lib/canopy-injected-tools';
+import {
+  ASK_USER_TIMEOUT_MS,
+  CANOPY_INJECTED_TOOL_SURFACE_ALLOWLISTS,
+  type CanopyInjectedToolSurface,
+} from '@canopy/execution-engine/lib/canopy-injected-tool-surfaces';
 import {
   APP_ADVISOR_TOOL_REGISTRY,
   isAppAdvisorLedgerToolKey,
-  isAppAdvisorMemoryToolKey,
+  isAppAdvisorBotChatToolKey,
+  isAppAdvisorDecisionToolKey,
   type AppAdvisorToolKey,
 } from '@canopy/desktop-shared/lib/app-advisor-tools';
 import type { PipelineEditorToolKey } from '@canopy/desktop-shared/lib/pipeline-editor-tools';
@@ -101,7 +97,7 @@ import {
 } from './canopy-route-tools';
 import type { InterfaceToolRequests } from './interface-tool-requests';
 import type { InterfaceToolName } from '@canopy/protocol/canopy-core';
-import { hasInterfaceTool } from '../agents/interface-tool-binding';
+import { hasInterfaceTool } from '@canopy/desktop-shared/node/agent/interface-tool-binding';
 import {
   isPipelineAgentActionToolKey,
   pipelineAgentActionChatId,
@@ -118,6 +114,12 @@ export interface CanopyMcpRequestContext {
    * undefined when it arrived with no turn; absent when nothing was captured.
    */
   admittedTurnSignal?: AbortSignal;
+  /**
+   * RunApprovedAction (CAN-10157 S6c): the stored call whose direct
+   * transport the proxy gave this reply, or null when it couldn't read one.
+   * The run refuses any other stored call before its claim.
+   */
+  approvedRunTransportFor?: string | null;
 }
 
 export type ClaudeTerminalHookHandler = (
@@ -166,6 +168,13 @@ export interface CanopyWorktreeSessionRoute {
    * ReadMemory. Never restored from a persisted route.
    */
   appAdvisorMemoryTools?: { readonly provider: string };
+  /**
+   * Host-only: set only for an Orchestrator route of a Bot chat session that
+   * has the memory tools and started with the Bot modes switch on
+   * (CAN-10156). Without it the route neither advertises nor runs
+   * RecordDecision. Never restored from a persisted route.
+   */
+  appAdvisorDecisionTool?: true;
   /**
    * Host-only: set only by a pipeline agent step's host after its own
    * exposure check (a `dangerous_all` Claude or Codex step in a real project,
@@ -256,6 +265,8 @@ const KEYED_BY_TOOL_CALL: ReadonlySet<string> = new Set([
   // An automation run's artifact republish (CAN-8019): a retried call
   // replays; a later run's call publishes again.
   'shared_artifact.republish',
+  // An agent's artifact publish: a retried call replays its create.
+  'shared_artifact.publish',
   // A comment posted on the chat's shared run (CAN-4169).
   'shared_run.comment.create',
   'shared_run.comment.reply',
@@ -513,10 +524,15 @@ export class CanopyToolRouter {
           result: toMcpToolResult(ledgerUnavailableResult('no_ledger_scope')),
         };
       }
-      // Memory calls run only for a Bot chat session that started with the
-      // memory tools; any other route refuses before any approval prompt.
-      const isMemoryCall = isAppAdvisorMemoryToolKey(canonicalKey);
-      if (isMemoryCall && route.appAdvisorMemoryTools === undefined) {
+      // Memory calls and RunApprovedAction run only for a Bot chat session
+      // that started with the memory tools; any other route refuses before
+      // any approval prompt.
+      const isBotChatCall = isAppAdvisorBotChatToolKey(canonicalKey);
+      if (isBotChatCall && route.appAdvisorMemoryTools === undefined) {
+        return jsonRpcError(id, -32602, 'Unknown Orchestrator MCP tool');
+      }
+      const isDecisionCall = isAppAdvisorDecisionToolKey(canonicalKey);
+      if (isDecisionCall && route.appAdvisorDecisionTool !== true) {
         return jsonRpcError(id, -32602, 'Unknown Orchestrator MCP tool');
       }
       const args = isRecord(params.arguments) ? params.arguments : {};
@@ -561,7 +577,10 @@ export class CanopyToolRouter {
           ...(route.interfaceTools
             ? { interfaceTools: route.interfaceTools }
             : {}),
-          ...(isLedgerCall && route.ledgerTools
+          // RunApprovedAction runs its stored call in this call's context
+          // (CAN-10157), so it carries the session tools that call needs.
+          ...((isLedgerCall || canonicalKey === 'run_approved_action') &&
+          route.ledgerTools
             ? {
                 ...this.ledgerInvocationContext(nonce, id, params._meta),
                 ledgerRuntime: route.ledgerTools,
@@ -569,10 +588,17 @@ export class CanopyToolRouter {
             : {}),
           // A memory save keys its write by the provider invocation, so a
           // retried call writes once.
-          ...(isMemoryCall && route.appAdvisorMemoryTools
+          ...(isBotChatCall && route.appAdvisorMemoryTools
             ? {
                 ...this.ledgerInvocationContext(nonce, id, params._meta),
                 memoryTools: route.appAdvisorMemoryTools,
+              }
+            : {}),
+          ...(isDecisionCall ? { decisionTool: true } : {}),
+          ...(canonicalKey === 'run_approved_action' &&
+          requestContext?.approvedRunTransportFor !== undefined
+            ? {
+                approvedRunTransportFor: requestContext.approvedRunTransportFor,
               }
             : {}),
           // SetAutoArchive keys its write by the provider invocation too.
@@ -910,10 +936,7 @@ export class CanopyToolRouter {
       CANOPY_INJECTED_TOOL_SURFACE_ALLOWLISTS[surface].includes(
         'ask_user_question',
       );
-    // The worktree-action runtime's window and its interface port share one
-    // accessor.
-    const getWindow: AgentInterfacePort['legacyWindow'] = () =>
-      this.options.interfaceRequests.legacyWindow();
+    const interfacePort = this.options.interfaceRequests.interfacePort;
     return {
       ...(route.cwd &&
       chatVisualsEligible({
@@ -950,7 +973,7 @@ export class CanopyToolRouter {
       ...(route.secretRequests === true && askUserAllowed
         ? {
             requestSecrets: (input, options) =>
-              requestSecrets(
+              interfacePort.broker.requestSecrets(
                 {
                   scope: {
                     projectId: route.projectId,
@@ -958,8 +981,6 @@ export class CanopyToolRouter {
                     chatId: route.chatId,
                   },
                   sessionKey: route.sessionKey,
-                  getWindow: () =>
-                    this.options.interfaceRequests.legacyWindow(),
                   providerType: route.providerType ?? 'claude',
                   getApprovalMode: route.getApprovalMode ?? (() => 'ask'),
                   ...(route.model ? { model: route.model } : {}),
@@ -1141,7 +1162,7 @@ export class CanopyToolRouter {
             canonicalKey === 'start_forked_agent' ||
             canonicalKey === 'start_branched_agent'
           ? {
-              worktreeActionRuntime: {
+              worktreeActionRuntime: interfacePort.worktreeActionRuntime({
                 ...(route.turnSignal && requestContext?.signal
                   ? { signal: requestContext.signal }
                   : {}),
@@ -1161,9 +1182,7 @@ export class CanopyToolRouter {
                 ...(isCoworkWorkspace(route.projectId)
                   ? { executionScope: 'directory' as const }
                   : {}),
-                getWindow,
-                interfacePort: windowAgentInterfacePort(getWindow),
-              },
+              }),
             }
           : {}),
       ...(!(

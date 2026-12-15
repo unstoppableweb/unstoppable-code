@@ -35,15 +35,30 @@ import { createServer } from 'node:http';
 import {
   CANOPY_INJECTED_TOOL_REGISTRY,
   type CanopyInjectedToolKey,
-  type CanopyInjectedToolSurface,
 } from '@canopy/execution-engine/lib/canopy-injected-tools';
-import { buildCanopyDynamicToolSpecs } from '../../codex/canopy-dynamic-tools';
+import type { CanopyInjectedToolSurface } from '@canopy/execution-engine/lib/canopy-injected-tool-surfaces';
+import { buildCanopyDynamicToolSpecs } from '@canopy/core-runtime/node/agent/providers/codex';
 import {
   createDelegateCanopyTools,
   DELEGATE_SCRIPT_ACTION_TYPES,
 } from '../../agents/delegation/canopy-tools';
-import { windowAgentInterfacePort } from '../../agents/agent-interface-port';
+import { windowAgentInterfacePort } from '../../agent-host-adapters/window-agent-interface-port';
 import { McpHttpProxyService } from '../../mcp/http-proxy-service';
+import { z } from 'zod/v4';
+import {
+  canopyToolUnavailable,
+  executeCanopyToolCall,
+  RESIDENT_CANOPY_TOOL_KEYS,
+} from '@canopy/execution-engine/node/canopy-tools/execute';
+import * as executorSchemas from '@canopy/execution-engine/node/canopy-tools/input-schemas';
+import * as desktopDefinitions from '../../canopy-tools/definitions';
+import type * as DesktopCanopyTools from '../../canopy-tools/core';
+import { ledgerUnavailableResult } from '@canopy/execution-engine/node/ledger-tools/runtime';
+import {
+  saveCanopyToolMemory,
+  searchCanopyToolMemory,
+} from '@canopy/execution-engine/node/canopy-tools/session-operations';
+import { MEMORY_GRANTS } from '@canopy/protocol/canopy-core';
 
 const AGENT_ACTION_TOOL_KEYS: readonly CanopyInjectedToolKey[] = [
   'search_actions',
@@ -192,4 +207,261 @@ describe('agent action tool surface golden', () => {
       ).toMatchSnapshot();
     },
   );
+});
+
+// CAN-9911 A8: the daemon-resident executor parses with its own input
+// schemas, declared beside its ports. Until the desktop tool definitions move
+// beside them, each one must accept and produce exactly what the advertised
+// desktop definition does, refinements and transforms included.
+const EXECUTOR_SCHEMA_FIXTURES: Record<
+  keyof typeof executorSchemas,
+  readonly unknown[]
+> = {
+  askUserQuestionSchema: [
+    { questions: [{ question: 'Pick', options: ['a', 'b'] }] },
+    {
+      questions: [
+        { question: 'Pick', options: ['a', 'a'], control: 'buttons' },
+      ],
+    },
+    { questions: [{ question: 'Name', options: [], control: 'text' }] },
+    {
+      questions: [
+        {
+          question: 'Name',
+          options: ['x'],
+          control: 'text',
+          multiSelect: true,
+        },
+      ],
+    },
+    { questions: 'nope' },
+  ],
+  getScriptOutputSchema: [
+    { scriptId: 'dev' },
+    { scriptId: 'dev', repo: 'workspace-root', maxLines: 2000 },
+    { scriptId: 'dev', maxLines: 2001 },
+    {},
+  ],
+  getGitPreferencesSchema: [{ type: 'commit-message' }, { type: 'other' }],
+  saveMemorySchema: [
+    { text: 'remember', scope: 'user' },
+    { text: '', scope: 'team' },
+  ],
+  searchMemorySchema: [{ query: 'q' }, {}],
+  readMemorySchema: [{ scope: 'workspace', file: 'a.md' }, { scope: 'x' }],
+  readPipelineYamlSchema: [
+    { pipelineId: 'p', startLine: 2, endLine: 1 },
+    { pipelineId: 'p', ranges: [{ startLine: 5, endLine: 3 }] },
+    { pipelineId: 'p', pattern: 'x', context: 201 },
+    { pipelineId: 'p', ranges: [{ startLine: 1 }], ignoreCase: true },
+  ],
+  showFilesSchema: [
+    { files: [{ path: 'a.ts', view: 'diff', line: 0 }] },
+    { files: [{ path: 'a.ts', view: 'rich', line: 3 }] },
+    {
+      files: [{ path: 'a.ts', annotations: [{ startLine: 1, title: 't' }] }],
+    },
+    { files: [] },
+  ],
+  getFileCommentsSchema: [{}, { threadId: 't1' }, { threadId: 1 }],
+  respondToFileCommentSchema: [
+    { threadId: 't', body: 'b', resolve: true },
+    { threadId: 't' },
+  ],
+  searchChatsSchema: [
+    { query: '  q  ' },
+    { query: 'q', limit: 11 },
+    { query: 'q', extra: true },
+  ],
+  readChatExcerptSchema: [
+    { matchId: '6f1c1b5e-2a4b-4c4f-9a59-3a0f7d0f6f11' },
+    { matchId: 'not-a-uuid' },
+  ],
+};
+
+function parseOutcome(
+  schema: z.ZodType,
+  input: unknown,
+): { ok: boolean; value: string } {
+  const result = schema.safeParse(input);
+  return result.success
+    ? { ok: true, value: JSON.stringify(result.data) }
+    : {
+        ok: false,
+        value: JSON.stringify(
+          result.error.issues.map((issue) => [issue.path, issue.message]),
+        ),
+      };
+}
+
+describe('daemon-resident Canopy tool executor (CAN-9911 A8)', () => {
+  it.each(Object.keys(EXECUTOR_SCHEMA_FIXTURES))(
+    '%s matches the desktop definition',
+    (name) => {
+      const key = name as keyof typeof executorSchemas;
+      const executorSchema: z.ZodType = executorSchemas[key];
+      const desktopSchema: z.ZodType = desktopDefinitions[key];
+      expect(
+        z.toJSONSchema(executorSchema, { io: 'input', unrepresentable: 'any' }),
+      ).toEqual(
+        z.toJSONSchema(desktopSchema, { io: 'input', unrepresentable: 'any' }),
+      );
+      for (const input of EXECUTOR_SCHEMA_FIXTURES[key]) {
+        expect(parseOutcome(executorSchema, input)).toEqual(
+          parseOutcome(desktopSchema, input),
+        );
+      }
+    },
+  );
+
+  it('fails closed for every family a host does not bind', async () => {
+    const keys = Object.keys(
+      CANOPY_INJECTED_TOOL_REGISTRY,
+    ) as CanopyInjectedToolKey[];
+    const resident = new Set<CanopyInjectedToolKey>(RESIDENT_CANOPY_TOOL_KEYS);
+    for (const key of keys.filter((entry) => !resident.has(entry))) {
+      await expect(
+        executeCanopyToolCall(key, {}, { runtime: {} }),
+      ).resolves.toEqual(canopyToolUnavailable());
+    }
+    await expect(
+      executeCanopyToolCall('search_memory', { query: 'q' }, { runtime: {} }),
+    ).resolves.toEqual({
+      text: 'SearchMemory is unavailable in this chat.',
+      isError: true,
+    });
+  });
+
+  it('runs a resident family over the bound runtime callbacks', async () => {
+    const saveLocalMemory = jest.fn((request: unknown) =>
+      Promise.resolve(JSON.stringify(request)),
+    );
+    await expect(
+      executeCanopyToolCall(
+        'save_memory',
+        { text: 'remember', scope: 'user' },
+        { runtime: { saveLocalMemory } },
+        { invocationId: 'call-1' },
+      ),
+    ).resolves.toEqual({
+      text: JSON.stringify({
+        text: 'remember',
+        scope: 'user',
+        invocationId: 'call-1',
+      }),
+    });
+  });
+
+  it('runs resident families through the desktop binding (CAN-9911 A8-2)', async () => {
+    const { executeCanopyInjectedTool: executeDesktop } = jest.requireActual<
+      typeof DesktopCanopyTools
+    >('../../canopy-tools/core');
+    const runtime: {
+      requestUserAnswers: jest.Mock;
+      loadScriptOutput: jest.Mock;
+      saveLocalMemory: jest.Mock;
+    } = {
+      requestUserAnswers: jest.fn(),
+      loadScriptOutput: jest.fn(),
+      saveLocalMemory: jest.fn(function (
+        this: unknown,
+        request: unknown,
+      ): Promise<string> {
+        return Promise.resolve(
+          this === runtime ? JSON.stringify(request) : 'unbound',
+        );
+      }),
+    };
+    await expect(
+      executeDesktop('save_memory', { text: 't', scope: 'user' }, runtime, {
+        invocationId: 'call-2',
+      }),
+    ).resolves.toEqual({
+      text: JSON.stringify({
+        text: 't',
+        scope: 'user',
+        invocationId: 'call-2',
+      }),
+    });
+    // No durable watcher scope: the watcher output reader is not bound.
+    await expect(
+      executeDesktop('get_script_output', { scriptId: 'watcher:x' }, runtime),
+    ).resolves.toEqual({
+      text: 'Watcher output requires this chat’s durable scope.',
+      isError: true,
+    });
+    expect(runtime.loadScriptOutput).not.toHaveBeenCalled();
+    // A session that did not pass the Ledger gate keeps its old answer.
+    await expect(
+      executeDesktop('search_ledger_entries', {}, runtime),
+    ).resolves.toEqual(ledgerUnavailableResult('no_ledger_scope'));
+    // A session that passed it runs the Ledger tools over its own runtime.
+    const signal = new AbortController().signal;
+    const ledgerRuntime = {
+      execute: jest.fn().mockResolvedValue({ text: 'ledger result' }),
+    };
+    await expect(
+      executeDesktop(
+        'search_ledger_entries',
+        { query: 'q' },
+        { ...runtime, ledgerRuntime },
+        { invocationId: 'call-4', signal },
+      ),
+    ).resolves.toEqual({ text: 'ledger result' });
+    expect(ledgerRuntime.execute).toHaveBeenCalledWith(
+      'search_ledger_entries',
+      { query: 'q' },
+      { invocationId: 'call-4', signal },
+    );
+  });
+
+  it('runs the memory tools over the host dispatcher as their own principal', async () => {
+    const query = jest.fn().mockResolvedValue({ hits: [] });
+    const instruction = jest.fn().mockResolvedValue({ fileKey: 'user/a.md' });
+    const memory = { query, instruction };
+    const host = { clientInstanceId: 'host-1', authorityId: 'authority-1' };
+    const caller = (grant: string): object => ({
+      principalId: 'desktop-agent-memory',
+      clientInstanceId: 'host-1',
+      authorityId: 'authority-1',
+      interfaceKind: 'mcp',
+      grants: [grant],
+    });
+    await expect(
+      searchCanopyToolMemory(memory, host, {
+        query: 'q',
+        projectId: 'p',
+        worktreeId: 'w',
+      }),
+    ).resolves.toBe('No local memory found for "q".');
+    expect(query).toHaveBeenCalledWith(
+      'core.memory.search',
+      { scope: { workspaceId: 'p', worktreeId: 'w' }, query: 'q' },
+      { caller: caller(MEMORY_GRANTS.read) },
+    );
+    await expect(
+      saveCanopyToolMemory(memory, host, {
+        text: 'remember',
+        scope: 'user',
+        projectId: 'p',
+        worktreeId: 'w',
+        provider: 'claude',
+        chatId: 'chat-1',
+        invocationId: 'call-3',
+      }),
+    ).resolves.toBe('Saved user memory to user/a.md');
+    const idempotencyKey = 'agent-memory-save:chat-1:call-3';
+    expect(instruction).toHaveBeenCalledWith(
+      'core.memory.entry.append',
+      {
+        scope: { workspaceId: 'p', worktreeId: 'w' },
+        memory: 'user',
+        content: 'remember',
+        source: { provider: 'claude', chatId: 'chat-1' },
+        _meta: { idempotencyKey },
+      },
+      { caller: caller(MEMORY_GRANTS.write), metadata: { idempotencyKey } },
+    );
+  });
 });

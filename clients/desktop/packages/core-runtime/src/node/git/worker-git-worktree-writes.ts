@@ -37,14 +37,16 @@ export interface WorkerGitWorktreeWritePort {
   ): Promise<string>;
   remove(): Promise<void>;
   prune(): Promise<void>;
+  /** The checkout folder name an add runs in, from the host's own records (CAN-9221). */
+  readonly checkoutName?: string;
 }
 export type WorkerGitWorktreeScope = WorkerGitRecordedRepositoryScope & {
   worktreeId?: string;
 };
 export interface WorkerGitWorktreeWriteHost extends WorkerGitServedSelection {
   /**
-   * Whether `add` serves revision 2's modes. A host without it refuses
-   * `revision` and every mode field before resolving (the daemon until L8, CAN-4737).
+   * Whether `add` serves revisions 2 and 3: the modes and the expected checkout name.
+   * A host without it refuses `revision` and those fields before resolving.
    */
   readonly servesAddRevision?: boolean;
   /** Resolve only trusted records or an owning command's admitted reservation. */
@@ -63,6 +65,7 @@ const ADD_REVISION_FIELDS = [
   'startPoint',
   'trackingRef',
   'existingBranch',
+  'expectedCheckoutName',
 ] as const;
 
 function invalidAddMode(message: string): CanopyOperationError {
@@ -93,6 +96,8 @@ function admitAddMode(
       });
     return undefined;
   }
+  if (params.expectedCheckoutName !== undefined && params.revision !== 3)
+    throw invalidAddMode('An expected checkout name needs revision 3.');
   const { startPoint, trackingRef, existingBranch } = params;
   if (
     startPoint === undefined &&
@@ -114,6 +119,21 @@ function admitAddMode(
   return trackingRef === undefined
     ? { kind: 'startPoint', startPoint }
     : { kind: 'startPoint', startPoint, trackingRef };
+}
+
+/**
+ * Revision 3 (CAN-9221): the caller's checkout name must be the one the host's
+ * records give for the add, or the add is refused before Git runs.
+ */
+function assertExpectedCheckout(
+  port: WorkerGitWorktreeWritePort,
+  expected: string,
+): void {
+  if (port.checkoutName !== expected)
+    throw new WorkerGitScopeError(
+      'unsupported',
+      'The worktree checkout name differs from the one the caller expects.',
+    );
 }
 
 export function createWorkerGitWorktreeWriteHandlers(
@@ -174,11 +194,15 @@ export function createWorkerGitWorktreeWriteHandlers(
     'worker.git.worktree.add': (params, context) =>
       run(params.scope, context, 'add', () => {
         const mode = admitAddMode(params, host.servesAddRevision === true);
-        return async (port) => ({
-          branch: await (mode === undefined
-            ? port.add(params.branch, params.backgroundPriority)
-            : port.add(params.branch, params.backgroundPriority, mode)),
-        });
+        const expected = params.expectedCheckoutName;
+        return async (port) => {
+          if (expected !== undefined) assertExpectedCheckout(port, expected);
+          return {
+            branch: await (mode === undefined
+              ? port.add(params.branch, params.backgroundPriority)
+              : port.add(params.branch, params.backgroundPriority, mode)),
+          };
+        };
       }),
     'worker.git.worktree.remove': (params, context) =>
       run(params.scope, context, 'remove', () => async (port) => {

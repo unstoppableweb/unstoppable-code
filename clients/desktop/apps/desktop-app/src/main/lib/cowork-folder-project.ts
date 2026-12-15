@@ -1,4 +1,4 @@
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { listCoworkWorkspacesAsChatProjects } from './cowork-workspace-crud';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
 import { resolveProjectSavedOwner } from './project-owner';

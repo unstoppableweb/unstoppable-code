@@ -1,8 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
   aggregateInstalledItemStatus,
+  INSTALLED_ITEM_COMPANION_NOT_REMOVED,
   installedItemKey,
   normalizeInstalledItemRef,
+  parseInstalledItemKey,
   SetInstalledItemStatusRequestSchema,
   UninstallInstalledItemRequestSchema,
   type InstalledItemRef,
@@ -43,6 +45,8 @@ export interface InstalledItemRecord {
   ref: InstalledItemRef;
   /** Selection identity differs from connection identity for account MCP. */
   selectionRef?: { serverId: string; configId: string };
+  /** The plugin's marketplace listing, when it is listed under another name. */
+  listingName?: string;
   accountConnection?: AccountMcpConnection;
   enabled: boolean;
   removable: boolean;
@@ -74,6 +78,7 @@ export interface InstalledItemStatusPort {
   deviceServerIds?(this: void): readonly string[];
   canonical(this: void, ref: InstalledItemRef): Promise<InstalledItemRef>;
   serialize<T>(this: void, operation: () => Promise<T>): Promise<T>;
+  codexInstallConflict(this: void, pluginName: string): Error | null;
   setClaudeEnabled(
     this: void,
     id: string,
@@ -138,17 +143,31 @@ export interface InstalledItemStatusPort {
     ref: InstalledItemRef,
     context?: WorkspaceContext | null,
   ): Promise<void>;
+  /** Resolves the linked copies the item's uninstall removed and kept. */
   prune(
     this: void,
     refs: InstalledItemRef[],
     target: InstalledItemTarget,
     validateCurrent?: () => Promise<void>,
     context?: WorkspaceContext,
-  ): Promise<void>;
+    /** The copies the confirmation listed; only these may go (CAN-9832). */
+    companions?: UninstallInstalledItemRequest['companions'],
+  ): Promise<InstalledItemPruneReport>;
   publish(this: void, target: InstalledItemTarget): Promise<void>;
   /** Records a provider step's underlying error; never throws. */
   logError?(this: void, message: string, error: unknown): void;
 }
+
+/** The copies an item's Add linked, as its uninstall left them (CAN-9832). */
+export interface InstalledItemPruneReport {
+  readonly companionsRemoved: readonly InstalledItemTarget[];
+  /** Still installed: each is reported, never as raw error text. */
+  readonly companionsKept: readonly InstalledItemTarget[];
+}
+
+/** Fixed copy for a linked copy its item's uninstall left installed. */
+const COMPANION_NOT_REMOVED_MESSAGE =
+  'A copy this item added for another harness could not be removed. It stays installed on its own; uninstall it from its own page.';
 
 /** Request-specific authority that must still hold when a mutation commits. */
 export interface InstalledItemMutationAdmission {
@@ -176,6 +195,9 @@ class ScopeChangedAfterWriteError extends Error {
     this.name = 'ScopeChangedAfterWriteError';
   }
 }
+
+/** Nothing was saved or changed: Codex is still adding the plugin (CAN-7546). */
+class OpenInstallRefusal extends Error {}
 
 type ProviderName = 'Claude' | 'Codex';
 
@@ -501,6 +523,7 @@ export function createInstalledItemStatusService(
                   ? 'Removes the local skill files and saved selections.'
                   : 'Delete the device server to delete every configuration and its sign-ins.',
         ...(record.selectionRef ? { selectionRef: record.selectionRef } : {}),
+        ...(record.listingName ? { listingName: record.listingName } : {}),
         ...(record.reason ? { reason: record.reason } : {}),
         ...(ref.kind !== 'mcp-config'
           ? {
@@ -634,8 +657,6 @@ export function createInstalledItemStatusService(
   ): Promise<PreferencesData> {
     const disabled = await Promise.all(
       (current.disabledInstalledItems ?? []).map(async (key) => {
-        const { parseInstalledItemKey } =
-          await import('@canopy/protocol/installed-items');
         const ref = parseInstalledItemKey(key);
         return ref ? installedItemKey(await port.canonical(ref)) : key;
       }),
@@ -701,6 +722,32 @@ export function createInstalledItemStatusService(
         return next;
       }),
     );
+  }
+
+  /**
+   * The refusal while Codex is still adding the plugin. Ask before an operation
+   * reads or saves anything: installs start only in its queue, so none can
+   * begin later in it, but one can end and make its list stale.
+   */
+  function openInstallRefusal(target: InstalledItemTarget): Error | null {
+    const conflict =
+      target.kind === 'plugin' && port.codexInstallConflict(target.pluginName);
+    return conflict ? new OpenInstallRefusal(conflict.message) : null;
+  }
+
+  function reportRefusal(
+    target: InstalledItemTarget,
+    error: unknown,
+  ): InstalledItemMutationResult {
+    if (!(error instanceof OpenInstallRefusal)) throw error;
+    const { message } = error;
+    return {
+      success: false,
+      removed: [],
+      errors: [{ target, code: 'provider_pending', message, retryable: true }],
+      // Not read again: a Codex that isn't answering would hold it up.
+      snapshot: { items: [] },
+    };
   }
 
   async function updateSelections(
@@ -1041,6 +1088,8 @@ export function createInstalledItemStatusService(
         port.hostScope,
       );
       const receiptScope = requestedScope ?? undefined;
+      const refusal = openInstallRefusal(deviceTarget);
+      if (refusal) throw refusal;
       if (
         deviceTarget.kind === 'mcp-server' &&
         DEVICE_SERVER_ID_PATTERN.test(deviceTarget.serverId)
@@ -1313,6 +1362,8 @@ export function createInstalledItemStatusService(
       );
       const errors: InstalledItemMutationResult['errors'] = [];
       const removed: InstalledItemTarget[] = [];
+      // Held outside the try: a later step's failure still reports the copies.
+      const pruned: { report?: InstalledItemPruneReport } = {};
       // A successful ordinary removal is re-confirmed if a later step fails.
       let serverRemoved = false;
       let ordinaryDeviceRemovalSucceeded = false;
@@ -1522,11 +1573,24 @@ export function createInstalledItemStatusService(
             );
         }
         // An absent target is an idempotent retry, including cleanup after a crash.
-        await authorizedEffect(admission, () =>
-          admission
-            ? port.prune(refs, target, admission.validateCurrent, receiptScope)
-            : port.prune(refs, target, undefined, receiptScope),
-        );
+        // Kept before the post-write check, which can still throw.
+        await authorizedEffect(admission, async () => {
+          pruned.report = await (admission
+            ? port.prune(
+                refs,
+                target,
+                admission.validateCurrent,
+                receiptScope,
+                request.companions,
+              )
+            : port.prune(
+                refs,
+                target,
+                undefined,
+                receiptScope,
+                request.companions,
+              ));
+        });
         if (receiptPersisted)
           await authorizedPreferencesUpdate(admission, (current) => {
             const entries = current.pendingInstalledItemUninstalls ?? [];
@@ -1573,6 +1637,14 @@ export function createInstalledItemStatusService(
           ...(serverRemoved ? { serverRemoved: true } : {}),
         });
       }
+      removed.push(...(pruned.report?.companionsRemoved ?? []));
+      for (const copy of pruned.report?.companionsKept ?? [])
+        errors.push({
+          target: copy,
+          code: INSTALLED_ITEM_COMPANION_NOT_REMOVED,
+          message: COMPANION_NOT_REMOVED_MESSAGE,
+          retryable: false,
+        });
       return { removed, errors, target, fallback, requestedScope };
     });
     return result(
@@ -1598,17 +1670,22 @@ export function createInstalledItemStatusService(
     },
     async setStatus(raw, admission): Promise<InstalledItemMutationResult> {
       const request = SetInstalledItemStatusRequestSchema.parse(raw);
-      const committed = await port.serialize(async () => {
+      const change = port.serialize(async () => {
         await admission?.validateCurrent();
         const requestedScope = requestedScopeFor(
           request.context,
           admission,
           port.hostScope,
         );
-        const records = await port.list(
+        const refusal = openInstallRefusal(request.target);
+        if (refusal && request.status === 'disabled') throw refusal;
+        const listing = port.list(
           request.target.kind === 'plugin' ? request.target : undefined,
           requestedScope,
         );
+        const records = await listing.catch((error: unknown) => {
+          throw refusal ?? error;
+        });
         const fallback = snapshot(
           records,
           await readCanonicalPreferences(),
@@ -1630,6 +1707,16 @@ export function createInstalledItemStatusService(
             message: 'Installed item was not found.',
             retryable: false,
           });
+        // Turning it on asks Codex only if Codex has it disabled or parked.
+        const { parkedCodexPlugins } = await port.readPreferences();
+        const asksCodex = targets.some(
+          ({ codexEnabled, ref }) =>
+            codexEnabled === false ||
+            parkedCodexPlugins?.some(
+              ({ key }) => key === installedItemKey(ref),
+            ),
+        );
+        if (refusal && asksCodex) throw refusal;
         for (const record of targets) {
           try {
             await transition(record, request.status, accounts, admission);
@@ -1664,6 +1751,10 @@ export function createInstalledItemStatusService(
         }
         return { errors, target, fallback, requestedScope };
       });
+      const committed = await change.catch((error: unknown) =>
+        reportRefusal(request.target, error),
+      );
+      if ('success' in committed) return committed;
       return result(
         request.status,
         [],
@@ -1679,7 +1770,7 @@ export function createInstalledItemStatusService(
         UninstallInstalledItemRequestSchema.parse(raw),
         undefined,
         admission,
-      );
+      ).catch((error: unknown) => reportRefusal(raw.target, error));
     },
     finishDeviceMcpRemoval(
       serverId: string,

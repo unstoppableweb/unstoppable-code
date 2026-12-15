@@ -584,7 +584,8 @@ HANDLE owned_child_create_job(void) {
   return job;
 }
 
-// Creates the root suspended, in `job`, with only the NUL handles inherited,
+// Creates the root suspended, in `job`, inheriting only `in` and `out` (the
+// handle list), never any other inheritable handle of the launcher,
 // a hidden console of its own (its console children need no window either),
 // its own Ctrl+C group, and the Windows directory as working directory, so no
 // install or repository directory is held open or searched for DLLs.
@@ -595,6 +596,13 @@ HANDLE owned_child_create_job(void) {
 // usual case. A job that refuses explicit
 // breakaway fails the call; the root is then created nested inside it, and
 // that enclosing job bounds the daemon's lifetime.
+//
+// `in` may be the read end of the private stdin pipe (CAN-5771), created not
+// inheritable. It is marked inheritable only for the CreateProcessW calls
+// below and cleared again before returning, so a CreateProcessW with
+// bInheritHandles=TRUE and no handle list on another launcher thread can
+// inherit it only inside that window. The launcher's JS thread cannot
+// interleave: this call is synchronous on it, as libuv's spawns are.
 static bool create_root(const wchar_t *executable, wchar_t *line,
                         wchar_t *environment, HANDLE job, HANDLE in,
                         HANDLE out, PROCESS_INFORMATION *created) {
@@ -616,6 +624,7 @@ static bool create_root(const wchar_t *executable, wchar_t *line,
   ok = ok && UpdateProcThreadAttribute(attributes, 0,
                                        PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs,
                                        sizeof jobs, NULL, NULL);
+  ok = ok && SetHandleInformation(in, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
   if (ok) {
     STARTUPINFOEXW startup;
     memset(&startup, 0, sizeof startup);
@@ -643,6 +652,8 @@ static bool create_root(const wchar_t *executable, wchar_t *line,
                           environment, directory, &startup.StartupInfo,
                           created);
   }
+  // The caller closes `in` next; clearing the flag first shortens the window.
+  SetHandleInformation(in, HANDLE_FLAG_INHERIT, 0);
   if (initialized) DeleteProcThreadAttributeList(attributes);
   free(attributes);
   return ok;
@@ -718,8 +729,14 @@ static uint64_t creation_ticks(HANDLE process) {
   return ((uint64_t)created.dwHighDateTime << 32) | created.dwLowDateTime;
 }
 
-// The header locates the channel, not admission evidence. Only stdin is
-// inherited; neither the server nor any process/job handle enters the child.
+// The header locates the channel, not admission evidence. Only stdin and the
+// NUL output are inherited (create_root's handle list); neither the server,
+// the stdin writer nor any process/job handle enters the child.
+//
+// stdin, on a plain spawn as on a channel spawn, is a private anonymous pipe
+// (CAN-5771): the payload (at most 4096 bytes, below the 8192-byte buffer, so
+// the write never blocks) is written and the writer closed before the root is
+// created. The root reads the payload, then EOF; no launcher handle remains.
 static napi_value spawn_root(napi_env env, napi_callback_info info,
                               bool with_channel) {
   size_t argc = 5;
@@ -748,7 +765,7 @@ static napi_value spawn_root(napi_env env, napi_callback_info info,
                strlen(input) == input_size;
   wchar_t *nonce = with_channel ? copy_string(env, argv[4]) : NULL;
   bool valid = executable && fully_qualified(executable) && args &&
-               environment && input_ok && (with_channel || stdin_type == napi_null) &&
+               environment && input_ok &&
                (!with_channel || (nonce && valid_nonce(nonce)));
   wchar_t *line = valid ? command_line(args, arg_count) : NULL;
   wchar_t *block = valid ? environment_block(environment, env_count) : NULL;
@@ -758,11 +775,12 @@ static napi_value spawn_root(napi_env env, napi_callback_info info,
   HANDLE in = INVALID_HANDLE_VALUE, writer = NULL;
   bool has_input = with_channel || stdin_type == napi_string;
   if (job && has_input) {
-    SECURITY_ATTRIBUTES attributes = {(DWORD)sizeof attributes, NULL, TRUE};
-    if (!CreatePipe(&in, &writer, &attributes, 8192) ||
-        !SetHandleInformation(writer, HANDLE_FLAG_INHERIT, 0)) {
-      if (in != INVALID_HANDLE_VALUE) CloseHandle(in);
+    // Neither end is inheritable; create_root lends `in` inheritance only
+    // for its own CreateProcessW.
+    SECURITY_ATTRIBUTES attributes = {(DWORD)sizeof attributes, NULL, FALSE};
+    if (!CreatePipe(&in, &writer, &attributes, 8192)) {
       in = INVALID_HANDLE_VALUE;
+      writer = NULL;
     }
   } else if (job) in = open_nul(GENERIC_READ);
   HANDLE out = job ? open_nul(GENERIC_WRITE) : INVALID_HANDLE_VALUE;
@@ -1714,6 +1732,16 @@ NAPI_MODULE_INIT() {
       // Stateless, so it is safe in any thread's env (the W5 worker's too).
       {"migrationFilesystem", NULL, migration_filesystem, NULL, NULL, NULL, napi_enumerable, NULL},
       {"readConfinedFile", NULL, confined_read_file, NULL, NULL, NULL,
+       napi_enumerable, NULL},
+      {"readConfinedFileAsync", NULL, confined_read_file_async, NULL, NULL,
+       NULL, napi_enumerable, NULL},
+      {"readConfinedWindowAsync", NULL, confined_read_window_async, NULL,
+       NULL, NULL, napi_default, NULL},
+      {"listConfinedDirectory", NULL, confined_list_directory, NULL, NULL,
+       NULL, napi_enumerable, NULL},
+      {"folderEntryCommit", NULL, confined_folder_entry_commit, NULL, NULL,
+       NULL, napi_enumerable, NULL},
+      {"confinedWriteAtomic", NULL, confined_write_atomic, NULL, NULL, NULL,
        napi_enumerable, NULL},
       {"recycleItem", NULL, recycle_item, NULL, NULL, NULL, napi_enumerable,
        NULL},

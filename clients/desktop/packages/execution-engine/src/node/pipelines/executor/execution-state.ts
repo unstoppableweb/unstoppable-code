@@ -2479,8 +2479,15 @@ export async function setExecutionHidden(
   executionId: string,
   hidden: boolean,
   executionsDir: string,
+  // Receipt settlement shares the state/delete lock so cleanup cannot remove
+  // the execution and then have an in-flight writer recreate its payload.
+  commitVisibilityReceipt?: (state: ExecutionState) => Promise<void>,
+  signal?: AbortSignal,
 ): Promise<ExecutionState | null> {
   return withExecutionWriteLock(executionId, executionsDir, async () => {
+    // A disconnected desktop can be replaced while its request waits. Refuse
+    // that stale intent under the lock before it can undo the new owner's choice.
+    signal?.throwIfAborted();
     const state = await loadExecutionState(executionId, executionsDir);
     if (!state) {
       return null;
@@ -2494,10 +2501,13 @@ export async function setExecutionHidden(
           return copy;
         })();
 
+    signal?.throwIfAborted();
     await installUnderLock(
       prepareExecutionStateForInstall(next, executionsDir),
       executionsDir,
+      commitVisibilityReceipt ? { durable: true } : undefined,
     );
+    await commitVisibilityReceipt?.(next);
     return next;
   });
 }
@@ -2832,6 +2842,33 @@ export async function listExecutionSummariesWithStates(
     }
     throw error;
   }
+}
+
+/**
+ * A stored state's text, parsed, checked and migrated as
+ * {@link loadExecutionState} reads it, without opening any file: for a reader
+ * that bounds and confines the bytes itself (CAN-9910 s20v2).
+ */
+export function parseExecutionStateText(
+  raw: string,
+  executionId: string,
+  executionsDir: string,
+): ExecutionState {
+  const parsed: unknown = JSON.parse(raw);
+  return parseExecutionStateDocument(parsed, executionId, executionsDir);
+}
+
+/**
+ * Summaries for states already read, ordered and counted as
+ * {@link listExecutionSummariesWithStates} returns them.
+ */
+export function summarizeExecutionStates(
+  states: readonly ExecutionState[],
+): ExecutionSummaryWithState[] {
+  return orderExecutionSummaries(
+    states.map((state) => ({ summary: toSummary(state), state })),
+    (entry) => entry.summary,
+  );
 }
 
 function resetRunningStep(step: StepResult): StepResult {

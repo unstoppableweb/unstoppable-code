@@ -40,7 +40,7 @@ import {
   quarantinedSource,
   unrecoverableLegacyScope,
   type LegacyUnrecoverable,
-} from '../lib/legacy-chat-quarantine';
+} from '@canopy/core-runtime/node/chat/state/lib/legacy-chat-quarantine';
 import { isErrnoException } from '../lib/type-guards';
 import type { ChatScopeKey } from './chat-state-contracts';
 import {
@@ -51,6 +51,7 @@ import {
   type ChatFormat4Reason,
 } from './chat-format4-telemetry';
 import type { ChatStateV2Repository } from './chat-state-v2-repository';
+import { hasActiveChatTurns } from '@canopy/core-runtime/node/agent/session';
 
 /** What the repository did with one sweep admission. */
 export type ChatFormat4SweepAttempt =
@@ -1152,12 +1153,8 @@ export function startChatFormat4Sweep(
     resolveStore: resolveChatFormat4SweepStore,
     report: recordChatFormat4Outcome,
     conditions: {
-      turnInFlight: async (): Promise<boolean> => {
-        // Lazy: the session manager imports the chat state singleton.
-        const { hasActiveChatTurns } =
-          await import('../agents/session-manager');
-        return hasActiveChatTurns();
-      },
+      turnInFlight: (): Promise<boolean> =>
+        Promise.resolve().then(() => hasActiveChatTurns()),
       // An unreadable power monitor (before app ready) reads as busy.
       idleMs: (): number => {
         try {

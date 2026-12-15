@@ -10,6 +10,7 @@ interface ActiveGitAction {
   operationId: string;
   phase: GitActionPhase;
   cancelRequested: boolean;
+  cancelController: AbortController;
   cancelListeners: Set<() => void>;
   agentControllers: Set<AbortController>;
   gitStepCount: number;
@@ -32,11 +33,40 @@ export function isGitActionCancelledError(
   return error instanceof GitActionCancelledError;
 }
 
+function isProtocolOrAbortCancellation(error: unknown): boolean {
+  if (error instanceof GitActionCancelledError) return true;
+  if (error instanceof Error && error.name === 'AbortError') return true;
+  if (typeof error === 'object' && error !== null && 'payload' in error) {
+    const payload = Reflect.get(error, 'payload');
+    if (
+      typeof payload === 'object' &&
+      payload !== null &&
+      Reflect.get(payload, 'kind') === 'cancelled'
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export class GitActionCancellationScope {
   constructor(
     private readonly key: string,
     private readonly active: ActiveGitAction,
   ) {}
+
+  get operationId(): string {
+    return this.active.operationId;
+  }
+
+  /**
+   * Aborts when cancellation is requested for this Git action. Passed to
+   * daemon-routed Git writes so queued waits cancel over the protocol while
+   * already-started Git mutations settle cleanly.
+   */
+  get signal(): AbortSignal {
+    return this.active.cancelController.signal;
+  }
 
   get cancelled(): boolean {
     return this.active.cancelRequested;
@@ -99,6 +129,11 @@ export class GitActionCancellationScope {
       const result = await run();
       this.checkpoint();
       return result;
+    } catch (error) {
+      if (this.active.cancelRequested && isProtocolOrAbortCancellation(error)) {
+        throw new GitActionCancelledError();
+      }
+      throw error;
     } finally {
       this.active.gitStepCount -= 1;
       if (this.active.phase === 'git' && this.active.gitStepCount === 0) {
@@ -142,6 +177,7 @@ export function beginGitActionCancellationScope(
     operationId,
     phase: 'idle',
     cancelRequested: false,
+    cancelController: new AbortController(),
     cancelListeners: new Set(),
     agentControllers: new Set(),
     gitStepCount: 0,
@@ -181,6 +217,9 @@ export function requestGitActionCancellation(
   }
 
   active.cancelRequested = true;
+  if (!active.cancelController.signal.aborted) {
+    active.cancelController.abort(new GitActionCancelledError());
+  }
   active.cancelListeners.forEach((listener) => {
     listener();
   });
@@ -189,6 +228,23 @@ export function requestGitActionCancellation(
     controller.abort(new GitActionCancelledError());
   });
   return { accepted: true, reason: 'cancel_requested' };
+}
+
+/**
+ * Returns the cancellation signal for an active Git action if it matches the
+ * given `(projectId, worktreeId, operationId)` triple, or `undefined` when no
+ * matching scope is registered. Used by the daemon route to include the local
+ * desktop scope in the caller signal so pre-dispatch cancellation is honoured
+ * before the write reaches the daemon connection.
+ */
+export function getActiveGitActionCancelSignal(
+  projectId: string,
+  worktreeId: string,
+  operationId: string,
+): AbortSignal | undefined {
+  const active = activeGitActions.get(actionKey(projectId, worktreeId));
+  if (!active || active.operationId !== operationId) return undefined;
+  return active.cancelController.signal;
 }
 
 export function resetGitActionCancellationsForTests(): void {

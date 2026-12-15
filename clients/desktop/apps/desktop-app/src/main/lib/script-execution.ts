@@ -1,17 +1,19 @@
 import { buildScriptSecretBindings } from '../execution-secrets/bindings';
 import { getDesktopExecutionSecrets } from '../execution-secrets/owner';
 import { randomUUID } from 'node:crypto';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import type {
   CoreScriptRunResult,
   ScriptProcessOutcome,
 } from '@canopy/core-runtime/node/script/execution';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type {
   ExecutionSecretBinding,
   CanopyCallerDescriptor,
   OperationOrigin,
   WorkerScriptContext,
   WorkerScriptExecuteParams,
+  WorkerScriptExecuteResult,
   WorkerScriptExecutionCancelResult,
   WorkerScriptExecutionGetResult,
   WorkerScriptExecutionListResult,
@@ -28,10 +30,15 @@ import { getActiveDesktopRuntime } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import type { ScriptRunLogRef } from './script-log-store';
 import { mkdir } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
 import { getEnhancedEnv } from '../pipelines/config-paths';
 import { getAppAdvisorHomeDir } from './paths';
 import { desktopScriptWorker, scriptTimeoutMs } from './script-runner';
 import { assertWorkspaceTargetRuntimeStartAllowed } from './workspace-target-exclusion';
+import {
+  currentDaemonScriptRoute,
+  withDaemonScriptRoute,
+} from './daemon-script-route-context';
 
 /*
  * Electron main's callers of script execution (CAN-4143). A run is a
@@ -118,6 +125,25 @@ function toResponse(
 }
 
 /**
+ * Runs `work` with the daemon script route open for main's own lifecycle
+ * work (CAN-4737), whoever started it; the route's platform and health
+ * checks still apply. Each run inside needs its own call: a route serves one.
+ * Teardown stays in process until D1: retrying an uncertain outcome needs the
+ * archive journal to keep the run's executionId.
+ */
+async function runInLifecycleDaemonScriptRoute<T>(
+  work: () => Promise<T>,
+): Promise<T> {
+  const { selectDaemonScripts } = await import('./daemon-script-route');
+  return (
+    await withDaemonScriptRoute(
+      selectDaemonScripts({ localWindow: false, lifecycle: true }),
+      work,
+    )
+  ).value;
+}
+
+/**
  * Run a script and keep it in the worktree's run log. Resolves once it ends;
  * a stop or cancellation resolves as cancelled. Throws only when the worker
  * could not run it at all, or when the host's worktree fences refuse it.
@@ -181,24 +207,55 @@ export async function runDesktopScript(
   };
   let outcome: CoreScriptRunResult;
   try {
-    outcome = await getActiveDesktopRuntime().scriptRuns.run(
-      {
-        params,
-        origin: run.origin ?? defaultOrigin(run.invocation),
-        owner: { kind: 'system', id: LOCAL_DESKTOP_AUTHORITY_ID },
-        ...(run.keyed ? { keyed: true } : {}),
-      },
-      {
-        ...(options.signal ? { signal: options.signal } : {}),
-        observer: {
-          onProcessStarted: () => options.observer?.onProcessStarted?.(),
-          onLines: (lines) => options.observer?.onLines?.(lines),
-          onFinished: (result) => {
-            capture.finished = result;
+    const dispatch = (): Promise<CoreScriptRunResult> =>
+      getActiveDesktopRuntime().scriptRuns.run(
+        {
+          params,
+          origin: run.origin ?? defaultOrigin(run.invocation),
+          owner: { kind: 'system', id: LOCAL_DESKTOP_AUTHORITY_ID },
+          ...(run.keyed ? { keyed: true } : {}),
+        },
+        {
+          ...(options.signal ? { signal: options.signal } : {}),
+          observer: {
+            onProcessStarted: () => options.observer?.onProcessStarted?.(),
+            onLines: (lines) => options.observer?.onLines?.(lines),
+            onFinished: (result) => {
+              capture.finished = result;
+            },
           },
         },
-      },
+      );
+    // The daemon looks a shell up on its own PATH, not Electron's. Only macOS's
+    // default comes from the run's own SHELL, and only an absolute one: without
+    // it Electron falls back to bash, the daemon to the account's login shell.
+    // So only such a run goes (CAN-4737).
+    const namesShell = Object.values(run.script.shell ?? {}).some(
+      (shell) => shell !== undefined,
     );
+    // The run's SHELL: a secret's is unknown here; otherwise the user's
+    // public value, else Electron's own.
+    const runShellIsAbsolute = (): boolean =>
+      !bindings.some((binding) => binding.name === 'SHELL') &&
+      isAbsolute(
+        getEnhancedEnv({
+          environment: {
+            runtime: 'canopy',
+            workspaceId: run.projectId,
+            values: 'public',
+          },
+          includeCanopySecrets: false,
+        }).SHELL ?? '',
+      );
+    outcome =
+      (run.invocation === 'automatic-setup' ||
+        run.invocation === 'workspace-lifecycle') &&
+      !namesShell &&
+      hostPlatformOperatingSystem() === 'darwin' &&
+      runShellIsAbsolute() &&
+      currentDaemonScriptRoute() === undefined
+        ? await runInLifecycleDaemonScriptRoute(dispatch)
+        : await dispatch();
   } finally {
     grant.revoke();
   }
@@ -243,13 +300,20 @@ const scope = (
   worktreeId,
 });
 
-/** A script key's latest run in the worktree's log, with its last lines. */
-export function readScriptRun(request: {
-  projectId: string;
-  worktreeId: string;
-  scriptKey: string;
-  tailLines: number;
-}): Promise<WorkerScriptExecutionGetResult> {
+/**
+ * A script key's latest run in the worktree's log, with its last lines. A
+ * window's read passes the caller main derived for it, so the daemon route
+ * applies (CAN-9913); main's own reads act as core.
+ */
+export function readScriptRun(
+  request: {
+    projectId: string;
+    worktreeId: string;
+    scriptKey: string;
+    tailLines: number;
+  },
+  caller: CanopyCallerDescriptor = SCRIPT_CALLER,
+): Promise<WorkerScriptExecutionGetResult> {
   return getActiveDesktopRuntime().query(
     'worker.script.execution.get',
     {
@@ -257,7 +321,7 @@ export function readScriptRun(request: {
       scriptKey: request.scriptKey,
       tailLines: request.tailLines,
     },
-    { caller: SCRIPT_CALLER },
+    { caller },
   );
 }
 
@@ -296,20 +360,53 @@ export async function findScriptRun(request: {
   };
 }
 
-/** Each script key's latest run in the worktree's log. */
-export function listScriptRuns(request: {
-  projectId: string;
-  worktreeId: string;
-  tailLines: number;
-}): Promise<WorkerScriptExecutionListResult> {
+/** Each script key's latest run in the worktree's log; `caller` as for {@link readScriptRun}. */
+export function listScriptRuns(
+  request: {
+    projectId: string;
+    worktreeId: string;
+    tailLines: number;
+  },
+  caller: CanopyCallerDescriptor = SCRIPT_CALLER,
+): Promise<WorkerScriptExecutionListResult> {
   return getActiveDesktopRuntime().query(
     'worker.script.execution.list',
     {
       scope: scope(request.projectId, request.worktreeId),
       tailLines: request.tailLines,
     },
-    { caller: SCRIPT_CALLER },
+    { caller },
   );
+}
+
+const cancelledRunResult = (
+  executionId: string,
+): WorkerScriptExecuteResult => ({
+  executionId,
+  status: 'cancelled',
+  exitCode: null,
+  timedOut: false,
+  durationMs: 0,
+  outputBytes: 0,
+  outputTruncated: false,
+  recorded: false,
+});
+
+/** Keys currently resolving secrets before dispatch for one worktree. */
+export function listPendingScriptKeysForWorktree(request: {
+  projectId: string;
+  worktreeId: string;
+}): string[] {
+  const keys: string[] = [];
+  for (const pending of pendingDiscoveries) {
+    if (
+      pending.projectId === request.projectId &&
+      pending.worktreeId === request.worktreeId
+    ) {
+      keys.push(pending.scriptKey);
+    }
+  }
+  return keys;
 }
 
 /**
@@ -360,30 +457,12 @@ export async function cancelScriptRuns(request: {
     stopped.push(
       run.status === 'completed'
         ? run.result
-        : {
-            executionId: run.executionId,
-            status: 'cancelled',
-            exitCode: null,
-            timedOut: false,
-            durationMs: 0,
-            outputBytes: 0,
-            outputTruncated: false,
-            recorded: false,
-          },
+        : cancelledRunResult(run.executionId),
     );
   }
   for (const executionId of pendingRunIds) {
     if (stopped.some((run) => run.executionId === executionId)) continue;
-    stopped.push({
-      executionId,
-      status: 'cancelled',
-      exitCode: null,
-      timedOut: false,
-      durationMs: 0,
-      outputBytes: 0,
-      outputTruncated: false,
-      recorded: false,
-    });
+    stopped.push(cancelledRunResult(executionId));
   }
   return { stopped };
 }

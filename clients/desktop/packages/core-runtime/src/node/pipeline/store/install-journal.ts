@@ -174,20 +174,15 @@ export interface PipelineInstallJournalEnvironment<
     },
   ) => Promise<void>;
   /**
-   * The host's package install records. A host without them leaves every
-   * record that notes one, or creates a definition, as it is.
+   * The host's package install records, bound to its store: the journal
+   * never resolves or names the store's path, and changes a record only
+   * through these. A host without them leaves every record that notes one,
+   * or creates a definition, as it is.
    */
   readonly installRecords?: {
-    readonly storePath: () => string;
-    readonly find: (
-      storePath: string,
-      owner: PipelineInstallOwner,
-    ) => Promise<TRecord | null>;
-    readonly upsert: (storePath: string, record: TRecord) => Promise<void>;
-    readonly remove: (
-      storePath: string,
-      owner: PipelineInstallOwner,
-    ) => Promise<void>;
+    readonly find: (owner: PipelineInstallOwner) => Promise<TRecord | null>;
+    readonly upsert: (record: TRecord) => Promise<void>;
+    readonly remove: (owner: PipelineInstallOwner) => Promise<void>;
   };
   /** The account's install receipts; a host without them leaves receipts. */
   readonly installReceipts?: (accountId: string) => {
@@ -647,8 +642,6 @@ export function createPipelineInstallJournal<
     throw new PipelineInstallJournalLeftForHostError(port);
   };
   const installRecords = environment.installRecords;
-  const getPipelinePackageInstallStorePath: InstallRecords['storePath'] =
-    installRecords?.storePath ?? lacking('install_records');
   const findCapabilityPackageInstallByOwner: InstallRecords['find'] =
     installRecords?.find ?? lacking('install_records');
   const upsertCapabilityPackageInstall: InstallRecords['upsert'] =
@@ -1402,10 +1395,10 @@ export function createPipelineInstallJournal<
       }
       // Another install that adopted the copy and recorded it keeps it.
       const record = identityOf(
-        await findCapabilityPackageInstallByOwner(
-          getPipelinePackageInstallStorePath(),
-          { kind: 'pipeline', localPipelineId: id },
-        ),
+        await findCapabilityPackageInstallByOwner({
+          kind: 'pipeline',
+          localPipelineId: id,
+        }),
       );
       if (
         record !== null &&
@@ -1457,20 +1450,19 @@ export function createPipelineInstallJournal<
   ): Promise<void> {
     const effect = definition.installRecord;
     if (!effect) return;
-    const storePath = getPipelinePackageInstallStorePath();
     const owner = {
       kind: 'pipeline' as const,
       localPipelineId: definition.definitionId,
     };
     const current = identityOf(
-      await findCapabilityPackageInstallByOwner(storePath, owner),
+      await findCapabilityPackageInstallByOwner(owner),
     );
     // A created definition's id was new, so any record it has is this install's.
     if (definition.change !== 'created' && current !== effect.next) return;
     if (current === identityOf(effect.previous)) return;
     if (effect.previous && definition.change !== 'created')
-      await upsertCapabilityPackageInstall(storePath, effect.previous);
-    else await removeCapabilityPackageInstall(storePath, owner);
+      await upsertCapabilityPackageInstall(effect.previous);
+    else await removeCapabilityPackageInstall(owner);
   }
 
   /**
@@ -2208,10 +2200,10 @@ export function createPipelineInstallJournal<
         // A second note keeps the record from before the install's first write.
         const previous = definition.installRecord
           ? definition.installRecord.previous
-          : await findCapabilityPackageInstallByOwner(
-              getPipelinePackageInstallStorePath(),
-              { kind: 'pipeline', localPipelineId: definitionId },
-            );
+          : await findCapabilityPackageInstallByOwner({
+              kind: 'pipeline',
+              localPipelineId: definitionId,
+            });
         definition.installRecord = {
           previous,
           next: next === null ? null : installRecordIdentity(next),

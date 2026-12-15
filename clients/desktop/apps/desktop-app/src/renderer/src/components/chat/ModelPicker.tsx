@@ -55,6 +55,7 @@ import {
   getExecutionHarnessForModel,
   getGatewayModelEntry,
   getModelDisplayName,
+  isOllamaModel,
   getCanonicalPickerModel,
   getModelPickerMappings,
   isCopilotModel,
@@ -80,13 +81,13 @@ import { buildModelCatalogOption } from '@canopy/desktop-shared/lib/model-catalo
 import { getModelFamilyMetadata } from '@canopy/desktop-shared/model-config';
 import {
   AI_CREDITS_PURCHASE_LABEL,
+  COMPOSER_MODEL_PICKER_LAYOUT,
   connectProviderLabel,
   ModelPickerMenu,
   MODEL_PICKER_AUTO_REASONS,
   managedOpenCodeAutoUnavailableReason,
   MODEL_PICKER_ROW_CUE_COPY,
   modelLibraryRowLock,
-  pickerChromeMenuHeightPx,
   Menu,
   MenuControl,
   MenuItem,
@@ -147,6 +148,7 @@ import { getProviderLabel } from '@/lib/providerLabels';
 import type { ProviderAvailability } from '@/hooks/useProviderAvailability';
 import { HoverCard } from '@canopy/ui-shared/components';
 import type {
+  AiCreditsDuration,
   BillingFramework,
   ChatBillingResolution,
 } from '@/lib/chatBillingFramework';
@@ -202,6 +204,14 @@ interface ModelPickerBillingProps {
   lockedReason?: string;
   lockKind?: ChatBillingResolution['lockKind'];
   provider: AgentProviderType;
+  /**
+   * How long the chat stays on AI Credits (CAN-8724). Only the composer
+   * supplies it, from the same answer as its credits card. In the harness
+   * layout it brings back the chat-wide switch while the chat bills to AI
+   * Credits and that switch is usable; `unstated` permits the switch without
+   * a duration line.
+   */
+  duration?: AiCreditsDuration;
 }
 
 interface BaseModelPickerProps {
@@ -263,6 +273,7 @@ interface BaseModelPickerProps {
    * pass their own so the tooltip is never a lie about scope.
    */
   triggerTooltip?: string | null;
+  localModelUnavailableReason?: string;
   providerAvailability?: ProviderAvailability;
   /**
    * Account-wide AI Credits routing mode, or `null` / omitted while unknown.
@@ -416,13 +427,6 @@ function libraryRecoveryFor(access: LockedModelLibraryAccess): ModelRecovery {
 }
 
 /**
- * The harness picker fits its rail, but never drops below a six-tab rail, so a
- * short rail still shows about five models.
- */
-const HARNESS_PICKER_MIN_HEIGHT_PX = pickerChromeMenuHeightPx({
-  railTabCount: 6,
-});
-/**
  * Shown when the commit did not land and the picker can no longer see the row
  * to quote its own reason — i.e. after a chat-tab switch, where the rendered
  * rows belong to a different chat.
@@ -529,6 +533,7 @@ function orgRowToCatalogOption(
   row: ModelRow,
   organizationId: string,
 ): ModelCatalogOption {
+  const route = getGatewayModelEntry(row.model);
   return {
     ...rowToCatalogOption(row),
     vendor: orgVendorKey(organizationId),
@@ -536,6 +541,9 @@ function orgRowToCatalogOption(
     // the member's own key and the organization's provider contract instead.
     extraChargeOnly: false,
     extraChargeMessage: undefined,
+    // Which of the owner's gateways serves it (CAN-10012).
+    ...(route?.aiGatewayId ? { aiGatewayId: route.aiGatewayId } : {}),
+    ...(route?.defaultAiGateway === false ? { defaultAiGateway: false } : {}),
   };
 }
 
@@ -662,8 +670,16 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
   const cursorAvailable = useCursorChatAvailable(props.allowCursor === true);
   const separateVendorTabs = browserLayout === 'harnesses';
   // The harness browser sets billing from each model's own menu, Auto
-  // included, so the chat-wide footer is for the single list only.
-  const showBillingFooter = billing !== undefined && !separateVendorTabs;
+  // included, so the chat-wide footer is for the single list. The composer's
+  // chat that already bills to AI Credits is the exception (CAN-8724): the
+  // footer is its way back to the subscription, so it shows while that
+  // switch is usable. Locked states keep their own reason and remedy below.
+  const showBillingFooter =
+    billing !== undefined &&
+    (!separateVendorTabs ||
+      (billing.duration !== undefined &&
+        billing.value === 'ai-credits' &&
+        billing.disabled !== true));
   // The harness layout has no chat-wide toggle, but must still expose the
   // existing provider remedy when confirmed sign-out locks billing to credits.
   const showBillingSignIn =
@@ -945,6 +961,7 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
     gatewayCatalogStatus !== 'loading' &&
     gatewayCatalogStatus !== 'failed' &&
     !isAgentModel(currentModel) &&
+    !isOllamaModel(currentModel) &&
     resolveKnownModel(currentModel) === undefined;
   const currentModelLabel = currentModel
     ? currentModelRetired
@@ -1347,10 +1364,15 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
     const labels: Record<string, string> = {};
     for (const route of catalogSnapshot?.gatewayRoutes ?? []) {
       if (route.origin !== 'org-gateway' || !route.organizationId) continue;
+      // The owner's section is its default gateway's (routes come default
+      // first); another gateway's section takes its own name from its rows.
+      if (route.defaultAiGateway === false) continue;
+      const key = orgVendorKey(route.organizationId);
+      if (labels[key] !== undefined) continue;
       const model = (catalogSnapshot?.aiGatewayModels ?? []).find(
         (entry) => entry.id === route.modelId,
       );
-      labels[orgVendorKey(route.organizationId)] =
+      labels[key] =
         model?.familyLabel ??
         getModelFamilyMetadata(route.modelId)?.familyLabel ??
         'Your organization';
@@ -1383,33 +1405,50 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
    * custom one the generic gateway glyph.
    */
   const gatewayTabs = useMemo<readonly ModelPickerGatewayTab[]>(() => {
-    const byOrganization = new Map<
-      string,
+    // One tab per gateway (CAN-10012), keyed by the route's gateway: an
+    // owner's default keeps its `gateway:<orgId>` tab, another gateway of the
+    // same owner gets its own. Routes arrive in settings order, the default
+    // first, so tabs follow it.
+    const byGateway = new Map<
+      `gateway:${string}`,
       {
         baseUrl: string | undefined;
         gatewayKind: AiGatewayKind | undefined;
+        label: string | undefined;
+        organizationId: string;
         modelIds: string[];
       }
     >();
     for (const route of catalogSnapshot?.gatewayRoutes ?? []) {
       if (route.origin !== 'org-gateway' || !route.organizationId) continue;
       if (!rowById.has(route.modelId)) continue;
-      const gateway = byOrganization.get(route.organizationId) ?? {
+      const id: `gateway:${string}` =
+        route.aiGatewayId && route.defaultAiGateway === false
+          ? `gateway:${route.organizationId}:${route.aiGatewayId}`
+          : `gateway:${route.organizationId}`;
+      const gateway = byGateway.get(id) ?? {
         baseUrl: route.baseUrl,
         gatewayKind: route.gatewayKind,
+        label: (catalogSnapshot?.aiGatewayModels ?? []).find(
+          (entry) => entry.id === route.modelId,
+        )?.familyLabel,
+        organizationId: route.organizationId,
         modelIds: [],
       };
       gateway.modelIds.push(route.modelId);
-      byOrganization.set(route.organizationId, gateway);
+      byGateway.set(id, gateway);
     }
-    return Array.from(byOrganization, ([organizationId, gateway]) => {
+    return Array.from(byGateway, ([id, gateway]) => {
       const iconProvider = resolveAiGatewayPreset(
         gateway.baseUrl,
         gateway.gatewayKind,
       )?.id;
       return {
-        id: `gateway:${organizationId}` as const,
-        label: vendorLabels[orgVendorKey(organizationId)] ?? 'AI gateway',
+        id,
+        label:
+          gateway.label ??
+          vendorLabels[orgVendorKey(gateway.organizationId)] ??
+          'AI gateway',
         ...(iconProvider ? { iconProvider } : {}),
         modelIds: gateway.modelIds,
       };
@@ -1447,7 +1486,7 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
    * Credits, or a model the library needs an account or purchase for. The chip
    * warns before send instead of the turn failing after it.
    */
-  const currentModelUnavailableReason = useMemo(() => {
+  const currentModelBillingUnavailableReason = useMemo(() => {
     const gate = currentModel
       ? rowById.get(getAgentModelSelectionId(currentModel))?.gate
       : undefined;
@@ -1458,6 +1497,8 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
       );
     return libraryRowLock(gate.recovery)?.hint;
   }, [currentModel, rowById]);
+  const currentModelUnavailableReason =
+    currentModelBillingUnavailableReason ?? props.localModelUnavailableReason;
   // A native model can have two billing routes without changing its source
   // identity. Hosted picks use the canonical model, never a Cursor default.
   const { creditsRows, presentationCreditsRows } = useMemo(() => {
@@ -2391,9 +2432,7 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
     NonNullable<ModelPickerMenuProps['harnessTabs']>
   > = {
     gatewayLayout: 'harnesses',
-    chrome: 'picker',
-    allModelsTab: true,
-    leadingFavorites: true,
+    ...COMPOSER_MODEL_PICKER_LAYOUT.tabs,
     defaultFavorites: DEFAULT_MODEL_PICKER_FAVORITES,
     favoriteModelAliases,
     creditsRoutedModelIds,
@@ -3090,7 +3129,7 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
         }
         vendorLabels={
           separateVendorTabs
-            ? { ...vendorLabels, anthropic: 'Claude', openai: 'Codex' }
+            ? { ...vendorLabels, ...COMPOSER_MODEL_PICKER_LAYOUT.vendorLabels }
             : vendorLabels
         }
         currentModel={
@@ -3161,19 +3200,19 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
         placeholderLabel={placeholderLabel}
         triggerTooltip={triggerTooltip}
         testIdPrefix="chat-model"
-        menuMinHeightPx={
-          separateVendorTabs ? HARNESS_PICKER_MIN_HEIGHT_PX : undefined
-        }
-        highlightSelection={separateVendorTabs}
-        agentsPosition="first"
-        footerGap="tight"
+        {...(separateVendorTabs
+          ? COMPOSER_MODEL_PICKER_LAYOUT.menu
+          : { footerGap: 'tight' })}
         footer={
           showBillingFooter ||
           showBillingSignIn ||
           (personalOwner && modelGatewayEnforced) ||
           hiddenRows.orgGatewayOnly > 0 ||
           footerHarnessStatus
-            ? ({ dismissMenu }: ModelPickerMenuControls): JSX.Element => (
+            ? ({
+                closeMenu,
+                dismissMenu,
+              }: ModelPickerMenuControls): JSX.Element => (
                 <div role="group">
                   <Divider />
                   <div className="flex flex-col gap-1.5 pt-1">
@@ -3343,6 +3382,7 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
                                     return;
                                   }
                                   billing.onChange(nextBilling);
+                                  if (separateVendorTabs) closeMenu();
                                 }}
                                 presentation="model-billing-option"
                                 appearance={billing.disabled === true}
@@ -3356,6 +3396,16 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
                               </MenuControl>
                             </HoverCard>
                           </div>
+                          {billing.value === 'ai-credits' &&
+                          billing.duration?.kind === 'until-switch' ? (
+                            <div
+                              data-testid="chat-billing-duration"
+                              className="px-2 text-3xs leading-snug fg-secondary"
+                            >
+                              This chat stays on AI Credits until you switch
+                              back.
+                            </div>
+                          ) : null}
                           {billing.disabled && billing.lockedReason ? (
                             <div
                               data-testid="chat-billing-locked-reason"

@@ -8,7 +8,7 @@ import { getBotChatMemorySessionsFilePath } from '../lib/paths';
 import {
   createBotChatMemorySessionStore,
   type BotChatMemorySessionStore,
-} from './memory-session-store';
+} from '@canopy/core-runtime/node/bots/registry-store';
 
 /**
  * What a Bot chat's provider session started with (BOTS-25 phase 02c). The

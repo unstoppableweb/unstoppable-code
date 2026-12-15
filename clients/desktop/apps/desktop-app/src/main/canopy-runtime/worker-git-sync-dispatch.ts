@@ -1,4 +1,8 @@
-import { parseGitBranchName } from '@canopy/core-runtime/node/git';
+import { randomUUID } from 'node:crypto';
+import {
+  formatGitActionDispatchId,
+  parseGitBranchName,
+} from '@canopy/core-runtime/node/git';
 import {
   SINGLE_REPO_USAGE_REPO_ID,
   WORKSPACE_ROOT_REPO_ID,
@@ -10,7 +14,7 @@ import {
   type WorkerGitCheckoutScope,
   type WorkerGitPullStrategy,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   mergeBranchIntoLocalBase,
   fetchOrigin,
@@ -130,6 +134,38 @@ export function syncScope(
   return checkoutPath === entry.repoPath ? parsed.data : null;
 }
 
+/** Optional protocol-level cancellation metadata for a routed Git write. */
+export interface GitWriteCancellation {
+  readonly signal?: AbortSignal;
+  readonly operationId?: string;
+}
+
+function writeInstructionOptions(
+  caller: CanopyCallerDescriptor,
+  cancellation?: GitWriteCancellation,
+): {
+  caller: CanopyCallerDescriptor;
+  signal?: AbortSignal;
+  metadata?: { dispatchId: string };
+} {
+  return {
+    caller: gitWriteCaller(caller),
+    ...(cancellation?.signal !== undefined
+      ? { signal: cancellation.signal }
+      : {}),
+    ...(cancellation?.operationId !== undefined
+      ? {
+          metadata: {
+            dispatchId: formatGitActionDispatchId(
+              cancellation.operationId,
+              randomUUID(),
+            ),
+          },
+        }
+      : {}),
+  };
+}
+
 /**
  * `github:pull`'s fetch of one repository over `worker.git.fetch`. A failed
  * fetch rejects with the host's Git error, so the failed repository keeps
@@ -141,6 +177,7 @@ export async function fetchWorktreeRepository(
   request: { readonly projectId: string; readonly worktreeId: string },
   entry: GitSyncRepository,
   options: { readonly prune: boolean },
+  cancellation?: GitWriteCancellation,
 ): Promise<void> {
   const scope = syncScope(request, entry);
   if (scope === null) {
@@ -154,7 +191,7 @@ export async function fetchWorktreeRepository(
     await dispatcher.instruction(
       'worker.git.fetch',
       { scope, prune: options.prune },
-      { caller: gitWriteCaller(caller) },
+      writeInstructionOptions(caller, cancellation),
     );
   } catch (error) {
     throw hostError(error);
@@ -173,6 +210,7 @@ export async function pullWorktreeRepository(
   request: { readonly projectId: string; readonly worktreeId: string },
   entry: GitSyncRepository,
   pull: { readonly branch: string; readonly strategy: WorkerGitPullStrategy },
+  cancellation?: GitWriteCancellation,
 ): Promise<void> {
   const scope = syncScope(request, entry);
   if (scope === null) {
@@ -187,7 +225,7 @@ export async function pullWorktreeRepository(
     await pullForLegacyIpc(
       dispatcher,
       { scope, branch: pull.branch, strategy: pull.strategy },
-      { caller: gitWriteCaller(caller) },
+      writeInstructionOptions(caller, cancellation),
     );
   } catch (error) {
     throw hostError(error);
@@ -201,6 +239,7 @@ export async function mergeWorktreeRepository(
   request: { readonly projectId: string; readonly worktreeId: string },
   entry: GitSyncRepository,
   merge: { readonly sourceBranch: string; readonly baseBranch: string },
+  cancellation?: GitWriteCancellation,
 ): Promise<string> {
   const scope = syncScope(request, entry);
   if (scope === null)
@@ -213,7 +252,7 @@ export async function mergeWorktreeRepository(
     return await mergeForLegacyIpc(
       dispatcher,
       { scope, ...merge },
-      { caller: gitWriteCaller(caller) },
+      writeInstructionOptions(caller, cancellation),
     );
   } catch (error) {
     throw hostError(error);
